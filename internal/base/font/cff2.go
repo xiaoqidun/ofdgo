@@ -106,6 +106,13 @@ func DefaultCFF2Font(data []byte) (result []byte, err error) {
 	for _, tag := range []string{"CFF2", "fvar", "avar", "STAT", "HVAR", "VVAR", "MVAR", "DSIG"} {
 		delete(table, tag)
 	}
+	for _, tag := range []string{"GSUB", "GPOS"} {
+		if raw := table[tag]; len(raw) >= 14 && binary.BigEndian.Uint16(raw) == 1 && binary.BigEndian.Uint16(raw[2:]) == 1 && binary.BigEndian.Uint32(raw[10:]) != 0 {
+			cloned := bytes.Clone(raw)
+			clear(cloned[10:14])
+			table[tag] = cloned
+		}
+	}
 	return SerializeOTF(table)
 }
 
@@ -156,10 +163,7 @@ func staticCIDFont(table map[string][]byte, chars [][]byte) ([]byte, error) {
 	if units < 16 || units > 16384 {
 		return nil, fmt.Errorf("invalid CFF design units")
 	}
-	name := faceInfo(table["name"], 0).PostScriptName
-	if name == "" {
-		name = "OpenTypeInstance"
-	}
+	name := sanitizeCFFFontName(faceInfo(table["name"], 0).PostScriptName)
 	names, err := encodeCFFIndexChecked([][]byte{[]byte(name)})
 	if err != nil {
 		return nil, err
@@ -208,4 +212,28 @@ func staticCIDFont(table map[string][]byte, chars [][]byte) ([]byte, error) {
 		dict[17][0] = float64(offset + len(charset) + len(selects) + len(fonts))
 	}
 	return nil, fmt.Errorf("CFF offsets did not converge")
+}
+
+// sanitizeCFFFontName 清洗写入CFF名称索引的PostScript字体名
+// 入参: name 原始字体名称
+// 返回: string 合法的ASCII字体名，空值回退为SubsetFont
+func sanitizeCFFFontName(name string) string {
+	var out [63]byte
+	n := 0
+	for i := 0; i < len(name) && n < len(out); i++ {
+		b := name[i]
+		if b < 0x21 || b > 0x7E {
+			continue
+		}
+		switch b {
+		case '[', ']', '(', ')', '{', '}', '<', '>', '/', '%':
+			continue
+		}
+		out[n] = b
+		n++
+	}
+	if n == 0 {
+		return "SubsetFont"
+	}
+	return string(out[:n])
 }

@@ -782,13 +782,21 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 			if readErr != nil {
 				return readErr
 			}
-			next.resources = append(next.resources, editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font)})
+			cloned := editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font), subset: resource.subset}
+			if e.source == nil || !e.source.reader.fileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
+				cloned.drawSource = editorSessionNewFontMark
+			}
+			next.resources = append(next.resources, cloned)
+			if parsed := e.fonts[resource.font.ID]; parsed != nil && bytes.Equal(parsed.Data, data) {
+				next.fonts[resource.font.ID] = parsed
+			}
 		}
 		if err := next.retainLoadedStates(ctx, e); err != nil {
 			return err
 		}
 		next.source.fallbackDocID = e.source.fallbackDocID
 		next.source.fromNew = e.source.fromNew
+		next.source.mayShrinkResources = next.source.mayShrinkResources || e.source.mayShrinkResources || e.hasEmbeddedSessionFonts()
 		next.source.removedAttachments = maps.Clone(e.source.removedAttachments)
 		next.source.idsReady = next.source.idsReady || e.source.idsReady
 	}

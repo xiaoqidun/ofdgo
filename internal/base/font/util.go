@@ -494,14 +494,43 @@ func buildTrueTypeMaxpTable(numGlyphs uint16) []byte {
 	return data
 }
 
-// buildNameTable 构建name表 (最小化)
+// buildNameTable 构建包含基础名称记录的最小name表
 // 返回: []byte name表数据
 func buildNameTable() []byte {
-	buf := new(bytes.Buffer)
-	binary.Write(buf, binary.BigEndian, uint16(0))
-	binary.Write(buf, binary.BigEndian, uint16(0))
-	binary.Write(buf, binary.BigEndian, uint16(6))
-	return buf.Bytes()
+	const (
+		family = "OFDGoSubset"
+		style  = "Regular"
+	)
+	encodeUTF16BE := func(s string) []byte {
+		out := make([]byte, len(s)*2)
+		for i := range len(s) {
+			out[i*2+1] = s[i]
+		}
+		return out
+	}
+	familyBytes := encodeUTF16BE(family)
+	styleBytes := encodeUTF16BE(style)
+	entries := [4][3]uint16{
+		{1, uint16(len(familyBytes)), 0},
+		{2, uint16(len(styleBytes)), uint16(len(familyBytes))},
+		{4, uint16(len(familyBytes)), 0},
+		{6, uint16(len(familyBytes)), 0},
+	}
+	storage := 6 + len(entries)*12
+	out := make([]byte, storage, storage+len(familyBytes)+len(styleBytes))
+	binary.BigEndian.PutUint16(out[2:], uint16(len(entries)))
+	binary.BigEndian.PutUint16(out[4:], uint16(storage))
+	for i, e := range entries {
+		off := 6 + i*12
+		binary.BigEndian.PutUint16(out[off:], 3)
+		binary.BigEndian.PutUint16(out[off+2:], 1)
+		binary.BigEndian.PutUint16(out[off+4:], 0x0409)
+		binary.BigEndian.PutUint16(out[off+6:], e[0])
+		binary.BigEndian.PutUint16(out[off+8:], e[1])
+		binary.BigEndian.PutUint16(out[off+10:], e[2])
+	}
+	out = append(out, familyBytes...)
+	return append(out, styleBytes...)
 }
 
 // buildHmtxTable 构建hmtx表

@@ -616,7 +616,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		if err := pruneUnreferencedFiles(ctx, reader, externalFiles...); err != nil {
 			return nil, err
 		}
-		err = e.commitResourceSnapshot(ctx, reader)
+		err = e.commitResourceSnapshotWithCompaction(ctx, reader, true)
 	}
 	return report, err
 }
@@ -715,7 +715,7 @@ func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file 
 			return err
 		}
 	}
-	return e.commitResourceSnapshot(ctx, reader)
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, true)
 }
 
 // changeFontSnapshot 校验字体全部文字引用并修改独立阅读器，不改写正文定位
@@ -950,6 +950,13 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 // 入参: ctx 取消上下文, reader 修改后的独立快照
 // 返回: error 重建错误
 func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) error {
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, false)
+}
+
+// commitResourceSnapshotWithCompaction 重建资源缓存并按需标记输出前资源整理与字体裁剪状态
+// 入参: ctx 取消上下文, reader 修改后的独立快照, forceShrink 是否强制标记待裁剪
+// 返回: error 重建错误
+func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reader *Reader, forceShrink bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -965,7 +972,7 @@ func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) err
 	if pdfDest == nil {
 		pdfDest = reader.pdfDestinations.clone()
 	}
-	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, resources: resources, pdfDestinations: pdfDest}
+	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, resources: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts}
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -980,8 +987,36 @@ func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) err
 	if err := next.retainPendingResources(ctx, e); err != nil {
 		return err
 	}
+	hasMaterializedFont := false
+	for _, resource := range e.resources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if resource.font == nil || resource.font.FontFile == "" || !clean.fileNames[resource.name] {
+			continue
+		}
+		hasMaterializedFont = true
+		if slices.ContainsFunc(next.resources, func(item editorResource) bool { return item.font != nil && item.font.ID == resource.font.ID }) {
+			continue
+		}
+		data, readErr := clean.readFileViewContext(ctx, resource.name)
+		if readErr != nil {
+			return readErr
+		}
+		cloned := editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font), subset: resource.subset}
+		if e.source == nil || !e.source.reader.fileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
+			cloned.drawSource = editorSessionNewFontMark
+		}
+		next.resources = append(next.resources, cloned)
+		if parsed := e.fonts[resource.font.ID]; parsed != nil && bytes.Equal(parsed.Data, data) {
+			next.fonts[resource.font.ID] = parsed
+		}
+	}
 	if err := next.retainLoadedStates(ctx, e); err != nil {
 		return err
+	}
+	if next.source != nil && (forceShrink || e.source == nil || hasMaterializedFont || !e.canSkipResourceCompaction(e.source.reader)) {
+		next.source.mayShrinkResources = true
 	}
 	if e.source != nil && next.source != nil {
 		retired := maps.Clone(e.source.retiredAttachments)

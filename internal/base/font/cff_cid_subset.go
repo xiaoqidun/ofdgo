@@ -76,7 +76,7 @@ func readCIDSubsetFont(data []byte) (*cidSubsetFont, error) {
 	}
 	for op := range top {
 		switch op {
-		case 0, 1, 2, 3, 4, 5, 13, 14, 15, 17, 1200, 1201, 1202, 1203, 1204, 1205, 1206, 1207, 1208, 1230, 1231, 1232, 1233, 1234, 1236, 1237:
+		case 0, 1, 2, 3, 4, 5, 13, 14, 15, 17, 1200, 1201, 1202, 1203, 1204, 1205, 1206, 1207, 1208, 1221, 1222, 1223, 1230, 1231, 1232, 1233, 1234, 1235, 1236, 1237, 1238:
 		default:
 			return nil, fmt.Errorf("unsupported CID CFF top operator %d", op)
 		}
@@ -138,7 +138,7 @@ func readCIDSubsetFont(data []byte) (*cidSubsetFont, error) {
 		}
 		for op := range dict {
 			switch op {
-			case 18, 1207, 1238:
+			case 0, 1, 2, 3, 4, 5, 13, 14, 18, 1200, 1201, 1202, 1203, 1204, 1205, 1207, 1208, 1221, 1222, 1223, 1238:
 			default:
 				return nil, fmt.Errorf("unsupported CFF font dictionary operator %d", op)
 			}
@@ -152,6 +152,9 @@ func readCIDSubsetFont(data []byte) (*cidSubsetFont, error) {
 		resource := &type2Font{data: data, chars: chars, globals: globals, seed: 1, cid: true}
 		private, err := readType2Private(data, dict[18], resource)
 		if err != nil {
+			return nil, err
+		}
+		if err := normalizeCFFPrivate(private); err != nil {
 			return nil, err
 		}
 		if _, err := encodeCFFSubsetPrivate(private); err != nil {

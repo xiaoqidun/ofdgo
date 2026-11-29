@@ -437,7 +437,8 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 	old, next := []rune(obj.Text()), []rune(value)
 	vertical := (obj.ReadDirection == 90 || obj.ReadDirection == 270) && obj.CharDirection == 0 && len(obj.TextCode) == 1 && obj.TextCode[0].DeltaY != ""
 	reverseHorizontal := obj.ReadDirection == 180 && obj.CharDirection == 0 && len(obj.TextCode) == 1 && obj.TextCode[0].DeltaX != ""
-	complex := obj.ReadDirection != 0 && !vertical && !reverseHorizontal || obj.CharDirection != 0 || len(obj.CGTransform) != 0
+	shapedLayout := obj.layout != nil && (obj.layout.options.Shape || obj.layout.options.Shaping != (TextShapeOptions{}) || obj.layout.options.AutoBidi)
+	complex := obj.ReadDirection != 0 && !vertical && !reverseHorizontal || obj.CharDirection != 0 || len(obj.CGTransform) != 0 || shapedLayout || obj.ReadDirection == 0 && textHasComplexHorizontalOffsets(*obj)
 	if complex && len(old) != len(next) {
 		return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing positioned text length requires explicit layout")}
 	}
@@ -750,4 +751,27 @@ func (e *Editor) replaceTextFont(text *TextObject, id string) error {
 	}
 	text.Font, text.CGTransform = id, transforms
 	return nil
+}
+
+// textHasComplexHorizontalOffsets 判断水平文本定位是否存在负横向步进或非零纵向偏移
+// 入参: obj 文本对象
+// 返回: bool 是否包含需要重排的复杂定位偏移
+func textHasComplexHorizontalOffsets(obj TextObject) bool {
+	for _, code := range obj.TextCode {
+		if code.DeltaX != "" {
+			for _, value := range parseFloats(code.DeltaX) {
+				if value < 0 {
+					return true
+				}
+			}
+		}
+		if code.DeltaY != "" {
+			for _, value := range parseFloats(code.DeltaY) {
+				if value != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

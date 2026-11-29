@@ -790,6 +790,8 @@ function createDocumentState() {
 		textFontInitializing: null,
 		textDefaults: { type: "TextObject", size: 16 * 25.4 / 72, color: "#000000", wrap: true, align: "left", paragraphHeight: 0, letterSpacing: 0 },
 		ofdBytes: null,
+		sourceFile: null,
+		sourceHandle: null,
 		sourcePDF: false,
 		pdfComplete: false,
 		fileName: "ofdgo.ofd",
@@ -1927,6 +1929,11 @@ batchElements.List.addEventListener("click", event => {
 	if (index < 0 || index >= batch.items.length) return;
 	const [removed] = batch.items.splice(index, 1);
 	releaseNative(removed?.file);
+	if (!batch.items.length) {
+		batchElements.Status.textContent = "";
+		batchElements.Progress.max = 1;
+		batchElements.Progress.value = 0;
+	}
 	renderBatchList(true);
 });
 batchElements.List.closest(".convert-table").addEventListener("scroll", () => {
@@ -1941,6 +1948,7 @@ batchElements.Clear.addEventListener("click", () => {
 	releaseNative(files);
 	renderBatchList();
 	batchElements.Status.textContent = "";
+	batchElements.Progress.max = 1;
 	batchElements.Progress.value = 0;
 });
 batchElements.Format.addEventListener("change", updateBatchControls);
@@ -3810,6 +3818,8 @@ async function releaseDocumentTab(tab) {
 	tab.invoice.drafts.clear();
 	const nativeResources = [tab.state.ofdBytes, tab.state.saveHandle, tab.state.importFile, openingFiles];
 	tab.state.ofdBytes = null;
+	tab.state.sourceFile = null;
+	tab.state.sourceHandle = null;
 	tab.state.saveHandle = null;
 	tab.state.importFile = null;
 	await releaseNative(nativeResources, tab);
@@ -4174,6 +4184,8 @@ async function exportManagedVersion() {
 	let file = null;
 	try {
 		file = nativeHost || window.showSaveFilePicker ? await saveFilePicker({suggestedName: name, types: [{description: "OFD", accept: {"application/ofd": [".ofd"]}}]}) : null;
+		if (tab.closed || tab.state !== state || state.doc !== originalDocument || wasmSeq !== state.wasmSeq) return;
+		await detachOverwrittenSources(file);
 		if (tab.closed || tab.state !== state || state.doc !== originalDocument || wasmSeq !== state.wasmSeq) return;
 		const result = await callTabWASM(tab, "ofdgoExportVersion", entry.id, compressionOptions(el.outputCompression.value), file);
 		if (tab.closed || tab.state !== state || wasmSeq !== state.wasmSeq) return;
@@ -7535,6 +7547,8 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		if (!current()) return;
 		const bytes = await documentBytes(source);
 		tab.state.ofdBytes = bytes;
+		tab.state.sourceFile = !nativeHost && bytes instanceof File ? bytes : null;
+		tab.state.sourceHandle = !nativeHost && !remote && handle ? handle : null;
 		tab.state.sourcePDF = format === "pdf";
 		const name = (downloaded ? downloaded.name : file.name) || `ofdgo.${format}`;
 		let convertedDoc;
@@ -7593,6 +7607,8 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		if (!accepted) {
 			if (tab.worker) await markWASMExited(tab.state.wasmSeq, null, tab);
 			tab.state.ofdBytes = null;
+			tab.state.sourceFile = null;
+			tab.state.sourceHandle = null;
 			await releaseNative([source, file, handle], tab);
 		} else if (handle && handle !== tab.state.saveHandle) {
 			await releaseNative(handle);
@@ -11621,6 +11637,8 @@ async function signDocument(event) {
 			options.encryption = { recipients: await encryptionRecipients(encryptionCerts) };
 		}
 		if (!valid() || state.signCanceled) return;
+		await detachOverwrittenSources(file);
+		if (!valid() || state.signCanceled) return;
 		const result = await callTabWASM(tab, "ofdgoSaveSigned", null, options, file);
 		if (!valid()) return;
 		if (result.blob) downloadBytes(result.blob, result.mime, name);
@@ -11748,6 +11766,7 @@ async function updateExportRange() {
 
 function addBatchFiles(files) {
 	let rejected = false;
+	let added = false;
 	const discarded = [];
 	for (const file of files) {
 		if (!/\.(ofd|pdf)$/i.test(file.name)) {
@@ -11756,14 +11775,20 @@ function addBatchFiles(files) {
 			continue;
 		}
 		batch.items.push({ file, format: "", pages: "", status: "pending", text: "待转", details: [] });
+		added = true;
 	}
 	if (discarded.length) releaseNative(discarded);
 	if (rejected) batchElements.Status.textContent = "仅支持PDF、OFD";
+	if (added && !batch.running) {
+		if (!rejected) batchElements.Status.textContent = "";
+		batchElements.Progress.max = 1;
+		batchElements.Progress.value = 0;
+	}
 	renderBatchList();
 }
 
 function batchCompletedStatus(status) {
-	return status === "done" || status === "ready" || status === "unchanged" || status === "failed" || status === "canceled";
+	return status === "done" || status === "ready" || status === "unchanged" || status === "failed";
 }
 
 function batchSpacerRow(height) {
@@ -12085,6 +12110,8 @@ async function runBatch() {
 	batch.jobs = jobs;
 	batch.activeJobs.clear();
 	batch.counts = { completed: 0, done: 0, failed: 0 };
+	batchElements.Progress.max = jobs.length || 1;
+	batchElements.Progress.value = 0;
 	for (const item of jobs) {
 		item.inBatch = true;
 		item.status = "pending";
@@ -12256,9 +12283,10 @@ async function runBatch() {
 		if (batch.renderFrame) { cancelAnimationFrame(batch.renderFrame); batch.renderFrame = 0; }
 		batch.progress = null;
 		batch.activeJobs.clear();
+		if (archive && !packed) for (const item of jobs) if (item.status === "ready") batchStatus(item, "pending", "待转");
 		for (const item of jobs) item.inBatch = false;
-		if (!batchElements.Progress.hasAttribute("value")) batchElements.Progress.value = 0;
-		if (archive && !packed) for (const item of jobs) if (item.status === "ready") { item.status = "pending"; item.text = "待转"; }
+		batchElements.Progress.max = jobs.length || 1;
+		batchElements.Progress.value = Math.min(batch.counts.completed, batchElements.Progress.max);
 		if (batchFontKey) {
 			const slot = [...batch.workers].find(slot => !slot.error);
 			if (slot) await batchCall(slot, "ofdgoSetBatchFonts", [null, batchFontKey], null, true).catch(() => {});
@@ -12287,6 +12315,33 @@ async function runBatch() {
 function compressionOptions(value) {
 	const preset = Number(value) || 0;
 	return preset > 2 ? { mode: 2, level: preset - 2 } : { mode: preset };
+}
+
+async function detachBrowserFile(file) {
+	const chunk = 4 * 1024 * 1024;
+	const parts = [];
+	for (let offset = 0; offset < file.size; offset += chunk) {
+		parts.push(new Uint8Array(await file.slice(offset, Math.min(file.size, offset + chunk)).arrayBuffer()));
+	}
+	return new Blob(parts, { type: file.type || "application/octet-stream" });
+}
+
+async function detachOverwrittenSources(file, skipTab = null) {
+	if (nativeHost || !file) return;
+	for (const candidate of workspace.tabs) {
+		if (candidate.closed || candidate === skipTab) continue;
+		const sourceFile = candidate.state.sourceFile;
+		const handle = candidate.state.sourceHandle;
+		if (!(sourceFile instanceof File) || !handle) continue;
+		const same = file === handle || await file.isSameEntry?.(handle).catch(() => false);
+		if (!same) continue;
+		const copy = await detachBrowserFile(sourceFile);
+		if (candidate.closed || candidate.state.sourceFile !== sourceFile) continue;
+		candidate.state.sourceFile = null;
+		candidate.state.sourceHandle = null;
+		if (candidate.state.ofdBytes === sourceFile) candidate.state.ofdBytes = copy;
+		candidate.worker?.setSource?.(copy);
+	}
 }
 
 async function exportFile(whole, indices = null, value = el.exportFormat.value, saveAs = true) {
@@ -12376,6 +12431,10 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		}
 		const readingSave = saving && !state.sourcePDF && !state.editorInfo && indices === null && compression.mode === 0;
 		const pdfLossySave = saving && state.sourcePDF && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
+		await detachOverwrittenSources(file, readingSave ? tab : null);
+		if (tab.closed || wasmSeq !== state.wasmSeq) {
+			return;
+		}
 		const destination = !nativeHost && file && file === state.saveHandle && state.saveStamp ? {fileHandle: file, saveStamp: state.saveStamp} : file;
 		if (saving && indices === null && !readingSave && !pdfLossySave) {
 			snapshotPrepared = true;
@@ -12473,6 +12532,12 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				try {
 					const current = await file.getFile();
 					state.saveStamp = {size: current.size, modified: current.lastModified};
+					if (readingSave && (state.sourceFile instanceof File || state.ofdBytes instanceof File)) {
+						state.sourceFile = current;
+						state.sourceHandle = file;
+						if (state.ofdBytes instanceof File) state.ofdBytes = current;
+						tab.worker?.setSource?.(current);
+					}
 				} catch { state.saveHandle = null; }
 			}
 			if (active()) {

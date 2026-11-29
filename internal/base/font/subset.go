@@ -28,7 +28,7 @@ import (
 // 入参: sfnt 已解析字体
 // 返回: bool 是否支持裁剪
 func Subsettable(sfnt *SFNT) bool {
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || slices.ContainsFunc([]string{"COLR", "CBDT", "sbix", "SVG "}, func(tag string) bool { return sfnt.Tables[tag] != nil }) {
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || hasColorTables(sfnt.Tables) {
 		return false
 	}
 	if sfnt.IsCFF {
@@ -100,7 +100,7 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 	if sfnt == nil {
 		return nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 {
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || hasColorTables(sfnt.Tables) {
 		if data != nil {
 			return bytes.Clone(data), nil
 		}
@@ -148,25 +148,31 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 	if mapped {
 		usage := newUsage()
 		for _, id := range glyphs {
+			if id >= sfnt.NumGlyphs() {
+				return nil, fmt.Errorf("font glyph index out of range")
+			}
 			usage.Glyphs[id] = true
 			for _, char := range sfnt.glyphCharacters(id) {
 				usage.Characters[char] = true
 			}
 		}
-		tables := make(map[string][]byte)
-		for _, tag := range []string{"cmap", "head", "hhea", "hmtx", "vhea", "vmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "cvt ", "fpgm", "prep", "gasp", "GSUB", "GPOS", "GDEF", "kern", "BASE", "MATH", "meta", "PCLT", "FFTM", "STAT"} {
-			if table := sfnt.Tables[tag]; table != nil {
-				tables[tag] = table
+		if sourceSFNTTablesAllowed(sfnt.Tables) {
+			origSize := len(data)
+			if origSize == 0 {
+				var err error
+				origSize, err = serializedOTFSize(sfnt.Tables)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if subset := subsetSourceSFNTTables(sfnt, sfnt.Tables, usage, origSize); subset != nil {
+				return subset, nil
 			}
 		}
-		fixedSize, err := serializedOTFSize(tables)
-		if err != nil {
-			return nil, err
+		if data != nil {
+			return bytes.Clone(data), nil
 		}
-		if subset := subsetSourceSFNTTables(sfnt, tables, usage, fixedSize); subset != nil {
-			return subset, nil
-		}
-		return SerializeOTF(tables)
+		return sfnt.Write(), nil
 	}
 	return subsetCompactSFNTFont(sfnt, glyphs, nil, nil)
 }
@@ -207,7 +213,7 @@ func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 	if sfnt == nil {
 		return nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.Tables["fvar"] != nil || slices.ContainsFunc([]string{"COLR", "CBDT", "sbix", "SVG "}, func(tag string) bool { return sfnt.Tables[tag] != nil }) {
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.Tables["fvar"] != nil || hasColorTables(sfnt.Tables) {
 		return nil, fmt.Errorf("font does not support PDF subsetting")
 	}
 	if sfnt.IsCFF {
@@ -236,12 +242,19 @@ func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 func sourceSFNTTablesAllowed(fontTables map[string][]byte) bool {
 	for tag := range fontTables {
 		switch tag {
-		case "cmap", "head", "hhea", "hmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "CFF ", "cvt ", "fpgm", "prep", "gasp", "kern", "vhea", "vmtx", "VORG", "GDEF", "GPOS", "GSUB", "BASE", "MATH", "meta", "PCLT", "FFTM", "STAT", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "DSIG", "MERG":
+		case "cmap", "head", "hhea", "hmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "CFF ", "cvt ", "fpgm", "prep", "gasp", "kern", "vhea", "vmtx", "VORG", "GDEF", "GPOS", "GSUB", "BASE", "MATH", "meta", "PCLT", "FFTM", "STAT", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "DSIG", "MERG", "TSI0", "TSI1", "TSI2", "TSI3", "TSI4", "TSI5", "TSIB", "TSID", "TSIJ", "TSIP", "TSIS", "TSIV", "PfEd", "Debg":
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+// hasColorTables 判断字体是否包含彩色字形表
+// 入参: tables 字体表映射
+// 返回: bool 是否含彩色字体表
+func hasColorTables(tables map[string][]byte) bool {
+	return tables["COLR"] != nil || tables["CBDT"] != nil || tables["sbix"] != nil || tables["SVG "] != nil
 }
 
 // fontEmbeddingFlags 读取OpenType的嵌入标志，未提供OS/2表时返回零
@@ -261,11 +274,113 @@ func hasBitmapTables(tables map[string][]byte) bool {
 	return tables["EBDT"] != nil || tables["EBLC"] != nil || tables["EBSC"] != nil
 }
 
-// dropTransientSubsetTables 删除轮廓裁剪后失效的点阵、辅助提示和签名表
+// dropTransientSubsetTables 删除轮廓裁剪后失效的点阵、辅助提示、构建调试和签名表
 // 入参: tables 字体表映射
 func dropTransientSubsetTables(tables map[string][]byte) {
-	for _, tag := range []string{"DSIG", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "MERG"} {
+	for _, tag := range []string{"DSIG", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "MERG", "TSI0", "TSI1", "TSI2", "TSI3", "TSI4", "TSI5", "TSIB", "TSID", "TSIJ", "TSIP", "TSIS", "TSIV", "PfEd", "Debg"} {
 		delete(tables, tag)
+	}
+}
+
+// hasValidNameRecords 检查name表是否包含至少一条合法名称记录
+// 入参: data name表数据
+// 返回: bool 是否包含合法记录
+func hasValidNameRecords(data []byte) bool {
+	if len(data) < 6 || binary.BigEndian.Uint16(data) > 1 {
+		return false
+	}
+	count := int(binary.BigEndian.Uint16(data[2:]))
+	storage := int(binary.BigEndian.Uint16(data[4:]))
+	return count > 0 && 6+count*12 <= storage && storage <= len(data)
+}
+
+// normalizeSubsetTables 按OpenType与OTS规范规整子集表集合，剔除零长度可选表并补齐必需表长度
+// 入参: tables 待序列化的字体表映射, isCFF 是否为CFF轮廓字体
+func normalizeSubsetTables(tables map[string][]byte, isCFF bool) {
+	if !isCFF {
+		if glyf, ok := tables["glyf"]; ok && len(glyf) == 0 {
+			tables["glyf"] = []byte{0, 0}
+		}
+	}
+	for tag, data := range tables {
+		if len(data) == 0 {
+			delete(tables, tag)
+		}
+	}
+	if os2, ok := tables["OS/2"]; ok {
+		os2 = NormalizeOS2(os2)
+		if len(os2) >= 2 {
+			version := binary.BigEndian.Uint16(os2)
+			switch len(os2) {
+			case 78:
+				if version > 0 {
+					os2 = bytes.Clone(os2)
+					binary.BigEndian.PutUint16(os2, 0)
+				}
+			case 86:
+				if version > 1 {
+					os2 = bytes.Clone(os2)
+					binary.BigEndian.PutUint16(os2, 1)
+				}
+			case 96:
+				if version > 4 {
+					os2 = bytes.Clone(os2)
+					binary.BigEndian.PutUint16(os2, 4)
+				}
+			}
+		}
+		tables["OS/2"] = os2
+	}
+	if !hasValidNameRecords(tables["name"]) {
+		tables["name"] = buildNameTable()
+	}
+	if post := tables["post"]; len(post) < 32 {
+		tables["post"] = BuildPostTable()
+	} else if len(post) > 32 && binary.BigEndian.Uint32(post) == 0x00030000 {
+		tables["post"] = post[:32]
+	}
+	if maxp := tables["maxp"]; len(maxp) >= 6 {
+		numGlyphs := binary.BigEndian.Uint16(maxp[4:6])
+		if isCFF {
+			if len(maxp) != 6 || binary.BigEndian.Uint32(maxp) != 0x00005000 {
+				tables["maxp"] = buildCFFMaxpTable(numGlyphs)
+			}
+		} else {
+			if len(maxp) > 32 && binary.BigEndian.Uint32(maxp) == 0x00010000 {
+				tables["maxp"] = maxp[:32]
+			} else if len(maxp) < 32 {
+				tables["maxp"] = buildTrueTypeMaxpTable(numGlyphs)
+			}
+		}
+	}
+	if head := tables["head"]; len(head) > 54 {
+		tables["head"] = head[:54]
+	}
+	if hhea := tables["hhea"]; len(hhea) > 36 && binary.BigEndian.Uint32(hhea) == 0x00010000 {
+		tables["hhea"] = hhea[:36]
+	}
+	if vhea := tables["vhea"]; len(vhea) > 36 {
+		tables["vhea"] = vhea[:36]
+	}
+	if maxp, hhea, hmtx := tables["maxp"], tables["hhea"], tables["hmtx"]; len(maxp) >= 6 && len(hhea) >= 36 {
+		numGlyphs := binary.BigEndian.Uint16(maxp[4:6])
+		numHMetrics := binary.BigEndian.Uint16(hhea[34:36])
+		if numHMetrics > 0 && numHMetrics <= numGlyphs {
+			expect := int(numHMetrics)*4 + int(numGlyphs-numHMetrics)*2
+			if len(hmtx) > expect {
+				tables["hmtx"] = hmtx[:expect]
+			}
+		}
+	}
+	if maxp, vhea, vmtx := tables["maxp"], tables["vhea"], tables["vmtx"]; len(maxp) >= 6 && len(vhea) >= 36 {
+		numGlyphs := binary.BigEndian.Uint16(maxp[4:6])
+		numVMetrics := binary.BigEndian.Uint16(vhea[34:36])
+		if numVMetrics > 0 && numVMetrics <= numGlyphs {
+			expect := int(numVMetrics)*4 + int(numGlyphs-numVMetrics)*2
+			if len(vmtx) > expect {
+				tables["vmtx"] = vmtx[:expect]
+			}
+		}
 	}
 }
 
@@ -276,13 +391,17 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 	if usage == nil || usage.Unsafe || len(usage.Characters)+len(usage.Glyphs) == 0 || !sfnt.IsTrueType && !sfnt.IsCFF || fontEmbeddingFlags(sfnt)&0x0100 != 0 {
 		return nil
 	}
-	var unicodeTables []sfntCmap
+	var primaryTables []sfntCmap
+	symbolFont := sfnt.isSymbolFont()
 	for _, record := range sfnt.cmaps {
-		if !record.duplicate && record.isUnicode() {
-			unicodeTables = append(unicodeTables, record)
+		if record.duplicate {
+			continue
+		}
+		if !symbolFont && record.isUnicode() || symbolFont && record.isSymbol() {
+			primaryTables = append(primaryTables, record)
 		}
 	}
-	if len(unicodeTables) == 0 {
+	if len(primaryTables) == 0 {
 		return nil
 	}
 	glyphs := make(map[uint16]bool, len(usage.Glyphs)+1)
@@ -307,8 +426,18 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 	glyphs[0] = true
 	mapping := make(map[rune]uint16, len(usage.Characters))
 	for char := range usage.Characters {
-		id := sfnt.GlyphIndex(char)
-		for _, cmap := range unicodeTables {
+		var id uint16
+		if symbolFont {
+			for _, cmap := range primaryTables {
+				if gid, ok := cmap.lookup(char); ok && gid != 0 {
+					id = gid
+					break
+				}
+			}
+		} else {
+			id = sfnt.GlyphIndex(char)
+		}
+		for _, cmap := range primaryTables {
 			if alternate, ok := cmap.lookup(char); ok && alternate != id {
 				return nil
 			}
@@ -319,7 +448,7 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 		}
 	}
 	var variations []byte
-	if sfnt.hasCmapVariations {
+	if !symbolFont && sfnt.hasCmapVariations {
 		var ok bool
 		variations, ok = subsetCmapVariations(baseTables["cmap"], usage.Characters, glyphs, sfnt.NumGlyphs())
 		if !ok {
@@ -349,8 +478,13 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 		}
 		tables := maps.Clone(baseTables)
 		tables["CFF "] = cff
-		tables["cmap"] = buildCmapWithVariations(sfnt.NumGlyphs(), mapping, variations)
+		if symbolFont {
+			tables["cmap"] = buildSymbolCmapTable(sfnt.NumGlyphs(), mapping)
+		} else {
+			tables["cmap"] = buildCmapWithVariations(sfnt.NumGlyphs(), mapping, variations)
+		}
 		dropTransientSubsetTables(tables)
+		normalizeSubsetTables(tables, true)
 		best, err := SerializeOTF(tables)
 		if err != nil || len(best) >= size {
 			best = nil
@@ -418,11 +552,16 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 	}
 	tables := maps.Clone(baseTables)
 	tables["glyf"], tables["loca"] = glyf, loca
-	tables["cmap"] = buildCmapWithVariations(sfnt.NumGlyphs(), mapping, variations)
+	if symbolFont {
+		tables["cmap"] = buildSymbolCmapTable(sfnt.NumGlyphs(), mapping)
+	} else {
+		tables["cmap"] = buildCmapWithVariations(sfnt.NumGlyphs(), mapping, variations)
+	}
 	tables["head"] = bytes.Clone(tables["head"])
 	binary.BigEndian.PutUint16(tables["head"][50:], locaFormat)
 	clear(tables["head"][8:12])
 	dropTransientSubsetTables(tables)
+	normalizeSubsetTables(tables, false)
 	best, err := SerializeOTF(tables)
 	if err != nil || len(best) >= size {
 		best = nil
@@ -607,6 +746,9 @@ func buildCompactCmap(sfnt *SFNT, ids []uint16, remap map[uint16]uint16, sourceM
 			}
 		}
 	}
+	if sfnt.isSymbolFont() {
+		return buildSymbolCmapTable(uint16(len(ids)), mapping), nil
+	}
 	remappedVariations, ok := remapCmapVariations(variations, remap)
 	if !ok {
 		return nil, fmt.Errorf("invalid cmap variation glyph remap")
@@ -733,5 +875,6 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 		table["vmtx"] = vmtx
 		binary.BigEndian.PutUint16(table["vhea"][34:], uint16(len(ids)))
 	}
+	normalizeSubsetTables(table, false)
 	return SerializeOTF(table)
 }

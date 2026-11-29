@@ -218,10 +218,10 @@ func richPositionSpans(spans []richSpan, steps []float64, options TextLayout, x 
 	return nil
 }
 
-// richSpanText 将逻辑原文和绝对视觉位置写为标准字符字形映射
-// 入参: chars 行字符, span 塑形片段, format 文字格式, baseline 基线纵坐标
+// richSpanText 将逻辑原文和绝对视觉位置写为标准字符字形映射，仅在偏离默认字符映射或非一对一簇时输出字形变换
+// 入参: chars 行字符, span 塑形片段, format 文字格式, font 字体度量, baseline 基线纵坐标
 // 返回: TextObject 标准文字对象
-func richSpanText(chars []rune, span richSpan, format TextFormat, baseline float64) TextObject {
+func richSpanText(chars []rune, span richSpan, format TextFormat, font FontMetrics, baseline float64) TextObject {
 	text := richTextObject(format)
 	code := TextCode{Value: escapeOFDText(string(chars[span.start:span.end]))}
 	dx, dy := make([]string, 0, len(span.glyphs)), make([]string, 0, len(span.glyphs))
@@ -244,11 +244,17 @@ func richSpanText(chars []rune, span richSpan, format TextFormat, baseline float
 		if end < len(span.glyphs) {
 			next = span.glyphs[end].Cluster
 		}
-		ids := make([]string, end-i)
+		cluster := span.glyphs[i].Cluster
+		codeCount, glyphCount := next-cluster, end-i
+		if codeCount == 1 && glyphCount == 1 && font != nil && span.glyphs[i].Glyph != 0 && span.glyphs[i].Glyph == font.GlyphIndex(chars[span.start+cluster]) {
+			i = end
+			continue
+		}
+		ids := make([]string, glyphCount)
 		for j := i; j < end; j++ {
 			ids[j-i] = strconv.Itoa(int(span.glyphs[j].Glyph))
 		}
-		text.CGTransform = append(text.CGTransform, CGTransform{CodePosition: span.glyphs[i].Cluster, CodeCount: next - span.glyphs[i].Cluster, GlyphCount: end - i, Glyphs: strings.Join(ids, " ")})
+		text.CGTransform = append(text.CGTransform, CGTransform{CodePosition: cluster, CodeCount: codeCount, GlyphCount: glyphCount, Glyphs: strings.Join(ids, " ")})
 		i = end
 	}
 	return text
@@ -557,7 +563,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 						return richLayout{}, fmt.Errorf("rich text position overflow")
 					}
 				}
-				text := richSpanText(chars[from:to], span, format, y+ascent)
+				text := richSpanText(chars[from:to], span, format, metrics[span.owner].font, y+ascent)
 				ink, err := richSpanOutline(span, format, metrics[span.owner], geometry, y+ascent)
 				if err != nil {
 					return richLayout{}, err

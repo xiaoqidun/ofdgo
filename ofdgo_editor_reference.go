@@ -54,10 +54,13 @@ type editorReferenceScan struct {
 	fonts             []*editorFontUsage
 	text              strings.Builder
 	richText          strings.Builder
+	richEntry         strings.Builder
 	currentCustomTag  CustomTag
 	resource          bool
 	capture           bool
 	externalCustomTag bool
+	richHasEntry      bool
+	richHasDirectRef  bool
 	safe              bool
 	seen              bool
 }
@@ -151,7 +154,28 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 		if plain {
 			known = len(s.stack) == 0 && token.Name.Local == "Text" || len(s.stack) == 1 && s.stack[0] == "Text" && token.Name.Local == "ObjectRef"
 		} else if rich {
-			known = len(s.stack) == 0 && token.Name.Local == "RichText" || len(s.stack) == 1 && s.stack[0] == "RichText" && token.Name.Local == "ObjectRef"
+			if len(s.stack) == 0 {
+				known = token.Name.Local == "RichText"
+			} else if len(s.stack) == 1 && s.stack[0] == "RichText" {
+				if token.Name.Local == "Entry" {
+					known = !s.richHasDirectRef && strings.TrimSpace(s.richText.String()) == ""
+					if known {
+						s.richHasEntry = true
+						s.richEntry.Reset()
+					}
+				} else if token.Name.Local == "ObjectRef" {
+					known = !s.richHasEntry
+					if known {
+						s.richHasDirectRef = true
+					}
+				} else {
+					known = false
+				}
+			} else if len(s.stack) == 2 && s.stack[0] == "RichText" && s.stack[1] == "Entry" {
+				known = token.Name.Local == "ObjectRef"
+			} else {
+				known = false
+			}
 		} else if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text") {
 			known = false
 		}
@@ -234,6 +258,13 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 			}
 			if attr.Name.Local != "ID" {
 				s.refs.reference(s.name, s.base, attr.Name.Local, attr.Value, s.resource)
+			} else if s.resource && len(s.stack) == 2 && editorResourceElement(s.stack[1]) == token.Name.Local {
+				if id := editorResourceID(attr.Value); id != "" {
+					if s.refs.definedIDs == nil {
+						s.refs.definedIDs = make(map[string]int)
+					}
+					s.refs.definedIDs[id]++
+				}
 			} else if s.graphicIDs != nil {
 				switch token.Name.Local {
 				case "TextObject", "PathObject", "ImageObject":
@@ -276,7 +307,13 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 		}
 	case xml.CharData:
 		if len(s.stack) == 1 && (s.stack[0] == "RichText" || s.stack[0] == "Text") {
+			if s.stack[0] == "RichText" && s.richHasEntry && len(bytes.Trim(token, " \t\r\n")) != 0 {
+				s.safe = false
+				return false
+			}
 			s.richText.Write(token)
+		} else if len(s.stack) == 2 && s.stack[0] == "RichText" && s.stack[1] == "Entry" {
+			s.richEntry.Write(token)
 		}
 		if len(s.stack) == 0 && len(bytes.Trim(token, " \t\r\n")) != 0 {
 			s.safe = false
@@ -286,6 +323,10 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 			s.text.Write(token)
 		}
 	case xml.EndElement:
+		if len(s.stack) == 0 || s.stack[len(s.stack)-1] != token.Name.Local {
+			s.safe = false
+			return false
+		}
 		ctDepth := s.customTagsDepth()
 		if ctDepth >= 0 && len(s.stack) == ctDepth+3 && s.stack[ctDepth+1] == "CustomTag" && token.Name.Local == "SchemaLoc" {
 			schema := strings.TrimSpace(s.text.String())
@@ -306,15 +347,25 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 			s.currentCustomTag = CustomTag{}
 			s.externalCustomTag = false
 		}
-		if len(s.stack) == 1 && s.stack[0] == "RichText" && !richTextMetadataFontSafe(s.richText.String()) {
-			s.safe = false
-			return false
+		if len(s.stack) == 2 && s.stack[0] == "RichText" && s.stack[1] == "Entry" {
+			if !richTextMetadataFontSafe(s.richEntry.String()) {
+				s.safe = false
+				return false
+			}
+			s.richEntry.Reset()
+		}
+		if len(s.stack) == 1 && s.stack[0] == "RichText" {
+			if s.richHasEntry {
+				if strings.TrimSpace(s.richText.String()) != "" {
+					s.safe = false
+					return false
+				}
+			} else if !richTextMetadataFontSafe(s.richText.String()) {
+				s.safe = false
+				return false
+			}
 		}
 		if len(s.stack) == 1 && s.stack[0] == "Text" && !textMetadataFontSafe(s.richText.String()) {
-			s.safe = false
-			return false
-		}
-		if len(s.stack) == 0 || s.stack[len(s.stack)-1] != token.Name.Local {
 			s.safe = false
 			return false
 		}
@@ -434,6 +485,14 @@ func (r *editorResourceRefs) merge(other *editorResourceRefs) {
 	for target, tags := range other.customTagFiles {
 		for _, tag := range tags {
 			r.addCustomTagFile(target, tag)
+		}
+	}
+	if len(other.definedIDs) != 0 {
+		if r.definedIDs == nil {
+			r.definedIDs = make(map[string]int, len(other.definedIDs))
+		}
+		for id, count := range other.definedIDs {
+			r.definedIDs[id] += count
 		}
 	}
 	r.fontUnsafe = r.fontUnsafe || other.fontUnsafe

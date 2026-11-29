@@ -23,9 +23,11 @@ import (
 	"unicode/utf8"
 )
 
-// cmapSegment cmap表段结构，记录起止字符编码
+// cmapSegment cmap表段结构，记录起止字符编码与压缩模式
 type cmapSegment struct {
 	start, end uint16
+	delta      uint16
+	useArray   bool
 }
 
 // cmapGroup 格式12连续字符映射区间组
@@ -80,16 +82,13 @@ func normalizeCmap(data []byte) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			var table []byte
-			if language > 65535 {
-				table = buildCmapTableFormat12(0, mapping)
-			} else {
-				table = BuildCmapTable(0, mapping)
-			}
-			subtable := table[binary.BigEndian.Uint32(table[8:]):]
-			if binary.BigEndian.Uint16(subtable) == 12 {
+			var subtable []byte
+			codes, needFormat12 := sortedCmapCodes(mapping)
+			if language > 65535 || needFormat12 {
+				subtable = buildCmapFormat12Subtable(buildCmapFormat12Groups(mapping, codes, 0))
 				binary.BigEndian.PutUint32(subtable[8:], language)
 			} else {
+				subtable, _ = tryBuildCmapFormat4Subtable(0, mapping, codes)
 				binary.BigEndian.PutUint16(subtable[4:], uint16(language))
 			}
 			if uint64(len(out))+uint64(len(subtable)) > 1<<32-1 {
@@ -277,18 +276,12 @@ func AddPackedGlyphMapping(mapping map[rune]uint16, numGlyphs uint16) {
 	}
 }
 
-// BuildCmapTable 构建格式4或12字符映射，省略缺字映射
+// BuildCmapTable 构建格式4或格式12字符映射，需格式12且含BMP码点时同步输出双子表
 // 入参: numGlyphs 字形数量, mapping 字符映射
 // 返回: []byte cmap表数据
 func BuildCmapTable(numGlyphs uint16, mapping map[rune]uint16) []byte {
-	if mapping == nil {
-		return buildCmapFormat4Sorted(numGlyphs, nil, nil)
-	}
-	codes, needFormat12 := sortedCmapCodes(mapping)
-	if needFormat12 {
-		return encodeCmapFormat12(mapping, codes, 0)
-	}
-	return buildCmapFormat4Sorted(numGlyphs, mapping, codes)
+	format4, format12 := buildCmapSubtables(numGlyphs, mapping)
+	return assembleCmapTable(format4, format12, nil)
 }
 
 // parseCmapExtended 读取混合字符、扩展数组及常量分组，限制到有效Unicode范围
@@ -568,7 +561,7 @@ func sortedCmapCodes(mapping map[rune]uint16) ([]rune, bool) {
 	codes := make([]rune, 0, len(mapping))
 	needFormat12 := false
 	for r, gid := range mapping {
-		if r < 0 || r > utf8.MaxRune || gid == 0 {
+		if !utf8.ValidRune(r) || gid == 0 {
 			continue
 		}
 		if r >= 0xFFFF {
@@ -578,60 +571,218 @@ func sortedCmapCodes(mapping map[rune]uint16) ([]rune, bool) {
 	}
 	slices.Sort(codes)
 	if !needFormat12 && len(codes) > 0 {
-		segCount := 2
-		for i := 1; i < len(codes); i++ {
-			if codes[i] != codes[i-1]+1 {
-				segCount++
-			}
-		}
-		if 16+segCount*8+len(codes)*2 > 0xFFFF {
+		segs, glyphCount := buildCmapFormat4Segments(mapping, codes)
+		if 16+len(segs)*8+glyphCount*2 > 0xFFFF {
 			needFormat12 = true
 		}
 	}
 	return codes, needFormat12
 }
 
-// buildCmapFormat4Sorted 基于已排序码点一次分配构建格式4字符映射表
-// 入参: numGlyphs 字形数量, mapping 字符映射, codes 已排序BMP码点
+// buildCmapSubtables 按码点范围和容量构建格式4与格式12子表
+// 入参: numGlyphs 字形数量, mapping 字符映射
+// 返回: []byte 格式4子表, []byte 格式12子表
+func buildCmapSubtables(numGlyphs uint16, mapping map[rune]uint16) ([]byte, []byte) {
+	if mapping == nil {
+		sub4, _ := tryBuildCmapFormat4Subtable(numGlyphs, nil, nil)
+		return sub4, nil
+	}
+	codes, needFormat12 := sortedCmapCodes(mapping)
+	if !needFormat12 {
+		if sub4, ok := tryBuildCmapFormat4Subtable(numGlyphs, mapping, codes); ok {
+			return sub4, nil
+		}
+	}
+	format12 := buildCmapFormat12Subtable(buildCmapFormat12Groups(mapping, codes, 0))
+	var format4 []byte
+	bmpEnd := len(codes)
+	for i, r := range codes {
+		if r >= 0xFFFF {
+			bmpEnd = i
+			break
+		}
+	}
+	if bmpEnd > 0 {
+		if sub4, ok := tryBuildCmapFormat4Subtable(numGlyphs, mapping, codes[:bmpEnd]); ok {
+			format4 = sub4
+		}
+	}
+	return format4, format12
+}
+
+// assembleCmapTable 按平台与编码升序组装完整cmap表，共享同内容子表偏移
+// 入参: format4 格式4子表, format12 格式12子表, format14 格式14变体子表
+// 返回: []byte 完整cmap表数据
+func assembleCmapTable(format4, format12, format14 []byte) []byte {
+	numTables := 0
+	if len(format4) > 0 {
+		numTables += 2
+	}
+	if len(format12) > 0 {
+		numTables += 2
+	}
+	if len(format14) > 0 {
+		numTables++
+	}
+	headerLen := 4 + numTables*8
+	off4 := uint32(headerLen)
+	cur := off4 + uint32(len(format4))
+	off12 := cur
+	cur += uint32(len(format12))
+	off14 := cur
+	cur += uint32(len(format14))
+	out := make([]byte, headerLen, int(cur))
+	binary.BigEndian.PutUint16(out[2:], uint16(numTables))
+	pos := 4
+	writeRecord := func(platform, encoding uint16, offset uint32) {
+		binary.BigEndian.PutUint16(out[pos:], platform)
+		binary.BigEndian.PutUint16(out[pos+2:], encoding)
+		binary.BigEndian.PutUint32(out[pos+4:], offset)
+		pos += 8
+	}
+	if len(format4) > 0 {
+		writeRecord(0, 3, off4)
+	}
+	if len(format12) > 0 {
+		writeRecord(0, 4, off12)
+	}
+	if len(format14) > 0 {
+		writeRecord(0, 5, off14)
+	}
+	if len(format4) > 0 {
+		writeRecord(3, 1, off4)
+	}
+	if len(format12) > 0 {
+		writeRecord(3, 10, off12)
+	}
+	out = append(out, format4...)
+	out = append(out, format12...)
+	return append(out, format14...)
+}
+
+// buildSymbolCmapTable 构建Windows符号字体(3, 0)格式4字符映射表
+// 入参: numGlyphs 字形数量, mapping 符号字符映射
 // 返回: []byte cmap表数据
-func buildCmapFormat4Sorted(numGlyphs uint16, mapping map[rune]uint16, codes []rune) []byte {
+func buildSymbolCmapTable(numGlyphs uint16, mapping map[rune]uint16) []byte {
+	var codes []rune
+	if mapping != nil {
+		codes = make([]rune, 0, len(mapping))
+		for r, gid := range mapping {
+			if r >= 0 && r < 0xFFFF && utf8.ValidRune(r) && gid != 0 {
+				codes = append(codes, r)
+			}
+		}
+		slices.Sort(codes)
+	}
+	sub, ok := tryBuildCmapFormat4Subtable(numGlyphs, mapping, codes)
+	if !ok {
+		sub, _ = tryBuildCmapFormat4Subtable(0, map[rune]uint16{}, nil)
+	}
+	out := make([]byte, 12+len(sub))
+	binary.BigEndian.PutUint16(out[2:], 1)
+	binary.BigEndian.PutUint16(out[4:], 3)
+	binary.BigEndian.PutUint16(out[6:], 0)
+	binary.BigEndian.PutUint32(out[8:], 12)
+	copy(out[12:], sub)
+	return out
+}
+
+// buildCmapFormat4Segments 对已排序BMP码点按idDelta与字形数组混合压缩分段
+// 入参: mapping 字符映射, codes 已排序BMP码点
+// 返回: []cmapSegment 含终结段的有序分段, int 字形数组元素数
+func buildCmapFormat4Segments(mapping map[rune]uint16, codes []rune) ([]cmapSegment, int) {
+	var segs []cmapSegment
+	glyphCount := 0
+	var runs []cmapSegment
+	flushShortRuns := func(items []cmapSegment) {
+		if len(items) == 0 {
+			return
+		}
+		totalChars := int(items[len(items)-1].end) - int(items[0].start) + 1
+		if 8*len(items) <= 8+2*totalChars {
+			segs = append(segs, items...)
+			return
+		}
+		segs = append(segs, cmapSegment{start: items[0].start, end: items[len(items)-1].end, useArray: true})
+		glyphCount += totalChars
+	}
+	for i := 0; i < len(codes); {
+		blockEnd := i + 1
+		for blockEnd < len(codes) && codes[blockEnd] == codes[blockEnd-1]+1 {
+			blockEnd++
+		}
+		runs = runs[:0]
+		for j := i; j < blockEnd; {
+			start := uint16(codes[j])
+			delta := mapping[codes[j]] - start
+			end := start
+			j++
+			for j < blockEnd {
+				curr := uint16(codes[j])
+				if mapping[codes[j]]-curr != delta {
+					break
+				}
+				end = curr
+				j++
+			}
+			runs = append(runs, cmapSegment{start: start, end: end, delta: delta})
+		}
+		if len(runs) == 1 {
+			segs = append(segs, runs[0])
+		} else {
+			shortStart := 0
+			for idx, r := range runs {
+				runLen := int(r.end) - int(r.start) + 1
+				isAnchor := runLen >= 8 || (idx == 0 || idx == len(runs)-1) && runLen >= 4
+				if isAnchor {
+					flushShortRuns(runs[shortStart:idx])
+					segs = append(segs, r)
+					shortStart = idx + 1
+				}
+			}
+			flushShortRuns(runs[shortStart:])
+		}
+		i = blockEnd
+	}
+	segs = append(segs, cmapSegment{start: 0xFFFF, end: 0xFFFF, delta: 1})
+	return segs, glyphCount
+}
+
+// tryBuildCmapFormat4Subtable 尝试将BMP码点编码为单个格式4子表
+// 入参: numGlyphs 字形数量, mapping 字符映射, codes 已排序BMP码点
+// 返回: []byte 格式4子表数据, bool 是否在格式4容量上限内
+func tryBuildCmapFormat4Subtable(numGlyphs uint16, mapping map[rune]uint16, codes []rune) ([]byte, bool) {
 	var segs []cmapSegment
 	glyphCount := 0
 	if mapping == nil {
 		if numGlyphs > 0 {
 			segs = append(segs, cmapSegment{start: 0, end: numGlyphs - 1})
 		}
-	} else if len(codes) > 0 {
-		glyphCount = len(codes)
-		start := uint16(codes[0])
-		prev := start
-		for i := 1; i < len(codes); i++ {
-			curr := uint16(codes[i])
-			if curr != prev+1 {
-				segs = append(segs, cmapSegment{start: start, end: prev})
-				start = curr
-			}
-			prev = curr
-		}
-		segs = append(segs, cmapSegment{start: start, end: prev})
+		segs = append(segs, cmapSegment{start: 0xFFFF, end: 0xFFFF, delta: 1})
+	} else {
+		segs, glyphCount = buildCmapFormat4Segments(mapping, codes)
 	}
-	segs = append(segs, cmapSegment{start: 0xFFFF, end: 0xFFFF})
+	if 16+len(segs)*8+glyphCount*2 > 0xFFFF {
+		return nil, false
+	}
+	return buildCmapFormat4SubtableFromSegments(segs, glyphCount, mapping), true
+}
+
+// buildCmapFormat4SubtableFromSegments 按已计算分段序列化格式4子表
+// 入参: segs 含终结段的有序分段, glyphCount 字形数组元素数, mapping 字符映射
+// 返回: []byte 格式4子表数据
+func buildCmapFormat4SubtableFromSegments(segs []cmapSegment, glyphCount int, mapping map[rune]uint16) []byte {
 	segCount := len(segs)
 	searchRange := uint16(1)
 	entrySelector := uint16(0)
-	for searchRange*2 <= uint16(segCount) {
+	for int(searchRange)*2 <= segCount {
 		searchRange *= 2
 		entrySelector++
 	}
 	searchRange *= 2
-	rangeShift := uint16(segCount)*2 - searchRange
+	rangeShift := uint16(segCount*2) - searchRange
 	subLen := 16 + segCount*8 + glyphCount*2
-	out := make([]byte, 12+subLen)
-	binary.BigEndian.PutUint16(out[2:], 1)
-	binary.BigEndian.PutUint16(out[4:], 3)
-	binary.BigEndian.PutUint16(out[6:], 1)
-	binary.BigEndian.PutUint32(out[8:], 12)
-	sub := out[12:]
+	sub := make([]byte, subLen)
 	binary.BigEndian.PutUint16(sub, 4)
 	binary.BigEndian.PutUint16(sub[2:], uint16(subLen))
 	binary.BigEndian.PutUint16(sub[6:], uint16(segCount*2))
@@ -647,11 +798,8 @@ func buildCmapFormat4Sorted(numGlyphs uint16, mapping map[rune]uint16, codes []r
 	for idx, s := range segs {
 		binary.BigEndian.PutUint16(sub[endPos+idx*2:], s.end)
 		binary.BigEndian.PutUint16(sub[startPos+idx*2:], s.start)
-		if s.start == 0xFFFF {
-			binary.BigEndian.PutUint16(sub[deltaPos+idx*2:], 1)
-			continue
-		}
-		if mapping == nil {
+		if !s.useArray {
+			binary.BigEndian.PutUint16(sub[deltaPos+idx*2:], s.delta)
 			continue
 		}
 		offset := (segCount-idx)*2 + glyphIdx*2
@@ -661,28 +809,7 @@ func buildCmapFormat4Sorted(numGlyphs uint16, mapping map[rune]uint16, codes []r
 			glyphIdx++
 		}
 	}
-	return out
-}
-
-// buildCmapTableFormat12 构建cmap表 (Format 12)
-// 入参: numGlyphs 字形数量, mapping 字符映射
-// 返回: []byte cmap表数据
-func buildCmapTableFormat12(numGlyphs uint16, mapping map[rune]uint16) []byte {
-	if mapping == nil {
-		var groups []cmapGroup
-		if numGlyphs > 0 {
-			groups = []cmapGroup{{startChar: 0, endChar: uint32(numGlyphs - 1), startGID: 0}}
-		}
-		return serializeCmapFormat12(groups)
-	}
-	codes := make([]rune, 0, len(mapping))
-	for r, gid := range mapping {
-		if r >= 0 && r <= utf8.MaxRune && gid != 0 {
-			codes = append(codes, r)
-		}
-	}
-	slices.Sort(codes)
-	return encodeCmapFormat12(mapping, codes, 0)
+	return sub
 }
 
 // buildPackedCmapTable 将显式字符映射与字形私有区区间合并编码为cmap表
@@ -704,7 +831,7 @@ func buildPackedCmapTable(numGlyphs uint16, mapping map[rune]uint16) []byte {
 	packEnd := rune(0xF0000) + rune(numGlyphs-1)
 	codes := make([]rune, 0, len(mapping))
 	for r, gid := range mapping {
-		if r >= 0 && r <= utf8.MaxRune && gid != 0 && (r < 0xF0000 || r > packEnd) {
+		if utf8.ValidRune(r) && gid != 0 && (r < 0xF0000 || r > packEnd) {
 			codes = append(codes, r)
 		}
 	}
@@ -712,10 +839,31 @@ func buildPackedCmapTable(numGlyphs uint16, mapping map[rune]uint16) []byte {
 	return encodeCmapFormat12(mapping, codes, numGlyphs-1)
 }
 
-// encodeCmapFormat12 合并已排序显式映射与私有区连续映射区间组并编码为Format 12
+// encodeCmapFormat12 合并已排序显式映射与私有区连续映射区间组并编码，含BMP码点时同步输出格式4子表
 // 入参: mapping 显式字符映射, codes 升序显式码点, maxPackedGID 最大私有映射字形ID
 // 返回: []byte cmap表数据
 func encodeCmapFormat12(mapping map[rune]uint16, codes []rune, maxPackedGID uint16) []byte {
+	format12 := buildCmapFormat12Subtable(buildCmapFormat12Groups(mapping, codes, maxPackedGID))
+	var format4 []byte
+	bmpEnd := len(codes)
+	for i, r := range codes {
+		if r >= 0xFFFF {
+			bmpEnd = i
+			break
+		}
+	}
+	if bmpEnd > 0 {
+		if sub4, ok := tryBuildCmapFormat4Subtable(0, mapping, codes[:bmpEnd]); ok {
+			format4 = sub4
+		}
+	}
+	return assembleCmapTable(format4, format12, nil)
+}
+
+// buildCmapFormat12Groups 合并已排序显式映射与私有区连续映射为格式12区间组
+// 入参: mapping 显式字符映射, codes 升序显式码点, maxPackedGID 最大私有映射字形ID
+// 返回: []cmapGroup 有序区间组
+func buildCmapFormat12Groups(mapping map[rune]uint16, codes []rune, maxPackedGID uint16) []cmapGroup {
 	packCur := uint32(0xF0001)
 	packEnd := uint32(0xF0000) + uint32(maxPackedGID)
 	if maxPackedGID == 0 {
@@ -759,7 +907,7 @@ func encodeCmapFormat12(mapping map[rune]uint16, codes []rune, maxPackedGID uint
 	if packCur <= packEnd {
 		groups = appendCmapGroup(groups, packCur, packEnd, packCur-0xF0000)
 	}
-	return serializeCmapFormat12(groups)
+	return groups
 }
 
 // appendCmapGroup 追加或合并连续递增的Format 12映射区间组
@@ -776,18 +924,11 @@ func appendCmapGroup(groups []cmapGroup, startChar, endChar, startGID uint32) []
 	return append(groups, cmapGroup{startChar: startChar, endChar: endChar, startGID: startGID})
 }
 
-// serializeCmapFormat12 将区间组编码为完整的Format 12字符映射表
+// buildCmapFormat12Subtable 将区间组编码为单个格式12子表
 // 入参: groups 有序区间组
-// 返回: []byte cmap表数据
-func serializeCmapFormat12(groups []cmapGroup) []byte {
-	data := make([]byte, 36+12*len(groups))
-	binary.BigEndian.PutUint16(data[2:], 2)
-	binary.BigEndian.PutUint16(data[6:], 4)
-	binary.BigEndian.PutUint32(data[8:], 20)
-	binary.BigEndian.PutUint16(data[12:], 3)
-	binary.BigEndian.PutUint16(data[14:], 10)
-	binary.BigEndian.PutUint32(data[16:], 20)
-	sub := data[20:]
+// 返回: []byte 格式12子表数据
+func buildCmapFormat12Subtable(groups []cmapGroup) []byte {
+	sub := make([]byte, 16+12*len(groups))
 	binary.BigEndian.PutUint16(sub, 12)
 	binary.BigEndian.PutUint32(sub[4:], uint32(len(sub)))
 	binary.BigEndian.PutUint32(sub[12:], uint32(len(groups)))
@@ -797,5 +938,5 @@ func serializeCmapFormat12(groups []cmapGroup) []byte {
 		binary.BigEndian.PutUint32(sub[position+4:], group.endChar)
 		binary.BigEndian.PutUint32(sub[position+8:], group.startGID)
 	}
-	return data
+	return sub
 }

@@ -112,6 +112,7 @@ type Reader struct {
 	pendingStampKeys          map[string][]string
 	stampCanon                map[string]string
 	stampCanonLen             int
+	uncompactedFonts          bool
 }
 
 // pageContentKey 按页面原文或只读归档路径及解析模式区分缓存，不包含文档资源和区域继承
@@ -1740,22 +1741,23 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		memPages = nil
 	}
 	return &Reader{
-		path:            r.path,
-		zip:             r.zip,
-		encrypted:       r.encryptedSource(),
-		sourceFile:      r.sourceFile,
-		archiveID:       r.archiveID,
-		files:           viewFiles,
-		encryption:      r.encryption,
-		documentIndex:   docIndex,
-		selectedVersion: ver,
-		pageReady:       pageReady,
-		memPages:        memPages,
-		pageContents:    r.pageContents,
-		pageHeaders:     r.pageHeaders,
-		stampSealCache:  stampCache,
-		maxIDCache:      r.maxIDCache,
-		resources:       r.resources,
+		path:             r.path,
+		zip:              r.zip,
+		encrypted:        r.encryptedSource(),
+		sourceFile:       r.sourceFile,
+		archiveID:        r.archiveID,
+		files:            viewFiles,
+		encryption:       r.encryption,
+		documentIndex:    docIndex,
+		selectedVersion:  ver,
+		pageReady:        pageReady,
+		memPages:         memPages,
+		pageContents:     r.pageContents,
+		pageHeaders:      r.pageHeaders,
+		stampSealCache:   stampCache,
+		maxIDCache:       r.maxIDCache,
+		resources:        r.resources,
+		uncompactedFonts: r.uncompactedFonts,
 	}
 }
 

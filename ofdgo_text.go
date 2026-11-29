@@ -472,10 +472,15 @@ func (r *Renderer) fontGlyphRune(fontID string, glyphID int) (rune, bool) {
 	if prepared == nil {
 		return 0, false
 	}
-	if mapped, ok := prepared.CIDs[id]; ok {
-		return mapped, true
+	if prepared.preferCID {
+		if mapped, ok := prepared.CIDs[id]; ok {
+			return mapped, true
+		}
 	}
 	if mapped, ok := prepared.Glyphs[id]; ok {
+		return mapped, true
+	}
+	if mapped, ok := prepared.CIDs[id]; ok {
 		return mapped, true
 	}
 	return 0, false

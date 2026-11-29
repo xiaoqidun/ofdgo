@@ -42,6 +42,7 @@ type editorResourceRefs struct {
 	ids            map[string]bool
 	files          map[string]bool
 	fonts          map[string]*editorFontUsage
+	definedIDs     map[string]int
 	versions       map[string]bool
 	documents      map[string]bool
 	roles          map[string]int
@@ -427,7 +428,8 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 	if e.output != nil && e.output.protected {
 		return nil, nil
 	}
-	if !multiple && len(parts) == 0 && len(retired) == 0 && e.revision == 0 && !prune {
+	needsCompaction := e.source != nil && e.source.mayShrinkResources || readerHasUncompactedFonts(reader)
+	if !multiple && len(parts) == 0 && len(retired) == 0 && e.revision == 0 && !prune && !needsCompaction {
 		return nil, nil
 	}
 	if !multiple && !currentVersioned && !prune && len(retired) == 0 && e.canSkipResourceCompaction(reader) {
@@ -629,7 +631,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 							usage = usageRefs.fonts[id]
 						}
 						charset := node.attr("Charset")
-						unsafe := preserved || refs.fontUnsafe || protectedFiles[location] || protectedFiles[alternate] || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate
+						unsafe := preserved || refs.fontUnsafe || protectedFiles[location] || protectedFiles[alternate] || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate || usageRefs.definedIDs[id] > 1
 						for _, file := range []string{location, alternate} {
 							if fontFiles[file] == nil {
 								fontFiles[file] = newEditorFontUsage()
@@ -738,7 +740,7 @@ func (s *editorSource) recordAppendOnlyFiles(files map[string][]byte) {
 // 入参: reader 原包阅读器
 // 返回: bool 是否允许短路跳过全包资源重扫
 func (e *Editor) canSkipResourceCompaction(reader *Reader) bool {
-	if e.source == nil || reader == nil || e.source.mayShrinkResources {
+	if e.source == nil || reader == nil || e.source.mayShrinkResources || readerHasUncompactedFonts(reader) {
 		return false
 	}
 	if len(e.removedPages) != 0 || len(e.source.retiredAttachments) != 0 || len(e.source.removedAttachments) != 0 {

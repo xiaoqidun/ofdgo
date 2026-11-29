@@ -358,6 +358,14 @@ class BrowserEngine {
 		this.parallelism = engineScheduler.limit;
 	}
 
+	setSource(file) {
+		if (this.closed || !(file instanceof Blob)) return;
+		this.primary.postMessage({type:"source", file});
+		if (this.source) this.source.file = file;
+		if (this.pageSource) this.pageSource.file = file;
+		for (const slot of [...this.slots]) this.closeSlot(slot);
+	}
+
 	setForeground(foreground) {
 		this.foreground = !!foreground;
 		this.primary.setForeground(this.foreground);

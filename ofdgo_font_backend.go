@@ -123,6 +123,7 @@ type PreparedFont struct {
 	ResolvedFont
 	Glyphs     map[uint16]rune
 	CIDs       map[uint16]rune
+	preferCID  bool
 	definition *Font
 }
 
@@ -222,7 +223,7 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 		}
 		content, err := r.fontPreparations.load(ctx, key, func() (PreparedFont, int, error) {
 			out := PreparedFont{ResolvedFont: ResolvedFont{Data: resolved.Data}, CIDs: basefont.GetCFFCIDRuneMap(resolved.Data)}
-			if _, data, mapping, _, fixErr := basefont.FixDataAggressive(resolved.Data, true, true); fixErr == nil {
+			if _, data, mapping, missingCmap, fixErr := basefont.FixDataAggressive(resolved.Data, true, true); fixErr == nil {
 				out.Data = data
 				if mapping != nil {
 					out.Glyphs = make(map[uint16]rune)
@@ -236,6 +237,20 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 							out.Glyphs[glyph] = character
 						}
 					}
+					if cidToGID := basefont.CFFCIDToGID(resolved.Data); len(cidToGID) > 0 {
+						cids := make(map[uint16]rune, len(cidToGID))
+						for cid, gid := range cidToGID {
+							if mapped, ok := out.Glyphs[gid]; ok {
+								cids[cid] = mapped
+							}
+						}
+						out.CIDs = cids
+						if missingCmap {
+							out.preferCID = true
+						} else if tables, err := basefont.FileTables(resolved.Data, 0); err != nil || len(basefont.ParseCmapMappings(tables["cmap"])) == 0 {
+							out.preferCID = true
+						}
+					}
 				}
 			}
 			out.digest = r.fontDigest(out.Data)
@@ -245,7 +260,7 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 		if err != nil {
 			return nil, err
 		}
-		prepared.Data, prepared.Glyphs, prepared.CIDs, prepared.digest = content.Data, content.Glyphs, content.CIDs, content.digest
+		prepared.Data, prepared.Glyphs, prepared.CIDs, prepared.preferCID, prepared.digest = content.Data, content.Glyphs, content.CIDs, content.preferCID, content.digest
 	}
 	r.preparedFonts[id] = prepared
 	if origID != id {

@@ -90,10 +90,17 @@ func fontCleanupDirectory(input io.Reader, size uint64) (bool, error) {
 // 入参: ctx 取消上下文, parts 输出修改, removed 待删除条目, generated 本次编码的页面引用
 // 返回: error 读取、结构或取消错误
 func (e *Editor) compactPackageFonts(ctx context.Context, parts map[string][]byte, removed map[string]bool, generated map[string]editorGeneratedReferences) error {
+	return e.compactPackageFontsWithConverged(ctx, parts, removed, generated, nil, false)
+}
+
+// compactPackageFontsWithConverged 清理无引用字体并按已收敛哈希集补齐多文档及历史版本的字体裁剪
+// 入参: ctx 取消上下文, parts 输出修改, removed 待删除条目, generated 本次编码的页面引用, compressedFonts 已在压缩阶段成功裁剪的字体哈希, forceMultiDoc 多文档压缩回退后是否强制执行字体裁剪
+// 返回: error 读取、结构或取消错误
+func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map[string][]byte, removed map[string]bool, generated map[string]editorGeneratedReferences, compressedFonts map[[32]byte]bool, forceMultiDoc bool) error {
 	reader := e.source.reader
 	versioned := reader.packageVersioned()
 	if !versioned {
-		if reader.DocumentCount() <= 1 || e.backends.FontResources == nil || e.output != nil && e.output.options.Mode != CompressionUnchanged {
+		if reader.DocumentCount() <= 1 || e.backends.FontResources == nil || !forceMultiDoc && e.output != nil && e.output.options.Mode != CompressionUnchanged {
 			return nil
 		}
 	}
@@ -214,7 +221,7 @@ func (e *Editor) compactPackageFonts(ctx context.Context, parts map[string][]byt
 	if err := pruneUnreferencedFiles(ctx, view, slices.Collect(maps.Keys(candidates))...); err != nil {
 		return err
 	}
-	if err := e.subsetPackageFonts(ctx, view, parts, removed, generated, protectedFiles); err != nil {
+	if err := e.subsetPackageFonts(ctx, view, parts, removed, generated, protectedFiles, compressedFonts); err != nil {
 		return err
 	}
 	for name, data := range view.files {
@@ -270,9 +277,9 @@ func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, e
 }
 
 // subsetPackageFonts 按文档作用域收集用字，复用引用缓存并跳过已裁剪收敛及受签章保护字体
-// 入参: ctx 取消上下文, view 独立输出快照, parts 前序输出改动, removed 待删除条目, generated 本次编码的页面引用, protectedFiles 受签章保护的文件路径
+// 入参: ctx 取消上下文, view 独立输出快照, parts 前序输出改动, removed 待删除条目, generated 本次编码的页面引用, protectedFiles 受签章保护的文件路径, compressedFonts 压缩阶段已裁剪收敛的字体哈希
 // 返回: error 读取、裁剪或取消错误
-func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map[string][]byte, removed map[string]bool, generated map[string]editorGeneratedReferences, protectedFiles map[string]bool) error {
+func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map[string][]byte, removed map[string]bool, generated map[string]editorGeneratedReferences, protectedFiles map[string]bool, compressedFonts map[[32]byte]bool) error {
 	if e.backends.FontResources == nil {
 		return nil
 	}
@@ -323,13 +330,7 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 			converged[sha256.Sum256(resource.subset.data)] = true
 		}
 	}
-	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
-		for name, data := range parts {
-			if usage[name] != nil && e.source.reader.fileNames[name] && len(data) != 0 {
-				converged[sha256.Sum256(data)] = true
-			}
-		}
-	}
+	maps.Copy(converged, compressedFonts)
 	var cache editorSourceFontCache
 	orderedNames := slices.Sorted(maps.Keys(usage))
 	type packageFontEntry struct {

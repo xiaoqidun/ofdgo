@@ -280,11 +280,17 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 				if end < len(glyphs) {
 					next = glyphs[end].Cluster
 				}
-				ids := make([]string, end-j)
+				cluster := glyphs[j].Cluster
+				codeCount, glyphCount := next-cluster, end-j
+				if codeCount == 1 && glyphCount == 1 && metrics != nil && glyphs[j].Glyph != 0 && glyphs[j].Glyph == metrics.GlyphIndex(chars[cluster]) {
+					j = end
+					continue
+				}
+				ids := make([]string, glyphCount)
 				for k := j; k < end; k++ {
 					ids[k-j] = strconv.Itoa(int(glyphs[k].Glyph))
 				}
-				transforms = append(transforms, CGTransform{CodePosition: offset + glyphs[j].Cluster, CodeCount: next - glyphs[j].Cluster, GlyphCount: end - j, Glyphs: strings.Join(ids, " ")})
+				transforms = append(transforms, CGTransform{CodePosition: offset + cluster, CodeCount: codeCount, GlyphCount: glyphCount, Glyphs: strings.Join(ids, " ")})
 				j = end
 			}
 			codes = append(codes, code)

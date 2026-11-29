@@ -402,13 +402,15 @@ func GetCFFCIDRuneMap(data []byte) map[uint16]rune {
 	if !ok || registry == "" {
 		return nil
 	}
-	mapping := cffCharsetMapping(cffData, sids, registry, ordering, stringIndexOff)
 	var gidRunes map[uint16]rune
-	if len(mapping) != 0 {
-		gidRunes = make(map[uint16]rune, len(mapping))
-		for run, gid := range mapping {
-			if run != PackedGlyphRune(gid) {
-				gidRunes[gid] = run
+	if !hasUsableSFNTCmap(data) {
+		mapping := cffCharsetMapping(cffData, sids, registry, ordering, stringIndexOff)
+		if len(mapping) != 0 {
+			gidRunes = make(map[uint16]rune, len(mapping))
+			for run, gid := range mapping {
+				if run != PackedGlyphRune(gid) {
+					gidRunes[gid] = run
+				}
 			}
 		}
 	}
@@ -427,6 +429,21 @@ func GetCFFCIDRuneMap(data []byte) map[uint16]rune {
 		return nil
 	}
 	return result
+}
+
+// hasUsableSFNTCmap 判断SFNT字体是否自带非空的可用Unicode字符映射表
+// 入参: data 字体数据
+// 返回: bool 是否含有效字符映射
+func hasUsableSFNTCmap(data []byte) bool {
+	if isBareCFFData(data) || len(data) < 12 {
+		return false
+	}
+	tables, err := FileTables(data, 0)
+	if err != nil {
+		return false
+	}
+	cmap := tables["cmap"]
+	return hasUsableCmap(cmap) && len(ParseCmapMappings(cmap)) > 0
 }
 
 // CFFCIDToGID 返回CID编码CFF字体的CID到GID反查表，非CID字体返回nil
@@ -905,6 +922,7 @@ func encodeSanitizedCIDCFF(header, names []byte, dict cffDict, ros []float64, st
 	}
 	delete(dict, 18)
 	dict[1230] = ros
+	dict[1234] = []float64{float64(numGlyphs)}
 	nLeft := numGlyphs - 2
 	charset := []byte{2, 0, 1, byte(nLeft >> 8), byte(nLeft)}
 	fdSelect := []byte{3, 0, 1, 0, 0, 0, byte(numGlyphs >> 8), byte(numGlyphs)}

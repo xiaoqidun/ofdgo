@@ -1560,7 +1560,7 @@ func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorX
 	all.ResetCrop = object.Type == "ImageObject" && object.state.crop != nil
 	origin := e.objectOrigin(id)
 	if origin == nil {
-		all.TextContent = all.Reflow
+		all.TextContent = all.Reflow && (object.TextObject.layout != nil || len(object.TextObject.CGTransform) == 0 && !textHasComplexHorizontalOffsets(object.TextObject))
 		all.RewriteText = object.Type == "TextObject"
 		all.Stretch = object.Type == "ImageObject"
 		all.ReplaceImage = object.Type == "ImageObject"
@@ -1611,7 +1611,7 @@ func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorX
 		all.FitImage = err == nil
 	}
 	if object.Type == "TextObject" {
-		all.TextContent = all.Update && object.TextObject.ReadDirection == 0 && object.TextObject.CharDirection == 0 && (all.LayoutKnown || len(object.TextObject.CGTransform) == 0)
+		all.TextContent = all.Update && object.TextObject.ReadDirection == 0 && object.TextObject.CharDirection == 0 && (all.LayoutKnown || len(object.TextObject.CGTransform) == 0 && !textHasComplexHorizontalOffsets(object.TextObject))
 		all.RewriteText = all.TextContent
 		if !all.RewriteText {
 			text := object.TextObject

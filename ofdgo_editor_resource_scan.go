@@ -75,7 +75,7 @@ func scanEditorResourceFiles(ctx context.Context, reader *Reader, parts map[stri
 // 入参: ctx 取消上下文, reader 原包, parts 输出改动, generated 自产引用, names 范围, retired 待淘汰路径, progress 进度, collect 是否保留文件引用, cache 本次扫描缓存, sourceReader 不可变原包阅读器, sourceCache 原包级只读扫描缓存
 // 返回: *editorResourceRefs 全部引用, []string 资源索引, map[string]*editorResourceRefs 文件引用, bool 是否可优化, error 读取或取消错误
 func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, parts map[string][]byte, generated map[string]editorGeneratedReferences, names, retired map[string]bool, progress editorProgress, collect bool, cache *renderCache[editorScanKey, editorScanValue], sourceReader *Reader, sourceCache *renderCache[editorSourceScanKey, editorScanValue]) (*editorResourceRefs, []string, map[string]*editorResourceRefs, bool, error) {
-	refs := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage), roles: make(map[string]int), documents: make(map[string]bool), versions: make(map[string]bool)}
+	refs := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage), definedIDs: make(map[string]int), roles: make(map[string]int), documents: make(map[string]bool), versions: make(map[string]bool)}
 	var resources []string
 	var references map[string]*editorResourceRefs
 	if collect {
@@ -388,6 +388,8 @@ func resourceReferenceScopes(ctx context.Context, documents map[string]bool, res
 		queue := []string{entry}
 		refs := &editorResourceRefs{ids: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
 		definitions := make(map[string]*editorResourceRefs)
+		definedCounts := make(map[string]int)
+		conflictIDs := make(map[string]bool)
 		for position := 0; position < len(queue); position++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -400,11 +402,22 @@ func resourceReferenceScopes(ctx context.Context, documents map[string]bool, res
 			used[name] = true
 			if selected == "" || selected == entry {
 				refs.merge(&editorResourceRefs{ids: source.ids, fonts: source.fonts})
+				for id, count := range source.definedIDs {
+					definedCounts[id] += count
+					if definedCounts[id] > 1 {
+						conflictIDs[id] = true
+					}
+				}
 				for id, definition := range source.definitions {
 					if definitions[id] != nil {
-						return nil, nil
+						conflictIDs[id] = true
+						merged := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+						merged.merge(definitions[id])
+						merged.merge(definition)
+						definitions[id] = merged
+					} else {
+						definitions[id] = definition
 					}
-					definitions[id] = definition
 				}
 			}
 			for target, role := range source.roles {
@@ -422,6 +435,12 @@ func resourceReferenceScopes(ctx context.Context, documents map[string]bool, res
 		}
 		if selected != "" && selected != entry {
 			continue
+		}
+		for id := range conflictIDs {
+			refs.fontUsage(id).unsafe = true
+			if len(definitions) != 0 {
+				refs.ids[id] = true
+			}
 		}
 		var pending []string
 		if len(definitions) != 0 {
@@ -512,6 +531,9 @@ func (v editorScanValue) memorySize() int {
 		}
 	}
 	for key := range v.refs.roles {
+		cost += 64 + len(key)
+	}
+	for key := range v.refs.definedIDs {
 		cost += 64 + len(key)
 	}
 	for key, tags := range v.refs.customTagFiles {

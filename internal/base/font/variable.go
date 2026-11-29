@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 )
 
@@ -35,7 +36,7 @@ func variableSFNTSubsettable(sfnt *SFNT) bool {
 		int(binary.BigEndian.Uint16(gvar[4:])) == axes && binary.BigEndian.Uint16(gvar[12:]) == sfnt.NumGlyphs()
 }
 
-// subsetVariableSFNTFont 保留字形编号及可变轴，仅裁剪未使用的轮廓和字形变化数据
+// subsetVariableSFNTFont 保留字形编号、可变轴、布局表与变体映射，仅裁剪未使用的轮廓和字形变化数据
 // 入参: sfnt 已解析字体, glyphs 使用的字形
 // 返回: []byte 字体子集, error 字形或变化表错误
 func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
@@ -44,6 +45,7 @@ func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 	}
 	usage := newUsage()
 	usage.Glyphs[0] = true
+	mapping := make(map[rune]uint16)
 	for _, gid := range glyphs {
 		if gid >= sfnt.NumGlyphs() {
 			return nil, fmt.Errorf("variable font glyph index out of range")
@@ -51,8 +53,21 @@ func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 		usage.Glyphs[gid] = true
 		for _, char := range sfnt.glyphCharacters(gid) {
 			usage.Characters[char] = true
+			if gid != 0 {
+				mapping[char] = gid
+			}
 		}
 	}
+	var variations []byte
+	symbolFont := sfnt.isSymbolFont()
+	if !symbolFont && sfnt.hasCmapVariations {
+		var ok bool
+		variations, ok = subsetCmapVariationsForGlyphs(sfnt.Tables["cmap"], usage.Characters, usage.Glyphs, sfnt.NumGlyphs())
+		if !ok {
+			return nil, fmt.Errorf("invalid cmap variation table")
+		}
+	}
+	retainLayout := retainSFNTSubstitutions(sfnt.Tables["GSUB"], usage.Glyphs, sfnt.NumGlyphs())
 	dependencies, err := sfnt.glyphDependencies(slices.Collect(maps.Keys(usage.Glyphs))...)
 	if err != nil {
 		return nil, err
@@ -60,17 +75,24 @@ func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 	for _, dependency := range dependencies {
 		usage.Glyphs[dependency] = true
 	}
-	mapping := make(map[rune]uint16, len(usage.Characters))
-	for char := range usage.Characters {
-		mapping[char] = sfnt.GlyphIndex(char)
-	}
 	table := make(map[string][]byte)
-	for _, tag := range []string{"head", "hhea", "hmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "cvt ", "fpgm", "prep", "gasp", "vhea", "vmtx"} {
+	for _, tag := range []string{"head", "hhea", "hmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "cvt ", "fpgm", "prep", "gasp", "vhea", "vmtx", "kern"} {
 		if data := sfnt.Tables[tag]; data != nil {
 			table[tag] = data
 		}
 	}
-	table["cmap"] = BuildCmapTable(sfnt.NumGlyphs(), mapping)
+	if retainLayout {
+		for _, tag := range []string{"GSUB", "GPOS", "GDEF"} {
+			if data := sfnt.Tables[tag]; data != nil {
+				table[tag] = data
+			}
+		}
+	}
+	if symbolFont {
+		table["cmap"] = buildSymbolCmapTable(sfnt.NumGlyphs(), mapping)
+	} else {
+		table["cmap"] = buildCmapWithVariations(sfnt.NumGlyphs(), mapping, variations)
+	}
 	valid := true
 	for id := 0; id < int(sfnt.NumGlyphs()); id++ {
 		if _, err := trueTypeGlyphData(table, uint16(id)); err != nil {
@@ -107,6 +129,9 @@ func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 					}
 				}
 			}
+			if len(glyf) == 0 {
+				glyf = []byte{0, 0}
+			}
 			if len(glyf)+len(loca) < len(table["glyf"])+len(table["loca"]) {
 				head := make([]byte, len(table["head"]))
 				copy(head, table["head"])
@@ -125,6 +150,7 @@ func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 			table[tag] = data
 		}
 	}
+	normalizeSubsetTables(table, false)
 	return SerializeOTF(table)
 }
 
@@ -156,13 +182,8 @@ func subsetGlyphVariations(data []byte, glyphs map[uint16]bool) ([]byte, error) 
 		}
 		return uint64(binary.BigEndian.Uint32(data[20+index*4:]))
 	}
-	output := make([]byte, 20+(count+1)*4)
-	copy(output, data[:20])
-	binary.BigEndian.PutUint16(output[14:], 1)
-	binary.BigEndian.PutUint32(output[8:], uint32(len(output)))
-	output = append(output, data[shared:shared+sharedSize]...)
-	base := len(output)
-	binary.BigEndian.PutUint32(output[16:], uint32(base))
+	var totalVarSize uint64
+	allEven := true
 	for gid := range count {
 		first, last := readOffset(gid), readOffset(gid+1)
 		if last < first || last > uint64(len(data))-start {
@@ -171,11 +192,54 @@ func subsetGlyphVariations(data []byte, glyphs map[uint16]bool) ([]byte, error) 
 		if last > first && sharedSize != 0 && start+first < shared+sharedSize && shared < start+last {
 			return nil, fmt.Errorf("overlapping gvar glyph and shared tuple data")
 		}
-		binary.BigEndian.PutUint32(output[20+gid*4:], uint32(len(output)-base))
+		if glyphs[uint16(gid)] && last > first {
+			segLen := last - first
+			totalVarSize += segLen
+			if segLen%2 != 0 {
+				allEven = false
+			}
+		}
+	}
+	outFlags := uint16(1)
+	outWidth := 4
+	if allEven && totalVarSize <= 0x1fffe {
+		outFlags = 0
+		outWidth = 2
+	}
+	headerSize := uint64(20 + (count+1)*outWidth)
+	outSharedOffset := uint32(0)
+	if tuples > 0 && sharedSize > 0 {
+		outSharedOffset = uint32(headerSize)
+	}
+	base := headerSize + sharedSize
+	if base+totalVarSize > math.MaxUint32 {
+		return nil, fmt.Errorf("gvar table too large")
+	}
+	output := make([]byte, int(headerSize), int(base+totalVarSize))
+	copy(output, data[:20])
+	binary.BigEndian.PutUint32(output[8:], outSharedOffset)
+	binary.BigEndian.PutUint16(output[14:], outFlags)
+	binary.BigEndian.PutUint32(output[16:], uint32(base))
+	if sharedSize > 0 {
+		output = append(output, data[shared:shared+sharedSize]...)
+	}
+	for gid := range count {
+		cur := len(output) - int(base)
+		if outWidth == 2 {
+			binary.BigEndian.PutUint16(output[20+gid*2:], uint16(cur/2))
+		} else {
+			binary.BigEndian.PutUint32(output[20+gid*4:], uint32(cur))
+		}
 		if glyphs[uint16(gid)] {
+			first, last := readOffset(gid), readOffset(gid+1)
 			output = append(output, data[start+first:start+last]...)
 		}
 	}
-	binary.BigEndian.PutUint32(output[20+count*4:], uint32(len(output)-base))
+	finalOff := len(output) - int(base)
+	if outWidth == 2 {
+		binary.BigEndian.PutUint16(output[20+count*2:], uint16(finalOff/2))
+	} else {
+		binary.BigEndian.PutUint32(output[20+count*4:], uint32(finalOff))
+	}
 	return output, nil
 }

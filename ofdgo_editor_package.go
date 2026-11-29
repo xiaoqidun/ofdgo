@@ -225,8 +225,14 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		delete(usedFiles, reader.ResPath(name))
 	}
 	resourceFiles := slices.Sorted(maps.Keys(usedFiles))
-	if len(fonts)+len(images)+len(spaces) != 0 {
-		data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) { x.resources(fonts, images, spaces) })
+	var pendingFonts []editorResource
+	for _, resource := range fonts {
+		if resource.name == "" || !reader.fileNames[resource.name] {
+			pendingFonts = append(pendingFonts, resource)
+		}
+	}
+	if len(pendingFonts)+len(images)+len(spaces) != 0 {
+		data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) { x.resources(pendingFonts, images, spaces) })
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -237,7 +243,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		if added {
 			resourceFiles = append(resourceFiles, resourcePath)
 		}
-		for _, resource := range append(fonts, images...) {
+		for _, resource := range append(pendingFonts, images...) {
 			if resource.name != "" {
 				parts[resource.name] = resource.data
 			}
@@ -1176,9 +1182,14 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 	if err != nil {
 		return 0, err
 	}
-	if err := e.compressResourceReferences(parts, reader, removed, generated); err != nil {
+	var compressedFonts map[[32]byte]bool
+	if compressing {
+		compressedFonts = make(map[[32]byte]bool)
+	}
+	if err := e.compressResourceReferencesWithConverged(parts, reader, removed, generated, compressedFonts); err != nil {
 		return 0, err
 	}
+	multiDocFallback := false
 	if currentVersioned {
 		if guardVersioned && hasOutputChange(baseParts, nil, parts, removed) {
 			trialRemoved := maps.Clone(removed)
@@ -1192,6 +1203,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 				if err != nil {
 					return 0, err
 				}
+				compressedFonts = nil
 			} else {
 				parts = trialParts
 				removed = trialRemoved
@@ -1214,9 +1226,11 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 			if err != nil {
 				return 0, err
 			}
+			compressedFonts = nil
+			multiDocFallback = true
 		}
 	}
-	if err := e.compactPackageFonts(ctx, parts, removed, generated); err != nil {
+	if err := e.compactPackageFontsWithConverged(ctx, parts, removed, generated, compressedFonts, multiDocFallback); err != nil {
 		return 0, err
 	}
 	if len(parts) != 0 || len(removed) != 0 || e.output != nil && e.output.options.Mode != CompressionUnchanged && !e.output.protected {
@@ -1374,11 +1388,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 					}
 				}
 				method := uint16(zip.Store)
-				if compress {
-					if !isPrecompressedOutputExt(name) {
-						method = zip.Deflate
-					}
-				} else if strings.HasSuffix(strings.ToLower(name), ".xml") {
+				if !isPrecompressedOutputExt(name) {
 					method = zip.Deflate
 				}
 				header := zip.FileHeader{Name: name, Method: method}
@@ -1404,7 +1414,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 	}
 	for _, name := range slices.Sorted(maps.Keys(remaining)) {
 		method := uint16(zip.Store)
-		if strings.HasSuffix(strings.ToLower(name), ".xml") {
+		if !isPrecompressedOutputExt(name) {
 			method = zip.Deflate
 		}
 		header := zip.FileHeader{Name: name, Method: method}

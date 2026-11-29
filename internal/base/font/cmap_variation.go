@@ -50,10 +50,10 @@ func HasCmapVariations(data []byte) bool {
 	return false
 }
 
-// subsetCmapVariations 裁剪Unicode变体映射，将非默认变体的字形加入保留集合
-// 入参: data 字符映射表, chars 使用字符, glyphs 保留字形, count 字形总数
-// 返回: []byte 格式14子表，无变体时为空, bool 映射是否有效
-func subsetCmapVariations(data []byte, chars map[rune]bool, glyphs map[uint16]bool, count uint16) ([]byte, bool) {
+// extractCmapVariationSubtable 校验并提取cmap表中的格式14变体子表
+// 入参: data 字符映射表
+// 返回: []byte 格式14子表，无变体时为nil, bool cmap结构是否有效
+func extractCmapVariationSubtable(data []byte) ([]byte, bool) {
 	if len(data) < 4 {
 		return nil, false
 	}
@@ -80,16 +80,35 @@ func subsetCmapVariations(data []byte, chars map[rune]bool, glyphs map[uint16]bo
 		}
 		source = data[offset : offset+length]
 	}
-	if source == nil {
-		return nil, true
+	return source, true
+}
+
+// subsetCmapVariations 裁剪Unicode变体映射，将非默认变体的字形加入保留集合
+// 入参: data 字符映射表, chars 使用字符, glyphs 保留字形, count 字形总数
+// 返回: []byte 格式14子表，无变体时为空, bool 映射是否有效
+func subsetCmapVariations(data []byte, chars map[rune]bool, glyphs map[uint16]bool, count uint16) ([]byte, bool) {
+	source, ok := extractCmapVariationSubtable(data)
+	if !ok || source == nil {
+		return nil, ok
 	}
-	return subsetCmapVariationTable(source, chars, glyphs, count)
+	return subsetCmapVariationTable(source, chars, glyphs, count, false)
+}
+
+// subsetCmapVariationsForGlyphs 按保留字符与字形集合裁剪Unicode变体映射，保留关联选择符
+// 入参: data 字符映射表, chars 使用的基础字符, glyphs 保留字形, count 字形总数
+// 返回: []byte 格式14子表，无变体时为空, bool 映射是否有效
+func subsetCmapVariationsForGlyphs(data []byte, chars map[rune]bool, glyphs map[uint16]bool, count uint16) ([]byte, bool) {
+	source, ok := extractCmapVariationSubtable(data)
+	if !ok || source == nil {
+		return nil, ok
+	}
+	return subsetCmapVariationTable(source, chars, glyphs, count, true)
 }
 
 // subsetCmapVariationTable 按使用字符筛选默认及非默认变体，保持选择符和映射有序
-// 入参: data 格式14子表, chars 使用字符, glyphs 保留字形, count 字形总数
+// 入参: data 格式14子表, chars 使用字符, glyphs 保留字形, count 字形总数, matchAllSelectors 是否保留全部关联选择符
 // 返回: []byte 裁剪后的子表, bool 子表是否有效
-func subsetCmapVariationTable(data []byte, chars map[rune]bool, glyphs map[uint16]bool, count uint16) ([]byte, bool) {
+func subsetCmapVariationTable(data []byte, chars map[rune]bool, glyphs map[uint16]bool, count uint16, matchAllSelectors bool) ([]byte, bool) {
 	n := uint64(binary.BigEndian.Uint32(data[6:]))
 	header := 10 + n*11
 	if header > uint64(len(data)) {
@@ -119,13 +138,13 @@ func subsetCmapVariationTable(data []byte, chars map[rune]bool, glyphs map[uint1
 			return nil, false
 		}
 		previous = selector
-		if !chars[selector] {
+		if !matchAllSelectors && !chars[selector] {
 			continue
 		}
 		defaults := subsetCmapDefaultVariations(record.DefaultUVS.Ranges, used)
 		var alternatives []byte
 		for _, entry := range record.NonDefaultUVS.Ranges {
-			if chars[cmapVariationRune(entry.UnicodeValue)] {
+			if chars[cmapVariationRune(entry.UnicodeValue)] || matchAllSelectors && glyphs[uint16(entry.GlyphID)] {
 				alternatives = append(alternatives, entry.UnicodeValue[:]...)
 				alternatives = binary.BigEndian.AppendUint16(alternatives, uint16(entry.GlyphID))
 				glyphs[uint16(entry.GlyphID)] = true
@@ -234,30 +253,12 @@ func cmapVariationRune(value [3]byte) rune {
 	return rune(value[0])<<16 | rune(value[1])<<8 | rune(value[2])
 }
 
-// buildCmapWithVariations 在生成的Unicode映射中插入格式14记录，保持编码记录有序
+// buildCmapWithVariations 在生成的Unicode映射中插入格式14记录，保持编码记录有序并支持双子表
 // 入参: count 字形总数, mapping 字符映射, variations 格式14子表
 // 返回: []byte 字符映射表
 func buildCmapWithVariations(count uint16, mapping map[rune]uint16, variations []byte) []byte {
-	base := BuildCmapTable(count, mapping)
-	if len(variations) == 0 {
-		return base
-	}
-	payload := base[binary.BigEndian.Uint32(base[8:]):]
-	out := make([]byte, 28, 28+len(payload)+len(variations))
-	binary.BigEndian.PutUint16(out[2:], 3)
-	encoding := uint16(3)
-	if binary.BigEndian.Uint16(payload) == 12 {
-		encoding = 4
-	}
-	binary.BigEndian.PutUint16(out[6:], encoding)
-	binary.BigEndian.PutUint32(out[8:], 28)
-	binary.BigEndian.PutUint16(out[14:], 5)
-	binary.BigEndian.PutUint32(out[16:], uint32(28+len(payload)))
-	last := 4 + 8*(int(binary.BigEndian.Uint16(base[2:]))-1)
-	copy(out[20:28], base[last:last+8])
-	binary.BigEndian.PutUint32(out[24:], 28)
-	out = append(out, payload...)
-	return append(out, variations...)
+	format4, format12 := buildCmapSubtables(count, mapping)
+	return assembleCmapTable(format4, format12, variations)
 }
 
 // remapCmapVariations 按新字形映射表重写格式14非默认变体的字形编号

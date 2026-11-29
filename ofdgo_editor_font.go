@@ -31,6 +31,9 @@ import (
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
+// editorSessionNewFontMark 标记当前会话新增的嵌入字体资源，供快照降级扫描识别
+const editorSessionNewFontMark = "SessionNewFont"
+
 // editorFontUsage 汇总原文档字体的字符、显式字形及无法确定的引用
 type editorFontUsage struct {
 	chars  map[rune]bool
@@ -211,15 +214,29 @@ func expandEditorFontGlyphs(sfnt *basefont.SFNT, data []byte, source map[uint16]
 	return glyphs, true
 }
 
-// subsetEditorFontData 在保留原编号或存在格式14变体映射时优先传入字符集合裁剪，默认后端直接复用已解析字体
+// hasUnicodeVariationSelectors 判断字符集合是否包含Unicode变体选择符
+// 入参: chars 待检查字符切片
+// 返回: bool 是否含变体选择符
+func hasUnicodeVariationSelectors(chars []rune) bool {
+	for _, char := range chars {
+		if char >= 0x180B && char <= 0x180D || char == 0x180F || char >= 0xFE00 && char <= 0xFE0F || char >= 0xE0100 && char <= 0xE01EF {
+			return true
+		}
+	}
+	return false
+}
+
+// subsetEditorFontData 在保留原编号或字符含变体选择符时优先传入字符集合裁剪，默认后端直接复用已解析字体
 // 入参: ctx 取消上下文, backend 字体资源后端, sfnt 已解析字体，可为空, data 字体字节, chars 排序后字符, explicit 显式字形, ids 全部字形, preserve 是否保留原编号
 // 返回: []byte 字体子集, error 裁剪或取消错误
 func subsetEditorFontData(ctx context.Context, backend FontResourceBackend, sfnt *basefont.SFNT, data []byte, chars []rune, explicit, ids []uint16, preserve bool) ([]byte, error) {
 	hasVariations := false
-	if sfnt != nil {
-		hasVariations = sfnt.HasCmapVariations()
-	} else {
-		hasVariations = basefont.HasCmapVariations(data)
+	if len(chars) > 0 && hasUnicodeVariationSelectors(chars) {
+		if sfnt != nil {
+			hasVariations = sfnt.HasCmapVariations()
+		} else {
+			hasVariations = basefont.HasCmapVariations(data)
+		}
 	}
 	useParsed := sfnt != nil && isDefaultFontResourceBackend(backend)
 	if len(chars) > 0 && (preserve || hasVariations) {
@@ -660,9 +677,10 @@ func (e *Editor) addFontResource(parsed *FontResource, checksum [32]byte) (strin
 	definition := parsed.Font
 	definition.ID = id
 	resource := editorResource{
-		name: e.packageName("Res/Fonts/Font_" + id + parsed.Extension),
-		data: parsed.Data,
-		font: &definition,
+		name:       e.packageName("Res/Fonts/Font_" + id + parsed.Extension),
+		data:       parsed.Data,
+		font:       &definition,
+		drawSource: editorSessionNewFontMark,
 	}
 	resource.font.FontFile = "/" + resource.name
 	e.resources = append(e.resources, resource)
@@ -752,31 +770,50 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 			return nil, ctx.Err()
 		}
 	}
-	refs, resources, references, safe, err := scanEditorResources(ctx, view, view.files, nil, maps.Clone(view.fileNames), progress, true)
-	if err != nil || !safe {
-		return nil, err
-	}
-	scoped, err := resourceReferenceScopes(ctx, refs.documents, resources, references, "")
-	if err != nil || scoped == nil {
-		return nil, err
-	}
 	read := func(name string) ([]byte, error) { return view.readFileViewContext(ctx, name) }
-	usage, err := resourceFontUsage(ctx, resources, scoped, read)
+	refs, resources, references, safe, err := scanEditorResources(ctx, view, view.files, nil, maps.Clone(view.fileNames), progress, true)
 	if err != nil {
 		return nil, err
 	}
-	for _, source := range references {
-		for name := range source.files {
-			if font := usage[name]; font != nil && !source.versions[name] {
-				font.unsafe = true
-			}
+	var usage map[string]*editorFontUsage
+	if safe {
+		scoped, err := resourceReferenceScopes(ctx, refs.documents, resources, references, "")
+		if err != nil {
+			return nil, err
 		}
-		for _, definition := range source.definitions {
-			for name := range definition.files {
-				if font := usage[name]; font != nil {
-					font.unsafe = true
+		if scoped != nil {
+			usage, err = resourceFontUsage(ctx, resources, scoped, read)
+			if err != nil {
+				return nil, err
+			}
+			for _, source := range references {
+				for name := range source.files {
+					if font := usage[name]; font != nil && !source.versions[name] {
+						font.unsafe = true
+					}
+				}
+				for _, definition := range source.definitions {
+					for name := range definition.files {
+						if font := usage[name]; font != nil {
+							font.unsafe = true
+						}
+					}
 				}
 			}
+		}
+	}
+	if usage == nil {
+		for name, resIndex := range candidates {
+			if e.resources[resIndex].drawSource != editorSessionNewFontMark {
+				delete(candidates, name)
+			}
+		}
+		if len(candidates) == 0 {
+			return nil, ctx.Err()
+		}
+		usage, err = e.sessionNewFontUsage(ctx, view, read)
+		if err != nil || usage == nil {
+			return nil, err
 		}
 	}
 	type snapshotFontTask struct {
@@ -886,6 +923,123 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 		}
 	}
 	return result, progress.report("fonts", len(candidates), len(candidates))
+}
+
+// sessionNewFontUsage 在原包扩展或未知标引阻碍全包扫描时按当前文档页面、模板、批注与资源收集会话新增字体用字
+// 入参: ctx 取消上下文, view 当前输出快照, read 文件读取回调
+// 返回: map[string]*editorFontUsage 字体路径用字表，遇到未知页面结构时返回nil, error 读取或取消错误
+func (e *Editor) sessionNewFontUsage(ctx context.Context, view *Reader, read func(string) ([]byte, error)) (map[string]*editorFontUsage, error) {
+	doc, err := view.docContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	docRefs := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage), definedIDs: make(map[string]int)}
+	collectActionReferences(doc.Actions, docRefs.ids)
+	normalizeResourceReferences(docRefs.ids)
+	var queue []string
+	queued := make(map[string]bool)
+	enqueue := func(target string) {
+		clean := cleanPackagePath(target)
+		if clean == "" || clean == "." || queued[clean] {
+			return
+		}
+		queued[clean] = true
+		queue = append(queue, clean)
+	}
+	for _, loc := range doc.CommonData.PublicRes {
+		enqueue(view.ResPath(loc))
+	}
+	for _, loc := range doc.CommonData.DocumentRes {
+		enqueue(view.ResPath(loc))
+	}
+	for _, tpl := range doc.CommonData.TemplatePage {
+		enqueue(view.ResPath(tpl.BaseLoc))
+	}
+	for _, page := range doc.Pages.Page {
+		enqueue(view.ResPath(page.BaseLoc))
+	}
+	if doc.Annotations != "" {
+		annotsPath := cleanPackagePath(view.ResPath(doc.Annotations))
+		if annotsPath != "" && annotsPath != "." {
+			annotsData, err := read(annotsPath)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, nil
+			}
+			annotsRoot, err := parseEditorXMLContext(ctx, annotsData)
+			if err != nil {
+				return nil, ctx.Err()
+			}
+			for _, node := range annotsRoot.children {
+				if !node.matchesOFD("Page") {
+					continue
+				}
+				if loc := strings.TrimSpace(node.attr("FileLoc")); loc != "" {
+					enqueue(resolveResourcePath(annotsPath, "", loc))
+				}
+				for _, child := range node.children {
+					if child.matchesOFD("FileLoc") && len(child.children) == 0 {
+						if loc := strings.TrimSpace(editorImportText(annotsData, child)); loc != "" {
+							enqueue(resolveResourcePath(annotsPath, "", loc))
+						}
+					}
+				}
+			}
+		}
+	}
+	var resources []string
+	for position := 0; position < len(queue); position++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := queue[position]
+		input, err := view.openFile(name)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, nil
+		}
+		local := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+		resource, safe := local.scanContext(ctx, input, name)
+		_ = input.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !safe {
+			return nil, nil
+		}
+		docRefs.merge(local)
+		if resource {
+			resources = append(resources, name)
+		}
+		for _, target := range slices.Sorted(maps.Keys(local.roles)) {
+			if local.roles[target]&packageReferenceXML != 0 {
+				enqueue(target)
+			}
+		}
+	}
+	for id, count := range docRefs.definedIDs {
+		if count > 1 {
+			docRefs.fontUsage(id).unsafe = true
+		}
+	}
+	scoped := make(map[string]*editorResourceRefs, len(resources))
+	for _, resPath := range resources {
+		scoped[resPath] = docRefs
+	}
+	usage, err := resourceFontUsage(ctx, resources, scoped, read)
+	if err != nil {
+		return nil, err
+	}
+	for name := range docRefs.files {
+		if font := usage[name]; font != nil && !docRefs.versions[name] {
+			font.unsafe = true
+		}
+	}
+	return usage, ctx.Err()
 }
 
 // subsetNewFonts 解析尚未物化为源资源的新增字体，保持编辑字体完整
@@ -1235,7 +1389,7 @@ func (e *Editor) collectMemoryObjectFontUsage(ctx context.Context, object Graphi
 	return hasResourceRef, nil
 }
 
-// collectTextFontUsage 收集文字图元的字符与显式字形编号，遇到索引编码或越界字形时放弃该字体裁剪
+// collectTextFontUsage 收集文字图元的字符与显式字形编号，支持索引编码及逗号或空白分隔字形列表，异常时放弃该字体裁剪
 // 入参: ctx 取消上下文, obj 文字对象, used 新增字体用字表, mapped 显式字形映射标记
 // 返回: error 取消错误
 func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used map[string]*editorFontUsage, mapped map[string]bool) error {
@@ -1249,8 +1403,14 @@ func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used 
 	}
 	for _, code := range obj.TextCode {
 		if code.Index != "" {
-			delete(used, fontID)
-			return nil
+			mapped[fontID] = true
+			if err := usage.index(ctx, code.Index); err != nil {
+				return err
+			}
+			if usage.unsafe {
+				delete(used, fontID)
+				return nil
+			}
 		}
 		if err := usage.text(ctx, "TextCode", code.Value); err != nil {
 			return err
@@ -1258,20 +1418,12 @@ func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used 
 	}
 	for _, transform := range obj.CGTransform {
 		mapped[fontID] = true
-		count := 0
-		for value := range strings.FieldsSeq(transform.Glyphs) {
-			if count&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			id, err := strconv.ParseUint(value, 10, 16)
-			if err != nil {
-				delete(used, fontID)
-				return nil
-			}
-			usage.glyphs[uint16(id)] = true
-			count++
+		if err := usage.text(ctx, "Glyphs", transform.Glyphs); err != nil {
+			return err
+		}
+		if usage.unsafe {
+			delete(used, fontID)
+			return nil
 		}
 	}
 	return nil

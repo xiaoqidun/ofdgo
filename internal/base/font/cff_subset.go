@@ -173,7 +173,7 @@ func subsetType2Programs(fonts []*type2Font, selects []int, keep map[uint16]bool
 		}
 		font := fonts[fd]
 		steps := 0
-		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps, dependencies: keep}
+		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
 		if _, err := state.run(normalized, 0); err != nil {
 			return nil, err
 		}
@@ -250,7 +250,7 @@ func rebuildNamedCFF(data []byte, font *type2Font, chars [][]byte, ids []uint16,
 	}
 	for op := range dict {
 		switch op {
-		case 0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 17, 18, 1200, 1201, 1202, 1203, 1204, 1205, 1206, 1207, 1208, 1222, 1223:
+		case 0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 17, 18, 1200, 1201, 1202, 1203, 1204, 1205, 1206, 1207, 1208, 1221, 1222, 1223:
 		default:
 			return nil, fmt.Errorf("unsupported CFF top operator %d", op)
 		}

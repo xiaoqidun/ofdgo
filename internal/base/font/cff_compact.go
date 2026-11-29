@@ -306,8 +306,11 @@ func compactNamedCFFOrder(data []byte, font *type2Font, keep map[uint16]bool) ([
 // 入参: font 原字体, cff 紧凑CFF数据, ids 新编号对应的原编号, sourceMapping 指定字符映射(nil时按原映射反查), variations 格式14变体子表
 // 返回: []byte 独立OpenType字体, error 封装错误
 func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[rune]uint16, variations []byte) ([]byte, error) {
+	if len(ids) == 0 || len(ids) > 0xFFFF {
+		return nil, fmt.Errorf("invalid compact CFF glyph count")
+	}
 	tables := make(map[string][]byte)
-	for _, tag := range []string{"head", "hhea", "maxp", "OS/2", "post", "name", "vhea", "gasp"} {
+	for _, tag := range []string{"head", "hhea", "OS/2", "post", "name", "vhea", "gasp"} {
 		if data := font.Tables[tag]; data != nil {
 			tables[tag] = bytes.Clone(data)
 		}
@@ -329,7 +332,7 @@ func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[ru
 	}
 	tables["CFF "], tables["hmtx"], tables["cmap"] = cff, hmtx, cmap
 	binary.BigEndian.PutUint16(tables["hhea"][34:], uint16(len(ids)))
-	binary.BigEndian.PutUint16(tables["maxp"][4:], uint16(len(ids)))
+	tables["maxp"] = buildCFFMaxpTable(uint16(len(ids)))
 	if len(tables["post"]) >= 32 {
 		tables["post"] = tables["post"][:32]
 		binary.BigEndian.PutUint32(tables["post"], 0x30000)
@@ -345,6 +348,7 @@ func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[ru
 			return nil, err
 		}
 	}
+	normalizeSubsetTables(tables, true)
 	return SerializeOTF(tables)
 }
 
@@ -474,7 +478,7 @@ func readCFFSubsetEncoding(data []byte, sids []int) ([256]uint16, error) {
 		for range count {
 			code, sid := data[pos], int(binary.BigEndian.Uint16(data[pos+1:]))
 			pos += 3
-			mapped := slices.Index(sids[:gid], sid)
+			mapped := slices.Index(sids, sid)
 			if codes[code] != 0 || mapped <= 0 {
 				return codes, fmt.Errorf("invalid CFF supplemental glyph")
 			}

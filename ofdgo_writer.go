@@ -272,6 +272,27 @@ func shadingAttrs(mapType string, mapUnit float64, extend, start, end string) of
 	return attrs
 }
 
+// readerHasUncompactedFonts 判断阅读器是否由含未裁剪字体或待整理资源的编辑器快照产出
+// 入参: reader 待检查阅读器
+// 返回: bool 是否需要执行资源整理与字体裁剪
+func readerHasUncompactedFonts(reader *Reader) bool {
+	if reader == nil {
+		return false
+	}
+	return reader.uncompactedFonts || reader.zip == nil && reader.encryptedSource() == nil && len(reader.files) != 0
+}
+
+// hasEmbeddedSessionFonts 判断当前会话资源列表是否包含内嵌字体文件
+// 返回: bool 是否存在内嵌字体
+func (e *Editor) hasEmbeddedSessionFonts() bool {
+	for _, resource := range e.resources {
+		if resource.font != nil && resource.font.FontFile != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Snapshot 创建独立编辑快照，完成后可与原编辑器并行使用
 // 创建过程需与原实例串行，保留修订、附件清理状态及保存目标，不复制撤销记录和进度回调
 // 保存目标与原实例共享，由输出实现协调并发事务及提交版本
@@ -280,6 +301,7 @@ func shadingAttrs(mapType string, mapUnit float64, extend, start, end string) of
 // 入参: ctx 取消上下文
 // 返回: *Editor 独立快照, error 准备或取消错误
 func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
+	mayShrink := e.source == nil || !e.canSkipResourceCompaction(e.source.reader)
 	reader, retiredTags, err := e.snapshotReader(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -310,6 +332,7 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 	if err != nil {
 		return nil, err
 	}
+	snapshot.source.mayShrinkResources = mayShrink
 	snapshot.revision, snapshot.serial, snapshot.saveTarget = e.revision, e.serial, e.saveTarget
 	snapshot.backends, snapshot.fontDirs, snapshot.fontFS = e.backends, slices.Clone(e.fontDirs), slices.Clone(e.fontFS)
 	for _, resource := range e.resources {
@@ -323,7 +346,14 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 		if err != nil {
 			return nil, err
 		}
-		snapshot.resources = append(snapshot.resources, editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font)})
+		cloned := editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font), subset: resource.subset}
+		if e.source == nil || !e.source.reader.fileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
+			cloned.drawSource = editorSessionNewFontMark
+		}
+		snapshot.resources = append(snapshot.resources, cloned)
+		if parsed := e.fonts[resource.font.ID]; parsed != nil && bytes.Equal(parsed.Data, data) {
+			snapshot.fonts[resource.font.ID] = parsed
+		}
 	}
 	if e.source != nil {
 		snapshot.source.retiredAttachments = maps.Clone(e.source.retiredAttachments)
@@ -1888,10 +1918,12 @@ func (e *Editor) snapshotReader(ctx context.Context, progress editorProgress) (*
 // 入参: ctx 取消上下文, progress 准备进度回调, syncText 是否同步普通文字标引
 // 返回: *Reader 独立快照, map[string]bool 已淘汰的旧标引路径, error 准备或取消错误
 func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress, syncText bool) (result *Reader, retired map[string]bool, err error) {
+	uncompacted := e.source == nil || !e.canSkipResourceCompaction(e.source.reader) || e.hasEmbeddedSessionFonts()
 	defer func() {
 		if result != nil {
 			result.pdfDestinations = e.pdfDestinations.clone()
 			result.bindEncryptionHold()
+			result.uncompactedFonts = uncompacted
 		}
 	}()
 	if err := ctx.Err(); err != nil {

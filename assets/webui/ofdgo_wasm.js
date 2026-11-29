@@ -221,8 +221,9 @@ async function handleMessage(engine, { id, name, args }) {
 	try {
 		signal?.throwIfAborted();
 		if (["ofdgoOpen", "ofdgoOpenPDF", "ofdgoLoadImport"].includes(name) && args[0] instanceof Blob) {
-			const file = args[0], reader = new FileReaderSync();
-			args[0] = {size: file.size, read: (offset, size) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + size)))};
+			const source = { file: args[0] }, reader = new FileReaderSync();
+			if (name !== "ofdgoLoadImport") engine.source = source;
+			args[0] = { size: source.file.size, read: (offset, size) => new Uint8Array(reader.readAsArrayBuffer(source.file.slice(offset, offset + size))) };
 		}
 		if (name === "ofdgoDetectFormat") {
 			const file = args[0], reader = new FileReaderSync();
@@ -334,6 +335,7 @@ async function handleMessage(engine, { id, name, args }) {
 		const result = typeof payload === "string" ? JSON.parse(payload) : payload;
 		if (result.ok && name === "ofdgoOpenPDF") engine.pdf = engine.pdfSource = true;
 		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.pdf = engine.pdfSource = false;
+		if (result.ok && (name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.source = null;
 		if (result.ok && name === "ofdgoLoadPDF" && result.data.done) engine.pdf = false;
 		if (started !== null && result.ok) result.elapsed = performance.now() - started;
 		if (cancellable && !importing && !converting && !processingFonts && !resources && result.ok) {
@@ -448,6 +450,10 @@ self.onmessage = ({ data }) => {
 	if (data.type === "font") {
 		engine.fontRequests.get(data.request)?.(data);
 		engine.fontRequests.delete(data.request);
+		return;
+	}
+	if (data.type === "source") {
+		if (engine.source && data.file instanceof Blob && data.file.size === engine.source.file.size) engine.source.file = data.file;
 		return;
 	}
 	if (data.type === "cancel") {

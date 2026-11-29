@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-text/typesetting/font/opentype/tables"
+	"golang.org/x/text/encoding/charmap"
 )
 
 // SFNT 保存独立字体表和基础度量，不包含绘图库对象
@@ -32,6 +33,7 @@ type SFNT struct {
 	IsTrueType, IsCFF                  bool
 	cmaps                              []sfntCmap
 	hasUnicodeCmap                     bool
+	hasSymbolCmap                      bool
 	hasCmapVariations                  bool
 	units, count, horizontal, vertical uint16
 	reverseOnce                        sync.Once
@@ -96,6 +98,7 @@ func ParseSFNTTables(table map[string][]byte) (*SFNT, error) {
 	}
 	f.cmaps = cmaps
 	f.hasUnicodeCmap = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.isUnicode() })
+	f.hasSymbolCmap = !f.hasUnicodeCmap && slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return !c.duplicate && c.isSymbol() })
 	f.hasCmapVariations = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.format == 14 })
 	for _, cmap := range f.cmaps {
 		if cmap.duplicate {
@@ -313,11 +316,29 @@ func (c sfntCmap) isUnicode() bool {
 	return c.priority() <= 2
 }
 
+// isSymbol 判断编码子表是否为Windows符号映射
+// 返回: bool 是否为(3, 0)符号映射子表
+func (c sfntCmap) isSymbol() bool {
+	return c.platform == 3 && c.encoding == 0
+}
+
+// isMacRoman 判断编码子表是否为Macintosh Roman映射
+// 返回: bool 是否为(1, 0)MacRoman映射子表
+func (c sfntCmap) isMacRoman() bool {
+	return c.platform == 1 && c.encoding == 0
+}
+
+// isSymbolFont 判断字体是否为不含Unicode子表的Windows符号字体
+// 返回: bool 是否为纯符号字体
+func (f *SFNT) isSymbolFont() bool {
+	return f != nil && f.hasSymbolCmap
+}
+
 // priority 返回编码子表的Unicode检索优先级，值越小越优先
 // 返回: int 优先级数值
 func (c sfntCmap) priority() int {
 	if c.format == 14 {
-		return 4
+		return 5
 	}
 	if c.platform == 0 && c.encoding == 4 || c.platform == 3 && c.encoding == 10 {
 		return 0
@@ -328,7 +349,10 @@ func (c sfntCmap) priority() int {
 	if c.platform == 0 && (c.encoding <= 2 || c.encoding == 6) {
 		return 2
 	}
-	return 3
+	if c.platform == 3 && c.encoding == 0 {
+		return 3
+	}
+	return 4
 }
 
 // pairs 按原映射返回字符与字形，连续编码段不展开存储
@@ -391,6 +415,22 @@ func (f *SFNT) skipCmap(c sfntCmap) bool {
 	return c.duplicate || c.format == 14 || f.hasUnicodeCmap && !c.isUnicode()
 }
 
+// skipReverseCmap 判断构建字形反查字符表时是否跳过该编码子表
+// 入参: c 编码子表
+// 返回: bool 是否跳过
+func (f *SFNT) skipReverseCmap(c sfntCmap) bool {
+	if c.duplicate || c.format == 14 {
+		return true
+	}
+	if f.hasUnicodeCmap {
+		return !c.isUnicode()
+	}
+	if f.hasSymbolCmap {
+		return !c.isSymbol()
+	}
+	return !c.isMacRoman()
+}
+
 // glyphCharacters 返回指向指定字形的全部字符，连续区间按需反查
 // 入参: gid 字形编号
 // 返回: []rune 排序后的字符
@@ -399,13 +439,28 @@ func (f *SFNT) glyphCharacters(gid uint16) []rune {
 		f.reverse = make(map[uint16][]rune)
 		seen := make(map[rune]bool)
 		for _, cmap := range f.cmaps {
-			if f.skipCmap(cmap) {
+			if f.skipReverseCmap(cmap) {
 				continue
 			}
 			for char, glyph := range cmap.mapping {
-				if glyph != 0 && !seen[char] && f.GlyphIndex(char) == glyph {
-					f.reverse[glyph] = append(f.reverse[glyph], char)
-					seen[char] = true
+				if glyph == 0 {
+					continue
+				}
+				mapped := char
+				if !f.hasUnicodeCmap && !f.hasSymbolCmap && cmap.isMacRoman() {
+					if char < 0 || char > 0xFF {
+						continue
+					}
+					if char >= 0x80 {
+						mapped = charmap.Macintosh.DecodeByte(byte(char))
+						if mapped == utf8.RuneError || !utf8.ValidRune(mapped) {
+							continue
+						}
+					}
+				}
+				if !seen[mapped] && f.GlyphIndex(char) == glyph {
+					f.reverse[glyph] = append(f.reverse[glyph], mapped)
+					seen[mapped] = true
 				}
 			}
 		}
@@ -418,7 +473,7 @@ func (f *SFNT) glyphCharacters(gid uint16) []rune {
 	}
 	chars := slices.Clone(f.reverse[gid])
 	for _, cmap := range f.cmaps {
-		if f.skipCmap(cmap) {
+		if f.skipReverseCmap(cmap) {
 			continue
 		}
 		for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {

@@ -9865,6 +9865,7 @@ func (e *businessEngine) prepareSave(args []platformValue) (any, error) {
 			return nil, err
 		}
 		defer func() { _ = editor.Close() }()
+		e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
 	}
 	snapshot, err := editor.Snapshot(ctx)
 	if err != nil {
@@ -9930,6 +9931,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 			return nil, err
 		}
 		defer func() { _ = editor.Close() }()
+		e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
 		return e.saveEditor(editor, args)
 	}
 	editor := e.currentEditor
