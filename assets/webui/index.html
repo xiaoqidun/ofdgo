@@ -222,7 +222,7 @@
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
 				<input id="convertInput" class="file-input" type="file" accept=".pdf,.ofd" multiple>
 				<div class="convert-table"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div>
-				<div class="convert-progress"><progress id="convertProgress" max="1" value="0"></progress><div id="convertStatus"></div></div>
+				<div class="convert-progress"><div id="convertProgress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
 					<button id="convertAdd" class="button" type="button">添加</button><button id="convertClear" class="button" type="button">清空</button>
 					<div class="convert-options">

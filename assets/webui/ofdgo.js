@@ -31,7 +31,7 @@ const metaContents = new WeakMap();
 const pageIndexes = new WeakMap();
 const sparsePagesMeta = new WeakMap();
 const batch = { items: [], formats: [], running: false, canceled: false, workers: new Set(), requests: new Map(), sequence: 0, progress: null, jobs: [], activeJobs: new Set(), counts: { completed: 0, done: 0, failed: 0 }, progressFrame: 0, renderFrame: 0, range: [-1, -1], rowHeight: 56, credentialType: "password", credentials: Promise.resolve() };
-const batchElements = Object.fromEntries(["Button", "Panel", "Form", "Input", "Add", "Clear", "Count", "Format", "Compression", "FontRow", "FontMode", "Destination", "DPIRow", "DPI", "DPIValue", "List", "Empty", "Progress", "Status", "Close", "Cancel", "Start"].map(name => [name, document.querySelector(`#convert${name}`)]));
+const batchElements = Object.fromEntries(["Button", "Panel", "Form", "Input", "Add", "Clear", "Count", "Format", "Compression", "FontRow", "FontMode", "Destination", "DPIRow", "DPI", "DPIValue", "List", "Empty", "Progress", "ProgressBar", "Status", "Close", "Cancel", "Start"].map(name => [name, document.querySelector(`#convert${name}`)]));
 const fontBinding = { font: null, choices: [], sequence: 0 };
 const fontBindingElements = Object.fromEntries(["Panel", "Form", "Title", "Name", "SourceRow", "Source", "File", "Hint", "Status", "Cancel", "Submit"].map(name => [name, document.querySelector(`#fontBinding${name}`)]));
 const resourceElements = Object.fromEntries(["ManageButton", "Panel", "Form", "Tabs", "List", "Empty", "Reference", "ReferenceGroup", "Actions", "Add", "Preview", "Export", "Rename", "Replace", "Delete", "Locate", "Close", "Binding", "BindingActions", "Page", "Object", "Pick", "Bind", "Unbind", "Viewer", "Status", "File"].map(name => [name, document.querySelector(`#resource${name}`)]));
@@ -1918,7 +1918,7 @@ batchElements.List.addEventListener("change", event => {
 	if (row.nextElementSibling?.classList.contains("convert-details")) row.nextElementSibling.remove();
 	batchStatus(item, "pending", "待转");
 	batchElements.Status.textContent = "";
-	batchElements.Progress.value = 0;
+	setBatchProgress(0, 1);
 	updateBatchControls();
 });
 batchElements.List.addEventListener("click", event => {
@@ -1929,11 +1929,8 @@ batchElements.List.addEventListener("click", event => {
 	if (index < 0 || index >= batch.items.length) return;
 	const [removed] = batch.items.splice(index, 1);
 	releaseNative(removed?.file);
-	if (!batch.items.length) {
-		batchElements.Status.textContent = "";
-		batchElements.Progress.max = 1;
-		batchElements.Progress.value = 0;
-	}
+	batchElements.Status.textContent = "";
+	setBatchProgress(0, 1);
 	renderBatchList(true);
 });
 batchElements.List.closest(".convert-table").addEventListener("scroll", () => {
@@ -1948,8 +1945,7 @@ batchElements.Clear.addEventListener("click", () => {
 	releaseNative(files);
 	renderBatchList();
 	batchElements.Status.textContent = "";
-	batchElements.Progress.max = 1;
-	batchElements.Progress.value = 0;
+	setBatchProgress(0, 1);
 });
 batchElements.Format.addEventListener("change", updateBatchControls);
 batchElements.Destination.addEventListener("change", updateBatchControls);
@@ -11781,8 +11777,7 @@ function addBatchFiles(files) {
 	if (rejected) batchElements.Status.textContent = "仅支持PDF、OFD";
 	if (added && !batch.running) {
 		if (!rejected) batchElements.Status.textContent = "";
-		batchElements.Progress.max = 1;
-		batchElements.Progress.value = 0;
+		setBatchProgress(0, 1);
 	}
 	renderBatchList();
 }
@@ -11961,6 +11956,21 @@ function batchProgress(item, position, count, progress) {
 	scheduleBatchProgress();
 }
 
+function setBatchProgress(value, max = 1, indeterminate = false) {
+	if (indeterminate) {
+		batchElements.Progress.setAttribute("data-indeterminate", "");
+		batchElements.Progress.removeAttribute("aria-valuenow");
+		batchElements.ProgressBar.style.width = "";
+		return;
+	}
+	const limit = Math.max(1, max || 1);
+	const current = Math.max(0, Math.min(value || 0, limit));
+	batchElements.Progress.removeAttribute("data-indeterminate");
+	batchElements.Progress.setAttribute("aria-valuemax", String(limit));
+	batchElements.Progress.setAttribute("aria-valuenow", String(current));
+	batchElements.ProgressBar.style.width = `${current / limit * 100}%`;
+}
+
 function updateBatchProgress() {
 	if (batch.canceled) return;
 	for (const item of batch.activeJobs) {
@@ -11971,8 +11981,7 @@ function updateBatchProgress() {
 	}
 	if (!batch.progress) {
 		batchElements.Status.textContent = `完成 ${batch.counts.completed}/${batch.jobs.length} · 运行 ${batch.activeJobs.size}`;
-		batchElements.Progress.max = batch.jobs.length || 1;
-		batchElements.Progress.value = batch.counts.completed;
+		setBatchProgress(batch.counts.completed, batch.jobs.length || 1);
 		return;
 	}
 	const { item, position, count, progress, started } = batch.progress;
@@ -11983,9 +11992,7 @@ function updateBatchProgress() {
 	const seconds = Math.floor((performance.now() - started) / 1000);
 	if (item) batchStatus(item, "running", stage);
 	batchElements.Status.textContent = `${progress.phase === "pack" ? "" : `文件 ${position + 1}/${count} · `}正在${stage}${detail ? ` · ${detail}` : ""}${seconds ? ` · ${seconds}秒` : ""}`;
-	batchElements.Progress.max = progress.total || 1;
-	if (progress.total > 0) batchElements.Progress.value = Math.min(progress.completed, progress.total);
-	else batchElements.Progress.removeAttribute("value");
+	setBatchProgress(progress.completed, progress.total || 1, !(progress.total > 0));
 }
 
 function batchCall(slot, name, args, onProgress, ignoreCancel = false) {
@@ -12110,8 +12117,7 @@ async function runBatch() {
 	batch.jobs = jobs;
 	batch.activeJobs.clear();
 	batch.counts = { completed: 0, done: 0, failed: 0 };
-	batchElements.Progress.max = jobs.length || 1;
-	batchElements.Progress.value = 0;
+	setBatchProgress(0, jobs.length || 1);
 	for (const item of jobs) {
 		item.inBatch = true;
 		item.status = "pending";
@@ -12273,7 +12279,7 @@ async function runBatch() {
 			packed = true;
 			for (const item of jobs) if (item.status === "ready") batchStatus(item, "done", "完成");
 		}
-		const unchanged = batch.items.reduce((total, item) => total + (item.status === "unchanged" ? 1 : 0), 0);
+		const unchanged = jobs.reduce((total, item) => total + (item.status === "unchanged" ? 1 : 0), 0);
 		batchElements.Status.textContent = `${batch.canceled ? "取消 · " : ""}完成 ${batch.counts.done}${batch.counts.failed ? ` · 失败 ${batch.counts.failed}` : ""}${unchanged ? ` · 原样 ${unchanged}` : ""}`;
 	} catch (err) {
 		batchElements.Status.textContent = err.name === "AbortError" ? "转换取消" : err.message;
@@ -12285,8 +12291,7 @@ async function runBatch() {
 		batch.activeJobs.clear();
 		if (archive && !packed) for (const item of jobs) if (item.status === "ready") batchStatus(item, "pending", "待转");
 		for (const item of jobs) item.inBatch = false;
-		batchElements.Progress.max = jobs.length || 1;
-		batchElements.Progress.value = Math.min(batch.counts.completed, batchElements.Progress.max);
+		setBatchProgress(batch.counts.completed, jobs.length || 1);
 		if (batchFontKey) {
 			const slot = [...batch.workers].find(slot => !slot.error);
 			if (slot) await batchCall(slot, "ofdgoSetBatchFonts", [null, batchFontKey], null, true).catch(() => {});

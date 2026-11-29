@@ -1501,11 +1501,24 @@ button:not(:disabled):hover {
 #convertClose { grid-column: 4; justify-self: end; }
 #convertCancel, #convertStart { grid-column: 5; justify-self: end; }
 
-.convert-progress progress {
-	display: block;
-	width: 100%;
+.convert-progress .progress-track {
 	height: 6px;
-	accent-color: var(--accent);
+	border-radius: 999px;
+}
+
+.convert-progress .progress-bar {
+	border-radius: inherit;
+	transition: none;
+}
+
+.convert-progress .progress-track[data-indeterminate] .progress-bar {
+	width: 35%;
+	animation: convertProgressSlide 1.2s ease-in-out infinite;
+}
+
+@keyframes convertProgressSlide {
+	0% { transform: translateX(-100%); }
+	100% { transform: translateX(300%); }
 }
 
 #convertStatus {
@@ -3792,7 +3805,8 @@ button.outline-link:hover {
 
 @media (prefers-reduced-motion: reduce) {
 	.progress-spinner,
-	.region-highlight {
+	.region-highlight,
+	.convert-progress .progress-track[data-indeterminate] .progress-bar {
 		animation: none;
 	}
 
