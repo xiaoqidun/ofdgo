@@ -24,12 +24,6 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// MeshTriangle 保存按输出精度细分的曲面网格
-type MeshTriangle struct {
-	vertices [3]meshVertex
-	patch    int
-}
-
 // MeshPrepared 保存变换后的网格补片和三角形及其包围盒，供各瓦片按需流式细分
 type MeshPrepared struct {
 	patches   []meshPreparedPatch
@@ -154,100 +148,6 @@ func PrepareMesh(ctx context.Context, mesh *pdfgo.MeshGradient, matrix pdfgo.Mat
 		}
 	}
 	return prepared, nil
-}
-
-// MeshTriangles 按曲面二阶导数界自适应细分，按总补片预算限制单次全展开三角形总数
-// 入参: ctx 取消上下文, mesh 原始曲面, matrix 页面变换, dpi 输出精度
-// 返回: []MeshTriangle 细分结果, error 取消或坐标错误
-func MeshTriangles(ctx context.Context, mesh *pdfgo.MeshGradient, matrix pdfgo.Matrix, dpi float64) ([]MeshTriangle, error) {
-	matrix = matrix.Mul(mesh.Matrix)
-	const maxTriangles = 1 << 22
-	patchCount := len(mesh.Patches)
-	maxStepsPerPatch := 2048.0
-	if patchCount > 0 {
-		budgetPerPatch := float64(maxTriangles) / float64(2*patchCount)
-		if budgetPerPatch < 1 {
-			budgetPerPatch = 1
-		}
-		maxStepsPerPatch = math.Min(maxStepsPerPatch, math.Max(1, math.Floor(math.Sqrt(budgetPerPatch))))
-	}
-	var triangles []MeshTriangle
-	for index, patch := range mesh.Patches {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		for i := range patch.Points {
-			for j := range patch.Points[i] {
-				patch.Points[i][j] = matrix.Apply(patch.Points[i][j])
-			}
-		}
-		var duu, dvv, duv float64
-		for i := 0; i < 4; i++ {
-			for j := 0; j < 4; j++ {
-				a := patch.Points[i][j]
-				if i < 2 {
-					b, c := patch.Points[i+1][j], patch.Points[i+2][j]
-					duu = math.Max(duu, 6*math.Hypot(c.X-2*b.X+a.X, c.Y-2*b.Y+a.Y))
-				}
-				if j < 2 {
-					b, c := patch.Points[i][j+1], patch.Points[i][j+2]
-					dvv = math.Max(dvv, 6*math.Hypot(c.X-2*b.X+a.X, c.Y-2*b.Y+a.Y))
-				}
-				if i < 3 && j < 3 {
-					b, c, d := patch.Points[i+1][j], patch.Points[i][j+1], patch.Points[i+1][j+1]
-					duv = math.Max(duv, 9*math.Hypot(d.X-b.X-c.X+a.X, d.Y-b.Y-c.Y+a.Y))
-				}
-			}
-		}
-		steps := math.Max(1, math.Ceil(math.Sqrt(8*(duu+dvv+2*duv)*dpi/25.4)))
-		if !finite(steps) {
-			return nil, fmt.Errorf("mesh subdivision exceeds platform integer range")
-		}
-		steps = math.Min(steps, maxStepsPerPatch)
-		n := int(steps)
-		row := make([]meshVertex, n+1)
-		for i := range row {
-			if i%CompositeTileSize == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			u := float64(i) / steps
-			row[i] = meshVertex{patch.PointAt(u, 0), u, 0}
-		}
-		for j := 1; j <= n; j++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			v := float64(j) / steps
-			left := meshVertex{patch.PointAt(0, v), 0, v}
-			for i := 1; i <= n; i++ {
-				if i%CompositeTileSize == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				u := float64(i) / steps
-				right := meshVertex{patch.PointAt(u, v), u, v}
-				a, b := row[i-1], row[i]
-				triangles = append(triangles, MeshTriangle{[3]meshVertex{a, b, left}, index}, MeshTriangle{[3]meshVertex{b, right, left}, index})
-				row[i-1], left = left, right
-			}
-			row[n] = left
-		}
-	}
-	for index, triangle := range mesh.Triangles {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		vertices := [3]meshVertex{
-			{matrix.Apply(triangle.Points[0]), 0, 0},
-			{matrix.Apply(triangle.Points[1]), 1, 0},
-			{matrix.Apply(triangle.Points[2]), 0, 1},
-		}
-		triangles = append(triangles, MeshTriangle{vertices, len(mesh.Patches) + index})
-	}
-	return triangles, nil
 }
 
 // meshSplitCubic 将三次贝塞尔曲线按中点一分为二
@@ -492,26 +392,6 @@ func MeshRasterPrepared(ctx context.Context, mesh *pdfgo.MeshGradient, prepared 
 			continue
 		}
 		rasterMeshTriangle(grid, w, h, scale, options.Origin.X, options.Origin.Y, t.vertices[0], t.vertices[1], t.vertices[2], t.patch+1)
-	}
-	return sampleMeshGrid(ctx, mesh, grid, w, scale, samples, space, converter, options)
-}
-
-// MeshPixels 对输出块执行四倍超采样，曲面重叠按后补片及较大v、u取值
-// 入参: ctx 取消上下文, mesh 原曲面, triangles 已细分网格, space 混合空间, converter 已准备的颜色转换, options 采样配置
-// 返回: []ShadingPixel 颜色及覆盖, error 几何、颜色或取消错误
-func MeshPixels(ctx context.Context, mesh *pdfgo.MeshGradient, triangles []MeshTriangle, space *pdfgo.ColorSpace, converter pdfgo.ColorConverter, options MeshRasterOptions) ([]ShadingPixel, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	const samples = 4
-	w, h := options.Width*samples, options.Height*samples
-	grid := make([]meshSample, w*h)
-	scale := options.DPI / 25.4 * samples
-	for _, triangle := range triangles {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		rasterMeshTriangle(grid, w, h, scale, options.Origin.X, options.Origin.Y, triangle.vertices[0], triangle.vertices[1], triangle.vertices[2], triangle.patch+1)
 	}
 	return sampleMeshGrid(ctx, mesh, grid, w, scale, samples, space, converter, options)
 }

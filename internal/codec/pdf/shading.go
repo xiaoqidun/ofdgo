@@ -37,7 +37,14 @@ type ShadingColorants struct {
 // 返回: *ShadingColorants 独立采样状态，不可原生映射时为nil
 func PrepareShadingColorants(paint pdfgo.Paint, space *pdfgo.ColorSpace, softMask bool) *ShadingColorants {
 	colorants := shadingColorantSpace(paint)
-	process := colorants.PrepareProcess(&pdfgo.ColorantDevice{Space: space}, space, softMask)
+	if colorants == nil || space == nil || !space.Device() {
+		return nil
+	}
+	device, err := pdfgo.NewColorantDevice(space, nil)
+	if err != nil {
+		return nil
+	}
+	process := colorants.PrepareProcess(device, space, softMask)
 	if process == nil || process.Mask() == ([4]bool{}) {
 		return nil
 	}

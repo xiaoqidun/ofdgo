@@ -216,7 +216,6 @@ func (n *pdfNavigation) addActions(renderer *Renderer, page int, source actionSo
 			continue
 		}
 		n.Link[page] = append(n.Link[page], pdfLink{Rect: pdfSourceRect(box, pages[page].Box.H), Region: region, Actions: area.Actions})
-		n.nativeWrite = true
 	}
 	return nil
 }
@@ -248,7 +247,6 @@ func (n *pdfNavigation) addLifecycleActions(ctx context.Context, source actionSo
 		} else {
 			n.PageOpen[page] = append(n.PageOpen[page], *value)
 		}
-		n.nativeWrite = true
 	}
 	return nil
 }

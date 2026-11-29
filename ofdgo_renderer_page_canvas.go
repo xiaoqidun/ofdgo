@@ -44,13 +44,13 @@ func canvasRenderState(pageH float64, defaults *DrawParam, parentCTM *Matrix, bo
 // 入参: object 源对象, state 继承状态
 // 返回: error 绘制错误
 func (v *canvasPageVisitor) DrawObject(object *GraphicObject, state RenderState) error {
-	if object.Type == "TextObject" {
-		if pdfOut, isPDF := v.ctx.Renderer.(*pdfRenderer); isPDF {
-			defer pdfOut.finishTextObject()
-		}
-	}
 	if state.Hidden {
 		return nil
+	}
+	if object.Type == "TextObject" {
+		if pdfOut, isPDF := v.ctx.Renderer.(*pdfRenderer); isPDF {
+			defer pdfOut.beginTextObject(v.ctx.CoordSystemView().Mul(v.ctx.View()))()
+		}
 	}
 	clip, err := geometryToCanvasPath(state.Clip)
 	if err != nil {
@@ -75,7 +75,7 @@ func (v *canvasPageVisitor) DrawObject(object *GraphicObject, state RenderState)
 // 入参: stamp 签章
 // 返回: error 绘制错误
 func (v *canvasPageVisitor) DrawStamp(stamp Stamp) error {
-	if v.renderer.pageText == nil && !v.renderer.textOnly && stamp.Type == "ofd" && len(stamp.Data) > 0 && v.ctx.View() == canvas.Identity && v.ctx.CoordSystemView() == canvas.Identity {
+	if !v.renderer.textOnly && stamp.Type == "ofd" && len(stamp.Data) > 0 && v.ctx.View() == canvas.Identity && v.ctx.CoordSystemView() == canvas.Identity {
 		if pdfOut, isPDF := v.ctx.Renderer.(*pdfRenderer); isPDF && pdfOut.imageError == nil {
 			return v.renderer.drawPDFOFDStamp(pdfOut, stamp, v.height, v.clip)
 		}
@@ -85,6 +85,10 @@ func (v *canvasPageVisitor) DrawStamp(stamp Stamp) error {
 		endObject()
 	}); ok && groups.beginStamp(stamp) {
 		defer groups.endObject()
+	}
+	if svgOut, ok := v.ctx.Renderer.(*svgResourceRenderer); ok {
+		svgOut.beginSuppressObjects()
+		defer svgOut.endSuppressObjects()
 	}
 	v.renderer.renderStamp(v.ctx, stamp, v.height, v.clip)
 	return v.renderer.renderError
@@ -357,6 +361,20 @@ func (v *canvasPageVisitor) SkipObjects(count int) {
 	}
 }
 
+// beginSuppressObjects 抑制非页面主图层遍历期间的对象标记
+func (v *canvasPageVisitor) beginSuppressObjects() {
+	if svgOut, ok := v.ctx.Renderer.(*svgResourceRenderer); ok {
+		svgOut.beginSuppressObjects()
+	}
+}
+
+// endSuppressObjects 恢复页面主图层对象标记
+func (v *canvasPageVisitor) endSuppressObjects() {
+	if svgOut, ok := v.ctx.Renderer.(*svgResourceRenderer); ok {
+		svgOut.endSuppressObjects()
+	}
+}
+
 // renderCanvasPage 渲染特定页面内容
 // 入参: page 页面内容
 // 返回: *canvas.Canvas 画布实例, error 错误信息
@@ -434,6 +452,10 @@ func (r *Renderer) renderCompositeObject(ctx *canvas.Context, obj CompositeObjec
 // renderObject 通过公共遍历绘制图形对象
 // 入参: ctx 画布上下文, obj 图形对象, pageH 页面高度, defaults 默认样式, parentCTM 父变换, boundaryInCTM 边界是否参与变换, parentClip 父裁剪
 func (r *Renderer) renderObject(ctx *canvas.Context, obj *GraphicObject, pageH float64, defaults *DrawParam, parentCTM *Matrix, boundaryInCTM bool, parentClip *canvas.Path) {
+	if svgOut, ok := ctx.Renderer.(*svgResourceRenderer); ok {
+		svgOut.beginSuppressObjects()
+		defer svgOut.endSuppressObjects()
+	}
 	if err := r.WalkObjectContext(r.pageContext, obj, canvasRenderState(pageH, defaults, parentCTM, boundaryInCTM, parentClip), &canvasPageVisitor{renderer: r, ctx: ctx, height: pageH}); err != nil {
 		r.renderError = err
 	}

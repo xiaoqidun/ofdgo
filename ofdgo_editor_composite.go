@@ -20,6 +20,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"image"
 	"maps"
 	"math"
 	"reflect"
@@ -1008,6 +1009,40 @@ func (e *Editor) editCompositeObjects(page int, path ObjectPath, indexes []int, 
 	})
 }
 
+// editorResourceRollback 保存失败时需原子恢复的会话资源表快照
+type editorResourceRollback struct {
+	resources  int
+	maxID      uint64
+	idsReady   bool
+	promoted   map[string]string
+	images     map[string]image.Point
+	resourceID map[editorResourceKey]string
+}
+
+// snapshotResources 记录当前资源表状态用于操作失败时原子回滚
+// 返回: editorResourceRollback 资源表快照
+func (e *Editor) snapshotResources() editorResourceRollback {
+	return editorResourceRollback{
+		resources:  len(e.resources),
+		maxID:      e.maxID,
+		idsReady:   e.source != nil && e.source.idsReady,
+		promoted:   maps.Clone(e.promoted),
+		images:     maps.Clone(e.images),
+		resourceID: maps.Clone(e.resourceID),
+	}
+}
+
+// restoreResources 在操作失败时原子恢复会话资源表及最大标识
+// 入参: state 操作前保存的资源表快照
+func (e *Editor) restoreResources(state editorResourceRollback) {
+	clear(e.resources[state.resources:])
+	e.resources, e.maxID = e.resources[:state.resources], state.maxID
+	e.promoted, e.images, e.resourceID = state.promoted, state.images, state.resourceID
+	if e.source != nil {
+		e.source.idsReady = state.idsReady
+	}
+}
+
 // editCompositeScope 原子提交内部范围修改，支持向空容器粘贴并在失败时回收新增资源
 // 入参: page 页面索引, path 父路径, edit 修改回调
 // 返回: error 错误信息
@@ -1018,23 +1053,10 @@ func (e *Editor) editCompositeScope(page int, path ObjectPath, edit func(*Render
 		return err
 	}
 	defer reader.Close()
-	count, maximum := len(e.resources), e.maxID
-	ready := e.source != nil && e.source.idsReady
+	rollback := e.snapshotResources()
 	defer func() {
 		if err != nil {
-			removed := make(map[string]bool)
-			for _, resource := range e.resources[count:] {
-				if resource.image != nil {
-					removed[resource.image.ID] = true
-					delete(e.images, resource.image.ID)
-				}
-			}
-			maps.DeleteFunc(e.resourceID, func(_ editorResourceKey, id string) bool { return removed[id] })
-			clear(e.resources[count:])
-			e.resources, e.maxID = e.resources[:count], maximum
-			if e.source != nil {
-				e.source.idsReady = ready
-			}
+			e.restoreResources(rollback)
 		}
 	}()
 	if err = e.prepareSourceIDs(); err != nil {
@@ -1222,18 +1244,18 @@ func (e *Editor) addCompositeResource(data []byte, states map[string]editorCompo
 // compositeResource 记录生成复合资源的完整引用，从当前页局部作用域提升资源以消除跨页冲突
 // 入参: id 资源标识, data 资源XML
 // 返回: editorResource 资源, error 错误信息
-func (e *Editor) compositeResource(id string, data []byte) (editorResource, error) {
+func (e *Editor) compositeResource(id string, data []byte) (resource editorResource, err error) {
 	if e.source != nil && len(e.pageScope) > 0 {
-		prevMaxID, prevResCount := e.maxID, len(e.resources)
-		prevPromoted, prevImages := maps.Clone(e.promoted), maps.Clone(e.images)
-		promotedData, err := e.promoteScopeXMLToDocument(data, e.pageScope)
+		rollback := e.snapshotResources()
+		defer func() {
+			if err != nil {
+				e.restoreResources(rollback)
+			}
+		}()
+		data, err = e.promoteScopeXMLToDocument(data, e.pageScope)
 		if err != nil {
-			clear(e.resources[prevResCount:])
-			e.resources, e.maxID = e.resources[:prevResCount], prevMaxID
-			e.promoted, e.images = prevPromoted, prevImages
 			return editorResource{}, err
 		}
-		data = promotedData
 	}
 	refs, err := editorResourceReferences(data)
 	if err != nil {

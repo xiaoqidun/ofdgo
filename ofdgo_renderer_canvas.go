@@ -58,7 +58,7 @@ var canvasSRGBLinearLUT = sync.OnceValue(func() *[256]float64 {
 	return lut
 })
 
-// canvasGammaTables 与线性查找表共用的有界Gamma缓存
+// canvasGammaCache 与线性查找表共用的有界Gamma缓存
 var canvasGammaCache = struct {
 	mu          sync.RWMutex
 	tables      map[uint64][2]*[256][256]uint8
@@ -305,8 +305,27 @@ func rasterCommandsPixelBounds(page *RasterPage, commands []RasterCommand, pageW
 	for i := 0; i < len(commands); i++ {
 		cmd := commands[i]
 		if cmd.Group == RasterGroupBegin {
-			if cmd.GroupAlpha == 0 {
-				i = findRasterGroupEnd(commands, i)
+			end := findRasterGroupEnd(commands, i)
+			if cmd.GroupAlpha == 0 || (cmd.Clip != nil && len(cmd.Clip) == 0) || end <= i+1 {
+				i = end
+				continue
+			}
+			if len(cmd.Clip) > 0 {
+				rect := rasterCommandsPixelBounds(page, commands[i+1:end], pageW, pageH)
+				if !rect.Empty() {
+					if clipRect, ok := rasterSegmentsPixelBounds(cmd.Clip, identityPx, 2, pageBounds); ok {
+						rect = rect.Intersect(clipRect)
+					}
+					if !rect.Empty() {
+						if union.Empty() {
+							union = rect
+						} else {
+							union = union.Union(rect)
+						}
+					}
+				}
+				i = end
+				continue
 			}
 			continue
 		}
@@ -392,10 +411,10 @@ func rasterSegmentsPixelBounds(segments []RasterSegment, m RasterMatrix, margin 
 	return image.Rect(x0, y0, x1, y1), true
 }
 
-// compositeGroupAlpha 按对象级透明度将离屏预乘缓冲合成到目标画布并响应取消
-// 入参: ctx 取消上下文, dst 目标画布, dstRect 目标区域, src 离屏预乘缓冲, alpha 透明组系数
+// compositeGroupAlpha 按对象级透明度与可选裁剪蒙版将离屏预乘缓冲合成到目标画布并响应取消
+// 入参: ctx 取消上下文, dst 目标画布, dstRect 目标区域, src 离屏预乘缓冲, alpha 透明组系数, mask 可选裁剪蒙版, maskMin 蒙版对齐起点
 // 返回: error 取消错误
-func compositeGroupAlpha(ctx context.Context, dst *image.RGBA, dstRect image.Rectangle, src *image.RGBA, alpha uint8) error {
+func compositeGroupAlpha(ctx context.Context, dst *image.RGBA, dstRect image.Rectangle, src *image.RGBA, alpha uint8, mask *image.Alpha, maskMin image.Point) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -403,7 +422,7 @@ func compositeGroupAlpha(ctx context.Context, dst *image.RGBA, dstRect image.Rec
 		return nil
 	}
 	w, h := dstRect.Dx(), dstRect.Dy()
-	a := uint32(alpha)
+	groupAlpha := uint32(alpha)
 	for y := range h {
 		if y&63 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -413,11 +432,27 @@ func compositeGroupAlpha(ctx context.Context, dst *image.RGBA, dstRect image.Rec
 		dstOff := dst.PixOffset(dstRect.Min.X, dstRect.Min.Y+y)
 		dstRow := dst.Pix[dstOff : dstOff+w*4]
 		srcRow := src.Pix[y*src.Stride : y*src.Stride+w*4]
+		var maskRow []byte
+		if mask != nil {
+			maskOff := mask.PixOffset(maskMin.X, maskMin.Y+y)
+			maskRow = mask.Pix[maskOff : maskOff+w]
+		}
 		for x := range w {
 			off := x * 4
 			sa := uint32(srcRow[off+3])
 			if sa == 0 {
 				continue
+			}
+			a := groupAlpha
+			if maskRow != nil {
+				ma := uint32(maskRow[x])
+				if ma == 0 {
+					continue
+				}
+				a = (a*ma + 127) / 255
+				if a == 0 {
+					continue
+				}
 			}
 			sr := (uint32(srcRow[off])*a + 127) / 255
 			sg := (uint32(srcRow[off+1])*a + 127) / 255
@@ -720,7 +755,7 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 		cmd := commands[i]
 		if cmd.Group == RasterGroupBegin {
 			end := findRasterGroupEnd(commands, i)
-			if cmd.GroupAlpha == 0 || end <= i+1 {
+			if cmd.GroupAlpha == 0 || end <= i+1 || (cmd.Clip != nil && len(cmd.Clip) == 0) {
 				i = end
 				continue
 			}
@@ -732,11 +767,31 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 				i = end
 				continue
 			}
+			var mask *image.Alpha
+			if len(cmd.Clip) > 0 {
+				if clipRect, ok := rasterSegmentsPixelBounds(cmd.Clip, page.PixelTransform(RasterMatrix{1, 0, 0, 1, 0, 0}, pageH), 2, dstPageBounds); ok {
+					groupBounds = groupBounds.Intersect(clipRect)
+					if groupBounds.Empty() {
+						i = end
+						continue
+					}
+				}
+				var err error
+				mask, err = rasterClipMask(ctx, b, page, cmd.Clip, masks)
+				if err != nil {
+					return err
+				}
+				groupBounds = groupBounds.Intersect(mask.Rect)
+				if groupBounds.Empty() {
+					i = end
+					continue
+				}
+			}
 			offscreen := image.NewRGBA(image.Rect(0, 0, groupBounds.Dx(), groupBounds.Dy()))
 			if err := b.renderCommands(ctx, page, commands[i+1:end], offscreen, groupBounds.Min, pageW, pageH, space, toLinear, linearLUT, linearImages, masks, scratch); err != nil {
 				return err
 			}
-			if err := compositeGroupAlpha(ctx, img, groupBounds.Sub(offset), offscreen, cmd.GroupAlpha); err != nil {
+			if err := compositeGroupAlpha(ctx, img, groupBounds.Sub(offset), offscreen, cmd.GroupAlpha, mask, groupBounds.Min); err != nil {
 				return err
 			}
 			i = end
@@ -857,10 +912,13 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 			line.applyLineJoin(options.Join, options.MiterLimit, options.MiterLimitSet)
 			style = canvas.Style{Stroke: paint, StrokeWidth: options.Width, StrokeCapper: pathLineCap(options.Cap, canvas.ButtCap), StrokeJoiner: line.lineJoin, FillRule: canvas.NonZero}
 			if len(options.Dashes) > 0 {
-				style.DashOffset = options.DashOffset / options.Width
-				style.Dashes = make([]float64, len(options.Dashes))
-				for j, dash := range options.Dashes {
-					style.Dashes[j] = dash / options.Width
+				if offset, dashes := normalizeCanvasDash(options.DashOffset, options.Dashes); len(dashes) > 0 {
+					options.DashOffset = offset
+					style.DashOffset = offset / options.Width
+					style.Dashes = make([]float64, len(dashes))
+					for j, dash := range dashes {
+						style.Dashes[j] = dash / options.Width
+					}
 				}
 			}
 			var pointPath GeometryPath

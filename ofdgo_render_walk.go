@@ -26,6 +26,12 @@ type pageWalkTemplateRenderer interface {
 	renderTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix) (bool, error)
 }
 
+// pageWalkObjectSuppressor 允许后端访问器在模板页等非主图层遍历期间抑制对象标记
+type pageWalkObjectSuppressor interface {
+	beginSuppressObjects()
+	endSuppressObjects()
+}
+
 // pageWalkCompositeFormRenderer 允许后端访问器按需将复合图元引用直接输出为表单对象
 type pageWalkCompositeFormRenderer interface {
 	renderCompositeForm(ref *CompositeGraphicUnit, object CompositeObject, matrix Matrix, clip *GeometryPath, references map[*CompositeGraphicUnit]bool) (bool, error)
@@ -311,6 +317,10 @@ func (r *Renderer) WalkObjectContext(ctx context.Context, object *GraphicObject,
 // 入参: template 模板页内容, offsetX 页面视口横偏移, offsetY 页面视口纵偏移, pageOrigin 页面原点变换, visitor 页面访问器
 // 返回: error 遍历或访问器错误
 func (r *Renderer) walkTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix, visitor PageVisitor) error {
+	if suppressor, ok := visitor.(pageWalkObjectSuppressor); ok {
+		suppressor.beginSuppressObjects()
+		defer suppressor.endSuppressObjects()
+	}
 	if hook, ok := visitor.(pageWalkTemplateRenderer); ok {
 		handled, err := hook.renderTemplatePage(template, offsetX, offsetY, pageOrigin)
 		if handled || err != nil {
@@ -400,8 +410,33 @@ func (r *Renderer) walkLayers(layers []Layer, order int, pageOrigin *Matrix, vis
 				return err
 			}
 		}
+		for i := range layer.PageBlock {
+			var walkErr error
+			yieldPageBlockPtrs(&layer.PageBlock[i], nil, func(object *GraphicObject) bool {
+				walkErr = r.walkObject(object, state, visitor, nil)
+				return walkErr == nil
+			})
+			if walkErr != nil {
+				return walkErr
+			}
+		}
 	}
 	return nil
+}
+
+// pageBlockObjectCount 递归统计页块列表中的图形对象总数
+// 入参: blocks 页块列表
+// 返回: int 图形对象总数
+func pageBlockObjectCount(blocks []PageBlock) int {
+	count := 0
+	for _, block := range blocks {
+		if len(block.Objects) != 0 {
+			count += len(block.Objects)
+			continue
+		}
+		count += len(block.TextObject) + len(block.PathObject) + len(block.ImageObject) + len(block.CompositeObject) + pageBlockObjectCount(block.PageBlock)
+	}
+	return count
 }
 
 // walkObject 访问对象并传递当前资源引用链
@@ -449,7 +484,7 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 					if len(unit.Objects) != 0 {
 						count = len(unit.Objects)
 					} else {
-						count = len(unit.TextObject) + len(unit.PathObject) + len(unit.ImageObject) + len(unit.CompositeObject)
+						count = len(unit.TextObject) + len(unit.PathObject) + len(unit.ImageObject) + len(unit.CompositeObject) + pageBlockObjectCount(unit.PageBlock)
 					}
 				}
 			}

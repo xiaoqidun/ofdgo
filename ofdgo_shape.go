@@ -305,8 +305,8 @@ func (p PathObject) reshape(kind ShapeKind, box Box) (PathObject, error) {
 		return PathObject{}, err
 	}
 	boundary, _ := ParseBox(shape.Boundary)
-	if m.a > 0 && m.d > 0 && m.b == 0 && m.c == 0 {
-		p.Boundary = fmt.Sprintf("%g %g %g %g", box.X+boundary.X*m.a-m.e, box.Y+boundary.Y*m.d-m.f, boundary.W*m.a, boundary.H*m.d)
+	if m.a > 0 && m.d > 0 && m.b == 0 && m.c == 0 && m.e == 0 && m.f == 0 {
+		p.Boundary = fmt.Sprintf("%g %g %g %g", box.X+boundary.X*m.a, box.Y+boundary.Y*m.d, boundary.W*m.a, boundary.H*m.d)
 	} else {
 		m.e, m.f = 0, 0
 		var x, y float64

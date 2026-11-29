@@ -544,10 +544,10 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		clipPaths:        p.clipPaths,
 		textOrigins:      maps.Clone(p.textOrigins),
 	}
+	defer p.mergeReferences(&local)
 	if err := build(&local); err != nil {
 		return nil, box, err
 	}
-	p.usedReferences = p.usedReferences || local.usedReferences
 	if err := p.ctx.Err(); err != nil {
 		return nil, box, err
 	}
@@ -821,7 +821,7 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 		region, err = geometry.Combine(region, shape, operation)
 		return err
 	}
-	if err := mask.WalkContext(p.ctx, visitor); err != nil {
+	if err := mask.Walk(p.ctx, visitor); err != nil {
 		return pdfgo.Path{}, err
 	}
 	path := pdfgo.Path{}

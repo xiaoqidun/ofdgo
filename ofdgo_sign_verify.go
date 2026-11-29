@@ -1297,20 +1297,14 @@ func (r *Reader) verifyDocumentSignaturesContext(ctx context.Context, index int,
 	if err := xml.Unmarshal(data, &signatures); err != nil {
 		return nil, err
 	}
-	var scope *versionSignatureScope
-	if view.versionInfo != nil {
-		scope, err = view.buildVersionSignatureScope(ctx, sigListPath, signatures)
-		if err != nil {
-			return nil, err
-		}
+	entries, err := view.viewSignatureEntries(ctx, sigListPath, signatures)
+	if err != nil {
+		return nil, err
 	}
-	reports := make([]SignatureVerifyReport, 0, len(signatures.List))
-	for _, sigRef := range signatures.List {
+	reports := make([]SignatureVerifyReport, 0, len(entries))
+	for _, sigRef := range entries {
 		if err := ctx.Err(); err != nil {
 			return reports, err
-		}
-		if scope != nil && !view.versionSignatureMatches(ctx, scope, sigRef) {
-			continue
 		}
 		reports = append(reports, view.verifySignature(ctx, sigListPath, &signatures, sigRef, &options))
 	}

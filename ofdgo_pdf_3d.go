@@ -179,7 +179,7 @@ func (p *pdfImporter) threeDPainter(ctx context.Context, page *pdfgo.Page, sourc
 		if err != nil {
 			return nil, err
 		}
-		resource, err := p.reader.CreateImage(ctx, img)
+		resource, err := p.reader.CreateImage(ctx, img, pdfgo.ImageWriteOptions{})
 		if err != nil {
 			return nil, err
 		}

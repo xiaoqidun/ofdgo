@@ -86,7 +86,7 @@ func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 				glyfSize += len(data) + len(data)%2
 			}
 		}
-		if glyfSize > 0 || !hasBitmapTables(table) {
+		if glyfSize > 0 || !hasBitmapTables(sfnt.Tables) {
 			locaFormat := uint16(1)
 			if glyfSize <= 0x1fffe {
 				locaFormat = 0

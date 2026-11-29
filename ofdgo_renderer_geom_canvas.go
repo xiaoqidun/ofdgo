@@ -645,10 +645,63 @@ func (DefaultBackend) Stroke(path GeometryPath, options StrokeOptions) (result G
 	style := pathStyle{lineJoin: canvas.MiterJoin, lineCap: canvas.ButtCap, miterLimit: defaultMiterLimit}
 	style.applyLineJoin(options.Join, options.MiterLimit, options.MiterLimitSet)
 	style.lineCap = pathLineCap(options.Cap, style.lineCap)
-	p = p.Dash(options.DashOffset, options.Dashes...)
+	p = dashCanvasPath(p, options.DashOffset, options.Dashes)
 	p = flattenCanvasPath(p, tolerance)
 	p = strokeCanvasPath(p, options.Width, style.lineCap, style.lineJoin, tolerance)
 	return *geometryFromCanvasPath(p), nil
+}
+
+// normalizeCanvasDash 按完整周期常数时间归约画布虚线偏移至非负半开区间
+// 入参: offset 虚线偏移, dashes 虚线间隔序列
+// 返回: float64 归约后的偏移, []float64 有效虚线间隔副本
+func normalizeCanvasDash(offset float64, dashes []float64) (float64, []float64) {
+	if len(dashes) == 0 {
+		return 0, nil
+	}
+	total := 0.0
+	for _, d := range dashes {
+		if !finite(d) || d < 0 {
+			return 0, nil
+		}
+		total += d
+	}
+	if len(dashes)%2 == 1 {
+		total *= 2
+	}
+	if !finite(total) || total <= 0 {
+		return 0, nil
+	}
+	if !finite(offset) {
+		offset = 0
+	} else {
+		offset = math.Mod(offset, total)
+		if offset < 0 {
+			offset += total
+		}
+		if offset >= total || offset == 0 {
+			offset = 0
+		}
+	}
+	return offset, slices.Clone(dashes)
+}
+
+// dashCanvasPath 先按完整周期归约虚线偏移再调用画布路径虚线切分，避免大偏移死循环与负偏移错位
+// 入参: p 源画布路径, offset 虚线偏移, dashes 虚线间隔序列
+// 返回: *canvas.Path 虚线切分后的路径
+func dashCanvasPath(p *canvas.Path, offset float64, dashes []float64) *canvas.Path {
+	if p == nil || len(dashes) == 0 {
+		return p
+	}
+	for _, d := range dashes {
+		if !finite(d) || d < 0 {
+			return &canvas.Path{}
+		}
+	}
+	normalizedOffset, normalizedDashes := normalizeCanvasDash(offset, dashes)
+	if len(normalizedDashes) == 0 {
+		return p
+	}
+	return p.Dash(normalizedOffset, normalizedDashes...)
 }
 
 // Clip 解析对象裁剪并与父裁剪相交，保留未裁剪与完全裁去的区别
@@ -679,7 +732,11 @@ func (r *Renderer) strokeDashedCanvasPath(path *canvas.Path, width float64, cap 
 		return &canvas.Path{}
 	}
 	options := canvasStrokeOptions(width, cap, join, canvas.Tolerance)
-	options.DashOffset, options.Dashes = offset, dashes
+	if normalizedOffset, normalizedDashes := normalizeCanvasDash(offset, dashes); len(normalizedDashes) > 0 {
+		options.DashOffset, options.Dashes = normalizedOffset, normalizedDashes
+	} else {
+		options.DashOffset, options.Dashes = offset, dashes
+	}
 	stroke := canvasStrokePath
 	if fill {
 		stroke = canvasStrokeFillPath

@@ -965,7 +965,7 @@ func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) err
 	if pdfDest == nil {
 		pdfDest = reader.pdfDestinations.clone()
 	}
-	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), encryption: e.encryption, selectedVersion: reader.selectedVersion, resources: resources, pdfDestinations: pdfDest}
+	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, resources: resources, pdfDestinations: pdfDest}
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -983,6 +983,56 @@ func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) err
 	if err := next.retainLoadedStates(ctx, e); err != nil {
 		return err
 	}
+	if e.source != nil && next.source != nil {
+		retired := maps.Clone(e.source.retiredAttachments)
+		keptSource := make(map[string]bool, len(e.pages))
+		for _, page := range e.pages {
+			if e.source.pages[page.ID] != nil {
+				keptSource[page.ID] = true
+			}
+		}
+		retired, err = e.collectRetiredPages(ctx, keptSource, retired)
+		if err != nil {
+			return err
+		}
+		if len(retired) != 0 {
+			if e.source.reader != nil {
+				for name := range maps.Clone(retired) {
+					if file, ok := e.source.reader.packageFile(name); ok {
+						actual := cleanPackagePath(file.Name)
+						if actual != name {
+							delete(retired, name)
+							retired[actual] = true
+						}
+					}
+				}
+			}
+			for name, data := range reader.files {
+				cleanName := cleanPackagePath(name)
+				if !retired[cleanName] {
+					continue
+				}
+				if e.source.reader != nil {
+					if prev, existed := e.source.reader.files[name]; existed && bytes.Equal(prev, data) {
+						continue
+					}
+					if prev, existed := e.source.reader.files[cleanName]; existed && bytes.Equal(prev, data) {
+						continue
+					}
+				}
+				delete(retired, cleanName)
+			}
+			if len(retired) != 0 {
+				next.source.retiredAttachments = retired
+			}
+		}
+		next.source.removedAttachments = maps.Clone(e.source.removedAttachments)
+		next.source.fallbackDocID = e.source.fallbackDocID
+		next.source.fromNew = e.source.fromNew
+	} else if e.source == nil && next.source != nil && next.DocumentCount() == 1 {
+		next.source.fromNew = true
+	}
+	next.identityCounter, next.docTokens, next.verTokens = e.identityCounter, e.docTokens, e.verTokens
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -993,6 +1043,7 @@ func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) err
 		after := e.transactionSnapshot()
 		after.pdfDestinations = e.pdfDestinations.clone()
 		before.history, after.history = nil, nil
+		before.encryption, before.encHold, after.encryption, after.encHold = nil, nil, nil, nil
 		change.undo = func(e *Editor) {
 			after.retainDocumentResources(e)
 			e.restoreResourceSnapshot(before)
@@ -1240,10 +1291,14 @@ func (e *Editor) matchesRegisteredResource(ctx context.Context, source *Editor, 
 func (e *Editor) restoreResourceSnapshot(state Editor) {
 	dest := state.pdfDestinations
 	state = state.transactionSnapshot()
+	state.retainDocumentResources(e)
 	if dest != nil {
 		state.pdfDestinations = dest.clone()
 	} else {
 		state.pdfDestinations = e.pdfDestinations.clone()
+	}
+	if state.identityCounter == nil {
+		state.identityCounter = e.identityCounter
 	}
 	state.history, state.historyIndex, state.historyLimit = e.history, e.historyIndex, e.historyLimit
 	state.serial, state.revision = e.serial, e.revision

@@ -42,10 +42,11 @@ type stampContentState struct {
 // stampContentStateKey 隔离渲染器私有的共享签章数据
 type stampContentStateKey struct{}
 
-// patternCellKey 区分共享底纹、透明度、分辨率、页面资源作用域、打印状态、底纹页变换与影响单元语义的变换
+// patternCellKey 区分共享底纹、透明度、透明组归属、分辨率、页面资源作用域、打印状态、底纹页变换与影响单元语义的变换
 type patternCellKey struct {
 	pattern        *Pattern
 	alpha          int
+	grouped        bool
 	matrix         [6]float64
 	dpi            float64
 	printing       bool
@@ -214,9 +215,9 @@ func (c *semanticCompiler) internPageScope(res []*parsedRes) *pdfPageScopeNode {
 }
 
 // patternCell 复用同次编译中相同底纹单元并施加单元宽高边界裁剪，不污染单元内部默认颜色
-// 入参: pattern 底纹画刷, matrix 单元到页面矩阵
+// 入参: pattern 底纹画刷, matrix 单元到页面矩阵, grouped 是否已由外层透明组承载不透明度
 // 返回: []RasterCommand 只读单元指令, error 编译错误
-func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix) ([]RasterCommand, error) {
+func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix, grouped bool) ([]RasterCommand, error) {
 	ctx := c.renderer.pageContext
 	if ctx == nil {
 		ctx = context.Background()
@@ -244,9 +245,14 @@ func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix) ([]
 	if patternAlpha == 0 {
 		return nil, nil
 	}
+	keyAlpha := patternAlpha
+	if grouped {
+		keyAlpha = 255
+	}
 	key := patternCellKey{
 		pattern:       pattern.Pattern,
-		alpha:         patternAlpha,
+		alpha:         keyAlpha,
+		grouped:       grouped,
 		matrix:        matrix.Values(),
 		dpi:           c.page.DPI,
 		printing:      c.renderer.printing,
@@ -269,14 +275,6 @@ func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix) ([]
 	if err != nil {
 		return nil, err
 	}
-	count := 0
-	for range pattern.CellContent.objects() {
-		count++
-		if count > 1 {
-			break
-		}
-	}
-	useGroup := patternAlpha < 255 && count > 1
 	cellPatternPage := tileMatrix
 	child := &semanticCompiler{renderer: c.renderer, geometry: c.geometry, page: &RasterPage{Width: c.page.Width, Height: c.page.Height, DPI: c.page.DPI}, pattern: true, patterns: c.patterns, patternReferences: c.patternReferences, patternPage: &cellPatternPage, pageScopes: c.pageScopes}
 	prevPatternPage := c.renderer.patternPage
@@ -287,22 +285,16 @@ func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix) ([]
 			c.pageScopes = child.pageScopes
 		}
 	}()
-	if useGroup {
-		child.page.Commands = append(child.page.Commands, RasterCommand{Group: RasterGroupBegin, GroupAlpha: uint8(patternAlpha)})
-	}
 	for object := range pattern.CellContent.objects() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !useGroup {
+		if !grouped {
 			object = mergeGraphicObjectAlpha(object, pattern.Alpha)
 		}
 		if err := c.renderer.WalkObjectContext(ctx, &object, RenderState{Defaults: nil, Parent: &matrix, BoundaryInCTM: true, Clip: cellClip}, child); err != nil {
 			return nil, err
 		}
-	}
-	if useGroup {
-		child.page.Commands = append(child.page.Commands, RasterCommand{Group: RasterGroupEnd})
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

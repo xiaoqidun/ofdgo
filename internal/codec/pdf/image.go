@@ -97,8 +97,15 @@ func ImageProcessColorants(image *pdfgo.Image) ([4]bool, bool, error) {
 	if err != nil {
 		return [4]bool{}, false, err
 	}
-	space := &pdfgo.ColorSpace{Model: "DeviceCMYK"}
-	process := source.PrepareProcess(&pdfgo.ColorantDevice{Space: space}, space, false)
+	space, err := pdfgo.NewDeviceColorSpace("DeviceCMYK")
+	if err != nil {
+		return [4]bool{}, false, err
+	}
+	device, err := pdfgo.NewColorantDevice(space, nil)
+	if err != nil {
+		return [4]bool{}, false, err
+	}
+	process := source.PrepareProcess(device, space, false)
 	mask := process.Mask()
 	return mask, mask != ([4]bool{}), nil
 }

@@ -234,11 +234,7 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 						stroke := *command.Stroke
 						scale := math.Sqrt(math.Abs(matrix.a*matrix.d - matrix.b*matrix.c))
 						stroke.Width *= scale
-						stroke.DashOffset *= scale
-						stroke.Dashes = slices.Clone(stroke.Dashes)
-						for i := range stroke.Dashes {
-							stroke.Dashes[i] *= scale
-						}
+						stroke.DashOffset, stroke.Dashes = scaleCanvasDash(stroke.DashOffset, stroke.Dashes, scale)
 						command.Stroke = &stroke
 					}
 				}

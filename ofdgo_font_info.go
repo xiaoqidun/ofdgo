@@ -890,6 +890,33 @@ func (r *Renderer) countLayerFonts(layer Layer, usage map[string]int) {
 	for _, obj := range layer.CompositeObject {
 		r.countCompositeFonts(obj, usage, defaults, nil)
 	}
+	r.countPageBlockFonts(layer.PageBlock, usage, defaults)
+}
+
+// countPageBlockFonts 递归统计页块中的字体使用次数
+// 入参: blocks 页块列表, usage 字体使用次数, defaults 默认绘制参数
+func (r *Renderer) countPageBlockFonts(blocks []PageBlock, usage map[string]int, defaults *DrawParam) {
+	for _, block := range blocks {
+		if len(block.Objects) > 0 {
+			for _, obj := range block.Objects {
+				r.countObjectFonts(obj, usage, defaults, nil)
+			}
+			continue
+		}
+		for _, text := range block.TextObject {
+			r.countObjectFonts(GraphicObject{Type: "TextObject", TextObject: text}, usage, defaults, nil)
+		}
+		for _, path := range block.PathObject {
+			r.countObjectFonts(GraphicObject{Type: "PathObject", PathObject: path}, usage, defaults, nil)
+		}
+		for _, image := range block.ImageObject {
+			r.countObjectFonts(GraphicObject{Type: "ImageObject", ImageObject: image}, usage, defaults, nil)
+		}
+		for _, obj := range block.CompositeObject {
+			r.countCompositeFonts(obj, usage, defaults, nil)
+		}
+		r.countPageBlockFonts(block.PageBlock, usage, defaults)
+	}
 }
 
 // countObjectFonts 统计图元字体使用次数

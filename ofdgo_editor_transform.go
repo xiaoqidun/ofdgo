@@ -460,15 +460,10 @@ func (e *Editor) orientObjects(page int, ids []string, matrix Matrix) error {
 // 返回: error 错误信息
 func (e *Editor) transformObjects(page int, objects []GraphicObject, transform func(GraphicObject) (GraphicObject, error)) (err error) {
 	defer e.bindPageIndex(page)()
-	count, maximum := len(e.resources), e.maxID
-	idsReady := e.source != nil && e.source.idsReady
+	rollback := e.snapshotResources()
 	defer func() {
 		if err != nil {
-			clear(e.resources[count:])
-			e.resources, e.maxID = e.resources[:count], maximum
-			if e.source != nil {
-				e.source.idsReady = idsReady
-			}
+			e.restoreResources(rollback)
 		}
 	}()
 	after := make([]GraphicObject, len(objects))

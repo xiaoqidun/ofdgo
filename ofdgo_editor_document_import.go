@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"maps"
 	"slices"
@@ -35,13 +36,14 @@ type DocumentImportOptions struct {
 
 // editorDocumentImport 保存文档依赖及原始引用位置
 type editorDocumentImport struct {
-	ctx      context.Context
-	source   *Reader
-	files    map[string]*versionEditFile
-	borrowed map[string]bool
-	kinds    map[string]int
-	queue    []string
-	progress editorProgress
+	ctx          context.Context
+	source       *Reader
+	selectedDocs []int
+	files        map[string]*versionEditFile
+	borrowed     map[string]bool
+	kinds        map[string]int
+	queue        []string
+	progress     editorProgress
 }
 
 // documentImportVersion 合并OFD格式版本
@@ -230,7 +232,7 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 	if len(indexes) == 0 {
 		return []int{}, ctx.Err()
 	}
-	migration := &editorDocumentImport{ctx: ctx, source: source, files: make(map[string]*versionEditFile),
+	migration := &editorDocumentImport{ctx: ctx, source: source, selectedDocs: indexes, files: make(map[string]*versionEditFile),
 		borrowed: make(map[string]bool), kinds: make(map[string]int), progress: editorProgress(options.OnProgress).withContext(ctx)}
 	if err := migration.progress.report("documents", 0, len(indexes)); err != nil {
 		return nil, err
@@ -259,7 +261,7 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 	if err := migration.load(false); err != nil {
 		return nil, err
 	}
-	err = e.editDocumentsContext(ctx, func(reader *Reader, target []byte, targetRoot *editorXML) (int, error) {
+	err = e.editDocumentsWithIdentity(ctx, false, false, func(reader *Reader, target []byte, targetRoot *editorXML) (int, error) {
 		version, err := documentImportVersion(targetRoot.attr("Version"), root.attr("Version"))
 		if err != nil {
 			return 0, err
@@ -450,6 +452,19 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 			return 0, err
 		}
 		return at, nil
+	}, func(next *Editor, reader *Reader) {
+		seen := make(map[string]bool, len(indexes))
+		for i := range indexes {
+			pos := at + i
+			if pos < 0 || pos >= len(reader.ofd.DocBody) {
+				continue
+			}
+			dir := editorDocBodyDirectory(ctx, reader, reader.ofd.DocBody[pos])
+			if dir != "" && !seen[dir] {
+				seen[dir] = true
+				next.allocateDocumentToken(dir)
+			}
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -483,6 +498,72 @@ func (m *editorDocumentImport) reference(file *versionEditFile, node *editorXML,
 	return nil
 }
 
+// filterSignatureList 按待导入文档作用域裁剪共享签名列表中未选文档的签名条目
+// 入参: name 签名列表包内路径, data 原列表XML字节
+// 返回: []byte 裁剪后字节, bool 是否发生修改, error 读取、解析或取消错误
+func (m *editorDocumentImport) filterSignatureList(name string, data []byte) ([]byte, bool, error) {
+	if err := m.ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if m.source == nil || m.source.ofd == nil || len(m.selectedDocs) == 0 || len(m.selectedDocs) >= m.source.DocumentCount() {
+		return data, false, nil
+	}
+	cleanList := cleanPackagePath(name)
+	if !validPackagePath(cleanList) {
+		return data, false, nil
+	}
+	var list Signatures
+	if err := xml.Unmarshal(data, &list); err != nil || len(list.List) == 0 {
+		return data, false, nil
+	}
+	keepKeys := make(map[[2]string]bool, len(list.List))
+	matchedOwner := false
+	for _, docIdx := range m.selectedDocs {
+		uses, err := m.source.documentUsesSignatureList(m.ctx, docIdx, cleanList)
+		if err != nil {
+			return nil, false, err
+		}
+		if !uses {
+			continue
+		}
+		matchedOwner = true
+		view := m.source.deriveView(nil, docIdx, nil)
+		view.fileIndex, view.fileNames, view.ofd = m.source.fileIndex, m.source.fileNames, m.source.ofd
+		keys, scoped, err := view.currentDocumentSignatureKeys(m.ctx, cleanList, list)
+		if err != nil {
+			return nil, false, err
+		}
+		if !scoped {
+			return data, false, nil
+		}
+		maps.Copy(keepKeys, keys)
+	}
+	if !matchedOwner {
+		return data, false, nil
+	}
+	root, err := parseEditorXMLContext(m.ctx, data)
+	if err != nil {
+		return nil, false, err
+	}
+	var patches []editorXMLPatch
+	for _, node := range root.children {
+		if err := m.ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if !node.matchesOFD("Signature") {
+			continue
+		}
+		sigPath := cleanPackagePath(signatureRefPath(cleanList, node.attr("BaseLoc")))
+		if !validPackagePath(sigPath) || !keepKeys[[2]string{node.attr("ID"), sigPath}] {
+			patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
+		}
+	}
+	if len(patches) == 0 {
+		return data, false, nil
+	}
+	return editorPatchXML(data, patches), true, m.ctx.Err()
+}
+
 // collect 收集标准引用并保持未知扩展载荷原文
 // 入参: file 来源文件, root 文件根节点, node 当前节点, base 资源目录
 // 返回: error 引用或取消错误
@@ -492,6 +573,21 @@ func (m *editorDocumentImport) collect(file *versionEditFile, root, node *editor
 	}
 	if !node.matchesOFD(node.name.Local) {
 		return nil
+	}
+	if node == root && root.matchesOFD("Signatures") && len(m.selectedDocs) != 0 && len(m.selectedDocs) < m.source.DocumentCount() {
+		filteredData, changed, err := m.filterSignatureList(file.name, file.data)
+		if err != nil {
+			return err
+		}
+		if changed {
+			file.data = filteredData
+			delete(m.borrowed, file.name)
+			root, err = parseEditorXMLContext(m.ctx, file.data)
+			if err != nil {
+				return err
+			}
+			node = root
+		}
 	}
 	parent := ""
 	if node.parent != nil {

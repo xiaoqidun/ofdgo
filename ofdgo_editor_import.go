@@ -187,7 +187,7 @@ func mergeImportIndex(ctx context.Context, reader *Reader, files map[string][]by
 	return "/" + name, nil
 }
 
-// collectImportedSignatureFiles 从导入的签名索引片段与新写入文件集合提取全部签章自有文件路径
+// collectImportedSignatureFiles 从导入的签名索引片段与新写入文件集合提取全部签章自有及原始凭据文件路径
 // 入参: listPath 目标签名列表路径, entries 新增Signature片段, files 新写入文件表
 // 返回: []string 规范化签章文件路径列表
 func collectImportedSignatureFiles(listPath string, entries []byte, files map[string][]byte) []string {
@@ -217,6 +217,15 @@ func collectImportedSignatureFiles(listPath string, entries []byte, files map[st
 				if sigFile.SignedInfo.Seal.BaseLoc != "" {
 					add(signatureRefPath(sigPath, sigFile.SignedInfo.Seal.BaseLoc))
 				}
+				for _, ref := range sigFile.SignedInfo.References.Reference {
+					if ref.FileRef == "" {
+						continue
+					}
+					refPath := cleanPackagePath(signatureRefPath(sigPath, ref.FileRef))
+					if _, exists := files[refPath]; exists {
+						add(refPath)
+					}
+				}
 			}
 		}
 	}
@@ -225,8 +234,8 @@ func collectImportedSignatureFiles(listPath string, entries []byte, files map[st
 
 // syncVersionSignatureManifest 将导入的签章列表与签章文件同步登记到当前版本FileList
 // 入参: ctx 取消上下文, baseReader 原阅读器, parts 版本隔离后的修改集, replaceFrom 需替换的旧签名列表路径, listPath 目标签名列表路径, sigFiles 导入的签章文件列表
-// 返回: error 读取或编码错误
-func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts map[string][]byte, replaceFrom, listPath string, sigFiles []string) error {
+// 返回: bool 版本清单是否实际更新, error 读取或编码错误
+func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts map[string][]byte, replaceFrom, listPath string, sigFiles []string) (bool, error) {
 	verLoc := cleanPackagePath(baseReader.versionInfo.Location)
 	if ofdData, ok := parts["OFD.xml"]; ok {
 		if ofdRoot, err := parseEditorXMLContext(ctx, ofdData); err == nil {
@@ -253,12 +262,13 @@ func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts
 	addFiles := append([]string{listPath}, sigFiles...)
 	_, updated, err := signatureUpdateVersionManifest(ctx, view, verLoc, replaceFrom, listPath, addFiles, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if updated != nil {
 		parts[verLoc] = updated
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 // ImportObjects 迁移选区及引用资源，不改变来源与目标页面结构，提交一次撤销记录
@@ -1297,8 +1307,10 @@ func (m *editorPageImport) signatureID(source, kind, id string) (string, error) 
 				sigLoc = "/" + resolveResourcePath("OFD.xml", "", bodySig)
 			}
 		}
+		excludeList := ""
 		if sigLoc != "" {
 			name := m.target.ResPath(sigLoc)
+			excludeList = cleanPackagePath(name)
 			data, err := m.target.readFileViewContext(m.ctx, name)
 			if err != nil {
 				return "", err
@@ -1318,6 +1330,9 @@ func (m *editorPageImport) signatureID(source, kind, id string) (string, error) 
 					sequence.observe(stamp.ID)
 				}
 			}
+		}
+		if err := observeDocumentSignatureIDs(m.ctx, m.target, m.target.documentIndex, excludeList, &sequence); err != nil {
+			return "", err
 		}
 		m.signatureIDs = &sequence
 	}
@@ -1384,9 +1399,30 @@ func (m *editorPageImport) signatures() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	var allowed map[[2]string]bool
+	if m.reader.versionInfo != nil || m.reader.currentVersioned() {
+		var list Signatures
+		if err := xml.Unmarshal(data, &list); err != nil {
+			return nil, err
+		}
+		currentEntries, _, err := m.reader.filterViewSignatures(m.ctx, name, list)
+		if err != nil {
+			return nil, err
+		}
+		if len(currentEntries) == 0 {
+			return nil, nil
+		}
+		allowed = make(map[[2]string]bool, len(currentEntries))
+		for _, entry := range currentEntries {
+			allowed[[2]string{entry.ID, entry.BaseLoc}] = true
+		}
+	}
 	var entries []byte
 	for _, node := range root.children {
 		if node.name.Local != "Signature" {
+			continue
+		}
+		if allowed != nil && !allowed[[2]string{node.attr("ID"), node.attr("BaseLoc")}] {
 			continue
 		}
 		loc, err := m.resolve(name, "", node.attr("BaseLoc"))
@@ -1420,18 +1456,21 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	if err := m.ctx.Err(); err != nil {
 		return nil, err
 	}
-	files := maps.Clone(base.reader.files)
-	if files == nil {
-		files = make(map[string][]byte)
+	delta := maps.Clone(m.files)
+	if delta == nil {
+		delta = make(map[string][]byte)
 	}
-	maps.Copy(files, m.files)
 	name := base.reader.documentRoot
 	if file, ok := base.reader.packageFile(name); ok {
 		name = cleanPackagePath(file.Name)
 	}
-	data, err := base.reader.readFileViewContext(m.ctx, name)
-	if err != nil {
-		return nil, err
+	data, ok := delta[name]
+	var err error
+	if !ok {
+		data, err = base.reader.readFileViewContext(m.ctx, name)
+		if err != nil {
+			return nil, err
+		}
 	}
 	root, err := parseEditorXMLContext(m.ctx, data)
 	if err != nil {
@@ -1450,7 +1489,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	}
 	var content []byte
 	if len(m.resourceXML) != 0 {
-		name, added, err := mergePackageResources(m.ctx, base.reader, files, base.document, m.directory, m.resourceXML)
+		name, added, err := mergePackageResources(m.ctx, base.reader, delta, base.document, m.directory, m.resourceXML)
 		if err != nil {
 			return nil, err
 		}
@@ -1491,7 +1530,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	}
 	data = editorPatchXML(data, patches)
 	if len(annotations) != 0 {
-		loc, err := mergeImportIndex(m.ctx, base.reader, files, base.document.Annotations, path.Join(m.directory, "Annotations.xml"), "Annotations", annotations)
+		loc, err := mergeImportIndex(m.ctx, base.reader, delta, base.document.Annotations, path.Join(m.directory, "Annotations.xml"), "Annotations", annotations)
 		if err != nil {
 			return nil, err
 		}
@@ -1524,7 +1563,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 			content := append(bytes.Clone(data[node.open:node.close]), entries...)
 			data = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, node, content)})
 		} else {
-			loc, err := mergeImportIndex(m.ctx, base.reader, files, base.document.Attachments.Path, path.Join(m.directory, "Attachments.xml"), "Attachments", entries)
+			loc, err := mergeImportIndex(m.ctx, base.reader, delta, base.document.Attachments.Path, path.Join(m.directory, "Attachments.xml"), "Attachments", entries)
 			if err != nil {
 				return nil, err
 			}
@@ -1549,7 +1588,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 			content := append(bytes.Clone(data[node.open:node.close]), entries...)
 			data = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, node, content)})
 		} else {
-			loc, err := mergeImportIndex(m.ctx, base.reader, files, base.document.CustomTags.Path, path.Join(m.directory, "CustomTags.xml"), "CustomTags", m.structureXML)
+			loc, err := mergeImportIndex(m.ctx, base.reader, delta, base.document.CustomTags.Path, path.Join(m.directory, "CustomTags.xml"), "CustomTags", m.structureXML)
 			if err != nil {
 				return nil, err
 			}
@@ -1561,30 +1600,50 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 			}
 		}
 	}
-	files[name] = data
+	delta[name] = data
 	importedListPath := ""
 	replacedListFrom := ""
+	var rawOrigListData []byte
+	detachedOFD := false
 	var importedSigFiles []string
 	if len(signatures) != 0 {
-		bodySig := ""
+		bodySigPath := ""
 		if base.reader.ofd != nil && base.reader.documentIndex >= 0 && base.reader.documentIndex < len(base.reader.ofd.DocBody) {
-			bodySig = base.reader.ofd.DocBody[base.reader.documentIndex].Signatures
+			if bodySig := base.reader.ofd.DocBody[base.reader.documentIndex].Signatures; bodySig != "" {
+				bodySigPath = cleanPackagePath(resolveResourcePath("OFD.xml", "", bodySig))
+			}
 		}
-		needUpdateOFD := bodySig == ""
+		targetListPath := ""
+		if base.document.Signatures != "" {
+			targetListPath = cleanPackagePath(base.reader.ResPath(base.document.Signatures))
+		} else if bodySigPath != "" {
+			targetListPath = bodySigPath
+		}
+		isActiveList := targetListPath != "" && targetListPath == bodySigPath
+		needUpdateOFD := bodySigPath == ""
 		var loc string
 		var err error
-		if bodySig != "" && base.reader.versionInfo != nil {
-			origListPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", bodySig))
-			shared, shareErr := base.reader.versionSignatureListShared(m.ctx, origListPath)
+		if targetListPath != "" {
+			shared, shareErr := base.reader.currentSignatureListShared(m.ctx, targetListPath)
 			if shareErr != nil {
 				return nil, shareErr
 			}
 			if shared {
-				newListPath := packageAvailableName(base.reader, files, origListPath)
-				origData, readErr := base.reader.readFileViewContext(m.ctx, origListPath)
-				if readErr != nil {
-					return nil, readErr
+				newListPath := packageAvailableName(base.reader, delta, targetListPath)
+				origData, ok := delta[targetListPath]
+				if !ok {
+					var readErr error
+					origData, readErr = base.reader.readFileViewContext(m.ctx, targetListPath)
+					if readErr != nil {
+						return nil, readErr
+					}
 				}
+				rawOrigListData = origData
+				filteredOrig, filterErr := base.reader.filterSignatureListXMLForCurrentDocument(m.ctx, targetListPath, origData)
+				if filterErr != nil {
+					return nil, filterErr
+				}
+				origData = filteredOrig
 				origRoot, parseErr := parseEditorXMLContext(m.ctx, origData)
 				if parseErr != nil {
 					return nil, parseErr
@@ -1599,26 +1658,40 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 				} else {
 					merged = editorPatchXML(origData, []editorXMLPatch{{origRoot.close, origRoot.close, entries}})
 				}
-				files[newListPath] = merged
+				delta[newListPath] = merged
 				loc = "/" + newListPath
-				replacedListFrom = origListPath
-				needUpdateOFD = true
+				replacedListFrom = targetListPath
+				if isActiveList {
+					needUpdateOFD = true
+					detachedOFD = true
+				}
 			} else {
-				loc, err = mergeImportIndex(m.ctx, base.reader, files, "/"+origListPath, path.Join(m.directory, "Signs", "Signatures.xml"), "Signatures", signatures)
+				loc, err = mergeImportIndex(m.ctx, base.reader, delta, "/"+targetListPath, path.Join(m.directory, "Signs", "Signatures.xml"), "Signatures", signatures)
 			}
 		} else {
-			existingSig := base.document.Signatures
-			if existingSig == "" && bodySig != "" {
-				existingSig = "/" + resolveResourcePath("OFD.xml", "", bodySig)
-			}
-			loc, err = mergeImportIndex(m.ctx, base.reader, files, existingSig, path.Join(m.directory, "Signs", "Signatures.xml"), "Signatures", signatures)
+			loc, err = mergeImportIndex(m.ctx, base.reader, delta, "", path.Join(m.directory, "Signs", "Signatures.xml"), "Signatures", signatures)
 		}
 		if err != nil {
 			return nil, err
 		}
 		indexName := cleanPackagePath(loc)
+		if base.reader.ofd != nil {
+			otherProtected, protErr := base.reader.otherDocumentSignatureProtected(m.ctx)
+			if protErr != nil {
+				return nil, protErr
+			}
+			if otherProtected[indexName] {
+				return nil, fmt.Errorf("%w: protected file %s", ErrSignatureDependency, indexName)
+			}
+		}
 		importedListPath = indexName
-		indexData := files[indexName]
+		indexData, ok := delta[indexName]
+		if !ok {
+			indexData, err = base.reader.readFileViewContext(m.ctx, indexName)
+			if err != nil {
+				return nil, err
+			}
+		}
 		indexRoot, err := parseEditorXMLContext(m.ctx, indexData)
 		if err != nil {
 			return nil, err
@@ -1629,37 +1702,80 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 		if node := indexRoot.child("MaxSignId"); node != nil {
 			patch = editorXMLPatch{node.start, node.end, value}
 		}
-		files[indexName] = editorPatchXML(indexData, []editorXMLPatch{patch})
-		importedSigFiles = collectImportedSignatureFiles(indexName, signatures, files)
+		delta[indexName] = editorPatchXML(indexData, []editorXMLPatch{patch})
+		importedSigFiles = collectImportedSignatureFiles(indexName, signatures, delta)
 		if needUpdateOFD {
-			ofd, err := base.reader.readFileViewContext(m.ctx, "OFD.xml")
-			if err != nil {
-				return nil, err
+			ofdName := "OFD.xml"
+			if file, ok := base.reader.packageFile(ofdName); ok {
+				ofdName = cleanPackagePath(file.Name)
+			}
+			if base.reader.ofd != nil {
+				protected, _, err := base.reader.signatureRemovalProtected(m.ctx, "", nil, false)
+				if err != nil {
+					return nil, err
+				}
+				if protected["OFD.xml"] || protected[ofdName] {
+					return nil, fmt.Errorf("%w: protected file %s", ErrOFDEntryProtected, ofdName)
+				}
+			}
+			ofd, ok := delta[ofdName]
+			if !ok {
+				ofd, err = base.reader.readFileViewContext(m.ctx, ofdName)
+				if err != nil {
+					return nil, err
+				}
 			}
 			root, err := parseEditorXMLContext(m.ctx, ofd)
 			if err != nil {
 				return nil, err
 			}
-			ofdName := "OFD.xml"
-			if file, ok := base.reader.packageFile(ofdName); ok {
-				ofdName = cleanPackagePath(file.Name)
-			}
-			files[ofdName], err = editorXMLSetText(ofd, root.childAt("DocBody", base.reader.documentIndex), [][2]string{{"Signatures", loc}})
+			delta[ofdName], err = editorXMLSetText(ofd, root.childAt("DocBody", base.reader.documentIndex), [][2]string{{"Signatures", loc}})
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
-	parts, err := base.reader.versionChanges(m.ctx, files)
+	parts, err := base.reader.versionChanges(m.ctx, delta)
 	if err != nil {
 		return nil, err
 	}
+	manifestUpdated := false
 	if importedListPath != "" && base.reader.versionInfo != nil {
-		if err := syncVersionSignatureManifest(m.ctx, base.reader, parts, replacedListFrom, importedListPath, importedSigFiles); err != nil {
-			return nil, err
+		var syncErr error
+		manifestUpdated, syncErr = syncVersionSignatureManifest(m.ctx, base.reader, parts, replacedListFrom, importedListPath, importedSigFiles)
+		if syncErr != nil {
+			return nil, syncErr
 		}
 	}
-	files = maps.Clone(base.reader.files)
+	if replacedListFrom != "" && len(rawOrigListData) != 0 && base.reader.ofd != nil {
+		otherDocShared, shareErr := base.reader.signatureListSharedWithOtherDoc(m.ctx, replacedListFrom)
+		if shareErr != nil {
+			return nil, shareErr
+		}
+		if otherDocShared {
+			_, deps, depErr := base.reader.signatureRemovalProtected(m.ctx, "", nil, false)
+			if depErr != nil {
+				return nil, depErr
+			}
+			if !deps[replacedListFrom] {
+				var origList Signatures
+				if xml.Unmarshal(rawOrigListData, &origList) == nil {
+					keepSameDocKeys, keepErr := base.reader.sameDocRetainedListKeys(m.ctx, replacedListFrom, origList, manifestUpdated, detachedOFD)
+					if keepErr != nil {
+						return nil, keepErr
+					}
+					prunedOrig, pruneErr := base.reader.pruneDetachedSharedSignatureList(m.ctx, replacedListFrom, rawOrigListData, base.reader.documentIndex, keepSameDocKeys)
+					if pruneErr != nil {
+						return nil, pruneErr
+					}
+					if prunedOrig != nil {
+						parts[replacedListFrom] = prunedOrig
+					}
+				}
+			}
+		}
+	}
+	files := maps.Clone(base.reader.files)
 	if files == nil {
 		files = make(map[string][]byte)
 	}
@@ -1675,6 +1791,14 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	next := *base
 	next.reader, next.document = reader, doc
 	next.pages, next.origins = maps.Clone(base.pages), maps.Clone(base.origins)
+	next.customTagCount = 0
+	next.customTagCountReady = false
+	next.attachmentIDs = nil
+	next.pageResLoaded = false
+	next.pageResList = nil
+	next.richTextTagKnown = false
+	next.richTextTagPath = ""
+	next.richTextTagIndex = -1
 	for id, page := range next.pages {
 		if page.original == nil {
 			next.pages[id] = &editorSourcePage{ref: page.ref}
@@ -1682,6 +1806,26 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	}
 	for _, ref := range refs {
 		next.pages[ref.ID] = &editorSourcePage{ref: ref}
+	}
+	for _, p := range doc.Pages.Page {
+		if page := next.pages[p.ID]; page != nil {
+			if page.ref != p {
+				copied := *page
+				copied.ref = p
+				next.pages[p.ID] = &copied
+				if page.original != nil {
+					for id, origin := range next.origins {
+						if origin != nil && origin.page == page {
+							cloned := *origin
+							cloned.page = &copied
+							next.origins[id] = &cloned
+						}
+					}
+				}
+			}
+		} else {
+			next.pages[p.ID] = &editorSourcePage{ref: p}
+		}
 	}
 	next.idsReady = true
 	return &next, nil
@@ -1822,6 +1966,7 @@ func (e *Editor) importSelection(ctx context.Context, source *Editor, sourcePage
 		}
 		editor.bindImportResources()
 		editor.source, editor.maxID = next, migration.maximum
+		editor.resetFontCache()
 		next.idsReady = true
 		imported := make([]GraphicObject, len(layers))
 		for i, data := range layers {
@@ -2012,36 +2157,50 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 	if err := progress.report("commit", 0, 0); err != nil {
 		return nil, err
 	}
+	baseResourcesLen := len(e.resources)
 	e.bindImportResources()
 	if origSource == nil {
 		boundResources = slices.Clone(e.resources)
 	}
 	e.source, e.maxID = next, m.maximum
+	e.resetFontCache()
 	next.idsReady = true
 	e.outlines = outlines
 	e.pages = slices.Insert(e.pages, at, added...)
 	if change := e.recordChange(); change != nil {
+		var afterTail editorTailResources
+		var origTail editorTailResources
 		change.undo = func(e *Editor) {
+			afterTail = e.captureTailResources(baseResourcesLen, afterTail)
 			for i := range added {
 				added[i] = copyEditorPage(e.pages[at+i])
 			}
 			e.pages = slices.Delete(e.pages, at, at+len(added))
 			e.source = origSource
+			e.resetFontCache()
+			e.alignSourceResources()
 			if origSource == nil {
-				e.resources = slices.Clone(origResources)
+				e.resources = restoreBaseResources(e.resources, origResources)
 			}
+			e.filterTailResourcesAcrossSnapshots(baseResourcesLen, afterTail.promotedIDs)
+			e.restoreTailResources(origTail)
 			e.outlines = beforeOutlines
 		}
 		change.redo = func(e *Editor) {
+			origTail = e.captureTailResources(baseResourcesLen, origTail)
 			pages := make([]PageContent, len(added))
 			for i := range added {
 				pages[i] = copyEditorPage(added[i])
 			}
 			e.pages = slices.Insert(e.pages, at, pages...)
 			e.source = next
+			e.resetFontCache()
+			e.alignSourceResources()
 			if origSource == nil {
-				e.resources = slices.Clone(boundResources)
+				e.resources = restoreBaseResources(e.resources, boundResources)
 			}
+			e.filterTailResourcesAcrossSnapshots(baseResourcesLen, origTail.promotedIDs)
+			e.restoreTailResources(afterTail)
 			e.outlines = outlines
 		}
 	}
@@ -2063,7 +2222,9 @@ func (e *Editor) bindImportResources() {
 		}
 		if resource.image != nil {
 			resource.image = cloneEditorData(resource.image)
-			resource.image.MediaFile = "/" + resource.name
+			if resource.name != "" {
+				resource.image.MediaFile = "/" + resource.name
+			}
 		}
 	}
 }

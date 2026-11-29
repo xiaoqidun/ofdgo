@@ -121,7 +121,8 @@ func readType2Font(data []byte) (*type2Font, error) {
 		return nil, fmt.Errorf("unsupported CFF charstring type")
 	}
 	var privateRange []float64
-	if _, cid := dict[1230]; cid {
+	_, cid := dict[1230]
+	if cid {
 		fdArrOff, err := cffDictOffset(data, dict, 1236)
 		if err != nil {
 			return nil, fmt.Errorf("CID CFF requires FD normalization")
@@ -152,7 +153,7 @@ func readType2Font(data []byte) (*type2Font, error) {
 	if len(chars) == 0 {
 		return nil, fmt.Errorf("empty CFF charstrings")
 	}
-	if _, cid := dict[1230]; cid {
+	if cid {
 		selectOff, err := cffDictOffset(data, dict, 1237)
 		if err != nil {
 			return nil, fmt.Errorf("CID CFF requires FD normalization")
@@ -161,7 +162,7 @@ func readType2Font(data []byte) (*type2Font, error) {
 			return nil, fmt.Errorf("CID CFF requires FD normalization")
 		}
 	}
-	font := &type2Font{data: data, chars: chars, globals: globals, seed: 1}
+	font := &type2Font{data: data, chars: chars, globals: globals, seed: 1, cid: cid}
 	if _, err := readType2Private(data, privateRange, font); err != nil {
 		return nil, err
 	}

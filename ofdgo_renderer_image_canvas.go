@@ -265,6 +265,7 @@ func (r *Renderer) drawClippedImageInterpolate(ctx *canvas.Context, img image.Im
 	compiler, compiled := ctx.Renderer.(*canvasPageCompiler)
 	pdfOutput, pdf := ctx.Renderer.(*pdfRenderer)
 	svgOutput, isSVG := ctx.Renderer.(*svgResourceRenderer)
+	_, isCanvas := ctx.Renderer.(*canvas.Canvas)
 	if (pdf || isSVG) && imageClip != nil && imageClip.Empty() {
 		return
 	}
@@ -284,7 +285,7 @@ func (r *Renderer) drawClippedImageInterpolate(ctx *canvas.Context, img image.Im
 	pxPerMM := r.dpi / 25.4
 	pixelMatrix := [6]float64{total[0][0] * pxPerMM, total[1][0] * pxPerMM, total[0][1] * pxPerMM, total[1][1] * pxPerMM, 0, 0}
 	nearestAxis := compiled && isAxisAlignedCanvasMatrix(total) && baseimage.UseNearestNeighbor(img.Bounds(), pixelMatrix, interpolate)
-	skipTransparentEdge := pdf || nearestAxis || isSVG && (isOpaqueEncodedImage(img) || isAxisAlignedCanvasMatrix(total) && isDirectSVGEncodedImage(img))
+	skipTransparentEdge := pdf || isCanvas || nearestAxis || isSVG && (isOpaqueEncodedImage(img) || isAxisAlignedCanvasMatrix(total) && isDirectSVGEncodedImage(img))
 	if !skipTransparentEdge {
 		work := r.pageContext
 		if work == nil {

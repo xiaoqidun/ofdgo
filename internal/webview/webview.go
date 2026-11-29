@@ -192,6 +192,12 @@ type resourceReader struct {
 	close func() error
 }
 
+// committedFileWriter 包装事务写入器并在提交完成后提供只读文件描述
+type committedFileWriter struct {
+	*fileWriter
+	committed bool
+}
+
 // Run 启动共用WebUI的原生入口
 // 入参: ctx 运行上下文, paths 初始文件路径, dataDir 浏览器数据目录
 // 返回: error 启动或运行错误
@@ -224,7 +230,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	if err != nil {
 		return err
 	}
-	instance, err := guigo.OpenInstance(ctx, guigo.InstanceOptions{AppID: "OFDGo:" + key, Payload: data, Window: true}, h.receiveLaunch)
+	instance, err := guigo.OpenInstance(ctx, guigo.InstanceOptions{Key: "OFDGo:" + key, Payload: data, Window: true}, h.receiveLaunch)
 	if err != nil || instance == nil {
 		return err
 	}
@@ -369,21 +375,6 @@ func rotatesDocResources(name string) bool {
 		return true
 	}
 	return false
-}
-
-// loadPDFCompleted 判断渐进PDF后台加载命令是否已全部完成并切换为完整会话
-// 入参: name 操作名称, result 原生调用响应
-// 返回: bool 是否完成全量PDF转换
-func loadPDFCompleted(name string, result map[string]any) bool {
-	if name != "ofdgoLoadPDF" {
-		return false
-	}
-	data, ok := result["data"].(map[string]any)
-	if !ok {
-		return false
-	}
-	done, _ := data["done"].(bool)
-	return done
 }
 
 // filterKnownResources 过滤已不在当前文档资源令牌桶中的已知资源名称，确保被淘汰资源自动重下发
@@ -1881,7 +1872,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			if kind != guigo.PrintDialogSystem && kind != guigo.PrintDialogBrowser {
 				return nil, fmt.Errorf("打印对话框类型无效")
 			}
-			return nil, window.ShowPrintUI(ctx, kind)
+			return nil, dialogError(window.ShowPrintDialog(ctx, kind))
 		}
 		if name == "print.printers" {
 			return window.ListPrinters(ctx)
@@ -1891,7 +1882,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			if printer == "" || strings.ContainsRune(printer, 0) {
 				return nil, fmt.Errorf("打印机名称无效")
 			}
-			return nil, window.ShowPrinterProperties(ctx, printer)
+			return nil, dialogError(window.ShowPrinterProperties(ctx, printer))
 		}
 		data, err := json.Marshal(args)
 		if err != nil {
@@ -1911,7 +1902,8 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if text("fingerprint") == "" || text("fingerprint") != profile.Fingerprint {
 			return nil, fmt.Errorf("打印机设置已变化，请重新预览")
 		}
-		return window.Print(ctx, options)
+		result, err := window.Print(ctx, options)
+		return result, dialogError(err)
 	case "engine.open":
 		id := rand.Text()
 		if err := h.files.openHolder(id); err != nil {
@@ -2106,8 +2098,6 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			if h.svgStreams != nil {
 				h.svgStreams.clearEngine(id)
 			}
-		} else if succeeded && loadPDFCompleted(callName, result) && h.svgStreams != nil {
-			h.svgStreams.clearEngine(id)
 		}
 		pageCtx := guigo.PageContext(ctx)
 		var encoded any
@@ -2648,7 +2638,54 @@ func (h *host) openWriter(ctx context.Context, value any, name string) (io.Write
 		return nil, err
 	}
 	succeeded = true
-	return writer, nil
+	return &committedFileWriter{fileWriter: writer}, nil
+}
+
+// Close 提交写入事务并记录已提交状态
+// 返回: error 提交错误
+func (w *committedFileWriter) Close() error {
+	if err := w.fileWriter.Close(); err != nil {
+		return err
+	}
+	w.committed = true
+	return nil
+}
+
+// CommittedFile 为已提交的落地输出登记只读临时文件描述
+// 返回: map[string]any 原生只读文件描述, error 登记错误
+func (w *committedFileWriter) CommittedFile() (map[string]any, error) {
+	if !w.committed {
+		return nil, fmt.Errorf("输出尚未提交")
+	}
+	return w.store.committedFile(w.entryID)
+}
+
+// committedFile 基于已提交文件条目登记挂接在其名下的只读临时读取描述
+// 入参: id 已提交文件授权标识
+// 返回: map[string]any 原生只读文件描述, error 登记错误
+func (s *fileStore) committedFile(id string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, os.ErrClosed
+	}
+	entry := s.entries[id]
+	if entry == nil || entry.directory || entry.retired || entry.path == "" {
+		return nil, fmt.Errorf("文件授权无效")
+	}
+	info, err := os.Stat(entry.path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("文件类型不匹配")
+	}
+	size := info.Size()
+	modified := info.ModTime().UnixMilli()
+	entry.size, entry.modTime = size, modified
+	fileID := rand.Text()
+	s.registerEntry(&fileEntry{id: fileID, parentID: id, path: entry.path, name: entry.name, size: size, modTime: modified, readOnly: true}, false)
+	return map[string]any{"nativeFile": fileID, "name": entry.name, "size": size, "lastModified": modified, "url": "/__native/data/" + fileID, "temporary": true}, nil
 }
 
 // reserveOutput 为一次转换预留独立输出文件或目录

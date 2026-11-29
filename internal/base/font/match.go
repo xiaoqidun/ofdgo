@@ -221,13 +221,6 @@ func appendFontName(names []string, seen map[string]bool, name string) []string 
 	return append(names, name)
 }
 
-// CandidateNames 获取字体候选名称
-// 入参: names 字体名称列表
-// 返回: []string 字体候选名称
-func CandidateNames(names ...string) []string {
-	return candidateNamesByLevel(MatchFuzzy, names...)
-}
-
 // ExactCandidateNames 获取精确字体候选名称
 // 入参: names 字体名称列表
 // 返回: []string 精确字体候选名称
@@ -235,10 +228,10 @@ func ExactCandidateNames(names ...string) []string {
 	return candidateNamesByLevel(MatchExact, names...)
 }
 
-// FilePatterns 获取字体文件匹配模式
+// filePatterns 获取字体文件匹配模式
 // 入参: names 字体名称列表
 // 返回: []string 字体文件匹配模式
-func FilePatterns(names ...string) []string {
+func filePatterns(names ...string) []string {
 	names = expandPatternNames(names)
 	var result []string
 	seen := make(map[string]bool)
@@ -406,7 +399,7 @@ func FileMatches(candidates []FileCandidate, names []string, bold, italic bool) 
 			matchExact(NormalizeName(alias), basePriority+3)
 		}
 	}
-	for _, matcher := range newPatternMatchers(FilePatterns(names...)) {
+	for _, matcher := range newPatternMatchers(filePatterns(names...)) {
 		for _, file := range candidates {
 			rank := matcher.rankCandidate(file)
 			appendFileMatch(&matches, seen, matcher, file, rank, wantBold, wantItalic)

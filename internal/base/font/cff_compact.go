@@ -45,7 +45,7 @@ func CFFCIDInfo(sfnt *SFNT) ([]uint16, string, string, int, bool) {
 // 返回: []byte 紧凑CFF数据, []uint16 新编号对应的原编号, error 结构或编码错误
 func compactCFFDirect(data []byte, expectedGlyphs int, keep map[uint16]bool) ([]byte, []uint16, error) {
 	font, err := readType2Font(data)
-	if err == nil {
+	if err == nil && !font.cid {
 		if expectedGlyphs > 0 && len(font.chars) != expectedGlyphs {
 			return nil, nil, fmt.Errorf("CFF glyph count does not match maxp")
 		}
@@ -109,7 +109,7 @@ func compactCFFDirect(data []byte, expectedGlyphs int, keep map[uint16]bool) ([]
 // 返回: []byte 紧凑CFF数据, []uint16 新编号对应的原编号, error 结构或编码错误
 func compactCFFGlyphs(data []byte, keep map[uint16]bool) ([]byte, []uint16, error) {
 	font, err := readType2Font(data)
-	if err == nil {
+	if err == nil && !font.cid {
 		ids, chars, err := compactNamedCFFOrder(data, font, keep)
 		if err != nil {
 			return nil, nil, err
@@ -171,7 +171,7 @@ func compactCFFOrdered(data []byte, expectedGlyphs int, glyphs []uint16) ([]byte
 		ids = append(ids, extra...)
 	}
 	font, err := readType2Font(data)
-	if err == nil {
+	if err == nil && !font.cid {
 		if expectedGlyphs > 0 && len(font.chars) != expectedGlyphs {
 			return nil, nil, fmt.Errorf("CFF glyph count does not match maxp")
 		}

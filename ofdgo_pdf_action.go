@@ -58,7 +58,7 @@ func (p *pdfImporter) documentOpenActions(ctx context.Context) error {
 	}
 	var object pdfgo.Object
 	if opened.Action != nil {
-		object = opened.Action
+		object = opened.Entry()
 	}
 	if dest := opened.Destination; dest != nil {
 		array := append(pdfgo.Array{dest.Page, dest.Mode}, dest.Parameters...)
@@ -110,7 +110,7 @@ func (p *pdfImporter) pageOpenActions(ctx context.Context, page *pdfgo.Page) err
 			}
 			continue
 		}
-		actions, err := p.eventActions(ctx, trigger.Action, "PO", pdfgo.Annotation{}, &p.pageActionPage)
+		actions, err := p.eventActions(ctx, trigger.Entry(), "PO", pdfgo.Annotation{}, &p.pageActionPage, trigger.Action)
 		if err != nil {
 			return err
 		}
@@ -198,7 +198,7 @@ func (p *pdfImporter) eventActions(ctx context.Context, object pdfgo.Object, eve
 // 入参: ctx 取消上下文, owner 事件归属, trigger PDF事件
 // 返回: error 动作链、取消或严格模式错误
 func (p *pdfImporter) unmappedTrigger(ctx context.Context, owner string, trigger pdfgo.ActionTrigger) error {
-	if err := p.reader.WalkActions(ctx, trigger.Action, func(pdfgo.ActionInfo) error { return nil }); err != nil {
+	if err := p.reader.WalkActions(ctx, trigger.Entry(), func(pdfgo.ActionInfo) error { return nil }); err != nil {
 		return p.recoverPDFObject(ctx, owner+".AA."+string(trigger.Event), trigger.Action, err)
 	}
 	feature := owner + " trigger " + string(trigger.Event)
@@ -255,7 +255,7 @@ func (p *pdfImporter) annotationTriggerActions(ctx context.Context, annotation p
 		if event == "CLICK" {
 			source = annotation
 		}
-		actions, err := p.eventActions(ctx, trigger.Action, event, source, &currentPage)
+		actions, err := p.eventActions(ctx, trigger.Entry(), event, source, &currentPage, trigger.Action)
 		if err != nil {
 			return nil, err
 		}

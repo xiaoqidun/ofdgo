@@ -521,7 +521,6 @@ func (w *zipParallelWriter) workerLoop() {
 func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *flate.Writer, buffer []byte) {
 	if entry.file != nil {
 		file := entry.file
-		entry.header.Extra = outputZIPExtra(entry.header.Extra)
 		limit := min(file.CompressedSize64, file.UncompressedSize64)
 		compressed, err := compressOutputFileWithDeflater(w.ctx, deflater, file, buffer, int(limit))
 		if err != nil {
@@ -686,6 +685,7 @@ func (w *zipParallelWriter) writeHead() error {
 // 入参: header 目录条目属性
 // 返回: error 写出或取消错误
 func (w *zipParallelWriter) submitDir(header zip.FileHeader) error {
+	header.Extra = outputZIPExtra(header.Extra)
 	if err := w.waitCapacity(0); err != nil {
 		return err
 	}
@@ -708,6 +708,7 @@ func (w *zipParallelWriter) submitStaged(header zip.FileHeader, staged *editorSt
 // 入参: header 条目属性, data 原始数据
 // 返回: error 写出或取消错误
 func (w *zipParallelWriter) submitEntry(header zip.FileHeader, data []byte) error {
+	header.Extra = outputZIPExtra(header.Extra)
 	if len(data) > outputOptimizationBufferLimit {
 		if err := w.waitCapacity(0); err != nil {
 			return err
@@ -977,7 +978,7 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 	return paths, safe, ctx.Err()
 }
 
-// signatureReferenceFiles 收集包内签名列表中全部签名文件、签名值、印章及Reference保护集路径
+// signatureReferenceFiles 收集包内活动签名列表及版本独立签名列表中全部签名文件、签名值、印章及Reference保护集路径
 // excludeDoc大于等于0时跳过该索引对应的文档
 // 入参: ctx 取消上下文, excludeDoc 排除文档索引
 // 返回: map[string]bool 受保护文件路径, error 读取或取消错误
@@ -991,60 +992,219 @@ func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (m
 	if r == nil || r.ofd == nil {
 		return nil, nil
 	}
+	type parsedSig struct {
+		path      string
+		owned     []string
+		refs      []string
+		signedVal string
+		sealLoc   string
+	}
 	protected := make(map[string]bool)
+	strictLists := make(map[string]bool)
+	nonSigLists := make(map[string]bool)
+	parsedLists := make(map[string][]Signature)
+	parsedSigs := make(map[string]*parsedSig)
+	addedSigs := make(map[string]bool)
+	loadSig := func(sigListPath string, item Signature) (*parsedSig, error) {
+		sigPath := cleanPackagePath(resolveResourcePath(sigListPath, "", item.BaseLoc))
+		if !validPackagePath(sigPath) {
+			return nil, fmt.Errorf("invalid signature path: %s", item.BaseLoc)
+		}
+		if cached, ok := parsedSigs[sigPath]; ok {
+			return cached, nil
+		}
+		sigData, err := r.readFileViewContext(ctx, sigPath)
+		if err != nil {
+			return nil, err
+		}
+		sigFile, err := parseSignatureFile(sigData)
+		if err != nil {
+			return nil, err
+		}
+		entry := &parsedSig{path: sigPath, owned: []string{sigPath}}
+		if strings.TrimSpace(sigFile.SignedValue) != "" {
+			if target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue)); validPackagePath(target) {
+				entry.signedVal = target
+				entry.owned = append(entry.owned, target)
+			}
+		}
+		if strings.TrimSpace(sigFile.SignedInfo.Seal.BaseLoc) != "" {
+			if target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc)); validPackagePath(target) {
+				entry.sealLoc = target
+				entry.owned = append(entry.owned, target)
+			}
+		}
+		for _, ref := range sigFile.SignedInfo.References.Reference {
+			if strings.TrimSpace(ref.FileRef) == "" {
+				continue
+			}
+			if target := cleanPackagePath(resolveResourcePath(sigPath, "", ref.FileRef)); validPackagePath(target) {
+				entry.refs = append(entry.refs, target)
+			}
+		}
+		parsedSigs[sigPath] = entry
+		return entry, nil
+	}
+	addSig := func(sig *parsedSig) {
+		if addedSigs[sig.path] {
+			return
+		}
+		addedSigs[sig.path] = true
+		for _, name := range sig.owned {
+			protected[name] = true
+		}
+		for _, name := range sig.refs {
+			protected[name] = true
+		}
+	}
+	loadList := func(rawPath string, strict bool) (string, []Signature, bool, error) {
+		sigListPath := cleanPackagePath(rawPath)
+		if !validPackagePath(sigListPath) {
+			if strict {
+				return "", nil, false, fmt.Errorf("invalid signatures path: %s", rawPath)
+			}
+			return "", nil, false, nil
+		}
+		if strictLists[sigListPath] {
+			return sigListPath, nil, false, nil
+		}
+		if !strict && nonSigLists[sigListPath] {
+			return "", nil, false, nil
+		}
+		if cached, ok := parsedLists[sigListPath]; ok {
+			if strict {
+				strictLists[sigListPath] = true
+			}
+			return sigListPath, cached, true, nil
+		}
+		sigListData, err := r.readFileViewContext(ctx, sigListPath)
+		if err != nil {
+			if strict || ctx.Err() != nil {
+				return "", nil, false, err
+			}
+			nonSigLists[sigListPath] = true
+			return "", nil, false, nil
+		}
+		var sigs Signatures
+		if strict {
+			if err := xml.Unmarshal(sigListData, &sigs); err != nil {
+				return "", nil, false, err
+			}
+			strictLists[sigListPath] = true
+		} else {
+			var probe struct {
+				XMLName xml.Name `xml:"Signatures"`
+				Signatures
+			}
+			if xml.Unmarshal(sigListData, &probe) != nil || probe.XMLName.Local != "Signatures" || classifyOFDNamespace(probe.XMLName.Space) == ofdXMLUnknown {
+				nonSigLists[sigListPath] = true
+				return "", nil, false, nil
+			}
+			sigs = probe.Signatures
+		}
+		parsedLists[sigListPath] = sigs.List
+		return sigListPath, sigs.List, true, nil
+	}
+	sigMatchesVersion := func(sigListPath string, sig *parsedSig, verFiles map[string]bool) bool {
+		if verFiles[sig.path] {
+			return true
+		}
+		for _, ref := range sig.refs {
+			if ref == "OFD.xml" || ref == sigListPath || ref == sig.path || ref == sig.signedVal || ref == sig.sealLoc {
+				continue
+			}
+			if verFiles[ref] {
+				return true
+			}
+		}
+		return false
+	}
 	for docIndex, body := range r.ofd.DocBody {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if docIndex == excludeDoc || strings.TrimSpace(body.Signatures) == "" {
+		if docIndex == excludeDoc {
 			continue
 		}
-		sigListPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", body.Signatures))
-		if !validPackagePath(sigListPath) {
-			return nil, fmt.Errorf("invalid signatures path: %s", body.Signatures)
+		if strings.TrimSpace(body.Signatures) != "" {
+			rawSigPath := resolveResourcePath("OFD.xml", "", body.Signatures)
+			if !validPackagePath(cleanPackagePath(rawSigPath)) {
+				return nil, fmt.Errorf("invalid signatures path: %s", body.Signatures)
+			}
+			sigListPath, items, ok, err := loadList(rawSigPath, true)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				protected[sigListPath] = true
+				for _, item := range items {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					sig, err := loadSig(sigListPath, item)
+					if err != nil {
+						return nil, err
+					}
+					addSig(sig)
+				}
+			}
 		}
-		sigListData, err := r.readFileViewContext(ctx, sigListPath)
+		if !body.versioned {
+			continue
+		}
+		versions, err := r.documentVersionsForIndex(ctx, docIndex)
 		if err != nil {
 			return nil, err
 		}
-		var sigs Signatures
-		if err := xml.Unmarshal(sigListData, &sigs); err != nil {
-			return nil, err
-		}
-		protected[sigListPath] = true
-		for _, item := range sigs.List {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+		for _, ver := range versions {
+			verFiles := make(map[string]bool, len(ver.Files)+2)
+			if loc := cleanPackagePath(ver.Location); validPackagePath(loc) {
+				verFiles[loc] = true
 			}
-			sigPath := cleanPackagePath(resolveResourcePath(sigListPath, "", item.BaseLoc))
-			if !validPackagePath(sigPath) {
-				return nil, fmt.Errorf("invalid signature path: %s", item.BaseLoc)
+			if dr := cleanPackagePath(ver.DocRoot); validPackagePath(dr) {
+				verFiles[dr] = true
 			}
-			sigData, err := r.readFileViewContext(ctx, sigPath)
-			if err != nil {
-				return nil, err
-			}
-			sigFile, err := parseSignatureFile(sigData)
-			if err != nil {
-				return nil, err
-			}
-			protected[sigPath] = true
-			if strings.TrimSpace(sigFile.SignedValue) != "" {
-				if target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue)); validPackagePath(target) {
-					protected[target] = true
+			for _, file := range ver.Files {
+				if loc := cleanPackagePath(file.Location); validPackagePath(loc) && loc != "OFD.xml" {
+					verFiles[loc] = true
 				}
 			}
-			if strings.TrimSpace(sigFile.SignedInfo.Seal.BaseLoc) != "" {
-				if target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc)); validPackagePath(target) {
-					protected[target] = true
+			for _, file := range ver.Files {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-			}
-			for _, ref := range sigFile.SignedInfo.References.Reference {
-				if strings.TrimSpace(ref.FileRef) == "" {
+				loc := cleanPackagePath(file.Location)
+				if !validPackagePath(loc) || loc == "OFD.xml" || !strings.EqualFold(path.Ext(loc), ".xml") {
 					continue
 				}
-				if target := cleanPackagePath(resolveResourcePath(sigPath, "", ref.FileRef)); validPackagePath(target) {
-					protected[target] = true
+				sigListPath, items, ok, err := loadList(loc, false)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+				matchedAny := false
+				for _, item := range items {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					sigPath := cleanPackagePath(resolveResourcePath(sigListPath, "", item.BaseLoc))
+					sig, err := loadSig(sigListPath, item)
+					if err != nil {
+						if ctx.Err() != nil || validPackagePath(sigPath) && verFiles[sigPath] {
+							return nil, err
+						}
+						continue
+					}
+					if !sigMatchesVersion(sigListPath, sig, verFiles) {
+						continue
+					}
+					matchedAny = true
+					addSig(sig)
+				}
+				if matchedAny {
+					protected[sigListPath] = true
 				}
 			}
 		}
@@ -1052,15 +1212,80 @@ func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (m
 	return protected, ctx.Err()
 }
 
-// hasOutputSignatures 检查全部文档的签名入口，不受当前文档或版本选择影响
+// documentVersionsForIndex 读取指定文档索引的全部具名版本清单
+// 入参: ctx 取消上下文, docIndex 文档索引
+// 返回: []DocumentVersionInfo 版本信息列表, error 读取、解析或取消错误
+func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]DocumentVersionInfo, error) {
+	if docIndex == r.documentIndex {
+		return r.DocumentVersionsContext(ctx)
+	}
+	view := r.deriveView(nil, docIndex, nil)
+	view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
+	return view.DocumentVersionsContext(ctx)
+}
+
+// versionHasIndependentSignatureList 检查具名版本清单中是否存在有效的独立签名列表文件
+// 入参: ctx 取消上下文, versions 文档具名版本列表
+// 返回: bool 是否存在独立签名列表, error 取消错误
+func (r *Reader) versionHasIndependentSignatureList(ctx context.Context, versions []DocumentVersionInfo) (bool, error) {
+	seen := make(map[string]bool)
+	for _, ver := range versions {
+		for _, file := range ver.Files {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			loc := cleanPackagePath(file.Location)
+			if !validPackagePath(loc) || loc == "OFD.xml" || seen[loc] || !strings.EqualFold(path.Ext(loc), ".xml") {
+				continue
+			}
+			seen[loc] = true
+			data, err := r.readFileViewContext(ctx, loc)
+			if err != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				continue
+			}
+			var probe struct {
+				XMLName xml.Name `xml:"Signatures"`
+			}
+			if xml.Unmarshal(data, &probe) == nil && probe.XMLName.Local == "Signatures" && classifyOFDNamespace(probe.XMLName.Space) != ofdXMLUnknown {
+				return true, nil
+			}
+		}
+	}
+	return false, ctx.Err()
+}
+
+// hasOutputSignatures 检查全部文档的活动签名入口与具名版本独立签名列表，不受当前文档或版本选择影响
 // 入参: ctx 取消上下文
-// 返回: bool 是否声明签名入口, error 取消错误
+// 返回: bool 是否存在签名入口, error 取消错误
 func (r *Reader) hasOutputSignatures(ctx context.Context) (bool, error) {
-	for _, body := range r.ofd.DocBody {
+	if r == nil || r.ofd == nil {
+		return false, ctx.Err()
+	}
+	for index, body := range r.ofd.DocBody {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		if body.Signatures != "" {
+			return true, nil
+		}
+		if !body.versioned {
+			continue
+		}
+		versions, err := r.documentVersionsForIndex(ctx, index)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return true, nil
+		}
+		found, err := r.versionHasIndependentSignatureList(ctx, versions)
+		if err != nil {
+			return false, err
+		}
+		if found {
 			return true, nil
 		}
 	}
@@ -1075,6 +1300,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 		return nil, nil, false, ctx.Err()
 	}
 	var protectedDocs map[int]bool
+	var docVersions map[int][]DocumentVersionInfo
 	for index, body := range r.ofd.DocBody {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, false, err
@@ -1084,6 +1310,35 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 				protectedDocs = make(map[int]bool)
 			}
 			protectedDocs[index] = true
+			continue
+		}
+		if !body.versioned {
+			continue
+		}
+		versions, err := r.documentVersionsForIndex(ctx, index)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, false, ctx.Err()
+			}
+			if protectedDocs == nil {
+				protectedDocs = make(map[int]bool)
+			}
+			protectedDocs[index] = true
+			return protectedDocs, nil, true, nil
+		}
+		found, err := r.versionHasIndependentSignatureList(ctx, versions)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if found {
+			if protectedDocs == nil {
+				protectedDocs = make(map[int]bool)
+			}
+			protectedDocs[index] = true
+			if docVersions == nil {
+				docVersions = make(map[int][]DocumentVersionInfo)
+			}
+			docVersions[index] = versions
 		}
 	}
 	if len(protectedDocs) == 0 {
@@ -1094,62 +1349,112 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 	}
 	protectedFiles := make(map[string]bool)
 	signedRefs := make(map[string]bool)
-	for docIndex := range protectedDocs {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
+	seenLists := make(map[string]uint8)
+	scanList := func(rawPath string, strict bool) (bool, error) {
+		sigListPath := cleanPackagePath(rawPath)
+		if !validPackagePath(sigListPath) {
+			return strict, nil
 		}
-		body := r.ofd.DocBody[docIndex]
-		sigListPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", body.Signatures))
+		if seenLists[sigListPath]&2 != 0 || !strict && seenLists[sigListPath]&1 != 0 {
+			return false, nil
+		}
 		sigListData, err := r.readFileViewContext(ctx, sigListPath)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, nil, false, ctx.Err()
+				return false, ctx.Err()
 			}
-			return protectedDocs, nil, true, nil
+			if !strict {
+				seenLists[sigListPath] |= 1
+			}
+			return strict, nil
 		}
 		var sigs Signatures
-		if err := xml.Unmarshal(sigListData, &sigs); err != nil {
-			return protectedDocs, nil, true, nil
+		if strict {
+			if err := xml.Unmarshal(sigListData, &sigs); err != nil {
+				return true, nil
+			}
+		} else {
+			var probe struct {
+				XMLName xml.Name `xml:"Signatures"`
+				Signatures
+			}
+			if xml.Unmarshal(sigListData, &probe) != nil || probe.XMLName.Local != "Signatures" || classifyOFDNamespace(probe.XMLName.Space) == ofdXMLUnknown {
+				seenLists[sigListPath] |= 1
+				return false, nil
+			}
+			sigs = probe.Signatures
 		}
+		seenLists[sigListPath] |= 2
 		protectedFiles[sigListPath] = true
 		signedRefs[sigListPath] = true
 		for _, item := range sigs.List {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, false, err
+				return false, err
 			}
 			sigPath := cleanPackagePath(resolveResourcePath(sigListPath, "", item.BaseLoc))
+			if !validPackagePath(sigPath) {
+				return true, nil
+			}
 			sigData, err := r.readFileViewContext(ctx, sigPath)
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, nil, false, ctx.Err()
+					return false, ctx.Err()
 				}
-				return protectedDocs, nil, true, nil
+				return true, nil
 			}
-			var sigFile SignatureFile
-			if err := xml.Unmarshal(sigData, &sigFile); err != nil {
-				return protectedDocs, nil, true, nil
+			sigFile, err := parseSignatureFile(sigData)
+			if err != nil {
+				return true, nil
 			}
 			protectedFiles[sigPath] = true
 			signedRefs[sigPath] = true
-			if sigFile.SignedValue != "" {
+			if strings.TrimSpace(sigFile.SignedValue) != "" {
 				target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue))
+				if !validPackagePath(target) {
+					return true, nil
+				}
 				protectedFiles[target] = true
 				signedRefs[target] = true
 			}
-			if sigFile.SignedInfo.Seal.BaseLoc != "" {
+			if strings.TrimSpace(sigFile.SignedInfo.Seal.BaseLoc) != "" {
 				target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc))
+				if !validPackagePath(target) {
+					return true, nil
+				}
 				protectedFiles[target] = true
 				signedRefs[target] = true
 			}
 			for _, ref := range sigFile.SignedInfo.References.Reference {
-				if ref.FileRef == "" {
+				if strings.TrimSpace(ref.FileRef) == "" {
 					continue
 				}
 				target := cleanPackagePath(resolveResourcePath(sigPath, "", ref.FileRef))
+				if !validPackagePath(target) {
+					return true, nil
+				}
 				protectedFiles[target] = true
 				signedRefs[target] = true
 			}
 		}
+		return false, nil
+	}
+	docIndexes := slices.Sorted(maps.Keys(protectedDocs))
+	allDocStructures := make(map[string]bool)
+	for _, docIndex := range docIndexes {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
+		body := r.ofd.DocBody[docIndex]
+		if body.Signatures != "" {
+			fallback, err := scanList(resolveResourcePath("OFD.xml", "", body.Signatures), true)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if fallback {
+				return protectedDocs, nil, true, nil
+			}
+		}
+		entries := make(map[string]bool)
 		entry, err := r.documentEntryContext(ctx, docIndex)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1157,54 +1462,109 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 			}
 			return protectedDocs, nil, true, nil
 		}
-		deps, structures, err := r.versionDependencies(ctx, entry, nil, nil)
+		entries[cleanPackagePath(entry)] = true
+		if body.DocRoot != "" {
+			if mainRoot := cleanPackagePath(resolveResourcePath("OFD.xml", "", body.DocRoot)); validPackagePath(mainRoot) {
+				entries[mainRoot] = true
+			}
+		}
+		if body.versioned {
+			versions, ok := docVersions[docIndex]
+			if !ok {
+				versions, err = r.documentVersionsForIndex(ctx, docIndex)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, nil, false, ctx.Err()
+					}
+					return protectedDocs, nil, true, nil
+				}
+			}
+			for _, ver := range versions {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, false, err
+				}
+				if verLoc := cleanPackagePath(ver.Location); validPackagePath(verLoc) {
+					protectedFiles[verLoc] = true
+				}
+				if verRoot := cleanPackagePath(ver.DocRoot); validPackagePath(verRoot) {
+					entries[verRoot] = true
+				}
+				for _, file := range ver.Files {
+					if err := ctx.Err(); err != nil {
+						return nil, nil, false, err
+					}
+					loc := cleanPackagePath(file.Location)
+					if !validPackagePath(loc) || loc == "OFD.xml" || !strings.EqualFold(path.Ext(loc), ".xml") {
+						continue
+					}
+					fallback, err := scanList(loc, false)
+					if err != nil {
+						return nil, nil, false, err
+					}
+					if fallback {
+						return protectedDocs, nil, true, nil
+					}
+				}
+			}
+		}
+		for _, docEntry := range slices.Sorted(maps.Keys(entries)) {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, false, err
+			}
+			deps, structures, err := r.versionDependencies(ctx, docEntry, nil, nil)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, false, ctx.Err()
+				}
+				return protectedDocs, nil, true, nil
+			}
+			for dep := range deps {
+				protectedFiles[cleanPackagePath(dep)] = true
+			}
+			for structure := range structures {
+				allDocStructures[cleanPackagePath(structure)] = true
+			}
+		}
+	}
+	for _, clean := range slices.Sorted(maps.Keys(allDocStructures)) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
+		if !signedRefs[clean] {
+			continue
+		}
+		data, err := r.readFileViewContext(ctx, clean)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, nil, false, ctx.Err()
 			}
 			return protectedDocs, nil, true, nil
 		}
-		for dep := range deps {
-			protectedFiles[cleanPackagePath(dep)] = true
+		root, err := parseEditorXMLContext(ctx, data)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, false, ctx.Err()
+			}
+			return protectedDocs, nil, true, nil
 		}
-		for name := range structures {
-			clean := cleanPackagePath(name)
-			if !signedRefs[clean] {
-				continue
-			}
-			data, err := r.readFileViewContext(ctx, clean)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, nil, false, ctx.Err()
-				}
-				return protectedDocs, nil, true, nil
-			}
-			root, err := parseEditorXMLContext(ctx, data)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, nil, false, ctx.Err()
-				}
-				return protectedDocs, nil, true, nil
-			}
-			if root.name.Local != "Res" {
-				continue
-			}
-			baseLoc := root.attr("BaseLoc")
-			for _, group := range root.children {
-				for _, node := range group.children {
-					for _, field := range [2]string{"FontFile", "MediaFile"} {
-						child := node.child(field)
-						if child == nil {
-							continue
-						}
-						var value string
-						if err := xml.Unmarshal(data[child.start:child.end], &value); err != nil {
-							return protectedDocs, nil, true, nil
-						}
-						target := editorResourceLocation(clean, baseLoc, value)
-						if target != "" && !signedRefs[target] {
-							return protectedDocs, nil, true, nil
-						}
+		if root.name.Local != "Res" {
+			continue
+		}
+		baseLoc := root.attr("BaseLoc")
+		for _, group := range root.children {
+			for _, node := range group.children {
+				for _, field := range [2]string{"FontFile", "MediaFile"} {
+					child := node.child(field)
+					if child == nil {
+						continue
+					}
+					var value string
+					if err := xml.Unmarshal(data[child.start:child.end], &value); err != nil {
+						return protectedDocs, nil, true, nil
+					}
+					target := editorResourceLocation(clean, baseLoc, value)
+					if target != "" && !signedRefs[target] {
+						return protectedDocs, nil, true, nil
 					}
 				}
 			}
@@ -1217,6 +1577,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 // 入参: archive 归档写入器, header 条目属性, data 原始数据
 // 返回: error 优化或写入错误
 func (e *Editor) writeOutputEntry(archive *zip.Writer, header zip.FileHeader, data []byte) error {
+	header.Extra = outputZIPExtra(header.Extra)
 	if e.output == nil || e.output.options.Mode == CompressionUnchanged || len(data) > outputOptimizationBufferLimit {
 		entry, err := archive.CreateHeader(&header)
 		if err != nil {

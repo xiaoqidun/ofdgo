@@ -463,7 +463,12 @@ func (b *ContentBuilder) RenderPath(path *canvas.Path, style canvas.Style, m can
 				strokeUnsupported = true
 			} else {
 				style.StrokeWidth *= scale
-				style.DashOffset, style.Dashes = canvas.ScaleDash(style.StrokeWidth, style.DashOffset, style.Dashes)
+				if style.IsDashed() {
+					style.DashOffset, style.Dashes = normalizeDashPhase(style.DashOffset, style.Dashes)
+					if len(style.Dashes) > 0 {
+						style.DashOffset, style.Dashes = canvas.ScaleDash(style.StrokeWidth, style.DashOffset, style.Dashes)
+					}
+				}
 			}
 		} else {
 			strokeUnsupported = true
@@ -518,7 +523,9 @@ func (b *ContentBuilder) RenderPath(path *canvas.Path, style canvas.Style, m can
 	}
 	stroked := path
 	if style.IsDashed() {
-		stroked = stroked.Dash(style.DashOffset, style.Dashes...)
+		if dashPhase, dashArray := normalizeDashPhase(style.DashOffset, style.Dashes); len(dashArray) > 0 {
+			stroked = stroked.Dash(dashPhase, slices.Clone(dashArray)...)
+		}
 	}
 	stroked = stroked.Stroke(style.StrokeWidth, style.StrokeCapper, style.StrokeJoiner, canvas.Tolerance)
 	b.setFill(style.Stroke, m)
@@ -634,36 +641,8 @@ func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
 			prefix = appendCompactFloatBytes(prefix, miterLimit, 4)
 			prefix = append(prefix, " M"...)
 		}
-		arr := style.Dashes
-		if len(arr)%2 == 1 {
-			arr = append(slices.Clone(arr), arr...)
-		}
-		dashPhase := style.DashOffset
-		if dashPhase < 0 && len(arr) > 0 {
-			total := 0.0
-			for _, d := range arr {
-				total += d
-			}
-			if total > 0 {
-				for dashPhase < 0 {
-					dashPhase += total
-				}
-			}
-		}
-		if len(arr) == 0 {
-			prefix = append(prefix, " [] 0 d"...)
-		} else {
-			prefix = append(prefix, " ["...)
-			for i, d := range arr {
-				if i > 0 {
-					prefix = append(prefix, ' ')
-				}
-				prefix = appendCompactFloatBytes(prefix, d, 4)
-			}
-			prefix = append(prefix, "] "...)
-			prefix = appendCompactFloatBytes(prefix, dashPhase, 4)
-			prefix = append(prefix, " d"...)
-		}
+		dashPhase, arr := normalizePDFDash(style.DashOffset, style.Dashes)
+		prefix = appendPDFDash(prefix, dashPhase, arr)
 		c := style.StrokeColor
 		if c.A == 0 {
 			prefix = append(prefix, " 0 G"...)
@@ -691,12 +670,13 @@ func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
 					overrideGS = append(append([]byte{'/'}, gsName...), " gs"...)
 				}
 			}
-		} else if style.RenderMode == 1 && (c.A != 255 || b.state.alpha != 255) {
+		} else if style.RenderMode == 1 && (c.A != 255 || !b.state.alphaValid || b.state.alpha != c.A || (b.hasSavedState && (!b.savedState.alphaValid || b.savedState.alpha != c.A))) {
 			gsName, gsRef := b.sink.OpacityGS(c.A)
 			b.addExtGState(gsName, gsRef)
 			prefix = append(prefix, " /"...)
 			prefix = append(prefix, gsName...)
 			prefix = append(prefix, " gs"...)
+			overrideGS = append(append([]byte{'/'}, gsName...), " gs"...)
 		}
 	}
 	b.injectTextRenderMode(start, style.RenderMode, overrideGS)
@@ -1223,24 +1203,79 @@ func (b *ContentBuilder) setLineJoin(joiner canvas.Joiner) {
 	}
 }
 
-// setDashes 更新PDF虚线模式及相位
+// normalizeDashPhase 按完整周期常数时间归约PDF虚线数组与相位至非负半开区间
 // 入参: dashPhase 虚线相位, dashArray 虚线数组
-func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
+// 返回: float64 归约后的相位, []float64 偶数周期有效虚线数组
+func normalizeDashPhase(dashPhase float64, dashArray []float64) (float64, []float64) {
+	if len(dashArray) == 0 {
+		return 0, nil
+	}
 	arr := dashArray
 	if len(arr)%2 == 1 {
 		arr = append(slices.Clone(arr), arr...)
 	}
-	if dashPhase < 0 && len(arr) > 0 {
-		total := 0.0
-		for _, d := range arr {
-			total += d
+	total := 0.0
+	for _, d := range arr {
+		if !finite(d) || d < 0 {
+			return 0, nil
 		}
-		if total > 0 {
-			for dashPhase < 0 {
-				dashPhase += total
-			}
+		total += d
+	}
+	if !finite(total) || total <= 0 {
+		return 0, nil
+	}
+	if !finite(dashPhase) {
+		return 0, arr
+	}
+	dashPhase = math.Mod(dashPhase, total)
+	if dashPhase < 0 {
+		dashPhase += total
+	}
+	if dashPhase >= total || dashPhase == 0 {
+		dashPhase = 0
+	}
+	return dashPhase, arr
+}
+
+// normalizePDFDash 按完整周期归约PDF虚线数组与相位，并在4位小数格式化全零时退化为实线
+// 入参: dashPhase 虚线相位, dashArray 虚线数组
+// 返回: float64 归约后的相位, []float64 有效非全零虚线数组
+func normalizePDFDash(dashPhase float64, dashArray []float64) (float64, []float64) {
+	dashPhase, arr := normalizeDashPhase(dashPhase, dashArray)
+	if len(arr) == 0 {
+		return 0, nil
+	}
+	for _, d := range arr {
+		if d >= 5e-5 {
+			return dashPhase, arr
 		}
 	}
+	return 0, nil
+}
+
+// appendPDFDash 向PDF内容流追加虚线数组与相位操作符
+// 入参: dst 目标字节切片, dashPhase 归约后的相位, arr 有效非全零虚线数组
+// 返回: []byte 追加后的字节切片
+func appendPDFDash(dst []byte, dashPhase float64, arr []float64) []byte {
+	if len(arr) == 0 {
+		return append(dst, " [] 0 d"...)
+	}
+	dst = append(dst, " ["...)
+	for i, d := range arr {
+		if i > 0 {
+			dst = append(dst, ' ')
+		}
+		dst = appendCompactFloatBytes(dst, d, 4)
+	}
+	dst = append(dst, "] "...)
+	dst = appendCompactFloatBytes(dst, dashPhase, 4)
+	return append(dst, " d"...)
+}
+
+// setDashes 更新PDF虚线模式及相位
+// 入参: dashPhase 虚线相位, dashArray 虚线数组
+func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
+	dashPhase, arr := normalizePDFDash(dashPhase, dashArray)
 	dashes := make([]float64, len(arr)+1)
 	copy(dashes, arr)
 	dashes[len(arr)] = dashPhase
@@ -1250,25 +1285,12 @@ func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
 	if slices.Equal(dashes, b.state.dashes) {
 		return
 	}
-	if len(dashes) == 1 {
-		b.buf = append(b.buf, " [] 0 d"...)
-	} else {
-		b.buf = append(b.buf, " ["...)
-		for i, d := range dashes[:len(dashes)-1] {
-			if i > 0 {
-				b.buf = append(b.buf, ' ')
-			}
-			b.buf = appendCompactFloatBytes(b.buf, d, 4)
-		}
-		b.buf = append(b.buf, "] "...)
-		b.buf = appendCompactFloatBytes(b.buf, dashes[len(dashes)-1], 4)
-		b.buf = append(b.buf, " d"...)
-	}
+	b.buf = appendPDFDash(b.buf, dashPhase, arr)
 	b.state.dashes = dashes
 }
 
 // setFont 更新当前文字字体、字号与书写方向
-// 入参: font 画布字体, size 字号(点), direction 书写方向
+// 入参: font 画布字体, size 字号(毫米), direction 书写方向
 func (b *ContentBuilder) setFont(font *canvas.Font, size float64, direction ctext.Direction) {
 	if font == b.state.font && size == b.state.fontSize && direction == b.state.fontDirection && b.state.fontEntry != nil {
 		return

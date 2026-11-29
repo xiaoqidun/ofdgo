@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
@@ -56,6 +57,7 @@ type PDFDestinationViewport struct {
 
 // pdfEmbeddedFile 保存目标路径的容器与原始文件，阅读器按需打开
 type pdfEmbeddedFile struct {
+	owner  *pdfgo.Reader
 	reader *pdfgo.Reader
 	file   *pdfgo.FileSpecification
 	data   []byte
@@ -782,7 +784,7 @@ func (p *pdfImporter) linkAction(annotation pdfgo.Annotation, strict bool, curre
 		}
 	}
 	if action.URI == nil && action.Goto == nil {
-		destination, err := p.reader.ReadDestination(target)
+		destination, err := p.reader.ReadDestination(p.ctx, target)
 		if err != nil {
 			if !strict && errors.Is(err, pdfgo.ErrDestinationNotFound) {
 				p.addWarning(pdfgo.Diagnostic{Page: p.page + 1, Message: fmt.Sprintf("%v; link omitted", err)})
@@ -944,23 +946,36 @@ func (p *pdfImporter) launchLinkAction(object pdfgo.Object, strict bool) (*Actio
 	return &Action{Event: "CLICK", GotoA: &GotoA{AttachID: id, NewWindow: window}}, nil
 }
 
-// remoteLinkAction 保留调用方提供的远程文件，不生成OFD无法表达的文件内目标
+// remoteLinkAction 保留内嵌或调用方提供的远程文件，不生成OFD无法表达的文件内目标
 // 入参: object 远程跳转动作, strict 是否禁止目标语义损失
 // 返回: *Action 附件动作, error 结构、取消或转换错误
 func (p *pdfImporter) remoteLinkAction(object pdfgo.Object, strict bool) (*Action, error) {
 	action, err := p.reader.ReadExternalGoToAction(p.ctx, object)
 	if err != nil {
-		return nil, err
+		var ok bool
+		if errors.Is(err, pdfgo.ErrInvalidAction) {
+			action, ok = p.embeddedRemoteGoToAction(object)
+		}
+		if !ok {
+			return nil, err
+		}
 	}
 	if strict {
 		return nil, &pdfgo.UnsupportedError{Feature: "remote document destination conversion"}
 	}
-	if p.resolveFile == nil {
+	if action.File.Embedded == nil && p.resolveFile == nil {
 		p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF remote link file unavailable: " + action.File.Name + "; appearance retained, remote destination not transferred to OFD"})
 		return nil, nil
 	}
 	data, err := p.reader.ReadFileData(p.ctx, *action.File, p.resolveFile)
 	if err != nil {
+		if ctxErr := p.ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if action.File.Embedded == nil && errors.Is(err, fs.ErrNotExist) {
+			p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF remote link file unavailable: " + action.File.Name + "; appearance retained, remote destination not transferred to OFD"})
+			return nil, nil
+		}
 		return nil, fmt.Errorf("%w: %w", errPDFMediaRead, err)
 	}
 	id, err := p.attachmentFile(action.File.Name, data)
@@ -973,6 +988,54 @@ func (p *pdfImporter) remoteLinkAction(object pdfgo.Object, strict bool) (*Actio
 	}
 	p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: message})
 	return &Action{Event: "CLICK", GotoA: &GotoA{AttachID: id, NewWindow: action.NewWindow}}, nil
+}
+
+// embeddedRemoteGoToAction 解析携带EF内嵌流的GoToR动作字典并复用标准目标与窗口校验
+// 入参: object 远程跳转动作对象
+// 返回: pdfgo.ExternalGoToAction 远程动作信息, bool 是否为合法内嵌流GoToR动作
+func (p *pdfImporter) embeddedRemoteGoToAction(object pdfgo.Object) (pdfgo.ExternalGoToAction, bool) {
+	value, err := p.reader.Resolve(object)
+	if err != nil {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	dict, ok := value.(pdfgo.Dictionary)
+	if !ok || dict == nil {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	dictType, err := p.reader.Resolve(dict["Type"])
+	if err != nil || (dictType != nil && dictType != pdfgo.Name("Action")) {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	kind, err := p.reader.Resolve(dict["S"])
+	if err != nil || kind != pdfgo.Name("GoToR") {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	fileObj, err := p.reader.Resolve(dict["F"])
+	if err != nil || fileObj == nil {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	file, err := p.reader.ReadFileSpecification(fileObj)
+	if err != nil || file.Embedded == nil {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	dest, err := p.reader.ReadRemoteDestination(dict["D"])
+	if err != nil {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	var newWindow *bool
+	winObj, err := p.reader.Resolve(dict["NewWindow"])
+	if err != nil {
+		return pdfgo.ExternalGoToAction{}, false
+	}
+	if winObj != nil {
+		flag, ok := winObj.(pdfgo.Boolean)
+		if !ok {
+			return pdfgo.ExternalGoToAction{}, false
+		}
+		b := bool(flag)
+		newWindow = &b
+	}
+	return pdfgo.ExternalGoToAction{Type: pdfgo.Name("GoToR"), File: &file, Destination: dest, NewWindow: newWindow}, true
 }
 
 // embeddedLinkAction 按目标路径定位附件，回到源文档时保留页内目标
@@ -1005,8 +1068,12 @@ func (p *pdfImporter) embeddedLinkAction(object pdfgo.Object, strict bool) (*Act
 			return err
 		}
 		if file.data == nil {
+			owner := file.owner
+			if owner == nil {
+				owner = p.reader
+			}
 			var err error
-			file.data, err = p.reader.ReadFileData(p.ctx, *file.file, p.resolveFile)
+			file.data, err = owner.ReadFileData(p.ctx, *file.file, p.resolveFile)
 			if err != nil {
 				return err
 			}
@@ -1036,6 +1103,13 @@ func (p *pdfImporter) embeddedLinkAction(object pdfgo.Object, strict bool) (*Act
 		}
 		current := &stack[len(stack)-1]
 		if err := open(current); err != nil {
+			if ctxErr := p.ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
+			if !strict && p.warning != nil && current.file != nil && current.file.Embedded == nil && errors.Is(err, fs.ErrNotExist) {
+				p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF external file unavailable: " + current.file.Name + "; appearance retained"})
+				return nil, nil, nil
+			}
 			return nil, nil, err
 		}
 		file, err := current.reader.ReadEmbeddedTargetFile(p.ctx, target)
@@ -1046,7 +1120,7 @@ func (p *pdfImporter) embeddedLinkAction(object pdfgo.Object, strict bool) (*Act
 			}
 			return nil, nil, err
 		}
-		stack = append(stack, pdfEmbeddedFile{file: &file})
+		stack = append(stack, pdfEmbeddedFile{owner: current.reader, file: &file})
 	}
 	current := &stack[len(stack)-1]
 	if current.file == nil {
@@ -1070,8 +1144,19 @@ func (p *pdfImporter) embeddedLinkAction(object pdfgo.Object, strict bool) (*Act
 		return nil, nil, &pdfgo.UnsupportedError{Feature: "destination inside attached PDF"}
 	}
 	if current.data == nil {
-		current.data, err = p.reader.ReadFileData(p.ctx, *current.file, p.resolveFile)
+		owner := current.owner
+		if owner == nil {
+			owner = p.reader
+		}
+		current.data, err = owner.ReadFileData(p.ctx, *current.file, p.resolveFile)
 		if err != nil {
+			if ctxErr := p.ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
+			if !strict && p.warning != nil && current.file.Embedded == nil && errors.Is(err, fs.ErrNotExist) {
+				p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF external file unavailable: " + current.file.Name + "; appearance retained"})
+				return nil, nil, nil
+			}
 			return nil, nil, err
 		}
 	}

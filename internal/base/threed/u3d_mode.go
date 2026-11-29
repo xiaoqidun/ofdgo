@@ -19,6 +19,7 @@ import (
 	"math"
 )
 
+// U3DRenderMode 绘制模式枚举，零值表示实体模式
 const (
 	U3DRenderSolid              U3DRenderMode = iota // 实体
 	U3DRenderSolidWireframe                          // 实体线框

@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math"
 	"path"
@@ -324,6 +325,13 @@ func (p *pdfImporter) mediaData(ctx context.Context, file pdfgo.FileSpecificatio
 	}
 	data, err := p.reader.ReadFileData(ctx, file, p.resolveFile)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		if file.Embedded == nil && p.warning != nil && errors.Is(err, fs.ErrNotExist) {
+			p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF external file unavailable: " + file.Name + "; appearance retained"})
+			return nil, false, nil
+		}
 		return nil, false, fmt.Errorf("%w: %w", errPDFMediaRead, err)
 	}
 	return data, true, nil

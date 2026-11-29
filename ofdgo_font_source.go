@@ -451,6 +451,21 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 	return r.fontSourcesCache.fallback, nil
 }
 
+// standardSymbolFallbackNames 返回标准符号字体缺失同名字体时的跨平台Unicode符号字体回退候选
+// 入参: names 请求字体名称列表
+// 返回: []string 符号字体回退名称列表
+func standardSymbolFallbackNames(names ...string) []string {
+	for _, name := range names {
+		switch basefont.NormalizeName(name) {
+		case "zapfdingbats", "zapfdingbatsregular", "itczapfdingbats", "zapfdingbatsitc", "dingbats", "d050000l":
+			return []string{"Segoe UI Symbol", "DejaVu Sans", "FreeSerif", "Noto Sans Symbols 2", "Noto Sans Symbols", "Apple Symbols", "Symbola", "Cambria Math", "Segoe UI Emoji"}
+		case "symbol", "symbolmt", "symbolregular", "standardsymbolsps", "standardsymbolsl":
+			return []string{"Segoe UI Symbol", "Cambria Math", "DejaVu Sans", "FreeSerif", "Noto Sans Symbols", "Apple Symbols", "Symbola", "Times New Roman"}
+		}
+	}
+	return nil
+}
+
 // fontSources 获取字体来源列表
 // 入参: fontID 字体ID, font OFD字体定义
 // 返回: []fontSource 字体来源列表
@@ -491,6 +506,13 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 		}
 	}
 	sortFontSources(sources[systemStart:])
+	if basefont.CanLoadSystemFonts() {
+		for _, fallbackName := range standardSymbolFallbackNames(names...) {
+			for _, match := range basefont.FileMatches(systemFontIndex(), []string{fallbackName}, bold, italic) {
+				sources = appendFontSource(sources, seen, fontSource{kind: fontSourceFile, name: match.Name, face: match.Face, exact: false})
+			}
+		}
+	}
 	for _, dir := range r.fontDirs {
 		for _, match := range r.matchFontFiles(dir, nil, bold, italic) {
 			sources = appendFontSource(sources, seen, fontSource{kind: fontSourceFile, name: match.Name, face: match.Face})

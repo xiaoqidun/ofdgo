@@ -23,8 +23,7 @@ import (
 	"unicode/utf8"
 )
 
-// cmapSegment cmap表段结构
-// 字段: start 开始字符, end 结束字符
+// cmapSegment cmap表段结构，记录起止字符编码
 type cmapSegment struct {
 	start, end uint16
 }

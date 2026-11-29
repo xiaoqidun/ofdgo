@@ -68,12 +68,19 @@ func WrapCFFToOTF(cffData []byte) ([]byte, map[rune]uint16, error) {
 		mapping = make(map[rune]uint16)
 	}
 	maxGlyphs := uint16(min(numGlyphs, 0xFFFF))
+	var maxWidth uint16
+	for _, w := range widths {
+		if w > maxWidth {
+			maxWidth = w
+		}
+	}
+	ascender, descender := defaultVerticalMetrics(unitsPerEm)
 	tables := make(map[string][]byte, 9)
 	tables["CFF "] = cffData
 	tables["head"] = buildHeadTable(unitsPerEm)
-	tables["hhea"] = buildHheaTable(maxGlyphs)
+	tables["hhea"] = buildHheaTableForUnits(maxGlyphs, unitsPerEm, maxWidth)
 	tables["maxp"] = buildCFFMaxpTable(maxGlyphs)
-	tables["OS/2"] = buildOS2Table()
+	tables["OS/2"] = BuildOS2TableWithMetrics(ascender, descender)
 	tables["name"] = buildNameTable()
 	tables["post"] = BuildPostTable()
 	tables["hmtx"] = buildHmtxTable(widths)
@@ -123,7 +130,7 @@ func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
 	for i := range matrix {
 		matrix[i] *= float64(unitsPerEm)
 	}
-	if matrix != [6]float64{1, 0, 0, 1, 0, 0} {
+	if !isIdentityCFFMatrix(matrix) {
 		transform = &matrix
 	}
 	chars, changed, err := normalizeType2ProgramsMatrix(data, transform)
@@ -302,7 +309,7 @@ func SanitizeCFF(data []byte) ([]byte, error) {
 	}
 	fdCount := len(fdItems)
 	if fdCount != 1 {
-		return sanitizeMultiFDCFF(data, hdrSize, nameIndexData, topDict, stringIndexData, globalSubrIndexData, fdArrOff, fdCount)
+		return sanitizeMultiFDCFF(data, nameIndexData, topDict, stringIndexData, globalSubrIndexData, fdArrOff, fdCount)
 	}
 	fontDict, err := readCFFDict(fdItems[0])
 	if err != nil {
@@ -314,8 +321,8 @@ func SanitizeCFF(data []byte) ([]byte, error) {
 	}
 	_, topHasMatrix := topDict[1207]
 	_, fdHasMatrix := fontDict[1207]
-	if kind == 1 || fdMatrix != [6]float64{1, 0, 0, 1, 0, 0} || !topHasMatrix && fdHasMatrix {
-		return sanitizeMultiFDCFF(data, hdrSize, nameIndexData, topDict, stringIndexData, globalSubrIndexData, fdArrOff, fdCount)
+	if kind == 1 || !isIdentityCFFMatrix(fdMatrix) || !topHasMatrix && fdHasMatrix {
+		return sanitizeMultiFDCFF(data, nameIndexData, topDict, stringIndexData, globalSubrIndexData, fdArrOff, fdCount)
 	}
 	charStringsOff, err := cffDictOffset(data, topDict, 17)
 	if err != nil {
@@ -544,9 +551,9 @@ func normalizeCFFPrivate(dict cffDict) error {
 }
 
 // sanitizeMultiFDCFF 清洗多FD的CID CFF数据
-// 入参: data 原始CFF数据, hdrSize 头部大小, nameIndexData 名称索引, topDict 顶层字典, stringIndexData 字符串索引, globalSubrIndexData 全局子程序索引, fdArrOff FDArray偏移, fdCount FD数量
+// 入参: data 原始CFF数据, nameIndexData 名称索引, topDict 顶层字典, stringIndexData 字符串索引, globalSubrIndexData 全局子程序索引, fdArrOff FDArray偏移, fdCount FD数量
 // 返回: []byte 清洗后的CFF数据, error 错误信息
-func sanitizeMultiFDCFF(data []byte, hdrSize int, nameIndexData []byte, topDict cffDict, stringIndexData []byte, globalSubrIndexData []byte, fdArrOff int, fdCount int) ([]byte, error) {
+func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stringIndexData []byte, globalSubrIndexData []byte, fdArrOff int, fdCount int) ([]byte, error) {
 	kind, err := cffCharstringType(topDict)
 	if err != nil {
 		return nil, err
@@ -586,20 +593,10 @@ func sanitizeMultiFDCFF(data []byte, hdrSize int, nameIndexData []byte, topDict 
 	if kind == 1 {
 		type1Fonts = make([]*Type1Program, fdCount)
 	}
-	privateDicts := make([]cffDict, fdCount)
-	matrices := make([][6]float64, fdCount)
-	transformed := false
-	topMatrix, err := readCFFMatrix(topDict, [6]float64{0.001, 0, 0, 0.001, 0, 0})
-	if err != nil {
-		return nil, err
-	}
-	units := cffUnitsPerEm(topMatrix)
-	_, topHasMatrix := topDict[1207]
-	for i := range topMatrix {
-		topMatrix[i] *= float64(units)
-	}
+	fontDicts := make([]cffDict, fdCount)
+	fdMatrices := make([][6]float64, fdCount)
+	fdHasMatrices := make([]bool, fdCount)
 	for fd, item := range fdItems {
-		fonts[fd] = type2Font{data: data, chars: charStrings, globals: globalSubrs, seed: 1}
 		fontDict, dictErr := readCFFDict(item)
 		if dictErr != nil {
 			return nil, dictErr
@@ -608,15 +605,49 @@ func sanitizeMultiFDCFF(data []byte, hdrSize int, nameIndexData []byte, topDict 
 		if matrixErr != nil {
 			return nil, fmt.Errorf("CFF font dictionary %d: %w", fd, matrixErr)
 		}
+		fontDicts[fd] = fontDict
+		fdMatrices[fd] = fdMatrix
+		_, fdHasMatrices[fd] = fontDict[1207]
+	}
+	privateDicts := make([]cffDict, fdCount)
+	combined := make([][6]float64, fdCount)
+	matrices := make([][6]float64, fdCount)
+	transformed := false
+	topMatrix, err := readCFFMatrix(topDict, [6]float64{0.001, 0, 0, 0.001, 0, 0})
+	if err != nil {
+		return nil, err
+	}
+	_, topHasMatrix := topDict[1207]
+	firstMatrixFD := -1
+	for fd := range fdCount {
 		baseMatrix := topMatrix
-		if _, fdHasMatrix := fontDict[1207]; !topHasMatrix && fdHasMatrix {
-			baseMatrix = [6]float64{float64(units), 0, 0, float64(units), 0, 0}
+		if !topHasMatrix && fdHasMatrices[fd] {
+			baseMatrix = [6]float64{1, 0, 0, 1, 0, 0}
 		}
-		matrices[fd], err = readCFFMatrix(cffDict{1207: multiplyAffine(baseMatrix[:], fdMatrix[:])}, [6]float64{})
+		combined[fd], err = readCFFMatrix(cffDict{1207: multiplyAffine(baseMatrix[:], fdMatrices[fd][:])}, [6]float64{})
 		if err != nil {
 			return nil, fmt.Errorf("CFF font dictionary %d: %w", fd, err)
 		}
-		transformed = transformed || matrices[fd] != [6]float64{1, 0, 0, 1, 0, 0}
+		if firstMatrixFD < 0 && fdHasMatrices[fd] {
+			firstMatrixFD = fd
+		}
+	}
+	units := cffUnitsPerEm(topMatrix)
+	if firstMatrixFD >= 0 {
+		units = cffUnitsPerEm(combined[firstMatrixFD])
+	}
+	for fd := range fdCount {
+		fonts[fd] = type2Font{data: data, chars: charStrings, globals: globalSubrs, seed: 1}
+		fontDict := fontDicts[fd]
+		scaled := combined[fd]
+		for i := range scaled {
+			scaled[i] *= float64(units)
+		}
+		matrices[fd], err = readCFFMatrix(cffDict{1207: scaled[:]}, [6]float64{})
+		if err != nil {
+			return nil, fmt.Errorf("CFF font dictionary %d: %w", fd, err)
+		}
+		transformed = transformed || !isIdentityCFFMatrix(matrices[fd])
 		privateDicts[fd], err = readType2Private(data, fontDict[18], &fonts[fd])
 		if err != nil {
 			return nil, fmt.Errorf("CFF font dictionary %d: %w", fd, err)
@@ -649,7 +680,7 @@ func sanitizeMultiFDCFF(data []byte, hdrSize int, nameIndexData []byte, topDict 
 		var output bytes.Buffer
 		steps := 0
 		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: &output, stripHints: true}
-		if matrices[fdSelect[gid]] != [6]float64{1, 0, 0, 1, 0, 0} {
+		if !isIdentityCFFMatrix(matrices[fdSelect[gid]]) {
 			state.matrix = &matrices[fdSelect[gid]]
 		}
 		if len(cs) == 0 {
@@ -667,11 +698,22 @@ func sanitizeMultiFDCFF(data []byte, hdrSize int, nameIndexData []byte, topDict 
 	delete(topDict, 15)
 	delete(topDict, 16)
 	delete(topDict, 1206)
-	if transformed {
+	if transformed || firstMatrixFD >= 0 {
 		scale := 1 / float64(units)
 		topDict[1207] = []float64{scale, 0, 0, scale, 0, 0}
-		if err := transformCFFBounds(topDict, topMatrix); err != nil {
-			return nil, err
+		var boundsMatrix [6]float64
+		if firstMatrixFD >= 0 {
+			boundsMatrix = matrices[firstMatrixFD]
+		} else {
+			boundsMatrix = topMatrix
+			for i := range boundsMatrix {
+				boundsMatrix[i] *= float64(units)
+			}
+		}
+		if !isIdentityCFFMatrix(boundsMatrix) {
+			if err := transformCFFBounds(topDict, boundsMatrix); err != nil {
+				return nil, err
+			}
 		}
 	}
 	privateDict := make(cffDict)
@@ -961,6 +1003,15 @@ func multiplyAffine(a, b []float64) []float64 {
 		a[0]*b[4] + a[2]*b[5] + a[4],
 		a[1]*b[4] + a[3]*b[5] + a[5],
 	}
+}
+
+// isIdentityCFFMatrix 判断字体矩阵在浮点容差内是否为单位阵
+// 入参: m 字体仿射矩阵
+// 返回: bool 是否为单位阵
+func isIdentityCFFMatrix(m [6]float64) bool {
+	return math.Abs(m[0]-1) <= 1e-9 && math.Abs(m[1]) <= 1e-9 &&
+		math.Abs(m[2]) <= 1e-9 && math.Abs(m[3]-1) <= 1e-9 &&
+		math.Abs(m[4]) <= 1e-9 && math.Abs(m[5]) <= 1e-9
 }
 
 // parseCFFDict 读取可选CFF字典，编码无效时返回nil

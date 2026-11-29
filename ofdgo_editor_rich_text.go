@@ -1182,6 +1182,57 @@ func (e *Editor) findRichTextAggregateTag(ctx context.Context, base *editorSourc
 	return "", -1, false, nil
 }
 
+// invalidateCustomTagsCache 清除外部CustomTags清单的内存切片缓存，避免后续读取陈旧标引列表
+func (e *Editor) invalidateCustomTagsCache() {
+	if e.source == nil {
+		return
+	}
+	if e.source.document != nil && strings.TrimSpace(e.source.document.CustomTags.Path) != "" {
+		e.source.document.CustomTags.CustomTag = nil
+	}
+	if e.source.reader != nil && e.source.reader.doc != nil && strings.TrimSpace(e.source.reader.doc.CustomTags.Path) != "" {
+		e.source.reader.doc.CustomTags.CustomTag = nil
+	}
+}
+
+// updateRichTextTagCache 提交富文本聚合标引后按文档隔离策略同步路径缓存，避免版本或多文档写时复制后回写旧路径
+// 入参: ctx 取消上下文, tagPath 提交前预期的标引路径, tagIndex 标引入口序号
+func (e *Editor) updateRichTextTagCache(ctx context.Context, tagPath string, tagIndex int) {
+	if e.source == nil || e.source.reader == nil {
+		return
+	}
+	if !e.source.reader.currentVersioned() && e.source.reader.DocumentCount() <= 1 {
+		e.source.richTextTagPath = tagPath
+		e.source.richTextTagIndex = tagIndex
+		e.source.richTextTagKnown = true
+		return
+	}
+	e.invalidateCustomTagsCache()
+	e.source.richTextTagPath = ""
+	e.source.richTextTagIndex = -1
+	e.source.richTextTagKnown = false
+	tags, err := e.source.reader.CustomTagsContext(ctx)
+	if err != nil || tagIndex < 0 || tagIndex >= len(tags) {
+		return
+	}
+	tag := tags[tagIndex]
+	if tag.TypeID != richTextTagType || tag.NameSpace != richTextNamespace || tag.SchemaLoc != "" {
+		return
+	}
+	actual := e.source.reader.ResPath(tag.FileLoc)
+	if actual == "" {
+		return
+	}
+	for i, other := range tags {
+		if i != tagIndex && e.source.reader.ResPath(other.FileLoc) == actual {
+			return
+		}
+	}
+	e.source.richTextTagPath = actual
+	e.source.richTextTagIndex = tagIndex
+	e.source.richTextTagKnown = true
+}
+
 // appendRichTextAggregateMetadata 将单条富文本语义追加到统一内部富文本标引文件，避免碎片XML
 // 入参: page 页面索引, id 对象标识, payload 元数据JSON
 // 返回: error 编码或提交错误
@@ -1225,9 +1276,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 		if err := e.commitStructurePartsContext(ctx, base, map[string][]byte{tagPath: updated}, objects, tagIndex); err != nil {
 			return err
 		}
-		e.source.richTextTagPath = tagPath
-		e.source.richTextTagIndex = tagIndex
-		e.source.richTextTagKnown = true
+		e.updateRichTextTagCache(ctx, tagPath, tagIndex)
 		return nil
 	}
 	var docBuf bytes.Buffer
@@ -1255,11 +1304,12 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx); err != nil {
 						return err
 					}
-					e.source.customTagCount = idx + 1
-					e.source.customTagCountReady = true
-					e.source.richTextTagPath = filePath
-					e.source.richTextTagIndex = idx
-					e.source.richTextTagKnown = true
+					e.invalidateCustomTagsCache()
+					if e.source != nil && e.source.reader != nil && !e.source.reader.currentVersioned() && e.source.reader.DocumentCount() <= 1 {
+						e.source.customTagCount = idx + 1
+						e.source.customTagCountReady = true
+					}
+					e.updateRichTextTagCache(ctx, filePath, idx)
 					return nil
 				}
 			}
@@ -1297,11 +1347,12 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 	if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx); err != nil {
 		return err
 	}
-	e.source.customTagCount = idx + 1
-	e.source.customTagCountReady = true
-	e.source.richTextTagPath = filePath
-	e.source.richTextTagIndex = idx
-	e.source.richTextTagKnown = true
+	e.invalidateCustomTagsCache()
+	if e.source != nil && e.source.reader != nil && !e.source.reader.currentVersioned() && e.source.reader.DocumentCount() <= 1 {
+		e.source.customTagCount = idx + 1
+		e.source.customTagCountReady = true
+	}
+	e.updateRichTextTagCache(ctx, filePath, idx)
 	return nil
 }
 
@@ -1415,18 +1466,51 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 	if err := e.commitStructurePartsContext(ctx, e.source, parts, objects, index); err != nil {
 		return true, err
 	}
-	e.source.richTextTagPath = name
-	e.source.richTextTagIndex = index
-	e.source.richTextTagKnown = true
+	e.updateRichTextTagCache(ctx, name, index)
 	return true, nil
 }
 
-// deleteRichTextMetadata 删除单个富文本标引条目，聚合文件仅剔除目标条目并在清空时移除入口
+// deleteRichTextMetadata 删除单个富文本标引引用，共享非聚合与聚合标引均仅剔除目标并在清空时移除入口
 // 入参: page 页面索引, id 对象标识, entry 目标富文本标引记录
 // 返回: error 删除或提交错误
 func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry) error {
+	targetPage, targetObj := editorResourceID(e.pages[page].ID), editorResourceID(id)
 	if !entry.aggregate {
-		return e.DeleteStructure(entry.index)
+		empty := false
+		if err := e.editStructure(entry.index, func(raw []byte, _ *editorXML, tag CustomTag) ([]byte, error) {
+			kept := 0
+			updated, err := rewriteStructureReferences(context.Background(), raw, tag, func(pageID string, ids []string) (string, []string, error) {
+				if editorResourceID(pageID) != targetPage {
+					kept += len(ids)
+					return pageID, ids, nil
+				}
+				var remaining []string
+				for _, objectID := range ids {
+					if editorResourceID(objectID) != targetObj {
+						remaining = append(remaining, objectID)
+					}
+				}
+				kept += len(remaining)
+				return pageID, remaining, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			if kept == 0 {
+				empty = true
+				return raw, nil
+			}
+			return updated, nil
+		}); err != nil {
+			return err
+		}
+		if empty {
+			if err := e.DeleteStructure(entry.index); err != nil {
+				return err
+			}
+			e.invalidateCustomTagsCache()
+		}
+		return nil
 	}
 	ctx := context.Background()
 	tags, err := e.source.reader.CustomTagsContext(ctx)
@@ -1443,7 +1527,6 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 	if err != nil {
 		return err
 	}
-	targetPage, targetObj := editorResourceID(e.pages[page].ID), editorResourceID(id)
 	var patches []editorXMLPatch
 	remainingEntries := 0
 	for _, entryNode := range root.children {
@@ -1489,7 +1572,11 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 		}
 	}
 	if remainingEntries == 0 {
-		return e.DeleteStructure(entry.index)
+		if err := e.DeleteStructure(entry.index); err != nil {
+			return err
+		}
+		e.invalidateCustomTagsCache()
+		return nil
 	}
 	if len(patches) == 0 {
 		return nil
@@ -1517,9 +1604,7 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 	if err := e.commitStructurePartsContext(ctx, e.source, parts, nil, entry.index); err != nil {
 		return err
 	}
-	e.source.richTextTagPath = name
-	e.source.richTextTagIndex = entry.index
-	e.source.richTextTagKnown = true
+	e.updateRichTextTagCache(ctx, name, entry.index)
 	return nil
 }
 

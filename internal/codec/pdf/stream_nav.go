@@ -32,9 +32,10 @@ type NavLink struct {
 
 // NavOutline 描述文档大纲的先序节点
 type NavOutline struct {
-	Title   string
-	Level   int
-	Actions []pdfgo.NavigationAction
+	Title     string
+	Level     int
+	Collapsed bool
+	Actions   []pdfgo.NavigationAction
 }
 
 // NavWriter 管理附件、音频、屏幕呈现、链接注解与大纲树的原生PDF对象写出与共享去重
@@ -118,6 +119,16 @@ func encodeURIString(raw string) string {
 	return string(out)
 }
 
+// ReserveAttachments 为文档附件预分配文件说明对象引用，供流式页面动作提前引用
+// 入参: keys 附件键列表
+func (n *NavWriter) ReserveAttachments(keys []string) {
+	for _, key := range keys {
+		if _, exists := n.attachments[key]; !exists {
+			n.attachments[key] = n.writer.AllocRef()
+		}
+	}
+}
+
 // WriteAttachments 写出文档内嵌附件并返回EmbeddedFiles名称树字典
 // 入参: ctx 取消上下文, attachments 附件映射
 // 返回: pdfgo.Dictionary 名称树节点字典, error 写入错误
@@ -168,11 +179,14 @@ func (n *NavWriter) WriteAttachments(ctx context.Context, attachments map[string
 			}
 			fsDict["Desc"] = desc
 		}
-		fsRef := n.writer.AllocRef()
+		fsRef, ok := n.attachments[key]
+		if !ok {
+			fsRef = n.writer.AllocRef()
+			n.attachments[key] = fsRef
+		}
 		if err := n.writer.WriteObject(fsRef, fsDict); err != nil {
 			return nil, err
 		}
-		n.attachments[key] = fsRef
 		names = append(names, pdfgo.String(key), fsRef)
 	}
 	if len(names) == 0 {
@@ -320,14 +334,13 @@ func (n *NavWriter) WriteOutlines(ctx context.Context, items []NavOutline) (pdfg
 		first  int
 		last   int
 		count  int
-		valid  bool
 	}
 	rootRef := n.writer.AllocRef()
 	nodes := make([]nodeInfo, len(items))
 	for i := range nodes {
 		nodes[i] = nodeInfo{parent: -1, prev: -1, next: -1, first: -1, last: -1}
 	}
-	firstTop, lastTop, topCount := -1, -1, 0
+	firstTop, lastTop := -1, -1
 	var stack []int
 	for i, item := range items {
 		level := item.Level
@@ -337,12 +350,11 @@ func (n *NavWriter) WriteOutlines(ctx context.Context, items []NavOutline) (pdfg
 		for len(stack) > 0 && (level == 0 || level <= items[stack[len(stack)-1]].Level) {
 			child := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			if len(stack) > 0 {
+			if len(stack) > 0 && !items[child].Collapsed {
 				nodes[stack[len(stack)-1]].count += nodes[child].count
 			}
 		}
 		nodes[i].ref = n.writer.AllocRef()
-		nodes[i].valid = true
 		if len(stack) == 0 {
 			nodes[i].prev = lastTop
 			if lastTop != -1 {
@@ -351,7 +363,6 @@ func (n *NavWriter) WriteOutlines(ctx context.Context, items []NavOutline) (pdfg
 				firstTop = i
 			}
 			lastTop = i
-			topCount++
 			stack = append(stack, i)
 			continue
 		}
@@ -366,23 +377,28 @@ func (n *NavWriter) WriteOutlines(ctx context.Context, items []NavOutline) (pdfg
 		}
 		nodes[parent].last = i
 		nodes[parent].count++
-		topCount++
 		stack = append(stack, i)
 	}
 	for len(stack) > 1 {
 		child := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		nodes[stack[len(stack)-1]].count += nodes[child].count
+		if !items[child].Collapsed {
+			nodes[stack[len(stack)-1]].count += nodes[child].count
+		}
 	}
 	if firstTop == -1 {
 		return pdfgo.Reference{}, false, nil
 	}
+	topCount := 0
+	for idx := firstTop; idx != -1; idx = nodes[idx].next {
+		topCount++
+		if !items[idx].Collapsed {
+			topCount += nodes[idx].count
+		}
+	}
 	for i, item := range items {
 		if err := ctx.Err(); err != nil {
 			return pdfgo.Reference{}, false, err
-		}
-		if !nodes[i].valid {
-			continue
 		}
 		title, err := pdfgo.EncodeTextString(item.Title)
 		if err != nil {
@@ -407,7 +423,11 @@ func (n *NavWriter) WriteOutlines(ctx context.Context, items []NavOutline) (pdfg
 			dict["Last"] = nodes[nodes[i].last].ref
 		}
 		if nodes[i].count != 0 {
-			dict["Count"] = pdfgo.Integer(nodes[i].count)
+			count := nodes[i].count
+			if item.Collapsed {
+				count = -count
+			}
+			dict["Count"] = pdfgo.Integer(count)
 		}
 		if len(item.Actions) == 1 && item.Actions[0].Destination != nil {
 			dict["Dest"] = destinationArray(*item.Actions[0].Destination)
@@ -488,13 +508,14 @@ func (n *NavWriter) buildSingleAction(ctx context.Context, action pdfgo.Navigati
 		}, nil
 	}
 	if action.Attachment != nil {
+		fsRef, ok := n.attachments[action.Attachment.Key]
+		if !ok {
+			return nil, fmt.Errorf("missing PDF attachment reference: %s", action.Attachment.Key)
+		}
 		dict := pdfgo.Dictionary{
 			"Type": pdfgo.Name("Action"),
-			"S":    pdfgo.Name("GoToE"),
-			"T": pdfgo.Dictionary{
-				"R": pdfgo.Name("C"),
-				"N": pdfgo.String(action.Attachment.Key),
-			},
+			"S":    pdfgo.Name("Launch"),
+			"F":    fsRef,
 		}
 		if action.Attachment.NewWindow != nil {
 			dict["NewWindow"] = pdfgo.Boolean(*action.Attachment.NewWindow)

@@ -183,6 +183,7 @@ type pdfImporter struct {
 	renderer                *Renderer
 	report                  PDFImportReport
 	matrix                  pdfgo.Matrix
+	patternOffset           pdfgo.Point
 	page                    int
 	pageActionPage          int
 	fontIDs                 map[*pdfgo.Font]string
@@ -416,7 +417,7 @@ func NewPDFImport(ctx context.Context, input *Input, options PDFImportOptions) (
 		}
 	}()
 	importer.reader = reader
-	outputIntents, err := reader.OutputIntents()
+	outputIntents, err := reader.OutputIntents(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("import PDF output intents: %w", err)
 	}
@@ -431,9 +432,25 @@ func NewPDFImport(ctx context.Context, input *Input, options PDFImportOptions) (
 			profile = intent.Profile
 		}
 		if applicable {
-			if err := reader.SetDeviceColorProfile(profile); err != nil {
+			reopenOptions := readOptions
+			reopenOptions.DeviceColorProfile = profile
+			suppressOpenWarnings := true
+			if reopenOptions.Warning != nil {
+				reopenWarning := reopenOptions.Warning
+				reopenOptions.Warning = func(warning pdfgo.Diagnostic) {
+					if !suppressOpenWarnings {
+						reopenWarning(warning)
+					}
+				}
+			}
+			reopened, err := pdfgo.NewReaderWithOptions(&pdfImportInput{input: input, importer: importer}, input.Size(), reopenOptions)
+			suppressOpenWarnings = false
+			if err != nil {
 				return nil, fmt.Errorf("import PDF device color profile: %w", err)
 			}
+			reader.Close()
+			reader = reopened
+			importer.reader = reader
 		} else {
 			if options.Strict {
 				return nil, &pdfgo.UnsupportedError{Feature: "PDF output intent conversion"}
@@ -885,125 +902,199 @@ func (p *pdfImporter) restoreWarningState(state pdfWarningState) {
 // remapGraphicObjects 递归重映射图形对象中的字体、图像、颜色空间及复合图形资源标识
 // 入参: objects 待重映射对象切片, idMap 旧标识到新标识映射表
 func remapGraphicObjects(objects []GraphicObject, idMap map[string]string) {
+	if len(idMap) == 0 {
+		return
+	}
+	seen := make(map[any]bool)
 	remapID := func(id *string) {
-		if id != nil && *id != "" {
-			if next, ok := idMap[*id]; ok {
-				*id = next
-			}
+		if id == nil || *id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if next, ok := idMap[*id]; ok {
+			*id = next
 		}
 	}
 	var remapColor func(color *FillColor)
 	var remapClips func(clips *Clips)
+	var remapText func(text *TextObject)
+	var remapPath func(path *PathObject)
+	var remapImage func(img *ImageObject)
+	var remapComposite func(comp *CompositeObject)
+	var remapPageBlock func(block *PageBlock)
 	var remapOne func(obj *GraphicObject)
 	remapShdColor := func(color *ShdColor) {
-		if color != nil {
-			remapID(&color.ColorSpace)
-		}
-	}
-	remapColor = func(color *FillColor) {
-		if color == nil {
+		if color == nil || seen[color] {
 			return
 		}
+		seen[color] = true
 		remapID(&color.ColorSpace)
-		if color.AxialShd != nil {
+	}
+	remapColor = func(color *FillColor) {
+		if color == nil || seen[color] {
+			return
+		}
+		seen[color] = true
+		remapID(&color.ColorSpace)
+		if color.AxialShd != nil && !seen[color.AxialShd] {
+			seen[color.AxialShd] = true
 			for i := range color.AxialShd.Segment {
 				remapShdColor(&color.AxialShd.Segment[i].Color)
 			}
 		}
-		if color.RadialShd != nil {
+		if color.RadialShd != nil && !seen[color.RadialShd] {
+			seen[color.RadialShd] = true
 			for i := range color.RadialShd.Segment {
 				remapShdColor(&color.RadialShd.Segment[i].Color)
 			}
 		}
-		if color.GouraudShd != nil {
+		if color.GouraudShd != nil && !seen[color.GouraudShd] {
+			seen[color.GouraudShd] = true
 			for i := range color.GouraudShd.Point {
 				remapShdColor(&color.GouraudShd.Point[i].Color)
 			}
 			remapShdColor(color.GouraudShd.BackColor)
 		}
-		if color.LaGouraudShd != nil {
+		if color.LaGouraudShd != nil && !seen[color.LaGouraudShd] {
+			seen[color.LaGouraudShd] = true
 			for i := range color.LaGouraudShd.Point {
 				remapShdColor(&color.LaGouraudShd.Point[i].Color)
 			}
 			remapShdColor(color.LaGouraudShd.BackColor)
 		}
-		if color.Pattern != nil {
+		if color.Pattern != nil && !seen[color.Pattern] {
+			seen[color.Pattern] = true
 			cell := &color.Pattern.CellContent
+			remapID(&cell.Thumbnail)
 			for i := range cell.Objects {
 				remapOne(&cell.Objects[i])
 			}
 			for i := range cell.TextObject {
-				obj := GraphicObject{Type: "TextObject", TextObject: cell.TextObject[i]}
-				remapOne(&obj)
-				cell.TextObject[i] = obj.TextObject
+				remapText(&cell.TextObject[i])
 			}
 			for i := range cell.PathObject {
-				obj := GraphicObject{Type: "PathObject", PathObject: cell.PathObject[i]}
-				remapOne(&obj)
-				cell.PathObject[i] = obj.PathObject
+				remapPath(&cell.PathObject[i])
 			}
 			for i := range cell.ImageObject {
-				obj := GraphicObject{Type: "ImageObject", ImageObject: cell.ImageObject[i]}
-				remapOne(&obj)
-				cell.ImageObject[i] = obj.ImageObject
+				remapImage(&cell.ImageObject[i])
 			}
 			for i := range cell.CompositeObject {
-				obj := GraphicObject{Type: "CompositeObject", CompositeObject: cell.CompositeObject[i]}
-				remapOne(&obj)
-				cell.CompositeObject[i] = obj.CompositeObject
+				remapComposite(&cell.CompositeObject[i])
+			}
+			for i := range cell.PageBlock {
+				remapPageBlock(&cell.PageBlock[i])
 			}
 		}
 	}
 	remapClips = func(clips *Clips) {
-		if clips == nil {
+		if clips == nil || seen[clips] {
 			return
 		}
+		seen[clips] = true
 		for i := range clips.Clip {
+			if seen[&clips.Clip[i]] {
+				continue
+			}
+			seen[&clips.Clip[i]] = true
 			for j := range clips.Clip[i].Area {
 				area := &clips.Clip[i].Area[j]
+				if seen[area] {
+					continue
+				}
+				seen[area] = true
 				remapID(&area.DrawParam)
 				for k := range area.Text {
-					remapID(&area.Text[k].Font)
-					remapID(&area.Text[k].DrawParam)
-					remapColor(area.Text[k].FillColor)
-					remapColor((*FillColor)(area.Text[k].StrokeColor))
-					remapClips(area.Text[k].Clips)
+					remapText(&area.Text[k])
 				}
 				for k := range area.Path {
-					remapID(&area.Path[k].DrawParam)
-					remapColor(area.Path[k].FillColor)
-					remapColor((*FillColor)(area.Path[k].StrokeColor))
-					remapClips(area.Path[k].Clips)
+					remapPath(&area.Path[k])
 				}
 			}
 		}
 	}
+	remapText = func(text *TextObject) {
+		if text == nil || seen[text] {
+			return
+		}
+		seen[text] = true
+		remapID(&text.Font)
+		remapID(&text.DrawParam)
+		remapColor(text.FillColor)
+		remapColor((*FillColor)(text.StrokeColor))
+		remapClips(text.Clips)
+	}
+	remapPath = func(path *PathObject) {
+		if path == nil || seen[path] {
+			return
+		}
+		seen[path] = true
+		remapID(&path.DrawParam)
+		remapColor(path.FillColor)
+		remapColor((*FillColor)(path.StrokeColor))
+		remapClips(path.Clips)
+	}
+	remapImage = func(img *ImageObject) {
+		if img == nil || seen[img] {
+			return
+		}
+		seen[img] = true
+		remapID(&img.ResourceID)
+		remapID(&img.ImageMask)
+		remapID(&img.Substitution)
+		remapID(&img.DrawParam)
+		remapClips(img.Clips)
+		if img.Border != nil && !seen[img.Border] {
+			seen[img.Border] = true
+			remapColor((*FillColor)(img.Border.BorderColor))
+		}
+	}
+	remapComposite = func(comp *CompositeObject) {
+		if comp == nil || seen[comp] {
+			return
+		}
+		seen[comp] = true
+		remapID(&comp.ResourceID)
+		remapID(&comp.DrawParam)
+		remapClips(comp.Clips)
+	}
+	remapPageBlock = func(block *PageBlock) {
+		if block == nil || seen[block] {
+			return
+		}
+		seen[block] = true
+		for i := range block.Objects {
+			remapOne(&block.Objects[i])
+		}
+		for i := range block.TextObject {
+			remapText(&block.TextObject[i])
+		}
+		for i := range block.PathObject {
+			remapPath(&block.PathObject[i])
+		}
+		for i := range block.ImageObject {
+			remapImage(&block.ImageObject[i])
+		}
+		for i := range block.CompositeObject {
+			remapComposite(&block.CompositeObject[i])
+		}
+		for i := range block.PageBlock {
+			remapPageBlock(&block.PageBlock[i])
+		}
+	}
 	remapOne = func(obj *GraphicObject) {
+		if obj == nil || seen[obj] {
+			return
+		}
+		seen[obj] = true
 		switch obj.Type {
 		case "TextObject", "Text":
-			remapID(&obj.TextObject.Font)
-			remapID(&obj.TextObject.DrawParam)
-			remapColor(obj.TextObject.FillColor)
-			remapColor((*FillColor)(obj.TextObject.StrokeColor))
-			remapClips(obj.TextObject.Clips)
+			remapText(&obj.TextObject)
 		case "PathObject", "Path":
-			remapID(&obj.PathObject.DrawParam)
-			remapColor(obj.PathObject.FillColor)
-			remapColor((*FillColor)(obj.PathObject.StrokeColor))
-			remapClips(obj.PathObject.Clips)
+			remapPath(&obj.PathObject)
 		case "ImageObject":
-			remapID(&obj.ImageObject.ResourceID)
-			remapID(&obj.ImageObject.ImageMask)
-			remapID(&obj.ImageObject.Substitution)
-			remapID(&obj.ImageObject.DrawParam)
-			remapClips(obj.ImageObject.Clips)
-			if obj.ImageObject.Border != nil {
-				remapColor((*FillColor)(obj.ImageObject.Border.BorderColor))
-			}
+			remapImage(&obj.ImageObject)
 		case "CompositeObject":
-			remapID(&obj.CompositeObject.ResourceID)
-			remapID(&obj.CompositeObject.DrawParam)
-			remapClips(obj.CompositeObject.Clips)
+			remapComposite(&obj.CompositeObject)
 		}
 	}
 	for i := range objects {
@@ -1957,6 +2048,7 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.renderer.pageContext = ctx
 	matrix, width, height := codecpdf.PageMatrix(page)
 	p.matrix = matrix
+	p.patternOffset = pdfgo.Point{}
 	p.page = index
 	p.rasterWarned = false
 	p.pageBox = page.CropBox
@@ -1988,6 +2080,7 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 
 // clearPageState 清空当前页面的临时状态，避免取消回滚后残留跨页数据
 func (p *pdfImporter) clearPageState() {
+	p.patternOffset = pdfgo.Point{}
 	p.movieBounds = nil
 	p.objects = nil
 	p.annotationData = nil
@@ -2030,6 +2123,20 @@ func (p *pdfImporter) referencePage(ctx context.Context, source *pdfgo.Reader, r
 		p.usedReferences = true
 	}
 	return page, err
+}
+
+// mergeReferences 回传或关闭子导入器新建的外部引用缓存并合并引用标记
+// 入参: child 子导入器
+func (p *pdfImporter) mergeReferences(child *pdfImporter) {
+	if child.references != nil && child.references != p.references {
+		if p.references == nil {
+			p.references = child.references
+		} else {
+			child.references.Close()
+			child.references = p.references
+		}
+	}
+	p.usedReferences = p.usedReferences || child.usedReferences
 }
 
 // pageAnnotations 保留不可显示的源注解声明，其他注解仍按原顺序读取
@@ -2930,12 +3037,13 @@ func (p *PDFImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 		}
 		workerImporter.warning = workerWarning
 	}
-	workerReader := mainImporter.reader.Fork(&pdfWorkerInput{input: p.input, ctx: ctx}, workerWarning, workerImporter.shapePDFText)
+	workerReader := mainImporter.reader.Fork(pdfgo.ForkOptions{Source: &pdfWorkerInput{input: p.input, ctx: ctx}, Warning: workerWarning, ShapeText: workerImporter.shapePDFText})
 	workerImporter.reader = workerReader
 	defer func() {
 		if workerImporter.references != nil {
 			workerImporter.references.Close()
 		}
+		_ = workerReader.Close()
 	}()
 	serialOnly := false
 	for pageIndex := range jobs {
@@ -2978,7 +3086,7 @@ func (p *PDFImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 			results <- res
 			continue
 		}
-		if workerEditor.source != nil || workerImporter.references != nil {
+		if workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
 			if workerImporter.references != nil {
 				workerImporter.references.Close()
 				workerImporter.references = nil

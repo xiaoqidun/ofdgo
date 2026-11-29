@@ -29,7 +29,7 @@ func SystemFiles() []string {
 	}
 	var files []string
 	seen := make(map[string]bool)
-	for _, dir := range SystemDirs() {
+	for _, dir := range systemDirs() {
 		_ = filepath.WalkDir(dir, func(name string, entry fs.DirEntry, err error) error {
 			if err == nil && !entry.IsDir() && IsFontFileName(name) && !seen[name] {
 				seen[name] = true
@@ -41,9 +41,9 @@ func SystemFiles() []string {
 	return files
 }
 
-// SystemDirs 获取当前操作系统的系统字体目录列表
+// systemDirs 获取当前操作系统的系统字体目录列表
 // 返回: []string 字体目录列表
-func SystemDirs() []string {
+func systemDirs() []string {
 	home, _ := os.UserHomeDir()
 	switch runtime.GOOS {
 	case "android":

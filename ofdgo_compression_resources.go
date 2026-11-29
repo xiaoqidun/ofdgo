@@ -436,9 +436,20 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 	}
 	aliases := make(map[string]string)
 	locations := maps.Clone(actual)
-	reserved := make(map[string]bool, len(actual))
+	reserved := make(map[string]bool, len(actual)+len(removed)+len(parts))
 	for key := range actual {
-		reserved[key] = true
+		reserved[cleanPackagePath(key)] = true
+	}
+	for name := range removed {
+		reserved[cleanPackagePath(name)] = true
+	}
+	if reader != nil {
+		for name := range reader.fileNames {
+			reserved[cleanPackagePath(name)] = true
+		}
+	}
+	for name := range parts {
+		reserved[cleanPackagePath(name)] = true
 	}
 	formats := make(map[string]string)
 	seen := make(map[resourceScope]map[[32]byte]string)
@@ -596,10 +607,10 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 							}
 							stem := strings.TrimSuffix(actual[key], ext)
 							name := stem + suffix
-							for n := 1; reserved[name]; n++ {
+							for n := 1; reserved[cleanPackagePath(name)]; n++ {
 								name = fmt.Sprintf("%s-%d%s", stem, n, suffix)
 							}
-							reserved[name] = true
+							reserved[cleanPackagePath(name)] = true
 							locations[key] = name
 							parts[name] = data
 							delete(parts, actual[key])
@@ -616,9 +627,7 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 			if first, ok := seen[scope][hash]; ok {
 				aliases[key] = first
 				removed[key] = true
-				if locations[key] != actual[key] {
-					delete(parts, locations[key])
-				}
+				delete(parts, locations[key])
 			} else {
 				seen[scope][hash] = key
 			}

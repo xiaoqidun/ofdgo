@@ -50,12 +50,6 @@ type rasterImageRow struct {
 // rasterImageSource 为通用图片提供预乘十六位采样
 type rasterImageSource struct{ image.Image }
 
-// DrawPixels 对轴向缩放使用可分离采样，其余变换保留通用路径
-// 入参: dst 目标图像, src 源图像, m 按a、b、c、d、e、f排列的像素变换, op 合成操作
-func DrawPixels(dst draw.Image, src image.Image, m [6]float64, op draw.Op) {
-	DrawPixelsInterpolate(dst, src, m, op, nil)
-}
-
 // DrawPixelsInterpolate 按插值开关绘制图像，禁用插值放大或极小色块高倍放大时使用最近邻采样
 // 入参: dst 目标图像, src 源图像, m 按a、b、c、d、e、f排列的像素变换, op 合成操作, interpolate 可选插值开关
 func DrawPixelsInterpolate(dst draw.Image, src image.Image, m [6]float64, op draw.Op, interpolate *bool) {

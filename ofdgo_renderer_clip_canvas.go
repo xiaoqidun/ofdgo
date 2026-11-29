@@ -413,7 +413,7 @@ func (r *clipRenderer) RenderPath(path *canvas.Path, style canvas.Style, m canva
 		r.add(applyClipPath(path.Copy().Transform(m), r.clip))
 	}
 	if style.HasStroke() {
-		p := strokeCanvasPath(path.Dash(style.DashOffset, style.Dashes...), style.StrokeWidth, style.StrokeCapper, style.StrokeJoiner, canvas.Tolerance)
+		p := strokeCanvasPath(dashCanvasPath(path, style.DashOffset, style.Dashes), style.StrokeWidth, style.StrokeCapper, style.StrokeJoiner, canvas.Tolerance)
 		r.add(applyClipPath(p.Transform(m), r.clip))
 	}
 }

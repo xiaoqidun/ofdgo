@@ -215,7 +215,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		if resource.definition() != "" && usedFiles[resource.name] || resource.colorProfileUsed(spaces) {
+		if resource.definition() != "" && usedFiles[resource.name] || resource.colorProfileUsed(spaces) || resource.mediaFileUsed(images) {
 			parts[resource.name] = resource.data
 		}
 	}
@@ -872,10 +872,79 @@ func (e *Editor) outputProtection(ctx context.Context, reader *Reader) (map[int]
 	return protectedDocs, protectedFiles, protected, ctx.Err()
 }
 
+// protectedOutputPath 判断包内路径是否命中签章保护集合，兼容大小写条目名
+// 入参: reader 原包阅读器, name 包内路径, protectedFiles 受保护文件路径集合
+// 返回: bool 是否受签章保护
+func protectedOutputPath(reader *Reader, name string, protectedFiles map[string]bool) bool {
+	if len(protectedFiles) == 0 {
+		return false
+	}
+	clean := cleanPackagePath(name)
+	if protectedFiles[clean] {
+		return true
+	}
+	if reader != nil {
+		if file, ok := reader.packageFile(clean); ok {
+			return protectedFiles[cleanPackagePath(file.Name)]
+		}
+	}
+	return false
+}
+
+// hasOutputChange 判断压缩步骤是否新增、改写或移除了输出条目
+// 入参: beforeParts 压缩前条目, beforeRemoved 压缩前删除集, parts 压缩后条目, removed 压缩后删除集
+// 返回: bool 是否产生压缩差量
+func hasOutputChange(beforeParts map[string][]byte, beforeRemoved map[string]bool, parts map[string][]byte, removed map[string]bool) bool {
+	if len(parts) != len(beforeParts) || len(removed) != len(beforeRemoved) {
+		return true
+	}
+	for name, data := range parts {
+		prev, existed := beforeParts[name]
+		if !existed || !sameByteSlice(prev, data) {
+			return true
+		}
+	}
+	for name := range removed {
+		if !beforeRemoved[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// compressedTouchesProtected 判断压缩及隔离增量是否新增修改或删除了压缩前未改动的受保护文件
+// 入参: reader 原包阅读器, beforeParts 压缩前条目, beforeRemoved 压缩前删除集, afterParts 隔离后条目, afterRemoved 隔离后删除集, placeholders 自产页占位集, protectedFiles 受保护文件路径
+// 返回: bool 是否触碰受签章保护文件
+func compressedTouchesProtected(reader *Reader, beforeParts map[string][]byte, beforeRemoved map[string]bool, afterParts map[string][]byte, afterRemoved map[string]bool, placeholders map[string]bool, protectedFiles map[string]bool) bool {
+	if len(protectedFiles) == 0 {
+		return false
+	}
+	for name, data := range afterParts {
+		if placeholders[name] && data == nil {
+			continue
+		}
+		if _, existed := beforeParts[name]; existed {
+			continue
+		}
+		if protectedOutputPath(reader, name, protectedFiles) {
+			return true
+		}
+	}
+	for name := range afterRemoved {
+		if beforeRemoved[name] {
+			continue
+		}
+		if protectedOutputPath(reader, name, protectedFiles) {
+			return true
+		}
+	}
+	return false
+}
+
 // isolateCompressedChanges 将非版本多文档压缩对共享资源产生的改动与删除做写时复制隔离
 // 入参: ctx 取消上下文, reader 原包阅读器, beforeParts 压缩前条目, beforeRemoved 压缩前删除集, parts 当前输出条目, removed 当前删除集, generated 自产页面引用
-// 返回: error 读取、结构或取消错误
-func (e *Editor) isolateCompressedChanges(ctx context.Context, reader *Reader, beforeParts map[string][]byte, beforeRemoved map[string]bool, parts map[string][]byte, removed map[string]bool, generated map[string]editorGeneratedReferences) error {
+// 返回: bool 是否因触碰受签章保护文件而回退, error 读取、结构或取消错误
+func (e *Editor) isolateCompressedChanges(ctx context.Context, reader *Reader, beforeParts map[string][]byte, beforeRemoved map[string]bool, parts map[string][]byte, removed map[string]bool, generated map[string]editorGeneratedReferences) (bool, error) {
 	deltaParts := make(map[string][]byte)
 	changedKeys := make(map[string]bool)
 	for name, data := range parts {
@@ -892,7 +961,7 @@ func (e *Editor) isolateCompressedChanges(ctx context.Context, reader *Reader, b
 		}
 	}
 	if len(changedKeys) == 0 && len(deltaRemoved) == 0 {
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	stagedPlaceholders := make(map[string]bool)
 	for name, data := range beforeParts {
@@ -913,12 +982,24 @@ func (e *Editor) isolateCompressedChanges(ctx context.Context, reader *Reader, b
 	}
 	baseView.doc, baseView.documentRoot, baseView.versionInfo = nil, "", nil
 	if err := baseView.initRootContext(ctx); err != nil {
-		return err
+		return false, err
 	}
 	originalDeltaRemoved := maps.Clone(deltaRemoved)
-	isolated, err := baseView.versionOutputChanges(ctx, deltaParts, deltaRemoved, generated)
+	isolatedGenerated := maps.Clone(generated)
+	isolated, err := baseView.versionOutputChanges(ctx, deltaParts, deltaRemoved, isolatedGenerated)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if e.output != nil && compressedTouchesProtected(reader, beforeParts, beforeRemoved, isolated, deltaRemoved, stagedPlaceholders, e.output.protectedFiles) {
+		clear(parts)
+		maps.Copy(parts, beforeParts)
+		clear(removed)
+		maps.Copy(removed, beforeRemoved)
+		return true, ctx.Err()
+	}
+	if generated != nil {
+		clear(generated)
+		maps.Copy(generated, isolatedGenerated)
 	}
 	for name := range changedKeys {
 		if prev, existed := beforeParts[name]; existed {
@@ -938,7 +1019,119 @@ func (e *Editor) isolateCompressedChanges(ctx context.Context, reader *Reader, b
 			delete(removed, name)
 		}
 	}
-	return ctx.Err()
+	return false, ctx.Err()
+}
+
+// applyRetiredRemovals 将当前文档未再引用且未受签章保护的淘汰条目加入删除集合
+// 入参: ctx 取消上下文, reader 原包阅读器, parts 输出条目, generated 自产引用, retired 待淘汰路径, removed 输出删除集合, currentVersioned 当前文档是否版本化
+// 返回: error 签章保护检查或取消错误
+func (e *Editor) applyRetiredRemovals(ctx context.Context, reader *Reader, parts map[string][]byte, generated map[string]editorGeneratedReferences, retired, removed map[string]bool, currentVersioned bool) error {
+	if len(retired) == 0 || e.output != nil && e.output.protected {
+		return nil
+	}
+	protectedDocs, protectedFiles, protected, sigErr := e.outputProtection(ctx, reader)
+	if sigErr != nil {
+		return sigErr
+	}
+	if protected || protectedDocs[reader.documentIndex] {
+		return nil
+	}
+	shared, shErr := reader.versionSharedFiles(ctx)
+	docRoot, rootErr := reader.DocumentRootContext(ctx)
+	if shErr != nil || rootErr != nil {
+		return nil
+	}
+	currentUsed, _, depErr := reader.versionDependencies(ctx, docRoot, parts, generated)
+	if depErr != nil {
+		return nil
+	}
+	for itemPath := range retired {
+		if !protectedFiles[itemPath] && !currentUsed[itemPath] && parts[itemPath] == nil && (currentVersioned || !shared[itemPath]) {
+			removed[itemPath] = true
+		}
+	}
+	return nil
+}
+
+// compactAndRetireResources 按指定裁剪模式整理资源引用并清理已淘汰条目
+// 入参: ctx 取消上下文, reader 原包阅读器, parts 输出条目, progress 保存进度回调, generated 自产引用, retired 待淘汰路径, currentVersioned 当前文档是否版本化, prune 是否启用压缩期裁剪与配置合并
+// 返回: map[string]bool 可移除条目集合, error 读取、保护检查或取消错误
+func (e *Editor) compactAndRetireResources(ctx context.Context, reader *Reader, parts map[string][]byte, progress editorProgress, generated map[string]editorGeneratedReferences, retired map[string]bool, currentVersioned, prune bool) (map[string]bool, error) {
+	removed, err := e.compactResourceReferencesWithPrune(parts, reader, progress, generated, retired, prune)
+	if err != nil {
+		return nil, err
+	}
+	if removed == nil {
+		removed = make(map[string]bool)
+	}
+	if err := e.applyRetiredRemovals(ctx, reader, parts, generated, retired, removed, currentVersioned); err != nil {
+		return nil, err
+	}
+	return removed, nil
+}
+
+// fallbackProtectedVersioned 在版本化压缩触碰受签章保护文件时回退至非压缩语义并完成版本隔离
+// 入参: ctx 取消上下文, reader 原包阅读器, baseParts 压缩前条目, baseGenerated 压缩前自产引用, progress 保存进度回调, retired 待淘汰路径, sigRemaps 签名路径替换映射, generated 输出自产引用
+// 返回: map[string][]byte 隔离后的输出条目, map[string]bool 同步后的删除集合, error 读取、保护检查或取消错误
+func (e *Editor) fallbackProtectedVersioned(ctx context.Context, reader *Reader, baseParts map[string][]byte, baseGenerated map[string]editorGeneratedReferences, progress editorProgress, retired map[string]bool, sigRemaps map[string]string, generated map[string]editorGeneratedReferences) (map[string][]byte, map[string]bool, error) {
+	parts := maps.Clone(baseParts)
+	nextGenerated := maps.Clone(baseGenerated)
+	removed, err := e.compactAndRetireResources(ctx, reader, parts, progress, nextGenerated, retired, true, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	trialRemoved := maps.Clone(removed)
+	trialGenerated := maps.Clone(nextGenerated)
+	isoParts, err := reader.versionOutputChangesWithRemaps(ctx, parts, trialRemoved, trialGenerated, sigRemaps)
+	if err != nil {
+		return nil, nil, err
+	}
+	if compressedTouchesProtected(reader, baseParts, nil, isoParts, trialRemoved, nil, e.output.protectedFiles) && hasOutputChange(baseParts, nil, parts, removed) {
+		parts = maps.Clone(baseParts)
+		nextGenerated = maps.Clone(baseGenerated)
+		removed = make(map[string]bool)
+		if err := e.applyRetiredRemovals(ctx, reader, parts, nextGenerated, retired, removed, true); err != nil {
+			return nil, nil, err
+		}
+		isoParts, err = reader.versionOutputChangesWithRemaps(ctx, parts, removed, nextGenerated, sigRemaps)
+		if err != nil {
+			return nil, nil, err
+		}
+		trialRemoved = removed
+		trialGenerated = nextGenerated
+	}
+	clear(generated)
+	maps.Copy(generated, trialGenerated)
+	return isoParts, trialRemoved, nil
+}
+
+// fallbackProtectedMultiDoc 在非版本多文档压缩触碰受签章保护文件时回退至非压缩语义并维持隔离边界
+// 入参: ctx 取消上下文, reader 原包阅读器, baseParts 压缩前条目, baseGenerated 压缩前自产引用, progress 保存进度回调, retired 待淘汰路径, generated 输出自产引用
+// 返回: map[string][]byte 隔离后的输出条目, map[string]bool 同步后的删除集合, error 读取、保护检查或取消错误
+func (e *Editor) fallbackProtectedMultiDoc(ctx context.Context, reader *Reader, baseParts map[string][]byte, baseGenerated map[string]editorGeneratedReferences, progress editorProgress, retired map[string]bool, generated map[string]editorGeneratedReferences) (map[string][]byte, map[string]bool, error) {
+	parts := maps.Clone(baseParts)
+	nextGenerated := maps.Clone(baseGenerated)
+	removed, err := e.compactAndRetireResources(ctx, reader, parts, progress, nextGenerated, retired, false, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if hasOutputChange(baseParts, nil, parts, removed) {
+		reverted, err := e.isolateCompressedChanges(ctx, reader, baseParts, nil, parts, removed, nextGenerated)
+		if err != nil {
+			return nil, nil, err
+		}
+		if reverted {
+			parts = maps.Clone(baseParts)
+			nextGenerated = maps.Clone(baseGenerated)
+			removed = make(map[string]bool)
+			if err := e.applyRetiredRemovals(ctx, reader, parts, nextGenerated, retired, removed, false); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	clear(generated)
+	maps.Copy(generated, nextGenerated)
+	return parts, removed, nil
 }
 
 // writeSource 将未修改ZIP条目直接复制到新包，逐项写入改动，不持有原资源解压副本
@@ -970,53 +1163,57 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 			return 0, err
 		}
 	}
-	removed, err := e.compactResourceReferences(parts, reader, progress, generated, retired)
+	compressing := e.output != nil && e.output.options.Mode != CompressionUnchanged && !e.output.protected
+	isolateCompressed := !currentVersioned && reader.DocumentCount() > 1 && compressing
+	guardVersioned := currentVersioned && compressing && len(e.output.protectedFiles) != 0
+	var baseParts map[string][]byte
+	var baseGenerated map[string]editorGeneratedReferences
+	if isolateCompressed || guardVersioned {
+		baseParts = maps.Clone(parts)
+		baseGenerated = maps.Clone(generated)
+	}
+	removed, err := e.compactAndRetireResources(ctx, reader, parts, progress, generated, retired, currentVersioned, compressing)
 	if err != nil {
 		return 0, err
-	}
-	if removed == nil {
-		removed = make(map[string]bool)
-	}
-	if len(retired) != 0 && (e.output == nil || !e.output.protected) {
-		protectedDocs, protectedFiles, protected, sigErr := e.outputProtection(ctx, reader)
-		if sigErr != nil {
-			return 0, sigErr
-		}
-		if !protected && !protectedDocs[reader.documentIndex] {
-			shared, shErr := reader.versionSharedFiles(ctx)
-			docRoot, rootErr := reader.DocumentRootContext(ctx)
-			var currentUsed map[string]bool
-			var depErr error
-			if shErr == nil && rootErr == nil {
-				currentUsed, _, depErr = reader.versionDependencies(ctx, docRoot, parts, generated)
-			}
-			if shErr == nil && rootErr == nil && depErr == nil {
-				for itemPath := range retired {
-					if !protectedFiles[itemPath] && !currentUsed[itemPath] && parts[itemPath] == nil && (currentVersioned || !shared[itemPath]) {
-						removed[itemPath] = true
-					}
-				}
-			}
-		}
-	}
-	isolateCompressed := !currentVersioned && reader.DocumentCount() > 1 && e.output != nil && e.output.options.Mode != CompressionUnchanged && !e.output.protected
-	var beforeParts map[string][]byte
-	var beforeRemoved map[string]bool
-	if isolateCompressed {
-		beforeParts = maps.Clone(parts)
-		beforeRemoved = maps.Clone(removed)
 	}
 	if err := e.compressResourceReferences(parts, reader, removed, generated); err != nil {
 		return 0, err
 	}
 	if currentVersioned {
-		parts, err = reader.versionOutputChangesWithRemaps(ctx, parts, removed, generated, sigRemaps)
+		if guardVersioned && hasOutputChange(baseParts, nil, parts, removed) {
+			trialRemoved := maps.Clone(removed)
+			trialGenerated := maps.Clone(generated)
+			trialParts, err := reader.versionOutputChangesWithRemaps(ctx, parts, trialRemoved, trialGenerated, sigRemaps)
+			if err != nil {
+				return 0, err
+			}
+			if compressedTouchesProtected(reader, baseParts, nil, trialParts, trialRemoved, nil, e.output.protectedFiles) {
+				parts, removed, err = e.fallbackProtectedVersioned(ctx, reader, baseParts, baseGenerated, progress, retired, sigRemaps, generated)
+				if err != nil {
+					return 0, err
+				}
+			} else {
+				parts = trialParts
+				removed = trialRemoved
+				clear(generated)
+				maps.Copy(generated, trialGenerated)
+			}
+		} else {
+			parts, err = reader.versionOutputChangesWithRemaps(ctx, parts, removed, generated, sigRemaps)
+			if err != nil {
+				return 0, err
+			}
+		}
+	} else if isolateCompressed {
+		reverted, err := e.isolateCompressedChanges(ctx, reader, baseParts, nil, parts, removed, generated)
 		if err != nil {
 			return 0, err
 		}
-	} else if isolateCompressed {
-		if err := e.isolateCompressedChanges(ctx, reader, beforeParts, beforeRemoved, parts, removed, generated); err != nil {
-			return 0, err
+		if reverted {
+			parts, removed, err = e.fallbackProtectedMultiDoc(ctx, reader, baseParts, baseGenerated, progress, retired, generated)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
 	if err := e.compactPackageFonts(ctx, parts, removed, generated); err != nil {
@@ -1075,6 +1272,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		for _, file := range reader.zip.File {
 			if file.FileInfo().IsDir() {
 				header := file.FileHeader
+				header.Extra = outputZIPExtra(header.Extra)
 				if pipeline != nil {
 					if err := pipeline.submitDir(header); err != nil {
 						return output.count, err
@@ -1120,6 +1318,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 					return output.count, err
 				}
 				header := file.FileHeader
+				header.Extra = outputZIPExtra(header.Extra)
 				entry, err := archive.CreateRaw(&header)
 				if err != nil {
 					return output.count, err

@@ -241,15 +241,6 @@ export class RichTextSession {
 		}
 		this.replace(runs || [{ text, format: { ...this.typing } }], internal ? copy.paragraphs : null);
 	}
-	setFont(face, data, key) {
-		key ||= `temp-font-${randomID()}`;
-		const previous = this.faces.get(key);
-		this.faces.set(key, face);
-		if (previous && ![...this.faces.values()].includes(previous)) document.fonts.delete(previous);
-		if (data) this.imports.set(key, data);
-		document.fonts.add(face);
-		this.apply({ font: key });
-	}
 	render() {
 		this.rendering = true;
 		const input = this.editing.input, layout = this.model.layout, lines = [[]], positions = [], distributed = [];
@@ -446,6 +437,7 @@ export class CanvasEditor {
 		this.pageItemMap = new Map();
 		this.parentNodes = new Set();
 		this.tool = "";
+		this.clearSeq = 0;
 		viewer.addEventListener("pointerdown", (event) => this.start(event));
 		viewer.addEventListener("pointermove", (event) => this.move(event));
 		viewer.addEventListener("pointerup", (event) => this.end(event));
@@ -508,7 +500,7 @@ export class CanvasEditor {
 		if (crop) this.closeCrop(true);
 		const pending = this.pendingSelection?.index === index;
 		const selected = new Set(pending ? this.pendingSelection.ids || page.objects.slice(-1).map(item => item.id)
-			: this.items().filter(item => item.index === index).map(item => item.id));
+			: this.items().filter(item => item.index === index && typeof item.id === "string").map(item => item.id));
 		const selection = [], items = [];
 		const layer = document.createElement("div");
 		layer.className = "edit-layer";
@@ -673,8 +665,16 @@ export class CanvasEditor {
 
 	setSelection(items, restoring = false) {
 		const unique = [], seen = new Set();
-		for (const item of items) if (item && !seen.has(item.id)) { seen.add(item.id); unique.push(item); }
+		for (const item of items) {
+			if (!item) continue;
+			if (typeof item.id === "string") {
+				if (seen.has(item.id)) continue;
+				seen.add(item.id);
+			} else if (unique.includes(item)) continue;
+			unique.push(item);
+		}
 		items = unique.filter(item => {
+			if (typeof item.id !== "string") return true;
 			for (let slash = item.id.indexOf("/"); slash >= 0; slash = item.id.indexOf("/", slash + 1)) {
 				if (seen.has(item.id.slice(0, slash))) return false;
 			}
@@ -763,6 +763,11 @@ export class CanvasEditor {
 	}
 
 	clear() {
+		this.clearSeq++;
+		this.clearSelection();
+	}
+
+	clearSelection() {
 		this.closeText();
 		this.closeCrop();
 		this.cancel();
@@ -851,7 +856,7 @@ export class CanvasEditor {
 		if (!this.drag.corner) {
 			const selected = this.items();
 			const targets = (this.pages.get(item.surface)?.items || [])
-				.filter(member => !selected.some(item => item === member || item.id.startsWith(member.id + "/") || member.id.startsWith(item.id + "/")));
+				.filter(member => !selected.some(item => item === member || typeof item.id === "string" && typeof member.id === "string" && (item.id.startsWith(member.id + "/") || member.id.startsWith(item.id + "/"))));
 			targets.push({ x: 0, y: 0, ...item.page });
 			this.drag.alignment = new AlignmentIndex(targets);
 		}
@@ -875,7 +880,7 @@ export class CanvasEditor {
 			event = { target, clientX: event.clientX, clientY: event.clientY };
 		}
 		const direct = this.nodes.get(event.target.closest(".edit-object, .edit-selection"));
-		return event.target.dataset.corner || direct && !direct.contours && (!direct.parent || this.items().some(selected => selected.id.startsWith(direct.parent + "/"))) ? direct : this.itemsAt(event)[0];
+		return event.target.dataset.corner || direct && !direct.contours && (!direct.parent || this.items().some(selected => typeof selected.id === "string" && selected.id.startsWith(direct.parent + "/"))) ? direct : this.itemsAt(event)[0];
 	}
 
 	itemsAt(event) {
@@ -885,14 +890,15 @@ export class CanvasEditor {
 		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
 		const point = pagePoint(event.clientX, event.clientY, rect, page, rotation);
 		const tolerance = 3 * page.width / (rotation % 180 ? rect.height : rect.width);
-		return page.hitIndex.query(point, tolerance).filter(item => !item.parent || this.items().some(selected => selected.id.startsWith(item.parent + "/"))).filter(item => item.type === "TextObject"
+		return page.hitIndex.query(point, tolerance).filter(item => !item.parent || this.items().some(selected => typeof selected.id === "string" && selected.id.startsWith(item.parent + "/"))).filter(item => item.type === "TextObject"
 			? point.x >= item.x - tolerance && point.x <= item.x + item.width + tolerance
 				&& point.y >= item.y - tolerance && point.y <= item.y + item.height + tolerance
 			: this.contains(item, point, tolerance));
 	}
 
 	async selectAfterText(target, index) {
-		if (!await this.commitText() || this.input || !this.enabled || this.options.busy() || this.tool) return;
+		const clearSeq = this.clearSeq;
+		if (!await this.commitText() || this.clearSeq !== clearSeq || this.input || !this.enabled || this.options.busy() || this.tool) return;
 		if (index !== undefined) this.options.onPage?.(index);
 		if (target) {
 			const item = this.pageItem(target.index, target.id);
@@ -1468,11 +1474,15 @@ export class CanvasEditor {
 		if (event.key === "Escape") {
 			this.nudge ? this.cancelNudge() : this.drag ? this.cancel() : this.clear();
 		} else if (remove && canEditObject(this.selected, "delete")) {
-			if (this.nudge) this.commitNudge().then(saved => { if (saved && this.selected) this.options.onDelete(this.selected); });
-			else this.options.onDelete(this.selected);
+			if (this.nudge) {
+				const clearSeq = this.clearSeq;
+				this.commitNudge().then(saved => { if (saved && this.clearSeq === clearSeq && this.selected) this.options.onDelete(this.selected); });
+			} else this.options.onDelete(this.selected);
 		} else if (edit && !this.drag && !this.selected.items) {
-			if (this.nudge) this.commitNudge().then(saved => { if (saved && this.selected) this.options.onEdit(this.selected); });
-			else this.options.onEdit(this.selected);
+			if (this.nudge) {
+				const clearSeq = this.clearSeq;
+				this.commitNudge().then(saved => { if (saved && this.clearSeq === clearSeq && this.selected) this.options.onEdit(this.selected); });
+			} else this.options.onEdit(this.selected);
 		} else if (!this.drag && directions[event.key] && canEditObject(this.selected, "move")) {
 			const [x, y] = directions[event.key];
 			const [dx, dy] = [[x, y], [y, -x], [-x, -y], [-y, x]][this.options.rotation() / 90];
@@ -1947,20 +1957,6 @@ export class CanvasEditor {
 		for (const glyph of editing.glyphPositions) glyph.span.toggleAttribute("data-selected", glyph.start < end && glyph.end > start);
 	}
 
-	setTextFont(face, data, key) {
-		const editing = this.input;
-		if (editing.rich) { editing.rich.setFont(face, data, key); return; }
-		document.fonts.add(face);
-		if (![...editing.faces?.values() || []].includes(editing.face)) document.fonts.delete(editing.face);
-		editing.face = face;
-		editing.fontData = data;
-		editing.input.style.fontFamily = `"${face.family}"`;
-		this.recordSourceText();
-		this.options.onTextChange();
-		editing.input.focus({ preventScroll: true });
-		this.previewSourceText();
-	}
-
 	setTextStyle(values) {
 		const editing = this.input;
 		if (editing.rich) { editing.rich.apply(values); return; }
@@ -1985,48 +1981,55 @@ export class CanvasEditor {
 			&& (value !== editing.item.text || Boolean(editing.fontData || editing.style || editing.reflow));
 	}
 
-	async commitText() {
+	commitText() {
 		const editing = this.input;
-		if (!editing) return true;
-		if (editing.saving || editing.preparingCommit) return false;
+		if (!editing) return Promise.resolve(true);
+		if (editing.commitPromise) return editing.commitPromise;
+		if (editing.saving || editing.preparingCommit) return Promise.resolve(false);
 		if (editing.composing) {
 			editing.commitAfterComposition = true;
-			return false;
+			return Promise.resolve(false);
 		}
 		editing.commitAfterComposition = false;
-		const preparation = this.options.prepareTextCommit?.();
-		if (preparation) {
-			editing.preparingCommit = true;
-			try { await preparation; }
-			finally { editing.preparingCommit = false; }
-			if (this.input !== editing) return !this.input;
-		}
-		const value = editTextValue(editing.input);
-		if (!this.textChanged()) {
-			this.closeText();
-			return true;
-		}
-		editing.saving = true;
-		editing.input.contentEditable = "false";
-		let saved = false;
-		try {
-			saved = value === "" && !editing.item.draft && !editing.item.selectionIDs ? await this.options.onDelete(editing.item)
-				: editing.rich ? await this.options.onCommitRichText(editing.item, editing.rich.model, editing.rich.fonts)
-				: await this.options.onCommitText(editing.style ? { ...editing.item, ...editing.style } : editing.item, value, editing.fontData, editing.style?.color ?? null, !!editing.reflow);
-		} catch (error) {
-			if (this.input === editing) this.setTextError(error);
-		}
-		if (this.input !== editing) {
+		const promise = (async () => {
+			const preparation = this.options.prepareTextCommit?.();
+			if (preparation) {
+				editing.preparingCommit = true;
+				try { await preparation; }
+				finally { editing.preparingCommit = false; }
+				if (this.input !== editing) return !this.input;
+			}
+			const value = editTextValue(editing.input);
+			if (!this.textChanged()) {
+				this.closeText();
+				return true;
+			}
+			editing.saving = true;
+			editing.input.contentEditable = "false";
+			let saved = false;
+			try {
+				saved = value === "" && !editing.item.draft && !editing.item.selectionIDs ? await this.options.onDelete(editing.item)
+					: editing.rich ? await this.options.onCommitRichText(editing.item, editing.rich.model, editing.rich.fonts)
+					: await this.options.onCommitText(editing.style ? { ...editing.item, ...editing.style } : editing.item, value, editing.fontData, editing.style?.color ?? null, !!editing.reflow);
+			} catch (error) {
+				if (this.input === editing) this.setTextError(error);
+			}
+			if (this.input !== editing) {
+				return Boolean(saved);
+			}
+			if (saved) {
+				this.closeText();
+			} else {
+				editing.saving = false;
+				editing.input.contentEditable = "true";
+				editing.input.focus({ preventScroll: true });
+			}
 			return Boolean(saved);
-		}
-		if (saved) {
-			this.closeText();
-		} else {
-			editing.saving = false;
-			editing.input.contentEditable = "true";
-			editing.input.focus({ preventScroll: true });
-		}
-		return Boolean(saved);
+		})().finally(() => {
+			if (editing.commitPromise === promise) editing.commitPromise = null;
+		});
+		editing.commitPromise = promise;
+		return promise;
 	}
 
 	closeText() {
@@ -2090,17 +2093,23 @@ export class CanvasEditor {
 		return Boolean(this.crop && ["x", "y", "width", "height"].some(key => this.crop.box[key] !== this.crop.initialBox[key]));
 	}
 
-	async commitCrop() {
-		if (!this.crop) return true;
-		if (this.options.busy()) return false;
+	commitCrop() {
+		if (this.cropCommit) return this.cropCommit;
+		const crop = this.crop;
+		if (!crop) return Promise.resolve(true);
+		if (this.options.busy()) return Promise.resolve(false);
 		if (!this.cropChanged()) {
 			this.closeCrop();
-			return true;
+			return Promise.resolve(true);
 		}
-		const crop = this.crop;
-		const saved = await this.options.onCrop(crop.item, crop.box);
-		if (saved && this.crop === crop) this.closeCrop();
-		return Boolean(saved);
+		const promise = Promise.resolve(this.options.onCrop(crop.item, crop.box)).then(saved => {
+			if (saved && this.crop === crop) this.closeCrop();
+			return Boolean(saved);
+		}).finally(() => {
+			if (this.cropCommit === promise) this.cropCommit = null;
+		});
+		this.cropCommit = promise;
+		return promise;
 	}
 
 	closeCrop(keepPreview = false) {

@@ -16,9 +16,13 @@ package ofdgo
 
 import (
 	"bytes"
+	"image"
 	"maps"
+	"path"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 )
 
 // EditorChanges 描述最近一次修改或历史回放的刷新范围
@@ -257,7 +261,9 @@ func (e *Editor) Changes() EditorChanges {
 func (e *Editor) Transaction(edit func(*Editor) error) error {
 	before := *e
 	before.Info = cloneEditorData(e.Info)
+	beforeHold := before.encHold
 	next := e.transactionSnapshotSharedSource()
+	next.encHold = beforeHold.clone()
 	next.history, next.historyIndex, next.historyLimit = nil, 0, 0
 	pending := &EditorChanges{}
 	next.transactionChanges = pending
@@ -265,8 +271,16 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	committed := false
 	defer func() {
 		if !committed {
+			txHold := e.encHold
 			*e = before
 			e.rollbackLoadedSourcePages()
+			if txHold != beforeHold {
+				txHold.release()
+			}
+			return
+		}
+		if beforeHold != e.encHold {
+			beforeHold.release()
 		}
 	}()
 	if err := edit(e); err != nil {
@@ -285,13 +299,15 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	if !sameBackend(e.backends.FontResources, before.backends.FontResources) {
 		e.clearFontResourceCache()
 	}
+	sameFSConfig := len(e.fontFS) == len(before.fontFS) && (len(e.fontFS) == 0 || &e.fontFS[0] == &before.fontFS[0]) || sameFontFS(e.fontFS, before.fontFS)
+	fontConfigChanged := !sameRenderBackends(e.backends, before.backends) || !slices.Equal(e.fontDirs, before.fontDirs) || !sameFSConfig || e.runtimeResources != before.runtimeResources
 	e.backends, e.fontDirs, e.fontFS = before.backends, before.fontDirs, before.fontFS
 	e.SetResources(before.runtimeResources)
 	e.fontSourcesCache = before.fontSourcesCache
-	if e.sameResourceView(&before) {
-		e.fontRenderer, e.fontMetrics = before.fontRenderer, before.fontMetrics
-	} else {
+	if !e.sameFontCacheView(&before) || fontConfigChanged {
 		e.fontRenderer, e.fontMetrics = nil, make(map[string]FontMetrics)
+	} else if e.fontMetrics == nil {
+		e.fontMetrics = make(map[string]FontMetrics)
 	}
 	if changed {
 		e.serial, e.revision = before.serial, before.revision
@@ -460,8 +476,11 @@ func (e *Editor) restoreTransaction(state Editor) {
 // 入参: state 已准备的事务状态
 func (e *Editor) restoreTransactionState(state Editor) {
 	state.retainDocumentResources(e)
-	if !e.sameResourceView(&state) {
+	if !e.sameFontCacheView(&state) {
 		state.fontRenderer, state.fontMetrics = nil, make(map[string]FontMetrics)
+	}
+	if state.identityCounter == nil {
+		state.identityCounter = e.identityCounter
 	}
 	state.history, state.historyIndex, state.historyLimit = e.history, e.historyIndex, e.historyLimit
 	state.serial = max(e.serial, state.serial)
@@ -478,40 +497,516 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	e.syncLoadedSourcePages()
 }
 
-// sameResourceView 判断文档和资源来源是否一致，新建文档首次封装不改变已注册资源
+// sameResourceView 判断两个编辑状态是否属于同一逻辑文档与版本标识域
 // 入参: other 编辑快照
-// 返回: bool 是否可共享注册资源和字体缓存
+// 返回: bool 是否允许跨快照保留后续注册资源与最大标识
 func (e *Editor) sameResourceView(other *Editor) bool {
+	return e.sameDocument(other)
+}
+
+// sameFontCacheView 判断两个编辑状态是否共享同一底层包快照，决定字体缓存能否复用
+// 入参: other 编辑快照
+// 返回: bool 是否可共享字体渲染器与度量缓存
+func (e *Editor) sameFontCacheView(other *Editor) bool {
 	if !e.sameDocument(other) {
 		return false
 	}
-	if e.source == nil {
-		return other.source == nil || other.source.fromNew
-	}
-	if other.source == nil {
-		return e.source.fromNew
+	if e.source == nil || other.source == nil {
+		return e.source == nil && other.source == nil
 	}
 	return e.source.reader == other.source.reader
 }
 
-// retainDocumentResources 保留同一资源视图中后续注册的资源，不跨包快照混用编号和字体缓存
+// hasSourceResource 判断当前包快照中是否已存在指定标识的已落盘资源定义
+// 入参: id 资源标识
+// 返回: bool 是否已存在
+func (e *Editor) hasSourceResource(id string) bool {
+	if e.source == nil || id == "" {
+		return false
+	}
+	for _, parsed := range e.pageScope {
+		if parsedHasResource(parsed, id, "") {
+			return true
+		}
+	}
+	if reader := e.source.reader; reader != nil {
+		if _, ok := reader.resourceFileByKind("", id); ok {
+			return true
+		}
+		if font, ok := reader.resolveFontScoped(nil, id); ok && font != nil {
+			return true
+		}
+		if _, ok := reader.resolveMediaScoped(nil, id); ok {
+			return true
+		}
+		if space, ok := reader.resolveColorSpaceScoped(nil, id); ok && space != nil {
+			return true
+		}
+		if dp, ok := reader.docDrawParams.get(id); ok && dp != nil {
+			return true
+		}
+		if dp, ok := resourceValue(reader.drawParamCache, id); ok && dp != nil {
+			return true
+		}
+		if unit, ok := reader.resolveCompositeScoped(nil, id); ok && unit != nil {
+			return true
+		}
+	}
+	for _, parsed := range e.ensureSourcePageResources() {
+		if parsedHasResource(parsed, id, "") {
+			return true
+		}
+	}
+	return false
+}
+
+// editorResourceFilePath 将资源引用路径规范化为包内路径，与Reader.ResPath保持一致
+// 入参: loc 资源引用路径
+// 返回: string 规范化包内路径，无效时返回空字符串
+func (e *Editor) editorResourceFilePath(loc string) string {
+	loc = strings.TrimSpace(strings.ReplaceAll(loc, "\\", "/"))
+	if loc == "" {
+		return ""
+	}
+	if strings.HasPrefix(loc, "/") {
+		clean := cleanPackagePath(loc)
+		if clean == "." {
+			return ""
+		}
+		return clean
+	}
+	if e.source != nil && e.source.reader != nil {
+		clean := cleanPackagePath(e.source.reader.ResPath(loc))
+		if clean == "." {
+			return ""
+		}
+		return clean
+	}
+	dir := strings.TrimPrefix(strings.ReplaceAll(e.packageDirectory(), "\\", "/"), "/")
+	clean := cleanPackagePath(path.Join(dir, path.Clean(loc)))
+	if clean == "." {
+		return ""
+	}
+	return clean
+}
+
+// collectExistingResources 收集资源切片中已有的规范化标识及带数据资源的规范化包路径
+// 入参: resources 资源切片
+// 返回: map[string]bool 已有资源标识集合, map[string]bool 已有未落盘资源路径集合
+func collectExistingResources(resources []editorResource) (map[string]bool, map[string]bool) {
+	existing := make(map[string]bool, len(resources))
+	existingFiles := make(map[string]bool)
+	for _, resource := range resources {
+		if key := editorResourceID(resource.id()); key != "" {
+			existing[key] = true
+		}
+		recordExistingResourceFile(existingFiles, resource)
+	}
+	return existing, existingFiles
+}
+
+// recordExistingResourceFile 记录带实际数据的未落盘资源对应的规范化包内路径
+// 入参: existingFiles 已有文件路径集合, resource 会话资源
+func recordExistingResourceFile(existingFiles map[string]bool, resource editorResource) {
+	if len(resource.data) == 0 || resource.name == "" {
+		return
+	}
+	if name := cleanPackagePath(resource.name); name != "" && name != "." {
+		existingFiles[name] = true
+	}
+}
+
+// hasRetainedResourceFile 判断资源路径是否指向目标快照中已保留的未落盘文件或源包文件
+// 入参: loc 资源引用路径, existingFiles 已保留的未落盘资源规范化路径集合
+// 返回: bool 目标文件是否可达
+func (e *Editor) hasRetainedResourceFile(loc string, existingFiles map[string]bool) bool {
+	resolved := e.editorResourceFilePath(loc)
+	if resolved == "" {
+		return false
+	}
+	if existingFiles[resolved] {
+		return true
+	}
+	if clean := cleanPackagePath(loc); clean != "" && clean != "." && existingFiles[clean] {
+		return true
+	}
+	return e.source != nil && e.source.reader != nil && e.source.reader.hasPackageFile(resolved)
+}
+
+// canRetainResourceAcrossSnapshots 判断待注册会话资源能否脱离原包快照安全迁移到目标状态
+// 入参: resource 待迁移资源, existing 目标状态中已有的规范化资源标识集合, existingFiles 目标状态中已有的未落盘资源路径集合
+// 返回: bool 是否可安全保留
+func (e *Editor) canRetainResourceAcrossSnapshots(resource editorResource, existing, existingFiles map[string]bool) bool {
+	switch {
+	case resource.font != nil:
+		return resource.font.FontFile == "" || len(resource.data) != 0
+	case resource.image != nil:
+		if len(resource.data) != 0 {
+			return true
+		}
+		return e.hasRetainedResourceFile(resource.image.MediaFile, existingFiles)
+	case resource.space != nil:
+		if resource.space.Profile == "" || len(resource.data) != 0 {
+			return true
+		}
+		return e.hasRetainedResourceFile(resource.space.Profile, existingFiles)
+	case resource.draw != nil || resource.composite != "":
+		if len(resource.data) == 0 || resource.drawSource != "" {
+			return false
+		}
+		selfKey := editorResourceID(resource.id())
+		for _, ref := range resource.references {
+			refKey := editorResourceID(ref)
+			if refKey == "" || refKey == selfKey {
+				continue
+			}
+			if !existing[refKey] && !e.hasSourceResource(ref) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// editorTailResources 保存源快照切换期间尾部追加的会话资源及关联缓存
+type editorTailResources struct {
+	resources        []editorResource
+	fonts            map[string]*FontResource
+	images           map[string]image.Point
+	resourceID       map[editorResourceKey]string
+	promotedIDs      map[string]bool
+	fontRegistration editorFontRegistration
+	fontBackend      FontResourceBackend
+	maxID            uint64
+}
+
+// captureTailResources 捕获基础前缀之后的尾部会话资源及关联缓存，合并历史提升标识
+// 入参: baseLen 基础资源前缀长度, prev 既往捕获的尾部资源快照
+// 返回: editorTailResources 合并后的尾部资源快照
+func (e *Editor) captureTailResources(baseLen int, prev editorTailResources) editorTailResources {
+	if baseLen < 0 {
+		baseLen = 0
+	}
+	tail := editorTailResources{
+		promotedIDs: maps.Clone(prev.promotedIDs),
+		maxID:       max(prev.maxID, e.maxID),
+	}
+	if baseLen >= len(e.resources) {
+		return tail
+	}
+	tail.resources = slices.Clone(e.resources[baseLen:])
+	ids := make(map[string]bool, len(tail.resources))
+	for _, resource := range tail.resources {
+		if key := editorResourceID(resource.id()); key != "" {
+			ids[key] = true
+		}
+	}
+	for _, id := range e.promoted {
+		if key := editorResourceID(id); key != "" && ids[key] {
+			if tail.promotedIDs == nil {
+				tail.promotedIDs = make(map[string]bool)
+			}
+			tail.promotedIDs[key] = true
+		}
+	}
+	for id, font := range e.fonts {
+		if ids[editorResourceID(id)] {
+			if tail.fonts == nil {
+				tail.fonts = make(map[string]*FontResource)
+			}
+			tail.fonts[id] = font
+		}
+	}
+	for id, size := range e.images {
+		if ids[editorResourceID(id)] {
+			if tail.images == nil {
+				tail.images = make(map[string]image.Point)
+			}
+			tail.images[id] = size
+		}
+	}
+	for rk, id := range e.resourceID {
+		if ids[editorResourceID(id)] {
+			if tail.resourceID == nil {
+				tail.resourceID = make(map[editorResourceKey]string)
+			}
+			tail.resourceID[rk] = id
+		}
+	}
+	if key := editorResourceID(e.fontRegistration.id); key != "" && ids[key] {
+		tail.fontRegistration = e.fontRegistration
+		tail.fontBackend = e.backends.FontResources
+	}
+	return tail
+}
+
+// restoreTailResources 将目标快照先前捕获的尾部资源及关联缓存按标识合并回编辑器
+// 入参: tail 目标快照的尾部资源快照
+func (e *Editor) restoreTailResources(tail editorTailResources) {
+	if tail.maxID > e.maxID {
+		e.maxID = tail.maxID
+	}
+	if len(tail.resources) == 0 {
+		return
+	}
+	existing, _ := collectExistingResources(e.resources)
+	existingTemplates := make(map[string]bool)
+	for _, resource := range e.resources {
+		if tpl, ok := parseOwnedTemplateResource(resource); ok {
+			existingTemplates[editorResourceID(tpl.ID)] = true
+		}
+	}
+	restored := make(map[string]bool)
+	for _, resource := range tail.resources {
+		if id := resource.id(); id != "" {
+			key := editorResourceID(id)
+			if key == "" || existing[key] || e.hasSourceResource(id) {
+				continue
+			}
+			e.resources = append(e.resources, resource)
+			existing[key] = true
+			restored[key] = true
+			continue
+		}
+		if tpl, ok := parseOwnedTemplateResource(resource); ok {
+			key := editorResourceID(tpl.ID)
+			if key == "" || existingTemplates[key] {
+				continue
+			}
+			e.resources = append(e.resources, resource)
+			existingTemplates[key] = true
+		}
+	}
+	if len(restored) == 0 {
+		return
+	}
+	for id, font := range tail.fonts {
+		if restored[editorResourceID(id)] {
+			if e.fonts == nil {
+				e.fonts = make(map[string]*FontResource)
+			}
+			if _, exists := e.fonts[id]; !exists {
+				e.fonts[id] = font
+			}
+		}
+	}
+	for id, size := range tail.images {
+		if restored[editorResourceID(id)] {
+			if e.images == nil {
+				e.images = make(map[string]image.Point)
+			}
+			if _, exists := e.images[id]; !exists {
+				e.images[id] = size
+			}
+		}
+	}
+	for rk, id := range tail.resourceID {
+		if restored[editorResourceID(id)] {
+			if e.resourceID == nil {
+				e.resourceID = make(map[editorResourceKey]string)
+			}
+			if _, exists := e.resourceID[rk]; !exists {
+				e.resourceID[rk] = id
+			}
+		}
+	}
+	if key := editorResourceID(tail.fontRegistration.id); key != "" && restored[key] && e.fontRegistration.id == "" && sameBackend(e.backends.FontResources, tail.fontBackend) {
+		e.fontRegistration = tail.fontRegistration
+	}
+}
+
+// filterTailResourcesAcrossSnapshots 切换源快照后按目标快照可达性过滤尾部新增会话资源并清理失效缓存
+// 入参: baseLen 基础资源前缀长度, extraPromoted 可选的附加提升资源规范化标识集合
+func (e *Editor) filterTailResourcesAcrossSnapshots(baseLen int, extraPromoted ...map[string]bool) {
+	if baseLen < 0 {
+		baseLen = 0
+	}
+	prefixLen := min(baseLen, len(e.resources))
+	existing, existingFiles := collectExistingResources(e.resources[:prefixLen])
+	var promoted map[string]bool
+	if len(e.promoted) != 0 {
+		for cacheKey, id := range e.promoted {
+			key := editorResourceID(id)
+			if key != "" && existing[key] {
+				continue
+			}
+			if key != "" {
+				if promoted == nil {
+					promoted = make(map[string]bool, len(e.promoted))
+				}
+				promoted[key] = true
+			}
+			delete(e.promoted, cacheKey)
+		}
+	}
+	for _, extra := range extraPromoted {
+		for key, ok := range extra {
+			if ok && key != "" {
+				if promoted == nil {
+					promoted = make(map[string]bool, len(extra))
+				}
+				promoted[key] = true
+			}
+		}
+	}
+	if baseLen >= len(e.resources) {
+		return
+	}
+	var kept []editorResource
+	var dropped map[string]bool
+	for i := baseLen; i < len(e.resources); i++ {
+		resource := e.resources[i]
+		id := resource.id()
+		key := editorResourceID(id)
+		if key != "" && !existing[key] && !promoted[key] && !e.hasSourceResource(id) && e.canRetainResourceAcrossSnapshots(resource, existing, existingFiles) {
+			existing[key] = true
+			recordExistingResourceFile(existingFiles, resource)
+			if kept != nil {
+				kept = append(kept, resource)
+			}
+			continue
+		}
+		if kept == nil {
+			kept = make([]editorResource, 0, len(e.resources)-1)
+			kept = append(kept, e.resources[:i]...)
+		}
+		if key != "" {
+			if dropped == nil {
+				dropped = make(map[string]bool)
+			}
+			dropped[key] = true
+		}
+	}
+	if kept == nil {
+		return
+	}
+	e.resources = kept
+	for id := range e.fonts {
+		if key := editorResourceID(id); dropped[key] && !existing[key] {
+			delete(e.fonts, id)
+		}
+	}
+	for id := range e.images {
+		if key := editorResourceID(id); dropped[key] && !existing[key] {
+			delete(e.images, id)
+		}
+	}
+	for rk, id := range e.resourceID {
+		if key := editorResourceID(id); dropped[key] && !existing[key] {
+			delete(e.resourceID, rk)
+		}
+	}
+	if key := editorResourceID(e.fontRegistration.id); key != "" && dropped[key] && !existing[key] {
+		e.fontRegistration = editorFontRegistration{}
+	}
+}
+
+// rebindOrigins 将快照对象原文映射中指向原编辑器的引用重绑定到当前快照
+// 入参: from 原编辑器实例
+func (e *Editor) rebindOrigins(from *Editor) {
+	for id, origin := range e.origins {
+		if origin != nil && origin.editor == from {
+			copied := *origin
+			copied.editor = e
+			e.origins[id] = &copied
+		}
+	}
+	if e.source != nil {
+		for id, origin := range e.source.origins {
+			if origin != nil && origin.editor == from {
+				copied := *origin
+				copied.editor = e
+				e.source.origins[id] = &copied
+			}
+		}
+	}
+}
+
+// retainDocumentResources 保留同一资源视图中后续注册的资源，仅在同一字体缓存视图内沿用字体缓存
 // 入参: source 当前文档状态
 func (e *Editor) retainDocumentResources(source *Editor) {
 	if !e.sameResourceView(source) {
 		return
 	}
-	if len(source.resources) > len(e.resources) {
-		e.resources = append(e.resources, source.resources[len(e.resources):]...)
+	if e.sameFontCacheView(source) {
+		if len(source.resources) > len(e.resources) {
+			e.resources = append(e.resources, source.resources[len(e.resources):]...)
+		}
+		maps.Copy(e.fonts, source.fonts)
+		maps.Copy(e.images, source.images)
+		maps.Copy(e.resourceID, source.resourceID)
+		maps.Copy(e.promoted, source.promoted)
+		if sameBackend(e.backends.FontResources, source.backends.FontResources) {
+			e.fontRegistration = source.fontRegistration
+		}
+		e.maxID = max(e.maxID, source.maxID)
+		e.fontRenderer = source.fontRenderer
+		if source.fontMetrics == nil {
+			e.fontMetrics = make(map[string]FontMetrics)
+		} else {
+			e.fontMetrics = maps.Clone(source.fontMetrics)
+		}
+		return
 	}
-	maps.Copy(e.fonts, source.fonts)
-	maps.Copy(e.images, source.images)
-	maps.Copy(e.resourceID, source.resourceID)
-	maps.Copy(e.promoted, source.promoted)
-	if sameBackend(e.backends.FontResources, source.backends.FontResources) {
+	baseMaxID := e.maxID
+	existing, existingFiles := collectExistingResources(e.resources)
+	var promoted map[string]bool
+	if len(source.promoted) != 0 {
+		promoted = make(map[string]bool, len(source.promoted))
+		for _, id := range source.promoted {
+			if key := editorResourceID(id); key != "" {
+				promoted[key] = true
+			}
+		}
+	}
+	added := make(map[string]bool)
+	for _, resource := range source.resources {
+		id := resource.id()
+		key := editorResourceID(id)
+		if key == "" || existing[key] || promoted[key] || e.hasSourceResource(id) {
+			continue
+		}
+		num, err := strconv.ParseUint(key, 10, 64)
+		if err != nil || num <= baseMaxID || !e.canRetainResourceAcrossSnapshots(resource, existing, existingFiles) {
+			continue
+		}
+		e.resources = append(e.resources, resource)
+		existing[key] = true
+		recordExistingResourceFile(existingFiles, resource)
+		added[id] = true
+	}
+	for id, font := range source.fonts {
+		if added[id] {
+			if e.fonts == nil {
+				e.fonts = make(map[string]*FontResource)
+			}
+			e.fonts[id] = font
+		}
+	}
+	for id, size := range source.images {
+		if added[id] {
+			if e.images == nil {
+				e.images = make(map[string]image.Point)
+			}
+			e.images[id] = size
+		}
+	}
+	for key, id := range source.resourceID {
+		if added[id] {
+			if e.resourceID == nil {
+				e.resourceID = make(map[editorResourceKey]string)
+			}
+			if _, exists := e.resourceID[key]; !exists {
+				e.resourceID[key] = id
+			}
+		}
+	}
+	if added[source.fontRegistration.id] && sameBackend(e.backends.FontResources, source.backends.FontResources) {
 		e.fontRegistration = source.fontRegistration
 	}
 	e.maxID = max(e.maxID, source.maxID)
-	e.fontRenderer, e.fontMetrics = source.fontRenderer, source.fontMetrics
 }
 
 // recordTransaction 记录事务快照，单页对象事务仅存按页增量，结构级事务保留完整快照
@@ -557,6 +1052,7 @@ func (e *Editor) recordTransaction(before Editor, changes ...EditorChanges) {
 			}
 			after := e.transactionStateSharedSource()
 			before.pages, after.pages, before.history, after.history = nil, nil, nil, nil
+			before.encryption, before.encHold, after.encryption, after.encHold = nil, nil, nil, nil
 			change.undo = func(e *Editor) {
 				after.retainDocumentResources(e)
 				e.restorePageTransaction(before, indexes, beforePages)
@@ -569,6 +1065,7 @@ func (e *Editor) recordTransaction(before Editor, changes ...EditorChanges) {
 		}
 		after := e.transactionSnapshotSharedSource()
 		before.history, after.history = nil, nil
+		before.encryption, before.encHold, after.encryption, after.encHold = nil, nil, nil, nil
 		change.undo = func(e *Editor) {
 			after.retainDocumentResources(e)
 			e.restoreTransaction(before)
@@ -595,7 +1092,7 @@ func (e *Editor) restorePageTransaction(state Editor, indexes []int, pages []Pag
 // 入参: before 修改前的文档状态, scope 事务影响范围
 // 返回: bool 是否允许记录按页增量快照
 func (e *Editor) canRecordPageDelta(before *Editor, scope EditorChanges) bool {
-	if scope.All || len(scope.Pages) == 0 || len(before.pages) != len(e.pages) || !e.sameResourceView(before) {
+	if scope.All || len(scope.Pages) == 0 || len(before.pages) != len(e.pages) || !e.sameFontCacheView(before) {
 		return false
 	}
 	for _, index := range scope.Pages {
@@ -610,6 +1107,9 @@ func (e *Editor) canRecordPageDelta(before *Editor, scope EditorChanges) bool {
 		return false
 	}
 	if !bytes.Equal(before.outlines, e.outlines) || !samePDFDestinations(before.pdfDestinations, e.pdfDestinations) || len(before.optimizedImages) != len(e.optimizedImages) {
+		return false
+	}
+	if !maps.Equal(before.docTokens, e.docTokens) || !maps.Equal(before.verTokens, e.verTokens) {
 		return false
 	}
 	return len(before.resources) <= len(e.resources)

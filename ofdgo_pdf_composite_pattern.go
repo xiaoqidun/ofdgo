@@ -64,8 +64,11 @@ func pdfCompositeOverPixel(dst *pdfCompositePixel, src pdfCompositePixel, compon
 		}
 		dst.Alpha = alpha
 	}
-	dst.Effect += src.Effect * (1 - dst.Effect)
-	dst.Shape += src.Shape * (1 - dst.Shape)
+	dst.Effect = src.Effect + dst.Effect*(1-src.Effect)
+	dst.Shape = src.Shape + dst.Shape*(1-src.Shape)
+	if dst.Effect > dst.Shape {
+		dst.Effect = dst.Shape
+	}
 }
 
 // pdfShadingSourceKey 区分图案的使用几何及填充或描边
@@ -92,8 +95,11 @@ func pdfCompositePatternCell(target *pdfCompositePixel, initial, source pdfCompo
 		target.Shape = math.Min(1, target.Shape+source.Shape)
 	} else {
 		target.Values, target.Alpha = source.Values, source.Alpha
-		target.Effect += source.Effect * (1 - target.Effect)
-		target.Shape += source.Shape * (1 - target.Shape)
+		target.Effect = source.Effect + target.Effect*(1-source.Effect)
+		target.Shape = source.Shape + target.Shape*(1-source.Shape)
+		if target.Effect > target.Shape {
+			target.Effect = target.Shape
+		}
 	}
 }
 
@@ -130,6 +136,7 @@ func (c *pdfCompositor) tiling(paint pdfgo.Paint, backdrop []pdfCompositePixel, 
 	if err != nil {
 		return nil, err
 	}
+	defer c.importer.mergeReferences(&pattern.local)
 	xstep, ystep := math.Abs(source.XStep), math.Abs(source.YStep)
 	area := pdfBounds([]pdfgo.Point{
 		inverse.Apply(pdfgo.Point{X: c.box.X, Y: c.box.Y}), inverse.Apply(pdfgo.Point{X: c.box.X + c.box.W, Y: c.box.Y}),
@@ -327,6 +334,7 @@ func (c *pdfCompositor) tilingDense(source *pdfgo.TilingPattern, pattern *pdfCom
 		srcH := max(1, int(math.Ceil(spanH*sy)))
 		cellW, cellH := float64(srcW)*pixelStep, float64(srcH)*pixelStep
 		local := pattern.local
+		defer pattern.local.mergeReferences(&local)
 		local.matrix = pdfgo.Matrix{cellW / spanW, 0, 0, -cellH / spanH, -b.XMin * cellW / spanW, b.YMax * cellH / spanH}
 		local.pageWidth, local.pageHeight = cellW, cellH
 		local.compositeCache = nil
@@ -583,6 +591,9 @@ func (p *pdfImporter) compositePattern(paint pdfgo.Paint) (*pdfCompositePattern,
 		cache.patterns = make(map[pdfgo.Paint]*pdfCompositePattern)
 	}
 	if pattern := cache.patterns[paint]; pattern != nil {
+		if pattern.local.references == nil && p.references != nil {
+			pattern.local.references = p.references
+		}
 		return pattern, nil
 	}
 	source := paint.Tiling
@@ -712,7 +723,9 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 			return false, err
 		}
 		for _, child := range pattern.nodes {
-			if direct, err := pattern.local.directCompositeNode(child, space); err != nil || !direct {
+			direct, err := pattern.local.directCompositeNode(child, space)
+			p.mergeReferences(&pattern.local)
+			if err != nil || !direct {
 				return direct, err
 			}
 		}
@@ -780,7 +793,9 @@ func (p *pdfImporter) processOverprint(nodes []pdfCompositeNode) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if found, err := pattern.local.processOverprint(pattern.nodes); err != nil || found {
+			found, err := pattern.local.processOverprint(pattern.nodes)
+			p.mergeReferences(&pattern.local)
+			if err != nil || found {
 				return found, err
 			}
 		}
@@ -866,6 +881,7 @@ func (c *pdfCompositor) selectTransfer(node pdfCompositeNode, outline bool) (*pd
 			return nil, err
 		}
 		opaque, err := pattern.opaqueTransfer()
+		c.importer.mergeReferences(&pattern.local)
 		if err != nil || !opaque {
 			return nil, err
 		}
@@ -915,7 +931,9 @@ func (p *pdfImporter) transferOpaque(node pdfCompositeNode) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if opaque, err := pattern.opaqueTransfer(); err != nil || !opaque {
+		opaque, err := pattern.opaqueTransfer()
+		p.mergeReferences(&pattern.local)
+		if err != nil || !opaque {
 			return opaque, err
 		}
 	}

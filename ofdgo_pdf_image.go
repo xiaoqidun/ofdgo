@@ -419,7 +419,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 				if decoded != nil {
 					encodeErr = pdfgo.EncodePNG(p.ctx, &encoded, decoded)
 				} else {
-					encodeErr = source.EncodePNGContext(p.ctx, &encoded)
+					encodeErr = source.EncodePNG(p.ctx, &encoded)
 				}
 				if encodeErr == nil {
 					data = encoded.Bytes()
@@ -616,7 +616,11 @@ func (p *pdfImporter) imageProcessModel(source *pdfgo.Image) (pdfgo.Name, error)
 	if err != nil {
 		return "", err
 	}
-	process := colorants.PrepareProcess(&pdfgo.ColorantDevice{Space: space}, space, false)
+	device, err := pdfgo.NewColorantDevice(space, nil)
+	if err != nil {
+		return "", err
+	}
+	process := colorants.PrepareProcess(device, space, false)
 	if process == nil || process.Mask() == ([4]bool{}) || process.AlternateEquivalent() {
 		return "", nil
 	}
@@ -628,7 +632,10 @@ func (p *pdfImporter) imageProcessModel(source *pdfgo.Image) (pdfgo.Name, error)
 // 返回: image.Image 只读图像, error 解码或分量映射错误
 func (p *pdfImporter) imageProcess(source *pdfgo.Image, model pdfgo.Name) (image.Image, error) {
 	cache := p.compositingCache()
-	space := &pdfgo.ColorSpace{Model: model}
+	space, err := pdfgo.NewDeviceColorSpace(model)
+	if err != nil {
+		return nil, err
+	}
 	process, err := cache.imageProcess(p, source, space, false)
 	if err != nil {
 		return nil, err
@@ -647,7 +654,14 @@ func (c *pdfCompositeCache) imageProcess(importer *pdfImporter, source *pdfgo.Im
 	if process, found := c.imageProcesses[key]; found {
 		return process, nil
 	}
-	device := &pdfgo.ColorantDevice{Space: space}
+	var device *pdfgo.ColorantDevice
+	if space != nil && space.Device() {
+		var err error
+		device, err = pdfgo.NewColorantDevice(space, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var process *pdfgo.ImageProcess
 	var err error
 	if components := c.images[source]; components != nil {

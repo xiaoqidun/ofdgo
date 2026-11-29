@@ -35,7 +35,6 @@ import (
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
-	"golang.org/x/image/math/f64"
 	"golang.org/x/image/math/fixed"
 )
 
@@ -626,36 +625,68 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 	if err != nil {
 		return nil, err
 	}
+	if p.renderer.backends.Raster == nil {
+		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+	type compiledKey struct {
+		page int
+		dpi  float64
+	}
+	compiledCache := make(map[compiledKey]*RasterPage)
 	for _, placement := range side.Placements {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
-		if err != nil {
-			return nil, err
+		clip := placement.Clip
+		if clip.W <= 0 || clip.H <= 0 {
+			continue
+		}
+		x0, y0 := int(math.Ceil(clip.X*scale)), int(math.Ceil(clip.Y*scale))
+		x1, y1 := int(math.Floor((clip.X+clip.W)*scale)), int(math.Floor((clip.Y+clip.H)*scale))
+		if x0 >= x1 || y0 >= y1 {
+			continue
+		}
+		rect := image.Rectangle{Min: image.Pt(x0, y0), Max: image.Pt(x1, y1)}.Intersect(dst.Bounds())
+		if rect.Empty() {
+			continue
 		}
 		m := placement.Transform
-		prevDPI := p.renderer.dpi
-		p.renderer.dpi = dpi * math.Hypot(m[0], m[1])
-		img, err := p.renderer.RenderToImageContext(ctx, page)
-		p.renderer.dpi = prevDPI
+		factor := math.Hypot(m[0], m[1])
+		if !printPositive(factor) {
+			continue
+		}
+		compileDPI := printCompileDPI(placement.Width, placement.Height, dpi*factor)
+		key := compiledKey{page: placement.Page, dpi: compileDPI}
+		compiled, ok := compiledCache[key]
+		if !ok {
+			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+			if err != nil {
+				return nil, err
+			}
+			prevDPI := p.renderer.dpi
+			p.renderer.dpi = compileDPI
+			compiled, err = p.renderer.CompilePageContext(ctx, page)
+			p.renderer.dpi = prevDPI
+			if err != nil {
+				return nil, err
+			}
+			compiledCache[key] = compiled
+		}
+		tilePage, targetRect := transformRasterPageTile(compiled, rect, dpi, m, placement.Width, placement.Height)
+		if tilePage == nil || targetRect.Empty() {
+			continue
+		}
+		tileImg, err := p.renderer.backends.Raster.Render(ctx, tilePage)
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return nil, cancelErr
+		}
 		if err != nil {
 			return nil, err
 		}
-		px, py := placement.Width/float64(img.Bounds().Dx()), placement.Height/float64(img.Bounds().Dy())
-		matrix := f64.Aff3{m[0] * px * scale, m[2] * py * scale, m[4] * scale, m[1] * px * scale, m[3] * py * scale, m[5] * scale}
-		clip := placement.Clip
-		rect := image.Rect(int(math.Ceil(clip.X*scale)), int(math.Ceil(clip.Y*scale)), int(math.Floor((clip.X+clip.W)*scale)), int(math.Floor((clip.Y+clip.H)*scale))).Intersect(dst.Bounds())
-		if !rect.Empty() {
-			for top := rect.Min.Y; top < rect.Max.Y; top += 128 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				tile := image.Rect(rect.Min.X, top, rect.Max.X, min(top+128, rect.Max.Y))
-				xdraw.CatmullRom.Transform(dst.SubImage(tile).(*image.RGBA), matrix, img, img.Bounds(), draw.Over, nil)
-			}
+		if tileImg != nil {
+			draw.Draw(dst, targetRect, tileImg, tileImg.Bounds().Min, draw.Over)
 		}
 	}
 	for _, line := range p.printLines(side) {
@@ -695,7 +726,7 @@ func (p *PrintDocument) printLines(side PrintSide) [][4]float64 {
 	var result [][4]float64
 	for _, placement := range side.Placements {
 		b := placement.Clip
-		if p.options.Borders {
+		if p.options.Borders && b.W > 0 && b.H > 0 {
 			result = append(result, [4]float64{b.X, b.Y, b.X + b.W, b.Y}, [4]float64{b.X, b.Y, b.X, b.Y + b.H}, [4]float64{b.X + b.W, b.Y, b.X + b.W, b.Y + b.H}, [4]float64{b.X, b.Y + b.H, b.X + b.W, b.Y + b.H})
 		}
 		if p.options.CropMarks {

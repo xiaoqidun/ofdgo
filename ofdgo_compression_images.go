@@ -511,7 +511,7 @@ func (v *compressionImages) patternImages(color *FillColor, object Matrix) error
 				if err := v.ctx.Err(); err != nil {
 					return err
 				}
-				if err := v.renderer.WalkObject(&member, RenderState{Defaults: defaults, Parent: &cell, BoundaryInCTM: true}, v); err != nil {
+				if err := v.renderer.WalkObjectContext(v.ctx, &member, RenderState{Defaults: defaults, Parent: &cell, BoundaryInCTM: true}, v); err != nil {
 					return err
 				}
 			}
@@ -651,7 +651,7 @@ func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, 
 		}
 		content := *page
 		content.Template = nil
-		if err := renderer.WalkPage(&content, visitor); err != nil {
+		if err := renderer.WalkPageContext(ctx, &content, visitor); err != nil {
 			return nil, ctx.Err()
 		}
 	}

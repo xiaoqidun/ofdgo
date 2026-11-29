@@ -182,26 +182,33 @@ func NormalizePDFProgram(data []byte) ([]byte, bool, error) {
 	return program, true, err
 }
 
-// BuildOS2TableWithMetrics 构建OS/2表
+// BuildOS2TableWithMetrics 构建OS/2表并按垂直度量比例缩放字形辅助参数
 // 入参: ascender 上升部, descender 下降部
 // 返回: []byte OS/2表数据
 func BuildOS2TableWithMetrics(ascender, descender int16) []byte {
+	em := int(ascender) - int(descender)
+	if em <= 0 {
+		em = 1000
+	}
+	avgWidth := clampInt16(int(math.Round(0.5 * float64(em))))
+	scriptSize := clampInt16(int(math.Round(0.25 * float64(em))))
+	strikeSize := clampInt16(max(1, int(math.Round(0.05*float64(em)))))
 	os2 := new(bytes.Buffer)
 	binary.Write(os2, binary.BigEndian, uint16(3))
-	binary.Write(os2, binary.BigEndian, int16(500))
+	binary.Write(os2, binary.BigEndian, avgWidth)
 	binary.Write(os2, binary.BigEndian, uint16(400))
 	binary.Write(os2, binary.BigEndian, uint16(5))
 	binary.Write(os2, binary.BigEndian, uint16(0))
-	binary.Write(os2, binary.BigEndian, int16(250))
-	binary.Write(os2, binary.BigEndian, int16(250))
+	binary.Write(os2, binary.BigEndian, scriptSize)
+	binary.Write(os2, binary.BigEndian, scriptSize)
 	binary.Write(os2, binary.BigEndian, int16(0))
 	binary.Write(os2, binary.BigEndian, int16(0))
-	binary.Write(os2, binary.BigEndian, int16(250))
-	binary.Write(os2, binary.BigEndian, int16(250))
+	binary.Write(os2, binary.BigEndian, scriptSize)
+	binary.Write(os2, binary.BigEndian, scriptSize)
 	binary.Write(os2, binary.BigEndian, int16(0))
 	binary.Write(os2, binary.BigEndian, int16(0))
-	binary.Write(os2, binary.BigEndian, int16(50))
-	binary.Write(os2, binary.BigEndian, int16(250))
+	binary.Write(os2, binary.BigEndian, strikeSize)
+	binary.Write(os2, binary.BigEndian, scriptSize)
 	binary.Write(os2, binary.BigEndian, int16(0))
 	os2.Write(make([]byte, 10))
 	binary.Write(os2, binary.BigEndian, uint32(0))
@@ -215,9 +222,9 @@ func BuildOS2TableWithMetrics(ascender, descender int16) []byte {
 	binary.Write(os2, binary.BigEndian, ascender)
 	binary.Write(os2, binary.BigEndian, descender)
 	binary.Write(os2, binary.BigEndian, int16(0))
-	binary.Write(os2, binary.BigEndian, uint16(ascender))
+	binary.Write(os2, binary.BigEndian, uint16(max(0, int(ascender))))
 	if descender < 0 {
-		binary.Write(os2, binary.BigEndian, uint16(-descender))
+		binary.Write(os2, binary.BigEndian, uint16(-int(descender)))
 	} else {
 		binary.Write(os2, binary.BigEndian, uint16(descender))
 	}
@@ -358,10 +365,52 @@ func calcTableChecksum(data []byte) uint32 {
 	return sum
 }
 
-// buildHeadTable 构建head表
+// clampInt16 将整数限幅到int16有效范围
+// 入参: value 原始整数
+// 返回: int16 限幅后的值
+func clampInt16(value int) int16 {
+	if value < math.MinInt16 {
+		return math.MinInt16
+	}
+	if value > math.MaxInt16 {
+		return math.MaxInt16
+	}
+	return int16(value)
+}
+
+// defaultVerticalMetrics 按设计单位计算默认上升部与下降部
+// 入参: unitsPerEm 每em单位数
+// 返回: int16 上升部, int16 下降部
+func defaultVerticalMetrics(unitsPerEm uint16) (int16, int16) {
+	if unitsPerEm == 0 {
+		unitsPerEm = 1000
+	}
+	ascender := clampInt16(int(math.Round(0.8 * float64(unitsPerEm))))
+	descender := clampInt16(-int(math.Round(0.2 * float64(unitsPerEm))))
+	return ascender, descender
+}
+
+// maxHmtxAdvanceWidth 计算hmtx表前numMetrics项的最大前进宽度
+// 入参: hmtx hmtx表数据, numMetrics 水平度量记录数
+// 返回: uint16 最大前进宽度
+func maxHmtxAdvanceWidth(hmtx []byte, numMetrics uint16) uint16 {
+	var maxWidth uint16
+	limit := min(int(numMetrics), len(hmtx)/4)
+	for i := 0; i < limit; i++ {
+		if w := binary.BigEndian.Uint16(hmtx[i*4 : i*4+2]); w > maxWidth {
+			maxWidth = w
+		}
+	}
+	return maxWidth
+}
+
+// buildHeadTable 构建head表并按设计单位缩放边界框
 // 入参: unitsPerEm 每em单位数
 // 返回: []byte head表数据
 func buildHeadTable(unitsPerEm uint16) []byte {
+	yMin := clampInt16(-int(unitsPerEm) / 2)
+	xMax := clampInt16(int(unitsPerEm))
+	yMax := clampInt16(int(unitsPerEm))
 	buf := new(bytes.Buffer)
 	binary.Write(buf, binary.BigEndian, uint16(1))
 	binary.Write(buf, binary.BigEndian, uint16(0))
@@ -373,9 +422,9 @@ func buildHeadTable(unitsPerEm uint16) []byte {
 	binary.Write(buf, binary.BigEndian, int64(0))
 	binary.Write(buf, binary.BigEndian, int64(0))
 	binary.Write(buf, binary.BigEndian, int16(0))
-	binary.Write(buf, binary.BigEndian, int16(-500))
-	binary.Write(buf, binary.BigEndian, int16(1000))
-	binary.Write(buf, binary.BigEndian, int16(1000))
+	binary.Write(buf, binary.BigEndian, yMin)
+	binary.Write(buf, binary.BigEndian, xMax)
+	binary.Write(buf, binary.BigEndian, yMax)
 	binary.Write(buf, binary.BigEndian, uint16(0))
 	binary.Write(buf, binary.BigEndian, uint16(0))
 	binary.Write(buf, binary.BigEndian, int16(2))
@@ -384,20 +433,26 @@ func buildHeadTable(unitsPerEm uint16) []byte {
 	return buf.Bytes()
 }
 
-// buildHheaTable 构建hhea表
-// 入参: numGlyphs 字形数量
+// buildHheaTableForUnits 按设计单位和最大字宽构建hhea表
+// 入参: numGlyphs 字形数量, unitsPerEm 每em单位数, maxWidth 最大前进宽度
 // 返回: []byte hhea表数据
-func buildHheaTable(numGlyphs uint16) []byte {
+func buildHheaTableForUnits(numGlyphs, unitsPerEm, maxWidth uint16) []byte {
+	if unitsPerEm == 0 {
+		unitsPerEm = 1000
+	}
+	ascender, descender := defaultVerticalMetrics(unitsPerEm)
+	advanceWidthMax := max(maxWidth, unitsPerEm)
+	xMaxExtent := clampInt16(int(advanceWidthMax))
 	buf := new(bytes.Buffer)
 	binary.Write(buf, binary.BigEndian, uint16(1))
 	binary.Write(buf, binary.BigEndian, uint16(0))
-	binary.Write(buf, binary.BigEndian, int16(800))
-	binary.Write(buf, binary.BigEndian, int16(-200))
+	binary.Write(buf, binary.BigEndian, ascender)
+	binary.Write(buf, binary.BigEndian, descender)
 	binary.Write(buf, binary.BigEndian, int16(0))
-	binary.Write(buf, binary.BigEndian, uint16(1000))
+	binary.Write(buf, binary.BigEndian, advanceWidthMax)
 	binary.Write(buf, binary.BigEndian, int16(0))
 	binary.Write(buf, binary.BigEndian, int16(0))
-	binary.Write(buf, binary.BigEndian, int16(1000))
+	binary.Write(buf, binary.BigEndian, xMaxExtent)
 	binary.Write(buf, binary.BigEndian, int16(0))
 	binary.Write(buf, binary.BigEndian, int16(0))
 	binary.Write(buf, binary.BigEndian, int16(0))
@@ -424,19 +479,19 @@ func buildCFFMaxpTable(numGlyphs uint16) []byte {
 // 入参: numGlyphs 字形数量
 // 返回: []byte maxp表数据
 func buildTrueTypeMaxpTable(numGlyphs uint16) []byte {
-	buf := new(bytes.Buffer)
-	binary.Write(buf, binary.BigEndian, uint32(0x00010000))
-	binary.Write(buf, binary.BigEndian, uint16(numGlyphs))
-	for i := 0; i < 13; i++ {
-		binary.Write(buf, binary.BigEndian, uint16(0))
+	data := make([]byte, 32)
+	binary.BigEndian.PutUint32(data[0:4], 0x00010000)
+	binary.BigEndian.PutUint16(data[4:6], numGlyphs)
+	defaults := [13]uint16{
+		1024, 256, 2048, 512,
+		2, 256, 256,
+		256, 64, 1024, 4096,
+		64, 16,
 	}
-	return buf.Bytes()
-}
-
-// buildOS2Table 构建OS/2表 (使用默认Metrics)
-// 返回: []byte OS/2表数据
-func buildOS2Table() []byte {
-	return BuildOS2TableWithMetrics(800, -200)
+	for i, value := range defaults {
+		binary.BigEndian.PutUint16(data[6+i*2:8+i*2], value)
+	}
+	return data
 }
 
 // buildNameTable 构建name表 (最小化)

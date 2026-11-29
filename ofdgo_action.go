@@ -453,7 +453,7 @@ func (r *Renderer) appendLayerActionSources(sources []actionSource, layers []Lay
 		if layerOrder(layer.Type) != order {
 			continue
 		}
-		for object := range (PatternContent{Objects: layer.Objects, TextObject: layer.TextObject, PathObject: layer.PathObject, ImageObject: layer.ImageObject, CompositeObject: layer.CompositeObject}).objects() {
+		for object := range (PatternContent{Objects: layer.Objects, TextObject: layer.TextObject, PathObject: layer.PathObject, ImageObject: layer.ImageObject, CompositeObject: layer.CompositeObject, PageBlock: layer.PageBlock}).objects() {
 			sources = r.appendGraphicActionSources(sources, object, IdentityMatrix(), false, nil)
 		}
 	}

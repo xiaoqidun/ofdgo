@@ -111,13 +111,6 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 	return EncodedImageStream{Dict: dict, Data: data}, ctx.Err()
 }
 
-// EncodePDFImageStream 将通用内存或惰性图像编码为紧凑PDF图像流及可选软蒙版
-// 入参: ctx 取消上下文, src 源图像, compression 压缩配置, target 目标降采样尺寸, level zlib级别
-// 返回: EncodedImageStream 编码结果, error 解码、编码或取消错误
-func EncodePDFImageStream(ctx context.Context, src image.Image, compression pdfgo.CompressionOptions, target image.Point, level int) (EncodedImageStream, error) {
-	return EncodePDFImageStreamInterpolate(ctx, src, compression, target, level, nil)
-}
-
 // EncodePDFImageStreamInterpolate 按插值开关将图像编码为PDF图像流及可选软蒙版
 // 入参: ctx 取消上下文, src 源图像, compression 压缩配置, target 目标降采样尺寸, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 解码、编码或取消错误

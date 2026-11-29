@@ -21,7 +21,7 @@ import (
 	"slices"
 )
 
-// subsetCFFFont 裁剪CFF字体，保留组合组件和度量，按需重排字形并在保留编号时维护排版表
+// subsetCFFFont 裁剪CFF字体，保留组合组件、度量和原字形编号，并在需要时维护排版表
 // 入参: sfnt 已解析字体, glyphs 使用的字形, preserve 是否保留原字形编号
 // 返回: []byte 字体子集, error 裁剪错误
 func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
@@ -32,25 +32,13 @@ func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
 		}
 		keep[gid] = true
 	}
-	if !preserve {
-		if compact, ids, err := compactCFFDirect(sfnt.Tables["CFF "], int(sfnt.NumGlyphs()), keep); err == nil {
-			if result, err := compactCFFTables(sfnt, compact, ids, nil, nil); err == nil {
-				return result, nil
-			}
-		}
-	}
 	retainLayout := false
 	if preserve {
 		retainLayout = retainSFNTSubstitutions(sfnt.Tables["GSUB"], keep, sfnt.NumGlyphs())
 	}
 	data, err := subsetCFFCharstrings(sfnt.Tables["CFF "], keep)
 	if err != nil {
-		return bytes.Clone(sfnt.Write()), nil
-	}
-	if !preserve {
-		if compact, ids, err := compactCFFGlyphs(data, keep); err == nil {
-			return compactCFFTables(sfnt, compact, ids, nil, nil)
-		}
+		return sfnt.Write(), nil
 	}
 	tables := maps.Clone(sfnt.Tables)
 	tables["CFF "] = data
@@ -75,7 +63,7 @@ func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
 // 返回: []byte 重建的CFF数据, error 结构或依赖错误
 func subsetCFFCharstrings(data []byte, keep map[uint16]bool) ([]byte, error) {
 	font, err := readType2Font(data)
-	if err != nil {
+	if err != nil || font.cid {
 		cid, err := readCIDSubsetFont(data)
 		if err != nil {
 			return nil, err

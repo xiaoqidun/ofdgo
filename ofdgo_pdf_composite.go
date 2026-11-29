@@ -1445,7 +1445,7 @@ func (p *pdfImporter) compositeObjects(nodes []pdfCompositeNode) error {
 				continue
 			}
 		}
-		if node.group != nil && !node.group.Page && (node.group.Ref != (pdfgo.Reference{}) || node.group.Stream != nil) && !p.transferBackdrop && p.shouldReuseGroupForm(node.group, len(node.children)) {
+		if node.group != nil && !node.group.Page && (node.group.Reference != (pdfgo.Reference{}) || node.group.Stream != nil) && !p.transferBackdrop && p.shouldReuseGroupForm(node.group, len(node.children)) {
 			packed, err := p.compositeGroupForm(node)
 			if err != nil {
 				return fmt.Errorf("convert group form at graphic %d: %w", i+1, err)

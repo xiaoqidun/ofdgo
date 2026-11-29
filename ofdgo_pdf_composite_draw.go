@@ -431,7 +431,10 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 					if err := codecpdf.CompositeInterpolate(&pixels[index], pixel, shape); err != nil {
 						return err
 					}
-					pixels[index].Shape += shape * (1 - pixels[index].Shape)
+					pixels[index].Shape = pixels[index].Shape*(1-shape) + shape
+					if pixels[index].Effect > pixels[index].Shape {
+						pixels[index].Effect = pixels[index].Shape
+					}
 				}
 			} else {
 				alpha := shape * opacity
@@ -445,7 +448,10 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 					}
 					composed, composedReady = *tp, true
 				}
-				tp.Shape += shape * (1 - tp.Shape)
+				tp.Shape = shape + tp.Shape*(1-shape)
+				if tp.Effect > tp.Shape {
+					tp.Effect = tp.Shape
+				}
 			}
 			bits := pdfTransferChannels
 			if selectChannels {
@@ -600,7 +606,17 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 		if sharedInitial {
 			background = result
 		}
+		var converter pdfgo.ColorConverter
+		if !sameSpace {
+			var err error
+			converter, err = space.PrepareConversion(parent, g.RenderingIntent, g.ColorConversion)
+			if err != nil {
+				return err
+			}
+		}
 		components := parent.Components()
+		var prevIn, prevOut [4]float64
+		prevReady := false
 		for i := range pixels {
 			if i%pdfCompositeTileSize == 0 {
 				if err := c.importer.ctx.Err(); err != nil {
@@ -608,12 +624,21 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 				}
 			}
 			pixel := &pixels[i]
+			if pixel.Alpha == 0 {
+				background[i] = pdfCompositePixel{}
+				continue
+			}
 			values := pixel.Values
 			if !sameSpace {
-				var err error
-				values, err = space.Convert(values[:components], parent, "RelativeColorimetric")
-				if err != nil {
-					return err
+				if prevReady && values == prevIn {
+					values = prevOut
+				} else {
+					converted, err := converter.Convert(values[:components])
+					if err != nil {
+						return err
+					}
+					prevIn, prevOut, prevReady = values, converted, true
+					values = converted
 				}
 			}
 			background[i] = pdfCompositePixel{Values: values, Alpha: pixel.Alpha}
@@ -653,10 +678,11 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 					return err
 				}
 			}
-			result[i].Shape *= g.Alpha
+			scale := g.Alpha
 			if mask != nil {
-				result[i].Shape *= mask[i]
+				scale *= mask[i]
 			}
+			result[i].Shape *= scale
 		}
 	}
 	if err := codecpdf.CompositeGroupRegion(c.importer.ctx, pixels, initial, result, c.width, region, space, parent, g.Alpha, mask, g.BlendMode, g.RenderingIntent, g.ColorConversion); err != nil {
@@ -837,7 +863,7 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 	nodes, ok := c.cache.masks[mask]
 	var err error
 	if !ok {
-		nodes, err = c.importer.collectCompositeNodes(func(v pdfgo.Visitor) error { return mask.WalkContext(c.importer.ctx, v) }, false)
+		nodes, err = c.importer.collectCompositeNodes(func(v pdfgo.Visitor) error { return mask.Walk(c.importer.ctx, v) }, false)
 		if err != nil {
 			return nil, err
 		}
@@ -848,18 +874,15 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 		space = inherited
 	}
 	count := c.width * c.height
-	hasAlphaBBox, allInside, allOutside := false, false, false
-	var maskBounds pdfgo.Rectangle
-	var toForm pdfgo.Matrix
+	allOutside := false
 	if mask.Subtype == "Alpha" {
 		if len(nodes) == 0 {
 			allOutside = true
 		} else if len(nodes) == 1 && nodes[0].group != nil && nodes[0].group.Matrix != (pdfgo.Matrix{}) {
 			g := nodes[0].group
 			if gInv, ok := g.Matrix.Inverse(); ok {
-				hasAlphaBBox = true
-				maskBounds = g.Bounds
-				toForm = gInv.Mul(c.inverse)
+				maskBounds := g.Bounds
+				toForm := gInv.Mul(c.inverse)
 				corners := [4]pdfgo.Point{
 					toForm.Apply(pdfgo.Point{X: c.box.X, Y: c.box.Y}),
 					toForm.Apply(pdfgo.Point{X: c.box.X + c.box.W, Y: c.box.Y}),
@@ -874,15 +897,23 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 				}
 				if maxX < maskBounds.XMin || minX > maskBounds.XMax || maxY < maskBounds.YMin || minY > maskBounds.YMax {
 					allOutside = true
-				} else if minX >= maskBounds.XMin && maxX <= maskBounds.XMax && minY >= maskBounds.YMin && maxY <= maskBounds.YMax {
-					allInside = true
 				}
 			}
 		}
 	}
 	if allOutside {
+		oob, err := mask.Transfer(0)
+		if err != nil {
+			return nil, err
+		}
 		result := c.scratch.masks.Acquire(count)
-		clear(result)
+		if oob == 0 {
+			clear(result)
+		} else {
+			for i := range result {
+				result[i] = oob
+			}
+		}
 		c.masks[mask] = result
 		return result, nil
 	}
@@ -920,19 +951,10 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 	var previous [4]float64
 	var opacity float64
 	prevValid := false
-	step := 25.4 / c.importer.rasterDPI
-	checkOOB := hasAlphaBBox && !allInside
 	for i, pixel := range pixels {
 		if i%pdfCompositeTileSize == 0 {
 			if err := c.importer.ctx.Err(); err != nil {
 				return nil, err
-			}
-		}
-		if checkOOB && pixel.Alpha == 0 {
-			pt := toForm.Apply(pdfgo.Point{X: c.box.X + (float64(i%c.width)+.5)*step, Y: c.box.Y + (float64(i/c.width)+.5)*step})
-			if pt.X < maskBounds.XMin || pt.X > maskBounds.XMax || pt.Y < maskBounds.YMin || pt.Y > maskBounds.YMax {
-				result[i] = 0
-				continue
 			}
 		}
 		key := [4]float64{pixel.Alpha}

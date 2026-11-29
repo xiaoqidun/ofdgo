@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -70,14 +71,14 @@ func canCommitIncrementalParts(base *editorSource, parts map[string][]byte) bool
 // 入参: index 页面索引, annotation 注解内容，ID由编辑器生成，空LastModDate使用当前日期
 // 返回: string 注解标识, error 错误信息
 func (e *Editor) AddAnnotation(index int, annotation Annotation) (string, error) {
-	savedMaxID := e.maxID
+	rollback := e.snapshotResources()
 	id, data, err := e.prepareAnnotation(index, annotation)
 	if err != nil {
-		e.maxID = savedMaxID
+		e.restoreResources(rollback)
 		return "", err
 	}
 	if err := e.appendAnnotations(index, data, true); err != nil {
-		e.maxID = savedMaxID
+		e.restoreResources(rollback)
 		return "", err
 	}
 	return id, nil
@@ -641,6 +642,10 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 	if strings.TrimSpace(base.document.CustomTags.Path) != "" {
 		tagPath = cleanPackagePath(base.reader.ResPath(base.document.CustomTags.Path))
 	}
+	extPath := ""
+	if strings.TrimSpace(base.document.Extensions.Path) != "" {
+		extPath = cleanPackagePath(base.reader.ResPath(base.document.Extensions.Path))
+	}
 	docResSet := make(map[string]bool, len(base.document.CommonData.PublicRes)+len(base.document.CommonData.DocumentRes))
 	for _, res := range base.document.CommonData.PublicRes {
 		docResSet[cleanPackagePath(base.reader.ResPath(res))] = true
@@ -648,7 +653,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 	for _, res := range base.document.CommonData.DocumentRes {
 		docResSet[cleanPackagePath(base.reader.ResPath(res))] = true
 	}
-	docChanged, annChanged, attChanged, tagChanged := false, false, false, false
+	docChanged, annChanged, attChanged, tagChanged, extChanged := false, false, false, false, false
 	versionChanged, docResDirty := false, false
 	var dirtyResFiles []string
 	var dirtyPageHeaders []string
@@ -679,6 +684,9 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		}
 		if tagPath != "" && name == tagPath {
 			tagChanged = true
+		}
+		if extPath != "" && name == extPath {
+			extChanged = true
 		}
 		if base.reader.resFileCache[name] != nil || base.reader.resourcesRead[name] {
 			dirtyResFiles = append(dirtyResFiles, name)
@@ -809,6 +817,9 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		if doc.Annotations != base.document.Annotations {
 			annChanged = true
 		}
+		if doc.Extensions.Path != base.document.Extensions.Path {
+			extChanged = true
+		}
 		if !slices.Equal(doc.CommonData.PublicRes, base.document.CommonData.PublicRes) || !slices.Equal(doc.CommonData.DocumentRes, base.document.CommonData.DocumentRes) {
 			docResDirty = true
 			if inPlace {
@@ -820,6 +831,18 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				setupCopy()
 			}
 		}
+	} else if attChanged || tagChanged || extChanged {
+		copied := *doc
+		if attChanged {
+			copied.Attachments.Attachment = nil
+		}
+		if tagChanged {
+			copied.CustomTags.CustomTag = nil
+		}
+		if extChanged {
+			copied.Extensions.Extension = nil
+		}
+		doc = &copied
 	}
 	if docResDirty {
 		if err := reader.reloadDocumentResourcesContext(ctx, doc); err != nil {
@@ -852,7 +875,8 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 	beforeResources := e.resources
 	resources := beforeResources
 	if before == nil {
-		resources = slices.Clone(resources)
+		beforeResources = slices.Clone(beforeResources)
+		resources = slices.Clone(beforeResources)
 		for i := range resources {
 			if err := ctx.Err(); err != nil {
 				restoreInPlace()
@@ -867,7 +891,9 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 			}
 			if resource.image != nil {
 				resource.image = cloneEditorData(resource.image)
-				resource.image.MediaFile = "/" + resource.name
+				if resource.name != "" {
+					resource.image.MediaFile = "/" + resource.name
+				}
 			}
 		}
 	}
@@ -876,6 +902,10 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		return err
 	}
 	reader.doc = doc
+	reader.resourceInfoCache = nil
+	if docChanged || len(dirtyPageHeaders) != 0 || len(dirtyResFiles) != 0 {
+		reader.imageCatalog = nil
+	}
 	if docChanged {
 		reader.docPageIDs, reader.docPageIDsDoc, reader.docPageIDsLen = nil, nil, 0
 	}
@@ -911,14 +941,18 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		after.attachmentIDs = nil
 	}
 	if docChanged || tagChanged {
+		after.customTagCount = 0
 		after.customTagCountReady = false
 		after.richTextTagKnown = false
+		after.richTextTagPath = ""
+		after.richTextTagIndex = -1
 	}
 	if docResDirty || len(dirtyResFiles) != 0 {
 		after.pageResLoaded = false
 		after.pageResList = nil
-		e.fontRenderer = nil
-		e.fontMetrics = make(map[string]FontMetrics)
+		e.resetFontCache()
+	} else if !inPlace {
+		e.resetFontCache()
 	}
 	if appendOnly {
 		after.recordAppendOnlyFiles(updates)
@@ -956,6 +990,13 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					}
 				}
 				reader.doc = prevDoc
+				if extChanged && prevDoc != nil && strings.TrimSpace(prevDoc.Extensions.Path) != "" {
+					prevDoc.Extensions.Extension = nil
+				}
+				reader.resourceInfoCache = nil
+				if docChanged || len(pageHeaderBackups) != 0 || len(resFileBackups) != 0 {
+					reader.imageCatalog = nil
+				}
 				reader.docPageIDs, reader.docPageIDsDoc, reader.docPageIDsLen = nil, nil, 0
 				reader.annotationFiles = prevAnnFiles
 				reader.pageAnnotFiles = prevPageAnnFiles
@@ -965,11 +1006,10 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				reader.annotCanon = nil
 				reader.annotCanonLen = 0
 				if len(resFileBackups) != 0 {
-					e.fontRenderer = nil
-					e.fontMetrics = make(map[string]FontMetrics)
+					e.resetFontCache()
 				}
 				if before == nil {
-					e.resources = beforeResources
+					e.resources = restoreBaseResources(e.resources, beforeResources)
 				}
 				e.source = before
 				e.alignSourceResources()
@@ -986,6 +1026,13 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					delete(reader.resFileCache, name)
 				}
 				reader.doc = doc
+				if extChanged && doc != nil && strings.TrimSpace(doc.Extensions.Path) != "" {
+					doc.Extensions.Extension = nil
+				}
+				reader.resourceInfoCache = nil
+				if docChanged || len(pageHeaderBackups) != 0 || len(resFileBackups) != 0 {
+					reader.imageCatalog = nil
+				}
 				reader.docPageIDs, reader.docPageIDsDoc, reader.docPageIDsLen = nil, nil, 0
 				reader.annotationFiles = newAnnFiles
 				reader.pageAnnotFiles = newPageAnnFiles
@@ -995,11 +1042,10 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				reader.annotCanon = nil
 				reader.annotCanonLen = 0
 				if len(resFileBackups) != 0 {
-					e.fontRenderer = nil
-					e.fontMetrics = make(map[string]FontMetrics)
+					e.resetFontCache()
 				}
 				if before == nil {
-					e.resources = resources
+					e.resources = restoreBaseResources(e.resources, resources)
 				}
 				e.source = &after
 				e.alignSourceResources()
@@ -1007,21 +1053,36 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		} else {
 			change.undo = func(e *Editor) {
 				if before == nil {
-					e.resources = beforeResources
+					e.resources = restoreBaseResources(e.resources, beforeResources)
 				}
 				e.source = before
+				e.resetFontCache()
 				e.alignSourceResources()
 			}
 			change.redo = func(e *Editor) {
 				if before == nil {
-					e.resources = resources
+					e.resources = restoreBaseResources(e.resources, resources)
 				}
 				e.source = &after
+				e.resetFontCache()
 				e.alignSourceResources()
 			}
 		}
 	}
 	return nil
+}
+
+// restoreBaseResources 恢复前段资源状态并保留后续新注册的尾部资源
+// 入参: current 当前资源切片, target 目标基础资源快照
+// 返回: []editorResource 合并后的独立资源切片
+func restoreBaseResources(current, target []editorResource) []editorResource {
+	if len(current) <= len(target) {
+		return slices.Clone(target)
+	}
+	merged := make([]editorResource, len(current))
+	copy(merged, target)
+	copy(merged[len(target):], current[len(target):])
+	return merged
 }
 
 // alignSourceResources 在撤销或重做恢复源快照后对齐运行时共享资源策略
@@ -1075,13 +1136,19 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	before, after := e.source, *base
 	after.reader, after.document = reader, doc
 	after.attachmentIDs = nil
+	after.customTagCount = 0
 	after.customTagCountReady = false
+	after.pageResLoaded = false
+	after.pageResList = nil
 	after.richTextTagKnown = false
+	after.richTextTagPath = ""
+	after.richTextTagIndex = -1
 	after.mayShrinkResources = true
 	beforeResources := e.resources
 	resources := beforeResources
 	if before == nil {
-		resources = slices.Clone(resources)
+		beforeResources = slices.Clone(beforeResources)
+		resources = slices.Clone(beforeResources)
 		for i := range resources {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1095,7 +1162,9 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			}
 			if resource.image != nil {
 				resource.image = cloneEditorData(resource.image)
-				resource.image.MediaFile = "/" + resource.name
+				if resource.name != "" {
+					resource.image.MediaFile = "/" + resource.name
+				}
 			}
 		}
 	}
@@ -1104,6 +1173,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	}
 	e.resources = resources
 	e.source = &after
+	e.resetFontCache()
 	e.ownedReader = reader
 	e.ownedOwner = e
 	e.ownedTx = e.transactionChanges
@@ -1111,16 +1181,18 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	if change := e.recordChange(); change != nil {
 		change.undo = func(e *Editor) {
 			if before == nil {
-				e.resources = beforeResources
+				e.resources = restoreBaseResources(e.resources, beforeResources)
 			}
 			e.source = before
+			e.resetFontCache()
 			e.alignSourceResources()
 		}
 		change.redo = func(e *Editor) {
 			if before == nil {
-				e.resources = resources
+				e.resources = restoreBaseResources(e.resources, resources)
 			}
 			e.source = &after
+			e.resetFontCache()
 			e.alignSourceResources()
 		}
 	}
@@ -1194,28 +1266,158 @@ func (e *Editor) annotationScope(page int, path ObjectPath) (*Reader, *Renderer,
 // 入参: page 页面索引, id 注解标识, data 外观XML, states 内部编辑状态
 // 返回: error 错误信息
 func (e *Editor) writeAnnotationScope(page int, id string, data []byte, states map[string]editorCompositeState) error {
-	revision := e.Revision()
-	err := e.editAnnotations(page, []string{id}, func(original []byte, node *editorXML) ([]byte, error) {
-		fragment, err := editorXMLStandalone(original[node.start:node.end], node)
-		if err != nil {
-			return nil, err
+	if page < 0 || page >= len(e.pages) {
+		return fmt.Errorf("page index %d out of range", page)
+	}
+	key := editorResourceID(id)
+	if key == "" {
+		return fmt.Errorf("missing or duplicate annotation ID %q", id)
+	}
+	if e.source == nil || e.source.document.Annotations == "" {
+		return fmt.Errorf("page has no annotations")
+	}
+	reader := e.source.reader
+	name, err := editorPageLocation(reader, nil, "", "/"+reader.ResPath(e.source.document.Annotations))
+	if err != nil {
+		return err
+	}
+	indexData, err := reader.readFile(name)
+	if err != nil {
+		return err
+	}
+	root, err := parseEditorXML(indexData)
+	if err != nil {
+		return err
+	}
+	parts := make(map[string][]byte)
+	var patches []editorXMLPatch
+	found := false
+	pageID := editorResourceID(e.pages[page].ID)
+	for _, ref := range root.children {
+		if !ref.matchesOFD("Page") || pageID == "" || editorResourceID(ref.attr("PageID")) != pageID {
+			continue
 		}
-		root, err := parseEditorXML(fragment)
-		if err != nil {
-			return nil, err
+		loc := ref.child("FileLoc")
+		if loc == nil {
+			return fmt.Errorf("annotation page has no FileLoc")
 		}
-		appearance := root.child("Appearance")
-		return editorAnnotationDate(editorPatchXML(fragment, []editorXMLPatch{{appearance.start, appearance.end, bytes.TrimPrefix(data, []byte(xml.Header))}}))
-	})
-	if err == nil && revision != e.Revision() && e.source != nil {
-		next := *e.source
-		statesByID := maps.Clone(next.annotationStates)
+		file, err := editorPageLocation(reader, nil, name, strings.TrimSpace(editorImportText(indexData, loc)))
+		if err != nil {
+			return err
+		}
+		content, err := reader.readFile(file)
+		if err != nil {
+			return err
+		}
+		pageNode, err := parseEditorXML(content)
+		if err != nil {
+			return err
+		}
+		var changes []editorXMLPatch
+		for _, node := range pageNode.children {
+			if !node.matchesOFD("Annot") || editorResourceID(node.attr("ID")) != key {
+				continue
+			}
+			if found {
+				return fmt.Errorf("ambiguous annotation ID %q", key)
+			}
+			found = true
+			fragment, err := editorXMLStandalone(content[node.start:node.end], node)
+			if err != nil {
+				return err
+			}
+			annotRoot, err := parseEditorXML(fragment)
+			if err != nil {
+				return err
+			}
+			appearance := annotRoot.child("Appearance")
+			if appearance == nil {
+				return fmt.Errorf("annotation %q has no appearance", id)
+			}
+			value, err := editorAnnotationDate(editorPatchXML(fragment, []editorXMLPatch{{appearance.start, appearance.end, bytes.TrimPrefix(data, []byte(xml.Header))}}))
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(value, content[node.start:node.end]) {
+				changes = append(changes, editorXMLPatch{node.start, node.end, value})
+			}
+		}
+		if len(changes) == 0 {
+			continue
+		}
+		sharedFile := false
+		for _, other := range root.children {
+			if other == ref || !other.matchesOFD("Page") || other.child("FileLoc") == nil {
+				continue
+			}
+			shared, err := editorPageLocation(reader, nil, name, strings.TrimSpace(editorImportText(indexData, other.child("FileLoc"))))
+			if err == nil && shared == file {
+				sharedFile = true
+				break
+			}
+		}
+		if sharedFile {
+			file = packageAvailableName(reader, parts, e.packageName(path.Join("Annotations", "Page_"+e.pages[page].ID+".xml")))
+			var escaped bytes.Buffer
+			_ = xml.EscapeText(&escaped, []byte("/"+file))
+			patches = append(patches, editorXMLContent(indexData, loc, escaped.Bytes()))
+		}
+		parts[file] = editorPatchXML(content, changes)
+	}
+	if !found {
+		return fmt.Errorf("annotation %q not found", id)
+	}
+	if len(patches) != 0 {
+		parts[name] = editorPatchXML(indexData, patches)
+	}
+	stateKey := e.pages[page].ID + "/" + key
+	var existing map[string]editorCompositeState
+	if e.source != nil {
+		existing = e.source.annotationStates[stateKey]
+	}
+	if len(parts) == 0 {
+		if len(existing) == 0 && len(states) == 0 || reflect.DeepEqual(existing, states) {
+			return nil
+		}
+		before := e.source
+		after := *before
+		statesByID := maps.Clone(after.annotationStates)
 		if statesByID == nil {
 			statesByID = make(map[string]map[string]editorCompositeState)
 		}
-		statesByID[e.pages[page].ID+"/"+editorResourceID(id)] = maps.Clone(states)
-		next.annotationStates = statesByID
-		e.source = &next
+		if len(states) == 0 {
+			delete(statesByID, stateKey)
+		} else {
+			statesByID[stateKey] = maps.Clone(states)
+		}
+		after.annotationStates = statesByID
+		e.source = &after
+		if change := e.recordChange(page); change != nil {
+			change.undo = func(e *Editor) {
+				e.source = before
+				e.alignSourceResources()
+			}
+			change.redo = func(e *Editor) {
+				e.source = &after
+				e.alignSourceResources()
+			}
+		}
+		return nil
 	}
-	return err
+	base, err := e.annotationStructureSource(page, map[string]bool{key: true})
+	if err != nil {
+		return err
+	}
+	next := *base
+	statesByID := maps.Clone(next.annotationStates)
+	if statesByID == nil {
+		statesByID = make(map[string]map[string]editorCompositeState)
+	}
+	if len(states) == 0 {
+		delete(statesByID, stateKey)
+	} else {
+		statesByID[stateKey] = maps.Clone(states)
+	}
+	next.annotationStates = statesByID
+	return e.commitAnnotationParts(&next, parts)
 }

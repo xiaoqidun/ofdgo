@@ -154,15 +154,15 @@ func (e *Editor) GroupObjects(page int, ids []string) (id string, err error) {
 		}
 		states[editorObjectID(object)] = state
 	}
+	rollback := e.snapshotResources()
+	defer func() {
+		if err != nil {
+			e.restoreResources(rollback)
+		}
+	}()
 	if err := e.prepareSourceIDs(); err != nil {
 		return "", err
 	}
-	maxID, resourceCount := e.maxID, len(e.resources)
-	defer func() {
-		if err != nil {
-			e.maxID, e.resources = maxID, e.resources[:resourceCount]
-		}
-	}()
 	id, err = e.nextID()
 	if err != nil {
 		return "", err

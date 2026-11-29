@@ -357,8 +357,9 @@ func (d *fontDir) Stat() (fs.FileInfo, error) {
 }
 
 // Read 字体目录不提供字节内容，始终返回EOF
+// 入参: p 读取缓冲
 // 返回: int 恒为0, error 目录不可按文件读取错误
-func (d *fontDir) Read([]byte) (int, error) {
+func (d *fontDir) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 

@@ -100,6 +100,11 @@ func resetCompositeImageCrop(node *editorCompositeNode) error {
 		return nil
 	}
 	clips := node.node.child("Clips")
+	if clips == nil || node.object.ImageObject.Clips == nil {
+		state.crop = nil
+		node.setState(state)
+		return nil
+	}
 	var patches []editorXMLPatch
 	if !state.crop.exists && len(node.object.ImageObject.Clips.Clip) == len(state.crop.indexes) {
 		patches = append(patches, editorXMLPatch{clips.start, clips.end, nil})

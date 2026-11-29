@@ -1212,7 +1212,7 @@ func (r *Renderer) extractFastPlainPageText(ctx context.Context, page *PageConte
 			if layerOrder(layer.Type) != order {
 				continue
 			}
-			for obj := range (PatternContent{Objects: layer.Objects, TextObject: layer.TextObject, PathObject: layer.PathObject, ImageObject: layer.ImageObject, CompositeObject: layer.CompositeObject}).objects() {
+			for obj := range (PatternContent{Objects: layer.Objects, TextObject: layer.TextObject, PathObject: layer.PathObject, ImageObject: layer.ImageObject, CompositeObject: layer.CompositeObject, PageBlock: layer.PageBlock}).objects() {
 				if !collectObj(obj) {
 					return false
 				}

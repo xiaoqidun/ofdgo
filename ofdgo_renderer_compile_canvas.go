@@ -129,12 +129,9 @@ func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageCo
 // pageImagePrefetchKey 标识页面编译期间并发预解码图像的上下文键
 type pageImagePrefetchKey struct{}
 
-// pagePrefetchedImage 保存单张并发预解码完成的原始像素与透明补边结果
+// pagePrefetchedImage 保存单张并发预解码完成的原始像素
 type pagePrefetchedImage struct {
-	raw     image.Image
-	edge    image.Image
-	pad     int
-	hasEdge bool
+	raw image.Image
 }
 
 // pagePrefetchedAlphaKey 标识单页内复用的预解码图像透明变体键
@@ -299,7 +296,7 @@ func prefetchPageEncodedImages(ctx context.Context, r *Renderer, page *PageConte
 	for i := range pending {
 		item := pending[i]
 		if item.source != nil {
-			pf.byPath[item.path] = pagePrefetchedImage{raw: item.source, edge: item.padded, pad: item.pad, hasEdge: item.hasEdg}
+			pf.byPath[item.path] = pagePrefetchedImage{raw: item.source}
 			if r.transparentEdges != nil && item.hasEdg && isPointerImage(item.source) {
 				r.transparentEdges[item.source] = transparentEdgeResult{img: item.padded, pad: item.pad}
 			}
@@ -324,7 +321,10 @@ func (c *canvasPageCompiler) RenderPath(path *canvas.Path, style canvas.Style, m
 		stroke := path
 		options := canvasStrokeOptions(style.StrokeWidth, style.StrokeCapper, style.StrokeJoiner, canvas.PixelTolerance/(c.page.DPI/25.4))
 		if len(style.Dashes) > 0 {
-			options.DashOffset, options.Dashes = canvas.ScaleDash(style.StrokeWidth, style.DashOffset, style.Dashes)
+			if offset, dashes := normalizeCanvasDash(style.DashOffset, style.Dashes); len(dashes) > 0 {
+				options.DashOffset, options.Dashes = canvas.ScaleDash(style.StrokeWidth, offset, dashes)
+				options.DashOffset, options.Dashes = normalizeCanvasDash(options.DashOffset, options.Dashes)
+			}
 		}
 		var err error
 		stroke, err = canvasStrokeFillPath(c.geometry, stroke, options)

@@ -75,6 +75,11 @@ type NativeOutputTarget struct {
 	Base, Name  string
 }
 
+// NativeCommittedOutput 表示提交完成后可导出只读文件描述的原生输出写入器
+type NativeCommittedOutput interface {
+	CommittedFile() (map[string]any, error)
+}
+
 // NativeEngine 保存独立会话，页面渲染可并行，修改等待已开始的只读任务完成
 // Resources、RenderParallelism及各回调应在首次Call前配置，回调不可重入Call或Close
 // Resolve返回的资源需保持有效直到相应会话关闭，RenderParallelism为零时使用可用处理器数
@@ -146,6 +151,7 @@ type nativeCall struct {
 	size        int64
 	exporting   bool
 	batch       bool
+	archive     bool
 	base        string
 	extension   string
 	paged       bool
@@ -217,7 +223,7 @@ func nativeReadOnly(name string) bool {
 		"ofdgoPrintSide", "ofdgoReadAnnotation", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 		"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
 		"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
-		"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoStyleTextFonts", "ofdgoTextSelection", "ofdgoValidateInvoice":
+		"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateInvoice":
 		return true
 	}
 	return false
@@ -543,7 +549,7 @@ func successResult(data any) platformValue {
 // 入参: fn 宿主回调函数, args 回调参数
 // 返回: error 回调执行错误
 func awaitExport(fn platformValue, args ...any) error {
-	_, err := fn.value.(nativeCallback)(args...)
+	_, err := invokePlatform(fn, args...)
 	return err
 }
 
@@ -1067,11 +1073,11 @@ func (c *nativeCall) readCallback(value any) (nativeCallback, int64, error) {
 		}
 		data := make([]byte, n)
 		got, err := input.ReadAt(data, offset)
-		if got != n {
-			return nil, io.ErrUnexpectedEOF
-		}
 		if err != nil && err != io.EOF {
 			return nil, err
+		}
+		if got != n {
+			return nil, io.ErrUnexpectedEOF
 		}
 		return data, nil
 	}, size, nil
@@ -1139,10 +1145,22 @@ func (c *nativeCall) boundary(args ...any) (any, error) {
 	}
 	file := map[string]any{"name": c.currentName, "mime": c.mime}
 	if c.output != nil {
-		if err := c.output.Close(); err != nil {
+		output := c.output
+		c.output = nil
+		if err := output.Close(); err != nil {
 			return nil, err
 		}
-		c.output = nil
+		if c.archive {
+			committed, ok := output.(NativeCommittedOutput)
+			if !ok {
+				return nil, fmt.Errorf("native output does not support archive reading")
+			}
+			descriptor, err := committed.CommittedFile()
+			if err != nil {
+				return nil, err
+			}
+			file["file"] = descriptor
+		}
 	} else {
 		file["file"] = append([]byte(nil), c.buffer.Bytes()...)
 	}
@@ -1200,6 +1218,8 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 		}
 		c.destination, c.batch = args[3], true
 		options := platformValueOf(args[1])
+		archive := options.Get("archive")
+		c.archive = archive.Type() == platformTypeBoolean && archive.Bool()
 		c.base = nativeOutputBase(options.Get("base"))
 		for _, f := range ofdgo.OutputFormats() {
 			if f.Value == options.Get("format").String() {
@@ -1497,15 +1517,30 @@ func (v platformValue) Index(i int) platformValue {
 	return platformValueOf(reflect.ValueOf(v.value).Index(i).Interface())
 }
 
+// invokePlatform 调用宿主函数并返回错误
+// 入参: fn 宿主函数值, args 调用参数
+// 返回: platformValue 回调返回值, error 调用错误
+func invokePlatform(fn platformValue, args ...any) (platformValue, error) {
+	callback, ok := fn.value.(nativeCallback)
+	if !ok || callback == nil {
+		return platformNull(), fmt.Errorf("expected native callback")
+	}
+	result, err := callback(args...)
+	if err != nil {
+		return platformNull(), err
+	}
+	return platformValueOf(result), nil
+}
+
 // Invoke 调用宿主函数
 // 入参: args 调用参数
 // 返回: platformValue 回调返回值
 func (v platformValue) Invoke(args ...any) platformValue {
-	result, err := v.value.(nativeCallback)(args...)
+	result, err := invokePlatform(v, args...)
 	if err != nil {
 		panic(err)
 	}
-	return platformValueOf(result)
+	return result
 }
 
 // canConcurrentRead 判断当前请求能否在不排空并行渲染池的情况下并发执行
@@ -2567,11 +2602,11 @@ func (e *NativeEngine) readBytes(ctx context.Context, value any) ([]byte, error)
 		}
 		n := int(min(int64(256<<10), size-offset))
 		got, err := input.ReadAt(output[int(offset):int(offset)+n], offset)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
 		if got != n {
 			return nil, io.ErrUnexpectedEOF
-		}
-		if err != nil && err != io.EOF {
-			return nil, err
 		}
 		offset += int64(got)
 	}

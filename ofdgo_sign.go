@@ -777,9 +777,13 @@ func (r *Reader) parseSignatures(ctx context.Context, doc *Document) error {
 	if err := xml.NewDecoder(imageInput{ReadCloser: f, ctx: ctx}).Decode(&signatures); err != nil {
 		return fmt.Errorf("parse signatures %s: %w", sigListPath, err)
 	}
+	entries, err := r.viewSignatureEntries(ctx, sigListPath, signatures)
+	if err != nil {
+		return err
+	}
 	pages := signaturePageNumbers(doc)
 	var pending map[string][]Stamp
-	for _, sigRef := range signatures.List {
+	for _, sigRef := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

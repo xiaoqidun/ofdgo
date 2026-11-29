@@ -171,10 +171,6 @@ type pdfStreamSession struct {
 	pageScopes    map[pdfPageScopeNode]*pdfPageScopeNode
 	pendingForms  []*pdfFormEntry
 	contentRefs   map[[32]byte]pdfgo.Reference
-	templateHits  atomic.Int64
-	stampHits     atomic.Int64
-	compHits      atomic.Int64
-	contentHits   atomic.Int64
 }
 
 // pdfRenderer PDF单遍流式渲染器，实现canvas.Renderer并支持原生Form复用与文字裁剪
@@ -195,8 +191,9 @@ type pdfRenderer struct {
 	imageInterpolate *bool
 	imageScale       float64
 	imageError       error
-	text             []codecpdf.TextPage
 	textClip         *canvas.Path
+	textClipView     canvas.Matrix
+	hasTextClipView  bool
 	textClipFirst    int
 	textClipEmpty    bool
 }
@@ -220,7 +217,6 @@ type pdfNavigation struct {
 	mediaFiles    map[string]*pdfgo.FileSpecification
 	pageResources []*parsedRes
 	source        *Reader
-	nativeWrite   bool
 }
 
 // pdfLink PDF链接
@@ -238,9 +234,10 @@ type pdfTarget struct {
 
 // pdfOutline PDF大纲
 type pdfOutline struct {
-	Name    string
-	Level   int
-	Actions []pdfNavigationAction
+	Name     string
+	Level    int
+	Expanded bool
+	Actions  []pdfNavigationAction
 }
 
 // pdfNavigationAction 保存待写出的导航动作，输出时关联实际页面引用
@@ -292,7 +289,6 @@ func newPDFPageRenderer(session *pdfStreamSession, ctx context.Context, width, h
 		height:     height,
 		content:    codecpdf.NewContentBuilder(session),
 		glyphPaths: *resourceCache[*canvas.Path, *canvas.Path](resources, 16<<20),
-		text:       make([]codecpdf.TextPage, 1),
 	}
 }
 
@@ -307,7 +303,6 @@ func newPDFFormRenderer(session *pdfStreamSession, ctx context.Context, width, h
 		height:     height,
 		content:    codecpdf.NewFormContentBuilder(session),
 		glyphPaths: *resourceCache[*canvas.Path, *canvas.Path](resources, 16<<20),
-		text:       make([]codecpdf.TextPage, 1),
 	}
 }
 
@@ -354,7 +349,6 @@ func newPDFNavigation(renderer *Renderer, doc *Document, pages []RenderDocumentP
 			}
 			navigation.attachments[key] = attachment
 		}
-		navigation.nativeWrite = len(attachments) != 0
 	}
 	pageIndex := navigation.pageIndex
 	for i, page := range pages {
@@ -1070,7 +1064,6 @@ func (r *pdfRenderer) glyphPath(path *canvas.Path, matrix canvas.Matrix) *canvas
 func (r *pdfRenderer) pushForm(width, height float64) {
 	r.contentStack = append(r.contentStack, r.content)
 	r.sizeStack = append(r.sizeStack, [2]float64{r.width, r.height})
-	r.text = append(r.text, codecpdf.TextPage{})
 	r.content = codecpdf.NewFormContentBuilder(r.session)
 	r.width, r.height = width, height
 }
@@ -1086,7 +1079,6 @@ func (r *pdfRenderer) popForm(transparencyGroup bool) (*pdfFormEntry, error) {
 	r.contentStack = r.contentStack[:top]
 	r.width, r.height = r.sizeStack[top][0], r.sizeStack[top][1]
 	r.sizeStack = r.sizeStack[:top]
-	r.text = r.text[:len(r.text)-1]
 	raw := builder.Bytes()
 	data := raw
 	compressed := false
@@ -1396,7 +1388,7 @@ func (n *pdfNavigation) actionTarget(action Action, page int, source actionSourc
 // 返回: error 目标参数错误
 func (n *pdfNavigation) addOutlines(outlines []OutlineElem, level int, bookmarks map[string]Dest, pageIndex map[string]int, pages []RenderDocumentPage) error {
 	for _, outline := range outlines {
-		entry := pdfOutline{Name: outline.Title, Level: level}
+		entry := pdfOutline{Name: outline.Title, Level: level, Expanded: outline.Expanded}
 		onlyMissingTargets := len(outline.Actions) != 0
 		for _, action := range outline.Actions {
 			if action.Goto == nil {
@@ -1419,7 +1411,6 @@ func (n *pdfNavigation) addOutlines(outlines []OutlineElem, level int, bookmarks
 			n.Outline = n.Outline[:index]
 		}
 	}
-	n.nativeWrite = n.nativeWrite || len(n.Outline) != 0
 	return nil
 }
 
@@ -1478,7 +1469,6 @@ func (r *Renderer) drawPDFTemplatePage(pdfOut *pdfRenderer, template *PageConten
 		if existing.err != nil {
 			return existing.err
 		}
-		pdfOut.session.templateHits.Add(1)
 		inv := 1.0 / codecpdf.PtPerMM
 		pdfOut.content.DrawForm(existing.name, existing.ref, canvas.Identity.Scale(inv, inv), nil, 255)
 		return nil
@@ -1693,9 +1683,6 @@ func (r *Renderer) drawPDFOFDStamp(pdfOut *pdfRenderer, s Stamp, pageH float64, 
 			return pdfContextErr(ctx)
 		case <-group.done:
 		}
-		if group.err == nil {
-			pdfOut.session.stampHits.Add(1)
-		}
 	}
 	if group.err != nil {
 		return group.err
@@ -1749,72 +1736,7 @@ func (r *Renderer) compositeUsesPagePattern(unit *CompositeGraphicUnit, outer ma
 	if unit == nil {
 		return false
 	}
-	var seen map[*CompositeGraphicUnit]bool
-	var seenPatterns map[*Pattern]bool
-	var hasPagePatternColor func(*FillColor) bool
-	var checkObjects func(func(func(GraphicObject) bool)) bool
-	hasPagePatternColor = func(fc *FillColor) bool {
-		if fc == nil || fc.Pattern == nil {
-			return false
-		}
-		if fc.Pattern.RelativeTo == "Page" {
-			return true
-		}
-		if seenPatterns[fc.Pattern] {
-			return false
-		}
-		if seenPatterns == nil {
-			seenPatterns = make(map[*Pattern]bool)
-		}
-		seenPatterns[fc.Pattern] = true
-		defer delete(seenPatterns, fc.Pattern)
-		return checkObjects(fc.Pattern.CellContent.objects())
-	}
-	checkDrawParam := func(id string) bool {
-		if id == "" {
-			return false
-		}
-		dp := r.drawParamDefaults(id, nil)
-		if dp == nil {
-			return false
-		}
-		return hasPagePatternColor(dp.FillColor) || hasPagePatternColor((*FillColor)(dp.StrokeColor))
-	}
-	checkObjects = func(seq func(func(GraphicObject) bool)) bool {
-		for member := range seq {
-			switch member.Type {
-			case "PathObject":
-				if hasPagePatternColor(member.PathObject.FillColor) || hasPagePatternColor((*FillColor)(member.PathObject.StrokeColor)) || checkDrawParam(member.PathObject.DrawParam) {
-					return true
-				}
-			case "TextObject":
-				if hasPagePatternColor(member.TextObject.FillColor) || hasPagePatternColor((*FillColor)(member.TextObject.StrokeColor)) || checkDrawParam(member.TextObject.DrawParam) {
-					return true
-				}
-			case "ImageObject":
-				if member.ImageObject.Border != nil && hasPagePatternColor((*FillColor)(member.ImageObject.Border.BorderColor)) {
-					return true
-				}
-			case "CompositeObject":
-				if member.CompositeObject.ResourceID != "" {
-					if child := r.compositeDefinition(member.CompositeObject.ResourceID); child != nil && !outer[child] && !seen[child] {
-						if seen == nil {
-							seen = make(map[*CompositeGraphicUnit]bool)
-						}
-						seen[child] = true
-						found := checkObjects(child.objects())
-						delete(seen, child)
-						if found {
-							return true
-						}
-					}
-				}
-			}
-		}
-		return false
-	}
-	seen = map[*CompositeGraphicUnit]bool{unit: true}
-	return checkObjects(unit.objects())
+	return r.objectsUsePagePattern(unit.objects(), outer, unit)
 }
 
 // drawPDFCompositeForm 将文档级复用复合图元编译为全局共享PDF Form XObject并按实例变换调用
@@ -1893,7 +1815,6 @@ func (r *Renderer) drawPDFCompositeForm(pdfOut *pdfRenderer, ref *CompositeGraph
 		if existing.err != nil {
 			return existing.err
 		}
-		pdfOut.session.compHits.Add(1)
 		inv := 1.0 / codecpdf.PtPerMM
 		m := canvas.Matrix{
 			{matrix.a * inv, -matrix.c * inv, matrix.e + matrix.c*ref.Height},

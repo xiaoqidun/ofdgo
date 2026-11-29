@@ -198,6 +198,23 @@ func platformNull() platformValue { return js.Null() }
 // 返回: int 复制字节数
 func platformCopyBytes(dst []byte, src platformValue) int { return js.CopyBytesToGo(dst, src) }
 
+// invokePlatform 调用浏览器函数并捕获异常转为错误
+// 入参: fn 浏览器函数值, args 调用参数
+// 返回: platformValue 回调返回值, error 调用错误
+func invokePlatform(fn platformValue, args ...any) (result platformValue, err error) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			result = platformNull()
+			if failureErr, ok := failure.(error); ok {
+				err = failureErr
+			} else {
+				err = fmt.Errorf("%v", failure)
+			}
+		}
+	}()
+	return fn.Invoke(args...), nil
+}
+
 // platformJSON 编码小参数
 // 入参: v 浏览器参数值
 // 返回: string JSON字符串

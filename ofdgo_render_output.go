@@ -147,7 +147,7 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 		return err
 	}
 	workers := min(len(indices), conversionWorkers(ctx))
-	if workers > 1 {
+	if workers > 1 && r.OnPageText == nil {
 		return r.renderToZIPParallel(ctx, writer, doc, format, extension, method, width, indices, workers)
 	}
 	var countWritten int64

@@ -2250,11 +2250,12 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 		}
 	}
 	for _, resource := range e.resources {
-		if resource.definition() != "" && definitions[resource.name] || resource.colorProfileUsed(spaces) || templateFiles[resource.name] {
+		mediaUsed := resource.mediaFileUsed(images)
+		if resource.definition() != "" && definitions[resource.name] || resource.colorProfileUsed(spaces) || templateFiles[resource.name] || mediaUsed {
 			if written[resource.name] {
 				continue
 			}
-			if err := write(resource.name, resource.data, false); err != nil {
+			if err := write(resource.name, resource.data, mediaUsed); err != nil {
 				return err
 			}
 			written[resource.name] = true
@@ -2270,6 +2271,22 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 		written[name] = true
 	}
 	return nil
+}
+
+// mediaFileUsed 判断新增媒体底层文件是否被已引用的共享媒体副本指向
+// 入参: images 当前使用的多媒体资源列表
+// 返回: bool 是否需要写出该底层媒体文件
+func (r editorResource) mediaFileUsed(images []editorResource) bool {
+	if r.image == nil || r.name == "" || len(r.data) == 0 {
+		return false
+	}
+	target := cleanPackagePath(r.name)
+	if target == "" || target == "." {
+		return false
+	}
+	return slices.ContainsFunc(images, func(item editorResource) bool {
+		return item.image != nil && item.image.MediaFile != "" && cleanPackagePath(item.image.MediaFile) == target
+	})
 }
 
 // usedResources 沿图层、对象及资源依赖筛选新增资源、共享文件及提升生成的附加资源条目，不修改资源池

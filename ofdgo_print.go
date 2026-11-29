@@ -308,11 +308,13 @@ func planPrint(pages []Box, o PrintOptions) (PrintLayout, error) {
 				continue
 			}
 			x, y := cell%columns, cell/columns
-			if o.PageOrder == "vertical" || o.PageOrder == "verticalReverse" {
-				x, y = cell/rows, cell%rows
-			}
-			if o.PageOrder == "horizontalReverse" || o.PageOrder == "verticalReverse" {
-				x = columns - 1 - x
+			if o.Mode == PrintModeMultiple {
+				if o.PageOrder == PrintPageOrderVertical || o.PageOrder == PrintPageOrderVerticalReverse {
+					x, y = cell/rows, cell%rows
+				}
+				if o.PageOrder == PrintPageOrderHorizontalReverse || o.PageOrder == PrintPageOrderVerticalReverse {
+					x = columns - 1 - x
+				}
 			}
 			box := Box{X: area.X + float64(x)*(cw+o.Gap), Y: area.Y + float64(y)*(ch+o.Gap), W: cw, H: ch}
 			placement := printPlacement(index, pages[index], box, o)
@@ -322,10 +324,6 @@ func planPrint(pages []Box, o PrintOptions) (PrintLayout, error) {
 				}
 			}
 			side.Placements = append(side.Placements, placement)
-		}
-		if o.Mode == "poster" && o.Labels && len(order) > 0 {
-			side.Label = fmt.Sprintf("Page %d  Row 1/1  Column 1/1", order[0]+1)
-			side.LabelX, side.LabelY = area.X+1, area.Y+area.H+3.5
 		}
 		result.Sides = append(result.Sides, side)
 		return nil
@@ -386,9 +384,16 @@ func planPrint(pages []Box, o PrintOptions) (PrintLayout, error) {
 		for _, index := range selected {
 			pw, ph := pages[index].W*o.Scale, pages[index].H*o.Scale
 			if o.TileOnlyLarge && pw <= area.W && ph <= area.H {
-				if err := addSide(w, h, []int{index}, 1, 1); err != nil {
-					return PrintLayout{}, err
+				if len(result.Sides)+1 > 10000 {
+					return result, fmt.Errorf("too many poster sides")
 				}
+				m := [6]float64{o.Scale, 0, 0, o.Scale, area.X + (area.W-pw)/2, area.Y + (area.H-ph)/2}
+				side := PrintSide{Width: w, Height: h, TileRow: 1, TileColumn: 1, TileRows: 1, TileColumns: 1, Placements: []PrintPlacement{{Page: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
+				if o.Labels {
+					side.Label = fmt.Sprintf("Page %d  Row 1/1  Column 1/1", index+1)
+					side.LabelX, side.LabelY = area.X+1, area.Y+area.H+3.5
+				}
+				result.Sides = append(result.Sides, side)
 				continue
 			}
 			columns, rows := max(1, math.Ceil((pw-o.Overlap)/(area.W-o.Overlap))), max(1, math.Ceil((ph-o.Overlap)/(area.H-o.Overlap)))

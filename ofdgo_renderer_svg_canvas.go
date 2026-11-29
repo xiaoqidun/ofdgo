@@ -28,6 +28,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -105,7 +106,10 @@ type svgResourceRenderer struct {
 	styles           strings.Builder
 	err              error
 	objects          map[*GraphicObject]string
+	exportObjects    []svgExportObject
+	exportCursor     int
 	objectStack      []svgObjectGroup
+	suppressObjects  int
 	embeddedFonts    bool
 	pathData         []byte
 	imageClip        *canvas.Path
@@ -186,6 +190,76 @@ type svgObjectGroup struct {
 	path      string
 	next      int
 	composite bool
+	silent    bool
+}
+
+// svgExportObject 保存导出图元切片或页块中待匹配的页面顶层对象及标识
+type svgExportObject struct {
+	object GraphicObject
+	id     string
+}
+
+// sameSVGSliceHeader 比较两个切片是否引用相同底层数组及长度
+// 入参: a 切片一, b 切片二
+// 返回: bool 是否一致
+func sameSVGSliceHeader[T any](a, b []T) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+// sameSVGFloat64 按位比较浮点数以兼容NaN字段匹配
+// 入参: a 数值一, b 数值二
+// 返回: bool 是否按位一致
+func sameSVGFloat64(a, b float64) bool {
+	return math.Float64bits(a) == math.Float64bits(b)
+}
+
+// sameSVGExportObject 判断遍历传入的临时对象是否与页面导出图元或页块对象一致
+// 入参: a 待匹配对象, b 预期页面对象
+// 返回: bool 是否一致
+func sameSVGExportObject(a, b *GraphicObject) bool {
+	if a == nil || b == nil || a.Type != b.Type || !slices.Equal(a.pageBlocks, b.pageBlocks) {
+		return false
+	}
+	switch a.Type {
+	case "TextObject":
+		x, y := &a.TextObject, &b.TextObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
+			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Cap == y.Cap && x.DashPattern == y.DashPattern && x.DashOffset == y.DashOffset &&
+			x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.Font == y.Font && sameSVGFloat64(x.Size, y.Size) &&
+			x.Weight == y.Weight && x.Italic == y.Italic && sameSVGFloat64(x.HScale, y.HScale) && x.ReadDirection == y.ReadDirection &&
+			x.CharDirection == y.CharDirection && x.CTM == y.CTM && x.Alpha == y.Alpha && x.Visible == y.Visible &&
+			x.Fill == y.Fill && x.Stroke == y.Stroke && x.StrokeColor == y.StrokeColor && x.FillColor == y.FillColor &&
+			sameSVGSliceHeader(x.CGTransform, y.CGTransform) && sameSVGSliceHeader(x.TextCode, y.TextCode) && x.Clips == y.Clips &&
+			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
+			x.WeightSet == y.WeightSet && x.ItalicSet == y.ItalicSet && x.DashPatternSet == y.DashPatternSet && x.layout == y.layout
+	case "PathObject":
+		x, y := &a.PathObject, &b.PathObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
+			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Join == y.Join && x.Cap == y.Cap && x.DashOffset == y.DashOffset &&
+			x.DashPattern == y.DashPattern && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.CTM == y.CTM && x.Alpha == y.Alpha &&
+			x.Visible == y.Visible && x.Stroke == y.Stroke && x.Fill == y.Fill && x.Rule == y.Rule &&
+			x.StrokeColor == y.StrokeColor && x.FillColor == y.FillColor && x.AbbreviatedData == y.AbbreviatedData && x.Clips == y.Clips &&
+			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
+			x.DashPatternSet == y.DashPatternSet
+	case "ImageObject":
+		x, y := &a.ImageObject, &b.ImageObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
+			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Cap == y.Cap && x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) &&
+			x.DashOffset == y.DashOffset && x.DashPattern == y.DashPattern && x.ResourceID == y.ResourceID && x.Substitution == y.Substitution &&
+			x.ImageMask == y.ImageMask && x.CTM == y.CTM && x.Alpha == y.Alpha && x.Visible == y.Visible &&
+			x.Border == y.Border && x.Clips == y.Clips && sameSVGSliceHeader(x.Actions, y.Actions) &&
+			x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet && x.DashPatternSet == y.DashPatternSet && x.interpolate == y.interpolate
+	case "CompositeObject":
+		x, y := &a.CompositeObject, &b.CompositeObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.CTM == y.CTM &&
+			x.ResourceID == y.ResourceID && x.DrawParam == y.DrawParam && sameSVGFloat64(x.LineWidth, y.LineWidth) &&
+			x.Cap == y.Cap && x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.DashOffset == y.DashOffset &&
+			x.DashPattern == y.DashPattern && x.Alpha == y.Alpha && x.Visible == y.Visible && x.Clips == y.Clips &&
+			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
+			x.DashPatternSet == y.DashPatternSet && len(x.states) == len(y.states)
+	default:
+		return false
+	}
 }
 
 // svgClipPathData 将画布坐标裁剪路径转换为SVG用户坐标系路径数据
@@ -1194,17 +1268,44 @@ func (s *svgResourceRenderer) encodeImageResource(ctx context.Context, img image
 	return resource, nil
 }
 
-// beginObject 标记直接对象及复合或注解成员，模板图元不单独标记
+// beginSuppressObjects 递增对象标记抑制深度
+func (s *svgResourceRenderer) beginSuppressObjects() {
+	s.suppressObjects++
+}
+
+// endSuppressObjects 递减对象标记抑制深度
+func (s *svgResourceRenderer) endSuppressObjects() {
+	if s.suppressObjects > 0 {
+		s.suppressObjects--
+	}
+}
+
+// beginObject 标记直接对象及复合或注解成员，模板图元与无标识复合子项不单独标记
 // 入参: object 图形对象
-// 返回: bool 是否写入分组
+// 返回: bool 是否写入分组或占位抑制
 func (s *svgResourceRenderer) beginObject(object *GraphicObject) bool {
-	if s.err != nil {
+	if s.err != nil || s.suppressObjects > 0 {
 		return false
 	}
-	id := s.objects[object]
+	id := ""
 	attribute := "data-ofd-object"
+	if len(s.objectStack) == 0 {
+		id = s.objects[object]
+		if id == "" && s.exportCursor < len(s.exportObjects) && sameSVGExportObject(object, &s.exportObjects[s.exportCursor].object) {
+			id = s.exportObjects[s.exportCursor].id
+			s.exportCursor++
+		}
+	}
 	if id == "" {
-		if len(s.objectStack) == 0 || !s.objectStack[len(s.objectStack)-1].composite {
+		if len(s.objectStack) == 0 {
+			if s.objects != nil && object != nil && object.Type == "CompositeObject" {
+				s.suppressObjects++
+				s.objectStack = append(s.objectStack, svgObjectGroup{silent: true})
+				return true
+			}
+			return false
+		}
+		if !s.objectStack[len(s.objectStack)-1].composite {
 			return false
 		}
 		parent := &s.objectStack[len(s.objectStack)-1]
@@ -1223,10 +1324,15 @@ func (s *svgResourceRenderer) beginObject(object *GraphicObject) bool {
 	return true
 }
 
-// endObject 结束对象分组
+// endObject 结束对象分组或释放无标识复合图元抑制占位
 func (s *svgResourceRenderer) endObject() {
-	s.flushPendingPath()
+	top := s.objectStack[len(s.objectStack)-1]
 	s.objectStack = s.objectStack[:len(s.objectStack)-1]
+	if top.silent {
+		s.endSuppressObjects()
+		return
+	}
+	s.flushPendingPath()
 	if s.err == nil {
 		_, s.err = fmt.Fprint(s.writer, `</g>`)
 	}
@@ -1260,7 +1366,7 @@ func (s *svgResourceRenderer) endTransparencyGroup() {
 // 入参: id 注解标识
 // 返回: bool 是否写入分组
 func (s *svgResourceRenderer) beginAnnotation(id string) bool {
-	if s.objects == nil || s.err != nil {
+	if s.objects == nil || s.suppressObjects > 0 || s.err != nil {
 		return false
 	}
 	s.flushPendingPath()
@@ -1278,7 +1384,7 @@ func (s *svgResourceRenderer) beginAnnotation(id string) bool {
 // 入参: stamp 签章外观
 // 返回: bool 是否写入分组
 func (s *svgResourceRenderer) beginStamp(stamp Stamp) bool {
-	if s.objects == nil || stamp.ID == "" || stamp.SignatureID == "" || s.err != nil {
+	if s.objects == nil || s.suppressObjects > 0 || stamp.ID == "" || stamp.SignatureID == "" || s.err != nil {
 		return false
 	}
 	s.flushPendingPath()
@@ -1296,7 +1402,7 @@ func (s *svgResourceRenderer) beginStamp(stamp Stamp) bool {
 // skipObjects 为不可见资源保留内部成员序号
 // 入参: count 直接成员数量
 func (s *svgResourceRenderer) skipObjects(count int) {
-	if len(s.objectStack) > 0 {
+	if len(s.objectStack) > 0 && !s.objectStack[len(s.objectStack)-1].silent {
 		s.objectStack[len(s.objectStack)-1].next += count
 	}
 }
@@ -1430,10 +1536,46 @@ func (r *Renderer) renderSVGResources(page *PageContent, writer io.Writer, image
 	}
 	if objects {
 		s.objects = make(map[*GraphicObject]string)
-		for i := range page.Content.Layer {
-			for j := range page.Content.Layer[i].Objects {
-				object := &page.Content.Layer[i].Objects[j]
-				s.objects[object] = editorObjectID(*object)
+		skipPageLayers := r.printing && (r.printContents == "annotations" || r.printContents == "forms")
+		for order := range 3 {
+			for i := range page.Content.Layer {
+				layer := &page.Content.Layer[i]
+				if layerOrder(layer.Type) != order {
+					continue
+				}
+				if len(layer.Objects) != 0 {
+					for j := range layer.Objects {
+						object := &layer.Objects[j]
+						s.objects[object] = editorObjectID(*object)
+					}
+					continue
+				}
+				if skipPageLayers {
+					continue
+				}
+				appendExport := func(object GraphicObject) {
+					if id := editorObjectID(object); id != "" {
+						s.exportObjects = append(s.exportObjects, svgExportObject{object: object, id: id})
+					}
+				}
+				for _, object := range layer.TextObject {
+					appendExport(GraphicObject{Type: "TextObject", TextObject: object})
+				}
+				for _, object := range layer.PathObject {
+					appendExport(GraphicObject{Type: "PathObject", PathObject: object})
+				}
+				for _, object := range layer.ImageObject {
+					appendExport(GraphicObject{Type: "ImageObject", ImageObject: object})
+				}
+				for _, object := range layer.CompositeObject {
+					appendExport(GraphicObject{Type: "CompositeObject", CompositeObject: object})
+				}
+				for j := range layer.PageBlock {
+					yieldPageBlockPtrs(&layer.PageBlock[j], nil, func(object *GraphicObject) bool {
+						appendExport(*object)
+						return true
+					})
+				}
 			}
 		}
 	}

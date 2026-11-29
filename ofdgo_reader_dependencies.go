@@ -44,10 +44,6 @@ func packageReference(root, parent, name, attribute string) int {
 				root == "Res" && parent == "CompositeGraphicUnits" && name == "CompositeGraphicUnit":
 				return packageReferenceXML
 			}
-		case "FileLoc":
-			if root == "Annotations" && name == "PageAnnot" {
-				return packageReferenceXML
-			}
 		case "Link":
 			if root == "Res" && name == "DrawParam" {
 				return packageReferenceXML
@@ -135,10 +131,25 @@ func (r *Reader) documentFiles(ctx context.Context, indexes ...int) (map[string]
 	return files, err
 }
 
+// documentFilesScoped 汇总指定文档及版本依赖，在多文档共享签名列表中仅追踪归属指定文档的签名条目
+// 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
+// 返回: map[string]bool 包内文件路径, error 读取或取消错误
+func (r *Reader) documentFilesScoped(ctx context.Context, indexes ...int) (map[string]bool, error) {
+	files, _, err := r.documentDependenciesScoped(ctx, true, indexes...)
+	return files, err
+}
+
 // documentDependencies 合并指定入口的依赖图，区分结构文件与原始数据
 // 入参: ctx 取消上下文, indexes 文档索引，为空时返回空集合
 // 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
 func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[string]bool, map[string]bool, error) {
+	return r.documentDependenciesScoped(ctx, false, indexes...)
+}
+
+// documentDependenciesScoped 合并指定入口的依赖图，可选按文档归属筛选共享签名列表条目
+// 入参: ctx 取消上下文, filterSharedSignatures 是否按归属筛选多文档共享签名列表, indexes 文档索引，为空时返回空集合
+// 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
+func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSignatures bool, indexes ...int) (map[string]bool, map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -149,10 +160,11 @@ func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[
 		}
 		selected[index] = true
 	}
+	selectedCount := len(selected)
 	var queue []string
 	seen := make(map[string]bool)
 	queued := make(map[string]bool)
-	if len(selected) == 0 {
+	if selectedCount == 0 {
 		return seen, queued, ctx.Err()
 	}
 	add := func(name string, kind int) {
@@ -170,8 +182,9 @@ func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[
 	if err != nil {
 		return nil, nil, err
 	}
-	var collect func(*editorXML) error
-	collect = func(node *editorXML) error {
+	sigListOwners := make(map[string][]int)
+	var collect func(*editorXML, int) error
+	collect = func(node *editorXML, docIdx int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -181,7 +194,13 @@ func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[
 		parent := node.parent.name.Local
 		if kind := packageReference("OFD", parent, node.name.Local, ""); kind != packageReferenceNone {
 			if value := strings.TrimSpace(editorImportText(data, node)); value != "" {
-				add(resolveResourcePath("OFD.xml", "", value), kind)
+				target := resolveResourcePath("OFD.xml", "", value)
+				add(target, kind)
+				if filterSharedSignatures && parent == "DocBody" && node.name.Local == "Signatures" {
+					if cleanTarget := cleanPackagePath(target); validPackagePath(cleanTarget) {
+						sigListOwners[cleanTarget] = append(sigListOwners[cleanTarget], docIdx)
+					}
+				}
 			}
 		}
 		for _, attr := range node.attrs {
@@ -193,7 +212,7 @@ func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[
 			}
 		}
 		for _, child := range node.children {
-			if err := collect(child); err != nil {
+			if err := collect(child, docIdx); err != nil {
 				return err
 			}
 		}
@@ -205,7 +224,7 @@ func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[
 			continue
 		}
 		if selected[index] {
-			if err := collect(body); err != nil {
+			if err := collect(body, index); err != nil {
 				return nil, nil, err
 			}
 			delete(selected, index)
@@ -224,11 +243,60 @@ func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[
 		if !r.fileNames[actual] {
 			continue
 		}
+		cleanActual := cleanPackagePath(actual)
+		if owners := sigListOwners[cleanActual]; filterSharedSignatures && len(owners) != 0 && r.ofd != nil && len(r.ofd.DocBody) > 1 && selectedCount < len(r.ofd.DocBody) {
+			handled, scopeErr := r.addScopedSignatureListDependencies(ctx, cleanActual, owners, add)
+			if scopeErr != nil {
+				return nil, nil, scopeErr
+			}
+			if handled {
+				continue
+			}
+		}
 		if err := r.documentFileReferences(ctx, actual, false, add); err != nil {
 			return nil, nil, err
 		}
 	}
 	return seen, queued, ctx.Err()
+}
+
+// addScopedSignatureListDependencies 在多文档共享签名列表中仅将归属指定文档集合的签名描述加入依赖队列
+// 入参: ctx 取消上下文, listPath 规范化签名列表路径, owners 引用该列表的文档索引列表, add 接收引用路径及类别
+// 返回: bool 是否已完成作用域筛选, error 读取或取消错误
+func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPath string, owners []int, add func(string, int)) (bool, error) {
+	data, err := r.readFileViewContext(ctx, listPath)
+	if err != nil {
+		return false, err
+	}
+	var list Signatures
+	if err := xml.Unmarshal(data, &list); err != nil {
+		return false, nil
+	}
+	if len(list.List) == 0 {
+		return true, nil
+	}
+	allowed := make(map[[2]string]bool, len(list.List))
+	for _, docIdx := range owners {
+		view := r.deriveView(nil, docIdx, nil)
+		view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
+		keys, scoped, err := view.currentDocumentSignatureKeys(ctx, listPath, list)
+		if err != nil {
+			return false, err
+		}
+		if !scoped {
+			return false, nil
+		}
+		for key := range keys {
+			allowed[key] = true
+		}
+	}
+	for _, entry := range list.List {
+		sigPath := cleanPackagePath(signatureRefPath(listPath, entry.BaseLoc))
+		if validPackagePath(sigPath) && allowed[[2]string{entry.ID, sigPath}] {
+			add(sigPath, packageReferenceXML)
+		}
+	}
+	return true, ctx.Err()
 }
 
 // documentFileReferences 流式扫描结构文件，支持同一作用域内的未知命名空间

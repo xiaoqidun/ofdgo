@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strings"
 )
 
@@ -128,7 +129,7 @@ func editorPageResourceLocation(reader *Reader, parts map[string][]byte, name, b
 
 // pruneDocumentReferences 在输出快照中清理已删除页面和附件的引用，不修改历史快照或其他文档
 // 沿当前文档、页面、模板、资源、注释和签名索引检查，不进入附件、私有扩展和签名原始凭据
-// 版本包通过独立副本隔离更新当前版本可见的签名列表与签名描述，保留历史版本原始签名快照
+// 版本包及多文档共享签名列表通过独立副本隔离更新当前视图可见的签名列表与签名描述，保留历史版本及其他文档原始签名快照
 // 入参: ctx 取消上下文, parts 输出覆盖条目, generated 本次自产页面及引用，可为nil
 // 返回: map[string]string 版本签名路径替换映射, error 读取、解析或取消错误
 func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][]byte, generated map[string]editorGeneratedReferences) (map[string]string, error) {
@@ -160,8 +161,19 @@ func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][
 		}
 	}
 	queue := []string{reader.documentRoot}
-	if name := e.source.document.Signatures; len(removed) != 0 && name != "" && !reader.ofd.DocBody[reader.documentIndex].versioned {
-		queue = append(queue, reader.ResPath(name))
+	isolateSignatures := false
+	if name := e.source.document.Signatures; len(removed) != 0 && name != "" {
+		isolateSignatures = reader.ofd.DocBody[reader.documentIndex].versioned
+		if !isolateSignatures {
+			var err error
+			isolateSignatures, err = reader.signatureListSharedWithOtherDoc(ctx, reader.ResPath(name))
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !isolateSignatures {
+			queue = append(queue, reader.ResPath(name))
+		}
 	}
 	seen := make(map[string]bool)
 	for len(queue) > 0 {
@@ -297,7 +309,7 @@ func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][
 			delete(generated, name)
 		}
 	}
-	if len(removed) != 0 && e.source.document.Signatures != "" && reader.ofd.DocBody[reader.documentIndex].versioned {
+	if isolateSignatures {
 		remaps, err := e.pruneVersionSignatureReferences(ctx, parts, removed)
 		if err != nil {
 			return nil, err
@@ -307,7 +319,7 @@ func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][
 	return nil, ctx.Err()
 }
 
-// pruneVersionSignatureReferences 在多版本文档删页时隔离更新当前版本可见签名中的悬空印章引用
+// pruneVersionSignatureReferences 在多版本或多文档共享签名列表删页时隔离更新当前视图可见签名中的悬空印章引用
 // 入参: ctx 取消上下文, parts 输出覆盖条目, removed 已删除页面规范标识集合
 // 返回: map[string]string 旧路径到新路径的替换映射, error 读取、解析或取消错误
 func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[string][]byte, removed map[string]bool) (map[string]string, error) {
@@ -328,15 +340,20 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 	if err != nil {
 		return nil, err
 	}
-	var scope *versionSignatureScope
-	if reader.versionInfo != nil {
-		var list Signatures
-		if xml.Unmarshal(listData, &list) == nil {
-			scope, err = reader.buildVersionSignatureScope(ctx, listPath, list)
-			if err != nil {
-				return nil, err
-			}
-		}
+	var list Signatures
+	if err := xml.Unmarshal(listData, &list); err != nil {
+		return nil, err
+	}
+	currentEntries, err := reader.viewSignatureEntries(ctx, listPath, list)
+	if err != nil {
+		return nil, err
+	}
+	if len(currentEntries) == 0 {
+		return nil, nil
+	}
+	allowed := make(map[[2]string]bool, len(currentEntries))
+	for _, entry := range currentEntries {
+		allowed[[2]string{entry.ID, entry.BaseLoc}] = true
 	}
 	staged := maps.Clone(parts)
 	remaps := make(map[string]string)
@@ -350,12 +367,20 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 			continue
 		}
 		sigRef := Signature{ID: node.attr("ID"), BaseLoc: node.attr("BaseLoc"), Type: SignType(node.attr("Type"))}
-		if scope != nil && !reader.versionSignatureMatches(ctx, scope, sigRef) {
+		if !allowed[[2]string{sigRef.ID, sigRef.BaseLoc}] {
 			continue
 		}
 		currentSigIDs[sigRef.ID] = true
 		sigPath := cleanPackagePath(signatureRefPath(listPath, sigRef.BaseLoc))
 		if !validPackagePath(sigPath) {
+			continue
+		}
+		if mapped := remaps[sigPath]; mapped != "" {
+			patch, err := editorXMLAttributePatch(listData, node, "BaseLoc", "/"+mapped)
+			if err != nil {
+				return nil, err
+			}
+			listPatches = append(listPatches, patch)
 			continue
 		}
 		sigData, exists := staged[sigPath]
@@ -399,6 +424,76 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 	if len(listPatches) == 0 {
 		return nil, nil
 	}
+	appendOtherDocPrunes := func() ([]editorXMLPatch, error) {
+		keepKeys, sharedWithOtherDoc, keyErr := reader.currentDocumentSignatureKeys(ctx, listPath, list)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		if !sharedWithOtherDoc {
+			return listPatches, nil
+		}
+		pruned := slices.Clone(listPatches)
+		for _, node := range listRoot.children {
+			if !node.matchesOFD("Signature") {
+				continue
+			}
+			if allowed[[2]string{node.attr("ID"), node.attr("BaseLoc")}] {
+				continue
+			}
+			sigPath := cleanPackagePath(signatureRefPath(listPath, node.attr("BaseLoc")))
+			if !validPackagePath(sigPath) || !keepKeys[[2]string{node.attr("ID"), sigPath}] {
+				pruned = append(pruned, editorXMLPatch{start: node.start, end: node.end})
+			}
+		}
+		return pruned, nil
+	}
+	pruneOriginalSharedList := func(skipCurrentVersion, detachedOFD bool) error {
+		otherDocShared, shareErr := reader.signatureListSharedWithOtherDoc(ctx, listPath)
+		if shareErr != nil || !otherDocShared {
+			return shareErr
+		}
+		_, deps, depErr := reader.signatureRemovalProtected(ctx, "", nil, false)
+		if depErr != nil {
+			return depErr
+		}
+		if deps[listPath] {
+			return nil
+		}
+		keepSameDocKeys, keepErr := reader.sameDocRetainedListKeys(ctx, listPath, list, skipCurrentVersion, detachedOFD)
+		if keepErr != nil {
+			return keepErr
+		}
+		prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, listPath, listData, reader.documentIndex, keepSameDocKeys)
+		if pruneErr != nil {
+			return pruneErr
+		}
+		if prunedOrig != nil {
+			parts[listPath] = prunedOrig
+		}
+		return nil
+	}
+	bodySigPath := ""
+	if bodySig := reader.ofd.DocBody[reader.documentIndex].Signatures; bodySig != "" {
+		bodySigPath = cleanPackagePath(resolveResourcePath("OFD.xml", "", bodySig))
+	}
+	isActiveList := listPath == bodySigPath
+	if !isActiveList && reader.versionInfo != nil {
+		forkPatches, pruneErr := appendOtherDocPrunes()
+		if pruneErr != nil {
+			return nil, pruneErr
+		}
+		newListPath := packageAvailableName(reader, staged, listPath)
+		staged[newListPath] = editorPatchXML(listData, forkPatches)
+		for _, newSigPath := range remaps {
+			parts[newSigPath] = staged[newSigPath]
+		}
+		parts[newListPath] = staged[newListPath]
+		if err := pruneOriginalSharedList(true, false); err != nil {
+			return nil, err
+		}
+		remaps[listPath] = newListPath
+		return remaps, nil
+	}
 	ofdName := "OFD.xml"
 	if file, ok := reader.packageFile(ofdName); ok {
 		ofdName = cleanPackagePath(file.Name)
@@ -418,7 +513,7 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 		listProtected = otherProtected[listPath]
 	}
 	if ofdProtected {
-		listShared, shareErr := reader.versionSignatureListShared(ctx, listPath)
+		listShared, shareErr := reader.currentSignatureListShared(ctx, listPath)
 		if shareErr != nil {
 			return nil, shareErr
 		}
@@ -431,8 +526,12 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 		parts[listPath] = editorPatchXML(listData, listPatches)
 		return remaps, nil
 	}
+	forkPatches, pruneErr := appendOtherDocPrunes()
+	if pruneErr != nil {
+		return nil, pruneErr
+	}
 	newListPath := packageAvailableName(reader, staged, listPath)
-	staged[newListPath] = editorPatchXML(listData, listPatches)
+	staged[newListPath] = editorPatchXML(listData, forkPatches)
 	ofdData, ok := parts[ofdName]
 	if !ok {
 		ofdData, err = reader.readFileViewContext(ctx, ofdName)
@@ -457,6 +556,9 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 	}
 	parts[newListPath] = staged[newListPath]
 	parts[ofdName] = updatedOFD
+	if err := pruneOriginalSharedList(reader.versionInfo != nil, true); err != nil {
+		return nil, err
+	}
 	remaps[listPath] = newListPath
 	return remaps, nil
 }

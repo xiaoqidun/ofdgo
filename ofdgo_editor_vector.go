@@ -37,11 +37,11 @@ func (v *editorValidation) addOwnedVector(ctx context.Context, objects []Graphic
 	if !finite(width) || !finite(height) || width < 0 || height < 0 {
 		return "", fmt.Errorf("invalid vector dimensions")
 	}
-	savedMaxID := e.maxID
+	rollback := e.snapshotResources()
 	committed := false
 	defer func() {
 		if !committed {
-			e.maxID = savedMaxID
+			e.restoreResources(rollback)
 		}
 	}()
 	for index, object := range objects {

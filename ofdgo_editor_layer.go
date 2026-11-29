@@ -475,8 +475,19 @@ func (e *Editor) editLayerPageMode(page int, appendOnly bool, edit func(*Reader,
 		}
 		var r *Reader
 		direct := false
-		if e.source != nil && len(e.resources) == 0 && e.outlines == nil && reflect.DeepEqual(e.Info, e.source.info) && len(e.pages) == len(e.source.document.Pages.Page) && e.source.document.Pages.Page[page].ID == e.pages[page].ID {
-			if srcPage := e.source.pages[e.pages[page].ID]; srcPage != nil && (srcPage.original == nil || sourcePageUntouched(e.pages[page], srcPage)) {
+		if e.source != nil && e.source.document != nil && len(e.resources) == 0 && e.outlines == nil && reflect.DeepEqual(e.Info, e.source.info) && len(e.pages) == len(e.source.document.Pages.Page) {
+			allUntouched := true
+			for i, p := range e.pages {
+				if p.ID != e.source.document.Pages.Page[i].ID {
+					allUntouched = false
+					break
+				}
+				if srcPage := e.source.pages[p.ID]; srcPage != nil && srcPage.original != nil && (srcPage.repaired || !sourcePageUntouched(p, srcPage)) {
+					allUntouched = false
+					break
+				}
+			}
+			if allUntouched {
 				r = e.source.reader
 				direct = true
 			}
@@ -557,7 +568,7 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 	if e.maxID > maxUnitID {
 		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID)
 	}
-	if e.canCommitLayerPartsIncremental(parts) {
+	if e.canCommitLayerPartsIncremental(reader, parts) {
 		return e.commitLayerPartsIncremental(ctx, reader, parts, appendOnly)
 	}
 	data := parts[reader.documentRoot]
@@ -640,6 +651,10 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 		patches = append(patches, editorXMLPatch{at, at, definitions})
 	}
 	parts[reader.documentRoot] = editorPatchXML(data, patches)
+	if e.source != nil && reader == e.source.reader {
+		copied := *reader
+		reader = &copied
+	}
 	scan := &editorFontDocument{reader: reader, index: reader.DocumentIndex()}
 	if err := scan.apply(ctx, parts); err != nil {
 		return err
@@ -682,10 +697,10 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 }
 
 // canCommitLayerPartsIncremental 判断图层与模板改动是否可走增量提交而不重建全文档页面索引
-// 入参: parts 待提交文件修改集
+// 入参: reader 当前快照阅读器, parts 待提交文件修改集
 // 返回: bool 是否允许走增量提交路径
-func (e *Editor) canCommitLayerPartsIncremental(parts map[string][]byte) bool {
-	if e.source == nil || len(e.resources) != 0 || e.outlines != nil || !reflect.DeepEqual(e.Info, e.source.info) {
+func (e *Editor) canCommitLayerPartsIncremental(reader *Reader, parts map[string][]byte) bool {
+	if e.source == nil || reader != e.source.reader || len(e.resources) != 0 || e.outlines != nil || !reflect.DeepEqual(e.Info, e.source.info) {
 		return false
 	}
 	doc := e.source.document
@@ -695,9 +710,30 @@ func (e *Editor) canCommitLayerPartsIncremental(parts map[string][]byte) bool {
 	if !canCommitIncrementalParts(e.source, parts) {
 		return false
 	}
+	partPaths := make(map[string]bool, len(parts))
+	for name := range parts {
+		clean := cleanPackagePath(name)
+		if file, ok := reader.packageFile(name); ok {
+			clean = cleanPackagePath(file.Name)
+		}
+		partPaths[clean] = true
+	}
+	rootDir := strings.TrimPrefix(strings.ReplaceAll(reader.rootDir, "\\", "/"), "/")
 	for i, page := range e.pages {
 		if page.ID != doc.Pages.Page[i].ID {
 			return false
+		}
+		if srcPage := e.source.pages[page.ID]; srcPage != nil && srcPage.original != nil {
+			if srcPage.repaired {
+				return false
+			}
+			pagePath := cleanPackagePath(resPathFast(reader, rootDir, srcPage.ref.BaseLoc))
+			if file, ok := reader.packageFile(pagePath); ok {
+				pagePath = cleanPackagePath(file.Name)
+			}
+			if !partPaths[pagePath] && !sourcePageUntouched(e.pages[i], srcPage) {
+				return false
+			}
 		}
 	}
 	return true
@@ -834,6 +870,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 	nextSource.origins = maps.Clone(e.source.origins)
 	e.source = &nextSource
 	e.pages = slices.Clone(e.pages)
+	originsCloned := false
 	for _, idx := range dirtyPages {
 		pageID := e.pages[idx].ID
 		oldSource := e.source.pages[pageID]
@@ -851,6 +888,15 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 			for id := range oldSource.nodes {
 				if origin := e.source.origins[id]; origin != nil && origin.page == oldSource {
 					delete(e.source.origins, id)
+				}
+			}
+			for id, origin := range e.origins {
+				if origin != nil && origin.page == oldSource {
+					if !originsCloned {
+						e.origins = maps.Clone(e.origins)
+						originsCloned = true
+					}
+					delete(e.origins, id)
 				}
 			}
 		}

@@ -77,19 +77,15 @@ func (r *Renderer) pdfSingleGlyphID(face *canvas.FontFace, glyph textGlyph) (uin
 	return 0, false
 }
 
-// RenderText 向单遍内容流写入文字并同步span计数以供原地包裹ActualText、伪粗体与矢量裁剪
+// RenderText 向单遍内容流写入文字，供原地包裹ActualText、伪粗体与矢量裁剪
 // 入参: text 画布文字, matrix 文字变换
 func (r *pdfRenderer) RenderText(text *canvas.Text, matrix canvas.Matrix) {
 	if r.imageError != nil || r.textClipEmpty {
 		return
 	}
-	if len(r.text) == 0 {
-		r.text = append(r.text, codecpdf.TextPage{})
-	}
 	r.content.RenderText(text, matrix, func(c *canvas.Canvas, view canvas.Matrix) {
 		c.RenderViewTo(r, view)
 	})
-	r.text[len(r.text)-1].Count = r.content.SpanCount()
 }
 
 // preserveText 在当前文字对象结束时原地包裹ActualText标记，无需二次解析内容流
@@ -128,10 +124,27 @@ func (r *pdfRenderer) preserveRenderMode(first int, mode int) {
 	r.content.WrapRenderMode(first, mode)
 }
 
+// beginTextObject 记录当前文字对象所在的画布视图变换并返回结束与恢复闭包
+// 入参: view 画布到输出空间的组合变换
+// 返回: func() 结束文字对象并恢复外层视图状态的闭包
+func (r *pdfRenderer) beginTextObject(view canvas.Matrix) func() {
+	prevView, prevHasView := r.textClipView, r.hasTextClipView
+	r.textClipView = view
+	r.hasTextClipView = true
+	return func() {
+		r.finishTextObject()
+		r.textClipView = prevView
+		r.hasTextClipView = prevHasView
+	}
+}
+
 // setPendingTextClip 记录即将绘制的文字对象原生PDF裁剪路径并隔离前驱BT块
-// 入参: clip 页面坐标系裁剪路径
+// 入参: clip 当前画布坐标系裁剪路径
 func (r *pdfRenderer) setPendingTextClip(clip *canvas.Path) {
 	r.content.IsolateNextText()
+	if clip != nil && r.hasTextClipView && r.textClipView != canvas.Identity {
+		clip = clip.Copy().Transform(r.textClipView)
+	}
 	r.textClip = clip
 	r.textClipFirst = r.content.SpanCount()
 	r.textClipEmpty = false
@@ -512,9 +525,6 @@ func (r *Renderer) emitPDFInvisibleText(ctx *canvas.Context, pdfOutput *pdfRende
 		return
 	}
 	if r.pdfFontGlyphsSupported(obj, fontID, face, transforms) {
-		if len(pdfOutput.text) == 0 {
-			pdfOutput.text = append(pdfOutput.text, codecpdf.TextPage{})
-		}
 		pdfOutput.content.IsolateNextText()
 		firstBT := pdfOutput.content.SpanCount()
 		var batch []pdfGlyphItem
@@ -686,6 +696,10 @@ func (r *Renderer) emitPDFInvisibleText(ctx *canvas.Context, pdfOutput *pdfRende
 		}
 		if face.Size > 0 {
 			fontSize = face.Size
+		}
+	} else if !useTextMatrix {
+		if scale := ctm.YScale(); scale > 0 && fontSize > 0 {
+			fontSize *= scale
 		}
 	}
 	view := ctx.CoordSystemView().Mul(ctx.View())

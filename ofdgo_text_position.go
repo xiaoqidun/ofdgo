@@ -107,12 +107,19 @@ func textCodeOrigins(codes []TextCode, ascent float64) []TextCode {
 	return codes
 }
 
+// firstPositionValue 提取坐标序列的首个有限数值
+// 入参: value 坐标属性文本
+// 返回: float64 首个坐标数值, bool 是否解析成功
+func firstPositionValue(value string) (float64, bool) {
+	values := textPositionValues{data: value, compressed: strings.Contains(value, "g")}
+	return values.next()
+}
+
 // firstPositionCoord 提取坐标序列的首个原点分量
 // 入参: value 坐标属性文本
 // 返回: string 首个坐标值
 func firstPositionCoord(value string) string {
-	values := textPositionValues{data: value, compressed: strings.Contains(value, "g")}
-	if number, ok := values.next(); ok {
+	if number, ok := firstPositionValue(value); ok {
 		return ofdNumber(number)
 	}
 	return value
@@ -296,28 +303,28 @@ func (s *textLineScanner) next(code TextCode) bool {
 		s.offset += textCodeRuneCount(previous.Value)
 	}
 	if code.X == "" {
-		code.X = previous.X
+		code.X = firstPositionCoord(previous.X)
 	}
 	if code.Y == "" {
-		code.Y = previous.Y
+		code.Y = firstPositionCoord(previous.Y)
 	}
 	s.previous = code
 	if !s.started {
-		s.started, s.firstX = true, code.X
+		s.started, s.firstX = true, firstPositionCoord(code.X)
 		return false
 	}
-	x, ex := strconv.ParseFloat(code.X, 64)
-	start, es := strconv.ParseFloat(s.firstX, 64)
-	y, ey := strconv.ParseFloat(code.Y, 64)
-	prev, ep := strconv.ParseFloat(previous.Y, 64)
-	if ex != nil || es != nil || ey != nil || ep != nil {
+	x, okX := firstPositionValue(code.X)
+	start, okStart := firstPositionValue(s.firstX)
+	y, okY := firstPositionValue(code.Y)
+	prev, okPrev := firstPositionValue(previous.Y)
+	if !okX || !okStart || !okY || !okPrev {
 		return false
 	}
 	if x == start && y != prev {
 		return true
 	}
-	left, err := strconv.ParseFloat(previous.X, 64)
-	if err != nil || s.size <= 0 || y-prev < s.size/2 || previous.DeltaY != "" || code.DeltaY != "" {
+	left, okLeft := firstPositionValue(previous.X)
+	if !okLeft || s.size <= 0 || y-prev < s.size/2 || previous.DeltaY != "" || code.DeltaY != "" {
 		return false
 	}
 	count := s.glyphCount(previous, offset)

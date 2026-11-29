@@ -14,7 +14,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoPrintSide", "ofdgoReadAnnotation", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 	"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
-	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoStyleTextFonts", "ofdgoTextSelection", "ofdgoValidateInvoice",
+	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateInvoice",
 ]);
 const PDF_REPLACE_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenPDF", "ofdgoCreateDocument",
@@ -637,6 +637,7 @@ class NativeHost {
 		this.reading = 0;
 		this.readSeq = 0;
 		this.readQueue = [];
+		this.launching = Promise.resolve();
 		this.resources = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(entry => {
 			this.call("release", entry).catch(() => {});
 		}) : null;
@@ -880,9 +881,8 @@ class NativeHost {
 	}
 
 	async start(onFiles, onError) {
-		let launching = Promise.resolve();
 		this.bridge.on("ofdgo.launch", values => {
-			launching = launching.then(async () => {
+			this.launching = this.launching.then(async () => {
 				try { await onFiles(values.map(value => new NativeFile(value)), true); }
 				finally { await this.call("launch.done", {}); }
 			}).catch(onError);
@@ -895,6 +895,14 @@ class NativeHost {
 		const title = document.querySelector("title");
 		if (title) new MutationObserver(() => this.call("title", {title:document.title}).catch(() => {})).observe(title, {childList:true});
 		await this.call("ready", {});
+	}
+
+	async waitLaunch() {
+		while (true) {
+			const pending = this.launching;
+			await pending;
+			if (this.launching === pending) return;
+		}
 	}
 
 	async discardFiles(files) {

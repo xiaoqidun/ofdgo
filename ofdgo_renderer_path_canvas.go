@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"fmt"
 	"image/color"
+	"iter"
 	"math"
 	"slices"
 	"strings"
@@ -160,10 +161,7 @@ func (s *pathStyle) applyPathObject(r *Renderer, obj PathObject, bx, by, pageH f
 func (s *pathStyle) scale(ctm Matrix) {
 	if scale := math.Sqrt(math.Abs(ctm.a*ctm.d - ctm.b*ctm.c)); scale > 0 {
 		s.lineWidth *= scale
-		s.dashOffset *= scale
-		for i := range s.dashPattern {
-			s.dashPattern[i] *= scale
-		}
+		s.dashOffset, s.dashPattern = scaleCanvasDash(s.dashOffset, s.dashPattern, scale)
 	}
 }
 
@@ -253,6 +251,10 @@ func (r *Renderer) renderPath(ctx *canvas.Context, obj PathObject, pageH float64
 		lw := st.lineWidth
 		do := st.dashOffset
 		dpPat := slices.Clone(st.dashPattern)
+		if normalizedOffset, normalizedDashes := normalizeCanvasDash(do, dpPat); len(normalizedDashes) > 0 {
+			do, dpPat = normalizedOffset, normalizedDashes
+			st.dashOffset, st.dashPattern = do, slices.Clone(dpPat)
+		}
 		st.scale(ctm)
 		st.lineWidth = r.deviceLineWidth(st.lineWidth)
 		transformShdPaint(st.fillPaint, parentCTM, bx, by, pageH, boundaryInCTM)
@@ -373,7 +375,7 @@ func (r *Renderer) renderPath(ctx *canvas.Context, obj PathObject, pageH float64
 		sp := p
 		zeroDash := slices.Contains(style.dashPattern, 0)
 		if len(style.dashPattern) > 0 && !zeroDash {
-			sp = sp.Dash(style.dashOffset, style.dashPattern...)
+			sp = dashCanvasPath(sp, style.dashOffset, style.dashPattern)
 			ctx.SetDashes(0)
 		}
 		if bounds, ok := rectangularPath(strokeClip); ok {
@@ -503,7 +505,7 @@ func (r *Renderer) renderPattern(ctx *canvas.Context, pattern *PatternPaint, pag
 			break
 		}
 	}
-	useGroup := canCanvasTransparencyGroup(ctx.Renderer) && patternAlpha < 255 && objectCount > 1
+	useGroup := canCanvasTransparencyGroup(ctx.Renderer) && patternAlpha < 255 && (objectCount > 1 || (countX > 1 && xStep < pattern.Width) || (countY > 1 && yStep < pattern.Height))
 	var endGroup func()
 	grouped := false
 	if useGroup {
@@ -558,9 +560,10 @@ func (r *Renderer) renderPatternCompiled(ctx *canvas.Context, compiler *canvasPa
 	clipRect, clipIsRect := rectangularPath(clip)
 	clipBounds := clip.Bounds()
 	type cellTemplate struct {
-		ready    bool
-		commands []RasterCommand
-		bounds   canvas.Rect
+		ready          bool
+		commands       []RasterCommand
+		bounds         canvas.Rect
+		shiftX, shiftY float64
 	}
 	var templates [4]cellTemplate
 	compileCell := func(flipX, flipY bool) *cellTemplate {
@@ -584,15 +587,35 @@ func (r *Renderer) renderPatternCompiled(ctx *canvas.Context, compiler *canvasPa
 		}
 		cellClip := canvas.Rectangle(pattern.Width, pattern.Height).Transform(canvas.Matrix{{baseCTM.a, baseCTM.c, baseCTM.e}, {-baseCTM.b, -baseCTM.d, pageH - baseCTM.f}})
 		tpl.bounds = cellClip.Bounds()
-		subPage := &RasterPage{Width: compiler.page.Width, Height: compiler.page.Height, DPI: compiler.page.DPI}
+		origMinX, origMaxX := tpl.bounds.X0, tpl.bounds.X1
+		origMinY, origMaxY := pageH-tpl.bounds.Y1, pageH-tpl.bounds.Y0
+		shiftX, shiftY := 0.0, 0.0
+		subW, subH := compiler.page.Width, math.Max(compiler.page.Height, pageH)
+		if origMinX < 0 || origMaxX > subW {
+			shiftX = -origMinX + 1
+			subW = math.Max(subW, origMaxX-origMinX+2)
+		}
+		if origMinY < 0 || origMaxY > subH {
+			shiftY = -origMinY + 1
+			subH = math.Max(subH, origMaxY-origMinY+2)
+		}
+		tpl.shiftX, tpl.shiftY = shiftX, shiftY
+		subCTM := baseCTM
+		subCTM.e += shiftX
+		subCTM.f += shiftY
+		subCellClip := cellClip
+		if shiftX != 0 || shiftY != 0 || subH != pageH {
+			subCellClip = canvas.Rectangle(pattern.Width, pattern.Height).Transform(canvas.Matrix{{subCTM.a, subCTM.c, subCTM.e}, {-subCTM.b, -subCTM.d, subH - subCTM.f}})
+		}
+		subPage := &RasterPage{Width: subW, Height: subH, DPI: compiler.page.DPI}
 		subCompiler := &canvasPageCompiler{page: subPage, geometry: compiler.geometry}
 		subCtx := canvas.NewContext(subCompiler)
-		r.patternPage = &baseCTM
+		r.patternPage = &subCTM
 		for obj := range pattern.CellContent.objects() {
 			if !grouped {
 				obj = mergeGraphicObjectAlpha(obj, pattern.Alpha)
 			}
-			r.renderObject(subCtx, &obj, pageH, nil, &baseCTM, true, cellClip)
+			r.renderObject(subCtx, &obj, subH, nil, &subCTM, true, subCellClip)
 			if r.renderError != nil {
 				return tpl
 			}
@@ -629,19 +652,22 @@ func (r *Renderer) renderPatternCompiled(ctx *canvas.Context, compiler *canvasPa
 				continue
 			}
 			if clipIsRect && clipRect.Contains(tileBounds) {
+				tx, ty := dx-tpl.shiftX, dy-tpl.shiftY
 				for i := range tpl.commands {
 					cmd := tpl.commands[i]
-					cmd.Transform[4] += dx
-					cmd.Transform[5] += dy
+					if cmd.Group == RasterGroupNone {
+						cmd.Transform[4] += tx
+						cmd.Transform[5] += ty
+					}
 					if len(cmd.Clip) > 0 {
 						translated := make([]RasterSegment, len(cmd.Clip))
 						for j, seg := range cmd.Clip {
-							seg.End.X += dx
-							seg.End.Y += dy
-							seg.Control1.X += dx
-							seg.Control1.Y += dy
-							seg.Control2.X += dx
-							seg.Control2.Y += dy
+							seg.End.X += tx
+							seg.End.Y += ty
+							seg.Control1.X += tx
+							seg.Control1.Y += ty
+							seg.Control2.X += tx
+							seg.Control2.Y += ty
 							translated[j] = seg
 						}
 						cmd.Clip = translated
@@ -681,10 +707,21 @@ func (r *Renderer) renderPatternCompiled(ctx *canvas.Context, compiler *canvasPa
 // 入参: content 底纹单元内容
 // 返回: bool 是否引用页面相对底纹
 func (r *Renderer) patternContentUsesPagePattern(content PatternContent) bool {
+	return r.objectsUsePagePattern(content.objects(), nil, nil)
+}
+
+// objectsUsePagePattern 递归检查图形对象序列及其样式和嵌套复合图元是否引用页面相对底纹
+// 入参: seq 图形对象序列, outer 外层已访问复合图元集合, self 起始复合图元定义
+// 返回: bool 是否引用页面相对底纹
+func (r *Renderer) objectsUsePagePattern(seq iter.Seq[GraphicObject], outer map[*CompositeGraphicUnit]bool, self *CompositeGraphicUnit) bool {
 	var seen map[*CompositeGraphicUnit]bool
+	if self != nil {
+		seen = map[*CompositeGraphicUnit]bool{self: true}
+	}
 	var seenPatterns map[*Pattern]bool
+	var seenDrawParams map[*DrawParam]bool
 	var hasPagePattern func(*FillColor) bool
-	var checkSeq func(func(func(GraphicObject) bool)) bool
+	var checkSeq func(iter.Seq[GraphicObject]) bool
 	hasPagePattern = func(fc *FillColor) bool {
 		if fc == nil || fc.Pattern == nil {
 			return false
@@ -706,14 +743,23 @@ func (r *Renderer) patternContentUsesPagePattern(content PatternContent) bool {
 		if id == "" {
 			return false
 		}
+		raw, _ := resourceValue(r.drawParams, id)
+		if raw == nil || seenDrawParams[raw] {
+			return false
+		}
+		if seenDrawParams == nil {
+			seenDrawParams = make(map[*DrawParam]bool)
+		}
+		seenDrawParams[raw] = true
+		defer delete(seenDrawParams, raw)
 		dp := r.drawParamDefaults(id, nil)
 		if dp == nil {
 			return false
 		}
 		return hasPagePattern(dp.FillColor) || hasPagePattern((*FillColor)(dp.StrokeColor))
 	}
-	checkSeq = func(seq func(func(GraphicObject) bool)) bool {
-		for member := range seq {
+	checkSeq = func(items iter.Seq[GraphicObject]) bool {
+		for member := range items {
 			switch member.Type {
 			case "PathObject":
 				if hasPagePattern(member.PathObject.FillColor) || hasPagePattern((*FillColor)(member.PathObject.StrokeColor)) || checkDrawParam(member.PathObject.DrawParam) {
@@ -728,8 +774,11 @@ func (r *Renderer) patternContentUsesPagePattern(content PatternContent) bool {
 					return true
 				}
 			case "CompositeObject":
+				if checkDrawParam(member.CompositeObject.DrawParam) {
+					return true
+				}
 				if member.CompositeObject.ResourceID != "" {
-					if child := r.compositeDefinition(member.CompositeObject.ResourceID); child != nil && !seen[child] {
+					if child := r.compositeDefinition(member.CompositeObject.ResourceID); child != nil && !outer[child] && !seen[child] {
 						if seen == nil {
 							seen = make(map[*CompositeGraphicUnit]bool)
 						}
@@ -745,7 +794,7 @@ func (r *Renderer) patternContentUsesPagePattern(content PatternContent) bool {
 		}
 		return false
 	}
-	return checkSeq(content.objects())
+	return checkSeq(seq)
 }
 
 // buildPath 解析路径并返回Canvas Path

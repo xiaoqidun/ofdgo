@@ -428,7 +428,7 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 	return report, err
 }
 
-// ConvertToOutput 通过输出事务将输入文档原子转换写出至目标，失败或取消时自动回滚事务
+// ConvertToOutput 通过输出事务将输入文档原子转换写出至目标，失败、取消或跳过无改动输出时自动回滚事务
 // 入参: ctx 取消上下文, input 输入源, target 输出事务目标, options 转换选项
 // 返回: ConvertReport 转换报告, error 转换或提交错误
 func ConvertToOutput(ctx context.Context, input *Input, target Output, options ConvertOptions) (report ConvertReport, err error) {
@@ -445,8 +445,9 @@ func ConvertToOutput(ctx context.Context, input *Input, target Output, options C
 	if err != nil {
 		return report, err
 	}
+	aborted := false
 	defer func() {
-		if err != nil {
+		if err != nil && !aborted {
 			err = errors.Join(err, tx.Abort())
 		}
 	}()
@@ -455,6 +456,11 @@ func ConvertToOutput(ctx context.Context, input *Input, target Output, options C
 		return report, err
 	}
 	if err = ctx.Err(); err != nil {
+		return report, err
+	}
+	if report.Unchanged && report.Bytes == 0 {
+		aborted = true
+		err = tx.Abort()
 		return report, err
 	}
 	err = tx.Commit()

@@ -36,7 +36,7 @@ func Subsettable(sfnt *SFNT) bool {
 			return false
 		}
 		font, err := readType2Font(sfnt.Tables["CFF "])
-		if err == nil {
+		if err == nil && !font.cid {
 			return len(font.chars) == int(sfnt.NumGlyphs())
 		}
 		cid, err := readCIDSubsetFont(sfnt.Tables["CFF "])

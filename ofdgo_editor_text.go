@@ -312,15 +312,10 @@ func (e *Editor) StyleText(page int, ids []string, style TextStyle) (err error) 
 	if err != nil {
 		return err
 	}
-	count, maximum := len(e.resources), e.maxID
-	ready := e.source != nil && e.source.idsReady
+	rollback := e.snapshotResources()
 	defer func() {
 		if err != nil {
-			clear(e.resources[count:])
-			e.resources, e.maxID = e.resources[:count], maximum
-			if e.source != nil {
-				e.source.idsReady = ready
-			}
+			e.restoreResources(rollback)
 		}
 	}()
 	updates, err := e.styleTextObjects(objects, style)
@@ -356,15 +351,10 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 		}
 		return e.updateObjects(page, []GraphicObject{object}, true)
 	}
-	count, maximum := len(e.resources), e.maxID
-	ready := e.source != nil && e.source.idsReady
+	rollback := e.snapshotResources()
 	defer func() {
 		if err != nil {
-			clear(e.resources[count:])
-			e.resources, e.maxID = e.resources[:count], maximum
-			if e.source != nil {
-				e.source.idsReady = ready
-			}
+			e.restoreResources(rollback)
 		}
 	}()
 	reflow := style.Reflow

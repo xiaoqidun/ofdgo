@@ -88,21 +88,37 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		}
 		pos += 16
 	}
-	if existingTables["CFF "] != nil {
+	var headUnits uint16
+	missingHead := existingTables["head"] == nil
+	if !missingHead {
+		head := existingTables["head"]
+		if len(head) > 54 {
+			head = head[:54]
+			existingTables["head"] = head
+			malformedDirectory = true
+		}
+		if len(head) == 54 {
+			if u := binary.BigEndian.Uint16(head[18:20]); u >= 16 && u <= 16384 {
+				headUnits = u
+			} else {
+				missingHead = true
+			}
+		} else {
+			missingHead = true
+		}
+	}
+	rawCFF := existingTables["CFF "]
+	if rawCFF != nil {
 		isCFFSfnt = true
-		sanitized, err := SanitizeCFF(existingTables["CFF "])
+		sanitized, err := SanitizeCFF(rawCFF)
 		if err != nil {
 			return false, data, nil, false, err
 		}
-		var units uint16
-		if head := existingTables["head"]; len(head) >= 20 {
-			units = binary.BigEndian.Uint16(head[18:20])
-		}
-		normalized, err := NormalizeCFFCharstringsAt(sanitized, units)
+		normalized, err := NormalizeCFFCharstringsAt(sanitized, headUnits)
 		if err != nil {
 			return false, data, nil, false, err
 		}
-		if !bytes.Equal(normalized, existingTables["CFF "]) {
+		if !bytes.Equal(normalized, rawCFF) {
 			existingTables["CFF "] = normalized
 			malformedDirectory = true
 		}
@@ -119,17 +135,6 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		existingTables["OS/2"] = os2
 		malformedDirectory = true
 	}
-	missingHead := existingTables["head"] == nil
-	if !missingHead {
-		head := existingTables["head"]
-		if len(head) > 54 {
-			existingTables["head"] = head[:54]
-			malformedDirectory = true
-		}
-		if len(existingTables["head"]) != 54 || binary.BigEndian.Uint16(existingTables["head"][18:20]) == 0 {
-			missingHead = true
-		}
-	}
 	missingMaxp := existingTables["maxp"] == nil
 	missingHhea := existingTables["hhea"] == nil
 	missingHmtx := existingTables["hmtx"] == nil
@@ -142,11 +147,16 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 	}
 	missingName := existingTables["name"] == nil
 	missingPost := existingTables["post"] == nil
-	var numGlyphs uint16 = 0
+	var numGlyphs uint16
 	if !missingMaxp {
 		maxp := existingTables["maxp"]
 		if len(maxp) >= 6 {
 			numGlyphs = binary.BigEndian.Uint16(maxp[4:6])
+		}
+		if numGlyphs == 0 ||
+			isCFFSfnt && (len(maxp) != 6 || binary.BigEndian.Uint32(maxp[0:4]) != 0x00005000) ||
+			!isCFFSfnt && (len(maxp) < 32 || binary.BigEndian.Uint32(maxp[0:4]) != 0x00010000) {
+			missingMaxp = true
 		}
 	}
 	if numGlyphs == 0 && isCFFSfnt {
@@ -159,6 +169,9 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 				}
 			}
 		}
+	}
+	if numGlyphs == 0 && !isCFFSfnt {
+		numGlyphs = inferTrueTypeNumGlyphs(existingTables, !missingHead)
 	}
 	if numGlyphs == 0 {
 		numGlyphs = 255
@@ -183,19 +196,39 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 			}
 		}
 	}
+	if missingHhea && !missingHmtx {
+		hmtx := existingTables["hmtx"]
+		expectHmtx := int(numGlyphs) * 4
+		if len(hmtx) < expectHmtx {
+			missingHmtx = true
+		} else if len(hmtx) > expectHmtx {
+			existingTables["hmtx"] = hmtx[:expectHmtx]
+			malformedDirectory = true
+		}
+	}
+	if missingHmtx && !missingHhea && len(existingTables["hhea"]) < 36 {
+		missingHhea = true
+	}
 	if !missingPost && hasBadPostTable(existingTables["post"], numGlyphs, !isCFFSfnt) {
 		missingPost = true
 	}
 	if !fixCmap && !missingHead && !missingMaxp && !missingHhea && !missingHmtx &&
-		!missingOS2 && !missingCmap && !missingName && !missingPost && !malformedDirectory {
-		return false, data, nil, false, nil
+		!missingOS2 && !(missingName && fixName) && !missingPost && !malformedDirectory {
+		return false, data, nil, missingCmap, nil
 	}
 	newTables := make(map[string][]byte, len(existingTables))
 	for k, v := range existingTables {
 		newTables[k] = v
 	}
+	unitsPerEm := headUnits
 	if missingHead {
-		newTables["head"] = buildHeadTable(1000)
+		unitsPerEm = 1000
+		if isCFFSfnt && newTables["CFF "] != nil {
+			if u := inferCFFUnitsPerEm(newTables["CFF "]); u != 0 {
+				unitsPerEm = u
+			}
+		}
+		newTables["head"] = buildHeadTable(unitsPerEm)
 	}
 	if missingMaxp {
 		if isCFFSfnt {
@@ -203,9 +236,6 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		} else {
 			newTables["maxp"] = buildTrueTypeMaxpTable(numGlyphs)
 		}
-	}
-	if missingHhea {
-		newTables["hhea"] = buildHheaTable(numGlyphs)
 	}
 	if missingHmtx {
 		var defWidths []uint16
@@ -215,15 +245,24 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 			}
 		}
 		if len(defWidths) == 0 {
+			defaultWidth := unitsPerEm / 2
 			defWidths = make([]uint16, numGlyphs)
 			for i := range defWidths {
-				defWidths[i] = 500
+				defWidths[i] = defaultWidth
 			}
 		}
 		newTables["hmtx"] = buildHmtxTable(defWidths)
+		if !missingHhea {
+			hhea := bytes.Clone(newTables["hhea"])
+			binary.BigEndian.PutUint16(hhea[34:36], numGlyphs)
+			newTables["hhea"] = hhea
+		}
 	}
-	ascender := int16(800)
-	descender := int16(-200)
+	if missingHhea {
+		maxWidth := maxHmtxAdvanceWidth(newTables["hmtx"], numGlyphs)
+		newTables["hhea"] = buildHheaTableForUnits(numGlyphs, unitsPerEm, maxWidth)
+	}
+	ascender, descender := defaultVerticalMetrics(unitsPerEm)
 	if hhea, ok := newTables["hhea"]; ok && len(hhea) >= 10 {
 		ascender = int16(binary.BigEndian.Uint16(hhea[4:6]))
 		descender = int16(binary.BigEndian.Uint16(hhea[6:8]))
@@ -237,7 +276,7 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 			mapping = ParseCmapMappings(newTables["cmap"])
 		}
 		if len(mapping) == 0 && isCFFSfnt {
-			mapping = getCmapFromCFF(newTables["CFF "], int(numGlyphs))
+			mapping = getCmapFromCFF(rawCFF, int(numGlyphs))
 		}
 		if mapping == nil {
 			mapping = make(map[rune]uint16, numGlyphs)
@@ -256,6 +295,69 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		return false, data, nil, missingCmap, err
 	}
 	return true, finalData, mapping, missingCmap, nil
+}
+
+// inferCFFUnitsPerEm 从CFF表顶层字典的FontMatrix计算设计单位
+// 入参: cffData CFF表数据
+// 返回: uint16 设计单位，无法解析时返回0
+func inferCFFUnitsPerEm(cffData []byte) uint16 {
+	if len(cffData) < 4 || int(cffData[2]) >= len(cffData) {
+		return 0
+	}
+	headerEnd := int(cffData[2])
+	_, nameSize := getCFFIndexCount(cffData, headerEnd)
+	if nameSize == 0 {
+		return 0
+	}
+	topData, _ := getCFFIndexData(cffData, headerEnd+nameSize)
+	if topData == nil {
+		return 0
+	}
+	top, err := readCFFDict(topData)
+	if err != nil {
+		return 0
+	}
+	matrix, err := readCFFMatrix(top, [6]float64{0.001, 0, 0, 0.001, 0, 0})
+	if err != nil {
+		return 0
+	}
+	return cffUnitsPerEm(matrix)
+}
+
+// inferTrueTypeNumGlyphs 依次从loca、hhea与hmtx推导TrueType字形总数
+// 入参: tables 字体表集合, validHead head表是否有效
+// 返回: uint16 推导出的字形总数，无法推导时返回0
+func inferTrueTypeNumGlyphs(tables map[string][]byte, validHead bool) uint16 {
+	if validHead {
+		if head, loca := tables["head"], tables["loca"]; len(head) >= 54 && len(loca) > 0 {
+			switch binary.BigEndian.Uint16(head[50:52]) {
+			case 0:
+				if n := len(loca)/2 - 1; n >= 1 && n <= 0xFFFF {
+					return uint16(n)
+				}
+			case 1:
+				if n := len(loca)/4 - 1; n >= 1 && n <= 0xFFFF {
+					return uint16(n)
+				}
+			}
+		}
+	}
+	if hhea := tables["hhea"]; len(hhea) >= 36 {
+		if numMetrics := binary.BigEndian.Uint16(hhea[34:36]); numMetrics > 0 {
+			if hmtx := tables["hmtx"]; len(hmtx) >= int(numMetrics)*4 {
+				if n := int(numMetrics) + (len(hmtx)-int(numMetrics)*4)/2; n <= 0xFFFF {
+					return uint16(n)
+				}
+			}
+			return numMetrics
+		}
+	}
+	if hmtx := tables["hmtx"]; len(hmtx) >= 4 {
+		if n := len(hmtx) / 4; n >= 1 && n <= 0xFFFF {
+			return uint16(n)
+		}
+	}
+	return 0
 }
 
 // hasBadPostTable 检查post表的版本、长度及字形数量是否存在已知不兼容

@@ -768,10 +768,10 @@ func (a *Attachments) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error
 func (a Attachment) FileName() string {
 	name := path.Base(strings.ReplaceAll(a.Name, "\\", "/"))
 	file := path.Base(strings.ReplaceAll(a.FileLoc, "\\", "/"))
-	if name == "." || name == "/" || path.Ext(name) == "" && path.Ext(file) != "" {
+	if name == "." || name == ".." || name == "/" || path.Ext(name) == "" && file != "." && file != ".." && file != "/" && path.Ext(file) != "" {
 		name = file
 	}
-	if name == "." || name == "/" {
+	if name == "." || name == ".." || name == "/" {
 		name = "attachment"
 	}
 	return strings.Map(func(r rune) rune {

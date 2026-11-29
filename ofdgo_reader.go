@@ -437,6 +437,51 @@ func readHeaderPrefix(reader io.Reader, buf []byte) (int, error) {
 	return total, nil
 }
 
+// isXMLSpace 判断字节是否为XML空白字符
+// 入参: b 待检字节
+// 返回: bool 是否为空白字符
+func isXMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// matchXMLTagPrefix 判断指定位置是否以目标XML标签名开头且紧跟合法分隔符
+// 入参: data XML字节, pos 起始偏移, tag 目标标签前缀
+// 返回: bool 是否匹配
+func matchXMLTagPrefix(data []byte, pos int, tag []byte) bool {
+	if !bytes.HasPrefix(data[pos:], tag) {
+		return false
+	}
+	next := pos + len(tag)
+	return next < len(data) && (data[next] == '>' || data[next] == '/' || isXMLSpace(data[next]))
+}
+
+// scanXMLTagEnd 扫描XML起始标签直至闭合右尖括号，感知属性值引号
+// 入参: data XML字节, pos 标签名后起始偏移
+// 返回: int 闭合后的下一偏移, bool 是否自闭合, bool 是否扫描成功
+func scanXMLTagEnd(data []byte, pos int) (int, bool, bool) {
+	for i := pos; i < len(data); i++ {
+		switch data[i] {
+		case '"', '\'':
+			quote := data[i]
+			i++
+			for i < len(data) && data[i] != quote {
+				if data[i] == '<' {
+					return 0, false, false
+				}
+				i++
+			}
+			if i >= len(data) {
+				return 0, false, false
+			}
+		case '<':
+			return 0, false, false
+		case '>':
+			return i + 1, i > pos && data[i-1] == '/', true
+		}
+	}
+	return 0, false, false
+}
+
 // scanFastPageHeader 快速判断前导字节是否已包含完整页面头部以及是否为空头部
 // 入参: head 页面前导XML字节
 // 返回: bool 是否已涵盖完整头部, bool 是否不含Area/Template/PageRes
@@ -444,26 +489,117 @@ func scanFastPageHeader(head []byte) (bool, bool) {
 	if len(head) == 0 || bytes.Contains(head, []byte("<!")) {
 		return false, false
 	}
-	cut := -1
-	for _, marker := range [][]byte{[]byte("<ofd:Content"), []byte("<Content"), []byte("</ofd:Page"), []byte("</Page")} {
-		if idx := bytes.Index(head, marker); idx >= 0 && (cut < 0 || idx < cut) {
-			next := idx + len(marker)
-			if next < len(head) && (head[next] == '>' || head[next] == ' ' || head[next] == '\t' || head[next] == '\r' || head[next] == '\n' || head[next] == '/') {
-				cut = idx
-			}
+	pos := 0
+	if bytes.HasPrefix(head, []byte{0xEF, 0xBB, 0xBF}) {
+		pos = 3
+	}
+	for pos < len(head) && isXMLSpace(head[pos]) {
+		pos++
+	}
+	if bytes.HasPrefix(head[pos:], []byte("<?xml")) && pos+5 < len(head) && isXMLSpace(head[pos+5]) {
+		end := bytes.Index(head[pos+5:], []byte("?>"))
+		if end < 0 {
+			return false, false
+		}
+		pos += 5 + end + 2
+		for pos < len(head) && isXMLSpace(head[pos]) {
+			pos++
 		}
 	}
-	if cut < 0 {
+	var contentTag, endPageTag []byte
+	switch {
+	case matchXMLTagPrefix(head, pos, []byte("<ofd:Page")):
+		contentTag = []byte("<ofd:Content")
+		endPageTag = []byte("</ofd:Page")
+		pos += len("<ofd:Page")
+	case matchXMLTagPrefix(head, pos, []byte("<Page")):
+		contentTag = []byte("<Content")
+		endPageTag = []byte("</Page")
+		pos += len("<Page")
+	default:
 		return false, false
 	}
-	prefix := head[:cut]
-	if !bytes.Contains(prefix, []byte("<ofd:Page")) && !bytes.Contains(prefix, []byte("<Page")) {
+	nextPos, selfClosing, ok := scanXMLTagEnd(head, pos)
+	if !ok || selfClosing {
 		return false, false
 	}
-	if !bytes.Contains(prefix, []byte("Area")) && !bytes.Contains(prefix, []byte("Template")) && !bytes.Contains(prefix, []byte("PageRes")) {
-		return true, true
+	pos = nextPos
+	depth := 1
+	hasChild := false
+	for pos < len(head) {
+		if depth == 1 {
+			for pos < len(head) && isXMLSpace(head[pos]) {
+				pos++
+			}
+			if pos >= len(head) || head[pos] != '<' {
+				return false, false
+			}
+		} else {
+			rel := bytes.IndexByte(head[pos:], '<')
+			if rel < 0 {
+				return false, false
+			}
+			pos += rel
+		}
+		if pos+1 >= len(head) || head[pos+1] == '?' || head[pos+1] == '!' {
+			return false, false
+		}
+		if head[pos+1] == '/' {
+			if depth == 1 {
+				if !bytes.HasPrefix(head[pos:], endPageTag) {
+					return false, false
+				}
+				end := pos + len(endPageTag)
+				for end < len(head) && isXMLSpace(head[end]) {
+					end++
+				}
+				if end < len(head) && head[end] == '>' {
+					return true, !hasChild
+				}
+				return false, false
+			}
+			end := pos + 2
+			if end >= len(head) || isXMLSpace(head[end]) || head[end] == '>' || head[end] == '<' || head[end] == '/' {
+				return false, false
+			}
+			for end < len(head) && head[end] != '>' {
+				if head[end] == '<' || head[end] == '"' || head[end] == '\'' {
+					return false, false
+				}
+				end++
+			}
+			if end >= len(head) {
+				return false, false
+			}
+			depth--
+			pos = end + 1
+			continue
+		}
+		if depth == 1 && matchXMLTagPrefix(head, pos, contentTag) {
+			endPos, _, ok := scanXMLTagEnd(head, pos+len(contentTag))
+			if !ok || bytes.Contains(head[pos+len(contentTag):endPos], []byte("xmlns")) {
+				return false, false
+			}
+			return true, !hasChild
+		}
+		hasChild = true
+		nameEnd := pos + 1
+		for nameEnd < len(head) && !isXMLSpace(head[nameEnd]) && head[nameEnd] != '>' && head[nameEnd] != '/' && head[nameEnd] != '<' {
+			nameEnd++
+		}
+		if nameEnd == pos+1 || nameEnd >= len(head) {
+			return false, false
+		}
+		endPos, childSelfClosing, ok := scanXMLTagEnd(head, nameEnd)
+		if !ok {
+			return false, false
+		}
+		if !childSelfClosing {
+			depth++
+		}
+		pos = endPos
 	}
-	return true, false
+	return false, false
 }
 
 // sameByteSlice 判断两个字节切片是否引用同一段内存和长度，用于识别内存文件覆盖
@@ -616,6 +752,32 @@ func cloneBookmarks(bookmarks []Bookmark) []Bookmark {
 	return result
 }
 
+// cloneExtensions 深拷贝扩展项切片及其属性、扩展数据与节点属性切片
+// 入参: extensions 原扩展项列表
+// 返回: []Extension 独立副本
+func cloneExtensions(extensions []Extension) []Extension {
+	if extensions == nil {
+		return nil
+	}
+	result := make([]Extension, len(extensions))
+	for i, ext := range extensions {
+		ext.Property = slices.Clone(ext.Property)
+		ext.ExtendData = slices.Clone(ext.ExtendData)
+		ext.order = slices.Clone(ext.order)
+		if ext.Data != nil {
+			data := make([]ExtensionData, len(ext.Data))
+			for j, item := range ext.Data {
+				item.Attr = slices.Clone(item.Attr)
+				item.namespaces = slices.Clone(item.namespaces)
+				data[j] = item
+			}
+			ext.Data = data
+		}
+		result[i] = ext
+	}
+	return result
+}
+
 // cloneDocument 深拷贝文档结构，保留权限声明标记并隔离全部切片与指针字段
 // 入参: doc 原文档结构
 // 返回: *Document 独立副本
@@ -642,23 +804,7 @@ func cloneDocument(doc *Document) *Document {
 		copied.Attachments.Attachment = attachments
 	}
 	copied.CustomTags.CustomTag = slices.Clone(doc.CustomTags.CustomTag)
-	if doc.Extensions.Extension != nil {
-		extensions := make([]Extension, len(doc.Extensions.Extension))
-		for i, ext := range doc.Extensions.Extension {
-			ext.Property = slices.Clone(ext.Property)
-			ext.ExtendData = slices.Clone(ext.ExtendData)
-			if ext.Data != nil {
-				data := make([]ExtensionData, len(ext.Data))
-				for j, item := range ext.Data {
-					item.Attr = slices.Clone(item.Attr)
-					data[j] = item
-				}
-				ext.Data = data
-			}
-			extensions[i] = ext
-		}
-		copied.Extensions.Extension = extensions
-	}
+	copied.Extensions.Extension = cloneExtensions(doc.Extensions.Extension)
 	return &copied
 }
 
@@ -1058,12 +1204,12 @@ func (r *Reader) PageAreasContext(ctx context.Context, pages []Page) ([]PageArea
 				store.mu.RLock()
 			}
 		}
-		if content.Area != (PageArea{}) {
+		if strings.TrimSpace(content.Area.PhysicalBox) != "" {
 			areas[i] = content.Area
 			continue
 		}
 		if !hasTemplates || len(content.Template) == 0 {
-			areas[i] = defaultArea
+			areas[i] = mergePageArea(content.Area, defaultArea)
 			continue
 		}
 		if store != nil {
@@ -1393,7 +1539,7 @@ func (r *Reader) ExtensionsContext(ctx context.Context) ([]Extension, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return doc.Extensions.Extension, nil
+	return cloneExtensions(doc.Extensions.Extension), nil
 }
 
 // UnmarshalXML 按文档命名空间读取页面列表，跳过其他文档结构和扩展

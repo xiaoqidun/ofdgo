@@ -133,7 +133,7 @@ func (r *Renderer) PositionText(object TextObject, state RenderState) (*Position
 // 返回: *PositionedText 定位结果, error 字体或几何错误
 func (r *Renderer) positionText(object TextObject, state RenderState, contentOnly bool) (*PositionedText, error) {
 	size := object.Size
-	if size == 0 {
+	if !finite(size) || size <= 0 {
 		size = 3.5
 	}
 	effectiveObj := object
@@ -157,7 +157,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 		return nil, err
 	}
 	horizontal := object.HScale
-	if horizontal == 0 {
+	if !finite(horizontal) || horizontal <= 0 {
 		horizontal = 1
 	}
 	id := object.Font
@@ -214,10 +214,10 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 	}
 	ascent, descent, _ := metrics.VerticalMetrics()
 	unit := size / float64(metrics.UnitsPerEm())
-	recoverBaseline := len(object.TextCode) > 0 && object.TextCode[0].Y == ""
-	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
+	origCodes := object.TextCode
+	object.TextCode = textCodeOrigins(origCodes, float64(ascent)*unit)
 	effectiveObj.TextCode = object.TextCode
-	if recoverBaseline {
+	if len(object.TextCode) > 0 && &object.TextCode[0] != &origCodes[0] {
 		if text := effectiveObj.Text(); text != result.Run.Text {
 			result.Run.Text = text
 			if !contentOnly {

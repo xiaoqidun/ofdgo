@@ -426,8 +426,8 @@ func (p *pdfImporter) collectRenditions() error {
 		}
 		opened = pdfgo.OpenAction{}
 	}
-	if opened.Action != nil {
-		if err := collect(opened.Action); err != nil {
+	if entry := opened.Entry(); entry != nil {
+		if err := collect(entry); err != nil {
 			return err
 		}
 	}
@@ -448,7 +448,7 @@ func (p *pdfImporter) collectRenditions() error {
 		}
 		for _, trigger := range triggers {
 			if trigger.Event == "O" {
-				if err := collect(trigger.Action); err != nil {
+				if err := collect(trigger.Entry()); err != nil {
 					return err
 				}
 			}
@@ -482,7 +482,7 @@ func (p *pdfImporter) collectRenditions() error {
 			}
 			for _, trigger := range triggers {
 				if trigger.Event == "PO" || trigger.Event == "U" && flags&64 == 0 && annotation.Subtype != "Widget" {
-					if err := collect(trigger.Action); err != nil {
+					if err := collect(trigger.Entry()); err != nil {
 						return err
 					}
 				}

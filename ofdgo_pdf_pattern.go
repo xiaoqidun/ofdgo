@@ -73,6 +73,7 @@ type pdfPatternCellKey struct {
 	source                *pdfgo.TilingPattern
 	base                  pdfgo.Paint
 	matrix                pdfgo.Matrix
+	patternOffset         pdfgo.Point
 	dpi                   float64
 	editor                *Editor
 	space                 *pdfgo.ColorSpace
@@ -205,7 +206,7 @@ func (p *pdfImporter) tilingPattern(source *pdfgo.TilingPattern, base pdfgo.Pain
 	if p.patternCells == nil {
 		p.patternCells = resourceCache[pdfPatternCellKey, pdfPatternCell](p.resources, pdfPatternCellLimit)
 	}
-	key := pdfPatternCellKey{source: source, matrix: p.matrix, dpi: p.rasterDPI, editor: p.editor, space: p.compositeSpace, pageWidth: p.pageWidth, pageHeight: p.pageHeight}
+	key := pdfPatternCellKey{source: source, matrix: p.matrix, patternOffset: p.patternOffset, dpi: p.rasterDPI, editor: p.editor, space: p.compositeSpace, pageWidth: p.pageWidth, pageHeight: p.pageHeight}
 	if source.PaintType == 2 {
 		base.Tiling, base.Axial, base.Radial, base.Mesh, base.Function, base.Shading = nil, nil, nil, nil, nil, nil
 		base.Alpha = 1
@@ -326,6 +327,7 @@ func (p *pdfImporter) foldDensePattern(source *pdfgo.TilingPattern, cell pdfImpo
 		renderDPI = 1
 	}
 	renderCell := cell
+	defer p.mergeReferences(&renderCell)
 	renderCell.rasterDPI = renderDPI
 	renderCell.objects = nil
 	viewport := Box{W: spanW * unit, H: spanH * unit}
@@ -469,6 +471,60 @@ func (p *pdfImporter) densePatternPageBounds(source *pdfgo.TilingPattern, box pd
 	return box, nil
 }
 
+// translatePatternTileObject 克隆并平移重叠平铺单元中的对象，同步平移直接页面相对底纹变换
+// 入参: object 单元图形对象, dx 横向位移, dy 纵向位移
+// 返回: GraphicObject 独立平移后的对象, error 几何或底纹变换解析错误
+func translatePatternTileObject(object GraphicObject, dx, dy float64) (GraphicObject, error) {
+	copied := cloneEditorData(object)
+	translated, err := transformEditorObject(copied, dx, dy, 1)
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	if dx == 0 && dy == 0 {
+		return translated, nil
+	}
+	translateColor := func(color *FillColor) error {
+		if color == nil || color.Pattern == nil || color.Pattern.RelativeTo != "Page" {
+			return nil
+		}
+		if color.Pattern.CTM == "" {
+			color.Pattern.CTM = pdfNumbers(1, 0, 0, 1, dx, dy)
+			return nil
+		}
+		values := parseFloats(color.Pattern.CTM)
+		if len(values) != 6 {
+			return fmt.Errorf("invalid pattern CTM %q", color.Pattern.CTM)
+		}
+		values[4] += dx
+		values[5] += dy
+		color.Pattern.CTM = pdfNumbers(values...)
+		return nil
+	}
+	switch translated.Type {
+	case "PathObject", "Path":
+		if err := translateColor(translated.PathObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := translateColor((*FillColor)(translated.PathObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	case "TextObject", "Text":
+		if err := translateColor(translated.TextObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := translateColor((*FillColor)(translated.TextObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	case "ImageObject":
+		if translated.ImageObject.Border != nil {
+			if err := translateColor((*FillColor)(translated.ImageObject.Border.BorderColor)); err != nil {
+				return GraphicObject{}, err
+			}
+		}
+	}
+	return translated, nil
+}
+
 // buildTilingPattern 保留PDF图案单元与页面坐标之间的仿射关系
 // 入参: source 平铺图案, base 无色图案基色
 // 返回: *Pattern OFD图案, error 转换错误
@@ -504,7 +560,10 @@ func (p *pdfImporter) buildTilingPattern(source *pdfgo.TilingPattern, base pdfgo
 	}
 	localToPDF := pdfgo.Matrix{1 / unit, 0, 0, -1 / unit, box.XMin, box.YMax}
 	m := p.matrix.Mul(source.Matrix).Mul(localToPDF)
-	pattern := &Pattern{Width: math.Min(width, xstep) * unit, Height: math.Min(height, ystep) * unit, XStep: xstep * unit, YStep: ystep * unit, RelativeTo: "Page", CTM: pdfNumbers(m[:]...)}
+	pageM := m
+	pageM[4] += p.patternOffset.X
+	pageM[5] += p.patternOffset.Y
+	pattern := &Pattern{Width: math.Min(width, xstep) * unit, Height: math.Min(height, ystep) * unit, XStep: xstep * unit, YStep: ystep * unit, RelativeTo: "Page", CTM: pdfNumbers(pageM[:]...)}
 	repeatWidth, repeatHeight := width, height
 	if continuousX {
 		pattern.Width, pattern.XStep, repeatWidth = width*unit, width*unit, xstep
@@ -516,7 +575,9 @@ func (p *pdfImporter) buildTilingPattern(source *pdfgo.TilingPattern, base pdfgo
 		p.patternOrigins = make(map[*Pattern]pdfObjectOrigin)
 	}
 	cell := *p
+	defer p.mergeReferences(&cell)
 	cell.matrix = pdfgo.Matrix{unit, 0, 0, -unit, -box.XMin * unit, box.YMax * unit}
+	cell.patternOffset = pdfgo.Point{}
 	cell.pageWidth, cell.pageHeight = width*unit, height*unit
 	cell.rasterDPI *= m.MaxScale()
 	if !finite(cell.rasterDPI) || cell.rasterDPI < 0 {
@@ -619,7 +680,7 @@ func (p *pdfImporter) buildTilingPattern(source *pdfgo.TilingPattern, base pdfgo
 							if b.W > 0 && b.H > 0 && (b.X+dx+b.W < 0 || b.Y+dy+b.H < 0 || b.X+dx > pattern.Width || b.Y+dy > pattern.Height) {
 								continue
 							}
-							translated, err := transformEditorObject(object, dx, dy, 1)
+							translated, err := translatePatternTileObject(object, dx, dy)
 							if err != nil {
 								return nil, err
 							}

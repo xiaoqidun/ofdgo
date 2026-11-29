@@ -519,14 +519,23 @@ func inheritedEncryptionOptions(record encryptionRecord, seed encryptionSeed, cr
 			return nil
 		}
 		options.UserName, options.UserType, options.Password = seed.Users[0].Name, seed.Users[0].Role, bytes.Clone(credential.Password)
-		return options
+	} else {
+		for _, user := range seed.Users {
+			certificate, err := decodeEncryptionBase64(user.Certificate)
+			if err != nil || len(certificate) == 0 {
+				return nil
+			}
+			options.Recipients = append(options.Recipients, EncryptionRecipient{UserName: user.Name, UserType: user.Role, Certificate: certificate})
+		}
 	}
-	for _, user := range seed.Users {
-		certificate, err := decodeEncryptionBase64(user.Certificate)
-		if err != nil || len(certificate) == 0 {
+	if err := validateEncryptionOptions(*options); err != nil {
+		clear(options.Password)
+		return nil
+	}
+	for _, recipient := range options.Recipients {
+		if _, err := ParseEncryptionCertificate(recipient.Certificate); err != nil {
 			return nil
 		}
-		options.Recipients = append(options.Recipients, EncryptionRecipient{UserName: user.Name, UserType: user.Role, Certificate: certificate})
 	}
 	return options
 }

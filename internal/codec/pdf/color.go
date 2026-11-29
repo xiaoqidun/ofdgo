@@ -67,7 +67,14 @@ func NativePaint(paint pdfgo.Paint, space *pdfgo.ColorSpace, intent pdfgo.Name) 
 	if paint.Colorant == nil {
 		return nil, [4]bool{}, nil
 	}
-	result, err := paint.Colorant.Space.ResolveInGroup(paint.Colorant.Tints, &pdfgo.ColorantDevice{Space: space}, space, intent, false)
+	if space == nil {
+		return nil, [4]bool{}, fmt.Errorf("invalid native colorant device")
+	}
+	device, err := pdfgo.NewColorantDevice(space, nil)
+	if err != nil {
+		return nil, [4]bool{}, err
+	}
+	result, err := paint.Colorant.Space.ResolveInGroup(paint.Colorant.Tints, device, space, intent, false)
 	if err != nil || len(result.Alternates) != 0 {
 		return nil, [4]bool{}, err
 	}
@@ -233,10 +240,10 @@ func CompositeKnockout(target *CompositePixel, initial, source CompositePixel) e
 // 返回: error 像素错误
 func CompositeKnockoutFast(target *CompositePixel, initial, source CompositePixel) error {
 	f := source.Shape
-	if f == 0 {
+	if f == 0 && source.Effect == 0 {
 		return nil
 	}
-	if !(f >= 0 && f <= 1 && target.Alpha >= 0 && target.Alpha <= 1 && target.Shape >= 0 && target.Shape <= 1 && target.Effect >= 0 && target.Effect <= 1 && initial.Alpha >= 0 && initial.Alpha <= 1 && initial.Shape >= 0 && initial.Shape <= 1 && initial.Effect >= 0 && initial.Effect <= 1 && source.Alpha >= 0 && source.Alpha <= 1 && source.Effect >= 0 && source.Effect <= 1) {
+	if !(f >= 0 && f <= 1 && target.Alpha >= 0 && target.Alpha <= 1 && target.Shape >= 0 && target.Shape <= 1 && target.Effect >= 0 && target.Effect <= 1 && initial.Alpha >= 0 && initial.Alpha <= 1 && initial.Shape >= 0 && initial.Shape <= 1 && initial.Effect >= 0 && initial.Effect <= 1 && source.Alpha >= 0 && source.Alpha <= 1 && source.Effect >= 0 && source.Effect <= f) {
 		return CompositeKnockout(target, initial, source)
 	}
 	invF := 1 - f
@@ -283,8 +290,41 @@ func CompositeKnockoutFast(target *CompositePixel, initial, source CompositePixe
 		alpha = 1
 	}
 	target.Alpha = alpha
-	target.Effect = target.Effect*invF + source.Effect
-	target.Shape += f * (1 - target.Shape)
+	effect := target.Effect*invF + source.Effect
+	if effect < 0 {
+		effect = 0
+	} else if effect > 1 {
+		effect = 1
+	}
+	shape := target.Shape*invF + f
+	if shape < 0 {
+		shape = 0
+	} else if shape > 1 {
+		shape = 1
+	}
+	target.Effect = effect
+	target.Shape = shape
+	return nil
+}
+
+// validateCompositePixel 校验透明组像素分量与参数范围，零透明度不读取未定义颜色
+// 入参: pixel 待校验像素, components 通道数量, checkShapeEffect 是否校验形状与有效透明度
+// 返回: error 数值越界或非法错误
+func validateCompositePixel(pixel CompositePixel, components int, checkShapeEffect bool) error {
+	if checkShapeEffect && (!(pixel.Shape >= 0 && pixel.Shape <= 1) || !(pixel.Effect >= 0 && pixel.Effect <= 1)) {
+		return fmt.Errorf("invalid colorant pixel")
+	}
+	if components == 0 || !(pixel.Alpha >= 0 && pixel.Alpha <= 1) {
+		return fmt.Errorf("invalid colorant pixel")
+	}
+	if pixel.Alpha != 0 {
+		for c := range components {
+			v := pixel.Values[c]
+			if !(v >= 0 && v <= 1) {
+				return fmt.Errorf("invalid colorant pixel component")
+			}
+		}
+	}
 	return nil
 }
 
@@ -310,7 +350,9 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 		return nil
 	}
 	components, parentComponents := space.Components(), parent.Components()
+	sameSpace := space.Equal(parent)
 	var target pdfgo.ColorantPixel
+	var zero, cg [4]float64
 	var previous, previousInitial, previousResult, composed CompositePixel
 	var previousAlpha float64
 	ready := false
@@ -338,11 +380,36 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 			target.Alpha = pixels[i].Alpha
 			target.Shape = pixels[i].Shape
 			target.Effect = pixels[i].Effect
-			if err := compositor.Composite(&target,
-				pdfgo.ColorantPixel{Values: initial[i].Values[:components], Alpha: initial[i].Alpha, Shape: initial[i].Shape, Effect: initial[i].Effect},
-				pdfgo.ColorantPixel{Values: pixel.Values[:components], Alpha: pixel.Alpha, Shape: pixel.Shape, Effect: pixel.Effect},
-				alpha,
-			); err != nil {
+			initPixel := pdfgo.ColorantPixel{Values: initial[i].Values[:components], Alpha: initial[i].Alpha, Shape: initial[i].Shape, Effect: initial[i].Effect}
+			resPixel := pdfgo.ColorantPixel{Values: pixel.Values[:components], Alpha: pixel.Alpha, Shape: pixel.Shape, Effect: pixel.Effect}
+			if !sameSpace && initial[i].Alpha != 0 {
+				if err := validateCompositePixel(initial[i], components, false); err != nil {
+					return err
+				}
+				if err := validateCompositePixel(*pixel, components, true); err != nil {
+					return err
+				}
+				initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
+				if pixel.Effect == 0 {
+					resPixel = pdfgo.ColorantPixel{Values: zero[:components], Shape: pixel.Shape}
+				} else {
+					for k := range components {
+						var rp float64
+						if pixel.Alpha != 0 {
+							rp = pixel.Values[k] * pixel.Alpha
+						}
+						v := (rp - initial[i].Values[k]*initial[i].Alpha*(1-pixel.Effect)) / pixel.Effect
+						if v < 0 {
+							v = 0
+						} else if v > 1 {
+							v = 1
+						}
+						cg[k] = v
+					}
+					resPixel = pdfgo.ColorantPixel{Values: cg[:components], Alpha: pixel.Effect, Shape: pixel.Shape, Effect: pixel.Effect}
+				}
+			}
+			if err := compositor.Composite(&target, initPixel, resPixel, alpha); err != nil {
 				return err
 			}
 			pixels[i].Alpha, pixels[i].Effect, pixels[i].Shape = target.Alpha, target.Effect, target.Shape

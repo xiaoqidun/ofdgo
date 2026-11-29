@@ -1765,7 +1765,10 @@ func (r *browserReaderAt) readChunk(data []byte, offset int64) (int, error) {
 		} else {
 			buffer = buffer[:size]
 		}
-		value := r.read.Invoke(float64(start), size)
+		value, err := invokePlatform(r.read, float64(start), size)
+		if err != nil {
+			return 0, err
+		}
 		if platformCopyBytes(buffer, value) != size {
 			return 0, io.ErrUnexpectedEOF
 		}
@@ -2747,7 +2750,10 @@ func (e *businessEngine) packFiles(args []platformValue) (any, error) {
 	for i := 0; i < files.Length(); i++ {
 		file := files.Index(i)
 		name := file.Get("name").String()
-		read := args[1].Invoke(i)
+		read, err := invokePlatform(args[1], i)
+		if err != nil {
+			return nil, err
+		}
 		reader := &browserReaderAt{read: read, checkpoint: args[4], size: int64(file.Get("size").Float())}
 		input, err := ofdgo.NewInput(reader, reader.size)
 		if err != nil {
@@ -3716,7 +3722,7 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 		return nil, err
 	}
 	var objects []any
-	if !preview {
+	if !preview && e.currentEditor != nil && e.currentSession.editing {
 		objects, err = e.editorObjects(args[0].Int(), text)
 		if err != nil {
 			return nil, err
@@ -3750,7 +3756,9 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 		"fonts":       fonts,
 		"images":      e.svgImagesToJS(page.Images),
 		"text":        string(textData),
-		"objects":     objects,
+	}
+	if objects != nil {
+		result["objects"] = objects
 	}
 	if page.HasOpenAction != nil {
 		result["hasOpenAction"] = *page.HasOpenAction
@@ -4047,12 +4055,22 @@ func (e *businessEngine) linkResults(source []ofdgo.PageLink) ([]any, error) {
 		}
 		if dest := link.Dest; dest != nil {
 			view := e.viewportLinkDest(*dest)
-			item["dest"] = map[string]any{"type": view.Type, "pageID": view.PageID, "left": view.Left, "top": view.Top,
-				"right": view.Right, "bottom": view.Bottom, "zoom": view.Zoom}
+			item["dest"] = map[string]any{"type": view.Type, "pageID": view.PageID, "left": jsFloatPtr(view.Left), "top": jsFloatPtr(view.Top),
+				"right": jsFloatPtr(view.Right), "bottom": jsFloatPtr(view.Bottom), "zoom": jsFloatPtr(view.Zoom)}
 		}
 		links[i] = item
 	}
 	return links, nil
+}
+
+// jsFloatPtr 将可选浮点指针转换为浏览器可直接接收的数值或nil
+// 入参: value 可选浮点指针
+// 返回: any 浮点数值或nil
+func jsFloatPtr(value *float64) any {
+	if value == nil {
+		return nil
+	}
+	return *value
 }
 
 // resolvedPageID 将跳转目标转换为界面页面列表中的标识，未找到时保留原值
@@ -7608,7 +7626,10 @@ func (e *businessEngine) importImages(args []platformValue) (any, error) {
 	sources := make([]ofdgo.ImagePageSource, args[0].Length())
 	for i := range sources {
 		sources[i] = ofdgo.ImagePageSource{Name: args[0].Index(i).String(), Read: func(context.Context) ([]byte, error) {
-			result := args[5].Invoke(i)
+			result, err := invokePlatform(args[5], i)
+			if err != nil {
+				return nil, err
+			}
 			if message := result.Get("error"); message.Type() == platformTypeString {
 				return nil, fmt.Errorf("%s", message.String())
 			}
@@ -8319,7 +8340,10 @@ func (e *businessEngine) changeAttachment(args []platformValue) (any, error) {
 				return fmt.Errorf("请选择附件")
 			}
 			for i := range count {
-				result := args[3].Invoke(i)
+				result, err := invokePlatform(args[3], i)
+				if err != nil {
+					return err
+				}
 				if message := result.Get("error"); message.Type() == platformTypeString {
 					return fmt.Errorf("%s", message.String())
 				}
@@ -9092,6 +9116,19 @@ func (e *businessEngine) previewImage(args []platformValue) (any, error) {
 			object := &page.Content.Layer[i].Objects[j]
 			if object.Type == "ImageObject" && object.ImageObject.ID == id {
 				object.ImageObject.Clips = nil
+				if full, err := object.ImageObject.ImageBounds(); err == nil {
+					before, beforeErr := ofdgo.ParseBox(object.ImageObject.Boundary)
+					object.ImageObject.Boundary = signatureBoxText(full)
+					if beforeErr == nil && (before.X != full.X || before.Y != full.Y) {
+						values := ofdgo.NewMatrix(object.ImageObject.CTM).Values()
+						if object.ImageObject.CTM == "" {
+							values = [6]float64{before.W, 0, 0, before.H, 0, 0}
+						}
+						values[4] += before.X - full.X
+						values[5] += before.Y - full.Y
+						object.ImageObject.CTM = ofdgo.MatrixFromValues(values).String()
+					}
+				}
 				found = true
 			}
 		}

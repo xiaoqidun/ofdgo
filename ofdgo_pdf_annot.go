@@ -329,6 +329,33 @@ func (p *pdfImporter) linkAppearanceEmpty(annotation pdfgo.Annotation) bool {
 	return width == 0 || !hasColor
 }
 
+// pdfAnnotationAppearanceBox 从注解外观顶层透明组提取页面坐标下的实际边界
+// 入参: matrix 页面到OFD的坐标变换, nodes 已收集的注解外观节点
+// 返回: Box OFD毫米边界, bool 是否存在有效边界
+func pdfAnnotationAppearanceBox(matrix pdfgo.Matrix, nodes []pdfCompositeNode) (Box, bool) {
+	var points []pdfgo.Point
+	for _, node := range nodes {
+		if g := node.group; g != nil && g.Bounds.XMax > g.Bounds.XMin && g.Bounds.YMax > g.Bounds.YMin {
+			m := matrix.Mul(g.Matrix)
+			b := g.Bounds
+			points = append(points,
+				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMin}),
+				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMin}),
+				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMax}),
+				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMax}),
+			)
+		}
+	}
+	if len(points) == 0 {
+		return Box{}, false
+	}
+	box := pdfBounds(points)
+	if box.W <= 0 || box.H <= 0 || !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) {
+		return Box{}, false
+	}
+	return box, true
+}
+
 // paintedAnnotation 复用注解坐标、标志与元数据处理，允许替换静态绘制内容
 // 入参: ctx 取消上下文, page PDF页面, annotation PDF注解, paint 绘制回调，空值使用原外观, actions 外观区域的动作
 // 返回: error 外观或转换错误
@@ -369,7 +396,7 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 			}
 		}
 	}
-	remark, err := p.reader.ReadAnnotationTextContext(ctx, annotation, "Contents", p.warning)
+	remark, err := p.reader.ReadAnnotationText(ctx, annotation, "Contents")
 	if err != nil {
 		return err
 	}
@@ -418,8 +445,26 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		box = Box{X: x, Y: y, W: math.Max(source.X+source.W, playback.X+playback.W) - x, H: math.Max(source.Y+source.H, playback.Y+playback.H) - y}
 	}
 	skipAppearance := paint == nil && p.linkAppearanceEmpty(annotation)
+	var nodes []pdfCompositeNode
+	var collectErr error
+	if paint == nil && !skipAppearance {
+		nodes, collectErr = p.collectCompositeNodes(func(visitor pdfgo.Visitor) error {
+			return p.reader.WalkAnnotationAppearance(ctx, page, annotation, visitor)
+		}, annotation.Subtype == "Widget")
+		if collectErr == nil {
+			if appearanceBox, ok := pdfAnnotationAppearanceBox(p.matrix, nodes); ok {
+				if len(actions) == 0 {
+					box = appearanceBox
+				} else {
+					x, y := math.Min(box.X, appearanceBox.X), math.Min(box.Y, appearanceBox.Y)
+					box = Box{X: x, Y: y, W: math.Max(box.X+box.W, appearanceBox.X+appearanceBox.W) - x, H: math.Max(box.Y+box.H, appearanceBox.Y+appearanceBox.H) - y}
+				}
+			}
+		}
+	}
 	stamp := *p
 	stamp.matrix = (pdfgo.Matrix{1, 0, 0, 1, -box.X, -box.Y}).Mul(p.matrix)
+	stamp.patternOffset = pdfgo.Point{X: p.patternOffset.X + box.X, Y: p.patternOffset.Y + box.Y}
 	stamp.objects = nil
 	stamp.report = PDFImportReport{}
 	stamp.resetWarnings()
@@ -448,12 +493,7 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 			paintFailed = true
 		}
 	} else if !skipAppearance {
-		nodes, err := p.collectCompositeNodes(func(visitor pdfgo.Visitor) error {
-			return p.reader.WalkAnnotationAppearance(ctx, page, annotation, visitor)
-		}, annotation.Subtype == "Widget")
-		stamp.references = p.references
-		stamp.halftoneWarnings = p.halftoneWarnings
-		stamp.usedReferences = p.usedReferences
+		err := collectErr
 		if err == nil {
 			err = stamp.compositeObjects(nodes)
 		}
@@ -550,11 +590,11 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 	}
 	converted.NoZoom = flags&8 != 0 || annotation.Subtype == "Text"
 	converted.NoRotate = flags&16 != 0 || annotation.Subtype == "Text"
-	converted.Creator, err = p.reader.ReadAnnotationTextContext(ctx, annotation, "T", p.warning)
+	converted.Creator, err = p.reader.ReadAnnotationText(ctx, annotation, "T")
 	if err != nil {
 		return err
 	}
-	modified, err := p.reader.ReadAnnotationTextContext(ctx, annotation, "M", p.warning)
+	modified, err := p.reader.ReadAnnotationText(ctx, annotation, "M")
 	if err != nil {
 		return err
 	}

@@ -398,15 +398,10 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 			return fmt.Errorf("style requires objects of the same type")
 		}
 	}
-	count, maximum := len(e.resources), e.maxID
-	ready := e.source != nil && e.source.idsReady
+	rollback := e.snapshotResources()
 	defer func() {
 		if err != nil {
-			clear(e.resources[count:])
-			e.resources, e.maxID = e.resources[:count], maximum
-			if e.source != nil {
-				e.source.idsReady = ready
-			}
+			e.restoreResources(rollback)
 		}
 	}()
 	source, err = e.explicitDefaultPaint(source)

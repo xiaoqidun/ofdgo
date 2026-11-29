@@ -848,7 +848,7 @@ func (p *RasterPage) PixelSize() (int, int, error) {
 }
 
 // Bounds 度量已编译指令的页面坐标范围，不重新定位文字或读取图片像素
-// 包含描边与指令裁剪，不应用页面边界，不排除图片透明像素或渐变透明区域
+// 包含描边、指令裁剪与透明组裁剪，跳过零透明度或空裁剪透明组，不应用页面边界，不排除图片透明像素或渐变透明区域
 // 入参: geometry 几何后端
 // 返回: Box 毫米坐标范围, error 几何或指令错误
 func (p *RasterPage) Bounds(geometry GeometryBackend) (Box, error) {
@@ -869,11 +869,55 @@ func (p *RasterPage) BoundsContext(ctx context.Context, geometry GeometryBackend
 		return Box{}, fmt.Errorf("raster bounds: %w", ErrBackendUnavailable)
 	}
 	var box Box
-	for index, command := range p.Commands {
+	var groupClips []GeometryPath
+	activeGroupClips := 0
+	for index := 0; index < len(p.Commands); index++ {
 		if err := ctx.Err(); err != nil {
 			return Box{}, err
 		}
+		command := p.Commands[index]
+		if command.Group == RasterGroupBegin {
+			for _, segment := range command.Clip {
+				if segment.Verb > RasterClose {
+					return Box{}, fmt.Errorf("raster command %d bounds: unsupported raster clip verb %d", index, segment.Verb)
+				}
+			}
+			if command.GroupAlpha == 0 || command.Clip != nil && len(command.Clip) == 0 {
+				index = findRasterGroupEnd(p.Commands, index)
+				continue
+			}
+			var clip GeometryPath
+			if len(command.Clip) > 0 {
+				clip = geometryFromRaster(command.Clip)
+				activeGroupClips++
+			}
+			groupClips = append(groupClips, clip)
+			continue
+		}
+		if command.Group == RasterGroupEnd {
+			if n := len(groupClips); n > 0 {
+				if len(groupClips[n-1]) > 0 {
+					activeGroupClips--
+				}
+				groupClips = groupClips[:n-1]
+			}
+			continue
+		}
 		path, err := rasterCommandGeometry(geometry, command)
+		if err == nil && len(path) > 0 && activeGroupClips > 0 {
+			if command.Image == nil && command.Stroke == nil && command.EvenOdd && command.Clip == nil {
+				path, err = geometry.Normalize(path, true)
+			}
+			for _, clip := range groupClips {
+				if err != nil || len(path) == 0 {
+					break
+				}
+				if len(clip) == 0 {
+					continue
+				}
+				path, err = clipGeometry(geometry, path, &clip)
+			}
+		}
 		if err == nil {
 			var bounds Box
 			bounds, err = geometry.Bounds(path)
@@ -918,6 +962,267 @@ func (m RasterMatrix) Inverse() (RasterMatrix, error) {
 	return RasterMatrix(inverse.Values()), nil
 }
 
+// mulRasterMatrix 组合两个光栅仿射变换，先应用m再应用t
+// 入参: t 外层变换, m 内层变换
+// 返回: RasterMatrix 组合变换
+func mulRasterMatrix(t, m RasterMatrix) RasterMatrix {
+	return RasterMatrix{
+		t[0]*m[0] + t[2]*m[1],
+		t[1]*m[0] + t[3]*m[1],
+		t[0]*m[2] + t[2]*m[3],
+		t[1]*m[2] + t[3]*m[3],
+		t[0]*m[4] + t[2]*m[5] + t[4],
+		t[1]*m[4] + t[3]*m[5] + t[5],
+	}
+}
+
+// transformRasterSegments 按仿射变换映射光栅路径片段，保留nil与空切片的裁剪语义差异
+// 入参: segments 原始路径片段, m 仿射变换
+// 返回: []RasterSegment 变换后路径片段
+func transformRasterSegments(segments []RasterSegment, m RasterMatrix) []RasterSegment {
+	if segments == nil {
+		return nil
+	}
+	out := make([]RasterSegment, len(segments))
+	for i, seg := range segments {
+		next := RasterSegment{Verb: seg.Verb}
+		switch seg.Verb {
+		case RasterMove, RasterLine:
+			next.End = m.Apply(seg.End)
+		case RasterQuad:
+			next.Control1 = m.Apply(seg.Control1)
+			next.End = m.Apply(seg.End)
+		case RasterCubic:
+			next.Control1 = m.Apply(seg.Control1)
+			next.Control2 = m.Apply(seg.Control2)
+			next.End = m.Apply(seg.End)
+		}
+		out[i] = next
+	}
+	return out
+}
+
+// rasterSegmentsIntersectsViewport 判断变换后的路径控制点包围盒是否与视口相交
+// 入参: segments 路径片段, m 局部到视口毫米变换, margin 外扩毫米边距, tileW 视口宽度, tileH 视口高度
+// 返回: bool 是否可能落在视口内
+func rasterSegmentsIntersectsViewport(segments []RasterSegment, m RasterMatrix, margin, tileW, tileH float64) bool {
+	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	include := func(p RasterPoint) bool {
+		pt := m.Apply(p)
+		if !finite(pt.X) || !finite(pt.Y) {
+			return false
+		}
+		minX = math.Min(minX, pt.X)
+		minY = math.Min(minY, pt.Y)
+		maxX = math.Max(maxX, pt.X)
+		maxY = math.Max(maxY, pt.Y)
+		return true
+	}
+	for _, seg := range segments {
+		switch seg.Verb {
+		case RasterMove, RasterLine:
+			if !include(seg.End) {
+				return true
+			}
+		case RasterQuad:
+			if !include(seg.End) || !include(seg.Control1) {
+				return true
+			}
+		case RasterCubic:
+			if !include(seg.End) || !include(seg.Control1) || !include(seg.Control2) {
+				return true
+			}
+		case RasterClose:
+		default:
+			return true
+		}
+	}
+	if minX > maxX || minY > maxY {
+		return false
+	}
+	return maxX+margin >= 0 && minX-margin <= tileW && maxY+margin >= 0 && minY-margin <= tileH
+}
+
+// rasterCommandIntersectsViewport 判断变换后的单条绘制指令是否可能影响目标视口
+// 入参: cmd 已变换到视口坐标系的绘制指令, tileW 视口宽度, tileH 视口高度, scale 像素每毫米比例
+// 返回: bool 是否可能落在视口内
+func rasterCommandIntersectsViewport(cmd RasterCommand, tileW, tileH, scale float64) bool {
+	margin := 2.0 / scale
+	if cmd.Image != nil {
+		b := cmd.Image.Bounds()
+		if b.Empty() {
+			return false
+		}
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, pt := range [4]RasterPoint{
+			{float64(b.Min.X), float64(b.Min.Y)},
+			{float64(b.Max.X), float64(b.Min.Y)},
+			{float64(b.Min.X), float64(b.Max.Y)},
+			{float64(b.Max.X), float64(b.Max.Y)},
+		} {
+			p := cmd.Transform.Apply(pt)
+			if !finite(p.X) || !finite(p.Y) {
+				return true
+			}
+			minX = math.Min(minX, p.X)
+			minY = math.Min(minY, p.Y)
+			maxX = math.Max(maxX, p.X)
+			maxY = math.Max(maxY, p.Y)
+		}
+		return maxX+margin >= 0 && minX-margin <= tileW && maxY+margin >= 0 && minY-margin <= tileH
+	}
+	if len(cmd.Path) == 0 || cmd.Paint.Gradient == nil && cmd.Paint.Color.A == 0 {
+		return false
+	}
+	if cmd.Stroke != nil {
+		miter := 1.0
+		if cmd.Stroke.Join == "" || cmd.Stroke.Join == "Miter" {
+			ml := cmd.Stroke.MiterLimit
+			if ml <= 0 && !cmd.Stroke.MiterLimitSet {
+				ml = defaultMiterLimit
+			}
+			miter = math.Max(math.Sqrt2, max(1.0, ml))
+		} else if cmd.Stroke.Cap == "Square" {
+			miter = math.Sqrt2
+		}
+		extra := cmd.Stroke.Width * miter / 2
+		if !finite(extra) {
+			return true
+		}
+		margin += extra
+	}
+	return rasterSegmentsIntersectsViewport(cmd.Path, cmd.Transform, margin, tileW, tileH)
+}
+
+// clipRasterCommandsToViewport 将绘制指令变换到局部视口坐标系并剔除视口外指令
+// 入参: commands 源页面指令列表, t 源页毫米到视口毫米变换, factor 线性缩放倍率, tileW 视口宽度, tileH 视口高度, scale 像素每毫米比例
+// 返回: []RasterCommand 视口内变换后的指令列表
+func clipRasterCommandsToViewport(commands []RasterCommand, t RasterMatrix, factor, tileW, tileH, scale float64) []RasterCommand {
+	identity := RasterMatrix{1, 0, 0, 1, 0, 0}
+	clipMargin := 2.0 / scale
+	var out []RasterCommand
+	for i := 0; i < len(commands); i++ {
+		cmd := commands[i]
+		if cmd.Group == RasterGroupBegin {
+			end := findRasterGroupEnd(commands, i)
+			if cmd.GroupAlpha == 0 || (cmd.Clip != nil && len(cmd.Clip) == 0) || end <= i+1 {
+				i = end
+				continue
+			}
+			groupClip := transformRasterSegments(cmd.Clip, t)
+			if len(groupClip) > 0 && !rasterSegmentsIntersectsViewport(groupClip, identity, clipMargin, tileW, tileH) {
+				i = end
+				continue
+			}
+			children := clipRasterCommandsToViewport(commands[i+1:end], t, factor, tileW, tileH, scale)
+			if len(children) > 0 {
+				beginCmd := cmd
+				beginCmd.Clip = groupClip
+				out = append(out, beginCmd)
+				out = append(out, children...)
+				out = append(out, RasterCommand{Group: RasterGroupEnd})
+			}
+			i = end
+			continue
+		}
+		if cmd.Group == RasterGroupEnd {
+			continue
+		}
+		if cmd.Clip != nil && len(cmd.Clip) == 0 {
+			continue
+		}
+		next := cmd
+		next.Transform = mulRasterMatrix(t, cmd.Transform)
+		if cmd.Stroke != nil {
+			stroke := *cmd.Stroke
+			stroke.Width *= factor
+			stroke.DashOffset, stroke.Dashes = scaleCanvasDash(stroke.DashOffset, stroke.Dashes, factor)
+			next.Stroke = &stroke
+		}
+		if cmd.Clip != nil {
+			next.Clip = transformRasterSegments(cmd.Clip, t)
+			if len(next.Clip) > 0 && !rasterSegmentsIntersectsViewport(next.Clip, identity, clipMargin, tileW, tileH) {
+				continue
+			}
+		}
+		if !rasterCommandIntersectsViewport(next, tileW, tileH, scale) {
+			continue
+		}
+		out = append(out, next)
+	}
+	return out
+}
+
+// printCompileDPI 在光栅像素安全上限内计算源页编译分辨率，避免超大倍率编译触发像素上限错误
+// 入参: width 源页宽度, height 源页高度, desiredDPI 目标有效分辨率
+// 返回: float64 安全编译分辨率
+func printCompileDPI(width, height, desiredDPI float64) float64 {
+	if !rasterPositive(width) || !rasterPositive(height) || !rasterPositive(desiredDPI) {
+		return desiredDPI
+	}
+	const maxCompilePixels = float64(64 << 20)
+	const maxCompileEdge = float64(32768)
+	maxByArea := 25.4 * math.Sqrt(maxCompilePixels/(width*height))
+	maxByEdge := 25.4 * maxCompileEdge / math.Max(width, height)
+	return math.Min(desiredDPI, math.Min(maxByArea, maxByEdge))
+}
+
+// transformRasterPageTile 将已编译源页映射到目标纸面的局部像素视口，仅分配当前瓦片所需像素
+// 入参: page 已编译源页, rect 纸面像素裁剪区, dpi 纸面输出分辨率, m 源页毫米到纸面毫米变换, sourceW 源页宽度, sourceH 源页高度
+// 返回: *RasterPage 瓦片光栅页面, image.Rectangle 瓦片在目标纸面上的像素范围
+func transformRasterPageTile(page *RasterPage, rect image.Rectangle, dpi float64, m [6]float64, sourceW, sourceH float64) (*RasterPage, image.Rectangle) {
+	if page == nil || rect.Empty() || !rasterPositive(dpi) || !rasterPositive(sourceW) || !rasterPositive(sourceH) {
+		return nil, image.Rectangle{}
+	}
+	scale := dpi / 25.4
+	sMinX, sMinY, sMaxX, sMaxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	for _, pt := range [4][2]float64{{0, 0}, {sourceW, 0}, {sourceW, sourceH}, {0, sourceH}} {
+		x := m[0]*pt[0] + m[2]*pt[1] + m[4]
+		y := m[1]*pt[0] + m[3]*pt[1] + m[5]
+		if !finite(x) || !finite(y) {
+			return nil, image.Rectangle{}
+		}
+		sMinX = math.Min(sMinX, x)
+		sMinY = math.Min(sMinY, y)
+		sMaxX = math.Max(sMaxX, x)
+		sMaxY = math.Max(sMaxY, y)
+	}
+	pagePxRect := image.Rect(int(math.Floor(sMinX*scale)), int(math.Floor(sMinY*scale)), int(math.Ceil(sMaxX*scale)), int(math.Ceil(sMaxY*scale)))
+	targetRect := rect.Intersect(pagePxRect)
+	if targetRect.Empty() {
+		return nil, image.Rectangle{}
+	}
+	vx, vy := float64(targetRect.Min.X)/scale, float64(targetRect.Min.Y)/scale
+	tileW, tileH := float64(targetRect.Dx())/scale, float64(targetRect.Dy())/scale
+	t := RasterMatrix{m[0], m[1], m[2], m[3], m[4] - vx, m[5] - vy}
+	factor := math.Hypot(m[0], m[1])
+	commands := clipRasterCommandsToViewport(page.Commands, t, factor, tileW, tileH, scale)
+	if len(commands) == 0 {
+		return nil, image.Rectangle{}
+	}
+	axisAligned := (math.Abs(m[0]) < 1e-12 || math.Abs(m[1]) < 1e-12) && (math.Abs(m[2]) < 1e-12 || math.Abs(m[3]) < 1e-12)
+	covered := axisAligned && sMinX <= vx+1e-6 && sMaxX >= vx+tileW-1e-6 && sMinY <= vy+1e-6 && sMaxY >= vy+tileH-1e-6
+	if !covered {
+		p0 := t.Apply(RasterPoint{0, 0})
+		p1 := t.Apply(RasterPoint{sourceW, 0})
+		p2 := t.Apply(RasterPoint{sourceW, sourceH})
+		p3 := t.Apply(RasterPoint{0, sourceH})
+		pageClip := []RasterSegment{
+			{Verb: RasterMove, End: p0},
+			{Verb: RasterLine, End: p1},
+			{Verb: RasterLine, End: p2},
+			{Verb: RasterLine, End: p3},
+			{Verb: RasterClose},
+		}
+		wrapped := make([]RasterCommand, 0, len(commands)+2)
+		wrapped = append(wrapped, RasterCommand{Group: RasterGroupBegin, GroupAlpha: 255, Clip: pageClip})
+		wrapped = append(wrapped, commands...)
+		wrapped = append(wrapped, RasterCommand{Group: RasterGroupEnd})
+		commands = wrapped
+	}
+	return &RasterPage{Width: tileW, Height: tileH, DPI: dpi, Commands: commands}, targetRect
+}
+
 // At 采样局部坐标下的渐变，使用预乘颜色插值
 // 入参: x 横坐标, y 纵坐标
 // 返回: color.RGBA 采样颜色
@@ -931,26 +1236,28 @@ func (g *RasterGradient) At(x, y float64) color.RGBA {
 	if g.Kind == RasterRadial {
 		dr := g.R1 - g.R0
 		a, b, c := dx*dx+dy*dy-dr*dr, -2*(px*dx+py*dy+g.R0*dr), px*px+py*py-g.R0*g.R0
-		if g.Spread != nil && math.Hypot(dx, dy) >= math.Abs(dr) {
+		if g.Spread == nil {
+			t = rasterRadialPosition(a, b, c, g.R0, dr)
+		} else if math.Hypot(dx, dy) < math.Abs(dr) {
+			d := b*b - 4*a*c
+			if a == 0 || !(d >= 0) {
+				return color.RGBA{}
+			}
+			t = (-b - math.Copysign(math.Sqrt(d), dr)) / (2 * a)
+		} else {
 			var ok bool
 			t, ok = rasterRadialDomain(a, b, c, g.R0, dr, g.Spread.Extend)
 			if !ok {
 				return color.RGBA{}
-			}
-		} else {
-			t = rasterRadialPosition(a, b, c, g.R0, dr)
-			if g.Spread != nil && math.Hypot(dx, dy) < math.Abs(dr) {
-				d := b*b - 4*a*c
-				if d < 0 {
-					return color.RGBA{}
-				}
-				t = (-b - math.Copysign(math.Sqrt(d), dr)) / (2 * a)
 			}
 		}
 	} else if length := dx*dx + dy*dy; length > 0 {
 		t = (px*dx + py*dy) / length
 	}
 	if spread := g.Spread; spread != nil {
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return color.RGBA{}
+		}
 		if t < 0 && spread.Extend&1 == 0 || t > 1 && spread.Extend&2 == 0 {
 			return color.RGBA{}
 		}
@@ -1036,6 +1343,9 @@ func (s *rasterScene) Render() (image.Image, error) {
 // 入参: t 渐变位置
 // 返回: color.RGBA 预乘颜色
 func (g *RasterGradient) colorAt(t float64) color.RGBA {
+	if math.IsNaN(t) {
+		return color.RGBA{}
+	}
 	if g.Sample != nil {
 		return g.Sample(t)
 	}

@@ -112,11 +112,218 @@ func pdfGradientStopsError(stops []pdfgo.GradientStop, space *pdfgo.ColorSpace) 
 	return nil
 }
 
-// pdfGradientPattern 判断渐变是否需要底纹保留边界或背景
+// pdfAxialDiscontinuousBandLimit 限制轴向硬跳变渐变纯矢量分解的最大连续子段数
+const pdfAxialDiscontinuousBandLimit = 256
+
+// pdfAxialBand 保存轴向渐变连续无跳变子区间的参数范围及色标
+type pdfAxialBand struct {
+	hasLo, hasHi       bool
+	lo, hi             float64
+	gradStart, gradEnd float64
+	solid              bool
+	solidStop          pdfgo.GradientStop
+	stops              []pdfgo.GradientStop
+}
+
+// pdfGradientDiscontinuous 判断渐变色标是否包含同位置或亚容差硬跳变
+// 入参: stops 源颜色分段
+// 返回: bool 是否存在颜色不连续跳变
+func pdfGradientDiscontinuous(stops []pdfgo.GradientStop) bool {
+	for i := 1; i < len(stops); i++ {
+		if stops[i].Position-stops[i-1].Position <= 1e-9 && (stops[i].Values != stops[i-1].Values || stops[i].RGB != stops[i-1].RGB) {
+			return true
+		}
+	}
+	return false
+}
+
+// pdfAxialDiscontinuousBands 按硬跳变点将轴向渐变拆分为严格单调递增的连续子段
+// 入参: stops 源颜色分段, extend 两端延伸标志
+// 返回: []pdfAxialBand 连续无跳变子段列表
+func pdfAxialDiscontinuousBands(stops []pdfgo.GradientStop, extend [2]bool) []pdfAxialBand {
+	if len(stops) == 0 {
+		return nil
+	}
+	var runs [][]pdfgo.GradientStop
+	start := 0
+	for i := 1; i < len(stops); i++ {
+		if stops[i].Position-stops[i-1].Position <= 1e-9 && (stops[i].Values != stops[i-1].Values || stops[i].RGB != stops[i-1].RGB) {
+			runs = append(runs, stops[start:i])
+			start = i
+		}
+	}
+	runs = append(runs, stops[start:])
+	var bands []pdfAxialBand
+	firstPos := stops[0].Position
+	if firstPos > 1e-9 || extend[0] {
+		bands = append(bands, pdfAxialBand{hasLo: !extend[0], lo: 0, hasHi: true, hi: firstPos, solid: true, solidStop: stops[0]})
+	}
+	for _, run := range runs {
+		cleaned := make([]pdfgo.GradientStop, 0, len(run))
+		for _, stop := range run {
+			if len(cleaned) != 0 && stop.Position-cleaned[len(cleaned)-1].Position <= 1e-9 {
+				continue
+			}
+			cleaned = append(cleaned, stop)
+		}
+		if len(cleaned) < 2 {
+			continue
+		}
+		a, b := cleaned[0].Position, cleaned[len(cleaned)-1].Position
+		if b-a <= 1e-9 {
+			continue
+		}
+		solid := true
+		for _, stop := range cleaned[1:] {
+			if stop.Values != cleaned[0].Values || stop.RGB != cleaned[0].RGB {
+				solid = false
+				break
+			}
+		}
+		if solid {
+			if len(bands) != 0 && bands[len(bands)-1].solid && bands[len(bands)-1].solidStop.Values == cleaned[0].Values && bands[len(bands)-1].solidStop.RGB == cleaned[0].RGB && math.Abs(bands[len(bands)-1].hi-a) <= 1e-9 {
+				bands[len(bands)-1].hi = b
+				continue
+			}
+			bands = append(bands, pdfAxialBand{hasLo: true, lo: a, hasHi: true, hi: b, solid: true, solidStop: cleaned[0]})
+			continue
+		}
+		normalized := make([]pdfgo.GradientStop, len(cleaned))
+		for i, stop := range cleaned {
+			pos := (stop.Position - a) / (b - a)
+			if i == 0 {
+				pos = 0
+			} else if i == len(cleaned)-1 {
+				pos = 1
+			}
+			stop.Position = pos
+			normalized[i] = stop
+		}
+		bands = append(bands, pdfAxialBand{hasLo: true, lo: a, hasHi: true, hi: b, gradStart: a, gradEnd: b, stops: normalized})
+	}
+	lastStop := stops[len(stops)-1]
+	if lastStop.Position < 1-1e-9 || extend[1] {
+		if len(bands) != 0 && bands[len(bands)-1].solid && bands[len(bands)-1].solidStop.Values == lastStop.Values && bands[len(bands)-1].solidStop.RGB == lastStop.RGB && math.Abs(bands[len(bands)-1].hi-lastStop.Position) <= 1e-9 {
+			bands[len(bands)-1].hasHi = !extend[1]
+			bands[len(bands)-1].hi = 1
+		} else {
+			bands = append(bands, pdfAxialBand{hasLo: true, lo: lastStop.Position, hasHi: !extend[1], hi: 1, solid: true, solidStop: lastStop})
+		}
+	}
+	return bands
+}
+
+// pdfAxialAxis 计算轴向渐变在页面坐标中的起止点，保持非等比变换下的等值线法向
+// 入参: gradient PDF轴向渐变, matrix 页面变换矩阵
+// 返回: pdfgo.Point 起点, pdfgo.Point 终点, error 退化矩阵或轴线错误
+func pdfAxialAxis(gradient *pdfgo.AxialGradient, matrix pdfgo.Matrix) (pdfgo.Point, pdfgo.Point, error) {
+	start := matrix.Apply(gradient.Start)
+	inverse, ok := matrix.Inverse()
+	if !ok {
+		return pdfgo.Point{}, pdfgo.Point{}, fmt.Errorf("invalid PDF gradient matrix")
+	}
+	dx, dy := gradient.End.X-gradient.Start.X, gradient.End.Y-gradient.Start.Y
+	gx, gy := inverse[0]*dx+inverse[1]*dy, inverse[2]*dx+inverse[3]*dy
+	length := gx*gx + gy*gy
+	if length == 0 {
+		return pdfgo.Point{}, pdfgo.Point{}, fmt.Errorf("invalid PDF axial gradient axis")
+	}
+	factor := (dx*dx + dy*dy) / length
+	end := pdfgo.Point{X: start.X + gx*factor, Y: start.Y + gy*factor}
+	if !finite(start.X) || !finite(start.Y) || !finite(end.X) || !finite(end.Y) {
+		return pdfgo.Point{}, pdfgo.Point{}, fmt.Errorf("invalid PDF axial gradient axis")
+	}
+	return start, end, nil
+}
+
+// pdfClipAxialBand 按轴向参数区间裁剪对象边界矩形，生成精确无退化的凸多边形路径
+// 入参: box 对象局部边界, start 局部轴起点, end 局部轴终点, hasLo 是否有下界, lo 参数下界, hasHi 是否有上界, hi 参数上界
+// 返回: string OFD路径数据, bool 是否存在非零面积交集, error 非有限坐标错误
+func pdfClipAxialBand(box Box, start, end pdfgo.Point, hasLo bool, lo float64, hasHi bool, hi float64) (string, bool, error) {
+	dx, dy := end.X-start.X, end.Y-start.Y
+	scale := math.Max(math.Abs(dx), math.Abs(dy))
+	if !finite(scale) || scale == 0 {
+		return "", false, fmt.Errorf("invalid PDF axial band axis")
+	}
+	ux, uy := dx/scale, dy/scale
+	denom := scale * (ux*ux + uy*uy)
+	if !finite(denom) || denom == 0 {
+		return "", false, fmt.Errorf("invalid PDF axial band axis")
+	}
+	poly := []pdfgo.Point{{}, {X: box.W}, {X: box.W, Y: box.H}, {Y: box.H}}
+	clipHalf := func(limit float64, upper bool) error {
+		if len(poly) < 3 {
+			poly = nil
+			return nil
+		}
+		dists := make([]float64, len(poly))
+		for i, pt := range poly {
+			t := ((pt.X-start.X)*ux + (pt.Y-start.Y)*uy) / denom
+			if upper {
+				dists[i] = limit - t
+			} else {
+				dists[i] = t - limit
+			}
+			if !finite(dists[i]) {
+				return fmt.Errorf("invalid PDF axial band extent")
+			}
+		}
+		out := make([]pdfgo.Point, 0, len(poly)+1)
+		prev := len(poly) - 1
+		for i, pt := range poly {
+			a, b := dists[prev], dists[i]
+			if (a >= 0) != (b >= 0) {
+				s := math.Max(math.Abs(a), math.Abs(b))
+				ratio := (a / s) / (a/s - b/s)
+				from := poly[prev]
+				out = append(out, pdfgo.Point{X: from.X + (pt.X-from.X)*ratio, Y: from.Y + (pt.Y-from.Y)*ratio})
+			}
+			if b >= 0 {
+				out = append(out, pt)
+			}
+			prev = i
+		}
+		poly = out
+		return nil
+	}
+	if hasLo {
+		if err := clipHalf(lo, false); err != nil {
+			return "", false, err
+		}
+	}
+	if hasHi {
+		if err := clipHalf(hi, true); err != nil {
+			return "", false, err
+		}
+	}
+	if len(poly) < 3 {
+		return "", false, nil
+	}
+	area := 0.0
+	for i := range poly {
+		next := poly[(i+1)%len(poly)]
+		area += poly[i].X*next.Y - next.X*poly[i].Y
+	}
+	if math.Abs(area) <= 1e-12*box.W*box.H {
+		return "", false, nil
+	}
+	data := ""
+	for i, pt := range poly {
+		if i == 0 {
+			data = "M "
+		} else {
+			data += " L "
+		}
+		data += pdfNumbers(pt.X, pt.Y)
+	}
+	return data + " C", true, nil
+}
+
+// pdfGradientPattern 判断渐变是否需要底纹保留边界、背景或硬跳变矢量条带
 // 入参: paint PDF画刷
 // 返回: bool 是否需要底纹单元
 func pdfGradientPattern(paint pdfgo.Paint) bool {
-	return paint.Axial != nil && (paint.Axial.Bounds != nil || paint.Axial.Background != nil && paint.Axial.Extend != [2]bool{true, true}) || paint.Radial != nil && (paint.Radial.Bounds != nil || paint.Radial.Background != nil && paint.Radial.Extend != [2]bool{true, true}) || paint.Mesh != nil && paint.Mesh.Bounds != nil
+	return paint.Axial != nil && (paint.Axial.Bounds != nil || paint.Axial.Background != nil && paint.Axial.Extend != [2]bool{true, true} || pdfGradientDiscontinuous(paint.Axial.Stops)) || paint.Radial != nil && (paint.Radial.Bounds != nil || paint.Radial.Background != nil && paint.Radial.Extend != [2]bool{true, true}) || paint.Mesh != nil && paint.Mesh.Bounds != nil
 }
 
 // pdfRadialNested 判断起止圆是否严格内含，确保绘制区由内外圆边界唯一限定
@@ -358,18 +565,145 @@ func (p *pdfImporter) gradientError(paint pdfgo.Paint) error {
 		}
 	}
 	if paint.Axial != nil {
-		return pdfGradientStopsError(paint.Axial.Stops, paint.Axial.Space)
+		if err := pdfGradientStopsError(paint.Axial.Stops, paint.Axial.Space); err != nil {
+			return err
+		}
+		if pdfGradientDiscontinuous(paint.Axial.Stops) && len(pdfAxialDiscontinuousBands(paint.Axial.Stops, paint.Axial.Extend)) > pdfAxialDiscontinuousBandLimit {
+			return &pdfgo.UnsupportedError{Feature: "discontinuous axial gradient conversion"}
+		}
+		return nil
 	}
 	if paint.Radial != nil {
 		if paint.Radial.Background != nil && !pdfRadialNested(paint.Radial) {
 			return &pdfgo.UnsupportedError{Feature: "radial pattern background conversion"}
 		}
-		return pdfGradientStopsError(paint.Radial.Stops, paint.Radial.Space)
+		if err := pdfGradientStopsError(paint.Radial.Stops, paint.Radial.Space); err != nil {
+			return err
+		}
+		if pdfGradientDiscontinuous(paint.Radial.Stops) {
+			return &pdfgo.UnsupportedError{Feature: "discontinuous radial gradient conversion"}
+		}
+		return nil
 	}
 	return p.ctx.Err()
 }
 
-// gradientPattern 用底纹单元保留渐变边界及背景，单元覆盖整个对象以避免重复绘制
+// axialDiscontinuousObjects 将含硬跳变的轴向渐变分解为无缝衔接的纯矢量条带与可选背景
+// 入参: gradient 源轴向渐变, box 对象页面边界, clipPath 可选裁剪矩形路径, hasClip 是否存在边界裁剪
+// 返回: []PathObject 单元路径对象列表, error 坐标或颜色转换错误
+func (p *pdfImporter) axialDiscontinuousObjects(gradient *pdfgo.AxialGradient, box Box, clipPath PathObject, hasClip bool) ([]PathObject, error) {
+	start, end, err := pdfAxialAxis(gradient, p.matrix)
+	if err != nil {
+		return nil, err
+	}
+	localStart := pdfgo.Point{X: start.X - box.X, Y: start.Y - box.Y}
+	localEnd := pdfgo.Point{X: end.X - box.X, Y: end.Y - box.Y}
+	dx, dy := localEnd.X-localStart.X, localEnd.Y-localStart.Y
+	scale := math.Max(math.Abs(dx), math.Abs(dy))
+	if !finite(scale) || scale == 0 {
+		return nil, fmt.Errorf("invalid PDF axial gradient axis")
+	}
+	ux, uy := dx/scale, dy/scale
+	denom := scale * (ux*ux + uy*uy)
+	tMin, tMax := math.Inf(1), math.Inf(-1)
+	for _, corner := range [4]pdfgo.Point{{}, {X: box.W}, {X: box.W, Y: box.H}, {Y: box.H}} {
+		t := ((corner.X-localStart.X)*ux + (corner.Y-localStart.Y)*uy) / denom
+		if !finite(t) {
+			return nil, fmt.Errorf("invalid PDF axial gradient extent")
+		}
+		tMin, tMax = math.Min(tMin, t), math.Max(tMax, t)
+	}
+	allBands := pdfAxialDiscontinuousBands(gradient.Stops, gradient.Extend)
+	visible := make([]pdfAxialBand, 0, len(allBands))
+	for _, band := range allBands {
+		if band.hasHi && band.hi <= tMin || band.hasLo && band.lo >= tMax {
+			continue
+		}
+		visible = append(visible, band)
+	}
+	makeClips := func() *Clips {
+		if !hasClip {
+			return nil
+		}
+		return &Clips{Clip: []Clip{{Area: []ClipArea{{Path: []PathObject{clipPath}}}}}}
+	}
+	filled, stroked := true, false
+	boundary := pdfBoundary(Box{W: box.W, H: box.H})
+	objects := make([]PathObject, 0, len(visible)+1)
+	for i, band := range visible {
+		if err := p.ctx.Err(); err != nil {
+			return nil, err
+		}
+		drawHasHi, drawHi := band.hasHi, band.hi
+		if i+1 < len(visible) && band.hasHi && visible[i+1].hasLo && math.Abs(band.hi-visible[i+1].lo) <= 1e-9 {
+			nextEnd := tMax
+			if visible[i+1].hasHi && visible[i+1].hi < nextEnd {
+				nextEnd = visible[i+1].hi
+			}
+			if nextEnd > visible[i+1].lo {
+				drawHi = (visible[i+1].lo + nextEnd) / 2
+			}
+		}
+		data, ok, err := pdfClipAxialBand(box, localStart, localEnd, band.hasLo, band.lo, drawHasHi, drawHi)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		var fillColor *FillColor
+		if band.solid {
+			c, err := p.gradientBackgroundColor(band.solidStop.Values, gradient.Space, gradient.Intent)
+			if err != nil {
+				return nil, err
+			}
+			fillColor = &FillColor{Value: c.Value, ColorSpace: c.ColorSpace}
+		} else {
+			sPt := pdfgo.Point{X: localStart.X + dx*band.gradStart, Y: localStart.Y + dy*band.gradStart}
+			ePt := pdfgo.Point{X: localStart.X + dx*band.gradEnd, Y: localStart.Y + dy*band.gradEnd}
+			if !finite(sPt.X) || !finite(sPt.Y) || !finite(ePt.X) || !finite(ePt.Y) {
+				return nil, fmt.Errorf("invalid PDF axial band coordinates")
+			}
+			if sPt == ePt {
+				c, err := p.gradientBackgroundColor(band.stops[0].Values, gradient.Space, gradient.Intent)
+				if err != nil {
+					return nil, err
+				}
+				fillColor = &FillColor{Value: c.Value, ColorSpace: c.ColorSpace}
+			} else {
+				segments, err := p.gradientSegments(band.stops, gradient.Space, gradient.Intent)
+				if err != nil {
+					return nil, err
+				}
+				fillColor = &FillColor{AxialShd: &AxialShd{StartPoint: pdfNumbers(sPt.X, sPt.Y), EndPoint: pdfNumbers(ePt.X, ePt.Y), Extend: "3", Segment: segments}}
+			}
+		}
+		objects = append(objects, PathObject{Boundary: boundary, AbbreviatedData: data, Fill: &filled, Stroke: &stroked, FillColor: fillColor, Clips: makeClips()})
+	}
+	if gradient.Background != nil && gradient.Extend != [2]bool{true, true} {
+		extend := 0
+		if gradient.Extend[0] {
+			extend |= 1
+		}
+		if gradient.Extend[1] {
+			extend |= 2
+		}
+		data, err := pdfAxialBackground(&AxialShd{StartPoint: pdfNumbers(localStart.X, localStart.Y), EndPoint: pdfNumbers(localEnd.X, localEnd.Y), Extend: strconv.Itoa(extend)}, box)
+		if err != nil {
+			return nil, err
+		}
+		if data != "" {
+			c, err := p.gradientBackgroundColor(*gradient.Background, gradient.Space, gradient.Intent)
+			if err != nil {
+				return nil, err
+			}
+			objects = append(objects, PathObject{Boundary: boundary, AbbreviatedData: data, Fill: &filled, Stroke: &stroked, FillColor: &FillColor{Value: c.Value, ColorSpace: c.ColorSpace}, Clips: makeClips()})
+		}
+	}
+	return objects, nil
+}
+
+// gradientPattern 用底纹单元保留渐变边界、背景及硬跳变条带，单元覆盖整个对象以避免重复绘制
 // 入参: paint PDF渐变画刷, box 页面坐标中的对象边界
 // 返回: *FillColor OFD底纹颜色, error 坐标或渐变转换错误
 func (p *pdfImporter) gradientPattern(paint pdfgo.Paint, box Box) (*FillColor, error) {
@@ -411,13 +745,9 @@ func (p *pdfImporter) gradientPattern(paint pdfgo.Paint, box Box) (*FillColor, e
 	if _, ok := matrix.Inverse(); !ok {
 		return nil, fmt.Errorf("invalid PDF gradient bounds matrix")
 	}
-	fill, err := p.paintColor(plain, box, intent)
-	if err != nil {
-		return nil, err
-	}
 	filled, stroked := true, false
 	boundary := pdfBoundary(Box{W: box.W, H: box.H})
-	object := PathObject{Boundary: boundary, AbbreviatedData: "M 0 0 L " + pdfNumbers(box.W, 0) + " L " + pdfNumbers(box.W, box.H) + " L " + pdfNumbers(0, box.H) + " C", Fill: &filled, Stroke: &stroked, FillColor: fill}
+	var clipPath PathObject
 	if bounds != nil {
 		points := [4]pdfgo.Point{{X: bounds.XMin, Y: bounds.YMin}, {X: bounds.XMax, Y: bounds.YMin}, {X: bounds.XMax, Y: bounds.YMax}, {X: bounds.XMin, Y: bounds.YMax}}
 		data := ""
@@ -433,8 +763,25 @@ func (p *pdfImporter) gradientPattern(paint pdfgo.Paint, box Box) (*FillColor, e
 			}
 			data += pdfNumbers(point.X-box.X, point.Y-box.Y)
 		}
-		clip := PathObject{Boundary: boundary, AbbreviatedData: data + " C", Fill: &filled, Stroke: &stroked}
-		object.Clips = &Clips{Clip: []Clip{{Area: []ClipArea{{Path: []PathObject{clip}}}}}}
+		clipPath = PathObject{Boundary: boundary, AbbreviatedData: data + " C", Fill: &filled, Stroke: &stroked}
+	}
+	if paint.Axial != nil && pdfGradientDiscontinuous(paint.Axial.Stops) {
+		objects, err := p.axialDiscontinuousObjects(paint.Axial, box, clipPath, bounds != nil)
+		if err != nil {
+			return nil, err
+		}
+		alpha := int(math.Round(paint.Alpha * 255))
+		color := &FillColor{Alpha: &alpha}
+		color.Pattern = &Pattern{Width: box.W, Height: box.H, RelativeTo: "Page", CTM: pdfNumbers(1, 0, 0, 1, box.X+p.patternOffset.X, box.Y+p.patternOffset.Y), CellContent: PatternContent{PathObject: objects}}
+		return color, nil
+	}
+	fill, err := p.paintColor(plain, box, intent)
+	if err != nil {
+		return nil, err
+	}
+	object := PathObject{Boundary: boundary, AbbreviatedData: "M 0 0 L " + pdfNumbers(box.W, 0) + " L " + pdfNumbers(box.W, box.H) + " L " + pdfNumbers(0, box.H) + " C", Fill: &filled, Stroke: &stroked, FillColor: fill}
+	if bounds != nil {
+		object.Clips = &Clips{Clip: []Clip{{Area: []ClipArea{{Path: []PathObject{clipPath}}}}}}
 	}
 	objects := []PathObject{object}
 	if background != nil && extend != [2]bool{true, true} {
@@ -467,7 +814,7 @@ func (p *pdfImporter) gradientPattern(paint pdfgo.Paint, box Box) (*FillColor, e
 	}
 	alpha := int(math.Round(paint.Alpha * 255))
 	color := &FillColor{Alpha: &alpha}
-	color.Pattern = &Pattern{Width: box.W, Height: box.H, RelativeTo: "Page", CTM: pdfNumbers(1, 0, 0, 1, box.X, box.Y), CellContent: PatternContent{PathObject: objects}}
+	color.Pattern = &Pattern{Width: box.W, Height: box.H, RelativeTo: "Page", CTM: pdfNumbers(1, 0, 0, 1, box.X+p.patternOffset.X, box.Y+p.patternOffset.Y), CellContent: PatternContent{PathObject: objects}}
 	return color, nil
 }
 
@@ -1040,19 +1387,10 @@ func (p *pdfImporter) paintColor(paint pdfgo.Paint, box Box, intent pdfgo.Name) 
 		return p.color(paint, intent)
 	}
 	gradient := paint.Axial
-	start := p.matrix.Apply(gradient.Start)
-	inverse, ok := p.matrix.Inverse()
-	if !ok {
-		return nil, fmt.Errorf("invalid PDF gradient matrix")
+	start, end, err := pdfAxialAxis(gradient, p.matrix)
+	if err != nil {
+		return nil, err
 	}
-	dx, dy := gradient.End.X-gradient.Start.X, gradient.End.Y-gradient.Start.Y
-	gx, gy := inverse[0]*dx+inverse[1]*dy, inverse[2]*dx+inverse[3]*dy
-	length := gx*gx + gy*gy
-	if length == 0 {
-		return nil, fmt.Errorf("invalid PDF axial gradient axis")
-	}
-	factor := (dx*dx + dy*dy) / length
-	end := pdfgo.Point{X: start.X + gx*factor, Y: start.Y + gy*factor}
 	extend := 0
 	if gradient.Extend[0] {
 		extend |= 1
@@ -1061,7 +1399,6 @@ func (p *pdfImporter) paintColor(paint pdfgo.Paint, box Box, intent pdfgo.Name) 
 		extend |= 2
 	}
 	shading := &AxialShd{StartPoint: pdfNumbers(start.X-box.X, start.Y-box.Y), EndPoint: pdfNumbers(end.X-box.X, end.Y-box.Y), Extend: strconv.Itoa(extend)}
-	var err error
 	shading.Segment, err = p.gradientSegments(gradient.Stops, gradient.Space, gradient.Intent)
 	if err != nil {
 		return nil, err

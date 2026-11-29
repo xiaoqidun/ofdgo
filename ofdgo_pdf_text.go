@@ -76,6 +76,13 @@ type pdfFallbackVertHolder struct {
 	vert map[uint16]uint16
 }
 
+// pdfExactCIDFontHolder 在Editor字体度量表中缓存精确匹配外部CID字体的度量及反向字形映射
+type pdfExactCIDFontHolder struct {
+	FontMetrics
+	gidToRune map[uint16]rune
+	missing   bool
+}
+
 // pdfTextGlyphItem 保存单字形或连字多字形簇的基线坐标、转义原文及字形索引，用于同行合并
 type pdfTextGlyphItem struct {
 	x            float64
@@ -880,6 +887,125 @@ func (p *pdfImporter) fallbackExternalFont(id string) (FontMetrics, map[uint16]u
 	return metrics, vert
 }
 
+// pdfIsPrivateUseRune 判断Unicode码点是否位于私用区，反向映射优先选用标准码点
+// 入参: r Unicode码点
+// 返回: bool 是否位于私用区
+func pdfIsPrivateUseRune(r rune) bool {
+	return r >= 0xE000 && r <= 0xF8FF || r >= 0xF0000 && r <= 0xFFFFD || r >= 0x100000 && r <= 0x10FFFD
+}
+
+// pdfPreferMappedRune 比较同一字形编号对应的两个Unicode码点，保证反向映射顺序确定
+// 入参: next 新候选码点, prev 已有码点
+// 返回: bool 是否应使用新候选码点
+func pdfPreferMappedRune(next, prev rune) bool {
+	nextPUA, prevPUA := pdfIsPrivateUseRune(next), pdfIsPrivateUseRune(prev)
+	if nextPUA != prevPUA {
+		return !nextPUA
+	}
+	return next < prev
+}
+
+// exactExternalCIDFont 解析与非内嵌CID字体精确同名的外部字体及确定性GID到Unicode反向映射
+// 入参: id 字体资源标识
+// 返回: FontMetrics 精确匹配的外部字体度量, map[uint16]rune GID到Unicode反向映射表
+func (p *pdfImporter) exactExternalCIDFont(id string) (FontMetrics, map[uint16]rune) {
+	if p.editor == nil || p.editor.backends.Fonts == nil {
+		return nil, nil
+	}
+	cacheKey := "\x00ecid:" + id
+	if cached, ok := p.editor.fontMetrics[cacheKey].(pdfExactCIDFontHolder); ok {
+		if cached.missing {
+			return nil, nil
+		}
+		return cached.FontMetrics, cached.gidToRune
+	}
+	storeMissing := func() (FontMetrics, map[uint16]rune) {
+		if p.editor.fontMetrics == nil {
+			p.editor.fontMetrics = make(map[string]FontMetrics)
+		}
+		p.editor.fontMetrics[cacheKey] = pdfExactCIDFontHolder{missing: true}
+		return nil, nil
+	}
+	var external *Font
+	for _, resource := range p.editor.resources {
+		if resource.font != nil && resource.font.ID == id {
+			external = resource.font
+			break
+		}
+	}
+	if external == nil {
+		return storeMissing()
+	}
+	reader := &Reader{doc: &Document{}, fontResourcesRead: true, fontCache: map[string]*Font{id: external}}
+	resolved, err := p.editor.newRenderer(reader).ResolveFont(id, true)
+	if err != nil || len(resolved.Data) == 0 {
+		return storeMissing()
+	}
+	metrics, err := p.editor.backends.Fonts.OpenFont(resolved.Data)
+	if err != nil {
+		return storeMissing()
+	}
+	var gidToRune map[uint16]rune
+	if tbls, tblErr := basefont.FileTables(resolved.Data, 0); tblErr == nil && len(tbls["cmap"]) > 0 {
+		cmap := basefont.ParseCmapMappings(tbls["cmap"])
+		gidToRune = make(map[uint16]rune, len(cmap))
+		for r, gid := range cmap {
+			if gid == 0 || r == 0 {
+				continue
+			}
+			prev, exists := gidToRune[gid]
+			if !exists || pdfPreferMappedRune(r, prev) {
+				gidToRune[gid] = r
+			}
+		}
+	}
+	if p.editor.fontMetrics == nil {
+		p.editor.fontMetrics = make(map[string]FontMetrics)
+	}
+	p.editor.fontMetrics[cacheKey] = pdfExactCIDFontHolder{FontMetrics: metrics, gidToRune: gidToRune}
+	return metrics, gidToRune
+}
+
+// pdfMissingWidthFallbackAdvance 计算缺Widths非内嵌简单字体的回退千分之一字宽
+// 入参: metrics 实际渲染的外部字体度量, text 字符文本
+// 返回: float64 千分之一字号进位宽
+func pdfMissingWidthFallbackAdvance(metrics FontMetrics, text string) float64 {
+	if utf8.RuneCountInString(text) == 1 {
+		ch, _ := utf8.DecodeRuneInString(text)
+		if metrics != nil {
+			if upem := float64(metrics.UnitsPerEm()); upem > 0 {
+				if gid := metrics.GlyphIndex(ch); gid != 0 {
+					if adv := float64(metrics.GlyphAdvance(gid)) * 1000 / upem; adv > 0 {
+						return adv
+					}
+				}
+			}
+		}
+		if unicode.IsSpace(ch) {
+			return 250
+		}
+		if ch >= 0x2E80 {
+			return 1000
+		}
+	}
+	return 500
+}
+
+// warnFontOnce 按消息内容去重发出字体级非阻断告警
+// 入参: msg 告警文本
+func (p *pdfImporter) warnFontOnce(msg string) {
+	if p.warning == nil {
+		return
+	}
+	if p.fontWarnings == nil {
+		p.fontWarnings = make(map[string]bool)
+	}
+	if !p.fontWarnings[msg] {
+		p.fontWarnings[msg] = true
+		p.warning(pdfgo.Diagnostic{Message: msg})
+	}
+}
+
 // pdfSimpleFontWidthScales 按非内嵌简单字体显式Widths与回退字形进位宽计算逐字水平缩放比例
 // 入参: font 源PDF字体, glyphs 字形序列, metrics 回退字体度量
 // 返回: []float64 逐字缩放比例, bool 是否存在显著偏差
@@ -1073,6 +1199,118 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 	}
 	fill, stroke, visible := paintMode == 0 || paintMode == 2, paintMode == 1 || paintMode == 2, true
+	if !embedded && !skipSplit && !font.Vertical && font.MissingWidths && len(mark.Glyphs) > 0 && len(mark.Positions) == len(mark.Glyphs) {
+		fbMetrics, _ := p.fallbackExternalFont(id)
+		glyphs := slices.Clone(mark.Glyphs)
+		positions := slices.Clone(mark.Positions)
+		extraX := 0.0
+		for i := range glyphs {
+			positions[i].X += extraX
+			if glyphs[i].Width == 0 && glyphs[i].Name != ".notdef" {
+				adv := pdfMissingWidthFallbackAdvance(fbMetrics, glyphs[i].Text)
+				glyphs[i].Width = adv
+				extraX += adv / 1000 * mark.Size * mark.HorizontalScale
+			}
+		}
+		mark.Glyphs, mark.Positions = glyphs, positions
+	}
+	if !embedded && !skipSplit && font.Subtype == "Type0" && len(mark.Glyphs) > 0 {
+		hasUnmappedCID := false
+		for _, g := range mark.Glyphs {
+			if g.Text == "" && g.Name != ".notdef" {
+				hasUnmappedCID = true
+				break
+			}
+		}
+		if hasUnmappedCID {
+			cidMetrics, gidToRune := p.exactExternalCIDFont(id)
+			if cidMetrics == nil {
+				if p.warning != nil {
+					p.warnFontOnce(fmt.Sprintf("PDF unembedded CID font %s lacks ToUnicode and matching external font; unmapped glyphs omitted", font.Name))
+					keptGlyphs := make([]pdfgo.Glyph, 0, len(mark.Glyphs))
+					keptPositions := make([]pdfgo.Point, 0, len(mark.Positions))
+					for i, g := range mark.Glyphs {
+						if g.Text != "" || g.Name == ".notdef" {
+							keptGlyphs = append(keptGlyphs, g)
+							if i < len(mark.Positions) {
+								keptPositions = append(keptPositions, mark.Positions[i])
+							}
+						}
+					}
+					if len(keptGlyphs) == 0 {
+						return nil
+					}
+					mark.Glyphs, mark.Positions = keptGlyphs, keptPositions
+				}
+			} else {
+				p.warnFontOnce(fmt.Sprintf("PDF unembedded CID font %s lacks ToUnicode; glyphs resolved via matched external font", font.Name))
+				glyphs := slices.Clone(mark.Glyphs)
+				_, hasOutline := cidMetrics.(FontOutlines)
+				outlineFlags := make([]bool, len(glyphs))
+				anyOutline, allOutline := false, true
+				for i := range glyphs {
+					if glyphs[i].Text == "" && glyphs[i].Name != ".notdef" {
+						gid, ok := font.CIDGlyphID(glyphs[i].CID)
+						if !ok || gid >= cidMetrics.NumGlyphs() {
+							gid = 0
+						}
+						if gid != 0 {
+							if ch, found := gidToRune[gid]; found && cidMetrics.GlyphIndex(ch) == gid {
+								glyphs[i].Text = string(ch)
+							}
+						}
+						if glyphs[i].Text == "" {
+							glyphs[i].ID = gid
+							glyphs[i].HasID = true
+							if hasOutline && (fill || stroke || mark.Clip != nil) {
+								outlineFlags[i] = true
+							} else {
+								glyphs[i].Text = "\u00a4"
+							}
+						}
+					}
+					anyOutline = anyOutline || outlineFlags[i]
+					allOutline = allOutline && outlineFlags[i]
+				}
+				mark.Glyphs = glyphs
+				if anyOutline {
+					if allOutline || mark.Replacement != nil {
+						forceOutlineFill = true
+					} else {
+						var clipEntry pdfClipTextEntry
+						for s := 0; s < len(mark.Glyphs); {
+							e := s + 1
+							for e < len(mark.Glyphs) && outlineFlags[e] == outlineFlags[s] {
+								e++
+							}
+							sub := mark
+							sub.Glyphs, sub.Positions = mark.Glyphs[s:e], mark.Positions[s:e]
+							if mark.Clip != nil {
+								sub.Clip = new(pdfgo.TextClip)
+							}
+							if err := p.textRender(sub, widthScale, true, outlineFlags[s], false); err != nil {
+								return err
+							}
+							if sub.Clip != nil {
+								part := p.clipTexts[sub.Clip]
+								clipEntry.texts = append(clipEntry.texts, part.texts...)
+								clipEntry.paths = append(clipEntry.paths, part.paths...)
+								delete(p.clipTexts, sub.Clip)
+							}
+							s = e
+						}
+						if mark.Clip != nil {
+							if p.clipTexts == nil {
+								p.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
+							}
+							p.clipTexts[mark.Clip] = clipEntry
+						}
+						return nil
+					}
+				}
+			}
+		}
+	}
 	var vertMap map[uint16]uint16
 	if !embedded && !skipSplit && mark.Replacement == nil && len(mark.Glyphs) > 0 {
 		if font.Vertical && (paintMode != 3 || mark.Clip != nil) {
@@ -1209,11 +1447,22 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		outline = metrics.(FontOutlines)
 	}
 	needOutline := stroke
+	hasExternalCIDGlyph := false
 	for _, glyph := range mark.Glyphs {
 		needOutline = needOutline || glyph.Name == ".notdef"
+		if !embedded && glyph.HasID {
+			hasExternalCIDGlyph = true
+		}
 	}
 	verticalFallbackOutline := font.Vertical && !embedded && (stroke || forceOutlineFill)
-	if verticalFallbackOutline {
+	if hasExternalCIDGlyph && font.Subtype == "Type0" && (stroke || forceOutlineFill) {
+		if cidMetrics, _ := p.exactExternalCIDFont(id); cidMetrics != nil {
+			if provider, ok := cidMetrics.(FontOutlines); ok && provider != nil {
+				metrics, outline = cidMetrics, provider
+			}
+		}
+	}
+	if verticalFallbackOutline && outline == nil {
 		fbMetrics, fbVert := p.fallbackExternalFont(id)
 		if provider, ok := fbMetrics.(FontOutlines); ok && provider != nil {
 			metrics, outline, vertMap = fbMetrics, provider, fbVert
@@ -1268,6 +1517,10 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 	}
 	position := 0
+	var extMetrics FontMetrics
+	if !embedded && !outlineDraw {
+		extMetrics, _ = p.fallbackExternalFont(id)
+	}
 	for n, glyph := range mark.Glyphs {
 		if err := p.ctx.Err(); err != nil {
 			return err
@@ -1298,22 +1551,26 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		if embedded && gid >= metrics.NumGlyphs() {
 			return fmt.Errorf("PDF glyph index %d outside embedded font %s (%d glyphs)", gid, font.Name, metrics.NumGlyphs())
 		}
-		if !embedded && glyph.Text == "" {
+		if !embedded && glyph.Text == "" && !glyph.HasID {
 			return &pdfgo.UnsupportedError{Feature: "unmapped external font character"}
 		}
 		rotateOutline := false
 		if outlineDraw && !embedded && !undefined {
-			char, _ := utf8.DecodeRuneInString(glyph.Text)
-			if verticalFallbackOutline {
-				baseGID, _ := pdfVerticalFallbackRune(metrics, char)
-				if vgid := vertMap[baseGID]; vgid != 0 {
-					gid = vgid
-				} else {
-					gid = baseGID
-					rotateOutline = baseGID != 0 && pdfVerticalRotateRune(char)
-				}
+			if glyph.HasID {
+				gid = glyph.ID
 			} else {
-				gid = metrics.GlyphIndex(char)
+				char, _ := utf8.DecodeRuneInString(glyph.Text)
+				if verticalFallbackOutline {
+					baseGID, _ := pdfVerticalFallbackRune(metrics, char)
+					if vgid := vertMap[baseGID]; vgid != 0 {
+						gid = vgid
+					} else {
+						gid = baseGID
+						rotateOutline = baseGID != 0 && pdfVerticalRotateRune(char)
+					}
+				} else {
+					gid = metrics.GlyphIndex(char)
+				}
 			}
 		}
 		origin := mark.Positions[n]
@@ -1412,19 +1669,34 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			}
 		} else {
 			width := glyph.Width / 1000 * object.Size * mark.HorizontalScale
-			if font.Vertical {
-				if fbMetrics, _ := p.fallbackExternalFont(id); fbMetrics != nil && fbMetrics.UnitsPerEm() > 0 {
-					if utf8.RuneCountInString(glyph.Text) == 1 {
-						char, _ := utf8.DecodeRuneInString(glyph.Text)
-						if fbGID, _ := pdfVerticalFallbackRune(fbMetrics, char); fbGID != 0 {
-							if fbWidth := float64(fbMetrics.GlyphAdvance(fbGID)) / float64(fbMetrics.UnitsPerEm()) * object.Size * mark.HorizontalScale; fbWidth > width {
-								width = fbWidth
-							}
+			bounds := Box{X: 0, Y: -object.Size, W: width, H: object.Size * 1.25}
+			if extMetrics != nil && extMetrics.UnitsPerEm() > 0 && utf8.RuneCountInString(glyph.Text) == 1 {
+				char, _ := utf8.DecodeRuneInString(glyph.Text)
+				var fbGID uint16
+				if font.Vertical {
+					fbGID, _ = pdfVerticalFallbackRune(extMetrics, char)
+				} else {
+					fbGID = extMetrics.GlyphIndex(char)
+				}
+				if fbGID != 0 {
+					scaleX := mark.HorizontalScale * widthScale
+					if fbWidth := float64(extMetrics.GlyphAdvance(fbGID)) / float64(extMetrics.UnitsPerEm()) * object.Size * scaleX; fbWidth > bounds.W {
+						bounds.W = fbWidth
+					}
+					if provider, ok := extMetrics.(FontGlyphBounds); ok {
+						if gb, gbErr := provider.GlyphBounds(fbGID, object.Size); gbErr == nil && gb.W > 0 && gb.H > 0 {
+							x0 := math.Min(bounds.X, gb.X*scaleX)
+							y0 := math.Min(bounds.Y, gb.Y)
+							x1 := math.Max(bounds.X+bounds.W, (gb.X+gb.W)*scaleX)
+							y1 := math.Max(bounds.Y+bounds.H, gb.Y+gb.H)
+							bounds = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 						}
 					}
 				}
 			}
-			bounds := Box{X: 0, Y: -object.Size, W: width, H: object.Size * 1.25}
+			if bounds.W <= 0 && strings.TrimSpace(glyph.Text) != "" {
+				bounds.W = object.Size * mark.HorizontalScale * widthScale
+			}
 			if undefined {
 				b := font.BoundingBox
 				if b == nil {
@@ -1489,10 +1761,6 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	object.Fill = &fill
 	object.Stroke = &stroke
 	object.Visible = &visible
-	object.FillColor, err = p.color(mark.Style.Fill, mark.Style.RenderingIntent)
-	if err != nil {
-		return err
-	}
 	if fill && !outlineDraw {
 		object.FillColor, err = p.paintColor(mark.Style.Fill, box, mark.Style.RenderingIntent)
 		if err != nil {
@@ -1505,7 +1773,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	}
 	if mark.Clip != nil {
 		var entry pdfClipTextEntry
-		if outlineFill {
+		if outlineDraw {
 			for _, path := range glyphPaths {
 				if len(path.Segments) == 0 {
 					continue
@@ -1519,6 +1787,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		} else {
 			clipObject := object
 			clipObject.Clips = nil
+			clipObject.FillColor, clipObject.StrokeColor = nil, nil
 			clipObject.Fill, clipObject.Stroke = new(bool), new(bool)
 			*clipObject.Fill = true
 			*clipObject.Stroke = false
@@ -1948,9 +2217,13 @@ func (p *pdfImporter) externalFontDescriptor(font *pdfgo.Font) (string, bool, bo
 		}
 	}
 	if descriptor["FontFamily"] != nil {
-		if text, err := p.reader.ReadAnnotationTextContext(p.ctx, pdfgo.Annotation{Dictionary: descriptor}, "FontFamily", nil); err == nil {
-			if trimmed := strings.TrimSpace(text); trimmed != "" {
-				family = trimmed
+		if value, err := p.reader.Resolve(descriptor["FontFamily"]); err == nil {
+			if raw, ok := value.(pdfgo.String); ok {
+				if text, err := pdfgo.DecodeTextString(raw); err == nil {
+					if trimmed := strings.TrimSpace(text); trimmed != "" {
+						family = trimmed
+					}
+				}
 			}
 		} else if err := p.ctx.Err(); err != nil {
 			return "", false, false, err

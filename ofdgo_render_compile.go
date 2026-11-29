@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
+	"slices"
 	"strconv"
 )
 
@@ -527,18 +528,54 @@ func (c *semanticCompiler) objectStyle(object PathObject, defaults *DrawParam, l
 	style.stroke = withFillAlpha(style.stroke, object.Alpha)
 	style.localOptions = style.options
 	style.localOptions.Width = c.renderer.localStrokeWidth(style.localOptions.Width, linear)
-	if len(style.options.Dashes) > 0 {
-		style.options.Dashes = append([]float64(nil), style.options.Dashes...)
-	}
 	if scale := math.Sqrt(math.Abs(linear.a*linear.d - linear.b*linear.c)); scale > 0 {
 		style.options.Width *= scale
-		style.options.DashOffset *= scale
-		for i := range style.options.Dashes {
-			style.options.Dashes[i] *= scale
-		}
+		style.options.DashOffset, style.options.Dashes = scaleCanvasDash(style.options.DashOffset, style.options.Dashes, scale)
+	} else if len(style.options.Dashes) > 0 {
+		style.options.Dashes = slices.Clone(style.options.Dashes)
 	}
 	style.options.Width = c.renderer.deviceLineWidth(style.options.Width)
 	return style
+}
+
+// scaleCanvasDash 在缩放前后按完整周期归约虚线偏移与间隔副本，避免放大矩阵导致相位溢出
+// 入参: offset 虚线偏移, dashes 虚线间隔序列, scale 缩放因子
+// 返回: float64 缩放归约后的偏移, []float64 缩放后的虚线间隔副本
+func scaleCanvasDash(offset float64, dashes []float64, scale float64) (float64, []float64) {
+	if len(dashes) == 0 {
+		if finite(offset) {
+			return 0, nil
+		}
+		return offset, nil
+	}
+	if !finite(offset) {
+		scaled := slices.Clone(dashes)
+		for i := range scaled {
+			scaled[i] *= scale
+		}
+		return offset, scaled
+	}
+	if normalizedOffset, scaled := normalizeCanvasDash(offset, dashes); len(scaled) > 0 {
+		for i := range scaled {
+			scaled[i] *= scale
+		}
+		return normalizeCanvasDash(normalizedOffset*scale, scaled)
+	}
+	allZero := true
+	for _, d := range dashes {
+		if !finite(d) || d != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return 0, nil
+	}
+	scaled := slices.Clone(dashes)
+	for i := range scaled {
+		scaled[i] *= scale
+	}
+	return offset * scale, scaled
 }
 
 // pathObject 编译填充、描边和虚线路径
@@ -810,6 +847,21 @@ func (c *semanticCompiler) fillPattern(clip GeometryPath, pattern *PatternPaint,
 	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
 		return fmt.Errorf("pattern tile count exceeds limit")
 	}
+	patternAlpha := fillAlphaByte(pattern.Alpha)
+	if patternAlpha == 0 {
+		return nil
+	}
+	objectCount := 0
+	for range pattern.CellContent.objects() {
+		objectCount++
+		if objectCount > 1 {
+			break
+		}
+	}
+	useGroup := patternAlpha < 255 && (objectCount > 1 || (countX > 1 && xstep < pattern.Width) || (countY > 1 && ystep < pattern.Height))
+	if useGroup {
+		c.page.Commands = append(c.page.Commands, RasterCommand{Group: RasterGroupBegin, GroupAlpha: patternAlpha})
+	}
 	for x, end := int(startXF), int(endXF); x <= end; x++ {
 		for y, end := int(startYF), int(endYF); y <= end; y++ {
 			if c.renderer.pageContext != nil {
@@ -824,7 +876,7 @@ func (c *semanticCompiler) fillPattern(clip GeometryPath, pattern *PatternPaint,
 			if y%2 != 0 && (pattern.ReflectMethod == "Row" || pattern.ReflectMethod == "RowAndColumn") {
 				tile = tile.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
 			}
-			commands, err := c.patternCell(pattern, tile)
+			commands, err := c.patternCell(pattern, tile, useGroup)
 			if err != nil {
 				return err
 			}
@@ -832,6 +884,9 @@ func (c *semanticCompiler) fillPattern(clip GeometryPath, pattern *PatternPaint,
 				return err
 			}
 		}
+	}
+	if useGroup {
+		c.page.Commands = append(c.page.Commands, RasterCommand{Group: RasterGroupEnd})
 	}
 	return nil
 }

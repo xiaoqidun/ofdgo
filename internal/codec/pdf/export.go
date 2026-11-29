@@ -51,12 +51,6 @@ const (
 // pdfFileHeader 为PDF 1.7二进制文件头
 var pdfFileHeader = []byte("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")
 
-// TextPage 保存单页文字对象计数及待替换区段
-type TextPage struct {
-	Count        int
-	Replacements []pdfgo.TextReplacement
-}
-
 // RawImage 保存直通写入PDF的原始压缩图像流及元信息
 type RawImage struct {
 	Key              image.Image
@@ -401,18 +395,6 @@ func putBigEndian(dst []byte, v uint64) {
 	}
 }
 
-// CatalogRef 返回文档目录对象引用
-// 返回: pdfgo.Reference 目录引用
-func (w *StreamWriter) CatalogRef() pdfgo.Reference {
-	return w.catalogRef
-}
-
-// InfoRef 返回文档信息对象引用
-// 返回: pdfgo.Reference 信息引用
-func (w *StreamWriter) InfoRef() pdfgo.Reference {
-	return w.infoRef
-}
-
 // PageRef 返回指定零基页码的预分配页面对象引用
 // 入参: index 页面零基索引
 // 返回: pdfgo.Reference 页面引用
@@ -470,34 +452,6 @@ func (w *StreamWriter) WriteObject(ref pdfgo.Reference, obj pdfgo.Object) error 
 		return w.flushObjStm()
 	}
 	return nil
-}
-
-// WriteDirectObject 将非流间接对象直接写出到文件顶层，不进入对象流
-// 入参: ref 目标对象引用, obj PDF对象值
-// 返回: error 写入或取消错误
-func (w *StreamWriter) WriteDirectObject(ref pdfgo.Reference, obj pdfgo.Object) error {
-	if w.err != nil {
-		return w.err
-	}
-	if err := w.ctx.Err(); err != nil {
-		w.err = err
-		return err
-	}
-	w.xrefMu.Lock()
-	valid := ref.Number > 0 && int(ref.Number) < len(w.xref)
-	if valid {
-		w.xref[ref.Number] = xrefEntry{kind: xrefNormal, field2: uint64(w.pos), field3: 0}
-	}
-	w.xrefMu.Unlock()
-	if !valid {
-		return fmt.Errorf("invalid PDF object reference %d", ref.Number)
-	}
-	w.scratchBuf.Reset()
-	w.scratchBuf.WriteString(strconv.FormatInt(ref.Number, 10))
-	w.scratchBuf.WriteString(" 0 obj\n")
-	appendPDFObject(&w.scratchBuf, obj)
-	w.scratchBuf.WriteString("\nendobj\n")
-	return w.writeRaw(w.scratchBuf.Bytes())
 }
 
 // WriteStream 写出PDF流对象并在启用压缩且无既有过滤器时执行Flate压缩

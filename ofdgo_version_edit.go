@@ -367,14 +367,17 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 		if sigNode := body.child("Signatures"); sigNode != nil {
 			sigList, err := versionFileLocation("OFD.xml", editorImportText(data, sigNode))
 			if err == nil && sigList != "" {
-				shared[sigList] = true
 				listData, readErr := r.readFileViewContext(ctx, sigList)
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				var list Signatures
 				if readErr == nil && xml.Unmarshal(listData, &list) == nil {
-					for _, item := range list.List {
+					_, otherEntries, filterErr := r.filterViewSignatures(ctx, sigList, list)
+					if filterErr != nil {
+						return nil, filterErr
+					}
+					for _, item := range otherEntries {
 						if err := ctx.Err(); err != nil {
 							return nil, err
 						}
@@ -393,6 +396,15 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 							delete(shared, "")
 							delete(shared, ".")
 						}
+					}
+				}
+				if !shared[sigList] {
+					listShared, shareErr := r.currentSignatureListShared(ctx, sigList)
+					if shareErr != nil {
+						return nil, shareErr
+					}
+					if listShared {
+						shared[sigList] = true
 					}
 				}
 			}
@@ -620,7 +632,7 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if name != "OFD.xml" && shared[name] && owned[name] {
+		if name != "OFD.xml" && shared[name] && owned[name] && remaps[name] == "" {
 			allocate(name)
 		}
 	}

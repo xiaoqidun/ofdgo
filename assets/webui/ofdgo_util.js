@@ -299,6 +299,8 @@ export class DocumentDialogs {
 				panel.remove();
 			}
 			panel.removeAttribute("open");
+			if (record.initial) this.applySnapshot(record.initial, panel);
+			record.owner = null;
 		}
 		this.owner = null;
 		this.paint();
@@ -464,8 +466,8 @@ export class DocumentDialogs {
 }
 
 export class SelectPicker {
-	constructor(onOpen) {
-		Object.assign(this, { onOpen, select: null, options: [], active: -1, selected: -1, query: "", queryTime: 0, frame: 0, touchClick: false });
+	constructor(onOpen, beforeOpen = null) {
+		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, selected: -1, query: "", queryTime: 0, frame: 0, touchClick: false, openSeq: 0, opening: null });
 		this.list = document.createElement("div");
 		this.list.className = "dropdown-list";
 		this.list.setAttribute("popover", "manual");
@@ -473,28 +475,31 @@ export class SelectPicker {
 		window.addEventListener("pointerdown", event => {
 			if (event.button !== 0) return;
 			this.touchClick = false;
-			const select = event.target.closest("select");
+			const select = this.targetSelect(event.target);
 			if (select && !select.matches(":disabled")) event.preventDefault();
-			if (this.select && event.target !== this.select && !this.list.contains(event.target)) this.close();
+			if ((this.select || this.opening) && event.target !== this.select && !this.list.contains(event.target)) {
+				if (select && select === this.opening) return;
+				this.close();
+			}
 		}, true);
 		window.addEventListener("pointerup", event => {
-			const select = event.target.closest("select");
+			const select = this.targetSelect(event.target);
 			if (event.pointerType !== "touch" || !select || select.matches(":disabled")) return;
 			event.preventDefault();
 			if (this.select === select) this.close();
-			else this.show(select);
+			else if (this.opening !== select) this.show(select);
 			this.touchClick = true;
 		}, true);
 		window.addEventListener("mousedown", event => {
-			if (event.button === 0 && event.target.closest("select")) event.preventDefault();
+			if (event.button === 0 && this.targetSelect(event.target)) event.preventDefault();
 		}, true);
 		window.addEventListener("click", event => {
-			const select = event.target.closest("select");
+			const select = this.targetSelect(event.target);
 			if (!select || select.matches(":disabled")) return;
 			event.preventDefault();
 			if (this.touchClick) { this.touchClick = false; return; }
 			if (this.select === select) this.close();
-			else this.show(select);
+			else if (this.opening !== select) this.show(select);
 		}, true);
 		window.addEventListener("keydown", event => this.keyDown(event), true);
 		window.addEventListener("focusin", event => {
@@ -507,21 +512,53 @@ export class SelectPicker {
 		window.addEventListener("blur", () => this.close());
 		window.addEventListener("pagehide", () => this.close());
 		document.addEventListener("close", event => {
-			if (this.select && event.target.contains(this.select)) this.close();
+			const target = this.select || this.opening;
+			if (target && event.target.contains(target)) this.close();
 		}, true);
 		document.addEventListener("reset", event => {
-			if (this.select?.form === event.target) this.close();
+			if ((this.select || this.opening)?.form === event.target) this.close();
 		}, true);
 		document.addEventListener("change", event => {
 			if (event.target === this.select) this.render();
 		}, true);
 	}
 
+	targetSelect(node) {
+		const element = node instanceof Element ? node : node?.parentElement;
+		const select = element?.closest("select");
+		return select && !select.multiple && !(select.size > 1) ? select : null;
+	}
+
+	canOpen(select) {
+		return Boolean(select && select.isConnected && !select.matches(":disabled") && !select.closest("[hidden], [inert], dialog:not([open])") && select.getClientRects().length);
+	}
+
 	show(select) {
+		if (!this.canOpen(select)) return;
+		if (this.opening === select) return;
 		this.close();
+		const prepared = this.beforeOpen?.(select);
+		if (prepared && typeof prepared.then === "function") {
+			const seq = ++this.openSeq;
+			this.opening = select;
+			Promise.resolve(prepared).then(ok => {
+				if (this.openSeq !== seq || this.opening !== select) return;
+				this.opening = null;
+				if (ok !== false) this.open(select);
+			}, () => {
+				if (this.openSeq === seq && this.opening === select) this.opening = null;
+			});
+			return;
+		}
+		if (prepared === false) return;
+		this.open(select);
+	}
+
+	open(select) {
+		if (!this.canOpen(select)) return;
 		this.onOpen?.();
 		select.focus({ preventScroll: true });
-		if (!select.isConnected || select.matches(":disabled")) return;
+		if (!this.canOpen(select)) return;
 		this.select = select;
 		(select.closest("dialog") || document.body).append(this.list);
 		this.render();
@@ -605,6 +642,8 @@ export class SelectPicker {
 	}
 
 	close() {
+		this.openSeq++;
+		this.opening = null;
 		if (!this.select) return;
 		this.observer?.disconnect();
 		this.observer = null;
@@ -624,7 +663,7 @@ export class SelectPicker {
 		if (event.defaultPrevented || event.isComposing) return;
 		this.touchClick = false;
 		if (event.ctrlKey || event.metaKey || event.key === "Tab") { this.close(); return; }
-		const select = event.target.closest("select");
+		const select = this.targetSelect(event.target);
 		if (!select || select.matches(":disabled") || event.altKey && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
 		const key = event.key, open = this.select === select;
 		if (key === "Escape") {
@@ -668,7 +707,11 @@ export function setInputFiles(input, files) {
 	for (const file of files) transfer.items.add(file instanceof view.File ? file : new view.File([], file.name, {type: file.type}));
 	delete input.files;
 	input.files = transfer.files;
-	if (native) Object.defineProperty(input, "files", {configurable: true, get: () => input.value ? files : []});
+	if (native) Object.defineProperty(input, "files", {configurable: true, get() {
+		if (input.value) return files;
+		delete input.files;
+		return input.files;
+	}});
 }
 
 export function positionDropdown(list, anchor, fit = false) {

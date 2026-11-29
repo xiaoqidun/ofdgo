@@ -97,6 +97,9 @@ type Editor struct {
 	ownedReader        *Reader
 	ownedOwner         *Editor
 	ownedTx            *EditorChanges
+	identityCounter    *uint64
+	docTokens          map[string]uint64
+	verTokens          map[string]uint64
 }
 
 // editorResource 文档内嵌资源
@@ -140,12 +143,13 @@ func NewEditor() *Editor {
 			CreationDate: time.Now().Format("2006-01-02"),
 			Creator:      ofdCreator,
 		},
-		fonts:       make(map[string]*FontResource),
-		images:      make(map[string]image.Point),
-		resourceID:  make(map[editorResourceKey]string),
-		promoted:    make(map[string]string),
-		fontMetrics: make(map[string]FontMetrics),
-		backends:    defaultRenderBackends(),
+		fonts:           make(map[string]*FontResource),
+		images:          make(map[string]image.Point),
+		resourceID:      make(map[editorResourceKey]string),
+		promoted:        make(map[string]string),
+		fontMetrics:     make(map[string]FontMetrics),
+		backends:        defaultRenderBackends(),
+		identityCounter: new(uint64),
 	}
 }
 
@@ -483,6 +487,8 @@ func (e *Editor) Close() error {
 	e.ownedReader = nil
 	e.ownedOwner = nil
 	e.ownedTx = nil
+	e.docTokens = nil
+	e.verTokens = nil
 	e.saveTarget = nil
 	return err
 }
@@ -1118,6 +1124,7 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 			if err := e.fitImage(&object.ImageObject, fit); err != nil {
 				return err
 			}
+			object.state.crop = nil
 		}
 		return e.UpdateObject(page, id, object)
 	})
@@ -1393,7 +1400,7 @@ func (v *editorValidation) prepareObject(id string, object GraphicObject) (Graph
 		if err := e.prepareText(obj); err != nil {
 			return GraphicObject{}, err
 		}
-		if e.objectOrigin(obj.ID) != nil {
+		if origin := e.objectOrigin(id); origin != nil && slices.Equal(codes, origin.object.TextObject.TextCode) {
 			obj.TextCode = codes
 		}
 		obj.ID = id

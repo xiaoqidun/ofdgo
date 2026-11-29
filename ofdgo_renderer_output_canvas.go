@@ -25,7 +25,9 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +35,7 @@ import (
 	"github.com/tdewolff/canvas"
 	"github.com/tdewolff/canvas/renderers/ps"
 	"github.com/tdewolff/canvas/renderers/svg"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -225,9 +228,7 @@ func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession,
 // 返回: pdfgo.Reference 内容流引用, pdfgo.Reference 资源字典引用, error 写入错误
 func commitCompiledPDFPage(sw *codecpdf.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
 	contentRef, exists := session.contentRefs[res.digest]
-	if exists {
-		session.contentHits.Add(1)
-	} else {
+	if !exists {
 		contentRef = sw.AllocRef()
 		if err := sw.WritePreencodedStream(contentRef, pdfgo.Dictionary{"Filter": pdfgo.Name("FlateDecode")}, res.compressed); err != nil {
 			return pdfgo.Reference{}, pdfgo.Reference{}, err
@@ -388,14 +389,10 @@ func (DefaultBackend) RenderEPS(ctx context.Context, r *Renderer, page *PageCont
 	options.Format = ps.EncapsulatedPostScript
 	buffer := bufio.NewWriter(writer)
 	renderer := ps.New(canvasEPSWriter{buffer}, c.W, c.H, &options)
-	if r.compression.Mode == CompressionUnchanged {
-		c.RenderTo(renderer)
-	} else {
-		optimized := &epsImageRenderer{PS: renderer, writer: buffer, options: r.compression, ctx: ctx}
-		c.RenderTo(optimized)
-		if optimized.err != nil {
-			return optimized.err
-		}
+	optimized := &epsImageRenderer{PS: renderer, writer: buffer, options: r.compression, ctx: ctx}
+	c.RenderTo(optimized)
+	if optimized.err != nil {
+		return optimized.err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -448,6 +445,9 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	}
 	session := newPDFStreamSession(sw, r.compression)
 	navWriter := codecpdf.NewNavWriter(sw)
+	if !r.printing && len(navigation.attachments) > 0 {
+		navWriter.ReserveAttachments(slices.Sorted(maps.Keys(navigation.attachments)))
+	}
 	pageGroupRef := sw.AllocRef()
 	if err := sw.WriteObject(pageGroupRef, pdfgo.Dictionary{
 		"Type": pdfgo.Name("Group"),
@@ -556,11 +556,9 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		}
 	}()
 	if workers > 1 && len(pages) > 1 {
-		workerCtx, cancelWorkers := context.WithCancel(ctx)
-		defer cancelWorkers()
 		forkedRenderers = make([]*Renderer, 0, workers)
 		for range workers {
-			forked, forkErr := r.Fork(workerCtx)
+			forked, forkErr := r.Fork(ctx)
 			if forkErr != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -582,7 +580,6 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 			locKey := pdfPageBaseLocKey{baseLoc: page.Source.BaseLoc, box: page.Box}
 			if canReusePDFBaseLoc(r, page) {
 				if shared, ok := baseLocCache[locKey]; ok {
-					session.contentHits.Add(1)
 					if err := writeSinglePage(i, shared.contentRef, shared.resourcesRef, nil); err != nil {
 						return err
 					}
@@ -764,9 +761,10 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 			outlines := make([]codecpdf.NavOutline, len(navigation.Outline))
 			for i, item := range navigation.Outline {
 				outlines[i] = codecpdf.NavOutline{
-					Title:   item.Name,
-					Level:   item.Level,
-					Actions: pdfNavigationValues(item.Actions, pageRefs),
+					Title:     item.Name,
+					Level:     item.Level,
+					Collapsed: !item.Expanded,
+					Actions:   pdfNavigationValues(item.Actions, pageRefs),
 				}
 			}
 			outlineRef, ok, err := navWriter.WriteOutlines(ctx, outlines)
@@ -803,64 +801,108 @@ func (w canvasEPSWriter) Write(data []byte) (int, error) {
 	return w.Writer.Write(data)
 }
 
-// RenderImage 写出Flate或更小的JPEG图片，保留显示尺寸与变换
+// RenderImage 写出Flate、掩码或更小的JPEG图片，保留显示尺寸、灰度色彩空间、透明掩码与白底混合
 // 入参: img 图片, matrix 绘制变换
 func (r *epsImageRenderer) RenderImage(img image.Image, matrix canvas.Matrix) {
 	if r.err != nil {
 		return
 	}
-	if dpi := r.options.ImageDPI(); dpi > 0 {
-		original := img.Bounds().Size()
-		target := compressionImageSize(math.Hypot(matrix[0][0], matrix[1][0])*float64(original.X), math.Hypot(matrix[0][1], matrix[1][1])*float64(original.Y), dpi)
-		img, r.err = pdfgo.ResizeImage(r.ctx, img, target)
-		if r.err != nil {
-			return
-		}
-		size := img.Bounds().Size()
-		if size.X > 0 && size.Y > 0 {
-			matrix = matrix.Scale(float64(original.X)/float64(size.X), float64(original.Y)/float64(size.Y))
+	img, r.err = baseimage.PixelDataContext(r.ctx, unwrapEncodedImage(img))
+	if r.err != nil {
+		return
+	}
+	if r.options.Mode != CompressionUnchanged {
+		if dpi := r.options.ImageDPI(); dpi > 0 {
+			original := img.Bounds().Size()
+			target := compressionImageSize(math.Hypot(matrix[0][0], matrix[1][0])*float64(original.X), math.Hypot(matrix[0][1], matrix[1][1])*float64(original.Y), dpi)
+			img, r.err = pdfgo.ResizeImage(r.ctx, img, target)
+			if r.err != nil {
+				return
+			}
+			size := img.Bounds().Size()
+			if size.X > 0 && size.Y > 0 {
+				matrix = matrix.Scale(float64(original.X)/float64(size.X), float64(original.Y)/float64(size.Y))
+			}
 		}
 	}
 	bounds := img.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
-	pixels := make([]byte, width*3)
-	var encoded bytes.Buffer
-	compressor, _ := zlib.NewWriterLevel(&encoded, zlib.BestCompression)
-	opaque := true
-	native, _ := img.(image.RGBA64Image)
-	for y := 0; y < height; y++ {
-		if r.err = r.ctx.Err(); r.err != nil {
-			return
+	if width <= 0 || height <= 0 {
+		return
+	}
+	compressLevel := zlib.DefaultCompression
+	if r.options.Mode != CompressionUnchanged {
+		compressLevel = zlib.BestCompression
+	}
+	var encoded, maskEncoded bytes.Buffer
+	compressor, _ := zlib.NewWriterLevel(&encoded, compressLevel)
+	opaque, hasZeroAlpha := true, false
+	gray, isGray := img.(*image.Gray)
+	if isGray {
+		for y := 0; y < height; y++ {
+			if r.err = r.ctx.Err(); r.err != nil {
+				return
+			}
+			off := gray.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			if _, r.err = compressor.Write(gray.Pix[off : off+width]); r.err != nil {
+				return
+			}
 		}
-		clear(pixels)
-		for x := 0; x < width; x++ {
-			if x&4095 == 0 {
-				if r.err = r.ctx.Err(); r.err != nil {
-					return
+	} else {
+		pixels := make([]byte, width*3)
+		maskRow := make([]byte, (width+7)/8)
+		maskCompressor, _ := zlib.NewWriterLevel(&maskEncoded, compressLevel)
+		hasVisible := false
+		native, _ := img.(image.RGBA64Image)
+		for y := 0; y < height; y++ {
+			if r.err = r.ctx.Err(); r.err != nil {
+				return
+			}
+			clear(maskRow)
+			for x := 0; x < width; x++ {
+				if x&4095 == 0 {
+					if r.err = r.ctx.Err(); r.err != nil {
+						return
+					}
+				}
+				var red, green, blue, alpha uint32
+				if native != nil {
+					pixel := native.RGBA64At(bounds.Min.X+x, bounds.Min.Y+y)
+					red, green, blue, alpha = uint32(pixel.R), uint32(pixel.G), uint32(pixel.B), uint32(pixel.A)
+				} else {
+					red, green, blue, alpha = img.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+				}
+				offset := x * 3
+				if alpha == 65535 {
+					hasVisible = true
+					maskRow[x>>3] |= 0x80 >> (x & 7)
+					pixels[offset], pixels[offset+1], pixels[offset+2] = byte(red>>8), byte(green>>8), byte(blue>>8)
+				} else if alpha == 0 {
+					opaque, hasZeroAlpha = false, true
+					pixels[offset], pixels[offset+1], pixels[offset+2] = 255, 255, 255
+				} else {
+					opaque, hasVisible = false, true
+					maskRow[x>>3] |= 0x80 >> (x & 7)
+					inv := 65535 - alpha
+					pixels[offset] = byte(min(uint32(65535), red+inv) >> 8)
+					pixels[offset+1] = byte(min(uint32(65535), green+inv) >> 8)
+					pixels[offset+2] = byte(min(uint32(65535), blue+inv) >> 8)
 				}
 			}
-			var red, green, blue, alpha uint32
-			if native != nil {
-				pixel := native.RGBA64At(bounds.Min.X+x, bounds.Min.Y+y)
-				red, green, blue, alpha = uint32(pixel.R), uint32(pixel.G), uint32(pixel.B), uint32(pixel.A)
-			} else {
-				red, green, blue, alpha = img.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+			if r.err = r.ctx.Err(); r.err != nil {
+				return
 			}
-			if alpha != 65535 {
-				opaque = false
+			if _, r.err = compressor.Write(pixels); r.err != nil {
+				return
 			}
-			if alpha == 65535 {
-				offset := x * 3
-				pixels[offset], pixels[offset+1], pixels[offset+2] = byte(red>>8), byte(green>>8), byte(blue>>8)
-			} else if alpha != 0 {
-				offset := x * 3
-				pixels[offset], pixels[offset+1], pixels[offset+2] = byte(red*65535/alpha>>8), byte(green*65535/alpha>>8), byte(blue*65535/alpha>>8)
+			if _, r.err = maskCompressor.Write(maskRow); r.err != nil {
+				return
 			}
 		}
-		if r.err = r.ctx.Err(); r.err != nil {
+		if !hasVisible {
 			return
 		}
-		if _, r.err = compressor.Write(pixels); r.err != nil {
+		if r.err = maskCompressor.Close(); r.err != nil {
 			return
 		}
 	}
@@ -891,7 +933,37 @@ func (r *epsImageRenderer) RenderImage(img image.Image, matrix canvas.Matrix) {
 		interpolate = false
 	}
 	m := matrix.Scale(float64(width), float64(height))
-	_, r.err = fmt.Fprintf(r.writer, " gsave /DeviceRGB setcolorspace [%s %s %s %s %s %s] concat <</ImageType 1 /BitsPerComponent 8 /Decode [0 1 0 1 0 1] /Interpolate %t /Width %d /Height %d /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource currentfile /ASCII85Decode filter /%s filter>>image\n", ofdNumber(m[0][0]), ofdNumber(m[1][0]), ofdNumber(m[0][1]), ofdNumber(m[1][1]), ofdNumber(m[0][2]), ofdNumber(m[1][2]), interpolate, width, height, width, height, height, filter)
+	if hasZeroAlpha {
+		_, r.err = fmt.Fprintf(r.writer, " gsave 1 dict begin /DeviceRGB setcolorspace [%s %s %s %s %s %s] concat { /m currentfile /ASCII85Decode filter /FlateDecode filter /ReusableStreamDecode filter def } exec\n", ofdNumber(m[0][0]), ofdNumber(m[1][0]), ofdNumber(m[0][1]), ofdNumber(m[1][1]), ofdNumber(m[0][2]), ofdNumber(m[1][2]))
+		if r.err != nil {
+			return
+		}
+		maskWriter := ascii85.NewEncoder(r.writer)
+		if _, r.err = maskWriter.Write(maskEncoded.Bytes()); r.err != nil {
+			return
+		}
+		if r.err = maskWriter.Close(); r.err != nil {
+			return
+		}
+		_, r.err = fmt.Fprintf(r.writer, "~>\n<</ImageType 3 /InterleaveType 3 /DataDict <</ImageType 1 /BitsPerComponent 8 /Decode [0 1 0 1 0 1] /Interpolate %t /Width %d /Height %d /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource currentfile /ASCII85Decode filter /%s filter>> /MaskDict <</ImageType 1 /BitsPerComponent 1 /Width %d /Height %d /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource m>> >> image\n", interpolate, width, height, width, height, height, filter, width, height, width, height, height)
+		if r.err != nil {
+			return
+		}
+		writer := ascii85.NewEncoder(r.writer)
+		if _, r.err = writer.Write(data); r.err != nil {
+			return
+		}
+		if r.err = writer.Close(); r.err != nil {
+			return
+		}
+		_, r.err = io.WriteString(r.writer, "~>\nm closefile end grestore")
+		return
+	}
+	colorSpace, decode := "/DeviceRGB", "[0 1 0 1 0 1]"
+	if isGray {
+		colorSpace, decode = "/DeviceGray", "[0 1]"
+	}
+	_, r.err = fmt.Fprintf(r.writer, " gsave %s setcolorspace [%s %s %s %s %s %s] concat <</ImageType 1 /BitsPerComponent 8 /Decode %s /Interpolate %t /Width %d /Height %d /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource currentfile /ASCII85Decode filter /%s filter>>image\n", colorSpace, ofdNumber(m[0][0]), ofdNumber(m[1][0]), ofdNumber(m[0][1]), ofdNumber(m[1][1]), ofdNumber(m[0][2]), ofdNumber(m[1][2]), decode, interpolate, width, height, width, height, height, filter)
 	if r.err != nil {
 		return
 	}

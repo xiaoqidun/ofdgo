@@ -27,14 +27,12 @@ import (
 	"strings"
 )
 
-// editorDocumentIdentity 标记编辑状态所属的文档和版本，不持有页面或资源数据
+// editorDocumentIdentity 标记编辑状态所属的逻辑文档与版本代次，不持有页面或资源数据
 type editorDocumentIdentity struct {
-	root    string
-	id      string
-	version string
-	fresh   bool
-	single  bool
-	fromNew bool
+	directory string
+	docToken  uint64
+	version   string
+	verToken  uint64
 }
 
 // DocumentCount 获取编辑包内的文档数量，新建编辑器包含一个当前文档
@@ -87,7 +85,7 @@ func (e *Editor) SelectDocumentContext(ctx context.Context, index int) error {
 	defer target.Close()
 	before := e.transactionSnapshot()
 	next := *e
-	if err := next.adoptDocumentReader(ctx, target, retiredTags); err != nil {
+	if err := next.adoptDocumentReader(ctx, target, retiredTags, false); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -145,7 +143,7 @@ func (e *Editor) SetDocumentInfoContext(ctx context.Context, index int, info Doc
 		e.SetInfo(info)
 		return nil
 	}
-	return e.editDocumentsWithVersion(ctx, true, func(reader *Reader, data []byte, _ *editorXML) (int, error) {
+	return e.editDocumentsWithVersion(ctx, true, e.source != nil, func(reader *Reader, data []byte, _ *editorXML) (int, error) {
 		updated, err := editorUpdateInfoXML(data, NewEditor().Info.DocID, index, before, info)
 		if err != nil {
 			return 0, err
@@ -178,7 +176,8 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 	if _, err := created.AddPage(width, height); err != nil {
 		return 0, err
 	}
-	err := e.editDocumentsWithVersion(ctx, false, func(reader *Reader, data []byte, root *editorXML) (int, error) {
+	var addedDir string
+	err := e.editDocumentsWithIdentity(ctx, false, false, func(reader *Reader, data []byte, root *editorXML) (int, error) {
 		occupied := make(map[string]bool)
 		for name := range reader.fileNames {
 			if err := ctx.Err(); err != nil {
@@ -198,6 +197,7 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 				break
 			}
 		}
+		addedDir = directory
 		createdReader, err := created.Reader(ctx)
 		if err != nil {
 			return 0, err
@@ -233,6 +233,8 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 		}
 		reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{{position, position, bytes.TrimPrefix(body, []byte(xml.Header))}})
 		return at, nil
+	}, func(next *Editor, _ *Reader) {
+		next.allocateDocumentToken(addedDir)
 	})
 	if err != nil {
 		return 0, err
@@ -282,7 +284,7 @@ func (e *Editor) MoveDocumentContext(ctx context.Context, from, to int) error {
 	if from == to {
 		return nil
 	}
-	return e.editDocumentsWithVersion(ctx, true, func(reader *Reader, data []byte, root *editorXML) (int, error) {
+	return e.editDocumentsWithVersion(ctx, true, e.source != nil, func(reader *Reader, data []byte, root *editorXML) (int, error) {
 		nodes := make([]*editorXML, 0, reader.DocumentCount())
 		bodies := make([][]byte, 0, reader.DocumentCount())
 		for _, body := range root.children {
@@ -342,8 +344,10 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 	if e.DocumentCount() == 1 {
 		return fmt.Errorf("package must contain at least one document")
 	}
-	return e.editDocumentsWithVersion(ctx, index != e.DocumentIndex(), func(reader *Reader, data []byte, root *editorXML) (int, error) {
-		removed, err := reader.documentFiles(ctx, index)
+	stay := index != e.DocumentIndex()
+	var removedDir string
+	return e.editDocumentsWithIdentity(ctx, stay, stay && e.source != nil, func(reader *Reader, data []byte, root *editorXML) (int, error) {
+		removed, err := reader.documentFilesScoped(ctx, index)
 		if err != nil {
 			return 0, err
 		}
@@ -353,11 +357,11 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				others = append(others, other)
 			}
 		}
-		kept, err := reader.documentFiles(ctx, others...)
+		kept, err := reader.documentFilesScoped(ctx, others...)
 		if err != nil {
 			return 0, err
 		}
-		signedKept, err := reader.signatureReferenceFiles(ctx, index)
+		signedKept, digestRefs, err := reader.documentSignatureReferences(ctx, others, true)
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
@@ -365,6 +369,167 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 			return 0, err
 		}
 		maps.Copy(kept, signedKept)
+		candidateLists := make(map[string]bool)
+		otherVersions := make(map[int][]DocumentVersionInfo, len(others))
+		for docIdx, docBody := range reader.ofd.DocBody {
+			if strings.TrimSpace(docBody.Signatures) != "" {
+				if clean := cleanPackagePath(resolveResourcePath("OFD.xml", "", docBody.Signatures)); validPackagePath(clean) && kept[clean] {
+					candidateLists[clean] = true
+				}
+			}
+			if docBody.versioned {
+				vers, verErr := reader.documentVersionsForIndex(ctx, docIdx)
+				if verErr != nil {
+					return 0, verErr
+				}
+				if docIdx != index {
+					otherVersions[docIdx] = vers
+				}
+				for _, ver := range vers {
+					for _, vf := range ver.Files {
+						clean := cleanPackagePath(vf.Location)
+						if validPackagePath(clean) && clean != "OFD.xml" && kept[clean] && strings.EqualFold(path.Ext(clean), ".xml") && (reader.fileNames[clean] || reader.files[clean] != nil) {
+							candidateLists[clean] = true
+						}
+					}
+				}
+			}
+		}
+		updatedLists := make(map[string][]byte)
+		isolatedLists := make(map[string]string)
+		for _, sigListPath := range slices.Sorted(maps.Keys(candidateLists)) {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			listData, readErr := reader.readFileViewContext(ctx, sigListPath)
+			if readErr != nil {
+				return 0, readErr
+			}
+			var probe struct {
+				XMLName xml.Name `xml:"Signatures"`
+			}
+			if xml.Unmarshal(listData, &probe) != nil || probe.XMLName.Local != "Signatures" || classifyOFDNamespace(probe.XMLName.Space) == ofdXMLUnknown {
+				continue
+			}
+			prunedData, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, sigListPath, listData, index, nil)
+			if pruneErr != nil {
+				return 0, pruneErr
+			}
+			if prunedData == nil {
+				continue
+			}
+			if !digestRefs[sigListPath] {
+				updatedLists[sigListPath] = prunedData
+			} else {
+				newListPath := packageAvailableName(reader, updatedLists, sigListPath)
+				updatedLists[newListPath] = prunedData
+				isolatedLists[sigListPath] = newListPath
+			}
+		}
+		replacedInVer := make(map[string]map[string]bool)
+		if len(isolatedLists) != 0 {
+			merged := maps.Clone(reader.files)
+			if merged == nil {
+				merged = make(map[string][]byte, len(updatedLists))
+			}
+			maps.Copy(merged, updatedLists)
+			for _, otherIdx := range others {
+				otherVers := otherVersions[otherIdx]
+				if len(otherVers) == 0 {
+					continue
+				}
+				otherView := reader.deriveView(merged, otherIdx, nil)
+				for _, ver := range otherVers {
+					verLoc := cleanPackagePath(ver.Location)
+					if !validPackagePath(verLoc) || signedKept[verLoc] {
+						continue
+					}
+					for _, vf := range ver.Files {
+						clean := cleanPackagePath(vf.Location)
+						newListPath := isolatedLists[clean]
+						if newListPath == "" {
+							continue
+						}
+						_, updatedVer, updateErr := signatureUpdateVersionManifest(ctx, otherView, verLoc, clean, newListPath, []string{newListPath}, nil)
+						if updateErr != nil {
+							return 0, updateErr
+						}
+						if updatedVer != nil {
+							updatedLists[verLoc] = updatedVer
+							merged[verLoc] = updatedVer
+							if replacedInVer[verLoc] == nil {
+								replacedInVer[verLoc] = make(map[string]bool)
+							}
+							replacedInVer[verLoc][clean] = true
+						}
+					}
+				}
+			}
+		}
+		retainedLists := make(map[string]bool)
+		for _, otherIdx := range others {
+			otherBody := reader.ofd.DocBody[otherIdx]
+			if strings.TrimSpace(otherBody.Signatures) != "" {
+				if clean := cleanPackagePath(resolveResourcePath("OFD.xml", "", otherBody.Signatures)); validPackagePath(clean) {
+					if newPath := isolatedLists[clean]; newPath != "" {
+						retainedLists[newPath] = true
+					} else {
+						retainedLists[clean] = true
+					}
+				}
+			}
+			for _, ver := range otherVersions[otherIdx] {
+				verLoc := cleanPackagePath(ver.Location)
+				for _, vf := range ver.Files {
+					clean := cleanPackagePath(vf.Location)
+					if !validPackagePath(clean) || clean == "OFD.xml" || !strings.EqualFold(path.Ext(clean), ".xml") {
+						continue
+					}
+					if newPath := isolatedLists[clean]; newPath != "" && replacedInVer[verLoc][clean] {
+						retainedLists[newPath] = true
+					} else {
+						retainedLists[clean] = true
+					}
+				}
+			}
+		}
+		for _, sigListPath := range slices.Sorted(maps.Keys(retainedLists)) {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			listData, ok := updatedLists[sigListPath]
+			if !ok {
+				var readErr error
+				listData, readErr = reader.readFileViewContext(ctx, sigListPath)
+				if readErr != nil {
+					if ctx.Err() != nil {
+						return 0, ctx.Err()
+					}
+					continue
+				}
+			}
+			var probe struct {
+				XMLName xml.Name `xml:"Signatures"`
+				Signatures
+			}
+			if xml.Unmarshal(listData, &probe) != nil || probe.XMLName.Local != "Signatures" || classifyOFDNamespace(probe.XMLName.Space) == ofdXMLUnknown {
+				continue
+			}
+			kept[sigListPath] = true
+			for _, entry := range probe.List {
+				sigPath := cleanPackagePath(signatureRefPath(sigListPath, entry.BaseLoc))
+				if !validPackagePath(sigPath) {
+					continue
+				}
+				if owned, _, sigErr := reader.signatureRemovalFiles(ctx, sigPath); sigErr == nil {
+					maps.Copy(kept, owned)
+				} else if ctx.Err() != nil {
+					return 0, ctx.Err()
+				} else if reader.fileNames[sigPath] || reader.files[sigPath] != nil {
+					kept[sigPath] = true
+				}
+			}
+		}
 		directory := path.Dir(cleanPackagePath(reader.ofd.DocBody[index].DocRoot))
 		sharedDir := false
 		if directory != "." {
@@ -408,6 +573,20 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				}
 			}
 		}
+		targetDir := editorDocBodyDirectory(ctx, reader, reader.ofd.DocBody[index])
+		removedDir = ""
+		if targetDir != "" && !sharedDir {
+			dirShared := false
+			for otherIdx, body := range reader.ofd.DocBody {
+				if otherIdx != index && editorDocBodyDirectory(ctx, reader, body) == targetDir {
+					dirShared = true
+					break
+				}
+			}
+			if !dirShared {
+				removedDir = targetDir
+			}
+		}
 		for name := range kept {
 			if err := ctx.Err(); err != nil {
 				return 0, err
@@ -431,8 +610,31 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 		if src := reader.encryptedSource(); src != nil {
 			reader.setEncryptedSource(src.omit(removed))
 		}
+		if len(updatedLists) != 0 {
+			if reader.files == nil {
+				reader.files = make(map[string][]byte, len(updatedLists)+1)
+			}
+			maps.Copy(reader.files, updatedLists)
+		}
 		body := root.childAt("DocBody", index)
-		reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{{start: body.start, end: body.end}})
+		ofdPatches := []editorXMLPatch{{start: body.start, end: body.end}}
+		if len(isolatedLists) != 0 {
+			for _, otherIdx := range others {
+				otherBody := root.childAt("DocBody", otherIdx)
+				if otherBody == nil {
+					continue
+				}
+				sigNode := otherBody.child("Signatures")
+				if sigNode == nil {
+					continue
+				}
+				origPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", editorImportText(data, sigNode)))
+				if newListPath := isolatedLists[origPath]; newListPath != "" {
+					ofdPatches = append(ofdPatches, editorXMLContent(data, sigNode, editorFontXMLText("/"+newListPath)))
+				}
+			}
+		}
+		reader.files["OFD.xml"] = editorPatchXML(data, ofdPatches)
 		selected := reader.DocumentIndex()
 		if selected > index {
 			selected--
@@ -440,93 +642,56 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 			selected = min(index, reader.DocumentCount()-2)
 		}
 		return selected, nil
+	}, func(next *Editor, _ *Reader) {
+		if removedDir != "" {
+			next.deleteDocumentToken(removedDir)
+		}
 	})
 }
 
-// matches 判断两个编辑状态是否属于同一文档版本，允许新文档首次建立包结构
+// matches 判断两个编辑状态是否属于同一逻辑文档与版本实例
 // 入参: other 另一编辑状态的文档身份
-// 返回: bool 是否为同一文档
+// 返回: bool 是否为同一文档版本
 func (identity editorDocumentIdentity) matches(other editorDocumentIdentity) bool {
-	if identity.fresh || other.fresh {
-		if identity.fresh && other.fresh {
-			return true
-		}
-		fresh, packaged := identity, other
-		if !fresh.fresh {
-			fresh, packaged = other, identity
-		}
-		return packaged.version == "" && packaged.single && (packaged.fromNew || fresh.id != "" && fresh.id == packaged.id)
-	}
-	return identity.root == other.root && identity.id == other.id && identity.version == other.version
+	return identity == other
 }
 
-// editDocumentsContext 在独立快照中修改文档入口，仅在目标文档切换时清空历史版本选择
-// 入参: ctx 取消上下文, edit 修改包快照并返回新的当前文档索引
+// editDocumentsWithIdentity 在独立快照中修改文档入口并同步更新逻辑文档与版本代次
+// 入参: ctx 取消上下文, keepVersion 是否保留已选历史版本, sameDoc 是否停留在当前逻辑文档与版本, edit 修改包快照并返回新的当前文档索引, afterAdopt 提交前更新代次的回调
 // 返回: error 修改或取消错误
-func (e *Editor) editDocumentsContext(ctx context.Context, edit func(*Reader, []byte, *editorXML) (int, error)) error {
+func (e *Editor) editDocumentsWithIdentity(ctx context.Context, keepVersion, sameDoc bool, edit func(*Reader, []byte, *editorXML) (int, error), afterAdopt func(*Editor, *Reader)) error {
 	reader, retiredTags, err := e.snapshotReader(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
-	beforeCount := reader.DocumentCount()
-	beforeIndex := reader.DocumentIndex()
-	return e.editDocumentSnapshotWithRetired(ctx, reader, retiredTags, true, func(r *Reader, data []byte, root *editorXML) (int, error) {
-		var beforeRaw []byte
-		if beforeBody := root.childAt("DocBody", beforeIndex); beforeBody != nil {
-			beforeRaw = data[beforeBody.start:beforeBody.end]
-		}
+	return e.editDocumentSnapshotCore(ctx, reader, retiredTags, keepVersion, func(r *Reader, data []byte, root *editorXML) (int, bool, error) {
 		index, editErr := edit(r, data, root)
-		if editErr != nil {
-			return 0, editErr
-		}
-		if ofdData, ok := r.files["OFD.xml"]; ok {
-			updatedRoot, parseErr := parseEditorXMLContext(ctx, ofdData)
-			if parseErr != nil {
-				return 0, parseErr
-			}
-			afterCount := 0
-			for _, child := range updatedRoot.children {
-				if child.matchesOFD("DocBody") {
-					afterCount++
-				}
-			}
-			if afterCount > beforeCount {
-				r.selectedVersion = nil
-			} else if afterCount < beforeCount {
-				afterBody := updatedRoot.childAt("DocBody", index)
-				if afterBody == nil || !bytes.Equal(beforeRaw, ofdData[afterBody.start:afterBody.end]) {
-					r.selectedVersion = nil
-				}
-			}
-		}
-		return index, nil
-	})
+		return index, sameDoc, editErr
+	}, afterAdopt)
 }
 
-// editDocumentsWithVersion 在独立快照中修改文档入口并显式控制是否保留当前版本选择
-// 入参: ctx 取消上下文, keepVersion 是否保留已选历史版本, edit 修改包快照并返回新的当前文档索引
+// editDocumentsWithVersion 在独立快照中修改文档入口并显式控制是否保留当前版本与同文档会话状态
+// 入参: ctx 取消上下文, keepVersion 是否保留已选历史版本, sameDoc 是否停留在当前逻辑文档与版本, edit 修改包快照并返回新的当前文档索引
 // 返回: error 修改或取消错误
-func (e *Editor) editDocumentsWithVersion(ctx context.Context, keepVersion bool, edit func(*Reader, []byte, *editorXML) (int, error)) error {
-	reader, retiredTags, err := e.snapshotReader(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	return e.editDocumentSnapshotWithRetired(ctx, reader, retiredTags, keepVersion, edit)
+func (e *Editor) editDocumentsWithVersion(ctx context.Context, keepVersion, sameDoc bool, edit func(*Reader, []byte, *editorXML) (int, error)) error {
+	return e.editDocumentsWithIdentity(ctx, keepVersion, sameDoc, edit, nil)
 }
 
-// editDocumentSnapshot 修改已有独立快照的文档入口，保留已选版本并在成功后提交撤销历史
-// 入参: ctx 取消上下文, reader 包含当前编辑内容的独立快照, edit 修改快照并返回当前文档索引
+// editDocumentSnapshotWithRetired 修改已有独立快照的文档入口，按调用方指定保留或清空历史版本选择与会话状态
+// 入参: ctx 取消上下文, reader 包含当前编辑内容的独立快照, retiredTags 已淘汰的旧标引路径, keepVersion 是否保留已选历史版本, sameDoc 是否停留在当前逻辑文档与版本, edit 修改快照并返回当前文档索引
 // 返回: error 修改或取消错误
-func (e *Editor) editDocumentSnapshot(ctx context.Context, reader *Reader, edit func(*Reader, []byte, *editorXML) (int, error)) error {
-	return e.editDocumentSnapshotWithRetired(ctx, reader, nil, true, edit)
+func (e *Editor) editDocumentSnapshotWithRetired(ctx context.Context, reader *Reader, retiredTags map[string]bool, keepVersion, sameDoc bool, edit func(*Reader, []byte, *editorXML) (int, error)) error {
+	return e.editDocumentSnapshotCore(ctx, reader, retiredTags, keepVersion, func(r *Reader, data []byte, root *editorXML) (int, bool, error) {
+		index, err := edit(r, data, root)
+		return index, sameDoc, err
+	}, nil)
 }
 
-// editDocumentSnapshotWithRetired 修改已有独立快照的文档入口，按调用方指定保留或清空历史版本选择
-// 入参: ctx 取消上下文, reader 包含当前编辑内容的独立快照, retiredTags 已淘汰的旧标引路径, keepVersion 是否保留已选历史版本, edit 修改快照并返回当前文档索引
+// editDocumentSnapshotCore 执行快照级文档入口修改，按回调结果决定是否迁移当前文档会话状态并更新代次
+// 入参: ctx 取消上下文, reader 包含当前编辑内容的独立快照, retiredTags 已淘汰的旧标引路径, keepVersion 是否保留已选历史版本, edit 修改快照并返回当前文档索引与是否保持同一逻辑文档, afterAdopt 提交前更新代次的回调
 // 返回: error 修改或取消错误
-func (e *Editor) editDocumentSnapshotWithRetired(ctx context.Context, reader *Reader, retiredTags map[string]bool, keepVersion bool, edit func(*Reader, []byte, *editorXML) (int, error)) error {
+func (e *Editor) editDocumentSnapshotCore(ctx context.Context, reader *Reader, retiredTags map[string]bool, keepVersion bool, edit func(*Reader, []byte, *editorXML) (int, bool, error), afterAdopt func(*Editor, *Reader)) error {
 	data, err := reader.readFileViewContext(ctx, "OFD.xml")
 	if err != nil {
 		return err
@@ -536,7 +701,7 @@ func (e *Editor) editDocumentSnapshotWithRetired(ctx context.Context, reader *Re
 		return err
 	}
 	reader.files = maps.Clone(reader.files)
-	index, err := edit(reader, data, root)
+	index, sameDoc, err := edit(reader, data, root)
 	if err != nil {
 		return err
 	}
@@ -555,37 +720,28 @@ func (e *Editor) editDocumentSnapshotWithRetired(ctx context.Context, reader *Re
 		return err
 	}
 	next := *e
-	if err := next.adoptDocumentReader(ctx, reader, retiredTags); err != nil {
+	if err := next.adoptDocumentReader(ctx, reader, retiredTags, sameDoc); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if afterAdopt != nil {
+		afterAdopt(&next, reader)
 	}
 	*e = next
 	e.recordTransaction(before)
 	return nil
 }
 
-// adoptDocumentReader 接入已加载的编辑入口并合并淘汰文件记录
-// 入参: ctx 取消上下文, reader 不拥有输入文件的独立阅读器, retiredTags 已淘汰的旧标引路径
+// adoptDocumentReader 接入已加载的编辑入口并按是否保持同一逻辑文档与版本合并会话状态和淘汰文件记录
+// 入参: ctx 取消上下文, reader 不拥有输入文件的独立阅读器, retiredTags 已淘汰的旧标引路径, sameDoc 是否停留在当前逻辑文档与版本
 // 返回: error 编辑器初始化错误
-func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retiredTags map[string]bool) error {
+func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retiredTags map[string]bool, sameDoc bool) error {
 	if reader.zip != nil && reader.sourceFile == nil {
 		reader.sourceFile = e.sourceFile
 	}
-	version, err := reader.DocumentVersionID()
-	if err != nil {
-		return err
-	}
-	current, err := e.DocumentVersionID()
-	if err != nil {
-		return err
-	}
-	targetDocID := ""
-	if reader.ofd != nil && reader.documentIndex >= 0 && reader.documentIndex < len(reader.ofd.DocBody) {
-		targetDocID = reader.ofd.DocBody[reader.documentIndex].DocInfo.DocID
-	}
-	sameDoc := e.source != nil && e.documentRoot() == reader.documentRoot && current == version && e.Info.DocID != "" && e.Info.DocID == targetDocID
+	sameDoc = sameDoc && e.source != nil
 	next, err := reader.EditorContext(ctx)
 	if err != nil {
 		return err
@@ -645,9 +801,141 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 	next.backends, next.fontDirs, next.fontFS = e.backends, e.fontDirs, e.fontFS
 	next.SetResources(e.runtimeResources)
 	next.validatedPaths = e.validatedPaths
+	next.identityCounter = e.identityCounter
+	next.docTokens = e.docTokens
+	next.verTokens = e.verTokens
 	*e = *next
 	e.syncEncryptionHold()
 	return nil
+}
+
+// editorVersionTokenKey 构造逻辑文档目录与版本标识的代次键
+// 入参: directory 规范化文档目录, version 版本标识
+// 返回: string 复合代次键
+func editorVersionTokenKey(directory, version string) string {
+	return directory + "\x00" + version
+}
+
+// nextIdentityToken 分配当前编辑会话内单调递增的文档或版本代次标识
+// 返回: uint64 新的代次标识
+func (e *Editor) nextIdentityToken() uint64 {
+	if e.identityCounter == nil {
+		e.identityCounter = new(uint64)
+	}
+	*e.identityCounter++
+	return *e.identityCounter
+}
+
+// clearDirectoryVersionTokens 移除指定逻辑文档目录下的全部版本代次记录
+// 入参: directory 规范化文档目录
+func (e *Editor) clearDirectoryVersionTokens(directory string) {
+	if len(e.verTokens) == 0 {
+		return
+	}
+	prefix := directory + "\x00"
+	var cloned map[string]uint64
+	for key := range e.verTokens {
+		if strings.HasPrefix(key, prefix) {
+			if cloned == nil {
+				cloned = maps.Clone(e.verTokens)
+			}
+			delete(cloned, key)
+		}
+	}
+	if cloned != nil {
+		e.verTokens = cloned
+	}
+}
+
+// allocateDocumentToken 为新建或导入的逻辑文档目录分配新代次并清理旧版本代次
+// 入参: directory 规范化文档目录
+func (e *Editor) allocateDocumentToken(directory string) {
+	directory = cleanPackagePath(directory)
+	if directory == "" {
+		return
+	}
+	next := maps.Clone(e.docTokens)
+	if next == nil {
+		next = make(map[string]uint64, 1)
+	}
+	next[directory] = e.nextIdentityToken()
+	e.docTokens = next
+	e.clearDirectoryVersionTokens(directory)
+}
+
+// deleteDocumentToken 移除已删除逻辑文档目录及其全部版本的代次记录
+// 入参: directory 规范化文档目录
+func (e *Editor) deleteDocumentToken(directory string) {
+	directory = cleanPackagePath(directory)
+	if directory == "" {
+		return
+	}
+	if _, ok := e.docTokens[directory]; ok {
+		next := maps.Clone(e.docTokens)
+		delete(next, directory)
+		e.docTokens = next
+	}
+	e.clearDirectoryVersionTokens(directory)
+}
+
+// allocateVersionToken 为新建逻辑版本分配新代次标识
+// 入参: directory 规范化文档目录, version 版本标识
+func (e *Editor) allocateVersionToken(directory, version string) {
+	directory = cleanPackagePath(directory)
+	if directory == "" || version == "" {
+		return
+	}
+	next := maps.Clone(e.verTokens)
+	if next == nil {
+		next = make(map[string]uint64, 1)
+	}
+	next[editorVersionTokenKey(directory, version)] = e.nextIdentityToken()
+	e.verTokens = next
+}
+
+// deleteVersionToken 移除已删除逻辑版本的代次记录
+// 入参: directory 规范化文档目录, version 版本标识
+func (e *Editor) deleteVersionToken(directory, version string) {
+	directory = cleanPackagePath(directory)
+	if directory == "" || version == "" {
+		return
+	}
+	key := editorVersionTokenKey(directory, version)
+	if _, ok := e.verTokens[key]; ok {
+		next := maps.Clone(e.verTokens)
+		delete(next, key)
+		e.verTokens = next
+	}
+}
+
+// editorDocBodyDirectory 解析文档入口对应的逻辑包内目录，兼容仅含版本入口的文档
+// 入参: ctx 取消上下文, reader 包阅读器, body 文档入口
+// 返回: string 规范化文档目录
+func editorDocBodyDirectory(ctx context.Context, reader *Reader, body DocBody) string {
+	if root := cleanPackagePath(body.DocRoot); root != "" && root != "." {
+		return cleanPackagePath(path.Dir(root))
+	}
+	if body.Versions != nil {
+		for _, ver := range body.Versions.Version {
+			loc := cleanPackagePath(resolveResourcePath("OFD.xml", "", ver.BaseLoc))
+			if loc == "" {
+				continue
+			}
+			data, err := reader.readFileViewContext(ctx, loc)
+			if err != nil {
+				continue
+			}
+			var desc struct {
+				DocRoot string `xml:"DocRoot"`
+			}
+			if err := xml.Unmarshal(data, &desc); err == nil {
+				if root := cleanPackagePath(resolveResourcePath(loc, "", desc.DocRoot)); root != "" && root != "." {
+					return cleanPackagePath(path.Dir(root))
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // documentRoot 获取当前文档的包内入口，区分不同文档的资源和标识域
@@ -659,19 +947,32 @@ func (e *Editor) documentRoot() string {
 	return e.source.reader.documentRoot
 }
 
-// sameDocument 判断快照是否属于同一文档版本，区别删除后复用目录的新文档
+// documentDirectory 获取当前文档的逻辑包内目录，版本写时复制不改变所属目录
+// 返回: string 规范化文档目录，新建单文档编辑器为空
+func (e *Editor) documentDirectory() string {
+	if e.source == nil {
+		return ""
+	}
+	if root := cleanPackagePath(e.documentRoot()); root != "" && root != "." {
+		return cleanPackagePath(path.Dir(root))
+	}
+	return cleanPackagePath(e.source.directory)
+}
+
+// sameDocument 判断快照是否属于同一文档版本，区别删除后复用目录或版本号的新实例
 // 入参: other 编辑快照
-// 返回: bool 是否为同一文档
+// 返回: bool 是否为同一文档版本
 func (e *Editor) sameDocument(other *Editor) bool {
 	return e.documentIdentity().matches(other.documentIdentity())
 }
 
-// documentIdentity 获取当前文档的入口、原始标识及版本，文档排序不改变身份
+// documentIdentity 获取当前文档的逻辑目录、版本及会话代次，文档排序与写时复制不改变身份
 // 返回: editorDocumentIdentity 文档身份
 func (e *Editor) documentIdentity() editorDocumentIdentity {
 	if e.source == nil {
-		return editorDocumentIdentity{id: e.Info.DocID, fresh: true}
+		return editorDocumentIdentity{directory: "Doc_0", docToken: e.docTokens["Doc_0"]}
 	}
+	dir := e.documentDirectory()
 	version, _ := e.DocumentVersionID()
-	return editorDocumentIdentity{root: e.documentRoot(), id: e.source.info.DocID, version: version, single: e.DocumentCount() == 1, fromNew: e.source.fromNew}
+	return editorDocumentIdentity{directory: dir, docToken: e.docTokens[dir], version: version, verToken: e.verTokens[editorVersionTokenKey(dir, version)]}
 }

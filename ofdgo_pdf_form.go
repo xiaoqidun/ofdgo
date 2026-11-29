@@ -125,11 +125,11 @@ func (p *pdfImporter) countLocalForms(nodes []pdfCompositeNode) map[pdfFormIdent
 			node := list[i]
 			for _, span := range node.forms {
 				if span.count > 0 && span.mark != nil {
-					add(span.mark.Ref, span.mark.Stream)
+					add(span.mark.Reference, span.mark.Stream)
 				}
 			}
 			if node.group != nil && !node.group.Page {
-				add(node.group.Ref, node.group.Stream)
+				add(node.group.Reference, node.group.Stream)
 			}
 			if len(node.children) != 0 {
 				visit(node.children)
@@ -902,7 +902,7 @@ func (p *pdfImporter) commitSeenForms(pageIndex int) {
 // 入参: mark 表单元信息, count 展开图元数量
 // 返回: bool 是否构建共享复合图形资源
 func (p *pdfImporter) shouldReuseForm(mark *pdfgo.FormMark, count int) bool {
-	if mark != nil && p.formUseCount(mark.Ref, mark.Stream) >= 2 {
+	if mark != nil && p.formUseCount(mark.Reference, mark.Stream) >= 2 {
 		return true
 	}
 	return count >= 16
@@ -915,14 +915,15 @@ func (p *pdfImporter) shouldReuseGroupForm(mark *pdfgo.GroupMark, childCount int
 	if mark == nil || childCount == 0 {
 		return false
 	}
-	if p.formUseCount(mark.Ref, mark.Stream) >= 2 {
+	if p.formUseCount(mark.Reference, mark.Stream) >= 2 {
 		return true
 	}
 	space := mark.ColorSpace
 	if space == nil {
 		space = p.compositeSpace
 	}
-	return childCount >= 16 && !mark.Knockout && !mark.AlphaIsShape && codecpdf.NormalBlend(mark.BlendMode) && mark.SoftMask == nil && (space == nil || space.SRGBEquivalent()) && (mark.Alpha == 1 || mark.Isolated)
+	parentSRGB := p.compositeSpace == nil || p.compositeSpace.SRGBEquivalent()
+	return childCount >= 16 && !mark.Knockout && !mark.AlphaIsShape && codecpdf.NormalBlend(mark.BlendMode) && mark.SoftMask == nil && (space == nil || space.SRGBEquivalent()) && (mark.Alpha == 1 || mark.Isolated && parentSRGB)
 }
 
 // probeNeighborFormRefs 在单页首屏转换时探测邻页XObject字典，提前识别跨页小表单
@@ -1072,6 +1073,38 @@ func (p *pdfImporter) compositeForm(mark *pdfgo.FormMark, nodes []pdfCompositeNo
 	return p.compositeFormPage(nodes)
 }
 
+// compositeHasPagePattern 检查表单图元及嵌套子节点是否包含会生成页面相对底纹的画刷
+// 入参: nodes 待检查图元切片
+// 返回: bool 是否包含页面相对底纹
+func compositeHasPagePattern(nodes []pdfCompositeNode) bool {
+	for _, node := range nodes {
+		if node.path != nil {
+			if node.path.Fill && (node.path.Style.Fill.Tiling != nil || pdfGradientPattern(node.path.Style.Fill)) {
+				return true
+			}
+			if node.path.Stroke && (node.path.Style.Stroke.Tiling != nil || pdfGradientPattern(node.path.Style.Stroke)) {
+				return true
+			}
+		} else if node.text != nil {
+			mode := node.text.Mode % 4
+			if (mode == 0 || mode == 2) && (node.text.Style.Fill.Tiling != nil || pdfGradientPattern(node.text.Style.Fill)) {
+				return true
+			}
+			if (mode == 1 || mode == 2) && (node.text.Style.Stroke.Tiling != nil || pdfGradientPattern(node.text.Style.Stroke)) {
+				return true
+			}
+		} else if node.image != nil && node.image.Image.ImageMask {
+			if node.image.Style.Fill.Tiling != nil || pdfGradientPattern(node.image.Style.Fill) {
+				return true
+			}
+		}
+		if len(node.children) != 0 && compositeHasPagePattern(node.children) {
+			return true
+		}
+	}
+	return false
+}
+
 // compositeGroupForm 复用独立透明组表单，支持矢量复合图元共享与孤立透明组光栅复用
 // 入参: node 透明组节点
 // 返回: bool 是否已完成复用转换, error 转换错误
@@ -1085,19 +1118,20 @@ func (p *pdfImporter) compositeGroupForm(node pdfCompositeNode) (bool, error) {
 		space = p.compositeSpace
 	}
 	srgbSpace := space == nil || space.SRGBEquivalent()
-	if !g.Knockout && !g.AlphaIsShape && codecpdf.NormalBlend(g.BlendMode) && g.SoftMask == nil && srgbSpace && (g.Alpha == 1 || g.Isolated) {
+	parentSRGB := p.compositeSpace == nil || p.compositeSpace.SRGBEquivalent()
+	if !g.Knockout && !g.AlphaIsShape && codecpdf.NormalBlend(g.BlendMode) && g.SoftMask == nil && srgbSpace && (g.Alpha == 1 || g.Isolated && parentSRGB) {
 		var alphaPtr *int
 		if g.Alpha < 1 {
 			alpha := int(math.Round(g.Alpha * 255))
 			alphaPtr = &alpha
 		}
-		mark := pdfgo.FormMark{Ref: g.Ref, Stream: g.Stream, Bounds: g.Bounds, Matrix: g.Matrix, OuterClips: g.OuterClips, Group: g}
+		mark := pdfgo.FormMark{Reference: g.Reference, Stream: g.Stream, Bounds: g.Bounds, Matrix: g.Matrix, OuterClips: g.OuterClips, Group: g}
 		packed, err := p.compositeFormLocal(mark, node.children, alphaPtr)
 		if err != nil || packed {
 			return packed, err
 		}
 	}
-	if g.Isolated && !g.AlphaIsShape && codecpdf.NormalBlend(g.BlendMode) && g.SoftMask == nil && (p.compositeSpace == nil || p.compositeSpace.SRGBEquivalent()) && p.warning != nil && p.formUseCount(g.Ref, g.Stream) >= 2 {
+	if g.Isolated && !g.AlphaIsShape && codecpdf.NormalBlend(g.BlendMode) && g.SoftMask == nil && parentSRGB && p.warning != nil && p.formUseCount(g.Reference, g.Stream) >= 2 {
 		return p.compositeIsolatedGroupRaster(node)
 	}
 	return false, nil
@@ -1148,6 +1182,9 @@ func (p *pdfImporter) compositeFormLocal(mark pdfgo.FormMark, nodes []pdfComposi
 	}
 	if found, err := p.compositeHasTransfer(nodes, p.transferModel); err != nil || found {
 		return false, err
+	}
+	if compositeHasPagePattern(nodes) {
+		return false, nil
 	}
 	for _, node := range nodes {
 		if err := p.ctx.Err(); err != nil {
@@ -1220,6 +1257,9 @@ func (p *pdfImporter) compositeFormLocal(mark pdfgo.FormMark, nodes []pdfComposi
 // 入参: nodes 普通表单连续图元
 // 返回: bool 是否已保存为复合对象, error 检查或转换错误
 func (p *pdfImporter) compositeFormPage(nodes []pdfCompositeNode) (bool, error) {
+	if compositeHasPagePattern(nodes) {
+		return false, nil
+	}
 	sequence, same, err := p.formSequence(nodes)
 	if err != nil || !same {
 		return false, err
@@ -1374,7 +1414,7 @@ func (p *pdfImporter) compositeIsolatedGroupRaster(node pdfCompositeNode) (bool,
 	}
 	digest, cacheable := isolatedGroupContentDigest(strippedChildren, formToLocal, space)
 	cacheKey := pdfIsolatedGroupKey{
-		ref:           g.Ref,
+		ref:           g.Reference,
 		stream:        g.Stream,
 		bounds:        g.Bounds,
 		dpi:           int(effectiveDPI),
@@ -1383,7 +1423,7 @@ func (p *pdfImporter) compositeIsolatedGroupRaster(node pdfCompositeNode) (bool,
 		space:         spaceName,
 		contentDigest: digest,
 	}
-	if !p.hasReferenceDocuments() && g.Ref != (pdfgo.Reference{}) {
+	if !p.hasReferenceDocuments() && g.Reference != (pdfgo.Reference{}) {
 		cacheKey.stream = nil
 	}
 	var cached pdfIsolatedGroupImage
@@ -1396,17 +1436,20 @@ func (p *pdfImporter) compositeIsolatedGroupRaster(node pdfCompositeNode) (bool,
 		localNode := pdfCompositeNode{group: &localGroup, children: strippedChildren}
 		savedObjects := p.objects
 		savedMatrix, savedW, savedH, savedDPI := p.matrix, p.pageWidth, p.pageHeight, p.rasterDPI
+		savedPatternOffset := p.patternOffset
 		savedCache := p.compositeCache
 		savedClipTexts := p.clipTexts
 		savedImageObjects := p.report.ImageObjects
 		p.objects = nil
 		p.matrix, p.pageWidth, p.pageHeight, p.rasterDPI = formToLocal, uWidth, uHeight, effectiveDPI
+		p.patternOffset = pdfgo.Point{}
 		p.compositeCache = nil
 		p.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
 		err = p.compositeRegion(nil, localNode, space, false)
 		generated := p.objects
 		p.objects = savedObjects
 		p.matrix, p.pageWidth, p.pageHeight, p.rasterDPI = savedMatrix, savedW, savedH, savedDPI
+		p.patternOffset = savedPatternOffset
 		p.compositeCache = savedCache
 		p.clipTexts = savedClipTexts
 		p.report.ImageObjects = savedImageObjects

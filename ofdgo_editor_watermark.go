@@ -177,6 +177,13 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 	rawObject := cloneEditorData(object)
 	preview := e.transactionSnapshot()
 	preview.SetHistoryLimit(0)
+	preview.transactionChanges = nil
+	preview.rebindOrigins(e)
+	if object.origin != nil && object.origin.editor == e {
+		copied := *object.origin
+		copied.editor = &preview
+		object.origin = &copied
+	}
 	id, err := preview.AddObject(indexes[0], object)
 	if err != nil {
 		return nil, err

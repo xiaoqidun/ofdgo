@@ -627,10 +627,14 @@ func (report *SignatureVerifyReport) applySignatureTimestamps(ctx context.Contex
 	}
 	var earliestSign time.Time
 	var trustedSignTime, trustedSealTime *time.Time
+	hasSignatureTimestamp := false
 	for _, item := range evidence {
 		if err := ctx.Err(); err != nil {
 			report.Timestamps = append(report.Timestamps, SignatureTimestampReport{Error: err.Error()})
 			break
+		}
+		if !item.ForSeal {
+			hasSignatureTimestamp = true
 		}
 		result := verifyTimestampToken(item.Token, item.Data, item.AltData, options, allowUntrusted, policy)
 		report.Timestamps = append(report.Timestamps, result)
@@ -684,7 +688,7 @@ func (report *SignatureVerifyReport) applySignatureTimestamps(ctx context.Contex
 			trustedSignTime, trustedSealTime = nil, nil
 		}
 	}
-	if options.Required && !report.TimestampChecked {
+	if options.Required && !hasSignatureTimestamp {
 		report.appendSignaturePolicyError("required timestamp evidence missing")
 	}
 	return trustedSignTime, trustedSealTime

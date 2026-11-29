@@ -72,14 +72,64 @@ func compressionObjectPattern(object GraphicObject) (*FillColor, *StrokeColor) {
 	return nil, nil
 }
 
+// patternCompressionProtected 判断提取底纹绘制参数是否会改写受签章保护的文档入口、版本清单或资源索引
+// 返回: bool 是否跳过底纹提取, error 读取或取消错误
+func (e *Editor) patternCompressionProtected() (bool, error) {
+	if e.source == nil || e.source.reader == nil {
+		return false, nil
+	}
+	reader := e.source.reader
+	if e.output.protectedDocs[reader.documentIndex] {
+		return true, nil
+	}
+	if len(e.output.protectedFiles) == 0 {
+		return false, nil
+	}
+	ctx := e.output.ctx
+	docRoot, err := reader.DocumentRootContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	docRoot = cleanPackagePath(docRoot)
+	if protectedOutputPath(reader, docRoot, e.output.protectedFiles) {
+		return true, nil
+	}
+	if e.source.document != nil && len(e.source.document.CommonData.DocumentRes) != 0 {
+		docRes := cleanPackagePath(reader.ResPath(e.source.document.CommonData.DocumentRes[0]))
+		if protectedOutputPath(reader, docRes, e.output.protectedFiles) {
+			return true, nil
+		}
+	}
+	var verLoc string
+	if reader.currentVersioned() && reader.versionInfo != nil {
+		verLoc = cleanPackagePath(reader.versionInfo.Location)
+		if protectedOutputPath(reader, verLoc, e.output.protectedFiles) {
+			return true, nil
+		}
+	}
+	if protectedOutputPath(reader, "OFD.xml", e.output.protectedFiles) && (reader.DocumentCount() > 1 || reader.currentVersioned()) {
+		shared, err := reader.versionSharedFiles(ctx)
+		if err != nil {
+			return false, err
+		}
+		if verLoc == "" && shared[docRoot] {
+			return true, nil
+		}
+		if verLoc != "" && shared[verLoc] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // compressPatternPaints 将重复的大底纹颜色提取为绘制参数，仅修改输出快照且跳过受签名保护内容
 // 返回: error 编码或取消错误
 func (e *Editor) compressPatternPaints() error {
 	if e.output == nil || e.output.options.Mode == CompressionUnchanged || e.output.protected {
 		return nil
 	}
-	if e.source != nil && e.source.reader != nil && e.output.protectedDocs[e.source.reader.documentIndex] {
-		return nil
+	if skip, err := e.patternCompressionProtected(); err != nil || skip {
+		return err
 	}
 	if e.source != nil {
 		source := *e.source
@@ -93,7 +143,7 @@ func (e *Editor) compressPatternPaints() error {
 			pageID := e.pages[index].ID
 			if srcPage := e.source.pages[pageID]; srcPage != nil {
 				loc := cleanPackagePath(e.source.reader.ResPath(srcPage.ref.BaseLoc))
-				if e.output.protectedFiles[loc] {
+				if protectedOutputPath(e.source.reader, loc, e.output.protectedFiles) {
 					continue
 				}
 				if srcPage.original == nil {
@@ -119,7 +169,7 @@ func (e *Editor) compressPatternPaints() error {
 		}
 		if e.source != nil {
 			if srcPage := e.source.pages[page.ID]; srcPage != nil {
-				if e.output.protectedFiles[cleanPackagePath(e.source.reader.ResPath(srcPage.ref.BaseLoc))] {
+				if protectedOutputPath(e.source.reader, e.source.reader.ResPath(srcPage.ref.BaseLoc), e.output.protectedFiles) {
 					continue
 				}
 				if srcPage.original != nil && len(srcPage.original.pageResources) > 0 {

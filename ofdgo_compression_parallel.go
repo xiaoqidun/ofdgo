@@ -237,7 +237,7 @@ func (e *Editor) prepareOutputImages(keys []string, load func(string) ([]byte, e
 		}
 		job := outputImageJob{key: cacheKey, data: data, workingSet: cost}
 		if len(data) >= encodedLimit || cost >= limit {
-			if err := e.runOutputImages([]outputImageJob{job}, results); err != nil {
+			if err := e.runOutputImage(job, results); err != nil {
 				return err
 			}
 			continue
@@ -259,32 +259,18 @@ func (e *Editor) prepareOutputImages(keys []string, load func(string) ([]byte, e
 	return e.output.ctx.Err()
 }
 
-// runOutputImages 等待整批结束后记录更小候选，失败图片保留原始编码
-// 入参: jobs 独占图片任务, results 本次写出的候选缓存
+// runOutputImage 独占执行单张图片优化并记录更小候选，失败图片保留原始编码
+// 入参: job 独占图片任务, results 本次写出的候选缓存
 // 返回: error 取消错误
-func (e *Editor) runOutputImages(jobs []outputImageJob, results map[outputImageKey][]byte) error {
+func (e *Editor) runOutputImage(job outputImageJob, results map[outputImageKey][]byte) error {
 	ctx := e.output.ctx
-	optimize := func(job *outputImageJob) {
-		job.candidate, job.err = optimizeOutputImage(ctx, *job)
+	candidate, err := optimizeOutputImage(ctx, job)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	if len(jobs) == 1 {
-		optimize(&jobs[0])
-	} else {
-		nestedCtx := context.WithValue(ctx, outputImageNestedKey{}, true)
-		var group sync.WaitGroup
-		for i := range jobs {
-			group.Go(func() { jobs[i].candidate, jobs[i].err = optimizeOutputImage(nestedCtx, jobs[i]) })
-		}
-		group.Wait()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	for _, job := range jobs {
-		results[job.key] = nil
-		if job.err == nil && len(job.candidate) < len(job.data) {
-			results[job.key] = job.candidate
-		}
+	results[job.key] = nil
+	if err == nil && len(candidate) < len(job.data) {
+		results[job.key] = candidate
 	}
 	return nil
 }

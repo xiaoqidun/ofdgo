@@ -238,15 +238,10 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 	if selection == nil || selection.editor != e || !e.documentIdentity().matches(selection.document) {
 		return fmt.Errorf("composite selection belongs to another document or editor")
 	}
-	count, maximum := len(e.resources), e.maxID
-	ready := e.source != nil && e.source.idsReady
+	rollback := e.snapshotResources()
 	defer func() {
 		if err != nil {
-			clear(e.resources[count:])
-			e.resources, e.maxID = e.resources[:count], maximum
-			if e.source != nil {
-				e.source.idsReady = ready
-			}
+			e.restoreResources(rollback)
 		}
 	}()
 	if err := e.prepareSourceIDs(); err != nil {

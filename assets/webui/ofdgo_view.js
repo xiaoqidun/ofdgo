@@ -80,11 +80,11 @@ export function createPageView(context) {
 			if (!state.doc || (state.editorInfo && document.body.hasAttribute("data-busy") && !options.keepBusy)) {
 				return null;
 			}
-			const openSeq = options.openSeq || state.openSeq;
+			let openSeq = options.openSeq || state.openSeq;
 			if (openSeq !== state.openSeq) {
 				return null;
 			}
-			const pageCount = state.doc.pageCount || 0;
+			let pageCount = state.doc.pageCount || 0;
 			if (index < 0 || index >= pageCount) {
 				return null;
 			}
@@ -92,9 +92,16 @@ export function createPageView(context) {
 			const previousIndex = state.pageIndex;
 			const sameSpreadRow = state.pageLayout > 1 && pageView.pageGroupStart(index) === pageView.pageGroupStart(previousIndex);
 			if (!options.keepBusy && index !== state.pageIndex) {
-				if (!await context.canvasEditor.commitNudge() || !context.isForegroundDocument(tab) || openSeq !== state.openSeq) return null;
-				if (!await context.canvasEditor.commitText() || !context.isForegroundDocument(tab) || openSeq !== state.openSeq) return null;
-				if (!await context.canvasEditor.commitCrop() || !context.isForegroundDocument(tab) || openSeq !== state.openSeq) return null;
+				const sessionSeq = state.sessionSeq;
+				const current = () => context.isForegroundDocument(tab) && sessionSeq === state.sessionSeq && Boolean(state.doc);
+				if (!await context.canvasEditor.commitNudge() || !current()) return null;
+				if (!await context.canvasEditor.commitText() || !current()) return null;
+				if (!await context.canvasEditor.commitCrop() || !current()) return null;
+				openSeq = state.openSeq;
+				pageCount = state.doc.pageCount || 0;
+				if (index < 0 || index >= pageCount) {
+					return null;
+				}
 			}
 			const pageSeq = ++state.pageSeq;
 			if (!state.exporting) {
@@ -110,6 +117,11 @@ export function createPageView(context) {
 				const stableSingleWidth = state.fitMode === "width" && state.pageLayout === 1 && state.pageWindow?.offsets.length > 1;
 				if (options.fit !== false && !stableSingleWidth && !stableContinuousTwoPage) {
 					pageView.applyFit(false);
+				} else if (options.fit !== false && stableSingleWidth && !state.continuous) {
+					if (pageView.updateFitSpace() && state.pageWindow) {
+						const nextGap = Number.parseFloat(getComputedStyle(context.el.svgHost).rowGap) || 0;
+						if (state.pageWindow.gap !== nextGap) pageView.layoutPages();
+					}
 				}
 				const scrollOptions = { preserveInline: sameSpreadRow && state.fitMode === "free" };
 				if (options.scroll !== false) {
@@ -162,16 +174,6 @@ export function createPageView(context) {
 			const doc = context.state.doc;
 			if (!doc || index < 0 || index >= (doc.pageCount || 0)) return null;
 			return doc.pages?.[index] || null;
-		},
-
-		virtualIndex(offsets, top) {
-			let low = 0, high = offsets.length - 1;
-			while (low + 1 < high) {
-				const mid = (low + high) >>> 1;
-				if (offsets[mid] <= top) low = mid;
-				else high = mid;
-			}
-			return low;
 		},
 
 		virtualRowIndex(view, top) {
@@ -456,6 +458,24 @@ export function createPageView(context) {
 			task.resolve(null);
 		},
 
+		cancelStalePageRenders() {
+			const state = context.state, editing = !!state.editing;
+			let canceled = false;
+			const stale = task => !task.preview && task.editing !== editing;
+			state.pageRenderQueue = state.pageRenderQueue.filter(task => {
+				if (!stale(task)) return true;
+				canceled = true;
+				pageView.cancelPageTask(task);
+				return false;
+			});
+			for (const task of [...state.pageInFlight.values()]) {
+				if (!stale(task)) continue;
+				canceled = true;
+				pageView.cancelPageTask(task);
+			}
+			return canceled;
+		},
+
 		resetPageLoading() {
 			const state = context.state;
 			state.pageLoadSeq++;
@@ -629,7 +649,7 @@ export function createPageView(context) {
 			const preview = !!options.preview;
 			if (!options.refresh) {
 				const cached = state.pageCache.get(index);
-				if (cached && (preview || !cached.previewOnly)) {
+				if (cached && (preview || !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects))) {
 					state.pageCache.delete(index);
 					state.pageCache.set(index, cached);
 					return Promise.resolve(cached);
@@ -643,9 +663,10 @@ export function createPageView(context) {
 			}
 			const current = state.pageInFlight.get(key);
 			if (current) {
-				if (current.preview && !preview) {
+				if (current.preview && !preview || !preview && current.editing !== !!state.editing) {
 					if (!current.dispatched) {
 						current.preview = false;
+						current.editing = !!state.editing;
 						current.priority = Math.min(current.priority, priority);
 						current.view = current.view || !!options.view;
 						current.refresh = current.refresh || !!options.refresh;
@@ -678,7 +699,7 @@ export function createPageView(context) {
 				reject = fail;
 			});
 			const task = {
-				key, index, openSeq, priority, view: !!options.view, preview, refresh: !!options.refresh,
+				key, index, openSeq, priority, view: !!options.view, preview, refresh: !!options.refresh, editing: !!state.editing,
 				dispatched: false, canceled: false, requestID: 0, controller: null, resolve, reject, promise,
 			};
 			state.pageInFlight.set(key, task);
@@ -730,13 +751,15 @@ export function createPageView(context) {
 					}
 					const [task] = state.pageRenderQueue.splice(next, 1);
 					try {
-						if (task.canceled || task.openSeq !== state.openSeq) {
+						const staleEditing = () => !task.preview && task.editing !== !!state.editing;
+						const staleTask = () => task.canceled || context.activeTab !== tab || state.pageInFlight.get(task.key) !== task || task.openSeq !== state.openSeq || staleEditing();
+						if (task.canceled || task.openSeq !== state.openSeq || staleEditing()) {
 							task.resolve(null);
 							continue;
 						}
 						if (!task.refresh) {
 							const cached = state.pageCache.get(task.index);
-							if (cached && (task.preview || !cached.previewOnly)) {
+							if (cached && (task.preview || !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects))) {
 								task.resolve(cached);
 								continue;
 							}
@@ -756,7 +779,7 @@ export function createPageView(context) {
 							if (url.startsWith("blob:")) URL.revokeObjectURL(url);
 							else nativeHost?.call("release", { svgUrl: url }).catch(() => {});
 						};
-						if (task.canceled || context.activeTab !== tab || state.pageInFlight.get(task.key) !== task || task.openSeq !== state.openSeq) {
+						if (staleTask()) {
 							releaseSvgUrl(page?.svgUrl);
 							task.resolve(null);
 							continue;
@@ -766,7 +789,7 @@ export function createPageView(context) {
 							let consumed = false;
 							try {
 								const response = await fetch(svgUrl, { signal: task.controller.signal });
-								if (task.canceled || context.activeTab !== tab || state.pageInFlight.get(task.key) !== task || task.openSeq !== state.openSeq) {
+								if (staleTask()) {
 									response.body?.cancel?.().catch(() => {});
 									task.resolve(null);
 									continue;
@@ -781,18 +804,18 @@ export function createPageView(context) {
 						} else if (typeof page.svg !== "string") {
 							page.svg = "";
 						}
-						if (task.canceled || context.activeTab !== tab || state.pageInFlight.get(task.key) !== task || task.openSeq !== state.openSeq) {
+						if (staleTask()) {
 							task.resolve(null);
 							continue;
 						}
 						if (state.editing && !task.preview) await context.loadEditorMembers(tab, page, task.index);
-						if (task.canceled || context.activeTab !== tab || state.pageInFlight.get(task.key) !== task || task.openSeq !== state.openSeq) {
+						if (staleTask()) {
 							task.resolve(null);
 							continue;
 						}
 						await pageView.loadSVGFonts(page.fonts || [], task.openSeq, tab, state);
 						for (const font of page.fonts || []) delete font.data;
-						if (task.canceled || context.activeTab !== tab || task.openSeq !== state.openSeq || state.pageInFlight.get(task.key) !== task) {
+						if (staleTask()) {
 							task.resolve(null);
 							continue;
 						}
@@ -818,7 +841,7 @@ export function createPageView(context) {
 								return image.decode().catch(() => {});
 							}));
 						}
-						if (task.canceled || context.activeTab !== tab || task.openSeq !== state.openSeq || state.pageInFlight.get(task.key) !== task) {
+						if (staleTask()) {
 							task.resolve(null);
 							continue;
 						}
@@ -840,6 +863,7 @@ export function createPageView(context) {
 							state.thumbCache.set(task.index, page);
 						} else {
 							page.previewOnly = false;
+							page.hasEditorObjects = Boolean(state.editing && state.editorInfo && Array.isArray(page.objects));
 							state.thumbCache.delete(task.index);
 							state.detachedPages.delete(task.index);
 							state.pageCache.delete(task.index);
@@ -1238,73 +1262,42 @@ export function createPageView(context) {
 
 		scrollToPage(index, options = {}) {
 			const view = context.state.pageWindow;
+			if (!view || view.rows.length === 0) return;
 			const viewer = context.el.viewerPanel;
-			if (view && view.rows.length > 0) {
-				const rowIndex = pageView.pageRowIndex(view, index);
-				const row = view.rows[rowIndex];
-				const viewportHeight = viewer.clientHeight;
-				const viewportWidth = viewer.clientWidth;
-				const blockSpace = pageView.pageBlockSpace();
-				const space = context.state.fitMode === "height" && !context.state.continuous
-					? Math.max(blockSpace, (viewportHeight - row.height) / 2)
-					: blockSpace;
-				pageView.syncPageWindow(view, row.top - space);
-				const maxLeft = Math.max(0, viewer.scrollWidth - viewportWidth);
-				if (context.state.pageLayout > 1) {
-					const inlineSpace = pageView.pageSpace();
-					if (row.width <= viewportWidth - inlineSpace * 2 + 1) {
-						viewer.scrollLeft = maxLeft / 2;
-					} else {
-						const hostLeft = Math.max(inlineSpace, (viewer.scrollWidth - view.hostWidth) / 2);
-						const pageLeft = hostLeft + (view.lefts?.[index] || 0);
-						const pageWidth = view.widths?.[index] || row.width;
-						const pageRight = pageLeft + pageWidth;
-						const visibleLeft = viewer.scrollLeft;
-						const visibleRight = visibleLeft + viewportWidth;
-						const overlap = Math.max(0, Math.min(visibleRight, pageRight) - Math.max(visibleLeft, pageLeft));
-						if (!(options.preserveInline && overlap >= Math.min(pageWidth, viewportWidth) * 0.5)) {
-							const targetLeft = pageLeft + pageWidth / 2 - viewportWidth / 2;
-							viewer.scrollLeft = Math.max(0, Math.min(maxLeft, targetLeft));
-						}
-					}
-					const nav = context.state.pageNavigation;
-					if (!nav) {
-						context.state.pageNavigation = { openSeq: context.state.openSeq, index, top: view.logicalTop, left: viewer.scrollLeft, internal: true };
-					} else if (nav.internal && nav.openSeq === context.state.openSeq && nav.index === index) {
-						nav.top = view.logicalTop;
-						nav.left = viewer.scrollLeft;
-					}
-					return;
-				}
-				viewer.scrollLeft = maxLeft / 2;
-				const nav = context.state.pageNavigation;
-				if (!nav) {
-					context.state.pageNavigation = { openSeq: context.state.openSeq, index, top: view.logicalTop, left: viewer.scrollLeft, internal: true };
-				} else if (nav.internal && nav.openSeq === context.state.openSeq && nav.index === index) {
-					nav.top = view.logicalTop;
-					nav.left = viewer.scrollLeft;
-				}
-				return;
-			}
-			const shell = pageView.pageShell(index);
-			if (shell) {
-				if (context.state.fitMode === "height" && !context.state.continuous) {
-					shell.scrollIntoView({ block: "center", inline: "nearest" });
+			const rowIndex = pageView.pageRowIndex(view, index);
+			const row = view.rows[rowIndex];
+			const viewportHeight = viewer.clientHeight;
+			const viewportWidth = viewer.clientWidth;
+			const blockSpace = pageView.pageBlockSpace();
+			const space = context.state.fitMode === "height" && !context.state.continuous
+				? Math.max(blockSpace, (viewportHeight - row.height) / 2)
+				: blockSpace;
+			pageView.syncPageWindow(view, row.top - space);
+			const maxLeft = Math.max(0, viewer.scrollWidth - viewportWidth);
+			if (context.state.pageLayout > 1) {
+				const inlineSpace = pageView.pageSpace();
+				if (row.width <= viewportWidth - inlineSpace * 2 + 1) {
+					viewer.scrollLeft = maxLeft / 2;
 				} else {
-					const viewerRect = viewer.getBoundingClientRect();
-					const shellRect = shell.getBoundingClientRect();
-					const top = viewer.scrollTop + shellRect.top - viewerRect.top - pageView.pageBlockSpace();
-					const maxTop = Math.max(0, viewer.scrollHeight - viewer.clientHeight);
-					viewer.scrollTop = Math.min(maxTop, Math.max(0, top));
+					const hostLeft = Math.max(inlineSpace, (viewer.scrollWidth - view.hostWidth) / 2);
+					const pageLeft = hostLeft + (view.lefts?.[index] || 0);
+					const pageWidth = view.widths?.[index] || row.width;
+					const pageRight = pageLeft + pageWidth;
+					const visibleLeft = viewer.scrollLeft;
+					const visibleRight = visibleLeft + viewportWidth;
+					const overlap = Math.max(0, Math.min(visibleRight, pageRight) - Math.max(visibleLeft, pageLeft));
+					if (!(options.preserveInline && overlap >= Math.min(pageWidth, viewportWidth) * 0.5)) {
+						const targetLeft = pageLeft + pageWidth / 2 - viewportWidth / 2;
+						viewer.scrollLeft = Math.max(0, Math.min(maxLeft, targetLeft));
+					}
 				}
-				pageView.centerPageInline(shell);
+			} else {
+				viewer.scrollLeft = maxLeft / 2;
 			}
-		},
-
-		centerPageInline(shell) {
-			const viewerRect = context.el.viewerPanel.getBoundingClientRect();
-			const shellRect = shell.getBoundingClientRect();
-			context.el.viewerPanel.scrollLeft += shellRect.left + shellRect.width / 2 - viewerRect.left - context.el.viewerPanel.clientWidth / 2;
+			const nav = context.state.pageNavigation;
+			if (!(nav && !nav.internal && nav.top === undefined && nav.openSeq === context.state.openSeq && nav.index === index)) {
+				context.state.pageNavigation = { openSeq: context.state.openSeq, index, top: view.logicalTop, left: viewer.scrollLeft, internal: true };
+			}
 		},
 
 		schedulePageSync() {
@@ -1540,35 +1533,17 @@ export function createPageView(context) {
 
 		updatePageListCurrent(force = false) {
 			const state = context.state;
+			const view = state.thumbnailWindow;
+			if (!view) return;
 			const index = state.pageIndex;
 			const pairIndex = pageView.pairPageIndex(index);
-			if (state.thumbnailWindow) {
-				if (!force && state.pageListCurrent === index && state.pageListPair === pairIndex) return;
-				state.pageListCurrent = index;
-				state.pageListPair = pairIndex;
-				if (state.showPages && !context.el.pageList.hidden) pageView.scheduleRevealThumbnail(index, force);
-			}
-			for (const item of context.el.pageList.querySelectorAll(".page-list-item[data-current], .page-list-item.active, .page-list-item[data-pair-current], .page-list-item.pair-active")) {
-				const itemIndex = Number.parseInt(item.dataset.pageIndex, 10);
-				if (itemIndex !== index) pageView.setPageItemCurrent(item, false);
-				if (itemIndex !== pairIndex) pageView.setPageItemPairCurrent(item, false);
-			}
-			const next = state.thumbnailWindow?.nodes.get(index) || context.el.pageList.querySelector(`.page-list-item[data-page-index="${index}"]`);
-			if (next) {
-				pageView.setPageItemCurrent(next, true);
-				if (state.showPages && !context.el.pageList.hidden && !state.thumbnailWindow) {
-					const panel = context.el.navigationContent.getBoundingClientRect();
-					const item = next.getBoundingClientRect();
-					if (item.top < panel.top) {
-						context.el.navigationContent.scrollTop += item.top - panel.top;
-					} else if (item.bottom > panel.bottom) {
-						context.el.navigationContent.scrollTop += Math.min(item.top - panel.top, item.bottom - panel.bottom);
-					}
-				}
-			}
-			if (pairIndex >= 0) {
-				const pair = state.thumbnailWindow?.nodes.get(pairIndex) || context.el.pageList.querySelector(`.page-list-item[data-page-index="${pairIndex}"]`);
-				if (pair) pageView.setPageItemPairCurrent(pair, true);
+			if (!force && state.pageListCurrent === index && state.pageListPair === pairIndex) return;
+			state.pageListCurrent = index;
+			state.pageListPair = pairIndex;
+			if (state.showPages && !context.el.pageList.hidden) pageView.scheduleRevealThumbnail(index, force);
+			for (const [itemIndex, item] of view.nodes) {
+				pageView.setPageItemCurrent(item, itemIndex === index);
+				pageView.setPageItemPairCurrent(item, itemIndex === pairIndex);
 			}
 		},
 
@@ -1612,18 +1587,20 @@ export function createPageView(context) {
 		},
 
 		async togglePageLayout() {
-			if (!(context.state.doc?.pageCount > 1) || document.body.hasAttribute("data-busy")) return;
-			const openSeq = context.state.openSeq;
-			if (!await context.canvasEditor.commitNudge() || openSeq !== context.state.openSeq) return;
-			if (!await context.canvasEditor.commitText() || openSeq !== context.state.openSeq) return;
-			if (!await context.canvasEditor.commitCrop() || openSeq !== context.state.openSeq) return;
-			context.state.pageLayoutPreference = context.state.pageLayout === 1 ? 2 : 1;
+			const tab = context.documentTab(), state = tab.state;
+			if (!(state.doc?.pageCount > 1) || document.body.hasAttribute("data-busy")) return;
+			const sessionSeq = state.sessionSeq;
+			const current = () => context.isForegroundDocument(tab) && sessionSeq === state.sessionSeq && state.doc?.pageCount > 1 && !document.body.hasAttribute("data-busy");
+			if (!await context.canvasEditor.commitNudge() || !current()) return;
+			if (!await context.canvasEditor.commitText() || !current()) return;
+			if (!await context.canvasEditor.commitCrop() || !current()) return;
+			state.pageLayoutPreference = state.pageLayout === 1 ? 2 : 1;
 			pageView.layoutPages();
 			pageView.layoutThumbnails();
 			pageView.updatePageListCurrent(true);
 			if (pageView.defaultView().fitMode === "height") pageView.fitHeight();
 			else pageView.fitWidth();
-			pageView.queueNearbyPages(context.state.pageIndex);
+			pageView.queueNearbyPages(state.pageIndex);
 		},
 
 		layoutPages() {
@@ -2172,24 +2149,26 @@ export function createPageView(context) {
 		},
 
 		async toggleContinuous() {
-			if (!context.state.doc || document.body.hasAttribute("data-busy")) return;
-			const openSeq = context.state.openSeq;
-			if (!await context.canvasEditor.commitNudge() || openSeq !== context.state.openSeq) return;
-			if (!await context.canvasEditor.commitText() || openSeq !== context.state.openSeq) return;
-			if (!await context.canvasEditor.commitCrop() || openSeq !== context.state.openSeq) return;
-			const anchor = context.state.fitMode !== "height" ? pageView.scaleAnchor() : null;
-			pageView.setContinuous(!context.state.continuous);
-			if (context.state.pageWindow) {
+			const tab = context.documentTab(), state = tab.state;
+			if (!state.doc || document.body.hasAttribute("data-busy")) return;
+			const sessionSeq = state.sessionSeq;
+			const current = () => context.isForegroundDocument(tab) && sessionSeq === state.sessionSeq && Boolean(state.doc) && !document.body.hasAttribute("data-busy");
+			if (!await context.canvasEditor.commitNudge() || !current()) return;
+			if (!await context.canvasEditor.commitText() || !current()) return;
+			if (!await context.canvasEditor.commitCrop() || !current()) return;
+			const anchor = state.fitMode !== "height" ? pageView.scaleAnchor() : null;
+			pageView.setContinuous(!state.continuous);
+			if (state.pageWindow) {
 				pageView.updateFitSpace();
 				pageView.layoutPages();
 			}
 			context.clearRegionHighlights();
-			if (context.state.fitMode === "free") {
+			if (state.fitMode === "free") {
 				pageView.restoreScaleAnchor(anchor);
 			} else {
 				pageView.applyFit(false);
-				if (context.state.fitMode === "width" && anchor) pageView.restoreScaleAnchor(anchor);
-				else pageView.scrollToPage(context.state.pageIndex);
+				if (state.fitMode === "width" && anchor) pageView.restoreScaleAnchor(anchor);
+				else pageView.scrollToPage(state.pageIndex);
 			}
 		},
 
@@ -2529,7 +2508,7 @@ export function createPageView(context) {
 				context.el.pageFrame.style.removeProperty("--fit-space");
 				context.el.pageFrame.style.removeProperty("--fit-gap");
 				pageView.invalidateWindowMetrics(context.state.pageWindow);
-				return;
+				return false;
 			}
 			const group = context.state.pageLayout > 1 ? pageView.pageGroupSize() : null;
 			const height = group ? group.height * MM_TO_PX * context.state.scale
@@ -2538,9 +2517,15 @@ export function createPageView(context) {
 			context.el.viewerPanel.classList.toggle("single-page-fits-height", context.state.doc.pageCount === 1 && height <= context.el.viewerPanel.clientHeight - base * 2 + 1);
 			const space = context.state.continuous ? 0 : Math.max(base, (context.el.viewerPanel.clientHeight - height) / 2);
 			const gap = context.state.continuous ? 0 : space + 2;
-			context.el.pageFrame.style.setProperty("--fit-space", `${space}px`);
-			context.el.pageFrame.style.setProperty("--fit-gap", `${gap}px`);
-			pageView.invalidateWindowMetrics(context.state.pageWindow);
+			const nextSpace = `${space}px`, nextGap = `${gap}px`;
+			const changed = context.el.pageFrame.style.getPropertyValue("--fit-space").trim() !== nextSpace
+				|| context.el.pageFrame.style.getPropertyValue("--fit-gap").trim() !== nextGap;
+			if (changed) {
+				context.el.pageFrame.style.setProperty("--fit-space", nextSpace);
+				context.el.pageFrame.style.setProperty("--fit-gap", nextGap);
+				pageView.invalidateWindowMetrics(context.state.pageWindow);
+			}
+			return changed;
 		},
 
 		releasePageResources(state = context.documentTab().state) {
@@ -2607,7 +2592,7 @@ export function createPageView(context) {
 			const dangerousStyle = /javascript\s*:|vbscript\s*:|expression\s*\(|behavior\s*:|-moz-binding|@import|url\s*\(\s*['"]?\s*(?!#)/i;
 			const nodes = [root, ...root.querySelectorAll("*")];
 			for (const node of nodes) {
-				if (!node.isConnected && node !== root) continue;
+				if (node !== root && !root.contains(node)) continue;
 				const tag = (node.localName || node.tagName || "").toLowerCase();
 				if (node !== root && blockedTags.has(tag)) {
 					node.remove();

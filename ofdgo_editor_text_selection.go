@@ -377,6 +377,9 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			previous, hasPrevious = point, true
 			result.Bounds = unionTextBox(result.Bounds, m.TransformBox(Box{X: point.X, Y: point.Y - t.Size, W: t.Size, H: t.Size}))
 		}
+		if len(p.Points) == 0 {
+			return result, fmt.Errorf("text selection has no visible characters")
+		}
 		if t.Clips != nil || len(t.Actions) != 0 || t.DrawParam != "" || t.Alpha != nil && *t.Alpha != 255 || t.Visible != nil && !*t.Visible || t.Stroke != nil && *t.Stroke || t.Fill != nil && !*t.Fill || t.HScale != 0 && t.HScale != 1 || t.Weight != 0 && t.Weight != 400 && t.Weight != 700 {
 			result.Reflow = false
 		}
@@ -453,6 +456,9 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			return result, err
 		}
 		chars := []rune(strings.ReplaceAll(p.TextObject.Text(), "\n", ""))
+		if len(chars) == 0 {
+			return result, fmt.Errorf("text selection has no visible characters")
+		}
 		glyph := font.GlyphIndex(chars[len(chars)-1])
 		for _, mapping := range p.TextObject.CGTransform {
 			if len(chars)-1 >= mapping.CodePosition && len(chars)-1 < mapping.CodePosition+mapping.CodeCount {

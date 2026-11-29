@@ -222,6 +222,11 @@ func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCo
 	if stroke || node.path == nil && node.image == nil {
 		return fallback()
 	}
+	if node.path != nil && node.path.Fill && !node.path.Stroke && node.path.StrokeMatrix == (pdfgo.Matrix{}) {
+		if _, hairlines := pdfSplitDegenerateFillPath(node.path.Path, p.matrix); len(hairlines.Segments) != 0 {
+			return fallback()
+		}
+	}
 	deferredClip := false
 	switch p.editor.Backends().Compiler.(type) {
 	case DefaultBackend, *DefaultBackend:
@@ -623,6 +628,103 @@ func pdfClipExtremeLinearPath(path pdfgo.Path, matrix pdfgo.Matrix, clips []pdfg
 	return pdfgo.Path{EvenOdd: path.EvenOdd, Segments: result}, true, len(result) == 0
 }
 
+// pdfSplitDegenerateFillPath 分离零面积共线填充子路径为极细线段，保留正面积填充及单点路径
+// 入参: path PDF路径, matrix 页面变换矩阵
+// 返回: pdfgo.Path 保留原填充的子路径, pdfgo.Path 需按极细描边绘制的退化线段
+func pdfSplitDegenerateFillPath(path pdfgo.Path, matrix pdfgo.Matrix) (pdfgo.Path, pdfgo.Path) {
+	if len(path.Segments) < 2 {
+		return path, pdfgo.Path{}
+	}
+	var remaining, hairlines []pdfgo.Segment
+	var sub []pdfgo.Segment
+	hasHairline := false
+	flush := func() {
+		if len(sub) == 0 {
+			return
+		}
+		linear := true
+		var rawPts, mappedPts []pdfgo.Point
+		for _, seg := range sub {
+			switch seg.Operator {
+			case "M", "L":
+				if len(seg.Points) != 1 {
+					linear = false
+					break
+				}
+				pt := matrix.Apply(seg.Points[0])
+				if !finite(pt.X) || !finite(pt.Y) {
+					linear = false
+					break
+				}
+				rawPts = append(rawPts, seg.Points[0])
+				mappedPts = append(mappedPts, pt)
+			case "C":
+			default:
+				linear = false
+			}
+			if !linear {
+				break
+			}
+		}
+		if linear && len(mappedPts) >= 2 {
+			p0 := mappedPts[0]
+			farthest := 0
+			maxDist := 0.0
+			for i := 1; i < len(mappedPts); i++ {
+				if d := math.Hypot(mappedPts[i].X-p0.X, mappedPts[i].Y-p0.Y); d > maxDist {
+					maxDist = d
+					farthest = i
+				}
+			}
+			if maxDist > 1e-6 {
+				dx, dy := mappedPts[farthest].X-p0.X, mappedPts[farthest].Y-p0.Y
+				collinear := true
+				minProj, maxProj := 0.0, 0.0
+				minIdx, maxIdx := 0, 0
+				for i, pt := range mappedPts {
+					perp := math.Abs((pt.X-p0.X)*dy-(pt.Y-p0.Y)*dx) / maxDist
+					if perp > 1e-6 {
+						collinear = false
+						break
+					}
+					proj := ((pt.X-p0.X)*dx + (pt.Y-p0.Y)*dy) / maxDist
+					if proj < minProj {
+						minProj, minIdx = proj, i
+					}
+					if proj > maxProj {
+						maxProj, maxIdx = proj, i
+					}
+				}
+				if collinear && maxProj-minProj > 1e-6 {
+					hasHairline = true
+					hairlines = append(hairlines,
+						pdfgo.Segment{Operator: "M", Points: []pdfgo.Point{rawPts[minIdx]}},
+						pdfgo.Segment{Operator: "L", Points: []pdfgo.Point{rawPts[maxIdx]}},
+					)
+					sub = sub[:0]
+					return
+				}
+			}
+		}
+		remaining = append(remaining, sub...)
+		sub = sub[:0]
+	}
+	for _, seg := range path.Segments {
+		if seg.Operator == "M" && len(sub) > 0 {
+			flush()
+		}
+		sub = append(sub, seg)
+		if seg.Operator == "C" {
+			flush()
+		}
+	}
+	flush()
+	if !hasHairline {
+		return path, pdfgo.Path{}
+	}
+	return pdfgo.Path{EvenOdd: path.EvenOdd, Segments: remaining}, pdfgo.Path{Segments: hairlines}
+}
+
 // newPDFCompositeClip 封装规范化裁剪轮廓及其外接框与矩形判定
 // 入参: key 裁剪缓存键, path 规范化裁剪路径
 // 返回: *pdfCompositeClip 缓存裁剪对象
@@ -808,6 +910,28 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 		if clipped {
 			mark.Path = clippedPath
 		}
+		remaining, hairlines := pdfSplitDegenerateFillPath(mark.Path, p.matrix)
+		if len(hairlines.Segments) != 0 {
+			hairlineStyle := mark.Style
+			hairlineStyle.Stroke = mark.Style.Fill
+			hairlineStyle.StrokeOverprint = mark.Style.FillOverprint
+			hairlineStyle.LineWidth = 0
+			hairlineStyle.Cap = 0
+			hairlineStyle.Join = 0
+			hairlineStyle.MiterLimit = 4
+			hairlineStyle.Dash = nil
+			hairlineStyle.DashPhase = 0
+			hairlineMark := pdfgo.PathMark{Sequence: mark.Sequence, Path: hairlines, Style: hairlineStyle, Fill: false, Stroke: true}
+			if len(remaining.Segments) == 0 {
+				mark = hairlineMark
+			} else {
+				mark.Path = remaining
+				if err := p.appendPath(mark); err != nil {
+					return err
+				}
+				return p.appendPath(hairlineMark)
+			}
+		}
 	}
 	rawBox, err := codecpdf.PathBounds(p.ctx, mark.Path, p.matrix)
 	if err != nil {
@@ -815,19 +939,22 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 	}
 	box := Box(rawBox)
 	scale := math.Hypot(p.matrix[0], p.matrix[1])
-	drawing, origin, ctm := *p, box, ""
+	pathMatrix, origin, ctm := p.matrix, box, ""
 	marginScale := scale
 	if mark.StrokeMatrix != (pdfgo.Matrix{}) {
 		inverse, ok := mark.StrokeMatrix.Inverse()
 		if !ok {
 			return fmt.Errorf("invalid PDF stroke matrix")
 		}
-		drawing.matrix, origin, scale = inverse, Box{}, 1
+		pathMatrix, origin, scale = inverse, Box{}, 1
 		m := p.matrix.Mul(mark.StrokeMatrix)
 		marginScale = math.Max(math.Hypot(m[0], m[2]), math.Hypot(m[1], m[3]))
 	}
 	if mark.Stroke {
 		margin := mark.Style.LineWidth * marginScale / 2 * math.Max(1, mark.Style.MiterLimit)
+		if mark.Style.LineWidth == 0 {
+			margin = math.Max(margin, 0.25)
+		}
 		box = Box{X: box.X - margin, Y: box.Y - margin, W: box.W + 2*margin, H: box.H + 2*margin}
 	}
 	if mark.StrokeMatrix == (pdfgo.Matrix{}) {
@@ -848,41 +975,33 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 		if value.Tiling == nil && value.Axial == nil && value.Radial == nil && value.Mesh == nil && value.Function == nil && value.Shading == nil {
 			return p.color(value, mark.Style.RenderingIntent)
 		}
-		if value.Tiling != nil || pdfGradientPattern(value) {
-			return p.paintColor(value, box, mark.Style.RenderingIntent)
-		}
-		return drawing.paintColor(value, origin, mark.Style.RenderingIntent)
+		return p.paintColor(value, box, mark.Style.RenderingIntent)
 	}
-	fillColor, err := p.color(fillSource, mark.Style.RenderingIntent)
-	if err != nil {
-		return err
-	}
-	strokePaint, err := p.color(strokeSource, mark.Style.RenderingIntent)
-	if err != nil {
-		return err
-	}
+	var fillColor *FillColor
 	if mark.Fill {
 		fillColor, err = paint(fillSource)
 		if err != nil {
 			return err
 		}
 	}
+	var strokeColor *StrokeColor
 	if mark.Stroke {
-		strokePaint, err = paint(strokeSource)
+		strokePaint, err := paint(strokeSource)
 		if err != nil {
 			return err
 		}
+		color := StrokeColor(*strokePaint)
+		strokeColor = &color
 	}
-	strokeColor := StrokeColor(*strokePaint)
 	clips, err := p.clips(mark.Style.Clips, box)
 	if err != nil {
 		return err
 	}
-	data, err := codecpdf.PathData(p.ctx, mark.Path, drawing.matrix, basegeom.Box(origin))
+	data, err := codecpdf.PathData(p.ctx, mark.Path, pathMatrix, basegeom.Box(origin))
 	if err != nil {
 		return err
 	}
-	object := PathObject{Boundary: pdfBoundary(box), CTM: ctm, AbbreviatedData: data, Fill: &mark.Fill, Stroke: &mark.Stroke, FillColor: fillColor, StrokeColor: &strokeColor, Alpha: objectAlpha, LineWidth: mark.Style.LineWidth * scale, Cap: pdfLineCapName(mark.Style.Cap), Join: pdfLineJoinName(mark.Style.Join), MiterLimit: mark.Style.MiterLimit, Clips: clips}
+	object := PathObject{Boundary: pdfBoundary(box), CTM: ctm, AbbreviatedData: data, Fill: &mark.Fill, Stroke: &mark.Stroke, FillColor: fillColor, StrokeColor: strokeColor, Alpha: objectAlpha, LineWidth: mark.Style.LineWidth * scale, Cap: pdfLineCapName(mark.Style.Cap), Join: pdfLineJoinName(mark.Style.Join), MiterLimit: mark.Style.MiterLimit, Clips: clips}
 	object.LineWidthSet = object.LineWidth == 0
 	if mark.Path.EvenOdd {
 		object.Rule = "Even-Odd"
@@ -1068,11 +1187,7 @@ func (p *pdfImporter) clips(paths []pdfgo.Path, origin Box) (*Clips, error) {
 				area.Path = append(area.Path, entry.paths...)
 			}
 			if len(entry.texts) != 0 {
-				if len(path.Text) == 1 && len(area.Text) == 0 {
-					area.Text = entry.texts[:len(entry.texts):len(entry.texts)]
-				} else {
-					area.Text = append(area.Text, entry.texts...)
-				}
+				area.Text = append(area.Text, entry.texts...)
 			}
 		}
 		if len(area.Path)+len(area.Text) == 0 {

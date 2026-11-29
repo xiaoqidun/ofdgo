@@ -382,6 +382,15 @@ func (h *encryptionHold) release() {
 	h.keys.release()
 }
 
+// clone 复制当前有效租约句柄并递增底层口令与SM4密钥引用计数
+// 返回: *encryptionHold 独立租约句柄，无效或已释放时返回nil
+func (h *encryptionHold) clone() *encryptionHold {
+	if h == nil || h.closed.Load() {
+		return nil
+	}
+	return retainEncryptionHold(h.pass, h.keys)
+}
+
 // bindEncryptionHold 为当前阅读器绑定独立的口令与SM4密钥租约，先增后减避免误清零
 func (r *Reader) bindEncryptionHold() {
 	if r == nil {

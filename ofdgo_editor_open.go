@@ -1630,13 +1630,17 @@ func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorX
 // 入参: id 对象标识
 // 返回: *editorObjectOrigin 原始对象，无来源时为nil
 func (e *Editor) objectOrigin(id string) *editorObjectOrigin {
-	if origin := e.origins[id]; origin != nil {
-		return origin
+	origin := e.origins[id]
+	if origin == nil && e.source != nil {
+		origin = e.source.origins[id]
 	}
-	if e.source == nil {
-		return nil
+	if origin != nil && origin.editor == nil {
+		bound := *origin
+		bound.editor = e
+		bound.document = e.documentIdentity()
+		return &bound
 	}
-	return e.source.origins[id]
+	return origin
 }
 
 // setObjectOrigin 保存当前编辑器的对象原文，支持新建文档中的组合对象
@@ -1645,7 +1649,7 @@ func (e *Editor) setObjectOrigin(id string, origin *editorObjectOrigin) {
 	if e.origins == nil {
 		e.origins = make(map[string]*editorObjectOrigin)
 	}
-	if origin != nil && origin.page == nil && origin.editor == nil {
+	if origin != nil && origin.editor == nil {
 		copy := *origin
 		copy.editor = e
 		copy.document = e.documentIdentity()
@@ -1751,6 +1755,12 @@ func (e *Editor) validatePreservedAppearance(before, after GraphicObject) error 
 		return validateEditorStroke(after.PathObject)
 	}
 	return nil
+}
+
+// resetFontCache 清空编辑器字体渲染器与度量缓存，避免源快照切换后复用过期解析结果
+func (e *Editor) resetFontCache() {
+	e.fontRenderer = nil
+	e.fontMetrics = make(map[string]FontMetrics)
 }
 
 // editorFont 按需解析内嵌字体或名称匹配的外部字体，不使用无关回退字体

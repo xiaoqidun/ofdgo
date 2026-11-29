@@ -19,6 +19,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -269,21 +270,23 @@ func (r *Reader) signatureStampCapabilities(ctx context.Context, doc *Document) 
 // 入参: ctx 取消上下文, name 签名列表路径
 // 返回: error 历史依赖或读取错误
 func (r *Reader) signatureStampVersionDependency(ctx context.Context, name string) error {
-	if r.versionInfo != nil && r.ofd.DocBody[r.documentIndex].DocRoot != "" {
-		return fmt.Errorf("%w: signature appearance is shared with the main document", ErrSignatureDependency)
-	}
-	versions, err := r.DocumentVersionsContext(ctx)
-	if err != nil {
-		return err
-	}
-	for _, version := range versions {
-		if r.versionInfo != nil && version.ID == r.versionInfo.ID {
-			continue
+	if r.versionInfo != nil {
+		shared, err := r.versionSignatureListShared(ctx, name)
+		if err != nil {
+			return err
 		}
-		for _, file := range version.Files {
-			if file.Location == name {
-				return fmt.Errorf("%w: version %s shares signature appearances", ErrSignatureDependency, version.ID)
-			}
+		if shared {
+			return fmt.Errorf("%w: version shares signature appearances", ErrSignatureDependency)
+		}
+		return nil
+	}
+	if r.currentVersioned() {
+		shared, err := r.primarySignatureListShared(ctx, name)
+		if err != nil {
+			return err
+		}
+		if shared {
+			return fmt.Errorf("%w: version shares signature appearances", ErrSignatureDependency)
 		}
 	}
 	return nil
@@ -296,19 +299,36 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 	if err := r.signatureStampVersionDependency(ctx, name); err != nil {
 		return nil, err
 	}
+	cleanName := cleanPackagePath(name)
 	var indexes []int
 	for index := range r.DocumentCount() {
 		if index != r.documentIndex {
 			indexes = append(indexes, index)
 		}
 	}
-	shared, err := r.documentFiles(ctx, indexes...)
+	shared, err := r.documentFilesScoped(ctx, indexes...)
 	if err != nil {
 		return nil, err
 	}
-	data, err := r.readFileViewContext(ctx, name)
+	otherSigProtected, _, err := r.documentSignatureReferences(ctx, indexes, false)
 	if err != nil {
 		return nil, err
+	}
+	data, err := r.readFileViewContext(ctx, cleanName)
+	if err != nil {
+		return nil, err
+	}
+	var origList Signatures
+	if err := xml.Unmarshal(data, &origList); err != nil {
+		return nil, err
+	}
+	viewEntries, err := r.viewSignatureEntries(ctx, cleanName, origList)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[[2]string]bool, len(viewEntries))
+	for _, entry := range viewEntries {
+		allowed[[2]string{entry.ID, entry.BaseLoc}] = true
 	}
 	root, err := parseEditorXMLContext(ctx, data)
 	if err != nil {
@@ -317,7 +337,7 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 	references := make(map[string]int)
 	for _, node := range root.children {
 		if node.matchesOFD("Signature") {
-			references[signatureRefPath(name, node.attr("BaseLoc"))]++
+			references[cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))]++
 		}
 	}
 	parts := make(map[string][]byte)
@@ -326,13 +346,16 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 		if !node.matchesOFD("Signature") {
 			continue
 		}
+		if !allowed[[2]string{node.attr("ID"), node.attr("BaseLoc")}] {
+			continue
+		}
 		changed, ok := changes[node.attr("ID")]
 		if !ok {
 			continue
 		}
-		source := signatureRefPath(name, node.attr("BaseLoc"))
+		source := cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
 		target := source
-		if shared[source] || references[source] > 1 {
+		if shared[source] || otherSigProtected[source] || references[source] > 1 {
 			target = packageAvailableName(r, parts, source)
 		}
 		parts[target] = changed
@@ -348,9 +371,29 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 	if len(patches) == 0 {
 		return parts, nil
 	}
-	target := name
-	if shared[name] {
-		target = packageAvailableName(r, parts, name)
+	target := cleanName
+	if shared[cleanName] {
+		keepKeys, sharedWithOtherDoc, err := r.currentDocumentSignatureKeys(ctx, cleanName, origList)
+		if err != nil {
+			return nil, err
+		}
+		if sharedWithOtherDoc {
+			for _, node := range root.children {
+				if !node.matchesOFD("Signature") {
+					continue
+				}
+				if allowed[[2]string{node.attr("ID"), node.attr("BaseLoc")}] {
+					if _, ok := changes[node.attr("ID")]; ok {
+						continue
+					}
+				}
+				sigPath := cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
+				if !validPackagePath(sigPath) || !keepKeys[[2]string{node.attr("ID"), sigPath}] {
+					patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
+				}
+			}
+		}
+		target = packageAvailableName(r, parts, cleanName)
 		entry, err := r.readFileViewContext(ctx, "OFD.xml")
 		if err != nil {
 			return nil, err
@@ -363,11 +406,11 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 		if body == nil {
 			return nil, fmt.Errorf("missing document body")
 		}
-		node := body.child("Signatures")
-		if node == nil {
-			return nil, fmt.Errorf("missing document signatures entry")
+		updatedOFD, err := editorXMLSetText(entry, body, [][2]string{{"Signatures", "/" + target}})
+		if err != nil {
+			return nil, err
 		}
-		parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+target))})
+		parts["OFD.xml"] = updatedOFD
 	}
 	parts[target] = editorPatchXML(data, patches)
 	return parts, nil
@@ -437,6 +480,10 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 	if err := xml.Unmarshal(data, &list); err != nil {
 		return err
 	}
+	entries, err := reader.viewSignatureEntries(ctx, listName, list)
+	if err != nil {
+		return err
+	}
 	files := make(map[string]*signatureStampEdit)
 	seen := make(map[[2]string]bool, len(paths))
 	for _, path := range paths {
@@ -448,11 +495,11 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 			continue
 		}
 		seen[key] = true
-		index := slices.IndexFunc(list.List, func(signature Signature) bool { return signature.ID == path.Signature })
+		index := slices.IndexFunc(entries, func(signature Signature) bool { return signature.ID == path.Signature })
 		if index < 0 {
 			return fmt.Errorf("signature not found: %s", path.Signature)
 		}
-		name := signatureRefPath(listName, list.List[index].BaseLoc)
+		name := signatureRefPath(listName, entries[index].BaseLoc)
 		file := files[path.Signature]
 		if file == nil {
 			data, err := reader.readFileViewContext(ctx, name)
@@ -527,13 +574,74 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 	if len(changes) == 0 {
 		return nil
 	}
+	modified := make(map[string]bool, len(changes))
+	for id := range changes {
+		modified[id] = true
+	}
 	changes, err = reader.signatureStampChanges(ctx, listName, changes)
 	if err != nil {
 		return err
 	}
-	scan := &editorFontDocument{reader: reader, index: reader.DocumentIndex()}
-	if err := scan.apply(ctx, changes); err != nil {
+	protected, dependencies, err := reader.signatureRemovalProtected(ctx, listName, modified, reader.versionInfo != nil)
+	if err != nil {
 		return err
 	}
+	cleanList := cleanPackagePath(listName)
+	detachedPrunedList := ""
+	if changes["OFD.xml"] != nil && !dependencies[cleanList] {
+		prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanList, data, reader.documentIndex, nil)
+		if pruneErr != nil {
+			return pruneErr
+		}
+		if prunedOrig != nil {
+			changes[cleanList] = prunedOrig
+			detachedPrunedList = cleanList
+		}
+	}
+	if reader.versionInfo != nil {
+		var addFiles []string
+		for name := range changes {
+			clean := cleanPackagePath(name)
+			if clean != "OFD.xml" && validPackagePath(clean) && !reader.fileNames[clean] {
+				addFiles = append(addFiles, clean)
+			}
+		}
+		if len(addFiles) != 0 {
+			slices.Sort(addFiles)
+			verLoc := cleanPackagePath(reader.versionInfo.Location)
+			_, updatedVer, err := signatureUpdateVersionManifest(ctx, reader, verLoc, "", "", addFiles, nil)
+			if err != nil {
+				return err
+			}
+			if updatedVer != nil {
+				changes[verLoc] = updatedVer
+			}
+		}
+	}
+	for _, file := range slices.Sorted(maps.Keys(changes)) {
+		clean := cleanPackagePath(file)
+		if detachedPrunedList != "" && clean == detachedPrunedList && !dependencies[clean] {
+			continue
+		}
+		if !protected[clean] {
+			continue
+		}
+		same, err := packageDataEqual(ctx, reader, clean, changes[file])
+		if err != nil {
+			return err
+		}
+		if !same {
+			if clean == "OFD.xml" {
+				return fmt.Errorf("%w: protected file %s", ErrOFDEntryProtected, clean)
+			}
+			return fmt.Errorf("%w: protected file %s", ErrSignatureDependency, clean)
+		}
+	}
+	parts := maps.Clone(reader.files)
+	if parts == nil {
+		parts = make(map[string][]byte, len(changes))
+	}
+	maps.Copy(parts, changes)
+	reader.files = parts
 	return e.commitResourceSnapshot(ctx, reader)
 }

@@ -588,6 +588,13 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 	if len(objects) == 0 {
 		return nil, nil
 	}
+	rollback := e.snapshotResources()
+	committed := false
+	defer func() {
+		if !committed {
+			e.restoreResources(rollback)
+		}
+	}()
 	if err := e.prepareSourceIDs(); err != nil {
 		return nil, err
 	}
@@ -595,16 +602,7 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 		return nil, err
 	}
 	defer e.bindPageIndex(page)()
-	prevMaxID, prevResCount, prevPromoted := e.maxID, len(e.resources), maps.Clone(e.promoted)
-	prevImages := maps.Clone(e.images)
-	committed := false
-	defer func() {
-		if !committed {
-			clear(e.resources[prevResCount:])
-			e.resources, e.maxID = e.resources[:prevResCount], prevMaxID
-			e.promoted, e.images = prevPromoted, prevImages
-		}
-	}()
+	baseMaxID := e.maxID
 	dstScope := e.pageLocalScope(page)
 	prepared := make([]GraphicObject, len(objects))
 	origins := make([]*editorObjectOrigin, len(objects))
@@ -622,7 +620,7 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 			srcScope = origin.page.original.pageResources
 			restoreOrigin = e.bindPageResources(origin.page.original)
 		}
-		result[i] = formatUnitID(prevMaxID + uint64(i) + 1)
+		result[i] = formatUnitID(baseMaxID + uint64(i) + 1)
 		copied, err := validation.prepareCopiedObject(result[i], object)
 		restoreOrigin()
 		if err != nil {
@@ -981,6 +979,9 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 					return err
 				}
 			}
+		}
+		if !preserveContent && after[i].Type == "ImageObject" && after[i].state.crop != nil && (before[i].Type != "ImageObject" || after[i].ImageObject.Clips == nil || !reflect.DeepEqual(before[i].ImageObject.Clips, after[i].ImageObject.Clips)) {
+			after[i].state.crop = nil
 		}
 		if next := origins[ids[i]]; next != nil {
 			if beforeOrigins == nil {
