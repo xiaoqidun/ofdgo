@@ -1501,13 +1501,7 @@ button:not(:disabled):hover {
 #convertClose { grid-column: 4; justify-self: end; }
 #convertCancel, #convertStart { grid-column: 5; justify-self: end; }
 
-.convert-progress .progress-track {
-	height: 6px;
-	border-radius: 999px;
-}
-
 .convert-progress .progress-bar {
-	border-radius: inherit;
 	transition: none;
 }
 
