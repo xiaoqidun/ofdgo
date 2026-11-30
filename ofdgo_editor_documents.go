@@ -148,7 +148,7 @@ func (e *Editor) SetDocumentInfoContext(ctx context.Context, index int, info Doc
 		if err != nil {
 			return 0, err
 		}
-		reader.files["OFD.xml"] = updated
+		reader.files[reader.resolvePackagePath("OFD.xml")] = updated
 		return reader.DocumentIndex(), nil
 	})
 }
@@ -179,11 +179,15 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 	var addedDir string
 	err := e.editDocumentsWithIdentity(ctx, false, false, func(reader *Reader, data []byte, root *editorXML) (int, error) {
 		occupied := make(map[string]bool)
+		ignoreCase := reader.compatibility.IgnorePathCase
 		for name := range reader.fileNames {
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
 			directory, _, _ := strings.Cut(name, "/")
+			if ignoreCase {
+				directory = strings.ToLower(directory)
+			}
 			occupied[directory] = true
 		}
 		directory := ""
@@ -192,7 +196,11 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 				return 0, err
 			}
 			candidate := fmt.Sprintf("Doc_%d", number)
-			if !occupied[candidate] {
+			key := candidate
+			if ignoreCase {
+				key = strings.ToLower(candidate)
+			}
+			if !occupied[key] {
 				directory = candidate
 				break
 			}
@@ -207,7 +215,7 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
-			if name == "OFD.xml" {
+			if strings.EqualFold(name, "OFD.xml") {
 				continue
 			}
 			reader.files[directory+strings.TrimPrefix(name, "Doc_0")] = content
@@ -231,7 +239,7 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 		if existing := root.childAt("DocBody", at); existing != nil {
 			position = existing.start
 		}
-		reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{{position, position, bytes.TrimPrefix(body, []byte(xml.Header))}})
+		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, []editorXMLPatch{{position, position, bytes.TrimPrefix(body, []byte(xml.Header))}})
 		return at, nil
 	}, func(next *Editor, _ *Reader) {
 		next.allocateDocumentToken(addedDir)
@@ -308,7 +316,7 @@ func (e *Editor) MoveDocumentContext(ctx context.Context, from, to int) error {
 			body := nodes[index]
 			patches = append(patches, editorXMLPatch{body.start, body.end, content})
 		}
-		reader.files["OFD.xml"] = editorPatchXML(data, patches)
+		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, patches)
 		selected := reader.DocumentIndex()
 		if selected == from {
 			selected = to
@@ -373,7 +381,7 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 		otherVersions := make(map[int][]DocumentVersionInfo, len(others))
 		for docIdx, docBody := range reader.ofd.DocBody {
 			if strings.TrimSpace(docBody.Signatures) != "" {
-				if clean := cleanPackagePath(resolveResourcePath("OFD.xml", "", docBody.Signatures)); validPackagePath(clean) && kept[clean] {
+				if clean := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", docBody.Signatures)); validPackagePath(clean) && kept[clean] {
 					candidateLists[clean] = true
 				}
 			}
@@ -387,8 +395,8 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				}
 				for _, ver := range vers {
 					for _, vf := range ver.Files {
-						clean := cleanPackagePath(vf.Location)
-						if validPackagePath(clean) && clean != "OFD.xml" && kept[clean] && strings.EqualFold(path.Ext(clean), ".xml") && (reader.fileNames[clean] || reader.files[clean] != nil) {
+						clean := reader.resolvePackagePath(vf.Location)
+						if validPackagePath(clean) && !strings.EqualFold(clean, "OFD.xml") && kept[clean] && strings.EqualFold(path.Ext(clean), ".xml") && reader.hasPackageFile(clean) {
 							candidateLists[clean] = true
 						}
 					}
@@ -440,12 +448,12 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				}
 				otherView := reader.deriveView(merged, otherIdx, nil)
 				for _, ver := range otherVers {
-					verLoc := cleanPackagePath(ver.Location)
+					verLoc := reader.resolvePackagePath(ver.Location)
 					if !validPackagePath(verLoc) || signedKept[verLoc] {
 						continue
 					}
 					for _, vf := range ver.Files {
-						clean := cleanPackagePath(vf.Location)
+						clean := reader.resolvePackagePath(vf.Location)
 						newListPath := isolatedLists[clean]
 						if newListPath == "" {
 							continue
@@ -470,7 +478,7 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 		for _, otherIdx := range others {
 			otherBody := reader.ofd.DocBody[otherIdx]
 			if strings.TrimSpace(otherBody.Signatures) != "" {
-				if clean := cleanPackagePath(resolveResourcePath("OFD.xml", "", otherBody.Signatures)); validPackagePath(clean) {
+				if clean := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", otherBody.Signatures)); validPackagePath(clean) {
 					if newPath := isolatedLists[clean]; newPath != "" {
 						retainedLists[newPath] = true
 					} else {
@@ -479,10 +487,10 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				}
 			}
 			for _, ver := range otherVersions[otherIdx] {
-				verLoc := cleanPackagePath(ver.Location)
+				verLoc := reader.resolvePackagePath(ver.Location)
 				for _, vf := range ver.Files {
-					clean := cleanPackagePath(vf.Location)
-					if !validPackagePath(clean) || clean == "OFD.xml" || !strings.EqualFold(path.Ext(clean), ".xml") {
+					clean := reader.resolvePackagePath(vf.Location)
+					if !validPackagePath(clean) || strings.EqualFold(clean, "OFD.xml") || !strings.EqualFold(path.Ext(clean), ".xml") {
 						continue
 					}
 					if newPath := isolatedLists[clean]; newPath != "" && replacedInVer[verLoc][clean] {
@@ -525,8 +533,8 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 					maps.Copy(kept, owned)
 				} else if ctx.Err() != nil {
 					return 0, ctx.Err()
-				} else if reader.fileNames[sigPath] || reader.files[sigPath] != nil {
-					kept[sigPath] = true
+				} else if reader.hasPackageFile(sigPath) {
+					kept[reader.resolvePackagePath(sigPath)] = true
 				}
 			}
 		}
@@ -593,7 +601,9 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 			}
 			delete(removed, name)
 		}
+		ofdPath := reader.resolvePackagePath("OFD.xml")
 		delete(removed, "OFD.xml")
+		delete(removed, ofdPath)
 		for name := range reader.files {
 			if err := ctx.Err(); err != nil {
 				return 0, err
@@ -628,13 +638,13 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				if sigNode == nil {
 					continue
 				}
-				origPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", editorImportText(data, sigNode)))
+				origPath := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", editorImportText(data, sigNode)))
 				if newListPath := isolatedLists[origPath]; newListPath != "" {
 					ofdPatches = append(ofdPatches, editorXMLContent(data, sigNode, editorFontXMLText("/"+newListPath)))
 				}
 			}
 		}
-		reader.files["OFD.xml"] = editorPatchXML(data, ofdPatches)
+		reader.files[ofdPath] = editorPatchXML(data, ofdPatches)
 		selected := reader.DocumentIndex()
 		if selected > index {
 			selected--

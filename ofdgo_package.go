@@ -86,11 +86,12 @@ func appendRawXMLBeforeClosing(data []byte, openPrefix, closeTag string, additio
 	return out, true
 }
 
-// packageAvailableName 仅在包内同名条目冲突时添加序号，路径区分大小写
+// packageAvailableName 在包内同名条目冲突时添加序号，启用路径大小写非标准兼容时按忽略大小写查重
 // 入参: reader 原包，可为nil, files 待写入条目, name 期望路径
 // 返回: string 未占用路径
 func packageAvailableName(reader *Reader, files map[string][]byte, name string) string {
 	base, extension := strings.TrimSuffix(name, path.Ext(name)), path.Ext(name)
+	ignoreCase := reader != nil && reader.compatibility.IgnorePathCase
 	for i := 0; ; i++ {
 		candidate := name
 		if i != 0 {
@@ -98,11 +99,18 @@ func packageAvailableName(reader *Reader, files map[string][]byte, name string) 
 		}
 		occupied := false
 		if reader != nil {
-			_, occupied = reader.packageFile(candidate)
-			_, cached := reader.files[candidate]
-			occupied = occupied || cached || reader.encryptedSource().has(candidate)
+			occupied = reader.hasPackageFile(candidate)
 		}
 		_, pending := files[candidate]
+		if !pending && ignoreCase {
+			cleanCandidate := cleanPackagePath(candidate)
+			for existing := range files {
+				if strings.EqualFold(cleanPackagePath(existing), cleanCandidate) {
+					pending = true
+					break
+				}
+			}
+		}
 		occupied = occupied || pending
 		if !occupied {
 			return candidate
@@ -117,7 +125,7 @@ func packageDataEqual(ctx context.Context, reader *Reader, name string, data []b
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	name = cleanPackagePath(name)
+	name = reader.resolvePackagePath(name)
 	if current, ok := reader.files[name]; ok {
 		return bytes.Equal(current, data), ctx.Err()
 	}

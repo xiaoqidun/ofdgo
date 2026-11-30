@@ -203,7 +203,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				name := file.Location
+				name := view.resolvePackagePath(file.Location)
 				if seen[name] || removed[name] || protectedFiles[cleanPackagePath(name)] {
 					continue
 				}
@@ -239,7 +239,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 		if protectedFiles[cleanPackagePath(name)] {
 			continue
 		}
-		if !view.fileNames[name] {
+		if !view.hasPackageFile(name) {
 			removed[name] = true
 			delete(parts, name)
 		}
@@ -305,8 +305,12 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 	if err != nil || scoped == nil {
 		return err
 	}
+	actual, lower, ok := buildOutputPathIndex(names, view.compatibility.IgnorePathCase)
+	if !ok {
+		return nil
+	}
 	read := func(name string) ([]byte, error) { return view.readFileViewContext(ctx, name) }
-	usage, err := resourceFontUsage(ctx, resources, scoped, read)
+	usage, err := resourceFontUsageWithResolver(ctx, resources, scoped, read, func(p string) string { return resolveOutputPath(actual, lower, p) })
 	if err != nil {
 		return err
 	}

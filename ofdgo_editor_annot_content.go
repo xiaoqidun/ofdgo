@@ -625,33 +625,33 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		return e.commitAnnotationPartsFullContext(ctx, base, parts)
 	}
 	updates := make(map[string][]byte, len(parts))
-	docPath := cleanPackagePath(base.reader.documentRoot)
+	docPath := base.reader.resolvePackagePath(base.reader.documentRoot)
 	versionPath := ""
 	if base.reader.versionInfo != nil {
-		versionPath = cleanPackagePath(base.reader.versionInfo.Location)
+		versionPath = base.reader.resolvePackagePath(base.reader.versionInfo.Location)
 	}
 	annPath := ""
 	if base.document.Annotations != "" {
-		annPath = cleanPackagePath(base.reader.ResPath(base.document.Annotations))
+		annPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.Annotations))
 	}
 	attPath := ""
 	if strings.TrimSpace(base.document.Attachments.Path) != "" {
-		attPath = cleanPackagePath(base.reader.ResPath(base.document.Attachments.Path))
+		attPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.Attachments.Path))
 	}
 	tagPath := ""
 	if strings.TrimSpace(base.document.CustomTags.Path) != "" {
-		tagPath = cleanPackagePath(base.reader.ResPath(base.document.CustomTags.Path))
+		tagPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.CustomTags.Path))
 	}
 	extPath := ""
 	if strings.TrimSpace(base.document.Extensions.Path) != "" {
-		extPath = cleanPackagePath(base.reader.ResPath(base.document.Extensions.Path))
+		extPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.Extensions.Path))
 	}
 	docResSet := make(map[string]bool, len(base.document.CommonData.PublicRes)+len(base.document.CommonData.DocumentRes))
 	for _, res := range base.document.CommonData.PublicRes {
-		docResSet[cleanPackagePath(base.reader.ResPath(res))] = true
+		docResSet[base.reader.resolvePackagePath(base.reader.ResPath(res))] = true
 	}
 	for _, res := range base.document.CommonData.DocumentRes {
-		docResSet[cleanPackagePath(base.reader.ResPath(res))] = true
+		docResSet[base.reader.resolvePackagePath(base.reader.ResPath(res))] = true
 	}
 	docChanged, annChanged, attChanged, tagChanged, extChanged := false, false, false, false, false
 	versionChanged, docResDirty := false, false

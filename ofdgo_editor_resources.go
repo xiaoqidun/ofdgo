@@ -481,6 +481,10 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			}
 		}
 	}
+	actual, lower, ok := buildOutputPathIndex(names, reader != nil && reader.compatibility.IgnorePathCase)
+	if !ok {
+		return nil, nil
+	}
 	refs, resources, references, safe, err := e.scanOutputResourcesWithRetired(ctx, reader, parts, generated, names, retired, progress, multiple || prune)
 	if err != nil {
 		return nil, err
@@ -517,6 +521,9 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			if err != nil || indexed == nil {
 				return nil, err
 			}
+			if lower != nil {
+				indexed = normalizeEditorResourceRefs(indexed, actual, lower)
+			}
 			references[name] = indexed
 		}
 	}
@@ -527,6 +534,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			if err != nil {
 				return nil, err
 			}
+			selected = resolveOutputPath(actual, lower, selected)
 		}
 		scoped, err = resourceReferenceScopes(ctx, refs.documents, resources, references, selected)
 		if err != nil || scoped == nil {
@@ -623,15 +631,18 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 				} else if profile {
 					value = node.attr("Profile")
 				}
-				if location := editorResourceLocation(name, root.attr("BaseLoc"), value); location != "" {
-					alternate := cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value))
+				if rawLoc := editorResourceLocation(name, root.attr("BaseLoc"), value); rawLoc != "" {
+					rawAlt := cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value))
+					escaped := rawLoc != rawAlt
+					location := resolveOutputPath(actual, lower, rawLoc)
+					alternate := resolveOutputPath(actual, lower, rawAlt)
 					if field == "FontFile" && !multiple && !currentVersioned && keep {
 						var usage *editorFontUsage
 						if usageRefs != nil {
 							usage = usageRefs.fonts[id]
 						}
 						charset := node.attr("Charset")
-						unsafe := preserved || refs.fontUnsafe || protectedFiles[location] || protectedFiles[alternate] || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate || usageRefs.definedIDs[id] > 1
+						unsafe := preserved || refs.fontUnsafe || protectedFiles[location] || protectedFiles[alternate] || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || escaped || usageRefs.definedIDs[id] > 1
 						for _, file := range []string{location, alternate} {
 							if fontFiles[file] == nil {
 								fontFiles[file] = newEditorFontUsage()
@@ -643,7 +654,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 						usedFiles[location] = true
 						usedFiles[alternate] = true
 						if prune {
-							if profile && !preserved && !protectedFiles[location] && location == alternate {
+							if profile && !preserved && !protectedFiles[location] && !escaped {
 								profiles[location] = append(profiles[location], editorProfileReference{index: name, id: id})
 							} else {
 								protectedProfiles[location] = true

@@ -23,6 +23,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // SignatureStampCapability 描述页面中单个签章外观及其编辑能力
@@ -410,7 +411,7 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 		if err != nil {
 			return nil, err
 		}
-		parts["OFD.xml"] = updatedOFD
+		parts[r.resolvePackagePath("OFD.xml")] = updatedOFD
 	}
 	parts[target] = editorPatchXML(data, patches)
 	return parts, nil
@@ -586,9 +587,10 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 	if err != nil {
 		return err
 	}
-	cleanList := cleanPackagePath(listName)
+	ofdPath := reader.resolvePackagePath("OFD.xml")
+	cleanList := reader.resolvePackagePath(listName)
 	detachedPrunedList := ""
-	if changes["OFD.xml"] != nil && !dependencies[cleanList] {
+	if changes[ofdPath] != nil && !dependencies[cleanList] {
 		prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanList, data, reader.documentIndex, nil)
 		if pruneErr != nil {
 			return pruneErr
@@ -601,14 +603,14 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 	if reader.versionInfo != nil {
 		var addFiles []string
 		for name := range changes {
-			clean := cleanPackagePath(name)
-			if clean != "OFD.xml" && validPackagePath(clean) && !reader.fileNames[clean] {
+			clean := reader.resolvePackagePath(name)
+			if !strings.EqualFold(clean, "OFD.xml") && validPackagePath(clean) && !reader.hasPackageFile(clean) {
 				addFiles = append(addFiles, clean)
 			}
 		}
 		if len(addFiles) != 0 {
 			slices.Sort(addFiles)
-			verLoc := cleanPackagePath(reader.versionInfo.Location)
+			verLoc := reader.resolvePackagePath(reader.versionInfo.Location)
 			_, updatedVer, err := signatureUpdateVersionManifest(ctx, reader, verLoc, "", "", addFiles, nil)
 			if err != nil {
 				return err
@@ -631,7 +633,7 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 			return err
 		}
 		if !same {
-			if clean == "OFD.xml" {
+			if strings.EqualFold(clean, "OFD.xml") {
 				return fmt.Errorf("%w: protected file %s", ErrOFDEntryProtected, clean)
 			}
 			return fmt.Errorf("%w: protected file %s", ErrSignatureDependency, clean)

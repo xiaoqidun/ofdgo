@@ -821,7 +821,7 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if name != "OFD.xml" {
+		if !strings.EqualFold(name, "OFD.xml") {
 			if data, ok := reader.files[name]; ok {
 				next.files[name] = data
 			}
@@ -835,7 +835,7 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 				return nil, err
 			}
 			name := cleanPackagePath(file.Name)
-			if name != "OFD.xml" && files[name] && !file.FileInfo().IsDir() {
+			if !strings.EqualFold(name, "OFD.xml") && files[name] && !file.FileInfo().IsDir() {
 				kept = append(kept, file)
 			}
 		}
@@ -846,7 +846,7 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 	if src := reader.encryptedSource(); src != nil {
 		keep := make(map[string]bool, len(files))
 		for name := range files {
-			if name != "OFD.xml" {
+			if !strings.EqualFold(name, "OFD.xml") {
 				keep[name] = true
 			}
 		}

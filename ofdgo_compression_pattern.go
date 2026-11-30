@@ -90,19 +90,19 @@ func (e *Editor) patternCompressionProtected() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	docRoot = cleanPackagePath(docRoot)
+	docRoot = reader.resolvePackagePath(docRoot)
 	if protectedOutputPath(reader, docRoot, e.output.protectedFiles) {
 		return true, nil
 	}
 	if e.source.document != nil && len(e.source.document.CommonData.DocumentRes) != 0 {
-		docRes := cleanPackagePath(reader.ResPath(e.source.document.CommonData.DocumentRes[0]))
+		docRes := reader.resolvePackagePath(reader.ResPath(e.source.document.CommonData.DocumentRes[0]))
 		if protectedOutputPath(reader, docRes, e.output.protectedFiles) {
 			return true, nil
 		}
 	}
 	var verLoc string
 	if reader.currentVersioned() && reader.versionInfo != nil {
-		verLoc = cleanPackagePath(reader.versionInfo.Location)
+		verLoc = reader.resolvePackagePath(reader.versionInfo.Location)
 		if protectedOutputPath(reader, verLoc, e.output.protectedFiles) {
 			return true, nil
 		}

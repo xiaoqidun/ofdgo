@@ -198,7 +198,8 @@ func (e *Editor) AddVersionContext(ctx context.Context, name string) (string, er
 		if err != nil {
 			return 0, err
 		}
-		if cleanPackagePath(entry) == "" {
+		entry = reader.resolvePackagePath(entry)
+		if entry == "" {
 			return 0, fmt.Errorf("document root is empty")
 		}
 		files, err := reader.versionSnapshotFiles(ctx)
@@ -273,7 +274,7 @@ func (e *Editor) AddVersionContext(ctx context.Context, name string) (string, er
 			patch = editorXMLPatch{position, position, list}
 		}
 		reader.files[location] = descriptor
-		reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{patch})
+		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, []editorXMLPatch{patch})
 		reader.selectedVersion = &id
 		return reader.documentIndex, nil
 	}, func(next *Editor, _ *Reader) {
@@ -341,7 +342,7 @@ func (e *Editor) SetDefaultVersionContext(ctx context.Context, id string) error 
 		if err != nil {
 			return 0, err
 		}
-		reader.files["OFD.xml"], reader.selectedVersion = updated, &current
+		reader.files[reader.resolvePackagePath("OFD.xml")], reader.selectedVersion = updated, &current
 		return reader.documentIndex, nil
 	})
 }
@@ -394,18 +395,18 @@ func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) erro
 		if err != nil {
 			return 0, err
 		}
-		verLoc := cleanPackagePath(version.Location)
+		verLoc := reader.resolvePackagePath(version.Location)
 		verShared := false
 		for i, other := range versions {
 			if i == index {
 				continue
 			}
-			if cleanPackagePath(other.Location) == verLoc {
+			if reader.resolvePackagePath(other.Location) == verLoc {
 				verShared = true
 				break
 			}
 			for _, file := range other.Files {
-				if cleanPackagePath(file.Location) == verLoc {
+				if reader.resolvePackagePath(file.Location) == verLoc {
 					verShared = true
 					break
 				}
@@ -416,7 +417,7 @@ func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) erro
 		}
 		if !verShared {
 			if bodyRoot := strings.TrimSpace(reader.ofd.DocBody[reader.documentIndex].DocRoot); bodyRoot != "" {
-				if cleanPackagePath(resolveResourcePath("OFD.xml", "", bodyRoot)) == verLoc {
+				if reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", bodyRoot)) == verLoc {
 					verShared = true
 				}
 			}
@@ -440,13 +441,13 @@ func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) erro
 			if sigErr != nil {
 				return 0, sigErr
 			}
-			verProtected = signedFiles[verLoc]
+			verProtected = signedFiles[verLoc] || signedFiles[cleanPackagePath(version.Location)]
 		}
 		if !verShared && !verProtected {
-			reader.files[version.Location] = updated
+			reader.files[verLoc] = updated
 			return reader.documentIndex, nil
 		}
-		location := packageAvailableName(reader, nil, version.Location)
+		location := packageAvailableName(reader, nil, verLoc)
 		body := root.childAt("DocBody", reader.documentIndex)
 		for _, node := range body.child("Versions").children {
 			if err := ctx.Err(); err != nil {
@@ -457,12 +458,12 @@ func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) erro
 				if err != nil {
 					return 0, err
 				}
-				reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{{node.start, node.end, fragment}})
+				reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, []editorXMLPatch{{node.start, node.end, fragment}})
 				break
 			}
 		}
 		reader.files[location] = updated
-		if err := reader.retireVersionFiles(ctx, map[string]bool{version.Location: true}); err != nil {
+		if err := reader.retireVersionFiles(ctx, map[string]bool{verLoc: true}); err != nil {
 			return 0, err
 		}
 		return reader.documentIndex, nil
@@ -532,6 +533,7 @@ func (e *Editor) DeleteVersionContext(ctx context.Context, id string) error {
 		if err != nil {
 			return 0, err
 		}
+		ofdPath := reader.resolvePackagePath("OFD.xml")
 		list := root.childAt("DocBody", reader.documentIndex).child("Versions")
 		for _, node := range list.children {
 			if err := ctx.Err(); err != nil {
@@ -541,33 +543,33 @@ func (e *Editor) DeleteVersionContext(ctx context.Context, id string) error {
 				if len(versions) == 1 {
 					node = list
 				}
-				reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{{start: node.start, end: node.end}})
+				reader.files[ofdPath] = editorPatchXML(data, []editorXMLPatch{{start: node.start, end: node.end}})
 				break
 			}
 		}
 		if replacement != "" {
-			data = reader.files["OFD.xml"]
+			data = reader.files[ofdPath]
 			root, err = parseEditorXMLContext(ctx, data)
 			if err != nil {
 				return 0, err
 			}
-			reader.files["OFD.xml"], err = editorVersionDefault(ctx, data, root.childAt("DocBody", reader.documentIndex), replacement)
+			reader.files[ofdPath], err = editorVersionDefault(ctx, data, root.childAt("DocBody", reader.documentIndex), replacement)
 			if err != nil {
 				return 0, err
 			}
 		}
 		if sigPlan != nil {
 			if sigPlan.removeEntry || sigPlan.newEntry != "" {
-				data = reader.files["OFD.xml"]
+				data = reader.files[ofdPath]
 				root, err = parseEditorXMLContext(ctx, data)
 				if err != nil {
 					return 0, err
 				}
 				if sigNode := root.childAt("DocBody", reader.documentIndex).child("Signatures"); sigNode != nil {
 					if sigPlan.removeEntry {
-						reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{{start: sigNode.start, end: sigNode.end}})
+						reader.files[ofdPath] = editorPatchXML(data, []editorXMLPatch{{start: sigNode.start, end: sigNode.end}})
 					} else {
-						reader.files["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, sigNode, editorFontXMLText(sigPlan.newEntry))})
+						reader.files[ofdPath] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, sigNode, editorFontXMLText(sigPlan.newEntry))})
 					}
 				}
 			}
@@ -576,12 +578,12 @@ func (e *Editor) DeleteVersionContext(ctx context.Context, id string) error {
 		if current == id {
 			reader.selectedVersion = nil
 		}
-		removed := map[string]bool{versions[index].Location: true}
+		removed := map[string]bool{reader.resolvePackagePath(versions[index].Location): true}
 		for _, file := range versions[index].Files {
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
-			removed[file.Location] = true
+			removed[reader.resolvePackagePath(file.Location)] = true
 		}
 		if sigPlan != nil {
 			maps.Copy(removed, sigPlan.removedFiles)
@@ -614,7 +616,7 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 	if strings.TrimSpace(body.Signatures) == "" {
 		return nil, nil
 	}
-	listPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", body.Signatures))
+	listPath := r.resolvePackagePath(resolveResourcePath("OFD.xml", "", body.Signatures))
 	if !validPackagePath(listPath) {
 		return nil, nil
 	}
@@ -632,11 +634,11 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 	hasMain := strings.TrimSpace(body.DocRoot) != ""
 	mainDocRoot := ""
 	if hasMain {
-		mainDocRoot = cleanPackagePath(resolveResourcePath("OFD.xml", "", body.DocRoot))
+		mainDocRoot = r.resolvePackagePath(resolveResourcePath("OFD.xml", "", body.DocRoot))
 	}
 	target := versions[deletedIndex]
-	targetLoc := cleanPackagePath(target.Location)
-	targetDocRoot := cleanPackagePath(target.DocRoot)
+	targetLoc := r.resolvePackagePath(target.Location)
+	targetDocRoot := r.resolvePackagePath(target.DocRoot)
 	targetView := *r
 	targetView.versionInfo = &target
 	targetView.documentRoot = target.DocRoot
@@ -657,7 +659,7 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 		}
 		ver := versions[i]
 		for _, file := range ver.Files {
-			if cleanPackagePath(file.Location) == listPath {
+			if r.resolvePackagePath(file.Location) == listPath {
 				otherVersionHasList = true
 				break
 			}
@@ -772,7 +774,7 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 	deletedKeys := make(map[[2]string]bool, len(deletedEntries))
 	for _, entry := range deletedEntries {
 		deletedKeys[[2]string{entry.ID, entry.BaseLoc}] = true
-		sigPath := cleanPackagePath(signatureRefPath(listPath, entry.BaseLoc))
+		sigPath := r.resolvePackagePath(signatureRefPath(listPath, entry.BaseLoc))
 		if !validPackagePath(sigPath) {
 			continue
 		}
@@ -814,8 +816,8 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			loc := cleanPackagePath(file.Location)
-			if !validPackagePath(loc) || loc == listPath || loc == "OFD.xml" || seenIndepLists[loc] || !strings.EqualFold(path.Ext(loc), ".xml") {
+			loc := r.resolvePackagePath(file.Location)
+			if !validPackagePath(loc) || loc == listPath || strings.EqualFold(loc, "OFD.xml") || seenIndepLists[loc] || !strings.EqualFold(path.Ext(loc), ".xml") {
 				continue
 			}
 			seenIndepLists[loc] = true
@@ -1021,13 +1023,13 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 			continue
 		}
 		ver := versions[i]
-		verLoc := cleanPackagePath(ver.Location)
+		verLoc := r.resolvePackagePath(ver.Location)
 		if !validPackagePath(verLoc) {
 			continue
 		}
 		hasList := false
 		for _, file := range ver.Files {
-			if cleanPackagePath(file.Location) == listPath {
+			if r.resolvePackagePath(file.Location) == listPath {
 				hasList = true
 				break
 			}
@@ -1257,7 +1259,7 @@ func (r *Reader) versionSnapshotFiles(ctx context.Context) (map[string]bool, err
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			files[file.Location] = true
+			files[r.resolvePackagePath(file.Location)] = true
 		}
 	}
 	body := r.ofd.DocBody[r.documentIndex]
@@ -1275,11 +1277,11 @@ func (r *Reader) versionSnapshotFiles(ctx context.Context) (map[string]bool, err
 			if err != nil {
 				return nil, err
 			}
-			files[name] = true
+			files[r.resolvePackagePath(name)] = true
 		}
 	}
 	if signature := r.versionSignaturesContext(ctx, body.Signatures); signature != "" {
-		listPath := cleanPackagePath(signature)
+		listPath := r.resolvePackagePath(signature)
 		listData, err := r.readFileViewContext(ctx, listPath)
 		if err != nil {
 			return nil, err
@@ -1302,7 +1304,7 @@ func (r *Reader) versionSnapshotFiles(ctx context.Context) (map[string]bool, err
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				sigPath := cleanPackagePath(signatureRefPath(listPath, sigRef.BaseLoc))
+				sigPath := r.resolvePackagePath(signatureRefPath(listPath, sigRef.BaseLoc))
 				if err := r.collectSignatureEvidenceFiles(ctx, sigPath, files); err != nil {
 					return nil, err
 				}
@@ -1321,7 +1323,7 @@ func (r *Reader) versionSnapshotFiles(ctx context.Context) (map[string]bool, err
 					if err := ctx.Err(); err != nil {
 						return nil, err
 					}
-					sigPath := cleanPackagePath(signatureRefPath(listPath, sigRef.BaseLoc))
+					sigPath := r.resolvePackagePath(signatureRefPath(listPath, sigRef.BaseLoc))
 					if !validPackagePath(sigPath) {
 						continue
 					}
@@ -1369,7 +1371,7 @@ func (r *Reader) versionSnapshotFiles(ctx context.Context) (map[string]bool, err
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !r.fileNames[name] {
+		if !r.hasPackageFile(name) {
 			return nil, fmt.Errorf("version file not found: %s", name)
 		}
 	}
@@ -1383,7 +1385,7 @@ func (r *Reader) collectSignatureEvidenceFiles(ctx context.Context, sigPath stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cleanSig := cleanPackagePath(sigPath)
+	cleanSig := r.resolvePackagePath(sigPath)
 	if !validPackagePath(cleanSig) {
 		return nil
 	}
@@ -1402,8 +1404,8 @@ func (r *Reader) collectSignatureEvidenceFiles(ctx context.Context, sigPath stri
 		if strings.TrimSpace(ref.FileRef) == "" {
 			continue
 		}
-		refPath := cleanPackagePath(signatureRefPath(cleanSig, ref.FileRef))
-		if validPackagePath(refPath) && r.fileNames[refPath] && signatureEvidencePath(refPath) {
+		refPath := r.resolvePackagePath(signatureRefPath(cleanSig, ref.FileRef))
+		if validPackagePath(refPath) && r.hasPackageFile(refPath) && signatureEvidencePath(refPath) {
 			files[refPath] = true
 		}
 	}
@@ -1439,8 +1441,10 @@ func (r *Reader) retireVersionFiles(ctx context.Context, candidates map[string]b
 			return err
 		}
 		delete(candidates, name)
+		delete(candidates, r.resolvePackagePath(name))
 	}
 	delete(candidates, "OFD.xml")
+	delete(candidates, r.resolvePackagePath("OFD.xml"))
 	for name := range candidates {
 		if err := ctx.Err(); err != nil {
 			return err

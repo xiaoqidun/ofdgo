@@ -71,6 +71,109 @@ func scanEditorResourceFiles(ctx context.Context, reader *Reader, parts map[stri
 	return scanEditorResourceFilesWithSource(ctx, reader, parts, generated, names, retired, progress, collect, cache, nil, nil)
 }
 
+// buildOutputLowerIndex 为已构建的物理路径索引生成唯一小写映射，存在冲突的小写键标记为歧义
+// 入参: actual 规范化物理路径映射
+// 返回: map[string]string 小写路径到物理路径的映射
+func buildOutputLowerIndex(actual map[string]string) map[string]string {
+	lower := make(map[string]string, len(actual))
+	for key := range actual {
+		lk := strings.ToLower(key)
+		if prev, exists := lower[lk]; exists && prev != key {
+			lower[lk] = ambiguousLowerPath
+			continue
+		}
+		lower[lk] = key
+	}
+	return lower
+}
+
+// buildOutputPathIndex 从条目集合构建物理路径索引及可选忽略大小写索引
+// 入参: names 包内条目路径集合, ignoreCase 是否构建忽略大小写索引
+// 返回: map[string]string 规范化物理路径映射, map[string]string 小写路径映射, bool 是否无重复冲突
+func buildOutputPathIndex(names map[string]bool, ignoreCase bool) (map[string]string, map[string]string, bool) {
+	actual := make(map[string]string, len(names))
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		key := cleanPackagePath(name)
+		if prior, ok := actual[key]; ok && prior != name {
+			return nil, nil, false
+		}
+		actual[key] = name
+	}
+	if !ignoreCase {
+		return actual, nil, true
+	}
+	return actual, buildOutputLowerIndex(actual), true
+}
+
+// resolveOutputPath 在忽略大小写非标准兼容模式下将逻辑路径唯一映射至输出物理路径键
+// 入参: actual 规范化物理路径映射, lower 小写路径映射, target 待解析路径
+// 返回: string 归一化后的路径键
+func resolveOutputPath(actual, lower map[string]string, target string) string {
+	clean := cleanPackagePath(target)
+	if clean == "" || clean == "." {
+		return clean
+	}
+	if _, ok := actual[clean]; ok {
+		return clean
+	}
+	if lower != nil {
+		if mapped := lower[strings.ToLower(clean)]; mapped != "" && mapped != ambiguousLowerPath {
+			return mapped
+		}
+	}
+	return clean
+}
+
+// normalizeEditorResourceRefs 复制扫描引用并将其中的包内路径键统一归一化为输出物理路径键
+// 入参: src 原扫描引用, actual 规范化物理路径映射, lower 小写路径映射
+// 返回: *editorResourceRefs 归一化后的引用副本
+func normalizeEditorResourceRefs(src *editorResourceRefs, actual, lower map[string]string) *editorResourceRefs {
+	if src == nil || lower == nil {
+		return src
+	}
+	out := *src
+	if len(src.files) != 0 {
+		out.files = make(map[string]bool, len(src.files))
+		for k, v := range src.files {
+			out.files[resolveOutputPath(actual, lower, k)] = v
+		}
+	}
+	if len(src.versions) != 0 {
+		out.versions = make(map[string]bool, len(src.versions))
+		for k, v := range src.versions {
+			out.versions[resolveOutputPath(actual, lower, k)] = v
+		}
+	}
+	if len(src.documents) != 0 {
+		out.documents = make(map[string]bool, len(src.documents))
+		for k, v := range src.documents {
+			out.documents[resolveOutputPath(actual, lower, k)] = v
+		}
+	}
+	if len(src.roles) != 0 {
+		out.roles = make(map[string]int, len(src.roles))
+		for k, v := range src.roles {
+			out.roles[resolveOutputPath(actual, lower, k)] |= v
+		}
+	}
+	if len(src.customTagFiles) != 0 {
+		out.customTagFiles = make(map[string][]CustomTag, len(src.customTagFiles))
+		for k, tags := range src.customTagFiles {
+			target := resolveOutputPath(actual, lower, k)
+			for _, tag := range tags {
+				out.addCustomTagFile(target, tag)
+			}
+		}
+	}
+	if len(src.definitions) != 0 {
+		out.definitions = make(map[string]*editorResourceRefs, len(src.definitions))
+		for id, def := range src.definitions {
+			out.definitions[id] = normalizeEditorResourceRefs(def, actual, lower)
+		}
+	}
+	return &out
+}
+
 // scanEditorResourceFilesWithSource 扫描文件依赖，优先复用不可变原包级只读缓存与同次输出缓存
 // 入参: ctx 取消上下文, reader 原包, parts 输出改动, generated 自产引用, names 范围, retired 待淘汰路径, progress 进度, collect 是否保留文件引用, cache 本次扫描缓存, sourceReader 不可变原包阅读器, sourceCache 原包级只读扫描缓存
 // 返回: *editorResourceRefs 全部引用, []string 资源索引, map[string]*editorResourceRefs 文件引用, bool 是否可优化, error 读取或取消错误
@@ -82,13 +185,9 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 		references = make(map[string]*editorResourceRefs)
 	}
 	ordered := slices.Sorted(maps.Keys(names))
-	actual := make(map[string]string, len(names))
-	for _, name := range ordered {
-		key := cleanPackagePath(name)
-		if prior, ok := actual[key]; ok && prior != name {
-			return nil, nil, nil, false, nil
-		}
-		actual[key] = name
+	actual, lower, ok := buildOutputPathIndex(names, reader != nil && reader.compatibility.IgnorePathCase)
+	if !ok {
+		return nil, nil, nil, false, nil
 	}
 	queue := []string{"OFD.xml"}
 	if reader != nil && reader.ofd.DocBody[reader.documentIndex].versioned {
@@ -109,7 +208,7 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 		}
 		var key string
 		if pending < len(queue) {
-			key = cleanPackagePath(queue[pending])
+			key = resolveOutputPath(actual, lower, queue[pending])
 			pending++
 		} else if position < len(ordered) {
 			key = cleanPackagePath(ordered[position])
@@ -129,10 +228,11 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 		}
 		name, included := actual[key]
 		if !included {
-			if key != "OFD.xml" || reader == nil {
+			if !strings.EqualFold(key, "OFD.xml") || reader == nil {
 				continue
 			}
-			name = key
+			name = reader.resolvePackagePath("OFD.xml")
+			key = cleanPackagePath(name)
 		}
 		if seen[key] || strings.HasSuffix(name, "/") || refs.roles[key] == packageReferenceData && len(refs.customTagFiles[key]) == 0 {
 			continue
@@ -177,7 +277,7 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 			if found {
 				local, resource = cached.refs, cached.resource
 			} else {
-				shared = cache == nil && !isImmutable && included && !collect
+				shared = lower == nil && cache == nil && !isImmutable && included && !collect
 				if shared {
 					sharedRefs.roles = nil
 					sharedRefs.customTagFiles = nil
@@ -221,6 +321,9 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 		}
 		if !safe {
 			return nil, nil, nil, false, nil
+		}
+		if lower != nil {
+			local = normalizeEditorResourceRefs(local, actual, lower)
 		}
 		for _, target := range slices.Sorted(maps.Keys(local.roles)) {
 			role := local.roles[target]

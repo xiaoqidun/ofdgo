@@ -1286,7 +1286,7 @@ func (e *Editor) newRenderer(reader *Reader) *Renderer {
 	if e.fontSourcesCache == nil {
 		e.fontSourcesCache = newFontSourceCache(e.runtimeResources)
 	}
-	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), WithRenderBackends(e.backends))
+	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), WithRenderBackends(e.backends), WithRenderCompatibility(e.compatibility))
 	renderer.fontSourcesCache = e.fontSourcesCache.child()
 	return renderer
 }

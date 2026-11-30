@@ -424,7 +424,7 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 						return 0, err
 					}
 					verPatches = append(verPatches, patch)
-					verLoc := cleanPackagePath(resolveResourcePath("OFD.xml", "", ver.attr("BaseLoc")))
+					verLoc := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", ver.attr("BaseLoc")))
 					if verData, ok := reader.files[verLoc]; ok {
 						verRoot, parseErr := parseEditorXMLContext(ctx, verData)
 						if parseErr != nil {
@@ -447,7 +447,7 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 		if body := targetRoot.childAt("DocBody", at); body != nil {
 			position = body.start
 		}
-		reader.files["OFD.xml"] = editorPatchXML(target, []editorXMLPatch{{start: position, end: position, data: inserted.Bytes()}})
+		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(target, []editorXMLPatch{{start: position, end: position, data: inserted.Bytes()}})
 		if err := migration.progress.report("commit", 0, 0); err != nil {
 			return 0, err
 		}

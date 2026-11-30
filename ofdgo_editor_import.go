@@ -236,15 +236,16 @@ func collectImportedSignatureFiles(listPath string, entries []byte, files map[st
 // 入参: ctx 取消上下文, baseReader 原阅读器, parts 版本隔离后的修改集, replaceFrom 需替换的旧签名列表路径, listPath 目标签名列表路径, sigFiles 导入的签章文件列表
 // 返回: bool 版本清单是否实际更新, error 读取或编码错误
 func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts map[string][]byte, replaceFrom, listPath string, sigFiles []string) (bool, error) {
-	verLoc := cleanPackagePath(baseReader.versionInfo.Location)
-	if ofdData, ok := parts["OFD.xml"]; ok {
+	verLoc := baseReader.resolvePackagePath(baseReader.versionInfo.Location)
+	ofdName := baseReader.resolvePackagePath("OFD.xml")
+	if ofdData, ok := parts[ofdName]; ok {
 		if ofdRoot, err := parseEditorXMLContext(ctx, ofdData); err == nil {
 			if body := ofdRoot.childAt("DocBody", baseReader.documentIndex); body != nil {
 				if versions := body.child("Versions"); versions != nil {
 					for _, node := range versions.children {
 						if node.matchesOFD("Version") && strings.TrimSpace(node.attr("ID")) == baseReader.versionInfo.ID {
 							if loc, locErr := versionFileLocation("OFD.xml", node.attr("BaseLoc")); locErr == nil {
-								verLoc = cleanPackagePath(loc)
+								verLoc = baseReader.resolvePackagePath(loc)
 							}
 							break
 						}

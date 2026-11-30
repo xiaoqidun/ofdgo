@@ -99,15 +99,16 @@ func editorBookmarkIsolate(reader *Reader, changes map[string][]byte) (map[strin
 	reserved := maps.Clone(parts)
 	var pending []string
 	allocate := func(name string) {
-		if paths[name] != "" || !reader.fileNames[name] {
+		if paths[name] != "" || !reader.hasPackageFile(name) {
 			return
 		}
 		target := packageAvailableName(reader, reserved, name)
 		paths[name], reserved[target] = target, nil
 		pending = append(pending, name)
 	}
+	ofdName := reader.resolvePackagePath("OFD.xml")
 	for _, name := range slices.Sorted(maps.Keys(parts)) {
-		if name != "OFD.xml" && graph.used[name] {
+		if !strings.EqualFold(name, "OFD.xml") && graph.used[name] {
 			allocate(name)
 		}
 	}
@@ -147,9 +148,9 @@ func editorBookmarkIsolate(reader *Reader, changes map[string][]byte) (map[strin
 			return nil, err
 		}
 	} else if target := paths[entry]; target != "" {
-		data, ok := parts["OFD.xml"]
+		data, ok := parts[ofdName]
 		if !ok {
-			data, err = reader.readFile("OFD.xml")
+			data, err = reader.readFile(ofdName)
 			if err != nil {
 				return nil, err
 			}
@@ -159,7 +160,7 @@ func editorBookmarkIsolate(reader *Reader, changes map[string][]byte) (map[strin
 			return nil, err
 		}
 		node := root.childAt("DocBody", reader.documentIndex).child("DocRoot")
-		parts["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, node, editorFontXMLText("/"+target))})
+		parts[ofdName] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, node, editorFontXMLText("/"+target))})
 	}
 	return parts, nil
 }

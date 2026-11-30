@@ -835,6 +835,7 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 			return nativeFailure(fmt.Errorf("save snapshot is not prepared"))
 		}
 		output := &NativeEngine{OpenWriter: e.OpenWriter, Resources: e.Resources, ConversionPool: e.ConversionPool}
+		output.compatibility = e.compatibility
 		output.currentEditor = snapshot
 		e.ctxMu.Lock()
 		e.saveSeq++

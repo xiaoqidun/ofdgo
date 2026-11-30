@@ -270,8 +270,8 @@ func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles
 	if view.versionInfo == nil {
 		return "", nil
 	}
-	target := cleanPackagePath(view.versionInfo.Location)
-	if target == "" || protectedFiles[target] {
+	target := reader.resolvePackagePath(view.versionInfo.Location)
+	if target == "" || protectedFiles[target] || protectedFiles[cleanPackagePath(view.versionInfo.Location)] {
 		return "", nil
 	}
 	data, err := reader.readFileViewContext(ctx, "OFD.xml")
@@ -295,7 +295,7 @@ func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles
 			return "", err
 		}
 		for _, entry := range entries {
-			if cleanPackagePath(entry.Location) == target {
+			if reader.resolvePackagePath(entry.Location) == target {
 				refs++
 				if refs > 1 {
 					return "", nil
@@ -318,7 +318,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	}
 	removed := make(map[string]bool, len(candidates))
 	for _, candidate := range candidates {
-		if key := cleanPackagePath(candidate); key != "" {
+		if key := reader.resolvePackagePath(candidate); key != "" {
 			removed[key] = true
 		}
 	}
@@ -340,7 +340,8 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 			return ctx.Err()
 		}
 		for name := range protectedFiles {
-			delete(removed, name)
+			delete(removed, reader.resolvePackagePath(name))
+			delete(removed, cleanPackagePath(name))
 		}
 		if len(removed) == 0 {
 			return ctx.Err()
@@ -357,11 +358,15 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 		}
 		indexes[index] = index
 	}
-	_, structures, err := reader.documentDependencies(ctx, indexes...)
+	_, rawStructures, err := reader.documentDependencies(ctx, indexes...)
 	if err != nil {
 		return ctx.Err()
 	}
-	structures["OFD.xml"] = true
+	structures := make(map[string]bool, len(rawStructures)+1)
+	for name := range rawStructures {
+		structures[reader.resolvePackagePath(name)] = true
+	}
+	structures[reader.resolvePackagePath("OFD.xml")] = true
 	files := make(map[string]bool)
 	versions := make(map[string][]versionEditLink)
 	names := slices.Sorted(maps.Keys(structures))
@@ -374,10 +379,11 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if files[name] && !structures[name] {
+		actualName := reader.resolvePackagePath(name)
+		if files[actualName] && !structures[actualName] {
 			continue
 		}
-		editableVersion := editableVersionXML != "" && cleanPackagePath(name) == editableVersionXML
+		editableVersion := editableVersionXML != "" && actualName == editableVersionXML
 		root, uncertain := "", false
 		inspect := func(node xml.StartElement) error {
 			if root == "" {
@@ -396,7 +402,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 			return nil
 		}
 		add := func(location string, kind int) {
-			location = cleanPackagePath(location)
+			location = reader.resolvePackagePath(location)
 			if root == "DocVersion" && kind == packageReferenceData && editableVersion {
 				return
 			}
@@ -406,21 +412,21 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 			}
 		}
 		record := func(node *editorXML, attribute, target string) {
-			cleanTarget := cleanPackagePath(target)
+			cleanTarget := reader.resolvePackagePath(target)
 			if root == "DocVersion" && editableVersion && node.name.Local == "File" && attribute == "" && removed[cleanTarget] {
-				versions[name] = append(versions[name], versionEditLink{node: node, target: cleanTarget})
+				versions[actualName] = append(versions[actualName], versionEditLink{node: node, target: cleanTarget})
 			}
 		}
-		err := reader.scanDocumentFileReferences(ctx, name, true, add, record, inspect)
+		err := reader.scanDocumentFileReferences(ctx, actualName, true, add, record, inspect)
 		if uncertain && (root == "CustomTags" || root == "RichText" || root == "Text") {
-			data, readErr := reader.readFileViewContext(ctx, name)
+			data, readErr := reader.readFileViewContext(ctx, actualName)
 			if readErr != nil {
 				return readErr
 			}
 			refs := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
-			if _, safe := refs.scanContext(ctx, bytes.NewReader(data), name); safe {
+			if _, safe := refs.scanContext(ctx, bytes.NewReader(data), actualName); safe {
 				uncertain = false
-				err = reader.scanDocumentFileReferences(ctx, name, true, add, record, nil)
+				err = reader.scanDocumentFileReferences(ctx, actualName, true, add, record, nil)
 			}
 		}
 		if err != nil {
@@ -442,7 +448,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if protectedFiles[cleanPackagePath(name)] {
+		if protectedFiles[name] || protectedFiles[cleanPackagePath(name)] {
 			continue
 		}
 		var patches []editorXMLPatch
@@ -475,7 +481,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if removed[cleanPackagePath(name)] {
+		if removed[reader.resolvePackagePath(name)] || removed[cleanPackagePath(name)] {
 			delete(view.files, name)
 		}
 	}

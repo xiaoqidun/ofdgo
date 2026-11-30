@@ -1350,9 +1350,31 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 	}
 	protectedFiles := make(map[string]bool)
 	signedRefs := make(map[string]bool)
+	markProtected := func(p string, signed bool) {
+		clean := cleanPackagePath(p)
+		if !validPackagePath(clean) {
+			return
+		}
+		protectedFiles[clean] = true
+		if signed {
+			signedRefs[clean] = true
+		}
+		if actual := r.resolvePackagePath(clean); validPackagePath(actual) {
+			protectedFiles[actual] = true
+			if signed {
+				signedRefs[actual] = true
+			}
+		}
+		if strings.EqualFold(clean, "OFD.xml") {
+			protectedFiles["OFD.xml"] = true
+			if signed {
+				signedRefs["OFD.xml"] = true
+			}
+		}
+	}
 	seenLists := make(map[string]uint8)
 	scanList := func(rawPath string, strict bool) (bool, error) {
-		sigListPath := cleanPackagePath(rawPath)
+		sigListPath := r.resolvePackagePath(rawPath)
 		if !validPackagePath(sigListPath) {
 			return strict, nil
 		}
@@ -1386,8 +1408,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 			sigs = probe.Signatures
 		}
 		seenLists[sigListPath] |= 2
-		protectedFiles[sigListPath] = true
-		signedRefs[sigListPath] = true
+		markProtected(sigListPath, true)
 		for _, item := range sigs.List {
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -1407,23 +1428,20 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 			if err != nil {
 				return true, nil
 			}
-			protectedFiles[sigPath] = true
-			signedRefs[sigPath] = true
+			markProtected(sigPath, true)
 			if strings.TrimSpace(sigFile.SignedValue) != "" {
 				target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue))
 				if !validPackagePath(target) {
 					return true, nil
 				}
-				protectedFiles[target] = true
-				signedRefs[target] = true
+				markProtected(target, true)
 			}
 			if strings.TrimSpace(sigFile.SignedInfo.Seal.BaseLoc) != "" {
 				target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc))
 				if !validPackagePath(target) {
 					return true, nil
 				}
-				protectedFiles[target] = true
-				signedRefs[target] = true
+				markProtected(target, true)
 			}
 			for _, ref := range sigFile.SignedInfo.References.Reference {
 				if strings.TrimSpace(ref.FileRef) == "" {
@@ -1433,8 +1451,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 				if !validPackagePath(target) {
 					return true, nil
 				}
-				protectedFiles[target] = true
-				signedRefs[target] = true
+				markProtected(target, true)
 			}
 		}
 		return false, nil
@@ -1485,7 +1502,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 					return nil, nil, false, err
 				}
 				if verLoc := cleanPackagePath(ver.Location); validPackagePath(verLoc) {
-					protectedFiles[verLoc] = true
+					markProtected(verLoc, false)
 				}
 				if verRoot := cleanPackagePath(ver.DocRoot); validPackagePath(verRoot) {
 					entries[verRoot] = true
@@ -1495,7 +1512,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 						return nil, nil, false, err
 					}
 					loc := cleanPackagePath(file.Location)
-					if !validPackagePath(loc) || loc == "OFD.xml" || !strings.EqualFold(path.Ext(loc), ".xml") {
+					if !validPackagePath(loc) || strings.EqualFold(loc, "OFD.xml") || !strings.EqualFold(path.Ext(loc), ".xml") {
 						continue
 					}
 					fallback, err := scanList(loc, false)
@@ -1520,10 +1537,10 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 				return protectedDocs, nil, true, nil
 			}
 			for dep := range deps {
-				protectedFiles[cleanPackagePath(dep)] = true
+				markProtected(dep, false)
 			}
 			for structure := range structures {
-				allDocStructures[cleanPackagePath(structure)] = true
+				allDocStructures[r.resolvePackagePath(structure)] = true
 			}
 		}
 	}
@@ -1564,7 +1581,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 						return protectedDocs, nil, true, nil
 					}
 					target := editorResourceLocation(clean, baseLoc, value)
-					if target != "" && !signedRefs[target] {
+					if target != "" && !signedRefs[target] && !signedRefs[r.resolvePackagePath(target)] {
 						return protectedDocs, nil, true, nil
 					}
 				}

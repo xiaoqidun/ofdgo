@@ -593,11 +593,17 @@ func (r *Reader) compressionImagePlanProtected(ctx context.Context, options Comp
 			return nil, nil, err
 		}
 		for _, img := range catalog {
-			name := cleanPackagePath(img.Location)
-			if protectedFiles[name] || versionBlocked[name] && (!currentVersioned || index != r.documentIndex) {
+			logical := cleanPackagePath(img.Location)
+			name := document.resolvePackagePath(logical)
+			if protectedFiles[name] || protectedFiles[logical] || (versionBlocked[name] || versionBlocked[logical]) && (!currentVersioned || index != r.documentIndex) {
 				images[name] = false
 				blocked[name] = true
 				delete(sizes, name)
+				if logical != name {
+					images[logical] = false
+					blocked[logical] = true
+					delete(sizes, logical)
+				}
 				continue
 			}
 			if currentVersioned {
@@ -608,17 +614,27 @@ func (r *Reader) compressionImagePlanProtected(ctx context.Context, options Comp
 				}
 			}
 			if old, ok := images[name]; !ok || old {
-				images[name] = !masks[name]
+				images[name] = !masks[logical]
 			}
-			size := demands[name]
-			if size.X <= 0 || size.Y <= 0 || masks[name] {
+			if logical != name {
+				images[logical] = images[name]
+			}
+			size := demands[logical]
+			if size.X <= 0 || size.Y <= 0 || masks[logical] {
 				blocked[name] = true
 				delete(sizes, name)
+				if logical != name {
+					blocked[logical] = true
+					delete(sizes, logical)
+				}
 				continue
 			}
 			if !blocked[name] {
 				old := sizes[name]
 				sizes[name] = image.Pt(max(old.X, size.X), max(old.Y, size.Y))
+				if logical != name {
+					sizes[logical] = sizes[name]
+				}
 			}
 		}
 	}

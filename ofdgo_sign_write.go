@@ -343,7 +343,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		}
 		for _, body := range r.ofd.DocBody {
 			if body.Signatures != "" {
-				if p := cleanPackagePath(resolveResourcePath("OFD.xml", "", body.Signatures)); validPackagePath(p) {
+				if p := r.resolvePackagePath(resolveResourcePath("OFD.xml", "", body.Signatures)); validPackagePath(p) {
 					compressProtected[p] = true
 				}
 			}
@@ -358,14 +358,14 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 				compressProtected = nil
 			}
 			if compressProtected != nil {
-				docSigPath := cleanPackagePath(r.ResPath(doc.Signatures))
+				docSigPath := r.resolvePackagePath(r.ResPath(doc.Signatures))
 				if !validPackagePath(docSigPath) {
 					compressProtected = nil
 				} else {
 					compressProtected[docSigPath] = true
 					bodySigPath := ""
 					if bodySig := r.ofd.DocBody[index].Signatures; bodySig != "" {
-						bodySigPath = cleanPackagePath(resolveResourcePath("OFD.xml", "", bodySig))
+						bodySigPath = r.resolvePackagePath(resolveResourcePath("OFD.xml", "", bodySig))
 					}
 					if docSigPath != bodySigPath {
 						if listErr := r.appendSignatureListProtectedFiles(ctx, docSigPath, compressProtected); listErr != nil {
@@ -380,10 +380,10 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		}
 		if compressProtected != nil && r.currentVersioned() {
 			if r.versionInfo != nil {
-				verLoc := cleanPackagePath(r.versionInfo.Location)
-				if validPackagePath(verLoc) && compressProtected[verLoc] {
+				verLoc := r.resolvePackagePath(r.versionInfo.Location)
+				if validPackagePath(verLoc) && (compressProtected[verLoc] || compressProtected[cleanPackagePath(r.versionInfo.Location)]) {
 					for _, vf := range r.versionInfo.Files {
-						if clean := cleanPackagePath(vf.Location); validPackagePath(clean) {
+						if clean := r.resolvePackagePath(vf.Location); validPackagePath(clean) {
 							compressProtected[clean] = true
 						}
 					}
@@ -395,7 +395,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			}
 			maps.Copy(compressProtected, shared)
 			if r.versionInfo != nil {
-				if verLoc := cleanPackagePath(r.versionInfo.Location); validPackagePath(verLoc) {
+				if verLoc := r.resolvePackagePath(r.versionInfo.Location); validPackagePath(verLoc) {
 					compressProtected[verLoc] = true
 				}
 			}
@@ -425,12 +425,12 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 				return err
 			}
 			for name := range optParts {
-				if compressProtected[cleanPackagePath(name)] {
+				if compressProtected[r.resolvePackagePath(name)] || compressProtected[cleanPackagePath(name)] {
 					delete(optParts, name)
 				}
 			}
 			for name := range optRemoved {
-				if compressProtected[cleanPackagePath(name)] {
+				if compressProtected[r.resolvePackagePath(name)] || compressProtected[cleanPackagePath(name)] {
 					delete(optRemoved, name)
 				}
 			}
@@ -440,15 +440,15 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 					optRemovedFiles = make(map[string]bool)
 				}
 				for name, data := range optParts {
-					clean := cleanPackagePath(name)
-					if optAdded != nil && clean != "OFD.xml" && validPackagePath(clean) && !r.fileNames[clean] {
+					clean := r.resolvePackagePath(name)
+					if optAdded != nil && !strings.EqualFold(clean, "OFD.xml") && validPackagePath(clean) && !r.hasPackageFile(clean) {
 						optAdded[clean] = true
 					}
 					overlay[clean] = data
 					deleteSignatureDigestCachePath(digestCache, clean)
 				}
 				for name := range optRemoved {
-					clean := cleanPackagePath(name)
+					clean := r.resolvePackagePath(name)
 					if optRemovedFiles != nil && validPackagePath(clean) {
 						optRemovedFiles[clean] = true
 						delete(optAdded, clean)
@@ -489,7 +489,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	bodySignatures := r.ofd.DocBody[index].Signatures
 	bodySigPath := ""
 	if bodySignatures != "" {
-		bodySigPath = cleanPackagePath(resolveResourcePath("OFD.xml", "", bodySignatures))
+		bodySigPath = r.resolvePackagePath(resolveResourcePath("OFD.xml", "", bodySignatures))
 		if !validPackagePath(bodySigPath) {
 			return fmt.Errorf("invalid signature list path: %s", bodySignatures)
 		}
@@ -497,7 +497,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	var list Signatures
 	listPath := ""
 	if doc.Signatures != "" {
-		listPath = cleanPackagePath(r.ResPath(doc.Signatures))
+		listPath = r.resolvePackagePath(r.ResPath(doc.Signatures))
 	} else if bodySigPath != "" {
 		listPath = bodySigPath
 	}
@@ -582,12 +582,17 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			ids[report.ID] = true
 			for _, ref := range report.References {
 				cleanRef := cleanPackagePath(ref.Path)
+				actualRef := r.resolvePackagePath(cleanRef)
 				currentProtected[cleanRef] = true
-				if cleanRef == listPath {
+				currentProtected[actualRef] = true
+				if strings.EqualFold(cleanRef, "OFD.xml") {
+					currentProtected["OFD.xml"] = true
+				}
+				if actualRef == listPath {
 					return fmt.Errorf("signature %s protects the signature list", report.ID)
 				}
 				if r.versionInfo != nil {
-					isList, listErr := r.isSignatureListFile(ctx, cleanRef)
+					isList, listErr := r.isSignatureListFile(ctx, actualRef)
 					if listErr != nil {
 						return listErr
 					}
@@ -598,26 +603,29 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			}
 		}
 	}
+	ofdPath := r.resolvePackagePath("OFD.xml")
+	ofdProtected := protected["OFD.xml"] || protected[ofdPath]
+	currentOFDProtected := currentProtected["OFD.xml"] || currentProtected[ofdPath]
 	verLoc := ""
 	verProtected := false
 	sharesMainRoot := false
 	var verFileSet map[string]bool
 	if r.versionInfo != nil {
-		verLoc = cleanPackagePath(r.versionInfo.Location)
+		verLoc = r.resolvePackagePath(r.versionInfo.Location)
 		verProtected = validPackagePath(verLoc) && (protected[verLoc] || currentProtected[verLoc])
 		if bodyDocRoot := strings.TrimSpace(r.ofd.DocBody[index].DocRoot); bodyDocRoot != "" {
-			sharesMainRoot = cleanPackagePath(resolveResourcePath("OFD.xml", "", bodyDocRoot)) == cleanPackagePath(r.versionInfo.DocRoot)
+			sharesMainRoot = r.resolvePackagePath(resolveResourcePath("OFD.xml", "", bodyDocRoot)) == r.resolvePackagePath(r.versionInfo.DocRoot)
 		}
 		if verProtected {
 			verFileSet = make(map[string]bool, len(r.versionInfo.Files))
 			for _, vf := range r.versionInfo.Files {
-				if clean := cleanPackagePath(vf.Location); validPackagePath(clean) {
+				if clean := r.resolvePackagePath(vf.Location); validPackagePath(clean) {
 					verFileSet[clean] = true
 				}
 			}
 		}
 	}
-	originalOFDData, err := r.readFileViewContext(ctx, "OFD.xml")
+	originalOFDData, err := r.readFileViewContext(ctx, ofdPath)
 	if err != nil {
 		return err
 	}
@@ -632,15 +640,15 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			candidate = path.Join("Doc_"+strconv.Itoa(index), "Signs", "Signatures.xml")
 		}
 		listPath = signatureWriteAvailableInView(r, overlay, candidate)
-		if options.PrepareAllDocuments && len(r.ofd.DocBody) > 1 && !protected["OFD.xml"] {
+		if options.PrepareAllDocuments && len(r.ofd.DocBody) > 1 && !ofdProtected {
 			updatedOFD, err := prepareDocumentSignatureEntries(ctx, r, originalOFDData, overlay, map[int]string{index: listPath})
 			if err != nil {
 				return err
 			}
 			if updatedOFD != nil {
-				modifiedNames["OFD.xml"] = originalOFDData
-				overlay["OFD.xml"] = updatedOFD
-				deleteSignatureDigestCachePath(digestCache, "OFD.xml")
+				modifiedNames[ofdPath] = originalOFDData
+				overlay[ofdPath] = updatedOFD
+				deleteSignatureDigestCachePath(digestCache, ofdPath)
 			}
 		} else {
 			root, err := parseEditorXML(originalOFDData)
@@ -655,9 +663,9 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			if err != nil {
 				return err
 			}
-			modifiedNames["OFD.xml"] = originalOFDData
-			overlay["OFD.xml"] = updatedOFD
-			deleteSignatureDigestCachePath(digestCache, "OFD.xml")
+			modifiedNames[ofdPath] = originalOFDData
+			overlay[ofdPath] = updatedOFD
+			deleteSignatureDigestCachePath(digestCache, ofdPath)
 		}
 	} else {
 		if listShared || protected[listPath] {
@@ -668,7 +676,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			if !needUpdateOFD && verProtected {
 				needUpdateOFD = true
 			}
-			if needUpdateOFD && (protected["OFD.xml"] || currentProtected["OFD.xml"]) {
+			if needUpdateOFD && (ofdProtected || currentOFDProtected) {
 				return fmt.Errorf("%w: cannot isolate shared signature list while OFD.xml is protected", ErrOFDEntryProtected)
 			}
 			replacedListFrom = listPath
@@ -686,14 +694,14 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 				if err != nil {
 					return err
 				}
-				modifiedNames["OFD.xml"] = originalOFDData
-				overlay["OFD.xml"] = updatedOFD
-				deleteSignatureDigestCachePath(digestCache, "OFD.xml")
+				modifiedNames[ofdPath] = originalOFDData
+				overlay[ofdPath] = updatedOFD
+				deleteSignatureDigestCachePath(digestCache, ofdPath)
 			}
 		}
-		if options.PrepareAllDocuments && len(r.ofd.DocBody) > 1 && !protected["OFD.xml"] && !currentProtected["OFD.xml"] {
+		if options.PrepareAllDocuments && len(r.ofd.DocBody) > 1 && !ofdProtected && !currentOFDProtected {
 			ofdSource := originalOFDData
-			if updated, ok := overlay["OFD.xml"]; ok {
+			if updated, ok := overlay[ofdPath]; ok {
 				ofdSource = updated
 			}
 			updatedOFD, err := prepareDocumentSignatureEntries(ctx, r, ofdSource, overlay, nil)
@@ -701,9 +709,9 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 				return err
 			}
 			if updatedOFD != nil {
-				modifiedNames["OFD.xml"] = originalOFDData
-				overlay["OFD.xml"] = updatedOFD
-				deleteSignatureDigestCachePath(digestCache, "OFD.xml")
+				modifiedNames[ofdPath] = originalOFDData
+				overlay[ofdPath] = updatedOFD
+				deleteSignatureDigestCachePath(digestCache, ofdPath)
 			}
 		}
 	}
@@ -864,18 +872,20 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		return err
 	}
 	directory := ""
+	ignoreCase := r.compatibility.IgnorePathCase
 	for n := 1; ; n++ {
 		directory = cleanPackagePath(path.Join(path.Dir(listPath), "Sign_"+strconv.Itoa(n)))
+		prefix := directory + "/"
 		occupied := false
 		for name := range r.fileNames {
-			if name == directory || strings.HasPrefix(name, directory+"/") {
+			if name == directory || strings.HasPrefix(name, prefix) || ignoreCase && (strings.EqualFold(name, directory) || len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)) {
 				occupied = true
 				break
 			}
 		}
 		if !occupied {
 			for name := range overlay {
-				if name == directory || strings.HasPrefix(name, directory+"/") {
+				if name == directory || strings.HasPrefix(name, prefix) || ignoreCase && (strings.EqualFold(name, directory) || len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)) {
 					occupied = true
 					break
 				}
@@ -909,7 +919,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	overlay[listPath] = updatedList
 	deleteSignatureDigestCachePath(digestCache, listPath)
 	if r.versionInfo != nil {
-		verLoc := cleanPackagePath(r.versionInfo.Location)
+		verLoc := r.resolvePackagePath(r.versionInfo.Location)
 		if !protected[verLoc] && !currentProtected[verLoc] {
 			addFiles := []string{listPath, sigPath, valuePath}
 			if kind == SignTypeSeal {
@@ -1368,7 +1378,7 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 	if err != nil {
 		return nil, err
 	}
-	docRoot = cleanPackagePath(docRoot)
+	docRoot = scoped.resolvePackagePath(docRoot)
 	if len(scoped.ofd.DocBody) == 1 && scoped.versionInfo == nil {
 		names := make([]string, 0, len(scoped.fileNames))
 		for name := range scoped.fileNames {
@@ -1380,9 +1390,9 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		slices.Sort(names)
 		return names, nil
 	}
-	allowed := map[string]bool{"OFD.xml": true}
+	allowed := map[string]bool{scoped.resolvePackagePath("OFD.xml"): true}
 	if cover := strings.TrimSpace(scoped.ofd.DocBody[index].DocInfo.Cover); cover != "" {
-		if coverPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", cover)); validPackagePath(coverPath) {
+		if coverPath := scoped.resolvePackagePath(resolveResourcePath("OFD.xml", "", cover)); validPackagePath(coverPath) {
 			allowed[coverPath] = true
 		}
 	}
@@ -1390,12 +1400,12 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		return nil, err
 	}
 	if scoped.versionInfo != nil {
-		verLoc := cleanPackagePath(scoped.versionInfo.Location)
+		verLoc := scoped.resolvePackagePath(scoped.versionInfo.Location)
 		if validPackagePath(verLoc) {
 			allowed[verLoc] = true
 		}
 		for _, vf := range scoped.versionInfo.Files {
-			clean := cleanPackagePath(vf.Location)
+			clean := scoped.resolvePackagePath(vf.Location)
 			if validPackagePath(clean) {
 				allowed[clean] = true
 			}
@@ -1428,7 +1438,7 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		}
 	}
 	for _, entry := range previousEntries {
-		entryPath := cleanPackagePath(signatureRefPath(listPath, entry.BaseLoc))
+		entryPath := scoped.resolvePackagePath(signatureRefPath(listPath, entry.BaseLoc))
 		if !validPackagePath(entryPath) {
 			continue
 		}
@@ -1436,12 +1446,12 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		if entryData, readErr := scoped.readFileViewContext(ctx, entryPath); readErr == nil {
 			if entryFile, parseErr := parseSignatureFile(entryData); parseErr == nil {
 				if entryFile.SignedValue != "" {
-					if p := cleanPackagePath(signatureRefPath(entryPath, entryFile.SignedValue)); validPackagePath(p) {
+					if p := scoped.resolvePackagePath(signatureRefPath(entryPath, entryFile.SignedValue)); validPackagePath(p) {
 						allowed[p] = true
 					}
 				}
 				if entryFile.SignedInfo.Seal.BaseLoc != "" {
-					if p := cleanPackagePath(signatureRefPath(entryPath, entryFile.SignedInfo.Seal.BaseLoc)); validPackagePath(p) {
+					if p := scoped.resolvePackagePath(signatureRefPath(entryPath, entryFile.SignedInfo.Seal.BaseLoc)); validPackagePath(p) {
 						allowed[p] = true
 					}
 				}
@@ -1461,7 +1471,7 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		delete(allowed, listPath)
 	}
 	if scoped.versionInfo != nil {
-		verLoc := cleanPackagePath(scoped.versionInfo.Location)
+		verLoc := scoped.resolvePackagePath(scoped.versionInfo.Location)
 		if validPackagePath(verLoc) {
 			allowed[verLoc] = true
 		}
@@ -1631,13 +1641,18 @@ func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.R
 	protected := make(map[string]bool)
 	retain := func(view *Reader, name string) error {
 		clean := cleanPackagePath(name)
-		if protected[clean] {
+		actual := view.resolvePackagePath(clean)
+		if protected[clean] && protected[actual] {
 			return nil
 		}
-		if !view.fileNames[clean] {
+		if !view.hasPackageFile(actual) {
 			return fmt.Errorf("signature file not found: %s", name)
 		}
 		protected[clean] = true
+		protected[actual] = true
+		if strings.EqualFold(clean, "OFD.xml") {
+			protected["OFD.xml"] = true
+		}
 		return nil
 	}
 	collectView := func(view *Reader, index int, protectList bool) error {
@@ -3009,10 +3024,23 @@ func signatureWriteXML(name string, value any) ([]byte, error) {
 // 返回: string 可用路径
 func signatureWriteAvailableInView(view *Reader, overlay map[string][]byte, name string) string {
 	original := name
+	ignoreCase := view != nil && view.compatibility.IgnorePathCase
 	for i := 1; ; i++ {
 		clean := cleanPackagePath(name)
 		_, inOverlay := overlay[clean]
-		if !inOverlay && !view.fileNames[clean] {
+		if !inOverlay && ignoreCase {
+			for existing := range overlay {
+				if strings.EqualFold(cleanPackagePath(existing), clean) {
+					inOverlay = true
+					break
+				}
+			}
+		}
+		occupied := inOverlay
+		if !occupied && view != nil {
+			occupied = view.hasPackageFile(clean)
+		}
+		if !occupied {
 			return clean
 		}
 		name = path.Join(path.Dir(original), strconv.Itoa(i)+"_"+path.Base(original))
@@ -3183,10 +3211,11 @@ func (e *Editor) PrepareDocumentSignaturesContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if protected["OFD.xml"] {
+	ofdPath := reader.resolvePackagePath("OFD.xml")
+	if protected["OFD.xml"] || protected[ofdPath] {
 		return fmt.Errorf("%w: protected file OFD.xml", ErrOFDEntryProtected)
 	}
-	ofdData, err := reader.readFileViewContext(ctx, "OFD.xml")
+	ofdData, err := reader.readFileViewContext(ctx, ofdPath)
 	if err != nil {
 		return err
 	}
@@ -3198,7 +3227,7 @@ func (e *Editor) PrepareDocumentSignaturesContext(ctx context.Context) error {
 	if updatedOFD == nil {
 		return nil
 	}
-	parts["OFD.xml"] = updatedOFD
+	parts[ofdPath] = updatedOFD
 	for file, data := range reader.files {
 		if _, changed := parts[file]; !changed {
 			parts[file] = data
@@ -3376,7 +3405,7 @@ func (e *Editor) SignToContext(ctx context.Context, writer io.Writer, options Si
 	if _, err := snapshot.writePlaintext(&plain); err != nil {
 		return 0, err
 	}
-	r, err := NewReaderContext(ctx, &Input{reader: &plain, size: plain.size}, WithResources(e.runtimeResources))
+	r, err := NewReaderContext(ctx, &Input{reader: &plain, size: plain.size}, WithResources(e.runtimeResources), WithCompatibility(e.compatibility))
 	if err != nil {
 		return 0, err
 	}
@@ -3449,7 +3478,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 		}
 		return nil
 	}
-	name := reader.ResPath(doc.Signatures)
+	name := reader.resolvePackagePath(reader.ResPath(doc.Signatures))
 	data, err := reader.readFileViewContext(ctx, name)
 	if err != nil {
 		return err
@@ -3480,7 +3509,8 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 	var patches []editorXMLPatch
 	remainingCurrent := 0
 	remainingOtherVersion := 0
-	cleanName := cleanPackagePath(name)
+	cleanName := name
+	ofdPath := reader.resolvePackagePath("OFD.xml")
 	for _, node := range root.children {
 		if !node.matchesOFD("Signature") {
 			continue
@@ -3556,7 +3586,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 			}
 		}
 		removeListFromManifest := false
-		bodySigPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", reader.ofd.DocBody[reader.documentIndex].Signatures))
+		bodySigPath := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", reader.ofd.DocBody[reader.documentIndex].Signatures))
 		isActiveList := cleanName == bodySigPath
 		if remainingCurrent != 0 {
 			parts[name] = editorPatchXML(data, patches)
@@ -3568,7 +3598,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 			if err != nil {
 				return err
 			}
-			entry, err := reader.readFileViewContext(ctx, "OFD.xml")
+			entry, err := reader.readFileViewContext(ctx, ofdPath)
 			if err != nil {
 				return err
 			}
@@ -3585,21 +3615,21 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 				return fmt.Errorf("missing document signatures entry")
 			}
 			if fallbackList != "" {
-				parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
 			} else {
-				parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
 			}
 			candidates[name] = true
 		} else {
 			fallbackList := ""
-			if !protected["OFD.xml"] {
+			if !protected["OFD.xml"] && !protected[ofdPath] {
 				fallbackList, err = reader.findRetainedVersionSignatureList(ctx, name, retainedOther)
 				if err != nil {
 					return err
 				}
 			}
 			if fallbackList != "" {
-				entry, err := reader.readFileViewContext(ctx, "OFD.xml")
+				entry, err := reader.readFileViewContext(ctx, ofdPath)
 				if err != nil {
 					return err
 				}
@@ -3615,7 +3645,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 				if node == nil {
 					return fmt.Errorf("missing document signatures entry")
 				}
-				parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
 				candidates[name] = true
 			} else {
 				parts[name] = editorPatchXML(data, patches)
@@ -3637,7 +3667,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		verLoc := cleanPackagePath(reader.versionInfo.Location)
+		verLoc := reader.resolvePackagePath(reader.versionInfo.Location)
 		if shared[verLoc] && !protected[verLoc] {
 			otherRef := false
 			for docIdx := range reader.DocumentCount() {
@@ -3696,7 +3726,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 		if shareErr != nil {
 			return shareErr
 		}
-		entry, err := reader.readFileViewContext(ctx, "OFD.xml")
+		entry, err := reader.readFileViewContext(ctx, ofdPath)
 		if err != nil {
 			return err
 		}
@@ -3724,9 +3754,9 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 				}
 			}
 			if fallbackList != "" {
-				parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
 			} else {
-				parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
 			}
 			if !sharedWithOtherDoc {
 				candidates[name] = true
@@ -3748,7 +3778,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 					return filterErr
 				}
 				target := packageAvailableName(reader, parts, cleanName)
-				parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+target))})
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+target))})
 				parts[target] = filtered
 				if !dependencies[cleanName] {
 					prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanName, data, reader.documentIndex, nil)
@@ -3781,7 +3811,7 @@ func (e *Editor) removeSignatures(ctx context.Context, id string) error {
 			return err
 		}
 		if !same {
-			if file == "OFD.xml" {
+			if strings.EqualFold(file, "OFD.xml") {
 				return fmt.Errorf("%w: protected file %s", ErrOFDEntryProtected, file)
 			}
 			return fmt.Errorf("%w: protected file %s", ErrSignatureDependency, file)
@@ -3814,10 +3844,10 @@ func (r *Reader) signatureRemovalFiles(ctx context.Context, name string) (map[st
 	if err := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx}).Decode(&signature); err != nil {
 		return nil, nil, err
 	}
-	owned := map[string]bool{name: true}
+	owned := map[string]bool{r.resolvePackagePath(name): true}
 	for _, location := range []string{signature.SignedValue, signature.SignedInfo.Seal.BaseLoc} {
 		if location != "" {
-			if target := cleanPackagePath(signatureRefPath(name, location)); validPackagePath(target) {
+			if target := r.resolvePackagePath(signatureRefPath(name, location)); validPackagePath(target) {
 				owned[target] = true
 			}
 		}
@@ -3826,6 +3856,12 @@ func (r *Reader) signatureRemovalFiles(ctx context.Context, name string) (map[st
 	for _, reference := range signature.SignedInfo.References.Reference {
 		if target := cleanPackagePath(signatureRefPath(name, reference.FileRef)); validPackagePath(target) {
 			protected[target] = true
+			if actual := r.resolvePackagePath(target); validPackagePath(actual) {
+				protected[actual] = true
+			}
+			if strings.EqualFold(target, "OFD.xml") {
+				protected["OFD.xml"] = true
+			}
 		}
 	}
 	return owned, protected, ctx.Err()
@@ -4201,7 +4237,7 @@ func (r *Reader) matchSameDocOtherViewSignatures(ctx context.Context, listPath s
 	mainDocRoot := ""
 	var primaryKeys map[[2]string]bool
 	if hasMain {
-		mainDocRoot = cleanPackagePath(resolveResourcePath("OFD.xml", "", body.DocRoot))
+		mainDocRoot = r.resolvePackagePath(resolveResourcePath("OFD.xml", "", body.DocRoot))
 		if validPackagePath(mainDocRoot) {
 			primaryKeys, err = r.primaryActiveListSignatureKeys(ctx, cleanList, list)
 			if err != nil {
@@ -4209,8 +4245,8 @@ func (r *Reader) matchSameDocOtherViewSignatures(ctx context.Context, listPath s
 			}
 		}
 	}
-	currentVerLoc := cleanPackagePath(r.versionInfo.Location)
-	currentDocRoot := cleanPackagePath(r.versionInfo.DocRoot)
+	currentVerLoc := r.resolvePackagePath(r.versionInfo.Location)
+	currentDocRoot := r.resolvePackagePath(r.versionInfo.DocRoot)
 	var matched []Signature
 	var unmatched []Signature
 	for _, entry := range candidates {
@@ -4370,9 +4406,9 @@ func (r *Reader) signatureRemovalProtected(ctx context.Context, selected string,
 		path  string
 	}
 	seenLists := make(map[seenListKey]uint8)
-	cleanSelected := cleanPackagePath(selected)
+	cleanSelected := r.resolvePackagePath(selected)
 	collectList := func(ownerView *Reader, ownerIndex int, verInfo *DocumentVersionInfo, name string, current, strict bool) error {
-		clean := cleanPackagePath(name)
+		clean := r.resolvePackagePath(name)
 		verKey := ""
 		if ownerIndex == r.documentIndex && verInfo != nil {
 			verKey = verInfo.ID
@@ -4473,7 +4509,7 @@ func (r *Reader) signatureRemovalProtected(ctx context.Context, selected string,
 		if body.Signatures != "" {
 			name := signatureRefPath("OFD.xml", body.Signatures)
 			if validPackagePath(name) {
-				current := index == r.documentIndex && (r.versionInfo == nil || allowCurrentVersion && cleanPackagePath(name) == cleanSelected)
+				current := index == r.documentIndex && (r.versionInfo == nil || allowCurrentVersion && r.resolvePackagePath(name) == cleanSelected)
 				if err := collectList(ownerView, index, nil, name, current, true); err != nil {
 					return nil, nil, err
 				}
@@ -4497,8 +4533,8 @@ func (r *Reader) signatureRemovalProtected(ctx context.Context, selected string,
 					if err := ctx.Err(); err != nil {
 						return nil, nil, err
 					}
-					loc := cleanPackagePath(file.Location)
-					if validPackagePath(loc) && loc != "OFD.xml" && strings.EqualFold(path.Ext(loc), ".xml") {
+					loc := r.resolvePackagePath(file.Location)
+					if validPackagePath(loc) && !strings.EqualFold(loc, "OFD.xml") && strings.EqualFold(path.Ext(loc), ".xml") {
 						if err := collectList(ownerView, index, &ver, loc, listCurrent, false); err != nil {
 							return nil, nil, err
 						}

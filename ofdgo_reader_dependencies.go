@@ -198,7 +198,7 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 				target := resolveResourcePath("OFD.xml", "", value)
 				add(target, kind)
 				if filterSharedSignatures && parent == "DocBody" && node.name.Local == "Signatures" {
-					if cleanTarget := cleanPackagePath(target); validPackagePath(cleanTarget) {
+					if cleanTarget := r.resolvePackagePath(target); validPackagePath(cleanTarget) {
 						sigListOwners[cleanTarget] = append(sigListOwners[cleanTarget], docIdx)
 					}
 				}
