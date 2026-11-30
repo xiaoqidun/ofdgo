@@ -71,15 +71,33 @@ func (r *Reader) Compatibility() CompatibilityOptions {
 	return r.compatibility
 }
 
-// SetCompatibility 同步更新阅读器的非标准兼容选项并在启用路径兼容时按需建立小写索引
+// SetCompatibility 同步更新阅读器的非标准兼容选项并在路径规则变更时清理受影响的只读缓存
 // 入参: options 非标准兼容选项
 func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 	if r == nil {
 		return
 	}
+	prev := r.compatibility
 	r.compatibility = options
 	if options.IgnorePathCase {
 		r.ensureArchiveLower()
+	}
+	if prev.IgnorePathCase != options.IgnorePathCase && r.memPages == nil {
+		r.pageContents.clear()
+		clear(r.pageHeaderCache)
+		if r.pageHeaders != nil {
+			r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
+		}
+		if r.stampSealCache != nil {
+			r.stampSealCache = newStampSealCache(r.resources)
+		}
+		r.imageCatalog = nil
+		r.resourceInfoCache = nil
+		if options.IgnorePathCase && r.doc != nil && r.sigIndexLoaded && len(r.stamps) == 0 && len(r.pendingStamps) == 0 {
+			r.sigIndexLoaded = false
+			r.pageStampsLoaded = nil
+			r.relatedPending = true
+		}
 	}
 }
 
@@ -99,28 +117,37 @@ func (r *Renderer) Compatibility() CompatibilityOptions {
 	return r.compatibility
 }
 
-// SetCompatibility 更新渲染器当前的非标准兼容选项并重置受影响的印章会话缓存
+// SetCompatibility 更新渲染器当前的非标准兼容选项并重置受影响的缓存
 // 入参: options 非标准兼容选项
 func (r *Renderer) SetCompatibility(options CompatibilityOptions) {
 	if r == nil {
 		return
 	}
-	prev := r.compatibility.normalized()
+	prev := r.compatibility
 	r.compatibility = options
-	if prev != options.normalized() {
-		r.resetCompatibilityCaches()
+	if prev.normalized() != options.normalized() {
+		r.resetCompatibilityCaches(prev.IgnorePathCase != options.IgnorePathCase)
 	}
 }
 
-// resetCompatibilityCaches 清理渲染器中依赖非标准兼容选项的局部印章与后端状态缓存
-func (r *Renderer) resetCompatibilityCaches() {
-	if r.backendStates == nil {
-		return
+// resetCompatibilityCaches 清理渲染器中依赖非标准兼容选项的局部状态与路径缓存
+// 入参: pathCaseChanged 是否变更包路径大小写兼容模式
+func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
+	if r.backendStates != nil {
+		if state, ok := r.backendStates[DefaultBackend{}].(*canvasBackendState); ok && state != nil {
+			clear(state.stampSessions)
+		}
+		delete(r.backendStates, stampContentStateKey{})
 	}
-	if state, ok := r.backendStates[DefaultBackend{}].(*canvasBackendState); ok && state != nil {
-		clear(state.stampSessions)
+	if pathCaseChanged {
+		r.imageCache.clear()
+		r.templatePages.clear()
+		clear(r.templatePageCache)
+		if r.sharedBackendStates != nil {
+			delete(r.sharedBackendStates, svgTemplateCacheKey{})
+			delete(r.sharedBackendStates, canvasTemplateCommandsKey{})
+		}
 	}
-	delete(r.backendStates, stampContentStateKey{})
 }
 
 // Compatibility 返回编辑器当前的非标准兼容选项

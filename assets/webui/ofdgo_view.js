@@ -416,6 +416,7 @@ export function createPageView(context) {
 			}
 			if (context.state.pageObserver) {
 				context.state.pageObserver.disconnect();
+				context.state.pageObserver = null;
 			}
 			context.el.emptyState.hidden = true;
 			context.el.pageFrame.hidden = false;
@@ -1751,6 +1752,7 @@ export function createPageView(context) {
 			}
 			if (context.state.thumbnailObserver) {
 				context.state.thumbnailObserver.disconnect();
+				context.state.thumbnailObserver = null;
 			}
 			if (context.state.pageSelection.size) {
 				if (!context.state.editing) context.state.pageSelection.clear();
@@ -2030,6 +2032,7 @@ export function createPageView(context) {
 			delete container.dataset.renderKey;
 			container.replaceChildren();
 			if (!svgText) {
+				container.classList.remove("error");
 				container.classList.add("pending");
 				container.textContent = String(index + 1);
 				return;

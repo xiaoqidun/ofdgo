@@ -6962,7 +6962,8 @@ function applyCompatibilitySettings(raw, persist = true) {
 			fitMode: tabState.fitMode,
 			scale: tabState.scale,
 			skipAutoFonts: true,
-			keepPreview: true,
+			keepPreview: Boolean(tabState.editorInfo),
+			previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
 			keepSearch: true,
 			restoreTab: true,
 		});
@@ -8556,6 +8557,7 @@ async function openDocument(options = {}) {
 		tab.worker.configurePages?.(needsPageSource ? {
 			file: state.ofdBytes, fonts: pageFonts, pdf: state.sourcePDF, fontNames: state.sourcePDF ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: doc.documentIndex, version: doc.documentVersion, compatibility: compatibilityPayload()
 		} : null);
+		let previewErrors = null;
 		if (options.keepPreview) {
 			pageView.resetPageLoading();
 			state.pageCache.clear();
@@ -8576,7 +8578,16 @@ async function openDocument(options = {}) {
 			pageView.releasePageResources(state);
 			const indices = new Set([pageIndex, ...previewIDs.map(id => pageIndexByID(doc.pages, id)).filter(index => index >= 0)]);
 			for (const index of indices) {
-				await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+				if (options.throwError) {
+					await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+				} else {
+					try {
+						await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+					} catch (err) {
+						previewErrors ??= new Map();
+						previewErrors.set(index, err);
+					}
+				}
 				if (openSeq !== state.openSeq) {
 					return;
 				}
@@ -8607,6 +8618,10 @@ async function openDocument(options = {}) {
 			for (const [index, page] of state.pageCache) {
 				if (!page.previewOnly) pageView.mountPageSVG(index, page, openSeq);
 			}
+			if (previewErrors?.size) {
+				for (const [index, err] of previewErrors) pageView.markFlowPageError(index, err);
+				showError(previewErrors.values().next().value, false);
+			}
 			pageView.releasePageResources();
 		}
 		pageView.applyFit(false);
@@ -8626,7 +8641,7 @@ async function openDocument(options = {}) {
 		} else {
 			pageView.scrollToPage(pageIndex);
 		}
-		if (options.keepPreview) {
+		if (options.keepPreview && !previewErrors?.size) {
 			setStatus(pageStatus(pageIndex, pageCount));
 		}
 		if (openSeq !== state.openSeq) {
