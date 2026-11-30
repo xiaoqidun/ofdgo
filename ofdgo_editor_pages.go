@@ -115,14 +115,12 @@ func editorPageResourceLocation(reader *Reader, parts map[string][]byte, name, b
 	if _, ok := parts[candidate]; ok {
 		return candidate, nil
 	}
-	if _, ok := reader.files[candidate]; ok {
-		return candidate, nil
+	actual := reader.resolvePackagePath(candidate)
+	if _, ok := parts[actual]; ok {
+		return actual, nil
 	}
-	if file, ok := reader.packageFile(candidate); ok {
-		return cleanPackagePath(file.Name), nil
-	}
-	if reader.encryptedSource().has(candidate) {
-		return candidate, nil
+	if reader.hasPackageFile(actual) {
+		return actual, nil
 	}
 	return "", fmt.Errorf("page reference %q in %s not found", value, name)
 }
@@ -494,10 +492,7 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 		remaps[listPath] = newListPath
 		return remaps, nil
 	}
-	ofdName := "OFD.xml"
-	if file, ok := reader.packageFile(ofdName); ok {
-		ofdName = cleanPackagePath(file.Name)
-	}
+	ofdName := reader.resolvePackagePath("OFD.xml")
 	_, protectedFiles, protected, err := e.outputProtection(ctx, reader)
 	if err != nil {
 		return nil, err

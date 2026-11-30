@@ -152,12 +152,25 @@ func (r *Reader) versionFileDependencies(ctx context.Context, entry string, part
 // 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取、结构或取消错误
 func (r *Reader) versionDependencies(ctx context.Context, entry string, parts map[string][]byte, generated map[string]editorGeneratedReferences) (map[string]bool, map[string]bool, error) {
 	view := *r
+	var normParts map[string][]byte
 	if len(parts) != 0 {
 		view.files = maps.Clone(r.files)
 		if view.files == nil {
 			view.files = make(map[string][]byte, len(parts))
 		}
-		maps.Copy(view.files, parts)
+		normParts = make(map[string][]byte, len(parts))
+		for name, data := range parts {
+			actual := r.resolvePackagePath(name)
+			view.files[actual] = data
+			normParts[actual] = data
+		}
+	}
+	normGen := generated
+	if len(generated) != 0 {
+		normGen = make(map[string]editorGeneratedReferences, len(generated))
+		for name, known := range generated {
+			normGen[r.resolvePackagePath(name)] = known
+		}
 	}
 	entry = view.resolvePackagePath(entry)
 	used := map[string]bool{entry: true}
@@ -177,7 +190,7 @@ func (r *Reader) versionDependencies(ctx context.Context, entry string, parts ma
 		}
 		name := queue[0]
 		queue = queue[1:]
-		if data, ok := parts[name]; ok && generated[name].stagedLeaf(data) {
+		if data, ok := normParts[name]; ok && normGen[name].stagedLeaf(data) {
 			continue
 		}
 		if err := view.documentFileReferences(ctx, name, false, add); err != nil {
@@ -192,12 +205,25 @@ func (r *Reader) versionDependencies(ctx context.Context, entry string, parts ma
 // 返回: *versionEditGraph 依赖图, error 读取、结构或取消错误
 func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[string][]byte, generated map[string]editorGeneratedReferences) (*versionEditGraph, error) {
 	view := *r
+	var normParts map[string][]byte
 	if len(parts) != 0 {
 		view.files = maps.Clone(r.files)
 		if view.files == nil {
 			view.files = make(map[string][]byte, len(parts))
 		}
-		maps.Copy(view.files, parts)
+		normParts = make(map[string][]byte, len(parts))
+		for name, data := range parts {
+			actual := r.resolvePackagePath(name)
+			view.files[actual] = data
+			normParts[actual] = data
+		}
+	}
+	normGen := generated
+	if len(generated) != 0 {
+		normGen = make(map[string]editorGeneratedReferences, len(generated))
+		for name, known := range generated {
+			normGen[r.resolvePackagePath(name)] = known
+		}
 	}
 	entry = view.resolvePackagePath(entry)
 	graph := &versionEditGraph{files: make(map[string]*versionEditFile), used: make(map[string]bool)}
@@ -209,8 +235,8 @@ func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[s
 		}
 		name := queue[0]
 		queue = queue[1:]
-		data, ok := parts[name]
-		if ok && generated[name].stagedLeaf(data) {
+		data, ok := normParts[name]
+		if ok && normGen[name].stagedLeaf(data) {
 			graph.files[name], graph.used[name] = &versionEditFile{}, true
 			continue
 		}
@@ -560,13 +586,28 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	if r.DocumentCount() == 1 && !r.currentVersioned() || len(changes) == 0 && len(removed) == 0 && len(remaps) == 0 {
 		return changes, ctx.Err()
 	}
-	parts := maps.Clone(changes)
-	if parts == nil {
-		parts = make(map[string][]byte)
+	parts := make(map[string][]byte, len(changes))
+	var rawGenerated map[string]editorGeneratedReferences
+	for rawName, data := range changes {
+		actual := r.resolvePackagePath(rawName)
+		parts[actual] = data
+		if len(generated) != 0 {
+			if known, ok := generated[actual]; ok {
+				if rawGenerated == nil {
+					rawGenerated = make(map[string]editorGeneratedReferences, len(generated))
+				}
+				rawGenerated[actual] = known
+			} else if known, ok := generated[rawName]; ok {
+				if rawGenerated == nil {
+					rawGenerated = make(map[string]editorGeneratedReferences, len(generated))
+				}
+				rawGenerated[actual] = known
+			}
+		}
 	}
 	var buffer []byte
 	for name, data := range parts {
-		if generated[name].stagedLeaf(data) {
+		if rawGenerated[name].stagedLeaf(data) {
 			continue
 		}
 		same, err := r.versionFileUnchanged(ctx, name, data, &buffer)
@@ -611,12 +652,18 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 			return parts, ctx.Err()
 		}
 	}
-	graph, err := r.versionEditGraph(ctx, entry, parts, generated)
+	graph, err := r.versionEditGraph(ctx, entry, parts, rawGenerated)
 	if err != nil {
 		return nil, err
 	}
 	outputRemoved := removed
-	removed = maps.Clone(removed)
+	if len(removed) != 0 {
+		normRemoved := make(map[string]bool, len(removed))
+		for rawName := range removed {
+			normRemoved[r.resolvePackagePath(rawName)] = true
+		}
+		removed = normRemoved
+	}
 	for name := range removed {
 		if graph.used[name] {
 			delete(removed, name)
@@ -628,6 +675,17 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	if r.versionInfo != nil {
 		for _, file := range r.versionInfo.Files {
 			owned[r.resolvePackagePath(file.Location)] = true
+		}
+	}
+	var normRemaps map[string]string
+	if len(remaps) != 0 {
+		normRemaps = make(map[string]string, len(remaps))
+		for source, target := range remaps {
+			cleanSource := r.resolvePackagePath(source)
+			cleanTarget := r.resolvePackagePath(target)
+			if validPackagePath(cleanSource) && validPackagePath(cleanTarget) {
+				normRemaps[cleanSource] = cleanTarget
+			}
 		}
 	}
 	paths := make(map[string]string)
@@ -642,7 +700,7 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !strings.EqualFold(name, "OFD.xml") && shared[name] && owned[name] && remaps[name] == "" {
+		if !strings.EqualFold(name, "OFD.xml") && shared[name] && owned[name] && normRemaps[name] == "" {
 			allocate(name)
 		}
 	}
@@ -688,16 +746,12 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	if r.versionInfo != nil {
 		manifestPaths := paths
 		manifestUsed := graph.used
-		if len(remaps) != 0 {
+		if len(normRemaps) != 0 {
 			manifestPaths = maps.Clone(paths)
 			manifestUsed = maps.Clone(graph.used)
-			for source, target := range remaps {
-				cleanSource := r.resolvePackagePath(source)
-				cleanTarget := r.resolvePackagePath(target)
-				if validPackagePath(cleanSource) && validPackagePath(cleanTarget) {
-					manifestPaths[cleanSource] = cleanTarget
-					manifestUsed[cleanTarget] = true
-				}
+			for cleanSource, cleanTarget := range normRemaps {
+				manifestPaths[cleanSource] = cleanTarget
+				manifestUsed[cleanTarget] = true
 			}
 		}
 		if err := r.versionManifest(ctx, parts, manifestPaths, manifestUsed, shared, removed); err != nil {
@@ -745,15 +799,24 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for name := range outputRemoved {
-		if _, ok := removed[name]; !ok {
-			delete(outputRemoved, name)
+	for rawName := range outputRemoved {
+		if !removed[r.resolvePackagePath(rawName)] {
+			delete(outputRemoved, rawName)
 		}
 	}
-	for source, target := range paths {
-		if known := generated[source]; known.stagedLeaf(parts[target]) {
-			generated[target] = known
-			delete(generated, source)
+	if len(generated) != 0 {
+		for rawName := range maps.Clone(generated) {
+			actual := r.resolvePackagePath(rawName)
+			if actual != rawName && validPackagePath(actual) {
+				generated[actual] = generated[rawName]
+				delete(generated, rawName)
+			}
+		}
+		for source, target := range paths {
+			if known := generated[source]; known.stagedLeaf(parts[target]) {
+				generated[target] = known
+				delete(generated, source)
+			}
 		}
 	}
 	return parts, nil

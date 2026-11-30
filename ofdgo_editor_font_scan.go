@@ -331,7 +331,9 @@ func (s *editorFontDocument) apply(ctx context.Context, changes map[string][]byt
 	if next.files == nil {
 		next.files = make(map[string][]byte)
 	}
-	maps.Copy(next.files, parts)
+	for name, data := range parts {
+		next.files[next.resolvePackagePath(name)] = data
+	}
 	if err := next.initRootContext(ctx); err != nil {
 		return err
 	}

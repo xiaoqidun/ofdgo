@@ -1039,12 +1039,9 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 		if len(retired) != 0 {
 			if e.source.reader != nil {
 				for name := range maps.Clone(retired) {
-					if file, ok := e.source.reader.packageFile(name); ok {
-						actual := cleanPackagePath(file.Name)
-						if actual != name {
-							delete(retired, name)
-							retired[actual] = true
-						}
+					if actual := e.source.reader.resolvePackagePath(name); actual != name && validPackagePath(actual) {
+						delete(retired, name)
+						retired[actual] = true
 					}
 				}
 			}

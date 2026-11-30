@@ -54,12 +54,10 @@ func canCommitIncrementalParts(base *editorSource, parts map[string][]byte) bool
 		return false
 	}
 	reader := base.reader
+	ofdPath := reader.resolvePackagePath("OFD.xml")
 	for name := range parts {
-		clean := cleanPackagePath(name)
-		if file, ok := reader.packageFile(name); ok {
-			clean = cleanPackagePath(file.Name)
-		}
-		if clean == "OFD.xml" || !validPackagePath(clean) {
+		clean := reader.resolvePackagePath(name)
+		if clean == ofdPath || strings.EqualFold(clean, "OFD.xml") || !validPackagePath(clean) {
 			return false
 		}
 	}
@@ -401,9 +399,7 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 		name = e.packageName("Annotations.xml")
 		data, err = editorXMLContainer("Annotations", nil, nil)
 	} else {
-		if file, ok := reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
-		}
+		name = reader.resolvePackagePath(name)
 		data, err = reader.readFileViewContext(ctx, name)
 	}
 	if err != nil {
@@ -1112,8 +1108,9 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if file, ok := base.reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
+		name = base.reader.resolvePackagePath(name)
+		if !validPackagePath(name) {
+			return fmt.Errorf("invalid package path: %q", name)
 		}
 		files[name] = data
 	}

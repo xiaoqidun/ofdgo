@@ -884,9 +884,7 @@ func protectedOutputPath(reader *Reader, name string, protectedFiles map[string]
 		return true
 	}
 	if reader != nil {
-		if file, ok := reader.packageFile(clean); ok {
-			return protectedFiles[cleanPackagePath(file.Name)]
-		}
+		return protectedFiles[reader.resolvePackagePath(clean)]
 	}
 	return false
 }

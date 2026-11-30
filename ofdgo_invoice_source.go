@@ -466,7 +466,7 @@ func (e *Editor) changeInvoiceSource(ctx context.Context, source InvoiceSource, 
 		files[key] = value
 	}
 	for key, value := range isolated {
-		files[key] = value
+		files[base.reader.resolvePackagePath(key)] = value
 	}
 	view := base.reader.deriveView(files, base.reader.documentIndex, base.reader.selectedVersion)
 	if err := view.initRootContext(ctx); err != nil {
@@ -534,6 +534,7 @@ func (r *Reader) invoiceSourceNode(ctx context.Context, source InvoiceSource) (s
 	if strings.TrimSpace(location) != "" {
 		name = r.ResPath(location)
 	}
+	name = r.resolvePackagePath(name)
 	data, err := r.invoiceData(ctx, name)
 	if err != nil {
 		return "", nil, nil, nil, err

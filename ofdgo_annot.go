@@ -711,10 +711,7 @@ func (r *Reader) annotationIndexContext(ctx context.Context, doc *Document) (Ann
 		if id := pageIDs[editorResourceID(page.PageID)]; id != "" {
 			page.PageID = id
 		}
-		annotPath := resolveResourcePath(annPath, "", page.FileLoc)
-		if file, ok := r.packageFile(annotPath); ok {
-			annotPath = cleanPackagePath(file.Name)
-		}
+		annotPath := r.resolvePackagePath(resolveResourcePath(annPath, "", page.FileLoc))
 		files[annotPath] = append(files[annotPath], page.PageID)
 		byPage[page.PageID] = append(byPage[page.PageID], annotPath)
 	}

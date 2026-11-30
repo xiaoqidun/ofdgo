@@ -571,10 +571,15 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 	if e.canCommitLayerPartsIncremental(reader, parts) {
 		return e.commitLayerPartsIncremental(ctx, reader, parts, appendOnly)
 	}
-	data := parts[reader.documentRoot]
+	docRoot := reader.resolvePackagePath(reader.documentRoot)
+	data := parts[docRoot]
+	if data == nil && docRoot != reader.documentRoot {
+		data = parts[reader.documentRoot]
+		delete(parts, reader.documentRoot)
+	}
 	var err error
 	if data == nil {
-		data, err = reader.readFile(reader.documentRoot)
+		data, err = reader.readFile(docRoot)
 		if err != nil {
 			return err
 		}
@@ -650,7 +655,7 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 		}
 		patches = append(patches, editorXMLPatch{at, at, definitions})
 	}
-	parts[reader.documentRoot] = editorPatchXML(data, patches)
+	parts[docRoot] = editorPatchXML(data, patches)
 	if e.source != nil && reader == e.source.reader {
 		copied := *reader
 		reader = &copied
@@ -712,11 +717,7 @@ func (e *Editor) canCommitLayerPartsIncremental(reader *Reader, parts map[string
 	}
 	partPaths := make(map[string]bool, len(parts))
 	for name := range parts {
-		clean := cleanPackagePath(name)
-		if file, ok := reader.packageFile(name); ok {
-			clean = cleanPackagePath(file.Name)
-		}
-		partPaths[clean] = true
+		partPaths[reader.resolvePackagePath(name)] = true
 	}
 	rootDir := strings.TrimPrefix(strings.ReplaceAll(reader.rootDir, "\\", "/"), "/")
 	for i, page := range e.pages {
@@ -727,10 +728,7 @@ func (e *Editor) canCommitLayerPartsIncremental(reader *Reader, parts map[string
 			if srcPage.repaired {
 				return false
 			}
-			pagePath := cleanPackagePath(resPathFast(reader, rootDir, srcPage.ref.BaseLoc))
-			if file, ok := reader.packageFile(pagePath); ok {
-				pagePath = cleanPackagePath(file.Name)
-			}
+			pagePath := reader.resolvePackagePath(resPathFast(reader, rootDir, srcPage.ref.BaseLoc))
 			if !partPaths[pagePath] && !sourcePageUntouched(e.pages[i], srcPage) {
 				return false
 			}
@@ -745,10 +743,10 @@ func (e *Editor) canCommitLayerPartsIncremental(reader *Reader, parts map[string
 func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader, parts map[string][]byte, appendOnly bool) error {
 	base := e.source
 	baseReader := base.reader
-	docRoot := cleanPackagePath(baseReader.documentRoot)
-	nextParts := maps.Clone(parts)
-	if nextParts == nil {
-		nextParts = make(map[string][]byte)
+	docRoot := baseReader.resolvePackagePath(baseReader.documentRoot)
+	nextParts := make(map[string][]byte, len(parts))
+	for name, data := range parts {
+		nextParts[baseReader.resolvePackagePath(name)] = data
 	}
 	docData := nextParts[docRoot]
 	needMaxID := e.maxID > base.document.CommonData.MaxUnitID
@@ -790,10 +788,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 	oldDoc := base.document
 	dirtyPaths := make(map[string]bool, len(nextParts))
 	for name := range nextParts {
-		clean := cleanPackagePath(name)
-		if file, ok := baseReader.packageFile(name); ok {
-			clean = cleanPackagePath(file.Name)
-		}
+		clean := baseReader.resolvePackagePath(name)
 		if clean != docRoot {
 			dirtyPaths[clean] = true
 		}
@@ -811,7 +806,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 			id = tpl.ID
 		}
 		oldTemplates[id] = tpl
-		if dirtyPaths[cleanPackagePath(baseReader.ResPath(tpl.BaseLoc))] {
+		if dirtyPaths[baseReader.resolvePackagePath(baseReader.ResPath(tpl.BaseLoc))] {
 			dirtyTemplates[id] = true
 		}
 	}
@@ -822,7 +817,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 			id = tpl.ID
 		}
 		newTemplates[id] = tpl
-		if prev, ok := oldTemplates[id]; !ok || prev != tpl || dirtyPaths[cleanPackagePath(newReader.ResPath(tpl.BaseLoc))] {
+		if prev, ok := oldTemplates[id]; !ok || prev != tpl || dirtyPaths[newReader.resolvePackagePath(newReader.ResPath(tpl.BaseLoc))] {
 			dirtyTemplates[id] = true
 		}
 	}
@@ -842,7 +837,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 		newRef := newDoc.Pages.Page[i]
 		changed := srcPage.ref.BaseLoc != newRef.BaseLoc
 		if !changed && len(dirtyPaths) != 0 {
-			if dirtyPaths[resPathFast(newReader, rootDir, srcPage.ref.BaseLoc)] {
+			if dirtyPaths[newReader.resolvePackagePath(resPathFast(newReader, rootDir, srcPage.ref.BaseLoc))] {
 				changed = true
 			}
 		}

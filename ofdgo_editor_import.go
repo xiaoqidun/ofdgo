@@ -774,14 +774,8 @@ func (m *editorPageImport) documentReference(group, kind, source, id, loc string
 // 入参: name 所在XML, base 资源目录, value 路径值
 // 返回: string 包内路径, error 错误信息
 func (m *editorPageImport) resolve(name, base, value string) (string, error) {
-	candidate := resolveResourcePath(name, base, value)
-	if _, ok := m.reader.files[candidate]; ok {
-		return candidate, nil
-	}
-	if file, ok := m.reader.packageFile(candidate); ok {
-		return cleanPackagePath(file.Name), nil
-	}
-	if m.reader.encryptedSource().has(candidate) {
+	candidate := m.reader.resolvePackagePath(resolveResourcePath(name, base, value))
+	if m.reader.hasPackageFile(candidate) {
 		return candidate, nil
 	}
 	return "", fmt.Errorf("import reference %q in %s not found", value, name)
@@ -1461,10 +1455,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	if delta == nil {
 		delta = make(map[string][]byte)
 	}
-	name := base.reader.documentRoot
-	if file, ok := base.reader.packageFile(name); ok {
-		name = cleanPackagePath(file.Name)
-	}
+	name := base.reader.resolvePackagePath(base.reader.documentRoot)
 	data, ok := delta[name]
 	var err error
 	if !ok {
@@ -1706,10 +1697,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 		delta[indexName] = editorPatchXML(indexData, []editorXMLPatch{patch})
 		importedSigFiles = collectImportedSignatureFiles(indexName, signatures, delta)
 		if needUpdateOFD {
-			ofdName := "OFD.xml"
-			if file, ok := base.reader.packageFile(ofdName); ok {
-				ofdName = cleanPackagePath(file.Name)
-			}
+			ofdName := base.reader.resolvePackagePath("OFD.xml")
 			if base.reader.ofd != nil {
 				protected, _, err := base.reader.signatureRemovalProtected(m.ctx, "", nil, false)
 				if err != nil {

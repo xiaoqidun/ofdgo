@@ -649,10 +649,8 @@ func (m *editorDocumentImport) load(structuresOnly bool) error {
 		file := m.files[name]
 		if file == nil {
 			_, cached := m.source.files[name]
-			if !cached {
-				if _, exists := m.source.packageFile(name); !exists && !m.source.encryptedSource().has(name) {
-					continue
-				}
+			if !cached && !m.source.hasPackageFile(name) {
+				continue
 			}
 			data, err := m.source.readFileViewContext(m.ctx, name)
 			if err != nil {

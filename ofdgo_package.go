@@ -325,9 +325,7 @@ func (e *Editor) packageName(relative string) string {
 		}
 		occupied := false
 		if reader != nil {
-			_, occupied = reader.packageFile(candidate)
-			_, cached := reader.files[candidate]
-			occupied = occupied || cached || reader.encryptedSource().has(candidate)
+			occupied = reader.hasPackageFile(candidate)
 		}
 		if !occupied {
 			_, occupied = cache.used[candidate]
