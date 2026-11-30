@@ -5542,7 +5542,6 @@ audio.page-media {
 	border: 1px solid transparent;
 	border-radius: var(--radius-control);
 	background: transparent;
-	font-size: 12px;
 }
 
 .appearance-choices button::after {
