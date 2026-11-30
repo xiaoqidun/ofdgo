@@ -3153,7 +3153,7 @@ func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, object
 			}
 			patched = editorPatchXML(docData, []editorXMLPatch{{at, at, fragment}})
 		}
-		docPath := cleanPackagePath(baseReader.documentRoot)
+		docPath := baseReader.resolvePackagePath(baseReader.documentRoot)
 		nextReader := *baseReader
 		nextReader.encHold = nil
 		nextReader.files = maps.Clone(baseReader.files)

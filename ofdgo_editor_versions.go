@@ -1201,8 +1201,8 @@ func (r *Reader) findAnyRetainedVersionSignatureListExcluding(ctx context.Contex
 			}
 			matches := 0
 			for _, entry := range cand.List {
-				sigPath := cleanPackagePath(signatureRefPath(loc, entry.BaseLoc))
-				if !validPackagePath(sigPath) || (r.files[sigPath] == nil && !r.fileNames[sigPath]) {
+				sigPath := r.resolvePackagePath(signatureRefPath(loc, entry.BaseLoc))
+				if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
 					continue
 				}
 				if verView.versionSignatureMatches(ctx, scope, entry) {

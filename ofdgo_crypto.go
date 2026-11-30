@@ -75,13 +75,15 @@ type EncryptionRecipient struct {
 // UserName标记口令接收者，不参与口令派生，留空不写入用户名
 // 口令方案应使用足够长的随机口令；标准密钥派生不提供慢速口令哈希
 // Resources可选指定读取与单条目大小上限策略
+// Compatibility配置读取明文OFD包的非标准兼容选项，零值严格遵循标准
 type EncryptionOptions struct {
-	Password   []byte
-	UserName   string
-	UserType   string
-	Recipients []EncryptionRecipient
-	Provider   CryptoProvider
-	Resources  *Resources
+	Password      []byte
+	UserName      string
+	UserType      string
+	Recipients    []EncryptionRecipient
+	Provider      CryptoProvider
+	Resources     *Resources
+	Compatibility CompatibilityOptions
 }
 
 // EncryptionInfo 不含敏感凭据的文档加密信息
@@ -549,6 +551,9 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 	var readerOpts []ReaderOption
 	if res != nil {
 		readerOpts = append(readerOpts, WithResources(res))
+	}
+	if e.compatibility != (CompatibilityOptions{}) {
+		readerOpts = append(readerOpts, WithCompatibility(e.compatibility))
 	}
 	r, err := NewReaderContext(ctx, &Input{reader: &plain, size: plain.size}, readerOpts...)
 	if err != nil {

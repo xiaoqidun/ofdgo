@@ -661,11 +661,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if file, ok := base.reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
-		} else {
-			name = cleanPackagePath(name)
-		}
+		name = base.reader.resolvePackagePath(name)
 		if !validPackagePath(name) {
 			return fmt.Errorf("invalid package path: %q", name)
 		}

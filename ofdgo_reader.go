@@ -1174,7 +1174,7 @@ func (r *Reader) PageAreasContext(ctx context.Context, pages []Page) ([]PageArea
 	}
 	names := make([]string, len(pages))
 	for i, page := range pages {
-		names[i] = resPathFast(r, rootDir, page.BaseLoc)
+		names[i] = r.resolvePackagePath(resPathFast(r, rootDir, page.BaseLoc))
 	}
 	if err := r.preloadPageHeaderNamesContext(ctx, names); err != nil {
 		return nil, err
@@ -1641,8 +1641,9 @@ func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string) (
 	if err := ctx.Err(); err != nil {
 		return PageContent{}, err
 	}
-	if _, inFiles := r.files[name]; !inFiles {
-		if zf, ok := r.packageFile(name); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
+	actual := r.resolvePackagePath(name)
+	if _, inFiles := r.files[actual]; !inFiles {
+		if zf, ok := r.packageFile(actual); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
 			if len(s.buf) == 0 {
 				s.buf = make([]byte, 4096)
 			}
@@ -2900,7 +2901,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		}
 	}
 	fullPath := r.ResPath(page.BaseLoc)
-	cleanPath := cleanPackagePath(fullPath)
+	cleanPath := r.resolvePackagePath(fullPath)
 	var content PageContent
 	var err error
 	if !template && r.memPages != nil && r.files[cleanPath] == nil && r.memPages[cleanPath] != nil {
@@ -3021,7 +3022,7 @@ func (r *Reader) readPageHeaderContext(ctx context.Context, page Page) (PageCont
 	if err := ctx.Err(); err != nil {
 		return PageContent{}, err
 	}
-	name := r.ResPath(page.BaseLoc)
+	name := r.resolvePackagePath(r.ResPath(page.BaseLoc))
 	if content, ok := r.pageHeaderCache[name]; ok {
 		return content, nil
 	}
@@ -3054,7 +3055,7 @@ func (r *Reader) preloadPageHeadersContext(ctx context.Context, pages []Page) er
 	rootDir := strings.TrimPrefix(strings.ReplaceAll(r.rootDir, "\\", "/"), "/")
 	names := make([]string, len(pages))
 	for i, page := range pages {
-		names[i] = resPathFast(r, rootDir, page.BaseLoc)
+		names[i] = r.resolvePackagePath(resPathFast(r, rootDir, page.BaseLoc))
 	}
 	return r.preloadPageHeaderNamesContext(ctx, names)
 }
@@ -3080,6 +3081,7 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 		store.mu.RLock()
 	}
 	for _, name := range pageNames {
+		name = r.resolvePackagePath(name)
 		if name == "" || seen[name] {
 			continue
 		}

@@ -245,7 +245,20 @@ func VerifySignaturesContext(ctx context.Context, input *Input, opts ...Signatur
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	reader, err := NewReaderContext(ctx, input)
+	options := signatureVerifyOptions{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+	var readerOpts []ReaderOption
+	if options.hasCompatibility {
+		if err := options.compatibility.Validate(); err != nil {
+			return nil, err
+		}
+		readerOpts = append(readerOpts, WithCompatibility(options.compatibility))
+	}
+	reader, err := NewReaderContext(ctx, input, readerOpts...)
 	if err != nil {
 		return nil, err
 	}

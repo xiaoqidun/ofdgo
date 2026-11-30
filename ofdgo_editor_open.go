@@ -1147,7 +1147,7 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 			}
 			maximum = max(maximum, id)
 			if cacheableArchive {
-				if _, inFiles := reader.files[cleanPackagePath(name)]; !inFiles {
+				if _, inFiles := reader.files[reader.resolvePackagePath(name)]; !inFiles {
 					archiveMax = max(archiveMax, id)
 				}
 			}
@@ -1194,7 +1194,7 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 						}
 						chunkMax = max(chunkMax, id)
 						if cacheableArchive {
-							if _, inFiles := reader.files[cleanPackagePath(name)]; !inFiles {
+							if _, inFiles := reader.files[reader.resolvePackagePath(name)]; !inFiles {
 								chunkArchMax = max(chunkArchMax, id)
 							}
 						}

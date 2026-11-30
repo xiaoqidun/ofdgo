@@ -402,25 +402,19 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		if file, ok := reader.packageFile(name); ok {
-			actual := cleanPackagePath(file.Name)
-			if actual != name {
-				delete(parts, name)
-				parts[actual] = data
-				if known, ok := generated[name]; ok {
-					delete(generated, name)
-					generated[actual] = known
-				}
+		if actual := reader.resolvePackagePath(name); actual != name && validPackagePath(actual) {
+			delete(parts, name)
+			parts[actual] = data
+			if known, ok := generated[name]; ok {
+				delete(generated, name)
+				generated[actual] = known
 			}
 		}
 	}
 	for name := range maps.Clone(retired) {
-		if file, ok := reader.packageFile(name); ok {
-			actual := cleanPackagePath(file.Name)
-			if actual != name {
-				delete(retired, name)
-				retired[actual] = true
-			}
+		if actual := reader.resolvePackagePath(name); actual != name && validPackagePath(actual) {
+			delete(retired, name)
+			retired[actual] = true
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -1234,10 +1228,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		return 0, err
 	}
 	if len(parts) != 0 || len(removed) != 0 || e.output != nil && e.output.options.Mode != CompressionUnchanged && !e.output.protected {
-		name := "OFD.xml"
-		if file, ok := reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
-		}
+		name := reader.resolvePackagePath("OFD.xml")
 		_, protectedFiles, protected, sigErr := e.outputProtection(ctx, reader)
 		if sigErr != nil {
 			return 0, sigErr
@@ -1460,10 +1451,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	if len(parts) != 0 {
 		for _, page := range e.source.pages {
 			if page.original != nil {
-				name := e.source.reader.ResPath(page.ref.BaseLoc)
-				if file, ok := e.source.reader.packageFile(name); ok {
-					name = cleanPackagePath(file.Name)
-				}
+				name := e.source.reader.resolvePackagePath(e.source.reader.ResPath(page.ref.BaseLoc))
 				delete(otherParts, name)
 			}
 		}

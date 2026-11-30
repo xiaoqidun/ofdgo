@@ -9684,7 +9684,7 @@ func (e *businessEngine) encryptionOptionsFromJS(value platformValue) (*ofdgo.En
 			return nil, err
 		}
 	}
-	options := &ofdgo.EncryptionOptions{Password: password}
+	options := &ofdgo.EncryptionOptions{Password: password, Compatibility: e.compatibility}
 	success := false
 	defer func() {
 		if !success {

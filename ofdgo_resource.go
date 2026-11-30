@@ -1190,11 +1190,12 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			return cmp.Compare(a.File, b.File)
 		})
 		if item.File != "" {
-			if data, ok := r.files[cleanPackagePath(item.File)]; ok {
+			actual := r.resolvePackagePath(item.File)
+			if data, ok := r.files[actual]; ok {
 				item.Size = uint64(len(data))
-			} else if file, ok := r.packageFile(item.File); ok {
+			} else if file, ok := r.packageFile(actual); ok {
 				item.Size = file.UncompressedSize64
-			} else if size, ok := r.encryptedSource().size(item.File); ok {
+			} else if size, ok := r.encryptedSource().size(actual); ok {
 				item.Size = size
 			} else {
 				item.Missing = true

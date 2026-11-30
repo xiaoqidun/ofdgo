@@ -41,7 +41,7 @@ func packagePagePath(directory, id string) string {
 	return path.Join(directory, "Pages", "Page_"+id, "Content.xml")
 }
 
-// appendOFDXMLBeforeClosing 在标准OFD 2016根元素闭合标签前直接追加子XML片段
+// appendOFDXMLBeforeClosing 在标准OFD根元素闭合标签前直接追加子XML片段
 // 入参: data 原XML字节, localName 根元素本地名, addition 待追加子片段
 // 返回: []byte 追加结果, bool 是否满足安全快路径
 func appendOFDXMLBeforeClosing(data []byte, localName string, addition []byte) ([]byte, bool) {
@@ -175,10 +175,7 @@ func mergePackageResources(ctx context.Context, reader *Reader, parts map[string
 		parts[name] = added
 		return name, true, nil
 	}
-	name := reader.ResPath(doc.CommonData.DocumentRes[0])
-	if file, ok := reader.packageFile(name); ok {
-		name = cleanPackagePath(file.Name)
-	}
+	name := reader.resolvePackagePath(reader.ResPath(doc.CommonData.DocumentRes[0]))
 	data, ok := parts[name]
 	if !ok {
 		var err error

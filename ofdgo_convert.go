@@ -869,8 +869,8 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	cleanEntry := cleanPackagePath(entry)
-	cleanList := cleanPackagePath(listPath)
+	cleanEntry := reader.resolvePackagePath(entry)
+	cleanList := reader.resolvePackagePath(listPath)
 	listData, err := reader.readFileViewContext(ctx, cleanList)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -889,15 +889,15 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 	versionDeclaredFiles := make(map[string]bool)
 	if versions, verErr := reader.DocumentVersionsContext(ctx); verErr == nil {
 		for _, v := range versions {
-			if loc := cleanPackagePath(v.Location); validPackagePath(loc) {
+			if loc := reader.resolvePackagePath(v.Location); validPackagePath(loc) {
 				versionRoots[loc] = true
 			}
-			vDocRoot := cleanPackagePath(v.DocRoot)
+			vDocRoot := reader.resolvePackagePath(v.DocRoot)
 			if validPackagePath(vDocRoot) && vDocRoot != cleanEntry {
 				versionRoots[vDocRoot] = true
 			}
 			for _, vf := range v.Files {
-				if clean := cleanPackagePath(vf.Location); validPackagePath(clean) {
+				if clean := reader.resolvePackagePath(vf.Location); validPackagePath(clean) {
 					versionDeclaredFiles[clean] = true
 				}
 			}
@@ -966,7 +966,7 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 		hitsVersionRoot := false
 		for _, ref := range sigFile.SignedInfo.References.Reference {
 			refPath := reader.resolvePackagePath(signatureRefPath(sigFilePath, ref.FileRef))
-			if !validPackagePath(refPath) || refPath == "OFD.xml" || refPath == cleanList || refPath == sigFilePath || refPath == ownValue || refPath == ownSeal {
+			if !validPackagePath(refPath) || strings.EqualFold(refPath, "OFD.xml") || refPath == cleanList || refPath == sigFilePath || refPath == ownValue || refPath == ownSeal {
 				continue
 			}
 			if refPath == cleanEntry {

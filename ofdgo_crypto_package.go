@@ -176,9 +176,15 @@ func EncryptPackageTo(ctx context.Context, input *Input, writer io.Writer, optio
 	if err := sameOutputFile(input.info, writer); err != nil {
 		return 0, err
 	}
+	if err := options.Compatibility.Validate(); err != nil {
+		return 0, err
+	}
 	var readerOpts []ReaderOption
 	if options.Resources != nil {
 		readerOpts = append(readerOpts, WithResources(options.Resources))
+	}
+	if options.Compatibility != (CompatibilityOptions{}) {
+		readerOpts = append(readerOpts, WithCompatibility(options.Compatibility))
 	}
 	r, err := NewReaderContext(ctx, input, readerOpts...)
 	if err != nil {
@@ -848,6 +854,9 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 // 入参: options 加密策略
 // 返回: error 错误信息
 func validateEncryptionOptions(options EncryptionOptions) error {
+	if err := options.Compatibility.Validate(); err != nil {
+		return err
+	}
 	if (len(options.Password) != 0) == (len(options.Recipients) != 0) {
 		return fmt.Errorf("choose password or certificate encryption")
 	}

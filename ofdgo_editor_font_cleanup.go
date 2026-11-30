@@ -257,12 +257,13 @@ func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, e
 	}
 	defer input.Close()
 	var size uint64
-	if data, ok := r.files[cleanPackagePath(name)]; ok {
+	actual := r.resolvePackagePath(name)
+	if data, ok := r.files[actual]; ok {
 		size = uint64(len(data))
-	} else if file, ok := r.packageFile(name); ok {
+	} else if file, ok := r.packageFile(actual); ok {
 		size = file.UncompressedSize64
 	} else if src := r.encryptedSource(); src != nil {
-		if entrySize, ok := src.size(name); ok {
+		if entrySize, ok := src.size(actual); ok {
 			size = entrySize
 		}
 	}

@@ -1157,7 +1157,7 @@ func (r *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 	if !ok {
 		return nil
 	}
-	clean := cleanPackagePath(renderer.reader.ResPath(resPath))
+	clean := renderer.reader.resolvePackagePath(renderer.reader.ResPath(resPath))
 	var cacheKey pdfRawCacheKey
 	if memData, inMem := renderer.reader.files[clean]; inMem {
 		if len(memData) == 0 {
