@@ -74,14 +74,18 @@ type pdfTemplateFormKey struct {
 	highRes       bool
 }
 
-// pdfStampFormKey 按印章OFD内容摘要、打印配置、注释开关、分辨率档位与页面缩放复用PDF印章Form集合
+// pdfStampFormKey 按印章OFD内容摘要、打印配置、注释开关、分辨率档位、页面缩放与非标准兼容选项复用PDF印章Form集合
 type pdfStampFormKey struct {
-	digest        [32]byte
-	printing      bool
-	printContents string
-	annotations   bool
-	highRes       bool
-	scaleStep     int
+	digest           [32]byte
+	printing         bool
+	printContents    string
+	annotations      bool
+	highRes          bool
+	scaleStep        int
+	ignorePathCase   bool
+	relaxMask        bool
+	transparentWhite bool
+	group            bool
 }
 
 // pdfPageScopeNode 链式驻留页面局部资源作用域序列，确保多页并发缓存隔离且不被回收复用
@@ -1588,13 +1592,19 @@ func (r *Renderer) drawPDFOFDStamp(pdfOut *pdfRenderer, s Stamp, pageH float64, 
 		scaleStep = int(math.Ceil(maxScale * 4))
 		subScale = float64(scaleStep) / 4
 	}
+	alpha := r.compatibility.stampAlphaByte()
+	needGroup := alpha < 255
 	key := pdfStampFormKey{
-		digest:        sha256.Sum256(s.Data),
-		printing:      r.printing,
-		printContents: r.printContents,
-		annotations:   r.renderAnnotations,
-		highRes:       r.dpi >= 300,
-		scaleStep:     scaleStep,
+		digest:           sha256.Sum256(s.Data),
+		printing:         r.printing,
+		printContents:    r.printContents,
+		annotations:      r.renderAnnotations,
+		highRes:          r.dpi >= 300,
+		scaleStep:        scaleStep,
+		ignorePathCase:   r.compatibility.IgnorePathCase,
+		relaxMask:        r.compatibility.RelaxImageMask,
+		transparentWhite: r.compatibility.TransparentStampBackground,
+		group:            needGroup,
 	}
 	pdfOut.session.formMu.Lock()
 	group, exists := pdfOut.session.stampForms[key]
@@ -1662,13 +1672,14 @@ func (r *Renderer) drawPDFOFDStamp(pdfOut *pdfRenderer, s Stamp, pageH float64, 
 				}
 				name, ref := pdfOut.session.allocFormNameRef()
 				pdfOut.session.enqueueForm(&pdfFormEntry{
-					name:       name,
-					ref:        ref,
-					width:      sealBox.W,
-					height:     sealBox.H,
-					resources:  subPDF.content.Resources(),
-					data:       data,
-					compressed: compressed,
+					name:              name,
+					ref:               ref,
+					width:             sealBox.W,
+					height:            sealBox.H,
+					transparencyGroup: needGroup,
+					resources:         subPDF.content.Resources(),
+					data:              data,
+					compressed:        compressed,
 				})
 				forms = append(forms, pdfStampPageForm{name: name, ref: ref, width: sealBox.W, height: sealBox.H})
 			}
@@ -1703,7 +1714,7 @@ func (r *Renderer) drawPDFOFDStamp(pdfOut *pdfRenderer, s Stamp, pageH float64, 
 	}
 	for _, pf := range group.forms {
 		m := canvas.Identity.Translate(s.Box.X, pageH-s.Box.Y-s.Box.H).Scale((s.Box.W/pf.width)/codecpdf.PtPerMM, (s.Box.H/pf.height)/codecpdf.PtPerMM)
-		pdfOut.content.DrawForm(pf.name, pf.ref, m, clip, 255)
+		pdfOut.content.DrawForm(pf.name, pf.ref, m, clip, alpha)
 	}
 	return nil
 }

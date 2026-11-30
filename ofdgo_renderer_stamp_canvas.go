@@ -56,6 +56,10 @@ func syncStampRendererState(dst, src *Renderer, ctx context.Context) func() {
 	prevSVGPrefix := dst.svgIDPrefix
 	prevPageCtx := dst.pageContext
 	prevRenderErr := dst.renderError
+	prevCompat := dst.compatibility
+	prevRenderingStamp := dst.renderingStamp
+	prevStampBox := dst.stampBox
+	prevStampBgPending := dst.stampBgPending
 	dst.dpi = src.dpi
 	dst.printing = src.printing
 	dst.printContents = src.printContents
@@ -68,6 +72,14 @@ func syncStampRendererState(dst, src *Renderer, ctx context.Context) func() {
 	dst.svgIDPrefix = src.svgIDPrefix
 	dst.pageContext = ctx
 	dst.renderError = nil
+	dst.compatibility = CompatibilityOptions{
+		IgnorePathCase:             src.compatibility.IgnorePathCase,
+		RelaxImageMask:             src.compatibility.RelaxImageMask,
+		TransparentStampBackground: src.compatibility.TransparentStampBackground,
+	}
+	dst.renderingStamp = true
+	dst.stampBox = Box{}
+	dst.stampBgPending = false
 	return func() {
 		dst.dpi = prevDPI
 		dst.printing = prevPrinting
@@ -81,6 +93,10 @@ func syncStampRendererState(dst, src *Renderer, ctx context.Context) func() {
 		dst.svgIDPrefix = prevSVGPrefix
 		dst.pageContext = prevPageCtx
 		dst.renderError = prevRenderErr
+		dst.compatibility = prevCompat
+		dst.renderingStamp = prevRenderingStamp
+		dst.stampBox = prevStampBox
+		dst.stampBgPending = prevStampBgPending
 	}
 }
 
@@ -114,6 +130,11 @@ func (r *Renderer) renderStamp(ctx *canvas.Context, s Stamp, pageH float64, pare
 		}
 		if !validBox {
 			return
+		}
+		if alpha := r.compatibility.stampAlphaByte(); alpha < 255 {
+			if endGroup, ok := beginCanvasTransparencyGroup(ctx.Renderer, alpha); ok {
+				defer endGroup()
+			}
 		}
 		for i, content := range session.pages {
 			sealBox := session.boxes[i]
@@ -155,13 +176,24 @@ func (r *Renderer) renderStamp(ctx *canvas.Context, s Stamp, pageH float64, pare
 		return
 	}
 	if len(s.Data) > 0 {
-		digest := sha256.Sum256(s.Data)
+		key := stampImageEntryKey{
+			digest:           sha256.Sum256(s.Data),
+			transparentWhite: r.compatibility.TransparentStampBackground,
+			alpha:            r.compatibility.stampAlphaByte(),
+		}
 		cache := r.stampImageCache()
-		img, err := cache.load(pageContext, digest, func() (image.Image, int, error) {
+		img, err := cache.load(pageContext, key, func() (image.Image, int, error) {
 			cloned := bytes.Clone(s.Data)
 			decoded, _, decodeErr := baseimage.DecodeContext(pageContext, cloned)
 			if decodeErr != nil {
 				return nil, 0, decodeErr
+			}
+			if key.transparentWhite || key.alpha < 255 {
+				processed, applyErr := baseimage.ApplyStampCompatibility(pageContext, decoded, key.transparentWhite, key.alpha)
+				if applyErr != nil {
+					return nil, 0, applyErr
+				}
+				decoded = processed
 			}
 			return wrapEncodedImage(decoded), baseimage.StorageCost(decoded, cache.limit), nil
 		})
@@ -179,17 +211,20 @@ func (r *Renderer) renderStamp(ctx *canvas.Context, s Stamp, pageH float64, pare
 // 入参: ctx 取消上下文, data 印章OFD字节
 // 返回: *cachedStampSession 印章渲染会话, error 解析或派生错误
 func (r *Renderer) loadStampOFD(ctx context.Context, data []byte) (*cachedStampSession, error) {
-	digest := sha256.Sum256(data)
+	key := stampOFDEntryKey{digest: sha256.Sum256(data), ignorePathCase: r.compatibility.IgnorePathCase}
 	state := r.canvasState()
-	if session, ok := state.stampSessions[digest]; ok {
+	if session, ok := state.stampSessions[key]; ok {
 		return session, nil
 	}
 	cache := r.stampOFDCache()
-	shared, err := cache.load(ctx, digest, func() (*cachedStampOFD, int, error) {
+	shared, err := cache.load(ctx, key, func() (*cachedStampOFD, int, error) {
 		cloned := bytes.Clone(data)
 		var opts []ReaderOption
 		if r.reader != nil && r.reader.resources != nil {
 			opts = append(opts, WithResources(r.reader.resources))
+		}
+		if key.ignorePathCase {
+			opts = append(opts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
 		}
 		reader, openErr := NewReader(&Input{reader: bytes.NewReader(cloned), size: int64(len(cloned))}, opts...)
 		if openErr != nil {
@@ -232,7 +267,7 @@ func (r *Renderer) loadStampOFD(ctx context.Context, data []byte) (*cachedStampS
 	child := r.syncChildRenderer(forkReader)
 	child.transparentBackground = true
 	session := &cachedStampSession{renderer: child, pages: shared.pages, boxes: shared.boxes}
-	state.stampSessions[digest] = session
+	state.stampSessions[key] = session
 	return session, nil
 }
 

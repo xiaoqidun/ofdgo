@@ -41,6 +41,9 @@ const invoiceReferenceStandard = "http://www.ofdspec.org/2016";
 const createPaperSizes = { a4: [210, 297], a3: [297, 420], a5: [148, 210] };
 const sealPosition = Object.fromEntries(["Layer", "Stamp", "Image"].map(name => [name, document.querySelector(`#signPosition${name}`)]));
 const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, objectClipboard: null, textClipboard: null, batchCredentials: null };
+const compatibilityStorageKey = "ofdgo.compatibility";
+let compatibilitySettings = loadCompatibilitySettings();
+let compatibilitySyncQueue = Promise.resolve();
 const busyControls = new Set();
 const credentialWaiters = [];
 const el = {
@@ -54,6 +57,8 @@ const el = {
 	aboutButton: document.querySelector("#aboutButton"),
 	aboutPanel: document.querySelector("#aboutPanel"),
 	aboutVersion: document.querySelector("#aboutVersion"),
+	compatibilitySection: document.querySelector("#compatibilitySection"),
+	compatibilityStampOpacity: document.querySelector("#compatibilityStampOpacity"),
 	associationSection: document.querySelector("#associationSection"),
 	associationCategory: document.querySelector("#associationCategory"),
 	associationMessage: document.querySelector("#associationMessage"),
@@ -3712,6 +3717,17 @@ async function mountDocumentTab(tab) {
 		let completed = false;
 		try {
 			let configured = false;
+			if (tab.compatibilityPending && !state.wasmExited) {
+				setBusy(true, "正在同步文档", null, "", tab);
+				const compatResult = await callWASM("ofdgoSetCompatibility", compatibilityPayload());
+				tab.compatibilityPending = false;
+				if (compatResult?.reloaded && compatResult.doc) state.doc = compatResult.doc;
+				configured = true;
+				state.pageCache.clear();
+				state.thumbCache.clear();
+				state.detachedPages.clear();
+				pageView.releasePageResources(state);
+			}
 			if (tab.configurePending && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
 				state.doc = await callWASM("ofdgoConfigure", await fontManager.files(fontManager.records()), state.renderAnnotations);
@@ -6838,16 +6854,146 @@ function resizeViewer() {
 	}
 }
 
+function normalizeCompatibilitySettings(raw) {
+	const value = raw && typeof raw === "object" ? raw : {};
+	const parsed = Number(value.stampOpacity);
+	const stampOpacity = !Number.isFinite(parsed) || parsed <= 0 || parsed >= 100 ? 100 : Math.min(100, Math.max(1, Math.round(parsed)));
+	return {
+		ignorePathCase: Boolean(value.ignorePathCase),
+		relaxImageMask: Boolean(value.relaxImageMask),
+		transparentStampBackground: Boolean(value.transparentStampBackground),
+		stampOpacity,
+	};
+}
+
+function loadCompatibilitySettings() {
+	try {
+		const raw = localStorage.getItem(compatibilityStorageKey);
+		if (raw) return normalizeCompatibilitySettings(JSON.parse(raw));
+	} catch {}
+	return normalizeCompatibilitySettings(null);
+}
+
+function sameCompatibilitySettings(a, b) {
+	return a.ignorePathCase === b.ignorePathCase
+		&& a.relaxImageMask === b.relaxImageMask
+		&& a.transparentStampBackground === b.transparentStampBackground
+		&& a.stampOpacity === b.stampOpacity;
+}
+
+function compatibilityPayload(value = compatibilitySettings) {
+	return {
+		ignorePathCase: value.ignorePathCase,
+		relaxImageMask: value.relaxImageMask,
+		transparentStampBackground: value.transparentStampBackground,
+		stampOpacity: value.stampOpacity >= 100 ? 0 : value.stampOpacity,
+	};
+}
+
+function readCompatibilityControls() {
+	const root = el.compatibilitySection;
+	if (!root) return compatibilitySettings;
+	const rawOpacity = el.compatibilityStampOpacity?.value.trim() || "";
+	const parsedOpacity = Number(rawOpacity);
+	const stampOpacity = rawOpacity === "" ? 100 : Number.isFinite(parsedOpacity) ? Math.min(100, Math.max(1, Math.round(parsedOpacity))) : compatibilitySettings.stampOpacity;
+	return normalizeCompatibilitySettings({
+		ignorePathCase: root.querySelector('input[name="compatibilityPathCase"]:checked')?.value === "ignore",
+		relaxImageMask: root.querySelector('input[name="compatibilityImageMask"]:checked')?.value === "relaxed",
+		transparentStampBackground: root.querySelector('input[name="compatibilityStampBackground"]:checked')?.value === "transparent",
+		stampOpacity,
+	});
+}
+
+function syncCompatibilityControls() {
+	const root = el.compatibilitySection;
+	if (!root) return;
+	const check = (name, value) => {
+		const input = root.querySelector(`input[name="${name}"][value="${value}"]`);
+		if (input) input.checked = true;
+	};
+	check("compatibilityPathCase", compatibilitySettings.ignorePathCase ? "ignore" : "strict");
+	check("compatibilityImageMask", compatibilitySettings.relaxImageMask ? "relaxed" : "strict");
+	check("compatibilityStampBackground", compatibilitySettings.transparentStampBackground ? "transparent" : "keep");
+	if (el.compatibilityStampOpacity) el.compatibilityStampOpacity.value = String(compatibilitySettings.stampOpacity);
+}
+
+function applyCompatibilitySettings(raw, persist = true) {
+	const next = normalizeCompatibilitySettings(raw);
+	const changed = !sameCompatibilitySettings(compatibilitySettings, next);
+	compatibilitySettings = next;
+	syncCompatibilityControls();
+	if (!changed) return;
+	if (persist) {
+		try { localStorage.setItem(compatibilityStorageKey, JSON.stringify(compatibilitySettings)); } catch {}
+	}
+	const active = documentTab();
+	for (const target of workspace.tabs) if (target !== active) target.compatibilityPending = true;
+	compatibilitySyncQueue = compatibilitySyncQueue.then(async () => {
+		const tab = documentTab();
+		if (!tab || tab.closed) return;
+		if (tab.opening) {
+			tab.compatibilityPending = true;
+			return;
+		}
+		const tabState = tab.state;
+		if (!tabState.ready || tabState.wasmExited) return;
+		const openSeq = tabState.openSeq;
+		const result = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload());
+		if (tab.closed || openSeq !== tabState.openSeq) return;
+		tab.compatibilityPending = false;
+		if (!tabState.doc) return;
+		if (result?.reloaded && result.doc) tabState.doc = normalizeDocument(result.doc);
+		if (!isForegroundDocument(tab)) {
+			tab.compatibilityPending = true;
+			return;
+		}
+		if (canvasEditor.input || canvasEditor.crop) {
+			tabState.fontRenderPending = true;
+			tabState.pageCache.clear();
+			tabState.thumbCache.clear();
+			tabState.detachedPages.clear();
+			pageView.releasePageResources(tabState);
+			return;
+		}
+		if (tabState.pageWindow) pageView.syncCurrentPageFromScroll();
+		await openDocument({
+			doc: tabState.doc,
+			pageIndex: tabState.pageIndex,
+			fitMode: tabState.fitMode,
+			scale: tabState.scale,
+			skipAutoFonts: true,
+			keepPreview: true,
+			keepSearch: true,
+			restoreTab: true,
+		});
+		if (el.printPanel.open && isForegroundDocument(tab)) void openPrintPanel();
+	}).catch(error => showError(error, false));
+}
+
 async function boot() {
 	pageView.scrollbarWidth();
 	window.ofdgoTheme.connect(nativeHost, error => showError(error, false));
+	syncCompatibilityControls();
 	el.appearanceButton.addEventListener("click", () => {
 		el.associationMessage.hidden = true;
+		syncCompatibilityControls();
 		documentDialogs.showApplication(el.appearancePanel);
 		if (nativeHost) void refreshFileAssociations();
 	});
 	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.addEventListener("click", () => selectAppearanceCategory(button.dataset.appearanceCategory));
 	for (const button of el.appearancePanel.querySelectorAll("[data-theme-choice]")) button.addEventListener("click", () => window.ofdgoTheme.set(button.dataset.themeChoice));
+	el.compatibilitySection?.addEventListener("change", () => applyCompatibilitySettings(readCompatibilityControls()));
+	el.appearancePanel.addEventListener("close", () => applyCompatibilitySettings(readCompatibilityControls()));
+	el.compatibilityStampOpacity?.addEventListener("keydown", event => {
+		if (event.key === "Enter") {
+			event.preventDefault();
+			event.target.blur();
+		}
+	});
+	window.addEventListener("storage", event => {
+		if (event.key !== compatibilityStorageKey && event.key !== null) return;
+		applyCompatibilitySettings(loadCompatibilitySettings(), false);
+	});
 	documentDialogs = new DocumentDialogs({document, titlebar: el.documentTitleBar,
 		targets: () => [...document.body.children].filter(node => node !== el.documentTitleBar)});
 	for (const panel of document.querySelectorAll("dialog.form-dialog")) if (panel !== el.printPanel) documentDialogs.register(panel, {persistent: panel === batchElements.Panel, backdropClose: panel === el.exportPanel});
@@ -7218,7 +7364,10 @@ async function ensureTabEngine(tab) {
 		return;
 	}
 	if (!tab.promise) {
-		tab.promise = loadWASM(tab).finally(() => {
+		tab.promise = (async () => {
+			await loadWASM(tab);
+			if (!tab.closed) await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload());
+		})().finally(() => {
 			tab.promise = null;
 		});
 	}
@@ -8258,7 +8407,7 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 					return result;
 				}
 				if (importing) return await callWASM("ofdgoLoadImport", data?.nativeFile ? data : data.slice(), credentials);
-				const result = await callWASM("ofdgoOpen", data, fonts, state.renderAnnotations, credentials);
+				const result = await callWASM("ofdgoOpen", data, fonts, state.renderAnnotations, credentials, compatibilityPayload());
 				state.savedEncrypted = Boolean(result.encryption?.encrypted);
 				state.editorSyncPending = false;
 				return result;
@@ -8405,7 +8554,7 @@ async function openDocument(options = {}) {
 		if (state.editing) await initializeTextFont(tab);
 		if (openSeq !== state.openSeq) return;
 		tab.worker.configurePages?.(needsPageSource ? {
-			file: state.ofdBytes, fonts: pageFonts, pdf: state.sourcePDF, fontNames: state.sourcePDF ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: doc.documentIndex, version: doc.documentVersion
+			file: state.ofdBytes, fonts: pageFonts, pdf: state.sourcePDF, fontNames: state.sourcePDF ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: doc.documentIndex, version: doc.documentVersion, compatibility: compatibilityPayload()
 		} : null);
 		if (options.keepPreview) {
 			pageView.resetPageLoading();
@@ -12177,7 +12326,7 @@ async function runBatch() {
 			const outputName = () => (format.paged ? unique : `${unique}.${format.extension}`).toLowerCase();
 			for (let suffix = 2; names.has(outputName()); suffix++) unique = `${base} (${suffix})`;
 			names.add(outputName());
-			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, base: unique, credentials: null,
+			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, compatibility: compatibilityPayload(), base: unique, credentials: null,
 				fontNames: [...batch.localFonts.keys()], fontMode: format.value === "ofd" ? Number(batchElements.FontMode.value) : 0 };
 			return { item, format, options };
 		});

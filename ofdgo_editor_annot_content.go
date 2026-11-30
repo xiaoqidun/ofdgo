@@ -1121,7 +1121,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 		}
 		files[name] = data
 	}
-	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, resources: e.runtimeResources}
+	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, resources: e.runtimeResources, compatibility: base.reader.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return err
 	}

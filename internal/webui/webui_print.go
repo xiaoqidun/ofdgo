@@ -67,7 +67,7 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	}
 	source := e.currentSession.Renderer
 	dirs, fonts := source.FontSources()
-	document, err := editor.PreparePrint(ctx, options, ofdgo.WithRenderBackends(source.Backends()), ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(fonts...))
+	document, err := editor.PreparePrint(ctx, options, ofdgo.WithRenderBackends(source.Backends()), ofdgo.WithRenderCompatibility(source.Compatibility()), ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(fonts...))
 	if err != nil {
 		return nil, err
 	}

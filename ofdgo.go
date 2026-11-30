@@ -282,6 +282,7 @@ func NewRenderer(reader *Reader, opts ...RendererOption) *Renderer {
 		reader:                reader,
 		dpi:                   300.0,
 		renderAnnotations:     true,
+		compatibility:         reader.Compatibility(),
 		drawParams:            reader.drawParamCache,
 		compositeGraphicUnits: reader.compositeGraphicUnitCache,
 		templatePageCache:     make(map[string]*PageContent),

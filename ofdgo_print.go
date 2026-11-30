@@ -729,6 +729,9 @@ func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*Pri
 	if r == nil || r.reader == nil {
 		return nil, fmt.Errorf("missing print renderer")
 	}
+	if err := r.compatibility.Validate(); err != nil {
+		return nil, err
+	}
 	o, err := normalizePrintOptions(options)
 	if err != nil {
 		return nil, err

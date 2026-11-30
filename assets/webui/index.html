@@ -469,11 +469,12 @@
 			</form>
 		</dialog>
 		<dialog id="appearancePanel" class="form-dialog appearance-dialog">
-			<form method="dialog">
+			<form method="dialog" novalidate>
 				<div class="appearance-heading"><h2 id="appearanceTitle" class="form-title">系统设置</h2><button class="appearance-close" type="submit" title="关闭"><span class="close-icon"></span></button></div>
 				<div class="appearance-body">
 					<nav class="appearance-navigation">
 						<button type="button" data-appearance-category="theme" data-selected="true" autofocus>外观主题</button>
+						<button type="button" data-appearance-category="compatibility" data-selected="false">非标兼容</button>
 						<button id="associationCategory" type="button" data-appearance-category="association" data-selected="false" hidden>文件关联</button>
 					</nav>
 					<div class="appearance-content">
@@ -488,6 +489,36 @@
 									<button type="button" data-material-choice="solid"><span class="material-solid-icon"></span><span>纯色</span></button>
 									<button type="button" data-material-choice="acrylic"><span class="material-acrylic-icon"></span><span>亚克力</span></button>
 									<button type="button" data-material-choice="mica-alt"><span class="material-mica-alt-icon"></span><span>云母Alt</span></button>
+								</div>
+							</div>
+						</section>
+						<section id="compatibilitySection" data-appearance-page="compatibility" hidden>
+							<div class="compatibility-row">
+								<span class="compatibility-name">包路径大小写</span>
+								<div class="form-options compatibility-options">
+									<label><input type="radio" name="compatibilityPathCase" value="strict" checked><span>区分</span></label>
+									<label><input type="radio" name="compatibilityPathCase" value="ignore"><span>忽略</span></label>
+								</div>
+							</div>
+							<div class="compatibility-row">
+								<span class="compatibility-name">图像蒙版校验</span>
+								<div class="form-options compatibility-options">
+									<label><input type="radio" name="compatibilityImageMask" value="strict" checked><span>严格</span></label>
+									<label><input type="radio" name="compatibilityImageMask" value="relaxed"><span>宽松</span></label>
+								</div>
+							</div>
+							<div class="compatibility-row">
+								<span class="compatibility-name">印章白色背景</span>
+								<div class="form-options compatibility-options">
+									<label><input type="radio" name="compatibilityStampBackground" value="keep" checked><span>保留</span></label>
+									<label><input type="radio" name="compatibilityStampBackground" value="transparent"><span>透明</span></label>
+								</div>
+							</div>
+							<div class="compatibility-row">
+								<label class="compatibility-name" for="compatibilityStampOpacity">印章不透明度</label>
+								<div class="compatibility-unit">
+									<input id="compatibilityStampOpacity" type="number" min="1" max="100" step="1" value="100">
+									<span>%</span>
 								</div>
 							</div>
 						</section>

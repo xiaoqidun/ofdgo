@@ -261,6 +261,8 @@ func editorDocumentViewContext(ctx context.Context, reader *Reader, index int) (
 		resources:       reader.resources,
 		pageReady:       reader.pageReady,
 		pdfDestinations: reader.pdfDestinations.clone(),
+		compatibility:   reader.compatibility,
+		archiveLower:    reader.archiveLower,
 	}
 	if err := next.initRootContext(ctx); err != nil {
 		return nil, err

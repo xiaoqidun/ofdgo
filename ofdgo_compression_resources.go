@@ -49,14 +49,15 @@ func outputResourceSize(reader *Reader, parts map[string][]byte, name string) (u
 		return uint64(len(data)), nil
 	}
 	if reader != nil {
-		if data, ok := reader.files[cleanPackagePath(name)]; ok {
+		actual := reader.resolvePackagePath(name)
+		if data, ok := reader.files[actual]; ok {
 			return uint64(len(data)), nil
 		}
-		if file, ok := reader.packageFile(name); ok {
+		if file, ok := reader.packageFile(actual); ok {
 			return file.UncompressedSize64, nil
 		}
 		if src := reader.encryptedSource(); src != nil {
-			if size, ok := src.size(name); ok {
+			if size, ok := src.size(actual); ok {
 				return size, nil
 			}
 		}

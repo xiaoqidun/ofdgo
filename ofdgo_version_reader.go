@@ -191,16 +191,17 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !r.fileNames[file.Location] {
+		actual := r.resolvePackagePath(file.Location)
+		if !r.hasPackageFile(actual) {
 			return nil, fmt.Errorf("version %s file not found: %s", selected.ID, file.Location)
 		}
-		files[file.Location] = true
+		files[actual] = true
 	}
 	root, overrides, err := r.extractedVersionRootWithOverrides(ctx, version, files)
 	if err != nil {
 		return nil, err
 	}
-	next := &Reader{path: r.path, sourceFile: r.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: r.encryption, resources: r.resources}
+	next := &Reader{path: r.path, sourceFile: r.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: r.encryption, resources: r.resources, compatibility: r.compatibility}
 	maps.Copy(next.files, overrides)
 	for name := range files {
 		if err := ctx.Err(); err != nil {
@@ -366,7 +367,7 @@ func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version Doc
 		matches := 0
 		for _, sigRef := range list.List {
 			sigPath := cleanPackagePath(signatureRefPath(loc, sigRef.BaseLoc))
-			if !validPackagePath(sigPath) || (r.files[sigPath] == nil && !r.fileNames[sigPath]) {
+			if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
 				continue
 			}
 			if r.versionSignatureMatches(ctx, scope, sigRef) {

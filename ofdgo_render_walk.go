@@ -179,6 +179,9 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := r.compatibility.Validate(); err != nil {
+		return err
+	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
@@ -197,13 +200,25 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 	}
 	var pageOrigin *Matrix
 	var offsetX, offsetY float64
-	if box, err := r.GetPageBoxContext(ctx, page); err == nil && (box.X != 0 || box.Y != 0) {
-		offsetX, offsetY = -box.X, -box.Y
-		shift := TranslationMatrix(offsetX, offsetY)
-		pageOrigin = &shift
-		if r.patternPage == nil {
-			r.patternPage = &shift
-			defer func() { r.patternPage = nil }()
+	if box, err := r.GetPageBoxContext(ctx, page); err == nil {
+		if box.X != 0 || box.Y != 0 {
+			offsetX, offsetY = -box.X, -box.Y
+			shift := TranslationMatrix(offsetX, offsetY)
+			pageOrigin = &shift
+			if r.patternPage == nil {
+				r.patternPage = &shift
+				defer func() { r.patternPage = nil }()
+			}
+		}
+		if r.renderingStamp && r.compatibility.TransparentStampBackground && rasterPositive(box.W) && rasterPositive(box.H) {
+			prevStampBox := r.stampBox
+			prevStampBgPending := r.stampBgPending
+			r.stampBox = Box{W: box.W, H: box.H}
+			r.stampBgPending = true
+			defer func() {
+				r.stampBox = prevStampBox
+				r.stampBgPending = prevStampBgPending
+			}()
 		}
 	}
 	for order := range 3 {
@@ -451,24 +466,95 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 	if pageSkipsClips(visitor) {
 		state.Clip = nil
 	}
-	if groups, ok := visitor.(PageGroups); ok && groups.BeginObject(object) {
-		defer groups.EndObject()
-	}
 	switch object.Type {
 	case "TextObject":
 		state.Hidden = state.Hidden || object.TextObject.Visible != nil && !*object.TextObject.Visible
-		return visitor.DrawObject(object, state)
+		if !state.Hidden && r.stampBgPending {
+			r.stampBgPending = false
+		}
 	case "PathObject":
 		state.Hidden = state.Hidden || object.PathObject.Visible != nil && !*object.PathObject.Visible
-		return visitor.DrawObject(object, state)
+		if !state.Hidden && r.stampBgPending {
+			r.stampBgPending = false
+			if r.isStampWhiteBackgroundRect(object.PathObject, state) {
+				return nil
+			}
+		}
 	case "ImageObject":
 		state.Hidden = state.Hidden || object.ImageObject.Visible != nil && !*object.ImageObject.Visible
-		return visitor.DrawObject(object, state)
+		if !state.Hidden && r.stampBgPending {
+			r.stampBgPending = false
+		}
 	case "CompositeObject":
+		if groups, ok := visitor.(PageGroups); ok && groups.BeginObject(object) {
+			defer groups.EndObject()
+		}
 		return r.walkComposite(object.CompositeObject, state, visitor, references)
 	default:
 		return fmt.Errorf("unsupported graphic object %q", object.Type)
 	}
+	if groups, ok := visitor.(PageGroups); ok && groups.BeginObject(object) {
+		defer groups.EndObject()
+	}
+	return visitor.DrawObject(object, state)
+}
+
+// isStampWhiteBackgroundRect 判断首个可见路径是否为覆盖整页印章区域的纯白不透明无描边矩形背景
+// 入参: obj 路径对象, state 继承状态
+// 返回: bool 是否应跳过该白色背景矩形
+func (r *Renderer) isStampWhiteBackgroundRect(obj PathObject, state RenderState) bool {
+	if !rasterPositive(r.stampBox.W) || !rasterPositive(r.stampBox.H) || obj.Clips != nil || state.Clip != nil {
+		return false
+	}
+	shouldFill := obj.Fill != nil && *obj.Fill
+	shouldStroke := obj.Stroke == nil || *obj.Stroke
+	if !shouldFill || shouldStroke {
+		return false
+	}
+	var fill *FillColor
+	if state.Defaults != nil && state.Defaults.FillColor != nil {
+		fill = state.Defaults.FillColor
+	}
+	if obj.DrawParam != "" {
+		if dp := r.getDrawParam(obj.DrawParam, nil); dp != nil && dp.FillColor != nil {
+			fill = dp.FillColor
+		}
+	}
+	if obj.FillColor != nil {
+		fill = obj.FillColor
+	}
+	if fill == nil || fill.Pattern != nil || fill.AxialShd != nil || fill.RadialShd != nil || fill.GouraudShd != nil || fill.LaGouraudShd != nil {
+		return false
+	}
+	resolved := r.parseFillColor(withFillAlpha(fill, obj.Alpha))
+	if resolved == nil {
+		return false
+	}
+	cr, cg, cb, ca := resolved.RGBA()
+	if cr != 0xffff || cg != 0xffff || cb != 0xffff || ca != 0xffff {
+		return false
+	}
+	path, err := ParseGeometryPath(obj.AbbreviatedData)
+	if err != nil {
+		return false
+	}
+	matrix, _ := renderObjectMatrix(obj.Boundary, NewMatrix(obj.CTM), state)
+	transformed, err := path.Transform(matrix)
+	if err != nil {
+		return false
+	}
+	rect, ok := geometryRectangleBounds(transformed)
+	if !ok {
+		return false
+	}
+	x0 := max(0.0, rect.X)
+	y0 := max(0.0, rect.Y)
+	x1 := min(r.stampBox.W, rect.X+rect.W)
+	y1 := min(r.stampBox.H, rect.Y+rect.H)
+	if x1 <= x0 || y1 <= y0 {
+		return false
+	}
+	return (x1-x0)*(y1-y0) >= 0.99*r.stampBox.W*r.stampBox.H
 }
 
 // walkComposite 展开复合图元的资源、成员与透明度，不修改共享资源

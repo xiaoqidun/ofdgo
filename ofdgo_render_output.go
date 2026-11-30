@@ -129,6 +129,9 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 	if err := r.compression.Validate(); err != nil {
 		return err
 	}
+	if err := r.compatibility.Validate(); err != nil {
+		return err
+	}
 	doc, err := r.reader.docContext(ctx)
 	if err != nil {
 		return err
@@ -348,6 +351,9 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	if err := r.compression.Validate(); err != nil {
 		return err
 	}
+	if err := r.compatibility.Validate(); err != nil {
+		return err
+	}
 	var written int64
 	writer = convertWriter{ctx: ctx, writer: writer, count: &written}
 	img, err := r.RenderToImageContext(ctx, page)
@@ -395,6 +401,9 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 		return err
 	}
 	if err := r.compression.Validate(); err != nil {
+		return err
+	}
+	if err := r.compatibility.Validate(); err != nil {
 		return err
 	}
 	var written int64
@@ -488,6 +497,9 @@ func (r *Renderer) RenderToEPSContext(ctx context.Context, page *PageContent, wr
 		return err
 	}
 	if err := r.compression.Validate(); err != nil {
+		return err
+	}
+	if err := r.compatibility.Validate(); err != nil {
 		return err
 	}
 	if r.backends.EPS == nil {
@@ -820,6 +832,9 @@ func (r *Renderer) renderPDFPagesContext(ctx context.Context, pages []RenderDocu
 		return err
 	}
 	if err := r.compression.Validate(); err != nil {
+		return err
+	}
+	if err := r.compatibility.Validate(); err != nil {
 		return err
 	}
 	if r.backends.PDF == nil {

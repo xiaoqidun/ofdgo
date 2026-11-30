@@ -159,10 +159,12 @@ func (r *Reader) versionDependencies(ctx context.Context, entry string, parts ma
 		}
 		maps.Copy(view.files, parts)
 	}
+	entry = view.resolvePackagePath(entry)
 	used := map[string]bool{entry: true}
 	queued := map[string]bool{entry: true}
 	queue := []string{entry}
 	add := func(name string, kind int) {
+		name = view.resolvePackagePath(name)
 		used[name] = true
 		if kind == packageReferenceXML && !queued[name] {
 			queued[name] = true
@@ -197,6 +199,7 @@ func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[s
 		}
 		maps.Copy(view.files, parts)
 	}
+	entry = view.resolvePackagePath(entry)
 	graph := &versionEditGraph{files: make(map[string]*versionEditFile), used: make(map[string]bool)}
 	queue := []string{entry}
 	queued := map[string]bool{entry: true}
@@ -214,6 +217,7 @@ func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[s
 		file := &versionEditFile{reader: &view, name: name, data: view.files[name]}
 		graph.files[name], graph.used[name] = file, true
 		add := func(target string, kind int) {
+			target = view.resolvePackagePath(target)
 			graph.used[target] = true
 			if kind == packageReferenceXML && !queued[target] {
 				queued[target] = true
@@ -310,7 +314,7 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 		for _, file := range version.Files {
 			shared[file.Location] = true
 		}
-		if version.DocRoot != "" && view.fileNames[version.DocRoot] {
+		if version.DocRoot != "" && view.hasPackageFile(version.DocRoot) {
 			deps, depErr := view.versionFileDependencies(ctx, version.DocRoot, nil, nil)
 			if depErr != nil {
 				if ctx.Err() != nil {

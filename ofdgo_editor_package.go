@@ -1509,7 +1509,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 			encSource = src
 		}
 	}
-	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, resources: e.runtimeResources}
+	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, resources: e.runtimeResources, compatibility: e.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return nil, nil, err
 	}

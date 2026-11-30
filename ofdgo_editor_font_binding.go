@@ -907,7 +907,7 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 		if resources == nil {
 			resources = scan.reader.resources
 		}
-		reader = &Reader{zip: scan.reader.zip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, resources: resources}
+		reader = &Reader{zip: scan.reader.zip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, resources: resources, compatibility: e.compatibility}
 		if scan.index == scan.reader.documentIndex {
 			reader.selectedVersion = scan.reader.selectedVersion
 		}
@@ -972,7 +972,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 	if pdfDest == nil {
 		pdfDest = reader.pdfDestinations.clone()
 	}
-	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, resources: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts}
+	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, resources: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}

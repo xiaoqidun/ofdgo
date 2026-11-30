@@ -188,7 +188,7 @@ func signatureDocumentDirectory(ctx context.Context, r *Reader, index int, body 
 		}
 	}
 	if body.versioned {
-		view := &Reader{zip: r.zip, encrypted: r.encryptedSource(), files: r.files, documentIndex: index, resources: r.resources}
+		view := &Reader{zip: r.zip, encrypted: r.encryptedSource(), files: r.files, documentIndex: index, resources: r.resources, compatibility: r.compatibility}
 		if view.initRootContext(ctx) == nil {
 			if root, err := view.DocumentRootContext(ctx); err == nil {
 				dir := path.Dir(cleanPackagePath(root))
@@ -250,14 +250,14 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 		return 0, err
 	}
 	removed := make(map[string]bool)
-	if err := signatureWriteOverlayPackage(ctx, &baseZip, &encSource, overlay, removed, r.resources, options, r.DocumentIndex(), r.selectedVersion); err != nil {
+	if err := signatureWriteOverlayPackage(ctx, &baseZip, &encSource, overlay, removed, r.resources, r.compatibility, options, r.DocumentIndex(), r.selectedVersion); err != nil {
 		return 0, err
 	}
 	if err := options.progress.report("sign", 1, 1); err != nil {
 		return 0, err
 	}
 	if encryption != nil {
-		encReader := &Reader{zip: baseZip, encrypted: encSource, files: overlay, resources: r.resources}
+		encReader := &Reader{zip: baseZip, encrypted: encSource, files: overlay, resources: r.resources, compatibility: r.compatibility}
 		if err := encReader.indexPackageContext(ctx); err != nil {
 			return 0, err
 		}
@@ -284,9 +284,9 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 }
 
 // signatureWriteOverlayPackage 基于只读底包与增量覆盖层流式计算摘要、生成签名并完成回验
-// 入参: ctx 取消上下文, baseZipPtr 只读底包指针, encSourcePtr 加密只读源指针, overlay 增量覆盖层, removed 已删除条目集合, resources 资源配置, options 签名写入选项, index 文档索引, selectedVersion 选中版本标识
+// 入参: ctx 取消上下文, baseZipPtr 只读底包指针, encSourcePtr 加密只读源指针, overlay 增量覆盖层, removed 已删除条目集合, resources 资源配置, compatibility 非标准兼容选项, options 签名写入选项, index 文档索引, selectedVersion 选中版本标识
 // 返回: error 签名或回验错误
-func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, encSourcePtr **encryptedPackageSource, overlay map[string][]byte, removed map[string]bool, resources *Resources, options SignatureWriteOptions, index int, selectedVersion *string) error {
+func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, encSourcePtr **encryptedPackageSource, overlay map[string][]byte, removed map[string]bool, resources *Resources, compatibility CompatibilityOptions, options SignatureWriteOptions, index int, selectedVersion *string) error {
 	baseZip := *baseZipPtr
 	encSource := *encSourcePtr
 	if err := options.Compression.Validate(); err != nil {
@@ -298,7 +298,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	if len(options.Seal) == 0 && len(options.Stamps) != 0 {
 		return fmt.Errorf("digital signature cannot contain stamp annotations")
 	}
-	r := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources}
+	r := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources, compatibility: compatibility}
 	if err := r.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -405,7 +405,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			if err != nil {
 				return err
 			}
-			optimizer := &Editor{backends: defaultRenderBackends(), runtimeResources: resources, source: &editorSource{reader: r}, output: &outputOptimization{ctx: ctx, options: options.Compression, sizes: sizes, images: images, protectedFiles: compressProtected, protectionReady: true}}
+			optimizer := &Editor{backends: defaultRenderBackends(), runtimeResources: resources, compatibility: compatibility, source: &editorSource{reader: r}, output: &outputOptimization{ctx: ctx, options: options.Compression, sizes: sizes, images: images, protectedFiles: compressProtected, protectionReady: true}}
 			defer optimizer.output.release()
 			optimizer.OnWriteProgress = func(stage string, completed, total int) error {
 				return options.progress.report(stage, completed, total)
@@ -471,7 +471,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 						*encSourcePtr = encSource
 					}
 				}
-				r = &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources}
+				r = &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources, compatibility: compatibility}
 				if err := r.initRootContext(ctx); err != nil {
 					return err
 				}
@@ -1086,7 +1086,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			}
 		}
 	}
-	scoped := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources}
+	scoped := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources, compatibility: compatibility}
 	if err := scoped.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1144,7 +1144,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	if err != nil {
 		return err
 	}
-	check := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources}
+	check := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, resources: resources, compatibility: compatibility}
 	if err := check.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1418,7 +1418,11 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		}
 		docDir := path.Dir(docRoot)
 		for name := range scoped.fileNames {
-			if (docDir == "." || strings.HasPrefix(name, docDir+"/")) && !otherDeps[name] {
+			inDocDir := docDir == "." || strings.HasPrefix(name, docDir+"/")
+			if !inDocDir && scoped.compatibility.IgnorePathCase && len(name) > len(docDir) && strings.EqualFold(name[:len(docDir)], docDir) && name[len(docDir)] == '/' {
+				inDocDir = true
+			}
+			if inDocDir && !otherDeps[name] {
 				allowed[name] = true
 			}
 		}
@@ -1739,7 +1743,7 @@ func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.R
 				continue
 			}
 			if r.versionInfo != nil && body.DocRoot != "" {
-				mainView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: new(string), resources: resources}
+				mainView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: new(string), resources: resources, compatibility: r.compatibility}
 				if err := collectView(mainView, index, false); err != nil {
 					return nil, err
 				}
@@ -1753,7 +1757,7 @@ func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.R
 					continue
 				}
 				versionID := version.ID
-				verView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: &versionID, resources: resources}
+				verView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: &versionID, resources: resources, compatibility: r.compatibility}
 				if err := collectView(verView, index, false); err != nil {
 					return nil, err
 				}
@@ -1761,13 +1765,13 @@ func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.R
 			continue
 		}
 		if body.DocRoot != "" {
-			mainView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: new(string), resources: resources}
+			mainView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: new(string), resources: resources, compatibility: r.compatibility}
 			if err := collectView(mainView, index, true); err != nil {
 				return nil, err
 			}
 		}
 		if body.versioned {
-			baseView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, resources: resources}
+			baseView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, resources: resources, compatibility: r.compatibility}
 			if err := baseView.initRootContext(ctx); err != nil {
 				return nil, err
 			}
@@ -1777,7 +1781,7 @@ func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.R
 			}
 			for _, version := range versions {
 				versionID := version.ID
-				verView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: &versionID, resources: resources}
+				verView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: &versionID, resources: resources, compatibility: r.compatibility}
 				if err := collectView(verView, index, true); err != nil {
 					return nil, err
 				}

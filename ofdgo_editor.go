@@ -98,6 +98,7 @@ type Editor struct {
 	ownedOwner         *Editor
 	ownedTx            *EditorChanges
 	identityCounter    *uint64
+	compatibility      CompatibilityOptions
 	docTokens          map[string]uint64
 	verTokens          map[string]uint64
 }

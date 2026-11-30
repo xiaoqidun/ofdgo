@@ -763,6 +763,7 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 		}
 	}
 	e := NewEditor()
+	e.compatibility = r.compatibility
 	e.runtimeResources = r.resources
 	e.sourceFile = r.sourceFile
 	e.pdfDestinations = r.pdfDestinations.clone()
@@ -1941,7 +1942,7 @@ func (e *Editor) validateImageMask(id string, size image.Point) error {
 	if err != nil {
 		return err
 	}
-	return validateImageMask(context.Background(), mask, size)
+	return validateImageMaskCompat(context.Background(), mask, size, e.compatibility.RelaxImageMask)
 }
 
 // pageAreaBox 解析目标页面的有效区域框并按标准顺序回退

@@ -110,6 +110,19 @@ type canvasPathKey struct {
 	epsilon float64
 }
 
+// stampImageEntryKey 按图像印章摘要与非标准兼容效果参数区分缓存项
+type stampImageEntryKey struct {
+	digest           [32]byte
+	transparentWhite bool
+	alpha            uint8
+}
+
+// stampOFDEntryKey 按OFD印章摘要与路径大小写非标准兼容开关区分缓存项
+type stampOFDEntryKey struct {
+	digest         [32]byte
+	ignorePathCase bool
+}
+
 // canvasBackendState 保存当前渲染器的Canvas快速查找缓存
 type canvasBackendState struct {
 	resources       *Resources
@@ -119,7 +132,7 @@ type canvasBackendState struct {
 	fontDigests     map[*canvas.Font][32]byte
 	svgFontCache    map[*canvas.Font]SVGFont
 	fontOutlines    map[*canvas.Font]*basefont.Outliner
-	stampSessions   map[[32]byte]*cachedStampSession
+	stampSessions   map[stampOFDEntryKey]*cachedStampSession
 }
 
 // sharedCanvasCache 获取或初始化指定键名的线程安全Canvas共享缓存
@@ -173,7 +186,7 @@ func (s *canvasBackendState) resetFonts() {
 	s.fontDigests = make(map[*canvas.Font][32]byte)
 	s.svgFontCache = make(map[*canvas.Font]SVGFont)
 	s.fontOutlines = make(map[*canvas.Font]*basefont.Outliner)
-	s.stampSessions = make(map[[32]byte]*cachedStampSession)
+	s.stampSessions = make(map[stampOFDEntryKey]*cachedStampSession)
 }
 
 // forkSharedState 将Canvas后端的线程安全共享缓存传递给Fork子渲染器
@@ -363,15 +376,15 @@ func (r *Renderer) canvasTemplateCommands() *renderCache[templateRasterCacheKey,
 }
 
 // stampImageCache 获取跨渲染器共享的图像印章缓存
-// 返回: *renderCache[[32]byte, image.Image] 图像印章缓存
-func (r *Renderer) stampImageCache() *renderCache[[32]byte, image.Image] {
-	return sharedCanvasCache[[32]byte, image.Image](r, stampImageCacheKey{}, 32<<20)
+// 返回: *renderCache[stampImageEntryKey, image.Image] 图像印章缓存
+func (r *Renderer) stampImageCache() *renderCache[stampImageEntryKey, image.Image] {
+	return sharedCanvasCache[stampImageEntryKey, image.Image](r, stampImageCacheKey{}, 32<<20)
 }
 
 // stampOFDCache 获取跨渲染器共享的OFD印章解析缓存
-// 返回: *renderCache[[32]byte, *cachedStampOFD] OFD印章缓存
-func (r *Renderer) stampOFDCache() *renderCache[[32]byte, *cachedStampOFD] {
-	return sharedCanvasCache[[32]byte, *cachedStampOFD](r, stampOFDCacheKey{}, 32<<20)
+// 返回: *renderCache[stampOFDEntryKey, *cachedStampOFD] OFD印章缓存
+func (r *Renderer) stampOFDCache() *renderCache[stampOFDEntryKey, *cachedStampOFD] {
+	return sharedCanvasCache[stampOFDEntryKey, *cachedStampOFD](r, stampOFDCacheKey{}, 32<<20)
 }
 
 // imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存

@@ -59,6 +59,7 @@ type ConvertProgress struct {
 // RendererOptions同时用于PDF局部合成和输出，在PDF.RendererOptions之后应用
 // Backends统一配置转换与输出，优先于PDF和RendererOptions中的后端设置
 // Compression统一配置输出及PDF图片导入，优先于PDF.Compression，文本输出不优化图片
+// Compatibility配置OFD读取、转换与渲染的非标准兼容选项，零值严格遵循标准
 // Fonts仅用于OFD输出，按字体处理全包引用，未处理原因通过报告返回
 // PageOutput仅用于逐页格式，同步调用export写出一页并自行处理提交或回滚；此时output可为nil
 // 未提供PageOutput时，逐页格式打包ZIP；所有回调返回错误均会停止转换
@@ -79,6 +80,7 @@ type ConvertOptions struct {
 	SkipUnchanged   bool
 	Pool            *ConversionPool
 	Compression     CompressionOptions
+	Compatibility   CompatibilityOptions
 	Fonts           FontMode
 	Backends        *RenderBackends
 	ReaderOptions   []ReaderOption
@@ -173,6 +175,13 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 	if err = options.Compression.Validate(); err != nil {
 		return report, err
 	}
+	if err = options.Compatibility.Validate(); err != nil {
+		return report, err
+	}
+	if options.Compatibility != (CompatibilityOptions{}) {
+		options.ReaderOptions = append([]ReaderOption{WithCompatibility(options.Compatibility)}, options.ReaderOptions...)
+		options.RendererOptions = append([]RendererOption{WithRenderCompatibility(options.Compatibility)}, options.RendererOptions...)
+	}
 	if err = ctx.Err(); err != nil {
 		return report, err
 	}
@@ -234,7 +243,17 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 	operationInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: size}
 	report.Input = strings.ToLower(strings.TrimSpace(options.Input))
 	if report.Input == "" {
-		report.Input, err = DetectFormat(operationInput)
+		detectCompat := options.Compatibility
+		var parsedReaderOpts readerOptions
+		for _, opt := range options.ReaderOptions {
+			if opt != nil {
+				opt(&parsedReaderOpts)
+			}
+		}
+		if parsedReaderOpts.compatibility != (CompatibilityOptions{}) {
+			detectCompat = parsedReaderOpts.compatibility
+		}
+		report.Input, err = detectFormatWithCompatibility(operationInput, detectCompat)
 		if err != nil {
 			return report, err
 		}
@@ -496,9 +515,25 @@ func OutputFormats() []OutputFormat {
 
 // DetectFormat 按文件内容识别PDF或OFD，不读取压缩内容或关闭输入
 // 识别结果不代表文档完整有效，仍需通过对应阅读器解析
-// 入参: input 输入源
+// 入参: input 输入源, options 可选阅读配置
 // 返回: string 格式标识pdf或ofd, error 读取错误或不支持的格式
-func DetectFormat(input *Input) (string, error) {
+func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
+	var settings readerOptions
+	for _, option := range options {
+		if option != nil {
+			option(&settings)
+		}
+	}
+	if err := settings.compatibility.Validate(); err != nil {
+		return "", err
+	}
+	return detectFormatWithCompatibility(input, settings.compatibility)
+}
+
+// detectFormatWithCompatibility 按文件内容与兼容选项识别PDF或OFD，默认严格遵循标准
+// 入参: input 输入源, compatibility 非标准兼容选项
+// 返回: string 格式标识pdf或ofd, error 读取错误或不支持的格式
+func detectFormatWithCompatibility(input *Input, compatibility CompatibilityOptions) (string, error) {
 	if input == nil || input.Size() <= 0 {
 		return "", fmt.Errorf("empty document input")
 	}
@@ -517,11 +552,11 @@ func DetectFormat(input *Input) (string, error) {
 	}
 	archive, err := zip.NewReader(input, size)
 	if err == nil {
-		reader := &Reader{zip: archive}
+		reader := &Reader{zip: archive, compatibility: compatibility}
 		if err := reader.indexPackage(); err != nil {
 			return "", err
 		}
-		if reader.fileNames["OFD.xml"] || reader.fileNames["Encryptions.xml"] {
+		if reader.hasPackageFile("OFD.xml") || reader.hasPackageFile("Encryptions.xml") {
 			return "ofd", nil
 		}
 	} else {
@@ -748,16 +783,16 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 	}
 	if info := body.child("DocInfo"); info != nil {
 		if cover := info.child("Cover"); cover != nil {
-			coverPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, cover)))
-			if validPackagePath(coverPath) && reader.fileNames[coverPath] {
+			coverPath := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, cover)))
+			if validPackagePath(coverPath) && reader.hasPackageFile(coverPath) {
 				files[coverPath] = true
 			}
 		}
 	}
 	var overrideFiles map[string][]byte
 	if sigNode := body.child("Signatures"); sigNode != nil {
-		sigPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, sigNode)))
-		if validPackagePath(sigPath) && reader.fileNames[sigPath] {
+		sigPath := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, sigNode)))
+		if validPackagePath(sigPath) && reader.hasPackageFile(sigPath) {
 			if reader.currentVersioned() {
 				filteredList, keptSigFiles, filterErr := filterPrimarySignatureFiles(ctx, reader, entry, sigPath)
 				if filterErr != nil {
@@ -781,7 +816,7 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 	if err != nil {
 		return nil, err
 	}
-	next := &Reader{path: reader.path, sourceFile: reader.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: reader.encryption, resources: reader.resources}
+	next := &Reader{path: reader.path, sourceFile: reader.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: reader.encryption, resources: reader.resources, compatibility: reader.compatibility}
 	for name := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -893,7 +928,7 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 		if !node.matchesOFD("Signature") {
 			continue
 		}
-		sigFilePath := cleanPackagePath(signatureRefPath(cleanList, node.attr("BaseLoc")))
+		sigFilePath := reader.resolvePackagePath(signatureRefPath(cleanList, node.attr("BaseLoc")))
 		if !validPackagePath(sigFilePath) || versionDeclaredFiles[sigFilePath] {
 			dropPatches = append(dropPatches, editorXMLPatch{start: node.start, end: node.end})
 			continue
@@ -904,7 +939,7 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 				return nil, nil, ctx.Err()
 			}
 			keptCount++
-			if reader.fileNames[sigFilePath] {
+			if reader.hasPackageFile(sigFilePath) {
 				keptFiles[sigFilePath] = true
 			}
 			continue
@@ -917,20 +952,20 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 		}
 		ownValue := ""
 		if sigFile.SignedValue != "" {
-			if p := cleanPackagePath(signatureRefPath(sigFilePath, sigFile.SignedValue)); validPackagePath(p) {
+			if p := reader.resolvePackagePath(signatureRefPath(sigFilePath, sigFile.SignedValue)); validPackagePath(p) {
 				ownValue = p
 			}
 		}
 		ownSeal := ""
 		if sigFile.SignedInfo.Seal.BaseLoc != "" {
-			if p := cleanPackagePath(signatureRefPath(sigFilePath, sigFile.SignedInfo.Seal.BaseLoc)); validPackagePath(p) {
+			if p := reader.resolvePackagePath(signatureRefPath(sigFilePath, sigFile.SignedInfo.Seal.BaseLoc)); validPackagePath(p) {
 				ownSeal = p
 			}
 		}
 		hitsPrimaryRoot := false
 		hitsVersionRoot := false
 		for _, ref := range sigFile.SignedInfo.References.Reference {
-			refPath := cleanPackagePath(signatureRefPath(sigFilePath, ref.FileRef))
+			refPath := reader.resolvePackagePath(signatureRefPath(sigFilePath, ref.FileRef))
 			if !validPackagePath(refPath) || refPath == "OFD.xml" || refPath == cleanList || refPath == sigFilePath || refPath == ownValue || refPath == ownSeal {
 				continue
 			}
@@ -962,10 +997,10 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 		}
 		keptCount++
 		keptFiles[sigFilePath] = true
-		if ownValue != "" && reader.fileNames[ownValue] {
+		if ownValue != "" && reader.hasPackageFile(ownValue) {
 			keptFiles[ownValue] = true
 		}
-		if ownSeal != "" && reader.fileNames[ownSeal] {
+		if ownSeal != "" && reader.hasPackageFile(ownSeal) {
 			keptFiles[ownSeal] = true
 		}
 	}

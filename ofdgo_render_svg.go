@@ -333,6 +333,9 @@ func (r *Renderer) renderSVGContext(ctx context.Context, page *PageContent, writ
 	if err := r.compression.Validate(); err != nil {
 		return SVGResources{}, err
 	}
+	if err := r.compatibility.Validate(); err != nil {
+		return SVGResources{}, err
+	}
 	if r.backends.SVG == nil {
 		return SVGResources{}, fmt.Errorf("svg: %w", ErrBackendUnavailable)
 	}

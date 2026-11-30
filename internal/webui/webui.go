@@ -606,6 +606,7 @@ type businessEngine struct {
 	editorFontOwner  *ofdgo.Editor
 	editorFontFS     *ofdgo.FontFS
 	editorFontSynced bool
+	compatibility    ofdgo.CompatibilityOptions
 }
 
 // pageSearchMatch 保存批量搜索匹配及其零基页面索引
@@ -1300,6 +1301,7 @@ func (s *session) document(index int) (*session, error) {
 		return nil, err
 	}
 	ofdgo.WithRenderBackends(s.Renderer.Backends())(next.Renderer)
+	next.Renderer.SetCompatibility(s.Renderer.Compatibility())
 	next.fontFS = s.fontFS
 	if next.fontFS != nil {
 		next.Renderer.SetFontFS(next.fontFS)
@@ -1350,6 +1352,7 @@ func (s *session) documentVersion(id string) (*session, error) {
 		return nil, err
 	}
 	ofdgo.WithRenderBackends(s.Renderer.Backends())(next.Renderer)
+	next.Renderer.SetCompatibility(s.Renderer.Compatibility())
 	next.fontFS = s.fontFS
 	if next.fontFS != nil {
 		next.Renderer.SetFontFS(next.fontFS)
@@ -1479,6 +1482,7 @@ func (s *session) cloneRendererWithBackend(name string) (ofdgo.Renderer, bool, e
 		ofdgo.WithAnnotations(s.Renderer.RenderAnnotations()),
 		ofdgo.WithCompression(s.Renderer.Compression()),
 		ofdgo.WithRenderBackends(backends),
+		ofdgo.WithRenderCompatibility(s.Renderer.Compatibility()),
 		ofdgo.WithFontDirs(dirs...),
 		ofdgo.WithFontFS(sources...),
 	)
@@ -2143,7 +2147,7 @@ func (e *businessEngine) detectDocumentFormat(args []platformValue) (any, error)
 		return nil, err
 	}
 	defer input.Close()
-	return ofdgo.DetectFormat(input)
+	return ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
 }
 
 // clearPDF 释放当前标签的未完成转换和输入
@@ -2252,9 +2256,13 @@ func (e *businessEngine) openPDF(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sessionOptions := openOptions{Fonts: fonts, RenderAnnotations: args[3].Bool()}
+	sessionOptions := openOptions{
+		Fonts:             fonts,
+		RenderAnnotations: args[3].Bool(),
+		RendererOptions:   []ofdgo.RendererOption{ofdgo.WithRenderCompatibility(e.compatibility)},
+	}
 	if lazyFontFS != nil {
-		sessionOptions.RendererOptions = []ofdgo.RendererOption{ofdgo.WithFontFS(lazyFontFS)}
+		sessionOptions.RendererOptions = append(sessionOptions.RendererOptions, ofdgo.WithFontFS(lazyFontFS))
 	}
 	nextSession, err := newSession(reader, sessionOptions)
 	if err != nil {
@@ -2302,6 +2310,7 @@ func (e *businessEngine) replacePDFReader(reader *ofdgo.Reader) error {
 	ofdgo.WithFontDirs(dirs...)(next.Renderer)
 	ofdgo.WithFontFS(sources...)(next.Renderer)
 	ofdgo.WithRenderBackends(previous.Renderer.Backends())(next.Renderer)
+	next.Renderer.SetCompatibility(previous.Renderer.Compatibility())
 	if e.pdf != nil && e.pdf.operation != nil {
 		next.ctx = e.pdf.operation
 	} else {
@@ -2416,7 +2425,7 @@ func (e *businessEngine) checkDocument(name string) error {
 	switch name {
 	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview":
 		return nil
-	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoPDFContext", "ofdgoOpenPDF", "ofdgoOpen", "ofdgoLoadPDF", "ofdgoConfigure", "ofdgoDocumentInfo", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF":
+	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoPDFContext", "ofdgoOpenPDF", "ofdgoOpen", "ofdgoLoadPDF", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF":
 		return nil
 	default:
 		return ofdgo.ErrIncompleteDocument
@@ -2640,15 +2649,24 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		return nil, err
 	}
 	options := ofdgo.ConvertOptions{
-		Resources: e.resources,
-		Format:    settings.Get("format").String(), PageRange: settings.Get("pages").String(),
+		Resources:       e.resources,
+		Format:          settings.Get("format").String(),
+		PageRange:       settings.Get("pages").String(),
 		Pool:            e.conversionPool,
 		SkipUnchanged:   true,
 		Backends:        &backends,
+		Compatibility:   e.compatibility,
 		RendererOptions: []ofdgo.RendererOption{ofdgo.WithDPI(settings.Get("dpi").Float())},
 		OnProgress: func(progress ofdgo.ConvertProgress) error {
 			return awaitExport(args[4], progress.Stage, progress.Completed, progress.Total)
 		},
+	}
+	if value := settings.Get("compatibility"); !value.IsNull() && !value.IsUndefined() {
+		compat, err := e.compatibilityFromJS(value)
+		if err != nil {
+			return nil, err
+		}
+		options.Compatibility = compat
 	}
 	if value := settings.Get("fontMode"); value.Type() == platformTypeNumber {
 		mode := value.Int()
@@ -2806,7 +2824,19 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 		return nil, err
 	}
 	renderAnnotations := args[2].Bool()
-	options := openOptions{Fonts: fonts, RenderAnnotations: renderAnnotations, ReaderOptions: []ofdgo.ReaderOption{ofdgo.WithResources(e.resources)}}
+	compat := e.compatibility
+	if len(args) > 4 && !args[4].IsNull() && !args[4].IsUndefined() {
+		compat, err = e.compatibilityFromJS(args[4])
+		if err != nil {
+			return nil, err
+		}
+		e.compatibility = compat
+	}
+	options := openOptions{
+		Fonts:             fonts,
+		RenderAnnotations: renderAnnotations,
+		ReaderOptions:     []ofdgo.ReaderOption{ofdgo.WithResources(e.resources), ofdgo.WithCompatibility(compat)},
+	}
 	if len(args) > 3 && !args[3].IsNull() && !args[3].IsUndefined() {
 		credentials, err := e.credentialsFromJS(args[3])
 		if err != nil {
@@ -2867,6 +2897,140 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 		e.currentSession.textCache.Clear()
 	}
 	return e.currentSession.summary(nil), nil
+}
+
+// sameCompatibility 比较两组非标准兼容选项在语义上是否等价
+// 入参: a 第一组非标准兼容选项, b 第二组非标准兼容选项
+// 返回: bool 语义是否相同
+func sameCompatibility(a, b ofdgo.CompatibilityOptions) bool {
+	if a.StampOpacity == 100 {
+		a.StampOpacity = 0
+	}
+	if b.StampOpacity == 100 {
+		b.StampOpacity = 0
+	}
+	return a == b
+}
+
+// compatibilityFromJS 解析并校验来自前端的非标准兼容选项
+// 入参: value 前端兼容配置对象
+// 返回: ofdgo.CompatibilityOptions 非标准兼容选项, error 参数错误
+func (e *businessEngine) compatibilityFromJS(value platformValue) (ofdgo.CompatibilityOptions, error) {
+	var opts ofdgo.CompatibilityOptions
+	if value.IsNull() || value.IsUndefined() {
+		return opts, nil
+	}
+	if v := value.Get("ignorePathCase"); v.Type() == platformTypeBoolean {
+		opts.IgnorePathCase = v.Bool()
+	}
+	if v := value.Get("relaxImageMask"); v.Type() == platformTypeBoolean {
+		opts.RelaxImageMask = v.Bool()
+	}
+	if v := value.Get("transparentStampBackground"); v.Type() == platformTypeBoolean {
+		opts.TransparentStampBackground = v.Bool()
+	}
+	if v := value.Get("stampOpacity"); v.Type() == platformTypeNumber {
+		opts.StampOpacity = v.Int()
+	}
+	if err := opts.Validate(); err != nil {
+		return ofdgo.CompatibilityOptions{}, err
+	}
+	return opts, nil
+}
+
+// setCompatibility 更新引擎当前的非标准兼容选项并按需重开会话或清理渲染缓存
+// 入参: args 浏览器参数
+// 返回: any 是否重载及更新后的文档摘要, error 参数错误
+func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
+	var opts ofdgo.CompatibilityOptions
+	if len(args) > 0 {
+		var err error
+		opts, err = e.compatibilityFromJS(args[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	prev := e.compatibility
+	e.compatibility = opts
+	if sameCompatibility(prev, opts) {
+		return map[string]any{"reloaded": false}, nil
+	}
+	e.closeSaveSnapshot()
+	_, _ = e.discardPrint(nil)
+	pathCaseChanged := prev.IgnorePathCase != opts.IgnorePathCase
+	if pathCaseChanged && e.pendingImport != nil {
+		e.clearImport()
+	}
+	s := e.currentSession
+	if s == nil {
+		return map[string]any{"reloaded": false}, nil
+	}
+	if e.pdf != nil {
+		s.Reader.SetCompatibility(opts)
+		s.Renderer.SetCompatibility(opts)
+		s.Renderer.ClearCache()
+		return map[string]any{"reloaded": false}, nil
+	}
+	if pathCaseChanged && s.input != nil && !s.editing && e.currentEditor == nil && s.editor == nil && !s.Reader.Encryption().Encrypted {
+		docIndex := s.Reader.DocumentIndex()
+		versionID, _ := s.Reader.DocumentVersionID()
+		backends := s.Renderer.Backends()
+		renderAnnotations := s.Renderer.RenderAnnotations()
+		fontFS := s.fontFS
+		reader, err := ofdgo.NewReaderContext(e.operationContext(), s.input, ofdgo.WithResources(e.resources), ofdgo.WithCompatibility(opts))
+		if err == nil {
+			if docIndex > 0 && docIndex < reader.DocumentCount() {
+				if nextReader, docErr := reader.Document(docIndex); docErr == nil {
+					_ = reader.Close()
+					reader = nextReader
+				}
+			}
+			if versionID != "" {
+				if verReader, verErr := reader.DocumentVersion(versionID); verErr == nil {
+					_ = reader.Close()
+					reader = verReader
+				}
+			}
+			nextSession, sessErr := newSession(reader, openOptions{RenderAnnotations: renderAnnotations})
+			if sessErr == nil {
+				ofdgo.WithRenderBackends(backends)(nextSession.Renderer)
+				nextSession.Renderer.SetCompatibility(opts)
+				if fontFS != nil {
+					nextSession.fontFS = fontFS
+					nextSession.Renderer.SetFontFS(fontFS)
+				}
+				input := s.input
+				s.input = nil
+				_ = s.close()
+				nextSession.input = input
+				e.currentSession = nextSession
+				return map[string]any{"reloaded": true, "doc": nextSession.summary(nil)}, nil
+			}
+			_ = reader.Close()
+		}
+	}
+	s.Reader.SetCompatibility(opts)
+	s.Renderer.SetCompatibility(opts)
+	s.Renderer.ClearCache()
+	s.pageCache = newSharedPageCache(sessionPageCacheBytes)
+	if s.textCache != nil {
+		s.textCache.Clear()
+	}
+	s.svgFonts = make(map[string][]byte)
+	if e.currentEditor != nil {
+		e.currentEditor.SetCompatibility(opts)
+	}
+	if s.editor != nil && s.editor != e.currentEditor {
+		s.editor.SetCompatibility(opts)
+	}
+	if pathCaseChanged {
+		s.signaturesRead = false
+		s.signatures = nil
+		s.signatureError = nil
+		s.fontsRead = false
+		s.fontScan = nil
+	}
+	return map[string]any{"reloaded": false}, nil
 }
 
 // documentInfo 获取字体统计和验签结果，首个参数为true时分批扫描
@@ -6993,7 +7157,7 @@ func (e *businessEngine) importObjects(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer input.Close()
-	reader, err := ofdgo.NewReader(input)
+	reader, err := ofdgo.NewReader(input, ofdgo.WithCompatibility(e.compatibility))
 	if err != nil {
 		return nil, err
 	}
@@ -7486,7 +7650,7 @@ func (e *businessEngine) loadImport(args []platformValue) (any, error) {
 		}
 	}()
 	var options []ofdgo.ReaderOption
-	options = append(options, ofdgo.WithResources(e.resources), ofdgo.WithCloser(input))
+	options = append(options, ofdgo.WithResources(e.resources), ofdgo.WithCloser(input), ofdgo.WithCompatibility(e.compatibility))
 	if len(args) > 1 && !args[1].IsNull() && !args[1].IsUndefined() {
 		credentials, err := e.credentialsFromJS(args[1])
 		if err != nil {
@@ -8790,7 +8954,10 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 	if err != nil {
 		return editorInfo{}, err
 	}
-	opts := openOptions{RenderAnnotations: annotations}
+	opts := openOptions{
+		RenderAnnotations: annotations,
+		RendererOptions:   []ofdgo.RendererOption{ofdgo.WithRenderCompatibility(e.compatibility)},
+	}
 	if e.currentSession != nil {
 		opts.RendererOptions = append(opts.RendererOptions, ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends()))
 		if e.currentSession.fontFS != nil {
@@ -9459,6 +9626,7 @@ func (e *businessEngine) verifySignatures(args []platformValue) (any, error) {
 			Certificates:                slices.Concat(files["certificates"], files["roots"]), Required: policy.RequireRevocation, VerifyTime: verifyTime,
 		}))
 	}
+	options = append(options, ofdgo.WithSignatureCompatibility(e.compatibility))
 	reports, err := e.currentSession.Reader.VerifyDocumentSignaturesContext(e.operationContext(), e.currentSession.Reader.DocumentIndex(), options...)
 	if err != nil {
 		return nil, err
@@ -9572,7 +9740,10 @@ func (e *businessEngine) previewSignatureSeal(args []platformValue) (any, error)
 		}
 		pages = append(pages, map[string]any{"index": index, "width": box.W, "height": box.H})
 	}
-	rendererOpts := []ofdgo.RendererOption{ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends())}
+	rendererOpts := []ofdgo.RendererOption{
+		ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends()),
+		ofdgo.WithRenderCompatibility(e.currentSession.Renderer.Compatibility()),
+	}
 	if e.currentSession.fontFS != nil {
 		rendererOpts = append(rendererOpts, ofdgo.WithFontFS(e.currentSession.fontFS))
 	}
@@ -10119,6 +10290,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoPackFiles":              e.packFiles,
 		"ofdgoOutputFormats":          func([]platformValue) (any, error) { return ofdgo.OutputFormats(), nil },
 		"ofdgoConfigure":              e.configureDocument,
+		"ofdgoSetCompatibility":       e.setCompatibility,
 		"ofdgoDocumentInfo":           e.documentInfo,
 		"ofdgoEditorInfo":             e.editorState,
 		"ofdgoVerifySignatures":       e.verifySignatures,
@@ -11154,7 +11326,7 @@ func (s *session) signatureInfosContext(ctx context.Context) ([]signatureInfo, e
 	if s.signaturesRead {
 		return s.signatures, s.signatureError
 	}
-	reports, err := s.Reader.VerifyDocumentSignaturesContext(ctx, s.Reader.DocumentIndex())
+	reports, err := s.Reader.VerifyDocumentSignaturesContext(ctx, s.Reader.DocumentIndex(), ofdgo.WithSignatureCompatibility(s.Renderer.Compatibility()))
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err

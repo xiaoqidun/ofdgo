@@ -108,6 +108,7 @@ type readerOptions struct {
 	documentIndex    int
 	hasDocumentIndex bool
 	versionID        *string
+	compatibility    CompatibilityOptions
 }
 
 // encryptionLease 管理加密策略口令缓冲的原子引用计数并在末次释放时清零

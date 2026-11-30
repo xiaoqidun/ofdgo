@@ -168,6 +168,7 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 		return seen, queued, ctx.Err()
 	}
 	add := func(name string, kind int) {
+		name = r.resolvePackagePath(name)
 		seen[name] = true
 		if kind == packageReferenceXML && !queued[name] {
 			queued[name] = true
@@ -240,7 +241,7 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 		}
 		actual := queue[0]
 		queue = queue[1:]
-		if !r.fileNames[actual] {
+		if !r.hasPackageFile(actual) {
 			continue
 		}
 		cleanActual := cleanPackagePath(actual)

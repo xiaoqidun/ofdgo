@@ -76,6 +76,10 @@ type Renderer struct {
 	patternPage           *Matrix
 	transparentEdges      map[image.Image]transparentEdgeResult
 	transparentBackground bool
+	compatibility         CompatibilityOptions
+	renderingStamp        bool
+	stampBox              Box
+	stampBgPending        bool
 }
 
 // RendererOption 渲染器配置选项
@@ -291,7 +295,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	}
 	maps.Copy(reader.drawParamCache, drawParams)
 	maps.Copy(reader.compositeGraphicUnitCache, composites)
-	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithCompression(r.compression), WithTransparentBackground(r.transparentBackground), WithSVGPathMerge(r.svgPathMerge), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
+	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithCompression(r.compression), WithRenderCompatibility(r.compatibility), WithTransparentBackground(r.transparentBackground), WithSVGPathMerge(r.svgPathMerge), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
 	next.ownsReader = true
 	next.rasterDisabled = r.rasterDisabled
 	next.decodeImages = r.decodeImages
@@ -607,6 +611,7 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	opts := []RendererOption{
 		WithDPI(r.dpi),
 		WithAnnotations(r.renderAnnotations),
+		WithRenderCompatibility(r.compatibility),
 		WithSVGPathMerge(r.svgPathMerge),
 		WithRenderBackends(r.backends),
 	}

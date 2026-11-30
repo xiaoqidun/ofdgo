@@ -128,7 +128,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 	if resources == nil {
 		resources = reader.resources
 	}
-	view := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), resources: resources}
+	view := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), resources: resources, compatibility: reader.compatibility}
 	if view.files == nil {
 		view.files = make(map[string][]byte)
 	}

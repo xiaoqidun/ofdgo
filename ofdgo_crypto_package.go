@@ -55,6 +55,7 @@ type encryptedPackageSource struct {
 	entryLimit int64
 	entries    map[string]encryptedEntrySpec
 	plain      map[string]*zip.File
+	lower      map[string]string
 	keys       *encryptedKeyPool
 }
 
@@ -274,10 +275,10 @@ func readDecryptNode(node decryptNode, provider CryptoProvider, name string, lim
 	return data, nil
 }
 
-// encryptionNode 按ST_Loc规则及大小写敏感路径查找加密条目节点
-// 入参: nodes 包内节点映射, base 基准XML路径, name 引用路径
+// encryptionNode 按路径规则查找加密条目节点，可选启用忽略大小写唯一回退
+// 入参: nodes 包内节点映射, base 基准XML路径, name 引用路径, ignoreCase 是否启用忽略路径大小写兼容
 // 返回: decryptNode 节点, string 实际路径, error 错误信息
-func encryptionNode(nodes map[string]decryptNode, base, name string) (decryptNode, string, error) {
+func encryptionNode(nodes map[string]decryptNode, base, name string, ignoreCase bool) (decryptNode, string, error) {
 	name = encryptionPath(base, name)
 	if !validPackagePath(name) {
 		return decryptNode{}, "", fmt.Errorf("invalid encryption path: %q", name)
@@ -285,7 +286,30 @@ func encryptionNode(nodes map[string]decryptNode, base, name string) (decryptNod
 	if node, ok := nodes[name]; ok {
 		return node, name, nil
 	}
+	if ignoreCase {
+		if actual, ok := resolveDecryptNodeKey(nodes, name); ok {
+			return nodes[actual], actual, nil
+		}
+	}
 	return decryptNode{}, "", fmt.Errorf("missing encrypted entry: %s", name)
+}
+
+// resolveDecryptNodeKey 在解密节点映射中按唯一忽略大小写匹配实际条目路径
+// 入参: nodes 节点映射, name 规范化逻辑路径
+// 返回: string 唯一实际路径, bool 是否命中
+func resolveDecryptNodeKey(nodes map[string]decryptNode, name string) (string, bool) {
+	lower := strings.ToLower(name)
+	match := ""
+	for candidate := range nodes {
+		if strings.ToLower(candidate) != lower {
+			continue
+		}
+		if match != "" && match != candidate {
+			return "", false
+		}
+		match = candidate
+	}
+	return match, match != ""
 }
 
 // encodeWrapIVParams 构造仅含独立密钥包装初始向量参数的扩展节点
@@ -858,27 +882,20 @@ func encryptionPath(base, loc string) string {
 }
 
 // preserveInnerEncryptionRecord 保留全包解密层尚未处理的更内层加密元数据及明文映射引用的密文和条目种子节点
-// 入参: dst 下一轮节点表, nodes 当前节点表, decrypted 本层解密节点表, record 更内层加密记录, provider 密码提供者, limit 单条目解压上限
+// 入参: dst 下一轮节点表, nodes 当前节点表, decrypted 本层解密节点表, record 更内层加密记录, provider 密码提供者, limit 单条目解压上限, ignoreCase 是否启用忽略路径大小写兼容
 // 返回: bool 内层映射表是否已按明文XML完整解析
-func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode, record encryptionRecord, provider CryptoProvider, limit int64) bool {
+func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode, record encryptionRecord, provider CryptoProvider, limit int64, ignoreCase bool) bool {
 	for _, meta := range []string{record.Seed, record.Entries} {
-		metaName := encryptionPath("Encryptions.xml", meta)
-		if validPackagePath(metaName) {
-			if metaNode, ok := nodes[metaName]; ok {
-				dst[metaName] = metaNode
-			}
+		if metaNode, metaName, err := encryptionNode(nodes, "Encryptions.xml", meta, ignoreCase); err == nil {
+			dst[metaName] = metaNode
 		}
 	}
-	entriesName := encryptionPath("Encryptions.xml", record.Entries)
-	if !validPackagePath(entriesName) {
-		return false
-	}
-	entriesNode, ok := decrypted[entriesName]
-	if !ok {
-		entriesNode, ok = nodes[entriesName]
-	}
-	if !ok {
-		return false
+	entriesNode, entriesName, err := encryptionNode(decrypted, "Encryptions.xml", record.Entries, ignoreCase)
+	if err != nil {
+		entriesNode, entriesName, err = encryptionNode(nodes, "Encryptions.xml", record.Entries, ignoreCase)
+		if err != nil {
+			return false
+		}
 	}
 	entriesData, err := readDecryptNode(entriesNode, provider, entriesName, limit)
 	if err != nil {
@@ -893,11 +910,8 @@ func preserveInnerEncryptionRecord(dst, nodes, decrypted map[string]decryptNode,
 			if strings.TrimSpace(ref) == "" {
 				continue
 			}
-			refName := encryptionPath(entriesName, ref)
-			if validPackagePath(refName) {
-				if refNode, exists := nodes[refName]; exists {
-					dst[refName] = refNode
-				}
+			if refNode, refName, refErr := encryptionNode(nodes, entriesName, ref, ignoreCase); refErr == nil {
+				dst[refName] = refNode
 			}
 		}
 	}
@@ -920,6 +934,68 @@ func (s *encryptedPackageSource) clearKeys() {
 			clear(spec.layers[i].key)
 		}
 	}
+}
+
+// buildLower 构建加密源只读小写路径映射，同名大小写冲突条目记为歧义哨兵
+func (s *encryptedPackageSource) buildLower() {
+	if s == nil {
+		return
+	}
+	lower := make(map[string]string, len(s.plain)+len(s.entries))
+	for name := range s.plain {
+		recordLowerPath(lower, name)
+	}
+	for name := range s.entries {
+		recordLowerPath(lower, name)
+	}
+	s.lower = lower
+}
+
+// resolve 按逻辑路径解析加密源内的实际条目路径，精确匹配优先
+// 入参: name 包内路径, ignoreCase 是否允许唯一忽略大小写回退
+// 返回: string 实际路径, bool 是否命中
+func (s *encryptedPackageSource) resolve(name string, ignoreCase bool) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	clean := cleanPackagePath(name)
+	if _, ok := s.plain[clean]; ok {
+		return clean, true
+	}
+	if _, ok := s.entries[clean]; ok {
+		return clean, true
+	}
+	if !ignoreCase {
+		return "", false
+	}
+	lower := strings.ToLower(clean)
+	if s.lower != nil {
+		actual, ok := s.lower[lower]
+		if ok && actual != ambiguousLowerPath {
+			return actual, true
+		}
+		return "", false
+	}
+	match := ""
+	for candidate := range s.plain {
+		if strings.ToLower(candidate) != lower {
+			continue
+		}
+		if match != "" && match != candidate {
+			return "", false
+		}
+		match = candidate
+	}
+	for candidate := range s.entries {
+		if strings.ToLower(candidate) != lower {
+			continue
+		}
+		if match != "" && match != candidate {
+			return "", false
+		}
+		match = candidate
+	}
+	return match, match != ""
 }
 
 // has 判断逻辑路径是否存在于加密包映射中
@@ -978,6 +1054,9 @@ func (s *encryptedPackageSource) filter(keep map[string]bool) *encryptedPackageS
 			next.plain[name] = f
 		}
 	}
+	if s.lower != nil {
+		next.buildLower()
+	}
 	return next
 }
 
@@ -1004,6 +1083,9 @@ func (s *encryptedPackageSource) omit(drop map[string]bool) *encryptedPackageSou
 		if !drop[name] {
 			next.plain[name] = f
 		}
+	}
+	if s.lower != nil {
+		next.buildLower()
 	}
 	return next
 }
@@ -1224,7 +1306,11 @@ func (r *Reader) openContext(ctx context.Context, options []ReaderOption) (err e
 			option(&settings)
 		}
 	}
+	if err := settings.compatibility.Validate(); err != nil {
+		return err
+	}
 	r.resources = settings.resources
+	r.compatibility = settings.compatibility
 	if settings.provider == nil {
 		settings.provider = GMCryptoProvider{}
 	}
@@ -1242,7 +1328,7 @@ func (r *Reader) openContext(ctx context.Context, options []ReaderOption) (err e
 	if err := r.indexPackageContext(ctx); err != nil {
 		return err
 	}
-	encrypted := r.fileNames["Encryptions.xml"]
+	encrypted := r.hasPackageFile("Encryptions.xml")
 	if encrypted {
 		if err := r.decryptPackageContext(ctx, settings); err != nil {
 			return err
@@ -1278,7 +1364,9 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data, err := r.readFileViewContext(ctx, "Encryptions.xml")
+	ignoreCase := settings.compatibility.IgnorePathCase
+	encListPath := r.resolvePackagePath("Encryptions.xml")
+	data, err := r.readFileViewContext(ctx, encListPath)
 	if err != nil {
 		return err
 	}
@@ -1336,7 +1424,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			return err
 		}
 		record := list.Records[i]
-		seedNode, seedName, err := encryptionNode(nodes, "Encryptions.xml", record.Seed)
+		seedNode, seedName, err := encryptionNode(nodes, "Encryptions.xml", record.Seed, ignoreCase)
 		if err != nil {
 			return err
 		}
@@ -1352,7 +1440,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		if err != nil {
 			return err
 		}
-		mapNode, mapName, err := encryptionNode(nodes, "Encryptions.xml", record.Entries)
+		mapNode, mapName, err := encryptionNode(nodes, "Encryptions.xml", record.Entries, ignoreCase)
 		var entries encryptionEntries
 		if err == nil {
 			mapData, readErr := readDecryptNode(mapNode, settings.provider, mapName, limit)
@@ -1375,6 +1463,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		}
 		decrypted := make(map[string]decryptNode, len(entries.Entries))
 		used := make(map[string]bool, len(entries.Entries))
+		consumedEnc := make([]string, 0, len(entries.Entries))
 		extraSeeds := make(map[string]bool)
 		seedCache := make(map[string]cachedEntrySeed)
 		canInherit := true
@@ -1402,7 +1491,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			if entrySeedName != "" && entrySeedName != seedName {
 				cached, found := seedCache[entrySeedName]
 				if !found {
-					entrySeedNode, extraSeed, seedErr := encryptionNode(nodes, mapName, entry.Seed)
+					entrySeedNode, extraSeed, seedErr := encryptionNode(nodes, mapName, entry.Seed, ignoreCase)
 					var entrySeedData []byte
 					if seedErr == nil {
 						entrySeedData, seedErr = readDecryptNode(entrySeedNode, settings.provider, extraSeed, limit)
@@ -1435,7 +1524,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 				}
 				entryKey, entryIV = cached.key, cached.iv
 			}
-			srcNode, _, err := encryptionNode(nodes, mapName, entry.EncryptedPath)
+			srcNode, actualEncPath, err := encryptionNode(nodes, mapName, entry.EncryptedPath, ignoreCase)
 			if err != nil {
 				clear(key)
 				for _, item := range seedCache {
@@ -1443,6 +1532,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 				}
 				return ErrInvalidCredentials
 			}
+			consumedEnc = append(consumedEnc, actualEncPath)
 			if isDefaultProvider && len(srcNode.layers) == 0 && srcNode.file != nil {
 				if srcNode.file.UncompressedSize64 == 0 || srcNode.file.UncompressedSize64%sm4.BlockSize != 0 {
 					clear(key)
@@ -1464,8 +1554,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		for _, item := range seedCache {
 			clear(item.key)
 		}
-		for _, entry := range entries.Entries {
-			encPath := encryptionPath(mapName, entry.EncryptedPath)
+		for _, encPath := range consumedEnc {
 			delete(nodes, encPath)
 			delete(outerDecrypted, encPath)
 		}
@@ -1481,7 +1570,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			nextNodes := make(map[string]decryptNode, len(decrypted)+len(outerDecrypted))
 			resolvedInner := true
 			for j := 0; j < i; j++ {
-				if !preserveInnerEncryptionRecord(nextNodes, nodes, decrypted, list.Records[j], settings.provider, limit) {
+				if !preserveInnerEncryptionRecord(nextNodes, nodes, decrypted, list.Records[j], settings.provider, limit, ignoreCase) {
 					resolvedInner = false
 				}
 			}
@@ -1509,6 +1598,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	if deferredScopeAll {
 		nodes = outerDecrypted
 	}
+	delete(nodes, encListPath)
 	delete(nodes, "Encryptions.xml")
 	src := &encryptedPackageSource{
 		provider:   settings.provider,
@@ -1549,6 +1639,9 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		rawFiles[name] = plain
 	}
 	if len(src.entries) != 0 || len(src.plain) != 0 {
+		if ignoreCase {
+			src.buildLower()
+		}
 		src.keys = newEncryptedKeyPool(poolKeys)
 		state.source = src
 		r.encrypted = src

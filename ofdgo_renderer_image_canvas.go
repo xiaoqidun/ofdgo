@@ -159,14 +159,15 @@ func (r *Renderer) renderImage(ctx *canvas.Context, obj ImageObject, pageH float
 	}
 	var img image.Image
 	pdfOutput, isPDF := ctx.Renderer.(*pdfRenderer)
-	if isPDF {
+	transparentStamp := r.renderingStamp && r.compatibility.TransparentStampBackground
+	if isPDF && !transparentStamp {
 		if raw := pdfOutput.rawImageResource(r, obj); raw != nil {
 			img = raw
 		}
 	}
 	var effectKey imageEffectKey
 	hasEffectKey := false
-	if img == nil && !isPDF && r.decodeImages && obj.ImageMask == "" && r.pageContext != nil && r.reader != nil {
+	if img == nil && !isPDF && !transparentStamp && r.decodeImages && obj.ImageMask == "" && r.pageContext != nil && r.reader != nil {
 		if pf, ok := r.pageContext.Value(pageImagePrefetchKey{}).(*pageImagePrefetch); ok && pf != nil && len(pf.byPath) > 0 {
 			primary := obj.ResourceID
 			if obj.Substitution != "" && !sameResourceID(obj.Substitution, obj.ResourceID) && (r.printing || r.dpi >= 300) {

@@ -1,0 +1,158 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ofdgo
+
+import "fmt"
+
+// CompatibilityOptions 配置非标准兼容选项，零值严格遵循标准
+// IgnorePathCase在精确路径未命中且忽略大小写匹配唯一时回退至实际包内路径
+// RelaxImageMask放宽图像蒙版的尺寸一致性与格式限制
+// TransparentStampBackground将印章的白色背景转换为透明
+// StampOpacity设置印章整体不透明度百分比(1至100)，0或100保持原始不透明度
+type CompatibilityOptions struct {
+	IgnorePathCase             bool `json:"ignorePathCase,omitempty"`
+	RelaxImageMask             bool `json:"relaxImageMask,omitempty"`
+	TransparentStampBackground bool `json:"transparentStampBackground,omitempty"`
+	StampOpacity               int  `json:"stampOpacity,omitempty"`
+}
+
+// Validate 检查非标准兼容选项的参数范围
+// 返回: error 参数错误
+func (o CompatibilityOptions) Validate() error {
+	if o.StampOpacity < 0 || o.StampOpacity > 100 {
+		return fmt.Errorf("compatibility stamp opacity must be between 0 and 100")
+	}
+	return nil
+}
+
+// normalized 归一化合法默认取值，将100%与零值统一便于比较和缓存隔离
+// 返回: CompatibilityOptions 归一化后的非标准兼容选项
+func (o CompatibilityOptions) normalized() CompatibilityOptions {
+	if o.StampOpacity == 100 {
+		o.StampOpacity = 0
+	}
+	return o
+}
+
+// stampAlphaByte 返回印章整体不透明度对应的单字节透明度因子
+// 返回: uint8 不透明度字节(255表示保持原样)
+func (o CompatibilityOptions) stampAlphaByte() uint8 {
+	if o.StampOpacity <= 0 || o.StampOpacity >= 100 {
+		return 255
+	}
+	return uint8((o.StampOpacity*255 + 50) / 100)
+}
+
+// WithCompatibility 设置阅读器及派生编辑器、渲染器与验签默认继承的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: ReaderOption 阅读选项
+func WithCompatibility(options CompatibilityOptions) ReaderOption {
+	return func(settings *readerOptions) { settings.compatibility = options }
+}
+
+// Compatibility 返回阅读器当前的非标准兼容选项
+// 返回: CompatibilityOptions 非标准兼容选项
+func (r *Reader) Compatibility() CompatibilityOptions {
+	if r == nil {
+		return CompatibilityOptions{}
+	}
+	return r.compatibility
+}
+
+// SetCompatibility 同步更新阅读器的非标准兼容选项并在启用路径兼容时按需建立小写索引
+// 入参: options 非标准兼容选项
+func (r *Reader) SetCompatibility(options CompatibilityOptions) {
+	if r == nil {
+		return
+	}
+	r.compatibility = options
+	if options.IgnorePathCase {
+		r.ensureArchiveLower()
+	}
+}
+
+// WithRenderCompatibility 覆盖渲染器使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: RendererOption 渲染选项
+func WithRenderCompatibility(options CompatibilityOptions) RendererOption {
+	return func(r *Renderer) { r.compatibility = options }
+}
+
+// Compatibility 返回渲染器当前的非标准兼容选项
+// 返回: CompatibilityOptions 非标准兼容选项
+func (r *Renderer) Compatibility() CompatibilityOptions {
+	if r == nil {
+		return CompatibilityOptions{}
+	}
+	return r.compatibility
+}
+
+// SetCompatibility 更新渲染器当前的非标准兼容选项并重置受影响的印章会话缓存
+// 入参: options 非标准兼容选项
+func (r *Renderer) SetCompatibility(options CompatibilityOptions) {
+	if r == nil {
+		return
+	}
+	prev := r.compatibility.normalized()
+	r.compatibility = options
+	if prev != options.normalized() {
+		r.resetCompatibilityCaches()
+	}
+}
+
+// resetCompatibilityCaches 清理渲染器中依赖非标准兼容选项的局部印章与后端状态缓存
+func (r *Renderer) resetCompatibilityCaches() {
+	if r.backendStates == nil {
+		return
+	}
+	if state, ok := r.backendStates[DefaultBackend{}].(*canvasBackendState); ok && state != nil {
+		clear(state.stampSessions)
+	}
+	delete(r.backendStates, stampContentStateKey{})
+}
+
+// Compatibility 返回编辑器当前的非标准兼容选项
+// 返回: CompatibilityOptions 非标准兼容选项
+func (e *Editor) Compatibility() CompatibilityOptions {
+	if e == nil {
+		return CompatibilityOptions{}
+	}
+	return e.compatibility
+}
+
+// SetCompatibility 更新编辑器及其源阅读器快照使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+func (e *Editor) SetCompatibility(options CompatibilityOptions) {
+	if e == nil {
+		return
+	}
+	e.compatibility = options
+	if e.source != nil && e.source.reader != nil {
+		e.source.reader.SetCompatibility(options)
+	}
+	if e.ownedReader != nil {
+		e.ownedReader.SetCompatibility(options)
+	}
+}
+
+// WithSignatureCompatibility 覆盖单次签名验证使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: SignatureVerifyOption 签名验证选项
+func WithSignatureCompatibility(options CompatibilityOptions) SignatureVerifyOption {
+	return func(o *signatureVerifyOptions) {
+		o.compatibility = options
+		o.hasCompatibility = true
+	}
+}

@@ -370,13 +370,17 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 	failed := make(map[string]bool)
 	for _, ref := range report.References {
 		p := cleanPackagePath(ref.Path)
+		actual := r.resolvePackagePath(p)
 		if ref.Checked && ref.OK && ref.Error == "" {
-			if !failed[p] {
+			if !failed[p] && !failed[actual] {
 				covered[p] = true
+				covered[actual] = true
 			}
 		} else {
 			failed[p] = true
+			failed[actual] = true
 			delete(covered, p)
+			delete(covered, actual)
 		}
 	}
 	for name := range covered {
@@ -393,15 +397,15 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 	}
 	required := make(map[string]bool)
 	for _, name := range o.Policy.RequiredFiles {
-		required[cleanPackagePath(name)] = true
+		required[r.resolvePackagePath(name)] = true
 	}
 	if o.Policy.RequireDocumentCoverage {
 		root := path.Dir(cleanPackagePath(o.DocRoot))
-		cleanList := cleanPackagePath(listPath)
-		contentRequired := map[string]bool{"OFD.xml": true}
+		cleanList := r.resolvePackagePath(listPath)
+		contentRequired := map[string]bool{r.resolvePackagePath("OFD.xml"): true}
 		if r.ofd != nil && o.DocIndex >= 0 && o.DocIndex < len(r.ofd.DocBody) {
 			if cover := strings.TrimSpace(r.ofd.DocBody[o.DocIndex].DocInfo.Cover); cover != "" {
-				coverPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", cover))
+				coverPath := r.resolvePackagePath(resolveResourcePath("OFD.xml", "", cover))
 				if validPackagePath(coverPath) {
 					contentRequired[coverPath] = true
 				}
@@ -415,7 +419,7 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 			docRequired[item] = true
 		}
 		if r.versionInfo != nil && strings.TrimSpace(r.versionInfo.Location) != "" {
-			versionPath := cleanPackagePath(r.versionInfo.Location)
+			versionPath := r.resolvePackagePath(r.versionInfo.Location)
 			if validPackagePath(versionPath) {
 				contentRequired[versionPath] = true
 				docRequired[versionPath] = true
@@ -432,7 +436,7 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 				}
 			} else {
 				for _, ver := range versions {
-					verPath := cleanPackagePath(ver.Location)
+					verPath := r.resolvePackagePath(ver.Location)
 					if validPackagePath(verPath) {
 						docRequired[verPath] = true
 						if err := r.signatureCoverageReferences(ctx, verPath, docRequired); err != nil && report.CoverageError == "" {
@@ -465,7 +469,7 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 			}
 			return parsed, nil
 		}
-		name := cleanPackagePath(signatureRefPath(listPath, report.BaseLoc))
+		name := r.resolvePackagePath(signatureRefPath(listPath, report.BaseLoc))
 		file := sigFile
 		if file == nil {
 			var err error
@@ -482,10 +486,10 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 			excluded[name] = true
 		}
 		if valPath, ok := canExcludeSignatureValue(cleanList, name, file.SignedValue, root, contentRequired, false); ok {
-			excluded[valPath] = true
+			excluded[r.resolvePackagePath(valPath)] = true
 		}
 		if sealPath, ok := canExcludeSignatureSeal(cleanList, name, file.SignedInfo.Seal.BaseLoc, root, contentRequired, false); ok {
-			excluded[sealPath] = true
+			excluded[r.resolvePackagePath(sealPath)] = true
 		}
 		list := sigList
 		if list == nil {
@@ -507,15 +511,15 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 					report.CoverageOK, report.CoverageError = false, err.Error()
 					return
 				}
-				entryPath := cleanPackagePath(signatureRefPath(listPath, entry.BaseLoc))
+				entryPath := r.resolvePackagePath(signatureRefPath(listPath, entry.BaseLoc))
 				if versionScope != nil && !r.versionSignatureMatches(ctx, versionScope, entry) {
 					if validPackagePath(entryPath) && !contentRequired[entryPath] {
 						excluded[entryPath] = true
 						if entryFile, err := loadSigFile(entryPath); err == nil {
-							if valPath := cleanPackagePath(signatureRefPath(entryPath, entryFile.SignedValue)); validPackagePath(valPath) && !contentRequired[valPath] {
+							if valPath := r.resolvePackagePath(signatureRefPath(entryPath, entryFile.SignedValue)); validPackagePath(valPath) && !contentRequired[valPath] {
 								excluded[valPath] = true
 							}
-							if sealPath := cleanPackagePath(signatureRefPath(entryPath, entryFile.SignedInfo.Seal.BaseLoc)); validPackagePath(sealPath) && !contentRequired[sealPath] {
+							if sealPath := r.resolvePackagePath(signatureRefPath(entryPath, entryFile.SignedInfo.Seal.BaseLoc)); validPackagePath(sealPath) && !contentRequired[sealPath] {
 								excluded[sealPath] = true
 							}
 						}
@@ -536,13 +540,15 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 						excluded[entryPath] = true
 					}
 					if valPath, ok := canExcludeSignatureValue(cleanList, entryPath, entryFile.SignedValue, root, contentRequired, true); ok {
-						if !docRequired[valPath] || inSignatureSubdir(valPath, cleanList, entryPath, root, true) {
-							excluded[valPath] = true
+						actualVal := r.resolvePackagePath(valPath)
+						if !docRequired[actualVal] || inSignatureSubdir(valPath, cleanList, entryPath, root, true) {
+							excluded[actualVal] = true
 						}
 					}
 					if sealPath, ok := canExcludeSignatureSeal(cleanList, entryPath, entryFile.SignedInfo.Seal.BaseLoc, root, contentRequired, true); ok {
-						if !docRequired[sealPath] || inSignatureSubdir(sealPath, cleanList, entryPath, root, true) {
-							excluded[sealPath] = true
+						actualSeal := r.resolvePackagePath(sealPath)
+						if !docRequired[actualSeal] || inSignatureSubdir(sealPath, cleanList, entryPath, root, true) {
+							excluded[actualSeal] = true
 						}
 					}
 				}
@@ -612,7 +618,7 @@ func (r *Reader) signatureCoverageReferences(ctx context.Context, root string, r
 		resolved  string
 		structure bool
 	}
-	queue := []string{cleanPackagePath(root)}
+	queue := []string{r.resolvePackagePath(root)}
 	seen := make(map[string]bool)
 	usedIDs := make(map[string]bool)
 	resDeps := make(map[string][]string)
@@ -668,7 +674,7 @@ func (r *Reader) signatureCoverageReferences(ctx context.Context, root string, r
 				if resource {
 					resBase = base
 				}
-				resolved := cleanPackagePath(resolveResourcePath(name, resBase, loc))
+				resolved := r.resolvePackagePath(resolveResourcePath(name, resBase, loc))
 				if !validPackagePath(resolved) {
 					return
 				}

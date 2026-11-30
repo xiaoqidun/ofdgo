@@ -307,7 +307,7 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 		return nil, err
 	}
 	defer reader.Close()
-	next := &Reader{files: make(map[string][]byte, len(reader.files)), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), resources: e.runtimeResources, pdfDestinations: reader.pdfDestinations.clone()}
+	next := &Reader{files: make(map[string][]byte, len(reader.files)), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), resources: e.runtimeResources, pdfDestinations: reader.pdfDestinations.clone(), compatibility: e.compatibility}
 	if reader.encryption != nil {
 		next.encryption = newEncryptionState(cloneEditorData(reader.encryption.info), cloneEncryptionOptions(reader.encryption.options), nil)
 		next.adoptEncryptionHold()
@@ -1786,6 +1786,7 @@ func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
 	}
 	defer reader.Close()
 	selected := NewEditor()
+	selected.SetCompatibility(e.compatibility)
 	selected.SetRenderBackends(e.backends)
 	selected.SetFontDirs(e.fontDirs...)
 	selected.SetFontFS(e.fontFS...)
@@ -1936,7 +1937,7 @@ func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress,
 	if e.source != nil {
 		return e.sourceReader(ctx, progress, syncText)
 	}
-	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, resources: e.runtimeResources}
+	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, resources: e.runtimeResources, compatibility: e.compatibility}
 	pages := maps.Clone(e.previewPages)
 	if pages == nil {
 		pages = make(map[string][]byte)
@@ -1974,7 +1975,7 @@ func (e *Editor) skeletonReader(ctx context.Context) (*Reader, error) {
 	if e.source != nil || len(e.origins) != 0 {
 		return e.readerContext(ctx, nil)
 	}
-	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, resources: e.runtimeResources}
+	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, resources: e.runtimeResources, compatibility: e.compatibility}
 	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
 		r.files[name] = data
 		return nil
@@ -2022,7 +2023,7 @@ func (e *Editor) resourceReader(ctx context.Context) (*Reader, error) {
 	if err := e.validate(); err != nil {
 		return nil, err
 	}
-	r := &Reader{files: make(map[string][]byte), resources: e.runtimeResources}
+	r := &Reader{files: make(map[string][]byte), resources: e.runtimeResources, compatibility: e.compatibility}
 	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
 		r.files[name] = data
 		return nil

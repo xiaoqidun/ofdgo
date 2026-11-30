@@ -862,7 +862,7 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 			safe = false
 		}
 		for name := range dependencies {
-			if !r.fileNames[name] {
+			if !r.hasPackageFile(name) {
 				safe = false
 				break
 			}
@@ -1221,6 +1221,7 @@ func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]
 	}
 	view := r.deriveView(nil, docIndex, nil)
 	view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
+	view.archiveLower = r.archiveLower
 	return view.DocumentVersionsContext(ctx)
 }
 

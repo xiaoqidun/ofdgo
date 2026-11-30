@@ -5512,7 +5512,8 @@ audio.page-media {
 		border-right: 0;
 		border-bottom: 1px solid var(--line);
 	}
-	.appearance-dialog .association-row {
+	.appearance-dialog .association-row,
+	.appearance-dialog .compatibility-row {
 		gap: 8px;
 	}
 }
@@ -5565,6 +5566,64 @@ audio.page-media {
 
 .appearance-heading .form-title {
 	margin: 0;
+}
+
+.compatibility-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	white-space: nowrap;
+}
+
+.compatibility-row + .compatibility-row {
+	margin-top: 12px;
+}
+
+.compatibility-name {
+	width: 6em;
+	flex: none;
+}
+
+.compatibility-options {
+	width: 116px;
+	flex: none;
+}
+
+.compatibility-unit {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: center;
+	width: 116px;
+	height: var(--control-height);
+	padding: 0 8px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-control);
+	background: var(--control-fill);
+	font-variant-numeric: tabular-nums;
+	flex: none;
+}
+
+.compatibility-unit:focus-within {
+	border-color: var(--accent);
+	box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+.compatibility-unit input {
+	width: 100%;
+	min-width: 0;
+	height: 100%;
+	padding: 0;
+	border: 0;
+	outline: 0;
+	background: transparent;
+	color: var(--text);
+	text-align: center;
+}
+
+.compatibility-unit span {
+	margin-left: 4px;
+	color: var(--text-muted);
 }
 
 select:not(:disabled):hover {

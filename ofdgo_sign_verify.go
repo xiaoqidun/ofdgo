@@ -164,17 +164,19 @@ type SignatureVerifyOption func(*signatureVerifyOptions)
 
 // signatureVerifyOptions 签名验证选项
 type signatureVerifyOptions struct {
-	SignCerts    [][]byte
-	TrustCerts   [][]byte
-	VerifyTime   *time.Time
-	Policy       *SignaturePolicy
-	Timestamp    *SignatureTimestampOptions
-	Revocation   *SignatureRevocationOptions
-	DocIndex     int
-	VersionID    string
-	DocRoot      string
-	digestCache  map[[2]string][]byte
-	sigFileCache map[string]*SignatureFile
+	SignCerts        [][]byte
+	TrustCerts       [][]byte
+	VerifyTime       *time.Time
+	Policy           *SignaturePolicy
+	Timestamp        *SignatureTimestampOptions
+	Revocation       *SignatureRevocationOptions
+	DocIndex         int
+	VersionID        string
+	DocRoot          string
+	compatibility    CompatibilityOptions
+	hasCompatibility bool
+	digestCache      map[[2]string][]byte
+	sigFileCache     map[string]*SignatureFile
 }
 
 // WithSignatureCert 添加数字签名验证证书
@@ -1232,6 +1234,13 @@ func (r *Reader) verifyDocumentSignaturesContext(ctx context.Context, index int,
 			opt(&options)
 		}
 	}
+	effectiveCompat := r.compatibility
+	if options.hasCompatibility {
+		if err := options.compatibility.Validate(); err != nil {
+			return nil, err
+		}
+		effectiveCompat = options.compatibility
+	}
 	if options.digestCache == nil {
 		options.digestCache = make(map[[2]string][]byte)
 	}
@@ -1243,11 +1252,13 @@ func (r *Reader) verifyDocumentSignaturesContext(ctx context.Context, index int,
 	var docRoot string
 	var err error
 	sameVersion := r.selectedVersion == nil && selectedVersion == nil || r.selectedVersion != nil && selectedVersion != nil && *r.selectedVersion == *selectedVersion
-	if index == r.documentIndex && sameVersion && r.doc != nil && r.fileIndex != nil && r.fileNames != nil {
+	sameCompat := effectiveCompat.IgnorePathCase == r.compatibility.IgnorePathCase
+	if sameCompat && index == r.documentIndex && sameVersion && r.doc != nil && r.fileIndex != nil && r.fileNames != nil {
 		if r.doc.Signatures == "" {
 			return nil, nil
 		}
 		snapshot := *r
+		snapshot.SetCompatibility(effectiveCompat)
 		docRoot = snapshot.documentRoot
 		if docRoot == "" {
 			docRoot, err = snapshot.DocumentRootContext(ctx)
@@ -1261,8 +1272,12 @@ func (r *Reader) verifyDocumentSignaturesContext(ctx context.Context, index int,
 		view = &snapshot
 	} else {
 		view = r.deriveView(nil, index, selectedVersion)
+		view.SetCompatibility(effectiveCompat)
 		if r.fileIndex != nil && r.fileNames != nil && r.ofd != nil {
 			view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
+			if effectiveCompat.IgnorePathCase {
+				view.ensureArchiveLower()
+			}
 		} else if err := view.initRootContext(ctx); err != nil {
 			return nil, err
 		}
@@ -1662,7 +1677,7 @@ func (r *Reader) verifySignatureReferences(ctx context.Context, sigPath string, 
 		refPath := signatureRefPath(sigPath, ref.FileRef)
 		results[i] = SignatureReferenceVerify{FileRef: ref.FileRef, Path: refPath}
 		if validPackagePath(refPath) {
-			clean := cleanPackagePath(refPath)
+			clean := r.resolvePackagePath(refPath)
 			cleanPaths[i] = clean
 			counts[clean]++
 		}
@@ -1745,7 +1760,7 @@ func (r *Reader) verifySignatureReference(ctx context.Context, sigPath, method s
 		result.Error = fmt.Sprintf("unsupported digest method: %s", method)
 		return result
 	}
-	cleanPath := cleanPackagePath(refPath)
+	cleanPath := r.resolvePackagePath(refPath)
 	cacheKey := [2]string{cleanPath, algKey}
 	var actual []byte
 	if cache != nil {
@@ -1760,7 +1775,7 @@ func (r *Reader) verifySignatureReference(ctx context.Context, sigPath, method s
 		}
 	}
 	if actual == nil {
-		actual, err = r.streamSignatureDigest(ctx, method, refPath)
+		actual, err = r.streamSignatureDigest(ctx, method, cleanPath)
 		if err != nil {
 			result.Error = err.Error()
 			return result

@@ -349,11 +349,12 @@ class BrowserEngine {
 		const current = this.pageSource;
 		const fonts = (source?.fonts || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data} : font);
 		const sameNames = JSON.stringify(source?.fontNames || []) === JSON.stringify(current?.fontNames || []);
+		const sameCompatibility = JSON.stringify(source?.compatibility || null) === JSON.stringify(current?.compatibility || null);
 		const sameFonts = current && fonts.length === current.fonts.length && fonts.every((font, index) => font === current.fonts[index] || font?.data !== undefined && font.name === current.fonts[index]?.name && font.data === current.fonts[index]?.data);
-		if (source && current && source.file === current.file && !!source.pdf === !!current.pdf && (source.document || 0) === current.document && (source.version || "") === current.version && source.annotations === current.annotations && source.revision === current.revision && sameFonts && sameNames) return;
+		if (source && current && source.file === current.file && !!source.pdf === !!current.pdf && (source.document || 0) === current.document && (source.version || "") === current.version && source.annotations === current.annotations && source.revision === current.revision && sameFonts && sameNames && sameCompatibility) return;
 		this.invalidatePages();
 		if (!source || this.closed) return;
-		this.pageSource = {...source, fonts, document:source.document || 0, version:source.version || ""};
+		this.pageSource = {...source, fonts, document:source.document || 0, version:source.version || "", compatibility:source.compatibility ? {...source.compatibility} : null};
 		this.source = {...source, file: source.file instanceof Blob ? source.file : new Blob([source.file])};
 		this.parallelism = engineScheduler.limit;
 	}
@@ -431,6 +432,7 @@ class BrowserEngine {
 		});
 		this.slots.add(slot);
 		slot.ready = ready.then(async () => {
+			if (source.compatibility) await this.callSlot(slot, "ofdgoSetCompatibility", [source.compatibility]);
 			let opened = source.pdf
 				? await this.callSlot(slot, "ofdgoOpenPDF", [source.file, source.fonts, null, source.annotations, source.fontNames])
 				: await this.callSlot(slot, "ofdgoOpen", [source.file, source.fonts, source.annotations]);

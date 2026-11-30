@@ -113,7 +113,12 @@ type Reader struct {
 	stampCanon                map[string]string
 	stampCanonLen             int
 	uncompactedFonts          bool
+	compatibility             CompatibilityOptions
+	archiveLower              map[string]string
 }
+
+// ambiguousLowerPath 标记归档中存在多个仅大小写不同的同名路径
+const ambiguousLowerPath = "\x00"
 
 // pageContentKey 按页面原文或只读归档路径及解析模式区分缓存，不包含文档资源和区域继承
 type pageContentKey struct {
@@ -1758,6 +1763,8 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		maxIDCache:       r.maxIDCache,
 		resources:        r.resources,
 		uncompactedFonts: r.uncompactedFonts,
+		compatibility:    r.compatibility,
+		archiveLower:     r.archiveLower,
 	}
 }
 
@@ -2136,7 +2143,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.fileIndex, r.fileNames = view.fileIndex, view.fileNames
+	r.fileIndex, r.fileNames, r.archiveLower = view.fileIndex, view.fileNames, view.archiveLower
 	if r.zip != nil && r.archiveID == 0 {
 		r.archiveID = nextReaderArchiveID.Add(1)
 	}
@@ -2200,6 +2207,10 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 	}
 	index := make(map[string]*zip.File, count)
 	names := make(map[string]bool, count+len(r.files))
+	var lower map[string]string
+	if r.compatibility.IgnorePathCase {
+		lower = make(map[string]string, count)
+	}
 	if r.zip != nil {
 		for _, f := range r.zip.File {
 			if err := ctx.Err(); err != nil {
@@ -2217,6 +2228,9 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 			}
 			index[name] = f
 			names[name] = true
+			if lower != nil {
+				recordLowerPath(lower, name)
+			}
 		}
 	}
 	for name := range r.files {
@@ -2234,13 +2248,135 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 				return err
 			}
 			names[name] = true
+			if lower != nil {
+				recordLowerPath(lower, name)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.fileIndex, r.fileNames = index, names
+	r.fileIndex, r.fileNames, r.archiveLower = index, names, lower
 	return nil
+}
+
+// recordLowerPath 登记归档条目的小写路径映射，同小写键出现不同路径时标记歧义
+// 入参: lower 小写路径映射表, name 规范化条目路径
+func recordLowerPath(lower map[string]string, name string) {
+	key := strings.ToLower(name)
+	if existing, ok := lower[key]; !ok {
+		lower[key] = name
+	} else if existing != name {
+		lower[key] = ambiguousLowerPath
+	}
+}
+
+// ensureArchiveLower 为已加载的只读归档与加密源按需构建小写路径索引
+func (r *Reader) ensureArchiveLower() {
+	if r.archiveLower != nil {
+		return
+	}
+	src := r.encryptedSource()
+	if len(r.fileIndex) == 0 && src == nil {
+		return
+	}
+	lower := make(map[string]string, len(r.fileIndex))
+	for name := range r.fileIndex {
+		recordLowerPath(lower, name)
+	}
+	if src != nil {
+		for _, name := range src.names() {
+			recordLowerPath(lower, name)
+		}
+	}
+	r.archiveLower = lower
+}
+
+// resolvePackagePath 解析逻辑包内路径对应的实际条目路径，精确匹配优先，忽略大小写仅在匹配唯一时回退
+// 入参: name 包内路径
+// 返回: string 规范化实际路径
+func (r *Reader) resolvePackagePath(name string) string {
+	clean := cleanPackagePath(name)
+	if !validPackagePath(clean) {
+		return clean
+	}
+	if _, ok := r.files[clean]; ok {
+		return clean
+	}
+	if r.memPages[clean] != nil {
+		return clean
+	}
+	if _, ok := r.fileIndex[clean]; ok {
+		return clean
+	}
+	src := r.encryptedSource()
+	if src != nil && src.has(clean) {
+		return clean
+	}
+	if r.fileNames[clean] {
+		return clean
+	}
+	if !r.compatibility.IgnorePathCase {
+		return clean
+	}
+	lower := strings.ToLower(clean)
+	match := ""
+	count := 0
+	record := func(candidate string) {
+		if candidate == "" {
+			return
+		}
+		if candidate == ambiguousLowerPath {
+			count = 2
+			return
+		}
+		if count == 0 {
+			match = candidate
+			count = 1
+		} else if match != candidate {
+			count = 2
+		}
+	}
+	if r.archiveLower != nil {
+		record(r.archiveLower[lower])
+	} else {
+		for candidate := range r.fileIndex {
+			if strings.ToLower(candidate) == lower {
+				record(candidate)
+				if count > 1 {
+					return clean
+				}
+			}
+		}
+		if src != nil {
+			if actual, ok := src.resolve(clean, true); ok {
+				record(actual)
+			}
+		}
+	}
+	if count > 1 {
+		return clean
+	}
+	for candidate := range r.files {
+		if strings.ToLower(candidate) == lower {
+			record(candidate)
+			if count > 1 {
+				return clean
+			}
+		}
+	}
+	for candidate, page := range r.memPages {
+		if page != nil && strings.ToLower(candidate) == lower {
+			record(candidate)
+			if count > 1 {
+				return clean
+			}
+		}
+	}
+	if count == 1 {
+		return match
+	}
+	return clean
 }
 
 // readFile 读取文档内的文件
@@ -2269,14 +2405,14 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	clean := cleanPackagePath(name)
+	clean := r.resolvePackagePath(name)
 	if data, ok := r.files[clean]; ok {
 		return data, nil
 	}
 	if page := r.memPages[clean]; page != nil {
 		return encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
 	}
-	input, err := r.openFile(name)
+	input, err := r.openFile(clean)
 	if err != nil {
 		return nil, err
 	}
@@ -2304,7 +2440,7 @@ func (r *Reader) entryLimit() int64 {
 // 入参: name 文件名
 // 返回: []byte 文件内容, bool 是否借用缓存, error 错误信息
 func (r *Reader) readFileData(name string) ([]byte, bool, error) {
-	name = cleanPackagePath(name)
+	name = r.resolvePackagePath(name)
 	if data, ok := r.files[name]; ok {
 		return data, true, nil
 	}
@@ -2337,7 +2473,7 @@ func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 // 入参: name 文件名
 // 返回: io.ReadCloser 文件流, error 错误信息
 func (r *Reader) openFile(name string) (io.ReadCloser, error) {
-	name = cleanPackagePath(name)
+	name = r.resolvePackagePath(name)
 	if data, ok := r.files[name]; ok {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
@@ -2375,7 +2511,7 @@ func (r *Reader) openFile(name string) (io.ReadCloser, error) {
 // 入参: name 文件路径
 // 返回: *zip.File 压缩包文件, bool 是否存在
 func (r *Reader) packageFile(name string) (*zip.File, bool) {
-	f, ok := r.fileIndex[cleanPackagePath(name)]
+	f, ok := r.fileIndex[r.resolvePackagePath(name)]
 	return f, ok
 }
 
@@ -2383,7 +2519,7 @@ func (r *Reader) packageFile(name string) (*zip.File, bool) {
 // 入参: name 包内路径
 // 返回: bool 是否存在
 func (r *Reader) hasPackageFile(name string) bool {
-	clean := cleanPackagePath(name)
+	clean := r.resolvePackagePath(name)
 	if clean == "" || clean == "." {
 		return false
 	}
@@ -2715,6 +2851,9 @@ func (r *Reader) resourceLocation(name, base, file string) string {
 	location := resolveResourcePath(name, base, file)
 	if location == "" {
 		return ""
+	}
+	if r.compatibility.IgnorePathCase {
+		location = r.resolvePackagePath(location)
 	}
 	root := cleanPackagePath(r.rootDir)
 	if root != "." && strings.HasPrefix(location, root+"/") {

@@ -21,7 +21,7 @@ import (
 	"slices"
 )
 
-// stampContentKey 区分印章内容、物理尺寸、裁剪与字体栅格化精度，不含放置位置
+// stampContentKey 区分印章内容、物理尺寸、裁剪、字体栅格化精度与非标准兼容选项，不含放置位置
 type stampContentKey struct {
 	data          [32]byte
 	kind          string
@@ -30,6 +30,7 @@ type stampContentKey struct {
 	clip          Box
 	clipped       bool
 	annotations   bool
+	compat        CompatibilityOptions
 }
 
 // stampContentState 保存有界的共享签章编译结果及配置
@@ -162,7 +163,7 @@ func (c *semanticCompiler) sharedStamp(stamp Stamp, compile func(*semanticCompil
 		state.resetFonts()
 		r.backendStates[stampContentStateKey{}] = state
 	}
-	key := stampContentKey{data: sha256.Sum256(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: c.page.DPI, clipped: stamp.Clip != nil, annotations: r.renderAnnotations}
+	key := stampContentKey{data: sha256.Sum256(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: c.page.DPI, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, compat: r.compatibility.normalized()}
 	if stamp.Clip != nil {
 		key.clip = *stamp.Clip
 	}
