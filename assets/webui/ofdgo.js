@@ -18,7 +18,7 @@ const TAB_DISPLAY_OPTIONS = [["DocTitle", "文档标题"], ["FileName", "文件�
 const ZOOM_MODE_OPTIONS = [["Default", "默认"], ["FitWidth", "适宽"], ["FitHeight", "适高"], ["FitRect", "区域"], ["Custom", "比例"]];
 const INFO_FIELDS = ["docId", "title", "author", "subject", "abstract", "creationDate", "modDate", "docUsage", "cover", "creator", "creatorVersion"];
 const STATUS = {
-	ready: "选择 OFD、PDF 文件",
+	ready: "选择 OFD、PDF、XPS 文件",
 	opening: "正在打开文档",
 	engine: "正在准备引擎",
 	recovering: "正在恢复引擎",
@@ -797,8 +797,8 @@ function createDocumentState() {
 		ofdBytes: null,
 		sourceFile: null,
 		sourceHandle: null,
-		sourcePDF: false,
-		pdfComplete: false,
+		sourceFormat: "",
+		sourceComplete: false,
 		fileName: "ofdgo.ofd",
 		openSeq: 0,
 		sessionSeq: 0,
@@ -3746,7 +3746,7 @@ async function mountDocumentTab(tab) {
 				state.documentSelection = null;
 				canvasEditor.pendingSelection = null;
 			}
-			const pendingAutoFonts = Boolean(tab.pendingAutoFonts) && (!state.sourcePDF || state.pdfComplete || Boolean(state.editorInfo));
+			const pendingAutoFonts = Boolean(tab.pendingAutoFonts) && (!state.sourceFormat || state.sourceComplete || Boolean(state.editorInfo));
 			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: state.fitMode || "free", scale: state.scale,
 				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured, restoreTab: !tab.initialLoad, resetScroll: Boolean(tab.initialLoad), openSeq });
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
@@ -6741,7 +6741,7 @@ async function openOFDFile() {
 	}
 	if (!nativeHost && window.showOpenFilePicker) {
 		try {
-			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"]}}]});
+			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"]}}]});
 			if (fontManager.canReadLocal() && fontManager.permission === "granted" && !fontManager.catalogLoaded) {
 				await fontManager.queryLocal().catch(() => {});
 			}
@@ -7015,7 +7015,7 @@ async function boot() {
 		}
 		if (openSeq === state.openSeq) setProgress("引擎准备完成", 70);
 		await loadExportFormats();
-		if (openSeq === state.openSeq) setEmpty("选择 OFD、PDF 文件");
+		if (openSeq === state.openSeq) setEmpty("选择 OFD、PDF、XPS 文件");
 		updateFontSummary();
 		renderFontList();
 		updateControls();
@@ -7415,9 +7415,9 @@ async function loadWASM(tab = documentTab()) {
 				if (visible) setProgress(data.text, data.percent);
 			} else if (data.type === "conversion") {
 				const request = wasmRequests.get(data.id);
-				if (request?.name === "ofdgoLoadPDF") {
+				if (request?.name === "ofdgoLoadSource") {
 					for (const pending of wasmRequests.values()) if (pending.tab === tab && pending.preparing) operationProgress(pending, data);
-				} else if (request?.name === "ofdgoOpenPDF") {
+				} else if (request?.name === "ofdgoOpenSource") {
 					const text = data.phase === "open" ? "正在读取文档" : data.phase === "pages" ? "正在整理页面" : "正在准备阅读";
 					tab.progress = {text, percent:null};
 					if (visible && !el.cancelExportButton.disabled) setProgress(text, null);
@@ -7516,7 +7516,7 @@ function markWASMExited(wasmSeq = state.wasmSeq, err, tab = documentTab()) {
 		setStatus(tab.status);
 	}
 	updateControls();
-	scheduleWASMRecovery();
+	if (err) scheduleWASMRecovery();
 	return stopped;
 }
 
@@ -7644,7 +7644,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	if (!remote && !isDocumentFile(file)) {
 		el.ofdInput.value = "";
 		await releaseNative([file, handle]);
-		showError(new Error("选择 OFD、PDF 文件"), !state.doc);
+		showError(new Error("选择 OFD、PDF、XPS 文件"), !state.doc);
 		return;
 	}
 	const previous = documentTab();
@@ -7695,13 +7695,14 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.ofdBytes = bytes;
 		tab.state.sourceFile = !nativeHost && bytes instanceof File ? bytes : null;
 		tab.state.sourceHandle = !nativeHost && !remote && handle ? handle : null;
-		tab.state.sourcePDF = format === "pdf";
+		const external = ["pdf", "xps", "oxps"].includes(format);
+		tab.state.sourceFormat = external ? format : "";
 		const name = (downloaded ? downloaded.name : file.name) || `ofdgo.${format}`;
 		let convertedDoc;
 		if (!current()) {
 			return;
 		}
-		if (format === "pdf") {
+		if (external) {
 			setProgress("正在转换文档", 25, "", tab);
 			await ensureTabEngine(tab);
 			if (!current()) return;
@@ -7724,7 +7725,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.saveHandle = format === "ofd" && !remote ? handle || null : null;
 		tab.state.saveStamp = tab.state.saveHandle && !nativeHost ? {size: file.size, modified: file.lastModified} : null;
 		tab.state.conversionWarnings = [];
-		tab.state.fileName = (name || "ofdgo.ofd").replace(/\.pdf$/i, ".ofd");
+		tab.state.fileName = (name || "ofdgo.ofd").replace(/\.(pdf|xps|oxps)$/i, ".ofd");
 		if (remote && !/\.ofd$/i.test(tab.state.fileName)) tab.state.fileName += ".ofd";
 		tab.state.doc = doc;
 		tab.state.pageIndex = remote?.pageIndex || 0;
@@ -7738,7 +7739,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 			if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) tab.initialLoad = false;
 		}
 		else tab.status = "文档已打开";
-		if (tab.state.sourcePDF) completePDF(tab);
+		if (tab.state.sourceFormat) completeSource(tab);
 	} catch (err) {
 		if (current()) {
 			tab.error = err.name === "AbortError" ? "打开已取消" : err.message;
@@ -7764,7 +7765,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 }
 
 function isDocumentFile(file) {
-	return /\.(ofd|pdf)$/i.test(file.name || "");
+	return /\.(ofd|pdf|xps|oxps)$/i.test(file.name || "");
 }
 
 async function openSelectedFonts(event) {
@@ -7916,7 +7917,7 @@ async function runPendingAutoFonts(tab = documentTab()) {
 	if (!tab || tab.closed || !tab.pendingAutoFonts || !isForegroundDocument(tab)) return;
 	const state = tab.state;
 	if (!state.doc || !state.ready || tab.opening || tab.editTask || tab.fontTask || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return;
-	if (state.sourcePDF && !state.pdfComplete && !state.editorInfo) return;
+	if (state.sourceFormat && !state.sourceComplete && !state.editorInfo) return;
 	tab.pendingAutoFonts = false;
 	if (!fontManager.canReadLocal() || fontManager.permission === "denied") return;
 	const openSeq = state.openSeq;
@@ -8383,10 +8384,10 @@ async function requestBatchCredentials(code, pdf = false, fileName = "") {
 	return null;
 }
 
-async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, importing = false, pdf = false, tab = documentTab()) {
+async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, importing = false, external = false, tab = documentTab()) {
 	const state = tab.state, wasmSeq = state.wasmSeq;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
-	pdf ||= !importing && state.sourcePDF;
+	external ||= !importing && Boolean(state.sourceFormat);
 	const current = () => !tab.closed && (importing
 		? wasmSeq === state.wasmSeq && openSeq === state.importSeq
 		: (!tab.opening || !tab.opening.controller.signal.aborted) && (Boolean(tab.opening) || openSeq === state.openSeq));
@@ -8395,14 +8396,14 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 	try {
 		while (current()) {
 			try {
-				if (pdf) {
+				if (external) {
 					if (fontManager.canReadLocal() && (nativeHost || fontManager.permission === "granted" || fontManager.catalogPromise) && !fontManager.catalogLoaded) {
 						await (fontManager.catalogPromise || fontManager.queryLocal()).catch(() => {});
 						if (!current()) break;
 					}
-					state.pdfComplete = false;
-					tab.pdfTask = null;
-					const result = await callWASM("ofdgoOpenPDF", data, fonts, credentials?.password || null, state.renderAnnotations);
+					state.sourceComplete = false;
+					tab.sourceTask = null;
+					const result = await callWASM("ofdgoOpenSource", data, fonts, credentials?.password || null, state.renderAnnotations);
 					state.savedEncrypted = Boolean(result.encryption?.encrypted);
 					state.editorSyncPending = false;
 					return result;
@@ -8414,18 +8415,19 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 				return result;
 			} catch (err) {
 				if (!current()) break;
-				if (!(pdf ? err.code === "pdfPassword" : ["credentialsRequired", "invalidCredentials"].includes(err.code))) throw err;
-				const code = pdf ? credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
+				const pdfPassword = err.code === "pdfPassword";
+				if (!(external ? pdfPassword : ["credentialsRequired", "invalidCredentials", "pdfPassword"].includes(err.code))) throw err;
+				const code = pdfPassword ? credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
 				credentials?.password.fill(0);
 				credentials?.key?.fill(0);
 				credentials?.keyPassword?.fill(0);
-				credentials = await requestCredentials(code, openSeq, pdf, tab, fileName);
+				credentials = await requestCredentials(code, openSeq, pdfPassword, tab, fileName);
 				if (!credentials || !current()) {
 					const canceled = new Error("打开已取消");
 					canceled.name = "AbortError";
 					throw canceled;
 				}
-				setProgress(pdf ? "正在读取文档" : "正在解析文档", null, "", tab);
+				setProgress(external ? "正在读取文档" : "正在解析文档", null, "", tab);
 				if (isForegroundDocument(tab)) el.progressPanel.hidden = false;
 			}
 		}
@@ -8555,7 +8557,7 @@ async function openDocument(options = {}) {
 		if (state.editing) await initializeTextFont(tab);
 		if (openSeq !== state.openSeq) return;
 		tab.worker.configurePages?.(needsPageSource ? {
-			file: state.ofdBytes, fonts: pageFonts, pdf: state.sourcePDF, fontNames: state.sourcePDF ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: doc.documentIndex, version: doc.documentVersion, compatibility: compatibilityPayload()
+			file: state.ofdBytes, fonts: pageFonts, external: Boolean(state.sourceFormat), fontNames: state.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: doc.documentIndex, version: doc.documentVersion, compatibility: compatibilityPayload()
 		} : null);
 		let previewErrors = null;
 		if (options.keepPreview) {
@@ -8694,24 +8696,24 @@ async function openDocument(options = {}) {
 	}
 }
 
-function completePDF(tab) {
+function completeSource(tab) {
 	const state = tab.state, source = state.ofdBytes, wasmSeq = state.wasmSeq;
-	if (state.pdfComplete || !state.sourcePDF || state.editorInfo) return Promise.resolve();
-	if (tab.pdfTask?.wasmSeq === wasmSeq && tab.pdfTask.source === source) return tab.pdfTask.promise;
+	if (state.sourceComplete || !state.sourceFormat || state.editorInfo) return Promise.resolve();
+	if (tab.sourceTask?.wasmSeq === wasmSeq && tab.sourceTask.source === source) return tab.sourceTask.promise;
 	const task = {wasmSeq, source};
-	tab.pdfTask = task;
-	const current = () => !tab.closed && tab.pdfTask === task && state.ofdBytes === source && state.wasmSeq === wasmSeq;
+	tab.sourceTask = task;
+	const current = () => !tab.closed && tab.sourceTask === task && state.ofdBytes === source && state.wasmSeq === wasmSeq;
 	task.promise = (async () => {
 		while (current()) {
 			await new Promise(resolve => setTimeout(resolve, 0));
 			if (!current()) break;
 			let result;
 			try {
-				result = await callTabWASM(tab, "ofdgoLoadPDF");
+				result = await callTabWASM(tab, "ofdgoLoadSource");
 			} catch (err) {
 				if (err?.name === "AbortError" && current() && !state.wasmExited) {
-					if (state.editorInfo || state.pdfComplete) {
-						tab.pdfTask = null;
+					if (state.editorInfo || state.sourceComplete) {
+						tab.sourceTask = null;
 						return;
 					}
 					continue;
@@ -8720,8 +8722,8 @@ function completePDF(tab) {
 			}
 			if (!current()) break;
 			if (!result.done) continue;
-			state.pdfComplete = true;
-			tab.pdfTask = null;
+			state.sourceComplete = true;
+			tab.sourceTask = null;
 			state.conversionWarnings = JSON.parse(result.warnings || "null") || [];
 			if (!state.editorInfo && result.doc) {
 				const normalized = normalizeDocument(result.doc);
@@ -8736,7 +8738,7 @@ function completePDF(tab) {
 	})();
 	task.promise.catch(err => {
 		if (!current()) return;
-		tab.pdfTask = null;
+		tab.sourceTask = null;
 		if (err.name !== "AbortError") {
 			tab.status = err.message;
 			if (isForegroundDocument(tab)) showError(err, false);
@@ -8749,7 +8751,7 @@ async function loadDocumentDetails(openSeq, details) {
 	const tab = documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	if (openSeq !== state.openSeq || !state.doc) return;
-	if (state.sourcePDF && !state.pdfComplete && !state.editorInfo) { completePDF(tab); return; }
+	if (state.sourceFormat && !state.sourceComplete && !state.editorInfo) { completeSource(tab); return; }
 	try {
 		details ||= await callWASM("ofdgoDocumentInfo");
 		if (openSeq !== state.openSeq) return;
@@ -11195,7 +11197,7 @@ function chooseResourceFile(action) {
 	if (!item) return;
 	resourceManager.fileAction = {action, item, sequence: state.openSeq, scope: documentPanelScope(state)};
 	resourceElements.File.value = "";
-	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2"}[item.kind] || "";
+	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr"}[item.kind] || "";
 	resourceElements.File.click();
 }
 
@@ -11929,7 +11931,7 @@ function addBatchFiles(files) {
 	let added = false;
 	const discarded = [];
 	for (const file of files) {
-		if (!/\.(ofd|pdf)$/i.test(file.name)) {
+		if (!/\.(ofd|pdf|xps|oxps)$/i.test(file.name)) {
 			rejected = true;
 			discarded.push(file);
 			continue;
@@ -11938,7 +11940,7 @@ function addBatchFiles(files) {
 		added = true;
 	}
 	if (discarded.length) releaseNative(discarded);
-	if (rejected) batchElements.Status.textContent = "仅支持PDF、OFD";
+	if (rejected) batchElements.Status.textContent = "仅支持OFD、PDF、XPS";
 	if (added && !batch.running) {
 		if (!rejected) batchElements.Status.textContent = "";
 		setBatchProgress(0, 1);
@@ -12076,8 +12078,11 @@ function updateBatchControls() {
 function batchUsesDPI(item) {
 	const format = item?.format || batchElements.Format.value;
 	if (batch.formats.find(value => value.value === format)?.raster) return true;
-	return Boolean(item && /\.pdf$/i.test(item.file.name) && format !== "txt"
-		&& (format !== "pdf" || item.pages.trim()));
+	if (!item || format === "txt") return false;
+	const name = item.file.name || "";
+	if (/\.pdf$/i.test(name)) return format !== "pdf" || Boolean(item.pages.trim());
+	if (/\.(xps|oxps)$/i.test(name)) return (format !== "xps" && format !== "oxps") || Boolean(item.pages.trim());
+	return false;
 }
 
 function batchStatus(item, status, text) {
@@ -12299,7 +12304,7 @@ async function runBatch() {
 	let packed = false;
 	let batchFontKey = "";
 	const results = new Array(jobs.length);
-	const needsLocalFonts = jobs.some(item => /\.pdf$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
+	const needsLocalFonts = jobs.some(item => /\.(pdf|xps|oxps)$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
 		|| (item.format || defaultFormat.value) === "ofd" && batchElements.FontMode.value === "1");
 	try {
 		if (needsLocalFonts && fontManager.canReadLocal() && (nativeHost || fontManager.permission === "granted") && !fontManager.catalogLoaded) {
@@ -12368,7 +12373,7 @@ async function runBatch() {
 						try {
 							const result = await batchCall(slot, "ofdgoConvertFile", [item.file, options, batchFontArg, destination], progress => batchProgress(item, position, jobs.length, progress));
 							results[position] = result.files;
-							item.details = (result.pdf?.Warnings || []).map(conversionWarningText);
+							item.details = [...(result.pdf?.Warnings || []), ...(result.xps?.Warnings || [])].map(conversionWarningText);
 							for (const font of result.fonts || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
 							if (result.unchanged && !result.bytes) {
 								batchStatus(item, "unchanged", "原样");
@@ -12551,7 +12556,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	}
 	const compression = compressionOptions(el.outputCompression.value);
 	const outputOptions = compression.mode ? [compression] : [];
-	const archive = whole && !saving && format.value !== "pdf" && format.value !== "txt";
+	const archive = whole && !saving && !["pdf", "txt", "xps", "oxps"].includes(format.value);
 	const label = archive ? "ZIP" : format.label;
 	const extension = archive ? "zip" : format.extension;
 	const mime = archive ? "application/zip" : format.mime;
@@ -12598,14 +12603,14 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
 			return;
 		}
-		const readingSave = saving && !state.sourcePDF && !state.editorInfo && indices === null && compression.mode === 0;
-		const pdfLossySave = saving && state.sourcePDF && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
+		const readingSave = saving && !state.sourceFormat && !state.editorInfo && indices === null && compression.mode === 0;
+		const sourceLossySave = saving && Boolean(state.sourceFormat) && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
 		await detachOverwrittenSources(file, readingSave ? tab : null);
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
 			return;
 		}
 		const destination = !nativeHost && file && file === state.saveHandle && state.saveStamp ? {fileHandle: file, saveStamp: state.saveStamp} : file;
-		if (saving && indices === null && !readingSave && !pdfLossySave) {
+		if (saving && indices === null && !readingSave && !sourceLossySave) {
 			snapshotPrepared = true;
 			savedRevision = state.editorInfo?.revision;
 			encryptionDirty = state.encryptionDirty;
@@ -12613,7 +12618,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			snapshotPending = true;
 			if (tab.closed || wasmSeq !== state.wasmSeq) return;
 		}
-		if (saving && indices === null && !readingSave && !pdfLossySave) {
+		if (saving && indices === null && !readingSave && !sourceLossySave) {
 			background = true;
 			state.exporting = false;
 			setBusy(false, "", 0, "", tab);
@@ -16124,7 +16129,7 @@ function finishOperation(request) {
 }
 
 function cancelDocumentPreparation(tab) {
-	if (!tab.state.sourcePDF || tab.state.pdfComplete) return;
+	if (!tab.state.sourceFormat || tab.state.sourceComplete) return;
 	for (const [id, request] of wasmRequests) if (request.tab === tab && (request.preparing || request.name === "ofdgoPrepareSave")) cancelOperation(id);
 }
 
@@ -16152,7 +16157,7 @@ async function prepareOperation(id, request) {
 	}
 	operationProgress(request);
 	try {
-		await completePDF(tab);
+		await completeSource(tab);
 		if (wasmRequests.get(id) !== request || request.canceled || tab.closed) return;
 		request.preparing = false;
 		request.send();
@@ -16195,13 +16200,13 @@ async function callTabWASM(tab, name, ...args) {
 		wasmRequests.set(id, request);
 		if (request.cancellable && visible) { el.cancelExportButton.hidden = false; el.cancelExportButton.disabled = false; }
 		if (name === "ofdgoExportMedia") wasmRequests.get(id).mediaID = args[0];
-		if (name === "ofdgoOpenPDF" || state.sourcePDF && !state.editorInfo) {
+		if (name === "ofdgoOpenSource" || state.sourceFormat && !state.editorInfo) {
 			const request = wasmRequests.get(id);
 			request.localFonts = fontManager.localEntries();
 			request.fontData = new Map();
-			if (name === "ofdgoOpenPDF") args.push([...request.localFonts.keys()]);
+			if (name === "ofdgoOpenSource") args.push([...request.localFonts.keys()]);
 		}
-		if (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenPDF" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages") {
+		if (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenSource" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages") {
 			state.exportRequestID = id;
 			if (visible) {
 				el.cancelExportButton.hidden = false;
@@ -16216,7 +16221,7 @@ async function callTabWASM(tab, name, ...args) {
 			}
 			if (name === "ofdgoLoadImport" && ArrayBuffer.isView(args[0]) && !nativeHost) transfer.push(args[0].buffer);
 			const message = {id, name, args};
-			if (name === "ofdgoLoadPDF") message.background = true;
+			if (name === "ofdgoLoadSource") message.background = true;
 			if (name === "ofdgoRenderPage") {
 				const priority = typeof args[7] === "number" ? args[7] : (args[6] ? 5 : 2);
 				message.priority = priority;

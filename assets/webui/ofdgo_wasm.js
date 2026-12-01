@@ -205,13 +205,13 @@ async function handleMessage(engine, { id, name, args }) {
 		postMessage({ id, ok: false, error: "操作已取消", canceled: true });
 		return;
 	}
-	const cancellable = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave", "ofdgoSaveSnapshot", "ofdgoImportDocuments", "ofdgoImportImages", "ofdgoExportImages", "ofdgoOpenPDF", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoImportPages", "ofdgoProcessFonts"].includes(name);
+	const cancellable = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave", "ofdgoSaveSnapshot", "ofdgoImportDocuments", "ofdgoImportImages", "ofdgoExportImages", "ofdgoOpenSource", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoImportPages", "ofdgoProcessFonts"].includes(name);
 	const importing = name === "ofdgoImportPages" || name === "ofdgoImportImages" || name === "ofdgoImportDocuments";
-	const converting = name === "ofdgoOpenPDF";
+	const converting = name === "ofdgoOpenSource";
 	const processingFonts = name === "ofdgoProcessFonts";
 	const saving = name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot" || name === "ofdgoSaveSigned";
 	const resources = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave"].includes(name);
-	if (engine.pdf) {
+	if (engine.convertingSource) {
 		const checked = JSON.parse(await globalThis.ofdgoEngineCall(engine.id, "ofdgoCheckDocument", null, name));
 		if (!checked.ok) { postMessage({id, ...checked}); operations.delete(id); return; }
 	}
@@ -220,7 +220,7 @@ async function handleMessage(engine, { id, name, args }) {
 	const password = converting ? args[2] : name === "ofdgoSetEncryption" ? args[0]?.password : name === "ofdgoOpen" ? args[3]?.password : name === "ofdgoLoadImport" ? args[1]?.password : name === "ofdgoSaveSigned" ? args[1]?.encryption?.password : null;
 	try {
 		signal?.throwIfAborted();
-		if (["ofdgoOpen", "ofdgoOpenPDF", "ofdgoLoadImport"].includes(name) && args[0] instanceof Blob) {
+		if (["ofdgoOpen", "ofdgoOpenSource", "ofdgoLoadImport"].includes(name) && args[0] instanceof Blob) {
 			const source = { file: args[0] }, reader = new FileReaderSync();
 			if (name !== "ofdgoLoadImport") engine.source = source;
 			args[0] = { size: source.file.size, read: (offset, size) => new Uint8Array(reader.readAsArrayBuffer(source.file.slice(offset, offset + size))) };
@@ -318,13 +318,13 @@ async function handleMessage(engine, { id, name, args }) {
 				if (!saving && name !== "ofdgoPrintPDF" && name !== "ofdgoExportVersion" && args.some(value => value?.mode !== undefined)) args.push(done => finish(done));
 			}
 		}
-		if ((engine.pdf || engine.pdfSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenPDF") {
+		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource") {
 			channel ||= new MessageChannel();
-			const context = await globalThis.ofdgoEngineCall(engine.id, "ofdgoPDFContext", null, (phase, completed, total, done) => {
+			const context = await globalThis.ofdgoEngineCall(engine.id, "ofdgoSourceContext", null, (phase, completed, total, done) => {
 				try { postMessage({id, type: "conversion", phase, completed, total}); } catch {}
 				yieldDone(channel, signal, done);
 			}, (name, done) => requestFont(engine, id, signal, name, done));
-			engine.pdf = JSON.parse(context).data === true;
+			engine.convertingSource = JSON.parse(context).data === true;
 		}
 		const started = name === "ofdgoOpen" || name === "ofdgoRenderPage" ? performance.now() : null;
 		const payload = await globalThis.ofdgoEngineCall(engine.id, name, done => {
@@ -333,10 +333,10 @@ async function handleMessage(engine, { id, name, args }) {
 		}, ...args);
 		signal?.throwIfAborted();
 		const result = typeof payload === "string" ? JSON.parse(payload) : payload;
-		if (result.ok && name === "ofdgoOpenPDF") engine.pdf = engine.pdfSource = true;
-		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.pdf = engine.pdfSource = false;
+		if (result.ok && name === "ofdgoOpenSource") engine.convertingSource = engine.hasSource = true;
+		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.convertingSource = engine.hasSource = false;
 		if (result.ok && (name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.source = null;
-		if (result.ok && name === "ofdgoLoadPDF" && result.data.done) engine.pdf = false;
+		if (result.ok && name === "ofdgoLoadSource" && result.data.done) engine.convertingSource = false;
 		if (started !== null && result.ok) result.elapsed = performance.now() - started;
 		if (cancellable && !importing && !converting && !processingFonts && !resources && result.ok) {
 			result.data.size = size;

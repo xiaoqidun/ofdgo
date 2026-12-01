@@ -1,0 +1,808 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ofdgo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"sync"
+
+	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
+	"github.com/xiaoqidun/xpsgo"
+)
+
+// XPSDiagnostic 记录XPS或OpenXPS导入过程中可恢复的问题或语义诊断，Document与Page从1开始，未知时为0
+type XPSDiagnostic struct {
+	Document int    `json:"document,omitempty"`
+	Page     int    `json:"page,omitempty"`
+	Part     string `json:"part,omitempty"`
+	Element  string `json:"element,omitempty"`
+	Message  string `json:"message"`
+}
+
+// XPSImportOptions 设置XPS或OpenXPS导入的文档范围、后端、局部光栅精度、压缩策略与进度回调
+// DocumentIndex指定多文档包的目标文档索引，从0开始；ExtractDocument为true或DocumentIndex大于0时仅导入目标单文档
+// 未设置ExtractDocument且DocumentIndex为0时，多文档包在Finish及ImportXPS中保留全部固定文档为多个OFD文档节点
+// RasterDPI指定局部隔离混合组或复杂画刷回退精度，0沿用渲染器DPI默认300dpi，Strict禁用非无损回退
+type XPSImportOptions struct {
+	Resources       *Resources
+	DocumentIndex   int
+	ExtractDocument bool
+	RendererOptions []RendererOption
+	OnProgress      func(stage string, completed, total int) error
+	Strict          bool
+	RasterDPI       float64
+	Compression     CompressionOptions
+}
+
+// XPSImportReport 汇总XPS或OpenXPS导入的源方言、文档数、页数、对象数、链接数与诊断告警
+type XPSImportReport struct {
+	Format       string          `json:"format,omitempty"`
+	Documents    int             `json:"documents,omitempty"`
+	Pages        int             `json:"pages,omitempty"`
+	TextObjects  int             `json:"textObjects,omitempty"`
+	PathObjects  int             `json:"pathObjects,omitempty"`
+	ImageObjects int             `json:"imageObjects,omitempty"`
+	Links        int             `json:"links,omitempty"`
+	Warnings     []XPSDiagnostic `json:"warnings,omitempty"`
+}
+
+// XPSImport 按页渐进转换XPS或OpenXPS文档，实例需串行使用，输入源由调用方持有至Close
+// 页面阅读快照独立于后续转换，Finish完成全部页面、多文档与全局结构后交付独立编辑文档
+type XPSImport struct {
+	input      *Input
+	importer   *xpsImporter
+	options    XPSImportOptions
+	ready      []bool
+	syncMu     *sync.RWMutex
+	live       *pdfLiveReader
+	targetSync *pdfLiveReader
+	err        error
+	finished   bool
+}
+
+// xpsImportedFont 缓存单个已拆包并注册至编辑器的字体资源与度量
+type xpsImportedFont struct {
+	id         string
+	metrics    FontMetrics
+	fontName   string
+	familyName string
+	bold       bool
+}
+
+// xpsStreamAnchor 记录流式导入期间已登记的命名锚点所属页序与可选坐标
+type xpsStreamAnchor struct {
+	pageIdx int
+	hasPos  bool
+	x       float64
+	y       float64
+}
+
+// xpsDeferredStreamLink 记录流式导入期间目标页尚未到达的待解析跳转热区
+type xpsDeferredStreamLink struct {
+	pageIdx  int
+	basePart string
+	uri      string
+	box      Box
+	clips    *Clips
+}
+
+// xpsImporter 保存单次XPS或OpenXPS导入会话的源、编辑器、缓存与统计状态
+type xpsImporter struct {
+	resources     *Resources
+	ctx           context.Context
+	inputReader   *xpsImportInput
+	reader        *xpsgo.Reader
+	source        xpsgo.SceneSource
+	editor        *Editor
+	renderer      *Renderer
+	format        string
+	docIndex      int
+	allDocuments  bool
+	pageOffset    int
+	pageCount     int
+	pagePartIndex map[string]int
+	streamAnchors map[string]xpsStreamAnchor
+	deferredLinks []xpsDeferredStreamLink
+	pageIDs       []string
+	rasterDPI     float64
+	strict        bool
+	compression   CompressionOptions
+	fonts         map[string]*xpsImportedFont
+	fontByHash    map[[32]byte]*xpsImportedFont
+	images        map[string]string
+	imageByHash   map[[32]byte]string
+	colorSpaces   map[[32]byte]string
+	report        XPSImportReport
+	warningSeen   map[XPSDiagnostic]bool
+}
+
+// xpsImportInput 为渐进XPS读取器提供可随操作动态切换的取消上下文封装
+type xpsImportInput struct {
+	mu    sync.RWMutex
+	ctx   context.Context
+	input *Input
+}
+
+// setContext 更新底层随机读取所使用的取消上下文
+// 入参: ctx 新取消上下文
+func (r *xpsImportInput) setContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	r.ctx = ctx
+	r.mu.Unlock()
+}
+
+// ReadAt 使用当前活动上下文从输入源随机读取指定偏移字节
+// 入参: p 目标缓冲区, off 起始字节偏移
+// 返回: int 实际读取字节数, error 读取或取消错误
+func (r *xpsImportInput) ReadAt(p []byte, off int64) (int, error) {
+	r.mu.RLock()
+	ctx := r.ctx
+	r.mu.RUnlock()
+	return convertReader{ctx: ctx, input: r.input}.ReadAt(p, off)
+}
+
+// setContext 同步更新导入器及底层输入读取器的活动上下文
+// 入参: ctx 活动取消上下文
+func (p *xpsImporter) setContext(ctx context.Context) {
+	p.ctx = ctx
+	if p.inputReader != nil {
+		p.inputReader.setContext(ctx)
+	}
+}
+
+// xpsFormatString 将xpsgo方言枚举映射为ofdgo标准格式标识
+// 入参: format xpsgo方言
+// 返回: string 格式标识xps或oxps
+func xpsFormatString(format xpsgo.Format) string {
+	switch format {
+	case xpsgo.FormatXPS:
+		return "xps"
+	case xpsgo.FormatOpenXPS:
+		return "oxps"
+	default:
+		return ""
+	}
+}
+
+// ConvertXPS 将XPS或OpenXPS文档转换并写入OFD输出流，转换失败时不写出目标
+// 入参: ctx 取消上下文, input 输入源, output OFD输出流, options 导入选项
+// 返回: XPSImportReport 导入报告, error 转换或写出错误
+func ConvertXPS(ctx context.Context, input *Input, output io.Writer, options XPSImportOptions) (XPSImportReport, error) {
+	editor, report, err := ImportXPS(ctx, input, options)
+	if err != nil {
+		return XPSImportReport{}, err
+	}
+	defer editor.Close()
+	if err := ctx.Err(); err != nil {
+		return XPSImportReport{}, err
+	}
+	if options.OnProgress != nil {
+		if err := options.OnProgress("write", 0, 0); err != nil {
+			return XPSImportReport{}, err
+		}
+	}
+	editor.OnWriteProgress = func(stage string, completed, total int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if options.OnProgress != nil {
+			return options.OnProgress("write."+stage, completed, total)
+		}
+		return nil
+	}
+	_, err = editor.WriteToWithOptions(ctx, output, WriteOptions{Compression: options.Compression})
+	return report, err
+}
+
+// ImportXPS 将XPS或OpenXPS完整导入为独立OFD编辑文档，失败时不返回部分结果
+// 入参: ctx 取消上下文, input 输入源, options 导入选项
+// 返回: *Editor 独立编辑文档, XPSImportReport 导入报告, error 导入错误
+func ImportXPS(ctx context.Context, input *Input, options XPSImportOptions) (*Editor, XPSImportReport, error) {
+	session, err := NewXPSImport(ctx, input, options)
+	if err != nil {
+		return nil, XPSImportReport{}, err
+	}
+	defer session.Close()
+	return session.Finish(ctx)
+}
+
+// NewXPSImport 建立XPS或OpenXPS页面索引与文档元数据，不立即转换页面绘制图元
+// 入参: ctx 取消上下文, input 调用方持有的随机输入源, options 导入选项
+// 返回: *XPSImport 渐进导入会话, error 读取或校验错误
+func NewXPSImport(ctx context.Context, input *Input, options XPSImportOptions) (*XPSImport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if options.Resources == nil {
+		options.Resources, _ = NewResources(ResourceOptions{})
+	}
+	ctx = options.Resources.context(ctx)
+	if input == nil || input.Size() <= 0 {
+		return nil, fmt.Errorf("missing XPS source")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return nil, err
+	}
+	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
+		return nil, fmt.Errorf("invalid XPS raster DPI")
+	}
+	if options.DocumentIndex < 0 {
+		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
+	}
+	renderer := NewRenderer(&Reader{resources: options.Resources}, options.RendererOptions...)
+	if options.RasterDPI != 0 {
+		renderer.dpi = options.RasterDPI
+	}
+	if !finite(renderer.dpi) || renderer.dpi <= 0 {
+		return nil, fmt.Errorf("invalid XPS raster DPI")
+	}
+	rasterDPI := renderer.dpi
+	if options.RasterDPI == 0 && options.Compression.Mode == CompressionLossy && options.Compression.ImageDPI() > 0 {
+		rasterDPI = min(rasterDPI, float64(options.Compression.ImageDPI()))
+	}
+	progress := editorProgress(options.OnProgress).withContext(ctx)
+	if err := progress.report("open", 0, 0); err != nil {
+		return nil, err
+	}
+	inputReader := &xpsImportInput{ctx: ctx, input: input}
+	xpsReader, err := xpsgo.NewReader(ctx, inputReader, input.Size(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open XPS: %w", err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = xpsReader.Close()
+		}
+	}()
+	if xpsReader.DocumentCount() == 0 || options.DocumentIndex >= xpsReader.DocumentCount() {
+		return nil, fmt.Errorf("XPS document index %d out of range", options.DocumentIndex)
+	}
+	allDocs := !options.ExtractDocument && options.DocumentIndex == 0 && xpsReader.DocumentCount() > 1
+	importer, err := newXPSDocumentImporter(ctx, xpsReader, xpsReader, options.DocumentIndex, allDocs, options, renderer, rasterDPI, progress)
+	if err != nil {
+		return nil, err
+	}
+	importer.inputReader = inputReader
+	defer func() {
+		if !keep && importer.editor != nil {
+			_ = importer.editor.Close()
+		}
+	}()
+	if err := progress.report("convert", 0, importer.pageCount); err != nil {
+		return nil, err
+	}
+	keep = true
+	return &XPSImport{
+		input:    input,
+		importer: importer,
+		options:  options,
+		ready:    make([]bool, importer.pageCount),
+		syncMu:   &sync.RWMutex{},
+	}, nil
+}
+
+// newXPSDocumentImporter 为指定XPS固定文档初始化OFD编辑器、页面骨架、大纲与元数据
+// 入参: ctx 取消上下文, reader XPS阅读器, source 场景资源源, docIndex 目标文档索引, allDocs 是否保留全部文档, options 导入选项, renderer 渲染器配置, rasterDPI 光栅回退精度, progress 进度回调
+// 返回: *xpsImporter 文档导入器, error 初始化错误
+func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xpsgo.SceneSource, docIndex int, allDocs bool, options XPSImportOptions, renderer *Renderer, rasterDPI float64, progress editorProgress) (*xpsImporter, error) {
+	doc, err := reader.Document(docIndex)
+	if err != nil {
+		return nil, fmt.Errorf("read XPS document %d: %w", docIndex+1, err)
+	}
+	if len(doc.Pages) == 0 {
+		return nil, fmt.Errorf("XPS document %d contains no pages", docIndex+1)
+	}
+	pageOffset := 0
+	for i := range docIndex {
+		prev, prevErr := reader.Document(i)
+		if prevErr != nil {
+			return nil, prevErr
+		}
+		pageOffset += len(prev.Pages)
+	}
+	editor := NewEditor()
+	editor.runtimeResources = options.Resources
+	editor.SetRenderBackends(renderer.Backends())
+	editor.fontDirs, editor.fontFS = renderer.FontSources()
+	editor.fontSourcesCache = renderer.fontSourcesCache
+	imp := &xpsImporter{
+		resources:     options.Resources,
+		ctx:           ctx,
+		reader:        reader,
+		source:        source,
+		editor:        editor,
+		renderer:      renderer,
+		format:        xpsFormatString(source.Format()),
+		docIndex:      docIndex,
+		allDocuments:  allDocs,
+		pageOffset:    pageOffset,
+		pageCount:     len(doc.Pages),
+		pagePartIndex: make(map[string]int, len(doc.Pages)),
+		pageIDs:       make([]string, len(doc.Pages)),
+		rasterDPI:     rasterDPI,
+		strict:        options.Strict,
+		compression:   options.Compression,
+		fonts:         make(map[string]*xpsImportedFont),
+		fontByHash:    make(map[[32]byte]*xpsImportedFont),
+		images:        make(map[string]string),
+		imageByHash:   make(map[[32]byte]string),
+		colorSpaces:   make(map[[32]byte]string),
+		warningSeen:   make(map[XPSDiagnostic]bool),
+		report:        XPSImportReport{Format: xpsFormatString(source.Format()), Documents: 1},
+	}
+	if err := progress.report("pages", 0, len(doc.Pages)); err != nil {
+		_ = editor.Close()
+		return nil, err
+	}
+	for i, ref := range doc.Pages {
+		if err := ctx.Err(); err != nil {
+			_ = editor.Close()
+			return nil, err
+		}
+		w, h := ref.Width, ref.Height
+		var contentBox, bleedBox xpsgo.Rect
+		hasContent, hasBleed := false, false
+		if header, herr := reader.PageHeader(ctx, pageOffset+i); herr == nil && header != nil {
+			if header.Width > 0 {
+				w = header.Width
+			}
+			if header.Height > 0 {
+				h = header.Height
+			}
+			contentBox, hasContent = header.ContentBox, header.HasContentBox
+			bleedBox, hasBleed = header.BleedBox, header.HasBleedBox
+		}
+		if w <= 0 {
+			w = 816
+		}
+		if h <= 0 {
+			h = 1056
+		}
+		widthMM := w * codecxps.MMPerUnit
+		heightMM := h * codecxps.MMPerUnit
+		if _, err := editor.AddPage(widthMM, heightMM); err != nil {
+			_ = editor.Close()
+			return nil, err
+		}
+		if hasContent && contentBox.Width > 0 && contentBox.Height > 0 {
+			editor.pages[i].Area.ContentBox = codecxps.FormatNumbers(contentBox.X*codecxps.MMPerUnit, contentBox.Y*codecxps.MMPerUnit, contentBox.Width*codecxps.MMPerUnit, contentBox.Height*codecxps.MMPerUnit)
+		}
+		if hasBleed && bleedBox.Width > 0 && bleedBox.Height > 0 {
+			editor.pages[i].Area.BleedBox = codecxps.FormatNumbers(bleedBox.X*codecxps.MMPerUnit, bleedBox.Y*codecxps.MMPerUnit, bleedBox.Width*codecxps.MMPerUnit, bleedBox.Height*codecxps.MMPerUnit)
+		}
+		imp.pageIDs[i] = editor.pages[i].ID
+		imp.pagePartIndex[ref.Part] = i
+		if err := progress.report("pages", i+1, len(doc.Pages)); err != nil {
+			_ = editor.Close()
+			return nil, err
+		}
+	}
+	if err := imp.importMetadata(ctx); err != nil {
+		_ = editor.Close()
+		return nil, fmt.Errorf("import XPS metadata: %w", err)
+	}
+	if err := imp.importOutlines(ctx); err != nil {
+		_ = editor.Close()
+		return nil, fmt.Errorf("import XPS outlines: %w", err)
+	}
+	return imp, nil
+}
+
+// Format 返回源文档方言标识xps或oxps
+// 返回: string 文档方言
+func (x *XPSImport) Format() string {
+	if x == nil || x.importer == nil {
+		return ""
+	}
+	return x.importer.format
+}
+
+// DocumentCount 返回源包包含的固定文档数量
+// 返回: int 文档数量
+func (x *XPSImport) DocumentCount() int {
+	if x == nil || x.importer == nil || x.importer.reader == nil {
+		return 0
+	}
+	return x.importer.reader.DocumentCount()
+}
+
+// PageCount 返回当前会话文档的页面总数
+// 返回: int 页面总数
+func (x *XPSImport) PageCount() int {
+	if x == nil {
+		return 0
+	}
+	return len(x.ready)
+}
+
+// Ready 返回指定页是否已转换完成
+// 入参: index 零基页索引
+// 返回: bool 页面是否就绪
+func (x *XPSImport) Ready(index int) bool {
+	return x != nil && index >= 0 && index < len(x.ready) && x.ready[index]
+}
+
+// SetEncryption 设置输出OFD文档的加密配置
+// 入参: options 加密配置，nil取消加密
+// 返回: error 配置错误
+func (x *XPSImport) SetEncryption(options *EncryptionOptions) error {
+	if x == nil || x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	return x.importer.editor.SetEncryption(options)
+}
+
+// ConvertPage 转换指定索引的页面，已就绪页面不重复转换
+// 入参: ctx 取消上下文, index 零基页索引
+// 返回: error 转换或取消错误
+func (x *XPSImport) ConvertPage(ctx context.Context, index int) (err error) {
+	if x == nil || x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	if x.err != nil {
+		return x.err
+	}
+	if index < 0 || index >= len(x.ready) {
+		return fmt.Errorf("invalid page index: %d", index)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if x.ready[index] {
+		return nil
+	}
+	imp := x.importer
+	savedPage := cloneEditorData(imp.editor.pages[index])
+	savedReport := imp.report
+	savedWarnings := maps.Clone(imp.warningSeen)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			imp.editor.pages[index] = savedPage
+			imp.editor.previewPages = nil
+			imp.report = savedReport
+			imp.warningSeen = savedWarnings
+			x.ready[index] = false
+			return
+		}
+		x.err = err
+	}()
+	ctx = imp.resources.context(ctx)
+	imp.setContext(ctx)
+	if err := imp.convertReaderPage(ctx, index); err != nil {
+		return fmt.Errorf("import XPS page %d: %w", index+1, err)
+	}
+	imp.report.Pages++
+	x.ready[index] = true
+	if err := editorProgress(x.options.OnProgress).withContext(ctx).report("convert", imp.report.Pages, len(x.ready)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Reader 创建包含指定页的独立阅读快照，index为-1时仅返回文档骨架
+// 入参: ctx 取消上下文, index 零基页索引或-1
+// 返回: *Reader 阅读器快照, error 转换或构建错误
+func (x *XPSImport) Reader(ctx context.Context, index int) (*Reader, error) {
+	if x == nil || x.importer == nil {
+		return nil, fmt.Errorf("XPS import is closed")
+	}
+	if x.err != nil {
+		return nil, x.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if index != -1 {
+		if err := x.ConvertPage(ctx, index); err != nil {
+			return nil, err
+		}
+	}
+	if x.live == nil {
+		skeleton, err := x.importer.editor.skeletonReader(ctx)
+		if err != nil {
+			return nil, err
+		}
+		next := &pdfLiveReader{}
+		next.bind(skeleton)
+		x.syncMu.Lock()
+		x.live = next
+		x.syncMu.Unlock()
+	}
+	if err := x.live.sync(ctx, x.importer.editor, index); err != nil {
+		return nil, err
+	}
+	return x.live.snapshot(index), nil
+}
+
+// SyncReader 按页增量同步已转换页面与新增资源到常驻阅读器
+// 入参: ctx 取消上下文, target 常驻阅读器, index 零基页索引或-1
+// 返回: error 转换或同步错误
+func (x *XPSImport) SyncReader(ctx context.Context, target *Reader, index int) error {
+	if x == nil || x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	if x.err != nil {
+		return x.err
+	}
+	if target == nil || target.doc == nil {
+		return fmt.Errorf("target reader is not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if index != -1 {
+		if err := x.ConvertPage(ctx, index); err != nil {
+			return err
+		}
+	}
+	if x.targetSync == nil || x.targetSync.reader != target {
+		next := &pdfLiveReader{}
+		next.bind(target)
+		x.syncMu.Lock()
+		x.targetSync = next
+		x.syncMu.Unlock()
+	}
+	return x.targetSync.sync(ctx, x.importer.editor, index)
+}
+
+// PageSynced 返回指定页是否已增量同步至目标常驻阅读器
+// 入参: target 常驻阅读器, index 零基页索引
+// 返回: bool 是否已同步
+func (x *XPSImport) PageSynced(target *Reader, index int) bool {
+	if x == nil || target == nil || target.doc == nil || index < 0 || index >= len(target.doc.Pages.Page) {
+		return false
+	}
+	x.syncMu.RLock()
+	live, targetSync := x.live, x.targetSync
+	x.syncMu.RUnlock()
+	if targetSync != nil {
+		if matched, synced := targetSync.pageSynced(target, index); matched {
+			return synced
+		}
+	}
+	if live != nil {
+		if matched, synced := live.pageSynced(target, index); matched {
+			return synced
+		}
+	}
+	return false
+}
+
+// PageText 转换指定页面并提取页面文字
+// 入参: ctx 取消上下文, index 零基页索引, renderer 渲染器，nil时创建临时渲染器
+// 返回: *PageText 页面文字, error 转换或提取错误
+func (x *XPSImport) PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error) {
+	if x == nil || x.importer == nil {
+		return nil, fmt.Errorf("XPS import is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := x.ConvertPage(ctx, index); err != nil {
+		return nil, err
+	}
+	snapshot, err := x.Reader(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	page, err := snapshot.PageContentByIndexContext(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	targetRenderer := NewRenderer(snapshot)
+	if renderer != nil {
+		dirs, sources := renderer.FontSources()
+		WithFontDirs(dirs...)(targetRenderer)
+		WithFontFS(sources...)(targetRenderer)
+		WithRenderBackends(renderer.Backends())(targetRenderer)
+	}
+	return targetRenderer.PageTextContext(ctx, page)
+}
+
+// Finish 转换全部剩余页面并在多文档模式下合并全部固定文档，返回独立编辑文档与报告
+// 入参: ctx 取消上下文
+// 返回: *Editor 独立编辑文档, XPSImportReport 导入报告, error 转换错误
+func (x *XPSImport) Finish(ctx context.Context) (*Editor, XPSImportReport, error) {
+	if x == nil || x.importer == nil {
+		return nil, XPSImportReport{}, fmt.Errorf("XPS import is closed")
+	}
+	if x.err != nil {
+		return nil, XPSImportReport{}, x.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, XPSImportReport{}, err
+	}
+	for i := range x.ready {
+		if !x.ready[i] {
+			if err := x.ConvertPage(ctx, i); err != nil {
+				return nil, XPSImportReport{}, err
+			}
+		}
+	}
+	if !x.finished {
+		if x.importer.allDocuments && x.importer.reader.DocumentCount() > 1 {
+			if err := x.appendRemainingDocuments(ctx); err != nil {
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					x.err = err
+				}
+				return nil, XPSImportReport{}, err
+			}
+		}
+		x.finished = true
+	}
+	return x.importer.editor, x.importer.report, nil
+}
+
+// appendRemainingDocuments 将多文档XPS中第2至末尾固定文档合并为目标编辑器的多个OFD文档节点
+// 入参: ctx 取消上下文
+// 返回: error 转换或合并错误
+func (x *XPSImport) appendRemainingDocuments(ctx context.Context) error {
+	imp := x.importer
+	imp.setContext(imp.resources.context(ctx))
+	totalDocs := imp.reader.DocumentCount()
+	for docIdx := 1; docIdx < totalDocs; docIdx++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		subOpts := x.options
+		subOpts.DocumentIndex = docIdx
+		subOpts.ExtractDocument = true
+		subImp, err := newXPSDocumentImporter(ctx, imp.reader, imp.source, docIdx, false, subOpts, imp.renderer, imp.rasterDPI, editorProgress(nil))
+		if err != nil {
+			return err
+		}
+		for i := range subImp.pageCount {
+			if err := subImp.convertReaderPage(ctx, i); err != nil {
+				_ = subImp.editor.Close()
+				return fmt.Errorf("import XPS document %d page %d: %w", docIdx+1, i+1, err)
+			}
+			subImp.report.Pages++
+		}
+		subReader, err := subImp.editor.Reader(ctx)
+		if err != nil {
+			_ = subImp.editor.Close()
+			return err
+		}
+		_, importErr := imp.editor.ImportDocumentsContext(ctx, subReader, []int{0}, imp.editor.DocumentCount(), DocumentImportOptions{})
+		_ = subReader.Close()
+		_ = subImp.editor.Close()
+		if importErr != nil {
+			return importErr
+		}
+		imp.report.Documents++
+		imp.report.Pages += subImp.report.Pages
+		imp.report.TextObjects += subImp.report.TextObjects
+		imp.report.PathObjects += subImp.report.PathObjects
+		imp.report.ImageObjects += subImp.report.ImageObjects
+		imp.report.Links += subImp.report.Links
+		for _, w := range subImp.report.Warnings {
+			imp.addWarning(w)
+		}
+	}
+	return nil
+}
+
+// Reset 放弃已转换内容并重建导入会话，保留文档标识与加密配置
+// 入参: ctx 取消上下文
+// 返回: error 重建错误
+func (x *XPSImport) Reset(ctx context.Context) error {
+	if x == nil || x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	next, err := NewXPSImport(ctx, x.input, x.options)
+	if err != nil {
+		return err
+	}
+	next.importer.editor.Info.DocID = x.importer.editor.Info.DocID
+	next.importer.editor.encryption = x.importer.editor.encryption
+	next.importer.editor.syncEncryptionHold()
+	_ = x.Close()
+	*x = *next
+	return nil
+}
+
+// Close 释放XPS阅读器、增量快照及未交付的编辑器资源，不关闭调用方的输入源
+// 返回: error 关闭错误
+func (x *XPSImport) Close() error {
+	if x == nil || x.importer == nil {
+		return nil
+	}
+	if x.live != nil && x.live.reader != nil {
+		_ = x.live.reader.Close()
+	}
+	if !x.finished && x.importer.editor != nil {
+		_ = x.importer.editor.Close()
+	}
+	var err error
+	if x.importer.reader != nil {
+		err = x.importer.reader.Close()
+	}
+	x.importer = nil
+	x.live = nil
+	x.targetSync = nil
+	x.ready = nil
+	return err
+}
+
+// addWarning 去重记录XPS导入诊断告警
+// 入参: diag 诊断条目
+func (p *xpsImporter) addWarning(diag XPSDiagnostic) {
+	if diag.Message == "" {
+		return
+	}
+	if p.warningSeen[diag] {
+		return
+	}
+	p.warningSeen[diag] = true
+	p.report.Warnings = append(p.report.Warnings, diag)
+}
+
+// convertReaderPage 遍历并转换随机阅读器中的单页到编辑器对应页
+// 入参: ctx 取消上下文, localPage 零基文档内页序号
+// 返回: error 遍历或提交错误
+func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) error {
+	conv := &xpsSceneConverter{
+		importer:  p,
+		ctx:       ctx,
+		pageIndex: localPage,
+	}
+	visitor := conv.visitor()
+	walkOpts := &xpsgo.WalkOptions{
+		ExpandVisualBrush:      true,
+		ExpandTiledVisualBrush: false,
+		ResolveGlyphOutlines:   true,
+		IncludeInvisible:       true,
+		RenderFallbackDPI:      p.rasterDPI,
+	}
+	if err := p.reader.Walk(ctx, p.pageOffset+localPage, visitor, walkOpts); err != nil {
+		return err
+	}
+	return conv.commit()
+}
+
+// xpsRectToBox 根据对象边界生成标准化Box，过滤非法或退化值
+// 入参: r 毫米矩形
+// 返回: Box 标准化外接框
+func xpsRectToBox(r xpsgo.Rect) Box {
+	w, h := r.Width, r.Height
+	if w < 1e-6 {
+		w = 1e-6
+	}
+	if h < 1e-6 {
+		h = 1e-6
+	}
+	return Box{X: r.X, Y: r.Y, W: w, H: h}
+}

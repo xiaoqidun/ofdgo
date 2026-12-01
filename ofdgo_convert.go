@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/xiaoqidun/pdfgo"
+	"github.com/xiaoqidun/xpsgo"
 )
 
 // OutputFormat 描述文档输出格式，Paged表示逐页文件，Raster表示受DPI控制的位图
@@ -86,11 +87,12 @@ type ConvertOptions struct {
 	ReaderOptions   []ReaderOption
 	RendererOptions []RendererOption
 	PDF             PDFImportOptions
+	XPS             XPSImportOptions
 	OnProgress      func(ConvertProgress) error
 	PageOutput      func(index int, export func(io.Writer) error) error
 }
 
-// ConvertReport 汇总源格式、输出格式、页数、字节数及PDF转换诊断
+// ConvertReport 汇总源格式、输出格式、页数、字节数及PDF或XPS转换诊断
 // Unchanged表示无需转换或原样交付源文件，Bytes仅统计实际输出，不包含调用方额外封装
 type ConvertReport struct {
 	Input     string          `json:"input"`
@@ -99,6 +101,7 @@ type ConvertReport struct {
 	Bytes     int64           `json:"bytes"`
 	Unchanged bool            `json:"unchanged,omitempty"`
 	PDF       PDFImportReport `json:"pdf"`
+	XPS       XPSImportReport `json:"xps,omitempty"`
 	Fonts     []FontChange    `json:"fonts,omitempty"`
 }
 
@@ -164,6 +167,7 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 		}
 		options.ReaderOptions = append(slices.Clone(options.ReaderOptions), WithResources(options.Resources))
 		options.PDF.Resources = options.Resources
+		options.XPS.Resources = options.Resources
 	}
 	if options.Pool != nil {
 		if err = options.Pool.acquire(ctx, false, 0); err != nil {
@@ -188,6 +192,9 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 	format := strings.ToLower(strings.TrimSpace(options.Format))
 	if format == "jpeg" {
 		format = "jpg"
+	}
+	if format == "openxps" {
+		format = "oxps"
 	}
 	for _, candidate := range OutputFormats() {
 		if candidate.Value == format {
@@ -261,15 +268,23 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 	var reader *Reader
 	var editor *Editor
 	var count int
-	if report.Input != "pdf" && report.Input != "ofd" {
+	if report.Input == "openxps" {
+		report.Input = "oxps"
+	}
+	isXPSInput := report.Input == "xps" || report.Input == "oxps"
+	isXPSOutput := format == "xps" || format == "oxps"
+	if report.Input != "pdf" && report.Input != "ofd" && !isXPSInput {
 		return report, fmt.Errorf("unsupported input format")
 	}
 	if report.Input == "pdf" && (options.DocumentIndex != 0 || options.VersionID != "" || options.PrimaryVersion) {
 		return report, fmt.Errorf("PDF input does not support document index or version selection")
 	}
-	extractDoc := report.Input == "ofd" && (options.ExtractDocument || options.VersionID != "" || options.PrimaryVersion)
+	if isXPSInput && (options.VersionID != "" || options.PrimaryVersion) {
+		return report, fmt.Errorf("XPS input does not support version selection")
+	}
+	extractDoc := (report.Input == "ofd" || isXPSInput) && (options.ExtractDocument || options.VersionID != "" || options.PrimaryVersion)
 	skipUnchanged := options.SkipUnchanged && !extractDoc && options.Fonts == FontKeep && options.Compression.Mode == CompressionUnchanged && report.Input == format && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
-	if skipUnchanged && report.Input == "pdf" {
+	if skipUnchanged && (report.Input == "pdf" || isXPSInput && options.DocumentIndex == 0) {
 		report.Unchanged = true
 		return report, nil
 	}
@@ -288,6 +303,9 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 		result, optimizeErr := pdfReader.OptimizeTo(ctx, output, pdfgo.OptimizeOptions{Compression: options.Compression.pdfOptions(), Creator: ofdCreator, OnProgress: writeProgress})
 		report.Bytes, report.Unchanged = result.Bytes, result.Preserved
 		return report, optimizeErr
+	}
+	if isXPSInput && isXPSOutput {
+		return convertXPSNative(ctx, operationInput, size, output, format, options, report, progress)
 	}
 	switch report.Input {
 	case "pdf":
@@ -335,6 +353,34 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 		if err != nil {
 			return report, err
 		}
+	case "xps", "oxps":
+		xpsOptions := options.XPS
+		xpsOptions.DocumentIndex = options.DocumentIndex
+		xpsOptions.ExtractDocument = options.ExtractDocument || options.DocumentIndex > 0 || format != "ofd"
+		xpsOptions.Compression = options.Compression
+		if format == "txt" {
+			xpsOptions.Compression = CompressionOptions{}
+		}
+		xpsOptions.RendererOptions = append(append([]RendererOption(nil), xpsOptions.RendererOptions...), options.RendererOptions...)
+		if options.Backends != nil {
+			xpsOptions.RendererOptions = append(xpsOptions.RendererOptions, WithRenderBackends(*options.Backends))
+		}
+		options.RendererOptions = xpsOptions.RendererOptions
+		xpsOptions.OnProgress = func(stage string, completed, total int) error {
+			if err := progress(stage, completed, total); err != nil {
+				return err
+			}
+			if options.XPS.OnProgress != nil {
+				return options.XPS.OnProgress(stage, completed, total)
+			}
+			return nil
+		}
+		editor, report.XPS, err = ImportXPS(ctx, operationInput, xpsOptions)
+		if err != nil {
+			return report, err
+		}
+		defer editor.Close()
+		count = editor.PageCount()
 	}
 	if strings.TrimSpace(options.PageRange) != "" {
 		options.Pages, err = ParsePageRange(options.PageRange, count)
@@ -441,10 +487,222 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 		err = renderer.RenderToMultiPagePDFContext(ctx, writer, indices...)
 	case "txt":
 		err = renderer.RenderToMultiPageTextContext(ctx, writer, indices...)
+	case "xps", "oxps":
+		if report.Input == "ofd" && !extractDoc && options.DocumentIndex == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && reader.DocumentCount() > 1 {
+			report.Pages, err = renderMultiDocOFDToXPS(ctx, reader, format, writer, options, progress)
+		} else if format == "xps" {
+			err = renderer.RenderToMultiPageXPSContext(ctx, writer, indices...)
+		} else {
+			err = renderer.RenderToMultiPageOpenXPSContext(ctx, writer, indices...)
+		}
 	default:
 		err = convertPagedOutput(ctx, renderer, indices, format, writer, &report, options.PageOutput, progress)
 	}
 	return report, err
+}
+
+// convertXPSNative 执行XPS与OpenXPS同家族的原生直通优化、选页提取、单文档提取或方言互转
+// 入参: ctx 取消上下文, input 随机读取输入, size 输入长度, output 输出流, targetFormat 目标格式, options 转换选项, report 报告模板, progress 进度回调
+// 返回: ConvertReport 转换报告, error 转换错误
+func convertXPSNative(ctx context.Context, input *Input, size int64, output io.Writer, targetFormat string, options ConvertOptions, report ConvertReport, progress func(string, int, int) error) (ConvertReport, error) {
+	writer := convertWriter{ctx: ctx, writer: output, count: &report.Bytes}
+	extractSingle := options.ExtractDocument || options.DocumentIndex > 0
+	hasPageSelect := options.Pages != nil || strings.TrimSpace(options.PageRange) != ""
+	if !extractSingle && !hasPageSelect && report.Input == targetFormat && options.Compression.Mode == CompressionUnchanged {
+		if err := progress("write", 0, 0); err != nil {
+			return report, err
+		}
+		xpsReader, err := xpsgo.NewReader(ctx, input, size, nil)
+		if err != nil {
+			return report, err
+		}
+		report.Pages = xpsReader.PageCount()
+		_ = xpsReader.Close()
+		_, err = io.Copy(writer, io.NewSectionReader(input, 0, size))
+		report.Unchanged = err == nil
+		return report, err
+	}
+	xpsReader, err := xpsgo.NewReader(ctx, input, size, nil)
+	if err != nil {
+		return report, err
+	}
+	defer xpsReader.Close()
+	if options.DocumentIndex >= xpsReader.DocumentCount() {
+		return report, fmt.Errorf("XPS document index %d out of range", options.DocumentIndex)
+	}
+	if options.SkipUnchanged && !options.ExtractDocument && !hasPageSelect && report.Input == targetFormat && options.Compression.Mode == CompressionUnchanged {
+		doc, dErr := xpsReader.Document(options.DocumentIndex)
+		if dErr != nil {
+			return report, dErr
+		}
+		report.Pages = len(doc.Pages)
+		report.Unchanged = true
+		return report, nil
+	}
+	dstFormat, err := xpsOutputFormat(targetFormat)
+	if err != nil {
+		return report, err
+	}
+	composeOpts := xpsgo.DefaultComposeOptions()
+	composeOpts.Format = dstFormat
+	composeOpts.Metadata = xpsReader
+	composeOpts.DiscardSignatures = true
+	composeOpts.DiscardSignatureLocations = true
+	composeOpts.PruneUnselectedOutlines = true
+	composeOpts.StripDanglingNavigateUri = true
+	composeOpts.DeduplicateResources = true
+	docPageOffset := func() (xpsgo.Document, int, error) {
+		doc, dErr := xpsReader.Document(options.DocumentIndex)
+		if dErr != nil {
+			return xpsgo.Document{}, 0, dErr
+		}
+		offset := 0
+		for i := range options.DocumentIndex {
+			prev, pErr := xpsReader.Document(i)
+			if pErr != nil {
+				return xpsgo.Document{}, 0, pErr
+			}
+			offset += len(prev.Pages)
+		}
+		return doc, offset, nil
+	}
+	var pkg *xpsgo.Package
+	if hasPageSelect {
+		doc, pageOffset, dErr := docPageOffset()
+		if dErr != nil {
+			return report, dErr
+		}
+		selected := options.Pages
+		if strings.TrimSpace(options.PageRange) != "" {
+			selected, err = ParsePageRange(options.PageRange, len(doc.Pages))
+			if err != nil {
+				return report, err
+			}
+		}
+		indices, iErr := exportPageIndices(len(doc.Pages), selected)
+		if iErr != nil {
+			return report, iErr
+		}
+		sels := make([]xpsgo.PageSelection, len(indices))
+		for i, idx := range indices {
+			sels[i] = xpsgo.PageSelection{Reader: xpsReader, Page: pageOffset + idx}
+		}
+		pkg, err = xpsgo.Compose(ctx, [][]xpsgo.PageSelection{sels}, &composeOpts)
+	} else if extractSingle {
+		if xpsReader.Format() == dstFormat {
+			pkg, err = xpsReader.ExtractDocument(ctx, options.DocumentIndex, nil)
+		} else {
+			doc, pageOffset, dErr := docPageOffset()
+			if dErr != nil {
+				return report, dErr
+			}
+			sels := make([]xpsgo.PageSelection, len(doc.Pages))
+			for i := range doc.Pages {
+				sels[i] = xpsgo.PageSelection{Reader: xpsReader, Page: pageOffset + i}
+			}
+			pkg, err = xpsgo.Compose(ctx, [][]xpsgo.PageSelection{sels}, &composeOpts)
+		}
+	} else if xpsReader.Format() != dstFormat {
+		pkg, err = xpsgo.ConvertFormat(ctx, xpsReader, dstFormat, &composeOpts)
+	} else {
+		pkg, err = xpsReader.Edit(ctx, nil)
+	}
+	if err != nil {
+		return report, err
+	}
+	report.Pages = pkg.PageCount()
+	writeOpts := xpsgo.DefaultWriteOptions()
+	writeOpts.Compression = xpsgo.CompressionDeflate
+	if options.Compression.Mode != CompressionUnchanged {
+		opt := xpsgo.DefaultOptimizationOptions()
+		_, _ = pkg.DeduplicateResources(ctx, &opt)
+		_, _ = pkg.PruneResources(ctx, &opt)
+		_, _ = pkg.RecompressImages(ctx, &opt)
+		writeOpts.Compression = xpsgo.CompressionOptimize
+		writeOpts.SubsetFonts = true
+		writeOpts.CompactFontGIDs = true
+	}
+	if err := progress("write", 0, report.Pages); err != nil {
+		return report, err
+	}
+	_, err = pkg.Write(ctx, writer, &writeOpts)
+	if err == nil {
+		_ = progress("write", report.Pages, report.Pages)
+	}
+	return report, err
+}
+
+// renderMultiDocOFDToXPS 将多文档OFD的所有DocBody按序写出为包含多个FixedDocument的XPS或OpenXPS
+// 入参: ctx 取消上下文, reader 源OFD阅读器, format 目标格式, writer 输出流, options 转换选项, progress 进度回调
+// 返回: int 总页数, error 导出错误
+func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, writer io.Writer, options ConvertOptions, progress func(string, int, int) error) (int, error) {
+	xpsFormat, err := xpsOutputFormat(format)
+	if err != nil {
+		return 0, err
+	}
+	swOpts := xpsStreamWriteOptions(options.Compression, XPSExportOptions{Format: format})
+	sw, err := xpsgo.NewStreamWriter(ctx, writer, xpsFormat, &swOpts)
+	if err != nil {
+		return 0, err
+	}
+	docCount := reader.DocumentCount()
+	totalPages := 0
+	docReaders := make([]*Reader, 0, docCount)
+	renderers := make([]*Renderer, 0, docCount)
+	docPages := make([][]RenderDocumentPage, 0, docCount)
+	defer func() {
+		for _, dr := range docReaders {
+			if dr != nil {
+				_ = dr.Close()
+			}
+		}
+	}()
+	for docIdx := range docCount {
+		dr, dErr := reader.DocumentContext(ctx, docIdx)
+		if dErr != nil {
+			return 0, dErr
+		}
+		docReaders = append(docReaders, dr)
+		r := NewRenderer(dr, options.RendererOptions...)
+		r.SetCompression(options.Compression)
+		if options.Backends != nil {
+			WithRenderBackends(*options.Backends)(r)
+		}
+		if r.backends.XPS == nil {
+			return 0, fmt.Errorf("xps: %w", ErrBackendUnavailable)
+		}
+		pages, pErr := r.collectExportPages(ctx, nil)
+		if pErr != nil {
+			return 0, pErr
+		}
+		renderers = append(renderers, r)
+		docPages = append(docPages, pages)
+		totalPages += len(pages)
+	}
+	session := &xpsStreamSession{
+		ctx:         ctx,
+		writer:      sw,
+		compression: options.Compression,
+		fonts:       make(map[[32]byte]*xpsExportFont),
+		images:      make(map[[32]byte]xpsExportImage),
+	}
+	donePages := 0
+	for docIdx, r := range renderers {
+		session.renderer = r
+		err := session.writeDocumentPages(ctx, r, XPSExportOptions{Format: format}, docPages[docIdx], func(completed, _ int) error {
+			return progress("export", donePages+completed, totalPages)
+		})
+		if err != nil {
+			return 0, err
+		}
+		donePages += len(docPages[docIdx])
+	}
+	if len(renderers) > 0 {
+		if err := session.writeMetadata(ctx, renderers[0]); err != nil {
+			return 0, err
+		}
+	}
+	return totalPages, sw.Close(ctx)
 }
 
 // ConvertToOutput 通过输出事务将输入文档原子转换写出至目标，失败、取消或跳过无改动输出时自动回滚事务
@@ -510,13 +768,15 @@ func OutputFormats() []OutputFormat {
 		{Value: "png", Label: "PNG", Extension: "png", MIME: "image/png", Paged: true, Raster: true},
 		{Value: "jpg", Label: "JPG", Extension: "jpg", MIME: "image/jpeg", Paged: true, Raster: true},
 		{Value: "txt", Label: "TXT", Extension: "txt", MIME: "text/plain"},
+		{Value: "xps", Label: "XPS", Extension: "xps", MIME: "application/vnd.ms-xpsdocument"},
+		{Value: "oxps", Label: "OXPS", Extension: "oxps", MIME: "application/oxps"},
 	}
 }
 
-// DetectFormat 按文件内容识别PDF或OFD，不读取压缩内容或关闭输入
+// DetectFormat 按文件内容识别OFD、PDF、XPS或OpenXPS，不关闭输入
 // 识别结果不代表文档完整有效，仍需通过对应阅读器解析
 // 入参: input 输入源, options 可选阅读配置
-// 返回: string 格式标识pdf或ofd, error 读取错误或不支持的格式
+// 返回: string 格式标识ofd、pdf、xps或oxps, error 读取错误或不支持的格式
 func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
 	var settings readerOptions
 	for _, option := range options {
@@ -530,9 +790,9 @@ func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
 	return detectFormatWithCompatibility(input, settings.compatibility)
 }
 
-// detectFormatWithCompatibility 按文件内容与兼容选项识别PDF或OFD，默认严格遵循标准
+// detectFormatWithCompatibility 按文件内容与兼容选项识别OFD、PDF、XPS或OpenXPS，默认严格遵循标准
 // 入参: input 输入源, compatibility 非标准兼容选项
-// 返回: string 格式标识pdf或ofd, error 读取错误或不支持的格式
+// 返回: string 格式标识ofd、pdf、xps或oxps, error 读取错误或不支持的格式
 func detectFormatWithCompatibility(input *Input, compatibility CompatibilityOptions) (string, error) {
 	if input == nil || input.Size() <= 0 {
 		return "", fmt.Errorf("empty document input")
@@ -558,6 +818,11 @@ func detectFormatWithCompatibility(input *Input, compatibility CompatibilityOpti
 		}
 		if reader.hasPackageFile("OFD.xml") || reader.hasPackageFile("Encryptions.xml") {
 			return "ofd", nil
+		}
+		if xpsFormat, xpsErr := xpsgo.DetectFormat(context.Background(), input, size); xpsErr == nil {
+			if name := xpsFormatString(xpsFormat); name != "" {
+				return name, nil
+			}
 		}
 	} else {
 		if !errors.Is(err, zip.ErrFormat) {

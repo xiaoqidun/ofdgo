@@ -575,7 +575,7 @@ func buildCanvasColorTables(space canvas.ColorSpace) [2]*[256][256]uint8 {
 // 返回: RenderBackends 默认后端组合
 func defaultRenderBackends() RenderBackends {
 	backend := DefaultBackend{}
-	return RenderBackends{FontResources: SFNTBackend{}, Fonts: SFNTBackend{}, Geometry: backend, Compiler: backend, Raster: backend, SVG: backend, PDF: backend, EPS: backend}
+	return RenderBackends{FontResources: SFNTBackend{}, Fonts: SFNTBackend{}, Geometry: backend, Compiler: backend, Raster: backend, SVG: backend, PDF: backend, EPS: backend, XPS: backend}
 }
 
 // canvasSpace 转换为内部光栅色彩空间

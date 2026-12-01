@@ -38,7 +38,7 @@ https://ofdgo.aite.me/#url=<URL编码后的文件地址>
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
-| `url` | 是 | 文件地址，支持OFD、PDF |
+| `url` | 是 | 文件地址，支持OFD、PDF、XPS、OpenXPS |
 | `name` | 否 | 文件名称，默认自动获取 |
 | `page` | 否 | 物理页码，默认1，超过总页数取末页 |
 

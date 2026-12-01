@@ -91,8 +91,9 @@ type session struct {
 	ctx                 context.Context
 	source              *session
 	input               *ofdgo.Input
-	pdfSource           *ofdgo.Input
-	pdfFontNames        []string
+	sourceInput         *ofdgo.Input
+	sourceFormat        string
+	sourceFontNames     []string
 	fontFS              *ofdgo.FontFS
 	doc                 *ofdgo.Document
 	pageCache           *sharedPageCache
@@ -120,7 +121,7 @@ type session struct {
 	detailsUnchanged    bool
 	revision            uint64
 	baseRevision        uint64
-	pdfSyncGen          uint64
+	sourceSyncGen       uint64
 }
 
 // documentMeta 文档描述，供信息展示与包内文档管理共用
@@ -545,8 +546,33 @@ type outputContext struct {
 	interval   uint8
 }
 
-// pendingPDF 保存当前标签的增量转换、输入及操作回调
-type pendingPDF struct {
+// sourceImporter 统一外部文档的渐进转换和按需同步接口
+type sourceImporter interface {
+	PageCount() int
+	Ready(int) bool
+	ConvertPage(context.Context, int) error
+	Reader(context.Context, int) (*ofdgo.Reader, error)
+	SyncReader(context.Context, *ofdgo.Reader, int) error
+	PageSynced(*ofdgo.Reader, int) bool
+	PageText(context.Context, int, *ofdgo.Renderer) (*ofdgo.PageText, error)
+	Reset(context.Context) error
+	Close() error
+	finish(context.Context) (*ofdgo.Editor, []byte, error)
+	pdfDestination(context.Context, int, ofdgo.Dest) (ofdgo.PDFDestinationTarget, bool, error)
+}
+
+// pdfSourceImporter 包装PDF渐进导入器以实现sourceImporter接口
+type pdfSourceImporter struct {
+	*ofdgo.PDFImport
+}
+
+// xpsSourceImporter 包装XPS与OpenXPS渐进导入器以实现sourceImporter接口
+type xpsSourceImporter struct {
+	*ofdgo.XPSImport
+}
+
+// pendingSource 保存当前标签外部文档的增量转换、输入及操作回调
+type pendingSource struct {
 	mu                sync.Mutex
 	closed            atomic.Bool
 	finished          atomic.Bool
@@ -555,7 +581,8 @@ type pendingPDF struct {
 	fgDone            chan struct{}
 	closedCh          chan struct{}
 	syncGen           uint64
-	importer          *ofdgo.PDFImport
+	format            string
+	importer          sourceImporter
 	retry             atomic.Bool
 	input             *ofdgo.Input
 	fontNames         []string
@@ -584,35 +611,82 @@ type batchFontCache struct {
 
 // businessEngine 独立文档、编辑、剪贴板及操作上下文
 type businessEngine struct {
-	resources        *ofdgo.Resources
-	currentSession   *session
-	currentEditor    *ofdgo.Editor
-	pdf              *pendingPDF
-	pdfFont          platformValue
-	pdfWarnings      []byte
-	saveMu           sync.Mutex
-	saveSnapshot     *ofdgo.Editor
-	printDocument    *ofdgo.PrintDocument
-	pendingImport    *ofdgo.Reader
-	copiedObjects    *editorClipboard
-	portableObjects  *editorClipboard
-	copiedStyle      *ofdgo.GraphicObject
-	ctx              context.Context
-	resolveInput     func(context.Context, any) (io.ReaderAt, int64, error)
-	loadFont         func(string) ([]byte, error)
-	conversionPool   *ofdgo.ConversionPool
-	batchFontKey     string
-	batchFontFS      *ofdgo.FontFS
-	editorFontOwner  *ofdgo.Editor
-	editorFontFS     *ofdgo.FontFS
-	editorFontSynced bool
-	compatibility    ofdgo.CompatibilityOptions
+	resources           *ofdgo.Resources
+	currentSession      *session
+	currentEditor       *ofdgo.Editor
+	source              *pendingSource
+	sourceFont          platformValue
+	sourceWarnings      []byte
+	saveMu              sync.Mutex
+	saveSnapshot        *ofdgo.Editor
+	printDocument       *ofdgo.PrintDocument
+	pendingImport       *ofdgo.Reader
+	pendingImportEditor *ofdgo.Editor
+	copiedObjects       *editorClipboard
+	portableObjects     *editorClipboard
+	copiedStyle         *ofdgo.GraphicObject
+	ctx                 context.Context
+	resolveInput        func(context.Context, any) (io.ReaderAt, int64, error)
+	loadFont            func(string) ([]byte, error)
+	conversionPool      *ofdgo.ConversionPool
+	batchFontKey        string
+	batchFontFS         *ofdgo.FontFS
+	editorFontOwner     *ofdgo.Editor
+	editorFontFS        *ofdgo.FontFS
+	editorFontSynced    bool
+	compatibility       ofdgo.CompatibilityOptions
 }
 
 // pageSearchMatch 保存批量搜索匹配及其零基页面索引
 type pageSearchMatch struct {
 	ofdgo.TextMatch
 	Page int `json:"page"`
+}
+
+// finish 完成PDF全部页面转换并序列化警告信息
+// 入参: ctx 操作上下文
+// 返回: *ofdgo.Editor 完整编辑器, []byte 警告JSON, error 转换错误
+func (p pdfSourceImporter) finish(ctx context.Context) (*ofdgo.Editor, []byte, error) {
+	editor, report, err := p.Finish(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	warnings, err := json.Marshal(report.Warnings)
+	if err != nil {
+		_ = editor.Close()
+		return nil, nil, err
+	}
+	return editor, warnings, nil
+}
+
+// pdfDestination 解析PDF页面的原始跳转目标
+// 入参: ctx 操作上下文, page 源页面索引, dest 跳转目标
+// 返回: ofdgo.PDFDestinationTarget 原始目标, bool 是否命中, error 解析错误
+func (p pdfSourceImporter) pdfDestination(ctx context.Context, page int, dest ofdgo.Dest) (ofdgo.PDFDestinationTarget, bool, error) {
+	return p.PDFDestination(ctx, page, dest)
+}
+
+// finish 完成XPS或OpenXPS全部页面转换并序列化警告信息
+// 入参: ctx 操作上下文
+// 返回: *ofdgo.Editor 完整编辑器, []byte 警告JSON, error 转换错误
+func (x xpsSourceImporter) finish(ctx context.Context) (*ofdgo.Editor, []byte, error) {
+	editor, report, err := x.Finish(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	warnings, err := json.Marshal(report.Warnings)
+	if err != nil {
+		_ = editor.Close()
+		return nil, nil, err
+	}
+	return editor, warnings, nil
+}
+
+// pdfDestination 对XPS与OpenXPS文档返回未命中
+// 入参: _ 忽略操作上下文, _ 忽略源页面索引, _ 忽略跳转目标
+// 返回: ofdgo.PDFDestinationTarget 空目标, bool 恒为false, error 恒为nil
+func (x xpsSourceImporter) pdfDestination(_ context.Context, _ int, _ ofdgo.Dest) (ofdgo.PDFDestinationTarget, bool, error) {
+	return ofdgo.PDFDestinationTarget{}, false, nil
 }
 
 // availableExportFormats 获取导出格式
@@ -687,6 +761,8 @@ func exportFormat(value string) (ofdgo.OutputFormat, bool) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "jpeg" {
 		value = "jpg"
+	} else if value == "openxps" {
+		value = "oxps"
 	}
 	for _, format := range availableExportFormats() {
 		if format.Value == value {
@@ -1521,7 +1597,7 @@ func (s *session) exportPage(index int, value string, dpi float64, writer io.Wri
 	return format, renderer.RenderToContext(s.outputContext(), page, writer, format.Value)
 }
 
-// exportDocument 导出文档为PDF、TXT或逐页打包ZIP
+// exportDocument 导出文档为PDF、TXT、逐页打包ZIP、XPS或OXPS
 // 入参: value 导出格式, dpi 图片DPI, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: ofdgo.OutputFormat 导出格式, error 错误信息
 func (s *session) exportDocument(value string, dpi float64, writer io.Writer, indices ...int) (ofdgo.OutputFormat, error) {
@@ -1537,6 +1613,9 @@ func (s *session) exportDocument(value string, dpi float64, writer io.Writer, in
 	}
 	if format.Value == "txt" {
 		return format, s.Renderer.RenderToMultiPageTextContext(s.outputContext(), writer, indices...)
+	}
+	if format.Value == "xps" || format.Value == "oxps" {
+		return format, s.exportXPS(format.Value, writer, indices...)
 	}
 	renderer := *s.Renderer
 	if dpi > 0 && (format.Value == "png" || format.Value == "jpg") {
@@ -1556,7 +1635,7 @@ func (s *session) exportPDF(writer io.Writer, indices ...int) error {
 		return fmt.Errorf("ofd document is not opened")
 	}
 	ctx := s.outputContext()
-	if s.pdfSource != nil && s.editor == nil && len(indices) == 0 && s.Renderer.RenderAnnotations() {
+	if s.sourceInput != nil && s.sourceFormat == "pdf" && s.editor == nil && len(indices) == 0 && s.Renderer.RenderAnnotations() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1565,7 +1644,7 @@ func (s *session) exportPDF(writer io.Writer, indices ...int) error {
 				return err
 			}
 		}
-		_, err := ofdgo.Convert(ctx, s.pdfSource, writer, ofdgo.ConvertOptions{Input: "pdf", Format: "pdf", Compression: s.Renderer.Compression()})
+		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, ofdgo.ConvertOptions{Input: "pdf", Format: "pdf", Compression: s.Renderer.Compression()})
 		if err == nil && s.Renderer.OnExportProgress != nil {
 			err = s.Renderer.OnExportProgress(len(s.doc.Pages.Page), len(s.doc.Pages.Page))
 		}
@@ -1575,6 +1654,47 @@ func (s *session) exportPDF(writer io.Writer, indices ...int) error {
 		return err
 	}
 	return s.Renderer.RenderToMultiPagePDFContext(ctx, writer, indices...)
+}
+
+// exportXPS 导出文档为XPS或OpenXPS
+// 入参: formatValue 目标格式（xps或oxps）, writer 输出流, indices 零基页面索引，省略则全部
+// 返回: error 错误信息
+func (s *session) exportXPS(formatValue string, writer io.Writer, indices ...int) error {
+	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
+		return fmt.Errorf("ofd document is not opened")
+	}
+	ctx := s.outputContext()
+	if s.sourceInput != nil && (s.sourceFormat == "xps" || s.sourceFormat == "oxps") && s.editor == nil && len(indices) == 0 && s.Renderer.RenderAnnotations() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.Renderer.OnExportProgress != nil {
+			if err := s.Renderer.OnExportProgress(0, len(s.doc.Pages.Page)); err != nil {
+				return err
+			}
+		}
+		convertOpts := ofdgo.ConvertOptions{
+			Input:       s.sourceFormat,
+			Format:      formatValue,
+			Compression: s.Renderer.Compression(),
+		}
+		if docIdx := s.Reader.DocumentIndex(); docIdx > 0 {
+			convertOpts.DocumentIndex = docIdx
+			convertOpts.ExtractDocument = true
+		}
+		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, convertOpts)
+		if err == nil && s.Renderer.OnExportProgress != nil {
+			err = s.Renderer.OnExportProgress(len(s.doc.Pages.Page), len(s.doc.Pages.Page))
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		return err
+	}
+	if formatValue == "oxps" {
+		return s.Renderer.RenderToMultiPageOpenXPSContext(ctx, writer, indices...)
+	}
+	return s.Renderer.RenderToMultiPageXPSContext(ctx, writer, indices...)
 }
 
 // get 查询页面并在命中时更新最近访问顺序
@@ -1805,8 +1925,8 @@ func (c *outputContext) Err() error {
 	return c.Context.Err()
 }
 
-// markClosed 标记渐进PDF任务已关闭并立即唤醒等待前台让步的后台协程
-func (p *pendingPDF) markClosed() {
+// markClosed 标记渐进外部文档任务已关闭并立即唤醒等待前台让步的后台协程
+func (p *pendingSource) markClosed() {
 	p.closed.Store(true)
 	p.fgMu.Lock()
 	if p.closedCh == nil {
@@ -1821,7 +1941,7 @@ func (p *pendingPDF) markClosed() {
 }
 
 // beginForeground 登记前台按需同步页面请求，促使后台转换主动让出互斥锁
-func (p *pendingPDF) beginForeground() {
+func (p *pendingSource) beginForeground() {
 	p.fgMu.Lock()
 	if p.foregroundWaiters.Add(1) == 1 {
 		p.fgDone = make(chan struct{})
@@ -1830,7 +1950,7 @@ func (p *pendingPDF) beginForeground() {
 }
 
 // endForeground 注销前台按需同步请求并在全部完成时唤醒后台转换
-func (p *pendingPDF) endForeground() {
+func (p *pendingSource) endForeground() {
 	p.fgMu.Lock()
 	if p.foregroundWaiters.Add(-1) == 0 && p.fgDone != nil {
 		close(p.fgDone)
@@ -1842,7 +1962,7 @@ func (p *pendingPDF) endForeground() {
 // waitForeground 等待所有前台按需同步请求结束，响应上下文取消及任务关闭
 // 入参: ctx 取消上下文
 // 返回: error 取消错误
-func (p *pendingPDF) waitForeground(ctx context.Context) error {
+func (p *pendingSource) waitForeground(ctx context.Context) error {
 	for p.foregroundWaiters.Load() > 0 {
 		if p.closed.Load() {
 			return context.Canceled
@@ -2150,15 +2270,15 @@ func (e *businessEngine) detectDocumentFormat(args []platformValue) (any, error)
 	return ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
 }
 
-// clearPDF 释放当前标签的未完成转换和输入
-func (e *businessEngine) clearPDF() {
-	e.pdfWarnings = nil
-	e.pdfFont = platformValue{}
-	if e.pdf == nil {
+// clearSource 释放当前标签的未完成外部文档转换和输入
+func (e *businessEngine) clearSource() {
+	e.sourceWarnings = nil
+	e.sourceFont = platformValue{}
+	if e.source == nil {
 		return
 	}
-	pending := e.pdf
-	e.pdf = nil
+	pending := e.source
+	e.source = nil
 	pending.markClosed()
 	if pending.operation != nil && pending.operation.cancel != nil {
 		pending.operation.cancel()
@@ -2174,32 +2294,32 @@ func (e *businessEngine) clearPDF() {
 	}
 }
 
-// pdfContext 更新当前操作的取消、进度和按需字体读取回调
+// sourceContext 更新当前外部文档转换操作的取消、进度和按需字体读取回调
 // 入参: args 进度及字体回调
 // 返回: any 是否仍有待转换内容, error 参数错误
-func (e *businessEngine) pdfContext(args []platformValue) (any, error) {
+func (e *businessEngine) sourceContext(args []platformValue) (any, error) {
 	if len(args) != 2 {
-		return nil, fmt.Errorf("missing PDF callbacks")
+		return nil, fmt.Errorf("missing source callbacks")
 	}
-	e.pdfFont = args[1]
-	if e.pdf != nil {
-		e.pdf.progress, e.pdf.font = args[0], args[1]
+	e.sourceFont = args[1]
+	if e.source != nil {
+		e.source.progress, e.source.font = args[0], args[1]
 	}
-	return e.pdf != nil, nil
+	return e.source != nil, nil
 }
 
-// openPDF 建立PDF索引，当前页转换由阅读请求触发
+// openSource 建立PDF、XPS或OpenXPS渐进索引，当前页转换由阅读请求触发
 // 入参: args 输入、字体、密码、注解设置、字体目录、进度及字体回调
 // 返回: any 文档索引, error 打开错误
-func (e *businessEngine) openPDF(args []platformValue) (any, error) {
+func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	if len(args) != 7 {
-		return nil, fmt.Errorf("missing PDF input")
+		return nil, fmt.Errorf("missing source input")
 	}
 	input, err := e.inputFromValue(args[0])
 	if err != nil {
 		return nil, err
 	}
-	pending := &pendingPDF{input: input, page: -1, progress: args[5], font: args[6]}
+	pending := &pendingSource{input: input, page: -1, progress: args[5], font: args[6]}
 	keep := false
 	var password []byte
 	defer func() { clear(password) }()
@@ -2222,12 +2342,11 @@ func (e *businessEngine) openPDF(args []platformValue) (any, error) {
 		}
 		password = slices.Clone(password)
 	}
-	cancelPDF := e.bindPDFOperation(pending)
-	defer cancelPDF()
-	options := ofdgo.PDFImportOptions{Resources: e.resources, PasswordUTF8: true, Password: password,
-		OnProgress: func(stage string, completed, total int) error {
-			return pending.report(stage, completed, total)
-		},
+	cancelSource := e.bindSourceOperation(pending)
+	defer cancelSource()
+	format, err := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
+	if err != nil {
+		return nil, err
 	}
 	sources := []fs.FS{ofdgo.NewFontFS(fonts)}
 	var lazyFontFS *ofdgo.FontFS
@@ -2242,15 +2361,45 @@ func (e *businessEngine) openPDF(args []platformValue) (any, error) {
 		pending.lazyFontFS = lazyFontFS
 		sources = append(sources, lazyFontFS)
 	}
-	options.RendererOptions = []ofdgo.RendererOption{ofdgo.WithFontFS(sources...)}
-	pending.importer, err = ofdgo.NewPDFImport(pending.operation, input, options)
-	if err != nil {
-		return nil, err
+	rendererOpts := []ofdgo.RendererOption{ofdgo.WithFontFS(sources...)}
+	onProgress := func(stage string, completed, total int) error {
+		return pending.report(stage, completed, total)
 	}
-	if len(password) != 0 {
-		if err := pending.importer.SetEncryption(&ofdgo.EncryptionOptions{Password: password}); err != nil {
-			return nil, err
+	switch format {
+	case "pdf":
+		options := ofdgo.PDFImportOptions{
+			Resources:       e.resources,
+			PasswordUTF8:    true,
+			Password:        password,
+			RendererOptions: rendererOpts,
+			OnProgress:      onProgress,
 		}
+		importer, importErr := ofdgo.NewPDFImport(pending.operation, input, options)
+		if importErr != nil {
+			return nil, importErr
+		}
+		if len(password) != 0 {
+			if encErr := importer.SetEncryption(&ofdgo.EncryptionOptions{Password: password}); encErr != nil {
+				_ = importer.Close()
+				return nil, encErr
+			}
+		}
+		pending.format = "pdf"
+		pending.importer = pdfSourceImporter{importer}
+	case "xps", "oxps":
+		options := ofdgo.XPSImportOptions{
+			Resources:       e.resources,
+			RendererOptions: rendererOpts,
+			OnProgress:      onProgress,
+		}
+		importer, importErr := ofdgo.NewXPSImport(pending.operation, input, options)
+		if importErr != nil {
+			return nil, importErr
+		}
+		pending.format = format
+		pending.importer = xpsSourceImporter{importer}
+	default:
+		return nil, fmt.Errorf("unsupported source format: %s", format)
 	}
 	reader, err := pending.importer.Reader(pending.operation, -1)
 	if err != nil {
@@ -2269,34 +2418,35 @@ func (e *businessEngine) openPDF(args []platformValue) (any, error) {
 		_ = reader.Close()
 		return nil, err
 	}
-	e.clearPDF()
+	e.clearSource()
 	e.clearImport()
 	_ = e.closeCurrentEditor()
 	_ = e.currentSession.close()
 	pending.syncGen = 1
-	nextSession.pdfSyncGen = 1
-	nextSession.pdfFontNames = pending.fontNames
+	nextSession.sourceSyncGen = 1
+	nextSession.sourceFormat = pending.format
+	nextSession.sourceFontNames = pending.fontNames
 	e.currentSession = nextSession
 	e.copiedObjects, e.copiedStyle = nil, nil
-	e.pdf, e.pdfFont = pending, args[6]
+	e.source, e.sourceFont = pending, args[6]
 	keep = true
 	return nextSession.summary(nil), nil
 }
 
-// pdfError 记录需要重建的取消状态，后续请求可继续使用原文档
+// sourceError 记录需要重建的取消状态，后续请求可继续使用原文档
 // 入参: err 转换错误
 // 返回: error 原错误
-func (e *businessEngine) pdfError(err error) error {
+func (e *businessEngine) sourceError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		e.pdf.retry.Store(true)
+		e.source.retry.Store(true)
 	}
 	return err
 }
 
-// replacePDFReader 切换独立阅读快照，保留字体、文字和页面尺寸缓存及注解设置
+// replaceSourceReader 切换独立阅读快照，保留字体、文字和页面尺寸缓存及注解设置
 // 入参: reader 已生成的阅读器
 // 返回: error 会话创建错误
-func (e *businessEngine) replacePDFReader(reader *ofdgo.Reader) error {
+func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 	previous := e.currentSession
 	if previous == nil {
 		_ = reader.Close()
@@ -2311,13 +2461,14 @@ func (e *businessEngine) replacePDFReader(reader *ofdgo.Reader) error {
 	ofdgo.WithFontFS(sources...)(next.Renderer)
 	ofdgo.WithRenderBackends(previous.Renderer.Backends())(next.Renderer)
 	next.Renderer.SetCompatibility(previous.Renderer.Compatibility())
-	if e.pdf != nil && e.pdf.operation != nil {
-		next.ctx = e.pdf.operation
+	if e.source != nil && e.source.operation != nil {
+		next.ctx = e.source.operation
 	} else {
 		next.ctx = e.operationContext()
 	}
 	next.fontFS = previous.fontFS
-	next.pdfFontNames = previous.pdfFontNames
+	next.sourceFormat = previous.sourceFormat
+	next.sourceFontNames = previous.sourceFontNames
 	next.svgFonts = previous.svgFonts
 	next.textCache = previous.textCache
 	next.boxCache = previous.boxCache
@@ -2325,16 +2476,16 @@ func (e *businessEngine) replacePDFReader(reader *ofdgo.Reader) error {
 	return previous.close()
 }
 
-// finishPDF 补全转换后直接创建阅读快照，不生成中间压缩包
+// finishSource 补全外部文档转换后直接创建阅读快照，不生成中间压缩包
 // 返回: []byte 转换警告JSON, error 转换错误
-func (e *businessEngine) finishPDF() ([]byte, error) {
-	if e.pdf == nil {
-		return e.pdfWarnings, nil
+func (e *businessEngine) finishSource() ([]byte, error) {
+	if e.source == nil {
+		return e.sourceWarnings, nil
 	}
-	pending := e.pdf
-	editor, report, err := pending.importer.Finish(pending.operation)
+	pending := e.source
+	editor, warnings, err := pending.importer.finish(pending.operation)
 	if err != nil {
-		return nil, e.pdfError(err)
+		return nil, e.sourceError(err)
 	}
 	completed := false
 	keepEditor := false
@@ -2346,15 +2497,11 @@ func (e *businessEngine) finishPDF() ([]byte, error) {
 			pending.retry.Store(true)
 		}
 	}()
-	warnings, err := json.Marshal(report.Warnings)
-	if err != nil {
-		return nil, err
-	}
 	reader, err := editor.Reader(pending.operation)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.replacePDFReader(reader); err != nil {
+	if err := e.replaceSourceReader(reader); err != nil {
 		if e.currentSession == nil || e.currentSession.Reader != reader {
 			_ = reader.Close()
 		}
@@ -2376,39 +2523,40 @@ func (e *businessEngine) finishPDF() ([]byte, error) {
 		}
 	} else {
 		e.currentSession.input = pending.input
-		e.currentSession.pdfSource = pending.input
+		e.currentSession.sourceInput = pending.input
+		e.currentSession.sourceFormat = pending.format
 	}
 	pending.input = nil
 	completed = true
 	pending.importer.Close()
-	e.pdf = nil
-	e.pdfWarnings = warnings
+	e.source = nil
+	e.sourceWarnings = warnings
 	return warnings, nil
 }
 
-// loadPDF 按时间片补全未转换页面，全部完成后交付完整会话
+// loadSource 按时间片补全未转换页面，全部完成后交付完整会话
 // 入参: args 空参数
 // 返回: any 完成标识、文档信息及警告, error 转换错误
-func (e *businessEngine) loadPDF(args []platformValue) (any, error) {
+func (e *businessEngine) loadSource(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
-	if e.pdf != nil {
+	if e.source != nil {
 		deadline := time.Now().Add(32 * time.Millisecond)
-		for e.pdf.next < e.pdf.importer.PageCount() {
-			index := e.pdf.next
-			if !e.pdf.importer.Ready(index) {
-				if err := e.pdf.importer.ConvertPage(e.pdf.operation, index); err != nil {
-					return nil, e.pdfError(err)
+		for e.source.next < e.source.importer.PageCount() {
+			index := e.source.next
+			if !e.source.importer.Ready(index) {
+				if err := e.source.importer.ConvertPage(e.source.operation, index); err != nil {
+					return nil, e.sourceError(err)
 				}
 			}
-			e.pdf.next++
+			e.source.next++
 			if time.Now().After(deadline) {
 				return map[string]any{"done": false}, nil
 			}
 		}
 	}
-	warnings, err := e.finishPDF()
+	warnings, err := e.finishSource()
 	if err != nil {
 		return nil, err
 	}
@@ -2419,30 +2567,30 @@ func (e *businessEngine) loadPDF(args []platformValue) (any, error) {
 // 入参: name 命令名称
 // 返回: error 文档尚未完整时返回ErrIncompleteDocument
 func (e *businessEngine) checkDocument(name string) error {
-	if e.pdf == nil {
+	if e.source == nil {
 		return nil
 	}
 	switch name {
 	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview":
 		return nil
-	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoPDFContext", "ofdgoOpenPDF", "ofdgoOpen", "ofdgoLoadPDF", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF":
+	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF":
 		return nil
 	default:
 		return ofdgo.ErrIncompleteDocument
 	}
 }
 
-// bindPDFOperation 更新取消上下文并保留转换阶段，时间片检查不重置进度
+// bindSourceOperation 更新取消上下文并保留转换阶段，时间片检查不重置进度
 // 入参: pending 当前转换任务
 // 返回: func() 退出时释放派生取消上下文的清理函数
-func (e *businessEngine) bindPDFOperation(pending *pendingPDF) func() {
-	return e.bindPDFContext(pending, e.operationContext())
+func (e *businessEngine) bindSourceOperation(pending *pendingSource) func() {
+	return e.bindSourceContext(pending, e.operationContext())
 }
 
-// bindPDFContext 为渐进PDF任务绑定指定取消上下文与当次进度回调
+// bindSourceContext 为渐进外部文档任务绑定指定取消上下文与当次进度回调
 // 入参: pending 当前转换任务, baseCtx 本次请求的取消上下文
 // 返回: func() 退出时释放派生取消上下文的清理函数
-func (e *businessEngine) bindPDFContext(pending *pendingPDF, baseCtx context.Context) func() {
+func (e *businessEngine) bindSourceContext(pending *pendingSource, baseCtx context.Context) func() {
 	if pending.operation != nil && pending.operation.cancel != nil {
 		pending.operation.cancel()
 	}
@@ -2467,98 +2615,98 @@ func (e *businessEngine) bindPDFContext(pending *pendingPDF, baseCtx context.Con
 	}
 }
 
-// preparePDF 为页面读取、定位和后台加载绑定转换上下文，不隐式补全文档
+// prepareSource 为页面读取、定位和后台加载绑定转换上下文，不隐式补全文档
 // 入参: name 命令名称, args 命令参数
 // 返回: func() 退出时释放派生取消上下文的清理函数, error 转换或取消错误
-func (e *businessEngine) preparePDF(name string, args []platformValue) (func(), error) {
-	if e.pdf == nil {
+func (e *businessEngine) prepareSource(name string, args []platformValue) (func(), error) {
+	if e.source == nil {
 		return nil, nil
 	}
 	switch name {
-	case "ofdgoLoadPDF", "ofdgoRenderPage", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoOpenLinks", "ofdgoDestinationView":
+	case "ofdgoLoadSource", "ofdgoRenderPage", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoOpenLinks", "ofdgoDestinationView":
 	default:
 		return nil, nil
 	}
-	cancelPDF := e.bindPDFOperation(e.pdf)
-	e.pdf.operation.checked = time.Now()
-	e.pdf.operation.interval = 255
-	e.currentSession.ctx = e.pdf.operation
-	if e.pdf.retry.Load() {
-		if err := e.pdf.importer.Reset(e.pdf.operation); err != nil {
-			cancelPDF()
+	cancelSource := e.bindSourceOperation(e.source)
+	e.source.operation.checked = time.Now()
+	e.source.operation.interval = 255
+	e.currentSession.ctx = e.source.operation
+	if e.source.retry.Load() {
+		if err := e.source.importer.Reset(e.source.operation); err != nil {
+			cancelSource()
 			return nil, err
 		}
-		reader, err := e.pdf.importer.Reader(e.pdf.operation, -1)
+		reader, err := e.source.importer.Reader(e.source.operation, -1)
 		if err != nil {
-			cancelPDF()
+			cancelSource()
 			return nil, err
 		}
 		e.currentSession.textCache.Clear()
 		clear(e.currentSession.svgFonts)
-		if err := e.replacePDFReader(reader); err != nil {
+		if err := e.replaceSourceReader(reader); err != nil {
 			if e.currentSession == nil || e.currentSession.Reader != reader {
 				_ = reader.Close()
 			}
-			cancelPDF()
+			cancelSource()
 			return nil, err
 		}
-		e.pdf.page, e.pdf.next = -1, 0
-		e.pdf.retry.Store(false)
-		e.pdf.syncGen++
-		e.currentSession.pdfSyncGen = e.pdf.syncGen
+		e.source.page, e.source.next = -1, 0
+		e.source.retry.Store(false)
+		e.source.syncGen++
+		e.currentSession.sourceSyncGen = e.source.syncGen
 	}
 	switch name {
-	case "ofdgoLoadPDF", "ofdgoDestinationView", "ofdgoSearchPage", "ofdgoSearchPages":
-		return cancelPDF, nil
+	case "ofdgoLoadSource", "ofdgoDestinationView", "ofdgoSearchPage", "ofdgoSearchPages":
+		return cancelSource, nil
 	case "ofdgoOpenLinks":
 		if len(args) == 0 {
-			return cancelPDF, nil
+			return cancelSource, nil
 		}
 		fallthrough
 	case "ofdgoRenderPage":
 		if len(args) == 0 {
-			cancelPDF()
+			cancelSource()
 			return nil, fmt.Errorf("missing page index")
 		}
-		if err := e.preparePDFPage(args[0].Int()); err != nil {
-			cancelPDF()
+		if err := e.prepareSourcePage(args[0].Int()); err != nil {
+			cancelSource()
 			return nil, err
 		}
-		return cancelPDF, nil
+		return cancelSource, nil
 	default:
-		return cancelPDF, nil
+		return cancelSource, nil
 	}
 }
 
-// preparePDFPage 按页增量同步渐进文档到常驻阅读器，保留渲染器已有字体和图片缓存
+// prepareSourcePage 按页增量同步渐进文档到常驻阅读器，保留渲染器已有字体和图片缓存
 // 入参: index 零基页面索引
 // 返回: error 转换或同步错误
-func (e *businessEngine) preparePDFPage(index int) error {
-	if e.pdf.importer.PageSynced(e.currentSession.Reader, index) {
-		e.pdf.page = index
+func (e *businessEngine) prepareSourcePage(index int) error {
+	if e.source.importer.PageSynced(e.currentSession.Reader, index) {
+		e.source.page = index
 		return nil
 	}
-	if err := e.pdf.importer.SyncReader(e.pdf.operation, e.currentSession.Reader, index); err != nil {
-		return e.pdfError(err)
+	if err := e.source.importer.SyncReader(e.source.operation, e.currentSession.Reader, index); err != nil {
+		return e.sourceError(err)
 	}
 	e.currentSession.Renderer.RebindReader(e.currentSession.Reader)
 	e.currentSession.invalidatePageCache(index)
-	e.pdf.page = index
-	e.pdf.syncGen++
-	e.currentSession.pdfSyncGen = e.pdf.syncGen
+	e.source.page = index
+	e.source.syncGen++
+	e.currentSession.sourceSyncGen = e.source.syncGen
 	return nil
 }
 
-// preparePDFText 按页提取渐进文档文字，保留当前阅读快照和有界搜索缓存
+// prepareSourceText 按页提取渐进文档文字，保留当前阅读快照和有界搜索缓存
 // 入参: index 零基页面索引
 // 返回: error 转换、提取或取消错误
-func (e *businessEngine) preparePDFText(index int) error {
-	if e.pdf == nil || e.currentSession.cachedPageText(index) != nil {
+func (e *businessEngine) prepareSourceText(index int) error {
+	if e.source == nil || e.currentSession.cachedPageText(index) != nil {
 		return nil
 	}
-	text, err := e.pdf.importer.PageText(e.pdf.operation, index, e.currentSession.Renderer)
+	text, err := e.source.importer.PageText(e.source.operation, index, e.currentSession.Renderer)
 	if err != nil {
-		return e.pdfError(err)
+		return e.sourceError(err)
 	}
 	e.currentSession.cachePageText(index, text)
 	return nil
@@ -2854,7 +3002,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 		_ = reader.Close()
 		return nil, err
 	}
-	e.clearPDF()
+	e.clearSource()
 	e.clearImport()
 	_ = e.closeCurrentEditor()
 	e.copiedObjects = nil
@@ -2882,8 +3030,8 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 			return nil, err
 		}
 		var extra []fs.FS
-		if e.pdf != nil && e.pdf.lazyFontFS != nil {
-			extra = append(extra, e.pdf.lazyFontFS)
+		if e.source != nil && e.source.lazyFontFS != nil {
+			extra = append(extra, e.source.lazyFontFS)
 		}
 		if err := e.currentSession.setFonts(fonts, extra...); err != nil {
 			return nil, err
@@ -2965,13 +3113,13 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 	if s == nil {
 		return map[string]any{"reloaded": false}, nil
 	}
-	if e.pdf != nil {
+	if e.source != nil {
 		s.Reader.SetCompatibility(opts)
 		s.Renderer.SetCompatibility(opts)
 		s.Renderer.ClearCache()
 		return map[string]any{"reloaded": false}, nil
 	}
-	if pathCaseChanged && s.input != nil && !s.editing && e.currentEditor == nil && s.editor == nil && !s.Reader.Encryption().Encrypted {
+	if pathCaseChanged && s.input != nil && s.sourceInput == nil && !s.editing && e.currentEditor == nil && s.editor == nil && !s.Reader.Encryption().Encrypted {
 		docIndex := s.Reader.DocumentIndex()
 		versionID, _ := s.Reader.DocumentVersionID()
 		backends := s.Renderer.Backends()
@@ -3037,7 +3185,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 // 入参: args 浏览器参数
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) documentInfo(args []platformValue) (any, error) {
-	if e.pdf != nil {
+	if e.source != nil {
 		return map[string]any{"detailsPending": true}, nil
 	}
 	if e.currentSession == nil {
@@ -3989,11 +4137,11 @@ func (e *businessEngine) destinationView(args []platformValue) (any, error) {
 		return nil, err
 	}
 	target, ok := e.currentSession.Reader.PDFDestination(request.Dest)
-	if !ok && e.pdf != nil {
+	if !ok && e.source != nil {
 		var err error
-		target, ok, err = e.pdf.importer.PDFDestination(e.pdf.operation, request.SourcePage, request.Dest)
+		target, ok, err = e.source.importer.pdfDestination(e.source.operation, request.SourcePage, request.Dest)
 		if err != nil {
-			return nil, e.pdfError(err)
+			return nil, e.sourceError(err)
 		}
 	}
 	if !ok {
@@ -4278,7 +4426,7 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := e.preparePDFText(page); err != nil {
+		if err := e.prepareSourceText(page); err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
@@ -4305,7 +4453,7 @@ func (e *businessEngine) searchPage(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
-	if err := e.preparePDFText(args[0].Int()); err != nil {
+	if err := e.prepareSourceText(args[0].Int()); err != nil {
 		return nil, err
 	}
 	limit := 10001
@@ -4326,7 +4474,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	limit := max(1, min(10001, args[3].Int()))
 	var results []pageSearchMatch
 	for page := args[0].Int(); page < args[0].Int()+args[1].Int(); page++ {
-		if err := e.preparePDFText(page); err != nil {
+		if err := e.prepareSourceText(page); err != nil {
 			return nil, err
 		}
 		matches, err := e.currentSession.searchPageContext(ctx, page, args[2].String(), limit-len(results))
@@ -4447,14 +4595,15 @@ func (e *businessEngine) exportSession(args []platformValue) (*session, int, fun
 		return nil, 0, nil, err
 	}
 	copied := &session{
-		Reader:    current.Reader,
-		Renderer:  &renderer,
-		ctx:       current.ctx,
-		pdfSource: current.pdfSource,
-		fontFS:    current.fontFS,
-		doc:       current.doc,
-		pageCache: current.pageCache,
-		editor:    current.editor,
+		Reader:       current.Reader,
+		Renderer:     &renderer,
+		ctx:          current.ctx,
+		sourceInput:  current.sourceInput,
+		sourceFormat: current.sourceFormat,
+		fontFS:       current.fontFS,
+		doc:          current.doc,
+		pageCache:    current.pageCache,
+		editor:       current.editor,
 	}
 	cleanup := func() {}
 	if args[writerIndex].Type() == platformTypeObject {
@@ -7623,15 +7772,19 @@ func (e *businessEngine) objectStyle(value platformValue) ofdgo.ObjectStyle {
 	return style
 }
 
-// clearImport 释放待导入文档
+// clearImport 释放待导入文档及跨格式临时编辑器
 func (e *businessEngine) clearImport() {
 	if e.pendingImport != nil {
 		_ = e.pendingImport.Close()
 		e.pendingImport = nil
 	}
+	if e.pendingImportEditor != nil {
+		_ = e.pendingImportEditor.Close()
+		e.pendingImportEditor = nil
+	}
 }
 
-// loadImport 加载待导入文件的索引，null参数清除待处理文件
+// loadImport 加载待导入文件的索引，支持OFD、PDF、XPS与OpenXPS，null参数清除待处理文件
 // 入参: args 文档输入或null及可选凭据
 // 返回: any 文档列表、页数及签名提示, error 错误信息
 func (e *businessEngine) loadImport(args []platformValue) (any, error) {
@@ -7649,31 +7802,87 @@ func (e *businessEngine) loadImport(args []platformValue) (any, error) {
 			input.Close()
 		}
 	}()
-	var options []ofdgo.ReaderOption
-	options = append(options, ofdgo.WithResources(e.resources), ofdgo.WithCloser(input), ofdgo.WithCompatibility(e.compatibility))
+	var credentials ofdgo.Credentials
+	hasCredentials := false
 	if len(args) > 1 && !args[1].IsNull() && !args[1].IsUndefined() {
-		credentials, err := e.credentialsFromJS(args[1])
+		credentials, err = e.credentialsFromJS(args[1])
 		if err != nil {
 			return nil, err
 		}
+		hasCredentials = true
 		defer clear(credentials.Password)
-		options = append(options, ofdgo.WithCredentials(credentials))
 	}
-	reader, err := ofdgo.NewReaderContext(e.operationContext(), input, options...)
+	ctx := e.operationContext()
+	format, err := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
 	if err != nil {
 		return nil, err
 	}
-	keep = true
+	var reader *ofdgo.Reader
+	var importEditor *ofdgo.Editor
+	switch format {
+	case "ofd":
+		options := []ofdgo.ReaderOption{ofdgo.WithResources(e.resources), ofdgo.WithCloser(input), ofdgo.WithCompatibility(e.compatibility)}
+		if hasCredentials {
+			options = append(options, ofdgo.WithCredentials(credentials))
+		}
+		reader, err = ofdgo.NewReaderContext(ctx, input, options...)
+		if err != nil {
+			return nil, err
+		}
+		keep = true
+	case "pdf", "xps", "oxps":
+		rendererOpts := []ofdgo.RendererOption{ofdgo.WithRenderCompatibility(e.compatibility)}
+		if e.currentSession != nil && e.currentSession.Renderer != nil {
+			dirs, sources := e.currentSession.Renderer.FontSources()
+			if len(dirs) > 0 {
+				rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(dirs...))
+			}
+			if len(sources) > 0 {
+				rendererOpts = append(rendererOpts, ofdgo.WithFontFS(sources...))
+			}
+			rendererOpts = append(rendererOpts, ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends()))
+		}
+		if format == "pdf" {
+			importEditor, _, err = ofdgo.ImportPDF(ctx, input, ofdgo.PDFImportOptions{
+				Resources:       e.resources,
+				PasswordUTF8:    true,
+				Password:        credentials.Password,
+				RendererOptions: rendererOpts,
+			})
+		} else {
+			importEditor, _, err = ofdgo.ImportXPS(ctx, input, ofdgo.XPSImportOptions{
+				Resources:       e.resources,
+				RendererOptions: rendererOpts,
+			})
+		}
+		if err != nil {
+			return nil, err
+		}
+		reader, err = importEditor.Reader(ctx)
+		if err != nil {
+			_ = importEditor.Close()
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unsupported import format: %s", format)
+	}
 	doc, err := reader.Doc()
 	if err != nil {
-		reader.Close()
+		_ = reader.Close()
+		if importEditor != nil {
+			_ = importEditor.Close()
+		}
 		return nil, err
 	}
 	if len(doc.Pages.Page) == 0 {
-		reader.Close()
+		_ = reader.Close()
+		if importEditor != nil {
+			_ = importEditor.Close()
+		}
 		return nil, fmt.Errorf("document has no pages")
 	}
 	e.pendingImport = reader
+	e.pendingImportEditor = importEditor
 	entries := make([]documentEntry, reader.DocumentCount())
 	signed := doc.Signatures != ""
 	for index, body := range reader.OFD().DocBody {
@@ -7813,7 +8022,7 @@ func (e *businessEngine) importImages(args []platformValue) (any, error) {
 	if err == nil {
 		keepEditor = true
 		if at < 0 {
-			e.clearPDF()
+			e.clearSource()
 		}
 	}
 	return editorPageInfo{info, position}, err
@@ -7856,7 +8065,7 @@ func (e *businessEngine) createDocument(args []platformValue) (any, error) {
 	info, err := e.previewEditor(editor, args[3].Bool())
 	if err == nil {
 		keepEditor = true
-		e.clearPDF()
+		e.clearSource()
 	}
 	return info, err
 }
@@ -10086,15 +10295,17 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		}
 		hasIndices := len(args) > 2 && !args[2].IsNull() && !args[2].IsUndefined()
 		if !hasIndices && options.Compression.Mode == ofdgo.CompressionLossy && !e.currentSession.Reader.Encryption().Encrypted {
-			pdfInput := e.currentSession.pdfSource
-			if e.pdf != nil {
-				pdfInput = e.pdf.input
+			sourceInput := e.currentSession.sourceInput
+			sourceFormat := e.currentSession.sourceFormat
+			if e.source != nil {
+				sourceInput = e.source.input
+				sourceFormat = e.source.format
 			}
-			if pdfInput != nil {
-				return e.savePDFCompressed(pdfInput, args, options.Compression)
+			if sourceInput != nil && sourceFormat != "" {
+				return e.saveSourceCompressed(sourceInput, sourceFormat, args, options.Compression)
 			}
 		}
-		if e.pdf != nil {
+		if e.source != nil {
 			return nil, ofdgo.ErrIncompleteDocument
 		}
 		editor, err := e.currentSession.Reader.EditorContext(e.operationContext())
@@ -10130,10 +10341,10 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 	return e.saveEditor(editor, args)
 }
 
-// savePDFCompressed 将未编辑的明文PDF直接按有损压缩流式转为OFD，避免生成中间无损图像快照
-// 入参: input 源PDF输入, args 写出回调、进度回调、页码、压缩选项与取消检查, compression 压缩配置
+// saveSourceCompressed 将未编辑的明文外部源文档直接按有损压缩流式转为OFD，避免生成中间无损图像快照
+// 入参: input 源文档输入, format 源文档格式, args 写出回调、进度回调、页码、压缩选项与取消检查, compression 压缩配置
 // 返回: any 保存结果, error 转换或写出错误
-func (e *businessEngine) savePDFCompressed(input *ofdgo.Input, args []platformValue, compression ofdgo.CompressionOptions) (any, error) {
+func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string, args []platformValue, compression ofdgo.CompressionOptions) (any, error) {
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
 		return nil, fmt.Errorf("missing output callback")
 	}
@@ -10145,7 +10356,7 @@ func (e *businessEngine) savePDFCompressed(input *ofdgo.Input, args []platformVa
 		ctx = operation
 	}
 	dirs, sources := e.currentSession.Renderer.FontSources()
-	fontNames, fontCallback := e.currentSession.pdfFontNames, e.pdfFont
+	fontNames, fontCallback := e.currentSession.sourceFontNames, e.sourceFont
 	if len(fontNames) != 0 && (e.loadFont != nil || fontCallback.Type() == platformTypeFunction) {
 		sources = append(slices.Clone(sources), ofdgo.NewLazyFontFS(fontNames, func(name string) ([]byte, error) {
 			if e.loadFont != nil {
@@ -10154,15 +10365,28 @@ func (e *businessEngine) savePDFCompressed(input *ofdgo.Input, args []platformVa
 			return e.loadConversionFont(fontCallback, name)
 		}))
 	}
-	pdfOptions := ofdgo.PDFImportOptions{
-		Resources:       e.resources,
-		Compression:     compression,
-		RendererOptions: []ofdgo.RendererOption{ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(sources...), ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends())},
-	}
+	rendererOpts := []ofdgo.RendererOption{ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(sources...), ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends())}
+	var onProgress func(string, int, int) error
 	if len(args) > 1 {
-		pdfOptions.OnProgress = e.editorOperationProgress(args[1])
+		onProgress = e.editorOperationProgress(args[1])
 	}
-	if _, err := ofdgo.ConvertPDF(ctx, input, writer, pdfOptions); err != nil {
+	var err error
+	if format == "xps" || format == "oxps" {
+		_, err = ofdgo.ConvertXPS(ctx, input, writer, ofdgo.XPSImportOptions{
+			Resources:       e.resources,
+			Compression:     compression,
+			RendererOptions: rendererOpts,
+			OnProgress:      onProgress,
+		})
+	} else {
+		_, err = ofdgo.ConvertPDF(ctx, input, writer, ofdgo.PDFImportOptions{
+			Resources:       e.resources,
+			Compression:     compression,
+			RendererOptions: rendererOpts,
+			OnProgress:      onProgress,
+		})
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err := writer.Flush(); err != nil {
@@ -10259,9 +10483,9 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoDiscardPrint":           e.discardPrint,
 		"ofdgoDetectFormat":           e.detectDocumentFormat,
 		"ofdgoOpen":                   e.openDocument,
-		"ofdgoOpenPDF":                e.openPDF,
-		"ofdgoLoadPDF":                e.loadPDF,
-		"ofdgoPDFContext":             e.pdfContext,
+		"ofdgoOpenSource":             e.openSource,
+		"ofdgoLoadSource":             e.loadSource,
+		"ofdgoSourceContext":          e.sourceContext,
 		"ofdgoSelectDocument":         e.selectDocument,
 		"ofdgoDocumentVersions":       e.documentVersions,
 		"ofdgoExportVersion":          e.exportVersion,
@@ -10492,7 +10716,7 @@ func (e *businessEngine) pageTransformFromViewport(page int, dx, dy, scale float
 // 入参: dest 库层跳转目标
 // 返回: ofdgo.Dest 视口跳转目标
 func (e *businessEngine) viewportLinkDest(dest ofdgo.Dest) ofdgo.Dest {
-	if _, ok := e.currentSession.Reader.PDFDestination(dest); e.pdf != nil || ok {
+	if _, ok := e.currentSession.Reader.PDFDestination(dest); (e.source != nil && e.source.format == "pdf") || ok {
 		dest.PageID = e.resolvedPageID(dest.PageID)
 		return dest
 	}

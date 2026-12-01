@@ -371,7 +371,7 @@ func newSVGStreamStore(maxBytes int64) *svgStreamStore {
 // 返回: bool 是否需要轮换文档资源令牌并清空旧内存池
 func rotatesDocResources(name string) bool {
 	switch name {
-	case "ofdgoOpen", "ofdgoOpenPDF", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoSelectDocument", "ofdgoSelectVersion", "ofdgoChangeDocument", "ofdgoChangeVersion":
+	case "ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoSelectDocument", "ofdgoSelectVersion", "ofdgoChangeDocument", "ofdgoChangeVersion":
 		return true
 	}
 	return false
@@ -492,11 +492,13 @@ func associationOptions() (guigo.AssociationOptions, error) {
 		return guigo.AssociationOptions{}, err
 	}
 	return guigo.AssociationOptions{
-		AppID: "OFDGo", Name: "OFDGo", Description: "OFD、PDF阅读与编辑工具",
+		AppID: "OFDGo", Name: "OFDGo", Description: "OFD、PDF、XPS阅读与编辑工具",
 		Executable: executable, Arguments: []string{"--"},
 		Types: []guigo.FileAssociation{
 			{ID: "OFD", Name: "OFD文档", Extensions: []string{".ofd"}},
 			{ID: "PDF", Name: "PDF文档", Extensions: []string{".pdf"}},
+			{ID: "XPS", Name: "XPS文档", Extensions: []string{".xps"}},
+			{ID: "OXPS", Name: "OpenXPS文档", Extensions: []string{".oxps"}},
 		},
 	}, nil
 }
@@ -864,7 +866,7 @@ func dialogFilters(args map[string]any) []guigo.FileFilter {
 			}
 			switch value {
 			case "image/*":
-				extensions = append(extensions, ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2")
+				extensions = append(extensions, ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2", ".wdp", ".hdp", ".jxr")
 			case "font/*":
 				extensions = append(extensions, ".ttf", ".otf", ".ttc", ".otc")
 			default:

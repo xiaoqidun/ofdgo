@@ -806,6 +806,10 @@ func (r *Renderer) outputRenderer(format string) (string, func(context.Context, 
 		return "jpg", func(ctx context.Context, page *PageContent, writer io.Writer) error {
 			return r.RenderToJPEGContext(ctx, page, writer, &jpeg.Options{Quality: 95})
 		}, nil
+	case "xps":
+		return "xps", r.RenderToXPSContext, nil
+	case "oxps", "openxps":
+		return "oxps", r.RenderToOpenXPSContext, nil
 	default:
 		return "", nil, fmt.Errorf("unsupported output format %s", format)
 	}
@@ -844,6 +848,240 @@ func (r *Renderer) renderPDFPagesContext(ctx context.Context, pages []RenderDocu
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	if err := r.backends.PDF.RenderPDF(ctx, r, pages, writer, progress); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// RenderToXPS 渲染单页为XPS 1.0文档
+// 入参: page 页面内容, writer 输出流
+// 返回: error 错误信息
+func (r *Renderer) RenderToXPS(page *PageContent, writer io.Writer) error {
+	return r.RenderToXPSContext(context.Background(), page, writer)
+}
+
+// RenderToXPSContext 按取消上下文渲染单页为XPS 1.0文档
+// 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容, writer 输出流
+// 返回: error 渲染、写入或取消错误
+func (r *Renderer) RenderToXPSContext(ctx context.Context, page *PageContent, writer io.Writer) error {
+	return r.renderSingleXPSContext(ctx, "xps", page, writer)
+}
+
+// RenderToOpenXPS 渲染单页为OpenXPS文档
+// 入参: page 页面内容, writer 输出流
+// 返回: error 错误信息
+func (r *Renderer) RenderToOpenXPS(page *PageContent, writer io.Writer) error {
+	return r.RenderToOpenXPSContext(context.Background(), page, writer)
+}
+
+// RenderToOpenXPSContext 按取消上下文渲染单页为OpenXPS文档
+// 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容, writer 输出流
+// 返回: error 渲染、写入或取消错误
+func (r *Renderer) RenderToOpenXPSContext(ctx context.Context, page *PageContent, writer io.Writer) error {
+	return r.renderSingleXPSContext(ctx, "oxps", page, writer)
+}
+
+// renderSingleXPSContext 渲染单页为指定方言的XPS或OpenXPS文档
+// 入参: ctx 取消上下文, format 格式标识, page 页面内容, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) renderSingleXPSContext(ctx context.Context, format string, page *PageContent, writer io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	box, err := r.GetPageBoxContext(ctx, page)
+	if err != nil {
+		return err
+	}
+	pages := []RenderDocumentPage{{Content: page, Box: box}}
+	return r.renderXPSPagesContext(ctx, format, pages, writer, nil)
+}
+
+// RenderToMultiPageXPS 将文档页面导出为多页XPS 1.0文档
+// 入参: writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 错误信息
+func (r *Renderer) RenderToMultiPageXPS(writer io.Writer, indices ...int) error {
+	return r.RenderToMultiPageXPSContext(context.Background(), writer, indices...)
+}
+
+// RenderToMultiPageXPSContext 按取消上下文将文档页面导出为多页XPS 1.0文档
+// 入参: ctx 取消上下文，nil使用后台上下文, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderToMultiPageXPSContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	return r.renderMultiPageXPSContext(ctx, "xps", writer, indices...)
+}
+
+// RenderToMultiPageOpenXPS 将文档页面导出为多页OpenXPS文档
+// 入参: writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 错误信息
+func (r *Renderer) RenderToMultiPageOpenXPS(writer io.Writer, indices ...int) error {
+	return r.RenderToMultiPageOpenXPSContext(context.Background(), writer, indices...)
+}
+
+// RenderToMultiPageOpenXPSContext 按取消上下文将文档页面导出为多页OpenXPS文档
+// 入参: ctx 取消上下文，nil使用后台上下文, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderToMultiPageOpenXPSContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	return r.renderMultiPageXPSContext(ctx, "oxps", writer, indices...)
+}
+
+// RenderPagesToXPS 按指定顺序将已解析页面列表导出为XPS 1.0文档
+// 入参: contents 页面内容列表, writer 输出流
+// 返回: error 错误信息
+func (r *Renderer) RenderPagesToXPS(contents []*PageContent, writer io.Writer) error {
+	return r.RenderPagesToXPSContext(context.Background(), contents, writer)
+}
+
+// RenderPagesToXPSContext 按取消上下文将已解析页面列表导出为XPS 1.0文档
+// 入参: ctx 取消上下文，nil使用后台上下文, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderPagesToXPSContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	return r.renderPagesListXPSContext(ctx, "xps", contents, writer)
+}
+
+// RenderPagesToOpenXPS 按指定顺序将已解析页面列表导出为OpenXPS文档
+// 入参: contents 页面内容列表, writer 输出流
+// 返回: error 错误信息
+func (r *Renderer) RenderPagesToOpenXPS(contents []*PageContent, writer io.Writer) error {
+	return r.RenderPagesToOpenXPSContext(context.Background(), contents, writer)
+}
+
+// RenderPagesToOpenXPSContext 按取消上下文将已解析页面列表导出为OpenXPS文档
+// 入参: ctx 取消上下文，nil使用后台上下文, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderPagesToOpenXPSContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	return r.renderPagesListXPSContext(ctx, "oxps", contents, writer)
+}
+
+// RenderToXPSWithOptions 按自定义导出与PrintTicket选项将文档页面导出为XPS或OpenXPS
+// 入参: ctx 取消上下文，nil使用后台上下文, writer 输出流, options 导出选项, indices 零基页面索引，省略则全部
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderToXPSWithOptions(ctx context.Context, writer io.Writer, options XPSExportOptions, indices ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := r.compression.Validate(); err != nil {
+		return err
+	}
+	if err := r.compatibility.Validate(); err != nil {
+		return err
+	}
+	if r.backends.XPS == nil {
+		return fmt.Errorf("xps: %w", ErrBackendUnavailable)
+	}
+	pages, err := r.collectExportPages(ctx, indices)
+	if err != nil {
+		return err
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	return renderXPSPagesWithOptions(ctx, r, options, pages, writer, r.OnExportProgress)
+}
+
+// collectExportPages 收集多页导出所需的页面引用与物理区域
+// 入参: ctx 取消上下文, indices 可选页面索引
+// 返回: []RenderDocumentPage 页面描述列表, error 读取错误
+func (r *Renderer) collectExportPages(ctx context.Context, indices []int) ([]RenderDocumentPage, error) {
+	doc, err := r.reader.docContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.exportProgress(0, len(indices)); err != nil {
+		return nil, err
+	}
+	pages := make([]RenderDocumentPage, len(indices))
+	for i, index := range indices {
+		ref := doc.Pages.Page[index]
+		page, err := r.reader.readPageHeaderContext(ctx, ref)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read page %d: %w", index+1, err)
+		}
+		box, err := r.GetPageBoxContext(ctx, &page)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read page %d area: %w", index+1, err)
+		}
+		pages[i] = RenderDocumentPage{Source: ref, Box: box}
+	}
+	return pages, nil
+}
+
+// renderMultiPageXPSContext 将当前文档所选页面导出为指定方言的多页XPS或OpenXPS
+// 入参: ctx 取消上下文, format 格式标识, writer 输出流, indices 零基页索引
+// 返回: error 导出或取消错误
+func (r *Renderer) renderMultiPageXPSContext(ctx context.Context, format string, writer io.Writer, indices ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pages, err := r.collectExportPages(ctx, indices)
+	if err != nil {
+		return err
+	}
+	return r.renderXPSPagesContext(ctx, format, pages, writer, r.OnExportProgress)
+}
+
+// renderPagesListXPSContext 将已解析页面切片导出为指定方言的XPS或OpenXPS
+// 入参: ctx 取消上下文, format 格式标识, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) renderPagesListXPSContext(ctx context.Context, format string, contents []*PageContent, writer io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(contents) == 0 {
+		return fmt.Errorf("no pages found")
+	}
+	if err := r.exportProgress(0, len(contents)); err != nil {
+		return err
+	}
+	pages := make([]RenderDocumentPage, len(contents))
+	for i, page := range contents {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		box, err := r.GetPageBoxContext(ctx, page)
+		if err != nil {
+			return fmt.Errorf("failed to read page %d area: %w", i+1, err)
+		}
+		pages[i] = RenderDocumentPage{Content: page, Box: box}
+	}
+	return r.renderXPSPagesContext(ctx, format, pages, writer, r.OnExportProgress)
+}
+
+// renderXPSPagesContext 按取消上下文将页面列表交给配置的XPS后端输出
+// 入参: ctx 取消上下文, format 格式标识, pages 页面列表, writer 输出流, progress 进度回调
+// 返回: error 导出或取消错误
+func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := r.compression.Validate(); err != nil {
+		return err
+	}
+	if err := r.compatibility.Validate(); err != nil {
+		return err
+	}
+	if r.backends.XPS == nil {
+		return fmt.Errorf("xps: %w", ErrBackendUnavailable)
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	if err := r.backends.XPS.RenderXPS(ctx, r, format, pages, writer, progress); err != nil {
 		return err
 	}
 	return ctx.Err()

@@ -322,12 +322,12 @@ func (w *wasmEngines) executeCall(e *businessEngine, name string, checkpoint js.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cancelPDF, err := e.preparePDF(name, callArgs)
+	cancelSource, err := e.prepareSource(name, callArgs)
 	if err != nil {
 		return nil, err
 	}
-	if cancelPDF != nil {
-		defer cancelPDF()
+	if cancelSource != nil {
+		defer cancelSource()
 	}
 	return fn(callArgs)
 }
@@ -349,7 +349,7 @@ func (w *wasmEngines) close(args []js.Value) (any, error) {
 	_, _ = e.discardPrint(nil)
 	e.closeSaveSnapshot()
 	e.clearPortableObjects()
-	e.clearPDF()
+	e.clearSource()
 	e.clearImport()
 	err := errors.Join(e.closeCurrentEditor(), e.currentSession.close())
 	*e = businessEngine{}

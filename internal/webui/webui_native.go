@@ -99,7 +99,7 @@ type NativeEngine struct {
 	saves             sync.WaitGroup
 	closed            bool
 	ctxMu             sync.Mutex
-	pdfCtx            context.Context
+	sourceCtx         context.Context
 	renderMu          sync.Mutex
 	renderCount       int
 	renderSeq         uint64
@@ -217,7 +217,7 @@ func nativeReadOnly(name string) bool {
 		"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportVersion",
 		"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 		"ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
-		"ofdgoLoadPDF", "ofdgoMatchFontFiles", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+		"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
 		"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoPreviewImage",
 		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintPDF",
 		"ofdgoPrintSide", "ofdgoReadAnnotation", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
@@ -246,19 +246,19 @@ func nativeConcurrentRead(name string, editing bool) bool {
 	return false
 }
 
-// nativePDFConcurrentRead 判断在渐进打开PDF阶段仍可不经过PDF导入器并发执行的只读查询
+// nativeSourceConcurrentRead 判断在渐进打开外部文档阶段仍可不经过导入器并发执行的只读查询
 // 入参: name 操作名称
 // 返回: bool 是否可直接并发读取
-func nativePDFConcurrentRead(name string) bool {
+func nativeSourceConcurrentRead(name string) bool {
 	return name == "ofdgoDocumentVersions"
 }
 
-// nativeReplacesPDF 判断操作是否会替换或销毁当前渐进PDF会话
+// nativeReplacesSource 判断操作是否会替换或销毁当前渐进外部文档会话
 // 入参: name 操作名称, args 调用参数
-// 返回: bool 是否替换当前PDF会话
-func nativeReplacesPDF(name string, args []any) bool {
+// 返回: bool 是否替换当前外部文档会话
+func nativeReplacesSource(name string, args []any) bool {
 	switch name {
-	case "ofdgoOpen", "ofdgoOpenPDF", "ofdgoCreateDocument":
+	case "ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument":
 		return true
 	case "ofdgoImportImages":
 		return len(args) > 2 && platformValueOf(args[2]).Type() == platformTypeNumber && platformValueOf(args[2]).Int() < 0
@@ -266,9 +266,9 @@ func nativeReplacesPDF(name string, args []any) bool {
 	return false
 }
 
-// closeDetachedPDF 在互斥锁保护下安全关闭已摘除的渐进PDF会话
-// 入参: pending 已摘除的渐进PDF状态
-func closeDetachedPDF(pending *pendingPDF) {
+// closeDetachedSource 在互斥锁保护下安全关闭已摘除的渐进外部文档会话
+// 入参: pending 已摘除的渐进外部文档状态
+func closeDetachedSource(pending *pendingSource) {
 	if pending == nil {
 		return
 	}
@@ -751,13 +751,13 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		locked = false
 		return e.runConcurrentRender(ctx, args, emit)
 	}
-	if name == "ofdgoLoadPDF" && e.currentSession != nil && e.pdf != nil {
+	if name == "ofdgoLoadSource" && e.currentSession != nil && e.source != nil {
 		<-e.gate
 		locked = false
-		return e.runLoadPDF(ctx, emit)
+		return e.runLoadSource(ctx, emit)
 	}
 	if name == "ofdgoDocumentInfo" {
-		if e.pdf != nil {
+		if e.source != nil {
 			return map[string]any{"ok": true, "data": map[string]any{"detailsPending": true}}
 		}
 		if e.currentSession == nil {
@@ -791,15 +791,15 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		locked = false
 		return e.runConcurrentRead(ctx, name, args, emit, session, worker, taskID)
 	}
-	var lockedPDF *pendingPDF
-	if e.pdf != nil {
-		if nativeReplacesPDF(name, args) {
-			old := e.pdf
-			e.pdf = nil
+	var lockedSource *pendingSource
+	if e.source != nil {
+		if nativeReplacesSource(name, args) {
+			old := e.source
+			e.source = nil
 			old.markClosed()
 			<-e.gate
 			locked = false
-			closeDetachedPDF(old)
+			closeDetachedSource(old)
 			select {
 			case e.gate <- struct{}{}:
 				locked = true
@@ -814,16 +814,16 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 			}
 		} else {
 			var lockErr error
-			lockedPDF, locked, lockErr = e.acquirePDFGate(ctx, locked)
+			lockedSource, locked, lockErr = e.acquireSourceGate(ctx, locked)
 			if lockErr != nil {
 				return nativeFailure(lockErr)
 			}
-			if lockedPDF != nil {
-				defer lockedPDF.mu.Unlock()
+			if lockedSource != nil {
+				defer lockedSource.mu.Unlock()
 			}
 		}
 	}
-	if !nativeReadOnly(name) || e.pdf != nil || e.currentEditor != nil {
+	if !nativeReadOnly(name) || e.source != nil || e.currentEditor != nil {
 		if err := e.waitRenders(ctx); err != nil {
 			return nativeFailure(err)
 		}
@@ -902,12 +902,12 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		return map[string]any{"ok": true, "data": nativePlain(matched)}
 	}
 	call := &nativeCall{engine: e, ctx: ctx, emit: emit}
-	if e.pdf != nil {
-		e.pdf.progress = platformValueOf(call.progress("conversion", "", true))
-		e.pdf.font = platformValueOf(nativeCallback(call.font))
-		e.pdfFont = e.pdf.font
-	} else if name == "ofdgoSaveDocument" && e.currentSession != nil && e.currentSession.pdfSource != nil {
-		e.pdfFont = platformValueOf(nativeCallback(call.font))
+	if e.source != nil {
+		e.source.progress = platformValueOf(call.progress("conversion", "", true))
+		e.source.font = platformValueOf(nativeCallback(call.font))
+		e.sourceFont = e.source.font
+	} else if name == "ofdgoSaveDocument" && e.currentSession != nil && e.currentSession.sourceInput != nil {
+		e.sourceFont = platformValueOf(nativeCallback(call.font))
 	}
 	defer func() {
 		if err := call.abort(); err != nil {
@@ -926,12 +926,12 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 	for i, arg := range prepared {
 		values[i] = platformValueOf(arg)
 	}
-	cancelPDF, err := e.preparePDF(name, values)
+	cancelSource, err := e.prepareSource(name, values)
 	if err != nil {
 		return nativeFailure(err)
 	}
-	if cancelPDF != nil {
-		defer cancelPDF()
+	if cancelSource != nil {
+		defer cancelSource()
 	}
 	data, err := e.safeCall(fn, values)
 	if err != nil {
@@ -960,18 +960,18 @@ func (e *NativeEngine) Close() error {
 	})
 	e.gate <- struct{}{}
 	e.closed = true
-	oldPDF := e.pdf
-	e.pdf = nil
-	if oldPDF != nil {
-		oldPDF.markClosed()
+	oldSource := e.source
+	e.source = nil
+	if oldSource != nil {
+		oldSource.markClosed()
 	}
 	<-e.gate
-	if oldPDF != nil {
-		closeDetachedPDF(oldPDF)
+	if oldSource != nil {
+		closeDetachedSource(oldSource)
 	}
 	e.gate <- struct{}{}
 	defer func() { <-e.gate }()
-	e.clearPDF()
+	e.clearSource()
 	e.releaseBatchFonts()
 	_, _ = e.discardPrint(nil)
 	_ = e.waitRenders(context.Background())
@@ -986,7 +986,10 @@ func (e *NativeEngine) Close() error {
 	if e.pendingImport != nil {
 		err = errors.Join(err, e.pendingImport.Close())
 	}
-	e.currentSession, e.pendingImport, e.copiedObjects, e.copiedStyle = nil, nil, nil, nil
+	if e.pendingImportEditor != nil {
+		err = errors.Join(err, e.pendingImportEditor.Close())
+	}
+	e.currentSession, e.pendingImport, e.pendingImportEditor, e.copiedObjects, e.copiedStyle = nil, nil, nil, nil, nil
 	return err
 }
 
@@ -1303,7 +1306,7 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 		return append(args, c.progress("import", "", true)), nil
 	case "ofdgoProcessFonts":
 		return append(args, c.progress("fonts", "", true)), nil
-	case "ofdgoOpenPDF":
+	case "ofdgoOpenSource":
 		return append(args, c.progress("conversion", "", true), nativeCallback(c.font)), nil
 	case "ofdgoExportImages", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoPrintPDF":
 		if len(args) == 0 {
@@ -1551,15 +1554,15 @@ func (e *NativeEngine) canConcurrentRead(name string, args []any) bool {
 	if e.currentSession == nil || !nativeConcurrentRead(name, e.currentEditor != nil) {
 		return false
 	}
-	if e.pdf == nil || nativePDFConcurrentRead(name) {
+	if e.source == nil || nativeSourceConcurrentRead(name) {
 		return true
 	}
-	if name == "ofdgoOpenLinks" && e.currentEditor == nil && !e.pdf.retry.Load() {
+	if name == "ofdgoOpenLinks" && e.currentEditor == nil && !e.source.retry.Load() {
 		if len(args) == 0 {
 			return true
 		}
 		if len(args) == 1 && platformValueOf(args[0]).Type() == platformTypeNumber {
-			return e.pdf.importer.PageSynced(e.currentSession.Reader, platformValueOf(args[0]).Int())
+			return e.source.importer.PageSynced(e.currentSession.Reader, platformValueOf(args[0]).Int())
 		}
 	}
 	return false
@@ -1686,7 +1689,7 @@ func (e *NativeEngine) renderSession(ctx context.Context) (*session, error) {
 	e.renderMu.Unlock()
 	closeSessions(stale)
 	if reused != nil {
-		if reused.pdfSyncGen != source.pdfSyncGen {
+		if reused.sourceSyncGen != source.sourceSyncGen {
 			reader, err := source.Reader.Fork(ctx)
 			if err != nil {
 				_ = reused.close()
@@ -1709,7 +1712,7 @@ func (e *NativeEngine) renderSession(ctx context.Context) (*session, error) {
 			reused.openActionCache = make([]int8, len(doc.Pages.Page))
 			reused.openTemplatesLoaded = false
 			reused.openTemplates = nil
-			reused.pdfSyncGen = source.pdfSyncGen
+			reused.sourceSyncGen = source.sourceSyncGen
 		}
 		reused.ctx = ctx
 		return reused, nil
@@ -1753,16 +1756,16 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 		svgFonts:        make(map[string][]byte),
 		fontAnnotations: renderer.RenderAnnotations(),
 		editing:         source.editing,
-		pdfSyncGen:      source.pdfSyncGen,
+		sourceSyncGen:   source.sourceSyncGen,
 	}, nil
 }
 
-// acquirePDFGate 遵循pending.mu先于e.gate的单向锁序同时获取渐进PDF锁和引擎门控
+// acquireSourceGate 遵循pending.mu先于e.gate的单向锁序同时获取渐进外部文档锁和引擎门控
 // 入参: ctx 取消上下文, locked 当前是否持有门控
-// 返回: *pendingPDF 已锁定的渐进PDF状态, bool 返回时是否持有门控, error 取消或关闭错误
-func (e *NativeEngine) acquirePDFGate(ctx context.Context, locked bool) (*pendingPDF, bool, error) {
+// 返回: *pendingSource 已锁定的渐进外部文档状态, bool 返回时是否持有门控, error 取消或关闭错误
+func (e *NativeEngine) acquireSourceGate(ctx context.Context, locked bool) (*pendingSource, bool, error) {
 	for {
-		pending := e.pdf
+		pending := e.source
 		if pending == nil {
 			return nil, locked, nil
 		}
@@ -1786,17 +1789,17 @@ func (e *NativeEngine) acquirePDFGate(ctx context.Context, locked bool) (*pendin
 			pending.mu.Unlock()
 			return nil, locked, fmt.Errorf("native engine is closed")
 		}
-		if e.pdf == pending && !pending.closed.Load() {
+		if e.source == pending && !pending.closed.Load() {
 			return pending, locked, nil
 		}
 		pending.mu.Unlock()
 	}
 }
 
-// resetPDFNative 在持有渐进PDF互斥锁的前提下获取引擎门控并排空并发读者后重建导入器与阅读快照
-// 入参: ctx 取消上下文, pending 渐进PDF状态
+// resetSourceNative 在持有渐进外部文档互斥锁的前提下获取引擎门控并排空并发读者后重建导入器与阅读快照
+// 入参: ctx 取消上下文, pending 渐进外部文档状态
 // 返回: *session 重建后的当前会话, error 重建或取消错误
-func (e *NativeEngine) resetPDFNative(ctx context.Context, pending *pendingPDF) (*session, error) {
+func (e *NativeEngine) resetSourceNative(ctx context.Context, pending *pendingSource) (*session, error) {
 	gateHeld := false
 	defer func() {
 		if gateHeld {
@@ -1809,7 +1812,7 @@ func (e *NativeEngine) resetPDFNative(ctx context.Context, pending *pendingPDF) 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if e.closed || e.pdf != pending || e.currentSession == nil {
+	if e.closed || e.source != pending || e.currentSession == nil {
 		if !e.closed && pending.finished.Load() {
 			return nil, nil
 		}
@@ -1827,7 +1830,7 @@ func (e *NativeEngine) resetPDFNative(ctx context.Context, pending *pendingPDF) 
 	}
 	e.currentSession.textCache.Clear()
 	clear(e.currentSession.svgFonts)
-	err = e.replacePDFReader(reader)
+	err = e.replaceSourceReader(reader)
 	closeReader := err != nil && (e.currentSession == nil || e.currentSession.Reader != reader)
 	var next *session
 	var idle []*session
@@ -1838,7 +1841,7 @@ func (e *NativeEngine) resetPDFNative(ctx context.Context, pending *pendingPDF) 
 		pending.retry.Store(false)
 		pending.syncGen++
 		e.renderMu.Lock()
-		next.pdfSyncGen = pending.syncGen
+		next.sourceSyncGen = pending.syncGen
 		idle = e.renderIdle
 		e.renderIdle = nil
 		e.renderMu.Unlock()
@@ -1852,10 +1855,10 @@ func (e *NativeEngine) resetPDFNative(ctx context.Context, pending *pendingPDF) 
 	return next, err
 }
 
-// preparePDFPageNative 在引擎门控外按页转换渐进PDF，仅在增量同步瞬间短暂持锁
-// 入参: ctx 取消上下文, pending 渐进PDF状态, target 目标会话, pageIndex 页面索引, emit 进度回调
+// prepareSourcePageNative 在引擎门控外按页转换渐进外部文档，仅在增量同步瞬间短暂持锁
+// 入参: ctx 取消上下文, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调
 // 返回: error 转换、同步或取消错误
-func (e *NativeEngine) preparePDFPageNative(ctx context.Context, pending *pendingPDF, target *session, pageIndex int, emit func(any)) error {
+func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pendingSource, target *session, pageIndex int, emit func(any)) error {
 	pending.beginForeground()
 	defer pending.endForeground()
 	pending.mu.Lock()
@@ -1870,22 +1873,22 @@ func (e *NativeEngine) preparePDFPageNative(ctx context.Context, pending *pendin
 		return err
 	}
 	e.ctxMu.Lock()
-	e.pdfCtx = ctx
+	e.sourceCtx = ctx
 	e.ctxMu.Unlock()
 	defer func() {
 		e.ctxMu.Lock()
-		if e.pdfCtx == ctx {
-			e.pdfCtx = nil
+		if e.sourceCtx == ctx {
+			e.sourceCtx = nil
 		}
 		e.ctxMu.Unlock()
 	}()
 	call := &nativeCall{engine: e, ctx: ctx, emit: emit}
 	pending.progress = platformValueOf(call.progress("conversion", "", true))
 	pending.font = platformValueOf(nativeCallback(call.font))
-	cancelPDF := e.bindPDFContext(pending, ctx)
-	defer cancelPDF()
+	cancelSource := e.bindSourceContext(pending, ctx)
+	defer cancelSource()
 	if pending.retry.Load() {
-		next, err := e.resetPDFNative(ctx, pending)
+		next, err := e.resetSourceNative(ctx, pending)
 		if err != nil {
 			return err
 		}
@@ -1908,7 +1911,7 @@ func (e *NativeEngine) preparePDFPageNative(ctx context.Context, pending *pendin
 		return ctx.Err()
 	}
 	defer func() { <-e.gate }()
-	if e.closed || e.pdf != pending || e.currentSession == nil {
+	if e.closed || e.source != pending || e.currentSession == nil {
 		if !e.closed && pending.finished.Load() {
 			return nil
 		}
@@ -1932,12 +1935,12 @@ func (e *NativeEngine) preparePDFPageNative(ctx context.Context, pending *pendin
 	pending.page = pageIndex
 	pending.syncGen++
 	e.renderMu.Lock()
-	target.pdfSyncGen = pending.syncGen
+	target.sourceSyncGen = pending.syncGen
 	e.renderMu.Unlock()
 	return nil
 }
 
-// runConcurrentRender 在并行渲染池中渲染普通或渐进PDF页面
+// runConcurrentRender 在并行渲染池中渲染普通或渐进外部文档页面
 // 入参: ctx 取消上下文, args 调用参数, emit 进度回调
 // 返回: map[string]any 渲染结果
 func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit func(any)) (result map[string]any) {
@@ -1981,17 +1984,17 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 		if e.currentSession == nil {
 			return nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
-		if e.pdf != nil {
+		if e.source != nil {
 			if len(values) == 0 {
 				return nativeFailure(fmt.Errorf("missing page index"))
 			}
 			pageIndex := values[0].Int()
-			if e.pdf.retry.Load() || !e.pdf.importer.PageSynced(e.currentSession.Reader, pageIndex) {
-				pending := e.pdf
+			if e.source.retry.Load() || !e.source.importer.PageSynced(e.currentSession.Reader, pageIndex) {
+				pending := e.source
 				targetSession := e.currentSession
 				<-e.gate
 				gateHeld = false
-				if err := e.preparePDFPageNative(ctx, pending, targetSession, pageIndex, emit); err != nil {
+				if err := e.prepareSourcePageNative(ctx, pending, targetSession, pageIndex, emit); err != nil {
 					return nativeFailure(err)
 				}
 				continue
@@ -2064,10 +2067,10 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 	return result
 }
 
-// runLoadPDF 在不阻塞并行渲染池的前提下分片转换渐进PDF并在全部完成后切换完整会话
+// runLoadSource 在不阻塞并行渲染池的前提下分片转换渐进外部文档并在全部完成后切换完整会话
 // 入参: ctx 取消上下文, emit 进度回调
 // 返回: map[string]any 加载状态与文档摘要
-func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result map[string]any) {
+func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (result map[string]any) {
 	defer func() {
 		if failure := recover(); failure != nil {
 			result = nativeFailure(fmt.Errorf("%v", failure))
@@ -2094,14 +2097,14 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 	if e.currentSession == nil {
 		return nativeFailure(fmt.Errorf("ofd document is not opened"))
 	}
-	pending := e.pdf
+	pending := e.source
 	current := e.currentSession
 	if pending == nil {
 		if err := e.waitRenders(ctx); err != nil {
 			return nativeFailure(err)
 		}
 		summary := current.summary(nil)
-		warnings := string(e.pdfWarnings)
+		warnings := string(e.sourceWarnings)
 		<-e.gate
 		gateHeld = false
 		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativePlain(summary), "warnings": warnings}}
@@ -2114,9 +2117,9 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 		}
 	}
 	pending.mu.Lock()
-	pdfLocked := true
+	sourceLocked := true
 	defer func() {
-		if pdfLocked {
+		if sourceLocked {
 			pending.mu.Unlock()
 		}
 	}()
@@ -2134,7 +2137,7 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 			return nativeFailure(err)
 		}
 		summary := e.currentSession.summary(nil)
-		doneWarnings := string(e.pdfWarnings)
+		doneWarnings := string(e.sourceWarnings)
 		<-e.gate
 		gateHeld = false
 		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativePlain(summary), "warnings": doneWarnings}}
@@ -2146,26 +2149,26 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 		return nativeFailure(err)
 	}
 	e.ctxMu.Lock()
-	e.pdfCtx = ctx
+	e.sourceCtx = ctx
 	e.ctxMu.Unlock()
 	defer func() {
 		e.ctxMu.Lock()
-		if e.pdfCtx == ctx {
-			e.pdfCtx = nil
+		if e.sourceCtx == ctx {
+			e.sourceCtx = nil
 		}
 		e.ctxMu.Unlock()
 	}()
 	call := &nativeCall{engine: e, ctx: ctx, emit: emit}
 	pending.progress = platformValueOf(call.progress("conversion", "", true))
 	pending.font = platformValueOf(nativeCallback(call.font))
-	cancelPDF := e.bindPDFContext(pending, ctx)
+	cancelSource := e.bindSourceContext(pending, ctx)
 	defer func() {
-		if cancelPDF != nil {
-			cancelPDF()
+		if cancelSource != nil {
+			cancelSource()
 		}
 	}()
 	if pending.retry.Load() {
-		next, err := e.resetPDFNative(ctx, pending)
+		next, err := e.resetSourceNative(ctx, pending)
 		if err != nil {
 			return nativeFailure(err)
 		}
@@ -2176,22 +2179,22 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 	deadline := time.Now().Add(32 * time.Millisecond)
 	for pending.next < pending.importer.PageCount() {
 		if pending.foregroundWaiters.Load() > 0 {
-			if cancelPDF != nil {
-				cancelPDF()
-				cancelPDF = nil
+			if cancelSource != nil {
+				cancelSource()
+				cancelSource = nil
 			}
 			e.ctxMu.Lock()
-			if e.pdfCtx == ctx {
-				e.pdfCtx = nil
+			if e.sourceCtx == ctx {
+				e.sourceCtx = nil
 			}
 			e.ctxMu.Unlock()
 			pending.mu.Unlock()
-			pdfLocked = false
+			sourceLocked = false
 			if err := pending.waitForeground(ctx); err != nil {
 				return nativeFailure(err)
 			}
 			pending.mu.Lock()
-			pdfLocked = true
+			sourceLocked = true
 			if pending.finished.Load() {
 				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 			}
@@ -2205,11 +2208,11 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 			}
 			e.ctxMu.Lock()
-			e.pdfCtx = ctx
+			e.sourceCtx = ctx
 			e.ctxMu.Unlock()
 			pending.progress = platformValueOf(call.progress("conversion", "", true))
 			pending.font = platformValueOf(nativeCallback(call.font))
-			cancelPDF = e.bindPDFContext(pending, ctx)
+			cancelSource = e.bindSourceContext(pending, ctx)
 			continue
 		}
 		index := pending.next
@@ -2226,7 +2229,7 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 		}
 	}
-	editor, report, err := pending.importer.Finish(ctx)
+	editor, encodedWarnings, err := pending.importer.finish(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			pending.retry.Store(true)
@@ -2243,10 +2246,6 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 			pending.retry.Store(true)
 		}
 	}()
-	encodedWarnings, warnErr := json.Marshal(report.Warnings)
-	if warnErr != nil {
-		return nativeFailure(warnErr)
-	}
 	reader, err := editor.Reader(ctx)
 	if err != nil {
 		return nativeFailure(err)
@@ -2263,13 +2262,13 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 	case <-ctx.Done():
 		return nativeFailure(ctx.Err())
 	}
-	if e.closed || e.pdf != pending || e.currentSession == nil {
+	if e.closed || e.source != pending || e.currentSession == nil {
 		return nativeFailure(context.Canceled)
 	}
 	if err := e.waitRenders(ctx); err != nil {
 		return nativeFailure(err)
 	}
-	if err := e.replacePDFReader(reader); err != nil {
+	if err := e.replaceSourceReader(reader); err != nil {
 		readerOwned = e.currentSession == nil || e.currentSession.Reader != reader
 		return nativeFailure(err)
 	}
@@ -2291,14 +2290,15 @@ func (e *NativeEngine) runLoadPDF(ctx context.Context, emit func(any)) (result m
 		}
 	} else {
 		e.currentSession.input = pending.input
-		e.currentSession.pdfSource = pending.input
+		e.currentSession.sourceInput = pending.input
+		e.currentSession.sourceFormat = pending.format
 	}
 	pending.input = nil
 	completed = true
 	pending.finished.Store(true)
 	pending.markClosed()
-	e.pdf = nil
-	e.pdfWarnings = encodedWarnings
+	e.source = nil
+	e.sourceWarnings = encodedWarnings
 	e.renderMu.Lock()
 	idle := e.renderIdle
 	e.renderIdle = nil
@@ -2342,7 +2342,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 	if e.closed {
 		return nativeFailure(fmt.Errorf("native engine is closed"))
 	}
-	if e.pdf != nil {
+	if e.source != nil {
 		return map[string]any{"ok": true, "data": map[string]any{"detailsPending": true}}
 	}
 	session := e.currentSession
@@ -2526,8 +2526,8 @@ func (e *NativeEngine) readerContextErr() error {
 		}
 		canceled = err
 	}
-	if e.pdfCtx != nil {
-		err := e.pdfCtx.Err()
+	if e.sourceCtx != nil {
+		err := e.sourceCtx.Err()
 		if err == nil {
 			return nil
 		}

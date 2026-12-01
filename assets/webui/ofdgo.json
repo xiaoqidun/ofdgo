@@ -12,7 +12,9 @@
 			"action": "./",
 			"accept": {
 				"application/ofd": [".ofd"],
-				"application/pdf": [".pdf"]
+				"application/pdf": [".pdf"],
+				"application/vnd.ms-xpsdocument": [".xps"],
+				"application/oxps": [".oxps"]
 			},
 			"launch_type": "multiple-clients"
 		}

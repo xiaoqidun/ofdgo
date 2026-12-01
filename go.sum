@@ -66,8 +66,12 @@ github.com/xiaoqidun/j2kgo v1.0.7 h1:pwM2D8KdFw091FezVmW2FZv6HKbz3dTnhEsC0+zTvdQ
 github.com/xiaoqidun/j2kgo v1.0.7/go.mod h1:DCwAfuDzCDYqUiAlZ7BDwigTjaXw7o9L1FtEma/D1aA=
 github.com/xiaoqidun/jbig2 v1.1.13 h1:WkvA2Yem6/bhD714MhvtMdhW3y+S0duCeaDLuYpMGSA=
 github.com/xiaoqidun/jbig2 v1.1.13/go.mod h1:gPtM5nWFKDMn4jkw/4Jebu5ifDNwg0MGqDguAVabc84=
+github.com/xiaoqidun/jxrgo v0.0.0-20261127144412-6671d3a46b6c h1:p0Th31OU7KxtXch09vcgfecfAkV3wvtBQb3CkMhUmLM=
+github.com/xiaoqidun/jxrgo v0.0.0-20261127144412-6671d3a46b6c/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=
 github.com/xiaoqidun/pdfgo v1.0.1 h1:QfTkiWNj6w03B9zPqPsox08qKxMN6tBmyCWEp4duPkI=
 github.com/xiaoqidun/pdfgo v1.0.1/go.mod h1:Mcx1jSkIK+/bOmnmL5w0PHOLSXLY1QzGS18mo+FCaQ0=
+github.com/xiaoqidun/xpsgo v0.0.0-20261201065106-1e02d36ac436 h1:S/lkX4mki16EkU4QbyNO+Ap8teFNjQh/D/aVIKMwbzY=
+github.com/xiaoqidun/xpsgo v0.0.0-20261201065106-1e02d36ac436/go.mod h1:P5bfxXHcwcMEsQPYb+7ZKTlQqwzhfWgmCPr78fryMSM=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
 github.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=
 github.com/yuin/goldmark v1.8.5 h1:r6N5afV5qj/5S4UTch8agZHJ8UxNCMwX7WjkkJam2NA=

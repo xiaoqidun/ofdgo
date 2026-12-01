@@ -22,7 +22,7 @@
 		</div>
 		<header class="toolbar-frame">
 			<div class="toolbar app-bar">
-				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf" multiple>
+				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps" multiple>
 				<input id="fontInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc,font/*" multiple>
 				<input id="fontDirectoryInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc" webkitdirectory multiple>
 				<div class="tool-group">
@@ -220,7 +220,7 @@
 		<dialog id="convertPanel" class="form-dialog convert-dialog">
 			<form id="convertForm">
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
-				<input id="convertInput" class="file-input" type="file" accept=".pdf,.ofd" multiple>
+				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps" multiple>
 				<div class="convert-table"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div>
 				<div class="convert-progress"><div id="convertProgress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
@@ -370,7 +370,7 @@
 				<div id="createImagesRow" class="form-row" hidden>
 					<span>图片</span>
 					<div class="create-image-actions"><button id="createImageAdd" class="button" type="button">添加图片</button><div id="createImageOrder" class="form-options"><label><input type="radio" name="imageOrder" value="name-asc" checked><span>名称升序</span></label><label><input type="radio" name="imageOrder" value="name-desc"><span>名称降序</span></label><label><input type="radio" name="imageOrder" value="time-asc"><span>时间升序</span></label><label><input type="radio" name="imageOrder" value="time-desc"><span>时间降序</span></label><label><input type="radio" name="imageOrder" value="added"><span>添加顺序</span></label></div></div>
-					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2" multiple hidden disabled>
+					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr" multiple hidden disabled>
 				</div>
 				<div id="createImageQueue" hidden>
 					<div id="createImageList" class="create-image-list"></div>
@@ -401,7 +401,7 @@
 		<dialog id="importPanel" class="form-dialog">
 			<form id="importForm">
 				<h2 id="importTitle" class="form-title">插入页面</h2>
-				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd" required autofocus></div>
+				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps" required autofocus></div>
 				<div class="form-row"><label for="importRange">范围</label><select id="importRange"><option value="all">全部</option><option value="custom">指定</option></select></div>
 				<div id="importDocuments" class="document-list" hidden></div>
 				<div id="importPagesRow" class="form-row" hidden><label id="importPagesLabel" for="importPages">页码</label><input id="importPages" type="text" autocomplete="off" spellcheck="false" disabled></div>
@@ -680,7 +680,7 @@
 				<h2 id="insertTitle" class="form-title">添加图片</h2>
 				<div class="form-row">
 					<label for="insertImage">图片</label>
-					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp" required autofocus>
+					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.wdp,.hdp,.jxr,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp" required autofocus>
 				</div>
 				<div id="insertFitRow" class="form-row" hidden>
 					<label for="insertFit">缩放</label>
@@ -883,7 +883,7 @@
 			</aside>
 
 			<section class="viewer-panel" tabindex="0">
-				<div id="emptyState" class="empty-state">选择 OFD、PDF 文件</div>
+				<div id="emptyState" class="empty-state">选择 OFD、PDF、XPS 文件</div>
 				<div id="progressPanel" class="progress-panel" hidden>
 					<div class="progress-spinner"></div>
 					<div id="progressLabel" class="progress-label">加载中</div>

@@ -99,7 +99,7 @@ func (v *canvasPageVisitor) DrawStamp(stamp Stamp) error {
 // 返回: bool 是否支持透明组
 func canCanvasTransparencyGroup(renderer canvas.Renderer) bool {
 	switch renderer.(type) {
-	case *canvasPageCompiler, *pdfRenderer, *svgResourceRenderer:
+	case *canvasPageCompiler, *pdfRenderer, *svgResourceRenderer, *xpsPageRenderer:
 		return true
 	default:
 		return false
@@ -126,6 +126,11 @@ func beginCanvasTransparencyGroup(renderer canvas.Renderer, alpha uint8) (func()
 			return nil, false
 		}
 		return out.endTransparencyGroup, true
+	case *xpsPageRenderer:
+		if !out.beginTransparencyGroup(alpha) {
+			return nil, false
+		}
+		return out.endTransparencyGroup, true
 	default:
 		return nil, false
 	}
@@ -145,6 +150,9 @@ func (v *canvasPageVisitor) BeginTransparencyGroup(alpha uint8) bool {
 	if svgOut, ok := v.ctx.Renderer.(*svgResourceRenderer); ok {
 		return svgOut.beginTransparencyGroup(alpha)
 	}
+	if xpsOut, ok := v.ctx.Renderer.(*xpsPageRenderer); ok {
+		return xpsOut.beginTransparencyGroup(alpha)
+	}
 	return false
 }
 
@@ -160,6 +168,10 @@ func (v *canvasPageVisitor) EndTransparencyGroup() {
 	}
 	if svgOut, ok := v.ctx.Renderer.(*svgResourceRenderer); ok {
 		svgOut.endTransparencyGroup()
+		return
+	}
+	if xpsOut, ok := v.ctx.Renderer.(*xpsPageRenderer); ok {
+		xpsOut.endTransparencyGroup()
 	}
 }
 

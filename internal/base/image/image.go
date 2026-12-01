@@ -77,6 +77,10 @@ func DecodeContext(ctx context.Context, data []byte) (img image.Image, format st
 		img, err := DecodeTIFF(ctx, data, layout)
 		return img, "tiff", err
 	}
+	if IsJXR(data) {
+		img, err := DecodeJXRContext(ctx, data)
+		return img, "jxr", err
+	}
 	img, format, err = image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	if err == nil {
 		return img, NormalizeFormat(format), nil
@@ -173,6 +177,10 @@ func DecodeConfigDataContext(ctx context.Context, data []byte) (config image.Con
 		size := layout.DisplaySize()
 		cfg.Width, cfg.Height = size.X, size.Y
 		return cfg, "tiff", nil
+	}
+	if IsJXR(data) {
+		cfg, err := DecodeJXRConfigContext(ctx, data)
+		return cfg, "jxr", err
 	}
 	cfg, format, err := image.DecodeConfig(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	if err == nil {

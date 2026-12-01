@@ -31,7 +31,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/tdewolff/canvas"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
+	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
+	"github.com/xiaoqidun/xpsgo"
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
@@ -509,6 +512,149 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 		}
 	}
 	return codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets)
+}
+
+// WriteXPS 将相同打印布局输出为带作业级PrintTicket的XPS 1.0矢量或光栅流
+// 入参: ctx 输出上下文, writer 输出流
+// 返回: error 后端、读取、写入或取消错误
+func (p *PrintDocument) WriteXPS(ctx context.Context, writer io.Writer) error {
+	return p.writeXPSFormat(ctx, "xps", writer)
+}
+
+// WriteOpenXPS 将相同打印布局输出为带作业级PrintTicket的OpenXPS矢量或光栅流
+// 入参: ctx 输出上下文, writer 输出流
+// 返回: error 后端、读取、写入或取消错误
+func (p *PrintDocument) WriteOpenXPS(ctx context.Context, writer io.Writer) error {
+	return p.writeXPSFormat(ctx, "oxps", writer)
+}
+
+// writeXPSFormat 将打印布局按指定XPS方言流式写出并嵌入PrintTicket打印设置
+// 入参: ctx 输出上下文, format 格式标识xps或oxps, writer 输出流
+// 返回: error 写出错误
+func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, writer io.Writer) error {
+	if p == nil {
+		return fmt.Errorf("nil print document")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, restore, err := p.printSide(ctx, 0)
+	if err != nil {
+		return err
+	}
+	defer restore()
+	if writer == nil {
+		return fmt.Errorf("missing print writer")
+	}
+	xpsFormat, err := xpsOutputFormat(format)
+	if err != nil {
+		return err
+	}
+	swOpts := xpsStreamWriteOptions(p.renderer.compression, XPSExportOptions{Format: format, EarlyContentTypes: true})
+	sw, err := xpsgo.NewStreamWriter(ctx, writer, xpsFormat, &swOpts)
+	if err != nil {
+		return err
+	}
+	if ticket, tErr := p.buildPrintTicket(); tErr == nil && ticket != nil {
+		if _, err := sw.SetPrintTicket(ctx, "", ticket); err != nil {
+			return err
+		}
+	}
+	if _, err := sw.BeginDocument(ctx); err != nil {
+		return err
+	}
+	session := &xpsStreamSession{
+		ctx:         ctx,
+		writer:      sw,
+		renderer:    p.renderer,
+		compression: p.renderer.compression,
+		fonts:       make(map[[32]byte]*xpsExportFont),
+		images:      make(map[[32]byte]xpsExportImage),
+	}
+	raster := p.options.Raster || p.options.Grayscale
+	for i, side := range p.layout.Sides {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wXPS := side.Width * codecxps.UnitPerMM
+		hXPS := side.Height * codecxps.UnitPerMM
+		xpsPage := xpsgo.NewPage(wXPS, hXPS, "zh-CN")
+		if raster {
+			img, rErr := p.renderPrintImage(ctx, i, p.options.DPI)
+			if rErr != nil {
+				return rErr
+			}
+			info, aErr := session.addGoImage(img)
+			if aErr != nil {
+				return aErr
+			}
+			xpsPage.AddImage(info.uri, xpsgo.Rect{Width: float64(info.width), Height: float64(info.height)}, xpsgo.Rect{Width: wXPS, Height: hXPS})
+		} else {
+			pr := &xpsPageRenderer{session: session, page: xpsPage, widthMM: side.Width, heightMM: side.Height}
+			canvasCtx := canvas.NewContext(pr)
+			for _, placement := range side.Placements {
+				pageContent, readErr := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+				if readErr != nil {
+					return readErr
+				}
+				pageBox, boxErr := p.renderer.GetPageBoxContext(ctx, pageContent)
+				if boxErr != nil {
+					return boxErr
+				}
+				t := placement.Transform
+				canvasCtx.Push()
+				m := canvas.Matrix{
+					{t[0], -t[2], t[4] + t[2]*pageBox.H},
+					{-t[1], t[3], side.Height - t[5] - t[3]*pageBox.H},
+				}
+				canvasCtx.SetView(m)
+				if err := p.renderer.renderCanvasContext(canvasCtx, pageContent); err != nil {
+					canvasCtx.Pop()
+					return err
+				}
+				canvasCtx.Pop()
+				if pr.err != nil {
+					return pr.err
+				}
+			}
+			for _, line := range p.printLines(side) {
+				geo, gErr := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
+					MoveTo(xpsgo.Point{X: line[0] * codecxps.UnitPerMM, Y: line[1] * codecxps.UnitPerMM}).
+					LineTo(xpsgo.Point{X: line[2] * codecxps.UnitPerMM, Y: line[3] * codecxps.UnitPerMM}).
+					Build()
+				if gErr == nil && geo != nil {
+					lw := 0.2 * codecxps.UnitPerMM
+					lp := xpsgo.NewPath(geo)
+					lp.Stroke = xpsgo.SolidBrush(color.RGBA{R: 128, G: 128, B: 128, A: 255})
+					lp.StrokeThickness = lw
+					xpsPage.Elements = append(xpsPage.Elements, lp)
+				}
+			}
+		}
+		if _, err := sw.AddPage(ctx, xpsPage); err != nil {
+			return err
+		}
+	}
+	if err := sw.EndDocument(ctx); err != nil {
+		return err
+	}
+	return sw.Close(ctx)
+}
+
+// buildPrintTicket 根据PrintDocument打印配置构建标准PrintTicket设置
+// 返回: *xpsgo.PrintSettings 作业级打印设置, error 构建错误
+func (p *PrintDocument) buildPrintTicket() (*xpsgo.PrintSettings, error) {
+	spec := xpsgo.PrintTicketSpec{}
+	if len(p.layout.Sides) > 0 && p.layout.Sides[0].Width > 0 && p.layout.Sides[0].Height > 0 {
+		spec.CustomWidthMicrons = int64(math.Round(p.layout.Sides[0].Width * 1000))
+		spec.CustomHeightMicrons = int64(math.Round(p.layout.Sides[0].Height * 1000))
+	}
+	if p.options.Grayscale {
+		spec.OutputColor = &xpsgo.PrintColor{Mode: xpsgo.PrintColorGrayscale}
+	}
+	if p.options.DPI > 0 {
+		spec.Resolution = &xpsgo.PrintResolution{X: p.options.DPI, Y: p.options.DPI}
+	}
+	return xpsgo.BuildPrintTicket(spec)
 }
 
 // printSide 校验任务及纸面索引，并设置当前输出上下文与恢复回调

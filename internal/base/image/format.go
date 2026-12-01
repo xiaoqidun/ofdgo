@@ -25,6 +25,8 @@ func NormalizeFormat(s string) string {
 		return "bmp"
 	case "jb2", "gbig2":
 		return "jbig2"
+	case "wdp", "hdp", "jxr":
+		return "jxr"
 	default:
 		return s
 	}

@@ -266,14 +266,15 @@ func (r *Renderer) drawClippedImageInterpolate(ctx *canvas.Context, img image.Im
 	compiler, compiled := ctx.Renderer.(*canvasPageCompiler)
 	pdfOutput, pdf := ctx.Renderer.(*pdfRenderer)
 	svgOutput, isSVG := ctx.Renderer.(*svgResourceRenderer)
+	xpsOutput, isXPS := ctx.Renderer.(*xpsPageRenderer)
 	_, isCanvas := ctx.Renderer.(*canvas.Canvas)
-	if (pdf || isSVG) && imageClip != nil && imageClip.Empty() {
+	if (pdf || isSVG || isXPS) && imageClip != nil && imageClip.Empty() {
 		return
 	}
-	if (compiled || pdf || isSVG) && imageClip != nil && imageClipContains(img, imageClip, m) {
+	if (compiled || pdf || isSVG || isXPS) && imageClip != nil && imageClipContains(img, imageClip, m) {
 		imageClip = nil
 	}
-	if !compiled && !pdf && !isSVG {
+	if !compiled && !pdf && !isSVG && !isXPS {
 		v := ctx.CoordSystemView().Mul(ctx.View())
 		dpi := 96 * max(1, math.Hypot(v[0][0], v[1][0]), math.Hypot(v[0][1], v[1][1]))
 		img = r.imageWithClip(img, clipPath, m, dpi, interpolate)
@@ -286,7 +287,7 @@ func (r *Renderer) drawClippedImageInterpolate(ctx *canvas.Context, img image.Im
 	pxPerMM := r.dpi / 25.4
 	pixelMatrix := [6]float64{total[0][0] * pxPerMM, total[1][0] * pxPerMM, total[0][1] * pxPerMM, total[1][1] * pxPerMM, 0, 0}
 	nearestAxis := compiled && isAxisAlignedCanvasMatrix(total) && baseimage.UseNearestNeighbor(img.Bounds(), pixelMatrix, interpolate)
-	skipTransparentEdge := pdf || isCanvas || nearestAxis || isSVG && (isOpaqueEncodedImage(img) || isAxisAlignedCanvasMatrix(total) && isDirectSVGEncodedImage(img))
+	skipTransparentEdge := pdf || isXPS || isCanvas || nearestAxis || isSVG && (isOpaqueEncodedImage(img) || isAxisAlignedCanvasMatrix(total) && isDirectSVGEncodedImage(img))
 	if !skipTransparentEdge {
 		work := r.pageContext
 		if work == nil {
@@ -330,6 +331,12 @@ func (r *Renderer) drawClippedImageInterpolate(ctx *canvas.Context, img image.Im
 			svgOutput.imageClip = imageClip.Copy().Transform(ctx.CoordSystemView().Mul(ctx.View()))
 		}
 		defer func() { svgOutput.imageClip = nil }()
+	}
+	if isXPS {
+		if imageClip != nil {
+			xpsOutput.imageClip = imageClip.Copy().Transform(ctx.CoordSystemView().Mul(ctx.View()))
+		}
+		defer func() { xpsOutput.imageClip = nil }()
 	}
 	ctx.RenderImage(img, ctx.CoordSystemView().Mul(ctx.View()).Mul(m))
 	if compiled && imageClip != nil && compiler.err == nil {

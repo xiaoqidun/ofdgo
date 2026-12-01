@@ -121,6 +121,14 @@ type EPSBackend interface {
 	RenderEPS(ctx context.Context, renderer *Renderer, page *PageContent, writer io.Writer) error
 }
 
+// XPSBackend 输出完整XPS 1.0或OpenXPS文档，保留文字、链接、目录和文档信息
+// format为xps或oxps，pages交由后端逐页消费，可清空Content释放引用，不得改变页面顺序
+// progress返回错误时应停止输出，调用方在失败后丢弃输出
+type XPSBackend interface {
+	Backend
+	RenderXPS(ctx context.Context, renderer *Renderer, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error
+}
+
 // RenderBackends 按职责组合后端，nil表示明确禁用，不隐式回退
 // 实例及其Renderer需串行使用，第三方实现无需引用任何内置绘图库
 type RenderBackends struct {
@@ -132,6 +140,7 @@ type RenderBackends struct {
 	SVG           SVGBackend
 	PDF           PDFBackend
 	EPS           EPSBackend
+	XPS           XPSBackend
 }
 
 // BackendInfo 描述各项能力实际使用的后端，空标识表示未配置
@@ -144,6 +153,7 @@ type BackendInfo struct {
 	SVG           string `json:"svg"`
 	PDF           string `json:"pdf"`
 	EPS           string `json:"eps"`
+	XPS           string `json:"xps"`
 }
 
 // NewRenderBackends 创建已注册后端组合，各项能力通过Info报告实际提供者
@@ -169,7 +179,7 @@ func WithRenderBackends(backends RenderBackends) RendererOption {
 			{r.backends.FontResources, backends.FontResources}, {r.backends.Fonts, backends.Fonts},
 			{r.backends.Geometry, backends.Geometry}, {r.backends.Compiler, backends.Compiler},
 			{r.backends.Raster, backends.Raster}, {r.backends.SVG, backends.SVG},
-			{r.backends.PDF, backends.PDF}, {r.backends.EPS, backends.EPS},
+			{r.backends.PDF, backends.PDF}, {r.backends.EPS, backends.EPS}, {r.backends.XPS, backends.XPS},
 		} {
 			if !sameBackend(pair[0], pair[1]) {
 				r.backendStates = make(map[any]any)
@@ -297,7 +307,7 @@ func (p RenderDocumentPage) ReadContent(ctx context.Context, reader *Reader) (*P
 // Info 返回配置中各能力的提供者，不依赖WebUI推断
 // 返回: BackendInfo 后端能力
 func (b RenderBackends) Info() BackendInfo {
-	return BackendInfo{FontResources: backendName(b.FontResources), Fonts: backendName(b.Fonts), Geometry: backendName(b.Geometry), Compiler: backendName(b.Compiler), Raster: backendName(b.Raster), SVG: backendName(b.SVG), PDF: backendName(b.PDF), EPS: backendName(b.EPS)}
+	return BackendInfo{FontResources: backendName(b.FontResources), Fonts: backendName(b.Fonts), Geometry: backendName(b.Geometry), Compiler: backendName(b.Compiler), Raster: backendName(b.Raster), SVG: backendName(b.SVG), PDF: backendName(b.PDF), EPS: backendName(b.EPS), XPS: backendName(b.XPS)}
 }
 
 // Backends 返回当前后端配置副本，可修改后通过WithRenderBackends应用

@@ -453,7 +453,7 @@ func (s *fileStore) beginHolderCall(holder, name string, args []any) func(bool) 
 					} else {
 						state.detectToken = ""
 					}
-				case "ofdgoOpen", "ofdgoOpenPDF":
+				case "ofdgoOpen", "ofdgoOpenSource":
 					if ok {
 						state.mainToken = firstToken
 						state.detectToken = ""
