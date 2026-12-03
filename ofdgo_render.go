@@ -45,17 +45,17 @@ func (r *Renderer) RenderPageContext(ctx context.Context, page *PageContent) (*R
 	return r.CompilePageContext(ctx, page)
 }
 
-// GetPageBox 获取页面物理区域
+// PageBox 获取页面物理区域
 // 入参: page 页面内容
 // 返回: Box 区域, error 错误信息
-func (r *Renderer) GetPageBox(page *PageContent) (Box, error) {
-	return r.GetPageBoxContext(context.Background(), page)
+func (r *Renderer) PageBox(page *PageContent) (Box, error) {
+	return r.PageBoxContext(context.Background(), page)
 }
 
-// GetPageBoxContext 按取消上下文获取页面物理区域
+// PageBoxContext 按取消上下文获取页面物理区域
 // 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
 // 返回: Box 区域, error 读取或取消错误
-func (r *Renderer) GetPageBoxContext(ctx context.Context, page *PageContent) (Box, error) {
+func (r *Renderer) PageBoxContext(ctx context.Context, page *PageContent) (Box, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -406,7 +406,7 @@ func (r *Renderer) translateActionSources(page *PageContent, sources []actionSou
 	if page == nil || len(sources) == 0 {
 		return sources
 	}
-	box, err := r.GetPageBoxContext(r.pageContext, page)
+	box, err := r.PageBoxContext(r.pageContext, page)
 	if err != nil || (box.X == 0 && box.Y == 0) {
 		return sources
 	}

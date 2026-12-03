@@ -204,7 +204,7 @@ func (p *pdfImporter) tilingPattern(source *pdfgo.TilingPattern, base pdfgo.Pain
 		return p.buildTilingPattern(source, base)
 	}
 	if p.patternCells == nil {
-		p.patternCells = resourceCache[pdfPatternCellKey, pdfPatternCell](p.resources, pdfPatternCellLimit)
+		p.patternCells = resourceCache[pdfPatternCellKey, pdfPatternCell](p.runtime, pdfPatternCellLimit)
 	}
 	key := pdfPatternCellKey{source: source, matrix: p.matrix, patternOffset: p.patternOffset, dpi: p.rasterDPI, editor: p.editor, space: p.compositeSpace, pageWidth: p.pageWidth, pageHeight: p.pageHeight}
 	if source.PaintType == 2 {

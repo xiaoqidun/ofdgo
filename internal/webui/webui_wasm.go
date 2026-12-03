@@ -40,16 +40,16 @@ const (
 // platformValue 浏览器参数值
 type platformValue = js.Value
 
-// wasmEngines 管理共享资源的独立浏览器业务会话
+// wasmEngines 管理共享运行时的独立浏览器业务会话
 type wasmEngines struct {
-	resources *ofdgo.Resources
-	engines   map[string]*businessEngine
+	runtime *ofdgo.Runtime
+	engines map[string]*businessEngine
 }
 
 // RunWASM 注册浏览器WASM接口并阻塞运行
 func RunWASM() {
-	resources, _ := ofdgo.NewResources(ofdgo.ResourceOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
-	engines := &wasmEngines{resources: resources, engines: make(map[string]*businessEngine)}
+	rt, _ := ofdgo.NewRuntime(ofdgo.RuntimeOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
+	engines := &wasmEngines{runtime: rt, engines: make(map[string]*businessEngine)}
 	registerCallback("ofdgoEngineOpen", engines.open)
 	registerAsyncCallback("ofdgoEngineCall", engines.prepareCall)
 	registerCallback("ofdgoEngineClose", engines.close)
@@ -244,7 +244,7 @@ func (w *wasmEngines) open(args []js.Value) (any, error) {
 	if w.engines[id] != nil {
 		return nil, fmt.Errorf("engine already exists: %s", id)
 	}
-	w.engines[id] = &businessEngine{resources: w.resources}
+	w.engines[id] = &businessEngine{runtime: w.runtime}
 	return nil, nil
 }
 
@@ -270,10 +270,10 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 		if snapshot == nil {
 			return nil, fmt.Errorf("save snapshot is not prepared")
 		}
-		resources := e.resources
+		rt := e.runtime
 		return func() (any, error) {
 			defer func() { _ = snapshot.Close() }()
-			output := &businessEngine{resources: resources, ctx: context.Background()}
+			output := &businessEngine{runtime: rt, ctx: context.Background()}
 			if checkpoint.Type() == js.TypeFunction {
 				operation := output.newOutputContext(checkpoint)
 				defer operation.cancel()
@@ -332,7 +332,7 @@ func (w *wasmEngines) executeCall(e *businessEngine, name string, checkpoint js.
 	return fn(callArgs)
 }
 
-// close 释放会话的文档、编辑器、导入、批量字体及剪贴板，不关闭共享资源
+// close 释放会话的文档、编辑器、导入、批量字体及剪贴板，不关闭共享运行时
 // 入参: args 会话标识
 // 返回: any 空结果, error 参数或关闭错误
 func (w *wasmEngines) close(args []js.Value) (any, error) {

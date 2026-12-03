@@ -220,7 +220,7 @@ func (DefaultBackend) PageText(ctx context.Context, r *Renderer, page *PageConte
 		r.pageContext, r.OnPageText, r.pageText, r.textOnly, r.renderError = prevCtx, prevOnText, prevText, prevTextOnly, prevErr
 	}()
 	defer r.bindPageResources(page)()
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}

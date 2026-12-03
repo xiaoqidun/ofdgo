@@ -9621,7 +9621,7 @@ function renderInvoiceFields(container, draft) {
 		draft.field = JSON.stringify([field, item]);
 		const binding = draft.bindings.find(value => value.field === field && value.item === item);
 		draft.binding = 0;
-		draft.page = binding?.page ?? state.pageIndex;
+		draft.page = binding?.pageIndex ?? state.pageIndex;
 		draft.object = binding?.objectId || "";
 	}
 	const fresh = !draft.entry || item >= 0 && draft.addedItems.has(draft.invoice.items[item]);
@@ -9701,23 +9701,23 @@ function renderInvoiceAppearance(container, draft) {
 		draft.field = choices[0]?.[0] || "";
 		const binding = draft.bindings.find(binding => JSON.stringify([binding.field, binding.item]) === draft.field);
 		draft.binding = 0;
-		draft.page = binding?.page ?? state.pageIndex;
+		draft.page = binding?.pageIndex ?? state.pageIndex;
 		draft.object = binding?.objectId || "";
 	}
 	settingsSelect(container, "字段", "InvoiceBindingField", choices, draft.field, value => {
 		draft.field = value;
 		draft.binding = 0;
 		const binding = draft.bindings.find(binding => JSON.stringify([binding.field, binding.item]) === value);
-		draft.page = binding?.page ?? state.pageIndex;
+		draft.page = binding?.pageIndex ?? state.pageIndex;
 		draft.object = binding?.objectId || "";
 		renderDocumentSettings();
 	});
 	const bound = draft.bindings.filter(binding => JSON.stringify([binding.field, binding.item]) === draft.field);
 	if (bound.length) {
 		draft.binding = Math.min(draft.binding || 0, bound.length - 1);
-		settingsSelect(container, "引用", "InvoiceBinding", bound.map((binding, index) => [index, `第${binding.page + 1}页 · ${binding.objectId}`]), draft.binding, value => {
+		settingsSelect(container, "引用", "InvoiceBinding", bound.map((binding, index) => [index, `第${binding.pageIndex + 1}页 · ${binding.objectId}`]), draft.binding, value => {
 			draft.binding = Number(value);
-			draft.page = bound[draft.binding].page;
+			draft.page = bound[draft.binding].pageIndex;
 			draft.object = bound[draft.binding].objectId;
 			renderDocumentSettings();
 		});
@@ -9748,14 +9748,14 @@ function renderInvoiceAppearance(container, draft) {
 		settingsButton("绑定", () => {
 			if (!draft.object || !draft.field) throw new Error("请选择字段和图元");
 			const [field, item] = JSON.parse(draft.field);
-			if (draft.bindings.some(binding => binding.page === draft.page && binding.objectId === draft.object && (binding.field !== field || binding.item !== item))) throw new Error("此图元已绑定其他字段");
+			if (draft.bindings.some(binding => binding.pageIndex === draft.page && binding.objectId === draft.object && (binding.field !== field || binding.item !== item))) throw new Error("此图元已绑定其他字段");
 			draft.bindings = draft.bindings.filter(binding => binding.field !== field || binding.item !== item);
-			draft.bindings.push({ field, item, page: draft.page, objectId: draft.object });
+			draft.bindings.push({ field, item, pageIndex: draft.page, objectId: draft.object });
 			invoiceDirty(draft, "bindings");
 			renderDocumentSettings();
 		}, !writable || !capabilities.bind || !draft.field, "InvoiceBind", actions, capabilities.reasons?.bind);
 		settingsButton("解绑", () => {
-			draft.bindings = draft.bindings.filter(binding => !(JSON.stringify([binding.field, binding.item]) === draft.field && binding.page === draft.page && binding.objectId === draft.object));
+			draft.bindings = draft.bindings.filter(binding => !(JSON.stringify([binding.field, binding.item]) === draft.field && binding.pageIndex === draft.page && binding.objectId === draft.object));
 			invoiceDirty(draft, "bindings");
 			renderDocumentSettings();
 		}, !writable || !capabilities.bind || !bound.length, "InvoiceUnbind", actions);
@@ -11011,7 +11011,7 @@ async function loadManagedReferences(index = 0) {
 	const refFragment = document.createDocumentFragment();
 	for (let index = 0; index < references.length; index++) {
 		const ref = references[index];
-		refFragment.append(new Option(`${ref.page >= 0 ? `第${ref.page + 1}页` : ref.file}${ref.object ? ` · ${ref.object}` : ""} · ${roles[ref.role] || ref.role}`, String(offset + index)));
+		refFragment.append(new Option(`${ref.pageIndex >= 0 ? `第${ref.pageIndex + 1}页` : ref.file}${ref.object ? ` · ${ref.object}` : ""} · ${roles[ref.role] || ref.role}`, String(offset + index)));
 	}
 	resourceElements.Reference.replaceChildren(refFragment);
 	if (!references.length) resourceElements.Reference.add(new Option(!item || item.complete ? "暂无引用" : "引用未知", ""));
@@ -11063,8 +11063,8 @@ function updateResourceControls() {
 async function syncResourceReference() {
 	const tab = documentTab(), resourceManager = tab.resources;
 	const reference = resourceManager.references[Number(resourceElements.Reference.value) - resourceManager.referenceOffset];
-	if (reference?.page >= 0 && ensurePageSelectOption(resourceElements.Page, reference.page)) resourceElements.Page.value = String(reference.page);
-	await loadResourceTargets(reference?.page >= 0 ? reference.object : "");
+	if (reference?.pageIndex >= 0 && ensurePageSelectOption(resourceElements.Page, reference.pageIndex)) resourceElements.Page.value = String(reference.pageIndex);
+	await loadResourceTargets(reference?.pageIndex >= 0 ? reference.object : "");
 	if (isForegroundDocument(tab)) updateResourceControls();
 }
 
@@ -11073,7 +11073,7 @@ async function loadResourceTargets(preferred) {
 	const resource = resourceManager.selected;
 	if (preferred === undefined) {
 		const reference = resourceManager.references[Number(resourceElements.Reference.value) - resourceManager.referenceOffset];
-		preferred = resourceElements.Object.value || (reference?.page === Number(resourceElements.Page.value) ? reference.object : "");
+		preferred = resourceElements.Object.value || (reference?.pageIndex === Number(resourceElements.Page.value) ? reference.object : "");
 	}
 	resourceManager.targets = [];
 	resourceElements.Object.replaceChildren(new Option("选择", ""));
@@ -12069,21 +12069,13 @@ function renderBatchList(force = true) {
 }
 
 function batchItemFontMode(formatValue) {
-	const mode = Number(batchElements.FontMode.value);
-	if (formatValue === "ofd") return mode;
-	if ((formatValue === "xps" || formatValue === "oxps") && mode === 3) return 3;
-	return 0;
+	return formatValue === "ofd" ? Number(batchElements.FontMode.value) : 0;
 }
 
 function updateBatchControls() {
 	for (const name of ["Add", "Clear", "Format", "Compression", "FontMode", "Destination", "DPI"]) batchElements[name].disabled = batch.running;
 	const targets = batch.items.length ? batch.items : [null];
-	const hasOFDTarget = targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
-	batchElements.FontRow.hidden = !targets.some(item => ["ofd", "xps", "oxps"].includes(item?.format || batchElements.Format.value));
-	for (const option of batchElements.FontMode.options) {
-		if (option.value === "1" || option.value === "2") option.disabled = !hasOFDTarget;
-	}
-	if (!hasOFDTarget && (batchElements.FontMode.value === "1" || batchElements.FontMode.value === "2")) batchElements.FontMode.value = "0";
+	batchElements.FontRow.hidden = !targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
 	batchElements.Compression.disabled ||= batchElements.Destination.value !== "archive" && targets.every(item => (item?.format || batchElements.Format.value) === "txt");
 	batchElements.Clear.disabled ||= !batch.items.length;
 	batchElements.Start.disabled = batch.running || !batch.items.length || !batch.formats.length;
@@ -12166,7 +12158,7 @@ function batchStageLabel(phase, format) {
 	if (phase === "compress" || phase === "write.compress" || phase?.includes("compress")) return "压缩";
 	if (phase?.startsWith("write.")) return "写入";
 	const fontMode = String(batchItemFontMode(format || batchElements.Format.value));
-	return { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置", 3: "裁剪" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[phase] || "处理";
+	return { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[phase] || "处理";
 }
 
 function updateBatchProgress() {
@@ -12400,7 +12392,7 @@ async function runBatch() {
 							const result = await batchCall(slot, "ofdgoConvertFile", [item.file, options, batchFontArg, destination], progress => batchProgress(item, position, jobs.length, progress));
 							results[position] = result.files;
 							item.details = (result.warnings || []).map(conversionWarningText);
-							for (const font of result.fonts || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : options.fontMode === 3 ? "已裁剪" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
+							for (const font of result.fontChanges || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
 							if (result.unchanged && !result.bytes) {
 								batchStatus(item, "unchanged", "原样");
 								item.details = ["无需转换，源文件未改动"];
@@ -15796,12 +15788,6 @@ async function openFontBinding(font) {
 function fontBindingError(message) {
 	if (/requires the original font/.test(message)) return "字形编号需匹配原字体";
 	if (/non-character glyph|private character|index-encoded/.test(message)) return "字形映射无法外置";
-	if (/protected by digital signature/.test(message)) return "字体受数字签名保护，无法子集化";
-	if (/referenced by historical version/.test(message)) return "字体被历史版本引用，无法子集化";
-	if (/non-unicode font cannot be subset/.test(message)) return "非Unicode字体无法子集化";
-	if (/usage cannot be safely determined/.test(message)) return "无法确认字体使用范围";
-	if (/font collection cannot be subset in place/.test(message)) return "字体集合暂不支持原地子集化";
-	if (/font already minimal/.test(message)) return "字体已为最小子集";
 	if (/unsupported content/.test(message)) return "扩展引用无法确认";
 	if (/does not permit/.test(message)) return "字体不允许嵌入";
 	if (/no glyph|glyph is unavailable/.test(message)) return "字体缺少所需字形";

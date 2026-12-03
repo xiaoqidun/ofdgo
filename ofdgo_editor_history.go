@@ -300,9 +300,9 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 		e.clearFontResourceCache()
 	}
 	sameFSConfig := len(e.fontFS) == len(before.fontFS) && (len(e.fontFS) == 0 || &e.fontFS[0] == &before.fontFS[0]) || sameFontFS(e.fontFS, before.fontFS)
-	fontConfigChanged := !sameRenderBackends(e.backends, before.backends) || !slices.Equal(e.fontDirs, before.fontDirs) || !sameFSConfig || e.runtimeResources != before.runtimeResources
+	fontConfigChanged := !sameRenderBackends(e.backends, before.backends) || !slices.Equal(e.fontDirs, before.fontDirs) || !sameFSConfig || e.runtime != before.runtime
 	e.backends, e.fontDirs, e.fontFS = before.backends, before.fontDirs, before.fontFS
-	e.SetResources(before.runtimeResources)
+	e.SetRuntime(before.runtime)
 	e.fontSourcesCache = before.fontSourcesCache
 	if !e.sameFontCacheView(&before) || fontConfigChanged {
 		e.fontRenderer, e.fontMetrics = nil, make(map[string]FontMetrics)
@@ -488,7 +488,7 @@ func (e *Editor) restoreTransactionState(state Editor) {
 		state.clearFontResourceCache()
 	}
 	state.backends, state.fontDirs, state.fontFS = e.backends, e.fontDirs, e.fontFS
-	state.SetResources(e.runtimeResources)
+	state.SetRuntime(e.runtime)
 	state.fontSourcesCache = e.fontSourcesCache
 	state.validatedPaths = e.validatedPaths
 	state.encryption, state.encHold, state.output, state.OnWriteProgress = e.encryption, e.encHold, e.output, e.OnWriteProgress
@@ -993,17 +993,20 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 			e.images[id] = size
 		}
 	}
+	regConflicted := false
 	for key, id := range source.resourceID {
 		if added[id] {
 			if e.resourceID == nil {
 				e.resourceID = make(map[editorResourceKey]string)
 			}
-			if _, exists := e.resourceID[key]; !exists {
+			if existingID, exists := e.resourceID[key]; !exists {
 				e.resourceID[key] = id
+			} else if existingID != id && id == source.fontRegistration.id {
+				regConflicted = true
 			}
 		}
 	}
-	if added[source.fontRegistration.id] && sameBackend(e.backends.FontResources, source.backends.FontResources) {
+	if !regConflicted && added[source.fontRegistration.id] && sameBackend(e.backends.FontResources, source.backends.FontResources) {
 		e.fontRegistration = source.fontRegistration
 	}
 	e.maxID = max(e.maxID, source.maxID)

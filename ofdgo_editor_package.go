@@ -226,9 +226,25 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 	}
 	resourceFiles := slices.Sorted(maps.Keys(usedFiles))
 	var pendingFonts []editorResource
+	hasContentChanges := e.hasPageOrContentChanges()
+	isProtectedUpgrade := readerProtectedChecker(ctx, reader)
 	for _, resource := range fonts {
 		if resource.name == "" || !reader.fileNames[resource.name] {
 			pendingFonts = append(pendingFonts, resource)
+		} else if len(resource.data) != 0 && resource.drawSource == editorSessionNewFontMark {
+			if resource.upgradedSource {
+				if !hasContentChanges {
+					continue
+				}
+				isProtected, protErr := isProtectedUpgrade(resource.name)
+				if protErr != nil {
+					return nil, nil, nil, protErr
+				}
+				if isProtected {
+					continue
+				}
+			}
+			parts[resource.name] = resource.data
 		}
 	}
 	if len(pendingFonts)+len(images)+len(spaces) != 0 {
@@ -1484,8 +1500,8 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	if src := e.source.reader.encryptedSource(); src != nil {
 		if syncText {
 			limit := int64(editorSnapshotArchiveLimit)
-			if e.runtimeResources != nil {
-				limit = e.runtimeResources.options.SnapshotBytes
+			if e.runtime != nil {
+				limit = e.runtime.options.SnapshotBytes
 			}
 			zipArchive, err = src.materializeArchive(ctx, limit)
 			if err != nil {
@@ -1495,7 +1511,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 			encSource = src
 		}
 	}
-	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, resources: e.runtimeResources, compatibility: e.compatibility}
+	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, runtime: e.runtime, compatibility: e.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return nil, nil, err
 	}

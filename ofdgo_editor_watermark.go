@@ -20,15 +20,15 @@ import (
 	"math"
 )
 
-// WatermarkOptions 配置水印旋转、居中和平铺，Area为页面比例区域，nil使用整页
+// WatermarkOptions 配置水印旋转、居中和平铺，RelativeArea为页面归一化比例区域，nil使用整页
 // Angle为顺时针角度，Gap为平铺最小毫米间距，零值使用10毫米
-// 非平铺时Area宽高同时为零表示中心点定位，不缩放图元
+// 非平铺时RelativeArea宽高同时为零表示中心点定位，不缩放图元
 type WatermarkOptions struct {
-	Creator string
-	Angle   float64
-	Tile    bool
-	Area    *Box
-	Gap     float64
+	Creator      string
+	Angle        float64
+	Tile         bool
+	RelativeArea *Box
+	Gap          float64
 }
 
 // layoutWatermark 按绘制范围布局独立水印外观，保留页面原点及图元变换
@@ -36,8 +36,8 @@ type WatermarkOptions struct {
 // 返回: Annotation 水印注解, error 取消或布局错误
 func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, options WatermarkOptions, page Box) (Annotation, error) {
 	area := page
-	if options.Area != nil {
-		area = Box{X: page.X + options.Area.X*page.W, Y: page.Y + options.Area.Y*page.H, W: options.Area.W * page.W, H: options.Area.H * page.H}
+	if options.RelativeArea != nil {
+		area = Box{X: page.X + options.RelativeArea.X*page.W, Y: page.Y + options.RelativeArea.Y*page.H, W: options.RelativeArea.W * page.W, H: options.RelativeArea.H * page.H}
 	}
 	if !finite(page.X) || !finite(page.Y) || !finite(page.W) || !finite(page.H) || page.W <= 0 || page.H <= 0 {
 		return Annotation{}, fmt.Errorf("invalid watermark page area")
@@ -107,10 +107,10 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 	if !finite(options.Angle) || !finite(options.Gap) || options.Gap < 0 {
 		return nil, fmt.Errorf("invalid watermark angle or gap")
 	}
-	if area := options.Area; area != nil {
+	if area := options.RelativeArea; area != nil {
 		point := !options.Tile && area.W == 0 && area.H == 0
 		if !finite(area.X) || !finite(area.Y) || !finite(area.W) || !finite(area.H) || area.X < 0 || area.Y < 0 || (!point && (area.W <= 0 || area.H <= 0)) || area.X+area.W > 1 || area.Y+area.H > 1 {
-			return nil, fmt.Errorf("invalid watermark area")
+			return nil, fmt.Errorf("invalid watermark relative area")
 		}
 	}
 	if options.Gap == 0 {

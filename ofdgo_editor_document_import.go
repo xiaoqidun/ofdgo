@@ -196,11 +196,11 @@ func (e *Editor) ImportDocumentsWithOptions(source *Reader, indexes []int, at in
 	return e.ImportDocumentsContext(context.Background(), source, indexes, at, options)
 }
 
-// ImportInputDocuments 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定整文档导入当前编辑器
+// ImportDocumentsFromInput 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定整文档导入当前编辑器
 // documents为nil时导入外部包全部文档，空非nil切片不导入，不关闭调用方传入的input
 // 入参: ctx 取消Context, input 外部文档输入, documents 来源零基文档索引，nil表示全部文档, at 目标插入位置, options 外部导入选项
 // 返回: []int 新文档索引, error 识别、转换、导入或取消错误
-func (e *Editor) ImportInputDocuments(ctx context.Context, input *Input, documents []int, at int, options ExternalImportOptions) ([]int, error) {
+func (e *Editor) ImportDocumentsFromInput(ctx context.Context, input *Input, documents []int, at int, options ExternalImportOptions) ([]int, error) {
 	if e == nil {
 		return nil, fmt.Errorf("editor is nil")
 	}
@@ -222,10 +222,22 @@ func (e *Editor) ImportInputDocuments(ctx context.Context, input *Input, documen
 	if err := options.Compression.Validate(); err != nil {
 		return nil, err
 	}
-	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
-		return nil, fmt.Errorf("invalid raster DPI")
+	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
+		return nil, fmt.Errorf("invalid fallback raster DPI")
 	}
 	if options.DocumentIndex != 0 {
+		return nil, fmt.Errorf("document import does not support document index")
+	}
+	var parsedReaderOpts readerOptions
+	for _, opt := range options.ReaderOptions {
+		if opt != nil {
+			opt(&parsedReaderOpts)
+		}
+	}
+	for i := range parsedReaderOpts.credentials {
+		clear(parsedReaderOpts.credentials[i].Password)
+	}
+	if parsedReaderOpts.hasDocumentIndex && parsedReaderOpts.documentIndex != 0 {
 		return nil, fmt.Errorf("document import does not support document index")
 	}
 	if documents != nil && len(documents) == 0 {
@@ -237,7 +249,7 @@ func (e *Editor) ImportInputDocuments(ctx context.Context, input *Input, documen
 		return nil, err
 	}
 	defer sourceReader.Close()
-	return e.ImportDocumentsContext(ctx, sourceReader, documents, at, merged.Documents)
+	return e.ImportDocumentsContext(ctx, sourceReader, documents, at, merged.DocumentOptions)
 }
 
 // ImportDocumentsContext 原子导入文档并保留一次撤销记录

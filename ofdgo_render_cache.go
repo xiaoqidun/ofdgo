@@ -34,12 +34,12 @@ const defaultResourceCacheBytes = 256 << 20
 // defaultMaxEntryBytes 定义包内单条目默认最大解压字节数
 const defaultMaxEntryBytes = 512 << 20
 
-// ResourceOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
+// RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
 // Parallelism为0时使用GOMAXPROCS，MemoryLimit为0时不指定计算预算
 // CacheBytes为0时使用256MiB，SnapshotBytes为0时使用缓存预算的一半，负值禁用相应缓存
 // MaxEntryBytes为0时单条目解压上限取512MiB，负值不限制单条目解压大小
-// AvailableMemory返回可用于新增任务的字节数，同时作为缓存动态上限，需支持并发且不可重入Resources
-type ResourceOptions struct {
+// AvailableMemory返回可用于新增任务的字节数，同时作为缓存动态上限，需支持并发且不可重入Runtime
+type RuntimeOptions struct {
 	Parallelism     int
 	MemoryLimit     int64
 	CacheBytes      int64
@@ -48,10 +48,10 @@ type ResourceOptions struct {
 	AvailableMemory func() int64
 }
 
-// Resources 协调共享缓存与计算任务，通过NewResources创建，可跨阅读器使用，不可复制
+// Runtime 协调共享缓存与计算任务，通过NewRuntime创建，可跨阅读器使用，不可复制
 // 缓存仅持有存活实例的弱引用，Clear释放派生数据，不关闭输入或取消任务
-type Resources struct {
-	options ResourceOptions
+type Runtime struct {
+	options RuntimeOptions
 	pool    *ConversionPool
 	mu      sync.Mutex
 	used    atomic.Int64
@@ -71,7 +71,7 @@ type resourceNode struct {
 // renderCache 按估算字节数限制派生渲染数据，淘汰不修改源资源
 type renderCache[K comparable, V any] struct {
 	mu          sync.Mutex
-	resources   *Resources
+	runtime     *Runtime
 	limit, used int
 	entries     map[K]*list.Element
 	order       list.List
@@ -93,10 +93,10 @@ type renderCacheEntry[K comparable, V any] struct {
 	node  *resourceNode
 }
 
-// NewResources 创建共享资源策略，不启动任务或修改进程全局配置
+// NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
 // 入参: options 并行及内存选项
-// 返回: *Resources 共享策略, error 参数错误
-func NewResources(options ResourceOptions) (*Resources, error) {
+// 返回: *Runtime 共享运行时策略, error 参数错误
+func NewRuntime(options RuntimeOptions) (*Runtime, error) {
 	pool, err := NewConversionPool(ConversionPoolOptions{Parallelism: options.Parallelism, MemoryLimit: options.MemoryLimit, AvailableMemory: options.AvailableMemory})
 	if err != nil {
 		return nil, err
@@ -117,26 +117,26 @@ func NewResources(options ResourceOptions) (*Resources, error) {
 	if options.MaxEntryBytes == 0 {
 		options.MaxEntryBytes = defaultMaxEntryBytes
 	}
-	resources := &Resources{options: options, pool: pool}
-	resources.limit.Store(options.CacheBytes)
-	return resources, nil
+	runtime := &Runtime{options: options, pool: pool}
+	runtime.limit.Store(options.CacheBytes)
+	return runtime, nil
 }
 
-// WithResources 设置阅读器及派生编辑器共享的资源策略
-// 入参: resources 共享策略，nil使用默认策略
+// WithRuntime 设置阅读器及派生编辑器共享的运行时策略
+// 入参: runtime 共享运行时策略，nil使用默认策略
 // 返回: ReaderOption 阅读选项
-func WithResources(resources *Resources) ReaderOption {
-	return func(options *readerOptions) { options.resources = resources }
+func WithRuntime(runtime *Runtime) ReaderOption {
+	return func(options *readerOptions) { options.runtime = runtime }
 }
 
 // resourceCache 按类别基准分配共享预算，较大总预算同比扩展类别额度
-// 入参: resources 共享策略, baseline 类别基准预算
+// 入参: rt 共享运行时策略, baseline 类别基准预算
 // 返回: *renderCache 缓存实例
-func resourceCache[K comparable, V any](resources *Resources, baseline int) *renderCache[K, V] {
-	if resources == nil {
+func resourceCache[K comparable, V any](rt *Runtime, baseline int) *renderCache[K, V] {
+	if rt == nil {
 		return &renderCache[K, V]{limit: baseline}
 	}
-	limit := min(resources.options.CacheBytes, int64(int(^uint(0)>>1)-1))
+	limit := min(rt.options.CacheBytes, int64(int(^uint(0)>>1)-1))
 	if baseline > 0 && limit > int64(baseline) {
 		share := int64(baseline)
 		if limit > defaultResourceCacheBytes {
@@ -148,7 +148,7 @@ func resourceCache[K comparable, V any](resources *Resources, baseline int) *ren
 		}
 		limit = min(limit, share)
 	}
-	return &renderCache[K, V]{resources: resources, limit: int(limit)}
+	return &renderCache[K, V]{runtime: rt, limit: int(limit)}
 }
 
 // rasterCommandCost 按保留容量估算中立指令成本，不含临时后端路径及借用图片
@@ -202,17 +202,31 @@ func rasterCommandsCost(commands []RasterCommand, limit int) int {
 	return cost
 }
 
-// ConversionPool 返回资源策略共享的转换调度器
+// ConversionPool 返回运行时策略共享的转换调度器
 // 返回: *ConversionPool 转换调度器
-func (r *Resources) ConversionPool() *ConversionPool { return r.pool }
+func (r *Runtime) ConversionPool() *ConversionPool {
+	if r == nil {
+		return nil
+	}
+	return r.pool
+}
 
 // Acquire 等待一个计算任务及其估算工作集额度，允许超预算任务独占执行
 // 调用方必须调用返回的释放函数，重复释放无效，不可持有额度再嵌套申请
-// 入参: ctx 等待上下文, memory 估算字节数，零值仅限制并行
+// 入参: ctx 等待Context, memory 估算字节数，零值仅限制并行
 // 返回: func() 释放额度, error 参数或取消错误
-func (r *Resources) Acquire(ctx context.Context, memory int64) (func(), error) {
+func (r *Runtime) Acquire(ctx context.Context, memory int64) (func(), error) {
 	if memory < 0 {
 		return nil, errors.New("invalid task memory")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil || r.pool == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return func() {}, nil
 	}
 	if err := r.pool.acquire(ctx, true, memory); err != nil {
 		return nil, err
@@ -222,14 +236,20 @@ func (r *Resources) Acquire(ctx context.Context, memory int64) (func(), error) {
 }
 
 // Clear 释放当前缓存，正在计算的任务完成后仍可写入新缓存
-func (r *Resources) Clear() {
+func (r *Runtime) Clear() {
+	if r == nil {
+		return
+	}
 	for r.evictOne() {
 	}
 }
 
 // CacheUsage 返回当前登记的派生缓存估算字节数，不含任务临时内存
 // 返回: int64 缓存成本
-func (r *Resources) CacheUsage() int64 {
+func (r *Runtime) CacheUsage() int64 {
+	if r == nil {
+		return 0
+	}
 	return r.used.Load()
 }
 
@@ -263,7 +283,7 @@ func (c *renderCache[K, V]) removeLocal(item *list.Element) *resourceNode {
 	c.order.Remove(item)
 	delete(c.entries, entry.key)
 	if entry.node != nil && entry.node.removed.CompareAndSwap(false, true) {
-		c.resources.used.Add(-entry.node.cost)
+		c.runtime.used.Add(-entry.node.cost)
 		return entry.node
 	}
 	return nil
@@ -282,8 +302,8 @@ func (c *renderCache[K, V]) clear() {
 		}
 	}
 	c.mu.Unlock()
-	if c.resources != nil {
-		c.resources.detachNodes(detached)
+	if c.runtime != nil {
+		c.runtime.detachNodes(detached)
 	}
 }
 
@@ -304,7 +324,7 @@ func (c *renderCache[K, V]) get(key K) (V, bool) {
 // put 缓存预算内的派生数据，超大单项不进入缓存
 // 入参: key 缓存键, value 缓存值, cost 字节成本
 func (c *renderCache[K, V]) put(key K, value V, cost int) {
-	r := c.resources
+	r := c.runtime
 	if r != nil {
 		r.refresh()
 	}
@@ -447,10 +467,10 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 	}
 }
 
-// context 为未指定转换池的操作附加资源调度器
+// context 为未指定转换池的操作附加运行时调度器
 // 入参: ctx 操作上下文
 // 返回: context.Context 计算上下文
-func (r *Resources) context(ctx context.Context) context.Context {
+func (r *Runtime) context(ctx context.Context) context.Context {
 	if r == nil || ctx.Value(conversionPoolKey{}) != nil {
 		return ctx
 	}
@@ -458,7 +478,7 @@ func (r *Resources) context(ctx context.Context) context.Context {
 }
 
 // refresh 按当前可用内存节流刷新动态预算并在锁外收缩缓存
-func (r *Resources) refresh() {
+func (r *Runtime) refresh() {
 	if r.options.AvailableMemory == nil {
 		return
 	}
@@ -477,7 +497,7 @@ func (r *Resources) refresh() {
 
 // reserve 在写入前淘汰旧条目直到满足预算
 // 入参: cost 待写入条目的估算字节数
-func (r *Resources) reserve(cost int64) {
+func (r *Runtime) reserve(cost int64) {
 	limit := r.limit.Load()
 	for r.used.Load()+cost > limit {
 		if !r.evictOne() {
@@ -488,7 +508,7 @@ func (r *Resources) reserve(cost int64) {
 
 // trim 将全局缓存使用量收缩到上限以内
 // 入参: limit 目标缓存上限
-func (r *Resources) trim(limit int64) {
+func (r *Runtime) trim(limit int64) {
 	for r.used.Load() > limit {
 		if !r.evictOne() {
 			return
@@ -498,7 +518,7 @@ func (r *Resources) trim(limit int64) {
 
 // detachNodes 批量从全局淘汰链表移除已本地删除的节点
 // 入参: nodes 待移除节点切片
-func (r *Resources) detachNodes(nodes []*resourceNode) {
+func (r *Runtime) detachNodes(nodes []*resourceNode) {
 	if len(nodes) == 0 {
 		return
 	}
@@ -512,9 +532,9 @@ func (r *Resources) detachNodes(nodes []*resourceNode) {
 	r.mu.Unlock()
 }
 
-// evictOne 弹出最久未访问节点并在释放资源锁后执行本地淘汰
+// evictOne 弹出最久未访问节点并在释放运行时锁后执行本地淘汰
 // 返回: bool 是否成功弹出节点
-func (r *Resources) evictOne() bool {
+func (r *Runtime) evictOne() bool {
 	r.mu.Lock()
 	item := r.order.Back()
 	if item == nil {

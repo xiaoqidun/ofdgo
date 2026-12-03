@@ -25,24 +25,24 @@ import (
 )
 
 // BatchConvertItem 描述批量转换中的单个输入与独立输出目标
-// Target与Writer二选一；使用PageOutput时两者均可为nil，同时提供时返回错误
+// Output与Writer二选一；使用PageOutput时两者均可为nil，同时提供时返回错误
 // Options为非nil时覆盖BatchConvertOptions.Base中的对应项，未设置字段沿用批次共享配置
 type BatchConvertItem struct {
 	Name    string
 	Input   *Input
-	Target  Output
+	Output  Output
 	Writer  io.Writer
 	Options *ConvertOptions
 }
 
-// BatchConvertOptions 配置批量文档转换的共享资源、调度池、并发度、失败策略与完成回调
-// Resources与Pool优先于Base中的对应配置，未指定时自动在批次内创建并共享，确保缓存与多核调度统一受控
+// BatchConvertOptions 配置批量文档转换的共享运行时、调度池、并发度、失败策略与完成回调
+// Runtime与Pool优先于Base中的对应配置，未指定时自动在批次内创建并共享，确保缓存与多核调度统一受控
 // Concurrency为0时按共享调度池并行度自动确定；并发模式下共享的自定义后端与Base回调须支持并发调用
 // ContinueOnError为false时遇首个失败立即取消其余未完成任务
 // OnItemDone按任务完成顺序在主Goroutine串行触发，返回错误时立即终止批次
 type BatchConvertOptions struct {
 	Base            ConvertOptions
-	Resources       *Resources
+	Runtime         *Runtime
 	Pool            *ConversionPool
 	FontDirs        []string
 	FontFS          []fs.FS
@@ -59,7 +59,7 @@ type BatchConvertResult struct {
 	Err    error
 }
 
-// ConvertBatch 并发执行多文件文档转换，在批次内自动共享Resources、ConversionPool与字体来源
+// ConvertBatch 并发执行多文件文档转换，在批次内自动共享Runtime、ConversionPool与字体来源
 // ContinueOnError为true时继续执行其余项并在对应结果的Err字段记录失败，仅在Context取消或回调出错时返回非空错误
 // ContinueOnError为false时首个单项失败立即取消剩余任务并返回该错误，结果切片仍保留已结束任务明细
 // 入参: ctx 取消Context, items 待转换任务列表, options 批量转换选项
@@ -90,26 +90,26 @@ func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchCo
 	for i := range baseReaderOpts.credentials {
 		clear(baseReaderOpts.credentials[i].Password)
 	}
-	sharedResources := options.Resources
-	if sharedResources == nil {
-		sharedResources = options.Base.Resources
+	sharedRuntime := options.Runtime
+	if sharedRuntime == nil {
+		sharedRuntime = options.Base.Runtime
 	}
-	if sharedResources == nil {
-		sharedResources = baseReaderOpts.resources
+	if sharedRuntime == nil {
+		sharedRuntime = baseReaderOpts.runtime
 	}
 	sharedPool := options.Pool
 	if sharedPool == nil {
 		sharedPool = options.Base.Pool
 	}
-	if sharedResources == nil {
+	if sharedRuntime == nil {
 		var err error
-		sharedResources, err = NewResources(ResourceOptions{})
+		sharedRuntime, err = NewRuntime(RuntimeOptions{})
 		if err != nil {
 			return nil, err
 		}
 	}
 	if sharedPool == nil {
-		sharedPool = sharedResources.pool
+		sharedPool = sharedRuntime.pool
 	}
 	concurrency := options.Concurrency
 	if concurrency == 0 {
@@ -118,18 +118,18 @@ func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchCo
 	workers := min(len(items), max(1, concurrency))
 	runItem := func(runCtx context.Context, idx int, item BatchConvertItem) BatchConvertResult {
 		res := BatchConvertResult{Index: idx, Name: item.Name}
-		if item.Target != nil && item.Writer != nil {
-			res.Err = fmt.Errorf("batch item %d specifies both Target and Writer", idx)
+		if item.Output != nil && item.Writer != nil {
+			res.Err = fmt.Errorf("batch item %d specifies both Output and Writer", idx)
 			return res
 		}
-		itemOpts := mergeBatchItemOptions(options.Base, item.Options, sharedResources, sharedPool, options.FontDirs, options.FontFS)
+		itemOpts := mergeBatchItemOptions(options.Base, item.Options, sharedRuntime, sharedPool, options.FontDirs, options.FontFS)
 		defer func() {
 			if itemOpts.Credentials != nil {
 				clear(itemOpts.Credentials.Password)
 			}
 		}()
-		if item.Target != nil {
-			res.Report, res.Err = ConvertToOutput(runCtx, item.Input, item.Target, itemOpts)
+		if item.Output != nil {
+			res.Report, res.Err = ConvertToOutput(runCtx, item.Input, item.Output, itemOpts)
 		} else {
 			res.Report, res.Err = Convert(runCtx, item.Input, item.Writer, itemOpts)
 		}
@@ -198,12 +198,12 @@ func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchCo
 	return results, firstErr
 }
 
-// mergeBatchItemOptions 合并批次基准配置、单项覆盖配置与共享资源调度及字体源
-// 入参: base 批次默认选项, override 单项覆盖选项，可为nil, resources 共享资源池, pool 共享调度器, fontDirs 共享字体目录, fontFS 共享字体文件系统
+// mergeBatchItemOptions 合并批次基准配置、单项覆盖配置与共享运行时调度及字体源
+// 入参: base 批次默认选项, override 单项覆盖选项，可为nil, runtime 共享运行时, pool 共享调度器, fontDirs 共享字体目录, fontFS 共享字体文件系统
 // 返回: ConvertOptions 独立无共享切片的单任务转换选项
-func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, resources *Resources, pool *ConversionPool, fontDirs []string, fontFS []fs.FS) ConvertOptions {
+func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtime *Runtime, pool *ConversionPool, fontDirs []string, fontFS []fs.FS) ConvertOptions {
 	opts := base
-	opts.Resources = resources
+	opts.Runtime = runtime
 	opts.Pool = pool
 	opts.Pages = slices.Clone(base.Pages)
 	opts.ReaderOptions = slices.Clone(base.ReaderOptions)
@@ -216,14 +216,14 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, resour
 	}
 	if override != nil {
 		item := *override
-		if item.Resources != nil {
-			opts.Resources = item.Resources
+		if item.Runtime != nil {
+			opts.Runtime = item.Runtime
 		}
-		if item.Input != "" {
-			opts.Input = item.Input
+		if item.InputFormat != "" {
+			opts.InputFormat = item.InputFormat
 		}
-		if item.Format != "" {
-			opts.Format = item.Format
+		if item.OutputFormat != "" {
+			opts.OutputFormat = item.OutputFormat
 		}
 		if item.DocumentIndex != 0 {
 			opts.DocumentIndex = item.DocumentIndex
@@ -258,8 +258,8 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, resour
 		if item.Strict {
 			opts.Strict = true
 		}
-		if item.RasterDPI != 0 {
-			opts.RasterDPI = item.RasterDPI
+		if item.FallbackRasterDPI != 0 {
+			opts.FallbackRasterDPI = item.FallbackRasterDPI
 		}
 		if item.Credentials != nil {
 			cred := *item.Credentials
@@ -279,16 +279,12 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, resour
 		if item.Compatibility != (CompatibilityOptions{}) {
 			opts.Compatibility = item.Compatibility
 		}
-		if item.Fonts != FontKeep {
-			opts.Fonts = item.Fonts
-		} else if item.Format != "" && opts.Fonts != FontKeep {
-			target := strings.ToLower(strings.TrimSpace(item.Format))
-			if target == "openxps" {
-				target = "oxps"
-			}
-			isXPS := target == "xps" || target == "oxps"
-			if target != "ofd" && !(opts.Fonts == FontSubset && isXPS) {
-				opts.Fonts = FontKeep
+		if item.FontMode != FontKeep {
+			opts.FontMode = item.FontMode
+		} else if item.OutputFormat != "" && opts.FontMode != FontKeep {
+			target := strings.ToLower(strings.TrimSpace(item.OutputFormat))
+			if target != FormatOFD {
+				opts.FontMode = FontKeep
 			}
 		}
 		if item.Backends != nil {

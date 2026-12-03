@@ -134,7 +134,7 @@ type pdfImportInput struct {
 
 // pdfImporter 保存单次转换的对象与资源状态
 type pdfImporter struct {
-	resources               *Resources
+	runtime                 *Runtime
 	ctx                     context.Context
 	reader                  *pdfgo.Reader
 	editor                  *Editor
@@ -286,10 +286,10 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if options.Resources == nil {
-		options.Resources, _ = NewResources(ResourceOptions{})
+	if options.Runtime == nil {
+		options.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}
-	ctx = options.Resources.context(ctx)
+	ctx = options.Runtime.context(ctx)
 	if input == nil {
 		return nil, fmt.Errorf("missing source")
 	}
@@ -299,21 +299,21 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	if err := options.Compression.Validate(); err != nil {
 		return nil, err
 	}
-	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
-		return nil, fmt.Errorf("invalid PDF raster DPI")
+	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
+		return nil, fmt.Errorf("invalid PDF fallback raster DPI")
 	}
-	renderer := NewRenderer(&Reader{resources: options.Resources}, options.RendererOptions...)
+	renderer := NewRenderer(&Reader{runtime: options.Runtime}, options.RendererOptions...)
 	if err := renderer.compatibility.Validate(); err != nil {
 		return nil, err
 	}
-	if options.RasterDPI != 0 {
-		renderer.dpi = options.RasterDPI
+	if options.FallbackRasterDPI != 0 {
+		renderer.dpi = options.FallbackRasterDPI
 	}
 	if !finite(renderer.dpi) || renderer.dpi <= 0 {
-		return nil, fmt.Errorf("invalid PDF raster DPI")
+		return nil, fmt.Errorf("invalid PDF fallback raster DPI")
 	}
 	rasterDPI := renderer.dpi
-	if options.RasterDPI == 0 && options.Compression.Mode == CompressionLossy && options.Compression.ImageDPI() > 0 {
+	if options.FallbackRasterDPI == 0 && options.Compression.Mode == CompressionLossy && options.Compression.ImageDPI() > 0 {
 		rasterDPI = min(rasterDPI, float64(options.Compression.ImageDPI()))
 	}
 	keep := false
@@ -333,11 +333,11 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 			_ = editor.Close()
 		}
 	}()
-	editor.runtimeResources = options.Resources
+	editor.runtime = options.Runtime
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
-	importer := &pdfImporter{resources: options.Resources, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{Format: "pdf", Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}}
+	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}}
 	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx)}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
@@ -1247,7 +1247,7 @@ func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 		}
 		p.err = err
 	}()
-	ctx = importer.resources.context(ctx)
+	ctx = importer.runtime.context(ctx)
 	page := importer.pageOrder[index]
 	importer.beginPage(ctx, index, page)
 	if err := importer.pageOpenActions(ctx, page); err != nil {
@@ -1450,7 +1450,7 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ImportReport{}, err
 	}
-	p.importer.ctx = p.importer.resources.context(ctx)
+	p.importer.ctx = p.importer.runtime.context(ctx)
 	if err := p.importer.prepareStructure(p.importer.ctx); err != nil {
 		if !isPDFImportCanceled(ctx, err) {
 			p.err = err
@@ -1500,7 +1500,7 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 		}
 		p.invalidateLiveAllPages()
 	}
-	importer.ctx = importer.resources.context(ctx)
+	importer.ctx = importer.runtime.context(ctx)
 	if err := importer.promoteTemplatePages(importer.ctx); err != nil {
 		if isPDFImportCanceled(ctx, err) {
 			rollbackFinish()
@@ -1834,7 +1834,7 @@ func (l *pdfLiveReader) sync(ctx context.Context, editor *Editor, index int) err
 			files:         nextFiles,
 			fileIndex:     target.fileIndex,
 			encrypted:     target.encryptedSource(),
-			resources:     target.resources,
+			runtime:       target.runtime,
 			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
 		}
 		for _, defPath := range defPaths {
@@ -2311,7 +2311,7 @@ func (p *pdfImporter) mergeColorSpaceResource(resource editorResource) (string, 
 // 返回: string 主编辑器复合图形标识, error 编码或注册错误
 func (p *pdfImporter) registerMergedForm(ctx context.Context, objects []GraphicObject, width, height float64) (string, error) {
 	if p.formResources == nil || p.formResources.editor != p.editor {
-		p.formResources = &pdfFormCache{editor: p.editor, entries: *resourceCache[[32]byte, pdfFormResource](p.resources, 32<<20)}
+		p.formResources = &pdfFormCache{editor: p.editor, entries: *resourceCache[[32]byte, pdfFormResource](p.runtime, 32<<20)}
 	}
 	cache := p.formResources
 	defer cache.reset()
@@ -2792,7 +2792,7 @@ func (p *pdfImport) finishPages(ctx context.Context) error {
 		return nil
 	}
 	importer := p.importer
-	importer.ctx = importer.resources.context(ctx)
+	importer.ctx = importer.runtime.context(ctx)
 	ctx = importer.ctx
 	if len(pending) >= 2 && importer.formRefCounts == nil {
 		importer.formRefCounts = importer.scanFormRefCounts(ctx)
@@ -2983,18 +2983,18 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 // 入参: ctx 工作上下文, slot 工作协程编号, jobs 页码任务通道, results 结果通道, sharedImages 共享图像编码缓存, pageMarked 结构树标记索引
 func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
 	mainImporter := p.importer
-	workerRenderer := NewRenderer(&Reader{resources: mainImporter.resources}, p.options.RendererOptions...)
+	workerRenderer := NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
 	workerRenderer.dpi = mainImporter.renderer.dpi
 	workerRenderer.fontSourcesCache = mainImporter.renderer.fontSourcesCache.child()
 	workerEditor := NewEditor()
 	defer workerEditor.Close()
-	workerEditor.runtimeResources = mainImporter.resources
+	workerEditor.runtime = mainImporter.runtime
 	workerEditor.SetRenderBackends(workerRenderer.Backends())
 	workerEditor.fontDirs, workerEditor.fontFS = workerRenderer.FontSources()
 	workerEditor.fontSourcesCache = workerRenderer.fontSourcesCache
 	_, _ = workerEditor.AddPage(1, 1)
 	workerImporter := &pdfImporter{
-		resources:     mainImporter.resources,
+		runtime:       mainImporter.runtime,
 		ctx:           ctx,
 		editor:        workerEditor,
 		renderer:      workerRenderer,
@@ -3240,7 +3240,7 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			importer.editor.ownedOwner = savedOwnedOwner
 		}
 	}()
-	ctx = importer.resources.context(ctx)
+	ctx = importer.runtime.context(ctx)
 	page := importer.pageOrder[index]
 	importer.beginPage(ctx, index, page)
 	importer.compositeSpace = res.compositeSpace
@@ -3495,7 +3495,7 @@ func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int)
 		target := &importer.editor.pages[index]
 		target.Template = append(target.Template, Template{TemplateID: tplID, ZOrder: "Background"})
 	}
-	ctx = importer.resources.context(ctx)
+	ctx = importer.runtime.context(ctx)
 	page := importer.pageOrder[index]
 	importer.beginPage(ctx, index, page)
 	if meta, ok := p.pageCompositeMeta[leader]; ok {

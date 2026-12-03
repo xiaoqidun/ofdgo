@@ -58,7 +58,7 @@ func newSemanticCompiler(r *Renderer) (*semanticCompiler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &semanticCompiler{renderer: r, geometry: geometry, patterns: resourceCache[patternCellKey, []RasterCommand](r.reader.resources, 8<<20)}, nil
+	return &semanticCompiler{renderer: r, geometry: geometry, patterns: resourceCache[patternCellKey, []RasterCommand](r.reader.runtime, 8<<20)}, nil
 }
 
 // paintVisible 判断画刷是否产生可见输出
@@ -160,7 +160,7 @@ func (OFDCompiler) CompilePage(ctx context.Context, r *Renderer, page *PageConte
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	defer r.bindPageResources(page)()
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +204,7 @@ func (OFDCompiler) PageText(ctx context.Context, r *Renderer, page *PageContent)
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	defer r.bindPageResources(page)()
-	if _, err := r.GetPageBoxContext(ctx, page); err != nil {
+	if _, err := r.PageBoxContext(ctx, page); err != nil {
 		return nil, err
 	}
 	c, err := newSemanticCompiler(r)

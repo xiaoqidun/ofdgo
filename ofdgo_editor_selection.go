@@ -945,7 +945,7 @@ func (e *Editor) PrepareTargets(ctx context.Context, page int, paths []ObjectPat
 	}
 	packet := NewEditor()
 	packet.SetRenderBackends(e.backends)
-	packet.SetResources(e.runtimeResources)
+	packet.SetRuntime(e.runtime)
 	packet.SetFontDirs(e.fontDirs...)
 	packet.SetFontFS(e.fontFS...)
 	packet.OnWriteProgress = e.OnWriteProgress
@@ -1035,7 +1035,7 @@ func (e *Editor) selectionGeometry(page int, objects, annotations []string) ([]B
 	}
 	renderer := e.newRenderer(reader)
 	defer renderer.bindPageResources(content)()
-	paper, err := renderer.GetPageBox(content)
+	paper, err := renderer.PageBox(content)
 	if err != nil {
 		return nil, nil, Box{}, err
 	}

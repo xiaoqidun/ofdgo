@@ -131,7 +131,7 @@ type stampOFDEntryKey struct {
 
 // canvasBackendState 保存当前渲染器的Canvas快速查找缓存
 type canvasBackendState struct {
-	resources       *Resources
+	runtime         *Runtime
 	fontFamilies    map[canvasFontKey]*canvas.FontFamily
 	fontFamilyCache *renderCache[canvasFontKey, *canvas.FontFamily]
 	fontMap         map[canvasFontMapKey]*canvas.FontFamily
@@ -169,7 +169,7 @@ func sharedCanvasCache[K comparable, V any](r *Renderer, key any, limit int) *re
 	if r.sharedBackendStates == nil {
 		r.sharedBackendStates = make(map[any]any)
 	}
-	cache := resourceCache[K, V](r.reader.resources, limit)
+	cache := resourceCache[K, V](r.reader.runtime, limit)
 	r.sharedBackendStates[key] = cache
 	return cache
 }
@@ -383,7 +383,7 @@ func (r *Renderer) canvasFontOutlines() *renderCache[[32]byte, *basefont.Outline
 func (r *Renderer) canvasFontFamilies() *renderCache[canvasFontKey, *canvas.FontFamily] {
 	state := r.canvasState()
 	if state.fontFamilyCache == nil {
-		state.fontFamilyCache = resourceCache[canvasFontKey, *canvas.FontFamily](r.reader.resources, 64<<20)
+		state.fontFamilyCache = resourceCache[canvasFontKey, *canvas.FontFamily](r.reader.runtime, 64<<20)
 	}
 	return state.fontFamilyCache
 }
@@ -426,7 +426,7 @@ func (r *Renderer) canvasState() *canvasBackendState {
 		return state.(*canvasBackendState)
 	}
 	state := &canvasBackendState{
-		resources: r.reader.resources,
+		runtime: r.reader.runtime,
 	}
 	state.resetFonts()
 	r.backendStates[key] = state

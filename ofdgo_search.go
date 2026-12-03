@@ -621,8 +621,8 @@ func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int,
 	compactQuery := compactSearchText(query)
 	if len(indices) >= 16 {
 		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
-		if r.reader != nil && r.reader.resources != nil && r.reader.resources.options.Parallelism > 0 && r.reader.resources.options.Parallelism < workers {
-			workers = r.reader.resources.options.Parallelism
+		if r.reader != nil && r.reader.runtime != nil && r.reader.runtime.options.Parallelism > 0 && r.reader.runtime.options.Parallelism < workers {
+			workers = r.reader.runtime.options.Parallelism
 		}
 		if workers > 1 {
 			return r.searchTextParallel(ctx, doc.Pages.Page, indices, query, compactQuery, workers, visit)

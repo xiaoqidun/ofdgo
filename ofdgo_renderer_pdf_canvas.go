@@ -283,30 +283,30 @@ func newPDFStreamSession(writer *codecpdf.StreamWriter, compression CompressionO
 }
 
 // newPDFPageRenderer 为单页创建独占的流式PDF渲染器
-// 入参: session 共享PDF会话, ctx 取消上下文, width 页面宽度(毫米), height 页面高度(毫米), resources 缓存配额来源
+// 入参: session 共享PDF会话, ctx 取消上下文, width 页面宽度(毫米), height 页面高度(毫米), rt 共享运行时
 // 返回: *pdfRenderer 页面渲染器
-func newPDFPageRenderer(session *pdfStreamSession, ctx context.Context, width, height float64, resources *Resources) *pdfRenderer {
+func newPDFPageRenderer(session *pdfStreamSession, ctx context.Context, width, height float64, rt *Runtime) *pdfRenderer {
 	return &pdfRenderer{
 		session:    session,
 		ctx:        ctx,
 		width:      width,
 		height:     height,
 		content:    codecpdf.NewContentBuilder(session),
-		glyphPaths: *resourceCache[*canvas.Path, *canvas.Path](resources, 16<<20),
+		glyphPaths: *resourceCache[*canvas.Path, *canvas.Path](rt, 16<<20),
 	}
 }
 
 // newPDFFormRenderer 为PDF Form XObject创建独占的流式渲染器，避免误假设继承自调用点的默认图形状态
-// 入参: session 共享PDF会话, ctx 取消上下文, width 表单宽度(毫米), height 表单高度(毫米), resources 缓存配额来源
+// 入参: session 共享PDF会话, ctx 取消上下文, width 表单宽度(毫米), height 表单高度(毫米), rt 共享运行时
 // 返回: *pdfRenderer 表单渲染器
-func newPDFFormRenderer(session *pdfStreamSession, ctx context.Context, width, height float64, resources *Resources) *pdfRenderer {
+func newPDFFormRenderer(session *pdfStreamSession, ctx context.Context, width, height float64, rt *Runtime) *pdfRenderer {
 	return &pdfRenderer{
 		session:    session,
 		ctx:        ctx,
 		width:      width,
 		height:     height,
 		content:    codecpdf.NewFormContentBuilder(session),
-		glyphPaths: *resourceCache[*canvas.Path, *canvas.Path](resources, 16<<20),
+		glyphPaths: *resourceCache[*canvas.Path, *canvas.Path](rt, 16<<20),
 	}
 }
 
@@ -1502,7 +1502,7 @@ func (r *Renderer) drawPDFTemplatePage(pdfOut *pdfRenderer, template *PageConten
 		}
 		close(entry.done)
 	}()
-	subPDF := newPDFFormRenderer(pdfOut.session, pdfOut.ctx, pdfOut.width, pdfOut.height, r.reader.resources)
+	subPDF := newPDFFormRenderer(pdfOut.session, pdfOut.ctx, pdfOut.width, pdfOut.height, r.reader.runtime)
 	subPDF.activeComp = pdfOut.activeComp
 	var subErr error
 	func() {
@@ -1634,7 +1634,7 @@ func (r *Renderer) drawPDFOFDStamp(pdfOut *pdfRenderer, s Stamp, pageH float64, 
 				if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
 					continue
 				}
-				subPDF := newPDFFormRenderer(pdfOut.session, ctx, sealBox.W, sealBox.H, r.reader.resources)
+				subPDF := newPDFFormRenderer(pdfOut.session, ctx, sealBox.W, sealBox.H, r.reader.runtime)
 				subPDF.activeComp = pdfOut.activeComp
 				subPDF.imageScale = subScale
 				pageRenderer := session.renderer
@@ -1867,7 +1867,7 @@ func (r *Renderer) drawPDFCompositeForm(pdfOut *pdfRenderer, ref *CompositeGraph
 		pdfOut.session.formMu.Unlock()
 		close(entry.done)
 	}()
-	subPDF := newPDFFormRenderer(pdfOut.session, pdfOut.ctx, ref.Width, ref.Height, r.reader.resources)
+	subPDF := newPDFFormRenderer(pdfOut.session, pdfOut.ctx, ref.Width, ref.Height, r.reader.runtime)
 	subPDF.activeComp = entry
 	subPDF.imageScale = subScale
 	var subErr error

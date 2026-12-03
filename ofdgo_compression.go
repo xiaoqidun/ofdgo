@@ -424,7 +424,7 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
-	ctx = e.runtimeResources.context(ctx)
+	ctx = e.runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -800,7 +800,7 @@ func (w *zipParallelWriter) close() {
 // 入参: ctx 取消上下文, options 输出配置
 // 返回: *Editor 输出快照, error 配置或资源错误
 func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Editor, error) {
-	ctx = e.runtimeResources.context(ctx)
+	ctx = e.runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

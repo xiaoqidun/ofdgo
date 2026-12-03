@@ -71,7 +71,7 @@ type xpsDeferredStreamLink struct {
 
 // xpsImporter 保存单次XPS或OpenXPS导入会话的源、编辑器、缓存与统计状态
 type xpsImporter struct {
-	resources          *Resources
+	runtime            *Runtime
 	ctx                context.Context
 	inputReader        *xpsImportInput
 	reader             *xpsgo.Reader
@@ -163,10 +163,10 @@ func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xp
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if options.Resources == nil {
-		options.Resources, _ = NewResources(ResourceOptions{})
+	if options.Runtime == nil {
+		options.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}
-	ctx = options.Resources.context(ctx)
+	ctx = options.Runtime.context(ctx)
 	if input == nil || input.Size() <= 0 {
 		return nil, fmt.Errorf("missing XPS source")
 	}
@@ -176,21 +176,21 @@ func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xp
 	if err := options.Compression.Validate(); err != nil {
 		return nil, err
 	}
-	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
-		return nil, fmt.Errorf("invalid XPS raster DPI")
+	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
+		return nil, fmt.Errorf("invalid XPS fallback raster DPI")
 	}
 	if options.DocumentIndex < 0 {
 		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
 	}
-	renderer := NewRenderer(&Reader{resources: options.Resources}, options.RendererOptions...)
+	renderer := NewRenderer(&Reader{runtime: options.Runtime}, options.RendererOptions...)
 	if err := renderer.compatibility.Validate(); err != nil {
 		return nil, err
 	}
-	if options.RasterDPI != 0 {
-		renderer.dpi = options.RasterDPI
+	if options.FallbackRasterDPI != 0 {
+		renderer.dpi = options.FallbackRasterDPI
 	}
 	rasterDPI := renderer.dpi
-	if options.RasterDPI == 0 && options.Compression.Mode == CompressionLossy && options.Compression.ImageDPI() > 0 {
+	if options.FallbackRasterDPI == 0 && options.Compression.Mode == CompressionLossy && options.Compression.ImageDPI() > 0 {
 		rasterDPI = min(rasterDPI, float64(options.Compression.ImageDPI()))
 	}
 	progress := editorProgress(options.OnProgress).withContext(ctx)
@@ -289,13 +289,13 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		pageOffset += len(prev.Pages)
 	}
 	editor := NewEditor()
-	editor.runtimeResources = options.Resources
+	editor.runtime = options.Runtime
 	editor.SetCompatibility(renderer.Compatibility())
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	imp := &xpsImporter{
-		resources:     options.Resources,
+		runtime:       options.Runtime,
 		ctx:           ctx,
 		reader:        reader,
 		source:        source,
@@ -319,7 +319,7 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		imageByHash:   make(map[[32]byte]string),
 		colorSpaces:   make(map[[32]byte]string),
 		warningSeen:   make(map[Diagnostic]bool),
-		report:        ImportReport{Format: xpsFormatString(source.Format()), Documents: 1},
+		report:        ImportReport{InputFormat: xpsFormatString(source.Format()), Documents: 1},
 	}
 	if err := progress.report("pages", 0, len(doc.Pages)); err != nil {
 		_ = editor.Close()
@@ -499,7 +499,7 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 		}
 		x.err = err
 	}()
-	ctx = imp.resources.context(ctx)
+	ctx = imp.runtime.context(ctx)
 	imp.setContext(ctx)
 	if err := imp.convertReaderPage(ctx, index); err != nil {
 		return fmt.Errorf("import XPS page %d: %w", index+1, err)
@@ -669,7 +669,7 @@ func (x *xpsImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	}
 	if len(pending) > 0 {
 		imp := x.importer
-		runCtx := imp.resources.context(ctx)
+		runCtx := imp.runtime.context(ctx)
 		imp.setContext(runCtx)
 		if len(pending) >= 2 && conversionWorkers(runCtx) > 1 {
 			progress := editorProgress(x.options.OnProgress).withContext(runCtx)
@@ -713,7 +713,7 @@ func (x *xpsImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 // 返回: error 转换或合并错误
 func (x *xpsImport) appendRemainingDocuments(ctx context.Context) error {
 	imp := x.importer
-	runCtx := imp.resources.context(ctx)
+	runCtx := imp.runtime.context(ctx)
 	imp.setContext(runCtx)
 	defer func() {
 		if imp.editor != nil && imp.editor.DocumentIndex() != 0 {

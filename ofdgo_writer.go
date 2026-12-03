@@ -308,7 +308,7 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 		return nil, err
 	}
 	defer reader.Close()
-	next := &Reader{files: make(map[string][]byte, len(reader.files)), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), resources: e.runtimeResources, pdfDestinations: reader.pdfDestinations.clone(), compatibility: e.compatibility}
+	next := &Reader{files: make(map[string][]byte, len(reader.files)), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: e.runtime, pdfDestinations: reader.pdfDestinations.clone(), compatibility: e.compatibility}
 	if reader.encryption != nil {
 		next.encryption = newEncryptionState(cloneEditorData(reader.encryption.info), cloneEncryptionOptions(reader.encryption.options), nil)
 		next.adoptEncryptionHold()
@@ -336,25 +336,8 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 	snapshot.source.mayShrinkResources = mayShrink
 	snapshot.revision, snapshot.serial, snapshot.saveTarget = e.revision, e.serial, e.saveTarget
 	snapshot.backends, snapshot.fontDirs, snapshot.fontFS = e.backends, slices.Clone(e.fontDirs), slices.Clone(e.fontFS)
-	for _, resource := range e.resources {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if resource.font == nil || resource.font.FontFile == "" || !next.fileNames[resource.name] {
-			continue
-		}
-		data, err := next.readFileViewContext(ctx, resource.name)
-		if err != nil {
-			return nil, err
-		}
-		cloned := editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font), subset: resource.subset}
-		if e.source == nil || !e.source.reader.fileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
-			cloned.drawSource = editorSessionNewFontMark
-		}
-		snapshot.resources = append(snapshot.resources, cloned)
-		if parsed := e.fonts[resource.font.ID]; parsed != nil && bytes.Equal(parsed.Data, data) {
-			snapshot.fonts[resource.font.ID] = parsed
-		}
+	if _, err := snapshot.retainMaterializedFonts(ctx, e); err != nil {
+		return nil, err
 	}
 	if e.source != nil {
 		snapshot.source.retiredAttachments = maps.Clone(e.source.retiredAttachments)
@@ -1668,8 +1651,8 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 		}
 	}
 	limit := int64(editorSnapshotArchiveLimit)
-	if e.runtimeResources != nil {
-		limit = e.runtimeResources.options.SnapshotBytes
+	if e.runtime != nil {
+		limit = e.runtime.options.SnapshotBytes
 	}
 	data := &editorSnapshotBuffer{spillLimit: limit, encryptSpill: e.encryption != nil}
 	cleanupData := true
@@ -1704,7 +1687,7 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 	cleanupData = false
 	cached := &editorSnapshotArchive{files: slices.Clone(source.File), archive: weak.Make(reader)}
 	if data.temp == nil && int64(len(data.chunks)) <= limit/editorSnapshotChunkSize {
-		cached.retained = resourceCache[int, *zip.Reader](e.runtimeResources, editorSnapshotArchiveLimit)
+		cached.retained = resourceCache[int, *zip.Reader](e.runtime, editorSnapshotArchiveLimit)
 		cached.retained.limit = int(min(limit, int64(int(^uint(0)>>1)-1)))
 		cached.retained.put(0, reader, len(data.chunks)*editorSnapshotChunkSize)
 	}
@@ -1941,7 +1924,7 @@ func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress,
 	if e.source != nil {
 		return e.sourceReader(ctx, progress, syncText)
 	}
-	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, resources: e.runtimeResources, compatibility: e.compatibility}
+	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, runtime: e.runtime, compatibility: e.compatibility}
 	pages := maps.Clone(e.previewPages)
 	if pages == nil {
 		pages = make(map[string][]byte)
@@ -1979,7 +1962,7 @@ func (e *Editor) skeletonReader(ctx context.Context) (*Reader, error) {
 	if e.source != nil || len(e.origins) != 0 {
 		return e.readerContext(ctx, nil)
 	}
-	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, resources: e.runtimeResources, compatibility: e.compatibility}
+	r := &Reader{files: make(map[string][]byte), encryption: e.encryption, runtime: e.runtime, compatibility: e.compatibility}
 	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
 		r.files[name] = data
 		return nil
@@ -2027,7 +2010,7 @@ func (e *Editor) resourceReader(ctx context.Context) (*Reader, error) {
 	if err := e.validate(); err != nil {
 		return nil, err
 	}
-	r := &Reader{files: make(map[string][]byte), resources: e.runtimeResources, compatibility: e.compatibility}
+	r := &Reader{files: make(map[string][]byte), runtime: e.runtime, compatibility: e.compatibility}
 	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
 		r.files[name] = data
 		return nil
@@ -2936,7 +2919,7 @@ func (e *Editor) writeConvertedPDF(ctx context.Context, writer io.Writer, option
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
-	ctx = e.runtimeResources.context(ctx)
+	ctx = e.runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}

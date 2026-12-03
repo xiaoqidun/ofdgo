@@ -166,7 +166,7 @@ type pdfCompositeImageColor struct {
 
 // pdfCompositeCache 在单页内复用几何、图像分量及蒙版内容
 type pdfCompositeCache struct {
-	resources       *Resources
+	runtime         *Runtime
 	geometry        *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry]
 	clips           *renderCache[[32]byte, *pdfCompositeClip]
 	clipPathKeys    map[pdfClipPathRefKey][32]byte
@@ -828,7 +828,7 @@ func (c *pdfCompositor) releaseMasks() {
 // 返回: *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] 单页场景缓存
 func (c *pdfCompositeCache) geometryCache() *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] {
 	if c.geometry == nil {
-		c.geometry = resourceCache[pdfCompositeSceneKey, pdfCompositeGeometry](c.resources, 128<<20)
+		c.geometry = resourceCache[pdfCompositeSceneKey, pdfCompositeGeometry](c.runtime, 128<<20)
 	}
 	return c.geometry
 }
@@ -837,7 +837,7 @@ func (c *pdfCompositeCache) geometryCache() *renderCache[pdfCompositeSceneKey, p
 // 返回: *renderCache[[32]byte, *pdfCompositeClip] 裁剪缓存
 func (c *pdfCompositeCache) clipCache() *renderCache[[32]byte, *pdfCompositeClip] {
 	if c.clips == nil {
-		c.clips = resourceCache[[32]byte, *pdfCompositeClip](c.resources, 32<<20)
+		c.clips = resourceCache[[32]byte, *pdfCompositeClip](c.runtime, 32<<20)
 	}
 	return c.clips
 }
@@ -846,7 +846,7 @@ func (c *pdfCompositeCache) clipCache() *renderCache[[32]byte, *pdfCompositeClip
 // 返回: *pdfCompositeCache 当前页面缓存
 func (p *pdfImporter) compositingCache() *pdfCompositeCache {
 	if p.compositeCache == nil {
-		p.compositeCache = &pdfCompositeCache{resources: p.resources, images: map[*pdfgo.Image]*pdfgo.ImageComponents{}, masks: map[*pdfgo.SoftMask][]pdfCompositeNode{}, meshes: map[*pdfgo.MeshGradient]*codecpdf.MeshPrepared{}}
+		p.compositeCache = &pdfCompositeCache{runtime: p.runtime, images: map[*pdfgo.Image]*pdfgo.ImageComponents{}, masks: map[*pdfgo.SoftMask][]pdfCompositeNode{}, meshes: map[*pdfgo.MeshGradient]*codecpdf.MeshPrepared{}}
 	}
 	return p.compositeCache
 }

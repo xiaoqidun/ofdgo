@@ -81,12 +81,12 @@ type NativeCommittedOutput interface {
 }
 
 // NativeEngine 保存独立会话，页面渲染可并行，修改等待已开始的只读任务完成
-// Resources、RenderParallelism及各回调应在首次Call前配置，回调不可重入Call或Close
+// Runtime、RenderParallelism及各回调应在首次Call前配置，回调不可重入Call或Close
 // Resolve返回的资源需保持有效直到相应会话关闭，RenderParallelism为零时使用可用处理器数
 // OpenWriter须避免覆盖已有文件，成功时Close提交，失败时调用可选Abort，CleanupOutput须幂等
 type NativeEngine struct {
 	businessEngine
-	Resources         *ofdgo.Resources
+	Runtime           *ofdgo.Runtime
 	ConversionPool    *ofdgo.ConversionPool
 	RenderParallelism int
 	Resolve           NativeResolver
@@ -750,19 +750,19 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 			return e.LoadFont(context.Background(), name)
 		}
 		e.conversionPool = e.ConversionPool
-		e.resources = e.Resources
+		e.runtime = e.Runtime
 	})
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if name == "ofdgoRenderPage" {
 		priority, preview := renderPriority(args)
-		if e.resources != nil {
+		if e.runtime != nil {
 			quota := int64(renderQuotaMain)
 			if preview {
 				quota = renderQuotaPreview
 			}
-			release, err := e.resources.Acquire(ctx, quota)
+			release, err := e.runtime.Acquire(ctx, quota)
 			if err != nil {
 				return nativeFailure(err)
 			}
@@ -879,7 +879,7 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		if snapshot == nil {
 			return nativeFailure(fmt.Errorf("save snapshot is not prepared"))
 		}
-		output := &NativeEngine{OpenWriter: e.OpenWriter, Resources: e.Resources, ConversionPool: e.ConversionPool}
+		output := &NativeEngine{OpenWriter: e.OpenWriter, Runtime: e.Runtime, ConversionPool: e.ConversionPool}
 		output.compatibility = e.compatibility
 		output.currentEditor = snapshot
 		e.ctxMu.Lock()
@@ -2491,7 +2491,7 @@ func (e *NativeEngine) runConcurrentRead(ctx context.Context, name string, args 
 		e.endReadTask(taskID, current, worker, retain)
 	}()
 	operation := &businessEngine{
-		resources:      e.resources,
+		runtime:        e.runtime,
 		currentSession: worker,
 		ctx:            ctx,
 		resolveInput:   e.resolveInput,

@@ -586,7 +586,7 @@ type batchFontCache struct {
 
 // businessEngine 独立文档、编辑、剪贴板及操作Context
 type businessEngine struct {
-	resources        *ofdgo.Resources
+	runtime          *ofdgo.Runtime
 	currentSession   *session
 	currentEditor    *ofdgo.Editor
 	source           *pendingSource
@@ -1547,15 +1547,15 @@ func (s *session) exportPage(index int, value string, dpi float64, writer io.Wri
 }
 
 // exportDocument 导出文档为PDF、TXT、逐页打包ZIP、XPS或OXPS
-// 入参: value 导出格式, dpi 图片DPI, resources 共享资源池, writer 输出流, indices 零基页面索引，省略则全部
+// 入参: value 导出格式, dpi 图片DPI, rt 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: ofdgo.OutputFormat 导出格式, error 错误信息
-func (s *session) exportDocument(value string, dpi float64, resources *ofdgo.Resources, writer io.Writer, indices ...int) (ofdgo.OutputFormat, error) {
+func (s *session) exportDocument(value string, dpi float64, rt *ofdgo.Runtime, writer io.Writer, indices ...int) (ofdgo.OutputFormat, error) {
 	format, ok := exportFormat(value)
 	if !ok {
 		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
 	}
 	if format.Value == "pdf" {
-		return format, s.exportPDF(resources, writer, indices...)
+		return format, s.exportPDF(rt, writer, indices...)
 	}
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return ofdgo.OutputFormat{}, fmt.Errorf("ofd document is not opened")
@@ -1564,7 +1564,7 @@ func (s *session) exportDocument(value string, dpi float64, resources *ofdgo.Res
 		return format, s.Renderer.RenderToMultiPageTextContext(s.outputContext(), writer, indices...)
 	}
 	if format.Value == "xps" || format.Value == "oxps" {
-		return format, s.exportXPS(format.Value, resources, writer, indices...)
+		return format, s.exportXPS(format.Value, rt, writer, indices...)
 	}
 	renderer := *s.Renderer
 	if dpi > 0 && (format.Value == "png" || format.Value == "jpg") {
@@ -1577,9 +1577,9 @@ func (s *session) exportDocument(value string, dpi float64, resources *ofdgo.Res
 }
 
 // exportPDF 导出文档为PDF
-// 入参: resources 共享资源池, writer 输出流, indices 零基页面索引，省略则全部
+// 入参: rt 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
-func (s *session) exportPDF(resources *ofdgo.Resources, writer io.Writer, indices ...int) error {
+func (s *session) exportPDF(rt *ofdgo.Runtime, writer io.Writer, indices ...int) error {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
@@ -1594,9 +1594,9 @@ func (s *session) exportPDF(resources *ofdgo.Resources, writer io.Writer, indice
 			}
 		}
 		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, ofdgo.ConvertOptions{
-			Resources:     resources,
-			Input:         "pdf",
-			Format:        "pdf",
+			Runtime:       rt,
+			InputFormat:   "pdf",
+			OutputFormat:  "pdf",
 			Compression:   s.Renderer.Compression(),
 			Compatibility: s.Renderer.Compatibility(),
 		})
@@ -1612,9 +1612,9 @@ func (s *session) exportPDF(resources *ofdgo.Resources, writer io.Writer, indice
 }
 
 // exportXPS 导出文档为XPS或OpenXPS
-// 入参: formatValue 目标格式（xps或oxps）, resources 共享资源池, writer 输出流, indices 零基页面索引，省略则全部
+// 入参: formatValue 目标格式（xps或oxps）, rt 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
-func (s *session) exportXPS(formatValue string, resources *ofdgo.Resources, writer io.Writer, indices ...int) error {
+func (s *session) exportXPS(formatValue string, rt *ofdgo.Runtime, writer io.Writer, indices ...int) error {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
@@ -1629,9 +1629,9 @@ func (s *session) exportXPS(formatValue string, resources *ofdgo.Resources, writ
 			}
 		}
 		convertOpts := ofdgo.ConvertOptions{
-			Resources:     resources,
-			Input:         s.sourceFormat,
-			Format:        formatValue,
+			Runtime:       rt,
+			InputFormat:   s.sourceFormat,
+			OutputFormat:  formatValue,
 			Compression:   s.Renderer.Compression(),
 			Compatibility: s.Renderer.Compatibility(),
 		}
@@ -2321,9 +2321,9 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	onProgress := func(stage string, completed, total int) error {
 		return pending.report(stage, completed, total)
 	}
-	importer, importErr := ofdgo.NewImport(pending.operation, input, ofdgo.ImportOptions{
-		Resources:       e.resources,
-		Input:           format,
+	importer, importErr := ofdgo.NewImporter(pending.operation, input, ofdgo.ImportOptions{
+		Runtime:         e.runtime,
+		InputFormat:     format,
 		PasswordUTF8:    true,
 		Password:        password,
 		RendererOptions: rendererOpts,
@@ -2338,7 +2338,7 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 			return nil, encErr
 		}
 	}
-	pending.format = importer.Format()
+	pending.format = importer.InputFormat()
 	pending.importer = importer
 	reader, err := pending.importer.Reader(pending.operation, -1)
 	if err != nil {
@@ -2736,8 +2736,8 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		return nil, err
 	}
 	options := ofdgo.ConvertOptions{
-		Resources:       e.resources,
-		Format:          settings.Get("format").String(),
+		Runtime:         e.runtime,
+		OutputFormat:    settings.Get("format").String(),
 		PageRange:       settings.Get("pages").String(),
 		Pool:            e.conversionPool,
 		SkipUnchanged:   true,
@@ -2757,10 +2757,10 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	}
 	if value := settings.Get("fontMode"); value.Type() == platformTypeNumber {
 		mode := value.Int()
-		if mode < 0 || mode > int(ofdgo.FontSubset) {
+		if mode < 0 || mode > int(ofdgo.FontExternal) {
 			return nil, fmt.Errorf("invalid font mode")
 		}
-		options.Fonts = ofdgo.FontMode(mode)
+		options.FontMode = ofdgo.FontMode(mode)
 	}
 	if value := settings.Get("compression"); !value.IsNull() && !value.IsUndefined() {
 		if err := e.compressionFromJS(value, &options.Compression); err != nil {
@@ -2785,7 +2785,7 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	}
 	var format ofdgo.OutputFormat
 	for _, item := range ofdgo.OutputFormats() {
-		if item.Value == options.Format {
+		if item.Value == options.OutputFormat {
 			format = item
 		}
 	}
@@ -2921,7 +2921,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	options := openOptions{
 		Fonts:             fonts,
 		RenderAnnotations: renderAnnotations,
-		ReaderOptions:     []ofdgo.ReaderOption{ofdgo.WithResources(e.resources), ofdgo.WithCompatibility(compat)},
+		ReaderOptions:     []ofdgo.ReaderOption{ofdgo.WithRuntime(e.runtime), ofdgo.WithCompatibility(compat)},
 	}
 	if len(args) > 3 && !args[3].IsNull() && !args[3].IsUndefined() {
 		credentials, err := e.credentialsFromJS(args[3])
@@ -3069,7 +3069,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 		backends := s.Renderer.Backends()
 		renderAnnotations := s.Renderer.RenderAnnotations()
 		fontFS := s.fontFS
-		reader, err := ofdgo.NewReaderContext(e.operationContext(), s.input, ofdgo.WithResources(e.resources), ofdgo.WithCompatibility(opts))
+		reader, err := ofdgo.NewReaderContext(e.operationContext(), s.input, ofdgo.WithRuntime(e.runtime), ofdgo.WithCompatibility(opts))
 		if err == nil {
 			if docIndex > 0 && docIndex < reader.DocumentCount() {
 				if nextReader, docErr := reader.Document(docIndex); docErr == nil {
@@ -3176,7 +3176,7 @@ func (e *businessEngine) exportImages(args []platformValue) (any, error) {
 		}
 	} else {
 		mime = "application/zip"
-		if err := e.currentSession.Reader.WriteImages(e.operationContext(), writer); err != nil {
+		if err := e.currentSession.Reader.WriteImagesZIP(e.operationContext(), writer); err != nil {
 			return nil, err
 		}
 	}
@@ -4509,7 +4509,7 @@ func (e *businessEngine) exportDocument(args []platformValue) (any, error) {
 		}
 	}
 	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex]}, 1<<20)
-	format, err := exportSess.exportDocument(args[0].String(), args[1].Float(), e.resources, writer, indices...)
+	format, err := exportSess.exportDocument(args[0].String(), args[1].Float(), e.runtime, writer, indices...)
 	if err != nil {
 		return nil, err
 	}
@@ -5176,7 +5176,7 @@ func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
 				}
 				object = ofdgo.GraphicObject{Type: "TextObject", TextObject: text}
 			}
-			added, err := e.currentEditor.AddWatermarks(e.operationContext(), pages, object, ofdgo.WatermarkOptions{Creator: options.Creator, Angle: options.Angle, Tile: options.Tile, Gap: options.Gap, Area: options.Area})
+			added, err := e.currentEditor.AddWatermarks(e.operationContext(), pages, object, ofdgo.WatermarkOptions{Creator: options.Creator, Angle: options.Angle, Tile: options.Tile, Gap: options.Gap, RelativeArea: options.Area})
 			if err != nil {
 				return err
 			}
@@ -5993,7 +5993,7 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		}
 		editor = ofdgo.NewEditor()
 		defer func() { _ = editor.Close() }()
-		editor.SetResources(e.resources)
+		editor.SetRuntime(e.runtime)
 		fontID, err = editor.AddFont(ofdgo.FontFile{Data: data}, 0)
 		if err != nil {
 			return nil, err
@@ -7262,7 +7262,7 @@ func (e *businessEngine) importObjects(args []platformValue) (any, error) {
 	dx, dy := args[2].Float(), args[3].Float()
 	ctx := e.operationContext()
 	if srcPage, srcErr := reader.PageContentByIndexContext(ctx, 0); srcErr == nil {
-		if srcBox, boxErr := ofdgo.NewRenderer(reader).GetPageBoxContext(ctx, srcPage); boxErr == nil {
+		if srcBox, boxErr := ofdgo.NewRenderer(reader).PageBoxContext(ctx, srcPage); boxErr == nil {
 			dx += dstBox.X - srcBox.X
 			dy += dstBox.Y - srcBox.Y
 		}
@@ -7765,7 +7765,7 @@ func (e *businessEngine) loadImport(args []platformValue) (any, error) {
 	}
 	importOpts := ofdgo.ExternalImportOptions{
 		Compatibility:   e.compatibility,
-		Resources:       e.resources,
+		Runtime:         e.runtime,
 		ReaderOptions:   []ofdgo.ReaderOption{ofdgo.WithCloser(input)},
 		RendererOptions: rendererOpts,
 	}
@@ -7773,7 +7773,7 @@ func (e *businessEngine) loadImport(args []platformValue) (any, error) {
 		importOpts.Credentials = &credentials
 		importOpts.PasswordUTF8 = true
 	}
-	reader, err := ofdgo.OpenImportSource(ctx, input, importOpts)
+	reader, err := ofdgo.OpenImportReader(ctx, input, importOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -7893,7 +7893,7 @@ func (e *businessEngine) importImages(args []platformValue) (any, error) {
 				_ = editor.Close()
 			}
 		}()
-		editor.SetResources(e.resources)
+		editor.SetRuntime(e.runtime)
 		editor.SetCompatibility(e.compatibility)
 		editor.Info.Title = args[3].String()
 	} else if editor == nil {
@@ -7968,7 +7968,7 @@ func (e *businessEngine) createDocument(args []platformValue) (any, error) {
 			_ = editor.Close()
 		}
 	}()
-	editor.SetResources(e.resources)
+	editor.SetRuntime(e.runtime)
 	editor.SetCompatibility(e.compatibility)
 	editor.Info.Title = args[0].String()
 	if _, err := editor.AddPage(args[1].Float(), args[2].Float()); err != nil {
@@ -9069,8 +9069,8 @@ func (e *businessEngine) syncEditorPageIDs(index int, content *ofdgo.PageContent
 // 入参: editor 编辑文档, annotations 是否显示注解
 // 返回: editorInfo 文档信息, error 错误信息
 func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (editorInfo, error) {
-	if e.resources != nil {
-		editor.SetResources(e.resources)
+	if e.runtime != nil {
+		editor.SetRuntime(e.runtime)
 	}
 	reader, err := editor.Reader(e.operationContext())
 	if err != nil {
@@ -10287,9 +10287,9 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 		}
 	}
 	_, err := ofdgo.Convert(ctx, input, writer, ofdgo.ConvertOptions{
-		Resources:       e.resources,
-		Input:           format,
-		Format:          "ofd",
+		Runtime:         e.runtime,
+		InputFormat:     format,
+		OutputFormat:    "ofd",
 		Compression:     compression,
 		Compatibility:   e.compatibility,
 		RendererOptions: rendererOpts,
@@ -10572,7 +10572,7 @@ func (e *businessEngine) editorPageBox(page int) (ofdgo.Box, error) {
 		if err != nil {
 			return ofdgo.Box{}, err
 		}
-		return e.currentSession.Renderer.GetPageBoxContext(e.operationContext(), content)
+		return e.currentSession.Renderer.PageBoxContext(e.operationContext(), content)
 	}
 	return ofdgo.Box{}, fmt.Errorf("page index %d out of range", page)
 }
@@ -11167,7 +11167,7 @@ func (s *session) pageInfosAt(indexes []int) []pageInfo {
 		count = len(indexes)
 	}
 	if indexes == nil && !s.editing && count > 1024 {
-		if defaultBox, err := s.Renderer.GetPageBoxContext(s.outputContext(), &ofdgo.PageContent{Area: s.doc.CommonData.PageArea}); err == nil && defaultBox.W > 0 && defaultBox.H > 0 {
+		if defaultBox, err := s.Renderer.PageBoxContext(s.outputContext(), &ofdgo.PageContent{Area: s.doc.CommonData.PageArea}); err == nil && defaultBox.W > 0 && defaultBox.H > 0 {
 			eager := min(64, count)
 			var pendingPages []ofdgo.Page
 			var pendingIndexes []int
@@ -11332,7 +11332,7 @@ func (s *session) pageBox(index int, page *ofdgo.PageContent) (ofdgo.Box, error)
 		}
 		page = &ofdgo.PageContent{Area: area}
 	}
-	box, err := s.Renderer.GetPageBoxContext(s.outputContext(), page)
+	box, err := s.Renderer.PageBoxContext(s.outputContext(), page)
 	if err != nil {
 		return ofdgo.Box{}, err
 	}

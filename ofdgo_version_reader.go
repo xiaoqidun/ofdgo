@@ -201,7 +201,7 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 	if err != nil {
 		return nil, err
 	}
-	next := &Reader{path: r.path, sourceFile: r.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: r.encryption, resources: r.resources, compatibility: r.compatibility}
+	next := &Reader{path: r.path, sourceFile: r.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: r.encryption, runtime: r.runtime, compatibility: r.compatibility}
 	maps.Copy(next.files, overrides)
 	for name := range files {
 		if err := ctx.Err(); err != nil {

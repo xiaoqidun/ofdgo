@@ -55,28 +55,27 @@ type XPSStreamOptions struct {
 	MaxCacheBytes      int64
 }
 
-// ConvertXPSStream 从前向不可回溯流实时转换XPS或OpenXPS（含虚拟打印机PrintTicket拼版）并写入OFD输出流
-// 入参: ctx 取消Context, stream 前向输入流, output OFD输出流, options 流式导入选项
-// 返回: ImportReport 导入报告, error 转换或写出错误
-func ConvertXPSStream(ctx context.Context, stream io.Reader, output io.Writer, options XPSStreamOptions) (ImportReport, error) {
+// ConvertXPSStreamToOFD 从前向不可回溯流实时转换XPS或OpenXPS（含虚拟打印机PrintTicket拼版）并写入OFD输出流
+// 入参: ctx 取消Context, stream 前向输入流, writer OFD输出流, options 流式导入选项
+// 返回: ConvertReport 转换报告, error 转换或写出错误
+func ConvertXPSStreamToOFD(ctx context.Context, stream io.Reader, writer io.Writer, options XPSStreamOptions) (ConvertReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if output == nil {
-		return ImportReport{}, fmt.Errorf("missing output writer")
+	report := ConvertReport{OutputFormat: outputFormatInfo(FormatOFD)}
+	if writer == nil {
+		return report, fmt.Errorf("missing output writer")
 	}
-	editor, report, err := ImportXPSStream(ctx, stream, options)
+	editor, imported, err := ImportXPSStream(ctx, stream, options)
+	report.InputFormat = imported.InputFormat
+	report.Pages = imported.Pages
+	report.Warnings = imported.Warnings
 	if err != nil {
-		return ImportReport{}, err
+		return report, err
 	}
 	defer editor.Close()
 	if err := ctx.Err(); err != nil {
 		return report, err
-	}
-	if options.Import.OnProgress != nil {
-		if err := options.Import.OnProgress("write", 0, 0); err != nil {
-			return report, err
-		}
 	}
 	editor.OnWriteProgress = func(stage string, completed, total int) error {
 		if err := ctx.Err(); err != nil {
@@ -90,7 +89,8 @@ func ConvertXPSStream(ctx context.Context, stream io.Reader, output io.Writer, o
 		}
 		return nil
 	}
-	_, err = editor.WriteToWithOptions(ctx, output, WriteOptions{Compression: options.Import.Compression})
+	written, err := editor.WriteToWithOptions(ctx, writer, WriteOptions{Compression: options.Import.Compression})
+	report.Bytes = written
 	return report, err
 }
 
@@ -104,21 +104,21 @@ func ImportXPSStream(ctx context.Context, stream io.Reader, options XPSStreamOpt
 	if stream == nil {
 		return nil, ImportReport{}, fmt.Errorf("missing XPS stream")
 	}
-	if inputFormat := strings.ToLower(strings.TrimSpace(options.Import.Input)); inputFormat != "" && inputFormat != "xps" && inputFormat != "oxps" && inputFormat != "openxps" {
-		return nil, ImportReport{}, fmt.Errorf("unsupported XPS stream input format: %s", options.Import.Input)
+	if inputFormat := strings.ToLower(strings.TrimSpace(options.Import.InputFormat)); inputFormat != "" && inputFormat != FormatXPS && inputFormat != FormatOXPS && inputFormat != "openxps" {
+		return nil, ImportReport{}, fmt.Errorf("unsupported XPS stream input format: %s", options.Import.InputFormat)
 	}
-	if options.Import.Resources == nil {
-		options.Import.Resources, _ = NewResources(ResourceOptions{})
+	if options.Import.Runtime == nil {
+		options.Import.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}
-	ctx = options.Import.Resources.context(ctx)
+	ctx = options.Import.Runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, ImportReport{}, err
 	}
 	if err := options.Import.Compression.Validate(); err != nil {
 		return nil, ImportReport{}, err
 	}
-	if !finite(options.Import.RasterDPI) || options.Import.RasterDPI < 0 {
-		return nil, ImportReport{}, fmt.Errorf("invalid XPS raster DPI")
+	if !finite(options.Import.FallbackRasterDPI) || options.Import.FallbackRasterDPI < 0 {
+		return nil, ImportReport{}, fmt.Errorf("invalid XPS fallback raster DPI")
 	}
 	if options.Import.DocumentIndex < 0 {
 		return nil, ImportReport{}, fmt.Errorf("document index %d out of range", options.Import.DocumentIndex)
@@ -129,15 +129,15 @@ func ImportXPSStream(ctx context.Context, stream io.Reader, options XPSStreamOpt
 	if options.Print != nil && (options.Import.DocumentIndex != 0 || options.Import.ExtractDocument) {
 		return nil, ImportReport{}, fmt.Errorf("XPS stream print plan does not support document selection")
 	}
-	renderer := NewRenderer(&Reader{resources: options.Import.Resources}, options.Import.RendererOptions...)
+	renderer := NewRenderer(&Reader{runtime: options.Import.Runtime}, options.Import.RendererOptions...)
 	if err := renderer.compatibility.Validate(); err != nil {
 		return nil, ImportReport{}, err
 	}
-	if options.Import.RasterDPI != 0 {
-		renderer.dpi = options.Import.RasterDPI
+	if options.Import.FallbackRasterDPI != 0 {
+		renderer.dpi = options.Import.FallbackRasterDPI
 	}
 	rasterDPI := renderer.dpi
-	if options.Import.RasterDPI == 0 && options.Import.Compression.Mode == CompressionLossy && options.Import.Compression.ImageDPI() > 0 {
+	if options.Import.FallbackRasterDPI == 0 && options.Import.Compression.Mode == CompressionLossy && options.Import.Compression.ImageDPI() > 0 {
 		rasterDPI = min(rasterDPI, float64(options.Import.Compression.ImageDPI()))
 	}
 	progress := editorProgress(options.Import.OnProgress).withContext(ctx)
@@ -225,13 +225,13 @@ func buildXPSStreamPrintPlanOptions(ctx context.Context, opts *XPSStreamPrintOpt
 // 返回: *xpsImporter 导入器状态
 func newXPSStreamImporter(ctx context.Context, options ImportOptions, renderer *Renderer, rasterDPI float64) *xpsImporter {
 	editor := NewEditor()
-	editor.runtimeResources = options.Resources
+	editor.runtime = options.Runtime
 	editor.SetCompatibility(renderer.Compatibility())
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	return &xpsImporter{
-		resources:     options.Resources,
+		runtime:       options.Runtime,
 		ctx:           ctx,
 		editor:        editor,
 		renderer:      renderer,
@@ -308,7 +308,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 			imp.collectStreamLinks = true
 			imp.docIndex = docIdx
 			imp.format = detectedFormat
-			imp.report.Format = detectedFormat
+			imp.report.InputFormat = detectedFormat
 			docByIndex[docIdx] = imp
 			docs = append(docs, imp)
 		}
@@ -373,21 +373,38 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		convertedPages++
 		return progress.report("convert", convertedPages, 0)
 	}
+	partialReport := func() ImportReport {
+		rep := ImportReport{InputFormat: detectedFormat, Documents: len(docs)}
+		streamWarnMu.Lock()
+		rep.Warnings = append(rep.Warnings, streamWarnings...)
+		streamWarnMu.Unlock()
+		for _, d := range docs {
+			rep.Pages += d.report.Pages
+			rep.TextObjects += d.report.TextObjects
+			rep.PathObjects += d.report.PathObjects
+			rep.ImageObjects += d.report.ImageObjects
+			rep.Links += d.report.Links
+			rep.Warnings = append(rep.Warnings, d.report.Warnings...)
+		}
+		return rep
+	}
 	if err := xpsgo.ConsumeStream(ctx, stream, &streamOpts); err != nil {
+		rep := partialReport()
 		cleanup()
-		return nil, ImportReport{}, fmt.Errorf("consume XPS stream: %w", err)
+		return nil, rep, fmt.Errorf("consume XPS stream: %w", err)
 	}
 	if len(docs) == 0 {
+		rep := partialReport()
 		if seenPages > 0 && (options.Import.ExtractDocument || options.Import.DocumentIndex > 0) {
-			return nil, ImportReport{}, fmt.Errorf("XPS document index %d out of range", options.Import.DocumentIndex)
+			return nil, rep, fmt.Errorf("XPS document index %d out of range", options.Import.DocumentIndex)
 		}
-		return nil, ImportReport{}, fmt.Errorf("XPS stream contains no pages")
+		return nil, rep, fmt.Errorf("XPS stream contains no pages")
 	}
 	slices.SortFunc(docs, func(a, b *xpsImporter) int {
 		return cmp.Compare(a.docIndex, b.docIndex)
 	})
 	mainImp := docs[0]
-	mainImp.report.Format = detectedFormat
+	mainImp.report.InputFormat = detectedFormat
 	streamWarnMu.Lock()
 	collectedWarnings := streamWarnings
 	streamWarnMu.Unlock()
@@ -401,14 +418,16 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 	}
 	applyXPSCoreProperties(&mainImp.editor.Info, props)
 	if err := mainImp.resolveDeferredStreamLinks(ctx); err != nil {
+		rep := mainImp.report
 		cleanup()
-		return nil, ImportReport{}, err
+		return nil, rep, err
 	}
 	if ds := outlines[mainImp.docIndex]; ds != nil && ds.Outline != nil {
 		if err := mainImp.applyDocumentOutline(ctx, ds.Part, ds.Outline); err != nil {
 			if options.Import.Strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				rep := mainImp.report
 				cleanup()
-				return nil, ImportReport{}, fmt.Errorf("import XPS outlines: %w", err)
+				return nil, rep, fmt.Errorf("import XPS outlines: %w", err)
 			}
 			mainImp.addWarning(Diagnostic{Document: mainImp.docIndex + 1, Part: ds.Part, Message: err.Error()})
 		}
@@ -417,30 +436,34 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		sub := docs[i]
 		applyXPSCoreProperties(&sub.editor.Info, props)
 		if err := sub.resolveDeferredStreamLinks(ctx); err != nil {
+			rep := mainImp.report
 			cleanup()
-			return nil, ImportReport{}, err
+			return nil, rep, err
 		}
 		if ds := outlines[sub.docIndex]; ds != nil && ds.Outline != nil {
 			if err := sub.applyDocumentOutline(ctx, ds.Part, ds.Outline); err != nil {
 				if options.Import.Strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					rep := mainImp.report
 					cleanup()
-					return nil, ImportReport{}, fmt.Errorf("import XPS outlines: %w", err)
+					return nil, rep, fmt.Errorf("import XPS outlines: %w", err)
 				}
 				sub.addWarning(Diagnostic{Document: sub.docIndex + 1, Part: ds.Part, Message: err.Error()})
 			}
 		}
 		subReader, err := sub.editor.Reader(ctx)
 		if err != nil {
+			rep := mainImp.report
 			cleanup()
-			return nil, ImportReport{}, err
+			return nil, rep, err
 		}
 		_, importErr := mainImp.editor.ImportDocumentsContext(ctx, subReader, []int{0}, mainImp.editor.DocumentCount(), DocumentImportOptions{})
 		_ = subReader.Close()
 		_ = sub.editor.Close()
 		sub.editor = nil
 		if importErr != nil {
+			rep := mainImp.report
 			cleanup()
-			return nil, ImportReport{}, importErr
+			return nil, rep, importErr
 		}
 		mainImp.report.Documents++
 		mainImp.report.Pages += sub.report.Pages
@@ -454,8 +477,9 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 	}
 	if mainImp.editor.DocumentIndex() != 0 {
 		if err := mainImp.editor.SelectDocumentContext(ctx, 0); err != nil {
+			rep := mainImp.report
 			cleanup()
-			return nil, ImportReport{}, err
+			return nil, rep, err
 		}
 	}
 	return mainImp.editor, mainImp.report, nil
@@ -481,7 +505,7 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 	convertSide := func(sheetCtx context.Context, sheet *xpsgo.StreamPrintSheet, side xpsgo.PrintSide, back bool) error {
 		if imp.format == "" {
 			imp.format = xpsFormatString(sheet.Format())
-			imp.report.Format = imp.format
+			imp.report.InputFormat = imp.format
 		}
 		imp.ctx = sheetCtx
 		imp.source = sheet
@@ -566,10 +590,10 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 		},
 	}
 	if err := xpsgo.ConsumeStreamPrintPlan(ctx, stream, printOpts); err != nil {
-		return nil, ImportReport{}, fmt.Errorf("consume XPS print plan stream: %w", err)
+		return nil, imp.report, fmt.Errorf("consume XPS print plan stream: %w", err)
 	}
 	if imp.report.Pages == 0 {
-		return nil, ImportReport{}, fmt.Errorf("XPS print plan stream produced no pages")
+		return nil, imp.report, fmt.Errorf("XPS print plan stream produced no pages")
 	}
 	if props != nil {
 		for _, diag := range props.Diagnostics {

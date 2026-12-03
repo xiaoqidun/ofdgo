@@ -188,10 +188,10 @@ type PrintMargins struct {
 }
 
 // PrintPlacement 将归一化源页面坐标映射到纸面，Transform按a、b、c、d、e、f排列
-// Clip为纸面坐标裁剪；Page从零开始，同一页面可以多次放置
+// Clip为纸面坐标裁剪；PageIndex从零开始，同一页面可以多次放置
 // Width和Height为归一化源页尺寸；Clipped表示变换后的内容超出裁剪区域
 type PrintPlacement struct {
-	Page      int        `json:"page"`
+	PageIndex int        `json:"pageIndex"`
 	Width     float64    `json:"width"`
 	Height    float64    `json:"height"`
 	Transform [6]float64 `json:"transform"`
@@ -388,7 +388,7 @@ func planPrint(pages []Box, o PrintOptions) (PrintLayout, error) {
 					return result, fmt.Errorf("too many poster sides")
 				}
 				m := [6]float64{o.Scale, 0, 0, o.Scale, area.X + (area.W-pw)/2, area.Y + (area.H-ph)/2}
-				side := PrintSide{Width: w, Height: h, TileRow: 1, TileColumn: 1, TileRows: 1, TileColumns: 1, Placements: []PrintPlacement{{Page: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
+				side := PrintSide{Width: w, Height: h, TileRow: 1, TileColumn: 1, TileRows: 1, TileColumns: 1, Placements: []PrintPlacement{{PageIndex: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
 				if o.Labels {
 					side.Label = fmt.Sprintf("Page %d  Row 1/1  Column 1/1", index+1)
 					side.LabelX, side.LabelY = area.X+1, area.Y+area.H+3.5
@@ -403,7 +403,7 @@ func planPrint(pages []Box, o PrintOptions) (PrintLayout, error) {
 			for row := 0; row < int(rows); row++ {
 				for column := 0; column < int(columns); column++ {
 					m := [6]float64{o.Scale, 0, 0, o.Scale, area.X - float64(column)*(area.W-o.Overlap), area.Y - float64(row)*(area.H-o.Overlap)}
-					side := PrintSide{Width: w, Height: h, TileRow: row + 1, TileColumn: column + 1, TileRows: int(rows), TileColumns: int(columns), Placements: []PrintPlacement{{Page: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
+					side := PrintSide{Width: w, Height: h, TileRow: row + 1, TileColumn: column + 1, TileRows: int(rows), TileColumns: int(columns), Placements: []PrintPlacement{{PageIndex: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
 					if o.Labels {
 						side.Label = fmt.Sprintf("Page %d  Row %d/%d  Column %d/%d", index+1, row+1, int(rows), column+1, int(columns))
 						side.LabelX, side.LabelY = area.X+1, area.Y+area.H+3.5
@@ -628,7 +628,7 @@ func printPlacement(index int, source, cell Box, o PrintOptions) PrintPlacement 
 		m = [6]float64{0, scale, -scale, 0, x + source.H*scale, y}
 	}
 	clipped := w*scale > cell.W+1e-6 || h*scale > cell.H+1e-6
-	return PrintPlacement{Page: index, Width: source.W, Height: source.H, Transform: m, Clip: cell, Clipped: clipped}
+	return PrintPlacement{PageIndex: index, Width: source.W, Height: source.H, Transform: m, Clip: cell, Clipped: clipped}
 }
 
 // selectedPrintPageSet 预先确定本次打印实际选中的零基页码集合，避免读取未打印页
@@ -770,7 +770,7 @@ func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*Pri
 		if err != nil {
 			return nil, err
 		}
-		boxes[i], err = view.GetPageBoxContext(ctx, &area)
+		boxes[i], err = view.PageBoxContext(ctx, &area)
 		if err != nil {
 			return nil, err
 		}
@@ -784,7 +784,7 @@ func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*Pri
 	view.printContents = string(o.Contents)
 	view.renderAnnotations = true
 	cleanup = false
-	return &PrintDocument{renderer: view, layout: layout, options: o, pages: resourceCache[int, []byte](view.reader.resources, 32<<20)}, nil
+	return &PrintDocument{renderer: view, layout: layout, options: o, pages: resourceCache[int, []byte](view.reader.runtime, 32<<20)}, nil
 }
 
 // PreparePrint 从独立编辑快照创建打印任务，继承编辑器后端与字体配置，不修改源编辑器或撤销记录

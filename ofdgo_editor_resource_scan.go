@@ -670,7 +670,7 @@ func (e *Editor) scanOutputResourcesWithRetired(ctx context.Context, reader *Rea
 	var sourceCache *renderCache[editorSourceScanKey, editorScanValue]
 	if e.source != nil && e.source.reader != nil && (e.source.reader.zip != nil || e.source.reader.encryptedSource() != nil) {
 		if e.source.scanCache == nil {
-			e.source.scanCache = resourceCache[editorSourceScanKey, editorScanValue](e.runtimeResources, 32<<20)
+			e.source.scanCache = resourceCache[editorSourceScanKey, editorScanValue](e.runtime, 32<<20)
 		}
 		sourceReader = e.source.reader
 		sourceCache = e.source.scanCache

@@ -180,8 +180,8 @@ func EncryptPackageTo(ctx context.Context, input *Input, writer io.Writer, optio
 		return 0, err
 	}
 	var readerOpts []ReaderOption
-	if options.Resources != nil {
-		readerOpts = append(readerOpts, WithResources(options.Resources))
+	if options.Runtime != nil {
+		readerOpts = append(readerOpts, WithRuntime(options.Runtime))
 	}
 	if options.Compatibility != (CompatibilityOptions{}) {
 		readerOpts = append(readerOpts, WithCompatibility(options.Compatibility))
@@ -1318,7 +1318,7 @@ func (r *Reader) openContext(ctx context.Context, options []ReaderOption) (err e
 	if err := settings.compatibility.Validate(); err != nil {
 		return err
 	}
-	r.resources = settings.resources
+	r.runtime = settings.runtime
 	r.compatibility = settings.compatibility
 	if settings.provider == nil {
 		settings.provider = GMCryptoProvider{}

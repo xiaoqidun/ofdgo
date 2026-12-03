@@ -204,7 +204,7 @@ func (s *xpsPageStage) addColorSpace(key [32]byte, model string, icc []byte) str
 // 返回: *xpsImporter 隔离工作副本
 func (p *xpsImporter) forkForWorker(shared *xpsSharedParseCache) *xpsImporter {
 	return &xpsImporter{
-		resources:     p.resources,
+		runtime:       p.runtime,
 		reader:        p.reader,
 		source:        p.source,
 		fontResources: p.fontResources,

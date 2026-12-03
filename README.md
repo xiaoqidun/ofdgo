@@ -208,7 +208,7 @@ func main() {
 		log.Fatal(err)
 	}
 	// 3. 转换文档
-	report, err := ofdgo.Convert(context.Background(), input, ofdFile, ofdgo.ConvertOptions{Format: "ofd"})
+	report, err := ofdgo.Convert(context.Background(), input, ofdFile, ofdgo.ConvertOptions{OutputFormat: ofdgo.FormatOFD})
 	if err != nil {
 		log.Fatal(err)
 	}

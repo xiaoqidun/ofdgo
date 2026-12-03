@@ -778,28 +778,8 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 		if err := next.retainPendingResources(ctx, e); err != nil {
 			return err
 		}
-		for _, resource := range e.resources {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if resource.font == nil || resource.font.FontFile == "" || !next.source.reader.fileNames[resource.name] {
-				continue
-			}
-			if slices.ContainsFunc(next.resources, func(item editorResource) bool { return item.font != nil && item.font.ID == resource.font.ID }) {
-				continue
-			}
-			data, readErr := next.source.reader.readFileViewContext(ctx, resource.name)
-			if readErr != nil {
-				return readErr
-			}
-			cloned := editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font), subset: resource.subset}
-			if e.source == nil || !e.source.reader.fileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
-				cloned.drawSource = editorSessionNewFontMark
-			}
-			next.resources = append(next.resources, cloned)
-			if parsed := e.fonts[resource.font.ID]; parsed != nil && bytes.Equal(parsed.Data, data) {
-				next.fonts[resource.font.ID] = parsed
-			}
+		if _, err := next.retainMaterializedFonts(ctx, e); err != nil {
+			return err
 		}
 		if err := next.retainLoadedStates(ctx, e); err != nil {
 			return err
@@ -817,7 +797,7 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 	next.encHold = e.encHold
 	next.saveTarget, next.sourceFile = e.saveTarget, e.sourceFile
 	next.backends, next.fontDirs, next.fontFS = e.backends, e.fontDirs, e.fontFS
-	next.SetResources(e.runtimeResources)
+	next.SetRuntime(e.runtime)
 	next.validatedPaths = e.validatedPaths
 	next.identityCounter = e.identityCounter
 	next.docTokens = e.docTokens

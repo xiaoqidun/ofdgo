@@ -764,7 +764,7 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 	}
 	e := NewEditor()
 	e.compatibility = r.compatibility
-	e.runtimeResources = r.resources
+	e.runtime = r.runtime
 	e.sourceFile = r.sourceFile
 	e.pdfDestinations = r.pdfDestinations.clone()
 	directory := cleanPackagePath(reader.rootDir)
@@ -1130,8 +1130,8 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 		}
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if e.runtimeResources != nil && e.runtimeResources.options.Parallelism > 0 && e.runtimeResources.options.Parallelism < workers {
-		workers = e.runtimeResources.options.Parallelism
+	if e.runtime != nil && e.runtime.options.Parallelism > 0 && e.runtime.options.Parallelism < workers {
+		workers = e.runtime.options.Parallelism
 	}
 	archiveMax := uint64(0)
 	if workers <= 1 || len(pending) < 32 {

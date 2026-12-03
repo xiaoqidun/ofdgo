@@ -1501,7 +1501,7 @@ func (r *Renderer) renderSVGResources(page *PageContent, writer io.Writer, image
 	if err := ctx.Err(); err != nil {
 		return SVGResources{}, err
 	}
-	box, err := r.GetPageBox(page)
+	box, err := r.PageBox(page)
 	if err != nil {
 		return SVGResources{}, err
 	}

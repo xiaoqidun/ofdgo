@@ -195,7 +195,7 @@ func (r *Renderer) CompileSceneContext(ctx context.Context, page *PageContent) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}

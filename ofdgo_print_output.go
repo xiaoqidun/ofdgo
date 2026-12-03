@@ -383,10 +383,10 @@ func isSVGAttrSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 }
 
-// RenderSVG 输出一个完整纸面的独立SVG，字体和图片内嵌，不依赖界面资源
+// WriteSVG 输出一个完整纸面的独立SVG，字体和图片内嵌，不依赖界面资源
 // 入参: ctx 输出Context, side 零基纸面索引, writer 输出流
 // 返回: error 读取、后端、写入或取消错误；失败时调用方丢弃部分输出
-func (p *PrintDocument) RenderSVG(ctx context.Context, side int, writer io.Writer) error {
+func (p *PrintDocument) WriteSVG(ctx context.Context, side int, writer io.Writer) error {
 	if p == nil {
 		return fmt.Errorf("nil print document")
 	}
@@ -486,7 +486,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 		sheets[i].Lines = p.printLines(side)
 		sheets[i].Label, sheets[i].LabelX, sheets[i].LabelY = side.Label, side.LabelX, side.LabelY
 		for _, placement := range side.Placements {
-			sheets[i].Placements = append(sheets[i].Placements, codecpdf.PrintPlacement{Page: placement.Page, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
+			sheets[i].Placements = append(sheets[i].Placements, codecpdf.PrintPlacement{Page: placement.PageIndex, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
 		}
 	}
 	if raster {
@@ -495,7 +495,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	var indices []int
 	for _, side := range p.layout.Sides {
 		for _, placement := range side.Placements {
-			indices = append(indices, placement.Page)
+			indices = append(indices, placement.PageIndex)
 		}
 	}
 	slices.Sort(indices)
@@ -554,7 +554,7 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	if err != nil {
 		return err
 	}
-	swOpts := xpsStreamWriteOptions(p.renderer.compression, xpsExportOptions{Format: format, EarlyContentTypes: true})
+	swOpts := xpsStreamWriteOptions(p.renderer.compression, true)
 	swOpts.EarlyExcludePrintTicket = false
 	ticket, err := p.buildPrintTicket()
 	if err != nil {
@@ -573,7 +573,7 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 			if placement.Clip.W <= 0 || placement.Clip.H <= 0 {
 				continue
 			}
-			sheets[i].Placements = append(sheets[i].Placements, codecxps.PrintPlacement{Page: placement.Page, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
+			sheets[i].Placements = append(sheets[i].Placements, codecxps.PrintPlacement{Page: placement.PageIndex, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
 		}
 	}
 	if raster {
@@ -720,8 +720,8 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			data, err := p.pages.load(ctx, placement.Page, func() ([]byte, int, error) {
-				page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+			data, err := p.pages.load(ctx, placement.PageIndex, func() ([]byte, int, error) {
+				page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -819,10 +819,10 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 			continue
 		}
 		compileDPI := printCompileDPI(placement.Width, placement.Height, dpi*factor)
-		key := compiledKey{page: placement.Page, dpi: compileDPI}
+		key := compiledKey{page: placement.PageIndex, dpi: compileDPI}
 		compiled, ok := compiledCache[key]
 		if !ok {
-			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
 			if err != nil {
 				return nil, err
 			}
@@ -969,17 +969,17 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 	imageURLs := make(map[string]string)
 	for _, side := range p.layout.Sides {
 		for _, placement := range side.Placements {
-			if _, exists := pageFragments[placement.Page]; exists {
+			if _, exists := pageFragments[placement.PageIndex]; exists {
 				continue
 			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
 			if err != nil {
 				return err
 			}
-			box, err := p.renderer.GetPageBoxContext(ctx, page)
+			box, err := p.renderer.PageBoxContext(ctx, page)
 			if err != nil {
 				return err
 			}
@@ -1002,8 +1002,8 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 					imageURLs[img.Name] = "data:" + img.MIME + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
 				}
 			}
-			pageBoxes[placement.Page] = box
-			pageFragments[placement.Page] = stripSVGOuterTag(buf.String())
+			pageBoxes[placement.PageIndex] = box
+			pageFragments[placement.PageIndex] = stripSVGOuterTag(buf.String())
 		}
 	}
 	pageImageKeys := make(map[int][]printSharedImageKey, len(pageFragments))
@@ -1013,7 +1013,7 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 	imageUseCounts := make(map[printSharedImageKey]int)
 	for _, side := range p.layout.Sides {
 		for _, placement := range side.Placements {
-			for _, key := range pageImageKeys[placement.Page] {
+			for _, key := range pageImageKeys[placement.PageIndex] {
 				imageUseCounts[key]++
 			}
 		}
@@ -1068,9 +1068,9 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 		}
 		for pIdx, placement := range side.Placements {
 			c, m := placement.Clip, placement.Transform
-			box := pageBoxes[placement.Page]
+			box := pageBoxes[placement.PageIndex]
 			prefix := fmt.Sprintf("s%dp%d_", sIdx, pIdx)
-			fragment := namespaceSVGFragment(pageFragments[placement.Page], prefix, imageURLs, sharedImages)
+			fragment := namespaceSVGFragment(pageFragments[placement.PageIndex], prefix, imageURLs, sharedImages)
 			clipID := fmt.Sprintf("pclip_%d_%d", sIdx, pIdx)
 			if _, err := fmt.Fprintf(out, `<defs><clipPath id="%s"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#%s)"><g transform="matrix(%g %g %g %g %g %g)"><svg width="%g" height="%g" viewBox="0 0 %g %g" overflow="hidden">%s</svg></g></g>`, clipID, c.X, c.Y, c.W, c.H, clipID, m[0], m[1], m[2], m[3], m[4], m[5], placement.Width, placement.Height, box.W, box.H, fragment); err != nil {
 				return err

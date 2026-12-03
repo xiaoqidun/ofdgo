@@ -139,7 +139,7 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 		ctx = context.Background()
 	}
 	if r.reader != nil {
-		ctx = r.reader.resources.context(ctx)
+		ctx = r.reader.runtime.context(ctx)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -572,7 +572,7 @@ func (r *Renderer) RenderToPDFContext(ctx context.Context, page *PageContent, wr
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return err
 	}
@@ -690,7 +690,7 @@ func (r *Renderer) RenderPagesToPDFContext(ctx context.Context, contents []*Page
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		box, err := r.GetPageBoxContext(ctx, page)
+		box, err := r.PageBoxContext(ctx, page)
 		if err != nil {
 			return fmt.Errorf("failed to read page %d area: %w", i+1, err)
 		}
@@ -979,7 +979,7 @@ func (r *Renderer) renderSingleXPSContext(ctx context.Context, format string, pa
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return err
 	}
@@ -1065,7 +1065,7 @@ func (r *Renderer) collectExportPages(ctx context.Context, indices []int) ([]Ren
 		if err != nil {
 			return nil, fmt.Errorf("failed to read page %d: %w", index+1, err)
 		}
-		box, err := r.GetPageBoxContext(ctx, &page)
+		box, err := r.PageBoxContext(ctx, &page)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read page %d area: %w", index+1, err)
 		}
@@ -1124,7 +1124,7 @@ func (r *Renderer) renderPagesListXPSContext(ctx context.Context, format string,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		box, err := r.GetPageBoxContext(ctx, page)
+		box, err := r.PageBoxContext(ctx, page)
 		if err != nil {
 			return fmt.Errorf("failed to read page %d area: %w", i+1, err)
 		}

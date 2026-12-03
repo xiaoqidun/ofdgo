@@ -1704,8 +1704,8 @@ func (r *Reader) verifySignatureReferences(ctx context.Context, sigPath string, 
 		pending = append(pending, i)
 	}
 	workers := min(runtime.GOMAXPROCS(0), 4)
-	if r.resources != nil && r.resources.options.Parallelism > 0 && r.resources.options.Parallelism < workers {
-		workers = r.resources.options.Parallelism
+	if r.runtime != nil && r.runtime.options.Parallelism > 0 && r.runtime.options.Parallelism < workers {
+		workers = r.runtime.options.Parallelism
 	}
 	if workers <= 1 || len(pending) < 4 {
 		for _, idx := range pending {

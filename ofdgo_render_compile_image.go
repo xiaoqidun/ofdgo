@@ -177,8 +177,8 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 	}
 	if stamp.Type == "ofd" {
 		var opts []ReaderOption
-		if c.renderer.reader != nil && c.renderer.reader.resources != nil {
-			opts = append(opts, WithResources(c.renderer.reader.resources))
+		if c.renderer.reader != nil && c.renderer.reader.runtime != nil {
+			opts = append(opts, WithRuntime(c.renderer.reader.runtime))
 		}
 		if c.renderer.compatibility.IgnorePathCase {
 			opts = append(opts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))

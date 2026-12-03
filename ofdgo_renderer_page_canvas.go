@@ -391,7 +391,7 @@ func (v *canvasPageVisitor) endSuppressObjects() {
 // 入参: page 页面内容
 // 返回: *canvas.Canvas 画布实例, error 错误信息
 func (r *Renderer) renderCanvasPage(page *PageContent) (*canvas.Canvas, error) {
-	box, err := r.GetPageBoxContext(r.pageContext, page)
+	box, err := r.PageBoxContext(r.pageContext, page)
 	if err != nil {
 		return nil, err
 	}
@@ -427,7 +427,7 @@ func (r *Renderer) renderCanvasPageToContext(ctx *canvas.Context, page *PageCont
 func (r *Renderer) renderCanvasPageClipped(ctx *canvas.Context, page *PageContent, drawBackground bool, clip *canvas.Path) error {
 	defer r.bindPageResources(page)()
 	r.renderError = nil
-	box, err := r.GetPageBoxContext(r.pageContext, page)
+	box, err := r.PageBoxContext(r.pageContext, page)
 	if err != nil {
 		return err
 	}

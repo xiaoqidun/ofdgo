@@ -167,11 +167,11 @@ func normalizeSignType(t SignType) SignType {
 	}
 }
 
-// newStampSealCache 按共享资源策略创建有界印章媒体缓存
-// 入参: resources 共享资源策略，可为nil
+// newStampSealCache 按共享运行时策略创建有界印章媒体缓存
+// 入参: rt 共享运行时策略，可为nil
 // 返回: *stampSealCache 印章媒体缓存
-func newStampSealCache(resources *Resources) *stampSealCache {
-	return &stampSealCache{cache: resourceCache[stampSealSource, loadedStampMedia](resources, 16<<20)}
+func newStampSealCache(rt *Runtime) *stampSealCache {
+	return &stampSealCache{cache: resourceCache[stampSealSource, loadedStampMedia](rt, 16<<20)}
 }
 
 // parseSignatureStampBox 解析签名外观区域
@@ -673,7 +673,7 @@ func (r *Reader) ensurePageStampsContext(ctx context.Context, pageID string) err
 		return nil
 	}
 	if r.stampSealCache == nil {
-		r.stampSealCache = newStampSealCache(r.resources)
+		r.stampSealCache = newStampSealCache(r.runtime)
 	}
 	loaded := make([]Stamp, 0, len(existing)+len(pending))
 	for _, stamp := range existing {

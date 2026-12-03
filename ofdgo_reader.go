@@ -54,7 +54,7 @@ type Reader struct {
 	resMap                    map[string]string
 	sourceFile                os.FileInfo
 	archiveID                 uint64
-	resources                 *Resources
+	runtime                   *Runtime
 	pdfDestinations           *pdfDestinations
 	resFileCache              map[string]*parsedRes
 	resourcesRead             map[string]bool
@@ -878,13 +878,13 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		return nil, err
 	}
 	if r.pageContents == nil {
-		r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
+		r.pageContents = resourceCache[pageContentKey, PageContent](r.runtime, 16<<20)
 	}
 	if r.pageHeaders == nil {
 		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
 	}
 	if r.stampSealCache == nil {
-		r.stampSealCache = newStampSealCache(r.resources)
+		r.stampSealCache = newStampSealCache(r.runtime)
 	}
 	if r.maxIDCache == nil {
 		r.maxIDCache = &archiveMaxIDCache{}
@@ -1762,7 +1762,7 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		pageHeaders:      r.pageHeaders,
 		stampSealCache:   stampCache,
 		maxIDCache:       r.maxIDCache,
-		resources:        r.resources,
+		runtime:          r.runtime,
 		uncompactedFonts: r.uncompactedFonts,
 		compatibility:    r.compatibility,
 		archiveLower:     r.archiveLower,
@@ -2125,8 +2125,8 @@ func (r *Reader) initRoot() error {
 // 入参: ctx 取消上下文
 // 返回: error 索引、读取、解析或取消错误
 func (r *Reader) initRootContext(ctx context.Context) error {
-	if r.resources == nil {
-		r.resources, _ = NewResources(ResourceOptions{})
+	if r.runtime == nil {
+		r.runtime, _ = NewRuntime(RuntimeOptions{})
 	}
 	view := *r
 	if err := view.indexPackageContext(ctx); err != nil {
@@ -2149,7 +2149,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 		r.archiveID = nextReaderArchiveID.Add(1)
 	}
 	if r.pageContents == nil {
-		r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
+		r.pageContents = resourceCache[pageContentKey, PageContent](r.runtime, 16<<20)
 	}
 	r.ofd = &ofd
 	r.doc, r.versionInfo = nil, nil
@@ -2179,7 +2179,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.docComposites = &resourceIndex[*CompositeGraphicUnit]{}
 	r.pageHeaderCache = make(map[string]PageContent)
 	r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
-	r.stampSealCache = newStampSealCache(r.resources)
+	r.stampSealCache = newStampSealCache(r.runtime)
 	if r.maxIDCache == nil {
 		r.maxIDCache = &archiveMaxIDCache{}
 	}
@@ -2431,8 +2431,8 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 // entryLimit 返回单条目最大解压字节数，0或负值表示不限制
 // 返回: int64 字节上限
 func (r *Reader) entryLimit() int64 {
-	if r.resources != nil {
-		return r.resources.options.MaxEntryBytes
+	if r.runtime != nil {
+		return r.runtime.options.MaxEntryBytes
 	}
 	return defaultMaxEntryBytes
 }
@@ -2916,7 +2916,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		}
 	} else {
 		if r.pageContents == nil {
-			r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
+			r.pageContents = resourceCache[pageContentKey, PageContent](r.runtime, 16<<20)
 		}
 		maxCacheData := (r.pageContents.limit/4 - 4096) / 16
 		if r.zip != nil && r.archiveID != 0 && r.files[cleanPath] == nil {
@@ -3071,8 +3071,8 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 		return nil
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if r.resources != nil && r.resources.options.Parallelism > 0 && r.resources.options.Parallelism < workers {
-		workers = r.resources.options.Parallelism
+	if r.runtime != nil && r.runtime.options.Parallelism > 0 && r.runtime.options.Parallelism < workers {
+		workers = r.runtime.options.Parallelism
 	}
 	seen := make(map[string]bool, len(pageNames))
 	names := make([]string, 0, len(pageNames))

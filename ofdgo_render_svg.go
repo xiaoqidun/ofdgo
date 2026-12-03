@@ -230,7 +230,7 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 	if options.Objects {
 		return SVGResources{}, fmt.Errorf("raster preview does not provide SVG object groups")
 	}
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return SVGResources{}, err
 	}

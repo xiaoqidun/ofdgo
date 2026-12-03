@@ -126,7 +126,7 @@ func (pr *xpsPageRenderer) renderOFDText(
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return false
 	}
-	exportedFont, ok := pr.session.registerCanvasFont(r, face.Font)
+	exportedFont, ok := pr.session.registerCanvasFont(face.Font)
 	if pr.session.err != nil {
 		pr.err = pr.session.err
 		return true
@@ -500,7 +500,7 @@ func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m 
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return nil, false
 	}
-	exportedFont, ok := r.session.registerCanvasFont(r.session.renderer, span.Face.Font)
+	exportedFont, ok := r.session.registerCanvasFont(span.Face.Font)
 	if !ok || exportedFont == nil || exportedFont.resource == nil || exportedFont.resource.UnitsPerEm == 0 {
 		return nil, false
 	}
@@ -582,23 +582,19 @@ func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m 
 }
 
 // registerCanvasFont 提取canvas.Font的SFNT数据并按内容哈希去重注册为延迟子集化混淆字体
-// 入参: r 渲染器, font canvas字体对象
+// 入参: font canvas字体对象
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
-func (s *xpsStreamSession) registerCanvasFont(r *Renderer, font *canvas.Font) (*xpsExportFont, bool) {
+func (s *xpsStreamSession) registerCanvasFont(font *canvas.Font) (*xpsExportFont, bool) {
 	if font == nil || len(font.Tables) == 0 {
 		return nil, false
 	}
-	isEmbedded := false
-	if s.keepEmbeddedFonts && r != nil {
-		isEmbedded = r.canvasState().embeddedFonts[font]
-	}
-	return s.registerSFNTData(basefont.SFNTData(font.Tables), isEmbedded)
+	return s.registerSFNTData(basefont.SFNTData(font.Tables))
 }
 
-// registerSFNTData 按内容哈希去重注册原始SFNT字体数据为混淆字体，文档内嵌字体在保持模式下保留完整数据
-// 入参: data SFNT字体字节, isEmbedded 是否属于原文档内嵌字体
+// registerSFNTData 按内容哈希去重注册原始SFNT字体数据为延迟子集化混淆字体
+// 入参: data SFNT字体字节
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
-func (s *xpsStreamSession) registerSFNTData(data []byte, isEmbedded bool) (*xpsExportFont, bool) {
+func (s *xpsStreamSession) registerSFNTData(data []byte) (*xpsExportFont, bool) {
 	if len(data) == 0 {
 		return nil, false
 	}
@@ -606,7 +602,7 @@ func (s *xpsStreamSession) registerSFNTData(data []byte, isEmbedded bool) (*xpsE
 		s.err = err
 		return nil, false
 	}
-	key := xpsFontCacheKey{digest: sha256.Sum256(data), keepFull: s.keepEmbeddedFonts && isEmbedded}
+	key := sha256.Sum256(data)
 	if existing, ok := s.fonts[key]; ok {
 		return existing, existing != nil
 	}
@@ -618,17 +614,9 @@ func (s *xpsStreamSession) registerSFNTData(data []byte, isEmbedded bool) (*xpsE
 		return nil, false
 	}
 	obfuscate := true
-	var uri string
-	if key.keepFull {
-		uri, err = s.writer.AddFontWithOptions(s.ctx, data, &xpsgo.AddFontOptions{
-			Obfuscate:   &obfuscate,
-			Deduplicate: true,
-		})
-	} else {
-		uri, err = s.writer.RegisterDeferredFont(s.ctx, data, &xpsgo.AddFontOptions{
-			Obfuscate: &obfuscate,
-		})
-	}
+	uri, err := s.writer.RegisterDeferredFont(s.ctx, data, &xpsgo.AddFontOptions{
+		Obfuscate: &obfuscate,
+	})
 	if err != nil {
 		if s.ctx.Err() != nil {
 			s.err = s.ctx.Err()

@@ -127,7 +127,7 @@ func (e *businessEngine) printSide(args []platformValue) (any, error) {
 		ctx = operation
 	}
 	var output bytes.Buffer
-	if err := e.printDocument.RenderSVG(ctx, args[0].Int(), &output); err != nil {
+	if err := e.printDocument.WriteSVG(ctx, args[0].Int(), &output); err != nil {
 		return nil, err
 	}
 	return successResult(map[string]any{"svg": output.String()}), nil

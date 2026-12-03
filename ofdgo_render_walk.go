@@ -200,7 +200,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 	}
 	var pageOrigin *Matrix
 	var offsetX, offsetY float64
-	if box, err := r.GetPageBoxContext(ctx, page); err == nil {
+	if box, err := r.PageBoxContext(ctx, page); err == nil {
 		if box.X != 0 || box.Y != 0 {
 			offsetX, offsetY = -box.X, -box.Y
 			shift := TranslationMatrix(offsetX, offsetY)

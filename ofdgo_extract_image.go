@@ -246,10 +246,10 @@ func (r *Reader) OpenImage(ctx context.Context, id string) (io.ReadCloser, error
 	return imageInput{ReadCloser: input, ctx: ctx}, nil
 }
 
-// WriteImages 将原始图片逐个写入ZIP，不改变图片编码，文件序号避免同名覆盖
+// WriteImagesZIP 将原始图片逐个写入ZIP，不改变图片编码，文件序号避免同名覆盖
 // 入参: ctx 取消上下文, writer 输出流, ids 资源标识，省略则导出全部
 // 返回: error 读取、写出或取消错误
-func (r *Reader) WriteImages(ctx context.Context, writer io.Writer, ids ...string) error {
+func (r *Reader) WriteImagesZIP(ctx context.Context, writer io.Writer, ids ...string) error {
 	catalog, err := r.Images(ctx)
 	if err != nil {
 		return err

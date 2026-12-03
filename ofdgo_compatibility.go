@@ -103,13 +103,13 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 		r.ensureArchiveLower()
 	}
 	if prev.IgnorePathCase != options.IgnorePathCase && r.memPages == nil {
-		r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
+		r.pageContents = resourceCache[pageContentKey, PageContent](r.runtime, 16<<20)
 		clear(r.pageHeaderCache)
 		if r.pageHeaders != nil {
 			r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
 		}
 		if r.stampSealCache != nil {
-			r.stampSealCache = newStampSealCache(r.resources)
+			r.stampSealCache = newStampSealCache(r.runtime)
 		}
 		r.resFileCache = make(map[string]*parsedRes)
 		r.resourcesRead = make(map[string]bool)
@@ -172,11 +172,11 @@ func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 		delete(r.backendStates, stampContentStateKey{})
 	}
 	if pathCaseChanged {
-		var resources *Resources
+		var rt *Runtime
 		if r.reader != nil {
-			resources = r.reader.resources
+			rt = r.reader.runtime
 		}
-		r.imageCache = resourceCache[string, image.Image](resources, imageCacheLimit)
+		r.imageCache = resourceCache[string, image.Image](rt, imageCacheLimit)
 		r.templatePages = nil
 		clear(r.templatePageCache)
 		if r.sharedBackendStates != nil {

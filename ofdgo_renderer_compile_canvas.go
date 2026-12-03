@@ -103,7 +103,7 @@ func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageCo
 	prevCtx := r.pageContext
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}

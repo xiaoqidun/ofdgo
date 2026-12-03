@@ -30,30 +30,30 @@ type Diagnostic struct {
 	Message  string `json:"message"`
 }
 
-// ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、资源预算、渲染后端、严格模式、局部光栅精度、压缩与进度回调
-// Input为空时自动识别输入格式（pdf、xps或oxps）；DocumentIndex与ExtractDocument用于多文档包的目标文档选择
+// ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、运行时预算、渲染后端、严格模式、局部光栅精度、压缩与进度回调
+// InputFormat为空时自动识别输入格式（pdf、xps或oxps）；DocumentIndex与ExtractDocument用于多文档包的目标文档选择
 // Password与PasswordUTF8用于受保护PDF解密；ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
 // Strict为true时严格遵循标准并禁用非无损回退；为false时执行可恢复兼容并记录诊断警告
-// RasterDPI指定局部合成或复杂画刷回退精度，0沿用渲染器DPI默认300dpi
+// FallbackRasterDPI指定局部合成或复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 type ImportOptions struct {
-	Resources        *Resources
-	Input            string
-	DocumentIndex    int
-	ExtractDocument  bool
-	Password         []byte
-	PasswordUTF8     bool
-	RendererOptions  []RendererOption
-	OnProgress       func(stage string, completed, total int) error
-	Strict           bool
-	RasterDPI        float64
-	Compression      CompressionOptions
-	ResolveFile      PDFFileResolver
-	ResolveReference PDFReferenceResolver
+	Runtime           *Runtime
+	InputFormat       string
+	DocumentIndex     int
+	ExtractDocument   bool
+	Password          []byte
+	PasswordUTF8      bool
+	RendererOptions   []RendererOption
+	OnProgress        func(stage string, completed, total int) error
+	Strict            bool
+	FallbackRasterDPI float64
+	Compression       CompressionOptions
+	ResolveFile       PDFFileResolver
+	ResolveReference  PDFReferenceResolver
 }
 
 // ImportReport 汇总外部文档导入的源格式、文档数、页数、对象数、链接数及诊断警告
 type ImportReport struct {
-	Format       string       `json:"format,omitempty"`
+	InputFormat  string       `json:"inputFormat,omitempty"`
 	Documents    int          `json:"documents,omitempty"`
 	Pages        int          `json:"pages,omitempty"`
 	TextObjects  int          `json:"textObjects,omitempty"`
@@ -92,11 +92,11 @@ type Importer struct {
 	session importSession
 }
 
-// NewImport 建立PDF、XPS或OpenXPS渐进导入会话与页面索引，不提前转换页面图元
-// Input为空时自动识别源格式；输入源由调用方持有至Close
+// NewImporter 建立PDF、XPS或OpenXPS渐进导入会话与页面索引，不提前转换页面图元
+// InputFormat为空时自动识别源格式；输入源由调用方持有至Close
 // 入参: ctx 取消Context, input 调用方持有的输入源, options 导入选项
 // 返回: *Importer 渐进导入会话, error 读取或格式错误
-func NewImport(ctx context.Context, input *Input, options ImportOptions) (*Importer, error) {
+func NewImporter(ctx context.Context, input *Input, options ImportOptions) (*Importer, error) {
 	if input == nil {
 		return nil, fmt.Errorf("missing source")
 	}
@@ -106,7 +106,7 @@ func NewImport(ctx context.Context, input *Input, options ImportOptions) (*Impor
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	format := strings.ToLower(strings.TrimSpace(options.Input))
+	format := strings.ToLower(strings.TrimSpace(options.InputFormat))
 	if format == "" {
 		probeInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: input.Size()}
 		var err error
@@ -116,10 +116,10 @@ func NewImport(ctx context.Context, input *Input, options ImportOptions) (*Impor
 		}
 	}
 	if format == "openxps" {
-		format = "oxps"
+		format = FormatOXPS
 	}
 	switch format {
-	case "pdf":
+	case FormatPDF:
 		if options.DocumentIndex != 0 {
 			return nil, fmt.Errorf("PDF input does not support document index")
 		}
@@ -128,7 +128,7 @@ func NewImport(ctx context.Context, input *Input, options ImportOptions) (*Impor
 			return nil, err
 		}
 		return &Importer{session: session}, nil
-	case "xps", "oxps":
+	case FormatXPS, FormatOXPS:
 		session, err := newXPSImport(ctx, input, options)
 		if err != nil {
 			return nil, err
@@ -144,7 +144,7 @@ func NewImport(ctx context.Context, input *Input, options ImportOptions) (*Impor
 // 入参: ctx 取消Context, input 输入源, options 导入选项
 // 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 导入错误
 func Import(ctx context.Context, input *Input, options ImportOptions) (*Editor, ImportReport, error) {
-	pending, err := NewImport(ctx, input, options)
+	pending, err := NewImporter(ctx, input, options)
 	if err != nil {
 		return nil, ImportReport{}, err
 	}
@@ -152,9 +152,9 @@ func Import(ctx context.Context, input *Input, options ImportOptions) (*Editor, 
 	return pending.Finish(ctx)
 }
 
-// Format 返回检测到的源文档格式标识（pdf、xps或oxps）
+// InputFormat 返回检测到的源文档格式标识（pdf、xps或oxps）
 // 返回: string 格式标识
-func (m *Importer) Format() string {
+func (m *Importer) InputFormat() string {
 	if m == nil || m.session == nil {
 		return ""
 	}

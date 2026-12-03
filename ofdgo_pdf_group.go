@@ -498,7 +498,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 	}
 	editor := NewEditor()
 	defer editor.Close()
-	editor.SetResources(p.resources)
+	editor.SetRuntime(p.runtime)
 	editor.SetRenderBackends(p.editor.Backends())
 	editor.SetFontDirs(p.editor.fontDirs...)
 	editor.SetFontFS(p.editor.fontFS...)
@@ -517,10 +517,10 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		p.fontPrograms = make(map[pdfFontProgramKey]*pdfImportedFont)
 	}
 	if p.clipPaths == nil {
-		p.clipPaths = resourceCache[[32]byte, pdfClipPath](p.resources, 8<<20)
+		p.clipPaths = resourceCache[[32]byte, pdfClipPath](p.runtime, 8<<20)
 	}
 	local := pdfImporter{
-		resources:        p.resources,
+		runtime:          p.runtime,
 		ctx:              p.ctx,
 		reader:           p.reader,
 		editor:           editor,

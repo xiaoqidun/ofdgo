@@ -37,14 +37,14 @@ type InvoiceLayout struct {
 	Margin     float64 `json:"margin"`
 }
 
-// InvoiceBinding 将一个完整字段绑定至当前文档的文字对象，页码及明细索引从0开始
+// InvoiceBinding 将一个完整字段绑定至当前文档的文字对象，PageIndex与Item均从0开始
 // Field使用number、buyer.name、items.name等规范字段名，非明细字段的Item必须为-1
 // 原始事实使用facts.N或items.fields.N，N为原始事实索引，不根据名称合并不同上下文
 type InvoiceBinding struct {
-	Field    string `json:"field"`
-	Item     int    `json:"item"`
-	Page     int    `json:"page"`
-	ObjectID string `json:"objectId"`
+	Field     string `json:"field"`
+	Item      int    `json:"item"`
+	PageIndex int    `json:"pageIndex"`
+	ObjectID  string `json:"objectId"`
 }
 
 // invoiceLayoutField 保存票面字段及独立标签
@@ -648,7 +648,7 @@ func (e *Editor) AppendInvoicePages(ctx context.Context, invoice Invoice, option
 			if err != nil {
 				return err
 			}
-			bindings = append(bindings, InvoiceBinding{Field: field.field, Item: field.item, Page: page, ObjectID: id})
+			bindings = append(bindings, InvoiceBinding{Field: field.field, Item: field.item, PageIndex: page, ObjectID: id})
 			y += rowHeight + options.FontSize*.5
 		}
 		if len(bindings) == 0 {
@@ -676,7 +676,7 @@ func (e *Editor) SyncInvoicePages(ctx context.Context, invoice Invoice, bindings
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			objectKey := fmt.Sprintf("%d/%s", binding.Page, editorResourceID(binding.ObjectID))
+			objectKey := fmt.Sprintf("%d/%s", binding.PageIndex, editorResourceID(binding.ObjectID))
 			fieldKey := fmt.Sprintf("%d/%s", binding.Item, binding.Field)
 			if binding.ObjectID == "" || objects[objectKey] || fields[fieldKey] {
 				return fmt.Errorf("ambiguous invoice binding %q", binding.Field)
@@ -686,7 +686,7 @@ func (e *Editor) SyncInvoicePages(ctx context.Context, invoice Invoice, bindings
 			if err != nil {
 				return err
 			}
-			page, err := editor.page(binding.Page)
+			page, err := editor.page(binding.PageIndex)
 			if err != nil {
 				return err
 			}
@@ -701,7 +701,7 @@ func (e *Editor) SyncInvoicePages(ctx context.Context, invoice Invoice, bindings
 			if matches != 1 {
 				return fmt.Errorf("invoice binding %q requires one text object", binding.Field)
 			}
-			object, err := editor.Object(binding.Page, binding.ObjectID)
+			object, err := editor.Object(binding.PageIndex, binding.ObjectID)
 			if err != nil {
 				return err
 			}
@@ -719,7 +719,7 @@ func (e *Editor) SyncInvoicePages(ctx context.Context, invoice Invoice, bindings
 			if _, err := invoiceLayoutText(text, value, metrics); err != nil {
 				return fmt.Errorf("invoice field %s: %w", binding.Field, err)
 			}
-			if err := editor.UpdateObject(binding.Page, binding.ObjectID, object); err != nil {
+			if err := editor.UpdateObject(binding.PageIndex, binding.ObjectID, object); err != nil {
 				return err
 			}
 		}
@@ -749,10 +749,10 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if binding.Page != bindings[0].Page {
+		if binding.PageIndex != bindings[0].PageIndex {
 			return fmt.Errorf("invoice slot layout cannot infer flow across pages")
 		}
-		page, err := e.page(binding.Page)
+		page, err := e.page(binding.PageIndex)
 		if err != nil {
 			return err
 		}
@@ -764,7 +764,7 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 				}
 			}
 		}
-		object, err := e.Object(binding.Page, binding.ObjectID)
+		object, err := e.Object(binding.PageIndex, binding.ObjectID)
 		if err != nil || matches != 1 || object.Type != "TextObject" {
 			return fmt.Errorf("invoice slot requires one direct text object")
 		}
@@ -850,7 +850,7 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 		selected[editorResourceID(current.binding.ObjectID)] = i
 	}
 	var obstacles []Box
-	page, err := e.page(bindings[0].Page)
+	page, err := e.page(bindings[0].PageIndex)
 	if err != nil {
 		return err
 	}
@@ -918,7 +918,7 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 		}
 		return fmt.Errorf("invoice text exceeds original reference slot capacity")
 	}
-	layers := copyEditorPage(e.pages[bindings[0].Page]).Content.Layer
+	layers := copyEditorPage(e.pages[bindings[0].PageIndex]).Content.Layer
 	for _, current := range slots {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -940,6 +940,6 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 			}
 		}
 	}
-	e.replaceLayers(bindings[0].Page, layers)
+	e.replaceLayers(bindings[0].PageIndex, layers)
 	return ctx.Err()
 }

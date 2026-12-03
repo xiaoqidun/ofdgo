@@ -258,7 +258,7 @@ func editorDocumentViewContext(ctx context.Context, reader *Reader, index int) (
 		encryption:      reader.encryption,
 		documentIndex:   index,
 		selectedVersion: cloneEditorData(reader.selectedVersion),
-		resources:       reader.resources,
+		runtime:         reader.runtime,
 		pageReady:       reader.pageReady,
 		pdfDestinations: reader.pdfDestinations.clone(),
 		compatibility:   reader.compatibility,

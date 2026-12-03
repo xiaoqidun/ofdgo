@@ -26,31 +26,17 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
-// xpsExportOptions 配置OFD导出XPS 1.0或OpenXPS的方言、流式交错策略与字体保持策略
-type xpsExportOptions struct {
-	Format            string
-	EarlyContentTypes bool
-	KeepEmbeddedFonts bool
-}
-
-// xpsFontCacheKey 按字体字节摘要与完整嵌入策略唯一标识已注册XPS字体
-type xpsFontCacheKey struct {
-	digest   [32]byte
-	keepFull bool
-}
-
 // xpsStreamSession 管理单次XPS或OpenXPS流式写出期间共享的字体与图像去重缓存
 type xpsStreamSession struct {
-	ctx               context.Context
-	writer            *xpsgo.StreamWriter
-	renderer          *Renderer
-	compression       CompressionOptions
-	keepEmbeddedFonts bool
-	fonts             map[xpsFontCacheKey]*xpsExportFont
-	images            map[[32]byte]xpsExportImage
-	pageAnchors       map[int][]xpsPageAnchor
-	anchorSeen        map[string]bool
-	err               error
+	ctx         context.Context
+	writer      *xpsgo.StreamWriter
+	renderer    *Renderer
+	compression CompressionOptions
+	fonts       map[[32]byte]*xpsExportFont
+	images      map[[32]byte]xpsExportImage
+	pageAnchors map[int][]xpsPageAnchor
+	anchorSeen  map[string]bool
+	err         error
 }
 
 // xpsPageAnchor 记录目标页面需注入的命名坐标锚点
@@ -88,13 +74,6 @@ type xpsPageRenderer struct {
 // 入参: ctx 取消Context, r 渲染器, format 格式标识xps或oxps, pages 待输出页面列表, writer 输出流, progress 进度回调
 // 返回: error 导出或取消错误
 func (DefaultBackend) RenderXPS(ctx context.Context, r *Renderer, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
-	return renderXPSPagesWithOptions(ctx, r, xpsExportOptions{Format: format, KeepEmbeddedFonts: r != nil && r.xpsKeepEmbeddedFonts}, pages, writer, progress)
-}
-
-// renderXPSPagesWithOptions 按导出选项将单文档页面序列流式写出为XPS或OpenXPS
-// 入参: ctx 取消Context, r 渲染器, options XPS导出选项, pages 页面列表, writer 输出流, progress 进度回调
-// 返回: error 导出或取消错误
-func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options xpsExportOptions, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
 	if r == nil {
 		return fmt.Errorf("renderer is nil")
 	}
@@ -107,7 +86,7 @@ func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options xpsExpo
 	if len(pages) == 0 {
 		return fmt.Errorf("no pages found")
 	}
-	xpsFormat, err := codecxps.OutputFormat(options.Format)
+	xpsFormat, err := codecxps.OutputFormat(format)
 	if err != nil {
 		return err
 	}
@@ -116,19 +95,18 @@ func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options xpsExpo
 			return fmt.Errorf("invalid XPS page %d size: %g x %g", i+1, page.Box.W, page.Box.H)
 		}
 	}
-	swOpts := xpsStreamWriteOptions(r.compression, options)
+	swOpts := xpsStreamWriteOptions(r.compression, false)
 	sw, err := xpsgo.NewStreamWriter(ctx, writer, xpsFormat, &swOpts)
 	if err != nil {
 		return err
 	}
 	session := &xpsStreamSession{
-		ctx:               ctx,
-		writer:            sw,
-		renderer:          r,
-		compression:       r.compression,
-		keepEmbeddedFonts: options.KeepEmbeddedFonts,
-		fonts:             make(map[xpsFontCacheKey]*xpsExportFont),
-		images:            make(map[[32]byte]xpsExportImage),
+		ctx:         ctx,
+		writer:      sw,
+		renderer:    r,
+		compression: r.compression,
+		fonts:       make(map[[32]byte]*xpsExportFont),
+		images:      make(map[[32]byte]xpsExportImage),
 	}
 	if err := session.writeDocumentPages(ctx, r, pages, progress); err != nil {
 		return err
@@ -141,14 +119,14 @@ func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options xpsExpo
 	return sw.Close(ctx)
 }
 
-// xpsStreamWriteOptions 根据OFD压缩策略与导出参数构造xpsgo.StreamWriteOptions
-// 入参: compression OFD压缩选项, options XPS导出选项
+// xpsStreamWriteOptions 根据OFD压缩策略与流式交错参数构造xpsgo.StreamWriteOptions
+// 入参: compression OFD压缩选项, earlyContentTypes 是否前置写入内容类型表
 // 返回: xpsgo.StreamWriteOptions 流式写出选项
-func xpsStreamWriteOptions(compression CompressionOptions, options xpsExportOptions) xpsgo.StreamWriteOptions {
+func xpsStreamWriteOptions(compression CompressionOptions, earlyContentTypes bool) xpsgo.StreamWriteOptions {
 	swOpts := xpsgo.DefaultStreamWriteOptions()
 	swOpts.AutoDiscard = true
 	swOpts.Compact = true
-	swOpts.EarlyContentTypes = options.EarlyContentTypes
+	swOpts.EarlyContentTypes = earlyContentTypes
 	switch compression.Mode {
 	case CompressionLossless, CompressionLossy:
 		swOpts.Compression = xpsgo.CompressionOptimize

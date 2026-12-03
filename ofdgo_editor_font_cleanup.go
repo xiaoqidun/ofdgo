@@ -124,11 +124,11 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 			protectedFiles = merged
 		}
 	}
-	resources := e.runtimeResources
+	resources := e.runtime
 	if resources == nil {
-		resources = reader.resources
+		resources = reader.runtime
 	}
-	view := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), resources: resources, compatibility: reader.compatibility}
+	view := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: resources, compatibility: reader.compatibility}
 	if view.files == nil {
 		view.files = make(map[string][]byte)
 	}

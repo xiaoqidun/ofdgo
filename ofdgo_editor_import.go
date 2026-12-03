@@ -47,26 +47,26 @@ type ObjectImportOptions struct {
 }
 
 // ExternalImportOptions 配置跨格式外部输入（OFD、PDF、XPS或OpenXPS）的识别、解密与导入选项
-// Input为空时自动识别输入格式；DocumentIndex用于按页导入时指定目标文档，按文档导入时自动保留全包全部文档
+// InputFormat为空时自动识别输入格式；DocumentIndex用于按页导入时指定目标文档，按文档导入时自动保留全包全部文档
 // Credentials同时用于受保护OFD与PDF解密，PasswordUTF8控制PDF口令的UTF-8标准编码
 // Compatibility同时作用于格式识别、OFD阅读与渲染兼容控制，零值严格遵循标准
 type ExternalImportOptions struct {
-	Input            string
-	Credentials      *Credentials
-	PasswordUTF8     bool
-	DocumentIndex    int
-	Strict           bool
-	RasterDPI        float64
-	Compatibility    CompatibilityOptions
-	Compression      CompressionOptions
-	Resources        *Resources
-	Backends         *RenderBackends
-	ReaderOptions    []ReaderOption
-	RendererOptions  []RendererOption
-	ResolveFile      PDFFileResolver
-	ResolveReference PDFReferenceResolver
-	Pages            PageImportOptions
-	Documents        DocumentImportOptions
+	InputFormat       string
+	Credentials       *Credentials
+	PasswordUTF8      bool
+	DocumentIndex     int
+	Strict            bool
+	FallbackRasterDPI float64
+	Compatibility     CompatibilityOptions
+	Compression       CompressionOptions
+	Runtime           *Runtime
+	Backends          *RenderBackends
+	ReaderOptions     []ReaderOption
+	RendererOptions   []RendererOption
+	ResolveFile       PDFFileResolver
+	ResolveReference  PDFReferenceResolver
+	PageOptions       PageImportOptions
+	DocumentOptions   DocumentImportOptions
 }
 
 // externalImportCloser 合并释放跨格式导入产生的临时编辑器及外部关闭器
@@ -438,11 +438,11 @@ func (c *externalImportCloser) Close() error {
 	return err
 }
 
-// OpenImportSource 自动识别并打开OFD、PDF、XPS或OpenXPS输入源为只读Reader供页面或文档导入
+// OpenImportReader 自动识别并打开OFD、PDF、XPS或OpenXPS输入源为只读Reader供页面或文档导入
 // 关闭返回的Reader时会自动释放中间编辑器与通过WithCloser托管的外部资源
 // 入参: ctx 取消Context, input 外部文档输入, options 外部导入选项
 // 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
-func OpenImportSource(ctx context.Context, input *Input, options ExternalImportOptions) (*Reader, error) {
+func OpenImportReader(ctx context.Context, input *Input, options ExternalImportOptions) (*Reader, error) {
 	return openImportSource(ctx, input, options, false)
 }
 
@@ -465,8 +465,8 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 	if err := options.Compression.Validate(); err != nil {
 		return nil, err
 	}
-	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
-		return nil, fmt.Errorf("invalid raster DPI")
+	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
+		return nil, fmt.Errorf("invalid fallback raster DPI")
 	}
 	if options.DocumentIndex < 0 {
 		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
@@ -485,15 +485,22 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 	if err := parsedReaderOpts.compatibility.Validate(); err != nil {
 		return nil, err
 	}
+	docIndex := options.DocumentIndex
+	if docIndex == 0 && parsedReaderOpts.hasDocumentIndex {
+		docIndex = parsedReaderOpts.documentIndex
+	}
+	if docIndex < 0 {
+		return nil, fmt.Errorf("document index %d out of range", docIndex)
+	}
 	effectiveCompat := parsedReaderOpts.compatibility
 	if options.Compatibility != (CompatibilityOptions{}) {
 		effectiveCompat = options.Compatibility
 	}
-	effectiveResources := options.Resources
-	if effectiveResources == nil {
-		effectiveResources = parsedReaderOpts.resources
+	effectiveRuntime := options.Runtime
+	if effectiveRuntime == nil {
+		effectiveRuntime = parsedReaderOpts.runtime
 	}
-	format := strings.ToLower(strings.TrimSpace(options.Input))
+	format := strings.ToLower(strings.TrimSpace(options.InputFormat))
 	if format == "" {
 		probeInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: input.Size()}
 		var err error
@@ -503,10 +510,10 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		}
 	}
 	if format == "openxps" {
-		format = "oxps"
+		format = FormatOXPS
 	}
 	switch format {
-	case "ofd":
+	case FormatOFD:
 		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+5)
 		if options.Credentials != nil {
 			readerOpts = append(readerOpts, WithCredentials(*options.Credentials))
@@ -515,15 +522,15 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		if options.Compatibility != (CompatibilityOptions{}) {
 			readerOpts = append(readerOpts, WithCompatibility(options.Compatibility))
 		}
-		if options.Resources != nil {
-			readerOpts = append(readerOpts, WithResources(options.Resources))
+		if options.Runtime != nil {
+			readerOpts = append(readerOpts, WithRuntime(options.Runtime))
 		}
-		if options.DocumentIndex > 0 || !extractSingle {
+		if options.DocumentIndex > 0 {
 			readerOpts = append(readerOpts, WithDocumentIndex(options.DocumentIndex))
 		}
 		return NewReaderContext(ctx, input, readerOpts...)
-	case "pdf", "xps", "oxps":
-		if format == "pdf" && options.DocumentIndex != 0 {
+	case FormatPDF, FormatXPS, FormatOXPS:
+		if format == FormatPDF && docIndex != 0 {
 			return nil, fmt.Errorf("PDF input does not support document index")
 		}
 		rendererOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
@@ -534,7 +541,7 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		if options.Backends != nil {
 			rendererOpts = append(rendererOpts, WithRenderBackends(*options.Backends))
 		}
-		checkRenderer := NewRenderer(&Reader{resources: effectiveResources}, rendererOpts...)
+		checkRenderer := NewRenderer(&Reader{runtime: effectiveRuntime}, rendererOpts...)
 		if err := checkRenderer.compatibility.Validate(); err != nil {
 			return nil, err
 		}
@@ -550,20 +557,20 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			}
 		}
 		importOpts := ImportOptions{
-			Resources:        effectiveResources,
-			Input:            format,
-			DocumentIndex:    options.DocumentIndex,
-			ExtractDocument:  extractSingle || options.DocumentIndex > 0,
-			Password:         password,
-			PasswordUTF8:     options.PasswordUTF8,
-			RendererOptions:  rendererOpts,
-			Strict:           options.Strict,
-			RasterDPI:        options.RasterDPI,
-			Compression:      options.Compression,
-			ResolveFile:      options.ResolveFile,
-			ResolveReference: options.ResolveReference,
+			Runtime:           effectiveRuntime,
+			InputFormat:       format,
+			DocumentIndex:     docIndex,
+			ExtractDocument:   extractSingle || docIndex > 0,
+			Password:          password,
+			PasswordUTF8:      options.PasswordUTF8,
+			RendererOptions:   rendererOpts,
+			Strict:            options.Strict,
+			FallbackRasterDPI: options.FallbackRasterDPI,
+			Compression:       options.Compression,
+			ResolveFile:       options.ResolveFile,
+			ResolveReference:  options.ResolveReference,
 		}
-		pending, err := NewImport(ctx, input, importOpts)
+		pending, err := NewImporter(ctx, input, importOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -599,14 +606,14 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 	}
 }
 
-// mergeExternalImportOptions 将编辑器自身的兼容选项、资源池、渲染后端与字体源合并至外部导入选项
+// mergeExternalImportOptions 将编辑器自身的兼容选项、运行时策略、渲染后端与字体源合并至外部导入选项
 // 入参: options 调用方外部导入选项
 // 返回: ExternalImportOptions 合并后的外部导入选项
 func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) ExternalImportOptions {
 	merged := options
 	merged.Compatibility = mergeCompatibility(options.Compatibility, e.compatibility)
-	if merged.Resources == nil {
-		merged.Resources = e.runtimeResources
+	if merged.Runtime == nil {
+		merged.Runtime = e.runtime
 	}
 	var editorRenderOpts []RendererOption
 	if merged.Backends == nil && e.backendsSet {
@@ -627,11 +634,11 @@ func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) Exter
 	return merged
 }
 
-// ImportInputPages 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定页面导入当前编辑器
+// ImportPagesFromInput 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定页面导入当前编辑器
 // pages为nil时导入源文档全部页面，空非nil切片不导入，不关闭调用方传入的input
 // 入参: ctx 取消Context, input 外部文档输入, pages 来源零基页索引，nil表示全部页面, at 目标插入位置, options 外部导入选项
 // 返回: []string 新页面标识, error 识别、转换、导入或取消错误
-func (e *Editor) ImportInputPages(ctx context.Context, input *Input, pages []int, at int, options ExternalImportOptions) ([]string, error) {
+func (e *Editor) ImportPagesFromInput(ctx context.Context, input *Input, pages []int, at int, options ExternalImportOptions) ([]string, error) {
 	if e == nil {
 		return nil, fmt.Errorf("editor is nil")
 	}
@@ -653,8 +660,8 @@ func (e *Editor) ImportInputPages(ctx context.Context, input *Input, pages []int
 	if err := options.Compression.Validate(); err != nil {
 		return nil, err
 	}
-	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
-		return nil, fmt.Errorf("invalid raster DPI")
+	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
+		return nil, fmt.Errorf("invalid fallback raster DPI")
 	}
 	if options.DocumentIndex < 0 {
 		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
@@ -679,7 +686,7 @@ func (e *Editor) ImportInputPages(ctx context.Context, input *Input, pages []int
 			selected[i] = i
 		}
 	}
-	return e.ImportPagesContext(ctx, sourceReader, selected, at, merged.Pages)
+	return e.ImportPagesContext(ctx, sourceReader, selected, at, merged.PageOptions)
 }
 
 // encodeResources 编码本次迁移实际引用的资源，不包含未使用的资源定义

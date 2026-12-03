@@ -278,30 +278,30 @@ func (r *Renderer) fontDigest(data []byte) [32]byte {
 
 // resetFontCache 重置字体解析及字形缓存，替换为新本地实例而不清空跨Fork共享缓存
 func (r *Renderer) resetFontCache() {
-	var resources *Resources
+	var rt *Runtime
 	if r.reader != nil {
-		resources = r.reader.resources
+		rt = r.reader.runtime
 	}
-	r.fontSourcesCache = newFontSourceCache(resources)
+	r.fontSourcesCache = newFontSourceCache(rt)
 	r.resetFontBackendCache()
 }
 
 // resetFontBackendCache 重置后端字体对象缓存，替换为新本地实例而不清空跨Fork共享缓存
 func (r *Renderer) resetFontBackendCache() {
-	var resources *Resources
+	var rt *Runtime
 	if r.reader != nil {
-		resources = r.reader.resources
+		rt = r.reader.runtime
 	}
 	r.sharedBackendStates = make(map[any]any)
 	r.preparedFonts = make(map[string]*PreparedFont)
-	r.fontPreparations = resourceCache[[32]byte, PreparedFont](resources, 64<<20)
+	r.fontPreparations = resourceCache[[32]byte, PreparedFont](rt, 64<<20)
 	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
 	if r.fontSourcesCache != nil {
 		r.fontSourcesCache.fallback = ResolvedFont{}
 		r.fontSourcesCache.fallbackRead = false
 	}
-	r.fontMetrics = resourceCache[[32]byte, FontMetrics](resources, 64<<20)
-	r.glyphOutlines = resourceCache[glyphOutlineKey, GeometryPath](resources, 16<<20)
+	r.fontMetrics = resourceCache[[32]byte, FontMetrics](rt, 64<<20)
+	r.glyphOutlines = resourceCache[glyphOutlineKey, GeometryPath](rt, 16<<20)
 	for _, state := range r.backendStates {
 		if fonts, ok := state.(interface{ resetFonts() }); ok {
 			fonts.resetFonts()

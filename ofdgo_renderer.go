@@ -80,7 +80,6 @@ type Renderer struct {
 	renderingStamp        bool
 	stampBox              Box
 	stampBgPending        bool
-	xpsKeepEmbeddedFonts  bool
 }
 
 // RendererOption 渲染器配置选项
@@ -302,7 +301,6 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithCompression(r.compression), WithRenderCompatibility(r.compatibility), WithTransparentBackground(r.transparentBackground), WithSVGPathMerge(r.svgPathMerge), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
 	next.ownsReader = true
 	next.rasterDisabled = r.rasterDisabled
-	next.xpsKeepEmbeddedFonts = r.xpsKeepEmbeddedFonts
 	next.decodeImages = r.decodeImages
 	next.printing = r.printing
 	next.printContents = r.printContents
@@ -378,11 +376,11 @@ func (r *Renderer) ClearCache() {
 		}
 	}
 	r.sharedBackendStates = make(map[any]any)
-	var resources *Resources
+	var rt *Runtime
 	if r.reader != nil {
-		resources = r.reader.resources
+		rt = r.reader.runtime
 	}
-	r.imageCache = resourceCache[string, image.Image](resources, imageCacheLimit)
+	r.imageCache = resourceCache[string, image.Image](rt, imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.transparentEdges = nil
@@ -437,8 +435,8 @@ func (r *Renderer) RebindReader(reader *Reader) {
 		_ = r.reader.Close()
 		r.ownsReader = false
 	}
-	if reader.resources == nil {
-		reader.resources, _ = NewResources(ResourceOptions{})
+	if reader.runtime == nil {
+		reader.runtime, _ = NewRuntime(RuntimeOptions{})
 	}
 	r.reader = reader
 	r.drawParams = reader.drawParamCache
@@ -447,7 +445,7 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.scopedDrawParams = nil
 	r.scopedComposites = nil
 	r.pageResources = nil
-	r.imageCache = resourceCache[string, image.Image](reader.resources, imageCacheLimit)
+	r.imageCache = resourceCache[string, image.Image](reader.runtime, imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.backendStates = make(map[any]any)
@@ -655,7 +653,6 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	}
 	renderer := NewRenderer(reader, opts...)
 	renderer.rasterDisabled = r.rasterDisabled
-	renderer.xpsKeepEmbeddedFonts = r.xpsKeepEmbeddedFonts
 	renderer.printing = r.printing
 	if r.sharedBackendStates == nil {
 		r.sharedBackendStates = make(map[any]any)
@@ -705,11 +702,11 @@ func (r *Renderer) syncChildRenderer(reader *Reader) *Renderer {
 // 返回: *renderCache[string, *PageContent] 模板页缓存
 func (r *Renderer) sharedTemplateCache() *renderCache[string, *PageContent] {
 	if r.templatePages == nil {
-		var resources *Resources
+		var rt *Runtime
 		if r.reader != nil {
-			resources = r.reader.resources
+			rt = r.reader.runtime
 		}
-		r.templatePages = resourceCache[string, *PageContent](resources, 16<<20)
+		r.templatePages = resourceCache[string, *PageContent](rt, 16<<20)
 	}
 	return r.templatePages
 }

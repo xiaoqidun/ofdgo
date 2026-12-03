@@ -689,7 +689,7 @@ func (r *Reader) invoiceReferenceBindings(ctx context.Context, invoice Invoice) 
 		if page == 0 || counts[editorResourceID(ref.PageID)+"/"+editorResourceID(ref.ObjectIDs[0])] != 1 {
 			continue
 		}
-		bindings = append(bindings, InvoiceBinding{Field: fmt.Sprintf("facts.%d", i), Item: -1, Page: page - 1, ObjectID: ref.ObjectIDs[0]})
+		bindings = append(bindings, InvoiceBinding{Field: fmt.Sprintf("facts.%d", i), Item: -1, PageIndex: page - 1, ObjectID: ref.ObjectIDs[0]})
 	}
 	return bindings, ctx.Err()
 }
@@ -765,7 +765,7 @@ func (e *Editor) editInvoiceReferences(ctx context.Context, source InvoiceSource
 						return fmt.Errorf("invoice reference page not found")
 					}
 					for _, id := range ref.ObjectIDs {
-						item := InvoiceBinding{Field: fmt.Sprintf("facts.%d", index), Item: -1, Page: page, ObjectID: id}
+						item := InvoiceBinding{Field: fmt.Sprintf("facts.%d", index), Item: -1, PageIndex: page, ObjectID: id}
 						joint[index] = append(joint[index], item)
 						selected = append(selected, item)
 					}
@@ -791,7 +791,7 @@ func (e *Editor) editInvoiceReferences(ctx context.Context, source InvoiceSource
 				}
 				for _, ref := range node.References {
 					for _, binding := range selected {
-						if sameResourceID(next.pages[binding.Page].ID, ref.PageID) {
+						if sameResourceID(next.pages[binding.PageIndex].ID, ref.PageID) {
 							for _, id := range ref.ObjectIDs {
 								if sameResourceID(id, binding.ObjectID) {
 									return fmt.Errorf("invoice text object is referenced by another structure")
@@ -825,7 +825,7 @@ func (e *Editor) editInvoiceReferences(ctx context.Context, source InvoiceSource
 			offset := 0
 			var original strings.Builder
 			for _, binding := range joint[i] {
-				object, err := next.Object(binding.Page, binding.ObjectID)
+				object, err := next.Object(binding.PageIndex, binding.ObjectID)
 				if err != nil || object.Type != "TextObject" {
 					return fmt.Errorf("joint invoice reference requires text objects")
 				}
@@ -840,14 +840,14 @@ func (e *Editor) editInvoiceReferences(ctx context.Context, source InvoiceSource
 				if text == replacement {
 					continue
 				}
-				analysis, err := next.AnalyzeTextSelection(binding.Page, TextSelection{IDs: []string{binding.ObjectID}})
+				analysis, err := next.AnalyzeTextSelection(binding.PageIndex, TextSelection{IDs: []string{binding.ObjectID}})
 				if err != nil {
 					return err
 				}
 				if analysis.Text != text {
 					return fmt.Errorf("invoice reference requires explicit line break mapping")
 				}
-				if err := next.UpdateTextSelection(binding.Page, analysis.Selection, TextSelectionEdit{End: utf8.RuneCountInString(text), Text: replacement}); err != nil {
+				if err := next.UpdateTextSelection(binding.PageIndex, analysis.Selection, TextSelectionEdit{End: utf8.RuneCountInString(text), Text: replacement}); err != nil {
 					return err
 				}
 			}
@@ -995,7 +995,7 @@ func (e *Editor) createInvoiceReferences(ctx context.Context, invoice Invoice, o
 				}
 				node = &node.Children[i]
 			}
-			node.Children = append(node.Children, StructureNode{Name: "ObjectRef", Namespace: ofdNamespace2016, Attributes: []StructureAttribute{{Name: "PageRef", Value: next.pages[binding.Page].ID}}, Text: binding.ObjectID})
+			node.Children = append(node.Children, StructureNode{Name: "ObjectRef", Namespace: ofdNamespace2016, Attributes: []StructureAttribute{{Name: "PageRef", Value: next.pages[binding.PageIndex].ID}}, Text: binding.ObjectID})
 		}
 		data, err := encodeStructureNode(root)
 		if err != nil {

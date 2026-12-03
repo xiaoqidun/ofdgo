@@ -37,24 +37,22 @@ import (
 const (
 	// FontKeep 保留原有嵌入方式
 	FontKeep FontMode = iota
-	// FontEmbed 嵌入可精确匹配的外部字体
+	// FontEmbed 嵌入可精确匹配的外部字体，并按全包实际用字裁剪内嵌字体
 	FontEmbed
 	// FontExternal 移除可安全恢复字符映射的内嵌字体
 	FontExternal
-	// FontSubset 按全包实际用字裁剪内嵌字体，缩小体积并保持字形等价
-	FontSubset
 )
 
 // FontMode 指定字体资源的保存方式，不改变文字位置或压缩选项
 type FontMode uint8
 
-// FontChange 返回单个字体的处理结果，Document为零基文档索引，Reason非空表示保持原样
+// FontChange 返回单个字体的处理结果，DocumentIndex为零基文档索引，Reason非空表示保持原样
 type FontChange struct {
-	Document int    `json:"document"`
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Changed  bool   `json:"changed"`
-	Reason   string `json:"reason,omitempty"`
+	DocumentIndex int    `json:"documentIndex"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Changed       bool   `json:"changed"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // FontProcessOptions 设置全包字体处理方式及进度回调
@@ -536,7 +534,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		ctx = context.Background()
 	}
 	mode := options.Mode
-	if mode > FontSubset {
+	if mode > FontExternal {
 		return nil, fmt.Errorf("invalid font mode")
 	}
 	if err := ctx.Err(); err != nil {
@@ -544,6 +542,9 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 	}
 	if mode == FontKeep {
 		return nil, nil
+	}
+	if e.backends.FontResources == nil {
+		return nil, ErrBackendUnavailable
 	}
 	progress := func(stage string, completed, total int) error {
 		if err := ctx.Err(); err != nil {
@@ -554,9 +555,6 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		}
 		return ctx.Err()
 	}
-	if mode == FontSubset {
-		return e.processSubsetFonts(ctx, progress)
-	}
 	if err := progress("prepare", 0, 0); err != nil {
 		return nil, err
 	}
@@ -565,8 +563,13 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		return nil, err
 	}
 	defer reader.Close()
+	type fontDocKey struct {
+		doc int
+		id  string
+	}
 	var report []FontChange
 	var externalFiles []string
+	newlyEmbedded := make(map[fontDocKey]bool)
 	changed := false
 	for document := range reader.DocumentCount() {
 		if err := progress("scan", document, reader.DocumentCount()); err != nil {
@@ -582,7 +585,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 			return !scan.duplicateIDs[id] && (mode == FontEmbed) == (scan.fonts[id].location != "")
 		})
 		total := 0
-		if document == reader.DocumentCount()-1 {
+		if document == reader.DocumentCount()-1 && mode != FontEmbed {
 			total = len(report) + len(ids)
 		}
 		for _, id := range ids {
@@ -593,7 +596,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 			if err := progress("fonts", len(report), total); err != nil {
 				return nil, err
 			}
-			item := FontChange{Document: document, ID: id, Name: declaration.font.FontName}
+			item := FontChange{DocumentIndex: document, ID: id, Name: declaration.font.FontName}
 			change, err := e.prepareFontBinding(ctx, scan, id, mode, FontFile{}, 0, pending.files)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -615,13 +618,29 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 			}
 			if item.Changed {
 				changed = true
-				if mode == FontExternal {
+				if mode == FontEmbed {
+					newlyEmbedded[fontDocKey{doc: document, id: id}] = true
+				} else if mode == FontExternal {
 					externalFiles = append(externalFiles, declaration.location)
 				}
 			}
 		}
 		if err := pending.apply(ctx, scan); err != nil {
 			return nil, err
+		}
+	}
+	if mode == FontEmbed {
+		subsetChanges, subsetChanged, err := e.subsetEmbeddedFontsInReader(ctx, reader, func(doc int, id string) bool {
+			return newlyEmbedded[fontDocKey{doc: doc, id: id}]
+		}, progress, len(report))
+		if err != nil {
+			return nil, err
+		}
+		if len(subsetChanges) != 0 {
+			report = append(report, subsetChanges...)
+		}
+		if subsetChanged {
+			changed = true
 		}
 	}
 	if err := progress("fonts", len(report), len(report)); err != nil {
@@ -639,76 +658,64 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 	return report, err
 }
 
-// processSubsetFonts 按全包实际用字裁剪未受签名保护的内嵌字体并记录变更报告
-// 入参: ctx 取消Context, progress 阶段进度回调
-// 返回: []FontChange 字体处理结果, error 取消、后端或包结构错误
-func (e *Editor) processSubsetFonts(ctx context.Context, progress func(stage string, completed, total int) error) ([]FontChange, error) {
-	if e.backends.FontResources == nil {
-		return nil, ErrBackendUnavailable
-	}
-	if err := progress("prepare", 0, 0); err != nil {
-		return nil, err
-	}
-	reader, err := e.Reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
+// subsetEmbeddedFontsInReader 按全包实际用字裁剪快照中可安全裁剪的内嵌字体，跳过已汇报的新嵌入记录
+// 入参: ctx 取消Context, reader 包快照, skipReport 是否跳过变更项汇报回调, progress 阶段进度回调, reported 已汇报总数
+// 返回: []FontChange 新增裁剪记录, bool 是否有字体文件被缩小, error 取消或结构错误
+func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader, skipReport func(doc int, id string) bool, progress func(stage string, completed, total int) error, reported int) ([]FontChange, bool, error) {
 	protectedFiles, sigErr := reader.signatureReferenceFiles(ctx, -1)
-	sigSafe := true
 	if sigErr != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
-		sigSafe = false
+		return nil, false, nil
 	}
 	var versionProtected map[string]bool
-	versionSafe := true
 	if reader.packageVersioned() {
 		var verErr error
 		versionProtected, verErr = reader.versionPreservedFiles(ctx)
 		if verErr != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, false, ctx.Err()
 			}
-			versionSafe = false
+			return nil, false, nil
 		}
 	}
 	read := func(name string) ([]byte, error) { return reader.readFileViewContext(ctx, name) }
 	refs, resources, references, safe, err := scanEditorResources(ctx, reader, reader.files, nil, maps.Clone(reader.fileNames), editorProgress(nil), true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var usage map[string]*editorFontUsage
-	if safe {
-		scoped, scopeErr := resourceReferenceScopes(ctx, refs.documents, resources, references, "")
-		if scopeErr != nil {
-			return nil, scopeErr
+	if !safe || refs.fontUnsafe {
+		return nil, false, nil
+	}
+	scoped, scopeErr := resourceReferenceScopes(ctx, refs.documents, resources, references, "")
+	if scopeErr != nil {
+		return nil, false, scopeErr
+	}
+	if scoped == nil {
+		return nil, false, nil
+	}
+	usage, err := resourceFontUsageWithResolver(ctx, resources, scoped, read, reader.resolvePackagePath)
+	if err != nil {
+		return nil, false, err
+	}
+	markUnsafe := func(name string) {
+		if font := usage[reader.resolvePackagePath(name)]; font != nil {
+			font.unsafe = true
 		}
-		if scoped != nil {
-			usage, err = resourceFontUsageWithResolver(ctx, resources, scoped, read, reader.resolvePackagePath)
-			if err != nil {
-				return nil, err
+		if font := usage[name]; font != nil {
+			font.unsafe = true
+		}
+	}
+	for _, source := range references {
+		for name := range source.files {
+			if !source.versions[name] {
+				markUnsafe(name)
 			}
-			markUnsafe := func(name string) {
-				if font := usage[reader.resolvePackagePath(name)]; font != nil {
-					font.unsafe = true
-				}
-				if font := usage[name]; font != nil {
-					font.unsafe = true
-				}
-			}
-			for _, source := range references {
-				for name := range source.files {
-					if !source.versions[name] {
-						markUnsafe(name)
-					}
-				}
-				for _, definition := range source.definitions {
-					for name := range definition.files {
-						markUnsafe(name)
-					}
-				}
+		}
+		for _, definition := range source.definitions {
+			for name := range definition.files {
+				markUnsafe(name)
 			}
 		}
 	}
@@ -717,126 +724,81 @@ func (e *Editor) processSubsetFonts(ctx context.Context, progress func(stage str
 		scan     *editorFontDocument
 	}
 	scans := make([]docFontScan, 0, reader.DocumentCount())
-	nonUnicodeLoc := make(map[string]bool)
 	for document := range reader.DocumentCount() {
-		if err := progress("scan", document, reader.DocumentCount()); err != nil {
-			return nil, err
-		}
-		scan, err := scanEditorFonts(ctx, reader, document)
+		scan, err := scanEditorFontFilesMode(ctx, reader, document, nil, false, nil)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		scans = append(scans, docFontScan{document: document, scan: scan})
-		for _, decl := range scan.fonts {
-			if decl.location == "" {
-				continue
-			}
-			if decl.font.Charset != "" && !strings.EqualFold(decl.font.Charset, "unicode") {
-				cleanLoc := reader.resolvePackagePath(decl.location)
-				if cleanLoc == "" {
-					cleanLoc = cleanPackagePath(decl.location)
-				}
-				nonUnicodeLoc[cleanLoc] = true
-			}
-		}
 	}
-	type subsetOutcome struct {
-		changed bool
-		reason  string
+	type subsetFileOutcome struct {
+		shrunk bool
+		reason string
 	}
-	processed := make(map[string]subsetOutcome)
-	var report []FontChange
+	processed := make(map[string]subsetFileOutcome)
+	var extra []FontChange
 	changed := false
 	for _, entry := range scans {
 		ids := slices.Sorted(maps.Keys(entry.scan.fonts))
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			decl := entry.scan.fonts[id]
-			if decl.location == "" {
+			if decl.location == "" || entry.scan.duplicateIDs[id] {
 				continue
 			}
 			cleanLoc := reader.resolvePackagePath(decl.location)
 			if cleanLoc == "" {
 				cleanLoc = cleanPackagePath(decl.location)
 			}
-			item := FontChange{Document: entry.document, ID: id, Name: decl.font.FontName}
-			if prev, done := processed[cleanLoc]; done {
-				item.Changed = prev.changed
-				item.Reason = prev.reason
-				report = append(report, item)
-				continue
-			}
-			outcome := subsetOutcome{}
-			switch {
-			case !sigSafe || protectedFiles[cleanLoc] || protectedFiles[cleanPackagePath(decl.location)]:
-				outcome.reason = "font is protected by digital signature"
-			case !versionSafe || versionProtected[cleanLoc] || versionProtected[cleanPackagePath(decl.location)]:
-				outcome.reason = "font is referenced by historical version"
-			case nonUnicodeLoc[cleanLoc]:
-				outcome.reason = "non-unicode font cannot be subset"
-			case usage == nil:
-				outcome.reason = "font references include unsupported content"
-			default:
-				fontUsage := usage[cleanLoc]
-				if fontUsage == nil {
-					fontUsage = usage[cleanPackagePath(decl.location)]
-				}
-				if fontUsage == nil || fontUsage.unsafe || len(fontUsage.chars)+len(fontUsage.glyphs) == 0 {
-					outcome.reason = "font usage cannot be safely determined"
-				} else {
-					data, readErr := read(cleanLoc)
-					if readErr != nil {
-						if ctx.Err() != nil {
-							return nil, ctx.Err()
-						}
-						outcome.reason = readErr.Error()
-					} else if bytes.HasPrefix(data, []byte("ttcf")) {
-						outcome.reason = "font collection cannot be subset in place"
-					} else {
-						chars := slices.Sorted(maps.Keys(fontUsage.chars))
-						glyphs := slices.Sorted(maps.Keys(fontUsage.glyphs))
-						candidate, subErr := e.backends.FontResources.SubsetSourceFont(data, FontUsage{Characters: chars, Glyphs: glyphs})
-						if subErr != nil {
+			outcome, done := processed[cleanLoc]
+			if !done {
+				if !protectedFiles[cleanLoc] && !protectedFiles[cleanPackagePath(decl.location)] && !versionProtected[cleanLoc] && !versionProtected[cleanPackagePath(decl.location)] {
+					fontUsage := usage[cleanLoc]
+					if fontUsage == nil {
+						fontUsage = usage[cleanPackagePath(decl.location)]
+					}
+					if fontUsage != nil && !fontUsage.unsafe && len(fontUsage.chars)+len(fontUsage.glyphs) != 0 {
+						data, readErr := read(cleanLoc)
+						if readErr != nil {
 							if ctx.Err() != nil {
-								return nil, ctx.Err()
+								return nil, false, ctx.Err()
 							}
-							outcome.reason = subErr.Error()
-						} else if len(candidate) > 0 && len(candidate) < len(data) {
-							if reader.files == nil {
-								reader.files = make(map[string][]byte)
+							outcome.reason = readErr.Error()
+						} else if !bytes.HasPrefix(data, []byte("ttcf")) {
+							chars := slices.Sorted(maps.Keys(fontUsage.chars))
+							glyphs := slices.Sorted(maps.Keys(fontUsage.glyphs))
+							candidate, subErr := e.backends.FontResources.SubsetSourceFont(data, FontUsage{Characters: chars, Glyphs: glyphs})
+							if subErr != nil {
+								if ctx.Err() != nil {
+									return nil, false, ctx.Err()
+								}
+								outcome.reason = subErr.Error()
+							} else if len(candidate) > 0 && len(candidate) < len(data) {
+								if reader.files == nil {
+									reader.files = make(map[string][]byte)
+								}
+								reader.files[cleanLoc] = candidate
+								outcome.shrunk = true
+								changed = true
 							}
-							reader.files[cleanLoc] = candidate
-							outcome.changed = true
-							changed = true
-						} else {
-							outcome.reason = "font already minimal"
 						}
 					}
 				}
+				processed[cleanLoc] = outcome
 			}
-			processed[cleanLoc] = outcome
-			item.Changed = outcome.changed
-			item.Reason = outcome.reason
-			report = append(report, item)
-			if err := progress("fonts", len(report), 0); err != nil {
-				return nil, err
+			if (outcome.shrunk || outcome.reason != "") && (skipReport == nil || !skipReport(entry.document, id)) {
+				extra = append(extra, FontChange{DocumentIndex: entry.document, ID: id, Name: decl.font.FontName, Changed: outcome.shrunk, Reason: outcome.reason})
+				if progress != nil {
+					if err := progress("fonts", reported+len(extra), 0); err != nil {
+						return nil, false, err
+					}
+				}
 			}
 		}
 	}
-	if err := progress("fonts", len(report), len(report)); err != nil {
-		return nil, err
-	}
-	if changed {
-		if err := progress("commit", 0, 1); err != nil {
-			return nil, err
-		}
-		if err := e.commitResourceSnapshotWithCompaction(ctx, reader, true); err != nil {
-			return nil, err
-		}
-	}
-	return report, nil
+	return extra, changed, nil
 }
 
 // apply 合并同一文档的XML修改，再统一隔离其他文档及版本使用的文件
@@ -1121,11 +1083,11 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 	}
 	reader := scan.fontReader
 	if reader == nil {
-		resources := e.runtimeResources
+		resources := e.runtime
 		if resources == nil {
-			resources = scan.reader.resources
+			resources = scan.reader.runtime
 		}
-		reader = &Reader{zip: scan.reader.zip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, resources: resources, compatibility: e.compatibility}
+		reader = &Reader{zip: scan.reader.zip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, runtime: resources, compatibility: e.compatibility}
 		if scan.index == scan.reader.documentIndex {
 			reader.selectedVersion = scan.reader.selectedVersion
 		}
@@ -1182,15 +1144,15 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 	if sourceFile == nil {
 		sourceFile = e.sourceFile
 	}
-	resources := e.runtimeResources
+	resources := e.runtime
 	if resources == nil {
-		resources = reader.resources
+		resources = reader.runtime
 	}
 	pdfDest := e.pdfDestinations.clone()
 	if pdfDest == nil {
 		pdfDest = reader.pdfDestinations.clone()
 	}
-	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, resources: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1205,30 +1167,9 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 	if err := next.retainPendingResources(ctx, e); err != nil {
 		return err
 	}
-	hasMaterializedFont := false
-	for _, resource := range e.resources {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if resource.font == nil || resource.font.FontFile == "" || !clean.fileNames[resource.name] {
-			continue
-		}
-		hasMaterializedFont = true
-		if slices.ContainsFunc(next.resources, func(item editorResource) bool { return item.font != nil && item.font.ID == resource.font.ID }) {
-			continue
-		}
-		data, readErr := clean.readFileViewContext(ctx, resource.name)
-		if readErr != nil {
-			return readErr
-		}
-		cloned := editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font), subset: resource.subset}
-		if e.source == nil || !e.source.reader.fileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
-			cloned.drawSource = editorSessionNewFontMark
-		}
-		next.resources = append(next.resources, cloned)
-		if parsed := e.fonts[resource.font.ID]; parsed != nil && bytes.Equal(parsed.Data, data) {
-			next.fonts[resource.font.ID] = parsed
-		}
+	hasMaterializedFont, err := next.retainMaterializedFonts(ctx, e)
+	if err != nil {
+		return err
 	}
 	if err := next.retainLoadedStates(ctx, e); err != nil {
 		return err
@@ -1556,7 +1497,7 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 		state.clearFontResourceCache()
 	}
 	state.backends, state.fontDirs, state.fontFS = e.backends, e.fontDirs, e.fontFS
-	state.SetResources(e.runtimeResources)
+	state.SetRuntime(e.runtime)
 	state.encryption, state.encHold, state.output, state.OnWriteProgress = e.encryption, e.encHold, e.output, e.OnWriteProgress
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile
 	state.fontRenderer, state.fontSourcesCache = nil, nil

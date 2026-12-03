@@ -326,7 +326,7 @@ func (r *Reader) InvoiceCapabilities(ctx context.Context, source InvoiceSource, 
 					return result, err
 				}
 				_, fieldErr := invoiceBindingValue(report.Invoices[index], binding)
-				object, objectErr := editor.Object(binding.Page, binding.ObjectID)
+				object, objectErr := editor.Object(binding.PageIndex, binding.ObjectID)
 				if fieldErr != nil || objectErr != nil || object.Type != "TextObject" {
 					result.Sync = false
 					result.Reasons["sync"] = "票面关联字段或图元已失效"
@@ -427,7 +427,7 @@ func (r *Reader) CheckInvoiceAppearance(ctx context.Context, source InvoiceSourc
 		if err != nil {
 			return nil, err
 		}
-		object, err := editor.Object(binding.Page, binding.ObjectID)
+		object, err := editor.Object(binding.PageIndex, binding.ObjectID)
 		if err != nil || object.Type != "TextObject" {
 			issues = append(issues, InvoiceIssue{Code: "appearance-missing", Message: "bound text object is missing", Source: source, Field: binding.Field})
 			continue
@@ -666,7 +666,7 @@ func (e *Editor) UpdateInvoice(ctx context.Context, source InvoiceSource, digest
 		pages := make(map[string]string)
 		for _, entry := range entries {
 			for i, binding := range entry.bindings {
-				page, err := next.Page(binding.Page)
+				page, err := next.Page(binding.PageIndex)
 				if err != nil {
 					return err
 				}
@@ -708,7 +708,7 @@ func (e *Editor) UpdateInvoice(ctx context.Context, source InvoiceSource, digest
 				if page < 0 {
 					return fmt.Errorf("invoice appearance page no longer exists")
 				}
-				entry.bindings[i].Page = page
+				entry.bindings[i].PageIndex = page
 			}
 			if synchronize {
 				if err := invoiceBindingCoverage(previous.Invoices[entry.record.Invoice], report.Invoices[entry.record.Invoice], originalBindings); err != nil {
@@ -938,11 +938,11 @@ func (e *Editor) SetInvoiceBindings(ctx context.Context, source InvoiceSource, i
 			if _, err := invoiceBindingValue(report.Invoices[index], binding); err != nil {
 				return err
 			}
-			page, err := next.Page(binding.Page)
+			page, err := next.Page(binding.PageIndex)
 			if err != nil {
 				return err
 			}
-			object, err := next.Object(binding.Page, binding.ObjectID)
+			object, err := next.Object(binding.PageIndex, binding.ObjectID)
 			if err != nil {
 				return err
 			}
@@ -1181,7 +1181,7 @@ func (r *Reader) invoiceBindings(ctx context.Context, source InvoiceSource, dige
 			if page == 0 {
 				return nil, fmt.Errorf("invoice appearance page not found")
 			}
-			binding.Page, binding.ObjectID = page-1, ref.References[0].ObjectIDs[0]
+			binding.PageIndex, binding.ObjectID = page-1, ref.References[0].ObjectIDs[0]
 			entry.bindings = append(entry.bindings, binding)
 		}
 		entries = append(entries, entry)
@@ -1257,7 +1257,7 @@ func (e *Editor) markInvoicePages(ctx context.Context, source InvoiceSource, ind
 	entry := entries[position]
 	var ids []string
 	for _, binding := range entry.bindings {
-		page, err := e.Page(binding.Page)
+		page, err := e.Page(binding.PageIndex)
 		if err != nil {
 			return err
 		}
@@ -1331,7 +1331,7 @@ func (e *Editor) rebuildInvoicePages(ctx context.Context, invoice Invoice, entry
 		return err
 	}
 	for i := range bindings {
-		bindings[i].Page = indexes[0] + bindings[i].Page - first
+		bindings[i].PageIndex = indexes[0] + bindings[i].PageIndex - first
 	}
 	root, err := e.invoiceBindingRoot(entry.record, bindings)
 	if err != nil {
@@ -1364,7 +1364,7 @@ func (e *Editor) invoiceBindingRoot(record invoiceBindingRecord, bindings []Invo
 	}
 	root := StructureNode{Name: "Invoice", Namespace: invoiceNamespace, Text: string(encoded)}
 	for _, binding := range bindings {
-		page, err := e.Page(binding.Page)
+		page, err := e.Page(binding.PageIndex)
 		if err != nil {
 			return StructureNode{}, err
 		}

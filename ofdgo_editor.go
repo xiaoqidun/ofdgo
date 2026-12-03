@@ -55,7 +55,7 @@ type Editor struct {
 	Info               DocInfo
 	pages              []PageContent
 	resources          []editorResource
-	runtimeResources   *Resources
+	runtime            *Runtime
 	pdfDestinations    *pdfDestinations
 	fonts              map[string]*FontResource
 	fontRegistration   editorFontRegistration
@@ -106,21 +106,22 @@ type Editor struct {
 
 // editorResource 文档内嵌资源
 type editorResource struct {
-	name         string
-	data         []byte
-	font         *Font
-	image        *MultiMedia
-	space        *ColorSpace
-	composite    string
-	vectorKey    [32]byte
-	vectorStates map[string]editorCompositeState
-	objectIDs    map[string]string
-	references   []string
-	usage        *editorVectorUsage
-	subset       *editorFontSubset
-	states       map[string]editorCompositeState
-	draw         *DrawParam
-	drawSource   string
+	name           string
+	data           []byte
+	font           *Font
+	image          *MultiMedia
+	space          *ColorSpace
+	composite      string
+	vectorKey      [32]byte
+	vectorStates   map[string]editorCompositeState
+	objectIDs      map[string]string
+	references     []string
+	usage          *editorVectorUsage
+	subset         *editorFontSubset
+	states         map[string]editorCompositeState
+	draw           *DrawParam
+	drawSource     string
+	upgradedSource bool
 }
 
 // editorResourceKey 资源内容和字体集合索引
@@ -133,13 +134,13 @@ type editorResourceKey struct {
 // NewEditor 创建空白文档，保存前至少添加一页
 // 返回: *Editor 文档编辑器
 func NewEditor() *Editor {
-	resources, _ := NewResources(ResourceOptions{})
+	resources, _ := NewRuntime(RuntimeOptions{})
 	var id [16]byte
 	rand.Read(id[:])
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
 	return &Editor{
-		runtimeResources: resources,
+		runtime: resources,
 		Info: DocInfo{
 			DocID:        hex.EncodeToString(id[:]),
 			CreationDate: time.Now().Format("2006-01-02"),
@@ -566,20 +567,20 @@ func (e *Editor) Backends() RenderBackends {
 	return e.backends
 }
 
-// SetResources 替换后续操作的资源策略，需与编辑操作串行调用
+// SetRuntime 替换后续操作的运行时调度与缓存策略，需与编辑操作串行调用
 // 已创建的阅读器和快照继续使用原策略，不修改文档或撤销记录
-// 入参: resources 共享策略，nil使用默认策略
-func (e *Editor) SetResources(resources *Resources) {
+// 入参: runtime 共享运行时策略，nil使用默认策略
+func (e *Editor) SetRuntime(runtime *Runtime) {
 	if e == nil {
 		return
 	}
-	if resources == nil {
-		resources, _ = NewResources(ResourceOptions{})
+	if runtime == nil {
+		runtime, _ = NewRuntime(RuntimeOptions{})
 	}
-	if resources == e.runtimeResources {
+	if runtime == e.runtime {
 		return
 	}
-	e.runtimeResources = resources
+	e.runtime = runtime
 	if e.snapshotArchive != nil {
 		if e.snapshotArchive.retained != nil {
 			e.snapshotArchive.retained.clear()
@@ -589,15 +590,15 @@ func (e *Editor) SetResources(resources *Resources) {
 		e.snapshotArchive = nil
 	}
 	e.fontRenderer = nil
-	e.fontSourcesCache = newFontSourceCache(resources)
+	e.fontSourcesCache = newFontSourceCache(runtime)
 	e.validatedPaths = nil
 	if e.source != nil {
 		source := *e.source
 		e.source = &source
 		e.source.reader = cloneEditorReader(e.source.reader)
-		e.source.reader.resources = resources
-		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](resources, 16<<20)
-		e.source.reader.stampSealCache = newStampSealCache(resources)
+		e.source.reader.runtime = runtime
+		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](runtime, 16<<20)
+		e.source.reader.stampSealCache = newStampSealCache(runtime)
 	}
 }
 
@@ -1338,7 +1339,7 @@ func (e *Editor) imageAlreadyOptimized(hash [32]byte, options CompressionOptions
 // 返回: *Renderer 度量器
 func (e *Editor) newRenderer(reader *Reader) *Renderer {
 	if e.fontSourcesCache == nil {
-		e.fontSourcesCache = newFontSourceCache(e.runtimeResources)
+		e.fontSourcesCache = newFontSourceCache(e.runtime)
 	}
 	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), WithRenderBackends(e.backends), WithRenderCompatibility(e.compatibility))
 	renderer.fontSourcesCache = e.fontSourcesCache.child()
@@ -1757,7 +1758,7 @@ func (v *editorValidation) creationPath(value string) error {
 // 返回: *renderCache[string, bool] 校验缓存
 func (e *Editor) pathValidationCache() *renderCache[string, bool] {
 	if e.validatedPaths == nil {
-		e.validatedPaths = resourceCache[string, bool](e.runtimeResources, 8<<20)
+		e.validatedPaths = resourceCache[string, bool](e.runtime, 8<<20)
 	}
 	return e.validatedPaths
 }

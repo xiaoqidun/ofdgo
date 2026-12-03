@@ -715,7 +715,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		copied.encHold = nil
 		copied.files = files
 		copied.fileNames = fileNames
-		copied.resources = e.runtimeResources
+		copied.runtime = e.runtime
 		copied.pageHeaderCache = maps.Clone(base.reader.pageHeaderCache)
 		for _, name := range dirtyPageHeaders {
 			delete(copied.pageHeaderCache, name)
@@ -1079,20 +1079,20 @@ func restoreBaseResources(current, target []editorResource) []editorResource {
 
 // alignSourceResources 在撤销或重做恢复源快照后对齐运行时共享资源策略
 func (e *Editor) alignSourceResources() {
-	if e.source == nil || e.source.reader == nil || e.source.reader.resources == e.runtimeResources {
+	if e.source == nil || e.source.reader == nil || e.source.reader.runtime == e.runtime {
 		return
 	}
 	if e.source.reader == e.ownedReader {
-		e.source.reader.resources = e.runtimeResources
-		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtimeResources, 16<<20)
-		e.source.reader.stampSealCache = newStampSealCache(e.runtimeResources)
+		e.source.reader.runtime = e.runtime
+		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtime, 16<<20)
+		e.source.reader.stampSealCache = newStampSealCache(e.runtime)
 		return
 	}
 	source := *e.source
 	source.reader = cloneEditorReader(source.reader)
-	source.reader.resources = e.runtimeResources
-	source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtimeResources, 16<<20)
-	source.reader.stampSealCache = newStampSealCache(e.runtimeResources)
+	source.reader.runtime = e.runtime
+	source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtime, 16<<20)
+	source.reader.stampSealCache = newStampSealCache(e.runtime)
 	e.source = &source
 }
 
@@ -1114,7 +1114,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 		}
 		files[name] = data
 	}
-	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, resources: e.runtimeResources, compatibility: base.reader.compatibility}
+	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return err
 	}

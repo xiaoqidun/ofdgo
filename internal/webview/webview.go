@@ -73,7 +73,7 @@ type host struct {
 	engineStops    map[string]func() bool
 	closingEngines map[string]*engineClose
 	conversionPool *ofdgo.ConversionPool
-	resources      *ofdgo.Resources
+	runtime        *ofdgo.Runtime
 	cancels        map[string]context.CancelFunc
 	batchResults   map[string]any
 	batchOutputs   map[string]batchOutput
@@ -250,12 +250,12 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	if memory := conversionMemory; memory != nil {
 		cacheBytes = max(32<<20, memory()/8)
 	}
-	h.resources, err = ofdgo.NewResources(ofdgo.ResourceOptions{CacheBytes: cacheBytes, AvailableMemory: conversionMemory})
+	h.runtime, err = ofdgo.NewRuntime(ofdgo.RuntimeOptions{CacheBytes: cacheBytes, AvailableMemory: conversionMemory})
 	if err != nil {
 		files.close()
 		return err
 	}
-	h.conversionPool = h.resources.ConversionPool()
+	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
 	bindings := make(map[string]guigo.HandlerFunc)
 	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "appearance", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
@@ -1919,7 +1919,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		engine.RenderParallelism = parallelism
 		engine.ConversionPool = h.conversionPool
-		engine.Resources = h.resources
+		engine.Runtime = h.runtime
 		engine.OpenWriter = h.openWriter
 		engine.ReserveOutput = h.reserveOutput
 		engine.CleanupOutput = h.cleanupOutput
@@ -2894,8 +2894,8 @@ func (h *host) close() {
 	if h.svgStreams != nil {
 		h.svgStreams.close()
 	}
-	if h.resources != nil {
-		h.resources.Clear()
+	if h.runtime != nil {
+		h.runtime.Clear()
 	}
 	_ = h.files.close()
 }
