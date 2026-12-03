@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !js || !wasm
+//go:build (windows && amd64) || (linux && !android && (amd64 || arm64))
 
 package webview
 
@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xiaoqidun/guigo"
@@ -66,6 +67,7 @@ type host struct {
 	themePath      string
 	mu             sync.Mutex
 	window         *guigo.Window
+	windowReady    chan struct{}
 	files          *fileStore
 	docResources   *docResourceStore
 	svgStreams     *svgStreamStore
@@ -202,7 +204,7 @@ type committedFileWriter struct {
 // 入参: ctx 运行Context, paths 初始文件路径, dataDir 浏览器数据目录
 // 返回: error 启动或运行错误
 func Run(ctx context.Context, paths []string, dataDir string) error {
-	options, err := windowOptions(dataDir)
+	appOptions, winOptions, err := hostOptions(dataDir)
 	if err != nil {
 		return err
 	}
@@ -213,20 +215,20 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 			return err
 		}
 	}
-	h := &host{pendingPaths: paths, themePath: filepath.Join(options.UserDataDir, "appearance.json")}
+	h := &host{pendingPaths: paths, themePath: filepath.Join(appOptions.UserDataDir, "appearance.json"), windowReady: make(chan struct{})}
 	if err := h.loadTheme(); err != nil {
 		return err
 	}
-	options.TitleBarColors = themeColors(h.theme.Dark)
-	options.WindowMaterial = windowMaterial(h.theme.Material)
+	winOptions.TitleBarColors = themeColors(h.theme.Dark)
+	winOptions.WindowMaterial = windowMaterial(h.theme.Material)
 	data, err := json.Marshal(paths)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(options.UserDataDir, 0700); err != nil {
+	if err := os.MkdirAll(appOptions.UserDataDir, 0700); err != nil {
 		return err
 	}
-	key, err := instanceDirectory(options.UserDataDir)
+	key, err := instanceDirectory(appOptions.UserDataDir)
 	if err != nil {
 		return err
 	}
@@ -235,7 +237,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 		return err
 	}
 	defer instance.Close()
-	options.Instance = instance
+	appOptions.Instance = instance
 	files, err := newFileStore()
 	if err != nil {
 		return err
@@ -246,10 +248,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	h.engines = make(map[string]*webui.NativeEngine)
 	h.cancels = make(map[string]context.CancelFunc)
 	h.fontFiles = make(map[string]string)
-	cacheBytes := int64(256 << 20)
-	if memory := conversionMemory; memory != nil {
-		cacheBytes = max(32<<20, memory()/8)
-	}
+	cacheBytes := max(int64(32<<20), conversionMemory()/8)
 	h.runtime, err = ofdgo.NewRuntime(ofdgo.RuntimeOptions{CacheBytes: cacheBytes, AvailableMemory: conversionMemory})
 	if err != nil {
 		files.close()
@@ -261,35 +260,71 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "appearance", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
 	}
-	options.Handler = h.httpHandler()
-	options.ResourceHandler = h.resource
-	options.Bindings = bindings
-	options.OnReady = func(window *guigo.Window) {
-		h.mu.Lock()
-		h.window = window
-		h.mu.Unlock()
+	winOptions.Handler = h.httpHandler()
+	winOptions.ResourceHandler = h.resource
+	winOptions.Bindings = bindings
+	winOptions.OnDrop = h.openPaths
+	winOptions.OnTitleBarChanged = func(info guigo.TitleBarInfo) {
+		h.emit("ofdgo.window", info)
 	}
-	options.OnClose = func() {
+	winOptions.OnClosing = func(ctx context.Context) bool {
+		return h.handleClosing()
+	}
+	winOptions.OnError = func(err error) {
+		h.emit("ofdgo.error", err.Error())
+	}
+	var readyOnce sync.Once
+	signalReady := func() { readyOnce.Do(func() { close(h.windowReady) }) }
+	defer signalReady()
+	markClosed := func() {
 		h.launchMu.Lock()
 		h.launchClosed = true
-		h.launchMu.Unlock()
 		h.mu.Lock()
+		h.window = nil
 		for _, cancel := range h.cancels {
 			cancel()
 		}
 		h.mu.Unlock()
+		signalReady()
+		h.launchMu.Unlock()
 	}
-	options.OnDrop = h.openPaths
-	options.OnTitleBarChanged = func(info guigo.TitleBarInfo) {
-		h.emit("ofdgo.window", info)
+	var startErr atomic.Value
+	appOptions.OnReady = func(app *guigo.App) {
+		defer signalReady()
+		winOptions.OnClose = func() {
+			markClosed()
+			_ = app.Quit()
+		}
+		window, err := app.NewWindow(ctx, winOptions)
+		if err != nil {
+			startErr.Store(err)
+			signalReady()
+			_ = app.Quit()
+			return
+		}
+		h.launchMu.Lock()
+		if !h.launchClosed {
+			h.mu.Lock()
+			h.window = window
+			h.mu.Unlock()
+		}
+		signalReady()
+		if !h.launchClosed {
+			_ = h.flushLaunch()
+		}
+		h.launchMu.Unlock()
 	}
-	options.OnClosing = func(ctx context.Context) bool {
-		return h.handleClosing()
-	}
-	options.OnError = func(err error) {
+	appOptions.OnError = func(err error) {
 		h.emit("ofdgo.error", err.Error())
 	}
-	return guigo.Run(ctx, options)
+	appOptions.OnClose = markClosed
+	if err := guigo.Run(ctx, appOptions); err != nil {
+		return err
+	}
+	if v := startErr.Load(); v != nil {
+		return v.(error)
+	}
+	return nil
 }
 
 // httpHandler 创建桌面端内置HTTP处理器
@@ -921,10 +956,10 @@ func dialogError(err error) error {
 	return err
 }
 
-// windowOptions 创建原生窗口配置
+// hostOptions 创建应用宿主及主窗口配置
 // 入参: dataDir 自定义浏览器数据目录
-// 返回: guigo.Options 窗口配置, error 配置错误
-func windowOptions(dataDir string) (guigo.Options, error) {
+// 返回: guigo.AppOptions 应用配置, guigo.WindowOptions 窗口配置, error 配置错误
+func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) {
 	appID := "ofdgo"
 	cacheName := appID
 	if runtime.GOOS == "windows" {
@@ -934,33 +969,36 @@ func windowOptions(dataDir string) (guigo.Options, error) {
 	if dataDir == "" {
 		cache, err := os.UserCacheDir()
 		if err != nil {
-			return guigo.Options{}, err
+			return guigo.AppOptions{}, guigo.WindowOptions{}, err
 		}
 		dataDir = filepath.Join(cache, cacheName)
 	}
 	dataDir, err := filepath.Abs(dataDir)
 	if err != nil {
-		return guigo.Options{}, err
+		return guigo.AppOptions{}, guigo.WindowOptions{}, err
 	}
 	icon, err := webuiassets.NativeFS.ReadFile("ofdgo.png")
 	if err != nil {
-		return guigo.Options{}, err
+		return guigo.AppOptions{}, guigo.WindowOptions{}, err
 	}
-	return guigo.Options{
-		AppID:          appID,
+	appOptions := guigo.AppOptions{
+		AppID:       appID,
+		UserDataDir: dataDir,
+		Icon:        icon,
+	}
+	winOptions := guigo.WindowOptions{
 		Title:          "OFDGo - OFD编辑器",
 		TitleBar:       guigo.TitleBarContent,
 		TitleBarColors: themeColors(guigo.SystemDark()),
 		WindowMaterial: guigo.WindowSolid,
-		Icon:           icon,
 		Width:          1440,
 		Height:         900,
 		MinWidth:       360,
 		MinHeight:      240,
 		Center:         true,
 		Maximized:      true,
-		UserDataDir:    dataDir,
-	}, nil
+	}
+	return appOptions, winOptions, nil
 }
 
 // get 查询缓存并在命中时刷新最近使用顺序
@@ -1740,6 +1778,18 @@ func (h *host) serveMemoryResource(w http.ResponseWriter, r *http.Request) bool 
 	return false
 }
 
+// waitWindow 等待主窗口句柄就绪并返回当前窗口
+// 返回: *guigo.Window 窗口句柄
+func (h *host) waitWindow() *guigo.Window {
+	if h.windowReady != nil {
+		<-h.windowReady
+	}
+	h.mu.Lock()
+	window := h.window
+	h.mu.Unlock()
+	return window
+}
+
 // emit 发送当前窗口事件
 // 入参: name 事件名称, value 事件数据
 func (h *host) emit(name string, value any) {
@@ -1750,9 +1800,7 @@ func (h *host) emit(name string, value any) {
 // 入参: name 事件名称, value 事件数据
 // 返回: error 投递错误
 func (h *host) emitError(name string, value any) error {
-	h.mu.Lock()
-	w := h.window
-	h.mu.Unlock()
+	w := h.waitWindow()
 	if w == nil {
 		return guigo.ErrClosed
 	}
@@ -1860,11 +1908,15 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	case "appearance":
 		return nil, h.setTheme(applicationTheme{Mode: text("mode"), Dark: flag("dark"), Material: text("material")})
 	case "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print":
-		h.mu.Lock()
-		window := h.window
-		h.mu.Unlock()
-		if window == nil {
-			return nil, fmt.Errorf("窗口尚未就绪")
+		if name == "print.printers" {
+			return guigo.ListPrinters(ctx)
+		}
+		var window *guigo.Window
+		if name != "print.query" {
+			window = h.waitWindow()
+			if window == nil {
+				return nil, fmt.Errorf("窗口尚未就绪")
+			}
 		}
 		if name == "print.capabilities" {
 			return window.PrintCapabilities(ctx)
@@ -1875,9 +1927,6 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 				return nil, fmt.Errorf("打印对话框类型无效")
 			}
 			return nil, dialogError(window.ShowPrintDialog(ctx, kind))
-		}
-		if name == "print.printers" {
-			return window.ListPrinters(ctx)
 		}
 		if name == "print.properties" {
 			printer := strings.TrimSpace(text("printer"))
@@ -1894,7 +1943,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if err := json.Unmarshal(data, &options); err != nil {
 			return nil, err
 		}
-		profile, err := window.QueryPrinter(ctx, options)
+		profile, err := guigo.QueryPrinter(ctx, options)
 		if err != nil {
 			return nil, err
 		}
@@ -1912,11 +1961,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return nil, err
 		}
 		engine := webui.NewNativeEngine(func(token string) (io.ReaderAt, int64, error) { return h.files.resolveHolder(id, token) })
-		parallelism, cacheBytes := max(2, runtime.GOMAXPROCS(0)), int64(engineCacheMaxBytes)
-		if memory := conversionMemory; memory != nil {
-			available := memory()
-			cacheBytes = min(int64(engineCacheMaxBytes), max(64<<20, available/16))
-		}
+		parallelism, cacheBytes := max(2, runtime.GOMAXPROCS(0)), min(int64(engineCacheMaxBytes), max(int64(64<<20), conversionMemory()/16))
 		engine.RenderParallelism = parallelism
 		engine.ConversionPool = h.conversionPool
 		engine.Runtime = h.runtime
@@ -2124,9 +2169,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		return guigo.Result{Value: encoded, Discard: func() { h.discard(encoded) }}, nil
 	case "open", "save", "directory":
-		h.mu.Lock()
-		window := h.window
-		h.mu.Unlock()
+		window := h.waitWindow()
 		if window == nil {
 			return nil, fmt.Errorf("窗口尚未就绪")
 		}
@@ -2326,8 +2369,9 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		h.fontOnce.Do(h.readFonts)
 		return h.fonts, nil
 	case "title":
+		window := h.waitWindow()
 		h.mu.Lock()
-		window, closing := h.window, h.closeAllowed
+		closing := h.closeAllowed
 		h.mu.Unlock()
 		if window == nil || closing {
 			return nil, nil
@@ -2337,9 +2381,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		return nil, nil
 	case "window.info", "window.drag", "window.close":
-		h.mu.Lock()
-		window := h.window
-		h.mu.Unlock()
+		window := h.waitWindow()
 		if window == nil {
 			return nil, fmt.Errorf("窗口尚未就绪")
 		}

@@ -7,7 +7,7 @@ require (
 	github.com/emmansun/gmsm v0.45.4
 	github.com/go-text/typesetting v0.3.5
 	github.com/tdewolff/canvas v0.0.0-20261118111642-891200a8cf2b
-	github.com/xiaoqidun/guigo v1.0.1
+	github.com/xiaoqidun/guigo v1.1.0
 	github.com/xiaoqidun/j2kgo v1.0.7
 	github.com/xiaoqidun/jbig2 v1.1.13
 	github.com/xiaoqidun/jxrgo v1.0.0

@@ -12,27 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build windows && amd64
+//go:build !(windows && amd64) && !(linux && !android && (amd64 || arm64))
 
-package main
+package webview
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"syscall"
-	"unsafe"
 
-	"github.com/xiaoqidun/ofdgo/internal/webview"
+	"github.com/xiaoqidun/guigo"
 )
 
-func main() {
-	paths, dataDir := commandLine()
-	if err := webview.Run(context.Background(), paths, dataDir); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		message, _ := syscall.UTF16PtrFromString(err.Error())
-		title, _ := syscall.UTF16PtrFromString("OFDGo")
-		syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(message)), uintptr(unsafe.Pointer(title)), 0x10)
-		os.Exit(1)
-	}
+// Run 返回当前平台不支持桌面宿主的错误
+// 入参: ctx 运行Context, paths 初始文件路径, dataDir 浏览器数据目录
+// 返回: error 平台不支持错误
+func Run(ctx context.Context, paths []string, dataDir string) error {
+	return guigo.ErrUnsupportedPlatform
 }

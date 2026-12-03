@@ -60,8 +60,8 @@ github.com/tdewolff/parse/v2 v2.8.16 h1:bLk5svUOQRkW/Y2SJ+DeENSIkZBcTIkq+Atyv5D8
 github.com/tdewolff/parse/v2 v2.8.16/go.mod h1:XdsoSFThlVIRIajAuqz1evNY7bagZS8LBOPA3aVopwQ=
 github.com/tdewolff/test v1.0.12 h1:7F21DqIajswxuche0geHdrUZRCWE4oko4b7bcmkkrxk=
 github.com/tdewolff/test v1.0.12/go.mod h1:XPuWBzvdUzhCuxWO1ojpXsyzsA5bFoS3tO/Q3kFuTG8=
-github.com/xiaoqidun/guigo v1.0.1 h1:eGSaVt+/diRZaLACylOUUaBf4EvJBtc2JngZVwEc8Ak=
-github.com/xiaoqidun/guigo v1.0.1/go.mod h1:MGijSDIjEq5G5cgLpJTtcBX1I4ZvT9lFI6U5/2TzJ/A=
+github.com/xiaoqidun/guigo v1.1.0 h1:pileU61fgY1ownZSudOk5Zdsdr11hFtMl1/cHs/HYFE=
+github.com/xiaoqidun/guigo v1.1.0/go.mod h1:MGijSDIjEq5G5cgLpJTtcBX1I4ZvT9lFI6U5/2TzJ/A=
 github.com/xiaoqidun/j2kgo v1.0.7 h1:pwM2D8KdFw091FezVmW2FZv6HKbz3dTnhEsC0+zTvdQ=
 github.com/xiaoqidun/j2kgo v1.0.7/go.mod h1:DCwAfuDzCDYqUiAlZ7BDwigTjaXw7o9L1FtEma/D1aA=
 github.com/xiaoqidun/jbig2 v1.1.13 h1:WkvA2Yem6/bhD714MhvtMdhW3y+S0duCeaDLuYpMGSA=

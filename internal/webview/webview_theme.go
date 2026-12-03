@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !js || !wasm
+//go:build (windows && amd64) || (linux && !android && (amd64 || arm64))
 
 package webview
 
@@ -134,9 +134,7 @@ func (h *host) setTheme(value applicationTheme) (err error) {
 	}
 	h.themeMu.Lock()
 	defer h.themeMu.Unlock()
-	h.mu.Lock()
-	window := h.window
-	h.mu.Unlock()
+	window := h.waitWindow()
 	if window == nil {
 		return fmt.Errorf("窗口尚未就绪")
 	}
