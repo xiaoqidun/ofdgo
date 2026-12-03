@@ -40,10 +40,6 @@ const (
 	FormatOFD = "ofd"
 	// FormatPDF 表示PDF文档格式
 	FormatPDF = "pdf"
-	// FormatXPS 表示XPS 1.0文档格式
-	FormatXPS = "xps"
-	// FormatOXPS 表示OpenXPS文档格式
-	FormatOXPS = "oxps"
 	// FormatSVG 表示逐页SVG矢量格式
 	FormatSVG = "svg"
 	// FormatEPS 表示逐页EPS矢量格式
@@ -54,6 +50,10 @@ const (
 	FormatJPG = "jpg"
 	// FormatTXT 表示纯文本格式
 	FormatTXT = "txt"
+	// FormatXPS 表示XPS 1.0文档格式
+	FormatXPS = "xps"
+	// FormatOXPS 表示OpenXPS文档格式
+	FormatOXPS = "oxps"
 )
 
 // OutputFormat 描述文档输出格式，Paged表示逐页文件，Raster表示受DPI控制的位图
