@@ -199,7 +199,7 @@ func (s *xpsStreamSession) appendPageLinks(links []PageLink, xpsPage *xpsgo.Page
 	for _, link := range links {
 		uri := ""
 		if link.URI != "" {
-			if candidate := strings.TrimSpace(link.URI); candidate != "" && !strings.ContainsAny(candidate, "\r\n\t\x00") {
+			if candidate := strings.TrimSpace(link.URI); candidate != "" && !strings.ContainsAny(candidate, "\r\n\t\x00") && sanitizeXMLString(candidate) == candidate {
 				if u, uErr := url.Parse(candidate); uErr == nil && (u.Scheme != "" || strings.HasPrefix(candidate, "//")) {
 					uri = candidate
 				}

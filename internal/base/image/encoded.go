@@ -141,10 +141,16 @@ func (img *EncodedImage) ContentMeta() ([32]byte, string) {
 // ColorModel 返回显示像素的颜色模型，不解码像素
 // 返回: color.Model 颜色模型
 func (img *EncodedImage) ColorModel() color.Model {
-	if img.profile != nil || img.pngColor != nil || img.config.ColorModel == color.CMYKModel {
+	if img.NeedsColorTransform() {
 		return color.NRGBA64Model
 	}
 	return img.config.ColorModel
+}
+
+// NeedsColorTransform 判断图像解码显示时是否需要执行ICC、PNG色彩块或CMYK色彩空间转换
+// 返回: bool 是否需要色彩转换
+func (img *EncodedImage) NeedsColorTransform() bool {
+	return img.profile != nil || img.pngColor != nil || img.config.ColorModel == color.CMYKModel
 }
 
 // Bounds 返回图片范围，不解码像素

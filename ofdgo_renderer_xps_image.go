@@ -100,15 +100,13 @@ func (r *xpsPageRenderer) RenderImage(img image.Image, m canvas.Matrix) {
 func (s *xpsStreamSession) addImage(img image.Image, m canvas.Matrix) (xpsExportImage, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
-	if encoded, ok := img.(*EncodedImage); ok && s.compression.Mode != CompressionLossy {
+	if encoded, ok := img.(*EncodedImage); ok && s.compression.Mode != CompressionLossy && encoded.inner != nil && !encoded.inner.NeedsColorTransform() {
 		raw := encoded.Bytes()
-		if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw)); cfgErr == nil && cfg.ColorModel == encoded.ColorModel() {
-			if vbW, vbH, direct := xpsRawImageViewbox(raw, w, h); direct {
-				if expImg, rawErr := s.addRawImage(raw, vbW, vbH); rawErr == nil {
-					return expImg, nil
-				} else if s.ctx.Err() != nil {
-					return xpsExportImage{}, s.ctx.Err()
-				}
+		if vbW, vbH, direct := xpsRawImageViewbox(raw, w, h); direct {
+			if expImg, rawErr := s.addRawImage(raw, vbW, vbH); rawErr == nil {
+				return expImg, nil
+			} else if s.ctx.Err() != nil {
+				return xpsExportImage{}, s.ctx.Err()
 			}
 		}
 	}

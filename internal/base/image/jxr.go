@@ -38,14 +38,23 @@ func IsJXR(data []byte) bool {
 // 入参: _ 诊断记录
 func ignoreJXRWarning(_ jxrgo.Diagnostic) {}
 
+// JPEG XR 解码单图最大像素与工作内存预算上限
+const (
+	jxrMaxImagePixels uint64 = 128 << 20
+	jxrMaxMemoryBytes uint64 = 1 << 30
+)
+
+// jxrLimits 返回与OFD及XPS高清图像能力一致的JPEG XR解码资源上限
+// 返回: jxrgo.Limits 解码资源上限
+func jxrLimits() jxrgo.Limits {
+	return jxrgo.Limits{MaxPixels: jxrMaxImagePixels, MaxMemoryBytes: jxrMaxMemoryBytes}
+}
+
 // jxrDecodeOptions 构造带可选警告回调与并发上限的JPEG XR解码配置
 // 入参: workers 最大并发Goroutine数，0表示自动, warning 非标准恢复警告回调
-// 返回: *jxrgo.DecodeOptions 解码配置，全默认时返回nil
+// 返回: *jxrgo.DecodeOptions 解码配置
 func jxrDecodeOptions(workers int, warning func(jxrgo.Diagnostic)) *jxrgo.DecodeOptions {
-	if workers <= 0 && warning == nil {
-		return nil
-	}
-	return &jxrgo.DecodeOptions{Workers: workers, Warning: warning}
+	return &jxrgo.DecodeOptions{Workers: max(0, workers), Limits: jxrLimits(), Warning: warning}
 }
 
 // selectPrimaryJXR 定位JPEG XR容器中的唯一非预览主图，与单页TIFF约束一致
@@ -118,7 +127,7 @@ func DecodeJXRWithInfoContext(ctx context.Context, data []byte, workers int, war
 	if err != nil {
 		return nil, jxrgo.Info{}, err
 	}
-	img, err := raster.Display(ctx, &jxrgo.DisplayOptions{ApplyICC: true})
+	img, err := raster.Display(ctx, &jxrgo.DisplayOptions{ApplyICC: true, Limits: jxrLimits()})
 	if err != nil {
 		return nil, jxrgo.Info{}, err
 	}

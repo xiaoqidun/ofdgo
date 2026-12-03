@@ -20,6 +20,7 @@ import (
 	"image/color"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tdewolff/canvas"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -49,19 +50,32 @@ func isPackedGlyphRune(ch rune) bool {
 	return ch >= 0xF0000 && ch <= 0xFFFFF
 }
 
-// cleanGlyphText 过滤包含内部打包私用区码点的字符串，避免将其写入XPS原文
+// cleanGlyphText 过滤内部打包私用区码点、非法UTF-8与XML 1.0禁止字符，并将换行规范为空格以符合XPS UnicodeString约束
 // 入参: s 候选文本
 // 返回: string 清洗后文本
 func cleanGlyphText(s string) string {
 	if s == "" {
 		return ""
 	}
-	for _, ch := range s {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		ch, size := utf8.DecodeRuneInString(s[i:])
+		if ch == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
 		if isPackedGlyphRune(ch) {
 			return ""
 		}
+		if ch == '\r' || ch == '\n' {
+			b.WriteByte(' ')
+		} else if ch == '\t' || (ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD) || (ch >= 0x10000 && ch <= 0x10FFFF) {
+			b.WriteRune(ch)
+		}
+		i += size
 	}
-	return s
+	return b.String()
 }
 
 // xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
@@ -172,9 +186,11 @@ func (pr *xpsPageRenderer) renderOFDText(
 		}
 		totalGlyphs := 0
 		hasAnyText := false
-		for _, cl := range run {
+		texts := make([]string, len(run))
+		for i, cl := range run {
 			totalGlyphs += len(cl.glyphs)
-			if cl.text != "" {
+			texts[i] = cleanGlyphText(cl.text)
+			if texts[i] != "" {
 				hasAnyText = true
 			}
 		}
@@ -196,7 +212,7 @@ func (pr *xpsPageRenderer) renderOFDText(
 		clusters := make([]xpsgo.GlyphBuildCluster, len(run))
 		gIdx := 0
 		for ci, cl := range run {
-			txt := cl.text
+			txt := texts[ci]
 			if hasAnyText && txt == "" {
 				txt = " "
 			}
