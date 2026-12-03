@@ -828,7 +828,7 @@ func (c *pdfCompositor) releaseMasks() {
 // 返回: *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] 单页场景缓存
 func (c *pdfCompositeCache) geometryCache() *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] {
 	if c.geometry == nil {
-		c.geometry = resourceCache[pdfCompositeSceneKey, pdfCompositeGeometry](c.runtime, 128<<20)
+		c.geometry = newRenderCache[pdfCompositeSceneKey, pdfCompositeGeometry](c.runtime, 128<<20)
 	}
 	return c.geometry
 }
@@ -837,7 +837,7 @@ func (c *pdfCompositeCache) geometryCache() *renderCache[pdfCompositeSceneKey, p
 // 返回: *renderCache[[32]byte, *pdfCompositeClip] 裁剪缓存
 func (c *pdfCompositeCache) clipCache() *renderCache[[32]byte, *pdfCompositeClip] {
 	if c.clips == nil {
-		c.clips = resourceCache[[32]byte, *pdfCompositeClip](c.runtime, 32<<20)
+		c.clips = newRenderCache[[32]byte, *pdfCompositeClip](c.runtime, 32<<20)
 	}
 	return c.clips
 }

@@ -878,7 +878,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		return nil, err
 	}
 	if r.pageContents == nil {
-		r.pageContents = resourceCache[pageContentKey, PageContent](r.runtime, 16<<20)
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
 	}
 	if r.pageHeaders == nil {
 		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
@@ -2149,7 +2149,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 		r.archiveID = nextReaderArchiveID.Add(1)
 	}
 	if r.pageContents == nil {
-		r.pageContents = resourceCache[pageContentKey, PageContent](r.runtime, 16<<20)
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
 	}
 	r.ofd = &ofd
 	r.doc, r.versionInfo = nil, nil
@@ -2916,7 +2916,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		}
 	} else {
 		if r.pageContents == nil {
-			r.pageContents = resourceCache[pageContentKey, PageContent](r.runtime, 16<<20)
+			r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
 		}
 		maxCacheData := (r.pageContents.limit/4 - 4096) / 16
 		if r.zip != nil && r.archiveID != 0 && r.files[cleanPath] == nil {

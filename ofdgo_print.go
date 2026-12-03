@@ -784,7 +784,7 @@ func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*Pri
 	view.printContents = string(o.Contents)
 	view.renderAnnotations = true
 	cleanup = false
-	return &PrintDocument{renderer: view, layout: layout, options: o, pages: resourceCache[int, []byte](view.reader.runtime, 32<<20)}, nil
+	return &PrintDocument{renderer: view, layout: layout, options: o, pages: newRenderCache[int, []byte](view.runtime(), 32<<20)}, nil
 }
 
 // PreparePrint 从独立编辑快照创建打印任务，继承编辑器后端与字体配置，不修改源编辑器或撤销记录

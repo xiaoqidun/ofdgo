@@ -190,11 +190,7 @@ func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession,
 	if err != nil {
 		return pdfCompiledPage{err: fmt.Errorf("failed to read page: %w", err)}, zw
 	}
-	var rt *Runtime
-	if r.reader != nil {
-		rt = r.reader.runtime
-	}
-	pdfOut := newPDFPageRenderer(session, ctx, page.Box.W, page.Box.H, rt)
+	pdfOut := newPDFPageRenderer(session, ctx, page.Box.W, page.Box.H, r.runtime())
 	prevCtx, prevErr := r.pageContext, r.renderError
 	r.pageContext, r.renderError = context.WithValue(ctx, pdfRendererCtxKey{}, pdfOut), nil
 	renderErr := r.renderCanvasPageToContext(canvas.NewContext(pdfOut), content, !r.transparentBackground)
@@ -487,7 +483,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	}
 	workers := 1
 	if len(pages) > 2 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
-		w := conversionWorkers(r.reader.runtime.context(ctx))
+		w := conversionWorkers(r.runtime().context(ctx))
 		if w > 1 {
 			workers = min(len(pages)-1, min(w, 8))
 		}
@@ -703,7 +699,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	}
 	fontWorkers := 1
 	if r.reader != nil {
-		fontWorkers = max(1, conversionWorkers(r.reader.runtime.context(ctx)))
+		fontWorkers = max(1, conversionWorkers(r.runtime().context(ctx)))
 	}
 	if err := session.fonts.WriteAll(ctx, sw, fontWorkers); err != nil {
 		return err

@@ -1417,7 +1417,7 @@ func (p *pdfImporter) linearMeshTriangles(mesh *pdfgo.MeshGradient, index int) (
 	}
 	cache := p.compositingCache()
 	if cache.linearMeshes == nil {
-		cache.linearMeshes = resourceCache[pdfLinearMeshKey, []pdfgo.MeshTriangle](p.runtime, 8<<20)
+		cache.linearMeshes = newRenderCache[pdfLinearMeshKey, []pdfgo.MeshTriangle](p.runtime, 8<<20)
 	}
 	key := pdfLinearMeshKey{mesh: mesh, index: index}
 	if triangles, ok := cache.linearMeshes.get(key); ok {

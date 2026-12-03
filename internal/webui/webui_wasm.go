@@ -48,8 +48,8 @@ type wasmEngines struct {
 
 // RunWASM 注册浏览器WASM接口并阻塞运行
 func RunWASM() {
-	rt, _ := ofdgo.NewRuntime(ofdgo.RuntimeOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
-	engines := &wasmEngines{runtime: rt, engines: make(map[string]*businessEngine)}
+	runtime, _ := ofdgo.NewRuntime(ofdgo.RuntimeOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
+	engines := &wasmEngines{runtime: runtime, engines: make(map[string]*businessEngine)}
 	registerCallback("ofdgoEngineOpen", engines.open)
 	registerAsyncCallback("ofdgoEngineCall", engines.prepareCall)
 	registerCallback("ofdgoEngineClose", engines.close)
@@ -270,10 +270,10 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 		if snapshot == nil {
 			return nil, fmt.Errorf("save snapshot is not prepared")
 		}
-		rt := e.runtime
+		runtime := e.runtime
 		return func() (any, error) {
 			defer func() { _ = snapshot.Close() }()
-			output := &businessEngine{runtime: rt, ctx: context.Background()}
+			output := &businessEngine{runtime: runtime, ctx: context.Background()}
 			if checkpoint.Type() == js.TypeFunction {
 				operation := output.newOutputContext(checkpoint)
 				defer operation.cancel()

@@ -1038,7 +1038,7 @@ func (p *pdfImporter) clipPath(path pdfgo.Path) (pdfClipPath, error) {
 		return pdfClipPath{}, err
 	}
 	if p.clipPaths == nil {
-		p.clipPaths = resourceCache[[32]byte, pdfClipPath](p.runtime, 8<<20)
+		p.clipPaths = newRenderCache[[32]byte, pdfClipPath](p.runtime, 8<<20)
 	}
 	if cached, ok := p.clipPaths.get(key); ok {
 		return cached, nil

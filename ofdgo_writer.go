@@ -1687,7 +1687,7 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 	cleanupData = false
 	cached := &editorSnapshotArchive{files: slices.Clone(source.File), archive: weak.Make(reader)}
 	if limit > 0 && data.temp == nil && int64(len(data.chunks)) <= limit/editorSnapshotChunkSize {
-		cached.retained = resourceCache[int, *zip.Reader](e.runtime, editorSnapshotArchiveLimit)
+		cached.retained = newRenderCache[int, *zip.Reader](e.runtime, editorSnapshotArchiveLimit)
 		cached.retained.limit = int(min(limit, int64(int(^uint(0)>>1)-1)))
 		cached.retained.put(0, reader, len(data.chunks)*editorSnapshotChunkSize)
 	}

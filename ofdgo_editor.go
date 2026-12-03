@@ -134,13 +134,13 @@ type editorResourceKey struct {
 // NewEditor 创建空白文档，保存前至少添加一页
 // 返回: *Editor 文档编辑器
 func NewEditor() *Editor {
-	rt, _ := NewRuntime(RuntimeOptions{})
+	runtime, _ := NewRuntime(RuntimeOptions{})
 	var id [16]byte
 	rand.Read(id[:])
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
 	return &Editor{
-		runtime: rt,
+		runtime: runtime,
 		Info: DocInfo{
 			DocID:        hex.EncodeToString(id[:]),
 			CreationDate: time.Now().Format("2006-01-02"),
@@ -597,7 +597,7 @@ func (e *Editor) SetRuntime(runtime *Runtime) {
 		e.source = &source
 		e.source.reader = cloneEditorReader(e.source.reader)
 		e.source.reader.runtime = runtime
-		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](runtime, 16<<20)
+		e.source.reader.pageContents = newRenderCache[pageContentKey, PageContent](runtime, 16<<20)
 		e.source.reader.stampSealCache = newStampSealCache(runtime)
 	}
 }
@@ -1758,7 +1758,7 @@ func (v *editorValidation) creationPath(value string) error {
 // 返回: *renderCache[string, bool] 校验缓存
 func (e *Editor) pathValidationCache() *renderCache[string, bool] {
 	if e.validatedPaths == nil {
-		e.validatedPaths = resourceCache[string, bool](e.runtime, 8<<20)
+		e.validatedPaths = newRenderCache[string, bool](e.runtime, 8<<20)
 	}
 	return e.validatedPaths
 }

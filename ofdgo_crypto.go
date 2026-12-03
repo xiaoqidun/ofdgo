@@ -532,11 +532,11 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	rt := e.encryption.options.Runtime
-	if rt == nil {
-		rt = e.runtime
+	runtime := e.encryption.options.Runtime
+	if runtime == nil {
+		runtime = e.runtime
 	}
-	limit := rt.snapshotSpillLimit()
+	limit := runtime.snapshotSpillLimit()
 	plain := editorSnapshotBuffer{spillLimit: limit, encryptSpill: true}
 	defer func() { _ = plain.Close() }()
 	if _, err := e.writePlaintext(&plain); err != nil {
@@ -546,8 +546,8 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 		return 0, err
 	}
 	var readerOpts []ReaderOption
-	if rt != nil {
-		readerOpts = append(readerOpts, WithRuntime(rt))
+	if runtime != nil {
+		readerOpts = append(readerOpts, WithRuntime(runtime))
 	}
 	if e.compatibility != (CompatibilityOptions{}) {
 		readerOpts = append(readerOpts, WithCompatibility(e.compatibility))

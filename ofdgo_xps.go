@@ -160,9 +160,6 @@ func xpsFormatString(format xpsgo.Format) string {
 // 入参: ctx 取消Context, input 调用方持有的随机输入源, options 导入选项
 // 返回: *xpsImport 渐进导入会话, error 读取或校验错误
 func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xpsImport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if options.Runtime == nil {
 		options.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}

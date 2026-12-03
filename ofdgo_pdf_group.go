@@ -517,7 +517,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		p.fontPrograms = make(map[pdfFontProgramKey]*pdfImportedFont)
 	}
 	if p.clipPaths == nil {
-		p.clipPaths = resourceCache[[32]byte, pdfClipPath](p.runtime, 8<<20)
+		p.clipPaths = newRenderCache[[32]byte, pdfClipPath](p.runtime, 8<<20)
 	}
 	local := pdfImporter{
 		runtime:          p.runtime,

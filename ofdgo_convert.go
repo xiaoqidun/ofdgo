@@ -987,11 +987,7 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		var spillLimit int64
-		if r.reader != nil {
-			spillLimit = r.reader.runtime.snapshotSpillLimit()
-		}
-		buf := &editorSnapshotBuffer{spillLimit: spillLimit, encryptSpill: r.reader != nil && r.reader.encryption != nil}
+		buf := &editorSnapshotBuffer{spillLimit: r.runtime().snapshotSpillLimit(), encryptSpill: r.reader != nil && r.reader.encryption != nil}
 		buffers = append(buffers, buf)
 		err := r.renderXPSPagesContext(ctx, format, docPages[docIdx], buf, func(completed, _ int) error {
 			if completed <= 0 {

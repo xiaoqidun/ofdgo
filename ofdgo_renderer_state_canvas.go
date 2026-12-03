@@ -165,7 +165,7 @@ func sharedCanvasCache[K comparable, V any](r *Renderer, key any, limit int) *re
 	if r.sharedBackendStates == nil {
 		r.sharedBackendStates = make(map[any]any)
 	}
-	cache := resourceCache[K, V](r.reader.runtime, limit)
+	cache := newRenderCache[K, V](r.runtime(), limit)
 	r.sharedBackendStates[key] = cache
 	return cache
 }
@@ -266,7 +266,7 @@ func (r *Renderer) canvasDrawClips() *renderCache[[32]byte, *canvas.Path] {
 	return sharedCanvasCache[[32]byte, *canvas.Path](r, canvasDrawClipCacheKey{}, 16<<20)
 }
 
-// canvasStrokeClips 获取原生描边与裁剪结果缓存，按资源策略限制保留量
+// canvasStrokeClips 获取原生描边与裁剪结果缓存，按运行时策略限制保留量
 // 返回: *renderCache[canvasStrokeKey, *canvas.Path] 描边缓存
 func (r *Renderer) canvasStrokeClips() *renderCache[canvasStrokeKey, *canvas.Path] {
 	return sharedCanvasCache[canvasStrokeKey, *canvas.Path](r, canvasStrokeCacheKey{}, 16<<20)
@@ -378,7 +378,7 @@ func (r *Renderer) canvasFontOutlines() *renderCache[[32]byte, *basefont.Outline
 func (r *Renderer) canvasFontFamilies() *renderCache[canvasFontKey, *canvas.FontFamily] {
 	state := r.canvasState()
 	if state.fontFamilyCache == nil {
-		state.fontFamilyCache = resourceCache[canvasFontKey, *canvas.FontFamily](r.reader.runtime, 64<<20)
+		state.fontFamilyCache = newRenderCache[canvasFontKey, *canvas.FontFamily](r.runtime(), 64<<20)
 	}
 	return state.fontFamilyCache
 }
@@ -421,7 +421,7 @@ func (r *Renderer) canvasState() *canvasBackendState {
 		return state.(*canvasBackendState)
 	}
 	state := &canvasBackendState{
-		runtime: r.reader.runtime,
+		runtime: r.runtime(),
 	}
 	state.resetFonts()
 	r.backendStates[key] = state

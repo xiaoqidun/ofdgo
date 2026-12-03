@@ -1308,7 +1308,7 @@ func (p *pdfImporter) compositeFormPage(nodes []pdfCompositeNode) (bool, error) 
 // 返回: string 资源标识, error 编码或注册错误
 func (p *pdfImporter) registerFormResource(objects *pdfObjectBuffer, width, height float64) (string, error) {
 	if p.formResources == nil || p.formResources.editor != p.editor {
-		p.formResources = &pdfFormCache{editor: p.editor, entries: *resourceCache[[32]byte, pdfFormResource](p.runtime, 32<<20)}
+		p.formResources = &pdfFormCache{editor: p.editor, entries: *newRenderCache[[32]byte, pdfFormResource](p.runtime, 32<<20)}
 	}
 	cache := p.formResources
 	defer cache.reset()

@@ -376,11 +376,7 @@ func (r *Renderer) ClearCache() {
 		}
 	}
 	r.sharedBackendStates = make(map[any]any)
-	var rt *Runtime
-	if r.reader != nil {
-		rt = r.reader.runtime
-	}
-	r.imageCache = resourceCache[string, image.Image](rt, imageCacheLimit)
+	r.imageCache = newRenderCache[string, image.Image](r.runtime(), imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.transparentEdges = nil
@@ -445,7 +441,7 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.scopedDrawParams = nil
 	r.scopedComposites = nil
 	r.pageResources = nil
-	r.imageCache = resourceCache[string, image.Image](reader.runtime, imageCacheLimit)
+	r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.backendStates = make(map[any]any)
@@ -698,15 +694,20 @@ func (r *Renderer) syncChildRenderer(reader *Reader) *Renderer {
 	return renderer
 }
 
+// runtime 返回当前渲染器关联阅读器的共享运行时策略，未绑定阅读器时返回nil
+// 返回: *Runtime 共享运行时策略
+func (r *Renderer) runtime() *Runtime {
+	if r == nil || r.reader == nil {
+		return nil
+	}
+	return r.reader.runtime
+}
+
 // sharedTemplateCache 获取跨派生渲染器共享的模板页解析缓存
 // 返回: *renderCache[string, *PageContent] 模板页缓存
 func (r *Renderer) sharedTemplateCache() *renderCache[string, *PageContent] {
 	if r.templatePages == nil {
-		var rt *Runtime
-		if r.reader != nil {
-			rt = r.reader.runtime
-		}
-		r.templatePages = resourceCache[string, *PageContent](rt, 16<<20)
+		r.templatePages = newRenderCache[string, *PageContent](r.runtime(), 16<<20)
 	}
 	return r.templatePages
 }

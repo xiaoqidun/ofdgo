@@ -1004,7 +1004,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, beforeResources)
 				}
 				e.source = before
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
 				for name, data := range updates {
@@ -1040,7 +1040,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, resources)
 				}
 				e.source = &after
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 		} else {
 			change.undo = func(e *Editor) {
@@ -1049,7 +1049,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				}
 				e.source = before
 				e.resetFontCache()
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
 				if before == nil {
@@ -1057,7 +1057,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				}
 				e.source = &after
 				e.resetFontCache()
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 		}
 	}
@@ -1077,21 +1077,21 @@ func restoreBaseResources(current, target []editorResource) []editorResource {
 	return merged
 }
 
-// alignSourceResources 在撤销或重做恢复源快照后对齐运行时共享资源策略
-func (e *Editor) alignSourceResources() {
+// alignSourceRuntime 在撤销或重做恢复源快照后对齐共享运行时策略
+func (e *Editor) alignSourceRuntime() {
 	if e.source == nil || e.source.reader == nil || e.source.reader.runtime == e.runtime {
 		return
 	}
 	if e.source.reader == e.ownedReader {
 		e.source.reader.runtime = e.runtime
-		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtime, 16<<20)
+		e.source.reader.pageContents = newRenderCache[pageContentKey, PageContent](e.runtime, 16<<20)
 		e.source.reader.stampSealCache = newStampSealCache(e.runtime)
 		return
 	}
 	source := *e.source
 	source.reader = cloneEditorReader(source.reader)
 	source.reader.runtime = e.runtime
-	source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtime, 16<<20)
+	source.reader.pageContents = newRenderCache[pageContentKey, PageContent](e.runtime, 16<<20)
 	source.reader.stampSealCache = newStampSealCache(e.runtime)
 	e.source = &source
 }
@@ -1178,7 +1178,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			}
 			e.source = before
 			e.resetFontCache()
-			e.alignSourceResources()
+			e.alignSourceRuntime()
 		}
 		change.redo = func(e *Editor) {
 			if before == nil {
@@ -1186,7 +1186,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			}
 			e.source = &after
 			e.resetFontCache()
-			e.alignSourceResources()
+			e.alignSourceRuntime()
 		}
 	}
 	return nil
@@ -1388,11 +1388,11 @@ func (e *Editor) writeAnnotationScope(page int, id string, data []byte, states m
 		if change := e.recordChange(page); change != nil {
 			change.undo = func(e *Editor) {
 				e.source = before
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
 				e.source = &after
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 		}
 		return nil

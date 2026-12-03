@@ -2502,7 +2502,7 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 			e.pages = slices.Delete(e.pages, at, at+len(added))
 			e.source = origSource
 			e.resetFontCache()
-			e.alignSourceResources()
+			e.alignSourceRuntime()
 			if origSource == nil {
 				e.resources = restoreBaseResources(e.resources, origResources)
 			}
@@ -2519,7 +2519,7 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 			e.pages = slices.Insert(e.pages, at, pages...)
 			e.source = next
 			e.resetFontCache()
-			e.alignSourceResources()
+			e.alignSourceRuntime()
 			if origSource == nil {
 				e.resources = restoreBaseResources(e.resources, boundResources)
 			}

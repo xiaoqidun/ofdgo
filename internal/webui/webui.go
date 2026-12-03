@@ -1547,15 +1547,15 @@ func (s *session) exportPage(index int, value string, dpi float64, writer io.Wri
 }
 
 // exportDocument 导出文档为PDF、TXT、逐页打包ZIP、XPS或OXPS
-// 入参: value 导出格式, dpi 图片DPI, rt 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
+// 入参: value 导出格式, dpi 图片DPI, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: ofdgo.OutputFormat 导出格式, error 错误信息
-func (s *session) exportDocument(value string, dpi float64, rt *ofdgo.Runtime, writer io.Writer, indices ...int) (ofdgo.OutputFormat, error) {
+func (s *session) exportDocument(value string, dpi float64, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) (ofdgo.OutputFormat, error) {
 	format, ok := exportFormat(value)
 	if !ok {
 		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
 	}
 	if format.Value == "pdf" {
-		return format, s.exportPDF(rt, writer, indices...)
+		return format, s.exportPDF(runtime, writer, indices...)
 	}
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return ofdgo.OutputFormat{}, fmt.Errorf("ofd document is not opened")
@@ -1564,7 +1564,7 @@ func (s *session) exportDocument(value string, dpi float64, rt *ofdgo.Runtime, w
 		return format, s.Renderer.RenderToMultiPageTextContext(s.outputContext(), writer, indices...)
 	}
 	if format.Value == "xps" || format.Value == "oxps" {
-		return format, s.exportXPS(format.Value, rt, writer, indices...)
+		return format, s.exportXPS(format.Value, runtime, writer, indices...)
 	}
 	renderer := *s.Renderer
 	if dpi > 0 && (format.Value == "png" || format.Value == "jpg") {
@@ -1577,9 +1577,9 @@ func (s *session) exportDocument(value string, dpi float64, rt *ofdgo.Runtime, w
 }
 
 // exportPDF 导出文档为PDF
-// 入参: rt 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
+// 入参: runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
-func (s *session) exportPDF(rt *ofdgo.Runtime, writer io.Writer, indices ...int) error {
+func (s *session) exportPDF(runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
@@ -1594,7 +1594,7 @@ func (s *session) exportPDF(rt *ofdgo.Runtime, writer io.Writer, indices ...int)
 			}
 		}
 		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, ofdgo.ConvertOptions{
-			Runtime:       rt,
+			Runtime:       runtime,
 			InputFormat:   "pdf",
 			OutputFormat:  "pdf",
 			Compression:   s.Renderer.Compression(),
@@ -1612,9 +1612,9 @@ func (s *session) exportPDF(rt *ofdgo.Runtime, writer io.Writer, indices ...int)
 }
 
 // exportXPS 导出文档为XPS或OpenXPS
-// 入参: formatValue 目标格式（xps或oxps）, rt 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
+// 入参: formatValue 目标格式（xps或oxps）, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
-func (s *session) exportXPS(formatValue string, rt *ofdgo.Runtime, writer io.Writer, indices ...int) error {
+func (s *session) exportXPS(formatValue string, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
@@ -1629,7 +1629,7 @@ func (s *session) exportXPS(formatValue string, rt *ofdgo.Runtime, writer io.Wri
 			}
 		}
 		convertOpts := ofdgo.ConvertOptions{
-			Runtime:       rt,
+			Runtime:       runtime,
 			InputFormat:   s.sourceFormat,
 			OutputFormat:  formatValue,
 			Compression:   s.Renderer.Compression(),

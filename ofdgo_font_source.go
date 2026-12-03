@@ -122,14 +122,14 @@ func newSharedFontSourceIndex() *sharedFontSourceIndex {
 }
 
 // newFontSourceCache 创建独立字体来源缓存
-// 入参: rt 共享运行时策略
+// 入参: runtime 共享运行时策略
 // 返回: *fontSourceCache 字体来源缓存
-func newFontSourceCache(rt *Runtime) *fontSourceCache {
+func newFontSourceCache(runtime *Runtime) *fontSourceCache {
 	return &fontSourceCache{
 		shared:      newSharedFontSourceIndex(),
-		data:        resourceCache[fontSourceKey, fontSourceData](rt, 64<<20),
-		collections: resourceCache[fontSourceKey, []byte](rt, 64<<20),
-		resolved:    resourceCache[fontSourceKey, fontSourceResolved](rt, 64<<20),
+		data:        newRenderCache[fontSourceKey, fontSourceData](runtime, 64<<20),
+		collections: newRenderCache[fontSourceKey, []byte](runtime, 64<<20),
+		resolved:    newRenderCache[fontSourceKey, fontSourceResolved](runtime, 64<<20),
 	}
 }
 

@@ -220,8 +220,8 @@ func (r *Renderer) loadStampOFD(ctx context.Context, data []byte) (*cachedStampS
 	shared, err := cache.load(ctx, key, func() (*cachedStampOFD, int, error) {
 		cloned := bytes.Clone(data)
 		var opts []ReaderOption
-		if r.reader != nil && r.reader.runtime != nil {
-			opts = append(opts, WithRuntime(r.reader.runtime))
+		if runtime := r.runtime(); runtime != nil {
+			opts = append(opts, WithRuntime(runtime))
 		}
 		if key.ignorePathCase {
 			opts = append(opts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))

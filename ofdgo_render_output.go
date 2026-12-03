@@ -135,12 +135,7 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 	if writer == nil {
 		return fmt.Errorf("missing output writer")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if r.reader != nil {
-		ctx = r.reader.runtime.context(ctx)
-	}
+	ctx = r.runtime().context(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

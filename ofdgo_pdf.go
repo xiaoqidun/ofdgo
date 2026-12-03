@@ -283,9 +283,6 @@ type pdfPageWorkResult struct {
 // 入参: ctx 取消Context, input 调用方持有的输入源, options 转换选项
 // 返回: *pdfImport 增量转换会话, error 读取错误
 func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pdfImport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if options.Runtime == nil {
 		options.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}
@@ -2308,7 +2305,7 @@ func (p *pdfImporter) mergeColorSpaceResource(resource editorResource) (string, 
 // 返回: string 主编辑器复合图形标识, error 编码或注册错误
 func (p *pdfImporter) registerMergedForm(ctx context.Context, objects []GraphicObject, width, height float64) (string, error) {
 	if p.formResources == nil || p.formResources.editor != p.editor {
-		p.formResources = &pdfFormCache{editor: p.editor, entries: *resourceCache[[32]byte, pdfFormResource](p.runtime, 32<<20)}
+		p.formResources = &pdfFormCache{editor: p.editor, entries: *newRenderCache[[32]byte, pdfFormResource](p.runtime, 32<<20)}
 	}
 	cache := p.formResources
 	defer cache.reset()

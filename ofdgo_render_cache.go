@@ -28,8 +28,8 @@ import (
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
-// defaultResourceCacheBytes 定义默认缓存总预算及类别扩展基准
-const defaultResourceCacheBytes = 256 << 20
+// defaultCacheBytes 定义默认缓存总预算及类别扩展基准
+const defaultCacheBytes = 256 << 20
 
 // defaultMaxEntryBytes 定义包内单条目默认最大解压字节数
 const defaultMaxEntryBytes = 512 << 20
@@ -61,8 +61,8 @@ type Runtime struct {
 	order            list.List
 }
 
-// resourceNode 保存共享缓存成本、唯一扣减标记与弱引用淘汰操作
-type resourceNode struct {
+// cacheNode 保存共享缓存成本、唯一扣减标记与弱引用淘汰操作
+type cacheNode struct {
 	cost    int64
 	removed atomic.Bool
 	element *list.Element
@@ -79,7 +79,7 @@ type renderCache[K comparable, V any] struct {
 	loading     map[K]*renderCacheLoad[V]
 }
 
-// renderCacheLoad 合并同一资源的并发加载，不持有已完成任务
+// renderCacheLoad 合并同一数据的并发加载，不持有已完成任务
 type renderCacheLoad[V any] struct {
 	done  chan struct{}
 	value V
@@ -91,7 +91,7 @@ type renderCacheEntry[K comparable, V any] struct {
 	key   K
 	value V
 	cost  int
-	node  *resourceNode
+	node  *cacheNode
 }
 
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
@@ -105,7 +105,7 @@ func NewRuntime(options RuntimeOptions) (*Runtime, error) {
 	cacheDisabled := options.CacheBytes < 0
 	snapshotDisabled := options.SnapshotBytes < 0 || options.SnapshotBytes == 0 && cacheDisabled
 	if options.CacheBytes == 0 {
-		options.CacheBytes = defaultResourceCacheBytes
+		options.CacheBytes = defaultCacheBytes
 	}
 	options.CacheBytes = max(0, options.CacheBytes)
 	if options.SnapshotBytes == 0 {
@@ -119,9 +119,9 @@ func NewRuntime(options RuntimeOptions) (*Runtime, error) {
 	if options.MaxEntryBytes == 0 {
 		options.MaxEntryBytes = defaultMaxEntryBytes
 	}
-	rt := &Runtime{options: options, snapshotDisabled: snapshotDisabled, pool: pool}
-	rt.limit.Store(options.CacheBytes)
-	return rt, nil
+	runtime := &Runtime{options: options, snapshotDisabled: snapshotDisabled, pool: pool}
+	runtime.limit.Store(options.CacheBytes)
+	return runtime, nil
 }
 
 // WithRuntime 设置阅读器及派生编辑器共享的运行时策略
@@ -131,18 +131,18 @@ func WithRuntime(runtime *Runtime) ReaderOption {
 	return func(options *readerOptions) { options.runtime = runtime }
 }
 
-// resourceCache 按类别基准分配共享预算，较大总预算同比扩展类别额度
-// 入参: rt 共享运行时策略, baseline 类别基准预算
+// newRenderCache 按类别基准分配共享预算，较大总预算同比扩展类别额度
+// 入参: runtime 共享运行时策略, baseline 类别基准预算
 // 返回: *renderCache 缓存实例
-func resourceCache[K comparable, V any](rt *Runtime, baseline int) *renderCache[K, V] {
-	if rt == nil {
+func newRenderCache[K comparable, V any](runtime *Runtime, baseline int) *renderCache[K, V] {
+	if runtime == nil {
 		return &renderCache[K, V]{limit: baseline}
 	}
-	limit := min(rt.options.CacheBytes, int64(int(^uint(0)>>1)-1))
+	limit := min(runtime.options.CacheBytes, int64(int(^uint(0)>>1)-1))
 	if baseline > 0 && limit > int64(baseline) {
 		share := int64(baseline)
-		if limit > defaultResourceCacheBytes {
-			scaled := float64(baseline) * (float64(limit) / defaultResourceCacheBytes)
+		if limit > defaultCacheBytes {
+			scaled := float64(baseline) * (float64(limit) / defaultCacheBytes)
 			share = limit
 			if scaled < float64(limit) {
 				share = int64(scaled)
@@ -150,7 +150,7 @@ func resourceCache[K comparable, V any](rt *Runtime, baseline int) *renderCache[
 		}
 		limit = min(limit, share)
 	}
-	return &renderCache[K, V]{runtime: rt, limit: int(limit)}
+	return &renderCache[K, V]{runtime: runtime, limit: int(limit)}
 }
 
 // rasterCommandCost 按保留容量估算中立指令成本，不含临时后端路径及借用图片
@@ -278,8 +278,8 @@ func (c *renderCache[K, V]) putLocked(key K, value V, cost int) {
 
 // removeLocal 删除本地条目并在未扣减时归还全局字节计数，需持有本地缓存锁
 // 入参: item 缓存条目
-// 返回: *resourceNode 待从全局队列摘除的节点
-func (c *renderCache[K, V]) removeLocal(item *list.Element) *resourceNode {
+// 返回: *cacheNode 待从全局队列摘除的节点
+func (c *renderCache[K, V]) removeLocal(item *list.Element) *cacheNode {
 	entry := item.Value.(renderCacheEntry[K, V])
 	c.used -= entry.cost
 	c.order.Remove(item)
@@ -296,7 +296,7 @@ func (c *renderCache[K, V]) clear() {
 	if c == nil {
 		return
 	}
-	var detached []*resourceNode
+	var detached []*cacheNode
 	c.mu.Lock()
 	for c.order.Len() != 0 {
 		if node := c.removeLocal(c.order.Back()); node != nil {
@@ -330,7 +330,7 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	if r != nil {
 		r.refresh()
 	}
-	var detached []*resourceNode
+	var detached []*cacheNode
 	if cost <= 0 || cost > c.limit || r != nil && int64(cost) > r.limit.Load() {
 		c.mu.Lock()
 		if item := c.entries[key]; item != nil {
@@ -347,7 +347,7 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	if r != nil {
 		r.reserve(int64(cost))
 	}
-	var added *resourceNode
+	var added *cacheNode
 	c.mu.Lock()
 	if item := c.entries[key]; item != nil {
 		if node := c.removeLocal(item); node != nil {
@@ -368,8 +368,8 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	c.used += cost
 	if r != nil {
 		ref, entryRef := weak.Make(c), weak.Make(item)
-		var node *resourceNode
-		node = &resourceNode{cost: int64(cost), evict: func() {
+		var node *cacheNode
+		node = &cacheNode{cost: int64(cost), evict: func() {
 			cache := ref.Value()
 			if cache == nil {
 				return
@@ -415,7 +415,7 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 }
 
 // load 复用缓存并合并并发请求，等待取消不影响正在读取的任务
-// 入参: ctx 当前任务上下文, key 缓存键, read 加载资源及其内存成本
+// 入参: ctx 当前任务Context, key 缓存键, read 加载数据及其内存成本
 // 返回: V 缓存值, error 读取或取消错误
 func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int, error)) (V, error) {
 	if ctx == nil {
@@ -448,7 +448,7 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 		if c.loading == nil {
 			c.loading = make(map[K]*renderCacheLoad[V])
 		}
-		pending := &renderCacheLoad[V]{done: make(chan struct{}), err: errors.New("resource loading interrupted")}
+		pending := &renderCacheLoad[V]{done: make(chan struct{}), err: errors.New("cache loading interrupted")}
 		c.loading[key] = pending
 		c.mu.Unlock()
 		defer func() {
@@ -538,7 +538,7 @@ func (r *Runtime) trim(limit int64) {
 
 // detachNodes 批量从全局淘汰链表移除已本地删除的节点
 // 入参: nodes 待移除节点切片
-func (r *Runtime) detachNodes(nodes []*resourceNode) {
+func (r *Runtime) detachNodes(nodes []*cacheNode) {
 	if len(nodes) == 0 {
 		return
 	}
@@ -561,7 +561,7 @@ func (r *Runtime) evictOne() bool {
 		r.mu.Unlock()
 		return false
 	}
-	node := item.Value.(*resourceNode)
+	node := item.Value.(*cacheNode)
 	r.order.Remove(item)
 	node.element = nil
 	r.mu.Unlock()

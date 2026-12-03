@@ -126,7 +126,7 @@ type textPageTokens struct {
 // 入参: bytes 内存预算，非正数禁用缓存
 // 返回: *PageTextCache 独立缓存
 func NewPageTextCache(bytes int) *PageTextCache {
-	return &PageTextCache{cache: resourceCache[int, *pageTextEntry](nil, max(0, bytes))}
+	return &PageTextCache{cache: newRenderCache[int, *pageTextEntry](nil, max(0, bytes))}
 }
 
 // NewTextSearchIndex 创建独立搜索快照，复制字符区域，保留Unicode折叠和跨对象匹配
@@ -621,8 +621,8 @@ func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int,
 	compactQuery := compactSearchText(query)
 	if len(indices) >= 16 {
 		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
-		if r.reader != nil && r.reader.runtime != nil && r.reader.runtime.options.Parallelism > 0 && r.reader.runtime.options.Parallelism < workers {
-			workers = r.reader.runtime.options.Parallelism
+		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
+			workers = shared.options.Parallelism
 		}
 		if workers > 1 {
 			return r.searchTextParallel(ctx, doc.Pages.Page, indices, query, compactQuery, workers, visit)

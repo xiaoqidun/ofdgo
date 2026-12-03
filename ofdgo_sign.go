@@ -168,10 +168,10 @@ func normalizeSignType(t SignType) SignType {
 }
 
 // newStampSealCache 按共享运行时策略创建有界印章媒体缓存
-// 入参: rt 共享运行时策略，可为nil
+// 入参: runtime 共享运行时策略，可为nil
 // 返回: *stampSealCache 印章媒体缓存
-func newStampSealCache(rt *Runtime) *stampSealCache {
-	return &stampSealCache{cache: resourceCache[stampSealSource, loadedStampMedia](rt, 16<<20)}
+func newStampSealCache(runtime *Runtime) *stampSealCache {
+	return &stampSealCache{cache: newRenderCache[stampSealSource, loadedStampMedia](runtime, 16<<20)}
 }
 
 // parseSignatureStampBox 解析签名外观区域

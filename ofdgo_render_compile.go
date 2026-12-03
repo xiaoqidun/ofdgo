@@ -58,7 +58,7 @@ func newSemanticCompiler(r *Renderer) (*semanticCompiler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &semanticCompiler{renderer: r, geometry: geometry, patterns: resourceCache[patternCellKey, []RasterCommand](r.reader.runtime, 8<<20)}, nil
+	return &semanticCompiler{renderer: r, geometry: geometry, patterns: newRenderCache[patternCellKey, []RasterCommand](r.runtime(), 8<<20)}, nil
 }
 
 // paintVisible 判断画刷是否产生可见输出

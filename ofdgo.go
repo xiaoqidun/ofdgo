@@ -286,7 +286,7 @@ func NewRenderer(reader *Reader, opts ...RendererOption) *Renderer {
 		drawParams:            reader.drawParamCache,
 		compositeGraphicUnits: reader.compositeGraphicUnitCache,
 		templatePageCache:     make(map[string]*PageContent),
-		imageCache:            resourceCache[string, image.Image](reader.runtime, imageCacheLimit),
+		imageCache:            newRenderCache[string, image.Image](reader.runtime, imageCacheLimit),
 		svgPathMerge:          SVGPathMergeOptions{}.normalize(),
 		backends:              defaultRenderBackends(),
 		backendStates:         make(map[any]any),
