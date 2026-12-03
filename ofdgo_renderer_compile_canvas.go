@@ -88,6 +88,12 @@ func rasterPoint(p canvas.Point) RasterPoint { return RasterPoint{X: p.X, Y: p.Y
 // 入参: ctx 取消Context, r 渲染器, page 页面内容
 // 返回: *RasterPage 绘制页面, error 编译或取消错误
 func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageContent) (*RasterPage, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

@@ -317,6 +317,15 @@ func canReusePDFBaseLoc(r *Renderer, page RenderDocumentPage) bool {
 // 入参: ctx 取消Context, r 渲染器, page 页面内容, writer 输出流, mode 资源模式
 // 返回: SVGResources 外部资源, error 错误信息
 func (DefaultBackend) RenderSVG(ctx context.Context, r *Renderer, page *PageContent, writer io.Writer, mode SVGMode) (SVGResources, error) {
+	if r == nil {
+		return SVGResources{}, fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return SVGResources{}, fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return SVGResources{}, fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -369,6 +378,15 @@ func (DefaultBackend) RenderSVG(ctx context.Context, r *Renderer, page *PageCont
 // 入参: ctx 取消Context, r 渲染器, page 页面内容, writer 输出流
 // 返回: error 错误信息
 func (DefaultBackend) RenderEPS(ctx context.Context, r *Renderer, page *PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -407,6 +425,12 @@ func (DefaultBackend) RenderEPS(ctx context.Context, r *Renderer, page *PageCont
 // 入参: ctx 取消Context, r 渲染器, pages 页面列表, writer 输出流, progress 页面处理进度
 // 返回: error 错误信息
 func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -462,7 +486,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		return err
 	}
 	workers := 1
-	if len(pages) > 2 && r.OnPageText == nil && r.reader != nil {
+	if len(pages) > 2 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
 		w := conversionWorkers(r.reader.resources.context(ctx))
 		if w > 1 {
 			workers = min(len(pages)-1, min(w, 8))

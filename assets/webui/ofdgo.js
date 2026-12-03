@@ -3721,12 +3721,13 @@ async function mountDocumentTab(tab) {
 				setBusy(true, "正在同步文档", null, "", tab);
 				const compatResult = await callWASM("ofdgoSetCompatibility", compatibilityPayload());
 				tab.compatibilityPending = false;
-				if (compatResult?.reloaded && compatResult.doc) state.doc = compatResult.doc;
+				if (compatResult?.reloaded && compatResult.doc) state.doc = normalizeDocument(compatResult.doc);
 				configured = true;
 				state.pageCache.clear();
 				state.thumbCache.clear();
 				state.detachedPages.clear();
 				pageView.releasePageResources(state);
+				if (tab.print?.context) tab.print.reload(state.doc ? { pageCount: state.doc.pageCount, permissions: state.doc.permissions } : null);
 			}
 			if (tab.configurePending && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
@@ -6967,7 +6968,7 @@ function applyCompatibilitySettings(raw, persist = true) {
 			keepSearch: true,
 			restoreTab: true,
 		});
-		if (el.printPanel.open && isForegroundDocument(tab)) void openPrintPanel();
+		if (tab.print?.context) tab.print.reload(tabState.doc ? { pageCount: tabState.doc.pageCount, permissions: tabState.doc.permissions } : null);
 	}).catch(error => showError(error, false));
 }
 
@@ -12161,12 +12162,19 @@ function setBatchProgress(value, max = 1, indeterminate = false) {
 	batchElements.ProgressBar.style.width = `${current / limit * 100}%`;
 }
 
+function batchStageLabel(phase, format) {
+	if (phase === "compress" || phase === "write.compress" || phase?.includes("compress")) return "压缩";
+	if (phase?.startsWith("write.")) return "写入";
+	const fontMode = String(batchItemFontMode(format || batchElements.Format.value));
+	return { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置", 3: "裁剪" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[phase] || "处理";
+}
+
 function updateBatchProgress() {
 	if (batch.canceled) return;
 	for (const item of batch.activeJobs) {
 		if (item.status !== "running" || !item.progress) continue;
 		const progress = item.progress.progress;
-		const stage = progress.phase?.includes("compress") ? "压缩" : progress.phase?.startsWith("write") ? "写入" : { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: "字体", export: "导出" }[progress.phase] || "处理";
+		const stage = batchStageLabel(progress.phase, item.format);
 		batchStatus(item, "running", `${stage}${progress.total > 0 ? `\n${progress.completed}/${progress.total}` : ""}`);
 	}
 	if (!batch.progress) {
@@ -12174,14 +12182,11 @@ function updateBatchProgress() {
 		setBatchProgress(batch.counts.completed, batch.jobs.length || 1);
 		return;
 	}
-	const { item, position, count, progress, started } = batch.progress;
-	const compressing = progress.phase === "compress" || progress.phase === "write.compress";
-	const fontMode = String(batchItemFontMode(item?.format || batchElements.Format.value));
-	const stage = compressing ? "压缩" : progress.phase?.startsWith("write.") ? "写入" : { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置", 3: "裁剪" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[progress.phase] || "处理";
-	const detail = progress.total > 0 ? `${progress.completed}/${progress.total}` : (compressing || progress.phase === "fonts") ? `已处理 ${progress.completed || 0} 项` : "";
+	const { progress, started } = batch.progress;
+	const stage = batchStageLabel(progress.phase);
+	const detail = progress.total > 0 ? `${progress.completed}/${progress.total}` : "";
 	const seconds = Math.floor((performance.now() - started) / 1000);
-	if (item) batchStatus(item, "running", stage);
-	batchElements.Status.textContent = `${progress.phase === "pack" ? "" : `文件 ${position + 1}/${count} · `}正在${stage}${detail ? ` · ${detail}` : ""}${seconds ? ` · ${seconds}秒` : ""}`;
+	batchElements.Status.textContent = `正在${stage}${detail ? ` · ${detail}` : ""}${seconds ? ` · ${seconds}秒` : ""}`;
 	setBatchProgress(progress.completed, progress.total || 1, !(progress.total > 0));
 }
 

@@ -113,6 +113,11 @@ func DefaultCFF2Font(data []byte) (result []byte, err error) {
 			table[tag] = cloned
 		}
 	}
+	if raw := table["GDEF"]; len(raw) >= 16 && binary.BigEndian.Uint16(raw) == 1 && binary.BigEndian.Uint16(raw[2:]) == 3 && binary.BigEndian.Uint32(raw[12:]) != 0 {
+		cloned := bytes.Clone(raw)
+		clear(cloned[12:16])
+		table["GDEF"] = cloned
+	}
 	return SerializeOTF(table)
 }
 

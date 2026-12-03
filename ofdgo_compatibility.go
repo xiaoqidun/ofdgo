@@ -14,7 +14,11 @@
 
 package ofdgo
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+	"image"
+)
 
 // CompatibilityOptions 配置非标准OFD文件的兼容选项，零值严格遵循GB/T 33190标准
 // IgnorePathCase在精确路径未命中且忽略大小写匹配唯一时回退至实际包内路径
@@ -99,7 +103,7 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 		r.ensureArchiveLower()
 	}
 	if prev.IgnorePathCase != options.IgnorePathCase && r.memPages == nil {
-		r.pageContents.clear()
+		r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
 		clear(r.pageHeaderCache)
 		if r.pageHeaders != nil {
 			r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
@@ -107,12 +111,22 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 		if r.stampSealCache != nil {
 			r.stampSealCache = newStampSealCache(r.resources)
 		}
+		r.resFileCache = make(map[string]*parsedRes)
+		r.resourcesRead = make(map[string]bool)
+		r.fontResourcesRead = false
 		r.imageCatalog = nil
 		r.resourceInfoCache = nil
-		if options.IgnorePathCase && r.doc != nil && r.sigIndexLoaded && len(r.stamps) == 0 && len(r.pendingStamps) == 0 {
-			r.sigIndexLoaded = false
-			r.pageStampsLoaded = nil
+		r.annotIndexLoaded = false
+		r.annots, r.annotationFiles, r.pageAnnotFiles, r.pageAnnotsLoaded = nil, nil, nil, nil
+		r.pageAnnotCanon, r.annotCanon, r.annotCanonLen = nil, nil, 0
+		r.sigIndexLoaded = false
+		r.stamps, r.pendingStamps, r.pageStampsLoaded = nil, nil, nil
+		r.pendingStampKeys, r.stampCanon, r.stampCanonLen = nil, nil, 0
+		if r.doc != nil {
 			r.relatedPending = true
+			if r.ofd != nil && r.documentRoot != "" {
+				_ = r.reloadDocumentResourcesContext(context.Background(), r.doc)
+			}
 		}
 	}
 }
@@ -158,15 +172,21 @@ func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 		delete(r.backendStates, stampContentStateKey{})
 	}
 	if pathCaseChanged {
-		r.imageCache.clear()
-		r.templatePages.clear()
+		var resources *Resources
+		if r.reader != nil {
+			resources = r.reader.resources
+		}
+		r.imageCache = resourceCache[string, image.Image](resources, imageCacheLimit)
+		r.templatePages = nil
 		clear(r.templatePageCache)
 		if r.sharedBackendStates != nil {
-			for key := range r.sharedBackendStates {
-				if _, ok := key.(sharedPathCacheKey); ok {
-					delete(r.sharedBackendStates, key)
+			nextShared := make(map[any]any, len(r.sharedBackendStates))
+			for key, val := range r.sharedBackendStates {
+				if _, ok := key.(sharedPathCacheKey); !ok {
+					nextShared[key] = val
 				}
 			}
+			r.sharedBackendStates = nextShared
 		}
 	}
 }
@@ -187,6 +207,7 @@ func (e *Editor) SetCompatibility(options CompatibilityOptions) {
 		return
 	}
 	e.compatibility = options
+	e.fontRenderer = nil
 	if e.source != nil && e.source.reader != nil {
 		e.source.reader.SetCompatibility(options)
 	}

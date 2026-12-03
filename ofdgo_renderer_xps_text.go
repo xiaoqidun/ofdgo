@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"crypto/sha256"
+	"errors"
 	"image/color"
 	"math"
 	"strings"
@@ -204,8 +205,11 @@ func (pr *xpsPageRenderer) renderOFDText(
 				item := xpsgo.GlyphBuildItem{GlyphID: g.gid}
 				if gIdx+1 < totalGlyphs {
 					adv := (localXs[gIdx+1] - localXs[gIdx]) * 100.0 / emSizeXPS
-					if !finite(adv) || adv < 0 {
+					if !finite(adv) || adv < -1e-4 {
 						return false
+					}
+					if adv < 0 {
+						adv = 0
 					}
 					item.AdvanceWidth = adv
 					item.HasAdvanceWidth = true
@@ -231,6 +235,9 @@ func (pr *xpsPageRenderer) renderOFDText(
 		gb := xpsgo.NewGlyphsBuilder(exportedFont.uri, exportedFont.resource, emSizeXPS)
 		glyphsElem, err := gb.BuildClusters(pr.session.ctx, clusters, emitOrigin, opts)
 		if err != nil || glyphsElem == nil {
+			if pr.session.ctx.Err() != nil {
+				pr.err = pr.session.ctx.Err()
+			}
 			return false
 		}
 		elements = append(elements, glyphsElem)
@@ -566,6 +573,9 @@ func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m 
 	gb := xpsgo.NewGlyphsBuilder(exportedFont.uri, exportedFont.resource, emSizeXPS)
 	glyphs, err := gb.BuildClusters(r.session.ctx, clusters, origin, opts)
 	if err != nil || glyphs == nil {
+		if r.session.ctx.Err() != nil {
+			r.err = r.session.ctx.Err()
+		}
 		return nil, false
 	}
 	return glyphs, true
@@ -596,9 +606,9 @@ func (s *xpsStreamSession) registerSFNTData(data []byte, isEmbedded bool) (*xpsE
 		s.err = err
 		return nil, false
 	}
-	digest := sha256.Sum256(data)
-	if existing, ok := s.fonts[digest]; ok {
-		return existing, true
+	key := xpsFontCacheKey{digest: sha256.Sum256(data), keepFull: s.keepEmbeddedFonts && isEmbedded}
+	if existing, ok := s.fonts[key]; ok {
+		return existing, existing != nil
 	}
 	parsed, err := xpsgo.ParseFontResource(s.ctx, data, 0)
 	if err != nil || parsed == nil {
@@ -609,7 +619,7 @@ func (s *xpsStreamSession) registerSFNTData(data []byte, isEmbedded bool) (*xpsE
 	}
 	obfuscate := true
 	var uri string
-	if s.keepEmbeddedFonts && isEmbedded {
+	if key.keepFull {
 		uri, err = s.writer.AddFontWithOptions(s.ctx, data, &xpsgo.AddFontOptions{
 			Obfuscate:   &obfuscate,
 			Deduplicate: true,
@@ -620,10 +630,18 @@ func (s *xpsStreamSession) registerSFNTData(data []byte, isEmbedded bool) (*xpsE
 		})
 	}
 	if err != nil {
+		if s.ctx.Err() != nil {
+			s.err = s.ctx.Err()
+			return nil, false
+		}
+		if errors.Is(err, xpsgo.ErrRestricted) || errors.Is(err, xpsgo.ErrUnsupported) {
+			s.fonts[key] = nil
+			return nil, false
+		}
 		s.err = err
 		return nil, false
 	}
 	entry := &xpsExportFont{uri: uri, resource: parsed}
-	s.fonts[digest] = entry
+	s.fonts[key] = entry
 	return entry, true
 }

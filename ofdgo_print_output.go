@@ -594,6 +594,11 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	}
 	source := editorSnapshotBuffer{encryptSpill: p.renderer.reader != nil && p.renderer.reader.encryption != nil}
 	defer func() { _ = source.Close() }()
+	prevDPI := p.renderer.dpi
+	if p.options.DPI > 0 {
+		p.renderer.dpi = p.options.DPI
+	}
+	defer func() { p.renderer.dpi = prevDPI }()
 	if format == "oxps" {
 		err = p.renderer.RenderToMultiPageOpenXPSContext(ctx, &source, indices...)
 	} else {
@@ -653,7 +658,7 @@ func (p *PrintDocument) buildPrintTicket() (*xpsgo.PrintSettings, error) {
 // 返回: PrintSide 当前纸面, func() Context恢复回调, error 状态、索引或取消错误
 func (p *PrintDocument) printSide(ctx context.Context, index int) (PrintSide, func(), error) {
 	if ctx == nil {
-		return PrintSide{}, nil, fmt.Errorf("nil print context")
+		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return PrintSide{}, nil, err
@@ -689,13 +694,17 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 		return fmt.Errorf("svg: %w", ErrBackendUnavailable)
 	}
 	out := bufio.NewWriter(convertWriter{ctx: ctx, writer: writer, count: new(int64)})
-	fmt.Fprintf(out, `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" height="%gmm" viewBox="0 0 %g %g"><rect width="100%%" height="100%%" fill="white"/>`, side.Width, side.Height, side.Width, side.Height)
+	if _, err := fmt.Fprintf(out, `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" height="%gmm" viewBox="0 0 %g %g"><rect width="100%%" height="100%%" fill="white"/>`, side.Width, side.Height, side.Width, side.Height); err != nil {
+		return err
+	}
 	if p.options.Raster || p.options.Grayscale {
 		img, err := p.renderPrintImage(ctx, index, p.options.DPI)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, `<image width="%g" height="%g" xlink:href="data:image/png;base64,`, side.Width, side.Height)
+		if _, err := fmt.Fprintf(out, `<image width="%g" height="%g" xlink:href="data:image/png;base64,`, side.Width, side.Height); err != nil {
+			return err
+		}
 		encoder := base64.NewEncoder(base64.StdEncoding, out)
 		if err := png.Encode(encoder, img); err != nil {
 			return err
@@ -703,7 +712,9 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 		if err := encoder.Close(); err != nil {
 			return err
 		}
-		out.WriteString(`"/>`)
+		if _, err := out.WriteString(`"/>`); err != nil {
+			return err
+		}
 	} else {
 		for i, placement := range side.Placements {
 			if err := ctx.Err(); err != nil {
@@ -724,7 +735,9 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 				return err
 			}
 			c, m := placement.Clip, placement.Transform
-			fmt.Fprintf(out, `<defs><clipPath id="print%d"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#print%d)"><image width="%g" height="%g" transform="matrix(%g %g %g %g %g %g)" xlink:href="data:image/svg+xml;base64,`, i, c.X, c.Y, c.W, c.H, i, placement.Width, placement.Height, m[0], m[1], m[2], m[3], m[4], m[5])
+			if _, err := fmt.Fprintf(out, `<defs><clipPath id="print%d"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#print%d)"><image width="%g" height="%g" transform="matrix(%g %g %g %g %g %g)" xlink:href="data:image/svg+xml;base64,`, i, c.X, c.Y, c.W, c.H, i, placement.Width, placement.Height, m[0], m[1], m[2], m[3], m[4], m[5]); err != nil {
+				return err
+			}
 			encoder := base64.NewEncoder(base64.StdEncoding, out)
 			if _, err := encoder.Write(data); err != nil {
 				return err
@@ -732,16 +745,24 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 			if err := encoder.Close(); err != nil {
 				return err
 			}
-			out.WriteString(`"/></g>`)
+			if _, err := out.WriteString(`"/></g>`); err != nil {
+				return err
+			}
 		}
 		for _, line := range p.printLines(side) {
-			fmt.Fprintf(out, `<path d="M %g %g L %g %g" fill="none" stroke="black" stroke-width="0.15"/>`, line[0], line[1], line[2], line[3])
+			if _, err := fmt.Fprintf(out, `<path d="M %g %g L %g %g" fill="none" stroke="black" stroke-width="0.15"/>`, line[0], line[1], line[2], line[3]); err != nil {
+				return err
+			}
 		}
 		if side.Label != "" {
-			fmt.Fprintf(out, `<text x="%g" y="%g" font-family="sans-serif" font-size="2.8" fill="black">%s</text>`, side.LabelX, side.LabelY, html.EscapeString(side.Label))
+			if _, err := fmt.Fprintf(out, `<text x="%g" y="%g" font-family="sans-serif" font-size="2.8" fill="black">%s</text>`, side.LabelX, side.LabelY, html.EscapeString(side.Label)); err != nil {
+				return err
+			}
 		}
 	}
-	out.WriteString(`</svg>`)
+	if _, err := out.WriteString(`</svg>`); err != nil {
+		return err
+	}
 	return out.Flush()
 }
 
@@ -829,12 +850,28 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 			draw.Draw(dst, targetRect, tileImg, tileImg.Bounds().Min, draw.Over)
 		}
 	}
+	lineThick := max(1, int(math.Round(0.15*scale)))
+	halfLow := (lineThick - 1) / 2
+	halfHigh := lineThick - 1 - halfLow
 	for _, line := range p.printLines(side) {
 		x0, y0, x1, y1 := line[0]*scale, line[1]*scale, line[2]*scale, line[3]*scale
 		steps := max(1, int(math.Ceil(math.Max(math.Abs(x1-x0), math.Abs(y1-y0)))))
 		for i := 0; i <= steps; i++ {
 			t := float64(i) / float64(steps)
-			dst.Set(int(x0+(x1-x0)*t), int(y0+(y1-y0)*t), color.Black)
+			px := min(max(0, int(math.Round(x0+(x1-x0)*t))), w-1)
+			py := min(max(0, int(math.Round(y0+(y1-y0)*t))), h-1)
+			for dy := -halfLow; dy <= halfHigh; dy++ {
+				yy := py + dy
+				if yy < 0 || yy >= h {
+					continue
+				}
+				for dx := -halfLow; dx <= halfHigh; dx++ {
+					xx := px + dx
+					if xx >= 0 && xx < w {
+						dst.Set(xx, yy, color.Black)
+					}
+				}
+			}
 		}
 	}
 	if side.Label != "" {

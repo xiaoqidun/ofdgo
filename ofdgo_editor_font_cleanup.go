@@ -315,17 +315,23 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 	if err != nil {
 		return err
 	}
+	markUnsafe := func(name string) {
+		if font := usage[resolveOutputPath(actual, lower, name)]; font != nil {
+			font.unsafe = true
+		}
+		if font := usage[name]; font != nil {
+			font.unsafe = true
+		}
+	}
 	for _, source := range references {
 		for name := range source.files {
-			if font := usage[name]; font != nil && !source.versions[name] {
-				font.unsafe = true
+			if !source.versions[name] {
+				markUnsafe(name)
 			}
 		}
 		for _, definition := range source.definitions {
 			for name := range definition.files {
-				if font := usage[name]; font != nil {
-					font.unsafe = true
-				}
+				markUnsafe(name)
 			}
 		}
 	}

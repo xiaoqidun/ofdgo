@@ -529,6 +529,12 @@ func (e *Editor) ProcessFonts(ctx context.Context, mode FontMode) ([]FontChange,
 // 入参: ctx 取消Context, options 字体处理选项
 // 返回: []FontChange 字体处理结果, error 取消、回调或结构错误
 func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProcessOptions) ([]FontChange, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mode := options.Mode
 	if mode > FontSubset {
 		return nil, fmt.Errorf("invalid font mode")
@@ -684,17 +690,23 @@ func (e *Editor) processSubsetFonts(ctx context.Context, progress func(stage str
 			if err != nil {
 				return nil, err
 			}
+			markUnsafe := func(name string) {
+				if font := usage[reader.resolvePackagePath(name)]; font != nil {
+					font.unsafe = true
+				}
+				if font := usage[name]; font != nil {
+					font.unsafe = true
+				}
+			}
 			for _, source := range references {
 				for name := range source.files {
-					if font := usage[name]; font != nil && !source.versions[name] {
-						font.unsafe = true
+					if !source.versions[name] {
+						markUnsafe(name)
 					}
 				}
 				for _, definition := range source.definitions {
 					for name := range definition.files {
-						if font := usage[name]; font != nil {
-							font.unsafe = true
-						}
+						markUnsafe(name)
 					}
 				}
 			}

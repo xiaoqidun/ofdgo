@@ -276,37 +276,32 @@ func (r *Renderer) fontDigest(data []byte) [32]byte {
 	return sha256.Sum256(data)
 }
 
-// resetFontCache 重置字体解析及字形缓存，保留图片和非字体后端状态
+// resetFontCache 重置字体解析及字形缓存，替换为新本地实例而不清空跨Fork共享缓存
 func (r *Renderer) resetFontCache() {
-	if r.fontSourcesCache != nil {
-		r.fontSourcesCache.data.clear()
-		r.fontSourcesCache.collections.clear()
-		r.fontSourcesCache.resolved.clear()
+	var resources *Resources
+	if r.reader != nil {
+		resources = r.reader.resources
 	}
-	r.fontSourcesCache = newFontSourceCache(r.reader.resources)
+	r.fontSourcesCache = newFontSourceCache(resources)
 	r.resetFontBackendCache()
 }
 
-// resetFontBackendCache 清理后端字体对象，保留字体文件和图片缓存
+// resetFontBackendCache 重置后端字体对象缓存，替换为新本地实例而不清空跨Fork共享缓存
 func (r *Renderer) resetFontBackendCache() {
-	r.fontPreparations.clear()
-	r.fontMetrics.clear()
-	r.glyphOutlines.clear()
-	for _, state := range r.sharedBackendStates {
-		if cache, ok := state.(interface{ clear() }); ok {
-			cache.clear()
-		}
+	var resources *Resources
+	if r.reader != nil {
+		resources = r.reader.resources
 	}
 	r.sharedBackendStates = make(map[any]any)
 	r.preparedFonts = make(map[string]*PreparedFont)
-	r.fontPreparations = resourceCache[[32]byte, PreparedFont](r.reader.resources, 64<<20)
+	r.fontPreparations = resourceCache[[32]byte, PreparedFont](resources, 64<<20)
 	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
 	if r.fontSourcesCache != nil {
 		r.fontSourcesCache.fallback = ResolvedFont{}
 		r.fontSourcesCache.fallbackRead = false
 	}
-	r.fontMetrics = resourceCache[[32]byte, FontMetrics](r.reader.resources, 64<<20)
-	r.glyphOutlines = resourceCache[glyphOutlineKey, GeometryPath](r.reader.resources, 16<<20)
+	r.fontMetrics = resourceCache[[32]byte, FontMetrics](resources, 64<<20)
+	r.glyphOutlines = resourceCache[glyphOutlineKey, GeometryPath](resources, 16<<20)
 	for _, state := range r.backendStates {
 		if fonts, ok := state.(interface{ resetFonts() }); ok {
 			fonts.resetFonts()

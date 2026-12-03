@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -220,7 +221,13 @@ func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return encodeSanitizedCIDCFF(data[:headerEnd], data[headerEnd:topStart], dict, slices.Clone(ros), data[topStart+topSize:stringEnd], data[stringEnd:globalEnd], len(chars), encodedChars, privData, localData)
+		cidCharset := readRawCFFCharset(data, dict, len(chars))
+		fdExtra := maps.Clone(fdDict)
+		delete(fdExtra, 18)
+		if transform != nil {
+			delete(fdExtra, 1207)
+		}
+		return encodeSanitizedCIDCFF(data[:headerEnd], data[headerEnd:topStart], dict, slices.Clone(ros), data[topStart+topSize:stringEnd], data[stringEnd:globalEnd], len(chars), cidCharset, encodedChars, fdExtra, privData, localData)
 	}
 	return replaceCFFCharstrings(data, dict, topStart, topSize, charStart, charSize, chars, explicitCharset)
 }
@@ -354,6 +361,7 @@ func SanitizeCFF(data []byte) ([]byte, error) {
 	}
 	charStringsData := data[charStringsOff:charEnd]
 	ros := slices.Clone(topDict[1230])
+	cidCharset := readRawCFFCharset(data, topDict, len(chars))
 	for op := 1230; op <= 1238; op++ {
 		delete(topDict, op)
 	}
@@ -377,7 +385,7 @@ func SanitizeCFF(data []byte) ([]byte, error) {
 		finalPrivData = encodeCFFDict(pDict)
 	}
 	if len(chars)-1 > 64999 && len(ros) == 3 {
-		return encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, globalSubrIndexData, len(chars), charStringsData, finalPrivData, localSubrData)
+		return encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, globalSubrIndexData, len(chars), cidCharset, charStringsData, nil, finalPrivData, localSubrData)
 	}
 	stringIndexData, charsetData, err := sanitizedCFFCharset(stringIndexData, len(chars))
 	if err != nil {
@@ -752,7 +760,7 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		return nil, err
 	}
 	if len(inlined)-1 > 64999 && len(ros) == 3 {
-		return encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, len(inlined), charStringsData, finalPrivData, nil)
+		return encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, len(inlined), nil, charStringsData, nil, finalPrivData, nil)
 	}
 	stringIndexData, charsetData, err := sanitizedCFFCharset(stringIndexData, len(inlined))
 	if err != nil {
@@ -913,20 +921,41 @@ func encodeSanitizedCFF(header, names []byte, dict cffDict, strings, globals, ch
 	return out.Bytes(), nil
 }
 
+// readRawCFFCharset 从原始CFF字典提取有效CID/SID字符集并编码为紧凑格式
+// 入参: data 原始CFF字节, dict 顶层字典, numGlyphs 字形总数
+// 返回: []byte 编码后的字符集，无有效自定义字符集时返回nil
+func readRawCFFCharset(data []byte, dict cffDict, numGlyphs int) []byte {
+	off, err := cffDictOffset(data, dict, 15)
+	if err != nil || off <= 2 {
+		return nil
+	}
+	ids, err := parseCFFCharset(data, off, numGlyphs)
+	if err != nil || len(ids) != numGlyphs {
+		return nil
+	}
+	return encodeCFFSubsetCharset(ids)
+}
+
 // encodeSanitizedCIDCFF 按单字体字典格式组装字形数超SID上限的标准CID CFF字体
-// 入参: header 头部, names 名称索引, dict 顶层字典, ros 注册排序补充信息, strings 字符串索引, globals 全局子程序索引, numGlyphs 字形总数, chars 字形索引, private 私有字典, locals 局部子程序索引
+// 入参: header 头部, names 名称索引, dict 顶层字典, ros 注册排序补充信息, strings 字符串索引, globals 全局子程序索引, numGlyphs 字形总数, charset 可选字符集字节, chars 字形索引, fdExtra 可选FD附加字段, private 私有字典, locals 局部子程序索引
 // 返回: []byte CID CFF字体数据, error 字形数或偏移错误
-func encodeSanitizedCIDCFF(header, names []byte, dict cffDict, ros []float64, strings, globals []byte, numGlyphs int, chars, private, locals []byte) ([]byte, error) {
+func encodeSanitizedCIDCFF(header, names []byte, dict cffDict, ros []float64, strings, globals []byte, numGlyphs int, charset, chars []byte, fdExtra cffDict, private, locals []byte) ([]byte, error) {
 	if numGlyphs < 2 || numGlyphs > 65535 {
 		return nil, fmt.Errorf("invalid CID CFF glyph count %d", numGlyphs)
 	}
 	delete(dict, 18)
 	dict[1230] = ros
 	dict[1234] = []float64{float64(numGlyphs)}
-	nLeft := numGlyphs - 2
-	charset := []byte{2, 0, 1, byte(nLeft >> 8), byte(nLeft)}
+	if len(charset) == 0 {
+		nLeft := numGlyphs - 2
+		charset = []byte{2, 0, 1, byte(nLeft >> 8), byte(nLeft)}
+	}
 	fdSelect := []byte{3, 0, 1, 0, 0, 0, byte(numGlyphs >> 8), byte(numGlyphs)}
-	fdDict := cffDict{18: {float64(len(private)), 0}}
+	fdDict := maps.Clone(fdExtra)
+	if fdDict == nil {
+		fdDict = make(cffDict)
+	}
+	fdDict[18] = []float64{float64(len(private)), 0}
 	prefix := len(header) + len(names) + len(strings) + len(globals)
 	for range 16 {
 		top, err := encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})

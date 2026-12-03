@@ -343,6 +343,16 @@ export class PrintDialog {
 		}, 160);
 	}
 
+	reload(updates) {
+		if (!this.context || this.destroyed) return;
+		if (updates) Object.assign(this.context, updates);
+		this.prepared = false;
+		this.layout = null;
+		this.job = null;
+		this.previewSequence = (this.previewSequence || 0) + 1;
+		this.schedule();
+	}
+
 	async refresh(sequence) {
 		if (!this.current(sequence)) return;
 		const context = this.context;
@@ -375,7 +385,7 @@ export class PrintDialog {
 			if (layout.sides.some(side => side.placements.some(placement => placement.clipped))) this.status("内容超出可打印区域");
 			if (this.manual() && options.sides === "back" && !layout.backContent) this.status("背面为空白");
 		} catch (error) {
-			if (this.current(sequence)) this.status(error.code === "printDenied" ? "文档禁止打印" : error.message);
+			if (this.current(sequence)) this.status(error.message);
 		} finally {
 			if (this.current(sequence)) this.controls();
 		}

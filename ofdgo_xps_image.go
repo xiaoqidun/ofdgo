@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -35,19 +36,31 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.clearPendingImageLink()
 	forceFallback := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
 	if !forceFallback && ev.TileMode != xpsgo.TileNone {
 		if ev.ClipPath != nil && ev.Brush != nil {
 			toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
 			pageMatrix := codecxps.Multiply(toMM, ev.State.Matrix)
+			beforeObjs := len(c.objects)
+			beforeDeferred := len(c.importer.deferredLinks)
 			_, err := c.emitFilledGeometry(ctx, ev.ClipPath, pageMatrix, ev.Brush, ev.State, ev.State.Opacity, c.resolveActions(ctx, ev.State), ev.Element())
+			if err == nil && ev.State.NavigateURI != "" && (len(c.objects) > beforeObjs || len(c.importer.deferredLinks) > beforeDeferred) {
+				c.setPendingImageLink(ev.ClipPath, ev.State.NavigateURI, ev.State.Matrix)
+			}
 			return err
 		}
 	}
 	if !forceFallback && ev.NeedsRasterFallback {
-		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackImageViewbox | xpsgo.FallbackImageTile)
-		if otherReasons != 0 || ev.ImageExtent.X <= 0 || ev.ImageExtent.Y <= 0 {
+		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackImageViewbox | xpsgo.FallbackImageTile | xpsgo.FallbackMissingWatermarkFont)
+		if otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone || ev.ImageExtent.X <= 0 || ev.ImageExtent.Y <= 0 {
 			forceFallback = true
+		} else if ev.FallbackReasons&xpsgo.FallbackImageViewbox != 0 {
+			if ev.Brush == nil || !finite(ev.Brush.Viewbox.X) || !finite(ev.Brush.Viewbox.Y) || !finite(ev.Brush.Viewbox.Width) || !finite(ev.Brush.Viewbox.Height) || ev.Brush.Viewbox.Width <= 0 || ev.Brush.Viewbox.Height <= 0 || !finite(ev.Brush.Viewport.X) || !finite(ev.Brush.Viewport.Y) || !finite(ev.Brush.Viewport.Width) || !finite(ev.Brush.Viewport.Height) || ev.Brush.Viewport.Width <= 0 || ev.Brush.Viewport.Height <= 0 {
+				forceFallback = true
+			} else if _, invOK := codecxps.Invert(ev.ImageTransform); !invOK {
+				forceFallback = true
+			}
 		}
 	}
 	if forceFallback {
@@ -55,7 +68,14 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 			return fmt.Errorf("XPS image requires raster fallback in strict mode")
 		}
 		if elem := ev.Element(); elem != nil {
-			return c.rasterizeElement(ctx, elem, ev.State)
+			beforeObjs := len(c.objects)
+			beforeDeferred := len(c.importer.deferredLinks)
+			if err := c.rasterizeElement(ctx, elem, ev.State); err != nil {
+				return err
+			}
+			if ev.ClipPath != nil && ev.State.NavigateURI != "" && (len(c.objects) > beforeObjs || len(c.importer.deferredLinks) > beforeDeferred) {
+				c.setPendingImageLink(ev.ClipPath, ev.State.NavigateURI, ev.State.Matrix)
+			}
 		}
 		return nil
 	}
@@ -92,6 +112,17 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 		E: imgToPageMM.E - box.X,
 		F: imgToPageMM.F - box.Y,
 	}
+	clipStack := ev.State.Clip
+	if ev.ClipPath != nil {
+		extra := make([]xpsgo.WalkClip, len(clipStack)+1)
+		copy(extra, clipStack)
+		extra[len(clipStack)] = xpsgo.WalkClip{Geometry: ev.ClipPath, Matrix: ev.State.Matrix}
+		clipStack = extra
+	}
+	clips, emptyClip := c.buildClips(clipStack, box)
+	if emptyClip {
+		return nil
+	}
 	actions := c.resolveActions(ctx, ev.State)
 	imgObj := ImageObject{
 		Boundary:   codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
@@ -104,21 +135,42 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 		a := alphaByte
 		imgObj.Alpha = &a
 	}
-	clipStack := ev.State.Clip
-	if ev.ClipPath != nil {
-		extra := make([]xpsgo.WalkClip, len(clipStack)+1)
-		copy(extra, clipStack)
-		extra[len(clipStack)] = xpsgo.WalkClip{Geometry: ev.ClipPath, Matrix: ev.State.Matrix}
-		clipStack = extra
-	}
-	clips := c.buildClips(clipStack, box)
 	if clips != nil {
 		imgObj.Clips = clips
 	}
 	c.deferStreamLinkIfNeeded(ev.State, actions, box, clips)
+	if ev.ClipPath != nil && ev.State.NavigateURI != "" {
+		c.setPendingImageLink(ev.ClipPath, ev.State.NavigateURI, ev.State.Matrix)
+	}
 	c.objects = append(c.objects, GraphicObject{Type: "ImageObject", ImageObject: imgObj})
 	c.importer.report.ImageObjects++
 	return nil
+}
+
+// pngHasCICP 检查PNG数据块头是否包含cICP色彩空间描述块
+// 入参: data 原始PNG字节
+// 返回: bool 是否含cICP块
+func pngHasCICP(data []byte) bool {
+	if len(data) < 20 {
+		return false
+	}
+	pos := 8
+	for pos+12 <= len(data) {
+		chunkLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		chunkType := string(data[pos+4 : pos+8])
+		if chunkType == "cICP" {
+			return true
+		}
+		if chunkType == "IDAT" || chunkType == "IEND" {
+			return false
+		}
+		next := pos + 12 + chunkLen
+		if chunkLen < 0 || next <= pos || next > len(data) {
+			return false
+		}
+		pos = next
+	}
+	return false
 }
 
 // decodeXPSImage 读取并按压缩与色彩策略直通或解码编码XPS图像部件
@@ -127,7 +179,7 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart string) (*xpsCachedImage, error) {
 	if profilePart == "" && p.compression.Mode != CompressionLossy {
 		if raw, err := p.source.ReadPart(ctx, imagePart); err == nil && len(raw) > 0 {
-			if baseimage.IsPNG(raw) || baseimage.IsJPEG(raw) {
+			if (baseimage.IsPNG(raw) && !pngHasCICP(raw)) || baseimage.IsJPEG(raw) {
 				if cfg, format, cfgErr := baseimage.DecodeConfigDataContext(ctx, raw); cfgErr == nil && (format == "png" || format == "jpeg") && cfg.Width > 0 && cfg.Height > 0 && validateImageStructure(ctx, raw, format) == nil {
 					return &xpsCachedImage{digest: sha256.Sum256(raw), raw: raw, isRaw: true}, nil
 				}

@@ -355,6 +355,39 @@ func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOp
 	return optimizeRasterResource(ctx, data, pixels, options, size, baseimage.Density{})
 }
 
+// tiffLayoutWithinBudget 校检TIFF主目录、透明蒙版子目录及合并显示尺寸是否均处于内存上限内
+// 入参: layout TIFF目录布局, limit 字节预算上限
+// 返回: bool 是否允许安全解码
+func tiffLayoutWithinBudget(layout baseimage.TIFFLayout, limit int64) bool {
+	if layout.Width <= 0 || layout.Height <= 0 {
+		return false
+	}
+	pixelSize := int64(layout.DecodedPixelBytes())
+	if pixelSize <= 0 || int64(layout.Width) > limit/pixelSize/int64(layout.Height) {
+		return false
+	}
+	if layout.TileWidth != 0 && (layout.TileHeight <= 0 || int64(layout.TileWidth) > limit/pixelSize/int64(layout.TileHeight)) {
+		return false
+	}
+	display := layout.DisplaySize()
+	if display.X <= 0 || display.Y <= 0 || int64(display.X) > limit/8/int64(display.Y) {
+		return false
+	}
+	if mask := layout.Transparency; mask != nil {
+		if mask.Width <= 0 || mask.Height <= 0 {
+			return false
+		}
+		maskPixel := int64(mask.DecodedPixelBytes())
+		if maskPixel <= 0 || int64(mask.Width) > limit/maskPixel/int64(mask.Height) {
+			return false
+		}
+		if mask.TileWidth != 0 && (mask.TileHeight <= 0 || int64(mask.TileWidth) > limit/maskPixel/int64(mask.TileHeight)) {
+			return false
+		}
+	}
+	return true
+}
+
 // optimizeTIFFResource 压缩单目录TIFF，保留方向、透明度、采样精度及像素密度
 // 主图或单个瓦片的预计缓冲超限时保留原编码
 // 入参: ctx 取消Context, data TIFF编码, options 压缩选项, size 显示像素需求
@@ -364,11 +397,7 @@ func optimizeTIFFResource(ctx context.Context, data []byte, options CompressionO
 	if err != nil {
 		return data, ctx.Err()
 	}
-	pixelSize := int64(layout.DecodedPixelBytes())
-	if int64(layout.Width) > outputOptimizationBufferLimit/pixelSize/int64(layout.Height) {
-		return data, ctx.Err()
-	}
-	if layout.TileWidth != 0 && int64(layout.TileWidth) > outputOptimizationBufferLimit/pixelSize/int64(layout.TileHeight) {
+	if !tiffLayoutWithinBudget(layout, outputOptimizationBufferLimit) {
 		return data, ctx.Err()
 	}
 	density, ok := baseimage.TIFFConversionDensity(data, layout, options.Mode == CompressionLossy)

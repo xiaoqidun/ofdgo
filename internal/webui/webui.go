@@ -2980,6 +2980,8 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 	}
 	if e.currentSession.Renderer.RenderAnnotations() != args[1].Bool() {
 		e.currentSession.Renderer.SetRenderAnnotations(args[1].Bool())
+		e.currentSession.fontAnnotations = args[1].Bool()
+		e.currentSession.resetFontInfo()
 		e.currentSession.textCache.Clear()
 	}
 	return e.currentSession.summary(nil), nil
@@ -3117,8 +3119,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 		s.signaturesRead = false
 		s.signatures = nil
 		s.signatureError = nil
-		s.fontsRead = false
-		s.fontScan = nil
+		s.resetFontInfo()
 	}
 	return map[string]any{"reloaded": false}, nil
 }

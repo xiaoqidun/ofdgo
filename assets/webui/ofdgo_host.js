@@ -436,7 +436,14 @@ class BrowserEngine {
 			let opened = source.external
 				? await this.callSlot(slot, "ofdgoOpenSource", [source.file, source.fonts, null, source.annotations, source.fontNames])
 				: await this.callSlot(slot, "ofdgoOpen", [source.file, source.fonts, source.annotations]);
-			if (source.external && (source.document || 0) !== (opened.data.documentIndex || 0)) opened = await this.callSlot(slot, "ofdgoLoadSource", []);
+			if (source.external && (source.document || 0) !== (opened.data.documentIndex || 0)) {
+				let loaded;
+				do {
+					if (!this.slots.has(slot)) return;
+					loaded = await this.callSlot(slot, "ofdgoLoadSource", []);
+				} while (!loaded.data?.done);
+				opened = { ...loaded, data: loaded.data.doc || {} };
+			}
 			if ((source.document || 0) !== (opened.data.documentIndex || 0)) opened = await this.callSlot(slot, "ofdgoSelectDocument", [source.document]);
 			if ((source.version || "") !== (opened.data.documentVersion || "")) await this.callSlot(slot, "ofdgoSelectVersion", [source.version || ""]);
 			if (this.slots.has(slot)) this.startupTime = performance.now() - started;
@@ -762,7 +769,6 @@ class NativeHost {
 		let pending = Promise.resolve();
 		let termination = null;
 		const readers = new Set();
-		const inputs = new Set();
 		const requests = new Map();
 		const completions = new Map();
 		const emit = data => {
@@ -799,10 +805,6 @@ class NativeHost {
 					return;
 				}
 				if (data.type === "font") return;
-				if (["ofdgoDetectFormat", "ofdgoOpen", "ofdgoOpenSource"].includes(data.name)) {
-					const input = data.args?.[0];
-					if (input?.nativeFile && !input.temporary) inputs.add(input.nativeFile);
-				}
 				const parallel = READ_ONLY_OPERATIONS.has(data.name);
 				if (replacesSourceSession(data.name, data.args)) {
 					for (const request of requests.values()) {
@@ -860,8 +862,6 @@ class NativeHost {
 					unsubscribe?.();
 					for (const resolve of completions.values()) resolve({ok:false, canceled:true, error:"会话已关闭"});
 					completions.clear();
-					await Promise.all([...inputs].map(file => host.call("release", {file}).catch(() => {})));
-					inputs.clear();
 				});
 				return termination;
 			},

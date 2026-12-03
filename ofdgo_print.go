@@ -724,12 +724,15 @@ func (p *PrintDocument) Close() error {
 // 返回: *PrintDocument 打印任务, error 准备错误
 func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*PrintDocument, error) {
 	if ctx == nil {
-		return nil, fmt.Errorf("nil print context")
+		ctx = context.Background()
 	}
 	if r == nil || r.reader == nil {
 		return nil, fmt.Errorf("missing print renderer")
 	}
 	if err := r.compatibility.Validate(); err != nil {
+		return nil, err
+	}
+	if err := r.compression.Validate(); err != nil {
 		return nil, err
 	}
 	o, err := normalizePrintOptions(options)
@@ -788,8 +791,11 @@ func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*Pri
 // 入参: ctx 准备上下文, options 排版选项, rendererOptions 字体及后端覆盖配置
 // 返回: *PrintDocument 打印任务, error 快照或准备错误
 func (e *Editor) PreparePrint(ctx context.Context, options PrintOptions, rendererOptions ...RendererOption) (*PrintDocument, error) {
-	if ctx == nil || e == nil {
-		return nil, fmt.Errorf("missing print editor or context")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e == nil {
+		return nil, fmt.Errorf("missing print editor")
 	}
 	snapshot, err := e.Snapshot(ctx)
 	if err != nil {

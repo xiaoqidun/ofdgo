@@ -30,28 +30,29 @@ import (
 
 // XPSStreamPrintOptions 配置前向流式XPS或OpenXPS虚拟打印机的物理纸面拼版参数，物理尺寸单位为毫米
 // DefaultPrintTicket为可选作业级PrintTicket XML字节，PaperWidth与PaperHeight零值沿用票据或源页尺寸
+// WatermarkFont为可选水印字体字节，PinParts指定全程锁定的常驻资源部件URI列表，OnSheet接收每个拼版纸面完成回调
 type XPSStreamPrintOptions struct {
 	DefaultPrintTicket        []byte
 	PaperWidth                float64
 	PaperHeight               float64
 	PrintableArea             *Box
+	WatermarkFont             []byte
+	PinParts                  []string
 	IgnoreUnsupportedFeatures bool
 	MaxSheets                 int
 	MaxPlacements             int
+	OnSheet                   func(ctx context.Context, sheetIndex int, back bool, editor *Editor, pageIndex int) error
 }
 
 // XPSStreamOptions 配置前向流式XPS或OpenXPS导入与虚拟打印机拼版消费参数
 // Print为nil时按源文档原页序转换，Print非nil时按物理纸面拼版转换
-// PinParts指定流式消费全程锁定的常驻资源部件URI列表，OnSheet可选接收每个拼版物理纸面完成后的扩展回调
 type XPSStreamOptions struct {
 	Import             ImportOptions
 	Print              *XPSStreamPrintOptions
-	PinParts           []string
 	InterleavedTickets bool
 	MaxInputBytes      int64
 	MaxMemoryBytes     int64
 	MaxCacheBytes      int64
-	OnSheet            func(ctx context.Context, sheetIndex int, back bool, editor *Editor, pageIndex int) error
 }
 
 // ConvertXPSStream 从前向不可回溯流实时转换XPS或OpenXPS（含虚拟打印机PrintTicket拼版）并写入OFD输出流
@@ -125,10 +126,13 @@ func ImportXPSStream(ctx context.Context, stream io.Reader, options XPSStreamOpt
 	if options.MaxInputBytes < 0 || options.MaxMemoryBytes < 0 || options.MaxCacheBytes < 0 {
 		return nil, ImportReport{}, fmt.Errorf("invalid XPS stream limits")
 	}
-	if options.Print != nil && options.Import.DocumentIndex != 0 {
-		return nil, ImportReport{}, fmt.Errorf("XPS stream print plan does not support document index")
+	if options.Print != nil && (options.Import.DocumentIndex != 0 || options.Import.ExtractDocument) {
+		return nil, ImportReport{}, fmt.Errorf("XPS stream print plan does not support document selection")
 	}
 	renderer := NewRenderer(&Reader{resources: options.Import.Resources}, options.Import.RendererOptions...)
+	if err := renderer.compatibility.Validate(); err != nil {
+		return nil, ImportReport{}, err
+	}
 	if options.Import.RasterDPI != 0 {
 		renderer.dpi = options.Import.RasterDPI
 	}
@@ -196,7 +200,7 @@ func buildXPSStreamPrintPlanOptions(ctx context.Context, opts *XPSStreamPrintOpt
 	}
 	if opts.PrintableArea != nil {
 		area := *opts.PrintableArea
-		if !finite(area.X) || !finite(area.Y) || !finite(area.W) || !finite(area.H) || area.W <= 0 || area.H <= 0 {
+		if !finite(area.X) || !finite(area.Y) || !finite(area.W) || !finite(area.H) || area.X < 0 || area.Y < 0 || area.W <= 0 || area.H <= 0 {
 			return plan, fmt.Errorf("invalid XPS stream printable area")
 		}
 		plan.Print.Media.ImageableArea = &xpsgo.Rect{
@@ -313,7 +317,16 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		w, h := sp.Reference.Width, sp.Reference.Height
 		var contentBox, bleedBox xpsgo.Rect
 		hasContent, hasBleed := false, false
-		if header, err := sp.PageHeader(pageCtx); err == nil && header != nil {
+		header, herr := sp.PageHeader(pageCtx)
+		if herr != nil {
+			if pageCtx.Err() != nil {
+				return pageCtx.Err()
+			}
+			if options.Import.Strict {
+				return fmt.Errorf("read XPS stream page header: %w", herr)
+			}
+			imp.addWarning(Diagnostic{Document: docIdx + 1, Page: len(imp.editor.pages) + 1, Part: sp.Part(), Element: "FixedPage", Message: herr.Error()})
+		} else if header != nil {
 			if header.Width > 0 {
 				w = header.Width
 			}
@@ -492,6 +505,9 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 			IncludeInvisible:       true,
 			RenderFallbackDPI:      rasterDPI,
 		}
+		if len(options.Print.WatermarkFont) > 0 {
+			walkOpts.Watermark = &xpsgo.PrintWatermarkOptions{FontData: options.Print.WatermarkFont}
+		}
 		if back {
 			flip := sheet.Sheet.BackFlipTransform()
 			if !codecxps.IsIdentity(flip) {
@@ -508,8 +524,8 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 		if err := progress.report("convert", imp.report.Pages, 0); err != nil {
 			return err
 		}
-		if options.OnSheet != nil {
-			if err := options.OnSheet(sheetCtx, sheet.Index, back, imp.editor, pageIdx); err != nil {
+		if options.Print.OnSheet != nil {
+			if err := options.Print.OnSheet(sheetCtx, sheet.Index, back, imp.editor, pageIdx); err != nil {
 				return err
 			}
 		}
@@ -530,7 +546,7 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 	printOpts := &xpsgo.StreamPrintOptions{
 		Stream:   streamOpts,
 		Plan:     plan,
-		PinParts: options.PinParts,
+		PinParts: options.Print.PinParts,
 		OnSheet: func(sheetCtx context.Context, sheet *xpsgo.StreamPrintSheet) error {
 			if err := convertSide(sheetCtx, sheet, sheet.Sheet.Front, false); err != nil {
 				return err

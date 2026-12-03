@@ -317,6 +317,9 @@ func (b RenderBackends) Info() BackendInfo {
 // Backends 返回当前后端配置副本，可修改后通过WithRenderBackends应用
 // 返回: RenderBackends 后端组合
 func (r *Renderer) Backends() RenderBackends {
+	if r == nil {
+		return RenderBackends{}
+	}
 	return r.backends
 }
 
@@ -333,10 +336,19 @@ func (r *Renderer) CompilePage(page *PageContent) (*RasterPage, error) {
 // 入参: ctx 取消Context, page 页面内容
 // 返回: *RasterPage 只读绘制页面, error 编译或取消错误
 func (r *Renderer) CompilePageContext(ctx context.Context, page *PageContent) (*RasterPage, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.compatibility.Validate(); err != nil {
 		return nil, err
 	}
 	if r.backends.Compiler == nil {

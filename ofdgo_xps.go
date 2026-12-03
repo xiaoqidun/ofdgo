@@ -29,16 +29,18 @@ import (
 // xpsImport 按页渐进转换XPS或OpenXPS文档，实例需串行使用，输入源由调用方持有至Close
 // 页面阅读快照独立于后续转换，Finish完成全部页面、多文档与全局结构后交付独立编辑文档
 type xpsImport struct {
-	input        *Input
-	importer     *xpsImporter
-	options      ImportOptions
-	ready        []bool
-	nextDocIndex int
-	syncMu       *sync.RWMutex
-	live         *pdfLiveReader
-	targetSync   *pdfLiveReader
-	err          error
-	finished     bool
+	input             *Input
+	importer          *xpsImporter
+	options           ImportOptions
+	docID             string
+	encryptionOptions *EncryptionOptions
+	ready             []bool
+	nextDocIndex      int
+	syncMu            *sync.RWMutex
+	live              *pdfLiveReader
+	targetSync        *pdfLiveReader
+	err               error
+	finished          bool
 }
 
 // xpsImportedFont 缓存单个已拆包并注册至编辑器的字体资源与度量
@@ -181,6 +183,9 @@ func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xp
 		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
 	}
 	renderer := NewRenderer(&Reader{resources: options.Resources}, options.RendererOptions...)
+	if err := renderer.compatibility.Validate(); err != nil {
+		return nil, err
+	}
 	if options.RasterDPI != 0 {
 		renderer.dpi = options.RasterDPI
 	}
@@ -245,7 +250,11 @@ func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xp
 			_ = importer.editor.Close()
 		}
 	}()
-	if err := progress.report("convert", 0, importer.pageCount); err != nil {
+	progressTotal := importer.pageCount
+	if allDocs && xpsReader.PageCount() > progressTotal {
+		progressTotal = xpsReader.PageCount()
+	}
+	if err := progress.report("convert", 0, progressTotal); err != nil {
 		return nil, err
 	}
 	keep = true
@@ -253,6 +262,7 @@ func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xp
 		input:        input,
 		importer:     importer,
 		options:      options,
+		docID:        importer.editor.Info.DocID,
 		ready:        make([]bool, importer.pageCount),
 		nextDocIndex: 1,
 		syncMu:       &sync.RWMutex{},
@@ -323,7 +333,18 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		w, h := ref.Width, ref.Height
 		var contentBox, bleedBox xpsgo.Rect
 		hasContent, hasBleed := false, false
-		if header, herr := reader.PageHeader(ctx, pageOffset+i); herr == nil && header != nil {
+		header, herr := reader.PageHeader(ctx, pageOffset+i)
+		if herr != nil {
+			if ctx.Err() != nil {
+				_ = editor.Close()
+				return nil, ctx.Err()
+			}
+			if options.Strict {
+				_ = editor.Close()
+				return nil, fmt.Errorf("read XPS page %d header: %w", i+1, herr)
+			}
+			imp.addWarning(Diagnostic{Document: docIndex + 1, Page: i + 1, Part: ref.Part, Element: "FixedPage", Message: herr.Error()})
+		} else if header != nil {
 			if header.Width > 0 {
 				w = header.Width
 			}
@@ -400,6 +421,16 @@ func (x *xpsImport) Ready(index int) bool {
 	return index >= 0 && index < len(x.ready) && x.ready[index]
 }
 
+// progressTotal 返回转换阶段进度报告的总页数，多文档全包模式下使用源包总页数避免阶段跳变
+// 返回: int 总页数
+func (x *xpsImport) progressTotal() int {
+	total := len(x.ready)
+	if x.importer != nil && x.importer.allDocuments && x.importer.reader != nil && x.importer.reader.PageCount() > total {
+		total = x.importer.reader.PageCount()
+	}
+	return total
+}
+
 // SetEncryption 设置输出OFD文档的加密配置
 // 入参: options 加密配置，nil取消加密
 // 返回: error 配置错误
@@ -407,7 +438,17 @@ func (x *xpsImport) SetEncryption(options *EncryptionOptions) error {
 	if x.importer == nil {
 		return fmt.Errorf("XPS import is closed")
 	}
-	return x.importer.editor.SetEncryption(options)
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
+	}
+	if err := x.importer.editor.SetEncryption(options); err != nil {
+		return err
+	}
+	if x.encryptionOptions != nil {
+		clear(x.encryptionOptions.Password)
+	}
+	x.encryptionOptions = cloneEncryptionOptions(options)
+	return nil
 }
 
 // ConvertPage 转换指定索引的页面，已就绪页面不重复转换
@@ -416,6 +457,9 @@ func (x *xpsImport) SetEncryption(options *EncryptionOptions) error {
 func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 	if x.importer == nil {
 		return fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
 	}
 	if x.err != nil {
 		return x.err
@@ -461,7 +505,7 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 		return fmt.Errorf("import XPS page %d: %w", index+1, err)
 	}
 	imp.report.Pages++
-	if err := editorProgress(x.options.OnProgress).withContext(ctx).report("convert", imp.report.Pages, len(x.ready)); err != nil {
+	if err := editorProgress(x.options.OnProgress).withContext(ctx).report("convert", imp.report.Pages, x.progressTotal()); err != nil {
 		return err
 	}
 	x.ready[index] = true
@@ -474,6 +518,9 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 func (x *xpsImport) Reader(ctx context.Context, index int) (*Reader, error) {
 	if x.importer == nil {
 		return nil, fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return nil, fmt.Errorf("XPS import is finished")
 	}
 	if x.err != nil {
 		return nil, x.err
@@ -510,6 +557,9 @@ func (x *xpsImport) SyncReader(ctx context.Context, target *Reader, index int) e
 	if x.importer == nil {
 		return fmt.Errorf("XPS import is closed")
 	}
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
+	}
 	if x.err != nil {
 		return x.err
 	}
@@ -545,15 +595,10 @@ func (x *xpsImport) PageSynced(target *Reader, index int) bool {
 		return false
 	}
 	x.syncMu.RLock()
-	live, targetSync := x.live, x.targetSync
+	targetSync := x.targetSync
 	x.syncMu.RUnlock()
 	if targetSync != nil {
 		if matched, synced := targetSync.pageSynced(target, index); matched {
-			return synced
-		}
-	}
-	if live != nil {
-		if matched, synced := live.pageSynced(target, index); matched {
 			return synced
 		}
 	}
@@ -566,6 +611,9 @@ func (x *xpsImport) PageSynced(target *Reader, index int) bool {
 func (x *xpsImport) PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error) {
 	if x.importer == nil {
 		return nil, fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return nil, fmt.Errorf("XPS import is finished")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -601,6 +649,9 @@ func (x *xpsImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	if x.importer == nil {
 		return nil, ImportReport{}, fmt.Errorf("XPS import is closed")
 	}
+	if x.finished || x.importer.editor == nil {
+		return nil, ImportReport{}, fmt.Errorf("XPS import is finished")
+	}
 	if x.err != nil {
 		return nil, ImportReport{}, x.err
 	}
@@ -622,10 +673,11 @@ func (x *xpsImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 		imp.setContext(runCtx)
 		if len(pending) >= 2 && conversionWorkers(runCtx) > 1 {
 			progress := editorProgress(x.options.OnProgress).withContext(runCtx)
+			total := x.progressTotal()
 			err := imp.convertPagesParallel(runCtx, pending, func(localPage int) error {
 				imp.report.Pages++
 				x.ready[localPage] = true
-				return progress.report("convert", imp.report.Pages, len(x.ready))
+				return progress.report("convert", imp.report.Pages, total)
 			})
 			if err != nil {
 				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -641,18 +693,19 @@ func (x *xpsImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 			}
 		}
 	}
-	if !x.finished {
-		if x.importer.allDocuments && x.importer.reader.DocumentCount() > 1 {
-			if err := x.appendRemainingDocuments(ctx); err != nil {
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					x.err = err
-				}
-				return nil, ImportReport{}, err
+	if x.importer.allDocuments && x.importer.reader.DocumentCount() > 1 {
+		if err := x.appendRemainingDocuments(ctx); err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				x.err = err
 			}
+			return nil, ImportReport{}, err
 		}
-		x.finished = true
 	}
-	return x.importer.editor, x.importer.report, nil
+	editor := x.importer.editor
+	x.docID = editor.Info.DocID
+	x.finished = true
+	x.importer.editor = nil
+	return editor, x.importer.report, nil
 }
 
 // appendRemainingDocuments 将多文档XPS中第2至末尾固定文档合并为目标编辑器的多个OFD文档节点
@@ -662,6 +715,11 @@ func (x *xpsImport) appendRemainingDocuments(ctx context.Context) error {
 	imp := x.importer
 	runCtx := imp.resources.context(ctx)
 	imp.setContext(runCtx)
+	defer func() {
+		if imp.editor != nil && imp.editor.DocumentIndex() != 0 {
+			_ = imp.editor.SelectDocumentContext(context.Background(), 0)
+		}
+	}()
 	totalDocs := imp.reader.DocumentCount()
 	totalPages := imp.reader.PageCount()
 	progress := editorProgress(x.options.OnProgress).withContext(runCtx)
@@ -728,9 +786,14 @@ func (x *xpsImport) Reset(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	next.importer.editor.Info.DocID = x.importer.editor.Info.DocID
-	next.importer.editor.encryption = x.importer.editor.encryption
-	next.importer.editor.syncEncryptionHold()
+	next.docID = x.docID
+	next.importer.editor.Info.DocID = x.docID
+	if x.encryptionOptions != nil {
+		if err := next.SetEncryption(x.encryptionOptions); err != nil {
+			_ = next.Close()
+			return err
+		}
+	}
 	_ = x.Close()
 	*x = *next
 	return nil
@@ -759,6 +822,11 @@ func (x *xpsImport) Close() error {
 	}
 	x.importer = nil
 	x.input = nil
+	if x.encryptionOptions != nil {
+		clear(x.encryptionOptions.Password)
+		x.encryptionOptions = nil
+	}
+	clear(x.options.Password)
 	x.options = ImportOptions{}
 	x.ready = nil
 	return err

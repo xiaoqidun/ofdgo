@@ -32,8 +32,11 @@ func variableSFNTSubsettable(sfnt *SFNT) bool {
 	}
 	axes := int(binary.BigEndian.Uint16(fvar[8:]))
 	offset, size := int(binary.BigEndian.Uint16(fvar[4:])), int(binary.BigEndian.Uint16(fvar[10:]))
-	return axes > 0 && size >= 20 && offset >= 16 && offset <= len(fvar) && axes <= (len(fvar)-offset)/size &&
-		int(binary.BigEndian.Uint16(gvar[4:])) == axes && binary.BigEndian.Uint16(gvar[12:]) == sfnt.NumGlyphs()
+	if !(axes > 0 && size >= 20 && offset >= 16 && offset <= len(fvar) && axes <= (len(fvar)-offset)/size &&
+		int(binary.BigEndian.Uint16(gvar[4:])) == axes && binary.BigEndian.Uint16(gvar[12:]) == sfnt.NumGlyphs()) {
+		return false
+	}
+	return retainSFNTSubstitutions(sfnt.Tables["GSUB"], map[uint16]bool{0: true}, sfnt.NumGlyphs())
 }
 
 // subsetVariableSFNTFont 保留字形编号、可变轴、布局表与变体映射，仅裁剪未使用的轮廓和字形变化数据
@@ -68,6 +71,9 @@ func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 		}
 	}
 	retainLayout := retainSFNTSubstitutions(sfnt.Tables["GSUB"], usage.Glyphs, sfnt.NumGlyphs())
+	if sfnt.Tables["GSUB"] != nil && !retainLayout {
+		return nil, fmt.Errorf("variable font GSUB layout cannot be retained")
+	}
 	dependencies, err := sfnt.glyphDependencies(slices.Collect(maps.Keys(usage.Glyphs))...)
 	if err != nil {
 		return nil, err

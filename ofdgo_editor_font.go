@@ -782,21 +782,27 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 			return nil, err
 		}
 		if scoped != nil {
-			usage, err = resourceFontUsage(ctx, resources, scoped, read)
+			usage, err = resourceFontUsageWithResolver(ctx, resources, scoped, read, view.resolvePackagePath)
 			if err != nil {
 				return nil, err
 			}
+			markUnsafe := func(name string) {
+				if font := usage[view.resolvePackagePath(name)]; font != nil {
+					font.unsafe = true
+				}
+				if font := usage[name]; font != nil {
+					font.unsafe = true
+				}
+			}
 			for _, source := range references {
 				for name := range source.files {
-					if font := usage[name]; font != nil && !source.versions[name] {
-						font.unsafe = true
+					if !source.versions[name] {
+						markUnsafe(name)
 					}
 				}
 				for _, definition := range source.definitions {
 					for name := range definition.files {
-						if font := usage[name]; font != nil {
-							font.unsafe = true
-						}
+						markUnsafe(name)
 					}
 				}
 			}
@@ -1163,7 +1169,7 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 					}
 					continue
 				}
-				if object.Type != "TextObject" {
+				if object.Type != "TextObject" && object.Type != "Text" {
 					continue
 				}
 				if err := e.collectTextFontUsage(ctx, object.TextObject, used, mapped); err != nil {

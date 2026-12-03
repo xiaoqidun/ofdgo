@@ -81,10 +81,29 @@ func (r *Renderer) RenderTo(page *PageContent, writer io.Writer, format string) 
 	return r.RenderToContext(context.Background(), page, writer, format)
 }
 
+// rendererUsesDefaultBackends 判断渲染器全部非空后端是否均为内置线程安全默认实现
+// 入参: b 后端组合
+// 返回: bool 是否可安全用于Fork多核并行渲染
+func rendererUsesDefaultBackends(b RenderBackends) bool {
+	def := defaultRenderBackends()
+	return (b.FontResources == nil || sameBackend(b.FontResources, def.FontResources)) &&
+		(b.Fonts == nil || sameBackend(b.Fonts, def.Fonts)) &&
+		(b.Geometry == nil || sameBackend(b.Geometry, def.Geometry)) &&
+		(b.Compiler == nil || sameBackend(b.Compiler, def.Compiler)) &&
+		(b.Raster == nil || sameBackend(b.Raster, def.Raster)) &&
+		(b.SVG == nil || sameBackend(b.SVG, def.SVG)) &&
+		(b.PDF == nil || sameBackend(b.PDF, def.PDF)) &&
+		(b.EPS == nil || sameBackend(b.EPS, def.EPS)) &&
+		(b.XPS == nil || sameBackend(b.XPS, def.XPS))
+}
+
 // RenderToContext 按取消Context与格式渲染单页，JPEG使用95画质
 // 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流, format svg、pdf、eps、xps、oxps、openxps、png、jpg、jpeg或txt
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToContext(ctx context.Context, page *PageContent, writer io.Writer, format string) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -110,6 +129,12 @@ func (r *Renderer) RenderToZIP(writer io.Writer, format string, indices ...int) 
 // 入参: ctx 取消Context，nil使用后台Context, writer 输出流, format svg、pdf、eps、xps、oxps、openxps、png、jpg、jpeg或txt, indices 零基页面索引，省略则全部，按原页序去重
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, format string, indices ...int) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -149,13 +174,38 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 	if err := r.exportProgress(0, len(indices)); err != nil {
 		return err
 	}
-	workers := min(len(indices), conversionWorkers(ctx))
-	if workers > 1 && r.OnPageText == nil {
-		return r.renderToZIPParallel(ctx, writer, doc, format, extension, method, width, indices, workers)
-	}
 	var countWritten int64
 	archive := zip.NewWriter(convertWriter{ctx: ctx, writer: writer, count: &countWritten})
 	configureArchive(archive, r.compression)
+	workers := min(len(indices), conversionWorkers(ctx))
+	if workers > 1 && r.OnPageText == nil && rendererUsesDefaultBackends(r.backends) {
+		raster := extension == "png" || extension == "jpg"
+		if err := r.renderPagesParallel(ctx, indices, format, extension == "txt", raster, workers, func(i, index int, data []byte) error {
+			entry, err := archive.CreateHeader(&zip.FileHeader{
+				Name:   fmt.Sprintf("%0*d.%s", width, index+1, extension),
+				Method: method,
+			})
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(entry, bytes.NewReader(data)); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return r.exportProgress(i+1, len(indices))
+		}); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := archive.Close(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
 	for i, index := range indices {
 		page, err := r.reader.readPageContent(ctx, doc.Pages.Page[index], extension == "txt", false)
 		if err != nil {
@@ -198,6 +248,15 @@ func (r *Renderer) RenderToText(page *PageContent, writer io.Writer) error {
 // 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流
 // 返回: error 提取、写入或取消错误
 func (r *Renderer) RenderToTextContext(ctx context.Context, page *PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -236,6 +295,12 @@ func (r *Renderer) RenderToMultiPageText(writer io.Writer, indices ...int) error
 // 入参: ctx 取消Context，nil使用后台Context, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
 // 返回: error 提取、写入或取消错误
 func (r *Renderer) RenderToMultiPageTextContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -295,10 +360,19 @@ func (r *Renderer) RenderToImage(page *PageContent) (image.Image, error) {
 // 入参: ctx 取消Context，nil使用后台Context, page 页面内容
 // 返回: image.Image 图像对象, error 渲染或取消错误
 func (r *Renderer) RenderToImageContext(ctx context.Context, page *PageContent) (image.Image, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.compatibility.Validate(); err != nil {
 		return nil, err
 	}
 	if r.backends.Raster == nil {
@@ -342,6 +416,15 @@ func (r *Renderer) RenderToPNG(page *PageContent, writer io.Writer) error {
 // 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -394,6 +477,15 @@ func (r *Renderer) RenderToJPEG(page *PageContent, writer io.Writer, options *jp
 // 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流, options 编码选项，nil使用标准库默认值
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, writer io.Writer, options *jpeg.Options) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -425,8 +517,8 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 	}
 	if r.compression.Mode == CompressionLossy {
 		quality := jpeg.DefaultQuality
-		if options != nil {
-			quality = max(1, min(100, options.Quality))
+		if options != nil && options.Quality > 0 {
+			quality = min(100, options.Quality)
 		}
 		options = &jpeg.Options{Quality: min(quality, r.compression.ImageQuality())}
 	}
@@ -468,6 +560,15 @@ func (r *Renderer) RenderToPDF(page *PageContent, writer io.Writer) error {
 // 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToPDFContext(ctx context.Context, page *PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -490,6 +591,15 @@ func (r *Renderer) RenderToEPS(page *PageContent, writer io.Writer) error {
 // 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToEPSContext(ctx context.Context, page *PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -527,6 +637,12 @@ func (r *Renderer) RenderToMultiPagePDF(writer io.Writer, indices ...int) error 
 // 入参: ctx 取消Context，nil使用后台Context, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
 // 返回: error 导出或取消错误
 func (r *Renderer) RenderToMultiPagePDFContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -551,6 +667,12 @@ func (r *Renderer) RenderPagesToPDF(contents []*PageContent, writer io.Writer) e
 // 入参: ctx 取消Context，nil使用后台Context, contents 页面内容列表, writer 输出流
 // 返回: error 导出或取消错误
 func (r *Renderer) RenderPagesToPDFContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -614,17 +736,21 @@ func (w *imageMetadataWriter) Write(data []byte) (int, error) {
 	return n + written, err
 }
 
-// renderToZIPParallel 使用有界多核Renderer.Fork流水线并行渲染页面并按页序写入ZIP
-// 入参: ctx 取消Context, writer 输出流, doc 文档对象, format 原始格式, extension 扩展名, method ZIP压缩方法, width 页码补零宽度, indices 零基页索引, workers 并行度
-// 返回: error 渲染、写入或取消错误
-func (r *Renderer) renderToZIPParallel(ctx context.Context, writer io.Writer, doc *Document, format, extension string, method uint16, width int, indices []int, workers int) error {
+// renderPagesParallel 使用有界多核Renderer.Fork流水线并行渲染页面并按页序交由回调消费
+// 入参: ctx 取消Context, indices 零基页索引, format 输出格式, textOnly 是否仅读文本图元, raster 是否参与图像内存调度, workers 并行度, onPage 按页序结果回调
+// 返回: error 渲染、消费或取消错误
+func (r *Renderer) renderPagesParallel(ctx context.Context, indices []int, format string, textOnly, raster bool, workers int, onPage func(i, index int, data []byte) error) error {
+	doc, err := r.reader.docContext(ctx)
+	if err != nil {
+		return err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type zipWorker struct {
+	type pageWorker struct {
 		renderer *Renderer
 		render   func(context.Context, *PageContent, io.Writer) error
 	}
-	poolWorkers := make([]zipWorker, 0, workers)
+	poolWorkers := make([]pageWorker, 0, workers)
 	defer func() {
 		for _, w := range poolWorkers {
 			_ = w.renderer.Close()
@@ -640,17 +766,16 @@ func (r *Renderer) renderToZIPParallel(ctx context.Context, writer io.Writer, do
 			_ = clone.Close()
 			return err
 		}
-		poolWorkers = append(poolWorkers, zipWorker{renderer: clone, render: fn})
+		poolWorkers = append(poolWorkers, pageWorker{renderer: clone, render: fn})
 	}
 	pool, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool)
-	raster := extension == "png" || extension == "jpg"
 	window := workers * 2
 	jobs := make(chan *convertPageTask, window)
 	inflight := make(chan *convertPageTask, window)
 	var wg sync.WaitGroup
 	for _, worker := range poolWorkers {
 		wg.Add(1)
-		go func(w zipWorker) {
+		go func(w pageWorker) {
 			defer wg.Done()
 			for task := range jobs {
 				if err := runCtx.Err(); err != nil {
@@ -658,7 +783,7 @@ func (r *Renderer) renderToZIPParallel(ctx context.Context, writer io.Writer, do
 					close(task.done)
 					continue
 				}
-				page, readErr := w.renderer.reader.readPageContent(runCtx, doc.Pages.Page[task.index], extension == "txt", false)
+				page, readErr := w.renderer.reader.readPageContent(runCtx, doc.Pages.Page[task.index], textOnly, false)
 				if readErr != nil {
 					task.err = fmt.Errorf("failed to read page %d: %w", task.index+1, readErr)
 					close(task.done)
@@ -712,9 +837,6 @@ func (r *Renderer) renderToZIPParallel(ctx context.Context, writer io.Writer, do
 		producerWG.Wait()
 		wg.Wait()
 	}
-	var countWritten int64
-	archive := zip.NewWriter(convertWriter{ctx: ctx, writer: writer, count: &countWritten})
-	configureArchive(archive, r.compression)
 	for i := range indices {
 		task, ok := <-inflight
 		if !ok {
@@ -731,35 +853,13 @@ func (r *Renderer) renderToZIPParallel(ctx context.Context, writer io.Writer, do
 			finish()
 			return task.err
 		}
-		entry, err := archive.CreateHeader(&zip.FileHeader{
-			Name:   fmt.Sprintf("%0*d.%s", width, task.index+1, extension),
-			Method: method,
-		})
-		if err != nil {
-			finish()
-			return err
-		}
-		if _, err := io.Copy(entry, bytes.NewReader(task.buf.Bytes())); err != nil {
+		if err := onPage(i, task.index, task.buf.Bytes()); err != nil {
 			finish()
 			return err
 		}
 		task.buf.Reset()
-		if err := ctx.Err(); err != nil {
-			finish()
-			return err
-		}
-		if err := r.exportProgress(i+1, len(indices)); err != nil {
-			finish()
-			return err
-		}
 	}
 	finish()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := archive.Close(); err != nil {
-		return err
-	}
 	return ctx.Err()
 }
 
@@ -805,6 +905,12 @@ func (r *Renderer) exportProgress(completed, total int) error {
 // 入参: ctx 取消Context, pages 页面列表, writer 输出流, progress 页面处理进度
 // 返回: error 错误信息
 func (r *Renderer) renderPDFPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -861,6 +967,15 @@ func (r *Renderer) RenderToOpenXPSContext(ctx context.Context, page *PageContent
 // 入参: ctx 取消Context, format 格式标识, page 页面内容, writer 输出流
 // 返回: error 导出或取消错误
 func (r *Renderer) renderSingleXPSContext(ctx context.Context, format string, page *PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -963,6 +1078,12 @@ func (r *Renderer) collectExportPages(ctx context.Context, indices []int) ([]Ren
 // 入参: ctx 取消Context, format 格式标识, writer 输出流, indices 零基页索引
 // 返回: error 导出或取消错误
 func (r *Renderer) renderMultiPageXPSContext(ctx context.Context, format string, writer io.Writer, indices ...int) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -980,6 +1101,12 @@ func (r *Renderer) renderMultiPageXPSContext(ctx context.Context, format string,
 // 入参: ctx 取消Context, format 格式标识, contents 页面内容列表, writer 输出流
 // 返回: error 导出或取消错误
 func (r *Renderer) renderPagesListXPSContext(ctx context.Context, format string, contents []*PageContent, writer io.Writer) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1010,6 +1137,12 @@ func (r *Renderer) renderPagesListXPSContext(ctx context.Context, format string,
 // 入参: ctx 取消Context, format 格式标识, pages 页面列表, writer 输出流, progress 进度回调
 // 返回: error 导出或取消错误
 func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

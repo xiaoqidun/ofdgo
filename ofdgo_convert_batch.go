@@ -36,8 +36,9 @@ type BatchConvertItem struct {
 }
 
 // BatchConvertOptions 配置批量文档转换的共享资源、调度池、并发度、失败策略与完成回调
-// Resources或Pool未指定时自动在批次内创建并共享，确保缓存与多核调度统一受控
-// Concurrency为0时按共享调度池并行度自动确定；ContinueOnError为false时遇首个失败立即取消其余未完成任务
+// Resources与Pool优先于Base中的对应配置，未指定时自动在批次内创建并共享，确保缓存与多核调度统一受控
+// Concurrency为0时按共享调度池并行度自动确定；并发模式下共享的自定义后端与Base回调须支持并发调用
+// ContinueOnError为false时遇首个失败立即取消其余未完成任务
 // OnItemDone按任务完成顺序在主Goroutine串行触发，返回错误时立即终止批次
 type BatchConvertOptions struct {
 	Base            ConvertOptions
@@ -80,9 +81,21 @@ func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchCo
 	if len(items) == 0 {
 		return results, nil
 	}
+	var baseReaderOpts readerOptions
+	for _, opt := range options.Base.ReaderOptions {
+		if opt != nil {
+			opt(&baseReaderOpts)
+		}
+	}
+	for i := range baseReaderOpts.credentials {
+		clear(baseReaderOpts.credentials[i].Password)
+	}
 	sharedResources := options.Resources
 	if sharedResources == nil {
 		sharedResources = options.Base.Resources
+	}
+	if sharedResources == nil {
+		sharedResources = baseReaderOpts.resources
 	}
 	sharedPool := options.Pool
 	if sharedPool == nil {
@@ -190,6 +203,8 @@ func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchCo
 // 返回: ConvertOptions 独立无共享切片的单任务转换选项
 func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, resources *Resources, pool *ConversionPool, fontDirs []string, fontFS []fs.FS) ConvertOptions {
 	opts := base
+	opts.Resources = resources
+	opts.Pool = pool
 	opts.Pages = slices.Clone(base.Pages)
 	opts.ReaderOptions = slices.Clone(base.ReaderOptions)
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
@@ -297,12 +312,6 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, resour
 		if item.PageOutput != nil {
 			opts.PageOutput = item.PageOutput
 		}
-	}
-	if opts.Resources == nil {
-		opts.Resources = resources
-	}
-	if opts.Pool == nil {
-		opts.Pool = pool
 	}
 	var sharedRenderOpts []RendererOption
 	if len(fontDirs) > 0 {

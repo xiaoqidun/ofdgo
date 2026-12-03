@@ -2832,12 +2832,17 @@ func (h *host) closeEngine(id string) error {
 			delete(h.batchResults, key)
 		}
 	}
-	for key := range h.batchOutputs {
+	var outputs []batchOutput
+	for key, output := range h.batchOutputs {
 		if strings.HasPrefix(key, id+"/") {
+			outputs = append(outputs, output)
 			delete(h.batchOutputs, key)
 		}
 	}
 	h.mu.Unlock()
+	for _, output := range outputs {
+		h.files.disown(output.destination, output.name)
+	}
 	for _, result := range results {
 		h.discard(result)
 	}

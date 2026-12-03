@@ -587,10 +587,14 @@ func (r *Renderer) renderText(ctx *canvas.Context, obj TextObject, pageH float64
 			}
 		}
 	}
+	xpsEmitted := false
 	if xpsOutput, ok := ctx.Renderer.(*xpsPageRenderer); ok && !r.textOnly && shouldFill && !shouldStroke && fillPattern == nil && !shadedFill && solidFill && fillRGBA.A > 0 {
 		if xpsOutput.renderOFDText(r, face, fontID, effectiveObj, glyphTransforms, pageH, bx, by, ctm, localCTM, parentCTM, boundaryInCTM, hScale, useTextMatrix, glyphMatrix, fillRGBA, fillClip, ctx.CoordSystemView().Mul(ctx.View())) {
-			ctx.Pop()
-			return
+			if textRun == nil {
+				ctx.Pop()
+				return
+			}
+			xpsEmitted = true
 		}
 	}
 	pdfText := pdfTextEligible
@@ -787,7 +791,7 @@ func (r *Renderer) renderText(ctx *canvas.Context, obj TextObject, pageH float64
 							textRun.mergeLastSpan(runRunes, start, end)
 						}
 					}
-					if r.textOnly {
+					if r.textOnly || xpsEmitted {
 						continue
 					}
 				}

@@ -149,12 +149,30 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if writer == nil {
+		return ImagePreviewInfo{}, fmt.Errorf("missing output writer")
+	}
 	if size <= 0 {
 		return ImagePreviewInfo{}, fmt.Errorf("invalid preview size")
 	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return ImagePreviewInfo{}, err
+	}
+	if config.Width <= 0 || config.Height <= 0 {
+		return ImagePreviewInfo{}, fmt.Errorf("invalid image dimensions")
+	}
+	if int64(config.Width) > outputOptimizationBufferLimit/4/int64(config.Height) {
+		return ImagePreviewInfo{}, fmt.Errorf("image dimensions exceed preview memory limit")
+	}
+	if format == "tiff" {
+		layout, layoutErr := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(data))
+		if layoutErr != nil {
+			return ImagePreviewInfo{}, layoutErr
+		}
+		if !tiffLayoutWithinBudget(layout, outputOptimizationBufferLimit) {
+			return ImagePreviewInfo{}, fmt.Errorf("TIFF image exceeds preview memory limit")
+		}
 	}
 	metadata, err := baseimage.PageMetadataContext(ctx, data, format, 96)
 	if err != nil {
@@ -966,7 +984,7 @@ func (e *Editor) commitPreparedImagePage(ctx context.Context, prepared editorPre
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	resource, err := e.addImage(ctx, prepared.data, prepared.info.size, prepared.format, nil, prepared.checksum)
+	resource, err := e.addImage(ctx, prepared.data, prepared.info.size, prepared.format, nil, prepared.checksum, true)
 	if err != nil {
 		return 0, err
 	}

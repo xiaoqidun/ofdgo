@@ -159,6 +159,10 @@ func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brus
 		}
 		return nil, true, nil
 	}
+	if rg.Constant {
+		fc, err := p.resolvedColorToFill(ctx, basePart, xpsgo.Color{}, rg.ConstantColor, opacity)
+		return fc, false, err
+	}
 	if len(rg.Stops) == 0 {
 		return nil, false, nil
 	}
@@ -167,14 +171,41 @@ func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brus
 		fc, err := p.resolvedColorToFill(ctx, basePart, xpsgo.Color{}, last.Color, opacity)
 		return fc, false, err
 	}
-	startPage := codecxps.ApplyPoint(rg.ShadingToPage, rg.StartPoint)
-	endPage := codecxps.ApplyPoint(rg.ShadingToPage, rg.EndPoint)
-	sx := startPage.X*codecxps.MMPerUnit - objBox.X
-	sy := startPage.Y*codecxps.MMPerUnit - objBox.Y
-	ex := endPage.X*codecxps.MMPerUnit - objBox.X
-	ey := endPage.Y*codecxps.MMPerUnit - objBox.Y
-	span := math.Hypot(ex-sx, ey-sy)
-	if span <= 1e-6 {
+	totalMat := state.Matrix
+	if totalMat == (xpsgo.Matrix{}) {
+		totalMat = codecxps.Identity()
+	}
+	if brush.Transform != nil {
+		totalMat = codecxps.Multiply(totalMat, *brush.Transform)
+	}
+	m := codecxps.Multiply(codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit), totalMat)
+	dx := brush.EndPoint.X - brush.StartPoint.X
+	dy := brush.EndPoint.Y - brush.StartPoint.Y
+	dLenSq := dx*dx + dy*dy
+	if !finite(dLenSq) || dLenSq <= 1e-12 {
+		last := rg.Stops[len(rg.Stops)-1]
+		fc, err := p.resolvedColorToFill(ctx, basePart, xpsgo.Color{}, last.Color, opacity)
+		return fc, false, err
+	}
+	inv, ok := codecxps.Invert(m)
+	if !ok {
+		return nil, true, nil
+	}
+	ux, uy := dx/dLenSq, dy/dLenSq
+	gx := inv.A*ux + inv.B*uy
+	gy := inv.C*ux + inv.D*uy
+	gLenSq := gx*gx + gy*gy
+	if !finite(gLenSq) || gLenSq <= 1e-18 {
+		return nil, true, nil
+	}
+	startMM := codecxps.ApplyPoint(m, brush.StartPoint)
+	vx, vy := gx/gLenSq, gy/gLenSq
+	sx := startMM.X - objBox.X
+	sy := startMM.Y - objBox.Y
+	ex := sx + vx
+	ey := sy + vy
+	span := math.Hypot(vx, vy)
+	if !finite(span) || span <= 1e-6 {
 		last := rg.Stops[len(rg.Stops)-1]
 		fc, err := p.resolvedColorToFill(ctx, basePart, xpsgo.Color{}, last.Color, opacity)
 		return fc, false, err
@@ -210,6 +241,10 @@ func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brus
 			return nil, false, ctx.Err()
 		}
 		return nil, true, nil
+	}
+	if rg.Constant {
+		fc, err := p.resolvedColorToFill(ctx, basePart, xpsgo.Color{}, rg.ConstantColor, opacity)
+		return fc, false, err
 	}
 	if len(rg.Stops) == 0 {
 		return nil, false, nil
@@ -260,7 +295,12 @@ func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brus
 	mapType := codecxps.MapSpreadMethod(rg.SpreadMethod)
 	mapUnit := 0.0
 	if mapType == "Repeat" || mapType == "Reflect" {
-		mapUnit = endRadius
+		centerDist := math.Hypot(end.X-start.X, end.Y-start.Y)
+		if centerDist > 1e-6 {
+			mapUnit = centerDist
+		} else {
+			mapUnit = endRadius
+		}
 	}
 	return &FillColor{
 		RadialShd: &RadialShd{
@@ -373,7 +413,7 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 				return false, nil
 			}
 			localOp := clampUnit(v.Opacity)
-			if localOp < 0.9999 && len(v.Elements) > 1 {
+			if localOp < 0.9999 && xpsCountDrawOps(v, 2) > 1 {
 				return false, nil
 			}
 			nextMat := mat
@@ -399,7 +439,7 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 				return false, nil
 			}
 			localOp := clampUnit(v.Opacity)
-			if v.Fill != nil && v.Stroke != nil && localOp < 0.9999 {
+			if v.Fill != nil && v.Stroke != nil && v.StrokeThickness > 0 && op*localOp < 0.9999 {
 				return false, nil
 			}
 			nextMat := mat
@@ -434,19 +474,22 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 							return false, nil
 						}
 						if fc != nil {
-							fillTrue, strokeFalse := true, false
-							po := PathObject{
-								Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-								Fill:            &fillTrue,
-								Stroke:          &strokeFalse,
-								FillColor:       fc,
-								AbbreviatedData: abbr,
-								Clips:           conv.buildClips(nextClips, box),
+							clips, emptyClip := conv.buildClips(nextClips, box)
+							if !emptyClip {
+								fillTrue, strokeFalse := true, false
+								po := PathObject{
+									Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
+									Fill:            &fillTrue,
+									Stroke:          &strokeFalse,
+									FillColor:       fc,
+									AbbreviatedData: abbr,
+									Clips:           clips,
+								}
+								if v.Data.FillRule == xpsgo.GeometryEvenOdd {
+									po.Rule = "Even-Odd"
+								}
+								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
 							}
-							if v.Data.FillRule == xpsgo.GeometryEvenOdd {
-								po.Rule = "Even-Odd"
-							}
-							objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
 						}
 					}
 				}
@@ -492,39 +535,42 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 							return false, nil
 						}
 						if fc != nil {
-							fillFalse, strokeTrue := false, true
-							po := PathObject{
-								Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-								Fill:            &fillFalse,
-								Stroke:          &strokeTrue,
-								StrokeColor:     (*StrokeColor)(fc),
-								LineWidth:       lineWidth,
-								LineWidthSet:    true,
-								Cap:             codecxps.MapLineCap(v.StrokeStartLineCap),
-								Join:            codecxps.MapLineJoin(v.StrokeLineJoin),
-								AbbreviatedData: abbr,
-								Clips:           conv.buildClips(nextClips, box),
-							}
-							if v.StrokeMiterLimit > 0 {
-								po.MiterLimit = v.StrokeMiterLimit
-								po.MiterLimitSet = true
-							}
-							if len(v.StrokeDashArray) > 0 {
-								scaled := make([]float64, len(v.StrokeDashArray))
-								for i, d := range v.StrokeDashArray {
-									scaled[i] = d * lineWidth
+							clips, emptyClip := conv.buildClips(nextClips, box)
+							if !emptyClip {
+								fillFalse, strokeTrue := false, true
+								po := PathObject{
+									Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
+									Fill:            &fillFalse,
+									Stroke:          &strokeTrue,
+									StrokeColor:     (*StrokeColor)(fc),
+									LineWidth:       lineWidth,
+									LineWidthSet:    true,
+									Cap:             codecxps.MapLineCap(v.StrokeStartLineCap),
+									Join:            codecxps.MapLineJoin(v.StrokeLineJoin),
+									AbbreviatedData: abbr,
+									Clips:           clips,
 								}
-								if len(scaled) == 1 {
-									scaled = append(scaled, scaled[0])
+								if v.StrokeMiterLimit > 0 {
+									po.MiterLimit = v.StrokeMiterLimit
+									po.MiterLimitSet = true
 								}
-								po.DashPattern = codecxps.FormatNumbers(scaled...)
-								po.DashPatternSet = true
-								if v.StrokeDashOffset != 0 {
-									off := v.StrokeDashOffset * lineWidth
-									po.DashOffset = &off
+								if len(v.StrokeDashArray) > 0 {
+									scaled := make([]float64, len(v.StrokeDashArray))
+									for i, d := range v.StrokeDashArray {
+										scaled[i] = d * lineWidth
+									}
+									if len(scaled) == 1 {
+										scaled = append(scaled, scaled[0])
+									}
+									po.DashPattern = codecxps.FormatNumbers(scaled...)
+									po.DashPatternSet = true
+									if v.StrokeDashOffset != 0 {
+										off := v.StrokeDashOffset * lineWidth
+										po.DashOffset = &off
+									}
 								}
+								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
 							}
-							objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
 						}
 					}
 				}

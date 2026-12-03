@@ -27,23 +27,110 @@ import (
 
 // xpsSceneConverter 驱动单页或拼版纸面的统一场景遍历，生成OFD图形对象序列
 type xpsSceneConverter struct {
-	importer  *xpsImporter
-	ctx       context.Context
-	pageIndex int
-	objects   []GraphicObject
+	importer         *xpsImporter
+	ctx              context.Context
+	pageIndex        int
+	objects          []GraphicObject
+	lastImageLinkGeo *xpsgo.Geometry
+	lastImageLinkURI string
+	lastImageLinkMat xpsgo.Matrix
+}
+
+// setPendingImageLink 记录刚由ImageBrush填充绑定的路径链接，避免紧随其后的描边事件重复记链
+// 入参: geo 宿主几何指针, uri 链接目标, mat 宿主变换矩阵
+func (c *xpsSceneConverter) setPendingImageLink(geo *xpsgo.Geometry, uri string, mat xpsgo.Matrix) {
+	c.lastImageLinkGeo = geo
+	c.lastImageLinkURI = uri
+	c.lastImageLinkMat = mat
+}
+
+// clearPendingImageLink 清空待消重的图像路径链接标记
+func (c *xpsSceneConverter) clearPendingImageLink() {
+	c.lastImageLinkGeo = nil
+	c.lastImageLinkURI = ""
+	c.lastImageLinkMat = xpsgo.Matrix{}
+}
+
+// consumePendingImageLink 判断当前描边路径是否已由前序ImageBrush填充绑定过同一链接，命中时消费标记
+// 入参: geo 路径几何指针, uri 链接目标, mat 路径变换矩阵
+// 返回: bool 是否应跳过重复链接绑定
+func (c *xpsSceneConverter) consumePendingImageLink(geo *xpsgo.Geometry, uri string, mat xpsgo.Matrix) bool {
+	matched := c.lastImageLinkGeo != nil && c.lastImageLinkGeo == geo && c.lastImageLinkURI == uri && c.lastImageLinkMat == mat
+	c.clearPendingImageLink()
+	return matched
+}
+
+// xpsCountDrawOps 递归统计元素子树内实际绘制操作次数，达到limit即早停
+// 入参: elem XPS视觉元素, limit 计数上限
+// 返回: int 绘制操作次数
+func xpsCountDrawOps(elem xpsgo.Element, limit int) int {
+	if elem == nil || limit <= 0 {
+		return 0
+	}
+	switch v := elem.(type) {
+	case *xpsgo.Canvas:
+		total := 0
+		for _, child := range v.Elements {
+			total += xpsCountDrawOps(child, limit-total)
+			if total >= limit {
+				return limit
+			}
+		}
+		return total
+	case *xpsgo.Path:
+		if v.Data == nil {
+			return 0
+		}
+		ops := 0
+		if v.Fill != nil {
+			ops++
+		}
+		if v.Stroke != nil && v.StrokeThickness > 0 {
+			ops++
+		}
+		return min(ops, limit)
+	case *xpsgo.Glyphs:
+		if v.Fill == nil {
+			return 0
+		}
+		return 1
+	default:
+		return 1
+	}
 }
 
 // visitor 返回绑定当前转换器的xpsgo.SceneVisitor回调集
 // 返回: *xpsgo.SceneVisitor 场景访问器
 func (c *xpsSceneConverter) visitor() *xpsgo.SceneVisitor {
 	return &xpsgo.SceneVisitor{
-		EnterGroup: c.onEnterGroup,
-		LeaveGroup: c.onLeaveGroup,
-		Path:       c.onPath,
-		Glyphs:     c.onGlyphs,
-		Image:      c.onImage,
-		Diagnostic: c.onDiagnostic,
+		EnterPlacement: c.onEnterPlacement,
+		EnterGroup:     c.onEnterGroup,
+		LeaveGroup:     c.onLeaveGroup,
+		Path:           c.onPath,
+		Glyphs:         c.onGlyphs,
+		Image:          c.onImage,
+		Diagnostic:     c.onDiagnostic,
 	}
+}
+
+// onEnterPlacement 处理拼版纸面源页放置事件，检测缺失水印字体等放置级回退标记
+// 入参: ev 放置事件
+// 返回: error 严格模式错误
+func (c *xpsSceneConverter) onEnterPlacement(ev xpsgo.WalkPlacementEvent) error {
+	c.clearPendingImageLink()
+	if ev.FallbackReasons&xpsgo.FallbackMissingWatermarkFont != 0 {
+		if c.importer.strict {
+			return fmt.Errorf("XPS print watermark requires watermark font in strict mode")
+		}
+		c.importer.addWarning(Diagnostic{
+			Document: c.importer.docIndex + 1,
+			Page:     c.pageIndex + 1,
+			Part:     ev.State.PagePart,
+			Element:  "Watermark",
+			Message:  "XPS print watermark skipped: watermark font unavailable",
+		})
+	}
+	return nil
 }
 
 // commit 将本页收集的全部图形对象原子追加至目标OFD页面
@@ -79,9 +166,15 @@ func (c *xpsSceneConverter) onEnterGroup(ctx context.Context, ev xpsgo.WalkGroup
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	needFallback := ev.NeedsRasterFallback || ev.State.OpacityMask != nil
-	if !needFallback && ev.Kind == xpsgo.WalkGroupCanvas && ev.LocalOpacity < 0.9999 {
-		if canvas, ok := ev.Element().(*xpsgo.Canvas); ok && len(canvas.Elements) > 1 {
+	c.clearPendingImageLink()
+	otherReasons := ev.FallbackReasons &^ xpsgo.FallbackMissingWatermarkFont
+	needFallback := ev.State.OpacityMask != nil || (ev.NeedsRasterFallback && (otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone))
+	if !needFallback && ev.LocalOpacity < 0.9999 {
+		if ev.Kind == xpsgo.WalkGroupCanvas {
+			if canvas, ok := ev.Element().(*xpsgo.Canvas); ok && xpsCountDrawOps(canvas, 2) > 1 {
+				needFallback = true
+			}
+		} else if ev.Kind == xpsgo.WalkGroupVisualBrush && ev.Brush != nil && ev.Brush.Visual != nil && xpsCountDrawOps(ev.Brush.Visual, 2) > 1 {
 			needFallback = true
 		}
 	}
@@ -95,6 +188,18 @@ func (c *xpsSceneConverter) onEnterGroup(ctx context.Context, ev xpsgo.WalkGroup
 			}
 			return xpsgo.ErrSkipGroup
 		}
+		if ev.Kind == xpsgo.WalkGroupVisualBrush && ev.HostData != nil && ev.Brush != nil {
+			brushCopy := *ev.Brush
+			brushCopy.Opacity = 1
+			hostState := ev.State
+			hostState.Matrix = ev.HostMatrix
+			tmp := xpsgo.NewPath(ev.HostData)
+			tmp.Fill = &brushCopy
+			if err := c.rasterizeElement(ctx, tmp, hostState); err != nil {
+				return err
+			}
+			return xpsgo.ErrSkipGroup
+		}
 	}
 	return nil
 }
@@ -103,6 +208,7 @@ func (c *xpsSceneConverter) onEnterGroup(ctx context.Context, ev xpsgo.WalkGroup
 // 入参: ctx 取消Context, ev 隔离组离开事件
 // 返回: error 取消错误
 func (c *xpsSceneConverter) onLeaveGroup(ctx context.Context, _ xpsgo.WalkGroupEvent) error {
+	c.clearPendingImageLink()
 	return ctx.Err()
 }
 
@@ -113,17 +219,22 @@ func (c *xpsSceneConverter) onPath(ctx context.Context, ev xpsgo.WalkPathEvent) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if ev.Fill == nil && ev.State.NavigateURI != "" && c.consumePendingImageLink(ev.Data, ev.State.NavigateURI, ev.State.Matrix) {
+		ev.State.NavigateURI = ""
+	} else {
+		c.clearPendingImageLink()
+	}
 	if ev.Data == nil || (ev.Fill == nil && ev.Stroke == nil) {
 		return nil
 	}
 	forceFallback := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
 	if !forceFallback && ev.NeedsRasterFallback {
-		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackVisualBrushTile | xpsgo.FallbackImageTile | xpsgo.FallbackImageViewbox)
+		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackVisualBrushTile | xpsgo.FallbackImageTile | xpsgo.FallbackImageViewbox | xpsgo.FallbackMissingWatermarkFont)
 		if otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone {
 			forceFallback = true
 		}
 	}
-	if !forceFallback && ev.Fill != nil && ev.Stroke != nil && ev.LocalOpacity < 0.9999 {
+	if !forceFallback && ev.Fill != nil && ev.Stroke != nil && ev.StrokeThickness > 0 && (ev.LocalOpacity < 0.9999 || ev.State.Opacity < 0.9999) {
 		forceFallback = true
 	}
 	if forceFallback {
@@ -159,24 +270,26 @@ func (c *xpsSceneConverter) onPath(ctx context.Context, ev xpsgo.WalkPathEvent) 
 						if len(actions) > 0 || strokeEv.State.NavigateURI != "" {
 							if bounds, ok := codecxps.GeometryBounds(strokeEv.Data, pageMatrix); ok {
 								box := xpsRectToBox(bounds)
-								clips := c.buildClips(strokeEv.State.Clip, box)
-								if len(actions) == 0 {
-									c.deferStreamLinkIfNeeded(strokeEv.State, nil, box, clips)
-								} else if abbr, valid := codecxps.GeometryToAbbreviatedData(strokeEv.Data, pageMatrix, box.X, box.Y, false); valid {
-									fillFalse := false
-									strokeFalse := false
-									hotspot := PathObject{
-										Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-										Fill:            &fillFalse,
-										Stroke:          &strokeFalse,
-										AbbreviatedData: abbr,
-										Actions:         actions,
+								clips, emptyClip := c.buildClips(strokeEv.State.Clip, box)
+								if !emptyClip {
+									if len(actions) == 0 {
+										c.deferStreamLinkIfNeeded(strokeEv.State, nil, box, clips)
+									} else if abbr, valid := codecxps.GeometryToAbbreviatedData(strokeEv.Data, pageMatrix, box.X, box.Y, false); valid {
+										fillFalse := false
+										strokeFalse := false
+										hotspot := PathObject{
+											Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
+											Fill:            &fillFalse,
+											Stroke:          &strokeFalse,
+											AbbreviatedData: abbr,
+											Actions:         actions,
+										}
+										if clips != nil {
+											hotspot.Clips = clips
+										}
+										c.objects = append(c.objects, GraphicObject{Type: "PathObject", PathObject: hotspot})
+										c.importer.report.PathObjects++
 									}
-									if clips != nil {
-										hotspot.Clips = clips
-									}
-									c.objects = append(c.objects, GraphicObject{Type: "PathObject", PathObject: hotspot})
-									c.importer.report.PathObjects++
 								}
 							}
 						}
@@ -221,7 +334,10 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 		return true, c.rasterizePathGeometry(ctx, geo, brush, state)
 	}
 	if fillColor == nil {
-		clips := c.buildClips(state.Clip, box)
+		clips, emptyClip := c.buildClips(state.Clip, box)
+		if emptyClip {
+			return false, nil
+		}
 		if len(actions) == 0 {
 			c.deferStreamLinkIfNeeded(state, nil, box, clips)
 			return false, nil
@@ -242,6 +358,10 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 		c.importer.report.PathObjects++
 		return false, nil
 	}
+	clips, emptyClip := c.buildClips(state.Clip, box)
+	if emptyClip {
+		return false, nil
+	}
 	fillTrue := true
 	strokeFalse := false
 	pathObj := PathObject{
@@ -255,7 +375,6 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 	if geo.FillRule == xpsgo.GeometryEvenOdd {
 		pathObj.Rule = "Even-Odd"
 	}
-	clips := c.buildClips(state.Clip, box)
 	if clips != nil {
 		pathObj.Clips = clips
 	}
@@ -296,13 +415,21 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 		if c.importer.strict {
 			return fmt.Errorf("XPS stroke brush requires raster fallback in strict mode")
 		}
+		if pathElem, ok := ev.Element().(*xpsgo.Path); ok && pathElem != nil {
+			strokeOnly := *pathElem
+			strokeOnly.Fill = nil
+			return c.rasterizeElement(ctx, &strokeOnly, ev.State)
+		}
 		if elem := ev.Element(); elem != nil {
 			return c.rasterizeElement(ctx, elem, ev.State)
 		}
 		return nil
 	}
 	if fillColor == nil {
-		clips := c.buildClips(ev.State.Clip, box)
+		clips, emptyClip := c.buildClips(ev.State.Clip, box)
+		if emptyClip {
+			return nil
+		}
 		if len(actions) == 0 {
 			c.deferStreamLinkIfNeeded(ev.State, nil, box, clips)
 			return nil
@@ -321,6 +448,10 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 		}
 		c.objects = append(c.objects, GraphicObject{Type: "PathObject", PathObject: hotspot})
 		c.importer.report.PathObjects++
+		return nil
+	}
+	clips, emptyClip := c.buildClips(ev.State.Clip, box)
+	if emptyClip {
 		return nil
 	}
 	fillFalse := false
@@ -357,7 +488,6 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 			pathObj.DashOffset = &offset
 		}
 	}
-	clips := c.buildClips(ev.State.Clip, box)
 	if clips != nil {
 		pathObj.Clips = clips
 	}
@@ -367,34 +497,40 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 	return nil
 }
 
-// buildClips 将XPS多层裁剪路径栈转换为OFD图元Clips节点，省略已完整覆盖宿主区域的轴对齐矩形裁剪
+// buildClips 将XPS多层裁剪路径栈转换为OFD图元Clips节点，空裁剪返回empty为true
 // 入参: stack 裁剪路径栈, objBox 宿主对象毫米外接框
-// 返回: *Clips OFD裁剪集合，无有效裁剪返回nil
-func (c *xpsSceneConverter) buildClips(stack []xpsgo.WalkClip, objBox Box) *Clips {
+// 返回: *Clips OFD裁剪集合, bool 是否裁剪为空
+func (c *xpsSceneConverter) buildClips(stack []xpsgo.WalkClip, objBox Box) (*Clips, bool) {
 	if len(stack) == 0 {
-		return nil
+		return nil, false
 	}
 	const tol = 1e-4
 	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
 	var clips []Clip
 	for _, entry := range stack {
-		if entry.Geometry == nil || len(entry.Geometry.Figures) == 0 {
+		if entry.Geometry == nil {
 			continue
+		}
+		if len(entry.Geometry.Figures) == 0 {
+			return nil, true
 		}
 		mat := codecxps.Multiply(toMM, entry.Matrix)
 		if rect, isRect := codecxps.AxisAlignedRect(entry.Geometry, mat); isRect {
+			if rect.Width <= 0 || rect.Height <= 0 || rect.X+rect.Width <= objBox.X-tol || rect.Y+rect.Height <= objBox.Y-tol || rect.X >= objBox.X+objBox.W+tol || rect.Y >= objBox.Y+objBox.H+tol {
+				return nil, true
+			}
 			if rect.X <= objBox.X+tol && rect.Y <= objBox.Y+tol && rect.X+rect.Width >= objBox.X+objBox.W-tol && rect.Y+rect.Height >= objBox.Y+objBox.H-tol {
 				continue
 			}
 		}
 		clipBounds, hasBounds := codecxps.GeometryBounds(entry.Geometry, mat)
-		if !hasBounds {
-			continue
+		if !hasBounds || clipBounds.Width <= 0 || clipBounds.Height <= 0 {
+			return nil, true
 		}
 		clipBox := xpsRectToBox(clipBounds)
 		abbr, ok := codecxps.GeometryToAbbreviatedData(entry.Geometry, mat, clipBox.X, clipBox.Y, true)
 		if !ok {
-			continue
+			return nil, true
 		}
 		clipPath := PathObject{
 			Boundary:        codecxps.FormatNumbers(clipBox.X-objBox.X, clipBox.Y-objBox.Y, clipBox.W, clipBox.H),
@@ -406,9 +542,9 @@ func (c *xpsSceneConverter) buildClips(stack []xpsgo.WalkClip, objBox Box) *Clip
 		clips = append(clips, Clip{Area: []ClipArea{{Path: []PathObject{clipPath}}}})
 	}
 	if len(clips) == 0 {
-		return nil
+		return nil, false
 	}
-	return &Clips{Clip: clips}
+	return &Clips{Clip: clips}, false
 }
 
 // rasterizeElement 通过SceneSource.RenderElementMapped将复杂元素隔离光栅化为定位精确的OFD图像对象

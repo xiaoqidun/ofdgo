@@ -101,6 +101,8 @@ type pdfImport struct {
 	input             *Input
 	importer          *pdfImporter
 	options           ImportOptions
+	docID             string
+	encryptionOptions *EncryptionOptions
 	ready             []bool
 	dupTemplates      map[int]string
 	pageCompositeMeta map[int]pdfPageCompositeMeta
@@ -301,6 +303,9 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 		return nil, fmt.Errorf("invalid PDF raster DPI")
 	}
 	renderer := NewRenderer(&Reader{resources: options.Resources}, options.RendererOptions...)
+	if err := renderer.compatibility.Validate(); err != nil {
+		return nil, err
+	}
 	if options.RasterDPI != 0 {
 		renderer.dpi = options.RasterDPI
 	}
@@ -448,7 +453,7 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 		return nil, err
 	}
 	keep = true
-	return &pdfImport{input: input, importer: importer, options: options, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}}, nil
+	return &pdfImport{input: input, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}}, nil
 }
 
 // hashPDFObject 按确定性规范序列化PDF对象写入哈希，间接引用保留对象编号
@@ -1128,7 +1133,17 @@ func (p *pdfImport) SetEncryption(options *EncryptionOptions) error {
 	if p.importer == nil {
 		return fmt.Errorf("PDF import is closed")
 	}
-	return p.importer.editor.SetEncryption(options)
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
+	}
+	if err := p.importer.editor.SetEncryption(options); err != nil {
+		return err
+	}
+	if p.encryptionOptions != nil {
+		clear(p.encryptionOptions.Password)
+	}
+	p.encryptionOptions = cloneEncryptionOptions(options)
+	return nil
 }
 
 // ConvertPage 转换指定页面，已完成的页面不重复处理
@@ -1137,6 +1152,9 @@ func (p *pdfImport) SetEncryption(options *EncryptionOptions) error {
 func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 	if p.importer == nil {
 		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
 	}
 	if p.err != nil {
 		return p.err
@@ -1153,7 +1171,9 @@ func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 	importer := p.importer
 	savedPage := cloneEditorData(importer.editor.pages[index])
 	savedSource := importer.editor.source
+	savedOwnedReader := importer.editor.ownedReader
 	savedOwnedOwner := importer.editor.ownedOwner
+	savedOwnedTx := importer.editor.ownedTx
 	if savedSource != nil {
 		importer.editor.ownedOwner = nil
 	}
@@ -1185,10 +1205,15 @@ func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 			return
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			if importer.editor.ownedReader != nil && importer.editor.ownedReader != savedOwnedReader {
+				_ = importer.editor.ownedReader.Close()
+			}
 			importer.editor.pages[index] = savedPage
 			importer.editor.source = savedSource
 			importer.editor.origins = savedOrigins
+			importer.editor.ownedReader = savedOwnedReader
 			importer.editor.ownedOwner = savedOwnedOwner
+			importer.editor.ownedTx = savedOwnedTx
 			importer.editor.pdfDestinations = savedDestinations
 			importer.editor.previewPages = nil
 			importer.attachmentIDs = savedAttachmentIDs
@@ -1216,6 +1241,9 @@ func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 			}
 			p.ready[index] = false
 			return
+		}
+		if importer.editor.source == savedSource {
+			importer.editor.ownedOwner = savedOwnedOwner
 		}
 		p.err = err
 	}()
@@ -1268,6 +1296,9 @@ func (p *pdfImport) Reader(ctx context.Context, index int) (*Reader, error) {
 	if p.importer == nil {
 		return nil, fmt.Errorf("PDF import is closed")
 	}
+	if p.finished || p.importer.editor == nil {
+		return nil, fmt.Errorf("PDF import is finished")
+	}
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -1299,6 +1330,9 @@ func (p *pdfImport) Reader(ctx context.Context, index int) (*Reader, error) {
 func (p *pdfImport) SyncReader(ctx context.Context, target *Reader, index int) error {
 	if p.importer == nil {
 		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
 	}
 	if p.err != nil {
 		return p.err
@@ -1376,6 +1410,9 @@ func (p *pdfImport) PDFDestination(ctx context.Context, index int, dest Dest) (P
 	if p.importer == nil {
 		return PDFDestinationTarget{}, false, fmt.Errorf("PDF import is closed")
 	}
+	if p.finished || p.importer.editor == nil {
+		return PDFDestinationTarget{}, false, fmt.Errorf("PDF import is finished")
+	}
 	if p.err != nil {
 		return PDFDestinationTarget{}, false, p.err
 	}
@@ -1401,6 +1438,9 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	if p.importer == nil {
 		return nil, ImportReport{}, fmt.Errorf("PDF import is closed")
 	}
+	if p.finished || p.importer.editor == nil {
+		return nil, ImportReport{}, fmt.Errorf("PDF import is finished")
+	}
 	if p.err != nil {
 		return nil, ImportReport{}, p.err
 	}
@@ -1410,14 +1450,12 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ImportReport{}, err
 	}
-	if !p.finished {
-		p.importer.ctx = p.importer.resources.context(ctx)
-		if err := p.importer.prepareStructure(p.importer.ctx); err != nil {
-			if !isPDFImportCanceled(ctx, err) {
-				p.err = err
-			}
-			return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
+	p.importer.ctx = p.importer.resources.context(ctx)
+	if err := p.importer.prepareStructure(p.importer.ctx); err != nil {
+		if !isPDFImportCanceled(ctx, err) {
+			p.err = err
 		}
+		return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
 	}
 	if err := p.finishPages(ctx); err != nil {
 		if !isPDFImportCanceled(ctx, err) {
@@ -1425,65 +1463,74 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 		}
 		return nil, ImportReport{}, err
 	}
-	if !p.finished {
-		importer := p.importer
-		editor := importer.editor
-		savedPages := cloneEditorData(editor.pages)
-		savedResources := slices.Clone(editor.resources)
-		savedMaxID := editor.maxID
-		savedSource := editor.source
-		savedOwnedReader := editor.ownedReader
-		savedOwnedOwner := editor.ownedOwner
-		savedOwnedTx := editor.ownedTx
-		savedOrigins := maps.Clone(editor.origins)
-		savedReport := importer.report
-		savedWarnings := importer.saveWarningState()
-		savedStructure := importer.structureBindings.snapshotFinish()
-		if savedSource != nil {
-			editor.ownedOwner = nil
+	importer := p.importer
+	editor := importer.editor
+	savedPages := cloneEditorData(editor.pages)
+	savedResources := slices.Clone(editor.resources)
+	savedMaxID := editor.maxID
+	savedSource := editor.source
+	savedOwnedReader := editor.ownedReader
+	savedOwnedOwner := editor.ownedOwner
+	savedOwnedTx := editor.ownedTx
+	savedOrigins := maps.Clone(editor.origins)
+	savedReport := importer.report
+	savedWarnings := importer.saveWarningState()
+	savedStructure := importer.structureBindings.snapshotFinish()
+	if savedSource != nil {
+		editor.ownedOwner = nil
+	}
+	rollbackFinish := func() {
+		if editor.ownedReader != nil && editor.ownedReader != savedOwnedReader {
+			_ = editor.ownedReader.Close()
 		}
-		rollbackFinish := func() {
-			editor.pages = savedPages
-			editor.resources = savedResources
-			editor.maxID = savedMaxID
-			editor.source = savedSource
-			editor.ownedReader = savedOwnedReader
-			editor.ownedOwner = savedOwnedOwner
-			editor.ownedTx = savedOwnedTx
-			editor.origins = savedOrigins
-			editor.previewPages = nil
-			editor.nameCache = nil
-			importer.report = savedReport
-			importer.restoreWarningState(savedWarnings)
-			if importer.structureBindings != nil {
-				importer.structureBindings.rollbackFinish(savedStructure)
-			}
-			p.invalidateLiveAllPages()
-		}
-		importer.ctx = importer.resources.context(ctx)
-		if err := importer.promoteTemplatePages(importer.ctx); err != nil {
-			if isPDFImportCanceled(ctx, err) {
-				rollbackFinish()
-			} else {
-				p.err = err
-			}
-			return nil, ImportReport{}, fmt.Errorf("promote PDF templates: %w", err)
+		editor.pages = savedPages
+		editor.resources = savedResources
+		editor.maxID = savedMaxID
+		editor.source = savedSource
+		editor.ownedReader = savedOwnedReader
+		editor.ownedOwner = savedOwnedOwner
+		editor.ownedTx = savedOwnedTx
+		editor.origins = savedOrigins
+		editor.previewPages = nil
+		editor.nameCache = nil
+		importer.report = savedReport
+		importer.restoreWarningState(savedWarnings)
+		if importer.structureBindings != nil {
+			importer.structureBindings.rollbackFinish(savedStructure)
 		}
 		p.invalidateLiveAllPages()
-		if err := importer.documentStructures(importer.ctx); err != nil {
-			if isPDFImportCanceled(ctx, err) {
-				rollbackFinish()
-			} else {
-				p.err = err
-			}
-			return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
-		}
-		if editor.source == savedSource {
-			editor.ownedOwner = savedOwnedOwner
-		}
-		p.finished = true
 	}
-	return p.importer.editor, p.importer.report, nil
+	importer.ctx = importer.resources.context(ctx)
+	if err := importer.promoteTemplatePages(importer.ctx); err != nil {
+		if isPDFImportCanceled(ctx, err) {
+			rollbackFinish()
+		} else {
+			if editor.source == savedSource {
+				editor.ownedOwner = savedOwnedOwner
+			}
+			p.err = err
+		}
+		return nil, ImportReport{}, fmt.Errorf("promote PDF templates: %w", err)
+	}
+	p.invalidateLiveAllPages()
+	if err := importer.documentStructures(importer.ctx); err != nil {
+		if isPDFImportCanceled(ctx, err) {
+			rollbackFinish()
+		} else {
+			if editor.source == savedSource {
+				editor.ownedOwner = savedOwnedOwner
+			}
+			p.err = err
+		}
+		return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
+	}
+	if editor.source == savedSource {
+		editor.ownedOwner = savedOwnedOwner
+	}
+	p.docID = editor.Info.DocID
+	p.finished = true
+	importer.editor = nil
+	return editor, importer.report, nil
 }
 
 // Reset 放弃已转换内容并重建索引，保留文档标识及输出加密策略
@@ -1498,9 +1545,14 @@ func (p *pdfImport) Reset(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	next.importer.editor.Info.DocID = p.importer.editor.Info.DocID
-	next.importer.editor.encryption = p.importer.editor.encryption
-	next.importer.editor.syncEncryptionHold()
+	next.docID = p.docID
+	next.importer.editor.Info.DocID = p.docID
+	if p.encryptionOptions != nil {
+		if err := next.SetEncryption(p.encryptionOptions); err != nil {
+			_ = next.Close()
+			return err
+		}
+	}
 	p.Close()
 	*p = *next
 	return nil
@@ -1526,6 +1578,10 @@ func (p *pdfImport) Close() error {
 	err := p.importer.reader.Close()
 	p.importer = nil
 	p.ready, p.dupTemplates, p.pageCompositeMeta = nil, nil, nil
+	if p.encryptionOptions != nil {
+		clear(p.encryptionOptions.Password)
+		p.encryptionOptions = nil
+	}
 	clear(p.options.Password)
 	p.options = ImportOptions{}
 	p.input = nil
@@ -3109,7 +3165,9 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 	importer := p.importer
 	savedPage := cloneEditorData(importer.editor.pages[index])
 	savedSource := importer.editor.source
+	savedOwnedReader := importer.editor.ownedReader
 	savedOwnedOwner := importer.editor.ownedOwner
+	savedOwnedTx := importer.editor.ownedTx
 	if savedSource != nil {
 		importer.editor.ownedOwner = nil
 	}
@@ -3141,10 +3199,15 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			return
 		}
 		if isPDFImportCanceled(ctx, err) {
+			if importer.editor.ownedReader != nil && importer.editor.ownedReader != savedOwnedReader {
+				_ = importer.editor.ownedReader.Close()
+			}
 			importer.editor.pages[index] = savedPage
 			importer.editor.source = savedSource
 			importer.editor.origins = savedOrigins
+			importer.editor.ownedReader = savedOwnedReader
 			importer.editor.ownedOwner = savedOwnedOwner
+			importer.editor.ownedTx = savedOwnedTx
 			importer.editor.pdfDestinations = savedDestinations
 			importer.editor.previewPages = nil
 			importer.attachmentIDs = savedAttachmentIDs
@@ -3171,6 +3234,10 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 				importer.structureBindings.rollbackPage(savedPage.ID, importer.pageOrder[index].Reference, savedStructure)
 			}
 			p.ready[index] = false
+			return
+		}
+		if importer.editor.source == savedSource {
+			importer.editor.ownedOwner = savedOwnedOwner
 		}
 	}()
 	ctx = importer.resources.context(ctx)
@@ -3353,7 +3420,9 @@ func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int)
 	}
 	savedPage := cloneEditorData(importer.editor.pages[index])
 	savedSource := importer.editor.source
+	savedOwnedReader := importer.editor.ownedReader
 	savedOwnedOwner := importer.editor.ownedOwner
+	savedOwnedTx := importer.editor.ownedTx
 	if savedSource != nil {
 		importer.editor.ownedOwner = nil
 	}
@@ -3384,10 +3453,15 @@ func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int)
 			return
 		}
 		if isPDFImportCanceled(ctx, err) {
+			if importer.editor.ownedReader != nil && importer.editor.ownedReader != savedOwnedReader {
+				_ = importer.editor.ownedReader.Close()
+			}
 			importer.editor.pages[index] = savedPage
 			importer.editor.source = savedSource
 			importer.editor.origins = savedOrigins
+			importer.editor.ownedReader = savedOwnedReader
 			importer.editor.ownedOwner = savedOwnedOwner
+			importer.editor.ownedTx = savedOwnedTx
 			importer.editor.pdfDestinations = savedDestinations
 			importer.editor.previewPages = nil
 			importer.attachmentIDs = savedAttachmentIDs
@@ -3411,6 +3485,10 @@ func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int)
 				importer.structureBindings.rollbackPage(savedPage.ID, importer.pageOrder[index].Reference, savedStructure)
 			}
 			p.ready[index] = false
+			return
+		}
+		if importer.editor.source == savedSource {
+			importer.editor.ownedOwner = savedOwnedOwner
 		}
 	}()
 	if tplID != "" {

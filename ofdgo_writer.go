@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/xml"
@@ -2948,6 +2949,17 @@ func (e *Editor) writeConvertedPDF(ctx context.Context, writer io.Writer, option
 	defer snapshot.output.release()
 	if options.Mode == CompressionLossy {
 		snapshot.output.images = snapshot.convertedLossyImages()
+		if options.ImageDPI() > 0 && snapshot.hasUnoptimizedLossyImages(snapshot.output.images, options) {
+			reader, err := e.readerContext(ctx, editorProgress(snapshot.OnWriteProgress))
+			if err != nil {
+				return 0, err
+			}
+			defer reader.Close()
+			_, snapshot.output.sizes, err = reader.compressionImagePlanProtected(ctx, options, nil, nil)
+			if err != nil {
+				return 0, err
+			}
+		}
 	}
 	if options.Mode != CompressionUnchanged {
 		if err := snapshot.compressPatternPaints(); err != nil {
@@ -2958,11 +2970,39 @@ func (e *Editor) writeConvertedPDF(ctx context.Context, writer io.Writer, option
 	return snapshot.WriteTo(convertWriter{ctx: ctx, writer: writer, count: &count})
 }
 
+// hasUnoptimizedLossyImages 判断新导入文档是否存在尚未按目标有损配置预优化的允许有损图像
+// 入参: allowed 允许有损压缩的图像包路径集合, options 目标压缩配置
+// 返回: bool 是否需要补充计算页面显示尺寸需求
+func (e *Editor) hasUnoptimizedLossyImages(allowed map[string]bool, options CompressionOptions) bool {
+	if len(allowed) == 0 {
+		return false
+	}
+	for i := range e.resources {
+		res := e.resources[i]
+		if res.image == nil || res.name == "" || len(res.data) == 0 {
+			continue
+		}
+		if !allowed[cleanPackagePath(res.name)] {
+			continue
+		}
+		if !e.imageAlreadyOptimized(sha256.Sum256(res.data), options) {
+			return true
+		}
+	}
+	return false
+}
+
 // convertedLossyImages 统计新导入文档中允许有损压缩的非蒙版图像包路径集合
 // 返回: map[string]bool 允许有损压缩的图像包路径映射
 func (e *Editor) convertedLossyImages() map[string]bool {
 	masked := make(map[string]bool)
+	var markColor func(color *FillColor)
+	var markPageBlock func(block *PageBlock)
+	var markObjects func(objects []GraphicObject)
 	markImage := func(img ImageObject) {
+		if img.Border != nil {
+			markColor((*FillColor)(img.Border.BorderColor))
+		}
 		if img.ImageMask == "" {
 			return
 		}
@@ -2974,9 +3014,6 @@ func (e *Editor) convertedLossyImages() map[string]bool {
 			masked[editorResourceID(img.Substitution)] = true
 		}
 	}
-	var markColor func(color *FillColor)
-	var markPageBlock func(block *PageBlock)
-	var markObjects func(objects []GraphicObject)
 	markColor = func(color *FillColor) {
 		if color == nil || color.Pattern == nil {
 			return
@@ -3207,7 +3244,23 @@ func (e *Editor) subsetFontsWithTemplates(progress editorProgress) (map[string][
 		}
 		subsetEditor.pages = append(subsetEditor.pages, tplPage)
 	}
-	return subsetEditor.subsetFonts(progress)
+	result, err := subsetEditor.subsetNewFonts(progress)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	if e.output != nil {
+		ctx = e.output.ctx
+	}
+	source, err := e.subsetSnapshotFonts(ctx, progress.withContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return source, nil
+	}
+	maps.Copy(result, source)
+	return result, nil
 }
 
 // addOwnedTemplatePage 将本库生成的对象注册为标准OFD模板页，同时兼容纯内存与源文档模式

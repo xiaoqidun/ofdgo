@@ -35,6 +35,9 @@ func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
 	retainLayout := false
 	if preserve {
 		retainLayout = retainSFNTSubstitutions(sfnt.Tables["GSUB"], keep, sfnt.NumGlyphs())
+		if sfnt.Tables["GSUB"] != nil && !retainLayout {
+			return sfnt.Write(), nil
+		}
 	}
 	data, err := subsetCFFCharstrings(sfnt.Tables["CFF "], keep)
 	if err != nil {
@@ -43,18 +46,35 @@ func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
 	tables := maps.Clone(sfnt.Tables)
 	tables["CFF "] = data
 	mapping := make(map[rune]uint16)
+	chars := make(map[rune]bool)
 	for gid := range keep {
 		for _, char := range sfnt.glyphCharacters(gid) {
-			mapping[char] = gid
+			chars[char] = true
+			if gid != 0 {
+				mapping[char] = gid
+			}
 		}
 	}
-	tables["cmap"] = BuildCmapTable(sfnt.NumGlyphs(), mapping)
+	if sfnt.isSymbolFont() {
+		tables["cmap"] = buildSymbolCmapTable(sfnt.NumGlyphs(), mapping)
+	} else {
+		var variations []byte
+		if sfnt.hasCmapVariations {
+			var ok bool
+			variations, ok = subsetCmapVariationsForGlyphs(sfnt.Tables["cmap"], chars, keep, sfnt.NumGlyphs())
+			if !ok {
+				return nil, fmt.Errorf("invalid cmap variation table")
+			}
+		}
+		tables["cmap"] = buildCmapWithVariations(sfnt.NumGlyphs(), mapping, variations)
+	}
 	dropTransientSubsetTables(tables)
-	if !preserve || !retainLayout {
+	if !preserve {
 		for _, tag := range []string{"GSUB", "GPOS", "GDEF"} {
 			delete(tables, tag)
 		}
 	}
+	normalizeSubsetTables(tables, true)
 	return SerializeOTF(tables)
 }
 

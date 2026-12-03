@@ -124,6 +124,9 @@ func mergeAdjacentTextSpan(runes []rune, prev, cur TextSpan) (TextSpan, bool) {
 // 入参: ctx 取消上下文, r 渲染器, object 图形对象, options 度量上下文
 // 返回: ObjectMeasurement 度量结果, error 错误信息
 func (DefaultBackend) MeasureObject(ctx context.Context, r *Renderer, object GraphicObject, options MeasureOptions) (ObjectMeasurement, error) {
+	if r == nil {
+		return ObjectMeasurement{}, fmt.Errorf("renderer is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -198,6 +201,12 @@ func (DefaultBackend) MeasureObject(ctx context.Context, r *Renderer, object Gra
 // 入参: ctx 取消上下文, r 渲染器, page 页面内容
 // 返回: *PageText 页面文字, error 错误信息
 func (DefaultBackend) PageText(ctx context.Context, r *Renderer, page *PageContent) (*PageText, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

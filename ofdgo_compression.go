@@ -1045,16 +1045,22 @@ func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (m
 		parsedSigs[sigPath] = entry
 		return entry, nil
 	}
+	markProtected := func(name string) {
+		protected[name] = true
+		if resolved := r.resolvePackagePath(name); validPackagePath(resolved) {
+			protected[resolved] = true
+		}
+	}
 	addSig := func(sig *parsedSig) {
 		if addedSigs[sig.path] {
 			return
 		}
 		addedSigs[sig.path] = true
 		for _, name := range sig.owned {
-			protected[name] = true
+			markProtected(name)
 		}
 		for _, name := range sig.refs {
-			protected[name] = true
+			markProtected(name)
 		}
 	}
 	loadList := func(rawPath string, strict bool) (string, []Signature, bool, error) {

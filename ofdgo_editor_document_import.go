@@ -213,11 +213,25 @@ func (e *Editor) ImportInputDocuments(ctx context.Context, input *Input, documen
 	if at < 0 || at > e.DocumentCount() {
 		return nil, fmt.Errorf("document index %d out of range", at)
 	}
+	if input == nil || input.Size() <= 0 {
+		return nil, fmt.Errorf("empty document input")
+	}
+	if err := options.Compatibility.Validate(); err != nil {
+		return nil, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return nil, err
+	}
+	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
+		return nil, fmt.Errorf("invalid raster DPI")
+	}
+	if options.DocumentIndex != 0 {
+		return nil, fmt.Errorf("document import does not support document index")
+	}
 	if documents != nil && len(documents) == 0 {
 		return []int{}, ctx.Err()
 	}
 	merged := e.mergeExternalImportOptions(options)
-	merged.DocumentIndex = 0
 	sourceReader, err := openImportSource(ctx, input, merged, false)
 	if err != nil {
 		return nil, err

@@ -65,6 +65,7 @@ type Editor struct {
 	fontSourcesCache   *fontSourceCache
 	fontMetrics        map[string]FontMetrics
 	backends           RenderBackends
+	backendsSet        bool
 	images             map[string]image.Point
 	optimizedImages    map[[32]byte]CompressionOptions
 	resourceID         map[editorResourceKey]string
@@ -150,6 +151,7 @@ func NewEditor() *Editor {
 		promoted:        make(map[string]string),
 		fontMetrics:     make(map[string]FontMetrics),
 		backends:        defaultRenderBackends(),
+		backendsSet:     true,
 		identityCounter: new(uint64),
 	}
 }
@@ -498,7 +500,7 @@ func (e *Editor) Close() error {
 // SetFontDirs 设置编辑与几何度量使用的外部字体目录，不嵌入或替换文档字体
 // 入参: dirs 字体目录，空参数清除目录配置
 func (e *Editor) SetFontDirs(dirs ...string) {
-	if slices.Equal(e.fontDirs, dirs) {
+	if e == nil || slices.Equal(e.fontDirs, dirs) {
 		return
 	}
 	e.fontDirs = slices.Clone(dirs)
@@ -510,7 +512,7 @@ func (e *Editor) SetFontDirs(dirs ...string) {
 // SetFontFS 设置编辑与几何度量使用的外部字体来源，不嵌入或替换文档字体
 // 入参: fsys 字体文件系统，空参数清除文件系统配置
 func (e *Editor) SetFontFS(fsys ...fs.FS) {
-	if sameFontFS(e.fontFS, fsys) {
+	if e == nil || sameFontFS(e.fontFS, fsys) {
 		return
 	}
 	e.fontFS = slices.Clone(fsys)
@@ -523,6 +525,10 @@ func (e *Editor) SetFontFS(fsys ...fs.FS) {
 // 与Renderer使用相同实例可统一显示、搜索和选区，nil禁用度量，不隐式回退
 // 入参: compiler 页面编译器
 func (e *Editor) SetPageCompiler(compiler PageCompiler) {
+	if e == nil {
+		return
+	}
+	e.backendsSet = true
 	if sameBackend(e.backends.Compiler, compiler) {
 		return
 	}
@@ -533,6 +539,10 @@ func (e *Editor) SetPageCompiler(compiler PageCompiler) {
 // SetRenderBackends 设置完整后端组合，字体能力变化时更新度量，不改变文档或撤销历史
 // 入参: backends 后端组合，未配置的能力不会沿用默认实现
 func (e *Editor) SetRenderBackends(backends RenderBackends) {
+	if e == nil {
+		return
+	}
+	e.backendsSet = true
 	if sameRenderBackends(e.backends, backends) {
 		return
 	}
@@ -550,6 +560,9 @@ func (e *Editor) SetRenderBackends(backends RenderBackends) {
 // Backends 返回编辑器后端配置副本
 // 返回: RenderBackends 后端组合
 func (e *Editor) Backends() RenderBackends {
+	if e == nil {
+		return RenderBackends{}
+	}
 	return e.backends
 }
 
@@ -557,6 +570,9 @@ func (e *Editor) Backends() RenderBackends {
 // 已创建的阅读器和快照继续使用原策略，不修改文档或撤销记录
 // 入参: resources 共享策略，nil使用默认策略
 func (e *Editor) SetResources(resources *Resources) {
+	if e == nil {
+		return
+	}
 	if resources == nil {
 		resources, _ = NewResources(ResourceOptions{})
 	}
@@ -1130,7 +1146,7 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 		defer e.bindPageIndex(page)()
 		var resource string
 		if len(jxrEncoded) > 0 {
-			resource, err = e.addImage(context.Background(), jxrEncoded, jxrBounds, jxrFormat, decoded, jxrChecksum)
+			resource, err = e.addImage(context.Background(), jxrEncoded, jxrBounds, jxrFormat, decoded, jxrChecksum, false)
 		} else {
 			resource, err = e.addDecodedImage(data, decoded)
 		}
@@ -1219,19 +1235,19 @@ func (e *Editor) addDecodedImageContext(ctx context.Context, data []byte, decode
 		if err != nil {
 			return "", err
 		}
-		return e.addImage(ctx, converted, bounds, convertedFormat, img, checksum)
+		return e.addImage(ctx, converted, bounds, convertedFormat, img, checksum, false)
 	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return "", err
 	}
-	return e.addImage(ctx, data, image.Pt(config.Width, config.Height), format, decoded, checksum)
+	return e.addImage(ctx, data, image.Pt(config.Width, config.Height), format, decoded, checksum, false)
 }
 
-// addImage 注册图片资源，复用调用方已完成解码的像素数据
-// 入参: ctx 取消Context, data 图片编码数据, size 像素尺寸, format 图片格式, decoded 已解码图像，可为nil, checksum 原编码摘要
+// addImage 注册图片资源，复用调用方已完成解码的像素数据，prepared为true时跳过已完成的容器校验与二值化扫描
+// 入参: ctx 取消Context, data 图片编码数据, size 像素尺寸, format 图片格式, decoded 已解码图像，可为nil, checksum 原编码摘要, prepared 是否已完成预处理
 // 返回: string 资源标识, error 格式或资源错误
-func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, format string, decoded image.Image, checksum [32]byte) (string, error) {
+func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, format string, decoded image.Image, checksum [32]byte, prepared bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -1242,7 +1258,7 @@ func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, fo
 	if id, ok := e.resourceID[key]; ok {
 		return id, nil
 	}
-	if format == "png" || format == "jpeg" || format == "jbig2" {
+	if !prepared && (format == "png" || format == "jpeg" || format == "jbig2") {
 		if err := validateImageStructure(ctx, data, format); err != nil {
 			return "", err
 		}
@@ -1256,7 +1272,7 @@ func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, fo
 			return "", err
 		}
 		data, format, decoded, size = converted, convertedFormat, img, bounds
-	} else if format == "png" && uint64(size.X)*uint64(size.Y) <= 64<<20 {
+	} else if !prepared && format == "png" && uint64(size.X)*uint64(size.Y) <= 64<<20 {
 		compact, err := editorBinaryImage(ctx, data, decoded)
 		if err != nil {
 			return "", err

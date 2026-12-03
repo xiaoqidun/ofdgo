@@ -54,7 +54,7 @@ type ConvertProgress struct {
 // ConvertOptions 设置文档转换格式、页码、阅读和渲染选项
 // Input为空时识别源格式，Format为输出格式，Pages使用零基索引，nil表示全部页面
 // PageRange使用一基页码表达式，与Pages互斥，空字符串表示全部页面
-// SkipUnchanged仅在未压缩、源格式与目标相同且未选页时不写出数据
+// SkipUnchanged仅在未压缩、源格式与目标相同、未选页且字体无变更时不写出数据
 // Strict禁止日期兼容、恢复缺失资源或非无损语义回退，默认在报告中记录诊断警告
 // RasterDPI指定导入局部合成与复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // Credentials用于受保护OFD与PDF解密；PasswordUTF8启用PDF UTF-8口令标准准备
@@ -63,13 +63,13 @@ type ConvertProgress struct {
 // 整份PDF同格式输出直接重写PDF对象，其余PDF先转换为OFD对象再输出
 // RendererOptions同时用于PDF/XPS局部合成和输出；Backends优先于RendererOptions中的后端设置
 // Compression统一配置输出及PDF/XPS图片导入，文本输出不优化图片
-// Compatibility配置OFD读取、转换与渲染的非标准兼容选项，零值严格遵循标准
+// Compatibility配置OFD读取、转换与渲染的非标准兼容选项，零值严格遵循标准，非零值优先于ReaderOptions
 // Fonts用于OFD输出（支持保持、嵌入、外置、裁剪，处理结果通过报告Fonts返回）及XPS/OpenXPS输出（支持保持与裁剪）
 // ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
 // PageOutput仅用于逐页格式，同步调用export写出一页并自行处理提交或回滚；此时output可为nil
 // 未提供PageOutput时，逐页格式打包ZIP；所有回调返回错误均会停止转换
 // DocumentIndex指定多文档OFD或XPS/OpenXPS的目标文档索引，从0开始；VersionID指定OFD历史版本标识，空字符串按默认入口打开
-// PrimaryVersion显式打开OFD目标文档主入口DocRoot，与VersionID互斥
+// PrimaryVersion显式打开OFD目标文档主入口DocRoot，与VersionID互斥；多文档OFD整包导出XPS/OpenXPS时作用于全部文档
 // ExtractDocument显式提取目标文档为独立单文档输出（支持OFD及XPS/OpenXPS），OFD保留附件、书签、标引与元数据
 // 未设置ExtractDocument、DocumentIndex、VersionID、PrimaryVersion及选页时，同家族文档按整包写出
 type ConvertOptions struct {
@@ -204,21 +204,32 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 	if err = options.Compression.Validate(); err != nil {
 		return report, err
 	}
+	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
+		return report, fmt.Errorf("invalid raster DPI")
+	}
 	if err = options.Compatibility.Validate(); err != nil {
 		return report, err
 	}
-	effectiveCompat := options.Compatibility
-	if parsedReaderOpts.compatibility != (CompatibilityOptions{}) {
-		effectiveCompat = parsedReaderOpts.compatibility
-	}
-	if err = effectiveCompat.Validate(); err != nil {
+	if err = parsedReaderOpts.compatibility.Validate(); err != nil {
 		return report, err
 	}
+	effectiveCompat := parsedReaderOpts.compatibility
+	if options.Compatibility != (CompatibilityOptions{}) {
+		effectiveCompat = options.Compatibility
+		options.ReaderOptions = append(slices.Clone(options.ReaderOptions), WithCompatibility(options.Compatibility))
+	}
 	if effectiveCompat != (CompatibilityOptions{}) {
-		if options.Compatibility != (CompatibilityOptions{}) {
-			options.ReaderOptions = append([]ReaderOption{WithCompatibility(options.Compatibility)}, options.ReaderOptions...)
-		}
 		options.RendererOptions = append([]RendererOption{WithRenderCompatibility(effectiveCompat)}, options.RendererOptions...)
+	}
+	if options.DocumentIndex == 0 && parsedReaderOpts.hasDocumentIndex {
+		options.DocumentIndex = parsedReaderOpts.documentIndex
+	}
+	if options.VersionID == "" && !options.PrimaryVersion && parsedReaderOpts.versionID != nil {
+		if *parsedReaderOpts.versionID == "" {
+			options.PrimaryVersion = true
+		} else {
+			options.VersionID = *parsedReaderOpts.versionID
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return report, err
@@ -514,6 +525,10 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 				return report, err
 			}
 			if !extractDoc && report.Input == "ofd" && options.Pages == nil && options.Compression.Mode == CompressionUnchanged && !slices.ContainsFunc(report.Fonts, func(change FontChange) bool { return change.Changed }) {
+				if options.SkipUnchanged {
+					report.Unchanged = true
+					return report, nil
+				}
 				if err = progress("write", 0, 0); err != nil {
 					return report, err
 				}
@@ -537,13 +552,16 @@ func Convert(ctx context.Context, input *Input, output io.Writer, options Conver
 		if err = progress("prepare", 0, count); err != nil {
 			return report, err
 		}
-		reader, err = editor.reader(progress)
+		reader, err = editor.readerContext(ctx, progress)
 		if err != nil {
 			return report, err
 		}
 		defer reader.Close()
 	}
 	renderer := NewRenderer(reader, options.RendererOptions...)
+	if err = renderer.compatibility.Validate(); err != nil {
+		return report, err
+	}
 	renderer.SetCompression(options.Compression)
 	if options.Backends != nil {
 		WithRenderBackends(*options.Backends)(renderer)
@@ -676,6 +694,9 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 		_, err = io.Copy(writer, io.NewSectionReader(input, 0, size))
 		result.Unchanged = err == nil
 		return result, err
+	}
+	if output == nil {
+		return result, fmt.Errorf("missing output writer")
 	}
 	composeOpts := xpsgo.DefaultComposeOptions()
 	composeOpts.Format = dstFormat
@@ -861,7 +882,7 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 		writer:            sw,
 		compression:       options.Compression,
 		keepEmbeddedFonts: keepEmbedded,
-		fonts:             make(map[[32]byte]*xpsExportFont),
+		fonts:             make(map[xpsFontCacheKey]*xpsExportFont),
 		images:            make(map[[32]byte]xpsExportImage),
 	}
 	donePages := 0
@@ -958,6 +979,9 @@ func ConvertToOutput(ctx context.Context, input *Input, target Output, options C
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if target != nil && options.PageOutput != nil {
+		return report, fmt.Errorf("conflicting target and page output")
+	}
 	if options.PageOutput != nil {
 		return Convert(ctx, input, io.Discard, options)
 	}
@@ -1033,6 +1057,11 @@ func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
 			option(&settings)
 		}
 	}
+	defer func() {
+		for i := range settings.credentials {
+			clear(settings.credentials[i].Password)
+		}
+	}()
 	if err := settings.compatibility.Validate(); err != nil {
 		return "", err
 	}
@@ -1101,7 +1130,7 @@ func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, 
 		return renderer.RenderToZIPContext(ctx, writer, format, indices...)
 	}
 	workers := min(len(indices), conversionWorkers(ctx))
-	if workers <= 1 {
+	if workers <= 1 || renderer.OnPageText != nil || !rendererUsesDefaultBackends(renderer.backends) {
 		for i, index := range indices {
 			if err := progress("export", i, len(indices)); err != nil {
 				return err
@@ -1118,122 +1147,20 @@ func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, 
 		}
 		return progress("export", len(indices), len(indices))
 	}
-	if _, err := renderer.reader.docContext(ctx); err != nil {
-		return err
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	forked := make([]*Renderer, 0, workers)
-	defer func() {
-		for _, clone := range forked {
-			_ = clone.Close()
-		}
-	}()
-	for range workers {
-		clone, err := renderer.Fork(runCtx)
-		if err != nil {
-			return err
-		}
-		forked = append(forked, clone)
-	}
-	pool, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool)
-	raster := report.Format.Raster
-	window := workers * 2
-	jobs := make(chan *convertPageTask, window)
-	inflight := make(chan *convertPageTask, window)
-	var wg sync.WaitGroup
-	for _, workerRenderer := range forked {
-		wg.Add(1)
-		go func(r *Renderer) {
-			defer wg.Done()
-			for task := range jobs {
-				if err := runCtx.Err(); err != nil {
-					task.err = err
-					close(task.done)
-					continue
-				}
-				page, readErr := r.reader.PageContentByIndexContext(runCtx, task.index)
-				if readErr != nil {
-					task.err = readErr
-					close(task.done)
-					continue
-				}
-				var estimated int64
-				acquired := false
-				if pool != nil && raster {
-					estimated = estimateRasterPageBytes(r, page)
-					if err := pool.acquire(runCtx, true, estimated); err != nil {
-						task.err = err
-						close(task.done)
-						continue
-					}
-					acquired = true
-				}
-				task.err = r.RenderToContext(runCtx, page, &task.buf, format)
-				if acquired {
-					pool.release(true, estimated)
-				}
-				close(task.done)
-			}
-		}(workerRenderer)
-	}
-	var producerWG sync.WaitGroup
-	producerWG.Add(1)
-	go func() {
-		defer producerWG.Done()
-		defer close(jobs)
-		defer close(inflight)
-		for _, index := range indices {
-			task := &convertPageTask{index: index, done: make(chan struct{})}
-			select {
-			case <-runCtx.Done():
-				return
-			case inflight <- task:
-			}
-			select {
-			case <-runCtx.Done():
-				task.err = runCtx.Err()
-				close(task.done)
-				return
-			case jobs <- task:
-			}
-		}
-	}()
-	finish := func() {
-		cancel()
-		producerWG.Wait()
-		wg.Wait()
-	}
-	for i := range indices {
+	if err := renderer.renderPagesParallel(ctx, indices, format, false, report.Format.Raster, workers, func(i, index int, data []byte) error {
 		if err := progress("export", i, len(indices)); err != nil {
-			finish()
 			return err
 		}
-		task, ok := <-inflight
-		if !ok {
-			finish()
-			return runCtx.Err()
-		}
-		select {
-		case <-task.done:
-		case <-ctx.Done():
-			finish()
-			return ctx.Err()
-		}
-		if task.err != nil {
-			finish()
-			return fmt.Errorf("export page %d: %w", task.index+1, task.err)
-		}
-		if err := pageOutput(task.index, func(output io.Writer) error {
-			_, copyErr := io.Copy(convertWriter{ctx: ctx, writer: output, count: &report.Bytes}, bytes.NewReader(task.buf.Bytes()))
+		if err := pageOutput(index, func(output io.Writer) error {
+			_, copyErr := io.Copy(convertWriter{ctx: ctx, writer: output, count: &report.Bytes}, bytes.NewReader(data))
 			return copyErr
 		}); err != nil {
-			finish()
-			return fmt.Errorf("export page %d: %w", task.index+1, err)
+			return fmt.Errorf("export page %d: %w", index+1, err)
 		}
-		task.buf.Reset()
+		return nil
+	}); err != nil {
+		return err
 	}
-	finish()
 	return progress("export", len(indices), len(indices))
 }
 

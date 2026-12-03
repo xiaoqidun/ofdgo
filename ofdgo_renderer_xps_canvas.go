@@ -33,6 +33,12 @@ type xpsExportOptions struct {
 	KeepEmbeddedFonts bool
 }
 
+// xpsFontCacheKey 按字体字节摘要与完整嵌入策略唯一标识已注册XPS字体
+type xpsFontCacheKey struct {
+	digest   [32]byte
+	keepFull bool
+}
+
 // xpsStreamSession 管理单次XPS或OpenXPS流式写出期间共享的字体与图像去重缓存
 type xpsStreamSession struct {
 	ctx               context.Context
@@ -40,7 +46,7 @@ type xpsStreamSession struct {
 	renderer          *Renderer
 	compression       CompressionOptions
 	keepEmbeddedFonts bool
-	fonts             map[[32]byte]*xpsExportFont
+	fonts             map[xpsFontCacheKey]*xpsExportFont
 	images            map[[32]byte]xpsExportImage
 	pageAnchors       map[int][]xpsPageAnchor
 	anchorSeen        map[string]bool
@@ -121,7 +127,7 @@ func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options xpsExpo
 		renderer:          r,
 		compression:       r.compression,
 		keepEmbeddedFonts: options.KeepEmbeddedFonts,
-		fonts:             make(map[[32]byte]*xpsExportFont),
+		fonts:             make(map[xpsFontCacheKey]*xpsExportFont),
 		images:            make(map[[32]byte]xpsExportImage),
 	}
 	if err := session.writeDocumentPages(ctx, r, pages, progress); err != nil {
@@ -366,8 +372,12 @@ func (r *xpsPageRenderer) emitStrokePath(path *canvas.Path, style canvas.Style, 
 	p.StrokeEndLineCap = capStyle
 	p.StrokeDashCap = capStyle
 	joinStyle, miter := canvasJoinToXPS(style.StrokeJoiner)
+	if joinStyle == xpsgo.LineJoinMiter && miter > 0 && miter < 1 {
+		joinStyle = xpsgo.LineJoinBevel
+		miter = 0
+	}
 	p.StrokeLineJoin = joinStyle
-	if miter > 0 {
+	if miter >= 1 {
 		p.StrokeMiterLimit = miter
 	}
 	if len(style.Dashes) > 0 {
@@ -472,6 +482,9 @@ func (r *xpsPageRenderer) buildXPSGradientBrush(grad canvas.Gradient, m canvas.M
 		if len(stops) == 0 {
 			return nil
 		}
+		if len(stops) == 1 {
+			return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: 1, Color: stops[0].Color}
+		}
 		sx := math.Hypot(m[0][0], m[1][0])
 		sy := math.Hypot(m[0][1], m[1][1])
 		conformal := sx > 1e-12 && sy > 1e-12 && math.Abs(sx-sy) <= 1e-4*max(sx, sy) && math.Abs(m[0][0]*m[0][1]+m[1][0]*m[1][1]) <= 1e-4*sx*sy
@@ -493,6 +506,9 @@ func (r *xpsPageRenderer) buildXPSGradientBrush(grad canvas.Gradient, m canvas.M
 		stops := canvasStopsToXPS(src.Grad)
 		if len(stops) == 0 {
 			return nil
+		}
+		if len(stops) == 1 {
+			return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: 1, Color: stops[0].Color}
 		}
 		if b, ok := buildRadialWithInner(src.C0, src.C1, src.R0, src.R1, stops, xpsgo.SpreadPad); ok {
 			return b

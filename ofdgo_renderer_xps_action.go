@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tdewolff/canvas"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
@@ -198,8 +199,8 @@ func (s *xpsStreamSession) appendPageLinks(links []PageLink, xpsPage *xpsgo.Page
 	for _, link := range links {
 		uri := ""
 		if link.URI != "" {
-			if candidate := strings.TrimSpace(link.URI); candidate != "" {
-				if _, uErr := url.Parse(candidate); uErr == nil {
+			if candidate := strings.TrimSpace(link.URI); candidate != "" && !strings.ContainsAny(candidate, "\r\n\t\x00") {
+				if u, uErr := url.Parse(candidate); uErr == nil && (u.Scheme != "" || strings.HasPrefix(candidate, "//")) {
 					uri = candidate
 				}
 			}
@@ -308,7 +309,7 @@ func (s *xpsStreamSession) writeOutlines(ctx context.Context, r *Renderer, docId
 			}
 			anchor := s.registerDestAnchor(docIdx, targetIdx, pages, targetDest)
 			target := fmt.Sprintf("%s#%s", docPart, anchor)
-			desc := strings.TrimSpace(node.Title)
+			desc := strings.TrimSpace(sanitizeXMLString(node.Title))
 			if desc == "" {
 				desc = fmt.Sprintf("Page %d", targetIdx+1)
 			}
@@ -362,6 +363,25 @@ func formatXPSCoreDate(value string) string {
 	return ""
 }
 
+// sanitizeXMLString 清除非法UTF-8序列与XML 1.0禁止的控制字符
+// 入参: s 源文本
+// 返回: string 净化后的XML安全文本
+func sanitizeXMLString(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if r == 0x09 || r == 0x0A || r == 0x0D || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF) {
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
 // writeMetadata 将OFD DocInfo映射为OPC CoreProperties写入流式写出器
 // 入参: ctx 取消Context, r 渲染器
 // 返回: error 写入错误
@@ -377,7 +397,7 @@ func (s *xpsStreamSession) writeMetadata(ctx context.Context, r *Renderer) error
 	props := xpsgo.CoreProperties{}
 	hasAny := false
 	setStr := func(dst **string, val string) {
-		if v := strings.TrimSpace(val); v != "" {
+		if v := strings.TrimSpace(sanitizeXMLString(val)); v != "" {
 			*dst = &v
 			hasAny = true
 		}

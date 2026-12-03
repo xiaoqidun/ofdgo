@@ -60,12 +60,9 @@ func ParseGeometryPath(data string) (GeometryPath, error) {
 		return nil, err
 	}
 	result := make(GeometryPath, 0, count)
-	_, err = walkGeometryPath(data, func(segment GeometrySegment) {
+	_, _ = walkGeometryPath(data, func(segment GeometrySegment) {
 		result = append(result, segment)
 	})
-	if err != nil {
-		return nil, err
-	}
 	return result, nil
 }
 
@@ -330,6 +327,24 @@ func (p GeometryPath) Transform(matrix Matrix) (GeometryPath, error) {
 func (p GeometryPath) encode(svg bool) (string, error) {
 	var value strings.Builder
 	for _, segment := range p {
+		switch segment.Verb {
+		case GeometryMove, GeometryLine:
+			if !finite(segment.End.X) || !finite(segment.End.Y) {
+				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+			}
+		case GeometryQuad:
+			if !finite(segment.Control1.X) || !finite(segment.Control1.Y) || !finite(segment.End.X) || !finite(segment.End.Y) {
+				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+			}
+		case GeometryCubic:
+			if !finite(segment.Control1.X) || !finite(segment.Control1.Y) || !finite(segment.Control2.X) || !finite(segment.Control2.Y) || !finite(segment.End.X) || !finite(segment.End.Y) {
+				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+			}
+		case GeometryArc:
+			if !finite(segment.RadiusX) || !finite(segment.RadiusY) || !finite(segment.Rotation) || !finite(segment.End.X) || !finite(segment.End.Y) {
+				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+			}
+		}
 		x, y := ofdNumber(segment.End.X), ofdNumber(segment.End.Y)
 		switch segment.Verb {
 		case GeometryMove:

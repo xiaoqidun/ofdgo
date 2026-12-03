@@ -17,11 +17,13 @@ package ofdgo
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"math"
 	"path"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -30,6 +32,43 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
+// glyphOutlinesComplete 判断字形事件是否具备完整可用的矢量轮廓，避免纯位图字体或缺失轮廓被静默丢弃
+// 入参: ev 字形绘制事件
+// 返回: bool 轮廓是否完整可用
+func glyphOutlinesComplete(ev xpsgo.WalkGlyphsEvent) bool {
+	if len(ev.Outlines) != len(ev.Glyphs) || len(ev.Outlines) == 0 {
+		return false
+	}
+	var units []uint16
+	nonEmpty := 0
+	for i, outline := range ev.Outlines {
+		if outline != nil && len(outline.Figures) > 0 {
+			nonEmpty++
+			continue
+		}
+		g := ev.Glyphs[i]
+		if g.TextStart < 0 || g.TextEnd <= g.TextStart {
+			return false
+		}
+		if units == nil {
+			units = utf16.Encode([]rune(ev.Text))
+		}
+		if g.TextEnd > len(units) {
+			return false
+		}
+		chunk := string(utf16.Decode(units[g.TextStart:g.TextEnd]))
+		if chunk == "" {
+			return false
+		}
+		for _, r := range chunk {
+			if !unicode.IsSpace(r) {
+				return false
+			}
+		}
+	}
+	return nonEmpty > 0
+}
+
 // onGlyphs 将XPS字形序列转换为OFD TextObject，支持ODTTF解混淆、TTC拆面、字形簇与轮廓回退
 // 入参: ctx 取消Context, ev 字形绘制事件
 // 返回: error 转换错误
@@ -37,13 +76,14 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.clearPendingImageLink()
 	if len(ev.Glyphs) == 0 {
 		return nil
 	}
 	if ev.Fill != nil {
 		hasSpecialEffect := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
-		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackVisualBrushTile | xpsgo.FallbackImageTile)
-		if !hasSpecialEffect && ev.NeedsRasterFallback && otherReasons == xpsgo.FallbackBitmapFont && len(ev.Outlines) == len(ev.Glyphs) {
+		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackVisualBrushTile | xpsgo.FallbackImageTile | xpsgo.FallbackMissingWatermarkFont)
+		if !hasSpecialEffect && ev.NeedsRasterFallback && otherReasons == xpsgo.FallbackBitmapFont && glyphOutlinesComplete(ev) {
 			return c.emitGlyphOutlines(ctx, ev)
 		}
 		if hasSpecialEffect || (ev.NeedsRasterFallback && (otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone)) {
@@ -61,11 +101,11 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if len(ev.Outlines) > 0 {
-			return c.emitGlyphOutlines(ctx, ev)
-		}
-		if c.importer.strict {
+		if errors.Is(err, ErrBackendUnavailable) || c.importer.strict {
 			return err
+		}
+		if glyphOutlinesComplete(ev) {
+			return c.emitGlyphOutlines(ctx, ev)
 		}
 		c.importer.addWarning(Diagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.FontPart, Element: "Glyphs", Message: err.Error()})
 		if elem := ev.Element(); elem != nil {
@@ -223,7 +263,7 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 		var ok bool
 		invLin, ok = codecxps.Invert(linearMat)
 		if !ok {
-			if len(ev.Outlines) > 0 {
+			if glyphOutlinesComplete(ev) {
 				return c.emitGlyphOutlines(ctx, ev)
 			}
 			return nil
@@ -269,7 +309,10 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 			textObj.LineWidthSet = true
 		}
 	}
-	clips := c.buildClips(ev.State.Clip, box)
+	clips, emptyClip := c.buildClips(ev.State.Clip, box)
+	if emptyClip {
+		return nil
+	}
 	if clips != nil {
 		textObj.Clips = clips
 	}
@@ -350,12 +393,18 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 		glyphCount := j - i
 		textBuilder.WriteString(escapeOFDText(chunk))
 		needCG := codeCount != glyphCount || ev.BidiLevel&1 == 1
-		if !needCG && glyphCount == 1 {
-			r, _ := utf8.DecodeRuneInString(chunk)
-			if ev.Glyphs[i].ExplicitIndex || font == nil || font.metrics == nil {
-				needCG = true
-			} else if gid := font.metrics.GlyphIndex(r); gid == 0 || gid != ev.Glyphs[i].Index {
-				needCG = true
+		if !needCG {
+			k := 0
+			for _, r := range chunk {
+				if ev.Glyphs[i+k].ExplicitIndex || font == nil || font.metrics == nil {
+					needCG = true
+					break
+				}
+				if gid := font.metrics.GlyphIndex(r); gid == 0 || gid != ev.Glyphs[i+k].Index {
+					needCG = true
+					break
+				}
+				k++
 			}
 		}
 		if needCG {
@@ -384,7 +433,8 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 // 返回: error 转换错误
 func (c *xpsSceneConverter) emitGlyphOutlines(ctx context.Context, ev xpsgo.WalkGlyphsEvent) error {
 	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
-	actions := c.resolveActions(ctx, ev.State)
+	state := ev.State
+	actions := c.resolveActions(ctx, state)
 	elem := ev.Element()
 	for i, outline := range ev.Outlines {
 		if outline == nil || len(outline.Figures) == 0 {
@@ -394,14 +444,19 @@ func (c *xpsSceneConverter) emitGlyphOutlines(ctx context.Context, ev xpsgo.Walk
 		if outline.Transform == nil && i < len(ev.Glyphs) {
 			glyphMat = codecxps.Multiply(toMM, ev.Glyphs[i].Transform)
 		}
-		rasterized, err := c.emitFilledGeometry(ctx, outline, glyphMat, ev.Fill, ev.State, ev.State.Opacity, actions, elem)
+		beforeObjs := len(c.objects)
+		beforeDeferred := len(c.importer.deferredLinks)
+		rasterized, err := c.emitFilledGeometry(ctx, outline, glyphMat, ev.Fill, state, state.Opacity, actions, elem)
 		if err != nil {
 			return err
 		}
 		if rasterized {
 			return nil
 		}
-		actions = nil
+		if len(c.objects) > beforeObjs || len(c.importer.deferredLinks) > beforeDeferred {
+			actions = nil
+			state.NavigateURI = ""
+		}
 	}
 	return nil
 }
@@ -433,7 +488,7 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 			return nil, fmt.Errorf("empty XPS font %s", fontURI)
 		}
 		if p.fontResources == nil || p.fontBackend == nil {
-			return nil, fmt.Errorf("OFD font backend unavailable")
+			return nil, fmt.Errorf("font backend: %w", ErrBackendUnavailable)
 		}
 		fontName := fontRes.PostScriptName
 		if fontName == "" {

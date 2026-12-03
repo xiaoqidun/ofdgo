@@ -281,6 +281,9 @@ func (r *Renderer) SetSVGPathMerge(options SVGPathMergeOptions) {
 // 入参: ctx 取消Context
 // 返回: *Renderer 独立渲染器, error 准备或取消错误
 func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -383,12 +386,33 @@ func (r *Renderer) ClearCache() {
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.transparentEdges = nil
+	if r.fontSourcesCache != nil {
+		r.fontSourcesCache.data.clear()
+		r.fontSourcesCache.collections.clear()
+		r.fontSourcesCache.resolved.clear()
+	}
+	r.fontPreparations.clear()
+	r.fontMetrics.clear()
+	r.glyphOutlines.clear()
+	r.resetFontCache()
+}
+
+// SetFontDirs 替换外部字体目录并重置字体缓存
+// 入参: dirs 字体目录
+func (r *Renderer) SetFontDirs(dirs ...string) {
+	if r == nil {
+		return
+	}
+	r.fontDirs = append([]string(nil), dirs...)
 	r.resetFontCache()
 }
 
 // SetFontFS 替换外部字体文件系统并重置字体缓存
 // 入参: fsys 字体文件系统
 func (r *Renderer) SetFontFS(fsys ...fs.FS) {
+	if r == nil {
+		return
+	}
 	r.fontFS = append([]fs.FS(nil), fsys...)
 	r.resetFontCache()
 }
@@ -397,6 +421,9 @@ func (r *Renderer) SetFontFS(fsys ...fs.FS) {
 // 内嵌字体通过Reader.FontData读取，系统字体由各实现自行匹配
 // 返回: []string 字体目录, []fs.FS 字体文件系统
 func (r *Renderer) FontSources() ([]string, []fs.FS) {
+	if r == nil {
+		return nil, nil
+	}
 	return append([]string(nil), r.fontDirs...), append([]fs.FS(nil), r.fontFS...)
 }
 
@@ -432,6 +459,9 @@ func (r *Renderer) RebindReader(reader *Reader) {
 // 入参: page 页面内容
 // 返回: func() 恢复之前的作用域状态
 func (r *Renderer) BindPageResources(page *PageContent) func() {
+	if r == nil {
+		return func() {}
+	}
 	return r.bindPageResources(page)
 }
 

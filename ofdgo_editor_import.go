@@ -465,6 +465,9 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 	if err := options.Compression.Validate(); err != nil {
 		return nil, err
 	}
+	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
+		return nil, fmt.Errorf("invalid raster DPI")
+	}
 	if options.DocumentIndex < 0 {
 		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
 	}
@@ -479,12 +482,12 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			clear(parsedReaderOpts.credentials[i].Password)
 		}
 	}()
-	effectiveCompat := options.Compatibility
-	if parsedReaderOpts.compatibility != (CompatibilityOptions{}) {
-		effectiveCompat = parsedReaderOpts.compatibility
-	}
-	if err := effectiveCompat.Validate(); err != nil {
+	if err := parsedReaderOpts.compatibility.Validate(); err != nil {
 		return nil, err
+	}
+	effectiveCompat := parsedReaderOpts.compatibility
+	if options.Compatibility != (CompatibilityOptions{}) {
+		effectiveCompat = options.Compatibility
 	}
 	effectiveResources := options.Resources
 	if effectiveResources == nil {
@@ -504,18 +507,18 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 	}
 	switch format {
 	case "ofd":
-		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+4)
+		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+5)
 		if options.Credentials != nil {
 			readerOpts = append(readerOpts, WithCredentials(*options.Credentials))
 		}
-		if effectiveCompat != (CompatibilityOptions{}) {
-			readerOpts = append(readerOpts, WithCompatibility(effectiveCompat))
-		}
 		readerOpts = append(readerOpts, options.ReaderOptions...)
+		if options.Compatibility != (CompatibilityOptions{}) {
+			readerOpts = append(readerOpts, WithCompatibility(options.Compatibility))
+		}
 		if options.Resources != nil {
 			readerOpts = append(readerOpts, WithResources(options.Resources))
 		}
-		if options.DocumentIndex > 0 {
+		if options.DocumentIndex > 0 || !extractSingle {
 			readerOpts = append(readerOpts, WithDocumentIndex(options.DocumentIndex))
 		}
 		return NewReaderContext(ctx, input, readerOpts...)
@@ -530,6 +533,10 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		rendererOpts = append(rendererOpts, options.RendererOptions...)
 		if options.Backends != nil {
 			rendererOpts = append(rendererOpts, WithRenderBackends(*options.Backends))
+		}
+		checkRenderer := NewRenderer(&Reader{resources: effectiveResources}, rendererOpts...)
+		if err := checkRenderer.compatibility.Validate(); err != nil {
+			return nil, err
 		}
 		var password []byte
 		if options.Credentials != nil && options.Credentials.Password != nil {
@@ -602,7 +609,7 @@ func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) Exter
 		merged.Resources = e.runtimeResources
 	}
 	var editorRenderOpts []RendererOption
-	if merged.Backends == nil && (e.backends.FontResources != nil || e.backends.Fonts != nil || e.backends.Geometry != nil || e.backends.Compiler != nil || e.backends.Raster != nil || e.backends.SVG != nil || e.backends.PDF != nil || e.backends.EPS != nil || e.backends.XPS != nil) {
+	if merged.Backends == nil && e.backendsSet {
 		editorRenderOpts = append(editorRenderOpts, WithRenderBackends(e.backends))
 	}
 	if len(e.fontDirs) > 0 {
@@ -636,6 +643,21 @@ func (e *Editor) ImportInputPages(ctx context.Context, input *Input, pages []int
 	}
 	if at < 0 || at > len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", at)
+	}
+	if input == nil || input.Size() <= 0 {
+		return nil, fmt.Errorf("empty document input")
+	}
+	if err := options.Compatibility.Validate(); err != nil {
+		return nil, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return nil, err
+	}
+	if !finite(options.RasterDPI) || options.RasterDPI < 0 {
+		return nil, fmt.Errorf("invalid raster DPI")
+	}
+	if options.DocumentIndex < 0 {
+		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
 	}
 	if pages != nil && len(pages) == 0 {
 		return []string{}, ctx.Err()

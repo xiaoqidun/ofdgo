@@ -694,6 +694,9 @@ func scrubNativeSecretBytes(value any) {
 		if nested, ok := v["credentials"]; ok {
 			scrubNativeSecretBytes(nested)
 		}
+		if nested, ok := v["encryption"]; ok {
+			scrubNativeSecretBytes(nested)
+		}
 	}
 }
 
@@ -709,17 +712,13 @@ func scrubNativeCallSecrets(name string, args []any) {
 		if len(args) > 2 {
 			scrubNativeSecretBytes(args[2])
 		}
-	case "ofdgoLoadImport":
+	case "ofdgoLoadImport", "ofdgoSaveSigned", "ofdgoConvertFile":
 		if len(args) > 1 {
 			scrubNativeSecretBytes(args[1])
 		}
-	case "ofdgoSetEncryption", "ofdgoSaveSigned":
+	case "ofdgoSetEncryption":
 		if len(args) > 0 {
 			scrubNativeSecretBytes(args[0])
-		}
-	case "ofdgoConvertFile":
-		if len(args) > 2 {
-			scrubNativeSecretBytes(args[2])
 		}
 	}
 }

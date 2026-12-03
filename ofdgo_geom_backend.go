@@ -138,7 +138,7 @@ func validateStrokeOptions(options StrokeOptions) error {
 // Geometry 返回当前几何后端，不隐式恢复默认实现
 // 返回: GeometryBackend 几何后端, error 未配置错误
 func (r *Renderer) Geometry() (GeometryBackend, error) {
-	if r.backends.Geometry == nil {
+	if r == nil || r.backends.Geometry == nil {
 		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
 	}
 	return r.backends.Geometry, nil
@@ -162,7 +162,7 @@ func (r *Renderer) PathOutline(object PathObject) (string, error) {
 // Geometry 返回编辑器配置的几何后端
 // 返回: GeometryBackend 几何后端, error 未配置错误
 func (e *Editor) Geometry() (GeometryBackend, error) {
-	if e.backends.Geometry == nil {
+	if e == nil || e.backends.Geometry == nil {
 		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
 	}
 	return e.backends.Geometry, nil

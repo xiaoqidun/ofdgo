@@ -324,6 +324,15 @@ func (r *Renderer) RenderFontPreview(ctx context.Context, id string, writer io.W
 // 入参: ctx 取消上下文, page 页面内容, writer 输出流, mode 资源封装方式
 // 返回: SVGResources 字体和图片资源, error 渲染、写入或取消错误
 func (r *Renderer) renderSVGContext(ctx context.Context, page *PageContent, writer io.Writer, mode SVGMode) (SVGResources, error) {
+	if r == nil {
+		return SVGResources{}, fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return SVGResources{}, fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return SVGResources{}, fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
