@@ -197,7 +197,7 @@ func (r *Renderer) DPI() float64 {
 // 返回: error 无效DPI或空渲染器错误
 func (r *Renderer) SetDPI(dpi float64) error {
 	if r == nil {
-		return fmt.Errorf("nil renderer")
+		return fmt.Errorf("renderer is nil")
 	}
 	if !finite(dpi) || dpi <= 0 {
 		return fmt.Errorf("invalid DPI: %v", dpi)

@@ -446,6 +446,47 @@ func OpenImportReader(ctx context.Context, input *Input, options ExternalImportO
 	return openImportSource(ctx, input, options, false)
 }
 
+// validateExternalImportOptions 校验外部导入选项及ReaderOptions并计算有效文档索引
+// 入参: options 外部导入选项
+// 返回: readerOptions 解析后的阅读选项, int 有效文档索引, error 校验错误
+func validateExternalImportOptions(options ExternalImportOptions) (readerOptions, int, error) {
+	if err := options.Compatibility.Validate(); err != nil {
+		return readerOptions{}, 0, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return readerOptions{}, 0, err
+	}
+	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
+		return readerOptions{}, 0, fmt.Errorf("invalid fallback raster DPI")
+	}
+	if options.DocumentIndex < 0 {
+		return readerOptions{}, 0, fmt.Errorf("document index %d out of range", options.DocumentIndex)
+	}
+	var parsed readerOptions
+	for _, opt := range options.ReaderOptions {
+		if opt != nil {
+			opt(&parsed)
+		}
+	}
+	if err := parsed.compatibility.Validate(); err != nil {
+		for i := range parsed.credentials {
+			clear(parsed.credentials[i].Password)
+		}
+		return readerOptions{}, 0, err
+	}
+	docIndex := options.DocumentIndex
+	if docIndex == 0 && parsed.hasDocumentIndex {
+		docIndex = parsed.documentIndex
+	}
+	if docIndex < 0 {
+		for i := range parsed.credentials {
+			clear(parsed.credentials[i].Password)
+		}
+		return readerOptions{}, 0, fmt.Errorf("document index %d out of range", docIndex)
+	}
+	return parsed, docIndex, nil
+}
+
 // openImportSource 自动识别并打开外部输入源为只读Reader，extractSingle为true时对多文档XPS仅提取目标文档
 // 入参: ctx 取消Context, input 外部文档输入, options 外部导入选项, extractSingle 是否仅提取单个目标文档
 // 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
@@ -459,39 +500,15 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 	if input == nil || input.Size() <= 0 {
 		return nil, fmt.Errorf("empty document input")
 	}
-	if err := options.Compatibility.Validate(); err != nil {
+	parsedReaderOpts, docIndex, err := validateExternalImportOptions(options)
+	if err != nil {
 		return nil, err
-	}
-	if err := options.Compression.Validate(); err != nil {
-		return nil, err
-	}
-	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
-		return nil, fmt.Errorf("invalid fallback raster DPI")
-	}
-	if options.DocumentIndex < 0 {
-		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
-	}
-	var parsedReaderOpts readerOptions
-	for _, opt := range options.ReaderOptions {
-		if opt != nil {
-			opt(&parsedReaderOpts)
-		}
 	}
 	defer func() {
 		for i := range parsedReaderOpts.credentials {
 			clear(parsedReaderOpts.credentials[i].Password)
 		}
 	}()
-	if err := parsedReaderOpts.compatibility.Validate(); err != nil {
-		return nil, err
-	}
-	docIndex := options.DocumentIndex
-	if docIndex == 0 && parsedReaderOpts.hasDocumentIndex {
-		docIndex = parsedReaderOpts.documentIndex
-	}
-	if docIndex < 0 {
-		return nil, fmt.Errorf("document index %d out of range", docIndex)
-	}
 	effectiveCompat := parsedReaderOpts.compatibility
 	if options.Compatibility != (CompatibilityOptions{}) {
 		effectiveCompat = options.Compatibility
@@ -530,6 +547,9 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		}
 		return NewReaderContext(ctx, input, readerOpts...)
 	case FormatPDF, FormatXPS, FormatOXPS:
+		if parsedReaderOpts.versionID != nil {
+			return nil, fmt.Errorf("version selection is only supported for OFD input")
+		}
 		if format == FormatPDF && docIndex != 0 {
 			return nil, fmt.Errorf("PDF input does not support document index")
 		}
@@ -611,8 +631,21 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 // 返回: ExternalImportOptions 合并后的外部导入选项
 func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) ExternalImportOptions {
 	merged := options
-	merged.Compatibility = mergeCompatibility(options.Compatibility, e.compatibility)
-	if merged.Runtime == nil {
+	var parsed readerOptions
+	for _, opt := range options.ReaderOptions {
+		if opt != nil {
+			opt(&parsed)
+		}
+	}
+	for i := range parsed.credentials {
+		clear(parsed.credentials[i].Password)
+	}
+	compat := options.Compatibility
+	if compat == (CompatibilityOptions{}) {
+		compat = parsed.compatibility
+	}
+	merged.Compatibility = mergeCompatibility(compat, e.compatibility)
+	if merged.Runtime == nil && parsed.runtime == nil {
 		merged.Runtime = e.runtime
 	}
 	var editorRenderOpts []RendererOption
@@ -654,17 +687,12 @@ func (e *Editor) ImportPagesFromInput(ctx context.Context, input *Input, pages [
 	if input == nil || input.Size() <= 0 {
 		return nil, fmt.Errorf("empty document input")
 	}
-	if err := options.Compatibility.Validate(); err != nil {
+	parsed, _, err := validateExternalImportOptions(options)
+	for i := range parsed.credentials {
+		clear(parsed.credentials[i].Password)
+	}
+	if err != nil {
 		return nil, err
-	}
-	if err := options.Compression.Validate(); err != nil {
-		return nil, err
-	}
-	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
-		return nil, fmt.Errorf("invalid fallback raster DPI")
-	}
-	if options.DocumentIndex < 0 {
-		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
 	}
 	if pages != nil && len(pages) == 0 {
 		return []string{}, ctx.Err()

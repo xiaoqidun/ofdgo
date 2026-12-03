@@ -580,6 +580,10 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 		defer reader.Close()
 	}
+	if (format == FormatXPS || format == FormatOXPS) && report.InputFormat == FormatOFD && !options.ExtractDocument && options.VersionID == "" && options.DocumentIndex == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && reader.DocumentCount() > 1 {
+		report.Pages, err = renderMultiDocOFDToXPS(ctx, reader, format, countingWriter, options, progress)
+		return report, err
+	}
 	renderer := NewRenderer(reader, options.RendererOptions...)
 	if err = renderer.compatibility.Validate(); err != nil {
 		return report, err
@@ -596,14 +600,10 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		err = renderer.RenderToMultiPagePDFContext(ctx, countingWriter, indices...)
 	case FormatTXT:
 		err = renderer.RenderToMultiPageTextContext(ctx, countingWriter, indices...)
-	case FormatXPS, FormatOXPS:
-		if report.InputFormat == FormatOFD && !options.ExtractDocument && options.VersionID == "" && options.DocumentIndex == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && reader.DocumentCount() > 1 {
-			report.Pages, err = renderMultiDocOFDToXPS(ctx, reader, format, countingWriter, options, progress)
-		} else if format == FormatXPS {
-			err = renderer.RenderToMultiPageXPSContext(ctx, countingWriter, indices...)
-		} else {
-			err = renderer.RenderToMultiPageOpenXPSContext(ctx, countingWriter, indices...)
-		}
+	case FormatXPS:
+		err = renderer.RenderToMultiPageXPSContext(ctx, countingWriter, indices...)
+	case FormatOXPS:
+		err = renderer.RenderToMultiPageOpenXPSContext(ctx, countingWriter, indices...)
 	default:
 		err = convertPagedOutput(ctx, renderer, indices, format, countingWriter, &report, options.PageOutput, progress)
 	}
@@ -662,19 +662,21 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 	var warnMu sync.Mutex
 	var warnList []Diagnostic
 	warnSeen := make(map[Diagnostic]bool)
+	addWarning := func(entry Diagnostic) {
+		if entry.Message == "" {
+			return
+		}
+		warnMu.Lock()
+		if !warnSeen[entry] {
+			warnSeen[entry] = true
+			warnList = append(warnList, entry)
+		}
+		warnMu.Unlock()
+	}
 	var xpsWarning func(xpsgo.Diagnostic)
 	if !options.Strict {
 		xpsWarning = func(diag xpsgo.Diagnostic) {
-			if diag.Message == "" {
-				return
-			}
-			entry := Diagnostic{Part: diag.Part, Element: diag.Element, Message: diag.Message}
-			warnMu.Lock()
-			if !warnSeen[entry] {
-				warnSeen[entry] = true
-				warnList = append(warnList, entry)
-			}
-			warnMu.Unlock()
+			addWarning(Diagnostic{Part: diag.Part, Element: diag.Element, Message: diag.Message})
 		}
 		readerOpts.Warning = xpsWarning
 		pkgOpts.Warning = xpsWarning
@@ -800,6 +802,18 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 	result.Pages = pkg.PageCount()
 	writeOpts := xpsgo.DefaultWriteOptions()
 	writeOpts.Compression = xpsgo.CompressionDeflate
+	handleRestricted := func(stepErr error, part string) error {
+		if !options.Strict && errors.Is(stepErr, xpsgo.ErrRestricted) {
+			diag := Diagnostic{Part: part, Message: stepErr.Error()}
+			var partErr *xpsgo.PartError
+			if errors.As(stepErr, &partErr) && partErr.Part != "" {
+				diag.Part = partErr.Part
+			}
+			addWarning(diag)
+			return nil
+		}
+		return stepErr
+	}
 	if options.Compression.Mode != CompressionUnchanged {
 		opt := xpsgo.DefaultOptimizationOptions()
 		if options.Compression.Mode == CompressionLossy {
@@ -807,30 +821,28 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 			opt.Quality = options.Compression.ImageQuality()
 			opt.MaxDPI = float64(options.Compression.ImageDPI())
 		}
-		handleRestricted := func(stepErr error) error {
-			if stepErr == nil {
-				return nil
-			}
-			if !options.Strict && errors.Is(stepErr, xpsgo.ErrRestricted) {
-				result.Warnings = append(result.Warnings, Diagnostic{Message: stepErr.Error()})
-				return nil
-			}
-			return stepErr
-		}
 		if !composed {
 			if _, err = pkg.PruneResources(ctx, &opt); err != nil {
-				if err = handleRestricted(err); err != nil {
+				if err = handleRestricted(err, ""); err != nil {
 					return result, err
 				}
 			}
 		}
-		if _, err = pkg.RecompressImages(ctx, &opt); err != nil {
-			if err = handleRestricted(err); err != nil {
+		recompResults, recompErr := pkg.RecompressImages(ctx, &opt)
+		if recompErr != nil {
+			if err = handleRestricted(recompErr, ""); err != nil {
 				return result, err
 			}
 		}
+		for _, item := range recompResults {
+			if item.Err != nil && errors.Is(item.Err, xpsgo.ErrRestricted) {
+				if err = handleRestricted(item.Err, item.Part); err != nil {
+					return result, err
+				}
+			}
+		}
 		if _, err = pkg.DeduplicateResources(ctx, &opt); err != nil {
-			if err = handleRestricted(err); err != nil {
+			if err = handleRestricted(err, ""); err != nil {
 				return result, err
 			}
 		}
@@ -842,6 +854,12 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 		return result, err
 	}
 	_, err = pkg.Write(ctx, writer, &writeOpts)
+	if err != nil && !options.Strict && writeOpts.SubsetFonts && errors.Is(err, xpsgo.ErrRestricted) {
+		_ = handleRestricted(err, "")
+		writeOpts.SubsetFonts = false
+		writeOpts.CompactFontGIDs = false
+		_, err = pkg.Write(ctx, writer, &writeOpts)
+	}
 	if err == nil {
 		err = progress("write", result.Pages, result.Pages)
 	}
@@ -893,6 +911,9 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 		}
 		docReaders = append(docReaders, dr)
 		r := NewRenderer(dr, options.RendererOptions...)
+		if err := r.compatibility.Validate(); err != nil {
+			return 0, err
+		}
 		r.SetCompression(options.Compression)
 		if options.Backends != nil {
 			WithRenderBackends(*options.Backends)(r)
@@ -961,14 +982,27 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 	}()
 	docs := make([][]xpsgo.PageSelection, 0, len(renderers))
 	donePages := 0
+	lastReported := 0
 	for docIdx, r := range renderers {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		buf := &editorSnapshotBuffer{encryptSpill: r.reader != nil && r.reader.encryption != nil}
+		var spillLimit int64
+		if r.reader != nil {
+			spillLimit = r.reader.runtime.snapshotSpillLimit()
+		}
+		buf := &editorSnapshotBuffer{spillLimit: spillLimit, encryptSpill: r.reader != nil && r.reader.encryption != nil}
 		buffers = append(buffers, buf)
 		err := r.renderXPSPagesContext(ctx, format, docPages[docIdx], buf, func(completed, _ int) error {
-			return progress("export", donePages+completed, totalPages)
+			if completed <= 0 {
+				return nil
+			}
+			next := min(donePages+completed, totalPages)
+			if next <= lastReported {
+				return nil
+			}
+			lastReported = next
+			return progress("export", next, totalPages)
 		})
 		if err != nil {
 			return 0, err
@@ -978,6 +1012,9 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 			return 0, err
 		}
 		readers = append(readers, xr)
+		if xr.PageCount() == 0 {
+			return 0, fmt.Errorf("custom XPS backend produced no pages")
+		}
 		sels := make([]xpsgo.PageSelection, xr.PageCount())
 		for i := range sels {
 			sels[i] = xpsgo.PageSelection{Reader: xr, Page: i}
@@ -987,7 +1024,7 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 	}
 	composeOpts := xpsgo.DefaultComposeOptions()
 	composeOpts.Format = xpsFormat
-	composeOpts.DeduplicateResources = true
+	composeOpts.DeduplicateResources = options.Compression.Mode != CompressionUnchanged
 	composeOpts.Metadata = readers[0]
 	pkg, err := xpsgo.Compose(ctx, docs, &composeOpts)
 	if err != nil {
@@ -1002,6 +1039,11 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 		writeOpts.Compression = xpsgo.CompressionDeflate
 	}
 	_, err = pkg.Write(ctx, writer, &writeOpts)
+	if err != nil && !options.Strict && writeOpts.SubsetFonts && errors.Is(err, xpsgo.ErrRestricted) {
+		writeOpts.SubsetFonts = false
+		writeOpts.CompactFontGIDs = false
+		_, err = pkg.Write(ctx, writer, &writeOpts)
+	}
 	return totalPages, err
 }
 

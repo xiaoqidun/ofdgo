@@ -134,13 +134,13 @@ type editorResourceKey struct {
 // NewEditor 创建空白文档，保存前至少添加一页
 // 返回: *Editor 文档编辑器
 func NewEditor() *Editor {
-	resources, _ := NewRuntime(RuntimeOptions{})
+	rt, _ := NewRuntime(RuntimeOptions{})
 	var id [16]byte
 	rand.Read(id[:])
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
 	return &Editor{
-		runtime: resources,
+		runtime: rt,
 		Info: DocInfo{
 			DocID:        hex.EncodeToString(id[:]),
 			CreationDate: time.Now().Format("2006-01-02"),

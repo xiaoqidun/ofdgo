@@ -216,28 +216,14 @@ func (e *Editor) ImportDocumentsFromInput(ctx context.Context, input *Input, doc
 	if input == nil || input.Size() <= 0 {
 		return nil, fmt.Errorf("empty document input")
 	}
-	if err := options.Compatibility.Validate(); err != nil {
+	parsed, docIndex, err := validateExternalImportOptions(options)
+	for i := range parsed.credentials {
+		clear(parsed.credentials[i].Password)
+	}
+	if err != nil {
 		return nil, err
 	}
-	if err := options.Compression.Validate(); err != nil {
-		return nil, err
-	}
-	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
-		return nil, fmt.Errorf("invalid fallback raster DPI")
-	}
-	if options.DocumentIndex != 0 {
-		return nil, fmt.Errorf("document import does not support document index")
-	}
-	var parsedReaderOpts readerOptions
-	for _, opt := range options.ReaderOptions {
-		if opt != nil {
-			opt(&parsedReaderOpts)
-		}
-	}
-	for i := range parsedReaderOpts.credentials {
-		clear(parsedReaderOpts.credentials[i].Password)
-	}
-	if parsedReaderOpts.hasDocumentIndex && parsedReaderOpts.documentIndex != 0 {
+	if docIndex != 0 {
 		return nil, fmt.Errorf("document import does not support document index")
 	}
 	if documents != nil && len(documents) == 0 {
@@ -259,7 +245,7 @@ func (e *Editor) ImportDocumentsFromInput(ctx context.Context, input *Input, doc
 // 返回: []int 新文档索引, error 校验、导入或取消错误
 func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, indexes []int, at int, options DocumentImportOptions) ([]int, error) {
 	if e == nil {
-		return nil, fmt.Errorf("nil editor")
+		return nil, fmt.Errorf("editor is nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()

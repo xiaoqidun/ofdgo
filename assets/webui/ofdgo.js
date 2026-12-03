@@ -3717,7 +3717,7 @@ async function mountDocumentTab(tab) {
 		let completed = false;
 		try {
 			let configured = false;
-			if (tab.compatibilityPending && !state.wasmExited) {
+			if (tab.compatibilityPending && !state.saving && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
 				const compatResult = await callWASM("ofdgoSetCompatibility", compatibilityPayload());
 				tab.compatibilityPending = false;
@@ -6918,21 +6918,11 @@ function syncCompatibilityControls() {
 	if (el.compatibilityStampOpacity) el.compatibilityStampOpacity.value = String(compatibilitySettings.stampOpacity);
 }
 
-function applyCompatibilitySettings(raw, persist = true) {
-	const next = normalizeCompatibilitySettings(raw);
-	const changed = !sameCompatibilitySettings(compatibilitySettings, next);
-	compatibilitySettings = next;
-	syncCompatibilityControls();
-	if (!changed) return;
-	if (persist) {
-		try { localStorage.setItem(compatibilityStorageKey, JSON.stringify(compatibilitySettings)); } catch {}
-	}
-	const active = documentTab();
-	for (const target of workspace.tabs) if (target !== active) target.compatibilityPending = true;
+function syncActiveCompatibility() {
 	compatibilitySyncQueue = compatibilitySyncQueue.then(async () => {
 		const tab = documentTab();
 		if (!tab || tab.closed) return;
-		if (tab.opening) {
+		if (tab.opening || tab.state.saving) {
 			tab.compatibilityPending = true;
 			return;
 		}
@@ -6970,6 +6960,20 @@ function applyCompatibilitySettings(raw, persist = true) {
 		});
 		if (tab.print?.context) tab.print.reload(tabState.doc ? { pageCount: tabState.doc.pageCount, permissions: tabState.doc.permissions } : null);
 	}).catch(error => showError(error, false));
+}
+
+function applyCompatibilitySettings(raw, persist = true) {
+	const next = normalizeCompatibilitySettings(raw);
+	const changed = !sameCompatibilitySettings(compatibilitySettings, next);
+	compatibilitySettings = next;
+	syncCompatibilityControls();
+	if (!changed) return;
+	if (persist) {
+		try { localStorage.setItem(compatibilityStorageKey, JSON.stringify(compatibilitySettings)); } catch {}
+	}
+	const active = documentTab();
+	for (const target of workspace.tabs) if (target !== active) target.compatibilityPending = true;
+	syncActiveCompatibility();
 }
 
 async function boot() {
@@ -12775,6 +12779,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		} finally {
 			finishSave?.();
 			if (tab.saveCompletion === saveCompletion) tab.saveCompletion = null;
+			if (!retrySaveAs && !tab.closed && tab.compatibilityPending && !state.wasmExited && active()) syncActiveCompatibility();
 		}
 	}
 	if (retrySaveAs && active() && wasmSeq === state.wasmSeq) return exportFile(whole, indices, value, true);

@@ -416,7 +416,7 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, restore, err := p.printSide(ctx, 0)
+	ctx, _, restore, err := p.printSide(ctx, 0)
 	if err != nil {
 		return err
 	}
@@ -465,7 +465,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, restore, err := p.printSide(ctx, 0)
+	ctx, _, restore, err := p.printSide(ctx, 0)
 	if err != nil {
 		return err
 	}
@@ -520,14 +520,14 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 // 入参: ctx 输出Context, writer 输出流
 // 返回: error 后端、读取、写入或取消错误
 func (p *PrintDocument) WriteXPS(ctx context.Context, writer io.Writer) error {
-	return p.writeXPSFormat(ctx, "xps", writer)
+	return p.writeXPSFormat(ctx, FormatXPS, writer)
 }
 
 // WriteOpenXPS 将相同打印布局输出为带作业级PrintTicket的OpenXPS矢量或光栅流
 // 入参: ctx 输出Context, writer 输出流
 // 返回: error 后端、读取、写入或取消错误
 func (p *PrintDocument) WriteOpenXPS(ctx context.Context, writer io.Writer) error {
-	return p.writeXPSFormat(ctx, "oxps", writer)
+	return p.writeXPSFormat(ctx, FormatOXPS, writer)
 }
 
 // writeXPSFormat 将打印布局按指定XPS方言流式写出并嵌入PrintTicket打印设置
@@ -539,7 +539,7 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, restore, err := p.printSide(ctx, 0)
+	ctx, _, restore, err := p.printSide(ctx, 0)
 	if err != nil {
 		return err
 	}
@@ -653,25 +653,25 @@ func (p *PrintDocument) buildPrintTicket() (*xpsgo.PrintSettings, error) {
 	return xpsgo.BuildPrintTicket(spec)
 }
 
-// printSide 校验任务及纸面索引，并设置当前输出Context与恢复回调
+// printSide 校验任务及纸面索引，返回归一化Context、当前纸面与恢复回调
 // 入参: ctx 输出Context, index 零基纸面索引
-// 返回: PrintSide 当前纸面, func() Context恢复回调, error 状态、索引或取消错误
-func (p *PrintDocument) printSide(ctx context.Context, index int) (PrintSide, func(), error) {
+// 返回: context.Context 归一化输出Context, PrintSide 当前纸面, func() Context恢复回调, error 状态、索引或取消错误
+func (p *PrintDocument) printSide(ctx context.Context, index int) (context.Context, PrintSide, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return PrintSide{}, nil, err
+		return ctx, PrintSide{}, nil, err
 	}
 	if p.closed || p.renderer == nil {
-		return PrintSide{}, nil, fmt.Errorf("print document is closed")
+		return ctx, PrintSide{}, nil, fmt.Errorf("print document is closed")
 	}
 	if index < 0 || index >= len(p.layout.Sides) {
-		return PrintSide{}, nil, fmt.Errorf("print side outside layout")
+		return ctx, PrintSide{}, nil, fmt.Errorf("print side outside layout")
 	}
 	prev := p.renderer.pageContext
 	p.renderer.pageContext = ctx
-	return p.layout.Sides[index], func() {
+	return ctx, p.layout.Sides[index], func() {
 		if p.renderer != nil {
 			p.renderer.pageContext = prev
 		}
@@ -682,7 +682,7 @@ func (p *PrintDocument) printSide(ctx context.Context, index int) (PrintSide, fu
 // 入参: ctx 输出Context, index 零基纸面索引, writer 输出流
 // 返回: error 渲染、写入或取消错误
 func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io.Writer) error {
-	side, restore, err := p.printSide(ctx, index)
+	ctx, side, restore, err := p.printSide(ctx, index)
 	if err != nil {
 		return err
 	}
@@ -770,7 +770,7 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 // 入参: ctx 输出Context, index 零基纸面索引, dpi 输出分辨率
 // 返回: image.Image 白底纸面图像, error 渲染或取消错误
 func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi float64) (image.Image, error) {
-	side, restore, err := p.printSide(ctx, index)
+	ctx, side, restore, err := p.printSide(ctx, index)
 	if err != nil {
 		return nil, err
 	}

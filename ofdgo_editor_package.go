@@ -231,20 +231,22 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 	for _, resource := range fonts {
 		if resource.name == "" || !reader.fileNames[resource.name] {
 			pendingFonts = append(pendingFonts, resource)
-		} else if len(resource.data) != 0 && resource.drawSource == editorSessionNewFontMark {
-			if resource.upgradedSource {
-				if !hasContentChanges {
-					continue
-				}
-				isProtected, protErr := isProtectedUpgrade(resource.name)
-				if protErr != nil {
-					return nil, nil, nil, protErr
-				}
-				if isProtected {
-					continue
-				}
-			}
+		} else if !resource.upgradedSource && len(resource.data) != 0 && resource.drawSource == editorSessionNewFontMark {
 			parts[resource.name] = resource.data
+		}
+	}
+	if hasContentChanges {
+		for _, resource := range e.resources {
+			if !resource.upgradedSource || resource.font == nil || resource.font.FontFile == "" || len(resource.data) == 0 || !reader.fileNames[resource.name] || parts[resource.name] != nil {
+				continue
+			}
+			isProtected, protErr := isProtectedUpgrade(resource.name)
+			if protErr != nil {
+				return nil, nil, nil, protErr
+			}
+			if !isProtected {
+				parts[resource.name] = resource.data
+			}
 		}
 	}
 	if len(pendingFonts)+len(images)+len(spaces) != 0 {
@@ -1499,11 +1501,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	var encSource *encryptedPackageSource
 	if src := e.source.reader.encryptedSource(); src != nil {
 		if syncText {
-			limit := int64(editorSnapshotArchiveLimit)
-			if e.runtime != nil {
-				limit = e.runtime.options.SnapshotBytes
-			}
-			zipArchive, err = src.materializeArchive(ctx, limit)
+			zipArchive, err = src.materializeArchive(ctx, e.runtime.snapshotSpillLimit())
 			if err != nil {
 				return nil, nil, err
 			}

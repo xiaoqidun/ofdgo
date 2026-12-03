@@ -309,9 +309,6 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	if options.FallbackRasterDPI != 0 {
 		renderer.dpi = options.FallbackRasterDPI
 	}
-	if !finite(renderer.dpi) || renderer.dpi <= 0 {
-		return nil, fmt.Errorf("invalid PDF fallback raster DPI")
-	}
 	rasterDPI := renderer.dpi
 	if options.FallbackRasterDPI == 0 && options.Compression.Mode == CompressionLossy && options.Compression.ImageDPI() > 0 {
 		rasterDPI = min(rasterDPI, float64(options.Compression.ImageDPI()))

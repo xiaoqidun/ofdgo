@@ -309,6 +309,13 @@ func (r *Reader) packageVersioned() bool {
 // 入参: ctx 取消上下文, index 文档索引
 // 返回: map[string]bool 受保护文件路径, error 读取、结构或取消错误
 func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) (map[string]bool, error) {
+	return r.documentInactiveVersionFiles(ctx, index, true)
+}
+
+// documentInactiveVersionFiles 汇总指定版本化文档的非活动版本与原始入口依赖
+// 入参: ctx 取消Context, index 文档索引, preserveAllOtherDoc 查询非当前文档时是否保护其全部版本
+// 返回: map[string]bool 受保护文件路径, error 读取、结构或取消错误
+func (r *Reader) documentInactiveVersionFiles(ctx context.Context, index int, preserveAllOtherDoc bool) (map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -333,7 +340,7 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !otherDoc && view.versionInfo != nil && version.ID == view.versionInfo.ID {
+		if (!otherDoc || !preserveAllOtherDoc) && view.versionInfo != nil && version.ID == view.versionInfo.ID {
 			continue
 		}
 		shared[view.resolvePackagePath(version.Location)] = true
@@ -351,7 +358,7 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 			}
 		}
 	}
-	if (otherDoc || view.versionInfo != nil) && view.ofd.DocBody[index].DocRoot != "" {
+	if (otherDoc && preserveAllOtherDoc || view.versionInfo != nil) && view.ofd.DocBody[index].DocRoot != "" {
 		entry, err := versionFileLocation("OFD.xml", view.ofd.DocBody[index].DocRoot)
 		if err != nil {
 			return nil, err
@@ -369,6 +376,20 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 // 入参: ctx 取消上下文
 // 返回: map[string]bool 需要保留的文件, error 读取或取消错误
 func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, error) {
+	return r.versionPreservedFilesMode(ctx, true)
+}
+
+// packageVersionPreservedFiles 汇总全包各文档非活动历史版本与原始入口依赖，供全包字体处理裁剪各文档活动版本独占字体
+// 入参: ctx 取消Context
+// 返回: map[string]bool 需要保留的文件, error 读取或取消错误
+func (r *Reader) packageVersionPreservedFiles(ctx context.Context) (map[string]bool, error) {
+	return r.versionPreservedFilesMode(ctx, false)
+}
+
+// versionPreservedFilesMode 按多文档保护模式汇总封面、签章与历史版本依赖
+// 入参: ctx 取消Context, preserveAllOtherDoc 是否将非当前文档的活动版本一并保护
+// 返回: map[string]bool 需要保留的文件, error 读取或取消错误
+func (r *Reader) versionPreservedFilesMode(ctx context.Context, preserveAllOtherDoc bool) (map[string]bool, error) {
 	shared := make(map[string]bool)
 	if r.documentRoot == "" && r.currentVersioned() {
 		if _, err := r.DocumentRootContext(ctx); err != nil {
@@ -452,7 +473,7 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 		if !r.ofd.DocBody[index].versioned {
 			continue
 		}
-		files, err := r.documentNonCurrentVersionFiles(ctx, index)
+		files, err := r.documentInactiveVersionFiles(ctx, index, preserveAllOtherDoc)
 		if err != nil {
 			return nil, err
 		}

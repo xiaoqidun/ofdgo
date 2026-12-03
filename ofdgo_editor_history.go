@@ -639,7 +639,7 @@ func (e *Editor) hasRetainedResourceFile(loc string, existingFiles map[string]bo
 func (e *Editor) canRetainResourceAcrossSnapshots(resource editorResource, existing, existingFiles map[string]bool) bool {
 	switch {
 	case resource.font != nil:
-		return resource.font.FontFile == "" || len(resource.data) != 0
+		return !resource.upgradedSource && (resource.font.FontFile == "" || len(resource.data) != 0)
 	case resource.image != nil:
 		if len(resource.data) != 0 {
 			return true

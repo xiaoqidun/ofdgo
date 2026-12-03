@@ -98,6 +98,12 @@ func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, o
 // 入参: ctx 取消上下文, indexes 不重复的页面索引, object 水印图元, options 布局选项
 // 返回: []string 按页面顺序排列的注解标识, error 错误信息
 func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object GraphicObject, options WatermarkOptions) ([]string, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

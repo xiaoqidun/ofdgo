@@ -275,11 +275,6 @@ func (r *Renderer) loadFont(fontID string) *canvas.FontFamily {
 	}
 	key := canvasFontKey{digest: resolved.digest, name: of.FontName, style: fontStyle}
 	if ff, ok := state.fontFamilies[key]; ok {
-		if resolved.definition != nil && resolved.definition.FontFile != "" {
-			if face := ff.Face(10, canvas.Black, fontStyle, canvas.FontNormal); face != nil && face.Font != nil {
-				state.embeddedFonts[face.Font] = true
-			}
-		}
 		state.fontMap[mapKey] = ff
 		return ff
 	}
@@ -315,9 +310,6 @@ func (r *Renderer) loadFont(fontID string) *canvas.FontFamily {
 	}
 	if face := family.Face(10, canvas.Black, fontStyle, canvas.FontNormal); face != nil && face.Font != nil {
 		state.fontDigests[face.Font] = resolved.digest
-		if resolved.definition != nil && resolved.definition.FontFile != "" {
-			state.embeddedFonts[face.Font] = true
-		}
 	}
 	state.fontFamilies[key] = family
 	state.fontMap[mapKey] = family

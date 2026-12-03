@@ -261,10 +261,7 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 		if err := encReader.indexPackageContext(ctx); err != nil {
 			return 0, err
 		}
-		var staged editorSnapshotBuffer
-		if r.runtime != nil && r.runtime.options.SnapshotBytes > 0 {
-			staged.spillLimit = r.runtime.options.SnapshotBytes
-		}
+		staged := editorSnapshotBuffer{spillLimit: r.runtime.snapshotSpillLimit()}
 		defer func() { _ = staged.Close() }()
 		if _, err := encryptPackageToWriter(ctx, &staged, encReader, *encryption, options.progress); err != nil {
 			return 0, err
@@ -3397,10 +3394,7 @@ func (e *Editor) SignToContext(ctx context.Context, writer io.Writer, options Si
 		return 0, err
 	}
 	defer snapshot.output.release()
-	plain := editorSnapshotBuffer{encryptSpill: e.encryption != nil || options.Encryption != nil}
-	if e.runtime != nil && e.runtime.options.SnapshotBytes > 0 {
-		plain.spillLimit = e.runtime.options.SnapshotBytes
-	}
+	plain := editorSnapshotBuffer{spillLimit: e.runtime.snapshotSpillLimit(), encryptSpill: e.encryption != nil || options.Encryption != nil}
 	defer func() { _ = plain.Close() }()
 	if _, err := snapshot.writePlaintext(&plain); err != nil {
 		return 0, err

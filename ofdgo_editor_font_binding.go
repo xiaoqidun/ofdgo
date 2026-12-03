@@ -558,11 +558,21 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 	if err := progress("prepare", 0, 0); err != nil {
 		return nil, err
 	}
-	reader, err := e.Reader(ctx)
+	reader, viewRetired, err := e.readerWithOptions(ctx, nil, false)
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
+	var retired map[string]bool
+	if e.source != nil && len(e.source.retiredAttachments) != 0 {
+		retired = maps.Clone(e.source.retiredAttachments)
+	}
+	if len(viewRetired) != 0 {
+		if retired == nil {
+			retired = make(map[string]bool, len(viewRetired))
+		}
+		maps.Copy(retired, viewRetired)
+	}
 	type fontDocKey struct {
 		doc int
 		id  string
@@ -630,7 +640,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		}
 	}
 	if mode == FontEmbed {
-		subsetChanges, subsetChanged, err := e.subsetEmbeddedFontsInReader(ctx, reader, func(doc int, id string) bool {
+		subsetChanges, subsetChanged, err := e.subsetEmbeddedFontsInReader(ctx, reader, retired, func(doc int, id string) bool {
 			return newlyEmbedded[fontDocKey{doc: doc, id: id}]
 		}, progress, len(report))
 		if err != nil {
@@ -659,9 +669,9 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 }
 
 // subsetEmbeddedFontsInReader 按全包实际用字裁剪快照中可安全裁剪的内嵌字体，跳过已汇报的新嵌入记录
-// 入参: ctx 取消Context, reader 包快照, skipReport 是否跳过变更项汇报回调, progress 阶段进度回调, reported 已汇报总数
+// 入参: ctx 取消Context, reader 包快照, retired 待淘汰路径集合, skipReport 是否跳过变更项汇报回调, progress 阶段进度回调, reported 已汇报总数
 // 返回: []FontChange 新增裁剪记录, bool 是否有字体文件被缩小, error 取消或结构错误
-func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader, skipReport func(doc int, id string) bool, progress func(stage string, completed, total int) error, reported int) ([]FontChange, bool, error) {
+func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader, retired map[string]bool, skipReport func(doc int, id string) bool, progress func(stage string, completed, total int) error, reported int) ([]FontChange, bool, error) {
 	protectedFiles, sigErr := reader.signatureReferenceFiles(ctx, -1)
 	if sigErr != nil {
 		if ctx.Err() != nil {
@@ -672,7 +682,7 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 	var versionProtected map[string]bool
 	if reader.packageVersioned() {
 		var verErr error
-		versionProtected, verErr = reader.versionPreservedFiles(ctx)
+		versionProtected, verErr = reader.packageVersionPreservedFiles(ctx)
 		if verErr != nil {
 			if ctx.Err() != nil {
 				return nil, false, ctx.Err()
@@ -681,7 +691,7 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 		}
 	}
 	read := func(name string) ([]byte, error) { return reader.readFileViewContext(ctx, name) }
-	refs, resources, references, safe, err := scanEditorResources(ctx, reader, reader.files, nil, maps.Clone(reader.fileNames), editorProgress(nil), true)
+	refs, resources, references, safe, err := scanEditorResourceFiles(ctx, reader, reader.files, nil, maps.Clone(reader.fileNames), retired, editorProgress(nil), true, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -699,26 +709,7 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 	if err != nil {
 		return nil, false, err
 	}
-	markUnsafe := func(name string) {
-		if font := usage[reader.resolvePackagePath(name)]; font != nil {
-			font.unsafe = true
-		}
-		if font := usage[name]; font != nil {
-			font.unsafe = true
-		}
-	}
-	for _, source := range references {
-		for name := range source.files {
-			if !source.versions[name] {
-				markUnsafe(name)
-			}
-		}
-		for _, definition := range source.definitions {
-			for name := range definition.files {
-				markUnsafe(name)
-			}
-		}
-	}
+	markReferenceFilesUnsafe(usage, references, reader.resolvePackagePath)
 	type docFontScan struct {
 		document int
 		scan     *editorFontDocument
@@ -749,9 +740,6 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 				continue
 			}
 			cleanLoc := reader.resolvePackagePath(decl.location)
-			if cleanLoc == "" {
-				cleanLoc = cleanPackagePath(decl.location)
-			}
 			outcome, done := processed[cleanLoc]
 			if !done {
 				if !protectedFiles[cleanLoc] && !protectedFiles[cleanPackagePath(decl.location)] && !versionProtected[cleanLoc] && !versionProtected[cleanPackagePath(decl.location)] {
@@ -1439,6 +1427,7 @@ func (e *Editor) matchesRegisteredResource(ctx context.Context, source *Editor, 
 		if (x.FontFile == "") != (y.FontFile == "") {
 			return false, ctx.Err()
 		}
+		x.ID, y.ID = editorResourceID(x.ID), editorResourceID(y.ID)
 		x.FontFile, y.FontFile = "", ""
 		if x != y {
 			return false, ctx.Err()
@@ -1448,6 +1437,7 @@ func (e *Editor) matchesRegisteredResource(ctx context.Context, source *Editor, 
 		}
 	case before.image != nil && after.image != nil:
 		x, y := *before.image, *after.image
+		x.ID, y.ID = editorResourceID(x.ID), editorResourceID(y.ID)
 		x.MediaFile, y.MediaFile = "", ""
 		if x != y {
 			return false, ctx.Err()

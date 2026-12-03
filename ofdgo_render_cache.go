@@ -51,13 +51,14 @@ type RuntimeOptions struct {
 // Runtime 协调共享缓存与计算任务，通过NewRuntime创建，可跨阅读器使用，不可复制
 // 缓存仅持有存活实例的弱引用，Clear释放派生数据，不关闭输入或取消任务
 type Runtime struct {
-	options RuntimeOptions
-	pool    *ConversionPool
-	mu      sync.Mutex
-	used    atomic.Int64
-	limit   atomic.Int64
-	checked atomic.Int64
-	order   list.List
+	options          RuntimeOptions
+	snapshotDisabled bool
+	pool             *ConversionPool
+	mu               sync.Mutex
+	used             atomic.Int64
+	limit            atomic.Int64
+	checked          atomic.Int64
+	order            list.List
 }
 
 // resourceNode 保存共享缓存成本、唯一扣减标记与弱引用淘汰操作
@@ -102,6 +103,7 @@ func NewRuntime(options RuntimeOptions) (*Runtime, error) {
 		return nil, err
 	}
 	cacheDisabled := options.CacheBytes < 0
+	snapshotDisabled := options.SnapshotBytes < 0 || options.SnapshotBytes == 0 && cacheDisabled
 	if options.CacheBytes == 0 {
 		options.CacheBytes = defaultResourceCacheBytes
 	}
@@ -117,9 +119,9 @@ func NewRuntime(options RuntimeOptions) (*Runtime, error) {
 	if options.MaxEntryBytes == 0 {
 		options.MaxEntryBytes = defaultMaxEntryBytes
 	}
-	runtime := &Runtime{options: options, pool: pool}
-	runtime.limit.Store(options.CacheBytes)
-	return runtime, nil
+	rt := &Runtime{options: options, snapshotDisabled: snapshotDisabled, pool: pool}
+	rt.limit.Store(options.CacheBytes)
+	return rt, nil
 }
 
 // WithRuntime 设置阅读器及派生编辑器共享的运行时策略
@@ -467,11 +469,29 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 	}
 }
 
+// snapshotSpillLimit 返回快照缓冲的内存溢出阈值，负值表示禁用内存缓冲并立即落盘
+// 返回: int64 溢出阈值字节数
+func (r *Runtime) snapshotSpillLimit() int64 {
+	if r == nil {
+		return editorSnapshotArchiveLimit
+	}
+	if r.snapshotDisabled {
+		return -1
+	}
+	if r.options.SnapshotBytes > 0 {
+		return r.options.SnapshotBytes
+	}
+	return editorSnapshotArchiveLimit
+}
+
 // context 为未指定转换池的操作附加运行时调度器
-// 入参: ctx 操作上下文
-// 返回: context.Context 计算上下文
+// 入参: ctx 操作Context
+// 返回: context.Context 计算Context
 func (r *Runtime) context(ctx context.Context) context.Context {
-	if r == nil || ctx.Value(conversionPoolKey{}) != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil || r.pool == nil || ctx.Value(conversionPoolKey{}) != nil {
 		return ctx
 	}
 	return context.WithValue(ctx, conversionPoolKey{}, r.pool)

@@ -308,7 +308,7 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 		return nil, err
 	}
 	defer reader.Close()
-	next := &Reader{files: make(map[string][]byte, len(reader.files)), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: e.runtime, pdfDestinations: reader.pdfDestinations.clone(), compatibility: e.compatibility}
+	next := &Reader{files: make(map[string][]byte, len(reader.files)), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: e.runtime, pdfDestinations: reader.pdfDestinations.clone(), uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
 	if reader.encryption != nil {
 		next.encryption = newEncryptionState(cloneEditorData(reader.encryption.info), cloneEncryptionOptions(reader.encryption.options), nil)
 		next.adoptEncryptionHold()
@@ -333,12 +333,13 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 	if err != nil {
 		return nil, err
 	}
-	snapshot.source.mayShrinkResources = mayShrink
 	snapshot.revision, snapshot.serial, snapshot.saveTarget = e.revision, e.serial, e.saveTarget
 	snapshot.backends, snapshot.fontDirs, snapshot.fontFS = e.backends, slices.Clone(e.fontDirs), slices.Clone(e.fontFS)
-	if _, err := snapshot.retainMaterializedFonts(ctx, e); err != nil {
+	hasMaterialized, err := snapshot.retainMaterializedFonts(ctx, e)
+	if err != nil {
 		return nil, err
 	}
+	snapshot.source.mayShrinkResources = mayShrink || hasMaterialized
 	if e.source != nil {
 		snapshot.source.retiredAttachments = maps.Clone(e.source.retiredAttachments)
 		if len(retiredTags) != 0 {
@@ -386,10 +387,10 @@ func (e *Editor) SaveAs(ctx context.Context, output Output, options WriteOptions
 }
 
 // WriteTo 逐个条目写出OFD，不关闭调用方输出流，出错时应丢弃本次输出
-// 新增资源仅写入实际引用的部分，静态TrueType轮廓字体按实际文字生成子集
+// 新增资源仅写入实际引用的部分，静态轮廓字体按实际文字生成子集
 // 原有字体在全包引用可确定时保留字形编号裁剪；编辑资源、复杂字体及无法确定的引用保持原样
 // 制作软件统一为xiaoqidun/ofdgo，未修改的文档保留原制作软件及版本
-// 重开子集文档后输入未包含的文字，需要通过AddFont注册完整字体并替换原字体引用
+// 重开子集文档后通过AddFont注册同源完整字体时，在安全兼容条件下自动合并升级，其余情况分配新字体引用
 // 入参: writer 输出流
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WriteTo(writer io.Writer) (int64, error) {
@@ -530,7 +531,9 @@ func (b *editorSnapshotBuffer) Write(data []byte) (int, error) {
 		return 0, nil
 	}
 	limit := b.spillLimit
-	if limit <= 0 {
+	if limit < 0 {
+		limit = 0
+	} else if limit == 0 {
 		limit = editorSnapshotArchiveLimit
 	}
 	if b.temp == nil && b.err == nil && b.size+int64(len(data)) > limit {
@@ -1650,10 +1653,7 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 			return archive, nil
 		}
 	}
-	limit := int64(editorSnapshotArchiveLimit)
-	if e.runtime != nil {
-		limit = e.runtime.options.SnapshotBytes
-	}
+	limit := e.runtime.snapshotSpillLimit()
 	data := &editorSnapshotBuffer{spillLimit: limit, encryptSpill: e.encryption != nil}
 	cleanupData := true
 	defer func() {
@@ -1686,7 +1686,7 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 	}
 	cleanupData = false
 	cached := &editorSnapshotArchive{files: slices.Clone(source.File), archive: weak.Make(reader)}
-	if data.temp == nil && int64(len(data.chunks)) <= limit/editorSnapshotChunkSize {
+	if limit > 0 && data.temp == nil && int64(len(data.chunks)) <= limit/editorSnapshotChunkSize {
 		cached.retained = resourceCache[int, *zip.Reader](e.runtime, editorSnapshotArchiveLimit)
 		cached.retained.limit = int(min(limit, int64(int(^uint(0)>>1)-1)))
 		cached.retained.put(0, reader, len(data.chunks)*editorSnapshotChunkSize)

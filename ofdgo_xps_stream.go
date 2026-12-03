@@ -276,6 +276,9 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		streamOpts.Warning = nil
 	} else {
 		streamOpts.Warning = func(diag xpsgo.Diagnostic) {
+			if diag.Message == "" {
+				return
+			}
 			streamWarnMu.Lock()
 			streamWarnings = append(streamWarnings, Diagnostic{Part: diag.Part, Element: diag.Element, Message: diag.Message})
 			streamWarnMu.Unlock()
@@ -374,17 +377,45 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		return progress.report("convert", convertedPages, 0)
 	}
 	partialReport := func() ImportReport {
-		rep := ImportReport{InputFormat: detectedFormat, Documents: len(docs)}
+		rep := ImportReport{InputFormat: detectedFormat}
+		seen := make(map[Diagnostic]bool)
+		addDiag := func(d Diagnostic) {
+			if d.Message == "" || seen[d] {
+				return
+			}
+			seen[d] = true
+			rep.Warnings = append(rep.Warnings, d)
+		}
 		streamWarnMu.Lock()
-		rep.Warnings = append(rep.Warnings, streamWarnings...)
+		for _, w := range streamWarnings {
+			addDiag(w)
+		}
 		streamWarnMu.Unlock()
+		if props != nil {
+			docNum := 1
+			for _, d := range docs {
+				if d != nil {
+					docNum = d.docIndex + 1
+					break
+				}
+			}
+			for _, diag := range props.Diagnostics {
+				addDiag(Diagnostic{Document: docNum, Part: diag.Part, Element: diag.Element, Message: diag.Message})
+			}
+		}
 		for _, d := range docs {
+			if d == nil {
+				continue
+			}
+			rep.Documents += max(1, d.report.Documents)
 			rep.Pages += d.report.Pages
 			rep.TextObjects += d.report.TextObjects
 			rep.PathObjects += d.report.PathObjects
 			rep.ImageObjects += d.report.ImageObjects
 			rep.Links += d.report.Links
-			rep.Warnings = append(rep.Warnings, d.report.Warnings...)
+			for _, w := range d.report.Warnings {
+				addDiag(w)
+			}
 		}
 		return rep
 	}
@@ -418,14 +449,14 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 	}
 	applyXPSCoreProperties(&mainImp.editor.Info, props)
 	if err := mainImp.resolveDeferredStreamLinks(ctx); err != nil {
-		rep := mainImp.report
+		rep := partialReport()
 		cleanup()
 		return nil, rep, err
 	}
 	if ds := outlines[mainImp.docIndex]; ds != nil && ds.Outline != nil {
 		if err := mainImp.applyDocumentOutline(ctx, ds.Part, ds.Outline); err != nil {
 			if options.Import.Strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-				rep := mainImp.report
+				rep := partialReport()
 				cleanup()
 				return nil, rep, fmt.Errorf("import XPS outlines: %w", err)
 			}
@@ -436,14 +467,14 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		sub := docs[i]
 		applyXPSCoreProperties(&sub.editor.Info, props)
 		if err := sub.resolveDeferredStreamLinks(ctx); err != nil {
-			rep := mainImp.report
+			rep := partialReport()
 			cleanup()
 			return nil, rep, err
 		}
 		if ds := outlines[sub.docIndex]; ds != nil && ds.Outline != nil {
 			if err := sub.applyDocumentOutline(ctx, ds.Part, ds.Outline); err != nil {
 				if options.Import.Strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-					rep := mainImp.report
+					rep := partialReport()
 					cleanup()
 					return nil, rep, fmt.Errorf("import XPS outlines: %w", err)
 				}
@@ -452,7 +483,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		}
 		subReader, err := sub.editor.Reader(ctx)
 		if err != nil {
-			rep := mainImp.report
+			rep := partialReport()
 			cleanup()
 			return nil, rep, err
 		}
@@ -461,7 +492,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		_ = sub.editor.Close()
 		sub.editor = nil
 		if importErr != nil {
-			rep := mainImp.report
+			rep := partialReport()
 			cleanup()
 			return nil, rep, importErr
 		}
@@ -474,10 +505,11 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		for _, w := range sub.report.Warnings {
 			mainImp.addWarning(w)
 		}
+		docs[i] = nil
 	}
 	if mainImp.editor.DocumentIndex() != 0 {
 		if err := mainImp.editor.SelectDocumentContext(ctx, 0); err != nil {
-			rep := mainImp.report
+			rep := partialReport()
 			cleanup()
 			return nil, rep, err
 		}
@@ -583,22 +615,28 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 			return nil
 		},
 		OnComplete: func(_ context.Context, summary xpsgo.StreamPrintSummary) error {
-			for _, diag := range summary.Diagnostics {
-				imp.addWarning(Diagnostic{Part: diag.Part, Element: diag.Element, Message: diag.Message})
+			if !options.Import.Strict {
+				for _, diag := range summary.Diagnostics {
+					imp.addWarning(Diagnostic{Part: diag.Part, Element: diag.Element, Message: diag.Message})
+				}
 			}
 			return nil
 		},
 	}
+	mergePropsDiagnostics := func() {
+		if props != nil {
+			for _, diag := range props.Diagnostics {
+				imp.addWarning(Diagnostic{Document: 1, Part: diag.Part, Element: diag.Element, Message: diag.Message})
+			}
+		}
+	}
 	if err := xpsgo.ConsumeStreamPrintPlan(ctx, stream, printOpts); err != nil {
+		mergePropsDiagnostics()
 		return nil, imp.report, fmt.Errorf("consume XPS print plan stream: %w", err)
 	}
+	mergePropsDiagnostics()
 	if imp.report.Pages == 0 {
 		return nil, imp.report, fmt.Errorf("XPS print plan stream produced no pages")
-	}
-	if props != nil {
-		for _, diag := range props.Diagnostics {
-			imp.addWarning(Diagnostic{Document: 1, Part: diag.Part, Element: diag.Element, Message: diag.Message})
-		}
 	}
 	applyXPSCoreProperties(&imp.editor.Info, props)
 	keep = true

@@ -136,7 +136,6 @@ type canvasBackendState struct {
 	fontFamilyCache *renderCache[canvasFontKey, *canvas.FontFamily]
 	fontMap         map[canvasFontMapKey]*canvas.FontFamily
 	fontDigests     map[*canvas.Font][32]byte
-	embeddedFonts   map[*canvas.Font]bool
 	svgFontCache    map[*canvas.Font]SVGFont
 	fontOutlines    map[*canvas.Font]*basefont.Outliner
 	stampSessions   map[stampOFDEntryKey]*cachedStampSession
@@ -147,15 +146,12 @@ func (s *canvasBackendState) resetCompatibility() {
 	clear(s.stampSessions)
 }
 
-// inheritSyncChild 将父渲染器的字体族与嵌入字体状态继承给同步子渲染器
+// inheritSyncChild 将父渲染器的字体族缓存继承给同步子渲染器
 // 入参: child 目标子渲染器
 func (s *canvasBackendState) inheritSyncChild(child *Renderer) {
 	childState := child.canvasState()
 	if s.fontFamilyCache != nil {
 		childState.fontFamilyCache = s.fontFamilyCache
-	}
-	if s.embeddedFonts != nil {
-		childState.embeddedFonts = s.embeddedFonts
 	}
 }
 
@@ -208,7 +204,6 @@ func (s *canvasBackendState) resetFonts() {
 	s.fontFamilyCache = nil
 	s.fontMap = make(map[canvasFontMapKey]*canvas.FontFamily)
 	s.fontDigests = make(map[*canvas.Font][32]byte)
-	s.embeddedFonts = make(map[*canvas.Font]bool)
 	s.svgFontCache = make(map[*canvas.Font]SVGFont)
 	s.fontOutlines = make(map[*canvas.Font]*basefont.Outliner)
 	s.stampSessions = make(map[stampOFDEntryKey]*cachedStampSession)
