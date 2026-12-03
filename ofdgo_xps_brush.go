@@ -349,7 +349,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 	}
 	tileBrush := *brush
 	tileBrush.Opacity = 1
-	tileImg, _, err := p.source.RenderBrushTileWithState(ctx, &tileBrush, basePart, state, &xpsgo.RenderOptions{DPI: p.rasterDPI})
+	tileImg, _, err := p.source.RenderBrushTileWithState(ctx, &tileBrush, basePart, state, &xpsgo.RenderOptions{DPI: p.rasterDPI, Limits: xpsgo.RenderLimits{MaxImagePixels: xpsMaxImagePixels}})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()

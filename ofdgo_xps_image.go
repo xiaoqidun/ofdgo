@@ -188,7 +188,7 @@ func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart
 			return nil, ctx.Err()
 		}
 	}
-	imgRes, err := p.source.Image(ctx, imagePart, nil)
+	imgRes, err := p.source.Image(ctx, imagePart, &xpsgo.ImageOptions{MaxPixels: xpsMaxImagePixels})
 	if err != nil {
 		return nil, fmt.Errorf("decode XPS image %s: %w", imagePart, err)
 	}
@@ -260,7 +260,7 @@ func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart stri
 	if loaded.isRaw {
 		id, err = p.editor.AddImageContext(ctx, loaded.raw)
 		if err != nil {
-			imgRes, decErr := p.source.Image(ctx, imagePart, nil)
+			imgRes, decErr := p.source.Image(ctx, imagePart, &xpsgo.ImageOptions{MaxPixels: xpsMaxImagePixels})
 			if decErr != nil {
 				return "", err
 			}

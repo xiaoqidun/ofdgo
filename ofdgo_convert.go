@@ -659,6 +659,7 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 	writer := convertWriter{ctx: ctx, writer: output, count: &result.Bytes}
 	readerOpts := xpsgo.DefaultReaderOptions()
 	pkgOpts := xpsgo.DefaultPackageOptions()
+	pkgOpts.MaxImagePixels = xpsMaxImagePixels
 	var warnMu sync.Mutex
 	var warnList []Diagnostic
 	warnSeen := make(map[Diagnostic]bool)
@@ -723,6 +724,7 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 	}
 	composeOpts := xpsgo.DefaultComposeOptions()
 	composeOpts.Format = dstFormat
+	composeOpts.MaxImagePixels = xpsMaxImagePixels
 	composeOpts.Metadata = xpsReader
 	composeOpts.DiscardSignatures = true
 	composeOpts.DiscardSignatureLocations = true
@@ -1020,6 +1022,7 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 	}
 	composeOpts := xpsgo.DefaultComposeOptions()
 	composeOpts.Format = xpsFormat
+	composeOpts.MaxImagePixels = xpsMaxImagePixels
 	composeOpts.DeduplicateResources = options.Compression.Mode != CompressionUnchanged
 	composeOpts.Metadata = readers[0]
 	pkg, err := xpsgo.Compose(ctx, docs, &composeOpts)

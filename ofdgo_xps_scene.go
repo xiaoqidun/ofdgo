@@ -551,7 +551,7 @@ func (c *xpsSceneConverter) buildClips(stack []xpsgo.WalkClip, objBox Box) (*Cli
 // 入参: ctx 取消Context, elem XPS视觉元素, state 图形状态
 // 返回: error 渲染或编码错误
 func (c *xpsSceneConverter) rasterizeElement(ctx context.Context, elem xpsgo.Element, state xpsgo.WalkState) error {
-	rendered, err := c.importer.source.RenderElementMapped(ctx, elem, state, &xpsgo.RenderOptions{DPI: c.importer.rasterDPI})
+	rendered, err := c.importer.source.RenderElementMapped(ctx, elem, state, &xpsgo.RenderOptions{DPI: c.importer.rasterDPI, Limits: xpsgo.RenderLimits{MaxImagePixels: xpsMaxImagePixels}})
 	if err != nil {
 		return err
 	}

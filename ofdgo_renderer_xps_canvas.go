@@ -26,6 +26,9 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
+// xpsMaxImagePixels 定义XPS与OpenXPS读写、转换及打印统一使用的单图最大解码像素上限
+const xpsMaxImagePixels uint64 = 128 << 20
+
 // xpsStreamSession 管理单次XPS或OpenXPS流式写出期间共享的字体与图像去重缓存
 type xpsStreamSession struct {
 	ctx         context.Context
@@ -127,6 +130,7 @@ func xpsStreamWriteOptions(compression CompressionOptions, earlyContentTypes boo
 	swOpts.AutoDiscard = true
 	swOpts.Compact = true
 	swOpts.EarlyContentTypes = earlyContentTypes
+	swOpts.MaxImagePixels = xpsMaxImagePixels
 	switch compression.Mode {
 	case CompressionLossless, CompressionLossy:
 		swOpts.Compression = xpsgo.CompressionOptimize
