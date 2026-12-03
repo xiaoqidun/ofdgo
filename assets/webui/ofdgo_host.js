@@ -436,6 +436,7 @@ class BrowserEngine {
 			let opened = source.external
 				? await this.callSlot(slot, "ofdgoOpenSource", [source.file, source.fonts, null, source.annotations, source.fontNames])
 				: await this.callSlot(slot, "ofdgoOpen", [source.file, source.fonts, source.annotations]);
+			if (source.external && (source.document || 0) !== (opened.data.documentIndex || 0)) opened = await this.callSlot(slot, "ofdgoLoadSource", []);
 			if ((source.document || 0) !== (opened.data.documentIndex || 0)) opened = await this.callSlot(slot, "ofdgoSelectDocument", [source.document]);
 			if ((source.version || "") !== (opened.data.documentVersion || "")) await this.callSlot(slot, "ofdgoSelectVersion", [source.version || ""]);
 			if (this.slots.has(slot)) this.startupTime = performance.now() - started;

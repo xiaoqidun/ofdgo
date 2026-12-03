@@ -73,8 +73,14 @@ type canvasTextGlyphCacheKey struct{}
 // canvasTemplateCommandsKey 区分跨渲染器共享的模板页光栅指令缓存
 type canvasTemplateCommandsKey struct{}
 
+// clearOnPathCaseChange 标记模板光栅指令缓存受包路径大小写兼容模式影响
+func (canvasTemplateCommandsKey) clearOnPathCaseChange() {}
+
 // svgTemplateCacheKey 区分跨渲染器共享的模板页SVG片段缓存
 type svgTemplateCacheKey struct{}
+
+// clearOnPathCaseChange 标记模板SVG片段缓存受包路径大小写兼容模式影响
+func (svgTemplateCacheKey) clearOnPathCaseChange() {}
 
 // stampImageCacheKey 区分跨渲染器共享的图像印章缓存
 type stampImageCacheKey struct{}
@@ -130,9 +136,27 @@ type canvasBackendState struct {
 	fontFamilyCache *renderCache[canvasFontKey, *canvas.FontFamily]
 	fontMap         map[canvasFontMapKey]*canvas.FontFamily
 	fontDigests     map[*canvas.Font][32]byte
+	embeddedFonts   map[*canvas.Font]bool
 	svgFontCache    map[*canvas.Font]SVGFont
 	fontOutlines    map[*canvas.Font]*basefont.Outliner
 	stampSessions   map[stampOFDEntryKey]*cachedStampSession
+}
+
+// resetCompatibility 清理依赖非标准兼容选项的印章会话缓存
+func (s *canvasBackendState) resetCompatibility() {
+	clear(s.stampSessions)
+}
+
+// inheritSyncChild 将父渲染器的字体族与嵌入字体状态继承给同步子渲染器
+// 入参: child 目标子渲染器
+func (s *canvasBackendState) inheritSyncChild(child *Renderer) {
+	childState := child.canvasState()
+	if s.fontFamilyCache != nil {
+		childState.fontFamilyCache = s.fontFamilyCache
+	}
+	if s.embeddedFonts != nil {
+		childState.embeddedFonts = s.embeddedFonts
+	}
 }
 
 // sharedCanvasCache 获取或初始化指定键名的线程安全Canvas共享缓存
@@ -184,6 +208,7 @@ func (s *canvasBackendState) resetFonts() {
 	s.fontFamilyCache = nil
 	s.fontMap = make(map[canvasFontMapKey]*canvas.FontFamily)
 	s.fontDigests = make(map[*canvas.Font][32]byte)
+	s.embeddedFonts = make(map[*canvas.Font]bool)
 	s.svgFontCache = make(map[*canvas.Font]SVGFont)
 	s.fontOutlines = make(map[*canvas.Font]*basefont.Outliner)
 	s.stampSessions = make(map[stampOFDEntryKey]*cachedStampSession)

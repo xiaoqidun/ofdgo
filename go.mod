@@ -10,9 +10,9 @@ require (
 	github.com/xiaoqidun/guigo v1.0.1
 	github.com/xiaoqidun/j2kgo v1.0.7
 	github.com/xiaoqidun/jbig2 v1.1.13
-	github.com/xiaoqidun/jxrgo v0.0.0-20261127144412-6671d3a46b6c
+	github.com/xiaoqidun/jxrgo v1.0.0
 	github.com/xiaoqidun/pdfgo v1.0.1
-	github.com/xiaoqidun/xpsgo v0.0.0-20261201065106-1e02d36ac436
+	github.com/xiaoqidun/xpsgo v1.0.0
 	golang.org/x/image v0.48.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0

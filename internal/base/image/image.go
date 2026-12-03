@@ -51,7 +51,7 @@ func Decode(data []byte) (image.Image, string, error) {
 }
 
 // DecodeContext 解码图片并传递取消状态，PNG和JPEG仍保留惰性像素解码
-// 入参: ctx 取消上下文, data 只读图片编码
+// 入参: ctx 取消Context, data 只读图片编码
 // 返回: image.Image 图片对象, string 图片格式, error 解码或取消错误
 func DecodeContext(ctx context.Context, data []byte) (img image.Image, format string, err error) {
 	if err := ctx.Err(); err != nil {
@@ -95,7 +95,7 @@ func DecodeContext(ctx context.Context, data []byte) (img image.Image, format st
 }
 
 // DecodePixelsContext 完整解码图片，确保像素可读取并传递取消状态
-// 入参: ctx 取消上下文, data 图片编码数据
+// 入参: ctx 取消Context, data 图片编码数据
 // 返回: image.Image 解码像素, string 图片格式, error 解码或取消错误
 func DecodePixelsContext(ctx context.Context, data []byte) (image.Image, string, error) {
 	img, format, err := DecodeContext(ctx, data)
@@ -128,7 +128,7 @@ func DecodeConfigData(data []byte) (image.Config, string, error) {
 }
 
 // DecodeConfigDataContext 读取图片尺寸和颜色模型，传递布局解析中的取消状态
-// 入参: ctx 取消上下文, data 图片数据
+// 入参: ctx 取消Context, data 图片数据
 // 返回: image.Config 图片配置, string 图片格式, error 读取或取消错误
 func DecodeConfigDataContext(ctx context.Context, data []byte) (config image.Config, format string, err error) {
 	if err := ctx.Err(); err != nil {
@@ -193,7 +193,7 @@ func DecodeConfigDataContext(ctx context.Context, data []byte) (config image.Con
 }
 
 // DecodeBMPContext 解码BMP真彩色像素，逐行检查取消
-// 入参: ctx 取消上下文, data 图片数据
+// 入参: ctx 取消Context, data 图片数据
 // 返回: image.Image 图片对象, error 格式或取消错误
 func DecodeBMPContext(ctx context.Context, data []byte) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -213,9 +213,6 @@ func DecodeBMPContext(ctx context.Context, data []byte) (image.Image, error) {
 	topDown := height < 0
 	if topDown {
 		height = -height
-	}
-	if width <= 0 || height <= 0 {
-		return nil, fmt.Errorf("invalid bmp size")
 	}
 	stride := ((int64(width)*int64(bpp) + 31) / 32) * 4
 	if stride > int64(len(data)-offset)/int64(height) {
@@ -303,8 +300,8 @@ func PixelData(img image.Image) (image.Image, error) {
 	return img, nil
 }
 
-// PixelDataContext 获取像素并传递取消状态，兼容不接收上下文的图像实现
-// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
+// PixelDataContext 获取像素并传递取消状态，兼容不接收Context的图像实现
+// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
 // 返回: image.Image 解码像素, error 解码或取消错误
 func PixelDataContext(ctx context.Context, img image.Image) (image.Image, error) {
 	if ctx == nil {
@@ -326,7 +323,7 @@ func PixelDataContext(ctx context.Context, img image.Image) (image.Image, error)
 }
 
 // RawPixelDataContext 获取未应用显示色彩配置的原始解码像素并传递取消状态
-// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
+// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
 // 返回: image.Image 原始解码像素, error 解码或取消错误
 func RawPixelDataContext(ctx context.Context, img image.Image) (image.Image, error) {
 	pixels, err := PixelDataContext(ctx, img)
@@ -337,7 +334,7 @@ func RawPixelDataContext(ctx context.Context, img image.Image) (image.Image, err
 }
 
 // DecodeTransientContext 获取单次临时解码像素，惰性编码图片未缓存时不长期驻留像素缓冲
-// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
+// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
 // 返回: image.Image 解码像素, error 解码或取消错误
 func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, error) {
 	if ctx == nil {
@@ -571,7 +568,7 @@ func NRGBA64At(img image.Image, x, y int) color.NRGBA64 {
 }
 
 // WithTransparentEdge 扫描透明边缘并共享只读像素，保留原图采样精度
-// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
+// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
 // 返回: image.Image 补边图像, int 补边像素数, error 解码或取消错误
 func WithTransparentEdge(ctx context.Context, img image.Image) (image.Image, int, error) {
 	if ctx == nil {
@@ -625,9 +622,6 @@ func decodeBMPConfig(data []byte) (image.Config, error) {
 	offset, width, height, bpp, compression, err := ParseBMPHeader(data)
 	if err != nil {
 		return image.Config{}, err
-	}
-	if offset <= 0 || width <= 0 || height == 0 {
-		return image.Config{}, fmt.Errorf("unsupported bmp")
 	}
 	if _, err := BMPColorMasks(data, offset, bpp, compression); err != nil {
 		return image.Config{}, err
@@ -719,7 +713,7 @@ func isOpaqueImage(img image.Image) bool {
 }
 
 // hasMixedZeroAlpha 扫描底层像素缓冲判断图像是否同时包含全透明与可见像素
-// 入参: ctx 取消上下文, source 已解码图像
+// 入参: ctx 取消Context, source 已解码图像
 // 返回: bool 是否同时存在零Alpha与非零Alpha像素, error 取消错误
 func hasMixedZeroAlpha(ctx context.Context, source image.Image) (bool, error) {
 	bounds := source.Bounds()
@@ -770,7 +764,7 @@ func hasMixedZeroAlpha(ctx context.Context, source image.Image) (bool, error) {
 }
 
 // scanPixAlpha4 直接扫描四字节RGBA或NRGBA切片的第四字节判断混合透明
-// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha4(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	rowBytes := w * 4
@@ -811,7 +805,7 @@ func scanPixAlpha4(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPixAlpha8 直接扫描八字节十六位RGBA64或NRGBA64切片判断混合透明
-// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha8(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	rowBytes := w * 8
@@ -839,7 +833,7 @@ func scanPixAlpha8(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPixAlpha1 直接扫描单通道Alpha切片判断混合透明
-// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha1(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	if stride < w || len(pix) < (h-1)*stride+w {
@@ -866,7 +860,7 @@ func scanPixAlpha1(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPixAlpha2 直接扫描十六位单通道Alpha16切片判断混合透明
-// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha2(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	rowBytes := w * 2
@@ -894,7 +888,7 @@ func scanPixAlpha2(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPalettedZeroAlpha 先检查调色板再扫描索引字节判断混合透明
-// 入参: ctx 取消上下文, src 调色板图像, w 宽度, h 高度
+// 入参: ctx 取消Context, src 调色板图像, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPalettedZeroAlpha(ctx context.Context, src *image.Paletted, w, h int) (bool, error) {
 	if len(src.Palette) == 0 || src.Stride < w || len(src.Pix) < (h-1)*src.Stride+w {

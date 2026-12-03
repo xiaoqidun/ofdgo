@@ -11260,9 +11260,17 @@ async function previewManagedResource() {
 	}
 	if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 	const format = item.kind === "Font" ? "svg" : item.format.toLowerCase();
-	const mime = {svg: "image/svg+xml", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", bmp: "image/bmp"}[format] || "application/octet-stream";
+	let previewBlob;
+	if (item.kind === "Image" && /^(tiff?|jb2|jbig2|gbig2|wdp|hdp|jxr)$/.test(format)) {
+		const preview = await callTabWASM(tab, "ofdgoImagePreview", new Uint8Array(await result.blob.arrayBuffer()), 1600);
+		if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
+		previewBlob = new Blob([preview.bytes], {type: "image/png"});
+	} else {
+		const mime = {svg: "image/svg+xml", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", bmp: "image/bmp"}[format] || "application/octet-stream";
+		previewBlob = new Blob([result.bytes || result.blob], {type: mime});
+	}
 	if (resourceManager.url) URL.revokeObjectURL(resourceManager.url);
-	resourceManager.url = URL.createObjectURL(new Blob([result.bytes || result.blob], {type: mime}));
+	resourceManager.url = URL.createObjectURL(previewBlob);
 	const image = item.kind === "Image" || item.kind === "Font";
 	const element = document.createElement(image ? "img" : item.kind === "Audio" ? "audio" : "video");
 	element.src = resourceManager.url;
@@ -12059,10 +12067,23 @@ function renderBatchList(force = true) {
 	if (force) updateBatchControls();
 }
 
+function batchItemFontMode(formatValue) {
+	const mode = Number(batchElements.FontMode.value);
+	if (formatValue === "ofd") return mode;
+	if ((formatValue === "xps" || formatValue === "oxps") && mode === 3) return 3;
+	return 0;
+}
+
 function updateBatchControls() {
 	for (const name of ["Add", "Clear", "Format", "Compression", "FontMode", "Destination", "DPI"]) batchElements[name].disabled = batch.running;
-	batchElements.FontRow.hidden = !(batch.items.length ? batch.items : [null]).some(item => (item?.format || batchElements.Format.value) === "ofd");
-	batchElements.Compression.disabled ||= batchElements.Destination.value !== "archive" && (batch.items.length ? batch.items : [null]).every(item => (item?.format || batchElements.Format.value) === "txt");
+	const targets = batch.items.length ? batch.items : [null];
+	const hasOFDTarget = targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
+	batchElements.FontRow.hidden = !targets.some(item => ["ofd", "xps", "oxps"].includes(item?.format || batchElements.Format.value));
+	for (const option of batchElements.FontMode.options) {
+		if (option.value === "1" || option.value === "2") option.disabled = !hasOFDTarget;
+	}
+	if (!hasOFDTarget && (batchElements.FontMode.value === "1" || batchElements.FontMode.value === "2")) batchElements.FontMode.value = "0";
+	batchElements.Compression.disabled ||= batchElements.Destination.value !== "archive" && targets.every(item => (item?.format || batchElements.Format.value) === "txt");
 	batchElements.Clear.disabled ||= !batch.items.length;
 	batchElements.Start.disabled = batch.running || !batch.items.length || !batch.formats.length;
 	batchElements.Start.hidden = batch.running;
@@ -12070,7 +12091,7 @@ function updateBatchControls() {
 	batchElements.Cancel.disabled = batch.canceled;
 	batchElements.Close.textContent = batch.running ? "收起" : "关闭";
 	batchElements.Count.textContent = batch.items.length ? `${batch.items.length}个文件` : "";
-	batchElements.DPIRow.hidden = !(batch.items.length ? batch.items : [null]).some(batchUsesDPI);
+	batchElements.DPIRow.hidden = !targets.some(batchUsesDPI);
 	batchElements.DPIValue.textContent = batchElements.DPI.value;
 	batchElements.Button.toggleAttribute("data-running", batch.running);
 }
@@ -12081,7 +12102,7 @@ function batchUsesDPI(item) {
 	if (!item || format === "txt") return false;
 	const name = item.file.name || "";
 	if (/\.pdf$/i.test(name)) return format !== "pdf" || Boolean(item.pages.trim());
-	if (/\.(xps|oxps)$/i.test(name)) return (format !== "xps" && format !== "oxps") || Boolean(item.pages.trim());
+	if (/\.(xps|oxps)$/i.test(name)) return format !== "xps" && format !== "oxps";
 	return false;
 }
 
@@ -12155,8 +12176,8 @@ function updateBatchProgress() {
 	}
 	const { item, position, count, progress, started } = batch.progress;
 	const compressing = progress.phase === "compress" || progress.phase === "write.compress";
-	const fontMode = (item?.format || batchElements.Format.value) === "ofd" ? batchElements.FontMode.value : "0";
-	const stage = compressing ? "压缩" : progress.phase?.startsWith("write.") ? "写入" : { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[progress.phase] || "处理";
+	const fontMode = String(batchItemFontMode(item?.format || batchElements.Format.value));
+	const stage = compressing ? "压缩" : progress.phase?.startsWith("write.") ? "写入" : { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置", 3: "裁剪" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[progress.phase] || "处理";
 	const detail = progress.total > 0 ? `${progress.completed}/${progress.total}` : (compressing || progress.phase === "fonts") ? `已处理 ${progress.completed || 0} 项` : "";
 	const seconds = Math.floor((performance.now() - started) / 1000);
 	if (item) batchStatus(item, "running", stage);
@@ -12266,7 +12287,7 @@ async function runBatch() {
 	for (const item of batch.items) {
 		item.inBatch = false;
 		const format = batch.formats.find(format => format.value === (item.format || defaultFormat.value));
-		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, format.value === "ofd" ? Number(batchElements.FontMode.value) : 0]);
+		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, compatibilityPayload(), batchItemFontMode(format.value)]);
 		if (item.settingsKey !== key) {
 			item.status = "pending";
 			item.text = "待转";
@@ -12347,7 +12368,7 @@ async function runBatch() {
 			for (let suffix = 2; names.has(outputName()); suffix++) unique = `${base} (${suffix})`;
 			names.add(outputName());
 			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, compatibility: compatibilityPayload(), base: unique, credentials: null,
-				fontNames: [...batch.localFonts.keys()], fontMode: format.value === "ofd" ? Number(batchElements.FontMode.value) : 0 };
+				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value) };
 			return { item, format, options };
 		});
 		const limits = nativeHost ? await nativeHost.call("batch", {}) : engineLimits();
@@ -12373,8 +12394,8 @@ async function runBatch() {
 						try {
 							const result = await batchCall(slot, "ofdgoConvertFile", [item.file, options, batchFontArg, destination], progress => batchProgress(item, position, jobs.length, progress));
 							results[position] = result.files;
-							item.details = [...(result.pdf?.Warnings || []), ...(result.xps?.Warnings || [])].map(conversionWarningText);
-							for (const font of result.fonts || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
+							item.details = (result.warnings || []).map(conversionWarningText);
+							for (const font of result.fonts || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : options.fontMode === 3 ? "已裁剪" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
 							if (result.unchanged && !result.bytes) {
 								batchStatus(item, "unchanged", "原样");
 								item.details = ["无需转换，源文件未改动"];
@@ -13439,8 +13460,8 @@ async function pasteEditorContent(event) {
 			setStatus("一次粘贴一张图片");
 			return;
 		}
-		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif)$/.test(files[0].type)) {
-			setStatus("仅支持PNG、JPG、BMP、TIFF、WebP、GIF图片");
+		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jxr|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|wdp|hdp|jxr|jb2|jbig2)$/i.test(files[0].name || "")) {
+			setStatus("仅支持PNG、JPG、BMP、TIFF、JBIG2、JPEG XR、WebP、GIF图片");
 			return;
 		}
 		await changeDocument("ofdgoInsertImage", null, index, normalizeImageBytes(files[0]), x, y, width);
@@ -14786,16 +14807,31 @@ function enablePageDrag(button, index) {
 
 function conversionWarningText(warning) {
 	const location = [];
-	if (warning.Page > 0) location.push(`第${warning.Page}页`);
-	if (warning.Offset > 0) location.push(`位置${warning.Offset}`);
+	const doc = warning.document || 0;
+	const page = warning.page || 0;
+	const offset = warning.offset || 0;
+	const part = warning.part || "";
+	const element = warning.element || "";
+	const rawMessage = warning.message || "";
+	if (doc > 1) location.push(`第${doc}文档`);
+	if (page > 0) location.push(`第${page}页`);
+	if (part) location.push(part);
+	if (element) location.push(element);
+	if (offset > 0) location.push(`位置${offset}`);
 	const messages = [
 		[/^PDF output intents preserved as metadata; not applied to rendering$/, "输出配置仅保留元数据"],
 		[/^PDF annotation has no usable static appearance$/, "注解缺少可用外观"],
 		[/^invalid PDF widget appearance replaced from field properties$/, "控件外观已按属性重建"],
 		[/^PDF 3D rendering unavailable; normal appearance retained:/, "三维内容使用静态外观"],
-		[/^PDF 3D markup default view visibility applied; view switching not transferred$/, "三维视图仅保留默认状态"]
+		[/^PDF 3D markup default view visibility applied; view switching not transferred$/, "三维视图仅保留默认状态"],
+		[/^package part has no declared ContentType, skipped unless referenced$/, "包内未声明类型的孤立部件已跳过"],
+		[/^(?:PNG pHYs chunk|JPEG JFIF header|JPEG EXIF header|TIFF header) has zero (?:physical density|pixel density|resolution), falling back to 96 DPI$/, "图像物理分辨率缺失或为零，已回退为 96 DPI"],
+		[/^cross-dialect structure namespace /, "文档结构混用跨方言命名空间，已按兼容模式读取"],
+		[/^OpenType cmap subtable .* has non-zero language /, "字体编码表携带非标准语言标记，已忽略"],
+		[/^JPEG XR container tag .* exceeds available /, "JPEG XR 码流声明长度越界，已按实际长度截断"],
+		[/^JPEG XR frequency mode subsequent header bytes used 0xFF escape/, "JPEG XR 频率模式头使用非标逃逸值，已恢复"]
 	];
-	const message = messages.find(([pattern]) => pattern.test(warning.Message))?.[1] || warning.Message;
+	const message = messages.find(([pattern]) => pattern.test(rawMessage))?.[1] || rawMessage;
 	return `${location.length ? location.join(" · ") + "：" : ""}${message}`;
 }
 
@@ -15755,6 +15791,12 @@ async function openFontBinding(font) {
 function fontBindingError(message) {
 	if (/requires the original font/.test(message)) return "字形编号需匹配原字体";
 	if (/non-character glyph|private character|index-encoded/.test(message)) return "字形映射无法外置";
+	if (/protected by digital signature/.test(message)) return "字体受数字签名保护，无法子集化";
+	if (/referenced by historical version/.test(message)) return "字体被历史版本引用，无法子集化";
+	if (/non-unicode font cannot be subset/.test(message)) return "非Unicode字体无法子集化";
+	if (/usage cannot be safely determined/.test(message)) return "无法确认字体使用范围";
+	if (/font collection cannot be subset in place/.test(message)) return "字体集合暂不支持原地子集化";
+	if (/font already minimal/.test(message)) return "字体已为最小子集";
 	if (/unsupported content/.test(message)) return "扩展引用无法确认";
 	if (/does not permit/.test(message)) return "字体不允许嵌入";
 	if (/no glyph|glyph is unavailable/.test(message)) return "字体缺少所需字形";

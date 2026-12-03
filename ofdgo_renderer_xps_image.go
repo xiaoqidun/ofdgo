@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"image"
 	"image/jpeg"
 	"image/png"
@@ -39,6 +40,18 @@ func (r *xpsPageRenderer) RenderImage(img image.Image, m canvas.Matrix) {
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
 		return
+	}
+	var clipGeo *xpsgo.Geometry
+	if r.imageClip != nil {
+		var cErr error
+		clipGeo, cErr = canvasPathToXPSGeometry(r.imageClip, canvas.Identity, r.heightMM, xpsgo.GeometryNonZero)
+		if cErr != nil {
+			r.err = cErr
+			return
+		}
+		if clipGeo == nil || len(clipGeo.Figures) == 0 {
+			return
+		}
 	}
 	info, err := r.session.addImage(img, m)
 	if err != nil {
@@ -65,30 +78,23 @@ func (r *xpsPageRenderer) RenderImage(img image.Image, m canvas.Matrix) {
 		r.err = err
 		return
 	}
-	vb := xpsgo.Rect{Width: float64(info.width), Height: float64(info.height)}
+	vb := xpsgo.Rect{Width: info.viewboxW, Height: info.viewboxH}
 	vp := xpsgo.Rect{Width: float64(w), Height: fh}
 	brush := xpsgo.ImageBrush(info.uri, vb, vp)
 	pathObj := xpsgo.NewPath(rectGeo)
 	pathObj.Fill = brush
 	pathObj.RenderTransform = &xpsMat
-	if r.imageClip != nil {
-		clipGeo, cErr := canvasPathToXPSGeometry(r.imageClip, canvas.Identity, r.heightMM, xpsgo.GeometryNonZero)
-		if cErr != nil {
-			r.err = cErr
-			return
-		}
-		if clipGeo != nil && len(clipGeo.Figures) > 0 {
-			holder := xpsgo.NewCanvas()
-			holder.Clip = clipGeo
-			holder.Elements = append(holder.Elements, pathObj)
-			r.appendElement(holder)
-			return
-		}
+	if clipGeo != nil {
+		holder := xpsgo.NewCanvas()
+		holder.Clip = clipGeo
+		holder.Elements = append(holder.Elements, pathObj)
+		r.appendElement(holder)
+		return
 	}
 	r.appendElement(pathObj)
 }
 
-// addImage 优先对未压缩PNG/JPEG原字节直通写入流式写出器，否则解码并按压缩配置编码去重写入
+// addImage 优先对符合规范且无色彩空间或方向转换的原生PNG/JPEG原字节直通写入流式写出器，否则解码并按压缩配置编码去重写入
 // 入参: img 源图像, m 像素变换矩阵
 // 返回: xpsExportImage 已写入图像信息, error 编码或写入错误
 func (s *xpsStreamSession) addImage(img image.Image, m canvas.Matrix) (xpsExportImage, error) {
@@ -96,8 +102,14 @@ func (s *xpsStreamSession) addImage(img image.Image, m canvas.Matrix) (xpsExport
 	w, h := bounds.Dx(), bounds.Dy()
 	if encoded, ok := img.(*EncodedImage); ok && s.compression.Mode != CompressionLossy {
 		raw := encoded.Bytes()
-		if baseimage.IsPNG(raw) || baseimage.IsJPEG(raw) {
-			return s.addRawImage(raw, w, h)
+		if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw)); cfgErr == nil && cfg.ColorModel == encoded.ColorModel() {
+			if vbW, vbH, direct := xpsRawImageViewbox(raw, w, h); direct {
+				if expImg, rawErr := s.addRawImage(raw, vbW, vbH); rawErr == nil {
+					return expImg, nil
+				} else if s.ctx.Err() != nil {
+					return xpsExportImage{}, s.ctx.Err()
+				}
+			}
 		}
 	}
 	pixels, err := baseimage.PixelDataContext(s.ctx, img)
@@ -118,10 +130,242 @@ func (s *xpsStreamSession) addImage(img image.Image, m canvas.Matrix) (xpsExport
 	return s.addGoImage(pixels)
 }
 
+// xpsRawImageViewbox 计算原生PNG或JPEG字节在XPS 96DPI坐标系下的精确ImageBrush Viewbox宽高
+// 入参: raw 原始图像字节, w 像素宽度, h 像素高度
+// 返回: float64 Viewbox宽(DIP), float64 Viewbox高(DIP), bool 是否允许零重编码直通
+func xpsRawImageViewbox(raw []byte, w, h int) (float64, float64, bool) {
+	if len(raw) == 0 || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	dpiX, dpiY := 96.0, 96.0
+	switch {
+	case baseimage.IsPNG(raw):
+		px, py, ok := xpsPNGEffectiveDPI(raw)
+		if !ok {
+			return 0, 0, false
+		}
+		dpiX, dpiY = px, py
+	case baseimage.IsJPEG(raw):
+		jx, jy, ok := xpsJPEGEffectiveDPI(raw)
+		if !ok {
+			return 0, 0, false
+		}
+		dpiX, dpiY = jx, jy
+	default:
+		return 0, 0, false
+	}
+	vbW := float64(w) * 96.0 / dpiX
+	vbH := float64(h) * 96.0 / dpiY
+	if !finite(vbW) || !finite(vbH) || vbW <= 0 || vbH <= 0 {
+		return 0, 0, false
+	}
+	return vbW, vbH, true
+}
+
+// xpsPNGEffectiveDPI 按XPS与WPF规则提取PNG的96DPI有效物理分辨率
+// 入参: data PNG原始字节
+// 返回: float64 横向DPI, float64 纵向DPI, bool 是否可安全直通
+func xpsPNGEffectiveDPI(data []byte) (float64, float64, bool) {
+	dpiX, dpiY := 96.0, 96.0
+	for offset := 8; offset+12 <= len(data); {
+		n := uint64(binary.BigEndian.Uint32(data[offset:]))
+		if n > uint64(len(data)-offset-12) {
+			return 0, 0, false
+		}
+		kind := string(data[offset+4 : offset+8])
+		payload := data[offset+8 : offset+8+int(n)]
+		if kind == "pHYs" {
+			if len(payload) != 9 {
+				return 0, 0, false
+			}
+			x := binary.BigEndian.Uint32(payload[0:4])
+			y := binary.BigEndian.Uint32(payload[4:8])
+			unit := payload[8]
+			switch unit {
+			case 0:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY = 96.0, 96.0
+			case 1:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY = float64(x)*0.0254, float64(y)*0.0254
+			default:
+				return 0, 0, false
+			}
+		}
+		offset += 12 + int(n)
+		if kind == "IEND" {
+			break
+		}
+	}
+	return dpiX, dpiY, true
+}
+
+// xpsJPEGEffectiveDPI 按XPS与WPF规则提取JPEG的JFIF与EXIF有效物理分辨率
+// 入参: data JPEG原始字节
+// 返回: float64 横向DPI, float64 纵向DPI, bool 是否可安全直通
+func xpsJPEGEffectiveDPI(data []byte) (float64, float64, bool) {
+	dpiX, dpiY := 96.0, 96.0
+	jfifAbs := false
+	hasExif, exifAbs := false, false
+	exifX, exifY := 96.0, 96.0
+	for offset := 2; offset < len(data); {
+		if data[offset] != 0xff {
+			return 0, 0, false
+		}
+		for offset < len(data) && data[offset] == 0xff {
+			offset++
+		}
+		if offset >= len(data) {
+			break
+		}
+		marker := data[offset]
+		offset++
+		if marker == 0xda || marker == 0xd9 {
+			break
+		}
+		if marker == 0x01 || marker >= 0xd0 && marker <= 0xd7 {
+			continue
+		}
+		if offset+2 > len(data) {
+			return 0, 0, false
+		}
+		n := int(binary.BigEndian.Uint16(data[offset:]))
+		if n < 2 || offset+n > len(data) {
+			return 0, 0, false
+		}
+		payload := data[offset+2 : offset+n]
+		if marker == 0xe0 && len(payload) >= 14 && bytes.Equal(payload[:5], []byte("JFIF\x00")) {
+			unit := payload[7]
+			x := binary.BigEndian.Uint16(payload[8:10])
+			y := binary.BigEndian.Uint16(payload[10:12])
+			switch unit {
+			case 0:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY, jfifAbs = 96.0, 96.0, false
+			case 1:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY, jfifAbs = float64(x), float64(y), true
+			case 2:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY, jfifAbs = float64(x)*2.54, float64(y)*2.54, true
+			default:
+				return 0, 0, false
+			}
+		} else if marker == 0xe1 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
+			ex, ey, present, abs, ok := xpsTIFFIFDDPI(payload[6:])
+			if !ok {
+				return 0, 0, false
+			}
+			if present {
+				exifX, exifY, hasExif, exifAbs = ex, ey, true, abs
+			}
+		}
+		offset += n
+	}
+	if hasExif && (exifAbs || !jfifAbs) {
+		dpiX, dpiY = exifX, exifY
+	}
+	return dpiX, dpiY, true
+}
+
+// xpsTIFFIFDDPI 从EXIF主目录中提取XResolution、YResolution、ResolutionUnit有效DPI并拦截非正向Orientation
+// 入参: data EXIF数据
+// 返回: float64 横向DPI, float64 纵向DPI, bool 是否存在分辨率标签, bool 是否绝对分辨率, bool 校验是否通过
+func xpsTIFFIFDDPI(data []byte) (float64, float64, bool, bool, bool) {
+	if len(data) < 8 {
+		return 0, 0, false, false, false
+	}
+	var order binary.ByteOrder
+	switch string(data[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return 0, 0, false, false, false
+	}
+	if order.Uint16(data[2:4]) != 42 {
+		return 0, 0, false, false, false
+	}
+	offset := uint64(order.Uint32(data[4:8]))
+	if offset < 8 || offset+2 > uint64(len(data)) {
+		return 0, 0, false, false, false
+	}
+	count := uint64(order.Uint16(data[offset : offset+2]))
+	if offset+2+count*12 > uint64(len(data)) {
+		return 0, 0, false, false, false
+	}
+	unit := uint16(2)
+	hasX, hasY := false, false
+	var rx, ry float64
+	for i := range count {
+		entry := data[offset+2+i*12 : offset+14+i*12]
+		tag := order.Uint16(entry[0:2])
+		kind := order.Uint16(entry[2:4])
+		num := order.Uint32(entry[4:8])
+		switch tag {
+		case 0x112:
+			if kind != 3 || num != 1 || order.Uint16(entry[8:10]) != 1 {
+				return 0, 0, false, false, false
+			}
+		case 0x128:
+			if kind != 3 || num != 1 {
+				return 0, 0, false, false, false
+			}
+			unit = order.Uint16(entry[8:10])
+		case 0x11a, 0x11b:
+			if kind != 5 || num != 1 {
+				return 0, 0, false, false, false
+			}
+			at := uint64(order.Uint32(entry[8:12]))
+			if at+8 > uint64(len(data)) {
+				return 0, 0, false, false, false
+			}
+			nVal := order.Uint32(data[at : at+4])
+			dVal := order.Uint32(data[at+4 : at+8])
+			if nVal == 0 || dVal == 0 {
+				return 0, 0, false, false, false
+			}
+			v := float64(nVal) / float64(dVal)
+			if tag == 0x11a {
+				rx, hasX = v, true
+			} else {
+				ry, hasY = v, true
+			}
+		}
+	}
+	if !hasX && !hasY {
+		return 96.0, 96.0, false, false, true
+	}
+	if hasX != hasY {
+		return 0, 0, false, false, false
+	}
+	switch unit {
+	case 1:
+		return 96.0, 96.0, true, false, true
+	case 2:
+		return rx, ry, true, true, true
+	case 3:
+		return rx * 2.54, ry * 2.54, true, true, true
+	default:
+		return 0, 0, false, false, false
+	}
+}
+
 // addRawImage 按摘要去重写入原始PNG或JPEG字节流
-// 入参: raw 原始编码字节, w, h 图像像素宽高
+// 入参: raw 原始编码字节, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
 // 返回: xpsExportImage 图像信息, error 写入错误
-func (s *xpsStreamSession) addRawImage(raw []byte, w, h int) (xpsExportImage, error) {
+func (s *xpsStreamSession) addRawImage(raw []byte, vbW, vbH float64) (xpsExportImage, error) {
 	digest := sha256.Sum256(raw)
 	if existing, ok := s.images[digest]; ok {
 		return existing, nil
@@ -130,7 +374,7 @@ func (s *xpsStreamSession) addRawImage(raw []byte, w, h int) (xpsExportImage, er
 	if err != nil {
 		return xpsExportImage{}, err
 	}
-	entry := xpsExportImage{uri: uri, width: w, height: h}
+	entry := xpsExportImage{uri: uri, viewboxW: vbW, viewboxH: vbH}
 	s.images[digest] = entry
 	return entry, nil
 }
@@ -140,7 +384,7 @@ func (s *xpsStreamSession) addRawImage(raw []byte, w, h int) (xpsExportImage, er
 // 返回: xpsExportImage 图像信息, error 编码或写入错误
 func (s *xpsStreamSession) addGoImage(img image.Image) (xpsExportImage, error) {
 	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
+	fw, fh := float64(b.Dx()), float64(b.Dy())
 	var buf bytes.Buffer
 	if s.compression.Mode == CompressionLossy && pdfImageOpaque(img) {
 		quality := s.compression.ImageQuality()
@@ -148,12 +392,12 @@ func (s *xpsStreamSession) addGoImage(img image.Image) (xpsExportImage, error) {
 			quality = 85
 		}
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err == nil {
-			return s.addRawImage(buf.Bytes(), w, h)
+			return s.addRawImage(buf.Bytes(), fw, fh)
 		}
 		buf.Reset()
 	}
 	if err := png.Encode(&buf, img); err != nil {
 		return xpsExportImage{}, err
 	}
-	return s.addRawImage(buf.Bytes(), w, h)
+	return s.addRawImage(buf.Bytes(), fw, fh)
 }

@@ -130,7 +130,7 @@ type renderLimiter struct {
 	waiters   []*renderWaiter
 }
 
-// nativeReader 在会话当前操作上下文或请求上下文中分块读取，不捕获已结束请求的上下文
+// nativeReader 在会话当前操作Context或请求Context中分块读取，不捕获已结束请求的Context
 type nativeReader struct {
 	engine *NativeEngine
 	ctx    context.Context
@@ -553,8 +553,8 @@ func awaitExport(fn platformValue, args ...any) error {
 	return err
 }
 
-// acquire 按优先级申请并行渲染槽位，支持上下文取消
-// 入参: ctx 取消上下文, priority 调度优先级
+// acquire 按优先级申请并行渲染槽位，支持Context取消
+// 入参: ctx 取消Context, priority 调度优先级
 // 返回: func() 槽位释放函数, error 取消错误
 func (l *renderLimiter) acquire(ctx context.Context, priority int) (func(), error) {
 	isLow := priority >= renderPriorityPreview
@@ -679,14 +679,60 @@ func (l *renderLimiter) dispatchLocked() {
 	}
 }
 
+// scrubNativeSecretBytes 清除原始原生调用参数中的口令与私钥字节缓冲
+// 入参: value 待清理参数值
+func scrubNativeSecretBytes(value any) {
+	switch v := value.(type) {
+	case []byte:
+		clear(v)
+	case map[string]any:
+		for _, field := range []string{"password", "key", "keyPassword"} {
+			if raw, ok := v[field].([]byte); ok {
+				clear(raw)
+			}
+		}
+		if nested, ok := v["credentials"]; ok {
+			scrubNativeSecretBytes(nested)
+		}
+	}
+}
+
+// scrubNativeCallSecrets 在敏感原生调用结束后清零原始参数承载的明文口令与私钥切片
+// 入参: name 命令名, args 原始调用参数列表
+func scrubNativeCallSecrets(name string, args []any) {
+	switch name {
+	case "ofdgoOpen":
+		if len(args) > 3 {
+			scrubNativeSecretBytes(args[3])
+		}
+	case "ofdgoOpenSource":
+		if len(args) > 2 {
+			scrubNativeSecretBytes(args[2])
+		}
+	case "ofdgoLoadImport":
+		if len(args) > 1 {
+			scrubNativeSecretBytes(args[1])
+		}
+	case "ofdgoSetEncryption", "ofdgoSaveSigned":
+		if len(args) > 0 {
+			scrubNativeSecretBytes(args[0])
+		}
+	case "ofdgoConvertFile":
+		if len(args) > 2 {
+			scrubNativeSecretBytes(args[2])
+		}
+	}
+}
+
 // Call 执行worker输入协议，返回ok/data/error，字节保持[]byte，emit不含请求id
-// 入参: ctx 取消上下文, name 原操作名, args worker参数, emit 同步进度通知
+// 入参: ctx 取消Context, name 原操作名, args worker参数, emit 同步进度通知
 // 返回: map[string]any 操作结果，宿主负责将二进制转换为资源句柄
 // nativeFile只接受授权标识，size以Resolve结果为准，不接受路径字符串或nativeData输出标识
 // 输出目标为nil时导出返回data.blob，批量返回data.files中的name、mime及file字节
 // 批量输出到非nil目标时必须同时提供ReserveOutput和CleanupOutput，避免误清理既有文件
 // 取消为协作式检查，不能抢占宿主阻塞的ReadAt、字体读取或加密库内部计算
 func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit func(any)) (result map[string]any) {
+	defer scrubNativeCallSecrets(name, args)
 	e.once.Do(func() {
 		e.gate = make(chan struct{}, 1)
 		e.renderSlots = newRenderLimiter(e.renderParallelism())
@@ -986,10 +1032,7 @@ func (e *NativeEngine) Close() error {
 	if e.pendingImport != nil {
 		err = errors.Join(err, e.pendingImport.Close())
 	}
-	if e.pendingImportEditor != nil {
-		err = errors.Join(err, e.pendingImportEditor.Close())
-	}
-	e.currentSession, e.pendingImport, e.pendingImportEditor, e.copiedObjects, e.copiedStyle = nil, nil, nil, nil, nil
+	e.currentSession, e.pendingImport, e.copiedObjects, e.copiedStyle = nil, nil, nil, nil
 	return err
 }
 
@@ -1034,8 +1077,9 @@ func (c *nativeCall) event(value map[string]any) {
 }
 
 // checkpoint 检查操作取消
+// 入参: _ 回调参数（忽略）
 // 返回: any 空结果, error 取消错误
-func (c *nativeCall) checkpoint(...any) (any, error) { return nil, c.ctx.Err() }
+func (c *nativeCall) checkpoint(_ ...any) (any, error) { return nil, c.ctx.Err() }
 
 // progress 创建标准进度回调
 // 入参: kind 事件类型, stage 阶段名, phased 是否包含子阶段
@@ -1569,7 +1613,7 @@ func (e *NativeEngine) canConcurrentRead(name string, args []any) bool {
 }
 
 // waitRenders 等待已开始的页面任务，取消等待不修改当前会话
-// 入参: ctx 等待上下文
+// 入参: ctx 等待Context
 // 返回: error 取消错误
 func (e *NativeEngine) waitRenders(ctx context.Context) error {
 	e.renderMu.Lock()
@@ -1586,8 +1630,8 @@ func (e *NativeEngine) waitRenders(ctx context.Context) error {
 	}
 }
 
-// beginReadTask 登记并发只读或渲染任务并绑定取消上下文，调用时已持有引擎门控
-// 入参: ctx 任务取消上下文
+// beginReadTask 登记并发只读或渲染任务并绑定取消Context，调用时已持有引擎门控
+// 入参: ctx 任务取消Context
 // 返回: uint64 任务编号
 func (e *NativeEngine) beginReadTask(ctx context.Context) uint64 {
 	e.ctxMu.Lock()
@@ -1668,7 +1712,7 @@ func (e *NativeEngine) renderParallelism() int {
 }
 
 // renderSession 复用独立只读会话，渐进同步代数落后时重绑阅读器与渲染器内部状态，调用时已持有引擎门控
-// 入参: ctx 渲染上下文
+// 入参: ctx 渲染Context
 // 返回: *session 渲染会话, error 准备错误
 func (e *NativeEngine) renderSession(ctx context.Context) (*session, error) {
 	source := e.currentSession
@@ -1721,7 +1765,7 @@ func (e *NativeEngine) renderSession(ctx context.Context) (*session, error) {
 }
 
 // newReadWorker 从主会话派生独立只读工作会话，共享只读页面内容与文字缓存
-// 入参: ctx 任务上下文, source 主会话
+// 入参: ctx 任务Context, source 主会话
 // 返回: *session 独立工作会话, error 派生错误
 func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*session, error) {
 	renderer, err := source.Renderer.Fork(ctx)
@@ -1761,7 +1805,7 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 }
 
 // acquireSourceGate 遵循pending.mu先于e.gate的单向锁序同时获取渐进外部文档锁和引擎门控
-// 入参: ctx 取消上下文, locked 当前是否持有门控
+// 入参: ctx 取消Context, locked 当前是否持有门控
 // 返回: *pendingSource 已锁定的渐进外部文档状态, bool 返回时是否持有门控, error 取消或关闭错误
 func (e *NativeEngine) acquireSourceGate(ctx context.Context, locked bool) (*pendingSource, bool, error) {
 	for {
@@ -1797,7 +1841,7 @@ func (e *NativeEngine) acquireSourceGate(ctx context.Context, locked bool) (*pen
 }
 
 // resetSourceNative 在持有渐进外部文档互斥锁的前提下获取引擎门控并排空并发读者后重建导入器与阅读快照
-// 入参: ctx 取消上下文, pending 渐进外部文档状态
+// 入参: ctx 取消Context, pending 渐进外部文档状态
 // 返回: *session 重建后的当前会话, error 重建或取消错误
 func (e *NativeEngine) resetSourceNative(ctx context.Context, pending *pendingSource) (*session, error) {
 	gateHeld := false
@@ -1856,7 +1900,7 @@ func (e *NativeEngine) resetSourceNative(ctx context.Context, pending *pendingSo
 }
 
 // prepareSourcePageNative 在引擎门控外按页转换渐进外部文档，仅在增量同步瞬间短暂持锁
-// 入参: ctx 取消上下文, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调
+// 入参: ctx 取消Context, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调
 // 返回: error 转换、同步或取消错误
 func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pendingSource, target *session, pageIndex int, emit func(any)) error {
 	pending.beginForeground()
@@ -1941,7 +1985,7 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 }
 
 // runConcurrentRender 在并行渲染池中渲染普通或渐进外部文档页面
-// 入参: ctx 取消上下文, args 调用参数, emit 进度回调
+// 入参: ctx 取消Context, args 调用参数, emit 进度回调
 // 返回: map[string]any 渲染结果
 func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit func(any)) (result map[string]any) {
 	defer func() {
@@ -2068,7 +2112,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 }
 
 // runLoadSource 在不阻塞并行渲染池的前提下分片转换渐进外部文档并在全部完成后切换完整会话
-// 入参: ctx 取消上下文, emit 进度回调
+// 入参: ctx 取消Context, emit 进度回调
 // 返回: map[string]any 加载状态与文档摘要
 func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (result map[string]any) {
 	defer func() {
@@ -2229,7 +2273,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 		}
 	}
-	editor, encodedWarnings, err := pending.importer.finish(ctx)
+	editor, encodedWarnings, err := finishPendingImport(ctx, pending.importer)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			pending.retry.Store(true)
@@ -2315,7 +2359,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 }
 
 // runDocumentInfo 在不排空并行渲染池的前提下执行文档详情验签或分批字体扫描
-// 入参: ctx 取消上下文, args 调用参数
+// 入参: ctx 取消Context, args 调用参数
 // 返回: map[string]any 文档信息结果
 func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result map[string]any) {
 	defer func() {
@@ -2431,7 +2475,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 }
 
 // runConcurrentRead 在已登记的独立只读工作会话上并发执行查询，不排空并行渲染池
-// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, current 主会话, worker 独立只读会话, taskID 任务编号
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, worker 独立只读会话, taskID 任务编号
 // 返回: map[string]any 查询结果
 func (e *NativeEngine) runConcurrentRead(ctx context.Context, name string, args []any, emit func(any), current, worker *session, taskID uint64) (result map[string]any) {
 	defer func() {
@@ -2551,7 +2595,7 @@ func (e *NativeEngine) readerContextErr() error {
 }
 
 // resolveNativeInput 解析原生二进制或授权句柄并包装分块取消读取器
-// 入参: ctx 调用上下文, value 输入字节或授权描述, bindContext 是否绑定本次请求上下文
+// 入参: ctx 调用Context, value 输入字节或授权描述, bindContext 是否绑定本次请求Context
 // 返回: io.ReaderAt 随机读取器, int64 数据大小, error 授权或读取错误
 func (e *NativeEngine) resolveNativeInput(ctx context.Context, value any, bindContext bool) (io.ReaderAt, int64, error) {
 	if err := ctx.Err(); err != nil {
@@ -2586,7 +2630,7 @@ func (e *NativeEngine) resolveNativeInput(ctx context.Context, value any, bindCo
 }
 
 // readBytes 分块读取完整资源并检查取消状态
-// 入参: ctx 调用上下文, value 资源参数
+// 入参: ctx 调用Context, value 资源参数
 // 返回: []byte 资源数据, error 读取错误
 func (e *NativeEngine) readBytes(ctx context.Context, value any) ([]byte, error) {
 	input, size, err := e.resolveNativeInput(ctx, value, true)

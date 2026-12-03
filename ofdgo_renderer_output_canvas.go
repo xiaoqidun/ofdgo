@@ -182,8 +182,8 @@ func buildPDFInfoDict(r *Renderer) (pdfgo.Dictionary, error) {
 	return dict, nil
 }
 
-// compilePDFPage 在独立协程或主协程中完成单页内容读取、单遍内容流生成与Flate预压缩
-// 入参: ctx 取消上下文, r 当前工作渲染器, session 共享PDF会话, page 页面描述, checkNav 是否检查页面导航, zw 复用zlib压缩器, zbuf 复用压缩缓冲
+// compilePDFPage 在独立Goroutine或主Goroutine中完成单页内容读取、单遍内容流生成与Flate预压缩
+// 入参: ctx 取消Context, r 当前工作渲染器, session 共享PDF会话, page 页面描述, checkNav 是否检查页面导航, zw 复用zlib压缩器, zbuf 复用压缩缓冲
 // 返回: pdfCompiledPage 编译结果, *zlib.Writer 复用压缩器
 func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession, page RenderDocumentPage, checkNav bool, zw *zlib.Writer, zbuf *bytes.Buffer) (pdfCompiledPage, *zlib.Writer) {
 	content, err := page.ReadContent(ctx, r.reader)
@@ -313,8 +313,8 @@ func canReusePDFBaseLoc(r *Renderer, page RenderDocumentPage) bool {
 	return true
 }
 
-// RenderSVG 使用canvas输出SVG，按模式保留资源和对象分组
-// 入参: ctx 取消上下文, r 渲染器, page 页面内容, writer 输出流, mode 资源模式
+// RenderSVG 使用默认后端输出SVG，按模式保留资源和对象分组
+// 入参: ctx 取消Context, r 渲染器, page 页面内容, writer 输出流, mode 资源模式
 // 返回: SVGResources 外部资源, error 错误信息
 func (DefaultBackend) RenderSVG(ctx context.Context, r *Renderer, page *PageContent, writer io.Writer, mode SVGMode) (SVGResources, error) {
 	if ctx == nil {
@@ -365,8 +365,8 @@ func (DefaultBackend) RenderSVG(ctx context.Context, r *Renderer, page *PageCont
 	}
 }
 
-// RenderEPS 使用canvas输出单页EPS
-// 入参: ctx 取消上下文, r 渲染器, page 页面内容, writer 输出流
+// RenderEPS 使用默认后端输出单页EPS
+// 入参: ctx 取消Context, r 渲染器, page 页面内容, writer 输出流
 // 返回: error 错误信息
 func (DefaultBackend) RenderEPS(ctx context.Context, r *Renderer, page *PageContent, writer io.Writer) error {
 	if ctx == nil {
@@ -404,7 +404,7 @@ func (DefaultBackend) RenderEPS(ctx context.Context, r *Renderer, page *PageCont
 }
 
 // RenderPDF 使用原生流式PDF写出器单遍多核并发导出PDF，支持Form复用、内容流去重与恒定内存写出
-// 入参: ctx 取消上下文, r 渲染器, pages 页面列表, writer 输出流, progress 页面处理进度
+// 入参: ctx 取消Context, r 渲染器, pages 页面列表, writer 输出流, progress 页面处理进度
 // 返回: error 错误信息
 func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
 	if ctx == nil {
@@ -550,9 +550,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	var cleanupForks []*Renderer
 	defer func() {
 		for _, forked := range cleanupForks {
-			if forked != nil && forked.reader != nil {
-				_ = forked.reader.Close()
-			}
+			_ = forked.Close()
 		}
 	}()
 	if workers > 1 && len(pages) > 1 {

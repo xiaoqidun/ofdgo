@@ -17,38 +17,34 @@ package ofdgo
 import (
 	"context"
 	"fmt"
-	"image"
 	"image/color"
 	"io"
 	"math"
-	"strings"
 
 	"github.com/tdewolff/canvas"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 )
 
-// XPSExportOptions 配置OFD导出XPS 1.0或OpenXPS的方言、流式交错策略与可选PrintTicket打印票据
-type XPSExportOptions struct {
-	Format                string
-	InterleaveBytes       int64
-	EarlyContentTypes     bool
-	JobPrintSettings      *xpsgo.PrintSettings
-	DocumentPrintSettings *xpsgo.PrintSettings
-	PagePrintSettings     func(pageIndex int) *xpsgo.PrintSettings
+// xpsExportOptions 配置OFD导出XPS 1.0或OpenXPS的方言、流式交错策略与字体保持策略
+type xpsExportOptions struct {
+	Format            string
+	EarlyContentTypes bool
+	KeepEmbeddedFonts bool
 }
 
 // xpsStreamSession 管理单次XPS或OpenXPS流式写出期间共享的字体与图像去重缓存
 type xpsStreamSession struct {
-	ctx         context.Context
-	writer      *xpsgo.StreamWriter
-	renderer    *Renderer
-	compression CompressionOptions
-	fonts       map[[32]byte]*xpsExportFont
-	images      map[[32]byte]xpsExportImage
-	docIndex    int
-	pageAnchors map[int][]xpsPageAnchor
-	anchorSeen  map[string]bool
+	ctx               context.Context
+	writer            *xpsgo.StreamWriter
+	renderer          *Renderer
+	compression       CompressionOptions
+	keepEmbeddedFonts bool
+	fonts             map[[32]byte]*xpsExportFont
+	images            map[[32]byte]xpsExportImage
+	pageAnchors       map[int][]xpsPageAnchor
+	anchorSeen        map[string]bool
+	err               error
 }
 
 // xpsPageAnchor 记录目标页面需注入的命名坐标锚点
@@ -64,11 +60,11 @@ type xpsExportFont struct {
 	resource *xpsgo.FontResource
 }
 
-// xpsExportImage 缓存已写入流式写出器的图像URI及其像素尺寸
+// xpsExportImage 缓存已写入流式写出器的图像URI与96DPI逻辑视图框尺寸
 type xpsExportImage struct {
-	uri    string
-	width  int
-	height int
+	uri      string
+	viewboxW float64
+	viewboxH float64
 }
 
 // xpsPageRenderer 实现canvas.Renderer并直接向xpsgo.Page追加矢量图元与隔离透明组
@@ -82,31 +78,20 @@ type xpsPageRenderer struct {
 	err        error
 }
 
-// xpsOutputFormat 将格式字符串解析为xpsgo.Format
-// 入参: format 格式标识xps、oxps或openxps
-// 返回: xpsgo.Format 方言枚举, error 不支持的格式错误
-func xpsOutputFormat(format string) (xpsgo.Format, error) {
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "", "xps":
-		return xpsgo.FormatXPS, nil
-	case "oxps", "openxps":
-		return xpsgo.FormatOpenXPS, nil
-	default:
-		return xpsgo.FormatUnknown, fmt.Errorf("unsupported XPS format %q", format)
-	}
-}
-
 // RenderXPS 按指定方言流式输出多页XPS 1.0或OpenXPS文档，保留文字、矢量、图像、书签、链接与元数据
-// 入参: ctx 取消上下文, r 渲染器, format 格式标识xps或oxps, pages 待输出页面列表, writer 输出流, progress 进度回调
+// 入参: ctx 取消Context, r 渲染器, format 格式标识xps或oxps, pages 待输出页面列表, writer 输出流, progress 进度回调
 // 返回: error 导出或取消错误
 func (DefaultBackend) RenderXPS(ctx context.Context, r *Renderer, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
-	return renderXPSPagesWithOptions(ctx, r, XPSExportOptions{Format: format}, pages, writer, progress)
+	return renderXPSPagesWithOptions(ctx, r, xpsExportOptions{Format: format, KeepEmbeddedFonts: r != nil && r.xpsKeepEmbeddedFonts}, pages, writer, progress)
 }
 
-// renderXPSPagesWithOptions 按导出选项与可选PrintTicket将单文档页面序列流式写出为XPS或OpenXPS
-// 入参: ctx 取消上下文, r 渲染器, options XPS导出选项, pages 页面列表, writer 输出流, progress 进度回调
+// renderXPSPagesWithOptions 按导出选项将单文档页面序列流式写出为XPS或OpenXPS
+// 入参: ctx 取消Context, r 渲染器, options XPS导出选项, pages 页面列表, writer 输出流, progress 进度回调
 // 返回: error 导出或取消错误
-func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options XPSExportOptions, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options xpsExportOptions, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -116,7 +101,7 @@ func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options XPSExpo
 	if len(pages) == 0 {
 		return fmt.Errorf("no pages found")
 	}
-	xpsFormat, err := xpsOutputFormat(options.Format)
+	xpsFormat, err := codecxps.OutputFormat(options.Format)
 	if err != nil {
 		return err
 	}
@@ -130,20 +115,16 @@ func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options XPSExpo
 	if err != nil {
 		return err
 	}
-	if options.JobPrintSettings != nil {
-		if _, err := sw.SetPrintTicket(ctx, "", options.JobPrintSettings); err != nil {
-			return err
-		}
-	}
 	session := &xpsStreamSession{
-		ctx:         ctx,
-		writer:      sw,
-		renderer:    r,
-		compression: r.compression,
-		fonts:       make(map[[32]byte]*xpsExportFont),
-		images:      make(map[[32]byte]xpsExportImage),
+		ctx:               ctx,
+		writer:            sw,
+		renderer:          r,
+		compression:       r.compression,
+		keepEmbeddedFonts: options.KeepEmbeddedFonts,
+		fonts:             make(map[[32]byte]*xpsExportFont),
+		images:            make(map[[32]byte]xpsExportImage),
 	}
-	if err := session.writeDocumentPages(ctx, r, options, pages, progress); err != nil {
+	if err := session.writeDocumentPages(ctx, r, pages, progress); err != nil {
 		return err
 	}
 	if !r.printing {
@@ -157,11 +138,10 @@ func renderXPSPagesWithOptions(ctx context.Context, r *Renderer, options XPSExpo
 // xpsStreamWriteOptions 根据OFD压缩策略与导出参数构造xpsgo.StreamWriteOptions
 // 入参: compression OFD压缩选项, options XPS导出选项
 // 返回: xpsgo.StreamWriteOptions 流式写出选项
-func xpsStreamWriteOptions(compression CompressionOptions, options XPSExportOptions) xpsgo.StreamWriteOptions {
+func xpsStreamWriteOptions(compression CompressionOptions, options xpsExportOptions) xpsgo.StreamWriteOptions {
 	swOpts := xpsgo.DefaultStreamWriteOptions()
 	swOpts.AutoDiscard = true
 	swOpts.Compact = true
-	swOpts.InterleaveBytes = options.InterleaveBytes
 	swOpts.EarlyContentTypes = options.EarlyContentTypes
 	switch compression.Mode {
 	case CompressionLossless, CompressionLossy:
@@ -173,20 +153,14 @@ func xpsStreamWriteOptions(compression CompressionOptions, options XPSExportOpti
 }
 
 // writeDocumentPages 在当前StreamWriter中开启一个固定文档并逐页写出全部内容与大纲
-// 入参: ctx 取消上下文, r 渲染器, options 导出选项, pages 页面列表, progress 进度回调
+// 入参: ctx 取消Context, r 渲染器, pages 页面列表, progress 进度回调
 // 返回: error 写出错误
-func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, options XPSExportOptions, pages []RenderDocumentPage, progress func(int, int) error) error {
+func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, pages []RenderDocumentPage, progress func(int, int) error) error {
 	docIdx, err := s.writer.BeginDocument(ctx)
 	if err != nil {
 		return err
 	}
-	s.docIndex = docIdx
 	docPart, _ := s.writer.DocumentPart(docIdx)
-	if options.DocumentPrintSettings != nil && docPart != "" {
-		if _, err := s.writer.SetPrintTicket(ctx, docPart, options.DocumentPrintSettings); err != nil {
-			return err
-		}
-	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
@@ -200,8 +174,12 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 	}
 	s.pageAnchors = make(map[int][]xpsPageAnchor)
 	s.anchorSeen = make(map[string]bool)
+	var cachedLinks map[int][]PageLink
 	if !r.printing {
-		s.collectNavigationAnchors(ctx, r, docIdx, pages, pageIDToIndex)
+		cachedLinks, err = s.collectNavigationAnchors(ctx, r, docIdx, pages, pageIDToIndex)
+		if err != nil {
+			return err
+		}
 	}
 	pageParts := make([]string, len(pages))
 	for i := range pages {
@@ -224,28 +202,24 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			widthMM:  pages[i].Box.W,
 			heightMM: pages[i].Box.H,
 		}
-		if err := r.renderCanvasContext(canvas.NewContext(pr), content); err != nil {
+		if err := r.renderCanvasPageToContext(canvas.NewContext(pr), content, !r.transparentBackground); err != nil {
 			return fmt.Errorf("failed to render XPS page %d: %w", i+1, err)
 		}
 		if pr.err != nil {
 			return fmt.Errorf("failed to render XPS page %d: %w", i+1, pr.err)
 		}
+		if s.err != nil {
+			return fmt.Errorf("failed to render XPS page %d: %w", i+1, s.err)
+		}
 		if !r.printing {
 			s.appendPageAnchors(xpsPage, i)
-			s.appendPageLinks(ctx, r, content, xpsPage, docIdx, docPart, pages, pageIDToIndex)
+			s.appendPageLinks(cachedLinks[i], xpsPage, docIdx, docPart, pages, pageIDToIndex)
 		}
 		pagePart, err := s.writer.AddPage(ctx, xpsPage)
 		if err != nil {
 			return fmt.Errorf("failed to write XPS page %d: %w", i+1, err)
 		}
 		pageParts[i] = pagePart
-		if options.PagePrintSettings != nil {
-			if pageSettings := options.PagePrintSettings(i); pageSettings != nil {
-				if _, err := s.writer.SetPrintTicket(ctx, pagePart, pageSettings); err != nil {
-					return err
-				}
-			}
-		}
 		pages[i].Content = nil
 		if progress != nil {
 			if err := progress(i+1, len(pages)); err != nil {
@@ -329,11 +303,7 @@ func (r *xpsPageRenderer) emitFillPath(path *canvas.Path, paint canvas.Paint, ru
 		}
 		return
 	}
-	brush, err := r.buildXPSBrush(paint, m, geo)
-	if err != nil {
-		r.err = err
-		return
-	}
+	brush := r.buildXPSBrush(paint, m)
 	if brush == nil {
 		return
 	}
@@ -342,7 +312,7 @@ func (r *xpsPageRenderer) emitFillPath(path *canvas.Path, paint canvas.Paint, ru
 	r.appendElement(p)
 }
 
-// emitStrokePath 将单次描边路径输出为XPS Path，非均匀变换或渐变描边自动展开为轮廓
+// emitStrokePath 将单次描边路径输出为XPS Path，非均匀变换自动展开为轮廓
 // 入参: path 源路径, style 描边样式, m 变换矩阵
 func (r *xpsPageRenderer) emitStrokePath(path *canvas.Path, style canvas.Style, m canvas.Matrix) {
 	sx := math.Hypot(m[0][0], m[1][0])
@@ -351,9 +321,9 @@ func (r *xpsPageRenderer) emitStrokePath(path *canvas.Path, style canvas.Style, 
 	if !uniform || style.StrokeWidth <= 0 {
 		options := canvasStrokeOptions(style.StrokeWidth, style.StrokeCapper, style.StrokeJoiner, canvas.Tolerance)
 		if len(style.Dashes) > 0 {
-			if offset, dashes := normalizeCanvasDash(style.DashOffset, style.Dashes); len(dashes) > 0 {
+			if offset, dashes := normalizeDashPattern(style.DashOffset, style.Dashes); len(dashes) > 0 {
 				options.DashOffset, options.Dashes = canvas.ScaleDash(style.StrokeWidth, offset, dashes)
-				options.DashOffset, options.Dashes = normalizeCanvasDash(options.DashOffset, options.Dashes)
+				options.DashOffset, options.Dashes = normalizeDashPattern(options.DashOffset, options.Dashes)
 			}
 		}
 		geomBackend, err := r.session.renderer.Geometry()
@@ -379,11 +349,7 @@ func (r *xpsPageRenderer) emitStrokePath(path *canvas.Path, style canvas.Style, 
 	for i := range geo.Figures {
 		geo.Figures[i].IsFilled = false
 	}
-	brush, err := r.buildXPSBrush(style.Stroke, m, geo)
-	if err != nil {
-		r.err = err
-		return
-	}
+	brush := r.buildXPSBrush(style.Stroke, m)
 	if brush == nil {
 		return
 	}
@@ -404,36 +370,37 @@ func (r *xpsPageRenderer) emitStrokePath(path *canvas.Path, style canvas.Style, 
 	if miter > 0 {
 		p.StrokeMiterLimit = miter
 	}
-	if len(style.Dashes) > 0 && style.StrokeWidth > 0 {
-		dashes := make([]float64, len(style.Dashes))
-		for i, d := range style.Dashes {
-			dashes[i] = max(0, d/style.StrokeWidth)
-		}
-		p.StrokeDashArray = dashes
-		if style.DashOffset != 0 {
-			p.StrokeDashOffset = style.DashOffset / style.StrokeWidth
+	if len(style.Dashes) > 0 {
+		if offset, dashes := normalizeDashPattern(style.DashOffset, style.Dashes); len(dashes) > 0 {
+			if len(dashes)%2 == 1 {
+				dashes = append(dashes, dashes...)
+			}
+			p.StrokeDashArray = dashes
+			if offset != 0 {
+				p.StrokeDashOffset = offset
+			}
 		}
 	}
 	r.appendElement(p)
 }
 
-// buildXPSBrush 将canvas.Paint转换为XPS Brush，网格渐变自动光栅化为裁剪ImageBrush
-// 入参: paint 画刷, m 变换矩阵, geo 目标几何（用于网格包围盒采样）
-// 返回: *xpsgo.Brush XPS画刷, error 构建错误
-func (r *xpsPageRenderer) buildXPSBrush(paint canvas.Paint, m canvas.Matrix, geo *xpsgo.Geometry) (*xpsgo.Brush, error) {
+// buildXPSBrush 将canvas.Paint转换为XPS Brush
+// 入参: paint 画刷, m 变换矩阵
+// 返回: *xpsgo.Brush XPS画刷
+func (r *xpsPageRenderer) buildXPSBrush(paint canvas.Paint, m canvas.Matrix) *xpsgo.Brush {
 	if paint.Gradient != nil {
-		return r.buildXPSGradientBrush(paint.Gradient, m, geo)
+		return r.buildXPSGradientBrush(paint.Gradient, m)
 	}
 	if paint.Color.A == 0 {
-		return nil, nil
+		return nil
 	}
-	return xpsgo.SolidBrush(unpremultiplyRGBA(paint.Color)), nil
+	return xpsgo.SolidBrush(unpremultiplyRGBA(paint.Color))
 }
 
-// buildXPSGradientBrush 将线性、径向或网格渐变转换为XPS画刷
-// 入参: grad canvas渐变, m 变换矩阵, geo 目标几何
-// 返回: *xpsgo.Brush XPS画刷, error 构建错误
-func (r *xpsPageRenderer) buildXPSGradientBrush(grad canvas.Gradient, m canvas.Matrix, geo *xpsgo.Geometry) (*xpsgo.Brush, error) {
+// buildXPSGradientBrush 将线性或同心径向渐变转换为XPS画刷
+// 入参: grad canvas渐变, m 变换矩阵
+// 返回: *xpsgo.Brush XPS画刷
+func (r *xpsPageRenderer) buildXPSGradientBrush(grad canvas.Gradient, m canvas.Matrix) *xpsgo.Brush {
 	toXPS := func(pt canvas.Point) xpsgo.Point {
 		tp := m.Dot(pt)
 		return xpsgo.Point{X: tp.X * codecxps.UnitPerMM, Y: (r.heightMM - tp.Y) * codecxps.UnitPerMM}
@@ -458,166 +425,82 @@ func (r *xpsPageRenderer) buildXPSGradientBrush(grad canvas.Gradient, m canvas.M
 		b.Transform = &mat
 		return b
 	}
+	reverseXPSStops := func(stops []xpsgo.GradientStop) []xpsgo.GradientStop {
+		rev := make([]xpsgo.GradientStop, len(stops))
+		for i, stop := range stops {
+			rev[len(stops)-1-i] = xpsgo.GradientStop{
+				Offset: clampUnit(1.0 - stop.Offset),
+				Color:  stop.Color,
+			}
+		}
+		return rev
+	}
+	remapConcentricStops := func(stops []xpsgo.GradientStop, r0Ratio float64) []xpsgo.GradientStop {
+		out := make([]xpsgo.GradientStop, 0, len(stops)+1)
+		out = append(out, xpsgo.GradientStop{Offset: 0, Color: stops[0].Color})
+		for _, stop := range stops {
+			out = append(out, xpsgo.GradientStop{
+				Offset: clampUnit(r0Ratio + stop.Offset*(1.0-r0Ratio)),
+				Color:  stop.Color,
+			})
+		}
+		return out
+	}
+	buildRadialWithInner := func(c0, c1 canvas.Point, r0, r1 float64, stops []xpsgo.GradientStop, spread xpsgo.SpreadMethod) (*xpsgo.Brush, bool) {
+		if r0 > r1 {
+			c0, c1 = c1, c0
+			r0, r1 = r1, r0
+			stops = reverseXPSStops(stops)
+		}
+		if r1 <= 1e-6 {
+			return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: 1, Color: stops[len(stops)-1].Color}, true
+		}
+		if r0 > 1e-6 {
+			if math.Hypot(c1.X-c0.X, c1.Y-c0.Y) > 1e-6 {
+				return nil, false
+			}
+			r0Ratio := clampUnit(r0 / r1)
+			stops = remapConcentricStops(stops, r0Ratio)
+		}
+		b := buildRadial(c1, c0, r1, stops)
+		b.SpreadMethod = spread
+		return b, true
+	}
 	switch src := grad.(type) {
 	case *canvas.LinearGradient:
 		stops := canvasStopsToXPS(src.Grad)
 		if len(stops) == 0 {
-			return nil, nil
+			return nil
 		}
-		return xpsgo.LinearGradientBrush(toXPS(src.Start), toXPS(src.End), stops), nil
+		sx := math.Hypot(m[0][0], m[1][0])
+		sy := math.Hypot(m[0][1], m[1][1])
+		conformal := sx > 1e-12 && sy > 1e-12 && math.Abs(sx-sy) <= 1e-4*max(sx, sy) && math.Abs(m[0][0]*m[0][1]+m[1][0]*m[1][1]) <= 1e-4*sx*sy
+		if conformal {
+			return xpsgo.LinearGradientBrush(toXPS(src.Start), toXPS(src.End), stops)
+		}
+		b := xpsgo.LinearGradientBrush(xpsgo.Point{X: src.Start.X, Y: src.Start.Y}, xpsgo.Point{X: src.End.X, Y: src.End.Y}, stops)
+		mat := xpsgo.Matrix{
+			A: m[0][0] * codecxps.UnitPerMM,
+			B: -m[1][0] * codecxps.UnitPerMM,
+			C: m[0][1] * codecxps.UnitPerMM,
+			D: -m[1][1] * codecxps.UnitPerMM,
+			E: m[0][2] * codecxps.UnitPerMM,
+			F: (r.heightMM - m[1][2]) * codecxps.UnitPerMM,
+		}
+		b.Transform = &mat
+		return b
 	case *canvas.RadialGradient:
 		stops := canvasStopsToXPS(src.Grad)
 		if len(stops) == 0 {
-			return nil, nil
+			return nil
 		}
-		return buildRadial(src.C1, src.C0, src.R1, stops), nil
-	case rasterGradientCanvas:
-		if src.gradient == nil {
-			return nil, nil
+		if b, ok := buildRadialWithInner(src.C0, src.C1, src.R0, src.R1, stops, xpsgo.SpreadPad); ok {
+			return b
 		}
-		if src.gradient.Kind == RasterMesh || src.gradient.Sample != nil {
-			return r.rasterizeGradientToBrush(src.gradient, m, geo)
-		}
-		stops := colorStopsToXPS(src.gradient.Stops)
-		if len(stops) == 0 {
-			return nil, nil
-		}
-		spread := xpsgo.SpreadPad
-		if src.gradient.Spread != nil {
-			switch src.gradient.Spread.MapType {
-			case "Repeat":
-				spread = xpsgo.SpreadRepeat
-			case "Reflect":
-				spread = xpsgo.SpreadReflect
-			}
-		}
-		if src.gradient.Kind == RasterLinear {
-			s := canvas.Point{X: src.gradient.Start.X, Y: src.gradient.Start.Y}
-			e := canvas.Point{X: src.gradient.End.X, Y: src.gradient.End.Y}
-			b := xpsgo.LinearGradientBrush(toXPS(s), toXPS(e), stops)
-			b.SpreadMethod = spread
-			return b, nil
-		}
-		if src.gradient.Kind == RasterRadial && src.gradient.R0 <= 1e-6 {
-			c0 := canvas.Point{X: src.gradient.Start.X, Y: src.gradient.Start.Y}
-			c1 := canvas.Point{X: src.gradient.End.X, Y: src.gradient.End.Y}
-			b := buildRadial(c1, c0, src.gradient.R1, stops)
-			b.SpreadMethod = spread
-			return b, nil
-		}
-		return r.rasterizeGradientToBrush(src.gradient, m, geo)
+		return nil
 	default:
-		return nil, nil
+		return nil
 	}
-}
-
-// rasterizeGradientToBrush 将网格渐变或双圆径向渐变光栅采样为精确包围盒的XPS ImageBrush
-// 入参: g 光栅渐变定义, m 变换矩阵, geo 目标几何
-// 返回: *xpsgo.Brush XPS图像画刷, error 采样或编码错误
-func (r *xpsPageRenderer) rasterizeGradientToBrush(g *RasterGradient, m canvas.Matrix, geo *xpsgo.Geometry) (*xpsgo.Brush, error) {
-	bounds, ok := codecxps.GeometryBounds(geo, codecxps.Identity())
-	if !ok || bounds.Width <= 1e-6 || bounds.Height <= 1e-6 {
-		return nil, nil
-	}
-	dpi := max(96.0, r.session.renderer.dpi)
-	if r.session.compression.Mode == CompressionLossy && r.session.compression.ImageDPI() > 0 {
-		dpi = min(dpi, float64(r.session.compression.ImageDPI()))
-	}
-	pxW := max(1, min(4096, int(math.Ceil(bounds.Width*dpi/96.0))))
-	pxH := max(1, min(4096, int(math.Ceil(bounds.Height*dpi/96.0))))
-	invM := m.Inv()
-	img := image.NewNRGBA(image.Rect(0, 0, pxW, pxH))
-	var sampler *MeshSampler
-	if g.Kind == RasterMesh && g.Mesh != nil {
-		sampler = g.Mesh.NewSampler()
-	}
-	for py := range pxH {
-		yXPS := bounds.Y + (float64(py)+0.5)*bounds.Height/float64(pxH)
-		yMM := r.heightMM - yXPS*codecxps.MMPerUnit
-		for px := range pxW {
-			xXPS := bounds.X + (float64(px)+0.5)*bounds.Width/float64(pxW)
-			xMM := xXPS * codecxps.MMPerUnit
-			local := invM.Dot(canvas.Point{X: xMM, Y: yMM})
-			var c color.RGBA
-			if sampler != nil {
-				c = sampler.At(local.X, local.Y)
-			} else {
-				c = sampleRasterGradientPoint(g, local.X, local.Y)
-			}
-			img.SetNRGBA(px, py, unpremultiplyRGBA(c))
-		}
-	}
-	info, err := r.session.addGoImage(img)
-	if err != nil {
-		return nil, err
-	}
-	vb := xpsgo.Rect{Width: float64(info.width), Height: float64(info.height)}
-	return xpsgo.ImageBrush(info.uri, vb, bounds), nil
-}
-
-// sampleRasterGradientPoint 计算局部点在轴向或双圆径向渐变中的颜色采样
-// 入参: g 渐变模型, x, y 局部坐标
-// 返回: color.RGBA 预乘RGBA颜色
-func sampleRasterGradientPoint(g *RasterGradient, x, y float64) color.RGBA {
-	t := 0.0
-	if g.Kind == RasterLinear {
-		dx, dy := g.End.X-g.Start.X, g.End.Y-g.Start.Y
-		l2 := dx*dx + dy*dy
-		if l2 > 1e-12 {
-			t = ((x-g.Start.X)*dx + (y-g.Start.Y)*dy) / l2
-		}
-	} else {
-		dist := math.Hypot(x-g.End.X, y-g.End.Y)
-		denom := g.R1 - g.R0
-		if math.Abs(denom) > 1e-12 {
-			t = (dist - g.R0) / denom
-		}
-	}
-	if g.Spread != nil {
-		switch g.Spread.MapType {
-		case "Repeat":
-			t = t - math.Floor(t)
-		case "Reflect":
-			p := math.Mod(math.Abs(t), 2)
-			if p > 1 {
-				t = 2 - p
-			} else {
-				t = p
-			}
-		default:
-			t = clampUnit(t)
-		}
-	} else {
-		t = clampUnit(t)
-	}
-	if g.Sample != nil {
-		return g.Sample(t)
-	}
-	if len(g.Stops) == 0 {
-		return color.RGBA{}
-	}
-	if t <= g.Stops[0].Offset {
-		return g.Stops[0].Color
-	}
-	last := g.Stops[len(g.Stops)-1]
-	if t >= last.Offset {
-		return last.Color
-	}
-	for i := 1; i < len(g.Stops); i++ {
-		a, b := g.Stops[i-1], g.Stops[i]
-		if t <= b.Offset {
-			span := b.Offset - a.Offset
-			f := 0.0
-			if span > 1e-12 {
-				f = (t - a.Offset) / span
-			}
-			lerp := func(u, v uint8) uint8 {
-				return uint8(math.Round(float64(u)*(1-f) + float64(v)*f))
-			}
-			return color.RGBA{R: lerp(a.Color.R, b.Color.R), G: lerp(a.Color.G, b.Color.G), B: lerp(a.Color.B, b.Color.B), A: lerp(a.Color.A, b.Color.A)}
-		}
-	}
-	return last.Color
 }
 
 // canvasPathToXPSGeometry 将canvas.Path经矩阵变换并翻转Y轴转换为XPS Geometry
@@ -688,22 +571,8 @@ func canvasStopsToXPS(stops canvas.Grad) []xpsgo.GradientStop {
 	return out
 }
 
-// colorStopsToXPS 将OFD内部ColorStop切片转换为XPS GradientStop列表
-// 入参: stops 颜色停靠点
-// 返回: []xpsgo.GradientStop XPS色标
-func colorStopsToXPS(stops []ColorStop) []xpsgo.GradientStop {
-	out := make([]xpsgo.GradientStop, 0, len(stops))
-	for _, s := range stops {
-		out = append(out, xpsgo.GradientStop{
-			Offset: clampUnit(s.Offset),
-			Color:  xpsgo.SolidBrush(unpremultiplyRGBA(s.Color)).Color,
-		})
-	}
-	return out
-}
-
 // canvasCapToXPS 将canvas线帽类型映射为XPS LineCap
-// 入参: capper canvas线帽接口
+// 入参: capper canvas线帽Interface
 // 返回: xpsgo.LineCap XPS线帽
 func canvasCapToXPS(capper canvas.Capper) xpsgo.LineCap {
 	switch capper.(type) {
@@ -717,7 +586,7 @@ func canvasCapToXPS(capper canvas.Capper) xpsgo.LineCap {
 }
 
 // canvasJoinToXPS 将canvas连接类型映射为XPS LineJoin及斜接上限
-// 入参: joiner canvas连接接口
+// 入参: joiner canvas连接Interface
 // 返回: xpsgo.LineJoin XPS连接样式, float64 斜接上限
 func canvasJoinToXPS(joiner canvas.Joiner) (xpsgo.LineJoin, float64) {
 	switch j := joiner.(type) {

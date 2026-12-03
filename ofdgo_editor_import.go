@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -43,6 +44,34 @@ type ObjectImportOptions struct {
 	DX, DY         float64
 	AllowDecrypted bool
 	OnProgress     func(stage string, completed, total int) error
+}
+
+// ExternalImportOptions 配置跨格式外部输入（OFD、PDF、XPS或OpenXPS）的识别、解密与导入选项
+// Input为空时自动识别输入格式；DocumentIndex用于按页导入时指定目标文档，按文档导入时自动保留全包全部文档
+// Credentials同时用于受保护OFD与PDF解密，PasswordUTF8控制PDF口令的UTF-8标准编码
+// Compatibility同时作用于格式识别、OFD阅读与渲染兼容控制，零值严格遵循标准
+type ExternalImportOptions struct {
+	Input            string
+	Credentials      *Credentials
+	PasswordUTF8     bool
+	DocumentIndex    int
+	Strict           bool
+	RasterDPI        float64
+	Compatibility    CompatibilityOptions
+	Compression      CompressionOptions
+	Resources        *Resources
+	Backends         *RenderBackends
+	ReaderOptions    []ReaderOption
+	RendererOptions  []RendererOption
+	ResolveFile      PDFFileResolver
+	ResolveReference PDFReferenceResolver
+	Pages            PageImportOptions
+	Documents        DocumentImportOptions
+}
+
+// externalImportCloser 合并释放跨格式导入产生的临时编辑器及外部关闭器
+type externalImportCloser struct {
+	closers []io.Closer
 }
 
 // editorImportEntry 资源或关联索引节点及其来源
@@ -144,7 +173,7 @@ func editorImportText(data []byte, node *editorXML) string {
 }
 
 // mergeImportIndex 向原索引追加条目，不移动原条目的相对路径基准
-// 入参: ctx 取消上下文, reader 目标输入包, files 新条目, loc 原索引, fallback 新索引路径, rootName 根节点名称, entries 新条目
+// 入参: ctx 取消Context, reader 目标输入包, files 新条目, loc 原索引, fallback 新索引路径, rootName 根节点名称, entries 新条目
 // 返回: string 索引绝对路径, error 错误信息
 func mergeImportIndex(ctx context.Context, reader *Reader, files map[string][]byte, loc, fallback, rootName string, entries []byte) (string, error) {
 	name := fallback
@@ -233,7 +262,7 @@ func collectImportedSignatureFiles(listPath string, entries []byte, files map[st
 }
 
 // syncVersionSignatureManifest 将导入的签章列表与签章文件同步登记到当前版本FileList
-// 入参: ctx 取消上下文, baseReader 原阅读器, parts 版本隔离后的修改集, replaceFrom 需替换的旧签名列表路径, listPath 目标签名列表路径, sigFiles 导入的签章文件列表
+// 入参: ctx 取消Context, baseReader 原阅读器, parts 版本隔离后的修改集, replaceFrom 需替换的旧签名列表路径, listPath 目标签名列表路径, sigFiles 导入的签章文件列表
 // 返回: bool 版本清单是否实际更新, error 读取或编码错误
 func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts map[string][]byte, replaceFrom, listPath string, sigFiles []string) (bool, error) {
 	verLoc := baseReader.resolvePackagePath(baseReader.versionInfo.Location)
@@ -282,9 +311,18 @@ func (e *Editor) ImportObjects(source *Editor, sourcePage int, ids []string, pag
 }
 
 // ImportObjectsContext 迁移对象及资源，取消时不提交修改或撤销记录
-// 入参: ctx 取消上下文, source 来源编辑器, sourcePage 来源页, ids 对象标识, page 目标页, options 迁移选项
+// 入参: ctx 取消Context, source 来源编辑器, sourcePage 来源页, ids 对象标识, page 目标页, options 迁移选项
 // 返回: []string 新对象标识, error 校验、迁移或取消错误
 func (e *Editor) ImportObjectsContext(ctx context.Context, source *Editor, sourcePage int, ids []string, page int, options ObjectImportOptions) ([]string, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if source == nil {
+		return nil, fmt.Errorf("missing source")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	objects, _, err := e.importSelection(ctx, source, sourcePage, ids, nil, page, options, true)
 	return objects, err
 }
@@ -296,8 +334,8 @@ func (e *Editor) ImportSelection(source *Reader, page int, options ObjectImportO
 	return e.ImportSelectionContext(context.Background(), source, page, options)
 }
 
-// ImportSelectionContext 带取消上下文导入独立单页选区包，重映射对象和资源标识，一次撤销恢复全部
-// 入参: ctx 取消上下文, source 单页选区阅读器, page 目标页, options 位移及导入配置
+// ImportSelectionContext 带取消Context导入独立单页选区包，重映射对象和资源标识，一次撤销恢复全部
+// 入参: ctx 取消Context, source 单页选区阅读器, page 目标页, options 位移及导入配置
 // 返回: []string 正文标识, []string 注解标识, error 校验、迁移或取消错误
 func (e *Editor) ImportSelectionContext(ctx context.Context, source *Reader, page int, options ObjectImportOptions) ([]string, []string, error) {
 	if e == nil {
@@ -366,7 +404,7 @@ func (e *Editor) ImportPagesWithOptions(source *Reader, indexes []int, at int, o
 
 // ImportPagesContext 导入页面及关联资源，取消检查覆盖共享资源隔离和版本清单更新
 // 取消时不提交页面、目录或撤销记录，其他行为与ImportPagesWithOptions相同
-// 入参: ctx 取消上下文, source 来源阅读器, indexes 来源页索引, at 插入位置, options 导入选项
+// 入参: ctx 取消Context, source 来源阅读器, indexes 来源页索引, at 插入位置, options 导入选项
 // 返回: []string 新页面标识, error 校验、导入或取消错误
 func (e *Editor) ImportPagesContext(ctx context.Context, source *Reader, indexes []int, at int, options PageImportOptions) ([]string, error) {
 	if e == nil {
@@ -385,6 +423,241 @@ func (e *Editor) ImportPagesContext(ctx context.Context, source *Reader, indexes
 		return nil, ErrEncryptionPolicyRequired
 	}
 	return e.importPages(ctx, source, indexes, at, false, options)
+}
+
+// Close 按逆序释放跨格式导入持有的全部临时关闭资源并汇总错误
+// 返回: error 关闭错误
+func (c *externalImportCloser) Close() error {
+	var err error
+	for i := len(c.closers) - 1; i >= 0; i-- {
+		if c.closers[i] != nil {
+			err = errors.Join(err, c.closers[i].Close())
+		}
+	}
+	c.closers = nil
+	return err
+}
+
+// OpenImportSource 自动识别并打开OFD、PDF、XPS或OpenXPS输入源为只读Reader供页面或文档导入
+// 关闭返回的Reader时会自动释放中间编辑器与通过WithCloser托管的外部资源
+// 入参: ctx 取消Context, input 外部文档输入, options 外部导入选项
+// 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
+func OpenImportSource(ctx context.Context, input *Input, options ExternalImportOptions) (*Reader, error) {
+	return openImportSource(ctx, input, options, false)
+}
+
+// openImportSource 自动识别并打开外部输入源为只读Reader，extractSingle为true时对多文档XPS仅提取目标文档
+// 入参: ctx 取消Context, input 外部文档输入, options 外部导入选项, extractSingle 是否仅提取单个目标文档
+// 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
+func openImportSource(ctx context.Context, input *Input, options ExternalImportOptions, extractSingle bool) (*Reader, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if input == nil || input.Size() <= 0 {
+		return nil, fmt.Errorf("empty document input")
+	}
+	if err := options.Compatibility.Validate(); err != nil {
+		return nil, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return nil, err
+	}
+	if options.DocumentIndex < 0 {
+		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
+	}
+	var parsedReaderOpts readerOptions
+	for _, opt := range options.ReaderOptions {
+		if opt != nil {
+			opt(&parsedReaderOpts)
+		}
+	}
+	defer func() {
+		for i := range parsedReaderOpts.credentials {
+			clear(parsedReaderOpts.credentials[i].Password)
+		}
+	}()
+	effectiveCompat := options.Compatibility
+	if parsedReaderOpts.compatibility != (CompatibilityOptions{}) {
+		effectiveCompat = parsedReaderOpts.compatibility
+	}
+	if err := effectiveCompat.Validate(); err != nil {
+		return nil, err
+	}
+	effectiveResources := options.Resources
+	if effectiveResources == nil {
+		effectiveResources = parsedReaderOpts.resources
+	}
+	format := strings.ToLower(strings.TrimSpace(options.Input))
+	if format == "" {
+		probeInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: input.Size()}
+		var err error
+		format, err = detectFormatContext(ctx, probeInput, effectiveCompat)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if format == "openxps" {
+		format = "oxps"
+	}
+	switch format {
+	case "ofd":
+		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+4)
+		if options.Credentials != nil {
+			readerOpts = append(readerOpts, WithCredentials(*options.Credentials))
+		}
+		if effectiveCompat != (CompatibilityOptions{}) {
+			readerOpts = append(readerOpts, WithCompatibility(effectiveCompat))
+		}
+		readerOpts = append(readerOpts, options.ReaderOptions...)
+		if options.Resources != nil {
+			readerOpts = append(readerOpts, WithResources(options.Resources))
+		}
+		if options.DocumentIndex > 0 {
+			readerOpts = append(readerOpts, WithDocumentIndex(options.DocumentIndex))
+		}
+		return NewReaderContext(ctx, input, readerOpts...)
+	case "pdf", "xps", "oxps":
+		if format == "pdf" && options.DocumentIndex != 0 {
+			return nil, fmt.Errorf("PDF input does not support document index")
+		}
+		rendererOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
+		if effectiveCompat != (CompatibilityOptions{}) {
+			rendererOpts = append(rendererOpts, WithRenderCompatibility(effectiveCompat))
+		}
+		rendererOpts = append(rendererOpts, options.RendererOptions...)
+		if options.Backends != nil {
+			rendererOpts = append(rendererOpts, WithRenderBackends(*options.Backends))
+		}
+		var password []byte
+		if options.Credentials != nil && options.Credentials.Password != nil {
+			password = options.Credentials.Password
+		} else {
+			for _, cred := range parsedReaderOpts.credentials {
+				if cred.Password != nil {
+					password = cred.Password
+					break
+				}
+			}
+		}
+		importOpts := ImportOptions{
+			Resources:        effectiveResources,
+			Input:            format,
+			DocumentIndex:    options.DocumentIndex,
+			ExtractDocument:  extractSingle || options.DocumentIndex > 0,
+			Password:         password,
+			PasswordUTF8:     options.PasswordUTF8,
+			RendererOptions:  rendererOpts,
+			Strict:           options.Strict,
+			RasterDPI:        options.RasterDPI,
+			Compression:      options.Compression,
+			ResolveFile:      options.ResolveFile,
+			ResolveReference: options.ResolveReference,
+		}
+		pending, err := NewImport(ctx, input, importOpts)
+		if err != nil {
+			return nil, err
+		}
+		defer pending.Close()
+		sourceEncrypted := false
+		if pdfSession, ok := pending.session.(*pdfImport); ok && pdfSession.importer != nil && pdfSession.importer.reader != nil && pdfSession.importer.reader.Encryption() != nil {
+			sourceEncrypted = true
+		}
+		importEditor, _, err := pending.Finish(ctx)
+		if err != nil {
+			return nil, err
+		}
+		reader, err := importEditor.Reader(ctx)
+		if err != nil {
+			_ = importEditor.Close()
+			return nil, err
+		}
+		if sourceEncrypted {
+			reader.encryption = newEncryptionState(EncryptionInfo{Encrypted: true, PolicyRequired: true}, nil, nil)
+		}
+		closers := make([]io.Closer, 0, 3)
+		if parsedReaderOpts.closer != nil {
+			closers = append(closers, parsedReaderOpts.closer)
+		}
+		if reader.closer != nil {
+			closers = append(closers, reader.closer)
+		}
+		closers = append(closers, importEditor)
+		reader.closer = &externalImportCloser{closers: closers}
+		return reader, nil
+	default:
+		return nil, fmt.Errorf("unsupported import format: %s", format)
+	}
+}
+
+// mergeExternalImportOptions 将编辑器自身的兼容选项、资源池、渲染后端与字体源合并至外部导入选项
+// 入参: options 调用方外部导入选项
+// 返回: ExternalImportOptions 合并后的外部导入选项
+func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) ExternalImportOptions {
+	merged := options
+	merged.Compatibility = mergeCompatibility(options.Compatibility, e.compatibility)
+	if merged.Resources == nil {
+		merged.Resources = e.runtimeResources
+	}
+	var editorRenderOpts []RendererOption
+	if merged.Backends == nil && (e.backends.FontResources != nil || e.backends.Fonts != nil || e.backends.Geometry != nil || e.backends.Compiler != nil || e.backends.Raster != nil || e.backends.SVG != nil || e.backends.PDF != nil || e.backends.EPS != nil || e.backends.XPS != nil) {
+		editorRenderOpts = append(editorRenderOpts, WithRenderBackends(e.backends))
+	}
+	if len(e.fontDirs) > 0 {
+		editorRenderOpts = append(editorRenderOpts, WithFontDirs(slices.Clone(e.fontDirs)...))
+	}
+	if len(e.fontFS) > 0 {
+		editorRenderOpts = append(editorRenderOpts, WithFontFS(slices.Clone(e.fontFS)...))
+	}
+	if len(editorRenderOpts) > 0 {
+		merged.RendererOptions = append(editorRenderOpts, merged.RendererOptions...)
+	} else {
+		merged.RendererOptions = slices.Clone(options.RendererOptions)
+	}
+	merged.ReaderOptions = slices.Clone(options.ReaderOptions)
+	return merged
+}
+
+// ImportInputPages 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定页面导入当前编辑器
+// pages为nil时导入源文档全部页面，空非nil切片不导入，不关闭调用方传入的input
+// 入参: ctx 取消Context, input 外部文档输入, pages 来源零基页索引，nil表示全部页面, at 目标插入位置, options 外部导入选项
+// 返回: []string 新页面标识, error 识别、转换、导入或取消错误
+func (e *Editor) ImportInputPages(ctx context.Context, input *Input, pages []int, at int, options ExternalImportOptions) ([]string, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if at < 0 || at > len(e.pages) {
+		return nil, fmt.Errorf("page index %d out of range", at)
+	}
+	if pages != nil && len(pages) == 0 {
+		return []string{}, ctx.Err()
+	}
+	merged := e.mergeExternalImportOptions(options)
+	sourceReader, err := openImportSource(ctx, input, merged, true)
+	if err != nil {
+		return nil, err
+	}
+	defer sourceReader.Close()
+	selected := pages
+	if selected == nil {
+		count, countErr := sourceReader.PageCount()
+		if countErr != nil {
+			return nil, countErr
+		}
+		selected = make([]int, count)
+		for i := range count {
+			selected[i] = i
+		}
+	}
+	return e.ImportPagesContext(ctx, sourceReader, selected, at, merged.Pages)
 }
 
 // encodeResources 编码本次迁移实际引用的资源，不包含未使用的资源定义
@@ -872,7 +1145,7 @@ func (m *editorPageImport) templateObjectIDs(node *editorXML, ids map[string]str
 }
 
 // encode 编码标准OFD节点，重映射引用并将旧式裁剪换算到标准坐标
-// 入参: entry 来源上下文, node 当前节点
+// 入参: entry 来源条目, node 当前节点
 // 返回: []byte 独立XML片段, error 错误信息
 func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]byte, error) {
 	if m.ctx != nil {
@@ -1107,7 +1380,10 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			}
 			directory := "Res"
 			file := path.Base(loc)
-			owner := node.parent.attr("ID")
+			owner := ""
+			if node.parent != nil {
+				owner = node.parent.attr("ID")
+			}
 			ownerID := entry.ids[editorImportKey(owner)]
 			if ownerID == "" && owner != "" {
 				ownerID = m.id(owner)
@@ -1120,7 +1396,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 				}
 			case "MediaFile":
 				directory = "Res/Images"
-				if node.parent.attr("Type") != "Image" {
+				if node.parent == nil || node.parent.attr("Type") != "Image" {
 					directory = "Res/Media"
 				} else if ownerID != "" {
 					file = "Image_" + ownerID + strings.ToLower(path.Ext(loc))
@@ -1136,12 +1412,14 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			if resolveErr != nil {
 				return nil, resolveErr
 			}
-			if node.parent.name.Local == "Attachment" {
+			if node.parent != nil && node.parent.name.Local == "Attachment" {
 				value, err = m.copyData(loc, path.Join("Attachments", path.Base(loc)), false)
-			} else {
+			} else if node.parent != nil {
 				pageID := node.parent.attr("PageID")
 				candidate := path.Join(m.directory, "Annotations", "Page_"+m.id(pageID)+".xml")
 				value, err = m.copyXML(loc, candidate, false, m.pageScopes[editorImportKey(pageID)])
+			} else {
+				return nil, fmt.Errorf("missing parent node for FileLoc")
 			}
 		case "Substitution", "Thumbnail":
 			value, err = m.resource(entry.scope, strings.TrimSpace(value), "Image")
@@ -1833,7 +2111,7 @@ func (r *editorProgressReader) Read(data []byte) (int, error) {
 }
 
 // importSelection 迁移正文与注解，共用资源映射并保持来源绘制顺序
-// 入参: ctx 取消上下文, source 来源编辑器, sourcePage 来源页, ids 正文标识, annotations 注解标识, page 目标页, options 导入配置, strictLinks 拒绝跨页链接
+// 入参: ctx 取消Context, source 来源编辑器, sourcePage 来源页, ids 正文标识, annotations 注解标识, page 目标页, options 导入配置, strictLinks 拒绝跨页链接
 // 返回: []string 正文标识, []string 注解标识, error 迁移或提交错误
 func (e *Editor) importSelection(ctx context.Context, source *Editor, sourcePage int, ids, annotations []string, page int, options ObjectImportOptions, strictLinks bool) ([]string, []string, error) {
 	progress := editorProgress(options.OnProgress).withContext(ctx)
@@ -2005,7 +2283,7 @@ func (e *Editor) importSelection(ctx context.Context, source *Editor, sourcePage
 }
 
 // importPages 迁移页面，同文档复制时复用原资源并保留其他页面的跳转
-// 入参: ctx 取消上下文, source 来源阅读器, indexes 来源页索引, at 插入位置, copyPage 是否同文档复制, options 导入选项
+// 入参: ctx 取消Context, source 来源阅读器, indexes 来源页索引, at 插入位置, copyPage 是否同文档复制, options 导入选项
 // 返回: []string 新页标识, error 错误信息
 func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int, at int, copyPage bool, options PageImportOptions) ([]string, error) {
 	if err := ctx.Err(); err != nil {
@@ -2219,7 +2497,7 @@ func (e *Editor) bindImportResources() {
 }
 
 // prepareImport 建立页面和对象迁移共用的资源图，不修改目标编辑器
-// 入参: ctx 取消上下文, source 来源, doc 来源文档, selected 页面映射范围, copyPage 是否同文档, progress 进度
+// 入参: ctx 取消Context, source 来源, doc 来源文档, selected 页面映射范围, copyPage 是否同文档, progress 进度
 // 返回: *editorSource 目标基础, *editorPageImport 资源图, error 错误信息
 func (e *Editor) prepareImport(ctx context.Context, source *Reader, doc *Document, selected map[string]bool, copyPage bool, progress editorProgress) (*editorSource, *editorPageImport, error) {
 	maximum, err := e.sourceMaxID(progress)
@@ -2228,7 +2506,7 @@ func (e *Editor) prepareImport(ctx context.Context, source *Reader, doc *Documen
 	}
 	base := e.source
 	if base == nil {
-		base, err = e.importBase()
+		base, err = e.importBaseContext(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2292,7 +2570,7 @@ func (e *Editor) prepareImport(ctx context.Context, source *Reader, doc *Documen
 }
 
 // appendImportedOutlines 将已迁移目录追加到目标根目录，规范计数且不修改当前编辑器
-// 入参: ctx 取消上下文, imported 已迁移目录片段
+// 入参: ctx 取消Context, imported 已迁移目录片段
 // 返回: []byte 合并后的目录, error 错误信息
 func (e *Editor) appendImportedOutlines(ctx context.Context, imported []byte) ([]byte, error) {
 	if len(imported) == 0 {
@@ -2343,7 +2621,7 @@ func (e *Editor) importBase() (*editorSource, error) {
 }
 
 // importBaseContext 生成新建文档的独立包基底，初始化期间响应取消
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: *editorSource 包基底, error 编码、解析或取消错误
 func (e *Editor) importBaseContext(ctx context.Context) (*editorSource, error) {
 	if err := ctx.Err(); err != nil {

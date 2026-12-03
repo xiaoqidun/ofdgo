@@ -24,11 +24,14 @@ import (
 	"sync"
 )
 
-// SVG输出模式，控制资源内嵌和对象结构
 const (
+	// SVGEmbedded 表示资源全部内嵌到SVG中
 	SVGEmbedded SVGMode = iota
+	// SVGExternalFonts 表示字体通过外部资源返回，其余内容内嵌
 	SVGExternalFonts
+	// SVGExternalResources 表示字体与图像通过外部资源返回
 	SVGExternalResources
+	// SVGObjects 表示保留稳定的对象分组结构并分离外部资源
 	SVGObjects
 )
 
@@ -174,7 +177,7 @@ func NewRenderBackends(name string) (RenderBackends, error) {
 // 返回: RendererOption 渲染选项
 func WithRenderBackends(backends RenderBackends) RendererOption {
 	return func(r *Renderer) {
-		fontsChanged := !sameBackend(r.backends.Fonts, backends.Fonts)
+		fontsChanged := !sameBackend(r.backends.Fonts, backends.Fonts) || !sameBackend(r.backends.FontResources, backends.FontResources)
 		for _, pair := range [][2]Backend{
 			{r.backends.FontResources, backends.FontResources}, {r.backends.Fonts, backends.Fonts},
 			{r.backends.Geometry, backends.Geometry}, {r.backends.Compiler, backends.Compiler},
@@ -183,6 +186,7 @@ func WithRenderBackends(backends RenderBackends) RendererOption {
 		} {
 			if !sameBackend(pair[0], pair[1]) {
 				r.backendStates = make(map[any]any)
+				r.sharedBackendStates = make(map[any]any)
 				break
 			}
 		}
@@ -286,7 +290,7 @@ func immutableBackendValue(value reflect.Value) bool {
 }
 
 // ReadContent 返回已有页面或按文档引用读取，不在描述对象中保留新解析的内容
-// 入参: ctx 取消上下文，nil使用后台上下文, reader 页面所属阅读器
+// 入参: ctx 取消Context，nil使用后台Context, reader 页面所属阅读器
 // 返回: *PageContent 只读页面内容, error 读取或取消错误
 func (p RenderDocumentPage) ReadContent(ctx context.Context, reader *Reader) (*PageContent, error) {
 	if ctx == nil {
@@ -325,8 +329,8 @@ func (r *Renderer) CompilePage(page *PageContent) (*RasterPage, error) {
 }
 
 // CompilePageContext 编译页面并在对象遍历间响应取消，不返回未完成场景
-// 单次后端操作完成后检查取消，nil使用后台上下文
-// 入参: ctx 取消上下文, page 页面内容
+// 单次后端操作完成后检查取消，nil使用后台Context
+// 入参: ctx 取消Context, page 页面内容
 // 返回: *RasterPage 只读绘制页面, error 编译或取消错误
 func (r *Renderer) CompilePageContext(ctx context.Context, page *PageContent) (*RasterPage, error) {
 	if ctx == nil {

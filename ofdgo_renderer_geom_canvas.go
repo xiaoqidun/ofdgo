@@ -379,25 +379,6 @@ func geometryFromCanvasPath(path *canvas.Path) *GeometryPath {
 	return &result
 }
 
-// clipLinearFillGeometry 裁剪直线填充轮廓，保留原填充规则，不用于区域布尔运算
-// 入参: path 闭合绘制轮廓, clip 凸裁剪窗口
-// 返回: GeometryPath 填充轮廓, bool 是否适用, error 路径错误
-func clipLinearFillGeometry(path, clip GeometryPath) (GeometryPath, bool, error) {
-	a, err := geometryToCanvasPath(&path)
-	if err != nil {
-		return nil, false, err
-	}
-	b, err := geometryToCanvasPath(&clip)
-	if err != nil {
-		return nil, false, err
-	}
-	result, ok := intersectLinearCanvasContours(a, b)
-	if !ok {
-		return nil, false, nil
-	}
-	return *geometryFromCanvasPath(result), true, nil
-}
-
 // invertCanvasMatrix 对有限可逆矩阵求逆，保留非零小尺度变换
 // 入参: matrix 画布仿射矩阵
 // 返回: canvas.Matrix 逆矩阵, bool 是否存在有限逆矩阵
@@ -651,40 +632,6 @@ func (DefaultBackend) Stroke(path GeometryPath, options StrokeOptions) (result G
 	return *geometryFromCanvasPath(p), nil
 }
 
-// normalizeCanvasDash 按完整周期常数时间归约画布虚线偏移至非负半开区间
-// 入参: offset 虚线偏移, dashes 虚线间隔序列
-// 返回: float64 归约后的偏移, []float64 有效虚线间隔副本
-func normalizeCanvasDash(offset float64, dashes []float64) (float64, []float64) {
-	if len(dashes) == 0 {
-		return 0, nil
-	}
-	total := 0.0
-	for _, d := range dashes {
-		if !finite(d) || d < 0 {
-			return 0, nil
-		}
-		total += d
-	}
-	if len(dashes)%2 == 1 {
-		total *= 2
-	}
-	if !finite(total) || total <= 0 {
-		return 0, nil
-	}
-	if !finite(offset) {
-		offset = 0
-	} else {
-		offset = math.Mod(offset, total)
-		if offset < 0 {
-			offset += total
-		}
-		if offset >= total || offset == 0 {
-			offset = 0
-		}
-	}
-	return offset, slices.Clone(dashes)
-}
-
 // dashCanvasPath 先按完整周期归约虚线偏移再调用画布路径虚线切分，避免大偏移死循环与负偏移错位
 // 入参: p 源画布路径, offset 虚线偏移, dashes 虚线间隔序列
 // 返回: *canvas.Path 虚线切分后的路径
@@ -697,7 +644,7 @@ func dashCanvasPath(p *canvas.Path, offset float64, dashes []float64) *canvas.Pa
 			return &canvas.Path{}
 		}
 	}
-	normalizedOffset, normalizedDashes := normalizeCanvasDash(offset, dashes)
+	normalizedOffset, normalizedDashes := normalizeDashPattern(offset, dashes)
 	if len(normalizedDashes) == 0 {
 		return p
 	}
@@ -732,7 +679,7 @@ func (r *Renderer) strokeDashedCanvasPath(path *canvas.Path, width float64, cap 
 		return &canvas.Path{}
 	}
 	options := canvasStrokeOptions(width, cap, join, canvas.Tolerance)
-	if normalizedOffset, normalizedDashes := normalizeCanvasDash(offset, dashes); len(normalizedDashes) > 0 {
+	if normalizedOffset, normalizedDashes := normalizeDashPattern(offset, dashes); len(normalizedDashes) > 0 {
 		options.DashOffset, options.Dashes = normalizedOffset, normalizedDashes
 	} else {
 		options.DashOffset, options.Dashes = offset, dashes

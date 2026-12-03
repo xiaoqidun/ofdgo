@@ -84,8 +84,8 @@ func canvasRasterPath(path *canvas.Path) ([]RasterSegment, error) {
 // 返回: RasterPoint 独立坐标点
 func rasterPoint(p canvas.Point) RasterPoint { return RasterPoint{X: p.X, Y: p.Y} }
 
-// CompilePage 使用Canvas页面解释器和配置的字体、几何后端生成独立绘制数据
-// 入参: ctx 取消上下文, r 渲染器, page 页面内容
+// CompilePage 使用默认页面解释器和配置的字体、几何后端生成独立绘制数据
+// 入参: ctx 取消Context, r 渲染器, page 页面内容
 // 返回: *RasterPage 绘制页面, error 编译或取消错误
 func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageContent) (*RasterPage, error) {
 	if ctx == nil {
@@ -126,7 +126,7 @@ func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageCo
 	return result, nil
 }
 
-// pageImagePrefetchKey 标识页面编译期间并发预解码图像的上下文键
+// pageImagePrefetchKey 标识页面编译期间并发预解码图像的Context键
 type pageImagePrefetchKey struct{}
 
 // pagePrefetchedImage 保存单张并发预解码完成的原始像素
@@ -148,7 +148,7 @@ type pageImagePrefetch struct {
 }
 
 // prefetchPageEncodedImages 在页面光栅编译前去重并并发预解码惰性编码图像及透明补边结果
-// 入参: ctx 取消上下文, r 渲染器, page 页面内容
+// 入参: ctx 取消Context, r 渲染器, page 页面内容
 func prefetchPageEncodedImages(ctx context.Context, r *Renderer, page *PageContent) {
 	if r == nil || r.reader == nil || page == nil || !r.decodeImages || r.textOnly {
 		return
@@ -321,9 +321,9 @@ func (c *canvasPageCompiler) RenderPath(path *canvas.Path, style canvas.Style, m
 		stroke := path
 		options := canvasStrokeOptions(style.StrokeWidth, style.StrokeCapper, style.StrokeJoiner, canvas.PixelTolerance/(c.page.DPI/25.4))
 		if len(style.Dashes) > 0 {
-			if offset, dashes := normalizeCanvasDash(style.DashOffset, style.Dashes); len(dashes) > 0 {
+			if offset, dashes := normalizeDashPattern(style.DashOffset, style.Dashes); len(dashes) > 0 {
 				options.DashOffset, options.Dashes = canvas.ScaleDash(style.StrokeWidth, offset, dashes)
-				options.DashOffset, options.Dashes = normalizeCanvasDash(options.DashOffset, options.Dashes)
+				options.DashOffset, options.Dashes = normalizeDashPattern(options.DashOffset, options.Dashes)
 			}
 		}
 		var err error
@@ -436,7 +436,7 @@ func (s *rasterPaddedImage) ColorModel() color.Model {
 // 返回: color.Color 像素颜色
 func (s *rasterPaddedImage) At(x, y int) color.Color { return s.RGBA64At(x, y) }
 
-// RGBA64At 保留原始预乘精度，支持采样接口的图像不进行颜色装箱
+// RGBA64At 保留原始预乘精度，支持RGBA64采样Interface的图像不进行颜色装箱
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.RGBA64 像素颜色
 func (s *rasterPaddedImage) RGBA64At(x, y int) color.RGBA64 {

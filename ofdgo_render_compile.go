@@ -530,7 +530,7 @@ func (c *semanticCompiler) objectStyle(object PathObject, defaults *DrawParam, l
 	style.localOptions.Width = c.renderer.localStrokeWidth(style.localOptions.Width, linear)
 	if scale := math.Sqrt(math.Abs(linear.a*linear.d - linear.b*linear.c)); scale > 0 {
 		style.options.Width *= scale
-		style.options.DashOffset, style.options.Dashes = scaleCanvasDash(style.options.DashOffset, style.options.Dashes, scale)
+		style.options.DashOffset, style.options.Dashes = scaleDashPattern(style.options.DashOffset, style.options.Dashes, scale)
 	} else if len(style.options.Dashes) > 0 {
 		style.options.Dashes = slices.Clone(style.options.Dashes)
 	}
@@ -538,10 +538,44 @@ func (c *semanticCompiler) objectStyle(object PathObject, defaults *DrawParam, l
 	return style
 }
 
-// scaleCanvasDash 在缩放前后按完整周期归约虚线偏移与间隔副本，避免放大矩阵导致相位溢出
+// normalizeDashPattern 按完整周期常数时间归约虚线偏移至非负半开区间
+// 入参: offset 虚线偏移, dashes 虚线间隔序列
+// 返回: float64 归约后的偏移, []float64 有效虚线间隔副本
+func normalizeDashPattern(offset float64, dashes []float64) (float64, []float64) {
+	if len(dashes) == 0 {
+		return 0, nil
+	}
+	total := 0.0
+	for _, d := range dashes {
+		if !finite(d) || d < 0 {
+			return 0, nil
+		}
+		total += d
+	}
+	if len(dashes)%2 == 1 {
+		total *= 2
+	}
+	if !finite(total) || total <= 0 {
+		return 0, nil
+	}
+	if !finite(offset) {
+		offset = 0
+	} else {
+		offset = math.Mod(offset, total)
+		if offset < 0 {
+			offset += total
+		}
+		if offset >= total || offset == 0 {
+			offset = 0
+		}
+	}
+	return offset, slices.Clone(dashes)
+}
+
+// scaleDashPattern 在缩放前后按完整周期归约虚线偏移与间隔副本，避免放大矩阵导致相位溢出
 // 入参: offset 虚线偏移, dashes 虚线间隔序列, scale 缩放因子
 // 返回: float64 缩放归约后的偏移, []float64 缩放后的虚线间隔副本
-func scaleCanvasDash(offset float64, dashes []float64, scale float64) (float64, []float64) {
+func scaleDashPattern(offset float64, dashes []float64, scale float64) (float64, []float64) {
 	if len(dashes) == 0 {
 		if finite(offset) {
 			return 0, nil
@@ -555,11 +589,11 @@ func scaleCanvasDash(offset float64, dashes []float64, scale float64) (float64, 
 		}
 		return offset, scaled
 	}
-	if normalizedOffset, scaled := normalizeCanvasDash(offset, dashes); len(scaled) > 0 {
+	if normalizedOffset, scaled := normalizeDashPattern(offset, dashes); len(scaled) > 0 {
 		for i := range scaled {
 			scaled[i] *= scale
 		}
-		return normalizeCanvasDash(normalizedOffset*scale, scaled)
+		return normalizeDashPattern(normalizedOffset*scale, scaled)
 	}
 	allZero := true
 	for _, d := range dashes {

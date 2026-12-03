@@ -84,7 +84,7 @@ func isPointerImage(img image.Image) bool {
 }
 
 // cachedTransparentEdge 按源图像指针在单页内缓存透明补边结果，避免重复全图扫描
-// 入参: ctx 取消上下文, cache 页内补边缓存指针, img 源图像
+// 入参: ctx 取消Context, cache 页内补边缓存指针, img 源图像
 // 返回: image.Image 补边后图像, int 补边像素数, error 解码或取消错误
 func cachedTransparentEdge(ctx context.Context, cache *map[image.Image]transparentEdgeResult, img image.Image) (image.Image, int, error) {
 	cacheable := cache != nil && isPointerImage(img)

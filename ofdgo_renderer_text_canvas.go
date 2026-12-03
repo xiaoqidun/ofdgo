@@ -588,7 +588,7 @@ func (r *Renderer) renderText(ctx *canvas.Context, obj TextObject, pageH float64
 		}
 	}
 	if xpsOutput, ok := ctx.Renderer.(*xpsPageRenderer); ok && !r.textOnly && shouldFill && !shouldStroke && fillPattern == nil && !shadedFill && solidFill && fillRGBA.A > 0 {
-		if xpsOutput.renderOFDText(r, face, fontID, effectiveObj, glyphTransforms, pageH, bx, by, ctm, localCTM, parentCTM, boundaryInCTM, hScale, useTextMatrix, glyphMatrix, fillRGBA, fillClip) {
+		if xpsOutput.renderOFDText(r, face, fontID, effectiveObj, glyphTransforms, pageH, bx, by, ctm, localCTM, parentCTM, boundaryInCTM, hScale, useTextMatrix, glyphMatrix, fillRGBA, fillClip, ctx.CoordSystemView().Mul(ctx.View())) {
 			ctx.Pop()
 			return
 		}

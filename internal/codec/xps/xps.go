@@ -56,13 +56,6 @@ func Scale(sx, sy float64) xpsgo.Matrix {
 	return xpsgo.Matrix{A: sx, D: sy}
 }
 
-// Translate 返回平移仿射矩阵
-// 入参: tx 横向平移, ty 纵向平移
-// 返回: xpsgo.Matrix 平移矩阵
-func Translate(tx, ty float64) xpsgo.Matrix {
-	return xpsgo.Matrix{A: 1, D: 1, E: tx, F: ty}
-}
-
 // Invert 求二维仿射矩阵的逆矩阵，奇异矩阵返回false
 // 入参: m 待求逆矩阵
 // 返回: xpsgo.Matrix 逆矩阵, bool 是否可逆
@@ -205,6 +198,9 @@ func GeometryBounds(geo *xpsgo.Geometry, matrix xpsgo.Matrix) (xpsgo.Rect, bool)
 				addPt(ApplyPoint(m, seg.Point))
 			case xpsgo.GeometryArc:
 				cubics := arcToCubics(cur, seg)
+				if len(cubics) == 0 {
+					addPt(ApplyPoint(m, seg.Point))
+				}
 				for _, c := range cubics {
 					addPt(ApplyPoint(m, c[0]))
 					addPt(ApplyPoint(m, c[1]))

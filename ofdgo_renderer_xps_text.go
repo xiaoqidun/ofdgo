@@ -96,7 +96,7 @@ func xpsTextNeedsClip(r *Renderer, face *canvas.FontFace, glyphs []xpsPositioned
 }
 
 // renderOFDText 将OFD文本对象直接编码为原生可搜索可复制的XPS Glyphs元素，遇到不支持情形返回false以回退矢量路径
-// 入参: r 渲染器, face 字体外观, fontID 字体标识, obj 文本对象, transforms 字形映射, pageH 页高, bx, by 对象边界原点, ctm 合并变换, localCTM 局部变换, parentCTM 父变换, boundaryInCTM 边界参与父变换, hScale 水平缩放, useTextMatrix 是否使用文字矩阵, glyphMatrix 字形矩阵, fillRGBA 填充色, fillClip 裁剪路径
+// 入参: r 渲染器, face 字体外观, fontID 字体标识, obj 文本对象, transforms 字形映射, pageH 页高, bx 对象边界横坐标, by 对象边界纵坐标, ctm 合并变换, localCTM 局部变换, parentCTM 父变换, boundaryInCTM 边界参与父变换, hScale 水平缩放, useTextMatrix 是否使用文字矩阵, glyphMatrix 字形矩阵, fillRGBA 填充色, fillClip 裁剪路径, view 当前画布视图变换
 // 返回: bool 是否已以原生Glyphs完成输出
 func (pr *xpsPageRenderer) renderOFDText(
 	r *Renderer,
@@ -113,9 +113,10 @@ func (pr *xpsPageRenderer) renderOFDText(
 	glyphMatrix canvas.Matrix,
 	fillRGBA color.RGBA,
 	fillClip *canvas.Path,
+	view canvas.Matrix,
 ) bool {
-	if pr.err != nil || face == nil || face.Font == nil || obj.CharDirection != 0 {
-		return false
+	if pr.err != nil || pr.session.err != nil || face == nil || face.Font == nil || obj.CharDirection != 0 {
+		return pr.err != nil || pr.session.err != nil
 	}
 	if fillClip != nil && fillClip.Empty() {
 		return true
@@ -124,7 +125,11 @@ func (pr *xpsPageRenderer) renderOFDText(
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return false
 	}
-	exportedFont, ok := pr.session.registerCanvasFont(face.Font)
+	exportedFont, ok := pr.session.registerCanvasFont(r, face.Font)
+	if pr.session.err != nil {
+		pr.err = pr.session.err
+		return true
+	}
 	if !ok || exportedFont == nil || exportedFont.resource == nil || exportedFont.resource.UnitsPerEm == 0 {
 		return false
 	}
@@ -135,10 +140,13 @@ func (pr *xpsPageRenderer) renderOFDText(
 	if hScale != 1 {
 		gm = gm.Scale(hScale, 1)
 	}
+	clipGM := gm
 	if face.FauxItalic != 0 {
 		gm = gm.Mul(canvas.Identity.Shear(face.FauxItalic, 0))
 	}
-	xpsLin := xpsgo.Matrix{A: gm[0][0], B: -gm[1][0], C: -gm[0][1], D: gm[1][1]}
+	viewLin := canvas.Matrix{{view[0][0], view[0][1], 0}, {view[1][0], view[1][1], 0}}
+	totalGM := viewLin.Mul(gm)
+	xpsLin := xpsgo.Matrix{A: totalGM[0][0], B: -totalGM[1][0], C: -totalGM[0][1], D: totalGM[1][1]}
 	hasLin := !codecxps.IsIdentity(xpsLin)
 	invLin := codecxps.Identity()
 	if hasLin {
@@ -249,10 +257,11 @@ func (pr *xpsPageRenderer) renderOFDText(
 				return xpsPositionedGlyph{}, false
 			}
 		}
+		dst := view.Dot(canvas.Point{X: canvasX, Y: canvasY})
 		pg := xpsPositionedGlyph{
 			gid:     gid,
-			xpsX:    canvasX * codecxps.UnitPerMM,
-			xpsY:    (pageH - canvasY) * codecxps.UnitPerMM,
+			xpsX:    dst.X * codecxps.UnitPerMM,
+			xpsY:    (pr.heightMM - dst.Y) * codecxps.UnitPerMM,
 			canvasX: canvasX,
 			canvasY: canvasY,
 		}
@@ -285,7 +294,7 @@ func (pr *xpsPageRenderer) renderOFDText(
 			if len(seg.glyphs) == 0 {
 				return true
 			}
-			if hasLast && !sameRun(lastGlyph, seg.glyphs[0]) {
+			if hasLast && (!sameRun(lastGlyph, seg.glyphs[0]) || !sameRun(run[0].glyphs[0], seg.glyphs[0])) {
 				if !flushRun(run) {
 					return false
 				}
@@ -387,18 +396,19 @@ func (pr *xpsPageRenderer) renderOFDText(
 	if len(elements) == 0 {
 		return true
 	}
-	if xpsTextNeedsClip(r, face, allGlyphs, gm, fillClip) {
-		clipGeo, err := canvasPathToXPSGeometry(fillClip, canvas.Identity, pageH, xpsgo.GeometryNonZero)
+	if xpsTextNeedsClip(r, face, allGlyphs, clipGM, fillClip) {
+		clipGeo, err := canvasPathToXPSGeometry(fillClip, view, pr.heightMM, xpsgo.GeometryNonZero)
 		if err != nil {
 			return false
 		}
-		if clipGeo != nil {
-			wrapper := xpsgo.NewCanvas()
-			wrapper.Clip = clipGeo
-			wrapper.Elements = elements
-			pr.appendElement(wrapper)
+		if clipGeo == nil || len(clipGeo.Figures) == 0 {
 			return true
 		}
+		wrapper := xpsgo.NewCanvas()
+		wrapper.Clip = clipGeo
+		wrapper.Elements = elements
+		pr.appendElement(wrapper)
+		return true
 	}
 	for _, elem := range elements {
 		pr.appendElement(elem)
@@ -409,10 +419,12 @@ func (pr *xpsPageRenderer) renderOFDText(
 // RenderText 将canvas.Text输出为可搜索可复制的XPS Glyphs元素，复杂字形或缺失SFNT时回退为矢量路径
 // 入参: text 文字排版结果, m 变换矩阵
 func (r *xpsPageRenderer) RenderText(text *canvas.Text, m canvas.Matrix) {
-	if r.err != nil || text == nil || text.Empty() {
+	if r.err != nil || r.session.err != nil || text == nil || text.Empty() {
+		if r.err == nil && r.session.err != nil {
+			r.err = r.session.err
+		}
 		return
 	}
-	text.RenderDecorationsTo(r, m, 0)
 	if !r.canEmitTextAsGlyphs(text) {
 		text.RenderTo(r, m, 0)
 		return
@@ -420,7 +432,7 @@ func (r *xpsPageRenderer) RenderText(text *canvas.Text, m canvas.Matrix) {
 	var built []xpsgo.Element
 	ok := true
 	text.WalkSpans(func(x, y float64, span canvas.TextSpan) {
-		if !ok || r.err != nil {
+		if !ok || r.err != nil || r.session.err != nil {
 			return
 		}
 		if !span.IsText() {
@@ -428,16 +440,24 @@ func (r *xpsPageRenderer) RenderText(text *canvas.Text, m canvas.Matrix) {
 			return
 		}
 		elem, emitted := r.buildGlyphsSpan(x, y, span, m)
+		if r.session.err != nil {
+			r.err = r.session.err
+			return
+		}
 		if !emitted || elem == nil {
 			ok = false
 			return
 		}
 		built = append(built, elem)
 	})
+	if r.err != nil {
+		return
+	}
 	if !ok {
 		text.RenderTo(r, m, 0)
 		return
 	}
+	text.RenderDecorationsTo(r, m, 0)
 	for _, elem := range built {
 		r.appendElement(elem)
 	}
@@ -460,7 +480,7 @@ func (r *xpsPageRenderer) canEmitTextAsGlyphs(text *canvas.Text) bool {
 }
 
 // buildGlyphsSpan 尝试将单个横排纯色文本Span通过RegisterDeferredFont和GlyphsBuilder构建为原生XPS Glyphs
-// 入参: x, y Span局部坐标, span 文本片段, m 变换矩阵
+// 入参: x Span局部横坐标, y Span局部纵坐标, span 文本片段, m 变换矩阵
 // 返回: xpsgo.Element 字形元素, bool 是否成功构建
 func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m canvas.Matrix) (xpsgo.Element, bool) {
 	if span.Face == nil || span.Face.Font == nil || len(span.Glyphs) == 0 {
@@ -473,7 +493,7 @@ func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m 
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return nil, false
 	}
-	exportedFont, ok := r.session.registerCanvasFont(span.Face.Font)
+	exportedFont, ok := r.session.registerCanvasFont(r.session.renderer, span.Face.Font)
 	if !ok || exportedFont == nil || exportedFont.resource == nil || exportedFont.resource.UnitsPerEm == 0 {
 		return nil, false
 	}
@@ -491,14 +511,22 @@ func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m 
 		adv := float64(g.XAdvance) * 100.0 / upem
 		uOff := float64(g.XOffset) * 100.0 / upem
 		vOff := float64(g.YOffset) * 100.0 / upem
+		hasU := math.Abs(uOff) > 1e-4
+		if !hasU {
+			uOff = 0
+		}
+		hasV := math.Abs(vOff) > 1e-4
+		if !hasV {
+			vOff = 0
+		}
 		item := xpsgo.GlyphBuildItem{
 			GlyphID:         g.ID,
 			AdvanceWidth:    adv,
 			HasAdvanceWidth: true,
 			UOffset:         uOff,
-			HasUOffset:      math.Abs(uOff) > 1e-4,
+			HasUOffset:      hasU,
 			VOffset:         vOff,
-			HasVOffset:      math.Abs(vOff) > 1e-4,
+			HasVOffset:      hasV,
 		}
 		txt := cleanedTexts[i]
 		if hasAnyText && txt == "" {
@@ -544,14 +572,28 @@ func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m 
 }
 
 // registerCanvasFont 提取canvas.Font的SFNT数据并按内容哈希去重注册为延迟子集化混淆字体
-// 入参: font canvas字体对象
+// 入参: r 渲染器, font canvas字体对象
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
-func (s *xpsStreamSession) registerCanvasFont(font *canvas.Font) (*xpsExportFont, bool) {
+func (s *xpsStreamSession) registerCanvasFont(r *Renderer, font *canvas.Font) (*xpsExportFont, bool) {
 	if font == nil || len(font.Tables) == 0 {
 		return nil, false
 	}
-	data := basefont.SFNTData(font.Tables)
+	isEmbedded := false
+	if s.keepEmbeddedFonts && r != nil {
+		isEmbedded = r.canvasState().embeddedFonts[font]
+	}
+	return s.registerSFNTData(basefont.SFNTData(font.Tables), isEmbedded)
+}
+
+// registerSFNTData 按内容哈希去重注册原始SFNT字体数据为混淆字体，文档内嵌字体在保持模式下保留完整数据
+// 入参: data SFNT字体字节, isEmbedded 是否属于原文档内嵌字体
+// 返回: *xpsExportFont 已注册字体, bool 是否成功
+func (s *xpsStreamSession) registerSFNTData(data []byte, isEmbedded bool) (*xpsExportFont, bool) {
 	if len(data) == 0 {
+		return nil, false
+	}
+	if err := s.ctx.Err(); err != nil {
+		s.err = err
 		return nil, false
 	}
 	digest := sha256.Sum256(data)
@@ -560,14 +602,25 @@ func (s *xpsStreamSession) registerCanvasFont(font *canvas.Font) (*xpsExportFont
 	}
 	parsed, err := xpsgo.ParseFontResource(s.ctx, data, 0)
 	if err != nil || parsed == nil {
+		if s.ctx.Err() != nil {
+			s.err = s.ctx.Err()
+		}
 		return nil, false
 	}
 	obfuscate := true
-	uri, err := s.writer.RegisterDeferredFont(s.ctx, data, &xpsgo.AddFontOptions{
-		Obfuscate:   &obfuscate,
-		Deduplicate: true,
-	})
+	var uri string
+	if s.keepEmbeddedFonts && isEmbedded {
+		uri, err = s.writer.AddFontWithOptions(s.ctx, data, &xpsgo.AddFontOptions{
+			Obfuscate:   &obfuscate,
+			Deduplicate: true,
+		})
+	} else {
+		uri, err = s.writer.RegisterDeferredFont(s.ctx, data, &xpsgo.AddFontOptions{
+			Obfuscate: &obfuscate,
+		})
+	}
 	if err != nil {
+		s.err = err
 		return nil, false
 	}
 	entry := &xpsExportFont{uri: uri, resource: parsed}

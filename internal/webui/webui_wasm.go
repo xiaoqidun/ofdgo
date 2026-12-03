@@ -290,7 +290,7 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 	}, nil
 }
 
-// executeCall 按会话分派业务命令并统一绑定本次调用的取消上下文
+// executeCall 按会话分派业务命令并统一绑定本次调用的取消Context
 // 入参: e 业务引擎, name 命令名称, checkpoint 取消检查回调, callArgs 业务参数
 // 返回: any 业务结果, error 调用错误
 func (w *wasmEngines) executeCall(e *businessEngine, name string, checkpoint js.Value, callArgs []js.Value) (any, error) {

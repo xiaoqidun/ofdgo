@@ -603,7 +603,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 			}
 			if role == "MediaFile" && optimizable {
 				options, demand := e.outputImageOptions(key)
-				if !e.imageAlreadyOptimized(source.key.hash, options) {
+				if !e.imageAlreadyOptimized(source.key.hash, e.output.options) {
 					cacheKey := outputImageKey{hash: source.key.hash, options: options, size: demand}
 					candidate, cached := imageResults[cacheKey]
 					var err error

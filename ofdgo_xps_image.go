@@ -29,20 +29,21 @@ import (
 )
 
 // onImage 将XPS ImageBrush驱动的图像绘制事件转换为OFD ImageObject或平铺图案路径
-// 入参: ctx 取消上下文, ev 图像绘制事件
+// 入参: ctx 取消Context, ev 图像绘制事件
 // 返回: error 转换错误
 func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ev.TileMode != xpsgo.TileNone {
+	forceFallback := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
+	if !forceFallback && ev.TileMode != xpsgo.TileNone {
 		if ev.ClipPath != nil && ev.Brush != nil {
 			toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
 			pageMatrix := codecxps.Multiply(toMM, ev.State.Matrix)
-			return c.emitFilledGeometry(ctx, ev.ClipPath, pageMatrix, ev.Brush, ev.State, ev.State.Opacity, c.resolveActions(ctx, ev.State))
+			_, err := c.emitFilledGeometry(ctx, ev.ClipPath, pageMatrix, ev.Brush, ev.State, ev.State.Opacity, c.resolveActions(ctx, ev.State), ev.Element())
+			return err
 		}
 	}
-	forceFallback := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
 	if !forceFallback && ev.NeedsRasterFallback {
 		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackImageViewbox | xpsgo.FallbackImageTile)
 		if otherReasons != 0 || ev.ImageExtent.X <= 0 || ev.ImageExtent.Y <= 0 {
@@ -60,10 +61,13 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 	}
 	resID, err := c.importer.loadImage(ctx, ev.ImagePart, ev.ImageProfilePart)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if c.importer.strict {
 			return err
 		}
-		c.importer.addWarning(XPSDiagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.ImagePart, Element: "ImageBrush", Message: err.Error()})
+		c.importer.addWarning(Diagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.ImagePart, Element: "ImageBrush", Message: err.Error()})
 		if elem := ev.Element(); elem != nil {
 			return c.rasterizeElement(ctx, elem, ev.State)
 		}
@@ -117,60 +121,120 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 	return nil
 }
 
-// loadImage 读取XPS图像部件并按压缩与色彩策略直通或转码注册为OFD媒体资源
-// 入参: ctx 取消上下文, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
-// 返回: string 媒体资源ID, error 解码或注册错误
-func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart string) (string, error) {
-	cacheKey := imagePart + "\x00" + profilePart
-	if id, ok := p.images[cacheKey]; ok {
-		return id, nil
-	}
+// decodeXPSImage 读取并按压缩与色彩策略直通或解码编码XPS图像部件
+// 入参: ctx 取消Context, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
+// 返回: *xpsCachedImage 缓存图像结果, error 读取、解码或编码错误
+func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart string) (*xpsCachedImage, error) {
 	if profilePart == "" && p.compression.Mode != CompressionLossy {
 		if raw, err := p.source.ReadPart(ctx, imagePart); err == nil && len(raw) > 0 {
 			if baseimage.IsPNG(raw) || baseimage.IsJPEG(raw) {
-				digest := sha256.Sum256(raw)
-				if id, ok := p.imageByHash[digest]; ok {
-					p.images[cacheKey] = id
-					return id, nil
-				}
-				id, err := p.editor.AddImageContext(ctx, raw)
-				if err == nil {
-					p.images[cacheKey] = id
-					p.imageByHash[digest] = id
-					return id, nil
+				if cfg, format, cfgErr := baseimage.DecodeConfigDataContext(ctx, raw); cfgErr == nil && (format == "png" || format == "jpeg") && cfg.Width > 0 && cfg.Height > 0 && validateImageStructure(ctx, raw, format) == nil {
+					return &xpsCachedImage{digest: sha256.Sum256(raw), raw: raw, isRaw: true}, nil
 				}
 			}
+		} else if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 	imgRes, err := p.source.Image(ctx, imagePart, nil)
 	if err != nil {
-		return "", fmt.Errorf("decode XPS image %s: %w", imagePart, err)
+		return nil, fmt.Errorf("decode XPS image %s: %w", imagePart, err)
 	}
 	var convertOpts *xpsgo.ImageConvertOptions
 	if profilePart != "" {
-		if prof, pErr := p.source.ReadPart(ctx, profilePart); pErr == nil && len(prof) > 0 {
+		prof, pErr := p.source.ReadPart(ctx, profilePart)
+		if pErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if p.strict {
+				return nil, fmt.Errorf("read XPS image profile %s: %w", profilePart, pErr)
+			}
+			p.addWarning(Diagnostic{Document: p.docIndex + 1, Part: profilePart, Element: "ImageBrush", Message: pErr.Error()})
+		} else if len(prof) > 0 {
 			convertOpts = &xpsgo.ImageConvertOptions{Profile: prof}
 		}
 	}
 	nrgba, err := imgRes.ToNRGBA(ctx, convertOpts)
 	if err != nil {
-		return "", fmt.Errorf("convert XPS image %s: %w", imagePart, err)
+		return nil, fmt.Errorf("convert XPS image %s: %w", imagePart, err)
 	}
 	encoded, err := encodeXPSImportedImage(nrgba, p.compression)
 	if err != nil {
+		return nil, err
+	}
+	return &xpsCachedImage{digest: sha256.Sum256(encoded), raw: encoded, decoded: nrgba, isRaw: false}, nil
+}
+
+// loadImage 读取XPS图像部件并按压缩与色彩策略直通或转码注册为OFD媒体资源，并发模式下写入页级暂存区
+// 入参: ctx 取消Context, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
+// 返回: string 媒体资源ID或占位标识, error 解码或注册错误
+func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart string) (string, error) {
+	cacheKey := imagePart + "\x00" + profilePart
+	if id, ok := p.images[cacheKey]; ok {
+		return id, nil
+	}
+	if p.stage != nil {
+		var loaded *xpsCachedImage
+		var err error
+		if p.shared != nil {
+			loaded, err = p.shared.loadImage(ctx, cacheKey, func() (*xpsCachedImage, error) {
+				return p.decodeXPSImage(ctx, imagePart, profilePart)
+			})
+		} else {
+			loaded, err = p.decodeXPSImage(ctx, imagePart, profilePart)
+		}
+		if err != nil {
+			return "", err
+		}
+		if id, ok := p.imageByHash[loaded.digest]; ok {
+			p.images[cacheKey] = id
+			return id, nil
+		}
+		placeholder := p.stage.addImage(cacheKey, imagePart, profilePart, loaded)
+		p.images[cacheKey] = placeholder
+		p.imageByHash[loaded.digest] = placeholder
+		return placeholder, nil
+	}
+	loaded, err := p.decodeXPSImage(ctx, imagePart, profilePart)
+	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256(encoded)
-	if id, ok := p.imageByHash[digest]; ok {
+	if id, ok := p.imageByHash[loaded.digest]; ok {
 		p.images[cacheKey] = id
 		return id, nil
 	}
-	id, err := p.editor.addDecodedImageContext(ctx, encoded, nrgba)
+	var id string
+	if loaded.isRaw {
+		id, err = p.editor.AddImageContext(ctx, loaded.raw)
+		if err != nil {
+			imgRes, decErr := p.source.Image(ctx, imagePart, nil)
+			if decErr != nil {
+				return "", err
+			}
+			nrgba, convErr := imgRes.ToNRGBA(ctx, nil)
+			if convErr != nil {
+				return "", convErr
+			}
+			encoded, encErr := encodeXPSImportedImage(nrgba, p.compression)
+			if encErr != nil {
+				return "", encErr
+			}
+			loaded = &xpsCachedImage{digest: sha256.Sum256(encoded), raw: encoded, decoded: nrgba}
+			if existID, ok := p.imageByHash[loaded.digest]; ok {
+				p.images[cacheKey] = existID
+				return existID, nil
+			}
+			id, err = p.editor.addDecodedImageContext(ctx, loaded.raw, loaded.decoded)
+		}
+	} else {
+		id, err = p.editor.addDecodedImageContext(ctx, loaded.raw, loaded.decoded)
+	}
 	if err != nil {
 		return "", err
 	}
 	p.images[cacheKey] = id
-	p.imageByHash[digest] = id
+	p.imageByHash[loaded.digest] = id
 	return id, nil
 }
 

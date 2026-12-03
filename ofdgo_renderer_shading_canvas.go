@@ -123,7 +123,7 @@ func resolveShdPaint(ctx *canvas.Context, paint any) (any, *canvas.Path, canvas.
 		if clip != nil && s.view != canvas.Identity {
 			clip = clip.Transform(s.view)
 		}
-		if s.sample != nil || pdfGradientNeedsSampling(ctx.Renderer, g.Grad) {
+		if s.sample != nil || pdfGradientNeedsSampling(ctx.Renderer, g.Grad) || xpsRadialNeedsSampling(ctx.Renderer, g) {
 			return s.sampledRaster(), clip, s.view
 		}
 		if s.mapType != "Reflect" {
@@ -150,7 +150,11 @@ func resolveShdPaint(ctx *canvas.Context, paint any) (any, *canvas.Path, canvas.
 			return s.sampledRaster(), clip, s.view
 		}
 		gradient := reflectShdGrad(g.Grad, s.period, lo, hi)
-		return gradient.ToRadial(g.C0.Add(d.Mul(lo)), math.Max(0, g.R0+dr*lo), g.C0.Add(d.Mul(hi)), math.Max(0, g.R0+dr*hi)), clip, s.view
+		expanded := gradient.ToRadial(g.C0.Add(d.Mul(lo)), math.Max(0, g.R0+dr*lo), g.C0.Add(d.Mul(hi)), math.Max(0, g.R0+dr*hi))
+		if xpsRadialNeedsSampling(ctx.Renderer, expanded) {
+			return s.sampledRaster(), clip, s.view
+		}
+		return expanded, clip, s.view
 	}
 	return s.gradient, nil, s.view
 }
@@ -181,7 +185,7 @@ func transformShdPaint(paint any, parentCTM *Matrix, bx, by, pageH float64, boun
 }
 
 // drawRepeatAxialPath 按周期裁剪并绘制轴向重复渐变
-// 入参: ctx 画布上下文, path 填充路径, gradient 重复渐变, view 渐变变换, operation 取消上下文
+// 入参: ctx 画布上下文, path 填充路径, gradient 重复渐变, view 渐变变换, operation 取消Context
 // 返回: error 取消错误
 func drawRepeatAxialPath(ctx *canvas.Context, path *canvas.Path, gradient *repeatAxialGradient, view canvas.Matrix, operation context.Context) error {
 	p := path.Copy()
@@ -337,6 +341,16 @@ func pdfGradientNeedsSampling(renderer canvas.Renderer, stops canvas.Grad) bool 
 	return false
 }
 
+// xpsRadialNeedsSampling 判断XPS渲染目标上的双圆径向渐变是否因偏心且内圆非零而需回退光栅采样
+// 入参: renderer 目标渲染器, g 径向渐变
+// 返回: bool 是否需要回退光栅采样
+func xpsRadialNeedsSampling(renderer canvas.Renderer, g *canvas.RadialGradient) bool {
+	if _, ok := renderer.(*xpsPageRenderer); !ok || g == nil {
+		return false
+	}
+	return min(g.R0, g.R1) > 1e-6 && g.C1.Sub(g.C0).Length() > 1e-6
+}
+
 // axialShdClip 获取轴向渐变的延伸裁剪区域
 // 入参: gradient 轴向渐变, extend 延伸方向, bounds 可见区域
 // 返回: *canvas.Path 裁剪区域
@@ -412,7 +426,7 @@ func (g *repeatAxialGradient) SetColorSpace(space canvas.ColorSpace) canvas.Grad
 }
 
 // drawSampledShading 按输出精度采样后端不能原生表达的局部渐变，不改写OFD对象
-// 入参: ctx 绘制上下文, path 已裁剪轮廓, view 渐变变换, gradient 渐变采样器
+// 入参: ctx 画布状态, path 已裁剪轮廓, view 渐变变换, gradient 渐变采样器
 func (r *Renderer) drawSampledShading(ctx *canvas.Context, path *canvas.Path, view canvas.Matrix, gradient rasterGradientCanvas) {
 	if path.Empty() {
 		return

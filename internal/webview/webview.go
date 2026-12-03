@@ -199,7 +199,7 @@ type committedFileWriter struct {
 }
 
 // Run 启动共用WebUI的原生入口
-// 入参: ctx 运行上下文, paths 初始文件路径, dataDir 浏览器数据目录
+// 入参: ctx 运行Context, paths 初始文件路径, dataDir 浏览器数据目录
 // 返回: error 启动或运行错误
 func Run(ctx context.Context, paths []string, dataDir string) error {
 	options, err := windowOptions(dataDir)
@@ -555,14 +555,14 @@ func associationError(err error) error {
 }
 
 // applicationUpdate 比较官网与当前构建版本，兼容语义版本号与时间戳格式，仅远程更新时返回true
-// 入参: ctx 请求上下文, version 当前版本, endpoint 官网地址
+// 入参: ctx 请求Context, version 当前版本, endpoint 官网地址
 // 返回: bool 是否有更新, error 检查错误
 func applicationUpdate(ctx context.Context, version, endpoint string) (bool, error) {
 	return applicationUpdateWithTransport(ctx, nil, version, endpoint)
 }
 
 // applicationUpdateWithTransport 使用可选传输层检查远程更新，并禁止HTTPS重定向降级为HTTP
-// 入参: ctx 请求上下文, transport 可选HTTP传输层, version 当前版本, endpoint 官网地址
+// 入参: ctx 请求Context, transport 可选HTTP传输层, version 当前版本, endpoint 官网地址
 // 返回: bool 是否有更新, error 检查错误
 func applicationUpdateWithTransport(ctx context.Context, transport http.RoundTripper, version, endpoint string) (bool, error) {
 	current, ok := parseBuildVersion(version)
@@ -1792,7 +1792,7 @@ func (h *host) sendPaths(names []string, event string) (bool, error) {
 }
 
 // receiveLaunch 接收已有进程转交的文件及激活请求
-// 入参: ctx 请求上下文, data 文件路径消息
+// 入参: ctx 请求Context, data 文件路径消息
 // 返回: error 接收错误
 func (h *host) receiveLaunch(ctx context.Context, data []byte) error {
 	var paths []string
@@ -1847,7 +1847,7 @@ func (h *host) flushLaunch() error {
 }
 
 // call 执行宿主协议并保留业务结果结构
-// 入参: ctx 调用上下文, name 方法名称, value 已解码参数
+// 入参: ctx 调用Context, name 方法名称, value 已解码参数
 // 返回: any 调用结果, error 执行错误
 func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	args, ok := value.(map[string]any)
@@ -2011,10 +2011,22 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			succeeded := result != nil && result["ok"] == true
 			finishCall(succeeded)
 			encoded := h.encode(page, result)
-			unchanged := false
+			skipped := false
 			if succeeded {
 				if data, ok := result["data"].(map[string]any); ok {
-					unchanged, _ = data["unchanged"].(bool)
+					unchanged, _ := data["unchanged"].(bool)
+					var writtenBytes int64
+					switch v := data["bytes"].(type) {
+					case int64:
+						writtenBytes = v
+					case int:
+						writtenBytes = int64(v)
+					case float64:
+						writtenBytes = int64(v)
+					case json.Number:
+						writtenBytes, _ = v.Int64()
+					}
+					skipped = unchanged && writtenBytes == 0
 				}
 			}
 			h.mu.Lock()
@@ -2027,7 +2039,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 				h.batchResults = make(map[string]any)
 			}
 			h.batchResults[key] = encoded
-			if succeeded && !unchanged && destID != "" && outputName != "" {
+			if succeeded && !skipped && destID != "" && outputName != "" {
 				if h.batchOutputs == nil {
 					h.batchOutputs = make(map[string]batchOutput)
 				}
@@ -2394,7 +2406,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 }
 
 // encodeRenderPage 对页面渲染结果执行零拷贝编码，图片与字体直连只读内存池，大SVG转为一次性自动释放流
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, result 原生渲染结果
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, result 原生渲染结果
 // 返回: any 零拷贝编码后的渲染响应
 func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, result map[string]any) any {
 	data, ok := result["data"].(map[string]any)
@@ -2439,7 +2451,7 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 }
 
 // encodeRenderImages 将渲染结果中的图片字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, value 图片列表
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 图片列表
 // 返回: any 零拷贝图片描述列表
 func (h *host) encodeRenderImages(ctx context.Context, engineID, docToken string, value any) any {
 	items, ok := value.([]any)
@@ -2478,7 +2490,7 @@ func (h *host) encodeRenderImages(ctx context.Context, engineID, docToken string
 }
 
 // encodeRenderFonts 将渲染结果中的字体字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, value 字体列表
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 字体列表
 // 返回: any 零拷贝字体描述列表
 func (h *host) encodeRenderFonts(ctx context.Context, engineID, docToken string, value any) any {
 	items, ok := value.([]any)
@@ -2526,7 +2538,7 @@ func (h *host) encodeRenderFonts(ctx context.Context, engineID, docToken string,
 }
 
 // encodeSVGFontData 将按需请求的字体字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, args 请求参数, result 原生响应
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, args 请求参数, result 原生响应
 // 返回: any 编码后的字体响应
 func (h *host) encodeSVGFontData(ctx context.Context, engineID, docToken string, args []any, result map[string]any) any {
 	data, ok := result["data"].(map[string]any)
@@ -2546,7 +2558,7 @@ func (h *host) encodeSVGFontData(ctx context.Context, engineID, docToken string,
 }
 
 // encode 将二进制输出登记为页面资源
-// 入参: ctx 页面上下文, value 原生调用结果
+// 入参: ctx 页面Context, value 原生调用结果
 // 返回: any 包含资源描述的调用结果
 func (h *host) encode(ctx context.Context, value any) any {
 	switch v := value.(type) {
@@ -2592,7 +2604,7 @@ func (h *host) discard(value any) {
 }
 
 // openWriter 将授权目标转换为原生事务写入器
-// 入参: ctx 调用上下文, value 目标句柄, name 输出文件名
+// 入参: ctx 调用Context, value 目标句柄, name 输出文件名
 // 返回: io.WriteCloser 事务写入器, error 创建错误
 func (h *host) openWriter(ctx context.Context, value any, name string) (io.WriteCloser, error) {
 	if err := ctx.Err(); err != nil {
@@ -2691,7 +2703,7 @@ func (s *fileStore) committedFile(id string) (map[string]any, error) {
 }
 
 // reserveOutput 为一次转换预留独立输出文件或目录
-// 入参: ctx 调用上下文, request 输出请求
+// 入参: ctx 调用Context, request 输出请求
 // 返回: webui.NativeOutputTarget 预留目标, error 创建错误
 func (h *host) reserveOutput(ctx context.Context, request webui.NativeOutputRequest) (webui.NativeOutputTarget, error) {
 	if err := ctx.Err(); err != nil {
@@ -2703,7 +2715,7 @@ func (h *host) reserveOutput(ctx context.Context, request webui.NativeOutputRequ
 }
 
 // cleanupOutput 回滚本次转换创建的输出入口
-// 入参: ctx 调用上下文, target 预留目标
+// 入参: ctx 调用Context, target 预留目标
 // 返回: error 清理错误
 func (h *host) cleanupOutput(ctx context.Context, target webui.NativeOutputTarget) error {
 	return h.files.remove(handleID(target.Destination), target.Name, true)
@@ -2755,7 +2767,7 @@ func (h *host) readFonts() {
 }
 
 // loadFont 按转换请求读取并缓存单个系统字体
-// 入参: ctx 调用上下文, name 字体别名对应的文件名
+// 入参: ctx 调用Context, name 字体别名对应的文件名
 // 返回: []byte 字体数据, error 读取错误
 func (h *host) loadFont(ctx context.Context, name string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {

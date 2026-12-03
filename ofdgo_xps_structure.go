@@ -20,14 +20,14 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 
-	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 )
 
 // importMetadata 将XPS核心属性元数据映射并写入OFD DocInfo
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: error 读取错误
 func (p *xpsImporter) importMetadata(ctx context.Context) error {
 	if p.reader == nil {
@@ -35,14 +35,14 @@ func (p *xpsImporter) importMetadata(ctx context.Context) error {
 	}
 	props, err := p.reader.CorePropertiesWithOptions(ctx, &xpsgo.CorePropertiesOptions{RelaxInvalidDates: !p.strict})
 	if err != nil && !errors.Is(err, xpsgo.ErrNotFound) {
-		if p.strict {
+		if p.strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return err
 		}
-		p.addWarning(XPSDiagnostic{Document: p.docIndex + 1, Message: err.Error()})
+		p.addWarning(Diagnostic{Document: p.docIndex + 1, Message: err.Error()})
 	}
 	if props != nil {
 		for _, diag := range props.Diagnostics {
-			p.addWarning(XPSDiagnostic{Document: p.docIndex + 1, Part: diag.Part, Element: diag.Element, Message: diag.Message})
+			p.addWarning(Diagnostic{Document: p.docIndex + 1, Part: diag.Part, Element: diag.Element, Message: diag.Message})
 		}
 	}
 	applyXPSCoreProperties(&p.editor.Info, props)
@@ -96,19 +96,35 @@ func applyXPSCoreProperties(info *DocInfo, props *xpsgo.CoreProperties) {
 	}
 }
 
-// xpsCoreDate 复用PDF元数据日期规则，将W3CDTF日期时间按声明时区转换为OFD日期，缺少日精度或格式无效时返回空
+// xpsCoreDate 将W3CDTF日期时间按声明时区转换为OFD日期，缺少日精度或格式无效时返回空
 // 入参: value W3CDTF日期时间
 // 返回: string OFD日期
 func xpsCoreDate(value string) string {
-	date, day, _, err := codecpdf.MetadataDate(strings.TrimSpace(value), true)
-	if err != nil || !day {
+	text := strings.TrimSpace(value)
+	if text == "" || strings.Contains(text, ",") {
 		return ""
 	}
-	return date.Format("2006-01-02")
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04Z07:00", "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02"} {
+		date, err := time.Parse(layout, text)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(layout, "Z07:00") && !strings.HasSuffix(text, "Z") && !strings.HasSuffix(text, "z") {
+			zone := text[len(text)-6:]
+			if zone[1:3] > "23" || zone[4:] > "59" {
+				return ""
+			}
+		}
+		if len(text) < 10 || date.Year() <= 0 {
+			return ""
+		}
+		return date.Format("2006-01-02")
+	}
+	return ""
 }
 
 // importOutlines 将XPS DocumentStructure目录大纲树转换为OFD多级书签
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: error 读取或构建错误
 func (p *xpsImporter) importOutlines(ctx context.Context) error {
 	if p.reader == nil {
@@ -119,10 +135,10 @@ func (p *xpsImporter) importOutlines(ctx context.Context) error {
 		if errors.Is(err, xpsgo.ErrNotFound) {
 			return nil
 		}
-		if p.strict {
+		if p.strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return err
 		}
-		p.addWarning(XPSDiagnostic{Document: p.docIndex + 1, Message: err.Error()})
+		p.addWarning(Diagnostic{Document: p.docIndex + 1, Message: err.Error()})
 		return nil
 	}
 	if ds == nil || ds.Outline == nil || len(ds.Outline.Entries) == 0 {
@@ -132,7 +148,7 @@ func (p *xpsImporter) importOutlines(ctx context.Context) error {
 }
 
 // applyDocumentOutline 按Level层级将DocumentOutline条目写入编辑器大纲树
-// 入参: ctx 取消上下文, basePart 结构部件URI, outline 源目录树
+// 入参: ctx 取消Context, basePart 结构部件URI, outline 源目录树
 // 返回: error 添加错误
 func (p *xpsImporter) applyDocumentOutline(ctx context.Context, basePart string, outline *xpsgo.DocumentOutline) error {
 	type stackFrame struct {
@@ -151,7 +167,7 @@ func (p *xpsImporter) applyDocumentOutline(ctx context.Context, basePart string,
 		if title == "" {
 			continue
 		}
-		targetPage := 0
+		targetPage := -1
 		var actions []Action
 		if entry.Target != "" {
 			actions = p.resolveLinkAction(ctx, basePart, entry.Target)
@@ -179,7 +195,12 @@ func (p *xpsImporter) applyDocumentOutline(ctx context.Context, basePart string,
 			continue
 		}
 		if len(actions) > 0 {
-			_ = p.editor.SetOutlineActions(nodePath, actions)
+			if err := p.editor.SetOutlineActions(nodePath, actions); err != nil {
+				if p.strict {
+					return err
+				}
+				p.addWarning(Diagnostic{Document: p.docIndex + 1, Part: basePart, Element: "OutlineEntry", Message: err.Error()})
+			}
 		}
 		stack = append(stack, stackFrame{level: entry.Level, path: nodePath})
 	}
@@ -187,7 +208,7 @@ func (p *xpsImporter) applyDocumentOutline(ctx context.Context, basePart string,
 }
 
 // resolveLinkAction 将XPS内部或外部NavigateURI解析为OFD动作列表
-// 入参: ctx 取消上下文, basePart 源部件URI, uri 目标URI
+// 入参: ctx 取消Context, basePart 源部件URI, uri 目标URI
 // 返回: []Action OFD动作列表
 func (p *xpsImporter) resolveLinkAction(ctx context.Context, basePart, uri string) []Action {
 	uri = strings.TrimSpace(uri)
@@ -201,7 +222,8 @@ func (p *xpsImporter) resolveLinkAction(ctx context.Context, basePart, uri strin
 	if err != nil {
 		resolved, rErr := p.reader.ResolveLink(ctx, basePart, uri)
 		if rErr != nil {
-			if strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") || strings.HasPrefix(uri, "mailto:") {
+			lower := strings.ToLower(uri)
+			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
 				return []Action{{Event: "CLICK", URI: &URI{URI: uri}}}
 			}
 			return nil
@@ -243,7 +265,8 @@ func (p *xpsImporter) resolveLinkAction(ctx context.Context, basePart, uri strin
 // 入参: basePart 源部件URI, uri 目标URI
 // 返回: []Action OFD动作列表
 func (p *xpsImporter) resolveStreamLinkAction(basePart, uri string) []Action {
-	if strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") || strings.HasPrefix(uri, "mailto:") {
+	lower := strings.ToLower(uri)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
 		return []Action{{Event: "CLICK", URI: &URI{URI: uri}}}
 	}
 	parsed, err := url.Parse(uri)
@@ -272,12 +295,29 @@ func (p *xpsImporter) resolveStreamLinkAction(basePart, uri string) []Action {
 		}
 	}
 	if parsed.Fragment != "" {
-		if anchor, ok := p.streamAnchors[parsed.Fragment]; ok && anchor.pageIdx >= 0 && anchor.pageIdx < len(p.pageIDs) {
-			if targetPageIdx < 0 || anchor.pageIdx == targetPageIdx {
-				dest := &Dest{Type: "Fit", PageID: p.pageIDs[anchor.pageIdx]}
-				if anchor.hasPos {
-					left := anchor.x
-					top := anchor.y
+		if anchors := p.streamAnchors[parsed.Fragment]; len(anchors) > 0 {
+			isPagePath := strings.HasSuffix(strings.ToLower(parsed.Path), ".fpage")
+			var matched *xpsStreamAnchor
+			if targetPageIdx >= 0 {
+				for i := range anchors {
+					if anchors[i].pageIdx == targetPageIdx && anchors[i].pageIdx < len(p.pageIDs) {
+						matched = &anchors[i]
+						break
+					}
+				}
+			} else if !isPagePath {
+				for i := range anchors {
+					if anchors[i].pageIdx >= 0 && anchors[i].pageIdx < len(p.pageIDs) {
+						matched = &anchors[i]
+						break
+					}
+				}
+			}
+			if matched != nil {
+				dest := &Dest{Type: "Fit", PageID: p.pageIDs[matched.pageIdx]}
+				if matched.hasPos {
+					left := matched.x
+					top := matched.y
 					dest.Type = "XYZ"
 					dest.Left = &left
 					dest.Top = &top

@@ -16,7 +16,7 @@ package ofdgo
 
 import "fmt"
 
-// CompatibilityOptions 配置非标准兼容选项，零值严格遵循标准
+// CompatibilityOptions 配置非标准OFD文件的兼容选项，零值严格遵循GB/T 33190标准
 // IgnorePathCase在精确路径未命中且忽略大小写匹配唯一时回退至实际包内路径
 // RelaxImageMask放宽图像蒙版的尺寸一致性与格式限制
 // TransparentStampBackground将印章的白色背景转换为透明
@@ -44,6 +44,22 @@ func (o CompatibilityOptions) normalized() CompatibilityOptions {
 		o.StampOpacity = 0
 	}
 	return o
+}
+
+// mergeCompatibility 合并两组非标准兼容选项，布尔开关按逻辑或合并，非零印章不透明度以primary优先
+// 入参: primary 主兼容选项, secondary 补充兼容选项
+// 返回: CompatibilityOptions 合并后的兼容选项
+func mergeCompatibility(primary, secondary CompatibilityOptions) CompatibilityOptions {
+	merged := CompatibilityOptions{
+		IgnorePathCase:             primary.IgnorePathCase || secondary.IgnorePathCase,
+		RelaxImageMask:             primary.RelaxImageMask || secondary.RelaxImageMask,
+		TransparentStampBackground: primary.TransparentStampBackground || secondary.TransparentStampBackground,
+		StampOpacity:               primary.StampOpacity,
+	}
+	if merged.StampOpacity == 0 {
+		merged.StampOpacity = secondary.StampOpacity
+	}
+	return merged
 }
 
 // stampAlphaByte 返回印章整体不透明度对应的单字节透明度因子
@@ -134,8 +150,10 @@ func (r *Renderer) SetCompatibility(options CompatibilityOptions) {
 // 入参: pathCaseChanged 是否变更包路径大小写兼容模式
 func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 	if r.backendStates != nil {
-		if state, ok := r.backendStates[DefaultBackend{}].(*canvasBackendState); ok && state != nil {
-			clear(state.stampSessions)
+		for _, state := range r.backendStates {
+			if resetter, ok := state.(backendCompatibilityResetter); ok && resetter != nil {
+				resetter.resetCompatibility()
+			}
 		}
 		delete(r.backendStates, stampContentStateKey{})
 	}
@@ -144,8 +162,11 @@ func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 		r.templatePages.clear()
 		clear(r.templatePageCache)
 		if r.sharedBackendStates != nil {
-			delete(r.sharedBackendStates, svgTemplateCacheKey{})
-			delete(r.sharedBackendStates, canvasTemplateCommandsKey{})
+			for key := range r.sharedBackendStates {
+				if _, ok := key.(sharedPathCacheKey); ok {
+					delete(r.sharedBackendStates, key)
+				}
+			}
 		}
 	}
 }

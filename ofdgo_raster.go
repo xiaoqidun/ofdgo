@@ -1136,7 +1136,7 @@ func clipRasterCommandsToViewport(commands []RasterCommand, t RasterMatrix, fact
 		if cmd.Stroke != nil {
 			stroke := *cmd.Stroke
 			stroke.Width *= factor
-			stroke.DashOffset, stroke.Dashes = scaleCanvasDash(stroke.DashOffset, stroke.Dashes, factor)
+			stroke.DashOffset, stroke.Dashes = scaleDashPattern(stroke.DashOffset, stroke.Dashes, factor)
 			next.Stroke = &stroke
 		}
 		if cmd.Clip != nil {

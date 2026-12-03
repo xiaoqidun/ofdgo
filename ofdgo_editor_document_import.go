@@ -63,7 +63,7 @@ func documentImportVersion(target, source string) (string, error) {
 }
 
 // documentImportOccupied 保留目标全部文档及版本的已声明路径
-// 入参: ctx 取消上下文, reader 目标阅读器, data 根索引原文, root 根索引节点
+// 入参: ctx 取消Context, reader 目标阅读器, data 根索引原文, root 根索引节点
 // 返回: map[string][]byte 占用路径, error 扫描错误
 func documentImportOccupied(ctx context.Context, reader *Reader, data []byte, root *editorXML) (map[string][]byte, error) {
 	migration := &editorDocumentImport{ctx: ctx, source: reader, files: make(map[string]*versionEditFile),
@@ -196,12 +196,48 @@ func (e *Editor) ImportDocumentsWithOptions(source *Reader, indexes []int, at in
 	return e.ImportDocumentsContext(context.Background(), source, indexes, at, options)
 }
 
+// ImportInputDocuments 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定整文档导入当前编辑器
+// documents为nil时导入外部包全部文档，空非nil切片不导入，不关闭调用方传入的input
+// 入参: ctx 取消Context, input 外部文档输入, documents 来源零基文档索引，nil表示全部文档, at 目标插入位置, options 外部导入选项
+// 返回: []int 新文档索引, error 识别、转换、导入或取消错误
+func (e *Editor) ImportInputDocuments(ctx context.Context, input *Input, documents []int, at int, options ExternalImportOptions) ([]int, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if at < 0 || at > e.DocumentCount() {
+		return nil, fmt.Errorf("document index %d out of range", at)
+	}
+	if documents != nil && len(documents) == 0 {
+		return []int{}, ctx.Err()
+	}
+	merged := e.mergeExternalImportOptions(options)
+	merged.DocumentIndex = 0
+	sourceReader, err := openImportSource(ctx, input, merged, false)
+	if err != nil {
+		return nil, err
+	}
+	defer sourceReader.Close()
+	return e.ImportDocumentsContext(ctx, sourceReader, documents, at, merged.Documents)
+}
+
 // ImportDocumentsContext 原子导入文档并保留一次撤销记录
 // 保持输入索引顺序，拒绝重复索引，返回后可关闭来源阅读器
 // 保留签名数据和证书，入口或引用迁移后应重新验签
-// 入参: ctx 取消上下文, source 来源阅读器, indexes 从0开始的文档索引，nil表示全部，空切片不导入, at 从0开始的插入位置，可等于文档数, options 导入选项
+// 入参: ctx 取消Context, source 来源阅读器, indexes 从0开始的文档索引，nil表示全部，空切片不导入, at 从0开始的插入位置，可等于文档数, options 导入选项
 // 返回: []int 新文档索引, error 校验、导入或取消错误
 func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, indexes []int, at int, options DocumentImportOptions) ([]int, error) {
+	if e == nil {
+		return nil, fmt.Errorf("nil editor")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -505,13 +541,10 @@ func (m *editorDocumentImport) filterSignatureList(name string, data []byte) ([]
 	if err := m.ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if m.source == nil || m.source.ofd == nil || len(m.selectedDocs) == 0 || len(m.selectedDocs) >= m.source.DocumentCount() {
+	if m.source.ofd == nil {
 		return data, false, nil
 	}
 	cleanList := cleanPackagePath(name)
-	if !validPackagePath(cleanList) {
-		return data, false, nil
-	}
 	var list Signatures
 	if err := xml.Unmarshal(data, &list); err != nil || len(list.List) == 0 {
 		return data, false, nil

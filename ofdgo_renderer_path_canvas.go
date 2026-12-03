@@ -161,7 +161,7 @@ func (s *pathStyle) applyPathObject(r *Renderer, obj PathObject, bx, by, pageH f
 func (s *pathStyle) scale(ctm Matrix) {
 	if scale := math.Sqrt(math.Abs(ctm.a*ctm.d - ctm.b*ctm.c)); scale > 0 {
 		s.lineWidth *= scale
-		s.dashOffset, s.dashPattern = scaleCanvasDash(s.dashOffset, s.dashPattern, scale)
+		s.dashOffset, s.dashPattern = scaleDashPattern(s.dashOffset, s.dashPattern, scale)
 	}
 }
 
@@ -251,7 +251,7 @@ func (r *Renderer) renderPath(ctx *canvas.Context, obj PathObject, pageH float64
 		lw := st.lineWidth
 		do := st.dashOffset
 		dpPat := slices.Clone(st.dashPattern)
-		if normalizedOffset, normalizedDashes := normalizeCanvasDash(do, dpPat); len(normalizedDashes) > 0 {
+		if normalizedOffset, normalizedDashes := normalizeDashPattern(do, dpPat); len(normalizedDashes) > 0 {
 			do, dpPat = normalizedOffset, normalizedDashes
 			st.dashOffset, st.dashPattern = do, slices.Clone(dpPat)
 		}

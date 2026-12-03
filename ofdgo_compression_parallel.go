@@ -220,7 +220,7 @@ func (e *Editor) prepareOutputImages(keys []string, load func(string) ([]byte, e
 		if sources != nil {
 			sources[key] = outputImageSource{key: cacheKey, format: outputImageFormat(data)}
 		}
-		if e.imageAlreadyOptimized(hash, options) {
+		if e.imageAlreadyOptimized(hash, e.output.options) {
 			continue
 		}
 		if _, cached := results[cacheKey]; cached {

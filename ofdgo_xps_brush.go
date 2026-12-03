@@ -29,7 +29,7 @@ import (
 )
 
 // buildBrush 将XPS画刷转换为OFD填充色（纯色、ICC色、轴向渐变、径向渐变或平铺图案），无法无损表达时标记fallback
-// 入参: ctx 取消上下文, brush XPS画刷, state 当前图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消Context, brush XPS画刷, state 当前图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor OFD填充色, bool 是否需要局部光栅回退, error 解析错误
 func (p *xpsImporter) buildBrush(ctx context.Context, brush *xpsgo.Brush, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	if brush == nil {
@@ -65,7 +65,7 @@ func (p *xpsImporter) buildBrush(ctx context.Context, brush *xpsgo.Brush, state 
 }
 
 // buildSolidFillColor 将XPS纯色（sRGB、scRGB、ContextColor+ICC）转换为OFD FillColor
-// 入参: ctx 取消上下文, basePart 相对ICC基准部件, value XPS颜色, opacity 额外不透明度
+// 入参: ctx 取消Context, basePart 相对ICC基准部件, value XPS颜色, opacity 额外不透明度
 // 返回: *FillColor OFD纯色节点, error 色彩解析错误
 func (p *xpsImporter) buildSolidFillColor(ctx context.Context, basePart string, value xpsgo.Color, opacity float64) (*FillColor, error) {
 	resolved, err := p.source.ResolveColor(ctx, basePart, value, nil)
@@ -76,7 +76,7 @@ func (p *xpsImporter) buildSolidFillColor(ctx context.Context, basePart string, 
 }
 
 // resolvedColorToFill 根据解算颜色生成保留ICC配置或标准sRGB的OFD FillColor
-// 入参: ctx 取消上下文, basePart 基准部件, raw 原始颜色定义, resolved 已解算颜色, opacity 附加不透明度
+// 入参: ctx 取消Context, basePart 基准部件, raw 原始颜色定义, resolved 已解算颜色, opacity 附加不透明度
 // 返回: *FillColor OFD填充色, error 颜色空间注册错误
 func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, raw xpsgo.Color, resolved xpsgo.ResolvedColor, opacity float64) (*FillColor, error) {
 	alphaByte := xpsClampByte(clampUnit(resolved.Alpha) * clampUnit(opacity))
@@ -90,22 +90,28 @@ func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, 
 	}
 	if raw.Space == xpsgo.ColorContext && raw.ProfileURI != "" {
 		csModel := strings.ToUpper(strings.TrimSpace(resolved.ProfileSpace))
-		if (csModel == "CMYK" || csModel == "RGB" || csModel == "GRAY") && len(raw.Components) > 0 {
-			wantN := map[string]int{"GRAY": 1, "RGB": 3, "CMYK": 4}[csModel]
-			if len(raw.Components) == wantN {
-				if icc, iccErr := p.source.ColorProfileFrom(ctx, basePart, raw.ProfileURI); iccErr == nil && len(icc) > 0 {
-					csID, csErr := p.registerICCColorSpace(csModel, icc)
-					if csErr == nil && csID != "" {
-						vals := make([]string, wantN)
-						for i, comp := range raw.Components {
-							vals[i] = strconv.Itoa(xpsClampByte(comp))
-						}
-						return &FillColor{
-							Value:      strings.Join(vals, " "),
-							ColorSpace: csID,
-							Alpha:      alphaPtr,
-						}, nil
+		var wantN int
+		switch csModel {
+		case "GRAY":
+			wantN = 1
+		case "RGB":
+			wantN = 3
+		case "CMYK":
+			wantN = 4
+		}
+		if wantN > 0 && len(raw.Components) == wantN {
+			if icc, iccErr := p.source.ColorProfileFrom(ctx, basePart, raw.ProfileURI); iccErr == nil && len(icc) > 0 {
+				csID, csErr := p.registerICCColorSpace(csModel, icc)
+				if csErr == nil && csID != "" {
+					vals := make([]string, wantN)
+					for i, comp := range raw.Components {
+						vals[i] = strconv.Itoa(xpsClampByte(comp))
 					}
+					return &FillColor{
+						Value:      strings.Join(vals, " "),
+						ColorSpace: csID,
+						Alpha:      alphaPtr,
+					}, nil
 				}
 			}
 		}
@@ -116,9 +122,9 @@ func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, 
 	}, nil
 }
 
-// registerICCColorSpace 按色彩模型与ICC内容哈希去重注册OFD颜色空间
+// registerICCColorSpace 按色彩模型与ICC内容哈希去重注册OFD颜色空间，并发模式下写入页级暂存区
 // 入参: model 颜色空间模型GRAY/RGB/CMYK, icc ICC配置字节
-// 返回: string 颜色空间资源ID, error 注册错误
+// 返回: string 颜色空间资源ID或占位标识, error 注册错误
 func (p *xpsImporter) registerICCColorSpace(model string, icc []byte) (string, error) {
 	h := sha256.New()
 	_, _ = h.Write([]byte(model))
@@ -129,6 +135,11 @@ func (p *xpsImporter) registerICCColorSpace(model string, icc []byte) (string, e
 	if id, ok := p.colorSpaces[key]; ok {
 		return id, nil
 	}
+	if p.stage != nil {
+		placeholder := p.stage.addColorSpace(key, model, icc)
+		p.colorSpaces[key] = placeholder
+		return placeholder, nil
+	}
 	id, err := p.editor.AddColorSpace(ColorSpace{Type: model, BitsPerComponent: 8}, icc)
 	if err != nil {
 		return "", err
@@ -138,11 +149,14 @@ func (p *xpsImporter) registerICCColorSpace(model string, icc []byte) (string, e
 }
 
 // buildLinearGradient 将XPS线性渐变转换为OFD AxialShd轴向渐变
-// 入参: ctx 取消上下文, brush 线性渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消Context, brush 线性渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor 轴向渐变填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	rg, err := p.source.ResolveGradientStops(ctx, brush, basePart, state, &xpsgo.GradientResolveOptions{ResampleScRGB: true})
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
 		return nil, true, nil
 	}
 	if len(rg.Stops) == 0 {
@@ -187,11 +201,14 @@ func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brus
 }
 
 // buildRadialGradient 将XPS椭圆径向渐变按奇异值分解为OFD RadialShd离心率与旋转角
-// 入参: ctx 取消上下文, brush 径向渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消Context, brush 径向渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor 径向渐变填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	rg, err := p.source.ResolveGradientStops(ctx, brush, basePart, state, &xpsgo.GradientResolveOptions{ResampleScRGB: true})
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
 		return nil, true, nil
 	}
 	if len(rg.Stops) == 0 {
@@ -227,7 +244,14 @@ func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brus
 		fc, err := p.resolvedColorToFill(ctx, basePart, xpsgo.Color{}, last.Color, opacity)
 		return fc, false, err
 	}
-	start := codecxps.ApplyPoint(m, rg.Focus)
+	focus := rg.Focus
+	dx, dy := focus.X-rg.Center.X, focus.Y-rg.Center.Y
+	dist := math.Hypot(dx, dy)
+	if dist >= rg.Radius*(1-1e-4) && dist > 1e-12 {
+		scaleFocus := rg.Radius * (1 - 1e-3) / dist
+		focus = xpsgo.Point{X: rg.Center.X + dx*scaleFocus, Y: rg.Center.Y + dy*scaleFocus}
+	}
+	start := codecxps.ApplyPoint(m, focus)
 	end := codecxps.ApplyPoint(m, rg.Center)
 	segments := buildShdSegments(rg.Stops, opacity)
 	if len(segments) == 0 {
@@ -254,36 +278,55 @@ func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brus
 	}, false, nil
 }
 
-// buildTilePattern 将XPS平铺ImageBrush或VisualBrush转换为OFD Pattern图案填充
-// 入参: ctx 取消上下文, brush 平铺画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度
+// buildTilePattern 将XPS平铺ImageBrush或VisualBrush转换为OFD Pattern图案填充，纯矢量TileTile画刷优先输出矢量单元格
+// 入参: ctx 取消Context, brush 平铺画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度
 // 返回: *FillColor 图案填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64) (*FillColor, bool, error) {
 	patInfo, err := xpsgo.ResolveBrushTilePattern(brush, state.Matrix)
 	if err != nil || patInfo == nil || patInfo.TileWidth <= 1e-6 || patInfo.TileHeight <= 1e-6 {
 		return nil, true, nil
 	}
-	tileImg, _, err := p.source.RenderBrushTileWithState(ctx, brush, basePart, state, &xpsgo.RenderOptions{DPI: p.rasterDPI})
-	if err != nil || tileImg == nil || tileImg.Bounds().Empty() {
+	tileW := patInfo.TileWidth * codecxps.MMPerUnit
+	tileH := patInfo.TileHeight * codecxps.MMPerUnit
+	patToPageMM := codecxps.Multiply(codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit), patInfo.PatternToPage)
+	ctm := codecxps.Multiply(patToPageMM, codecxps.Scale(codecxps.UnitPerMM, codecxps.UnitPerMM))
+	if brush.Kind == xpsgo.BrushVisual && brush.TileMode == xpsgo.TileRepeat && brush.Visual != nil {
+		if objects, ok, vErr := p.buildVectorTileObjects(ctx, brush.Visual, basePart, state, patInfo.ViewboxToTile, opacity); vErr != nil {
+			return nil, false, vErr
+		} else if ok && len(objects) > 0 {
+			pattern := &Pattern{
+				Width:         tileW,
+				Height:        tileH,
+				XStep:         tileW,
+				YStep:         tileH,
+				ReflectMethod: "Normal",
+				RelativeTo:    "Page",
+				CTM:           codecxps.FormatMatrix(ctm),
+				CellContent:   PatternContent{Objects: objects},
+			}
+			return &FillColor{Pattern: pattern}, false, nil
+		}
+	}
+	tileBrush := *brush
+	tileBrush.Opacity = 1
+	tileImg, _, err := p.source.RenderBrushTileWithState(ctx, &tileBrush, basePart, state, &xpsgo.RenderOptions{DPI: p.rasterDPI})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return nil, true, nil
+	}
+	if tileImg == nil || tileImg.Bounds().Empty() {
 		return nil, true, nil
 	}
 	var pngBuf bytes.Buffer
 	if err := png.Encode(&pngBuf, tileImg); err != nil {
 		return nil, false, err
 	}
-	encoded := pngBuf.Bytes()
-	digest := sha256.Sum256(encoded)
-	resID, ok := p.imageByHash[digest]
-	if !ok {
-		resID, err = p.editor.addDecodedImageContext(ctx, encoded, tileImg)
-		if err != nil {
-			return nil, false, err
-		}
-		p.imageByHash[digest] = resID
+	resID, err := p.registerEncodedImage(ctx, pngBuf.Bytes(), tileImg)
+	if err != nil {
+		return nil, false, err
 	}
-	tileW := patInfo.TileWidth * codecxps.MMPerUnit
-	tileH := patInfo.TileHeight * codecxps.MMPerUnit
-	patToPageMM := codecxps.Multiply(codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit), patInfo.PatternToPage)
-	ctm := codecxps.Multiply(patToPageMM, codecxps.Scale(codecxps.UnitPerMM, codecxps.UnitPerMM))
 	cellImg := ImageObject{
 		Boundary:   codecxps.FormatNumbers(0, 0, tileW, tileH),
 		CTM:        codecxps.FormatNumbers(tileW, 0, 0, tileH, 0, 0),
@@ -307,6 +350,195 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 		},
 	}
 	return &FillColor{Pattern: pattern}, false, nil
+}
+
+// buildVectorTileObjects 尝试将无复杂回退的纯矢量VisualBrush单元格直接转换为OFD矢量图元列表
+// 入参: ctx 取消Context, root 瓦片根视觉元素, basePart 资源基准部件, state 父级图形状态, viewboxToTile 视图到瓦片矩阵, opacity 累计不透明度
+// 返回: []GraphicObject 矢量图元列表, bool 是否可纯矢量表达, error 错误
+func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Element, basePart string, state xpsgo.WalkState, viewboxToTile xpsgo.Matrix, opacity float64) ([]GraphicObject, bool, error) {
+	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
+	conv := &xpsSceneConverter{importer: p, ctx: ctx, pageIndex: -1}
+	var objects []GraphicObject
+	var walk func(elem xpsgo.Element, mat xpsgo.Matrix, op float64, clips []xpsgo.WalkClip, depth int) (bool, error)
+	walk = func(elem xpsgo.Element, mat xpsgo.Matrix, op float64, clips []xpsgo.WalkClip, depth int) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if elem == nil || depth > 16 {
+			return elem == nil, nil
+		}
+		switch v := elem.(type) {
+		case *xpsgo.Canvas:
+			if v.OpacityMask != nil {
+				return false, nil
+			}
+			localOp := clampUnit(v.Opacity)
+			if localOp < 0.9999 && len(v.Elements) > 1 {
+				return false, nil
+			}
+			nextMat := mat
+			if v.RenderTransform != nil {
+				nextMat = codecxps.Multiply(nextMat, *v.RenderTransform)
+			}
+			nextClips := clips
+			if v.Clip != nil {
+				nextClips = append(append([]xpsgo.WalkClip(nil), clips...), xpsgo.WalkClip{Geometry: v.Clip, Matrix: nextMat})
+			}
+			for _, child := range v.Elements {
+				ok, err := walk(child, nextMat, op*localOp, nextClips, depth+1)
+				if err != nil || !ok {
+					return false, err
+				}
+			}
+			return true, nil
+		case *xpsgo.Path:
+			if v.Data == nil || (v.Fill == nil && v.Stroke == nil) {
+				return true, nil
+			}
+			if v.OpacityMask != nil {
+				return false, nil
+			}
+			localOp := clampUnit(v.Opacity)
+			if v.Fill != nil && v.Stroke != nil && localOp < 0.9999 {
+				return false, nil
+			}
+			nextMat := mat
+			if v.RenderTransform != nil {
+				nextMat = codecxps.Multiply(nextMat, *v.RenderTransform)
+			}
+			nextClips := clips
+			if v.Clip != nil {
+				nextClips = append(append([]xpsgo.WalkClip(nil), clips...), xpsgo.WalkClip{Geometry: v.Clip, Matrix: nextMat})
+			}
+			pageMat := codecxps.Multiply(toMM, nextMat)
+			effMat := codecxps.EffectiveMatrix(v.Data, pageMat)
+			cellState := state
+			cellState.PagePart = basePart
+			cellState.Matrix = nextMat
+			cellState.Opacity = op * localOp
+			cellState.Clip = nextClips
+			cellState.NavigateURI = ""
+			if v.Fill != nil {
+				if v.Fill.Kind == xpsgo.BrushImage || v.Fill.Kind == xpsgo.BrushVisual {
+					return false, nil
+				}
+				bounds, ok := codecxps.GeometryBounds(v.Data, pageMat)
+				if ok {
+					box := xpsRectToBox(bounds)
+					if abbr, valid := codecxps.GeometryToAbbreviatedData(v.Data, pageMat, box.X, box.Y, true); valid {
+						fc, fb, err := p.buildBrush(ctx, v.Fill, cellState, cellState.Opacity, box)
+						if err != nil {
+							return false, err
+						}
+						if fb {
+							return false, nil
+						}
+						if fc != nil {
+							fillTrue, strokeFalse := true, false
+							po := PathObject{
+								Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
+								Fill:            &fillTrue,
+								Stroke:          &strokeFalse,
+								FillColor:       fc,
+								AbbreviatedData: abbr,
+								Clips:           conv.buildClips(nextClips, box),
+							}
+							if v.Data.FillRule == xpsgo.GeometryEvenOdd {
+								po.Rule = "Even-Odd"
+							}
+							objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
+						}
+					}
+				}
+			}
+			if v.Stroke != nil && v.StrokeThickness > 0 {
+				if v.Stroke.Kind == xpsgo.BrushImage || v.Stroke.Kind == xpsgo.BrushVisual {
+					return false, nil
+				}
+				walkEv := xpsgo.WalkPathEvent{
+					Data:               v.Data,
+					Stroke:             v.Stroke,
+					StrokeThickness:    v.StrokeThickness,
+					StrokeDashArray:    v.StrokeDashArray,
+					StrokeDashOffset:   v.StrokeDashOffset,
+					StrokeDashCap:      v.StrokeDashCap,
+					StrokeStartLineCap: v.StrokeStartLineCap,
+					StrokeEndLineCap:   v.StrokeEndLineCap,
+					StrokeLineJoin:     v.StrokeLineJoin,
+					StrokeMiterLimit:   v.StrokeMiterLimit,
+				}
+				if codecxps.NeedsStrokeOutline(walkEv, effMat) {
+					return false, nil
+				}
+				bounds, ok := codecxps.GeometryBounds(v.Data, pageMat)
+				if ok {
+					scale, _ := codecxps.IsUniformScale(effMat)
+					if scale <= 0 {
+						scale = codecxps.MMPerUnit
+					}
+					lineWidth := v.StrokeThickness * scale
+					pad := lineWidth * max(1.0, v.StrokeMiterLimit)
+					bounds.X -= pad
+					bounds.Y -= pad
+					bounds.Width += pad * 2
+					bounds.Height += pad * 2
+					box := xpsRectToBox(bounds)
+					if abbr, valid := codecxps.GeometryToAbbreviatedData(v.Data, pageMat, box.X, box.Y, false); valid {
+						fc, fb, err := p.buildBrush(ctx, v.Stroke, cellState, cellState.Opacity, box)
+						if err != nil {
+							return false, err
+						}
+						if fb {
+							return false, nil
+						}
+						if fc != nil {
+							fillFalse, strokeTrue := false, true
+							po := PathObject{
+								Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
+								Fill:            &fillFalse,
+								Stroke:          &strokeTrue,
+								StrokeColor:     (*StrokeColor)(fc),
+								LineWidth:       lineWidth,
+								LineWidthSet:    true,
+								Cap:             codecxps.MapLineCap(v.StrokeStartLineCap),
+								Join:            codecxps.MapLineJoin(v.StrokeLineJoin),
+								AbbreviatedData: abbr,
+								Clips:           conv.buildClips(nextClips, box),
+							}
+							if v.StrokeMiterLimit > 0 {
+								po.MiterLimit = v.StrokeMiterLimit
+								po.MiterLimitSet = true
+							}
+							if len(v.StrokeDashArray) > 0 {
+								scaled := make([]float64, len(v.StrokeDashArray))
+								for i, d := range v.StrokeDashArray {
+									scaled[i] = d * lineWidth
+								}
+								if len(scaled) == 1 {
+									scaled = append(scaled, scaled[0])
+								}
+								po.DashPattern = codecxps.FormatNumbers(scaled...)
+								po.DashPatternSet = true
+								if v.StrokeDashOffset != 0 {
+									off := v.StrokeDashOffset * lineWidth
+									po.DashOffset = &off
+								}
+							}
+							objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
+						}
+					}
+				}
+			}
+			return true, nil
+		default:
+			return false, nil
+		}
+	}
+	ok, err := walk(root, viewboxToTile, opacity, nil, 0)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return objects, true, nil
 }
 
 // buildShdSegments 将规范化解算的渐变停靠点序列化为OFD ShdSegment列表

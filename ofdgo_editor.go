@@ -450,7 +450,8 @@ func sameRenderBackends(left, right RenderBackends) bool {
 		sameBackend(left.Raster, right.Raster) &&
 		sameBackend(left.SVG, right.SVG) &&
 		sameBackend(left.PDF, right.PDF) &&
-		sameBackend(left.EPS, right.EPS)
+		sameBackend(left.EPS, right.EPS) &&
+		sameBackend(left.XPS, right.XPS)
 }
 
 // Close 释放编辑器持有的临时快照缓存并清理敏感凭据状态，重复调用安全
@@ -612,7 +613,7 @@ func (e *Editor) Page(index int) (*PageContent, error) {
 }
 
 // PageContext 获取独立页面副本，读取、解析及整理对象时响应取消
-// 入参: ctx 取消上下文, index 页面索引
+// 入参: ctx 取消Context, index 页面索引
 // 返回: *PageContent 页面内容, error 读取或取消错误
 func (e *Editor) PageContext(ctx context.Context, index int) (*PageContent, error) {
 	page, err := e.pageContext(ctx, index)
@@ -694,7 +695,7 @@ func (e *Editor) CopyPages(indexes []int) ([]int, error) {
 }
 
 // CopyPagesContext 复制页面并响应取消，准备期间不提交页面或撤销记录
-// 入参: ctx 取消上下文, indexes 不重复的原页面索引
+// 入参: ctx 取消Context, indexes 不重复的原页面索引
 // 返回: []int 副本页面索引, error 校验、复制或取消错误
 func (e *Editor) CopyPagesContext(ctx context.Context, indexes []int) ([]int, error) {
 	if err := ctx.Err(); err != nil {
@@ -919,8 +920,8 @@ func (e *Editor) ResizePages(indexes []int, width, height float64) error {
 	return nil
 }
 
-// AddImage 注册PNG、JPEG、BMP、单页TIFF或JBIG2图片，重复资源复用标识，引用后写入文档
-// 不透明纯黑白PNG仅在不含附加信息且无损JBIG2编码更小时转换，其他图片保留原始编码
+// AddImage 注册PNG、JPEG、BMP、单页TIFF、JBIG2或JPEG XR图片，重复资源复用标识，引用后写入文档
+// 不透明纯黑白PNG仅在不含附加信息且无损JBIG2编码更小时转换，JPEG XR自动转为无损PNG或JBIG2，其他图片保留原始编码
 // 入参: data 图片数据
 // 返回: string 图片资源标识, error 错误信息
 func (e *Editor) AddImage(data []byte) (string, error) {
@@ -929,7 +930,7 @@ func (e *Editor) AddImage(data []byte) (string, error) {
 
 // AddImageContext 注册图片资源，解析、标识扫描及黑白压缩期间响应取消
 // 图片格式及编码保留规则与AddImage相同，取消时不注册新资源
-// 入参: ctx 取消上下文, data 图片数据
+// 入参: ctx 取消Context, data 图片数据
 // 返回: string 图片资源标识, error 注册或取消错误
 func (e *Editor) AddImageContext(ctx context.Context, data []byte) (string, error) {
 	return e.addDecodedImageContext(ctx, data, nil)
@@ -1099,10 +1100,24 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 		restore()
 		return fmt.Errorf("object %q is not an image", id)
 	}
-	decoded, _, err := baseimage.DecodePixelsContext(context.Background(), data)
-	if err != nil {
-		restore()
-		return err
+	var decoded image.Image
+	var jxrEncoded []byte
+	var jxrFormat string
+	var jxrBounds image.Point
+	var jxrChecksum [32]byte
+	if baseimage.IsJXR(data) {
+		jxrChecksum = sha256.Sum256(data)
+		jxrEncoded, jxrFormat, decoded, jxrBounds, err = encodeJXRForOFD(context.Background(), data, nil)
+		if err != nil {
+			restore()
+			return err
+		}
+	} else {
+		decoded, _, err = baseimage.DecodePixelsContext(context.Background(), data)
+		if err != nil {
+			restore()
+			return err
+		}
 	}
 	if object.ImageObject.ImageMask != "" {
 		if err := e.validateImageMask(object.ImageObject.ImageMask, decoded.Bounds().Size()); err != nil {
@@ -1113,7 +1128,12 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 	restore()
 	return e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
-		resource, err := e.addDecodedImage(data, decoded)
+		var resource string
+		if len(jxrEncoded) > 0 {
+			resource, err = e.addImage(context.Background(), jxrEncoded, jxrBounds, jxrFormat, decoded, jxrChecksum)
+		} else {
+			resource, err = e.addDecodedImage(data, decoded)
+		}
 		if err != nil {
 			return err
 		}
@@ -1181,7 +1201,7 @@ func (e *Editor) addDecodedImage(data []byte, decoded image.Image) (string, erro
 }
 
 // addDecodedImageContext 注册图片并复用原编码摘要及像素，重复资源不再解析
-// 入参: ctx 取消上下文, data 图片数据, decoded 已解码像素，为nil时按需解码
+// 入参: ctx 取消Context, data 图片数据, decoded 已解码像素，为nil时按需解码
 // 返回: string 资源标识, error 注册或取消错误
 func (e *Editor) addDecodedImageContext(ctx context.Context, data []byte, decoded image.Image) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -1194,6 +1214,13 @@ func (e *Editor) addDecodedImageContext(ctx context.Context, data []byte, decode
 	if id := e.resourceID[editorResourceKey{checksum: checksum, index: -1}]; id != "" {
 		return id, nil
 	}
+	if baseimage.IsJXR(data) {
+		converted, convertedFormat, img, bounds, err := encodeJXRForOFD(ctx, data, decoded)
+		if err != nil {
+			return "", err
+		}
+		return e.addImage(ctx, converted, bounds, convertedFormat, img, checksum)
+	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return "", err
@@ -1202,23 +1229,34 @@ func (e *Editor) addDecodedImageContext(ctx context.Context, data []byte, decode
 }
 
 // addImage 注册图片资源，复用调用方已完成解码的像素数据
-// 入参: ctx 取消上下文, data 图片编码数据, size 像素尺寸, format 图片格式, decoded 已解码图像，可为nil, checksum 原编码摘要
+// 入参: ctx 取消Context, data 图片编码数据, size 像素尺寸, format 图片格式, decoded 已解码图像，可为nil, checksum 原编码摘要
 // 返回: string 资源标识, error 格式或资源错误
 func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, format string, decoded image.Image, checksum [32]byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2") || size.X <= 0 || size.Y <= 0 {
-		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF and JBIG2 images are supported")
+	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" && format != "jxr") || size.X <= 0 || size.Y <= 0 {
+		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2 and JPEG XR images are supported")
 	}
 	key := editorResourceKey{checksum: checksum, index: -1}
 	if id, ok := e.resourceID[key]; ok {
 		return id, nil
 	}
+	if format == "png" || format == "jpeg" || format == "jbig2" {
+		if err := validateImageStructure(ctx, data, format); err != nil {
+			return "", err
+		}
+	}
 	if err := e.prepareSourceIDsContext(ctx); err != nil {
 		return "", err
 	}
-	if format == "png" && uint64(size.X)*uint64(size.Y) <= 64<<20 {
+	if format == "jxr" {
+		converted, convertedFormat, img, bounds, err := encodeJXRForOFD(ctx, data, decoded)
+		if err != nil {
+			return "", err
+		}
+		data, format, decoded, size = converted, convertedFormat, img, bounds
+	} else if format == "png" && uint64(size.X)*uint64(size.Y) <= 64<<20 {
 		compact, err := editorBinaryImage(ctx, data, decoded)
 		if err != nil {
 			return "", err
@@ -1299,7 +1337,7 @@ func (e *Editor) page(index int) (*PageContent, error) {
 }
 
 // pageContext 按索引加载内部页面并响应取消
-// 入参: ctx 取消上下文, index 页面索引
+// 入参: ctx 取消Context, index 页面索引
 // 返回: *PageContent 页面内容, error 读取或取消错误
 func (e *Editor) pageContext(ctx context.Context, index int) (*PageContent, error) {
 	if err := ctx.Err(); err != nil {

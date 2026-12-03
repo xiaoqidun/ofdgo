@@ -371,3 +371,131 @@ func (p GeometryPath) encode(svg bool) (string, error) {
 func (p GeometryPath) validate() error {
 	return toBaseGeomPath(p).Validate()
 }
+
+// clipLinearFillGeometry 按凸窗口裁剪直线填充轮廓，保留原填充规则且不依赖绘图库
+// 入参: path 闭合绘制轮廓, clip 凸裁剪窗口
+// 返回: GeometryPath 填充轮廓, bool 是否适用, error 路径错误
+func clipLinearFillGeometry(path, clip GeometryPath) (GeometryPath, bool, error) {
+	if err := path.validate(); err != nil {
+		return nil, false, err
+	}
+	if err := clip.validate(); err != nil {
+		return nil, false, err
+	}
+	window, ok := convexGeometryPolygon(clip)
+	if !ok {
+		return nil, false, nil
+	}
+	polygons, ok := geometryLinearContours(path)
+	if !ok {
+		return nil, false, nil
+	}
+	result := make(GeometryPath, 0, len(path))
+	for _, polygon := range polygons {
+		points, clippedOK := basegeom.ClipPolygon(polygon, window)
+		if !clippedOK {
+			return nil, false, nil
+		}
+		if len(points) >= 3 {
+			result = append(result, GeometrySegment{Verb: GeometryMove, End: points[0]})
+			for _, point := range points[1:] {
+				result = append(result, GeometrySegment{Verb: GeometryLine, End: point})
+			}
+			result = append(result, GeometrySegment{Verb: GeometryClose, End: points[0]})
+		}
+	}
+	return result, true, nil
+}
+
+// geometryLinearContours 提取纯直线闭合子路径顶点序列，含曲线或未闭合子路径时返回false
+// 入参: path 待提取路径
+// 返回: [][]Point 独立闭合多边形列表, bool 是否全部为合法直线闭合轮廓
+func geometryLinearContours(path GeometryPath) ([][]Point, bool) {
+	var polygons [][]Point
+	var current []Point
+	var start Point
+	hasContour := false
+	closed := true
+	flush := func() bool {
+		if !hasContour {
+			return true
+		}
+		if !closed {
+			if len(current) > 1 && current[len(current)-1] == start {
+				closed = true
+			} else if len(current) <= 1 {
+				return true
+			} else {
+				return false
+			}
+		}
+		if len(current) > 1 && current[len(current)-1] == current[0] {
+			current = current[:len(current)-1]
+		}
+		if len(current) >= 3 {
+			polygons = append(polygons, current)
+		}
+		return true
+	}
+	for _, seg := range path {
+		switch seg.Verb {
+		case GeometryMove:
+			if !flush() {
+				return nil, false
+			}
+			if !finite(seg.End.X) || !finite(seg.End.Y) {
+				return nil, false
+			}
+			start = seg.End
+			current = []Point{seg.End}
+			hasContour = true
+			closed = false
+		case GeometryLine:
+			if !hasContour || !finite(seg.End.X) || !finite(seg.End.Y) {
+				return nil, false
+			}
+			if closed {
+				if !flush() {
+					return nil, false
+				}
+				current = []Point{start}
+				hasContour = true
+				closed = false
+			}
+			if seg.End != current[len(current)-1] {
+				current = append(current, seg.End)
+			}
+		case GeometryClose:
+			if !hasContour {
+				return nil, false
+			}
+			closed = true
+		default:
+			return nil, false
+		}
+	}
+	if !flush() {
+		return nil, false
+	}
+	return polygons, true
+}
+
+// convexGeometryPolygon 检查单个闭合直线轮廓的所有顶点是否位于各边同侧
+// 入参: path 待检查裁剪路径
+// 返回: []Point 独立凸多边形顶点, bool 是否为单个非退化凸多边形
+func convexGeometryPolygon(path GeometryPath) ([]Point, bool) {
+	moves := 0
+	for _, seg := range path {
+		if seg.Verb == GeometryMove {
+			moves++
+			if moves > 1 {
+				return nil, false
+			}
+		}
+	}
+	polygons, ok := geometryLinearContours(path)
+	if !ok || len(polygons) != 1 || len(polygons[0]) < 3 {
+		return nil, false
+	}
+	return basegeom.ConvexPolygon(polygons[0])
+}

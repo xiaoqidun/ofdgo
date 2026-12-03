@@ -14,18 +14,16 @@
 
 package image
 
-// NormalizeFormat 标准化印章媒体类型
+// NormalizeFormat 标准化图像媒体类型
 // 入参: s 原始媒体类型
 // 返回: string 标准媒体类型
 func NormalizeFormat(s string) string {
 	switch s {
 	case "jpg":
 		return "jpeg"
-	case "bmp":
-		return "bmp"
 	case "jb2", "gbig2":
 		return "jbig2"
-	case "wdp", "hdp", "jxr":
+	case "wdp", "hdp":
 		return "jxr"
 	default:
 		return s

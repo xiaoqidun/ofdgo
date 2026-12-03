@@ -176,8 +176,8 @@ func canvasLinearLUT(space canvas.ColorSpace) *[256]float64 {
 	return nil
 }
 
-// transformRGBAContext 按取消上下文分带转换八位预乘颜色，及时响应取消信号
-// 入参: ctx 取消上下文, target 目标缓冲, source 同范围源图像, transform 单像素颜色变换
+// transformRGBAContext 按取消Context分带转换八位预乘颜色，及时响应取消信号
+// 入参: ctx 取消Context, target 目标缓冲, source 同范围源图像, transform 单像素颜色变换
 // 返回: error 取消错误
 func transformRGBAContext(ctx context.Context, target *image.RGBA, source image.Image, transform func(color.RGBA) color.RGBA) error {
 	if err := ctx.Err(); err != nil {
@@ -412,7 +412,7 @@ func rasterSegmentsPixelBounds(segments []RasterSegment, m RasterMatrix, margin 
 }
 
 // compositeGroupAlpha 按对象级透明度与可选裁剪蒙版将离屏预乘缓冲合成到目标画布并响应取消
-// 入参: ctx 取消上下文, dst 目标画布, dstRect 目标区域, src 离屏预乘缓冲, alpha 透明组系数, mask 可选裁剪蒙版, maskMin 蒙版对齐起点
+// 入参: ctx 取消Context, dst 目标画布, dstRect 目标区域, src 离屏预乘缓冲, alpha 透明组系数, mask 可选裁剪蒙版, maskMin 蒙版对齐起点
 // 返回: error 取消错误
 func compositeGroupAlpha(ctx context.Context, dst *image.RGBA, dstRect image.Rectangle, src *image.RGBA, alpha uint8, mask *image.Alpha, maskMin image.Point) error {
 	if err := ctx.Err(); err != nil {
@@ -600,8 +600,8 @@ func (s RasterColorSpace) canvasSpace() canvas.ColorSpace {
 // 返回: string 后端标识
 func (DefaultBackend) Name() string { return "default" }
 
-// Render 按取消上下文绘制已编译页面，不修改输入数据
-// 入参: ctx 取消上下文, page 只读页面
+// Render 按取消Context绘制已编译页面，不修改输入数据
+// 入参: ctx 取消Context, page 只读页面
 // 返回: image.Image 图像, error 绘制或取消错误
 func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Image, error) {
 	if ctx == nil {
@@ -618,8 +618,8 @@ func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Ima
 	return b.renderImageContext(ctx, page, img)
 }
 
-// RenderInto 按取消上下文在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
-// 入参: ctx 取消上下文, page 只读页面, target 原点为零且尺寸匹配的目标，不与输入图像共享数据
+// RenderInto 按取消Context在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
+// 入参: ctx 取消Context, page 只读页面, target 原点为零且尺寸匹配的目标，不与输入图像共享数据
 // 返回: error 参数、取消或绘制错误，绘制失败时目标可能包含部分结果
 func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target *image.RGBA) error {
 	if ctx == nil {
@@ -633,7 +633,7 @@ func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target
 		return err
 	}
 	if target == nil || target.Rect != image.Rect(0, 0, w, h) || target.Stride != 4*w || len(target.Pix) < 4*w*h {
-		return fmt.Errorf("invalid canvas target buffer")
+		return fmt.Errorf("invalid raster target buffer")
 	}
 	clear(target.Pix[:4*w*h])
 	_, err = b.renderImageContext(ctx, page, target)
@@ -702,8 +702,8 @@ func (g rasterGradientCanvas) SetColorSpace(space canvas.ColorSpace) canvas.Grad
 	return rasterGradientCanvas{gradient: &copy}
 }
 
-// renderImageContext 按取消上下文将页面绘制到已清空且尺寸匹配的目标
-// 入参: ctx 取消上下文, page 只读页面, img 独占目标
+// renderImageContext 按取消Context将页面绘制到已清空且尺寸匹配的目标
+// 入参: ctx 取消Context, page 只读页面, img 独占目标
 // 返回: image.Image 目标图像, error 绘制或取消错误
 func (b DefaultBackend) renderImageContext(ctx context.Context, page *RasterPage, img *image.RGBA) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -739,7 +739,7 @@ func (b DefaultBackend) renderImageContext(ctx context.Context, page *RasterPage
 }
 
 // renderCommands 在带页面像素偏移的目标缓冲上执行指令序列并支持嵌套离屏透明组合成
-// 入参: ctx 取消上下文, page 页面定义, commands 指令切片, img 当前目标缓冲, offset 目标左上角在整页中的像素偏移, pageW 整页像素宽, pageH 整页像素高, space 线性或目标色彩空间, toLinear 非线性转线性单像素函数, linearLUT 八位非线性转线性查表, linearImages 页内线性图像缓存, masks 裁剪蒙版缓存, scratch 可复用离屏裁剪缓冲
+// 入参: ctx 取消Context, page 页面定义, commands 指令切片, img 当前目标缓冲, offset 目标左上角在整页中的像素偏移, pageW 整页像素宽, pageH 整页像素高, space 线性或目标色彩空间, toLinear 非线性转线性单像素函数, linearLUT 八位非线性转线性查表, linearImages 页内线性图像缓存, masks 裁剪蒙版缓存, scratch 可复用离屏裁剪缓冲
 // 返回: error 绘制或取消错误
 func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, commands []RasterCommand, img *image.RGBA, offset image.Point, pageW, pageH int, space canvas.ColorSpace, toLinear func(color.RGBA) color.RGBA, linearLUT *[256]float64, linearImages map[image.Image]*image.RGBA, masks *renderCache[[32]byte, *image.Alpha], scratch *[]byte) error {
 	scale := page.DPI / 25.4
@@ -806,7 +806,7 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 			}
 			source, err := baseimage.PixelDataContext(ctx, cmd.Image)
 			if err != nil {
-				return fmt.Errorf("canvas image %d: %w", i, err)
+				return fmt.Errorf("raster image %d: %w", i, err)
 			}
 			drawCmd := cmd
 			if toLinear != nil {
@@ -864,7 +864,7 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 		}
 		p, err := rasterCanvasPath(visible, pathData)
 		if err != nil {
-			return fmt.Errorf("canvas command %d: %w", i, err)
+			return fmt.Errorf("raster command %d: %w", i, err)
 		}
 		pathData = p.Data()[:0]
 		paint := canvas.Paint{Color: cmd.Paint.Color}
@@ -884,7 +884,7 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 			case RasterMesh:
 				paint = canvas.Paint{Gradient: sampled}
 			default:
-				return fmt.Errorf("canvas command %d: unsupported gradient %d", i, g.Kind)
+				return fmt.Errorf("raster command %d: unsupported gradient %d", i, g.Kind)
 			}
 			if g.Spread != nil || g.Sample != nil {
 				paint = canvas.Paint{Gradient: sampled}
@@ -912,7 +912,7 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 			line.applyLineJoin(options.Join, options.MiterLimit, options.MiterLimitSet)
 			style = canvas.Style{Stroke: paint, StrokeWidth: options.Width, StrokeCapper: pathLineCap(options.Cap, canvas.ButtCap), StrokeJoiner: line.lineJoin, FillRule: canvas.NonZero}
 			if len(options.Dashes) > 0 {
-				if offset, dashes := normalizeCanvasDash(options.DashOffset, options.Dashes); len(dashes) > 0 {
+				if offset, dashes := normalizeDashPattern(options.DashOffset, options.Dashes); len(dashes) > 0 {
 					options.DashOffset = offset
 					style.DashOffset = offset / options.Width
 					style.Dashes = make([]float64, len(dashes))
@@ -988,6 +988,18 @@ func (b DefaultBackend) renderCommands(ctx context.Context, page *RasterPage, co
 		matrix[1][2] -= float64(pageH-clipRect.Max.Y) / scale
 		local.RenderPath(p, style, matrix)
 		draw.DrawMask(img, clipRect.Sub(offset), part, image.Point{}, mask, clipRect.Min, draw.Over)
+	}
+	return nil
+}
+
+// internalRasterBackend 获取矢量导出内部局部采样可用的光栅后端
+// 返回: RasterBackend 光栅后端，未配置且非仅禁用图像输出时为nil
+func (r *Renderer) internalRasterBackend() RasterBackend {
+	if r.backends.Raster != nil {
+		return r.backends.Raster
+	}
+	if r.rasterDisabled {
+		return DefaultBackend{}
 	}
 	return nil
 }

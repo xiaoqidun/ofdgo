@@ -31,36 +31,43 @@ import (
 )
 
 // onGlyphs 将XPS字形序列转换为OFD TextObject，支持ODTTF解混淆、TTC拆面、字形簇与轮廓回退
-// 入参: ctx 取消上下文, ev 字形绘制事件
+// 入参: ctx 取消Context, ev 字形绘制事件
 // 返回: error 转换错误
 func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ev.Fill == nil || len(ev.Glyphs) == 0 {
+	if len(ev.Glyphs) == 0 {
 		return nil
 	}
-	if ev.NeedsRasterFallback || ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome {
-		if ev.FallbackReasons&xpsgo.FallbackBitmapFont != 0 && len(ev.Outlines) == len(ev.Glyphs) {
+	if ev.Fill != nil {
+		hasSpecialEffect := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
+		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackVisualBrushTile | xpsgo.FallbackImageTile)
+		if !hasSpecialEffect && ev.NeedsRasterFallback && otherReasons == xpsgo.FallbackBitmapFont && len(ev.Outlines) == len(ev.Glyphs) {
 			return c.emitGlyphOutlines(ctx, ev)
 		}
-		if c.importer.strict {
-			return fmt.Errorf("XPS glyphs require raster fallback in strict mode")
+		if hasSpecialEffect || (ev.NeedsRasterFallback && (otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone)) {
+			if c.importer.strict {
+				return fmt.Errorf("XPS glyphs require raster fallback in strict mode")
+			}
+			if elem := ev.Element(); elem != nil {
+				return c.rasterizeElement(ctx, elem, ev.State)
+			}
+			return nil
 		}
-		if elem := ev.Element(); elem != nil {
-			return c.rasterizeElement(ctx, elem, ev.State)
-		}
-		return nil
 	}
 	importedFont, err := c.importer.loadFont(ctx, ev.FontURI, ev.CollectionIndex, ev.HasCollectionIndex)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if len(ev.Outlines) > 0 {
 			return c.emitGlyphOutlines(ctx, ev)
 		}
 		if c.importer.strict {
 			return err
 		}
-		c.importer.addWarning(XPSDiagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.FontPart, Element: "Glyphs", Message: err.Error()})
+		c.importer.addWarning(Diagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.FontPart, Element: "Glyphs", Message: err.Error()})
 		if elem := ev.Element(); elem != nil {
 			return c.rasterizeElement(ctx, elem, ev.State)
 		}
@@ -69,8 +76,116 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 	return c.emitTextWithExactPositions(ctx, ev, importedFont)
 }
 
+// xpsGlyphsBoundsMM 按字体真实度量、字形包围盒与可选轮廓经linearMat精确计算OFD TextObject毫米外接框
+// 入参: ev 字形绘制事件, font 已注册字体, sizeMM 毫米字号, linearMat 字形线性变换矩阵, boldSim 是否粗体模拟
+// 返回: Box 毫米外接框
+func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM float64, linearMat xpsgo.Matrix, boldSim bool) Box {
+	ascentMM, descentMM := sizeMM*0.9, sizeMM*0.25
+	var upem float64
+	if font != nil && font.metrics != nil {
+		upem = float64(font.metrics.UnitsPerEm())
+		if upem > 0 {
+			asc, desc, _ := font.metrics.VerticalMetrics()
+			if asc > 0 || desc > 0 {
+				ascentMM = float64(asc) * sizeMM / upem
+				descentMM = float64(desc) * sizeMM / upem
+			}
+		}
+	}
+	if ascentMM < sizeMM*0.5 {
+		ascentMM = sizeMM * 0.85
+	}
+	if descentMM < sizeMM*0.1 {
+		descentMM = sizeMM * 0.2
+	}
+	var glyphBounds FontGlyphBounds
+	if font != nil && font.metrics != nil {
+		glyphBounds, _ = font.metrics.(FontGlyphBounds)
+	}
+	boldPad := 0.0
+	if boldSim {
+		boldPad = sizeMM * 0.04
+	}
+	var minX, minY, maxX, maxY float64
+	found := false
+	addPoint := func(x, y float64) {
+		if !finite(x) || !finite(y) {
+			return
+		}
+		if !found {
+			minX, maxX, minY, maxY, found = x, x, y, y, true
+			return
+		}
+		minX, maxX = min(minX, x), max(maxX, x)
+		minY, maxY = min(minY, y), max(maxY, y)
+	}
+	for _, g := range ev.Glyphs {
+		gx := g.Transform.E * codecxps.MMPerUnit
+		gy := g.Transform.F * codecxps.MMPerUnit
+		advMM := sizeMM * 0.5
+		if font != nil && font.metrics != nil && upem > 0 {
+			if adv := font.metrics.GlyphAdvance(g.Index); adv > 0 {
+				advMM = float64(adv) * sizeMM / upem
+			}
+		}
+		lx0, ly0, lx1, ly1 := 0.0, -ascentMM, advMM, descentMM
+		if glyphBounds != nil {
+			if gb, err := glyphBounds.GlyphBounds(g.Index, sizeMM); err == nil && gb.W > 0 && gb.H > 0 {
+				lx0 = min(lx0, gb.X)
+				ly0 = min(ly0, gb.Y)
+				lx1 = max(lx1, gb.X+gb.W)
+				ly1 = max(ly1, gb.Y+gb.H)
+			}
+		}
+		lx0 -= boldPad
+		ly0 -= boldPad
+		lx1 += boldPad
+		ly1 += boldPad
+		corners := [4]xpsgo.Point{
+			{X: lx0, Y: ly0},
+			{X: lx1, Y: ly0},
+			{X: lx1, Y: ly1},
+			{X: lx0, Y: ly1},
+		}
+		for _, c := range corners {
+			p := codecxps.ApplyPoint(linearMat, c)
+			addPoint(gx+p.X, gy+p.Y)
+		}
+	}
+	if len(ev.Outlines) == len(ev.Glyphs) {
+		toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
+		for i, outline := range ev.Outlines {
+			if outline == nil || len(outline.Figures) == 0 {
+				continue
+			}
+			glyphMat := toMM
+			if outline.Transform == nil {
+				glyphMat = codecxps.Multiply(toMM, ev.Glyphs[i].Transform)
+			}
+			if ob, ok := codecxps.GeometryBounds(outline, glyphMat); ok {
+				addPoint(ob.X, ob.Y)
+				addPoint(ob.X+ob.Width, ob.Y+ob.Height)
+			}
+		}
+	}
+	if !found {
+		first := ev.Glyphs[0]
+		px := first.Transform.E * codecxps.MMPerUnit
+		py := first.Transform.F * codecxps.MMPerUnit
+		minX, maxX = px-sizeMM*0.5, px+sizeMM*0.5
+		minY, maxY = py-sizeMM, py+sizeMM*0.3
+	}
+	scale := max(1.0, max(math.Hypot(linearMat.A, linearMat.B), math.Hypot(linearMat.C, linearMat.D)))
+	margin := max(0.05, sizeMM*scale*0.03)
+	minX -= margin
+	minY -= margin
+	maxX += margin
+	maxY += margin
+	return xpsRectToBox(xpsgo.Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY})
+}
+
 // emitTextWithExactPositions 构建带精确定位、字体模拟与CGTransform映射的OFD TextObject
-// 入参: ctx 取消上下文, ev 字形绘制事件, font 已注册字体
+// 入参: ctx 取消Context, ev 字形绘制事件, font 已注册字体
 // 返回: error 转换错误
 func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont) error {
 	sizeMM := ev.FontSize * codecxps.MMPerUnit
@@ -80,45 +195,15 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 	boldSim := ev.StyleSimulations == xpsgo.StyleSimulationBold || ev.StyleSimulations == xpsgo.StyleSimulationBoldItalic
 	italicSim := ev.StyleSimulations == xpsgo.StyleSimulationItalic || ev.StyleSimulations == xpsgo.StyleSimulationBoldItalic
 	linearMat := xpsgo.Matrix{A: ev.State.Matrix.A, B: ev.State.Matrix.B, C: ev.State.Matrix.C, D: ev.State.Matrix.D}
-	if ev.IsSideways {
+	shear := math.Tan(20 * math.Pi / 180)
+	if ev.IsSideways && italicSim {
+		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: shear, B: -1, C: 1, D: 0})
+	} else if ev.IsSideways {
 		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: 0, B: -1, C: 1, D: 0})
+	} else if italicSim {
+		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: 1, B: 0, C: -shear, D: 1})
 	}
-	if italicSim {
-		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: 1, B: 0, C: -math.Tan(20 * math.Pi / 180), D: 1})
-	}
-	firstPage := xpsgo.Point{X: ev.Glyphs[0].Origin.X * codecxps.MMPerUnit, Y: ev.Glyphs[0].Origin.Y * codecxps.MMPerUnit}
-	scaleX := math.Hypot(ev.State.Matrix.A, ev.State.Matrix.B)
-	scaleY := math.Hypot(ev.State.Matrix.C, ev.State.Matrix.D)
-	padSize := sizeMM * max(1.0, max(scaleX, scaleY))
-	minX, maxX := firstPage.X-padSize*0.5, firstPage.X+padSize*0.5
-	minY, maxY := firstPage.Y-padSize*1.2, firstPage.Y+padSize*0.5
-	for _, g := range ev.Glyphs {
-		px := g.Origin.X * codecxps.MMPerUnit
-		py := g.Origin.Y * codecxps.MMPerUnit
-		ax := (g.Origin.X + g.Advance.X) * codecxps.MMPerUnit
-		ay := (g.Origin.Y + g.Advance.Y) * codecxps.MMPerUnit
-		minX = min(minX, min(px, ax)-padSize*0.5)
-		maxX = max(maxX, max(px, ax)+padSize*0.5)
-		minY = min(minY, min(py, ay)-padSize*1.2)
-		maxY = max(maxY, max(py, ay)+padSize*0.5)
-	}
-	if len(ev.Outlines) == len(ev.Glyphs) {
-		toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
-		margin := max(0.1, padSize*0.05)
-		for i, outline := range ev.Outlines {
-			if outline == nil || len(outline.Figures) == 0 {
-				continue
-			}
-			glyphMat := codecxps.Multiply(toMM, ev.Glyphs[i].Transform)
-			if ob, ok := codecxps.GeometryBounds(outline, glyphMat); ok {
-				minX = min(minX, ob.X-margin)
-				maxX = max(maxX, ob.X+ob.Width+margin)
-				minY = min(minY, ob.Y-margin)
-				maxY = max(maxY, ob.Y+ob.Height+margin)
-			}
-		}
-	}
-	box := xpsRectToBox(xpsgo.Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY})
+	box := xpsGlyphsBoundsMM(ev, font, sizeMM, linearMat, boldSim)
 	fillColor, fallback, err := c.importer.buildBrush(ctx, ev.Fill, ev.State, ev.State.Opacity, box)
 	if err != nil {
 		return err
@@ -130,9 +215,6 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 		if elem := ev.Element(); elem != nil {
 			return c.rasterizeElement(ctx, elem, ev.State)
 		}
-		return nil
-	}
-	if fillColor == nil {
 		return nil
 	}
 	useCTM := !codecxps.IsIdentity(linearMat)
@@ -158,13 +240,15 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 		DeltaY: deltaY,
 		Value:  textStr,
 	}
-	fillTrue := true
+	fillFlag := fillColor != nil
+	strokeFalse := false
 	actions := c.resolveActions(ctx, ev.State)
 	textObj := TextObject{
 		Boundary:    codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
 		Font:        font.id,
 		Size:        sizeMM,
-		Fill:        &fillTrue,
+		Fill:        &fillFlag,
+		Stroke:      &strokeFalse,
 		FillColor:   fillColor,
 		TextCode:    []TextCode{tc},
 		CGTransform: cgs,
@@ -176,7 +260,7 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 	if boldSim {
 		textObj.Weight = 700
 		textObj.WeightSet = true
-		if !font.bold && basefont.NoSyntheticBold(font.fontName, font.familyName) {
+		if fillColor != nil && !font.bold && basefont.NoSyntheticBold(font.fontName, font.familyName) {
 			strokeTrue := true
 			strokeColor := (*StrokeColor)(fillColor)
 			textObj.Stroke = &strokeTrue
@@ -206,8 +290,8 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 	locs := make([]xpsgo.Point, n)
 	for i, g := range ev.Glyphs {
 		rel := xpsgo.Point{
-			X: g.Origin.X*codecxps.MMPerUnit - box.X,
-			Y: g.Origin.Y*codecxps.MMPerUnit - box.Y,
+			X: g.Transform.E*codecxps.MMPerUnit - box.X,
+			Y: g.Transform.F*codecxps.MMPerUnit - box.Y,
 		}
 		if useCTM {
 			locs[i] = codecxps.ApplyPoint(invLin, rel)
@@ -296,97 +380,117 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 }
 
 // emitGlyphOutlines 将字形矢量轮廓直接输出为OFD PathObject集合
-// 入参: ctx 取消上下文, ev 字形绘制事件
+// 入参: ctx 取消Context, ev 字形绘制事件
 // 返回: error 转换错误
 func (c *xpsSceneConverter) emitGlyphOutlines(ctx context.Context, ev xpsgo.WalkGlyphsEvent) error {
 	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
 	actions := c.resolveActions(ctx, ev.State)
+	elem := ev.Element()
 	for i, outline := range ev.Outlines {
 		if outline == nil || len(outline.Figures) == 0 {
 			continue
 		}
 		glyphMat := toMM
-		if i < len(ev.Glyphs) {
+		if outline.Transform == nil && i < len(ev.Glyphs) {
 			glyphMat = codecxps.Multiply(toMM, ev.Glyphs[i].Transform)
 		}
-		if err := c.emitFilledGeometry(ctx, outline, glyphMat, ev.Fill, ev.State, ev.State.Opacity, actions); err != nil {
+		rasterized, err := c.emitFilledGeometry(ctx, outline, glyphMat, ev.Fill, ev.State, ev.State.Opacity, actions, elem)
+		if err != nil {
 			return err
+		}
+		if rasterized {
+			return nil
 		}
 		actions = nil
 	}
 	return nil
 }
 
-// loadFont 读取、解混淆并拆包XPS字体，按内容哈希去重注册至OFD编辑器
-// 入参: ctx 取消上下文, fontURI 字体部件URI, collectionIndex TTC面索引, hasCollection 是否声明集合索引
-// 返回: *xpsImportedFont 已注册字体记录, error 加载或解析错误
+// loadFont 读取、解混淆并拆包XPS字体，按内容哈希去重注册至OFD编辑器，并发模式下写入页级暂存区
+// 入参: ctx 取消Context, fontURI 字体部件URI, collectionIndex TTC面索引, hasCollection 是否声明集合索引
+// 返回: *xpsImportedFont 已注册或暂存字体记录, error 加载或解析错误
 func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIndex uint32, hasCollection bool) (*xpsImportedFont, error) {
-	cacheKey := fontURI
+	baseURI, _, _ := strings.Cut(fontURI, "#")
+	lookupURI := fontURI
+	cacheKey := baseURI
 	if hasCollection {
-		cacheKey = fontURI + "#" + strconv.FormatUint(uint64(collectionIndex), 10)
+		cacheKey = baseURI + "#" + strconv.FormatUint(uint64(collectionIndex), 10)
+		lookupURI = cacheKey
 	}
 	if cached, ok := p.fonts[cacheKey]; ok {
 		return cached, nil
 	}
-	fontRes, err := p.source.Font(ctx, fontURI)
-	if err != nil {
-		return nil, fmt.Errorf("load XPS font %s: %w", fontURI, err)
-	}
-	sfnt, err := fontRes.StandaloneData(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("extract XPS font %s: %w", fontURI, err)
-	}
-	if len(sfnt) == 0 {
-		return nil, fmt.Errorf("empty XPS font %s", fontURI)
-	}
-	if hasCollection && fontRes.IsCollection {
-		if extracted, extErr := xpsgo.ExtractFontFace(sfnt, collectionIndex); extErr == nil && len(extracted) > 0 {
-			sfnt = extracted
+	readFont := func() (*xpsCachedFont, error) {
+		fontRes, err := p.source.Font(ctx, lookupURI)
+		if err != nil {
+			return nil, fmt.Errorf("load XPS font %s: %w", fontURI, err)
 		}
+		sfnt, err := fontRes.StandaloneData(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("extract XPS font %s: %w", fontURI, err)
+		}
+		if len(sfnt) == 0 {
+			return nil, fmt.Errorf("empty XPS font %s", fontURI)
+		}
+		if p.fontResources == nil || p.fontBackend == nil {
+			return nil, fmt.Errorf("OFD font backend unavailable")
+		}
+		fontName := fontRes.PostScriptName
+		if fontName == "" {
+			fontName = fontRes.FullName
+		}
+		if fontName == "" {
+			fontName = fontRes.FamilyName
+		}
+		if fontName == "" {
+			fontName = strings.TrimSuffix(path.Base(fontRes.Part), path.Ext(fontRes.Part))
+		}
+		ext := ".ttf"
+		if fontRes.IsCFF {
+			ext = ".otf"
+		}
+		parsed, err := p.fontResources.OpenFontResource(FontFile{Name: fontName + ext, Data: sfnt}, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parse XPS font %s: %w", fontURI, err)
+		}
+		metrics, err := p.fontBackend.OpenFont(parsed.Data)
+		if err != nil {
+			return nil, fmt.Errorf("open XPS font metrics %s: %w", fontURI, err)
+		}
+		return &xpsCachedFont{hash: sha256.Sum256(sfnt), parsed: parsed, metrics: metrics}, nil
 	}
-	hash := sha256.Sum256(sfnt)
-	if existing, ok := p.fontByHash[hash]; ok {
+	var loaded *xpsCachedFont
+	var err error
+	if p.shared != nil {
+		loaded, err = p.shared.loadFont(ctx, cacheKey, readFont)
+	} else {
+		loaded, err = readFont()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if existing, ok := p.fontByHash[loaded.hash]; ok {
 		p.fonts[cacheKey] = existing
 		return existing, nil
 	}
-	if p.editor.backends.FontResources == nil || p.editor.backends.Fonts == nil {
-		return nil, fmt.Errorf("OFD font backend unavailable")
+	var id string
+	if p.stage != nil {
+		id = p.stage.addFont(cacheKey, loaded)
+	} else {
+		id, err = p.editor.addFontResource(loaded.parsed, loaded.hash)
+		if err != nil {
+			return nil, fmt.Errorf("register XPS font %s: %w", fontURI, err)
+		}
+		p.editor.fontMetrics[id] = loaded.metrics
 	}
-	fontName := fontRes.PostScriptName
-	if fontName == "" {
-		fontName = fontRes.FullName
-	}
-	if fontName == "" {
-		fontName = fontRes.FamilyName
-	}
-	if fontName == "" {
-		fontName = strings.TrimSuffix(path.Base(fontRes.Part), path.Ext(fontRes.Part))
-	}
-	ext := ".ttf"
-	if fontRes.IsCFF {
-		ext = ".otf"
-	}
-	parsed, err := p.editor.backends.FontResources.OpenFontResource(FontFile{Name: fontName + ext, Data: sfnt}, 0)
-	if err != nil {
-		return nil, fmt.Errorf("parse XPS font %s: %w", fontURI, err)
-	}
-	metrics, err := p.editor.backends.Fonts.OpenFont(parsed.Data)
-	if err != nil {
-		return nil, fmt.Errorf("open XPS font metrics %s: %w", fontURI, err)
-	}
-	id, err := p.editor.addFontResource(parsed, hash)
-	if err != nil {
-		return nil, fmt.Errorf("register XPS font %s: %w", fontURI, err)
-	}
-	p.editor.fontMetrics[id] = metrics
 	imported := &xpsImportedFont{
 		id:         id,
-		metrics:    metrics,
-		fontName:   parsed.Font.FontName,
-		familyName: parsed.Font.FamilyName,
-		bold:       parsed.Font.Bold,
+		metrics:    loaded.metrics,
+		fontName:   loaded.parsed.Font.FontName,
+		familyName: loaded.parsed.Font.FamilyName,
+		bold:       loaded.parsed.Font.Bold,
 	}
 	p.fonts[cacheKey] = imported
-	p.fontByHash[hash] = imported
+	p.fontByHash[loaded.hash] = imported
 	return imported, nil
 }

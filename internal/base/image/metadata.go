@@ -182,13 +182,24 @@ func TIFFConversionDensity(data []byte, layout TIFFLayout, allowColorConversion 
 }
 
 // PageMetadataContext 读取图片方向与密度，扫描目录或数据段时响应取消
-// TIFF方向由解码器处理，JPEG的EXIF密度优先于JFIF
-// 入参: ctx 取消上下文, data 图片数据, format 图像格式, dpi 缺少物理密度时使用的DPI
+// TIFF与JPEG XR方向由解码器处理，JPEG的EXIF密度优先于JFIF
+// 入参: ctx 取消Context, data 图片数据, format 图像格式, dpi 缺少物理密度时使用的DPI
 // 返回: PageInfo 方向与横纵DPI, error 元数据或取消错误
 func PageMetadataContext(ctx context.Context, data []byte, format string, dpi float64) (PageInfo, error) {
 	info := PageInfo{Orientation: 1, XDPI: dpi, YDPI: dpi}
 	if err := ctx.Err(); err != nil {
 		return info, err
+	}
+	if format == "jxr" {
+		jxrInfo, err := DecodeJXRInfoContext(ctx, data)
+		if err != nil {
+			return info, err
+		}
+		rx, ry := jxrInfo.Resolution.X, jxrInfo.Resolution.Y
+		if rx > 0 && ry > 0 && !math.IsNaN(rx) && !math.IsNaN(ry) && !math.IsInf(rx, 0) && !math.IsInf(ry, 0) {
+			info.XDPI, info.YDPI = rx, ry
+		}
+		return info, ctx.Err()
 	}
 	var exif []byte
 	var directory uint32

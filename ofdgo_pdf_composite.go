@@ -1093,7 +1093,7 @@ func (p *pdfImporter) ensureCompositeBackdrop() error {
 	collector.warning = func(pdfgo.Diagnostic) {}
 	collector.structureBindings = nil
 	collector.objects = nil
-	collector.report = PDFImportReport{}
+	collector.report = ImportReport{}
 	collector.resetWarnings()
 	defer func() {
 		if collector.references != nil && collector.references != p.references {

@@ -7,14 +7,14 @@ export class PrintDialog {
 		Object.assign(this, options);
 		this.instanceId = String(++printInstanceSequence);
 		const panel = this.panel || document.querySelector("#printPanel");
-		this.el = Object.fromEntries(["Panel", "Form", "Settings", "Printer", "Properties", "Copies", "Collation", "Duplex", "BackReverse", "BackRotate", "Contents", "Scope", "Range", "Parity", "Reverse", "Mode", "Paper", "Width", "Height", "Orientation", "Scaling", "Scale", "MarginTop", "MarginRight", "MarginBottom", "MarginLeft", "Grid", "PageOrder", "Gap", "Binding", "BookletSheets", "SheetFrom", "SheetTo", "Overlap", "Sides", "Rotate", "Grayscale", "Borders", "CropMarks", "Raster", "DPI", "DPIValue", "TileOnlyLarge", "Labels", "Preview", "Previous", "Next", "PreviewNumber", "PageControl", "PageCount", "Status", "Spinner", "ProgressTrack", "ProgressBar", "Cancel", "Submit"].map(name => [name, name === "Panel" ? panel : panel.querySelector(`#print${name}`)]));
+		this.el = Object.fromEntries(["Panel", "Form", "Settings", "Printer", "Format", "Properties", "Copies", "Collation", "Duplex", "BackReverse", "BackRotate", "Contents", "Scope", "Range", "Parity", "Reverse", "Mode", "Paper", "Width", "Height", "Orientation", "Scaling", "Scale", "MarginTop", "MarginRight", "MarginBottom", "MarginLeft", "Grid", "PageOrder", "Gap", "Binding", "BookletSheets", "SheetFrom", "SheetTo", "Overlap", "Sides", "Rotate", "Grayscale", "Borders", "CropMarks", "Raster", "DPI", "DPIValue", "TileOnlyLarge", "Labels", "Preview", "Previous", "Next", "PreviewNumber", "PageControl", "PageCount", "Status", "Spinner", "ProgressTrack", "ProgressBar", "Cancel", "Submit"].map(name => [name, name === "Panel" ? panel : panel.querySelector(`#print${name}`)]));
 		this.printerOptions = this.el.Printer.innerHTML;
 		this.paperOptions = this.el.Paper.innerHTML;
 		this.settings = new WeakMap();
 		this.queue = Promise.resolve();
 		this.sequence = 0;
 		this.urls = [];
-		this.el.Settings.addEventListener("input", event => { if (event.target === this.el.Printer) this.choosePrinter(); else this.schedule(); });
+		this.el.Settings.addEventListener("input", event => { if (event.target === this.el.Printer) this.choosePrinter(); else if (event.target !== this.el.Format) this.schedule(); });
 		this.el.Properties.addEventListener("click", () => this.properties());
 		this.el.Form.addEventListener("submit", event => { event.preventDefault(); this.print(); });
 		this.el.Cancel.addEventListener("click", () => {
@@ -325,7 +325,7 @@ export class PrintDialog {
 		if (isManual && el.Sides.value === "all") el.Sides.value = "front";
 		for (const option of el.Duplex.options) option.disabled = this.isDevice() && !this.profile?.duplex && ["longEdge", "shortEdge"].includes(option.value) || mode === "booklet" && ["simplex", "longEdge", "manualLongEdge"].includes(option.value);
 		el.Orientation.disabled = mode === "booklet" || el.Paper.value === "source";
-		const rows = {device:this.isDevice(), sides:el.Duplex.value !== "simplex", manual:isManual, range:el.Scope.value === "range", paper:el.Paper.value === "custom", scale:el.Scaling.value === "custom" || mode === "poster", multiple:mode === "multiple", gap:mode === "multiple" || mode === "booklet", booklet:mode === "booklet", poster:mode === "poster"};
+		const rows = {device:this.isDevice(), export:el.Printer.value === "pdf", sides:el.Duplex.value !== "simplex", manual:isManual, range:el.Scope.value === "range", paper:el.Paper.value === "custom", scale:el.Scaling.value === "custom" || mode === "poster", multiple:mode === "multiple", gap:mode === "multiple" || mode === "booklet", booklet:mode === "booklet", poster:mode === "poster"};
 		for (const row of el.Panel.querySelectorAll("[data-print-row]")) {
 			row.hidden = !rows[row.dataset.printRow];
 			for (const input of row.querySelectorAll("input, select")) input.disabled = row.hidden;
@@ -625,17 +625,23 @@ export class PrintDialog {
 	async pdf() {
 		if (!this.layout || this.running) return;
 		const sequence = this.sequence, context = this.context;
-		const name = `${context.name.replace(/\.[^.]+$/, "")}-打印.pdf`;
+		const format = this.el.Format.value;
+		const spec = {
+			pdf: {ext:".pdf", description:"PDF", mime:"application/pdf"},
+			xps: {ext:".xps", description:"XPS", mime:"application/vnd.ms-xpsdocument"},
+			oxps: {ext:".oxps", description:"OpenXPS", mime:"application/oxps"}
+		}[format];
+		const name = `${context.name.replace(/\.[^.]+$/, "")}-打印${spec.ext}`;
 		this.running = "pdf";
 		this.controls();
 		this.status("正在生成文件", true);
 		let file = null;
 		try {
-			file = this.savePicker ? await this.savePicker({suggestedName:name, types:[{description:"PDF", accept:{"application/pdf":[".pdf"]}}]}) : null;
+			file = this.savePicker ? await this.savePicker({suggestedName:name, types:[{description:spec.description, accept:{[spec.mime]:[spec.ext]}}]}) : null;
 			if (!this.current(sequence)) return;
-			const result = await context.call("ofdgoPrintPDF", file);
+			const result = await context.call("ofdgoPrintPDF", format, file);
 			if (this.current(sequence)) {
-				if (result.blob) await this.download(result.blob, result.mime || "application/pdf", name);
+				if (result.blob) await this.download(result.blob, result.mime, name);
 				if (this.current(sequence)) this.status("文件已生成");
 			}
 		} catch (error) {

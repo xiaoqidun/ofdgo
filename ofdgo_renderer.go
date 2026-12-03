@@ -80,6 +80,7 @@ type Renderer struct {
 	renderingStamp        bool
 	stampBox              Box
 	stampBgPending        bool
+	xpsKeepEmbeddedFonts  bool
 }
 
 // RendererOption 渲染器配置选项
@@ -277,7 +278,7 @@ func (r *Renderer) SetSVGPathMerge(options SVGPathMergeOptions) {
 // Fork 创建独立渲染实例，复用只读资源及线程安全的派生数据缓存
 // 创建过程需与原实例串行，输入生命周期遵循Reader.Fork，外部后端及字体文件系统需支持并行读取
 // 页面文字及导出进度回调不继承
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: *Renderer 独立渲染器, error 准备或取消错误
 func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	if ctx == nil {
@@ -298,6 +299,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithCompression(r.compression), WithRenderCompatibility(r.compatibility), WithTransparentBackground(r.transparentBackground), WithSVGPathMerge(r.svgPathMerge), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
 	next.ownsReader = true
 	next.rasterDisabled = r.rasterDisabled
+	next.xpsKeepEmbeddedFonts = r.xpsKeepEmbeddedFonts
 	next.decodeImages = r.decodeImages
 	next.printing = r.printing
 	next.printContents = r.printContents
@@ -315,7 +317,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	}
 	maps.Copy(next.sharedBackendStates, r.sharedBackendStates)
 	var seenForkers []any
-	for _, candidate := range []any{r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.EPS} {
+	for _, candidate := range []any{r.backends.FontResources, r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.EPS, r.backends.XPS} {
 		if candidate == nil {
 			continue
 		}
@@ -623,6 +625,7 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	}
 	renderer := NewRenderer(reader, opts...)
 	renderer.rasterDisabled = r.rasterDisabled
+	renderer.xpsKeepEmbeddedFonts = r.xpsKeepEmbeddedFonts
 	renderer.printing = r.printing
 	if r.sharedBackendStates == nil {
 		r.sharedBackendStates = make(map[any]any)
@@ -638,13 +641,32 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	return renderer
 }
 
-// syncChildRenderer 派生同协程同步子渲染器，复用父渲染器字体族缓存
+// backendCompatibilityResetter 清理单个后端在兼容选项变化后失效的局部状态
+type backendCompatibilityResetter interface {
+	resetCompatibility()
+}
+
+// sharedPathCacheKey 标识在包路径大小写兼容模式切换时需清理的共享缓存键
+type sharedPathCacheKey interface {
+	clearOnPathCaseChange()
+}
+
+// backendSyncChildInheriter 允许后端将父渲染器的只读缓存继承给同Goroutine子渲染器
+type backendSyncChildInheriter interface {
+	inheritSyncChild(child *Renderer)
+}
+
+// syncChildRenderer 派生同Goroutine同步子渲染器，复用父渲染器已有字体族缓存
 // 入参: reader 子阅读器
 // 返回: *Renderer 子渲染器
 func (r *Renderer) syncChildRenderer(reader *Reader) *Renderer {
 	renderer := r.childRenderer(reader)
-	if r.reader != nil {
-		renderer.canvasState().fontFamilyCache = r.canvasFontFamilies()
+	if r.reader != nil && r.backendStates != nil {
+		for _, state := range r.backendStates {
+			if inheriter, ok := state.(backendSyncChildInheriter); ok && inheriter != nil {
+				inheriter.inheritSyncChild(renderer)
+			}
+		}
 	}
 	return renderer
 }
@@ -719,16 +741,4 @@ func (r *Renderer) templateOrder(ref Template) int {
 		kind = "Background"
 	}
 	return layerOrder(kind)
-}
-
-// internalRasterBackend 获取矢量导出内部局部采样可用的光栅后端
-// 返回: RasterBackend 光栅后端，未配置且非仅禁用图像输出时为nil
-func (r *Renderer) internalRasterBackend() RasterBackend {
-	if r.backends.Raster != nil {
-		return r.backends.Raster
-	}
-	if r.rasterDisabled {
-		return DefaultBackend{}
-	}
-	return nil
 }

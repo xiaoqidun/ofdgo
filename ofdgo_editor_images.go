@@ -25,12 +25,13 @@ import (
 	"math"
 	"sync"
 
+	"github.com/xiaoqidun/jxrgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
 
 // ImagePageSource 图片页面来源，按列表顺序逐张读取，每张图片处理完成后不再引用返回数据
-// Read不可重入修改编辑器，取消时应返回上下文错误
+// Read不可重入修改编辑器，取消时应返回Context错误
 type ImagePageSource struct {
 	Name string
 	Read func(context.Context) ([]byte, error)
@@ -79,11 +80,75 @@ type editorImageTask struct {
 	done     chan struct{}
 }
 
+// encodeJXRForOFD 解码JPEG XR并转为符合GB/T 33190标准的JBIG2或带物理密度的PNG编码
+// 入参: ctx 取消Context, data JPEG XR编码数据, decoded 已解码像素，可为nil
+// 返回: []byte 标准图像编码, string 标准格式名png或jbig2, image.Image 已解码像素, image.Point 像素尺寸, error 解码或编码错误
+func encodeJXRForOFD(ctx context.Context, data []byte, decoded image.Image) ([]byte, string, image.Image, image.Point, error) {
+	encoded, format, img, _, bounds, err := encodeJXRForOFDWithInfo(ctx, data, decoded)
+	return encoded, format, img, bounds, err
+}
+
+// encodeJXRForOFDWithInfo 单次零拷贝解码JPEG XR并转为JBIG2或带物理密度的PNG，同时返回元数据
+// 入参: ctx 取消Context, data JPEG XR编码数据, decoded 已解码像素，可为nil
+// 返回: []byte 标准图像编码, string 标准格式名, image.Image 已解码像素, jxrgo.Info 图像元数据, image.Point 像素尺寸, error 解码或编码错误
+func encodeJXRForOFDWithInfo(ctx context.Context, data []byte, decoded image.Image) ([]byte, string, image.Image, jxrgo.Info, image.Point, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", nil, jxrgo.Info{}, image.Point{}, err
+	}
+	var jxrInfo jxrgo.Info
+	hasInfo := false
+	if decoded == nil {
+		var err error
+		decoded, jxrInfo, err = baseimage.DecodeJXRWithInfoContext(ctx, data, 0, func(jxrgo.Diagnostic) {})
+		if err != nil {
+			return nil, "", nil, jxrgo.Info{}, image.Point{}, err
+		}
+		hasInfo = true
+	}
+	bounds := decoded.Bounds().Size()
+	if bounds.X <= 0 || bounds.Y <= 0 {
+		return nil, "", nil, jxrgo.Info{}, image.Point{}, fmt.Errorf("invalid JPEG XR dimensions")
+	}
+	var encoded bytes.Buffer
+	if err := pdfgo.EncodePNG(ctx, &encoded, decoded); err != nil {
+		return nil, "", nil, jxrgo.Info{}, image.Point{}, err
+	}
+	pngBytes := encoded.Bytes()
+	if uint64(bounds.X)*uint64(bounds.Y) <= 64<<20 {
+		compact, err := editorBinaryImage(ctx, pngBytes, decoded)
+		if err != nil {
+			return nil, "", nil, jxrgo.Info{}, image.Point{}, err
+		}
+		if compact != nil {
+			return compact, "jbig2", decoded, jxrInfo, bounds, ctx.Err()
+		}
+	}
+	if !hasInfo {
+		if info, err := baseimage.DecodeJXRInfoContext(ctx, data); err == nil {
+			jxrInfo = info
+			hasInfo = true
+		}
+	}
+	if hasInfo {
+		rx, ry := jxrInfo.Resolution.X, jxrInfo.Resolution.Y
+		if rx > 0 && ry > 0 && !math.IsNaN(rx) && !math.IsNaN(ry) && !math.IsInf(rx, 0) && !math.IsInf(ry, 0) {
+			density := baseimage.Density{X: rx / 0.0254, Y: ry / 0.0254, Unit: 1}
+			if withDensity, ok := baseimage.WithPNGDensity(pngBytes, density); ok {
+				pngBytes = withDensity
+			}
+		}
+	}
+	return pngBytes, "png", decoded, jxrInfo, bounds, ctx.Err()
+}
+
 // RenderImagePreview 输出最长边不超过size像素的PNG预览，并返回建页物理尺寸
 // 使用原图方向和密度，缺少密度时使用96DPI，不修改源图片
-// 入参: ctx 取消上下文, data 图片数据, writer 预览输出流, size 最长边像素数
+// 入参: ctx 取消Context, data 图片数据, writer 预览输出流, size 最长边像素数
 // 返回: ImagePreviewInfo 物理尺寸, error 解码、取消或输出错误
 func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size int) (ImagePreviewInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if size <= 0 {
 		return ImagePreviewInfo{}, fmt.Errorf("invalid preview size")
 	}
@@ -142,7 +207,7 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 }
 
 // prepareImagePage 对单张图片执行摘要计算、轻量结构校验、元数据读取及按需黑白PNG压缩
-// 入参: ctx 取消上下文, data 原始图片字节, options 建页选项, verified 批次复用表, mu 并发保护锁，单线程可为nil
+// 入参: ctx 取消Context, data 原始图片字节, options 建页选项, verified 批次复用表, mu 并发保护锁，单线程可为nil
 // 返回: editorPreparedImage 预处理结果, error 校验或取消错误
 func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions, verified map[[32]byte]editorImagePageInfo, mu *sync.Mutex) (editorPreparedImage, error) {
 	if err := ctx.Err(); err != nil {
@@ -165,12 +230,35 @@ func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions
 		}
 		return editorPreparedImage{checksum: checksum, info: info, data: payload, format: payloadFormat}, nil
 	}
+	if baseimage.IsJXR(data) {
+		converted, convertedFormat, _, jxrInfo, bounds, err := encodeJXRForOFDWithInfo(ctx, data, nil)
+		if err != nil {
+			return editorPreparedImage{}, err
+		}
+		fallbackDPI := options.DPI
+		if fallbackDPI <= 0 {
+			fallbackDPI = 96
+		}
+		xdpi, ydpi := fallbackDPI, fallbackDPI
+		if jxrInfo.Resolution.X > 0 && jxrInfo.Resolution.Y > 0 && finite(jxrInfo.Resolution.X) && finite(jxrInfo.Resolution.Y) {
+			xdpi, ydpi = jxrInfo.Resolution.X, jxrInfo.Resolution.Y
+		}
+		info = editorImagePageInfo{format: "jxr", payload: converted, payloadFormat: convertedFormat, size: bounds, metadata: baseimage.PageInfo{XDPI: xdpi, YDPI: ydpi, Orientation: 1}}
+		if mu != nil {
+			mu.Lock()
+			verified[checksum] = info
+			mu.Unlock()
+		} else {
+			verified[checksum] = info
+		}
+		return editorPreparedImage{checksum: checksum, info: info, data: converted, format: convertedFormat}, nil
+	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return editorPreparedImage{}, err
 	}
 	if format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" {
-		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF and JBIG2 images are supported")
+		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2 and JPEG XR images are supported")
 	}
 	if config.Width <= 0 || config.Height <= 0 {
 		return editorPreparedImage{}, fmt.Errorf("invalid image dimensions")
@@ -183,6 +271,7 @@ func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions
 		return editorPreparedImage{}, err
 	}
 	payload, payloadFormat := data, format
+	pixelSize := image.Pt(config.Width, config.Height)
 	if format == "png" && uint64(config.Width)*uint64(config.Height) <= 64<<20 && pngBinarySource(ctx, data) && !pngNonBinaryImage(ctx, data) {
 		decoded, _, err := baseimage.DecodePixelsContext(ctx, data)
 		if err != nil {
@@ -196,7 +285,7 @@ func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions
 			payload, payloadFormat = compact, "jbig2"
 		}
 	}
-	info = editorImagePageInfo{size: image.Pt(config.Width, config.Height), format: format, metadata: metadata}
+	info = editorImagePageInfo{size: pixelSize, format: format, metadata: metadata}
 	if payloadFormat != format {
 		info.payload = payload
 		info.payloadFormat = payloadFormat
@@ -212,7 +301,7 @@ func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions
 }
 
 // validateImageStructure 对图片容器做轻量结构校验，避免对非PNG格式执行整图像素解码
-// 入参: ctx 取消上下文, data 图片编码数据, format 归一化格式名
+// 入参: ctx 取消Context, data 图片编码数据, format 归一化格式名
 // 返回: error 结构或取消错误
 func validateImageStructure(ctx context.Context, data []byte, format string) error {
 	switch format {
@@ -232,7 +321,7 @@ func validateImageStructure(ctx context.Context, data []byte, format string) err
 }
 
 // validateJPEGStructure 扫描JPEG标记段与熵编码边界，验证完整帧与扫描结束标记
-// 入参: ctx 取消上下文, data JPEG编码数据
+// 入参: ctx 取消Context, data JPEG编码数据
 // 返回: error 格式或截断错误
 func validateJPEGStructure(ctx context.Context, data []byte) error {
 	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
@@ -316,7 +405,7 @@ func validateJPEGStructure(ctx context.Context, data []byte) error {
 }
 
 // validateBMPStructure 校验BMP头与像素数据边界，非RLE位图跳过整图解码
-// 入参: ctx 取消上下文, data BMP编码数据
+// 入参: ctx 取消Context, data BMP编码数据
 // 返回: error 格式或截断错误
 func validateBMPStructure(ctx context.Context, data []byte) error {
 	offset, width, height, bpp, compression, err := baseimage.ParseBMPHeader(data)
@@ -349,7 +438,7 @@ func validateBMPStructure(ctx context.Context, data []byte) error {
 }
 
 // validateTIFFStructure 校验单页TIFF目录的压缩编码与条带或瓦片字节范围
-// 入参: ctx 取消上下文, data TIFF编码数据
+// 入参: ctx 取消Context, data TIFF编码数据
 // 返回: error 结构或越界错误
 func validateTIFFStructure(ctx context.Context, data []byte) error {
 	layout, err := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(data))
@@ -462,7 +551,7 @@ func validateTIFFDirectory(data []byte, order binary.ByteOrder, offset int) erro
 }
 
 // validatePNGStructure 校验PNG签名、调色板、IDAT压缩头、APNG与块边界完整性
-// 入参: ctx 取消上下文, data PNG编码数据
+// 入参: ctx 取消Context, data PNG编码数据
 // 返回: error 格式或截断错误
 func validatePNGStructure(ctx context.Context, data []byte) error {
 	if len(data) < 33 || string(data[:8]) != "\x89PNG\r\n\x1a\n" {
@@ -519,7 +608,7 @@ func validatePNGStructure(ctx context.Context, data []byte) error {
 }
 
 // validateJBIG2Structure 校验JBIG2标准文件魔数及段头与数据边界完整性
-// 入参: ctx 取消上下文, data JBIG2编码数据
+// 入参: ctx 取消Context, data JBIG2编码数据
 // 返回: error 格式或截断错误
 func validateJBIG2Structure(ctx context.Context, data []byte) error {
 	if len(data) < 9 || string(data[:8]) != "\x97JB2\r\n\x1a\n" {
@@ -532,6 +621,9 @@ func validateJBIG2Structure(ctx context.Context, data []byte) error {
 	if !unknownPages {
 		if len(data) < 13 {
 			return fmt.Errorf("truncated JBIG2 header")
+		}
+		if binary.BigEndian.Uint32(data[9:13]) > 1 {
+			return fmt.Errorf("multiple JBIG2 pages are not supported in OFD resources")
 		}
 		pos = 13
 	}
@@ -586,7 +678,17 @@ func validateJBIG2Structure(ctx context.Context, data []byte) error {
 		if need < 0 || pos+need > len(data) {
 			return fmt.Errorf("truncated JBIG2 segment header")
 		}
-		pos += refCount*refSize + pageAssocSize
+		pos += refCount * refSize
+		var pageAssoc uint32
+		if pageAssocLong {
+			pageAssoc = binary.BigEndian.Uint32(data[pos : pos+4])
+		} else {
+			pageAssoc = uint32(data[pos])
+		}
+		if pageAssoc > 1 {
+			return fmt.Errorf("multiple JBIG2 pages are not supported in OFD resources")
+		}
+		pos += pageAssocSize
 		dataLen := binary.BigEndian.Uint32(data[pos : pos+4])
 		pos += 4
 		segments++
@@ -658,13 +760,16 @@ func imagePageOrientation(orientation int, w, h float64) Matrix {
 	}
 }
 
-// ImportImages 将PNG、JPEG、BMP、单页TIFF或JBIG2逐张建页并插入指定位置，一次操作计入一条撤销记录
+// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2或JPEG XR逐张建页并插入指定位置，一次操作计入一条撤销记录
 // 保留像素及透明度，方向通过对象变换实现，不重新采样；图片压缩沿用AddImage规则
 // 同一批次的相同图片复用校验及元数据，不额外保留像素数据
 // 失败或取消时不修改文档
-// 入参: ctx 取消上下文, sources 按页面顺序排列的图片, at 插入位置, options 建页选项
+// 入参: ctx 取消Context, sources 按页面顺序排列的图片, at 插入位置, options 建页选项
 // 返回: error 错误信息
 func (e *Editor) ImportImages(ctx context.Context, sources []ImagePageSource, at int, options ImagePageOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if at < 0 || at > len(e.pages) {
 		return fmt.Errorf("page index %d out of range", at)
 	}
@@ -837,7 +942,7 @@ func (e *Editor) ImportImages(ctx context.Context, sources []ImagePageSource, at
 }
 
 // commitPreparedImagePage 将已预处理完成的图片注册为资源并按物理尺寸与方向建页
-// 入参: ctx 取消上下文, prepared 预处理结果, options 建页选项
+// 入参: ctx 取消Context, prepared 预处理结果, options 建页选项
 // 返回: int 从0开始的页面索引, error 错误信息
 func (e *Editor) commitPreparedImagePage(ctx context.Context, prepared editorPreparedImage, options ImagePageOptions) (int, error) {
 	if err := ctx.Err(); err != nil {

@@ -27,6 +27,7 @@ import (
 	"math"
 
 	"github.com/xiaoqidun/j2kgo"
+	"github.com/xiaoqidun/jxrgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -80,9 +81,9 @@ func outputImageFormat(data []byte) string {
 	return ""
 }
 
-// optimizeImageResource 优化可完整保留的BMP、TIFF、静态GIF及有损JP2，复用图像压缩和降采样策略
+// optimizeImageResource 优化可完整保留的BMP、TIFF、JPEG XR、静态GIF及有损JP2，复用图像压缩和降采样策略
 // 原始模式及无法保留的色彩配置不转换，仅采用小于原始编码的结果
-// 入参: ctx 取消上下文, data 图片编码, options 压缩选项, size 像素需求
+// 入参: ctx 取消Context, data 图片编码, options 压缩选项, size 像素需求
 // 返回: []byte 图片编码，可能引用输入, error 解码、编码或取消错误
 func optimizeImageResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	if err := options.Validate(); err != nil {
@@ -94,6 +95,9 @@ func optimizeImageResource(ctx context.Context, data []byte, options Compression
 	if options.Mode != CompressionUnchanged {
 		if baseimage.IsTIFF(data) {
 			return optimizeTIFFResource(ctx, data, options, size)
+		}
+		if baseimage.IsJXR(data) {
+			return optimizeJXRResource(ctx, data, options, size)
 		}
 		if bytes.HasPrefix(data, []byte("BM")) {
 			return optimizeBMPResource(ctx, data, options, size)
@@ -108,8 +112,82 @@ func optimizeImageResource(ctx context.Context, data []byte, options Compression
 	return pdfgo.OptimizeImageResource(ctx, data, options.pdfOptions(), size)
 }
 
+// jxrLosslessPreservable 判断JPEG XR图像是否可无损转换为标准sRGB PNG而不损失CMYK、广色域、HDR、预乘、扩展元数据或高精度采样
+// 入参: info JPEG XR图像元数据
+// 返回: bool 是否允许在无损压缩模式下转换
+func jxrLosslessPreservable(info jxrgo.Info) bool {
+	if info.Linear || info.Premultiplied || len(info.ICCProfile) > 0 || len(info.EXIF) > 0 || len(info.GPS) > 0 || len(info.XMP) > 0 || len(info.IPTC) > 0 || info.Description != nil {
+		return false
+	}
+	switch info.ColorSpace {
+	case jxrgo.ColorRGB, jxrgo.ColorGray:
+	default:
+		return false
+	}
+	if ce := info.ColorEncoding; ce != nil {
+		if ce.Primaries != 1 || ce.Transfer != 13 || ce.Matrix != 0 || !ce.FullRange {
+			return false
+		}
+	}
+	for _, comp := range info.Components {
+		if comp.Format != jxrgo.SampleUnsigned || comp.Precision > 16 {
+			return false
+		}
+	}
+	return true
+}
+
+// optimizeJXRResource 压缩单帧主图JPEG XR为更小的PNG或有损JPEG，保留容器物理分辨率
+// 多帧、预览图及无损模式下无法完整保留色彩与扩展元数据时保持原编码
+// 入参: ctx 取消Context, data JPEG XR编码, options 压缩选项, size 显示像素需求
+// 返回: []byte 图片编码，超限或失败时保留原文, error 编码或取消错误
+func optimizeJXRResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
+	workers := conversionWorkers(ctx)
+	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
+		workers = 1
+	}
+	dec, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), &jxrgo.DecodeOptions{
+		Workers: max(1, workers),
+		Limits:  jxrgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
+		Warning: func(jxrgo.Diagnostic) {},
+	})
+	if err != nil {
+		return data, ctx.Err()
+	}
+	defer func() { _ = dec.Close() }()
+	count, err := dec.ImageCount(ctx)
+	if err != nil || count != 1 {
+		return data, ctx.Err()
+	}
+	info := dec.Info()
+	if info.ImageType&jxrgo.ImageTypePreview != 0 {
+		return data, ctx.Err()
+	}
+	bounds := info.Bounds.Size()
+	if bounds.X <= 0 || bounds.Y <= 0 || int64(bounds.X) > outputOptimizationBufferLimit/8/int64(bounds.Y) {
+		return data, ctx.Err()
+	}
+	if options.Mode == CompressionLossless && !jxrLosslessPreservable(info) {
+		return data, ctx.Err()
+	}
+	var density baseimage.Density
+	rx, ry := info.Resolution.X, info.Resolution.Y
+	if rx > 0 && ry > 0 && !math.IsNaN(rx) && !math.IsNaN(ry) && !math.IsInf(rx, 0) && !math.IsInf(ry, 0) {
+		density = baseimage.Density{X: rx / 0.0254, Y: ry / 0.0254, Unit: 1}
+	}
+	raster, err := dec.Decode(ctx)
+	if err != nil {
+		return data, ctx.Err()
+	}
+	pixels, err := raster.Display(ctx, &jxrgo.DisplayOptions{ApplyICC: true, Limits: jxrgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)}})
+	if err != nil || pixels == nil {
+		return data, ctx.Err()
+	}
+	return optimizeRasterResource(ctx, data, pixels, options, size, density)
+}
+
 // optimizeBMPResource 压缩可保留色彩与密度的位图，未知元数据及高精度位域保持原样
-// 入参: ctx 取消上下文, data BMP编码, options 压缩选项, size 像素需求
+// 入参: ctx 取消Context, data BMP编码, options 压缩选项, size 像素需求
 // 返回: []byte 图片编码, error 解码、编码或取消错误
 func optimizeBMPResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	offset, width, height, depth, compression, err := baseimage.ParseBMPHeader(data)
@@ -168,7 +246,7 @@ func optimizeBMPResource(ctx context.Context, data []byte, options CompressionOp
 // optimizeRasterResource 编码已解码的资源图片，同步降采样后的像素密度，仅采用更小结果
 // 先降采样再编码，绝对密度按最终尺寸量化，相对密度保留精确比例
 // 无损有密度时保留PNG，有损模式允许不透明照片转JPEG并同步JFIF密度
-// 入参: ctx 取消上下文, data 原编码, pixels 像素, options 压缩选项, size 像素需求, density 像素密度
+// 入参: ctx 取消Context, data 原编码, pixels 像素, options 压缩选项, size 像素需求, density 像素密度
 // 返回: []byte 图片编码, error 编码或取消错误
 func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image, options CompressionOptions, size image.Point, density baseimage.Density) ([]byte, error) {
 	hasDensity := density.X != 0 || density.Y != 0
@@ -237,7 +315,7 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 }
 
 // optimizeGIFResource 压缩静态单帧GIF为更小的PNG或JPEG，多帧动画保持原样
-// 入参: ctx 取消上下文, data GIF编码, options 压缩选项, size 显示像素需求
+// 入参: ctx 取消Context, data GIF编码, options 压缩选项, size 显示像素需求
 // 返回: []byte 图片编码，不可转换时保留原文, error 编码或取消错误
 func optimizeGIFResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	cfg, err := gif.DecodeConfig(bytes.NewReader(data))
@@ -256,7 +334,7 @@ func optimizeGIFResource(ctx context.Context, data []byte, options CompressionOp
 }
 
 // optimizeJP2Resource 在有损模式下解码JP2或J2K码流并降采样重编为更小的JPEG或PNG
-// 入参: ctx 取消上下文, data JP2或J2K编码, options 压缩选项, size 显示像素需求
+// 入参: ctx 取消Context, data JP2或J2K编码, options 压缩选项, size 显示像素需求
 // 返回: []byte 图片编码，超限或失败时保留原文, error 编码或取消错误
 func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	cfg, err := j2kgo.DecodeConfigContext(ctx, bytes.NewReader(data), nil)
@@ -267,7 +345,10 @@ func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOp
 	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
 		workers = 1
 	}
-	pixels, err := j2kgo.DecodeContext(ctx, bytes.NewReader(data), &j2kgo.DecodeOptions{Workers: max(1, workers)})
+	pixels, err := j2kgo.DecodeContext(ctx, bytes.NewReader(data), &j2kgo.DecodeOptions{
+		Workers: max(1, workers),
+		Limits:  j2kgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
+	})
 	if err != nil || pixels == nil {
 		return data, ctx.Err()
 	}
@@ -276,7 +357,7 @@ func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOp
 
 // optimizeTIFFResource 压缩单目录TIFF，保留方向、透明度、采样精度及像素密度
 // 主图或单个瓦片的预计缓冲超限时保留原编码
-// 入参: ctx 取消上下文, data TIFF编码, options 压缩选项, size 显示像素需求
+// 入参: ctx 取消Context, data TIFF编码, options 压缩选项, size 显示像素需求
 // 返回: []byte 图片编码，不可完整转换时保留原文, error 编码或取消错误
 func optimizeTIFFResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
 	layout, err := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(data))
@@ -521,7 +602,7 @@ func (v *compressionImages) patternImages(color *FillColor, object Matrix) error
 }
 
 // compressionImagePlanProtected 按签名与全包历史版本保护边界分文档合并图片需求，受保护文档和文件不参与有损降采样
-// 入参: ctx 取消上下文, options 压缩配置, protectedDocs 受签名保护的文档索引, protectedFiles 受签名保护的文件路径
+// 入参: ctx 取消Context, options 压缩配置, protectedDocs 受签名保护的文档索引, protectedFiles 受签名保护的文件路径
 // 返回: map[string]bool 可有损处理的路径, map[string]image.Point 像素需求, error 读取或取消错误
 func (r *Reader) compressionImagePlanProtected(ctx context.Context, options CompressionOptions, protectedDocs map[int]bool, protectedFiles map[string]bool) (map[string]bool, map[string]image.Point, error) {
 	if options.Mode != CompressionLossy {
@@ -643,7 +724,7 @@ func (r *Reader) compressionImagePlanProtected(ctx context.Context, options Comp
 
 // compressionImageSizes 按正文、模板、注解及底纹的实际变换汇总图片尺寸，包括隐藏内容
 // 模板使用独立页面坐标，统一分析一次，避免随引用页数重复展开
-// 入参: ctx 取消上下文, images 图片资源, dpi 分辨率上限
+// 入参: ctx 取消Context, images 图片资源, dpi 分辨率上限
 // 返回: map[string]image.Point 资源像素需求, error 取消错误
 func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, dpi int) (map[string]image.Point, error) {
 	if dpi == 0 {

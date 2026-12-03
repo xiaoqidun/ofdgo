@@ -43,7 +43,7 @@ type pdfClipPath struct {
 }
 
 // pdfGeometryPath 转换PDF路径并衔接OFD几何类型
-// 入参: ctx 取消上下文, source PDF路径, matrix 坐标变换
+// 入参: ctx 取消Context, source PDF路径, matrix 坐标变换
 // 返回: GeometryPath 独立几何路径, error 指令、坐标或取消错误
 func pdfGeometryPath(ctx context.Context, source pdfgo.Path, matrix pdfgo.Matrix) (GeometryPath, error) {
 	path, err := codecpdf.GeometryPath(ctx, source, matrix)

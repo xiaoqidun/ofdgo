@@ -207,10 +207,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer ofdFile.Close()
 	// 3. 转换文档
-	report, err := ofdgo.ConvertPDF(context.Background(), input, ofdFile, ofdgo.PDFImportOptions{})
+	report, err := ofdgo.Convert(context.Background(), input, ofdFile, ofdgo.ConvertOptions{Format: "ofd"})
 	if err != nil {
+		log.Fatal(err)
+	}
+	if err := ofdFile.Close(); err != nil {
 		log.Fatal(err)
 	}
 	// 4. 查看警告
@@ -249,10 +251,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer pdfFile.Close()
 	// 3. 渲染PDF文件
 	renderer := ofdgo.NewRenderer(reader)
 	if err := renderer.RenderToMultiPagePDF(pdfFile); err != nil {
+		log.Fatal(err)
+	}
+	if err := pdfFile.Close(); err != nil {
 		log.Fatal(err)
 	}
 }

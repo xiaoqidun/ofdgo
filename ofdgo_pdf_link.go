@@ -28,31 +28,31 @@ import (
 
 // PDFDestinationTarget 描述页面左上原点坐标下的PDF定位目标，坐标单位为毫米
 type PDFDestinationTarget struct {
-	Mode     string
-	Left     float64
-	Top      float64
-	Right    float64
-	Bottom   float64
-	Zoom     float64
-	KeepLeft bool
-	KeepTop  bool
-	KeepZoom bool
+	Mode     string  `json:"mode"`
+	Left     float64 `json:"left"`
+	Top      float64 `json:"top"`
+	Right    float64 `json:"right"`
+	Bottom   float64 `json:"bottom"`
+	Zoom     float64 `json:"zoom"`
+	KeepLeft bool    `json:"keepLeft,omitempty"`
+	KeepTop  bool    `json:"keepTop,omitempty"`
+	KeepZoom bool    `json:"keepZoom,omitempty"`
 }
 
 // PDFDestinationView 描述视口左上位置和缩放率，位置使用未缩放的页面坐标
 type PDFDestinationView struct {
-	Left float64
-	Top  float64
-	Zoom float64
+	Left float64 `json:"left"`
+	Top  float64 `json:"top"`
+	Zoom float64 `json:"zoom"`
 }
 
 // PDFDestinationViewport 描述PDF定位目标计算所需的窗口尺寸、当前视图和页面范围
 type PDFDestinationViewport struct {
-	Width         float64
-	Height        float64
-	Current       PDFDestinationView
-	PageBounds    Box
-	ContentBounds *Box
+	Width         float64            `json:"width"`
+	Height        float64            `json:"height"`
+	Current       PDFDestinationView `json:"current"`
+	PageBounds    Box                `json:"pageBounds"`
+	ContentBounds *Box               `json:"contentBounds,omitempty"`
 }
 
 // pdfEmbeddedFile 保存目标路径的容器与原始文件，阅读器按需打开
@@ -1153,7 +1153,7 @@ func (p *pdfImporter) embeddedLinkAction(object pdfgo.Object, strict bool) (*Act
 			if ctxErr := p.ctx.Err(); ctxErr != nil {
 				return nil, nil, ctxErr
 			}
-			if !strict && p.warning != nil && current.file.Embedded == nil && errors.Is(err, fs.ErrNotExist) {
+			if p.warning != nil && current.file.Embedded == nil && errors.Is(err, fs.ErrNotExist) {
 				p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF external file unavailable: " + current.file.Name + "; appearance retained"})
 				return nil, nil, nil
 			}
