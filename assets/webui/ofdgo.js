@@ -2314,6 +2314,11 @@ el.searchPrev.addEventListener("click", () => selectSearchMatch(Math.max(0, stat
 el.searchNext.addEventListener("click", () => selectSearchMatch(state.searchIndex + 1));
 el.searchPagePrev.addEventListener("click", () => changeSearchResultPage(-1));
 el.searchPageNext.addEventListener("click", () => changeSearchResultPage(1));
+document.addEventListener("selectstart", event => {
+	const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+	const style = target && getComputedStyle(target);
+	if (!style || (style.userSelect || style.webkitUserSelect) !== "text") event.preventDefault();
+}, true);
 document.addEventListener("keydown", handleKeyDown);
 document.addEventListener("keydown", event => {
 	if (event.key === "Tab") el.viewerPanel.classList.add("keyboard-focus");
@@ -2529,7 +2534,7 @@ function handleKeyDown(event) {
 		return;
 	}
 	if ((event.ctrlKey || event.metaKey) && !event.shiftKey && key.toLowerCase() === "a") {
-		const field = target.closest?.("input, textarea, [contenteditable]");
+		const field = target.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])');
 		if (field && !field.matches('input:is([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="range"], [type="file"])')) return;
 		event.preventDefault();
 		if (state.doc && !document.body.hasAttribute("data-busy") && !formDialogOpen()) {

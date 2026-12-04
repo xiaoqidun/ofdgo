@@ -195,6 +195,8 @@
 
 * {
 	box-sizing: border-box;
+	-webkit-user-select: none;
+	user-select: none;
 }
 
 .document-titlebar {
@@ -397,22 +399,19 @@ body {
 	min-height: 100dvh;
 	overflow: hidden;
 	background: var(--base);
-	-webkit-user-select: none;
-	user-select: none;
 }
 
-input,
-textarea,
-[contenteditable],
-.meta-list dd,
-.info-value,
-.panel-detail,
-.confirm-message,
-.form-status,
-.about-row > :last-child,
-.progress-label {
+:where(input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="range"], [type="file"]), textarea, [contenteditable]:not([contenteditable="false"]), .text-layer, .settings-readonly, .meta-list dd, .info-value, .panel-detail, .confirm-message, .form-status, .about-row > :last-child, .progress-label),
+:where([contenteditable]:not([contenteditable="false"]), .text-layer, .settings-readonly, .meta-list dd, .info-value, .panel-detail, .confirm-message, .form-status, .about-row > :last-child, .progress-label) * {
 	-webkit-user-select: text;
 	user-select: text;
+}
+
+button,
+select,
+button * {
+	-webkit-user-select: none;
+	user-select: none;
 }
 
 button,
@@ -3012,8 +3011,6 @@ body[data-hide-meta] .meta-panel {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 	cursor: text;
-	-webkit-user-select: text;
-	user-select: text;
 }
 
 .settings-dialog .form-row:has(.settings-readonly) {
@@ -3966,7 +3963,6 @@ button.outline-link:hover {
 .editing-draw {
 	cursor: crosshair;
 	touch-action: none;
-	user-select: none;
 }
 
 .editing-draw .edit-layer,
@@ -3991,7 +3987,6 @@ button.outline-link:hover {
 	position: absolute;
 	pointer-events: auto;
 	touch-action: none;
-	user-select: none;
 	cursor: move;
 }
 
@@ -4255,8 +4250,6 @@ button.outline-link:hover {
 	color: transparent;
 	opacity: 0.24;
 	pointer-events: none;
-	-webkit-user-select: text;
-	user-select: text;
 	text-size-adjust: none;
 }
 
@@ -4459,8 +4452,6 @@ audio.page-media {
 	display: block;
 	max-width: none;
 	transform-origin: 0 0;
-	-webkit-user-select: none;
-	user-select: none;
 }
 
 .meta-list {
