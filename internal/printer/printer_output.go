@@ -117,7 +117,7 @@ func (s *Server) waitPrepare(prep *jobPrepare) bool {
 }
 
 // convertJobToOFD 将接收到的OXPS/XPS/PDF打印流通过ofdgo.Convert转换为OFD文件
-// 入参: ctx 上下文, srcPath 源临时路径, declaredFormat IPP声明格式, dstPath 目标OFD临时路径
+// 入参: ctx 转换Context, srcPath 源临时路径, declaredFormat IPP声明格式, dstPath 目标OFD临时路径
 // 返回: int 页数, string 实际源格式, error 转换错误
 func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, dstPath string) (int, string, error) {
 	format, err := resolveInputFormat(srcPath, declaredFormat)

@@ -341,7 +341,7 @@ func openElevatedPipe(pipeName string) (*os.File, error) {
 	fileType, typeErr := windows.GetFileType(handle)
 	if typeErr != nil || fileType != windows.FILE_TYPE_PIPE {
 		_ = windows.CloseHandle(handle)
-		return nil, errors.New("通信通道类型无效")
+		return nil, errors.New("通信管道类型无效")
 	}
 	return os.NewFile(uintptr(handle), pipeName), nil
 }

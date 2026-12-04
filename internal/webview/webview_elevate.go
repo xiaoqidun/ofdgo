@@ -25,7 +25,7 @@ import (
 // errElevationCanceled 表示用户在系统授权弹窗中取消了提权操作
 var errElevationCanceled = errors.New("已取消管理员授权")
 
-// elevatedRequest 表示主进程通过内存通道向提权自身进程发送的白名单任务
+// elevatedRequest 表示主进程通过命名管道向提权自身进程发送的白名单任务
 type elevatedRequest struct {
 	Action string `json:"action"`
 	URL    string `json:"url,omitempty"`

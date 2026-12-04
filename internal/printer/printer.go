@@ -259,7 +259,7 @@ func localInterfaceIPs() ([]string, []string) {
 }
 
 // Start 创建并启动本地或局域网IPP 2.0虚拟打印服务
-// 入参: parent 上下文, options 服务配置
+// 入参: parent 生命周期Context, options 服务配置
 // 返回: *Server 已启动的服务实例, error 启动错误
 func Start(parent context.Context, options Options) (*Server, error) {
 	if err := parent.Err(); err != nil {
