@@ -1,13 +1,52 @@
 (() => {
 	const root = document.documentElement;
 	const preference = matchMedia("(prefers-color-scheme: dark)");
-	const key = "ofdgo.theme";
-	let mode = root.dataset.themeMode || "system";
+	const configStorageKey = "ofdgo.config";
+	function defaultConfig() {
+		return {
+			appearance: { theme: "system" },
+			compatibility: { pathCase: "strict", imageMask: "strict", stampBackground: "keep", stampOpacity: 100 },
+		};
+	}
+	function normalizeConfig(raw) {
+		const base = defaultConfig();
+		if (!raw || typeof raw !== "object") return base;
+		if (raw.appearance && typeof raw.appearance === "object") {
+			if (["system", "light", "dark"].includes(raw.appearance.theme)) base.appearance.theme = raw.appearance.theme;
+		}
+		if (raw.compatibility && typeof raw.compatibility === "object") {
+			const parsedOpacity = Number(raw.compatibility.stampOpacity);
+			const stampOpacity = Number.isFinite(parsedOpacity) && parsedOpacity >= 1 && parsedOpacity <= 100 ? Math.round(parsedOpacity) : 100;
+			base.compatibility = {
+				pathCase: raw.compatibility.pathCase === "ignore" ? "ignore" : "strict",
+				imageMask: raw.compatibility.imageMask === "relaxed" ? "relaxed" : "strict",
+				stampBackground: raw.compatibility.stampBackground === "transparent" ? "transparent" : "keep",
+				stampOpacity,
+			};
+		}
+		return base;
+	}
+	function readConfig() {
+		try {
+			const raw = localStorage.getItem(configStorageKey);
+			if (raw) return normalizeConfig(JSON.parse(raw));
+		} catch {}
+		return defaultConfig();
+	}
+	function writeConfig(patch) {
+		const current = readConfig();
+		const next = normalizeConfig({
+			appearance: patch?.appearance ? { ...current.appearance, ...patch.appearance } : current.appearance,
+			compatibility: patch?.compatibility ? { ...current.compatibility, ...patch.compatibility } : current.compatibility,
+		});
+		try { localStorage.setItem(configStorageKey, JSON.stringify(next, null, 2)); } catch {}
+		return next;
+	}
+	window.ofdgoConfig = { storageKey: configStorageKey, read: readConfig, write: writeConfig };
+	let mode = root.dataset.themeMode || "";
 	let material = root.dataset.windowChoice || "solid";
 	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null;
-	if (!root.dataset.themeMode) {
-		try { mode = localStorage.getItem(key) || "system"; } catch {}
-	}
+	if (!mode) mode = readConfig().appearance.theme;
 	if (!["system", "light", "dark"].includes(mode)) mode = "system";
 	function apply() {
 		root.dataset.themeMode = mode;
@@ -18,11 +57,11 @@
 	}
 	function sync() {
 		if (!host) return;
-		const value = {mode, dark: root.dataset.theme === "dark", material};
+		const value = { theme: mode, dark: root.dataset.theme === "dark", material };
 		const current = ++revision;
 		pending = pending.then(() => host.call("appearance", value)).then(() => { committed = value; }).catch(error => {
 			if (current === revision) {
-				mode = committed.mode;
+				mode = committed.theme;
 				material = committed.material;
 				apply();
 			}
@@ -39,9 +78,7 @@
 	function set(value) {
 		mode = value;
 		apply();
-		if (!host) {
-			try { localStorage.setItem(key, mode); } catch {}
-		}
+		if (!host) writeConfig({ appearance: { theme: mode } });
 		sync();
 	}
 	preference.addEventListener("change", () => {
@@ -50,11 +87,11 @@
 		sync();
 	});
 	window.addEventListener("storage", event => {
-		if (host || event.key !== key && event.key !== null) return;
-		mode = ["light", "dark"].includes(event.newValue) ? event.newValue : "system";
+		if (host || event.key !== configStorageKey && event.key !== null) return;
+		mode = readConfig().appearance.theme;
 		apply();
 	});
-	window.ofdgoTheme = {set, flush, connect(value, onError) {
+	window.ofdgoTheme = { set, flush, connect(value, onError) {
 		host = value;
 		report = onError;
 		const materials = (root.dataset.windowMaterials || "").split(",");
@@ -69,5 +106,5 @@
 		sync();
 	}};
 	apply();
-	committed = {mode, material};
+	committed = { theme: mode, material };
 })();

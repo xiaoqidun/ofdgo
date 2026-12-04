@@ -1,0 +1,305 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build (windows && amd64) || (linux && !android && (amd64 || arm64))
+
+package webview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/xiaoqidun/guigo"
+	"github.com/xiaoqidun/ofdgo/internal/printer"
+)
+
+// virtualPrinterStatus 返回给桌面前端的虚拟打印配置、运行状态与系统队列状态
+type virtualPrinterStatus struct {
+	Enabled       bool                 `json:"enabled"`
+	SaveMode      string               `json:"saveMode"`
+	SaveDirectory string               `json:"saveDirectory"`
+	ListenAddress string               `json:"listenAddress"`
+	Running       bool                 `json:"running"`
+	URLs          []string             `json:"urls"`
+	System        printer.SystemStatus `json:"system"`
+	Error         string               `json:"error,omitempty"`
+}
+
+// startVirtualPrinterOnBoot 在宿主启动阶段按配置拉起本地IPP虚拟打印服务，失败仅记录错误不阻断主界面
+// 入参: ctx 运行Context
+func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
+	h.configMu.Lock()
+	cfg := h.config.VirtualPrinter
+	h.configMu.Unlock()
+	if !cfg.Enabled {
+		return
+	}
+	h.printerMu.Lock()
+	defer h.printerMu.Unlock()
+	if h.printerServer != nil {
+		return
+	}
+	srv, err := h.newVirtualPrinterServer(ctx, cfg.ListenAddress)
+	if err != nil {
+		h.printerError = err.Error()
+		return
+	}
+	h.printerServer = srv
+	h.printerError = ""
+}
+
+// stopVirtualPrinter 关闭正在运行的本地IPP虚拟打印服务并清理临时目录
+func (h *host) stopVirtualPrinter() {
+	h.printerMu.Lock()
+	srv := h.printerServer
+	h.printerServer = nil
+	h.printerError = ""
+	h.printerMu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
+
+// queryVirtualPrinter 返回当前虚拟打印配置、运行状态、可访问地址与系统队列状态
+// 返回: virtualPrinterStatus 虚拟打印状态
+func (h *host) queryVirtualPrinter() virtualPrinterStatus {
+	h.configMu.Lock()
+	cfg := h.config.VirtualPrinter
+	h.configMu.Unlock()
+	h.printerMu.Lock()
+	srv := h.printerServer
+	errText := h.printerError
+	h.printerMu.Unlock()
+	urls := printer.ServiceURLs(cfg.ListenAddress)
+	running := srv != nil
+	if srv != nil {
+		urls = srv.URLs()
+	}
+	targetURL := ""
+	if len(urls) > 0 {
+		targetURL = urls[0]
+	}
+	return virtualPrinterStatus{
+		Enabled:       cfg.Enabled,
+		SaveMode:      cfg.SaveMode,
+		SaveDirectory: cfg.SaveDirectory,
+		ListenAddress: cfg.ListenAddress,
+		Running:       running,
+		URLs:          urls,
+		System:        printer.QuerySystemPrinter(targetURL),
+		Error:         errText,
+	}
+}
+
+// updateVirtualPrinter 校验、热应用并持久化虚拟打印配置，服务启动失败时回滚先前状态
+// 入参: raw 前端传入配置
+// 返回: virtualPrinterStatus 最新状态, error 校验、启动或保存错误
+func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrinterStatus, error) {
+	next, err := raw.normalize()
+	if err != nil {
+		return virtualPrinterStatus{}, err
+	}
+	h.configMu.Lock()
+	previous := h.config.VirtualPrinter
+	h.configMu.Unlock()
+	h.printerMu.Lock()
+	oldSrv := h.printerServer
+	needRestart := !next.Enabled || oldSrv == nil || previous.ListenAddress != next.ListenAddress
+	if needRestart && oldSrv != nil {
+		h.printerServer = nil
+		h.printerMu.Unlock()
+		_ = oldSrv.Close()
+		h.printerMu.Lock()
+	}
+	var startedSrv *printer.Server
+	if next.Enabled && (needRestart || h.printerServer == nil) {
+		srv, startErr := h.newVirtualPrinterServer(context.Background(), next.ListenAddress)
+		if startErr != nil {
+			if previous.Enabled {
+				if restored, restoreErr := h.newVirtualPrinterServer(context.Background(), previous.ListenAddress); restoreErr == nil {
+					h.printerServer = restored
+					h.printerError = ""
+				} else {
+					h.printerError = restoreErr.Error()
+				}
+			}
+			h.printerMu.Unlock()
+			return virtualPrinterStatus{}, fmt.Errorf("启动虚拟打印服务失败: %w", startErr)
+		}
+		h.printerServer = srv
+		h.printerError = ""
+		startedSrv = srv
+	} else if !next.Enabled {
+		h.printerError = ""
+	}
+	h.printerMu.Unlock()
+	h.configMu.Lock()
+	saveErr := error(nil)
+	if h.config.VirtualPrinter != next {
+		updated := h.config
+		updated.VirtualPrinter = next
+		saveErr = h.saveConfigLocked(updated)
+	}
+	h.configMu.Unlock()
+	if saveErr != nil {
+		if startedSrv != nil {
+			h.printerMu.Lock()
+			if h.printerServer == startedSrv {
+				h.printerServer = nil
+			}
+			h.printerMu.Unlock()
+			_ = startedSrv.Close()
+		}
+		return virtualPrinterStatus{}, saveErr
+	}
+	return h.queryVirtualPrinter(), nil
+}
+
+// installSystemPrinter 向本机系统添加或更新虚拟打印机队列，权限不足时按需拉起自身特权执行
+// 返回: virtualPrinterStatus 最新虚拟打印状态, error 安装错误
+func (h *host) installSystemPrinter() (virtualPrinterStatus, error) {
+	h.printerMu.Lock()
+	srv := h.printerServer
+	h.printerMu.Unlock()
+	if srv == nil {
+		return virtualPrinterStatus{}, errors.New("请先开启打印服务")
+	}
+	urls := srv.URLs()
+	if len(urls) == 0 {
+		return virtualPrinterStatus{}, errors.New("未获取到可用的虚拟打印服务地址")
+	}
+	targetURL := urls[0]
+	err := printer.InstallSystemPrinter(targetURL)
+	if errors.Is(err, printer.ErrElevationRequired) {
+		err = runElevated(elevatedRequest{Action: "printer.install", URL: targetURL})
+	}
+	if errors.Is(err, errElevationCanceled) {
+		return h.queryVirtualPrinter(), nil
+	}
+	if err != nil {
+		return virtualPrinterStatus{}, err
+	}
+	return h.queryVirtualPrinter(), nil
+}
+
+// uninstallSystemPrinter 从本机系统移除虚拟打印机队列，权限不足时按需拉起自身特权执行
+// 返回: virtualPrinterStatus 最新虚拟打印状态, error 移除错误
+func (h *host) uninstallSystemPrinter() (virtualPrinterStatus, error) {
+	err := printer.UninstallSystemPrinter()
+	if errors.Is(err, printer.ErrElevationRequired) {
+		err = runElevated(elevatedRequest{Action: "printer.uninstall"})
+	}
+	if errors.Is(err, errElevationCanceled) {
+		return h.queryVirtualPrinter(), nil
+	}
+	if err != nil {
+		return virtualPrinterStatus{}, err
+	}
+	return h.queryVirtualPrinter(), nil
+}
+
+// pickVirtualPrinterDirectory 调用系统原生目录对话框选取虚拟打印保存目录
+// 入参: ctx 调用Context
+// 返回: string 目录路径，取消时返回空字符串, error 对话框错误
+func (h *host) pickVirtualPrinterDirectory(ctx context.Context) (string, error) {
+	window := h.waitWindow()
+	if window == nil {
+		return "", fmt.Errorf("窗口尚未就绪")
+	}
+	h.configMu.Lock()
+	defaultPath := h.config.VirtualPrinter.SaveDirectory
+	h.configMu.Unlock()
+	dir, err := window.OpenDirectory(ctx, guigo.DialogOptions{Title: "选择虚拟打印保存目录", DefaultPath: defaultPath})
+	if errors.Is(err, guigo.ErrCanceled) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// newVirtualPrinterServer 使用宿主共享运行时创建并启动本地IPP 2.0虚拟打印服务
+// 入参: ctx 生命周期Context, listenAddr 监听地址
+// 返回: *printer.Server 服务实例, error 启动错误
+func (h *host) newVirtualPrinterServer(ctx context.Context, listenAddr string) (*printer.Server, error) {
+	return printer.Start(ctx, printer.Options{
+		ListenAddr: listenAddr,
+		Name:       printer.DefaultName,
+		Runtime:    h.runtime,
+		OnOutput:   h.handleVirtualPrinterOutput,
+		OnError: func(err error) {
+			h.emit("ofdgo.error", err.Error())
+		},
+	})
+}
+
+// handleVirtualPrinterOutput 按保存方式配置交付虚拟打印转换产出的OFD文件，静默模式保存至指定目录，否则弹窗保存
+// 入参: ctx 上下文, out 临时OFD输出信息
+// 返回: error 落盘错误
+func (h *host) handleVirtualPrinterOutput(ctx context.Context, out printer.Output) error {
+	h.configMu.Lock()
+	cfg := h.config.VirtualPrinter
+	h.configMu.Unlock()
+	if cfg.SaveMode == "silent" && cfg.SaveDirectory != "" {
+		_, err := printer.SaveToDirectory(out.Path, cfg.SaveDirectory, out.JobName)
+		return err
+	}
+	h.printerDialogMu.Lock()
+	defer h.printerDialogMu.Unlock()
+	window := h.waitWindow()
+	if window == nil {
+		return guigo.ErrClosed
+	}
+	defaultName := printer.SanitizeFileName(out.JobName) + ".ofd"
+	opts := guigo.DialogOptions{
+		Title:       "保存OFD文档",
+		DefaultName: defaultName,
+		Filters:     []guigo.FileFilter{{Name: "OFD文档", Pattern: "*.ofd"}},
+	}
+	var targetPath string
+	var err error
+	var retryTimer *time.Timer
+	for {
+		targetPath, err = window.SaveFile(ctx, opts)
+		if !errors.Is(err, guigo.ErrDialogBusy) {
+			break
+		}
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(250 * time.Millisecond)
+			defer retryTimer.Stop()
+		} else {
+			retryTimer.Reset(250 * time.Millisecond)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-retryTimer.C:
+		}
+	}
+	if errors.Is(err, guigo.ErrCanceled) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Ext(targetPath), ".ofd") {
+		targetPath += ".ofd"
+	}
+	return printer.SaveToFile(out.Path, targetPath)
+}

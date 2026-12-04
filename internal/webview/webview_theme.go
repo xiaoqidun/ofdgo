@@ -18,23 +18,13 @@ package webview
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/xiaoqidun/guigo"
 	webuiassets "github.com/xiaoqidun/ofdgo/assets/webui"
 )
-
-// applicationTheme 保存主题、窗口材质及最后一次解析的系统外观
-type applicationTheme struct {
-	Mode     string `json:"mode"`
-	Dark     bool   `json:"dark"`
-	Material string `json:"material"`
-}
 
 // themeColors 返回应用对应外观的原生标题栏配色
 // 入参: dark 是否使用深色
@@ -46,15 +36,29 @@ func themeColors(dark bool) guigo.TitleBarColors {
 	return guigo.TitleBarColors{Background: "#e8edee", Foreground: "#263238", InactiveBackground: "#eef1f3", InactiveForeground: "#728087"}
 }
 
-// windowMaterial 将应用偏好转换为当前平台支持的原生材质
+// resolveThemeDark 根据主题设置与系统偏好计算当前深色状态
+// 入参: theme 主题设置
+// 返回: bool 是否使用深色
+func resolveThemeDark(theme string) bool {
+	switch theme {
+	case "dark":
+		return true
+	case "light":
+		return false
+	default:
+		return guigo.SystemDark()
+	}
+}
+
+// windowMaterial 将应用材质配置转换为当前平台支持的原生材质
 // 入参: value 材质偏好
 // 返回: guigo.WindowMaterial 可用的窗口材质
 func windowMaterial(value string) guigo.WindowMaterial {
 	material := guigo.WindowSolid
 	switch value {
-	case "mica-alt":
+	case string(guigo.WindowMicaAlt):
 		material = guigo.WindowMicaAlt
-	case "acrylic":
+	case string(guigo.WindowAcrylic):
 		material = guigo.WindowAcrylic
 	}
 	if !guigo.SupportsWindowMaterial(material) {
@@ -63,57 +67,24 @@ func windowMaterial(value string) guigo.WindowMaterial {
 	return material
 }
 
-// validate 检查应用主题及解析后的配色是否一致
-// 返回: error 偏好错误
-func (a applicationTheme) validate() error {
-	if a.Mode != "system" && a.Mode != "light" && a.Mode != "dark" {
-		return fmt.Errorf("主题无效")
-	}
-	if a.Mode == "light" && a.Dark || a.Mode == "dark" && !a.Dark {
-		return fmt.Errorf("主题配色无效")
-	}
-	if a.Material != "solid" && a.Material != "mica-alt" && a.Material != "acrylic" {
-		return fmt.Errorf("窗口材质无效")
-	}
-	return nil
-}
-
-// loadTheme 在创建窗口前读取用户目录中的主题偏好
-// 返回: error 读取错误
-func (h *host) loadTheme() error {
-	h.theme = applicationTheme{Mode: "system", Dark: guigo.SystemDark(), Material: "solid"}
-	data, err := os.ReadFile(h.themePath)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var theme applicationTheme
-	if json.Unmarshal(data, &theme) == nil && theme.validate() == nil {
-		if theme.Mode == "system" {
-			theme.Dark = guigo.SystemDark()
-		}
-		h.theme = theme
-	}
-	return nil
-}
-
-// themeIndex 在页面首次绘制前提供当前主题偏好
+// themeIndex 在页面首次绘制前注入当前外观主题与材质属性
 // 返回: []byte 页面内容, error 资源读取错误
 func (h *host) themeIndex() ([]byte, error) {
 	data, err := webuiassets.NativeFS.ReadFile("index.html")
 	if err != nil {
 		return nil, err
 	}
-	h.themeMu.Lock()
-	mode, material := h.theme.Mode, h.theme.Material
-	h.themeMu.Unlock()
-	if mode == "" {
-		mode = "system"
+	h.configMu.Lock()
+	theme, material := h.config.Appearance.Theme, h.config.Appearance.Material
+	h.configMu.Unlock()
+	if theme == "" {
+		theme = "system"
 	}
-	materials := []string{"solid"}
-	for _, choice := range []string{"acrylic", "mica-alt"} {
+	if material == "" {
+		material = string(guigo.WindowSolid)
+	}
+	materials := []string{string(guigo.WindowSolid)}
+	for _, choice := range []string{string(guigo.WindowAcrylic), string(guigo.WindowMicaAlt)} {
 		if windowMaterial(choice) != guigo.WindowSolid {
 			materials = append(materials, choice)
 		}
@@ -122,56 +93,49 @@ func (h *host) themeIndex() ([]byte, error) {
 	if windowMaterial(material) != guigo.WindowSolid {
 		background = " data-window-material"
 	}
-	return bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme-mode="`+mode+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+`>`), 1), nil
+	return bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme-mode="`+theme+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+`>`), 1), nil
 }
 
-// setTheme 串行更新窗口配色及材质，成功保存后确认应用偏好
-// 入参: value 已解析的主题偏好
+// setTheme 串行更新窗口配色及材质，仅在持久化字段变化时原子写入config.json
+// 入参: theme 主题设置, dark 当前深色标志, material 窗口材质
 // 返回: error 校验、持久化或窗口更新错误
-func (h *host) setTheme(value applicationTheme) (err error) {
-	if err := value.validate(); err != nil {
+func (h *host) setTheme(theme string, dark bool, material string) (err error) {
+	appearance := applicationAppearance{Theme: theme, Material: material}
+	if err := appearance.validate(); err != nil {
 		return err
 	}
-	h.themeMu.Lock()
-	defer h.themeMu.Unlock()
+	switch theme {
+	case "light":
+		dark = false
+	case "dark":
+		dark = true
+	}
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
 	window := h.waitWindow()
 	if window == nil {
 		return fmt.Errorf("窗口尚未就绪")
 	}
-	previous := h.theme
+	previous := h.config.Appearance
+	previousDark := h.themeDark
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, window.SetWindowMaterial(windowMaterial(previous.Material)), window.SetTitleBarColors(themeColors(previous.Dark)))
+			err = errors.Join(err, window.SetWindowMaterial(windowMaterial(previous.Material)), window.SetTitleBarColors(themeColors(previousDark)))
 		}
 	}()
-	if err = window.SetWindowMaterial(windowMaterial(value.Material)); err != nil {
+	if err = window.SetWindowMaterial(windowMaterial(appearance.Material)); err != nil {
 		return err
 	}
-	if err = window.SetTitleBarColors(themeColors(value.Dark)); err != nil {
+	if err = window.SetTitleBarColors(themeColors(dark)); err != nil {
 		return err
 	}
-	if h.theme != value {
-		data, err := json.Marshal(value)
-		if err != nil {
+	if h.config.Appearance != appearance {
+		next := h.config
+		next.Appearance = appearance
+		if err = h.saveConfigLocked(next); err != nil {
 			return err
 		}
-		file, err := os.CreateTemp(filepath.Dir(h.themePath), "appearance-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(file.Name())
-		_, writeErr := file.Write(data)
-		closeErr := file.Close()
-		if writeErr != nil {
-			return writeErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if err := os.Rename(file.Name(), h.themePath); err != nil {
-			return err
-		}
-		h.theme = value
 	}
+	h.themeDark = dark
 	return nil
 }

@@ -5507,7 +5507,8 @@ audio.page-media {
 		border-bottom: 1px solid var(--line);
 	}
 	.appearance-dialog .association-row,
-	.appearance-dialog .compatibility-row {
+	.appearance-dialog .compatibility-row,
+	.appearance-dialog .printer-row {
 		gap: 8px;
 	}
 }
@@ -5617,6 +5618,127 @@ audio.page-media {
 .compatibility-unit span {
 	margin-left: 4px;
 	color: var(--text-muted);
+}
+
+#printerSection:not([hidden]) {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.printer-row:not([hidden]) {
+	display: grid;
+	grid-template-columns: 4em minmax(0, 1fr);
+	align-items: center;
+	gap: 12px;
+	white-space: nowrap;
+}
+
+.printer-toggle-row:not([hidden]) {
+	grid-template-columns: 4em minmax(0, 1fr) 116px;
+}
+
+.printer-addresses-section:not([hidden]) {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding-top: 12px;
+	border-top: 1px solid var(--line);
+	min-width: 0;
+}
+
+.printer-name {
+	display: flex;
+	align-items: center;
+	min-height: var(--control-height);
+}
+
+.printer-output-state {
+	min-width: 0;
+	max-width: 100%;
+	justify-self: start;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: var(--text-muted);
+	font: inherit;
+	text-align: left;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.printer-output-state:disabled {
+	opacity: 1;
+	cursor: default;
+}
+
+.printer-output-state:not(:disabled) {
+	cursor: pointer;
+}
+
+.printer-output-state:not(:disabled):hover {
+	color: var(--accent);
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+
+.printer-field {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.printer-actions {
+	display: flex;
+	gap: 8px;
+	flex: none;
+}
+
+.printer-input {
+	flex: 1;
+	width: 0;
+	min-width: 0;
+	height: var(--control-height);
+	padding: 0 8px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-control);
+	background: var(--control-fill);
+	color: var(--text);
+	font-variant-numeric: tabular-nums;
+	text-overflow: ellipsis;
+}
+
+.printer-input:focus {
+	outline: none;
+	border-color: var(--accent);
+	box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+.printer-readonly {
+	background: var(--well-fill);
+	color: var(--text-muted);
+}
+
+.printer-action {
+	width: 54px;
+	padding: 0;
+	flex: none;
+}
+
+.printer-addresses {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+}
+
+.printer-address-item {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
 }
 
 select:not(:disabled):hover {

@@ -44,6 +44,7 @@ import (
 	webuiassets "github.com/xiaoqidun/ofdgo/assets/webui"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/ofdgo/internal/build"
+	"github.com/xiaoqidun/ofdgo/internal/printer"
 	"github.com/xiaoqidun/ofdgo/internal/webui"
 )
 
@@ -62,34 +63,39 @@ const (
 
 // host 连接桌面系统能力和共用文档业务
 type host struct {
-	themeMu        sync.Mutex
-	theme          applicationTheme
-	themePath      string
-	mu             sync.Mutex
-	window         *guigo.Window
-	windowReady    chan struct{}
-	files          *fileStore
-	docResources   *docResourceStore
-	svgStreams     *svgStreamStore
-	engines        map[string]*webui.NativeEngine
-	engineStops    map[string]func() bool
-	closingEngines map[string]*engineClose
-	conversionPool *ofdgo.ConversionPool
-	runtime        *ofdgo.Runtime
-	cancels        map[string]context.CancelFunc
-	batchResults   map[string]any
-	batchOutputs   map[string]batchOutput
-	fontOnce       sync.Once
-	fonts          []map[string]any
-	fontFiles      map[string]string
-	fontCache      fontDataCache
-	pendingPaths   []string
-	launchMu       sync.Mutex
-	launchActivate bool
-	launchClosed   bool
-	launchPending  int
-	frontendReady  bool
-	closeAllowed   bool
+	configMu        sync.Mutex
+	config          applicationConfig
+	configPath      string
+	themeDark       bool
+	printerMu       sync.Mutex
+	printerServer   *printer.Server
+	printerError    string
+	printerDialogMu sync.Mutex
+	mu              sync.Mutex
+	window          *guigo.Window
+	windowReady     chan struct{}
+	files           *fileStore
+	docResources    *docResourceStore
+	svgStreams      *svgStreamStore
+	engines         map[string]*webui.NativeEngine
+	engineStops     map[string]func() bool
+	closingEngines  map[string]*engineClose
+	conversionPool  *ofdgo.ConversionPool
+	runtime         *ofdgo.Runtime
+	cancels         map[string]context.CancelFunc
+	batchResults    map[string]any
+	batchOutputs    map[string]batchOutput
+	fontOnce        sync.Once
+	fonts           []map[string]any
+	fontFiles       map[string]string
+	fontCache       fontDataCache
+	pendingPaths    []string
+	launchMu        sync.Mutex
+	launchActivate  bool
+	launchClosed    bool
+	launchPending   int
+	frontendReady   bool
+	closeAllowed    bool
 }
 
 // parsedVersion 保存已解析的构建版本信息，支持语义版本号与时间戳构建号
@@ -215,12 +221,12 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 			return err
 		}
 	}
-	h := &host{pendingPaths: paths, themePath: filepath.Join(appOptions.UserDataDir, "appearance.json"), windowReady: make(chan struct{})}
-	if err := h.loadTheme(); err != nil {
+	h := &host{pendingPaths: paths, configPath: filepath.Join(appOptions.UserDataDir, "config.json"), windowReady: make(chan struct{})}
+	if err := h.loadConfig(); err != nil {
 		return err
 	}
-	winOptions.TitleBarColors = themeColors(h.theme.Dark)
-	winOptions.WindowMaterial = windowMaterial(h.theme.Material)
+	winOptions.TitleBarColors = themeColors(h.themeDark)
+	winOptions.WindowMaterial = windowMaterial(h.config.Appearance.Material)
 	data, err := json.Marshal(paths)
 	if err != nil {
 		return err
@@ -256,8 +262,9 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	}
 	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
+	h.startVirtualPrinterOnBoot(ctx)
 	bindings := make(map[string]guigo.HandlerFunc)
-	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "appearance", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
+	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "config.query", "appearance", "compatibility", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
 	}
 	winOptions.Handler = h.httpHandler()
@@ -1905,8 +1912,39 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	text := func(key string) string { value, _ := args[key].(string); return value }
 	flag := func(key string) bool { value, _ := args[key].(bool); return value }
 	switch name {
+	case "config.query":
+		return h.queryConfig(), nil
 	case "appearance":
-		return nil, h.setTheme(applicationTheme{Mode: text("mode"), Dark: flag("dark"), Material: text("material")})
+		return nil, h.setTheme(text("theme"), flag("dark"), text("material"))
+	case "compatibility":
+		var opacity int
+		switch v := args["stampOpacity"].(type) {
+		case float64:
+			opacity = int(v)
+		case int:
+			opacity = v
+		}
+		return h.setCompatibility(applicationCompatibility{
+			PathCase:        text("pathCase"),
+			ImageMask:       text("imageMask"),
+			StampBackground: text("stampBackground"),
+			StampOpacity:    opacity,
+		})
+	case "printer.query":
+		return h.queryVirtualPrinter(), nil
+	case "printer.update":
+		return h.updateVirtualPrinter(applicationVirtualPrinter{
+			Enabled:       flag("enabled"),
+			SaveMode:      text("saveMode"),
+			SaveDirectory: text("saveDirectory"),
+			ListenAddress: text("listenAddress"),
+		})
+	case "printer.install":
+		return h.installSystemPrinter()
+	case "printer.uninstall":
+		return h.uninstallSystemPrinter()
+	case "printer.directory":
+		return h.pickVirtualPrinterDirectory(ctx)
 	case "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print":
 		if name == "print.printers" {
 			return guigo.ListPrinters(ctx)
@@ -1929,11 +1967,11 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return nil, dialogError(window.ShowPrintDialog(ctx, kind))
 		}
 		if name == "print.properties" {
-			printer := strings.TrimSpace(text("printer"))
-			if printer == "" || strings.ContainsRune(printer, 0) {
+			printerName := strings.TrimSpace(text("printer"))
+			if printerName == "" || strings.ContainsRune(printerName, 0) {
 				return nil, fmt.Errorf("打印机名称无效")
 			}
-			return nil, dialogError(window.ShowPrinterProperties(ctx, printer))
+			return nil, dialogError(window.ShowPrinterProperties(ctx, printerName))
 		}
 		data, err := json.Marshal(args)
 		if err != nil {
@@ -2905,6 +2943,7 @@ func (h *host) closeEngine(id string) error {
 
 // close 取消任务并释放当前窗口持有的会话
 func (h *host) close() {
+	h.stopVirtualPrinter()
 	h.launchMu.Lock()
 	h.launchClosed = true
 	h.launchMu.Unlock()

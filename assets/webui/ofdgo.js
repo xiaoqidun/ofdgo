@@ -41,7 +41,6 @@ const invoiceReferenceStandard = "http://www.ofdspec.org/2016";
 const createPaperSizes = { a4: [210, 297], a3: [297, 420], a5: [148, 210] };
 const sealPosition = Object.fromEntries(["Layer", "Stamp", "Image"].map(name => [name, document.querySelector(`#signPosition${name}`)]));
 const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, objectClipboard: null, textClipboard: null, batchCredentials: null };
-const compatibilityStorageKey = "ofdgo.compatibility";
 let compatibilitySettings = loadCompatibilitySettings();
 let compatibilitySyncQueue = Promise.resolve();
 const busyControls = new Set();
@@ -62,6 +61,20 @@ const el = {
 	associationSection: document.querySelector("#associationSection"),
 	associationCategory: document.querySelector("#associationCategory"),
 	associationMessage: document.querySelector("#associationMessage"),
+	printerSection: document.querySelector("#printerSection"),
+	printerCategory: document.querySelector("#printerCategory"),
+	printerState: document.querySelector("#printerState"),
+	printerSystemRow: document.querySelector("#printerSystemRow"),
+	printerSystemState: document.querySelector("#printerSystemState"),
+	printerInstallButton: document.querySelector("#printerInstallButton"),
+	printerUninstallButton: document.querySelector("#printerUninstallButton"),
+	printerListenAddr: document.querySelector("#printerListenAddr"),
+	printerLocalButton: document.querySelector("#printerLocalButton"),
+	printerAllButton: document.querySelector("#printerAllButton"),
+	printerOutputState: document.querySelector("#printerOutputState"),
+	printerAddressesRow: document.querySelector("#printerAddressesRow"),
+	printerAddressList: document.querySelector("#printerAddressList"),
+	printerMessage: document.querySelector("#printerMessage"),
 	signButton: document.querySelector("#signButton"),
 	signPanel: document.querySelector("#signPanel"),
 	signForm: document.querySelector("#signForm"),
@@ -2712,6 +2725,231 @@ async function changeFileAssociation(event) {
 	} finally {
 		delete el.associationSection.dataset.busy;
 		await refreshFileAssociations();
+	}
+}
+
+let virtualPrinterState = null;
+
+function parseVirtualPrinterAddr(addr) {
+	const raw = (addr || "").trim();
+	if (raw.startsWith("[")) {
+		const end = raw.indexOf("]");
+		if (end < 1) return { host: "", port: "8631" };
+		const host = raw.slice(1, end).toLowerCase();
+		let port = "8631";
+		if (raw[end + 1] === ":") {
+			const parsed = Number(raw.slice(end + 2));
+			if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) port = String(parsed);
+		}
+		return { host, port };
+	}
+	const first = raw.indexOf(":");
+	const last = raw.lastIndexOf(":");
+	if (first >= 0 && first === last) {
+		const host = raw.slice(0, first).toLowerCase();
+		const parsed = Number(raw.slice(first + 1));
+		const port = Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? String(parsed) : "8631";
+		return { host, port };
+	}
+	return { host: "", port: "8631" };
+}
+
+function showVirtualPrinterMessage(text = "") {
+	el.printerMessage.textContent = text;
+	el.printerMessage.hidden = !text;
+}
+
+function renderVirtualPrinter(status, message = "") {
+	virtualPrinterState = status;
+	if (!status) return;
+	const check = (name, value) => {
+		const input = el.printerSection.querySelector(`input[name="${name}"][value="${value}"]`);
+		if (input) input.checked = true;
+	};
+	const saveDirectory = status.saveDirectory || "";
+	const saveMode = status.saveMode === "silent" && saveDirectory ? "silent" : "prompt";
+	check("printerEnabled", status.enabled ? "true" : "false");
+	check("printerOutputMode", saveMode);
+	const listenAddress = status.listenAddress || "127.0.0.1:8631";
+	el.printerListenAddr.value = listenAddress;
+	const { host } = parseVirtualPrinterAddr(listenAddress);
+	el.printerLocalButton.dataset.pressed = String(host === "127.0.0.1" || host === "localhost" || host === "::1");
+	el.printerAllButton.dataset.pressed = String(host === "" || host === "::" || host === "0.0.0.0");
+	el.printerOutputState.dataset.directory = saveDirectory;
+	el.printerOutputState.textContent = saveMode === "silent" ? saveDirectory : "";
+	el.printerState.textContent = status.error ? "不可用" : status.running ? "运行中" : "未启用";
+	el.printerState.title = status.error || "";
+	const system = status.system || {};
+	el.printerSystemRow.hidden = !system.supported;
+	el.printerSystemState.textContent = system.error || !system.available ? "不可用" : system.complete ? "已添加" : system.installed ? "待更新" : "未添加";
+	el.printerSystemState.title = system.error || "";
+	syncVirtualPrinterControls();
+	el.printerAddressList.replaceChildren();
+	const urls = Array.isArray(status.urls) ? status.urls : [];
+	el.printerAddressesRow.hidden = urls.length === 0;
+	for (const url of urls) {
+		const item = document.createElement("div");
+		item.className = "printer-address-item";
+		const input = document.createElement("input");
+		input.className = "printer-input printer-readonly";
+		input.type = "text";
+		input.readOnly = true;
+		input.value = url;
+		const button = document.createElement("button");
+		button.className = "button printer-action";
+		button.type = "button";
+		button.dataset.copyUrl = url;
+		button.textContent = "复制";
+		item.append(input, button);
+		el.printerAddressList.append(item);
+	}
+	showVirtualPrinterMessage(message || status.error || "");
+}
+
+function readVirtualPrinterControls() {
+	const saveMode = el.printerSection.querySelector('input[name="printerOutputMode"]:checked')?.value === "silent" ? "silent" : "prompt";
+	return {
+		enabled: el.printerSection.querySelector('input[name="printerEnabled"]:checked')?.value === "true",
+		saveMode,
+		saveDirectory: saveMode === "silent" ? (el.printerOutputState.dataset.directory || "").trim() : "",
+		listenAddress: el.printerListenAddr.value.trim() || "127.0.0.1:8631",
+	};
+}
+
+function sameVirtualPrinterConfig(a, b) {
+	return Boolean(a && b)
+		&& Boolean(a.enabled) === Boolean(b.enabled)
+		&& (a.saveMode || "prompt") === (b.saveMode || "prompt")
+		&& (a.saveDirectory || "") === (b.saveDirectory || "")
+		&& (a.listenAddress || "") === (b.listenAddress || "");
+}
+
+function syncVirtualPrinterControls() {
+	const busy = Boolean(el.printerSection.dataset.busy);
+	const isSilent = el.printerSection.querySelector('input[name="printerOutputMode"]:checked')?.value === "silent" && Boolean(el.printerOutputState.dataset.directory);
+	el.printerOutputState.disabled = busy || !isSilent;
+	const system = virtualPrinterState?.system;
+	el.printerInstallButton.textContent = system?.installed && !system?.complete ? "更新" : "添加";
+	el.printerInstallButton.disabled = busy || !virtualPrinterState?.running || !system?.available || Boolean(system?.error) || Boolean(system?.complete);
+	el.printerUninstallButton.disabled = busy || !system?.available || Boolean(system?.error) || !system?.installed;
+}
+
+function setVirtualPrinterBusy(busy) {
+	if (busy) el.printerSection.dataset.busy = "true";
+	else delete el.printerSection.dataset.busy;
+	for (const control of el.printerSection.querySelectorAll("input, button")) control.disabled = busy;
+	if (!busy) syncVirtualPrinterControls();
+}
+
+async function refreshVirtualPrinter() {
+	if (!nativeHost || el.printerSection.dataset.busy) return;
+	setVirtualPrinterBusy(true);
+	el.printerState.textContent = "查询中";
+	el.printerState.title = "";
+	if (!el.printerSystemRow.hidden) {
+		el.printerSystemState.textContent = "查询中";
+		el.printerSystemState.title = "";
+	}
+	try {
+		renderVirtualPrinter(await nativeHost.call("printer.query", {}));
+	} catch (error) {
+		el.printerState.textContent = "不可用";
+		el.printerState.title = error.message || "";
+		el.printerSystemState.textContent = "不可用";
+		el.printerSystemState.title = error.message || "";
+		showVirtualPrinterMessage(`查询失败：${error.message}`);
+	} finally {
+		setVirtualPrinterBusy(false);
+	}
+}
+
+async function applyVirtualPrinterSettings(next = readVirtualPrinterControls()) {
+	if (!nativeHost || el.printerSection.dataset.busy) return;
+	if (sameVirtualPrinterConfig(virtualPrinterState, next)) {
+		showVirtualPrinterMessage(virtualPrinterState?.error || "");
+		return;
+	}
+	setVirtualPrinterBusy(true);
+	try {
+		renderVirtualPrinter(await nativeHost.call("printer.update", next));
+	} catch (error) {
+		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState, error.message);
+		else showVirtualPrinterMessage(error.message);
+	} finally {
+		setVirtualPrinterBusy(false);
+	}
+}
+
+function fillVirtualPrinterHost(host) {
+	const { port } = parseVirtualPrinterAddr(el.printerListenAddr.value);
+	el.printerListenAddr.value = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+	void applyVirtualPrinterSettings();
+}
+
+async function pickVirtualPrinterDirectory() {
+	if (!nativeHost || el.printerSection.dataset.busy) return;
+	setVirtualPrinterBusy(true);
+	let picked = "";
+	try {
+		picked = await nativeHost.call("printer.directory", {});
+	} catch (error) {
+		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState, error.message);
+		else showVirtualPrinterMessage(error.message);
+		return;
+	} finally {
+		setVirtualPrinterBusy(false);
+	}
+	if (!picked) {
+		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState);
+		return;
+	}
+	el.printerOutputState.dataset.directory = picked;
+	el.printerOutputState.textContent = picked;
+	el.printerSection.querySelector('input[name="printerOutputMode"][value="silent"]').checked = true;
+	syncVirtualPrinterControls();
+	await applyVirtualPrinterSettings();
+}
+
+function handleVirtualPrinterChange(event) {
+	if (event.target?.name === "printerOutputMode") {
+		if (event.target.value === "silent") {
+			void pickVirtualPrinterDirectory();
+			return;
+		}
+		el.printerOutputState.dataset.directory = "";
+		el.printerOutputState.textContent = "";
+		syncVirtualPrinterControls();
+	}
+	void applyVirtualPrinterSettings();
+}
+
+async function changeSystemPrinter(action) {
+	if (!nativeHost || el.printerSection.dataset.busy) return;
+	setVirtualPrinterBusy(true);
+	showVirtualPrinterMessage("");
+	const isUpdate = action === "install" && Boolean(virtualPrinterState?.system?.installed && !virtualPrinterState?.system?.complete);
+	el.printerSystemState.textContent = action === "install" ? (isUpdate ? "更新中" : "添加中") : "移除中";
+	el.printerSystemState.title = "";
+	try {
+		renderVirtualPrinter(await nativeHost.call(`printer.${action}`, {}));
+	} catch (error) {
+		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState, error.message);
+		else showVirtualPrinterMessage(error.message);
+	} finally {
+		setVirtualPrinterBusy(false);
+	}
+}
+
+async function copyVirtualPrinterAddress(event) {
+	const button = event.target.closest("button[data-copy-url]");
+	if (!button) return;
+	try {
+		await navigator.clipboard.writeText(button.dataset.copyUrl);
+		clearTimeout(button._copyTimer);
+		button.textContent = "已复制";
+		button._copyTimer = setTimeout(() => { button.textContent = "复制"; }, 1200);
+	} catch (error) {
+		showVirtualPrinterMessage(`复制失败：${error.message}`);
 	}
 }
 
@@ -6860,62 +7098,57 @@ function normalizeCompatibilitySettings(raw) {
 	const parsed = Number(value.stampOpacity);
 	const stampOpacity = !Number.isFinite(parsed) || parsed <= 0 || parsed >= 100 ? 100 : Math.min(100, Math.max(1, Math.round(parsed)));
 	return {
-		ignorePathCase: Boolean(value.ignorePathCase),
-		relaxImageMask: Boolean(value.relaxImageMask),
-		transparentStampBackground: Boolean(value.transparentStampBackground),
+		pathCase: value.pathCase === "ignore" ? "ignore" : "strict",
+		imageMask: value.imageMask === "relaxed" ? "relaxed" : "strict",
+		stampBackground: value.stampBackground === "transparent" ? "transparent" : "keep",
 		stampOpacity,
 	};
 }
 
 function loadCompatibilitySettings() {
-	try {
-		const raw = localStorage.getItem(compatibilityStorageKey);
-		if (raw) return normalizeCompatibilitySettings(JSON.parse(raw));
-	} catch {}
-	return normalizeCompatibilitySettings(null);
+	if (nativeHost) return normalizeCompatibilitySettings(null);
+	return normalizeCompatibilitySettings(window.ofdgoConfig.read().compatibility);
 }
 
 function sameCompatibilitySettings(a, b) {
-	return a.ignorePathCase === b.ignorePathCase
-		&& a.relaxImageMask === b.relaxImageMask
-		&& a.transparentStampBackground === b.transparentStampBackground
+	return a.pathCase === b.pathCase
+		&& a.imageMask === b.imageMask
+		&& a.stampBackground === b.stampBackground
 		&& a.stampOpacity === b.stampOpacity;
 }
 
 function compatibilityPayload(value = compatibilitySettings) {
 	return {
-		ignorePathCase: value.ignorePathCase,
-		relaxImageMask: value.relaxImageMask,
-		transparentStampBackground: value.transparentStampBackground,
+		ignorePathCase: value.pathCase === "ignore",
+		relaxImageMask: value.imageMask === "relaxed",
+		transparentStampBackground: value.stampBackground === "transparent",
 		stampOpacity: value.stampOpacity >= 100 ? 0 : value.stampOpacity,
 	};
 }
 
 function readCompatibilityControls() {
 	const root = el.compatibilitySection;
-	if (!root) return compatibilitySettings;
-	const rawOpacity = el.compatibilityStampOpacity?.value.trim() || "";
+	const rawOpacity = el.compatibilityStampOpacity.value.trim();
 	const parsedOpacity = Number(rawOpacity);
 	const stampOpacity = rawOpacity === "" ? 100 : Number.isFinite(parsedOpacity) ? Math.min(100, Math.max(1, Math.round(parsedOpacity))) : compatibilitySettings.stampOpacity;
 	return normalizeCompatibilitySettings({
-		ignorePathCase: root.querySelector('input[name="compatibilityPathCase"]:checked')?.value === "ignore",
-		relaxImageMask: root.querySelector('input[name="compatibilityImageMask"]:checked')?.value === "relaxed",
-		transparentStampBackground: root.querySelector('input[name="compatibilityStampBackground"]:checked')?.value === "transparent",
+		pathCase: root.querySelector('input[name="compatibilityPathCase"]:checked')?.value,
+		imageMask: root.querySelector('input[name="compatibilityImageMask"]:checked')?.value,
+		stampBackground: root.querySelector('input[name="compatibilityStampBackground"]:checked')?.value,
 		stampOpacity,
 	});
 }
 
 function syncCompatibilityControls() {
 	const root = el.compatibilitySection;
-	if (!root) return;
 	const check = (name, value) => {
 		const input = root.querySelector(`input[name="${name}"][value="${value}"]`);
 		if (input) input.checked = true;
 	};
-	check("compatibilityPathCase", compatibilitySettings.ignorePathCase ? "ignore" : "strict");
-	check("compatibilityImageMask", compatibilitySettings.relaxImageMask ? "relaxed" : "strict");
-	check("compatibilityStampBackground", compatibilitySettings.transparentStampBackground ? "transparent" : "keep");
-	if (el.compatibilityStampOpacity) el.compatibilityStampOpacity.value = String(compatibilitySettings.stampOpacity);
+	check("compatibilityPathCase", compatibilitySettings.pathCase);
+	check("compatibilityImageMask", compatibilitySettings.imageMask);
+	check("compatibilityStampBackground", compatibilitySettings.stampBackground);
+	el.compatibilityStampOpacity.value = String(compatibilitySettings.stampOpacity);
 }
 
 function syncActiveCompatibility() {
@@ -6969,7 +7202,11 @@ function applyCompatibilitySettings(raw, persist = true) {
 	syncCompatibilityControls();
 	if (!changed) return;
 	if (persist) {
-		try { localStorage.setItem(compatibilityStorageKey, JSON.stringify(compatibilitySettings)); } catch {}
+		if (nativeHost) {
+			void nativeHost.call("compatibility", compatibilitySettings).catch(error => showError(error, false));
+		} else {
+			window.ofdgoConfig.write({ compatibility: compatibilitySettings });
+		}
 	}
 	const active = documentTab();
 	for (const target of workspace.tabs) if (target !== active) target.compatibilityPending = true;
@@ -6979,17 +7216,47 @@ function applyCompatibilitySettings(raw, persist = true) {
 async function boot() {
 	pageView.scrollbarWidth();
 	window.ofdgoTheme.connect(nativeHost, error => showError(error, false));
+	if (nativeHost) {
+		el.printerCategory.hidden = false;
+		try {
+			const stored = await nativeHost.call("config.query", {});
+			applyCompatibilitySettings(stored?.compatibility, false);
+		} catch {}
+	}
 	syncCompatibilityControls();
 	el.appearanceButton.addEventListener("click", () => {
 		el.associationMessage.hidden = true;
+		el.printerMessage.hidden = true;
 		syncCompatibilityControls();
 		documentDialogs.showApplication(el.appearancePanel);
-		if (nativeHost) void refreshFileAssociations();
+		if (nativeHost) {
+			void refreshFileAssociations();
+			void refreshVirtualPrinter();
+		}
 	});
 	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.addEventListener("click", () => selectAppearanceCategory(button.dataset.appearanceCategory));
 	for (const button of el.appearancePanel.querySelectorAll("[data-theme-choice]")) button.addEventListener("click", () => window.ofdgoTheme.set(button.dataset.themeChoice));
-	el.compatibilitySection?.addEventListener("change", () => applyCompatibilitySettings(readCompatibilityControls()));
-	el.appearancePanel.addEventListener("close", () => applyCompatibilitySettings(readCompatibilityControls()));
+	el.compatibilitySection.addEventListener("change", () => applyCompatibilitySettings(readCompatibilityControls()));
+	el.printerSection.addEventListener("change", event => handleVirtualPrinterChange(event));
+	el.printerSection.querySelector('input[name="printerOutputMode"][value="silent"]').addEventListener("click", () => {
+		if (virtualPrinterState?.saveMode === "silent") void pickVirtualPrinterDirectory();
+	});
+	el.printerLocalButton.addEventListener("click", () => fillVirtualPrinterHost("127.0.0.1"));
+	el.printerAllButton.addEventListener("click", () => fillVirtualPrinterHost(""));
+	el.printerOutputState.addEventListener("click", () => void pickVirtualPrinterDirectory());
+	el.printerInstallButton.addEventListener("click", () => void changeSystemPrinter("install"));
+	el.printerUninstallButton.addEventListener("click", () => void changeSystemPrinter("uninstall"));
+	el.printerAddressList.addEventListener("click", event => void copyVirtualPrinterAddress(event));
+	el.printerListenAddr.addEventListener("keydown", event => {
+		if (event.key === "Enter") {
+			event.preventDefault();
+			event.target.blur();
+		}
+	});
+	el.appearancePanel.addEventListener("close", () => {
+		applyCompatibilitySettings(readCompatibilityControls());
+		if (nativeHost && virtualPrinterState) void applyVirtualPrinterSettings();
+	});
 	el.compatibilityStampOpacity?.addEventListener("keydown", event => {
 		if (event.key === "Enter") {
 			event.preventDefault();
@@ -6997,7 +7264,7 @@ async function boot() {
 		}
 	});
 	window.addEventListener("storage", event => {
-		if (event.key !== compatibilityStorageKey && event.key !== null) return;
+		if (nativeHost || event.key !== window.ofdgoConfig.storageKey && event.key !== null) return;
 		applyCompatibilitySettings(loadCompatibilitySettings(), false);
 	});
 	documentDialogs = new DocumentDialogs({document, titlebar: el.documentTitleBar,

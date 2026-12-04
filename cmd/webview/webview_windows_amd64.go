@@ -25,6 +25,9 @@ import (
 )
 
 func main() {
+	if code, handled := webview.HandleElevated(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	paths, dataDir := commandLine()
 	if err := webview.Run(context.Background(), paths, dataDir); err != nil {
 		fmt.Fprintln(os.Stderr, err)
