@@ -41,32 +41,79 @@ func (s *Server) runWorker() {
 	}
 }
 
-// processJob 将单个接收完成的打印作业转换为OFD并触发输出回调，完成后立即清理临时文件
+// processJob 将单个接收完成的打印作业转换为OFD并触发输出交付，完成后立即清理临时文件
 // 入参: job 待处理的打印作业
 func (s *Server) processJob(job queuedJob) {
 	defer os.Remove(job.sourcePath)
 	if s.ctx.Err() != nil {
 		return
 	}
+	jobCtx := s.ctx
+	if job.prepare != nil {
+		defer job.prepare.cancel()
+		jobCtx = job.prepare.ctx
+		if jobCtx.Err() != nil {
+			s.waitPrepare(job.prepare)
+			return
+		}
+	}
 	ofdPath := filepath.Join(s.tempDir, fmt.Sprintf("job-%d.ofd", job.id))
 	defer os.Remove(ofdPath)
-	pages, inputFormat, err := s.convertJobToOFD(s.ctx, job.sourcePath, job.format, ofdPath)
+	pages, inputFormat, err := s.convertJobToOFD(jobCtx, job.sourcePath, job.format, ofdPath)
 	if err != nil {
-		s.reportError(fmt.Errorf("虚拟打印转换失败: %w", err))
+		if job.prepare != nil {
+			canceled := jobCtx.Err() != nil
+			if !canceled {
+				job.prepare.cancel()
+			}
+			s.waitPrepare(job.prepare)
+			if canceled {
+				return
+			}
+		}
+		if s.ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			s.reportError(fmt.Errorf("虚拟打印转换失败: %w", err))
+		}
 		return
 	}
-	if s.options.OnOutput != nil {
-		out := Output{
-			JobID:   job.id,
-			JobName: job.name,
-			Format:  inputFormat,
-			Path:    ofdPath,
-			Pages:   pages,
+	deliver := s.options.OnOutput
+	if job.prepare != nil {
+		if !s.waitPrepare(job.prepare) {
+			return
 		}
-		if err := s.options.OnOutput(s.ctx, out); err != nil && !errors.Is(err, context.Canceled) {
-			s.reportError(err)
-		}
+		deliver = job.prepare.deliver
 	}
+	if deliver == nil {
+		return
+	}
+	out := Output{
+		JobID:   job.id,
+		JobName: job.name,
+		Format:  inputFormat,
+		Path:    ofdPath,
+		Pages:   pages,
+	}
+	if err := deliver(s.ctx, out); err != nil && !errors.Is(err, context.Canceled) {
+		s.reportError(err)
+	}
+}
+
+// waitPrepare 等待并行目标准备完成并在出现非取消错误时上报
+// 入参: prep 作业准备状态
+// 返回: bool 是否可继续交付输出
+func (s *Server) waitPrepare(prep *jobPrepare) bool {
+	select {
+	case <-prep.done:
+	case <-s.ctx.Done():
+		return false
+	}
+	if prep.err != nil {
+		if s.ctx.Err() == nil && !errors.Is(prep.err, context.Canceled) {
+			s.reportError(prep.err)
+		}
+		return false
+	}
+	return true
 }
 
 // convertJobToOFD 将接收到的OXPS/XPS/PDF打印流通过ofdgo.Convert转换为OFD文件

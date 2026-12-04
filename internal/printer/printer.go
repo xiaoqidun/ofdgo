@@ -47,8 +47,16 @@ type Options struct {
 	ListenAddr string
 	Name       string
 	Runtime    *ofdgo.Runtime
+	OnPrepare  func(context.Context, Job) (func(context.Context, Output) error, error)
 	OnOutput   func(context.Context, Output) error
 	OnError    func(error)
+}
+
+// Job 保存已开始接收的虚拟打印作业基本信息
+type Job struct {
+	ID     int32
+	Name   string
+	Format string
 }
 
 // Output 保存单次虚拟打印转换完成后的临时OFD结果及作业信息
@@ -58,6 +66,15 @@ type Output struct {
 	Format  string
 	Path    string
 	Pages   int
+}
+
+// jobPrepare 管理单个打印作业并行目标准备与转换取消的同步状态
+type jobPrepare struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	deliver func(context.Context, Output) error
+	err     error
 }
 
 // jobState 保存单个IPP作业的生命周期状态与临时文件信息
@@ -71,6 +88,7 @@ type jobState struct {
 	completed  int32
 	sourcePath string
 	bytesCount int64
+	prepare    *jobPrepare
 }
 
 // queuedJob 表示等待后台转换并交付的已完成接收作业
@@ -79,6 +97,7 @@ type queuedJob struct {
 	name       string
 	format     string
 	sourcePath string
+	prepare    *jobPrepare
 }
 
 // Server 提供基于标准库net/http的IPP 2.0虚拟打印服务与异步OFD转换队列

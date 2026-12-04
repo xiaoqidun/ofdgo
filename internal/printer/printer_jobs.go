@@ -18,6 +18,7 @@ package printer
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -196,7 +197,7 @@ func (s *Server) handlePrintJob(resp *ippWriter, req *ippMessage, payload io.Rea
 	snapshot := s.completeJob(job.id, format, n)
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 	s.writeJobAttributes(resp, printerURI, snapshot)
-	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath})
+	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath, prepare: snapshot.prepare})
 }
 
 // handleCreateJob 处理两步式Create-Job请求并分配作业标识
@@ -270,7 +271,7 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 	snapshot := s.completeJob(id, format, existing+n)
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 	s.writeJobAttributes(resp, printerURI, snapshot)
-	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath})
+	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath, prepare: snapshot.prepare})
 }
 
 // handleGetJobAttributes 返回指定作业的当前状态属性
@@ -334,12 +335,18 @@ func (s *Server) handleCancelJob(resp *ippWriter, req *ippMessage, urlTail strin
 		return
 	}
 	srcPath := ""
+	var prep *jobPrepare
 	if job.state != jobStateCompleted {
 		job.state = jobStateCanceled
 		srcPath = job.sourcePath
 		job.sourcePath = ""
+		prep = job.prepare
+		job.prepare = nil
 	}
 	s.mu.Unlock()
+	if prep != nil {
+		prep.cancel()
+	}
 	if srcPath != "" {
 		_ = os.Remove(srcPath)
 	}
@@ -393,11 +400,39 @@ func (s *Server) newJob(name, user, format string, state int32) *jobState {
 		state:     state,
 		createdAt: s.uptimeSeconds(),
 	}
+	if !s.closed && s.options.OnPrepare != nil {
+		job.prepare = s.startJobPrepareLocked(job)
+	}
 	s.jobs[id] = job
 	s.jobOrder = append(s.jobOrder, id)
 	s.trimJobsLocked()
 	snapshot := *job
 	return &snapshot
+}
+
+// startJobPrepareLocked 为新打印作业启动并行目标准备Goroutine，调用方持有s.mu
+// 入参: job 新建作业状态
+// 返回: *jobPrepare 作业准备同步对象
+func (s *Server) startJobPrepareLocked(job *jobState) *jobPrepare {
+	ctx, cancel := context.WithCancel(s.ctx)
+	prep := &jobPrepare{
+		ctx:    ctx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	info := Job{ID: job.id, Name: job.name, Format: job.format}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer close(prep.done)
+		deliver, err := s.options.OnPrepare(ctx, info)
+		prep.deliver = deliver
+		prep.err = err
+		if deliver == nil || err != nil {
+			cancel()
+		}
+	}()
+	return prep
 }
 
 // completeJob 更新作业为已完成状态并返回快照
@@ -418,18 +453,25 @@ func (s *Server) completeJob(id int32, format string, totalBytes int64) *jobStat
 	job.state = jobStateCompleted
 	job.completed = s.uptimeSeconds()
 	snapshot := *job
+	job.prepare = nil
 	return &snapshot
 }
 
 // markJobCanceled 将指定作业标记为已取消
 // 入参: id 作业编号
 func (s *Server) markJobCanceled(id int32) {
+	var prep *jobPrepare
 	s.mu.Lock()
 	if job := s.jobs[id]; job != nil {
 		job.state = jobStateCanceled
 		job.sourcePath = ""
+		prep = job.prepare
+		job.prepare = nil
 	}
 	s.mu.Unlock()
+	if prep != nil {
+		prep.cancel()
+	}
 }
 
 // trimJobsLocked 淘汰超出保留上限的旧作业记录，调用方持有s.mu
@@ -449,6 +491,9 @@ func (s *Server) enqueueJob(job queuedJob) {
 	select {
 	case s.queue <- job:
 	case <-s.ctx.Done():
+		if job.prepare != nil {
+			job.prepare.cancel()
+		}
 		_ = os.Remove(job.sourcePath)
 	}
 }

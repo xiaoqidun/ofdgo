@@ -242,34 +242,39 @@ func (h *host) newVirtualPrinterServer(ctx context.Context, listenAddr string) (
 		ListenAddr: listenAddr,
 		Name:       printer.DefaultName,
 		Runtime:    h.runtime,
-		OnOutput:   h.handleVirtualPrinterOutput,
+		OnPrepare:  h.prepareVirtualPrinterOutput,
 		OnError: func(err error) {
 			h.emit("ofdgo.error", err.Error())
 		},
 	})
 }
 
-// handleVirtualPrinterOutput 按保存方式配置交付虚拟打印转换产出的OFD文件，静默模式保存至指定目录，否则弹窗保存
-// 入参: ctx 上下文, out 临时OFD输出信息
-// 返回: error 落盘错误
-func (h *host) handleVirtualPrinterOutput(ctx context.Context, out printer.Output) error {
+// prepareVirtualPrinterOutput 在收到打印作业时立即确定保存目标，弹窗模式与后台OFD转换并行执行
+// 入参: ctx 作业准备Context, job 打印作业信息
+// 返回: func(context.Context, printer.Output) error 交付回调, error 准备错误
+func (h *host) prepareVirtualPrinterOutput(ctx context.Context, job printer.Job) (func(context.Context, printer.Output) error, error) {
 	h.configMu.Lock()
 	cfg := h.config.VirtualPrinter
 	h.configMu.Unlock()
 	if cfg.SaveMode == "silent" && cfg.SaveDirectory != "" {
-		_, err := printer.SaveToDirectory(out.Path, cfg.SaveDirectory, out.JobName)
-		return err
+		dir := cfg.SaveDirectory
+		return func(_ context.Context, out printer.Output) error {
+			_, err := printer.SaveToDirectory(out.Path, dir, out.JobName)
+			return err
+		}, nil
 	}
 	h.printerDialogMu.Lock()
 	defer h.printerDialogMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	window := h.waitWindow()
 	if window == nil {
-		return guigo.ErrClosed
+		return nil, guigo.ErrClosed
 	}
-	defaultName := printer.SanitizeFileName(out.JobName) + ".ofd"
 	opts := guigo.DialogOptions{
 		Title:       "保存OFD文档",
-		DefaultName: defaultName,
+		DefaultName: printer.SanitizeFileName(job.Name) + ".ofd",
 		Filters:     []guigo.FileFilter{{Name: "OFD文档", Pattern: "*.ofd"}},
 	}
 	var targetPath string
@@ -288,18 +293,20 @@ func (h *host) handleVirtualPrinterOutput(ctx context.Context, out printer.Outpu
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-retryTimer.C:
 		}
 	}
 	if errors.Is(err, guigo.ErrCanceled) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !strings.EqualFold(filepath.Ext(targetPath), ".ofd") {
 		targetPath += ".ofd"
 	}
-	return printer.SaveToFile(out.Path, targetPath)
+	return func(_ context.Context, out printer.Output) error {
+		return printer.SaveToFile(out.Path, targetPath)
+	}, nil
 }
