@@ -5651,6 +5651,19 @@ audio.page-media {
 	gap: 12px;
 }
 
+.printer-notice {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-height: var(--control-height);
+	padding: 2px 8px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-control);
+	background: var(--well-fill);
+	color: var(--text-muted);
+	line-height: 1.5;
+}
+
 .printer-row:not([hidden]) {
 	display: grid;
 	grid-template-columns: 4em minmax(0, 1fr);
@@ -5744,6 +5757,9 @@ audio.page-media {
 .printer-readonly {
 	background: var(--well-fill);
 	color: var(--text-muted);
+	line-height: calc(var(--control-height) - 2px);
+	overflow: hidden;
+	white-space: nowrap;
 }
 
 .printer-action {

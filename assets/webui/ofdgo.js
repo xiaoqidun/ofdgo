@@ -2840,17 +2840,15 @@ function renderVirtualPrinter(status, message = "") {
 	for (const url of urls) {
 		const item = document.createElement("div");
 		item.className = "printer-address-item";
-		const input = document.createElement("input");
-		input.className = "printer-input printer-readonly";
-		input.type = "text";
-		input.readOnly = true;
-		input.value = url;
+		const address = document.createElement("div");
+		address.className = "printer-input printer-readonly";
+		address.textContent = url;
 		const button = document.createElement("button");
 		button.className = "button printer-action";
 		button.type = "button";
 		button.dataset.copyUrl = url;
 		button.textContent = "复制";
-		item.append(input, button);
+		item.append(address, button);
 		el.printerAddressList.append(item);
 	}
 	setVirtualPrinterStatus(message, status);
