@@ -65,6 +65,7 @@ const el = {
 	associationCategory: document.querySelector("#associationCategory"),
 	printerSection: document.querySelector("#printerSection"),
 	printerCategory: document.querySelector("#printerCategory"),
+	printerNotice: document.querySelector("#printerNotice"),
 	printerState: document.querySelector("#printerState"),
 	printerSystemRow: document.querySelector("#printerSystemRow"),
 	printerSystemState: document.querySelector("#printerSystemState"),
@@ -2818,9 +2819,11 @@ function renderVirtualPrinter(status, message = "") {
 		const input = el.printerSection.querySelector(`input[name="${name}"][value="${value}"]`);
 		if (input) input.checked = true;
 	};
+	const external = Boolean(status.external);
+	el.printerNotice.textContent = external ? "已有打印服务运行，当前设置仅供查看" : "虚拟打印机仅在程序运行时可用";
 	const saveDirectory = status.saveDirectory || "";
 	const saveMode = status.saveMode === "silent" && saveDirectory ? "silent" : "prompt";
-	check("printerEnabled", status.enabled ? "true" : "false");
+	check("printerEnabled", status.running ? "true" : "false");
 	check("printerOutputMode", saveMode);
 	const listenAddress = status.listenAddress || "127.0.0.1:8631";
 	el.printerListenAddr.value = listenAddress;
@@ -2866,7 +2869,7 @@ function readVirtualPrinterControls() {
 
 function sameVirtualPrinterConfig(a, b) {
 	return Boolean(a && b)
-		&& Boolean(a.enabled) === Boolean(b.enabled)
+		&& Boolean(a.running) === Boolean(b.enabled)
 		&& (a.saveMode || "prompt") === (b.saveMode || "prompt")
 		&& (a.saveDirectory || "") === (b.saveDirectory || "")
 		&& (a.listenAddress || "") === (b.listenAddress || "");
@@ -2874,8 +2877,13 @@ function sameVirtualPrinterConfig(a, b) {
 
 function syncVirtualPrinterControls() {
 	const busy = Boolean(el.printerSection.dataset.busy);
+	const locked = busy || Boolean(virtualPrinterState?.external);
+	for (const input of el.printerSection.querySelectorAll('input[name="printerEnabled"], input[name="printerOutputMode"]')) input.disabled = locked;
+	el.printerListenAddr.disabled = locked;
+	el.printerLocalButton.disabled = locked;
+	el.printerAllButton.disabled = locked;
 	const isSilent = el.printerSection.querySelector('input[name="printerOutputMode"]:checked')?.value === "silent" && Boolean(el.printerOutputState.dataset.directory);
-	el.printerOutputState.disabled = busy || !isSilent;
+	el.printerOutputState.disabled = locked || !isSilent;
 	const system = virtualPrinterState?.system;
 	el.printerInstallButton.textContent = system?.installed && !system?.complete ? "更新" : "添加";
 	el.printerInstallButton.disabled = busy || !virtualPrinterState?.running || !system?.available || Boolean(system?.error) || Boolean(system?.complete);
@@ -2907,7 +2915,7 @@ async function refreshVirtualPrinter() {
 }
 
 async function applyVirtualPrinterSettings(next = readVirtualPrinterControls()) {
-	if (!nativeHost || el.printerSection.dataset.busy) return;
+	if (!nativeHost || el.printerSection.dataset.busy || virtualPrinterState?.external) return;
 	if (sameVirtualPrinterConfig(virtualPrinterState, next)) {
 		setVirtualPrinterStatus();
 		return;
@@ -2929,7 +2937,7 @@ function fillVirtualPrinterHost(host) {
 }
 
 async function pickVirtualPrinterDirectory() {
-	if (!nativeHost || el.printerSection.dataset.busy) return;
+	if (!nativeHost || el.printerSection.dataset.busy || virtualPrinterState?.external) return;
 	setVirtualPrinterBusy(true);
 	let picked = "";
 	try {
@@ -7308,7 +7316,9 @@ async function boot() {
 	el.appearancePanel.addEventListener("close", () => {
 		clearAppearanceIdleStatus();
 		applyCompatibilitySettings(readCompatibilityControls());
-		if (nativeHost && virtualPrinterState) void applyVirtualPrinterSettings();
+		if (nativeHost && virtualPrinterState && !virtualPrinterState.external && (el.printerListenAddr.value.trim() || "127.0.0.1:8631") !== (virtualPrinterState.listenAddress || "127.0.0.1:8631")) {
+			void applyVirtualPrinterSettings();
+		}
 	});
 	el.compatibilityStampOpacity?.addEventListener("keydown", event => {
 		if (event.key === "Enter") {

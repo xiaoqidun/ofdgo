@@ -72,6 +72,7 @@ func startPrinter(ctx context.Context, listenAddr, outputDir string, stdout, std
 	srv, err := printer.Start(ctx, printer.Options{
 		ListenAddr: listenAddr,
 		Name:       printer.DefaultName,
+		Mode:       printer.ModeStandalone,
 		Runtime:    rt,
 		OnOutput: func(_ context.Context, out printer.Output) error {
 			saved, saveErr := printer.SaveToDirectory(out.Path, absDir, out.JobName)
@@ -87,6 +88,9 @@ func startPrinter(ctx context.Context, listenAddr, outputDir string, stdout, std
 	})
 	if err != nil {
 		rt.Clear()
+		if printer.Probe(listenAddr) != "" {
+			return nil, nil, errors.New("打印机运行中")
+		}
 		return nil, nil, err
 	}
 	_, _ = fmt.Fprintf(stdout, "打印服务：%s\n输出目录：%s\n", printer.DefaultName, absDir)

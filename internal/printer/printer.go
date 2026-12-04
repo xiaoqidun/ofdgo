@@ -33,11 +33,14 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
-// 虚拟打印服务默认监听地址、名称、端点路径及协议头上限
+// 虚拟打印服务默认监听地址、名称、端点路径、运行模式与协议头上限
 const (
 	DefaultListenAddr = "127.0.0.1:8631"
 	DefaultName       = "OFDGo Virtual Printer"
 	IPPPath           = "/ipp/print"
+	ModeStandalone    = "standalone"
+	ModeDesktop       = "desktop"
+	headerPrinterMode = "X-OFDGo-Printer"
 	maxRetainedJobs   = 64
 	maxIPPHeaderBytes = 1 << 20
 )
@@ -46,6 +49,7 @@ const (
 type Options struct {
 	ListenAddr string
 	Name       string
+	Mode       string
 	Runtime    *ofdgo.Runtime
 	OnPrepare  func(context.Context, Job) (func(context.Context, Output) error, error)
 	OnOutput   func(context.Context, Output) error
@@ -258,6 +262,48 @@ func localInterfaceIPs() ([]string, []string) {
 	return ipv4s, ipv6s
 }
 
+// Probe 探测指定监听地址上是否已有OFDGo虚拟打印服务运行并返回其模式标识
+// 入参: listenAddr 监听地址文本
+// 返回: string 运行模式标识，未命中时返回空字符串
+func Probe(listenAddr string) string {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" {
+		trimmed = DefaultListenAddr
+	}
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil || port == "" || port == "0" {
+		return ""
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	endpoint := "http://" + net.JoinHostPort(host, port) + IPPPath
+	req, err := http.NewRequest(http.MethodHead, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	client := &http.Client{
+		Timeout: 300 * time.Millisecond,
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	_ = resp.Body.Close()
+	mode := strings.TrimSpace(resp.Header.Get(headerPrinterMode))
+	if mode == ModeStandalone || mode == ModeDesktop {
+		return mode
+	}
+	return ""
+}
+
 // Start 创建并启动本地或局域网IPP 2.0虚拟打印服务
 // 入参: parent 生命周期Context, options 服务配置
 // 返回: *Server 已启动的服务实例, error 启动错误
@@ -276,6 +322,9 @@ func Start(parent context.Context, options Options) (*Server, error) {
 	options.ListenAddr = normalizedAddr
 	if strings.TrimSpace(options.Name) == "" {
 		options.Name = DefaultName
+	}
+	if options.Mode != ModeDesktop {
+		options.Mode = ModeStandalone
 	}
 	listener, err := net.Listen("tcp", options.ListenAddr)
 	if err != nil {

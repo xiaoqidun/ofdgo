@@ -35,6 +35,7 @@ type virtualPrinterStatus struct {
 	SaveDirectory string               `json:"saveDirectory"`
 	ListenAddress string               `json:"listenAddress"`
 	Running       bool                 `json:"running"`
+	External      bool                 `json:"external,omitempty"`
 	URLs          []string             `json:"urls"`
 	System        printer.SystemStatus `json:"system"`
 	Error         string               `json:"error,omitempty"`
@@ -56,7 +57,9 @@ func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
 	}
 	srv, err := h.newVirtualPrinterServer(ctx, cfg.ListenAddress)
 	if err != nil {
-		h.printerError = err.Error()
+		if printer.Probe(cfg.ListenAddress) == "" {
+			h.printerError = err.Error()
+		}
 		return
 	}
 	h.printerServer = srv
@@ -87,8 +90,13 @@ func (h *host) queryVirtualPrinter() virtualPrinterStatus {
 	h.printerMu.Unlock()
 	urls := printer.ServiceURLs(cfg.ListenAddress)
 	running := srv != nil
+	external := false
 	if srv != nil {
 		urls = srv.URLs()
+	} else if printer.Probe(cfg.ListenAddress) != "" {
+		running = true
+		external = true
+		errText = ""
 	}
 	targetURL := ""
 	if len(urls) > 0 {
@@ -100,6 +108,7 @@ func (h *host) queryVirtualPrinter() virtualPrinterStatus {
 		SaveDirectory: cfg.SaveDirectory,
 		ListenAddress: cfg.ListenAddress,
 		Running:       running,
+		External:      external,
 		URLs:          urls,
 		System:        printer.QuerySystemPrinter(targetURL),
 		Error:         errText,
@@ -119,6 +128,10 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 	h.configMu.Unlock()
 	h.printerMu.Lock()
 	oldSrv := h.printerServer
+	if oldSrv == nil && printer.Probe(previous.ListenAddress) != "" {
+		h.printerMu.Unlock()
+		return h.queryVirtualPrinter(), nil
+	}
 	needRestart := !next.Enabled || oldSrv == nil || previous.ListenAddress != next.ListenAddress
 	if needRestart && oldSrv != nil {
 		h.printerServer = nil
@@ -130,15 +143,19 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 	if next.Enabled && (needRestart || h.printerServer == nil) {
 		srv, startErr := h.newVirtualPrinterServer(context.Background(), next.ListenAddress)
 		if startErr != nil {
+			conflict := printer.Probe(next.ListenAddress) != ""
 			if previous.Enabled {
 				if restored, restoreErr := h.newVirtualPrinterServer(context.Background(), previous.ListenAddress); restoreErr == nil {
 					h.printerServer = restored
 					h.printerError = ""
-				} else {
+				} else if printer.Probe(previous.ListenAddress) == "" {
 					h.printerError = restoreErr.Error()
 				}
 			}
 			h.printerMu.Unlock()
+			if conflict {
+				return virtualPrinterStatus{}, errors.New("目标地址已有打印服务运行")
+			}
 			return virtualPrinterStatus{}, fmt.Errorf("启动虚拟打印服务失败: %w", startErr)
 		}
 		h.printerServer = srv
@@ -176,12 +193,19 @@ func (h *host) installSystemPrinter() (virtualPrinterStatus, error) {
 	h.printerMu.Lock()
 	srv := h.printerServer
 	h.printerMu.Unlock()
-	if srv == nil {
-		return virtualPrinterStatus{}, errors.New("请先开启打印服务")
+	var urls []string
+	if srv != nil {
+		urls = srv.URLs()
+	} else {
+		h.configMu.Lock()
+		listenAddr := h.config.VirtualPrinter.ListenAddress
+		h.configMu.Unlock()
+		if printer.Probe(listenAddr) != "" {
+			urls = printer.ServiceURLs(listenAddr)
+		}
 	}
-	urls := srv.URLs()
 	if len(urls) == 0 {
-		return virtualPrinterStatus{}, errors.New("未获取到可用的虚拟打印服务地址")
+		return virtualPrinterStatus{}, errors.New("请先开启打印服务")
 	}
 	targetURL := urls[0]
 	err := printer.InstallSystemPrinter(targetURL)
@@ -241,6 +265,7 @@ func (h *host) newVirtualPrinterServer(ctx context.Context, listenAddr string) (
 	return printer.Start(ctx, printer.Options{
 		ListenAddr: listenAddr,
 		Name:       printer.DefaultName,
+		Mode:       printer.ModeDesktop,
 		Runtime:    h.runtime,
 		OnPrepare:  h.prepareVirtualPrinterOutput,
 		OnError: func(err error) {
