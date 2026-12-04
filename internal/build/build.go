@@ -14,5 +14,33 @@
 
 package build
 
+import (
+	"encoding/hex"
+	"strconv"
+	"strings"
+	"time"
+)
+
 // Version 构建时注入的应用版本号
 var Version string
+
+// DisplayVersion 返回按北京时区格式化的构建版本号
+// 返回: string 格式化后的版本号
+func DisplayVersion() string {
+	value := strings.TrimSpace(Version)
+	if value == "" || strings.EqualFold(value, "develop") {
+		return "develop"
+	}
+	left, right, ok := strings.Cut(value, "-")
+	if !ok || (len(right) != 40 && len(right) != 64) {
+		return value
+	}
+	seconds, err := strconv.ParseInt(left, 10, 64)
+	if err != nil || seconds <= 0 {
+		return value
+	}
+	if _, err := hex.DecodeString(right); err != nil {
+		return value
+	}
+	return time.Unix(seconds, 0).In(time.FixedZone("CST", 8*3600)).Format("20060102") + "-" + right[:7]
+}

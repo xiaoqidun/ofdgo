@@ -29,6 +29,7 @@ import (
 	"syscall"
 
 	"github.com/xiaoqidun/ofdgo"
+	"github.com/xiaoqidun/ofdgo/internal/build"
 	"github.com/xiaoqidun/ofdgo/internal/printer"
 )
 
@@ -93,7 +94,7 @@ func startPrinter(ctx context.Context, listenAddr, outputDir string, stdout, std
 		}
 		return nil, nil, err
 	}
-	_, _ = fmt.Fprintf(stdout, "打印服务：%s\n输出目录：%s\n", printer.DefaultName, absDir)
+	_, _ = fmt.Fprintf(stdout, "构建版本：%s\n打印服务：%s\n输出目录：%s\n", build.DisplayVersion(), printer.DefaultName, absDir)
 	for _, url := range srv.URLs() {
 		_, _ = fmt.Fprintf(stdout, "服务地址：%s\n", url)
 	}
