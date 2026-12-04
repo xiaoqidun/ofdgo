@@ -35,7 +35,7 @@ import (
 
 func main() {
 	listen := flag.String("listen", printer.DefaultListenAddr, "监听地址")
-	output := flag.String("output", ".", "输出目录")
+	output := flag.String("output", "./output", "输出目录")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -107,7 +107,7 @@ func startPrinter(ctx context.Context, listenAddr, outputDir string, stdout, std
 func prepareOutputDir(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		trimmed = "."
+		trimmed = "./output"
 	}
 	absDir, err := filepath.Abs(trimmed)
 	if err != nil {

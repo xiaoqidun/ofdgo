@@ -93,6 +93,32 @@ set GOARCH=amd64
 go build -o ofdgo_windows_amd64.exe -trimpath -ldflags "-H windowsgui -s -w -buildid=" ./cmd/webview
 ```
 
+# 虚拟打印
+基于IPP协议实现，打印输出OFD，默认：`http://127.0.0.1:8631/ipp/print`
+
+```batch
+set CGO_ENABLED=0
+
+:: 构建Linux arm64（aarch64）
+set GOOS=linux
+set GOARCH=arm64
+go build -o printer_linux_arm64 -trimpath -ldflags "-s -w -buildid=" ./cmd/printer
+
+:: 构建Linux amd64（x64/x86_64）
+set GOOS=linux
+set GOARCH=amd64
+go build -o printer_linux_amd64 -trimpath -ldflags "-s -w -buildid=" ./cmd/printer
+
+:: 构建Windows amd64（x64/x86_64）
+set GOOS=windows
+set GOARCH=amd64
+go build -o printer_windows_amd64.exe -trimpath -ldflags "-s -w -buildid=" ./cmd/printer
+```
+
+```shell
+./printer_linux_amd64 -listen 127.0.0.1:8631 -output ./output
+```
+
 # 安装引擎
 ```shell
 go get -u github.com/xiaoqidun/ofdgo
