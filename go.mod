@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/andybalholm/brotli v1.3.0
-	github.com/emmansun/gmsm v0.45.4
+	github.com/emmansun/gmsm v0.45.5
 	github.com/go-text/typesetting v0.3.5
 	github.com/tdewolff/canvas v0.0.0-20261118111642-891200a8cf2b
 	github.com/xiaoqidun/guigo v1.1.0
