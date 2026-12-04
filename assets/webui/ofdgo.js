@@ -48,6 +48,9 @@ const credentialWaiters = [];
 const el = {
 	appearanceButton: document.querySelector("#appearanceButton"),
 	appearancePanel: document.querySelector("#appearancePanel"),
+	appearanceProgress: document.querySelector("#appearanceProgress"),
+	appearanceSpinner: document.querySelector("#appearanceSpinner"),
+	appearanceStatus: document.querySelector("#appearanceStatus"),
 	printButton: document.querySelector("#printButton"),
 	printPanel: document.querySelector("#printPanel"),
 	documentTitleBar: document.querySelector("#documentTitleBar"),
@@ -60,7 +63,6 @@ const el = {
 	compatibilityStampOpacity: document.querySelector("#compatibilityStampOpacity"),
 	associationSection: document.querySelector("#associationSection"),
 	associationCategory: document.querySelector("#associationCategory"),
-	associationMessage: document.querySelector("#associationMessage"),
 	printerSection: document.querySelector("#printerSection"),
 	printerCategory: document.querySelector("#printerCategory"),
 	printerState: document.querySelector("#printerState"),
@@ -74,7 +76,6 @@ const el = {
 	printerOutputState: document.querySelector("#printerOutputState"),
 	printerAddressesRow: document.querySelector("#printerAddressesRow"),
 	printerAddressList: document.querySelector("#printerAddressList"),
-	printerMessage: document.querySelector("#printerMessage"),
 	signButton: document.querySelector("#signButton"),
 	signPanel: document.querySelector("#signPanel"),
 	signForm: document.querySelector("#signForm"),
@@ -2670,20 +2671,64 @@ async function openAboutPanel() {
 	el.aboutVersion.textContent = `${day}-${match[2].slice(0, 7)}`;
 }
 
+const appearanceStatus = new Map();
+
+function activeAppearanceCategory() {
+	return el.appearancePanel.querySelector('[data-appearance-category][data-selected="true"]')?.dataset.appearanceCategory || "theme";
+}
+
+function renderAppearanceStatus() {
+	const entry = appearanceStatus.get(activeAppearanceCategory());
+	el.appearanceStatus.textContent = entry?.text || "";
+	el.appearanceSpinner.hidden = !entry?.busy;
+}
+
+function setAppearanceStatus(text = "", busy = false, category = activeAppearanceCategory(), persistent = false) {
+	if (text) appearanceStatus.set(category, { text, busy, persistent });
+	else appearanceStatus.delete(category);
+	if (category === activeAppearanceCategory()) renderAppearanceStatus();
+}
+
+function clearAppearanceIdleStatus() {
+	for (const [category, entry] of appearanceStatus) if (!entry.busy) appearanceStatus.delete(category);
+	renderAppearanceStatus();
+}
+
+function reportAppearanceError(error, category = activeAppearanceCategory()) {
+	if (el.appearancePanel.open) setAppearanceStatus(String(error?.message || error), false, category);
+	else showError(error, false);
+}
+
+function virtualPrinterStatusError(status = virtualPrinterState) {
+	return [status?.error, status?.system?.error].filter(Boolean).join("；");
+}
+
+function setVirtualPrinterStatus(message = "", status = virtualPrinterState) {
+	const fallback = virtualPrinterStatusError(status);
+	setAppearanceStatus(message || fallback, false, "printer", !message && Boolean(fallback));
+}
+
+function restoreAppearanceStatus(category) {
+	const entry = appearanceStatus.get(category);
+	if (!entry || entry.busy || entry.persistent) return;
+	const fallback = category === "printer" ? virtualPrinterStatusError() : "";
+	setAppearanceStatus(fallback, false, category, Boolean(fallback));
+}
+
 function selectAppearanceCategory(value) {
+	const previous = activeAppearanceCategory();
+	if (previous !== value) restoreAppearanceStatus(previous);
 	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.dataset.selected = String(button.dataset.appearanceCategory === value);
 	for (const section of el.appearancePanel.querySelectorAll("[data-appearance-page]")) section.hidden = section.dataset.appearancePage !== value;
 	el.appearancePanel.querySelector(".appearance-content").scrollTop = 0;
+	renderAppearanceStatus();
 }
 
-async function refreshFileAssociations() {
+async function refreshFileAssociations(keepMessage = false) {
 	if (!nativeHost || el.associationSection.dataset.busy) return;
 	el.associationSection.dataset.busy = "true";
 	for (const control of el.associationSection.querySelectorAll("button")) control.disabled = true;
-	for (const label of el.associationSection.querySelectorAll(".association-state")) {
-		label.textContent = "查询中";
-		label.title = "";
-	}
+	for (const label of el.associationSection.querySelectorAll(".association-state")) label.textContent = "查询中";
 	try {
 		const states = await nativeHost.call("association.query", {});
 		el.associationCategory.hidden = !states.user.supported;
@@ -2691,19 +2736,20 @@ async function refreshFileAssociations() {
 			selectAppearanceCategory("theme");
 			if (el.appearancePanel.open) el.appearancePanel.querySelector('[data-appearance-category="theme"]').focus({preventScroll:true});
 		}
+		const errors = [];
 		for (const row of el.associationSection.querySelectorAll(".association-row")) {
 			const state = states[row.dataset.scope];
 			const label = row.querySelector(".association-state");
 			label.textContent = state.error || !state.writable ? "不可用" : state.complete ? "已注册" : state.registered ? "待更新" : "未注册";
-			label.title = state.error || "";
+			if (state.error) errors.push(`${row.firstElementChild.textContent}：${state.error}`);
 			row.querySelector('[data-action="register"]').disabled = !state.writable || !!state.error || state.complete;
 			row.querySelector('[data-action="remove"]').disabled = !state.writable || !!state.error || !state.registered;
 		}
+		if (!keepMessage) setAppearanceStatus(errors.join("；"), false, "association", true);
 	} catch (error) {
 		el.associationCategory.hidden = false;
 		for (const label of el.associationSection.querySelectorAll(".association-state")) label.textContent = "不可用";
-		el.associationMessage.textContent = `查询失败：${error.message}`;
-		el.associationMessage.hidden = false;
+		setAppearanceStatus(`查询失败：${error.message}`, false, "association", true);
 	} finally {
 		delete el.associationSection.dataset.busy;
 	}
@@ -2713,18 +2759,20 @@ async function changeFileAssociation(event) {
 	const button = event.target.closest("button[data-action]");
 	if (!nativeHost || !button || button.disabled || el.associationSection.dataset.busy) return;
 	const row = button.closest(".association-row");
+	const verb = button.dataset.action === "register" ? "注册" : "撤销";
+	let failed = false;
 	el.associationSection.dataset.busy = "true";
 	for (const control of el.associationSection.querySelectorAll("button")) control.disabled = true;
-	el.associationMessage.hidden = true;
-	row.querySelector(".association-state").textContent = button.dataset.action === "register" ? "注册中" : "撤销中";
+	row.querySelector(".association-state").textContent = `${verb}中`;
+	setAppearanceStatus(`正在${verb}文件关联`, true, "association");
 	try {
 		await nativeHost.call(`association.${button.dataset.action}`, {scope:row.dataset.scope});
 	} catch (error) {
-		el.associationMessage.textContent = `${row.firstElementChild.textContent}：${error.message}`;
-		el.associationMessage.hidden = false;
+		failed = true;
+		setAppearanceStatus(`${row.firstElementChild.textContent}：${error.message}`, false, "association");
 	} finally {
 		delete el.associationSection.dataset.busy;
-		await refreshFileAssociations();
+		await refreshFileAssociations(failed);
 	}
 }
 
@@ -2754,14 +2802,12 @@ function parseVirtualPrinterAddr(addr) {
 	return { host: "", port: "8631" };
 }
 
-function showVirtualPrinterMessage(text = "") {
-	el.printerMessage.textContent = text;
-	el.printerMessage.hidden = !text;
-}
-
 function renderVirtualPrinter(status, message = "") {
+	if (!status) {
+		setAppearanceStatus(message, false, "printer");
+		return;
+	}
 	virtualPrinterState = status;
-	if (!status) return;
 	const check = (name, value) => {
 		const input = el.printerSection.querySelector(`input[name="${name}"][value="${value}"]`);
 		if (input) input.checked = true;
@@ -2778,11 +2824,9 @@ function renderVirtualPrinter(status, message = "") {
 	el.printerOutputState.dataset.directory = saveDirectory;
 	el.printerOutputState.textContent = saveMode === "silent" ? saveDirectory : "";
 	el.printerState.textContent = status.error ? "不可用" : status.running ? "运行中" : "未启用";
-	el.printerState.title = status.error || "";
 	const system = status.system || {};
 	el.printerSystemRow.hidden = !system.supported;
 	el.printerSystemState.textContent = system.error || !system.available ? "不可用" : system.complete ? "已添加" : system.installed ? "待更新" : "未添加";
-	el.printerSystemState.title = system.error || "";
 	syncVirtualPrinterControls();
 	el.printerAddressList.replaceChildren();
 	const urls = Array.isArray(status.urls) ? status.urls : [];
@@ -2803,7 +2847,7 @@ function renderVirtualPrinter(status, message = "") {
 		item.append(input, button);
 		el.printerAddressList.append(item);
 	}
-	showVirtualPrinterMessage(message || status.error || "");
+	setVirtualPrinterStatus(message, status);
 }
 
 function readVirtualPrinterControls() {
@@ -2845,19 +2889,14 @@ async function refreshVirtualPrinter() {
 	if (!nativeHost || el.printerSection.dataset.busy) return;
 	setVirtualPrinterBusy(true);
 	el.printerState.textContent = "查询中";
-	el.printerState.title = "";
-	if (!el.printerSystemRow.hidden) {
-		el.printerSystemState.textContent = "查询中";
-		el.printerSystemState.title = "";
-	}
+	if (!el.printerSystemRow.hidden) el.printerSystemState.textContent = "查询中";
+	if (!virtualPrinterState) setAppearanceStatus("正在查询打印状态", true, "printer");
 	try {
 		renderVirtualPrinter(await nativeHost.call("printer.query", {}));
 	} catch (error) {
 		el.printerState.textContent = "不可用";
-		el.printerState.title = error.message || "";
 		el.printerSystemState.textContent = "不可用";
-		el.printerSystemState.title = error.message || "";
-		showVirtualPrinterMessage(`查询失败：${error.message}`);
+		setAppearanceStatus(`查询失败：${error.message}`, false, "printer", true);
 	} finally {
 		setVirtualPrinterBusy(false);
 	}
@@ -2866,15 +2905,14 @@ async function refreshVirtualPrinter() {
 async function applyVirtualPrinterSettings(next = readVirtualPrinterControls()) {
 	if (!nativeHost || el.printerSection.dataset.busy) return;
 	if (sameVirtualPrinterConfig(virtualPrinterState, next)) {
-		showVirtualPrinterMessage(virtualPrinterState?.error || "");
+		setVirtualPrinterStatus();
 		return;
 	}
 	setVirtualPrinterBusy(true);
 	try {
 		renderVirtualPrinter(await nativeHost.call("printer.update", next));
 	} catch (error) {
-		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState, error.message);
-		else showVirtualPrinterMessage(error.message);
+		renderVirtualPrinter(virtualPrinterState, error.message);
 	} finally {
 		setVirtualPrinterBusy(false);
 	}
@@ -2893,14 +2931,13 @@ async function pickVirtualPrinterDirectory() {
 	try {
 		picked = await nativeHost.call("printer.directory", {});
 	} catch (error) {
-		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState, error.message);
-		else showVirtualPrinterMessage(error.message);
+		renderVirtualPrinter(virtualPrinterState, error.message);
 		return;
 	} finally {
 		setVirtualPrinterBusy(false);
 	}
 	if (!picked) {
-		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState);
+		renderVirtualPrinter(virtualPrinterState);
 		return;
 	}
 	el.printerOutputState.dataset.directory = picked;
@@ -2926,15 +2963,14 @@ function handleVirtualPrinterChange(event) {
 async function changeSystemPrinter(action) {
 	if (!nativeHost || el.printerSection.dataset.busy) return;
 	setVirtualPrinterBusy(true);
-	showVirtualPrinterMessage("");
 	const isUpdate = action === "install" && Boolean(virtualPrinterState?.system?.installed && !virtualPrinterState?.system?.complete);
-	el.printerSystemState.textContent = action === "install" ? (isUpdate ? "更新中" : "添加中") : "移除中";
-	el.printerSystemState.title = "";
+	const verb = action === "install" ? (isUpdate ? "更新" : "添加") : "移除";
+	el.printerSystemState.textContent = `${verb}中`;
+	setAppearanceStatus(`正在${verb}系统打印机`, true, "printer");
 	try {
 		renderVirtualPrinter(await nativeHost.call(`printer.${action}`, {}));
 	} catch (error) {
-		if (virtualPrinterState) renderVirtualPrinter(virtualPrinterState, error.message);
-		else showVirtualPrinterMessage(error.message);
+		renderVirtualPrinter(virtualPrinterState, error.message);
 	} finally {
 		setVirtualPrinterBusy(false);
 	}
@@ -2949,7 +2985,7 @@ async function copyVirtualPrinterAddress(event) {
 		button.textContent = "已复制";
 		button._copyTimer = setTimeout(() => { button.textContent = "复制"; }, 1200);
 	} catch (error) {
-		showVirtualPrinterMessage(`复制失败：${error.message}`);
+		setAppearanceStatus(`复制失败：${error.message}`, false, "printer");
 	}
 }
 
@@ -7192,7 +7228,7 @@ function syncActiveCompatibility() {
 			restoreTab: true,
 		});
 		if (tab.print?.context) tab.print.reload(tabState.doc ? { pageCount: tabState.doc.pageCount, permissions: tabState.doc.permissions } : null);
-	}).catch(error => showError(error, false));
+	}).catch(error => reportAppearanceError(error, "compatibility"));
 }
 
 function applyCompatibilitySettings(raw, persist = true) {
@@ -7203,7 +7239,7 @@ function applyCompatibilitySettings(raw, persist = true) {
 	if (!changed) return;
 	if (persist) {
 		if (nativeHost) {
-			void nativeHost.call("compatibility", compatibilitySettings).catch(error => showError(error, false));
+			void nativeHost.call("compatibility", compatibilitySettings).catch(error => reportAppearanceError(error, "compatibility"));
 		} else {
 			window.ofdgoConfig.write({ compatibility: compatibilitySettings });
 		}
@@ -7215,7 +7251,7 @@ function applyCompatibilitySettings(raw, persist = true) {
 
 async function boot() {
 	pageView.scrollbarWidth();
-	window.ofdgoTheme.connect(nativeHost, error => showError(error, false));
+	window.ofdgoTheme.connect(nativeHost, error => reportAppearanceError(error, "theme"));
 	if (nativeHost) {
 		el.printerCategory.hidden = false;
 		try {
@@ -7225,8 +7261,7 @@ async function boot() {
 	}
 	syncCompatibilityControls();
 	el.appearanceButton.addEventListener("click", () => {
-		el.associationMessage.hidden = true;
-		el.printerMessage.hidden = true;
+		clearAppearanceIdleStatus();
 		syncCompatibilityControls();
 		documentDialogs.showApplication(el.appearancePanel);
 		if (nativeHost) {
@@ -7234,9 +7269,21 @@ async function boot() {
 			void refreshVirtualPrinter();
 		}
 	});
+	el.appearanceProgress.addEventListener("click", () => {
+		if (window.getSelection()?.toString()) return;
+		const category = activeAppearanceCategory();
+		const entry = appearanceStatus.get(category);
+		if (entry && !entry.busy) setAppearanceStatus("", false, category);
+	});
 	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.addEventListener("click", () => selectAppearanceCategory(button.dataset.appearanceCategory));
 	for (const button of el.appearancePanel.querySelectorAll("[data-theme-choice]")) button.addEventListener("click", () => window.ofdgoTheme.set(button.dataset.themeChoice));
-	el.compatibilitySection.addEventListener("change", () => applyCompatibilitySettings(readCompatibilityControls()));
+	el.appearancePanel.querySelector('[data-appearance-page="theme"]').addEventListener("click", event => {
+		if (event.target.closest("button")) setAppearanceStatus("", false, "theme");
+	});
+	el.compatibilitySection.addEventListener("change", () => {
+		setAppearanceStatus("", false, "compatibility");
+		applyCompatibilitySettings(readCompatibilityControls());
+	});
 	el.printerSection.addEventListener("change", event => handleVirtualPrinterChange(event));
 	el.printerSection.querySelector('input[name="printerOutputMode"][value="silent"]').addEventListener("click", () => {
 		if (virtualPrinterState?.saveMode === "silent") void pickVirtualPrinterDirectory();
@@ -7247,6 +7294,7 @@ async function boot() {
 	el.printerInstallButton.addEventListener("click", () => void changeSystemPrinter("install"));
 	el.printerUninstallButton.addEventListener("click", () => void changeSystemPrinter("uninstall"));
 	el.printerAddressList.addEventListener("click", event => void copyVirtualPrinterAddress(event));
+	el.printerListenAddr.addEventListener("input", () => restoreAppearanceStatus("printer"));
 	el.printerListenAddr.addEventListener("keydown", event => {
 		if (event.key === "Enter") {
 			event.preventDefault();
@@ -7254,6 +7302,7 @@ async function boot() {
 		}
 	});
 	el.appearancePanel.addEventListener("close", () => {
+		clearAppearanceIdleStatus();
 		applyCompatibilitySettings(readCompatibilityControls());
 		if (nativeHost && virtualPrinterState) void applyVirtualPrinterSettings();
 	});

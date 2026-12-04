@@ -156,8 +156,8 @@
 .print-dialog .form-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .print-preview-stage { position: relative; display: flex; flex: 1; min-height: 0; }
 .print-preview-stage .print-progress { position: absolute; bottom: 12px; max-width: calc(100% - 24px); }
-.print-progress:has(.progress-label:empty) { display: none; }
-.print-progress:has(.progress-spinner[hidden]) { grid-template-columns: minmax(0, 1fr); }
+:is(.print-progress, .appearance-progress):has(.progress-label:empty) { display: none; }
+:is(.print-progress, .appearance-progress):has(.progress-spinner[hidden]) { grid-template-columns: minmax(0, 1fr); }
 
 .print-preview-page {
 	display: grid;
@@ -1254,12 +1254,6 @@ button:not(:disabled):hover {
 .association-actions {
 	display: flex;
 	gap: 8px;
-}
-
-#associationMessage {
-	margin-top: 12px;
-	white-space: normal;
-	overflow-wrap: anywhere;
 }
 
 .form-title {
@@ -5489,10 +5483,36 @@ audio.page-media {
 	color: var(--accent-strong);
 }
 
-.appearance-content {
+.appearance-stage {
+	position: relative;
+	display: flex;
+	flex-direction: column;
 	min-width: 0;
+	min-height: 0;
+}
+
+.appearance-content {
+	flex: 1;
+	min-width: 0;
+	min-height: 0;
 	padding: 12px 16px;
 	overflow-y: auto;
+}
+
+.appearance-stage .appearance-progress {
+	position: absolute;
+	bottom: 12px;
+	max-width: calc(100% - 24px);
+}
+
+.appearance-progress:has(.progress-spinner[hidden]) {
+	cursor: pointer;
+}
+
+.appearance-progress .progress-label {
+	line-height: 1.5;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 @media (max-width: 600px) {

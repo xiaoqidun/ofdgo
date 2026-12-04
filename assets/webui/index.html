@@ -478,96 +478,97 @@
 						<button id="associationCategory" type="button" data-appearance-category="association" data-selected="false" hidden>文件关联</button>
 						<button id="printerCategory" type="button" data-appearance-category="printer" data-selected="false" hidden>虚拟打印</button>
 					</nav>
-					<div class="appearance-content">
-						<section data-appearance-page="theme">
-							<div class="appearance-choices">
-								<button type="button" data-theme-choice="system"><span class="theme-system-icon"></span><span>系统</span></button>
-								<button type="button" data-theme-choice="light"><span class="theme-light-icon"></span><span>浅色</span></button>
-								<button type="button" data-theme-choice="dark"><span class="theme-dark-icon"></span><span>深色</span></button>
-							</div>
-							<div class="appearance-material" hidden>
+					<div class="appearance-stage">
+						<div class="appearance-content">
+							<section data-appearance-page="theme">
 								<div class="appearance-choices">
-									<button type="button" data-material-choice="solid"><span class="material-solid-icon"></span><span>纯色</span></button>
-									<button type="button" data-material-choice="acrylic"><span class="material-acrylic-icon"></span><span>亚克力</span></button>
-									<button type="button" data-material-choice="micaAlt"><span class="material-mica-alt-icon"></span><span>云母Alt</span></button>
+									<button type="button" data-theme-choice="system"><span class="theme-system-icon"></span><span>系统</span></button>
+									<button type="button" data-theme-choice="light"><span class="theme-light-icon"></span><span>浅色</span></button>
+									<button type="button" data-theme-choice="dark"><span class="theme-dark-icon"></span><span>深色</span></button>
 								</div>
-							</div>
-						</section>
-						<section id="compatibilitySection" data-appearance-page="compatibility" hidden>
-							<div class="compatibility-row">
-								<span class="compatibility-name">包路径大小写</span>
-								<div class="form-options compatibility-options">
-									<label><input type="radio" name="compatibilityPathCase" value="strict" checked><span>区分</span></label>
-									<label><input type="radio" name="compatibilityPathCase" value="ignore"><span>忽略</span></label>
-								</div>
-							</div>
-							<div class="compatibility-row">
-								<span class="compatibility-name">图像蒙版校验</span>
-								<div class="form-options compatibility-options">
-									<label><input type="radio" name="compatibilityImageMask" value="strict" checked><span>严格</span></label>
-									<label><input type="radio" name="compatibilityImageMask" value="relaxed"><span>宽松</span></label>
-								</div>
-							</div>
-							<div class="compatibility-row">
-								<span class="compatibility-name">印章白色背景</span>
-								<div class="form-options compatibility-options">
-									<label><input type="radio" name="compatibilityStampBackground" value="keep" checked><span>保留</span></label>
-									<label><input type="radio" name="compatibilityStampBackground" value="transparent"><span>透明</span></label>
-								</div>
-							</div>
-							<div class="compatibility-row">
-								<label class="compatibility-name" for="compatibilityStampOpacity">印章不透明度</label>
-								<div class="compatibility-unit">
-									<input id="compatibilityStampOpacity" type="number" min="1" max="100" step="1" value="100">
-									<span>%</span>
-								</div>
-							</div>
-						</section>
-						<section id="associationSection" data-appearance-page="association" hidden>
-							<div class="association-row" data-scope="user"><span>当前用户</span><span class="association-state"></span><div class="association-actions"><button class="button" type="button" data-action="register">注册</button><button class="button" type="button" data-action="remove">撤销</button></div></div>
-							<div class="association-row" data-scope="machine"><span>所有用户</span><span class="association-state"></span><div class="association-actions"><button class="button" type="button" data-action="register">注册</button><button class="button" type="button" data-action="remove">撤销</button></div></div>
-							<div id="associationMessage" class="form-status" hidden></div>
-						</section>
-						<section id="printerSection" data-appearance-page="printer" hidden>
-							<div class="printer-row printer-toggle-row">
-								<span class="printer-name">打印服务</span>
-								<span id="printerState" class="association-state"></span>
-								<div class="form-options compatibility-options">
-									<label><input type="radio" name="printerEnabled" value="false" checked><span>关闭</span></label>
-									<label><input type="radio" name="printerEnabled" value="true"><span>开启</span></label>
-								</div>
-							</div>
-							<div id="printerSystemRow" class="printer-row printer-toggle-row" hidden>
-								<span class="printer-name">系统打印</span>
-								<span id="printerSystemState" class="association-state"></span>
-								<div class="printer-actions">
-									<button id="printerInstallButton" class="button printer-action" type="button" disabled>添加</button>
-									<button id="printerUninstallButton" class="button printer-action" type="button" disabled>移除</button>
-								</div>
-							</div>
-							<div class="printer-row printer-toggle-row">
-								<span class="printer-name">保存方式</span>
-								<button id="printerOutputState" class="printer-output-state" type="button" disabled></button>
-								<div class="form-options compatibility-options">
-									<label><input type="radio" name="printerOutputMode" value="prompt" checked><span>弹窗</span></label>
-									<label><input type="radio" name="printerOutputMode" value="silent"><span>静默</span></label>
-								</div>
-							</div>
-							<div class="printer-row">
-								<label class="printer-name" for="printerListenAddr">监听地址</label>
-								<div class="printer-field">
-									<input id="printerListenAddr" class="printer-input" type="text" value="127.0.0.1:8631" autocomplete="off" spellcheck="false">
-									<div class="printer-actions">
-										<button id="printerLocalButton" class="button printer-action" type="button">本地</button>
-										<button id="printerAllButton" class="button printer-action" type="button">全部</button>
+								<div class="appearance-material" hidden>
+									<div class="appearance-choices">
+										<button type="button" data-material-choice="solid"><span class="material-solid-icon"></span><span>纯色</span></button>
+										<button type="button" data-material-choice="acrylic"><span class="material-acrylic-icon"></span><span>亚克力</span></button>
+										<button type="button" data-material-choice="micaAlt"><span class="material-mica-alt-icon"></span><span>云母Alt</span></button>
 									</div>
 								</div>
-							</div>
-							<div id="printerAddressesRow" class="printer-addresses-section" hidden>
-								<div id="printerAddressList" class="printer-addresses"></div>
-							</div>
-							<div id="printerMessage" class="form-status" hidden></div>
-						</section>
+							</section>
+							<section id="compatibilitySection" data-appearance-page="compatibility" hidden>
+								<div class="compatibility-row">
+									<span class="compatibility-name">包路径大小写</span>
+									<div class="form-options compatibility-options">
+										<label><input type="radio" name="compatibilityPathCase" value="strict" checked><span>区分</span></label>
+										<label><input type="radio" name="compatibilityPathCase" value="ignore"><span>忽略</span></label>
+									</div>
+								</div>
+								<div class="compatibility-row">
+									<span class="compatibility-name">图像蒙版校验</span>
+									<div class="form-options compatibility-options">
+										<label><input type="radio" name="compatibilityImageMask" value="strict" checked><span>严格</span></label>
+										<label><input type="radio" name="compatibilityImageMask" value="relaxed"><span>宽松</span></label>
+									</div>
+								</div>
+								<div class="compatibility-row">
+									<span class="compatibility-name">印章白色背景</span>
+									<div class="form-options compatibility-options">
+										<label><input type="radio" name="compatibilityStampBackground" value="keep" checked><span>保留</span></label>
+										<label><input type="radio" name="compatibilityStampBackground" value="transparent"><span>透明</span></label>
+									</div>
+								</div>
+								<div class="compatibility-row">
+									<label class="compatibility-name" for="compatibilityStampOpacity">印章不透明度</label>
+									<div class="compatibility-unit">
+										<input id="compatibilityStampOpacity" type="number" min="1" max="100" step="1" value="100">
+										<span>%</span>
+									</div>
+								</div>
+							</section>
+							<section id="associationSection" data-appearance-page="association" hidden>
+								<div class="association-row" data-scope="user"><span>当前用户</span><span class="association-state"></span><div class="association-actions"><button class="button" type="button" data-action="register">注册</button><button class="button" type="button" data-action="remove">撤销</button></div></div>
+								<div class="association-row" data-scope="machine"><span>所有用户</span><span class="association-state"></span><div class="association-actions"><button class="button" type="button" data-action="register">注册</button><button class="button" type="button" data-action="remove">撤销</button></div></div>
+							</section>
+							<section id="printerSection" data-appearance-page="printer" hidden>
+								<div class="printer-row printer-toggle-row">
+									<span class="printer-name">打印服务</span>
+									<span id="printerState" class="association-state"></span>
+									<div class="form-options compatibility-options">
+										<label><input type="radio" name="printerEnabled" value="false" checked><span>关闭</span></label>
+										<label><input type="radio" name="printerEnabled" value="true"><span>开启</span></label>
+									</div>
+								</div>
+								<div id="printerSystemRow" class="printer-row printer-toggle-row" hidden>
+									<span class="printer-name">系统打印</span>
+									<span id="printerSystemState" class="association-state"></span>
+									<div class="printer-actions">
+										<button id="printerInstallButton" class="button printer-action" type="button" disabled>添加</button>
+										<button id="printerUninstallButton" class="button printer-action" type="button" disabled>移除</button>
+									</div>
+								</div>
+								<div class="printer-row printer-toggle-row">
+									<span class="printer-name">保存方式</span>
+									<button id="printerOutputState" class="printer-output-state" type="button" disabled></button>
+									<div class="form-options compatibility-options">
+										<label><input type="radio" name="printerOutputMode" value="prompt" checked><span>弹窗</span></label>
+										<label><input type="radio" name="printerOutputMode" value="silent"><span>静默</span></label>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="printerListenAddr">监听地址</label>
+									<div class="printer-field">
+										<input id="printerListenAddr" class="printer-input" type="text" value="127.0.0.1:8631" autocomplete="off" spellcheck="false">
+										<div class="printer-actions">
+											<button id="printerLocalButton" class="button printer-action" type="button">本地</button>
+											<button id="printerAllButton" class="button printer-action" type="button">全部</button>
+										</div>
+									</div>
+								</div>
+								<div id="printerAddressesRow" class="printer-addresses-section" hidden>
+									<div id="printerAddressList" class="printer-addresses"></div>
+								</div>
+							</section>
+						</div>
+						<div id="appearanceProgress" class="progress-panel appearance-progress"><div id="appearanceSpinner" class="progress-spinner" hidden></div><div id="appearanceStatus" class="progress-label"></div></div>
 					</div>
 				</div>
 			</form>
