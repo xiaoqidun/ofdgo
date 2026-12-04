@@ -212,7 +212,6 @@
 	border-top: 0;
 	background: var(--titlebar-background);
 	color: var(--titlebar-foreground);
-	user-select: none;
 }
 
 :root[data-window-material] {
@@ -398,6 +397,22 @@ body {
 	min-height: 100dvh;
 	overflow: hidden;
 	background: var(--base);
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+input,
+textarea,
+[contenteditable],
+.meta-list dd,
+.info-value,
+.panel-detail,
+.confirm-message,
+.form-status,
+.about-row > :last-child,
+.progress-label {
+	-webkit-user-select: text;
+	user-select: text;
 }
 
 button,
@@ -3555,7 +3570,6 @@ button.outline-link:hover {
 }
 
 .page-list-item[data-pressed] {
-	user-select: none;
 	-webkit-touch-callout: none;
 	-webkit-tap-highlight-color: transparent;
 }

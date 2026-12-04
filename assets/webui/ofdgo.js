@@ -2528,10 +2528,11 @@ function handleKeyDown(event) {
 		if (!document.body.hasAttribute("data-busy") && !formDialogOpen()) exportFile(true, null, "ofd", event.shiftKey);
 		return;
 	}
-	if ((event.ctrlKey || event.metaKey) && !event.shiftKey && key.toLowerCase() === "a" && state.doc
-		&& (el.viewerPanel.contains(target) || state.editing && el.editorTools.contains(target)) && editorShortcutTarget(target)) {
+	if ((event.ctrlKey || event.metaKey) && !event.shiftKey && key.toLowerCase() === "a") {
+		const field = target.closest?.("input, textarea, [contenteditable]");
+		if (field && !field.matches('input:is([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="range"], [type="file"])')) return;
 		event.preventDefault();
-		if (!document.body.hasAttribute("data-busy") && !formDialogOpen()) {
+		if (state.doc && !document.body.hasAttribute("data-busy") && !formDialogOpen()) {
 			if (state.editing) canvasEditor.selectAll(state.pageIndex);
 			else selectDocumentText();
 		}
