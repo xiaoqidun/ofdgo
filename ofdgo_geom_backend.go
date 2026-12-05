@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -29,6 +30,12 @@ const (
 	GeometryUnion
 	GeometrySubtract
 	GeometryXor
+)
+
+// 几何路径连通分量分治阈值与包围盒重叠容差
+const (
+	geometrySplitThreshold = 64
+	geometryOverlapEpsilon = 1e-4
 )
 
 // GeometryOperation 指定路径填充区域的布尔运算
@@ -66,6 +73,13 @@ type GeometryBackend interface {
 // GeometryCurves 将椭圆弧转换为光栅后端可消费的贝塞尔曲线，不改变源路径
 type GeometryCurves interface {
 	Curves(path GeometryPath) (GeometryPath, error)
+}
+
+// geometrySubpath 保存按Move拆分的单个子路径及其保守包围盒
+type geometrySubpath struct {
+	path      GeometryPath
+	box       Box
+	fromRight bool
 }
 
 // Geometry 返回当前几何后端，不隐式恢复默认实现
@@ -254,37 +268,45 @@ func (DefaultBackend) Transform(path GeometryPath, matrix Matrix) (GeometryPath,
 // Normalize 按填充规则整理自交区域为标准非零填充轮廓
 // 入参: path 页面路径, evenOdd 是否采用奇偶规则
 // 返回: GeometryPath 非零填充路径, error 无效路径错误
-func (DefaultBackend) Normalize(path GeometryPath, evenOdd bool) (GeometryPath, error) {
-	gp, err := geometryToGfxPath(path)
-	if err != nil {
-		return nil, err
-	}
-	if gp.Empty() {
+func (b DefaultBackend) Normalize(path GeometryPath, evenOdd bool) (GeometryPath, error) {
+	if len(path) == 0 {
 		return nil, nil
 	}
-	rule := gfxgo.FillNonZero
-	if evenOdd {
-		rule = gfxgo.FillEvenOdd
+	if len(path) > geometrySplitThreshold {
+		subs, err := geometrySplitSubpaths(path, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(subs) > 1 {
+			groups := geometryConnectedComponents(subs)
+			if len(groups) > 1 {
+				out := make(GeometryPath, 0, len(path))
+				for _, group := range groups {
+					var part GeometryPath
+					if len(group) == 1 {
+						part = subs[group[0]].path
+					} else {
+						for _, idx := range group {
+							part = append(part, subs[idx].path...)
+						}
+					}
+					norm, err := normalizeSingleGfx(part, evenOdd)
+					if err != nil {
+						return nil, err
+					}
+					out = append(out, norm...)
+				}
+				return out, nil
+			}
+		}
 	}
-	res, err := gfxgo.Simplify(gp, rule, 0.01)
-	if err != nil || res.Empty() {
-		return nil, err
-	}
-	return gfxPathToGeometry(res), nil
+	return normalizeSingleGfx(path, evenOdd)
 }
 
 // Combine 计算两个非零填充区域的布尔运算
 // 入参: left 左路径, right 右路径, operation 运算类型
 // 返回: GeometryPath 结果路径, error 运算错误
-func (DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperation) (GeometryPath, error) {
-	a, err := geometryToGfxPath(left)
-	if err != nil {
-		return nil, err
-	}
-	b, err := geometryToGfxPath(right)
-	if err != nil {
-		return nil, err
-	}
+func (b DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperation) (GeometryPath, error) {
 	var op gfxgo.BoolOp
 	switch operation {
 	case GeometryIntersect:
@@ -298,11 +320,78 @@ func (DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperat
 	default:
 		return nil, fmt.Errorf("unsupported geometry operation %d", operation)
 	}
-	res, err := gfxgo.Combine(a, b, op, 0.01)
-	if err != nil || res.Empty() {
-		return nil, err
+	if len(left) == 0 {
+		if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
+			return b.Normalize(right, false)
+		}
+		return nil, right.validate()
 	}
-	return gfxPathToGeometry(res), nil
+	if len(right) == 0 {
+		if op == gfxgo.BoolIntersect {
+			return nil, left.validate()
+		}
+		return b.Normalize(left, false)
+	}
+	if len(left)+len(right) > geometrySplitThreshold {
+		leftSubs, err := geometrySplitSubpaths(left, false)
+		if err != nil {
+			return nil, err
+		}
+		rightSubs, err := geometrySplitSubpaths(right, true)
+		if err != nil {
+			return nil, err
+		}
+		if len(leftSubs) == 0 {
+			if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
+				return b.Normalize(right, false)
+			}
+			return nil, nil
+		}
+		if len(rightSubs) == 0 {
+			if op == gfxgo.BoolIntersect {
+				return nil, nil
+			}
+			return b.Normalize(left, false)
+		}
+		if len(leftSubs)+len(rightSubs) > 1 {
+			all := make([]geometrySubpath, 0, len(leftSubs)+len(rightSubs))
+			all = append(all, leftSubs...)
+			all = append(all, rightSubs...)
+			groups := geometryConnectedComponents(all)
+			if len(groups) > 1 {
+				var out GeometryPath
+				for _, group := range groups {
+					var subL, subR GeometryPath
+					for _, idx := range group {
+						if all[idx].fromRight {
+							subR = append(subR, all[idx].path...)
+						} else {
+							subL = append(subL, all[idx].path...)
+						}
+					}
+					var part GeometryPath
+					switch {
+					case len(subL) == 0:
+						if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
+							part, err = normalizeSingleGfx(subR, false)
+						}
+					case len(subR) == 0:
+						if op != gfxgo.BoolIntersect {
+							part, err = normalizeSingleGfx(subL, false)
+						}
+					default:
+						part, err = combineSingleGfx(subL, subR, op)
+					}
+					if err != nil {
+						return nil, err
+					}
+					out = append(out, part...)
+				}
+				return out, nil
+			}
+		}
+	}
+	return combineSingleGfx(left, right, op)
 }
 
 // Stroke 将绝对长度虚线与描边转换为非零填充区域
@@ -664,6 +753,340 @@ func clipGeometry(geometry GeometryBackend, path GeometryPath, clip *GeometryPat
 		}
 	}
 	return geometry.Combine(path, *clip, GeometryIntersect)
+}
+
+// geometryBoxesOverlap 判断两个轴对齐包围盒在容差内是否重叠
+// 入参: a 首包围盒, b 次包围盒, eps 容差
+// 返回: bool 是否重叠
+func geometryBoxesOverlap(a, b Box, eps float64) bool {
+	return a.X <= b.X+b.W+eps && a.X+a.W+eps >= b.X && a.Y <= b.Y+b.H+eps && a.Y+a.H+eps >= b.Y
+}
+
+// geometryBoxContains 判断外层包围盒是否完整包含内层包围盒
+// 入参: outer 外层包围盒, inner 内层包围盒
+// 返回: bool 是否完全包含
+func geometryBoxContains(outer, inner Box) bool {
+	return outer.X <= inner.X && outer.Y <= inner.Y && outer.X+outer.W >= inner.X+inner.W && outer.Y+outer.H >= inner.Y+inner.H
+}
+
+// geometryBoxUnion 合并两个轴对齐包围盒
+// 入参: a 首包围盒, b 次包围盒, hasA 首包围盒是否有效
+// 返回: Box 合并后的包围盒
+func geometryBoxUnion(a, b Box, hasA bool) Box {
+	if !hasA {
+		return b
+	}
+	minX := min(a.X, b.X)
+	minY := min(a.Y, b.Y)
+	maxX := max(a.X+a.W, b.X+b.W)
+	maxY := max(a.Y+a.H, b.Y+b.H)
+	return Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+}
+
+// geometryFastBounds 单遍校验并计算路径的保守包围盒，无弧线时直接取控制点凸包
+// 入参: path 页面路径
+// 返回: Box 保守包围盒, error 路径校验错误
+func geometryFastBounds(path GeometryPath) (Box, error) {
+	if len(path) == 0 {
+		return Box{}, nil
+	}
+	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	started := false
+	hasArc := false
+	for _, s := range path {
+		switch s.Verb {
+		case GeometryMove:
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			started = true
+			minX, minY = min(minX, s.End.X), min(minY, s.End.Y)
+			maxX, maxY = max(maxX, s.End.X), max(maxY, s.End.Y)
+		case GeometryLine:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			minX, minY = min(minX, s.End.X), min(minY, s.End.Y)
+			maxX, maxY = max(maxX, s.End.X), max(maxY, s.End.Y)
+		case GeometryQuad:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			minX = min(minX, min(s.End.X, s.Control1.X))
+			minY = min(minY, min(s.End.Y, s.Control1.Y))
+			maxX = max(maxX, max(s.End.X, s.Control1.X))
+			maxY = max(maxY, max(s.End.Y, s.Control1.Y))
+		case GeometryCubic:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) || !finite(s.Control2.X) || !finite(s.Control2.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			minX = min(minX, min(s.End.X, min(s.Control1.X, s.Control2.X)))
+			minY = min(minY, min(s.End.Y, min(s.Control1.Y, s.Control2.Y)))
+			maxX = max(maxX, max(s.End.X, max(s.Control1.X, s.Control2.X)))
+			maxY = max(maxY, max(s.End.Y, max(s.Control1.Y, s.Control2.Y)))
+		case GeometryArc:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 || !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("invalid arc parameters")
+			}
+			hasArc = true
+		case GeometryClose:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+		default:
+			return Box{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
+		}
+	}
+	if hasArc {
+		return path.Bounds()
+	}
+	if !started || !finite(maxX-minX) || !finite(maxY-minY) {
+		return Box{}, fmt.Errorf("geometry bounds overflow")
+	}
+	return Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}, nil
+}
+
+// geometrySplitSubpaths 单遍校验路径并按Move拆分为带保守包围盒的子路径切片
+// 入参: path 源几何路径, fromRight 是否归属右操作数
+// 返回: []geometrySubpath 子路径列表, error 路径校验错误
+func geometrySplitSubpaths(path GeometryPath, fromRight bool) ([]geometrySubpath, error) {
+	if len(path) == 0 {
+		return nil, nil
+	}
+	if path[0].Verb != GeometryMove {
+		return nil, fmt.Errorf("geometry path must start with move")
+	}
+	var subs []geometrySubpath
+	start := 0
+	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	hasArc := false
+	flush := func(end int) error {
+		sub := path[start:end]
+		if len(sub) < 2 {
+			return nil
+		}
+		var box Box
+		if hasArc {
+			var err error
+			box, err = sub.Bounds()
+			if err != nil {
+				return err
+			}
+		} else {
+			if !finite(maxX-minX) || !finite(maxY-minY) {
+				return fmt.Errorf("geometry bounds overflow")
+			}
+			box = Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+		}
+		subs = append(subs, geometrySubpath{path: sub, box: box, fromRight: fromRight})
+		return nil
+	}
+	for i, s := range path {
+		switch s.Verb {
+		case GeometryMove:
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return nil, fmt.Errorf("non-finite geometry coordinate")
+			}
+			if i > 0 {
+				if err := flush(i); err != nil {
+					return nil, err
+				}
+			}
+			start = i
+			minX, maxX = s.End.X, s.End.X
+			minY, maxY = s.End.Y, s.End.Y
+			hasArc = false
+		case GeometryLine:
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return nil, fmt.Errorf("non-finite geometry coordinate")
+			}
+			minX, minY = min(minX, s.End.X), min(minY, s.End.Y)
+			maxX, maxY = max(maxX, s.End.X), max(maxY, s.End.Y)
+		case GeometryQuad:
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
+				return nil, fmt.Errorf("non-finite geometry coordinate")
+			}
+			minX = min(minX, min(s.End.X, s.Control1.X))
+			minY = min(minY, min(s.End.Y, s.Control1.Y))
+			maxX = max(maxX, max(s.End.X, s.Control1.X))
+			maxY = max(maxY, max(s.End.Y, s.Control1.Y))
+		case GeometryCubic:
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) || !finite(s.Control2.X) || !finite(s.Control2.Y) {
+				return nil, fmt.Errorf("non-finite geometry coordinate")
+			}
+			minX = min(minX, min(s.End.X, min(s.Control1.X, s.Control2.X)))
+			minY = min(minY, min(s.End.Y, min(s.Control1.Y, s.Control2.Y)))
+			maxX = max(maxX, max(s.End.X, max(s.Control1.X, s.Control2.X)))
+			maxY = max(maxY, max(s.End.Y, max(s.Control1.Y, s.Control2.Y)))
+		case GeometryArc:
+			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 || !finite(s.End.X) || !finite(s.End.Y) {
+				return nil, fmt.Errorf("invalid arc parameters")
+			}
+			hasArc = true
+		case GeometryClose:
+		default:
+			return nil, fmt.Errorf("unsupported geometry command %d", s.Verb)
+		}
+	}
+	if err := flush(len(path)); err != nil {
+		return nil, err
+	}
+	return subs, nil
+}
+
+// geometryConnectedComponents 按包围盒扫描重叠关系划分独立连通分量
+// 入参: subs 子路径列表
+// 返回: [][]int 各连通分量包含的原下标集合
+func geometryConnectedComponents(subs []geometrySubpath) [][]int {
+	n := len(subs)
+	if n <= 1 {
+		if n == 0 {
+			return nil
+		}
+		return [][]int{{0}}
+	}
+	order := make([]int, n)
+	parent := make([]int, n)
+	for i := range n {
+		order[i] = i
+		parent[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if c := cmp.Compare(subs[a].box.X, subs[b].box.X); c != 0 {
+			return c
+		}
+		return cmp.Compare(subs[a].box.Y, subs[b].box.Y)
+	})
+	find := func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	for i := range n {
+		ia := order[i]
+		ba := subs[ia].box
+		maxXA := ba.X + ba.W + geometryOverlapEpsilon
+		minYA := ba.Y - geometryOverlapEpsilon
+		maxYA := ba.Y + ba.H + geometryOverlapEpsilon
+		for j := i + 1; j < n; j++ {
+			ib := order[j]
+			bb := subs[ib].box
+			if bb.X > maxXA {
+				break
+			}
+			if bb.Y+bb.H < minYA || bb.Y > maxYA {
+				continue
+			}
+			ra, rb := find(ia), find(ib)
+			if ra != rb {
+				parent[rb] = ra
+			}
+		}
+	}
+	rootToComp := make([]int, n)
+	for i := range rootToComp {
+		rootToComp[i] = -1
+	}
+	var groups [][]int
+	for i := range n {
+		r := find(i)
+		ci := rootToComp[r]
+		if ci < 0 {
+			ci = len(groups)
+			rootToComp[r] = ci
+			groups = append(groups, nil)
+		}
+		groups[ci] = append(groups[ci], i)
+	}
+	return groups
+}
+
+// geometryConvexNormalize 对单圈非退化凸多边形直接输出标准正向轮廓，免去平面求交
+// 入参: gp 不可变矢量路径
+// 返回: GeometryPath 规范轮廓, bool 是否命中凸多边形快路径
+func geometryConvexNormalize(gp gfxgo.Path) (GeometryPath, bool) {
+	pts, ok := gp.ConvexPolygon()
+	if !ok || len(pts) < 3 {
+		return nil, false
+	}
+	area2 := 0.0
+	for i := range pts {
+		next := pts[(i+1)%len(pts)]
+		area2 += pts[i].X*next.Y - next.X*pts[i].Y
+	}
+	if !finite(area2) || math.Abs(area2) <= 1e-12 {
+		return nil, false
+	}
+	out := make(GeometryPath, 0, len(pts)+1)
+	if area2 > 0 {
+		out = append(out, GeometrySegment{Verb: GeometryMove, End: Point{X: pts[0].X, Y: pts[0].Y}})
+		for i := 1; i < len(pts); i++ {
+			out = append(out, GeometrySegment{Verb: GeometryLine, End: Point{X: pts[i].X, Y: pts[i].Y}})
+		}
+	} else {
+		last := len(pts) - 1
+		out = append(out, GeometrySegment{Verb: GeometryMove, End: Point{X: pts[last].X, Y: pts[last].Y}})
+		for i := last - 1; i >= 0; i-- {
+			out = append(out, GeometrySegment{Verb: GeometryLine, End: Point{X: pts[i].X, Y: pts[i].Y}})
+		}
+	}
+	out = append(out, GeometrySegment{Verb: GeometryClose})
+	return out, true
+}
+
+// normalizeSingleGfx 对单个连通分量执行凸多边形快速归整或平面布尔归整
+// 入参: path 几何路径, evenOdd 是否采用奇偶规则
+// 返回: GeometryPath 标准非零轮廓, error 几何错误
+func normalizeSingleGfx(path GeometryPath, evenOdd bool) (GeometryPath, error) {
+	gp, err := geometryToGfxPath(path)
+	if err != nil || gp.Empty() {
+		return nil, err
+	}
+	if norm, ok := geometryConvexNormalize(gp); ok {
+		return norm, nil
+	}
+	rule := gfxgo.FillNonZero
+	if evenOdd {
+		rule = gfxgo.FillEvenOdd
+	}
+	res, err := gfxgo.Simplify(gp, rule, 0.01)
+	if err != nil || res.Empty() {
+		return nil, err
+	}
+	return gfxPathToGeometry(res), nil
+}
+
+// combineSingleGfx 对单个连通分量执行gfxgo布尔集合运算
+// 入参: left 左路径, right 右路径, op 布尔运算类型
+// 返回: GeometryPath 结果路径, error 几何错误
+func combineSingleGfx(left, right GeometryPath, op gfxgo.BoolOp) (GeometryPath, error) {
+	a, err := geometryToGfxPath(left)
+	if err != nil {
+		return nil, err
+	}
+	b, err := geometryToGfxPath(right)
+	if err != nil {
+		return nil, err
+	}
+	res, err := gfxgo.Combine(a, b, op, 0.01)
+	if err != nil || res.Empty() {
+		return nil, err
+	}
+	return gfxPathToGeometry(res), nil
 }
 
 // validateStrokeOptions 校验描边选项的合法性

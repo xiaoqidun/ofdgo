@@ -16,6 +16,8 @@ package ofdgo
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -23,6 +25,8 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"slices"
+	"sort"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
@@ -32,12 +36,246 @@ import (
 // errPDFGroupRaster 表示透明组需要按指定精度局部合成
 var errPDFGroupRaster = errors.New("PDF transparency group requires local compositing")
 
+// pdfGroupShape 保存已规范化的独立路径区域及其轴对齐边界
+type pdfGroupShape struct {
+	path GeometryPath
+	box  Box
+	rect bool
+}
+
+// pdfShapeIndex 按X轴区间索引上层覆盖区域以加速相交查询
+type pdfShapeIndex struct {
+	shapes     []pdfGroupShape
+	prefixMaxX []float64
+	bounds     Box
+	dirty      bool
+}
+
 // pdfPaintRegion 保存透明组内的单色填充区域
 type pdfPaintRegion struct {
 	paint  pdfgo.Paint
-	path   GeometryPath
+	shapes []pdfGroupShape
+	box    Box
 	intent pdfgo.Name
 	origin pdfObjectOrigin
+}
+
+// add 将新的覆盖形状列表加入索引
+// 入参: shapes 新增的覆盖形状
+func (idx *pdfShapeIndex) add(shapes []pdfGroupShape) {
+	for _, shape := range shapes {
+		if len(shape.path) == 0 {
+			continue
+		}
+		idx.bounds = geometryBoxUnion(idx.bounds, shape.box, len(idx.shapes) != 0)
+		idx.shapes = append(idx.shapes, shape)
+		idx.dirty = true
+	}
+}
+
+// query 遍历与指定包围盒在容差内重叠的所有覆盖形状
+// 入参: box 查询包围盒, visit 命中回调，返回false时提前终止
+// 返回: error 回调错误
+func (idx *pdfShapeIndex) query(box Box, visit func(pdfGroupShape) (bool, error)) error {
+	if len(idx.shapes) == 0 || !geometryBoxesOverlap(box, idx.bounds, geometryOverlapEpsilon) {
+		return nil
+	}
+	if idx.dirty {
+		slices.SortFunc(idx.shapes, func(a, b pdfGroupShape) int {
+			if c := cmp.Compare(a.box.X, b.box.X); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.box.Y, b.box.Y)
+		})
+		if cap(idx.prefixMaxX) < len(idx.shapes) {
+			idx.prefixMaxX = make([]float64, len(idx.shapes))
+		} else {
+			idx.prefixMaxX = idx.prefixMaxX[:len(idx.shapes)]
+		}
+		maxX := math.Inf(-1)
+		for i, shape := range idx.shapes {
+			right := shape.box.X + shape.box.W
+			if right > maxX {
+				maxX = right
+			}
+			idx.prefixMaxX[i] = maxX
+		}
+		idx.dirty = false
+	}
+	limitX := box.X + box.W + geometryOverlapEpsilon
+	end := sort.Search(len(idx.shapes), func(i int) bool {
+		return idx.shapes[i].box.X > limitX
+	})
+	minX := box.X - geometryOverlapEpsilon
+	for i := end - 1; i >= 0; i-- {
+		if idx.prefixMaxX[i] < minX {
+			break
+		}
+		shape := idx.shapes[i]
+		if !geometryBoxesOverlap(box, shape.box, geometryOverlapEpsilon) {
+			continue
+		}
+		cont, err := visit(shape)
+		if err != nil || !cont {
+			return err
+		}
+	}
+	return nil
+}
+
+// flatPath 将区域内所有形状拼接为单个非零填充路径
+// 返回: GeometryPath 合并路径
+func (r pdfPaintRegion) flatPath() GeometryPath {
+	if len(r.shapes) == 0 {
+		return nil
+	}
+	if len(r.shapes) == 1 {
+		return r.shapes[0].path
+	}
+	total := 0
+	for _, shape := range r.shapes {
+		total += len(shape.path)
+	}
+	out := make(GeometryPath, 0, total)
+	for _, shape := range r.shapes {
+		out = append(out, shape.path...)
+	}
+	return out
+}
+
+// pdfNewGroupShapes 将已规范化路径封装为带包围盒的独立形状单元，必要时按连通分量拆分
+// 入参: outline 已规范化的非零路径
+// 返回: []pdfGroupShape 形状列表, error 路径边界错误
+func pdfNewGroupShapes(outline GeometryPath) ([]pdfGroupShape, error) {
+	if len(outline) == 0 {
+		return nil, nil
+	}
+	if len(outline) > geometrySplitThreshold {
+		subs, err := geometrySplitSubpaths(outline, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(subs) > 1 {
+			comps := geometryConnectedComponents(subs)
+			if len(comps) > 1 {
+				shapes := make([]pdfGroupShape, 0, len(comps))
+				for _, comp := range comps {
+					var path GeometryPath
+					var box Box
+					if len(comp) == 1 {
+						sub := subs[comp[0]]
+						path, box = sub.path, sub.box
+					} else {
+						total := 0
+						for _, idx := range comp {
+							total += len(subs[idx].path)
+						}
+						path = make(GeometryPath, 0, total)
+						for i, idx := range comp {
+							path = append(path, subs[idx].path...)
+							box = geometryBoxUnion(box, subs[idx].box, i != 0)
+						}
+					}
+					rectBox, isRect := geometryRectangleBounds(path)
+					if isRect {
+						box = rectBox
+					}
+					shapes = append(shapes, pdfGroupShape{path: path, box: box, rect: isRect})
+				}
+				return shapes, nil
+			}
+		}
+	}
+	if rectBox, isRect := geometryRectangleBounds(outline); isRect {
+		return []pdfGroupShape{{path: outline, box: rectBox, rect: true}}, nil
+	}
+	box, err := geometryFastBounds(outline)
+	if err != nil {
+		return nil, err
+	}
+	return []pdfGroupShape{{path: outline, box: box}}, nil
+}
+
+// pdfSubtractNormalized 从已规范化路径中减去单个覆盖区域，对默认后端剥离与减数不重叠的子路径
+// 入参: geometry 几何后端, isDefault 是否为默认几何后端, cur 当前路径, coverPath 覆盖路径, coverBox 覆盖包围盒
+// 返回: GeometryPath 差集路径, error 几何错误
+func pdfSubtractNormalized(geometry GeometryBackend, isDefault bool, cur, coverPath GeometryPath, coverBox Box) (GeometryPath, error) {
+	if !isDefault || len(cur) <= geometrySplitThreshold {
+		return geometry.Combine(cur, coverPath, GeometrySubtract)
+	}
+	subs, err := geometrySplitSubpaths(cur, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(subs) <= 1 {
+		return geometry.Combine(cur, coverPath, GeometrySubtract)
+	}
+	var active, untouched GeometryPath
+	for _, sub := range subs {
+		if geometryBoxesOverlap(sub.box, coverBox, geometryOverlapEpsilon) {
+			active = append(active, sub.path...)
+		} else {
+			untouched = append(untouched, sub.path...)
+		}
+	}
+	if len(active) == 0 {
+		return cur, nil
+	}
+	if len(untouched) == 0 {
+		return geometry.Combine(cur, coverPath, GeometrySubtract)
+	}
+	diff, err := geometry.Combine(active, coverPath, GeometrySubtract)
+	if err != nil {
+		return nil, err
+	}
+	if len(diff) == 0 {
+		return untouched, nil
+	}
+	return append(diff, untouched...), nil
+}
+
+// pdfSubtractShape 利用覆盖区域空间索引计算单个形状的可见差集
+// 入参: ctx 取消上下文, geometry 几何后端, shape 当前形状, covered 上层覆盖索引
+// 返回: GeometryPath 可见路径, error 取消或几何错误
+func pdfSubtractShape(ctx context.Context, geometry GeometryBackend, shape pdfGroupShape, covered *pdfShapeIndex) (GeometryPath, error) {
+	if len(shape.path) == 0 || len(covered.shapes) == 0 {
+		return shape.path, nil
+	}
+	if !geometryBoxesOverlap(shape.box, covered.bounds, geometryOverlapEpsilon) {
+		return shape.path, nil
+	}
+	_, isDefault := geometry.(DefaultBackend)
+	cur := shape.path
+	curBox := shape.box
+	err := covered.query(shape.box, func(cover pdfGroupShape) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if !geometryBoxesOverlap(curBox, cover.box, geometryOverlapEpsilon) {
+			return true, nil
+		}
+		if cover.rect && geometryBoxContains(cover.box, curBox) {
+			cur = nil
+			return false, nil
+		}
+		next, err := pdfSubtractNormalized(geometry, isDefault, cur, cover.path, cover.box)
+		if err != nil {
+			return false, err
+		}
+		cur = next
+		if len(cur) == 0 {
+			return false, nil
+		}
+		curBox, err = geometryFastBounds(cur)
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cur, nil
 }
 
 // pdfOpaqueVisitor 验证组内没有透明混合，允许独立的已校准颜色保留为矢量
@@ -86,43 +324,77 @@ func pdfOpaqueVisitor(visitor pdfgo.Visitor) pdfgo.Visitor {
 }
 
 // pdfCompositeRegions 按正常混合计算互不重叠的区域，组透明度由调用方统一应用
-// 入参: geometry 几何后端, regions 按绘制顺序排列的区域
-// 返回: []pdfPaintRegion 合成区域, error 几何错误
-func pdfCompositeRegions(geometry GeometryBackend, regions []pdfPaintRegion) ([]pdfPaintRegion, error) {
+// 入参: ctx 取消上下文, geometry 几何后端, regions 按绘制顺序排列的区域
+// 返回: []pdfPaintRegion 合成区域, error 取消或几何错误
+func pdfCompositeRegions(ctx context.Context, geometry GeometryBackend, regions []pdfPaintRegion) ([]pdfPaintRegion, error) {
 	var result []pdfPaintRegion
 	for _, source := range regions {
-		remaining := source.path
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sourcePath := source.flatPath()
+		if len(sourcePath) == 0 {
+			continue
+		}
+		remaining := sourcePath
+		remainingBox := source.box
 		var next []pdfPaintRegion
 		for _, backdrop := range result {
-			outside, err := geometry.Combine(backdrop.path, source.path, GeometrySubtract)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !geometryBoxesOverlap(backdrop.box, source.box, geometryOverlapEpsilon) {
+				next = append(next, backdrop)
+				continue
+			}
+			backdropPath := backdrop.flatPath()
+			overlap, err := geometry.Combine(backdropPath, sourcePath, GeometryIntersect)
+			if err != nil {
+				return nil, err
+			}
+			if len(overlap) == 0 {
+				next = append(next, backdrop)
+				continue
+			}
+			overlapBox, err := geometryFastBounds(overlap)
+			if err != nil {
+				return nil, err
+			}
+			outside, err := geometry.Combine(backdropPath, overlap, GeometrySubtract)
 			if err != nil {
 				return nil, err
 			}
 			if len(outside) != 0 {
-				next = append(next, pdfPaintRegion{backdrop.paint, outside, backdrop.intent, backdrop.origin})
-			}
-			overlap, err := geometry.Combine(backdrop.path, source.path, GeometryIntersect)
-			if err != nil {
-				return nil, err
-			}
-			if len(overlap) != 0 {
-				paint := pdfgo.Paint{Alpha: source.paint.Alpha + backdrop.paint.Alpha*(1-source.paint.Alpha)}
-				for i := range paint.RGB {
-					paint.RGB[i] = (source.paint.RGB[i]*source.paint.Alpha + backdrop.paint.RGB[i]*backdrop.paint.Alpha*(1-source.paint.Alpha)) / paint.Alpha
+				outsideBox, err := geometryFastBounds(outside)
+				if err != nil {
+					return nil, err
 				}
-				origin := source.origin
-				if source.paint.Alpha != 1 {
-					origin = backdrop.origin.merge(origin)
-				}
-				next = append(next, pdfPaintRegion{paint, overlap, "", origin})
+				next = append(next, pdfPaintRegion{paint: backdrop.paint, shapes: []pdfGroupShape{{path: outside, box: outsideBox}}, box: outsideBox, intent: backdrop.intent, origin: backdrop.origin})
 			}
-			remaining, err = geometry.Combine(remaining, backdrop.path, GeometrySubtract)
-			if err != nil {
-				return nil, err
+			paint := pdfgo.Paint{Alpha: source.paint.Alpha + backdrop.paint.Alpha*(1-source.paint.Alpha)}
+			for i := range paint.RGB {
+				paint.RGB[i] = (source.paint.RGB[i]*source.paint.Alpha + backdrop.paint.RGB[i]*backdrop.paint.Alpha*(1-source.paint.Alpha)) / paint.Alpha
+			}
+			origin := source.origin
+			if source.paint.Alpha != 1 {
+				origin = backdrop.origin.merge(origin)
+			}
+			next = append(next, pdfPaintRegion{paint: paint, shapes: []pdfGroupShape{{path: overlap, box: overlapBox}}, box: overlapBox, origin: origin})
+			if len(remaining) != 0 && geometryBoxesOverlap(remainingBox, overlapBox, geometryOverlapEpsilon) {
+				remaining, err = geometry.Combine(remaining, overlap, GeometrySubtract)
+				if err != nil {
+					return nil, err
+				}
+				if len(remaining) != 0 {
+					remainingBox, err = geometryFastBounds(remaining)
+					if err != nil {
+						return nil, err
+					}
+				}
 			}
 		}
 		if len(remaining) != 0 {
-			next = append(next, pdfPaintRegion{source.paint, remaining, source.intent, source.origin})
+			next = append(next, pdfPaintRegion{paint: source.paint, shapes: []pdfGroupShape{{path: remaining, box: remainingBox}}, box: remainingBox, intent: source.intent, origin: source.origin})
 		}
 		result = next
 	}
@@ -217,7 +489,8 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 		return err
 	}
 	var regions []pdfPaintRegion
-	var combined GeometryPath
+	var combined []pdfGroupShape
+	var combinedBox Box
 	var paint *pdfgo.Paint
 	var intent pdfgo.Name
 	var origin pdfObjectOrigin
@@ -284,8 +557,11 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 			} else if !reflect.DeepEqual(clips, path.Style.Clips) {
 				return fmt.Errorf("%w: independently clipped group content", errPDFGroupRaster)
 			} else if color.Alpha != 1 || !reflect.DeepEqual(*paint, color) || intent != path.Style.RenderingIntent {
-				regions = append(regions, pdfPaintRegion{*paint, combined, intent, origin})
-				combined = nil
+				if len(combined) != 0 {
+					regions = append(regions, pdfPaintRegion{paint: *paint, shapes: combined, box: combinedBox, intent: intent, origin: origin})
+					combined = nil
+					combinedBox = Box{}
+				}
 				paint = &color
 				intent = path.Style.RenderingIntent
 				origin = pdfObjectOrigin{sequence: path.Sequence}
@@ -340,12 +616,21 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 				return err
 			}
 			if len(outline) != 0 {
-				if len(combined) == 0 {
-					origin = pdfObjectOrigin{sequence: path.Sequence}
-				} else {
-					origin = origin.merge(pdfObjectOrigin{sequence: path.Sequence})
+				shapes, err := pdfNewGroupShapes(outline)
+				if err != nil {
+					return err
 				}
-				combined = append(combined, outline...)
+				if len(shapes) != 0 {
+					if len(combined) == 0 {
+						origin = pdfObjectOrigin{sequence: path.Sequence}
+					} else {
+						origin = origin.merge(pdfObjectOrigin{sequence: path.Sequence})
+					}
+					for _, shape := range shapes {
+						combinedBox = geometryBoxUnion(combinedBox, shape.box, len(combined) != 0)
+						combined = append(combined, shape)
+					}
+				}
 			}
 		}
 		return nil
@@ -362,13 +647,13 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 		}
 	}
 	if len(combined) != 0 {
-		regions = append(regions, pdfPaintRegion{*paint, combined, intent, origin})
+		regions = append(regions, pdfPaintRegion{paint: *paint, shapes: combined, box: combinedBox, intent: intent, origin: origin})
 	}
 	if len(regions) == 0 {
 		return nil
 	}
 	if !opaque {
-		regions, err = pdfCompositeRegions(geometry, regions)
+		regions, err = pdfCompositeRegions(p.ctx, geometry, regions)
 		if err != nil {
 			return err
 		}
@@ -378,24 +663,31 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 		origin pdfObjectOrigin
 	}
 	emitted := make([]emittedRegion, 0, len(regions))
-	var covered GeometryPath
+	var covered pdfShapeIndex
 	for i := len(regions) - 1; i >= 0; i-- {
 		if err := p.ctx.Err(); err != nil {
 			return err
 		}
 		region := regions[i]
-		visible := region.path
-		if opaque && len(covered) > 0 {
-			visible, err = geometry.Combine(visible, covered, GeometrySubtract)
-			if err != nil {
-				return err
+		var visible GeometryPath
+		if opaque {
+			for _, shape := range region.shapes {
+				if err := p.ctx.Err(); err != nil {
+					return err
+				}
+				part, err := pdfSubtractShape(p.ctx, geometry, shape, &covered)
+				if err != nil {
+					return err
+				}
+				if len(part) != 0 {
+					visible = append(visible, part...)
+				}
 			}
-		}
-		if opaque && i > 0 {
-			covered, err = geometry.Combine(covered, region.path, GeometryUnion)
-			if err != nil {
-				return err
+			if i > 0 {
+				covered.add(region.shapes)
 			}
+		} else {
+			visible = region.flatPath()
 		}
 		if len(visible) == 0 {
 			continue
@@ -792,6 +1084,9 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 		if err != nil {
 			return err
 		}
+		if len(shape) == 0 {
+			return nil
+		}
 		for _, clip := range mark.Style.Clips {
 			if len(clip.Text) != 0 {
 				return &pdfgo.UnsupportedError{Feature: "text-clipped binary mask"}
@@ -812,6 +1107,15 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 			if err != nil {
 				return err
 			}
+			if len(shape) == 0 {
+				return nil
+			}
+		}
+		if len(region) == 0 {
+			if visible {
+				region = shape
+			}
+			return nil
 		}
 		operation := GeometrySubtract
 		if visible {
