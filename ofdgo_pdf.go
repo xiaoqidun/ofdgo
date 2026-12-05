@@ -1088,7 +1088,7 @@ func pdfUsesDefaultBackends(b RenderBackends) bool {
 		sameBackend(b.Raster, def.Raster) &&
 		sameBackend(b.SVG, def.SVG) &&
 		sameBackend(b.PDF, def.PDF) &&
-		sameBackend(b.EPS, def.EPS)
+		sameBackend(b.XPS, def.XPS)
 }
 
 // Format 返回源文档格式标识

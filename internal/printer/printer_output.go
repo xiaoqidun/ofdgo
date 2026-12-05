@@ -17,7 +17,6 @@
 package printer
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -116,19 +115,23 @@ func (s *Server) waitPrepare(prep *jobPrepare) bool {
 	return true
 }
 
-// convertJobToOFD 将接收到的OXPS/XPS/PDF打印流通过ofdgo.Convert转换为OFD文件
+// convertJobToOFD 将接收到的OFD/OXPS/XPS/PDF打印流经ofdgo.Convert校验透传或转换为OFD文件
 // 入参: ctx 转换Context, srcPath 源临时路径, declaredFormat IPP声明格式, dstPath 目标OFD临时路径
 // 返回: int 页数, string 实际源格式, error 转换错误
 func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, dstPath string) (int, string, error) {
-	format, err := resolveInputFormat(srcPath, declaredFormat)
-	if err != nil {
-		return 0, "", err
-	}
 	input, err := ofdgo.OpenFile(ctx, srcPath, ofdgo.InputOptions{})
 	if err != nil {
 		return 0, "", err
 	}
 	defer input.Close()
+	format, err := resolveInputFormat(input, declaredFormat)
+	if err != nil {
+		return 0, "", err
+	}
+	fontMode := ofdgo.FontEmbed
+	if format == ofdgo.FormatOFD {
+		fontMode = ofdgo.FontKeep
+	}
 	outFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return 0, "", err
@@ -137,7 +140,7 @@ func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, d
 		Runtime:      s.options.Runtime,
 		InputFormat:  format,
 		OutputFormat: ofdgo.FormatOFD,
-		FontMode:     ofdgo.FontEmbed,
+		FontMode:     fontMode,
 	})
 	closeErr := outFile.Close()
 	if convertErr != nil {
@@ -149,10 +152,10 @@ func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, d
 	return report.Pages, report.InputFormat, nil
 }
 
-// resolveInputFormat 依据IPP声明与文件魔数解析ofdgo可识别的源文档格式
-// 入参: srcPath 源文件路径, declared IPP声明的MIME格式
+// resolveInputFormat 依据IPP声明与文件内容解析ofdgo可识别的源文档格式
+// 入参: input 已打开的输入源, declared IPP声明的MIME格式
 // 返回: string ofdgo格式标识, error 不支持或读取错误
-func resolveInputFormat(srcPath, declared string) (string, error) {
+func resolveInputFormat(input *ofdgo.Input, declared string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(declared)) {
 	case "application/oxps":
 		return ofdgo.FormatOXPS, nil
@@ -160,25 +163,14 @@ func resolveInputFormat(srcPath, declared string) (string, error) {
 		return ofdgo.FormatXPS, nil
 	case "application/pdf", "application/pclm":
 		return ofdgo.FormatPDF, nil
+	case "application/ofd", "application/vnd.ofd":
+		return ofdgo.FormatOFD, nil
 	}
-	f, err := os.Open(srcPath)
+	detected, err := ofdgo.DetectFormat(input)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("不支持的打印文档格式: %s", declared)
 	}
-	defer f.Close()
-	var head [8]byte
-	n, err := io.ReadFull(f, head[:])
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	sample := head[:n]
-	if bytes.HasPrefix(sample, []byte("%PDF-")) {
-		return ofdgo.FormatPDF, nil
-	}
-	if bytes.HasPrefix(sample, []byte("PK\x03\x04")) {
-		return "", nil
-	}
-	return "", fmt.Errorf("不支持的打印文档格式: %s", declared)
+	return detected, nil
 }
 
 // SanitizeFileName 清洗打印作业名为跨平台安全的无扩展名文档标题

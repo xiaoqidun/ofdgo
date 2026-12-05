@@ -318,7 +318,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	}
 	maps.Copy(next.sharedBackendStates, r.sharedBackendStates)
 	var seenForkers []any
-	for _, candidate := range []any{r.backends.FontResources, r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.EPS, r.backends.XPS} {
+	for _, candidate := range []any{r.backends.FontResources, r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.XPS} {
 		if candidate == nil {
 			continue
 		}

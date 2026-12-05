@@ -810,3 +810,24 @@ func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, 
 	}
 	return result, ctx.Err()
 }
+
+// isJP2Container 判断字节流是否为JP2或JPX容器格式
+// 入参: data 原始图像字节
+// 返回: bool 是否以JPEG2000容器签名开头
+func isJP2Container(data []byte) bool {
+	return len(data) >= 12 && bytes.Equal(data[:12], []byte{0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A})
+}
+
+// isJ2KCodestream 判断字节流是否为原始JPEG2000码流
+// 入参: data 原始图像字节
+// 返回: bool 是否以SOC与SIZ标记开头
+func isJ2KCodestream(data []byte) bool {
+	return len(data) >= 4 && data[0] == 0xFF && data[1] == 0x4F && data[2] == 0xFF && data[3] == 0x51
+}
+
+// isJBIG2File 判断字节流是否为独立JBIG2文件
+// 入参: data 原始图像字节
+// 返回: bool 是否以JBIG2文件魔数开头
+func isJBIG2File(data []byte) bool {
+	return len(data) >= 8 && bytes.Equal(data[:8], []byte{0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A})
+}

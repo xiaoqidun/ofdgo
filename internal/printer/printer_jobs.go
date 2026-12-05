@@ -138,12 +138,12 @@ func (s *Server) resolvePrinterURI(r *http.Request, basePath string) string {
 	return "ipp://" + host + basePath
 }
 
-// isAcceptedDocumentFormat 判断声明的打印文档格式是否被当前纯矢量转换管线支持
+// isAcceptedDocumentFormat 判断声明的打印文档格式是否被当前纯矢量管线支持
 // 入参: format IPP声明的MIME格式
 // 返回: bool 是否允许接收
 func isAcceptedDocumentFormat(format string) bool {
 	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "", "application/oxps", "application/vnd.ms-xpsdocument", "application/pdf", "application/pclm", "application/octet-stream":
+	case "", "application/oxps", "application/vnd.ms-xpsdocument", "application/pdf", "application/ofd", "application/vnd.ofd", "application/pclm", "application/octet-stream":
 		return true
 	default:
 		return false

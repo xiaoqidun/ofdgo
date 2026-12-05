@@ -29,6 +29,12 @@ const maxPatternTiles = 262144
 // OFDCompiler 使用库自有页面语义，字体和几何操作交给当前后端配置
 type OFDCompiler struct{}
 
+// pdfPageScopeNode 链式驻留页面局部资源作用域序列，确保多页并发缓存隔离且不被回收复用
+type pdfPageScopeNode struct {
+	res  *parsedRes
+	prev *pdfPageScopeNode
+}
+
 // semanticStyle 保存已继承的路径颜色、页面描边参数与对象局部描边参数
 type semanticStyle struct {
 	fill, stroke *FillColor

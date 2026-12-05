@@ -17,7 +17,9 @@ package ofdgo
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,10 +28,14 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 	"golang.org/x/image/draw"
 )
@@ -75,7 +81,7 @@ func fillWhiteBackground(img image.Image) image.Image {
 }
 
 // RenderTo 按格式渲染单页，JPEG使用95画质
-// 入参: page 页面内容, writer 输出流, format svg、pdf、eps、xps、oxps、openxps、png、jpg、jpeg或txt
+// 入参: page 页面内容, writer 输出流, format svg、pdf、xps、oxps、openxps、png、jpg、jpeg或txt
 // 返回: error 错误信息
 func (r *Renderer) RenderTo(page *PageContent, writer io.Writer, format string) error {
 	return r.RenderToContext(context.Background(), page, writer, format)
@@ -93,12 +99,11 @@ func rendererUsesDefaultBackends(b RenderBackends) bool {
 		(b.Raster == nil || sameBackend(b.Raster, def.Raster)) &&
 		(b.SVG == nil || sameBackend(b.SVG, def.SVG)) &&
 		(b.PDF == nil || sameBackend(b.PDF, def.PDF)) &&
-		(b.EPS == nil || sameBackend(b.EPS, def.EPS)) &&
 		(b.XPS == nil || sameBackend(b.XPS, def.XPS))
 }
 
 // RenderToContext 按取消Context与格式渲染单页，JPEG使用95画质
-// 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流, format svg、pdf、eps、xps、oxps、openxps、png、jpg、jpeg或txt
+// 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流, format svg、pdf、xps、oxps、openxps、png、jpg、jpeg或txt
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToContext(ctx context.Context, page *PageContent, writer io.Writer, format string) error {
 	if r == nil {
@@ -119,14 +124,14 @@ func (r *Renderer) RenderToContext(ctx context.Context, page *PageContent, write
 
 // RenderToZIP 逐页渲染并写入ZIP，文件编号按总页数补零，出错时调用方应丢弃输出
 // TXT只解析文字提取所需的图元
-// 入参: writer 输出流, format svg、pdf、eps、xps、oxps、openxps、png、jpg、jpeg或txt, indices 零基页面索引，省略则全部，按原页序去重
+// 入参: writer 输出流, format svg、pdf、xps、oxps、openxps、png、jpg、jpeg或txt, indices 零基页面索引，省略则全部，按原页序去重
 // 返回: error 错误信息
 func (r *Renderer) RenderToZIP(writer io.Writer, format string, indices ...int) error {
 	return r.RenderToZIPContext(context.Background(), writer, format, indices...)
 }
 
 // RenderToZIPContext 按取消Context逐页渲染并写入ZIP，文件编号按总页数补零
-// 入参: ctx 取消Context，nil使用后台Context, writer 输出流, format svg、pdf、eps、xps、oxps、openxps、png、jpg、jpeg或txt, indices 零基页面索引，省略则全部，按原页序去重
+// 入参: ctx 取消Context，nil使用后台Context, writer 输出流, format svg、pdf、xps、oxps、openxps、png、jpg、jpeg或txt, indices 零基页面索引，省略则全部，按原页序去重
 // 返回: error 渲染、写入或取消错误
 func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, format string, indices ...int) error {
 	if r == nil {
@@ -258,14 +263,6 @@ func (r *Renderer) RenderToTextContext(ctx context.Context, page *PageContent, w
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var pageCompiler bool
-	switch r.backends.Compiler.(type) {
-	case DefaultBackend, *DefaultBackend:
-		pageCompiler = true
-	}
-	prevContentOnly := r.textContentOnly
-	r.textContentOnly = pageCompiler
-	defer func() { r.textContentOnly = prevContentOnly }()
 	text, err := r.PageTextContext(ctx, page)
 	if err != nil {
 		return err
@@ -575,52 +572,6 @@ func (r *Renderer) RenderToPDFContext(ctx context.Context, page *PageContent, wr
 	return r.renderPDFPagesContext(ctx, pages, writer, nil)
 }
 
-// RenderToEPS 渲染为EPS
-// 入参: page 页面内容, writer 输出流
-// 返回: error 渲染、写入或取消错误
-func (r *Renderer) RenderToEPS(page *PageContent, writer io.Writer) error {
-	return r.RenderToEPSContext(context.Background(), page, writer)
-}
-
-// RenderToEPSContext 按取消Context渲染为EPS
-// 入参: ctx 取消Context，nil使用后台Context, page 页面内容, writer 输出流
-// 返回: error 渲染、写入或取消错误
-func (r *Renderer) RenderToEPSContext(ctx context.Context, page *PageContent, writer io.Writer) error {
-	if r == nil {
-		return fmt.Errorf("renderer is nil")
-	}
-	if writer == nil {
-		return fmt.Errorf("missing output writer")
-	}
-	if page == nil {
-		return fmt.Errorf("page is nil")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := r.compression.Validate(); err != nil {
-		return err
-	}
-	if err := r.compatibility.Validate(); err != nil {
-		return err
-	}
-	if r.backends.EPS == nil {
-		return fmt.Errorf("eps: %w", ErrBackendUnavailable)
-	}
-	prevCtx := r.pageContext
-	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
-	var written int64
-	writer = convertWriter{ctx: ctx, writer: writer, count: &written}
-	if err := r.backends.EPS.RenderEPS(ctx, r, page, writer); err != nil {
-		return err
-	}
-	return ctx.Err()
-}
-
 // RenderToMultiPagePDF 将文档页面导出为多页PDF，仅预读页面区域和资源索引
 // 入参: writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
 // 返回: error 错误信息
@@ -869,8 +820,6 @@ func (r *Renderer) outputRenderer(format string) (string, func(context.Context, 
 		return "pdf", r.RenderToPDFContext, nil
 	case "txt":
 		return "txt", r.RenderToTextContext, nil
-	case "eps":
-		return "eps", r.RenderToEPSContext, nil
 	case "png":
 		return "png", r.RenderToPNGContext, nil
 	case "jpg", "jpeg":
@@ -1160,4 +1109,645 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 		return err
 	}
 	return ctx.Err()
+}
+
+// pdfPageBaseLocKey 按页内容包路径与物理尺寸复用相同静态页面
+type pdfPageBaseLocKey struct {
+	baseLoc string
+	box     Box
+}
+
+// pdfSharedPageRef 记录可跨页直接复用的PDF内容流与资源字典引用
+type pdfSharedPageRef struct {
+	contentRef   pdfgo.Reference
+	resourcesRef pdfgo.Reference
+}
+
+// pdfCompiledPage 保存单页并发渲染与预压缩后的轻量输出结果
+type pdfCompiledPage struct {
+	digest        [32]byte
+	compressed    []byte
+	resources     *codecpdf.ContentResources
+	contentForNav *PageContent
+	err           error
+}
+
+// pdfDeferredPage 保存因含跨页视频或延迟音频需在文档末尾写出的页面字典骨架
+type pdfDeferredPage struct {
+	index int
+	dict  pdfgo.Dictionary
+}
+
+// formatPDFTimeWithZone 按ISO 32000-1日期语法将含时区的时间格式化为PDF日期字符串
+// 入参: t 含时区的时间
+// 返回: string PDF日期字符串
+func formatPDFTimeWithZone(t time.Time) string {
+	_, offset := t.Zone()
+	base := "D:" + t.Format("20060102150405")
+	if offset == 0 {
+		return base + "Z"
+	}
+	sign := '+'
+	if offset < 0 {
+		sign = '-'
+		offset = -offset
+	}
+	hours := offset / 3600
+	mins := (offset % 3600) / 60
+	return fmt.Sprintf("%s%c%02d'%02d'", base, sign, hours, mins)
+}
+
+// formatPDFDate 将OFD或ISO日期文本规范化为PDF标准日期字符串
+// 入参: raw 原始日期文本
+// 返回: string PDF日期字符串, bool 是否解析成功
+func formatPDFDate(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(s, "D:") {
+		if _, err := pdfgo.ParseDate(s); err == nil {
+			return s, true
+		}
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return "D:" + t.Format("20060102"), true
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z07:00", "2006-01-02 15:04:05Z07:00"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return formatPDFTimeWithZone(t), true
+		}
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "20060102150405"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return "D:" + t.Format("20060102150405"), true
+		}
+	}
+	if t, err := time.Parse("20060102", s); err == nil {
+		return "D:" + t.Format("20060102"), true
+	}
+	if t, err := pdfgo.ParseDate(s); err == nil && t.Year() > 0 && t.Year() <= 9999 {
+		return formatPDFTimeWithZone(t), true
+	}
+	return "", false
+}
+
+// buildPDFInfoDict 构造符合PDF标准的文档信息字典
+// 入参: r 渲染器
+// 返回: pdfgo.Dictionary 文档信息字典, error 文本编码错误
+func buildPDFInfoDict(r *Renderer) (pdfgo.Dictionary, error) {
+	var info DocInfo
+	if r.reader != nil {
+		if docInfo, err := r.reader.DocInfo(); err == nil && docInfo != nil {
+			info = *docInfo
+		}
+	}
+	creator := info.Creator
+	if creator == "" {
+		creator = ofdCreator
+	}
+	var kwParts []string
+	for _, kw := range info.Keywords {
+		if trimmed := strings.TrimSpace(kw); trimmed != "" {
+			kwParts = append(kwParts, trimmed)
+		}
+	}
+	keywords := strings.Join(kwParts, ", ")
+	dict := make(pdfgo.Dictionary)
+	for _, field := range []struct {
+		key   pdfgo.Name
+		value string
+	}{{"Title", info.Title}, {"Subject", info.Subject}, {"Author", info.Author}, {"Keywords", keywords}, {"Creator", creator}} {
+		if field.value == "" {
+			continue
+		}
+		encoded, err := pdfgo.EncodeTextString(field.value)
+		if err != nil {
+			return nil, err
+		}
+		dict[field.key] = encoded
+	}
+	dict["Producer"] = pdfgo.String(ofdCreator)
+	if created, ok := formatPDFDate(info.CreationDate); ok {
+		dict["CreationDate"] = pdfgo.String(created)
+	} else {
+		dict["CreationDate"] = pdfgo.String(time.Now().UTC().Format("D:20060102150405Z"))
+	}
+	if modified, ok := formatPDFDate(info.ModDate); ok {
+		dict["ModDate"] = pdfgo.String(modified)
+	}
+	return dict, nil
+}
+
+// compilePDFPage 在独立Goroutine或主Goroutine中完成单页内容读取、单遍内容流生成与Flate预压缩
+// 入参: ctx 取消Context, r 当前工作渲染器, session 共享PDF会话, page 页面描述, checkNav 是否检查页面导航, zw 复用zlib压缩器, zbuf 复用压缩缓冲
+// 返回: pdfCompiledPage 编译结果, *zlib.Writer 复用压缩器
+func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession, page RenderDocumentPage, checkNav bool, zw *zlib.Writer, zbuf *bytes.Buffer) (pdfCompiledPage, *zlib.Writer) {
+	content, err := page.ReadContent(ctx, r.reader)
+	if err != nil {
+		return pdfCompiledPage{err: fmt.Errorf("failed to read page: %w", err)}, zw
+	}
+	pdfOut := newPDFPageRenderer(session, ctx, r, page.Box.W, page.Box.H)
+	renderErr := pdfOut.renderPage(content, !r.transparentBackground)
+	if renderErr != nil {
+		return pdfCompiledPage{err: renderErr}, zw
+	}
+	if pdfOut.imageError != nil {
+		return pdfCompiledPage{err: pdfOut.imageError}, zw
+	}
+	raw := pdfOut.content.Bytes()
+	digest := sha256.Sum256(raw)
+	compressed, zw, err := codecpdf.CompressBytes(zw, zbuf, session.compressLevel, raw)
+	if err != nil {
+		return pdfCompiledPage{err: err}, zw
+	}
+	var navContent *PageContent
+	if checkNav && pageNeedsPDFNavigation(r, content) {
+		navContent = content
+	}
+	return pdfCompiledPage{
+		digest:        digest,
+		compressed:    compressed,
+		resources:     pdfOut.content.Resources(),
+		contentForNav: navContent,
+	}, zw
+}
+
+// commitCompiledPDFPage 按内容摘要与资源签名去重并流式写出单页内容流与资源字典
+// 入参: sw 流式PDF写出器, session 共享PDF会话, res 已编译页面数据
+// 返回: pdfgo.Reference 内容流引用, pdfgo.Reference 资源字典引用, error 写入错误
+func commitCompiledPDFPage(sw *codecpdf.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
+	contentRef, exists := session.contentRefs[res.digest]
+	if !exists {
+		contentRef = sw.AllocRef()
+		if err := sw.WritePreencodedStream(contentRef, pdfgo.Dictionary{"Filter": pdfgo.Name("FlateDecode")}, res.compressed); err != nil {
+			return pdfgo.Reference{}, pdfgo.Reference{}, err
+		}
+		session.contentRefs[res.digest] = contentRef
+	}
+	resRef, err := session.graphics.ResourceDictRef(sw, res.resources)
+	if err != nil {
+		return pdfgo.Reference{}, pdfgo.Reference{}, err
+	}
+	return contentRef, resRef, nil
+}
+
+// pageNeedsPDFNavigation 快速判断页面是否存在动作、带动作模板或页面注释，避免无导航页滞留内存
+// 入参: r 渲染器, page 页面内容
+// 返回: bool 是否需要执行导航收集
+func pageNeedsPDFNavigation(r *Renderer, page *PageContent) bool {
+	if page == nil {
+		return false
+	}
+	if len(page.Actions) > 0 {
+		return true
+	}
+	if len(r.pageActionSources(page)) > 0 {
+		return true
+	}
+	if len(r.pageOpenActionSources(page)) > 0 {
+		return true
+	}
+	if r.renderAnnotations && r.reader != nil {
+		ctx := r.pageContext
+		if ctx == nil {
+			ctx = r.outputContext()
+		}
+		if r.reader.doc != nil || r.reader.ofd != nil {
+			if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+				return true
+			}
+		}
+		if readerMayHavePageAnnotations(r.reader, page.ID) {
+			if annots, err := r.reader.pageAnnotationsContext(ctx, page.ID); err == nil && len(annots) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canReusePDFBaseLoc 判断页面是否不含专属注解与签章，允许按BaseLoc直接跳过读取与渲染
+// 入参: r 渲染器, page 页面描述
+// 返回: bool 是否允许BaseLoc快速复用
+func canReusePDFBaseLoc(r *Renderer, page RenderDocumentPage) bool {
+	if r.OnPageText != nil || page.Source.BaseLoc == "" || page.Content != nil || r.reader == nil {
+		return false
+	}
+	ctx := r.pageContext
+	if ctx == nil {
+		ctx = r.outputContext()
+	}
+	pageID := page.Source.ID
+	if r.renderAnnotations {
+		if r.reader.doc != nil || r.reader.ofd != nil {
+			if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+				return false
+			}
+		}
+		if readerMayHavePageAnnotations(r.reader, pageID) {
+			if annots, err := r.reader.pageAnnotationsContext(ctx, pageID); err != nil || len(annots) > 0 {
+				return false
+			}
+		}
+	}
+	if err := r.reader.ensureSignatureIndexContext(ctx); err != nil {
+		return false
+	}
+	if readerMayHavePageStamps(r.reader, pageID) {
+		if err := r.reader.ensurePageStampsContext(ctx, pageID); err != nil {
+			return false
+		}
+		return len(r.reader.stamps[r.reader.resolveStampPageID(pageID)]) == 0
+	}
+	return true
+}
+
+// RenderPDF 使用原生流式PDF写出器单遍多核并发导出PDF，支持Form复用、内容流去重与恒定内存写出
+// 入参: ctx 取消Context, r 渲染器, pages 页面列表, writer 输出流, progress 页面处理进度
+// 返回: error 错误信息
+func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	if r == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(pages) == 0 {
+		return fmt.Errorf("no pages found")
+	}
+	for i, page := range pages {
+		if !rasterPositive(page.Box.W) || !rasterPositive(page.Box.H) {
+			return fmt.Errorf("invalid PDF page %d size: %g x %g", i+1, page.Box.W, page.Box.H)
+		}
+	}
+	prevCtx, prevCompact := r.pageContext, r.compactStrokes
+	r.pageContext, r.compactStrokes = ctx, true
+	defer func() {
+		r.pageContext, r.compactStrokes = prevCtx, prevCompact
+	}()
+	doc := r.reader.doc
+	navigation := &pdfNavigation{}
+	if !r.printing {
+		var err error
+		navigation, err = newPDFNavigation(r, doc, pages)
+		if err != nil {
+			return err
+		}
+	}
+	compressLevel := zlib.DefaultCompression
+	if r.compression.Mode != CompressionUnchanged {
+		compressLevel = zlib.BestCompression
+	}
+	sw, err := codecpdf.NewStreamWriter(ctx, writer, len(pages), true, compressLevel)
+	if err != nil {
+		return err
+	}
+	session := newPDFStreamSession(sw, r.compression)
+	navWriter := codecpdf.NewNavWriter(sw)
+	if !r.printing && len(navigation.attachments) > 0 {
+		navWriter.ReserveAttachments(slices.Sorted(maps.Keys(navigation.attachments)))
+	}
+	pageGroupRef := sw.AllocRef()
+	if err := sw.WriteObject(pageGroupRef, pdfgo.Dictionary{
+		"Type": pdfgo.Name("Group"),
+		"S":    pdfgo.Name("Transparency"),
+		"I":    pdfgo.Boolean(true),
+		"CS":   pdfgo.Name("DeviceRGB"),
+	}); err != nil {
+		return err
+	}
+	info, err := buildPDFInfoDict(r)
+	if err != nil {
+		return err
+	}
+	workers := 1
+	if len(pages) > 2 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
+		w := conversionWorkers(r.runtime().context(ctx))
+		if w > 1 {
+			workers = min(len(pages)-1, min(w, 8))
+		}
+	}
+	baseLocCache := make(map[pdfPageBaseLocKey]pdfSharedPageRef)
+	var deferredPages []pdfDeferredPage
+	pageRefs := sw.PageRefs()
+	writeSinglePage := func(i int, contentRef, resRef pdfgo.Reference, contentForNav *PageContent) error {
+		if err := session.flushPending(); err != nil {
+			return err
+		}
+		if !r.printing && contentForNav != nil {
+			if err := navigation.addPage(r, i, contentForNav, pages); err != nil {
+				return fmt.Errorf("failed to read page %d navigation: %w", i+1, err)
+			}
+		}
+		pageDict := pdfgo.Dictionary{
+			"Type":      pdfgo.Name("Page"),
+			"Parent":    sw.PageParent(i),
+			"MediaBox":  pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(pages[i].Box.W * codecpdf.PtPerMM), pdfgo.Real(pages[i].Box.H * codecpdf.PtPerMM)},
+			"Resources": resRef,
+			"Group":     pageGroupRef,
+			"Contents":  contentRef,
+		}
+		deferThis := !r.printing && (i == 0 || navigation.hasDeferredMedia())
+		if deferThis {
+			deferredPages = append(deferredPages, pdfDeferredPage{index: i, dict: pageDict})
+		} else {
+			if !r.printing {
+				if links := navigation.pageNavLinks(i, pageRefs); len(links) > 0 {
+					annots, err := navWriter.WritePageLinks(ctx, links)
+					if err != nil {
+						return err
+					}
+					if len(annots) > 0 {
+						pageDict["Annots"] = annots
+					}
+					delete(navigation.Link, i)
+				}
+				if actions := navigation.PageOpen[i]; len(actions) > 0 {
+					act, err := navWriter.BuildActionChain(ctx, pdfNavigationValues(actions, pageRefs))
+					if err != nil {
+						return err
+					}
+					if act != nil {
+						pageDict["AA"] = pdfgo.Dictionary{"O": act}
+					}
+					delete(navigation.PageOpen, i)
+				}
+			}
+			if err := sw.WriteObject(pageRefs[i], pageDict); err != nil {
+				return err
+			}
+		}
+		pages[i].Content = nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if progress != nil {
+			if err := progress(i+1, len(pages)); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	var zw *zlib.Writer
+	var zbuf bytes.Buffer
+	firstRes, nextZW := compilePDFPage(ctx, r, session, pages[0], !r.printing, zw, &zbuf)
+	zw = nextZW
+	if firstRes.err != nil {
+		return fmt.Errorf("failed to render page 1: %w", firstRes.err)
+	}
+	firstContentRef, firstResRef, err := commitCompiledPDFPage(sw, session, firstRes)
+	if err != nil {
+		return err
+	}
+	if firstRes.contentForNav == nil && pages[0].Source.BaseLoc != "" && canReusePDFBaseLoc(r, pages[0]) {
+		baseLocCache[pdfPageBaseLocKey{baseLoc: pages[0].Source.BaseLoc, box: pages[0].Box}] = pdfSharedPageRef{contentRef: firstContentRef, resourcesRef: firstResRef}
+	}
+	if err := writeSinglePage(0, firstContentRef, firstResRef, firstRes.contentForNav); err != nil {
+		return err
+	}
+	var forkedRenderers []*Renderer
+	var cleanupForks []*Renderer
+	defer func() {
+		for _, forked := range cleanupForks {
+			_ = forked.Close()
+		}
+	}()
+	if workers > 1 && len(pages) > 1 {
+		forkedRenderers = make([]*Renderer, 0, workers)
+		for range workers {
+			forked, forkErr := r.Fork(ctx)
+			if forkErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				forkedRenderers = nil
+				break
+			}
+			forked.compactStrokes = true
+			forkedRenderers = append(forkedRenderers, forked)
+			cleanupForks = append(cleanupForks, forked)
+		}
+		if len(forkedRenderers) == 0 {
+			workers = 1
+		}
+	}
+	if len(pages) > 1 && workers == 1 {
+		for i := 1; i < len(pages); i++ {
+			page := pages[i]
+			locKey := pdfPageBaseLocKey{baseLoc: page.Source.BaseLoc, box: page.Box}
+			if canReusePDFBaseLoc(r, page) {
+				if shared, ok := baseLocCache[locKey]; ok {
+					if err := writeSinglePage(i, shared.contentRef, shared.resourcesRef, nil); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			res, nextZW := compilePDFPage(ctx, r, session, page, !r.printing, zw, &zbuf)
+			zw = nextZW
+			if res.err != nil {
+				return fmt.Errorf("failed to render page %d: %w", i+1, res.err)
+			}
+			contentRef, resRef, err := commitCompiledPDFPage(sw, session, res)
+			if err != nil {
+				return err
+			}
+			if res.contentForNav == nil && page.Source.BaseLoc != "" && canReusePDFBaseLoc(r, page) {
+				baseLocCache[locKey] = pdfSharedPageRef{contentRef: contentRef, resourcesRef: resRef}
+			}
+			if err := writeSinglePage(i, contentRef, resRef, res.contentForNav); err != nil {
+				return err
+			}
+		}
+	} else if len(pages) > 1 {
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
+		remaining := len(pages) - 1
+		window := min(remaining, len(forkedRenderers)*2)
+		jobs := make(chan int, window)
+		slots := make([]chan pdfCompiledPage, window)
+		for k := range window {
+			slots[k] = make(chan pdfCompiledPage, 1)
+		}
+		var wg sync.WaitGroup
+		for _, forked := range forkedRenderers {
+			wg.Add(1)
+			go func(workerRenderer *Renderer) {
+				defer wg.Done()
+				var workerZW *zlib.Writer
+				var workerZBuf bytes.Buffer
+				for idx := range jobs {
+					if workerCtx.Err() != nil {
+						slots[(idx-1)%window] <- pdfCompiledPage{err: workerCtx.Err()}
+						continue
+					}
+					res, nextZW := compilePDFPage(workerCtx, workerRenderer, session, pages[idx], !r.printing, workerZW, &workerZBuf)
+					workerZW = nextZW
+					slots[(idx-1)%window] <- res
+				}
+			}(forked)
+		}
+		nextSend := 1
+		for nextSend <= window {
+			jobs <- nextSend
+			nextSend++
+		}
+		var closeJobsOnce sync.Once
+		closeJobs := func() {
+			closeJobsOnce.Do(func() {
+				close(jobs)
+			})
+		}
+		stopWorkers := func() {
+			cancelWorkers()
+			closeJobs()
+			wg.Wait()
+		}
+		var loopErr error
+		for i := 1; i < len(pages); i++ {
+			res := <-slots[(i-1)%window]
+			if res.err != nil {
+				loopErr = fmt.Errorf("failed to render page %d: %w", i+1, res.err)
+			} else {
+				if nextSend < len(pages) {
+					jobs <- nextSend
+					nextSend++
+				}
+				contentRef, resRef, err := commitCompiledPDFPage(sw, session, res)
+				if err != nil {
+					loopErr = err
+				} else if err := writeSinglePage(i, contentRef, resRef, res.contentForNav); err != nil {
+					loopErr = err
+				}
+			}
+			if loopErr != nil {
+				cancelWorkers()
+				closeJobs()
+				for k := i + 1; k < nextSend; k++ {
+					<-slots[(k-1)%window]
+				}
+				break
+			}
+		}
+		stopWorkers()
+		if loopErr != nil {
+			return loopErr
+		}
+	}
+	if err := session.flushPending(); err != nil {
+		return err
+	}
+	fontWorkers := 1
+	if r.reader != nil {
+		fontWorkers = max(1, conversionWorkers(r.runtime().context(ctx)))
+	}
+	if err := session.fonts.WriteAll(ctx, sw, fontWorkers); err != nil {
+		return err
+	}
+	catalog := make(pdfgo.Dictionary)
+	if !r.printing {
+		if doc != nil {
+			if err := navigation.addOutlines(doc.Outlines.OutlineElem, 0, navigation.bookmarks, navigation.pageIndex, pages); err != nil {
+				return err
+			}
+		}
+		var navOpts pdfgo.RewriteOptions
+		if err := navigation.writeAttachments(ctx, &navOpts); err != nil {
+			return err
+		}
+		if err := navigation.loadAudio(ctx); err != nil {
+			return err
+		}
+		if err := navigation.writeVideo(ctx, pageRefs, &navOpts); err != nil {
+			return err
+		}
+		if len(navOpts.Attachments) > 0 {
+			efTree, err := navWriter.WriteAttachments(ctx, navOpts.Attachments)
+			if err != nil {
+				return err
+			}
+			if len(efTree) > 0 {
+				catalog["Names"] = pdfgo.Dictionary{"EmbeddedFiles": efTree}
+			}
+		}
+		screensByPage := make(map[int][]*pdfgo.ScreenAnnotation)
+		if len(navOpts.ScreenAnnotations) > 0 {
+			refToIdx := make(map[pdfgo.Reference]int, len(pageRefs))
+			for idx, ref := range pageRefs {
+				refToIdx[ref] = idx
+			}
+			for ref, list := range navOpts.ScreenAnnotations {
+				if idx, ok := refToIdx[ref]; ok {
+					screensByPage[idx] = list
+				}
+			}
+			navWriter.ReserveScreenAnnotations(screensByPage)
+		}
+		for _, dp := range deferredPages {
+			var annots pdfgo.Array
+			if links := navigation.pageNavLinks(dp.index, pageRefs); len(links) > 0 {
+				linkRefs, err := navWriter.WritePageLinks(ctx, links)
+				if err != nil {
+					return err
+				}
+				annots = append(annots, linkRefs...)
+			}
+			if screens := screensByPage[dp.index]; len(screens) > 0 {
+				screenRefs, err := navWriter.WriteScreenAnnotations(ctx, pageRefs[dp.index], screens)
+				if err != nil {
+					return err
+				}
+				annots = append(annots, screenRefs...)
+			}
+			if len(annots) > 0 {
+				dp.dict["Annots"] = annots
+			}
+			if actions := navigation.PageOpen[dp.index]; len(actions) > 0 {
+				act, err := navWriter.BuildActionChain(ctx, pdfNavigationValues(actions, pageRefs))
+				if err != nil {
+					return err
+				}
+				if act != nil {
+					dp.dict["AA"] = pdfgo.Dictionary{"O": act}
+				}
+			}
+			if err := sw.WriteObject(pageRefs[dp.index], dp.dict); err != nil {
+				return err
+			}
+		}
+		if len(navigation.Outline) > 0 {
+			outlines := make([]codecpdf.NavOutline, len(navigation.Outline))
+			for i, item := range navigation.Outline {
+				outlines[i] = codecpdf.NavOutline{
+					Title:     item.Name,
+					Level:     item.Level,
+					Collapsed: !item.Expanded,
+					Actions:   pdfNavigationValues(item.Actions, pageRefs),
+				}
+			}
+			outlineRef, ok, err := navWriter.WriteOutlines(ctx, outlines)
+			if err != nil {
+				return err
+			}
+			if ok {
+				catalog["Outlines"] = outlineRef
+			}
+		}
+		if len(navigation.Open) > 0 {
+			act, err := navWriter.BuildActionChain(ctx, pdfNavigationValues(navigation.Open, pageRefs))
+			if err != nil {
+				return err
+			}
+			if act != nil {
+				catalog["OpenAction"] = act
+			}
+		}
+	}
+	return sw.Finish(catalog, info)
 }

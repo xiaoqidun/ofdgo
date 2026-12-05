@@ -100,3 +100,25 @@ func (f FontFile) MissingGlyphs(index int, text string) (string, error) {
 	}
 	return basefont.MissingGlyphs(data, text)
 }
+
+// decodeFontContainer 展开字体封装，保留原始OpenType表及CFF2轮廓
+// 入参: data 字体文件
+// 返回: []byte OpenType数据, error 格式错误
+func decodeFontContainer(data []byte) ([]byte, error) {
+	if len(data) < 12 {
+		return nil, fmt.Errorf("invalid font header")
+	}
+	switch string(data[:4]) {
+	case "\x00\x01\x00\x00", "OTTO", "true", "ttcf":
+		return data, nil
+	case "wOFF":
+		return basefont.DecodeWOFF(data)
+	case "wOF2":
+		decoded, handled, err := basefont.DecodeWOFF2(data)
+		if handled {
+			return decoded, err
+		}
+		return nil, fmt.Errorf("unsupported WOFF2 font collection")
+	}
+	return nil, fmt.Errorf("unsupported font container")
+}

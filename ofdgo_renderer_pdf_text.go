@@ -15,16 +15,144 @@
 package ofdgo
 
 import (
+	"archive/zip"
+	"bytes"
+	"compress/zlib"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
 	"image/color"
 	"math"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/tdewolff/canvas"
-	canvastext "github.com/tdewolff/canvas/text"
+	"github.com/xiaoqidun/gfxgo"
+	"github.com/xiaoqidun/j2kgo"
+	"github.com/xiaoqidun/jbig2"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
+	"github.com/xiaoqidun/pdfgo"
 )
+
+// ptPerMM 为毫米转换为排版点的比例
+const ptPerMM = 72.0 / 25.4
+
+// pdfRendererCtxKey 用于在页面渲染Context中传递当前PDF渲染器
+type pdfRendererCtxKey struct{}
+
+// pdfRawCacheKey 按只读底层源与规范化包路径跨派生阅读器复用原始图像流缓存
+type pdfRawCacheKey struct {
+	archiveID uint64
+	zip       *zip.Reader
+	encrypted *encryptedPackageSource
+	memPtr    *byte
+	memLen    int
+	reader    *Reader
+	path      string
+}
+
+// pdfImageCacheKey 按图像来源键、降采样目标尺寸与插值模式复用PDF图像XObject
+type pdfImageCacheKey struct {
+	key         any
+	target      image.Point
+	interpolate int8
+}
+
+// pdfTemplateFormKey 按模板页、页面尺寸、视口偏移、打印模式与高清替代策略复用PDF模板Form
+type pdfTemplateFormKey struct {
+	template      *PageContent
+	width         float64
+	height        float64
+	offsetX       float64
+	offsetY       float64
+	printing      bool
+	printContents string
+	highRes       bool
+}
+
+// pdfStampFormKey 按印章OFD内容摘要、打印配置、注释开关、分辨率档位、页面缩放与非标准兼容选项复用PDF印章Form集合
+type pdfStampFormKey struct {
+	digest           [32]byte
+	printing         bool
+	printContents    string
+	annotations      bool
+	highRes          bool
+	scaleStep        int
+	ignorePathCase   bool
+	relaxMask        bool
+	transparentWhite bool
+	group            bool
+}
+
+// pdfCompositeFormKey 按复合图元定义、页面资源作用域、图案页变换、打印模式、分辨率、缩放档位与透明组隔离复用PDF Form
+type pdfCompositeFormKey struct {
+	unit           *CompositeGraphicUnit
+	pageScope      *pdfPageScopeNode
+	hasPatternPage bool
+	patternPage    [6]float64
+	printing       bool
+	printContents  string
+	highRes        bool
+	scaleStep      int
+	group          bool
+}
+
+// pdfEncodedImageEntry 保存并发去重编码后的PDF图像XObject待写出状态
+type pdfEncodedImageEntry struct {
+	done     chan struct{}
+	name     pdfgo.Name
+	ref      pdfgo.Reference
+	smaskRef pdfgo.Reference
+	encoded  codecpdf.EncodedImageStream
+	err      error
+}
+
+// pdfFormEntry 保存并发去重编译后的PDF Form XObject待写出状态
+type pdfFormEntry struct {
+	done              chan struct{}
+	waitingOn         *pdfFormEntry
+	finished          bool
+	name              pdfgo.Name
+	ref               pdfgo.Reference
+	width             float64
+	height            float64
+	transparencyGroup bool
+	resources         *codecpdf.ContentResources
+	data              []byte
+	compressed        bool
+	err               error
+}
+
+// pdfStampPageForm 保存单页OFD印章编译后的Form引用及原始物理尺寸
+type pdfStampPageForm struct {
+	name   pdfgo.Name
+	ref    pdfgo.Reference
+	width  float64
+	height float64
+}
+
+// pdfStampFormGroup 保存整枚OFD印章的多页Form缓存项
+type pdfStampFormGroup struct {
+	done  chan struct{}
+	forms []pdfStampPageForm
+	err   error
+}
+
+// pdfFontSourceKey 按字体字节摘要与声明样式去重缓存PDF输出字体来源
+type pdfFontSourceKey struct {
+	digest [32]byte
+	bold   bool
+	italic bool
+}
 
 // pdfGlyphItem 保存同基线批量输出的单个字形及局部横坐标
 type pdfGlyphItem struct {
@@ -33,43 +161,2141 @@ type pdfGlyphItem struct {
 	x     float64
 }
 
-// pdfOpaqueSolidColor 提取用于Tr=2伪粗体描边的不透明纯色，非纯色或半透明返回false
-// 入参: paint 填充画刷
-// 返回: color.RGBA 填充颜色, bool 是否为不透明纯色
-func pdfOpaqueSolidColor(paint any) (color.RGBA, bool) {
-	c, ok := paint.(color.Color)
-	if !ok || c == nil {
-		return color.RGBA{}, false
-	}
-	r, g, b, a := c.RGBA()
-	if a != 0xFFFF {
-		return color.RGBA{}, false
-	}
-	return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: 255}, true
+// pdfStreamSession 管理整份PDF输出期间并发安全的共享字体、图像、Form及图形资源表
+type pdfStreamSession struct {
+	writer        *codecpdf.StreamWriter
+	compression   CompressionOptions
+	compress      bool
+	compressLevel int
+	fonts         *codecpdf.FontRegistry
+	graphics      *codecpdf.GraphicResourceRegistry
+	fontMu        sync.Mutex
+	fontSources   map[pdfFontSourceKey]*codecpdf.FontSource
+	rawMu         sync.Mutex
+	rawCache      map[pdfRawCacheKey]*pdfRawImage
+	rawDigest     map[[32]byte]*pdfRawImage
+	imgMu         sync.Mutex
+	imgEntries    map[pdfImageCacheKey]*pdfEncodedImageEntry
+	imgSeq        int
+	imgUniqueSeq  atomic.Uint64
+	pendingImages []*pdfEncodedImageEntry
+	formMu        sync.Mutex
+	formSeq       int
+	templateForms map[pdfTemplateFormKey]*pdfFormEntry
+	stampForms    map[pdfStampFormKey]*pdfStampFormGroup
+	compForms     map[pdfCompositeFormKey]*pdfFormEntry
+	pageScopes    map[pdfPageScopeNode]*pdfPageScopeNode
+	pendingForms  []*pdfFormEntry
+	contentRefs   map[[32]byte]pdfgo.Reference
 }
 
-// pdfSolidColor 提取任意透明度纯色的预乘RGBA值，非纯色返回false
-// 入参: paint 绘制画刷
-// 返回: color.RGBA 预乘颜色, bool 是否为纯色
-func pdfSolidColor(paint any) (color.RGBA, bool) {
-	c, ok := paint.(color.Color)
-	if !ok || c == nil {
-		return color.RGBA{}, false
+// pdfRenderer PDF单遍流式页面与Form渲染器，直接实现原生PageVisitor与Form复用协议
+type pdfRenderer struct {
+	session           *pdfStreamSession
+	ctx               context.Context
+	renderer          *Renderer
+	geometry          GeometryBackend
+	activeComp        *pdfFormEntry
+	width             float64
+	height            float64
+	content           *codecpdf.ContentBuilder
+	contentStack      []*codecpdf.ContentBuilder
+	sizeStack         [][2]float64
+	groupAlphas       []uint8
+	glyphUnicode      map[*codecpdf.FontSource]map[uint16]rune
+	imageScale        float64
+	imageError        error
+	pattern           bool
+	patternReferences map[*Pattern]bool
+	patternPage       *Matrix
+	text              PageText
+}
+
+// pdfRawImage 封装可直通写入PDF的JPEG、JPX或JBIG2原始图像流
+type pdfRawImage struct {
+	raw *codecpdf.RawImage
+}
+
+// pdfFlipY 返回将OFD左上角原点页面坐标映射到PDF左下角原点毫米坐标的反射矩阵
+// 入参: height 页面或表单高度(毫米)
+// 返回: gfxgo.Matrix 反射变换矩阵
+func pdfFlipY(height float64) gfxgo.Matrix {
+	return gfxgo.Affine(1, 0, 0, -1, 0, height)
+}
+
+// pdfGeometryClipPath 将OFD页面坐标裁剪路径转换为PDF左下角原点毫米坐标路径
+// 入参: clip 页面坐标裁剪路径, height 页面高度(毫米)
+// 返回: gfxgo.Path PDF坐标裁剪路径, error 路径校验错误
+func pdfGeometryClipPath(clip *GeometryPath, height float64) (gfxgo.Path, error) {
+	if clip == nil || len(*clip) == 0 {
+		return gfxgo.Path{}, nil
 	}
-	return color.RGBAModel.Convert(c).(color.RGBA), true
+	gp, err := geometryToGfxPath(*clip)
+	if err != nil {
+		return gfxgo.Path{}, err
+	}
+	return gp.Transform(pdfFlipY(height)), nil
+}
+
+// newPDFStreamSession 创建支持多核并发资源登记的PDF流式写出共享会话
+// 入参: writer 流式PDF写出器, compression 压缩选项
+// 返回: *pdfStreamSession 共享会话实例
+func newPDFStreamSession(writer *codecpdf.StreamWriter, compression CompressionOptions) *pdfStreamSession {
+	level := zlib.DefaultCompression
+	if compression.Mode != CompressionUnchanged {
+		level = zlib.BestCompression
+	}
+	s := &pdfStreamSession{
+		writer:        writer,
+		compression:   compression,
+		compress:      true,
+		compressLevel: level,
+		fontSources:   make(map[pdfFontSourceKey]*codecpdf.FontSource),
+		rawCache:      make(map[pdfRawCacheKey]*pdfRawImage),
+		rawDigest:     make(map[[32]byte]*pdfRawImage),
+		imgEntries:    make(map[pdfImageCacheKey]*pdfEncodedImageEntry),
+		templateForms: make(map[pdfTemplateFormKey]*pdfFormEntry),
+		stampForms:    make(map[pdfStampFormKey]*pdfStampFormGroup),
+		compForms:     make(map[pdfCompositeFormKey]*pdfFormEntry),
+		pageScopes:    make(map[pdfPageScopeNode]*pdfPageScopeNode),
+		contentRefs:   make(map[[32]byte]pdfgo.Reference),
+	}
+	s.fonts = codecpdf.NewFontRegistry(writer.AllocRef, true, true, level)
+	s.graphics = codecpdf.NewGraphicResourceRegistry(writer.AllocRef)
+	return s
+}
+
+// newPDFPageRenderer 为单页创建独占的流式PDF渲染器
+// 入参: session 共享PDF会话, ctx 取消Context, r 渲染器, width 页面宽度(毫米), height 页面高度(毫米)
+// 返回: *pdfRenderer 页面渲染器
+func newPDFPageRenderer(session *pdfStreamSession, ctx context.Context, r *Renderer, width, height float64) *pdfRenderer {
+	geom, _ := r.Geometry()
+	return &pdfRenderer{
+		session:  session,
+		ctx:      ctx,
+		renderer: r,
+		geometry: geom,
+		width:    width,
+		height:   height,
+		content:  codecpdf.NewContentBuilder(session),
+	}
+}
+
+// newPDFFormRenderer 为PDF Form XObject创建独占的流式渲染器
+// 入参: session 共享PDF会话, ctx 取消Context, r 渲染器, width 表单宽度(毫米), height 表单高度(毫米)
+// 返回: *pdfRenderer 表单渲染器
+func newPDFFormRenderer(session *pdfStreamSession, ctx context.Context, r *Renderer, width, height float64) *pdfRenderer {
+	geom, _ := r.Geometry()
+	return &pdfRenderer{
+		session:  session,
+		ctx:      ctx,
+		renderer: r,
+		geometry: geom,
+		width:    width,
+		height:   height,
+		content:  codecpdf.NewFormContentBuilder(session),
+	}
+}
+
+// renderPage 渲染整页内容至当前PDF内容流构建器
+// 入参: page 页面内容, fillWhite 是否填充白底
+// 返回: error 渲染错误
+func (p *pdfRenderer) renderPage(page *PageContent, fillWhite bool) error {
+	if p.geometry == nil {
+		geom, err := p.renderer.Geometry()
+		if err != nil {
+			return err
+		}
+		p.geometry = geom
+	}
+	if box, err := p.renderer.PageBoxContext(p.ctx, page); err == nil && (box.X != 0 || box.Y != 0) {
+		shift := TranslationMatrix(-box.X, -box.Y)
+		p.patternPage = &shift
+	}
+	if fillWhite {
+		var b gfxgo.PathBuilder
+		b.AddRect(gfxgo.RectXYWH(0, 0, p.width, p.height))
+		p.content.RenderPath(b.Build(), codecpdf.PathStyle{
+			Fill:     gfxgo.Solid(gfxgo.White),
+			HasFill:  true,
+			FillRule: gfxgo.FillNonZero,
+		}, pdfFlipY(p.height))
+	}
+	prevCtx := p.renderer.pageContext
+	p.renderer.pageContext = context.WithValue(p.ctx, pdfRendererCtxKey{}, p)
+	defer func() { p.renderer.pageContext = prevCtx }()
+	if err := p.renderer.WalkPageContext(p.ctx, page, p); err != nil {
+		return err
+	}
+	if p.imageError != nil {
+		return p.imageError
+	}
+	if p.renderer.OnPageText != nil {
+		p.renderer.OnPageText(page, &p.text)
+	}
+	return nil
+}
+
+// FontResource 实现ContentResourceSink，登记或复用PDF输出字体
+// 入参: font 字体来源, vertical 是否竖排
+// 返回: pdfgo.Name 资源名, pdfgo.Reference 对象引用, *codecpdf.FontEntry 字体项
+func (s *pdfStreamSession) FontResource(font *codecpdf.FontSource, vertical bool) (pdfgo.Name, pdfgo.Reference, *codecpdf.FontEntry) {
+	return s.fonts.Register(font, vertical)
+}
+
+// OpacityGS 实现ContentResourceSink，登记或复用透明度ExtGState资源
+// 入参: alpha 八位透明度
+// 返回: pdfgo.Name 状态名, pdfgo.Reference 对象引用
+func (s *pdfStreamSession) OpacityGS(alpha uint8) (pdfgo.Name, pdfgo.Reference) {
+	return s.graphics.OpacityGS(alpha)
+}
+
+// OpacityPairGS 实现ContentResourceSink，登记或复用独立填充与描边透明度ExtGState资源
+// 入参: fillAlpha 填充透明度, strokeAlpha 描边透明度
+// 返回: pdfgo.Name 状态名, pdfgo.Reference 对象引用
+func (s *pdfStreamSession) OpacityPairGS(fillAlpha, strokeAlpha uint8) (pdfgo.Name, pdfgo.Reference) {
+	return s.graphics.OpacityPairGS(fillAlpha, strokeAlpha)
+}
+
+// StandardType1Font 实现ContentResourceSink，登记或复用标准Type1字体资源
+// 入参: baseFont 标准字体名
+// 返回: pdfgo.Name 字体资源名, pdfgo.Reference 对象引用
+func (s *pdfStreamSession) StandardType1Font(baseFont string) (pdfgo.Name, pdfgo.Reference) {
+	return s.graphics.StandardType1Font(baseFont)
+}
+
+// ShadingPattern 实现ContentResourceSink，登记或复用渐变Pattern资源
+// 入参: paint 渐变着色器, m 变换矩阵
+// 返回: pdfgo.Name Pattern名, pdfgo.Reference 对象引用
+func (s *pdfStreamSession) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pdfgo.Name, pdfgo.Reference) {
+	return s.graphics.ShadingPattern(paint, m)
+}
+
+// fontSource 按字节摘要与声明样式并发安全地解析并缓存PDF输出字体来源
+// 入参: prepared 已准备字体, def 可选字体定义
+// 返回: *codecpdf.FontSource 字体来源, error 解析错误
+func (s *pdfStreamSession) fontSource(prepared *PreparedFont, def *Font) (*codecpdf.FontSource, error) {
+	if prepared == nil || len(prepared.Data) == 0 {
+		return nil, fmt.Errorf("empty font data")
+	}
+	bold, italic := false, false
+	name := ""
+	if def != nil {
+		bold, italic = def.Bold, def.Italic
+		name = def.FontName
+		if name == "" {
+			name = def.FamilyName
+		}
+	}
+	digest := prepared.digest
+	if digest == ([32]byte{}) {
+		digest = sha256.Sum256(prepared.Data)
+	}
+	key := pdfFontSourceKey{digest: digest, bold: bold, italic: italic}
+	s.fontMu.Lock()
+	if cached, ok := s.fontSources[key]; ok {
+		s.fontMu.Unlock()
+		return cached, nil
+	}
+	s.fontMu.Unlock()
+	src, err := codecpdf.NewFontSource(name, prepared.Data, bold, italic)
+	if err != nil {
+		return nil, err
+	}
+	src.Digest = digest
+	s.fontMu.Lock()
+	defer s.fontMu.Unlock()
+	if existing, ok := s.fontSources[key]; ok {
+		return existing, nil
+	}
+	s.fontSources[key] = src
+	return src, nil
+}
+
+// registerImage 线程安全地按去重键并发编码单张PDF图像，首次编码完成后进入待写出队列
+// 入参: ctx 取消Context, img 图像, rawPass 可选直通原始流, imageKey 可选外部去重键, target 目标降采样尺寸, interpolate 可选插值开关
+// 返回: pdfgo.Name XObject资源名, pdfgo.Reference 对象引用, error 编码错误
+func (s *pdfStreamSession) registerImage(ctx context.Context, img image.Image, rawPass *codecpdf.RawImage, imageKey any, target image.Point, interpolate *bool) (pdfgo.Name, pdfgo.Reference, error) {
+	unwrapped := unwrapEncodedImage(img)
+	var dedupKey any
+	if rawPass != nil && rawPass.Key != nil {
+		dedupKey = rawPass.Key
+	} else if imageKey != nil {
+		dedupKey = imageKey
+	} else if unwrapped != nil && reflect.TypeOf(unwrapped).Comparable() {
+		dedupKey = unwrapped
+	} else {
+		dedupKey = s.imgUniqueSeq.Add(1)
+	}
+	var interpKey int8
+	if interpolate != nil {
+		if *interpolate {
+			interpKey = 1
+		} else {
+			interpKey = -1
+		}
+	}
+	cacheKey := pdfImageCacheKey{key: dedupKey, target: target, interpolate: interpKey}
+	s.imgMu.Lock()
+	if existing, ok := s.imgEntries[cacheKey]; ok {
+		s.imgMu.Unlock()
+		select {
+		case <-pdfContextDone(ctx):
+			return "", pdfgo.Reference{}, pdfContextErr(ctx)
+		case <-existing.done:
+			return existing.name, existing.ref, existing.err
+		}
+	}
+	entry := &pdfEncodedImageEntry{
+		done: make(chan struct{}),
+		name: pdfgo.Name("Im" + strconv.Itoa(s.imgSeq)),
+		ref:  s.writer.AllocRef(),
+	}
+	s.imgSeq++
+	s.imgEntries[cacheKey] = entry
+	s.imgMu.Unlock()
+	completed := false
+	var err error
+	defer func() {
+		if !completed {
+			entry.err = fmt.Errorf("PDF image encoding aborted")
+		}
+		if !completed || isPDFCancelError(ctx, err) {
+			s.imgMu.Lock()
+			if s.imgEntries[cacheKey] == entry {
+				delete(s.imgEntries, cacheKey)
+			}
+			s.imgMu.Unlock()
+		}
+		close(entry.done)
+	}()
+	var encoded codecpdf.EncodedImageStream
+	if rawPass != nil {
+		rawCopy := *rawPass
+		rawCopy.Interpolate = interpolate
+		encoded, err = codecpdf.EncodeRawImageStream(ctx, &rawCopy, s.compression.pdfOptions(), target)
+	} else {
+		encoded, err = codecpdf.EncodePDFImageStreamInterpolate(ctx, unwrapped, s.compression.pdfOptions(), target, s.compressLevel, interpolate)
+	}
+	if err == nil && len(encoded.SMaskData) > 0 {
+		entry.smaskRef = s.writer.AllocRef()
+		encoded.Dict["SMask"] = entry.smaskRef
+	}
+	entry.encoded = encoded
+	entry.err = err
+	if err == nil {
+		s.imgMu.Lock()
+		s.pendingImages = append(s.pendingImages, entry)
+		s.imgMu.Unlock()
+	}
+	completed = true
+	return entry.name, entry.ref, err
+}
+
+// allocFormNameRef 线程安全地分配新的Form XObject资源名与间接引用
+// 返回: pdfgo.Name Form名称, pdfgo.Reference 对象引用
+func (s *pdfStreamSession) allocFormNameRef() (pdfgo.Name, pdfgo.Reference) {
+	s.formMu.Lock()
+	name := pdfgo.Name("Fm" + strconv.Itoa(s.formSeq))
+	s.formSeq++
+	s.formMu.Unlock()
+	return name, s.writer.AllocRef()
+}
+
+// allocFormNameRefUnlocked 在已持有formMu时分配Form资源名与间接对象引用
+// 返回: pdfgo.Name Form名称, pdfgo.Reference 对象引用
+func (s *pdfStreamSession) allocFormNameRefUnlocked() (pdfgo.Name, pdfgo.Reference) {
+	name := pdfgo.Name("Fm" + strconv.Itoa(s.formSeq))
+	s.formSeq++
+	return name, s.writer.AllocRef()
+}
+
+// enqueueForm 将已完成编译压缩的Form XObject加入主Goroutine待写出队列
+// 入参: entry Form缓存项
+func (s *pdfStreamSession) enqueueForm(entry *pdfFormEntry) {
+	s.formMu.Lock()
+	s.pendingForms = append(s.pendingForms, entry)
+	s.formMu.Unlock()
+}
+
+// internPageScopeUnlocked 在formMu持锁期间驻留页面局部资源序列，返回唯一作用域节点
+// 入参: res 页面局部资源列表
+// 返回: *pdfPageScopeNode 唯一作用域节点
+func (s *pdfStreamSession) internPageScopeUnlocked(res []*parsedRes) *pdfPageScopeNode {
+	var cur *pdfPageScopeNode
+	for _, item := range res {
+		if item == nil {
+			continue
+		}
+		k := pdfPageScopeNode{res: item, prev: cur}
+		if existing, ok := s.pageScopes[k]; ok {
+			cur = existing
+			continue
+		}
+		node := &pdfPageScopeNode{res: item, prev: cur}
+		s.pageScopes[k] = node
+		cur = node
+	}
+	return cur
+}
+
+// flushPending 在主Goroutine中流式写出所有新增图形字典、图像流与Form流并立即释放其内存缓冲
+// 返回: error 写入错误
+func (s *pdfStreamSession) flushPending() error {
+	if err := s.graphics.FlushPending(s.writer); err != nil {
+		return err
+	}
+	s.imgMu.Lock()
+	imgs := s.pendingImages
+	s.pendingImages = nil
+	s.imgMu.Unlock()
+	for _, entry := range imgs {
+		if len(entry.encoded.SMaskData) > 0 {
+			if err := s.writer.WritePreencodedStream(entry.smaskRef, entry.encoded.SMaskDict, entry.encoded.SMaskData); err != nil {
+				return err
+			}
+			entry.encoded.SMaskData = nil
+			entry.encoded.SMaskDict = nil
+		}
+		if err := s.writer.WritePreencodedStream(entry.ref, entry.encoded.Dict, entry.encoded.Data); err != nil {
+			return err
+		}
+		entry.encoded.Data = nil
+		entry.encoded.Dict = nil
+	}
+	s.formMu.Lock()
+	forms := s.pendingForms
+	s.pendingForms = nil
+	s.formMu.Unlock()
+	for _, form := range forms {
+		resRef, err := s.graphics.ResourceDictRef(s.writer, form.resources)
+		if err != nil {
+			return err
+		}
+		dict := codecpdf.FormXObjectDict(form.width, form.height, resRef, form.transparencyGroup)
+		if form.compressed {
+			dict["Filter"] = pdfgo.Name("FlateDecode")
+			if err := s.writer.WritePreencodedStream(form.ref, dict, form.data); err != nil {
+				return err
+			}
+		} else {
+			if err := s.writer.WriteStream(form.ref, dict, form.data, true); err != nil {
+				return err
+			}
+		}
+		form.data = nil
+		form.resources = nil
+	}
+	return nil
+}
+
+// pushForm 压栈切换到一个独立Form XObject内容流构建状态
+// 入参: width 表单宽度(毫米), height 表单高度(毫米)
+func (p *pdfRenderer) pushForm(width, height float64) {
+	p.contentStack = append(p.contentStack, p.content)
+	p.sizeStack = append(p.sizeStack, [2]float64{p.width, p.height})
+	p.content = codecpdf.NewFormContentBuilder(p.session)
+	p.width, p.height = width, height
+}
+
+// popForm 弹出当前Form构建状态，压缩其内容流并恢复父级内容流构建状态
+// 入参: transparencyGroup 是否作为隔离透明组Form
+// 返回: *pdfFormEntry 编译后的Form对象, error 压缩错误
+func (p *pdfRenderer) popForm(transparencyGroup bool) (*pdfFormEntry, error) {
+	builder := p.content
+	w, h := p.width, p.height
+	top := len(p.contentStack) - 1
+	p.content = p.contentStack[top]
+	p.contentStack = p.contentStack[:top]
+	p.width, p.height = p.sizeStack[top][0], p.sizeStack[top][1]
+	p.sizeStack = p.sizeStack[:top]
+	raw := builder.Bytes()
+	data := raw
+	compressed := false
+	if p.session.compress {
+		comp, _, err := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+		if err != nil {
+			return nil, err
+		}
+		data = comp
+		compressed = true
+	}
+	name, ref := p.session.allocFormNameRef()
+	return &pdfFormEntry{
+		name:              name,
+		ref:               ref,
+		width:             w,
+		height:            h,
+		transparencyGroup: transparencyGroup,
+		resources:         builder.Resources(),
+		data:              data,
+		compressed:        compressed,
+	}, nil
+}
+
+// BeginTransparencyGroup 开启PDF原生隔离透明组Form构建状态
+// 入参: alpha 透明组整体不透明度
+// 返回: bool 是否开启成功
+func (p *pdfRenderer) BeginTransparencyGroup(alpha uint8) bool {
+	if p.imageError != nil {
+		return false
+	}
+	p.groupAlphas = append(p.groupAlphas, alpha)
+	p.pushForm(p.width, p.height)
+	return true
+}
+
+// EndTransparencyGroup 闭合当前透明组Form并在父级内容流中按整体透明度合成调用
+func (p *pdfRenderer) EndTransparencyGroup() {
+	if len(p.groupAlphas) == 0 {
+		return
+	}
+	alpha := p.groupAlphas[len(p.groupAlphas)-1]
+	p.groupAlphas = p.groupAlphas[:len(p.groupAlphas)-1]
+	entry, err := p.popForm(true)
+	if err != nil {
+		if p.imageError == nil {
+			p.imageError = err
+		}
+		return
+	}
+	p.session.enqueueForm(entry)
+	inv := 1.0 / codecpdf.PtPerMM
+	p.content.DrawForm(entry.name, entry.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, alpha)
+}
+
+// renderTemplatePage 将OFD模板页编译为全局复用的PDF Form XObject并在当前页调用
+// 入参: template 模板页内容, offsetX 视口横偏移, offsetY 视口纵偏移, pageOrigin 页面原点变换
+// 返回: bool 是否已由Form处理, error 渲染或压缩错误
+func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix) (bool, error) {
+	if p.renderer == nil || p.renderer.OnPageText != nil || template == nil {
+		return false, nil
+	}
+	key := pdfTemplateFormKey{
+		template:      template,
+		width:         p.width,
+		height:        p.height,
+		offsetX:       offsetX,
+		offsetY:       offsetY,
+		printing:      p.renderer.printing,
+		printContents: p.renderer.printContents,
+		highRes:       p.renderer.dpi >= 300,
+	}
+	p.session.formMu.Lock()
+	if existing, ok := p.session.templateForms[key]; ok {
+		p.session.formMu.Unlock()
+		select {
+		case <-pdfContextDone(p.ctx):
+			return true, pdfContextErr(p.ctx)
+		case <-existing.done:
+		}
+		if existing.err != nil {
+			return true, existing.err
+		}
+		inv := 1.0 / codecpdf.PtPerMM
+		p.content.DrawForm(existing.name, existing.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255)
+		return true, nil
+	}
+	name, ref := p.session.allocFormNameRefUnlocked()
+	entry := &pdfFormEntry{
+		done:   make(chan struct{}),
+		name:   name,
+		ref:    ref,
+		width:  p.width,
+		height: p.height,
+	}
+	p.session.templateForms[key] = entry
+	p.session.formMu.Unlock()
+	var walkErr error
+	completed := false
+	defer func() {
+		if !completed {
+			entry.err = fmt.Errorf("PDF template form aborted")
+		}
+		if !completed || isPDFCancelError(p.ctx, walkErr) {
+			p.session.formMu.Lock()
+			if p.session.templateForms[key] == entry {
+				delete(p.session.templateForms, key)
+			}
+			p.session.formMu.Unlock()
+		}
+		close(entry.done)
+	}()
+	subPDF := newPDFFormRenderer(p.session, p.ctx, p.renderer, p.width, p.height)
+	subPDF.activeComp = p.activeComp
+	subPDF.patternPage = p.patternPage
+	func() {
+		prevCtx, prevRes := p.renderer.pageContext, p.renderer.pageResources
+		p.renderer.pageContext, p.renderer.pageResources = context.WithValue(p.ctx, pdfRendererCtxKey{}, subPDF), nil
+		defer func() {
+			p.renderer.pageContext, p.renderer.pageResources = prevCtx, prevRes
+		}()
+		restoreTpl := p.renderer.bindParsedResources(template.pageResources)
+		defer restoreTpl()
+		for order := range 3 {
+			if walkErr = p.renderer.walkLayers(template.Content.Layer, order, pageOrigin, subPDF); walkErr != nil {
+				break
+			}
+		}
+	}()
+	if walkErr == nil && subPDF.imageError != nil {
+		walkErr = subPDF.imageError
+	}
+	if walkErr == nil {
+		raw := subPDF.content.Bytes()
+		data := raw
+		compressed := false
+		if p.session.compress {
+			comp, _, compErr := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+			if compErr != nil {
+				walkErr = compErr
+			} else {
+				data = comp
+				compressed = true
+			}
+		}
+		if walkErr == nil {
+			entry.resources = subPDF.content.Resources()
+			entry.data = data
+			entry.compressed = compressed
+			p.session.enqueueForm(entry)
+		}
+	}
+	entry.err = walkErr
+	completed = true
+	if walkErr != nil {
+		return true, walkErr
+	}
+	inv := 1.0 / codecpdf.PtPerMM
+	p.content.DrawForm(entry.name, entry.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255)
+	return true, nil
+}
+
+// renderCompositeForm 将文档级复用复合图元编译为全局共享PDF Form XObject并按实例变换调用
+// 入参: ref 复合图元定义, object 复合对象实例, matrix 实例到页面矩阵, clip 页面几何裁剪, references 当前引用链
+// 返回: bool 是否已由Form处理, error 渲染或压缩错误
+func (p *pdfRenderer) renderCompositeForm(ref *CompositeGraphicUnit, object CompositeObject, matrix Matrix, clip *GeometryPath, references map[*CompositeGraphicUnit]bool) (bool, error) {
+	if p.renderer == nil || p.renderer.OnPageText != nil || ref == nil || !rasterPositive(ref.Width) || !rasterPositive(ref.Height) {
+		return false, nil
+	}
+	if object.DrawParam != "" || p.renderer.compositeUsesPagePattern(ref, references) {
+		return false, nil
+	}
+	alpha := fillAlphaByte(object.Alpha)
+	if alpha == 0 {
+		return true, nil
+	}
+	if clip != nil && len(*clip) == 0 {
+		return true, nil
+	}
+	needGroup := alpha < 255 && p.renderer.compositeUnitObjectCount(*ref, references) > 1
+	pdfClip, err := pdfGeometryClipPath(clip, p.height)
+	if err != nil {
+		return true, err
+	}
+	if err := pdfContextErr(p.ctx); err != nil {
+		return true, err
+	}
+	scaleStep := 0
+	var subScale float64
+	if p.session.compression.ImageDPI() > 0 {
+		scale := max(math.Hypot(matrix.a, matrix.b), math.Hypot(matrix.c, matrix.d))
+		if p.imageScale > 1 {
+			scale *= p.imageScale
+		}
+		if scale > 1 {
+			scaleStep = int(math.Ceil(scale * 4))
+			subScale = float64(scaleStep) / 4
+		}
+	}
+	key := pdfCompositeFormKey{unit: ref, printing: p.renderer.printing, printContents: p.renderer.printContents, highRes: p.renderer.dpi >= 300, scaleStep: scaleStep, group: needGroup}
+	if p.renderer.patternPage != nil {
+		key.hasPatternPage = true
+		key.patternPage = p.renderer.patternPage.Values()
+	}
+	p.session.formMu.Lock()
+	key.pageScope = p.session.internPageScopeUnlocked(p.renderer.pageResources)
+	if existing, ok := p.session.compForms[key]; ok {
+		waitingSet := false
+		if !existing.finished && p.activeComp != nil {
+			for cur := existing; cur != nil; cur = cur.waitingOn {
+				if cur == p.activeComp {
+					p.session.formMu.Unlock()
+					return true, fmt.Errorf("cyclic composite resource %q", ref.ID)
+				}
+			}
+			p.activeComp.waitingOn = existing
+			waitingSet = true
+		}
+		p.session.formMu.Unlock()
+		var waitErr error
+		select {
+		case <-pdfContextDone(p.ctx):
+			waitErr = pdfContextErr(p.ctx)
+		case <-existing.done:
+		}
+		if waitingSet {
+			p.session.formMu.Lock()
+			if p.activeComp.waitingOn == existing {
+				p.activeComp.waitingOn = nil
+			}
+			p.session.formMu.Unlock()
+		}
+		if waitErr != nil {
+			return true, waitErr
+		}
+		if existing.err != nil {
+			return true, existing.err
+		}
+		inv := 1.0 / codecpdf.PtPerMM
+		m := gfxgo.Affine(matrix.a*inv, -matrix.b*inv, -matrix.c*inv, matrix.d*inv, matrix.e+matrix.c*ref.Height, p.height-matrix.f-matrix.d*ref.Height)
+		p.content.DrawForm(existing.name, existing.ref, m, pdfClip, alpha)
+		return true, nil
+	}
+	name, formRef := p.session.allocFormNameRefUnlocked()
+	entry := &pdfFormEntry{
+		done:              make(chan struct{}),
+		name:              name,
+		ref:               formRef,
+		width:             ref.Width,
+		height:            ref.Height,
+		transparencyGroup: needGroup,
+	}
+	p.session.compForms[key] = entry
+	var prevWaiting *pdfFormEntry
+	if p.activeComp != nil {
+		prevWaiting = p.activeComp.waitingOn
+		p.activeComp.waitingOn = entry
+	}
+	p.session.formMu.Unlock()
+	var walkErr error
+	completed := false
+	defer func() {
+		if !completed {
+			entry.err = fmt.Errorf("PDF composite form aborted")
+		}
+		p.session.formMu.Lock()
+		entry.finished = true
+		if p.activeComp != nil && p.activeComp.waitingOn == entry {
+			p.activeComp.waitingOn = prevWaiting
+		}
+		if (!completed || isPDFCancelError(p.ctx, walkErr)) && p.session.compForms[key] == entry {
+			delete(p.session.compForms, key)
+		}
+		p.session.formMu.Unlock()
+		close(entry.done)
+	}()
+	subPDF := newPDFFormRenderer(p.session, p.ctx, p.renderer, ref.Width, ref.Height)
+	subPDF.activeComp = entry
+	subPDF.imageScale = subScale
+	func() {
+		prevCtx, prevPattern := p.renderer.pageContext, p.renderer.patternPage
+		p.renderer.pageContext = context.WithValue(p.ctx, pdfRendererCtxKey{}, subPDF)
+		defer func() {
+			p.renderer.pageContext, p.renderer.patternPage = prevCtx, prevPattern
+		}()
+		nextRefs := make(map[*CompositeGraphicUnit]bool, len(references)+1)
+		for k, v := range references {
+			nextRefs[k] = v
+		}
+		nextRefs[ref] = true
+		identity := IdentityMatrix()
+		var formClip *GeometryPath
+		formClip, walkErr = p.renderer.compositeExtentClip(*ref, identity, nil)
+		if walkErr == nil {
+			formState := RenderState{Parent: &identity, BoundaryInCTM: true, Clip: formClip}
+			for member := range ref.objects() {
+				if err := p.renderer.walkObject(&member, formState, subPDF, nextRefs); err != nil {
+					walkErr = err
+					break
+				}
+			}
+		}
+	}()
+	if walkErr == nil && subPDF.imageError != nil {
+		walkErr = subPDF.imageError
+	}
+	if walkErr == nil {
+		raw := subPDF.content.Bytes()
+		data := raw
+		compressed := false
+		if p.session.compress {
+			comp, _, compErr := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+			if compErr != nil {
+				walkErr = compErr
+			} else {
+				data = comp
+				compressed = true
+			}
+		}
+		if walkErr == nil {
+			entry.resources = subPDF.content.Resources()
+			entry.data = data
+			entry.compressed = compressed
+			p.session.enqueueForm(entry)
+		}
+	}
+	entry.err = walkErr
+	completed = true
+	if walkErr != nil {
+		return true, walkErr
+	}
+	inv := 1.0 / codecpdf.PtPerMM
+	m := gfxgo.Affine(matrix.a*inv, -matrix.b*inv, -matrix.c*inv, matrix.d*inv, matrix.e+matrix.c*ref.Height, p.height-matrix.f-matrix.d*ref.Height)
+	p.content.DrawForm(entry.name, entry.ref, m, pdfClip, alpha)
+	return true, nil
+}
+
+// compositeUsesPagePattern 检查复合图元或其嵌套成员是否包含相对页面定位的底纹
+// 入参: unit 复合图元定义, outer 外层已访问复合图元集合
+// 返回: bool 是否包含页面相对底纹
+func (r *Renderer) compositeUsesPagePattern(unit *CompositeGraphicUnit, outer map[*CompositeGraphicUnit]bool) bool {
+	if unit == nil {
+		return false
+	}
+	return r.objectsUsePagePattern(unit.objects(), outer, unit)
+}
+
+// objectsUsePagePattern 递归扫描对象序列是否包含RelativeTo="Page"的底纹画刷
+// 入参: seq 对象迭代器, outer 外层已访问复合图元集合, current 当前复合图元
+// 返回: bool 是否包含页面相对底纹
+func (r *Renderer) objectsUsePagePattern(seq func(func(GraphicObject) bool), outer map[*CompositeGraphicUnit]bool, current *CompositeGraphicUnit) bool {
+	seen := make(map[*CompositeGraphicUnit]bool, len(outer)+1)
+	for k, v := range outer {
+		seen[k] = v
+	}
+	if current != nil {
+		seen[current] = true
+	}
+	colorUsesPagePattern := func(fc *FillColor) bool {
+		return fc != nil && fc.Pattern != nil && fc.Pattern.RelativeTo == "Page"
+	}
+	dpUsesPagePattern := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		dp := r.drawParamDefaults(id, nil)
+		return dp != nil && (colorUsesPagePattern(dp.FillColor) || colorUsesPagePattern((*FillColor)(dp.StrokeColor)))
+	}
+	found := false
+	var walk func(s func(func(GraphicObject) bool))
+	walk = func(s func(func(GraphicObject) bool)) {
+		for obj := range s {
+			if found {
+				return
+			}
+			switch obj.Type {
+			case "PathObject":
+				po := obj.PathObject
+				if colorUsesPagePattern(po.FillColor) || colorUsesPagePattern((*FillColor)(po.StrokeColor)) || dpUsesPagePattern(po.DrawParam) {
+					found = true
+					return
+				}
+			case "TextObject":
+				to := obj.TextObject
+				if colorUsesPagePattern(to.FillColor) || colorUsesPagePattern((*FillColor)(to.StrokeColor)) || dpUsesPagePattern(to.DrawParam) {
+					found = true
+					return
+				}
+			case "CompositeObject":
+				co := obj.CompositeObject
+				if dpUsesPagePattern(co.DrawParam) {
+					found = true
+					return
+				}
+				if co.ResourceID != "" {
+					if ref := r.compositeDefinition(co.ResourceID); ref != nil && !seen[ref] {
+						seen[ref] = true
+						walk(ref.objects())
+						delete(seen, ref)
+					}
+				}
+			}
+		}
+	}
+	walk(seq)
+	return found
+}
+
+// DrawObject 将单个叶子图形对象直接写入PDF内容流
+// 入参: object 图形对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) DrawObject(object *GraphicObject, state RenderState) error {
+	if p.imageError != nil {
+		return p.imageError
+	}
+	if state.Hidden {
+		return nil
+	}
+	switch object.Type {
+	case "PathObject":
+		return p.drawPathObject(object.PathObject, state)
+	case "TextObject":
+		return p.drawTextObject(object.TextObject, state)
+	case "ImageObject":
+		return p.drawImageObject(object.ImageObject, state)
+	default:
+		return fmt.Errorf("unsupported graphic object %q", object.Type)
+	}
+}
+
+// DrawStamp 将签章外观写入PDF内容流，OFD印章复用共享Form XObject
+// 入参: stamp 印章定义
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) DrawStamp(stamp Stamp) error {
+	if p.imageError != nil || len(stamp.Data) == 0 {
+		return p.imageError
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) || (stamp.Clip != nil && (!rasterPositive(stamp.Clip.W) || !rasterPositive(stamp.Clip.H))) {
+		return nil
+	}
+	if stamp.Type == "ofd" {
+		return p.drawOFDStamp(stamp)
+	}
+	img, _, err := baseimage.DecodeContext(p.ctx, stamp.Data)
+	if err != nil {
+		return err
+	}
+	transparentWhite := p.renderer.compatibility.TransparentStampBackground
+	alpha := p.renderer.compatibility.stampAlphaByte()
+	if transparentWhite || alpha < 255 {
+		img, err = baseimage.ApplyStampCompatibility(p.ctx, img, transparentWhite, alpha)
+		if err != nil {
+			return err
+		}
+	}
+	img = wrapEncodedImage(img)
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		return nil
+	}
+	var clip *GeometryPath
+	if stamp.Clip != nil {
+		x0 := max(stamp.Box.X, stamp.Box.X+stamp.Clip.X)
+		y0 := max(stamp.Box.Y, stamp.Box.Y+stamp.Clip.Y)
+		x1 := min(stamp.Box.X+stamp.Box.W, stamp.Box.X+stamp.Clip.X+stamp.Clip.W)
+		y1 := min(stamp.Box.Y+stamp.Box.H, stamp.Box.Y+stamp.Clip.Y+stamp.Clip.H)
+		if x1 <= x0 || y1 <= y0 {
+			return nil
+		}
+		rect := geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0})
+		clip = &rect
+	}
+	placed := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / float64(bounds.Dx()), d: stamp.Box.H / float64(bounds.Dy())})
+	return p.emitImage(img, placed, clip, nil, nil)
+}
+
+// drawOFDStamp 将OFD矢量印章编译为全局复用的PDF Form XObject并应用页面定位与骑缝裁剪
+// 入参: s 印章定义
+// 返回: error 渲染或压缩错误
+func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
+	ctx := p.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var readerOpts []ReaderOption
+	if rt := p.renderer.runtime(); rt != nil {
+		readerOpts = append(readerOpts, WithRuntime(rt))
+	}
+	if p.renderer.compatibility.IgnorePathCase {
+		readerOpts = append(readerOpts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
+	}
+	alpha := p.renderer.compatibility.stampAlphaByte()
+	needGroup := alpha < 255
+	digest := sha256.Sum256(s.Data)
+	key := pdfStampFormKey{
+		digest:           digest,
+		printing:         p.renderer.printing,
+		printContents:    p.renderer.printContents,
+		annotations:      p.renderer.renderAnnotations,
+		highRes:          p.renderer.dpi >= 300,
+		ignorePathCase:   p.renderer.compatibility.IgnorePathCase,
+		relaxMask:        p.renderer.compatibility.RelaxImageMask,
+		transparentWhite: p.renderer.compatibility.TransparentStampBackground,
+		group:            needGroup,
+	}
+	p.session.formMu.Lock()
+	group, exists := p.session.stampForms[key]
+	if !exists {
+		group = &pdfStampFormGroup{done: make(chan struct{})}
+		p.session.stampForms[key] = group
+		p.session.formMu.Unlock()
+		func() {
+			var compileErr error
+			completed := false
+			defer func() {
+				if !completed {
+					group.err = fmt.Errorf("PDF stamp form aborted")
+				}
+				if !completed || isPDFCancelError(ctx, compileErr) {
+					p.session.formMu.Lock()
+					if p.session.stampForms[key] == group {
+						delete(p.session.stampForms, key)
+					}
+					p.session.formMu.Unlock()
+				}
+				close(group.done)
+			}()
+			reader, err := NewReader(&Input{reader: bytes.NewReader(s.Data), size: int64(len(s.Data))}, readerOpts...)
+			if err != nil {
+				compileErr = err
+				return
+			}
+			defer reader.Close()
+			doc, err := reader.docContext(ctx)
+			if err != nil {
+				compileErr = err
+				return
+			}
+			child := p.renderer.syncChildRenderer(reader)
+			child.transparentBackground = true
+			child.compactStrokes = true
+			child.compatibility = CompatibilityOptions{
+				IgnorePathCase:             p.renderer.compatibility.IgnorePathCase,
+				RelaxImageMask:             p.renderer.compatibility.RelaxImageMask,
+				TransparentStampBackground: p.renderer.compatibility.TransparentStampBackground,
+			}
+			child.renderingStamp = true
+			forms := make([]pdfStampPageForm, 0, len(doc.Pages.Page))
+			for _, ref := range doc.Pages.Page {
+				content, err := reader.PageContentContext(ctx, ref)
+				if err != nil {
+					compileErr = err
+					break
+				}
+				sealBox, err := child.PageBoxContext(ctx, content)
+				if err != nil {
+					compileErr = err
+					break
+				}
+				if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
+					continue
+				}
+				subPDF := newPDFFormRenderer(p.session, ctx, child, sealBox.W, sealBox.H)
+				subPDF.activeComp = p.activeComp
+				if err := subPDF.renderPage(content, false); err != nil {
+					compileErr = err
+					break
+				}
+				raw := subPDF.content.Bytes()
+				data := raw
+				compressed := false
+				if p.session.compress {
+					comp, _, compErr := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+					if compErr != nil {
+						compileErr = compErr
+						break
+					}
+					data = comp
+					compressed = true
+				}
+				name, formRef := p.session.allocFormNameRef()
+				p.session.enqueueForm(&pdfFormEntry{
+					name:              name,
+					ref:               formRef,
+					width:             sealBox.W,
+					height:            sealBox.H,
+					transparencyGroup: needGroup,
+					resources:         subPDF.content.Resources(),
+					data:              data,
+					compressed:        compressed,
+				})
+				forms = append(forms, pdfStampPageForm{name: name, ref: formRef, width: sealBox.W, height: sealBox.H})
+			}
+			group.forms = forms
+			group.err = compileErr
+			completed = true
+		}()
+	} else {
+		p.session.formMu.Unlock()
+		select {
+		case <-pdfContextDone(ctx):
+			return pdfContextErr(ctx)
+		case <-group.done:
+		}
+	}
+	if group.err != nil {
+		return group.err
+	}
+	var clip gfxgo.Path
+	if s.Clip != nil {
+		x0 := max(s.Box.X, s.Box.X+s.Clip.X)
+		y0 := max(s.Box.Y, s.Box.Y+s.Clip.Y)
+		x1 := min(s.Box.X+s.Box.W, s.Box.X+s.Clip.X+s.Clip.W)
+		y1 := min(s.Box.Y+s.Box.H, s.Box.Y+s.Clip.Y+s.Clip.H)
+		if x1 <= x0 || y1 <= y0 {
+			return nil
+		}
+		var b gfxgo.PathBuilder
+		b.AddRect(gfxgo.RectXYWH(x0, p.height-y1, x1-x0, y1-y0))
+		clip = b.Build()
+	}
+	for _, pf := range group.forms {
+		m := gfxgo.Translate(s.Box.X, p.height-s.Box.Y-s.Box.H).Mul(gfxgo.Scale((s.Box.W/pf.width)/codecpdf.PtPerMM, (s.Box.H/pf.height)/codecpdf.PtPerMM))
+		p.content.DrawForm(pf.name, pf.ref, m, clip, alpha)
+	}
+	return nil
+}
+
+// drawPathObject 将OFD路径对象写入PDF内容流，保留纯色原生描边、矢量渐变与底纹平铺
+// 入参: object 路径对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) drawPathObject(object PathObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible {
+		return nil
+	}
+	shouldFill := object.Fill != nil && *object.Fill
+	shouldStroke := object.Stroke == nil || *object.Stroke
+	if !shouldFill && !shouldStroke {
+		return nil
+	}
+	objAlpha := fillAlphaByte(object.Alpha)
+	if objAlpha == 0 {
+		return nil
+	}
+	matrix, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
+	local := object
+	local.Boundary = "0 0 1 1"
+	local.CTM = ""
+	localPath, err := p.geometry.Path(local)
+	if err != nil {
+		return err
+	}
+	path, err := p.geometry.Transform(localPath, matrix)
+	if err != nil {
+		return err
+	}
+	clip, err := p.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+	if err != nil {
+		return err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	useGroup := shouldFill && shouldStroke && objAlpha < 255
+	styleObj := object
+	if useGroup {
+		styleObj.Alpha = nil
+	}
+	compiler := &semanticCompiler{renderer: p.renderer, geometry: p.geometry}
+	style := compiler.objectStyle(styleObj, state.Defaults, linear)
+	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+	var fillPaint Paint
+	if shouldFill {
+		fillPaint, err = p.renderer.ResolvePaint(style.fill)
+		if err != nil {
+			return err
+		}
+	}
+	var strokePaint Paint
+	if shouldStroke {
+		strokePaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
+		if style.stroke != nil {
+			strokePaint, err = p.renderer.ResolvePaint(style.stroke)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if useGroup && (!paintVisible(fillPaint) || !paintVisible(strokePaint)) {
+		useGroup = false
+		style = compiler.objectStyle(object, state.Defaults, linear)
+		if shouldFill {
+			fillPaint, err = p.renderer.ResolvePaint(style.fill)
+			if err != nil {
+				return err
+			}
+		}
+		if shouldStroke {
+			strokePaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+			if style.stroke != nil {
+				strokePaint, err = p.renderer.ResolvePaint(style.stroke)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if useGroup {
+		if p.BeginTransparencyGroup(objAlpha) {
+			defer p.EndTransparencyGroup()
+		}
+	}
+	if shouldFill && paintVisible(fillPaint) {
+		if err := p.fillGeometry(path, fillPaint, object.Rule == "Even-Odd", clip, shading, shading); err != nil {
+			return err
+		}
+	}
+	if shouldStroke && paintVisible(strokePaint) && len(localPath) > 0 {
+		if !matrixIsSimilarity(linear) {
+			outline, err := p.geometry.Stroke(localPath, style.localOptions)
+			if err != nil {
+				return err
+			}
+			outline, err = p.geometry.Transform(outline, matrix)
+			if err != nil {
+				return err
+			}
+			return p.fillGeometry(outline, strokePaint, false, clip, shading, shading)
+		}
+		return p.strokeGeometry(path, strokePaint, style.options, clip, shading, shading)
+	}
+	return nil
+}
+
+// fillGeometry 向PDF内容流写入填充路径，按画刷类型处理纯色、原生渐变、网格光栅或底纹平铺
+// 入参: path 页面路径, paint 画刷, evenOdd 是否奇偶规则, clip 可选裁剪, patMatrix 底纹矩阵, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) fillGeometry(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, patMatrix, shdMatrix Matrix) error {
+	if len(path) == 0 || !paintVisible(paint) {
+		return nil
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	path = geometryClose(path)
+	if paint.Kind == PaintPattern {
+		return p.fillPattern(path, evenOdd, clip, paint.Pattern, patMatrix)
+	}
+	if paint.Kind == PaintLinear || paint.Kind == PaintRadial {
+		return p.fillGradient(path, paint, evenOdd, clip, shdMatrix)
+	}
+	if paint.Kind == PaintMesh {
+		return p.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	gp, err := geometryToGfxPath(path)
+	if err != nil || gp.Empty() {
+		return err
+	}
+	rule := gfxgo.FillNonZero
+	if evenOdd {
+		rule = gfxgo.FillEvenOdd
+	}
+	return p.emitPathWithClip(gp, codecpdf.PathStyle{
+		Fill:     gfxgo.Solid(gfxgo.FromPremulRGBA(paint.Color)),
+		HasFill:  true,
+		FillRule: rule,
+	}, pdfFlipY(p.height), clip)
+}
+
+// strokeGeometry 向PDF内容流写入描边路径，纯色常规描边直出PDF描边操作符，其余展开为填充轮廓
+// 入参: path 页面路径, paint 描边画刷, options 描边选项, clip 可选裁剪, patMatrix 底纹矩阵, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) strokeGeometry(path GeometryPath, paint Paint, options StrokeOptions, clip *GeometryPath, patMatrix, shdMatrix Matrix) error {
+	if len(path) == 0 || !paintVisible(paint) {
+		return nil
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	if err := validateStrokeOptions(options); err != nil {
+		return err
+	}
+	if paint.Kind == PaintSolid && !slices.Contains(options.Dashes, 0) && (options.Cap != "Round" || !hasPointSubpath(path)) {
+		gp, err := geometryToGfxPath(path)
+		if err != nil || gp.Empty() {
+			return err
+		}
+		style := gfxStrokeStyleFromOptions(options)
+		if len(style.Dashes) > 0 {
+			offset, dashes := normalizeDashPattern(style.DashOffset, style.Dashes)
+			if len(dashes) > 0 {
+				gp = gfxgo.DashPath(gp, offset, dashes, 0.01)
+				if gp.Empty() {
+					return nil
+				}
+			}
+			style.DashOffset = 0
+			style.Dashes = nil
+		}
+		return p.emitPathWithClip(gp, codecpdf.PathStyle{
+			Stroke:    gfxgo.Solid(gfxgo.FromPremulRGBA(paint.Color)),
+			HasStroke: true,
+			Style:     style,
+		}, pdfFlipY(p.height), clip)
+	}
+	outline, err := p.geometry.Stroke(path, options)
+	if err != nil {
+		return err
+	}
+	return p.fillGeometry(outline, paint, false, clip, patMatrix, shdMatrix)
+}
+
+// emitPathWithClip 在可选矢量裁剪下输出单条PDF路径指令
+// 入参: path 局部或页面路径, style 路径样式, m 到PDF毫米坐标的变换矩阵, clip 可选页面裁剪路径
+// 返回: error 裁剪路径转换错误
+func (p *pdfRenderer) emitPathWithClip(path gfxgo.Path, style codecpdf.PathStyle, m gfxgo.Matrix, clip *GeometryPath) error {
+	if clip == nil {
+		p.content.RenderPath(path, style, m)
+		return nil
+	}
+	if len(*clip) == 0 {
+		return nil
+	}
+	if rect, ok := geometryRectangleBounds(*clip); ok {
+		if b := path.Transform(m).Bounds(); !b.Empty() {
+			pdfMinX, pdfMinY := rect.X, p.height-(rect.Y+rect.H)
+			pdfMaxX, pdfMaxY := rect.X+rect.W, p.height-rect.Y
+			if b.Min.X >= pdfMinX-1e-6 && b.Min.Y >= pdfMinY-1e-6 && b.Max.X <= pdfMaxX+1e-6 && b.Max.Y <= pdfMaxY+1e-6 {
+				p.content.RenderPath(path, style, m)
+				return nil
+			}
+		}
+	}
+	pdfClip, err := pdfGeometryClipPath(clip, p.height)
+	if err != nil || pdfClip.Empty() {
+		return err
+	}
+	p.content.RenderPathWithClip(path, style, m, pdfClip)
+	return nil
+}
+
+// fillGradient 将轴向或径向渐变写入PDF原生Shading Pattern，含透明度或复杂周期时回退紧致光栅采样
+// 入参: path 页面路径, paint 渐变画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) fillGradient(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shdMatrix Matrix) error {
+	s := paint.Gradient
+	if s == nil {
+		return nil
+	}
+	hasAlpha := false
+	for _, st := range s.Stops {
+		if st.Color.A != 255 {
+			hasAlpha = true
+			break
+		}
+	}
+	extend, _ := strconv.Atoi(s.Extend)
+	if s.Extend == "" {
+		extend = 3
+	}
+	canNative := !hasAlpha && s.Sample == nil && (s.MapType == "" || s.MapType == "Direct")
+	if canNative && paint.Kind == PaintRadial {
+		if s.Eccentricity > 0 && s.Eccentricity < 1 {
+			canNative = false
+		}
+	}
+	if !canNative {
+		return p.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	invShd, ok := shdMatrix.Invert()
+	if !ok {
+		return nil
+	}
+	localPath, err := p.geometry.Transform(path, invShd)
+	if err != nil {
+		return err
+	}
+	gp, err := geometryToGfxPath(localPath)
+	if err != nil || gp.Empty() {
+		return err
+	}
+	stops := make([]gfxgo.ColorStop, len(s.Stops))
+	for i, st := range s.Stops {
+		stops[i] = gfxgo.ColorStop{Offset: st.Offset, Color: gfxgo.FromPremulRGBA(st.Color)}
+	}
+	var gfxPaint gfxgo.Paint
+	if paint.Kind == PaintLinear {
+		gfxPaint = gfxgo.LinearGradient(gfxgo.Pt(s.Start.X, s.Start.Y), gfxgo.Pt(s.End.X, s.End.Y), stops, gfxgo.SpreadPad)
+	} else {
+		gfxPaint = gfxgo.RadialGradient(gfxgo.Pt(s.Start.X, s.Start.Y), s.StartRadius, gfxgo.Pt(s.End.X, s.End.Y), s.EndRadius, stops, gfxgo.SpreadPad)
+	}
+	gfxPaint.Gradient.ExtendStart = extend&1 != 0
+	gfxPaint.Gradient.ExtendEnd = extend&2 != 0
+	m := pdfFlipY(p.height).Mul(gfxgo.Affine(shdMatrix.a, shdMatrix.b, shdMatrix.c, shdMatrix.d, shdMatrix.e, shdMatrix.f))
+	rule := gfxgo.FillNonZero
+	if evenOdd {
+		rule = gfxgo.FillEvenOdd
+	}
+	return p.emitPathWithClip(gp, codecpdf.PathStyle{
+		Fill:     gfxPaint,
+		HasFill:  true,
+		FillRule: rule,
+	}, m, clip)
+}
+
+// fillRasterizedShading 使用光栅后端局部采样复杂渐变或网格为PDF图像XObject
+// 入参: path 填充路径, paint 渐变或网格画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) fillRasterizedShading(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shdMatrix Matrix) error {
+	backend := p.renderer.internalRasterBackend()
+	if backend == nil {
+		return fmt.Errorf("pdf shading raster: %w", ErrBackendUnavailable)
+	}
+	workPath := path
+	if clip != nil {
+		var err error
+		if evenOdd {
+			workPath, err = p.geometry.Normalize(workPath, true)
+			if err != nil {
+				return err
+			}
+			evenOdd = false
+		}
+		workPath, err = clipGeometry(p.geometry, workPath, clip)
+		if err != nil || len(workPath) == 0 {
+			return err
+		}
+	}
+	box, err := p.geometry.Bounds(workPath)
+	if err != nil || !rasterPositive(box.W) || !rasterPositive(box.H) {
+		return err
+	}
+	dpi := max(p.renderer.dpi, 150.0)
+	maxSide := 2048.0
+	if wPx, hPx := box.W*dpi/25.4, box.H*dpi/25.4; wPx > maxSide || hPx > maxSide {
+		dpi *= maxSide / max(wPx, hPx)
+	}
+	shift := TranslationMatrix(-box.X, -box.Y)
+	localPath, err := p.geometry.Transform(workPath, shift)
+	if err != nil {
+		return err
+	}
+	compiler := &semanticCompiler{renderer: p.renderer, geometry: p.geometry, page: &RasterPage{Width: box.W, Height: box.H, DPI: dpi}}
+	if err := compiler.command(localPath, paint, evenOdd, nil, shift.Multiply(shdMatrix), nil); err != nil {
+		return err
+	}
+	img, err := backend.Render(p.ctx, compiler.page)
+	if err != nil {
+		return err
+	}
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		return nil
+	}
+	placed := TranslationMatrix(box.X, box.Y).Multiply(Matrix{a: box.W / float64(bounds.Dx()), d: box.H / float64(bounds.Dy())})
+	return p.emitImage(img, placed, nil, nil, nil)
+}
+
+// fillPattern 在裁剪路径内展开OFD底纹单元并输出至PDF内容流
+// 入参: path 填充区域, evenOdd 是否奇偶规则, clip 可选裁剪, pattern 底纹定义, object 对象原点矩阵
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) fillPattern(path GeometryPath, evenOdd bool, clip *GeometryPath, pattern *PatternPaint, object Matrix) error {
+	if pattern == nil || pattern.Width <= 0 || pattern.Height <= 0 || pattern.CellContent.empty() {
+		return nil
+	}
+	if p.patternReferences[pattern.Pattern] {
+		return nil
+	}
+	xstep, ystep := pattern.XStep, pattern.YStep
+	if xstep <= 0 {
+		xstep = pattern.Width
+	}
+	if ystep <= 0 {
+		ystep = pattern.Height
+	}
+	if xstep <= 0 || ystep <= 0 {
+		return fmt.Errorf("invalid pattern cell size")
+	}
+	area := path
+	var err error
+	if evenOdd {
+		area, err = p.geometry.Normalize(area, true)
+		if err != nil {
+			return err
+		}
+	}
+	if clip != nil {
+		area, err = clipGeometry(p.geometry, area, clip)
+		if err != nil || len(area) == 0 {
+			return err
+		}
+	}
+	matrix := NewMatrix(pattern.CTM)
+	if pattern.RelativeTo != "Page" {
+		matrix = object.Multiply(matrix)
+	} else if p.patternPage != nil {
+		matrix = p.patternPage.Multiply(matrix)
+	}
+	inverse, ok := matrix.Invert()
+	if !ok {
+		return fmt.Errorf("invalid pattern transform")
+	}
+	box, err := p.geometry.Bounds(area)
+	if err != nil {
+		return err
+	}
+	box = inverse.TransformBox(box)
+	startXF := math.Floor((box.X-pattern.Width)/xstep) - 1
+	endXF := math.Ceil((box.X+box.W)/xstep) + 1
+	startYF := math.Floor((box.Y-pattern.Height)/ystep) - 1
+	endYF := math.Ceil((box.Y+box.H)/ystep) + 1
+	if !finite(startXF) || !finite(endXF) || !finite(startYF) || !finite(endYF) {
+		return fmt.Errorf("invalid pattern bounds")
+	}
+	countX, countY := endXF-startXF+1, endYF-startYF+1
+	if countX <= 0 || countY <= 0 {
+		return nil
+	}
+	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
+		return fmt.Errorf("pattern tile count exceeds limit")
+	}
+	patternAlpha := fillAlphaByte(pattern.Alpha)
+	if patternAlpha == 0 {
+		return nil
+	}
+	if patternAlpha < 255 {
+		if p.BeginTransparencyGroup(patternAlpha) {
+			defer p.EndTransparencyGroup()
+		}
+	}
+	if p.patternReferences == nil {
+		p.patternReferences = make(map[*Pattern]bool)
+	}
+	p.patternReferences[pattern.Pattern] = true
+	prevPattern := p.pattern
+	p.pattern = true
+	defer func() {
+		p.pattern = prevPattern
+		delete(p.patternReferences, pattern.Pattern)
+	}()
+	cellClip := geometryRectangle(Box{W: pattern.Width, H: pattern.Height})
+	for x, endX := int(startXF), int(endXF); x <= endX; x++ {
+		for y, endY := int(startYF), int(endYF); y <= endY; y++ {
+			if err := p.ctx.Err(); err != nil {
+				return err
+			}
+			tile := matrix.Multiply(TranslationMatrix(float64(x)*xstep, float64(y)*ystep))
+			if x%2 != 0 && (pattern.ReflectMethod == "Column" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: -1, d: 1, e: pattern.Width})
+			}
+			if y%2 != 0 && (pattern.ReflectMethod == "Row" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
+			}
+			tileClip, err := p.geometry.Transform(cellClip, tile)
+			if err != nil {
+				return err
+			}
+			combinedClip, err := clipGeometry(p.geometry, tileClip, &area)
+			if err != nil || len(combinedClip) == 0 {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			for obj := range pattern.CellContent.objects() {
+				copyObj := obj
+				if err := p.renderer.WalkObjectContext(p.ctx, &copyObj, RenderState{Parent: &tile, BoundaryInCTM: true, Clip: &combinedClip}, p); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// drawImageObject 将OFD图像对象与可选边框写入PDF内容流，保留原始JPEG/JP2/JBIG2零重编码直通
+// 入参: object 图像对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) drawImageObject(object ImageObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible || object.Alpha != nil && *object.Alpha == 0 {
+		return nil
+	}
+	box, _ := ParseBox(object.Boundary)
+	local := NewMatrix(object.CTM)
+	if object.CTM == "" {
+		local = Matrix{a: box.W, d: box.H}
+	}
+	matrix, _ := renderObjectMatrix(object.Boundary, local, state)
+	clip, err := p.renderer.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	if err != nil {
+		return err
+	}
+	var border PathObject
+	hasBorder := object.Border != nil
+	if hasBorder {
+		border = imageBorderObject(object, box)
+		if border.LineWidth == 0 {
+			hasBorder = false
+		}
+	}
+	useGroup := hasBorder && object.Alpha != nil && clampColor(*object.Alpha) < 255
+	imgAlpha := object.Alpha
+	if useGroup {
+		if p.BeginTransparencyGroup(uint8(clampColor(*object.Alpha))) {
+			defer p.EndTransparencyGroup()
+			imgAlpha = nil
+			border.Alpha = nil
+		}
+	}
+	if clip == nil || len(*clip) > 0 {
+		var img image.Image
+		var effectKey any
+		transparentStamp := p.renderer.renderingStamp && p.renderer.compatibility.TransparentStampBackground
+		if !transparentStamp && (imgAlpha == nil || clampColor(*imgAlpha) == 255) {
+			if raw := p.rawImageResource(p.renderer, object); raw != nil {
+				img = raw
+			}
+		}
+		if img == nil {
+			var ek imageEffectKey
+			var hasEK bool
+			img, ek, hasEK, err = p.renderer.imageObjectWithEffects(object, imgAlpha)
+			if err != nil {
+				return err
+			}
+			if hasEK {
+				effectKey = ek
+			}
+		}
+		bounds := img.Bounds()
+		if !bounds.Empty() {
+			placed := matrix.Multiply(Matrix{a: 1 / float64(bounds.Dx()), d: 1 / float64(bounds.Dy())})
+			if err := p.emitImage(img, placed, clip, object.interpolate, effectKey); err != nil {
+				return err
+			}
+		}
+	}
+	if hasBorder {
+		borderClip, err := p.renderer.imageBorderClip(object.Clips, object.Boundary, local, state)
+		if err != nil {
+			return err
+		}
+		origin, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+		border.Boundary = ""
+		return p.drawPathObject(border, RenderState{Parent: &origin, BoundaryInCTM: true, Clip: borderClip})
+	}
+	return nil
+}
+
+// emitImage 登记去重PDF图像XObject并在PDF内容流中绘制图像与独立裁剪
+// 入参: img 图像, placed 像素到OFD页面毫米矩阵, clip 可选裁剪路径, interpolate 可选插值开关, imageKey 去重键
+// 返回: error 编码错误
+func (p *pdfRenderer) emitImage(img image.Image, placed Matrix, clip *GeometryPath, interpolate *bool, imageKey any) error {
+	var rawPass *codecpdf.RawImage
+	if rawImg, ok := img.(*pdfRawImage); ok && rawImg != nil && rawImg.raw != nil {
+		rawPass = rawImg.raw
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("PDF output image pixel bounds differ")
+	}
+	if rawPass == nil {
+		if encoded, ok := img.(*EncodedImage); ok && encoded.MIME() == "image/jpeg" {
+			if rawImg := p.rawJPEGFromEncoded(encoded); rawImg != nil {
+				rawPass = rawImg.raw
+			}
+		}
+	}
+	fh := float64(h)
+	pdfMat := gfxgo.Affine(
+		placed.a, -placed.b,
+		-placed.c, placed.d,
+		placed.e+placed.c*fh, p.height-placed.f-placed.d*fh,
+	)
+	var target image.Point
+	if dpi := p.session.compression.ImageDPI(); dpi > 0 {
+		widthMM := math.Hypot(placed.a, placed.b) * float64(w)
+		heightMM := math.Hypot(placed.c, placed.d) * fh
+		if p.imageScale > 1 {
+			widthMM *= p.imageScale
+			heightMM *= p.imageScale
+		}
+		target = codecpdf.TargetImageSize(widthMM, heightMM, dpi)
+		if target.X >= w && target.Y >= h {
+			target = image.Point{}
+		}
+	}
+	if interpolate == nil && w <= 8 && h <= 8 {
+		sx := math.Hypot(placed.a, placed.b) * codecpdf.PtPerMM
+		sy := math.Hypot(placed.c, placed.d) * codecpdf.PtPerMM
+		if sx >= 4 && sy >= 4 {
+			disabled := false
+			interpolate = &disabled
+		}
+	}
+	var pdfClip gfxgo.Path
+	if clip != nil {
+		if len(*clip) == 0 {
+			return nil
+		}
+		outline, err := geometryRectangle(Box{W: float64(w), H: fh}).Transform(placed)
+		contained := false
+		if err == nil {
+			if rect, ok := geometryRectangleBounds(*clip); ok {
+				if ob, berr := outline.Bounds(); berr == nil {
+					contained = ob.X >= rect.X-1e-6 && ob.Y >= rect.Y-1e-6 && ob.X+ob.W <= rect.X+rect.W+1e-6 && ob.Y+ob.H <= rect.Y+rect.H+1e-6
+				}
+			} else {
+				contained = geometryConvexContains(*clip, outline)
+			}
+		}
+		if !contained {
+			pdfClip, err = pdfGeometryClipPath(clip, p.height)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	name, ref, err := p.session.registerImage(p.ctx, img, rawPass, imageKey, target, interpolate)
+	if err != nil {
+		p.imageError = err
+		return err
+	}
+	p.content.DrawImage(name, ref, w, h, pdfMat, pdfClip)
+	return nil
+}
+
+// drawTextObject 将OFD文字对象优先输出为原生可搜索PDF文字，不支持或渐变时回退矢量路径并叠加3 Tr不可见文字层
+// 入参: object 文字对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible {
+		return nil
+	}
+	shouldFill := object.Fill == nil || *object.Fill
+	shouldStroke := object.Stroke != nil && *object.Stroke
+	invisibleText := !shouldFill && !shouldStroke
+	sizeMM := object.Size
+	if !finite(sizeMM) || sizeMM <= 0 {
+		sizeMM = 3.5
+	}
+	effectiveObj := object
+	effectiveObj.Size = sizeMM
+	hScale := object.HScale
+	if !finite(hScale) || hScale <= 0 {
+		hScale = 1
+	}
+	effectiveObj.HScale = hScale
+	localCTM := NewMatrix(object.CTM)
+	matrix, linear := renderObjectMatrix(object.Boundary, localCTM, state)
+	clip, err := p.renderer.objectGeometryClip(object.Clips, object.Boundary, localCTM, state)
+	if err != nil {
+		return err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	objAlpha := fillAlphaByte(object.Alpha)
+	useGroup := shouldFill && shouldStroke && objAlpha < 255
+	styleObj := object.pathStyle()
+	if useGroup {
+		styleObj.Alpha = nil
+	}
+	compiler := &semanticCompiler{renderer: p.renderer, geometry: p.geometry}
+	style := compiler.objectStyle(styleObj, state.Defaults, linear)
+	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+	fillPaint := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
+	if style.fill != nil {
+		fillPaint, err = p.renderer.ResolvePaint(style.fill)
+		if err != nil {
+			return err
+		}
+	}
+	var strokePaint Paint
+	if shouldStroke {
+		strokePaint, err = p.renderer.ResolvePaint(style.stroke)
+		if err != nil {
+			return err
+		}
+	}
+	if useGroup && (!paintVisible(fillPaint) || !paintVisible(strokePaint)) {
+		useGroup = false
+		style = compiler.objectStyle(object.pathStyle(), state.Defaults, linear)
+		fillPaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+		if style.fill != nil {
+			fillPaint, err = p.renderer.ResolvePaint(style.fill)
+			if err != nil {
+				return err
+			}
+		}
+		if shouldStroke {
+			strokePaint, err = p.renderer.ResolvePaint(style.stroke)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	prepared, err := p.renderer.PrepareFont(object.Font)
+	if err != nil {
+		return err
+	}
+	var fontSrc *codecpdf.FontSource
+	var metrics FontMetrics
+	var fauxBold, fauxItalic float64
+	if len(prepared.Data) > 0 {
+		metrics, err = p.renderer.preparedMetrics(prepared)
+		if err != nil {
+			return err
+		}
+		def := p.renderer.fontDefinition(object.Font)
+		fontSrc, _ = p.session.fontSource(prepared, def)
+		bold := object.Weight >= 700
+		italic := object.Italic
+		if def != nil {
+			if bold && basefont.NoSyntheticBold(def.FontName, def.FamilyName) {
+				bold = false
+			}
+			if def.Bold {
+				bold = true
+			}
+			if def.Italic {
+				italic = true
+			}
+		}
+		if bold && !preparedFontBold(prepared, metrics) {
+			fauxBold = 0.015
+		}
+		if italic && !preparedFontItalic(prepared, metrics) {
+			fauxItalic = 0.3
+		}
+		ascent, _, _ := metrics.VerticalMetrics()
+		unit := sizeMM / float64(metrics.UnitsPerEm())
+		effectiveObj.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
+	}
+	if !p.pattern && p.renderer.OnPageText != nil {
+		if positioned, posErr := p.renderer.positionText(effectiveObj, state, false); posErr == nil && positioned.Run.Text != "" {
+			p.text.Runs = append(p.text.Runs, positioned.Run)
+		}
+	}
+	transforms := p.renderer.textObjectGlyphTransforms(object.Font, effectiveObj)
+	angle := float64(object.CharDirection) * math.Pi / 180
+	rotate := Matrix{a: math.Cos(angle), b: math.Sin(angle), c: -math.Sin(angle), d: math.Cos(angle)}
+	glyphLinear := Matrix{a: linear.a, b: linear.b, c: linear.c, d: linear.d}.Multiply(rotate)
+	nonUniform := shouldStroke && !matrixIsSimilarity(linear)
+	solidFill := fillPaint.Kind == PaintSolid
+	solidStroke := strokePaint.Kind == PaintSolid
+	hasVisibleStroke := shouldStroke && style.options.Width > 0 && solidStroke && strokePaint.Color.A > 0
+	var textStyle *codecpdf.TextStrokeStyle
+	pdfFauxBold := false
+	nativeEligible := false
+	if fontSrc != nil && fontSrc.SFNT != nil && p.pdfFontGlyphsSupported(effectiveObj, object.Font, fontSrc, transforms) {
+		if invisibleText {
+			nativeEligible = true
+			textStyle = &codecpdf.TextStrokeStyle{RenderMode: 3}
+		} else if shouldFill && !shouldStroke {
+			if solidFill && (fauxBold == 0 || (fillPaint.Color.A == 255 && matrixIsSimilarity(glyphLinear) && hScale == 1)) {
+				nativeEligible = true
+				pdfFauxBold = fauxBold > 0
+			}
+		} else if shouldStroke && !nonUniform && solidStroke && fauxBold == 0 {
+			if shouldFill {
+				if solidFill {
+					nativeEligible = true
+					if hasVisibleStroke {
+						st := gfxStrokeStyleFromOptions(style.options)
+						textStyle = &codecpdf.TextStrokeStyle{
+							RenderMode:  2,
+							FillAlpha:   fillPaint.Color.A,
+							HasFill:     true,
+							StrokeColor: strokePaint.Color,
+							LineWidth:   st.Width,
+							LineCap:     st.Cap,
+							LineJoin:    st.Join,
+							MiterLimit:  st.MiterLimit,
+							DashOffset:  st.DashOffset,
+							Dashes:      st.Dashes,
+						}
+					}
+				}
+			} else {
+				nativeEligible = true
+				if hasVisibleStroke {
+					st := gfxStrokeStyleFromOptions(style.options)
+					textStyle = &codecpdf.TextStrokeStyle{
+						RenderMode:  1,
+						StrokeColor: strokePaint.Color,
+						LineWidth:   st.Width,
+						LineCap:     st.Cap,
+						LineJoin:    st.Join,
+						MiterLimit:  st.MiterLimit,
+						DashOffset:  st.DashOffset,
+						Dashes:      st.Dashes,
+					}
+				} else {
+					textStyle = &codecpdf.TextStrokeStyle{RenderMode: 3}
+				}
+			}
+		}
+	}
+	if useGroup {
+		if p.BeginTransparencyGroup(objAlpha) {
+			defer p.EndTransparencyGroup()
+		}
+	}
+	if nativeEligible {
+		return p.emitNativePDFText(effectiveObj, object.Font, fontSrc, transforms, sizeMM, hScale, matrix, glyphLinear, fauxBold, fauxItalic, fillPaint, strokePaint, shouldFill, shouldStroke, pdfFauxBold, textStyle, clip)
+	}
+	if !invisibleText && objAlpha > 0 {
+		positioned, err := p.renderer.positionText(effectiveObj, state, false)
+		if err != nil {
+			return err
+		}
+		var invLinear Matrix
+		if nonUniform {
+			var ok bool
+			invLinear, ok = linear.Invert()
+			if !ok {
+				nonUniform = false
+			}
+		}
+		for _, g := range positioned.Glyphs {
+			if len(g.Path) == 0 {
+				continue
+			}
+			if shouldFill && paintVisible(fillPaint) {
+				if err := p.fillGeometry(g.Path, fillPaint, false, positioned.Clip, shading, shading); err != nil {
+					return err
+				}
+			}
+			if shouldStroke && paintVisible(strokePaint) {
+				if nonUniform {
+					localGlyph, err := p.geometry.Transform(g.Path, invLinear)
+					if err != nil {
+						return err
+					}
+					outline, err := p.geometry.Stroke(localGlyph, style.localOptions)
+					if err != nil {
+						return err
+					}
+					outline, err = p.geometry.Transform(outline, linear)
+					if err != nil {
+						return err
+					}
+					if err := p.fillGeometry(outline, strokePaint, false, positioned.Clip, shading, shading); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := p.strokeGeometry(g.Path, strokePaint, style.options, positioned.Clip, shading, shading); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return p.emitPDFInvisibleText(effectiveObj, object.Font, fontSrc, transforms, sizeMM, hScale, matrix, glyphLinear, fauxItalic, clip)
+}
+
+// emitNativePDFText 将OFD文字直接以原生PDF字体与批量TJ字形写入内容流并按需包裹ActualText、描边样式与裁剪
+// 入参: obj 文字对象, fontID 字体标识, fontSrc PDF字体来源, transforms 字形映射, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, glyphLinear 字形线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillPaint 填充画刷, strokePaint 描边画刷, shouldFill 是否填充, shouldStroke 是否描边, pdfFauxBold 是否伪粗体描边, textStyle 文本渲染模式样式, clip 可选页面裁剪
+// 返回: error 裁剪或编码错误
+func (p *pdfRenderer) emitNativePDFText(obj TextObject, fontID string, fontSrc *codecpdf.FontSource, transforms map[int]textGlyphTransform, sizeMM, hScale float64, matrix, glyphLinear Matrix, fauxBold, fauxItalic float64, fillPaint, strokePaint Paint, shouldFill, shouldStroke, pdfFauxBold bool, textStyle *codecpdf.TextStrokeStyle, clip *GeometryPath) error {
+	upem := float64(fontSrc.SFNT.UnitsPerEm())
+	if upem <= 0 {
+		upem = 1000
+	}
+	mmPerEm := sizeMM / upem
+	needsActual := p.checkPDFTextNeedsActualText(obj, fontID, fontSrc, transforms)
+	needsClip := clip != nil && len(*clip) > 0
+	if needsActual || needsClip || textStyle != nil || pdfFauxBold {
+		p.content.IsolateNextText()
+	}
+	firstBT := p.content.SpanCount()
+	fillColor := fillPaint.Color
+	if !shouldFill && shouldStroke {
+		fillColor = strokePaint.Color
+	}
+	if !shouldFill && !shouldStroke {
+		fillColor = color.RGBA{A: 255}
+	}
+	gfxFill := gfxgo.Solid(gfxgo.FromPremulRGBA(fillColor))
+	isCFF := fontSrc.SFNT.IsCFF
+	var batch []pdfGlyphItem
+	var batchIDs map[uint16]bool
+	var batchY, batchPX, batchPY float64
+	makeTextMat := func(px, py float64) gfxgo.Matrix {
+		g := glyphLinear.Multiply(Matrix{a: hScale, d: 1})
+		return gfxgo.Affine(g.a, -g.b, -g.c, g.d, px, p.height-py)
+	}
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		glyphs := make([]codecpdf.TextGlyph, len(batch))
+		unitScale := hScale * mmPerEm
+		x0 := batch[0].x
+		var cursor int64
+		for i, item := range batch {
+			adv := int32(fontSrc.SFNT.GlyphAdvance(item.id))
+			if i+1 < len(batch) && unitScale > 0 {
+				target := int64(math.Round((batch[i+1].x - x0) / unitScale))
+				adv = int32(target - cursor)
+				cursor = target
+			}
+			glyphs[i] = codecpdf.TextGlyph{ID: item.id, Text: item.glyph.Text, XAdvance: adv}
+		}
+		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, makeTextMat(batchPX, batchPY), 0, fauxItalic, glyphs)
+		batch = batch[:0]
+		clear(batchIDs)
+	}
+	codePos := 0
+	for _, tc := range obj.TextCode {
+		runes := textCodeRunes(tc.Value)
+		var glyphs []textGlyph
+		if tc.Index != "" {
+			glyphs = p.renderer.parseIndexGlyphs(tc.Index, fontID)
+		} else {
+			glyphs = textCodeGlyphs(runes, transforms, codePos)
+		}
+		positioner := NewTextPositioner(tc, obj.ReadDirection)
+		for i, glyph := range glyphs {
+			if tc.Index != "" && glyph.Text == "" && len(runes) == len(glyphs) {
+				glyph.Text = string(runes[i])
+			}
+			pos := positioner.Next()
+			px, py := matrix.Transform(pos.X, pos.Y)
+			gid, ok := pdfSingleGlyphID(fontSrc, glyph)
+			if !ok {
+				flushBatch()
+				continue
+			}
+			if obj.CharDirection == 0 && mmPerEm > 0 && hScale != 0 {
+				canJoin := len(batch) == 0
+				if !canJoin && math.Abs(pos.Y-batchY) <= 1e-9 {
+					unitScale := hScale * mmPerEm
+					delta := pos.X - batch[0].x
+					target := math.Round(delta / unitScale)
+					cffOK := !isCFF || batchIDs[gid] || len(batchIDs) < 228
+					canJoin = cffOK && math.Abs(target) < 1e7 && math.Abs(target*unitScale-delta) <= 1e-3
+				}
+				if !canJoin {
+					flushBatch()
+				}
+				if len(batch) == 0 {
+					batchY, batchPX, batchPY = pos.Y, px, py
+				}
+				if isCFF {
+					if batchIDs == nil {
+						batchIDs = make(map[uint16]bool)
+					}
+					batchIDs[gid] = true
+				}
+				batch = append(batch, pdfGlyphItem{glyph: glyph, id: gid, x: pos.X})
+				continue
+			}
+			flushBatch()
+			adv := int32(fontSrc.SFNT.GlyphAdvance(gid))
+			p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, makeTextMat(px, py), 0, fauxItalic, []codecpdf.TextGlyph{{ID: gid, Text: glyph.Text, XAdvance: adv}})
+		}
+		flushBatch()
+		codePos += len(runes)
+	}
+	if p.content.SpanCount() > firstBT {
+		if textStyle != nil {
+			p.content.WrapTextStyle(firstBT, *textStyle)
+		} else if pdfFauxBold {
+			boldScale := math.Sqrt(math.Abs(glyphLinear.a*glyphLinear.d - glyphLinear.b*glyphLinear.c))
+			if boldScale <= 0 {
+				boldScale = 1
+			}
+			p.content.WrapFauxBold(firstBT, 2*fauxBold*sizeMM*boldScale, fillPaint.Color)
+		}
+		if needsActual {
+			p.content.WrapActualText(firstBT, p.pdfActualText(obj, fontID, fontSrc))
+		}
+		if needsClip {
+			pdfClip, err := pdfGeometryClipPath(clip, p.height)
+			if err != nil {
+				p.content.ClearTextIsolation()
+				return err
+			}
+			if !pdfClip.Empty() {
+				p.content.WrapClip(firstBT, pdfClip)
+			}
+		}
+	}
+	p.content.ClearTextIsolation()
+	return nil
+}
+
+// emitPDFInvisibleText 为已转矢量路径绘制的文字叠加3 Tr不可见文字层以保障PDF文本可复制
+// 入参: obj 文字对象, fontID 字体标识, fontSrc 可选字体来源, transforms 字形映射, sizeMM 字号(毫米), hScale 水平缩放, matrix 页面矩阵, glyphLinear 字形线性矩阵, fauxItalic 伪斜体, clip 可选裁剪
+// 返回: error 裁剪或编码错误
+func (p *pdfRenderer) emitPDFInvisibleText(obj TextObject, fontID string, fontSrc *codecpdf.FontSource, transforms map[int]textGlyphTransform, sizeMM, hScale float64, matrix, glyphLinear Matrix, fauxItalic float64, clip *GeometryPath) error {
+	actualText := p.pdfActualText(obj, fontID, fontSrc)
+	if actualText == "" {
+		return nil
+	}
+	if fontSrc != nil && fontSrc.SFNT != nil && p.pdfFontGlyphsSupported(obj, fontID, fontSrc, transforms) {
+		return p.emitNativePDFText(obj, fontID, fontSrc, transforms, sizeMM, hScale, matrix, glyphLinear, 0, fauxItalic, Paint{Kind: PaintSolid, Color: color.RGBA{A: 255}}, Paint{}, false, false, false, &codecpdf.TextStrokeStyle{RenderMode: 3}, clip)
+	}
+	if clip != nil && !p.invisibleTextIntersectsClip(obj, sizeMM, hScale, matrix, glyphLinear, clip) {
+		return nil
+	}
+	cx, cy := 0.0, 0.0
+	if len(obj.TextCode) > 0 {
+		positioner := NewTextPositioner(obj.TextCode[0], obj.ReadDirection)
+		pos := positioner.Next()
+		cx, cy = pos.X, pos.Y
+	}
+	px, py := matrix.Transform(cx, cy)
+	g := glyphLinear.Multiply(Matrix{a: hScale, d: 1})
+	m := gfxgo.Affine(g.a, -g.b, -g.c, g.d, px, p.height-py)
+	if fauxItalic != 0 {
+		m = m.Mul(gfxgo.Skew(fauxItalic, 0))
+	}
+	pdfClip, err := pdfGeometryClipPath(clip, p.height)
+	if err != nil {
+		return err
+	}
+	p.content.WriteInvisibleActualText(m, sizeMM, actualText, pdfClip)
+	return nil
+}
+
+// invisibleTextIntersectsClip 判断无字体或零宽字形回退的不可见文本估算字框是否与裁剪区域相交
+// 入参: obj 文字对象, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, glyphLinear 字形线性矩阵, clip 页面裁剪路径
+// 返回: bool 估算文本范围是否与裁剪区域存在交集
+func (p *pdfRenderer) invisibleTextIntersectsClip(obj TextObject, sizeMM, hScale float64, matrix, glyphLinear Matrix, clip *GeometryPath) bool {
+	if clip == nil {
+		return true
+	}
+	if len(*clip) == 0 {
+		return false
+	}
+	cellW := sizeMM * hScale
+	if !finite(cellW) || cellW <= 0 {
+		cellW = 3.5
+	}
+	cellH := sizeMM
+	if !finite(cellH) || cellH <= 0 {
+		cellH = 3.5
+	}
+	ascent := cellH * 0.85
+	descent := cellH * 0.2
+	localBox := Box{X: 0, Y: -ascent, W: cellW, H: ascent + descent}
+	localRect := geometryRectangle(localBox)
+	for _, tc := range obj.TextCode {
+		runes := textCodeRunes(tc.Value)
+		count := len(runes)
+		if count == 0 {
+			continue
+		}
+		positioner := NewTextPositioner(tc, obj.ReadDirection)
+		for range count {
+			pos := positioner.Next()
+			px, py := matrix.Transform(pos.X, pos.Y)
+			gm := TranslationMatrix(px, py).Multiply(glyphLinear)
+			glyphRect, err := p.geometry.Transform(localRect, gm)
+			if err != nil {
+				return true
+			}
+			clipped, err := clipGeometry(p.geometry, glyphRect, clip)
+			if err != nil || len(clipped) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pdfSingleGlyphID 解析可直接合并为批量PDF字形输出的唯一GID
-// 入参: face 字体, glyph 绘制字形
+// 入参: fontSrc 字体来源, glyph 绘制字形
 // 返回: uint16 字形编号, bool 是否可作为单字形批量输出
-func (r *Renderer) pdfSingleGlyphID(face *canvas.FontFace, glyph textGlyph) (uint16, bool) {
+func pdfSingleGlyphID(fontSrc *codecpdf.FontSource, glyph textGlyph) (uint16, bool) {
+	if fontSrc == nil || fontSrc.SFNT == nil {
+		return 0, false
+	}
 	if glyph.GlyphID > 0 && glyph.GlyphID <= 0xFFFF {
 		return uint16(glyph.GlyphID), true
 	}
 	if glyph.GlyphID < 0 {
 		runes := []rune(glyph.Text)
 		if len(runes) == 1 {
-			if id := r.canvasGlyphIndex(face.Font, runes[0]); id != 0 {
+			if id := fontSrc.SFNT.GlyphIndex(runes[0]); id != 0 {
 				return id, true
 			}
 		}
@@ -77,312 +2303,71 @@ func (r *Renderer) pdfSingleGlyphID(face *canvas.FontFace, glyph textGlyph) (uin
 	return 0, false
 }
 
-// RenderText 向单遍内容流写入文字，供原地包裹ActualText、伪粗体与矢量裁剪
-// 入参: text 画布文字, matrix 文字变换
-func (r *pdfRenderer) RenderText(text *canvas.Text, matrix canvas.Matrix) {
-	if r.imageError != nil || r.textClipEmpty {
-		return
-	}
-	r.content.RenderText(text, matrix, func(c *canvas.Canvas, view canvas.Matrix) {
-		c.RenderViewTo(r, view)
-	})
-}
-
-// preserveText 在当前文字对象结束时原地包裹ActualText标记，无需二次解析内容流
-// 入参: first 起始文字span序号, text 原文
-func (r *pdfRenderer) preserveText(first int, text string) {
-	if r.textClipEmpty || r.content.SpanCount() <= first {
-		return
-	}
-	r.content.WrapActualText(first, text)
-}
-
-// preserveFauxBold 在当前文字对象结束时原地包裹Tr=2伪粗体描边状态
-// 入参: first 起始文字span序号, lineWidth 描边线宽(毫米), fillColor 填充纯色
-func (r *pdfRenderer) preserveFauxBold(first int, lineWidth float64, fillColor color.RGBA) {
-	if r.textClipEmpty || lineWidth <= 0 || r.content.SpanCount() <= first {
-		return
-	}
-	r.content.WrapFauxBold(first, lineWidth, fillColor)
-}
-
-// preserveTextStyle 在当前文字对象结束时原地包裹原生PDF文本渲染模式与描边样式
-// 入参: first 起始文字span序号, style 文本渲染模式与描边样式
-func (r *pdfRenderer) preserveTextStyle(first int, style codecpdf.TextStrokeStyle) {
-	if r.textClipEmpty || r.content.SpanCount() <= first {
-		return
-	}
-	r.content.WrapTextStyle(first, style)
-}
-
-// preserveRenderMode 在当前文字对象结束时原地包裹指定PDF文本渲染模式
-// 入参: first 起始文字span序号, mode 文本渲染模式编号
-func (r *pdfRenderer) preserveRenderMode(first int, mode int) {
-	if r.textClipEmpty || r.content.SpanCount() <= first {
-		return
-	}
-	r.content.WrapRenderMode(first, mode)
-}
-
-// beginTextObject 记录当前文字对象所在的画布视图变换并返回结束与恢复闭包
-// 入参: view 画布到输出空间的组合变换
-// 返回: func() 结束文字对象并恢复外层视图状态的闭包
-func (r *pdfRenderer) beginTextObject(view canvas.Matrix) func() {
-	prevView, prevHasView := r.textClipView, r.hasTextClipView
-	r.textClipView = view
-	r.hasTextClipView = true
-	return func() {
-		r.finishTextObject()
-		r.textClipView = prevView
-		r.hasTextClipView = prevHasView
-	}
-}
-
-// setPendingTextClip 记录即将绘制的文字对象原生PDF裁剪路径并隔离前驱BT块
-// 入参: clip 当前画布坐标系裁剪路径
-func (r *pdfRenderer) setPendingTextClip(clip *canvas.Path) {
-	r.content.IsolateNextText()
-	if clip != nil && r.hasTextClipView && r.textClipView != canvas.Identity {
-		clip = clip.Copy().Transform(r.textClipView)
-	}
-	r.textClip = clip
-	r.textClipFirst = r.content.SpanCount()
-	r.textClipEmpty = false
-}
-
-// finishTextObject 在文字对象渲染完毕后原地应用原生PDF矢量裁剪并清理隔离状态
-func (r *pdfRenderer) finishTextObject() {
-	if r.textClip != nil && !r.textClipEmpty && r.content.SpanCount() > r.textClipFirst {
-		r.content.WrapClip(r.textClipFirst, r.textClip)
-	}
-	r.textClip = nil
-	r.textClipEmpty = false
-	r.content.ClearTextIsolation()
-}
-
-// glyphText 使用共享输出字体和既定字形建立PDF文字，不改变字体缓存及定位
-// 入参: face 字体, glyph 字形
-// 返回: *canvas.Text 画布文字, error 字体解析错误
-func (r *pdfRenderer) glyphText(face *canvas.FontFace, glyph textGlyph) (*canvas.Text, error) {
-	outputFace := *face
-	outputFace.FauxBold = 0
-	outputFace.FauxItalic = 0
-	face = &outputFace
-	var text *canvas.Text
-	if glyph.GlyphID < 0 || glyph.GlyphID > 0xffff {
-		text = canvas.NewTextLine(face, glyph.Text, canvas.Left)
-	} else {
-		id := uint16(glyph.GlyphID)
-		text = canvas.NewTextLine(face, " ", canvas.Left)
-		text.WalkLines(func(_ float64, spans []canvas.TextSpan) {
-			for i := range spans {
-				spans[i].Text = glyph.Text
-				spans[i].Glyphs = []canvastext.Glyph{{SFNT: face.Font.SFNT, Size: face.Size, ID: id, XAdvance: int32(face.Font.GlyphAdvance(id)), Text: glyph.Text}}
-			}
-		})
-	}
-	return text, nil
-}
-
-// glyphsText 将同基线连续字形合并为单次PDF文字绘制，以累计字体单位步进消除漂移
-// 入参: face 字体, items 连续字形序列, hScale 水平缩放比例
-// 返回: *canvas.Text 画布文字, error 字体解析错误
-func (r *pdfRenderer) glyphsText(face *canvas.FontFace, items []pdfGlyphItem, hScale float64) (*canvas.Text, error) {
-	if len(items) == 1 {
-		return r.glyphText(face, items[0].glyph)
-	}
-	outputFace := *face
-	outputFace.FauxBold = 0
-	outputFace.FauxItalic = 0
-	face = &outputFace
-	glyphs := make([]canvastext.Glyph, len(items))
-	var joined strings.Builder
-	unitScale := hScale * face.MmPerEm
-	x0 := items[0].x
-	var cursor int64
-	for i, item := range items {
-		adv := int32(face.Font.GlyphAdvance(item.id))
-		if i+1 < len(items) {
-			target := int64(math.Round((items[i+1].x - x0) / unitScale))
-			adv = int32(target - cursor)
-			cursor = target
-		}
-		glyphs[i] = canvastext.Glyph{SFNT: face.Font.SFNT, Size: face.Size, ID: item.id, XAdvance: adv, Text: item.glyph.Text}
-		joined.WriteString(item.glyph.Text)
-	}
-	text := canvas.NewTextLine(face, " ", canvas.Left)
-	combinedText := joined.String()
-	text.WalkLines(func(_ float64, spans []canvas.TextSpan) {
-		for i := range spans {
-			spans[i].Text = combinedText
-			spans[i].Glyphs = glyphs
-		}
-	})
-	return text, nil
-}
-
 // pdfFontGlyphsSupported 检查文本对象的全部字形是否均可使用原字体作为PDF子集字形写出
-// 入参: object 文字对象, fontID 字体标识, face 实际字体, transforms 字形映射
+// 入参: object 文字对象, fontID 字体标识, fontSrc 字体来源, transforms 字形映射
 // 返回: bool 原字体是否支持全部字形原生PDF输出
-func (r *Renderer) pdfFontGlyphsSupported(object TextObject, fontID string, face *canvas.FontFace, transforms map[int]textGlyphTransform) bool {
-	if face == nil || face.Font == nil || face.Font.IsCFF && face.Font.CFF == nil {
+func (p *pdfRenderer) pdfFontGlyphsSupported(object TextObject, fontID string, fontSrc *codecpdf.FontSource, transforms map[int]textGlyphTransform) bool {
+	if fontSrc == nil || fontSrc.SFNT == nil {
 		return false
 	}
+	numGlyphs := int(fontSrc.SFNT.NumGlyphs())
 	position := 0
 	for _, code := range object.TextCode {
 		runes := textCodeRunes(code.Value)
 		var glyphs []textGlyph
 		if code.Index != "" {
-			glyphs = r.parseIndexGlyphs(code.Index, fontID)
+			glyphs = p.renderer.parseIndexGlyphs(code.Index, fontID)
 		} else {
 			glyphs = textCodeGlyphs(runes, transforms, position)
 		}
 		for _, glyph := range glyphs {
-			if glyph.GlyphID == 0 || glyph.GlyphID >= int(face.Font.NumGlyphs()) {
+			if glyph.GlyphID == 0 || glyph.GlyphID >= numGlyphs {
 				return false
 			}
 			if glyph.GlyphID < 0 {
-				for _, char := range glyph.Text {
-					if r.canvasGlyphIndex(face.Font, char) == 0 {
+				for _, ch := range glyph.Text {
+					if fontSrc.SFNT.GlyphIndex(ch) == 0 {
 						return false
 					}
 				}
 			}
 		}
 		position += len(runes)
-	}
-	return true
-}
-
-// pdfTextSupported 核对原生文字的字形合法性，并通过原生PDF矢量裁剪保留带边界裁剪的真文字
-// 入参: object 文字对象, fontID 字体标识, face 实际字体, transforms 字形映射, clip 裁剪路径, height 页面高度, matrix 对象变换, glyphMatrix 字形变换, stroked 是否包含描边或伪粗体
-// 返回: bool 是否能以PDF原生文字完整保留外观
-func (r *Renderer) pdfTextSupported(object TextObject, fontID string, face *canvas.FontFace, transforms map[int]textGlyphTransform, clip *canvas.Path, height float64, matrix Matrix, glyphMatrix canvas.Matrix, stroked bool) bool {
-	if face.Font.IsCFF && face.Font.CFF == nil {
-		return false
-	}
-	var pdfOut *pdfRenderer
-	if r.pageContext != nil {
-		pdfOut, _ = r.pageContext.Value(pdfRendererCtxKey{}).(*pdfRenderer)
-	}
-	if clip != nil && clip.Empty() {
-		if pdfOut != nil {
-			pdfOut.textClipEmpty = true
-			return true
-		}
-		return false
-	}
-	var rect canvas.Rect
-	isRectClip := false
-	if clip != nil {
-		rect, isRectClip = rectangularPath(clip)
-		if isRectClip {
-			const tolerance = 1e-9
-			rect = canvas.Rect{X0: rect.X0 - tolerance, Y0: rect.Y0 - tolerance, X1: rect.X1 + tolerance, Y1: rect.Y1 + tolerance}
-		} else if pdfOut == nil {
-			return false
-		}
-	}
-	scale := object.HScale
-	if scale == 0 {
-		scale = 1
-	}
-	needsNativeClip := clip != nil && (!isRectClip || stroked)
-	position := 0
-	for _, code := range object.TextCode {
-		runes := textCodeRunes(code.Value)
-		var glyphs []textGlyph
-		if code.Index != "" {
-			glyphs = r.parseIndexGlyphs(code.Index, fontID)
-		} else {
-			glyphs = textCodeGlyphs(runes, transforms, position)
-		}
-		positioner := NewTextPositioner(code, object.ReadDirection)
-		for _, glyph := range glyphs {
-			if glyph.GlyphID == 0 || glyph.GlyphID >= int(face.Font.NumGlyphs()) {
-				return false
-			}
-			if glyph.GlyphID < 0 {
-				for _, char := range glyph.Text {
-					if r.canvasGlyphIndex(face.Font, char) == 0 {
-						return false
-					}
-				}
-			}
-			origin := positioner.Next()
-			if clip == nil || needsNativeClip {
-				continue
-			}
-			path, _ := r.cachedTextGlyphPath(face, glyph)
-			if path == nil || r.renderError != nil {
-				return false
-			}
-			if path.Empty() {
-				continue
-			}
-			x, y := matrix.Transform(origin.X, origin.Y)
-			view := canvas.Identity.Translate(x, height-y).Mul(glyphMatrix).Scale(scale, 1)
-			if !rect.Contains(path.Copy().Transform(view).Bounds()) {
-				if pdfOut == nil {
-					return false
-				}
-				needsNativeClip = true
-			}
-		}
-		position += len(runes)
-	}
-	if pdfOut != nil {
-		if needsNativeClip {
-			pdfOut.setPendingTextClip(clip)
-		} else if stroked || face.FauxBold > 0 {
-			pdfOut.content.IsolateNextText()
-		}
 	}
 	return true
 }
 
 // glyphToUnicodeRune 缓存字体字形编号在PDF ToUnicode表中的首字符映射
-// 入参: renderer 渲染器, font 画布字体, gid 字形编号
+// 入参: fontSrc 字体来源, gid 字形编号
 // 返回: rune 映射码点, bool 是否存在有效映射
-func (p *pdfRenderer) glyphToUnicodeRune(renderer *Renderer, font *canvas.Font, gid uint16) (rune, bool) {
-	if font == nil || font.SFNT == nil {
+func (p *pdfRenderer) glyphToUnicodeRune(fontSrc *codecpdf.FontSource, gid uint16) (rune, bool) {
+	if fontSrc == nil || fontSrc.SFNT == nil {
 		return 0, false
 	}
-	table := p.glyphUnicode[font]
+	table := p.glyphUnicode[fontSrc]
 	if table != nil {
 		if ch, ok := table[gid]; ok {
 			return ch, ch >= 0
 		}
 	} else {
 		if p.glyphUnicode == nil {
-			p.glyphUnicode = make(map[*canvas.Font]map[uint16]rune)
+			p.glyphUnicode = make(map[*codecpdf.FontSource]map[uint16]rune)
 		}
 		table = make(map[uint16]rune)
-		p.glyphUnicode[font] = table
+		p.glyphUnicode[fontSrc] = table
 	}
-	if ch, ok := renderer.canvasGlyphToUnicode(font, gid); ok {
-		table[gid] = ch
-		return ch, true
+	if rs := fontSrc.SFNT.GlyphToUnicode(gid); len(rs) == 1 {
+		table[gid] = rs[0]
+		return rs[0], true
 	}
 	table[gid] = -1
 	return 0, false
 }
 
-// pdfTextNeedsActualText 判断原生PDF文字是否无法仅靠ToUnicode精确还原原文而需要注入ActualText
-// 入参: pdfOutput PDF渲染器, object 文字对象, fontID 字体标识, face 实际字体, transforms 字形映射
-// 返回: bool 是否需要注入ActualText
-func (r *Renderer) pdfTextNeedsActualText(pdfOutput *pdfRenderer, object TextObject, fontID string, face *canvas.FontFace, transforms map[int]textGlyphTransform) bool {
-	needs := r.checkPDFTextNeedsActualText(pdfOutput, object, fontID, face, transforms)
-	if needs && pdfOutput != nil && !pdfOutput.textClipEmpty {
-		pdfOutput.content.IsolateNextText()
-	}
-	return needs
-}
-
 // checkPDFTextNeedsActualText 逐字检查字体ToUnicode映射能否无损还原OFD原文
-// 入参: pdfOutput PDF渲染器, object 文字对象, fontID 字体标识, face 实际字体, transforms 字形映射
+// 入参: object 文字对象, fontID 字体标识, fontSrc 字体来源, transforms 字形映射
 // 返回: bool 是否需要注入ActualText
-func (r *Renderer) checkPDFTextNeedsActualText(pdfOutput *pdfRenderer, object TextObject, fontID string, face *canvas.FontFace, transforms map[int]textGlyphTransform) bool {
+func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID string, fontSrc *codecpdf.FontSource, transforms map[int]textGlyphTransform) bool {
 	if object.ReadDirection != 0 || object.CharDirection != 0 {
 		return true
 	}
@@ -394,16 +2379,16 @@ func (r *Renderer) checkPDFTextNeedsActualText(pdfOutput *pdfRenderer, object Te
 		}
 		runes := textCodeRunes(tc.Value)
 		if tc.Index != "" {
-			glyphs := r.parseIndexGlyphs(tc.Index, fontID)
+			glyphs := p.renderer.parseIndexGlyphs(tc.Index, fontID)
 			if len(runes) > 0 && len(runes) != len(glyphs) {
 				return true
 			}
 			for i, glyph := range glyphs {
-				gid, ok := r.pdfSingleGlyphID(face, glyph)
+				gid, ok := pdfSingleGlyphID(fontSrc, glyph)
 				if !ok {
 					return true
 				}
-				mapped, has := pdfOutput.glyphToUnicodeRune(r, face.Font, gid)
+				mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
 				if !has || mapped > 0xFFFF {
 					return true
 				}
@@ -428,11 +2413,11 @@ func (r *Renderer) checkPDFTextNeedsActualText(pdfOutput *pdfRenderer, object Te
 				if ch > 0xFFFF {
 					return true
 				}
-				gid := r.canvasGlyphIndex(face.Font, ch)
+				gid := fontSrc.SFNT.GlyphIndex(ch)
 				if gid == 0 {
 					return true
 				}
-				mapped, has := pdfOutput.glyphToUnicodeRune(r, face.Font, gid)
+				mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
 				if !has || mapped != ch {
 					return true
 				}
@@ -448,11 +2433,11 @@ func (r *Renderer) checkPDFTextNeedsActualText(pdfOutput *pdfRenderer, object Te
 			if runes[i] > 0xFFFF {
 				return true
 			}
-			gid, ok := r.pdfSingleGlyphID(face, glyph)
+			gid, ok := pdfSingleGlyphID(fontSrc, glyph)
 			if !ok {
 				return true
 			}
-			mapped, has := pdfOutput.glyphToUnicodeRune(r, face.Font, gid)
+			mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
 			if !has || mapped != runes[i] {
 				return true
 			}
@@ -463,9 +2448,9 @@ func (r *Renderer) checkPDFTextNeedsActualText(pdfOutput *pdfRenderer, object Te
 }
 
 // pdfActualText 提取PDF可复制原文，对TextCode.Index优先保留显式文本或通过cmap反查Unicode
-// 入参: object 文字对象, fontID 字体标识, face 字体
+// 入参: object 文字对象, fontID 字体标识, fontSrc 字体来源
 // 返回: string PDF ActualText原文
-func (r *Renderer) pdfActualText(object TextObject, fontID string, face *canvas.FontFace) string {
+func (p *pdfRenderer) pdfActualText(object TextObject, fontID string, fontSrc *codecpdf.FontSource) string {
 	hasIndex := false
 	for _, code := range object.TextCode {
 		if code.Index != "" {
@@ -491,10 +2476,10 @@ func (r *Renderer) pdfActualText(object TextObject, fontID string, face *canvas.
 			text.WriteString(string(runes))
 			continue
 		}
-		if reverse == nil && face != nil && face.Font != nil {
-			reverse = basefont.ReverseCmap(face.Font.Tables["cmap"])
+		if reverse == nil && fontSrc != nil && fontSrc.SFNT != nil {
+			reverse = basefont.ReverseCmap(fontSrc.SFNT.Tables["cmap"])
 		}
-		glyphs := r.parseIndexGlyphs(code.Index, fontID)
+		glyphs := p.renderer.parseIndexGlyphs(code.Index, fontID)
 		mapped := false
 		var segment strings.Builder
 		for _, glyph := range glyphs {
@@ -502,8 +2487,8 @@ func (r *Renderer) pdfActualText(object TextObject, fontID string, face *canvas.
 				segment.WriteString(glyph.Text)
 				mapped = true
 			} else if glyph.GlyphID > 0 && glyph.GlyphID <= 0xFFFF {
-				if char, ok := reverse[uint16(glyph.GlyphID)]; ok {
-					segment.WriteRune(char)
+				if ch, ok := reverse[uint16(glyph.GlyphID)]; ok {
+					segment.WriteRune(ch)
 					mapped = true
 				}
 			}
@@ -517,195 +2502,450 @@ func (r *Renderer) pdfActualText(object TextObject, fontID string, face *canvas.
 	return text.String()
 }
 
-// emitPDFInvisibleText 为已转矢量路径绘制的文字叠加3 Tr不可见文字层以保障PDF文本可复制
-// 入参: ctx 画布上下文, pdfOutput PDF渲染器, obj 有效文本对象, fontID 字体标识, face 字体, transforms 字形映射, pageH 页面高度, bx 边界X, by 边界Y, ctm 合并变换, localCTM 局部变换, parentCTM 父变换, boundaryInCTM 边界是否参与父变换, hScale 水平缩放, useTextMatrix 是否使用文字矩阵, glyphMatrix 字形变换矩阵, clipPath 裁剪路径
-func (r *Renderer) emitPDFInvisibleText(ctx *canvas.Context, pdfOutput *pdfRenderer, obj TextObject, fontID string, face *canvas.FontFace, transforms map[int]textGlyphTransform, pageH, bx, by float64, ctm, localCTM Matrix, parentCTM *Matrix, boundaryInCTM bool, hScale float64, useTextMatrix bool, glyphMatrix canvas.Matrix, clipPath *canvas.Path) {
-	actualText := r.pdfActualText(obj, fontID, face)
-	if actualText == "" {
-		return
+// validJPEGStream 按JPEG标记结构快速校验字节流完整性，不执行像素解码
+// 入参: data JPEG原始字节
+// 返回: bool 字节流是否完整包含SOI、SOF、SOS与EOI
+func validJPEGStream(data []byte) bool {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return false
 	}
-	if r.pdfFontGlyphsSupported(obj, fontID, face, transforms) {
-		pdfOutput.content.IsolateNextText()
-		firstBT := pdfOutput.content.SpanCount()
-		var batch []pdfGlyphItem
-		var batchIDs map[uint16]bool
-		var batchY, batchCanvasX, batchCanvasY float64
-		flushBatch := func() {
-			if len(batch) == 0 {
-				return
+	hasSOF := false
+	hasSOS := false
+	i := 2
+	for i < len(data) {
+		if data[i] != 0xFF {
+			return false
+		}
+		for i < len(data) && data[i] == 0xFF {
+			i++
+		}
+		if i >= len(data) {
+			return false
+		}
+		marker := data[i]
+		i++
+		if marker == 0x00 || marker == 0xD8 {
+			return false
+		}
+		if marker == 0xD9 {
+			return hasSOF && hasSOS
+		}
+		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if i+2 > len(data) {
+			return false
+		}
+		segLen := int(data[i])<<8 | int(data[i+1])
+		if segLen < 2 || i+segLen > len(data) {
+			return false
+		}
+		if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+			if segLen < 8 {
+				return false
 			}
-			ctx.SetFillColor(canvas.Black)
-			ctx.SetStrokeColor(canvas.Transparent)
-			text, err := pdfOutput.glyphsText(face, batch, hScale)
-			batch = batch[:0]
-			clear(batchIDs)
-			if err != nil {
-				r.renderError = err
-				return
+			hasSOF = true
+		}
+		if marker == 0xDA {
+			if !hasSOF || segLen < 6 {
+				return false
 			}
-			needTransform := useTextMatrix || hScale != 1 || face.FauxItalic != 0
-			if needTransform {
-				ctx.Push()
-				ctx.Translate(batchCanvasX, batchCanvasY)
-				if useTextMatrix {
-					ctx.ComposeView(glyphMatrix)
+			hasSOS = true
+			i += segLen
+			for i < len(data) {
+				idx := bytes.IndexByte(data[i:], 0xFF)
+				if idx < 0 {
+					return false
 				}
-				if hScale != 1 {
-					ctx.Scale(hScale, 1)
+				i += idx
+				if i+1 >= len(data) {
+					return false
 				}
-				if face.FauxItalic != 0 {
-					ctx.ComposeView(canvas.Identity.Shear(face.FauxItalic, 0))
+				if data[i+1] == 0x00 {
+					i += 2
+					continue
 				}
-				ctx.DrawText(0, 0, text)
-				ctx.Pop()
-			} else {
-				ctx.DrawText(batchCanvasX, batchCanvasY, text)
+				j := i + 1
+				for j < len(data) && data[j] == 0xFF {
+					j++
+				}
+				if j >= len(data) {
+					return false
+				}
+				next := data[j]
+				if next >= 0xD0 && next <= 0xD7 {
+					i = j + 1
+					continue
+				}
+				if next == 0x00 {
+					return false
+				}
+				i = j - 1
+				break
+			}
+			continue
+		}
+		i += segLen
+	}
+	return false
+}
+
+// tryPDFRawImage 检测不透明JPEG、JP2/JPX与JBIG2原始流并构造零像素重编码直通对象
+// 入参: ctx 取消Context, data 原始图像字节
+// 返回: *pdfRawImage 可直通图像，不满足条件时为nil
+func tryPDFRawImage(ctx context.Context, data []byte) *pdfRawImage {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || len(data) == 0 {
+		return nil
+	}
+	if baseimage.IsJPEG(data) && validJPEGStream(data) {
+		enc, _, err := baseimage.DecodeContext(ctx, data)
+		if err != nil {
+			return nil
+		}
+		encoded, ok := wrapEncodedImage(enc).(*EncodedImage)
+		if !ok {
+			return nil
+		}
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || encoded.Bounds() != image.Rect(0, 0, cfg.Width, cfg.Height) {
+			return nil
+		}
+		if encoded.ColorModel() != cfg.ColorModel {
+			return nil
+		}
+		colorSpace := ""
+		switch cfg.ColorModel {
+		case color.YCbCrModel:
+			colorSpace = "DeviceRGB"
+		case color.GrayModel:
+			colorSpace = "DeviceGray"
+		default:
+			return nil
+		}
+		return &pdfRawImage{raw: &codecpdf.RawImage{Filter: "DCTDecode", Width: cfg.Width, Height: cfg.Height, BitsPerComponent: 8, ColorSpace: colorSpace, Data: data}}
+	}
+	if isJP2Container(data) || isJ2KCodestream(data) {
+		decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(data), nil)
+		if err != nil {
+			return nil
+		}
+		info := decoder.Info()
+		_ = decoder.Close()
+		w, h := info.Bounds.Dx(), info.Bounds.Dy()
+		if w <= 0 || h <= 0 || len(info.Components) == 0 {
+			return nil
+		}
+		for _, ch := range info.Channels {
+			if ch.Type == j2kgo.ChannelOpacity || ch.Type == j2kgo.ChannelPremultiplied {
+				return nil
 			}
 		}
-		codePos := 0
-		for _, tc := range obj.TextCode {
-			runes := textCodeRunes(tc.Value)
-			var glyphs []textGlyph
-			if tc.Index != "" {
-				glyphs = r.parseIndexGlyphs(tc.Index, fontID)
-			} else {
-				glyphs = textCodeGlyphs(runes, transforms, codePos)
-			}
-			positioner := NewTextPositioner(tc, obj.ReadDirection)
-			for i, glyph := range glyphs {
-				if tc.Index != "" && glyph.Text == "" && len(runes) == len(glyphs) {
-					glyph.Text = string(runes[i])
-				}
-				pos := positioner.Next()
-				cx, cy := pos.X, pos.Y
-				var canvasX, canvasY float64
-				if boundaryInCTM && parentCTM != nil {
-					tx, ty := localCTM.Transform(cx, cy)
-					tx, ty = parentCTM.Transform(tx+bx, ty+by)
-					canvasX, canvasY = tx, pageH-ty
-				} else {
-					tx, ty := ctm.Transform(cx, cy)
-					canvasX, canvasY = tx+bx, pageH-(ty+by)
-				}
-				if obj.CharDirection == 0 && face.MmPerEm > 0 && hScale != 0 {
-					if gid, ok := r.pdfSingleGlyphID(face, glyph); ok {
-						canJoin := len(batch) == 0
-						if !canJoin && math.Abs(cy-batchY) <= 1e-9 {
-							unitScale := hScale * face.MmPerEm
-							delta := cx - batch[0].x
-							target := math.Round(delta / unitScale)
-							cffOK := !face.Font.IsCFF || batchIDs[gid] || len(batchIDs) < 228
-							canJoin = cffOK && math.Abs(target) < 1e7 && math.Abs(target*unitScale-delta) <= 1e-3
-						}
-						if !canJoin {
-							flushBatch()
-							if r.renderError != nil {
-								pdfOutput.content.ClearTextIsolation()
-								return
-							}
-						}
-						if len(batch) == 0 {
-							batchY, batchCanvasX, batchCanvasY = cy, canvasX, canvasY
-						}
-						if face.Font.IsCFF {
-							if batchIDs == nil {
-								batchIDs = make(map[uint16]bool)
-							}
-							batchIDs[gid] = true
-						}
-						batch = append(batch, pdfGlyphItem{glyph: glyph, id: gid, x: cx})
-						continue
-					}
-					flushBatch()
-					if r.renderError != nil {
-						pdfOutput.content.ClearTextIsolation()
-						return
-					}
-				}
-				ctx.SetFillColor(canvas.Black)
-				ctx.SetStrokeColor(canvas.Transparent)
-				text, err := pdfOutput.glyphText(face, glyph)
-				if err != nil {
-					r.renderError = err
-					pdfOutput.content.ClearTextIsolation()
-					return
-				}
-				if useTextMatrix || hScale != 1 || face.FauxItalic != 0 {
-					ctx.Push()
-					ctx.Translate(canvasX, canvasY)
-					if useTextMatrix {
-						ctx.ComposeView(glyphMatrix)
-					}
-					if hScale != 1 {
-						ctx.Scale(hScale, 1)
-					}
-					if face.FauxItalic != 0 {
-						ctx.ComposeView(canvas.Identity.Shear(face.FauxItalic, 0))
-					}
-					ctx.DrawText(0, 0, text)
-					ctx.Pop()
-				} else {
-					ctx.DrawText(canvasX, canvasY, text)
-				}
-			}
-			flushBatch()
-			if r.renderError != nil {
-				pdfOutput.content.ClearTextIsolation()
-				return
-			}
-			codePos += len(runes)
+		bpc := info.Components[0].Precision
+		if bpc == 0 || bpc > 16 || info.Components[0].Signed {
+			return nil
 		}
-		if pdfOutput.content.SpanCount() > firstBT {
-			pdfOutput.preserveRenderMode(firstBT, 3)
-			if r.checkPDFTextNeedsActualText(pdfOutput, obj, fontID, face, transforms) {
-				pdfOutput.preserveText(firstBT, actualText)
-			}
-			if clipPath != nil {
-				pdfOutput.content.WrapClip(firstBT, clipPath.Copy().Transform(ctx.CoordSystemView().Mul(ctx.View())))
+		for _, comp := range info.Components[1:] {
+			if comp.Precision != bpc || comp.Signed {
+				return nil
 			}
 		}
-		pdfOutput.content.ClearTextIsolation()
-		return
+		raw := &codecpdf.RawImage{Filter: "JPXDecode", Width: w, Height: h, Data: data}
+		if !isJP2Container(data) {
+			switch bpc {
+			case 1, 2, 4, 8, 16:
+			default:
+				return nil
+			}
+			switch len(info.Components) {
+			case 1:
+				raw.ColorSpace = "DeviceGray"
+			case 3:
+				raw.ColorSpace = "DeviceRGB"
+			default:
+				return nil
+			}
+			raw.BitsPerComponent = int(bpc)
+		}
+		return &pdfRawImage{raw: raw}
 	}
-	cx, cy := 0.0, 0.0
-	if len(obj.TextCode) > 0 {
-		positioner := NewTextPositioner(obj.TextCode[0], obj.ReadDirection)
-		pos := positioner.Next()
-		cx, cy = pos.X, pos.Y
+	if isJBIG2File(data) {
+		cfg, err := jbig2.DecodeConfig(bytes.NewReader(data))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.ColorModel != color.GrayModel {
+			return nil
+		}
+		embedded, ok := extractEmbeddedJBIG2(data)
+		if !ok {
+			decoded, decErr := jbig2.Decode(bytes.NewReader(data))
+			if decErr != nil {
+				return nil
+			}
+			var out bytes.Buffer
+			if encErr := jbig2.EncodeEmbeddedContext(ctx, &out, decoded, nil); encErr != nil {
+				return nil
+			}
+			embedded = out.Bytes()
+		}
+		return &pdfRawImage{raw: &codecpdf.RawImage{Filter: "JBIG2Decode", Width: cfg.Width, Height: cfg.Height, BitsPerComponent: 1, ColorSpace: "DeviceGray", Data: embedded}}
 	}
-	var canvasX, canvasY float64
-	if boundaryInCTM && parentCTM != nil {
-		tx, ty := localCTM.Transform(cx, cy)
-		tx, ty = parentCTM.Transform(tx+bx, ty+by)
-		canvasX, canvasY = tx, pageH-ty
+	return nil
+}
+
+// extractEmbeddedJBIG2 从单页顺序组织JBIG2文件剥离文件头与结束段得到PDF嵌入式流
+// 入参: data 独立JBIG2文件字节
+// 返回: []byte PDF嵌入式JBIG2流, bool 是否成功剥离
+func extractEmbeddedJBIG2(data []byte) ([]byte, bool) {
+	dataLen := uint64(len(data))
+	if dataLen < 9 || !isJBIG2File(data) {
+		return nil, false
+	}
+	flags := data[8]
+	if flags&1 == 0 {
+		return nil, false
+	}
+	pos := uint64(9)
+	if flags&2 == 0 {
+		if dataLen < 13 {
+			return nil, false
+		}
+		if binary.BigEndian.Uint32(data[9:13]) != 1 {
+			return nil, false
+		}
+		pos = 13
+	}
+	var out bytes.Buffer
+	out.Grow(len(data) - int(pos))
+	pageInfos := 0
+	for pos < dataLen {
+		segStart := pos
+		if dataLen-pos < 6 {
+			return nil, false
+		}
+		segNum := binary.BigEndian.Uint32(data[pos : pos+4])
+		segFlags := data[pos+4]
+		segType := segFlags & 0x3F
+		pageAssocLong := segFlags&0x40 != 0
+		pos += 5
+		refByte := data[pos]
+		refCount := uint64(refByte >> 5)
+		if refCount <= 4 {
+			pos++
+		} else if refCount == 7 {
+			if dataLen-pos < 4 {
+				return nil, false
+			}
+			refCount = uint64(binary.BigEndian.Uint32(data[pos:pos+4]) & 0x1FFFFFFF)
+			retBytes := (refCount + 8) / 8
+			if dataLen-pos < 4+retBytes {
+				return nil, false
+			}
+			pos += 4 + retBytes
+		} else {
+			return nil, false
+		}
+		refSize := uint64(4)
+		if segNum <= 256 {
+			refSize = 1
+		} else if segNum <= 65536 {
+			refSize = 2
+		}
+		pageAssocSize := uint64(1)
+		if pageAssocLong {
+			pageAssocSize = 4
+		}
+		refBytes := refCount * refSize
+		if dataLen-pos < refBytes+pageAssocSize+4 {
+			return nil, false
+		}
+		pos += refBytes + pageAssocSize
+		segDataLen := binary.BigEndian.Uint32(data[pos : pos+4])
+		pos += 4
+		if segDataLen == 0xFFFFFFFF || dataLen-pos < uint64(segDataLen) {
+			return nil, false
+		}
+		pos += uint64(segDataLen)
+		if segType == 48 {
+			pageInfos++
+			if pageInfos > 1 {
+				return nil, false
+			}
+		}
+		if segType == 49 || segType == 51 {
+			continue
+		}
+		out.Write(data[segStart:pos])
+	}
+	if out.Len() == 0 {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+// rawImageResource 在无蒙版且不透明时读取并按路径与内容摘要去重缓存JPEG、JPX或JBIG2原始流直通对象
+// 入参: renderer 渲染器, obj 图像对象
+// 返回: *pdfRawImage 可直通图像，不满足条件时为nil
+func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdfRawImage {
+	if renderer == nil || renderer.reader == nil || obj.ImageMask != "" {
+		return nil
+	}
+	if obj.Alpha != nil && clampColor(*obj.Alpha) < 255 {
+		return nil
+	}
+	primary := obj.ResourceID
+	if obj.Substitution != "" && !sameResourceID(obj.Substitution, obj.ResourceID) && (renderer.printing || renderer.dpi >= 300) {
+		primary = obj.Substitution
+	}
+	resPath, ok := renderer.reader.resolveResPathScoped(renderer.pageResources, primary)
+	if !ok {
+		return nil
+	}
+	clean := renderer.reader.resolvePackagePath(renderer.reader.ResPath(resPath))
+	var cacheKey pdfRawCacheKey
+	if memData, inMem := renderer.reader.files[clean]; inMem {
+		if len(memData) == 0 {
+			return nil
+		}
+		cacheKey = pdfRawCacheKey{memPtr: &memData[0], memLen: len(memData), path: clean}
+	} else if renderer.reader.archiveID != 0 {
+		cacheKey = pdfRawCacheKey{archiveID: renderer.reader.archiveID, path: clean}
+	} else if renderer.reader.zip != nil {
+		cacheKey = pdfRawCacheKey{zip: renderer.reader.zip, path: clean}
+	} else if src := renderer.reader.encryptedSource(); src != nil {
+		cacheKey = pdfRawCacheKey{encrypted: src, path: clean}
 	} else {
-		tx, ty := ctm.Transform(cx, cy)
-		canvasX, canvasY = tx+bx, pageH-(ty+by)
+		cacheKey = pdfRawCacheKey{reader: renderer.reader, path: clean}
 	}
-	m := canvas.Identity.Translate(canvasX, canvasY)
-	if useTextMatrix {
-		m = m.Mul(glyphMatrix)
+	p.session.rawMu.Lock()
+	if cached, found := p.session.rawCache[cacheKey]; found {
+		p.session.rawMu.Unlock()
+		return cached
 	}
-	if hScale != 1 {
-		m = m.Scale(hScale, 1)
+	p.session.rawMu.Unlock()
+	ctx := renderer.pageContext
+	if ctx == nil {
+		ctx = renderer.outputContext()
 	}
-	fontSize := obj.Size
-	if face != nil {
-		if face.FauxItalic != 0 {
-			m = m.Shear(face.FauxItalic, 0)
-		}
-		if face.Size > 0 {
-			fontSize = face.Size
-		}
-	} else if !useTextMatrix {
-		if scale := ctm.YScale(); scale > 0 && fontSize > 0 {
-			fontSize *= scale
-		}
+	data, err := renderer.reader.readFileViewContext(ctx, clean)
+	if err != nil {
+		return nil
 	}
-	view := ctx.CoordSystemView().Mul(ctx.View())
-	var pdfClip *canvas.Path
-	if clipPath != nil {
-		pdfClip = clipPath.Copy().Transform(view)
+	digest := sha256.Sum256(data)
+	p.session.rawMu.Lock()
+	if cached, found := p.session.rawDigest[digest]; found {
+		p.session.rawCache[cacheKey] = cached
+		p.session.rawMu.Unlock()
+		return cached
 	}
-	pdfOutput.content.WriteInvisibleActualText(view.Mul(m), fontSize, actualText, pdfClip)
+	p.session.rawMu.Unlock()
+	raw := tryPDFRawImage(ctx, data)
+	if raw == nil && ctx.Err() != nil {
+		return nil
+	}
+	if raw != nil {
+		raw.raw.Key = raw
+	}
+	p.session.rawMu.Lock()
+	if existing, found := p.session.rawDigest[digest]; found {
+		p.session.rawCache[cacheKey] = existing
+		p.session.rawMu.Unlock()
+		return existing
+	}
+	p.session.rawDigest[digest] = raw
+	p.session.rawCache[cacheKey] = raw
+	p.session.rawMu.Unlock()
+	return raw
+}
+
+// rawJPEGFromEncoded 将不透明且无额外色彩转换的惰性JPEG图像转入内容去重的DCTDecode直通对象
+// 入参: encoded 惰性编码JPEG图像
+// 返回: *pdfRawImage 可直通JPEG对象，不满足条件时为nil
+func (p *pdfRenderer) rawJPEGFromEncoded(encoded *EncodedImage) *pdfRawImage {
+	data := encoded.Bytes()
+	if !validJPEGStream(data) {
+		return nil
+	}
+	digest := sha256.Sum256(data)
+	p.session.rawMu.Lock()
+	if cached, found := p.session.rawDigest[digest]; found {
+		p.session.rawMu.Unlock()
+		return cached
+	}
+	p.session.rawMu.Unlock()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || encoded.Bounds() != image.Rect(0, 0, cfg.Width, cfg.Height) {
+		return nil
+	}
+	if encoded.ColorModel() != cfg.ColorModel {
+		return nil
+	}
+	colorSpace := ""
+	switch cfg.ColorModel {
+	case color.YCbCrModel:
+		colorSpace = "DeviceRGB"
+	case color.GrayModel:
+		colorSpace = "DeviceGray"
+	default:
+		return nil
+	}
+	raw := &pdfRawImage{raw: &codecpdf.RawImage{Filter: "DCTDecode", Width: cfg.Width, Height: cfg.Height, BitsPerComponent: 8, ColorSpace: colorSpace, Data: data}}
+	raw.raw.Key = raw
+	p.session.rawMu.Lock()
+	if existing, found := p.session.rawDigest[digest]; found {
+		p.session.rawMu.Unlock()
+		return existing
+	}
+	p.session.rawDigest[digest] = raw
+	p.session.rawMu.Unlock()
+	return raw
+}
+
+// ColorModel 返回直通图像的占位颜色模型
+// 返回: color.Model 颜色模型
+func (p *pdfRawImage) ColorModel() color.Model {
+	if p.raw.ColorSpace == "DeviceGray" {
+		return color.GrayModel
+	}
+	return color.RGBAModel
+}
+
+// Bounds 返回直通图像的真实像素尺寸
+// 返回: image.Rectangle 图像边界
+func (p *pdfRawImage) Bounds() image.Rectangle {
+	return image.Rect(0, 0, p.raw.Width, p.raw.Height)
+}
+
+// At 返回直通图像占位像素
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Color 透明占位色
+func (p *pdfRawImage) At(x, y int) color.Color {
+	return color.Transparent
+}
+
+// pdfContextDone 返回Context取消Channel，空Context返回nil
+// 入参: ctx 取消Context
+// 返回: <-chan struct{} 取消Channel
+func pdfContextDone(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Done()
+}
+
+// pdfContextErr 返回Context取消错误，空Context返回nil
+// 入参: ctx 取消Context
+// 返回: error 取消错误
+func pdfContextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+// isPDFCancelError 判断错误是否属于取消或超时导致的失败，避免将其缓存到共享单飞表
+// 入参: ctx 取消Context, err 错误信息
+// 返回: bool 是否为取消或超时错误
+func isPDFCancelError(ctx context.Context, err error) bool {
+	return err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil))
 }

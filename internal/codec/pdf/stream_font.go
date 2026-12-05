@@ -28,7 +28,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tdewolff/canvas"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -36,15 +35,80 @@ import (
 // cmapChunkLimit 为ISO 32000-1规定的ToUnicode CMap单段最大映射条数
 const cmapChunkLimit = 100
 
+// FontSource 描述独立于绘图库的PDF输出字体来源与只读SFNT解析结构
+type FontSource struct {
+	Digest [32]byte
+	Name   string
+	Bold   bool
+	Italic bool
+	Data   []byte
+	SFNT   *basefont.SFNT
+}
+
+// NewFontSource 从只读SFNT字体字节解析并构造PDF输出字体来源
+// 入参: name 字体名称, data SFNT字节, bold 是否粗体, italic 是否斜体
+// 返回: *FontSource 字体来源, error 解析错误
+func NewFontSource(name string, data []byte, bold, italic bool) (*FontSource, error) {
+	sfnt, err := basefont.ParseSFNT(data)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(name) == "" {
+		name = basefont.SFNTName(sfnt, 6, 4, 1)
+	}
+	return &FontSource{
+		Digest: sha256.Sum256(data),
+		Name:   name,
+		Bold:   bold,
+		Italic: italic,
+		Data:   data,
+		SFNT:   sfnt,
+	}, nil
+}
+
+// glyphSubsetter 维护源字形编号到连续子集CID的单调双向映射
+type glyphSubsetter struct {
+	index map[uint16]uint16
+	list  []uint16
+}
+
+// newGlyphSubsetter 创建预置.notdef(0)字形的子集映射器
+// 返回: *glyphSubsetter 子集映射器
+func newGlyphSubsetter() *glyphSubsetter {
+	return &glyphSubsetter{
+		index: map[uint16]uint16{0: 0},
+		list:  []uint16{0},
+	}
+}
+
+// get 登记源GID并返回连续子集CID编号
+// 入参: gid 源字体字形编号
+// 返回: uint16 子集编号
+func (s *glyphSubsetter) get(gid uint16) uint16 {
+	if mapped, ok := s.index[gid]; ok {
+		return mapped
+	}
+	next := uint16(len(s.list))
+	s.index[gid] = next
+	s.list = append(s.list, gid)
+	return next
+}
+
+// glyphs 返回按子集CID顺序排列的源GID切片副本
+// 返回: []uint16 源GID列表
+func (s *glyphSubsetter) glyphs() []uint16 {
+	return slices.Clone(s.list)
+}
+
 // FontEntry 保存单个PDF输出字体的对象引用、资源名及并发安全字形子集表
 type FontEntry struct {
 	Ref          pdfgo.Reference
 	Name         pdfgo.Name
-	Font         *canvas.Font
+	Font         *FontSource
 	Vertical     bool
 	StandardName string
 	mu           sync.Mutex
-	subset       *canvas.FontSubsetter
+	subset       *glyphSubsetter
 }
 
 // FontRegistry 管理文档级PDF字体对象去重、并发字形收集与并行子集写出
@@ -58,9 +122,10 @@ type FontRegistry struct {
 	level    int
 }
 
-// fontRegistryKey 按字体实例与书写方向隔离PDF字体对象
+// fontRegistryKey 按字体内容摘要与书写方向隔离PDF字体对象
 type fontRegistryKey struct {
-	font     *canvas.Font
+	digest   [32]byte
+	stdName  string
 	vertical bool
 }
 
@@ -108,30 +173,33 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 		}
 		return compiledFont{entry: entry, dict: dict}, zw
 	}
-	font := entry.Font
-	if font == nil || font.SFNT == nil || font.SFNT.Head == nil || font.SFNT.Head.UnitsPerEm == 0 {
+	src := entry.Font
+	if src == nil || src.SFNT == nil || src.SFNT.UnitsPerEm() == 0 {
 		return compiledFont{entry: entry, err: fmt.Errorf("invalid PDF font unitsPerEm")}, zw
 	}
-	glyphIDs := entry.subset.List()
-	fontProgram := font.SFNT.Write()
-	parsed, parseErr := basefont.ParseSFNT(fontProgram)
+	parsed := src.SFNT
+	glyphIDs := entry.subset.glyphs()
+	fontProgram := src.Data
+	if len(fontProgram) == 0 {
+		fontProgram = parsed.Write()
+	}
 	subsetOK := false
-	if doSubset && parseErr == nil {
+	if doSubset {
 		if subsetData, err := basefont.SubsetSFNTForPDFParsed(parsed, glyphIDs); err == nil {
 			fontProgram = subsetData
 			subsetOK = true
 		}
 	}
-	f := 1000.0 / float64(font.SFNT.Head.UnitsPerEm)
+	f := 1000.0 / float64(parsed.UnitsPerEm())
 	widths := make([]int, len(glyphIDs))
 	for subsetGID, gid := range glyphIDs {
-		widths[subsetGID] = int(f*float64(font.SFNT.GlyphAdvance(gid)) + 0.5)
+		widths[subsetGID] = int(f*float64(parsed.GlyphAdvance(gid)) + 0.5)
 	}
 	dw := 1000
 	if len(widths) > 0 {
 		dw = widths[0]
 	}
-	customCMap := !subsetOK && !font.SFNT.IsTrueType
+	customCMap := !subsetOK && !parsed.IsTrueType
 	registry, ordering, supplement := "Adobe", "Identity", 0
 	var targetCIDs []uint16
 	if customCMap {
@@ -154,7 +222,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	} else {
 		wArr = buildFontWidthsArray(widths, dw)
 	}
-	toUnicodeRaw := buildToUnicodeCMap(font, parsed, glyphIDs)
+	toUnicodeRaw := buildToUnicodeCMap(parsed, glyphIDs)
 	toUnicodeData := toUnicodeRaw
 	var err error
 	if compress {
@@ -174,7 +242,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	}
 	var cidSubtype pdfgo.Name
 	var fontFileKey pdfgo.Name
-	if font.SFNT.IsTrueType {
+	if parsed.IsTrueType {
 		cidSubtype = "CIDFontType2"
 		fontFileKey = "FontFile2"
 	} else {
@@ -182,11 +250,9 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 		fontFileKey = "FontFile3"
 		fontFileDict["Subtype"] = pdfgo.Name("OpenType")
 	}
-	name := font.Name()
-	if parseErr == nil {
-		if psName := basefont.SFNTName(parsed, 6); psName != "" {
-			name = psName
-		}
+	name := src.Name
+	if psName := basefont.SFNTName(parsed, 6); psName != "" {
+		name = psName
 	}
 	baseFontName := strings.ReplaceAll(name, " ", "")
 	if baseFontName == "" {
@@ -202,22 +268,10 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	if entry.Vertical {
 		encoding = "Identity-V"
 	}
-	ascent, descent := 0, 0
-	if font.SFNT.Hhea != nil {
-		ascent = int(f * float64(font.SFNT.Hhea.Ascender))
-		descent = int(f * float64(font.SFNT.Hhea.Descender))
-		if descent > 0 {
-			descent = -descent
-		}
-	}
-	italicAngle := 0.0
-	if font.SFNT.Post != nil && finite(float64(font.SFNT.Post.ItalicAngle)) {
-		italicAngle = float64(font.SFNT.Post.ItalicAngle)
-	}
-	capHeight := 0
-	if font.SFNT.OS2 != nil {
-		capHeight = int(f * float64(font.SFNT.OS2.SCapHeight))
-	}
+	ascent, descent := sfntAscentDescent(parsed, f)
+	italicAngle := sfntItalicAngle(parsed)
+	capHeight := sfntCapHeight(parsed, f)
+	xMin, yMin, xMax, yMax := sfntHeadBBox(parsed, f)
 	cidDict := pdfgo.Dictionary{
 		"Type":     pdfgo.Name("Font"),
 		"Subtype":  cidSubtype,
@@ -230,15 +284,10 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			"Supplement": pdfgo.Integer(supplement),
 		},
 		"FontDescriptor": pdfgo.Dictionary{
-			"Type":     pdfgo.Name("FontDescriptor"),
-			"FontName": pdfgo.Name(baseFont),
-			"Flags":    pdfgo.Integer(4),
-			"FontBBox": pdfgo.Array{
-				pdfgo.Integer(int(f * float64(font.SFNT.Head.XMin))),
-				pdfgo.Integer(int(f * float64(font.SFNT.Head.YMin))),
-				pdfgo.Integer(int(f * float64(font.SFNT.Head.XMax))),
-				pdfgo.Integer(int(f * float64(font.SFNT.Head.YMax))),
-			},
+			"Type":        pdfgo.Name("FontDescriptor"),
+			"FontName":    pdfgo.Name(baseFont),
+			"Flags":       pdfgo.Integer(4),
+			"FontBBox":    pdfgo.Array{pdfgo.Integer(xMin), pdfgo.Integer(yMin), pdfgo.Integer(xMax), pdfgo.Integer(yMax)},
 			"ItalicAngle": pdfgo.Real(italicAngle),
 			"Ascent":      pdfgo.Integer(ascent),
 			"Descent":     pdfgo.Integer(descent),
@@ -247,7 +296,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 		},
 	}
 	if entry.Vertical {
-		dw2, w2 := buildFontVerticalMetrics(font, glyphIDs, targetCIDs, widths, f)
+		dw2, w2 := buildFontVerticalMetrics(parsed, glyphIDs, targetCIDs, widths, f)
 		cidDict["DW2"] = dw2
 		if len(w2) > 0 {
 			cidDict["W2"] = w2
@@ -256,7 +305,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	var cidMapData []byte
 	var encodingCMapData []byte
 	var encodingCMapDict pdfgo.Dictionary
-	if font.SFNT.IsTrueType {
+	if parsed.IsTrueType {
 		if subsetOK {
 			cidDict["CIDToGIDMap"] = pdfgo.Name("Identity")
 		} else {
@@ -321,6 +370,63 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	}, zw
 }
 
+// sfntAscentDescent 从hhea表读取上升高度与下降高度并缩放至千分单位
+// 入参: parsed 已解析SFNT, f 缩放因子
+// 返回: int 上升高度, int 下降高度(<=0)
+func sfntAscentDescent(parsed *basefont.SFNT, f float64) (int, int) {
+	hhea := parsed.Tables["hhea"]
+	if len(hhea) < 10 {
+		return 0, 0
+	}
+	ascent := int(f * float64(int16(binary.BigEndian.Uint16(hhea[4:6]))))
+	descent := int(f * float64(int16(binary.BigEndian.Uint16(hhea[6:8]))))
+	if descent > 0 {
+		descent = -descent
+	}
+	return ascent, descent
+}
+
+// sfntItalicAngle 从post表解析斜体倾斜角
+// 入参: parsed 已解析SFNT
+// 返回: float64 倾斜角度
+func sfntItalicAngle(parsed *basefont.SFNT) float64 {
+	post := parsed.Tables["post"]
+	if len(post) < 8 {
+		return 0
+	}
+	fixed := int32(binary.BigEndian.Uint32(post[4:8]))
+	angle := float64(fixed) / 65536.0
+	if !finite(angle) {
+		return 0
+	}
+	return angle
+}
+
+// sfntCapHeight 从OS/2表读取大写字母高度并缩放至千分单位
+// 入参: parsed 已解析SFNT, f 缩放因子
+// 返回: int 大写高度
+func sfntCapHeight(parsed *basefont.SFNT, f float64) int {
+	os2 := parsed.Tables["OS/2"]
+	if len(os2) < 90 || binary.BigEndian.Uint16(os2[0:2]) < 2 {
+		return 0
+	}
+	return int(f * float64(int16(binary.BigEndian.Uint16(os2[88:90]))))
+}
+
+// sfntHeadBBox 从head表读取字形包围盒并缩放至千分单位
+// 入参: parsed 已解析SFNT, f 缩放因子
+// 返回: int xMin, int yMin, int xMax, int yMax
+func sfntHeadBBox(parsed *basefont.SFNT, f float64) (int, int, int, int) {
+	head := parsed.Tables["head"]
+	if len(head) < 44 {
+		return 0, 0, 0, 0
+	}
+	return int(f * float64(int16(binary.BigEndian.Uint16(head[36:38])))),
+		int(f * float64(int16(binary.BigEndian.Uint16(head[38:40])))),
+		int(f * float64(int16(binary.BigEndian.Uint16(head[40:42])))),
+		int(f * float64(int16(binary.BigEndian.Uint16(head[42:44]))))
+}
+
 // buildFontWidthsArray 按连续相同宽度压缩构造CIDFont的W宽度数组
 // 入参: widths 按子集CID排列的字宽切片, dw 缺省宽度
 // 返回: pdfgo.Array PDF宽度数组
@@ -356,9 +462,9 @@ func buildFontWidthsArray(widths []int, dw int) pdfgo.Array {
 }
 
 // buildToUnicodeCMap 生成遵循ISO 32000-1每百条分块限制的ToUnicode CMap字节流
-// 入参: font 源画布字体, parsed 已解析标准SFNT字体(可为nil), glyphIDs 子集字形列表
+// 入参: parsed 已解析标准SFNT字体, glyphIDs 子集字形列表
 // 返回: []byte ToUnicode CMap流
-func buildToUnicodeCMap(font *canvas.Font, parsed *basefont.SFNT, glyphIDs []uint16) []byte {
+func buildToUnicodeCMap(parsed *basefont.SFNT, glyphIDs []uint16) []byte {
 	type bfRangeItem struct {
 		start, end uint16
 		unicode    uint32
@@ -381,12 +487,7 @@ func buildToUnicodeCMap(font *canvas.Font, parsed *basefont.SFNT, glyphIDs []uin
 	}
 	if len(glyphIDs) > 1 {
 		for subsetIdx, gid := range glyphIDs[1:] {
-			var rs []rune
-			if parsed != nil {
-				rs = parsed.GlyphToUnicode(gid)
-			} else {
-				rs = font.SFNT.GlyphToUnicode(gid)
-			}
+			rs := parsed.GlyphToUnicode(gid)
 			if len(rs) == 0 {
 				continue
 			}
@@ -467,18 +568,14 @@ func buildCIDWidthsArray(targetCIDs []uint16, widths []int, dw int) pdfgo.Array 
 		for j < len(dedup) && dedup[j].cid == dedup[j-1].cid+1 && dedup[j].width == dedup[i].width {
 			j++
 		}
-		if j-i >= 3 {
+		if j-i >= 4 {
 			w = append(w, pdfgo.Integer(dedup[i].cid), pdfgo.Integer(dedup[j-1].cid), pdfgo.Integer(dedup[i].width))
 			i = j
 			continue
 		}
 		end := i + 1
 		for end < len(dedup) && dedup[end].cid == dedup[end-1].cid+1 {
-			k := end + 1
-			for k < len(dedup) && dedup[k].cid == dedup[k-1].cid+1 && dedup[k].width == dedup[end].width {
-				k++
-			}
-			if k-end >= 3 {
+			if end+3 < len(dedup) && dedup[end+1].cid == dedup[end].cid+1 && dedup[end+2].cid == dedup[end].cid+2 && dedup[end+3].cid == dedup[end].cid+3 && dedup[end+1].width == dedup[end].width && dedup[end+2].width == dedup[end].width && dedup[end+3].width == dedup[end].width {
 				break
 			}
 			end++
@@ -493,18 +590,15 @@ func buildCIDWidthsArray(targetCIDs []uint16, widths []int, dw int) pdfgo.Array 
 	return w
 }
 
-// buildFontVerticalMetrics 计算竖排CIDFont的DW2默认垂直度量与W2逐字形垂直度量数组
-// 入参: font 源画布字体, glyphIDs 子集字形列表, targetCIDs 可选目标CID映射, widths 水平宽度列表, f 字体单位到千分em换算系数
+// buildFontVerticalMetrics 构造竖排CIDFont的DW2默认垂直度量与W2差异度量数组
+// 入参: parsed 已解析SFNT字体, glyphIDs 源字形编号列表, targetCIDs 目标CID映射(可为空), widths 水平字宽, f 缩放因子
 // 返回: pdfgo.Array DW2数组, pdfgo.Array W2数组
-func buildFontVerticalMetrics(font *canvas.Font, glyphIDs, targetCIDs []uint16, widths []int, f float64) (pdfgo.Array, pdfgo.Array) {
+func buildFontVerticalMetrics(parsed *basefont.SFNT, glyphIDs, targetCIDs []uint16, widths []int, f float64) (pdfgo.Array, pdfgo.Array) {
 	if !finite(f) || f <= 0 {
 		f = 1
 	}
-	defaultOriginY, vorgOverrides, hasVORG := parseVORGTable(font.SFNT.Tables["VORG"])
-	defaultVY := 0
-	if font.SFNT.Hhea != nil {
-		defaultVY = int(math.Round(f * float64(font.SFNT.Hhea.Ascender)))
-	}
+	defaultOriginY, vorgOverrides, hasVORG := parseVORGTable(parsed.Tables["VORG"])
+	defaultVY, _ := sfntAscentDescent(parsed, f)
 	if hasVORG {
 		defaultVY = int(math.Round(f * float64(defaultOriginY)))
 	} else if defaultVY == 0 {
@@ -525,7 +619,7 @@ func buildFontVerticalMetrics(font *canvas.Font, glyphIDs, targetCIDs []uint16, 
 		if len(targetCIDs) == len(glyphIDs) {
 			cid = targetCIDs[i]
 		}
-		w1y := -int(math.Round(f * float64(font.SFNT.GlyphVerticalAdvance(gid))))
+		w1y := -int(math.Round(f * float64(parsed.GlyphVerticalAdvance(gid))))
 		vx := widths[i] / 2
 		vy := defaultVY
 		if hasVORG {
@@ -717,13 +811,13 @@ func nextSubsetTag(tag string) string {
 }
 
 // standardPDFFontName 仅在无嵌入字体数据时精确匹配PDF 14种内置Type1标准字体名称
-// 入参: font 画布字体
+// 入参: src 字体来源
 // 返回: string 标准字体名，不匹配时为空
-func standardPDFFontName(font *canvas.Font) string {
-	if font == nil || (font.SFNT != nil && (font.SFNT.Head != nil || len(font.SFNT.Tables) > 0)) {
+func standardPDFFontName(src *FontSource) string {
+	if src == nil || src.SFNT != nil || len(src.Data) > 0 {
 		return ""
 	}
-	name := strings.TrimSpace(font.Name())
+	name := strings.TrimSpace(src.Name)
 	switch name {
 	case "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
 		"Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
@@ -733,45 +827,45 @@ func standardPDFFontName(font *canvas.Font) string {
 	}
 	switch strings.ToLower(name) {
 	case "courier":
-		switch font.Style() {
-		case canvas.FontRegular:
-			return "Courier"
-		case canvas.FontBold:
-			return "Courier-Bold"
-		case canvas.FontItalic:
-			return "Courier-Oblique"
-		case canvas.FontBold | canvas.FontItalic:
+		switch {
+		case src.Bold && src.Italic:
 			return "Courier-BoldOblique"
+		case src.Bold:
+			return "Courier-Bold"
+		case src.Italic:
+			return "Courier-Oblique"
+		default:
+			return "Courier"
 		}
 	case "zapfdingbats":
-		if font.Style() == canvas.FontRegular {
+		if !src.Bold && !src.Italic {
 			return "ZapfDingbats"
 		}
 	case "helvetica":
-		switch font.Style() {
-		case canvas.FontRegular:
-			return "Helvetica"
-		case canvas.FontBold:
-			return "Helvetica-Bold"
-		case canvas.FontItalic:
-			return "Helvetica-Oblique"
-		case canvas.FontBold | canvas.FontItalic:
+		switch {
+		case src.Bold && src.Italic:
 			return "Helvetica-BoldOblique"
+		case src.Bold:
+			return "Helvetica-Bold"
+		case src.Italic:
+			return "Helvetica-Oblique"
+		default:
+			return "Helvetica"
 		}
 	case "symbol":
-		if font.Style() == canvas.FontRegular {
+		if !src.Bold && !src.Italic {
 			return "Symbol"
 		}
 	case "times", "times-roman":
-		switch font.Style() {
-		case canvas.FontRegular:
-			return "Times-Roman"
-		case canvas.FontBold:
-			return "Times-Bold"
-		case canvas.FontItalic:
-			return "Times-Italic"
-		case canvas.FontBold | canvas.FontItalic:
+		switch {
+		case src.Bold && src.Italic:
 			return "Times-BoldItalic"
+		case src.Bold:
+			return "Times-Bold"
+		case src.Italic:
+			return "Times-Italic"
+		default:
+			return "Times-Roman"
 		}
 	}
 	return ""
@@ -783,15 +877,18 @@ func standardPDFFontName(font *canvas.Font) string {
 func (e *FontEntry) MapGlyph(gid uint16) uint16 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.subset.Get(gid)
+	return e.subset.get(gid)
 }
 
 // Register 线程安全地获取或注册字体对应的PDF资源名、间接引用与字形映射项
-// 入参: font 画布字体, vertical 是否竖排
+// 入参: font 字体来源, vertical 是否竖排
 // 返回: pdfgo.Name 资源名, pdfgo.Reference 对象引用, *FontEntry 字体登记项
-func (r *FontRegistry) Register(font *canvas.Font, vertical bool) (pdfgo.Name, pdfgo.Reference, *FontEntry) {
+func (r *FontRegistry) Register(font *FontSource, vertical bool) (pdfgo.Name, pdfgo.Reference, *FontEntry) {
 	std := standardPDFFontName(font)
-	key := fontRegistryKey{font: font, vertical: vertical && std == ""}
+	key := fontRegistryKey{stdName: std, vertical: vertical && std == ""}
+	if font != nil && std == "" {
+		key.digest = font.Digest
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if entry, ok := r.entries[key]; ok {
@@ -807,7 +904,7 @@ func (r *FontRegistry) Register(font *canvas.Font, vertical bool) (pdfgo.Name, p
 		StandardName: std,
 	}
 	if std == "" {
-		entry.subset = canvas.NewFontSubsetter()
+		entry.subset = newGlyphSubsetter()
 	}
 	r.entries[key] = entry
 	r.order = append(r.order, entry)
@@ -815,7 +912,7 @@ func (r *FontRegistry) Register(font *canvas.Font, vertical bool) (pdfgo.Name, p
 }
 
 // WriteAll 多核并发完成全部字体的子集化、ToUnicode构建与Flate压缩，并按序流式写出
-// 入参: ctx 取消上下文, writer 流式PDF写出器, workers 并发工作协程数
+// 入参: ctx 取消Context, writer 流式PDF写出器, workers 并发工作Goroutine数
 // 返回: error 子集化或写出错误
 func (r *FontRegistry) WriteAll(ctx context.Context, writer *StreamWriter, workers int) error {
 	r.mu.Lock()

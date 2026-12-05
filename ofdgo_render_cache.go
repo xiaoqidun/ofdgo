@@ -571,3 +571,35 @@ func (r *Runtime) evictOne() bool {
 	}
 	return true
 }
+
+// imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
+type imageEffectCacheKey struct{}
+
+// sharedBackendCache 获取或初始化指定键名的线程安全共享缓存
+// 入参: r 渲染器, key 缓存标识键, limit 容量上限字节数
+// 返回: *renderCache[K, V] 共享缓存
+func sharedBackendCache[K comparable, V any](r *Renderer, key any, limit int) *renderCache[K, V] {
+	if state, ok := r.sharedBackendStates[key]; ok {
+		return state.(*renderCache[K, V])
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	cache := newRenderCache[K, V](r.runtime(), limit)
+	r.sharedBackendStates[key] = cache
+	return cache
+}
+
+// imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存
+// 返回: *renderCache[imageEffectKey, image.Image] 效果图像缓存
+func (r *Renderer) imageEffectCache() *renderCache[imageEffectKey, image.Image] {
+	return sharedBackendCache[imageEffectKey, image.Image](r, imageEffectCacheKey{}, 32<<20)
+}
+
+// forkSharedState 将默认后端的线程安全共享缓存传递给Fork子渲染器
+// 入参: src 源渲染器, dst 目标子渲染器
+func (DefaultBackend) forkSharedState(src, dst *Renderer) {
+	dst.sharedBackendStates[svgResourceCacheKey{}] = src.svgImageResources()
+	dst.sharedBackendStates[svgTemplateCacheKey{}] = src.svgTemplateFragments()
+	dst.sharedBackendStates[imageEffectCacheKey{}] = src.imageEffectCache()
+}

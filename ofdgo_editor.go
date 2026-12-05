@@ -453,7 +453,6 @@ func sameRenderBackends(left, right RenderBackends) bool {
 		sameBackend(left.Raster, right.Raster) &&
 		sameBackend(left.SVG, right.SVG) &&
 		sameBackend(left.PDF, right.PDF) &&
-		sameBackend(left.EPS, right.EPS) &&
 		sameBackend(left.XPS, right.XPS)
 }
 

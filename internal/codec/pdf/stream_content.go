@@ -17,14 +17,13 @@ package pdf
 import (
 	"bytes"
 	"cmp"
-	"image"
 	"image/color"
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
-	"github.com/tdewolff/canvas"
-	ctext "github.com/tdewolff/canvas/text"
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/pdfgo"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/unicode/norm"
@@ -32,23 +31,42 @@ import (
 
 // ContentResourceSink 为内容流构建器提供线程安全的全局PDF资源登记回调
 type ContentResourceSink interface {
-	FontResource(font *canvas.Font, vertical bool) (pdfgo.Name, pdfgo.Reference, *FontEntry)
+	FontResource(font *FontSource, vertical bool) (pdfgo.Name, pdfgo.Reference, *FontEntry)
 	OpacityGS(alpha uint8) (pdfgo.Name, pdfgo.Reference)
 	OpacityPairGS(fillAlpha, strokeAlpha uint8) (pdfgo.Name, pdfgo.Reference)
 	StandardType1Font(baseFont string) (pdfgo.Name, pdfgo.Reference)
-	ShadingPattern(gradient canvas.Gradient, m canvas.Matrix) (pdfgo.Name, pdfgo.Reference)
+	ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pdfgo.Name, pdfgo.Reference)
+}
+
+// PathStyle 描述PDF矢量路径的填充与描边参数（线宽与虚线单位均为毫米）
+type PathStyle struct {
+	Fill      gfxgo.Paint
+	Stroke    gfxgo.Paint
+	HasFill   bool
+	HasStroke bool
+	FillRule  gfxgo.FillRule
+	Style     gfxgo.StrokeStyle
+}
+
+// TextGlyph 描述单个PDF文本输出字形及其设计单位步进增量
+type TextGlyph struct {
+	ID       uint16
+	Text     string
+	XAdvance int32
+	YAdvance int32
+	Vertical bool
 }
 
 // TextStrokeStyle 描述PDF原生文本渲染模式与描边样式，线宽与虚线单位均为毫米
-// RenderMode对应PDF文本渲染模式，HasFill与FillAlpha用于区分填充并描边时的独立填充透明度
 type TextStrokeStyle struct {
 	RenderMode  int
 	FillAlpha   uint8
 	HasFill     bool
 	StrokeColor color.RGBA
 	LineWidth   float64
-	LineCap     canvas.Capper
-	LineJoin    canvas.Joiner
+	LineCap     gfxgo.LineCap
+	LineJoin    gfxgo.LineJoin
+	MiterLimit  float64
 	DashOffset  float64
 	Dashes      []float64
 }
@@ -79,27 +97,22 @@ type ContentBuilder struct {
 type contentGState struct {
 	alpha          uint8
 	alphaValid     bool
-	fill           canvas.Paint
+	fillColor      color.RGBA
 	fillValid      bool
-	stroke         canvas.Paint
+	strokeColor    color.RGBA
 	strokeValid    bool
 	lineWidth      float64
 	lineCap        int
 	lineJoin       int
 	miterLimit     float64
 	dashes         []float64
-	font           *canvas.Font
+	font           *FontSource
 	fontEntry      *FontEntry
 	fontSize       float64
-	fontDirection  ctext.Direction
-	textPos        canvas.Matrix
+	fontVertical   bool
+	textPos        gfxgo.Matrix
 	textDirty      bool
 	textRenderMode int
-}
-
-// contentPathAdapter 适配canvas.Renderer接口以接收文字下划线等装饰路径
-type contentPathAdapter struct {
-	b *ContentBuilder
 }
 
 // unknownGState 返回所有图形状态均未确定的初始状态，用于Form XObject或状态失效恢复
@@ -110,8 +123,7 @@ func unknownGState() contentGState {
 		lineCap:        -1,
 		lineJoin:       -1,
 		miterLimit:     -1,
-		fontDirection:  ctext.LeftToRight,
-		textPos:        canvas.Identity,
+		textPos:        gfxgo.Identity(),
 		textRenderMode: -1,
 	}
 }
@@ -139,17 +151,16 @@ func NewContentBuilder(sink ContentResourceSink) *ContentBuilder {
 	return newContentBuilder(sink, contentGState{
 		alpha:          255,
 		alphaValid:     true,
-		fill:           canvas.Paint{Color: canvas.Black},
+		fillColor:      color.RGBA{A: 255},
 		fillValid:      true,
-		stroke:         canvas.Paint{Color: canvas.Black},
+		strokeColor:    color.RGBA{A: 255},
 		strokeValid:    true,
 		lineWidth:      1,
 		lineCap:        0,
 		lineJoin:       0,
 		miterLimit:     10,
 		dashes:         []float64{0},
-		fontDirection:  ctext.LeftToRight,
-		textPos:        canvas.Identity,
+		textPos:        gfxgo.Identity(),
 		textRenderMode: 0,
 	})
 }
@@ -161,68 +172,66 @@ func NewFormContentBuilder(sink ContentResourceSink) *ContentBuilder {
 	return newContentBuilder(sink, unknownGState())
 }
 
-// appendClipPathOps 将页面坐标系裁剪路径转为紧凑PDF裁剪指令并追加W n
+// appendClipPathOps 将PDF页面坐标系裁剪路径转为紧凑PDF裁剪指令并追加W n
 // 入参: dst 目标缓冲, clip 裁剪路径
 // 返回: []byte 追加后的缓冲
-func appendClipPathOps(dst []byte, clip *canvas.Path) []byte {
-	if rect, ok := transformedAxisRect(clip, canvas.Identity, false); ok {
+func appendClipPathOps(dst []byte, clip gfxgo.Path) []byte {
+	if rect, ok := transformedAxisRect(clip, gfxgo.Identity(), false); ok {
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.X0, 4)
+		dst = appendCompactFloatBytes(dst, rect.Min.X, 4)
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.Y0, 4)
+		dst = appendCompactFloatBytes(dst, rect.Min.Y, 4)
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.W(), 4)
+		dst = appendCompactFloatBytes(dst, rect.Width(), 4)
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.H(), 4)
+		dst = appendCompactFloatBytes(dst, rect.Height(), 4)
 		return append(dst, " re W n"...)
 	}
-	dst, _ = appendTransformedPathPDF(dst, clip, canvas.Identity, false)
+	dst, _ = appendTransformedPathPDF(dst, clip, gfxgo.Identity(), false)
 	return append(dst, " W n"...)
 }
 
 // transformedAxisRect 识别变换后为单一轴对齐矩形的路径以启用紧凑re操作符
 // 入参: path 源路径, m 变换矩阵, requireClosed 是否要求显式闭合
-// 返回: canvas.Rect 矩形范围, bool 是否为单一轴对齐矩形
-func transformedAxisRect(path *canvas.Path, m canvas.Matrix, requireClosed bool) (canvas.Rect, bool) {
-	if path == nil {
-		return canvas.Rect{}, false
+// 返回: gfxgo.Rect 矩形范围, bool 是否为单一轴对齐矩形
+func transformedAxisRect(path gfxgo.Path, m gfxgo.Matrix, requireClosed bool) (gfxgo.Rect, bool) {
+	if path.Empty() {
+		return gfxgo.Rect{}, false
 	}
-	sc := path.Scanner()
-	var pts [5]canvas.Point
+	var pts [5]gfxgo.Point
 	n := 0
 	closed := false
-	for sc.Scan() {
-		cmd := sc.Cmd()
-		switch cmd {
-		case canvas.MoveToCmd:
+	for seg := range path.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
 			if n != 0 {
-				return canvas.Rect{}, false
+				return gfxgo.Rect{}, false
 			}
-			pts[0] = m.Dot(sc.End())
+			pts[0] = m.TransformPoint(seg.P0)
 			n = 1
-		case canvas.LineToCmd:
+		case gfxgo.VerbLine:
 			if closed || n == 0 || n >= 5 {
-				return canvas.Rect{}, false
+				return gfxgo.Rect{}, false
 			}
-			pts[n] = m.Dot(sc.End())
+			pts[n] = m.TransformPoint(seg.P0)
 			n++
-		case canvas.CloseCmd:
+		case gfxgo.VerbClose:
 			if closed {
-				return canvas.Rect{}, false
+				return gfxgo.Rect{}, false
 			}
 			closed = true
 		default:
-			return canvas.Rect{}, false
+			return gfxgo.Rect{}, false
 		}
 	}
 	if n == 5 {
-		if !pts[4].Equals(pts[0]) {
-			return canvas.Rect{}, false
+		if pts[4].Dist(pts[0]) > 1e-6 {
+			return gfxgo.Rect{}, false
 		}
 		n = 4
 	}
 	if n != 4 || (requireClosed && !closed) {
-		return canvas.Rect{}, false
+		return gfxgo.Rect{}, false
 	}
 	a, b, c, d := pts[0], pts[1], pts[2], pts[3]
 	const eps = 1e-6
@@ -230,54 +239,49 @@ func transformedAxisRect(path *canvas.Path, m canvas.Matrix, requireClosed bool)
 	axisAligned := (eq(a.Y, b.Y) && eq(b.X, c.X) && eq(c.Y, d.Y) && eq(d.X, a.X)) ||
 		(eq(a.X, b.X) && eq(b.Y, c.Y) && eq(c.X, d.X) && eq(d.Y, a.Y))
 	if !axisAligned {
-		return canvas.Rect{}, false
+		return gfxgo.Rect{}, false
 	}
 	x0, x1 := min(a.X, c.X), max(a.X, c.X)
 	y0, y1 := min(a.Y, c.Y), max(a.Y, c.Y)
 	if x1 <= x0 || y1 <= y0 {
-		return canvas.Rect{}, false
+		return gfxgo.Rect{}, false
 	}
-	return canvas.Rect{X0: x0, Y0: y0, X1: x1, Y1: y1}, true
+	return gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}, true
 }
 
-// appendTransformedPathPDF 零拷贝变换并序列化画布路径为紧凑PDF路径指令，圆弧自动转为三次贝塞尔
+// appendTransformedPathPDF 零拷贝变换并序列化gfxgo路径为紧凑PDF路径指令，Conic自动转为三次贝塞尔
 // 入参: dst 目标字节切片, path 源路径, m 变换矩阵, stripTrailingClose 是否剥离尾部h指令
 // 返回: []byte 追加后的切片, bool 尾部是否含闭合指令
-func appendTransformedPathPDF(dst []byte, path *canvas.Path, m canvas.Matrix, stripTrailingClose bool) ([]byte, bool) {
-	startLen := len(dst)
-	sc := path.Scanner()
-	var prev canvas.Point
+func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, stripTrailingClose bool) ([]byte, bool) {
+	curves := path.ToCurves(0.01)
+	var prev, start gfxgo.Point
 	lastClosed := false
 	lastCloseOffset := -1
-	for sc.Scan() {
+	for seg := range curves.Segments() {
 		lastClosed = false
 		lastCloseOffset = -1
-		cmd := sc.Cmd()
-		switch cmd {
-		case canvas.ArcToCmd:
-			replaced := path.Copy().Transform(m).ReplaceArcs()
-			return appendTransformedPathPDF(dst[:startLen], replaced, canvas.Identity, stripTrailingClose)
-		case canvas.MoveToCmd:
-			p := m.Dot(sc.End())
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			p := m.TransformPoint(seg.P0)
 			dst = append(dst, ' ')
 			dst = appendCompactFloatBytes(dst, p.X, 4)
 			dst = append(dst, ' ')
 			dst = appendCompactFloatBytes(dst, p.Y, 4)
 			dst = append(dst, " m"...)
-			prev = p
-		case canvas.LineToCmd:
-			p := m.Dot(sc.End())
+			prev, start = p, p
+		case gfxgo.VerbLine:
+			p := m.TransformPoint(seg.P0)
 			dst = append(dst, ' ')
 			dst = appendCompactFloatBytes(dst, p.X, 4)
 			dst = append(dst, ' ')
 			dst = appendCompactFloatBytes(dst, p.Y, 4)
 			dst = append(dst, " l"...)
 			prev = p
-		case canvas.QuadToCmd:
-			cp := m.Dot(sc.CP1())
-			end := m.Dot(sc.End())
-			c1 := canvas.Point{X: prev.X + 2*(cp.X-prev.X)/3, Y: prev.Y + 2*(cp.Y-prev.Y)/3}
-			c2 := canvas.Point{X: end.X + 2*(cp.X-end.X)/3, Y: end.Y + 2*(cp.Y-end.Y)/3}
+		case gfxgo.VerbQuad:
+			cp := m.TransformPoint(seg.P0)
+			end := m.TransformPoint(seg.P1)
+			c1 := gfxgo.Pt(prev.X+2*(cp.X-prev.X)/3, prev.Y+2*(cp.Y-prev.Y)/3)
+			c2 := gfxgo.Pt(end.X+2*(cp.X-end.X)/3, end.Y+2*(cp.Y-end.Y)/3)
 			dst = append(dst, ' ')
 			dst = appendCompactFloatBytes(dst, c1.X, 4)
 			dst = append(dst, ' ')
@@ -292,10 +296,10 @@ func appendTransformedPathPDF(dst []byte, path *canvas.Path, m canvas.Matrix, st
 			dst = appendCompactFloatBytes(dst, end.Y, 4)
 			dst = append(dst, " c"...)
 			prev = end
-		case canvas.CubeToCmd:
-			c1 := m.Dot(sc.CP1())
-			c2 := m.Dot(sc.CP2())
-			end := m.Dot(sc.End())
+		case gfxgo.VerbCubic:
+			c1 := m.TransformPoint(seg.P0)
+			c2 := m.TransformPoint(seg.P1)
+			end := m.TransformPoint(seg.P2)
 			dst = append(dst, ' ')
 			dst = appendCompactFloatBytes(dst, c1.X, 4)
 			dst = append(dst, ' ')
@@ -310,11 +314,11 @@ func appendTransformedPathPDF(dst []byte, path *canvas.Path, m canvas.Matrix, st
 			dst = appendCompactFloatBytes(dst, end.Y, 4)
 			dst = append(dst, " c"...)
 			prev = end
-		case canvas.CloseCmd:
+		case gfxgo.VerbClose:
 			lastCloseOffset = len(dst)
 			dst = append(dst, " h"...)
 			lastClosed = true
-			prev = m.Dot(sc.End())
+			prev = start
 		}
 	}
 	if stripTrailingClose && lastClosed && lastCloseOffset >= 0 {
@@ -439,74 +443,106 @@ func (b *ContentBuilder) EndText() {
 	b.inText = false
 }
 
-// RenderPath 按画布路径样式与变换矩阵直接写出紧凑PDF绘图指令
-// 入参: path 几何路径, style 绘制样式, m 变换矩阵
-func (b *ContentBuilder) RenderPath(path *canvas.Path, style canvas.Style, m canvas.Matrix) {
-	if path == nil || path.Empty() {
+// matrixIsSimilarity 判断仿射矩阵线性部分是否为等比正交相似变换
+// 入参: m 变换矩阵
+// 返回: float64 缩放倍率, bool 是否为相似变换
+func matrixIsSimilarity(m gfxgo.Matrix) (float64, bool) {
+	if !m.IsAffine() {
+		return 0, false
+	}
+	p := m.AffineParams()
+	s1 := p[0]*p[0] + p[1]*p[1]
+	s2 := p[2]*p[2] + p[3]*p[3]
+	if s1 <= 0 || s2 <= 0 {
+		return 0, false
+	}
+	dot := p[0]*p[2] + p[1]*p[3]
+	if math.Abs(s1-s2) > max(s1, s2)*1e-6 || math.Abs(dot) > math.Sqrt(s1*s2)*1e-6 {
+		return 0, false
+	}
+	scale := math.Sqrt(math.Abs(m.Determinant()))
+	return scale, finite(scale) && scale > 0
+}
+
+// RenderPathWithClip 在独立图形状态中施加原生矢量裁剪路径并输出单条PDF路径指令
+// 入参: path 几何路径, style 绘制样式, m 变换矩阵, clip 页面坐标系裁剪路径
+func (b *ContentBuilder) RenderPathWithClip(path gfxgo.Path, style PathStyle, m gfxgo.Matrix, clip gfxgo.Path) {
+	if path.Empty() {
+		return
+	}
+	if clip.Empty() {
+		b.RenderPath(path, style, m)
 		return
 	}
 	b.EndText()
-	strokeUnsupported := false
-	if _, ok := style.StrokeJoiner.(canvas.ArcsJoiner); ok {
-		strokeUnsupported = true
-	} else if miter, ok := style.StrokeJoiner.(canvas.MiterJoiner); ok {
-		if math.IsNaN(miter.Limit) {
-			strokeUnsupported = true
-		} else if _, ok := miter.GapJoiner.(canvas.BevelJoiner); !ok {
-			strokeUnsupported = true
-		}
+	saved := b.cloneState()
+	b.buf = append(b.buf, " q"...)
+	b.buf = appendClipPathOps(b.buf, clip)
+	b.RenderPath(path, style, m)
+	b.buf = append(b.buf, " Q"...)
+	b.state = saved
+}
+
+// RenderPath 按gfxgo路径样式与变换矩阵直接写出紧凑PDF绘图指令
+// 入参: path 几何路径, style 绘制样式, m 变换矩阵
+func (b *ContentBuilder) RenderPath(path gfxgo.Path, style PathStyle, m gfxgo.Matrix) {
+	if path.Empty() {
+		return
 	}
-	if !strokeUnsupported {
-		if m.IsSimilarity() {
-			scale := math.Sqrt(math.Abs(m.Det()))
-			if !finite(scale) {
-				strokeUnsupported = true
-			} else {
-				style.StrokeWidth *= scale
-				if style.IsDashed() {
-					style.DashOffset, style.Dashes = normalizeDashPhase(style.DashOffset, style.Dashes)
-					if len(style.Dashes) > 0 {
-						style.DashOffset, style.Dashes = canvas.ScaleDash(style.StrokeWidth, style.DashOffset, style.Dashes)
+	b.EndText()
+	st := style.Style
+	strokeUnsupported := st.Join == gfxgo.JoinArcs || st.Join == gfxgo.JoinMiterClip || st.Align != gfxgo.AlignCenter
+	if !strokeUnsupported && style.HasStroke {
+		if scale, ok := matrixIsSimilarity(m); ok {
+			st.Width *= scale
+			if len(st.Dashes) > 0 {
+				st.DashOffset, st.Dashes = normalizeDashPhase(st.DashOffset, st.Dashes)
+				if len(st.Dashes) > 0 && scale != 1 {
+					scaled := make([]float64, len(st.Dashes))
+					for i, v := range st.Dashes {
+						scaled[i] = v * scale
 					}
+					st.Dashes = scaled
+					st.DashOffset *= scale
 				}
 			}
 		} else {
 			strokeUnsupported = true
 		}
 	}
-	if !style.HasStroke() || !strokeUnsupported {
-		if style.HasFill() && !style.HasStroke() {
+	if !style.HasStroke || !strokeUnsupported {
+		if style.HasFill && !style.HasStroke {
 			b.setFill(style.Fill, m)
-			b.appendPathAndFill(path, m, style.FillRule == canvas.EvenOdd)
-		} else if !style.HasFill() && style.HasStroke() {
+			b.appendPathAndFill(path, m, style.FillRule == gfxgo.FillEvenOdd)
+		} else if !style.HasFill && style.HasStroke {
 			b.setStroke(style.Stroke, m)
-			b.setStrokeStyle(style)
+			b.setStrokeStyle(st)
 			closed := b.appendPath(path, m, true, true)
 			if closed {
 				b.buf = append(b.buf, " s"...)
 			} else {
 				b.buf = append(b.buf, " S"...)
 			}
-		} else if style.HasFill() && style.HasStroke() {
-			sameAlpha := style.Fill.IsColor() && style.Stroke.IsColor() && style.Fill.Color.A == style.Stroke.Color.A
+		} else if style.HasFill && style.HasStroke {
+			sameAlpha := style.Fill.Kind == gfxgo.PaintSolid && style.Stroke.Kind == gfxgo.PaintSolid && style.Fill.Color.ToRGBA8().A == style.Stroke.Color.ToRGBA8().A
 			if sameAlpha {
 				b.setFill(style.Fill, m)
 				b.setStroke(style.Stroke, m)
-				b.setStrokeStyle(style)
+				b.setStrokeStyle(st)
 				closed := b.appendPath(path, m, true, true)
 				if closed {
 					b.buf = append(b.buf, " b"...)
 				} else {
 					b.buf = append(b.buf, " B"...)
 				}
-				if style.FillRule == canvas.EvenOdd {
+				if style.FillRule == gfxgo.FillEvenOdd {
 					b.buf = append(b.buf, '*')
 				}
 			} else {
 				b.setFill(style.Fill, m)
-				b.appendPathAndFill(path, m, style.FillRule == canvas.EvenOdd)
+				b.appendPathAndFill(path, m, style.FillRule == gfxgo.FillEvenOdd)
 				b.setStroke(style.Stroke, m)
-				b.setStrokeStyle(style)
+				b.setStrokeStyle(st)
 				closed := b.appendPath(path, m, true, true)
 				if closed {
 					b.buf = append(b.buf, " s"...)
@@ -517,60 +553,53 @@ func (b *ContentBuilder) RenderPath(path *canvas.Path, style canvas.Style, m can
 		}
 		return
 	}
-	if style.HasFill() {
+	if style.HasFill {
 		b.setFill(style.Fill, m)
-		b.appendPathAndFill(path, m, style.FillRule == canvas.EvenOdd)
+		b.appendPathAndFill(path, m, style.FillRule == gfxgo.FillEvenOdd)
 	}
-	stroked := path
-	if style.IsDashed() {
-		if dashPhase, dashArray := normalizeDashPhase(style.DashOffset, style.Dashes); len(dashArray) > 0 {
-			stroked = stroked.Dash(dashPhase, slices.Clone(dashArray)...)
-		}
+	stroked, err := gfxgo.StrokePath(path, style.Style)
+	if err != nil || stroked.Empty() {
+		return
 	}
-	stroked = stroked.Stroke(style.StrokeWidth, style.StrokeCapper, style.StrokeJoiner, canvas.Tolerance)
 	b.setFill(style.Stroke, m)
 	b.appendPathAndFill(stroked, m, false)
 }
 
-// RenderText 写出画布文字，自动合并连续BT块并支持文字装饰与嵌入式对象
-// 入参: text 画布文字, m 变换矩阵, onSubCanvas 子画布回调，可为空
-func (b *ContentBuilder) RenderText(text *canvas.Text, m canvas.Matrix, onSubCanvas func(c *canvas.Canvas, view canvas.Matrix)) {
-	text.RenderDecorationsTo(contentPathAdapter{b}, m, 0)
-	text.WalkSpans(func(x, y float64, span canvas.TextSpan) {
-		if span.IsText() {
-			if b.isolateNext {
-				b.EndText()
-				b.isolateNext = false
-				b.savedState = b.cloneState()
-				b.hasSavedState = true
-			}
-			spanStart := len(b.buf)
-			b.spanStarts = append(b.spanStarts, spanStart)
-			if !b.inText {
-				b.buf = append(b.buf, " BT"...)
-				b.state.textPos = canvas.Identity
-				b.state.textDirty = false
-				b.inText = true
-			}
-			b.setFill(span.Face.Fill, m)
-			b.setFont(span.Face.Font, span.Face.Size, span.Direction)
-			b.setTextPosition(m.Translate(x, y).Shear(span.Face.FauxItalic, 0))
-			if span.Face.FauxBold > 0 {
-				b.setTextRenderMode(2)
-				b.setStroke(span.Face.Fill, m)
-				b.setLineWidth(span.Face.FauxBold * span.Face.Size * 2)
-			} else {
-				b.setTextRenderMode(0)
-			}
-			b.writeGlyphs(text.WritingMode, span.Glyphs)
-			return
-		}
-		if onSubCanvas != nil {
-			for _, obj := range span.Objects {
-				onSubCanvas(obj.Canvas, m.Mul(obj.View(x, y, span.Face)))
-			}
-		}
-	})
+// RenderGlyphs 直接向PDF内容流写出单段定位字形，自动合并BT块并精确控制TJ步进
+// 入参: font 字体来源, size 字号(毫米), vertical 是否竖排, fill 填充画刷, m 文字变换矩阵, fauxBold 伪粗体比例, fauxItalic 伪斜体错切, glyphs 字形序列
+func (b *ContentBuilder) RenderGlyphs(font *FontSource, size float64, vertical bool, fill gfxgo.Paint, m gfxgo.Matrix, fauxBold, fauxItalic float64, glyphs []TextGlyph) {
+	if len(glyphs) == 0 || font == nil {
+		return
+	}
+	if b.isolateNext {
+		b.EndText()
+		b.isolateNext = false
+		b.savedState = b.cloneState()
+		b.hasSavedState = true
+	}
+	spanStart := len(b.buf)
+	b.spanStarts = append(b.spanStarts, spanStart)
+	if !b.inText {
+		b.buf = append(b.buf, " BT"...)
+		b.state.textPos = gfxgo.Identity()
+		b.state.textDirty = false
+		b.inText = true
+	}
+	b.setFill(fill, m)
+	b.setFont(font, size, vertical)
+	posMat := m
+	if fauxItalic != 0 {
+		posMat = posMat.Mul(gfxgo.Skew(fauxItalic, 0))
+	}
+	b.setTextPosition(posMat)
+	if fauxBold > 0 {
+		b.setTextRenderMode(2)
+		b.setStroke(fill, m)
+		b.setLineWidth(fauxBold * size * 2)
+	} else {
+		b.setTextRenderMode(0)
+	}
+	b.writeGlyphs(vertical, glyphs)
 }
 
 // WrapFauxBold 为指定起始span之后的文字区间原地注入Tr=2填充并细描边状态
@@ -585,8 +614,8 @@ func (b *ContentBuilder) WrapFauxBold(firstSpan int, lineWidth float64, fillColo
 		HasFill:     true,
 		StrokeColor: fillColor,
 		LineWidth:   lineWidth,
-		LineCap:     canvas.RoundCap,
-		LineJoin:    canvas.RoundJoin,
+		LineCap:     gfxgo.CapRound,
+		LineJoin:    gfxgo.JoinRound,
 	})
 }
 
@@ -615,24 +644,23 @@ func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
 		prefix = appendCompactFloatBytes(prefix, style.LineWidth, 4)
 		prefix = append(prefix, " w"...)
 		lineCap := 0
-		switch style.LineCap.(type) {
-		case canvas.RoundCapper:
+		switch style.LineCap {
+		case gfxgo.CapRound:
 			lineCap = 1
-		case canvas.SquareCapper:
+		case gfxgo.CapSquare:
 			lineCap = 2
 		}
 		prefix = append(prefix, ' ', byte('0'+lineCap), ' ', 'J')
 		lineJoin := 0
 		miterLimit := 10.0
-		switch j := style.LineJoin.(type) {
-		case canvas.RoundJoiner:
+		switch style.LineJoin {
+		case gfxgo.JoinRound:
 			lineJoin = 1
-		case canvas.BevelJoiner:
+		case gfxgo.JoinBevel:
 			lineJoin = 2
-		case canvas.MiterJoiner:
-			lineJoin = 0
-			if !math.IsNaN(j.Limit) {
-				miterLimit = j.Limit
+		default:
+			if style.MiterLimit > 0 && finite(style.MiterLimit) {
+				miterLimit = style.MiterLimit
 			}
 		}
 		prefix = append(prefix, ' ', byte('0'+lineJoin), ' ', 'j')
@@ -687,7 +715,7 @@ func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
 
 // WriteInvisibleActualText 使用内置标准Type1字体在指定位置写出3 Tr不可见ActualText占位层
 // 入参: m 文本矩阵, fontSize 字号(毫米), text 原文内容, clip 可选页面坐标系裁剪路径
-func (b *ContentBuilder) WriteInvisibleActualText(m canvas.Matrix, fontSize float64, text string, clip *canvas.Path) {
+func (b *ContentBuilder) WriteInvisibleActualText(m gfxgo.Matrix, fontSize float64, text string, clip gfxgo.Path) {
 	if text == "" {
 		return
 	}
@@ -706,7 +734,7 @@ func (b *ContentBuilder) WriteInvisibleActualText(m canvas.Matrix, fontSize floa
 	appendPDFLiteralString(&actual, []byte(encoded))
 	actual.WriteString(">>BDC")
 	b.buf = append(b.buf, " q"...)
-	if clip != nil {
+	if !clip.Empty() {
 		b.buf = appendClipPathOps(b.buf, clip)
 	}
 	b.buf = append(b.buf, actual.Bytes()...)
@@ -744,8 +772,8 @@ func (b *ContentBuilder) WrapActualText(firstSpan int, text string) {
 
 // WrapClip 为指定起始span之后的文字区间原地包裹PDF原生矢量裁剪路径
 // 入参: firstSpan 起始span序号, clip 页面坐标系裁剪路径
-func (b *ContentBuilder) WrapClip(firstSpan int, clip *canvas.Path) {
-	if clip == nil || firstSpan < 0 || firstSpan >= len(b.spanStarts) {
+func (b *ContentBuilder) WrapClip(firstSpan int, clip gfxgo.Path) {
+	if clip.Empty() || firstSpan < 0 || firstSpan >= len(b.spanStarts) {
 		return
 	}
 	b.EndText()
@@ -763,35 +791,38 @@ func (b *ContentBuilder) WrapClip(firstSpan int, clip *canvas.Path) {
 
 // DrawImage 绘制PDF图像XObject并按需施加原生矢量裁剪，隔离图形状态
 // 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径
-func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m canvas.Matrix, clip *canvas.Path) {
+func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path) {
 	b.EndText()
 	b.addXObject(name, ref)
 	b.buf = append(b.buf, " q"...)
-	if clip != nil {
+	if !clip.Empty() {
 		b.buf = appendClipPathOps(b.buf, clip)
-	} else if math.Abs(m[0][1]) > 1e-9 || math.Abs(m[1][0]) > 1e-9 {
-		w, h := float64(imgW), float64(imgH)
-		bl := m.Dot(canvas.Point{X: 0, Y: 0})
-		br := m.Dot(canvas.Point{X: w, Y: 0})
-		tl := m.Dot(canvas.Point{X: 0, Y: h})
-		tr := m.Dot(canvas.Point{X: w, Y: h})
-		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, bl.X, 4)
-		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, bl.Y, 4)
-		b.buf = append(b.buf, " m "...)
-		b.buf = appendCompactFloatBytes(b.buf, tl.X, 4)
-		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, tl.Y, 4)
-		b.buf = append(b.buf, " l "...)
-		b.buf = appendCompactFloatBytes(b.buf, tr.X, 4)
-		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, tr.Y, 4)
-		b.buf = append(b.buf, " l "...)
-		b.buf = appendCompactFloatBytes(b.buf, br.X, 4)
-		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, br.Y, 4)
-		b.buf = append(b.buf, " l h W n"...)
+	} else {
+		p := m.AffineParams()
+		if math.Abs(p[1]) > 1e-9 || math.Abs(p[2]) > 1e-9 {
+			w, h := float64(imgW), float64(imgH)
+			bl := m.TransformPoint(gfxgo.Pt(0, 0))
+			br := m.TransformPoint(gfxgo.Pt(w, 0))
+			tl := m.TransformPoint(gfxgo.Pt(0, h))
+			tr := m.TransformPoint(gfxgo.Pt(w, h))
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCompactFloatBytes(b.buf, bl.X, 4)
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCompactFloatBytes(b.buf, bl.Y, 4)
+			b.buf = append(b.buf, " m "...)
+			b.buf = appendCompactFloatBytes(b.buf, tl.X, 4)
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCompactFloatBytes(b.buf, tl.Y, 4)
+			b.buf = append(b.buf, " l "...)
+			b.buf = appendCompactFloatBytes(b.buf, tr.X, 4)
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCompactFloatBytes(b.buf, tr.Y, 4)
+			b.buf = append(b.buf, " l "...)
+			b.buf = appendCompactFloatBytes(b.buf, br.X, 4)
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCompactFloatBytes(b.buf, br.Y, 4)
+			b.buf = append(b.buf, " l h W n"...)
+		}
 	}
 	if !b.state.alphaValid || b.state.alpha != 255 {
 		gsName, gsRef := b.sink.OpacityGS(255)
@@ -800,7 +831,7 @@ func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, i
 		b.buf = append(b.buf, gsName...)
 		b.buf = append(b.buf, " gs"...)
 	}
-	scaled := m.Scale(float64(imgW), float64(imgH))
+	scaled := m.Mul(gfxgo.Scale(float64(imgW), float64(imgH)))
 	b.appendMatrixOp(scaled, " cm")
 	b.buf = append(b.buf, " /"...)
 	b.buf = append(b.buf, name...)
@@ -808,12 +839,12 @@ func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, i
 }
 
 // DrawForm 在当前内容流中调用PDF Form XObject，支持裁剪、仿射变换与透明度隔离
-// 入参: name Form资源名, ref Form引用, m 变换矩阵(从Form默认点空间映射到当前毫米空间), clip 页面裁剪路径, alpha 整体透明度
-func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m canvas.Matrix, clip *canvas.Path, alpha uint8) {
+// 入参: name Form资源名, ref Form引用, m 变换矩阵, clip 页面裁剪路径, alpha 整体透明度
+func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m gfxgo.Matrix, clip gfxgo.Path, alpha uint8) {
 	b.EndText()
 	b.addXObject(name, ref)
 	b.buf = append(b.buf, " q"...)
-	if clip != nil {
+	if !clip.Empty() {
 		b.buf = appendClipPathOps(b.buf, clip)
 	}
 	if !b.state.alphaValid || alpha != b.state.alpha {
@@ -823,29 +854,13 @@ func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m canvas
 		b.buf = append(b.buf, gsName...)
 		b.buf = append(b.buf, " gs"...)
 	}
-	if m != canvas.Identity {
+	if !m.IsZero() && !m.IsIdentity() {
 		b.appendMatrixOp(m, " cm")
 	}
 	b.buf = append(b.buf, " /"...)
 	b.buf = append(b.buf, name...)
 	b.buf = append(b.buf, " Do Q"...)
 }
-
-// Size 返回装饰适配器的名义尺寸
-// 返回: float64 宽, float64 高
-func (a contentPathAdapter) Size() (float64, float64) { return 0, 0 }
-
-// RenderPath 将文字装饰路径转交ContentBuilder绘制
-// 入参: path 路径, style 样式, m 变换矩阵
-func (a contentPathAdapter) RenderPath(path *canvas.Path, style canvas.Style, m canvas.Matrix) {
-	a.b.RenderPath(path, style, m)
-}
-
-// RenderText 装饰适配器不处理递归文字
-func (a contentPathAdapter) RenderText(_ *canvas.Text, _ canvas.Matrix) {}
-
-// RenderImage 装饰适配器不处理图像
-func (a contentPathAdapter) RenderImage(_ image.Image, _ canvas.Matrix) {}
 
 // insertBytes 在内容流指定位置原地插入字节片段并平移后续span偏移
 // 入参: pos 插入偏移, data 待插入字节
@@ -1057,25 +1072,24 @@ func unpremultiplyChannel(v, a uint8) float64 {
 
 // setFill 设置当前填充颜色或渐变，渐变前强制重置不透明状态
 // 入参: fill 填充画刷, m 当前矩阵
-func (b *ContentBuilder) setFill(fill canvas.Paint, m canvas.Matrix) {
-	if fill.IsPattern() {
+func (b *ContentBuilder) setFill(fill gfxgo.Paint, m gfxgo.Matrix) {
+	if fill.Kind == gfxgo.PaintPattern || fill.Kind == gfxgo.PaintImage {
 		return
 	}
-	if fill.IsGradient() {
+	if fill.Kind == gfxgo.PaintLinear || fill.Kind == gfxgo.PaintRadial {
 		b.setAlpha(255)
-		name, ref := b.sink.ShadingPattern(fill.Gradient, m)
+		name, ref := b.sink.ShadingPattern(fill, m)
 		b.addPattern(name, ref)
 		b.buf = append(b.buf, " /Pattern cs /"...)
 		b.buf = append(b.buf, name...)
 		b.buf = append(b.buf, " scn"...)
-		b.state.fill = fill
 		b.state.fillValid = false
 		return
 	}
-	if b.state.fillValid && fill.Equal(b.state.fill) && b.state.alphaValid && b.state.alpha == fill.Color.A {
+	c := fill.Color.ToRGBA8()
+	if b.state.fillValid && c == b.state.fillColor && b.state.alphaValid && b.state.alpha == c.A {
 		return
 	}
-	c := fill.Color
 	if c.A == 0 {
 		b.buf = append(b.buf, " 0 g"...)
 	} else if c.R == c.G && c.R == c.B {
@@ -1092,31 +1106,30 @@ func (b *ContentBuilder) setFill(fill canvas.Paint, m canvas.Matrix) {
 		b.buf = append(b.buf, " rg"...)
 	}
 	b.setAlpha(c.A)
-	b.state.fill = fill
+	b.state.fillColor = c
 	b.state.fillValid = true
 }
 
 // setStroke 设置当前描边颜色或渐变，渐变前强制重置不透明状态
 // 入参: stroke 描边画刷, m 当前矩阵
-func (b *ContentBuilder) setStroke(stroke canvas.Paint, m canvas.Matrix) {
-	if stroke.IsPattern() {
+func (b *ContentBuilder) setStroke(stroke gfxgo.Paint, m gfxgo.Matrix) {
+	if stroke.Kind == gfxgo.PaintPattern || stroke.Kind == gfxgo.PaintImage {
 		return
 	}
-	if stroke.IsGradient() {
+	if stroke.Kind == gfxgo.PaintLinear || stroke.Kind == gfxgo.PaintRadial {
 		b.setAlpha(255)
-		name, ref := b.sink.ShadingPattern(stroke.Gradient, m)
+		name, ref := b.sink.ShadingPattern(stroke, m)
 		b.addPattern(name, ref)
 		b.buf = append(b.buf, " /Pattern CS /"...)
 		b.buf = append(b.buf, name...)
 		b.buf = append(b.buf, " SCN"...)
-		b.state.stroke = stroke
 		b.state.strokeValid = false
 		return
 	}
-	if b.state.strokeValid && stroke.Equal(b.state.stroke) && b.state.alphaValid && b.state.alpha == stroke.Color.A {
+	c := stroke.Color.ToRGBA8()
+	if b.state.strokeValid && c == b.state.strokeColor && b.state.alphaValid && b.state.alpha == c.A {
 		return
 	}
-	c := stroke.Color
 	if c.A == 0 {
 		b.buf = append(b.buf, " 0 G"...)
 	} else if c.R == c.G && c.R == c.B {
@@ -1133,16 +1146,16 @@ func (b *ContentBuilder) setStroke(stroke canvas.Paint, m canvas.Matrix) {
 		b.buf = append(b.buf, " RG"...)
 	}
 	b.setAlpha(c.A)
-	b.state.stroke = stroke
+	b.state.strokeColor = c
 	b.state.strokeValid = true
 }
 
 // setStrokeStyle 同步线宽、线端、线接与虚线样式
-// 入参: style 画布样式
-func (b *ContentBuilder) setStrokeStyle(style canvas.Style) {
-	b.setLineWidth(style.StrokeWidth)
-	b.setLineCap(style.StrokeCapper)
-	b.setLineJoin(style.StrokeJoiner)
+// 入参: style gfxgo描边样式
+func (b *ContentBuilder) setStrokeStyle(style gfxgo.StrokeStyle) {
+	b.setLineWidth(style.Width)
+	b.setLineCap(style.Cap)
+	b.setLineJoin(style.Join, style.MiterLimit)
 	b.setDashes(style.DashOffset, style.Dashes)
 }
 
@@ -1159,13 +1172,13 @@ func (b *ContentBuilder) setLineWidth(lineWidth float64) {
 }
 
 // setLineCap 更新PDF线端样式
-// 入参: capper 画布线端样式
-func (b *ContentBuilder) setLineCap(capper canvas.Capper) {
+// 入参: capStyle gfxgo线帽样式
+func (b *ContentBuilder) setLineCap(capStyle gfxgo.LineCap) {
 	lineCap := 0
-	switch capper.(type) {
-	case canvas.RoundCapper:
+	switch capStyle {
+	case gfxgo.CapRound:
 		lineCap = 1
-	case canvas.SquareCapper:
+	case gfxgo.CapSquare:
 		lineCap = 2
 	}
 	if lineCap == b.state.lineCap {
@@ -1176,19 +1189,18 @@ func (b *ContentBuilder) setLineCap(capper canvas.Capper) {
 }
 
 // setLineJoin 更新PDF线接与斜接限制
-// 入参: joiner 画布线接样式
-func (b *ContentBuilder) setLineJoin(joiner canvas.Joiner) {
+// 入参: joinStyle gfxgo线接样式, limit 斜接上限
+func (b *ContentBuilder) setLineJoin(joinStyle gfxgo.LineJoin, limit float64) {
 	lineJoin := 0
 	miterLimit := 10.0
-	switch j := joiner.(type) {
-	case canvas.RoundJoiner:
+	switch joinStyle {
+	case gfxgo.JoinRound:
 		lineJoin = 1
-	case canvas.BevelJoiner:
+	case gfxgo.JoinBevel:
 		lineJoin = 2
-	case canvas.MiterJoiner:
-		lineJoin = 0
-		if !math.IsNaN(j.Limit) {
-			miterLimit = j.Limit
+	default:
+		if limit > 0 && finite(limit) {
+			miterLimit = limit
 		}
 	}
 	if lineJoin != b.state.lineJoin {
@@ -1290,12 +1302,11 @@ func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
 }
 
 // setFont 更新当前文字字体、字号与书写方向
-// 入参: font 画布字体, size 字号(毫米), direction 书写方向
-func (b *ContentBuilder) setFont(font *canvas.Font, size float64, direction ctext.Direction) {
-	if font == b.state.font && size == b.state.fontSize && direction == b.state.fontDirection && b.state.fontEntry != nil {
+// 入参: font 字体来源, size 字号(毫米), vertical 是否竖排
+func (b *ContentBuilder) setFont(font *FontSource, size float64, vertical bool) {
+	if font == b.state.font && size == b.state.fontSize && vertical == b.state.fontVertical && b.state.fontEntry != nil {
 		return
 	}
-	vertical := direction == ctext.TopToBottom || direction == ctext.BottomToTop
 	name, ref, entry := b.sink.FontResource(font, vertical)
 	b.addFont(name, ref)
 	b.buf = append(b.buf, " /"...)
@@ -1306,17 +1317,20 @@ func (b *ContentBuilder) setFont(font *canvas.Font, size float64, direction ctex
 	b.state.font = font
 	b.state.fontEntry = entry
 	b.state.fontSize = size
-	b.state.fontDirection = direction
+	b.state.fontVertical = vertical
 }
 
 // setTextPosition 更新PDF文字矩阵，线性部分一致时输出更紧凑的Td指令
 // 入参: m 目标文字矩阵
-func (b *ContentBuilder) setTextPosition(m canvas.Matrix) {
-	if !b.state.textDirty && m.Equals(b.state.textPos) {
+func (b *ContentBuilder) setTextPosition(m gfxgo.Matrix) {
+	if !b.state.textDirty && m == b.state.textPos {
 		return
 	}
-	if !canvas.Equal(b.state.textPos.Det(), 0) && canvas.Equal(m[0][0], b.state.textPos[0][0]) && canvas.Equal(m[0][1], b.state.textPos[0][1]) && canvas.Equal(m[1][0], b.state.textPos[1][0]) && canvas.Equal(m[1][1], b.state.textPos[1][1]) {
-		d := b.state.textPos.Inv().Dot(canvas.Point{X: m[0][2], Y: m[1][2]})
+	ap := m.AffineParams()
+	bp := b.state.textPos.AffineParams()
+	sameLinear := math.Abs(ap[0]-bp[0]) <= 1e-9 && math.Abs(ap[1]-bp[1]) <= 1e-9 && math.Abs(ap[2]-bp[2]) <= 1e-9 && math.Abs(ap[3]-bp[3]) <= 1e-9
+	if inv, ok := b.state.textPos.Invert(); ok && sameLinear {
+		d := inv.TransformPoint(gfxgo.Pt(ap[4], ap[5]))
 		b.buf = append(b.buf, ' ')
 		b.buf = appendCompactFloatBytes(b.buf, d.X, 4)
 		b.buf = append(b.buf, ' ')
@@ -1340,21 +1354,14 @@ func (b *ContentBuilder) setTextRenderMode(mode int) {
 }
 
 // writeGlyphs 编码并写入字形序列及精确字距调整，对齐整数W宽度以消除长行累计漂移
-// 入参: mode 排版方向, glyphs 字形列表
-func (b *ContentBuilder) writeGlyphs(mode canvas.WritingMode, glyphs []ctext.Glyph) {
-	if len(glyphs) == 0 || b.state.font == nil || b.state.fontEntry == nil || b.state.font.SFNT == nil || b.state.font.SFNT.Head == nil || b.state.font.SFNT.Head.UnitsPerEm == 0 {
+// 入参: vertical 是否竖排, glyphs 字形列表
+func (b *ContentBuilder) writeGlyphs(vertical bool, glyphs []TextGlyph) {
+	if len(glyphs) == 0 || b.state.font == nil || b.state.fontEntry == nil || b.state.font.SFNT == nil || b.state.font.SFNT.UnitsPerEm() == 0 {
 		return
 	}
 	entry := b.state.fontEntry
-	if mode != canvas.HorizontalTB && !glyphs[0].Vertical && glyphs[0].SFNT != nil && glyphs[0].SFNT.Head != nil && glyphs[0].SFNT.Head.UnitsPerEm > 0 {
-		rot := glyphs[0].Rotation()
-		off := glyphs[0].YOffset - int32(glyphs[0].SFNT.Head.UnitsPerEm/2)
-		if rot != ctext.NoRotation || off != 0 {
-			const mmPerPt = 25.4 / 72.0
-			b.setTextPosition(b.state.textPos.Rotate(float64(rot)).Translate(0, glyphs[0].Size/float64(glyphs[0].SFNT.Head.UnitsPerEm)*mmPerPt*float64(off)))
-		}
-	}
-	f := 1000.0 / float64(b.state.font.SFNT.Head.UnitsPerEm)
+	sfnt := b.state.font.SFNT
+	f := 1000.0 / float64(sfnt.UnitsPerEm())
 	hasAdjust := false
 	var targetPos float64
 	pdfPos := 0
@@ -1363,11 +1370,11 @@ func (b *ContentBuilder) writeGlyphs(mode canvas.WritingMode, glyphs []ctext.Gly
 			break
 		}
 		var pdfW int
-		if mode == canvas.HorizontalTB || !glyph.Vertical {
-			pdfW = int(f*float64(b.state.font.SFNT.GlyphAdvance(glyph.ID)) + 0.5)
+		if !vertical || !glyph.Vertical {
+			pdfW = int(f*float64(sfnt.GlyphAdvance(glyph.ID)) + 0.5)
 			targetPos += f * float64(glyph.XAdvance)
 		} else {
-			pdfW = -int(math.Round(f * float64(b.state.font.SFNT.GlyphVerticalAdvance(glyph.ID))))
+			pdfW = -int(math.Round(f * float64(sfnt.GlyphVerticalAdvance(glyph.ID))))
 			targetPos += f * float64(glyph.YAdvance)
 		}
 		adj := int(math.Round(float64(pdfPos+pdfW) - targetPos))
@@ -1392,11 +1399,11 @@ func (b *ContentBuilder) writeGlyphs(mode canvas.WritingMode, glyphs []ctext.Gly
 			break
 		}
 		var pdfW int
-		if mode == canvas.HorizontalTB || !glyph.Vertical {
-			pdfW = int(f*float64(b.state.font.SFNT.GlyphAdvance(glyph.ID)) + 0.5)
+		if !vertical || !glyph.Vertical {
+			pdfW = int(f*float64(sfnt.GlyphAdvance(glyph.ID)) + 0.5)
 			targetPos += f * float64(glyph.XAdvance)
 		} else {
-			pdfW = -int(math.Round(f * float64(b.state.font.SFNT.GlyphVerticalAdvance(glyph.ID))))
+			pdfW = -int(math.Round(f * float64(sfnt.GlyphVerticalAdvance(glyph.ID))))
 			targetPos += f * float64(glyph.YAdvance)
 		}
 		adj := int(math.Round(float64(pdfPos+pdfW) - targetPos))
@@ -1416,14 +1423,14 @@ func (b *ContentBuilder) writeGlyphs(mode canvas.WritingMode, glyphs []ctext.Gly
 
 // appendGlyphString 将字形序列按标准字体WinAnsi或子集CID双字节写入PDF字面量串
 // 入参: entry 字体登记项, glyphs 字形切片
-func (b *ContentBuilder) appendGlyphString(entry *FontEntry, glyphs []ctext.Glyph) {
+func (b *ContentBuilder) appendGlyphString(entry *FontEntry, glyphs []TextGlyph) {
 	b.buf = append(b.buf, '(')
 	if entry.StandardName != "" {
 		for _, glyph := range glyphs {
 			s := norm.NFC.String(glyph.Text)
 			for _, r := range s {
 				c, ok := charmap.Windows1252.EncodeRune(r)
-				if !ok && ctext.IsSpace(glyph.Text) {
+				if !ok && strings.TrimSpace(glyph.Text) == "" {
 					c = ' '
 				}
 				b.appendEscapedByte(c)
@@ -1478,25 +1485,26 @@ func (b *ContentBuilder) appendEscapedByte(c byte) {
 
 // appendMatrixOp 追加6参数PDF仿射变换操作符
 // 入参: m 仿射变换矩阵, op 操作符文本(含前导空格)
-func (b *ContentBuilder) appendMatrixOp(m canvas.Matrix, op string) {
+func (b *ContentBuilder) appendMatrixOp(m gfxgo.Matrix, op string) {
+	p := m.AffineParams()
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, m[0][0], 6)
+	b.buf = appendCompactFloatBytes(b.buf, p[0], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, m[1][0], 6)
+	b.buf = appendCompactFloatBytes(b.buf, p[1], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, m[0][1], 6)
+	b.buf = appendCompactFloatBytes(b.buf, p[2], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, m[1][1], 6)
+	b.buf = appendCompactFloatBytes(b.buf, p[3], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, m[0][2], 4)
+	b.buf = appendCompactFloatBytes(b.buf, p[4], 4)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, m[1][2], 4)
+	b.buf = appendCompactFloatBytes(b.buf, p[5], 4)
 	b.buf = append(b.buf, op...)
 }
 
 // appendPathAndFill 追加路径与填充操作符
 // 入参: path 几何路径, m 变换矩阵, evenOdd 是否奇偶填充规则
-func (b *ContentBuilder) appendPathAndFill(path *canvas.Path, m canvas.Matrix, evenOdd bool) {
+func (b *ContentBuilder) appendPathAndFill(path gfxgo.Path, m gfxgo.Matrix, evenOdd bool) {
 	b.appendPath(path, m, false, false)
 	if evenOdd {
 		b.buf = append(b.buf, " f*"...)
@@ -1506,18 +1514,18 @@ func (b *ContentBuilder) appendPathAndFill(path *canvas.Path, m canvas.Matrix, e
 }
 
 // appendPath 追加变换后的PDF路径指令，对轴对齐矩形输出紧凑re指令
-// 入参: path 几何路径, m 变换矩阵, stripTrailingClose 是否剥离尾部闭合符以配合s/b操作符, requireClosed 是否要求路径显式闭合
+// 入参: path 几何路径, m 变换矩阵, stripTrailingClose 是否剥离尾部闭合符, requireClosed 是否要求显式闭合
 // 返回: bool 路径是否以闭合指令结尾
-func (b *ContentBuilder) appendPath(path *canvas.Path, m canvas.Matrix, stripTrailingClose, requireClosed bool) bool {
+func (b *ContentBuilder) appendPath(path gfxgo.Path, m gfxgo.Matrix, stripTrailingClose, requireClosed bool) bool {
 	if rect, ok := transformedAxisRect(path, m, requireClosed); ok {
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.X0, 4)
+		b.buf = appendCompactFloatBytes(b.buf, rect.Min.X, 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.Y0, 4)
+		b.buf = appendCompactFloatBytes(b.buf, rect.Min.Y, 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.W(), 4)
+		b.buf = appendCompactFloatBytes(b.buf, rect.Width(), 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.H(), 4)
+		b.buf = appendCompactFloatBytes(b.buf, rect.Height(), 4)
 		b.buf = append(b.buf, " re"...)
 		return false
 	}

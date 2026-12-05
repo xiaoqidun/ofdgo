@@ -20,7 +20,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/tdewolff/canvas"
+	"github.com/xiaoqidun/gfxgo"
 	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -47,7 +47,7 @@ type linkCross struct {
 }
 
 // ActionRegion 将非零绕行区域分解为PDF链接四边形，保留空洞和相交轮廓
-// 入参: ctx 取消上下文, outline 页面SVG路径, pageH 页面高度
+// 入参: ctx 取消Context, outline 页面SVG路径, pageH 页面高度
 // 返回: *pdfgo.LinkRegion 链接区域，nil表示沿用矩形, error 解析或复杂度错误
 func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.LinkRegion, error) {
 	if outline == "" {
@@ -56,7 +56,7 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path, err := canvas.ParseSVGPath(outline)
+	path, err := gfxgo.ParseSVGPath(outline)
 	if err != nil {
 		return nil, err
 	}
@@ -88,29 +88,34 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 		edges = append(edges, edge)
 		levels = append(levels, edge.a.Y, edge.b.Y)
 	}
-	scanner := path.Scanner()
-	for scanner.Scan() {
-		p := scanner.End()
-		point := pdfgo.Point{X: p.X * 72 / 25.4, Y: (pageH - p.Y) * 72 / 25.4}
-		if !finite(point.X) || !finite(point.Y) {
-			return nil, fmt.Errorf("invalid PDF link coordinate")
-		}
-		switch scanner.Cmd() {
-		case canvas.MoveToCmd:
+	for seg := range path.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			point := pdfgo.Point{X: seg.P0.X * 72 / 25.4, Y: (pageH - seg.P0.Y) * 72 / 25.4}
+			if !finite(point.X) || !finite(point.Y) {
+				return nil, fmt.Errorf("invalid PDF link coordinate")
+			}
 			if open {
 				add(previous, start)
 			}
-			start, open = point, true
-		case canvas.LineToCmd:
+			start, previous, open = point, point, true
+		case gfxgo.VerbLine:
+			point := pdfgo.Point{X: seg.P0.X * 72 / 25.4, Y: (pageH - seg.P0.Y) * 72 / 25.4}
+			if !finite(point.X) || !finite(point.Y) {
+				return nil, fmt.Errorf("invalid PDF link coordinate")
+			}
 			if !open {
 				start, open = previous, true
 			}
 			add(previous, point)
-		case canvas.CloseCmd:
-			add(previous, start)
-			open = false
+			previous = point
+		case gfxgo.VerbClose:
+			if open {
+				add(previous, start)
+				previous = start
+				open = false
+			}
 		}
-		previous = point
 	}
 	if open {
 		add(previous, start)
@@ -188,16 +193,16 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 	return linkRegionBounds(region.Quads), nil
 }
 
-// FlattenLink 在取消和数量限制内展开动作曲线，复用标准椭圆弧转换
-// 入参: ctx 取消上下文, path 页面SVG路径
-// 返回: *canvas.Path 闭合折线路径, error 精度或复杂度错误
-func FlattenLink(ctx context.Context, path *canvas.Path) (*canvas.Path, error) {
-	geometry := linkGeometry(path)
-	result := &canvas.Path{}
-	var current, start basegeom.Point
+// FlattenLink 在取消和数量限制内将动作路径展开为闭合折线路径
+// 入参: ctx 取消Context, path 页面路径
+// 返回: gfxgo.Path 闭合折线路径, error 精度或复杂度错误
+func FlattenLink(ctx context.Context, path gfxgo.Path) (gfxgo.Path, error) {
+	curves := path.ToCurves(linkTolerance / 2)
+	var out gfxgo.PathBuilder
+	var current, start gfxgo.Point
 	count := 0
-	var flatten func([]basegeom.Point, int) error
-	flatten = func(points []basegeom.Point, depth int) error {
+	var flatten func([]gfxgo.Point, int) error
+	flatten = func(points []gfxgo.Point, depth int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -220,18 +225,18 @@ func FlattenLink(ctx context.Context, path *canvas.Path) (*canvas.Path, error) {
 			if count > LinkEdgeLimit {
 				return fmt.Errorf("PDF link region exceeds edge limit")
 			}
-			result.LineTo(last.X, -last.Y)
+			out.LineTo(last)
 			return nil
 		}
 		if depth == 32 {
 			return fmt.Errorf("PDF link curve tolerance cannot be met")
 		}
-		var work, left, right [4]basegeom.Point
+		var work, left, right [4]gfxgo.Point
 		copy(work[:], points)
 		for n := len(points); n > 0; n-- {
 			left[len(points)-n], right[n-1] = work[0], work[n-1]
 			for i := 0; i < n-1; i++ {
-				work[i] = basegeom.Lerp(work[i], work[i+1], .5)
+				work[i] = work[i].Lerp(work[i+1], 0.5)
 			}
 		}
 		if err := flatten(left[:len(points)], depth+1); err != nil {
@@ -239,57 +244,61 @@ func FlattenLink(ctx context.Context, path *canvas.Path) (*canvas.Path, error) {
 		}
 		return flatten(right[:len(points)], depth+1)
 	}
-	for _, segment := range geometry {
+	for seg := range curves.Segments() {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return gfxgo.Path{}, err
 		}
-		switch segment.Verb {
-		case basegeom.Move:
-			result.MoveTo(segment.End.X, -segment.End.Y)
-			current, start = segment.End, segment.End
-		case basegeom.ClosePath:
-			result.Close()
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			out.MoveTo(seg.P0)
+			current, start = seg.P0, seg.P0
+		case gfxgo.VerbLine:
+			if err := flatten([]gfxgo.Point{current, seg.P0}, 0); err != nil {
+				return gfxgo.Path{}, err
+			}
+			current = seg.P0
+		case gfxgo.VerbQuad:
+			if err := flatten([]gfxgo.Point{current, seg.P0, seg.P1}, 0); err != nil {
+				return gfxgo.Path{}, err
+			}
+			current = seg.P1
+		case gfxgo.VerbCubic:
+			if err := flatten([]gfxgo.Point{current, seg.P0, seg.P1, seg.P2}, 0); err != nil {
+				return gfxgo.Path{}, err
+			}
+			current = seg.P2
+		case gfxgo.VerbClose:
+			out.Close()
 			current = start
-		default:
-			curves := basegeom.Path{segment}
-			if segment.Verb == basegeom.Arc {
-				var err error
-				curves, err = basegeom.ArcCurves(current, segment, linkTolerance/2)
-				if err != nil {
-					return nil, err
-				}
-				if len(curves) > LinkEdgeLimit-count {
-					return nil, fmt.Errorf("PDF link region exceeds edge limit")
-				}
-			}
-			for _, curve := range curves {
-				var storage [4]basegeom.Point
-				points := append(storage[:0], current)
-				if curve.Verb == basegeom.Quad || curve.Verb == basegeom.Cubic {
-					points = append(points, curve.Control1)
-				}
-				if curve.Verb == basegeom.Cubic {
-					points = append(points, curve.Control2)
-				}
-				points = append(points, curve.End)
-				if err := flatten(points, 0); err != nil {
-					return nil, err
-				}
-				current = curve.End
-			}
 		}
 	}
-	return result, nil
+	return out.Build(), nil
 }
 
 // convexLink 直接保留单个凸四边形，三角形只分成三个四边形
 // 入参: path 已展开路径, pageH 页面高度
 // 返回: [][4]pdfgo.Point 逆时针四边形，不适用时为空
-func convexLink(path *canvas.Path, pageH float64) [][4]pdfgo.Point {
-	if path.HasSubpaths() || path.Len() > 6 {
+func convexLink(path gfxgo.Path, pageH float64) [][4]pdfgo.Point {
+	if path.Empty() || path.Len() > 6 {
 		return nil
 	}
-	points := path.Coords()
+	var points []gfxgo.Point
+	moves := 0
+	for seg := range path.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			moves++
+			if moves > 1 {
+				return nil
+			}
+			points = append(points, seg.P0)
+		case gfxgo.VerbLine:
+			points = append(points, seg.P0)
+		case gfxgo.VerbClose:
+		default:
+			return nil
+		}
+	}
 	if len(points) > 1 && points[0] == points[len(points)-1] {
 		points = points[:len(points)-1]
 	}
@@ -401,38 +410,28 @@ func appendValidLinkQuad(quads [][4]pdfgo.Point, quad [4]pdfgo.Point) [][4]pdfgo
 	return append(quads, quad)
 }
 
-// linkGeometry 转换画布坐标为基础几何路径，保留曲线和椭圆弧参数
-// 入参: path 画布路径
-// 返回: basegeom.Path 左上角坐标路径
-func linkGeometry(path *canvas.Path) basegeom.Path {
-	if path == nil {
+// linkGeometry 将gfxgo路径转换为内部基础几何路径，用于矩形判定
+// 入参: path gfxgo路径
+// 返回: basegeom.Path 左上角坐标基础几何路径
+func linkGeometry(path gfxgo.Path) basegeom.Path {
+	if path.Empty() {
 		return nil
 	}
-	result := make(basegeom.Path, 0, path.Len())
-	scanner := path.Scanner()
-	for scanner.Scan() {
-		end := scanner.End()
-		segment := basegeom.Segment{End: basegeom.Point{X: end.X, Y: -end.Y}}
-		switch scanner.Cmd() {
-		case canvas.MoveToCmd:
-			segment.Verb = basegeom.Move
-		case canvas.LineToCmd:
-			segment.Verb = basegeom.Line
-		case canvas.QuadToCmd:
-			control := scanner.CP1()
-			segment.Verb, segment.Control1 = basegeom.Quad, basegeom.Point{X: control.X, Y: -control.Y}
-		case canvas.CubeToCmd:
-			c1, c2 := scanner.CP1(), scanner.CP2()
-			segment.Verb = basegeom.Cubic
-			segment.Control1, segment.Control2 = basegeom.Point{X: c1.X, Y: -c1.Y}, basegeom.Point{X: c2.X, Y: -c2.Y}
-		case canvas.ArcToCmd:
-			segment.Verb = basegeom.Arc
-			segment.RadiusX, segment.RadiusY, segment.Rotation, segment.Large, segment.Sweep = scanner.Arc()
-			segment.Rotation, segment.Sweep = -segment.Rotation, !segment.Sweep
-		case canvas.CloseCmd:
-			segment.Verb = basegeom.ClosePath
+	curves := path.ToCurves(linkTolerance / 2)
+	result := make(basegeom.Path, 0, curves.Len())
+	for seg := range curves.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			result = append(result, basegeom.Segment{Verb: basegeom.Move, End: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}})
+		case gfxgo.VerbLine:
+			result = append(result, basegeom.Segment{Verb: basegeom.Line, End: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}})
+		case gfxgo.VerbQuad:
+			result = append(result, basegeom.Segment{Verb: basegeom.Quad, Control1: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}, End: basegeom.Point{X: seg.P1.X, Y: seg.P1.Y}})
+		case gfxgo.VerbCubic:
+			result = append(result, basegeom.Segment{Verb: basegeom.Cubic, Control1: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}, Control2: basegeom.Point{X: seg.P1.X, Y: seg.P1.Y}, End: basegeom.Point{X: seg.P2.X, Y: seg.P2.Y}})
+		case gfxgo.VerbClose:
+			result = append(result, basegeom.Segment{Verb: basegeom.ClosePath})
 		}
-		result = append(result, segment)
 	}
 	return result
 }

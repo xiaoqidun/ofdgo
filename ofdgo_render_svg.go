@@ -15,14 +15,185 @@
 package ofdgo
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"hash"
+	"html"
+	"image"
+	"image/color"
 	"io"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
+
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
+	"github.com/xiaoqidun/pdfgo"
 )
+
+// svgCreatorMetadata 记录SVG制作软件，不参与页面绘制
+const svgCreatorMetadata = `<metadata>` + creatorXMP + `</metadata>`
+
+// svgDefaultPrecision 指定纯矢量SVG路径默认毫米小数位数
+const svgDefaultPrecision = 3
+
+// svgHexDigits 提供十六进制颜色编码字符表
+const svgHexDigits = "0123456789abcdef"
+
+// svgNonReusableTemplate 标记含渐变或底纹定义、不可按片段复用的模板页哨兵
+var svgNonReusableTemplate = &svgTemplateFragment{}
+
+// svgScopeMarkers 定义SVG内置定义与引用的精确标签和属性匹配模式
+var svgScopeMarkers = [...]struct {
+	prefix       []byte
+	end          byte
+	requireSpace bool
+	styleAttr    bool
+}{
+	{prefix: []byte(`<linearGradient id="d`), end: '"'},
+	{prefix: []byte(`<radialGradient id="d`), end: '"'},
+	{prefix: []byte(`<pattern id="d`), end: '"'},
+	{prefix: []byte(`fill="url(#d`), end: ')', requireSpace: true},
+	{prefix: []byte(`stroke="url(#d`), end: ')', requireSpace: true},
+	{prefix: []byte(`clip-path="url(#d`), end: ')', requireSpace: true},
+	{prefix: []byte(`mask="url(#d`), end: ')', requireSpace: true},
+	{prefix: []byte(`filter="url(#d`), end: ')', requireSpace: true},
+	{prefix: []byte(`fill:url(#d`), end: ')', styleAttr: true},
+	{prefix: []byte(`stroke:url(#d`), end: ')', styleAttr: true},
+	{prefix: []byte(`clip-path:url(#d`), end: ')', styleAttr: true},
+	{prefix: []byte(`mask:url(#d`), end: ')', styleAttr: true},
+	{prefix: []byte(`filter:url(#d`), end: ')', styleAttr: true},
+	{prefix: []byte(`href="#d`), end: '"', requireSpace: true},
+	{prefix: []byte(`xlink:href="#d`), end: '"', requireSpace: true},
+}
+
+// svgResourceCacheKey 区分共享的图片编码缓存
+type svgResourceCacheKey struct{}
+
+// svgTemplateCacheKey 区分跨渲染器共享的模板页SVG片段缓存
+type svgTemplateCacheKey struct{}
+
+// clearOnPathCaseChange 标记模板SVG片段缓存受包路径大小写兼容模式影响
+func (svgTemplateCacheKey) clearOnPathCaseChange() {}
+
+// svgIntBox 保存量化后的二维整数包围盒
+type svgIntBox struct {
+	minX int64
+	minY int64
+	maxX int64
+	maxY int64
+}
+
+// svgPathCursor 跟踪紧凑相对路径序列化的定点坐标状态
+type svgPathCursor struct {
+	curX    int64
+	curY    int64
+	startX  int64
+	startY  int64
+	hasPath bool
+	lastCmd byte
+}
+
+// svgImageKey 按原图及输出精度复用图片编码，避免不同显示尺寸共用低清结果
+type svgImageKey struct {
+	image image.Image
+	size  image.Point
+}
+
+// svgImageResourceKey 按像素、压缩策略及目标尺寸区分编码结果
+type svgImageResourceKey struct {
+	digest  [32]byte
+	options CompressionOptions
+	target  image.Point
+}
+
+// svgClipDef 保存原生SVG裁剪路径标识与路径数据
+type svgClipDef struct {
+	id   string
+	path string
+}
+
+// svgTemplateKey 按模板页、视口、精度、合并模式、分辨率、压缩与资源模式区分共享SVG片段
+type svgTemplateKey struct {
+	template       *PageContent
+	width          float64
+	height         float64
+	offsetX        float64
+	offsetY        float64
+	dpi            float64
+	precision      int
+	pathMerge      SVGPathMergeOptions
+	printing       bool
+	printContents  string
+	externalImages bool
+	compression    CompressionOptions
+}
+
+// svgTemplateFragment 保存可复用的模板页SVG片段及关联外部资源与裁剪定义
+type svgTemplateFragment struct {
+	markup   []byte
+	images   []SVGImage
+	clipDefs []svgClipDef
+}
+
+// svgObjectGroup 记录编辑分组的稳定路径，不把底纹内部绘制当作成员
+type svgObjectGroup struct {
+	path      string
+	next      int
+	composite bool
+	silent    bool
+}
+
+// svgExportObject 保存导出图元切片或页块中待匹配的页面顶层对象及标识
+type svgExportObject struct {
+	object GraphicObject
+	id     string
+}
+
+// svgPageVisitor 原生遍历OFD页面并直接流式写出紧凑SVG及分离资源
+type svgPageVisitor struct {
+	ctx               context.Context
+	renderer          *Renderer
+	geometry          GeometryBackend
+	writer            io.Writer
+	width, height     float64
+	images            []SVGImage
+	imageNames        map[svgImageKey]string
+	transparentEdges  map[image.Image]transparentEdgeResult
+	seen              map[string]bool
+	objects           map[*GraphicObject]string
+	exportObjects     []svgExportObject
+	exportCursor      int
+	objectStack       []svgObjectGroup
+	suppressObjects   int
+	clipDefs          []svgClipDef
+	collectClips      bool
+	hasSVGDefs        bool
+	defSeq            int
+	pathMerge         SVGPathMergeOptions
+	idPrefix          string
+	precision         int
+	pathCount         int
+	pathData          []byte
+	pendingPath       []byte
+	pendingFill       color.RGBA
+	pendingCursor     svgPathCursor
+	pendingRowBox     svgIntBox
+	pendingUnionBox   svgIntBox
+	pendingOps        int
+	pendingHasUnion   bool
+	pendingHasPath    bool
+	pattern           bool
+	patternReferences map[*Pattern]bool
+	patternPage       *Matrix
+	text              PageText
+	err               error
+}
 
 // svgNamespace 表示SVG预览文档命名空间
 const svgNamespace = "http://www.w3.org/2000/svg"
@@ -354,4 +525,2456 @@ func (r *Renderer) renderSVGContext(ctx context.Context, page *PageContent, writ
 	var written int64
 	writer = convertWriter{ctx: ctx, writer: writer, count: &written}
 	return r.backends.SVG.RenderSVG(ctx, r, page, writer, mode)
+}
+
+// RenderSVG 使用默认后端输出SVG，按模式保留资源、路径合并与对象分组
+// 入参: ctx 取消Context, r 渲染器, page 页面内容, writer 输出流, mode 资源模式
+// 返回: SVGResources 外部资源, error 错误信息
+func (DefaultBackend) RenderSVG(ctx context.Context, r *Renderer, page *PageContent, writer io.Writer, mode SVGMode) (SVGResources, error) {
+	if r == nil {
+		return SVGResources{}, fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return SVGResources{}, fmt.Errorf("missing output writer")
+	}
+	if page == nil {
+		return SVGResources{}, fmt.Errorf("page is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SVGResources{}, err
+	}
+	switch mode {
+	case SVGEmbedded:
+		return r.renderSVGPage(ctx, page, writer, false, false)
+	case SVGExternalFonts:
+		return r.renderSVGPage(ctx, page, writer, false, false)
+	case SVGExternalResources:
+		return r.renderSVGPage(ctx, page, writer, true, false)
+	case SVGObjects:
+		return r.renderSVGPage(ctx, page, writer, true, true)
+	default:
+		return SVGResources{}, fmt.Errorf("unsupported SVG mode %d", mode)
+	}
+}
+
+// renderSVGPage 基于原生页面遍历流式输出SVG与分离资源
+// 入参: ctx 取消Context, page 页面内容, writer 输出流, externalImages 是否分离图片, objects 是否输出对象分组
+// 返回: SVGResources 外部资源, error 渲染或写入错误
+func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer io.Writer, externalImages, objects bool) (SVGResources, error) {
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	geometry, err := r.Geometry()
+	if err != nil {
+		return SVGResources{}, err
+	}
+	box, err := r.PageBoxContext(ctx, page)
+	if err != nil {
+		return SVGResources{}, err
+	}
+	var scopedBuf bytes.Buffer
+	var target io.Writer
+	var buffered *bufio.Writer
+	if r.svgIDPrefix != "" {
+		target = &scopedBuf
+	} else {
+		buffered = bufio.NewWriterSize(writer, 32<<10)
+		target = buffered
+	}
+	v := &svgPageVisitor{
+		ctx:              ctx,
+		renderer:         r,
+		geometry:         geometry,
+		writer:           target,
+		width:            box.W,
+		height:           box.H,
+		seen:             make(map[string]bool),
+		transparentEdges: make(map[image.Image]transparentEdgeResult),
+		pathMerge:        r.SVGPathMerge(),
+		idPrefix:         r.svgIDPrefix,
+		precision:        r.svgPrecision,
+	}
+	if box.X != 0 || box.Y != 0 {
+		shift := TranslationMatrix(-box.X, -box.Y)
+		v.patternPage = &shift
+	}
+	if externalImages {
+		v.imageNames = make(map[svgImageKey]string)
+	}
+	if objects {
+		v.initObjectIndex(page)
+	}
+	wStr, hStr := ofdNumber(box.W), ofdNumber(box.H)
+	if _, err := fmt.Fprintf(target, `<svg xmlns="`+svgNamespace+`" xmlns:xlink="`+XLinkNamespace+`" width="%smm" height="%smm" viewBox="0 0 %s %s">`+svgCreatorMetadata+`<g style="image-orientation:none">`, wStr, hStr, wStr, hStr); err != nil {
+		return SVGResources{}, err
+	}
+	if !r.transparentBackground {
+		if err := v.writeSolidPath(geometryRectangle(Box{W: box.W, H: box.H}), color.RGBA{R: 255, G: 255, B: 255, A: 255}, false, nil); err != nil {
+			return SVGResources{}, err
+		}
+	}
+	if err := r.WalkPageContext(ctx, page, v); err != nil {
+		return SVGResources{}, err
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return SVGResources{}, v.err
+	}
+	if err := ctx.Err(); err != nil {
+		return SVGResources{}, err
+	}
+	if r.OnPageText != nil {
+		r.OnPageText(page, &v.text)
+	}
+	if _, err := io.WriteString(target, `</g></svg>`); err != nil {
+		return SVGResources{}, err
+	}
+	if r.svgIDPrefix != "" {
+		out := scopedBuf.Bytes()
+		if v.hasSVGDefs {
+			out = svgScopeDefsIDs(out, r.svgIDPrefix)
+		}
+		if _, err := writer.Write(out); err != nil {
+			return SVGResources{}, err
+		}
+		return SVGResources{Images: v.images}, ctx.Err()
+	}
+	return SVGResources{Images: v.images}, buffered.Flush()
+}
+
+// initObjectIndex 构建页面顶层可编辑对象的精确指针与导出切片匹配索引
+// 入参: page 页面内容
+func (v *svgPageVisitor) initObjectIndex(page *PageContent) {
+	v.objects = make(map[*GraphicObject]string)
+	skipPageLayers := v.renderer.printing && (v.renderer.printContents == "annotations" || v.renderer.printContents == "forms")
+	for order := range 3 {
+		for i := range page.Content.Layer {
+			layer := &page.Content.Layer[i]
+			if layerOrder(layer.Type) != order {
+				continue
+			}
+			if len(layer.Objects) != 0 {
+				for j := range layer.Objects {
+					object := &layer.Objects[j]
+					v.objects[object] = editorObjectID(*object)
+				}
+				continue
+			}
+			if skipPageLayers {
+				continue
+			}
+			appendExport := func(object GraphicObject) {
+				if id := editorObjectID(object); id != "" {
+					v.exportObjects = append(v.exportObjects, svgExportObject{object: object, id: id})
+				}
+			}
+			for _, object := range layer.TextObject {
+				appendExport(GraphicObject{Type: "TextObject", TextObject: object})
+			}
+			for _, object := range layer.PathObject {
+				appendExport(GraphicObject{Type: "PathObject", PathObject: object})
+			}
+			for _, object := range layer.ImageObject {
+				appendExport(GraphicObject{Type: "ImageObject", ImageObject: object})
+			}
+			for _, object := range layer.CompositeObject {
+				appendExport(GraphicObject{Type: "CompositeObject", CompositeObject: object})
+			}
+			for j := range layer.PageBlock {
+				yieldPageBlockPtrs(&layer.PageBlock[j], nil, func(object *GraphicObject) bool {
+					appendExport(*object)
+					return true
+				})
+			}
+		}
+	}
+}
+
+// svgImageResources 获取派生渲染器共享的图片编码缓存
+// 返回: *renderCache 图片编码缓存
+func (r *Renderer) svgImageResources() *renderCache[svgImageResourceKey, SVGImage] {
+	return sharedBackendCache[svgImageResourceKey, SVGImage](r, svgResourceCacheKey{}, 64<<20)
+}
+
+// svgTemplateFragments 获取派生渲染器共享的模板页SVG片段缓存
+// 返回: *renderCache 模板页SVG片段缓存
+func (r *Renderer) svgTemplateFragments() *renderCache[svgTemplateKey, *svgTemplateFragment] {
+	return sharedBackendCache[svgTemplateKey, *svgTemplateFragment](r, svgTemplateCacheKey{}, 32<<20)
+}
+
+// BeginObject 标记页面直接对象及复合图元成员分组
+// 入参: object 图形对象
+// 返回: bool 是否写入分组或抑制占位
+func (v *svgPageVisitor) BeginObject(object *GraphicObject) bool {
+	if v.err != nil || v.suppressObjects > 0 {
+		return false
+	}
+	id := ""
+	attribute := "data-ofd-object"
+	if len(v.objectStack) == 0 {
+		id = v.objects[object]
+		if id == "" && v.exportCursor < len(v.exportObjects) && sameSVGExportObject(object, &v.exportObjects[v.exportCursor].object) {
+			id = v.exportObjects[v.exportCursor].id
+			v.exportCursor++
+		}
+	}
+	if id == "" {
+		if len(v.objectStack) == 0 {
+			if v.objects != nil && object != nil && object.Type == "CompositeObject" {
+				v.suppressObjects++
+				v.objectStack = append(v.objectStack, svgObjectGroup{silent: true})
+				return true
+			}
+			return false
+		}
+		if !v.objectStack[len(v.objectStack)-1].composite {
+			return false
+		}
+		parent := &v.objectStack[len(v.objectStack)-1]
+		id = fmt.Sprintf("%s/%d", parent.path, parent.next)
+		parent.next++
+		attribute = "data-ofd-child"
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return false
+	}
+	if _, v.err = fmt.Fprintf(v.writer, `<g %s="%s">`, attribute, html.EscapeString(id)); v.err != nil {
+		return false
+	}
+	v.objectStack = append(v.objectStack, svgObjectGroup{path: id, composite: object.Type == "CompositeObject"})
+	return true
+}
+
+// BeginAnnotation 标记注解外观分组
+// 入参: id 注解标识
+// 返回: bool 是否写入分组
+func (v *svgPageVisitor) BeginAnnotation(id string) bool {
+	if v.objects == nil || v.suppressObjects > 0 || v.err != nil {
+		return false
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return false
+	}
+	if _, v.err = fmt.Fprintf(v.writer, `<g data-ofd-object="annotation:%s">`, html.EscapeString(id)); v.err != nil {
+		return false
+	}
+	v.objectStack = append(v.objectStack, svgObjectGroup{path: "annotation:" + id, composite: true})
+	return true
+}
+
+// EndObject 结束当前对象或注解分组
+func (v *svgPageVisitor) EndObject() {
+	if len(v.objectStack) == 0 {
+		return
+	}
+	top := v.objectStack[len(v.objectStack)-1]
+	v.objectStack = v.objectStack[:len(v.objectStack)-1]
+	if top.silent {
+		v.endSuppressObjects()
+		return
+	}
+	v.flushPendingPath()
+	if v.err == nil {
+		_, v.err = io.WriteString(v.writer, `</g>`)
+	}
+}
+
+// SkipObjects 为不可见复合图元成员保留稳定子序号
+// 入参: count 跳过成员数量
+func (v *svgPageVisitor) SkipObjects(count int) {
+	if len(v.objectStack) > 0 && !v.objectStack[len(v.objectStack)-1].silent {
+		v.objectStack[len(v.objectStack)-1].next += count
+	}
+}
+
+// beginSuppressObjects 递增对象分组抑制深度
+func (v *svgPageVisitor) beginSuppressObjects() {
+	v.suppressObjects++
+}
+
+// endSuppressObjects 递减对象分组抑制深度
+func (v *svgPageVisitor) endSuppressObjects() {
+	if v.suppressObjects > 0 {
+		v.suppressObjects--
+	}
+}
+
+// BeginTransparencyGroup 开启SVG标准透明组隔离
+// 入参: alpha 透明组不透明度
+// 返回: bool 是否成功开启
+func (v *svgPageVisitor) BeginTransparencyGroup(alpha uint8) bool {
+	if v.err != nil {
+		return false
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return false
+	}
+	opacity := math.Round(float64(alpha)/255*10000) / 10000
+	_, v.err = fmt.Fprintf(v.writer, `<g opacity="%s">`, strconv.FormatFloat(opacity, 'f', -1, 64))
+	return v.err == nil
+}
+
+// EndTransparencyGroup 结束SVG透明组隔离
+func (v *svgPageVisitor) EndTransparencyGroup() {
+	v.flushPendingPath()
+	if v.err == nil {
+		_, v.err = io.WriteString(v.writer, `</g>`)
+	}
+}
+
+// renderTemplatePage 按模板页、精度与合并模式缓存并复用模板SVG片段
+// 入参: template 模板页内容, offsetX 水平偏移, offsetY 垂直偏移, pageOrigin 页面原点变换
+// 返回: bool 是否已由缓存处理, error 渲染或写入错误
+func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix) (bool, error) {
+	if v.renderer == nil || v.renderer.OnPageText != nil || template == nil {
+		return false, nil
+	}
+	key := svgTemplateKey{
+		template:       template,
+		width:          v.width,
+		height:         v.height,
+		offsetX:        offsetX,
+		offsetY:        offsetY,
+		dpi:            v.renderer.dpi,
+		precision:      v.precision,
+		pathMerge:      v.pathMerge,
+		printing:       v.renderer.printing,
+		printContents:  v.renderer.printContents,
+		externalImages: v.imageNames != nil,
+		compression:    v.renderer.compression,
+	}
+	frag, err := v.renderer.svgTemplateFragments().load(v.ctx, key, func() (*svgTemplateFragment, int, error) {
+		var buf bytes.Buffer
+		sub := &svgPageVisitor{
+			ctx:              v.ctx,
+			renderer:         v.renderer,
+			geometry:         v.geometry,
+			writer:           &buf,
+			width:            v.width,
+			height:           v.height,
+			seen:             make(map[string]bool),
+			transparentEdges: make(map[image.Image]transparentEdgeResult),
+			collectClips:     true,
+			pathMerge:        v.pathMerge,
+			precision:        v.precision,
+			suppressObjects:  1,
+			patternPage:      v.patternPage,
+		}
+		if v.imageNames != nil {
+			sub.imageNames = make(map[svgImageKey]string)
+		}
+		unbind := v.renderer.bindPageResources(template)
+		defer unbind()
+		for order := range 3 {
+			if err := v.renderer.walkLayers(template.Content.Layer, order, pageOrigin, sub); err != nil {
+				return nil, 0, err
+			}
+		}
+		sub.flushPendingPath()
+		if sub.err != nil {
+			return nil, 0, sub.err
+		}
+		if sub.hasSVGDefs {
+			return svgNonReusableTemplate, 64, nil
+		}
+		built := &svgTemplateFragment{
+			markup:   bytes.Clone(buf.Bytes()),
+			images:   sub.images,
+			clipDefs: sub.clipDefs,
+		}
+		cost := len(built.markup) + len(built.clipDefs)*128 + 256
+		for _, img := range built.images {
+			cost += len(img.Data) + 64
+		}
+		return built, cost, nil
+	})
+	if err != nil {
+		return true, err
+	}
+	if frag == nil || frag == svgNonReusableTemplate {
+		return false, nil
+	}
+	return true, v.appendTemplateFragment(frag)
+}
+
+// appendTemplateFragment 将缓存的模板SVG片段及图片与裁剪定义合并到当前输出流
+// 入参: frag 模板片段
+// 返回: error 写入错误
+func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error {
+	if v.err != nil {
+		return v.err
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return v.err
+	}
+	for _, def := range frag.clipDefs {
+		clipID := def.id
+		if !v.collectClips && v.idPrefix != "" {
+			clipID = v.idPrefix + clipID
+		}
+		if v.seen[clipID] {
+			continue
+		}
+		v.seen[clipID] = true
+		if v.collectClips {
+			v.clipDefs = append(v.clipDefs, svgClipDef{id: clipID, path: def.path})
+		} else if _, err := fmt.Fprintf(v.writer, `<defs><clipPath id="%s"><path d="%s"/></clipPath></defs>`, html.EscapeString(clipID), def.path); err != nil {
+			v.err = err
+			return err
+		}
+	}
+	if v.imageNames != nil {
+		for _, img := range frag.images {
+			if v.seen[img.Name] {
+				continue
+			}
+			v.seen[img.Name] = true
+			if v.renderer != nil && v.renderer.knownSVGResources[img.Name] {
+				img.Data = nil
+			} else {
+				img.Data = bytes.Clone(img.Data)
+			}
+			v.images = append(v.images, img)
+		}
+	}
+	if len(frag.markup) != 0 {
+		markup := frag.markup
+		if !v.collectClips && v.idPrefix != "" && len(frag.clipDefs) > 0 {
+			markup = svgScopeClipURLs(markup, v.idPrefix)
+		}
+		if _, err := v.writer.Write(markup); err != nil {
+			v.err = err
+			return err
+		}
+	}
+	return nil
+}
+
+// DrawObject 将单个叶子图形对象渲染为SVG元素
+// 入参: object 图形对象, state 继承状态
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) DrawObject(object *GraphicObject, state RenderState) error {
+	if v.err != nil {
+		return v.err
+	}
+	if state.Hidden {
+		return nil
+	}
+	switch object.Type {
+	case "PathObject":
+		return v.drawPathObject(object.PathObject, state)
+	case "TextObject":
+		return v.drawTextObject(object.TextObject, state)
+	case "ImageObject":
+		return v.drawImageObject(object.ImageObject, state)
+	default:
+		return fmt.Errorf("unsupported graphic object %q", object.Type)
+	}
+}
+
+// DrawStamp 将签章外观渲染为SVG矢量或图像元素
+// 入参: stamp 签章定义
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
+	if v.err != nil || len(stamp.Data) == 0 {
+		return v.err
+	}
+	if err := v.ctx.Err(); err != nil {
+		return err
+	}
+	grouped := false
+	if v.objects != nil && v.suppressObjects == 0 && stamp.ID != "" && stamp.SignatureID != "" {
+		v.flushPendingPath()
+		if v.err != nil {
+			return v.err
+		}
+		id := stamp.ObjectID()
+		if _, v.err = fmt.Fprintf(v.writer, `<g data-ofd-object="%s">`, html.EscapeString(id)); v.err != nil {
+			return v.err
+		}
+		v.objectStack = append(v.objectStack, svgObjectGroup{path: id})
+		v.beginSuppressObjects()
+		grouped = true
+		defer func() {
+			v.endSuppressObjects()
+			v.EndObject()
+		}()
+	}
+	if stamp.Type == "ofd" {
+		if !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) || (stamp.Clip != nil && (!rasterPositive(stamp.Clip.W) || !rasterPositive(stamp.Clip.H))) {
+			return nil
+		}
+		var opts []ReaderOption
+		if runtime := v.renderer.runtime(); runtime != nil {
+			opts = append(opts, WithRuntime(runtime))
+		}
+		if v.renderer.compatibility.IgnorePathCase {
+			opts = append(opts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
+		}
+		reader, err := NewReader(&Input{reader: bytes.NewReader(stamp.Data), size: int64(len(stamp.Data))}, opts...)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		document, err := reader.docContext(v.ctx)
+		if err != nil {
+			return err
+		}
+		clipBox := stamp.Box
+		if stamp.Clip != nil {
+			x0 := max(clipBox.X, stamp.Box.X+stamp.Clip.X)
+			y0 := max(clipBox.Y, stamp.Box.Y+stamp.Clip.Y)
+			x1 := min(clipBox.X+clipBox.W, stamp.Box.X+stamp.Clip.X+stamp.Clip.W)
+			y1 := min(clipBox.Y+clipBox.H, stamp.Box.Y+stamp.Clip.Y+stamp.Clip.H)
+			clipBox = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+		}
+		if !rasterPositive(clipBox.W) || !rasterPositive(clipBox.H) {
+			return nil
+		}
+		clipGeom := geometryRectangle(clipBox)
+		child := v.renderer.syncChildRenderer(reader)
+		child.transparentBackground = true
+		child.compatibility = CompatibilityOptions{
+			IgnorePathCase:             v.renderer.compatibility.IgnorePathCase,
+			RelaxImageMask:             v.renderer.compatibility.RelaxImageMask,
+			TransparentStampBackground: v.renderer.compatibility.TransparentStampBackground,
+		}
+		child.renderingStamp = true
+		if alpha := v.renderer.compatibility.stampAlphaByte(); alpha < 255 {
+			if v.BeginTransparencyGroup(alpha) {
+				defer v.EndTransparencyGroup()
+			}
+		}
+		if !grouped {
+			v.beginSuppressObjects()
+			defer v.endSuppressObjects()
+		}
+		for _, reference := range document.Pages.Page {
+			content, err := reader.PageContentContext(v.ctx, reference)
+			if err != nil {
+				return err
+			}
+			sbox, err := child.PageBoxContext(v.ctx, content)
+			if err != nil || !rasterPositive(sbox.W) || !rasterPositive(sbox.H) {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			m := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / sbox.W, d: stamp.Box.H / sbox.H})
+			if sbox.X != 0 || sbox.Y != 0 {
+				m = m.Multiply(TranslationMatrix(-sbox.X, -sbox.Y))
+			}
+			clipID, err := v.ensureClipDef(&clipGeom)
+			if err != nil {
+				return err
+			}
+			v.flushPendingPath()
+			if v.err != nil {
+				return v.err
+			}
+			if _, v.err = fmt.Fprintf(v.writer, `<g clip-path="url(#%s)" transform="matrix(%s)">`, html.EscapeString(clipID), m.String()); v.err != nil {
+				return v.err
+			}
+			prevRen := v.renderer
+			prevPat := v.patternPage
+			v.renderer = child
+			v.patternPage = nil
+			walkErr := child.WalkPageContext(v.ctx, content, v)
+			v.flushPendingPath()
+			v.renderer = prevRen
+			v.patternPage = prevPat
+			if walkErr != nil {
+				return walkErr
+			}
+			if v.err != nil {
+				return v.err
+			}
+			if _, v.err = io.WriteString(v.writer, `</g>`); v.err != nil {
+				return v.err
+			}
+		}
+		return nil
+	}
+	img, _, err := baseimage.DecodeContext(v.ctx, stamp.Data)
+	if err != nil {
+		return err
+	}
+	transparentWhite := v.renderer.compatibility.TransparentStampBackground
+	alpha := v.renderer.compatibility.stampAlphaByte()
+	if transparentWhite || alpha < 255 {
+		img, err = baseimage.ApplyStampCompatibility(v.ctx, img, transparentWhite, alpha)
+		if err != nil {
+			return err
+		}
+	}
+	img = wrapEncodedImage(img)
+	bounds := img.Bounds()
+	if bounds.Empty() || !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) {
+		return nil
+	}
+	var clip *GeometryPath
+	if stamp.Clip != nil {
+		x0 := max(stamp.Box.X, stamp.Box.X+stamp.Clip.X)
+		y0 := max(stamp.Box.Y, stamp.Box.Y+stamp.Clip.Y)
+		x1 := min(stamp.Box.X+stamp.Box.W, stamp.Box.X+stamp.Clip.X+stamp.Clip.W)
+		y1 := min(stamp.Box.Y+stamp.Box.H, stamp.Box.Y+stamp.Clip.Y+stamp.Clip.H)
+		if x1 <= x0 || y1 <= y0 {
+			return nil
+		}
+		rect := geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0})
+		clip = &rect
+	}
+	m := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / float64(bounds.Dx()), d: stamp.Box.H / float64(bounds.Dy())})
+	return v.writeImage(img, m, clip)
+}
+
+// drawPathObject 将OFD路径对象输出为SVG矢量或渐变/底纹元素
+// 入参: object 路径对象, state 继承状态
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) drawPathObject(object PathObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible {
+		return nil
+	}
+	shouldFill := object.Fill != nil && *object.Fill
+	shouldStroke := object.Stroke == nil || *object.Stroke
+	if !shouldFill && !shouldStroke {
+		return nil
+	}
+	objAlpha := fillAlphaByte(object.Alpha)
+	if objAlpha == 0 {
+		return nil
+	}
+	matrix, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
+	local := object
+	local.Boundary = "0 0 1 1"
+	local.CTM = ""
+	localPath, err := v.geometry.Path(local)
+	if err != nil {
+		return err
+	}
+	path, err := v.geometry.Transform(localPath, matrix)
+	if err != nil {
+		return err
+	}
+	clip, err := v.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+	if err != nil {
+		return err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	useGroup := shouldFill && shouldStroke && objAlpha < 255
+	styleObj := object
+	if useGroup {
+		styleObj.Alpha = nil
+	}
+	compiler := &semanticCompiler{renderer: v.renderer, geometry: v.geometry}
+	style := compiler.objectStyle(styleObj, state.Defaults, linear)
+	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+	var fillPaint Paint
+	if shouldFill {
+		fillPaint, err = v.renderer.ResolvePaint(style.fill)
+		if err != nil {
+			return err
+		}
+	}
+	var strokePaint Paint
+	if shouldStroke {
+		strokePaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
+		if style.stroke != nil {
+			strokePaint, err = v.renderer.ResolvePaint(style.stroke)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if useGroup && (!paintVisible(fillPaint) || !paintVisible(strokePaint)) {
+		useGroup = false
+		style = compiler.objectStyle(object, state.Defaults, linear)
+		if shouldFill {
+			fillPaint, err = v.renderer.ResolvePaint(style.fill)
+			if err != nil {
+				return err
+			}
+		}
+		if shouldStroke {
+			strokePaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+			if style.stroke != nil {
+				strokePaint, err = v.renderer.ResolvePaint(style.stroke)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if useGroup {
+		if v.BeginTransparencyGroup(objAlpha) {
+			defer v.EndTransparencyGroup()
+		}
+	}
+	if shouldFill && paintVisible(fillPaint) {
+		if err := v.fillGeometry(path, fillPaint, object.Rule == "Even-Odd", clip, shading, shading); err != nil {
+			return err
+		}
+	}
+	if shouldStroke && paintVisible(strokePaint) && len(localPath) > 0 {
+		if !matrixIsSimilarity(linear) {
+			outline, err := v.geometry.Stroke(localPath, style.localOptions)
+			if err != nil {
+				return err
+			}
+			outline, err = v.geometry.Transform(outline, matrix)
+			if err != nil {
+				return err
+			}
+			return v.fillGeometry(outline, strokePaint, false, clip, shading, shading)
+		}
+		return v.strokeGeometry(path, strokePaint, style.options, clip, shading, shading)
+	}
+	return nil
+}
+
+// drawTextObject 将文字对象的字形轮廓输出为SVG矢量路径并同步回报页面文本
+// 入参: object 文字对象, state 继承状态
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) drawTextObject(object TextObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible {
+		return nil
+	}
+	shouldFill := object.Fill == nil || *object.Fill
+	shouldStroke := object.Stroke != nil && *object.Stroke
+	needText := !v.pattern && v.renderer.OnPageText != nil
+	if !shouldFill && !shouldStroke && !needText {
+		return nil
+	}
+	positioned, err := v.renderer.positionText(object, state, false)
+	if err != nil {
+		return err
+	}
+	if !v.pattern && positioned.Run.Text != "" {
+		v.text.Runs = append(v.text.Runs, positioned.Run)
+	}
+	if !shouldFill && !shouldStroke {
+		return nil
+	}
+	objAlpha := fillAlphaByte(object.Alpha)
+	if objAlpha == 0 || (positioned.Clip != nil && len(*positioned.Clip) == 0) {
+		return nil
+	}
+	_, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
+	useGroup := shouldFill && shouldStroke && objAlpha < 255 && len(positioned.Glyphs) > 0
+	styleObj := object.pathStyle()
+	if useGroup {
+		styleObj.Alpha = nil
+	}
+	compiler := &semanticCompiler{renderer: v.renderer, geometry: v.geometry}
+	style := compiler.objectStyle(styleObj, state.Defaults, linear)
+	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+	fill := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
+	if style.fill != nil {
+		fill, err = v.renderer.ResolvePaint(style.fill)
+		if err != nil {
+			return err
+		}
+	}
+	var stroke Paint
+	if shouldStroke {
+		stroke, err = v.renderer.ResolvePaint(style.stroke)
+		if err != nil {
+			return err
+		}
+	}
+	if useGroup && (!paintVisible(fill) || !paintVisible(stroke)) {
+		useGroup = false
+		style = compiler.objectStyle(object.pathStyle(), state.Defaults, linear)
+		fill = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+		if style.fill != nil {
+			fill, err = v.renderer.ResolvePaint(style.fill)
+			if err != nil {
+				return err
+			}
+		}
+		if shouldStroke {
+			stroke, err = v.renderer.ResolvePaint(style.stroke)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if useGroup {
+		if v.BeginTransparencyGroup(objAlpha) {
+			defer v.EndTransparencyGroup()
+		}
+	}
+	nonUniform := shouldStroke && !matrixIsSimilarity(linear)
+	var invLinear Matrix
+	if nonUniform {
+		var ok bool
+		invLinear, ok = linear.Invert()
+		if !ok {
+			nonUniform = false
+		}
+	}
+	for _, g := range positioned.Glyphs {
+		if len(g.Path) == 0 {
+			continue
+		}
+		if shouldFill && paintVisible(fill) {
+			if err := v.fillGeometry(g.Path, fill, false, positioned.Clip, shading, shading); err != nil {
+				return err
+			}
+		}
+		if shouldStroke && paintVisible(stroke) {
+			if nonUniform {
+				localGlyph, err := v.geometry.Transform(g.Path, invLinear)
+				if err != nil {
+					return err
+				}
+				outline, err := v.geometry.Stroke(localGlyph, style.localOptions)
+				if err != nil {
+					return err
+				}
+				outline, err = v.geometry.Transform(outline, linear)
+				if err != nil {
+					return err
+				}
+				if err := v.fillGeometry(outline, stroke, false, positioned.Clip, shading, shading); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := v.strokeGeometry(g.Path, stroke, style.options, positioned.Clip, shading, shading); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// drawImageObject 将图像对象与可选边框输出为SVG元素
+// 入参: object 图像对象, state 继承状态
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) drawImageObject(object ImageObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible || object.Alpha != nil && *object.Alpha == 0 {
+		return nil
+	}
+	box, _ := ParseBox(object.Boundary)
+	local := NewMatrix(object.CTM)
+	if object.CTM == "" {
+		local = Matrix{a: box.W, d: box.H}
+	}
+	matrix, _ := renderObjectMatrix(object.Boundary, local, state)
+	clip, err := v.renderer.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	if err != nil {
+		return err
+	}
+	var border PathObject
+	hasBorder := object.Border != nil
+	if hasBorder {
+		border = imageBorderObject(object, box)
+		if border.LineWidth == 0 {
+			hasBorder = false
+		}
+	}
+	useGroup := hasBorder && object.Alpha != nil && clampColor(*object.Alpha) < 255
+	imgAlpha := object.Alpha
+	if useGroup {
+		if v.BeginTransparencyGroup(uint8(clampColor(*object.Alpha))) {
+			defer v.EndTransparencyGroup()
+			imgAlpha = nil
+			border.Alpha = nil
+		}
+	}
+	if clip == nil || len(*clip) > 0 {
+		img, err := v.renderer.imageObjectResource(object)
+		if err != nil {
+			return err
+		}
+		mask, err := v.renderer.imageObjectMask(object, img)
+		if err != nil {
+			return err
+		}
+		img, err = imageWithEffectsCompat(v.ctx, img, mask, imgAlpha, v.renderer.compatibility.RelaxImageMask, v.renderer.renderingStamp && v.renderer.compatibility.TransparentStampBackground)
+		if err != nil {
+			return err
+		}
+		bounds := img.Bounds()
+		if !bounds.Empty() {
+			placed := matrix.Multiply(Matrix{a: 1 / float64(bounds.Dx()), d: 1 / float64(bounds.Dy())})
+			if err := v.writeImage(img, placed, clip); err != nil {
+				return err
+			}
+		}
+	}
+	if hasBorder {
+		borderClip, err := v.renderer.imageBorderClip(object.Clips, object.Boundary, local, state)
+		if err != nil {
+			return err
+		}
+		origin, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+		border.Boundary = ""
+		return v.drawPathObject(border, RenderState{Parent: &origin, BoundaryInCTM: true, Clip: borderClip})
+	}
+	return nil
+}
+
+// fillGeometry 输出单条填充路径，根据画刷类型选择合并纯色、原生渐变、网格采样或底纹平铺
+// 入参: path 页面路径, paint 画刷, evenOdd 是否奇偶填充, clip 可选裁剪, patMatrix 底纹矩阵, shdMatrix 渐变矩阵
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) fillGeometry(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, patMatrix, shdMatrix Matrix) error {
+	if len(path) == 0 || !paintVisible(paint) {
+		return nil
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	path = geometryClose(path)
+	effClip := v.simplifyClip(path, clip)
+	switch paint.Kind {
+	case PaintSolid:
+		return v.writeSolidPath(path, paint.Color, evenOdd, effClip)
+	case PaintPattern:
+		return v.fillPattern(path, evenOdd, effClip, paint.Pattern, patMatrix)
+	case PaintLinear, PaintRadial:
+		return v.fillGradient(path, paint, evenOdd, effClip, shdMatrix)
+	case PaintMesh:
+		return v.fillRasterizedShading(path, paint, evenOdd, effClip, shdMatrix)
+	default:
+		return nil
+	}
+}
+
+// strokeGeometry 输出描边路径，纯色常规描边优先使用原生SVG stroke属性，复杂样式展开为填充轮廓
+// 入参: path 页面路径, paint 描边画刷, options 描边样式, clip 可选裁剪, patMatrix 底纹矩阵, shdMatrix 渐变矩阵
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) strokeGeometry(path GeometryPath, paint Paint, options StrokeOptions, clip *GeometryPath, patMatrix, shdMatrix Matrix) error {
+	if len(path) == 0 || !paintVisible(paint) {
+		return nil
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	if err := validateStrokeOptions(options); err != nil {
+		return err
+	}
+	if paint.Kind == PaintSolid && !slices.Contains(options.Dashes, 0) {
+		if options.Cap != "Round" || !hasPointSubpath(path) {
+			return v.writeNativeStrokePath(path, paint.Color, options, clip)
+		}
+	}
+	outline, err := v.geometry.Stroke(path, options)
+	if err != nil {
+		return err
+	}
+	return v.fillGeometry(outline, paint, false, clip, patMatrix, shdMatrix)
+}
+
+// hasPointSubpath 判断路径中是否存在零长度或单点闭合子路径
+// 入参: path 几何路径
+// 返回: bool 是否包含单点子路径
+func hasPointSubpath(path GeometryPath) bool {
+	_, found := gfxPointPath(path)
+	return found
+}
+
+// simplifyClip 检测裁剪路径是否完整包含目标路径，包含时返回nil以省略冗余clipPath
+// 入参: path 目标路径, clip 可选裁剪路径
+// 返回: *GeometryPath 化简后的裁剪路径
+func (v *svgPageVisitor) simplifyClip(path GeometryPath, clip *GeometryPath) *GeometryPath {
+	if clip == nil || len(*clip) == 0 {
+		return clip
+	}
+	if rect, ok := geometryRectangleBounds(*clip); ok {
+		if pb, err := path.Bounds(); err == nil {
+			if pb.X >= rect.X-1e-6 && pb.Y >= rect.Y-1e-6 && pb.X+pb.W <= rect.X+rect.W+1e-6 && pb.Y+pb.H <= rect.Y+rect.H+1e-6 {
+				return nil
+			}
+		}
+	}
+	return clip
+}
+
+// ensureClipDef 去重注册原生SVG裁剪路径定义并返回有效ID
+// 入参: clip 页面裁剪路径
+// 返回: string 裁剪路径标识, error 编码或写入错误
+func (v *svgPageVisitor) ensureClipDef(clip *GeometryPath) (string, error) {
+	clipData, err := clip.SVG()
+	if err != nil || clipData == "" {
+		return "", err
+	}
+	clipID := svgClipID(clipData)
+	if !v.collectClips && v.idPrefix != "" {
+		clipID = v.idPrefix + clipID
+	}
+	if !v.seen[clipID] {
+		v.seen[clipID] = true
+		if v.collectClips {
+			v.clipDefs = append(v.clipDefs, svgClipDef{id: clipID, path: clipData})
+		} else {
+			v.flushPendingPath()
+			if v.err != nil {
+				return "", v.err
+			}
+			if _, v.err = fmt.Fprintf(v.writer, `<defs><clipPath id="%s"><path d="%s"/></clipPath></defs>`, html.EscapeString(clipID), clipData); v.err != nil {
+				return "", v.err
+			}
+		}
+	}
+	return clipID, nil
+}
+
+// writeSolidPath 输出纯色填充路径并按合并策略合并相邻无裁剪同色路径
+// 入参: path 页面路径, c 预乘颜色, evenOdd 是否奇偶填充, clip 可选裁剪
+// 返回: error 写入错误
+func (v *svgPageVisitor) writeSolidPath(path GeometryPath, c color.RGBA, evenOdd bool, clip *GeometryPath) error {
+	if v.err != nil || len(path) == 0 || c.A == 0 {
+		return v.err
+	}
+	v.pathCount++
+	if v.pathCount&127 == 0 && v.ctx != nil {
+		if err := v.ctx.Err(); err != nil {
+			v.err = err
+			return err
+		}
+	}
+	prec, scale := svgPrecisionScale(v.precision)
+	box, ops, compactOK := svgInspectGeomPath(path, float64(scale))
+	if clip == nil && compactOK && v.pathMerge.Mode != SVGPathMergeOff && c.A == 255 && !evenOdd {
+		opt := v.pathMerge
+		if opt.Mode == SVGPathMergeFull {
+			if v.pendingHasPath {
+				disjoint := v.pendingFill == c && v.pendingRowBox.disjoint(box) && (!v.pendingHasUnion || v.pendingUnionBox.disjoint(box))
+				if !disjoint {
+					v.flushPendingPath()
+				}
+			}
+			if !v.pendingHasPath {
+				v.pendingPath = append(v.pendingPath[:0], `<path d="`...)
+				v.pendingFill = c
+				v.pendingRowBox = box
+				v.pendingHasUnion = false
+				v.pendingHasPath = true
+				v.pendingCursor = svgPathCursor{}
+			} else if box.minY >= v.pendingRowBox.maxY || box.maxY <= v.pendingRowBox.minY {
+				if v.pendingHasUnion {
+					v.pendingUnionBox = v.pendingUnionBox.union(v.pendingRowBox)
+				} else {
+					v.pendingUnionBox = v.pendingRowBox
+					v.pendingHasUnion = true
+				}
+				v.pendingRowBox = box
+			} else {
+				v.pendingRowBox = v.pendingRowBox.union(box)
+			}
+			v.pendingPath = appendCompactSVGGeomPath(v.pendingPath, path, prec, scale, &v.pendingCursor)
+			return v.err
+		}
+		maxExtentQ := int64(math.MaxInt64 / 2)
+		if scaledExtent := opt.MaxExtent * float64(scale); scaledExtent < float64(maxExtentQ) {
+			maxExtentQ = int64(math.Round(scaledExtent))
+		}
+		if v.pendingHasPath {
+			sameRow := !(box.minY >= v.pendingRowBox.maxY || box.maxY <= v.pendingRowBox.minY)
+			joined := v.pendingRowBox.union(box)
+			canMerge := v.pendingFill == c && sameRow && v.pendingRowBox.disjoint(box) && joined.maxX-joined.minX <= maxExtentQ && joined.maxY-joined.minY <= maxExtentQ && v.pendingOps+ops <= opt.MaxOps && len(v.pendingPath) < opt.MaxBytes
+			if !canMerge {
+				v.flushPendingPath()
+			} else {
+				v.pendingRowBox = joined
+			}
+		}
+		if !v.pendingHasPath {
+			v.pendingPath = append(v.pendingPath[:0], `<path d="`...)
+			v.pendingFill = c
+			v.pendingRowBox = box
+			v.pendingHasUnion = false
+			v.pendingHasPath = true
+			v.pendingOps = 0
+			v.pendingCursor = svgPathCursor{}
+		}
+		v.pendingOps += ops
+		v.pendingPath = appendCompactSVGGeomPath(v.pendingPath, path, prec, scale, &v.pendingCursor)
+		return v.err
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return v.err
+	}
+	var clipID string
+	if clip != nil {
+		var err error
+		clipID, err = v.ensureClipDef(clip)
+		if err != nil {
+			return err
+		}
+	}
+	output := v.pathData[:0]
+	if clipID != "" {
+		output = append(output, `<g clip-path="url(#`...)
+		output = append(output, html.EscapeString(clipID)...)
+		output = append(output, `)">`...)
+	}
+	output = append(output, `<path d="`...)
+	if compactOK {
+		var cursor svgPathCursor
+		output = appendCompactSVGGeomPath(output, path, prec, scale, &cursor)
+	} else {
+		d, err := path.SVG()
+		if err != nil {
+			v.err = err
+			return err
+		}
+		output = append(output, d...)
+	}
+	output = append(output, '"')
+	output = appendSVGFillAttr(output, c)
+	if evenOdd {
+		output = append(output, ` fill-rule="evenodd"`...)
+	}
+	output = append(output, '/', '>')
+	if clipID != "" {
+		output = append(output, `</g>`...)
+	}
+	_, v.err = v.writer.Write(output)
+	v.pathData = output
+	return v.err
+}
+
+// writeNativeStrokePath 输出纯色原生SVG描边元素，省略默认属性以保持输出紧凑
+// 入参: path 页面路径, c 描边颜色, options 描边选项, clip 可选裁剪
+// 返回: error 写入错误
+func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, options StrokeOptions, clip *GeometryPath) error {
+	v.flushPendingPath()
+	if v.err != nil {
+		return v.err
+	}
+	var clipID string
+	if clip != nil {
+		var err error
+		clipID, err = v.ensureClipDef(clip)
+		if err != nil {
+			return err
+		}
+	}
+	prec, scale := svgPrecisionScale(v.precision)
+	_, _, compactOK := svgInspectGeomPath(path, float64(scale))
+	output := v.pathData[:0]
+	if clipID != "" {
+		output = append(output, `<g clip-path="url(#`...)
+		output = append(output, html.EscapeString(clipID)...)
+		output = append(output, `)">`...)
+	}
+	output = append(output, `<path d="`...)
+	if compactOK {
+		var cursor svgPathCursor
+		output = appendCompactSVGGeomPath(output, path, prec, scale, &cursor)
+	} else {
+		d, err := path.SVG()
+		if err != nil {
+			v.err = err
+			return err
+		}
+		output = append(output, d...)
+	}
+	output = append(output, `" fill="none"`...)
+	output = appendSVGStrokeAttr(output, c)
+	output = append(output, ` stroke-width="`...)
+	output = append(output, ofdNumber(options.Width)...)
+	output = append(output, '"')
+	switch options.Cap {
+	case "Round":
+		output = append(output, ` stroke-linecap="round"`...)
+	case "Square":
+		output = append(output, ` stroke-linecap="square"`...)
+	}
+	switch options.Join {
+	case "Round":
+		output = append(output, ` stroke-linejoin="round"`...)
+	case "Bevel":
+		output = append(output, ` stroke-linejoin="bevel"`...)
+	default:
+		ml := options.MiterLimit
+		if ml <= 0 && !options.MiterLimitSet {
+			ml = defaultMiterLimit
+		}
+		if ml != 4 {
+			output = append(output, ` stroke-miterlimit="`...)
+			output = append(output, ofdNumber(ml)...)
+			output = append(output, '"')
+		}
+	}
+	if len(options.Dashes) > 0 {
+		off, dashes := normalizeDashPattern(options.DashOffset, options.Dashes)
+		if len(dashes) > 0 {
+			output = append(output, ` stroke-dasharray="`...)
+			for i, d := range dashes {
+				if i > 0 {
+					output = append(output, ' ')
+				}
+				output = append(output, ofdNumber(d)...)
+			}
+			output = append(output, '"')
+			if off != 0 {
+				output = append(output, ` stroke-dashoffset="`...)
+				output = append(output, ofdNumber(off)...)
+				output = append(output, '"')
+			}
+		}
+	}
+	output = append(output, '/', '>')
+	if clipID != "" {
+		output = append(output, `</g>`...)
+	}
+	_, v.err = v.writer.Write(output)
+	v.pathData = output
+	return v.err
+}
+
+// fillGradient 输出SVG原生线性或径向渐变，复杂延伸、周期或自定义采样回退至局部高精度光栅嵌入
+// 入参: path 填充路径, paint 渐变画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变变换矩阵
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shdMatrix Matrix) error {
+	s := paint.Gradient
+	if s == nil {
+		return nil
+	}
+	extend, _ := strconv.Atoi(s.Extend)
+	length := math.Hypot(s.End.X-s.Start.X, s.End.Y-s.Start.Y)
+	nonUnitPeriod := s.MapUnit > 0 && length > 0 && math.Abs(s.MapUnit-length) > 1e-6
+	canNative := s.Sample == nil && (s.Extend == "" || extend == 3) && !nonUnitPeriod && (s.MapType == "" || s.MapType == "Direct" || s.MapType == "Repeat" || s.MapType == "Reflect")
+	if canNative && paint.Kind == PaintRadial {
+		if s.Eccentricity > 0 && s.Eccentricity < 1 || length >= math.Abs(s.EndRadius-s.StartRadius) {
+			canNative = false
+		}
+	}
+	if !canNative {
+		return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return v.err
+	}
+	v.hasSVGDefs = true
+	v.defSeq++
+	gradID := fmt.Sprintf("d%d", v.defSeq)
+	spread := ""
+	switch s.MapType {
+	case "Repeat":
+		spread = ` spreadMethod="repeat"`
+	case "Reflect":
+		spread = ` spreadMethod="reflect"`
+	}
+	transformAttr := ""
+	if shdMatrix != IdentityMatrix() {
+		transformAttr = fmt.Sprintf(` gradientTransform="matrix(%s)"`, shdMatrix.String())
+	}
+	stops := s.Stops
+	var def bytes.Buffer
+	if paint.Kind == PaintLinear {
+		fmt.Fprintf(&def, `<defs><linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%s" y1="%s" x2="%s" y2="%s"%s%s>`,
+			gradID, ofdNumber(s.Start.X), ofdNumber(s.Start.Y), ofdNumber(s.End.X), ofdNumber(s.End.Y), transformAttr, spread)
+	} else {
+		fx, fy, fr := s.Start.X, s.Start.Y, s.StartRadius
+		cx, cy, r := s.End.X, s.End.Y, s.EndRadius
+		if fr > r {
+			fx, fy, fr, cx, cy, r = cx, cy, r, fx, fy, fr
+			rev := make([]ColorStop, len(stops))
+			for i, st := range stops {
+				rev[len(stops)-1-i] = ColorStop{Offset: clampUnit(1 - st.Offset), Color: st.Color}
+			}
+			stops = rev
+		}
+		frAttr := ""
+		if fr > 0 {
+			frAttr = fmt.Sprintf(` fr="%s"`, ofdNumber(fr))
+		}
+		fmt.Fprintf(&def, `<defs><radialGradient id="%s" gradientUnits="userSpaceOnUse" cx="%s" cy="%s" r="%s" fx="%s" fy="%s"%s%s%s>`,
+			gradID, ofdNumber(cx), ofdNumber(cy), ofdNumber(r), ofdNumber(fx), ofdNumber(fy), frAttr, transformAttr, spread)
+	}
+	for _, stop := range stops {
+		hex, op := svgColorAndOpacity(stop.Color)
+		fmt.Fprintf(&def, `<stop offset="%s" stop-color="%s"`, ofdNumber(stop.Offset), hex)
+		if op < 1 {
+			fmt.Fprintf(&def, ` stop-opacity="%s"`, formatSVGOpacity(op))
+		}
+		def.WriteString(`/>`)
+	}
+	if paint.Kind == PaintLinear {
+		def.WriteString(`</linearGradient></defs>`)
+	} else {
+		def.WriteString(`</radialGradient></defs>`)
+	}
+	if _, v.err = v.writer.Write(def.Bytes()); v.err != nil {
+		return v.err
+	}
+	var clipID string
+	if clip != nil {
+		var err error
+		clipID, err = v.ensureClipDef(clip)
+		if err != nil {
+			return err
+		}
+	}
+	d, err := path.SVG()
+	if err != nil {
+		v.err = err
+		return err
+	}
+	if clipID != "" {
+		if _, v.err = fmt.Fprintf(v.writer, `<g clip-path="url(#%s)">`, html.EscapeString(clipID)); v.err != nil {
+			return v.err
+		}
+	}
+	ruleAttr := ""
+	if evenOdd {
+		ruleAttr = ` fill-rule="evenodd"`
+	}
+	if _, v.err = fmt.Fprintf(v.writer, `<path d="%s" fill="url(#%s)"%s/>`, d, gradID, ruleAttr); v.err != nil {
+		return v.err
+	}
+	if clipID != "" {
+		_, v.err = io.WriteString(v.writer, `</g>`)
+	}
+	return v.err
+}
+
+// fillRasterizedShading 使用光栅后端将复杂渐变或网格局部采样为紧致图像并附带原生矢量裁剪输出
+// 入参: path 填充路径, paint 渐变或网格画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变矩阵
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) fillRasterizedShading(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shdMatrix Matrix) error {
+	backend := v.renderer.internalRasterBackend()
+	if backend == nil {
+		return fmt.Errorf("svg shading raster: %w", ErrBackendUnavailable)
+	}
+	workPath := path
+	if clip != nil {
+		var err error
+		if evenOdd {
+			workPath, err = v.geometry.Normalize(workPath, true)
+			if err != nil {
+				return err
+			}
+			evenOdd = false
+		}
+		workPath, err = clipGeometry(v.geometry, workPath, clip)
+		if err != nil || len(workPath) == 0 {
+			return err
+		}
+	}
+	box, err := v.geometry.Bounds(workPath)
+	if err != nil || !rasterPositive(box.W) || !rasterPositive(box.H) {
+		return err
+	}
+	dpi := max(v.renderer.dpi, 96.0)
+	maxSide := 2048.0
+	if wPx, hPx := box.W*dpi/25.4, box.H*dpi/25.4; wPx > maxSide || hPx > maxSide {
+		dpi *= maxSide / max(wPx, hPx)
+	}
+	shift := TranslationMatrix(-box.X, -box.Y)
+	localPath, err := v.geometry.Transform(workPath, shift)
+	if err != nil {
+		return err
+	}
+	compiler := &semanticCompiler{renderer: v.renderer, geometry: v.geometry, page: &RasterPage{Width: box.W, Height: box.H, DPI: dpi}}
+	if err := compiler.command(localPath, paint, evenOdd, nil, shift.Multiply(shdMatrix), nil); err != nil {
+		return err
+	}
+	img, err := backend.Render(v.ctx, compiler.page)
+	if err != nil {
+		return err
+	}
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		return nil
+	}
+	m := TranslationMatrix(box.X, box.Y).Multiply(Matrix{a: box.W / float64(bounds.Dx()), d: box.H / float64(bounds.Dy())})
+	return v.writeImage(img, m, nil)
+}
+
+// fillPattern 在裁剪路径内展开OFD底纹单元并输出为SVG分组
+// 入参: path 填充区域, evenOdd 是否奇偶规则, clip 可选外层裁剪, pattern 底纹定义, object 对象原点矩阵
+// 返回: error 渲染或写入错误
+func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *GeometryPath, pattern *PatternPaint, object Matrix) error {
+	if pattern == nil || pattern.Width <= 0 || pattern.Height <= 0 || pattern.CellContent.empty() {
+		return nil
+	}
+	if v.patternReferences[pattern.Pattern] {
+		return nil
+	}
+	xstep, ystep := pattern.XStep, pattern.YStep
+	if xstep <= 0 {
+		xstep = pattern.Width
+	}
+	if ystep <= 0 {
+		ystep = pattern.Height
+	}
+	if xstep <= 0 || ystep <= 0 {
+		return fmt.Errorf("invalid pattern cell size")
+	}
+	area := path
+	var err error
+	if evenOdd {
+		area, err = v.geometry.Normalize(area, true)
+		if err != nil {
+			return err
+		}
+	}
+	if clip != nil {
+		area, err = clipGeometry(v.geometry, area, clip)
+		if err != nil || len(area) == 0 {
+			return err
+		}
+	}
+	matrix := NewMatrix(pattern.CTM)
+	if pattern.RelativeTo != "Page" {
+		matrix = object.Multiply(matrix)
+	} else if v.patternPage != nil {
+		matrix = v.patternPage.Multiply(matrix)
+	}
+	inverse, ok := matrix.Invert()
+	if !ok {
+		return fmt.Errorf("invalid pattern transform")
+	}
+	box, err := v.geometry.Bounds(area)
+	if err != nil {
+		return err
+	}
+	box = inverse.TransformBox(box)
+	startXF := math.Floor((box.X-pattern.Width)/xstep) - 1
+	endXF := math.Ceil((box.X+box.W)/xstep) + 1
+	startYF := math.Floor((box.Y-pattern.Height)/ystep) - 1
+	endYF := math.Ceil((box.Y+box.H)/ystep) + 1
+	if !finite(startXF) || !finite(endXF) || !finite(startYF) || !finite(endYF) {
+		return fmt.Errorf("invalid pattern bounds")
+	}
+	countX, countY := endXF-startXF+1, endYF-startYF+1
+	if countX <= 0 || countY <= 0 {
+		return nil
+	}
+	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
+		return fmt.Errorf("pattern tile count exceeds limit")
+	}
+	patternAlpha := fillAlphaByte(pattern.Alpha)
+	if patternAlpha == 0 {
+		return nil
+	}
+	clipID, err := v.ensureClipDef(&area)
+	if err != nil {
+		return err
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return v.err
+	}
+	if _, v.err = fmt.Fprintf(v.writer, `<g clip-path="url(#%s)">`, html.EscapeString(clipID)); v.err != nil {
+		return v.err
+	}
+	defer func() {
+		v.flushPendingPath()
+		if v.err == nil {
+			_, v.err = io.WriteString(v.writer, `</g>`)
+		}
+	}()
+	if patternAlpha < 255 {
+		if v.BeginTransparencyGroup(patternAlpha) {
+			defer v.EndTransparencyGroup()
+		}
+	}
+	if v.patternReferences == nil {
+		v.patternReferences = make(map[*Pattern]bool)
+	}
+	v.patternReferences[pattern.Pattern] = true
+	prevPattern := v.pattern
+	v.pattern = true
+	v.beginSuppressObjects()
+	defer func() {
+		v.endSuppressObjects()
+		v.pattern = prevPattern
+		delete(v.patternReferences, pattern.Pattern)
+	}()
+	cellClip := geometryRectangle(Box{W: pattern.Width, H: pattern.Height})
+	for x, endX := int(startXF), int(endXF); x <= endX; x++ {
+		for y, endY := int(startYF), int(endYF); y <= endY; y++ {
+			if err := v.ctx.Err(); err != nil {
+				return err
+			}
+			tile := matrix.Multiply(TranslationMatrix(float64(x)*xstep, float64(y)*ystep))
+			if x%2 != 0 && (pattern.ReflectMethod == "Column" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: -1, d: 1, e: pattern.Width})
+			}
+			if y%2 != 0 && (pattern.ReflectMethod == "Row" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
+			}
+			tileClip, err := v.geometry.Transform(cellClip, tile)
+			if err != nil {
+				return err
+			}
+			for obj := range pattern.CellContent.objects() {
+				copyObj := obj
+				if err := v.renderer.WalkObjectContext(v.ctx, &copyObj, RenderState{Parent: &tile, BoundaryInCTM: true, Clip: &tileClip}, v); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return v.err
+}
+
+// writeImage 按资源模式编码图像并写出带变换矩阵和可选裁剪的SVG image元素
+// 入参: img 图像对象, m 像素到页面毫米变换矩阵, clip 可选裁剪路径
+// 返回: error 编码或写入错误
+func (v *svgPageVisitor) writeImage(img image.Image, m Matrix, clip *GeometryPath) error {
+	if v.err != nil {
+		return v.err
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return v.err
+	}
+	if err := v.ctx.Err(); err != nil {
+		return err
+	}
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		return nil
+	}
+	if clip != nil {
+		if len(*clip) == 0 {
+			return nil
+		}
+		outline, err := geometryRectangle(Box{W: float64(bounds.Dx()), H: float64(bounds.Dy())}).Transform(m)
+		if err == nil {
+			if rect, ok := geometryRectangleBounds(*clip); ok {
+				if ob, berr := outline.Bounds(); berr == nil {
+					if ob.X >= rect.X-1e-6 && ob.Y >= rect.Y-1e-6 && ob.X+ob.W <= rect.X+rect.W+1e-6 && ob.Y+ob.H <= rect.Y+rect.H+1e-6 {
+						clip = nil
+					}
+				}
+			} else if geometryConvexContains(*clip, outline) {
+				clip = nil
+			}
+		}
+	}
+	axisAligned := m.a != 0 && m.d != 0 && math.Abs(m.c) <= 1e-9*math.Abs(m.a) && math.Abs(m.b) <= 1e-9*math.Abs(m.d)
+	skipEdge := isOpaqueEncodedImage(img) || (axisAligned && isDirectSVGEncodedImage(img))
+	if !skipEdge {
+		padded, pad, err := cachedTransparentEdge(v.ctx, &v.transparentEdges, img)
+		if err != nil {
+			return err
+		}
+		if pad > 0 {
+			img = padded
+			m = m.Multiply(TranslationMatrix(-float64(pad), -float64(pad)))
+			bounds = img.Bounds()
+		}
+	}
+	var clipID string
+	if clip != nil {
+		var err error
+		clipID, err = v.ensureClipDef(clip)
+		if err != nil {
+			return err
+		}
+	}
+	var target image.Point
+	if v.renderer != nil && v.renderer.compression.ImageDPI() > 0 {
+		target = compressionImageSize(math.Hypot(m.a, m.b)*float64(bounds.Dx()), math.Hypot(m.c, m.d)*float64(bounds.Dy()), v.renderer.compression.ImageDPI())
+	}
+	cacheKey := v.imageNames != nil && isPointerImage(img)
+	var key svgImageKey
+	var name string
+	var ok bool
+	if cacheKey {
+		key = svgImageKey{image: img, size: target}
+		name, ok = v.imageNames[key]
+	}
+	var resource SVGImage
+	if !ok {
+		var err error
+		resource, err = v.imageResource(img, target)
+		if err != nil {
+			v.err = err
+			return err
+		}
+		if v.imageNames != nil {
+			name = resource.Name
+			if cacheKey {
+				v.imageNames[key] = name
+			}
+			if !v.seen[name] {
+				v.seen[name] = true
+				v.images = append(v.images, resource)
+			}
+		}
+	}
+	writer := imageOutput{ctx: v.ctx, writer: v.writer}
+	if clipID != "" {
+		if _, v.err = fmt.Fprintf(writer, `<g clip-path="url(#%s)">`, html.EscapeString(clipID)); v.err != nil {
+			return v.err
+		}
+	}
+	if _, v.err = fmt.Fprintf(writer, `<image transform="matrix(%s)" width="%d" height="%d" xlink:href="`, m.String(), bounds.Dx(), bounds.Dy()); v.err != nil {
+		return v.err
+	}
+	if v.imageNames != nil {
+		if _, v.err = io.WriteString(writer, name); v.err != nil {
+			return v.err
+		}
+	} else {
+		if _, v.err = fmt.Fprintf(writer, "data:%s;base64,", resource.MIME); v.err != nil {
+			return v.err
+		}
+		encoder := base64.NewEncoder(base64.StdEncoding, writer)
+		if _, err := encoder.Write(resource.Data); err != nil {
+			v.err = err
+			return err
+		}
+		if err := encoder.Close(); err != nil {
+			v.err = err
+			return err
+		}
+	}
+	if clipID != "" {
+		_, v.err = io.WriteString(writer, `"/></g>`)
+	} else {
+		_, v.err = io.WriteString(writer, `"/>`)
+	}
+	if v.err == nil {
+		v.err = v.ctx.Err()
+	}
+	return v.err
+}
+
+// imageResource 复用相同编码或像素的输出结果，原始编码图零解码直出并物化包装像素图参与缓存
+// 入参: img 原图, target 压缩像素需求
+// 返回: SVGImage 图片资源, error 编码或取消错误
+func (v *svgPageVisitor) imageResource(img image.Image, target image.Point) (SVGImage, error) {
+	if err := v.ctx.Err(); err != nil {
+		return SVGImage{}, err
+	}
+	if v.renderer != nil {
+		if encoded, ok := img.(*EncodedImage); ok && v.renderer.compression.Mode == CompressionUnchanged {
+			sum, mime := encoded.ContentMeta()
+			result := SVGImage{Name: fmt.Sprintf("ofdgo-image-%x", sum), MIME: mime}
+			if v.imageNames == nil || !v.renderer.knownSVGResources[result.Name] {
+				result.Data = bytes.Clone(encoded.Bytes())
+			}
+			return result, nil
+		}
+		cache := v.renderer.svgImageResources()
+		limit := min(cache.limit, 64<<20)
+		var err error
+		img, err = materializeSVGImage(v.ctx, img, limit)
+		if err != nil {
+			return SVGImage{}, err
+		}
+		if digest, ok := svgPixelDigest(v.ctx, img, limit); ok {
+			key := svgImageResourceKey{digest: digest, options: v.renderer.compression, target: target}
+			result, err := cache.load(v.ctx, key, func() (SVGImage, int, error) {
+				result, err := v.encodeImageResource(img, target)
+				return result, cap(result.Data) + 256, err
+			})
+			if err != nil {
+				return SVGImage{}, err
+			}
+			if v.imageNames != nil && v.renderer.knownSVGResources[result.Name] {
+				result.Data = nil
+			} else {
+				result.Data = bytes.Clone(result.Data)
+			}
+			return result, nil
+		}
+	}
+	result, err := v.encodeImageResource(img, target)
+	if v.imageNames != nil && v.renderer != nil && v.renderer.knownSVGResources[result.Name] {
+		result.Data = nil
+	}
+	return result, err
+}
+
+// encodeImageResource 保留原编码或压缩已解码像素并响应取消
+// 入参: img 原图, target 压缩像素需求
+// 返回: SVGImage 图片资源, error 编码或取消错误
+func (v *svgPageVisitor) encodeImageResource(img image.Image, target image.Point) (SVGImage, error) {
+	options := CompressionOptions{}
+	if v.renderer != nil {
+		options = v.renderer.compression
+	}
+	resource := SVGImage{MIME: "image/png"}
+	if encoded, ok := img.(*EncodedImage); ok {
+		resource.MIME, resource.Data = encoded.MIME(), encoded.Bytes()
+		if options.Mode != CompressionUnchanged {
+			data, err := pdfgo.OptimizeImageResource(v.ctx, resource.Data, options.pdfOptions(), target)
+			if v.ctx.Err() != nil {
+				return SVGImage{}, v.ctx.Err()
+			}
+			if err == nil {
+				resource.Data = data
+			}
+		}
+	} else {
+		if options.Mode != CompressionUnchanged {
+			pixels := img
+			var err error
+			if options.Mode == CompressionLossy {
+				pixels, err = pdfgo.ResizeImage(v.ctx, img, target)
+				if err != nil {
+					return SVGImage{}, err
+				}
+			}
+			resource.Data, err = pdfgo.EncodeImageResource(v.ctx, pixels, options.pdfOptions())
+			if err != nil {
+				if v.ctx.Err() != nil {
+					return SVGImage{}, v.ctx.Err()
+				}
+				resource.Data = nil
+			}
+		}
+		if resource.Data == nil {
+			var buffer bytes.Buffer
+			if err := pdfgo.EncodePNG(v.ctx, &buffer, img); err != nil {
+				return SVGImage{}, err
+			}
+			resource.Data = buffer.Bytes()
+		}
+	}
+	if bytes.HasPrefix(resource.Data, []byte{255, 216}) {
+		resource.MIME = "image/jpeg"
+	}
+	if err := v.ctx.Err(); err != nil {
+		return SVGImage{}, err
+	}
+	resource.Name = fmt.Sprintf("ofdgo-image-%x", sha256.Sum256(resource.Data))
+	return resource, nil
+}
+
+// flushPendingPath 输出并清空已合并缓冲的纯色矢量路径
+func (v *svgPageVisitor) flushPendingPath() {
+	if !v.pendingHasPath {
+		return
+	}
+	output := append(v.pendingPath, '"')
+	output = appendSVGFillAttr(output, v.pendingFill)
+	output = append(output, '/', '>')
+	if v.err == nil {
+		_, v.err = v.writer.Write(output)
+	}
+	v.pendingPath = output[:0]
+	v.pendingHasPath = false
+	v.pendingHasUnion = false
+	v.pendingOps = 0
+	v.pendingCursor = svgPathCursor{}
+}
+
+// disjoint 判断两个量化整数包围盒是否严格不相交
+// 入参: other 另一包围盒
+// 返回: bool 是否无面积重叠
+func (b svgIntBox) disjoint(other svgIntBox) bool {
+	return b.maxX <= other.minX || other.maxX <= b.minX || b.maxY <= other.minY || other.maxY <= b.minY
+}
+
+// union 返回包含两个量化整数包围盒的最小外接包围盒
+// 入参: other 另一包围盒
+// 返回: svgIntBox 联合包围盒
+func (b svgIntBox) union(other svgIntBox) svgIntBox {
+	return svgIntBox{minX: min(b.minX, other.minX), minY: min(b.minY, other.minY), maxX: max(b.maxX, other.maxX), maxY: max(b.maxY, other.maxY)}
+}
+
+// isOpaqueEncodedImage 判断惰性编码图像是否不含透明通道与额外色彩转换
+// 入参: img 图像对象
+// 返回: bool 是否为不透明编码图像
+func isOpaqueEncodedImage(img image.Image) bool {
+	encoded, ok := img.(*EncodedImage)
+	if !ok {
+		return false
+	}
+	switch encoded.ColorModel() {
+	case color.YCbCrModel, color.GrayModel, color.Gray16Model, color.RGBAModel, color.RGBA64Model:
+		return true
+	default:
+		return false
+	}
+}
+
+// isDirectSVGEncodedImage 判断惰性编码图像是否无需色彩空间转换即可直出至SVG
+// 入参: img 图像对象
+// 返回: bool 是否可零解码直出
+func isDirectSVGEncodedImage(img image.Image) bool {
+	encoded, ok := img.(*EncodedImage)
+	if !ok {
+		return false
+	}
+	switch encoded.ColorModel().(type) {
+	case color.Palette:
+		return true
+	}
+	switch encoded.ColorModel() {
+	case color.YCbCrModel, color.GrayModel, color.Gray16Model, color.RGBAModel, color.RGBA64Model, color.NRGBAModel:
+		return true
+	default:
+		return false
+	}
+}
+
+// sameSVGSliceHeader 比较两个切片是否引用相同底层数组及长度
+// 入参: a 切片一, b 切片二
+// 返回: bool 是否一致
+func sameSVGSliceHeader[T any](a, b []T) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+// sameSVGFloat64 按位比较浮点数以兼容NaN字段匹配
+// 入参: a 数值一, b 数值二
+// 返回: bool 是否按位一致
+func sameSVGFloat64(a, b float64) bool {
+	return math.Float64bits(a) == math.Float64bits(b)
+}
+
+// sameSVGExportObject 判断遍历传入的对象是否与页面导出图元或页块对象一致
+// 入参: a 待匹配对象, b 预期页面对象
+// 返回: bool 是否一致
+func sameSVGExportObject(a, b *GraphicObject) bool {
+	if a == nil || b == nil || a.Type != b.Type || !slices.Equal(a.pageBlocks, b.pageBlocks) {
+		return false
+	}
+	switch a.Type {
+	case "TextObject":
+		x, y := &a.TextObject, &b.TextObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
+			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Cap == y.Cap && x.DashPattern == y.DashPattern && x.DashOffset == y.DashOffset &&
+			x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.Font == y.Font && sameSVGFloat64(x.Size, y.Size) &&
+			x.Weight == y.Weight && x.Italic == y.Italic && sameSVGFloat64(x.HScale, y.HScale) && x.ReadDirection == y.ReadDirection &&
+			x.CharDirection == y.CharDirection && x.CTM == y.CTM && x.Alpha == y.Alpha && x.Visible == y.Visible &&
+			x.Fill == y.Fill && x.Stroke == y.Stroke && x.StrokeColor == y.StrokeColor && x.FillColor == y.FillColor &&
+			sameSVGSliceHeader(x.CGTransform, y.CGTransform) && sameSVGSliceHeader(x.TextCode, y.TextCode) && x.Clips == y.Clips &&
+			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
+			x.WeightSet == y.WeightSet && x.ItalicSet == y.ItalicSet && x.DashPatternSet == y.DashPatternSet && x.layout == y.layout
+	case "PathObject":
+		x, y := &a.PathObject, &b.PathObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
+			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Join == y.Join && x.Cap == y.Cap && x.DashOffset == y.DashOffset &&
+			x.DashPattern == y.DashPattern && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.CTM == y.CTM && x.Alpha == y.Alpha &&
+			x.Visible == y.Visible && x.Stroke == y.Stroke && x.Fill == y.Fill && x.Rule == y.Rule &&
+			x.StrokeColor == y.StrokeColor && x.FillColor == y.FillColor && x.AbbreviatedData == y.AbbreviatedData && x.Clips == y.Clips &&
+			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
+			x.DashPatternSet == y.DashPatternSet
+	case "ImageObject":
+		x, y := &a.ImageObject, &b.ImageObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
+			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Cap == y.Cap && x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) &&
+			x.DashOffset == y.DashOffset && x.DashPattern == y.DashPattern && x.ResourceID == y.ResourceID && x.Substitution == y.Substitution &&
+			x.ImageMask == y.ImageMask && x.CTM == y.CTM && x.Alpha == y.Alpha && x.Visible == y.Visible &&
+			x.Border == y.Border && x.Clips == y.Clips && sameSVGSliceHeader(x.Actions, y.Actions) &&
+			x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet && x.DashPatternSet == y.DashPatternSet && x.interpolate == y.interpolate
+	case "CompositeObject":
+		x, y := &a.CompositeObject, &b.CompositeObject
+		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.CTM == y.CTM &&
+			x.ResourceID == y.ResourceID && x.DrawParam == y.DrawParam && sameSVGFloat64(x.LineWidth, y.LineWidth) &&
+			x.Cap == y.Cap && x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.DashOffset == y.DashOffset &&
+			x.DashPattern == y.DashPattern && x.Alpha == y.Alpha && x.Visible == y.Visible && x.Clips == y.Clips &&
+			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
+			x.DashPatternSet == y.DashPatternSet && len(x.states) == len(y.states)
+	default:
+		return false
+	}
+}
+
+// svgClipID 按裁剪路径数据生成稳定的内容寻址标识
+// 入参: pathData SVG路径d属性
+// 返回: string 裁剪路径标识
+func svgClipID(pathData string) string {
+	sum := sha256.Sum256([]byte(pathData))
+	return fmt.Sprintf("ofdgo-clip-%x", sum[:8])
+}
+
+// svgPrecisionScale 返回指定小数位数对应的定点缩放倍率
+// 入参: precision 毫米小数位数
+// 返回: int 规范化小数位数, int64 整数缩放倍率
+func svgPrecisionScale(precision int) (int, int64) {
+	if precision <= 0 {
+		precision = svgDefaultPrecision
+	} else if precision > 6 {
+		precision = 6
+	}
+	scale := int64(1)
+	for range precision {
+		scale *= 10
+	}
+	return precision, scale
+}
+
+// svgQuantizeXY 将页面坐标量化为安全范围内的定点整数坐标
+// 入参: x 横坐标, y 纵坐标, scale 定点缩放倍率
+// 返回: int64 量化横坐标, int64 量化纵坐标, bool 是否有限且安全
+func svgQuantizeXY(x, y, scale float64) (int64, int64, bool) {
+	if !finite(x) || !finite(y) || math.Abs(x) > 1e9 || math.Abs(y) > 1e9 {
+		return 0, 0, false
+	}
+	return int64(math.Round(x * scale)), int64(math.Round(y * scale)), true
+}
+
+// svgInspectGeomPath 校验无弧路径并计算量化包围盒与命令数
+// 入参: path 页面几何路径, scale 定点缩放倍率
+// 返回: svgIntBox 量化包围盒, int 命令数, bool 是否支持紧凑序列化
+func svgInspectGeomPath(path GeometryPath, scale float64) (svgIntBox, int, bool) {
+	var box svgIntBox
+	hasPoint := false
+	ops := 0
+	include := func(p Point) bool {
+		qx, qy, ok := svgQuantizeXY(p.X, p.Y, scale)
+		if !ok {
+			return false
+		}
+		if !hasPoint {
+			box = svgIntBox{minX: qx, minY: qy, maxX: qx, maxY: qy}
+			hasPoint = true
+		} else {
+			box.minX = min(box.minX, qx)
+			box.minY = min(box.minY, qy)
+			box.maxX = max(box.maxX, qx)
+			box.maxY = max(box.maxY, qy)
+		}
+		return true
+	}
+	for _, seg := range path {
+		switch seg.Verb {
+		case GeometryMove, GeometryLine:
+			if !include(seg.End) {
+				return svgIntBox{}, 0, false
+			}
+			ops++
+		case GeometryQuad:
+			if !include(seg.Control1) || !include(seg.End) {
+				return svgIntBox{}, 0, false
+			}
+			ops++
+		case GeometryCubic:
+			if !include(seg.Control1) || !include(seg.Control2) || !include(seg.End) {
+				return svgIntBox{}, 0, false
+			}
+			ops++
+		case GeometryClose:
+			ops++
+		default:
+			return svgIntBox{}, 0, false
+		}
+	}
+	return box, ops, hasPoint
+}
+
+// appendSVGCoord 将定点整数坐标格式化为去尾零的紧凑SVG数字
+// 入参: buf 输出缓冲, q 定点整数坐标, prec 小数位数, scale 定点缩放倍率, needSep 非负数前是否需分隔空格
+// 返回: []byte 追加后的字节切片
+func appendSVGCoord(buf []byte, q int64, prec int, scale int64, needSep bool) []byte {
+	var u uint64
+	if q < 0 {
+		buf = append(buf, '-')
+		u = uint64(-q)
+	} else {
+		if needSep {
+			buf = append(buf, ' ')
+		}
+		u = uint64(q)
+	}
+	div := uint64(scale)
+	intPart := u / div
+	fracPart := u % div
+	if fracPart == 0 {
+		return strconv.AppendUint(buf, intPart, 10)
+	}
+	if intPart > 0 {
+		buf = strconv.AppendUint(buf, intPart, 10)
+	}
+	buf = append(buf, '.')
+	digits := prec
+	for fracPart%10 == 0 {
+		fracPart /= 10
+		digits--
+	}
+	var tmp [8]byte
+	pos := len(tmp)
+	for range digits {
+		pos--
+		tmp[pos] = byte('0' + fracPart%10)
+		fracPart /= 10
+	}
+	return append(buf, tmp[pos:]...)
+}
+
+// appendCompactSVGGeomPath 将页面坐标路径按紧凑相对坐标语法追加到输出缓冲并更新游标
+// 入参: buf 输出缓冲, path 页面几何路径, prec 小数位数, scale 定点缩放倍率, cursor 坐标游标
+// 返回: []byte 追加后的字节切片
+func appendCompactSVGGeomPath(buf []byte, path GeometryPath, prec int, scale int64, cursor *svgPathCursor) []byte {
+	fscale := float64(scale)
+	for _, seg := range path {
+		switch seg.Verb {
+		case GeometryMove:
+			qx, qy, _ := svgQuantizeXY(seg.End.X, seg.End.Y, fscale)
+			if !cursor.hasPath {
+				buf = append(buf, 'M')
+				buf = appendSVGCoord(buf, qx, prec, scale, false)
+				buf = appendSVGCoord(buf, qy, prec, scale, true)
+				cursor.hasPath = true
+			} else {
+				buf = append(buf, 'm')
+				buf = appendSVGCoord(buf, qx-cursor.curX, prec, scale, false)
+				buf = appendSVGCoord(buf, qy-cursor.curY, prec, scale, true)
+			}
+			cursor.curX, cursor.curY = qx, qy
+			cursor.startX, cursor.startY = qx, qy
+			cursor.lastCmd = 0
+		case GeometryLine:
+			qx, qy, _ := svgQuantizeXY(seg.End.X, seg.End.Y, fscale)
+			dx, dy := qx-cursor.curX, qy-cursor.curY
+			if dx != 0 || dy != 0 {
+				if dy == 0 {
+					if cursor.lastCmd != 'h' {
+						buf = append(buf, 'h')
+						buf = appendSVGCoord(buf, dx, prec, scale, false)
+						cursor.lastCmd = 'h'
+					} else {
+						buf = appendSVGCoord(buf, dx, prec, scale, true)
+					}
+					cursor.curX = qx
+				} else if dx == 0 {
+					if cursor.lastCmd != 'v' {
+						buf = append(buf, 'v')
+						buf = appendSVGCoord(buf, dy, prec, scale, false)
+						cursor.lastCmd = 'v'
+					} else {
+						buf = appendSVGCoord(buf, dy, prec, scale, true)
+					}
+					cursor.curY = qy
+				} else {
+					if cursor.lastCmd != 'l' {
+						buf = append(buf, 'l')
+						buf = appendSVGCoord(buf, dx, prec, scale, false)
+						cursor.lastCmd = 'l'
+					} else {
+						buf = appendSVGCoord(buf, dx, prec, scale, true)
+					}
+					buf = appendSVGCoord(buf, dy, prec, scale, true)
+					cursor.curX, cursor.curY = qx, qy
+				}
+			}
+		case GeometryQuad:
+			qcx, qcy, _ := svgQuantizeXY(seg.Control1.X, seg.Control1.Y, fscale)
+			qx, qy, _ := svgQuantizeXY(seg.End.X, seg.End.Y, fscale)
+			if cursor.lastCmd != 'q' {
+				buf = append(buf, 'q')
+				buf = appendSVGCoord(buf, qcx-cursor.curX, prec, scale, false)
+				cursor.lastCmd = 'q'
+			} else {
+				buf = appendSVGCoord(buf, qcx-cursor.curX, prec, scale, true)
+			}
+			buf = appendSVGCoord(buf, qcy-cursor.curY, prec, scale, true)
+			buf = appendSVGCoord(buf, qx-cursor.curX, prec, scale, true)
+			buf = appendSVGCoord(buf, qy-cursor.curY, prec, scale, true)
+			cursor.curX, cursor.curY = qx, qy
+		case GeometryCubic:
+			qc1x, qc1y, _ := svgQuantizeXY(seg.Control1.X, seg.Control1.Y, fscale)
+			qc2x, qc2y, _ := svgQuantizeXY(seg.Control2.X, seg.Control2.Y, fscale)
+			qx, qy, _ := svgQuantizeXY(seg.End.X, seg.End.Y, fscale)
+			if cursor.lastCmd != 'c' {
+				buf = append(buf, 'c')
+				buf = appendSVGCoord(buf, qc1x-cursor.curX, prec, scale, false)
+				cursor.lastCmd = 'c'
+			} else {
+				buf = appendSVGCoord(buf, qc1x-cursor.curX, prec, scale, true)
+			}
+			buf = appendSVGCoord(buf, qc1y-cursor.curY, prec, scale, true)
+			buf = appendSVGCoord(buf, qc2x-cursor.curX, prec, scale, true)
+			buf = appendSVGCoord(buf, qc2y-cursor.curY, prec, scale, true)
+			buf = appendSVGCoord(buf, qx-cursor.curX, prec, scale, true)
+			buf = appendSVGCoord(buf, qy-cursor.curY, prec, scale, true)
+			cursor.curX, cursor.curY = qx, qy
+		case GeometryClose:
+			buf = append(buf, 'z')
+			cursor.curX, cursor.curY = cursor.startX, cursor.startY
+			cursor.lastCmd = 'z'
+		}
+	}
+	return buf
+}
+
+// svgColorAndOpacity 将预乘color.RGBA转为十六进制颜色字符串与归一化不透明度
+// 入参: c 预乘颜色
+// 返回: string 十六进制颜色, float64 不透明度
+func svgColorAndOpacity(c color.RGBA) (string, float64) {
+	if c.A == 0 {
+		return "#000", 0
+	}
+	r, g, b := c.R, c.G, c.B
+	if c.A < 255 {
+		a := uint32(c.A)
+		r = uint8(min(255, (uint32(c.R)*255+a/2)/a))
+		g = uint8(min(255, (uint32(c.G)*255+a/2)/a))
+		b = uint8(min(255, (uint32(c.B)*255+a/2)/a))
+	}
+	if r>>4 == r&0xf && g>>4 == g&0xf && b>>4 == b&0xf {
+		return string([]byte{'#', svgHexDigits[r&0xf], svgHexDigits[g&0xf], svgHexDigits[b&0xf]}), float64(c.A) / 255.0
+	}
+	return string([]byte{'#', svgHexDigits[r>>4], svgHexDigits[r&0xf], svgHexDigits[g>>4], svgHexDigits[g&0xf], svgHexDigits[b>>4], svgHexDigits[b&0xf]}), float64(c.A) / 255.0
+}
+
+// formatSVGOpacity 格式化去尾零的不透明度数值
+// 入参: op 归一化不透明度
+// 返回: string 紧凑浮点文本
+func formatSVGOpacity(op float64) string {
+	s := strconv.FormatFloat(op, 'f', 5, 64)
+	s = strings.TrimRight(s, "0")
+	return strings.TrimRight(s, ".")
+}
+
+// appendSVGFillAttr 按SVG规范追加纯色填充属性，黑色不透明省略默认fill属性
+// 入参: buf 输出缓冲, c 预乘填充颜色
+// 返回: []byte 追加后的字节切片
+func appendSVGFillAttr(buf []byte, c color.RGBA) []byte {
+	if c.A == 255 {
+		if c.R == 0 && c.G == 0 && c.B == 0 {
+			return buf
+		}
+		buf = append(buf, ` fill="#`...)
+		if c.R>>4 == c.R&0xf && c.G>>4 == c.G&0xf && c.B>>4 == c.B&0xf {
+			return append(buf, svgHexDigits[c.R&0xf], svgHexDigits[c.G&0xf], svgHexDigits[c.B&0xf], '"')
+		}
+		return append(buf, svgHexDigits[c.R>>4], svgHexDigits[c.R&0xf], svgHexDigits[c.G>>4], svgHexDigits[c.G&0xf], svgHexDigits[c.B>>4], svgHexDigits[c.B&0xf], '"')
+	}
+	if c.A == 0 {
+		return append(buf, ` fill="none"`...)
+	}
+	a := uint32(c.A)
+	r := uint8(min(255, (uint32(c.R)*255+a/2)/a))
+	g := uint8(min(255, (uint32(c.G)*255+a/2)/a))
+	b := uint8(min(255, (uint32(c.B)*255+a/2)/a))
+	buf = append(buf, ` fill="#`...)
+	buf = append(buf, svgHexDigits[r>>4], svgHexDigits[r&0xf], svgHexDigits[g>>4], svgHexDigits[g&0xf], svgHexDigits[b>>4], svgHexDigits[b&0xf])
+	buf = append(buf, `" fill-opacity="`...)
+	buf = append(buf, formatSVGOpacity(float64(c.A)/255.0)...)
+	return append(buf, '"')
+}
+
+// appendSVGStrokeAttr 按SVG规范追加纯色描边属性
+// 入参: buf 输出缓冲, c 预乘描边颜色
+// 返回: []byte 追加后的字节切片
+func appendSVGStrokeAttr(buf []byte, c color.RGBA) []byte {
+	if c.A == 0 {
+		return append(buf, ` stroke="none"`...)
+	}
+	hex, op := svgColorAndOpacity(c)
+	buf = append(buf, ` stroke="`...)
+	buf = append(buf, hex...)
+	buf = append(buf, '"')
+	if c.A < 255 {
+		buf = append(buf, ` stroke-opacity="`...)
+		buf = append(buf, formatSVGOpacity(op)...)
+		buf = append(buf, '"')
+	}
+	return buf
+}
+
+// svgScopeDefsIDs 为SVG标签内的内置渐变、底纹与引用标识添加作用域前缀，不触碰正文文本
+// 入参: raw 原始SVG字节, prefix 作用域前缀
+// 返回: []byte 前缀化后的SVG字节
+func svgScopeDefsIDs(raw []byte, prefix string) []byte {
+	if prefix == "" || len(raw) == 0 {
+		return raw
+	}
+	escaped := []byte(html.EscapeString(prefix))
+	out := make([]byte, 0, len(raw)+256)
+	pos := 0
+	for pos < len(raw) {
+		relOpen := bytes.IndexByte(raw[pos:], '<')
+		if relOpen < 0 {
+			out = append(out, raw[pos:]...)
+			break
+		}
+		tagStart := pos + relOpen
+		out = append(out, raw[pos:tagStart]...)
+		relClose := bytes.IndexByte(raw[tagStart:], '>')
+		if relClose < 0 {
+			out = append(out, raw[tagStart:]...)
+			break
+		}
+		tagEnd := tagStart + relClose + 1
+		tag := raw[tagStart:tagEnd]
+		if !bytes.Contains(tag, []byte("#d")) && !bytes.Contains(tag, []byte(`id="d`)) {
+			out = append(out, tag...)
+			pos = tagEnd
+			continue
+		}
+		tpos := 0
+		for tpos < len(tag) {
+			bestIdx := -1
+			bestKind := -1
+			for k := range svgScopeMarkers {
+				if idx := bytes.Index(tag[tpos:], svgScopeMarkers[k].prefix); idx >= 0 {
+					abs := tpos + idx
+					if bestIdx < 0 || abs < bestIdx {
+						bestIdx = abs
+						bestKind = k
+					}
+				}
+			}
+			if bestIdx < 0 {
+				out = append(out, tag[tpos:]...)
+				break
+			}
+			marker := svgScopeMarkers[bestKind]
+			numStart := bestIdx + len(marker.prefix)
+			validBoundary := true
+			if marker.requireSpace {
+				validBoundary = bestIdx > 0 && (tag[bestIdx-1] == ' ' || tag[bestIdx-1] == '\t' || tag[bestIdx-1] == '\n')
+			} else if marker.styleAttr {
+				validBoundary = bestIdx > 0 && (tag[bestIdx-1] == '"' || tag[bestIdx-1] == ';' || tag[bestIdx-1] == ' ')
+			}
+			numEnd := numStart
+			for numEnd < len(tag) && tag[numEnd] >= '0' && tag[numEnd] <= '9' {
+				numEnd++
+			}
+			validEnd := numEnd > numStart && numEnd < len(tag) && tag[numEnd] == marker.end
+			if validEnd && marker.requireSpace && marker.end == ')' {
+				validEnd = numEnd+1 < len(tag) && tag[numEnd+1] == '"'
+			}
+			if validBoundary && validEnd {
+				out = append(out, tag[tpos:numStart-1]...)
+				out = append(out, escaped...)
+				out = append(out, tag[numStart-1:numEnd+1]...)
+				tpos = numEnd + 1
+			} else {
+				out = append(out, tag[tpos:numStart]...)
+				tpos = numStart
+			}
+		}
+		pos = tagEnd
+	}
+	return out
+}
+
+// svgScopeClipURLs 仅在SVG标签属性内为clip-path的ofdgo-clip引用添加作用域前缀，不触碰正文文本
+// 入参: raw 原始SVG字节, prefix 作用域前缀
+// 返回: []byte 作用域化后的SVG字节
+func svgScopeClipURLs(raw []byte, prefix string) []byte {
+	if prefix == "" || len(raw) == 0 {
+		return raw
+	}
+	marker := []byte(`clip-path="url(#ofdgo-clip-`)
+	if !bytes.Contains(raw, marker) {
+		return raw
+	}
+	escaped := []byte(html.EscapeString(prefix))
+	out := make([]byte, 0, len(raw)+64)
+	pos := 0
+	for pos < len(raw) {
+		relOpen := bytes.IndexByte(raw[pos:], '<')
+		if relOpen < 0 {
+			out = append(out, raw[pos:]...)
+			break
+		}
+		tagStart := pos + relOpen
+		out = append(out, raw[pos:tagStart]...)
+		relClose := bytes.IndexByte(raw[tagStart:], '>')
+		if relClose < 0 {
+			out = append(out, raw[tagStart:]...)
+			break
+		}
+		tagEnd := tagStart + relClose + 1
+		tag := raw[tagStart:tagEnd]
+		if !bytes.Contains(tag, marker) {
+			out = append(out, tag...)
+			pos = tagEnd
+			continue
+		}
+		tpos := 0
+		for tpos < len(tag) {
+			idx := bytes.Index(tag[tpos:], marker)
+			if idx < 0 {
+				out = append(out, tag[tpos:]...)
+				break
+			}
+			abs := tpos + idx
+			validBoundary := abs > 0 && (tag[abs-1] == ' ' || tag[abs-1] == '\t' || tag[abs-1] == '\n')
+			insertAt := abs + len(`clip-path="url(#`)
+			if validBoundary {
+				out = append(out, tag[tpos:insertAt]...)
+				out = append(out, escaped...)
+				out = append(out, tag[insertAt:abs+len(marker)]...)
+			} else {
+				out = append(out, tag[tpos:abs+len(marker)]...)
+			}
+			tpos = abs + len(marker)
+		}
+		pos = tagEnd
+	}
+	return out
+}
+
+// writeDigestBytes 按分块响应取消并将像素或编码字节写入哈希计算器
+// 入参: ctx 取消Context, h 哈希实例, data 输入字节
+// 返回: bool 是否未取消并完成写入
+func writeDigestBytes(ctx context.Context, h hash.Hash, data []byte) bool {
+	for len(data) > 0 {
+		if ctx.Err() != nil {
+			return false
+		}
+		count := min(len(data), 256<<10)
+		h.Write(data[:count])
+		data = data[count:]
+	}
+	return ctx.Err() == nil
+}
+
+// materializeSVGImage 将延迟或包装像素图像转为标准缓冲，透传常见内存布局以控制体积与内存
+// 入参: ctx 取消Context, img 原始图像, limit 允许物化的像素字节上限
+// 返回: image.Image 标准内存图像或原图, error 取消错误
+func materializeSVGImage(ctx context.Context, img image.Image, limit int) (image.Image, error) {
+	switch img.(type) {
+	case *EncodedImage, *image.NRGBA, *image.NRGBA64, *image.RGBA, *image.RGBA64, *image.Gray, *image.Gray16, *image.Paletted, *image.YCbCr, *image.CMYK:
+		return img, nil
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 || limit <= 0 {
+		return img, nil
+	}
+	high := baseimage.HighPrecision(img)
+	bpp := 4
+	if high {
+		bpp = 8
+	}
+	if int64(w)*int64(h)*int64(bpp) > int64(limit) {
+		return img, nil
+	}
+	if high {
+		out := image.NewNRGBA64(image.Rect(0, 0, w, h))
+		for y := range h {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			row := out.Pix[y*out.Stride : y*out.Stride+w*8]
+			for x := range w {
+				c := baseimage.NRGBA64At(img, bounds.Min.X+x, bounds.Min.Y+y)
+				off := x * 8
+				row[off], row[off+1] = byte(c.R>>8), byte(c.R)
+				row[off+2], row[off+3] = byte(c.G>>8), byte(c.G)
+				row[off+4], row[off+5] = byte(c.B>>8), byte(c.B)
+				row[off+6], row[off+7] = byte(c.A>>8), byte(c.A)
+			}
+		}
+		return out, nil
+	}
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		row := out.Pix[y*out.Stride : y*out.Stride+w*4]
+		for x := range w {
+			c := baseimage.NRGBAAt(img, bounds.Min.X+x, bounds.Min.Y+y)
+			off := x * 4
+			row[off], row[off+1], row[off+2], row[off+3] = c.R, c.G, c.B, c.A
+		}
+	}
+	return out, nil
+}
+
+// svgPixelDigest 对编码图像或标准像素缓冲计算完整摘要，不展开延迟图像
+// 入参: ctx 取消Context, img 原始图像, limit 可参与缓存的像素字节上限
+// 返回: [32]byte 内容摘要, bool 是否为支持的图像布局
+func svgPixelDigest(ctx context.Context, img image.Image, limit int) ([32]byte, bool) {
+	if limit <= 0 {
+		return [32]byte{}, false
+	}
+	if encoded, ok := img.(*EncodedImage); ok {
+		raw := encoded.Bytes()
+		if len(raw) == 0 {
+			return [32]byte{}, false
+		}
+		h := sha256.New()
+		h.Write([]byte("encoded:"))
+		h.Write([]byte(encoded.MIME()))
+		h.Write([]byte{0})
+		if !writeDigestBytes(ctx, h, raw) {
+			return [32]byte{}, false
+		}
+		var digest [32]byte
+		h.Sum(digest[:0])
+		return digest, true
+	}
+	if ycbcr, ok := img.(*image.YCbCr); ok {
+		if int64(len(ycbcr.Y))+int64(len(ycbcr.Cb))+int64(len(ycbcr.Cr)) > int64(limit) {
+			return [32]byte{}, false
+		}
+		bounds := ycbcr.Bounds()
+		var header [88]byte
+		for i, value := range [...]int{9, ycbcr.YStride, ycbcr.CStride, int(ycbcr.SubsampleRatio), bounds.Min.X, bounds.Min.Y, bounds.Max.X, bounds.Max.Y, len(ycbcr.Y), len(ycbcr.Cb), len(ycbcr.Cr)} {
+			binary.LittleEndian.PutUint64(header[i*8:], uint64(value))
+		}
+		h := sha256.New()
+		h.Write(header[:])
+		if !writeDigestBytes(ctx, h, ycbcr.Y) || !writeDigestBytes(ctx, h, ycbcr.Cb) || !writeDigestBytes(ctx, h, ycbcr.Cr) {
+			return [32]byte{}, false
+		}
+		var digest [32]byte
+		h.Sum(digest[:0])
+		return digest, true
+	}
+	var pixels []byte
+	var stride, kind int
+	var palette color.Palette
+	switch source := img.(type) {
+	case *image.NRGBA:
+		pixels, stride, kind = source.Pix, source.Stride, 1
+	case *image.NRGBA64:
+		pixels, stride, kind = source.Pix, source.Stride, 2
+	case *image.RGBA:
+		pixels, stride, kind = source.Pix, source.Stride, 3
+	case *image.RGBA64:
+		pixels, stride, kind = source.Pix, source.Stride, 4
+	case *image.Gray:
+		pixels, stride, kind = source.Pix, source.Stride, 5
+	case *image.Gray16:
+		pixels, stride, kind = source.Pix, source.Stride, 6
+	case *image.CMYK:
+		pixels, stride, kind = source.Pix, source.Stride, 7
+	case *image.Paletted:
+		pixels, stride, kind, palette = source.Pix, source.Stride, 8, source.Palette
+	default:
+		return [32]byte{}, false
+	}
+	if len(pixels) > limit {
+		return [32]byte{}, false
+	}
+	bounds := img.Bounds()
+	var header [56]byte
+	for i, value := range [...]int{kind, stride, bounds.Min.X, bounds.Min.Y, bounds.Max.X, bounds.Max.Y, len(palette)} {
+		binary.LittleEndian.PutUint64(header[i*8:], uint64(value))
+	}
+	h := sha256.New()
+	h.Write(header[:])
+	if len(palette) > 0 {
+		var entry [8]byte
+		for _, c := range palette {
+			r, g, b, a := c.RGBA()
+			binary.LittleEndian.PutUint16(entry[0:2], uint16(r))
+			binary.LittleEndian.PutUint16(entry[2:4], uint16(g))
+			binary.LittleEndian.PutUint16(entry[4:6], uint16(b))
+			binary.LittleEndian.PutUint16(entry[6:8], uint16(a))
+			h.Write(entry[:])
+		}
+	}
+	if !writeDigestBytes(ctx, h, pixels) {
+		return [32]byte{}, false
+	}
+	var digest [32]byte
+	h.Sum(digest[:0])
+	return digest, true
 }

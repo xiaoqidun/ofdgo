@@ -381,7 +381,7 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 	w.writeString(tagNaturalLanguage, "natural-language-configured", "en-us")
 	w.writeString(tagNaturalLanguage, "generated-natural-language-supported", "en-us")
 	w.writeString(tagMimeMediaType, "document-format-default", "application/oxps")
-	w.writeStrings(tagMimeMediaType, "document-format-supported", "application/oxps", "application/pdf", "application/PCLm", "image/pwg-raster", "application/octet-stream")
+	w.writeStrings(tagMimeMediaType, "document-format-supported", "application/oxps", "application/pdf", "application/ofd", "application/PCLm", "image/pwg-raster", "application/octet-stream")
 	w.writeString(tagKeyword, "pdl-override-supported", "attempted")
 	w.writeString(tagKeyword, "compression-supported", "none")
 	w.writeBool("color-supported", true)

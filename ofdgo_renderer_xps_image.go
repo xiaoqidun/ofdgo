@@ -23,63 +23,80 @@ import (
 	"image/png"
 	"math"
 
-	"github.com/tdewolff/canvas"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 	xdraw "golang.org/x/image/draw"
 )
 
-// RenderImage 将图片输出为精确定位的XPS ImageBrush Path元素，保留原图直通与几何裁剪
-// 入参: img 图像对象, m 像素到画布变换矩阵
-func (r *xpsPageRenderer) RenderImage(img image.Image, m canvas.Matrix) {
-	if r.err != nil || img == nil {
-		return
+// emitImage 将图片输出为精确定位的XPS ImageBrush Path元素，保留原图直通与独立几何裁剪
+// 入参: img 图像对象, placed 像素到OFD页面毫米矩阵, clip 可选页面裁剪路径
+// 返回: error 编码或构建错误
+func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *GeometryPath) error {
+	if img == nil {
+		return nil
 	}
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
-		return
+		return nil
 	}
+	fw, fh := float64(w), float64(h)
 	var clipGeo *xpsgo.Geometry
-	if r.imageClip != nil {
-		var cErr error
-		clipGeo, cErr = canvasPathToXPSGeometry(r.imageClip, canvas.Identity, r.heightMM, xpsgo.GeometryNonZero)
-		if cErr != nil {
-			r.err = cErr
-			return
+	if clip != nil {
+		if len(*clip) == 0 {
+			return nil
 		}
-		if clipGeo == nil || len(clipGeo.Figures) == 0 {
-			return
+		outline, err := geometryRectangle(Box{W: fw, H: fh}).Transform(placed)
+		contained := false
+		if err == nil {
+			if rect, ok := geometryRectangleBounds(*clip); ok {
+				if ob, bErr := outline.Bounds(); bErr == nil {
+					contained = ob.X >= rect.X-1e-6 && ob.Y >= rect.Y-1e-6 && ob.X+ob.W <= rect.X+rect.W+1e-6 && ob.Y+ob.H <= rect.Y+rect.H+1e-6
+				}
+			} else {
+				contained = geometryConvexContains(*clip, outline)
+			}
+		}
+		if !contained {
+			gp, gErr := geometryToGfxPath(*clip)
+			if gErr != nil {
+				return gErr
+			}
+			clipGeo, err = gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
+			if err != nil {
+				return err
+			}
+			if clipGeo == nil || len(clipGeo.Figures) == 0 {
+				return nil
+			}
 		}
 	}
-	info, err := r.session.addImage(img, m)
+	info, err := r.session.addImage(img, placed)
 	if err != nil {
-		r.err = err
-		return
+		return err
 	}
-	fh := float64(h)
+	u := codecxps.UnitPerMM
 	xpsMat := xpsgo.Matrix{
-		A: m[0][0] * codecxps.UnitPerMM,
-		B: -m[1][0] * codecxps.UnitPerMM,
-		C: -m[0][1] * codecxps.UnitPerMM,
-		D: m[1][1] * codecxps.UnitPerMM,
-		E: (m[0][2] + m[0][1]*fh) * codecxps.UnitPerMM,
-		F: (r.heightMM - m[1][2] - m[1][1]*fh) * codecxps.UnitPerMM,
+		A: placed.a * u,
+		B: placed.b * u,
+		C: placed.c * u,
+		D: placed.d * u,
+		E: placed.e * u,
+		F: placed.f * u,
 	}
 	rectGeo, err := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
 		MoveTo(xpsgo.Point{X: 0, Y: 0}).
-		LineTo(xpsgo.Point{X: float64(w), Y: 0}).
-		LineTo(xpsgo.Point{X: float64(w), Y: fh}).
+		LineTo(xpsgo.Point{X: fw, Y: 0}).
+		LineTo(xpsgo.Point{X: fw, Y: fh}).
 		LineTo(xpsgo.Point{X: 0, Y: fh}).
 		Close().
 		Build()
 	if err != nil {
-		r.err = err
-		return
+		return err
 	}
 	vb := xpsgo.Rect{Width: info.viewboxW, Height: info.viewboxH}
-	vp := xpsgo.Rect{Width: float64(w), Height: fh}
+	vp := xpsgo.Rect{Width: fw, Height: fh}
 	brush := xpsgo.ImageBrush(info.uri, vb, vp)
 	pathObj := xpsgo.NewPath(rectGeo)
 	pathObj.Fill = brush
@@ -89,15 +106,16 @@ func (r *xpsPageRenderer) RenderImage(img image.Image, m canvas.Matrix) {
 		holder.Clip = clipGeo
 		holder.Elements = append(holder.Elements, pathObj)
 		r.appendElement(holder)
-		return
+		return nil
 	}
 	r.appendElement(pathObj)
+	return nil
 }
 
 // addImage 优先对符合规范且无色彩空间或方向转换的原生PNG/JPEG原字节直通写入流式写出器，否则解码并按压缩配置编码去重写入
-// 入参: img 源图像, m 像素变换矩阵
+// 入参: img 源图像, placed 像素到OFD页面毫米矩阵
 // 返回: xpsExportImage 已写入图像信息, error 编码或写入错误
-func (s *xpsStreamSession) addImage(img image.Image, m canvas.Matrix) (xpsExportImage, error) {
+func (s *xpsStreamSession) addImage(img image.Image, placed Matrix) (xpsExportImage, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if encoded, ok := img.(*EncodedImage); ok && s.compression.Mode != CompressionLossy && encoded.inner != nil && !encoded.inner.NeedsColorTransform() {
@@ -115,8 +133,8 @@ func (s *xpsStreamSession) addImage(img image.Image, m canvas.Matrix) (xpsExport
 		return xpsExportImage{}, err
 	}
 	if s.compression.Mode == CompressionLossy && s.compression.ImageDPI() > 0 {
-		widthMM := math.Hypot(m[0][0], m[1][0]) * float64(w)
-		heightMM := math.Hypot(m[0][1], m[1][1]) * float64(h)
+		widthMM := math.Hypot(placed.a, placed.b) * float64(w)
+		heightMM := math.Hypot(placed.c, placed.d) * float64(h)
 		targetW := int(math.Round(widthMM * float64(s.compression.ImageDPI()) / 25.4))
 		targetH := int(math.Round(heightMM * float64(s.compression.ImageDPI()) / 25.4))
 		if targetW > 0 && targetH > 0 && (targetW < w || targetH < h) {

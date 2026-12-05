@@ -42,8 +42,6 @@ const (
 	FormatPDF = "pdf"
 	// FormatSVG 表示逐页SVG矢量格式
 	FormatSVG = "svg"
-	// FormatEPS 表示逐页EPS矢量格式
-	FormatEPS = "eps"
 	// FormatPNG 表示逐页PNG位图格式
 	FormatPNG = "png"
 	// FormatJPG 表示逐页JPEG位图格式
@@ -1111,7 +1109,6 @@ func OutputFormats() []OutputFormat {
 		{Value: FormatOFD, Label: "OFD", Extension: FormatOFD, MIME: "application/ofd"},
 		{Value: FormatPDF, Label: "PDF", Extension: FormatPDF, MIME: "application/pdf"},
 		{Value: FormatSVG, Label: "SVG", Extension: FormatSVG, MIME: "image/svg+xml", Paged: true},
-		{Value: FormatEPS, Label: "EPS", Extension: FormatEPS, MIME: "application/postscript", Paged: true},
 		{Value: FormatPNG, Label: "PNG", Extension: FormatPNG, MIME: "image/png", Paged: true, Raster: true},
 		{Value: FormatJPG, Label: "JPG", Extension: FormatJPG, MIME: "image/jpeg", Paged: true, Raster: true},
 		{Value: FormatTXT, Label: "TXT", Extension: FormatTXT, MIME: "text/plain"},

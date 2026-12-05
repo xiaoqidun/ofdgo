@@ -17,12 +17,11 @@ package pdf
 import (
 	"bytes"
 	"cmp"
-	"image/color"
 	"slices"
 	"strconv"
 	"sync"
 
-	"github.com/tdewolff/canvas"
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -86,30 +85,34 @@ func FormXObjectDict(widthMM, heightMM float64, resourcesRef pdfgo.Reference, tr
 }
 
 // buildShadingPatternDict 按ISO 32000-1构造线性或径向渐变PatternType 2字典
-// 入参: gradient 画布渐变, m 变换矩阵
+// 入参: paint gfxgo渐变着色器, m 变换矩阵
 // 返回: pdfgo.Dictionary Pattern字典
-func buildShadingPatternDict(gradient canvas.Gradient, m canvas.Matrix) pdfgo.Dictionary {
+func buildShadingPatternDict(paint gfxgo.Paint, m gfxgo.Matrix) pdfgo.Dictionary {
 	shading := pdfgo.Dictionary{"ColorSpace": pdfgo.Name("DeviceRGB")}
-	switch g := gradient.(type) {
-	case *canvas.LinearGradient:
-		shading["ShadingType"] = pdfgo.Integer(2)
-		shading["Coords"] = pdfgo.Array{pdfgo.Real(g.Start.X * PtPerMM), pdfgo.Real(g.Start.Y * PtPerMM), pdfgo.Real(g.End.X * PtPerMM), pdfgo.Real(g.End.Y * PtPerMM)}
-		shading["Function"] = buildGradientFunction(g.Grad)
-		shading["Extend"] = pdfgo.Array{pdfgo.Boolean(true), pdfgo.Boolean(true)}
-	case *canvas.RadialGradient:
-		shading["ShadingType"] = pdfgo.Integer(3)
-		shading["Coords"] = pdfgo.Array{pdfgo.Real(g.C0.X * PtPerMM), pdfgo.Real(g.C0.Y * PtPerMM), pdfgo.Real(g.R0 * PtPerMM), pdfgo.Real(g.C1.X * PtPerMM), pdfgo.Real(g.C1.Y * PtPerMM), pdfgo.Real(g.R1 * PtPerMM)}
-		shading["Function"] = buildGradientFunction(g.Grad)
-		shading["Extend"] = pdfgo.Array{pdfgo.Boolean(true), pdfgo.Boolean(true)}
+	g := paint.Gradient
+	if g != nil {
+		switch paint.Kind {
+		case gfxgo.PaintLinear:
+			shading["ShadingType"] = pdfgo.Integer(2)
+			shading["Coords"] = pdfgo.Array{pdfgo.Real(g.Start.X * PtPerMM), pdfgo.Real(g.Start.Y * PtPerMM), pdfgo.Real(g.End.X * PtPerMM), pdfgo.Real(g.End.Y * PtPerMM)}
+			shading["Function"] = buildGradientFunction(g.Stops)
+			shading["Extend"] = pdfgo.Array{pdfgo.Boolean(g.ExtendStart), pdfgo.Boolean(g.ExtendEnd)}
+		case gfxgo.PaintRadial:
+			shading["ShadingType"] = pdfgo.Integer(3)
+			shading["Coords"] = pdfgo.Array{pdfgo.Real(g.Start.X * PtPerMM), pdfgo.Real(g.Start.Y * PtPerMM), pdfgo.Real(g.R0 * PtPerMM), pdfgo.Real(g.End.X * PtPerMM), pdfgo.Real(g.End.Y * PtPerMM), pdfgo.Real(g.R1 * PtPerMM)}
+			shading["Function"] = buildGradientFunction(g.Stops)
+			shading["Extend"] = pdfgo.Array{pdfgo.Boolean(g.ExtendStart), pdfgo.Boolean(g.ExtendEnd)}
+		}
 	}
+	p := m.AffineParams()
 	return pdfgo.Dictionary{
 		"Type":        pdfgo.Name("Pattern"),
 		"PatternType": pdfgo.Integer(2),
 		"Shading":     shading,
 		"Matrix": pdfgo.Array{
-			pdfgo.Real(m[0][0]), pdfgo.Real(m[1][0]),
-			pdfgo.Real(m[0][1]), pdfgo.Real(m[1][1]),
-			pdfgo.Real(m[0][2] * PtPerMM), pdfgo.Real(m[1][2] * PtPerMM),
+			pdfgo.Real(p[0]), pdfgo.Real(p[1]),
+			pdfgo.Real(p[2]), pdfgo.Real(p[3]),
+			pdfgo.Real(p[4] * PtPerMM), pdfgo.Real(p[5] * PtPerMM),
 		},
 	}
 }
@@ -117,11 +120,11 @@ func buildShadingPatternDict(gradient canvas.Gradient, m canvas.Matrix) pdfgo.Di
 // buildGradientFunction 构造严格覆盖[0,1]的多色标拼接Type 3或单段Type 2插值函数字典
 // 入参: grad 色标序列
 // 返回: pdfgo.Dictionary 函数字典
-func buildGradientFunction(grad canvas.Grad) pdfgo.Dictionary {
+func buildGradientFunction(grad []gfxgo.ColorStop) pdfgo.Dictionary {
 	if len(grad) == 0 {
 		return pdfgo.Dictionary{}
 	}
-	stops := make([]canvas.Stop, len(grad))
+	stops := make([]gfxgo.ColorStop, len(grad))
 	copy(stops, grad)
 	for i := range stops {
 		if stops[i].Offset < 0 {
@@ -130,10 +133,10 @@ func buildGradientFunction(grad canvas.Grad) pdfgo.Dictionary {
 			stops[i].Offset = 1
 		}
 	}
-	slices.SortStableFunc(stops, func(a, b canvas.Stop) int { return cmp.Compare(a.Offset, b.Offset) })
+	slices.SortStableFunc(stops, func(a, b gfxgo.ColorStop) int { return cmp.Compare(a.Offset, b.Offset) })
 	type gradSeg struct {
 		t0, t1 float64
-		c0, c1 color.RGBA
+		c0, c1 gfxgo.Color
 	}
 	segs := make([]gradSeg, 0, len(stops)+1)
 	if stops[0].Offset > 0 {
@@ -152,13 +155,13 @@ func buildGradientFunction(grad canvas.Grad) pdfgo.Dictionary {
 		c := stops[len(stops)-1].Color
 		segs = append(segs, gradSeg{t0: 0, t1: 1, c0: c, c1: c})
 	}
-	makeLinear := func(c0, c1 color.RGBA) pdfgo.Dictionary {
+	makeLinear := func(c0, c1 gfxgo.Color) pdfgo.Dictionary {
 		return pdfgo.Dictionary{
 			"FunctionType": pdfgo.Integer(2),
 			"Domain":       pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(1)},
 			"N":            pdfgo.Integer(1),
-			"C0":           unpremultiplyGradientStop(c0),
-			"C1":           unpremultiplyGradientStop(c1),
+			"C0":           pdfgo.Array{pdfgo.Real(c0.R), pdfgo.Real(c0.G), pdfgo.Real(c0.B)},
+			"C1":           pdfgo.Array{pdfgo.Real(c1.R), pdfgo.Real(c1.G), pdfgo.Real(c1.B)},
 		}
 	}
 	if len(segs) == 1 {
@@ -181,17 +184,6 @@ func buildGradientFunction(grad canvas.Grad) pdfgo.Dictionary {
 		"Encode":       encode,
 		"Functions":    fs,
 	}
-}
-
-// unpremultiplyGradientStop 将预乘色标还原为Type 2函数所需的非预乘RGB三元组
-// 入参: c 预乘颜色
-// 返回: pdfgo.Array RGB浮点数组
-func unpremultiplyGradientStop(c color.RGBA) pdfgo.Array {
-	if c.A == 0 {
-		return pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Integer(0)}
-	}
-	a := float64(c.A) / 255.0
-	return pdfgo.Array{pdfgo.Real(float64(c.R) / 255.0 / a), pdfgo.Real(float64(c.G) / 255.0 / a), pdfgo.Real(float64(c.B) / 255.0 / a)}
 }
 
 // OpacityGS 获取或创建指定八位透明度对应的共享ExtGState对象
@@ -251,10 +243,10 @@ func (r *GraphicResourceRegistry) StandardType1Font(baseFont string) (pdfgo.Name
 }
 
 // ShadingPattern 获取或创建按完整字典内容去重的渐变Pattern对象
-// 入参: gradient 画布渐变, m 变换矩阵
+// 入参: paint gfxgo渐变着色器, m 变换矩阵
 // 返回: pdfgo.Name Pattern名, pdfgo.Reference 对象引用
-func (r *GraphicResourceRegistry) ShadingPattern(gradient canvas.Gradient, m canvas.Matrix) (pdfgo.Name, pdfgo.Reference) {
-	dict := buildShadingPatternDict(gradient, m)
+func (r *GraphicResourceRegistry) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pdfgo.Name, pdfgo.Reference) {
+	dict := buildShadingPatternDict(paint, m)
 	var keyBuf bytes.Buffer
 	appendPDFObject(&keyBuf, dict)
 	key := keyBuf.String()

@@ -185,6 +185,11 @@ func CompositeInterpolate(target *CompositePixel, source CompositePixel, shape f
 		invShape := 1 - shape
 		tAlpha, sAlpha := target.Alpha, source.Alpha
 		alpha := tAlpha*invShape + sAlpha*shape
+		if alpha < 0 {
+			alpha = 0
+		} else if alpha > 1 {
+			alpha = 1
+		}
 		if alpha != 0 {
 			var values [4]float64
 			for c := range 4 {
@@ -203,12 +208,24 @@ func CompositeInterpolate(target *CompositePixel, source CompositePixel, shape f
 					}
 					sp = v * sAlpha
 				}
-				values[c] = (tp*invShape + sp*shape) / alpha
+				out := (tp*invShape + sp*shape) / alpha
+				if out < 0 {
+					out = 0
+				} else if out > 1 {
+					out = 1
+				}
+				values[c] = out
 			}
 			target.Values = values
 		}
 		target.Alpha = alpha
-		target.Effect = target.Effect*invShape + source.Effect*shape
+		effect := target.Effect*invShape + source.Effect
+		if effect < 0 {
+			effect = 0
+		} else if effect > 1 {
+			effect = 1
+		}
+		target.Effect = effect * shape
 		return nil
 	}
 slow:
@@ -476,10 +493,23 @@ func compositeOver(backdrop *CompositePixel, source [4]float64, alpha float64, s
 				}
 			}
 			for i := range components {
-				backdrop.Values[i] = backdrop.Values[i]*wB + source[i]*wS
+				v := backdrop.Values[i]*wB + source[i]*wS
+				if v < 0 {
+					v = 0
+				} else if v > 1 {
+					v = 1
+				}
+				backdrop.Values[i] = v
+			}
+			if combined > 1 {
+				combined = 1
 			}
 			backdrop.Alpha = combined
-			backdrop.Effect = alpha + backdrop.Effect*invA
+			effect := alpha + backdrop.Effect*invA
+			if effect > 1 {
+				effect = 1
+			}
+			backdrop.Effect = effect
 			return nil
 		}
 	}

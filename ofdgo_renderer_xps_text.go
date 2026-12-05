@@ -15,32 +15,1157 @@
 package ofdgo
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"image/color"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/tdewolff/canvas"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 )
 
+// xpsPageRenderer 实现PageVisitor并直接向xpsgo.Page追加矢量图元、文字与隔离透明组
+type xpsPageRenderer struct {
+	ctx               context.Context
+	session           *xpsStreamSession
+	renderer          *Renderer
+	geometry          GeometryBackend
+	page              *xpsgo.Page
+	widthMM           float64
+	heightMM          float64
+	groupStack        []*xpsgo.Canvas
+	pattern           bool
+	patternPage       *Matrix
+	patternReferences map[*Pattern]bool
+	text              PageText
+}
+
 // xpsPositionedGlyph 保存单个已定位字形的编号与双坐标系坐标
 type xpsPositionedGlyph struct {
-	gid     uint16
-	xpsX    float64
-	xpsY    float64
-	canvasX float64
-	canvasY float64
+	gid  uint16
+	xpsX float64
+	xpsY float64
+	mmX  float64
+	mmY  float64
 }
 
 // xpsPositionedCluster 保存单个字形簇的真实原文及关联定位字形列表
 type xpsPositionedCluster struct {
 	text   string
 	glyphs []xpsPositionedGlyph
+}
+
+// renderPage 遍历单页OFD语义并生成原生XPS页面元素树
+// 入参: page 页面内容, fillWhite 是否绘制不透明白色页面背景
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) renderPage(page *PageContent, fillWhite bool) error {
+	if page == nil {
+		return nil
+	}
+	if box, err := r.renderer.PageBoxContext(r.ctx, page); err == nil && (box.X != 0 || box.Y != 0) {
+		shift := TranslationMatrix(-box.X, -box.Y)
+		r.patternPage = &shift
+	}
+	if fillWhite {
+		w := r.widthMM * codecxps.UnitPerMM
+		h := r.heightMM * codecxps.UnitPerMM
+		geo, err := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
+			MoveTo(xpsgo.Point{X: 0, Y: 0}).
+			LineTo(xpsgo.Point{X: w, Y: 0}).
+			LineTo(xpsgo.Point{X: w, Y: h}).
+			LineTo(xpsgo.Point{X: 0, Y: h}).
+			Close().
+			Build()
+		if err != nil {
+			return err
+		}
+		bg := xpsgo.NewPath(geo)
+		bg.Fill = xpsgo.SolidBrush(color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+		r.appendElement(bg)
+	}
+	prevCtx := r.renderer.pageContext
+	r.renderer.pageContext = r.ctx
+	defer func() { r.renderer.pageContext = prevCtx }()
+	if err := r.renderer.WalkPageContext(r.ctx, page, r); err != nil {
+		return err
+	}
+	if r.renderer.OnPageText != nil {
+		r.renderer.OnPageText(page, &r.text)
+	}
+	return nil
+}
+
+// appendElement 将XPS元素追加到当前隔离组或页面根节点
+// 入参: elem 待追加的视觉元素
+func (r *xpsPageRenderer) appendElement(elem xpsgo.Element) {
+	if len(r.groupStack) > 0 {
+		top := r.groupStack[len(r.groupStack)-1]
+		top.Elements = append(top.Elements, elem)
+		return
+	}
+	r.page.Elements = append(r.page.Elements, elem)
+}
+
+// BeginTransparencyGroup 在XPS页面上压入带Opacity的隔离Canvas组，实现PageTransparencyGroups
+// 入参: alpha 0-255整体透明度
+// 返回: bool 是否成功开启
+func (r *xpsPageRenderer) BeginTransparencyGroup(alpha uint8) bool {
+	if r.session != nil && r.session.err != nil {
+		return false
+	}
+	group := xpsgo.NewCanvas()
+	if alpha < 255 {
+		group.Opacity = float64(alpha) / 255.0
+	}
+	r.appendElement(group)
+	r.groupStack = append(r.groupStack, group)
+	return true
+}
+
+// EndTransparencyGroup 弹出当前透明隔离组，实现PageTransparencyGroups
+func (r *xpsPageRenderer) EndTransparencyGroup() {
+	if len(r.groupStack) > 0 {
+		r.groupStack = r.groupStack[:len(r.groupStack)-1]
+	}
+}
+
+// DrawObject 将单个OFD图形对象按类型分发写入XPS页面，实现PageVisitor
+// 入参: object 图形对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) DrawObject(object *GraphicObject, state RenderState) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if r.session != nil && r.session.err != nil {
+		return r.session.err
+	}
+	switch object.Type {
+	case "PathObject":
+		return r.drawPathObject(object.PathObject, state)
+	case "TextObject":
+		return r.drawTextObject(object.TextObject, state)
+	case "ImageObject":
+		return r.drawImageObject(object.ImageObject, state)
+	default:
+		return fmt.Errorf("unsupported graphic object %q", object.Type)
+	}
+}
+
+// DrawStamp 将签章外观写入XPS页面，OFD矢量印章直接以变换裁剪Canvas组嵌入，实现PageVisitor
+// 入参: stamp 印章定义
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) DrawStamp(stamp Stamp) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if len(stamp.Data) == 0 {
+		return nil
+	}
+	if !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) || (stamp.Clip != nil && (!rasterPositive(stamp.Clip.W) || !rasterPositive(stamp.Clip.H))) {
+		return nil
+	}
+	if stamp.Type == "ofd" {
+		return r.drawOFDStamp(stamp)
+	}
+	img, _, err := baseimage.DecodeContext(r.ctx, stamp.Data)
+	if err != nil {
+		return err
+	}
+	transparentWhite := r.renderer.compatibility.TransparentStampBackground
+	alpha := r.renderer.compatibility.stampAlphaByte()
+	if transparentWhite || alpha < 255 {
+		img, err = baseimage.ApplyStampCompatibility(r.ctx, img, transparentWhite, alpha)
+		if err != nil {
+			return err
+		}
+	}
+	img = wrapEncodedImage(img)
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		return nil
+	}
+	var clip *GeometryPath
+	if stamp.Clip != nil {
+		x0 := max(stamp.Box.X, stamp.Box.X+stamp.Clip.X)
+		y0 := max(stamp.Box.Y, stamp.Box.Y+stamp.Clip.Y)
+		x1 := min(stamp.Box.X+stamp.Box.W, stamp.Box.X+stamp.Clip.X+stamp.Clip.W)
+		y1 := min(stamp.Box.Y+stamp.Box.H, stamp.Box.Y+stamp.Clip.Y+stamp.Clip.H)
+		if x1 <= x0 || y1 <= y0 {
+			return nil
+		}
+		rect := geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0})
+		clip = &rect
+	}
+	placed := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / float64(bounds.Dx()), d: stamp.Box.H / float64(bounds.Dy())})
+	return r.emitImage(img, placed, clip)
+}
+
+// drawOFDStamp 将OFD矢量印章渲染为带缩放定位、骑缝裁剪与透明度隔离的XPS Canvas子树
+// 入参: s 印章定义
+// 返回: error 渲染或解析错误
+func (r *xpsPageRenderer) drawOFDStamp(s Stamp) error {
+	var readerOpts []ReaderOption
+	if rt := r.renderer.runtime(); rt != nil {
+		readerOpts = append(readerOpts, WithRuntime(rt))
+	}
+	if r.renderer.compatibility.IgnorePathCase {
+		readerOpts = append(readerOpts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
+	}
+	reader, err := NewReader(&Input{reader: bytes.NewReader(s.Data), size: int64(len(s.Data))}, readerOpts...)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	doc, err := reader.docContext(r.ctx)
+	if err != nil {
+		return err
+	}
+	clipBox := s.Box
+	if s.Clip != nil {
+		x0 := max(clipBox.X, s.Box.X+s.Clip.X)
+		y0 := max(clipBox.Y, s.Box.Y+s.Clip.Y)
+		x1 := min(clipBox.X+clipBox.W, s.Box.X+s.Clip.X+s.Clip.W)
+		y1 := min(clipBox.Y+clipBox.H, s.Box.Y+s.Clip.Y+s.Clip.H)
+		if x1 <= x0 || y1 <= y0 {
+			return nil
+		}
+		clipBox = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+	}
+	u := codecxps.UnitPerMM
+	clipGeo, err := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
+		MoveTo(xpsgo.Point{X: clipBox.X * u, Y: clipBox.Y * u}).
+		LineTo(xpsgo.Point{X: (clipBox.X + clipBox.W) * u, Y: clipBox.Y * u}).
+		LineTo(xpsgo.Point{X: (clipBox.X + clipBox.W) * u, Y: (clipBox.Y + clipBox.H) * u}).
+		LineTo(xpsgo.Point{X: clipBox.X * u, Y: (clipBox.Y + clipBox.H) * u}).
+		Close().
+		Build()
+	if err != nil {
+		return err
+	}
+	child := r.renderer.syncChildRenderer(reader)
+	child.transparentBackground = true
+	child.compatibility = CompatibilityOptions{
+		IgnorePathCase:             r.renderer.compatibility.IgnorePathCase,
+		RelaxImageMask:             r.renderer.compatibility.RelaxImageMask,
+		TransparentStampBackground: r.renderer.compatibility.TransparentStampBackground,
+	}
+	child.renderingStamp = true
+	alpha := r.renderer.compatibility.stampAlphaByte()
+	holder := xpsgo.NewCanvas()
+	holder.Clip = clipGeo
+	if alpha < 255 {
+		holder.Opacity = float64(alpha) / 255.0
+	}
+	for _, ref := range doc.Pages.Page {
+		content, err := reader.PageContentContext(r.ctx, ref)
+		if err != nil {
+			return err
+		}
+		sealBox, err := child.PageBoxContext(r.ctx, content)
+		if err != nil {
+			return err
+		}
+		if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
+			continue
+		}
+		subPage := xpsgo.NewPage(sealBox.W*u, sealBox.H*u, "zh-CN")
+		subPR := &xpsPageRenderer{
+			ctx:      r.ctx,
+			session:  r.session,
+			renderer: child,
+			geometry: r.geometry,
+			page:     subPage,
+			widthMM:  sealBox.W,
+			heightMM: sealBox.H,
+		}
+		if err := subPR.renderPage(content, false); err != nil {
+			return err
+		}
+		if len(subPage.Elements) == 0 {
+			continue
+		}
+		inner := xpsgo.NewCanvas()
+		mat := xpsgo.Matrix{
+			A: s.Box.W / sealBox.W,
+			D: s.Box.H / sealBox.H,
+			E: s.Box.X * u,
+			F: s.Box.Y * u,
+		}
+		inner.RenderTransform = &mat
+		inner.Elements = subPage.Elements
+		holder.Elements = append(holder.Elements, inner)
+	}
+	if len(holder.Elements) > 0 {
+		r.appendElement(holder)
+	}
+	return nil
+}
+
+// drawPathObject 将OFD路径对象写入XPS页面，保留原生填充、描边、矢量渐变与底纹平铺
+// 入参: object 路径对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible {
+		return nil
+	}
+	shouldFill := object.Fill != nil && *object.Fill
+	shouldStroke := object.Stroke == nil || *object.Stroke
+	if !shouldFill && !shouldStroke {
+		return nil
+	}
+	objAlpha := fillAlphaByte(object.Alpha)
+	if objAlpha == 0 {
+		return nil
+	}
+	matrix, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
+	local := object
+	local.Boundary = "0 0 1 1"
+	local.CTM = ""
+	localPath, err := r.geometry.Path(local)
+	if err != nil {
+		return err
+	}
+	path, err := r.geometry.Transform(localPath, matrix)
+	if err != nil {
+		return err
+	}
+	clip, err := r.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+	if err != nil {
+		return err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	useGroup := shouldFill && shouldStroke && objAlpha < 255
+	styleObj := object
+	if useGroup {
+		styleObj.Alpha = nil
+	}
+	compiler := &semanticCompiler{renderer: r.renderer, geometry: r.geometry}
+	style := compiler.objectStyle(styleObj, state.Defaults, linear)
+	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+	var fillPaint Paint
+	if shouldFill {
+		fillPaint, err = r.renderer.ResolvePaint(style.fill)
+		if err != nil {
+			return err
+		}
+	}
+	var strokePaint Paint
+	if shouldStroke {
+		strokePaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
+		if style.stroke != nil {
+			strokePaint, err = r.renderer.ResolvePaint(style.stroke)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if useGroup && (!paintVisible(fillPaint) || !paintVisible(strokePaint)) {
+		useGroup = false
+		style = compiler.objectStyle(object, state.Defaults, linear)
+		if shouldFill {
+			fillPaint, err = r.renderer.ResolvePaint(style.fill)
+			if err != nil {
+				return err
+			}
+		}
+		if shouldStroke {
+			strokePaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+			if style.stroke != nil {
+				strokePaint, err = r.renderer.ResolvePaint(style.stroke)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if useGroup {
+		if r.BeginTransparencyGroup(objAlpha) {
+			defer r.EndTransparencyGroup()
+		}
+	}
+	if shouldFill && paintVisible(fillPaint) {
+		if err := r.fillGeometry(path, fillPaint, object.Rule == "Even-Odd", clip, shading, shading); err != nil {
+			return err
+		}
+	}
+	if shouldStroke && paintVisible(strokePaint) && len(localPath) > 0 {
+		if !matrixIsSimilarity(linear) {
+			outline, err := r.geometry.Stroke(localPath, style.localOptions)
+			if err != nil {
+				return err
+			}
+			outline, err = r.geometry.Transform(outline, matrix)
+			if err != nil {
+				return err
+			}
+			return r.fillGeometry(outline, strokePaint, false, clip, shading, shading)
+		}
+		return r.strokeGeometry(path, strokePaint, style.options, clip, shading, shading)
+	}
+	return nil
+}
+
+// buildClipGeometry 在裁剪未完整覆盖目标边界时生成XPS裁剪几何
+// 入参: clip 页面裁剪路径, targetBounds 目标外接矩形(毫米)
+// 返回: *xpsgo.Geometry 裁剪几何, bool 是否完全被裁空, error 转换错误
+func (r *xpsPageRenderer) buildClipGeometry(clip *GeometryPath, targetBounds Box) (*xpsgo.Geometry, bool, error) {
+	if clip == nil {
+		return nil, false, nil
+	}
+	if len(*clip) == 0 {
+		return nil, true, nil
+	}
+	if rect, ok := geometryRectangleBounds(*clip); ok {
+		if targetBounds.W >= 0 && targetBounds.H >= 0 &&
+			targetBounds.X >= rect.X-1e-6 && targetBounds.Y >= rect.Y-1e-6 &&
+			targetBounds.X+targetBounds.W <= rect.X+rect.W+1e-6 && targetBounds.Y+targetBounds.H <= rect.Y+rect.H+1e-6 {
+			return nil, false, nil
+		}
+	}
+	gp, err := geometryToGfxPath(*clip)
+	if err != nil {
+		return nil, false, err
+	}
+	geo, err := gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
+	if err != nil {
+		return nil, false, err
+	}
+	if geo == nil || len(geo.Figures) == 0 {
+		return nil, true, nil
+	}
+	return geo, false, nil
+}
+
+// fillGeometry 向XPS页面写入填充路径，按画刷类型处理纯色、原生渐变、网格光栅或底纹平铺
+// 入参: path 页面路径, paint 画刷, evenOdd 是否奇偶规则, clip 可选裁剪, patMatrix 底纹矩阵, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) fillGeometry(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, patMatrix, shdMatrix Matrix) error {
+	if len(path) == 0 || !paintVisible(paint) {
+		return nil
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	path = geometryClose(path)
+	if paint.Kind == PaintPattern {
+		return r.fillPattern(path, evenOdd, clip, paint.Pattern, patMatrix)
+	}
+	if paint.Kind == PaintLinear || paint.Kind == PaintRadial {
+		return r.fillGradient(path, paint, evenOdd, clip, shdMatrix)
+	}
+	if paint.Kind == PaintMesh {
+		return r.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	return r.emitSolidFill(path, paint.Color, evenOdd, clip)
+}
+
+// emitSolidFill 输出纯色填充的XPS Path元素
+// 入参: path 页面闭合路径, col 预乘RGBA颜色, evenOdd 是否奇偶规则, clip 可选裁剪
+// 返回: error 转换或构建错误
+func (r *xpsPageRenderer) emitSolidFill(path GeometryPath, col color.RGBA, evenOdd bool, clip *GeometryPath) error {
+	if col.A == 0 {
+		return nil
+	}
+	gp, err := geometryToGfxPath(path)
+	if err != nil || gp.Empty() {
+		return err
+	}
+	rule := xpsgo.GeometryNonZero
+	if evenOdd {
+		rule = xpsgo.GeometryEvenOdd
+	}
+	geo, err := gfxPathToXPSGeometry(gp, rule)
+	if err != nil || geo == nil || len(geo.Figures) == 0 {
+		return err
+	}
+	var clipGeo *xpsgo.Geometry
+	if clip != nil {
+		b := gp.Bounds()
+		var empty bool
+		clipGeo, empty, err = r.buildClipGeometry(clip, Box{X: b.Min.X, Y: b.Min.Y, W: b.Width(), H: b.Height()})
+		if err != nil || empty {
+			return err
+		}
+	}
+	p := xpsgo.NewPath(geo)
+	p.Fill = xpsgo.SolidBrush(unpremultiplyRGBA(col))
+	if clipGeo != nil {
+		p.Clip = clipGeo
+	}
+	r.appendElement(p)
+	return nil
+}
+
+// strokeGeometry 向XPS页面写入描边路径，常规纯色描边直出原生XPS描边，其余展开为填充轮廓
+// 入参: path 页面路径, paint 描边画刷, options 描边选项, clip 可选裁剪, patMatrix 底纹矩阵, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) strokeGeometry(path GeometryPath, paint Paint, options StrokeOptions, clip *GeometryPath, patMatrix, shdMatrix Matrix) error {
+	if len(path) == 0 || !paintVisible(paint) {
+		return nil
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	if err := validateStrokeOptions(options); err != nil {
+		return err
+	}
+	if paint.Kind == PaintSolid && options.Width > 0 && !slices.Contains(options.Dashes, 0) && (options.Cap != "Round" || !hasPointSubpath(path)) {
+		gp, err := geometryToGfxPath(path)
+		if err != nil || gp.Empty() {
+			return err
+		}
+		geo, err := gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
+		if err != nil || geo == nil || len(geo.Figures) == 0 {
+			return err
+		}
+		for i := range geo.Figures {
+			geo.Figures[i].IsFilled = false
+		}
+		var clipGeo *xpsgo.Geometry
+		if clip != nil {
+			b := gp.Bounds()
+			margin := options.Width / 2 * max(math.Sqrt2, max(1.0, options.MiterLimit))
+			if !finite(margin) {
+				margin = options.Width
+			}
+			var empty bool
+			clipGeo, empty, err = r.buildClipGeometry(clip, Box{X: b.Min.X - margin, Y: b.Min.Y - margin, W: b.Width() + 2*margin, H: b.Height() + 2*margin})
+			if err != nil || empty {
+				return err
+			}
+		}
+		thickness := options.Width * codecxps.UnitPerMM
+		if thickness <= 0 {
+			return nil
+		}
+		p := xpsgo.NewPath(geo)
+		p.Stroke = xpsgo.SolidBrush(unpremultiplyRGBA(paint.Color))
+		p.StrokeThickness = thickness
+		capStyle := xpsCapFromString(options.Cap)
+		p.StrokeStartLineCap = capStyle
+		p.StrokeEndLineCap = capStyle
+		p.StrokeDashCap = capStyle
+		joinStyle, miter := xpsJoinFromOptions(options.Join, options.MiterLimit)
+		p.StrokeLineJoin = joinStyle
+		if miter >= 1 {
+			p.StrokeMiterLimit = miter
+		}
+		if len(options.Dashes) > 0 {
+			if offset, dashes := normalizeDashPattern(options.DashOffset, options.Dashes); len(dashes) > 0 {
+				scaled := make([]float64, len(dashes))
+				for i, v := range dashes {
+					scaled[i] = v / options.Width
+				}
+				if len(scaled)%2 == 1 {
+					scaled = append(scaled, scaled...)
+				}
+				p.StrokeDashArray = scaled
+				if offset != 0 {
+					p.StrokeDashOffset = offset / options.Width
+				}
+			}
+		}
+		if clipGeo != nil {
+			p.Clip = clipGeo
+		}
+		r.appendElement(p)
+		return nil
+	}
+	outline, err := r.geometry.Stroke(path, options)
+	if err != nil {
+		return err
+	}
+	return r.fillGeometry(outline, paint, false, clip, patMatrix, shdMatrix)
+}
+
+// fillGradient 将轴向或径向渐变写入原生XPS渐变画刷，复杂周期、截断或偏心双圆时回退紧致光栅采样
+// 入参: path 页面路径, paint 渐变画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) fillGradient(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shdMatrix Matrix) error {
+	s := paint.Gradient
+	if s == nil || len(s.Stops) == 0 {
+		return nil
+	}
+	extend, _ := strconv.Atoi(s.Extend)
+	if s.Extend == "" {
+		extend = 3
+	}
+	spread := xpsgo.SpreadPad
+	switch s.MapType {
+	case "", "Direct":
+		spread = xpsgo.SpreadPad
+	case "Repeat":
+		spread = xpsgo.SpreadRepeat
+	case "Reflect":
+		spread = xpsgo.SpreadReflect
+	default:
+		return r.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	canNative := s.Sample == nil && extend == 3
+	effStart, effEnd := s.Start, s.End
+	effMat := shdMatrix
+	if canNative && paint.Kind == PaintLinear && s.MapUnit > 0 && (spread == xpsgo.SpreadRepeat || spread == xpsgo.SpreadReflect) {
+		dx, dy := effEnd.X-effStart.X, effEnd.Y-effStart.Y
+		dist := math.Hypot(dx, dy)
+		if dist <= 1e-9 {
+			canNative = false
+		} else if math.Abs(s.MapUnit-dist) > 1e-6 {
+			ratio := s.MapUnit / dist
+			effEnd = Point{X: effStart.X + dx*ratio, Y: effStart.Y + dy*ratio}
+		}
+	}
+	if canNative && paint.Kind == PaintRadial {
+		if s.Eccentricity > 0 && s.Eccentricity < 1 {
+			angle := s.Angle * math.Pi / 180
+			view := TranslationMatrix(s.Start.X, s.Start.Y).
+				Multiply(Matrix{a: math.Cos(angle), b: math.Sin(angle), c: -math.Sin(angle), d: math.Cos(angle)}).
+				Multiply(Matrix{a: 1, d: math.Sqrt(1 - s.Eccentricity*s.Eccentricity)}).
+				Multiply(TranslationMatrix(-s.Start.X, -s.Start.Y))
+			invView, ok := view.Invert()
+			if !ok {
+				canNative = false
+			} else {
+				effEnd.X, effEnd.Y = invView.Transform(effEnd.X, effEnd.Y)
+				effMat = effMat.Multiply(view)
+			}
+		}
+		if min(s.StartRadius, s.EndRadius) > 1e-6 && math.Hypot(effEnd.X-effStart.X, effEnd.Y-effStart.Y) > 1e-6 {
+			canNative = false
+		}
+		if spread != xpsgo.SpreadPad && (min(s.StartRadius, s.EndRadius) > 1e-6 || (s.MapUnit > 0 && math.Abs(s.MapUnit-max(s.StartRadius, s.EndRadius)) > 1e-6)) {
+			canNative = false
+		}
+	}
+	if !canNative {
+		return r.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	stops := make([]xpsgo.GradientStop, 0, len(s.Stops))
+	for _, st := range s.Stops {
+		stops = append(stops, xpsgo.GradientStop{
+			Offset: clampUnit(st.Offset),
+			Color:  xpsgo.SolidBrush(unpremultiplyRGBA(st.Color)).Color,
+		})
+	}
+	brush := buildNativeXPSGradientBrush(paint.Kind, effStart, effEnd, s.StartRadius, s.EndRadius, stops, spread, effMat)
+	if brush == nil {
+		return r.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	gp, err := geometryToGfxPath(path)
+	if err != nil || gp.Empty() {
+		return err
+	}
+	rule := xpsgo.GeometryNonZero
+	if evenOdd {
+		rule = xpsgo.GeometryEvenOdd
+	}
+	geo, err := gfxPathToXPSGeometry(gp, rule)
+	if err != nil || geo == nil || len(geo.Figures) == 0 {
+		return err
+	}
+	var clipGeo *xpsgo.Geometry
+	if clip != nil {
+		b := gp.Bounds()
+		var empty bool
+		clipGeo, empty, err = r.buildClipGeometry(clip, Box{X: b.Min.X, Y: b.Min.Y, W: b.Width(), H: b.Height()})
+		if err != nil || empty {
+			return err
+		}
+	}
+	p := xpsgo.NewPath(geo)
+	p.Fill = brush
+	if clipGeo != nil {
+		p.Clip = clipGeo
+	}
+	r.appendElement(p)
+	return nil
+}
+
+// buildNativeXPSGradientBrush 按OFD渐变几何与矩阵构造XPS原生线性或同心径向渐变画刷
+// 入参: kind 渐变类型, start 起点或起始圆心, end 终点或结束圆心, r0 起始半径, r1 结束半径, stops XPS色标, spread 延展模式, m 局部到页面毫米变换矩阵
+// 返回: *xpsgo.Brush XPS渐变画刷
+func buildNativeXPSGradientBrush(kind PaintKind, start, end Point, r0, r1 float64, stops []xpsgo.GradientStop, spread xpsgo.SpreadMethod, m Matrix) *xpsgo.Brush {
+	if len(stops) == 0 {
+		return nil
+	}
+	if len(stops) == 1 {
+		return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: 1, Color: stops[0].Color}
+	}
+	u := codecxps.UnitPerMM
+	toXPS := func(pt Point) xpsgo.Point {
+		tx, ty := m.Transform(pt.X, pt.Y)
+		return xpsgo.Point{X: tx * u, Y: ty * u}
+	}
+	xpsMat := xpsgo.Matrix{A: m.a * u, B: m.b * u, C: m.c * u, D: m.d * u, E: m.e * u, F: m.f * u}
+	if kind == PaintLinear {
+		var b *xpsgo.Brush
+		if matrixIsSimilarity(m) {
+			b = xpsgo.LinearGradientBrush(toXPS(start), toXPS(end), stops)
+		} else {
+			b = xpsgo.LinearGradientBrush(xpsgo.Point{X: start.X, Y: start.Y}, xpsgo.Point{X: end.X, Y: end.Y}, stops)
+			b.Transform = &xpsMat
+		}
+		b.SpreadMethod = spread
+		return b
+	}
+	c0, c1 := start, end
+	if r0 > r1 {
+		c0, c1 = c1, c0
+		r0, r1 = r1, r0
+		rev := make([]xpsgo.GradientStop, len(stops))
+		for i, st := range stops {
+			rev[len(stops)-1-i] = xpsgo.GradientStop{Offset: clampUnit(1.0 - st.Offset), Color: st.Color}
+		}
+		stops = rev
+	}
+	if r1 <= 1e-6 {
+		return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: 1, Color: stops[len(stops)-1].Color}
+	}
+	if r0 > 1e-6 {
+		if math.Hypot(c1.X-c0.X, c1.Y-c0.Y) > 1e-6 {
+			return nil
+		}
+		r0Ratio := clampUnit(r0 / r1)
+		remapped := make([]xpsgo.GradientStop, 0, len(stops)+1)
+		remapped = append(remapped, xpsgo.GradientStop{Offset: 0, Color: stops[0].Color})
+		for _, st := range stops {
+			remapped = append(remapped, xpsgo.GradientStop{
+				Offset: clampUnit(r0Ratio + st.Offset*(1.0-r0Ratio)),
+				Color:  st.Color,
+			})
+		}
+		stops = remapped
+	}
+	axisAligned := math.Abs(m.b) <= 1e-9 && math.Abs(m.c) <= 1e-9 && m.a > 0 && m.d > 0
+	var b *xpsgo.Brush
+	if axisAligned {
+		sx := math.Hypot(m.a, m.b) * u
+		sy := math.Hypot(m.c, m.d) * u
+		b = xpsgo.RadialGradientBrush(toXPS(c1), toXPS(c0), max(1e-6, r1*sx), max(1e-6, r1*sy), stops)
+	} else {
+		rad := max(1e-6, r1)
+		b = xpsgo.RadialGradientBrush(xpsgo.Point{X: c1.X, Y: c1.Y}, xpsgo.Point{X: c0.X, Y: c0.Y}, rad, rad, stops)
+		b.Transform = &xpsMat
+	}
+	b.SpreadMethod = spread
+	return b
+}
+
+// fillRasterizedShading 使用光栅后端局部采样复杂渐变或网格为XPS图像画刷
+// 入参: path 填充路径, paint 渐变或网格画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变矩阵
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) fillRasterizedShading(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shdMatrix Matrix) error {
+	backend := r.renderer.internalRasterBackend()
+	if backend == nil {
+		return fmt.Errorf("xps shading raster: %w", ErrBackendUnavailable)
+	}
+	workPath := path
+	if clip != nil {
+		var err error
+		if evenOdd {
+			workPath, err = r.geometry.Normalize(workPath, true)
+			if err != nil {
+				return err
+			}
+			evenOdd = false
+		}
+		workPath, err = clipGeometry(r.geometry, workPath, clip)
+		if err != nil || len(workPath) == 0 {
+			return err
+		}
+	}
+	box, err := r.geometry.Bounds(workPath)
+	if err != nil || !rasterPositive(box.W) || !rasterPositive(box.H) {
+		return err
+	}
+	dpi := max(r.renderer.dpi, 150.0)
+	maxSide := 2048.0
+	if wPx, hPx := box.W*dpi/25.4, box.H*dpi/25.4; wPx > maxSide || hPx > maxSide {
+		dpi *= maxSide / max(wPx, hPx)
+	}
+	shift := TranslationMatrix(-box.X, -box.Y)
+	localPath, err := r.geometry.Transform(workPath, shift)
+	if err != nil {
+		return err
+	}
+	compiler := &semanticCompiler{renderer: r.renderer, geometry: r.geometry, page: &RasterPage{Width: box.W, Height: box.H, DPI: dpi}}
+	if err := compiler.command(localPath, paint, evenOdd, nil, shift.Multiply(shdMatrix), nil); err != nil {
+		return err
+	}
+	img, err := backend.Render(r.ctx, compiler.page)
+	if err != nil {
+		return err
+	}
+	bounds := img.Bounds()
+	if bounds.Empty() {
+		return nil
+	}
+	placed := TranslationMatrix(box.X, box.Y).Multiply(Matrix{a: box.W / float64(bounds.Dx()), d: box.H / float64(bounds.Dy())})
+	return r.emitImage(img, placed, nil)
+}
+
+// fillPattern 在裁剪路径内展开OFD底纹单元并输出至XPS页面
+// 入参: path 填充区域, evenOdd 是否奇偶规则, clip 可选裁剪, pattern 底纹定义, object 对象原点矩阵
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) fillPattern(path GeometryPath, evenOdd bool, clip *GeometryPath, pattern *PatternPaint, object Matrix) error {
+	if pattern == nil || pattern.Width <= 0 || pattern.Height <= 0 || pattern.CellContent.empty() {
+		return nil
+	}
+	if r.patternReferences[pattern.Pattern] {
+		return nil
+	}
+	xstep, ystep := pattern.XStep, pattern.YStep
+	if xstep <= 0 {
+		xstep = pattern.Width
+	}
+	if ystep <= 0 {
+		ystep = pattern.Height
+	}
+	if xstep <= 0 || ystep <= 0 {
+		return fmt.Errorf("invalid pattern cell size")
+	}
+	area := path
+	var err error
+	if evenOdd {
+		area, err = r.geometry.Normalize(area, true)
+		if err != nil {
+			return err
+		}
+	}
+	if clip != nil {
+		area, err = clipGeometry(r.geometry, area, clip)
+		if err != nil || len(area) == 0 {
+			return err
+		}
+	}
+	matrix := NewMatrix(pattern.CTM)
+	if pattern.RelativeTo != "Page" {
+		matrix = object.Multiply(matrix)
+	} else if r.patternPage != nil {
+		matrix = r.patternPage.Multiply(matrix)
+	}
+	inverse, ok := matrix.Invert()
+	if !ok {
+		return fmt.Errorf("invalid pattern transform")
+	}
+	box, err := r.geometry.Bounds(area)
+	if err != nil {
+		return err
+	}
+	box = inverse.TransformBox(box)
+	startXF := math.Floor((box.X-pattern.Width)/xstep) - 1
+	endXF := math.Ceil((box.X+box.W)/xstep) + 1
+	startYF := math.Floor((box.Y-pattern.Height)/ystep) - 1
+	endYF := math.Ceil((box.Y+box.H)/ystep) + 1
+	if !finite(startXF) || !finite(endXF) || !finite(startYF) || !finite(endYF) {
+		return fmt.Errorf("invalid pattern bounds")
+	}
+	countX, countY := endXF-startXF+1, endYF-startYF+1
+	if countX <= 0 || countY <= 0 {
+		return nil
+	}
+	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
+		return fmt.Errorf("pattern tile count exceeds limit")
+	}
+	patternAlpha := fillAlphaByte(pattern.Alpha)
+	if patternAlpha == 0 {
+		return nil
+	}
+	if patternAlpha < 255 {
+		if r.BeginTransparencyGroup(patternAlpha) {
+			defer r.EndTransparencyGroup()
+		}
+	}
+	if r.patternReferences == nil {
+		r.patternReferences = make(map[*Pattern]bool)
+	}
+	r.patternReferences[pattern.Pattern] = true
+	prevPattern := r.pattern
+	r.pattern = true
+	defer func() {
+		r.pattern = prevPattern
+		delete(r.patternReferences, pattern.Pattern)
+	}()
+	cellClip := geometryRectangle(Box{W: pattern.Width, H: pattern.Height})
+	for x, endX := int(startXF), int(endXF); x <= endX; x++ {
+		for y, endY := int(startYF), int(endYF); y <= endY; y++ {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			tile := matrix.Multiply(TranslationMatrix(float64(x)*xstep, float64(y)*ystep))
+			if x%2 != 0 && (pattern.ReflectMethod == "Column" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: -1, d: 1, e: pattern.Width})
+			}
+			if y%2 != 0 && (pattern.ReflectMethod == "Row" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
+			}
+			tileClip, err := r.geometry.Transform(cellClip, tile)
+			if err != nil {
+				return err
+			}
+			combinedClip, err := clipGeometry(r.geometry, tileClip, &area)
+			if err != nil || len(combinedClip) == 0 {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			for obj := range pattern.CellContent.objects() {
+				copyObj := obj
+				if err := r.renderer.WalkObjectContext(r.ctx, &copyObj, RenderState{Parent: &tile, BoundaryInCTM: true, Clip: &combinedClip}, r); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// drawImageObject 将OFD图像对象与可选边框写入XPS页面，保留PNG/JPEG零重编码直通
+// 入参: object 图像对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) drawImageObject(object ImageObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible || object.Alpha != nil && *object.Alpha == 0 {
+		return nil
+	}
+	box, _ := ParseBox(object.Boundary)
+	local := NewMatrix(object.CTM)
+	if object.CTM == "" {
+		local = Matrix{a: box.W, d: box.H}
+	}
+	matrix, _ := renderObjectMatrix(object.Boundary, local, state)
+	clip, err := r.renderer.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	if err != nil {
+		return err
+	}
+	var border PathObject
+	hasBorder := object.Border != nil
+	if hasBorder {
+		border = imageBorderObject(object, box)
+		if border.LineWidth == 0 {
+			hasBorder = false
+		}
+	}
+	useGroup := hasBorder && object.Alpha != nil && clampColor(*object.Alpha) < 255
+	imgAlpha := object.Alpha
+	if useGroup {
+		if r.BeginTransparencyGroup(uint8(clampColor(*object.Alpha))) {
+			defer r.EndTransparencyGroup()
+			imgAlpha = nil
+			border.Alpha = nil
+		}
+	}
+	if clip == nil || len(*clip) > 0 {
+		img, _, _, err := r.renderer.imageObjectWithEffects(object, imgAlpha)
+		if err != nil {
+			return err
+		}
+		bounds := img.Bounds()
+		if !bounds.Empty() {
+			placed := matrix.Multiply(Matrix{a: 1 / float64(bounds.Dx()), d: 1 / float64(bounds.Dy())})
+			if err := r.emitImage(img, placed, clip); err != nil {
+				return err
+			}
+		}
+	}
+	if hasBorder {
+		borderClip, err := r.renderer.imageBorderClip(object.Clips, object.Boundary, local, state)
+		if err != nil {
+			return err
+		}
+		origin, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+		border.Boundary = ""
+		return r.drawPathObject(border, RenderState{Parent: &origin, BoundaryInCTM: true, Clip: borderClip})
+	}
+	return nil
+}
+
+// drawTextObject 将OFD文字对象优先编码为原生可搜索XPS Glyphs元素，复杂字形或样式回退矢量路径
+// 入参: object 文字对象, state 继承状态
+// 返回: error 渲染或编码错误
+func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) error {
+	if object.Visible != nil && !*object.Visible {
+		return nil
+	}
+	shouldFill := object.Fill == nil || *object.Fill
+	shouldStroke := object.Stroke != nil && *object.Stroke
+	if !shouldFill && !shouldStroke {
+		return nil
+	}
+	objAlpha := fillAlphaByte(object.Alpha)
+	if objAlpha == 0 {
+		return nil
+	}
+	sizeMM := object.Size
+	if !finite(sizeMM) || sizeMM <= 0 {
+		sizeMM = 3.5
+	}
+	effectiveObj := object
+	effectiveObj.Size = sizeMM
+	hScale := object.HScale
+	if !finite(hScale) || hScale <= 0 {
+		hScale = 1
+	}
+	effectiveObj.HScale = hScale
+	localCTM := NewMatrix(object.CTM)
+	matrix, linear := renderObjectMatrix(object.Boundary, localCTM, state)
+	clip, err := r.renderer.objectGeometryClip(object.Clips, object.Boundary, localCTM, state)
+	if err != nil {
+		return err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	useGroup := shouldFill && shouldStroke && objAlpha < 255
+	styleObj := object.pathStyle()
+	if useGroup {
+		styleObj.Alpha = nil
+	}
+	compiler := &semanticCompiler{renderer: r.renderer, geometry: r.geometry}
+	style := compiler.objectStyle(styleObj, state.Defaults, linear)
+	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+	fillPaint := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
+	if style.fill != nil {
+		fillPaint, err = r.renderer.ResolvePaint(style.fill)
+		if err != nil {
+			return err
+		}
+	}
+	var strokePaint Paint
+	if shouldStroke {
+		strokePaint, err = r.renderer.ResolvePaint(style.stroke)
+		if err != nil {
+			return err
+		}
+	}
+	if useGroup && (!paintVisible(fillPaint) || !paintVisible(strokePaint)) {
+		useGroup = false
+		style = compiler.objectStyle(object.pathStyle(), state.Defaults, linear)
+		fillPaint = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+		if style.fill != nil {
+			fillPaint, err = r.renderer.ResolvePaint(style.fill)
+			if err != nil {
+				return err
+			}
+		}
+		if shouldStroke {
+			strokePaint, err = r.renderer.ResolvePaint(style.stroke)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	prepared, err := r.renderer.PrepareFont(object.Font)
+	if err != nil {
+		return err
+	}
+	var metrics FontMetrics
+	var fauxBold, fauxItalic float64
+	if len(prepared.Data) > 0 {
+		metrics, err = r.renderer.preparedMetrics(prepared)
+		if err != nil {
+			return err
+		}
+		def := r.renderer.fontDefinition(object.Font)
+		bold := object.Weight >= 700
+		italic := object.Italic
+		if def != nil {
+			if bold && basefont.NoSyntheticBold(def.FontName, def.FamilyName) {
+				bold = false
+			}
+			if def.Bold {
+				bold = true
+			}
+			if def.Italic {
+				italic = true
+			}
+		}
+		if bold && !preparedFontBold(prepared, metrics) {
+			fauxBold = 0.015
+		}
+		if italic && !preparedFontItalic(prepared, metrics) {
+			fauxItalic = 0.3
+		}
+		ascent, _, _ := metrics.VerticalMetrics()
+		unit := sizeMM / float64(metrics.UnitsPerEm())
+		effectiveObj.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
+	}
+	if !r.pattern && r.renderer.OnPageText != nil {
+		if positioned, posErr := r.renderer.positionText(effectiveObj, state, false); posErr == nil && positioned.Run.Text != "" {
+			r.text.Runs = append(r.text.Runs, positioned.Run)
+		}
+	}
+	if useGroup {
+		if r.BeginTransparencyGroup(objAlpha) {
+			defer r.EndTransparencyGroup()
+		}
+	}
+	if shouldFill && !shouldStroke && fillPaint.Kind == PaintSolid && fillPaint.Color.A > 0 && object.CharDirection == 0 && len(prepared.Data) > 0 && metrics != nil {
+		transforms := r.renderer.textObjectGlyphTransforms(object.Font, effectiveObj)
+		if r.emitNativeXPSText(effectiveObj, object.Font, prepared, metrics, transforms, sizeMM, hScale, matrix, linear, fauxBold, fauxItalic, fillPaint.Color, clip) {
+			return r.session.err
+		}
+		if r.session.err != nil {
+			return r.session.err
+		}
+	}
+	positioned, err := r.renderer.positionText(effectiveObj, state, false)
+	if err != nil {
+		return err
+	}
+	nonUniform := shouldStroke && !matrixIsSimilarity(linear)
+	var invLinear Matrix
+	if nonUniform {
+		var ok bool
+		invLinear, ok = linear.Invert()
+		if !ok {
+			nonUniform = false
+		}
+	}
+	for _, g := range positioned.Glyphs {
+		if len(g.Path) == 0 {
+			continue
+		}
+		if shouldFill && paintVisible(fillPaint) {
+			if err := r.fillGeometry(g.Path, fillPaint, false, positioned.Clip, shading, shading); err != nil {
+				return err
+			}
+		}
+		if shouldStroke && paintVisible(strokePaint) {
+			if nonUniform {
+				localGlyph, err := r.geometry.Transform(g.Path, invLinear)
+				if err != nil {
+					return err
+				}
+				outline, err := r.geometry.Stroke(localGlyph, style.localOptions)
+				if err != nil {
+					return err
+				}
+				outline, err = r.geometry.Transform(outline, linear)
+				if err != nil {
+					return err
+				}
+				if err := r.fillGeometry(outline, strokePaint, false, positioned.Clip, shading, shading); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := r.strokeGeometry(g.Path, strokePaint, style.options, positioned.Clip, shading, shading); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // isPackedGlyphRune 判断码点是否落入内部打包字形私用区范围
@@ -79,89 +1204,114 @@ func cleanGlyphText(s string) string {
 }
 
 // xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
-// 入参: r 渲染器, face 字体外观, glyphs 已定位字形列表, gm 字形变换矩阵, fillClip 裁剪路径
+// 入参: r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
 // 返回: bool 是否需要输出裁剪容器
-func xpsTextNeedsClip(r *Renderer, face *canvas.FontFace, glyphs []xpsPositionedGlyph, gm canvas.Matrix, fillClip *canvas.Path) bool {
-	if fillClip == nil {
+func xpsTextNeedsClip(r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
+	if clip == nil {
 		return false
 	}
-	if face.FauxBold > 0 {
+	if fauxBold > 0 {
 		return true
 	}
-	rect, ok := rectangularPath(fillClip)
+	rect, ok := geometryRectangleBounds(*clip)
 	if !ok {
 		return true
 	}
+	if prepared == nil || metrics == nil || len(glyphs) == 0 {
+		return true
+	}
+	gids := make([]uint16, len(glyphs))
+	for i, g := range glyphs {
+		gids[i] = g.gid
+	}
+	outlines, err := r.preparedOutlines(prepared, metrics, gids, sizeMM)
+	if err != nil {
+		return true
+	}
 	const tol = 1e-4
-	rect = canvas.Rect{X0: rect.X0 - tol, Y0: rect.Y0 - tol, X1: rect.X1 + tol, Y1: rect.Y1 + tol}
-	for _, g := range glyphs {
-		cached := r.cachedTextGlyph(face, textGlyph{GlyphID: int(g.gid)})
-		if r.renderError != nil {
-			return true
-		}
-		if cached.path == nil || cached.path.Empty() {
+	minX, minY := rect.X-tol, rect.Y-tol
+	maxX, maxY := rect.X+rect.W+tol, rect.Y+rect.H+tol
+	for i, g := range glyphs {
+		if len(outlines[i]) == 0 {
 			continue
 		}
-		box := cached.bounds.Transform(canvas.Identity.Translate(g.canvasX, g.canvasY).Mul(gm))
-		if !rect.Contains(box) {
+		lb, err := geometry.Bounds(outlines[i])
+		if err != nil {
+			return true
+		}
+		m := TranslationMatrix(g.mmX, g.mmY).Multiply(gm)
+		box := m.TransformBox(lb)
+		if box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY {
 			return true
 		}
 	}
 	return false
 }
 
-// renderOFDText 将OFD文本对象直接编码为原生可搜索可复制的XPS Glyphs元素，遇到不支持情形返回false以回退矢量路径
-// 入参: r 渲染器, face 字体外观, fontID 字体标识, obj 文本对象, transforms 字形映射, pageH 页高, bx 对象边界横坐标, by 对象边界纵坐标, ctm 合并变换, localCTM 局部变换, parentCTM 父变换, boundaryInCTM 边界参与父变换, hScale 水平缩放, useTextMatrix 是否使用文字矩阵, glyphMatrix 字形矩阵, fillRGBA 填充色, fillClip 裁剪路径, view 当前画布视图变换
-// 返回: bool 是否已以原生Glyphs完成输出
-func (pr *xpsPageRenderer) renderOFDText(
-	r *Renderer,
-	face *canvas.FontFace,
-	fontID string,
-	obj TextObject,
-	transforms map[int]textGlyphTransform,
-	pageH, bx, by float64,
-	ctm, localCTM Matrix,
-	parentCTM *Matrix,
-	boundaryInCTM bool,
-	hScale float64,
-	useTextMatrix bool,
-	glyphMatrix canvas.Matrix,
-	fillRGBA color.RGBA,
-	fillClip *canvas.Path,
-	view canvas.Matrix,
-) bool {
-	if pr.err != nil || pr.session.err != nil || face == nil || face.Font == nil || obj.CharDirection != 0 {
-		return pr.err != nil || pr.session.err != nil
+// xpsResolveGlyphID 解析OFD字形对应的唯一字体GID，空白字符缺失时回退空格字形
+// 入参: metrics 字体度量, numGlyphs 字体总字形数, glyph OFD字形描述
+// 返回: uint16 字形编号, bool 是否成功解析
+func xpsResolveGlyphID(metrics FontMetrics, numGlyphs int, glyph textGlyph) (uint16, bool) {
+	if glyph.GlyphID > 0 && glyph.GlyphID <= 0xFFFF && (numGlyphs <= 0 || glyph.GlyphID < numGlyphs) {
+		return uint16(glyph.GlyphID), true
 	}
-	if fillClip != nil && fillClip.Empty() {
+	if glyph.GlyphID < 0 {
+		runes := []rune(glyph.Text)
+		if len(runes) == 1 {
+			if gid := metrics.GlyphIndex(runes[0]); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
+				return gid, true
+			}
+		}
+	}
+	if strings.TrimSpace(glyph.Text) == "" {
+		if spaceID := metrics.GlyphIndex(' '); spaceID != 0 && (numGlyphs <= 0 || int(spaceID) < numGlyphs) {
+			return spaceID, true
+		}
+	}
+	return 0, false
+}
+
+// emitNativeXPSText 将OFD横排纯色文本直接编码为原生可搜索可复制的XPS Glyphs元素，不支持时返回false回退矢量路径
+// 入参: obj 文字对象, fontID 字体标识, prepared 已准备字体, metrics 字体度量, transforms 字形映射, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, linear 线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillRGBA 填充色, clip 页面裁剪路径
+// 返回: bool 是否已以原生Glyphs完成输出
+func (pr *xpsPageRenderer) emitNativeXPSText(
+	obj TextObject,
+	fontID string,
+	prepared *PreparedFont,
+	metrics FontMetrics,
+	transforms map[int]textGlyphTransform,
+	sizeMM, hScale float64,
+	matrix, linear Matrix,
+	fauxBold, fauxItalic float64,
+	fillRGBA color.RGBA,
+	clip *GeometryPath,
+) bool {
+	if pr.session.err != nil {
 		return true
 	}
-	emSizeXPS := face.Size * codecxps.UnitPerMM
+	emSizeXPS := sizeMM * codecxps.UnitPerMM
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return false
 	}
-	exportedFont, ok := pr.session.registerCanvasFont(face.Font)
+	exportedFont, ok := pr.session.registerSFNTData(prepared.Data)
 	if pr.session.err != nil {
-		pr.err = pr.session.err
 		return true
 	}
 	if !ok || exportedFont == nil || exportedFont.resource == nil || exportedFont.resource.UnitsPerEm == 0 {
 		return false
 	}
-	gm := canvas.Identity
-	if useTextMatrix {
-		gm = gm.Mul(glyphMatrix)
+	numGlyphs := 0
+	if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
+		numGlyphs = int(sfnt.SFNT.NumGlyphs())
 	}
+	gm := Matrix{a: linear.a, b: linear.b, c: linear.c, d: linear.d}
 	if hScale != 1 {
-		gm = gm.Scale(hScale, 1)
+		gm = gm.Multiply(Matrix{a: hScale, d: 1})
 	}
-	clipGM := gm
-	if face.FauxItalic != 0 {
-		gm = gm.Mul(canvas.Identity.Shear(face.FauxItalic, 0))
+	if fauxItalic != 0 {
+		gm = gm.Multiply(Matrix{a: 1, c: -fauxItalic, d: 1})
 	}
-	viewLin := canvas.Matrix{{view[0][0], view[0][1], 0}, {view[1][0], view[1][1], 0}}
-	totalGM := viewLin.Mul(gm)
-	xpsLin := xpsgo.Matrix{A: totalGM[0][0], B: -totalGM[1][0], C: -totalGM[0][1], D: totalGM[1][1]}
+	xpsLin := xpsgo.Matrix{A: gm.a, B: gm.b, C: gm.c, D: gm.d}
 	hasLin := !codecxps.IsIdentity(xpsLin)
 	invLin := codecxps.Identity()
 	if hasLin {
@@ -239,7 +1389,7 @@ func (pr *xpsPageRenderer) renderOFDText(
 			Fill:                    xpsgo.SolidBrush(unpremultiplyRGBA(fillRGBA)),
 			OmitDefaultAdvanceWidth: true,
 		}
-		if face.FauxBold > 0 {
+		if fauxBold > 0 {
 			opts.StyleSimulations = xpsgo.StyleSimulationBold
 		}
 		emitOrigin := origin
@@ -249,10 +1399,10 @@ func (pr *xpsPageRenderer) renderOFDText(
 			opts.RenderTransform = &mat
 		}
 		gb := xpsgo.NewGlyphsBuilder(exportedFont.uri, exportedFont.resource, emSizeXPS)
-		glyphsElem, err := gb.BuildClusters(pr.session.ctx, clusters, emitOrigin, opts)
+		glyphsElem, err := gb.BuildClusters(pr.ctx, clusters, emitOrigin, opts)
 		if err != nil || glyphsElem == nil {
-			if pr.session.ctx.Err() != nil {
-				pr.err = pr.session.ctx.Err()
+			if pr.ctx.Err() != nil {
+				pr.session.err = pr.ctx.Err()
 			}
 			return false
 		}
@@ -260,33 +1410,17 @@ func (pr *xpsPageRenderer) renderOFDText(
 		return true
 	}
 	resolveGlyph := func(glyph textGlyph, pos Point) (xpsPositionedGlyph, bool) {
-		var canvasX, canvasY float64
-		if boundaryInCTM && parentCTM != nil {
-			tx, ty := localCTM.Transform(pos.X, pos.Y)
-			tx, ty = parentCTM.Transform(tx+bx, ty+by)
-			canvasX, canvasY = tx, pageH-ty
-		} else {
-			tx, ty := ctm.Transform(pos.X, pos.Y)
-			canvasX, canvasY = tx+bx, pageH-(ty+by)
-		}
-		gid, resolved := r.pdfSingleGlyphID(face, glyph)
+		gid, resolved := xpsResolveGlyphID(metrics, numGlyphs, glyph)
 		if !resolved {
-			if strings.TrimSpace(glyph.Text) == "" {
-				if spaceID := r.canvasGlyphIndex(face.Font, ' '); spaceID != 0 {
-					gid, resolved = spaceID, true
-				}
-			}
-			if !resolved {
-				return xpsPositionedGlyph{}, false
-			}
+			return xpsPositionedGlyph{}, false
 		}
-		dst := view.Dot(canvas.Point{X: canvasX, Y: canvasY})
+		px, py := matrix.Transform(pos.X, pos.Y)
 		pg := xpsPositionedGlyph{
-			gid:     gid,
-			xpsX:    dst.X * codecxps.UnitPerMM,
-			xpsY:    (pr.heightMM - dst.Y) * codecxps.UnitPerMM,
-			canvasX: canvasX,
-			canvasY: canvasY,
+			gid:  gid,
+			xpsX: px * codecxps.UnitPerMM,
+			xpsY: py * codecxps.UnitPerMM,
+			mmX:  px,
+			mmY:  py,
 		}
 		allGlyphs = append(allGlyphs, pg)
 		return pg, true
@@ -299,7 +1433,11 @@ func (pr *xpsPageRenderer) renderOFDText(
 		}
 		if !reverseLoaded {
 			reverseLoaded = true
-			reverseCmap = basefont.ReverseCmap(face.Font.Tables["cmap"])
+			if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
+				reverseCmap = basefont.ReverseCmap(sfnt.Tables["cmap"])
+			} else if tables, err := basefont.FileTables(prepared.Data, 0); err == nil {
+				reverseCmap = basefont.ReverseCmap(tables["cmap"])
+			}
 		}
 		if ch, ok := reverseCmap[gid]; ok && !isPackedGlyphRune(ch) {
 			return string(ch)
@@ -352,7 +1490,7 @@ func (pr *xpsPageRenderer) renderOFDText(
 			return pushSegment(xpsPositionedCluster{text: segText, glyphs: cl.glyphs[start:]})
 		}
 		if tc.Index != "" {
-			glyphs := r.parseIndexGlyphs(tc.Index, fontID)
+			glyphs := pr.renderer.parseIndexGlyphs(tc.Index, fontID)
 			for i, glyph := range glyphs {
 				pg, ok := resolveGlyph(glyph, positioner.Next())
 				if !ok {
@@ -419,8 +1557,12 @@ func (pr *xpsPageRenderer) renderOFDText(
 	if len(elements) == 0 {
 		return true
 	}
-	if xpsTextNeedsClip(r, face, allGlyphs, clipGM, fillClip) {
-		clipGeo, err := canvasPathToXPSGeometry(fillClip, view, pr.heightMM, xpsgo.GeometryNonZero)
+	if xpsTextNeedsClip(pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
+		gp, err := geometryToGfxPath(*clip)
+		if err != nil {
+			return false
+		}
+		clipGeo, err := gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
 		if err != nil {
 			return false
 		}
@@ -437,174 +1579,6 @@ func (pr *xpsPageRenderer) renderOFDText(
 		pr.appendElement(elem)
 	}
 	return true
-}
-
-// RenderText 将canvas.Text输出为可搜索可复制的XPS Glyphs元素，复杂字形或缺失SFNT时回退为矢量路径
-// 入参: text 文字排版结果, m 变换矩阵
-func (r *xpsPageRenderer) RenderText(text *canvas.Text, m canvas.Matrix) {
-	if r.err != nil || r.session.err != nil || text == nil || text.Empty() {
-		if r.err == nil && r.session.err != nil {
-			r.err = r.session.err
-		}
-		return
-	}
-	if !r.canEmitTextAsGlyphs(text) {
-		text.RenderTo(r, m, 0)
-		return
-	}
-	var built []xpsgo.Element
-	ok := true
-	text.WalkSpans(func(x, y float64, span canvas.TextSpan) {
-		if !ok || r.err != nil || r.session.err != nil {
-			return
-		}
-		if !span.IsText() {
-			ok = false
-			return
-		}
-		elem, emitted := r.buildGlyphsSpan(x, y, span, m)
-		if r.session.err != nil {
-			r.err = r.session.err
-			return
-		}
-		if !emitted || elem == nil {
-			ok = false
-			return
-		}
-		built = append(built, elem)
-	})
-	if r.err != nil {
-		return
-	}
-	if !ok {
-		text.RenderTo(r, m, 0)
-		return
-	}
-	text.RenderDecorationsTo(r, m, 0)
-	for _, elem := range built {
-		r.appendElement(elem)
-	}
-}
-
-// canEmitTextAsGlyphs 判断文本块是否适合以原生XPS Glyphs输出
-// 入参: text 文本排版结果
-// 返回: bool 是否全为纯文本Span
-func (r *xpsPageRenderer) canEmitTextAsGlyphs(text *canvas.Text) bool {
-	if text.WritingMode != canvas.HorizontalTB {
-		return false
-	}
-	valid := true
-	text.WalkSpans(func(_, _ float64, span canvas.TextSpan) {
-		if !span.IsText() || span.Face == nil || span.Face.Font == nil || len(span.Glyphs) == 0 {
-			valid = false
-		}
-	})
-	return valid
-}
-
-// buildGlyphsSpan 尝试将单个横排纯色文本Span通过RegisterDeferredFont和GlyphsBuilder构建为原生XPS Glyphs
-// 入参: x Span局部横坐标, y Span局部纵坐标, span 文本片段, m 变换矩阵
-// 返回: xpsgo.Element 字形元素, bool 是否成功构建
-func (r *xpsPageRenderer) buildGlyphsSpan(x, y float64, span canvas.TextSpan, m canvas.Matrix) (xpsgo.Element, bool) {
-	if span.Face == nil || span.Face.Font == nil || len(span.Glyphs) == 0 {
-		return nil, false
-	}
-	if span.Face.Fill.Gradient != nil || span.Face.Fill.Pattern != nil || span.Face.Fill.Color.A == 0 {
-		return nil, false
-	}
-	emSizeXPS := span.Face.Size * codecxps.UnitPerMM
-	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
-		return nil, false
-	}
-	exportedFont, ok := r.session.registerCanvasFont(span.Face.Font)
-	if !ok || exportedFont == nil || exportedFont.resource == nil || exportedFont.resource.UnitsPerEm == 0 {
-		return nil, false
-	}
-	upem := float64(exportedFont.resource.UnitsPerEm)
-	hasAnyText := false
-	cleanedTexts := make([]string, len(span.Glyphs))
-	for i, g := range span.Glyphs {
-		cleanedTexts[i] = cleanGlyphText(g.Text)
-		if cleanedTexts[i] != "" {
-			hasAnyText = true
-		}
-	}
-	clusters := make([]xpsgo.GlyphBuildCluster, 0, len(span.Glyphs))
-	for i, g := range span.Glyphs {
-		adv := float64(g.XAdvance) * 100.0 / upem
-		uOff := float64(g.XOffset) * 100.0 / upem
-		vOff := float64(g.YOffset) * 100.0 / upem
-		hasU := math.Abs(uOff) > 1e-4
-		if !hasU {
-			uOff = 0
-		}
-		hasV := math.Abs(vOff) > 1e-4
-		if !hasV {
-			vOff = 0
-		}
-		item := xpsgo.GlyphBuildItem{
-			GlyphID:         g.ID,
-			AdvanceWidth:    adv,
-			HasAdvanceWidth: true,
-			UOffset:         uOff,
-			HasUOffset:      hasU,
-			VOffset:         vOff,
-			HasVOffset:      hasV,
-		}
-		txt := cleanedTexts[i]
-		if hasAnyText && txt == "" {
-			txt = " "
-		}
-		clusters = append(clusters, xpsgo.GlyphBuildCluster{
-			Text:   txt,
-			Glyphs: []xpsgo.GlyphBuildItem{item},
-		})
-	}
-	spanM := m.Translate(x, y)
-	if span.Face.FauxItalic != 0 {
-		spanM = spanM.Shear(span.Face.FauxItalic, 0)
-	}
-	xpsMat := xpsgo.Matrix{
-		A: spanM[0][0],
-		B: -spanM[1][0],
-		C: -spanM[0][1],
-		D: spanM[1][1],
-		E: spanM[0][2] * codecxps.UnitPerMM,
-		F: (r.heightMM - spanM[1][2]) * codecxps.UnitPerMM,
-	}
-	opts := &xpsgo.GlyphsBuildOptions{
-		Fill:                    xpsgo.SolidBrush(unpremultiplyRGBA(span.Face.Fill.Color)),
-		OmitDefaultAdvanceWidth: true,
-	}
-	if span.Face.FauxBold > 0 {
-		opts.StyleSimulations = xpsgo.StyleSimulationBold
-	}
-	origin := xpsgo.Point{X: xpsMat.E, Y: xpsMat.F}
-	linear := xpsgo.Matrix{A: xpsMat.A, B: xpsMat.B, C: xpsMat.C, D: xpsMat.D}
-	if !codecxps.IsIdentity(linear) {
-		origin = xpsgo.Point{}
-		matCopy := xpsMat
-		opts.RenderTransform = &matCopy
-	}
-	gb := xpsgo.NewGlyphsBuilder(exportedFont.uri, exportedFont.resource, emSizeXPS)
-	glyphs, err := gb.BuildClusters(r.session.ctx, clusters, origin, opts)
-	if err != nil || glyphs == nil {
-		if r.session.ctx.Err() != nil {
-			r.err = r.session.ctx.Err()
-		}
-		return nil, false
-	}
-	return glyphs, true
-}
-
-// registerCanvasFont 提取canvas.Font的SFNT数据并按内容哈希去重注册为延迟子集化混淆字体
-// 入参: font canvas字体对象
-// 返回: *xpsExportFont 已注册字体, bool 是否成功
-func (s *xpsStreamSession) registerCanvasFont(font *canvas.Font) (*xpsExportFont, bool) {
-	if font == nil || len(font.Tables) == 0 {
-		return nil, false
-	}
-	return s.registerSFNTData(basefont.SFNTData(font.Tables))
 }
 
 // registerSFNTData 按内容哈希去重注册原始SFNT字体数据为延迟子集化混淆字体
@@ -648,4 +1622,38 @@ func (s *xpsStreamSession) registerSFNTData(data []byte) (*xpsExportFont, bool) 
 	entry := &xpsExportFont{uri: uri, resource: parsed}
 	s.fonts[key] = entry
 	return entry, true
+}
+
+// xpsCapFromString 将OFD线帽字符串映射为XPS LineCap
+// 入参: cap 线帽名
+// 返回: xpsgo.LineCap XPS线帽
+func xpsCapFromString(cap string) xpsgo.LineCap {
+	switch cap {
+	case "Round":
+		return xpsgo.LineCapRound
+	case "Square":
+		return xpsgo.LineCapSquare
+	default:
+		return xpsgo.LineCapFlat
+	}
+}
+
+// xpsJoinFromOptions 将OFD线段连接与斜接上限映射为XPS LineJoin与有效MiterLimit
+// 入参: join 连接样式名, limit 斜接上限
+// 返回: xpsgo.LineJoin XPS连接样式, float64 斜接上限
+func xpsJoinFromOptions(join string, limit float64) (xpsgo.LineJoin, float64) {
+	switch join {
+	case "Round":
+		return xpsgo.LineJoinRound, 0
+	case "Bevel":
+		return xpsgo.LineJoinBevel, 0
+	default:
+		if limit > 0 && limit < 1 {
+			return xpsgo.LineJoinBevel, 0
+		}
+		if limit <= 0 {
+			limit = 10
+		}
+		return xpsgo.LineJoinMiter, limit
+	}
 }
