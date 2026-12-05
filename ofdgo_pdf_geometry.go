@@ -24,7 +24,6 @@ import (
 	"reflect"
 	"strconv"
 
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -42,19 +41,82 @@ type pdfClipPath struct {
 	path *[1]PathObject
 }
 
-// pdfGeometryPath 转换PDF路径并衔接OFD几何类型
+// pdfGeometryPath 直接转换PDF路径坐标，不经文本编码或曲线展平
 // 入参: ctx 取消Context, source PDF路径, matrix 坐标变换
 // 返回: GeometryPath 独立几何路径, error 指令、坐标或取消错误
 func pdfGeometryPath(ctx context.Context, source pdfgo.Path, matrix pdfgo.Matrix) (GeometryPath, error) {
-	path, err := codecpdf.GeometryPath(ctx, source, matrix)
-	return fromBaseGeomPath(path), err
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path := make(GeometryPath, len(source.Segments))
+	for i, segment := range source.Segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var count int
+		switch segment.Operator {
+		case "M":
+			path[i].Verb, count = GeometryMove, 1
+		case "L":
+			path[i].Verb, count = GeometryLine, 1
+		case "B":
+			path[i].Verb, count = GeometryCubic, 3
+		case "C":
+			path[i].Verb = GeometryClose
+		default:
+			return nil, fmt.Errorf("invalid PDF path operator %q", segment.Operator)
+		}
+		if len(segment.Points) != count {
+			return nil, fmt.Errorf("invalid PDF path operands for %s", segment.Operator)
+		}
+		var points [3]Point
+		for j, point := range segment.Points {
+			point = matrix.Apply(point)
+			points[j] = Point{X: point.X, Y: point.Y}
+		}
+		if count != 0 {
+			path[i].End = points[count-1]
+		}
+		if count == 3 {
+			path[i].Control1, path[i].Control2 = points[0], points[1]
+		}
+	}
+	if err := path.validate(); err != nil {
+		return nil, err
+	}
+	return path, ctx.Err()
 }
 
-// pdfGlyphPath 将OFD字形几何交给PDF路径适配器转换
+// pdfGlyphPath 将字形轮廓变换到PDF页面坐标，二次曲线精确转换为三次曲线
 // 入参: outline 字形轮廓, matrix 字形到页面的变换
 // 返回: pdfgo.Path 页面路径, error 非字体轮廓指令
 func pdfGlyphPath(outline GeometryPath, matrix pdfgo.Matrix) (pdfgo.Path, error) {
-	return codecpdf.GlyphPath(toBaseGeomPath(outline), matrix)
+	path := pdfgo.Path{Segments: make([]pdfgo.Segment, 0, len(outline))}
+	var current, start Point
+	point := func(p Point) pdfgo.Point { return matrix.Apply(pdfgo.Point{X: p.X, Y: p.Y}) }
+	for _, segment := range outline {
+		switch segment.Verb {
+		case GeometryMove:
+			start = segment.End
+			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "M", Points: []pdfgo.Point{point(segment.End)}})
+		case GeometryLine:
+			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "L", Points: []pdfgo.Point{point(segment.End)}})
+		case GeometryQuad:
+			c1 := Point{X: current.X + (segment.Control1.X-current.X)*2/3, Y: current.Y + (segment.Control1.Y-current.Y)*2/3}
+			c2 := Point{X: segment.End.X + (segment.Control1.X-segment.End.X)*2/3, Y: segment.End.Y + (segment.Control1.Y-segment.End.Y)*2/3}
+			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "B", Points: []pdfgo.Point{point(c1), point(c2), point(segment.End)}})
+		case GeometryCubic:
+			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "B", Points: []pdfgo.Point{point(segment.Control1), point(segment.Control2), point(segment.End)}})
+		case GeometryClose:
+			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "C"})
+			current = start
+			continue
+		default:
+			return pdfgo.Path{}, fmt.Errorf("unsupported PDF glyph geometry verb %d", segment.Verb)
+		}
+		current = segment.End
+	}
+	return path, nil
 }
 
 // pdfNumbers 按OFD数值格式序列化坐标
@@ -752,7 +814,7 @@ func (p *pdfImporter) coverageClip(paths []pdfgo.Path, geometry GeometryBackend)
 	}
 	effective := make([]pdfgo.Path, 0, len(paths))
 	for _, path := range paths {
-		if pageBox.W > 0 && pageBox.H > 0 && codecpdf.ClipContainsBoundary(path, p.matrix, basegeom.Box(pageBox)) {
+		if pageBox.W > 0 && pageBox.H > 0 && codecpdf.ClipContainsBoundary(path, p.matrix, pageBox.X, pageBox.Y, pageBox.W, pageBox.H) {
 			continue
 		}
 		effective = append(effective, path)
@@ -814,7 +876,7 @@ func (p *pdfImporter) coverageClip(paths []pdfgo.Path, geometry GeometryBackend)
 		}
 		source := effective[i]
 		curBox := clip.box
-		if curBox.W > 0 && curBox.H > 0 && codecpdf.ClipContainsBoundary(source, p.matrix, basegeom.Box(curBox)) {
+		if curBox.W > 0 && curBox.H > 0 && codecpdf.ClipContainsBoundary(source, p.matrix, curBox.X, curBox.Y, curBox.W, curBox.H) {
 			if len(clip.path) <= (cache.limit-128)/112 {
 				cache.put(prefixKeys[i], clip, 128+len(clip.path)*112)
 			}
@@ -933,11 +995,11 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 			}
 		}
 	}
-	rawBox, err := codecpdf.PathBounds(p.ctx, mark.Path, p.matrix)
+	bx, by, bw, bh, err := codecpdf.PathBounds(p.ctx, mark.Path, p.matrix)
 	if err != nil {
 		return err
 	}
-	box := Box(rawBox)
+	box := Box{X: bx, Y: by, W: bw, H: bh}
 	scale := math.Hypot(p.matrix[0], p.matrix[1])
 	pathMatrix, origin, ctm := p.matrix, box, ""
 	marginScale := scale
@@ -997,7 +1059,7 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 	if err != nil {
 		return err
 	}
-	data, err := codecpdf.PathData(p.ctx, mark.Path, pathMatrix, basegeom.Box(origin))
+	data, err := codecpdf.PathData(p.ctx, mark.Path, pathMatrix, origin.X, origin.Y)
 	if err != nil {
 		return err
 	}
@@ -1043,12 +1105,12 @@ func (p *pdfImporter) clipPath(path pdfgo.Path) (pdfClipPath, error) {
 	if cached, ok := p.clipPaths.get(key); ok {
 		return cached, nil
 	}
-	rawBox, err := codecpdf.PathBounds(p.ctx, path, p.matrix)
+	bx, by, bw, bh, err := codecpdf.PathBounds(p.ctx, path, p.matrix)
 	if err != nil {
 		return pdfClipPath{}, err
 	}
-	box := Box(rawBox)
-	data, err := codecpdf.PathData(p.ctx, path, p.matrix, rawBox)
+	box := Box{X: bx, Y: by, W: bw, H: bh}
+	data, err := codecpdf.PathData(p.ctx, path, p.matrix, box.X, box.Y)
 	if err != nil {
 		return pdfClipPath{}, err
 	}
@@ -1151,7 +1213,7 @@ func (p *pdfImporter) clips(paths []pdfgo.Path, origin Box) (*Clips, error) {
 		if err := p.ctx.Err(); err != nil {
 			return nil, err
 		}
-		if codecpdf.ClipContainsBoundary(path, p.matrix, basegeom.Box(origin)) {
+		if codecpdf.ClipContainsBoundary(path, p.matrix, origin.X, origin.Y, origin.W, origin.H) {
 			continue
 		}
 		if clips == nil {

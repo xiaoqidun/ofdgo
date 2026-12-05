@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"html"
 	"image"
-	"image/color"
 	"image/draw"
 	"image/png"
 	"io"
@@ -868,7 +867,8 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 				for dx := -halfLow; dx <= halfHigh; dx++ {
 					xx := px + dx
 					if xx >= 0 && xx < w {
-						dst.Set(xx, yy, color.Black)
+						off := dst.PixOffset(xx, yy)
+						dst.Pix[off], dst.Pix[off+1], dst.Pix[off+2], dst.Pix[off+3] = 0, 0, 0, 255
 					}
 				}
 			}

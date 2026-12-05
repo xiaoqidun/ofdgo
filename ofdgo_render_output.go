@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"image"
+	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -37,7 +38,6 @@ import (
 
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
-	"golang.org/x/image/draw"
 )
 
 // xmpNamespace 表示XMP元数据命名空间
@@ -390,7 +390,12 @@ func (r *Renderer) RenderToImageContext(ctx context.Context, page *PageContent) 
 	if err != nil {
 		return nil, err
 	}
-	img, err := scene.Render()
+	var img image.Image
+	if cs, ok := scene.(rasterContextScene); ok {
+		img, err = cs.renderContext(ctx)
+	} else {
+		img, err = scene.Render()
+	}
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return nil, cancelErr
 	}

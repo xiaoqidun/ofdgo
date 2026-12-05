@@ -21,7 +21,6 @@ import (
 	"slices"
 
 	"github.com/xiaoqidun/gfxgo"
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -63,7 +62,7 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 	if path.Len() > LinkEdgeLimit {
 		return nil, fmt.Errorf("PDF link region exceeds edge limit")
 	}
-	if _, ok := basegeom.RectangleBounds(linkGeometry(path)); ok {
+	if _, ok := path.Rect(); ok {
 		return nil, nil
 	}
 	path, err = FlattenLink(ctx, path)
@@ -408,32 +407,6 @@ func appendValidLinkQuad(quads [][4]pdfgo.Point, quad [4]pdfgo.Point) [][4]pdfgo
 		}
 	}
 	return append(quads, quad)
-}
-
-// linkGeometry 将gfxgo路径转换为内部基础几何路径，用于矩形判定
-// 入参: path gfxgo路径
-// 返回: basegeom.Path 左上角坐标基础几何路径
-func linkGeometry(path gfxgo.Path) basegeom.Path {
-	if path.Empty() {
-		return nil
-	}
-	curves := path.ToCurves(linkTolerance / 2)
-	result := make(basegeom.Path, 0, curves.Len())
-	for seg := range curves.Segments() {
-		switch seg.Verb {
-		case gfxgo.VerbMove:
-			result = append(result, basegeom.Segment{Verb: basegeom.Move, End: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}})
-		case gfxgo.VerbLine:
-			result = append(result, basegeom.Segment{Verb: basegeom.Line, End: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}})
-		case gfxgo.VerbQuad:
-			result = append(result, basegeom.Segment{Verb: basegeom.Quad, Control1: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}, End: basegeom.Point{X: seg.P1.X, Y: seg.P1.Y}})
-		case gfxgo.VerbCubic:
-			result = append(result, basegeom.Segment{Verb: basegeom.Cubic, Control1: basegeom.Point{X: seg.P0.X, Y: seg.P0.Y}, Control2: basegeom.Point{X: seg.P1.X, Y: seg.P1.Y}, End: basegeom.Point{X: seg.P2.X, Y: seg.P2.Y}})
-		case gfxgo.VerbClose:
-			result = append(result, basegeom.Segment{Verb: basegeom.ClosePath})
-		}
-	}
-	return result
 }
 
 // x 计算非水平边在指定纵坐标处的横坐标

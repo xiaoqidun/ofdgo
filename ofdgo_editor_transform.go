@@ -20,8 +20,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 )
 
 // editorRotation 返回无浮点误差的直角旋转矩阵
@@ -88,7 +86,7 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 	if clips := editorObjectClips(&object); *clips != nil && !(*clips).usesObjectMatrix() {
 		*clips = transformObjectClips(*clips, local)
 	}
-	if !basegeom.AxisAligned(basegeom.MatrixFromValues(matrix.Values())) && before.W > 0 && before.H > 0 {
+	if !matrixAxisAligned(matrix) && before.W > 0 && before.H > 0 {
 		clips := editorObjectClips(&object)
 		if *clips == nil {
 			*clips = &Clips{}
@@ -396,7 +394,7 @@ func (obj TextObject) ResizeTextFrame(offset, width float64) (TextObject, error)
 	if err != nil {
 		return TextObject{}, err
 	}
-	if !basegeom.AxisAligned(basegeom.MatrixFromValues(NewMatrix(obj.CTM).Values())) {
+	if !matrixAxisAligned(NewMatrix(obj.CTM)) {
 		return TextObject{}, fmt.Errorf("text frame resizing requires an axis-aligned transform")
 	}
 	if !finite(offset) || !finite(width) || width <= 0 {

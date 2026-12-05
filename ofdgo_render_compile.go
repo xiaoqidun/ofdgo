@@ -732,11 +732,17 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	if !shouldFill && !shouldStroke && !needText {
 		return nil
 	}
-	positioned, err := c.renderer.positionText(object, state, c.textOnly && c.renderer.textContentOnly)
+	mode := textPosGlyphsOnly
+	if c.textOnly && c.renderer.textContentOnly {
+		mode = textPosContentOnly
+	} else if c.textOnly || c.measure || needText {
+		mode = textPosFull
+	}
+	positioned, err := c.renderer.positionText(object, state, mode)
 	if err != nil {
 		return err
 	}
-	if !c.pattern && positioned.Run.Text != "" {
+	if needText && positioned.Run.Text != "" {
 		c.text.Runs = append(c.text.Runs, positioned.Run)
 	}
 	if c.textOnly || !shouldFill && !shouldStroke {

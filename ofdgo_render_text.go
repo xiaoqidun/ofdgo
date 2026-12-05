@@ -22,6 +22,16 @@ import (
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
+// 文字定位模式：完整度量与字形、仅绘制字形、仅提取原文
+const (
+	textPosFull textPositionMode = iota
+	textPosGlyphsOnly
+	textPosContentOnly
+)
+
+// textPositionMode 控制文字定位是否计算字符包围盒和选区跨度
+type textPositionMode uint8
+
 // PositionedGlyph 保存页面坐标字形与对应原文区间
 type PositionedGlyph struct {
 	Path       GeometryPath
@@ -37,12 +47,13 @@ type PositionedText struct {
 	Matrix Matrix
 }
 
-// glyphOutlineKey 区分字体、字形与毫米字号
+// glyphOutlineKey 区分字体、字形、毫米字号与伪粗体状态
 type glyphOutlineKey struct {
 	digest [32]byte
 	font   *PreparedFont
 	glyph  uint16
 	size   float64
+	bold   bool
 }
 
 // renderObjectMatrix 统一边界、局部变换与父变换的组合顺序
@@ -125,22 +136,26 @@ func preparedFontItalic(prepared *PreparedFont, metrics FontMetrics) bool {
 // 入参: object 文字对象, state 继承状态
 // 返回: *PositionedText 定位结果, error 字体或几何错误
 func (r *Renderer) PositionText(object TextObject, state RenderState) (*PositionedText, error) {
-	return r.positionText(object, state, false)
+	return r.positionText(object, state, textPosFull)
 }
 
-// positionText 提取原文，按需计算字形与搜索范围
-// 入参: object 文字对象, state 继承状态, contentOnly 仅提取原文
+// positionText 提取原文，按需计算字形轮廓与搜索范围
+// 入参: object 文字对象, state 继承状态, mode 定位模式
 // 返回: *PositionedText 定位结果, error 字体或几何错误
-func (r *Renderer) positionText(object TextObject, state RenderState, contentOnly bool) (*PositionedText, error) {
+func (r *Renderer) positionText(object TextObject, state RenderState, mode textPositionMode) (*PositionedText, error) {
 	size := object.Size
 	if !finite(size) || size <= 0 {
 		size = 3.5
 	}
 	effectiveObj := object
 	effectiveObj.Size = size
-	result := &PositionedText{Run: TextRun{ID: object.ID, Text: effectiveObj.Text()}}
-	if !contentOnly {
-		result.Run.Boxes = make([]Box, len([]rune(result.Run.Text)))
+	result := &PositionedText{}
+	needMetrics := mode == textPosFull
+	if mode != textPosGlyphsOnly {
+		result.Run = TextRun{ID: object.ID, Text: effectiveObj.Text()}
+		if needMetrics {
+			result.Run.Boxes = make([]Box, len([]rune(result.Run.Text)))
+		}
 	}
 	if state.Hidden || object.Visible != nil && !*object.Visible {
 		return result, nil
@@ -166,7 +181,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 		return nil, err
 	}
 	if len(prepared.Data) == 0 {
-		if contentOnly {
+		if !needMetrics {
 			return result, nil
 		}
 		box, _ := ParseBox(object.Boundary)
@@ -217,25 +232,38 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 	origCodes := object.TextCode
 	object.TextCode = textCodeOrigins(origCodes, float64(ascent)*unit)
 	effectiveObj.TextCode = object.TextCode
-	if len(object.TextCode) > 0 && &object.TextCode[0] != &origCodes[0] {
+	if mode != textPosGlyphsOnly && len(object.TextCode) > 0 && &object.TextCode[0] != &origCodes[0] {
 		if text := effectiveObj.Text(); text != result.Run.Text {
 			result.Run.Text = text
-			if !contentOnly {
+			if needMetrics {
 				result.Run.Boxes = make([]Box, len([]rune(text)))
 			}
 		}
 	}
-	if contentOnly {
+	if mode == textPosContentOnly {
 		return result, nil
+	}
+	var isDefaultGeom bool
+	switch geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		isDefaultGeom = true
 	}
 	transforms := r.textObjectGlyphTransforms(id, object)
 	codeOffset, textOffset := 0, 0
 	angle := float64(object.CharDirection) * math.Pi / 180
 	rotate := Matrix{a: math.Cos(angle), b: math.Sin(angle), c: -math.Sin(angle), d: math.Cos(angle)}
 	glyphLinear := Matrix{a: linear.a, b: linear.b, c: linear.c, d: linear.d}.Multiply(rotate)
-	lines := newTextLineScanner(effectiveObj)
+	glyphMat := glyphLinear.Multiply(Matrix{a: horizontal, d: 1})
+	inlineItalic := italic && !needMetrics && isDefaultGeom
+	if inlineItalic {
+		glyphMat = glyphMat.Multiply(Matrix{a: 1, c: -0.3, d: 1})
+	}
+	var lines textLineScanner
+	if needMetrics {
+		lines = newTextLineScanner(effectiveObj)
+	}
 	for _, code := range object.TextCode {
-		if lines.next(code) {
+		if needMetrics && lines.next(code) {
 			textOffset++
 		}
 		runes := textCodeRunes(code.Value)
@@ -243,10 +271,14 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 		var spans [][2]int
 		if code.Index != "" {
 			glyphs = r.parseIndexGlyphs(code.Index, id)
-			spans = indexGlyphSpans(len(glyphs))
+			if needMetrics {
+				spans = indexGlyphSpans(len(glyphs))
+			}
 		} else {
 			glyphs = textCodeGlyphs(runes, transforms, codeOffset)
-			spans = textGlyphSpans(runes, transforms, codeOffset)
+			if needMetrics {
+				spans = textGlyphSpans(runes, transforms, codeOffset)
+			}
 		}
 		ids := make([]uint16, len(glyphs))
 		for i, glyph := range glyphs {
@@ -272,27 +304,50 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 				}
 			}
 			path := paths[i]
-			width := float64(metrics.GlyphAdvance(gid)) * unit
 			origin := positioner.Next()
-			scaleX := horizontal
 			if bold && len(path) > 0 {
-				outline, err := geometry.Stroke(path, StrokeOptions{Width: size * 0.04, Join: "Round", Cap: "Round"})
-				if err != nil {
-					return nil, err
-				}
-				path, err = geometry.Combine(path, outline, GeometryUnion)
-				if err != nil {
-					return nil, err
+				if isDefaultGeom {
+					boldKey := glyphOutlineKey{digest: prepared.digest, glyph: gid, size: size, bold: true}
+					if boldKey.digest == ([32]byte{}) {
+						boldKey.font = prepared
+					}
+					if cached, ok := r.glyphOutlines.get(boldKey); ok {
+						path = cached
+					} else {
+						path, err = gfxBoldGlyphPath(path, size*0.04)
+						if err != nil {
+							return nil, err
+						}
+						r.glyphOutlines.put(boldKey, path, len(path)*96+128)
+					}
+				} else {
+					outline, err := geometry.Stroke(path, StrokeOptions{Width: size * 0.04, Join: "Round", Cap: "Round"})
+					if err != nil {
+						return nil, err
+					}
+					path, err = geometry.Combine(path, outline, GeometryUnion)
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
-			if italic {
+			if italic && !inlineItalic {
 				path, err = geometry.Transform(path, Matrix{a: 1, c: -0.3, d: 1})
 				if err != nil {
 					return nil, err
 				}
 			}
 			x, y := matrix.Transform(origin.X, origin.Y)
-			transform := TranslationMatrix(x, y).Multiply(glyphLinear).Multiply(Matrix{a: scaleX, d: 1})
+			transform := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d, e: x, f: y}
+			placed, err := geometry.Transform(path, transform)
+			if err != nil {
+				return nil, err
+			}
+			if !needMetrics {
+				result.Glyphs = append(result.Glyphs, PositionedGlyph{Path: placed})
+				continue
+			}
+			width := float64(metrics.GlyphAdvance(gid)) * unit
 			bounds := Box{Y: -float64(ascent) * unit, W: width, H: (float64(ascent) + float64(descent)) * unit}
 			if len(path) > 0 {
 				shape, err := geometry.Bounds(path)
@@ -300,10 +355,6 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 					return nil, err
 				}
 				bounds = unionTextBox(bounds, shape)
-			}
-			placed, err := geometry.Transform(path, transform)
-			if err != nil {
-				return nil, err
 			}
 			clipped, err := clipGeometry(geometry, placed, result.Clip)
 			if err != nil {
@@ -324,10 +375,12 @@ func (r *Renderer) positionText(object TextObject, state RenderState, contentOnl
 			result.Glyphs = append(result.Glyphs, item)
 		}
 		codeOffset += len(runes)
-		if code.Index == "" {
-			textOffset += len(runes)
-		} else {
-			textOffset++
+		if needMetrics {
+			if code.Index == "" {
+				textOffset += len(runes)
+			} else {
+				textOffset++
+			}
 		}
 	}
 	return result, nil

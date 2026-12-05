@@ -20,7 +20,6 @@ import (
 	"encoding/binary"
 	"math"
 
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -68,10 +67,10 @@ func ClipPathKey(ctx context.Context, path pdfgo.Path, matrix pdfgo.Matrix) ([32
 }
 
 // ClipContainsBoundary 判断单一矩形裁剪是否完整覆盖对象边界，不近似曲线或斜边
-// 入参: path PDF裁剪路径, matrix 页面变换, boundary OFD对象边界
+// 入参: path PDF裁剪路径, matrix 页面变换, x 左上角X, y 左上角Y, w 宽度, h 高度
 // 返回: bool 是否可由对象边界代替裁剪
-func ClipContainsBoundary(path pdfgo.Path, matrix pdfgo.Matrix, boundary basegeom.Box) bool {
-	if len(path.Text) != 0 || len(path.Segments) < 4 || len(path.Segments) > 6 || !finite(boundary.X) || !finite(boundary.Y) || !finite(boundary.W) || !finite(boundary.H) || boundary.W <= 0 || boundary.H <= 0 {
+func ClipContainsBoundary(path pdfgo.Path, matrix pdfgo.Matrix, x, y, w, h float64) bool {
+	if len(path.Text) != 0 || len(path.Segments) < 4 || len(path.Segments) > 6 || !finite(x) || !finite(y) || !finite(w) || !finite(h) || w <= 0 || h <= 0 {
 		return false
 	}
 	var points [4]pdfgo.Point
@@ -113,5 +112,5 @@ func ClipContainsBoundary(path pdfgo.Path, matrix pdfgo.Matrix, boundary basegeo
 	}
 	left, right := math.Min(a.X, c.X), math.Max(a.X, c.X)
 	top, bottom := math.Min(a.Y, c.Y), math.Max(a.Y, c.Y)
-	return left < right && top < bottom && boundary.X >= left && boundary.Y >= top && boundary.X+boundary.W <= right && boundary.Y+boundary.H <= bottom
+	return left < right && top < bottom && x >= left && y >= top && x+w <= right && y+h <= bottom
 }

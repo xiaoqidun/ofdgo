@@ -21,7 +21,6 @@ import (
 	"strconv"
 
 	"github.com/xiaoqidun/gfxgo"
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 )
 
 // 路径填充区域的交集、并集、差集和异或运算
@@ -69,76 +68,6 @@ type GeometryCurves interface {
 	Curves(path GeometryPath) (GeometryPath, error)
 }
 
-// clipGeometry 将非零填充路径与页面裁剪相交
-// 入参: geometry 几何后端, path 页面路径, clip 页面裁剪
-// 返回: GeometryPath 裁剪路径, error 几何错误
-func clipGeometry(geometry GeometryBackend, path GeometryPath, clip *GeometryPath) (GeometryPath, error) {
-	if clip == nil {
-		return path, nil
-	}
-	if len(*clip) == 0 {
-		return nil, nil
-	}
-	if rect, ok := geometryRectangleBounds(*clip); ok {
-		if bounds, ok := geometryRectangleBounds(path); ok {
-			left, top := max(rect.X, bounds.X), max(rect.Y, bounds.Y)
-			right, bottom := min(rect.X+rect.W, bounds.X+bounds.W), min(rect.Y+rect.H, bounds.Y+bounds.H)
-			if right <= left || bottom <= top {
-				return nil, nil
-			}
-			return geometryRectangle(Box{X: left, Y: top, W: right - left, H: bottom - top}), nil
-		}
-		if err := path.validate(); err != nil {
-			return nil, err
-		}
-		contained := true
-		for _, segment := range path {
-			if segment.Verb == GeometryArc {
-				contained = false
-				break
-			}
-			points := [3]Point{segment.End, segment.Control1, segment.Control2}
-			count := 1
-			if segment.Verb == GeometryQuad {
-				count = 2
-			} else if segment.Verb == GeometryCubic {
-				count = 3
-			} else if segment.Verb == GeometryClose {
-				continue
-			}
-			for _, point := range points[:count] {
-				if point.X < rect.X || point.Y < rect.Y || point.X > rect.X+rect.W || point.Y > rect.Y+rect.H {
-					contained = false
-					break
-				}
-			}
-			if !contained {
-				break
-			}
-		}
-		if contained {
-			return path, nil
-		}
-	}
-	if rect, ok := geometryRectangleBounds(path); ok {
-		bounds, err := geometry.Bounds(*clip)
-		if err != nil {
-			return nil, err
-		}
-		if bounds.X >= rect.X && bounds.Y >= rect.Y && bounds.X+bounds.W <= rect.X+rect.W && bounds.Y+bounds.H <= rect.Y+rect.H {
-			return *clip, nil
-		}
-	}
-	return geometry.Combine(path, *clip, GeometryIntersect)
-}
-
-// validateStrokeOptions 校验描边选项的合法性
-// 入参: options 描边样式
-// 返回: error 参数错误
-func validateStrokeOptions(options StrokeOptions) error {
-	return basegeom.ValidateStroke(basegeom.StrokeOptions(options))
-}
-
 // Geometry 返回当前几何后端，不隐式恢复默认实现
 // 返回: GeometryBackend 几何后端, error 未配置错误
 func (r *Renderer) Geometry() (GeometryBackend, error) {
@@ -172,97 +101,6 @@ func (e *Editor) Geometry() (GeometryBackend, error) {
 	return e.backends.Geometry, nil
 }
 
-// geometryToGfxPath 将页面坐标GeometryPath转换为不可变gfxgo.Path
-// 入参: path 几何路径
-// 返回: gfxgo.Path 矢量路径, error 路径校验错误
-func geometryToGfxPath(path GeometryPath) (gfxgo.Path, error) {
-	if err := path.validate(); err != nil {
-		return gfxgo.Path{}, err
-	}
-	if len(path) == 0 {
-		return gfxgo.Path{}, nil
-	}
-	var b gfxgo.PathBuilder
-	for _, s := range path {
-		switch s.Verb {
-		case GeometryMove:
-			b.MoveTo(gfxgo.Pt(s.End.X, s.End.Y))
-		case GeometryLine:
-			b.LineTo(gfxgo.Pt(s.End.X, s.End.Y))
-		case GeometryQuad:
-			b.QuadTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.End.X, s.End.Y))
-		case GeometryCubic:
-			b.CubicTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.Control2.X, s.Control2.Y), gfxgo.Pt(s.End.X, s.End.Y))
-		case GeometryArc:
-			b.ArcTo(s.RadiusX, s.RadiusY, s.Rotation, s.Large, s.Sweep, gfxgo.Pt(s.End.X, s.End.Y))
-		case GeometryClose:
-			b.Close()
-		default:
-			return gfxgo.Path{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
-		}
-	}
-	return b.Build(), nil
-}
-
-// gfxPathToGeometry 将gfxgo.Path转换为GeometryPath，有理二次弧自动转为高精度三次曲线
-// 入参: path 不可变矢量路径
-// 返回: GeometryPath 几何路径
-func gfxPathToGeometry(path gfxgo.Path) GeometryPath {
-	if path.Empty() {
-		return nil
-	}
-	curves := path.ToCurves(0.001)
-	out := make(GeometryPath, 0, curves.Len())
-	for seg := range curves.Segments() {
-		switch seg.Verb {
-		case gfxgo.VerbMove:
-			out = append(out, GeometrySegment{Verb: GeometryMove, End: Point{X: seg.P0.X, Y: seg.P0.Y}})
-		case gfxgo.VerbLine:
-			out = append(out, GeometrySegment{Verb: GeometryLine, End: Point{X: seg.P0.X, Y: seg.P0.Y}})
-		case gfxgo.VerbQuad:
-			out = append(out, GeometrySegment{Verb: GeometryQuad, Control1: Point{X: seg.P0.X, Y: seg.P0.Y}, End: Point{X: seg.P1.X, Y: seg.P1.Y}})
-		case gfxgo.VerbCubic:
-			out = append(out, GeometrySegment{Verb: GeometryCubic, Control1: Point{X: seg.P0.X, Y: seg.P0.Y}, Control2: Point{X: seg.P1.X, Y: seg.P1.Y}, End: Point{X: seg.P2.X, Y: seg.P2.Y}})
-		case gfxgo.VerbClose:
-			out = append(out, GeometrySegment{Verb: GeometryClose})
-		}
-	}
-	return out
-}
-
-// gfxStrokeStyleFromOptions 将OFD描边参数转换为gfxgo.StrokeStyle
-// 入参: options 公共描边参数
-// 返回: gfxgo.StrokeStyle 引擎描边样式
-func gfxStrokeStyleFromOptions(options StrokeOptions) gfxgo.StrokeStyle {
-	style := gfxgo.StrokeStyle{
-		Width:     options.Width,
-		Cap:       gfxgo.CapButt,
-		Join:      gfxgo.JoinMiter,
-		Tolerance: options.Tolerance,
-	}
-	switch options.Cap {
-	case "Round":
-		style.Cap = gfxgo.CapRound
-	case "Square":
-		style.Cap = gfxgo.CapSquare
-	}
-	switch options.Join {
-	case "Round":
-		style.Join = gfxgo.JoinRound
-	case "Bevel":
-		style.Join = gfxgo.JoinBevel
-	}
-	if options.MiterLimitSet || options.MiterLimit > 0 {
-		style.MiterLimit = new(options.MiterLimit)
-	} else {
-		style.MiterLimit = new(defaultMiterLimit)
-	}
-	if len(options.Dashes) > 0 {
-		style.DashOffset, style.Dashes = normalizeDashPattern(options.DashOffset, options.Dashes)
-	}
-	return style
-}
-
 // Curves 在输出边界将椭圆弧转换为高精度三次贝塞尔曲线，其他指令保持原样
 // 入参: path 页面路径
 // 返回: GeometryPath 贝塞尔路径, error 路径错误
@@ -270,23 +108,43 @@ func (DefaultBackend) Curves(path GeometryPath) (GeometryPath, error) {
 	if err := path.validate(); err != nil {
 		return nil, err
 	}
-	hasArc := false
 	for _, seg := range path {
 		if seg.Verb == GeometryArc {
-			hasArc = true
-			break
+			return path.Curves(0.001)
 		}
 	}
-	if !hasArc {
-		return slices.Clone(path), nil
-	}
-	return path.Curves(0.001)
+	return slices.Clone(path), nil
 }
 
 // Path 解析对象的标准紧缩路径并转换到页面坐标
 // 入参: object 路径对象
 // 返回: GeometryPath 页面路径, error 无效路径错误
 func (b DefaultBackend) Path(object PathObject) (GeometryPath, error) {
+	if object.Boundary == "0 0 1 1" && object.CTM == "" {
+		path, err := ParseGeometryPath(object.AbbreviatedData)
+		if err != nil || len(path) == 0 {
+			return path, err
+		}
+		hasArc := false
+		for _, s := range path {
+			if s.Verb == GeometryArc {
+				hasArc = true
+				break
+			}
+		}
+		if !hasArc {
+			var start Point
+			for i := range path {
+				if path[i].Verb == GeometryMove {
+					start = path[i].End
+				} else if path[i].Verb == GeometryClose {
+					path[i].End = start
+				}
+			}
+			return path, nil
+		}
+		return path.Transform(IdentityMatrix())
+	}
 	return objectGeometryPath(b, object)
 }
 
@@ -369,7 +227,7 @@ func (b DefaultBackend) Region(region *Region, matrix Matrix) (GeometryPath, err
 	if len(path) == 0 {
 		return nil, nil
 	}
-	if basegeom.Equal(matrix.a*matrix.d-matrix.b*matrix.c, 0) {
+	if geometryEqual(matrix.a*matrix.d-matrix.b*matrix.c, 0) {
 		var err error
 		path, err = b.Curves(path)
 		if err != nil {
@@ -383,12 +241,6 @@ func (b DefaultBackend) Region(region *Region, matrix Matrix) (GeometryPath, err
 // 入参: path 页面路径
 // 返回: Box 路径范围, error 无效路径错误
 func (DefaultBackend) Bounds(path GeometryPath) (Box, error) {
-	if err := path.validate(); err != nil {
-		return Box{}, err
-	}
-	if len(path) == 0 {
-		return Box{}, nil
-	}
 	return path.Bounds()
 }
 
@@ -425,12 +277,6 @@ func (DefaultBackend) Normalize(path GeometryPath, evenOdd bool) (GeometryPath, 
 // 入参: left 左路径, right 右路径, operation 运算类型
 // 返回: GeometryPath 结果路径, error 运算错误
 func (DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperation) (GeometryPath, error) {
-	if err := left.validate(); err != nil {
-		return nil, err
-	}
-	if err := right.validate(); err != nil {
-		return nil, err
-	}
 	a, err := geometryToGfxPath(left)
 	if err != nil {
 		return nil, err
@@ -685,7 +531,7 @@ func (b DefaultBackend) clipAreaText(r *Renderer, obj TextObject, drawParam stri
 	clean.Alpha = nil
 	clean.FillColor = nil
 	clean.StrokeColor = nil
-	positioned, err := r.positionText(clean, RenderState{Defaults: r.drawParamDefaults(drawParam, nil), Parent: &parent, BoundaryInCTM: true}, false)
+	positioned, err := r.positionText(clean, RenderState{Defaults: r.drawParamDefaults(drawParam, nil), Parent: &parent, BoundaryInCTM: true}, textPosGlyphsOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -695,7 +541,7 @@ func (b DefaultBackend) clipAreaText(r *Renderer, obj TextObject, drawParam stri
 	var strokeOpts StrokeOptions
 	if shouldStroke {
 		_, linear := renderObjectMatrix(obj.Boundary, local, RenderState{Parent: &parent, BoundaryInCTM: true})
-		c := &semanticCompiler{renderer: r, geometry: b}
+		c := semanticCompiler{renderer: r, geometry: b}
 		style := c.objectStyle(obj.pathStyle(), r.drawParamDefaults(drawParam, nil), linear)
 		strokeOpts = style.options
 	}
@@ -734,4 +580,261 @@ func (b DefaultBackend) clipAreaText(r *Renderer, obj TextObject, drawParam stri
 		return nil, nil
 	}
 	return clipGeometry(b, result, subClip)
+}
+
+// clipGeometry 将非零填充路径与页面裁剪相交
+// 入参: geometry 几何后端, path 页面路径, clip 页面裁剪
+// 返回: GeometryPath 裁剪路径, error 几何错误
+func clipGeometry(geometry GeometryBackend, path GeometryPath, clip *GeometryPath) (GeometryPath, error) {
+	if clip == nil {
+		return path, nil
+	}
+	if len(*clip) == 0 {
+		return nil, nil
+	}
+	if rect, ok := geometryRectangleBounds(*clip); ok {
+		if bounds, ok := geometryRectangleBounds(path); ok {
+			left, top := max(rect.X, bounds.X), max(rect.Y, bounds.Y)
+			right, bottom := min(rect.X+rect.W, bounds.X+bounds.W), min(rect.Y+rect.H, bounds.Y+bounds.H)
+			if right <= left || bottom <= top {
+				return nil, nil
+			}
+			return geometryRectangle(Box{X: left, Y: top, W: right - left, H: bottom - top}), nil
+		}
+		if err := path.validate(); err != nil {
+			return nil, err
+		}
+		if len(path) == 0 {
+			return nil, nil
+		}
+		rectRight, rectBottom := rect.X+rect.W, rect.Y+rect.H
+		contained := true
+		hasArc := false
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, segment := range path {
+			if segment.Verb == GeometryArc {
+				contained = false
+				hasArc = true
+				break
+			}
+			if segment.Verb == GeometryClose {
+				continue
+			}
+			points := [3]Point{segment.End, segment.Control1, segment.Control2}
+			count := 1
+			if segment.Verb == GeometryQuad {
+				count = 2
+			} else if segment.Verb == GeometryCubic {
+				count = 3
+			}
+			for _, point := range points[:count] {
+				if point.X < minX {
+					minX = point.X
+				}
+				if point.X > maxX {
+					maxX = point.X
+				}
+				if point.Y < minY {
+					minY = point.Y
+				}
+				if point.Y > maxY {
+					maxY = point.Y
+				}
+				if contained && (point.X < rect.X || point.Y < rect.Y || point.X > rectRight || point.Y > rectBottom) {
+					contained = false
+				}
+			}
+		}
+		if !hasArc {
+			if contained {
+				return path, nil
+			}
+			if maxX <= rect.X || minX >= rectRight || maxY <= rect.Y || minY >= rectBottom {
+				return nil, nil
+			}
+		}
+	}
+	if rect, ok := geometryRectangleBounds(path); ok {
+		bounds, err := geometry.Bounds(*clip)
+		if err != nil {
+			return nil, err
+		}
+		if bounds.X >= rect.X && bounds.Y >= rect.Y && bounds.X+bounds.W <= rect.X+rect.W && bounds.Y+bounds.H <= rect.Y+rect.H {
+			return *clip, nil
+		}
+	}
+	return geometry.Combine(path, *clip, GeometryIntersect)
+}
+
+// validateStrokeOptions 校验描边选项的合法性
+// 入参: options 描边样式
+// 返回: error 参数错误
+func validateStrokeOptions(options StrokeOptions) error {
+	if !finite(options.Width) || options.Width <= 0 || !finite(options.Tolerance) || options.Tolerance < 0 || !finite(options.DashOffset) || !finite(options.MiterLimit) || options.MiterLimit < 0 {
+		return fmt.Errorf("invalid stroke width or tolerance")
+	}
+	if options.Cap != "" && options.Cap != "Butt" && options.Cap != "Round" && options.Cap != "Square" {
+		return fmt.Errorf("invalid stroke cap %q", options.Cap)
+	}
+	if options.Join != "" && options.Join != "Miter" && options.Join != "Round" && options.Join != "Bevel" {
+		return fmt.Errorf("invalid stroke join %q", options.Join)
+	}
+	for _, dash := range options.Dashes {
+		if !finite(dash) || dash < 0 {
+			return fmt.Errorf("invalid stroke dash")
+		}
+	}
+	return nil
+}
+
+// geometryToGfxPath 单遍校验并将页面坐标GeometryPath转换为不可变gfxgo.Path
+// 入参: path 几何路径
+// 返回: gfxgo.Path 矢量路径, error 路径校验错误
+func geometryToGfxPath(path GeometryPath) (gfxgo.Path, error) {
+	if len(path) == 0 {
+		return gfxgo.Path{}, nil
+	}
+	var b gfxgo.PathBuilder
+	started := false
+	for _, s := range path {
+		switch s.Verb {
+		case GeometryMove:
+			started = true
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			b.MoveTo(gfxgo.Pt(s.End.X, s.End.Y))
+		case GeometryLine:
+			if !started {
+				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			b.LineTo(gfxgo.Pt(s.End.X, s.End.Y))
+		case GeometryQuad:
+			if !started {
+				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
+				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			b.QuadTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.End.X, s.End.Y))
+		case GeometryCubic:
+			if !started {
+				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) || !finite(s.Control2.X) || !finite(s.Control2.Y) {
+				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			b.CubicTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.Control2.X, s.Control2.Y), gfxgo.Pt(s.End.X, s.End.Y))
+		case GeometryArc:
+			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 {
+				return gfxgo.Path{}, fmt.Errorf("invalid arc parameters")
+			}
+			if !started {
+				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			b.ArcTo(s.RadiusX, s.RadiusY, s.Rotation, s.Large, s.Sweep, gfxgo.Pt(s.End.X, s.End.Y))
+		case GeometryClose:
+			if !started {
+				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+			}
+			b.Close()
+		default:
+			return gfxgo.Path{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
+		}
+	}
+	return b.Build(), nil
+}
+
+// gfxPathToGeometry 将gfxgo.Path转换为GeometryPath，有理二次弧自动转为高精度三次曲线
+// 入参: path 不可变矢量路径
+// 返回: GeometryPath 几何路径
+func gfxPathToGeometry(path gfxgo.Path) GeometryPath {
+	if path.Empty() {
+		return nil
+	}
+	curves := path.ToCurves(0.001)
+	out := make(GeometryPath, 0, curves.Len())
+	for seg := range curves.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			out = append(out, GeometrySegment{Verb: GeometryMove, End: Point{X: seg.P0.X, Y: seg.P0.Y}})
+		case gfxgo.VerbLine:
+			out = append(out, GeometrySegment{Verb: GeometryLine, End: Point{X: seg.P0.X, Y: seg.P0.Y}})
+		case gfxgo.VerbQuad:
+			out = append(out, GeometrySegment{Verb: GeometryQuad, Control1: Point{X: seg.P0.X, Y: seg.P0.Y}, End: Point{X: seg.P1.X, Y: seg.P1.Y}})
+		case gfxgo.VerbCubic:
+			out = append(out, GeometrySegment{Verb: GeometryCubic, Control1: Point{X: seg.P0.X, Y: seg.P0.Y}, Control2: Point{X: seg.P1.X, Y: seg.P1.Y}, End: Point{X: seg.P2.X, Y: seg.P2.Y}})
+		case gfxgo.VerbClose:
+			out = append(out, GeometrySegment{Verb: GeometryClose})
+		}
+	}
+	return out
+}
+
+// gfxBoldGlyphPath 直接在gfxgo路径空间内完成伪粗体圆角描边与并集，免去中间路径往返转换
+// 入参: path 原始字形轮廓, width 伪粗体描边宽度
+// 返回: GeometryPath 加粗后的字形轮廓, error 几何错误
+func gfxBoldGlyphPath(path GeometryPath, width float64) (GeometryPath, error) {
+	if !finite(width) || width <= 0 {
+		return nil, fmt.Errorf("invalid stroke width or tolerance")
+	}
+	gp, err := geometryToGfxPath(path)
+	if err != nil || gp.Empty() {
+		return nil, err
+	}
+	tol := max(0.015, width*0.08)
+	outline, err := gfxgo.StrokePath(gp, gfxgo.StrokeStyle{
+		Width:      width,
+		Cap:        gfxgo.CapRound,
+		Join:       gfxgo.JoinRound,
+		MiterLimit: new(defaultMiterLimit),
+		Tolerance:  tol,
+	})
+	if err != nil {
+		return nil, err
+	}
+	res, err := gfxgo.Combine(gp, outline, gfxgo.BoolUnion, tol)
+	if err != nil || res.Empty() {
+		return nil, err
+	}
+	return gfxPathToGeometry(res), nil
+}
+
+// gfxStrokeStyleFromOptions 将OFD描边参数转换为gfxgo.StrokeStyle
+// 入参: options 公共描边参数
+// 返回: gfxgo.StrokeStyle 引擎描边样式
+func gfxStrokeStyleFromOptions(options StrokeOptions) gfxgo.StrokeStyle {
+	style := gfxgo.StrokeStyle{
+		Width:     options.Width,
+		Cap:       gfxgo.CapButt,
+		Join:      gfxgo.JoinMiter,
+		Tolerance: options.Tolerance,
+	}
+	switch options.Cap {
+	case "Round":
+		style.Cap = gfxgo.CapRound
+	case "Square":
+		style.Cap = gfxgo.CapSquare
+	}
+	switch options.Join {
+	case "Round":
+		style.Join = gfxgo.JoinRound
+	case "Bevel":
+		style.Join = gfxgo.JoinBevel
+	}
+	if options.MiterLimitSet || options.MiterLimit > 0 {
+		style.MiterLimit = new(options.MiterLimit)
+	} else {
+		style.MiterLimit = new(defaultMiterLimit)
+	}
+	if len(options.Dashes) > 0 {
+		style.DashOffset, style.Dashes = normalizeDashPattern(options.DashOffset, options.Dashes)
+	}
+	return style
 }

@@ -776,7 +776,14 @@ func (r *Renderer) geometryExtentClip(width, height float64, matrix Matrix, pare
 // 入参: img 图像对象
 // 返回: bool 是否为指针图像
 func isPointerImage(img image.Image) bool {
-	return img != nil && reflect.ValueOf(img).Kind() == reflect.Pointer
+	switch img.(type) {
+	case nil:
+		return false
+	case *image.RGBA, *image.NRGBA, *image.YCbCr, *image.Gray, *image.Paletted, *image.NRGBA64, *image.RGBA64, *image.CMYK, *image.Alpha, *EncodedImage:
+		return true
+	default:
+		return reflect.ValueOf(img).Kind() == reflect.Pointer
+	}
 }
 
 // cachedTransparentEdge 按源图像指针在单页内缓存透明补边结果，避免重复全图扫描

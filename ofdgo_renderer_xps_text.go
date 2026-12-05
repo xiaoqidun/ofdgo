@@ -350,7 +350,7 @@ func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) e
 	if useGroup {
 		styleObj.Alpha = nil
 	}
-	compiler := &semanticCompiler{renderer: r.renderer, geometry: r.geometry}
+	compiler := semanticCompiler{renderer: r.renderer, geometry: r.geometry}
 	style := compiler.objectStyle(styleObj, state.Defaults, linear)
 	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	var fillPaint Paint
@@ -1031,7 +1031,7 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 	if useGroup {
 		styleObj.Alpha = nil
 	}
-	compiler := &semanticCompiler{renderer: r.renderer, geometry: r.geometry}
+	compiler := semanticCompiler{renderer: r.renderer, geometry: r.geometry}
 	style := compiler.objectStyle(styleObj, state.Defaults, linear)
 	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	fillPaint := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
@@ -1101,7 +1101,7 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 		effectiveObj.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
 	}
 	if !r.pattern && r.renderer.OnPageText != nil {
-		if positioned, posErr := r.renderer.positionText(effectiveObj, state, false); posErr == nil && positioned.Run.Text != "" {
+		if positioned, posErr := r.renderer.positionText(effectiveObj, state, textPosFull); posErr == nil && positioned.Run.Text != "" {
 			r.text.Runs = append(r.text.Runs, positioned.Run)
 		}
 	}
@@ -1119,7 +1119,7 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 			return r.session.err
 		}
 	}
-	positioned, err := r.renderer.positionText(effectiveObj, state, false)
+	positioned, err := r.renderer.positionText(effectiveObj, state, textPosGlyphsOnly)
 	if err != nil {
 		return err
 	}
@@ -1293,7 +1293,10 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return false
 	}
-	exportedFont, ok := pr.session.registerSFNTData(prepared.Data)
+	if prepared.digest == ([32]byte{}) {
+		prepared.digest = pr.renderer.fontDigest(prepared.Data)
+	}
+	exportedFont, ok := pr.session.registerSFNTData(prepared.Data, prepared.digest)
 	if pr.session.err != nil {
 		return true
 	}
@@ -1582,9 +1585,9 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 }
 
 // registerSFNTData 按内容哈希去重注册原始SFNT字体数据为延迟子集化混淆字体
-// 入参: data SFNT字体字节
+// 入参: data SFNT字体字节, key 可选预计算SHA-256摘要
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
-func (s *xpsStreamSession) registerSFNTData(data []byte) (*xpsExportFont, bool) {
+func (s *xpsStreamSession) registerSFNTData(data []byte, key [32]byte) (*xpsExportFont, bool) {
 	if len(data) == 0 {
 		return nil, false
 	}
@@ -1592,7 +1595,9 @@ func (s *xpsStreamSession) registerSFNTData(data []byte) (*xpsExportFont, bool) 
 		s.err = err
 		return nil, false
 	}
-	key := sha256.Sum256(data)
+	if key == ([32]byte{}) {
+		key = sha256.Sum256(data)
+	}
 	if existing, ok := s.fonts[key]; ok {
 		return existing, existing != nil
 	}

@@ -1280,7 +1280,7 @@ func (p *pdfRenderer) drawPathObject(object PathObject, state RenderState) error
 	if useGroup {
 		styleObj.Alpha = nil
 	}
-	compiler := &semanticCompiler{renderer: p.renderer, geometry: p.geometry}
+	compiler := semanticCompiler{renderer: p.renderer, geometry: p.geometry}
 	style := compiler.objectStyle(styleObj, state.Defaults, linear)
 	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	var fillPaint Paint
@@ -1876,7 +1876,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 	if useGroup {
 		styleObj.Alpha = nil
 	}
-	compiler := &semanticCompiler{renderer: p.renderer, geometry: p.geometry}
+	compiler := semanticCompiler{renderer: p.renderer, geometry: p.geometry}
 	style := compiler.objectStyle(styleObj, state.Defaults, linear)
 	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	fillPaint := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
@@ -1948,7 +1948,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 		effectiveObj.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
 	}
 	if !p.pattern && p.renderer.OnPageText != nil {
-		if positioned, posErr := p.renderer.positionText(effectiveObj, state, false); posErr == nil && positioned.Run.Text != "" {
+		if positioned, posErr := p.renderer.positionText(effectiveObj, state, textPosFull); posErr == nil && positioned.Run.Text != "" {
 			p.text.Runs = append(p.text.Runs, positioned.Run)
 		}
 	}
@@ -2029,7 +2029,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 		return p.emitNativePDFText(effectiveObj, object.Font, fontSrc, transforms, sizeMM, hScale, matrix, glyphLinear, fauxBold, fauxItalic, fillPaint, strokePaint, shouldFill, shouldStroke, pdfFauxBold, textStyle, clip)
 	}
 	if !invisibleText && objAlpha > 0 {
-		positioned, err := p.renderer.positionText(effectiveObj, state, false)
+		positioned, err := p.renderer.positionText(effectiveObj, state, textPosGlyphsOnly)
 		if err != nil {
 			return err
 		}

@@ -1176,7 +1176,7 @@ func (v *svgPageVisitor) drawPathObject(object PathObject, state RenderState) er
 	if useGroup {
 		styleObj.Alpha = nil
 	}
-	compiler := &semanticCompiler{renderer: v.renderer, geometry: v.geometry}
+	compiler := semanticCompiler{renderer: v.renderer, geometry: v.geometry}
 	style := compiler.objectStyle(styleObj, state.Defaults, linear)
 	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	var fillPaint Paint
@@ -1255,11 +1255,15 @@ func (v *svgPageVisitor) drawTextObject(object TextObject, state RenderState) er
 	if !shouldFill && !shouldStroke && !needText {
 		return nil
 	}
-	positioned, err := v.renderer.positionText(object, state, false)
+	mode := textPosGlyphsOnly
+	if needText {
+		mode = textPosFull
+	}
+	positioned, err := v.renderer.positionText(object, state, mode)
 	if err != nil {
 		return err
 	}
-	if !v.pattern && positioned.Run.Text != "" {
+	if needText && positioned.Run.Text != "" {
 		v.text.Runs = append(v.text.Runs, positioned.Run)
 	}
 	if !shouldFill && !shouldStroke {
@@ -1275,7 +1279,7 @@ func (v *svgPageVisitor) drawTextObject(object TextObject, state RenderState) er
 	if useGroup {
 		styleObj.Alpha = nil
 	}
-	compiler := &semanticCompiler{renderer: v.renderer, geometry: v.geometry}
+	compiler := semanticCompiler{renderer: v.renderer, geometry: v.geometry}
 	style := compiler.objectStyle(styleObj, state.Defaults, linear)
 	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	fill := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}

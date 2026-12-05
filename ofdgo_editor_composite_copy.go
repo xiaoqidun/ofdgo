@@ -20,8 +20,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 )
 
 // CompositeSelection 同一内部容器的独立选区快照，共享不可变字体和图片资源
@@ -402,7 +400,7 @@ func (n *editorCompositeNode) preserveActionRegions(matrix Matrix) (bool, error)
 	if n.object.Type == "ImageObject" && ctm == "" && (matrix.a != 1 || matrix.b != 0 || matrix.c != 0 || matrix.d != 1) {
 		return false, nil
 	}
-	if basegeom.AxisAligned(basegeom.MatrixFromValues(matrix.Values())) {
+	if matrixAxisAligned(matrix) {
 		return true, nil
 	}
 	var targets []*editorXML

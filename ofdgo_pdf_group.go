@@ -24,7 +24,6 @@ import (
 	"math"
 	"reflect"
 
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
@@ -255,7 +254,7 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 		if path.Style.SoftMask != nil || path.Style.BlendMode != "" && path.Style.BlendMode != "Normal" && path.Style.BlendMode != "Compatible" {
 			return &pdfgo.UnsupportedError{Feature: "masked or blended transparent group content"}
 		}
-		data, err := codecpdf.PathData(p.ctx, path.Path, p.matrix, basegeom.Box{})
+		data, err := codecpdf.PathData(p.ctx, path.Path, p.matrix, 0, 0)
 		if err != nil {
 			return err
 		}
@@ -305,7 +304,7 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 						return fmt.Errorf("invalid PDF stroke matrix")
 					}
 					local := pdfImporter{matrix: inverse}
-					data, err = codecpdf.PathData(p.ctx, path.Path, local.matrix, basegeom.Box{})
+					data, err = codecpdf.PathData(p.ctx, path.Path, local.matrix, 0, 0)
 					if err != nil {
 						return err
 					}
@@ -781,7 +780,7 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 		if err != nil {
 			return err
 		}
-		data, err := codecpdf.PathData(p.ctx, mark.Path, identity.matrix, basegeom.Box{})
+		data, err := codecpdf.PathData(p.ctx, mark.Path, identity.matrix, 0, 0)
 		if err != nil {
 			return err
 		}
@@ -797,7 +796,7 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 			if len(clip.Text) != 0 {
 				return &pdfgo.UnsupportedError{Feature: "text-clipped binary mask"}
 			}
-			data, err := codecpdf.PathData(p.ctx, clip, identity.matrix, basegeom.Box{})
+			data, err := codecpdf.PathData(p.ctx, clip, identity.matrix, 0, 0)
 			if err != nil {
 				return err
 			}
