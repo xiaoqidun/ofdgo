@@ -88,15 +88,18 @@ func (h *host) queryVirtualPrinter() virtualPrinterStatus {
 	srv := h.printerServer
 	errText := h.printerError
 	h.printerMu.Unlock()
-	urls := printer.ServiceURLs(cfg.ListenAddress)
+	var urls []string
 	running := srv != nil
 	external := false
 	if srv != nil {
 		urls = srv.URLs()
-	} else if printer.Probe(cfg.ListenAddress) != "" {
-		running = true
-		external = true
-		errText = ""
+	} else {
+		urls = printer.ServiceURLs(cfg.ListenAddress)
+		if printer.Probe(cfg.ListenAddress) != "" {
+			running = true
+			external = true
+			errText = ""
+		}
 	}
 	targetURL := ""
 	if len(urls) > 0 {

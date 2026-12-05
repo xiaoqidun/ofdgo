@@ -52,12 +52,6 @@ const (
 	wsdPortRegistryPrefix      = `SYSTEM\CurrentControlSet\Control\Print\Monitors\WSD Port\Ports\`
 )
 
-// devPropKey 对应Windows devpropdef.h中DEVPROPKEY结构体内存布局
-type devPropKey struct {
-	fmtid windows.GUID
-	pid   uint32
-}
-
 // Windows原生WMI v2与配置管理器动态库句柄及IPP设备属性键
 var (
 	modMI                        = windows.NewLazySystemDLL("mi.dll")
@@ -75,6 +69,12 @@ var (
 		pid:   12,
 	}
 )
+
+// devPropKey 对应Windows devpropdef.h中DEVPROPKEY结构体内存布局
+type devPropKey struct {
+	fmtid windows.GUID
+	pid   uint32
+}
 
 // miApplication 对应mi.h中MI_Application句柄结构体内存布局
 type miApplication struct {

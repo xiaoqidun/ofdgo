@@ -41,6 +41,9 @@ const (
 	pdfWarningPageLimit = 8
 )
 
+// ErrPDFPassword 表示PDF需要正确的用户或所有者密码
+var ErrPDFPassword = errors.New("pdf password required")
+
 // pdfWarningKey 按页码和原始消息聚合重复告警
 type pdfWarningKey struct {
 	page    int
@@ -59,9 +62,6 @@ type pdfWarningState struct {
 	total  int
 	counts []int
 }
-
-// ErrPDFPassword 表示PDF需要正确的用户或所有者密码
-var ErrPDFPassword = errors.New("pdf password required")
 
 // PDFFileSpecification 描述PDF引用的外部文件，不自动访问网络或本地路径
 type PDFFileSpecification struct {
