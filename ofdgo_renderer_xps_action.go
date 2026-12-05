@@ -383,20 +383,47 @@ func gfxPathToXPSGeometry(path gfxgo.Path, rule xpsgo.GeometryFillRule) (*xpsgo.
 	mapPt := func(pt gfxgo.Point) xpsgo.Point {
 		return xpsgo.Point{X: pt.X * codecxps.UnitPerMM, Y: pt.Y * codecxps.UnitPerMM}
 	}
+	var movePt xpsgo.Point
+	pendingMove := false
 	hasFigure := false
+	hasSeg := false
+	commitMove := func() bool {
+		if pendingMove {
+			gb.MoveTo(movePt)
+			pendingMove = false
+			hasFigure = true
+			hasSeg = false
+			return true
+		}
+		return hasFigure
+	}
 	for seg := range curves.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
-			gb.MoveTo(mapPt(seg.P0))
-			hasFigure = true
+			movePt = mapPt(seg.P0)
+			pendingMove = true
+			hasSeg = false
 		case gfxgo.VerbLine:
-			gb.LineTo(mapPt(seg.P0))
+			if commitMove() {
+				gb.LineTo(mapPt(seg.P0))
+				hasSeg = true
+			}
 		case gfxgo.VerbQuad:
-			gb.QuadTo(mapPt(seg.P0), mapPt(seg.P1))
+			if commitMove() {
+				gb.QuadTo(mapPt(seg.P0), mapPt(seg.P1))
+				hasSeg = true
+			}
 		case gfxgo.VerbCubic:
-			gb.CubicTo(mapPt(seg.P0), mapPt(seg.P1), mapPt(seg.P2))
+			if commitMove() {
+				gb.CubicTo(mapPt(seg.P0), mapPt(seg.P1), mapPt(seg.P2))
+				hasSeg = true
+			}
 		case gfxgo.VerbClose:
-			gb.Close()
+			if hasSeg {
+				gb.Close()
+				hasSeg = false
+				pendingMove = true
+			}
 		}
 	}
 	if !hasFigure {
