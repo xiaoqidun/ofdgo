@@ -142,12 +142,8 @@ func (s *Server) resolvePrinterURI(r *http.Request, basePath string) string {
 // 入参: format IPP声明的MIME格式
 // 返回: bool 是否允许接收
 func isAcceptedDocumentFormat(format string) bool {
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "", "application/oxps", "application/vnd.ms-xpsdocument", "application/pdf", "application/ofd", "application/vnd.ofd", "application/pclm", "application/octet-stream":
-		return true
-	default:
-		return false
-	}
+	_, ok := declaredDocumentFormat(format)
+	return ok
 }
 
 // resolveJobID 从IPP属性、URL尾部或job-uri提取作业编号

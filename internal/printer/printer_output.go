@@ -115,7 +115,7 @@ func (s *Server) waitPrepare(prep *jobPrepare) bool {
 	return true
 }
 
-// convertJobToOFD 将接收到的OFD/OXPS/XPS/PDF打印流经ofdgo.Convert校验透传或转换为OFD文件
+// convertJobToOFD 将接收到的OXPS/XPS/PDF/OFD打印流经ofdgo.Convert转换为OFD或校验后无损透传
 // 入参: ctx 转换Context, srcPath 源临时路径, declaredFormat IPP声明格式, dstPath 目标OFD临时路径
 // 返回: int 页数, string 实际源格式, error 转换错误
 func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, dstPath string) (int, string, error) {
@@ -152,19 +152,32 @@ func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, d
 	return report.Pages, report.InputFormat, nil
 }
 
+// declaredDocumentFormat 按统一优先级将IPP声明的MIME格式映射为ofdgo格式标识，空串与通用二进制流待自动识别
+// 入参: format IPP声明的MIME格式
+// 返回: string ofdgo格式标识, bool 是否允许接收
+func declaredDocumentFormat(format string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "application/oxps":
+		return ofdgo.FormatOXPS, true
+	case "application/vnd.ms-xpsdocument":
+		return ofdgo.FormatXPS, true
+	case "application/pdf", "application/pclm":
+		return ofdgo.FormatPDF, true
+	case "application/ofd", "application/vnd.ofd":
+		return ofdgo.FormatOFD, true
+	case "", "application/octet-stream":
+		return "", true
+	default:
+		return "", false
+	}
+}
+
 // resolveInputFormat 依据IPP声明与文件内容解析ofdgo可识别的源文档格式
 // 入参: input 已打开的输入源, declared IPP声明的MIME格式
 // 返回: string ofdgo格式标识, error 不支持或读取错误
 func resolveInputFormat(input *ofdgo.Input, declared string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(declared)) {
-	case "application/oxps":
-		return ofdgo.FormatOXPS, nil
-	case "application/vnd.ms-xpsdocument":
-		return ofdgo.FormatXPS, nil
-	case "application/pdf", "application/pclm":
-		return ofdgo.FormatPDF, nil
-	case "application/ofd", "application/vnd.ofd":
-		return ofdgo.FormatOFD, nil
+	if format, ok := declaredDocumentFormat(declared); ok && format != "" {
+		return format, nil
 	}
 	detected, err := ofdgo.DetectFormat(input)
 	if err != nil {

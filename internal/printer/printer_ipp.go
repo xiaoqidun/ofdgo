@@ -381,7 +381,7 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 	w.writeString(tagNaturalLanguage, "natural-language-configured", "en-us")
 	w.writeString(tagNaturalLanguage, "generated-natural-language-supported", "en-us")
 	w.writeString(tagMimeMediaType, "document-format-default", "application/oxps")
-	w.writeStrings(tagMimeMediaType, "document-format-supported", "application/oxps", "application/pdf", "application/ofd", "application/PCLm", "image/pwg-raster", "application/octet-stream")
+	w.writeStrings(tagMimeMediaType, "document-format-supported", "application/oxps", "application/pdf", "application/PCLm", "application/ofd", "image/pwg-raster", "application/octet-stream")
 	w.writeString(tagKeyword, "pdl-override-supported", "attempted")
 	w.writeString(tagKeyword, "compression-supported", "none")
 	w.writeBool("color-supported", true)
@@ -442,15 +442,15 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 	w.writeBool("multiple-document-jobs-supported", false)
 	w.writeStrings(tagKeyword, "job-creation-attributes-supported", "copies", "media", "media-col", "orientation-requested", "print-color-mode", "print-quality", "sides")
 	w.writeStrings(tagKeyword, "pdf-versions-supported", "adobe-1.7", "iso-32000-1_2008")
-	w.writeResolutions("pwg-raster-document-resolution-supported", 300)
-	w.writeString(tagKeyword, "pwg-raster-document-sheet-back", "normal")
-	w.writeStrings(tagKeyword, "pwg-raster-document-type-supported", "srgb_8", "sgray_8")
 	w.writeString(tagKeyword, "pclm-compression-method-preferred", "flate")
 	w.writeString(tagKeyword, "pclm-raster-back-side", "normal")
 	w.writeResolutions("pclm-source-resolution-default", 300)
 	w.writeResolutions("pclm-source-resolution-supported", 300)
 	w.writeInt(tagInteger, "pclm-strip-height-preferred", 16)
 	w.writeInt(tagInteger, "pclm-strip-height-supported", 16)
+	w.writeResolutions("pwg-raster-document-resolution-supported", 300)
+	w.writeString(tagKeyword, "pwg-raster-document-sheet-back", "normal")
+	w.writeStrings(tagKeyword, "pwg-raster-document-type-supported", "srgb_8", "sgray_8")
 }
 
 // writeJobAttributes 写入单个作业的标准IPP属性组
