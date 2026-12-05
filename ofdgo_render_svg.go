@@ -127,7 +127,7 @@ type svgClipDef struct {
 	path string
 }
 
-// svgTemplateKey 按模板页、视口、精度、合并模式、分辨率、压缩与资源模式区分共享SVG片段
+// svgTemplateKey 按模板页、视口、精度、合并模式、分辨率、压缩、兼容选项与资源模式区分共享SVG片段
 type svgTemplateKey struct {
 	template       *PageContent
 	width          float64
@@ -141,6 +141,8 @@ type svgTemplateKey struct {
 	printContents  string
 	externalImages bool
 	compression    CompressionOptions
+	compat         CompatibilityOptions
+	renderingStamp bool
 }
 
 // svgTemplateFragment 保存可复用的模板页SVG片段及关联外部资源与裁剪定义
@@ -832,7 +834,7 @@ func (v *svgPageVisitor) EndTransparencyGroup() {
 // 入参: template 模板页内容, offsetX 水平偏移, offsetY 垂直偏移, pageOrigin 页面原点变换
 // 返回: bool 是否已由缓存处理, error 渲染或写入错误
 func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix) (bool, error) {
-	if v.renderer == nil || v.renderer.OnPageText != nil || template == nil {
+	if v.renderer == nil || v.renderer.OnPageText != nil || template == nil || v.renderer.stampBgPending {
 		return false, nil
 	}
 	key := svgTemplateKey{
@@ -848,6 +850,8 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		printContents:  v.renderer.printContents,
 		externalImages: v.imageNames != nil,
 		compression:    v.renderer.compression,
+		compat:         v.renderer.compatibility.normalized(),
+		renderingStamp: v.renderer.renderingStamp,
 	}
 	frag, err := v.renderer.svgTemplateFragments().load(v.ctx, key, func() (*svgTemplateFragment, int, error) {
 		var buf bytes.Buffer

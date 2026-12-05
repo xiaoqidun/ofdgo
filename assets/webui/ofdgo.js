@@ -3978,8 +3978,9 @@ async function mountDocumentTab(tab) {
 			let configured = false;
 			if (tab.compatibilityPending && !state.saving && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
-				const compatResult = await callWASM("ofdgoSetCompatibility", compatibilityPayload());
-				tab.compatibilityPending = false;
+				const sentCompatibility = compatibilitySettings;
+				const compatResult = await callWASM("ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
 				if (compatResult?.reloaded && compatResult.doc) state.doc = normalizeDocument(compatResult.doc);
 				configured = true;
 				state.pageCache.clear();
@@ -5287,8 +5288,18 @@ async function createDocument(event) {
 		tab.opening = null;
 		accepted = true;
 		if (isForegroundDocument(tab)) {
-			await openDocument({doc, skipAutoFonts: true, openSeq: tab.state.openSeq});
-			if (isForegroundDocument(tab)) { updateTextFonts(null, true); updateControls(); }
+			let activeDoc = doc;
+			if (tab.compatibilityPending && !tab.state.saving && !tab.state.wasmExited) {
+				const sentCompatibility = compatibilitySettings;
+				const compatResult = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (tab.closed) return;
+				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
+				if (compatResult?.reloaded && compatResult.doc) activeDoc = tab.state.doc = normalizeDocument(compatResult.doc);
+			}
+			if (isForegroundDocument(tab)) {
+				await openDocument({doc: activeDoc, skipAutoFonts: true, openSeq: tab.state.openSeq});
+				if (isForegroundDocument(tab)) { updateTextFonts(null, true); updateControls(); }
+			}
 		}
 		updateWorkspaceDirty();
 	} catch (err) {
@@ -7181,11 +7192,16 @@ function syncActiveCompatibility() {
 			return;
 		}
 		const tabState = tab.state;
-		if (!tabState.ready || tabState.wasmExited) return;
+		if (tabState.wasmExited) return;
+		if (!tabState.ready) {
+			tab.compatibilityPending = true;
+			return;
+		}
 		const openSeq = tabState.openSeq;
-		const result = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload());
+		const sentCompatibility = compatibilitySettings;
+		const result = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
 		if (tab.closed || openSeq !== tabState.openSeq) return;
-		tab.compatibilityPending = false;
+		if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
 		if (!tabState.doc) return;
 		if (result?.reloaded && result.doc) tabState.doc = normalizeDocument(result.doc);
 		if (!isForegroundDocument(tab)) {
@@ -7677,7 +7693,11 @@ async function ensureTabEngine(tab) {
 	if (!tab.promise) {
 		tab.promise = (async () => {
 			await loadWASM(tab);
-			if (!tab.closed) await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload());
+			if (!tab.closed) {
+				const sentCompatibility = compatibilitySettings;
+				await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (!tab.closed) tab.compatibilityPending = !sameCompatibilitySettings(compatibilitySettings, sentCompatibility);
+			}
 		})().finally(() => {
 			tab.promise = null;
 		});
@@ -8045,8 +8065,18 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		accepted = true;
 		if (isForegroundDocument(tab)) {
 			const openSeq = tab.state.openSeq;
-			await openDocument({doc, pageIndex: tab.state.pageIndex, activateActions: true, resetScroll: true, openSeq});
-			if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) tab.initialLoad = false;
+			let activeDoc = doc;
+			if (tab.compatibilityPending && !tab.state.saving && !tab.state.wasmExited) {
+				const sentCompatibility = compatibilitySettings;
+				const compatResult = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (tab.closed || openSeq !== tab.state.openSeq) return;
+				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
+				if (compatResult?.reloaded && compatResult.doc) activeDoc = tab.state.doc = normalizeDocument(compatResult.doc);
+			}
+			if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) {
+				await openDocument({doc: activeDoc, pageIndex: tab.state.pageIndex, activateActions: true, resetScroll: true, openSeq});
+				if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) tab.initialLoad = false;
+			}
 		}
 		else tab.status = "文档已打开";
 		if (tab.state.sourceFormat) completeSource(tab);

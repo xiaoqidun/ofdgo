@@ -3061,13 +3061,16 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 		if s.textCache != nil {
 			s.textCache.Clear()
 		}
+		s.svgFonts = make(map[string][]byte)
 		return map[string]any{"reloaded": false}, nil
 	}
 	if pathCaseChanged && s.input != nil && s.sourceInput == nil && !s.editing && e.currentEditor == nil && s.editor == nil && !s.Reader.Encryption().Encrypted {
 		docIndex := s.Reader.DocumentIndex()
 		versionID, _ := s.Reader.DocumentVersionID()
 		backends := s.Renderer.Backends()
+		compression := s.Renderer.Compression()
 		renderAnnotations := s.Renderer.RenderAnnotations()
+		fontDirs, fontSources := s.Renderer.FontSources()
 		fontFS := s.fontFS
 		reader, err := ofdgo.NewReaderContext(e.operationContext(), s.input, ofdgo.WithRuntime(e.runtime), ofdgo.WithCompatibility(opts))
 		if err == nil {
@@ -3086,9 +3089,15 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 			nextSession, sessErr := newSession(reader, openOptions{RenderAnnotations: renderAnnotations})
 			if sessErr == nil {
 				ofdgo.WithRenderBackends(backends)(nextSession.Renderer)
+				nextSession.Renderer.SetCompression(compression)
 				nextSession.Renderer.SetCompatibility(opts)
-				if fontFS != nil {
-					nextSession.fontFS = fontFS
+				nextSession.fontFS = fontFS
+				if len(fontDirs) > 0 {
+					nextSession.Renderer.SetFontDirs(fontDirs...)
+				}
+				if len(fontSources) > 0 {
+					nextSession.Renderer.SetFontFS(fontSources...)
+				} else if fontFS != nil {
 					nextSession.Renderer.SetFontFS(fontFS)
 				}
 				input := s.input

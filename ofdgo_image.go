@@ -38,6 +38,7 @@ type imageEffectKey struct {
 	resPath          string
 	maskPath         string
 	alpha            uint8
+	ignorePathCase   bool
 	relaxMask        bool
 	transparentStamp bool
 }
@@ -494,7 +495,7 @@ func (r *Renderer) imageObjectWithEffects(object ImageObject, alpha *int) (image
 		}
 	}
 	if resPath != "" && (object.ImageMask == "" || maskPath != "") && r.reader != nil {
-		key := imageEffectKey{reader: r.reader, resPath: resPath, maskPath: maskPath, alpha: effAlpha, relaxMask: relaxMask && object.ImageMask != "", transparentStamp: transparentStamp}
+		key := imageEffectKey{reader: r.reader, resPath: resPath, maskPath: maskPath, alpha: effAlpha, ignorePathCase: r.compatibility.IgnorePathCase, relaxMask: relaxMask && object.ImageMask != "", transparentStamp: transparentStamp}
 		cache := r.imageEffectCache()
 		result, loadErr := cache.load(r.pageContext, key, func() (image.Image, int, error) {
 			mask, maskErr := r.imageObjectMask(object, img)

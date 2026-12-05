@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"strings"
 )
 
 // CompatibilityOptions 配置非标准OFD文件的兼容选项，零值严格遵循GB/T 33190标准
@@ -123,6 +124,9 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 		r.stamps, r.pendingStamps, r.pageStampsLoaded = nil, nil, nil
 		r.pendingStampKeys, r.stampCanon, r.stampCanonLen = nil, nil, 0
 		if r.doc != nil {
+			if strings.TrimSpace(r.doc.Attachments.Path) != "" {
+				r.doc.Attachments.Attachment = nil
+			}
 			r.relatedPending = true
 			if r.ofd != nil && r.documentRoot != "" {
 				_ = r.reloadDocumentResourcesContext(context.Background(), r.doc)
@@ -172,16 +176,27 @@ func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 		delete(r.backendStates, stampContentStateKey{})
 	}
 	if pathCaseChanged {
+		if r.reader != nil {
+			r.drawParams = r.reader.drawParamCache
+			r.compositeGraphicUnits = r.reader.compositeGraphicUnitCache
+			r.hasBaseScope = false
+			r.scopedDrawParams = nil
+			r.scopedComposites = nil
+		}
 		r.imageCache = newRenderCache[string, image.Image](r.runtime(), imageCacheLimit)
 		r.templatePages = nil
 		clear(r.templatePageCache)
+		var nextShared map[any]any
 		if r.sharedBackendStates != nil {
-			nextShared := make(map[any]any, len(r.sharedBackendStates))
+			nextShared = make(map[any]any, len(r.sharedBackendStates))
 			for key, val := range r.sharedBackendStates {
 				if _, ok := key.(sharedPathCacheKey); !ok {
 					nextShared[key] = val
 				}
 			}
+		}
+		r.resetFontCache()
+		if nextShared != nil {
 			r.sharedBackendStates = nextShared
 		}
 	}

@@ -97,6 +97,9 @@ type renderCacheEntry[K comparable, V any] struct {
 // imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
 type imageEffectCacheKey struct{}
 
+// clearOnPathCaseChange 标记效果图像缓存受包路径大小写兼容模式影响
+func (imageEffectCacheKey) clearOnPathCaseChange() {}
+
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
 // 入参: options 并行及内存选项
 // 返回: *Runtime 共享运行时策略, error 参数错误
