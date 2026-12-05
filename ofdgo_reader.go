@@ -34,6 +34,9 @@ import (
 	"sync/atomic"
 )
 
+// ambiguousLowerPath 标记归档中存在多个仅大小写不同的同名路径
+const ambiguousLowerPath = "\x00"
+
 // ErrIncompleteDocument 表示渐进阅读快照尚未包含请求的页面或完整文档
 var ErrIncompleteDocument = errors.New("document content is incomplete")
 
@@ -116,9 +119,6 @@ type Reader struct {
 	compatibility             CompatibilityOptions
 	archiveLower              map[string]string
 }
-
-// ambiguousLowerPath 标记归档中存在多个仅大小写不同的同名路径
-const ambiguousLowerPath = "\x00"
 
 // pageContentKey 按页面原文或只读归档路径及解析模式区分缓存，不包含文档资源和区域继承
 type pageContentKey struct {

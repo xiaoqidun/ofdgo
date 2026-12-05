@@ -45,59 +45,10 @@ type FontSource struct {
 	SFNT   *basefont.SFNT
 }
 
-// NewFontSource 从只读SFNT字体字节解析并构造PDF输出字体来源
-// 入参: name 字体名称, data SFNT字节, bold 是否粗体, italic 是否斜体
-// 返回: *FontSource 字体来源, error 解析错误
-func NewFontSource(name string, data []byte, bold, italic bool) (*FontSource, error) {
-	sfnt, err := basefont.ParseSFNT(data)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(name) == "" {
-		name = basefont.SFNTName(sfnt, 6, 4, 1)
-	}
-	return &FontSource{
-		Digest: sha256.Sum256(data),
-		Name:   name,
-		Bold:   bold,
-		Italic: italic,
-		Data:   data,
-		SFNT:   sfnt,
-	}, nil
-}
-
 // glyphSubsetter 维护源字形编号到连续子集CID的单调双向映射
 type glyphSubsetter struct {
 	index map[uint16]uint16
 	list  []uint16
-}
-
-// newGlyphSubsetter 创建预置.notdef(0)字形的子集映射器
-// 返回: *glyphSubsetter 子集映射器
-func newGlyphSubsetter() *glyphSubsetter {
-	return &glyphSubsetter{
-		index: map[uint16]uint16{0: 0},
-		list:  []uint16{0},
-	}
-}
-
-// get 登记源GID并返回连续子集CID编号
-// 入参: gid 源字体字形编号
-// 返回: uint16 子集编号
-func (s *glyphSubsetter) get(gid uint16) uint16 {
-	if mapped, ok := s.index[gid]; ok {
-		return mapped
-	}
-	next := uint16(len(s.list))
-	s.index[gid] = next
-	s.list = append(s.list, gid)
-	return next
-}
-
-// glyphs 返回按子集CID顺序排列的源GID切片副本
-// 返回: []uint16 源GID列表
-func (s *glyphSubsetter) glyphs() []uint16 {
-	return slices.Clone(s.list)
 }
 
 // FontEntry 保存单个PDF输出字体的对象引用、资源名及并发安全字形子集表
@@ -143,6 +94,55 @@ type compiledFont struct {
 	subsetTag        string
 	baseFontName     string
 	err              error
+}
+
+// NewFontSource 从只读SFNT字体字节解析并构造PDF输出字体来源
+// 入参: name 字体名称, data SFNT字节, bold 是否粗体, italic 是否斜体
+// 返回: *FontSource 字体来源, error 解析错误
+func NewFontSource(name string, data []byte, bold, italic bool) (*FontSource, error) {
+	sfnt, err := basefont.ParseSFNT(data)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(name) == "" {
+		name = basefont.SFNTName(sfnt, 6, 4, 1)
+	}
+	return &FontSource{
+		Digest: sha256.Sum256(data),
+		Name:   name,
+		Bold:   bold,
+		Italic: italic,
+		Data:   data,
+		SFNT:   sfnt,
+	}, nil
+}
+
+// newGlyphSubsetter 创建预置.notdef(0)字形的子集映射器
+// 返回: *glyphSubsetter 子集映射器
+func newGlyphSubsetter() *glyphSubsetter {
+	return &glyphSubsetter{
+		index: map[uint16]uint16{0: 0},
+		list:  []uint16{0},
+	}
+}
+
+// get 登记源GID并返回连续子集CID编号
+// 入参: gid 源字体字形编号
+// 返回: uint16 子集编号
+func (s *glyphSubsetter) get(gid uint16) uint16 {
+	if mapped, ok := s.index[gid]; ok {
+		return mapped
+	}
+	next := uint16(len(s.list))
+	s.index[gid] = next
+	s.list = append(s.list, gid)
+	return next
+}
+
+// glyphs 返回按子集CID顺序排列的源GID切片副本
+// 返回: []uint16 源GID列表
+func (s *glyphSubsetter) glyphs() []uint16 {
+	return slices.Clone(s.list)
 }
 
 // NewFontRegistry 创建文档级并发安全字体注册表

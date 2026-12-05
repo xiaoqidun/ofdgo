@@ -55,6 +55,9 @@ const (
 	pdfInformationNamespace = "https://ofdgo.aite.me/ns/pdf/information/1"
 )
 
+// pdfStructureDataBudget 限制结构树序列化中字符串与流数据的累计原始字节预算
+const pdfStructureDataBudget = 64 << 20
+
 // pdfStructureContentCacheKey 隔离单次结构投影中重复解析的内容容器标识
 type pdfStructureContentCacheKey struct {
 	itemType pdfgo.Name
@@ -142,9 +145,6 @@ type pdfStructureBinding struct {
 	start    int
 	end      int
 }
-
-// pdfStructureDataBudget 限制结构树序列化中字符串与流数据的累计原始字节预算
-const pdfStructureDataBudget = 64 << 20
 
 // pdfStructureValues 保存属性值类型及间接对象共享关系
 type pdfStructureValues struct {

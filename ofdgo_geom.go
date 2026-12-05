@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // maxCompressedFloats 限制单个带g数组展开后的最大元素数量
@@ -52,8 +54,13 @@ func IdentityMatrix() Matrix {
 // 返回: Box 矩形对象, error 错误信息
 func ParseBox(s string) (Box, error) {
 	var values [4]float64
-	i := 0
-	for part := range strings.FieldsSeq(s) {
+	i, pos := 0, 0
+	for {
+		part, next := nextField(s, pos, false)
+		if part == "" {
+			break
+		}
+		pos = next
 		if i == len(values) {
 			return Box{}, fmt.Errorf("invalid box: %s", s)
 		}
@@ -81,15 +88,36 @@ func MatrixFromValues(values [6]float64) Matrix {
 // 入参: s 字符串
 // 返回: Matrix 矩阵对象
 func NewMatrix(s string) Matrix {
-	floats := parseFloats(s)
-	if len(floats) != 6 {
+	if s == "" {
 		return IdentityMatrix()
 	}
-	return Matrix{
-		a: floats[0], b: floats[1],
-		c: floats[2], d: floats[3],
-		e: floats[4], f: floats[5],
+	if strings.Contains(s, "g") {
+		floats := parseFloatsWithG(s)
+		if len(floats) != 6 {
+			return IdentityMatrix()
+		}
+		return Matrix{a: floats[0], b: floats[1], c: floats[2], d: floats[3], e: floats[4], f: floats[5]}
 	}
+	var values [6]float64
+	count, pos := 0, 0
+	for {
+		part, next := nextField(s, pos, true)
+		if part == "" {
+			break
+		}
+		pos = next
+		if v, err := strconv.ParseFloat(part, 64); err == nil && finite(v) {
+			if count == len(values) {
+				return IdentityMatrix()
+			}
+			values[count] = v
+			count++
+		}
+	}
+	if count != len(values) {
+		return IdentityMatrix()
+	}
+	return Matrix{a: values[0], b: values[1], c: values[2], d: values[3], e: values[4], f: values[5]}
 }
 
 // TranslationMatrix 构造平移矩阵
@@ -242,6 +270,48 @@ func matrixProductSum(a, b, c, d float64) (float64, int) {
 	return value, power + shift
 }
 
+// nextField 按空白与可选逗号零分配读取下一个词元，ASCII输入走单字节快路径
+// 入参: s 源字符串, pos 起始字节偏移, comma 是否将逗号视为分隔符
+// 返回: string 词元切片, int 下次起始字节偏移
+func nextField(s string, pos int, comma bool) (string, int) {
+	n := len(s)
+	for pos < n {
+		c := s[pos]
+		if c < utf8.RuneSelf {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' || (comma && c == ',') {
+				pos++
+				continue
+			}
+			break
+		}
+		r, sz := utf8.DecodeRuneInString(s[pos:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		pos += sz
+	}
+	if pos >= n {
+		return "", n
+	}
+	start := pos
+	for pos < n {
+		c := s[pos]
+		if c < utf8.RuneSelf {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' || (comma && c == ',') {
+				break
+			}
+			pos++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[pos:])
+		if unicode.IsSpace(r) {
+			break
+		}
+		pos += sz
+	}
+	return s[start:pos], pos
+}
+
 // parseFloats 解析浮点数数组，支持空格与逗号分隔并过滤非有限数
 // 入参: s 字符串
 // 返回: []float64 浮点数数组
@@ -252,11 +322,18 @@ func parseFloats(s string) []float64 {
 	if strings.Contains(s, "g") {
 		return parseFloatsWithG(s)
 	}
-	s = strings.ReplaceAll(s, ",", " ")
-	parts := strings.Fields(s)
-	result := make([]float64, 0, len(parts))
-	for _, p := range parts {
+	var result []float64
+	pos := 0
+	for {
+		p, next := nextField(s, pos, true)
+		if p == "" {
+			break
+		}
+		pos = next
 		if v, err := strconv.ParseFloat(p, 64); err == nil && finite(v) {
+			if result == nil {
+				result = make([]float64, 0, min(max(len(s)/6, 4), 64))
+			}
 			result = append(result, v)
 		}
 	}
@@ -268,13 +345,18 @@ func parseFloats(s string) []float64 {
 // 返回: []float64 浮点数数组
 func parseFloatsWithG(s string) []float64 {
 	var result []float64
-	s = strings.ReplaceAll(s, ",", " ")
 	gFlag := false
 	gCount := 0
-	for p := range strings.FieldsSeq(s) {
+	pos := 0
+	for {
 		if len(result) >= maxCompressedFloats {
 			break
 		}
+		p, next := nextField(s, pos, true)
+		if p == "" {
+			break
+		}
+		pos = next
 		if p == "g" {
 			gFlag = true
 			continue
@@ -313,11 +395,18 @@ func parseInts(s string) []int {
 	if s == "" {
 		return nil
 	}
-	s = strings.ReplaceAll(s, ",", " ")
-	parts := strings.Fields(s)
-	result := make([]int, 0, len(parts))
-	for _, p := range parts {
+	var result []int
+	pos := 0
+	for {
+		p, next := nextField(s, pos, true)
+		if p == "" {
+			break
+		}
+		pos = next
 		if v, err := strconv.Atoi(p); err == nil {
+			if result == nil {
+				result = make([]int, 0, min(max(len(s)/4, 4), 64))
+			}
 			result = append(result, v)
 		}
 	}

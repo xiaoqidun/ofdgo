@@ -62,14 +62,19 @@ type geometryArc struct {
 // 入参: data 紧缩路径
 // 返回: GeometryPath 独立路径, error 指令或参数错误
 func ParseGeometryPath(data string) (GeometryPath, error) {
-	count, err := walkGeometryPath(data, nil)
+	if data == "" {
+		return nil, nil
+	}
+	var result GeometryPath
+	count, err := walkGeometryPath(data, func(segment GeometrySegment) {
+		if result == nil {
+			result = make(GeometryPath, 0, min(max(len(data)/12, 4), 256))
+		}
+		result = append(result, segment)
+	})
 	if err != nil || count == 0 {
 		return nil, err
 	}
-	result := make(GeometryPath, 0, count)
-	_, _ = walkGeometryPath(data, func(segment GeometrySegment) {
-		result = append(result, segment)
-	})
 	return result, nil
 }
 
@@ -89,25 +94,42 @@ func (p GeometryPath) OFD() (string, error) {
 // 不进行曲线展开且不使用Tolerance，结果受float64舍入误差影响，不保证向外舍入
 // 返回: Box 浮点路径范围, error 无效路径、弧线或数值溢出
 func (p GeometryPath) Bounds() (Box, error) {
-	if err := p.validate(); err != nil {
-		return Box{}, err
-	}
 	if len(p) == 0 {
 		return Box{}, nil
 	}
 	left, top, right, bottom := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-	add := func(pt Point) {
-		left, top = math.Min(left, pt.X), math.Min(top, pt.Y)
-		right, bottom = math.Max(right, pt.X), math.Max(bottom, pt.Y)
-	}
+	started := false
 	var current, start Point
 	for _, s := range p {
 		switch s.Verb {
 		case GeometryMove:
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			started = true
 			start = s.End
+		case GeometryLine:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
 		case GeometryClose:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
 			s.End = start
 		case GeometryArc:
+			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 {
+				return Box{}, fmt.Errorf("invalid arc parameters")
+			}
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
 			a, err := centerArc(current, s)
 			if err != nil {
 				return Box{}, err
@@ -116,14 +138,27 @@ func (p GeometryPath) Bounds() (Box, error) {
 				angles := [2]float64{math.Atan2(a.v.X, a.u.X), math.Atan2(a.v.Y, a.u.Y)}
 				for _, base := range angles {
 					if f := a.fraction(base); f > 0 && f < 1 {
-						add(a.point(base))
+						pt := a.point(base)
+						left, top = math.Min(left, pt.X), math.Min(top, pt.Y)
+						right, bottom = math.Max(right, pt.X), math.Max(bottom, pt.Y)
 					}
 					if f := a.fraction(base + math.Pi); f > 0 && f < 1 {
-						add(a.point(base + math.Pi))
+						pt := a.point(base + math.Pi)
+						left, top = math.Min(left, pt.X), math.Min(top, pt.Y)
+						right, bottom = math.Max(right, pt.X), math.Max(bottom, pt.Y)
 					}
 				}
 			}
 		case GeometryQuad, GeometryCubic:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			if s.Verb == GeometryCubic && (!finite(s.Control2.X) || !finite(s.Control2.Y)) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
 			axes := [2][4]float64{{current.X, s.Control1.X, s.Control2.X, s.End.X}, {current.Y, s.Control1.Y, s.Control2.Y, s.End.Y}}
 			for _, axis := range axes {
 				if s.Verb == GeometryQuad {
@@ -152,12 +187,26 @@ func (p GeometryPath) Bounds() (Box, error) {
 							r := lerpPoint(s.Control1, s.Control2, t)
 							q = lerpPoint(lerpPoint(q, r, t), lerpPoint(r, lerpPoint(s.Control2, s.End, t), t), t)
 						}
-						add(q)
+						left, top = math.Min(left, q.X), math.Min(top, q.Y)
+						right, bottom = math.Max(right, q.X), math.Max(bottom, q.Y)
 					}
 				}
 			}
+		default:
+			return Box{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
 		}
-		add(s.End)
+		if s.End.X < left {
+			left = s.End.X
+		}
+		if s.End.X > right {
+			right = s.End.X
+		}
+		if s.End.Y < top {
+			top = s.End.Y
+		}
+		if s.End.Y > bottom {
+			bottom = s.End.Y
+		}
 		current = s.End
 	}
 	if !finite(left) || !finite(top) || !finite(right-left) || !finite(bottom-top) {
@@ -480,8 +529,13 @@ func (a geometryArc) fraction(angle float64) float64 {
 func walkGeometryPath(data string, visit func(GeometrySegment)) (int, error) {
 	var args [7]string
 	command := ""
-	count, read, segments := 0, 0, 0
-	for token := range strings.FieldsSeq(data) {
+	count, read, segments, pos := 0, 0, 0, 0
+	for {
+		token, next := nextField(data, pos, false)
+		if token == "" {
+			break
+		}
+		pos = next
 		if command == "" {
 			if segments == 0 && token != "M" && token != "S" {
 				return 0, fmt.Errorf("path must start with M or S")

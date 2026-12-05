@@ -45,6 +45,18 @@ const svgDefaultPrecision = 3
 // svgHexDigits 提供十六进制颜色编码字符表
 const svgHexDigits = "0123456789abcdef"
 
+// svgNamespace 表示SVG预览文档命名空间
+const svgNamespace = "http://www.w3.org/2000/svg"
+
+const (
+	// SVGPathMergeAuto 仅同行紧邻合并并在安全小窗口内封顶
+	SVGPathMergeAuto SVGPathMergeMode = iota
+	// SVGPathMergeOff 完全禁用路径合并
+	SVGPathMergeOff
+	// SVGPathMergeFull 无窗口上限全量跨行合并
+	SVGPathMergeFull
+)
+
 // svgNonReusableTemplate 标记含渐变或底纹定义、不可按片段复用的模板页哨兵
 var svgNonReusableTemplate = &svgTemplateFragment{}
 
@@ -77,9 +89,6 @@ type svgResourceCacheKey struct{}
 
 // svgTemplateCacheKey 区分跨渲染器共享的模板页SVG片段缓存
 type svgTemplateCacheKey struct{}
-
-// clearOnPathCaseChange 标记模板SVG片段缓存受包路径大小写兼容模式影响
-func (svgTemplateCacheKey) clearOnPathCaseChange() {}
 
 // svgIntBox 保存量化后的二维整数包围盒
 type svgIntBox struct {
@@ -195,20 +204,8 @@ type svgPageVisitor struct {
 	err               error
 }
 
-// svgNamespace 表示SVG预览文档命名空间
-const svgNamespace = "http://www.w3.org/2000/svg"
-
 // SVGPathMergeMode 定义SVG纯色填充路径合并策略
 type SVGPathMergeMode uint8
-
-const (
-	// SVGPathMergeAuto 仅同行紧邻合并并在安全小窗口内封顶
-	SVGPathMergeAuto SVGPathMergeMode = iota
-	// SVGPathMergeOff 完全禁用路径合并
-	SVGPathMergeOff
-	// SVGPathMergeFull 无窗口上限全量跨行合并
-	SVGPathMergeFull
-)
 
 // SVGPathMergeOptions 配置SVG纯色填充路径合并策略及安全窗口上限
 // Mode默认为SVGPathMergeAuto，MaxExtent(默认16毫米)、MaxOps(默认160)、MaxBytes(默认2048)仅在自动模式下生效
@@ -217,32 +214,6 @@ type SVGPathMergeOptions struct {
 	MaxExtent float64
 	MaxOps    int
 	MaxBytes  int
-}
-
-// normalize 规范化路径合并参数并保证同模式缓存键唯一
-// 返回: SVGPathMergeOptions 归一化后的合并选项
-func (o SVGPathMergeOptions) normalize() SVGPathMergeOptions {
-	switch o.Mode {
-	case SVGPathMergeOff, SVGPathMergeFull:
-		return SVGPathMergeOptions{Mode: o.Mode}
-	default:
-		out := SVGPathMergeOptions{
-			Mode:      SVGPathMergeAuto,
-			MaxExtent: o.MaxExtent,
-			MaxOps:    o.MaxOps,
-			MaxBytes:  o.MaxBytes,
-		}
-		if !finite(out.MaxExtent) || out.MaxExtent <= 0 {
-			out.MaxExtent = 16
-		}
-		if out.MaxOps <= 0 {
-			out.MaxOps = 160
-		}
-		if out.MaxBytes <= 0 {
-			out.MaxBytes = 2048
-		}
-		return out
-	}
 }
 
 // SVGFont SVG引用的字体资源，Name为CSS字体族标识，Data为只读字体数据
@@ -276,6 +247,35 @@ type PreviewOptions struct {
 	IDPrefix       string
 	Precision      int
 	PathMerge      *SVGPathMergeOptions
+}
+
+// clearOnPathCaseChange 标记模板SVG片段缓存受包路径大小写兼容模式影响
+func (svgTemplateCacheKey) clearOnPathCaseChange() {}
+
+// normalize 规范化路径合并参数并保证同模式缓存键唯一
+// 返回: SVGPathMergeOptions 归一化后的合并选项
+func (o SVGPathMergeOptions) normalize() SVGPathMergeOptions {
+	switch o.Mode {
+	case SVGPathMergeOff, SVGPathMergeFull:
+		return SVGPathMergeOptions{Mode: o.Mode}
+	default:
+		out := SVGPathMergeOptions{
+			Mode:      SVGPathMergeAuto,
+			MaxExtent: o.MaxExtent,
+			MaxOps:    o.MaxOps,
+			MaxBytes:  o.MaxBytes,
+		}
+		if !finite(out.MaxExtent) || out.MaxExtent <= 0 {
+			out.MaxExtent = 16
+		}
+		if out.MaxOps <= 0 {
+			out.MaxOps = 160
+		}
+		if out.MaxBytes <= 0 {
+			out.MaxBytes = 2048
+		}
+		return out
+	}
 }
 
 // RenderStampToSVG 构造独立透明背景单页视图并将印章渲染为SVG

@@ -94,6 +94,16 @@ type editorCompositeCrop struct {
 	exists  bool
 }
 
+// editorResourceRollback 保存失败时需原子恢复的会话资源表快照
+type editorResourceRollback struct {
+	resources  int
+	maxID      uint64
+	idsReady   bool
+	promoted   map[string]string
+	images     map[string]image.Point
+	resourceID map[editorResourceKey]string
+}
+
 // newEditorCompositeNode 解析独立图形片段，保留全部原始属性
 // 入参: data XML片段
 // 返回: *editorCompositeNode 节点, error 错误信息
@@ -1007,16 +1017,6 @@ func (e *Editor) editCompositeObjects(page int, path ObjectPath, indexes []int, 
 		}
 		return edit(renderer, selectedNodes, members)
 	})
-}
-
-// editorResourceRollback 保存失败时需原子恢复的会话资源表快照
-type editorResourceRollback struct {
-	resources  int
-	maxID      uint64
-	idsReady   bool
-	promoted   map[string]string
-	images     map[string]image.Point
-	resourceID map[editorResourceKey]string
 }
 
 // snapshotResources 记录当前资源表状态用于操作失败时原子回滚

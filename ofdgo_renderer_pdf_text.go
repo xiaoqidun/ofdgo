@@ -43,9 +43,6 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// ptPerMM 为毫米转换为排版点的比例
-const ptPerMM = 72.0 / 25.4
-
 // pdfRendererCtxKey 用于在页面渲染Context中传递当前PDF渲染器
 type pdfRendererCtxKey struct{}
 
@@ -2322,6 +2319,15 @@ func (p *pdfRenderer) pdfFontGlyphsSupported(object TextObject, fontID string, f
 	position := 0
 	for _, code := range object.TextCode {
 		runes := textCodeRunes(code.Value)
+		if code.Index == "" && len(transforms) == 0 {
+			for _, ch := range runes {
+				if fontSrc.SFNT.GlyphIndex(ch) == 0 {
+					return false
+				}
+			}
+			position += len(runes)
+			continue
+		}
 		var glyphs []textGlyph
 		if code.Index != "" {
 			glyphs = p.renderer.parseIndexGlyphs(code.Index, fontID)
@@ -2411,6 +2417,23 @@ func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID stri
 					if size != len(glyph.Text) || ch != mapped {
 						return true
 					}
+				}
+			}
+			codePos += len(runes)
+			continue
+		}
+		if len(transforms) == 0 {
+			for _, ch := range runes {
+				if ch > 0xFFFF {
+					return true
+				}
+				gid := fontSrc.SFNT.GlyphIndex(ch)
+				if gid == 0 {
+					return true
+				}
+				mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
+				if !has || mapped != ch {
+					return true
 				}
 			}
 			codePos += len(runes)

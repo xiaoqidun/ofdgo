@@ -24,6 +24,12 @@ import (
 	"github.com/xiaoqidun/jxrgo"
 )
 
+// JPEG XR 解码单图最大像素与工作内存预算上限
+const (
+	jxrMaxImagePixels uint64 = 128 << 20
+	jxrMaxMemoryBytes uint64 = 1 << 30
+)
+
 // IsJXR 判断是否为JPEG XR容器或独立码流数据
 // 入参: data 图片数据
 // 返回: bool 是否为JPEG XR图片数据
@@ -37,12 +43,6 @@ func IsJXR(data []byte) bool {
 // ignoreJXRWarning 静默接收非标准JPEG XR恢复警告，确保常规读取兼容可确定恢复的野生文件
 // 入参: _ 诊断记录
 func ignoreJXRWarning(_ jxrgo.Diagnostic) {}
-
-// JPEG XR 解码单图最大像素与工作内存预算上限
-const (
-	jxrMaxImagePixels uint64 = 128 << 20
-	jxrMaxMemoryBytes uint64 = 1 << 30
-)
 
 // jxrLimits 返回与OFD及XPS高清图像能力一致的JPEG XR解码资源上限
 // 返回: jxrgo.Limits 解码资源上限

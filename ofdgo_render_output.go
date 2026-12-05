@@ -53,6 +53,33 @@ type imageMetadataWriter struct {
 	data   []byte
 }
 
+// pdfPageBaseLocKey 按页内容包路径与物理尺寸复用相同静态页面
+type pdfPageBaseLocKey struct {
+	baseLoc string
+	box     Box
+}
+
+// pdfSharedPageRef 记录可跨页直接复用的PDF内容流与资源字典引用
+type pdfSharedPageRef struct {
+	contentRef   pdfgo.Reference
+	resourcesRef pdfgo.Reference
+}
+
+// pdfCompiledPage 保存单页并发渲染与预压缩后的轻量输出结果
+type pdfCompiledPage struct {
+	digest        [32]byte
+	compressed    []byte
+	resources     *codecpdf.ContentResources
+	contentForNav *PageContent
+	err           error
+}
+
+// pdfDeferredPage 保存因含跨页视频或延迟音频需在文档末尾写出的页面字典骨架
+type pdfDeferredPage struct {
+	index int
+	dict  pdfgo.Dictionary
+}
+
 // fillWhiteBackground 填充白色背景，复用当前导出图片的RGBA像素
 // 入参: img 图片对象
 // 返回: image.Image 图片对象
@@ -1114,33 +1141,6 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 		return err
 	}
 	return ctx.Err()
-}
-
-// pdfPageBaseLocKey 按页内容包路径与物理尺寸复用相同静态页面
-type pdfPageBaseLocKey struct {
-	baseLoc string
-	box     Box
-}
-
-// pdfSharedPageRef 记录可跨页直接复用的PDF内容流与资源字典引用
-type pdfSharedPageRef struct {
-	contentRef   pdfgo.Reference
-	resourcesRef pdfgo.Reference
-}
-
-// pdfCompiledPage 保存单页并发渲染与预压缩后的轻量输出结果
-type pdfCompiledPage struct {
-	digest        [32]byte
-	compressed    []byte
-	resources     *codecpdf.ContentResources
-	contentForNav *PageContent
-	err           error
-}
-
-// pdfDeferredPage 保存因含跨页视频或延迟音频需在文档末尾写出的页面字典骨架
-type pdfDeferredPage struct {
-	index int
-	dict  pdfgo.Dictionary
 }
 
 // formatPDFTimeWithZone 按ISO 32000-1日期语法将含时区的时间格式化为PDF日期字符串

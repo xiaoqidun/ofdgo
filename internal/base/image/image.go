@@ -280,16 +280,6 @@ func ParseBMPHeader(data []byte) (int, int, int, uint16, uint32, error) {
 	return offset, width, height, bpp, compression, nil
 }
 
-// PixelSource 获取图片像素源
-// 入参: img 图片对象
-// 返回: image.Image 图片像素源
-func PixelSource(img image.Image) image.Image {
-	if decoded, err := PixelData(img); err == nil {
-		return decoded
-	}
-	return img
-}
-
 // PixelData 获取像素并保留惰性解码错误，供绘制和像素处理入口校验
 // 入参: img 图片对象
 // 返回: image.Image 解码像素, error 解码错误

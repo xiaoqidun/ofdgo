@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
@@ -267,35 +268,56 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 			textOffset++
 		}
 		runes := textCodeRunes(code.Value)
-		var glyphs []textGlyph
+		var idBuf [64]uint16
+		var ids []uint16
 		var spans [][2]int
-		if code.Index != "" {
-			glyphs = r.parseIndexGlyphs(code.Index, id)
+		if code.Index == "" && len(transforms) == 0 {
+			if len(runes) <= len(idBuf) {
+				ids = idBuf[:len(runes)]
+			} else {
+				ids = make([]uint16, len(runes))
+			}
+			for i, r := range runes {
+				ids[i] = metrics.GlyphIndex(r)
+			}
 			if needMetrics {
-				spans = indexGlyphSpans(len(glyphs))
+				spans = textGlyphSpans(runes, nil, codeOffset)
 			}
 		} else {
-			glyphs = textCodeGlyphs(runes, transforms, codeOffset)
-			if needMetrics {
-				spans = textGlyphSpans(runes, transforms, codeOffset)
+			var glyphs []textGlyph
+			if code.Index != "" {
+				glyphs = r.parseIndexGlyphs(code.Index, id)
+				if needMetrics {
+					spans = indexGlyphSpans(len(glyphs))
+				}
+			} else {
+				glyphs = textCodeGlyphs(runes, transforms, codeOffset)
+				if needMetrics {
+					spans = textGlyphSpans(runes, transforms, codeOffset)
+				}
 			}
-		}
-		ids := make([]uint16, len(glyphs))
-		for i, glyph := range glyphs {
-			if glyph.GlyphID > math.MaxUint16 || glyph.GlyphID < 0 && glyph.Text == "" {
-				return nil, fmt.Errorf("invalid glyph index %d", glyph.GlyphID)
+			if len(glyphs) <= len(idBuf) {
+				ids = idBuf[:len(glyphs)]
+			} else {
+				ids = make([]uint16, len(glyphs))
 			}
-			gid := uint16(glyph.GlyphID)
-			if glyph.GlyphID < 0 {
-				characters := []rune(glyph.Text)
-				gid = metrics.GlyphIndex(characters[0])
+			for i, glyph := range glyphs {
+				if glyph.GlyphID > math.MaxUint16 || glyph.GlyphID < 0 && glyph.Text == "" {
+					return nil, fmt.Errorf("invalid glyph index %d", glyph.GlyphID)
+				}
+				gid := uint16(glyph.GlyphID)
+				if glyph.GlyphID < 0 {
+					characters := []rune(glyph.Text)
+					gid = metrics.GlyphIndex(characters[0])
+				}
+				ids[i] = gid
 			}
-			ids[i] = gid
 		}
 		paths, err := r.preparedOutlines(prepared, metrics, ids, size)
 		if err != nil {
 			return nil, err
 		}
+		result.Glyphs = slices.Grow(result.Glyphs, len(ids))
 		positioner := NewTextPositioner(code, object.ReadDirection)
 		for i, gid := range ids {
 			if i%64 == 0 && r.pageContext != nil {
@@ -410,8 +432,8 @@ func (r *Renderer) preparedOutlines(prepared *PreparedFont, metrics FontMetrics,
 	}
 	result := make([]GeometryPath, len(glyphs))
 	var indices []int
-	missing := make([]uint16, 0)
-	unique := make(map[uint16]int)
+	var missing []uint16
+	var unique map[uint16]int
 	for i, glyph := range glyphs {
 		if i%64 == 0 && r.pageContext != nil {
 			if err := r.pageContext.Err(); err != nil {
@@ -428,6 +450,7 @@ func (r *Renderer) preparedOutlines(prepared *PreparedFont, metrics FontMetrics,
 			for j := range indices {
 				indices[j] = -1
 			}
+			unique = make(map[uint16]int)
 		}
 		index, ok := unique[glyph]
 		if !ok {

@@ -94,6 +94,9 @@ type renderCacheEntry[K comparable, V any] struct {
 	node  *cacheNode
 }
 
+// imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
+type imageEffectCacheKey struct{}
+
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
 // 入参: options 并行及内存选项
 // 返回: *Runtime 共享运行时策略, error 参数错误
@@ -571,9 +574,6 @@ func (r *Runtime) evictOne() bool {
 	}
 	return true
 }
-
-// imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
-type imageEffectCacheKey struct{}
 
 // sharedBackendCache 获取或初始化指定键名的线程安全共享缓存
 // 入参: r 渲染器, key 缓存标识键, limit 容量上限字节数

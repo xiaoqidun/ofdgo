@@ -26,6 +26,9 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pdfAxialDiscontinuousBandLimit 限制轴向硬跳变渐变纯矢量分解的最大连续子段数
+const pdfAxialDiscontinuousBandLimit = 256
+
 // pdfShadingPixel 保存抗锯齿覆盖率与混合空间分量
 type pdfShadingPixel = codecpdf.ShadingPixel
 
@@ -58,6 +61,16 @@ type pdfMeshKey struct {
 type pdfLinearMeshKey struct {
 	mesh  *pdfgo.MeshGradient
 	index int
+}
+
+// pdfAxialBand 保存轴向渐变连续无跳变子区间的参数范围及色标
+type pdfAxialBand struct {
+	hasLo, hasHi       bool
+	lo, hi             float64
+	gradStart, gradEnd float64
+	solid              bool
+	solidStop          pdfgo.GradientStop
+	stops              []pdfgo.GradientStop
 }
 
 // pdfICCTransfer 检查OFD可原生表达的ICC模型与单位分量范围
@@ -110,19 +123,6 @@ func pdfGradientStopsError(stops []pdfgo.GradientStop, space *pdfgo.ColorSpace) 
 		}
 	}
 	return nil
-}
-
-// pdfAxialDiscontinuousBandLimit 限制轴向硬跳变渐变纯矢量分解的最大连续子段数
-const pdfAxialDiscontinuousBandLimit = 256
-
-// pdfAxialBand 保存轴向渐变连续无跳变子区间的参数范围及色标
-type pdfAxialBand struct {
-	hasLo, hasHi       bool
-	lo, hi             float64
-	gradStart, gradEnd float64
-	solid              bool
-	solidStop          pdfgo.GradientStop
-	stops              []pdfgo.GradientStop
 }
 
 // pdfGradientDiscontinuous 判断渐变色标是否包含同位置或亚容差硬跳变

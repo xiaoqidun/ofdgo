@@ -30,6 +30,24 @@ const pdfPatternCellLimit = 8 << 20
 // pdfPatternDenseFoldLimit 限制矢量重叠展开的最大单元副本数量
 const pdfPatternDenseFoldLimit = 256
 
+// pdfPatternCellKey 隔离图案来源、基色、坐标、精度、混合空间与目标文档资源
+type pdfPatternCellKey struct {
+	source                *pdfgo.TilingPattern
+	base                  pdfgo.Paint
+	matrix                pdfgo.Matrix
+	patternOffset         pdfgo.Point
+	dpi                   float64
+	editor                *Editor
+	space                 *pdfgo.ColorSpace
+	pageWidth, pageHeight float64
+}
+
+// pdfPatternCell 保存图案快照及单元内部的来源区段
+type pdfPatternCell struct {
+	pattern *Pattern
+	origin  pdfObjectOrigin
+}
+
 // pdfPatternOverPixel 使用标准预乘源覆盖混合单个像素
 // 入参: dst 目标RGBA像素切片, src 源RGBA像素切片
 func pdfPatternOverPixel(dst, src []byte) {
@@ -66,24 +84,6 @@ func pdfPatternAsRGBA(src image.Image) *image.RGBA {
 		}
 	}
 	return dst
-}
-
-// pdfPatternCellKey 隔离图案来源、基色、坐标、精度、混合空间与目标文档资源
-type pdfPatternCellKey struct {
-	source                *pdfgo.TilingPattern
-	base                  pdfgo.Paint
-	matrix                pdfgo.Matrix
-	patternOffset         pdfgo.Point
-	dpi                   float64
-	editor                *Editor
-	space                 *pdfgo.ColorSpace
-	pageWidth, pageHeight float64
-}
-
-// pdfPatternCell 保存图案快照及单元内部的来源区段
-type pdfPatternCell struct {
-	pattern *Pattern
-	origin  pdfObjectOrigin
 }
 
 // pdfPatternInstanceRange 收缩已知路径及图片的实例范围，未知边界保留完整范围

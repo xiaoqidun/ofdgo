@@ -90,6 +90,21 @@ type sharedStateForker interface {
 	forkSharedState(src, dst *Renderer)
 }
 
+// backendCompatibilityResetter 清理单个后端在兼容选项变化后失效的局部状态
+type backendCompatibilityResetter interface {
+	resetCompatibility()
+}
+
+// sharedPathCacheKey 标识在包路径大小写兼容模式切换时需清理的共享缓存键
+type sharedPathCacheKey interface {
+	clearOnPathCaseChange()
+}
+
+// backendSyncChildInheriter 允许后端将父渲染器的只读缓存继承给同Goroutine子渲染器
+type backendSyncChildInheriter interface {
+	inheritSyncChild(child *Renderer)
+}
+
 // mergeScopedResources 按常数时间索引将页面局部资源合并至基准表，保留外部显式覆盖
 // 入参: base 基准资源表, docIndex 文档级资源索引, docFallback 文档级回退表, hasReader 是否绑定阅读器, locals 各局部资源文件的精确表
 // 返回: map[string]T 合并后的作用域资源表
@@ -662,21 +677,6 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	renderer.pageContext = r.pageContext
 	renderer.transparentBackground = r.transparentBackground
 	return renderer
-}
-
-// backendCompatibilityResetter 清理单个后端在兼容选项变化后失效的局部状态
-type backendCompatibilityResetter interface {
-	resetCompatibility()
-}
-
-// sharedPathCacheKey 标识在包路径大小写兼容模式切换时需清理的共享缓存键
-type sharedPathCacheKey interface {
-	clearOnPathCaseChange()
-}
-
-// backendSyncChildInheriter 允许后端将父渲染器的只读缓存继承给同Goroutine子渲染器
-type backendSyncChildInheriter interface {
-	inheritSyncChild(child *Renderer)
 }
 
 // syncChildRenderer 派生同Goroutine同步子渲染器，复用父渲染器已有字体族缓存

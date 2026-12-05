@@ -49,14 +49,6 @@ func FixDataAggressive(data []byte, fixCmap, fixName bool) (bool, []byte, map[ru
 	return fixed, newData, mapping, mc, err
 }
 
-// SFNTData 保留字体原始表数据和时间，重新计算目录与校验和
-// 入参: tables 原始字体表
-// 返回: []byte 独立SFNT数据
-func SFNTData(tables map[string][]byte) []byte {
-	data, _ := SerializeOTF(tables)
-	return data
-}
-
 // isBareCFFData 检查是否为CFF裸字体数据
 // 入参: data 字体数据
 // 返回: bool 是否为CFF裸数据

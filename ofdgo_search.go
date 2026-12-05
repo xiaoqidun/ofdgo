@@ -122,6 +122,26 @@ type textPageTokens struct {
 	parents []string
 }
 
+// textRunGeometry 保存文本对象首尾端点的页面坐标、阅读方向及行高
+type textRunGeometry struct {
+	valid       bool
+	fromSpans   bool
+	startX      float64
+	startY      float64
+	endX        float64
+	endY        float64
+	startDirX   float64
+	startDirY   float64
+	endDirX     float64
+	endDirY     float64
+	startH      float64
+	endH        float64
+	startBoxTop float64
+	startBoxBot float64
+	endBoxTop   float64
+	endBoxBot   float64
+}
+
 // NewPageTextCache 创建文字索引缓存，预算包含字符区域和条目开销
 // 入参: bytes 内存预算，非正数禁用缓存
 // 返回: *PageTextCache 独立缓存
@@ -790,26 +810,6 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 	return ctx.Err()
 }
 
-// textRunGeometry 保存文本对象首尾端点的页面坐标、阅读方向及行高
-type textRunGeometry struct {
-	valid       bool
-	fromSpans   bool
-	startX      float64
-	startY      float64
-	endX        float64
-	endY        float64
-	startDirX   float64
-	startDirY   float64
-	endDirX     float64
-	endDirY     float64
-	startH      float64
-	endH        float64
-	startBoxTop float64
-	startBoxBot float64
-	endBoxTop   float64
-	endBoxBot   float64
-}
-
 // isCJKTextRune 判断字符是否属于中日韩文字或全角标点
 // 入参: r 字符
 // 返回: bool 是否为中日韩或全角字符
@@ -1111,15 +1111,6 @@ func (p *TextSearchIndex) searchSize() int64 {
 		size += int64(cap(group.offsets))*int64(unsafe.Sizeof(int(0))) + int64(cap(group.runes))*4 + int64(len(group.folded))
 	}
 	return size
-}
-
-// addRun 收集原始文本，字形索引不替代Unicode原文
-// 入参: obj 文本对象
-// 返回: *TextRun 文本及待填充的字符区域
-func (p *PageText) addRun(obj TextObject) *TextRun {
-	text := obj.Text()
-	p.Runs = append(p.Runs, TextRun{ID: obj.ID, Text: text, Boxes: make([]Box, utf8.RuneCountInString(text))})
-	return &p.Runs[len(p.Runs)-1]
 }
 
 // searchPageTextByIndexContext 先通过零字体纯文本预筛未命中页，仅对候选页计算几何包围盒

@@ -1204,9 +1204,9 @@ func cleanGlyphText(s string) string {
 }
 
 // xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
-// 入参: r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
+// 入参: session 流式导出会话, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
 // 返回: bool 是否需要输出裁剪容器
-func xpsTextNeedsClip(r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
+func xpsTextNeedsClip(session *xpsStreamSession, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
 	if clip == nil {
 		return false
 	}
@@ -1220,6 +1220,71 @@ func xpsTextNeedsClip(r *Renderer, geometry GeometryBackend, prepared *PreparedF
 	if prepared == nil || metrics == nil || len(glyphs) == 0 {
 		return true
 	}
+	const tol = 1e-4
+	minX, minY := rect.X-tol, rect.Y-tol
+	maxX, maxY := rect.X+rect.W+tol, rect.Y+rect.H+tol
+	var isDefaultGeom bool
+	switch geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		isDefaultGeom = true
+	}
+	if session != nil && isDefaultGeom {
+		key := xpsGlyphBoundsKey{digest: prepared.digest, size: sizeMM}
+		if key.digest == ([32]byte{}) {
+			key.font = prepared
+		}
+		var missing []uint16
+		var seen map[uint16]struct{}
+		for _, g := range glyphs {
+			key.gid = g.gid
+			if session.glyphBounds != nil {
+				if _, hit := session.glyphBounds[key]; hit {
+					continue
+				}
+			}
+			if seen == nil {
+				seen = make(map[uint16]struct{})
+			}
+			if _, dup := seen[g.gid]; !dup {
+				seen[g.gid] = struct{}{}
+				missing = append(missing, g.gid)
+			}
+		}
+		if len(missing) > 0 {
+			outlines, err := r.preparedOutlines(prepared, metrics, missing, sizeMM)
+			if err != nil {
+				return true
+			}
+			if session.glyphBounds == nil {
+				session.glyphBounds = make(map[xpsGlyphBoundsKey]Box)
+			}
+			for i, gid := range missing {
+				var lb Box
+				if len(outlines[i]) > 0 {
+					lb, err = geometry.Bounds(outlines[i])
+					if err != nil {
+						return true
+					}
+				}
+				key.gid = gid
+				session.glyphBounds[key] = lb
+			}
+		}
+		for _, g := range glyphs {
+			key.gid = g.gid
+			lb := session.glyphBounds[key]
+			if lb == (Box{}) {
+				continue
+			}
+			box := gm.TransformBox(lb)
+			box.X += g.mmX
+			box.Y += g.mmY
+			if box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY {
+				return true
+			}
+		}
+		return false
+	}
 	gids := make([]uint16, len(glyphs))
 	for i, g := range glyphs {
 		gids[i] = g.gid
@@ -1228,9 +1293,6 @@ func xpsTextNeedsClip(r *Renderer, geometry GeometryBackend, prepared *PreparedF
 	if err != nil {
 		return true
 	}
-	const tol = 1e-4
-	minX, minY := rect.X-tol, rect.Y-tol
-	maxX, maxY := rect.X+rect.W+tol, rect.Y+rect.H+tol
 	for i, g := range glyphs {
 		if len(outlines[i]) == 0 {
 			continue
@@ -1239,8 +1301,9 @@ func xpsTextNeedsClip(r *Renderer, geometry GeometryBackend, prepared *PreparedF
 		if err != nil {
 			return true
 		}
-		m := TranslationMatrix(g.mmX, g.mmY).Multiply(gm)
-		box := m.TransformBox(lb)
+		box := gm.TransformBox(lb)
+		box.X += g.mmX
+		box.Y += g.mmY
 		if box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY {
 			return true
 		}
@@ -1560,7 +1623,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	if len(elements) == 0 {
 		return true
 	}
-	if xpsTextNeedsClip(pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
+	if xpsTextNeedsClip(pr.session, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
 		gp, err := geometryToGfxPath(*clip)
 		if err != nil {
 			return false

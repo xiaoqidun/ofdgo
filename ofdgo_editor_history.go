@@ -49,6 +49,18 @@ type editorOriginChange struct {
 	value   *editorObjectOrigin
 }
 
+// editorTailResources 保存源快照切换期间尾部追加的会话资源及关联缓存
+type editorTailResources struct {
+	resources        []editorResource
+	fonts            map[string]*FontResource
+	images           map[string]image.Point
+	resourceID       map[editorResourceKey]string
+	promotedIDs      map[string]bool
+	fontRegistration editorFontRegistration
+	fontBackend      FontResourceBackend
+	maxID            uint64
+}
+
 // copyEditorPage 复制页面容器，共享经校验且按替换方式更新的对象数据
 // 入参: page 页面
 // 返回: PageContent 独立页面容器
@@ -668,18 +680,6 @@ func (e *Editor) canRetainResourceAcrossSnapshots(resource editorResource, exist
 	default:
 		return false
 	}
-}
-
-// editorTailResources 保存源快照切换期间尾部追加的会话资源及关联缓存
-type editorTailResources struct {
-	resources        []editorResource
-	fonts            map[string]*FontResource
-	images           map[string]image.Point
-	resourceID       map[editorResourceKey]string
-	promotedIDs      map[string]bool
-	fontRegistration editorFontRegistration
-	fontBackend      FontResourceBackend
-	maxID            uint64
 }
 
 // captureTailResources 捕获基础前缀之后的尾部会话资源及关联缓存，合并历史提升标识

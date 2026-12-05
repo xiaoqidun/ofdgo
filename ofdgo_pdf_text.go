@@ -33,6 +33,9 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pdfGSUBVertCache 按字体字节摘要缓存只读的OpenType竖排替换映射表
+var pdfGSUBVertCache sync.Map
+
 // pdfImportedFont 保存单次导入共用的字体资源、度量及源字形映射，不保存文档标识
 type pdfImportedFont struct {
 	resource    *FontResource
@@ -67,9 +70,6 @@ type pdfTextReplacements struct {
 	widget   bool
 }
 
-// pdfGSUBVertCache 按字体字节摘要缓存只读的OpenType竖排替换映射表
-var pdfGSUBVertCache sync.Map
-
 // pdfFallbackVertHolder 在Editor字体度量表中附带缓存竖排替换表，不改变主度量契约
 type pdfFallbackVertHolder struct {
 	FontMetrics
@@ -101,6 +101,12 @@ type pdfEmptyLigatureGlyph struct {
 	x   float64
 	y   float64
 	gid uint16
+}
+
+// pdfClipTextEntry 保存文字裁剪转换得到的文本对象及竖排替形或旋转后的轮廓路径
+type pdfClipTextEntry struct {
+	texts []TextObject
+	paths []PathObject
 }
 
 // pdfGlyphExplicitEmpty 判断字形是否在ToUnicode映射中显式映射为空串，与缺失映射区分开
@@ -519,12 +525,6 @@ func (r *pdfTextReplacements) markedContent(mark pdfgo.MarkedContentMark) error 
 	}
 	r.importer.warning(pdfgo.Diagnostic{Offset: mark.Offset, Message: "marked content " + string(mark.Tag) + " not preserved"})
 	return nil
-}
-
-// pdfClipTextEntry 保存文字裁剪转换得到的文本对象及竖排替形或旋转后的轮廓路径
-type pdfClipTextEntry struct {
-	texts []TextObject
-	paths []PathObject
 }
 
 // apply 合并可等价表示的替换区段及相邻显式空串连字，原文相同但样式不同的区段保留原图元

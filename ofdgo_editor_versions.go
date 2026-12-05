@@ -27,6 +27,14 @@ import (
 	"strings"
 )
 
+// deletedVersionSignaturePlan 保存删除版本后需同步执行的签章入口与文件清理计划
+type deletedVersionSignaturePlan struct {
+	removeEntry  bool
+	newEntry     string
+	updatedFiles map[string][]byte
+	removedFiles map[string]bool
+}
+
 // editorVersionDefault 修改版本入口的Current属性，不改变条目顺序或其他属性
 // 入参: ctx 取消上下文, data OFD入口原文, body 文档节点, id 默认版本，空值取消默认版本
 // 返回: []byte 更新后的入口, error 属性编码错误
@@ -595,14 +603,6 @@ func (e *Editor) DeleteVersionContext(ctx context.Context, id string) error {
 	}, func(next *Editor, _ *Reader) {
 		next.deleteVersionToken(next.documentDirectory(), id)
 	})
-}
-
-// deletedVersionSignaturePlan 保存删除版本后需同步执行的签章入口与文件清理计划
-type deletedVersionSignaturePlan struct {
-	removeEntry  bool
-	newEntry     string
-	updatedFiles map[string][]byte
-	removedFiles map[string]bool
 }
 
 // planDeletedVersionSignatures 计算删除指定版本后对文档签名入口、签名列表与独占签名文件的清理方案

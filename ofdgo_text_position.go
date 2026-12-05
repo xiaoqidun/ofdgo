@@ -19,7 +19,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 // TextPositioner 按OFD坐标、阅读方向及增量定位连续字形，不依赖字体或绘图库
@@ -248,23 +247,8 @@ func (v *textPositionValues) read() (float64, bool) {
 // field 读取定位数组中的下一个字段
 // 返回: string 数值或重复标记，无剩余字段时为空
 func (v *textPositionValues) field() string {
-	start := -1
-	for end, r := range v.data {
-		if unicode.IsSpace(r) || r == ',' {
-			if start >= 0 {
-				field := v.data[start:end]
-				v.data = v.data[end:]
-				return field
-			}
-		} else if start < 0 {
-			start = end
-		}
-	}
-	var field string
-	if start >= 0 {
-		field = v.data[start:]
-	}
-	v.data = ""
+	field, next := nextField(v.data, 0, true)
+	v.data = v.data[next:]
 	return field
 }
 

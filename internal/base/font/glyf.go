@@ -25,6 +25,12 @@ import (
 	"github.com/go-text/typesetting/font/opentype"
 )
 
+// TrueType复合字形展开的最大嵌套深度和分量访问次数
+const (
+	maxTTCompositeDepth = 32
+	maxTTCompositeSteps = 4096
+)
+
 // Outliner 缓存字体程序并提取独立字形轮廓
 type Outliner struct {
 	Font     *SFNT
@@ -37,12 +43,6 @@ type Outliner struct {
 	mu       sync.Mutex
 	warnings map[uint16]error
 }
-
-// TrueType复合字形展开的最大嵌套深度和分量访问次数
-const (
-	maxTTCompositeDepth = 32
-	maxTTCompositeSteps = 4096
-)
 
 // ttCompositeWalk 记录TrueType复合字形递归展开时的环检测与预算状态
 type ttCompositeWalk struct {

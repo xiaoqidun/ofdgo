@@ -44,7 +44,16 @@ type xpsStreamSession struct {
 	images      map[[32]byte]xpsExportImage
 	pageAnchors map[int][]xpsPageAnchor
 	anchorSeen  map[string]bool
+	glyphBounds map[xpsGlyphBoundsKey]Box
 	err         error
+}
+
+// xpsGlyphBoundsKey 按字体、字形与毫米字号缓存XPS字形包围盒
+type xpsGlyphBoundsKey struct {
+	digest [32]byte
+	font   *PreparedFont
+	gid    uint16
+	size   float64
 }
 
 // xpsPageAnchor 记录目标页面需注入的命名坐标锚点

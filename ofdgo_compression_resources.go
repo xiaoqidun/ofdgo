@@ -97,13 +97,6 @@ func outputResourceDigest(ctx context.Context, reader *Reader, parts map[string]
 	return [32]byte(hash.Sum(nil)), ctx.Err()
 }
 
-// resourceFontUsage 按已确认的文档作用域合并各字体文件的字符和字形引用
-// 入参: ctx 取消上下文, resources 资源索引, scoped 各索引的用字范围, read 输出文件读取方法
-// 返回: map[string]*editorFontUsage 各字体文件的用字, error 读取或取消错误
-func resourceFontUsage(ctx context.Context, resources []string, scoped map[string]*editorResourceRefs, read func(string) ([]byte, error)) (map[string]*editorFontUsage, error) {
-	return resourceFontUsageWithResolver(ctx, resources, scoped, read, nil)
-}
-
 // resourceFontUsageWithResolver 按已确认的文档作用域合并各字体文件的字符和字形引用，并按需映射至物理路径
 // 入参: ctx 取消上下文, resources 资源索引, scoped 各索引的用字范围, read 输出文件读取方法, resolve 路径归一化函数
 // 返回: map[string]*editorFontUsage 各字体文件的用字, error 读取或取消错误
@@ -823,13 +816,6 @@ func (e *Editor) prepareOutputFonts(keys []string, usages map[string]*editorFont
 		return nil, err
 	}
 	return errs, ctx.Err()
-}
-
-// compressionFontUsage 按文档合并共享字体用字，版本编辑仅统计选中入口
-// 入参: ctx 取消上下文, documents 文档入口, resources 资源索引, references 各文件引用, read 输出文件读取方法
-// 返回: map[string]*editorFontUsage 各字体文件的用字，无法确定作用域时为空, error 读取或取消错误
-func (r *Reader) compressionFontUsage(ctx context.Context, documents map[string]bool, resources []string, references map[string]*editorResourceRefs, read func(string) ([]byte, error)) (map[string]*editorFontUsage, error) {
-	return r.compressionFontUsageWithResolver(ctx, documents, resources, references, read, nil)
 }
 
 // compressionFontUsageWithResolver 按文档合并共享字体用字并支持将路径归一化为物理条目路径

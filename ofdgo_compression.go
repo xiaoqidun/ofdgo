@@ -89,6 +89,64 @@ type CompressionOptions struct {
 	MaxDPI  int              `json:"maxDPI,omitempty"`
 }
 
+// WriteOptions 配置OFD输出副本，不修改编辑资源和撤销记录
+type WriteOptions struct{ Compression CompressionOptions }
+
+// outputOptimization 保存单次写出的配置、图片路径及压缩进度，复用压缩器
+type outputOptimization struct {
+	ctx             context.Context
+	options         CompressionOptions
+	images          map[string]bool
+	sizes           map[string]image.Point
+	protectionReady bool
+	protected       bool
+	protectedDocs   map[int]bool
+	protectedFiles  map[string]bool
+	completed       int
+	deflater        *flate.Writer
+	resources       *editorResourceSelection
+	references      *renderCache[editorScanKey, editorScanValue]
+}
+
+// outputCompressionBuffer 限制候选ZIP编码，不能缩小时终止本次压缩
+type outputCompressionBuffer struct {
+	buffer   *bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+// zipPreparedKind 标识并行预压缩条目的最终写出方式
+type zipPreparedKind uint8
+
+// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果与同步信号
+type zipPreparedEntry struct {
+	kind     zipPreparedKind
+	header   zip.FileHeader
+	data     []byte
+	payload  []byte
+	file     *zip.File
+	staged   *editorStagedPage
+	estBytes int64
+	err      error
+	done     chan struct{}
+}
+
+// zipParallelWriter 在有界滑动窗口与内存预算内并行预压缩ZIP条目，主线程按确定顺序写出
+type zipParallelWriter struct {
+	editor   *Editor
+	archive  *zip.Writer
+	ctx      context.Context
+	cancel   context.CancelFunc
+	jobs     chan *zipPreparedEntry
+	pending  []*zipPreparedEntry
+	window   int
+	maxBytes int64
+	inFlight int64
+	copyBuf  []byte
+	group    sync.WaitGroup
+	closed   bool
+}
+
 // Validate 检查压缩档位、画质及精度范围
 // 返回: error 参数错误
 func (o CompressionOptions) Validate() error {
@@ -148,64 +206,6 @@ func (o CompressionOptions) pdfOptions() pdfgo.CompressionOptions {
 		Quality: o.Quality,
 		MaxDPI:  o.MaxDPI,
 	}
-}
-
-// WriteOptions 配置OFD输出副本，不修改编辑资源和撤销记录
-type WriteOptions struct{ Compression CompressionOptions }
-
-// outputOptimization 保存单次写出的配置、图片路径及压缩进度，复用压缩器
-type outputOptimization struct {
-	ctx             context.Context
-	options         CompressionOptions
-	images          map[string]bool
-	sizes           map[string]image.Point
-	protectionReady bool
-	protected       bool
-	protectedDocs   map[int]bool
-	protectedFiles  map[string]bool
-	completed       int
-	deflater        *flate.Writer
-	resources       *editorResourceSelection
-	references      *renderCache[editorScanKey, editorScanValue]
-}
-
-// outputCompressionBuffer 限制候选ZIP编码，不能缩小时终止本次压缩
-type outputCompressionBuffer struct {
-	buffer   *bytes.Buffer
-	limit    int
-	exceeded bool
-}
-
-// zipPreparedKind 标识并行预压缩条目的最终写出方式
-type zipPreparedKind uint8
-
-// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果与同步信号
-type zipPreparedEntry struct {
-	kind     zipPreparedKind
-	header   zip.FileHeader
-	data     []byte
-	payload  []byte
-	file     *zip.File
-	staged   *editorStagedPage
-	estBytes int64
-	err      error
-	done     chan struct{}
-}
-
-// zipParallelWriter 在有界滑动窗口与内存预算内并行预压缩ZIP条目，主线程按确定顺序写出
-type zipParallelWriter struct {
-	editor   *Editor
-	archive  *zip.Writer
-	ctx      context.Context
-	cancel   context.CancelFunc
-	jobs     chan *zipPreparedEntry
-	pending  []*zipPreparedEntry
-	window   int
-	maxBytes int64
-	inFlight int64
-	copyBuf  []byte
-	group    sync.WaitGroup
-	closed   bool
 }
 
 // newZipParallelWriter 在压缩写包且具备多核预算时创建有界并行预压缩流水线

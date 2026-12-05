@@ -84,13 +84,6 @@ func unwrapEncodedImage(img image.Image) image.Image {
 	return img
 }
 
-// imageWithEffects 合并同尺寸二值蒙版和对象透明度，保留原图采样精度及只读像素
-// 入参: ctx 取消上下文，nil使用后台上下文, img 原图, mask 二值蒙版，可为空, alpha 对象透明度，可为空
-// 返回: image.Image 处理后的图片, error 蒙版、解码或取消错误
-func imageWithEffects(ctx context.Context, img, mask image.Image, alpha *int) (image.Image, error) {
-	return imageWithEffectsCompat(ctx, img, mask, alpha, false, false)
-}
-
 // imageWithEffectsCompat 合并图像蒙版、对象透明度与非标准兼容效果，保留原图采样精度及只读像素
 // 入参: ctx 取消上下文，nil使用后台上下文, img 原图, mask 蒙版图像，可为空, alpha 对象透明度，可为空, relaxMask 是否放宽蒙版校验, transparentStamp 是否将印章白色背景转为透明
 // 返回: image.Image 处理后的图片, error 蒙版、解码或取消错误

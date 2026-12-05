@@ -88,14 +88,6 @@ type fontFaceResolveError struct {
 	err error
 }
 
-// Error 返回字面解析错误描述
-// 返回: string 错误信息
-func (e fontFaceResolveError) Error() string { return e.err.Error() }
-
-// Unwrap 返回底层字面解析错误
-// 返回: error 底层错误
-func (e fontFaceResolveError) Unwrap() error { return e.err }
-
 // sharedFontSourceIndex 为派生渲染器提供并发安全的目录、文件系统与字体候选共享索引
 type sharedFontSourceIndex struct {
 	mu          sync.RWMutex
@@ -114,6 +106,14 @@ type fontSourceCache struct {
 	fallback     ResolvedFont
 	fallbackRead bool
 }
+
+// Error 返回字面解析错误描述
+// 返回: string 错误信息
+func (e fontFaceResolveError) Error() string { return e.err.Error() }
+
+// Unwrap 返回底层字面解析错误
+// 返回: error 底层错误
+func (e fontFaceResolveError) Unwrap() error { return e.err }
 
 // newSharedFontSourceIndex 创建并发安全的共享字体来源索引
 // 返回: *sharedFontSourceIndex 共享字体来源索引

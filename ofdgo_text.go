@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"context"
 	"encoding/xml"
-	"math"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -92,28 +91,6 @@ func indexGlyphSpans(count int) [][2]int {
 		spans[i] = [2]int{0, 1}
 	}
 	return spans
-}
-
-// hasTextMatrix 判断文本是否需要应用字形变换
-// 入参: ctm 变换矩阵
-// 返回: bool 是否需要变换
-func hasTextMatrix(ctm Matrix) bool {
-	const eps = 1e-9
-	return math.Abs(ctm.a-1) > eps || math.Abs(ctm.b) > eps || math.Abs(ctm.c) > eps || math.Abs(ctm.d-1) > eps
-}
-
-// textCodePositioned 判断文本编码是否带显式定位
-// 入参: textCode 文本编码, xs 横坐标读取器, ys 纵坐标读取器
-// 返回: bool 是否带显式定位
-func textCodePositioned(textCode TextCode, xs, ys textPositionValues) bool {
-	if strings.TrimSpace(textCode.DeltaX) != "" || strings.TrimSpace(textCode.DeltaY) != "" {
-		return true
-	}
-	xs.next()
-	ys.next()
-	_, multipleX := xs.next()
-	_, multipleY := ys.next()
-	return multipleX || multipleY
 }
 
 // textCodeXMLValue 将空格转义还原为字符，供XML写出层统一编码

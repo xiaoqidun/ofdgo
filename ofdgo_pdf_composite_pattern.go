@@ -47,6 +47,12 @@ type pdfDensePatternFold struct {
 	channels []uint8
 }
 
+// pdfShadingSourceKey 区分图案的使用几何及填充或描边
+type pdfShadingSourceKey struct {
+	pattern  *pdfgo.ShadingPattern
+	geometry pdfCompositeKey
+}
+
 // pdfCompositeOverPixel 对两个透明底合成像素执行标准源覆盖混合
 // 入参: dst 目标像素, src 源像素, components 颜色分量数
 func pdfCompositeOverPixel(dst *pdfCompositePixel, src pdfCompositePixel, components int) {
@@ -69,12 +75,6 @@ func pdfCompositeOverPixel(dst *pdfCompositePixel, src pdfCompositePixel, compon
 	if dst.Effect > dst.Shape {
 		dst.Effect = dst.Shape
 	}
-}
-
-// pdfShadingSourceKey 区分图案的使用几何及填充或描边
-type pdfShadingSourceKey struct {
-	pattern  *pdfgo.ShadingPattern
-	geometry pdfCompositeKey
 }
 
 // pdfCompositePatternCell 合并互不重叠单元的覆盖贡献，避免相邻抗锯齿边缘重复混合

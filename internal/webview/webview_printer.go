@@ -128,7 +128,7 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 	h.configMu.Unlock()
 	h.printerMu.Lock()
 	oldSrv := h.printerServer
-	if oldSrv == nil && printer.Probe(previous.ListenAddress) != "" {
+	if oldSrv == nil && printer.Probe(next.ListenAddress) != "" {
 		h.printerMu.Unlock()
 		return h.queryVirtualPrinter(), nil
 	}
