@@ -263,45 +263,6 @@ func gfxStrokeStyleFromOptions(options StrokeOptions) gfxgo.StrokeStyle {
 	return style
 }
 
-// gfxPointPath 保留普通闭合轮廓并将闭合单点转换为零长绘制段
-// 入参: path 原始几何路径
-// 返回: GeometryPath 转换后的路径, bool 是否含单点绘制子路径
-func gfxPointPath(path GeometryPath) (GeometryPath, bool) {
-	result := path
-	var start Point
-	point, drawn, active, found, copied := false, false, false, false, false
-	for i, segment := range path {
-		switch segment.Verb {
-		case GeometryMove:
-			found = found || point && drawn
-			start = segment.End
-			point, drawn, active = true, false, true
-		case GeometryClose:
-			if point && active {
-				if !copied {
-					result = slices.Clone(path)
-					copied = true
-				}
-				result[i] = GeometrySegment{Verb: GeometryLine, End: start}
-				found = true
-			}
-			point, drawn, active = true, false, false
-		case GeometryLine:
-			point = point && segment.End == start
-			drawn, active = true, true
-		case GeometryQuad:
-			point = point && segment.End == start && segment.Control1 == start
-			drawn, active = true, true
-		case GeometryCubic:
-			point = point && segment.End == start && segment.Control1 == start && segment.Control2 == start
-			drawn, active = true, true
-		default:
-			point, drawn, active = false, true, true
-		}
-	}
-	return result, found || point && drawn
-}
-
 // Curves 在输出边界将椭圆弧转换为高精度三次贝塞尔曲线，其他指令保持原样
 // 入参: path 页面路径
 // 返回: GeometryPath 贝塞尔路径, error 路径错误
@@ -460,7 +421,7 @@ func (DefaultBackend) Normalize(path GeometryPath, evenOdd bool) (GeometryPath, 
 	return gfxPathToGeometry(res), nil
 }
 
-// Combine 计算两个非零填充区域的布尔运算，优先命中矩形与凸多边形快速路径
+// Combine 计算两个非零填充区域的布尔运算
 // 入参: left 左路径, right 右路径, operation 运算类型
 // 返回: GeometryPath 结果路径, error 运算错误
 func (DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperation) (GeometryPath, error) {
@@ -469,92 +430,6 @@ func (DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperat
 	}
 	if err := right.validate(); err != nil {
 		return nil, err
-	}
-	if operation == GeometryIntersect {
-		if len(left) == 0 || len(right) == 0 {
-			return nil, nil
-		}
-		if lr, lok := geometryRectangleBounds(left); lok {
-			if rr, rok := geometryRectangleBounds(right); rok {
-				x0, y0 := max(lr.X, rr.X), max(lr.Y, rr.Y)
-				x1, y1 := min(lr.X+lr.W, rr.X+rr.W), min(lr.Y+lr.H, rr.Y+rr.H)
-				if x1 <= x0 || y1 <= y0 {
-					return nil, nil
-				}
-				return geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}), nil
-			}
-			if rb, err := right.Bounds(); err == nil {
-				if rb.X >= lr.X && rb.Y >= lr.Y && rb.X+rb.W <= lr.X+lr.W && rb.Y+rb.H <= lr.Y+lr.H {
-					return slices.Clone(right), nil
-				}
-				if rb.X+rb.W <= lr.X || lr.X+lr.W <= rb.X || rb.Y+rb.H <= lr.Y || lr.Y+lr.H <= rb.Y {
-					return nil, nil
-				}
-			}
-		} else if rr, rok := geometryRectangleBounds(right); rok {
-			if lb, err := left.Bounds(); err == nil {
-				if lb.X >= rr.X && lb.Y >= rr.Y && lb.X+lb.W <= rr.X+rr.W && lb.Y+lb.H <= rr.Y+rr.H {
-					return slices.Clone(left), nil
-				}
-				if lb.X+lb.W <= rr.X || rr.X+rr.W <= lb.X || lb.Y+lb.H <= rr.Y || rr.Y+rr.H <= lb.Y {
-					return nil, nil
-				}
-			}
-		}
-		if lp, lok := convexGeometryPolygon(left); lok {
-			if rp, rok := convexGeometryPolygon(right); rok {
-				if pts, ok := basegeom.ClipPolygon(lp, rp); ok {
-					if len(pts) < 3 {
-						return nil, nil
-					}
-					res := make(GeometryPath, 0, len(pts)+2)
-					res = append(res, GeometrySegment{Verb: GeometryMove, End: pts[0]})
-					for _, pt := range pts[1:] {
-						res = append(res, GeometrySegment{Verb: GeometryLine, End: pt})
-					}
-					res = append(res, GeometrySegment{Verb: GeometryClose, End: pts[0]})
-					return res, nil
-				}
-			}
-		}
-		if clipped, ok, err := clipLinearFillGeometry(left, right); ok && err == nil {
-			if len(clipped) == 0 {
-				return nil, nil
-			}
-			gp, gerr := geometryToGfxPath(clipped)
-			if gerr == nil {
-				if res, serr := gfxgo.Simplify(gp, gfxgo.FillNonZero, 0.01); serr == nil {
-					return gfxPathToGeometry(res), nil
-				}
-			}
-		}
-		if clipped, ok, err := clipLinearFillGeometry(right, left); ok && err == nil {
-			if len(clipped) == 0 {
-				return nil, nil
-			}
-			gp, gerr := geometryToGfxPath(clipped)
-			if gerr == nil {
-				if res, serr := gfxgo.Simplify(gp, gfxgo.FillNonZero, 0.01); serr == nil {
-					return gfxPathToGeometry(res), nil
-				}
-			}
-		}
-	} else if operation == GeometryUnion {
-		if lr, lok := geometryRectangleBounds(left); lok {
-			if rr, rok := geometryRectangleBounds(right); rok {
-				x0, y0 := min(lr.X, rr.X), min(lr.Y, rr.Y)
-				x1, y1 := max(lr.X+lr.W, rr.X+rr.W), max(lr.Y+lr.H, rr.Y+rr.H)
-				ox0, oy0 := max(lr.X, rr.X), max(lr.Y, rr.Y)
-				ox1, oy1 := min(lr.X+lr.W, rr.X+rr.W), min(lr.Y+lr.H, rr.Y+rr.H)
-				overlap := 0.0
-				if ox1 > ox0 && oy1 > oy0 {
-					overlap = (ox1 - ox0) * (oy1 - oy0)
-				}
-				if basegeom.Equal(lr.W*lr.H+rr.W*rr.H-overlap, (x1-x0)*(y1-y0)) {
-					return geometryRectangle(Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}), nil
-				}
-			}
-		}
 	}
 	a, err := geometryToGfxPath(left)
 	if err != nil {
@@ -594,22 +469,11 @@ func (DefaultBackend) Stroke(path GeometryPath, options StrokeOptions) (Geometry
 	if len(path) == 0 {
 		return nil, nil
 	}
-	if slices.Contains(options.Dashes, 0) {
-		return path.Stroke(options)
-	}
-	if options.Cap == "Round" {
-		if pointPath, found := gfxPointPath(path); found {
-			return pointPath.Stroke(options)
-		}
-	}
 	gp, err := geometryToGfxPath(path)
 	if err != nil {
 		return nil, err
 	}
 	if gp.Empty() {
-		if options.Cap == "Round" {
-			return path.Stroke(options)
-		}
 		return nil, nil
 	}
 	style := gfxStrokeStyleFromOptions(options)
@@ -618,7 +482,7 @@ func (DefaultBackend) Stroke(path GeometryPath, options StrokeOptions) (Geometry
 	}
 	outline, err := gfxgo.StrokePath(gp, style)
 	if err != nil {
-		return path.Stroke(options)
+		return nil, err
 	}
 	return gfxPathToGeometry(outline), nil
 }

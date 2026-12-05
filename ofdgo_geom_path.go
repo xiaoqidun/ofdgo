@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xiaoqidun/gfxgo"
 	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 )
 
@@ -298,19 +299,13 @@ func (p GeometryPath) Curves(tolerance float64) (GeometryPath, error) {
 }
 
 // Stroke 按端点和转角样式将曲线、虚线转换为非零填充轮廓
-// 曲线按Tolerance展开，默认误差为0.001毫米，重叠轮廓保持同向绕数
-// 结果未做布尔整理，按非零规则填充，区域运算需能处理重叠子路径的后端
 // 入参: options 描边样式
 // 返回: GeometryPath 描边轮廓, error 无效参数或精度限制
 func (p GeometryPath) Stroke(options StrokeOptions) (GeometryPath, error) {
 	if options.MiterLimit == 0 && !options.MiterLimitSet {
 		options.MiterLimit = defaultMiterLimit
 	}
-	result, err := toBaseGeomPath(p).Stroke(basegeom.StrokeOptions(options))
-	if unsupported, ok := err.(basegeom.UnsupportedError); ok {
-		err = fmt.Errorf("%s: %w", unsupported, ErrBackendUnavailable)
-	}
-	return fromBaseGeomPath(result), err
+	return (DefaultBackend{}).Stroke(p, options)
 }
 
 // Transform 精确变换控制点和椭圆轴，退化弧沿投影极值分段保留折返
@@ -407,16 +402,17 @@ func clipLinearFillGeometry(path, clip GeometryPath) (GeometryPath, bool, error)
 	}
 	result := make(GeometryPath, 0, len(path))
 	for _, polygon := range polygons {
-		points, clippedOK := basegeom.ClipPolygon(polygon, window)
+		points, clippedOK := gfxgo.ClipConvexPolygon(polygon, window)
 		if !clippedOK {
 			return nil, false, nil
 		}
 		if len(points) >= 3 {
-			result = append(result, GeometrySegment{Verb: GeometryMove, End: points[0]})
+			first := Point{X: points[0].X, Y: points[0].Y}
+			result = append(result, GeometrySegment{Verb: GeometryMove, End: first})
 			for _, point := range points[1:] {
-				result = append(result, GeometrySegment{Verb: GeometryLine, End: point})
+				result = append(result, GeometrySegment{Verb: GeometryLine, End: Point{X: point.X, Y: point.Y}})
 			}
-			result = append(result, GeometrySegment{Verb: GeometryClose, End: points[0]})
+			result = append(result, GeometrySegment{Verb: GeometryClose, End: first})
 		}
 	}
 	return result, true, nil
@@ -424,11 +420,11 @@ func clipLinearFillGeometry(path, clip GeometryPath) (GeometryPath, bool, error)
 
 // geometryLinearContours 提取纯直线闭合子路径顶点序列，含曲线或未闭合子路径时返回false
 // 入参: path 待提取路径
-// 返回: [][]Point 独立闭合多边形列表, bool 是否全部为合法直线闭合轮廓
-func geometryLinearContours(path GeometryPath) ([][]Point, bool) {
-	var polygons [][]Point
-	var current []Point
-	var start Point
+// 返回: [][]gfxgo.Point 独立闭合多边形列表, bool 是否全部为合法直线闭合轮廓
+func geometryLinearContours(path GeometryPath) ([][]gfxgo.Point, bool) {
+	var polygons [][]gfxgo.Point
+	var current []gfxgo.Point
+	var start gfxgo.Point
 	hasContour := false
 	closed := true
 	flush := func() bool {
@@ -461,8 +457,8 @@ func geometryLinearContours(path GeometryPath) ([][]Point, bool) {
 			if !finite(seg.End.X) || !finite(seg.End.Y) {
 				return nil, false
 			}
-			start = seg.End
-			current = []Point{seg.End}
+			start = gfxgo.Point{X: seg.End.X, Y: seg.End.Y}
+			current = []gfxgo.Point{start}
 			hasContour = true
 			closed = false
 		case GeometryLine:
@@ -473,12 +469,13 @@ func geometryLinearContours(path GeometryPath) ([][]Point, bool) {
 				if !flush() {
 					return nil, false
 				}
-				current = []Point{start}
+				current = []gfxgo.Point{start}
 				hasContour = true
 				closed = false
 			}
-			if seg.End != current[len(current)-1] {
-				current = append(current, seg.End)
+			pt := gfxgo.Point{X: seg.End.X, Y: seg.End.Y}
+			if pt != current[len(current)-1] {
+				current = append(current, pt)
 			}
 		case GeometryClose:
 			if !hasContour {
@@ -497,8 +494,8 @@ func geometryLinearContours(path GeometryPath) ([][]Point, bool) {
 
 // convexGeometryPolygon 检查单个闭合直线轮廓的所有顶点是否位于各边同侧
 // 入参: path 待检查裁剪路径
-// 返回: []Point 独立凸多边形顶点, bool 是否为单个非退化凸多边形
-func convexGeometryPolygon(path GeometryPath) ([]Point, bool) {
+// 返回: []gfxgo.Point 独立凸多边形顶点, bool 是否为单个非退化凸多边形
+func convexGeometryPolygon(path GeometryPath) ([]gfxgo.Point, bool) {
 	moves := 0
 	for _, seg := range path {
 		if seg.Verb == GeometryMove {
@@ -509,8 +506,8 @@ func convexGeometryPolygon(path GeometryPath) ([]Point, bool) {
 		}
 	}
 	polygons, ok := geometryLinearContours(path)
-	if !ok || len(polygons) != 1 || len(polygons[0]) < 3 {
+	if !ok || len(polygons) != 1 || len(polygons[0]) < 3 || !gfxgo.IsConvexPolygon(polygons[0]) {
 		return nil, false
 	}
-	return basegeom.ConvexPolygon(polygons[0])
+	return polygons[0], true
 }

@@ -1481,8 +1481,35 @@ func (v *svgPageVisitor) strokeGeometry(path GeometryPath, paint Paint, options 
 // 入参: path 几何路径
 // 返回: bool 是否包含单点子路径
 func hasPointSubpath(path GeometryPath) bool {
-	_, found := gfxPointPath(path)
-	return found
+	var start Point
+	point, drawn, active := false, false, false
+	for _, segment := range path {
+		switch segment.Verb {
+		case GeometryMove:
+			if point && drawn {
+				return true
+			}
+			start = segment.End
+			point, drawn, active = true, false, true
+		case GeometryClose:
+			if point && active {
+				return true
+			}
+			point, drawn, active = true, false, false
+		case GeometryLine:
+			point = point && segment.End == start
+			drawn, active = true, true
+		case GeometryQuad:
+			point = point && segment.End == start && segment.Control1 == start
+			drawn, active = true, true
+		case GeometryCubic:
+			point = point && segment.End == start && segment.Control1 == start && segment.Control2 == start
+			drawn, active = true, true
+		default:
+			point, drawn, active = false, true, true
+		}
+	}
+	return point && drawn
 }
 
 // simplifyClip 检测裁剪路径是否完整包含目标路径，包含时返回nil以省略冗余clipPath

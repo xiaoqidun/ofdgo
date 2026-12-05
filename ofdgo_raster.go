@@ -1082,6 +1082,55 @@ func rasterMatrixToGfx(m RasterMatrix) gfxgo.Matrix {
 	return gfxgo.Affine(m[0], m[1], m[2], m[3], m[4], m[5])
 }
 
+// nativeGfxMeshPaint 判断网格是否可直接无损转换至gfxgo原生BVH网格着色器
+// 入参: m 网格定义, localMat 局部变换矩阵
+// 返回: gfxgo.Paint 原生网格着色器, bool 是否命中原生通道
+func nativeGfxMeshPaint(m *MeshShading, localMat gfxgo.Matrix) (gfxgo.Paint, bool) {
+	if m == nil {
+		return gfxgo.Paint{}, false
+	}
+	tris := make([]gfxgo.MeshTriangle, len(m.Triangles))
+	toVertex := func(v MeshVertex) (gfxgo.MeshVertex, bool) {
+		if v.profile != nil || v.Alpha < 0 || v.Alpha > 1 {
+			return gfxgo.MeshVertex{}, false
+		}
+		var col gfxgo.Color
+		switch v.Space {
+		case "", "RGB":
+			if v.Values[0] < 0 || v.Values[0] > 1 || v.Values[1] < 0 || v.Values[1] > 1 || v.Values[2] < 0 || v.Values[2] > 1 {
+				return gfxgo.MeshVertex{}, false
+			}
+			col = gfxgo.Color{R: float32(v.Values[0]), G: float32(v.Values[1]), B: float32(v.Values[2]), A: float32(v.Alpha)}
+		case "Gray":
+			if v.Values[0] < 0 || v.Values[0] > 1 {
+				return gfxgo.MeshVertex{}, false
+			}
+			g := float32(v.Values[0])
+			col = gfxgo.Color{R: g, G: g, B: g, A: float32(v.Alpha)}
+		default:
+			return gfxgo.MeshVertex{}, false
+		}
+		return gfxgo.MeshVertex{Pos: gfxgo.Pt(v.Point.X, v.Point.Y), Color: col}, true
+	}
+	for i, tri := range m.Triangles {
+		a, okA := toVertex(tri[0])
+		b, okB := toVertex(tri[1])
+		c, okC := toVertex(tri[2])
+		if !okA || !okB || !okC {
+			return gfxgo.Paint{}, false
+		}
+		tris[i] = gfxgo.MeshTriangle{A: a, B: b, C: c}
+	}
+	var bg *gfxgo.Color
+	if m.Background.A > 0 {
+		c := gfxgo.FromPremulRGBA(m.Background)
+		bg = &c
+	}
+	paint := gfxgo.MeshGradient(tris, bg)
+	paint.Mesh.Matrix = localMat
+	return paint, true
+}
+
 // rasterPaintToGfx 将光栅画刷转换为gfxgo.Paint，支持纯色、原生渐变及OFD周期与网格着色器
 // 入参: p 光栅画刷, localMat 渐变局部附加变换矩阵
 // 返回: gfxgo.Paint 引擎着色器, error 不支持的渐变类型错误
@@ -1091,44 +1140,32 @@ func rasterPaintToGfx(p RasterPaint, localMat gfxgo.Matrix) (gfxgo.Paint, error)
 		return gfxgo.Solid(gfxgo.FromPremulRGBA(p.Color)), nil
 	}
 	if g.Kind == RasterMesh {
+		if meshPaint, ok := nativeGfxMeshPaint(g.Mesh, localMat); ok {
+			return meshPaint, nil
+		}
 		sampler := g.Mesh.NewSampler()
 		return gfxgo.ShaderPaint(func(pt gfxgo.Point) gfxgo.Color {
 			return gfxgo.FromPremulRGBA(sampler.At(pt.X, pt.Y))
 		}, localMat), nil
 	}
 	if g.Sample == nil && (g.Kind == RasterLinear || g.Kind == RasterRadial) && len(g.Stops) > 0 {
-		sameAlpha := true
-		a0 := g.Stops[0].Color.A
-		for _, s := range g.Stops[1:] {
-			if s.Color.A != a0 {
-				sameAlpha = false
-				break
-			}
-		}
 		spread := gfxgo.SpreadPad
-		native := sameAlpha
+		extStart, extEnd := true, true
+		period := 0.0
+		native := true
 		if g.Spread != nil {
-			if g.Spread.Extend != 3 {
+			extStart = g.Spread.Extend&1 != 0
+			extEnd = g.Spread.Extend&2 != 0
+			period = g.Spread.Period
+			switch g.Spread.MapType {
+			case "", "Direct":
+				spread = gfxgo.SpreadPad
+			case "Repeat":
+				spread = gfxgo.SpreadRepeat
+			case "Reflect":
+				spread = gfxgo.SpreadReflect
+			default:
 				native = false
-			} else {
-				switch g.Spread.MapType {
-				case "", "Direct":
-					spread = gfxgo.SpreadPad
-				case "Repeat":
-					if g.Spread.Period == 0 || math.Abs(g.Spread.Period-1) <= 1e-6 {
-						spread = gfxgo.SpreadRepeat
-					} else {
-						native = false
-					}
-				case "Reflect":
-					if g.Spread.Period == 0 || math.Abs(g.Spread.Period-1) <= 1e-6 {
-						spread = gfxgo.SpreadReflect
-					} else {
-						native = false
-					}
-				default:
-					native = false
-				}
 			}
 		}
 		if native {
@@ -1141,7 +1178,15 @@ func rasterPaintToGfx(p RasterPaint, localMat gfxgo.Matrix) (gfxgo.Paint, error)
 				paint = gfxgo.LinearGradient(gfxgo.Pt(g.Start.X, g.Start.Y), gfxgo.Pt(g.End.X, g.End.Y), stops, spread)
 			} else {
 				paint = gfxgo.RadialGradient(gfxgo.Pt(g.Start.X, g.Start.Y), g.R0, gfxgo.Pt(g.End.X, g.End.Y), g.R1, stops, spread)
+				if g.Spread == nil {
+					bg := stops[0].Color
+					paint.Gradient.Background = &bg
+				}
 			}
+			paint.Gradient.Period = period
+			paint.Gradient.ExtendStart = extStart
+			paint.Gradient.ExtendEnd = extEnd
+			paint.Gradient.Interp = gfxgo.GradientInterpPremul
 			paint.Gradient.Matrix = localMat
 			return paint, nil
 		}
@@ -1295,42 +1340,17 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			if err != nil {
 				return fmt.Errorf("raster command %d: %w", i, err)
 			}
-			pointPath, pointStroke := GeometryPath(nil), false
-			if options.Cap == "Round" {
-				pointPath, pointStroke = gfxPointPath(geometryFromRaster(cmd.Path))
+			rawPath, err := rasterSegmentsToGfxPath(cmd.Path)
+			if err != nil {
+				return fmt.Errorf("raster command %d: %w", i, err)
 			}
-			if (options.Cap == "Round" && pointStroke) || slices.Contains(options.Dashes, 0) {
-				srcGeom := pointPath
-				if len(srcGeom) == 0 {
-					srcGeom = geometryFromRaster(cmd.Path)
-				}
-				pageGeom, err := srcGeom.Transform(MatrixFromValues([6]float64(cmd.Transform)))
-				if err != nil {
-					return err
-				}
-				strokedGeom, err := pageGeom.Stroke(options)
-				if err != nil {
-					return err
-				}
-				strokedPath, err := geometryToGfxPath(strokedGeom)
-				if err != nil {
-					return err
-				}
-				rec.SetMatrix(pxScale)
-				rec.Fill(strokedPath, gfxgo.FillNonZero, paint)
-			} else {
-				rawPath, err := rasterSegmentsToGfxPath(cmd.Path)
-				if err != nil {
-					return fmt.Errorf("raster command %d: %w", i, err)
-				}
-				pagePath := rawPath.Transform(localGfxMat)
-				style := gfxStrokeStyleFromOptions(options)
-				if style.Tolerance <= 0 {
-					style.Tolerance = max(0.002, 0.25/scale)
-				}
-				rec.SetMatrix(pxScale)
-				rec.Stroke(pagePath, style, paint)
+			pagePath := rawPath.Transform(localGfxMat)
+			style := gfxStrokeStyleFromOptions(options)
+			if style.Tolerance <= 0 {
+				style.Tolerance = max(0.002, 0.25/scale)
 			}
+			rec.SetMatrix(pxScale)
+			rec.Stroke(pagePath, style, paint)
 			if hasClip {
 				rec.PopClip()
 			}
