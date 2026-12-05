@@ -5677,15 +5677,6 @@ audio.page-media {
 	grid-template-columns: 4em minmax(0, 1fr) 116px;
 }
 
-.printer-addresses-section:not([hidden]) {
-	display: flex;
-	flex-direction: column;
-	gap: 8px;
-	padding-top: 12px;
-	border-top: 1px solid var(--line);
-	min-width: 0;
-}
-
 .printer-name {
 	display: flex;
 	align-items: center;
@@ -5755,32 +5746,10 @@ audio.page-media {
 	box-shadow: 0 0 0 1px var(--accent) inset;
 }
 
-.printer-readonly {
-	background: var(--well-fill);
-	color: var(--text-muted);
-	line-height: calc(var(--control-height) - 2px);
-	overflow: hidden;
-	white-space: nowrap;
-}
-
 .printer-action {
 	width: 54px;
 	padding: 0;
 	flex: none;
-}
-
-.printer-addresses {
-	display: flex;
-	flex-direction: column;
-	gap: 8px;
-	min-width: 0;
-}
-
-.printer-address-item {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	min-width: 0;
 }
 
 select:not(:disabled):hover {

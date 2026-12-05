@@ -75,8 +75,6 @@ const el = {
 	printerLocalButton: document.querySelector("#printerLocalButton"),
 	printerAllButton: document.querySelector("#printerAllButton"),
 	printerOutputState: document.querySelector("#printerOutputState"),
-	printerAddressesRow: document.querySelector("#printerAddressesRow"),
-	printerAddressList: document.querySelector("#printerAddressList"),
 	signButton: document.querySelector("#signButton"),
 	signPanel: document.querySelector("#signPanel"),
 	signForm: document.querySelector("#signForm"),
@@ -2787,26 +2785,32 @@ let virtualPrinterState = null;
 
 function parseVirtualPrinterAddr(addr) {
 	const raw = (addr || "").trim();
+	const parsePort = text => {
+		if (!/^\d+$/.test(text)) return "";
+		const parsed = Number(text);
+		return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? String(parsed) : "";
+	};
 	if (raw.startsWith("[")) {
 		const end = raw.indexOf("]");
-		if (end < 1) return { host: "", port: "8631" };
-		const host = raw.slice(1, end).toLowerCase();
-		let port = "8631";
-		if (raw[end + 1] === ":") {
-			const parsed = Number(raw.slice(end + 2));
-			if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) port = String(parsed);
-		}
-		return { host, port };
+		if (end < 1 || raw[end + 1] !== ":") return { host: "", port: "8631", valid: false };
+		const port = parsePort(raw.slice(end + 2));
+		if (!port) return { host: "", port: "8631", valid: false };
+		return { host: raw.slice(1, end).toLowerCase(), port, valid: true };
 	}
 	const first = raw.indexOf(":");
 	const last = raw.lastIndexOf(":");
 	if (first >= 0 && first === last) {
-		const host = raw.slice(0, first).toLowerCase();
-		const parsed = Number(raw.slice(first + 1));
-		const port = Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? String(parsed) : "8631";
-		return { host, port };
+		const port = parsePort(raw.slice(first + 1));
+		if (!port) return { host: "", port: "8631", valid: false };
+		return { host: raw.slice(0, first).toLowerCase(), port, valid: true };
 	}
-	return { host: "", port: "8631" };
+	return { host: "", port: "8631", valid: false };
+}
+
+function syncVirtualPrinterPresetButtons(addr = el.printerListenAddr.value) {
+	const { host, valid } = parseVirtualPrinterAddr(addr);
+	el.printerLocalButton.dataset.pressed = String(valid && (host === "127.0.0.1" || host === "localhost" || host === "::1"));
+	el.printerAllButton.dataset.pressed = String(valid && (host === "" || host === "::" || host === "0.0.0.0"));
 }
 
 function renderVirtualPrinter(status, message = "") {
@@ -2827,9 +2831,7 @@ function renderVirtualPrinter(status, message = "") {
 	check("printerOutputMode", saveMode);
 	const listenAddress = status.listenAddress || "127.0.0.1:8631";
 	el.printerListenAddr.value = listenAddress;
-	const { host } = parseVirtualPrinterAddr(listenAddress);
-	el.printerLocalButton.dataset.pressed = String(host === "127.0.0.1" || host === "localhost" || host === "::1");
-	el.printerAllButton.dataset.pressed = String(host === "" || host === "::" || host === "0.0.0.0");
+	syncVirtualPrinterPresetButtons(listenAddress);
 	el.printerOutputState.dataset.directory = saveDirectory;
 	el.printerOutputState.textContent = saveMode === "silent" ? saveDirectory : "另存为";
 	el.printerState.textContent = status.error ? "不可用" : status.running ? "运行中" : "未启用";
@@ -2837,23 +2839,6 @@ function renderVirtualPrinter(status, message = "") {
 	el.printerSystemRow.hidden = !system.supported;
 	el.printerSystemState.textContent = system.error || !system.available ? "不可用" : system.complete ? "已添加" : system.installed ? "待更新" : "未添加";
 	syncVirtualPrinterControls();
-	el.printerAddressList.replaceChildren();
-	const urls = Array.isArray(status.urls) ? status.urls : [];
-	el.printerAddressesRow.hidden = urls.length === 0;
-	for (const url of urls) {
-		const item = document.createElement("div");
-		item.className = "printer-address-item";
-		const address = document.createElement("div");
-		address.className = "printer-input printer-readonly";
-		address.textContent = url;
-		const button = document.createElement("button");
-		button.className = "button printer-action";
-		button.type = "button";
-		button.dataset.copyUrl = url;
-		button.textContent = "复制";
-		item.append(address, button);
-		el.printerAddressList.append(item);
-	}
 	setVirtualPrinterStatus(message, status);
 }
 
@@ -2933,6 +2918,7 @@ async function applyVirtualPrinterSettings(next = readVirtualPrinterControls()) 
 function fillVirtualPrinterHost(host) {
 	const { port } = parseVirtualPrinterAddr(el.printerListenAddr.value);
 	el.printerListenAddr.value = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+	syncVirtualPrinterPresetButtons();
 	void applyVirtualPrinterSettings();
 }
 
@@ -2985,19 +2971,6 @@ async function changeSystemPrinter(action) {
 		renderVirtualPrinter(virtualPrinterState, error.message);
 	} finally {
 		setVirtualPrinterBusy(false);
-	}
-}
-
-async function copyVirtualPrinterAddress(event) {
-	const button = event.target.closest("button[data-copy-url]");
-	if (!button) return;
-	try {
-		await navigator.clipboard.writeText(button.dataset.copyUrl);
-		clearTimeout(button._copyTimer);
-		button.textContent = "已复制";
-		button._copyTimer = setTimeout(() => { button.textContent = "复制"; }, 1200);
-	} catch (error) {
-		setAppearanceStatus(`复制失败：${error.message}`, false, "printer");
 	}
 }
 
@@ -7305,8 +7278,10 @@ async function boot() {
 	el.printerOutputState.addEventListener("click", () => void pickVirtualPrinterDirectory());
 	el.printerInstallButton.addEventListener("click", () => void changeSystemPrinter("install"));
 	el.printerUninstallButton.addEventListener("click", () => void changeSystemPrinter("uninstall"));
-	el.printerAddressList.addEventListener("click", event => void copyVirtualPrinterAddress(event));
-	el.printerListenAddr.addEventListener("input", () => restoreAppearanceStatus("printer"));
+	el.printerListenAddr.addEventListener("input", () => {
+		syncVirtualPrinterPresetButtons();
+		restoreAppearanceStatus("printer");
+	});
 	el.printerListenAddr.addEventListener("keydown", event => {
 		if (event.key === "Enter") {
 			event.preventDefault();
