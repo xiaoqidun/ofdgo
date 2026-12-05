@@ -2831,7 +2831,7 @@ function renderVirtualPrinter(status, message = "") {
 	el.printerLocalButton.dataset.pressed = String(host === "127.0.0.1" || host === "localhost" || host === "::1");
 	el.printerAllButton.dataset.pressed = String(host === "" || host === "::" || host === "0.0.0.0");
 	el.printerOutputState.dataset.directory = saveDirectory;
-	el.printerOutputState.textContent = saveMode === "silent" ? saveDirectory : "";
+	el.printerOutputState.textContent = saveMode === "silent" ? saveDirectory : "另存为";
 	el.printerState.textContent = status.error ? "不可用" : status.running ? "运行中" : "未启用";
 	const system = status.system || {};
 	el.printerSystemRow.hidden = !system.supported;
@@ -2966,7 +2966,7 @@ function handleVirtualPrinterChange(event) {
 			return;
 		}
 		el.printerOutputState.dataset.directory = "";
-		el.printerOutputState.textContent = "";
+		el.printerOutputState.textContent = "另存为";
 		syncVirtualPrinterControls();
 	}
 	void applyVirtualPrinterSettings();
