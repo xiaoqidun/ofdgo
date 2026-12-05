@@ -235,12 +235,10 @@ func gfxPathToGeometry(path gfxgo.Path) GeometryPath {
 // 返回: gfxgo.StrokeStyle 引擎描边样式
 func gfxStrokeStyleFromOptions(options StrokeOptions) gfxgo.StrokeStyle {
 	style := gfxgo.StrokeStyle{
-		Width:         options.Width,
-		MiterLimit:    options.MiterLimit,
-		MiterLimitSet: options.MiterLimitSet,
-		Cap:           gfxgo.CapButt,
-		Join:          gfxgo.JoinMiter,
-		Tolerance:     options.Tolerance,
+		Width:     options.Width,
+		Cap:       gfxgo.CapButt,
+		Join:      gfxgo.JoinMiter,
+		Tolerance: options.Tolerance,
 	}
 	switch options.Cap {
 	case "Round":
@@ -254,8 +252,10 @@ func gfxStrokeStyleFromOptions(options StrokeOptions) gfxgo.StrokeStyle {
 	case "Bevel":
 		style.Join = gfxgo.JoinBevel
 	}
-	if !style.MiterLimitSet && style.MiterLimit == 0 {
-		style.MiterLimit = defaultMiterLimit
+	if options.MiterLimitSet || options.MiterLimit > 0 {
+		style.MiterLimit = new(options.MiterLimit)
+	} else {
+		style.MiterLimit = new(defaultMiterLimit)
 	}
 	if len(options.Dashes) > 0 {
 		style.DashOffset, style.Dashes = normalizeDashPattern(options.DashOffset, options.Dashes)

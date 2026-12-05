@@ -6,7 +6,7 @@ require (
 	github.com/andybalholm/brotli v1.3.0
 	github.com/emmansun/gmsm v0.45.5
 	github.com/go-text/typesetting v0.3.5
-	github.com/xiaoqidun/gfxgo v0.0.0-20261205072104-17d5d75086df
+	github.com/xiaoqidun/gfxgo v0.0.0-20261205083754-3ac7a31751bb
 	github.com/xiaoqidun/guigo v1.1.0
 	github.com/xiaoqidun/j2kgo v1.0.7
 	github.com/xiaoqidun/jbig2 v1.1.13

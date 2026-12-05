@@ -491,7 +491,7 @@ func (b *ContentBuilder) RenderPath(path gfxgo.Path, style PathStyle, m gfxgo.Ma
 	}
 	b.EndText()
 	st := style.Style
-	strokeUnsupported := st.Join == gfxgo.JoinArcs || st.Join == gfxgo.JoinMiterClip || st.Align != gfxgo.AlignCenter
+	strokeUnsupported := st.Join == gfxgo.JoinArcs || st.Join == gfxgo.JoinMiterClip || st.Align != gfxgo.AlignCenter || st.StartCap != nil || st.EndCap != nil || st.DashCap != nil
 	if !strokeUnsupported && style.HasStroke {
 		if scale, ok := matrixIsSimilarity(m); ok {
 			st.Width *= scale
@@ -1155,7 +1155,11 @@ func (b *ContentBuilder) setStroke(stroke gfxgo.Paint, m gfxgo.Matrix) {
 func (b *ContentBuilder) setStrokeStyle(style gfxgo.StrokeStyle) {
 	b.setLineWidth(style.Width)
 	b.setLineCap(style.Cap)
-	b.setLineJoin(style.Join, style.MiterLimit)
+	limit := 0.0
+	if style.MiterLimit != nil {
+		limit = *style.MiterLimit
+	}
+	b.setLineJoin(style.Join, limit)
 	b.setDashes(style.DashOffset, style.Dashes)
 }
 

@@ -1978,6 +1978,10 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 					nativeEligible = true
 					if hasVisibleStroke {
 						st := gfxStrokeStyleFromOptions(style.options)
+						miterLimit := 0.0
+						if st.MiterLimit != nil {
+							miterLimit = *st.MiterLimit
+						}
 						textStyle = &codecpdf.TextStrokeStyle{
 							RenderMode:  2,
 							FillAlpha:   fillPaint.Color.A,
@@ -1986,7 +1990,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 							LineWidth:   st.Width,
 							LineCap:     st.Cap,
 							LineJoin:    st.Join,
-							MiterLimit:  st.MiterLimit,
+							MiterLimit:  miterLimit,
 							DashOffset:  st.DashOffset,
 							Dashes:      st.Dashes,
 						}
@@ -1996,13 +2000,17 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 				nativeEligible = true
 				if hasVisibleStroke {
 					st := gfxStrokeStyleFromOptions(style.options)
+					miterLimit := 0.0
+					if st.MiterLimit != nil {
+						miterLimit = *st.MiterLimit
+					}
 					textStyle = &codecpdf.TextStrokeStyle{
 						RenderMode:  1,
 						StrokeColor: strokePaint.Color,
 						LineWidth:   st.Width,
 						LineCap:     st.Cap,
 						LineJoin:    st.Join,
-						MiterLimit:  st.MiterLimit,
+						MiterLimit:  miterLimit,
 						DashOffset:  st.DashOffset,
 						Dashes:      st.Dashes,
 					}

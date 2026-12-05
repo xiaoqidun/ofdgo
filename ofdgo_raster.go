@@ -163,7 +163,7 @@ func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Ima
 		return nil, err
 	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	if err := b.renderIntoGfx(ctx, page, img, w, h); err != nil {
+	if err := b.renderIntoGfx(ctx, page, img, h); err != nil {
 		return nil, err
 	}
 	return img, nil
@@ -187,7 +187,7 @@ func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target
 		return fmt.Errorf("invalid raster target buffer")
 	}
 	clear(target.Pix[:4*w*h])
-	return b.renderIntoGfx(ctx, page, target, w, h)
+	return b.renderIntoGfx(ctx, page, target, h)
 }
 
 // 光栅后端接收的路径指令
@@ -1200,9 +1200,9 @@ func rasterPaintToGfx(p RasterPaint, localMat gfxgo.Matrix) (gfxgo.Paint, error)
 }
 
 // renderIntoGfx 将只读RasterPage录制成gfxgo.Scene并直接分块并发光栅化至目标RGBA缓冲
-// 入参: ctx 取消Context, page 只读页面, target 目标RGBA缓冲, w 像素宽, h 像素高
+// 入参: ctx 取消Context, page 只读页面, target 目标RGBA缓冲, h 页面像素高
 // 返回: error 渲染或取消错误
-func (b DefaultBackend) renderIntoGfx(ctx context.Context, page *RasterPage, target *image.RGBA, w, h int) error {
+func (b DefaultBackend) renderIntoGfx(ctx context.Context, page *RasterPage, target *image.RGBA, h int) error {
 	scale := page.DPI / 25.4
 	pxScale := gfxgo.Scale(scale, scale)
 	space := b.ColorSpace.gfxSpace()
@@ -1215,12 +1215,8 @@ func (b DefaultBackend) renderIntoGfx(ctx context.Context, page *RasterPage, tar
 		return err
 	}
 	scene := rec.Finish()
-	limits := gfxgo.DefaultLimits()
-	limits.MaxPixels = max(int64(w)*int64(h), limits.MaxPixels)
-	limits.MaxLayers = max(1024, limits.MaxLayers)
 	return gfxgo.RenderInto(ctx, scene, target, gfxgo.RenderOptions{
 		ColorSpace: space,
-		Limits:     limits,
 	})
 }
 
@@ -1250,11 +1246,10 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 				}
 			}
 			spec := gfxgo.LayerSpec{
-				Opacity:    float32(cmd.GroupAlpha) / 255.0,
-				HasOpacity: true,
-				Isolated:   cmd.GroupAlpha < 255,
-				Clip:       clipPath,
-				ClipRule:   gfxgo.FillNonZero,
+				Opacity:  new(float32(cmd.GroupAlpha) / 255.0),
+				Isolated: cmd.GroupAlpha < 255,
+				Clip:     clipPath,
+				ClipRule: gfxgo.FillNonZero,
 			}
 			rec.SetMatrix(pxScale)
 			rec.PushLayer(spec)
