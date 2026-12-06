@@ -18,8 +18,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 )
@@ -80,18 +82,26 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 	if err != nil {
 		return nil, err
 	}
-	queue := []string{entry}
+	type scanTarget struct {
+		name     string
+		optional bool
+	}
+	queue := []scanTarget{{name: entry}}
 	for len(queue) != 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		name := queue[0]
+		target := queue[0]
 		queue = queue[1:]
+		name := target.name
 		if scan.files[name] != nil {
 			continue
 		}
 		data, err := reader.readFileViewContext(ctx, name)
 		if err != nil {
+			if target.optional && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, err
 		}
 		file := &editorFontXML{name: name, data: data}
@@ -103,7 +113,9 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 			if handled {
 				scan.files[name] = file
 				scan.unsafe = scan.unsafe || unsafe
-				queue = append(queue, links...)
+				for _, link := range links {
+					queue = append(queue, scanTarget{name: link})
+				}
 				file.data = nil
 				continue
 			}
@@ -186,23 +198,31 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 					scan.unsafe = true
 				}
 			}
-			value := ""
+			value, optional := "", false
 			switch node.name.Local {
-			case "PublicRes", "DocumentRes", "PageRes", "Annotations":
+			case "PublicRes", "DocumentRes", "PageRes":
 				value = strings.TrimSpace(editorImportText(data, node))
-			case "Page", "TemplatePage", "CompositeGraphicUnit":
+			case "Annotations":
+				value, optional = strings.TrimSpace(editorImportText(data, node)), true
+			case "Page":
+				if root.matchesOFD("Annotations") {
+					value, optional = strings.TrimSpace(node.attr("FileLoc")), true
+				} else {
+					value = node.attr("BaseLoc")
+				}
+			case "TemplatePage", "CompositeGraphicUnit":
 				value = node.attr("BaseLoc")
 			case "PageAnnot":
-				value = node.attr("FileLoc")
+				value, optional = strings.TrimSpace(node.attr("FileLoc")), true
 			case "DrawParam":
 				value = node.attr("Link")
 			case "FileLoc":
 				if node.parent != nil && node.parent.matchesOFD("Page") && root.matchesOFD("Annotations") {
-					value = strings.TrimSpace(editorImportText(data, node))
+					value, optional = strings.TrimSpace(editorImportText(data, node)), true
 				}
 			}
 			if value != "" {
-				queue = append(queue, resolveResourcePath(name, base, value))
+				queue = append(queue, scanTarget{name: resolveResourcePath(name, base, value), optional: optional})
 			}
 			for _, child := range node.children {
 				if err := visit(child); err != nil {

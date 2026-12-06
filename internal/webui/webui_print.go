@@ -182,6 +182,7 @@ func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 }
 
 // discardPrint 释放当前打印快照，可重复调用
+// 入参: _ 忽略参数
 // 返回: any 空结果, error 资源释放错误
 func (e *businessEngine) discardPrint(_ []platformValue) (any, error) {
 	if e.printDocument != nil {

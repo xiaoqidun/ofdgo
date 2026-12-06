@@ -160,7 +160,7 @@ type pdfGlyphItem struct {
 
 // pdfStreamSession 管理整份PDF输出期间并发安全的共享字体、图像、Form及图形资源表
 type pdfStreamSession struct {
-	writer        *codecpdf.StreamWriter
+	writer        *pdfgo.StreamWriter
 	compression   CompressionOptions
 	compress      bool
 	compressLevel int
@@ -237,7 +237,7 @@ func pdfGeometryClipPath(clip *GeometryPath, height float64) (gfxgo.Path, error)
 // newPDFStreamSession 创建支持多核并发资源登记的PDF流式写出共享会话
 // 入参: writer 流式PDF写出器, compression 压缩选项
 // 返回: *pdfStreamSession 共享会话实例
-func newPDFStreamSession(writer *codecpdf.StreamWriter, compression CompressionOptions) *pdfStreamSession {
+func newPDFStreamSession(writer *pdfgo.StreamWriter, compression CompressionOptions) *pdfStreamSession {
 	level := zlib.DefaultCompression
 	if compression.Mode != CompressionUnchanged {
 		level = zlib.BestCompression
@@ -610,7 +610,7 @@ func (p *pdfRenderer) popForm(transparencyGroup bool) (*pdfFormEntry, error) {
 	data := raw
 	compressed := false
 	if p.session.compress {
-		comp, _, err := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+		comp, _, err := pdfgo.CompressFlate(nil, nil, p.session.compressLevel, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -743,7 +743,7 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 		data := raw
 		compressed := false
 		if p.session.compress {
-			comp, _, compErr := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+			comp, _, compErr := pdfgo.CompressFlate(nil, nil, p.session.compressLevel, raw)
 			if compErr != nil {
 				walkErr = compErr
 			} else {
@@ -917,7 +917,7 @@ func (p *pdfRenderer) renderCompositeForm(ref *CompositeGraphicUnit, object Comp
 		data := raw
 		compressed := false
 		if p.session.compress {
-			comp, _, compErr := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+			comp, _, compErr := pdfgo.CompressFlate(nil, nil, p.session.compressLevel, raw)
 			if compErr != nil {
 				walkErr = compErr
 			} else {
@@ -1181,7 +1181,7 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 				data := raw
 				compressed := false
 				if p.session.compress {
-					comp, _, compErr := codecpdf.CompressBytes(nil, nil, p.session.compressLevel, raw)
+					comp, _, compErr := pdfgo.CompressFlate(nil, nil, p.session.compressLevel, raw)
 					if compErr != nil {
 						compileErr = compErr
 						break

@@ -77,9 +77,8 @@ type GeometryCurves interface {
 
 // geometrySubpath 保存按Move拆分的单个子路径及其保守包围盒
 type geometrySubpath struct {
-	path      GeometryPath
-	box       Box
-	fromRight bool
+	path GeometryPath
+	box  Box
 }
 
 // Geometry 返回当前几何后端，不隐式恢复默认实现
@@ -272,35 +271,19 @@ func (b DefaultBackend) Normalize(path GeometryPath, evenOdd bool) (GeometryPath
 	if len(path) == 0 {
 		return nil, nil
 	}
-	if len(path) > geometrySplitThreshold {
-		subs, err := geometrySplitSubpaths(path, false)
-		if err != nil {
-			return nil, err
-		}
-		if len(subs) > 1 {
-			groups := geometryConnectedComponents(subs)
-			if len(groups) > 1 {
-				out := make(GeometryPath, 0, len(path))
-				for _, group := range groups {
-					var part GeometryPath
-					if len(group) == 1 {
-						part = subs[group[0]].path
-					} else {
-						for _, idx := range group {
-							part = append(part, subs[idx].path...)
-						}
-					}
-					norm, err := normalizeSingleGfx(part, evenOdd)
-					if err != nil {
-						return nil, err
-					}
-					out = append(out, norm...)
-				}
-				return out, nil
-			}
-		}
+	gp, err := geometryToGfxPath(path)
+	if err != nil || gp.Empty() {
+		return nil, err
 	}
-	return normalizeSingleGfx(path, evenOdd)
+	rule := gfxgo.FillNonZero
+	if evenOdd {
+		rule = gfxgo.FillEvenOdd
+	}
+	res, err := gfxgo.Simplify(gp, rule, 0.01)
+	if err != nil || res.Empty() {
+		return nil, err
+	}
+	return gfxPathToGeometry(res), nil
 }
 
 // Combine 计算两个非零填充区域的布尔运算
@@ -332,66 +315,19 @@ func (b DefaultBackend) Combine(left, right GeometryPath, operation GeometryOper
 		}
 		return b.Normalize(left, false)
 	}
-	if len(left)+len(right) > geometrySplitThreshold {
-		leftSubs, err := geometrySplitSubpaths(left, false)
-		if err != nil {
-			return nil, err
-		}
-		rightSubs, err := geometrySplitSubpaths(right, true)
-		if err != nil {
-			return nil, err
-		}
-		if len(leftSubs) == 0 {
-			if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
-				return b.Normalize(right, false)
-			}
-			return nil, nil
-		}
-		if len(rightSubs) == 0 {
-			if op == gfxgo.BoolIntersect {
-				return nil, nil
-			}
-			return b.Normalize(left, false)
-		}
-		if len(leftSubs)+len(rightSubs) > 1 {
-			all := make([]geometrySubpath, 0, len(leftSubs)+len(rightSubs))
-			all = append(all, leftSubs...)
-			all = append(all, rightSubs...)
-			groups := geometryConnectedComponents(all)
-			if len(groups) > 1 {
-				var out GeometryPath
-				for _, group := range groups {
-					var subL, subR GeometryPath
-					for _, idx := range group {
-						if all[idx].fromRight {
-							subR = append(subR, all[idx].path...)
-						} else {
-							subL = append(subL, all[idx].path...)
-						}
-					}
-					var part GeometryPath
-					switch {
-					case len(subL) == 0:
-						if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
-							part, err = normalizeSingleGfx(subR, false)
-						}
-					case len(subR) == 0:
-						if op != gfxgo.BoolIntersect {
-							part, err = normalizeSingleGfx(subL, false)
-						}
-					default:
-						part, err = combineSingleGfx(subL, subR, op)
-					}
-					if err != nil {
-						return nil, err
-					}
-					out = append(out, part...)
-				}
-				return out, nil
-			}
-		}
+	a, err := geometryToGfxPath(left)
+	if err != nil {
+		return nil, err
 	}
-	return combineSingleGfx(left, right, op)
+	r, err := geometryToGfxPath(right)
+	if err != nil {
+		return nil, err
+	}
+	res, err := gfxgo.Combine(a, r, op, 0.01)
+	if err != nil || res.Empty() {
+		return nil, err
+	}
+	return gfxPathToGeometry(res), nil
 }
 
 // Stroke 将绝对长度虚线与描边转换为非零填充区域
@@ -859,9 +795,9 @@ func geometryFastBounds(path GeometryPath) (Box, error) {
 }
 
 // geometrySplitSubpaths 单遍校验路径并按Move拆分为带保守包围盒的子路径切片
-// 入参: path 源几何路径, fromRight 是否归属右操作数
+// 入参: path 源几何路径
 // 返回: []geometrySubpath 子路径列表, error 路径校验错误
-func geometrySplitSubpaths(path GeometryPath, fromRight bool) ([]geometrySubpath, error) {
+func geometrySplitSubpaths(path GeometryPath) ([]geometrySubpath, error) {
 	if len(path) == 0 {
 		return nil, nil
 	}
@@ -890,7 +826,7 @@ func geometrySplitSubpaths(path GeometryPath, fromRight bool) ([]geometrySubpath
 			}
 			box = Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
 		}
-		subs = append(subs, geometrySubpath{path: sub, box: box, fromRight: fromRight})
+		subs = append(subs, geometrySubpath{path: sub, box: box})
 		return nil
 	}
 	for i, s := range path {
@@ -1013,80 +949,6 @@ func geometryConnectedComponents(subs []geometrySubpath) [][]int {
 		groups[ci] = append(groups[ci], i)
 	}
 	return groups
-}
-
-// geometryConvexNormalize 对单圈非退化凸多边形直接输出标准正向轮廓，免去平面求交
-// 入参: gp 不可变矢量路径
-// 返回: GeometryPath 规范轮廓, bool 是否命中凸多边形快路径
-func geometryConvexNormalize(gp gfxgo.Path) (GeometryPath, bool) {
-	pts, ok := gp.ConvexPolygon()
-	if !ok || len(pts) < 3 {
-		return nil, false
-	}
-	area2 := 0.0
-	for i := range pts {
-		next := pts[(i+1)%len(pts)]
-		area2 += pts[i].X*next.Y - next.X*pts[i].Y
-	}
-	if !finite(area2) || math.Abs(area2) <= 1e-12 {
-		return nil, false
-	}
-	out := make(GeometryPath, 0, len(pts)+1)
-	if area2 > 0 {
-		out = append(out, GeometrySegment{Verb: GeometryMove, End: Point{X: pts[0].X, Y: pts[0].Y}})
-		for i := 1; i < len(pts); i++ {
-			out = append(out, GeometrySegment{Verb: GeometryLine, End: Point{X: pts[i].X, Y: pts[i].Y}})
-		}
-	} else {
-		last := len(pts) - 1
-		out = append(out, GeometrySegment{Verb: GeometryMove, End: Point{X: pts[last].X, Y: pts[last].Y}})
-		for i := last - 1; i >= 0; i-- {
-			out = append(out, GeometrySegment{Verb: GeometryLine, End: Point{X: pts[i].X, Y: pts[i].Y}})
-		}
-	}
-	out = append(out, GeometrySegment{Verb: GeometryClose})
-	return out, true
-}
-
-// normalizeSingleGfx 对单个连通分量执行凸多边形快速归整或平面布尔归整
-// 入参: path 几何路径, evenOdd 是否采用奇偶规则
-// 返回: GeometryPath 标准非零轮廓, error 几何错误
-func normalizeSingleGfx(path GeometryPath, evenOdd bool) (GeometryPath, error) {
-	gp, err := geometryToGfxPath(path)
-	if err != nil || gp.Empty() {
-		return nil, err
-	}
-	if norm, ok := geometryConvexNormalize(gp); ok {
-		return norm, nil
-	}
-	rule := gfxgo.FillNonZero
-	if evenOdd {
-		rule = gfxgo.FillEvenOdd
-	}
-	res, err := gfxgo.Simplify(gp, rule, 0.01)
-	if err != nil || res.Empty() {
-		return nil, err
-	}
-	return gfxPathToGeometry(res), nil
-}
-
-// combineSingleGfx 对单个连通分量执行gfxgo布尔集合运算
-// 入参: left 左路径, right 右路径, op 布尔运算类型
-// 返回: GeometryPath 结果路径, error 几何错误
-func combineSingleGfx(left, right GeometryPath, op gfxgo.BoolOp) (GeometryPath, error) {
-	a, err := geometryToGfxPath(left)
-	if err != nil {
-		return nil, err
-	}
-	b, err := geometryToGfxPath(right)
-	if err != nil {
-		return nil, err
-	}
-	res, err := gfxgo.Combine(a, b, op, 0.01)
-	if err != nil || res.Empty() {
-		return nil, err
-	}
-	return gfxPathToGeometry(res), nil
 }
 
 // validateStrokeOptions 校验描边选项的合法性

@@ -29,7 +29,7 @@ import (
 
 // 光栅色彩空间枚举
 const (
-	rasterColorSpaceDefault rasterColorSpaceKind = iota
+	_ rasterColorSpaceKind = iota
 	rasterColorSpaceLinear
 	rasterColorSpaceSRGB
 	rasterColorSpaceGamma
@@ -795,14 +795,14 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 				if cached, ok := (*imgSurfaces)[source]; ok {
 					surf = cached
 				} else {
-					surf, err = gfxgo.SurfaceFromImage(source, gfxgo.SRGB())
+					surf, err = gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
 					if err != nil {
 						return fmt.Errorf("raster image %d: %w", i, err)
 					}
 					(*imgSurfaces)[source] = surf
 				}
 			} else {
-				surf, err = gfxgo.SurfaceFromImage(source, gfxgo.SRGB())
+				surf, err = gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
 				if err != nil {
 					return fmt.Errorf("raster image %d: %w", i, err)
 				}

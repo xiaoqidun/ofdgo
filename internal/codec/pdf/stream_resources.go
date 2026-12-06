@@ -15,7 +15,6 @@
 package pdf
 
 import (
-	"bytes"
 	"cmp"
 	"slices"
 	"strconv"
@@ -247,9 +246,7 @@ func (r *GraphicResourceRegistry) StandardType1Font(baseFont string) (pdfgo.Name
 // 返回: pdfgo.Name Pattern名, pdfgo.Reference 对象引用
 func (r *GraphicResourceRegistry) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pdfgo.Name, pdfgo.Reference) {
 	dict := buildShadingPatternDict(paint, m)
-	var keyBuf bytes.Buffer
-	appendPDFObject(&keyBuf, dict)
-	key := keyBuf.String()
+	key := string(pdfgo.AppendObject(nil, dict))
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if item, ok := r.patterns[key]; ok {
@@ -266,7 +263,7 @@ func (r *GraphicResourceRegistry) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matr
 // FlushPending 将新增的ExtGState与ShadingPattern字典流式写入对象流并清空待写队列
 // 入参: writer 流式PDF写出器
 // 返回: error 写入错误
-func (r *GraphicResourceRegistry) FlushPending(writer *StreamWriter) error {
+func (r *GraphicResourceRegistry) FlushPending(writer *pdfgo.StreamWriter) error {
 	r.mu.Lock()
 	items := r.pendingObjs
 	r.pendingObjs = nil
@@ -282,7 +279,7 @@ func (r *GraphicResourceRegistry) FlushPending(writer *StreamWriter) error {
 // ResourceDictRef 复用或流式写出完全相同的Resources间接字典对象，供同资源页面共享
 // 入参: writer 流式PDF写出器, res 资源集合
 // 返回: pdfgo.Reference 资源字典引用, error 写入错误
-func (r *GraphicResourceRegistry) ResourceDictRef(writer *StreamWriter, res *ContentResources) (pdfgo.Reference, error) {
+func (r *GraphicResourceRegistry) ResourceDictRef(writer *pdfgo.StreamWriter, res *ContentResources) (pdfgo.Reference, error) {
 	key := res.Key()
 	r.mu.Lock()
 	if ref, ok := r.resourceRefs[key]; ok {

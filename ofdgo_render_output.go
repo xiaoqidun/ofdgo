@@ -1143,25 +1143,6 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 	return ctx.Err()
 }
 
-// formatPDFTimeWithZone 按ISO 32000-1日期语法将含时区的时间格式化为PDF日期字符串
-// 入参: t 含时区的时间
-// 返回: string PDF日期字符串
-func formatPDFTimeWithZone(t time.Time) string {
-	_, offset := t.Zone()
-	base := "D:" + t.Format("20060102150405")
-	if offset == 0 {
-		return base + "Z"
-	}
-	sign := '+'
-	if offset < 0 {
-		sign = '-'
-		offset = -offset
-	}
-	hours := offset / 3600
-	mins := (offset % 3600) / 60
-	return fmt.Sprintf("%s%c%02d'%02d'", base, sign, hours, mins)
-}
-
 // formatPDFDate 将OFD或ISO日期文本规范化为PDF标准日期字符串
 // 入参: raw 原始日期文本
 // 返回: string PDF日期字符串, bool 是否解析成功
@@ -1180,7 +1161,7 @@ func formatPDFDate(raw string) (string, bool) {
 	}
 	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z07:00", "2006-01-02 15:04:05Z07:00"} {
 		if t, err := time.Parse(layout, s); err == nil {
-			return formatPDFTimeWithZone(t), true
+			return pdfgo.FormatDate(t), true
 		}
 	}
 	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "20060102150405"} {
@@ -1192,7 +1173,7 @@ func formatPDFDate(raw string) (string, bool) {
 		return "D:" + t.Format("20060102"), true
 	}
 	if t, err := pdfgo.ParseDate(s); err == nil && t.Year() > 0 && t.Year() <= 9999 {
-		return formatPDFTimeWithZone(t), true
+		return pdfgo.FormatDate(t), true
 	}
 	return "", false
 }
@@ -1236,7 +1217,7 @@ func buildPDFInfoDict(r *Renderer) (pdfgo.Dictionary, error) {
 	if created, ok := formatPDFDate(info.CreationDate); ok {
 		dict["CreationDate"] = pdfgo.String(created)
 	} else {
-		dict["CreationDate"] = pdfgo.String(time.Now().UTC().Format("D:20060102150405Z"))
+		dict["CreationDate"] = pdfgo.String(pdfgo.FormatDate(time.Now().UTC()))
 	}
 	if modified, ok := formatPDFDate(info.ModDate); ok {
 		dict["ModDate"] = pdfgo.String(modified)
@@ -1262,7 +1243,7 @@ func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession,
 	}
 	raw := pdfOut.content.Bytes()
 	digest := sha256.Sum256(raw)
-	compressed, zw, err := codecpdf.CompressBytes(zw, zbuf, session.compressLevel, raw)
+	compressed, zw, err := pdfgo.CompressFlate(zw, zbuf, session.compressLevel, raw)
 	if err != nil {
 		return pdfCompiledPage{err: err}, zw
 	}
@@ -1281,7 +1262,7 @@ func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession,
 // commitCompiledPDFPage 按内容摘要与资源签名去重并流式写出单页内容流与资源字典
 // 入参: sw 流式PDF写出器, session 共享PDF会话, res 已编译页面数据
 // 返回: pdfgo.Reference 内容流引用, pdfgo.Reference 资源字典引用, error 写入错误
-func commitCompiledPDFPage(sw *codecpdf.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
+func commitCompiledPDFPage(sw *pdfgo.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
 	contentRef, exists := session.contentRefs[res.digest]
 	if !exists {
 		contentRef = sw.AllocRef()
@@ -1410,7 +1391,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	if r.compression.Mode != CompressionUnchanged {
 		compressLevel = zlib.BestCompression
 	}
-	sw, err := codecpdf.NewStreamWriter(ctx, writer, len(pages), true, compressLevel)
+	sw, err := pdfgo.NewStreamWriter(ctx, writer, pdfgo.StreamWriterOptions{PageCount: len(pages), CompressionLevel: compressLevel})
 	if err != nil {
 		return err
 	}

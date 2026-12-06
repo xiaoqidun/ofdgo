@@ -40,7 +40,7 @@ type NavOutline struct {
 
 // NavWriter 管理附件、音频、屏幕呈现、链接注解与大纲树的原生PDF对象写出与共享去重
 type NavWriter struct {
-	writer      *StreamWriter
+	writer      *pdfgo.StreamWriter
 	files       map[*pdfgo.FileSpecification]pdfgo.Reference
 	clips       map[*pdfgo.MediaClip]pdfgo.Reference
 	renditions  map[*pdfgo.Rendition]pdfgo.Reference
@@ -52,7 +52,7 @@ type NavWriter struct {
 // NewNavWriter 创建原生PDF导航写出器
 // 入参: writer 流式PDF写出器
 // 返回: *NavWriter 导航写出器
-func NewNavWriter(writer *StreamWriter) *NavWriter {
+func NewNavWriter(writer *pdfgo.StreamWriter) *NavWriter {
 	return &NavWriter{
 		writer:      writer,
 		files:       make(map[*pdfgo.FileSpecification]pdfgo.Reference),

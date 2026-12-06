@@ -245,8 +245,15 @@ func (OFDCompiler) MeasureObject(ctx context.Context, r *Renderer, object Graphi
 		return ObjectMeasurement{}, err
 	}
 	boundary, ctm := editorGeometry(object)
-	if _, err := creationBox(boundary); err != nil {
+	box, err := ParseBox(boundary)
+	if err != nil {
 		return ObjectMeasurement{}, err
+	}
+	if !finite(box.X+box.W) || !finite(box.Y+box.H) {
+		return ObjectMeasurement{}, fmt.Errorf("boundary coordinates must be finite")
+	}
+	if box.W < 0 || box.H < 0 {
+		return ObjectMeasurement{}, fmt.Errorf("boundary dimensions must be non-negative")
 	}
 	if ctm != "" {
 		if _, err := creationNumbers(ctm, 6); err != nil {

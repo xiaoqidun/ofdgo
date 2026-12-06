@@ -151,7 +151,7 @@ func pdfNewGroupShapes(outline GeometryPath) ([]pdfGroupShape, error) {
 		return nil, nil
 	}
 	if len(outline) > geometrySplitThreshold {
-		subs, err := geometrySplitSubpaths(outline, false)
+		subs, err := geometrySplitSubpaths(outline)
 		if err != nil {
 			return nil, err
 		}
@@ -203,7 +203,7 @@ func pdfSubtractNormalized(geometry GeometryBackend, isDefault bool, cur, coverP
 	if !isDefault || len(cur) <= geometrySplitThreshold {
 		return geometry.Combine(cur, coverPath, GeometrySubtract)
 	}
-	subs, err := geometrySplitSubpaths(cur, false)
+	subs, err := geometrySplitSubpaths(cur)
 	if err != nil {
 		return nil, err
 	}

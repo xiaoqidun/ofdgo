@@ -226,7 +226,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	toUnicodeData := toUnicodeRaw
 	var err error
 	if compress {
-		toUnicodeData, zw, err = CompressBytes(zw, zbuf, level, toUnicodeRaw)
+		toUnicodeData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, toUnicodeRaw)
 		if err != nil {
 			return compiledFont{entry: entry, err: err}, zw
 		}
@@ -234,7 +234,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	fontFileData := fontProgram
 	fontFileDict := pdfgo.Dictionary{}
 	if compress {
-		fontFileData, zw, err = CompressBytes(zw, zbuf, level, fontProgram)
+		fontFileData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, fontProgram)
 		if err != nil {
 			return compiledFont{entry: entry, err: err}, zw
 		}
@@ -316,7 +316,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			}
 			cidMapData = rawMap
 			if compress {
-				cidMapData, zw, err = CompressBytes(zw, zbuf, level, rawMap)
+				cidMapData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, rawMap)
 				if err != nil {
 					return compiledFont{entry: entry, err: err}, zw
 				}
@@ -341,7 +341,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			"WMode": pdfgo.Integer(wMode),
 		}
 		if compress {
-			encodingCMapData, zw, err = CompressBytes(zw, zbuf, level, cmapRaw)
+			encodingCMapData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, cmapRaw)
 			if err != nil {
 				return compiledFont{entry: entry, err: err}, zw
 			}
@@ -745,11 +745,11 @@ func buildCIDEncodingCMap(cmapName, registry, ordering string, supplement, wMode
 	}
 	var buf bytes.Buffer
 	buf.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry")
-	appendPDFLiteralString(&buf, []byte(registry))
+	buf.Write(pdfgo.AppendString(buf.AvailableBuffer(), []byte(registry)))
 	buf.WriteString("/Ordering")
-	appendPDFLiteralString(&buf, []byte(ordering))
+	buf.Write(pdfgo.AppendString(buf.AvailableBuffer(), []byte(ordering)))
 	fmt.Fprintf(&buf, "/Supplement %d>> def\n/CMapName ", supplement)
-	appendPDFName(&buf, cmapName)
+	buf.Write(pdfgo.AppendName(buf.AvailableBuffer(), cmapName))
 	fmt.Fprintf(&buf, " def\n/CMapType 1 def\n/WMode %d def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange", wMode)
 	for i := 0; i < len(ranges); i += cmapChunkLimit {
 		chunk := ranges[i:min(i+cmapChunkLimit, len(ranges))]
@@ -914,7 +914,7 @@ func (r *FontRegistry) Register(font *FontSource, vertical bool) (pdfgo.Name, pd
 // WriteAll 多核并发完成全部字体的子集化、ToUnicode构建与Flate压缩，并按序流式写出
 // 入参: ctx 取消Context, writer 流式PDF写出器, workers 并发工作Goroutine数
 // 返回: error 子集化或写出错误
-func (r *FontRegistry) WriteAll(ctx context.Context, writer *StreamWriter, workers int) error {
+func (r *FontRegistry) WriteAll(ctx context.Context, writer *pdfgo.StreamWriter, workers int) error {
 	r.mu.Lock()
 	list := slices.Clone(r.order)
 	r.mu.Unlock()

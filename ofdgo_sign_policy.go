@@ -666,7 +666,7 @@ func (r *Reader) signatureCoverageReferences(ctx context.Context, root string, r
 					}
 				}
 			}
-			add := func(loc, resItemID string, resource, structure bool) {
+			add := func(loc, resItemID string, resource, structure, optional bool) {
 				if strings.TrimSpace(loc) == "" {
 					return
 				}
@@ -675,7 +675,7 @@ func (r *Reader) signatureCoverageReferences(ctx context.Context, root string, r
 					resBase = base
 				}
 				resolved := r.resolvePackagePath(resolveResourcePath(name, resBase, loc))
-				if !validPackagePath(resolved) {
+				if !validPackagePath(resolved) || optional && !r.hasPackageFile(resolved) {
 					return
 				}
 				if resource && resItemID != "" {
@@ -708,31 +708,36 @@ func (r *Reader) signatureCoverageReferences(ctx context.Context, root string, r
 						recordID(resItemID, attr.Value)
 					}
 					if attr.Name.Local == "BaseLoc" && kind != "Res" || attr.Name.Local == "Link" && kind == "DrawParam" {
-						add(attr.Value, resItemID, isRes, true)
+						add(attr.Value, resItemID, isRes, true, false)
+					} else if attr.Name.Local == "FileLoc" && kind == "Page" && node.XMLName.Local == "Annotations" {
+						add(attr.Value, "", false, true, true)
 					} else if attr.Name.Local == "Profile" && kind == "ColorSpace" {
-						add(attr.Value, resItemID, true, false)
+						add(attr.Value, resItemID, true, false, false)
 					}
 				}
 				if editorResourceReferenceKind(kind, isRes) == editorReferenceID {
 					recordID(resItemID, current.Text)
 				}
 				switch kind {
-				case "PublicRes", "DocumentRes", "PageRes", "Annotations", "Attachments", "CustomTags", "Extensions":
-					add(current.Text, "", false, true)
+				case "PublicRes", "DocumentRes", "PageRes", "Attachments", "CustomTags", "Extensions":
+					add(current.Text, "", false, true, false)
+				case "Annotations":
+					add(current.Text, "", false, true, true)
 				case "DocRoot":
 					if node.XMLName.Local == "DocVersion" {
-						add(current.Text, "", false, true)
+						add(current.Text, "", false, true, false)
 					}
 				case "File":
 					if parent == "FileList" && node.XMLName.Local == "DocVersion" {
-						add(current.Text, "", false, false)
+						add(current.Text, "", false, false, false)
 					}
 				case "FileLoc":
-					add(current.Text, "", false, parent == "Page" && node.XMLName.Local == "Annotations")
+					annotPage := parent == "Page" && node.XMLName.Local == "Annotations"
+					add(current.Text, "", false, annotPage, annotPage)
 				case "SchemaLoc", "ExtendData":
-					add(current.Text, "", false, false)
+					add(current.Text, "", false, false, false)
 				case "FontFile", "MediaFile", "Profile":
-					add(current.Text, resItemID, true, false)
+					add(current.Text, resItemID, true, false, false)
 				}
 				for _, child := range current.Children {
 					walk(child, kind, resItemID, depth+1)

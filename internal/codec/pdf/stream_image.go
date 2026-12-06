@@ -563,7 +563,7 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 		}
 		if isBinary {
 			packed := pack1BitSamples(gray, w, h)
-			comp, _, err := CompressBytes(nil, nil, level, packed)
+			comp, _, err := pdfgo.CompressFlate(nil, nil, level, packed)
 			if err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -602,7 +602,7 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 	if hasAlpha {
 		if alphaBinary {
 			packed := pack1BitSamples(alpha, w, h)
-			comp, _, err := CompressBytes(nil, nil, level, packed)
+			comp, _, err := pdfgo.CompressFlate(nil, nil, level, packed)
 			if err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -657,7 +657,7 @@ func compressImageSamples(raw []byte, width, height, colors, bpc, level int) ([]
 	rowBytes := int(rowBytesU64)
 	var zw *zlib.Writer
 	var zbuf bytes.Buffer
-	plain, zw, err := CompressBytes(zw, &zbuf, level, raw)
+	plain, zw, err := pdfgo.CompressFlate(zw, &zbuf, level, raw)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -682,7 +682,7 @@ func compressImageSamples(raw []byte, width, height, colors, bpc, level int) ([]
 		}
 		prev = src
 	}
-	pred, _, err := CompressBytes(zw, &zbuf, level, filtered)
+	pred, _, err := pdfgo.CompressFlate(zw, &zbuf, level, filtered)
 	if err != nil {
 		return nil, nil, err
 	}

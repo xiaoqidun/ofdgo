@@ -154,7 +154,7 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 				}
 				seen = true
 			}
-			if classifyOFDNamespace(token.Name.Space) == ofdXMLUnknown || slices.Contains([]string{"Attachments", "Signatures", "CustomTags", "Extensions", "ExtendData", "Data"}, token.Name.Local) {
+			if classifyOFDNamespace(token.Name.Space) == ofdXMLUnknown || slices.Contains([]string{"Annotations", "PageAnnot", "Attachments", "Signatures", "CustomTags", "Extensions", "ExtendData", "Data"}, token.Name.Local) {
 				return false, false, nil, nil
 			}
 			for _, attr := range token.Attr {
@@ -188,12 +188,10 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 			}
 			value := ""
 			switch frame.name {
-			case "PublicRes", "DocumentRes", "PageRes", "Annotations":
+			case "PublicRes", "DocumentRes", "PageRes":
 				frame.link = true
 			case "Page", "TemplatePage", "CompositeGraphicUnit":
 				value = node.attr("BaseLoc")
-			case "PageAnnot":
-				value = node.attr("FileLoc")
 			case "DrawParam":
 				value = node.attr("Link")
 			}

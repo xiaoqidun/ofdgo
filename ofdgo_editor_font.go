@@ -20,8 +20,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -1475,23 +1477,31 @@ func (e *Editor) sessionNewFontUsage(ctx context.Context, view *Reader, read fun
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				return nil, nil
-			}
-			annotsRoot, err := parseEditorXMLContext(ctx, annotsData)
-			if err != nil {
-				return nil, ctx.Err()
-			}
-			for _, node := range annotsRoot.children {
-				if !node.matchesOFD("Page") {
-					continue
+				if !errors.Is(err, os.ErrNotExist) {
+					return nil, nil
 				}
-				if loc := strings.TrimSpace(node.attr("FileLoc")); loc != "" {
-					enqueue(resolveResourcePath(annotsPath, "", loc))
+			} else {
+				annotsRoot, err := parseEditorXMLContext(ctx, annotsData)
+				if err != nil {
+					return nil, ctx.Err()
 				}
-				for _, child := range node.children {
-					if child.matchesOFD("FileLoc") && len(child.children) == 0 {
-						if loc := strings.TrimSpace(editorImportText(annotsData, child)); loc != "" {
-							enqueue(resolveResourcePath(annotsPath, "", loc))
+				enqueueAnnot := func(loc string) {
+					if loc == "" {
+						return
+					}
+					target := view.resolvePackagePath(resolveResourcePath(annotsPath, "", loc))
+					if target != "" && target != "." && view.hasPackageFile(target) {
+						enqueue(target)
+					}
+				}
+				for _, node := range annotsRoot.children {
+					if !node.matchesOFD("Page") {
+						continue
+					}
+					enqueueAnnot(strings.TrimSpace(node.attr("FileLoc")))
+					for _, child := range node.children {
+						if child.matchesOFD("FileLoc") && len(child.children) == 0 {
+							enqueueAnnot(strings.TrimSpace(editorImportText(annotsData, child)))
 						}
 					}
 				}

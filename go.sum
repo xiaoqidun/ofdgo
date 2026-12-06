@@ -8,8 +8,8 @@ github.com/go-text/typesetting v0.3.5 h1:XZPUooClHY0Vf/rFyUyuPRNEkawARaFzLMQcXLS
 github.com/go-text/typesetting v0.3.5/go.mod h1:XZO1hD+nQVyvVa5IicQk7FsCa4PFQaJ2soWAP1f//68=
 github.com/go-text/typesetting-utils v0.0.0-20260419141703-4ffe8874dabc h1:8FGo2It5K75XkavhTiCKExUfVaVDS1feBnLCru5qeoY=
 github.com/go-text/typesetting-utils v0.0.0-20260419141703-4ffe8874dabc/go.mod h1:3/62I4La/HBRX9TcTpBj4eipLiwzf+vhI+7whTc9V7o=
-github.com/xiaoqidun/gfxgo v1.0.0 h1:ZgMVPFjnhJngXS1gEdBvuM8FudFLi7LAliQV5vDvvEI=
-github.com/xiaoqidun/gfxgo v1.0.0/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
+github.com/xiaoqidun/gfxgo v1.0.1 h1:/uI2pOj2nXvSEc8Vp0x6273LViMBSIaV09kJggZ8h8A=
+github.com/xiaoqidun/gfxgo v1.0.1/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
 github.com/xiaoqidun/guigo v1.1.0 h1:pileU61fgY1ownZSudOk5Zdsdr11hFtMl1/cHs/HYFE=
 github.com/xiaoqidun/guigo v1.1.0/go.mod h1:MGijSDIjEq5G5cgLpJTtcBX1I4ZvT9lFI6U5/2TzJ/A=
 github.com/xiaoqidun/j2kgo v1.0.7 h1:pwM2D8KdFw091FezVmW2FZv6HKbz3dTnhEsC0+zTvdQ=
@@ -18,8 +18,8 @@ github.com/xiaoqidun/jbig2 v1.1.13 h1:WkvA2Yem6/bhD714MhvtMdhW3y+S0duCeaDLuYpMGS
 github.com/xiaoqidun/jbig2 v1.1.13/go.mod h1:gPtM5nWFKDMn4jkw/4Jebu5ifDNwg0MGqDguAVabc84=
 github.com/xiaoqidun/jxrgo v1.0.0 h1:TiuB4EkciS7Uy7VM13ioSKnJX8LVQHWgcmi8zrXesEk=
 github.com/xiaoqidun/jxrgo v1.0.0/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=
-github.com/xiaoqidun/pdfgo v1.0.1 h1:QfTkiWNj6w03B9zPqPsox08qKxMN6tBmyCWEp4duPkI=
-github.com/xiaoqidun/pdfgo v1.0.1/go.mod h1:Mcx1jSkIK+/bOmnmL5w0PHOLSXLY1QzGS18mo+FCaQ0=
+github.com/xiaoqidun/pdfgo v1.1.0 h1:JkSJobyMc9+Plkh40SCfuel/8tqjl/6/jTPZobvJJd4=
+github.com/xiaoqidun/pdfgo v1.1.0/go.mod h1:n4y34C85OUdrJyGropdIV1MxHnMZvBkvpQbTDB52h0E=
 github.com/xiaoqidun/xpsgo v1.0.0 h1:D1HKFa6RhAc4ewB9B2+pyUpx3fBKa4snLezIsXvJtpU=
 github.com/xiaoqidun/xpsgo v1.0.0/go.mod h1:uMQ1ADpGuMVH/it7EAiiXn8BdcV9RTqkXXkpLJlUIGU=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=

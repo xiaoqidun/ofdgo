@@ -47,7 +47,7 @@ type PrintSheet struct {
 type printStreamCopier struct {
 	ctx    context.Context
 	source *pdfgo.Reader
-	writer *StreamWriter
+	writer *pdfgo.StreamWriter
 	copied map[pdfgo.Reference]pdfgo.Reference
 }
 
@@ -73,7 +73,7 @@ func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, si
 			return err
 		}
 	}
-	sw, err := newStreamWriter(ctx, writer, len(sheets), true, zlib.DefaultCompression, true)
+	sw, err := pdfgo.NewStreamWriter(ctx, writer, pdfgo.StreamWriterOptions{PageCount: len(sheets)})
 	if err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, si
 				return err
 			}
 			content.WriteString("cm ")
-			appendPDFName(&content, string(name))
+			content.Write(pdfgo.AppendName(content.AvailableBuffer(), string(name)))
 			content.WriteString(" Do Q\n")
 		}
 		for _, line := range sheet.Lines {
@@ -196,7 +196,7 @@ func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, si
 				return err
 			}
 			content.WriteString("Tm ")
-			appendPDFLiteralString(&content, []byte(sheet.Label))
+			content.Write(pdfgo.AppendString(content.AvailableBuffer(), []byte(sheet.Label)))
 			content.WriteString(" Tj ET Q\n")
 			resources["Font"] = pdfgo.Dictionary{"Label": pdfgo.Dictionary{"Type": pdfgo.Name("Font"), "Subtype": pdfgo.Name("Type1"), "BaseFont": pdfgo.Name("Helvetica")}}
 		}
@@ -225,7 +225,7 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sw, err := newStreamWriter(ctx, writer, len(sheets), true, zlib.DefaultCompression, true)
+	sw, err := pdfgo.NewStreamWriter(ctx, writer, pdfgo.StreamWriterOptions{PageCount: len(sheets)})
 	if err != nil {
 		return err
 	}

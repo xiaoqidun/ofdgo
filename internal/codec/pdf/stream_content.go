@@ -137,9 +137,9 @@ func newContentBuilder(sink ContentResourceSink, state contentGState) *ContentBu
 		buf:   make([]byte, 0, 1024),
 		state: state,
 	}
-	b.buf = appendCompactFloatBytes(b.buf, PtPerMM, 7)
+	b.buf = pdfgo.AppendNumber(b.buf, PtPerMM, 7)
 	b.buf = append(b.buf, " 0 0 "...)
-	b.buf = appendCompactFloatBytes(b.buf, PtPerMM, 7)
+	b.buf = pdfgo.AppendNumber(b.buf, PtPerMM, 7)
 	b.buf = append(b.buf, " 0 0 cm"...)
 	return b
 }
@@ -178,13 +178,13 @@ func NewFormContentBuilder(sink ContentResourceSink) *ContentBuilder {
 func appendClipPathOps(dst []byte, clip gfxgo.Path) []byte {
 	if rect, ok := transformedAxisRect(clip, gfxgo.Identity(), false); ok {
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.Min.X, 4)
+		dst = pdfgo.AppendNumber(dst, rect.Min.X, 4)
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.Min.Y, 4)
+		dst = pdfgo.AppendNumber(dst, rect.Min.Y, 4)
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.Width(), 4)
+		dst = pdfgo.AppendNumber(dst, rect.Width(), 4)
 		dst = append(dst, ' ')
-		dst = appendCompactFloatBytes(dst, rect.Height(), 4)
+		dst = pdfgo.AppendNumber(dst, rect.Height(), 4)
 		return append(dst, " re W n"...)
 	}
 	dst, _ = appendTransformedPathPDF(dst, clip, gfxgo.Identity(), false)
@@ -264,17 +264,17 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 		case gfxgo.VerbMove:
 			p := m.TransformPoint(seg.P0)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, p.X, 4)
+			dst = pdfgo.AppendNumber(dst, p.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, p.Y, 4)
+			dst = pdfgo.AppendNumber(dst, p.Y, 4)
 			dst = append(dst, " m"...)
 			prev, start = p, p
 		case gfxgo.VerbLine:
 			p := m.TransformPoint(seg.P0)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, p.X, 4)
+			dst = pdfgo.AppendNumber(dst, p.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, p.Y, 4)
+			dst = pdfgo.AppendNumber(dst, p.Y, 4)
 			dst = append(dst, " l"...)
 			prev = p
 		case gfxgo.VerbQuad:
@@ -283,17 +283,17 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 			c1 := gfxgo.Pt(prev.X+2*(cp.X-prev.X)/3, prev.Y+2*(cp.Y-prev.Y)/3)
 			c2 := gfxgo.Pt(end.X+2*(cp.X-end.X)/3, end.Y+2*(cp.Y-end.Y)/3)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c1.X, 4)
+			dst = pdfgo.AppendNumber(dst, c1.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c1.Y, 4)
+			dst = pdfgo.AppendNumber(dst, c1.Y, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c2.X, 4)
+			dst = pdfgo.AppendNumber(dst, c2.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c2.Y, 4)
+			dst = pdfgo.AppendNumber(dst, c2.Y, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, end.X, 4)
+			dst = pdfgo.AppendNumber(dst, end.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, end.Y, 4)
+			dst = pdfgo.AppendNumber(dst, end.Y, 4)
 			dst = append(dst, " c"...)
 			prev = end
 		case gfxgo.VerbCubic:
@@ -301,17 +301,17 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 			c2 := m.TransformPoint(seg.P1)
 			end := m.TransformPoint(seg.P2)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c1.X, 4)
+			dst = pdfgo.AppendNumber(dst, c1.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c1.Y, 4)
+			dst = pdfgo.AppendNumber(dst, c1.Y, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c2.X, 4)
+			dst = pdfgo.AppendNumber(dst, c2.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, c2.Y, 4)
+			dst = pdfgo.AppendNumber(dst, c2.Y, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, end.X, 4)
+			dst = pdfgo.AppendNumber(dst, end.X, 4)
 			dst = append(dst, ' ')
-			dst = appendCompactFloatBytes(dst, end.Y, 4)
+			dst = pdfgo.AppendNumber(dst, end.Y, 4)
 			dst = append(dst, " c"...)
 			prev = end
 		case gfxgo.VerbClose:
@@ -641,7 +641,7 @@ func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
 	var overrideGS []byte
 	if style.RenderMode == 1 || style.RenderMode == 2 {
 		prefix = append(prefix, ' ')
-		prefix = appendCompactFloatBytes(prefix, style.LineWidth, 4)
+		prefix = pdfgo.AppendNumber(prefix, style.LineWidth, 4)
 		prefix = append(prefix, " w"...)
 		lineCap := 0
 		switch style.LineCap {
@@ -666,7 +666,7 @@ func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
 		prefix = append(prefix, ' ', byte('0'+lineJoin), ' ', 'j')
 		if lineJoin == 0 {
 			prefix = append(prefix, ' ')
-			prefix = appendCompactFloatBytes(prefix, miterLimit, 4)
+			prefix = pdfgo.AppendNumber(prefix, miterLimit, 4)
 			prefix = append(prefix, " M"...)
 		}
 		dashPhase, arr := normalizePDFDash(style.DashOffset, style.Dashes)
@@ -676,15 +676,15 @@ func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
 			prefix = append(prefix, " 0 G"...)
 		} else if c.R == c.G && c.G == c.B {
 			prefix = append(prefix, ' ')
-			prefix = appendCompactFloatBytes(prefix, unpremultiplyChannel(c.R, c.A), 4)
+			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.R, c.A), 4)
 			prefix = append(prefix, " G"...)
 		} else {
 			prefix = append(prefix, ' ')
-			prefix = appendCompactFloatBytes(prefix, unpremultiplyChannel(c.R, c.A), 4)
+			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.R, c.A), 4)
 			prefix = append(prefix, ' ')
-			prefix = appendCompactFloatBytes(prefix, unpremultiplyChannel(c.G, c.A), 4)
+			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.G, c.A), 4)
 			prefix = append(prefix, ' ')
-			prefix = appendCompactFloatBytes(prefix, unpremultiplyChannel(c.B, c.A), 4)
+			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.B, c.A), 4)
 			prefix = append(prefix, " RG"...)
 		}
 		if style.RenderMode == 2 && style.HasFill {
@@ -729,19 +729,16 @@ func (b *ContentBuilder) WriteInvisibleActualText(m gfxgo.Matrix, fontSize float
 	b.EndText()
 	name, ref := b.sink.StandardType1Font("Helvetica")
 	b.addFont(name, ref)
-	var actual bytes.Buffer
-	actual.WriteString(" /Span<</ActualText")
-	appendPDFLiteralString(&actual, []byte(encoded))
-	actual.WriteString(">>BDC")
 	b.buf = append(b.buf, " q"...)
 	if !clip.Empty() {
 		b.buf = appendClipPathOps(b.buf, clip)
 	}
-	b.buf = append(b.buf, actual.Bytes()...)
-	b.buf = append(b.buf, " BT 3 Tr /"...)
+	b.buf = append(b.buf, " /Span<</ActualText"...)
+	b.buf = pdfgo.AppendString(b.buf, []byte(encoded))
+	b.buf = append(b.buf, ">>BDC BT 3 Tr /"...)
 	b.buf = append(b.buf, name...)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, fontSize, 4)
+	b.buf = pdfgo.AppendNumber(b.buf, fontSize, 4)
 	b.buf = append(b.buf, " Tf"...)
 	b.appendMatrixOp(m, " Tm")
 	b.buf = append(b.buf, " (x)Tj 0 Tr ET EMC Q"...)
@@ -762,11 +759,11 @@ func (b *ContentBuilder) WrapActualText(firstSpan int, text string) {
 	if err != nil {
 		return
 	}
-	var prefix bytes.Buffer
-	prefix.WriteString(" /Span<</ActualText")
-	appendPDFLiteralString(&prefix, []byte(encoded))
-	prefix.WriteString(">>BDC")
-	b.insertBytes(start, prefix.Bytes())
+	prefix := make([]byte, 0, len(encoded)+26)
+	prefix = append(prefix, " /Span<</ActualText"...)
+	prefix = pdfgo.AppendString(prefix, []byte(encoded))
+	prefix = append(prefix, ">>BDC"...)
+	b.insertBytes(start, prefix)
 	b.buf = append(b.buf, " EMC"...)
 }
 
@@ -806,21 +803,21 @@ func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, i
 			tl := m.TransformPoint(gfxgo.Pt(0, h))
 			tr := m.TransformPoint(gfxgo.Pt(w, h))
 			b.buf = append(b.buf, ' ')
-			b.buf = appendCompactFloatBytes(b.buf, bl.X, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, bl.X, 4)
 			b.buf = append(b.buf, ' ')
-			b.buf = appendCompactFloatBytes(b.buf, bl.Y, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, bl.Y, 4)
 			b.buf = append(b.buf, " m "...)
-			b.buf = appendCompactFloatBytes(b.buf, tl.X, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, tl.X, 4)
 			b.buf = append(b.buf, ' ')
-			b.buf = appendCompactFloatBytes(b.buf, tl.Y, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, tl.Y, 4)
 			b.buf = append(b.buf, " l "...)
-			b.buf = appendCompactFloatBytes(b.buf, tr.X, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, tr.X, 4)
 			b.buf = append(b.buf, ' ')
-			b.buf = appendCompactFloatBytes(b.buf, tr.Y, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, tr.Y, 4)
 			b.buf = append(b.buf, " l "...)
-			b.buf = appendCompactFloatBytes(b.buf, br.X, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, br.X, 4)
 			b.buf = append(b.buf, ' ')
-			b.buf = appendCompactFloatBytes(b.buf, br.Y, 4)
+			b.buf = pdfgo.AppendNumber(b.buf, br.Y, 4)
 			b.buf = append(b.buf, " l h W n"...)
 		}
 	}
@@ -1094,15 +1091,15 @@ func (b *ContentBuilder) setFill(fill gfxgo.Paint, m gfxgo.Matrix) {
 		b.buf = append(b.buf, " 0 g"...)
 	} else if c.R == c.G && c.R == c.B {
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
 		b.buf = append(b.buf, " g"...)
 	} else {
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.G, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.G, c.A), 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.B, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.B, c.A), 4)
 		b.buf = append(b.buf, " rg"...)
 	}
 	b.setAlpha(c.A)
@@ -1134,15 +1131,15 @@ func (b *ContentBuilder) setStroke(stroke gfxgo.Paint, m gfxgo.Matrix) {
 		b.buf = append(b.buf, " 0 G"...)
 	} else if c.R == c.G && c.R == c.B {
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
 		b.buf = append(b.buf, " G"...)
 	} else {
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.G, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.G, c.A), 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, unpremultiplyChannel(c.B, c.A), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.B, c.A), 4)
 		b.buf = append(b.buf, " RG"...)
 	}
 	b.setAlpha(c.A)
@@ -1170,7 +1167,7 @@ func (b *ContentBuilder) setLineWidth(lineWidth float64) {
 		return
 	}
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, lineWidth, 4)
+	b.buf = pdfgo.AppendNumber(b.buf, lineWidth, 4)
 	b.buf = append(b.buf, " w"...)
 	b.state.lineWidth = lineWidth
 }
@@ -1213,7 +1210,7 @@ func (b *ContentBuilder) setLineJoin(joinStyle gfxgo.LineJoin, limit float64) {
 	}
 	if lineJoin == 0 && miterLimit != b.state.miterLimit {
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, miterLimit, 4)
+		b.buf = pdfgo.AppendNumber(b.buf, miterLimit, 4)
 		b.buf = append(b.buf, " M"...)
 		b.state.miterLimit = miterLimit
 	}
@@ -1281,10 +1278,10 @@ func appendPDFDash(dst []byte, dashPhase float64, arr []float64) []byte {
 		if i > 0 {
 			dst = append(dst, ' ')
 		}
-		dst = appendCompactFloatBytes(dst, d, 4)
+		dst = pdfgo.AppendNumber(dst, d, 4)
 	}
 	dst = append(dst, "] "...)
-	dst = appendCompactFloatBytes(dst, dashPhase, 4)
+	dst = pdfgo.AppendNumber(dst, dashPhase, 4)
 	return append(dst, " d"...)
 }
 
@@ -1316,7 +1313,7 @@ func (b *ContentBuilder) setFont(font *FontSource, size float64, vertical bool) 
 	b.buf = append(b.buf, " /"...)
 	b.buf = append(b.buf, name...)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, size, 4)
+	b.buf = pdfgo.AppendNumber(b.buf, size, 4)
 	b.buf = append(b.buf, " Tf"...)
 	b.state.font = font
 	b.state.fontEntry = entry
@@ -1336,9 +1333,9 @@ func (b *ContentBuilder) setTextPosition(m gfxgo.Matrix) {
 	if inv, ok := b.state.textPos.Invert(); ok && sameLinear {
 		d := inv.TransformPoint(gfxgo.Pt(ap[4], ap[5]))
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, d.X, 4)
+		b.buf = pdfgo.AppendNumber(b.buf, d.X, 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, d.Y, 4)
+		b.buf = pdfgo.AppendNumber(b.buf, d.Y, 4)
 		b.buf = append(b.buf, " Td"...)
 	} else {
 		b.appendMatrixOp(m, " Tm")
@@ -1492,17 +1489,17 @@ func (b *ContentBuilder) appendEscapedByte(c byte) {
 func (b *ContentBuilder) appendMatrixOp(m gfxgo.Matrix, op string) {
 	p := m.AffineParams()
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, p[0], 6)
+	b.buf = pdfgo.AppendNumber(b.buf, p[0], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, p[1], 6)
+	b.buf = pdfgo.AppendNumber(b.buf, p[1], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, p[2], 6)
+	b.buf = pdfgo.AppendNumber(b.buf, p[2], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, p[3], 6)
+	b.buf = pdfgo.AppendNumber(b.buf, p[3], 6)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, p[4], 4)
+	b.buf = pdfgo.AppendNumber(b.buf, p[4], 4)
 	b.buf = append(b.buf, ' ')
-	b.buf = appendCompactFloatBytes(b.buf, p[5], 4)
+	b.buf = pdfgo.AppendNumber(b.buf, p[5], 4)
 	b.buf = append(b.buf, op...)
 }
 
@@ -1523,13 +1520,13 @@ func (b *ContentBuilder) appendPathAndFill(path gfxgo.Path, m gfxgo.Matrix, even
 func (b *ContentBuilder) appendPath(path gfxgo.Path, m gfxgo.Matrix, stripTrailingClose, requireClosed bool) bool {
 	if rect, ok := transformedAxisRect(path, m, requireClosed); ok {
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.Min.X, 4)
+		b.buf = pdfgo.AppendNumber(b.buf, rect.Min.X, 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.Min.Y, 4)
+		b.buf = pdfgo.AppendNumber(b.buf, rect.Min.Y, 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.Width(), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, rect.Width(), 4)
 		b.buf = append(b.buf, ' ')
-		b.buf = appendCompactFloatBytes(b.buf, rect.Height(), 4)
+		b.buf = pdfgo.AppendNumber(b.buf, rect.Height(), 4)
 		b.buf = append(b.buf, " re"...)
 		return false
 	}
