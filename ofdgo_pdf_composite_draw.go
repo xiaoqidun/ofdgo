@@ -621,15 +621,20 @@ func (c *pdfCompositor) drawGroup(node pdfCompositeNode, pixels []pdfCompositePi
 // 返回: error 颜色或合成错误
 func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompositePixel, parent, space *pdfgo.ColorSpace, sameSpace, sharedInitial bool, region image.Rectangle) error {
 	g := node.group
-	initial := pixels
-	if !sharedInitial {
+	var initial []pdfCompositePixel
+	if sharedInitial {
+		initial = pixels
+	} else if !g.Isolated || g.Knockout {
 		initial = c.acquirePixels(len(pixels))
 		defer c.releasePixels(initial)
 	}
-	result := c.acquirePixels(len(initial))
+	result := c.acquirePixels(len(pixels))
 	defer c.releasePixels(result)
 	if g.Isolated {
-		clear(initial)
+		if initial != nil {
+			clear(initial)
+		}
+		clear(result)
 	} else {
 		background := initial
 		if sharedInitial {
@@ -672,9 +677,9 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 			}
 			background[i] = pdfCompositePixel{Values: values, Alpha: pixel.Alpha}
 		}
-	}
-	if !sharedInitial {
-		copy(result, initial)
+		if !sharedInitial {
+			copy(result, initial)
+		}
 	}
 	local := *c
 	if c.channels != nil {
@@ -948,17 +953,21 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 	}
 	pixels := c.acquirePixels(count)
 	defer c.releasePixels(pixels)
-	clear(pixels)
 	if mask.Subtype == "Luminosity" {
-		for i := range pixels {
-			if i%pdfCompositeTileSize == 0 {
-				if err := c.importer.ctx.Err(); err != nil {
-					return nil, err
-				}
+		var backdropPixel pdfCompositePixel
+		copy(backdropPixel.Values[:], mask.Backdrop)
+		backdropPixel.Alpha = 1
+		for start := 0; start < len(pixels); start += pdfCompositeTileSize {
+			if err := c.importer.ctx.Err(); err != nil {
+				return nil, err
 			}
-			copy(pixels[i].Values[:], mask.Backdrop)
-			pixels[i].Alpha = 1
+			end := min(start+pdfCompositeTileSize, len(pixels))
+			for i := start; i < end; i++ {
+				pixels[i] = backdropPixel
+			}
 		}
+	} else {
+		clear(pixels)
 	}
 	local := *c
 	local.transfers = nil
@@ -976,42 +985,175 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 			c.scratch.masks.Release(result)
 		}
 	}()
+	if !mask.HasTransfer() {
+		if mask.Subtype == "Alpha" {
+			for i := range pixels {
+				if i%pdfCompositeTileSize == 0 {
+					if err := c.importer.ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				a := pixels[i].Alpha
+				if a >= 0 && a <= 1 {
+					result[i] = a
+					continue
+				}
+				result[i], err = mask.Transfer(a)
+				if err != nil {
+					return nil, err
+				}
+			}
+			complete = true
+			c.masks[mask] = result
+			return result, nil
+		}
+		if mask.Subtype == "Luminosity" && space != nil && !space.Calibrated() {
+			switch space.Model {
+			case "DeviceGray":
+				for i := range pixels {
+					if i%pdfCompositeTileSize == 0 {
+						if err := c.importer.ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					v0 := pixels[i].Values[0]
+					if v0 >= 0 && v0 <= 1 {
+						result[i] = v0
+						continue
+					}
+					v, lErr := space.Luminosity(pixels[i].Values[:1], "RelativeColorimetric")
+					if lErr != nil {
+						return nil, lErr
+					}
+					result[i], err = mask.Transfer(v)
+					if err != nil {
+						return nil, err
+					}
+				}
+				complete = true
+				c.masks[mask] = result
+				return result, nil
+			case "DeviceRGB":
+				for i := range pixels {
+					if i%pdfCompositeTileSize == 0 {
+						if err := c.importer.ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					pv := pixels[i].Values
+					if pv[0] >= 0 && pv[0] <= 1 && pv[1] >= 0 && pv[1] <= 1 && pv[2] >= 0 && pv[2] <= 1 {
+						v := .3*pv[0] + .59*pv[1] + .11*pv[2]
+						if v < 0 {
+							v = 0
+						} else if v > 1 {
+							v = 1
+						}
+						result[i] = v
+						continue
+					}
+					v, lErr := space.Luminosity(pixels[i].Values[:3], "RelativeColorimetric")
+					if lErr != nil {
+						return nil, lErr
+					}
+					result[i], err = mask.Transfer(v)
+					if err != nil {
+						return nil, err
+					}
+				}
+				complete = true
+				c.masks[mask] = result
+				return result, nil
+			case "DeviceCMYK":
+				for i := range pixels {
+					if i%pdfCompositeTileSize == 0 {
+						if err := c.importer.ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					pv := pixels[i].Values
+					if pv[0] >= 0 && pv[0] <= 1 && pv[1] >= 0 && pv[1] <= 1 && pv[2] >= 0 && pv[2] <= 1 && pv[3] >= 0 && pv[3] <= 1 {
+						v := (.3*(1-pv[0]) + .59*(1-pv[1]) + .11*(1-pv[2])) * (1 - pv[3])
+						if v < 0 {
+							v = 0
+						} else if v > 1 {
+							v = 1
+						}
+						result[i] = v
+						continue
+					}
+					v, lErr := space.Luminosity(pixels[i].Values[:4], "RelativeColorimetric")
+					if lErr != nil {
+						return nil, lErr
+					}
+					result[i], err = mask.Transfer(v)
+					if err != nil {
+						return nil, err
+					}
+				}
+				complete = true
+				c.masks[mask] = result
+				return result, nil
+			}
+		}
+	}
+	isLuminosity := mask.Subtype == "Luminosity"
+	var alphaZeroVal float64
+	hasAlphaZero := false
+	if mask.Subtype == "Alpha" {
+		alphaZeroVal, err = mask.Transfer(0)
+		if err != nil {
+			return nil, err
+		}
+		hasAlphaZero = true
+	}
 	values := make(map[[4]float64]float64)
 	var previous [4]float64
 	var opacity float64
 	prevValid := false
-	for i, pixel := range pixels {
-		if i%pdfCompositeTileSize == 0 {
-			if err := c.importer.ctx.Err(); err != nil {
-				return nil, err
+	components := 0
+	if isLuminosity {
+		components = space.Components()
+	}
+	for start := 0; start < len(pixels); start += pdfCompositeTileSize {
+		if err := c.importer.ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := min(start+pdfCompositeTileSize, len(pixels))
+		for i := start; i < end; i++ {
+			pixel := &pixels[i]
+			if hasAlphaZero && pixel.Alpha == 0 {
+				result[i] = alphaZeroVal
+				continue
 			}
-		}
-		key := [4]float64{pixel.Alpha}
-		if mask.Subtype == "Luminosity" {
-			key = pixel.Values
-		}
-		if prevValid && key == previous {
-			result[i] = opacity
-			continue
-		}
-		if cached, ok := values[key]; ok {
-			previous, opacity, prevValid, result[i] = key, cached, true, cached
-			continue
-		}
-		v := pixel.Alpha
-		if mask.Subtype == "Luminosity" {
-			v, err = space.Luminosity(pixel.Values[:space.Components()], "RelativeColorimetric")
+			var key [4]float64
+			if isLuminosity {
+				key = pixel.Values
+			} else {
+				key[0] = pixel.Alpha
+			}
+			if prevValid && key == previous {
+				result[i] = opacity
+				continue
+			}
+			if cached, ok := values[key]; ok {
+				previous, opacity, prevValid, result[i] = key, cached, true, cached
+				continue
+			}
+			v := pixel.Alpha
+			if isLuminosity {
+				v, err = space.Luminosity(pixel.Values[:components], "RelativeColorimetric")
+				if err != nil {
+					return nil, err
+				}
+			}
+			result[i], err = mask.Transfer(v)
 			if err != nil {
 				return nil, err
 			}
-		}
-		result[i], err = mask.Transfer(v)
-		if err != nil {
-			return nil, err
-		}
-		previous, opacity, prevValid = key, result[i], true
-		if len(values) < 2*pdfCompositeTileSize {
-			values[key] = opacity
+			previous, opacity, prevValid = key, result[i], true
+			if len(values) < 2*pdfCompositeTileSize {
+				values[key] = opacity
+			}
 		}
 	}
 	complete = true

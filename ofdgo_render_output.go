@@ -465,7 +465,7 @@ func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (
 		return nil, nil, err
 	}
 	if ps, ok := scene.(rasterPooledScene); ok {
-		img, release, err := ps.renderPooledContext(ctx)
+		img, release, err := ps.renderPooledContext(ctx, &r.renderRGBA)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			if release != nil {
 				release()
@@ -535,10 +535,14 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	if ctx.Value(pngSingleWorkerKey{}) != nil {
 		pngWorkers = 1
 	}
+	if r.pngEncoder == nil {
+		r.pngEncoder = gfxgo.NewPNGEncoder()
+	}
 	pngOpts := gfxgo.PNGEncodeOptions{
 		CompressionLevel: 5,
 		Workers:          pngWorkers,
 		TextChunks:       []gfxgo.PNGTextChunk{{Keyword: "Software", Text: ofdCreator}},
+		Encoder:          r.pngEncoder,
 	}
 	if r.compression.Mode == CompressionUnchanged {
 		return gfxgo.EncodePNGContext(ctx, writer, img, pngOpts)

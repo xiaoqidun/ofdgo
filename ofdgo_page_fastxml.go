@@ -1,0 +1,2293 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ofdgo
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// fastXMLNSBinding 保存单个命名空间前缀绑定记录
+type fastXMLNSBinding struct {
+	prefix string
+	uri    string
+}
+
+// fastXMLAttr 保存已扫描属性的无前缀本地名与值切片，不提前逃逸为字符串
+type fastXMLAttr struct {
+	local []byte
+	val   []byte
+}
+
+// fastXMLTag 保存单个起始标签的名称、命名空间及属性窗口
+type fastXMLTag struct {
+	startPos int
+	fullName []byte
+	prefix   []byte
+	local    []byte
+	space    string
+	selfEnd  bool
+	nsMark   int
+	attrs    []fastXMLAttr
+}
+
+// fastXMLScanner 在只读UTF-8字节切片上执行零反射OFD页面XML扫描
+type fastXMLScanner struct {
+	ctx      context.Context
+	data     []byte
+	pos      int
+	ns       []fastXMLNSBinding
+	attrPool []fastXMLAttr
+	steps    int
+	failed   bool
+}
+
+// fastPendingTransform 记录与TextCode交错出现的CGTransform位置，语义与TextObject.UnmarshalXML一致
+type fastPendingTransform struct {
+	item       CGTransform
+	afterCodes int
+}
+
+// decodePageContentFast 在标准UTF-8页面XML上执行零反射流式解码，遇到特殊编码或异常语法返回false以回退标准库
+// 入参: ctx 取消Context, data 页面原始字节, textOnly 是否仅提取文字所需对象, fillTyped 是否同时填充Layer按类型切片
+// 返回: PageContent 页面内容, bool 是否完成快速解码, error 取消错误
+func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped bool) (PageContent, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return PageContent{}, false, err
+	}
+	if len(data) < 7 {
+		return PageContent{}, false, nil
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return PageContent{}, false, nil
+	}
+	if bytes.Contains(data[pos:], []byte("<!DOCTYPE")) || bytes.Contains(data[pos:], []byte("<!ENTITY")) {
+		return PageContent{}, false, nil
+	}
+	if fillTyped && bytes.Contains(data[pos:], []byte("PageBlock")) {
+		return PageContent{}, false, nil
+	}
+	s := fastXMLScanner{
+		ctx:      ctx,
+		data:     data,
+		pos:      pos,
+		ns:       make([]fastXMLNSBinding, 0, 8),
+		attrPool: make([]fastXMLAttr, 0, 32),
+	}
+	tag, ok := s.nextStartTag()
+	if !ok || s.failed || string(tag.local) != "Page" {
+		if err := ctx.Err(); err != nil {
+			return PageContent{}, false, err
+		}
+		return PageContent{}, false, nil
+	}
+	content := PageContent{XMLName: xml.Name{Space: tag.space, Local: "Page"}}
+	if !tag.selfEnd {
+		if !s.decodePageChildren(tag, &content, textOnly, fillTyped) {
+			if err := ctx.Err(); err != nil {
+				return PageContent{}, false, err
+			}
+			return PageContent{}, false, nil
+		}
+	}
+	s.popNS(tag.nsMark)
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return PageContent{}, false, err
+		}
+		return PageContent{}, false, nil
+	}
+	return content, true, nil
+}
+
+// lookupNS 按命名空间栈自顶向下解析前缀对应的URI
+// 入参: prefix 命名空间前缀，空切片表示默认命名空间
+// 返回: string 命名空间URI
+func (s *fastXMLScanner) lookupNS(prefix []byte) string {
+	if len(prefix) == 3 && prefix[0] == 'x' && prefix[1] == 'm' && prefix[2] == 'l' {
+		return XMLNamespace
+	}
+	for i := len(s.ns) - 1; i >= 0; i-- {
+		if len(s.ns[i].prefix) == len(prefix) && (len(prefix) == 0 || s.ns[i].prefix == string(prefix)) {
+			return s.ns[i].uri
+		}
+	}
+	return ""
+}
+
+// popNS 恢复命名空间栈到进入当前元素前的标记深度
+// 入参: mark 栈深度标记
+func (s *fastXMLScanner) popNS(mark int) {
+	if mark <= len(s.ns) {
+		s.ns = s.ns[:mark]
+	}
+}
+
+// skipWS 跳过XML空白字符
+func (s *fastXMLScanner) skipWS() {
+	d := s.data
+	p := s.pos
+	n := len(d)
+	for p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\n' || d[p] == '\r') {
+		p++
+	}
+	s.pos = p
+}
+
+// skipComment 跳过XML注释体（调用前已越过"<!--"）
+// 返回: bool 是否正常闭合
+func (s *fastXMLScanner) skipComment() bool {
+	idx := bytes.Index(s.data[s.pos:], []byte("-->"))
+	if idx < 0 {
+		s.failed = true
+		return false
+	}
+	s.pos += idx + 3
+	return true
+}
+
+// skipPI 跳过XML处理指令（调用前已越过"<?"），并在xml声明含非UTF-8编码时触发回退
+// 返回: bool 是否允许继续快速扫描
+func (s *fastXMLScanner) skipPI() bool {
+	start := s.pos
+	idx := bytes.Index(s.data[start:], []byte("?>"))
+	if idx < 0 {
+		s.failed = true
+		return false
+	}
+	body := s.data[start : start+idx]
+	s.pos = start + idx + 2
+	if len(body) >= 3 && (body[0] == 'x' || body[0] == 'X') && (body[1] == 'm' || body[1] == 'M') && (body[2] == 'l' || body[2] == 'L') {
+		if len(body) == 3 || body[3] == ' ' || body[3] == '\t' || body[3] == '\r' || body[3] == '\n' {
+			if ei := bytes.Index(body, []byte("encoding")); ei >= 0 {
+				rest := body[ei+8:]
+				eq := bytes.IndexByte(rest, '=')
+				if eq < 0 {
+					s.failed = true
+					return false
+				}
+				rest = bytes.TrimLeft(rest[eq+1:], " \t\r\n")
+				if len(rest) < 2 || (rest[0] != '"' && rest[0] != '\'') {
+					s.failed = true
+					return false
+				}
+				q := rest[0]
+				end := bytes.IndexByte(rest[1:], q)
+				if end < 0 {
+					s.failed = true
+					return false
+				}
+				enc := strings.ToLower(strings.TrimSpace(string(rest[1 : 1+end])))
+				if enc != "" && enc != "utf-8" && enc != "utf8" {
+					s.failed = true
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// skipTrailingMisc 检查文档根闭合后的尾部仅含合法空白、注释或处理指令
+// 返回: bool 尾部是否合法
+func (s *fastXMLScanner) skipTrailingMisc() bool {
+	for {
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return true
+		}
+		if s.data[s.pos] != '<' {
+			return false
+		}
+		if s.pos+4 <= len(s.data) && s.data[s.pos+1] == '!' && s.data[s.pos+2] == '-' && s.data[s.pos+3] == '-' {
+			s.pos += 4
+			if !s.skipComment() {
+				return false
+			}
+			continue
+		}
+		if s.pos+2 <= len(s.data) && s.data[s.pos+1] == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+}
+
+// nextStartTag 跳过前导空白、注释与处理指令并解析下一个起始标签
+// 返回: fastXMLTag 标签描述, bool 是否成功读取
+func (s *fastXMLScanner) nextStartTag() (fastXMLTag, bool) {
+	for {
+		s.skipWS()
+		if s.pos >= len(s.data) || s.data[s.pos] != '<' {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		if s.pos+4 <= len(s.data) && s.data[s.pos+1] == '!' && s.data[s.pos+2] == '-' && s.data[s.pos+3] == '-' {
+			s.pos += 4
+			if !s.skipComment() {
+				return fastXMLTag{}, false
+			}
+			continue
+		}
+		if s.pos+2 <= len(s.data) && s.data[s.pos+1] == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return fastXMLTag{}, false
+			}
+			continue
+		}
+		if s.pos+1 >= len(s.data) || s.data[s.pos+1] == '/' || s.data[s.pos+1] == '!' {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		return s.parseStartTag(s.pos)
+	}
+}
+
+// nextChildOrEnd 在父元素体内扫描下一个直接子起始标签或匹配父元素的结束标签
+// 入参: parentFullName 父元素完整标签名
+// 返回: fastXMLTag 子标签, bool 是否为子标签(false且未失败表示遇到父闭合标签)
+func (s *fastXMLScanner) nextChildOrEnd(parentFullName []byte) (fastXMLTag, bool) {
+	s.steps++
+	if s.steps&255 == 0 {
+		if s.ctx.Err() != nil {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+	}
+	d := s.data
+	n := len(d)
+	for s.pos < n {
+		lt := bytes.IndexByte(d[s.pos:], '<')
+		if lt < 0 {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		s.pos += lt
+		if s.pos+1 >= n {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		next := d[s.pos+1]
+		if next == '/' {
+			endStart := s.pos + 2
+			gt := bytes.IndexByte(d[endStart:], '>')
+			if gt < 0 {
+				s.failed = true
+				return fastXMLTag{}, false
+			}
+			endName := bytes.TrimRight(d[endStart:endStart+gt], " \t\r\n")
+			if !bytes.Equal(endName, parentFullName) {
+				s.failed = true
+				return fastXMLTag{}, false
+			}
+			s.pos = endStart + gt + 1
+			return fastXMLTag{}, false
+		}
+		if next == '!' {
+			if s.pos+4 <= n && d[s.pos+2] == '-' && d[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return fastXMLTag{}, false
+				}
+				continue
+			}
+			if s.pos+9 <= n && bytes.Equal(d[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(d[s.pos+9:], []byte("]]>"))
+				if idx < 0 {
+					s.failed = true
+					return fastXMLTag{}, false
+				}
+				s.pos += 9 + idx + 3
+				continue
+			}
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		if next == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return fastXMLTag{}, false
+			}
+			continue
+		}
+		return s.parseStartTag(s.pos)
+	}
+	s.failed = true
+	return fastXMLTag{}, false
+}
+
+// parseStartTag 从'<'位置解析标签名、命名空间绑定和属性列表
+// 入参: startPos '<'在源切片中的字节偏移
+// 返回: fastXMLTag 标签信息, bool 是否解析成功
+func (s *fastXMLScanner) parseStartTag(startPos int) (fastXMLTag, bool) {
+	d := s.data
+	n := len(d)
+	p := startPos + 1
+	nameStart := p
+	colon := -1
+	for p < n {
+		c := d[p]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+			break
+		}
+		if c == ':' {
+			if colon >= 0 {
+				s.failed = true
+				return fastXMLTag{}, false
+			}
+			colon = p
+		}
+		p++
+	}
+	if p == nameStart || p >= n {
+		s.failed = true
+		return fastXMLTag{}, false
+	}
+	fullName := d[nameStart:p]
+	var prefix, local []byte
+	if colon >= 0 {
+		prefix = d[nameStart:colon]
+		local = d[colon+1 : p]
+		if len(prefix) == 0 || len(local) == 0 {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+	} else {
+		local = fullName
+	}
+	nsMark := len(s.ns)
+	s.attrPool = s.attrPool[:0]
+	selfEnd := false
+	for {
+		for p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\n' || d[p] == '\r') {
+			p++
+		}
+		if p >= n {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		if d[p] == '>' {
+			p++
+			break
+		}
+		if d[p] == '/' {
+			if p+1 >= n || d[p+1] != '>' {
+				s.failed = true
+				return fastXMLTag{}, false
+			}
+			selfEnd = true
+			p += 2
+			break
+		}
+		aStart := p
+		aColon := -1
+		for p < n {
+			c := d[p]
+			if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if aColon >= 0 {
+					s.failed = true
+					return fastXMLTag{}, false
+				}
+				aColon = p
+			}
+			p++
+		}
+		aEnd := p
+		for p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\n' || d[p] == '\r') {
+			p++
+		}
+		if aEnd == aStart || p >= n || d[p] != '=' {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		p++
+		for p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\n' || d[p] == '\r') {
+			p++
+		}
+		if p >= n || (d[p] != '"' && d[p] != '\'') {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		quote := d[p]
+		p++
+		vStart := p
+		vRel := bytes.IndexByte(d[p:], quote)
+		if vRel < 0 {
+			s.failed = true
+			return fastXMLTag{}, false
+		}
+		val := d[vStart : vStart+vRel]
+		p = vStart + vRel + 1
+		if aColon >= 0 {
+			aPrefix := d[aStart:aColon]
+			aLocal := d[aColon+1 : aEnd]
+			if len(aPrefix) == 0 || len(aLocal) == 0 {
+				s.failed = true
+				return fastXMLTag{}, false
+			}
+			if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
+				uri, ok := decodeXMLAttrValue(val)
+				if !ok {
+					s.failed = true
+					return fastXMLTag{}, false
+				}
+				s.ns = append(s.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
+				continue
+			}
+			if bytes.IndexByte(val, '&') >= 0 {
+				s.failed = true
+				return fastXMLTag{}, false
+			}
+			continue
+		}
+		aLocal := d[aStart:aEnd]
+		if len(aLocal) == 5 && string(aLocal) == "xmlns" {
+			uri, ok := decodeXMLAttrValue(val)
+			if !ok {
+				s.failed = true
+				return fastXMLTag{}, false
+			}
+			s.ns = append(s.ns, fastXMLNSBinding{prefix: "", uri: uri})
+			continue
+		}
+		s.attrPool = append(s.attrPool, fastXMLAttr{local: aLocal, val: val})
+	}
+	s.pos = p
+	space := s.lookupNS(prefix)
+	if len(prefix) > 0 && space == "" {
+		s.failed = true
+		return fastXMLTag{}, false
+	}
+	return fastXMLTag{
+		startPos: startPos,
+		fullName: fullName,
+		prefix:   prefix,
+		local:    local,
+		space:    space,
+		selfEnd:  selfEnd,
+		nsMark:   nsMark,
+		attrs:    s.attrPool,
+	}, true
+}
+
+// skipElement 字节级跳过当前起始标签对应的整棵子树（不含自闭合标签的额外扫描）
+// 入参: tag 当前元素起始标签
+// 返回: bool 是否正常跳完
+func (s *fastXMLScanner) skipElement(tag fastXMLTag) bool {
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return true
+	}
+	depth := 1
+	d := s.data
+	n := len(d)
+	for depth > 0 && s.pos < n {
+		s.steps++
+		if s.steps&255 == 0 && s.ctx.Err() != nil {
+			s.failed = true
+			return false
+		}
+		lt := bytes.IndexByte(d[s.pos:], '<')
+		if lt < 0 {
+			s.failed = true
+			return false
+		}
+		s.pos += lt
+		if s.pos+1 >= n {
+			s.failed = true
+			return false
+		}
+		c := d[s.pos+1]
+		if c == '/' {
+			gt := bytes.IndexByte(d[s.pos+2:], '>')
+			if gt < 0 {
+				s.failed = true
+				return false
+			}
+			depth--
+			if depth == 0 {
+				endName := bytes.TrimRight(d[s.pos+2:s.pos+2+gt], " \t\r\n")
+				if !bytes.Equal(endName, tag.fullName) {
+					s.failed = true
+					return false
+				}
+			}
+			s.pos += 2 + gt + 1
+			continue
+		}
+		if c == '!' {
+			if s.pos+4 <= n && d[s.pos+2] == '-' && d[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return false
+				}
+				continue
+			}
+			if s.pos+9 <= n && bytes.Equal(d[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(d[s.pos+9:], []byte("]]>"))
+				if idx < 0 {
+					s.failed = true
+					return false
+				}
+				s.pos += 9 + idx + 3
+				continue
+			}
+			s.failed = true
+			return false
+		}
+		if c == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return false
+			}
+			continue
+		}
+		p := s.pos + 2
+		inQuote := byte(0)
+		for p < n {
+			b := d[p]
+			if inQuote != 0 {
+				if b == inQuote {
+					inQuote = 0
+				}
+				p++
+				continue
+			}
+			if b == '"' || b == '\'' {
+				inQuote = b
+				p++
+				continue
+			}
+			if b == '>' {
+				if d[p-1] != '/' {
+					depth++
+				}
+				p++
+				break
+			}
+			p++
+		}
+		if inQuote != 0 || p > n {
+			s.failed = true
+			return false
+		}
+		s.pos = p
+	}
+	if depth != 0 {
+		s.failed = true
+		return false
+	}
+	s.popNS(tag.nsMark)
+	return true
+}
+
+// readCharData 读取简单文本元素内的全部字符数据并闭合该元素，遇嵌套子元素返回false回退标准解码器
+// 入参: tag 当前元素起始标签
+// 返回: string 解码后字符内容, bool 是否成功
+func (s *fastXMLScanner) readCharData(tag fastXMLTag) (string, bool) {
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return "", true
+	}
+	d := s.data
+	n := len(d)
+	start := s.pos
+	lt := bytes.IndexByte(d[start:], '<')
+	if lt >= 0 && start+lt+1 < n && d[start+lt+1] == '/' {
+		endPos := start + lt
+		gt := bytes.IndexByte(d[endPos+2:], '>')
+		if gt >= 0 {
+			endName := bytes.TrimRight(d[endPos+2:endPos+2+gt], " \t\r\n")
+			if bytes.Equal(endName, tag.fullName) {
+				s.pos = endPos + 2 + gt + 1
+				s.popNS(tag.nsMark)
+				return decodeXMLTextChunk(d[start:endPos])
+			}
+		}
+	}
+	var out strings.Builder
+	for s.pos < n {
+		idx := bytes.IndexByte(d[s.pos:], '<')
+		if idx < 0 {
+			s.failed = true
+			return "", false
+		}
+		if idx > 0 {
+			chunk, ok := decodeXMLTextChunk(d[s.pos : s.pos+idx])
+			if !ok {
+				s.failed = true
+				return "", false
+			}
+			out.WriteString(chunk)
+		}
+		s.pos += idx
+		if s.pos+1 >= n {
+			s.failed = true
+			return "", false
+		}
+		next := d[s.pos+1]
+		if next == '/' {
+			gt := bytes.IndexByte(d[s.pos+2:], '>')
+			if gt < 0 {
+				s.failed = true
+				return "", false
+			}
+			endName := bytes.TrimRight(d[s.pos+2:s.pos+2+gt], " \t\r\n")
+			if !bytes.Equal(endName, tag.fullName) {
+				s.failed = true
+				return "", false
+			}
+			s.pos += 2 + gt + 1
+			s.popNS(tag.nsMark)
+			return out.String(), true
+		}
+		if next == '!' {
+			if s.pos+4 <= n && d[s.pos+2] == '-' && d[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return "", false
+				}
+				continue
+			}
+			if s.pos+9 <= n && bytes.Equal(d[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				ci := bytes.Index(d[s.pos+9:], []byte("]]>"))
+				if ci < 0 {
+					s.failed = true
+					return "", false
+				}
+				cdata := d[s.pos+9 : s.pos+9+ci]
+				if bytes.IndexByte(cdata, '\r') >= 0 {
+					out.WriteString(normalizeXMLNewlines(cdata))
+				} else {
+					out.Write(cdata)
+				}
+				s.pos += 9 + ci + 3
+				continue
+			}
+		}
+		if next == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return "", false
+			}
+			continue
+		}
+		s.failed = true
+		return "", false
+	}
+	s.failed = true
+	return "", false
+}
+
+// decodeSubtreeViaStd 将冷门复杂子树（渐变、底纹、动作或边框）包裹当前活跃命名空间后委托标准xml.Decoder解码
+// 入参: tag 子树根标签, decodeElem 解码回调
+// 返回: bool 是否解码成功
+func (s *fastXMLScanner) decodeSubtreeViaStd(tag fastXMLTag, decodeElem func(*xml.Decoder, xml.StartElement) error) bool {
+	nsSnapshot := make([]fastXMLNSBinding, tag.nsMark)
+	copy(nsSnapshot, s.ns[:tag.nsMark])
+	startPos := tag.startPos
+	if !s.skipElement(tag) {
+		return false
+	}
+	raw := s.data[startPos:s.pos]
+	var wrapped bytes.Buffer
+	wrapped.Grow(len(raw) + 64 + len(nsSnapshot)*48)
+	wrapped.WriteString("<_w")
+	seen := make(map[string]bool, len(nsSnapshot))
+	for i := len(nsSnapshot) - 1; i >= 0; i-- {
+		b := nsSnapshot[i]
+		if seen[b.prefix] {
+			continue
+		}
+		seen[b.prefix] = true
+		if b.prefix == "" {
+			wrapped.WriteString(` xmlns="`)
+		} else {
+			wrapped.WriteString(` xmlns:`)
+			wrapped.WriteString(b.prefix)
+			wrapped.WriteString(`="`)
+		}
+		_ = xml.EscapeText(&wrapped, []byte(b.uri))
+		wrapped.WriteByte('"')
+	}
+	wrapped.WriteByte('>')
+	wrapped.Write(raw)
+	wrapped.WriteString("</_w>")
+	dec := xml.NewDecoder(bytes.NewReader(wrapped.Bytes()))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			s.failed = true
+			return false
+		}
+		if st, ok := tok.(xml.StartElement); ok && st.Name.Local == "_w" {
+			break
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			s.failed = true
+			return false
+		}
+		if st, ok := tok.(xml.StartElement); ok {
+			if err := decodeElem(dec, ofdXMLStart(st)); err != nil {
+				s.failed = true
+				return false
+			}
+			return true
+		}
+	}
+}
+
+// decodePageChildren 解析Page根节点下的Area、Template、PageRes、Content和Actions
+// 入参: parent Page起始标签, page 输出页面内容, textOnly 仅文字模式, fillTyped 是否填充按类型切片
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodePageChildren(parent fastXMLTag, page *PageContent, textOnly, fillTyped bool) bool {
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "Area":
+			if !s.decodePageArea(child, &page.Area) {
+				return false
+			}
+		case "Template":
+			var tpl Template
+			for _, a := range child.attrs {
+				switch string(a.local) {
+				case "TemplateID":
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					tpl.TemplateID = v
+				case "ZOrder":
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					tpl.ZOrder = v
+				}
+			}
+			if !s.skipElement(child) {
+				return false
+			}
+			page.Template = append(page.Template, tpl)
+		case "PageRes":
+			loc, ok := s.readCharData(child)
+			if !ok {
+				return false
+			}
+			page.PageRes = append(page.PageRes, loc)
+		case "Content":
+			if !s.decodeContent(child, &page.Content, textOnly, fillTyped) {
+				return false
+			}
+		case "Actions":
+			if textOnly {
+				if !s.skipElement(child) {
+					return false
+				}
+				continue
+			}
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return decodeOFDActions(d, st, &page.Actions)
+			}) {
+				return false
+			}
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+}
+
+// decodePageArea 解析PageArea节点下的四类盒模型坐标文本
+// 入参: parent Area起始标签, area 输出页面区域
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodePageArea(parent fastXMLTag, area *PageArea) bool {
+	*area = PageArea{}
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			s.popNS(parent.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "PhysicalBox":
+			v, ok := s.readCharData(child)
+			if !ok {
+				return false
+			}
+			area.PhysicalBox = v
+		case "ApplicationBox":
+			v, ok := s.readCharData(child)
+			if !ok {
+				return false
+			}
+			area.ApplicationBox = v
+		case "ContentBox":
+			v, ok := s.readCharData(child)
+			if !ok {
+				return false
+			}
+			area.ContentBox = v
+		case "BleedBox":
+			v, ok := s.readCharData(child)
+			if !ok {
+				return false
+			}
+			area.BleedBox = v
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+}
+
+// decodeContent 解析Content容器下的所有Layer节点
+// 入参: parent Content起始标签, content 输出内容容器, textOnly 仅文字模式, fillTyped 是否填充按类型切片
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeContent(parent fastXMLTag, content *Content, textOnly, fillTyped bool) bool {
+	*content = Content{}
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			s.popNS(parent.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Layer" {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		var layer Layer
+		if !s.decodeLayer(child, &layer, textOnly, fillTyped) {
+			return false
+		}
+		content.Layer = append(content.Layer, layer)
+	}
+}
+
+// decodeLayer 解析单个Layer并按剩余字节预分配Objects容量以消除扩容拷贝
+// 入参: parent Layer起始标签, layer 输出图层, textOnly 仅文字模式, fillTyped 是否填充按类型切片
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, fillTyped bool) bool {
+	*layer = Layer{}
+	for _, a := range parent.attrs {
+		switch string(a.local) {
+		case "ID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			layer.ID = v
+		case "Type":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			layer.Type = v
+		case "DrawParam":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			layer.DrawParam = v
+		}
+	}
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	rem := len(s.data) - s.pos
+	est := min(max(rem/384, 4), 4096)
+	layer.Objects = make([]GraphicObject, 0, est)
+	if !s.decodeLayerChildren(parent, &layer.Objects, nil, textOnly) {
+		return false
+	}
+	s.popNS(parent.nsMark)
+	if fillTyped && len(layer.Objects) > 0 {
+		fillTypedObjects(layer.Objects, &layer.TextObject, &layer.PathObject, &layer.ImageObject, &layer.CompositeObject)
+	}
+	return true
+}
+
+// decodeLayerChildren 解析Layer或PageBlock内的所有图元并原地写入Objects切片
+// 入参: parent 容器标签, objects 图元输出切片指针, blockStack 当前页块层级栈, textOnly 仅文字模式
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]GraphicObject, blockStack []string, textOnly bool) bool {
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "TextObject":
+			idx := len(*objects)
+			*objects = append(*objects, GraphicObject{Type: "TextObject", pageBlocks: blockStack})
+			if !s.decodeTextObject(child, &(*objects)[idx].TextObject, textOnly) {
+				return false
+			}
+		case "PathObject":
+			if textOnly {
+				if !s.skipElement(child) {
+					return false
+				}
+				continue
+			}
+			idx := len(*objects)
+			*objects = append(*objects, GraphicObject{Type: "PathObject", pageBlocks: blockStack})
+			if !s.decodePathObject(child, &(*objects)[idx].PathObject) {
+				return false
+			}
+		case "ImageObject":
+			if textOnly {
+				if !s.skipElement(child) {
+					return false
+				}
+				continue
+			}
+			idx := len(*objects)
+			*objects = append(*objects, GraphicObject{Type: "ImageObject", pageBlocks: blockStack})
+			if !s.decodeImageObject(child, &(*objects)[idx].ImageObject) {
+				return false
+			}
+		case "CompositeObject":
+			idx := len(*objects)
+			*objects = append(*objects, GraphicObject{Type: "CompositeObject", pageBlocks: blockStack})
+			if !s.decodeCompositeObject(child, &(*objects)[idx].CompositeObject, textOnly) {
+				return false
+			}
+		case "PageBlock":
+			if len(blockStack) >= 64 {
+				s.failed = true
+				return false
+			}
+			var id string
+			for _, a := range child.attrs {
+				if string(a.local) == "ID" {
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					id = v
+					break
+				}
+			}
+			nextStack := make([]string, len(blockStack)+1)
+			copy(nextStack, blockStack)
+			nextStack[len(blockStack)] = id
+			if !child.selfEnd {
+				if !s.decodeLayerChildren(child, objects, nextStack, textOnly) {
+					return false
+				}
+			}
+			s.popNS(child.nsMark)
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+}
+
+// decodeTextObject 原地解析TextObject属性与子元素，完整保留CGTransform与TextCode位置对应语义
+// 入参: tag TextObject起始标签, value 输出文本对象指针, textOnly 仅文字模式
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, textOnly bool) bool {
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "ID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.ID = v
+		case "Name":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.Name = v
+		case "Boundary":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.Boundary = v
+		case "DrawParam":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.DrawParam = v
+		case "LineWidth":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			value.LineWidth = v
+			value.LineWidthSet = v == 0
+		case "Cap":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.Cap = v
+		case "DashPattern":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.DashPattern = v
+			value.DashPatternSet = v == ""
+		case "DashOffset":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			value.DashOffset = &v
+		case "Join":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.Join = v
+		case "MiterLimit":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			value.MiterLimit = v
+			value.MiterLimitSet = v == 0
+		case "Font":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.Font = v
+		case "Size":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			value.Size = v
+		case "Weight":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return false
+			}
+			value.Weight = v
+			value.WeightSet = true
+		case "Italic":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			value.Italic = v
+			value.ItalicSet = true
+		case "HScale":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			value.HScale = v
+		case "ReadDirection":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return false
+			}
+			value.ReadDirection = v
+		case "CharDirection":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return false
+			}
+			value.CharDirection = v
+		case "CTM":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			value.CTM = v
+		case "Alpha":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return false
+			}
+			value.Alpha = &v
+		case "Visible":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			value.Visible = &v
+		case "Fill":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			value.Fill = &v
+		case "Stroke":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			value.Stroke = &v
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	var pending []fastPendingTransform
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			if s.failed {
+				return false
+			}
+			break
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "TextCode":
+			var code TextCode
+			for _, a := range child.attrs {
+				switch string(a.local) {
+				case "X":
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					code.X = v
+				case "Y":
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					code.Y = v
+				case "DeltaX":
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					code.DeltaX = v
+				case "DeltaY":
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					code.DeltaY = v
+				case "Index":
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return false
+					}
+					code.Index = v
+				}
+			}
+			text, ok := s.readCharData(child)
+			if !ok {
+				return false
+			}
+			code.Value = text
+			value.TextCode = append(value.TextCode, code)
+		case "FillColor":
+			if textOnly {
+				if !s.skipElement(child) {
+					return false
+				}
+				continue
+			}
+			fc, ok := s.decodeFillColor(child)
+			if !ok {
+				return false
+			}
+			value.FillColor = fc
+		case "StrokeColor":
+			if textOnly {
+				if !s.skipElement(child) {
+					return false
+				}
+				continue
+			}
+			sc, ok := s.decodeFillColor(child)
+			if !ok {
+				return false
+			}
+			value.StrokeColor = (*StrokeColor)(sc)
+		case "CGTransform":
+			item, ok := s.decodeCGTransform(child)
+			if !ok {
+				return false
+			}
+			pending = append(pending, fastPendingTransform{item: item, afterCodes: len(value.TextCode)})
+		case "Clips":
+			clips, ok := s.decodeClips(child)
+			if !ok {
+				return false
+			}
+			value.Clips = clips
+		case "Actions":
+			if textOnly {
+				if !s.skipElement(child) {
+					return false
+				}
+				continue
+			}
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return decodeOFDActions(d, st, &value.Actions)
+			}) {
+				return false
+			}
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+	s.popNS(tag.nsMark)
+	if len(pending) != 0 && len(value.TextCode) != 0 {
+		offsets := make([]int, len(value.TextCode))
+		lengths := make([]int, len(value.TextCode))
+		total := 0
+		for i, code := range value.TextCode {
+			offsets[i] = total
+			lengths[i] = len(textCodeRunes(code.Value))
+			total += lengths[i]
+		}
+		valid := make([]CGTransform, 0, len(pending))
+		for _, entry := range pending {
+			item := entry.item
+			if item.CodePosition < 0 {
+				continue
+			}
+			pos := item.CodePosition
+			switch {
+			case entry.afterCodes == 0:
+				if pos >= total {
+					continue
+				}
+			case entry.afterCodes < len(value.TextCode):
+				segLen := lengths[entry.afterCodes]
+				if pos < segLen {
+					pos += offsets[entry.afterCodes]
+				} else if pos >= total {
+					continue
+				}
+			default:
+				if pos >= total {
+					continue
+				}
+			}
+			if item.CodeCount <= 0 {
+				item.CodeCount = 1
+			}
+			if item.CodeCount > total-pos {
+				item.CodeCount = total - pos
+			}
+			if item.GlyphCount <= 0 {
+				if n := len(strings.Fields(item.Glyphs)); n > 0 {
+					item.GlyphCount = n
+				} else {
+					item.GlyphCount = 1
+				}
+			}
+			item.CodePosition = pos
+			valid = append(valid, item)
+		}
+		value.CGTransform = valid
+	}
+	return true
+}
+
+// decodeCGTransform 解析单个CGTransform节点及其Glyphs子节点
+// 入参: tag CGTransform起始标签
+// 返回: CGTransform 字形变换, bool 是否成功
+func (s *fastXMLScanner) decodeCGTransform(tag fastXMLTag) (CGTransform, bool) {
+	tr := CGTransform{CodeCount: 1, GlyphCount: 1}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "CodePosition":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return CGTransform{}, false
+			}
+			tr.CodePosition = v
+		case "CodeCount":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return CGTransform{}, false
+			}
+			tr.CodeCount = v
+		case "GlyphCount":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return CGTransform{}, false
+			}
+			tr.GlyphCount = v
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return tr, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return tr, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return CGTransform{}, false
+			}
+			continue
+		}
+		if string(child.local) == "Glyphs" {
+			v, ok := s.readCharData(child)
+			if !ok {
+				return CGTransform{}, false
+			}
+			tr.Glyphs = v
+		} else if !s.skipElement(child) {
+			return CGTransform{}, false
+		}
+	}
+}
+
+// decodePathObject 原地解析PathObject属性与子元素
+// 入参: tag PathObject起始标签, p 输出路径对象指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "ID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.ID = v
+		case "Name":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.Name = v
+		case "Boundary":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.Boundary = v
+		case "DrawParam":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.DrawParam = v
+		case "LineWidth":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			p.LineWidth = v
+			p.LineWidthSet = v == 0
+		case "Join":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.Join = v
+		case "Cap":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.Cap = v
+		case "DashOffset":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			p.DashOffset = &v
+		case "DashPattern":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.DashPattern = v
+			p.DashPatternSet = v == ""
+		case "MiterLimit":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			p.MiterLimit = v
+			p.MiterLimitSet = v == 0
+		case "CTM":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.CTM = v
+		case "Alpha":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return false
+			}
+			p.Alpha = &v
+		case "Visible":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			p.Visible = &v
+		case "Stroke":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			p.Stroke = &v
+		case "Fill":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			p.Fill = &v
+		case "Rule":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			p.Rule = v
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "AbbreviatedData":
+			text, ok := s.readCharData(child)
+			if !ok {
+				return false
+			}
+			p.AbbreviatedData = text
+		case "FillColor":
+			fc, ok := s.decodeFillColor(child)
+			if !ok {
+				return false
+			}
+			p.FillColor = fc
+		case "StrokeColor":
+			sc, ok := s.decodeFillColor(child)
+			if !ok {
+				return false
+			}
+			p.StrokeColor = (*StrokeColor)(sc)
+		case "Clips":
+			clips, ok := s.decodeClips(child)
+			if !ok {
+				return false
+			}
+			p.Clips = clips
+		case "Actions":
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return decodeOFDActions(d, st, &p.Actions)
+			}) {
+				return false
+			}
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+}
+
+// decodeImageObject 原地解析ImageObject属性与子元素
+// 入参: tag ImageObject起始标签, img 输出图像对象指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) bool {
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "ID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.ID = v
+		case "Name":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.Name = v
+		case "Boundary":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.Boundary = v
+		case "DrawParam":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.DrawParam = v
+		case "LineWidth":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			img.LineWidth = v
+			img.LineWidthSet = v == 0
+		case "Cap":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.Cap = v
+		case "Join":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.Join = v
+		case "MiterLimit":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			img.MiterLimit = v
+			img.MiterLimitSet = v == 0
+		case "DashOffset":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok {
+				return false
+			}
+			img.DashOffset = &v
+		case "DashPattern":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.DashPattern = v
+			img.DashPatternSet = v == ""
+		case "ResourceID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.ResourceID = v
+		case "Substitution":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.Substitution = v
+		case "ImageMask":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.ImageMask = v
+		case "CTM":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			img.CTM = v
+		case "Alpha":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return false
+			}
+			img.Alpha = &v
+		case "Visible":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return false
+			}
+			img.Visible = &v
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "Border":
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return d.DecodeElement(&img.Border, &st)
+			}) {
+				return false
+			}
+		case "Clips":
+			clips, ok := s.decodeClips(child)
+			if !ok {
+				return false
+			}
+			img.Clips = clips
+		case "Actions":
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return decodeOFDActions(d, st, &img.Actions)
+			}) {
+				return false
+			}
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+}
+
+// decodeCompositeObject 原地解析CompositeObject属性与子元素
+// 入参: tag CompositeObject起始标签, c 输出复合对象指针, textOnly 仅文字模式
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObject, textOnly bool) bool {
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "ID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.ID = v
+		case "Name":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.Name = v
+		case "ResourceID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.ResourceID = v
+		case "Boundary":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.Boundary = v
+		case "CTM":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.CTM = v
+		case "DrawParam":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.DrawParam = v
+		case "Cap":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.Cap = v
+		case "Join":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.Join = v
+		case "DashPattern":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return false
+			}
+			c.DashPattern = v
+			c.DashPatternSet = v == ""
+		case "LineWidth":
+			if len(bytes.TrimSpace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return false
+				}
+				c.LineWidth = v
+				c.LineWidthSet = v == 0
+			}
+		case "MiterLimit":
+			if len(bytes.TrimSpace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return false
+				}
+				c.MiterLimit = v
+				c.MiterLimitSet = v == 0
+			}
+		case "DashOffset":
+			if len(bytes.TrimSpace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return false
+				}
+				c.DashOffset = &v
+			}
+		case "Alpha":
+			if len(bytes.TrimSpace(a.val)) != 0 {
+				v, ok := parseFastXMLInt(a.val)
+				if !ok {
+					return false
+				}
+				c.Alpha = &v
+			}
+		case "Visible":
+			if len(bytes.TrimSpace(a.val)) != 0 {
+				v, ok := parseFastXMLBool(a.val)
+				if !ok {
+					return false
+				}
+				c.Visible = &v
+			}
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "Clips":
+			clips, ok := s.decodeClips(child)
+			if !ok {
+				return false
+			}
+			c.Clips = clips
+		case "Actions":
+			if textOnly {
+				if !s.skipElement(child) {
+					return false
+				}
+				continue
+			}
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return decodeOFDActions(d, st, &c.Actions)
+			}) {
+				return false
+			}
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+}
+
+// decodeFillColor 快速解析纯色FillColor或StrokeColor，遇到包含渐变或底纹子节点时无缝转交标准库
+// 入参: tag 颜色起始标签
+// 返回: *FillColor 颜色指针, bool 是否成功
+func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
+	if !tag.selfEnd {
+		savedPos := s.pos
+		s.skipWS()
+		if !(s.pos+2 < len(s.data) && s.data[s.pos] == '<' && s.data[s.pos+1] == '/') {
+			s.pos = savedPos
+			var out *FillColor
+			if !s.decodeSubtreeViaStd(tag, func(d *xml.Decoder, st xml.StartElement) error {
+				return d.DecodeElement(&out, &st)
+			}) {
+				return nil, false
+			}
+			return out, true
+		}
+		gt := bytes.IndexByte(s.data[s.pos+2:], '>')
+		if gt < 0 || !bytes.Equal(bytes.TrimRight(s.data[s.pos+2:s.pos+2+gt], " \t\r\n"), tag.fullName) {
+			s.failed = true
+			return nil, false
+		}
+		s.pos += 2 + gt + 1
+	}
+	fc := &FillColor{}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "Value":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			fc.Value = v
+		case "ColorSpace":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			fc.ColorSpace = v
+		case "Index":
+			v := 0
+			if len(bytes.TrimSpace(a.val)) != 0 {
+				var ok bool
+				v, ok = parseFastXMLInt(a.val)
+				if !ok {
+					return nil, false
+				}
+			}
+			fc.Index = &v
+		case "Alpha":
+			v := 0
+			if len(bytes.TrimSpace(a.val)) != 0 {
+				var ok bool
+				v, ok = parseFastXMLInt(a.val)
+				if !ok {
+					return nil, false
+				}
+			}
+			fc.Alpha = &v
+		}
+	}
+	s.popNS(tag.nsMark)
+	return fc, true
+}
+
+// decodeClips 原地解析Clips、Clip、Area及其中的Path与Text裁剪对象，保留旧命名空间TransFlag兼容语义
+// 入参: tag Clips起始标签
+// 返回: *Clips 裁剪集合, bool 是否成功
+func (s *fastXMLScanner) decodeClips(tag fastXMLTag) (*Clips, bool) {
+	clips := &Clips{}
+	if classifyOFDNamespace(tag.space) == ofdXMLLegacy {
+		transform := true
+		clips.TransFlag = &transform
+	}
+	for _, a := range tag.attrs {
+		if string(a.local) == "TransFlag" {
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return nil, false
+			}
+			clips.TransFlag = &v
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return clips, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return clips, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Clip" {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		var clip Clip
+		if !child.selfEnd {
+			clipName := xml.Name{Space: child.space, Local: string(child.local)}
+			for {
+				areaTag, ok := s.nextChildOrEnd(child.fullName)
+				if !ok {
+					if s.failed {
+						return nil, false
+					}
+					break
+				}
+				if !ofdXMLChild(clipName, xml.Name{Space: areaTag.space, Local: string(areaTag.local)}) || string(areaTag.local) != "Area" {
+					if !s.skipElement(areaTag) {
+						return nil, false
+					}
+					continue
+				}
+				var area ClipArea
+				for _, a := range areaTag.attrs {
+					switch string(a.local) {
+					case "DrawParam":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						area.DrawParam = v
+					case "CTM":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						area.CTM = v
+					}
+				}
+				if !areaTag.selfEnd {
+					areaName := xml.Name{Space: areaTag.space, Local: string(areaTag.local)}
+					for {
+						sub, ok := s.nextChildOrEnd(areaTag.fullName)
+						if !ok {
+							if s.failed {
+								return nil, false
+							}
+							break
+						}
+						if !ofdXMLChild(areaName, xml.Name{Space: sub.space, Local: string(sub.local)}) {
+							if !s.skipElement(sub) {
+								return nil, false
+							}
+							continue
+						}
+						switch string(sub.local) {
+						case "Path":
+							var po PathObject
+							if !s.decodePathObject(sub, &po) {
+								return nil, false
+							}
+							area.Path = append(area.Path, po)
+						case "Text":
+							var to TextObject
+							if !s.decodeTextObject(sub, &to, false) {
+								return nil, false
+							}
+							area.Text = append(area.Text, to)
+						default:
+							if !s.skipElement(sub) {
+								return nil, false
+							}
+						}
+					}
+				}
+				s.popNS(areaTag.nsMark)
+				clip.Area = append(clip.Area, area)
+			}
+		}
+		s.popNS(child.nsMark)
+		clips.Clip = append(clips.Clip, clip)
+	}
+}
+
+// decodeXMLAttrValue 解码XML属性值字节，按XML 1.0规范折叠空白字符并展开标准与数字字符实体
+// 入参: raw 原始属性值字节
+// 返回: string 解码后字符串, bool 是否合法
+func decodeXMLAttrValue(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	hasSpecial := false
+	for _, b := range raw {
+		if b == '&' || b == '\r' || b == '\n' || b == '\t' {
+			hasSpecial = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return string(raw), true
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '\r' {
+			out.WriteByte(' ')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if b == '\n' || b == '\t' {
+			out.WriteByte(' ')
+			i++
+			continue
+		}
+		if b == '&' {
+			r, adv, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				return "", false
+			}
+			out.WriteRune(r)
+			i += adv
+			continue
+		}
+		out.WriteByte(b)
+		i++
+	}
+	return out.String(), true
+}
+
+// decodeXMLTextChunk 解码XML文本区段，统一CRLF/CR为LF并展开实体引用
+// 入参: raw 原始文本区段字节
+// 返回: string 解码后文本, bool 是否合法
+func decodeXMLTextChunk(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	hasSpecial := false
+	for _, b := range raw {
+		if b == '&' || b == '\r' {
+			hasSpecial = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return string(raw), true
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '\r' {
+			out.WriteByte('\n')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if b == '&' {
+			r, adv, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				return "", false
+			}
+			out.WriteRune(r)
+			i += adv
+			continue
+		}
+		out.WriteByte(b)
+		i++
+	}
+	return out.String(), true
+}
+
+// normalizeXMLNewlines 将CDATA中的CRLF与单独CR统一规范化为LF
+// 入参: raw 原始字节
+// 返回: string 规范化文本
+func normalizeXMLNewlines(raw []byte) string {
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] == '\r' {
+			out.WriteByte('\n')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		out.WriteByte(raw[i])
+		i++
+	}
+	return out.String()
+}
+
+// decodeXMLEntity 解析标准XML预定义实体及十进制、十六进制数字字符引用
+// 入参: raw 以'&'开头的切片
+// 返回: rune 解码字符, int 消耗字节数, bool 是否为受支持的合法实体
+func decodeXMLEntity(raw []byte) (rune, int, bool) {
+	semi := bytes.IndexByte(raw, ';')
+	if semi < 2 || semi > 12 {
+		return 0, 0, false
+	}
+	name := raw[1:semi]
+	adv := semi + 1
+	if name[0] == '#' {
+		var code uint64
+		var err error
+		if len(name) >= 2 && (name[1] == 'x' || name[1] == 'X') {
+			if len(name) < 3 {
+				return 0, 0, false
+			}
+			code, err = strconv.ParseUint(string(name[2:]), 16, 32)
+		} else {
+			code, err = strconv.ParseUint(string(name[1:]), 10, 32)
+		}
+		if err != nil || code == 0 || code > utf8.MaxRune || (code >= 0xD800 && code <= 0xDFFF) {
+			return 0, 0, false
+		}
+		return rune(code), adv, true
+	}
+	switch string(name) {
+	case "lt":
+		return '<', adv, true
+	case "gt":
+		return '>', adv, true
+	case "amp":
+		return '&', adv, true
+	case "quot":
+		return '"', adv, true
+	case "apos":
+		return '\'', adv, true
+	default:
+		return 0, 0, false
+	}
+}
+
+// parseFastXMLFloat 零分配解析常见XML浮点属性字节，含实体或非法格式时回退解码
+// 入参: raw 属性值字节
+// 返回: float64 浮点值, bool 是否解析成功
+func parseFastXMLFloat(raw []byte) (float64, bool) {
+	if bytes.IndexByte(raw, '&') >= 0 {
+		s, ok := decodeXMLAttrValue(raw)
+		if !ok {
+			return 0, false
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return v, err == nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(string(trimmed), 64)
+	return v, err == nil
+}
+
+// parseFastXMLInt 零分配解析XML整数属性字节
+// 入参: raw 属性值字节
+// 返回: int 整数值, bool 是否解析成功
+func parseFastXMLInt(raw []byte) (int, bool) {
+	if bytes.IndexByte(raw, '&') >= 0 {
+		s, ok := decodeXMLAttrValue(raw)
+		if !ok {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 0)
+		return int(v), err == nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(string(trimmed), 10, 0)
+	return int(v), err == nil
+}
+
+// parseFastXMLBool 零分配解析XML布尔属性字节
+// 入参: raw 属性值字节
+// 返回: bool 布尔值, bool 是否解析成功
+func parseFastXMLBool(raw []byte) (bool, bool) {
+	if bytes.IndexByte(raw, '&') >= 0 {
+		s, ok := decodeXMLAttrValue(raw)
+		if !ok {
+			return false, false
+		}
+		v, err := strconv.ParseBool(strings.TrimSpace(s))
+		return v, err == nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 4 && string(trimmed) == "true" {
+		return true, true
+	}
+	if len(trimmed) == 5 && string(trimmed) == "false" {
+		return false, true
+	}
+	v, err := strconv.ParseBool(string(trimmed))
+	return v, err == nil
+}

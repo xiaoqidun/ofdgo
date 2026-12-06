@@ -34,7 +34,7 @@ import (
 // cffCleanLimit 限制已规范化CFF不动点哈希缓存条目上限
 const cffCleanLimit = 512
 
-// cffCleanMu 与 cffCleanKnown 共同保护已规范化CFF不动点哈希缓存
+// cffCleanMu与cffCleanKnown共同保护已规范化CFF不动点哈希缓存
 var (
 	cffCleanMu    sync.RWMutex
 	cffCleanKnown = make(map[cffCleanKey]struct{})

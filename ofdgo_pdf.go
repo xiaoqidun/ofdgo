@@ -35,7 +35,7 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// pdfObjectChunkLimit 限制导入暂存片段容量，pdfWarningPageLimit 限制同类告警的页级展开条数
+// pdfObjectChunkLimit限制导入暂存片段容量，pdfWarningPageLimit限制同类告警的页级展开条数
 const (
 	pdfObjectChunkLimit = 256
 	pdfWarningPageLimit = 8

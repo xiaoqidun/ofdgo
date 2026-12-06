@@ -522,13 +522,29 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 			var placed GeometryPath
 			if !needGlyphs {
 				if len(path) > 0 && !clipEmpty {
-					fastAxis := isDefaultGeom && transform.b == 0 && transform.c == 0
-					if fastAxis {
+					if isDefaultGeom {
 						tbox := transform.TransformBox(shape)
-						if result.Clip == nil || (clipIsRect && tbox.X >= clipRect.X && tbox.Y >= clipRect.Y && tbox.X+tbox.W <= clipRect.X+clipRect.W && tbox.Y+tbox.H <= clipRect.Y+clipRect.H) {
-							box = tbox
-						} else if clipIsRect && (tbox.X+tbox.W <= clipRect.X || tbox.X >= clipRect.X+clipRect.W || tbox.Y+tbox.H <= clipRect.Y || tbox.Y >= clipRect.Y+clipRect.H) {
+						if clipIsRect && (tbox.X+tbox.W <= clipRect.X || tbox.X >= clipRect.X+clipRect.W || tbox.Y+tbox.H <= clipRect.Y || tbox.Y >= clipRect.Y+clipRect.H) {
 							box = Box{}
+						} else if result.Clip == nil || (clipIsRect && tbox.X >= clipRect.X && tbox.Y >= clipRect.Y && tbox.X+tbox.W <= clipRect.X+clipRect.W && tbox.Y+tbox.H <= clipRect.Y+clipRect.H) {
+							if transform.b == 0 && transform.c == 0 {
+								box = tbox
+							} else {
+								if cap(scratchPlaced) < len(path) {
+									scratchPlaced = make([]GeometrySegment, len(path))
+								}
+								var ok bool
+								if placed, ok = transformGlyphInto(scratchPlaced[:len(path)], path, transform); !ok {
+									placed, err = geometry.Transform(path, transform)
+									if err != nil {
+										return nil, err
+									}
+								}
+								box, err = placed.Bounds()
+								if err != nil {
+									return nil, err
+								}
+							}
 						} else {
 							if cap(scratchPlaced) < len(path) {
 								scratchPlaced = make([]GeometrySegment, len(path))
@@ -546,22 +562,9 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 							}
 						}
 					} else {
-						if isDefaultGeom {
-							if cap(scratchPlaced) < len(path) {
-								scratchPlaced = make([]GeometrySegment, len(path))
-							}
-							var ok bool
-							if placed, ok = transformGlyphInto(scratchPlaced[:len(path)], path, transform); !ok {
-								placed, err = geometry.Transform(path, transform)
-								if err != nil {
-									return nil, err
-								}
-							}
-						} else {
-							placed, err = geometry.Transform(path, transform)
-							if err != nil {
-								return nil, err
-							}
+						placed, err = geometry.Transform(path, transform)
+						if err != nil {
+							return nil, err
 						}
 						box, err = clipGeometryBounds(geometry, placed, result.Clip)
 						if err != nil {

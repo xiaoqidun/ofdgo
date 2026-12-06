@@ -24,7 +24,7 @@ import (
 	"github.com/xiaoqidun/jxrgo"
 )
 
-// JPEG XR 解码单图最大像素与工作内存预算上限
+// JPEG XR解码单图最大像素与工作内存预算上限
 const (
 	jxrMaxImagePixels uint64 = 128 << 20
 	jxrMaxMemoryBytes uint64 = 1 << 30

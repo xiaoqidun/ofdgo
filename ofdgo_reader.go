@@ -348,9 +348,12 @@ func resolveResourcePath(resPath, baseLoc, filePath string) string {
 }
 
 // decodePageContent 解析未应用页面资源和区域继承的原始内容
-// 入参: ctx 取消上下文, data 页面XML, textOnly 是否仅读取文字
+// 入参: ctx 取消Context, data 页面XML, textOnly 是否仅读取文字, fillTyped 是否填充Layer按类型对象切片
 // 返回: PageContent 页面内容, error 解析错误
-func decodePageContent(ctx context.Context, data []byte, textOnly bool) (PageContent, error) {
+func decodePageContent(ctx context.Context, data []byte, textOnly, fillTyped bool) (PageContent, error) {
+	if fast, ok, err := decodePageContentFast(ctx, data, textOnly, fillTyped); ok || err != nil {
+		return fast, err
+	}
 	var content PageContent
 	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	var err error
@@ -2929,7 +2932,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				if readErr != nil {
 					return nil, readErr
 				}
-				content, err = decodePageContent(ctx, data, textOnly)
+				content, err = decodePageContent(ctx, data, textOnly, clone)
 			} else {
 				var parsed PageContent
 				parsed, err = r.pageContents.load(ctx, pageContentKey{archiveID: r.archiveID, path: cleanPath, textOnly: textOnly}, func() (PageContent, int, error) {
@@ -2937,7 +2940,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 					if readErr != nil {
 						return PageContent{}, 0, readErr
 					}
-					decoded, decErr := decodePageContent(ctx, data, textOnly)
+					decoded, decErr := decodePageContent(ctx, data, textOnly, false)
 					return decoded, len(data)*16 + 4096, decErr
 				})
 				if err == nil {
@@ -2959,11 +2962,11 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				return nil, readErr
 			}
 			if len(data) > maxCacheData {
-				content, err = decodePageContent(ctx, data, textOnly)
+				content, err = decodePageContent(ctx, data, textOnly, clone)
 			} else {
 				var parsed PageContent
 				parsed, err = r.pageContents.load(ctx, pageContentKey{digest: sha256.Sum256(data), textOnly: textOnly}, func() (PageContent, int, error) {
-					decoded, decErr := decodePageContent(ctx, data, textOnly)
+					decoded, decErr := decodePageContent(ctx, data, textOnly, false)
 					return decoded, len(data)*16 + 4096, decErr
 				})
 				if err == nil {

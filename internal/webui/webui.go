@@ -4423,13 +4423,66 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
 	ctx := e.operationContext()
+	start := args[0].Int()
+	count := args[1].Int()
+	query := args[2].String()
 	limit := max(1, min(10001, args[3].Int()))
+	if query == "" || count <= 0 {
+		return nil, ctx.Err()
+	}
 	var results []pageSearchMatch
-	for page := args[0].Int(); page < args[0].Int()+args[1].Int(); page++ {
+	if e.source == nil {
+		var pending []int
+		flushPending := func() error {
+			if len(pending) == 0 || len(results) >= limit {
+				pending = pending[:0]
+				return nil
+			}
+			err := e.currentSession.Renderer.SearchText(ctx, query, func(page int, match ofdgo.TextMatch) error {
+				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
+				if len(results) >= limit {
+					return io.EOF
+				}
+				return nil
+			}, pending...)
+			pending = pending[:0]
+			if err != nil && err != io.EOF {
+				return err
+			}
+			return nil
+		}
+		for page := start; page < start+count; page++ {
+			if e.currentSession.cachedPageText(page) == nil && !e.currentSession.hasCachedPage(page) {
+				pending = append(pending, page)
+				continue
+			}
+			if err := flushPending(); err != nil {
+				return nil, err
+			}
+			if len(results) >= limit {
+				break
+			}
+			matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results))
+			if err != nil {
+				return nil, err
+			}
+			for _, match := range matches {
+				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
+			}
+			if len(results) >= limit {
+				break
+			}
+		}
+		if err := flushPending(); err != nil {
+			return nil, err
+		}
+		return results, ctx.Err()
+	}
+	for page := start; page < start+count; page++ {
 		if err := e.prepareSourceText(page); err != nil {
 			return nil, err
 		}
-		matches, err := e.currentSession.searchPageContext(ctx, page, args[2].String(), limit-len(results))
+		matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results))
 		if err != nil {
 			return nil, err
 		}

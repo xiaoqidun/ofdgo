@@ -22,6 +22,8 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // Renderer 渲染器实现
@@ -80,6 +82,8 @@ type Renderer struct {
 	renderingStamp        bool
 	stampBox              Box
 	stampBgPending        bool
+	renderRGBA            *image.RGBA
+	pngEncoder            *gfxgo.PNGEncoder
 }
 
 // RendererOption 渲染器配置选项
@@ -358,7 +362,12 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 // Close 仅关闭Fork派生渲染器自有的Reader以释放加密凭据租约，不清理共享缓存，幂等且nil安全
 // 返回: error 关闭错误
 func (r *Renderer) Close() error {
-	if r == nil || !r.ownsReader {
+	if r == nil {
+		return nil
+	}
+	r.renderRGBA = nil
+	r.pngEncoder = nil
+	if !r.ownsReader {
 		return nil
 	}
 	r.ownsReader = false
@@ -395,6 +404,8 @@ func (r *Renderer) ClearCache() {
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.transparentEdges = nil
+	r.renderRGBA = nil
+	r.pngEncoder = nil
 	if r.fontSourcesCache != nil {
 		r.fontSourcesCache.data.clear()
 		r.fontSourcesCache.collections.clear()
@@ -461,6 +472,8 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.templatePages = nil
 	r.backendStates = make(map[any]any)
 	r.transparentEdges = nil
+	r.renderRGBA = nil
+	r.pngEncoder = nil
 	r.resetFontCache()
 }
 

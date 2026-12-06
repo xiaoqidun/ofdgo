@@ -188,9 +188,9 @@ type rasterContextScene interface {
 	renderContext(ctx context.Context) (image.Image, error)
 }
 
-// rasterPooledScene 包内可选的复用池化RGBA画布绘制Interface，调用方用毕须执行归还回调
+// rasterPooledScene 包内可选的复用持久化或池化RGBA画布绘制Interface，调用方用毕须执行归还回调
 type rasterPooledScene interface {
-	renderPooledContext(ctx context.Context) (*image.RGBA, func(), error)
+	renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error)
 }
 
 // rasterContextPreparer 包内可选的带Context取消场景预编译Interface
@@ -700,10 +700,13 @@ func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error)
 	return img, nil
 }
 
-// renderPooledContext 按取消Context将预编译矢量场景光栅化至池化RGBA画布，供编码后即时归还
-// 入参: ctx 取消Context
+// noopRenderRelease 提供复用调用方独占画布时的零分配空归还回调
+func noopRenderRelease() {}
+
+// renderPooledContext 按取消Context将预编译矢量场景光栅化至调用方持久化或池化RGBA画布，供编码后即时归还
+// 入参: ctx 取消Context, scratch 可选调用方独占持久画布指针
 // 返回: *image.RGBA 临时画布, func() 归还回调, error 绘制或取消错误
-func (s *gfxRasterScene) renderPooledContext(ctx context.Context) (*image.RGBA, func(), error) {
+func (s *gfxRasterScene) renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -711,7 +714,26 @@ func (s *gfxRasterScene) renderPooledContext(ctx context.Context) (*image.RGBA, 
 		return nil, nil, err
 	}
 	cur := s.current.Load()
-	img, release := acquireRenderRGBA(cur.w, cur.h)
+	var img *image.RGBA
+	var release func()
+	if scratch != nil {
+		need := 4 * cur.w * cur.h
+		buf := *scratch
+		if buf == nil || cap(buf.Pix) < need {
+			buf = image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
+			if cap(buf.Pix) <= renderRGBAPoolLimit {
+				*scratch = buf
+			}
+		} else {
+			buf.Pix = buf.Pix[:need]
+			buf.Stride = 4 * cur.w
+			buf.Rect = image.Rect(0, 0, cur.w, cur.h)
+		}
+		img = buf
+		release = noopRenderRelease
+	} else {
+		img, release = acquireRenderRGBA(cur.w, cur.h)
+	}
 	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
 		ColorSpace: s.space,
 		Background: &gfxgo.Transparent,

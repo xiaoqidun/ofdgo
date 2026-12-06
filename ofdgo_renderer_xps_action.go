@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image/color"
@@ -22,6 +23,8 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,12 +43,19 @@ type xpsStreamSession struct {
 	writer      *xpsgo.StreamWriter
 	renderer    *Renderer
 	compression CompressionOptions
+	mu          sync.Mutex
 	fonts       map[[32]byte]*xpsExportFont
 	images      map[[32]byte]xpsExportImage
+	pngEncoder  *gfxgo.PNGEncoder
 	pageAnchors map[int][]xpsPageAnchor
 	anchorSeen  map[string]bool
-	glyphBounds map[xpsGlyphBoundsKey]Box
-	err         error
+	errVal      atomic.Pointer[error]
+}
+
+// xpsCompiledPage 保存单页XPS页面预备结果与错误
+type xpsCompiledPage struct {
+	prepared *xpsgo.PreparedPage
+	err      error
 }
 
 // xpsGlyphBoundsKey 按字体、字形与毫米字号缓存XPS字形包围盒
@@ -113,6 +123,7 @@ func (DefaultBackend) RenderXPS(ctx context.Context, r *Renderer, format string,
 		compression: r.compression,
 		fonts:       make(map[[32]byte]*xpsExportFont),
 		images:      make(map[[32]byte]xpsExportImage),
+		pngEncoder:  gfxgo.NewPNGEncoder(),
 	}
 	if err := session.writeDocumentPages(ctx, r, pages, progress); err != nil {
 		return err
@@ -141,6 +152,27 @@ func xpsStreamWriteOptions(compression CompressionOptions, earlyContentTypes boo
 		swOpts.Compression = xpsgo.CompressionDeflate
 	}
 	return swOpts
+}
+
+// recordErr 记录首个会话级错误，后续错误不覆盖首个原因
+// 入参: err 错误值
+func (s *xpsStreamSession) recordErr(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	s.errVal.CompareAndSwap(nil, &err)
+}
+
+// sessionErr 返回会话级首个已记录错误
+// 返回: error 已记录错误，无错误时返回nil
+func (s *xpsStreamSession) sessionErr() error {
+	if s == nil {
+		return nil
+	}
+	if ptr := s.errVal.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 // writeDocumentPages 在当前StreamWriter中开启一个固定文档并逐页写出全部内容与大纲
@@ -176,41 +208,57 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			return err
 		}
 	}
-	pageParts := make([]string, len(pages))
-	for i := range pages {
-		if err := ctx.Err(); err != nil {
-			return err
+	docBase := ""
+	if slash := strings.LastIndexByte(docPart, '/'); slash >= 0 {
+		docBase = docPart[:slash+1]
+	}
+	compilePage := func(pageCtx context.Context, pageRenderer *Renderer, pageGeom GeometryBackend, glyphBounds map[xpsGlyphBoundsKey]Box, idx int) xpsCompiledPage {
+		if err := pageCtx.Err(); err != nil {
+			return xpsCompiledPage{err: err}
 		}
-		content, err := pages[i].ReadContent(ctx, r.reader)
+		pageCopy := pages[idx]
+		content, err := pageCopy.ReadContent(pageCtx, pageRenderer.reader)
 		if err != nil {
-			return fmt.Errorf("failed to read page %d: %w", i+1, err)
+			return xpsCompiledPage{err: fmt.Errorf("failed to read page %d: %w", idx+1, err)}
 		}
-		wXPS := pages[i].Box.W * codecxps.UnitPerMM
-		hXPS := pages[i].Box.H * codecxps.UnitPerMM
+		wXPS := pageCopy.Box.W * codecxps.UnitPerMM
+		hXPS := pageCopy.Box.H * codecxps.UnitPerMM
 		xpsPage := xpsgo.NewPage(wXPS, hXPS, "zh-CN")
-		anchorName := fmt.Sprintf("page_%d_%d", docIdx+1, i+1)
+		if docBase != "" {
+			xpsPage.Part = fmt.Sprintf("%sPages/%d.fpage", docBase, idx+1)
+		}
+		anchorName := fmt.Sprintf("page_%d_%d", docIdx+1, idx+1)
 		xpsPage.Name = anchorName
 		xpsPage.LinkTargets = append(xpsPage.LinkTargets, anchorName)
 		pr := &xpsPageRenderer{
-			ctx:      ctx,
-			session:  s,
-			renderer: r,
-			geometry: geometry,
-			page:     xpsPage,
-			widthMM:  pages[i].Box.W,
-			heightMM: pages[i].Box.H,
+			ctx:         pageCtx,
+			session:     s,
+			renderer:    pageRenderer,
+			geometry:    pageGeom,
+			page:        xpsPage,
+			widthMM:     pageCopy.Box.W,
+			heightMM:    pageCopy.Box.H,
+			glyphBounds: glyphBounds,
 		}
-		if err := pr.renderPage(content, !r.transparentBackground); err != nil {
-			return fmt.Errorf("failed to render XPS page %d: %w", i+1, err)
+		if err := pr.renderPage(content, !pageRenderer.transparentBackground); err != nil {
+			return xpsCompiledPage{err: fmt.Errorf("failed to render XPS page %d: %w", idx+1, err)}
 		}
-		if s.err != nil {
-			return fmt.Errorf("failed to render XPS page %d: %w", i+1, s.err)
+		if sessErr := s.sessionErr(); sessErr != nil {
+			return xpsCompiledPage{err: fmt.Errorf("failed to render XPS page %d: %w", idx+1, sessErr)}
 		}
-		if !r.printing {
-			s.appendPageAnchors(xpsPage, i)
-			s.appendPageLinks(cachedLinks[i], xpsPage, docIdx, docPart, pages, pageIDToIndex)
+		if !pageRenderer.printing {
+			s.appendPageAnchors(xpsPage, idx)
+			s.appendPageLinks(cachedLinks[idx], xpsPage, docIdx, docPart, pages, pageIDToIndex)
 		}
-		pagePart, err := s.writer.AddPage(ctx, xpsPage)
+		prepared, err := s.writer.PreparePage(pageCtx, xpsPage)
+		if err != nil {
+			return xpsCompiledPage{err: fmt.Errorf("failed to write XPS page %d: %w", idx+1, err)}
+		}
+		return xpsCompiledPage{prepared: prepared}
+	}
+	pageParts := make([]string, len(pages))
+	commitPage := func(i int, prepared *xpsgo.PreparedPage) error {
+		pagePart, err := s.writer.AddPreparedPage(ctx, prepared)
 		if err != nil {
 			return fmt.Errorf("failed to write XPS page %d: %w", i+1, err)
 		}
@@ -220,6 +268,118 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			if err := progress(i+1, len(pages)); err != nil {
 				return err
 			}
+		}
+		return nil
+	}
+	workers := 1
+	if len(pages) > 1 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
+		w := conversionWorkers(r.runtime().context(ctx))
+		if w > 1 {
+			workers = min(len(pages), min(w, 8))
+		}
+	}
+	var forkedRenderers []*Renderer
+	var cleanupForks []*Renderer
+	defer func() {
+		for _, forked := range cleanupForks {
+			_ = forked.Close()
+		}
+	}()
+	if workers > 1 {
+		forkedRenderers = make([]*Renderer, 0, workers)
+		for range workers {
+			forked, forkErr := r.Fork(ctx)
+			if forkErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				forkedRenderers = nil
+				break
+			}
+			forkedRenderers = append(forkedRenderers, forked)
+			cleanupForks = append(cleanupForks, forked)
+		}
+		if len(forkedRenderers) == 0 {
+			workers = 1
+		}
+	}
+	if workers == 1 {
+		glyphBounds := make(map[xpsGlyphBoundsKey]Box)
+		for i := range pages {
+			res := compilePage(ctx, r, geometry, glyphBounds, i)
+			if res.err != nil {
+				return res.err
+			}
+			if err := commitPage(i, res.prepared); err != nil {
+				return err
+			}
+		}
+	} else {
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
+		window := min(len(pages), len(forkedRenderers)*2)
+		jobs := make(chan int, window)
+		slots := make([]chan xpsCompiledPage, window)
+		for k := range window {
+			slots[k] = make(chan xpsCompiledPage, 1)
+		}
+		var wg sync.WaitGroup
+		for _, forked := range forkedRenderers {
+			wg.Add(1)
+			go func(workerRenderer *Renderer) {
+				defer wg.Done()
+				workerGeom, gErr := workerRenderer.Geometry()
+				glyphBounds := make(map[xpsGlyphBoundsKey]Box)
+				for idx := range jobs {
+					if gErr != nil {
+						slots[idx%window] <- xpsCompiledPage{err: gErr}
+						continue
+					}
+					slots[idx%window] <- compilePage(workerCtx, workerRenderer, workerGeom, glyphBounds, idx)
+				}
+			}(forked)
+		}
+		nextSend := 0
+		for nextSend < window {
+			jobs <- nextSend
+			nextSend++
+		}
+		var closeJobsOnce sync.Once
+		closeJobs := func() {
+			closeJobsOnce.Do(func() {
+				close(jobs)
+			})
+		}
+		stopWorkers := func() {
+			cancelWorkers()
+			closeJobs()
+			wg.Wait()
+		}
+		var loopErr error
+		for i := range pages {
+			res := <-slots[i%window]
+			if res.err != nil {
+				loopErr = res.err
+			} else {
+				if nextSend < len(pages) {
+					jobs <- nextSend
+					nextSend++
+				}
+				if err := commitPage(i, res.prepared); err != nil {
+					loopErr = err
+				}
+			}
+			if loopErr != nil {
+				cancelWorkers()
+				closeJobs()
+				for k := i + 1; k < nextSend; k++ {
+					<-slots[k%window]
+				}
+				break
+			}
+		}
+		stopWorkers()
+		if loopErr != nil {
+			return loopErr
 		}
 	}
 	if !r.printing {
@@ -249,16 +409,16 @@ func unpremultiplyRGBA(c color.RGBA) color.NRGBA {
 	}
 }
 
-// registerDestAnchor 为OFD跳转目标分配或复用XPS整页或页内精确坐标锚点名称
+// xpsDestAnchorName 按OFD跳转目标计算只读XPS锚点名称与精确坐标，不修改会话状态
 // 入参: docIdx 当前文档序号, targetIdx 目标零基页序, pages 待导出页面列表, dest 跳转目标
-// 返回: string XPS命名锚点名称
-func (s *xpsStreamSession) registerDestAnchor(docIdx, targetIdx int, pages []RenderDocumentPage, dest *Dest) string {
+// 返回: string XPS命名锚点名称, float64 X坐标, float64 Y坐标, bool 是否为页内精确坐标锚点
+func xpsDestAnchorName(docIdx, targetIdx int, pages []RenderDocumentPage, dest *Dest) (string, float64, float64, bool) {
 	pageAnchor := fmt.Sprintf("page_%d_%d", docIdx+1, targetIdx+1)
 	if dest == nil || targetIdx < 0 || targetIdx >= len(pages) {
-		return pageAnchor
+		return pageAnchor, 0, 0, false
 	}
 	if dest.Left == nil && dest.Top == nil && (dest.Type == "" || dest.Type == "Fit" || dest.Type == "FitB") {
-		return pageAnchor
+		return pageAnchor, 0, 0, false
 	}
 	pageBox := pages[targetIdx].Box
 	leftMM, topMM := 0.0, 0.0
@@ -276,7 +436,17 @@ func (s *xpsStreamSession) registerDestAnchor(docIdx, targetIdx int, pages []Ren
 	yXPS := topMM * codecxps.UnitPerMM
 	qx := int64(math.Round(xXPS * 100))
 	qy := int64(math.Round(yXPS * 100))
-	name := fmt.Sprintf("dest_%d_%d_%d_%d", docIdx+1, targetIdx+1, qx, qy)
+	return fmt.Sprintf("dest_%d_%d_%d_%d", docIdx+1, targetIdx+1, qx, qy), xXPS, yXPS, true
+}
+
+// registerDestAnchor 为OFD跳转目标分配或复用XPS整页或页内精确坐标锚点名称
+// 入参: docIdx 当前文档序号, targetIdx 目标零基页序, pages 待导出页面列表, dest 跳转目标
+// 返回: string XPS命名锚点名称
+func (s *xpsStreamSession) registerDestAnchor(docIdx, targetIdx int, pages []RenderDocumentPage, dest *Dest) string {
+	name, xXPS, yXPS, precise := xpsDestAnchorName(docIdx, targetIdx, pages, dest)
+	if !precise {
+		return name
+	}
 	if !s.anchorSeen[name] {
 		s.anchorSeen[name] = true
 		s.pageAnchors[targetIdx] = append(s.pageAnchors[targetIdx], xpsPageAnchor{name: name, x: xXPS, y: yXPS})
@@ -284,12 +454,67 @@ func (s *xpsStreamSession) registerDestAnchor(docIdx, targetIdx int, pages []Ren
 	return name
 }
 
+// xpsRawXMLMayHaveActions 检测原始XML字节是否可能包含动作、组合图元或模板引用
+// 入参: raw 原始XML字节, checkTemplate 是否检查模板引用
+// 返回: bool 可能存在动作时为真
+func xpsRawXMLMayHaveActions(raw []byte, checkTemplate bool) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if len(raw) >= 2 && (raw[0] == 0xff && raw[1] == 0xfe || raw[0] == 0xfe && raw[1] == 0xff) {
+		return true
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return true
+	}
+	if bytes.Contains(raw, []byte("Actions")) || bytes.Contains(raw, []byte("CompositeObject")) {
+		return true
+	}
+	return checkTemplate && bytes.Contains(raw, []byte("Template"))
+}
+
+// xpsCanSkipPageLinks 判定未预加载页面是否可零XML解析跳过链接预扫
+// 入参: ctx 取消Context, r 渲染器, source 页面描述, anyTemplateMayHaveLinks 文档是否存在可能含动作的模板页
+// 返回: bool 可安全跳过时为真, error 注释读取或取消错误
+func xpsCanSkipPageLinks(ctx context.Context, r *Renderer, source Page, anyTemplateMayHaveLinks bool) (bool, error) {
+	if r.reader == nil || source.BaseLoc == "" || source.ID == "" {
+		return false, nil
+	}
+	if r.reader.pageReady != nil && !r.reader.pageReady[source.ID] {
+		return false, nil
+	}
+	fullPath := r.reader.ResPath(source.BaseLoc)
+	cleanPath := r.reader.resolvePackagePath(fullPath)
+	if r.reader.memPages != nil && r.reader.files[cleanPath] == nil && r.reader.memPages[cleanPath] != nil {
+		return false, nil
+	}
+	if r.renderAnnotations {
+		annots, err := r.reader.pageAnnotationsContext(ctx, source.ID)
+		if err != nil {
+			return false, err
+		}
+		if len(annots) > 0 {
+			return false, nil
+		}
+	}
+	raw, err := r.reader.readFileViewContext(ctx, fullPath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	return !xpsRawXMLMayHaveActions(raw, anyTemplateMayHaveLinks), nil
+}
+
 // collectNavigationAnchors 在逐页写出前预扫大纲与页内跳转，收集需注入目标页的精确坐标锚点并缓存每页链接
 // 入参: ctx 取消Context, r 渲染器, docIdx 文档序号, pages 待导出页面列表, pageIDToIndex 页ID到导出页序映射
 // 返回: map[int][]PageLink 每页链接缓存, error 读取或取消错误
 func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Renderer, docIdx int, pages []RenderDocumentPage, pageIDToIndex map[string]int) (map[int][]PageLink, error) {
+	var doc *Document
 	if r.reader != nil {
-		doc, err := r.reader.docContext(ctx)
+		var err error
+		doc, err = r.reader.docContext(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -315,10 +540,29 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 			walkOutlines(doc.Outlines.OutlineElem)
 		}
 	}
+	anyTemplateMayHaveLinks := false
+	if r.reader != nil && doc != nil && len(doc.CommonData.TemplatePage) > 0 {
+		for _, tpl := range doc.CommonData.TemplatePage {
+			raw, rErr := r.reader.readFileViewContext(ctx, r.reader.ResPath(tpl.BaseLoc))
+			if rErr != nil || xpsRawXMLMayHaveActions(raw, true) {
+				anyTemplateMayHaveLinks = true
+				break
+			}
+		}
+	}
 	var pageLinks map[int][]PageLink
 	for i := range pages {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if pages[i].Content == nil && r.reader != nil {
+			skip, skipErr := xpsCanSkipPageLinks(ctx, r, pages[i].Source, anyTemplateMayHaveLinks)
+			if skipErr != nil {
+				return nil, skipErr
+			}
+			if skip {
+				continue
+			}
 		}
 		pageCopy := pages[i]
 		content, err := pageCopy.ReadContent(ctx, r.reader)
@@ -463,7 +707,7 @@ func (s *xpsStreamSession) appendPageLinks(links []PageLink, xpsPage *xpsgo.Page
 			}
 		} else if link.Dest != nil && link.Dest.PageID != "" {
 			if targetIdx, ok := resourceValue(pageIDToIndex, link.Dest.PageID); ok {
-				anchor := s.registerDestAnchor(docIdx, targetIdx, pages, link.Dest)
+				anchor, _, _, _ := xpsDestAnchorName(docIdx, targetIdx, pages, link.Dest)
 				uri = fmt.Sprintf("%s#%s", docPart, anchor)
 			}
 		}

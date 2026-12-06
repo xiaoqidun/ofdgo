@@ -46,6 +46,7 @@ type xpsPageRenderer struct {
 	pattern           bool
 	patternPage       *Matrix
 	patternReferences map[*Pattern]bool
+	glyphBounds       map[xpsGlyphBoundsKey]Box
 	text              PageText
 }
 
@@ -119,7 +120,7 @@ func (r *xpsPageRenderer) appendElement(elem xpsgo.Element) {
 // 入参: alpha 0-255整体透明度
 // 返回: bool 是否成功开启
 func (r *xpsPageRenderer) BeginTransparencyGroup(alpha uint8) bool {
-	if r.session != nil && r.session.err != nil {
+	if r.session.sessionErr() != nil {
 		return false
 	}
 	group := xpsgo.NewCanvas()
@@ -145,8 +146,8 @@ func (r *xpsPageRenderer) DrawObject(object *GraphicObject, state RenderState) e
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
-	if r.session != nil && r.session.err != nil {
-		return r.session.err
+	if err := r.session.sessionErr(); err != nil {
+		return err
 	}
 	switch object.Type {
 	case "PathObject":
@@ -1113,10 +1114,10 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 	if shouldFill && !shouldStroke && fillPaint.Kind == PaintSolid && fillPaint.Color.A > 0 && object.CharDirection == 0 && len(prepared.Data) > 0 && metrics != nil {
 		transforms := r.renderer.textObjectGlyphTransforms(object.Font, effectiveObj)
 		if r.emitNativeXPSText(effectiveObj, object.Font, prepared, metrics, transforms, sizeMM, hScale, matrix, linear, fauxBold, fauxItalic, fillPaint.Color, clip) {
-			return r.session.err
+			return r.session.sessionErr()
 		}
-		if r.session.err != nil {
-			return r.session.err
+		if err := r.session.sessionErr(); err != nil {
+			return err
 		}
 	}
 	positioned, err := r.renderer.positionText(effectiveObj, state, textPosGlyphsOnly)
@@ -1204,9 +1205,9 @@ func cleanGlyphText(s string) string {
 }
 
 // xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
-// 入参: session 流式导出会话, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
+// 入参: boundsCache 单工作Goroutine字形包围盒缓存, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
 // 返回: bool 是否需要输出裁剪容器
-func xpsTextNeedsClip(session *xpsStreamSession, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
+func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
 	if clip == nil {
 		return false
 	}
@@ -1228,7 +1229,7 @@ func xpsTextNeedsClip(session *xpsStreamSession, r *Renderer, geometry GeometryB
 	case DefaultBackend, *DefaultBackend:
 		isDefaultGeom = true
 	}
-	if session != nil && isDefaultGeom {
+	if boundsCache != nil && isDefaultGeom {
 		key := xpsGlyphBoundsKey{digest: prepared.digest, size: sizeMM}
 		if key.digest == ([32]byte{}) {
 			key.font = prepared
@@ -1237,10 +1238,8 @@ func xpsTextNeedsClip(session *xpsStreamSession, r *Renderer, geometry GeometryB
 		var seen map[uint16]struct{}
 		for _, g := range glyphs {
 			key.gid = g.gid
-			if session.glyphBounds != nil {
-				if _, hit := session.glyphBounds[key]; hit {
-					continue
-				}
+			if _, hit := boundsCache[key]; hit {
+				continue
 			}
 			if seen == nil {
 				seen = make(map[uint16]struct{})
@@ -1255,9 +1254,6 @@ func xpsTextNeedsClip(session *xpsStreamSession, r *Renderer, geometry GeometryB
 			if err != nil {
 				return true
 			}
-			if session.glyphBounds == nil {
-				session.glyphBounds = make(map[xpsGlyphBoundsKey]Box)
-			}
 			for i, gid := range missing {
 				var lb Box
 				if len(outlines[i]) > 0 {
@@ -1267,12 +1263,12 @@ func xpsTextNeedsClip(session *xpsStreamSession, r *Renderer, geometry GeometryB
 					}
 				}
 				key.gid = gid
-				session.glyphBounds[key] = lb
+				boundsCache[key] = lb
 			}
 		}
 		for _, g := range glyphs {
 			key.gid = g.gid
-			lb := session.glyphBounds[key]
+			lb := boundsCache[key]
 			if lb == (Box{}) {
 				continue
 			}
@@ -1349,7 +1345,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	fillRGBA color.RGBA,
 	clip *GeometryPath,
 ) bool {
-	if pr.session.err != nil {
+	if pr.session.sessionErr() != nil {
 		return true
 	}
 	emSizeXPS := sizeMM * codecxps.UnitPerMM
@@ -1359,8 +1355,8 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	if prepared.digest == ([32]byte{}) {
 		prepared.digest = pr.renderer.fontDigest(prepared.Data)
 	}
-	exportedFont, ok := pr.session.registerSFNTData(prepared.Data, prepared.digest)
-	if pr.session.err != nil {
+	exportedFont, ok := pr.session.registerSFNTData(pr.ctx, prepared.Data, prepared.digest)
+	if pr.session.sessionErr() != nil {
 		return true
 	}
 	if !ok || exportedFont == nil || exportedFont.resource == nil || exportedFont.resource.UnitsPerEm == 0 {
@@ -1468,7 +1464,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		glyphsElem, err := gb.BuildClusters(pr.ctx, clusters, emitOrigin, opts)
 		if err != nil || glyphsElem == nil {
 			if pr.ctx.Err() != nil {
-				pr.session.err = pr.ctx.Err()
+				pr.session.recordErr(pr.ctx.Err())
 			}
 			return false
 		}
@@ -1623,7 +1619,10 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	if len(elements) == 0 {
 		return true
 	}
-	if xpsTextNeedsClip(pr.session, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
+	if pr.glyphBounds == nil {
+		pr.glyphBounds = make(map[xpsGlyphBoundsKey]Box)
+	}
+	if xpsTextNeedsClip(pr.glyphBounds, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
 		gp, err := geometryToGfxPath(*clip)
 		if err != nil {
 			return false
@@ -1648,43 +1647,51 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 }
 
 // registerSFNTData 按内容哈希去重注册原始SFNT字体数据为延迟子集化混淆字体
-// 入参: data SFNT字体字节, key 可选预计算SHA-256摘要
+// 入参: ctx 取消Context, data SFNT字体字节, key 可选预计算SHA-256摘要
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
-func (s *xpsStreamSession) registerSFNTData(data []byte, key [32]byte) (*xpsExportFont, bool) {
+func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, key [32]byte) (*xpsExportFont, bool) {
 	if len(data) == 0 {
 		return nil, false
 	}
-	if err := s.ctx.Err(); err != nil {
-		s.err = err
+	if err := ctx.Err(); err != nil {
+		s.recordErr(err)
 		return nil, false
 	}
 	if key == ([32]byte{}) {
 		key = sha256.Sum256(data)
 	}
+	s.mu.Lock()
 	if existing, ok := s.fonts[key]; ok {
+		s.mu.Unlock()
 		return existing, existing != nil
 	}
-	parsed, err := xpsgo.ParseFontResource(s.ctx, data, 0)
+	s.mu.Unlock()
+	parsed, err := xpsgo.ParseFontResource(ctx, data, 0)
 	if err != nil || parsed == nil {
-		if s.ctx.Err() != nil {
-			s.err = s.ctx.Err()
+		if ctx.Err() != nil {
+			s.recordErr(ctx.Err())
 		}
 		return nil, false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.fonts[key]; ok {
+		return existing, existing != nil
+	}
 	obfuscate := true
-	uri, err := s.writer.RegisterDeferredFont(s.ctx, data, &xpsgo.AddFontOptions{
+	uri, err := s.writer.RegisterDeferredFont(ctx, data, &xpsgo.AddFontOptions{
 		Obfuscate: &obfuscate,
 	})
 	if err != nil {
-		if s.ctx.Err() != nil {
-			s.err = s.ctx.Err()
+		if ctx.Err() != nil {
+			s.recordErr(ctx.Err())
 			return nil, false
 		}
 		if errors.Is(err, xpsgo.ErrRestricted) || errors.Is(err, xpsgo.ErrUnsupported) {
 			s.fonts[key] = nil
 			return nil, false
 		}
-		s.err = err
+		s.recordErr(err)
 		return nil, false
 	}
 	entry := &xpsExportFont{uri: uri, resource: parsed}

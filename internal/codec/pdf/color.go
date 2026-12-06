@@ -346,9 +346,9 @@ func validateCompositePixel(pixel CompositePixel, components int, checkShapeEffe
 }
 
 // compositePixelSame 按有效通道内联比较两个合成像素，避免通用大结构体逐字节比较
-// 入参: a 左像素, b 右像素, n 有效通道数
+// 入参: a 左像素指针, b 右像素指针, n 有效通道数
 // 返回: bool 是否一致
-func compositePixelSame(a, b CompositePixel, n int) bool {
+func compositePixelSame(a, b *CompositePixel, n int) bool {
 	if a.Alpha != b.Alpha || a.Effect != b.Effect || a.Shape != b.Shape {
 		return false
 	}
@@ -361,9 +361,9 @@ func compositePixelSame(a, b CompositePixel, n int) bool {
 }
 
 // compositePixelValidFast 快速检查像素标量及有效分量是否处于合法范围
-// 入参: p 目标像素, n 有效通道数
+// 入参: p 目标像素指针, n 有效通道数
 // 返回: bool 是否合法
-func compositePixelValidFast(p CompositePixel, n int) bool {
+func compositePixelValidFast(p *CompositePixel, n int) bool {
 	if !(p.Alpha >= 0 && p.Alpha <= 1 && p.Effect >= 0 && p.Effect <= 1 && p.Shape >= 0 && p.Shape <= 1) {
 		return false
 	}
@@ -379,14 +379,33 @@ func compositePixelValidFast(p CompositePixel, n int) bool {
 	return true
 }
 
+// compositePixelColorValidFast 快速检查像素透明度及有效色分量是否处于合法范围
+// 入参: p 目标像素指针, n 有效通道数
+// 返回: bool 是否合法
+func compositePixelColorValidFast(p *CompositePixel, n int) bool {
+	if !(p.Alpha >= 0 && p.Alpha <= 1) {
+		return false
+	}
+	if p.Alpha == 0 {
+		return true
+	}
+	for k := range n {
+		v := p.Values[k]
+		if !(v >= 0 && v <= 1) {
+			return false
+		}
+	}
+	return true
+}
+
 // CompositeGroupRegion 在组覆盖区域合成像素，保留原栅格及形状贡献
-// 入参: ctx 取消上下文, pixels 父组输出, initial 初始背景, result 组结果, stride 行跨度, region 覆盖区域, space 组空间, parent 父空间, opacity 组不透明度, mask 蒙版, mode 混合模式, intent 渲染意图, conversion 设备转换函数
+// 入参: ctx 取消Context, pixels 父组输出, initial 初始背景，nil表示全零隔离初始背景, result 组结果, stride 行跨度, region 覆盖区域, space 组空间, parent 父空间, opacity 组不透明度, mask 蒙版, mode 混合模式, intent 渲染意图, conversion 设备转换函数
 // 返回: error 缓冲、区域、颜色或混合错误
 func CompositeGroupRegion(ctx context.Context, pixels, initial, result []CompositePixel, stride int, region image.Rectangle, space, parent *pdfgo.ColorSpace, opacity float64, mask []float64, mode, intent pdfgo.Name, conversion pdfgo.ColorConversion) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(pixels) != len(initial) || len(pixels) != len(result) || mask != nil && len(mask) != len(pixels) {
+	if initial != nil && len(pixels) != len(initial) || len(pixels) != len(result) || mask != nil && len(mask) != len(pixels) {
 		return fmt.Errorf("invalid PDF transparency group buffers")
 	}
 	if stride <= 0 || region.Min.X < 0 || region.Min.Y < 0 || region.Max.X > stride || !region.Empty() && region.Max.Y > len(pixels)/stride {
@@ -402,8 +421,10 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 	}
 	components, parentComponents := space.Components(), parent.Components()
 	sameSpace := space.Equal(parent)
+	sameNormal := sameSpace && NormalBlend(mode) && components > 0 && components <= 4
 	var target pdfgo.ColorantPixel
-	var zero, cg [4]float64
+	var zero, cg, src [4]float64
+	var zeroPixel CompositePixel
 	var previous, previousInitial, previousResult, composed CompositePixel
 	var previousAlpha float64
 	ready := false
@@ -411,65 +432,140 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for i, end := y*stride+region.Min.X, y*stride+region.Max.X; i < end; i++ {
-			if i%compositeCancelInterval == 0 {
+		rowStart, rowEnd := y*stride+region.Min.X, y*stride+region.Max.X
+		for chunk := rowStart; chunk < rowEnd; chunk += compositeCancelInterval {
+			if chunk > rowStart {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-			alpha := opacity
-			if mask != nil {
-				alpha *= mask[i]
-			}
-			pixel := &result[i]
-			cur := pixels[i]
-			init := initial[i]
-			if pixel.Effect == 0 && pixel.Shape == 0 && pixel.Alpha == 0 && init.Alpha == 0 && alpha >= 0 && alpha <= 1 && compositePixelValidFast(cur, parentComponents) {
-				continue
-			}
-			if ready && alpha == previousAlpha && compositePixelSame(*pixel, previousResult, components) && compositePixelSame(cur, previous, parentComponents) && compositePixelSame(init, previousInitial, components) {
-				pixels[i] = composed
-				continue
-			}
-			previous, previousInitial, previousResult, previousAlpha = cur, init, *pixel, alpha
-			target.Values = pixels[i].Values[:parentComponents]
-			target.Alpha = cur.Alpha
-			target.Shape = cur.Shape
-			target.Effect = cur.Effect
-			initPixel := pdfgo.ColorantPixel{Values: initial[i].Values[:components], Alpha: init.Alpha, Shape: init.Shape, Effect: init.Effect}
-			resPixel := pdfgo.ColorantPixel{Values: pixel.Values[:components], Alpha: pixel.Alpha, Shape: pixel.Shape, Effect: pixel.Effect}
-			if !sameSpace && init.Alpha != 0 {
-				if err := validateCompositePixel(init, components, false); err != nil {
-					return err
+			end := min(chunk+compositeCancelInterval, rowEnd)
+			for i := chunk; i < end; i++ {
+				alpha := opacity
+				if mask != nil {
+					alpha *= mask[i]
 				}
-				if err := validateCompositePixel(*pixel, components, true); err != nil {
-					return err
+				pixel := &result[i]
+				cur := &pixels[i]
+				init := &zeroPixel
+				if initial != nil {
+					init = &initial[i]
 				}
-				initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
-				if pixel.Effect == 0 {
-					resPixel = pdfgo.ColorantPixel{Values: zero[:components], Shape: pixel.Shape}
-				} else {
-					for k := range components {
-						var rp float64
-						if pixel.Alpha != 0 {
-							rp = pixel.Values[k] * pixel.Alpha
-						}
-						v := (rp - init.Values[k]*init.Alpha*(1-pixel.Effect)) / pixel.Effect
-						if v < 0 {
-							v = 0
-						} else if v > 1 {
-							v = 1
-						}
-						cg[k] = v
+				if pixel.Effect == 0 && pixel.Shape == 0 && pixel.Alpha == 0 && init.Alpha == 0 && alpha >= 0 && alpha <= 1 && ((cur.Alpha == 0 && cur.Effect == 0 && cur.Shape == 0) || compositePixelValidFast(cur, parentComponents)) {
+					continue
+				}
+				if sameNormal && alpha >= 0 && alpha <= 1 && compositePixelValidFast(cur, components) && compositePixelValidFast(pixel, components) && (initial == nil || compositePixelColorValidFast(init, components)) {
+					effAlpha := pixel.Effect * alpha
+					if effAlpha == 0 {
+						cur.Shape += pixel.Shape * (1 - cur.Shape)
+						continue
 					}
-					resPixel = pdfgo.ColorantPixel{Values: cg[:components], Alpha: pixel.Effect, Shape: pixel.Shape, Effect: pixel.Effect}
+					if init.Alpha == 0 && pixel.Alpha == pixel.Effect {
+						src = pixel.Values
+					} else {
+						invEff := 1 - pixel.Effect
+						for k := range components {
+							var rp, ip float64
+							if pixel.Alpha != 0 {
+								rp = pixel.Values[k] * pixel.Alpha
+							}
+							if init.Alpha != 0 {
+								ip = init.Values[k] * init.Alpha
+							}
+							v := (rp - ip*invEff) / pixel.Effect
+							if v < 0 {
+								v = 0
+							} else if v > 1 {
+								v = 1
+							}
+							src[k] = v
+						}
+					}
+					var combined float64
+					if cur.Alpha == 0 {
+						combined = effAlpha
+						for k := range components {
+							cur.Values[k] = src[k]
+						}
+					} else if effAlpha == 1 {
+						combined = 1
+						for k := range components {
+							cur.Values[k] = src[k]
+						}
+					} else {
+						invA := 1 - effAlpha
+						combined = effAlpha + cur.Alpha*invA
+						wB := invA * cur.Alpha
+						for k := range components {
+							v := (wB*cur.Values[k] + effAlpha*src[k]) / combined
+							if v < 0 {
+								v = 0
+							} else if v > 1 {
+								v = 1
+							}
+							cur.Values[k] = v
+						}
+					}
+					bounded := cur.Effect <= cur.Shape && pixel.Effect <= pixel.Shape
+					cur.Alpha = combined
+					eff := effAlpha + cur.Effect*(1-effAlpha)
+					shp := pixel.Shape + cur.Shape*(1-pixel.Shape)
+					if bounded && eff > shp {
+						eff = shp
+					}
+					cur.Effect = eff
+					cur.Shape = shp
+					continue
 				}
+				if ready && alpha == previousAlpha && compositePixelSame(pixel, &previousResult, components) && compositePixelSame(cur, &previous, parentComponents) && compositePixelSame(init, &previousInitial, components) {
+					*cur = composed
+					continue
+				}
+				previous, previousInitial, previousResult, previousAlpha = *cur, *init, *pixel, alpha
+				target.Values = cur.Values[:parentComponents]
+				target.Alpha = cur.Alpha
+				target.Shape = cur.Shape
+				target.Effect = cur.Effect
+				var initPixel pdfgo.ColorantPixel
+				if initial != nil {
+					initPixel = pdfgo.ColorantPixel{Values: init.Values[:components], Alpha: init.Alpha, Shape: init.Shape, Effect: init.Effect}
+				} else {
+					initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
+				}
+				resPixel := pdfgo.ColorantPixel{Values: pixel.Values[:components], Alpha: pixel.Alpha, Shape: pixel.Shape, Effect: pixel.Effect}
+				if !sameSpace && init.Alpha != 0 {
+					if err := validateCompositePixel(*init, components, false); err != nil {
+						return err
+					}
+					if err := validateCompositePixel(*pixel, components, true); err != nil {
+						return err
+					}
+					initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
+					if pixel.Effect == 0 {
+						resPixel = pdfgo.ColorantPixel{Values: zero[:components], Shape: pixel.Shape}
+					} else {
+						for k := range components {
+							var rp float64
+							if pixel.Alpha != 0 {
+								rp = pixel.Values[k] * pixel.Alpha
+							}
+							v := (rp - init.Values[k]*init.Alpha*(1-pixel.Effect)) / pixel.Effect
+							if v < 0 {
+								v = 0
+							} else if v > 1 {
+								v = 1
+							}
+							cg[k] = v
+						}
+						resPixel = pdfgo.ColorantPixel{Values: cg[:components], Alpha: pixel.Effect, Shape: pixel.Shape, Effect: pixel.Effect}
+					}
+				}
+				if err := compositor.Composite(&target, initPixel, resPixel, alpha); err != nil {
+					return err
+				}
+				cur.Alpha, cur.Effect, cur.Shape = target.Alpha, target.Effect, target.Shape
+				composed, ready = *cur, true
 			}
-			if err := compositor.Composite(&target, initPixel, resPixel, alpha); err != nil {
-				return err
-			}
-			pixels[i].Alpha, pixels[i].Effect, pixels[i].Shape = target.Alpha, target.Effect, target.Shape
-			composed, ready = pixels[i], true
 		}
 	}
 	return nil

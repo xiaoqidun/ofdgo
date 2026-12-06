@@ -16,13 +16,14 @@ package ofdgo
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"image"
 	"image/jpeg"
-	"image/png"
 	"math"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
@@ -72,7 +73,7 @@ func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *Geomet
 			}
 		}
 	}
-	info, err := r.session.addImage(img, placed)
+	info, err := r.session.addImage(r.ctx, img, placed)
 	if err != nil {
 		return err
 	}
@@ -113,22 +114,22 @@ func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *Geomet
 }
 
 // addImage 优先对符合规范且无色彩空间或方向转换的原生PNG/JPEG原字节直通写入流式写出器，否则解码并按压缩配置编码去重写入
-// 入参: img 源图像, placed 像素到OFD页面毫米矩阵
+// 入参: ctx 取消Context, img 源图像, placed 像素到OFD页面毫米矩阵
 // 返回: xpsExportImage 已写入图像信息, error 编码或写入错误
-func (s *xpsStreamSession) addImage(img image.Image, placed Matrix) (xpsExportImage, error) {
+func (s *xpsStreamSession) addImage(ctx context.Context, img image.Image, placed Matrix) (xpsExportImage, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if encoded, ok := img.(*EncodedImage); ok && s.compression.Mode != CompressionLossy && encoded.inner != nil && !encoded.inner.NeedsColorTransform() {
 		raw := encoded.Bytes()
 		if vbW, vbH, direct := xpsRawImageViewbox(raw, w, h); direct {
-			if expImg, rawErr := s.addRawImage(raw, vbW, vbH); rawErr == nil {
+			if expImg, rawErr := s.addRawImage(ctx, raw, vbW, vbH); rawErr == nil {
 				return expImg, nil
-			} else if s.ctx.Err() != nil {
-				return xpsExportImage{}, s.ctx.Err()
+			} else if ctx.Err() != nil {
+				return xpsExportImage{}, ctx.Err()
 			}
 		}
 	}
-	pixels, err := baseimage.PixelDataContext(s.ctx, img)
+	pixels, err := baseimage.PixelDataContext(ctx, img)
 	if err != nil {
 		return xpsExportImage{}, err
 	}
@@ -143,7 +144,7 @@ func (s *xpsStreamSession) addImage(img image.Image, placed Matrix) (xpsExportIm
 			pixels = dst
 		}
 	}
-	return s.addGoImage(pixels)
+	return s.addGoImage(ctx, pixels)
 }
 
 // xpsRawImageViewbox 计算原生PNG或JPEG字节在XPS 96DPI坐标系下的精确ImageBrush Viewbox宽高
@@ -379,26 +380,31 @@ func xpsTIFFIFDDPI(data []byte) (float64, float64, bool, bool, bool) {
 }
 
 // addRawImage 按摘要去重写入原始PNG或JPEG字节流
-// 入参: raw 原始编码字节, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
+// 入参: ctx 取消Context, raw 原始编码字节, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
 // 返回: xpsExportImage 图像信息, error 写入错误
-func (s *xpsStreamSession) addRawImage(raw []byte, vbW, vbH float64) (xpsExportImage, error) {
+func (s *xpsStreamSession) addRawImage(ctx context.Context, raw []byte, vbW, vbH float64) (xpsExportImage, error) {
 	digest := sha256.Sum256(raw)
+	s.mu.Lock()
 	if existing, ok := s.images[digest]; ok {
+		s.mu.Unlock()
 		return existing, nil
 	}
-	uri, err := s.writer.AddImageWithOptions(s.ctx, raw, &xpsgo.AddImageOptions{Deduplicate: true})
+	s.mu.Unlock()
+	uri, err := s.writer.AddImageWithOptions(ctx, raw, &xpsgo.AddImageOptions{Deduplicate: true})
 	if err != nil {
 		return xpsExportImage{}, err
 	}
 	entry := xpsExportImage{uri: uri, viewboxW: vbW, viewboxH: vbH}
+	s.mu.Lock()
 	s.images[digest] = entry
+	s.mu.Unlock()
 	return entry, nil
 }
 
 // addGoImage 按压缩选项将Go图像编码为PNG或JPEG并去重写入流式写出器
-// 入参: img 像素图像
+// 入参: ctx 取消Context, img 像素图像
 // 返回: xpsExportImage 图像信息, error 编码或写入错误
-func (s *xpsStreamSession) addGoImage(img image.Image) (xpsExportImage, error) {
+func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xpsExportImage, error) {
 	b := img.Bounds()
 	fw, fh := float64(b.Dx()), float64(b.Dy())
 	var buf bytes.Buffer
@@ -408,12 +414,16 @@ func (s *xpsStreamSession) addGoImage(img image.Image) (xpsExportImage, error) {
 			quality = 85
 		}
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err == nil {
-			return s.addRawImage(buf.Bytes(), fw, fh)
+			return s.addRawImage(ctx, buf.Bytes(), fw, fh)
 		}
 		buf.Reset()
 	}
-	if err := png.Encode(&buf, img); err != nil {
+	level := 5
+	if s.compression.Mode == CompressionLossless {
+		level = 6
+	}
+	if err := gfxgo.EncodePNGContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: level, Workers: 1, Encoder: s.pngEncoder}); err != nil {
 		return xpsExportImage{}, err
 	}
-	return s.addRawImage(buf.Bytes(), fw, fh)
+	return s.addRawImage(ctx, buf.Bytes(), fw, fh)
 }

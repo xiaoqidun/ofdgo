@@ -159,39 +159,77 @@ func (p GeometryPath) Bounds() (Box, error) {
 			if s.Verb == GeometryCubic && (!finite(s.Control2.X) || !finite(s.Control2.Y)) {
 				return Box{}, fmt.Errorf("non-finite geometry coordinate")
 			}
-			axes := [2][4]float64{{current.X, s.Control1.X, s.Control2.X, s.End.X}, {current.Y, s.Control1.Y, s.Control2.Y, s.End.Y}}
-			for _, axis := range axes {
-				if s.Verb == GeometryQuad {
-					axis[2] = 0
-				}
-				scale := math.Max(math.Abs(axis[0]), math.Max(math.Abs(axis[1]), math.Max(math.Abs(axis[2]), math.Abs(axis[3]))))
-				if scale != 0 {
-					for i := range axis {
-						axis[i] /= scale
+			if s.End.X < left {
+				left = s.End.X
+			}
+			if s.End.X > right {
+				right = s.End.X
+			}
+			if s.End.Y < top {
+				top = s.End.Y
+			}
+			if s.End.Y > bottom {
+				bottom = s.End.Y
+			}
+			needX := s.Control1.X < left || s.Control1.X > right || (s.Verb == GeometryCubic && (s.Control2.X < left || s.Control2.X > right))
+			needY := s.Control1.Y < top || s.Control1.Y > bottom || (s.Verb == GeometryCubic && (s.Control2.Y < top || s.Control2.Y > bottom))
+			if needX || needY {
+				for axisIdx := range 2 {
+					if axisIdx == 0 && !needX || axisIdx == 1 && !needY {
+						continue
 					}
-				}
-				var roots [2]float64
-				var n int
-				if s.Verb == GeometryQuad {
-					roots, n = geometryRoots(0, axis[0]-2*axis[1]+axis[3], axis[1]-axis[0])
-				} else {
-					roots, n = geometryRoots(-axis[0]+3*axis[1]-3*axis[2]+axis[3], 2*(axis[0]-2*axis[1]+axis[2]), axis[1]-axis[0])
-				}
-				for i := range n {
-					t := roots[i]
-					if t > 0 && t < 1 {
-						q := lerpPoint(current, s.Control1, t)
-						if s.Verb == GeometryQuad {
-							q = lerpPoint(q, lerpPoint(s.Control1, s.End, t), t)
-						} else {
-							r := lerpPoint(s.Control1, s.Control2, t)
-							q = lerpPoint(lerpPoint(q, r, t), lerpPoint(r, lerpPoint(s.Control2, s.End, t), t), t)
+					var axis [4]float64
+					if axisIdx == 0 {
+						axis = [4]float64{current.X, s.Control1.X, s.Control2.X, s.End.X}
+					} else {
+						axis = [4]float64{current.Y, s.Control1.Y, s.Control2.Y, s.End.Y}
+					}
+					if s.Verb == GeometryQuad {
+						axis[2] = 0
+					}
+					scale := math.Max(math.Abs(axis[0]), math.Max(math.Abs(axis[1]), math.Max(math.Abs(axis[2]), math.Abs(axis[3]))))
+					if scale != 0 {
+						inv := 1 / scale
+						axis[0] *= inv
+						axis[1] *= inv
+						axis[2] *= inv
+						axis[3] *= inv
+					}
+					var roots [2]float64
+					var n int
+					if s.Verb == GeometryQuad {
+						roots, n = geometryRoots(0, axis[0]-2*axis[1]+axis[3], axis[1]-axis[0])
+					} else {
+						roots, n = geometryRoots(-axis[0]+3*axis[1]-3*axis[2]+axis[3], 2*(axis[0]-2*axis[1]+axis[2]), axis[1]-axis[0])
+					}
+					for i := range n {
+						t := roots[i]
+						if t > 0 && t < 1 {
+							q := lerpPoint(current, s.Control1, t)
+							if s.Verb == GeometryQuad {
+								q = lerpPoint(q, lerpPoint(s.Control1, s.End, t), t)
+							} else {
+								r := lerpPoint(s.Control1, s.Control2, t)
+								q = lerpPoint(lerpPoint(q, r, t), lerpPoint(r, lerpPoint(s.Control2, s.End, t), t), t)
+							}
+							if q.X < left {
+								left = q.X
+							}
+							if q.X > right {
+								right = q.X
+							}
+							if q.Y < top {
+								top = q.Y
+							}
+							if q.Y > bottom {
+								bottom = q.Y
+							}
 						}
-						left, top = math.Min(left, q.X), math.Min(top, q.Y)
-						right, bottom = math.Max(right, q.X), math.Max(bottom, q.Y)
 					}
 				}
 			}
+			current = s.End
+			continue
 		default:
 			return Box{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
 		}

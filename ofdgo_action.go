@@ -513,6 +513,9 @@ func (r *Renderer) appendGraphicActionSources(sources []actionSource, object Gra
 		actions = object.CompositeObject.Actions
 		composite = true
 	}
+	if len(actions) == 0 && resource == "" {
+		return sources
+	}
 	box, _ := ParseBox(boundary)
 	placement := TranslationMatrix(box.X, box.Y).Multiply(parent)
 	if boundaryInCTM || composite {

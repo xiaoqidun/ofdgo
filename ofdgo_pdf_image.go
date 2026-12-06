@@ -161,6 +161,46 @@ func pdfImageMostlyFlat(img image.Image) bool {
 	stepX := max(1, w/32)
 	stepY := max(1, h/32)
 	total, same := 0, 0
+	switch src := img.(type) {
+	case *image.NRGBA64:
+		for y := b.Min.Y; y+1 < b.Max.Y; y += stepY {
+			row := (y - b.Min.Y) * src.Stride
+			for x := b.Min.X; x+1 < b.Max.X; x += stepX {
+				off := row + (x-b.Min.X)*8
+				if src.Pix[off] == src.Pix[off+8] && src.Pix[off+1] == src.Pix[off+9] &&
+					src.Pix[off+2] == src.Pix[off+10] && src.Pix[off+3] == src.Pix[off+11] &&
+					src.Pix[off+4] == src.Pix[off+12] && src.Pix[off+5] == src.Pix[off+13] {
+					same++
+				}
+				total++
+			}
+		}
+		return total > 0 && same*100 >= total*85
+	case *image.NRGBA:
+		for y := b.Min.Y; y+1 < b.Max.Y; y += stepY {
+			row := (y - b.Min.Y) * src.Stride
+			for x := b.Min.X; x+1 < b.Max.X; x += stepX {
+				off := row + (x-b.Min.X)*4
+				if src.Pix[off] == src.Pix[off+4] && src.Pix[off+1] == src.Pix[off+5] && src.Pix[off+2] == src.Pix[off+6] {
+					same++
+				}
+				total++
+			}
+		}
+		return total > 0 && same*100 >= total*85
+	case *image.RGBA:
+		for y := b.Min.Y; y+1 < b.Max.Y; y += stepY {
+			row := (y - b.Min.Y) * src.Stride
+			for x := b.Min.X; x+1 < b.Max.X; x += stepX {
+				off := row + (x-b.Min.X)*4
+				if src.Pix[off] == src.Pix[off+4] && src.Pix[off+1] == src.Pix[off+5] && src.Pix[off+2] == src.Pix[off+6] {
+					same++
+				}
+				total++
+			}
+		}
+		return total > 0 && same*100 >= total*85
+	}
 	for y := b.Min.Y; y+1 < b.Max.Y; y += stepY {
 		for x := b.Min.X; x+1 < b.Max.X; x += stepX {
 			r0, g0, b0, _ := img.At(x, y).RGBA()
@@ -174,6 +214,35 @@ func pdfImageMostlyFlat(img image.Image) bool {
 	return total > 0 && same*100 >= total*85
 }
 
+// jpegEncodeSource 将不透明NRGBA64等无快速路径图像降为8位RGBA以消除image/jpeg逐像素At装箱
+// 入参: img 待JPEG编码的不透明图像
+// 返回: image.Image 适配JPEG快速路径的图像
+func jpegEncodeSource(img image.Image) image.Image {
+	src, ok := img.(*image.NRGBA64)
+	if !ok {
+		return img
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return img
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		srow := src.Pix[y*src.Stride : y*src.Stride+w*8]
+		drow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+		for x := 0; x < w; x++ {
+			si := x * 8
+			di := x * 4
+			drow[di] = srow[si]
+			drow[di+1] = srow[si+2]
+			drow[di+2] = srow[si+4]
+			drow[di+3] = 255
+		}
+	}
+	return dst
+}
+
 // encodeLossyPhotoCandidate 将不透明有损照片编码为高质量JPEG，小图或平涂图对比PNG后保留更小结果
 // 入参: ctx 取消上下文, decoded 已解码图像
 // 返回: []byte 编码字节, bool 是否输出为JPEG, error 编码或取消错误
@@ -182,7 +251,7 @@ func encodeLossyPhotoCandidate(ctx context.Context, decoded image.Image) ([]byte
 		return nil, false, err
 	}
 	var jpgBuf bytes.Buffer
-	if err := jpeg.Encode(&jpgBuf, decoded, &jpeg.Options{Quality: pdfPhotoJPEGQuality}); err != nil {
+	if err := jpeg.Encode(&jpgBuf, jpegEncodeSource(decoded), &jpeg.Options{Quality: pdfPhotoJPEGQuality}); err != nil {
 		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {

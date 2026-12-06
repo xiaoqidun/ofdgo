@@ -45,7 +45,7 @@ const (
 // systemFontIndex 按需建立只读系统字体索引
 var systemFontIndex = sync.OnceValue(indexSystemFonts)
 
-// processFontMu、processFontBytes 与 processFontMap 共同维护进程级只读磁盘字体缓存
+// processFontMu、processFontBytes与processFontMap共同维护进程级只读磁盘字体缓存
 var (
 	processFontMu    sync.RWMutex
 	processFontBytes int
