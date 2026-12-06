@@ -21,6 +21,7 @@ import (
 	"image/color"
 	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -57,6 +58,12 @@ const (
 	RasterRadial
 	RasterMesh
 )
+
+// renderRGBAPoolLimit 限制池化复用的单张RGBA画布最大字节数，避免超大页常驻堆内存
+const renderRGBAPoolLimit = 64 << 20
+
+// renderRGBAPool 跨单页PNG与JPEG导出并发安全复用临时RGBA画布
+var renderRGBAPool = sync.Pool{}
 
 // rasterColorSpaceKind 表示光栅输出的色彩空间类型
 type rasterColorSpaceKind uint8
@@ -176,12 +183,17 @@ type RasterSceneReuseBackend interface {
 	PrepareReuse(page *RasterPage, previous RasterScene) (RasterScene, error)
 }
 
-// rasterContextScene 包内可选的带Context取消绘制场景接口
+// rasterContextScene 包内可选的带Context取消绘制场景Interface
 type rasterContextScene interface {
 	renderContext(ctx context.Context) (image.Image, error)
 }
 
-// rasterContextPreparer 包内可选的带Context取消场景预编译接口
+// rasterPooledScene 包内可选的复用池化RGBA画布绘制Interface，调用方用毕须执行归还回调
+type rasterPooledScene interface {
+	renderPooledContext(ctx context.Context) (*image.RGBA, func(), error)
+}
+
+// rasterContextPreparer 包内可选的带Context取消场景预编译Interface
 type rasterContextPreparer interface {
 	prepareContext(ctx context.Context, page *RasterPage) (RasterScene, error)
 }
@@ -218,6 +230,34 @@ type gfxRasterScene struct {
 func init() {
 	if err := RegisterRenderBackend("default", defaultRenderBackends); err != nil {
 		panic(err)
+	}
+}
+
+// acquireRenderRGBA 从画布池获取指定尺寸的紧密RGBA缓冲并返回归还回调
+// 入参: w 图像宽度, h 图像高度
+// 返回: *image.RGBA 目标画布, func() 归还函数
+func acquireRenderRGBA(w, h int) (*image.RGBA, func()) {
+	need := 4 * w * h
+	var buf *image.RGBA
+	if v := renderRGBAPool.Get(); v != nil {
+		buf = v.(*image.RGBA)
+	}
+	if buf == nil || cap(buf.Pix) < need {
+		buf = image.NewRGBA(image.Rect(0, 0, w, h))
+	} else {
+		buf.Pix = buf.Pix[:need]
+		buf.Stride = 4 * w
+		buf.Rect = image.Rect(0, 0, w, h)
+	}
+	released := false
+	return buf, func() {
+		if released {
+			return
+		}
+		released = true
+		if cap(buf.Pix) <= renderRGBAPoolLimit {
+			renderRGBAPool.Put(buf)
+		}
 	}
 }
 
@@ -658,6 +698,28 @@ func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error)
 		return nil, err
 	}
 	return img, nil
+}
+
+// renderPooledContext 按取消Context将预编译矢量场景光栅化至池化RGBA画布，供编码后即时归还
+// 入参: ctx 取消Context
+// 返回: *image.RGBA 临时画布, func() 归还回调, error 绘制或取消错误
+func (s *gfxRasterScene) renderPooledContext(ctx context.Context) (*image.RGBA, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	cur := s.current.Load()
+	img, release := acquireRenderRGBA(cur.w, cur.h)
+	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
+		ColorSpace: s.space,
+		Background: &gfxgo.Transparent,
+	}); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return img, release, nil
 }
 
 // gfxSpace 转换为gfxgo光栅色彩空间：默认与Linear对应编码值直接混合（gfxgo.SRGB），SRGB对应线性光混合（gfxgo.LinearSRGB）

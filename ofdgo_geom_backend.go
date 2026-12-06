@@ -691,6 +691,93 @@ func clipGeometry(geometry GeometryBackend, path GeometryPath, clip *GeometryPat
 	return geometry.Combine(path, *clip, GeometryIntersect)
 }
 
+// clipGeometryBounds 计算路径经裁剪后的包围盒，轴对齐矩形裁剪且使用默认后端时直接走线性精确包围盒求解
+// 入参: geometry 几何后端, path 待裁剪路径, clip 页面裁剪，nil表示无裁剪
+// 返回: Box 裁剪后包围盒, error 几何错误
+func clipGeometryBounds(geometry GeometryBackend, path GeometryPath, clip *GeometryPath) (Box, error) {
+	if clip == nil {
+		return geometry.Bounds(path)
+	}
+	if len(*clip) == 0 || len(path) == 0 {
+		if err := path.validate(); err != nil {
+			return Box{}, err
+		}
+		return Box{}, nil
+	}
+	isDefault := false
+	switch geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		isDefault = true
+	}
+	if isDefault {
+		if rect, ok := geometryRectangleBounds(*clip); ok {
+			if err := path.validate(); err != nil {
+				return Box{}, err
+			}
+			rectRight, rectBottom := rect.X+rect.W, rect.Y+rect.H
+			contained := true
+			hasArc := false
+			minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+			for _, segment := range path {
+				if segment.Verb == GeometryArc {
+					contained = false
+					hasArc = true
+					break
+				}
+				if segment.Verb == GeometryClose {
+					continue
+				}
+				points := [3]Point{segment.End, segment.Control1, segment.Control2}
+				count := 1
+				if segment.Verb == GeometryQuad {
+					count = 2
+				} else if segment.Verb == GeometryCubic {
+					count = 3
+				}
+				for _, point := range points[:count] {
+					if point.X < minX {
+						minX = point.X
+					}
+					if point.X > maxX {
+						maxX = point.X
+					}
+					if point.Y < minY {
+						minY = point.Y
+					}
+					if point.Y > maxY {
+						maxY = point.Y
+					}
+					if contained && (point.X < rect.X || point.Y < rect.Y || point.X > rectRight || point.Y > rectBottom) {
+						contained = false
+					}
+				}
+			}
+			if !hasArc {
+				if contained {
+					return path.Bounds()
+				}
+				if maxX <= rect.X || minX >= rectRight || maxY <= rect.Y || minY >= rectBottom {
+					return Box{}, nil
+				}
+			}
+			gp, err := geometryToGfxPath(path)
+			if err != nil || gp.Empty() {
+				return Box{}, err
+			}
+			clipped, ok := gfxgo.ClipBounds(gp, gfxgo.Rect{Min: gfxgo.Pt(rect.X, rect.Y), Max: gfxgo.Pt(rectRight, rectBottom)}, 0.01)
+			if !ok {
+				return Box{}, nil
+			}
+			return Box{X: clipped.Min.X, Y: clipped.Min.Y, W: clipped.Max.X - clipped.Min.X, H: clipped.Max.Y - clipped.Min.Y}, nil
+		}
+	}
+	clipped, err := clipGeometry(geometry, path, clip)
+	if err != nil {
+		return Box{}, err
+	}
+	return geometry.Bounds(clipped)
+}
+
 // geometryBoxesOverlap 判断两个轴对齐包围盒在容差内是否重叠
 // 入参: a 首包围盒, b 次包围盒, eps 容差
 // 返回: bool 是否重叠

@@ -68,12 +68,14 @@ func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program) ([]byte, Font
 		}
 	}
 	bareCFF := len(program) >= 4 && program[0] == 1 && program[1] == 0 && program[2] >= 4 && program[3] >= 1 && program[3] <= 4
+	wrappedCFF := false
 	if source.ProgramType == "Type1C" || source.ProgramType == "CIDFontType0C" || bareCFF {
 		var err error
 		program, _, err = basefont.WrapCFFToOTF(program)
 		if err != nil {
 			return nil, repair, err
 		}
+		wrappedCFF = true
 	}
 	tables, err := basefont.FileTables(program, 0)
 	if err != nil {
@@ -99,7 +101,7 @@ func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program) ([]byte, Font
 		tables["head"] = head[:54]
 		changed = true
 	}
-	if cff := tables["CFF "]; len(cff) != 0 {
+	if cff := tables["CFF "]; len(cff) != 0 && !wrappedCFF {
 		sanitized, err := basefont.SanitizeCFF(cff)
 		if err != nil {
 			return nil, repair, err

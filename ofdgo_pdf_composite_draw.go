@@ -24,6 +24,28 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pdfCompositeImageSampler 将单张图像的逆矩阵、像素视图、蒙版底色与色彩转换器提到像素循环外复用
+type pdfCompositeImageSampler struct {
+	mark         *pdfgo.ImageMark
+	space        *pdfgo.ColorSpace
+	inverse      pdfgo.Matrix
+	process      *pdfgo.ImageProcess
+	source       *pdfgo.ImageComponents
+	bounds       image.Rectangle
+	dx, dy       int
+	fdx, fdy     float64
+	interpolate  bool
+	imageMask    bool
+	maskPattern  bool
+	maskSolid    bool
+	maskColor    [4]float64
+	maskVisible  bool
+	sameSpace    bool
+	srcComps     int
+	converter    pdfgo.ColorConverter
+	cacheColor   *pdfCompositeImageColor
+}
+
 // draw 按原始顺序在当前颜色空间绘制图元及透明组
 // 入参: nodes 图元, pixels 背景与输出像素, space 混合空间
 // 返回: error 几何或颜色错误
@@ -257,6 +279,13 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 			uniform, uniformPoint = true, first
 		}
 	}
+	var imgSampler *pdfCompositeImageSampler
+	if node.image != nil && !region.Empty() {
+		imgSampler, err = c.prepareImageSampler(node.image, space)
+		if err != nil {
+			return err
+		}
+	}
 	var previous, composed pdfCompositePixel
 	var previousValues [4]float64
 	var previousAlpha float64
@@ -304,7 +333,7 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 				if node.image != nil && paint.Shading == nil {
 					point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(x)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
 					var alpha float64
-					_, alpha, err = c.imageColor(node.image, point, space)
+					_, alpha, err = imgSampler.color(point)
 					if imageShape {
 						selectionShape *= alpha
 						shape *= alpha
@@ -322,7 +351,7 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 				if node.image != nil && paint.Mesh != nil {
 					point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(x)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
 					var alpha float64
-					_, alpha, err = c.imageColor(node.image, point, space)
+					_, alpha, err = imgSampler.color(point)
 					if imageShape {
 						selectionShape *= alpha
 					}
@@ -356,7 +385,7 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 				point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(x)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
 				if node.image != nil {
 					var alpha float64
-					values, alpha, err = c.imageColor(node.image, point, space)
+					values, alpha, err = imgSampler.color(point)
 					if nativePaint != nil {
 						values = nativePaint.Values
 					}
@@ -990,36 +1019,31 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 	return result, nil
 }
 
-// imageColor 采样映射后的原始图像分量，插值在源空间内进行
-// 入参: mark 图像, point 页面坐标, space 混合空间
-// 返回: [4]float64 源颜色, float64 图像透明度, error 解码或变换错误
-func (c *pdfCompositor) imageColor(mark *pdfgo.ImageMark, point pdfgo.Point, space *pdfgo.ColorSpace) ([4]float64, float64, error) {
+// prepareImageSampler 在进入像素循环前一次性准备图像采样器，消除热循环内映射查找与闭包分配
+// 入参: mark 图像图元, space 混合空间
+// 返回: *pdfCompositeImageSampler 就绪采样器, error 矩阵、解码或颜色空间错误
+func (c *pdfCompositor) prepareImageSampler(mark *pdfgo.ImageMark, space *pdfgo.ColorSpace) (*pdfCompositeImageSampler, error) {
 	inverse, found := c.cache.imageMatrix[mark]
 	if !found {
 		var ok bool
 		inverse, ok = mark.Matrix.Inverse()
 		if !ok {
-			return [4]float64{}, 0, fmt.Errorf("invalid PDF image matrix")
+			return nil, fmt.Errorf("invalid PDF image matrix")
 		}
 		if c.cache.imageMatrix == nil {
 			c.cache.imageMatrix = make(map[*pdfgo.ImageMark]pdfgo.Matrix)
 		}
 		c.cache.imageMatrix[mark] = inverse
 	}
-	point = inverse.Apply(point)
-	if point.X < 0 || point.X > 1 || point.Y < 0 || point.Y > 1 {
-		return [4]float64{}, 0, nil
-	}
 	process, err := c.cache.imageProcess(c.importer, mark.Image, space, c.softMask)
 	if err != nil {
-		return [4]float64{}, 0, err
+		return nil, err
 	}
 	source := c.cache.images[mark.Image]
 	if process == nil && source == nil {
-		var err error
 		source, err = mark.Image.DecodeComponentsViewContext(c.importer.ctx)
 		if err != nil {
-			return [4]float64{}, 0, err
+			return nil, err
 		}
 		c.cache.images[mark.Image] = source
 	}
@@ -1027,73 +1051,136 @@ func (c *pdfCompositor) imageColor(mark *pdfgo.ImageMark, point pdfgo.Point, spa
 	if process == nil {
 		bounds = source.Rect
 	}
-	x, y := point.X*float64(bounds.Dx())-.5, (1-point.Y)*float64(bounds.Dy())-.5
-	sample := func(x, y int) ([4]float64, float64) {
-		x, y = bounds.Min.X+max(0, min(bounds.Dx()-1, x)), bounds.Min.Y+max(0, min(bounds.Dy()-1, y))
-		if process != nil {
-			return process.ValuesAt(x, y)
-		}
-		return source.ValuesAt(x, y)
+	s := &pdfCompositeImageSampler{
+		mark:        mark,
+		space:       space,
+		inverse:     inverse,
+		process:     process,
+		source:      source,
+		bounds:      bounds,
+		dx:          bounds.Dx(),
+		dy:          bounds.Dy(),
+		fdx:         float64(bounds.Dx()),
+		fdy:         float64(bounds.Dy()),
+		interpolate: mark.Image.Interpolate,
+		imageMask:   mark.Image.ImageMask,
 	}
+	if s.imageMask {
+		fill := mark.Style.Fill
+		if fill.Tiling != nil || fill.Shading != nil {
+			s.maskPattern = true
+		} else if pdfSolidPaint(fill) {
+			color, visible, err := codecpdf.CompositeColor(fill, pdfgo.Point{}, space, mark.Style.RenderingIntent, mark.Style.ColorConversion)
+			if err != nil {
+				return nil, err
+			}
+			s.maskSolid, s.maskColor, s.maskVisible = true, color, visible
+		}
+		return s, nil
+	}
+	if process != nil || space.Equal(source.Space) {
+		s.sameSpace = true
+		return s, nil
+	}
+	s.srcComps = source.Space.Components()
+	color := &c.cache.imageColor
+	if color.mark != mark || color.space != space || color.source != source.Space || color.intent != mark.Style.RenderingIntent || color.conversion != mark.Style.ColorConversion {
+		converter, err := space.PrepareConversion(source.Space, mark.Style.RenderingIntent, mark.Style.ColorConversion)
+		if err != nil {
+			return nil, err
+		}
+		*color = pdfCompositeImageColor{mark: mark, space: space, source: source.Space, intent: mark.Style.RenderingIntent, conversion: mark.Style.ColorConversion, converter: converter}
+	}
+	s.converter = color.converter
+	s.cacheColor = color
+	return s, nil
+}
+
+// sampleAt 按钳位整数坐标采样单像素源分量与不透明度，无闭包逃逸
+// 入参: x 横坐标, y 纵坐标
+// 返回: [4]float64 分量, float64 不透明度
+func (s *pdfCompositeImageSampler) sampleAt(x, y int) ([4]float64, float64) {
+	if x < 0 {
+		x = 0
+	} else if x >= s.dx {
+		x = s.dx - 1
+	}
+	if y < 0 {
+		y = 0
+	} else if y >= s.dy {
+		y = s.dy - 1
+	}
+	sx, sy := s.bounds.Min.X+x, s.bounds.Min.Y+y
+	if s.process != nil {
+		return s.process.ValuesAt(sx, sy)
+	}
+	return s.source.ValuesAt(sx, sy)
+}
+
+// color 采样映射后的原始图像分量并按需转换至混合空间
+// 入参: point 页面坐标
+// 返回: [4]float64 源颜色, float64 图像透明度, error 变换错误
+func (s *pdfCompositeImageSampler) color(point pdfgo.Point) ([4]float64, float64, error) {
+	uv := s.inverse.Apply(point)
+	if uv.X < 0 || uv.X > 1 || uv.Y < 0 || uv.Y > 1 {
+		return [4]float64{}, 0, nil
+	}
+	x, y := uv.X*s.fdx-.5, (1-uv.Y)*s.fdy-.5
 	var values [4]float64
 	var alpha float64
-	if mark.Image.Interpolate {
+	if s.interpolate {
 		ix, iy := int(math.Floor(x)), int(math.Floor(y))
 		fx, fy := x-float64(ix), y-float64(iy)
-		for j := 0; j < 2; j++ {
-			for i := 0; i < 2; i++ {
-				weight := (1 - fx) * (1 - fy)
-				if i == 1 {
-					weight = fx * (1 - fy)
-				}
-				if j == 1 {
-					weight = (1 - fx) * fy
-					if i == 1 {
-						weight = fx * fy
-					}
-				}
-				v, a := sample(ix+i, iy+j)
-				alpha += a * weight
-				for k := range values {
-					values[k] += v[k] * a * weight
-				}
-			}
-		}
+		w00 := (1 - fx) * (1 - fy)
+		w10 := fx * (1 - fy)
+		w01 := (1 - fx) * fy
+		w11 := fx * fy
+		v00, a00 := s.sampleAt(ix, iy)
+		v10, a10 := s.sampleAt(ix+1, iy)
+		v01, a01 := s.sampleAt(ix, iy+1)
+		v11, a11 := s.sampleAt(ix+1, iy+1)
+		aw00, aw10, aw01, aw11 := a00*w00, a10*w10, a01*w01, a11*w11
+		alpha = aw00 + aw10 + aw01 + aw11
 		if alpha != 0 {
+			invA := 1 / alpha
 			for k := range values {
-				values[k] = math.Max(0, math.Min(1, values[k]/alpha))
+				v := (v00[k]*aw00 + v10[k]*aw10 + v01[k]*aw01 + v11[k]*aw11) * invA
+				if v < 0 {
+					v = 0
+				} else if v > 1 {
+					v = 1
+				}
+				values[k] = v
 			}
 		}
 	} else {
-		values, alpha = sample(int(math.Floor(x+.5)), int(math.Floor(y+.5)))
+		values, alpha = s.sampleAt(int(math.Floor(x+.5)), int(math.Floor(y+.5)))
 	}
-	if mark.Image.ImageMask {
-		if mark.Style.Fill.Tiling != nil || mark.Style.Fill.Shading != nil {
+	if s.imageMask {
+		if s.maskPattern {
 			return [4]float64{}, alpha * (1 - values[0]), nil
 		}
-		color, visible, err := codecpdf.CompositeColor(mark.Style.Fill, mark.Matrix.Apply(point), space, mark.Style.RenderingIntent, mark.Style.ColorConversion)
+		if s.maskSolid {
+			if !s.maskVisible {
+				return s.maskColor, 0, nil
+			}
+			return s.maskColor, alpha * (1 - values[0]), nil
+		}
+		color, visible, err := codecpdf.CompositeColor(s.mark.Style.Fill, point, s.space, s.mark.Style.RenderingIntent, s.mark.Style.ColorConversion)
 		if !visible {
 			return color, 0, err
 		}
 		return color, alpha * (1 - values[0]), err
 	}
-	if process != nil || space.Equal(source.Space) {
+	if s.sameSpace {
 		return values, alpha, nil
 	}
-	color := &c.cache.imageColor
-	if color.mark != mark || color.space != space || color.source != source.Space || color.intent != mark.Style.RenderingIntent || color.conversion != mark.Style.ColorConversion {
-		converter, err := space.PrepareConversion(source.Space, mark.Style.RenderingIntent, mark.Style.ColorConversion)
-		if err != nil {
-			return [4]float64{}, alpha, err
-		}
-		*color = pdfCompositeImageColor{mark: mark, space: space, source: source.Space, intent: mark.Style.RenderingIntent, conversion: mark.Style.ColorConversion, converter: converter}
+	if s.cacheColor.ready && s.cacheColor.input == values {
+		return s.cacheColor.output, alpha, nil
 	}
-	if color.ready && color.input == values {
-		return color.output, alpha, nil
-	}
-	converted, err := color.converter.Convert(values[:source.Space.Components()])
+	converted, err := s.converter.Convert(values[:s.srcComps])
 	if err == nil {
-		color.input, color.output, color.ready = values, converted, true
+		s.cacheColor.input, s.cacheColor.output, s.cacheColor.ready = values, converted, true
 	}
 	return converted, alpha, err
 }

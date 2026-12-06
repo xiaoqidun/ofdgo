@@ -742,7 +742,9 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	mode := textPosGlyphsOnly
 	if c.textOnly && c.renderer.textContentOnly {
 		mode = textPosContentOnly
-	} else if c.textOnly || c.measure || needText {
+	} else if c.textOnly || (c.measure && !c.contours) {
+		mode = textPosMetricsOnly
+	} else if c.measure || needText {
 		mode = textPosFull
 	}
 	positioned, err := c.renderer.positionText(object, state, mode)

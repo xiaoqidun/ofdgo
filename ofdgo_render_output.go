@@ -27,7 +27,6 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
-	"image/png"
 	"io"
 	"maps"
 	"slices"
@@ -36,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xiaoqidun/gfxgo"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -45,6 +45,9 @@ const xmpNamespace = "http://ns.adobe.com/xap/1.0/"
 
 // creatorXMP 记录独立导出文件的制作软件
 const creatorXMP = `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="` + xmpNamespace + `"><xmp:CreatorTool>` + ofdCreator + `</xmp:CreatorTool></rdf:Description></rdf:RDF>`
+
+// pngSingleWorkerKey 标记外层已启用多页并发，避免PNG条带编码重复抢占CPU核心
+type pngSingleWorkerKey struct{}
 
 // imageMetadataWriter 在图像固定头之后插入元数据，不缓存图像主体
 type imageMetadataWriter struct {
@@ -429,6 +432,63 @@ func (r *Renderer) RenderToImageContext(ctx context.Context, page *PageContent) 
 	return img, err
 }
 
+// renderToImagePooled 内部渲染单页为光栅图并在支持时借用池化RGBA画布，调用方用毕须执行归还回调
+// 入参: ctx 取消Context, page 页面内容
+// 返回: image.Image 图像对象, func() 归还回调, error 渲染或取消错误
+func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (image.Image, func(), error) {
+	if r == nil {
+		return nil, nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, nil, fmt.Errorf("page is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := r.compatibility.Validate(); err != nil {
+		return nil, nil, err
+	}
+	if r.backends.Raster == nil {
+		return nil, nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
+	}
+	_, hasReuse := r.backends.Raster.(RasterSceneReuseBackend)
+	_, hasScene := r.backends.Raster.(RasterSceneBackend)
+	if !hasReuse && !hasScene {
+		img, err := r.RenderToImageContext(ctx, page)
+		return img, func() {}, err
+	}
+	scene, err := r.PreparePageContext(ctx, page)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ps, ok := scene.(rasterPooledScene); ok {
+		img, release, err := ps.renderPooledContext(ctx)
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			if release != nil {
+				release()
+			}
+			return nil, nil, cancelErr
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		return img, release, nil
+	}
+	var img image.Image
+	if cs, ok := scene.(rasterContextScene); ok {
+		img, err = cs.renderContext(ctx)
+	} else {
+		img, err = scene.Render()
+	}
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return nil, nil, cancelErr
+	}
+	return img, func() {}, err
+}
+
 // RenderToPNG 渲染为PNG，像素尺寸由DPI决定
 // 入参: page 页面内容, writer 输出流
 // 返回: error 渲染、写入或取消错误
@@ -463,11 +523,31 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	}
 	var written int64
 	writer = convertWriter{ctx: ctx, writer: writer, count: &written}
-	img, err := r.RenderToImageContext(ctx, page)
+	img, release, err := r.renderToImagePooled(ctx, page)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pngWorkers := 0
+	if ctx.Value(pngSingleWorkerKey{}) != nil {
+		pngWorkers = 1
+	}
+	pngOpts := gfxgo.PNGEncodeOptions{
+		CompressionLevel: 5,
+		Workers:          pngWorkers,
+		TextChunks:       []gfxgo.PNGTextChunk{{Keyword: "Software", Text: ofdCreator}},
+	}
+	if r.compression.Mode == CompressionUnchanged {
+		return gfxgo.EncodePNGContext(ctx, writer, img, pngOpts)
+	}
+	optimized, err := pdfgo.OptimizeImageFromPixels(ctx, img, r.compression.pdfOptions())
+	if errors.Is(err, io.ErrShortBuffer) {
+		return gfxgo.EncodePNGContext(ctx, writer, img, pngOpts)
+	}
+	if err != nil {
 		return err
 	}
 	text := []byte("Software\x00" + ofdCreator)
@@ -476,16 +556,6 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	copy(chunk[4:], "tEXt")
 	copy(chunk[8:], text)
 	binary.BigEndian.PutUint32(chunk[len(chunk)-4:], crc32.ChecksumIEEE(chunk[4:len(chunk)-4]))
-	if r.compression.Mode == CompressionUnchanged {
-		return png.Encode(&imageMetadataWriter{writer: writer, skip: 33, data: chunk}, img)
-	}
-	optimized, err := pdfgo.OptimizeImageFromPixels(ctx, img, r.compression.pdfOptions())
-	if errors.Is(err, io.ErrShortBuffer) {
-		return png.Encode(&imageMetadataWriter{writer: writer, skip: 33, data: chunk}, img)
-	}
-	if err != nil {
-		return err
-	}
 	_, err = io.Copy(&imageMetadataWriter{writer: writer, skip: 33, data: chunk}, bytes.NewReader(optimized))
 	return err
 }
@@ -524,10 +594,11 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 	}
 	var written int64
 	writer = convertWriter{ctx: ctx, writer: writer, count: &written}
-	img, err := r.RenderToImageContext(ctx, page)
+	img, release, err := r.renderToImagePooled(ctx, page)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -778,7 +849,11 @@ func (r *Renderer) renderPagesParallel(ctx context.Context, indices []int, forma
 					}
 					acquired = true
 				}
-				if renderErr := w.render(runCtx, page, &task.buf); renderErr != nil {
+				renderCtx := runCtx
+				if workers > 1 {
+					renderCtx = context.WithValue(runCtx, pngSingleWorkerKey{}, struct{}{})
+				}
+				if renderErr := w.render(renderCtx, page, &task.buf); renderErr != nil {
 					task.err = fmt.Errorf("failed to export page %d: %w", task.index+1, renderErr)
 				}
 				if acquired {

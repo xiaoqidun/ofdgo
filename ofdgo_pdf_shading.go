@@ -1094,6 +1094,14 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 		return values, true, false, nil
 	}
 	isImageNode := node != nil && node.image != nil
+	var imgSampler *pdfCompositeImageSampler
+	if isImageNode {
+		var err error
+		imgSampler, err = c.prepareImageSampler(node.image, space)
+		if err != nil {
+			return nil, err
+		}
+	}
 	extendBoth := paint.Axial != nil && paint.Axial.Extend == [2]bool{true, true}
 	pixels := make([]pdfShadingPixel, c.width*c.height)
 	evalSupersample := func(x, y int, pixel *pdfShadingPixel) error {
@@ -1119,8 +1127,8 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 				if outBounds || !ok {
 					continue
 				}
-				if isImageNode {
-					_, alpha, err := c.imageColor(node.image, pagePoint, space)
+				if imgSampler != nil {
+					_, alpha, err := imgSampler.color(pagePoint)
 					if err != nil {
 						return err
 					}

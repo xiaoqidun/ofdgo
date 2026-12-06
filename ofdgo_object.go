@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"encoding/xml"
 	"fmt"
-	"io"
 	"iter"
 	"slices"
 	"strconv"
@@ -35,17 +34,26 @@ type graphicObjectTarget struct {
 	stack     []string
 }
 
-// graphicAttributeTokens 提供图形节点的起止令牌，仅用于解码无命名空间属性
-type graphicAttributeTokens struct {
-	start xml.StartElement
-	step  int
+// parseXMLFloat 解析XML浮点属性，语义与标准库encoding/xml保持一致
+// 入参: raw 属性原文
+// 返回: float64 浮点值, error 语法错误
+func parseXMLFloat(raw string) (float64, error) {
+	return strconv.ParseFloat(strings.TrimSpace(raw), 64)
 }
 
-// decodeGraphicAttributes 按结构字段解析图形属性，忽略带命名空间的扩展属性
-// 入参: start 起始节点, value 不含自身解码方法的接收结构
-// 返回: error 解码错误
-func decodeGraphicAttributes(start xml.StartElement, value any) error {
-	return xml.NewTokenDecoder(&graphicAttributeTokens{start: ofdXMLStart(start)}).Decode(value)
+// parseXMLInt 解析XML整数属性，语义与标准库encoding/xml保持一致
+// 入参: raw 属性原文
+// 返回: int 整数值, error 语法错误
+func parseXMLInt(raw string) (int, error) {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 0)
+	return int(v), err
+}
+
+// parseXMLBool 解析XML布尔属性，语义与标准库encoding/xml保持一致
+// 入参: raw 属性原文
+// 返回: bool 布尔值, error 语法错误
+func parseXMLBool(raw string) (bool, error) {
+	return strconv.ParseBool(strings.TrimSpace(raw))
 }
 
 // decodeGraphicObject 解析图形对象
@@ -245,20 +253,75 @@ func (area *ClipArea) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error
 // 入参: d XML解码器, start 起始节点
 // 返回: error 错误信息
 func (p *PathObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	type plain PathObject
-	var value plain
-	if err := decodeGraphicAttributes(start, &value); err != nil {
-		return err
-	}
-	*p = PathObject(value)
-	for _, attr := range ofdXMLStart(start).Attr {
+	*p = PathObject{}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
 		switch attr.Name.Local {
+		case "ID":
+			p.ID = attr.Value
+		case "Name":
+			p.Name = attr.Value
+		case "Boundary":
+			p.Boundary = attr.Value
+		case "DrawParam":
+			p.DrawParam = attr.Value
 		case "LineWidth":
-			p.LineWidthSet = p.LineWidth == 0
-		case "MiterLimit":
-			p.MiterLimitSet = p.MiterLimit == 0
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			p.LineWidth = v
+			p.LineWidthSet = v == 0
+		case "Join":
+			p.Join = attr.Value
+		case "Cap":
+			p.Cap = attr.Value
+		case "DashOffset":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			p.DashOffset = &v
 		case "DashPattern":
-			p.DashPatternSet = p.DashPattern == ""
+			p.DashPattern = attr.Value
+			p.DashPatternSet = attr.Value == ""
+		case "MiterLimit":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			p.MiterLimit = v
+			p.MiterLimitSet = v == 0
+		case "CTM":
+			p.CTM = attr.Value
+		case "Alpha":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			p.Alpha = &v
+		case "Visible":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			p.Visible = &v
+		case "Stroke":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			p.Stroke = &v
+		case "Fill":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			p.Fill = &v
+		case "Rule":
+			p.Rule = attr.Value
 		}
 	}
 	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
@@ -268,7 +331,12 @@ func (p *PathObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error 
 		case "StrokeColor":
 			return d.DecodeElement(&p.StrokeColor, &node)
 		case "AbbreviatedData":
-			return d.DecodeElement(&p.AbbreviatedData, &node)
+			text, err := decodeXMLCharData(d, node)
+			if err != nil {
+				return err
+			}
+			p.AbbreviatedData = text
+			return nil
 		case "Clips":
 			return d.DecodeElement(&p.Clips, &node)
 		case "Actions":
@@ -282,20 +350,67 @@ func (p *PathObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error 
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解码错误
 func (image *ImageObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	type plain ImageObject
-	var value plain
-	if err := decodeGraphicAttributes(start, &value); err != nil {
-		return err
-	}
-	*image = ImageObject(value)
-	for _, attr := range ofdXMLStart(start).Attr {
+	*image = ImageObject{}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
 		switch attr.Name.Local {
+		case "ID":
+			image.ID = attr.Value
+		case "Name":
+			image.Name = attr.Value
+		case "Boundary":
+			image.Boundary = attr.Value
+		case "DrawParam":
+			image.DrawParam = attr.Value
 		case "LineWidth":
-			image.LineWidthSet = image.LineWidth == 0
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			image.LineWidth = v
+			image.LineWidthSet = v == 0
+		case "Cap":
+			image.Cap = attr.Value
+		case "Join":
+			image.Join = attr.Value
 		case "MiterLimit":
-			image.MiterLimitSet = image.MiterLimit == 0
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			image.MiterLimit = v
+			image.MiterLimitSet = v == 0
+		case "DashOffset":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			image.DashOffset = &v
 		case "DashPattern":
-			image.DashPatternSet = image.DashPattern == ""
+			image.DashPattern = attr.Value
+			image.DashPatternSet = attr.Value == ""
+		case "ResourceID":
+			image.ResourceID = attr.Value
+		case "Substitution":
+			image.Substitution = attr.Value
+		case "ImageMask":
+			image.ImageMask = attr.Value
+		case "CTM":
+			image.CTM = attr.Value
+		case "Alpha":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			image.Alpha = &v
+		case "Visible":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			image.Visible = &v
 		}
 	}
 	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
@@ -315,18 +430,84 @@ func (image *ImageObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) e
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解码错误
 func (border *ImageBorder) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	type plain ImageBorder
-	var value plain
-	if err := decodeGraphicAttributes(start, &value); err != nil {
-		return err
+	*border = ImageBorder{}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		switch attr.Name.Local {
+		case "LineWidth":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			border.LineWidth = &v
+		case "HorizonalCornerRadius":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			border.HorizonalCornerRadius = v
+		case "VerticalCornerRadius":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			border.VerticalCornerRadius = v
+		case "DashOffset":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			border.DashOffset = v
+		case "DashPattern":
+			border.DashPattern = attr.Value
+		}
 	}
-	*border = ImageBorder(value)
 	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
 		if node.Name.Local == "BorderColor" {
 			return d.DecodeElement(&border.BorderColor, &node)
 		}
 		return d.Skip()
 	})
+}
+
+// decodeXMLCharData 无反射读取元素内全部字符数据并跳过嵌套子元素直至配对结束标签
+// 入参: d XML解码器, start 元素起始标记
+// 返回: string 字符文本, error 解码错误
+func decodeXMLCharData(d *xml.Decoder, start xml.StartElement) (string, error) {
+	var text strings.Builder
+	var first string
+	hasFirst := false
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return "", err
+		}
+		switch v := tok.(type) {
+		case xml.CharData:
+			if !hasFirst {
+				first = string(v)
+				hasFirst = true
+			} else {
+				if text.Len() == 0 {
+					text.WriteString(first)
+				}
+				text.Write(v)
+			}
+		case xml.StartElement:
+			if err := d.Skip(); err != nil {
+				return "", err
+			}
+		case xml.EndElement:
+			if v.Name == start.Name {
+				if text.Len() > 0 {
+					return text.String(), nil
+				}
+				return first, nil
+			}
+		}
+	}
 }
 
 // UnmarshalXML 解析绘制参数并保留显式实线和零值参数对基础参数的覆盖
@@ -641,19 +822,6 @@ func (c *ShdColor) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		return err
 	}
 	return d.Skip()
-}
-
-// Token 返回起始节点和结束节点，不读取图形子节点
-// 返回: xml.Token XML令牌, error 读取错误
-func (s *graphicAttributeTokens) Token() (xml.Token, error) {
-	s.step++
-	switch s.step {
-	case 1:
-		return s.start, nil
-	case 2:
-		return s.start.End(), nil
-	}
-	return nil, io.EOF
 }
 
 // usesObjectMatrix 判断旧式扩展是否要求裁剪跟随对象变换，标准裁剪以外接矩形为基准

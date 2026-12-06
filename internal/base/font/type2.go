@@ -222,6 +222,12 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 	result := slices.Clone(font.chars)
 	changed := false
 	var stack [48]float64
+	var output bytes.Buffer
+	var arena []byte
+	var ranges [][2]int
+	if matrix != nil {
+		ranges = make([][2]int, len(font.chars))
+	}
 	for gid, program := range font.chars {
 		if len(program) == 0 {
 			if matrix == nil {
@@ -229,25 +235,38 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 			}
 			program = []byte{14}
 		}
+		if matrix == nil {
+			steps := 0
+			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps}
+			if _, err := state.run(program, 0); err != nil {
+				return nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
+			}
+			if !state.changed {
+				continue
+			}
+		}
+		output.Reset()
 		steps := 0
-		state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps}
-		if _, err := state.run(program, 0); err != nil {
-			return nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
-		}
-		if !state.changed && matrix == nil {
-			continue
-		}
-		var output bytes.Buffer
-		steps = 0
-		state = type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: &output}
+		state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: &output}
 		if matrix != nil {
 			state.matrix, state.widthTarget, state.stripHints = matrix, &type2Font{}, true
 		}
 		if _, err := state.run(program, 0); err != nil {
 			return nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
 		}
-		result[gid] = output.Bytes()
+		if ranges != nil {
+			start := len(arena)
+			arena = append(arena, output.Bytes()...)
+			ranges[gid] = [2]int{start, len(arena)}
+		} else {
+			result[gid] = bytes.Clone(output.Bytes())
+		}
 		changed = true
+	}
+	if ranges != nil {
+		for gid, r := range ranges {
+			result[gid] = arena[r[0]:r[1]:r[1]]
+		}
 	}
 	return result, changed, nil
 }

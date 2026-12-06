@@ -1037,6 +1037,14 @@ func (c *pdfCompositor) shadingPattern(pattern *pdfgo.ShadingPattern, node pdfCo
 		return nil, err
 	}
 	defer c.releaseCoverage(coverage)
+	var imgSampler *pdfCompositeImageSampler
+	if nodes[0].image != nil {
+		imgSampler, err = c.prepareImageSampler(nodes[0].image, space)
+		if err != nil {
+			c.releasePixels(result)
+			return nil, err
+		}
+	}
 	step := 25.4 / c.importer.rasterDPI
 	for i := range result {
 		if i%pdfCompositeTileSize == 0 {
@@ -1050,9 +1058,9 @@ func (c *pdfCompositor) shadingPattern(pattern *pdfgo.ShadingPattern, node pdfCo
 			a := baseimage.AlphaAt(coverage, i%c.width, i/c.width)
 			shape = float64(a) / 65535
 		}
-		if nodes[0].image != nil && shape != 0 {
+		if imgSampler != nil && shape != 0 {
 			point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(i%c.width)+.5)*step, Y: c.box.Y + (float64(i/c.width)+.5)*step})
-			_, alpha, err := c.imageColor(nodes[0].image, point, space)
+			_, alpha, err := imgSampler.color(point)
 			if err != nil {
 				c.releasePixels(result)
 				return nil, err

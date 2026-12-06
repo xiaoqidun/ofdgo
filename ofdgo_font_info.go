@@ -327,12 +327,30 @@ func (p *fontUsagePage) decodeObjects(d *xml.Decoder, start xml.StartElement, de
 // 入参: d XML解码器, start 图元起始节点
 // 返回: error 解析错误
 func (o *fontUsageObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	type plain fontUsageObject
-	var value plain
-	if err := decodeGraphicAttributes(start, &value); err != nil {
-		return err
+	*o = fontUsageObject{}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		switch attr.Name.Local {
+		case "Font":
+			o.Font = attr.Value
+		case "DrawParam":
+			o.DrawParam = attr.Value
+		case "Fill":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			o.Fill = &v
+		case "Stroke":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			o.Stroke = &v
+		}
 	}
-	*o = fontUsageObject(value)
 	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
 		switch node.Name.Local {
 		case "FillColor":

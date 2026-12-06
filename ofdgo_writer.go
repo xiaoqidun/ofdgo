@@ -39,6 +39,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"weak"
 
 	"github.com/emmansun/gmsm/sm4"
@@ -132,12 +133,11 @@ type ofdCountingWriter struct {
 
 // ofdXML 使用标准ofd命名空间写出XML
 type ofdXML struct {
-	encoder    *xml.Encoder
+	w          io.Writer
+	buf        bytes.Buffer
 	references *editorReferenceScan
 	ctx        context.Context
 	attrs      ofdAttrs
-	escaped    bytes.Buffer
-	spaces     bytes.Buffer
 	err        error
 }
 
@@ -170,8 +170,10 @@ func NewFileOutput(name string) (Output, error) {
 // 入参: writer 输出流
 // 返回: *ofdXML 编码器
 func newOFDXML(writer io.Writer) *ofdXML {
-	_, err := io.WriteString(writer, xml.Header)
-	return &ofdXML{encoder: xml.NewEncoder(writer), err: err}
+	x := &ofdXML{w: writer}
+	x.buf.Grow(4096)
+	x.buf.WriteString(xml.Header)
+	return x
 }
 
 // parseOwnedTemplateResource 解析托管模板页资源元数据
@@ -940,12 +942,109 @@ func (x *ofdXML) resources(fonts, images []editorResource, spaces []ColorSpace) 
 	x.end("Res")
 }
 
+// flushIfNeeded 当内部缓冲达到阈值时刷写到底层输出流
+func (x *ofdXML) flushIfNeeded() {
+	if x.err == nil && x.buf.Len() >= 16384 {
+		_, x.err = x.w.Write(x.buf.Bytes())
+		x.buf.Reset()
+	}
+}
+
+// writeEscaped 按XML 1.0规范单遍高速转义文本至内部缓冲，escapeSpace为true时同时转义空格
+// 入参: value 原始文本, escapeSpace 是否将空格转为&#x20;
+func (x *ofdXML) writeEscaped(value string, escapeSpace bool) {
+	last := 0
+	for i := 0; i < len(value); {
+		b := value[i]
+		if b < utf8.RuneSelf {
+			var esc string
+			switch b {
+			case '&':
+				esc = "&amp;"
+			case '<':
+				esc = "&lt;"
+			case '>':
+				esc = "&gt;"
+			case '"':
+				esc = "&#34;"
+			case '\'':
+				esc = "&#39;"
+			case '\t':
+				esc = "&#x9;"
+			case '\n':
+				esc = "&#xA;"
+			case '\r':
+				esc = "&#xD;"
+			case ' ':
+				if escapeSpace {
+					esc = "&#x20;"
+				}
+			default:
+				if b < 0x20 {
+					esc = "\uFFFD"
+				}
+			}
+			if esc != "" {
+				if i > last {
+					x.buf.WriteString(value[last:i])
+				}
+				x.buf.WriteString(esc)
+				last = i + 1
+			}
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(value[i:])
+		if (r == utf8.RuneError && width == 1) || r == 0xFFFE || r == 0xFFFF {
+			if i > last {
+				x.buf.WriteString(value[last:i])
+			}
+			x.buf.WriteString("\uFFFD")
+			last = i + width
+		}
+		i += width
+	}
+	if last < len(value) {
+		x.buf.WriteString(value[last:])
+	}
+}
+
 // token 写入XML标记并保留首个错误
 // 入参: token XML标记
 func (x *ofdXML) token(token xml.Token) {
-	if x.checkContext() {
-		x.err = x.encoder.EncodeToken(token)
-		x.referenceToken(token)
+	if !x.checkContext() {
+		return
+	}
+	switch v := token.(type) {
+	case xml.StartElement:
+		x.buf.WriteByte('<')
+		x.buf.WriteString(v.Name.Local)
+		for _, attr := range v.Attr {
+			x.buf.WriteByte(' ')
+			x.buf.WriteString(attr.Name.Local)
+			x.buf.WriteString(`="`)
+			x.writeEscaped(attr.Value, false)
+			x.buf.WriteByte('"')
+		}
+		x.buf.WriteByte('>')
+		x.flushIfNeeded()
+		if x.references != nil {
+			x.referenceToken(v)
+		}
+	case xml.EndElement:
+		x.buf.WriteString("</")
+		x.buf.WriteString(v.Name.Local)
+		x.buf.WriteByte('>')
+		x.flushIfNeeded()
+		if x.references != nil {
+			x.referenceToken(v)
+		}
+	case xml.CharData:
+		x.writeEscaped(string(v), false)
+		x.flushIfNeeded()
+		if x.references != nil {
+			x.referenceToken(v)
+		}
 	}
 }
 
@@ -968,21 +1067,59 @@ func (x *ofdXML) root(name string, attrs ofdAttrs) {
 // start 写入节点起始标记
 // 入参: name 节点名, attrs 属性
 func (x *ofdXML) start(name string, attrs ofdAttrs) {
-	x.token(xml.StartElement{Name: xml.Name{Local: "ofd:" + name}, Attr: attrs})
+	if !x.checkContext() {
+		return
+	}
+	x.buf.WriteString("<ofd:")
+	x.buf.WriteString(name)
+	for _, attr := range attrs {
+		x.buf.WriteByte(' ')
+		x.buf.WriteString(attr.Name.Local)
+		x.buf.WriteString(`="`)
+		x.writeEscaped(attr.Value, false)
+		x.buf.WriteByte('"')
+	}
+	x.buf.WriteByte('>')
+	x.flushIfNeeded()
+	if x.references != nil {
+		x.referenceToken(xml.StartElement{Name: xml.Name{Local: "ofd:" + name}, Attr: attrs})
+	}
 }
 
 // end 写入节点结束标记
 // 入参: name 节点名
 func (x *ofdXML) end(name string) {
-	x.token(xml.EndElement{Name: xml.Name{Local: "ofd:" + name}})
+	if !x.checkContext() {
+		return
+	}
+	x.buf.WriteString("</ofd:")
+	x.buf.WriteString(name)
+	x.buf.WriteByte('>')
+	x.flushIfNeeded()
+	if x.references != nil {
+		x.referenceToken(xml.EndElement{Name: xml.Name{Local: "ofd:" + name}})
+	}
 }
 
 // text 写入文本节点
 // 入参: name 节点名, value 文本
 func (x *ofdXML) text(name, value string) {
-	x.start(name, nil)
-	x.token(xml.CharData(value))
-	x.end(name)
+	if !x.checkContext() {
+		return
+	}
+	x.buf.WriteString("<ofd:")
+	x.buf.WriteString(name)
+	x.buf.WriteByte('>')
+	x.writeEscaped(value, false)
+	x.buf.WriteString("</ofd:")
+	x.buf.WriteString(name)
+	x.buf.WriteByte('>')
+	x.flushIfNeeded()
+	if x.references != nil {
+		x.referenceToken(xml.StartElement{Name: xml.Name{Local: "ofd:" + name}})
+		x.referenceToken(xml.CharData(value))
+		x.referenceToken(xml.EndElement{Name: xml.Name{Local: "ofd:" + name}})
+	}
 }
 
 // finish 完成XML输出
@@ -991,7 +1128,11 @@ func (x *ofdXML) finish() error {
 	if !x.checkContext() {
 		return x.err
 	}
-	return x.encoder.Close()
+	if x.buf.Len() > 0 {
+		_, x.err = x.w.Write(x.buf.Bytes())
+		x.buf.Reset()
+	}
+	return x.err
 }
 
 // object 按OFD规定顺序写出基本对象
@@ -1304,32 +1445,23 @@ func (x *ofdXML) textCode(value string, attrs ofdAttrs) {
 		return
 	}
 	value = textCodeXMLValue(value)
-	x.escaped.Reset()
-	if x.err = xml.EscapeText(&x.escaped, []byte(value)); x.err != nil {
-		return
+	x.buf.WriteString("<ofd:TextCode")
+	for _, attr := range attrs {
+		x.buf.WriteByte(' ')
+		x.buf.WriteString(attr.Name.Local)
+		x.buf.WriteString(`="`)
+		x.writeEscaped(attr.Value, false)
+		x.buf.WriteByte('"')
 	}
-	data := x.escaped.Bytes()
-	if next := bytes.IndexByte(data, ' '); next >= 0 {
-		x.spaces.Reset()
-		for replaced := 0; next >= 0; replaced++ {
-			if replaced&255 == 0 && !x.checkContext() {
-				return
-			}
-			x.spaces.Write(data[:next])
-			x.spaces.WriteString("&#x20;")
-			data = data[next+1:]
-			next = bytes.IndexByte(data, ' ')
-		}
-		x.spaces.Write(data)
-		data = x.spaces.Bytes()
+	x.buf.WriteByte('>')
+	x.writeEscaped(value, true)
+	x.buf.WriteString("</ofd:TextCode>")
+	x.flushIfNeeded()
+	if x.references != nil {
+		x.referenceToken(xml.StartElement{Name: xml.Name{Local: "ofd:TextCode"}, Attr: attrs})
+		x.referenceToken(xml.CharData(value))
+		x.referenceToken(xml.EndElement{Name: xml.Name{Local: "ofd:TextCode"}})
 	}
-	content := struct {
-		Text []byte `xml:",innerxml"`
-	}{Text: data}
-	x.err = x.encoder.EncodeElement(content, xml.StartElement{Name: xml.Name{Local: "ofd:TextCode"}, Attr: attrs})
-	x.referenceToken(xml.StartElement{Name: xml.Name{Local: "ofd:TextCode"}, Attr: attrs})
-	x.referenceToken(xml.CharData(value))
-	x.referenceToken(xml.EndElement{Name: xml.Name{Local: "ofd:TextCode"}})
 }
 
 // color 写出纯色、渐变和图案，保留颜色空间与透明度
@@ -1839,7 +1971,7 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 			if subset, ok := fonts[name]; ok {
 				data = subset
 			}
-			parts[name] = data
+			parts[name] = bytes.Clone(data)
 			return nil
 		}, progress)
 		if err != nil {
@@ -2217,6 +2349,7 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 		}
 	}
 	if includePages && !skipPageEntries {
+		var pageBuf bytes.Buffer
 		for i, page := range e.pages {
 			if err := progress.report("pages", i, len(e.pages)); err != nil {
 				return err
@@ -2225,11 +2358,24 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 			if len(e.origins) == 0 {
 				data := previews[page.ID]
 				if data == nil {
-					data, err = encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(page) })
-					if err != nil {
-						return err
-					}
-					if previews != nil {
+					if previews == nil {
+						if pageBuf.Cap() > editorStreamPageBufferLimit {
+							pageBuf = bytes.Buffer{}
+						} else {
+							pageBuf.Reset()
+						}
+						x := newOFDXML(&pageBuf)
+						x.ctx = ctx
+						x.page(page)
+						if err := x.finish(); err != nil {
+							return err
+						}
+						data = pageBuf.Bytes()
+					} else {
+						data, err = encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(page) })
+						if err != nil {
+							return err
+						}
 						previews[page.ID] = data
 					}
 				}

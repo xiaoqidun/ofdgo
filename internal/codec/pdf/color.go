@@ -345,6 +345,40 @@ func validateCompositePixel(pixel CompositePixel, components int, checkShapeEffe
 	return nil
 }
 
+// compositePixelSame 按有效通道内联比较两个合成像素，避免通用大结构体逐字节比较
+// 入参: a 左像素, b 右像素, n 有效通道数
+// 返回: bool 是否一致
+func compositePixelSame(a, b CompositePixel, n int) bool {
+	if a.Alpha != b.Alpha || a.Effect != b.Effect || a.Shape != b.Shape {
+		return false
+	}
+	for k := range n {
+		if a.Values[k] != b.Values[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// compositePixelValidFast 快速检查像素标量及有效分量是否处于合法范围
+// 入参: p 目标像素, n 有效通道数
+// 返回: bool 是否合法
+func compositePixelValidFast(p CompositePixel, n int) bool {
+	if !(p.Alpha >= 0 && p.Alpha <= 1 && p.Effect >= 0 && p.Effect <= 1 && p.Shape >= 0 && p.Shape <= 1) {
+		return false
+	}
+	if p.Alpha == 0 {
+		return true
+	}
+	for k := range n {
+		v := p.Values[k]
+		if !(v >= 0 && v <= 1) {
+			return false
+		}
+	}
+	return true
+}
+
 // CompositeGroupRegion 在组覆盖区域合成像素，保留原栅格及形状贡献
 // 入参: ctx 取消上下文, pixels 父组输出, initial 初始背景, result 组结果, stride 行跨度, region 覆盖区域, space 组空间, parent 父空间, opacity 组不透明度, mask 蒙版, mode 混合模式, intent 渲染意图, conversion 设备转换函数
 // 返回: error 缓冲、区域、颜色或混合错误
@@ -388,19 +422,24 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 				alpha *= mask[i]
 			}
 			pixel := &result[i]
-			if ready && pixels[i] == previous && initial[i] == previousInitial && *pixel == previousResult && alpha == previousAlpha {
+			cur := pixels[i]
+			init := initial[i]
+			if pixel.Effect == 0 && pixel.Shape == 0 && pixel.Alpha == 0 && init.Alpha == 0 && alpha >= 0 && alpha <= 1 && compositePixelValidFast(cur, parentComponents) {
+				continue
+			}
+			if ready && alpha == previousAlpha && compositePixelSame(*pixel, previousResult, components) && compositePixelSame(cur, previous, parentComponents) && compositePixelSame(init, previousInitial, components) {
 				pixels[i] = composed
 				continue
 			}
-			previous, previousInitial, previousResult, previousAlpha = pixels[i], initial[i], *pixel, alpha
+			previous, previousInitial, previousResult, previousAlpha = cur, init, *pixel, alpha
 			target.Values = pixels[i].Values[:parentComponents]
-			target.Alpha = pixels[i].Alpha
-			target.Shape = pixels[i].Shape
-			target.Effect = pixels[i].Effect
-			initPixel := pdfgo.ColorantPixel{Values: initial[i].Values[:components], Alpha: initial[i].Alpha, Shape: initial[i].Shape, Effect: initial[i].Effect}
+			target.Alpha = cur.Alpha
+			target.Shape = cur.Shape
+			target.Effect = cur.Effect
+			initPixel := pdfgo.ColorantPixel{Values: initial[i].Values[:components], Alpha: init.Alpha, Shape: init.Shape, Effect: init.Effect}
 			resPixel := pdfgo.ColorantPixel{Values: pixel.Values[:components], Alpha: pixel.Alpha, Shape: pixel.Shape, Effect: pixel.Effect}
-			if !sameSpace && initial[i].Alpha != 0 {
-				if err := validateCompositePixel(initial[i], components, false); err != nil {
+			if !sameSpace && init.Alpha != 0 {
+				if err := validateCompositePixel(init, components, false); err != nil {
 					return err
 				}
 				if err := validateCompositePixel(*pixel, components, true); err != nil {
@@ -415,7 +454,7 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 						if pixel.Alpha != 0 {
 							rp = pixel.Values[k] * pixel.Alpha
 						}
-						v := (rp - initial[i].Values[k]*initial[i].Alpha*(1-pixel.Effect)) / pixel.Effect
+						v := (rp - init.Values[k]*init.Alpha*(1-pixel.Effect)) / pixel.Effect
 						if v < 0 {
 							v = 0
 						} else if v > 1 {

@@ -87,7 +87,8 @@ func (s *editorPageStager) encode(editor *Editor, page PageContent, references *
 		s.compressor.Reset(&data)
 	}
 	output := editorPageEncoding{writer: s.compressor}
-	x := &ofdXML{encoder: xml.NewEncoder(&output), references: references}
+	x := &ofdXML{w: &output, references: references}
+	x.buf.Grow(4096)
 	if editor.output != nil {
 		x.ctx = editor.output.ctx
 	}

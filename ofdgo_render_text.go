@@ -23,11 +23,12 @@ import (
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
-// 文字定位模式：完整度量与字形、仅绘制字形、仅提取原文
+// 文字定位模式：完整度量与字形、仅绘制字形、仅提取原文、仅计算度量与选区
 const (
 	textPosFull textPositionMode = iota
 	textPosGlyphsOnly
 	textPosContentOnly
+	textPosMetricsOnly
 )
 
 // textPositionMode 控制文字定位是否计算字符包围盒和选区跨度
@@ -140,6 +141,105 @@ func (r *Renderer) PositionText(object TextObject, state RenderState) (*Position
 	return r.positionText(object, state, textPosFull)
 }
 
+// transformGlyphInto 将不含椭圆弧的字形轮廓原地变换写入预分配切片，减少逐字堆分配
+// 入参: dst 预分配目标切片, path 原始字形轮廓, m 仿射变换矩阵
+// 返回: GeometryPath 变换后的轮廓, bool 是否完成原地变换
+func transformGlyphInto(dst []GeometrySegment, path GeometryPath, m Matrix) (GeometryPath, bool) {
+	if len(path) == 0 {
+		return nil, true
+	}
+	for i, s := range path {
+		switch s.Verb {
+		case GeometryMove, GeometryLine:
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: s.Verb, End: Point{X: ex, Y: ey}}
+		case GeometryQuad:
+			c1x, c1y := m.Transform(s.Control1.X, s.Control1.Y)
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: GeometryQuad, Control1: Point{X: c1x, Y: c1y}, End: Point{X: ex, Y: ey}}
+		case GeometryCubic:
+			c1x, c1y := m.Transform(s.Control1.X, s.Control1.Y)
+			c2x, c2y := m.Transform(s.Control2.X, s.Control2.Y)
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: GeometryCubic, Control1: Point{X: c1x, Y: c1y}, Control2: Point{X: c2x, Y: c2y}, End: Point{X: ex, Y: ey}}
+		case GeometryClose:
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: GeometryClose, End: Point{X: ex, Y: ey}}
+		default:
+			return nil, false
+		}
+	}
+	return GeometryPath(dst[:len(path):len(path)]), true
+}
+
+// clipConvQuadByRect 使用栈上Sutherland-Hodgman精确裁剪凸四边形与轴对齐矩形并返回交集顶点
+// 入参: quad 四个顶点, rect 裁剪矩形
+// 返回: [8]Point 交集顶点缓冲, int 有效顶点数
+func clipConvQuadByRect(quad [4]Point, rect Box) ([8]Point, int) {
+	var bufA, bufB [8]Point
+	copy(bufA[:4], quad[:])
+	n := 4
+	rx0, ry0, rx1, ry1 := rect.X, rect.Y, rect.X+rect.W, rect.Y+rect.H
+	clipEdge := func(src *[8]Point, count int, dst *[8]Point, side int) int {
+		if count == 0 {
+			return 0
+		}
+		out := 0
+		prev := src[count-1]
+		inside := func(p Point) bool {
+			switch side {
+			case 0:
+				return p.X >= rx0
+			case 1:
+				return p.X <= rx1
+			case 2:
+				return p.Y >= ry0
+			default:
+				return p.Y <= ry1
+			}
+		}
+		intersect := func(a, b Point) Point {
+			switch side {
+			case 0:
+				t := (rx0 - a.X) / (b.X - a.X)
+				return Point{X: rx0, Y: a.Y + t*(b.Y-a.Y)}
+			case 1:
+				t := (rx1 - a.X) / (b.X - a.X)
+				return Point{X: rx1, Y: a.Y + t*(b.Y-a.Y)}
+			case 2:
+				t := (ry0 - a.Y) / (b.Y - a.Y)
+				return Point{X: a.X + t*(b.X-a.X), Y: ry0}
+			default:
+				t := (ry1 - a.Y) / (b.Y - a.Y)
+				return Point{X: a.X + t*(b.X-a.X), Y: ry1}
+			}
+		}
+		prevIn := inside(prev)
+		for i := range count {
+			cur := src[i]
+			curIn := inside(cur)
+			if curIn {
+				if !prevIn {
+					dst[out] = intersect(prev, cur)
+					out++
+				}
+				dst[out] = cur
+				out++
+			} else if prevIn {
+				dst[out] = intersect(prev, cur)
+				out++
+			}
+			prev, prevIn = cur, curIn
+		}
+		return out
+	}
+	n = clipEdge(&bufA, n, &bufB, 0)
+	n = clipEdge(&bufB, n, &bufA, 1)
+	n = clipEdge(&bufA, n, &bufB, 2)
+	n = clipEdge(&bufB, n, &bufA, 3)
+	return bufA, n
+}
+
 // positionText 提取原文，按需计算字形轮廓与搜索范围
 // 入参: object 文字对象, state 继承状态, mode 定位模式
 // 返回: *PositionedText 定位结果, error 字体或几何错误
@@ -151,7 +251,8 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	effectiveObj := object
 	effectiveObj.Size = size
 	result := &PositionedText{}
-	needMetrics := mode == textPosFull
+	needMetrics := mode == textPosFull || mode == textPosMetricsOnly
+	needGlyphs := mode == textPosFull || mode == textPosGlyphsOnly
 	if mode != textPosGlyphsOnly {
 		result.Run = TextRun{ID: object.ID, Text: effectiveObj.Text()}
 		if needMetrics {
@@ -263,6 +364,17 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	if needMetrics {
 		lines = newTextLineScanner(effectiveObj)
 	}
+	var clipRect Box
+	clipIsRect := false
+	if isDefaultGeom && result.Clip != nil && len(*result.Clip) > 0 {
+		clipRect, clipIsRect = geometryRectangleBounds(*result.Clip)
+	}
+	clipEmpty := result.Clip != nil && len(*result.Clip) == 0
+	var glyphBoundsProvider FontGlyphBounds
+	if isDefaultGeom && !bold && !italic {
+		glyphBoundsProvider, _ = metrics.(FontGlyphBounds)
+	}
+	var scratchPlaced []GeometrySegment
 	for _, code := range object.TextCode {
 		if needMetrics && lines.next(code) {
 			textOffset++
@@ -317,7 +429,20 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		if err != nil {
 			return nil, err
 		}
-		result.Glyphs = slices.Grow(result.Glyphs, len(ids))
+		var segArena []GeometrySegment
+		segOff := 0
+		if needGlyphs {
+			result.Glyphs = slices.Grow(result.Glyphs, len(ids))
+			if isDefaultGeom && !bold && (!italic || inlineItalic) {
+				totalSegs := 0
+				for _, p := range paths {
+					totalSegs += len(p)
+				}
+				if totalSegs > 0 {
+					segArena = make([]GeometrySegment, totalSegs)
+				}
+			}
+		}
 		positioner := NewTextPositioner(code, object.ReadDirection)
 		for i, gid := range ids {
 			if i%64 == 0 && r.pageContext != nil {
@@ -361,40 +486,119 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 			}
 			x, y := matrix.Transform(origin.X, origin.Y)
 			transform := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d, e: x, f: y}
-			placed, err := geometry.Transform(path, transform)
-			if err != nil {
-				return nil, err
-			}
 			if !needMetrics {
+				var placed GeometryPath
+				if segArena != nil && segOff+len(path) <= len(segArena) {
+					var ok bool
+					if placed, ok = transformGlyphInto(segArena[segOff:segOff+len(path)], path, transform); ok {
+						segOff += len(path)
+					} else {
+						placed, err = geometry.Transform(path, transform)
+					}
+				} else {
+					placed, err = geometry.Transform(path, transform)
+				}
+				if err != nil {
+					return nil, err
+				}
 				result.Glyphs = append(result.Glyphs, PositionedGlyph{Path: placed})
 				continue
 			}
 			width := float64(metrics.GlyphAdvance(gid)) * unit
 			bounds := Box{Y: -float64(ascent) * unit, W: width, H: (float64(ascent) + float64(descent)) * unit}
+			var shape Box
 			if len(path) > 0 {
-				shape, err := geometry.Bounds(path)
+				if glyphBoundsProvider != nil {
+					shape, err = glyphBoundsProvider.GlyphBounds(gid, size)
+				} else {
+					shape, err = geometry.Bounds(path)
+				}
 				if err != nil {
 					return nil, err
 				}
 				bounds = unionTextBox(bounds, shape)
 			}
-			clipped, err := clipGeometry(geometry, placed, result.Clip)
-			if err != nil {
-				return nil, err
-			}
-			box, err := geometry.Bounds(clipped)
-			if err != nil {
-				return nil, err
+			var box Box
+			var placed GeometryPath
+			if !needGlyphs {
+				if len(path) > 0 && !clipEmpty {
+					fastAxis := isDefaultGeom && transform.b == 0 && transform.c == 0
+					if fastAxis {
+						tbox := transform.TransformBox(shape)
+						if result.Clip == nil || (clipIsRect && tbox.X >= clipRect.X && tbox.Y >= clipRect.Y && tbox.X+tbox.W <= clipRect.X+clipRect.W && tbox.Y+tbox.H <= clipRect.Y+clipRect.H) {
+							box = tbox
+						} else if clipIsRect && (tbox.X+tbox.W <= clipRect.X || tbox.X >= clipRect.X+clipRect.W || tbox.Y+tbox.H <= clipRect.Y || tbox.Y >= clipRect.Y+clipRect.H) {
+							box = Box{}
+						} else {
+							if cap(scratchPlaced) < len(path) {
+								scratchPlaced = make([]GeometrySegment, len(path))
+							}
+							var ok bool
+							if placed, ok = transformGlyphInto(scratchPlaced[:len(path)], path, transform); !ok {
+								placed, err = geometry.Transform(path, transform)
+								if err != nil {
+									return nil, err
+								}
+							}
+							box, err = clipGeometryBounds(geometry, placed, result.Clip)
+							if err != nil {
+								return nil, err
+							}
+						}
+					} else {
+						if isDefaultGeom {
+							if cap(scratchPlaced) < len(path) {
+								scratchPlaced = make([]GeometrySegment, len(path))
+							}
+							var ok bool
+							if placed, ok = transformGlyphInto(scratchPlaced[:len(path)], path, transform); !ok {
+								placed, err = geometry.Transform(path, transform)
+								if err != nil {
+									return nil, err
+								}
+							}
+						} else {
+							placed, err = geometry.Transform(path, transform)
+							if err != nil {
+								return nil, err
+							}
+						}
+						box, err = clipGeometryBounds(geometry, placed, result.Clip)
+						if err != nil {
+							return nil, err
+						}
+					}
+				}
+			} else {
+				if segArena != nil && segOff+len(path) <= len(segArena) {
+					var ok bool
+					if placed, ok = transformGlyphInto(segArena[segOff:segOff+len(path)], path, transform); ok {
+						segOff += len(path)
+					} else {
+						placed, err = geometry.Transform(path, transform)
+					}
+				} else {
+					placed, err = geometry.Transform(path, transform)
+				}
+				if err != nil {
+					return nil, err
+				}
+				box, err = clipGeometryBounds(geometry, placed, result.Clip)
+				if err != nil {
+					return nil, err
+				}
 			}
 			span := spans[i]
-			item := PositionedGlyph{Path: placed, Start: textOffset + span[0], End: textOffset + span[1]}
-			for j := item.Start; j < item.End; j++ {
+			startIdx, endIdx := textOffset+span[0], textOffset+span[1]
+			for j := startIdx; j < endIdx; j++ {
 				result.Run.Boxes[j] = unionTextBox(result.Run.Boxes[j], box)
 			}
-			if err := result.Run.addGeometrySpan(geometry, item.Start, item.End, bounds, transform, result.Clip); err != nil {
+			if err := result.Run.addGeometrySpan(geometry, startIdx, endIdx, bounds, transform, result.Clip); err != nil {
 				return nil, err
 			}
-			result.Glyphs = append(result.Glyphs, item)
+			if needGlyphs {
+				result.Glyphs = append(result.Glyphs, PositionedGlyph{Path: placed, Start: startIdx, End: endIdx})
+			}
 		}
 		codeOffset += len(runes)
 		if needMetrics {
@@ -569,24 +773,66 @@ func (run *TextRun) addGeometrySpan(geometry GeometryBackend, start, end int, bo
 		return nil
 	}
 	if clip != nil {
-		path, err := geometry.Transform(geometryRectangle(bounds), matrix)
-		if err != nil {
-			return err
-		}
-		path, err = clipGeometry(geometry, path, clip)
-		if err != nil {
-			return err
-		}
-		if len(path) == 0 {
+		if len(*clip) == 0 {
 			return nil
 		}
-		path, err = geometry.Transform(path, inverse)
-		if err != nil {
-			return err
-		}
-		bounds, err = geometry.Bounds(path)
-		if err != nil {
-			return err
+		if rect, ok := geometryRectangleBounds(*clip); ok {
+			if bounds.W <= 0 || bounds.H <= 0 {
+				return nil
+			}
+			x0, y0 := matrix.Transform(bounds.X, bounds.Y)
+			x1, y1 := matrix.Transform(bounds.X+bounds.W, bounds.Y)
+			x2, y2 := matrix.Transform(bounds.X+bounds.W, bounds.Y+bounds.H)
+			x3, y3 := matrix.Transform(bounds.X, bounds.Y+bounds.H)
+			pts, count := clipConvQuadByRect([4]Point{{X: x0, Y: y0}, {X: x1, Y: y1}, {X: x2, Y: y2}, {X: x3, Y: y3}}, rect)
+			if count < 3 {
+				return nil
+			}
+			area2 := 0.0
+			for i := range count {
+				j := (i + 1) % count
+				area2 += pts[i].X*pts[j].Y - pts[j].X*pts[i].Y
+			}
+			if math.Abs(area2) <= 1e-12 {
+				return nil
+			}
+			minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+			for i := range count {
+				lx, ly := inverse.Transform(pts[i].X, pts[i].Y)
+				if lx < minX {
+					minX = lx
+				}
+				if lx > maxX {
+					maxX = lx
+				}
+				if ly < minY {
+					minY = ly
+				}
+				if ly > maxY {
+					maxY = ly
+				}
+			}
+			bounds = Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+		} else {
+			path, err := geometry.Transform(geometryRectangle(bounds), matrix)
+			if err != nil {
+				return err
+			}
+			path, err = clipGeometry(geometry, path, clip)
+			if err != nil {
+				return err
+			}
+			if len(path) == 0 {
+				return nil
+			}
+			path, err = geometry.Transform(path, inverse)
+			if err != nil {
+				return err
+			}
+			bounds, err = geometry.Bounds(path)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if bounds.W < 0 || bounds.H <= 0 {

@@ -208,6 +208,7 @@ type pdfImporter struct {
 	imageWorkers            int
 	imageScaleBoost         float64
 	sharedImages            *pdfSharedImageCache
+	sharedFonts             *pdfSharedFontCache
 	formRefCounts           map[pdfgo.Reference]int
 	seenFormPages           map[pdfgo.Reference]int
 	pageSeenForms           map[pdfgo.Reference]bool
@@ -257,7 +258,7 @@ type pdfPageCompositeMeta struct {
 	transferBackdrop bool
 }
 
-// pdfPageWorkResult 保存单个工作协程完成的页面正文转换及增量资源
+// pdfPageWorkResult 保存单个工作Goroutine完成的页面正文转换及增量资源
 type pdfPageWorkResult struct {
 	pageIndex        int
 	workerSlot       int
@@ -2252,8 +2253,8 @@ func (p *pdfImporter) commitObjects() error {
 	return nil
 }
 
-// mergeColorSpaceResource 将工作协程产生的颜色空间资源按特征去重合并到主编辑器
-// 入参: resource 工作协程颜色空间资源
+// mergeColorSpaceResource 将工作Goroutine产生的颜色空间资源按特征去重合并到主编辑器
+// 入参: resource 工作Goroutine颜色空间资源
 // 返回: string 主编辑器颜色空间标识, error 注册错误
 func (p *pdfImporter) mergeColorSpaceResource(resource editorResource) (string, error) {
 	space := resource.space
@@ -2772,8 +2773,8 @@ func (w *pdfWorkerInput) ReadAt(data []byte, offset int64) (int, error) {
 	return w.input.ReadAt(data, offset)
 }
 
-// finishPages 按页分组去重相同内容流并调度多核工作池并发转换，主协程按页序确定性合并
-// 入参: ctx 取消上下文
+// finishPages 按页分组去重相同内容流并调度多核工作池并发转换，主Goroutine按页序确定性合并
+// 入参: ctx 取消Context
 // 返回: error 转换或取消错误
 func (p *pdfImport) finishPages(ctx context.Context) error {
 	var pending []int
@@ -2855,14 +2856,15 @@ func (p *pdfImport) finishPages(ctx context.Context) error {
 	return nil
 }
 
-// finishPagesParallel 启动有界工作协程池并发执行代表页主体转换，主协程按页序确定性归并资源与注释
-// 入参: ctx 取消上下文, pending 待转换页序, leaders 唯一内容代表页, duplicateOf 重复页到代表页映射, workers 工作协程数
+// finishPagesParallel 启动有界工作Goroutine池并发执行代表页主体转换，主Goroutine按页序确定性归并资源与注释
+// 入参: ctx 取消Context, pending 待转换页序, leaders 唯一内容代表页, duplicateOf 重复页到代表页映射, workers 工作Goroutine数
 // 返回: error 转换或取消错误
 func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []int, duplicateOf map[int]int, workers int) error {
 	importer := p.importer
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sharedImages := newPDFSharedImageCache()
+	sharedFonts := newPDFSharedFontCache()
 	var pageMarked map[pdfgo.Reference][]pdfStructureContent
 	if importer.structureBindings != nil && len(importer.structureBindings.marked) != 0 {
 		pageMarked = make(map[pdfgo.Reference][]pdfStructureContent)
@@ -2880,7 +2882,7 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 		wg.Add(1)
 		go func(workerSlot int) {
 			defer wg.Done()
-			p.runPageWorker(workCtx, workerSlot, jobs, results, sharedImages, pageMarked)
+			p.runPageWorker(workCtx, workerSlot, jobs, results, sharedImages, sharedFonts, pageMarked)
 		}(slot)
 	}
 	workerIDMaps := make([]map[string]string, workers)
@@ -2974,8 +2976,8 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 }
 
 // runPageWorker 在独立阅读器与编辑器上下文中并发执行单页PDF正文图元转换
-// 入参: ctx 工作上下文, slot 工作协程编号, jobs 页码任务通道, results 结果通道, sharedImages 共享图像编码缓存, pageMarked 结构树标记索引
-func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
+// 入参: ctx 工作上下文, slot 工作Goroutine编号, jobs 页码任务Channel, results 结果Channel, sharedImages 共享图像编码缓存, sharedFonts 共享字体解析缓存, pageMarked 结构树标记索引
+func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
 	mainImporter := p.importer
 	workerRenderer := NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
 	workerRenderer.dpi = mainImporter.renderer.dpi
@@ -3003,6 +3005,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 		compression:   mainImporter.compression,
 		imageWorkers:  1,
 		sharedImages:  sharedImages,
+		sharedFonts:   sharedFonts,
 		formRefCounts: mainImporter.formRefCounts,
 		recordForms:   true,
 	}
@@ -3152,8 +3155,8 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 	}
 }
 
-// commitParallelPageResult 在主协程按页序确定性注册增量资源、重映射对象标识并提交页面与注解
-// 入参: ctx 取消上下文, index 页面索引, res 工作协程产出, idMap 该工作协程的资源标识映射表
+// commitParallelPageResult 在主Goroutine按页序确定性注册增量资源、重映射对象标识并提交页面与注解
+// 入参: ctx 取消Context, index 页面索引, res 工作Goroutine产出, idMap 该工作Goroutine的资源标识映射表
 // 返回: error 合并或注解转换错误
 func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res pdfPageWorkResult, idMap map[string]string) (err error) {
 	importer := p.importer
@@ -3368,7 +3371,7 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 }
 
 // ensureDuplicatePageTemplate 确保代表页正文已抽离为共享OFD模板页并返回其标识
-// 入参: ctx 取消上下文, leader 代表页索引
+// 入参: ctx 取消Context, leader 代表页索引
 // 返回: string 模板页标识，空表示无正文对象, error 创建或取消错误
 func (p *pdfImport) ensureDuplicatePageTemplate(ctx context.Context, leader int) (string, error) {
 	if p.dupTemplates != nil {
@@ -3404,7 +3407,7 @@ func (p *pdfImport) ensureDuplicatePageTemplate(ctx context.Context, leader int)
 }
 
 // convertDuplicatePage 跳过重复内容流页面的图元解释，复用代表页共享模板并独立导入动作与注解
-// 入参: ctx 取消上下文, index 当前页面索引, leader 共享内容代表页索引
+// 入参: ctx 取消Context, index 当前页面索引, leader 共享内容代表页索引
 // 返回: error 动作、注解或取消错误
 func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int) (err error) {
 	importer := p.importer
@@ -3522,7 +3525,7 @@ func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int)
 }
 
 // applyDuplicatePageTemplates 确保全部重复内容流分组均已绑定共享模板页并失效受影响的实时阅读页
-// 入参: ctx 取消上下文, leaders 代表页顺序, groups 代表页到重复页切片映射
+// 入参: ctx 取消Context, leaders 代表页顺序, groups 代表页到重复页切片映射
 // 返回: error 模板页创建错误
 func (p *pdfImport) applyDuplicatePageTemplates(ctx context.Context, leaders []int, groups map[int][]int) error {
 	for _, leader := range leaders {

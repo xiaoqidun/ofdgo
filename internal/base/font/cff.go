@@ -16,6 +16,7 @@ package font
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"maps"
@@ -24,13 +25,60 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
+// cffCleanLimit 限制已规范化CFF不动点哈希缓存条目上限
+const cffCleanLimit = 512
+
+// cffCleanMu 与 cffCleanKnown 共同保护已规范化CFF不动点哈希缓存
+var (
+	cffCleanMu    sync.RWMutex
+	cffCleanKnown = make(map[cffCleanKey]struct{})
+)
+
 // cffDict 使用float64存储所有数值，以统一处理整数和实数
 type cffDict map[int][]float64
+
+// cffCleanKey 区分已通过清洗或规范化的CFF字节指纹与设计单位
+type cffCleanKey struct {
+	sum   [32]byte
+	size  int
+	units uint16
+	norm  bool
+}
+
+// isCFFClean 检查指定CFF数据是否已处于清洗或指定设计单位的规范化不动点
+// 入参: data CFF字节, units 设计单位, norm 是否检查规范化状态
+// 返回: bool 是否可直接原样返回
+func isCFFClean(data []byte, units uint16, norm bool) bool {
+	if len(data) < 4 {
+		return false
+	}
+	key := cffCleanKey{sum: sha256.Sum256(data), size: len(data), units: units, norm: norm}
+	cffCleanMu.RLock()
+	_, ok := cffCleanKnown[key]
+	cffCleanMu.RUnlock()
+	return ok
+}
+
+// markCFFClean 记录已处于清洗或指定设计单位规范化不动点的CFF指纹
+// 入参: data CFF字节, units 设计单位, norm 是否记录规范化状态
+func markCFFClean(data []byte, units uint16, norm bool) {
+	if len(data) < 4 {
+		return
+	}
+	key := cffCleanKey{sum: sha256.Sum256(data), size: len(data), units: units, norm: norm}
+	cffCleanMu.Lock()
+	if len(cffCleanKnown) >= cffCleanLimit {
+		clear(cffCleanKnown)
+	}
+	cffCleanKnown[key] = struct{}{}
+	cffCleanMu.Unlock()
+}
 
 // WrapCFFToOTF 将CFF裸数据包装为OpenType字体格式
 // 入参: cffData CFF字体数据
@@ -95,9 +143,13 @@ func WrapCFFToOTF(cffData []byte) ([]byte, map[rune]uint16, error) {
 // 入参: data CFF字体数据, unitsPerEm 设计单位，0时由字体矩阵确定
 // 返回: []byte 标准化后的CFF数据, error 错误信息
 func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
+	if isCFFClean(data, unitsPerEm, true) {
+		return data, nil
+	}
 	if len(data) < 4 || int(data[2]) >= len(data) {
 		return nil, fmt.Errorf("invalid CFF header")
 	}
+	reqUnits := unitsPerEm
 	headerEnd := int(data[2])
 	_, nameSize := getCFFIndexCount(data, headerEnd)
 	topStart := headerEnd + nameSize
@@ -170,8 +222,13 @@ func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
 		changed = true
 	}
 	if !changed {
+		markCFFClean(data, reqUnits, true)
+		if reqUnits != unitsPerEm {
+			markCFFClean(data, unitsPerEm, true)
+		}
 		return data, nil
 	}
+	var out []byte
 	if ros, cid := dict[1230]; cid {
 		fdArrOff, err := cffDictOffset(data, dict, 1236)
 		if err != nil {
@@ -227,15 +284,27 @@ func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
 		if transform != nil {
 			delete(fdExtra, 1207)
 		}
-		return encodeSanitizedCIDCFF(data[:headerEnd], data[headerEnd:topStart], dict, slices.Clone(ros), data[topStart+topSize:stringEnd], data[stringEnd:globalEnd], len(chars), cidCharset, encodedChars, fdExtra, privData, localData)
+		out, err = encodeSanitizedCIDCFF(data[:headerEnd], data[headerEnd:topStart], dict, slices.Clone(ros), data[topStart+topSize:stringEnd], data[stringEnd:globalEnd], len(chars), cidCharset, encodedChars, fdExtra, privData, localData)
+	} else {
+		out, err = replaceCFFCharstrings(data, dict, topStart, topSize, charStart, charSize, chars, explicitCharset)
 	}
-	return replaceCFFCharstrings(data, dict, topStart, topSize, charStart, charSize, chars, explicitCharset)
+	if err != nil {
+		return nil, err
+	}
+	markCFFClean(out, unitsPerEm, true)
+	if reqUnits == 0 {
+		markCFFClean(out, 0, true)
+	}
+	return out, nil
 }
 
 // SanitizeCFF 尝试清洗CFF数据，转换CID字体并合并FontMatrix
 // 入参: data 原始CFF数据
 // 返回: []byte 清洗后的CFF数据, error 错误信息
 func SanitizeCFF(data []byte) ([]byte, error) {
+	if isCFFClean(data, 0, false) {
+		return data, nil
+	}
 	if !isBareCFFData(data) {
 		return nil, fmt.Errorf("invalid CFF header")
 	}
@@ -302,8 +371,13 @@ func SanitizeCFF(data []byte) ([]byte, error) {
 			}
 		}
 		if int(result[2]) != 4 {
-			return normalizeCFFHeader(result)
+			out, err := normalizeCFFHeader(result)
+			if err == nil {
+				markCFFClean(out, 0, false)
+			}
+			return out, err
 		}
+		markCFFClean(result, 0, false)
 		return result, nil
 	}
 	fdArrOff, err := cffDictOffset(data, topDict, 1236)
@@ -693,6 +767,9 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		target = &type2Font{}
 	}
 	inlined := make([][]byte, len(charStrings))
+	ranges := make([][2]int, len(charStrings))
+	arena := make([]byte, 0, len(data))
+	var output bytes.Buffer
 	var stack [48]float64
 	for gid, cs := range charStrings {
 		font := &fonts[fdSelect[gid]]
@@ -702,7 +779,7 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 				return nil, err
 			}
 		}
-		var output bytes.Buffer
+		output.Reset()
 		steps := 0
 		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: &output, stripHints: true}
 		if !isIdentityCFFMatrix(matrices[fdSelect[gid]]) {
@@ -714,7 +791,12 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		if _, err := state.run(cs, 0); err != nil {
 			return nil, fmt.Errorf("CFF glyph %d: %w", gid, err)
 		}
-		inlined[gid] = output.Bytes()
+		start := len(arena)
+		arena = append(arena, output.Bytes()...)
+		ranges[gid] = [2]int{start, len(arena)}
+	}
+	for gid, r := range ranges {
+		inlined[gid] = arena[r[0]:r[1]:r[1]]
 	}
 	ros := slices.Clone(topDict[1230])
 	for op := 1230; op <= 1238; op++ {
@@ -759,14 +841,24 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	if err != nil {
 		return nil, err
 	}
+	var out []byte
 	if len(inlined)-1 > 64999 && len(ros) == 3 {
-		return encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, len(inlined), nil, charStringsData, nil, finalPrivData, nil)
+		out, err = encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, len(inlined), nil, charStringsData, nil, finalPrivData, nil)
+	} else {
+		var charsetData []byte
+		stringIndexData, charsetData, err = sanitizedCFFCharset(stringIndexData, len(inlined))
+		if err != nil {
+			return nil, err
+		}
+		out, err = encodeSanitizedCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, stringIndexData, []byte{0, 0}, charsetData, charStringsData, finalPrivData, nil)
 	}
-	stringIndexData, charsetData, err := sanitizedCFFCharset(stringIndexData, len(inlined))
 	if err != nil {
 		return nil, err
 	}
-	return encodeSanitizedCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, stringIndexData, []byte{0, 0}, charsetData, charStringsData, finalPrivData, nil)
+	markCFFClean(out, 0, false)
+	markCFFClean(out, 0, true)
+	markCFFClean(out, units, true)
+	return out, nil
 }
 
 // normalizeCFFHeader 将带扩展字节的合法非CID CFF头部规范化为标准4字节头并重算顶层偏移
