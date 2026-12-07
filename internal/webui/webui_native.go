@@ -2435,7 +2435,11 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 		session.fontInfos = fontWorker.fontInfos
 		session.fontsRead = true
 		fonts := session.fontInfos
+		if session.fontScanWorker == fontWorker {
+			session.fontScanWorker = nil
+		}
 		e.renderMu.Unlock()
+		_ = fontWorker.close()
 		return map[string]any{"ok": true, "data": map[string]any{"fonts": nativePlain(fonts), "fontCount": len(fonts), "detailsPending": false}}
 	}
 	worker, err := e.renderSession(ctx)

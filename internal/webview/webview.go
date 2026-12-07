@@ -67,9 +67,11 @@ type host struct {
 	config          applicationConfig
 	configPath      string
 	themeDark       bool
+	printerOpMu     sync.Mutex
 	printerMu       sync.Mutex
 	printerServer   *printer.Server
 	printerError    string
+	printerClosed   bool
 	printerDialogMu sync.Mutex
 	mu              sync.Mutex
 	window          *guigo.Window

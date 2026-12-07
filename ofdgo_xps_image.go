@@ -44,7 +44,9 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 			pageMatrix := codecxps.Multiply(toMM, ev.State.Matrix)
 			beforeObjs := len(c.objects)
 			beforeDeferred := len(c.importer.deferredLinks)
-			_, err := c.emitFilledGeometry(ctx, ev.ClipPath, pageMatrix, ev.Brush, ev.State, ev.State.Opacity, c.resolveActions(ctx, ev.State), ev.Element())
+			brushCopy := *ev.Brush
+			brushCopy.Opacity = 1
+			_, err := c.emitFilledGeometry(ctx, ev.ClipPath, pageMatrix, &brushCopy, ev.State, ev.State.Opacity, c.resolveActions(ctx, ev.State), ev.Element())
 			if err == nil && ev.State.NavigateURI != "" && (len(c.objects) > beforeObjs || len(c.importer.deferredLinks) > beforeDeferred) {
 				c.setPendingImageLink(ev.ClipPath, ev.State.NavigateURI, ev.State.Matrix)
 			}

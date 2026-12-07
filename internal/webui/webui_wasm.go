@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"syscall/js"
 
@@ -418,7 +419,16 @@ func (e *businessEngine) bytesFromJS(value js.Value) ([]byte, error) {
 // 返回: *ofdgo.Input 文档输入源, error 读取错误
 func (e *businessEngine) inputFromValue(value platformValue) (*ofdgo.Input, error) {
 	if value.Type() == platformTypeObject && !value.IsNull() && value.Get("read").Type() == platformTypeFunction {
-		return ofdgo.NewInput(&browserReaderAt{read: value.Get("read"), size: int64(value.Get("size").Float())}, int64(value.Get("size").Float()))
+		sizeVal := value.Get("size")
+		if sizeVal.Type() != platformTypeNumber {
+			return nil, fmt.Errorf("invalid input size")
+		}
+		sizeF := sizeVal.Float()
+		if math.IsNaN(sizeF) || math.IsInf(sizeF, 0) || sizeF < 0 || sizeF > float64(math.MaxInt64) {
+			return nil, fmt.Errorf("invalid input size")
+		}
+		size := int64(sizeF)
+		return ofdgo.NewInput(&browserReaderAt{read: value.Get("read"), size: size}, size)
 	}
 	data, err := e.bytesFromJS(value)
 	if err != nil {

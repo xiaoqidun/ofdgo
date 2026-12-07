@@ -17,7 +17,9 @@ package ofdgo
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -53,12 +55,15 @@ type pdfGlyphOutlineKey struct {
 	size uint64
 }
 
-// pdfSharedFontKey 区分跨工作Goroutine共享的源字体字节、类型、名称与严格模式
+// pdfSharedFontKey 区分跨工作Goroutine共享的源字体字节、类型、编码映射、名称与严格模式
 type pdfSharedFontKey struct {
 	sum         [32]byte
 	size        int
 	name        string
+	subtype     pdfgo.Name
 	programType pdfgo.Name
+	glyphMapSum [32]byte
+	hasGlyphMap bool
 	strict      bool
 }
 
@@ -2317,7 +2322,14 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	var sharedKey pdfSharedFontKey
 	useShared := p.sharedFonts != nil && canShareImportedFont(p.editor.backends)
 	if useShared {
-		sharedKey = pdfSharedFontKey{sum: sha256.Sum256(source.Program), size: len(source.Program), name: source.Name, programType: source.ProgramType, strict: p.warning == nil}
+		glyphMapSum, hasGlyphMap, ok := pdfSharedFontGlyphMapSum(p.ctx, source)
+		if !ok {
+			useShared = false
+		} else {
+			sharedKey = pdfSharedFontKey{sum: sha256.Sum256(source.Program), size: len(source.Program), name: source.Name, subtype: source.Subtype, programType: source.ProgramType, glyphMapSum: glyphMapSum, hasGlyphMap: hasGlyphMap, strict: p.warning == nil}
+		}
+	}
+	if useShared {
 		p.sharedFonts.mu.Lock()
 		existing, ok := p.sharedFonts.entries[sharedKey]
 		if !ok {
@@ -2473,6 +2485,30 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	p.fontPrograms[key] = result
 	p.fonts[source] = result
 	return result, nil
+}
+
+// pdfSharedFontGlyphMapSum 计算PDF源字体字典字形映射指纹以隔离共享缓存键
+// 入参: ctx 取消Context, source PDF源字体
+// 返回: [32]byte 映射摘要, bool 是否存在非空映射, bool 计算是否有效
+func pdfSharedFontGlyphMapSum(ctx context.Context, source *pdfgo.Font) ([32]byte, bool, bool) {
+	var zero [32]byte
+	mapping, err := source.GlyphMapContext(ctx)
+	if err != nil {
+		return zero, false, false
+	}
+	if len(mapping) == 0 {
+		return zero, false, true
+	}
+	h := sha256.New()
+	var buf [6]byte
+	for _, r := range slices.Sorted(maps.Keys(mapping)) {
+		binary.BigEndian.PutUint32(buf[:4], uint32(r))
+		binary.BigEndian.PutUint16(buf[4:], mapping[r])
+		_, _ = h.Write(buf[:])
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true, true
 }
 
 // symbolFont 加载标准符号字体，保留原字形编号和源字形名称

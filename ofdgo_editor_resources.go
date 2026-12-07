@@ -428,11 +428,12 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 	if e.output != nil && e.output.protected {
 		return nil, nil
 	}
-	needsCompaction := e.source != nil && e.source.mayShrinkResources || readerHasUncompactedFonts(reader)
-	if !multiple && len(parts) == 0 && len(retired) == 0 && e.revision == 0 && !prune && !needsCompaction {
+	pruneComposites := prune || e.pruneComposites
+	needsCompaction := e.source != nil && e.source.mayShrinkResources || pruneComposites || readerHasUncompactedFonts(reader)
+	if !multiple && len(parts) == 0 && len(retired) == 0 && e.revision == 0 && !needsCompaction {
 		return nil, nil
 	}
-	if !multiple && !currentVersioned && !prune && len(retired) == 0 && e.canSkipResourceCompaction(reader) {
+	if !multiple && !currentVersioned && !pruneComposites && len(retired) == 0 && e.canSkipResourceCompaction(reader) {
 		return nil, nil
 	}
 	generated = e.generatedVectorReferences(parts, generated)
@@ -485,7 +486,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 	if !ok {
 		return nil, nil
 	}
-	refs, resources, references, safe, err := e.scanOutputResourcesWithRetired(ctx, reader, parts, generated, names, retired, progress, multiple || prune)
+	refs, resources, references, safe, err := e.scanOutputResourcesWithRetired(ctx, reader, parts, generated, names, retired, progress, multiple || pruneComposites)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +508,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 		refs.files[name] = true
 	}
 	var scoped map[string]*editorResourceRefs
-	if prune {
+	if pruneComposites {
 		for _, name := range resources {
 			data, ok := parts[name]
 			if !ok {
@@ -527,7 +528,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			references[name] = indexed
 		}
 	}
-	if multiple || prune {
+	if multiple || pruneComposites {
 		selected := ""
 		if currentVersioned {
 			selected, err = reader.DocumentRootContext(ctx)
@@ -549,14 +550,18 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 	var usedFiles map[string]bool
 	var protectedProfiles map[string]bool
 	var profiles map[string][]editorProfileReference
-	if prune {
+	if pruneComposites {
 		usedFiles = make(map[string]bool)
-		protectedProfiles = make(map[string]bool)
-		profiles = make(map[string][]editorProfileReference)
+		if prune {
+			protectedProfiles = make(map[string]bool)
+			profiles = make(map[string][]editorProfileReference)
+		}
 		for name, source := range references {
 			if source.definitions == nil {
 				maps.Copy(usedFiles, source.files)
-				maps.Copy(protectedProfiles, source.files)
+				if prune {
+					maps.Copy(protectedProfiles, source.files)
+				}
 				continue
 			}
 			cleanName := cleanPackagePath(name)
@@ -564,7 +569,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			for id, definition := range source.definitions {
 				if refs.versions[cleanName] || protectedFiles[cleanName] || usage == nil || usage.ids[id] {
 					maps.Copy(usedFiles, definition.files)
-					if refs.versions[cleanName] || protectedFiles[cleanName] || usage == nil {
+					if prune && (refs.versions[cleanName] || protectedFiles[cleanName] || usage == nil) {
 						maps.Copy(protectedProfiles, definition.files)
 					}
 				}
@@ -572,7 +577,9 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 		}
 		for name := range protectedFiles {
 			usedFiles[name] = true
-			protectedProfiles[name] = true
+			if prune {
+				protectedProfiles[name] = true
+			}
 		}
 	} else {
 		usedFiles = maps.Clone(refs.files)
@@ -596,7 +603,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			return nil, ctx.Err()
 		}
 		usageRefs := refs
-		if multiple || prune {
+		if multiple || pruneComposites {
 			usageRefs = scoped[name]
 		}
 		cleanName := cleanPackagePath(name)
@@ -614,7 +621,7 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 				} else if group.name.Local == "MultiMedias" && node.name.Local == "MultiMedia" {
 					field = "MediaFile"
 				}
-				if field == "" && (!prune || node.name.Local != editorResourceElement(group.name.Local)) {
+				if field == "" && (!prune || node.name.Local != editorResourceElement(group.name.Local)) && !(e.pruneComposites && group.name.Local == "CompositeGraphicUnits" && node.name.Local == "CompositeGraphicUnit") {
 					continue
 				}
 				id := editorResourceID(node.attr("ID"))

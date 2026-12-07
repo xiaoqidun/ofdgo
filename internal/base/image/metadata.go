@@ -44,6 +44,9 @@ type PageInfo struct {
 // 入参: data 含至少40字节信息头的BMP编码
 // 返回: Density 像素密度, bool 密度是否可保留
 func BMPDensity(data []byte) (Density, bool) {
+	if len(data) < 46 {
+		return Density{}, false
+	}
 	xdpi, ydpi := int32(binary.LittleEndian.Uint32(data[38:42])), int32(binary.LittleEndian.Uint32(data[42:46]))
 	if xdpi < 0 || ydpi < 0 || (xdpi == 0) != (ydpi == 0) {
 		return Density{}, false
@@ -372,6 +375,9 @@ func WithJPEGDensity(data []byte, density Density) ([]byte, bool) {
 // 入参: data 完整PNG编码, density 像素密度
 // 返回: []byte 带密度的编码, bool 密度是否可完整保留
 func WithPNGDensity(data []byte, density Density) ([]byte, bool) {
+	if len(data) < 33 {
+		return nil, false
+	}
 	x, y := math.Round(density.X), math.Round(density.Y)
 	if !(x >= 1 && y >= 1 && x <= math.MaxInt32 && y <= math.MaxInt32) {
 		return nil, false

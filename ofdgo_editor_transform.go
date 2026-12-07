@@ -424,7 +424,7 @@ func editorFlip(axis string) (Matrix, error) {
 // 入参: object 图片对象, matrix 所在坐标系中的变换
 // 返回: bool 是否需要复合资源
 func imageTransformNeedsContainer(object ImageObject, matrix Matrix) bool {
-	return object.Border != nil || object.CTM == "" && len(object.Actions) != 0 && (matrix.a != 1 || matrix.b != 0 || matrix.c != 0 || matrix.d != 1)
+	return object.Border != nil || object.CTM == "" && len(object.Actions) != 0 && (matrix.a != 1 || matrix.b != 0 || matrix.c != 0 || matrix.d != 1 || object.Clips != nil)
 }
 
 // transformEditorMatrix 在所在坐标系中变换对象，保留局部绘制数据和裁剪
@@ -457,7 +457,11 @@ func transformEditorMatrixWithExtent(object GraphicObject, matrix Matrix, unitEx
 	beforeClipped := clipsContainedInBox(*editorObjectClips(&object), beforeCTM, before)
 	after, alreadyBounded := tightTransformedBounds(object, before, beforeCTM, matrix, unitExtent)
 	if object.Type == "ImageObject" && *ctm == "" {
-		if matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1 {
+		if matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1 &&
+			math.Abs(after.X-(before.X+matrix.e)) <= 1e-9 &&
+			math.Abs(after.Y-(before.Y+matrix.f)) <= 1e-9 &&
+			math.Abs(after.W-before.W) <= 1e-9 &&
+			math.Abs(after.H-before.H) <= 1e-9 {
 			*boundary = editorBoxString(after)
 			return object
 		}
@@ -833,8 +837,25 @@ func (obj TextObject) ResizeTextFrame(offset, width float64) (TextObject, error)
 // 入参: object 对象, dx 页面横向位移, dy 页面纵向位移, scale 缩放比例
 // 返回: GraphicObject 新对象, error 错误信息
 func (e *Editor) transformObject(object GraphicObject, dx, dy, scale float64) (GraphicObject, error) {
-	if object.Type == "ImageObject" && scale != 1 && imageTransformNeedsContainer(object.ImageObject, Matrix{a: scale, d: scale}) {
-		return e.transformMatrix(object, Matrix{a: scale, d: scale, e: dx, f: dy})
+	if scale != 1 {
+		matrix := Matrix{a: scale, d: scale, e: dx, f: dy}
+		hasShading := false
+		hasDrawParam := false
+		switch object.Type {
+		case "ImageObject":
+			if imageTransformNeedsContainer(object.ImageObject, Matrix{a: scale, d: scale}) {
+				return e.transformMatrix(object, matrix)
+			}
+		case "PathObject":
+			hasShading = colorHasLocalShading(object.PathObject.FillColor) || object.PathObject.StrokeColor != nil && colorHasLocalShading((*FillColor)(object.PathObject.StrokeColor))
+			hasDrawParam = object.PathObject.DrawParam != ""
+		case "TextObject":
+			hasShading = colorHasLocalShading(object.TextObject.FillColor) || object.TextObject.StrokeColor != nil && colorHasLocalShading((*FillColor)(object.TextObject.StrokeColor))
+			hasDrawParam = object.TextObject.DrawParam != ""
+		}
+		if hasShading || hasDrawParam {
+			return e.transformMatrix(object, matrix)
+		}
 	}
 	if origin := e.objectOrigin(editorObjectID(object)); origin != nil && (!editorXMLSupported(origin.node) || origin.reason != nil) {
 		return transformEditorMatrix(object, Matrix{a: scale, d: scale, e: dx, f: dy}), nil
@@ -898,6 +919,13 @@ func (e *Editor) transformObjects(page int, objects []GraphicObject, transform f
 // 入参: object 对象, matrix 页面变换
 // 返回: GraphicObject 变换后的对象, error 错误信息
 func (e *Editor) transformMatrix(object GraphicObject, matrix Matrix) (GraphicObject, error) {
+	return e.transformMatrixWithOrigin(object, matrix, true)
+}
+
+// transformMatrixWithOrigin 按是否允许查询主页面来源执行对象矩阵变换，模板对象调用时禁用主页面来源查询
+// 入参: object 对象, matrix 页面变换, lookupOrigin 是否允许从主页面origins查找原文
+// 返回: GraphicObject 变换后的对象, error 错误信息
+func (e *Editor) transformMatrixWithOrigin(object GraphicObject, matrix Matrix, lookupOrigin bool) (GraphicObject, error) {
 	if object.Type == "CompositeObject" {
 		var unitExtent Box
 		if resource, err := e.compositeDefinition(object.CompositeObject.ResourceID); err == nil && resource.unit != nil && resource.unit.Width > 0 && resource.unit.Height > 0 {
@@ -919,8 +947,42 @@ func (e *Editor) transformMatrix(object GraphicObject, matrix Matrix) (GraphicOb
 	if !objectNeedsContainerTransform(object, matrix, renderer) {
 		return transformEditorMatrix(object, matrix), nil
 	}
-	origin := e.objectOrigin(editorObjectID(object))
+	var origin *editorObjectOrigin
+	if lookupOrigin {
+		origin = e.objectOrigin(editorObjectID(object))
+	}
 	return e.transformObjectResource(object, matrix, origin, renderer)
+}
+
+// transformPagePatternShading 在整页旋转或裁剪时同步变换对象携带的页面坐标系底纹
+// 入参: object 图形对象指针, matrix 页面级变换矩阵
+// 返回: bool 是否修改了底纹变换
+func transformPagePatternShading(object *GraphicObject, matrix Matrix) bool {
+	applyColor := func(color *FillColor) bool {
+		if color == nil || color.Pattern == nil || !strings.EqualFold(color.Pattern.RelativeTo, "Page") {
+			return false
+		}
+		color.Pattern.CTM = matrix.Multiply(NewMatrix(color.Pattern.CTM)).String()
+		return true
+	}
+	changed := false
+	switch object.Type {
+	case "PathObject":
+		if applyColor(object.PathObject.FillColor) {
+			changed = true
+		}
+		if object.PathObject.StrokeColor != nil && applyColor((*FillColor)(object.PathObject.StrokeColor)) {
+			changed = true
+		}
+	case "TextObject":
+		if applyColor(object.TextObject.FillColor) {
+			changed = true
+		}
+		if object.TextObject.StrokeColor != nil && applyColor((*FillColor)(object.TextObject.StrokeColor)) {
+			changed = true
+		}
+	}
+	return changed
 }
 
 // objectStretchable 允许图片及纯图片资源独立调整宽高

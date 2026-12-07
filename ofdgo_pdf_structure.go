@@ -477,7 +477,7 @@ func (b *pdfStructureBindings) markLazyContent(ctx context.Context, sequence *pd
 		return
 	}
 	arr := b.lazyParentArray(ctx, sequence.Reader, int64(parentKey))
-	if key.mcid < 0 || int(key.mcid) >= len(arr) || arr[key.mcid] == nil {
+	if key.mcid < 0 || key.mcid >= int64(len(arr)) || arr[key.mcid] == nil {
 		return
 	}
 	entry, err := sequence.Reader.Resolve(arr[key.mcid])

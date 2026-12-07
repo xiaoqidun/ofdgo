@@ -103,7 +103,6 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 		return nil, err
 	}
 	sealColor := gfxgo.FromPremulRGBA(color.RGBA{R: rgba.R, G: rgba.G, B: rgba.B, A: 255})
-	whiteColor := gfxgo.White
 	var font FontOutlines
 	if len(options.FontData) > 0 {
 		fm, err := SFNTBackend{}.OpenFont(options.FontData)
@@ -129,7 +128,7 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 	case "oval":
 		drawOvalSeal(rec, pxScale, wMM, hMM, sealColor, font, options)
 	case "square":
-		drawSquareSeal(rec, pxScale, wMM, hMM, sealColor, whiteColor, font, options)
+		drawSquareSeal(rec, pxScale, wMM, hMM, sealColor, font, options)
 	case "business":
 		drawBusinessSeal(rec, pxScale, wMM, hMM, sealColor, font, options)
 	}
@@ -399,9 +398,9 @@ func drawOvalSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col g
 	}
 }
 
-// drawSquareSeal 绘制方形私章或法人章（支持朱文阳刻与白文阴刻）
-// 入参: rec 矢量录制器, pxScale 像素缩放矩阵, w 宽度mm, h 高度mm, col 印章色, white 阴刻字色, font 可选字体, options 印章选项
-func drawSquareSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col, white gfxgo.Color, font FontOutlines, options VisualSealOptions) {
+// drawSquareSeal 绘制方形私章或法人章（支持朱文阳刻与透明镂空白文阴刻）
+// 入参: rec 矢量录制器, pxScale 像素缩放矩阵, w 宽度mm, h 高度mm, col 印章色, font 可选字体, options 印章选项
+func drawSquareSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col gfxgo.Color, font FontOutlines, options VisualSealOptions) {
 	side := math.Min(w, h)
 	pad := math.Min(0.8, side*0.06)
 	var outer gfxgo.PathBuilder
@@ -411,7 +410,7 @@ func drawSquareSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col
 	rec.SetMatrix(pxScale)
 	if options.Inverted {
 		rec.Fill(outer.Build(), gfxgo.FillNonZero, paint)
-		textPaint = gfxgo.Solid(white)
+		textPaint = gfxgo.Solid(gfxgo.Black)
 	} else {
 		strokeW := math.Min(side*0.12, math.Max(0.45, side*0.055))
 		if side >= 16 {
@@ -425,6 +424,10 @@ func drawSquareSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col
 	chars := formatSquareSealChars(strings.TrimSpace(options.Title))
 	if len(chars) == 0 {
 		return
+	}
+	if options.Inverted {
+		rec.PushLayer(gfxgo.LayerSpec{Blend: gfxgo.BlendDstOut})
+		defer rec.PopLayer()
 	}
 	inner := math.Max(side*0.55, side-pad*2-math.Min(3.2, side*0.16))
 	if len(chars) == 4 && allHanRunes(chars) {

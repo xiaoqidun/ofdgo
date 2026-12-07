@@ -84,6 +84,7 @@ type Renderer struct {
 	stampBgPending        bool
 	renderRGBA            *image.RGBA
 	pngEncoder            *gfxgo.PNGEncoder
+	clipDepth             int
 }
 
 // RendererOption 渲染器配置选项

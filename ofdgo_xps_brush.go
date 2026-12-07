@@ -330,7 +330,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 	tileH := patInfo.TileHeight * codecxps.MMPerUnit
 	patToPageMM := codecxps.Multiply(codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit), patInfo.PatternToPage)
 	ctm := codecxps.Multiply(patToPageMM, codecxps.Scale(codecxps.UnitPerMM, codecxps.UnitPerMM))
-	if brush.Kind == xpsgo.BrushVisual && brush.TileMode == xpsgo.TileRepeat && brush.Visual != nil {
+	if brush.Kind == xpsgo.BrushVisual && brush.TileMode == xpsgo.TileRepeat && brush.Visual != nil && (opacity >= 0.9999 || xpsCountDrawOps(brush.Visual, 2) <= 1) {
 		if objects, ok, vErr := p.buildVectorTileObjects(ctx, brush.Visual, basePart, state, patInfo.ViewboxToTile, opacity); vErr != nil {
 			return nil, false, vErr
 		} else if ok && len(objects) > 0 {

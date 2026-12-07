@@ -474,6 +474,9 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				if op == 0x2a {
 					count = v.pop()
 				}
+				if v.err != nil {
+					return v.err
+				}
 				if count < 0 || count > 1000000 {
 					return fmt.Errorf("invalid TrueType function call %d", id)
 				}
@@ -488,6 +491,9 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				}
 			case op == 0x2c || op == 0x89:
 				id := v.pop()
+				if v.err != nil {
+					return v.err
+				}
 				bodyStart := pc
 				for pc < len(code) && code[pc] != 0x2d {
 					pc, err = ttInstructionEnd(code, pc)

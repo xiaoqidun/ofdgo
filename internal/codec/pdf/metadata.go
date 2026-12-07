@@ -68,16 +68,20 @@ func MetadataDate(text string, xmp bool) (time.Time, bool, bool, error) {
 		return date, err == nil && date.Year() > 0, err == nil, err
 	}
 	if !strings.Contains(text, ",") {
+		parseText := text
+		if strings.HasSuffix(parseText, "z") {
+			parseText = parseText[:len(parseText)-1] + "Z"
+		}
 		for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04Z07:00", "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02", "2006-01", "2006"} {
-			if date, err := time.Parse(layout, text); err == nil {
+			if date, err := time.Parse(layout, parseText); err == nil {
 				zoned := strings.Contains(layout, "Z07:00")
-				if zoned && !strings.HasSuffix(text, "Z") {
-					zone := text[len(text)-6:]
+				if zoned && !strings.HasSuffix(parseText, "Z") {
+					zone := parseText[len(parseText)-6:]
 					if zone[1:3] > "23" || zone[4:] > "59" {
 						return time.Time{}, false, false, fmt.Errorf("invalid XMP time zone")
 					}
 				}
-				return date, len(text) >= 10 && date.Year() > 0, zoned, nil
+				return date, len(parseText) >= 10 && date.Year() > 0, zoned, nil
 			}
 		}
 	}

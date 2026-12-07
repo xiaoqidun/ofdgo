@@ -750,11 +750,57 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 		}
 	}
 	return e.Transaction(func(edit *Editor) error {
+		var topObjects []string
+		var topAnnotations []string
+		var topObjectMatrices []Matrix
+		var topAnnotMatrices []Matrix
+		type memberBatch struct {
+			parent   ObjectPath
+			indexes  []int
+			matrices []Matrix
+		}
+		var batches []memberBatch
 		for i, matrix := range matrices {
-			if matrix != IdentityMatrix() {
-				if err := edit.TransformTargets(page, paths[i:i+1], matrix); err != nil {
-					return err
+			if matrix == IdentityMatrix() {
+				continue
+			}
+			p := paths[i]
+			if len(p.Children) == 0 {
+				if p.Annotation != "" {
+					topAnnotations = append(topAnnotations, p.Annotation)
+					topAnnotMatrices = append(topAnnotMatrices, matrix)
+				} else {
+					topObjects = append(topObjects, p.ID)
+					topObjectMatrices = append(topObjectMatrices, matrix)
 				}
+				continue
+			}
+			parent := ObjectPath{ID: p.ID, Annotation: p.Annotation, Children: p.Children[:len(p.Children)-1]}
+			idx := -1
+			for bi, existing := range batches {
+				if existing.parent.ID == parent.ID && existing.parent.Annotation == parent.Annotation && slices.Equal(existing.parent.Children, parent.Children) {
+					idx = bi
+					break
+				}
+			}
+			if idx < 0 {
+				idx = len(batches)
+				batches = append(batches, memberBatch{parent: parent})
+			}
+			batches[idx].indexes = append(batches[idx].indexes, p.Children[len(p.Children)-1])
+			batches[idx].matrices = append(batches[idx].matrices, matrix)
+		}
+		for _, batch := range batches {
+			if err := edit.transformCompositeMemberMatrices(page, batch.parent, batch.indexes, batch.matrices); err != nil {
+				return err
+			}
+		}
+		if len(topObjects)+len(topAnnotations) != 0 {
+			topMatrices := make([]Matrix, 0, len(topObjectMatrices)+len(topAnnotMatrices))
+			topMatrices = append(topMatrices, topObjectMatrices...)
+			topMatrices = append(topMatrices, topAnnotMatrices...)
+			if err := edit.transformSelection(page, topObjects, topAnnotations, topMatrices); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -1009,10 +1055,11 @@ func (e *Editor) orientSelection(page int, objects, annotations []string, matrix
 func (e *Editor) editSelectionAnnotations(page int, ids []string, apply func(ObjectPath, []int) error) error {
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if seen[id] {
+		key := editorResourceID(id)
+		if seen[key] {
 			return fmt.Errorf("duplicate annotation ID %q", id)
 		}
-		seen[id] = true
+		seen[key] = true
 		path := ObjectPath{Annotation: id}
 		reader, _, _, members, err := e.compositeScope(page, path)
 		if err != nil {
@@ -1070,15 +1117,16 @@ func (e *Editor) selectionGeometry(page int, objects, annotations []string) ([]B
 	}
 	lookup := make(map[string]int, len(list))
 	for i, annotation := range list {
-		lookup[annotation.ID] = i
+		lookup[editorResourceID(annotation.ID)] = i
 	}
 	seen := make(map[string]bool, len(annotations))
 	for _, id := range annotations {
-		index, found := lookup[id]
-		if seen[id] || !found {
+		key := editorResourceID(id)
+		index, found := lookup[key]
+		if seen[key] || !found {
 			return nil, nil, Box{}, fmt.Errorf("duplicate or missing annotation %q", id)
 		}
-		seen[id] = true
+		seen[key] = true
 		box, _, err := renderer.AnnotationGeometry(list[index])
 		if err != nil {
 			return nil, nil, Box{}, err
@@ -1116,13 +1164,13 @@ func (e *Editor) transformSelection(page int, objects, annotations []string, mat
 		var updates []GraphicObject
 		for i, id := range objects {
 			if matrices[i] != IdentityMatrix() {
-				changes[id] = matrices[i]
+				changes[editorResourceID(id)] = matrices[i]
 				updates = append(updates, items[i])
 			}
 		}
 		if len(updates) != 0 {
 			if err := edit.transformObjects(page, updates, func(object GraphicObject) (GraphicObject, error) {
-				return edit.transformMatrix(object, changes[editorObjectID(object)])
+				return edit.transformMatrix(object, changes[editorResourceID(editorObjectID(object))])
 			}); err != nil {
 				return err
 			}

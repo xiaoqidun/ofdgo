@@ -1125,7 +1125,14 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 	}
 	clean := cleanPackagePath(name)
 	if f, ok := s.plain[clean]; ok {
-		return f.Open()
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		if s.entryLimit > 0 {
+			return &limitedEntryReader{ReadCloser: rc, name: clean, remaining: s.entryLimit, limit: s.entryLimit}, nil
+		}
+		return rc, nil
 	}
 	spec, ok := s.entries[clean]
 	if !ok || spec.file == nil {
@@ -1138,6 +1145,10 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 			return nil, err
 		}
 		current := rc
+		if s.entryLimit > 0 {
+			readLimit := encryptedEntryReadLimit(s.entryLimit, len(spec.layers))
+			current = &limitedEntryReader{ReadCloser: current, name: clean, remaining: readLimit, limit: readLimit}
+		}
 		for _, layer := range spec.layers {
 			next, err := newSM4CBCDecryptReader(current, layer.key, layer.iv)
 			if err != nil {
@@ -1145,6 +1156,9 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 				return nil, err
 			}
 			current = next
+		}
+		if s.entryLimit > 0 {
+			current = &limitedEntryReader{ReadCloser: current, name: clean, remaining: s.entryLimit, limit: s.entryLimit}
 		}
 		return current, nil
 	}

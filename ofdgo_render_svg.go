@@ -854,6 +854,11 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		renderingStamp: v.renderer.renderingStamp,
 	}
 	frag, err := v.renderer.svgTemplateFragments().load(v.ctx, key, func() (*svgTemplateFragment, int, error) {
+		prevKnown := v.renderer.knownSVGResources
+		v.renderer.knownSVGResources = nil
+		defer func() {
+			v.renderer.knownSVGResources = prevKnown
+		}()
 		var buf bytes.Buffer
 		sub := &svgPageVisitor{
 			ctx:              v.ctx,
@@ -1073,9 +1078,6 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 				continue
 			}
 			m := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / sbox.W, d: stamp.Box.H / sbox.H})
-			if sbox.X != 0 || sbox.Y != 0 {
-				m = m.Multiply(TranslationMatrix(-sbox.X, -sbox.Y))
-			}
 			clipID, err := v.ensureClipDef(&clipGeom)
 			if err != nil {
 				return err
@@ -1084,7 +1086,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 			if v.err != nil {
 				return v.err
 			}
-			if _, v.err = fmt.Fprintf(v.writer, `<g clip-path="url(#%s)" transform="matrix(%s)">`, html.EscapeString(clipID), m.String()); v.err != nil {
+			if _, v.err = fmt.Fprintf(v.writer, `<g clip-path="url(#%s)"><g transform="matrix(%s)">`, html.EscapeString(clipID), m.String()); v.err != nil {
 				return v.err
 			}
 			prevRen := v.renderer
@@ -1101,7 +1103,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 			if v.err != nil {
 				return v.err
 			}
-			if _, v.err = io.WriteString(v.writer, `</g>`); v.err != nil {
+			if _, v.err = io.WriteString(v.writer, `</g></g>`); v.err != nil {
 				return v.err
 			}
 		}

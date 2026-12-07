@@ -1325,7 +1325,7 @@ func (p *TextSearchIndex) searchCrossLine(ctx context.Context, compiled *compile
 // 返回: error 取消或回调错误
 func (p *TextSearchIndex) searchBuffer(ctx context.Context, text string, runes []rune, compiled *compiledSearchQuery, emit func(start, end int) error) error {
 	if compiled.options.Regex {
-		hasStartAnchor := strings.Contains(compiled.raw, "^") || strings.Contains(compiled.raw, `\A`)
+		hasStartAnchor := regexHasStartAnchor(compiled.raw)
 		if !compiled.options.WholeWord || hasStartAnchor {
 			locs := compiled.re.FindAllStringIndex(text, -1)
 			prevByte, codeOffset := 0, 0
@@ -1666,4 +1666,46 @@ func (r *Renderer) extractFastPlainPageText(ctx context.Context, page *PageConte
 		}
 	}
 	return sb.String(), true
+}
+
+// regexHasStartAnchor 判断正则表达式在字符类外部是否包含行首或文本首锚点
+// 入参: pattern 原始正则表达式
+// 返回: bool 是否含行首或文本首锚点
+func regexHasStartAnchor(pattern string) bool {
+	inClass := false
+	escaped := false
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if escaped {
+			if !inClass && ch == 'A' {
+				return true
+			}
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if inClass {
+			if ch == ']' {
+				inClass = false
+			}
+			continue
+		}
+		if ch == '[' {
+			inClass = true
+			if i+1 < len(pattern) && pattern[i+1] == '^' {
+				i++
+			}
+			if i+1 < len(pattern) && pattern[i+1] == ']' {
+				i++
+			}
+			continue
+		}
+		if ch == '^' {
+			return true
+		}
+	}
+	return false
 }

@@ -487,7 +487,7 @@ func (s *fileStore) beginHolderCall(holder, name string, args []any) func(bool) 
 				case "ofdgoClearImport":
 					state.importToken = ""
 					state.detectToken = ""
-				case "ofdgoImportPages", "ofdgoImportDocuments":
+				case "ofdgoImportPages", "ofdgoImportDocuments", "ofdgoSelectDocument", "ofdgoSelectVersion":
 					if ok {
 						state.importToken = ""
 						state.detectToken = ""
@@ -1011,21 +1011,25 @@ func (s *fileStore) child(id, name string, directory, create bool) (map[string]a
 	}
 	path := filepath.Join(parent.path, name)
 	norm := normalizePath(path)
-	if key, ok := s.pathIndex[norm]; ok {
-		if entry := s.entries[key]; entry != nil && !entry.retired && entry.directory == directory {
-			if _, err := os.Stat(path); err == nil {
-				entry.reused = true
-				return s.descriptor(key), false, false, nil
-			} else if errors.Is(err, os.ErrNotExist) {
-				s.unregisterIndex(entry)
-			}
-		}
-	}
 	root, err := os.OpenRoot(parent.path)
 	if err != nil {
 		return nil, false, false, err
 	}
 	defer root.Close()
+	if key, ok := s.pathIndex[norm]; ok {
+		if entry := s.entries[key]; entry != nil && !entry.retired && entry.directory == directory {
+			if info, statErr := root.Stat(name); statErr == nil && info.IsDir() == directory {
+				entry.reused = true
+				return s.descriptor(key), false, false, nil
+			} else if errors.Is(statErr, os.ErrNotExist) {
+				s.unregisterIndex(entry)
+			} else if statErr != nil {
+				return nil, false, false, statErr
+			} else {
+				return nil, false, false, fmt.Errorf("文件类型不匹配")
+			}
+		}
+	}
 	info, err := root.Stat(name)
 	created := false
 	if errors.Is(err, os.ErrNotExist) && create {

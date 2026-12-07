@@ -46,12 +46,17 @@ const (
 	pipeRejectRemoteClients   = 0x00000008
 	securitySQOSPresent       = 0x00100000
 	securityAnonymous         = 0x00000000
+	elevatePipeTimeoutMs      = 60000
+	elevateExitTimeoutMs      = 15000
+	elevateMaxResponseBytes   = 64 << 10
 )
 
-// Windows Shell系统动态库句柄与ShellExecuteExW函数入口
+// Windows Shell与Kernel32动态库句柄及系统函数入口
 var (
-	modShell32          = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteExW = modShell32.NewProc("ShellExecuteExW")
+	modShell32                      = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW             = modShell32.NewProc("ShellExecuteExW")
+	modKernel32                     = windows.NewLazySystemDLL("kernel32.dll")
+	procGetNamedPipeClientProcessId = modKernel32.NewProc("GetNamedPipeClientProcessId")
 )
 
 // shellExecuteInfo 对应Win32 SHELLEXECUTEINFOW结构体内存布局
@@ -137,7 +142,9 @@ func runElevated(req elevatedRequest) error {
 	}
 	procHandle, err := launchElevatedSelf(token)
 	if err != nil {
-		_ = windows.CancelIoEx(pipe, &connectOv)
+		if errors.Is(connectErr, windows.ERROR_IO_PENDING) {
+			cancelPipeOverlapped(pipe, &connectOv)
+		}
 		return err
 	}
 	defer windows.CloseHandle(procHandle)
@@ -145,20 +152,27 @@ func runElevated(req elevatedRequest) error {
 		if err := waitPipeEvent(pipe, &connectOv, connectEvent, procHandle); err != nil {
 			return err
 		}
+		var connected uint32
+		if err := windows.GetOverlappedResult(pipe, &connectOv, &connected, false); err != nil {
+			return fmt.Errorf("连接特权任务管道失败: %w", err)
+		}
+	}
+	if err := verifyElevatedPipeClient(pipe, procHandle); err != nil {
+		return err
 	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
 	payload = append(payload, '\n')
-	if err := writePipeOverlapped(pipe, payload); err != nil {
+	if err := writePipeOverlapped(pipe, payload, procHandle); err != nil {
 		return err
 	}
-	replyBytes, err := readPipeOverlapped(pipe)
+	replyBytes, err := readPipeOverlapped(pipe, procHandle)
 	if err != nil {
 		return err
 	}
-	_, _ = windows.WaitForSingleObject(procHandle, windows.INFINITE)
+	_, _ = windows.WaitForSingleObject(procHandle, elevateExitTimeoutMs)
 	var resp elevatedResponse
 	if err := json.Unmarshal(bytes.TrimSpace(replyBytes), &resp); err != nil {
 		return errors.New("读取特权任务结果失败")
@@ -218,42 +232,75 @@ func launchElevatedSelf(token string) (windows.Handle, error) {
 	return sei.hProcess, nil
 }
 
-// waitPipeEvent 等待异步命名管道操作完成，传入子进程句柄时同步监听其异常退出以防挂死
+// cancelPipeOverlapped 取消挂起的重叠管道I/O并阻塞等待内核完成，避免释放栈上Overlapped结构引发内存破坏
+// 入参: pipe 管道句柄, ov 重叠结构指针
+func cancelPipeOverlapped(pipe windows.Handle, ov *windows.Overlapped) {
+	_ = windows.CancelIoEx(pipe, ov)
+	var n uint32
+	_ = windows.GetOverlappedResult(pipe, ov, &n, true)
+}
+
+// verifyElevatedPipeClient 核对连入命名管道的对端进程编号是否与刚拉起的提权子进程一致
+// 入参: pipe 已连接管道句柄, proc 子进程句柄
+// 返回: error 校验失败错误
+func verifyElevatedPipeClient(pipe, proc windows.Handle) error {
+	wantPID, err := windows.GetProcessId(proc)
+	if err != nil || wantPID == 0 {
+		return errors.New("无法识别特权进程身份")
+	}
+	var gotPID uint32
+	ok, _, callErr := procGetNamedPipeClientProcessId.Call(uintptr(pipe), uintptr(unsafe.Pointer(&gotPID)))
+	if ok == 0 {
+		return fmt.Errorf("校验特权进程身份失败: %w", callErr)
+	}
+	if gotPID != wantPID {
+		return errors.New("特权任务管道对端身份不匹配")
+	}
+	return nil
+}
+
+// waitPipeEvent 等待异步命名管道操作完成，传入子进程句柄时同步监听其异常退出与超时以防挂死
 // 入参: pipe 管道句柄, ov 重叠结构, event 完成事件, proc 可选子进程句柄
-// 返回: error 退出或等待错误
+// 返回: error 退出、超时或等待错误
 func waitPipeEvent(pipe windows.Handle, ov *windows.Overlapped, event, proc windows.Handle) error {
 	if proc == 0 {
-		res, err := windows.WaitForSingleObject(event, windows.INFINITE)
+		res, err := windows.WaitForSingleObject(event, elevatePipeTimeoutMs)
 		if err != nil {
-			_ = windows.CancelIoEx(pipe, ov)
+			cancelPipeOverlapped(pipe, ov)
 			return err
 		}
 		if res == windows.WAIT_OBJECT_0 {
 			return nil
 		}
-		_ = windows.CancelIoEx(pipe, ov)
+		cancelPipeOverlapped(pipe, ov)
+		if res == uint32(windows.WAIT_TIMEOUT) {
+			return errors.New("等待特权任务超时")
+		}
 		return errors.New("等待特权任务失败")
 	}
 	handles := []windows.Handle{event, proc}
-	res, err := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
+	res, err := windows.WaitForMultipleObjects(handles, false, elevatePipeTimeoutMs)
 	if err != nil {
-		_ = windows.CancelIoEx(pipe, ov)
+		cancelPipeOverlapped(pipe, ov)
 		return err
 	}
 	if res == windows.WAIT_OBJECT_0 {
 		return nil
 	}
-	_ = windows.CancelIoEx(pipe, ov)
+	cancelPipeOverlapped(pipe, ov)
 	if res == windows.WAIT_OBJECT_0+1 {
 		return errors.New("特权任务异常中止")
+	}
+	if res == uint32(windows.WAIT_TIMEOUT) {
+		return errors.New("等待特权任务超时")
 	}
 	return errors.New("等待特权任务失败")
 }
 
 // writePipeOverlapped 向重叠模式命名管道完整写入字节载荷
-// 入参: pipe 管道句柄, data 待写入字节
+// 入参: pipe 管道句柄, data 待写入字节, proc 子进程句柄
 // 返回: error 写入错误
-func writePipeOverlapped(pipe windows.Handle, data []byte) error {
+func writePipeOverlapped(pipe windows.Handle, data []byte, proc windows.Handle) error {
 	event, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return err
@@ -265,7 +312,7 @@ func writePipeOverlapped(pipe windows.Handle, data []byte) error {
 		var n uint32
 		err := windows.WriteFile(pipe, data, &n, &ov)
 		if errors.Is(err, windows.ERROR_IO_PENDING) {
-			if waitErr := waitPipeEvent(pipe, &ov, event, 0); waitErr != nil {
+			if waitErr := waitPipeEvent(pipe, &ov, event, proc); waitErr != nil {
 				return waitErr
 			}
 			err = windows.GetOverlappedResult(pipe, &ov, &n, false)
@@ -278,10 +325,10 @@ func writePipeOverlapped(pipe windows.Handle, data []byte) error {
 	return nil
 }
 
-// readPipeOverlapped 从重叠模式命名管道读取一行JSON响应
-// 入参: pipe 管道句柄
+// readPipeOverlapped 从重叠模式命名管道读取一行受容量限制的JSON响应
+// 入参: pipe 管道句柄, proc 子进程句柄
 // 返回: []byte 响应字节, error 读取错误
-func readPipeOverlapped(pipe windows.Handle) ([]byte, error) {
+func readPipeOverlapped(pipe, proc windows.Handle) ([]byte, error) {
 	event, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return nil, err
@@ -295,12 +342,15 @@ func readPipeOverlapped(pipe windows.Handle) ([]byte, error) {
 		var n uint32
 		err := windows.ReadFile(pipe, buf, &n, &ov)
 		if errors.Is(err, windows.ERROR_IO_PENDING) {
-			if waitErr := waitPipeEvent(pipe, &ov, event, 0); waitErr != nil {
+			if waitErr := waitPipeEvent(pipe, &ov, event, proc); waitErr != nil {
 				return nil, waitErr
 			}
 			err = windows.GetOverlappedResult(pipe, &ov, &n, false)
 		}
 		if n > 0 {
+			if out.Len()+int(n) > elevateMaxResponseBytes {
+				return nil, errors.New("特权任务响应超出大小限制")
+			}
 			out.Write(buf[:n])
 			if bytes.ContainsRune(out.Bytes(), '\n') {
 				return out.Bytes(), nil

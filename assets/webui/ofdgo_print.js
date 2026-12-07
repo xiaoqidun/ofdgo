@@ -515,7 +515,14 @@ export class PrintDialog {
 		let release;
 		printQueue = new Promise(resolve => { release = resolve; });
 		await previous;
-		if (!this.current(sequence)) { release(); return; }
+		if (!this.current(sequence)) {
+			release();
+			if (this.running === "print") {
+				this.running = false;
+				if (!this.destroyed) this.controls();
+			}
+			return;
+		}
 		this.releasePrint = release;
 		try {
 			this.root = document.querySelector("#ofdgoPrintDocument") || this.createRoot();
@@ -658,7 +665,10 @@ export class PrintDialog {
 			if (this.current(sequence)) this.status(error.name === "AbortError" ? "导出已取消" : error.message);
 		} finally {
 			await this.release?.(file);
-			if (this.current(sequence)) { this.running = false; this.controls(); }
+			if (this.running === "pdf") {
+				this.running = false;
+				if (!this.destroyed) this.controls();
+			}
 		}
 	}
 

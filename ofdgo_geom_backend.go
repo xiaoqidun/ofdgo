@@ -370,6 +370,15 @@ func (b DefaultBackend) Clip(r *Renderer, clips *Clips, matrix Matrix, parent *G
 	if clips == nil {
 		return parent, nil
 	}
+	if r != nil {
+		if r.clipDepth >= maxClipDepth {
+			return nil, fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
+		}
+		r.clipDepth++
+		defer func() {
+			r.clipDepth--
+		}()
+	}
 	var current *GeometryPath
 	if parent != nil {
 		cp := slices.Clone(*parent)

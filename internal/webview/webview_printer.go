@@ -44,6 +44,8 @@ type virtualPrinterStatus struct {
 // startVirtualPrinterOnBoot 在宿主启动阶段按配置拉起本地IPP虚拟打印服务，失败仅记录错误不阻断主界面
 // 入参: ctx 运行Context
 func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
+	h.printerOpMu.Lock()
+	defer h.printerOpMu.Unlock()
 	h.configMu.Lock()
 	cfg := h.config.VirtualPrinter
 	h.configMu.Unlock()
@@ -52,7 +54,7 @@ func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
 	}
 	h.printerMu.Lock()
 	defer h.printerMu.Unlock()
-	if h.printerServer != nil {
+	if h.printerClosed || h.printerServer != nil {
 		return
 	}
 	srv, err := h.newVirtualPrinterServer(ctx, cfg.ListenAddress)
@@ -68,7 +70,10 @@ func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
 
 // stopVirtualPrinter 关闭正在运行的本地IPP虚拟打印服务并清理临时目录
 func (h *host) stopVirtualPrinter() {
+	h.printerOpMu.Lock()
+	defer h.printerOpMu.Unlock()
 	h.printerMu.Lock()
+	h.printerClosed = true
 	srv := h.printerServer
 	h.printerServer = nil
 	h.printerError = ""
@@ -126,20 +131,28 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 	if err != nil {
 		return virtualPrinterStatus{}, err
 	}
+	h.printerOpMu.Lock()
+	defer h.printerOpMu.Unlock()
 	h.configMu.Lock()
 	previous := h.config.VirtualPrinter
 	h.configMu.Unlock()
 	h.printerMu.Lock()
+	if h.printerClosed {
+		h.printerMu.Unlock()
+		return virtualPrinterStatus{}, errors.New("宿主已关闭")
+	}
 	oldSrv := h.printerServer
 	if oldSrv == nil && printer.Probe(next.ListenAddress) != "" {
 		h.printerMu.Unlock()
 		return h.queryVirtualPrinter(), nil
 	}
 	needRestart := !next.Enabled || oldSrv == nil || previous.ListenAddress != next.ListenAddress
+	stoppedOld := false
 	if needRestart && oldSrv != nil {
 		h.printerServer = nil
 		h.printerMu.Unlock()
 		_ = oldSrv.Close()
+		stoppedOld = true
 		h.printerMu.Lock()
 	}
 	var startedSrv *printer.Server
@@ -184,6 +197,18 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 			}
 			h.printerMu.Unlock()
 			_ = startedSrv.Close()
+		}
+		if stoppedOld && previous.Enabled {
+			h.printerMu.Lock()
+			if !h.printerClosed && h.printerServer == nil {
+				if restored, restoreErr := h.newVirtualPrinterServer(context.Background(), previous.ListenAddress); restoreErr == nil {
+					h.printerServer = restored
+					h.printerError = ""
+				} else if printer.Probe(previous.ListenAddress) == "" {
+					h.printerError = restoreErr.Error()
+				}
+			}
+			h.printerMu.Unlock()
 		}
 		return virtualPrinterStatus{}, saveErr
 	}

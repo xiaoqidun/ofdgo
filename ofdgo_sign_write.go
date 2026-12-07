@@ -276,7 +276,7 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 	}
 	var count int64
 	output := convertWriter{ctx: ctx, writer: writer, count: &count}
-	err := signatureWriteZIPOverlayTo(ctx, output, baseZip, encSource, overlay, removed, options.Compression)
+	err := signatureWriteZIPOverlayTo(ctx, output, baseZip, encSource, overlay, removed, options.Compression, r.entryLimit())
 	return count, err
 }
 
@@ -3045,9 +3045,9 @@ func signatureWriteAvailableInView(view *Reader, overlay map[string][]byte, name
 }
 
 // signatureWriteZIPOverlayTo 写出已回验包内容，对未修改ZIP源条目采用OpenRaw与CreateRaw原样直通
-// 入参: ctx 取消上下文, writer 目标写入器, baseZip 只读底包, encSource 加密只读源, overlay 增量覆盖层, removed 已删除条目集合, compression 压缩选项
+// 入参: ctx 取消上下文, writer 目标写入器, baseZip 只读底包, encSource 加密只读源, overlay 增量覆盖层, removed 已删除条目集合, compression 压缩选项, entryLimit 单条目解压字节上限
 // 返回: error 写出或取消错误
-func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *zip.Reader, encSource *encryptedPackageSource, overlay map[string][]byte, removed map[string]bool, compression CompressionOptions) error {
+func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *zip.Reader, encSource *encryptedPackageSource, overlay map[string][]byte, removed map[string]bool, compression CompressionOptions, entryLimit int64) error {
 	all := make(map[string]*zip.File)
 	namesSet := make(map[string]bool, len(overlay))
 	if baseZip != nil {
@@ -3120,6 +3120,9 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 			rc, err := zf.Open()
 			if err != nil {
 				return err
+			}
+			if entryLimit > 0 {
+				rc = &limitedEntryReader{ReadCloser: rc, name: name, remaining: entryLimit, limit: entryLimit}
 			}
 			f, err := w.Create(name)
 			if err != nil {

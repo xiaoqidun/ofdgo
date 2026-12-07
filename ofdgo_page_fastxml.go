@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -49,13 +50,15 @@ type fastXMLTag struct {
 
 // fastXMLScanner 在只读UTF-8字节切片上执行零反射OFD页面XML扫描
 type fastXMLScanner struct {
-	ctx      context.Context
-	data     []byte
-	pos      int
-	ns       []fastXMLNSBinding
-	attrPool []fastXMLAttr
-	steps    int
-	failed   bool
+	ctx       context.Context
+	data      []byte
+	pos       int
+	ns        []fastXMLNSBinding
+	attrPool  []fastXMLAttr
+	steps     int
+	clipDepth int
+	failed    bool
+	err       error
 }
 
 // fastPendingTransform 记录与TextCode交错出现的CGTransform位置，语义与TextObject.UnmarshalXML一致
@@ -83,7 +86,7 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	if bytes.Contains(data[pos:], []byte("<!DOCTYPE")) || bytes.Contains(data[pos:], []byte("<!ENTITY")) {
 		return PageContent{}, false, nil
 	}
-	if fillTyped && bytes.Contains(data[pos:], []byte("PageBlock")) {
+	if !textOnly && bytes.Contains(data[pos:], []byte("PageBlock")) {
 		return PageContent{}, false, nil
 	}
 	s := fastXMLScanner{
@@ -95,6 +98,9 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	}
 	tag, ok := s.nextStartTag()
 	if !ok || s.failed || string(tag.local) != "Page" {
+		if s.err != nil {
+			return PageContent{}, false, s.err
+		}
 		if err := ctx.Err(); err != nil {
 			return PageContent{}, false, err
 		}
@@ -103,6 +109,9 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	content := PageContent{XMLName: xml.Name{Space: tag.space, Local: "Page"}}
 	if !tag.selfEnd {
 		if !s.decodePageChildren(tag, &content, textOnly, fillTyped) {
+			if s.err != nil {
+				return PageContent{}, false, s.err
+			}
 			if err := ctx.Err(); err != nil {
 				return PageContent{}, false, err
 			}
@@ -1023,7 +1032,8 @@ func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]Graph
 				return false
 			}
 		case "PageBlock":
-			if len(blockStack) >= 64 {
+			if len(blockStack) >= maxPageBlockDepth {
+				s.err = fmt.Errorf("page block nesting depth exceeds limit %d", maxPageBlockDepth)
 				s.failed = true
 				return false
 			}
@@ -1960,6 +1970,15 @@ func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
 // 入参: tag Clips起始标签
 // 返回: *Clips 裁剪集合, bool 是否成功
 func (s *fastXMLScanner) decodeClips(tag fastXMLTag) (*Clips, bool) {
+	if s.clipDepth >= maxClipDepth {
+		s.err = fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
+		s.failed = true
+		return nil, false
+	}
+	s.clipDepth++
+	defer func() {
+		s.clipDepth--
+	}()
 	clips := &Clips{}
 	if classifyOFDNamespace(tag.space) == ofdXMLLegacy {
 		transform := true

@@ -219,13 +219,13 @@ func CompositeInterpolate(target *CompositePixel, source CompositePixel, shape f
 			target.Values = values
 		}
 		target.Alpha = alpha
-		effect := target.Effect*invShape + source.Effect
+		effect := target.Effect*invShape + source.Effect*shape
 		if effect < 0 {
 			effect = 0
 		} else if effect > 1 {
 			effect = 1
 		}
-		target.Effect = effect * shape
+		target.Effect = effect
 		return nil
 	}
 slow:

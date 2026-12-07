@@ -42,7 +42,10 @@ const (
 	ModeDesktop       = "desktop"
 	headerPrinterMode = "X-OFDGo-Printer"
 	maxRetainedJobs   = 64
+	maxPendingJobs    = 16
+	staleJobAgeSec    = 600
 	maxIPPHeaderBytes = 1 << 20
+	maxSpoolBytes     = 512 << 20
 )
 
 // Options 配置纯Go无依赖IPP 2.0虚拟打印服务参数
@@ -92,6 +95,7 @@ type jobState struct {
 	completed  int32
 	sourcePath string
 	bytesCount int64
+	receiving  bool
 	prepare    *jobPrepare
 }
 
@@ -116,6 +120,7 @@ type Server struct {
 	cancel    context.CancelFunc
 	queue     chan queuedJob
 	wg        sync.WaitGroup
+	reqWG     sync.WaitGroup
 	mu        sync.Mutex
 	nextJobID int32
 	jobs      map[int32]*jobState
@@ -351,6 +356,9 @@ func Start(parent context.Context, options Options) (*Server, error) {
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 	s.wg.Add(2)
 	go func() {
@@ -402,6 +410,7 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 	s.cancel()
 	err := s.httpSrv.Close()
+	s.reqWG.Wait()
 	s.wg.Wait()
 	_ = os.RemoveAll(s.tempDir)
 	return err

@@ -244,9 +244,11 @@ func (p PathObject) ReshapeFrame(box Box) (PathObject, error) {
 	if err := validateCreationBox(bounds); err != nil {
 		return PathObject{}, err
 	}
+	origBox, _ := ParseBox(p.Boundary)
 	p.Boundary = editorBoxString(bounds)
 	p.CTM = TranslationMatrix(-bounds.X, -bounds.Y).Multiply(matrix).String()
 	p.AbbreviatedData = shape.AbbreviatedData
+	compensateReshapeOrigin(&p, origBox, bounds)
 	return p, nil
 }
 
@@ -302,6 +304,7 @@ func (p PathObject) reshape(kind ShapeKind, box Box) (PathObject, error) {
 	if err != nil {
 		return PathObject{}, err
 	}
+	origBox, _ := ParseBox(p.Boundary)
 	boundary, _ := ParseBox(shape.Boundary)
 	if m.a > 0 && m.d > 0 && m.b == 0 && m.c == 0 && m.e == 0 && m.f == 0 {
 		p.Boundary = fmt.Sprintf("%g %g %g %g", box.X+boundary.X*m.a, box.Y+boundary.Y*m.d, boundary.W*m.a, boundary.H*m.d)
@@ -320,5 +323,25 @@ func (p PathObject) reshape(kind ShapeKind, box Box) (PathObject, error) {
 		p.CTM = TranslationMatrix(-bounds.X, -bounds.Y).Multiply(m).String()
 	}
 	p.AbbreviatedData = shape.AbbreviatedData
+	if nextBox, parseErr := ParseBox(p.Boundary); parseErr == nil {
+		compensateReshapeOrigin(&p, origBox, nextBox)
+	}
 	return p, nil
+}
+
+// compensateReshapeOrigin 在路径重塑导致Boundary原点偏移时同步补偿非随CTM裁剪及局部对象着色
+// 入参: p 重塑后的路径对象指针, before 重塑前Boundary, after 重塑后Boundary
+func compensateReshapeOrigin(p *PathObject, before, after Box) {
+	dx, dy := before.X-after.X, before.Y-after.Y
+	if math.Abs(dx) <= 1e-9 && math.Abs(dy) <= 1e-9 {
+		return
+	}
+	shift := TranslationMatrix(dx, dy)
+	transformColorShading(p.FillColor, shift)
+	if p.StrokeColor != nil {
+		transformColorShading((*FillColor)(p.StrokeColor), shift)
+	}
+	if p.Clips != nil && !p.Clips.usesObjectMatrix() {
+		p.Clips = transformObjectClips(p.Clips, shift)
+	}
 }

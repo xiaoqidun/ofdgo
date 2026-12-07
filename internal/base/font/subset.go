@@ -109,14 +109,26 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 	if sfnt.IsCFF {
 		if !mapped {
 			keep := map[uint16]bool{0: true}
+			chars := make(map[rune]bool)
 			for _, gid := range glyphs {
 				if gid >= sfnt.NumGlyphs() {
 					return nil, fmt.Errorf("CFF glyph index out of range")
 				}
 				keep[gid] = true
+				for _, char := range sfnt.glyphCharacters(gid) {
+					chars[char] = true
+				}
+			}
+			var variations []byte
+			if sfnt.hasCmapVariations && !sfnt.isSymbolFont() {
+				var ok bool
+				variations, ok = subsetCmapVariationsForGlyphs(sfnt.Tables["cmap"], chars, keep, sfnt.NumGlyphs())
+				if !ok {
+					return nil, fmt.Errorf("invalid cmap variation table")
+				}
 			}
 			if compact, ids, err := compactCFFDirect(sfnt.Tables["CFF "], int(sfnt.NumGlyphs()), keep); err == nil {
-				if result, err := compactCFFTables(sfnt, compact, ids, nil, nil); err == nil {
+				if result, err := compactCFFTables(sfnt, compact, ids, nil, variations); err == nil {
 					return result, nil
 				}
 			}
@@ -174,7 +186,32 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 		}
 		return sfnt.Write(), nil
 	}
-	return subsetCompactSFNTFont(sfnt, glyphs, nil, nil)
+	var variations []byte
+	if sfnt.hasCmapVariations && !sfnt.isSymbolFont() {
+		keep := map[uint16]bool{0: true}
+		chars := make(map[rune]bool)
+		for _, gid := range glyphs {
+			if gid >= sfnt.NumGlyphs() {
+				return nil, fmt.Errorf("font glyph index out of range")
+			}
+			keep[gid] = true
+			for _, char := range sfnt.glyphCharacters(gid) {
+				chars[char] = true
+			}
+		}
+		var ok bool
+		variations, ok = subsetCmapVariationsForGlyphs(sfnt.Tables["cmap"], chars, keep, sfnt.NumGlyphs())
+		if !ok {
+			return nil, fmt.Errorf("invalid cmap variation table")
+		}
+		extra := make([]uint16, 0, len(keep))
+		for gid := range keep {
+			extra = append(extra, gid)
+		}
+		slices.Sort(extra)
+		glyphs = extra
+	}
+	return subsetCompactSFNTFont(sfnt, glyphs, nil, variations)
 }
 
 // SubsetSourceSFNT 裁剪静态TrueType或CFF原有字体，保留组合依赖、度量和提示指令

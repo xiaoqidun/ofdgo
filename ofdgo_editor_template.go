@@ -19,7 +19,9 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"path"
+	"strings"
 )
 
 // TemplateReference 普通页面的模板引用，保留原始模板标识及绑定层次
@@ -301,7 +303,7 @@ func (e *Editor) CreateTemplateFromPage(page int, name, zOrder string) (string, 
 		if err := e.collectCompositeIDs(root, ids); err != nil {
 			return err
 		}
-		data, err = editorXMLRemapIDs(data, root, ids)
+		data, err = editorXMLRemapOnlyIDs(data, root, ids)
 		if err != nil {
 			return err
 		}
@@ -517,5 +519,167 @@ func (e *Editor) editTemplateDefinition(id string, edit func(*Reader, []byte, *e
 			return err
 		}
 		return e.commitLayerTemplateParts(r, map[string][]byte{r.documentRoot: next})
+	})
+}
+
+// replacePageTemplates 原位替换页面内指定模板标识引用，保持多模板的原始ZOrder与叠放顺序
+// 入参: page 零基页码, replacements 旧模板ID到新模板ID映射
+// 返回: error 读写或结构错误
+func (e *Editor) replacePageTemplates(page int, replacements map[string]string) error {
+	if len(replacements) == 0 {
+		return nil
+	}
+	normalized := make(map[string]string, len(replacements))
+	for oldID, newID := range replacements {
+		if key := editorResourceID(oldID); key != "" && newID != "" {
+			normalized[key] = newID
+		}
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	return e.editLayerPage(page, func(_ *Reader, data []byte, root *editorXML) ([]byte, error) {
+		var patches []editorXMLPatch
+		for _, node := range editorStructureChildren(root, "Template") {
+			if nextID, ok := normalized[editorResourceID(node.attr("TemplateID"))]; ok && node.attr("TemplateID") != nextID {
+				patch, err := editorXMLAttributePatch(data, node, "TemplateID", nextID)
+				if err != nil {
+					return nil, err
+				}
+				patches = append(patches, patch)
+			}
+		}
+		if len(patches) == 0 {
+			return data, nil
+		}
+		return editorPatchXML(data, patches), nil
+	})
+}
+
+// retireUnreferencedTemplates 清理当前文档已不再被任何页面或剩余模板引用的旧模板声明并登记文件淘汰
+// 入参: oldIDs 候选旧模板标识列表
+// 返回: error 读取或提交错误
+func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
+	if len(oldIDs) == 0 {
+		return nil
+	}
+	candidates := make(map[string]bool, len(oldIDs))
+	for _, id := range oldIDs {
+		if key := editorResourceID(id); key != "" {
+			candidates[key] = true
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	return e.Transaction(func(_ *Editor) error {
+		ctx := context.Background()
+		r, err := e.reader(nil)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		doc, err := r.docInternal()
+		if err != nil {
+			return err
+		}
+		if err := r.preloadPageHeadersContext(ctx, doc.Pages.Page); err != nil {
+			return err
+		}
+		referenced := make(map[string]bool)
+		for _, item := range doc.Pages.Page {
+			page, err := r.readPageHeaderContext(ctx, item)
+			if err != nil {
+				return err
+			}
+			for _, ref := range page.Template {
+				if key := editorResourceID(ref.TemplateID); key != "" {
+					referenced[key] = true
+				}
+			}
+		}
+		tplByID := make(map[string]TemplatePage, len(doc.CommonData.TemplatePage))
+		for _, tpl := range doc.CommonData.TemplatePage {
+			if key := editorResourceID(tpl.ID); key != "" {
+				tplByID[key] = tpl
+			}
+		}
+		queue := make([]string, 0, len(referenced))
+		for id := range referenced {
+			queue = append(queue, id)
+		}
+		for len(queue) > 0 {
+			id := queue[0]
+			queue = queue[1:]
+			tpl, ok := tplByID[id]
+			if !ok {
+				continue
+			}
+			header, err := r.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+			if err != nil {
+				continue
+			}
+			for _, ref := range header.Template {
+				if key := editorResourceID(ref.TemplateID); key != "" && !referenced[key] {
+					referenced[key] = true
+					queue = append(queue, key)
+				}
+			}
+		}
+		docData, err := r.readFile(r.documentRoot)
+		if err != nil {
+			return err
+		}
+		root, err := parseEditorXML(docData)
+		if err != nil {
+			return err
+		}
+		common := root.child("CommonData")
+		if common == nil {
+			return nil
+		}
+		var patches []editorXMLPatch
+		retiredPaths := make(map[string]bool)
+		for _, node := range editorStructureChildren(common, "TemplatePage") {
+			key := editorResourceID(node.attr("ID"))
+			if !candidates[key] || referenced[key] {
+				continue
+			}
+			patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
+			if tpl, ok := tplByID[key]; ok {
+				tplPath := cleanPackagePath(r.ResPath(tpl.BaseLoc))
+				if tplPath != "" && tplPath != "." {
+					retiredPaths[tplPath] = true
+					if raw, readErr := r.readFile(tplPath); readErr == nil {
+						if tplRoot, parseErr := parseEditorXML(raw); parseErr == nil {
+							for _, child := range tplRoot.children {
+								if child.matchesOFD("PageRes") && len(child.children) == 0 {
+									if loc := strings.TrimSpace(editorImportText(raw, child)); loc != "" {
+										if resPath := cleanPackagePath(resolveResourcePath(tplPath, "", loc)); resPath != "" && resPath != "." {
+											retiredPaths[resPath] = true
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(patches) == 0 {
+			return nil
+		}
+		nextDoc := editorPatchXML(docData, patches)
+		if e.source != nil && len(retiredPaths) > 0 {
+			nextSource := *e.source
+			nextSource.retiredAttachments = maps.Clone(e.source.retiredAttachments)
+			if nextSource.retiredAttachments == nil {
+				nextSource.retiredAttachments = make(map[string]bool, len(retiredPaths))
+			}
+			maps.Copy(nextSource.retiredAttachments, retiredPaths)
+			nextSource.mayShrinkResources = true
+			return e.commitAnnotationPartsContext(ctx, &nextSource, map[string][]byte{r.documentRoot: nextDoc})
+		}
+		return e.commitLayerTemplateParts(r, map[string][]byte{r.documentRoot: nextDoc})
 	})
 }

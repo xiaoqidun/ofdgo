@@ -231,7 +231,7 @@ func verifySignatureTimestamp(token, data []byte, altData [][]byte, o SignatureT
 	if cert == nil {
 		return fmt.Errorf("TSA certificate not found")
 	}
-	if err := verifyTimestampESS(attrs, cert); err != nil {
+	if err := verifyTimestampESS(attrs, cert, policy); err != nil {
 		return err
 	}
 	c, err := parseSignatureCertificate(cert)
@@ -473,9 +473,9 @@ func signatureAuthenticatedAttributes(data []byte) (map[string]asn1.RawValue, er
 }
 
 // verifyTimestampESS 验证ESS证书摘要及颁发者序列号绑定
-// 入参: attrs 签名属性, cert TSA证书DER
+// 入参: attrs 签名属性, cert TSA证书DER, policy 算法策略
 // 返回: error 绑定错误
-func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte) error {
+func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte, policy *SignaturePolicy) error {
 	found := false
 	for _, oid := range []string{signAttrESS, signAttrESSV2} {
 		value, exists := attrs[oid]
@@ -506,6 +506,9 @@ func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte) error {
 					return err
 				}
 				idx++
+			}
+			if err := signatureAlgorithmPolicy(policy, "", method); err != nil {
+				return err
 			}
 		}
 		if len(fields) < idx+1 || len(fields) > idx+2 {
@@ -608,6 +611,11 @@ func (report *SignatureVerifyReport) applySignatureTimestamps(ctx context.Contex
 	}
 	allowUntrusted := len(options.TrustCerts) == 0 && !options.Required && o.Timestamp == nil
 	policy := &SignaturePolicy{RejectWeakAlgorithms: true}
+	if o.Policy != nil {
+		copied := *o.Policy
+		copied.RejectWeakAlgorithms = true
+		policy = &copied
+	}
 	evidence := append([]signatureTimestampEvidence(nil), embedded...)
 	for _, token := range options.Tokens {
 		evidence = append(evidence, signatureTimestampEvidence{Token: token, Data: signedValue})

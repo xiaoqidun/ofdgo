@@ -23,6 +23,9 @@ import (
 	"unicode/utf8"
 )
 
+// maxExtendedCmapMappings 限制扩展cmap格式13允许展开的最大码点数，防止微小字体触发内存放大
+const maxExtendedCmapMappings = 65536
+
 // cmapSegment cmap表段结构，记录起止字符编码与压缩模式
 type cmapSegment struct {
 	start, end uint16
@@ -344,6 +347,7 @@ func parseCmapExtended(data []byte) (map[rune]uint16, error) {
 		return nil, fmt.Errorf("invalid extended cmap group count")
 	}
 	var previous uint32
+	var mapped uint64
 	for index := uint64(0); index < count; index++ {
 		group := data[offset+int(index)*12:]
 		first, last, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), uint64(binary.BigEndian.Uint32(group[8:]))
@@ -351,6 +355,11 @@ func parseCmapExtended(data []byte) (map[rune]uint16, error) {
 			return nil, fmt.Errorf("invalid extended cmap group order")
 		}
 		previous = last
+		span := uint64(last) - uint64(first) + 1
+		if format == 13 && (span > maxExtendedCmapMappings || mapped > maxExtendedCmapMappings-span) {
+			return nil, fmt.Errorf("extended cmap format 13 mapping count exceeds limit")
+		}
+		mapped += span
 		endGlyph := glyph
 		if format == 8 {
 			endGlyph += uint64(last) - uint64(first)

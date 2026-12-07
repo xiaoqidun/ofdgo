@@ -102,6 +102,7 @@ type Editor struct {
 	compatibility      CompatibilityOptions
 	docTokens          map[string]uint64
 	verTokens          map[string]uint64
+	pruneComposites    bool
 }
 
 // editorResource 文档内嵌资源

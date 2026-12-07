@@ -19,6 +19,7 @@ package printer
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,9 +29,21 @@ import (
 	"strings"
 )
 
+// errSpoolLimitExceeded 表示单作业文档载荷超出最大允许字节数
+var errSpoolLimitExceeded = errors.New("print job payload exceeds size limit")
+
 // serveHTTP 处理IPP over HTTP请求并路由至核心IPP操作状态机
 // 入参: w HTTP响应写入器, r HTTP请求
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	s.reqWG.Add(1)
+	s.mu.Unlock()
+	defer s.reqWG.Done()
 	basePath, jobTail, ok := parseEndpointPath(r.URL.Path)
 	if !ok {
 		http.NotFound(w, r)
@@ -177,12 +190,30 @@ func (s *Server) handlePrintJob(resp *ippWriter, req *ippMessage, payload io.Rea
 		return
 	}
 	job := s.newJob(req.stringValue("job-name"), req.stringValue("requesting-user-name"), format, jobStatePending)
+	if job == nil {
+		resp.writeBase(req.major, req.minor, statusServerBusy, req.reqID)
+		return
+	}
 	srcPath := filepath.Join(s.tempDir, fmt.Sprintf("job-%d.in", job.id))
-	n, err := s.spoolPayload(srcPath, payload, false)
+	s.mu.Lock()
+	if cur := s.jobs[job.id]; cur == nil || cur.state != jobStatePending {
+		s.mu.Unlock()
+		resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
+		return
+	} else {
+		cur.sourcePath = srcPath
+		cur.receiving = true
+	}
+	s.mu.Unlock()
+	n, err := s.spoolPayload(srcPath, payload, false, maxSpoolBytes)
 	if err != nil {
 		_ = os.Remove(srcPath)
 		s.markJobCanceled(job.id)
-		resp.writeBase(req.major, req.minor, statusClientBadRequest, req.reqID)
+		status := uint16(statusClientBadRequest)
+		if errors.Is(err, errSpoolLimitExceeded) {
+			status = statusClientRequestTooBig
+		}
+		resp.writeBase(req.major, req.minor, status, req.reqID)
 		return
 	}
 	if n == 0 {
@@ -191,7 +222,12 @@ func (s *Server) handlePrintJob(resp *ippWriter, req *ippMessage, payload io.Rea
 		resp.writeBase(req.major, req.minor, statusClientBadRequest, req.reqID)
 		return
 	}
-	snapshot := s.completeJob(job.id, format, n)
+	snapshot, ok := s.completeJob(job.id, format, n)
+	if !ok {
+		_ = os.Remove(srcPath)
+		resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
+		return
+	}
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 	s.writeJobAttributes(resp, printerURI, snapshot)
 	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath, prepare: snapshot.prepare})
@@ -201,6 +237,10 @@ func (s *Server) handlePrintJob(resp *ippWriter, req *ippMessage, payload io.Rea
 // 入参: resp 响应写入器, req IPP请求, printerURI 动态打印机URI
 func (s *Server) handleCreateJob(resp *ippWriter, req *ippMessage, printerURI string) {
 	job := s.newJob(req.stringValue("job-name"), req.stringValue("requesting-user-name"), req.stringValue("document-format"), jobStatePendingHeld)
+	if job == nil {
+		resp.writeBase(req.major, req.minor, statusServerBusy, req.reqID)
+		return
+	}
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 	s.writeJobAttributes(resp, printerURI, job)
 }
@@ -221,7 +261,7 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 		resp.writeBase(req.major, req.minor, statusClientNotFound, req.reqID)
 		return
 	}
-	if job.state == jobStateCompleted || job.state == jobStateCanceled {
+	if job.state != jobStatePendingHeld || job.receiving {
 		s.mu.Unlock()
 		resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
 		return
@@ -233,18 +273,31 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 		srcPath = filepath.Join(s.tempDir, fmt.Sprintf("job-%d.in", job.id))
 		job.sourcePath = srcPath
 	}
+	job.receiving = true
 	s.mu.Unlock()
-	n, err := s.spoolPayload(srcPath, payload, appendMode)
+	remaining := int64(maxSpoolBytes) - existing
+	n, err := s.spoolPayload(srcPath, payload, appendMode, remaining)
 	if err != nil {
 		_ = os.Remove(srcPath)
 		s.markJobCanceled(id)
-		resp.writeBase(req.major, req.minor, statusClientBadRequest, req.reqID)
+		status := uint16(statusClientBadRequest)
+		if errors.Is(err, errSpoolLimitExceeded) {
+			status = statusClientRequestTooBig
+		}
+		resp.writeBase(req.major, req.minor, status, req.reqID)
 		return
 	}
 	lastDoc := req.boolValue("last-document", true)
 	if !lastDoc {
 		s.mu.Lock()
 		if cur := s.jobs[id]; cur != nil {
+			cur.receiving = false
+			if cur.state != jobStatePendingHeld {
+				s.mu.Unlock()
+				_ = os.Remove(srcPath)
+				resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
+				return
+			}
 			if format != "" {
 				cur.format = format
 			}
@@ -256,6 +309,7 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 			return
 		}
 		s.mu.Unlock()
+		_ = os.Remove(srcPath)
 		resp.writeBase(req.major, req.minor, statusClientNotFound, req.reqID)
 		return
 	}
@@ -265,7 +319,12 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 		resp.writeBase(req.major, req.minor, statusClientBadRequest, req.reqID)
 		return
 	}
-	snapshot := s.completeJob(id, format, existing+n)
+	snapshot, ok := s.completeJob(id, format, existing+n)
+	if !ok {
+		_ = os.Remove(srcPath)
+		resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
+		return
+	}
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 	s.writeJobAttributes(resp, printerURI, snapshot)
 	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath, prepare: snapshot.prepare})
@@ -335,8 +394,10 @@ func (s *Server) handleCancelJob(resp *ippWriter, req *ippMessage, urlTail strin
 	var prep *jobPrepare
 	if job.state != jobStateCompleted {
 		job.state = jobStateCanceled
-		srcPath = job.sourcePath
-		job.sourcePath = ""
+		if !job.receiving {
+			srcPath = job.sourcePath
+			job.sourcePath = ""
+		}
 		prep = job.prepare
 		job.prepare = nil
 	}
@@ -350,10 +411,13 @@ func (s *Server) handleCancelJob(resp *ippWriter, req *ippMessage, urlTail strin
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 }
 
-// spoolPayload 将HTTP流中的文档载荷流式写入临时文件
-// 入参: path 临时文件路径, r 文档载荷流, appendMode 是否追加
-// 返回: int64 本次写入字节数, error 写入错误
-func (s *Server) spoolPayload(path string, r io.Reader, appendMode bool) (int64, error) {
+// spoolPayload 将HTTP流中的文档载荷按字节配额流式写入临时文件
+// 入参: path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 本次最大允许写入字节数
+// 返回: int64 本次写入字节数, error 写入或超限错误
+func (s *Server) spoolPayload(path string, r io.Reader, appendMode bool, limit int64) (int64, error) {
+	if limit < 0 {
+		return 0, errSpoolLimitExceeded
+	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if appendMode {
 		flags |= os.O_APPEND
@@ -364,7 +428,8 @@ func (s *Server) spoolPayload(path string, r io.Reader, appendMode bool) (int64,
 	if err != nil {
 		return 0, err
 	}
-	n, copyErr := io.Copy(f, r)
+	limited := io.LimitReader(r, limit+1)
+	n, copyErr := io.Copy(f, limited)
 	closeErr := f.Close()
 	if copyErr != nil {
 		return n, copyErr
@@ -372,15 +437,38 @@ func (s *Server) spoolPayload(path string, r io.Reader, appendMode bool) (int64,
 	if closeErr != nil {
 		return n, closeErr
 	}
+	if n > limit {
+		return n, errSpoolLimitExceeded
+	}
 	return n, nil
 }
 
-// newJob 分配新作业记录并按上限淘汰最老的已完成记录
+// newJob 分配新作业记录、清理滞留超期作业并限制活跃未完成作业并发数
 // 入参: name 作业名, user 发起用户名, format 声明格式, state 初始状态
-// 返回: *jobState 作业状态快照
+// 返回: *jobState 作业状态快照，活跃作业超限时返回nil
 func (s *Server) newJob(name, user, format string, state int32) *jobState {
+	var stalePaths []string
+	var stalePreps []*jobPrepare
+	defer func() {
+		for _, prep := range stalePreps {
+			prep.cancel()
+		}
+		for _, p := range stalePaths {
+			_ = os.Remove(p)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	stalePaths, stalePreps = s.pruneStaleJobsLocked()
+	active := 0
+	for _, existing := range s.jobs {
+		if existing.state != jobStateCompleted && existing.state != jobStateCanceled {
+			active++
+		}
+	}
+	if active >= maxPendingJobs {
+		return nil
+	}
 	id := s.nextJobID
 	s.nextJobID++
 	if strings.TrimSpace(name) == "" {
@@ -432,15 +520,20 @@ func (s *Server) startJobPrepareLocked(job *jobState) *jobPrepare {
 	return prep
 }
 
-// completeJob 更新作业为已完成状态并返回快照
+// completeJob 校验作业仍处于可完成状态后更新为已完成并返回快照，防止并发取消或重复入队
 // 入参: id 作业编号, format 文档格式, totalBytes 载荷总字节数
-// 返回: *jobState 作业状态快照
-func (s *Server) completeJob(id int32, format string, totalBytes int64) *jobState {
+// 返回: *jobState 作业状态快照, bool 是否允许继续入队处理
+func (s *Server) completeJob(id int32, format string, totalBytes int64) (*jobState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	job := s.jobs[id]
 	if job == nil {
-		return &jobState{id: id, state: jobStateCompleted, completed: s.uptimeSeconds()}
+		return nil, false
+	}
+	job.receiving = false
+	if job.state == jobStateCanceled || job.state == jobStateCompleted {
+		job.sourcePath = ""
+		return nil, false
 	}
 	if format != "" {
 		job.format = format
@@ -451,7 +544,7 @@ func (s *Server) completeJob(id int32, format string, totalBytes int64) *jobStat
 	job.completed = s.uptimeSeconds()
 	snapshot := *job
 	job.prepare = nil
-	return &snapshot
+	return &snapshot, true
 }
 
 // markJobCanceled 将指定作业标记为已取消
@@ -461,6 +554,7 @@ func (s *Server) markJobCanceled(id int32) {
 	s.mu.Lock()
 	if job := s.jobs[id]; job != nil {
 		job.state = jobStateCanceled
+		job.receiving = false
 		job.sourcePath = ""
 		prep = job.prepare
 		job.prepare = nil
@@ -471,15 +565,57 @@ func (s *Server) markJobCanceled(id int32) {
 	}
 }
 
-// trimJobsLocked 淘汰超出保留上限的旧作业记录，调用方持有s.mu
-func (s *Server) trimJobsLocked() {
-	for len(s.jobOrder) > maxRetainedJobs {
-		oldest := s.jobOrder[0]
-		s.jobOrder = s.jobOrder[1:]
-		if job := s.jobs[oldest]; job != nil && (job.state == jobStateCompleted || job.state == jobStateCanceled) {
-			delete(s.jobs, oldest)
+// isJobCanceled 查询指定作业是否已被标记为取消
+// 入参: id 作业编号
+// 返回: bool 是否已取消
+func (s *Server) isJobCanceled(id int32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.jobs[id]
+	return job != nil && job.state == jobStateCanceled
+}
+
+// pruneStaleJobsLocked 标记并收集长期滞留且未处于接收中的挂起作业，调用方持有s.mu
+// 返回: []string 待删临时文件路径, []*jobPrepare 待取消准备任务
+func (s *Server) pruneStaleJobsLocked() ([]string, []*jobPrepare) {
+	now := s.uptimeSeconds()
+	var paths []string
+	var preps []*jobPrepare
+	for _, job := range s.jobs {
+		if job.state == jobStatePendingHeld && !job.receiving && now-job.createdAt >= staleJobAgeSec {
+			job.state = jobStateCanceled
+			if job.sourcePath != "" {
+				paths = append(paths, job.sourcePath)
+				job.sourcePath = ""
+			}
+			if job.prepare != nil {
+				preps = append(preps, job.prepare)
+				job.prepare = nil
+			}
 		}
 	}
+	return paths, preps
+}
+
+// trimJobsLocked 淘汰超出保留上限的已完成或已取消旧作业记录，保留所有活跃未完成作业，调用方持有s.mu
+func (s *Server) trimJobsLocked() {
+	if len(s.jobOrder) <= maxRetainedJobs {
+		return
+	}
+	excess := len(s.jobOrder) - maxRetainedJobs
+	kept := s.jobOrder[:0]
+	for _, id := range s.jobOrder {
+		if excess > 0 {
+			job := s.jobs[id]
+			if job == nil || job.state == jobStateCompleted || job.state == jobStateCanceled {
+				delete(s.jobs, id)
+				excess--
+				continue
+			}
+		}
+		kept = append(kept, id)
+	}
+	s.jobOrder = kept
 }
 
 // enqueueJob 将已完成接收的打印作业放入后台转换队列

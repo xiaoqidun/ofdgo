@@ -118,30 +118,31 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 		}
 	}
 	var patches []editorXMLPatch
-	var walk func(*editorXML, int) error
-	walk = func(node *editorXML, depth int) error {
+	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace
+	var walk func(*editorXML, int) (int, int, error)
+	walk = func(node *editorXML, depth int) (int, int, error) {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, 0, err
 		}
 		if depth > 128 {
-			return fmt.Errorf("custom tag structure limit exceeded")
+			return 0, 0, fmt.Errorf("custom tag structure limit exceeded")
 		}
 		if node.name.Space != root.name.Space {
-			return nil
+			return 0, 0, nil
 		}
 		if node.name.Local == "ObjectRef" && len(node.children) == 0 {
 			value := strings.TrimSpace(editorImportText(data, node))
 			ids := structureObjectIDs(value)
 			if len(ids) == 0 {
-				return nil
+				return 0, 0, nil
 			}
 			page, next, err := rewrite(node.attr("PageRef"), ids)
 			if err != nil {
-				return err
+				return 0, 0, err
 			}
 			if len(next) == 0 {
 				patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
-				return nil
+				return 1, 1, nil
 			}
 			if strings.Join(next, ",") != strings.Join(ids, ",") {
 				var text bytes.Buffer
@@ -151,20 +152,28 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 			if page != node.attr("PageRef") {
 				patch, err := editorXMLAttributePatch(data, node, "PageRef", page)
 				if err != nil {
-					return err
+					return 0, 0, err
 				}
 				patches = append(patches, patch)
 			}
-			return nil
+			return 1, 0, nil
 		}
+		patchMark := len(patches)
+		totalRefs, removedRefs := 0, 0
 		for _, child := range node.children {
-			if err := walk(child, depth+1); err != nil {
-				return err
+			childTotal, childRemoved, err := walk(child, depth+1)
+			if err != nil {
+				return 0, 0, err
 			}
+			totalRefs += childTotal
+			removedRefs += childRemoved
 		}
-		return nil
+		if isRichText && node.name.Local == "Entry" && totalRefs > 0 && removedRefs == totalRefs {
+			patches = append(patches[:patchMark], editorXMLPatch{start: node.start, end: node.end})
+		}
+		return totalRefs, removedRefs, nil
 	}
-	if err := walk(root, 1); err != nil {
+	if _, _, err := walk(root, 1); err != nil {
 		return nil, err
 	}
 	if len(patches) == 0 {

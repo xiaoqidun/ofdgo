@@ -69,18 +69,22 @@ func NewImageStampAnnotation(options ImageStampOptions) (Annotation, error) {
 		value := *options.Alpha
 		alpha = &value
 	}
+	outerBox := options.Box
 	ctm := Matrix{a: options.Box.W, d: options.Box.H}
 	if options.Angle != 0 {
-		rad := options.Angle * math.Pi / 180
-		cos, sin := math.Cos(rad), math.Sin(rad)
-		rot := Matrix{a: cos, b: sin, c: -sin, d: cos}
-		ctm = TranslationMatrix(options.Box.W/2, options.Box.H/2).Multiply(rot).Multiply(TranslationMatrix(-options.Box.W/2, -options.Box.H/2)).Multiply(ctm)
+		rot, rotErr := editorRotationAngle(options.Angle)
+		if rotErr != nil {
+			return Annotation{}, rotErr
+		}
+		cx, cy := options.Box.X+options.Box.W/2, options.Box.Y+options.Box.H/2
+		outerBox = TranslationMatrix(cx, cy).Multiply(rot).Multiply(TranslationMatrix(-cx, -cy)).TransformBox(options.Box)
+		ctm = TranslationMatrix(outerBox.W/2, outerBox.H/2).Multiply(rot).Multiply(TranslationMatrix(-options.Box.W/2, -options.Box.H/2)).Multiply(ctm)
 	}
 	object := GraphicObject{
 		Type: "ImageObject",
 		ImageObject: ImageObject{
 			ResourceID: options.ResourceID,
-			Boundary:   editorBoxString(Box{W: options.Box.W, H: options.Box.H}),
+			Boundary:   editorBoxString(Box{W: outerBox.W, H: outerBox.H}),
 			CTM:        ctm.String(),
 			Alpha:      alpha,
 		},
@@ -90,7 +94,7 @@ func NewImageStampAnnotation(options ImageStampOptions) (Annotation, error) {
 		Creator: options.Creator,
 		Remark:  options.Remark,
 		Appearance: &Appearance{
-			Boundary: editorBoxString(options.Box),
+			Boundary: editorBoxString(outerBox),
 			Objects:  []GraphicObject{object},
 		},
 	}, nil
@@ -450,10 +454,11 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 	return e.Transaction(func(edit *Editor) error {
 		seen := make(map[string]bool)
 		for _, id := range ids {
-			if seen[id] {
+			key := editorResourceID(id)
+			if seen[key] {
 				return fmt.Errorf("duplicate annotation ID %q", id)
 			}
-			seen[id] = true
+			seen[key] = true
 			annotation, err := edit.Annotation(page, id)
 			if err != nil {
 				return err
@@ -498,7 +503,13 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 				}
 				if allTight && len(pts) > 0 {
 					if tight, ok := pointsBounds(pts); ok && tight.W > 0 && tight.H > 0 {
-						bounds = tight
+						ix1 := math.Max(bounds.X, tight.X)
+						iy1 := math.Max(bounds.Y, tight.Y)
+						ix2 := math.Min(bounds.X+bounds.W, tight.X+tight.W)
+						iy2 := math.Min(bounds.Y+bounds.H, tight.Y+tight.H)
+						if ix2 > ix1 && iy2 > iy1 {
+							bounds = Box{X: ix1, Y: iy1, W: ix2 - ix1, H: iy2 - iy1}
+						}
 					}
 				}
 			}
@@ -739,4 +750,71 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		return err
 	}
 	return e.commitAnnotationParts(base, parts)
+}
+
+// clipAnnotationToBox 将部分越界注解的外观边界裁交至目标矩形并同步平移外观成员坐标
+// 入参: page 零基页码, id 注解标识, box 目标裁剪矩形
+// 返回: error 裁剪或写入错误
+func (e *Editor) clipAnnotationToBox(page int, id string, box Box) error {
+	return e.Transaction(func(edit *Editor) error {
+		annotation, err := edit.Annotation(page, id)
+		if err != nil {
+			return err
+		}
+		if annotation.Appearance == nil {
+			return nil
+		}
+		before, err := ParseBox(annotation.Appearance.Boundary)
+		if err != nil {
+			return err
+		}
+		x1 := math.Max(before.X, box.X)
+		y1 := math.Max(before.Y, box.Y)
+		x2 := math.Min(before.X+before.W, box.X+box.W)
+		y2 := math.Min(before.Y+before.H, box.Y+box.H)
+		if x2 < x1 || y2 < y1 {
+			return nil
+		}
+		clipped := Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+		if math.Abs(clipped.X-before.X) <= 1e-6 && math.Abs(clipped.Y-before.Y) <= 1e-6 && math.Abs(clipped.W-before.W) <= 1e-6 && math.Abs(clipped.H-before.H) <= 1e-6 {
+			return nil
+		}
+		if math.Abs(clipped.X-before.X) > 1e-6 || math.Abs(clipped.Y-before.Y) > 1e-6 {
+			path := ObjectPath{Annotation: id}
+			reader, _, _, members, err := edit.compositeScope(page, path)
+			if err != nil {
+				return err
+			}
+			reader.Close()
+			if len(members) > 0 {
+				indexes := make([]int, len(members))
+				for i := range indexes {
+					indexes[i] = i
+				}
+				shift := TranslationMatrix(before.X-clipped.X, before.Y-clipped.Y)
+				if err := edit.changeCompositeObjects(page, path, indexes, func(Box) Matrix { return shift }); err != nil {
+					return err
+				}
+			}
+		}
+		return edit.editAnnotations(page, []string{id}, func(data []byte, node *editorXML) ([]byte, error) {
+			fragment, err := editorXMLStandalone(data[node.start:node.end], node)
+			if err != nil {
+				return nil, err
+			}
+			root, err := parseEditorXML(fragment)
+			if err != nil {
+				return nil, err
+			}
+			appearance := root.child("Appearance")
+			if appearance == nil {
+				return fragment, nil
+			}
+			updated, err := editorXMLAttribute(fragment, appearance, "Boundary", editorBoxString(clipped))
+			if err != nil {
+				return nil, err
+			}
+			return editorAnnotationDate(editorPatchXML(fragment, []editorXMLPatch{{appearance.start, appearance.end, updated}}))
+		})
+	})
 }

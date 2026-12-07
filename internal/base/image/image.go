@@ -416,9 +416,9 @@ func NRGBAAt(img image.Image, x, y int) color.NRGBA {
 		}
 		r, g, b, a := uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)
 		if a != 0xffff {
-			r = r * 0xffff / a
-			g = g * 0xffff / a
-			b = b * 0xffff / a
+			r = min(r, a) * 0xffff / a
+			g = min(g, a) * 0xffff / a
+			b = min(b, a) * 0xffff / a
 		}
 		return color.NRGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}
 	}
@@ -544,9 +544,9 @@ func NRGBA64At(img image.Image, x, y int) color.NRGBA64 {
 		}
 		r, g, b, a := uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)
 		if a != 0xffff {
-			r = r * 0xffff / a
-			g = g * 0xffff / a
-			b = b * 0xffff / a
+			r = min(r, a) * 0xffff / a
+			g = min(g, a) * 0xffff / a
+			b = min(b, a) * 0xffff / a
 		}
 		return color.NRGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: c.A}
 	}

@@ -1034,6 +1034,31 @@ func (e *Editor) changeCompositeObjects(page int, path ObjectPath, indexes []int
 	})
 }
 
+// transformCompositeMemberMatrices 在单次复合容器作用域内为多个成员各自应用独立变换矩阵，避免重复克隆资源
+// 入参: page 零基页码, path 父容器路径, indexes 成员序号列表, matrices 对应变换矩阵列表
+// 返回: error 校验或变换错误
+func (e *Editor) transformCompositeMemberMatrices(page int, path ObjectPath, indexes []int, matrices []Matrix) error {
+	if len(indexes) == 0 {
+		return nil
+	}
+	return e.editCompositeObjects(page, path, indexes, func(renderer *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
+		for i := range nodes {
+			if !members[i].Capabilities.Transform {
+				return members[i].Capabilities.editError()
+			}
+		}
+		for i, node := range nodes {
+			if matrices[i] == IdentityMatrix() {
+				continue
+			}
+			if err := e.transformCompositeMember(renderer, node, matrices[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // editCompositeObjects 校验选区并原子提交成员改动，失败时回收本次分配的资源
 // 入参: page 页面索引, path 父路径, indexes 成员序号, edit 修改回调
 // 返回: error 错误信息

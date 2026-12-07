@@ -1396,25 +1396,36 @@ func (e *Editor) shiftFollowingParagraphs(page int, root *ObjectPath, selfID str
 				push = deltaY
 			}
 			shifts[i] = push
-			cursor = item.bounds.Y + push + item.bounds.H + 0.5
+			cursor = math.Max(cursor, item.bounds.Y+push+item.bounds.H+0.5)
 		}
 		if cursor-0.5 > firstBarrierY-0.5 {
 			return nil
 		}
+		if root != nil {
+			var indexes []int
+			var matrices []Matrix
+			for i, item := range movable {
+				if shifts[i] <= 0.05 {
+					break
+				}
+				indexes = append(indexes, item.index)
+				matrices = append(matrices, TranslationMatrix(0, shifts[i]))
+			}
+			return e.transformCompositeMemberMatrices(page, *root, indexes, matrices)
+		}
+		var ids []string
+		var matrices []Matrix
 		for i, item := range movable {
 			if shifts[i] <= 0.05 {
 				break
 			}
-			shift := TranslationMatrix(0, shifts[i])
-			if root != nil {
-				if err := e.TransformCompositeObjectsMatrix(page, *root, []int{item.index}, shift); err != nil {
-					return err
-				}
-			} else if err := e.TransformObjectsMatrix(page, []string{item.id}, shift); err != nil {
-				return err
-			}
+			ids = append(ids, item.id)
+			matrices = append(matrices, TranslationMatrix(0, shifts[i]))
 		}
-		return nil
+		if len(ids) == 0 {
+			return nil
+		}
+		return e.transformSelection(page, ids, nil, matrices)
 	}
 	if first.bounds.Y-oldBottom > step*2.5 {
 		return nil

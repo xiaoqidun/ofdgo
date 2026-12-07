@@ -1216,9 +1216,9 @@ func cloneWebUIVPreferences(v *ofdgo.VPreferences) *ofdgo.VPreferences {
 	return &copied
 }
 
-// sameDocumentSignatures 比较前后文档入口的签名路径是否一致
+// sameDocumentSignatures 判断前后文档是否均无签章，已签章文档单页编辑可能影响验签状态需重检
 // 入参: previous 原阅读器, current 新阅读器
-// 返回: bool 签名路径列表是否完全一致
+// 返回: bool 是否均无签章可跳过签名重检
 func sameDocumentSignatures(previous, current *ofdgo.Reader) bool {
 	if previous == nil || current == nil {
 		return false
@@ -1229,7 +1229,7 @@ func sameDocumentSignatures(previous, current *ofdgo.Reader) bool {
 		return false
 	}
 	for i := range prevBodies {
-		if prevBodies[i].Signatures != currBodies[i].Signatures {
+		if prevBodies[i].Signatures != "" || currBodies[i].Signatures != "" {
 			return false
 		}
 	}
@@ -2439,6 +2439,8 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	}
 	e.clearSource()
 	e.clearImport()
+	e.closeSaveSnapshot()
+	_, _ = e.discardPrint(nil)
 	_ = e.closeCurrentEditor()
 	_ = e.currentSession.close()
 	pending.syncGen = 1
@@ -2490,7 +2492,6 @@ func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 	next.sourceFontNames = previous.sourceFontNames
 	next.svgFonts = previous.svgFonts
 	next.textCache = previous.textCache
-	next.boxCache = previous.boxCache
 	e.currentSession = next
 	return previous.close()
 }
@@ -3022,6 +3023,8 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	}
 	e.clearSource()
 	e.clearImport()
+	e.closeSaveSnapshot()
+	_, _ = e.discardPrint(nil)
 	_ = e.closeCurrentEditor()
 	e.copiedObjects = nil
 	e.copiedStyle = nil
@@ -6451,12 +6454,12 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		}
 		text.Font = ""
 	}
-	if len(args) > 4 && args[4].Float() != text.Size || len(args) > 5 && args[5].Bool() {
+	if len(args) > 4 && args[4].Float() != text.Size || len(args) > 5 && optionalBool(args[5]) {
 		if fontID != "" {
 			text.Font = fontID
 		}
 		var x, y float64
-		if strings.Contains(key, "/") {
+		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
 			x, _ = strconv.ParseFloat(text.TextCode[0].X, 64)
 			y, _ = strconv.ParseFloat(text.TextCode[0].Y, 64)
 		}
@@ -6465,7 +6468,7 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		if err := editor.LayoutText(&text, args[2].String(), layout); err != nil {
 			return nil, err
 		}
-		if strings.Contains(key, "/") {
+		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
 			baseline, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
 			for i := range text.TextCode {
 				code := &text.TextCode[i]
@@ -6720,13 +6723,17 @@ func (e *businessEngine) textSelection(args []platformValue) (any, error) {
 		return nil, err
 	}
 	first := analysis.Parts[0].TextObject
-	_, origin := analysis.Parts[0].Matrix.Transform(0, 0)
-	_, unit := analysis.Parts[0].Matrix.Transform(0, 1)
+	originX, originY := analysis.Parts[0].Matrix.Transform(0, 0)
+	unitX, unitY := analysis.Parts[0].Matrix.Transform(0, 1)
+	scaleY := math.Hypot(unitX-originX, unitY-originY)
+	if scaleY == 0 {
+		scaleY = 1
+	}
 	bounds := analysis.Bounds
 	bounds.X -= pageBox.X
 	bounds.Y -= pageBox.Y
 	item := e.editorBox(bounds)
-	item["text"], item["font"], item["size"] = analysis.Text, first.Font, first.Size*(unit-origin)
+	item["text"], item["font"], item["size"] = analysis.Text, first.Font, first.Size*scaleY
 	item["color"] = e.richTextColorHex(analysis.Parts[0].Color)
 	item["alpha"] = 255
 	if first.Alpha != nil {
@@ -6781,9 +6788,15 @@ func (e *businessEngine) textSelectionSource(parts []ofdgo.TextSelectionPart, bo
 		}
 		text := part.TextObject
 		originX, originY := part.Matrix.Transform(0, 0)
-		xAxis, _ := part.Matrix.Transform(1, 0)
-		_, yAxis := part.Matrix.Transform(0, 1)
-		sx, sy := xAxis-originX, yAxis-originY
+		x1, y1 := part.Matrix.Transform(1, 0)
+		x2, y2 := part.Matrix.Transform(0, 1)
+		sx, sy := math.Hypot(x1-originX, y1-originY), math.Hypot(x2-originX, y2-originY)
+		if sy == 0 {
+			sy = 1
+		}
+		if sx == 0 {
+			sx = sy
+		}
 		scale := text.HScale
 		if scale == 0 {
 			scale = 1
@@ -6880,7 +6893,7 @@ func (e *businessEngine) readTextSelectionEdit(args []platformValue, analysis of
 		}
 		edit.Color = fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2])
 	}
-	if args[6].Bool() && len(next) > 0 {
+	if len(args) > 6 && optionalBool(args[6]) && len(next) > 0 {
 		value := analysis.RichText
 		var replacement []ofdgo.RichTextRun
 		if tail > start {
@@ -7005,8 +7018,8 @@ func (e *businessEngine) applyTextUpdate(args []platformValue) error {
 		}
 	}
 	if !args[2].IsNull() {
-		if args[4].Float() == object.TextObject.Size || len(args) > 6 && args[6].Bool() {
-			style := ofdgo.TextStyle{Reflow: len(args) > 6 && args[6].Bool()}
+		if args[4].Float() == object.TextObject.Size || len(args) > 6 && optionalBool(args[6]) {
+			style := ofdgo.TextStyle{Reflow: len(args) > 6 && optionalBool(args[6])}
 			if style.Reflow {
 				style.Size = args[4].Float()
 			}
@@ -7139,7 +7152,7 @@ func (e *businessEngine) formatText(args []platformValue) (any, error) {
 			}
 			*value = color.Value
 		}
-		if len(args) > 3 && args[3].Bool() {
+		if len(args) > 3 && optionalBool(args[3]) {
 			return e.currentEditor.ReflowTargetsText(args[0].Int(), paths, patch)
 		}
 		return e.currentEditor.FormatTargetsText(args[0].Int(), paths, patch)
@@ -7181,7 +7194,7 @@ func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
 				changes[index].To.Font = id
 			}
 		}
-		return e.currentEditor.StyleTargetsFonts(args[0].Int(), paths, changes, args[2].Get("reflow").Bool())
+		return e.currentEditor.StyleTargetsFonts(args[0].Int(), paths, changes, optionalBool(args[2].Get("reflow")))
 	})
 }
 
@@ -8464,7 +8477,7 @@ func (e *businessEngine) importPages(args []platformValue) (any, error) {
 		}
 	}
 	at := args[1].Int()
-	options := ofdgo.PageImportOptions{Outlines: len(args) > 2 && args[2].Bool()}
+	options := ofdgo.PageImportOptions{Outlines: len(args) > 2 && optionalBool(args[2])}
 	ctx := e.operationContext()
 	progressIndex := 3
 	if len(args) > 3 && args[3].Type() == platformTypeBoolean {
@@ -8502,7 +8515,7 @@ func (e *businessEngine) importDocuments(args []platformValue) (any, error) {
 			return nil, err
 		}
 	}
-	options := ofdgo.DocumentImportOptions{AllowDecrypted: args[2].Bool()}
+	options := ofdgo.DocumentImportOptions{AllowDecrypted: optionalBool(args[2])}
 	ctx := e.operationContext()
 	if len(args) > 3 {
 		operation, progress := e.newEditorOperationContext(args[3])
@@ -8566,9 +8579,11 @@ func (e *businessEngine) importImages(args []platformValue) (any, error) {
 	}
 	if at < 0 {
 		editor.SetHistoryLimit(100)
+		e.closeSaveSnapshot()
+		_, _ = e.discardPrint(nil)
 	}
 	e.clearImport()
-	info, err := e.previewEditor(editor, args[4].Bool())
+	info, err := e.previewEditor(editor, optionalBool(args[4]))
 	if err == nil {
 		keepEditor = true
 		if at < 0 {
@@ -8605,6 +8620,8 @@ func (e *businessEngine) imagePreview(args []platformValue) (any, error) {
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) createDocument(args []platformValue) (any, error) {
 	e.clearImport()
+	e.closeSaveSnapshot()
+	_, _ = e.discardPrint(nil)
 	editor := ofdgo.NewEditor()
 	keepEditor := false
 	defer func() {
@@ -8619,7 +8636,7 @@ func (e *businessEngine) createDocument(args []platformValue) (any, error) {
 		return nil, err
 	}
 	editor.SetHistoryLimit(100)
-	info, err := e.previewEditor(editor, args[3].Bool())
+	info, err := e.previewEditor(editor, optionalBool(args[3]))
 	if err == nil {
 		keepEditor = true
 		e.clearSource()
@@ -9217,6 +9234,8 @@ func (e *businessEngine) selectDocumentVersion(args []platformValue) (any, error
 	_ = e.currentSession.close()
 	e.currentSession = nextSession
 	e.clearImport()
+	e.closeSaveSnapshot()
+	_, _ = e.discardPrint(nil)
 	e.copiedObjects, e.copiedStyle = nil, nil
 	return nextSession.summary(nil), nil
 }
@@ -9436,7 +9455,7 @@ func (e *businessEngine) selectDocument(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
 	previousEditing := e.currentSession.editing
-	if len(args) > 1 && !args[1].IsNull() && !args[1].IsUndefined() && !args[1].Bool() {
+	if len(args) > 1 && args[1].Type() == platformTypeBoolean && !args[1].Bool() {
 		e.currentSession.editing = false
 	}
 	nextSession, err := e.currentSession.document(args[0].Int())
@@ -9449,6 +9468,8 @@ func (e *businessEngine) selectDocument(args []platformValue) (any, error) {
 	_ = e.currentSession.close()
 	e.currentSession, e.currentEditor = nextSession, nextSession.editor
 	e.clearImport()
+	e.closeSaveSnapshot()
+	_, _ = e.discardPrint(nil)
 	e.copiedObjects, e.copiedStyle = nil, nil
 	if !e.currentSession.editing {
 		return e.currentSession.summary(nil), nil
@@ -9758,9 +9779,19 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 			newFonts, newError := reader.Fonts()
 			sameFonts := oldError == nil && newError == nil && reflect.DeepEqual(oldFonts, newFonts)
 			nextSession.detailsUnchanged = sameFonts && sameDocumentSignatures(previous, reader) && sameExternalCustomTags(previous, reader)
-			if sameFonts && e.currentSession.fontScan != nil {
-				nextSession.fontScan, _ = e.currentSession.fontScan.Refresh(nextSession.Renderer, changes.Pages)
-				nextSession.fontAnnotations = nextSession.Renderer.RenderAnnotations()
+			if sameFonts {
+				sourceScan := e.currentSession.fontScan
+				if sourceScan == nil && e.currentSession.fontScanWorker != nil {
+					sourceScan = e.currentSession.fontScanWorker.fontScan
+				}
+				if sourceScan != nil {
+					nextSession.fontScan, _ = sourceScan.Refresh(nextSession.Renderer, changes.Pages)
+					nextSession.fontAnnotations = nextSession.Renderer.RenderAnnotations()
+				}
+				if len(e.currentSession.svgFonts) != 0 {
+					nextSession.svgFonts = e.currentSession.svgFonts
+					e.currentSession.svgFonts = nil
+				}
 			}
 			changed := changes.Pages
 			e.currentSession.pageCache.rangeEntries(func(index int, page *ofdgo.PageContent) {
@@ -10429,7 +10460,7 @@ func (e *businessEngine) verifySignatures(args []platformValue) (any, error) {
 		verifyTime = &parsed
 	}
 	policy := ofdgo.SignaturePolicy{RejectWeakAlgorithms: true, RequireDocumentCoverage: true,
-		RequireTimestamp: input.Get("requireTimestamp").Bool(), RequireRevocation: input.Get("requireRevocation").Bool()}
+		RequireTimestamp: optionalBool(input.Get("requireTimestamp")), RequireRevocation: optionalBool(input.Get("requireRevocation"))}
 	options := []ofdgo.SignatureVerifyOption{
 		ofdgo.WithSignaturePolicy(policy),
 		ofdgo.WithSignatureTrustCerts(files["roots"]...), ofdgo.WithSignatureCerts(files["certificates"]...),
@@ -10730,11 +10761,11 @@ func (e *businessEngine) saveSigned(args []platformValue) (any, error) {
 		return nil, err
 	}
 	prepareAllDocuments := e.currentSession.Reader.DocumentCount() > 1
-	if field := input.Get("prepareAllDocuments"); !field.IsUndefined() && !field.IsNull() {
+	if field := input.Get("prepareAllDocuments"); field.Type() == platformTypeBoolean {
 		prepareAllDocuments = field.Bool()
 	}
 	options := ofdgo.SignatureWriteOptions{Signer: signer, Certificate: certificate, TrustRoots: roots,
-		Intermediates: intermediates, Lock: input.Get("lock").Bool(), PrepareAllDocuments: prepareAllDocuments}
+		Intermediates: intermediates, Lock: optionalBool(input.Get("lock")), PrepareAllDocuments: prepareAllDocuments}
 	if compression := input.Get("compression"); !compression.IsUndefined() && !compression.IsNull() {
 		if err := e.compressionFromJS(compression, &options.Compression); err != nil {
 			return nil, err

@@ -20,6 +20,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -776,7 +777,11 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 				}
 			}
 			if edit.Size != 0 {
+				oldSize := t.Size
 				t.Size = edit.Size / source.Matrix.d
+				if oldSize > 0 && t.Size > 0 && math.Abs(t.Size-oldSize) > 1e-9 {
+					scaleTextCodeDeltas(&t, t.Size/oldSize)
+				}
 			}
 			if edit.Color != "" {
 				p.Color = edit.Color
@@ -931,4 +936,51 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 		return e.shiftFollowingParagraphs(page, selection.Root, "", index, oldBox, newBox, value.Layout.LineHeight)
 	}
 	return nil
+}
+
+// scaleTextCodeDeltas 在非重排字号缩放时按比例同步缩放TextCode字距及同基线起始横坐标
+// 入参: t 文字对象指针, scale 字号缩放因子
+func scaleTextCodeDeltas(t *TextObject, scale float64) {
+	if len(t.TextCode) == 0 || !finite(scale) || scale <= 0 {
+		return
+	}
+	scaleDelta := func(raw string) string {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return raw
+		}
+		out := make([]string, 0, len(fields))
+		for i := 0; i < len(fields); i++ {
+			if fields[i] == "g" && i+2 < len(fields) {
+				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil && finite(v*scale) {
+					out = append(out, "g", fields[i+1], ofdNumber(v*scale))
+					i += 2
+					continue
+				}
+			}
+			if v, err := strconv.ParseFloat(fields[i], 64); err == nil && finite(v*scale) {
+				out = append(out, ofdNumber(v*scale))
+			} else {
+				out = append(out, fields[i])
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	baseX, xOK := strconv.ParseFloat(strings.TrimSpace(t.TextCode[0].X), 64)
+	baseY, yOK := strconv.ParseFloat(strings.TrimSpace(t.TextCode[0].Y), 64)
+	for i := range t.TextCode {
+		if t.TextCode[i].DeltaX != "" {
+			t.TextCode[i].DeltaX = scaleDelta(t.TextCode[i].DeltaX)
+		}
+		if t.TextCode[i].DeltaY != "" {
+			t.TextCode[i].DeltaY = scaleDelta(t.TextCode[i].DeltaY)
+		}
+		if i > 0 && xOK == nil && yOK == nil {
+			cx, cxErr := strconv.ParseFloat(strings.TrimSpace(t.TextCode[i].X), 64)
+			cy, cyErr := strconv.ParseFloat(strings.TrimSpace(t.TextCode[i].Y), 64)
+			if cxErr == nil && cyErr == nil && math.Abs(cy-baseY) <= 1e-3 && finite(baseX+(cx-baseX)*scale) {
+				t.TextCode[i].X = ofdNumber(baseX + (cx-baseX)*scale)
+			}
+		}
+	}
 }

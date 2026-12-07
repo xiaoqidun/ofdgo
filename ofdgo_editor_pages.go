@@ -785,7 +785,7 @@ func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matri
 	}
 	var annotIDs []string
 	for _, annot := range annots {
-		if annot.ID != "" && annot.Width > 0 && annot.Height > 0 {
+		if annot.ID != "" && (annot.Width > 0 || annot.Height > 0) {
 			annotIDs = append(annotIDs, annot.ID)
 		}
 	}
@@ -795,6 +795,9 @@ func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matri
 	e.setPageArea(page, nextArea)
 	if len(objectIDs) > 0 {
 		if err := e.TransformObjectsMatrix(page, objectIDs, matrix); err != nil {
+			return err
+		}
+		if err := e.transformPageRelativePatterns(page, objectIDs, matrix); err != nil {
 			return err
 		}
 	}
@@ -807,6 +810,9 @@ func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matri
 		if err := e.pruneCroppedPageContent(page, newPhys); err != nil {
 			return err
 		}
+	}
+	if err := e.transformPageDestinations(content.ID, matrix); err != nil {
+		return err
 	}
 	return nil
 }
@@ -879,17 +885,27 @@ func (e *Editor) pruneCroppedPageContent(page int, newPhys Box) error {
 		return err
 	}
 	var delAnnots []string
+	var clipAnnots []string
 	for _, annot := range annots {
-		if annot.ID == "" || annot.Width <= 0 || annot.Height <= 0 {
+		if annot.ID == "" || (annot.Width <= 0 && annot.Height <= 0) {
 			continue
 		}
 		ab := Box{X: annot.X, Y: annot.Y, W: annot.Width, H: annot.Height}
 		if !boxesIntersect(ab, newPhys) {
 			delAnnots = append(delAnnots, annot.ID)
+			continue
+		}
+		if !boxContainedInAny(ab, []Box{newPhys}) {
+			clipAnnots = append(clipAnnots, annot.ID)
 		}
 	}
 	if len(delAnnots) > 0 {
 		if err := e.DeleteAnnotations(page, delAnnots); err != nil {
+			return err
+		}
+	}
+	for _, id := range clipAnnots {
+		if err := e.clipAnnotationToBox(page, id, newPhys); err != nil {
 			return err
 		}
 	}
@@ -1059,11 +1075,12 @@ func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box, cl
 			layer := &cloned.Content.Layer[li]
 			kept := make([]GraphicObject, 0, len(layer.Objects))
 			for oi := range layer.Objects {
-				transformed, tfErr := e.transformMatrix(layer.Objects[oi], matrix)
+				transformed, tfErr := e.transformMatrixWithOrigin(layer.Objects[oi], matrix, false)
 				if tfErr != nil {
 					restoreScope()
 					return "", tfErr
 				}
+				transformPagePatternShading(&transformed, matrix)
 				if clamp {
 					if objBox, ok := objectBoundaryBox(transformed); ok {
 						if !boxesIntersect(objBox, newPhys) {
@@ -1094,7 +1111,7 @@ func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box, cl
 		if err := e.collectCompositeIDs(root, ids); err != nil {
 			return "", err
 		}
-		xmlBytes, err = editorXMLRemapIDs(xmlBytes, root, ids)
+		xmlBytes, err = editorXMLRemapOnlyIDs(xmlBytes, root, ids)
 		if err != nil {
 			return "", err
 		}
@@ -1171,15 +1188,273 @@ func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box, cl
 			return err
 		}
 	}
+	replacements := make(map[string]string, len(rebinds))
 	for _, item := range rebinds {
-		if err := e.UnbindTemplate(page, item.oldID); err != nil {
-			return err
+		replacements[item.oldID] = item.newID
+	}
+	return e.replacePageTemplates(page, replacements)
+}
+
+// transformPageRelativePatterns 对页面中携带页面坐标系底纹的对象同步施加页面仿射变换
+// 入参: page 零基页码, ids 对象标识列表, matrix 页面仿射矩阵
+// 返回: error 更新错误
+func (e *Editor) transformPageRelativePatterns(page int, ids []string, matrix Matrix) error {
+	objects, _, err := e.selectedObjects(page, ids)
+	if err != nil || len(objects) == 0 {
+		return err
+	}
+	var updated []GraphicObject
+	for _, obj := range objects {
+		copied, cloneErr := cloneEditorObject(obj)
+		if cloneErr != nil {
+			return cloneErr
 		}
-		if err := e.BindTemplate(page, item.newID, item.zOrder); err != nil {
-			return err
+		if transformPagePatternShading(&copied, matrix) {
+			updated = append(updated, copied)
+		}
+	}
+	if len(updated) == 0 {
+		return nil
+	}
+	return e.updateObjects(page, updated, true)
+}
+
+// transformPageDestinations 在整页旋转或裁剪后同步变换指向该页的大纲、书签及页面内跳转目标坐标
+// 入参: pageID 目标页面标识, matrix 页面仿射矩阵
+// 返回: error 更新错误
+func (e *Editor) transformPageDestinations(pageID string, matrix Matrix) error {
+	targetID := editorResourceID(pageID)
+	if targetID == "" || matrix == IdentityMatrix() {
+		return nil
+	}
+	if data, err := e.outlineXML(); err == nil && len(data) > 0 {
+		if next, changed, patchErr := patchDestinationXML(data, targetID, matrix); patchErr != nil {
+			return patchErr
+		} else if changed {
+			if err := e.setOutlineXML(next); err != nil {
+				return err
+			}
+		}
+	}
+	if e.source != nil && e.source.reader != nil {
+		if docData, err := e.source.reader.readFile(e.source.reader.documentRoot); err == nil && len(docData) > 0 {
+			if root, parseErr := parseEditorXML(docData); parseErr == nil {
+				if bookmarks := root.child("Bookmarks"); bookmarks != nil {
+					if next, changed, patchErr := patchDestinationXMLInNode(docData, bookmarks, targetID, matrix); patchErr != nil {
+						return patchErr
+					} else if changed {
+						if err := e.commitLayerTemplateParts(e.source.reader, map[string][]byte{e.source.reader.documentRoot: next}); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	for pi := range e.pages {
+		p, err := e.page(pi)
+		if err != nil {
+			continue
+		}
+		var updated []GraphicObject
+		for _, layer := range p.Content.Layer {
+			for _, obj := range layer.Objects {
+				actions := obj.Actions()
+				if len(actions) == 0 {
+					continue
+				}
+				changed := false
+				for ai := range actions {
+					if actions[ai].Goto != nil && actions[ai].Goto.Dest != nil && transformDestCoords(actions[ai].Goto.Dest, targetID, matrix) {
+						changed = true
+					}
+				}
+				if !changed {
+					continue
+				}
+				copied, cloneErr := cloneEditorObject(obj)
+				if cloneErr != nil {
+					return cloneErr
+				}
+				switch copied.Type {
+				case "TextObject":
+					copied.TextObject.Actions = actions
+				case "PathObject":
+					copied.PathObject.Actions = actions
+				case "ImageObject":
+					copied.ImageObject.Actions = actions
+				case "CompositeObject":
+					copied.CompositeObject.Actions = actions
+				}
+				updated = append(updated, copied)
+			}
+		}
+		if len(updated) > 0 {
+			if err := e.updateObjects(pi, updated, true); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// transformDestCoords 按页面变换矩阵转换指向目标页的Dest跳转坐标
+// 入参: dest 跳转目标指针, targetID 归一化目标页面标识, matrix 页面仿射矩阵
+// 返回: bool 是否修改了目标属性
+func transformDestCoords(dest *Dest, targetID string, matrix Matrix) bool {
+	if editorResourceID(dest.PageID) != targetID {
+		return false
+	}
+	swapped := math.Abs(matrix.a) < 1e-9 && math.Abs(matrix.d) < 1e-9 && math.Abs(matrix.b) > 1e-9 && math.Abs(matrix.c) > 1e-9
+	switch dest.Type {
+	case "XYZ":
+		if dest.Left == nil && dest.Top == nil {
+			return false
+		}
+		var x, y float64
+		if dest.Left != nil {
+			x = *dest.Left
+		}
+		if dest.Top != nil {
+			y = *dest.Top
+		}
+		nx, ny := matrix.Transform(x, y)
+		if !finite(nx) || !finite(ny) {
+			return false
+		}
+		dest.Left, dest.Top = float64Ptr(nx), float64Ptr(ny)
+		return true
+	case "FitR":
+		if dest.Left == nil && dest.Right == nil && dest.Top == nil && dest.Bottom == nil {
+			return false
+		}
+		var x0, y0, x1, y1 float64
+		if dest.Left != nil {
+			x0 = *dest.Left
+		}
+		if dest.Right != nil {
+			x1 = *dest.Right
+		}
+		if dest.Top != nil {
+			y0 = *dest.Top
+		}
+		if dest.Bottom != nil {
+			y1 = *dest.Bottom
+		}
+		tb := matrix.TransformBox(Box{X: math.Min(x0, x1), Y: math.Min(y0, y1), W: math.Abs(x1 - x0), H: math.Abs(y1 - y0)})
+		if !finite(tb.X) || !finite(tb.Y) || !finite(tb.W) || !finite(tb.H) {
+			return false
+		}
+		dest.Left, dest.Top = float64Ptr(tb.X), float64Ptr(tb.Y)
+		dest.Right, dest.Bottom = float64Ptr(tb.X+tb.W), float64Ptr(tb.Y+tb.H)
+		return true
+	case "FitH":
+		if dest.Top == nil {
+			return false
+		}
+		nx, ny := matrix.Transform(0, *dest.Top)
+		if swapped {
+			if !finite(nx) {
+				return false
+			}
+			dest.Type, dest.Left, dest.Top = "FitV", float64Ptr(nx), nil
+			return true
+		}
+		if !finite(ny) {
+			return false
+		}
+		dest.Top = float64Ptr(ny)
+		return true
+	case "FitV":
+		if dest.Left == nil {
+			return false
+		}
+		nx, ny := matrix.Transform(*dest.Left, 0)
+		if swapped {
+			if !finite(ny) {
+				return false
+			}
+			dest.Type, dest.Top, dest.Left = "FitH", float64Ptr(ny), nil
+			return true
+		}
+		if !finite(nx) {
+			return false
+		}
+		dest.Left = float64Ptr(nx)
+		return true
+	}
+	return false
+}
+
+// patchDestinationXML 修补XML文档内全部指向目标页的Dest节点坐标属性
+// 入参: data XML字节, targetID 归一化目标页面标识, matrix 页面仿射矩阵
+// 返回: []byte 修补后的XML, bool 是否有变更, error 解析或编码错误
+func patchDestinationXML(data []byte, targetID string, matrix Matrix) ([]byte, bool, error) {
+	root, err := parseEditorXML(data)
+	if err != nil {
+		return nil, false, err
+	}
+	return patchDestinationXMLInNode(data, root, targetID, matrix)
+}
+
+// patchDestinationXMLInNode 修补指定XML子树内所有指向目标页的Dest节点坐标属性
+// 入参: data XML完整字节, root 子树根节点, targetID 归一化目标页面标识, matrix 页面仿射矩阵
+// 返回: []byte 修补后的XML, bool 是否有变更, error 解析或编码错误
+func patchDestinationXMLInNode(data []byte, root *editorXML, targetID string, matrix Matrix) ([]byte, bool, error) {
+	var patches []editorXMLPatch
+	var walk func(*editorXML) error
+	walk = func(node *editorXML) error {
+		if node.matchesOFD("Dest") && editorResourceID(node.attr("PageID")) == targetID {
+			var dest Dest
+			if err := xml.Unmarshal(data[node.start:node.end], &dest); err == nil && transformDestCoords(&dest, targetID, matrix) {
+				fmtOpt := func(v *float64) string {
+					if v == nil {
+						return ""
+					}
+					return ofdNumber(*v)
+				}
+				attrs := [5]struct {
+					name  string
+					value string
+				}{
+					{"Type", dest.Type},
+					{"Left", fmtOpt(dest.Left)},
+					{"Top", fmtOpt(dest.Top)},
+					{"Right", fmtOpt(dest.Right)},
+					{"Bottom", fmtOpt(dest.Bottom)},
+				}
+				updated := data[node.start:node.end]
+				for _, item := range attrs {
+					curRoot, err := parseEditorXML(updated)
+					if err != nil {
+						return err
+					}
+					if item.value == "" && curRoot.attr(item.name) == "" {
+						continue
+					}
+					updated, err = editorStructureAttribute(updated, curRoot, item.name, item.value)
+					if err != nil {
+						return err
+					}
+				}
+				patches = append(patches, editorXMLPatch{start: node.start, end: node.end, data: updated})
+			}
+			return nil
+		}
+		for _, child := range node.children {
+			if err := walk(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(root); err != nil {
+		return nil, false, err
+	}
+	if len(patches) == 0 {
+		return data, false, nil
+	}
+	return editorPatchXML(data, patches), true, nil
 }
 
 // resolveTemplatePageRes 将克隆模板页的PageRes相对路径标准化为包内绝对路径

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-text/typesetting/segmenter"
@@ -856,7 +857,7 @@ func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement 
 			}
 			fontID = id
 		}
-		return e.replaceSingleMatch(page, match, actual, fontID, options.Reflow)
+		return e.replaceSingleMatch(page, match, actual, fontID, options.Reflow, options.Search.CaseSensitive, nil)
 	})
 }
 
@@ -923,7 +924,7 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 			richOrder := make([]string, 0)
 			var plainMatches []TextMatch
 			for _, m := range matches {
-				if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, m); ok {
+				if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, m, options.Search.CaseSensitive); ok {
 					if _, seen := richEdits[compID]; !seen {
 						richOrder = append(richOrder, compID)
 					}
@@ -989,6 +990,7 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 				result.Replaced += applied
 				pageReplaced += applied
 			}
+			promoted := make(map[string]string)
 			for i := len(plainMatches) - 1; i >= 0; i-- {
 				m := plainMatches[i]
 				fid, fErr := ensureFont()
@@ -996,7 +998,7 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 					return fErr
 				}
 				actual := expandReplaceText(compiled, m.Before, m.Text, m.After, replacement)
-				if repErr := e.replaceSingleMatch(page, m, actual, fid, options.Reflow); repErr != nil {
+				if repErr := e.replaceSingleMatch(page, m, actual, fid, options.Reflow, options.Search.CaseSensitive, promoted); repErr != nil {
 					var missing *MissingGlyphError
 					if errors.As(repErr, &missing) && firstMissing == nil {
 						firstMissing = missing
@@ -1049,9 +1051,9 @@ func matchBoxesOverlapObject(boxes []Box, pageBox, objBox Box) bool {
 }
 
 // replaceSingleMatch 在当前事务内应用单处搜索命中替换，自动路由至单对象、选区重排或富文本对象
-// 入参: page 页面索引, match 命中描述, replacement 实际替换文本, fontID 替换字体标识, reflow 是否允许重排
+// 入参: page 页面索引, match 命中描述, replacement 实际替换文本, fontID 替换字体标识, reflow 是否允许重排, caseSensitive 是否区分大小写, promoted 同页已升格旧ID到新富文本ID映射
 // 返回: error 替换错误
-func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, fontID string, reflow bool) error {
+func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, fontID string, reflow, caseSensitive bool, promoted map[string]string) error {
 	pageBox, err := e.pageAreaBox(page)
 	if err != nil {
 		return err
@@ -1060,17 +1062,32 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 	if len(parts) == 0 {
 		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
 	}
+	matchTextEq := func(a, b string) bool {
+		if caseSensitive {
+			return a == b
+		}
+		return strings.EqualFold(a, b)
+	}
+	if len(promoted) > 0 {
+		for _, part := range parts {
+			if targetComp := promoted[editorResourceID(part.ID)]; targetComp != "" {
+				if start, end, ok := e.locateRichTextRange(page, targetComp, match, -1, caseSensitive); ok {
+					return e.applyRichTextMatch(page, targetComp, start, end, replacement, fontID)
+				}
+			}
+		}
+	}
 	if len(parts) == 1 {
 		part := parts[0]
 		obj, objErr := e.Object(page, part.ID)
 		if objErr == nil && obj.Type == "TextObject" {
 			objBox, ok := objectBoundaryBox(obj)
 			runes := []rune(obj.TextObject.Text())
-			if part.Start >= 0 && part.End >= part.Start && part.End <= len(runes) && (!ok || matchBoxesOverlapObject(match.Boxes, pageBox, objBox)) && strings.EqualFold(string(runes[part.Start:part.End]), match.Text) {
+			if part.Start >= 0 && part.End >= part.Start && part.End <= len(runes) && (!ok || matchBoxesOverlapObject(match.Boxes, pageBox, objBox)) && matchTextEq(string(runes[part.Start:part.End]), match.Text) {
 				return e.replaceTopLevelText(page, part.ID, obj.TextObject, part.Start, part.End, replacement, fontID, reflow)
 			}
 		}
-		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match); ok {
+		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match, caseSensitive); ok {
 			return e.applyRichTextMatch(page, compID, start, end, replacement, fontID)
 		}
 		if objErr != nil {
@@ -1098,7 +1115,7 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 		ids = append(ids, part.ID)
 	}
 	if !allTopText {
-		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match); ok {
+		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match, caseSensitive); ok {
 			return e.applyRichTextMatch(page, compID, start, end, replacement, fontID)
 		}
 		return fmt.Errorf("matched objects are not directly editable text")
@@ -1125,7 +1142,21 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 	if strings.ReplaceAll(rich.Text(), "\n", "") == "" {
 		return e.DeleteObjects(page, ids)
 	}
-	return e.UpdateTextSelection(page, analysis.Selection, TextSelectionEdit{Reflow: &rich, Width: analysis.Bounds.W})
+	var beforeComps map[string]bool
+	if promoted != nil {
+		beforeComps = e.pageCompositeIDSet(page)
+	}
+	if err := e.UpdateTextSelection(page, analysis.Selection, TextSelectionEdit{Reflow: &rich, Width: analysis.Bounds.W}); err != nil {
+		return err
+	}
+	if promoted != nil {
+		if newComp := e.findNewPageCompositeID(page, beforeComps); newComp != "" {
+			for _, oldID := range ids {
+				promoted[editorResourceID(oldID)] = newComp
+			}
+		}
+	}
+	return nil
 }
 
 // replaceTopLevelText 替换页面顶层单个TextObject中的字符区间，优先原位保真并在需要时自动重排
@@ -1169,9 +1200,9 @@ func (e *Editor) applyRichTextMatch(page int, compID string, start, end int, rep
 }
 
 // locateRichTextMatch 严格校验搜索命中归属的顶层富文本对象并定位其精确码点区间
-// 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项
+// 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项, caseSensitive 是否区分大小写
 // 返回: string 归属复合对象标识, int 起始码点, int 结束码点, bool 是否精确定位
-func (e *Editor) locateRichTextMatch(page int, pageBox Box, match TextMatch) (string, int, int, bool) {
+func (e *Editor) locateRichTextMatch(page int, pageBox Box, match TextMatch, caseSensitive bool) (string, int, int, bool) {
 	content, err := e.page(page)
 	if err != nil {
 		return "", 0, 0, false
@@ -1220,73 +1251,143 @@ func (e *Editor) locateRichTextMatch(page int, pageBox Box, match TextMatch) (st
 				continue
 			}
 			targetApprox := memberOffset[parts[0].ID] + parts[0].Start
-			full := rich.Text()
-			fullRunes := []rune(full)
-			needle := []rune(match.Text)
-			if len(needle) == 0 {
-				continue
+			if s, endPos, matched := matchRichTextRange(rich, match, targetApprox, caseSensitive); matched {
+				return id, s, endPos, true
 			}
-			type span struct{ s, e int }
-			var candidates []span
-			for i := 0; i+len(needle) <= len(fullRunes); i++ {
-				if strings.EqualFold(string(fullRunes[i:i+len(needle)]), match.Text) {
-					candidates = append(candidates, span{i, i + len(needle)})
-				}
-			}
-			if len(candidates) == 0 {
-				compactNeedle := compactSearchText(match.Text)
-				for i := 0; i < len(fullRunes); i++ {
-					if fullRunes[i] == '\n' || fullRunes[i] == ' ' {
-						continue
-					}
-					var acc strings.Builder
-					for j := i; j < len(fullRunes); j++ {
-						if fullRunes[j] != '\n' && fullRunes[j] != ' ' {
-							acc.WriteRune(fullRunes[j])
-						}
-						if acc.Len() >= len(compactNeedle) {
-							if strings.EqualFold(acc.String(), compactNeedle) {
-								candidates = append(candidates, span{i, j + 1})
-							}
-							break
-						}
-					}
-				}
-			}
-			if len(candidates) == 0 {
-				continue
-			}
-			best := candidates[0]
-			bestScore := math.MaxInt
-			beforeRunes := []rune(match.Before)
-			afterRunes := []rune(match.After)
-			for _, cand := range candidates {
-				dist := cand.s - targetApprox
-				if dist < 0 {
-					dist = -dist
-				}
-				score := dist
-				if len(beforeRunes) > 0 {
-					bLen := min(len(beforeRunes), cand.s)
-					if !strings.EqualFold(string(fullRunes[cand.s-bLen:cand.s]), string(beforeRunes[len(beforeRunes)-bLen:])) {
-						score += 10000
-					}
-				}
-				if len(afterRunes) > 0 {
-					aLen := min(len(afterRunes), len(fullRunes)-cand.e)
-					if !strings.EqualFold(string(fullRunes[cand.e:cand.e+aLen]), string(afterRunes[:aLen])) {
-						score += 10000
-					}
-				}
-				if score < bestScore {
-					bestScore = score
-					best = cand
-				}
-			}
-			return id, best.s, best.e, true
 		}
 	}
 	return "", 0, 0, false
+}
+
+// locateRichTextRange 在指定富文本复合对象内按大小写策略与上下文匹配精准码点区间
+// 入参: page 页面索引, compID 复合对象标识, match 搜索命中项, targetApprox 近似起始码点（负数表示不按偏移优先）, caseSensitive 是否区分大小写
+// 返回: int 起始码点, int 结束码点, bool 是否精确定位
+func (e *Editor) locateRichTextRange(page int, compID string, match TextMatch, targetApprox int, caseSensitive bool) (int, int, bool) {
+	rich, err := e.RichText(page, compID)
+	if err != nil {
+		return 0, 0, false
+	}
+	return matchRichTextRange(rich, match, targetApprox, caseSensitive)
+}
+
+// matchRichTextRange 在已解析富文本内按大小写策略与上下文匹配精准码点区间
+// 入参: rich 已解析富文本, match 搜索命中项, targetApprox 近似起始码点（负数表示不按偏移优先）, caseSensitive 是否区分大小写
+// 返回: int 起始码点, int 结束码点, bool 是否精确定位
+func matchRichTextRange(rich RichText, match TextMatch, targetApprox int, caseSensitive bool) (int, int, bool) {
+	fullRunes := []rune(rich.Text())
+	needle := []rune(match.Text)
+	if len(needle) == 0 {
+		return 0, 0, false
+	}
+	eq := func(a, b string) bool {
+		if caseSensitive {
+			return a == b
+		}
+		return strings.EqualFold(a, b)
+	}
+	type span struct{ s, e int }
+	var candidates []span
+	for i := 0; i+len(needle) <= len(fullRunes); i++ {
+		if eq(string(fullRunes[i:i+len(needle)]), match.Text) {
+			candidates = append(candidates, span{i, i + len(needle)})
+		}
+	}
+	if len(candidates) == 0 {
+		compactNeedle := compactSearchText(match.Text)
+		compactLen := utf8.RuneCountInString(compactNeedle)
+		if compactLen > 0 {
+			for i := 0; i < len(fullRunes); i++ {
+				if unicode.IsSpace(fullRunes[i]) {
+					continue
+				}
+				var acc strings.Builder
+				accRunes := 0
+				for j := i; j < len(fullRunes); j++ {
+					if !unicode.IsSpace(fullRunes[j]) {
+						acc.WriteRune(fullRunes[j])
+						accRunes++
+					}
+					if accRunes >= compactLen {
+						if eq(acc.String(), compactNeedle) {
+							candidates = append(candidates, span{i, j + 1})
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, 0, false
+	}
+	best := candidates[0]
+	bestScore := math.MaxInt
+	beforeRunes := []rune(match.Before)
+	afterRunes := []rune(match.After)
+	for _, cand := range candidates {
+		score := 0
+		if targetApprox >= 0 {
+			dist := cand.s - targetApprox
+			if dist < 0 {
+				dist = -dist
+			}
+			score = dist
+		}
+		if len(beforeRunes) > 0 {
+			bLen := min(len(beforeRunes), cand.s)
+			if bLen > 0 && !eq(string(fullRunes[cand.s-bLen:cand.s]), string(beforeRunes[len(beforeRunes)-bLen:])) {
+				score += 10000
+			}
+		}
+		if len(afterRunes) > 0 {
+			aLen := min(len(afterRunes), len(fullRunes)-cand.e)
+			if aLen > 0 && !eq(string(fullRunes[cand.e:cand.e+aLen]), string(afterRunes[:aLen])) {
+				score += 10000
+			}
+		}
+		if score < bestScore {
+			bestScore = score
+			best = cand
+		}
+	}
+	return best.s, best.e, true
+}
+
+// pageCompositeIDSet 收集当前页面全部顶层复合对象的归一化标识集合
+// 入参: page 零基页码
+// 返回: map[string]bool 复合对象标识集合
+func (e *Editor) pageCompositeIDSet(page int) map[string]bool {
+	out := make(map[string]bool)
+	content, err := e.page(page)
+	if err != nil {
+		return out
+	}
+	for _, layer := range content.Content.Layer {
+		for _, obj := range layer.Objects {
+			if obj.Type == "CompositeObject" {
+				out[editorResourceID(obj.CompositeObject.ID)] = true
+			}
+		}
+	}
+	return out
+}
+
+// findNewPageCompositeID 查找页面中相对原集合新增的顶层复合对象标识
+// 入参: page 零基页码, before 变更前复合对象归一化标识集合
+// 返回: string 新增复合对象原始标识，不存在时为空
+func (e *Editor) findNewPageCompositeID(page int, before map[string]bool) string {
+	content, err := e.page(page)
+	if err != nil {
+		return ""
+	}
+	for _, layer := range content.Content.Layer {
+		for _, obj := range layer.Objects {
+			if obj.Type == "CompositeObject" && !before[editorResourceID(obj.CompositeObject.ID)] {
+				return obj.CompositeObject.ID
+			}
+		}
+	}
+	return ""
 }
 
 // locateSelectionMatchRange 将多对象搜索命中区段映射为合并选区文本中的严格连续码点区间

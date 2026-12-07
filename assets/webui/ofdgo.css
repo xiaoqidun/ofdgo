@@ -644,7 +644,8 @@ a:focus-visible {
 .text-format-strikeout { text-decoration: line-through; }
 .text-format-shadow { text-shadow: 2px 2px 1px #888; }
 
-.editor-group:has(#textFont) [data-pressed="mixed"]:not(:disabled) {
+.editor-group:has(#textFont) [data-pressed="mixed"]:not(:disabled),
+#textWrap[data-pressed="mixed"]:not(:disabled) {
 	background: var(--accent-soft);
 	color: var(--accent-strong);
 	box-shadow: inset 0 -2px var(--accent);
@@ -5173,7 +5174,7 @@ audio.page-media {
 	}
 }
 
-@media (min-width: 901px) and (max-width: 1900px) {
+@media (max-width: 1900px) {
 	.editor-toolbar {
 		--editor-control-width: 44px;
 	}
@@ -5204,7 +5205,9 @@ audio.page-media {
 	.editor-group:has(#shapeFill) {
 		grid-template-columns: repeat(2, 79px);
 	}
+}
 
+@media (min-width: 901px) and (max-width: 1900px) {
 	.toolbar {
 		--tool-gap: 4px;
 	}

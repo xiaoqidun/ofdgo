@@ -44,7 +44,10 @@ func (s *Server) runWorker() {
 // 入参: job 待处理的打印作业
 func (s *Server) processJob(job queuedJob) {
 	defer os.Remove(job.sourcePath)
-	if s.ctx.Err() != nil {
+	if s.ctx.Err() != nil || s.isJobCanceled(job.id) {
+		if job.prepare != nil {
+			job.prepare.cancel()
+		}
 		return
 	}
 	jobCtx := s.ctx

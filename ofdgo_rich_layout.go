@@ -443,10 +443,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			if err != nil {
 				return richLayout{}, err
 			}
-			length := 0.0
-			for _, advance := range advances {
-				length += advance
-			}
+			length := shapedLineWidth(paragraph, advances, local.LetterSpacing)
 			width = max(width, local.LeftIndent+local.RightIndent+max(0, local.FirstLineIndent)+1, local.LeftIndent+local.RightIndent+local.FirstLineIndent+length)
 			if end == len(chars) {
 				break

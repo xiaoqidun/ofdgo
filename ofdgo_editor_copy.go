@@ -631,7 +631,7 @@ func clonePageContentWithTyped(ctx context.Context, value PageContent) (PageCont
 			if err := ctx.Err(); err != nil {
 				return PageContent{}, err
 			}
-			layer := Layer{ID: srcLayer.ID, Type: srcLayer.Type, DrawParam: srcLayer.DrawParam}
+			layer := Layer{ID: srcLayer.ID, Type: srcLayer.Type, DrawParam: srcLayer.DrawParam, PageBlock: copyEditorPageBlocks(srcLayer.PageBlock)}
 			if len(srcLayer.Objects) != 0 {
 				objects := make([]GraphicObject, len(srcLayer.Objects))
 				for j, object := range srcLayer.Objects {

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // IPP 2.0协议分组标签、值类型标签、操作码与状态码常量
@@ -61,8 +62,10 @@ const (
 	statusClientNotFound       = 0x0406
 	statusClientFormatNotSupp  = 0x040A
 	statusClientNotPossible    = 0x0404
+	statusClientRequestTooBig  = 0x0408
 	statusServerOpNotSupported = 0x0501
 	statusServerVerNotSupp     = 0x0503
+	statusServerBusy           = 0x0507
 
 	jobStatePending     = 3
 	jobStatePendingHeld = 4
@@ -245,6 +248,12 @@ func (w *ippWriter) writeTag(tag byte) {
 // writeRaw 写入单条原始值IPP属性
 // 入参: tag 值类型标签, name 属性名, val 原始值字节
 func (w *ippWriter) writeRaw(tag byte, name string, val []byte) {
+	if len(name) > math.MaxUint16 {
+		name = name[:math.MaxUint16]
+	}
+	if len(val) > math.MaxUint16 {
+		val = val[:math.MaxUint16]
+	}
 	w.buf.WriteByte(tag)
 	_ = binary.Write(&w.buf, binary.BigEndian, uint16(len(name)))
 	w.buf.WriteString(name)
@@ -381,7 +390,7 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 	w.writeString(tagNaturalLanguage, "natural-language-configured", "en-us")
 	w.writeString(tagNaturalLanguage, "generated-natural-language-supported", "en-us")
 	w.writeString(tagMimeMediaType, "document-format-default", "application/oxps")
-	w.writeStrings(tagMimeMediaType, "document-format-supported", "application/oxps", "application/pdf", "application/PCLm", "application/ofd", "image/pwg-raster", "application/octet-stream")
+	w.writeStrings(tagMimeMediaType, "document-format-supported", "application/oxps", "application/pdf", "application/PCLm", "application/ofd", "application/octet-stream")
 	w.writeString(tagKeyword, "pdl-override-supported", "attempted")
 	w.writeString(tagKeyword, "compression-supported", "none")
 	w.writeBool("color-supported", true)

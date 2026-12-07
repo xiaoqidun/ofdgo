@@ -2220,7 +2220,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		for key := range existing.layouts {
 			if slash := strings.IndexByte(key, '/'); slash > 0 {
 				pKey := key[:slash]
-				if loadedPages[pKey] || annotChangedPages[pKey] {
+				if loadedPages[pKey] || annotChangedPages[pKey] || !activePages[pKey] || e.pruneComposites {
 					hasExistingTouched = true
 					break
 				}
@@ -2244,6 +2244,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 	}
 	var patches []editorXMLPatch
 	var retired map[string]bool
+	var liveObjects map[string]map[string]bool
 	baseDir := indexName
 	for _, entry := range entries {
 		if entry.attr("TypeID") != textTagType || entry.attr("NameSpace") != textNamespace {
@@ -2272,10 +2273,38 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		keptCount := 0
 		updatedTag, rwErr := rewriteStructureReferences(ctx, tagData, tagMeta, func(pageID string, ids []string) (string, []string, error) {
 			pKey := editorResourceID(pageID)
-			if loadedPages[pKey] {
+			if loadedPages[pKey] || !activePages[pKey] {
 				return pageID, nil, nil
 			}
-			if len(collectedObjects[pKey]) == 0 && len(e.source.structureObjects[pKey]) == 0 {
+			var live map[string]bool
+			if e.pruneComposites {
+				if liveObjects == nil {
+					liveObjects = make(map[string]map[string]bool)
+				}
+				var loaded bool
+				if live, loaded = liveObjects[pKey]; !loaded {
+					var srcPage *editorSourcePage
+					if sp := e.source.pages[pageID]; sp != nil {
+						srcPage = sp
+					} else {
+						for id, sp := range e.source.pages {
+							if editorResourceID(id) == pKey {
+								srcPage = sp
+								break
+							}
+						}
+					}
+					if srcPage != nil {
+						var liveErr error
+						live, liveErr = structurePageObjectIDs(ctx, e.source.reader, srcPage.ref)
+						if liveErr != nil {
+							return pageID, nil, liveErr
+						}
+					}
+					liveObjects[pKey] = live
+				}
+			}
+			if !e.pruneComposites && len(collectedObjects[pKey]) == 0 && len(e.source.structureObjects[pKey]) == 0 {
 				keptCount += len(ids)
 				return pageID, ids, nil
 			}
@@ -2283,6 +2312,9 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 			for _, id := range ids {
 				oKey := editorResourceID(id)
 				if collectedObjects[pKey][oKey] || e.source.structureObjects[pKey][oKey] {
+					continue
+				}
+				if e.pruneComposites && !live[oKey] {
 					continue
 				}
 				remaining = append(remaining, id)
