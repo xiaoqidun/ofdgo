@@ -572,12 +572,20 @@ export class CanvasEditor {
 	place(item, change = { x: 0, y: 0, scale: 1 }) {
 		if (change.angle) {
 			const { x: cx, y: cy } = change.center || rotationCenter(item);
+			const cxPx = cx * PX_PER_MM, cyPx = cy * PX_PER_MM;
+			const rotateNode = (node, fallbackX, fallbackY) => {
+				const left = Number.parseFloat(node.style.left);
+				const top = Number.parseFloat(node.style.top);
+				const originX = cxPx - (Number.isFinite(left) ? left : fallbackX * PX_PER_MM);
+				const originY = cyPx - (Number.isFinite(top) ? top : fallbackY * PX_PER_MM);
+				node.style.transformOrigin = `${originX}px ${originY}px`;
+				node.style.transform = `rotate(${change.angle}deg)`;
+			};
 			for (const member of item.items || [item]) {
 				member.artwork?.setAttribute("transform", `rotate(${change.angle} ${cx} ${cy})`);
+				if (item.items) rotateNode(member.node, member.x, member.y);
 			}
-			const originX = (cx - item.x) * PX_PER_MM, originY = (cy - item.y) * PX_PER_MM;
-			item.node.style.transformOrigin = `${originX}px ${originY}px`;
-			item.node.style.transform = `rotate(${change.angle}deg)`;
+			rotateNode(item.node, item.x, item.y);
 			return;
 		}
 		item.node.style.transform = "";
@@ -1169,6 +1177,13 @@ export class CanvasEditor {
 			return;
 		}
 		if (drag.erase) {
+			if (drag.erase === "erase-redact") {
+				const box = drag.box;
+				const pageIndex = drag.page.index;
+				this.cancel();
+				if (box && box.width > 0.2 && box.height > 0.2) this.options.onRedact?.(pageIndex, box);
+				return;
+			}
 			const items = drag.erase === "erase-object" ? [...drag.erased] : drag.box
 				? drag.items.filter(item => item.x < drag.box.x + drag.box.width && item.x + item.width > drag.box.x
 					&& item.y < drag.box.y + drag.box.height && item.y + item.height > drag.box.y) : [];
@@ -1343,6 +1358,11 @@ export class CanvasEditor {
 			rect: surface.getBoundingClientRect(), rotation: this.options.rotation() };
 		if (this.tool === "erase-region") Object.assign(this.drag, this.createPreview(surface, page, "rectangle",
 			{ fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 }));
+		if (this.tool === "erase-redact") {
+			Object.assign(this.drag, this.createPreview(surface, page, "rectangle",
+				{ fill: true, fillColor: "var(--danger-soft)", stroke: true, strokeColor: "var(--danger)", lineWidth: 0.25 }));
+			this.drag.node.setAttribute("stroke-dasharray", "1.2 0.8");
+		}
 		if (this.tool === "erase-path") {
 			Object.assign(this.drag, this.createPreview(surface, page, "path",
 				{ fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 }), { points: [], path: "" });
@@ -1353,7 +1373,7 @@ export class CanvasEditor {
 	}
 
 	moveErase(event, drag) {
-		if (drag.erase === "erase-region") { this.moveShape(event, drag); return; }
+		if (drag.erase === "erase-region" || drag.erase === "erase-redact") { this.moveShape(event, drag); return; }
 		const point = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
 		if (drag.points) {
 			const last = drag.lastPointer;

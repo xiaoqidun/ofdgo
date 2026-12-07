@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -87,6 +88,38 @@ type TextMatchPart struct {
 	End   int    `json:"end"`
 }
 
+// SearchOptions 指定文本搜索的匹配模式
+type SearchOptions struct {
+	CaseSensitive bool `json:"caseSensitive,omitempty"`
+	WholeWord     bool `json:"wholeWord,omitempty"`
+	Regex         bool `json:"regex,omitempty"`
+	CrossLine     bool `json:"crossLine,omitempty"`
+}
+
+// compiledSearchQuery 保存预编译的搜索条件以复用在多页和多分组匹配中
+type compiledSearchQuery struct {
+	options SearchOptions
+	raw     string
+	target  string
+	compact string
+	re      *regexp.Regexp
+	prefix  string
+}
+
+// crossLineChar 记录跨行文本流中单个字符的原始文本对象与字符偏移
+type crossLineChar struct {
+	run  int
+	char int
+}
+
+// crossLineStream 保存按阅读顺序拼接的整页跨行文本流及字符来源映射
+type crossLineStream struct {
+	runes   []rune
+	raw     string
+	folded  string
+	sources []crossLineChar
+}
+
 // searchPageResult 保存并发搜索单页的预筛或完整文字提取结果
 type searchPageResult struct {
 	index   int
@@ -113,6 +146,7 @@ type textSearchGroup struct {
 	last    int
 	offsets []int
 	runes   []rune
+	raw     string
 	folded  string
 }
 
@@ -479,6 +513,13 @@ func (c *PageTextCache) Range(visit func(int, *PageText) bool) {
 // 入参: ctx 取消上下文, index 页面索引, query 搜索文字, visit 匹配访问函数
 // 返回: bool 是否命中页面缓存, error 取消或访问错误
 func (c *PageTextCache) SearchEach(ctx context.Context, index int, query string, visit func(TextMatch) error) (bool, error) {
+	return c.SearchEachWithOptions(ctx, index, query, SearchOptions{}, visit)
+}
+
+// SearchEachWithOptions 在已缓存页面上按指定选项搜索，派生索引与原文共用预算及失效范围
+// 入参: ctx 取消上下文, index 页面索引, query 搜索文字, options 搜索选项, visit 匹配访问函数
+// 返回: bool 是否命中页面缓存, error 取消、正则或访问错误
+func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, query string, options SearchOptions, visit func(TextMatch) error) (bool, error) {
 	entry, ok := c.cache.get(index)
 	if !ok {
 		return false, ctx.Err()
@@ -497,14 +538,25 @@ func (c *PageTextCache) SearchEach(ctx context.Context, index int, query string,
 		}
 		c.cache.mu.Unlock()
 	}
-	return true, search.SearchEach(ctx, query, visit)
+	return true, search.SearchEachWithOptions(ctx, query, options, visit)
 }
 
 // SearchEach 在不可变索引中逐项搜索，回调返回错误时立即停止
 // 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数
 // 返回: error 取消或访问错误
 func (p *TextSearchIndex) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
-	return p.searchEach(ctx, foldText(query), visit)
+	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
+}
+
+// SearchEachWithOptions 在不可变索引中按指定选项逐项搜索，回调返回错误时立即停止
+// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数
+// 返回: error 取消、正则或访问错误
+func (p *TextSearchIndex) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
+	compiled, err := compileSearchQuery(query, options)
+	if err != nil || compiled == nil {
+		return err
+	}
+	return p.searchCompiled(ctx, compiled, visit)
 }
 
 // MemorySize 估算独立搜索快照的总内存占用
@@ -543,8 +595,15 @@ func (p *PageText) WriteTo(writer io.Writer) (int64, error) {
 // 入参: query 搜索文字
 // 返回: []TextMatch 匹配结果及上下文
 func (p *PageText) Search(query string) []TextMatch {
+	return p.SearchWithOptions(query, SearchOptions{})
+}
+
+// SearchWithOptions 按指定选项搜索原文，支持大小写敏感、全词匹配、正则与跨行搜索
+// 入参: query 搜索文字, options 搜索选项
+// 返回: []TextMatch 匹配结果及上下文
+func (p *PageText) SearchWithOptions(query string, options SearchOptions) []TextMatch {
 	var matches []TextMatch
-	_ = p.SearchEach(context.Background(), query, func(match TextMatch) error {
+	_ = p.SearchEachWithOptions(context.Background(), query, options, func(match TextMatch) error {
 		matches = append(matches, match)
 		return nil
 	})
@@ -555,10 +614,21 @@ func (p *PageText) Search(query string) []TextMatch {
 // 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数，可返回错误停止
 // 返回: error 取消或访问错误
 func (p *PageText) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
+	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
+}
+
+// SearchEachWithOptions 按指定选项逐项返回匹配，在索引构建及匹配之间检查取消
+// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数，可返回错误停止
+// 返回: error 取消、正则或访问错误
+func (p *PageText) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return p.searchEach(ctx, foldText(query), visit)
+	compiled, err := compileSearchQuery(query, options)
+	if err != nil || compiled == nil {
+		return err
+	}
+	return p.searchCompiled(ctx, compiled, visit)
 }
 
 // PageText 提取页面及启用注释的原文，复用当前编译器的字体和几何语义
@@ -623,11 +693,19 @@ func (r *Renderer) PageTextByIndexContext(ctx context.Context, index int) (*Page
 // 入参: ctx 取消上下文，页面读取、文字提取及匹配时检查, query 搜索文字, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
 // 返回: error 页面提取、取消或访问错误
 func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int, TextMatch) error, indices ...int) error {
+	return r.SearchTextWithOptions(ctx, query, SearchOptions{}, visit, indices...)
+}
+
+// SearchTextWithOptions 按指定选项逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
+// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
+// 返回: error 正则、页面提取、取消或访问错误
+func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, options SearchOptions, visit func(int, TextMatch) error, indices ...int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if query == "" {
-		return nil
+	compiled, err := compileSearchQuery(query, options)
+	if err != nil || compiled == nil {
+		return err
 	}
 	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {
@@ -637,29 +715,27 @@ func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int,
 	if err != nil {
 		return err
 	}
-	query = foldText(query)
-	compactQuery := compactSearchText(query)
 	if len(indices) >= 16 {
 		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
 		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
 			workers = shared.options.Parallelism
 		}
 		if workers > 1 {
-			return r.searchTextParallel(ctx, doc.Pages.Page, indices, query, compactQuery, workers, visit)
+			return r.searchTextParallel(ctx, doc.Pages.Page, indices, compiled, workers, visit)
 		}
 	}
 	for _, index := range indices {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		text, matched, err := r.searchPageTextByIndexContext(ctx, doc.Pages.Page[index], query, compactQuery)
+		text, matched, err := r.searchPageTextByIndexContext(ctx, doc.Pages.Page[index], compiled)
 		if err != nil {
 			return fmt.Errorf("failed to search page %d: %w", index+1, err)
 		}
 		if !matched || text == nil {
 			continue
 		}
-		if err := text.searchEach(ctx, query, func(match TextMatch) error { return visit(index, match) }); err != nil {
+		if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
 			return err
 		}
 	}
@@ -694,9 +770,9 @@ func (d *textPageTokens) Token() (xml.Token, error) {
 }
 
 // searchTextParallel 使用有限工作协程并发预筛和提取多页文字，严格按页序回调并响应取消
-// 入参: ctx 取消上下文, pages 页面列表, indices 待搜页码, query 已折叠查询, compactQuery 去空白查询, workers 工作协程数, visit 匹配访问函数
+// 入参: ctx 取消上下文, pages 页面列表, indices 待搜页码, compiled 预编译查询条件, workers 工作协程数, visit 匹配访问函数
 // 返回: error 提取、取消或访问错误
-func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices []int, query, compactQuery string, workers int, visit func(int, TextMatch) error) error {
+func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices []int, compiled *compiledSearchQuery, workers int, visit func(int, TextMatch) error) error {
 	searchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	clones := make([]*Renderer, 0, workers)
@@ -717,14 +793,14 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				text, matched, err := r.searchPageTextByIndexContext(ctx, pages[index], query, compactQuery)
+				text, matched, err := r.searchPageTextByIndexContext(ctx, pages[index], compiled)
 				if err != nil {
 					return fmt.Errorf("failed to search page %d: %w", index+1, err)
 				}
 				if !matched || text == nil {
 					continue
 				}
-				if err := text.searchEach(ctx, query, func(match TextMatch) error { return visit(index, match) }); err != nil {
+				if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
 					return err
 				}
 			}
@@ -745,7 +821,7 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 					job.done <- searchPageResult{index: job.index, err: err}
 					continue
 				}
-				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], query, compactQuery)
+				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], compiled)
 				job.done <- searchPageResult{index: job.index, text: text, matched: matched, err: err}
 			}
 		}(worker)
@@ -791,7 +867,7 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 					firstErr = fmt.Errorf("failed to search page %d: %w", res.index+1, res.err)
 				}
 			} else if res.matched && res.text != nil {
-				if err := res.text.searchEach(searchCtx, query, func(match TextMatch) error { return visit(res.index, match) }); err != nil {
+				if err := res.text.searchCompiled(searchCtx, compiled, func(match TextMatch) error { return visit(res.index, match) }); err != nil {
 					firstErr = err
 				}
 			}
@@ -999,18 +1075,87 @@ func (p *PageText) writeTo(writer io.Writer, separator bool) (int64, error) {
 	return written, nil
 }
 
-// searchEach 使用预折叠的查询执行搜索，供跨页搜索复用
-// 入参: ctx 取消上下文, query 已折叠查询, visit 匹配访问函数
-// 返回: error 取消或访问错误
-func (p *PageText) searchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
+// compileSearchQuery 预编译搜索条件和正则表达式
+// 入参: query 原始搜索文本, options 搜索选项
+// 返回: *compiledSearchQuery 预编译查询条件, error 正则语法错误
+func compileSearchQuery(query string, options SearchOptions) (*compiledSearchQuery, error) {
 	if query == "" {
+		return nil, nil
+	}
+	compiled := &compiledSearchQuery{options: options, raw: query}
+	if options.Regex {
+		pattern := query
+		if !options.CaseSensitive {
+			pattern = "(?i)" + pattern
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid search regex: %w", err)
+		}
+		compiled.re = re
+		if prefix, _ := re.LiteralPrefix(); prefix != "" && options.CaseSensitive {
+			compiled.prefix = compactSearchText(prefix)
+		}
+		return compiled, nil
+	}
+	if options.CaseSensitive {
+		compiled.target = query
+		compiled.compact = compactSearchText(query)
+	} else {
+		compiled.target = foldText(query)
+		compiled.compact = compactSearchText(compiled.target)
+	}
+	return compiled, nil
+}
+
+// isSearchWordRune 判断字符是否属于按全词边界校验的拉丁字母、数字或下划线
+// 入参: r 待判定字符
+// 返回: bool 是否为词边界字符
+func isSearchWordRune(r rune) bool {
+	if r == '_' {
+		return true
+	}
+	if isCJKTextRune(r) {
+		return false
+	}
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// isWholeWordMatch 校验字符区间两端是否满足全词边界要求
+// 入参: runes 完整字符切片, start 起始字符索引, end 结束字符索引
+// 返回: bool 是否满足全词匹配
+func isWholeWordMatch(runes []rune, start, end int) bool {
+	if start >= end || start < 0 || end > len(runes) {
+		return false
+	}
+	if isSearchWordRune(runes[start]) && start > 0 && isSearchWordRune(runes[start-1]) {
+		return false
+	}
+	if isSearchWordRune(runes[end-1]) && end < len(runes) && isSearchWordRune(runes[end]) {
+		return false
+	}
+	return true
+}
+
+// isASCIIWordRune 判断字符是否为ASCII字母或数字
+// 入参: r 字符
+// 返回: bool 是否为ASCII词符
+func isASCIIWordRune(r rune) bool {
+	return r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z'
+}
+
+// searchCompiled 使用预编译查询条件执行页面搜索
+// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
+// 返回: error 取消或访问错误
+func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
+	if compiled == nil {
 		return ctx.Err()
 	}
 	index, err := p.searchIndex(ctx)
 	if err != nil {
 		return err
 	}
-	return index.searchEach(ctx, query, visit)
+	return index.searchCompiled(ctx, compiled, visit)
 }
 
 // searchIndex 为只读文字构建同行分组、字符偏移和大小写折叠
@@ -1038,10 +1183,11 @@ func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
 			source.WriteString(p.Runs[index].Text)
 			offsets[index-first+1] = offsets[index-first] + utf8.RuneCountInString(p.Runs[index].Text)
 		}
+		raw := source.String()
 		var folded strings.Builder
-		folded.Grow(source.Len())
+		folded.Grow(len(raw))
 		polled := 0
-		for _, char := range source.String() {
+		for _, char := range raw {
 			if polled%256 == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, err
@@ -1050,57 +1196,224 @@ func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
 			polled++
 			folded.WriteRune(foldRune(char))
 		}
-		result.groups = append(result.groups, textSearchGroup{first: first, last: last, offsets: offsets, runes: []rune(source.String()), folded: folded.String()})
+		result.groups = append(result.groups, textSearchGroup{first: first, last: last, offsets: offsets, runes: []rune(raw), raw: raw, folded: folded.String()})
 		first = last
 	}
 	return result, ctx.Err()
 }
 
-// searchEach 使用已折叠查询访问预处理分组
-// 入参: ctx 取消上下文, query 已折叠查询, visit 匹配访问函数
+// buildCrossLineStream 按阅读顺序拼接页面全部行段构建跨行匹配流
+// 入参: useNewline 行间是否插入显式换行符
+// 返回: crossLineStream 跨行文本流
+func (p *TextSearchIndex) buildCrossLineStream(useNewline bool) crossLineStream {
+	var rawBuf, foldedBuf strings.Builder
+	var runes []rune
+	var sources []crossLineChar
+	for gi, group := range p.groups {
+		if gi > 0 && len(runes) > 0 && len(group.runes) > 0 {
+			prev := runes[len(runes)-1]
+			next := group.runes[0]
+			if useNewline {
+				if prev != '\n' {
+					rawBuf.WriteByte('\n')
+					foldedBuf.WriteByte('\n')
+					runes = append(runes, '\n')
+					sources = append(sources, crossLineChar{run: -1})
+				}
+			} else if !unicode.IsSpace(prev) && !unicode.IsSpace(next) && isASCIIWordRune(prev) && isASCIIWordRune(next) {
+				rawBuf.WriteByte(' ')
+				foldedBuf.WriteByte(' ')
+				runes = append(runes, ' ')
+				sources = append(sources, crossLineChar{run: -1})
+			}
+		}
+		for idx := group.first; idx < group.last; idx++ {
+			run := p.runs[idx]
+			charIdx := 0
+			for _, ch := range run.Text {
+				rawBuf.WriteRune(ch)
+				foldedBuf.WriteRune(foldRune(ch))
+				runes = append(runes, ch)
+				sources = append(sources, crossLineChar{run: idx, char: charIdx})
+				charIdx++
+			}
+		}
+	}
+	return crossLineStream{runes: runes, raw: rawBuf.String(), folded: foldedBuf.String(), sources: sources}
+}
+
+// searchCompiled 使用预编译查询在索引中执行单行或跨行匹配
+// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
 // 返回: error 取消或访问错误
-func (p *TextSearchIndex) searchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
-	if query == "" {
+func (p *TextSearchIndex) searchCompiled(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
+	if compiled == nil {
 		return ctx.Err()
 	}
-	length := utf8.RuneCountInString(query)
+	if compiled.options.CrossLine {
+		return p.searchCrossLine(ctx, compiled, visit)
+	}
 	for _, group := range p.groups {
-		first, last, offsets, runes, text := group.first, group.last, group.offsets, group.runes, group.folded
+		text := group.folded
+		if compiled.options.CaseSensitive || compiled.options.Regex {
+			text = group.raw
+		}
+		if err := p.searchBuffer(ctx, text, group.runes, compiled, func(start, end int) error {
+			return visit(p.groupMatch(group, start, end))
+		}); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// searchCrossLine 在整页跨行拼接流中搜索并将命中还原为精确的多对象区间与高亮框
+// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
+// 返回: error 取消或访问错误
+func (p *TextSearchIndex) searchCrossLine(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
+	useNewline := strings.Contains(compiled.raw, "\n") || compiled.options.Regex && strings.Contains(compiled.raw, `\n`)
+	stream := p.buildCrossLineStream(useNewline)
+	if len(stream.runes) == 0 {
+		return ctx.Err()
+	}
+	text := stream.folded
+	if compiled.options.CaseSensitive || compiled.options.Regex {
+		text = stream.raw
+	}
+	return p.searchBuffer(ctx, text, stream.runes, compiled, func(start, end int) error {
+		match, ok := p.streamMatch(stream, start, end)
+		if !ok {
+			return nil
+		}
+		return visit(match)
+	})
+}
+
+// searchBuffer 在单段文本中执行字面或正则匹配并校验全词边界
+// 入参: ctx 取消上下文, text 搜索文本, runes 原文字符切片, compiled 预编译查询, emit 命中字符区间回调
+// 返回: error 取消或回调错误
+func (p *TextSearchIndex) searchBuffer(ctx context.Context, text string, runes []rune, compiled *compiledSearchQuery, emit func(start, end int) error) error {
+	if compiled.options.Regex {
 		codeOffset := 0
 		for offset := 0; offset < len(text); {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			found := strings.Index(text[offset:], query)
-			if found < 0 {
+			loc := compiled.re.FindStringIndex(text[offset:])
+			if loc == nil {
 				break
 			}
-			start := codeOffset + utf8.RuneCountInString(text[offset:offset+found])
-			offset += found
-			end := start + length
-			begin := sort.Search(len(offsets)-1, func(i int) bool { return offsets[i+1] > start })
-			match := TextMatch{ID: p.runs[first+begin].ID, Run: first + begin, Start: start - offsets[begin], End: min(end, offsets[begin+1]) - offsets[begin],
-				Before: string(runes[max(0, start-16):start]), Text: string(runes[start:end]), After: string(runes[end:min(len(runes), end+16)])}
-			for index := begin; index < last-first && offsets[index] < end; index++ {
-				run := p.runs[first+index]
-				from, to := max(start, offsets[index])-offsets[index], min(end, offsets[index+1])-offsets[index]
-				if end > offsets[begin+1] {
-					match.Parts = append(match.Parts, TextMatchPart{ID: run.ID, Run: first + index, Start: from, End: to})
+			matchStartByte := offset + loc[0]
+			matchEndByte := offset + loc[1]
+			start := codeOffset + utf8.RuneCountInString(text[offset:matchStartByte])
+			if loc[0] == loc[1] {
+				_, w := utf8.DecodeRuneInString(text[matchStartByte:])
+				if w <= 0 {
+					break
 				}
-				for _, box := range run.Boxes[min(from, len(run.Boxes)):min(to, len(run.Boxes))] {
-					if box.W > 0 && box.H > 0 && (len(match.Boxes) == 0 || match.Boxes[len(match.Boxes)-1] != box) {
-						match.Boxes = append(match.Boxes, box)
-					}
+				offset = matchStartByte + w
+				codeOffset = start + 1
+				continue
+			}
+			end := start + utf8.RuneCountInString(text[matchStartByte:matchEndByte])
+			if !compiled.options.WholeWord || isWholeWordMatch(runes, start, end) {
+				if err := emit(start, end); err != nil {
+					return err
 				}
 			}
-			if err := visit(match); err != nil {
-				return err
-			}
-			offset += len(query)
+			offset = matchEndByte
 			codeOffset = end
 		}
+		return ctx.Err()
+	}
+	query := compiled.target
+	length := utf8.RuneCountInString(query)
+	codeOffset := 0
+	for offset := 0; offset < len(text); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		found := strings.Index(text[offset:], query)
+		if found < 0 {
+			break
+		}
+		start := codeOffset + utf8.RuneCountInString(text[offset:offset+found])
+		offset += found
+		end := start + length
+		if !compiled.options.WholeWord || isWholeWordMatch(runes, start, end) {
+			if err := emit(start, end); err != nil {
+				return err
+			}
+		}
+		offset += len(query)
+		codeOffset = end
 	}
 	return ctx.Err()
+}
+
+// groupMatch 将行分组内的字符命中区间转换为TextMatch结构
+// 入参: group 行文本分组, start 起始字符索引, end 结束字符索引
+// 返回: TextMatch 匹配结果
+func (p *TextSearchIndex) groupMatch(group textSearchGroup, start, end int) TextMatch {
+	first, last, offsets, runes := group.first, group.last, group.offsets, group.runes
+	begin := sort.Search(len(offsets)-1, func(i int) bool { return offsets[i+1] > start })
+	match := TextMatch{ID: p.runs[first+begin].ID, Run: first + begin, Start: start - offsets[begin], End: min(end, offsets[begin+1]) - offsets[begin],
+		Before: string(runes[max(0, start-16):start]), Text: string(runes[start:end]), After: string(runes[end:min(len(runes), end+16)])}
+	for index := begin; index < last-first && offsets[index] < end; index++ {
+		run := p.runs[first+index]
+		from, to := max(start, offsets[index])-offsets[index], min(end, offsets[index+1])-offsets[index]
+		if end > offsets[begin+1] {
+			match.Parts = append(match.Parts, TextMatchPart{ID: run.ID, Run: first + index, Start: from, End: to})
+		}
+		for _, box := range run.Boxes[min(from, len(run.Boxes)):min(to, len(run.Boxes))] {
+			if box.W > 0 && box.H > 0 && (len(match.Boxes) == 0 || match.Boxes[len(match.Boxes)-1] != box) {
+				match.Boxes = append(match.Boxes, box)
+			}
+		}
+	}
+	return match
+}
+
+// streamMatch 将跨行流内的字符命中区间还原为TextMatch结构
+// 入参: stream 跨行文本流, start 起始字符索引, end 结束字符索引
+// 返回: TextMatch 匹配结果, bool 是否包含有效原文对象
+func (p *TextSearchIndex) streamMatch(stream crossLineStream, start, end int) (TextMatch, bool) {
+	var parts []TextMatchPart
+	var boxes []Box
+	for i := start; i < end; i++ {
+		src := stream.sources[i]
+		if src.run < 0 {
+			continue
+		}
+		run := p.runs[src.run]
+		if len(parts) > 0 && parts[len(parts)-1].Run == src.run && parts[len(parts)-1].End == src.char {
+			parts[len(parts)-1].End = src.char + 1
+		} else {
+			parts = append(parts, TextMatchPart{ID: run.ID, Run: src.run, Start: src.char, End: src.char + 1})
+		}
+		if src.char < len(run.Boxes) {
+			box := run.Boxes[src.char]
+			if box.W > 0 && box.H > 0 && (len(boxes) == 0 || boxes[len(boxes)-1] != box) {
+				boxes = append(boxes, box)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return TextMatch{}, false
+	}
+	match := TextMatch{
+		ID:     parts[0].ID,
+		Run:    parts[0].Run,
+		Start:  parts[0].Start,
+		End:    parts[0].End,
+		Before: string(stream.runes[max(0, start-16):start]),
+		Text:   string(stream.runes[start:end]),
+		After:  string(stream.runes[end:min(len(stream.runes), end+16)]),
+		Boxes:  boxes,
+	}
+	if len(parts) > 1 {
+		match.Parts = parts
+	}
+	return match, true
 }
 
 // searchSize 估算派生分组占用，不重复计费共享的页面文字
@@ -1108,24 +1421,35 @@ func (p *TextSearchIndex) searchEach(ctx context.Context, query string, visit fu
 func (p *TextSearchIndex) searchSize() int64 {
 	size := int64(unsafe.Sizeof(*p)) + int64(cap(p.groups))*int64(unsafe.Sizeof(textSearchGroup{}))
 	for _, group := range p.groups {
-		size += int64(cap(group.offsets))*int64(unsafe.Sizeof(int(0))) + int64(cap(group.runes))*4 + int64(len(group.folded))
+		size += int64(cap(group.offsets))*int64(unsafe.Sizeof(int(0))) + int64(cap(group.runes))*4 + int64(len(group.raw)) + int64(len(group.folded))
 	}
 	return size
 }
 
 // searchPageTextByIndexContext 先通过零字体纯文本预筛未命中页，仅对候选页计算几何包围盒
-// 入参: ctx 取消上下文, pageRef 页面引用, query 已折叠搜索词, compactQuery 去空白搜索词
+// 入参: ctx 取消上下文, pageRef 页面引用, compiled 预编译查询条件
 // 返回: *PageText 页面文本, bool 是否可能命中, error 读取或计算错误
-func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Page, query, compactQuery string) (*PageText, bool, error) {
+func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Page, compiled *compiledSearchQuery) (*PageText, bool, error) {
 	page, err := r.reader.readPageContent(ctx, pageRef, true, false)
 	if err != nil {
 		return nil, false, err
 	}
-	if compactQuery != "" {
-		if plain, complete := r.extractFastPlainPageText(ctx, page); complete {
-			folded := compactSearchText(foldText(plain))
-			if !strings.Contains(folded, compactQuery) {
-				return nil, false, ctx.Err()
+	if compiled != nil {
+		if !compiled.options.Regex && compiled.compact != "" {
+			if plain, complete := r.extractFastPlainPageText(ctx, page); complete {
+				candidate := plain
+				if !compiled.options.CaseSensitive {
+					candidate = foldText(candidate)
+				}
+				if !strings.Contains(compactSearchText(candidate), compiled.compact) {
+					return nil, false, ctx.Err()
+				}
+			}
+		} else if compiled.options.Regex && compiled.prefix != "" {
+			if plain, complete := r.extractFastPlainPageText(ctx, page); complete {
+				if !strings.Contains(compactSearchText(plain), compiled.prefix) {
+					return nil, false, ctx.Err()
+				}
 			}
 		}
 	}

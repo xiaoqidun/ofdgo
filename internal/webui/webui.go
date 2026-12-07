@@ -542,6 +542,27 @@ type editorSelectionInfo struct {
 	SelectedIDs []string `json:"selectedIDs"`
 }
 
+// editorReplaceInfo 批量正文替换后的文档状态与替换统计
+type editorReplaceInfo struct {
+	editorInfo
+	ReplaceResult ofdgo.TextReplaceResult `json:"replaceResult"`
+}
+
+// editorRedactInfo 永久密文脱敏后的文档状态与脱敏统计
+type editorRedactInfo struct {
+	editorInfo
+	Report ofdgo.RedactionReport `json:"report"`
+}
+
+// redactOptionsJSON 前端传入的脱敏配置参数
+type redactOptionsJSON struct {
+	FillColor    string  `json:"fillColor"`
+	OverlayText  string  `json:"overlayText"`
+	OverlayColor string  `json:"overlayColor"`
+	OverlaySize  float64 `json:"overlaySize"`
+	CleanRemarks bool    `json:"cleanRemarks"`
+}
+
 // editorOutlineInfo 目录操作后的位置
 type editorOutlineInfo struct {
 	editorInfo
@@ -1503,9 +1524,9 @@ func (s *session) pageTextStringContext(ctx context.Context, index int) (string,
 }
 
 // searchPageContext 搜索页面文字并限制累计结果，零上限返回全部，取消时不返回部分结果
-// 入参: ctx 取消Context, index 页面索引, query 文字, limit 结果上限
+// 入参: ctx 取消Context, index 页面索引, query 文字, limit 结果上限, options 搜索选项
 // 返回: []ofdgo.TextMatch 匹配结果, error 取消或读取错误
-func (s *session) searchPageContext(ctx context.Context, index int, query string, limit int) ([]ofdgo.TextMatch, error) {
+func (s *session) searchPageContext(ctx context.Context, index int, query string, limit int, options ofdgo.SearchOptions) ([]ofdgo.TextMatch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1522,7 +1543,7 @@ func (s *session) searchPageContext(ctx context.Context, index int, query string
 	}
 	text := s.cachedPageText(index)
 	if text == nil && !s.hasCachedPage(index) {
-		err := s.Renderer.SearchText(ctx, query, func(_ int, match ofdgo.TextMatch) error { return visit(match) }, index)
+		err := s.Renderer.SearchTextWithOptions(ctx, query, options, func(_ int, match ofdgo.TextMatch) error { return visit(match) }, index)
 		if err != nil && err != io.EOF {
 			return nil, err
 		}
@@ -1536,9 +1557,9 @@ func (s *session) searchPageContext(ctx context.Context, index int, query string
 		}
 		s.cachePageText(index, text)
 	}
-	cached, err := s.textCache.SearchEach(ctx, index, query, visit)
+	cached, err := s.textCache.SearchEachWithOptions(ctx, index, query, options, visit)
 	if !cached && err == nil {
-		err = text.SearchEach(ctx, query, visit)
+		err = text.SearchEachWithOptions(ctx, query, options, visit)
 	}
 	if err != nil && err != io.EOF {
 		return nil, err
@@ -2569,7 +2590,7 @@ func (e *businessEngine) checkDocument(name string) error {
 		return nil
 	}
 	switch name {
-	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview":
+	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground":
 		return nil
 	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF":
 		return nil
@@ -4457,6 +4478,29 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 	return strings.Join(parts, "\n"), nil
 }
 
+// optionalBool 读取可选布尔参数，非布尔值返回false
+// 入参: v 平台参数值
+// 返回: bool 布尔值
+func optionalBool(v platformValue) bool {
+	return v.Type() == platformTypeBoolean && v.Bool()
+}
+
+// readSearchOptions 解析可选的搜索选项对象
+// 入参: args 参数切片, index 选项参数位置
+// 返回: ofdgo.SearchOptions 搜索选项
+func readSearchOptions(args []platformValue, index int) ofdgo.SearchOptions {
+	if len(args) <= index || args[index].IsNull() || args[index].IsUndefined() {
+		return ofdgo.SearchOptions{}
+	}
+	value := args[index]
+	return ofdgo.SearchOptions{
+		CaseSensitive: optionalBool(value.Get("caseSensitive")),
+		WholeWord:     optionalBool(value.Get("wholeWord")),
+		Regex:         optionalBool(value.Get("regex")),
+		CrossLine:     optionalBool(value.Get("crossLine")),
+	}
+}
+
 // searchPage 搜索OFD页面文字
 // 入参: args 浏览器参数
 // 返回: any 搜索结果, error 错误信息
@@ -4471,11 +4515,12 @@ func (e *businessEngine) searchPage(args []platformValue) (any, error) {
 	if len(args) > 2 {
 		limit = max(1, min(limit, args[2].Int()))
 	}
-	return e.currentSession.searchPageContext(e.operationContext(), args[0].Int(), args[1].String(), limit)
+	options := readSearchOptions(args, 3)
+	return e.currentSession.searchPageContext(e.operationContext(), args[0].Int(), args[1].String(), limit, options)
 }
 
 // searchPages 有界读取连续页面并复用会话文字缓存，取消时丢弃本批结果
-// 入参: args 起始页、页数、查询和匹配上限
+// 入参: args 起始页、页数、查询、匹配上限和可选搜索选项
 // 返回: any 带页码的匹配, error 读取或取消错误
 func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	if e.currentSession == nil {
@@ -4486,6 +4531,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	count := args[1].Int()
 	query := args[2].String()
 	limit := max(1, min(10001, args[3].Int()))
+	options := readSearchOptions(args, 4)
 	if query == "" || count <= 0 {
 		return nil, ctx.Err()
 	}
@@ -4497,7 +4543,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 				pending = pending[:0]
 				return nil
 			}
-			err := e.currentSession.Renderer.SearchText(ctx, query, func(page int, match ofdgo.TextMatch) error {
+			err := e.currentSession.Renderer.SearchTextWithOptions(ctx, query, options, func(page int, match ofdgo.TextMatch) error {
 				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
 				if len(results) >= limit {
 					return io.EOF
@@ -4521,7 +4567,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 			if len(results) >= limit {
 				break
 			}
-			matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results))
+			matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results), options)
 			if err != nil {
 				return nil, err
 			}
@@ -4541,7 +4587,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		if err := e.prepareSourceText(page); err != nil {
 			return nil, err
 		}
-		matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results))
+		matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results), options)
 		if err != nil {
 			return nil, err
 		}
@@ -4553,6 +4599,51 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		}
 	}
 	return results, ctx.Err()
+}
+
+// replaceTextMatch 替换当前页面上单处搜索命中的正文
+// 入参: args 页面索引、匹配JSON、搜索词、替换文本和可选搜索选项
+// 返回: any 文档信息, error 替换错误
+func (e *businessEngine) replaceTextMatch(args []platformValue) (any, error) {
+	if e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	page := args[0].Int()
+	var match ofdgo.TextMatch
+	if err := json.Unmarshal([]byte(args[1].String()), &match); err != nil {
+		return nil, err
+	}
+	query := args[2].String()
+	replacement := args[3].String()
+	searchOpts := readSearchOptions(args, 4)
+	reflow := len(args) > 4 && !args[4].IsNull() && !args[4].IsUndefined() && optionalBool(args[4].Get("reflow"))
+	return e.changeObjects(func() error {
+		return e.currentEditor.ReplaceTextMatch(page, match, query, replacement, ofdgo.TextReplaceOptions{Search: searchOpts, Reflow: reflow})
+	})
+}
+
+// replaceText 按搜索条件批量替换指定页或全文档中的匹配正文
+// 入参: args 页码数组、搜索词、替换文本和可选搜索选项
+// 返回: any 文档信息与替换统计, error 替换错误
+func (e *businessEngine) replaceText(args []platformValue) (any, error) {
+	if e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	pages := e.indexesFromJS(args[0])
+	query := args[1].String()
+	replacement := args[2].String()
+	searchOpts := readSearchOptions(args, 3)
+	reflow := len(args) > 3 && !args[3].IsNull() && !args[3].IsUndefined() && optionalBool(args[3].Get("reflow"))
+	var stats ofdgo.TextReplaceResult
+	result, err := e.changeObjects(func() error {
+		var repErr error
+		stats, repErr = e.currentEditor.ReplaceText(pages, query, replacement, ofdgo.TextReplaceOptions{Search: searchOpts, Reflow: reflow})
+		return repErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorReplaceInfo{editorInfo: result.(editorInfo), ReplaceResult: stats}, nil
 }
 
 // exportFormats 获取导出格式
@@ -5354,6 +5445,32 @@ func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
 				switch options.Kind {
 				case "note":
 					annotations[i] = ofdgo.Annotation{Type: "Path", Creator: options.Creator, Remark: options.Text, Appearance: &ofdgo.Appearance{Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H)}}
+				case "highlight":
+					fill, stroke := true, false
+					alpha := options.Alpha
+					rgbColor := colorHexToRGB(options.Color)
+					if rgbColor == "" {
+						rgbColor = "255 235 59"
+					}
+					annotations[i] = ofdgo.Annotation{
+						Type:    "Highlight",
+						Creator: options.Creator,
+						Remark:  options.Text,
+						Appearance: &ofdgo.Appearance{
+							Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
+							Objects: []ofdgo.GraphicObject{{
+								Type: "PathObject",
+								PathObject: ofdgo.PathObject{
+									Boundary:        fmt.Sprintf("0 0 %g %g", box.W, box.H),
+									Fill:            &fill,
+									Stroke:          &stroke,
+									FillColor:       &ofdgo.FillColor{Value: rgbColor},
+									Alpha:           &alpha,
+									AbbreviatedData: fmt.Sprintf("M 0 0 L %g 0 L %g %g L 0 %g C", box.W, box.W, box.H, box.H),
+								},
+							}},
+						},
+					}
 				case "stamp":
 					if resource == "" {
 						return fmt.Errorf("stamp requires an image")
@@ -5382,6 +5499,173 @@ func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
 		return nil, err
 	}
 	return editorSelectionInfo{editorInfo: result.(editorInfo), SelectedIDs: ids}, nil
+}
+
+// colorHexToRGB 将十六进制颜色转换为OFD空格分隔的RGB字符串
+// 入参: raw 原始颜色字符串
+// 返回: string 标准化RGB字符串
+func colorHexToRGB(raw string) string {
+	colorValue := strings.TrimSpace(raw)
+	if len(colorValue) == 7 && colorValue[0] == '#' {
+		if rgb, err := hex.DecodeString(colorValue[1:]); err == nil && len(rgb) == 3 {
+			return fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2])
+		}
+	}
+	return colorValue
+}
+
+// parseRedactionOptions 解析前端传入的脱敏参数和可选覆盖字体
+// 入参: raw JSON参数, fontArg 可选字体字节
+// 返回: ofdgo.RedactionOptions 脱敏配置, error 解析错误
+func (e *businessEngine) parseRedactionOptions(raw string, fontArg platformValue) (ofdgo.RedactionOptions, error) {
+	var parsed redactOptionsJSON
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return ofdgo.RedactionOptions{}, err
+		}
+	}
+	var fontData []byte
+	if !fontArg.IsUndefined() && !fontArg.IsNull() {
+		var err error
+		fontData, err = e.bytesFromJS(fontArg)
+		if err != nil {
+			return ofdgo.RedactionOptions{}, err
+		}
+	}
+	return ofdgo.RedactionOptions{
+		FillColor:       colorHexToRGB(parsed.FillColor),
+		OverlayText:     parsed.OverlayText,
+		OverlayColor:    colorHexToRGB(parsed.OverlayColor),
+		OverlayFontData: fontData,
+		OverlaySize:     parsed.OverlaySize,
+		CleanRemarks:    parsed.CleanRemarks,
+	}, nil
+}
+
+// redactRegions 对指定视口区域执行永久密文脱敏
+// 入参: args 区域JSON数组、脱敏配置JSON、可选字体字节
+// 返回: any 文档状态与脱敏统计, error 错误信息
+func (e *businessEngine) redactRegions(args []platformValue) (any, error) {
+	if e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	if len(args) < 2 {
+		return nil, fmt.Errorf("invalid redaction arguments")
+	}
+	var rawRegions []ofdgo.RedactionRegion
+	if err := json.Unmarshal([]byte(args[0].String()), &rawRegions); err != nil {
+		return nil, err
+	}
+	var fontArg platformValue
+	if len(args) > 2 {
+		fontArg = args[2]
+	}
+	options, err := e.parseRedactionOptions(args[1].String(), fontArg)
+	if err != nil {
+		return nil, err
+	}
+	var report ofdgo.RedactionReport
+	result, err := e.changeObjects(func() error {
+		regions := make([]ofdgo.RedactionRegion, len(rawRegions))
+		for i, r := range rawRegions {
+			pb, pbErr := e.pageBoxFromViewport(r.Page, r.Box)
+			if pbErr != nil {
+				return pbErr
+			}
+			regions[i] = ofdgo.RedactionRegion{Page: r.Page, Box: pb}
+		}
+		var redactErr error
+		report, redactErr = e.currentEditor.RedactRegions(regions, options)
+		return redactErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorRedactInfo{editorInfo: result.(editorInfo), Report: report}, nil
+}
+
+// redactSearch 按搜索条件批量执行永久密文脱敏
+// 入参: args 页码数组、搜索词、搜索选项、脱敏配置JSON、可选字体字节
+// 返回: any 文档状态与脱敏统计, error 错误信息
+func (e *businessEngine) redactSearch(args []platformValue) (any, error) {
+	if e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	if len(args) < 4 {
+		return nil, fmt.Errorf("invalid search redaction arguments")
+	}
+	pages := e.indexesFromJS(args[0])
+	query := args[1].String()
+	searchOpts := readSearchOptions(args, 2)
+	var fontArg platformValue
+	if len(args) > 4 {
+		fontArg = args[4]
+	}
+	options, err := e.parseRedactionOptions(args[3].String(), fontArg)
+	if err != nil {
+		return nil, err
+	}
+	var report ofdgo.RedactionReport
+	result, err := e.changeObjects(func() error {
+		var redactErr error
+		report, redactErr = e.currentEditor.RedactSearch(pages, query, searchOpts, options)
+		return redactErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorRedactInfo{editorInfo: result.(editorInfo), Report: report}, nil
+}
+
+// generateVisualSeal 按样式参数生成高清透明PNG可视印章
+// 入参: args 印章配置JSON、可选字体字节
+// 返回: any PNG字节结果, error 生成错误
+func (e *businessEngine) generateVisualSeal(args []platformValue) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("invalid visual seal arguments")
+	}
+	var options ofdgo.VisualSealOptions
+	if err := json.Unmarshal([]byte(args[0].String()), &options); err != nil {
+		return nil, err
+	}
+	options.Color = colorHexToRGB(options.Color)
+	if len(args) > 1 && !args[1].IsUndefined() && !args[1].IsNull() {
+		fontData, err := e.bytesFromJS(args[1])
+		if err != nil {
+			return nil, err
+		}
+		options.FontData = fontData
+	}
+	pngBytes, err := ofdgo.GenerateVisualSeal(options)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"bytes": bytesToJS(pngBytes)}), nil
+}
+
+// removeImageBackground 自动去除手写签名图片白底并输出透明PNG
+// 入参: args 图片字节、可选白色阈值
+// 返回: any 透明PNG字节结果, error 图像处理错误
+func (e *businessEngine) removeImageBackground(args []platformValue) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("invalid image background arguments")
+	}
+	data, err := e.bytesFromJS(args[0])
+	if err != nil {
+		return nil, err
+	}
+	threshold := uint8(225)
+	if len(args) > 1 && args[1].Type() == platformTypeNumber {
+		v := args[1].Int()
+		if v > 0 && v <= 255 {
+			threshold = uint8(v)
+		}
+	}
+	pngBytes, err := ofdgo.RemoveWhiteBackground(data, threshold)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"bytes": bytesToJS(pngBytes)}), nil
 }
 
 // insertInk 将一笔采样写为一个标准矢量对象，复用内部插入与撤销逻辑
@@ -7510,14 +7794,59 @@ func (e *businessEngine) discardObjects(args []platformValue) (any, error) {
 	return successResult(nil), nil
 }
 
-// pasteObjects 将当前文档的对象快照粘贴到目标页
-// 入参: args 目标页、剪贴板标识和横纵位移
+// exportSelection 将当前页选中的对象直接导出为独立单页OFD字节，不污染剪贴板或文档历史
+// 入参: args 页面索引、对象路径数组及可选明文允许开关
+// 返回: any 单页OFD字节数据, error 路径或写入错误
+func (e *businessEngine) exportSelection(args []platformValue) (any, error) {
+	if e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	page := args[0].Int()
+	paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	allowDecrypted := len(args) > 2 && optionalBool(args[2])
+	var out bytes.Buffer
+	if _, err := e.currentEditor.WriteTargetsTo(e.operationContext(), &out, page, paths, allowDecrypted); err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"bytes": bytesToJS(out.Bytes())}), nil
+}
+
+// pasteObjects 将当前文档的对象快照粘贴到目标页或指定复合容器内部
+// 入参: args 目标页、剪贴板标识、横纵位移及可选父复合路径
 // 返回: any 文档信息及新选区, error 错误信息
 func (e *businessEngine) pasteObjects(args []platformValue) (any, error) {
 	if e.currentEditor == nil || e.copiedObjects == nil || e.copiedObjects.token != args[1].String() {
 		return nil, fmt.Errorf("object clipboard is no longer available")
 	}
-	ids, err := e.pasteEditorSelection(args[0].Int(), e.copiedObjects, args[2].Float(), args[3].Float())
+	page := args[0].Int()
+	dx, dy := args[2].Float(), args[3].Float()
+	parentKey := ""
+	if len(args) > 4 {
+		parentKey = optionalString(args[4])
+	}
+	var ids []string
+	var err error
+	if parentKey != "" {
+		var parent ofdgo.ObjectPath
+		parent, err = e.compositePath(parentKey)
+		if err != nil {
+			return nil, err
+		}
+		box, boxErr := e.editorPageBox(page)
+		if boxErr != nil {
+			return nil, boxErr
+		}
+		var indexes []int
+		indexes, err = e.currentEditor.PasteSelectionToComposite(page, parent, e.copiedObjects.selection, dx+box.X-e.copiedObjects.originX, dy+box.Y-e.copiedObjects.originY)
+		for _, idx := range indexes {
+			ids = append(ids, fmt.Sprintf("%s/%d", parentKey, idx))
+		}
+	} else {
+		ids, err = e.pasteEditorSelection(page, e.copiedObjects, dx, dy)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -7683,6 +8012,10 @@ func (e *businessEngine) changePage(args []platformValue) (any, error) {
 		index = target
 	case "resize":
 		err = e.currentEditor.ResizePage(index, args[2].Float(), args[3].Float())
+	case "rotate":
+		err = e.currentEditor.RotatePage(index, args[2].Int())
+	case "crop":
+		err = e.currentEditor.CropPagesByMargins([]int{index}, args[2].Float(), args[3].Float(), args[4].Float(), args[5].Float())
 	default:
 		return nil, fmt.Errorf("unsupported page action %q", action)
 	}
@@ -7740,6 +8073,12 @@ func (e *businessEngine) batchPages(args []platformValue) (any, error) {
 		case "resize":
 			index = indexes[0]
 			return e.currentEditor.ResizePages(indexes, args[2].Float(), args[3].Float())
+		case "rotate":
+			index = indexes[0]
+			return e.currentEditor.RotatePages(indexes, args[2].Int())
+		case "crop":
+			index = indexes[0]
+			return e.currentEditor.CropPagesByMargins(indexes, args[2].Float(), args[3].Float(), args[4].Float(), args[5].Float())
 		default:
 			return fmt.Errorf("unsupported page action %q", args[0].String())
 		}
@@ -7754,6 +8093,9 @@ func (e *businessEngine) batchPages(args []platformValue) (any, error) {
 // 入参: value JavaScript数组
 // 返回: []int 索引列表
 func (e *businessEngine) indexesFromJS(value platformValue) []int {
+	if value.IsNull() || value.IsUndefined() {
+		return nil
+	}
 	indexes := make([]int, value.Length())
 	for i := range indexes {
 		indexes[i] = value.Index(i).Int()
@@ -10787,6 +11129,8 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoSVGFontData":            e.svgFontData,
 		"ofdgoSearchPage":             e.searchPage,
 		"ofdgoSearchPages":            e.searchPages,
+		"ofdgoReplaceTextMatch":       e.replaceTextMatch,
+		"ofdgoReplaceText":            e.replaceText,
 		"ofdgoPagesText":              e.pagesText,
 		"ofdgoExportFormats":          e.exportFormats,
 		"ofdgoParsePageRange":         e.parsePageRange,
@@ -10826,6 +11170,10 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoChangeSelection":        e.changeSelection,
 		"ofdgoWriteAnnotation":        e.writeAnnotation,
 		"ofdgoReadAnnotation":         e.readAnnotation,
+		"ofdgoRedactRegions":          e.redactRegions,
+		"ofdgoRedactSearch":           e.redactSearch,
+		"ofdgoGenerateVisualSeal":     e.generateVisualSeal,
+		"ofdgoRemoveImageBackground":  e.removeImageBackground,
 		"ofdgoInsertInk":              e.insertInk,
 		"ofdgoStyleObjects":           e.styleObjects,
 		"ofdgoMoveOutline":            e.moveOutline,
@@ -10877,6 +11225,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoCopyObjects":            e.copyObjects,
 		"ofdgoCaptureObjects":         e.captureObjects,
 		"ofdgoExportObjects":          e.exportObjects,
+		"ofdgoExportSelection":        e.exportSelection,
 		"ofdgoDiscardObjects":         e.discardObjects,
 		"ofdgoPasteObjects":           e.pasteObjects,
 		"ofdgoImportObjects":          e.importObjects,

@@ -188,7 +188,16 @@ func (e *Editor) Annotations(index int) ([]AnnotationInfo, error) {
 	if _, err := e.source.reader.docInternal(); err != nil {
 		return nil, err
 	}
-	return e.source.reader.annotationInfos(index, e.pages[index].ID), nil
+	pageID := e.pages[index].ID
+	annotations, err := e.source.reader.pageAnnotationsContext(context.Background(), pageID)
+	if err != nil {
+		return nil, err
+	}
+	infos := make([]AnnotationInfo, len(annotations))
+	for i, annotation := range annotations {
+		infos[i] = annotationInfo(index, pageID, annotation)
+	}
+	return infos, nil
 }
 
 // UpdateAnnotation 修改注解说明和作者，保留外观、动作、参数及扩展字段

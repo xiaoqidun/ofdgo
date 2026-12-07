@@ -118,13 +118,13 @@
 				<button id="drawLineButton" class="button" type="button" data-pressed="false">直线</button>
 				<button id="drawRectangleButton" class="button" type="button" data-pressed="false">矩形</button>
 				<button id="drawEllipseButton" class="button" type="button" data-pressed="false">椭圆</button>
-				<select id="arrowTool" title="箭头"><option value="" hidden>箭头</option><option value="line">直线</option><option value="arrow">单向</option><option value="double-arrow">双向</option></select>
-				<select id="penTool" title="画笔"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select>
-				<select id="annotationTool" title="注解"><option value="" hidden>注解</option><option value="note">批注</option><option value="watermark">水印</option><option value="stamp">印章</option><option value="link">链接</option><option value="details">说明</option><option value="replace">替换</option><option value="objects">选取</option></select>
+				<select id="arrowTool"><option value="" hidden>箭头</option><option value="line">直线</option><option value="arrow">单向</option><option value="double-arrow">双向</option></select>
+				<select id="penTool"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select>
+				<select id="annotationTool"><option value="" hidden>注解</option><optgroup label="新增"><option value="note">批注</option><option value="highlight">高亮</option><option value="stamp">印章</option><option value="seal">制章</option><option value="watermark">水印</option><option value="link">链接</option></optgroup><optgroup label="操作"><option value="objects">选取</option><option value="details">说明</option><option value="replace">替换</option></optgroup></select>
 				<span>插入</span>
 			</div>
 			<div class="editor-group">
-				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" title="字体" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" title="选择字体" tabindex="-1" disabled></button></div><span class="editor-number"><input id="textSize" type="number" title="字号（pt）" min="1" step="any" required disabled></span><button id="textFontAdd" class="icon-button" type="button" title="添加字体">+</button></div>
+				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" tabindex="-1" disabled></button></div><span class="editor-number"><input id="textSize" type="number" min="1" step="any" required disabled></span><button id="textFontAdd" class="icon-button" type="button" title="添加字体">+</button></div>
 				<div id="textFontList" class="font-listbox" popover="manual"></div>
 				<button id="textBold" class="button text-format-bold" data-text-format="bold" type="button" title="粗体" data-pressed="false" disabled>B</button>
 				<button id="textItalic" class="button text-format-italic" data-text-format="italic" type="button" title="斜体" data-pressed="false" disabled>I</button>
@@ -136,23 +136,23 @@
 				<span>文字</span>
 			</div>
 			<div class="editor-group editor-paragraph">
-				<select id="textAlign" title="段落对齐" disabled>
+				<select id="textAlign" disabled>
 					<option value="" hidden>原文</option>
 					<option value="left">左齐</option>
 					<option value="center">居中</option>
 					<option value="right">右齐</option>
 					<option value="justify">两端</option><option value="distributed">分散</option>
 				</select>
-				<label class="editor-field"><span>行距</span><span class="editor-number"><input id="textLineHeight" type="number" min="0" step="any" placeholder="自动" title="行距，0为自动" disabled><span>pt</span></span></label>
+				<label class="editor-field"><span>行距</span><span class="editor-number"><input id="textLineHeight" type="number" min="0" step="any" placeholder="自动" disabled><span>pt</span></span></label>
 				<button id="textWrap" class="button" type="button" data-pressed="false" disabled>折行</button>
 				<button id="textReflow" class="button" type="button" hidden>重排</button>
-				<label class="editor-field"><span>字距</span><span class="editor-number"><input id="textSpacing" type="number" step="any" placeholder="0" title="字距" disabled><span>pt</span></span></label>
+				<label class="editor-field"><span>字距</span><span class="editor-number"><input id="textSpacing" type="number" step="any" placeholder="0" disabled><span>pt</span></span></label>
 				<button id="paragraphButton" class="editor-group-action" type="button" disabled>段落</button>
 			</div>
 			<div class="editor-group">
-				<div class="shape-paint"><label><input id="shapeFill" type="checkbox">填充</label><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb" title="填充颜色"></div>
-				<div class="shape-paint"><label><input id="shapeStroke" type="checkbox" checked>描边</label><input id="shapeStrokeColor" class="color-input" type="color" value="#000000" title="描边颜色"></div>
-				<label class="editor-field"><span>线宽</span><span class="editor-number"><input id="shapeWidth" type="number" value="1" min="0" step="any" required title="线宽"><span>pt</span></span></label>
+				<div class="shape-paint"><label><input id="shapeFill" type="checkbox">填充</label><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb"></div>
+				<div class="shape-paint"><label><input id="shapeStroke" type="checkbox" checked>描边</label><input id="shapeStrokeColor" class="color-input" type="color" value="#000000"></div>
+				<label class="editor-field"><span>线宽</span><span class="editor-number"><input id="shapeWidth" type="number" value="1" min="0" step="any" required><span>pt</span></span></label>
 				<span>图形</span>
 			</div>
 			<div class="editor-group editor-image">
@@ -182,11 +182,11 @@
 			</div>
 			<div class="editor-group editor-erase">
 				<button id="eraseButton" class="button" type="button" data-pressed="false">擦除</button>
-				<select id="eraseMode" title="擦除方式，矩形和套索为视觉裁剪"><option value="erase-object">对象</option><option value="erase-region">矩形</option><option value="erase-path">套索</option></select>
+				<select id="eraseMode"><option value="erase-object">对象</option><option value="erase-region">矩形</option><option value="erase-path">套索</option><option value="erase-redact">脱敏</option></select>
 				<span>擦除</span>
 			</div>
 			<div class="editor-group">
-				<select id="addPageButton" title="新增页面"><option value="" hidden>新增</option><option value="blank">空白</option><option value="import">插页</option><option value="images">图片</option></select>
+				<select id="addPageButton"><option value="" hidden>新增</option><option value="blank">空白</option><option value="import">插页</option><option value="images">图片</option></select>
 				<button id="copyPageButton" class="button" type="button">复制</button>
 				<button id="deletePageButton" class="button" type="button">删除</button>
 				<button id="movePagePrevButton" class="button" type="button">前移</button>
@@ -240,9 +240,20 @@
 		<dialog id="batchPagesPanel" class="form-dialog">
 			<form id="batchPagesForm">
 				<h2 id="batchPagesTitle" class="form-title">复制页面</h2>
-				<div class="form-row"><label for="batchPageAction">操作</label><select id="batchPageAction"><option value="copy">复制</option><option value="move">移动</option><option value="delete">删除</option><option value="save">另存</option></select></div>
+				<div class="form-row"><label for="batchPageAction">操作</label><select id="batchPageAction"><option value="copy">复制</option><option value="move">移动</option><option value="rotate">旋转</option><option value="crop">裁剪</option><option value="delete">删除</option><option value="save">另存</option></select></div>
 				<div class="form-row"><label for="batchPageRange">页码</label><input id="batchPageRange" type="text" required autocomplete="off" spellcheck="false" autofocus></div>
 				<div id="batchPagePositionRow" class="form-row" hidden><label for="batchPagePosition">位置</label><select id="batchPagePosition"><option value="before">页前</option><option value="after">页后</option><option value="first">开头</option><option value="last">末尾</option></select></div>
+				<div id="batchPageRotateRow" class="form-row" hidden><label for="batchPageAngle">角度</label><select id="batchPageAngle"><option value="90">右转90°</option><option value="-90">左转90°</option><option value="180">旋转180°</option></select></div>
+				<div id="batchPageCropRows" hidden>
+					<div class="form-pair">
+						<div class="form-row"><label for="batchCropTop">上裁</label><div class="form-unit"><input id="batchCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropBottom">下裁</label><div class="form-unit"><input id="batchCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="batchCropLeft">左裁</label><div class="form-unit"><input id="batchCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropRight">右裁</label><div class="form-unit"><input id="batchCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+				</div>
 				<div class="form-actions"><div id="batchPagesStatus" class="form-status"></div><button id="batchPagesCancel" class="button" type="button">取消</button><button id="batchPagesSubmit" class="button" type="submit">复制</button></div>
 			</form>
 		</dialog>
@@ -251,6 +262,7 @@
 				<h2 id="objectStyleTitle" class="form-title">对象样式</h2>
 				<div class="form-row"><span>组合</span><div class="form-format"><button id="groupObjectsButton" class="button" type="button">组合</button><button id="ungroupObjectButton" class="button" type="button">解组</button></div></div>
 				<div class="form-row"><span>格式</span><div class="form-format"><button id="copyStyleButton" class="button" type="button">复制</button><button id="pasteStyleButton" class="button" type="button">粘贴</button></div></div>
+				<div class="form-row"><span>选区</span><div class="form-format"><button id="exportSelectionButton" class="button" type="button">导出</button><button id="pasteIntoButton" class="button" type="button">粘贴</button></div></div>
 				<details id="objectLinkFields" hidden>
 					<summary>链接</summary>
 					<div class="form-row"><label for="objectLinkKind">目标</label><div class="form-unit object-link-target"><select id="objectLinkKind"><option value="none">不设</option><option value="uri">网址</option><option value="page">页面</option><option value="keep">原有</option></select><button id="objectActionsButton" class="button" type="button">动作</button></div></div>
@@ -641,27 +653,28 @@
 				<label class="form-row" data-annotation="replace"><span>字体</span><select id="annotationFont"><option value="keep">原有</option><option value="current">当前</option></select></label>
 				<label class="form-row" id="annotationTextRow"><span>内容</span><textarea id="annotationText" rows="2" required></textarea></label>
 				<label class="form-row" id="annotationImageRow" hidden><span>图片</span><input id="annotationImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.wdp,.hdp,.jxr,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp"></label>
-				<label class="form-row" data-annotation="note watermark stamp link"><span>作者</span><input id="annotationAuthor" type="text"></label>
+				<label class="form-row" data-annotation="note highlight watermark stamp link"><span>作者</span><input id="annotationAuthor" type="text"></label>
 				<label class="form-row" data-annotation="link"><span>目标</span><select id="annotationLinkKind"><option value="uri">网址</option><option value="page">页面</option><option value="keep" hidden>原有</option></select></label>
 				<label class="form-row" data-annotation="link" id="annotationAddressRow"><span>网址</span><input id="annotationAddress" type="text"></label>
 				<label class="form-row" data-annotation="link" id="annotationTargetRow"><span>页码</span><input id="annotationTarget" type="number" min="1" value="1"></label>
-				<div class="form-pair" data-annotation="note watermark stamp link">
+				<div class="form-pair" data-annotation="note highlight watermark stamp link">
 					<label class="form-row"><span>横向</span><span class="form-unit"><input id="annotationX" type="number" step="any" value="10" required><span>mm</span></span></label>
 					<label class="form-row"><span>纵向</span><span class="form-unit"><input id="annotationY" type="number" step="any" value="10" required><span>mm</span></span></label>
 				</div>
-				<div class="form-pair" data-annotation="watermark stamp link">
+				<div class="form-pair" data-annotation="highlight watermark stamp link">
 					<label class="form-row"><span>宽度</span><span class="form-unit"><input id="annotationWidth" type="number" min="1" step="any" value="60" required><span>mm</span></span></label>
 					<label class="form-row"><span>高度</span><span class="form-unit"><input id="annotationHeight" type="number" min="1" step="any" value="12" required><span>mm</span></span></label>
 				</div>
-				<div class="form-pair" data-annotation="watermark stamp">
-					<label class="form-row"><span>角度</span><span class="form-unit"><input id="annotationAngle" type="number" min="-180" max="180" step="any" value="-30" required><span>°</span></span></label>
+				<div class="form-pair" data-annotation="highlight watermark stamp">
+					<label class="form-row" data-annotation="highlight"><span>颜色</span><input id="annotationColor" class="color-input" type="color" value="#ffeb3b"></label>
+					<label class="form-row" data-annotation="watermark stamp"><span>角度</span><span class="form-unit"><input id="annotationAngle" type="number" min="-180" max="180" step="any" value="-30" required><span>°</span></span></label>
 					<label class="form-row"><span>透明</span><span class="form-unit"><input id="annotationOpacity" type="number" min="0" max="100" step="any" value="80" required><span>%</span></span></label>
 				</div>
 				<label class="form-row" data-annotation="watermark"><span>排列</span><select id="annotationTile"><option value="single">单个</option><option value="tile">平铺</option></select></label>
 				<label class="form-row" id="annotationGapRow" data-annotation="watermark" hidden><span>间距</span><span class="form-unit"><input id="annotationGap" type="number" min="0" step="any" value="10" required><span>mm</span></span></label>
 				<div class="form-row" data-annotation="watermark"><label id="annotationPlacementLabel" for="annotationPlacement">位置</label><div class="annotation-placement"><select id="annotationPlacement"><option value="page">居中</option><option value="custom">指定</option></select><button id="annotationPick" class="button" type="button">定位</button></div></div>
 				<label class="form-row" data-annotation="watermark"><span>应用</span><select id="annotationScope"><option value="current">本页</option><option value="all">全部</option><option value="custom">指定</option></select></label>
-				<label class="form-row" data-annotation="note watermark stamp link"><span>页码</span><input id="annotationPages" type="text" required></label>
+				<label class="form-row" data-annotation="note highlight watermark stamp link"><span>页码</span><input id="annotationPages" type="text" required></label>
 				<div class="form-actions"><div id="annotationCreateStatus" class="form-status"></div><button id="annotationCreateCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
@@ -681,6 +694,72 @@
 					<div class="form-row"><label for="annotationCreator">作者</label><input id="annotationCreator" type="text"></div>
 				</div>
 				<div class="form-actions"><div id="annotationStatus" class="form-status"></div><button id="annotationClose" class="button" type="button" autofocus>关闭</button><button id="annotationSubmit" class="button" type="submit" hidden>确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="redactPanel" class="form-dialog">
+			<form id="redactForm">
+				<h2 id="redactTitle" class="form-title">永久脱敏</h2>
+				<div class="form-row"><label for="redactOverlayText">覆盖</label><input id="redactOverlayText" type="text" autocomplete="off"></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="redactFillColor">遮罩</label><input id="redactFillColor" class="color-input" type="color" value="#000000"></div>
+					<div class="form-row"><label for="redactOverlayColor">字色</label><input id="redactOverlayColor" class="color-input" type="color" value="#ffffff"></div>
+				</div>
+				<div class="form-row">
+					<span>注解</span>
+					<div class="form-options">
+						<label><input type="radio" name="redactCleanRemarks" value="false"><span>保留</span></label>
+						<label><input id="redactCleanRemarks" type="radio" name="redactCleanRemarks" value="true" checked><span>清理</span></label>
+					</div>
+				</div>
+				<div class="form-actions"><div id="redactStatus" class="form-status"></div><button id="redactCancel" class="button" type="button">取消</button><button id="redactSubmit" class="button" type="submit">确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="stampLibraryPanel" class="form-dialog stamp-dialog">
+			<form id="stampLibraryForm">
+				<header class="settings-header">
+					<h2 class="form-title">制章签名</h2>
+				</header>
+				<div class="panel-tabs">
+					<button id="stampTabGenerator" class="button" type="button" data-selected="true">可视制章</button>
+					<button id="stampTabSignature" class="button" type="button" data-selected="false">手写签名</button>
+				</div>
+				<div class="settings-body stamp-body">
+					<div id="stampGeneratorView" class="stamp-pane stamp-generator-pane">
+						<div class="stamp-generator-fields">
+							<div class="form-row"><label for="sealStyle">样式</label><select id="sealStyle"><option value="round">圆形公章</option><option value="oval">椭圆财务章</option><option value="square">方形私章</option><option value="business">业务审批章</option></select></div>
+							<div class="form-row"><label for="sealTitle">主标</label><input id="sealTitle" type="text" autocomplete="off"></div>
+							<div class="form-row"><label for="sealSubTitle">副标</label><input id="sealSubTitle" type="text" autocomplete="off"></div>
+							<div class="form-row"><label for="sealCode">编码</label><input id="sealCode" type="text" autocomplete="off"></div>
+							<div class="form-pair">
+								<div class="form-row"><label for="sealWidthMM">宽度</label><div class="form-unit"><input id="sealWidthMM" type="number" min="10" max="120" step="any" value="42"><span>mm</span></div></div>
+								<div class="form-row"><label for="sealColor">颜色</label><input id="sealColor" class="color-input" type="color" value="#d61d24"></div>
+							</div>
+							<div class="form-row"><span>印文</span><div class="form-options"><label><input id="sealNormal" type="radio" name="sealInverted" value="false" checked><span>朱文</span></label><label><input id="sealInverted" type="radio" name="sealInverted" value="true"><span>白文</span></label></div></div>
+						</div>
+						<div class="stamp-preview-box"><img id="sealPreviewImage" alt="印章预览" hidden><span id="sealPreviewPlaceholder">暂无预览</span></div>
+					</div>
+					<div id="stampSignatureView" class="stamp-pane stamp-signature-pane" hidden>
+						<div class="signature-pad-wrap"><canvas id="signaturePad" class="signature-pad" width="576" height="188"></canvas></div>
+						<div class="form-pair stamp-last-row">
+							<div class="form-row"><label for="signatureColor">墨色</label><input id="signatureColor" class="color-input" type="color" value="#111827"></div>
+							<div class="form-row"><label for="signatureWidth">笔粗</label><input id="signatureWidth" type="range" min="1.5" max="8" step="0.5" value="3"></div>
+						</div>
+						<input id="signaturePhotoFile" type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
+					</div>
+				</div>
+				<div class="settings-footer stamp-footer">
+					<div id="stampGeneratorActions" class="stamp-action-group">
+						<button id="sealDownloadButton" class="button" type="button" disabled>下载</button>
+					</div>
+					<div id="stampSignatureActions" class="stamp-action-group" hidden>
+						<button id="signatureClearButton" class="button" type="button" disabled>清空</button>
+						<button id="signaturePhotoButton" class="button" type="button">抠图</button>
+						<button id="signatureDownloadButton" class="button" type="button" disabled>下载</button>
+					</div>
+					<div id="stampLibraryStatus" class="form-status"></div>
+					<button id="stampLibraryClose" class="button" type="button">取消</button>
+					<button id="stampInsertButton" class="button" type="submit" disabled>插入</button>
+				</div>
 			</form>
 		</dialog>
 		<dialog id="pagePanel" class="form-dialog">
@@ -704,6 +783,26 @@
 						<div class="form-unit"><input id="pageHeight" type="number" min="1" step="any" required><span>mm</span></div>
 					</div>
 				</div>
+				<div class="form-row">
+					<span>旋转</span>
+					<div class="form-options">
+						<label><input id="pageRotateNone" type="radio" name="pageRotate" value="0" checked><span>不转</span></label>
+						<label><input id="pageRotateCW" type="radio" name="pageRotate" value="90"><span>右90°</span></label>
+						<label><input id="pageRotateCCW" type="radio" name="pageRotate" value="-90"><span>左90°</span></label>
+						<label><input id="pageRotate180" type="radio" name="pageRotate" value="180"><span>180°</span></label>
+					</div>
+				</div>
+				<details id="pageCropFields">
+					<summary>页面裁剪</summary>
+					<div class="form-pair">
+						<div class="form-row"><label for="pageCropTop">上裁</label><div class="form-unit"><input id="pageCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropBottom">下裁</label><div class="form-unit"><input id="pageCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="pageCropLeft">左裁</label><div class="form-unit"><input id="pageCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropRight">右裁</label><div class="form-unit"><input id="pageCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+				</details>
 				<div class="form-actions">
 					<div id="pageStatus" class="form-status"></div>
 					<button id="pageCancel" class="button" type="button">取消</button>
@@ -910,9 +1009,25 @@
 					</div>
 					<div id="searchPanel" hidden>
 						<form id="searchForm" class="search-form">
-							<input id="searchInput" type="search" placeholder="搜索文字" autocomplete="off">
+							<input id="searchInput" type="search" placeholder="搜索" autocomplete="off">
 							<button type="submit" class="button">搜索</button>
 						</form>
+						<div id="searchReplacePanel" class="search-replace" hidden>
+							<div class="search-form">
+								<input id="replaceInput" type="text" placeholder="替换" autocomplete="off">
+								<button id="replaceOneButton" type="button" class="button" disabled>替换</button>
+							</div>
+							<div class="search-replace-actions">
+								<button id="replaceAllButton" type="button" class="button" disabled>全部替换</button>
+								<button id="redactSearchButton" type="button" class="button" disabled>匹配脱敏</button>
+							</div>
+						</div>
+						<div class="search-options">
+							<button id="searchCase" type="button" class="button" data-pressed="false" title="区分大小写">Aa</button>
+							<button id="searchWord" type="button" class="button" data-pressed="false">全词</button>
+							<button id="searchRegex" type="button" class="button" data-pressed="false">正则</button>
+							<button id="searchCrossLine" type="button" class="button" data-pressed="false">跨行</button>
+						</div>
 						<div class="search-tools">
 							<span id="searchStatus"></span>
 							<span id="searchCount">0 / 0</span>
@@ -1057,7 +1172,6 @@
 			<div class="footer-side footer-side-right"><button id="aboutButton" class="footer-action" type="button">软件信息</button></div>
 		</footer>
 	</div>
-
 	<div id="ofdgoPrintDocument">请先在OFDGo中打开打印预览，准备完整文档后打印。</div>
 	<script type="module" src="./ofdgo.js"></script>
 </body>

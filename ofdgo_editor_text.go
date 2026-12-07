@@ -15,12 +15,14 @@
 package ofdgo
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image/color"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -70,6 +72,21 @@ type TextStyle struct {
 	Size   float64
 	Color  string
 	Reflow bool
+}
+
+// TextReplaceOptions 指定正文查找并替换的匹配与排版参数
+type TextReplaceOptions struct {
+	Search   SearchOptions
+	Font     string
+	FontData []byte
+	Reflow   bool
+}
+
+// TextReplaceResult 返回批量正文替换的统计与涉及页码
+type TextReplaceResult struct {
+	Replaced int   `json:"replaced"`
+	Skipped  int   `json:"skipped"`
+	Pages    []int `json:"pages,omitempty"`
 }
 
 // textLayout 保存可恢复的原文与排版选项，不参与阅读渲染
@@ -774,4 +791,335 @@ func textHasComplexHorizontalOffsets(obj TextObject) bool {
 		}
 	}
 	return false
+}
+
+// expandReplaceText 在正则模式下展开捕获组占位符，字面模式原样返回替换文本
+// 入参: compiled 预编译查询, matched 命中原文, replacement 替换模板
+// 返回: string 展开后的替换内容
+func expandReplaceText(compiled *compiledSearchQuery, matched, replacement string) string {
+	if compiled == nil || compiled.re == nil {
+		return replacement
+	}
+	sub := compiled.re.FindStringSubmatchIndex(matched)
+	if sub == nil {
+		return replacement
+	}
+	return string(compiled.re.ExpandString(nil, replacement, matched, sub))
+}
+
+// ReplaceTextMatch 替换页面上单处搜索命中，支持单对象、跨对象及富文本对象，单次撤销恢复
+// 入参: page 页面索引, match 搜索命中项, query 原始搜索条件（正则捕获展开用）, replacement 替换内容, options 替换选项
+// 返回: error 校验、缺字或编辑错误
+func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement string, options TextReplaceOptions) error {
+	if !utf8.ValidString(replacement) || strings.ContainsAny(replacement, "\r\t") {
+		return fmt.Errorf("invalid replacement text")
+	}
+	var compiled *compiledSearchQuery
+	if options.Search.Regex && query != "" {
+		var err error
+		compiled, err = compileSearchQuery(query, options.Search)
+		if err != nil {
+			return err
+		}
+	}
+	actual := expandReplaceText(compiled, match.Text, replacement)
+	return e.Transaction(func(e *Editor) error {
+		defer e.bindPageIndex(page)()
+		fontID := options.Font
+		if len(options.FontData) > 0 {
+			id, err := e.AddFont(FontFile{Data: options.FontData}, 0)
+			if err != nil {
+				return err
+			}
+			fontID = id
+		}
+		return e.replaceSingleMatch(page, match, actual, fontID, options.Reflow)
+	})
+}
+
+// ReplaceText 按搜索选项批量替换指定页或全文档中的匹配正文，整批写入单次撤销事务
+// 入参: pages 零基页码列表（为空时替换全部页面）, query 搜索条件, replacement 替换内容, options 替换选项
+// 返回: TextReplaceResult 替换与跳过统计, error 正则、参数或致命编辑错误
+func (e *Editor) ReplaceText(pages []int, query, replacement string, options TextReplaceOptions) (TextReplaceResult, error) {
+	if query == "" {
+		return TextReplaceResult{}, fmt.Errorf("search query is empty")
+	}
+	if !utf8.ValidString(replacement) || strings.ContainsAny(replacement, "\r\t") {
+		return TextReplaceResult{}, fmt.Errorf("invalid replacement text")
+	}
+	compiled, err := compileSearchQuery(query, options.Search)
+	if err != nil {
+		return TextReplaceResult{}, err
+	}
+	indices, err := exportPageIndices(e.PageCount(), pages)
+	if err != nil {
+		return TextReplaceResult{}, err
+	}
+	var result TextReplaceResult
+	var firstMissing *MissingGlyphError
+	err = e.Transaction(func(e *Editor) error {
+		fontID := options.Font
+		if len(options.FontData) > 0 {
+			id, addErr := e.AddFont(FontFile{Data: options.FontData}, 0)
+			if addErr != nil {
+				return addErr
+			}
+			fontID = id
+		}
+		reader, err := e.Reader(context.Background())
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		renderer := e.newRenderer(reader)
+		for _, page := range indices {
+			text, err := renderer.PageTextByIndex(page)
+			if err != nil {
+				return err
+			}
+			var matches []TextMatch
+			if err := text.searchCompiled(context.Background(), compiled, func(m TextMatch) error {
+				matches = append(matches, m)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if len(matches) == 0 {
+				continue
+			}
+			pageReplaced := 0
+			for i := len(matches) - 1; i >= 0; i-- {
+				m := matches[i]
+				actual := expandReplaceText(compiled, m.Text, replacement)
+				if repErr := e.replaceSingleMatch(page, m, actual, fontID, options.Reflow); repErr != nil {
+					var missing *MissingGlyphError
+					if errors.As(repErr, &missing) && firstMissing == nil {
+						firstMissing = missing
+					}
+					result.Skipped++
+					continue
+				}
+				result.Replaced++
+				pageReplaced++
+			}
+			if pageReplaced > 0 {
+				result.Pages = append(result.Pages, page)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return TextReplaceResult{}, err
+	}
+	if result.Replaced == 0 && firstMissing != nil {
+		return result, firstMissing
+	}
+	return result, nil
+}
+
+// replaceSingleMatch 在当前事务内应用单处搜索命中替换，自动路由至单对象、选区重排或富文本对象
+// 入参: page 页面索引, match 命中描述, replacement 实际替换文本, fontID 替换字体标识, reflow 是否允许重排
+// 返回: error 替换错误
+func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, fontID string, reflow bool) error {
+	parts := match.Parts
+	if len(parts) == 0 {
+		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
+	}
+	if len(parts) == 1 {
+		part := parts[0]
+		obj, err := e.Object(page, part.ID)
+		if err == nil && obj.Type == "TextObject" {
+			return e.replaceTopLevelText(page, part.ID, obj.TextObject, part.Start, part.End, replacement, fontID, reflow)
+		}
+		if richErr := e.replaceRichTextMatch(page, match, replacement, fontID); richErr == nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("matched object %q is not editable text", part.ID)
+	}
+	ids := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	allTopText := true
+	for _, part := range parts {
+		if seen[part.ID] {
+			continue
+		}
+		seen[part.ID] = true
+		obj, err := e.Object(page, part.ID)
+		if err != nil || obj.Type != "TextObject" {
+			allTopText = false
+			break
+		}
+		ids = append(ids, part.ID)
+	}
+	if !allTopText {
+		if richErr := e.replaceRichTextMatch(page, match, replacement, fontID); richErr == nil {
+			return nil
+		}
+		return fmt.Errorf("matched objects are not directly editable text")
+	}
+	analysis, err := e.AnalyzeTextSelection(page, TextSelection{IDs: ids})
+	if err != nil {
+		return err
+	}
+	selStart, selEnd, ok := locateSelectionMatchRange(analysis, parts)
+	if !ok {
+		return fmt.Errorf("failed to locate text selection match range")
+	}
+	repLen := utf8.RuneCountInString(replacement)
+	if repLen == 0 || repLen == selEnd-selStart {
+		edit := TextSelectionEdit{Start: selStart, End: selEnd, Text: replacement, Font: fontID}
+		if err := e.UpdateTextSelection(page, analysis.Selection, edit); err == nil {
+			return nil
+		}
+	}
+	if !analysis.Reflow {
+		return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("matched selection requires reflow")}
+	}
+	rich := replaceRichTextRange(analysis.RichText, selStart, selEnd, replacement, fontID)
+	if strings.ReplaceAll(rich.Text(), "\n", "") == "" {
+		return e.DeleteObjects(page, ids)
+	}
+	return e.UpdateTextSelection(page, analysis.Selection, TextSelectionEdit{Reflow: &rich, Width: analysis.Bounds.W})
+}
+
+// replaceTopLevelText 替换页面顶层单个TextObject中的字符区间，优先原位保真并在需要时自动重排
+// 入参: page 页面索引, id 对象标识, text 当前文字对象, start 起始字符索引, end 结束字符索引, replacement 替换文本, fontID 字体标识, reflow 是否强制重排
+// 返回: error 编辑错误
+func (e *Editor) replaceTopLevelText(page int, id string, text TextObject, start, end int, replacement, fontID string, reflow bool) error {
+	runes := []rune(text.Text())
+	if start < 0 || end < start || end > len(runes) {
+		return fmt.Errorf("match range [%d:%d] out of bounds", start, end)
+	}
+	next := string(runes[:start]) + replacement + string(runes[end:])
+	if strings.ReplaceAll(next, "\n", "") == "" {
+		return e.DeleteObject(page, id)
+	}
+	style := TextStyle{Font: fontID, Reflow: reflow}
+	err := e.UpdateTextContent(page, id, next, style)
+	if err == nil {
+		return nil
+	}
+	var editErr *EditError
+	if !reflow && errors.As(err, &editErr) && editErr.Code == EditLayoutRequired {
+		style.Reflow = true
+		return e.UpdateTextContent(page, id, next, style)
+	}
+	return err
+}
+
+// replaceRichTextMatch 在页面顶层富文本CompositeObject中定位并替换匹配内容
+// 入参: page 页面索引, match 搜索命中, replacement 替换文本, fontID 字体标识
+// 返回: error 未找到或编辑错误
+func (e *Editor) replaceRichTextMatch(page int, match TextMatch, replacement, fontID string) error {
+	content, err := e.page(page)
+	if err != nil {
+		return err
+	}
+	for _, layer := range content.Content.Layer {
+		for _, object := range layer.Objects {
+			if object.Type != "CompositeObject" {
+				continue
+			}
+			id := object.CompositeObject.ID
+			rich, err := e.RichText(page, id)
+			if err != nil {
+				continue
+			}
+			full := rich.Text()
+			idx := strings.Index(full, match.Text)
+			if idx < 0 {
+				continue
+			}
+			if match.Before != "" {
+				anchor := match.Before + match.Text
+				if pos := strings.Index(full, anchor); pos >= 0 {
+					idx = pos + len(match.Before)
+				}
+			}
+			start := utf8.RuneCountInString(full[:idx])
+			end := start + utf8.RuneCountInString(match.Text)
+			updated := replaceRichTextRange(rich, start, end, replacement, fontID)
+			if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
+				return e.DeleteObject(page, id)
+			}
+			return e.UpdateRichText(page, id, updated)
+		}
+	}
+	return fmt.Errorf("no matching rich text object found")
+}
+
+// locateSelectionMatchRange 将多对象搜索命中区段映射为合并选区文本中的连续码点区间
+// 入参: analysis 文本选区分析结果, parts 命中对象片段
+// 返回: int 选区起始码点, int 选区结束码点, bool 是否成功定位
+func locateSelectionMatchRange(analysis TextSelectionAnalysis, parts []TextMatchPart) (int, int, bool) {
+	partStart := make(map[string]int, len(analysis.Parts))
+	for _, p := range analysis.Parts {
+		partStart[p.ID] = p.Start
+	}
+	minPos, maxPos := -1, -1
+	for _, part := range parts {
+		base, ok := partStart[part.ID]
+		if !ok {
+			return 0, 0, false
+		}
+		s, e := base+part.Start, base+part.End
+		if minPos < 0 || s < minPos {
+			minPos = s
+		}
+		if e > maxPos {
+			maxPos = e
+		}
+	}
+	if minPos < 0 || maxPos < minPos || maxPos > utf8.RuneCountInString(analysis.Text) {
+		return 0, 0, false
+	}
+	return minPos, maxPos, true
+}
+
+// replaceRichTextRange 替换RichText中指定码点区间的内容并尽量保留原位置字符样式
+// 入参: rich 原始富文本, start 起始码点, end 结束码点, replacement 替换内容, fontID 可选覆盖字体
+// 返回: RichText 更新后的富文本
+func replaceRichTextRange(rich RichText, start, end int, replacement, fontID string) RichText {
+	result := cloneEditorData(rich)
+	var runs []RichTextRun
+	pos := 0
+	inserted := false
+	for _, run := range result.Runs {
+		r := []rune(run.Text)
+		nextPos := pos + len(r)
+		if nextPos <= start || pos >= end {
+			runs = append(runs, run)
+			pos = nextPos
+			continue
+		}
+		if pos < start {
+			runs = append(runs, RichTextRun{Text: string(r[:start-pos]), Format: run.Format})
+		}
+		if !inserted {
+			if replacement != "" {
+				format := run.Format
+				if fontID != "" {
+					format.Font = fontID
+				}
+				runs = append(runs, RichTextRun{Text: replacement, Format: format})
+			}
+			inserted = true
+		}
+		if nextPos > end {
+			runs = append(runs, RichTextRun{Text: string(r[end-pos:]), Format: run.Format})
+		}
+		pos = nextPos
+	}
+	if !inserted && replacement != "" && len(result.Runs) > 0 {
+		format := result.Runs[len(result.Runs)-1].Format
+		if fontID != "" {
+			format.Font = fontID
+		}
+		runs = append(runs, RichTextRun{Text: replacement, Format: format})
+	}
+	result.Runs = slices.Clip(runs)
+	return result
 }
