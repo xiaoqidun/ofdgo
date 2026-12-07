@@ -1052,6 +1052,10 @@ function hasPendingCanvasEdit(keepText = false) {
 	return Boolean(documentTab().lightEditPromise || canvasEditor.nudge || canvasEditor.nudgeCommit || !keepText && canvasEditor.input || canvasEditor.crop || canvasEditor.cropCommit);
 }
 
+function isDocumentBusy(tab = documentTab()) {
+	return document.body.hasAttribute("data-busy") || Boolean(tab?.lightEditTask);
+}
+
 async function commitPendingEdit(tab = documentTab(), options = {}) {
 	const { keepText = false, requireEditing = false, allowBusy = false } = options;
 	const target = tab?.state;
@@ -1430,6 +1434,7 @@ editorSelect(el.annotationTool, async (kind, tab) => {
 			const info = await callWASM("ofdgoReadAnnotation", selected.index, selected.id);
 			if (!current()) return;
 			if (kind === "details") editAnnotationDetails({ ...selected, ...info });
+			else if (!info?.texts?.length) setStatus("该注解不含可替换文字");
 			else openAnnotationCreate(kind, selected.index, null, selected, info);
 		} catch (error) { if (current()) showError(error, false); }
 		return;
@@ -1866,9 +1871,15 @@ el.pasteIntoButton.addEventListener("click", async () => {
 		return;
 	}
 	if (!await clip.ready || !isForegroundDocument(owner)) return;
-	const targetParent = resolved.items.length === 1 && resolved.items[0].type === "CompositeObject" && !resolved.items[0].richText
-		? resolved.items[0].id : objectParent(resolved.item) || "";
-	const args = targetParent ? [resolved.item.index, clip.token, 3, 3, targetParent] : [resolved.item.index, clip.token, 3, 3];
+	const canPasteIntoSelected = resolved.items.length === 1 && resolved.items[0].type === "CompositeObject" && !resolved.items[0].richText && canEditObject(resolved.items[0], "children");
+	const targetParent = canPasteIntoSelected ? resolved.items[0].id : objectParent(resolved.item) || "";
+	let dx = 3, dy = 3;
+	if (canPasteIntoSelected && clip.bounds) {
+		const host = resolved.items[0];
+		dx = host.x + host.width / 2 - (clip.bounds.x + clip.bounds.width / 2);
+		dy = host.y + host.height / 2 - (clip.bounds.y + clip.bounds.height / 2);
+	}
+	const args = targetParent ? [resolved.item.index, clip.token, dx, dy, targetParent] : [resolved.item.index, clip.token, dx, dy];
 	if (await changeDocument("ofdgoPasteObjects", null, ...args)) {
 		documentDialogs.closeFor(owner, el.objectStylePanel);
 	}
@@ -1906,23 +1917,42 @@ el.objectBoundsForm.addEventListener("submit", async event => {
 		saved = await changeDocument("ofdgoRotateObjects", idsItem, deltaAngle);
 	} else if (skewChanged || boundsChanged && angleChanged) {
 		const before = selectionBounds(items.map(member => member.bounds || member));
-		const sx = boundsChanged && orig.width > 0 ? values[2] / orig.width : 1;
-		const sy = boundsChanged && orig.height > 0 ? values[3] / orig.height : 1;
+		const sx = boundsChanged && orig.width > 1e-6 ? values[2] / orig.width : 1;
+		const sy = boundsChanged && orig.height > 1e-6 ? values[3] / orig.height : 1;
+		if (boundsChanged && (Math.abs(sx) < 1e-6 || Math.abs(sy) < 1e-6)) {
+			el.objectBoundsStatus.textContent = "宽高必须大于0";
+			return;
+		}
 		if (boundsChanged && Math.abs(sx - sy) > 1e-6 && !item.shape && !item.oriented && !canEditObject(item, "stretch")) {
 			el.objectBoundsStatus.textContent = "该对象不支持非等比缩放";
 			return;
 		}
-		const tx = boundsChanged ? values[0] - orig.x * sx : 0;
-		const ty = boundsChanged ? values[1] - orig.y * sy : 0;
-		const cx = (before.x + before.width / 2) * sx + tx;
-		const cy = (before.y + before.height / 2) * sy + ty;
 		const rad = deltaAngle * Math.PI / 180;
 		const cos = Math.cos(rad), sin = Math.sin(rad);
 		const kx = Math.tan(skewX * Math.PI / 180), ky = Math.tan(skewY * Math.PI / 180);
 		const a1 = cos + kx * sin, b1 = ky * cos + sin, c1 = -sin + kx * cos, d1 = -ky * sin + cos;
-		const e0 = cx + a1 * (tx - cx) + c1 * (ty - cy);
-		const f0 = cy + b1 * (tx - cx) + d1 * (ty - cy);
-		saved = await changeDocument("ofdgoTransformMatrix", idsItem, a1 * sx, b1 * sx, c1 * sy, d1 * sy, e0, f0);
+		if (item.oriented) {
+			const frame = item.oriented, bx = frame.box.x, by = frame.box.y;
+			const fMat = new DOMMatrix(frame.matrix);
+			const fInv = fMat.inverse();
+			const dtx = boundsChanged ? values[0] - orig.x : 0;
+			const dty = boundsChanged ? values[1] - orig.y : 0;
+			const localMat = new DOMMatrix().translate(bx, by).scale(sx, sy).translate(-bx, -by);
+			const reshapeMat = new DOMMatrix().translate(dtx, dty).multiply(fMat).multiply(localMat).multiply(fInv);
+			const origCenter = fMat.transformPoint(new DOMPoint(bx + frame.box.width / 2, by + frame.box.height / 2));
+			const center = reshapeMat.transformPoint(origCenter);
+			const rotSkew = new DOMMatrix([a1, b1, c1, d1, center.x - (a1 * center.x + c1 * center.y), center.y - (b1 * center.x + d1 * center.y)]);
+			const finalMat = rotSkew.multiply(reshapeMat);
+			saved = await changeDocument("ofdgoTransformMatrix", idsItem, finalMat.a, finalMat.b, finalMat.c, finalMat.d, finalMat.e, finalMat.f);
+		} else {
+			const tx = boundsChanged ? values[0] - orig.x * sx : 0;
+			const ty = boundsChanged ? values[1] - orig.y * sy : 0;
+			const cx = (before.x + before.width / 2) * sx + tx;
+			const cy = (before.y + before.height / 2) * sy + ty;
+			const e0 = cx + a1 * (tx - cx) + c1 * (ty - cy);
+			const f0 = cy + b1 * (tx - cx) + d1 * (ty - cy);
+			saved = await changeDocument("ofdgoTransformMatrix", idsItem, a1 * sx, b1 * sx, c1 * sy, d1 * sy, e0, f0);
+		}
 	} else if (boundsChanged) {
 		if (item.oriented) {
 			const [a, b, c, d, e, f] = item.oriented.matrix, determinant = a * d - b * c;
@@ -3279,8 +3309,10 @@ function openObjectStyle() {
 	el.pasteStyleButton.disabled = !state.styleClipboard || !items.every(item => item.type === state.styleClipboard && canCopyStyle(item));
 	el.exportSelectionButton.disabled = !items.length || items.some(item => item.type === "Signature");
 	const clip = workspace.objectClipboard;
-	el.pasteIntoButton.disabled = !(clip && state.objectClipboardToken === clip.token) || !pageCan("insert");
-	const pasteParent = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText ? items[0].id : objectParent(canvasEditor.selected);
+	const pasteParent = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && canEditObject(items[0], "children")
+		? items[0].id : objectParent(canvasEditor.selected);
+	const blockedContainer = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && !canEditObject(items[0], "children");
+	el.pasteIntoButton.disabled = !(clip && state.objectClipboardToken === clip.token) || !pageCan("insert") || blockedContainer;
 	el.pasteIntoButton.textContent = pasteParent ? "粘入容器" : "粘贴";
 	const shared = (key, fallback) => items.every(item => (item[key] ?? fallback) === (items[0][key] ?? fallback)) ? items[0][key] ?? fallback : null;
 	el.objectLinkFields.hidden = items.length !== 1 || items[0].scoped || items[0].type === "Annotation";
@@ -4004,6 +4036,7 @@ async function commitDocumentView() {
 function detachDocumentView() {
 	const tab = documentTab();
 	if (sealPreview) finishSealPosition(true);
+	if (el.stampLibraryPanel.open) el.stampLibraryPanel.close();
 	if (resourceElements.Panel.open) rememberResourceView();
 	documentDialogs.suspend(tab);
 	releaseMediaPlayers(null, tab);
@@ -4917,6 +4950,7 @@ async function toggleEditor() {
 	const tab = documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	if (!state.doc || !state.ready || tab.editPreparing || tab.editSwitching || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
+	if (tab.lightEditTask) return;
 	if (state.editorInfo && (state.editing || !state.editorSyncPending)) {
 		tab.editPreparing = true;
 		let busy = false;
@@ -4924,11 +4958,15 @@ async function toggleEditor() {
 		try {
 			const wasmSeq = state.wasmSeq;
 			const current = () => !tab.closed && tab.state === state && isForegroundDocument(tab) && wasmSeq === state.wasmSeq;
+			if (tab.lightEditPromise) await tab.lightEditPromise.catch(() => {});
+			if (!current()) return;
 			const flushed = flushEditorInputs();
 			if (flushed && (await flushed === false || !current())) return;
 			if (!await canvasEditor.commitNudge() || !current()) return;
 			if (!await canvasEditor.commitText() || !current()) return;
 			if (!await canvasEditor.commitCrop() || !current()) return;
+			if (tab.lightEditPromise) await tab.lightEditPromise.catch(() => {});
+			if (!current() || tab.lightEditTask) return;
 			if (document.body.hasAttribute("data-busy") || formDialogOpen()) return;
 			const nextEditing = !state.editing;
 			openSeq = state.openSeq;
@@ -5561,7 +5599,7 @@ function editAnnotationDetails(item) {
 }
 
 function openRedactPanel(mode, payload) {
-	if (!state.editing || !state.ready || document.body.hasAttribute("data-busy")) return;
+	if (!state.editing || !state.ready || isDocumentBusy()) return;
 	state.redactRequest = { mode, payload };
 	el.redactStatus.textContent = "";
 	el.redactPanel.showModal();
@@ -5571,16 +5609,18 @@ function openRedactPanel(mode, payload) {
 async function submitRedactForm(event) {
 	event.preventDefault();
 	const req = state.redactRequest;
-	if (!req || !state.editing || document.body.hasAttribute("data-busy")) return;
+	if (!req || !state.editing || isDocumentBusy()) return;
 	const tab = documentTab();
+	const overlayText = el.redactOverlayText.value.trim();
 	const options = JSON.stringify({
 		fillColor: el.redactFillColor.value || "#000000",
-		overlayText: el.redactOverlayText.value.trim(),
+		overlayText,
 		overlayColor: el.redactOverlayColor.value || "#ffffff",
 		cleanRemarks: el.redactCleanRemarks.checked,
 	});
 	el.redactStatus.textContent = "";
-	const fontData = el.redactOverlayText.value.trim() ? await resolveAvailableFontBytes() : null;
+	const fontData = overlayText ? await resolveAvailableFontBytes(tab) : null;
+	if (!isForegroundDocument(tab) || !el.redactPanel.open) return;
 	let saved;
 	if (req.mode === "search") {
 		saved = await changeDocument("ofdgoRedactSearch", null, [], req.payload.query, req.payload.searchOptions || {}, options, fontData);
@@ -5825,7 +5865,7 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 					const firstFace = faces.get(firstFont) || faces.values().next().value;
 					if (firstFace) {
 						const paragraphItem = {
-							...item, id: detected.ids[0], paragraphIDs: detected.ids, selectionIDs: detected.ids, items: members,
+							...item, id: detected.ids[0], paragraphIDs: detected.ids, items: members,
 							sourceItem: item, lineCount: detected.lineCount,
 							x: detected.bounds.x, y: detected.bounds.y, width: detected.bounds.width, height: detected.bounds.height,
 							textFrame: detected.frame, richText: detected.model,
@@ -7141,12 +7181,14 @@ async function changeDocument(name, item, ...args) {
 		if (scoped && name === "ofdgoOrderObjects") canvasEditor.pendingSelection = { index: item.index, ids: doc.selectedIDs };
 		if (textSelection || commitParagraph) canvasEditor.pendingSelection = { index: item.index, ids: doc.selectedIDs || [] };
 		const singlePageUndo = restoring && !doc.changes?.all && doc.changes?.pages?.length === 1 && doc.changes.pages[0] === state.pageIndex && (restoredIndex < 0 || restoredIndex === state.pageIndex);
-		const singlePageEdit = !changingFont && (singlePageUndo || Boolean(item) || ["ofdgoPasteObjects", "ofdgoImportObjects", "ofdgoReplaceTextMatch"].includes(name) || inserting || editingAnnotation);
+		const candidateSinglePage = !changingFont && (singlePageUndo || Boolean(item) || ["ofdgoPasteObjects", "ofdgoImportObjects", "ofdgoReplaceTextMatch"].includes(name) || inserting || editingAnnotation);
 		const targetPageIndex = singlePageUndo ? state.pageIndex : item ? item.index : args[0];
 		const oldTargetPage = state.doc.pages?.[targetPageIndex];
 		const newTargetPage = doc.pages?.[targetPageIndex];
-		const inPlacePage = singlePageEdit && !doc.resynchronized && Boolean(oldTargetPage && newTargetPage
+		const sameTargetPageSize = Boolean(oldTargetPage && newTargetPage
 			&& oldTargetPage.id === newTargetPage.id && oldTargetPage.width === newTargetPage.width && oldTargetPage.height === newTargetPage.height);
+		const singlePageEdit = candidateSinglePage && sameTargetPageSize;
+		const inPlacePage = singlePageEdit && !doc.resynchronized;
 		if (singlePageUndo && location) canvasEditor.pendingSelection = { index: state.pageIndex, ids: location.ids };
 		if (inPlacePage) {
 			await refreshEditorPage(doc, targetPageIndex, openSeq, clearSelection, { inPlace: true });
@@ -7216,6 +7258,10 @@ async function changeDocument(name, item, ...args) {
 				el.versionStatus.textContent = err.message;
 			} else if (el.documentPanel.open) {
 				el.documentStatus.textContent = err.message;
+			} else if (el.redactPanel.open) {
+				el.redactStatus.textContent = err.message;
+			} else if (el.stampLibraryPanel.open) {
+				el.stampLibraryStatus.textContent = err.message;
 			} else if (resourceElements.Panel.open) {
 				resourceElements.Status.textContent = resourceError(err.message);
 			} else {
@@ -7314,6 +7360,10 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 	state.doc = doc;
 	const retained = doc.detailsUnchanged && !doc.detailsPending && !doc.detailsError;
 	const search = state.searchQuery ? refreshSearchPages([index], openSeq) : null;
+	if (search) {
+		state.searchRefreshPromise = search;
+		search.finally(() => { if (state.searchRefreshPromise === search) state.searchRefreshPromise = null; });
+	}
 	state.documentSelection = null;
 	if (inPlace) pageView.cancelPageTasks(index);
 	else pageView.resetPageLoading();
@@ -14495,6 +14545,7 @@ function resetSearch(clearInput = true) {
 	state.searchResultPage = 0;
 	if (clearInput) {
 		el.searchInput.value = "";
+		el.replaceInput.value = "";
 	}
 	el.searchStatus.textContent = "";
 	el.searchResults.replaceChildren();
@@ -14524,10 +14575,11 @@ function updateSearchReplaceControls() {
 
 async function replaceCurrentSearchMatch() {
 	const tab = documentTab();
-	if (!state.editing || !state.ready || document.body.hasAttribute("data-busy")) return;
+	if (!state.editing || !state.ready || isDocumentBusy(tab)) return;
 	const match = state.searchMatches[state.searchIndex];
 	if (!match) return;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
+	if (!isForegroundDocument(tab) || !state.editing || isDocumentBusy(tab)) return;
 	const query = state.searchQuery || el.searchInput.value.trim();
 	const replacement = el.replaceInput.value;
 	const opts = { ...(state.searchOptions || {}) };
@@ -14535,16 +14587,20 @@ async function replaceCurrentSearchMatch() {
 	const prevIndex = state.searchIndex;
 	const saved = await changeDocument("ofdgoReplaceTextMatch", null, match.page, payload, query, replacement, opts);
 	if (!saved || !isForegroundDocument(tab)) return;
-	resetSearch(false);
-	await searchDocument();
-	if (state.searchMatches.length) {
+	if (state.searchRefreshPromise) await state.searchRefreshPromise;
+	else if (state.searchQuery === query && !state.searchTruncated && !state.searchRunning) await refreshSearchPages([match.page], state.openSeq);
+	else {
+		resetSearch(false);
+		await searchDocument();
+	}
+	if (isForegroundDocument(tab) && state.searchMatches.length) {
 		await selectSearchMatch(Math.min(prevIndex, state.searchMatches.length - 1));
 	}
 }
 
 async function replaceAllSearchMatches() {
 	const tab = documentTab();
-	if (!state.editing || !state.ready || document.body.hasAttribute("data-busy")) return;
+	if (!state.editing || !state.ready || isDocumentBusy(tab)) return;
 	const query = el.searchInput.value.trim();
 	if (!query) return;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
@@ -14611,11 +14667,11 @@ async function refreshSearchPages(pages, openSeq) {
 
 async function searchDocument() {
 	const tab = documentTab();
-	if (!state.doc || document.body.hasAttribute("data-busy")) {
+	if (!state.doc || isDocumentBusy(tab)) {
 		return;
 	}
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
-	if (!isForegroundDocument(tab) || !state.doc || document.body.hasAttribute("data-busy")) return;
+	if (!isForegroundDocument(tab) || !state.doc || isDocumentBusy(tab)) return;
 	const query = el.searchInput.value.trim();
 	if (query && query === state.searchQuery && (state.searchRunning || state.searchTruncated || state.searchNext >= state.doc.pageCount)) {
 		await selectSearchMatch(state.searchIndex + 1);
@@ -14654,6 +14710,7 @@ async function searchDocument() {
 			if (target.searchTruncated) break;
 		}
 		el.searchStatus.textContent = target.searchTruncated ? "已达结果上限" : state.searchMatches.length ? "搜索完成" : "暂无结果";
+		for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
 		if (state.searchIndex < 0 && state.searchMatches.length && !el.searchPanel.hidden && state.showPages) {
 			await selectSearchMatch(0);
 		}
@@ -14730,8 +14787,9 @@ async function selectSearchMatch(index) {
 		return;
 	}
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
+	if (tab.lightEditPromise) await tab.lightEditPromise.catch(() => {});
 	const count = state.searchMatches.length;
-	if (!isForegroundDocument(tab) || !count || document.body.hasAttribute("data-busy")) {
+	if (!isForegroundDocument(tab) || !count || isDocumentBusy(tab)) {
 		return;
 	}
 	index = (index + count) % count;
@@ -14757,7 +14815,7 @@ async function selectSearchMatch(index) {
 		if (target !== state || seq !== state.searchSeq || sessionSeq !== state.sessionSeq || openSeq !== state.openSeq || state.searchIndex !== index || state.pageIndex !== match.page || state.pageNavigation !== navigation) {
 			return;
 		}
-		renderSearchHighlights(match.page);
+		for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
 		const shell = pageView.pageShell(match.page);
 		const mark = shell?.querySelector(".search-highlight.current") || shell?.querySelector(".search-highlight");
 		if (mark) {
@@ -16814,7 +16872,7 @@ function updateObjectControls(item, reset = false) {
 	const text = selection ? currentTextStyle() : state.textDefaults;
 	const textDisabled = !state.editing || !state.ready || state.exporting || Boolean(item?.items && !selection) || Boolean(canvasEditor.input?.composing || canvasEditor.input?.saving);
 	fontPicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !canEditObject(item, "replaceFont"));
-	el.textSize.disabled = textDisabled || text !== state.textDefaults && !item.draft && (!canEditObject(item, "reflow") || Boolean(item?.items && !item.selectionIDs) && !canEditObject(item, "layoutKnown"));
+	el.textSize.disabled = textDisabled || text !== state.textDefaults && !item.draft && (!canEditObject(item, "reflow") || Boolean(item?.items && !item.selectionIDs && !item.paragraphIDs) && !canEditObject(item, "layoutKnown"));
 	el.textColor.disabled = textDisabled || text !== state.textDefaults && !item.draft && !item.richText && !canEditObject(item, "paint");
 	el.textFontAdd.disabled = !state.editing || !state.ready || state.exporting;
 	const formatsDisabled = textDisabled || Boolean(item && !item.draft && (!selection || !canEditObject(item, "textContent")));
@@ -16846,7 +16904,7 @@ function updateObjectControls(item, reset = false) {
 	el.textAlign.disabled = el.textSize.disabled || Boolean(item?.selectionIDs);
 	const layoutKnown = text === state.textDefaults || Boolean(item?.draft) || canEditObject(item, "layoutKnown");
 	const rich = canvasEditor.input?.rich;
-	const alignment = item?.items ? text.align ?? "" : rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : layoutKnown ? text.align || "left" : "";
+	const alignment = item?.items && !item.paragraphIDs ? text.align ?? "" : rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : layoutKnown ? text.align || "left" : "";
 	el.textAlign.options[0].textContent = rich || item?.richText || item?.items ? "混合" : "原文";
 	el.textAlign.value = alignment;
 	el.textLineHeight.placeholder = (rich || item?.richText || item?.items) && text.paragraphHeight === undefined ? "混合" : layoutKnown ? "自动" : "原文";
@@ -17263,19 +17321,24 @@ function waitForPaint() {
 	return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 }
 
-let cachedSealFontChoice = null, cachedSealFontBytes = null;
+let cachedSealFontKey = "", cachedSealFontBytes = null;
 
-async function resolveAvailableFontBytes() {
+async function resolveAvailableFontBytes(tab = documentTab()) {
 	try {
+		if (tab && !tab.state.textFontInitialized && tab.state.ready) {
+			await initializeTextFont(tab);
+		}
+		if (tab && !isForegroundDocument(tab)) return null;
 		const choice = textFontChoice() || fontManager.editorFonts().find(f => !f.disabled);
 		if (!choice || choice.disabled) {
-			cachedSealFontChoice = null;
+			cachedSealFontKey = "";
 			cachedSealFontBytes = null;
 			return null;
 		}
-		if (choice === cachedSealFontChoice && cachedSealFontBytes) return cachedSealFontBytes;
-		const bytes = await readTextFont(choice);
-		cachedSealFontChoice = choice;
+		const key = `${tab?.id || ""}:${tab?.state?.wasmSeq ?? 0}:${choice.source || ""}:${choice.id || choice.key || choice.name || ""}`;
+		if (key === cachedSealFontKey && cachedSealFontBytes) return cachedSealFontBytes;
+		const bytes = await readTextFont(choice, tab);
+		cachedSealFontKey = key;
 		cachedSealFontBytes = bytes;
 		return bytes;
 	} catch {}
@@ -17291,17 +17354,54 @@ let signatureHasInk = false;
 let signatureLastPoint = null;
 let signatureProcessedBytes = null;
 let signatureProcessedSize = null;
+let signaturePhotoSeq = 0;
+let stampSubmitting = false;
+
+function sealMinWidthMM(style) {
+	if (style === "business") return 19;
+	if (style === "oval") return 12;
+	return 8;
+}
 
 function syncSealFieldState() {
-	const square = el.sealStyle.value === "square";
+	const style = el.sealStyle.value;
+	const square = style === "square";
+	el.sealWidthMM.min = String(sealMinWidthMM(style));
 	el.sealSubTitle.disabled = square;
 	el.sealCode.disabled = square;
 	el.sealNormal.disabled = !square;
 	el.sealInverted.disabled = !square;
 }
 
+function syncSignaturePadSize() {
+	const pad = el.signaturePad;
+	const rect = pad.getBoundingClientRect();
+	if (!rect.width || !rect.height) return;
+	const dpr = Math.min(2, window.devicePixelRatio || 1);
+	const targetW = Math.max(160, Math.round(rect.width * dpr));
+	const targetH = Math.max(80, Math.round(rect.height * dpr));
+	if (pad.width === targetW && pad.height === targetH) return;
+	let snapshot = null;
+	if (signatureHasInk && !signatureProcessedBytes && pad.width > 0 && pad.height > 0) {
+		snapshot = document.createElement("canvas");
+		snapshot.width = pad.width;
+		snapshot.height = pad.height;
+		snapshot.getContext("2d").drawImage(pad, 0, 0);
+	}
+	pad.width = targetW;
+	pad.height = targetH;
+	if (snapshot) {
+		const ctx = pad.getContext("2d");
+		const ratio = Math.min(targetW / snapshot.width, targetH / snapshot.height);
+		const dw = snapshot.width * ratio, dh = snapshot.height * ratio;
+		ctx.drawImage(snapshot, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
+	} else if (signatureProcessedBytes?.length) {
+		drawSignaturePhotoPreview(signatureProcessedBytes, ++signaturePhotoSeq, false);
+	}
+}
+
 function syncStampActionState() {
-	const canEdit = Boolean(state.doc && state.editing);
+	const canEdit = Boolean(state.doc && state.editing && !stampSubmitting);
 	el.sealDownloadButton.disabled = !currentGeneratedSealBytes;
 	el.signatureClearButton.disabled = !signatureHasInk;
 	el.signatureDownloadButton.disabled = !signatureHasInk;
@@ -17328,22 +17428,24 @@ function switchStampTab(name) {
 	if (activeStampTab === "generator") {
 		syncSealFieldState();
 		if (state.ready) renderVisualSealPreview();
+	} else {
+		requestAnimationFrame(() => syncSignaturePadSize());
 	}
 	syncStampActionState();
 }
 
 function openStampLibraryPanel() {
-	if (!state.doc || !state.editing || !state.ready || document.body.hasAttribute("data-busy")) return;
+	if (!state.doc || !state.editing || !state.ready || isDocumentBusy()) return;
 	el.stampLibraryStatus.textContent = "";
-	switchStampTab("generator");
 	el.stampLibraryPanel.showModal();
+	switchStampTab("generator");
 }
 
 let sealPreviewSeq = 0, sealPreviewTimer = 0;
 
 function scheduleVisualSealPreview() {
 	clearTimeout(sealPreviewTimer);
-	if (!state.ready) return;
+	if (!state.ready || !el.stampLibraryPanel.open) return;
 	sealPreviewTimer = setTimeout(() => {
 		sealPreviewTimer = 0;
 		renderVisualSealPreview();
@@ -17353,12 +17455,15 @@ function scheduleVisualSealPreview() {
 async function renderVisualSealPreview() {
 	clearTimeout(sealPreviewTimer);
 	sealPreviewTimer = 0;
+	const owner = documentTab();
 	const seq = ++sealPreviewSeq;
 	try {
-		const fontData = await resolveAvailableFontBytes();
-		const widthMM = Math.max(10, Math.min(120, Number(el.sealWidthMM.value) || 42));
+		const fontData = await resolveAvailableFontBytes(owner);
+		if (seq !== sealPreviewSeq || !isForegroundDocument(owner) || !el.stampLibraryPanel.open) return;
 		const style = el.sealStyle.value;
-		const heightMM = style === "oval" ? widthMM * 0.67 : style === "business" ? widthMM * 0.43 : widthMM;
+		const minW = sealMinWidthMM(style);
+		const widthMM = Math.max(minW, Math.min(120, Number(el.sealWidthMM.value) || 42));
+		const heightMM = style === "oval" ? Math.max(8, widthMM * 0.67) : style === "business" ? Math.max(8, widthMM * 0.43) : widthMM;
 		const title = el.sealTitle.value.trim();
 		const subTitle = el.sealSubTitle.value.trim();
 		const code = el.sealCode.value.trim();
@@ -17373,8 +17478,8 @@ async function renderVisualSealPreview() {
 			dpi: 300,
 			inverted: el.sealInverted.checked,
 		});
-		const res = await callWASM("ofdgoGenerateVisualSeal", options, fontData);
-		if (seq !== sealPreviewSeq) return;
+		const res = await callTabWASM(owner, "ofdgoGenerateVisualSeal", options, fontData);
+		if (seq !== sealPreviewSeq || !isForegroundDocument(owner) || !el.stampLibraryPanel.open) return;
 		const bytes = res?.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res?.bytes || []);
 		if (!bytes.length) throw new Error("印章生成为空");
 		currentGeneratedSealBytes = bytes;
@@ -17384,21 +17489,28 @@ async function renderVisualSealPreview() {
 		el.sealPreviewImage.src = currentGeneratedSealURL;
 		el.sealPreviewImage.hidden = false;
 		el.sealPreviewPlaceholder.hidden = true;
-		const hasText = Boolean(title || (style !== "square" && (subTitle || code)));
-		el.stampLibraryStatus.textContent = hasText && !fontData ? "无可用字体" : "";
+		el.stampLibraryStatus.textContent = "";
 		syncStampActionState();
 	} catch (err) {
-		if (seq !== sealPreviewSeq) return;
+		if (seq !== sealPreviewSeq || !isForegroundDocument(owner)) return;
+		currentGeneratedSealBytes = null;
+		if (currentGeneratedSealURL) {
+			URL.revokeObjectURL(currentGeneratedSealURL);
+			currentGeneratedSealURL = "";
+		}
+		el.sealPreviewImage.hidden = true;
+		el.sealPreviewImage.removeAttribute("src");
+		el.sealPreviewPlaceholder.hidden = false;
 		el.stampLibraryStatus.textContent = err.message;
 		syncStampActionState();
 	}
 }
 
-async function insertStampBytesToPage(bytes, widthMM = 42, heightMM = widthMM, label = "印章") {
-	if (!state.doc || !state.editing || !bytes?.length || document.body.hasAttribute("data-busy")) return;
-	const tab = documentTab();
-	const pageIndex = state.pageIndex || 0;
-	const page = state.doc.pages?.[pageIndex] || { width: 210, height: 297 };
+async function insertStampBytesToPage(owner, bytes, widthMM = 42, heightMM = widthMM, label = "印章") {
+	if (!isForegroundDocument(owner) || !owner.state.doc || !owner.state.editing || !bytes?.length || isDocumentBusy(owner)) return;
+	const targetState = owner.state;
+	const pageIndex = targetState.pageIndex || 0;
+	const page = targetState.doc.pages?.[pageIndex] || { width: 210, height: 297 };
 	let w = Math.max(4, widthMM);
 	let h = Math.max(4, heightMM);
 	const scale = Math.min(1, (page.width * 0.6) / w, (page.height * 0.6) / h);
@@ -17414,23 +17526,54 @@ async function insertStampBytesToPage(bytes, widthMM = 42, heightMM = widthMM, l
 		height: h,
 		angle: 0,
 		alpha: 255,
-		creator: state.doc?.author || "",
+		creator: targetState.doc?.author || "",
 		pages: String(pageIndex + 1),
 	});
 	const ok = await changeDocument("ofdgoWriteAnnotation", null, pageIndex, payload, null, bytes);
 	if (ok) {
-		documentDialogs.closeFor(tab, el.stampLibraryPanel);
-		setStatus(`已插入${label}`);
+		documentDialogs.closeFor(owner, el.stampLibraryPanel);
+		if (isForegroundDocument(owner)) setStatus(`已插入${label}`);
 	}
 }
 
 function clearSignaturePad() {
+	signaturePhotoSeq++;
 	const ctx = el.signaturePad.getContext("2d");
 	ctx.clearRect(0, 0, el.signaturePad.width, el.signaturePad.height);
 	signatureHasInk = false;
 	signatureProcessedBytes = null;
 	signatureProcessedSize = null;
 	syncStampActionState();
+}
+
+function drawSignaturePhotoPreview(bytes, seq, updateState = true) {
+	const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+	const img = new Image();
+	img.onload = () => {
+		URL.revokeObjectURL(url);
+		if (seq !== signaturePhotoSeq || !el.stampLibraryPanel.open) return;
+		syncSignaturePadSize();
+		const ctx = el.signaturePad.getContext("2d");
+		ctx.clearRect(0, 0, el.signaturePad.width, el.signaturePad.height);
+		const ratio = Math.min(el.signaturePad.width / img.width, el.signaturePad.height / img.height);
+		const dw = img.width * ratio, dh = img.height * ratio;
+		ctx.drawImage(img, (el.signaturePad.width - dw) / 2, (el.signaturePad.height - dh) / 2, dw, dh);
+		if (updateState) {
+			signatureProcessedBytes = bytes;
+			signatureProcessedSize = { w: img.naturalWidth || img.width, h: img.naturalHeight || img.height };
+			signatureHasInk = true;
+			syncStampActionState();
+		}
+	};
+	img.onerror = () => {
+		URL.revokeObjectURL(url);
+		if (seq !== signaturePhotoSeq) return;
+		if (updateState) {
+			el.stampLibraryStatus.textContent = "图片预览加载失败";
+			syncStampActionState();
+		}
+	};
+	img.src = url;
 }
 
 function signatureDimensionsMM(pxW, pxH) {
@@ -17486,23 +17629,28 @@ async function exportSignaturePad() {
 
 function signaturePadPoint(event) {
 	const rect = el.signaturePad.getBoundingClientRect();
+	const scaleX = rect.width > 0 ? el.signaturePad.width / rect.width : 1;
+	const scaleY = rect.height > 0 ? el.signaturePad.height / rect.height : 1;
 	return {
-		x: (event.clientX - rect.left) * (el.signaturePad.width / rect.width),
-		y: (event.clientY - rect.top) * (el.signaturePad.height / rect.height),
+		x: (event.clientX - rect.left) * scaleX,
+		y: (event.clientY - rect.top) * scaleY,
+		s: (scaleX + scaleY) / 2,
 		p: event.pressure && event.pressure > 0 ? event.pressure : 0.5,
 	};
 }
 
 el.signaturePad.addEventListener("pointerdown", event => {
 	event.preventDefault();
+	syncSignaturePadSize();
 	el.signaturePad.setPointerCapture(event.pointerId);
+	signaturePhotoSeq++;
 	signatureStrokeActive = true;
 	signatureProcessedBytes = null;
 	signatureProcessedSize = null;
 	const pt = signaturePadPoint(event);
 	signatureLastPoint = pt;
 	const ctx = el.signaturePad.getContext("2d");
-	const base = Number(el.signatureWidth.value) || 3;
+	const base = (Number(el.signatureWidth.value) || 3) * pt.s;
 	const r = Math.max(0.5, base * (0.65 + pt.p * 0.9) / 2);
 	ctx.fillStyle = el.signatureColor.value || "#111827";
 	ctx.beginPath();
@@ -17520,7 +17668,7 @@ el.signaturePad.addEventListener("pointermove", event => {
 	ctx.strokeStyle = el.signatureColor.value || "#111827";
 	ctx.lineCap = "round";
 	ctx.lineJoin = "round";
-	const base = Number(el.signatureWidth.value) || 3;
+	const base = (Number(el.signatureWidth.value) || 3) * pt.s;
 	ctx.lineWidth = Math.max(1, base * (0.65 + pt.p * 0.9));
 	ctx.beginPath();
 	ctx.moveTo(signatureLastPoint.x, signatureLastPoint.y);
@@ -17532,6 +17680,22 @@ el.signaturePad.addEventListener("pointerup", () => { signatureStrokeActive = fa
 el.signaturePad.addEventListener("pointercancel", () => { signatureStrokeActive = false; signatureLastPoint = null; });
 
 el.stampLibraryClose.addEventListener("click", () => el.stampLibraryPanel.close());
+el.stampLibraryPanel.addEventListener("close", () => {
+	clearTimeout(sealPreviewTimer);
+	sealPreviewTimer = 0;
+	sealPreviewSeq++;
+	signaturePhotoSeq++;
+	signatureStrokeActive = false;
+	signatureLastPoint = null;
+	if (currentGeneratedSealURL) {
+		URL.revokeObjectURL(currentGeneratedSealURL);
+		currentGeneratedSealURL = "";
+	}
+	el.sealPreviewImage.hidden = true;
+	el.sealPreviewImage.removeAttribute("src");
+	el.sealPreviewPlaceholder.hidden = false;
+	el.stampLibraryStatus.textContent = "";
+});
 el.stampTabGenerator.addEventListener("click", () => switchStampTab("generator"));
 el.stampTabSignature.addEventListener("click", () => switchStampTab("signature"));
 el.sealStyle.addEventListener("change", () => {
@@ -17547,17 +17711,26 @@ for (const input of [el.sealTitle, el.sealSubTitle, el.sealCode, el.sealWidthMM]
 }
 el.stampLibraryForm.addEventListener("submit", async event => {
 	event.preventDefault();
+	if (stampSubmitting || isDocumentBusy()) return;
+	const owner = documentTab();
+	stampSubmitting = true;
+	syncStampActionState();
 	el.stampLibraryStatus.textContent = "";
 	try {
 		if (activeStampTab === "generator") {
-			if (!currentGeneratedSealBytes) return;
-			await insertStampBytesToPage(currentGeneratedSealBytes, currentGeneratedSealSize.w, currentGeneratedSealSize.h, el.sealTitle.value.trim() || "印章");
+			if (sealPreviewTimer || !currentGeneratedSealBytes) await renderVisualSealPreview();
+			if (!isForegroundDocument(owner) || !el.stampLibraryPanel.open || !currentGeneratedSealBytes) return;
+			await insertStampBytesToPage(owner, currentGeneratedSealBytes, currentGeneratedSealSize.w, currentGeneratedSealSize.h, el.sealTitle.value.trim() || "印章");
 		} else {
 			const sig = await exportSignaturePad();
-			await insertStampBytesToPage(sig.bytes, sig.widthMM, sig.heightMM, "手写签名");
+			if (!isForegroundDocument(owner) || !el.stampLibraryPanel.open) return;
+			await insertStampBytesToPage(owner, sig.bytes, sig.widthMM, sig.heightMM, "手写签名");
 		}
 	} catch (err) {
-		el.stampLibraryStatus.textContent = err.message;
+		if (isForegroundDocument(owner)) el.stampLibraryStatus.textContent = err.message;
+	} finally {
+		stampSubmitting = false;
+		syncStampActionState();
 	}
 });
 el.sealDownloadButton.addEventListener("click", () => {
@@ -17568,29 +17741,19 @@ el.signaturePhotoButton.addEventListener("click", () => { el.signaturePhotoFile.
 el.signaturePhotoFile.addEventListener("change", async () => {
 	const file = el.signaturePhotoFile.files?.[0];
 	if (!file) return;
+	const owner = documentTab();
+	const seq = ++signaturePhotoSeq;
 	el.stampLibraryStatus.textContent = "";
 	try {
 		const raw = new Uint8Array(await file.arrayBuffer());
-		const res = await callWASM("ofdgoRemoveImageBackground", raw, 225);
+		if (seq !== signaturePhotoSeq || !isForegroundDocument(owner) || !el.stampLibraryPanel.open) return;
+		const res = await callTabWASM(owner, "ofdgoRemoveImageBackground", raw, 225);
+		if (seq !== signaturePhotoSeq || !isForegroundDocument(owner) || !el.stampLibraryPanel.open) return;
 		const bytes = res?.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res?.bytes || []);
 		if (!bytes.length) throw new Error("抠图结果为空");
-		signatureProcessedBytes = bytes;
-		signatureProcessedSize = null;
-		signatureHasInk = true;
-		syncStampActionState();
-		const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
-		const img = new Image();
-		img.onload = () => {
-			signatureProcessedSize = { w: img.naturalWidth || img.width, h: img.naturalHeight || img.height };
-			const ctx = el.signaturePad.getContext("2d");
-			ctx.clearRect(0, 0, el.signaturePad.width, el.signaturePad.height);
-			const ratio = Math.min(el.signaturePad.width / img.width, el.signaturePad.height / img.height);
-			const dw = img.width * ratio, dh = img.height * ratio;
-			ctx.drawImage(img, (el.signaturePad.width - dw) / 2, (el.signaturePad.height - dh) / 2, dw, dh);
-			URL.revokeObjectURL(url);
-		};
-		img.src = url;
+		drawSignaturePhotoPreview(bytes, seq, true);
 	} catch (err) {
+		if (seq !== signaturePhotoSeq || !isForegroundDocument(owner)) return;
 		el.stampLibraryStatus.textContent = err.message;
 	}
 });

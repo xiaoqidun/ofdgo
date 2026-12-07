@@ -665,6 +665,9 @@ export function createPageView(context) {
 			}
 			state.detachedPages.delete(index);
 			state.thumbCache.delete(index);
+			const thumb = state.thumbnailWindow?.nodes.get(index)?.querySelector(".thumb-paper")
+				|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
+			if (thumb) delete thumb.dataset.renderKey;
 		},
 
 		resetPageLoading() {
@@ -1261,7 +1264,8 @@ export function createPageView(context) {
 			let shell = flow && inPage ? pageView.pageShell(index) : null;
 			let thumb = state.thumbnailWindow?.nodes.get(index)?.querySelector(".thumb-paper") || null;
 			if (shell?.classList.contains("rendered") || state.pageObserver && !state.visiblePages.has(index) && index !== state.pageIndex) shell = null;
-			if (thumb?.dataset.renderKey === `${openSeq}:${index}` || state.thumbnailObserver && !state.visibleThumbnails.has(index) && index !== state.pageIndex) thumb = null;
+			const thumbKey = `${openSeq}:${state.editorInfo?.revision ?? 0}:${index}`;
+			if (thumb?.dataset.renderKey === thumbKey || state.thumbnailObserver && !state.visibleThumbnails.has(index) && index !== state.pageIndex) thumb = null;
 			if (!shell && !thumb) return Promise.resolve(null);
 			const queue = state.pagePresentQueue, current = queue.get(index);
 			if (current?.page === page) {
@@ -2259,7 +2263,7 @@ export function createPageView(context) {
 		},
 
 		setThumbnailContent(container, svgText, index, openSeq = context.state.openSeq) {
-			const renderKey = `${openSeq}:${index}`;
+			const renderKey = `${openSeq}:${context.state.editorInfo?.revision ?? 0}:${index}`;
 			if (svgText && container.dataset.renderKey === renderKey) {
 				return;
 			}
@@ -2379,12 +2383,10 @@ export function createPageView(context) {
 			const thumb = state.thumbnailWindow?.nodes.get(index)?.querySelector(".thumb-paper")
 				|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
 			if (!thumb) return;
+			delete thumb.dataset.renderKey;
 			const visible = state.showPages && !context.el.pageList.hidden
 				&& (!state.thumbnailObserver || state.visibleThumbnails.has(index) || index === state.pageIndex);
-			if (!visible) {
-				delete thumb.dataset.renderKey;
-				return;
-			}
+			if (!visible) return;
 			const entry = { timer: 0, idle: 0 };
 			const run = () => {
 				if (thumbRefreshTimers.get(index) === entry) thumbRefreshTimers.delete(index);

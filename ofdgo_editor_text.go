@@ -36,6 +36,9 @@ const textTagType = "OFDGo.Text"
 // textNamespace 标识普通文字编辑语义的命名空间，版本仅随不兼容的语义变更升级
 const textNamespace = "https://ofdgo.aite.me/ns/text/1"
 
+// errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
+var errNoTextReplaced = errors.New("no text replaced")
+
 // MissingGlyphError 字体缺字错误，FontID为OFD字体资源标识，Characters按首次出现顺序保留不重复的缺失字符
 // 可通过errors.As从编辑错误中取得，不表示字体缺失或文件损坏
 type MissingGlyphError struct {
@@ -102,6 +105,13 @@ type textMetadata struct {
 	Layout    TextLayout `json:"layout"`
 	AutoWidth bool       `json:"autoWidth"`
 	Digest    string     `json:"digest"`
+}
+
+// richRangeEdit 保存待批量应用于同一富文本对象的单个码点区间替换
+type richRangeEdit struct {
+	start       int
+	end         int
+	replacement string
 }
 
 // missingGlyphError 汇总缺失字符，无缺字时返回nil
@@ -385,7 +395,11 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 		if style.Size != 0 {
 			object.TextObject.Size = style.Size
 		}
-		if err := e.LayoutText(&object.TextObject, value, TextLayout{AutoBidi: true}); err != nil {
+		layout := TextLayout{AutoBidi: true}
+		if capability.LayoutKnown {
+			_, layout = object.TextObject.TextLayout()
+		}
+		if err := e.LayoutText(&object.TextObject, value, layout); err != nil {
 			return err
 		}
 		style.Font, style.Size = "", 0
@@ -793,12 +807,21 @@ func textHasComplexHorizontalOffsets(obj TextObject) bool {
 	return false
 }
 
-// expandReplaceText 在正则模式下展开捕获组占位符，字面模式原样返回替换文本
-// 入参: compiled 预编译查询, matched 命中原文, replacement 替换模板
+// expandReplaceText 在正则模式下结合前后上下文展开捕获组占位符，字面模式原样返回替换文本
+// 入参: compiled 预编译查询, before 命中前文, matched 命中原文, after 命中后文, replacement 替换模板
 // 返回: string 展开后的替换内容
-func expandReplaceText(compiled *compiledSearchQuery, matched, replacement string) string {
+func expandReplaceText(compiled *compiledSearchQuery, before, matched, after, replacement string) string {
 	if compiled == nil || compiled.re == nil {
 		return replacement
+	}
+	if before != "" || after != "" {
+		full := before + matched + after
+		wantStart, wantEnd := len(before), len(before)+len(matched)
+		for _, sub := range compiled.re.FindAllStringSubmatchIndex(full, -1) {
+			if len(sub) >= 2 && sub[0] == wantStart && sub[1] == wantEnd {
+				return string(compiled.re.ExpandString(nil, replacement, full, sub))
+			}
+		}
 	}
 	sub := compiled.re.FindStringSubmatchIndex(matched)
 	if sub == nil {
@@ -822,7 +845,7 @@ func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement 
 			return err
 		}
 	}
-	actual := expandReplaceText(compiled, match.Text, replacement)
+	actual := expandReplaceText(compiled, match.Before, match.Text, match.After, replacement)
 	return e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
 		fontID := options.Font
@@ -859,12 +882,17 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 	var firstMissing *MissingGlyphError
 	err = e.Transaction(func(e *Editor) error {
 		fontID := options.Font
-		if len(options.FontData) > 0 {
-			id, addErr := e.AddFont(FontFile{Data: options.FontData}, 0)
-			if addErr != nil {
-				return addErr
+		fontAdded := false
+		ensureFont := func() (string, error) {
+			if !fontAdded && len(options.FontData) > 0 {
+				id, addErr := e.AddFont(FontFile{Data: options.FontData}, 0)
+				if addErr != nil {
+					return "", addErr
+				}
+				fontID = id
+				fontAdded = true
 			}
-			fontID = id
+			return fontID, nil
 		}
 		reader, err := e.Reader(context.Background())
 		if err != nil {
@@ -887,11 +915,88 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 			if len(matches) == 0 {
 				continue
 			}
+			pageBox, err := e.pageAreaBox(page)
+			if err != nil {
+				return err
+			}
+			richEdits := make(map[string][]richRangeEdit)
+			richOrder := make([]string, 0)
+			var plainMatches []TextMatch
+			for _, m := range matches {
+				if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, m); ok {
+					if _, seen := richEdits[compID]; !seen {
+						richOrder = append(richOrder, compID)
+					}
+					richEdits[compID] = append(richEdits[compID], richRangeEdit{
+						start:       start,
+						end:         end,
+						replacement: expandReplaceText(compiled, m.Before, m.Text, m.After, replacement),
+					})
+					continue
+				}
+				plainMatches = append(plainMatches, m)
+			}
 			pageReplaced := 0
-			for i := len(matches) - 1; i >= 0; i-- {
-				m := matches[i]
-				actual := expandReplaceText(compiled, m.Text, replacement)
-				if repErr := e.replaceSingleMatch(page, m, actual, fontID, options.Reflow); repErr != nil {
+			for _, compID := range richOrder {
+				edits := richEdits[compID]
+				slices.SortFunc(edits, func(a, b richRangeEdit) int {
+					if a.start > b.start {
+						return -1
+					}
+					if a.start < b.start {
+						return 1
+					}
+					return 0
+				})
+				rich, richErr := e.RichText(page, compID)
+				if richErr != nil {
+					result.Skipped += len(edits)
+					continue
+				}
+				fid, fErr := ensureFont()
+				if fErr != nil {
+					return fErr
+				}
+				updated := rich
+				applied := 0
+				lastStart := math.MaxInt
+				for _, ed := range edits {
+					if ed.end > lastStart {
+						result.Skipped++
+						continue
+					}
+					updated = replaceRichTextRange(updated, ed.start, ed.end, ed.replacement, fid)
+					lastStart = ed.start
+					applied++
+				}
+				if applied == 0 {
+					continue
+				}
+				var saveErr error
+				if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
+					saveErr = e.DeleteObject(page, compID)
+				} else {
+					saveErr = e.UpdateRichText(page, compID, updated)
+				}
+				if saveErr != nil {
+					var missing *MissingGlyphError
+					if errors.As(saveErr, &missing) && firstMissing == nil {
+						firstMissing = missing
+					}
+					result.Skipped += applied
+					continue
+				}
+				result.Replaced += applied
+				pageReplaced += applied
+			}
+			for i := len(plainMatches) - 1; i >= 0; i-- {
+				m := plainMatches[i]
+				fid, fErr := ensureFont()
+				if fErr != nil {
+					return fErr
+				}
+				actual := expandReplaceText(compiled, m.Before, m.Text, m.After, replacement)
+				if repErr := e.replaceSingleMatch(page, m, actual, fid, options.Reflow); repErr != nil {
 					var missing *MissingGlyphError
 					if errors.As(repErr, &missing) && firstMissing == nil {
 						firstMissing = missing
@@ -906,36 +1011,70 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 				result.Pages = append(result.Pages, page)
 			}
 		}
+		if result.Replaced == 0 {
+			if firstMissing != nil {
+				return firstMissing
+			}
+			return errNoTextReplaced
+		}
 		return nil
 	})
+	if errors.Is(err, errNoTextReplaced) {
+		return result, nil
+	}
 	if err != nil {
+		if result.Replaced == 0 && firstMissing != nil && errors.Is(err, firstMissing) {
+			return result, firstMissing
+		}
 		return TextReplaceResult{}, err
 	}
-	if result.Replaced == 0 && firstMissing != nil {
-		return result, firstMissing
-	}
 	return result, nil
+}
+
+// matchBoxesOverlapObject 校验搜索命中的视口高亮框是否与页面物理对象边界在容差内相交
+// 入参: boxes 视口高亮框, pageBox 页面物理原点区域, objBox 对象物理边界
+// 返回: bool 是否相交
+func matchBoxesOverlapObject(boxes []Box, pageBox, objBox Box) bool {
+	if len(boxes) == 0 {
+		return true
+	}
+	expanded := Box{X: objBox.X - 2, Y: objBox.Y - 2, W: objBox.W + 4, H: objBox.H + 4}
+	for _, b := range boxes {
+		pb := Box{X: b.X + pageBox.X, Y: b.Y + pageBox.Y, W: b.W, H: b.H}
+		if boxesIntersect(pb, expanded) {
+			return true
+		}
+	}
+	return false
 }
 
 // replaceSingleMatch 在当前事务内应用单处搜索命中替换，自动路由至单对象、选区重排或富文本对象
 // 入参: page 页面索引, match 命中描述, replacement 实际替换文本, fontID 替换字体标识, reflow 是否允许重排
 // 返回: error 替换错误
 func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, fontID string, reflow bool) error {
+	pageBox, err := e.pageAreaBox(page)
+	if err != nil {
+		return err
+	}
 	parts := match.Parts
 	if len(parts) == 0 {
 		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
 	}
 	if len(parts) == 1 {
 		part := parts[0]
-		obj, err := e.Object(page, part.ID)
-		if err == nil && obj.Type == "TextObject" {
-			return e.replaceTopLevelText(page, part.ID, obj.TextObject, part.Start, part.End, replacement, fontID, reflow)
+		obj, objErr := e.Object(page, part.ID)
+		if objErr == nil && obj.Type == "TextObject" {
+			objBox, ok := objectBoundaryBox(obj)
+			runes := []rune(obj.TextObject.Text())
+			if part.Start >= 0 && part.End >= part.Start && part.End <= len(runes) && (!ok || matchBoxesOverlapObject(match.Boxes, pageBox, objBox)) && strings.EqualFold(string(runes[part.Start:part.End]), match.Text) {
+				return e.replaceTopLevelText(page, part.ID, obj.TextObject, part.Start, part.End, replacement, fontID, reflow)
+			}
 		}
-		if richErr := e.replaceRichTextMatch(page, match, replacement, fontID); richErr == nil {
-			return nil
+		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match); ok {
+			return e.applyRichTextMatch(page, compID, start, end, replacement, fontID)
 		}
-		if err != nil {
-			return err
+		if objErr != nil {
+			return objErr
 		}
 		return fmt.Errorf("matched object %q is not editable text", part.ID)
 	}
@@ -947,16 +1086,20 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 			continue
 		}
 		seen[part.ID] = true
-		obj, err := e.Object(page, part.ID)
-		if err != nil || obj.Type != "TextObject" {
+		obj, objErr := e.Object(page, part.ID)
+		if objErr != nil || obj.Type != "TextObject" {
+			allTopText = false
+			break
+		}
+		if objBox, ok := objectBoundaryBox(obj); ok && !matchBoxesOverlapObject(match.Boxes, pageBox, objBox) {
 			allTopText = false
 			break
 		}
 		ids = append(ids, part.ID)
 	}
 	if !allTopText {
-		if richErr := e.replaceRichTextMatch(page, match, replacement, fontID); richErr == nil {
-			return nil
+		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match); ok {
+			return e.applyRichTextMatch(page, compID, start, end, replacement, fontID)
 		}
 		return fmt.Errorf("matched objects are not directly editable text")
 	}
@@ -964,7 +1107,7 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 	if err != nil {
 		return err
 	}
-	selStart, selEnd, ok := locateSelectionMatchRange(analysis, parts)
+	selStart, selEnd, ok := locateSelectionMatchRange(analysis, parts, match.Text)
 	if !ok {
 		return fmt.Errorf("failed to locate text selection match range")
 	}
@@ -1010,13 +1153,32 @@ func (e *Editor) replaceTopLevelText(page int, id string, text TextObject, start
 	return err
 }
 
-// replaceRichTextMatch 在页面顶层富文本CompositeObject中定位并替换匹配内容
-// 入参: page 页面索引, match 搜索命中, replacement 替换文本, fontID 字体标识
-// 返回: error 未找到或编辑错误
-func (e *Editor) replaceRichTextMatch(page int, match TextMatch, replacement, fontID string) error {
-	content, err := e.page(page)
+// applyRichTextMatch 对已定位的富文本对象执行码点区间替换，完整保留缺字等编辑错误
+// 入参: page 页面索引, compID 复合对象标识, start 起始码点, end 结束码点, replacement 替换内容, fontID 可选覆盖字体
+// 返回: error 编辑错误
+func (e *Editor) applyRichTextMatch(page int, compID string, start, end int, replacement, fontID string) error {
+	rich, err := e.RichText(page, compID)
 	if err != nil {
 		return err
+	}
+	updated := replaceRichTextRange(rich, start, end, replacement, fontID)
+	if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
+		return e.DeleteObject(page, compID)
+	}
+	return e.UpdateRichText(page, compID, updated)
+}
+
+// locateRichTextMatch 严格校验搜索命中归属的顶层富文本对象并定位其精确码点区间
+// 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项
+// 返回: string 归属复合对象标识, int 起始码点, int 结束码点, bool 是否精确定位
+func (e *Editor) locateRichTextMatch(page int, pageBox Box, match TextMatch) (string, int, int, bool) {
+	content, err := e.page(page)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	parts := match.Parts
+	if len(parts) == 0 {
+		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
 	}
 	for _, layer := range content.Content.Layer {
 		for _, object := range layer.Objects {
@@ -1024,56 +1186,159 @@ func (e *Editor) replaceRichTextMatch(page int, match TextMatch, replacement, fo
 				continue
 			}
 			id := object.CompositeObject.ID
+			compBox, ok := objectBoundaryBox(object)
+			if ok && !matchBoxesOverlapObject(match.Boxes, pageBox, compBox) {
+				continue
+			}
 			rich, err := e.RichText(page, id)
 			if err != nil {
 				continue
 			}
-			full := rich.Text()
-			idx := strings.Index(full, match.Text)
-			if idx < 0 {
+			members, err := e.CompositeObjects(page, ObjectPath{ID: id})
+			if err != nil || len(members) == 0 {
 				continue
 			}
-			if match.Before != "" {
-				anchor := match.Before + match.Text
-				if pos := strings.Index(full, anchor); pos >= 0 {
-					idx = pos + len(match.Before)
+			memberOffset := make(map[string]int, len(members))
+			cum := 0
+			for _, m := range members {
+				if m.Object.Type == "TextObject" {
+					mid := m.Object.TextObject.ID
+					if _, exists := memberOffset[mid]; !exists {
+						memberOffset[mid] = cum
+					}
+					cum += utf8.RuneCountInString(m.Object.TextObject.Text())
 				}
 			}
-			start := utf8.RuneCountInString(full[:idx])
-			end := start + utf8.RuneCountInString(match.Text)
-			updated := replaceRichTextRange(rich, start, end, replacement, fontID)
-			if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
-				return e.DeleteObject(page, id)
+			belongs := true
+			for _, part := range parts {
+				if _, exists := memberOffset[part.ID]; !exists {
+					belongs = false
+					break
+				}
 			}
-			return e.UpdateRichText(page, id, updated)
+			if !belongs {
+				continue
+			}
+			targetApprox := memberOffset[parts[0].ID] + parts[0].Start
+			full := rich.Text()
+			fullRunes := []rune(full)
+			needle := []rune(match.Text)
+			if len(needle) == 0 {
+				continue
+			}
+			type span struct{ s, e int }
+			var candidates []span
+			for i := 0; i+len(needle) <= len(fullRunes); i++ {
+				if strings.EqualFold(string(fullRunes[i:i+len(needle)]), match.Text) {
+					candidates = append(candidates, span{i, i + len(needle)})
+				}
+			}
+			if len(candidates) == 0 {
+				compactNeedle := compactSearchText(match.Text)
+				for i := 0; i < len(fullRunes); i++ {
+					if fullRunes[i] == '\n' || fullRunes[i] == ' ' {
+						continue
+					}
+					var acc strings.Builder
+					for j := i; j < len(fullRunes); j++ {
+						if fullRunes[j] != '\n' && fullRunes[j] != ' ' {
+							acc.WriteRune(fullRunes[j])
+						}
+						if acc.Len() >= len(compactNeedle) {
+							if strings.EqualFold(acc.String(), compactNeedle) {
+								candidates = append(candidates, span{i, j + 1})
+							}
+							break
+						}
+					}
+				}
+			}
+			if len(candidates) == 0 {
+				continue
+			}
+			best := candidates[0]
+			bestScore := math.MaxInt
+			beforeRunes := []rune(match.Before)
+			afterRunes := []rune(match.After)
+			for _, cand := range candidates {
+				dist := cand.s - targetApprox
+				if dist < 0 {
+					dist = -dist
+				}
+				score := dist
+				if len(beforeRunes) > 0 {
+					bLen := min(len(beforeRunes), cand.s)
+					if !strings.EqualFold(string(fullRunes[cand.s-bLen:cand.s]), string(beforeRunes[len(beforeRunes)-bLen:])) {
+						score += 10000
+					}
+				}
+				if len(afterRunes) > 0 {
+					aLen := min(len(afterRunes), len(fullRunes)-cand.e)
+					if !strings.EqualFold(string(fullRunes[cand.e:cand.e+aLen]), string(afterRunes[:aLen])) {
+						score += 10000
+					}
+				}
+				if score < bestScore {
+					bestScore = score
+					best = cand
+				}
+			}
+			return id, best.s, best.e, true
 		}
 	}
-	return fmt.Errorf("no matching rich text object found")
+	return "", 0, 0, false
 }
 
-// locateSelectionMatchRange 将多对象搜索命中区段映射为合并选区文本中的连续码点区间
-// 入参: analysis 文本选区分析结果, parts 命中对象片段
+// locateSelectionMatchRange 将多对象搜索命中区段映射为合并选区文本中的严格连续码点区间
+// 入参: analysis 文本选区分析结果, parts 命中对象片段, matched 命中原文
 // 返回: int 选区起始码点, int 选区结束码点, bool 是否成功定位
-func locateSelectionMatchRange(analysis TextSelectionAnalysis, parts []TextMatchPart) (int, int, bool) {
-	partStart := make(map[string]int, len(analysis.Parts))
+func locateSelectionMatchRange(analysis TextSelectionAnalysis, parts []TextMatchPart, matched string) (int, int, bool) {
+	partRange := make(map[string][2]int, len(analysis.Parts))
 	for _, p := range analysis.Parts {
-		partStart[p.ID] = p.Start
+		partRange[p.ID] = [2]int{p.Start, p.End}
 	}
-	minPos, maxPos := -1, -1
+	type interval struct{ s, e int }
+	intervals := make([]interval, 0, len(parts))
 	for _, part := range parts {
-		base, ok := partStart[part.ID]
+		pr, ok := partRange[part.ID]
 		if !ok {
 			return 0, 0, false
 		}
-		s, e := base+part.Start, base+part.End
-		if minPos < 0 || s < minPos {
-			minPos = s
+		s, e := pr[0]+part.Start, pr[0]+part.End
+		if s < pr[0] || e > pr[1] || e < s {
+			return 0, 0, false
 		}
-		if e > maxPos {
-			maxPos = e
+		intervals = append(intervals, interval{s, e})
+	}
+	if len(intervals) == 0 {
+		return 0, 0, false
+	}
+	slices.SortFunc(intervals, func(a, b interval) int {
+		if a.s < b.s {
+			return -1
+		}
+		if a.s > b.s {
+			return 1
+		}
+		return 0
+	})
+	analysisRunes := []rune(analysis.Text)
+	minPos, maxPos := intervals[0].s, intervals[0].e
+	for _, iv := range intervals[1:] {
+		if iv.s > maxPos {
+			gap := string(analysisRunes[maxPos:iv.s])
+			if gap != "\n" && gap != " " {
+				return 0, 0, false
+			}
+		}
+		if iv.e > maxPos {
+			maxPos = iv.e
 		}
 	}
-	if minPos < 0 || maxPos < minPos || maxPos > utf8.RuneCountInString(analysis.Text) {
+	if minPos < 0 || maxPos < minPos || maxPos > len(analysisRunes) {
+		return 0, 0, false
+	}
+	if matched != "" && !strings.EqualFold(compactSearchText(string(analysisRunes[minPos:maxPos])), compactSearchText(matched)) {
 		return 0, 0, false
 	}
 	return minPos, maxPos, true

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 )
 
 // editorRotationAngle 返回顺时针任意角度的旋转矩阵，90度整数倍使用精确直角矩阵
@@ -50,7 +51,7 @@ func clipsContainedInBox(clips *Clips, objectCTM Matrix, before Box) bool {
 	if clips == nil || len(clips.Clip) == 0 || before.W <= 0 || before.H <= 0 {
 		return false
 	}
-	const eps = 1e-5
+	eps := math.Max(1e-5, 1e-6*math.Max(before.W, before.H))
 	usesObj := clips.usesObjectMatrix()
 	for _, clip := range clips.Clip {
 		if len(clip.Area) != 1 || len(clip.Area[0].Path) != 1 || len(clip.Area[0].Text) != 0 {
@@ -75,6 +76,332 @@ func clipsContainedInBox(clips *Clips, objectCTM Matrix, before Box) bool {
 		}
 	}
 	return false
+}
+
+// clipRectCorners 提取单矩形路径裁剪在对象边界坐标系下的四个顶点
+// 入参: clip 单个裁剪项, usesObj 是否随对象CTM变化, objectCTM 对象CTM
+// 返回: [4]Point 四个角点, bool 是否为简单单矩形路径裁剪
+func clipRectCorners(clip Clip, usesObj bool, objectCTM Matrix) ([4]Point, bool) {
+	if len(clip.Area) != 1 || len(clip.Area[0].Path) != 1 || len(clip.Area[0].Text) != 0 {
+		return [4]Point{}, false
+	}
+	area := clip.Area[0]
+	path := area.Path[0]
+	bounds, err := ParseBox(path.Boundary)
+	if err != nil || bounds.W <= 0 || bounds.H <= 0 {
+		return [4]Point{}, false
+	}
+	expected := "M 0 0 L " + ofdNumber(bounds.W) + " 0 L " + ofdNumber(bounds.W) + " " + ofdNumber(bounds.H) + " L 0 " + ofdNumber(bounds.H) + " C"
+	if strings.TrimSpace(path.AbbreviatedData) != expected {
+		return [4]Point{}, false
+	}
+	m := NewMatrix(area.CTM)
+	if usesObj {
+		m = objectCTM.Multiply(m)
+	}
+	raw := [4]Point{{X: bounds.X, Y: bounds.Y}, {X: bounds.X + bounds.W, Y: bounds.Y}, {X: bounds.X + bounds.W, Y: bounds.Y + bounds.H}, {X: bounds.X, Y: bounds.Y + bounds.H}}
+	var out [4]Point
+	for i, pt := range raw {
+		x, y := m.Transform(pt.X, pt.Y)
+		if !finite(x) || !finite(y) {
+			return [4]Point{}, false
+		}
+		out[i] = Point{X: x, Y: y}
+	}
+	return out, true
+}
+
+// pointsBounds 计算有限点集的最小轴对齐包围盒
+// 入参: pts 顶点切片
+// 返回: Box 最小外接矩形, bool 是否有效
+func pointsBounds(pts []Point) (Box, bool) {
+	if len(pts) == 0 {
+		return Box{}, false
+	}
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for _, pt := range pts {
+		if !finite(pt.X) || !finite(pt.Y) {
+			return Box{}, false
+		}
+		minX, minY = math.Min(minX, pt.X), math.Min(minY, pt.Y)
+		maxX, maxY = math.Max(maxX, pt.X), math.Max(maxY, pt.Y)
+	}
+	return Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}, true
+}
+
+// cornersMatchBox 判断四个顶点是否在容差内恰好构成[0,w]x[0,h]轴对齐矩形
+// 入参: corners 四个角点, w 目标宽度, h 目标高度
+// 返回: bool 是否与目标矩形等价
+func cornersMatchBox(corners [4]Point, w, h float64) bool {
+	eps := math.Max(1e-4, 1e-5*math.Max(w, h))
+	targets := [4]Point{{0, 0}, {w, 0}, {w, h}, {0, h}}
+	matched := [4]bool{}
+	for _, c := range corners {
+		found := false
+		for j, t := range targets {
+			if !matched[j] && math.Abs(c.X-t.X) <= eps && math.Abs(c.Y-t.Y) <= eps {
+				matched[j] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// tightTransformedBounds 计算对象在matrix变换后的紧致外接框，防止连续自由旋转导致Boundary指数膨胀
+// 入参: object 原对象, before 原边界, beforeCTM 原CTM, matrix 父坐标系变换, unitExtent 复合资源已知尺寸
+// 返回: Box 紧致变换后外接框, bool 对象内容本身是否已严格受限于紧致外框而无需追加外框裁剪
+func tightTransformedBounds(object GraphicObject, before Box, beforeCTM Matrix, matrix Matrix, unitExtent Box) (Box, bool) {
+	fallback := matrix.TransformBox(before)
+	if before.W <= 0 || before.H <= 0 {
+		return fallback, false
+	}
+	eps := math.Max(1e-4, 1e-5*math.Max(before.W, before.H))
+	toParent := matrix.Multiply(TranslationMatrix(before.X, before.Y))
+	if clips := *editorObjectClips(&object); clips != nil && len(clips.Clip) > 0 {
+		usesObj := clips.usesObjectMatrix()
+		var tight Box
+		hasTight := false
+		for _, clip := range clips.Clip {
+			corners, ok := clipRectCorners(clip, usesObj, beforeCTM)
+			if !ok {
+				continue
+			}
+			localBox, ok := pointsBounds(corners[:])
+			if !ok || localBox.X < -eps || localBox.Y < -eps || localBox.X+localBox.W > before.W+eps || localBox.Y+localBox.H > before.H+eps {
+				continue
+			}
+			var mapped [4]Point
+			for i, pt := range corners {
+				x, y := toParent.Transform(pt.X, pt.Y)
+				mapped[i] = Point{X: x, Y: y}
+			}
+			if box, ok := pointsBounds(mapped[:]); ok {
+				if !hasTight || box.W*box.H < tight.W*tight.H {
+					tight, hasTight = box, true
+				}
+			}
+		}
+		if hasTight {
+			return tight, false
+		}
+	}
+	var intrinsic Box
+	if object.Type == "ImageObject" {
+		intrinsic = Box{W: 1, H: 1}
+	} else if object.Type == "CompositeObject" && unitExtent.W > 0 && unitExtent.H > 0 {
+		intrinsic = unitExtent
+	}
+	if intrinsic.W > 0 && intrinsic.H > 0 {
+		raw := [4]Point{{0, 0}, {intrinsic.W, 0}, {intrinsic.W, intrinsic.H}, {0, intrinsic.H}}
+		var localPts [4]Point
+		for i, pt := range raw {
+			x, y := beforeCTM.Transform(pt.X, pt.Y)
+			localPts[i] = Point{X: x, Y: y}
+		}
+		if localBox, ok := pointsBounds(localPts[:]); ok && localBox.X >= -eps && localBox.Y >= -eps && localBox.X+localBox.W <= before.W+eps && localBox.Y+localBox.H <= before.H+eps {
+			var mapped [4]Point
+			for i, pt := range localPts {
+				x, y := toParent.Transform(pt.X, pt.Y)
+				mapped[i] = Point{X: x, Y: y}
+			}
+			if box, ok := pointsBounds(mapped[:]); ok {
+				return box, true
+			}
+		}
+	}
+	return fallback, false
+}
+
+// editorMatrixSimilarity 判断矩阵线性部分是否为旋转、镜像与均匀缩放组成的相似变换
+// 入参: m 变换矩阵
+// 返回: float64 均匀缩放因子, bool 是否为相似变换
+func editorMatrixSimilarity(m Matrix) (float64, bool) {
+	s1 := math.Hypot(m.a, m.b)
+	s2 := math.Hypot(m.c, m.d)
+	if !finite(s1) || !finite(s2) || s1 <= 1e-12 {
+		return 0, false
+	}
+	if math.Abs(s1-s2) > 1e-5*math.Max(1, s1) {
+		return 0, false
+	}
+	dot := m.a*m.c + m.b*m.d
+	if math.Abs(dot) > 1e-5*s1*s2 {
+		return 0, false
+	}
+	return (s1 + s2) / 2, true
+}
+
+// colorNeedsContainerTransform 判断单个颜色定义在给定非纯平移变换下是否必须封装复合资源以保真着色
+// 入参: color 填充或勾边颜色, matrix 变换矩阵
+// 返回: bool 是否需要复合容器封装
+func colorNeedsContainerTransform(color *FillColor, matrix Matrix) bool {
+	if color == nil {
+		return false
+	}
+	if color.RadialShd != nil {
+		if _, ok := editorMatrixSimilarity(matrix); !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// objectNeedsContainerTransform 判断对象在指定变换下是否需封装为复合资源以保留边框、动作、非相似径向渐变或DrawParam继承着色
+// 入参: object 图形对象, matrix 所在坐标系变换, renderer 资源解析器（可为nil）
+// 返回: bool 是否需要复合容器封装
+func objectNeedsContainerTransform(object GraphicObject, matrix Matrix, renderer *Renderer) bool {
+	if object.Type == "ImageObject" {
+		return imageTransformNeedsContainer(object.ImageObject, matrix)
+	}
+	if matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1 {
+		return false
+	}
+	var fillColor *FillColor
+	var strokeColor *StrokeColor
+	var drawParamID string
+	switch object.Type {
+	case "PathObject":
+		fillColor, strokeColor, drawParamID = object.PathObject.FillColor, object.PathObject.StrokeColor, object.PathObject.DrawParam
+	case "TextObject":
+		fillColor, strokeColor, drawParamID = object.TextObject.FillColor, object.TextObject.StrokeColor, object.TextObject.DrawParam
+	default:
+		return false
+	}
+	if colorNeedsContainerTransform(fillColor, matrix) {
+		return true
+	}
+	if strokeColor != nil && colorNeedsContainerTransform((*FillColor)(strokeColor), matrix) {
+		return true
+	}
+	if drawParamID != "" && renderer != nil {
+		if dp := renderer.getDrawParam(drawParamID, nil); dp != nil {
+			if fillColor == nil && dp.FillColor != nil && colorHasLocalShading(dp.FillColor) {
+				return true
+			}
+			if strokeColor == nil && dp.StrokeColor != nil && colorHasLocalShading((*FillColor)(dp.StrokeColor)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// colorHasLocalShading 判断颜色是否携带依赖对象Boundary坐标系的渐变或对象相对底纹
+// 入参: color 颜色定义
+// 返回: bool 是否包含对象相对着色
+func colorHasLocalShading(color *FillColor) bool {
+	if color == nil {
+		return false
+	}
+	if color.AxialShd != nil || color.RadialShd != nil || color.GouraudShd != nil || color.LaGouraudShd != nil {
+		return true
+	}
+	return color.Pattern != nil && !strings.EqualFold(color.Pattern.RelativeTo, "Page")
+}
+
+// transformColorShading 对颜色携带的对象相对渐变与底纹施加与对象同步的局部变换
+// 入参: color 颜色指针, local 从原Boundary局部坐标到新Boundary局部坐标的变换矩阵
+func transformColorShading(color *FillColor, local Matrix) {
+	if color == nil || local == IdentityMatrix() {
+		return
+	}
+	transformPointStr := func(raw string) (Point, Point, bool) {
+		vals := parseFloats(raw)
+		if len(vals) < 2 {
+			return Point{}, Point{}, false
+		}
+		nx, ny := local.Transform(vals[0], vals[1])
+		return Point{X: vals[0], Y: vals[1]}, Point{X: nx, Y: ny}, finite(nx) && finite(ny)
+	}
+	if color.Pattern != nil && !strings.EqualFold(color.Pattern.RelativeTo, "Page") {
+		color.Pattern.CTM = local.Multiply(NewMatrix(color.Pattern.CTM)).String()
+	}
+	if shd := color.AxialShd; shd != nil {
+		s0, s1, ok1 := transformPointStr(shd.StartPoint)
+		e0, e1, ok2 := transformPointStr(shd.EndPoint)
+		if ok1 && ok2 {
+			shd.StartPoint = fmt.Sprintf("%s %s", ofdNumber(s1.X), ofdNumber(s1.Y))
+			shd.EndPoint = fmt.Sprintf("%s %s", ofdNumber(e1.X), ofdNumber(e1.Y))
+			if shd.MapUnit > 0 {
+				if oldLen := math.Hypot(e0.X-s0.X, e0.Y-s0.Y); oldLen > 1e-9 {
+					shd.MapUnit *= math.Hypot(e1.X-s1.X, e1.Y-s1.Y) / oldLen
+				}
+			}
+		}
+	}
+	if shd := color.RadialShd; shd != nil {
+		if scale, ok := editorMatrixSimilarity(local); ok {
+			_, s1, ok1 := transformPointStr(shd.StartPoint)
+			_, e1, ok2 := transformPointStr(shd.EndPoint)
+			if ok1 && ok2 {
+				shd.StartPoint = fmt.Sprintf("%s %s", ofdNumber(s1.X), ofdNumber(s1.Y))
+				shd.EndPoint = fmt.Sprintf("%s %s", ofdNumber(e1.X), ofdNumber(e1.Y))
+				shd.StartRadius *= scale
+				shd.EndRadius *= scale
+				if shd.MapUnit > 0 {
+					shd.MapUnit *= scale
+				}
+				if shd.Eccentricity != 0 {
+					rot := math.Atan2(local.b, local.a) * 180 / math.Pi
+					if local.a*local.d-local.b*local.c < 0 {
+						shd.Angle = -shd.Angle + rot
+					} else {
+						shd.Angle += rot
+					}
+				}
+			}
+		}
+	}
+	if shd := color.GouraudShd; shd != nil {
+		for i := range shd.Point {
+			nx, ny := local.Transform(shd.Point[i].X, shd.Point[i].Y)
+			if finite(nx) && finite(ny) {
+				shd.Point[i].X, shd.Point[i].Y = nx, ny
+			}
+		}
+	}
+	if shd := color.LaGouraudShd; shd != nil {
+		for i := range shd.Point {
+			nx, ny := local.Transform(shd.Point[i].X, shd.Point[i].Y)
+			if finite(nx) && finite(ny) {
+				shd.Point[i].X, shd.Point[i].Y = nx, ny
+			}
+		}
+	}
+}
+
+// pruneRedundantOuterClips 剥离与变换后对象Boundary完全重合的单矩形冗余外框裁剪
+// 入参: clips 裁剪集合指针, objectCTM 新对象CTM, after 新对象尺寸边界
+func pruneRedundantOuterClips(clips **Clips, objectCTM Matrix, after Box) {
+	if clips == nil || *clips == nil || len((*clips).Clip) == 0 || after.W <= 0 || after.H <= 0 {
+		return
+	}
+	usesObj := (*clips).usesObjectMatrix()
+	kept := (*clips).Clip[:0]
+	changed := false
+	for _, clip := range (*clips).Clip {
+		if corners, ok := clipRectCorners(clip, usesObj, objectCTM); ok && cornersMatchBox(corners, after.W, after.H) {
+			changed = true
+			continue
+		}
+		kept = append(kept, clip)
+	}
+	if !changed {
+		return
+	}
+	if len(kept) == 0 {
+		*clips = nil
+		return
+	}
+	copyClips := **clips
+	copyClips.Clip = slices.Clone(kept)
+	*clips = &copyClips
 }
 
 // editorFlip 返回指定方向的镜像矩阵
@@ -104,6 +431,13 @@ func imageTransformNeedsContainer(object ImageObject, matrix Matrix) bool {
 // 入参: object 对象, matrix 所在坐标系中的变换
 // 返回: GraphicObject 变换后的独立对象
 func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
+	return transformEditorMatrixWithExtent(object, matrix, Box{})
+}
+
+// transformEditorMatrixWithExtent 在所在坐标系中变换对象，利用紧致几何外框抑制连续旋转膨胀并同步变换对象着色
+// 入参: object 对象, matrix 所在坐标系中的变换, unitExtent 复合资源已知尺寸（非复合对象为零值）
+// 返回: GraphicObject 变换后的独立对象
+func transformEditorMatrixWithExtent(object GraphicObject, matrix Matrix, unitExtent Box) GraphicObject {
 	var boundary, ctm *string
 	switch object.Type {
 	case "TextObject":
@@ -121,7 +455,7 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 		beforeCTM = Matrix{a: before.W, d: before.H}
 	}
 	beforeClipped := clipsContainedInBox(*editorObjectClips(&object), beforeCTM, before)
-	after := matrix.TransformBox(before)
+	after, alreadyBounded := tightTransformedBounds(object, before, beforeCTM, matrix, unitExtent)
 	if object.Type == "ImageObject" && *ctm == "" {
 		if matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1 {
 			*boundary = editorBoxString(after)
@@ -130,12 +464,25 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 		*ctm = Matrix{a: before.W, d: before.H}.String()
 	}
 	local := TranslationMatrix(-after.X, -after.Y).Multiply(matrix).Multiply(TranslationMatrix(before.X, before.Y))
-	*ctm = local.Multiply(NewMatrix(*ctm)).String()
+	afterCTM := local.Multiply(NewMatrix(*ctm))
+	*ctm = afterCTM.String()
 	*boundary = editorBoxString(after)
+	switch object.Type {
+	case "PathObject":
+		transformColorShading(object.PathObject.FillColor, local)
+		if object.PathObject.StrokeColor != nil {
+			transformColorShading((*FillColor)(object.PathObject.StrokeColor), local)
+		}
+	case "TextObject":
+		transformColorShading(object.TextObject.FillColor, local)
+		if object.TextObject.StrokeColor != nil {
+			transformColorShading((*FillColor)(object.TextObject.StrokeColor), local)
+		}
+	}
 	if clips := editorObjectClips(&object); *clips != nil && !(*clips).usesObjectMatrix() {
 		*clips = transformObjectClips(*clips, local)
 	}
-	if !matrixAxisAligned(matrix) && !beforeClipped && before.W > 0 && before.H > 0 {
+	if !matrixAxisAligned(matrix) && !beforeClipped && !alreadyBounded && before.W > 0 && before.H > 0 {
 		clips := editorObjectClips(&object)
 		if *clips == nil {
 			*clips = &Clips{}
@@ -146,10 +493,10 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 		}
 		clipMatrix := local
 		if (*clips).usesObjectMatrix() {
-			if inverse, ok := NewMatrix(*ctm).Invert(); ok {
+			if inverse, ok := afterCTM.Invert(); ok {
 				clipMatrix = inverse.Multiply(local)
 			} else {
-				*clips = transformObjectClips(*clips, NewMatrix(*ctm))
+				*clips = transformObjectClips(*clips, afterCTM)
 				(*clips).TransFlag = nil
 			}
 		}
@@ -158,6 +505,7 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 			AbbreviatedData: "M 0 0 L " + ofdNumber(before.W) + " 0 L " + ofdNumber(before.W) + " " + ofdNumber(before.H) + " L 0 " + ofdNumber(before.H) + " C"}
 		(*clips).Clip = append((*clips).Clip, Clip{Area: []ClipArea{{CTM: clipMatrix.String(), Path: []PathObject{path}}}})
 	}
+	pruneRedundantOuterClips(editorObjectClips(&object), afterCTM, after)
 	return object
 }
 
@@ -264,7 +612,7 @@ func (e *Editor) TransformObjectsMatrix(page int, ids []string, matrix Matrix) e
 		return fmt.Errorf("object transform must be finite and invertible")
 	}
 	objects, _, err := e.selectedObjects(page, ids)
-	if err != nil || len(objects) == 0 {
+	if err != nil || len(objects) == 0 || matrix == IdentityMatrix() {
 		return err
 	}
 	return e.transformObjects(page, objects, func(object GraphicObject) (GraphicObject, error) {
@@ -511,6 +859,9 @@ func (e *Editor) orientObjects(page int, ids []string, matrix Matrix) error {
 	for _, item := range boxes {
 		box = unionTextBox(box, item)
 	}
+	if box.W <= 0 || box.H <= 0 {
+		return fmt.Errorf("selection has no visible bounds")
+	}
 	x, y := box.X+box.W/2, box.Y+box.H/2
 	matrix = TranslationMatrix(x, y).Multiply(matrix).Multiply(TranslationMatrix(-x, -y))
 	return e.transformObjects(page, objects, func(object GraphicObject) (GraphicObject, error) {
@@ -543,14 +894,21 @@ func (e *Editor) transformObjects(page int, objects []GraphicObject, transform f
 	return e.updateObjects(page, after, true)
 }
 
-// transformMatrix 将带边框图片封装为标准复合资源后整体变换，不改变原边框及裁剪语义
+// transformMatrix 在需要保留边框、非相似径向渐变或DrawParam继承着色时封装为复合资源后整体变换，其余直接应用紧致矩阵变换
 // 入参: object 对象, matrix 页面变换
 // 返回: GraphicObject 变换后的对象, error 错误信息
 func (e *Editor) transformMatrix(object GraphicObject, matrix Matrix) (GraphicObject, error) {
-	if object.Type != "ImageObject" || !imageTransformNeedsContainer(object.ImageObject, matrix) {
+	if object.Type == "CompositeObject" {
+		var unitExtent Box
+		if resource, err := e.compositeDefinition(object.CompositeObject.ResourceID); err == nil && resource.unit != nil && resource.unit.Width > 0 && resource.unit.Height > 0 {
+			unitExtent = Box{W: resource.unit.Width, H: resource.unit.Height}
+		}
+		return transformEditorMatrixWithExtent(object, matrix, unitExtent), nil
+	}
+	needCheckDrawParam := (object.Type == "PathObject" && object.PathObject.DrawParam != "" || object.Type == "TextObject" && object.TextObject.DrawParam != "") && !(matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1)
+	if !needCheckDrawParam && !objectNeedsContainerTransform(object, matrix, nil) {
 		return transformEditorMatrix(object, matrix), nil
 	}
-	origin := e.objectOrigin(object.ImageObject.ID)
 	reader, err := e.reader(nil)
 	if err != nil {
 		return GraphicObject{}, err
@@ -558,7 +916,11 @@ func (e *Editor) transformMatrix(object GraphicObject, matrix Matrix) (GraphicOb
 	defer reader.Close()
 	renderer := e.newRenderer(reader)
 	defer renderer.bindParsedResources(e.pageScope)()
-	return e.transformImageResource(object, matrix, origin, renderer)
+	if !objectNeedsContainerTransform(object, matrix, renderer) {
+		return transformEditorMatrix(object, matrix), nil
+	}
+	origin := e.objectOrigin(editorObjectID(object))
+	return e.transformObjectResource(object, matrix, origin, renderer)
 }
 
 // objectStretchable 允许图片及纯图片资源独立调整宽高
@@ -599,14 +961,15 @@ func (e *Editor) objectImagesOnly(object GraphicObject, visiting map[string]bool
 	return true
 }
 
-// transformImageResource 将图片封装为复合资源，保留边框、裁剪及动作
-// 入参: object 图片对象, matrix 变换, origin 原文来源，可为空, renderer 资源度量器
+// transformObjectResource 将需整体着色或带边框的对象封装为复合资源，保留边框、渐变、裁剪及动作
+// 入参: object 基本对象, matrix 变换, origin 原文来源，可为空, renderer 资源度量器
 // 返回: GraphicObject 变换结果, error 错误信息
-func (e *Editor) transformImageResource(object GraphicObject, matrix Matrix, origin *editorObjectOrigin, renderer *Renderer) (GraphicObject, error) {
+func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, origin *editorObjectOrigin, renderer *Renderer) (GraphicObject, error) {
 	if err := e.prepareSourceIDs(); err != nil {
 		return GraphicObject{}, err
 	}
-	box, err := creationBox(object.ImageObject.Boundary)
+	rawBoundary, _ := editorGeometry(object)
+	box, err := creationBox(rawBoundary)
 	if err != nil {
 		return GraphicObject{}, err
 	}
@@ -616,12 +979,20 @@ func (e *Editor) transformImageResource(object GraphicObject, matrix Matrix, ori
 	}
 	extent := unionTextBox(box, visible)
 	child := cloneEditorData(object)
+	origID := editorObjectID(object)
 	childID, err := e.nextID()
 	if err != nil {
 		return GraphicObject{}, err
 	}
-	child.ImageObject.ID = childID
-	child.ImageObject.Boundary = editorBoxString(Box{X: box.X - extent.X, Y: box.Y - extent.Y, W: box.W, H: box.H})
+	shifted := editorBoxString(Box{X: box.X - extent.X, Y: box.Y - extent.Y, W: box.W, H: box.H})
+	switch child.Type {
+	case "ImageObject":
+		child.ImageObject.ID, child.ImageObject.Boundary = childID, shifted
+	case "PathObject":
+		child.PathObject.ID, child.PathObject.Boundary = childID, shifted
+	case "TextObject":
+		child.TextObject.ID, child.TextObject.Boundary = childID, shifted
+	}
 	var data []byte
 	if origin == nil {
 		data, err = editorObjectXML(child)
@@ -659,10 +1030,10 @@ func (e *Editor) transformImageResource(object GraphicObject, matrix Matrix, ori
 	if err != nil {
 		return GraphicObject{}, err
 	}
-	resource.states = map[string]editorCompositeState{child.ImageObject.ID: object.state}
+	resource.states = map[string]editorCompositeState{childID: object.state}
 	e.resources = append(e.resources, resource)
-	object = GraphicObject{Type: "CompositeObject", CompositeObject: CompositeObject{ID: object.ImageObject.ID, ResourceID: id, Boundary: editorBoxString(extent)}}
-	return transformEditorMatrix(object, matrix), nil
+	object = GraphicObject{Type: "CompositeObject", CompositeObject: CompositeObject{ID: origID, ResourceID: id, Boundary: editorBoxString(extent)}}
+	return transformEditorMatrixWithExtent(object, matrix, Box{W: extent.W, H: extent.H}), nil
 }
 
 // fitImage 按原像素比例和轴方向布局，适应使用变换后边界，填充使用逆变换后的框范围

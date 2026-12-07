@@ -1218,6 +1218,9 @@ func (e *Editor) targetGeometry(page int, paths []ObjectPath) ([]Box, bool, Box,
 // 入参: page 页面索引, paths 完整对象路径, matrix 方向变换
 // 返回: error 路径或变换错误
 func (e *Editor) orientTargets(page int, paths []ObjectPath, matrix Matrix) error {
+	if matrix == IdentityMatrix() {
+		return e.TransformTargets(page, paths, matrix)
+	}
 	bounds, err := e.TargetsBounds(page, paths)
 	if err != nil {
 		return err

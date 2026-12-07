@@ -365,6 +365,12 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		chars := []rune(t.Text())
 		var previous Point
 		hasPrevious := false
+		descent := t.Size * 0.2
+		if f, fErr := e.editorFont(t.Font); fErr == nil && f.UnitsPerEm() > 0 {
+			if _, desc, _ := f.VerticalMetrics(); desc > 0 {
+				descent = float64(desc) * t.Size / float64(f.UnitsPerEm())
+			}
+		}
 		for j, point := range points {
 			if chars[j] == '\n' {
 				continue
@@ -375,7 +381,7 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 				return result, fmt.Errorf("ambiguous text reading order")
 			}
 			previous, hasPrevious = point, true
-			result.Bounds = unionTextBox(result.Bounds, m.TransformBox(Box{X: point.X, Y: point.Y - t.Size, W: t.Size, H: t.Size}))
+			result.Bounds = unionTextBox(result.Bounds, m.TransformBox(Box{X: point.X, Y: point.Y - t.Size, W: t.Size, H: t.Size + descent}))
 		}
 		if len(p.Points) == 0 {
 			return result, fmt.Errorf("text selection has no visible characters")
@@ -406,17 +412,23 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 	})
 	for start := 0; start < len(result.Parts); {
 		first := result.Parts[start]
-		_, anchor := first.Matrix.Transform(first.points[0].X, first.points[0].Y)
-		firstSize := first.TextObject.Size * first.Matrix.d
 		end := start + 1
-		for end < len(result.Parts) {
-			part := result.Parts[end]
-			_, y := part.Matrix.Transform(part.points[0].X, part.points[0].Y)
-			partSize := part.TextObject.Size * part.Matrix.d
-			if y-anchor > selectionLineTolerance(firstSize, partSize) {
-				break
+		if !strings.Contains(first.TextObject.Text(), "\n") {
+			_, prevY := first.Matrix.Transform(first.points[0].X, first.points[0].Y)
+			prevSize := first.TextObject.Size * first.Matrix.d
+			for end < len(result.Parts) {
+				part := result.Parts[end]
+				if strings.Contains(part.TextObject.Text(), "\n") {
+					break
+				}
+				_, y := part.Matrix.Transform(part.points[0].X, part.points[0].Y)
+				partSize := part.TextObject.Size * part.Matrix.d
+				if y-prevY > selectionLineTolerance(prevSize, partSize) {
+					break
+				}
+				prevY, prevSize = y, partSize
+				end++
 			}
-			end++
 		}
 		slices.SortStableFunc(result.Parts[start:end], func(a, b TextSelectionPart) int {
 			ax, _ := a.Matrix.Transform(a.points[0].X, a.points[0].Y)
@@ -431,7 +443,8 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		})
 		start = end
 	}
-	var baseline, lastEnd, lastOrigin, previousSize, rowStart, rowEnd float64
+	var baseline, rowBaseline, lastEnd, lastOrigin, previousSize, rowStart, rowEnd float64
+	var prevMultiLine bool
 	var text strings.Builder
 	offset := 0
 	for i := range result.Parts {
@@ -440,28 +453,8 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		size := p.TextObject.Size * p.Matrix.d
 		limit := math.Max(size, previousSize)
 		rowTol := selectionLineTolerance(size, previousSize)
-		sameLine := i > 0 && math.Abs(y-baseline) <= rowTol
-		if i > 0 {
-			if y < baseline-rowTol || sameLine && (x <= lastOrigin+1e-7 || x < lastEnd-limit*0.18) {
-				return result, fmt.Errorf("text objects overlap or interleave")
-			}
-			if sameLine && x-lastEnd > limit*8 {
-				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
-			}
-			if !sameLine && (y-baseline > limit*3 || math.Abs(x-rowStart) > limit*3.5 && x >= rowEnd) {
-				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
-			}
-		}
-		if i == 0 || !sameLine {
-			rowStart = x
-			rowEnd = x
-		}
-		if i > 0 && !sameLine {
-			text.WriteByte('\n')
-			offset++
-			result.RichText.Runs[len(result.RichText.Runs)-1].Text += "\n"
-		}
-		lastOrigin, baseline = p.Matrix.Transform(p.points[len(p.points)-1].X, p.points[len(p.points)-1].Y)
+		currMultiLine := strings.Contains(p.TextObject.Text(), "\n")
+		sameLine := i > 0 && !prevMultiLine && !currMultiLine && math.Abs(y-rowBaseline) <= rowTol
 		font, err := e.editorFont(p.TextObject.Font)
 		if err != nil {
 			return result, err
@@ -480,11 +473,36 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		if scale == 0 {
 			scale = 1
 		}
-		lastEnd = lastOrigin + float64(font.GlyphAdvance(glyph))*p.TextObject.Size/float64(font.UnitsPerEm())*scale*p.Matrix.a
+		endX, endY := p.Matrix.Transform(p.points[len(p.points)-1].X, p.points[len(p.points)-1].Y)
+		partEnd := endX + float64(font.GlyphAdvance(glyph))*p.TextObject.Size/float64(font.UnitsPerEm())*scale*p.Matrix.a
+		if i > 0 {
+			if !sameLine && y < baseline-rowTol || sameLine && (x <= lastOrigin+1e-7 || x < lastEnd-limit*0.18) {
+				return result, fmt.Errorf("text objects overlap or interleave")
+			}
+			if sameLine && x-lastEnd > limit*8 {
+				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
+			}
+			if !sameLine && (y-baseline > limit*3 || math.Abs(x-rowStart) > limit*3.5 && (x >= rowEnd || partEnd <= rowStart)) {
+				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
+			}
+		}
+		if i == 0 || !sameLine {
+			rowStart = x
+			rowEnd = partEnd
+			rowBaseline = y
+		}
+		if i > 0 && !sameLine {
+			text.WriteByte('\n')
+			offset++
+			result.RichText.Runs[len(result.RichText.Runs)-1].Text += "\n"
+		}
+		lastOrigin, baseline = endX, endY
+		lastEnd = partEnd
 		if lastEnd > rowEnd {
 			rowEnd = lastEnd
 		}
 		previousSize = size
+		prevMultiLine = currMultiLine
 		value := p.TextObject.Text()
 		p.Start = offset
 		text.WriteString(value)
@@ -651,7 +669,13 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 		originX, originY := analysis.Bounds.X, analysis.Bounds.Y
 		if edit.Origin != nil && finite(edit.Origin.X) && finite(edit.Origin.Y) {
 			originX, originY = edit.Origin.X, edit.Origin.Y
-			result.Bounds.X, result.Bounds.Y = originX, originY
+		}
+		result.Bounds = Box{X: originX, Y: originY, W: math.Max(analysis.Bounds.W, layout.bounds.W), H: math.Max(layout.bounds.H, 0)}
+		if layout.bounds.W > 0 {
+			result.Bounds.W = layout.bounds.W
+		}
+		if result.Bounds.H <= 0 {
+			result.Bounds.H = analysis.Bounds.H
 		}
 		result.Text = value.Text()
 		for _, object := range layout.objects {
@@ -789,6 +813,9 @@ func (e *Editor) prepareTextSelectionEdit(edit *TextSelectionEdit) error {
 	if !finite(edit.Size) || edit.Size < 0 || !finite(edit.Width) || edit.Width < 0 {
 		return fmt.Errorf("invalid text selection dimensions")
 	}
+	if edit.Origin != nil && (!finite(edit.Origin.X) || !finite(edit.Origin.Y)) {
+		return fmt.Errorf("invalid text selection origin")
+	}
 	if edit.Color != "" {
 		if err := creationColor(&FillColor{Value: edit.Color}); err != nil {
 			return err
@@ -820,19 +847,17 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 			value.Runs[i].Format.Color = edit.Color
 		}
 	}
-	box := preview.Bounds
-	if edit.Origin != nil && finite(edit.Origin.X) && finite(edit.Origin.Y) {
+	box := preview.analysis.Bounds
+	if edit.Origin != nil {
 		box.X, box.Y = edit.Origin.X, edit.Origin.Y
 	}
 	if edit.Width != 0 {
 		box.W = edit.Width
 	}
-	oldBox := preview.Bounds
-	if edit.Origin != nil && finite(edit.Origin.X) {
-		if edit.Origin.X < oldBox.X {
-			oldBox.W += oldBox.X - edit.Origin.X
-			oldBox.X = edit.Origin.X
-		}
+	oldBox := preview.analysis.Bounds
+	if edit.Origin != nil && edit.Origin.X < oldBox.X {
+		oldBox.W += oldBox.X - edit.Origin.X
+		oldBox.X = edit.Origin.X
 	}
 	if box.W > oldBox.W {
 		oldBox.W = box.W

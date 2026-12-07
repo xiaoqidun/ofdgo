@@ -223,10 +223,8 @@ func transformCompositeOffsets(data []byte, matrix Matrix) ([]byte, error) {
 func compositeBoundary(object GraphicObject, parent Matrix, inward bool) GraphicObject {
 	matrix := parent
 	matrix.e, matrix.f = 0, 0
-	clipMatrix := parent
 	if inward {
 		matrix, _ = matrix.Invert()
-		clipMatrix, _ = parent.Invert()
 	}
 	boundary, _ := editorGeometry(object)
 	box, _ := ParseBox(boundary)
@@ -238,9 +236,6 @@ func compositeBoundary(object GraphicObject, parent Matrix, inward bool) Graphic
 		object.PathObject.Boundary = editorBoxString(box)
 	case "ImageObject":
 		object.ImageObject.Boundary = editorBoxString(box)
-	}
-	if clips := editorObjectClips(&object); *clips != nil && !(*clips).usesObjectMatrix() {
-		*clips = transformObjectClips(*clips, clipMatrix)
 	}
 	return object
 }
@@ -379,7 +374,7 @@ func (e *Editor) RotateCompositeObjectsAngle(page int, path ObjectPath, indexes 
 	if err != nil {
 		return err
 	}
-	return e.changeCompositeObjects(page, path, indexes, func(box Box) Matrix { return compositeOrientation(box, m) })
+	return e.orientCompositeObjects(page, path, indexes, m)
 }
 
 // FlipCompositeObjects 绕内部选区的可见中心镜像
@@ -390,7 +385,35 @@ func (e *Editor) FlipCompositeObjects(page int, path ObjectPath, indexes []int, 
 	if err != nil {
 		return err
 	}
-	return e.changeCompositeObjects(page, path, indexes, func(box Box) Matrix { return compositeOrientation(box, m) })
+	return e.orientCompositeObjects(page, path, indexes, m)
+}
+
+// orientCompositeObjects 校验内部选区具有可见边界后绕中心施加旋转或镜像
+// 入参: page 页面索引, path 父复合对象路径, indexes 成员序号, m 线性旋转或镜像矩阵
+// 返回: error 错误信息
+func (e *Editor) orientCompositeObjects(page int, path ObjectPath, indexes []int, m Matrix) error {
+	return e.editCompositeObjects(page, path, indexes, func(renderer *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
+		var box Box
+		for i := range nodes {
+			if !members[i].Capabilities.Transform {
+				return members[i].Capabilities.editError()
+			}
+			box = unionTextBox(box, members[i].Bounds)
+		}
+		if m == IdentityMatrix() {
+			return nil
+		}
+		if box.W <= 0 || box.H <= 0 {
+			return fmt.Errorf("composite selection has no visible bounds")
+		}
+		matrix := compositeOrientation(box, m)
+		for _, node := range nodes {
+			if err := e.transformCompositeMember(renderer, node, matrix); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ResizeCompositeObjects 按内部选区范围计算变换，图片及纯图片资源支持独立宽高，描边遵循OFD变换规则
@@ -1123,15 +1146,19 @@ func (e *Editor) transformCompositeMember(renderer *Renderer, n *editorComposite
 		object = compositeBoundary(object, n.parent, true)
 	}
 	local := inverse.Multiply(matrix).Multiply(n.parent)
-	if object.Type == "ImageObject" && imageTransformNeedsContainer(object.ImageObject, local) {
+	if objectNeedsContainerTransform(object, local, renderer) {
 		object.state = n.states[editorObjectID(object)]
 		origin := &editorObjectOrigin{data: n.data, node: n.node, object: n.object}
-		object, err = e.transformImageResource(object, local, origin, renderer)
+		object, err = e.transformObjectResource(object, local, origin, renderer)
 		if err != nil {
 			return err
 		}
 	} else {
-		object = transformEditorMatrix(object, local)
+		var unitExtent Box
+		if object.Type == "CompositeObject" && n.ref != nil && n.ref.unit != nil && n.ref.unit.Width > 0 && n.ref.unit.Height > 0 {
+			unitExtent = Box{W: n.ref.unit.Width, H: n.ref.unit.Height}
+		}
+		object = transformEditorMatrixWithExtent(object, local, unitExtent)
 	}
 	if basic && object.Type == n.object.Type && !n.boundaryInCTM {
 		object = compositeBoundary(object, n.parent, false)

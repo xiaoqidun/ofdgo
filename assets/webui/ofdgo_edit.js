@@ -646,10 +646,8 @@ export class CanvasEditor {
 				const topY = b * (box.x + box.width / 2) + d * box.y + f;
 				const nyLen = Math.hypot(c, d) || 1;
 				const ux = -c / nyLen, uy = -d / nyLen;
-				const surfaceScale = Number.parseFloat(getComputedStyle(item.surface).getPropertyValue("--surface-scale")) || 1;
-				const stem = 22 / (PX_PER_MM * surfaceScale);
-				handle.style.left = `${(topX - bounds.x) * scale * PX_PER_MM + ux * stem * PX_PER_MM}px`;
-				handle.style.top = `${(topY - bounds.y) * scale * PX_PER_MM + uy * stem * PX_PER_MM}px`;
+				handle.style.left = `calc(${(topX - bounds.x) * scale * PX_PER_MM}px + ${ux * 22}px / var(--surface-scale, 1))`;
+				handle.style.top = `calc(${(topY - bounds.y) * scale * PX_PER_MM}px + ${uy * 22}px / var(--surface-scale, 1))`;
 				handle.style.setProperty("--rotate-stem", `${Math.atan2(uy, ux) * 180 / Math.PI + 90}deg`);
 				continue;
 			}
@@ -1613,7 +1611,7 @@ export class CanvasEditor {
 	editText(item, face, source = null, rich = null, faces = null) {
 		this.cancel();
 		this.closeText();
-		if (!item.selectionIDs) this.select(item);
+		if (!item.selectionIDs || item.paragraphIDs) this.select(item);
 		for (const face of faces?.values() || []) document.fonts.add(face);
 		document.fonts.add(face);
 		const input = document.createElement("div");
@@ -1643,7 +1641,8 @@ export class CanvasEditor {
 			letterSpacing: `${(item.letterSpacing || 0) * PX_PER_MM}px`,
 			textIndent: `${(item.firstLineIndent || 0) * PX_PER_MM}px`,
 		});
-		this.input = { input, item, face, faces, frame, source: Boolean(source), fontChoice: item.fontChoice };
+		const hiddenMembers = item.selectionIDs || item.paragraphIDs ? [...(item.items || [])] : [];
+		this.input = { input, item, face, faces, frame, source: Boolean(source), fontChoice: item.fontChoice, hiddenMembers };
 		const editing = this.input;
 		if (rich) editing.rich = new RichTextSession(this, rich.model, rich.faces, rich.fonts, rich.resources);
 		if (source) {
@@ -1653,7 +1652,7 @@ export class CanvasEditor {
 		if (source) editing.history = { entries: [{ value: item.text, face, fontChoice: item.fontChoice }], index: 0 };
 		item.artwork?.classList.add("edit-text-source");
 		item.node.classList.add("edit-text-source");
-		for (const member of item.selectionIDs ? item.items : []) {
+		for (const member of hiddenMembers) {
 			member.artwork?.classList.add("edit-text-source");
 			member.node.classList.add("edit-text-source");
 		}
@@ -2157,7 +2156,7 @@ export class CanvasEditor {
 			editing.input.remove();
 			editing.item.artwork?.classList.remove("edit-text-source");
 			editing.item.node.classList.remove("edit-text-source");
-			for (const member of editing.item.selectionIDs ? editing.item.items : []) {
+			for (const member of editing.hiddenMembers || []) {
 				member.artwork?.classList.remove("edit-text-source");
 				member.node.classList.remove("edit-text-source");
 			}
@@ -2387,7 +2386,7 @@ export function reshapeFrame(frame, dx, dy, handle, shift) {
 
 export function canEditObject(item, capability) {
 	if (!item) return false;
-	const objects = item.selectionIDs ? [item] : item.items || [item];
+	const objects = item.selectionIDs || item.paragraphIDs ? [item] : item.items || [item];
 	return objects.every(object => Boolean(object.capabilities?.[capability] || capability === "move" && object.capabilities?.transform));
 }
 
@@ -2415,7 +2414,7 @@ export function objectEditReason(item) {
 }
 
 export function selectedText(item) {
-	if (item?.selectionIDs) return item;
+	if (item?.selectionIDs || item?.paragraphIDs) return item;
 	if (!item?.items) return item?.type === "TextObject" ? item : null;
 	if (!item.items.every(member => member.type === "TextObject")) return null;
 	const text = { ...item, type: "TextObject" };

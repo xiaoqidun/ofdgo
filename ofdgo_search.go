@@ -520,6 +520,9 @@ func (c *PageTextCache) SearchEach(ctx context.Context, index int, query string,
 // 入参: ctx 取消上下文, index 页面索引, query 搜索文字, options 搜索选项, visit 匹配访问函数
 // 返回: bool 是否命中页面缓存, error 取消、正则或访问错误
 func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, query string, options SearchOptions, visit func(TextMatch) error) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	entry, ok := c.cache.get(index)
 	if !ok {
 		return false, ctx.Err()
@@ -552,6 +555,9 @@ func (p *TextSearchIndex) SearchEach(ctx context.Context, query string, visit fu
 // 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数
 // 返回: error 取消、正则或访问错误
 func (p *TextSearchIndex) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	compiled, err := compileSearchQuery(query, options)
 	if err != nil || compiled == nil {
 		return err
@@ -621,6 +627,9 @@ func (p *PageText) SearchEach(ctx context.Context, query string, visit func(Text
 // 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数，可返回错误停止
 // 返回: error 取消、正则或访问错误
 func (p *PageText) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -700,6 +709,9 @@ func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int,
 // 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
 // 返回: error 正则、页面提取、取消或访问错误
 func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, options SearchOptions, visit func(int, TextMatch) error, indices ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1137,13 +1149,6 @@ func isWholeWordMatch(runes []rune, start, end int) bool {
 	return true
 }
 
-// isASCIIWordRune 判断字符是否为ASCII字母或数字
-// 入参: r 字符
-// 返回: bool 是否为ASCII词符
-func isASCIIWordRune(r rune) bool {
-	return r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z'
-}
-
 // searchCompiled 使用预编译查询条件执行页面搜索
 // 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
 // 返回: error 取消或访问错误
@@ -1202,29 +1207,55 @@ func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
 	return result, ctx.Err()
 }
 
-// buildCrossLineStream 按阅读顺序拼接页面全部行段构建跨行匹配流
-// 入参: useNewline 行间是否插入显式换行符
+// buildCrossLineStream 按阅读顺序与几何分行语义拼接页面文本构建跨行匹配流
+// 入参: preserveNewlines 真实换行处是否保留换行符, queryHasSpace 字面查询是否包含空格
 // 返回: crossLineStream 跨行文本流
-func (p *TextSearchIndex) buildCrossLineStream(useNewline bool) crossLineStream {
+func (p *TextSearchIndex) buildCrossLineStream(preserveNewlines, queryHasSpace bool) crossLineStream {
 	var rawBuf, foldedBuf strings.Builder
 	var runes []rune
 	var sources []crossLineChar
+	appendSep := func(ch byte) {
+		rawBuf.WriteByte(ch)
+		foldedBuf.WriteByte(ch)
+		runes = append(runes, rune(ch))
+		sources = append(sources, crossLineChar{run: -1})
+	}
+	isNonCJKWord := func(r rune) bool {
+		return !isCJKTextRune(r) && (unicode.IsLetter(r) || unicode.IsDigit(r))
+	}
+	isWesternPunct := func(r rune) bool {
+		switch r {
+		case ',', ';', ':', '.', ')', ']', '!', '?':
+			return true
+		}
+		return false
+	}
 	for gi, group := range p.groups {
 		if gi > 0 && len(runes) > 0 && len(group.runes) > 0 {
+			prevGroup := p.groups[gi-1]
+			prevRun := p.runs[prevGroup.last-1]
+			currRun := p.runs[group.first]
+			sep := textRunSeparator(prevRun.Text, extractTextRunGeometry(prevRun), currRun.Text, extractTextRunGeometry(currRun))
 			prev := runes[len(runes)-1]
 			next := group.runes[0]
-			if useNewline {
-				if prev != '\n' {
-					rawBuf.WriteByte('\n')
-					foldedBuf.WriteByte('\n')
-					runes = append(runes, '\n')
-					sources = append(sources, crossLineChar{run: -1})
+			if sep == " " {
+				if !unicode.IsSpace(prev) && !unicode.IsSpace(next) {
+					appendSep(' ')
 				}
-			} else if !unicode.IsSpace(prev) && !unicode.IsSpace(next) && isASCIIWordRune(prev) && isASCIIWordRune(next) {
-				rawBuf.WriteByte(' ')
-				foldedBuf.WriteByte(' ')
-				runes = append(runes, ' ')
-				sources = append(sources, crossLineChar{run: -1})
+			} else if sep == "\n" {
+				if preserveNewlines {
+					if prev != '\n' {
+						appendSep('\n')
+					}
+				} else if !unicode.IsSpace(prev) && !unicode.IsSpace(next) {
+					needSpace := (isNonCJKWord(prev) || isWesternPunct(prev)) && isNonCJKWord(next)
+					if !needSpace && queryHasSpace && (isCJKTextRune(prev) && isNonCJKWord(next) || isNonCJKWord(prev) && isCJKTextRune(next)) {
+						needSpace = true
+					}
+					if needSpace {
+						appendSep(' ')
+					}
+				}
 			}
 		}
 		for idx := group.first; idx < group.last; idx++ {
@@ -1270,8 +1301,9 @@ func (p *TextSearchIndex) searchCompiled(ctx context.Context, compiled *compiled
 // 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
 // 返回: error 取消或访问错误
 func (p *TextSearchIndex) searchCrossLine(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
-	useNewline := strings.Contains(compiled.raw, "\n") || compiled.options.Regex && strings.Contains(compiled.raw, `\n`)
-	stream := p.buildCrossLineStream(useNewline)
+	preserveNewlines := compiled.options.Regex || strings.Contains(compiled.raw, "\n")
+	queryHasSpace := !compiled.options.Regex && strings.ContainsRune(compiled.raw, ' ')
+	stream := p.buildCrossLineStream(preserveNewlines, queryHasSpace)
 	if len(stream.runes) == 0 {
 		return ctx.Err()
 	}
@@ -1293,6 +1325,28 @@ func (p *TextSearchIndex) searchCrossLine(ctx context.Context, compiled *compile
 // 返回: error 取消或回调错误
 func (p *TextSearchIndex) searchBuffer(ctx context.Context, text string, runes []rune, compiled *compiledSearchQuery, emit func(start, end int) error) error {
 	if compiled.options.Regex {
+		hasStartAnchor := strings.Contains(compiled.raw, "^") || strings.Contains(compiled.raw, `\A`)
+		if !compiled.options.WholeWord || hasStartAnchor {
+			locs := compiled.re.FindAllStringIndex(text, -1)
+			prevByte, codeOffset := 0, 0
+			for _, loc := range locs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if loc[0] == loc[1] {
+					continue
+				}
+				start := codeOffset + utf8.RuneCountInString(text[prevByte:loc[0]])
+				end := start + utf8.RuneCountInString(text[loc[0]:loc[1]])
+				prevByte, codeOffset = loc[1], end
+				if !compiled.options.WholeWord || isWholeWordMatch(runes, start, end) {
+					if err := emit(start, end); err != nil {
+						return err
+					}
+				}
+			}
+			return ctx.Err()
+		}
 		codeOffset := 0
 		for offset := 0; offset < len(text); {
 			if err := ctx.Err(); err != nil {
@@ -1315,13 +1369,20 @@ func (p *TextSearchIndex) searchBuffer(ctx context.Context, text string, runes [
 				continue
 			}
 			end := start + utf8.RuneCountInString(text[matchStartByte:matchEndByte])
-			if !compiled.options.WholeWord || isWholeWordMatch(runes, start, end) {
+			if isWholeWordMatch(runes, start, end) {
 				if err := emit(start, end); err != nil {
 					return err
 				}
+				offset = matchEndByte
+				codeOffset = end
+			} else {
+				_, w := utf8.DecodeRuneInString(text[matchStartByte:])
+				if w <= 0 {
+					break
+				}
+				offset = matchStartByte + w
+				codeOffset = start + 1
 			}
-			offset = matchEndByte
-			codeOffset = end
 		}
 		return ctx.Err()
 	}
@@ -1337,15 +1398,22 @@ func (p *TextSearchIndex) searchBuffer(ctx context.Context, text string, runes [
 			break
 		}
 		start := codeOffset + utf8.RuneCountInString(text[offset:offset+found])
-		offset += found
+		matchByte := offset + found
 		end := start + length
 		if !compiled.options.WholeWord || isWholeWordMatch(runes, start, end) {
 			if err := emit(start, end); err != nil {
 				return err
 			}
+			offset = matchByte + len(query)
+			codeOffset = end
+		} else {
+			_, w := utf8.DecodeRuneInString(text[matchByte:])
+			if w <= 0 {
+				break
+			}
+			offset = matchByte + w
+			codeOffset = start + 1
 		}
-		offset += len(query)
-		codeOffset = end
 	}
 	return ctx.Err()
 }

@@ -468,16 +468,43 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 			if err != nil {
 				return err
 			}
-			bounds := matrix.TransformBox(box)
-			if !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W < 0 || bounds.H < 0 {
-				return fmt.Errorf("annotation transform exceeds finite range")
-			}
 			path := ObjectPath{Annotation: id}
 			reader, _, _, members, err := edit.compositeScope(page, path)
 			if err != nil {
 				return err
 			}
 			reader.Close()
+			bounds := matrix.TransformBox(box)
+			if len(members) > 0 {
+				var pts []Point
+				allTight := true
+				for _, m := range members {
+					rawB, rawCTM := editorGeometry(m.object)
+					mb, parseErr := ParseBox(rawB)
+					if parseErr != nil || mb.W <= 0 || mb.H <= 0 {
+						allTight = false
+						break
+					}
+					mCTM := NewMatrix(rawCTM)
+					if m.object.Type == "ImageObject" && rawCTM == "" {
+						mCTM = Matrix{a: mb.W, d: mb.H}
+					}
+					var unitExtent Box
+					if m.object.Type == "CompositeObject" && m.ref != nil && m.ref.unit != nil && m.ref.unit.Width > 0 && m.ref.unit.Height > 0 {
+						unitExtent = Box{W: m.ref.unit.Width, H: m.ref.unit.Height}
+					}
+					tb, _ := tightTransformedBounds(m.object, mb, mCTM, matrix.Multiply(m.parent), unitExtent)
+					pts = append(pts, Point{tb.X, tb.Y}, Point{tb.X + tb.W, tb.Y + tb.H})
+				}
+				if allTight && len(pts) > 0 {
+					if tight, ok := pointsBounds(pts); ok && tight.W > 0 && tight.H > 0 {
+						bounds = tight
+					}
+				}
+			}
+			if !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W < 0 || bounds.H < 0 {
+				return fmt.Errorf("annotation transform exceeds finite range")
+			}
 			indexes := make([]int, len(members))
 			for i := range indexes {
 				indexes[i] = i

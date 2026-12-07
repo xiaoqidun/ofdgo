@@ -1230,7 +1230,7 @@ func (e *Editor) annotationScope(page int, path ObjectPath) (*Reader, *Renderer,
 	}
 	renderer := e.newRenderer(reader)
 	renderer.bindPageResources(content)
-	root.parent, root.visible = IdentityMatrix(), true
+	root.parent, root.visible, root.boundaryInCTM = IdentityMatrix(), true, true
 	scope := root
 	for depth := 0; ; depth++ {
 		members, loadErr := e.compositeMembers(scope, reader, renderer, make(map[string]bool))

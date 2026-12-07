@@ -20,12 +20,15 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	_ "image/jpeg"
 	"image/png"
 	"math"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
 // VisualSealOptions 描述纯Go高清透明可视印章生成参数
@@ -56,13 +59,16 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported visual seal style %q", style)
 	}
 	dpi := options.DPI
-	if dpi <= 0 {
+	if dpi == 0 {
 		dpi = 300
 	}
-	if dpi < 72 || dpi > 600 {
+	if !finite(dpi) || dpi < 72 || dpi > 600 {
 		return nil, fmt.Errorf("seal dpi %.1f out of range", dpi)
 	}
 	wMM, hMM := options.WidthMM, options.HeightMM
+	if !finite(wMM) || !finite(hMM) || wMM < 0 || hMM < 0 {
+		return nil, fmt.Errorf("seal size %.1fx%.1fmm out of range", wMM, hMM)
+	}
 	switch style {
 	case "round":
 		if wMM <= 0 {
@@ -92,11 +98,10 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 	if wMM < 8 || wMM > 200 || hMM < 8 || hMM > 200 {
 		return nil, fmt.Errorf("seal size %.1fx%.1fmm out of range", wMM, hMM)
 	}
-	colorRGB := strings.TrimSpace(options.Color)
-	if colorRGB == "" {
-		colorRGB = "214 29 36"
+	rgba, err := parseVisualSealColor(options.Color)
+	if err != nil {
+		return nil, err
 	}
-	rgba := parseRGBString(colorRGB, color.NRGBA{R: 214, G: 29, B: 36, A: 255})
 	sealColor := gfxgo.FromPremulRGBA(color.RGBA{R: rgba.R, G: rgba.G, B: rgba.B, A: 255})
 	whiteColor := gfxgo.White
 	var font FontOutlines
@@ -108,6 +113,9 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 		if fo, ok := fm.(FontOutlines); ok {
 			font = fo
 		}
+	}
+	if err := validateVisualSealText(style, options, font); err != nil {
+		return nil, err
 	}
 	scale := dpi / 25.4
 	pxW := max(16, int(math.Ceil(wMM*scale)))
@@ -139,24 +147,29 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// RemoveWhiteBackground 将签名照片或浅色底图的白色背景平滑转为透明Alpha并保留深色墨迹，输出透明PNG
-// 入参: data 原图字节（PNG/JPEG）, threshold 白色亮度阈值（0时默认225）
+// RemoveWhiteBackground 将签名照片或浅色底图的白色背景平滑转为透明Alpha并反混合去白边，输出透明PNG
+// 入参: data 原图字节（PNG/JPEG/BMP/WebP/TIFF）, threshold 白色亮度阈值（0时默认225）
 // 返回: []byte 透明底PNG字节, error 解码或编码错误
 func RemoveWhiteBackground(data []byte, threshold uint8) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("empty image data")
 	}
-	src, _, err := image.Decode(bytes.NewReader(data))
+	src, _, err := baseimage.DecodeContext(context.Background(), data)
 	if err != nil {
 		return nil, err
 	}
 	th := float64(threshold)
-	if th <= 0 {
+	if threshold == 0 {
 		th = 225
 	}
-	low := math.Max(0, th-65)
+	whiteDist := 255.0 - th
+	solidDist := math.Min(255.0, whiteDist+65.0)
+	span := math.Max(1.0, solidDist-whiteDist)
 	bounds := src.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("empty image dimensions")
+	}
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -164,19 +177,30 @@ func RemoveWhiteBackground(data []byte, threshold uint8) ([]byte, error) {
 			if c.A == 0 {
 				continue
 			}
-			lum := 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
-			maxC := float64(max(c.R, max(c.G, c.B)))
 			minC := float64(min(c.R, min(c.G, c.B)))
-			chroma := maxC - minC
-			if lum >= th && chroma < 30 {
+			dist := 255.0 - minC
+			if dist <= whiteDist {
 				continue
 			}
-			alpha := float64(c.A)
-			if lum > low && chroma < 40 {
-				factor := (th - lum) / math.Max(1, th-low)
-				alpha = math.Round(alpha * math.Max(0, math.Min(1, factor)))
+			factor := 1.0
+			r, g, b := float64(c.R), float64(c.G), float64(c.B)
+			if dist < solidDist {
+				t := (dist - whiteDist) / span
+				factor = t * t * (3.0 - 2.0*t)
+				if factor <= 0 {
+					continue
+				}
+				inv := 1.0 / factor
+				bg := 255.0 * (1.0 - factor)
+				r = math.Max(0, math.Min(255, (r-bg)*inv))
+				g = math.Max(0, math.Min(255, (g-bg)*inv))
+				b = math.Max(0, math.Min(255, (b-bg)*inv))
 			}
-			dst.SetNRGBA(x, y, color.NRGBA{R: c.R, G: c.G, B: c.B, A: uint8(alpha)})
+			alpha := math.Round(float64(c.A) * factor)
+			if alpha <= 0 {
+				continue
+			}
+			dst.SetNRGBA(x, y, color.NRGBA{R: uint8(math.Round(r)), G: uint8(math.Round(g)), B: uint8(math.Round(b)), A: uint8(min(255, int(alpha)))})
 		}
 	}
 	var buf bytes.Buffer
@@ -186,18 +210,138 @@ func RemoveWhiteBackground(data []byte, threshold uint8) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// parseVisualSealColor 解析印章颜色字符串（支持空值默认红、#RGB/#RRGGBB或空格分隔RGB）
+// 入参: raw 颜色字符串
+// 返回: color.NRGBA 解析结果, error 非法颜色错误
+func parseVisualSealColor(raw string) (color.NRGBA, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return color.NRGBA{R: 214, G: 29, B: 36, A: 255}, nil
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		hex := trimmed[1:]
+		if len(hex) == 3 {
+			hex = string([]byte{hex[0], hex[0], hex[1], hex[1], hex[2], hex[2]})
+		}
+		if len(hex) != 6 {
+			return color.NRGBA{}, fmt.Errorf("invalid visual seal color %q", raw)
+		}
+		v, err := strconv.ParseUint(hex, 16, 32)
+		if err != nil {
+			return color.NRGBA{}, fmt.Errorf("invalid visual seal color %q", raw)
+		}
+		return color.NRGBA{R: uint8(v >> 16), G: uint8((v >> 8) & 0xFF), B: uint8(v & 0xFF), A: 255}, nil
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) != 3 {
+		return color.NRGBA{}, fmt.Errorf("invalid visual seal color %q", raw)
+	}
+	var ch [3]uint8
+	for i, f := range fields {
+		v, err := strconv.ParseFloat(f, 64)
+		if err != nil || !finite(v) || v < 0 || v > 255 {
+			return color.NRGBA{}, fmt.Errorf("invalid visual seal color %q", raw)
+		}
+		ch[i] = uint8(math.Round(v))
+	}
+	return color.NRGBA{R: ch[0], G: ch[1], B: ch[2], A: 255}, nil
+}
+
+// validateVisualSealText 校验印章文本编码、字体可用性与字形完整性，纯边框无文字场景直接放行
+// 入参: style 规整后的印章样式, options 印章选项, font 可选字体轮廓接口
+// 返回: error 编码、缺失字体或缺字错误
+func validateVisualSealText(style string, options VisualSealOptions, font FontOutlines) error {
+	var parts []string
+	switch style {
+	case "square":
+		title := strings.TrimSpace(options.Title)
+		if title != "" {
+			parts = append(parts, string(formatSquareSealChars(title)))
+		}
+	default:
+		for _, text := range []string{options.Title, options.SubTitle, options.Code} {
+			if trimmed := strings.TrimSpace(text); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	for _, part := range parts {
+		if !utf8.ValidString(part) || strings.ContainsAny(part, "\r\n\t") {
+			return fmt.Errorf("visual seal text contains unsupported control characters")
+		}
+	}
+	if font == nil {
+		return fmt.Errorf("visual seal text requires a font")
+	}
+	var missing []rune
+	seen := make(map[rune]bool)
+	for _, part := range parts {
+		for _, r := range part {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			if font.GlyphIndex(r) == 0 && !seen[r] {
+				seen[r] = true
+				missing = append(missing, r)
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return &MissingGlyphError{Characters: string(missing)}
+	}
+	return nil
+}
+
+// formatSquareSealChars 对纯汉字二字或非印结尾三字私章自动补齐四字印文，不篡改非汉字或以印结尾三字原名
+// 入参: title 去除首尾空白后的印文
+// 返回: []rune 最终排布字符序列
+func formatSquareSealChars(title string) []rune {
+	chars := []rune(title)
+	if len(chars) == 0 || !allHanRunes(chars) {
+		return chars
+	}
+	if len(chars) == 2 {
+		return append(chars, '之', '印')
+	}
+	if len(chars) == 3 && chars[2] != '印' {
+		return append(chars, '印')
+	}
+	return chars
+}
+
+// allHanRunes 判断字符序列是否全部为汉字
+// 入参: chars 字符序列
+// 返回: bool 是否全为汉字
+func allHanRunes(chars []rune) bool {
+	for _, r := range chars {
+		if !unicode.Is(unicode.Han, r) {
+			return false
+		}
+	}
+	return len(chars) > 0
+}
+
 // drawRoundSeal 绘制标准圆形公章（双环、居中五角星、上弧标题、居中副标与下弧防伪码）
 // 入参: rec 矢量录制器, pxScale 像素缩放矩阵, w 宽度mm, h 高度mm, col 印章色, font 可选字体, options 印章选项
 func drawRoundSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col gfxgo.Color, font FontOutlines, options VisualSealOptions) {
 	cx, cy := w/2, h/2
 	half := math.Min(w, h) / 2
-	strokeW := math.Max(0.9, half*0.06)
-	r := half - strokeW/2 - 0.35
-	innerR := r - strokeW/2 - 0.75
+	strokeW := math.Min(half*0.18, math.Max(0.45, half*0.06))
+	if half >= 12 {
+		strokeW = math.Max(0.9, half*0.06)
+	}
+	outerPad := math.Min(0.35, half*0.04)
+	ringGap := math.Min(0.75, half*0.09)
+	r := half - strokeW/2 - outerPad
+	innerR := math.Max(half*0.55, r-strokeW/2-ringGap)
+	innerStroke := math.Min(0.28, half*0.03)
 	paint := gfxgo.Solid(col)
 	rec.SetMatrix(pxScale)
 	rec.Stroke(sealEllipsePath(cx, cy, r, r), gfxgo.StrokeStyle{Width: strokeW, Join: gfxgo.JoinRound, Cap: gfxgo.CapRound}, paint)
-	rec.Stroke(sealEllipsePath(cx, cy, innerR, innerR), gfxgo.StrokeStyle{Width: 0.28, Join: gfxgo.JoinRound, Cap: gfxgo.CapRound}, paint)
+	rec.Stroke(sealEllipsePath(cx, cy, innerR, innerR), gfxgo.StrokeStyle{Width: innerStroke, Join: gfxgo.JoinRound, Cap: gfxgo.CapRound}, paint)
 	starOuter := innerR * 0.31
 	rec.Fill(sealStarPath(cx, cy, starOuter, starOuter*0.382), gfxgo.FillNonZero, paint)
 	if font == nil {
@@ -205,17 +349,19 @@ func drawRoundSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col 
 	}
 	title := []rune(strings.TrimSpace(options.Title))
 	if len(title) > 0 {
-		fontSize := math.Min(4.6, math.Max(2.4, innerR*0.24))
-		arcR := innerR - fontSize*0.58 - 1.1
+		fontSize := math.Min(4.6, math.Max(1.0, innerR*0.24))
+		arcPad := math.Min(1.1, innerR*0.12)
+		arcR := math.Max(innerR*0.42, innerR-fontSize*0.58-arcPad)
 		drawArcText(rec, pxScale, font, title, cx, cy, arcR, arcR, -math.Pi/2, math.Pi*1.28, fontSize, 0.18, false, paint)
 	}
 	if sub := strings.TrimSpace(options.SubTitle); sub != "" {
-		subSize := math.Min(3.6, math.Max(2.0, innerR*0.185))
+		subSize := math.Min(3.6, math.Max(0.9, innerR*0.185))
 		drawCenteredLine(rec, pxScale, font, sub, cx, cy+innerR*0.48, innerR*1.05, subSize, paint)
 	}
 	if code := []rune(strings.TrimSpace(options.Code)); len(code) > 0 {
-		codeSize := math.Min(2.2, math.Max(1.4, innerR*0.115))
-		codeR := innerR - codeSize*0.58 - 0.9
+		codeSize := math.Min(2.2, math.Max(0.8, innerR*0.115))
+		codePad := math.Min(0.9, innerR*0.10)
+		codeR := math.Max(innerR*0.42, innerR-codeSize*0.58-codePad)
 		drawArcText(rec, pxScale, font, code, cx, cy, codeR, codeR, math.Pi/2, math.Pi*0.78, codeSize, 0.12, true, paint)
 	}
 }
@@ -224,34 +370,40 @@ func drawRoundSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col 
 // 入参: rec 矢量录制器, pxScale 像素缩放矩阵, w 宽度mm, h 高度mm, col 印章色, font 可选字体, options 印章选项
 func drawOvalSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col gfxgo.Color, font FontOutlines, options VisualSealOptions) {
 	cx, cy := w/2, h/2
-	strokeW := 1.0
-	rx, ry := w/2-strokeW/2-0.35, h/2-strokeW/2-0.35
-	irx, iry := rx-1.15, ry-1.15
+	minHalf := math.Min(w, h) / 2
+	strokeW := math.Min(1.0, math.Max(0.4, minHalf*0.12))
+	outerPad := math.Min(0.35, minHalf*0.04)
+	ringGap := math.Min(1.15, minHalf*0.16)
+	rx, ry := w/2-strokeW/2-outerPad, h/2-strokeW/2-outerPad
+	irx, iry := math.Max(w*0.28, rx-ringGap), math.Max(h*0.28, ry-ringGap)
+	innerStroke := math.Min(0.25, minHalf*0.03)
 	paint := gfxgo.Solid(col)
 	rec.SetMatrix(pxScale)
 	rec.Stroke(sealEllipsePath(cx, cy, rx, ry), gfxgo.StrokeStyle{Width: strokeW, Join: gfxgo.JoinRound, Cap: gfxgo.CapRound}, paint)
-	rec.Stroke(sealEllipsePath(cx, cy, irx, iry), gfxgo.StrokeStyle{Width: 0.25, Join: gfxgo.JoinRound, Cap: gfxgo.CapRound}, paint)
+	rec.Stroke(sealEllipsePath(cx, cy, irx, iry), gfxgo.StrokeStyle{Width: innerStroke, Join: gfxgo.JoinRound, Cap: gfxgo.CapRound}, paint)
 	if font == nil {
 		return
 	}
 	title := []rune(strings.TrimSpace(options.Title))
 	if len(title) > 0 {
-		fontSize := math.Min(3.6, math.Max(2.0, iry*0.25))
-		arx, ary := irx-fontSize*0.58-0.9, iry-fontSize*0.58-0.9
+		fontSize := math.Min(3.6, math.Max(0.9, iry*0.25))
+		pad := math.Min(0.9, iry*0.12)
+		arx, ary := math.Max(irx*0.42, irx-fontSize*0.58-pad), math.Max(iry*0.42, iry-fontSize*0.58-pad)
 		drawArcText(rec, pxScale, font, title, cx, cy, arx, ary, -math.Pi/2, math.Pi*1.15, fontSize, 0.16, false, paint)
 	}
 	if code := strings.TrimSpace(options.Code); code != "" {
-		drawCenteredLine(rec, pxScale, font, code, cx, cy+0.4, irx*1.45, math.Min(2.8, iry*0.19), paint)
+		drawCenteredLine(rec, pxScale, font, code, cx, cy+math.Min(0.4, iry*0.06), irx*1.45, math.Min(2.8, math.Max(0.8, iry*0.19)), paint)
 	}
 	if sub := strings.TrimSpace(options.SubTitle); sub != "" {
-		drawCenteredLine(rec, pxScale, font, sub, cx, cy+iry*0.48, irx*1.25, math.Min(3.2, iry*0.23), paint)
+		drawCenteredLine(rec, pxScale, font, sub, cx, cy+iry*0.48, irx*1.25, math.Min(3.2, math.Max(0.8, iry*0.23)), paint)
 	}
 }
 
 // drawSquareSeal 绘制方形私章或法人章（支持朱文阳刻与白文阴刻）
 // 入参: rec 矢量录制器, pxScale 像素缩放矩阵, w 宽度mm, h 高度mm, col 印章色, white 阴刻字色, font 可选字体, options 印章选项
 func drawSquareSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col, white gfxgo.Color, font FontOutlines, options VisualSealOptions) {
-	pad := 0.8
+	side := math.Min(w, h)
+	pad := math.Min(0.8, side*0.06)
 	var outer gfxgo.PathBuilder
 	outer.AddRect(gfxgo.RectXYWH(pad, pad, w-pad*2, h-pad*2))
 	paint := gfxgo.Solid(col)
@@ -261,26 +413,21 @@ func drawSquareSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col
 		rec.Fill(outer.Build(), gfxgo.FillNonZero, paint)
 		textPaint = gfxgo.Solid(white)
 	} else {
-		rec.Stroke(outer.Build(), gfxgo.StrokeStyle{Width: math.Max(0.85, w*0.055), Join: gfxgo.JoinMiter, Cap: gfxgo.CapSquare}, paint)
+		strokeW := math.Min(side*0.12, math.Max(0.45, side*0.055))
+		if side >= 16 {
+			strokeW = math.Max(0.85, side*0.055)
+		}
+		rec.Stroke(outer.Build(), gfxgo.StrokeStyle{Width: strokeW, Join: gfxgo.JoinMiter, Cap: gfxgo.CapSquare}, paint)
 	}
 	if font == nil {
 		return
 	}
-	chars := []rune(strings.TrimSpace(options.Title))
+	chars := formatSquareSealChars(strings.TrimSpace(options.Title))
 	if len(chars) == 0 {
 		return
 	}
-	if len(chars) == 2 {
-		chars = append(chars, '之', '印')
-	} else if len(chars) == 3 {
-		if chars[2] == '印' {
-			chars = []rune{chars[0], chars[1], '之', '印'}
-		} else {
-			chars = append(chars, '印')
-		}
-	}
-	inner := math.Min(w, h) - pad*2 - 3.2
-	if len(chars) == 4 {
+	inner := math.Max(side*0.55, side-pad*2-math.Min(3.2, side*0.16))
+	if len(chars) == 4 && allHanRunes(chars) {
 		cell := inner / 2
 		size := cell * 0.82
 		coords := [4][2]float64{
@@ -300,23 +447,29 @@ func drawSquareSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col
 // drawBusinessSeal 绘制带双线外框、主标题与副标/日期的业务审批章
 // 入参: rec 矢量录制器, pxScale 像素缩放矩阵, w 宽度mm, h 高度mm, col 印章色, font 可选字体, options 印章选项
 func drawBusinessSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, col gfxgo.Color, font FontOutlines, options VisualSealOptions) {
+	minSide := math.Min(w, h)
+	outerPad := math.Min(0.8, minSide*0.07)
+	innerPad := math.Min(1.9, minSide*0.16)
+	outerW := math.Min(0.85, minSide*0.08)
+	innerW := math.Min(0.25, minSide*0.025)
 	paint := gfxgo.Solid(col)
 	rec.SetMatrix(pxScale)
 	var b1, b2 gfxgo.PathBuilder
-	b1.AddRect(gfxgo.RectXYWH(0.8, 0.8, w-1.6, h-1.6))
-	b2.AddRect(gfxgo.RectXYWH(1.9, 1.9, w-3.8, h-3.8))
-	rec.Stroke(b1.Build(), gfxgo.StrokeStyle{Width: 0.85, Join: gfxgo.JoinMiter, Cap: gfxgo.CapSquare}, paint)
-	rec.Stroke(b2.Build(), gfxgo.StrokeStyle{Width: 0.25, Join: gfxgo.JoinMiter, Cap: gfxgo.CapSquare}, paint)
+	b1.AddRect(gfxgo.RectXYWH(outerPad, outerPad, w-outerPad*2, h-outerPad*2))
+	b2.AddRect(gfxgo.RectXYWH(innerPad, innerPad, w-innerPad*2, h-innerPad*2))
+	rec.Stroke(b1.Build(), gfxgo.StrokeStyle{Width: outerW, Join: gfxgo.JoinMiter, Cap: gfxgo.CapSquare}, paint)
+	rec.Stroke(b2.Build(), gfxgo.StrokeStyle{Width: innerW, Join: gfxgo.JoinMiter, Cap: gfxgo.CapSquare}, paint)
 	sepY := h * 0.56
 	var sep gfxgo.PathBuilder
-	sep.MoveTo(gfxgo.Pt(1.9, sepY))
-	sep.LineTo(gfxgo.Pt(w-1.9, sepY))
-	rec.Stroke(sep.Build(), gfxgo.StrokeStyle{Width: 0.25}, paint)
+	sep.MoveTo(gfxgo.Pt(innerPad, sepY))
+	sep.LineTo(gfxgo.Pt(w-innerPad, sepY))
+	rec.Stroke(sep.Build(), gfxgo.StrokeStyle{Width: innerW}, paint)
 	if font == nil {
 		return
 	}
+	textMaxW := math.Max(w*0.5, w-innerPad*2-math.Min(2.2, minSide*0.15))
 	if title := strings.TrimSpace(options.Title); title != "" {
-		drawCenteredLine(rec, pxScale, font, title, w/2, (1.9+sepY)/2, w-6, math.Min(6.0, h*0.32), paint)
+		drawCenteredLine(rec, pxScale, font, title, w/2, (innerPad+sepY)/2, textMaxW, math.Min(6.0, math.Max(1.0, h*0.32)), paint)
 	}
 	line2 := strings.TrimSpace(options.SubTitle)
 	if code := strings.TrimSpace(options.Code); code != "" {
@@ -327,7 +480,7 @@ func drawBusinessSeal(rec *gfxgo.Recorder, pxScale gfxgo.Matrix, w, h float64, c
 		}
 	}
 	if line2 != "" {
-		drawCenteredLine(rec, pxScale, font, line2, w/2, (sepY+h-1.9)/2, w-6, math.Min(3.6, h*0.18), paint)
+		drawCenteredLine(rec, pxScale, font, line2, w/2, (sepY+h-innerPad)/2, textMaxW, math.Min(3.6, math.Max(0.9, h*0.18)), paint)
 	}
 }
 

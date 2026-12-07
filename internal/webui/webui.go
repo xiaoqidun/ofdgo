@@ -5240,8 +5240,18 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				mixed = true
 			}
 		}
+		annotAngle := 0.0
+		if len(appearanceObjects) > 0 {
+			annotAngle = objectAngle(appearanceObjects[0])
+			for _, obj := range appearanceObjects[1:] {
+				if math.Abs(objectAngle(obj)-annotAngle) > 0.05 {
+					annotAngle = 0
+					break
+				}
+			}
+		}
 		item := map[string]any{"id": "annotation:" + annotation.ID, "type": "Annotation", "annotationType": annotation.Type,
-			"x": box.X, "y": box.Y, "width": box.W, "height": box.H, "remark": annotation.Remark, "creator": annotation.Creator,
+			"x": box.X, "y": box.Y, "width": box.W, "height": box.H, "angle": annotAngle, "remark": annotation.Remark, "creator": annotation.Creator,
 			"alpha": alpha, "alphaMixed": mixed, "capabilities": capabilities}
 		if len(appearanceObjects) == 0 && strings.TrimSpace(annotation.Remark) != "" {
 			item["note"] = true
@@ -6647,7 +6657,7 @@ func (e *businessEngine) commitParagraph(args []platformValue) (any, error) {
 	frame := args[3]
 	origin := ofdgo.Point{X: frame.Get("x").Float() + pageBox.X, Y: frame.Get("y").Float() + pageBox.Y}
 	width := frame.Get("width").Float()
-	shiftFollowing := len(args) > 5 && args[5].Bool()
+	shiftFollowing := len(args) > 5 && optionalBool(args[5])
 	var selected []string
 	result, err := e.changeObjects(func() error {
 		if len(args) > 4 {

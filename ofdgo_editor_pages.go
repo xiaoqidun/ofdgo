@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -35,6 +36,14 @@ type pageReferenceNode struct {
 	start, patch      int
 	children, removed int
 	standard, drop    bool
+}
+
+// pageTemplateTransformKey 标识同事务内可复用的已变换模板页副本
+type pageTemplateTransformKey struct {
+	id      string
+	matrix  Matrix
+	newPhys Box
+	clamp   bool
 }
 
 // pruneCreatedPageReferences 清理创作文档中被明确删除页面的直接跳转，不检查其他目标是否可达
@@ -592,8 +601,9 @@ func (e *Editor) RotatePages(pages []int, degrees int) error {
 		return nil
 	}
 	return e.Transaction(func(e *Editor) error {
+		cache := make(map[pageTemplateTransformKey]string)
 		for _, page := range pages {
-			if err := e.rotateSinglePage(page, turn); err != nil {
+			if err := e.rotateSinglePage(page, turn, cache); err != nil {
 				return err
 			}
 		}
@@ -619,8 +629,9 @@ func (e *Editor) CropPages(pages []int, box Box) error {
 		return fmt.Errorf("crop box must be finite and at least 1mm")
 	}
 	return e.Transaction(func(e *Editor) error {
+		cache := make(map[pageTemplateTransformKey]string)
 		for _, page := range pages {
-			if err := e.cropSinglePage(page, box); err != nil {
+			if err := e.cropSinglePage(page, box, cache); err != nil {
 				return err
 			}
 		}
@@ -642,6 +653,7 @@ func (e *Editor) CropPagesByMargins(pages []int, top, right, bottom, left float6
 		return nil
 	}
 	return e.Transaction(func(e *Editor) error {
+		cache := make(map[pageTemplateTransformKey]string)
 		for _, page := range pages {
 			oldBox, err := e.pageAreaBox(page)
 			if err != nil {
@@ -652,7 +664,7 @@ func (e *Editor) CropPagesByMargins(pages []int, top, right, bottom, left float6
 			if w < 1 || h < 1 {
 				return fmt.Errorf("crop margins exceed page %d dimensions", page+1)
 			}
-			if err := e.cropSinglePage(page, Box{X: left, Y: top, W: w, H: h}); err != nil {
+			if err := e.cropSinglePage(page, Box{X: left, Y: top, W: w, H: h}, cache); err != nil {
 				return err
 			}
 		}
@@ -661,18 +673,26 @@ func (e *Editor) CropPagesByMargins(pages []int, top, right, bottom, left float6
 }
 
 // rotateSinglePage 在当前事务中完成单页的几何旋转、区域归一化及关联数据更新
-// 入参: page 零基页码, turn 规整后的顺时针角度（90、180或270）
+// 入参: page 零基页码, turn 规整后的顺时针角度（90、180或270）, cache 同事务模板复用缓存
 // 返回: error 错误信息
-func (e *Editor) rotateSinglePage(page, turn int) error {
+func (e *Editor) rotateSinglePage(page, turn int, cache map[pageTemplateTransformKey]string) error {
 	defer e.bindPageIndex(page)()
-	if stamps, err := e.PageSignatureStampCapabilities(page); err == nil && len(stamps) > 0 {
+	stamps, err := e.PageSignatureStampCapabilities(page)
+	if err != nil {
+		return err
+	}
+	if len(stamps) > 0 {
 		return fmt.Errorf("cannot rotate page %d containing signature stamps", page+1)
 	}
 	content, err := e.page(page)
 	if err != nil {
 		return err
 	}
-	oldBox, err := e.pageAreaBox(page)
+	effectiveArea, err := e.resolvedPageArea(page)
+	if err != nil {
+		return err
+	}
+	oldBox, err := parsePageAreaBox(effectiveArea)
 	if err != nil {
 		return err
 	}
@@ -690,23 +710,31 @@ func (e *Editor) rotateSinglePage(page, turn int) error {
 		newW, newH = oldBox.H, oldBox.W
 	}
 	newPhys := Box{X: 0, Y: 0, W: newW, H: newH}
-	nextArea := transformPageArea(e.pages[page].Area, matrix, newPhys, false)
-	return e.applyPageTransform(page, content, matrix, nextArea, newPhys)
+	nextArea := transformPageArea(effectiveArea, matrix, newPhys, false)
+	return e.applyPageTransform(page, content, matrix, nextArea, newPhys, false, cache)
 }
 
 // cropSinglePage 在当前事务中完成单页裁剪、原点归一化及关联数据平移
-// 入参: page 零基页码, cropBox 相对原页面左上角的裁剪区域
+// 入参: page 零基页码, cropBox 相对原页面左上角的裁剪区域, cache 同事务模板复用缓存
 // 返回: error 错误信息
-func (e *Editor) cropSinglePage(page int, cropBox Box) error {
+func (e *Editor) cropSinglePage(page int, cropBox Box, cache map[pageTemplateTransformKey]string) error {
 	defer e.bindPageIndex(page)()
-	if stamps, err := e.PageSignatureStampCapabilities(page); err == nil && len(stamps) > 0 {
+	stamps, err := e.PageSignatureStampCapabilities(page)
+	if err != nil {
+		return err
+	}
+	if len(stamps) > 0 {
 		return fmt.Errorf("cannot crop page %d containing signature stamps", page+1)
 	}
 	content, err := e.page(page)
 	if err != nil {
 		return err
 	}
-	oldBox, err := e.pageAreaBox(page)
+	effectiveArea, err := e.resolvedPageArea(page)
+	if err != nil {
+		return err
+	}
+	oldBox, err := parsePageAreaBox(effectiveArea)
 	if err != nil {
 		return err
 	}
@@ -719,18 +747,34 @@ func (e *Editor) cropSinglePage(page int, cropBox Box) error {
 	}
 	matrix := TranslationMatrix(-absCrop.X, -absCrop.Y)
 	newPhys := Box{X: 0, Y: 0, W: cropBox.W, H: cropBox.H}
-	nextArea := transformPageArea(e.pages[page].Area, matrix, newPhys, true)
-	return e.applyPageTransform(page, content, matrix, nextArea, newPhys)
+	nextArea := transformPageArea(effectiveArea, matrix, newPhys, true)
+	return e.applyPageTransform(page, content, matrix, nextArea, newPhys, true, cache)
+}
+
+// resolvedPageArea 返回合并文档公共区域及模板区域后的有效页面四框定义
+// 入参: page 零基页码
+// 返回: PageArea 有效页面区域, error 读取错误
+func (e *Editor) resolvedPageArea(page int) (PageArea, error) {
+	p, err := e.page(page)
+	if err != nil {
+		return PageArea{}, err
+	}
+	if e.source != nil {
+		return e.source.reader.resolvePageAreaContext(context.Background(), p.Area, p.Template)
+	}
+	return p.Area, nil
 }
 
 // applyPageTransform 对单页的区域、图层对象、模板绑定及页面注解统一施加页面级仿射变换
-// 入参: page 零基页码, content 已加载页面内容, matrix 页面仿射矩阵, nextArea 新页面区域, newPhys 新物理边界
+// 入参: page 零基页码, content 已加载页面内容, matrix 页面仿射矩阵, nextArea 新页面区域, newPhys 新物理边界, clamp 是否裁除新页面外部内容, cache 同事务模板复用缓存
 // 返回: error 变换错误
-func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matrix, nextArea PageArea, newPhys Box) error {
+func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matrix, nextArea PageArea, newPhys Box, clamp bool, cache map[pageTemplateTransformKey]string) error {
 	var objectIDs []string
+	seenObjects := make(map[string]bool)
 	for _, layer := range content.Content.Layer {
 		for _, object := range layer.Objects {
-			if id := editorObjectID(object); id != "" {
+			if id := editorObjectID(object); id != "" && !seenObjects[id] {
+				seenObjects[id] = true
 				objectIDs = append(objectIDs, id)
 			}
 		}
@@ -741,11 +785,11 @@ func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matri
 	}
 	var annotIDs []string
 	for _, annot := range annots {
-		if annot.ID != "" {
+		if annot.ID != "" && annot.Width > 0 && annot.Height > 0 {
 			annotIDs = append(annotIDs, annot.ID)
 		}
 	}
-	if err := e.transformPageTemplates(page, matrix, newPhys); err != nil {
+	if err := e.transformPageTemplates(page, matrix, newPhys, clamp, cache); err != nil {
 		return err
 	}
 	e.setPageArea(page, nextArea)
@@ -759,6 +803,138 @@ func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matri
 			return err
 		}
 	}
+	if clamp {
+		if err := e.pruneCroppedPageContent(page, newPhys); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pruneCroppedPageContent 物理移除完全落在新页面物理区域外的对象与注解，并对部分越界对象施加页面边界裁剪
+// 入参: page 零基页码, newPhys 新页面物理边界
+// 返回: error 清理或裁剪错误
+func (e *Editor) pruneCroppedPageContent(page int, newPhys Box) error {
+	content, err := e.page(page)
+	if err != nil {
+		return err
+	}
+	var objects []GraphicObject
+	var ids []string
+	seen := make(map[string]bool)
+	for _, layer := range content.Content.Layer {
+		for _, object := range layer.Objects {
+			if id := editorObjectID(object); id != "" && !seen[id] {
+				seen[id] = true
+				objects = append(objects, object)
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(objects) > 0 {
+		boxes, err := e.objectBounds(page, objects)
+		if err != nil {
+			return err
+		}
+		var toDelete []string
+		var toClip []GraphicObject
+		for i, object := range objects {
+			box := boxes[i]
+			if box.W <= 0 || box.H <= 0 {
+				if rawBox, ok := objectBoundaryBox(object); ok {
+					box = rawBox
+				}
+			}
+			if box.W <= 0 || box.H <= 0 {
+				continue
+			}
+			if !boxesIntersect(box, newPhys) {
+				toDelete = append(toDelete, ids[i])
+				continue
+			}
+			if !boxContainedInAny(box, []Box{newPhys}) {
+				clipped, cloneErr := cloneEditorObject(object)
+				if cloneErr != nil {
+					return cloneErr
+				}
+				if err := clipObjectToBox(&clipped, newPhys); err != nil {
+					return err
+				}
+				toClip = append(toClip, clipped)
+			}
+		}
+		if len(toClip) > 0 {
+			if err := e.updateObjects(page, toClip, true); err != nil {
+				return err
+			}
+		}
+		if len(toDelete) > 0 {
+			if err := e.DeleteObjects(page, toDelete); err != nil {
+				return err
+			}
+		}
+	}
+	annots, err := e.Annotations(page)
+	if err != nil {
+		return err
+	}
+	var delAnnots []string
+	for _, annot := range annots {
+		if annot.ID == "" || annot.Width <= 0 || annot.Height <= 0 {
+			continue
+		}
+		ab := Box{X: annot.X, Y: annot.Y, W: annot.Width, H: annot.Height}
+		if !boxesIntersect(ab, newPhys) {
+			delAnnots = append(delAnnots, annot.ID)
+		}
+	}
+	if len(delAnnots) > 0 {
+		if err := e.DeleteAnnotations(page, delAnnots); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// clipObjectToBox 为基本对象追加页面坐标矩形交集裁剪，避免裁除区域内容越界显示
+// 入参: object 待裁剪对象指针, box 页面坐标矩形区域
+// 返回: error 变换或路径构造错误
+func clipObjectToBox(object *GraphicObject, box Box) error {
+	clips := editorObjectClips(object)
+	if clips == nil {
+		return nil
+	}
+	boundary, ctm := editorGeometry(*object)
+	frame, err := ParseBox(boundary)
+	if err != nil {
+		return err
+	}
+	if *clips == nil {
+		*clips = &Clips{}
+	}
+	matrix := IdentityMatrix()
+	if (*clips).usesObjectMatrix() {
+		if object.Type == "ImageObject" && ctm == "" {
+			ctm = Matrix{a: frame.W, d: frame.H}.String()
+		}
+		var ok bool
+		matrix, ok = NewMatrix(ctm).Invert()
+		if !ok {
+			return fmt.Errorf("object %q transform is not invertible", editorObjectID(*object))
+		}
+	}
+	area := Box{X: box.X - frame.X, Y: box.Y - frame.Y, W: box.W, H: box.H}
+	shape, err := NewShape(ShapeRectangle, area)
+	if err != nil {
+		return err
+	}
+	fill, stroke := true, false
+	shape.Fill, shape.Stroke = &fill, &stroke
+	clip := Clip{Area: []ClipArea{{CTM: matrix.String(), Path: []PathObject{shape}}}}
+	if slices.ContainsFunc((*clips).Clip, func(previous Clip) bool { return reflect.DeepEqual(previous, clip) }) {
+		return nil
+	}
+	(*clips).Clip = append((*clips).Clip, clip)
 	return nil
 }
 
@@ -814,9 +990,9 @@ func transformPageArea(area PageArea, matrix Matrix, newPhys Box, clamp bool) Pa
 }
 
 // transformPageTemplates 为当前页绑定的模板页克隆独立副本并应用相同页面变换，避免污染其他页面共享模板
-// 入参: page 零基页码, matrix 页面仿射矩阵, newPhys 新物理边界
+// 入参: page 零基页码, matrix 页面仿射矩阵, newPhys 新物理边界, clamp 是否裁除新边界外部内容, cache 同事务模板复用缓存
 // 返回: error 模板读写或变换错误
-func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box) error {
+func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box, clamp bool, cache map[pageTemplateTransformKey]string) error {
 	templates, err := e.PageTemplates(page)
 	if err != nil || len(templates) == 0 {
 		return err
@@ -829,60 +1005,139 @@ func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box) er
 		return err
 	}
 	defer r.Close()
-	doc, err := r.docInternal()
-	if err != nil {
-		return err
+	pendingParts := make(map[string][]byte)
+	type pendingTemplateDef struct {
+		id       string
+		location string
+		zOrder   string
+		name     string
 	}
-	sourcePagePath := r.ResPath(doc.Pages.Page[page].BaseLoc)
+	var pendingDefs []pendingTemplateDef
+	var cloneOne func(tplID string, visiting map[string]bool) (string, error)
+	cloneOne = func(tplID string, visiting map[string]bool) (string, error) {
+		normID := editorResourceID(tplID)
+		if normID == "" {
+			normID = tplID
+		}
+		key := pageTemplateTransformKey{id: normID, matrix: matrix, newPhys: newPhys, clamp: clamp}
+		if cache != nil {
+			if cachedID, ok := cache[key]; ok {
+				return cachedID, nil
+			}
+		}
+		if visiting[normID] {
+			return "", fmt.Errorf("circular template reference %q", tplID)
+		}
+		visiting[normID] = true
+		defer delete(visiting, normID)
+		tplDef, err := editorTemplateDefinition(r, tplID)
+		if err != nil {
+			return "", err
+		}
+		tplContent, err := r.readPageContent(context.Background(), Page{ID: tplDef.ID, BaseLoc: tplDef.BaseLoc}, false, false)
+		if err != nil {
+			return "", err
+		}
+		cloned := cloneEditorData(*tplContent)
+		if len(cloned.Template) > 0 {
+			nextTemplates := make([]Template, 0, len(cloned.Template))
+			for _, nested := range cloned.Template {
+				nestedID, err := cloneOne(nested.TemplateID, visiting)
+				if err != nil {
+					return "", err
+				}
+				nextTemplates = append(nextTemplates, Template{TemplateID: nestedID, ZOrder: nested.ZOrder})
+			}
+			cloned.Template = nextTemplates
+		}
+		tplPath := r.ResPath(tplDef.BaseLoc)
+		tplDir := path.Dir(tplPath)
+		cloned.PageRes = resolveTemplatePageRes(r, tplDir, cloned.PageRes)
+		cloned.Area = transformPageArea(cloned.Area, matrix, newPhys, clamp)
+		restoreScope := e.bindParsedScope(tplContent.pageResources)
+		for li := range cloned.Content.Layer {
+			layer := &cloned.Content.Layer[li]
+			kept := make([]GraphicObject, 0, len(layer.Objects))
+			for oi := range layer.Objects {
+				transformed, tfErr := e.transformMatrix(layer.Objects[oi], matrix)
+				if tfErr != nil {
+					restoreScope()
+					return "", tfErr
+				}
+				if clamp {
+					if objBox, ok := objectBoundaryBox(transformed); ok {
+						if !boxesIntersect(objBox, newPhys) {
+							continue
+						}
+						if !boxContainedInAny(objBox, []Box{newPhys}) {
+							if clipErr := clipObjectToBox(&transformed, newPhys); clipErr != nil {
+								restoreScope()
+								return "", clipErr
+							}
+						}
+					}
+				}
+				kept = append(kept, transformed)
+			}
+			layer.Objects = kept
+		}
+		restoreScope()
+		xmlBytes, err := marshalTransformedTemplateXML(&cloned)
+		if err != nil {
+			return "", err
+		}
+		root, err := parseEditorXML(xmlBytes)
+		if err != nil {
+			return "", err
+		}
+		ids := make(map[string]string)
+		if err := e.collectCompositeIDs(root, ids); err != nil {
+			return "", err
+		}
+		xmlBytes, err = editorXMLRemapIDs(xmlBytes, root, ids)
+		if err != nil {
+			return "", err
+		}
+		newID, err := e.nextID()
+		if err != nil {
+			return "", err
+		}
+		location := packageAvailableName(r, pendingParts, path.Join(tplDir, "Template_"+newID+".xml"))
+		pendingParts[location] = xmlBytes
+		pendingDefs = append(pendingDefs, pendingTemplateDef{
+			id:       newID,
+			location: location,
+			zOrder:   tplDef.ZOrder,
+			name:     tplDef.Name,
+		})
+		if cache != nil {
+			cache[key] = newID
+		}
+		return newID, nil
+	}
 	type rebind struct {
 		oldID  string
 		newID  string
 		zOrder string
 	}
 	var rebinds []rebind
+	visiting := make(map[string]bool)
 	for _, ref := range templates {
 		tplDef, err := editorTemplateDefinition(r, ref.TemplateID)
 		if err != nil {
 			return err
 		}
-		tplContent, err := r.readPageContent(context.Background(), Page{ID: tplDef.ID, BaseLoc: tplDef.BaseLoc}, false, false)
+		newID, err := cloneOne(ref.TemplateID, visiting)
 		if err != nil {
 			return err
 		}
-		cloned := cloneEditorData(*tplContent)
-		cloned.Template = nil
-		cloned.Area = transformPageArea(cloned.Area, matrix, newPhys, false)
-		for li := range cloned.Content.Layer {
-			layer := &cloned.Content.Layer[li]
-			for oi := range layer.Objects {
-				transformed, tfErr := e.transformMatrix(layer.Objects[oi], matrix)
-				if tfErr != nil {
-					return tfErr
-				}
-				layer.Objects[oi] = transformed
-			}
+		zOrder := ref.ZOrder
+		if zOrder == "" {
+			zOrder = tplDef.ZOrder
 		}
-		xmlBytes, err := marshalTransformedTemplateXML(&cloned)
-		if err != nil {
-			return err
-		}
-		root, err := parseEditorXML(xmlBytes)
-		if err != nil {
-			return err
-		}
-		ids := make(map[string]string)
-		if err := e.collectCompositeIDs(root, ids); err != nil {
-			return err
-		}
-		xmlBytes, err = editorXMLRemapIDs(xmlBytes, root, ids)
-		if err != nil {
-			return err
-		}
-		newID, err := e.nextID()
-		if err != nil {
-			return err
-		}
-		location := packageAvailableName(r, nil, path.Join(path.Dir(sourcePagePath), "Template_"+newID+".xml"))
+		rebinds = append(rebinds, rebind{oldID: ref.TemplateID, newID: newID, zOrder: zOrder})
+	}
+	if len(pendingDefs) > 0 {
 		document, err := r.readFile(r.documentRoot)
 		if err != nil {
 			return err
@@ -895,27 +1150,26 @@ func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box) er
 		if common == nil {
 			return fmt.Errorf("document has no CommonData")
 		}
-		zOrder := ref.ZOrder
-		if zOrder == "" {
-			zOrder = tplDef.ZOrder
-		}
-		attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: newID}, {Name: xml.Name{Local: "BaseLoc"}, Value: "/" + location}, {Name: xml.Name{Local: "ZOrder"}, Value: editorTemplateOrder(zOrder)}}
-		if tplDef.Name != "" {
-			attrs.add("Name", tplDef.Name)
-		}
-		fragment, err := common.containerXML("TemplatePage", attrs, nil)
-		if err != nil {
-			return err
+		var fragments []byte
+		for _, def := range pendingDefs {
+			attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: def.id}, {Name: xml.Name{Local: "BaseLoc"}, Value: "/" + def.location}, {Name: xml.Name{Local: "ZOrder"}, Value: editorTemplateOrder(def.zOrder)}}
+			if def.name != "" {
+				attrs.add("Name", def.name)
+			}
+			fragment, err := common.containerXML("TemplatePage", attrs, nil)
+			if err != nil {
+				return err
+			}
+			fragments = append(fragments, fragment...)
 		}
 		at := common.close
 		if node := common.child("DefaultCS"); node != nil {
 			at = node.start
 		}
-		document = editorPatchXML(document, []editorXMLPatch{{at, at, fragment}})
-		if err := e.commitLayerTemplateParts(r, map[string][]byte{location: xmlBytes, r.documentRoot: document}); err != nil {
+		pendingParts[r.documentRoot] = editorPatchXML(document, []editorXMLPatch{{at, at, fragments}})
+		if err := e.commitLayerTemplateParts(r, pendingParts); err != nil {
 			return err
 		}
-		rebinds = append(rebinds, rebind{oldID: ref.TemplateID, newID: newID, zOrder: zOrder})
 	}
 	for _, item := range rebinds {
 		if err := e.UnbindTemplate(page, item.oldID); err != nil {
@@ -926,6 +1180,30 @@ func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box) er
 		}
 	}
 	return nil
+}
+
+// resolveTemplatePageRes 将克隆模板页的PageRes相对路径标准化为包内绝对路径
+// 入参: r 文档阅读器, tplDir 原模板所在目录, pageRes 原PageRes路径列表
+// 返回: []string 标准化后的PageRes路径列表
+func resolveTemplatePageRes(r *Reader, tplDir string, pageRes []string) []string {
+	if len(pageRes) == 0 {
+		return pageRes
+	}
+	resolved := make([]string, len(pageRes))
+	for i, loc := range pageRes {
+		trimmed := strings.TrimSpace(loc)
+		if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+			resolved[i] = trimmed
+			continue
+		}
+		candidate := cleanPackagePath(path.Join(tplDir, trimmed))
+		if r.hasPackageFile(candidate) {
+			resolved[i] = "/" + candidate
+		} else {
+			resolved[i] = "/" + cleanPackagePath(r.ResPath(trimmed))
+		}
+	}
+	return resolved
 }
 
 // marshalTransformedTemplateXML 将变换后的模板PageContent编码为标准OFD页面XML字节

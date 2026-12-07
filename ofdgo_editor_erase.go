@@ -17,15 +17,19 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 	"math"
+	"path"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -364,28 +368,7 @@ func (e *Editor) RedactRegions(regions []RedactionRegion, options RedactionOptio
 	if len(regions) == 0 {
 		return RedactionReport{}, fmt.Errorf("redaction requires at least one region")
 	}
-	fillColor := strings.TrimSpace(options.FillColor)
-	if fillColor == "" {
-		fillColor = "0 0 0"
-	}
-	if err := creationColor(&FillColor{Value: fillColor}); err != nil {
-		return RedactionReport{}, err
-	}
-	fillRGBA := parseRGBString(fillColor, color.NRGBA{A: 255})
-	overlayColor := strings.TrimSpace(options.OverlayColor)
-	if overlayColor == "" {
-		overlayColor = "255 255 255"
-	}
-	if options.OverlayText != "" {
-		if !checkValidRedactText(options.OverlayText) {
-			return RedactionReport{}, fmt.Errorf("redaction overlay text is invalid")
-		}
-		if err := creationColor(&FillColor{Value: overlayColor}); err != nil {
-			return RedactionReport{}, err
-		}
-	}
 	byPage := make(map[int][]Box)
-	var pageList []int
 	for _, r := range regions {
 		if r.Page < 0 || r.Page >= e.PageCount() {
 			return RedactionReport{}, fmt.Errorf("page index %d out of range", r.Page)
@@ -393,34 +376,9 @@ func (e *Editor) RedactRegions(regions []RedactionRegion, options RedactionOptio
 		if err := validateCreationBox(r.Box); err != nil {
 			return RedactionReport{}, err
 		}
-		if _, exists := byPage[r.Page]; !exists {
-			pageList = append(pageList, r.Page)
-		}
 		byPage[r.Page] = append(byPage[r.Page], r.Box)
 	}
-	slices.Sort(pageList)
-	var report RedactionReport
-	err := e.Transaction(func(e *Editor) error {
-		overlayFont := options.OverlayFont
-		if options.OverlayText != "" && len(options.OverlayFontData) > 0 {
-			id, addErr := e.AddFont(FontFile{Data: options.OverlayFontData}, 0)
-			if addErr != nil {
-				return addErr
-			}
-			overlayFont = id
-		}
-		for _, page := range pageList {
-			if err := e.redactPage(page, byPage[page], fillColor, fillRGBA, options.OverlayText, overlayColor, overlayFont, options.OverlaySize, options.CleanRemarks, &report); err != nil {
-				return err
-			}
-			report.Pages = append(report.Pages, page)
-		}
-		return nil
-	})
-	if err != nil {
-		return RedactionReport{}, err
-	}
-	return report, nil
+	return e.applyRedactions(byPage, nil, options)
 }
 
 // RedactSearch 按搜索条件全本或指定页查找并永久脱敏全部命中区域，整批写入单次撤销事务
@@ -444,7 +402,8 @@ func (e *Editor) RedactSearch(pages []int, query string, search SearchOptions, o
 	}
 	defer reader.Close()
 	renderer := e.newRenderer(reader)
-	var regions []RedactionRegion
+	byPage := make(map[int][]Box)
+	forceAnnotsByPage := make(map[int]map[string]bool)
 	for _, page := range indices {
 		pageBox, boxErr := e.pageAreaBox(page)
 		if boxErr != nil {
@@ -454,29 +413,105 @@ func (e *Editor) RedactSearch(pages []int, query string, search SearchOptions, o
 		if textErr != nil {
 			return RedactionReport{}, textErr
 		}
+		annots, annotErr := e.Annotations(page)
+		if annotErr != nil {
+			return RedactionReport{}, annotErr
+		}
 		if err := text.searchCompiled(context.Background(), compiled, func(match TextMatch) error {
 			for _, b := range mergeLineBoxes(match.Boxes) {
-				regions = append(regions, RedactionRegion{
-					Page: page,
-					Box:  Box{X: b.X + pageBox.X, Y: b.Y + pageBox.Y, W: b.W, H: b.H},
-				})
+				rb := Box{X: b.X + pageBox.X, Y: b.Y + pageBox.Y, W: b.W, H: b.H}
+				byPage[page] = append(byPage[page], rb)
+				for _, annot := range annots {
+					if annot.ID == "" || annot.Width <= 0 || annot.Height <= 0 {
+						continue
+					}
+					ab := Box{X: annot.X, Y: annot.Y, W: annot.Width, H: annot.Height}
+					if boxesIntersect(ab, rb) {
+						if forceAnnotsByPage[page] == nil {
+							forceAnnotsByPage[page] = make(map[string]bool)
+						}
+						forceAnnotsByPage[page][annot.ID] = true
+					}
+				}
 			}
 			return nil
 		}); err != nil {
 			return RedactionReport{}, err
 		}
 	}
-	if len(regions) == 0 {
+	if len(byPage) == 0 {
 		return RedactionReport{}, nil
 	}
-	return e.RedactRegions(regions, options)
+	return e.applyRedactions(byPage, forceAnnotsByPage, options)
 }
 
-// redactPage 对单页执行文字拆删、图片涂黑、路径切除、批注清理与遮罩绘制
-// 入参: page 零基页码, boxes 页面物理坐标系脱敏框列表, fillColor 填充RGB, fillRGBA 填充像素色, overlayText 覆盖文字, overlayColor 覆盖色, overlayFont 覆盖字体, overlaySize 覆盖字号, cleanRemarks 是否清理相交注解, report 统计累计
+// applyRedactions 校验脱敏样式并在单次撤销事务中批量执行各页物理脱敏
+// 入参: byPage 按零基页码分组的脱敏框, forceAnnots 按页强制清理的注解集合, options 脱敏配置
+// 返回: RedactionReport 脱敏执行统计, error 校验或编辑错误
+func (e *Editor) applyRedactions(byPage map[int][]Box, forceAnnots map[int]map[string]bool, options RedactionOptions) (RedactionReport, error) {
+	fillColor := strings.TrimSpace(options.FillColor)
+	if fillColor == "" {
+		fillColor = "0 0 0"
+	}
+	if err := creationColor(&FillColor{Value: fillColor}); err != nil {
+		return RedactionReport{}, err
+	}
+	fillRGBA := parseRGBString(fillColor, color.NRGBA{A: 255})
+	overlayColor := strings.TrimSpace(options.OverlayColor)
+	if overlayColor == "" {
+		overlayColor = "255 255 255"
+	}
+	if options.OverlayText != "" {
+		if !checkValidRedactText(options.OverlayText) {
+			return RedactionReport{}, fmt.Errorf("redaction overlay text is invalid")
+		}
+		if err := creationColor(&FillColor{Value: overlayColor}); err != nil {
+			return RedactionReport{}, err
+		}
+	}
+	pageList := make([]int, 0, len(byPage))
+	for page := range byPage {
+		pageList = append(pageList, page)
+	}
+	slices.Sort(pageList)
+	var report RedactionReport
+	err := e.Transaction(func(e *Editor) error {
+		overlayFont := options.OverlayFont
+		if options.OverlayText != "" && len(options.OverlayFontData) > 0 {
+			id, addErr := e.AddFont(FontFile{Data: options.OverlayFontData}, 0)
+			if addErr != nil {
+				return addErr
+			}
+			overlayFont = id
+		}
+		for _, page := range pageList {
+			if err := e.redactPage(page, byPage[page], fillColor, fillRGBA, options.OverlayText, overlayColor, overlayFont, options.OverlaySize, options.CleanRemarks, forceAnnots[page], &report); err != nil {
+				return err
+			}
+			report.Pages = append(report.Pages, page)
+		}
+		return nil
+	})
+	if err != nil {
+		return RedactionReport{}, err
+	}
+	return report, nil
+}
+
+// redactPage 对单页执行文字拆删、图片涂黑、路径切除、模板与批注清理及顶层遮罩绘制
+// 入参: page 零基页码, boxes 页面物理坐标系脱敏框列表, fillColor 填充RGB, fillRGBA 填充像素色, overlayText 覆盖文字, overlayColor 覆盖色, overlayFont 覆盖字体, overlaySize 覆盖字号, cleanRemarks 是否清理全部相交注解, forceAnnots 强制清理的注解集合, report 统计累计
 // 返回: error 执行错误
-func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA color.NRGBA, overlayText, overlayColor, overlayFont string, overlaySize float64, cleanRemarks bool, report *RedactionReport) error {
+func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA color.NRGBA, overlayText, overlayColor, overlayFont string, overlaySize float64, cleanRemarks bool, forceAnnots map[string]bool, report *RedactionReport) error {
 	defer e.bindPageIndex(page)()
+	stamps, err := e.PageSignatureStampCapabilities(page)
+	if err != nil {
+		return err
+	}
+	for _, st := range stamps {
+		if boxIntersectsAny(st.Stamp.Box, boxes) {
+			return fmt.Errorf("cannot redact page %d over signature stamp %q", page+1, st.Stamp.ID)
+		}
+	}
 	content, err := e.page(page)
 	if err != nil {
 		return err
@@ -490,19 +525,39 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 		return err
 	}
 	defer reader.Close()
+	doc, err := reader.docInternal()
+	if err != nil {
+		return err
+	}
+	loadedPage, err := reader.readPageContent(context.Background(), doc.Pages.Page[page], false, false)
+	if err != nil {
+		return err
+	}
+	if overlayText != "" && strings.TrimSpace(overlayFont) == "" {
+		overlayFont = e.resolveRedactionOverlayFont(reader, content, overlayText)
+		if overlayFont == "" {
+			return fmt.Errorf("redaction overlay text requires a font")
+		}
+	}
 	renderer := e.newRenderer(reader)
-	pageText, err := renderer.PageTextByIndex(page)
+	defer renderer.bindPageResources(loadedPage)()
+	bodyRenderer := e.newRenderer(reader)
+	bodyRenderer.SetRenderAnnotations(false)
+	bodyOnly := *loadedPage
+	bodyOnly.Template = nil
+	bodyText, err := bodyRenderer.PageTextContext(context.Background(), &bodyOnly)
 	if err != nil {
 		return err
 	}
 	textRunsByID := make(map[string][]TextRun)
-	for _, run := range pageText.Runs {
+	for _, run := range bodyText.Runs {
 		if run.ID != "" {
 			textRunsByID[run.ID] = append(textRunsByID[run.ID], run)
 		}
 	}
 	var toDelete []string
 	var toUpdate []GraphicObject
+	var compositeIDs []string
 	for _, layer := range content.Content.Layer {
 		for _, object := range layer.Objects {
 			switch object.Type {
@@ -523,19 +578,20 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 				if !ok || !boxIntersectsAny(imgBox, boxes) {
 					continue
 				}
-				masked, err := e.redactImagePixels(renderer, img, boxes, fillRGBA)
+				masked, err := e.redactImagePixels(renderer, img, IdentityMatrix(), boxes, fillRGBA)
 				if err != nil {
 					return err
 				}
 				if masked != nil {
-					if err := e.ReplaceImage(page, img.ID, masked, ""); err != nil {
+					resID, err := e.AddImage(masked)
+					if err != nil {
 						return err
 					}
-					if img.ImageMask != "" {
-						cleared := cloneEditorData(img)
-						cleared.ImageMask = ""
-						toUpdate = append(toUpdate, GraphicObject{Type: "ImageObject", ImageObject: cleared})
-					}
+					updated := cloneEditorData(img)
+					updated.ResourceID = resID
+					updated.Substitution = ""
+					updated.ImageMask = ""
+					toUpdate = append(toUpdate, GraphicObject{Type: "ImageObject", ImageObject: updated})
 					report.MaskedImages++
 				}
 			case "PathObject":
@@ -544,17 +600,13 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 				if !ok || !boxIntersectsAny(pathBox, boxes) {
 					continue
 				}
-				if boxContainedInAny(pathBox, boxes) {
+				action, nextPath := e.redactPathObject(pathObj, pathBox, boxes)
+				if action == 2 {
 					toDelete = append(toDelete, pathObj.ID)
 					report.MaskedPaths++
-				} else {
-					for _, rb := range boxes {
-						if boxesIntersect(pathBox, rb) {
-							if err := e.EraseObjects(page, []string{pathObj.ID}, rb); err == nil {
-								report.MaskedPaths++
-							}
-						}
-					}
+				} else if action == 1 {
+					toUpdate = append(toUpdate, GraphicObject{Type: "PathObject", PathObject: nextPath})
+					report.MaskedPaths++
 				}
 			case "CompositeObject":
 				comp := object.CompositeObject
@@ -567,9 +619,7 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 					report.RemovedText++
 					continue
 				}
-				if err := e.redactCompositeObject(page, comp.ID, boxes, report); err != nil {
-					return err
-				}
+				compositeIDs = append(compositeIDs, comp.ID)
 			}
 		}
 	}
@@ -583,26 +633,44 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 			return err
 		}
 	}
-	if cleanRemarks {
-		if annots, err := e.Annotations(page); err == nil {
-			var delAnnots []string
-			for _, annot := range annots {
-				if annot.Width <= 0 || annot.Height <= 0 {
-					continue
-				}
-				ab := Box{X: annot.X, Y: annot.Y, W: annot.Width, H: annot.Height}
-				if boxIntersectsAny(ab, boxes) {
-					delAnnots = append(delAnnots, annot.ID)
-				}
-			}
-			if len(delAnnots) > 0 {
-				if err := e.DeleteAnnotations(page, delAnnots); err != nil {
-					return err
-				}
-				report.RemovedAnnotations += len(delAnnots)
-			}
+	for _, compID := range compositeIDs {
+		if _, err := e.redactCompositePath(page, ObjectPath{ID: compID}, boxes, fillRGBA, report); err != nil {
+			return err
 		}
 	}
+	if err := e.redactPageTemplates(page, boxes, pageBox, fillRGBA, report); err != nil {
+		return err
+	}
+	if cleanRemarks || len(forceAnnots) > 0 {
+		annots, err := e.Annotations(page)
+		if err != nil {
+			return err
+		}
+		var delAnnots []string
+		for _, annot := range annots {
+			if annot.ID == "" {
+				continue
+			}
+			if forceAnnots[annot.ID] {
+				delAnnots = append(delAnnots, annot.ID)
+				continue
+			}
+			if !cleanRemarks || annot.Width <= 0 || annot.Height <= 0 {
+				continue
+			}
+			ab := Box{X: annot.X, Y: annot.Y, W: annot.Width, H: annot.Height}
+			if boxIntersectsAny(ab, boxes) {
+				delAnnots = append(delAnnots, annot.ID)
+			}
+		}
+		if len(delAnnots) > 0 {
+			if err := e.DeleteAnnotations(page, delAnnots); err != nil {
+				return err
+			}
+			report.RemovedAnnotations += len(delAnnots)
+		}
+	}
+	var addedMaskIDs []string
 	for _, rb := range boxes {
 		fill, stroke := true, false
 		maskPath := PathObject{
@@ -612,68 +680,400 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 			FillColor:       &FillColor{Value: fillColor},
 			AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(rb.W), ofdNumber(rb.W), ofdNumber(rb.H), ofdNumber(rb.H)),
 		}
-		if _, err := e.AddObject(page, GraphicObject{Type: "PathObject", PathObject: maskPath}); err != nil {
+		maskID, err := e.AddObject(page, GraphicObject{Type: "PathObject", PathObject: maskPath})
+		if err != nil {
 			return err
 		}
-		if overlayText != "" && overlayFont != "" {
-			size := overlaySize
-			if size <= 0 {
-				size = math.Max(2.0, math.Min(4.5, rb.H*0.55))
+		addedMaskIDs = append(addedMaskIDs, maskID)
+		if overlayText != "" {
+			txt, err := e.buildRedactionOverlayText(rb, overlayText, overlayColor, overlayFont, overlaySize)
+			if err != nil {
+				return err
 			}
-			txt := TextObject{
-				Boundary:  editorBoxString(rb),
-				Font:      overlayFont,
-				Size:      size,
-				FillColor: &FillColor{Value: overlayColor},
+			txtID, err := e.AddObject(page, GraphicObject{Type: "TextObject", TextObject: txt})
+			if err != nil {
+				return err
 			}
-			if err := e.LayoutText(&txt, overlayText, TextLayout{Align: "center", AutoBidi: true}); err == nil {
-				_, _ = e.AddObject(page, GraphicObject{Type: "TextObject", TextObject: txt})
+			addedMaskIDs = append(addedMaskIDs, txtID)
+		}
+	}
+	if len(addedMaskIDs) > 0 {
+		if layers, err := e.Layers(page); err == nil {
+			fgLayerID := ""
+			for _, layer := range layers {
+				if layer.Type == "Foreground" && layer.ID != "" {
+					fgLayerID = layer.ID
+				}
+			}
+			if fgLayerID != "" {
+				if err := e.MoveObjectsToLayer(page, addedMaskIDs, fgLayerID); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// redactTextObject 物理删除与脱敏框相交的字形字符，返回0不变、1局部改写、2全部删除
-// 入参: t 原文字对象, runs 对应字形度量结果, boxes 页面脱敏框列表, pageBox 页面物理边界
+// resolveRedactionOverlayFont 在未显式提供覆盖字体时，从文档已有字体中挑选首个完整覆盖目标文本的字体标识
+// 入参: reader 当前阅读器, content 当前页内容, text 覆盖文字
+// 返回: string 可用字体标识（无匹配时为空）
+func (e *Editor) resolveRedactionOverlayFont(reader *Reader, content *PageContent, text string) string {
+	var candidates []string
+	seen := make(map[string]bool)
+	addCandidate := func(id string) {
+		if id = strings.TrimSpace(id); id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		candidates = append(candidates, id)
+	}
+	for _, res := range e.resources {
+		if res.font != nil {
+			addCandidate(res.font.ID)
+		}
+	}
+	if content != nil {
+		for _, layer := range content.Content.Layer {
+			for _, obj := range layer.Objects {
+				if obj.Type == "TextObject" {
+					addCandidate(obj.TextObject.Font)
+				}
+			}
+		}
+	}
+	if reader != nil {
+		if fonts, err := reader.DocumentFonts(); err == nil {
+			for _, f := range fonts {
+				addCandidate(f.ID)
+			}
+		}
+	}
+	for _, id := range candidates {
+		metrics, err := e.editorFont(id)
+		if err != nil {
+			continue
+		}
+		covered := true
+		for _, ch := range text {
+			if unicode.IsSpace(ch) {
+				continue
+			}
+			if metrics.GlyphIndex(ch) == 0 {
+				covered = false
+				break
+			}
+		}
+		if covered {
+			return id
+		}
+	}
+	return ""
+}
+
+// buildRedactionOverlayText 构造适配脱敏框宽高且垂直居中的覆盖文字对象
+// 入参: rb 脱敏框矩形, overlayText 覆盖文字, overlayColor 文字RGB, overlayFont 字体标识, overlaySize 指定字号（0为自适应）
+// 返回: TextObject 排版完成的文字对象, error 字体或排版错误
+func (e *Editor) buildRedactionOverlayText(rb Box, overlayText, overlayColor, overlayFont string, overlaySize float64) (TextObject, error) {
+	metrics, err := e.editorFont(overlayFont)
+	if err != nil {
+		return TextObject{}, err
+	}
+	size := overlaySize
+	if size <= 0 {
+		size = math.Max(1.2, math.Min(4.5, rb.H*0.55))
+	}
+	txt := TextObject{
+		Boundary:  editorBoxString(rb),
+		Font:      overlayFont,
+		Size:      size,
+		FillColor: &FillColor{Value: overlayColor},
+	}
+	if err := LayoutText(&txt, overlayText, TextLayout{Align: "center", AutoBidi: true}, metrics); err != nil {
+		return TextObject{}, err
+	}
+	if overlaySize <= 0 && rb.W > 0 {
+		if lineW := estimateRedactionTextWidth(txt, metrics); lineW > rb.W*0.92 && lineW > 0 {
+			scaled := math.Max(1.2, size*(rb.W*0.90/lineW))
+			if scaled < size-0.05 {
+				txt.Size = scaled
+				txt.TextCode = nil
+				txt.CGTransform = nil
+				if err := LayoutText(&txt, overlayText, TextLayout{Align: "center", AutoBidi: true}, metrics); err != nil {
+					return TextObject{}, err
+				}
+			}
+		}
+	}
+	upem := float64(max(uint16(1), metrics.UnitsPerEm()))
+	ascent, descent, _ := metrics.VerticalMetrics()
+	ascMM := float64(ascent) / upem * txt.Size
+	descMM := float64(descent) / upem * txt.Size
+	if len(txt.TextCode) > 0 && ascMM+descMM > 0 {
+		minY, maxY := math.Inf(1), math.Inf(-1)
+		ys := make([]float64, len(txt.TextCode))
+		validY := true
+		for i, tc := range txt.TextCode {
+			y, yErr := strconv.ParseFloat(strings.TrimSpace(tc.Y), 64)
+			if yErr != nil || !finite(y) {
+				validY = false
+				break
+			}
+			ys[i] = y
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+		}
+		if validY {
+			top := minY - ascMM
+			bottom := maxY + descMM
+			shift := (rb.H-(bottom-top))/2 - top
+			if finite(shift) && math.Abs(shift) > 1e-4 {
+				for i := range txt.TextCode {
+					txt.TextCode[i].Y = ofdNumber(ys[i] + shift)
+				}
+			}
+		}
+	}
+	return txt, nil
+}
+
+// estimateRedactionTextWidth 估算排版后单行覆盖文字的视觉宽度毫米值
+// 入参: txt 已排版的文字对象, metrics 字体度量
+// 返回: float64 估算宽度毫米
+func estimateRedactionTextWidth(txt TextObject, metrics FontMetrics) float64 {
+	upem := float64(max(uint16(1), metrics.UnitsPerEm()))
+	total := 0.0
+	for _, tc := range txt.TextCode {
+		for _, ch := range tc.Value {
+			if ch == '\n' {
+				continue
+			}
+			gid := metrics.GlyphIndex(ch)
+			if gid == 0 {
+				total += txt.Size * 0.6
+			} else {
+				total += float64(metrics.GlyphAdvance(gid)) / upem * txt.Size
+			}
+		}
+	}
+	return total
+}
+
+// redactPathObject 对与脱敏框相交的路径执行物理矢量差集切除或整对象销毁，绝不以裁剪掩盖明文
+// 入参: pathObj 原路径对象, pathBox 路径页面边界, boxes 页面脱敏框列表
+// 返回: int 0不变、1差集重写、2整对象删除, PathObject 差集重写后的路径对象
+func (e *Editor) redactPathObject(pathObj PathObject, pathBox Box, boxes []Box) (int, PathObject) {
+	if boxContainedInAny(pathBox, boxes) {
+		return 2, PathObject{}
+	}
+	geom, err := e.Geometry()
+	if err != nil {
+		return 2, PathObject{}
+	}
+	if pathObj.DrawParam != "" || pathObj.Clips != nil || pathObj.DashPattern != "" {
+		return 2, PathObject{}
+	}
+	if (pathObj.FillColor != nil && colorHasLocalShading(pathObj.FillColor)) || (pathObj.StrokeColor != nil && colorHasLocalShading((*FillColor)(pathObj.StrokeColor))) {
+		return 2, PathObject{}
+	}
+	fill := pathObj.Fill != nil && *pathObj.Fill
+	stroke := pathObj.Stroke == nil || *pathObj.Stroke
+	if fill && stroke {
+		return 2, PathObject{}
+	}
+	srcPath, err := geom.Path(pathObj)
+	if err != nil || len(srcPath) == 0 {
+		return 2, PathObject{}
+	}
+	var working GeometryPath
+	if fill {
+		working, err = geom.Normalize(srcPath, strings.EqualFold(pathObj.Rule, "Even-Odd"))
+		if err != nil || len(working) == 0 {
+			return 2, PathObject{}
+		}
+	} else if stroke {
+		lw := 0.353
+		if pathObj.LineWidth > 0 {
+			lw = pathObj.LineWidth
+		}
+		if pathObj.CTM != "" {
+			if scale, ok := editorMatrixSimilarity(NewMatrix(pathObj.CTM)); ok {
+				lw *= scale
+			} else {
+				return 2, PathObject{}
+			}
+		}
+		opts := StrokeOptions{Width: lw, Cap: pathObj.Cap, Join: pathObj.Join}
+		if pathObj.MiterLimitSet || pathObj.MiterLimit > 0 {
+			opts.MiterLimit = pathObj.MiterLimit
+			opts.MiterLimitSet = true
+		}
+		working, err = geom.Stroke(srcPath, opts)
+		if err != nil || len(working) == 0 {
+			return 2, PathObject{}
+		}
+	} else {
+		return 2, PathObject{}
+	}
+	intersected := false
+	rem := working
+	for _, rb := range boxes {
+		if !boxesIntersect(pathBox, rb) {
+			continue
+		}
+		rect := geometryRectangle(rb)
+		inter, iErr := geom.Combine(rem, rect, GeometryIntersect)
+		if iErr != nil {
+			return 2, PathObject{}
+		}
+		if len(inter) == 0 {
+			continue
+		}
+		intersected = true
+		rem, err = geom.Combine(rem, rect, GeometrySubtract)
+		if err != nil {
+			return 2, PathObject{}
+		}
+		if len(rem) == 0 {
+			return 2, PathObject{}
+		}
+	}
+	if !intersected {
+		return 0, PathObject{}
+	}
+	remBox, err := geom.Bounds(rem)
+	if err != nil || remBox.W <= 0 || remBox.H <= 0 {
+		return 2, PathObject{}
+	}
+	shifted, err := geom.Transform(rem, TranslationMatrix(-remBox.X, -remBox.Y))
+	if err != nil {
+		return 2, PathObject{}
+	}
+	abbr, err := shifted.OFD()
+	if err != nil || abbr == "" {
+		return 2, PathObject{}
+	}
+	next := cloneEditorData(pathObj)
+	next.Boundary = editorBoxString(remBox)
+	next.CTM = ""
+	next.AbbreviatedData = abbr
+	next.Rule = ""
+	if stroke && !fill {
+		t, f := true, false
+		next.Fill = &t
+		next.Stroke = &f
+		if pathObj.StrokeColor != nil {
+			fc := cloneEditorData(FillColor(*pathObj.StrokeColor))
+			next.FillColor = &fc
+		} else {
+			next.FillColor = &FillColor{Value: "0 0 0"}
+		}
+		next.StrokeColor = nil
+		next.LineWidth = 0
+		next.LineWidthSet = false
+	}
+	return 1, next
+}
+
+// redactTextObject 物理删除与脱敏框相交的字形字符并按簇保留多对多CGTransform，返回0不变、1局部改写、2全部删除
+// 入参: t 原文字对象, runs 对应主页面字形度量结果, boxes 页面脱敏框列表, pageBox 页面物理边界
 // 返回: int 处理动作, TextObject 局部改写后的文字对象
 func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pageBox Box) (int, TextObject) {
-	boundary, err := ParseBox(t.Boundary)
-	if err != nil || !boxIntersectsAny(boundary, boxes) {
-		return 0, TextObject{}
-	}
-	if boxContainedInAny(boundary, boxes) {
-		return 2, TextObject{}
-	}
+	boundary, boundErr := ParseBox(t.Boundary)
 	var charBoxes []Box
 	for _, run := range runs {
 		for _, b := range run.Boxes {
 			charBoxes = append(charBoxes, Box{X: b.X + pageBox.X, Y: b.Y + pageBox.Y, W: b.W, H: b.H})
 		}
 	}
+	boundaryHit := boundErr == nil && boxIntersectsAny(boundary, boxes)
+	charHit := false
+	for _, cb := range charBoxes {
+		if boxIntersectsAny(cb, boxes) {
+			charHit = true
+			break
+		}
+	}
+	if !boundaryHit && !charHit {
+		return 0, TextObject{}
+	}
+	if boundErr == nil && boxContainedInAny(boundary, boxes) && !charHit {
+		return 2, TextObject{}
+	}
 	chars := []rune(t.Text())
 	if len(chars) == 0 {
+		if boundErr == nil && boxContainedInAny(boundary, boxes) {
+			return 2, TextObject{}
+		}
 		return 0, TextObject{}
 	}
 	if len(charBoxes) != len(chars) {
-		return 2, TextObject{}
+		if boundaryHit {
+			return 2, TextObject{}
+		}
+		return 0, TextObject{}
 	}
+	type effChar struct {
+		charIdx int
+		ch      rune
+		keep    bool
+	}
+	effective := make([]effChar, 0, len(chars))
 	removedAny := false
-	keptCount := 0
-	keep := make([]bool, len(chars))
 	for i, ch := range chars {
 		if ch == '\n' {
 			continue
 		}
-		if boxIntersectsAny(charBoxes[i], boxes) {
+		hit := boxIntersectsAny(charBoxes[i], boxes)
+		if hit {
 			removedAny = true
-			continue
 		}
-		keep[i] = true
-		keptCount++
+		effective = append(effective, effChar{charIdx: i, ch: ch, keep: !hit})
 	}
 	if !removedAny {
 		return 0, TextObject{}
+	}
+	type cgCluster struct {
+		mapping CGTransform
+		start   int
+		end     int
+		valid   bool
+	}
+	clusters := make([]cgCluster, 0, len(t.CGTransform))
+	for _, m := range t.CGTransform {
+		codeCount := m.CodeCount
+		if codeCount <= 0 {
+			codeCount = 1
+		}
+		start := m.CodePosition
+		end := start + codeCount
+		if start < 0 || end > len(effective) {
+			continue
+		}
+		clusterRemoved := false
+		for idx := start; idx < end; idx++ {
+			if !effective[idx].keep {
+				clusterRemoved = true
+				break
+			}
+		}
+		if clusterRemoved {
+			for idx := start; idx < end; idx++ {
+				effective[idx].keep = false
+			}
+			continue
+		}
+		clusters = append(clusters, cgCluster{mapping: m, start: start, end: end, valid: true})
+	}
+	keptCount := 0
+	for _, ec := range effective {
+		if ec.keep {
+			keptCount++
+		}
 	}
 	if keptCount == 0 {
 		return 2, TextObject{}
@@ -682,31 +1082,97 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 	if err != nil || len(points) != len(chars) {
 		return 2, TextObject{}
 	}
-	glyphs := make(map[int]string)
-	for _, mapping := range t.CGTransform {
-		if mapping.CodeCount == mapping.GlyphCount {
-			for j, g := range strings.Fields(mapping.Glyphs) {
-				glyphs[mapping.CodePosition+j] = g
-			}
+	clusterByStart := make(map[int]cgCluster, len(clusters))
+	for _, c := range clusters {
+		if c.valid {
+			clusterByStart[c.start] = c
 		}
 	}
+	oldToNew := make([]int, len(effective))
+	for i := range oldToNew {
+		oldToNew[i] = -1
+	}
 	var codes []TextCode
-	var transforms []CGTransform
-	srcGlyphIdx := 0
 	keptIdx := 0
-	for i, ch := range chars {
-		if ch == '\n' {
+	emitRange := func(start, end int) {
+		for idx := start; idx < end; {
+			if c, ok := clusterByStart[idx]; ok && c.end <= end {
+				pt := points[effective[c.start].charIdx]
+				var sb strings.Builder
+				for k := c.start; k < c.end; k++ {
+					sb.WriteRune(effective[k].ch)
+					oldToNew[k] = keptIdx
+					keptIdx++
+				}
+				tc := TextCode{X: ofdNumber(pt.X), Y: ofdNumber(pt.Y), Value: escapeOFDText(sb.String())}
+				if c.mapping.GlyphCount > 1 && c.end-c.start == c.mapping.GlyphCount {
+					dxVals := make([]string, 0, c.end-c.start-1)
+					dyVals := make([]string, 0, c.end-c.start-1)
+					hasDY := false
+					for k := c.start + 1; k < c.end; k++ {
+						prevPt := points[effective[k-1].charIdx]
+						curPt := points[effective[k].charIdx]
+						dxVals = append(dxVals, ofdNumber(curPt.X-prevPt.X))
+						dy := curPt.Y - prevPt.Y
+						if math.Abs(dy) > 1e-6 {
+							hasDY = true
+						}
+						dyVals = append(dyVals, ofdNumber(dy))
+					}
+					tc.DeltaX = strings.Join(dxVals, " ")
+					if hasDY {
+						tc.DeltaY = strings.Join(dyVals, " ")
+					}
+				}
+				codes = append(codes, tc)
+				idx = c.end
+				continue
+			}
+			ec := effective[idx]
+			if ec.keep {
+				pt := points[ec.charIdx]
+				codes = append(codes, TextCode{X: ofdNumber(pt.X), Y: ofdNumber(pt.Y), Value: escapeOFDText(string(ec.ch))})
+				oldToNew[idx] = keptIdx
+				keptIdx++
+			}
+			idx++
+		}
+	}
+	offset := 0
+	for _, tc := range t.TextCode {
+		n := len(textCodeRunes(tc.Value))
+		if n == 0 || offset+n > len(effective) {
+			break
+		}
+		allKeep := true
+		for k := offset; k < offset+n; k++ {
+			if !effective[k].keep {
+				allKeep = false
+				break
+			}
+		}
+		if allKeep {
+			codes = append(codes, cloneEditorData(tc))
+			for k := offset; k < offset+n; k++ {
+				oldToNew[k] = keptIdx
+				keptIdx++
+			}
+		} else {
+			emitRange(offset, offset+n)
+		}
+		offset += n
+	}
+	if offset < len(effective) {
+		emitRange(offset, len(effective))
+	}
+	var transforms []CGTransform
+	for _, c := range clusters {
+		if !c.valid || oldToNew[c.start] < 0 {
 			continue
 		}
-		if keep[i] {
-			pt := points[i]
-			codes = append(codes, TextCode{X: ofdNumber(pt.X), Y: ofdNumber(pt.Y), Value: escapeOFDText(string(ch))})
-			if g, ok := glyphs[srcGlyphIdx]; ok {
-				transforms = append(transforms, CGTransform{CodePosition: keptIdx, CodeCount: 1, GlyphCount: 1, Glyphs: g})
-			}
-			keptIdx++
-		}
-		srcGlyphIdx++
+		nextMap := c.mapping
+		nextMap.CodePosition = oldToNew[c.start]
+		transforms = append(transforms, nextMap)
 	}
 	next := cloneEditorData(t)
 	next.TextCode = codes
@@ -715,10 +1181,10 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 	return 1, next
 }
 
-// redactImagePixels 将图片中落入页面脱敏区域的像素永久覆写为实心遮罩色并编码为PNG
-// 入参: renderer 页面渲染器, img 图片对象, boxes 页面脱敏框列表, fillRGBA 遮罩像素色
+// redactImagePixels 将图片中落入页面脱敏区域的像素永久覆写为实心遮罩色并编码为PNG，支持蒙版预合成与旋转精确涂黑
+// 入参: renderer 页面渲染器, img 图片对象, parentMatrix 父级页面变换矩阵, boxes 页面脱敏框列表, fillRGBA 遮罩像素色
 // 返回: []byte 脱敏后PNG字节（未相交返回nil）, error 解码或编码错误
-func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, boxes []Box, fillRGBA color.NRGBA) ([]byte, error) {
+func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, parentMatrix Matrix, boxes []Box, fillRGBA color.NRGBA) ([]byte, error) {
 	boundary, err := ParseBox(img.Boundary)
 	if err != nil || boundary.W <= 0 || boundary.H <= 0 {
 		return nil, nil
@@ -727,7 +1193,7 @@ func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, boxes []
 	if img.CTM == "" {
 		ctm = Matrix{a: boundary.W, d: boundary.H}
 	}
-	toPage := TranslationMatrix(boundary.X, boundary.Y).Multiply(ctm)
+	toPage := parentMatrix.Multiply(TranslationMatrix(boundary.X, boundary.Y)).Multiply(ctm)
 	inv, ok := toPage.Invert()
 	if !ok {
 		return nil, nil
@@ -736,16 +1202,28 @@ func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, boxes []
 	if err != nil || srcImg == nil {
 		return nil, err
 	}
+	if img.ImageMask != "" {
+		mask, maskErr := renderer.imageObjectMask(img, srcImg)
+		if maskErr != nil {
+			return nil, maskErr
+		}
+		srcImg, err = imageWithEffectsCompat(context.Background(), srcImg, mask, nil, renderer.compatibility.RelaxImageMask, false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	bounds := srcImg.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
 		return nil, nil
 	}
-	var pixelRects []image.Rectangle
+	axisAligned := math.Abs(toPage.b) <= 1e-9 && math.Abs(toPage.c) <= 1e-9
+	type pixelTask struct {
+		rect image.Rectangle
+		box  Box
+	}
+	var tasks []pixelTask
 	for _, rb := range boxes {
-		if !boxesIntersect(boundary, rb) {
-			continue
-		}
 		corners := [4]Point{
 			{X: rb.X, Y: rb.Y},
 			{X: rb.X + rb.W, Y: rb.Y},
@@ -774,17 +1252,38 @@ func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, boxes []
 		x1 := min(w, int(math.Ceil(maxU*float64(w))))
 		y1 := min(h, int(math.Ceil(maxV*float64(h))))
 		if x1 > x0 && y1 > y0 {
-			pixelRects = append(pixelRects, image.Rect(x0, y0, x1, y1))
+			tasks = append(tasks, pixelTask{rect: image.Rect(x0, y0, x1, y1), box: rb})
 		}
 	}
-	if len(pixelRects) == 0 {
+	if len(tasks) == 0 {
 		return nil, nil
 	}
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(dst, dst.Bounds(), srcImg, bounds.Min, draw.Src)
 	fillImg := image.NewUniform(fillRGBA)
-	for _, rect := range pixelRects {
-		draw.Draw(dst, rect, fillImg, image.Point{}, draw.Src)
+	painted := false
+	for _, task := range tasks {
+		if axisAligned {
+			draw.Draw(dst, task.rect, fillImg, image.Point{}, draw.Src)
+			painted = true
+			continue
+		}
+		rb := task.box
+		invW, invH := 1.0/float64(w), 1.0/float64(h)
+		for py := task.rect.Min.Y; py < task.rect.Max.Y; py++ {
+			v := (float64(py) + 0.5) * invH
+			for px := task.rect.Min.X; px < task.rect.Max.X; px++ {
+				u := (float64(px) + 0.5) * invW
+				pageX, pageY := toPage.Transform(u, v)
+				if pageX >= rb.X && pageX <= rb.X+rb.W && pageY >= rb.Y && pageY <= rb.Y+rb.H {
+					dst.SetNRGBA(px, py, fillRGBA)
+					painted = true
+				}
+			}
+		}
+	}
+	if !painted {
+		return nil, nil
 	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, dst); err != nil {
@@ -793,16 +1292,17 @@ func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, boxes []
 	return buf.Bytes(), nil
 }
 
-// redactCompositeObject 销毁复合对象内部与脱敏框相交的文字和图片成员
-// 入参: page 零基页码, id 复合对象标识, boxes 页面脱敏框列表, report 统计累计
-// 返回: error 编辑错误
-func (e *Editor) redactCompositeObject(page int, id string, boxes []Box, report *RedactionReport) error {
-	path := ObjectPath{ID: id}
+// redactCompositePath 递归物理销毁复合对象内部与脱敏框相交的文字、路径及局部像素图片，并同步清除富文本明文元数据
+// 入参: page 零基页码, path 复合对象路径, boxes 页面脱敏框列表, fillRGBA 遮罩像素色, report 统计累计
+// 返回: bool 该复合对象是否已被整体删空, error 编辑错误
+func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fillRGBA color.NRGBA, report *RedactionReport) (bool, error) {
 	members, err := e.CompositeObjects(page, path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var delIndexes []int
+	var partialImages []int
+	modified := false
 	for i, m := range members {
 		if !boxIntersectsAny(m.Bounds, boxes) {
 			continue
@@ -812,27 +1312,298 @@ func (e *Editor) redactCompositeObject(page int, id string, boxes []Box, report 
 			delIndexes = append(delIndexes, i)
 			report.RemovedText++
 		case "PathObject":
-			if boxContainedInAny(m.Bounds, boxes) {
-				delIndexes = append(delIndexes, i)
-				report.MaskedPaths++
-			}
+			delIndexes = append(delIndexes, i)
+			report.MaskedPaths++
 		case "ImageObject":
 			if boxContainedInAny(m.Bounds, boxes) {
 				delIndexes = append(delIndexes, i)
 				report.MaskedImages++
+			} else {
+				partialImages = append(partialImages, i)
+			}
+		case "CompositeObject":
+			if boxContainedInAny(m.Bounds, boxes) {
+				delIndexes = append(delIndexes, i)
+				report.RemovedText++
+			} else {
+				subPath := ObjectPath{ID: path.ID, Children: append(slices.Clone(path.Children), i)}
+				emptied, subErr := e.redactCompositePath(page, subPath, boxes, fillRGBA, report)
+				if subErr != nil {
+					return false, subErr
+				}
+				if emptied {
+					delIndexes = append(delIndexes, i)
+				} else {
+					modified = true
+				}
 			}
 		}
 	}
-	if len(delIndexes) == 0 {
-		return nil
+	for _, imgIdx := range partialImages {
+		err := e.editCompositeObjects(page, path, []int{imgIdx}, func(r *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
+			node := nodes[0]
+			if node.object.Type != "ImageObject" {
+				return nil
+			}
+			img := node.object.ImageObject
+			parentMat := node.parent
+			if !node.boundaryInCTM {
+				b, bErr := ParseBox(img.Boundary)
+				if bErr == nil {
+					imgCopy := img
+					imgCopy.Boundary = editorBoxString(Box{X: 0, Y: 0, W: b.W, H: b.H})
+					parentMat = TranslationMatrix(b.X, b.Y).Multiply(node.parent)
+					img = imgCopy
+				}
+			}
+			masked, maskErr := e.redactImagePixels(r, img, parentMat, boxes, fillRGBA)
+			if maskErr != nil || masked == nil {
+				return maskErr
+			}
+			resID, addErr := e.AddImage(masked)
+			if addErr != nil {
+				return addErr
+			}
+			nextObj := cloneEditorData(node.object)
+			nextObj.ImageObject.ResourceID = resID
+			nextObj.ImageObject.Substitution = ""
+			nextObj.ImageObject.ImageMask = ""
+			if err := node.update(nextObj); err != nil {
+				return err
+			}
+			modified = true
+			report.MaskedImages++
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
 	}
-	if len(delIndexes) == len(members) {
-		return e.DeleteObject(page, id)
+	if len(delIndexes) == len(members) && len(members) > 0 {
+		if len(path.Children) == 0 {
+			return true, e.DeleteObject(page, path.ID)
+		}
+		return true, nil
 	}
-	return e.DeleteCompositeObjects(page, path, delIndexes)
+	if len(delIndexes) > 0 {
+		if err := e.DeleteCompositeObjects(page, path, delIndexes); err != nil {
+			return false, err
+		}
+		modified = true
+	}
+	if modified && len(path.Children) == 0 && e.hasRichTextMetadata(page, []string{path.ID}) {
+		if err := e.cleanupRichTextMetadata(page, []string{path.ID}); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
-// mergeLineBoxes 将同行相邻字符框合并为紧凑行矩形以减少冗余遮罩数量
+// redactPageTemplates 检查并隔离脱敏当前页绑定的模板页中被脱敏框命中的内容，避免污染其他页面
+// 入参: page 零基页码, boxes 页面脱敏框列表, pageBox 页面物理边界, fillRGBA 遮罩像素色, report 统计累计
+// 返回: error 模板读写或脱敏错误
+func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGBA color.NRGBA, report *RedactionReport) error {
+	templates, err := e.PageTemplates(page)
+	if err != nil || len(templates) == 0 {
+		return err
+	}
+	if err := e.prepareSourceIDs(); err != nil {
+		return err
+	}
+	r, err := e.reader(nil)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	pendingParts := make(map[string][]byte)
+	type pendingTpl struct {
+		oldID    string
+		newID    string
+		location string
+		zOrder   string
+		name     string
+	}
+	var pending []pendingTpl
+	for _, ref := range templates {
+		tplDef, err := editorTemplateDefinition(r, ref.TemplateID)
+		if err != nil {
+			return err
+		}
+		tplContent, err := r.readPageContent(context.Background(), Page{ID: tplDef.ID, BaseLoc: tplDef.BaseLoc}, false, false)
+		if err != nil {
+			return err
+		}
+		tplRenderer := e.newRenderer(r)
+		tplRenderer.SetRenderAnnotations(false)
+		unbindTpl := tplRenderer.bindPageResources(tplContent)
+		tplOnly := *tplContent
+		tplOnly.Template = nil
+		tplText, err := tplRenderer.PageTextContext(context.Background(), &tplOnly)
+		if err != nil {
+			unbindTpl()
+			return err
+		}
+		runsByID := make(map[string][]TextRun)
+		for _, run := range tplText.Runs {
+			if run.ID != "" {
+				runsByID[run.ID] = append(runsByID[run.ID], run)
+			}
+		}
+		cloned := cloneEditorData(*tplContent)
+		tplChanged := false
+		restoreScope := e.bindParsedScope(tplContent.pageResources)
+		for li := range cloned.Content.Layer {
+			layer := &cloned.Content.Layer[li]
+			kept := make([]GraphicObject, 0, len(layer.Objects))
+			for _, obj := range layer.Objects {
+				switch obj.Type {
+				case "TextObject":
+					action, nextText := e.redactTextObject(obj.TextObject, runsByID[obj.TextObject.ID], boxes, pageBox)
+					if action == 2 {
+						tplChanged = true
+						report.RemovedText++
+						continue
+					}
+					if action == 1 {
+						tplChanged = true
+						report.RemovedText++
+						kept = append(kept, GraphicObject{Type: "TextObject", TextObject: nextText})
+						continue
+					}
+				case "ImageObject":
+					if imgBox, ok := objectBoundaryBox(obj); ok && boxIntersectsAny(imgBox, boxes) {
+						masked, maskErr := e.redactImagePixels(tplRenderer, obj.ImageObject, IdentityMatrix(), boxes, fillRGBA)
+						if maskErr != nil {
+							restoreScope()
+							unbindTpl()
+							return maskErr
+						}
+						if masked != nil {
+							resID, addErr := e.AddImage(masked)
+							if addErr != nil {
+								restoreScope()
+								unbindTpl()
+								return addErr
+							}
+							nextImg := cloneEditorData(obj.ImageObject)
+							nextImg.ResourceID = resID
+							nextImg.Substitution = ""
+							nextImg.ImageMask = ""
+							tplChanged = true
+							report.MaskedImages++
+							kept = append(kept, GraphicObject{Type: "ImageObject", ImageObject: nextImg})
+							continue
+						}
+					}
+				case "PathObject":
+					if pathBox, ok := objectBoundaryBox(obj); ok && boxIntersectsAny(pathBox, boxes) {
+						action, nextPath := e.redactPathObject(obj.PathObject, pathBox, boxes)
+						if action == 2 {
+							tplChanged = true
+							report.MaskedPaths++
+							continue
+						}
+						if action == 1 {
+							tplChanged = true
+							report.MaskedPaths++
+							kept = append(kept, GraphicObject{Type: "PathObject", PathObject: nextPath})
+							continue
+						}
+					}
+				case "CompositeObject":
+					if compBox, ok := objectBoundaryBox(obj); ok && boxIntersectsAny(compBox, boxes) {
+						tplChanged = true
+						report.RemovedText++
+						continue
+					}
+				}
+				kept = append(kept, obj)
+			}
+			layer.Objects = kept
+		}
+		restoreScope()
+		unbindTpl()
+		if !tplChanged {
+			continue
+		}
+		tplPath := r.ResPath(tplDef.BaseLoc)
+		tplDir := path.Dir(tplPath)
+		cloned.PageRes = resolveTemplatePageRes(r, tplDir, cloned.PageRes)
+		xmlBytes, err := marshalTransformedTemplateXML(&cloned)
+		if err != nil {
+			return err
+		}
+		root, err := parseEditorXML(xmlBytes)
+		if err != nil {
+			return err
+		}
+		ids := make(map[string]string)
+		if err := e.collectCompositeIDs(root, ids); err != nil {
+			return err
+		}
+		xmlBytes, err = editorXMLRemapIDs(xmlBytes, root, ids)
+		if err != nil {
+			return err
+		}
+		newID, err := e.nextID()
+		if err != nil {
+			return err
+		}
+		location := packageAvailableName(r, pendingParts, path.Join(tplDir, "Template_"+newID+".xml"))
+		pendingParts[location] = xmlBytes
+		zOrder := ref.ZOrder
+		if zOrder == "" {
+			zOrder = tplDef.ZOrder
+		}
+		pending = append(pending, pendingTpl{oldID: ref.TemplateID, newID: newID, location: location, zOrder: zOrder, name: tplDef.Name})
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	document, err := r.readFile(r.documentRoot)
+	if err != nil {
+		return err
+	}
+	entry, err := parseEditorXML(document)
+	if err != nil {
+		return err
+	}
+	common := entry.child("CommonData")
+	if common == nil {
+		return fmt.Errorf("document has no CommonData")
+	}
+	var fragments []byte
+	for _, item := range pending {
+		attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: item.newID}, {Name: xml.Name{Local: "BaseLoc"}, Value: "/" + item.location}, {Name: xml.Name{Local: "ZOrder"}, Value: editorTemplateOrder(item.zOrder)}}
+		if item.name != "" {
+			attrs.add("Name", item.name)
+		}
+		fragment, err := common.containerXML("TemplatePage", attrs, nil)
+		if err != nil {
+			return err
+		}
+		fragments = append(fragments, fragment...)
+	}
+	at := common.close
+	if node := common.child("DefaultCS"); node != nil {
+		at = node.start
+	}
+	pendingParts[r.documentRoot] = editorPatchXML(document, []editorXMLPatch{{at, at, fragments}})
+	if err := e.commitLayerTemplateParts(r, pendingParts); err != nil {
+		return err
+	}
+	for _, item := range pending {
+		if err := e.UnbindTemplate(page, item.oldID); err != nil {
+			return err
+		}
+		if err := e.BindTemplate(page, item.newID, item.zOrder); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mergeLineBoxes 将同行相邻字符框合并为紧凑行矩形以减少冗余遮罩数量，避开竖排、反序或大倾角误合并
 // 入参: boxes 原始字符框列表
 // 返回: []Box 合并后的行矩形列表
 func mergeLineBoxes(boxes []Box) []Box {
@@ -843,14 +1614,24 @@ func mergeLineBoxes(boxes []Box) []Box {
 		}
 		if len(merged) > 0 {
 			last := &merged[len(merged)-1]
-			sameRow := math.Abs(last.Y-b.Y) <= math.Max(0.8, math.Min(last.H, b.H)*0.5) && b.X >= last.X-0.5 && b.X <= last.X+last.W+math.Max(2.0, last.H*1.5)
-			if sameRow {
+			lastMidY := last.Y + last.H/2
+			curMidY := b.Y + b.H/2
+			minH := math.Min(last.H, b.H)
+			maxH := math.Max(last.H, b.H)
+			heightClose := maxH <= minH*1.8+0.5
+			yAligned := math.Abs(lastMidY-curMidY) <= math.Max(0.6, minH*0.35)
+			xGap := b.X - (last.X + last.W)
+			xAdjacent := xGap >= -math.Min(last.W, b.W)*0.5 && xGap <= math.Max(1.5, minH*1.2)
+			if heightClose && yAligned && xAdjacent {
 				x1 := math.Min(last.X, b.X)
 				y1 := math.Min(last.Y, b.Y)
 				x2 := math.Max(last.X+last.W, b.X+b.W)
 				y2 := math.Max(last.Y+last.H, b.Y+b.H)
-				*last = Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
-				continue
+				cand := Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+				if cand.H <= maxH*1.4+0.5 {
+					*last = cand
+					continue
+				}
 			}
 		}
 		merged = append(merged, b)
