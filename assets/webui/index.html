@@ -171,6 +171,7 @@
 					<option value="" hidden>旋转</option>
 					<option value="90">右转90°</option>
 					<option value="-90">左转90°</option>
+					<option value="180">旋转180°</option>
 				</select>
 				<select id="objectFlip" class="order-select" disabled>
 					<option value="" hidden>翻转</option>
@@ -356,6 +357,11 @@
 					<div class="form-row"><label for="objectHeight">高度</label><div class="form-unit"><input id="objectHeight" type="number" min="0" step="any" required><span>mm</span></div></div>
 				</div>
 				<div class="form-row"><span>比例</span><label class="form-check"><input id="objectAspect" type="checkbox" checked>锁定</label></div>
+				<div class="form-row"><label for="objectAngle">旋转</label><div class="form-unit"><input id="objectAngle" type="number" step="any" value="0"><span>°</span></div></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="objectSkewX">横斜</label><div class="form-unit"><input id="objectSkewX" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
+					<div class="form-row"><label for="objectSkewY">纵斜</label><div class="form-unit"><input id="objectSkewY" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
+				</div>
 				<div class="form-actions"><div id="objectBoundsStatus" class="form-status"></div><button id="objectBoundsCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>

@@ -178,10 +178,17 @@ func (e *Editor) TransformSelection(page int, objects, annotations []string, mat
 }
 
 // RotateSelection 绕正文与注解的共同可见范围中心旋转，保留相对位置及资源
-// 入参: page 页面索引, objects 正文标识, annotations 注解标识, degrees 顺时针角度，仅支持90度的整数倍
+// 入参: page 页面索引, objects 正文标识, annotations 注解标识, degrees 顺时针角度
 // 返回: error 标识、度量或编辑错误
 func (e *Editor) RotateSelection(page int, objects, annotations []string, degrees int) error {
-	matrix, err := editorRotation(degrees)
+	return e.RotateSelectionAngle(page, objects, annotations, float64(degrees))
+}
+
+// RotateSelectionAngle 绕正文与注解的共同可见范围中心按任意角度旋转，保留相对位置及资源
+// 入参: page 页面索引, objects 正文标识, annotations 注解标识, degrees 顺时针角度，单位为度
+// 返回: error 标识、度量或编辑错误
+func (e *Editor) RotateSelectionAngle(page int, objects, annotations []string, degrees float64) error {
+	matrix, err := editorRotationAngle(degrees)
 	if err != nil {
 		return err
 	}
@@ -598,10 +605,17 @@ func (e *Editor) TargetsBounds(page int, paths []ObjectPath) (Box, error) {
 }
 
 // RotateTargets 绕共同中心旋转跨容器选区
-// 入参: page 页面索引, paths 完整对象路径, degrees 顺时针直角角度
+// 入参: page 页面索引, paths 完整对象路径, degrees 顺时针角度
 // 返回: error 路径或变换错误
 func (e *Editor) RotateTargets(page int, paths []ObjectPath, degrees int) error {
-	matrix, err := editorRotation(degrees)
+	return e.RotateTargetsAngle(page, paths, float64(degrees))
+}
+
+// RotateTargetsAngle 绕共同中心按任意角度旋转跨容器选区
+// 入参: page 页面索引, paths 完整对象路径, degrees 顺时针角度，单位为度
+// 返回: error 路径或变换错误
+func (e *Editor) RotateTargetsAngle(page int, paths []ObjectPath, degrees float64) error {
+	matrix, err := editorRotationAngle(degrees)
 	if err != nil {
 		return err
 	}

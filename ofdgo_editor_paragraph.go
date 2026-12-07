@@ -1,0 +1,1205 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ofdgo
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+// TextParagraph 保存页面版面自动聚合的逻辑文本段落及流式重排信息
+type TextParagraph struct {
+	Selection       TextSelection
+	Analysis        TextSelectionAnalysis
+	RichText        RichText
+	Bounds          Box
+	LineCount       int
+	LineHeight      float64
+	FirstLineIndent float64
+	Align           string
+	Reflow          bool
+}
+
+// paragraphCandidate 保存同容器内可用于段落聚类的横排文字候选信息
+type paragraphCandidate struct {
+	id           string
+	index        int
+	position     ObjectPosition
+	bounds       Box
+	baseline     float64
+	endBaseline  float64
+	left         float64
+	right        float64
+	size         float64
+	firstAdvance float64
+	text         string
+	multiLine    bool
+}
+
+// paragraphObstacle 保存同容器内可能阻断段落聚合的非文本对象范围
+type paragraphObstacle struct {
+	bounds  Box
+	isImage bool
+}
+
+// paragraphLine 表示按基线和列间距聚合后的单个逻辑行段
+type paragraphLine struct {
+	items       []paragraphCandidate
+	bounds      Box
+	baseline    float64
+	endBaseline float64
+	left        float64
+	right       float64
+	size        float64
+	firstAdv    float64
+	text        string
+}
+
+// selectionLineTolerance 返回同一逻辑行的基线垂直容差
+// 入参: sizeA 第一字号, sizeB 第二字号，单位为毫米
+// 返回: float64 基线容差，单位为毫米
+func selectionLineTolerance(sizeA, sizeB float64) float64 {
+	base := sizeA
+	if sizeB > 0 && (base <= 0 || sizeB < base) {
+		base = sizeB
+	}
+	return math.Max(0.35, base*0.35)
+}
+
+// boxesIntersect 判断两个非空轴对齐矩形是否存在重叠区域
+// 入参: a 第一个矩形, b 第二个矩形
+// 返回: bool 是否相交
+func boxesIntersect(a, b Box) bool {
+	if a.W <= 0 || a.H <= 0 || b.W <= 0 || b.H <= 0 {
+		return false
+	}
+	return a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
+
+// objectBoundaryBox 解析对象自身的页面Boundary边界
+// 入参: object 图形对象
+// 返回: Box 对象边界, bool 是否有效
+func objectBoundaryBox(object GraphicObject) (Box, bool) {
+	boundary, _ := editorGeometry(object)
+	if boundary == "" {
+		return Box{}, false
+	}
+	box, err := ParseBox(boundary)
+	if err != nil || !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+		return Box{}, false
+	}
+	return box, true
+}
+
+// validateSelectionOrder 允许无遮挡冲突的非连续Z序选区，阻止跳过与选区重叠的同容器对象
+// 入参: page 页面索引, selection 文字选区, parts 选区成员, bounds 选区范围, layer 顶层图层, renderer 复合度量器, nodes 复合节点列表
+// 返回: error 叠压冲突错误
+func (e *Editor) validateSelectionOrder(page int, selection TextSelection, parts []TextSelectionPart, bounds Box, layer *Layer, renderer *Renderer, nodes []*editorCompositeNode) error {
+	if len(parts) < 2 {
+		return nil
+	}
+	positions := make([]int, len(parts))
+	selected := make(map[int]bool, len(parts))
+	for i, part := range parts {
+		positions[i] = part.position.Index
+		selected[part.position.Index] = true
+	}
+	slices.Sort(positions)
+	contiguous := true
+	for i := 1; i < len(positions); i++ {
+		if positions[i] != positions[i-1]+1 {
+			contiguous = false
+			break
+		}
+	}
+	if contiguous {
+		return nil
+	}
+	minPos, maxPos := positions[0], positions[len(positions)-1]
+	if selection.Root != nil {
+		parent := parts[0].container
+		var skipped []int
+		order := 0
+		for i, node := range nodes {
+			if node.span.parent != parent {
+				continue
+			}
+			if order > minPos && order < maxPos && !selected[order] {
+				skipped = append(skipped, i)
+			}
+			order++
+		}
+		if len(skipped) == 0 {
+			return nil
+		}
+		members, err := e.measureCompositeSelection(renderer, nodes, skipped)
+		if err != nil {
+			return fmt.Errorf("text selection skips unselected container members")
+		}
+		for _, member := range members {
+			if boxesIntersect(member.Bounds, bounds) {
+				return fmt.Errorf("text selection skips overlapping container members")
+			}
+		}
+		return nil
+	}
+	if layer == nil {
+		return fmt.Errorf("text selection skips unselected container members")
+	}
+	_, containerIndexes := e.objectOrderIndexes(page, layer, parts[0].ID)
+	for pos, layerIdx := range containerIndexes {
+		if pos <= minPos || pos >= maxPos || selected[pos] {
+			continue
+		}
+		box, ok := objectBoundaryBox(layer.Objects[layerIdx])
+		if !ok || boxesIntersect(box, bounds) {
+			return fmt.Errorf("text selection skips overlapping container members")
+		}
+	}
+	return nil
+}
+
+// DetectTextParagraph 从指定文字对象出发自动探测同容器内逻辑段落并生成流式富文本
+// 仅聚合水平正向、无阻隔且Z序安全的文本对象，独立单行或无法聚合时安全回退为单对象段落
+// 入参: page 页面索引, seed 种子文字对象路径（支持页面顶层及复合对象内部）
+// 返回: TextParagraph 探测到的段落信息, error 路径或对象错误
+func (e *Editor) DetectTextParagraph(page int, seed ObjectPath) (TextParagraph, error) {
+	defer e.bindPageIndex(page)()
+	if seed.Signature != "" || (seed.ID == "") == (seed.Annotation == "") {
+		return TextParagraph{}, fmt.Errorf("invalid text paragraph seed path")
+	}
+	var root *ObjectPath
+	var seedID string
+	var seedIdx int
+	if len(seed.Children) > 0 {
+		parent := cloneEditorData(seed)
+		seedIdx = parent.Children[len(parent.Children)-1]
+		parent.Children = slices.Clone(parent.Children[:len(parent.Children)-1])
+		root = &parent
+	} else {
+		if seed.Annotation != "" {
+			return TextParagraph{}, fmt.Errorf("paragraph detection requires a text object")
+		}
+		seedID = seed.ID
+	}
+	candidates, obstacles, seedPos, err := e.collectParagraphCandidates(page, root, seedID, seedIdx)
+	if err != nil {
+		return TextParagraph{}, err
+	}
+	lines, seedLine := buildParagraphLines(candidates, obstacles, seedPos)
+	if seedLine < 0 {
+		return TextParagraph{}, fmt.Errorf("seed text object cannot be grouped")
+	}
+	selectedLines := expandParagraphLines(lines, seedLine, obstacles)
+	return e.buildTextParagraph(page, root, selectedLines, candidates[seedPos])
+}
+
+// DetectTextParagraphs 扫描页面顶层全部可编辑横排文字并返回去重后的逻辑段落列表
+// 入参: page 页面索引
+// 返回: []TextParagraph 按阅读顺序排列的逻辑段落, error 页码或读取错误
+func (e *Editor) DetectTextParagraphs(page int) ([]TextParagraph, error) {
+	defer e.bindPageIndex(page)()
+	content, err := e.page(page)
+	if err != nil {
+		return nil, err
+	}
+	visited := make(map[string]bool)
+	var result []TextParagraph
+	for _, layer := range content.Content.Layer {
+		for _, object := range layer.Objects {
+			if object.Type != "TextObject" {
+				continue
+			}
+			id := object.TextObject.ID
+			if visited[id] {
+				continue
+			}
+			paragraph, err := e.DetectTextParagraph(page, ObjectPath{ID: id})
+			if err != nil {
+				visited[id] = true
+				continue
+			}
+			for _, memberID := range paragraph.Selection.IDs {
+				visited[memberID] = true
+			}
+			result = append(result, paragraph)
+		}
+	}
+	slices.SortStableFunc(result, func(a, b TextParagraph) int {
+		if math.Abs(a.Bounds.Y-b.Bounds.Y) > 1.0 {
+			if a.Bounds.Y < b.Bounds.Y {
+				return -1
+			}
+			return 1
+		}
+		if a.Bounds.X < b.Bounds.X {
+			return -1
+		}
+		if a.Bounds.X > b.Bounds.X {
+			return 1
+		}
+		return 0
+	})
+	return result, nil
+}
+
+// collectParagraphCandidates 收集与种子处于同一直接容器的横排候选文字及非文本阻隔范围
+// 入参: page 页面索引, root 父复合路径（顶层为nil）, seedID 顶层种子标识, seedIdx 内部种子序号
+// 返回: []paragraphCandidate 候选文字, []paragraphObstacle 非文本阻隔, int 种子候选下标, error 错误信息
+func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID string, seedIdx int) ([]paragraphCandidate, []paragraphObstacle, int, error) {
+	var candidates []paragraphCandidate
+	var obstacles []paragraphObstacle
+	seedPos := -1
+	if root != nil {
+		reader, renderer, _, nodes, err := e.compositeScope(page, *root)
+		if err != nil {
+			return nil, nil, -1, err
+		}
+		defer reader.Close()
+		if seedIdx < 0 || seedIdx >= len(nodes) {
+			return nil, nil, -1, fmt.Errorf("composite seed index %d out of range", seedIdx)
+		}
+		parent := nodes[seedIdx].span.parent
+		var sameContainer []int
+		for i, node := range nodes {
+			if node.span.parent == parent {
+				sameContainer = append(sameContainer, i)
+			}
+		}
+		members, err := e.measureCompositeSelection(renderer, nodes, sameContainer)
+		if err != nil {
+			return nil, nil, -1, err
+		}
+		for i, member := range members {
+			idx := sameContainer[i]
+			if member.Object.Type != "TextObject" {
+				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: member.Object.Type == "ImageObject"})
+				}
+				continue
+			}
+			if !member.Capabilities.RewriteText {
+				if idx == seedIdx {
+					return nil, nil, -1, member.Capabilities.editError()
+				}
+				continue
+			}
+			cand, ok := e.makeParagraphCandidate(member.Object.TextObject.ID, idx, member.Position, member.Object.TextObject, member.Matrix)
+			if !ok {
+				if idx == seedIdx {
+					return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")
+				}
+				continue
+			}
+			if idx == seedIdx {
+				seedPos = len(candidates)
+			}
+			candidates = append(candidates, cand)
+		}
+		if seedPos < 0 {
+			return nil, nil, -1, fmt.Errorf("seed text object not found")
+		}
+		return candidates, obstacles, seedPos, nil
+	}
+	layer, _, err := e.findObject(page, seedID)
+	if err != nil {
+		return nil, nil, -1, err
+	}
+	info, err := e.PageObjectInfo(page)
+	if err != nil {
+		return nil, nil, -1, err
+	}
+	_, containerIndexes := e.objectOrderIndexes(page, layer, seedID)
+	for _, layerIdx := range containerIndexes {
+		object := layer.Objects[layerIdx]
+		id := editorObjectID(object)
+		if object.Type != "TextObject" {
+			if box, ok := objectBoundaryBox(object); ok {
+				obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: object.Type == "ImageObject"})
+			}
+			continue
+		}
+		entry, ok := info[id]
+		if !ok || !entry.Capabilities.RewriteText {
+			if id == seedID {
+				if ok {
+					return nil, nil, -1, entry.Capabilities.editError()
+				}
+				return nil, nil, -1, fmt.Errorf("seed text object is not editable")
+			}
+			continue
+		}
+		resolved, err := e.resolveEditorStyle(object, layer.DrawParam)
+		if err != nil {
+			if id == seedID {
+				return nil, nil, -1, err
+			}
+			continue
+		}
+		box, err := ParseBox(object.TextObject.Boundary)
+		if err != nil {
+			if id == seedID {
+				return nil, nil, -1, err
+			}
+			continue
+		}
+		matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(object.TextObject.CTM))
+		cand, valid := e.makeParagraphCandidate(id, entry.Position.Index, entry.Position, resolved.TextObject, matrix)
+		if !valid {
+			if id == seedID {
+				return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")
+			}
+			continue
+		}
+		if id == seedID {
+			seedPos = len(candidates)
+		}
+		candidates = append(candidates, cand)
+	}
+	if seedPos < 0 {
+		return nil, nil, -1, fmt.Errorf("seed text object not found")
+	}
+	return candidates, obstacles, seedPos, nil
+}
+
+// makeParagraphCandidate 验证单个文字对象并计算其精确页面字形范围与基线信息
+// 入参: id 对象标识, index 序号, pos 容器位置, t 解析后文字对象, m 局部到页面矩阵
+// 返回: paragraphCandidate 候选信息, bool 是否可参与段落聚类
+func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition, t TextObject, m Matrix) (paragraphCandidate, bool) {
+	if t.ReadDirection != 0 || t.CharDirection != 0 || math.Abs(m.b) > 1e-9 || math.Abs(m.c) > 1e-9 || m.a <= 0 || m.d <= 0 {
+		return paragraphCandidate{}, false
+	}
+	if math.Abs(m.a-m.d) > 1e-6*math.Max(m.a, m.d) {
+		return paragraphCandidate{}, false
+	}
+	if t.Clips != nil || len(t.Actions) != 0 || t.DrawParam != "" || t.Alpha != nil && *t.Alpha != 255 || t.Visible != nil && !*t.Visible || t.Stroke != nil && *t.Stroke || t.Fill != nil && !*t.Fill || t.HScale != 0 && t.HScale != 1 || t.Weight != 0 && t.Weight != 400 && t.Weight != 700 {
+		return paragraphCandidate{}, false
+	}
+	if err := validateTextGlyphs(t, 1<<16); err != nil {
+		return paragraphCandidate{}, false
+	}
+	for _, transform := range t.CGTransform {
+		if transform.CodeCount != transform.GlyphCount {
+			return paragraphCandidate{}, false
+		}
+	}
+	points, err := e.selectionTextPoints(t)
+	if err != nil || len(points) == 0 {
+		return paragraphCandidate{}, false
+	}
+	font, err := e.editorFont(t.Font)
+	if err != nil {
+		return paragraphCandidate{}, false
+	}
+	text := t.Text()
+	chars := []rune(text)
+	var firstPt, lastPt Point
+	var firstChar, lastChar rune
+	hasVisible := false
+	visibleCount := 0
+	var bounds Box
+	multiLine := false
+	scale := t.HScale
+	if scale == 0 {
+		scale = 1
+	}
+	upem := float64(font.UnitsPerEm())
+	for i, ch := range chars {
+		if ch == '\n' {
+			multiLine = true
+			continue
+		}
+		pt := points[i]
+		px, py := m.Transform(pt.X, pt.Y)
+		if !finite(px) || !finite(py) {
+			return paragraphCandidate{}, false
+		}
+		if !hasVisible {
+			firstPt, firstChar, hasVisible = pt, ch, true
+		}
+		lastPt, lastChar = pt, ch
+		visibleCount++
+		glyph := font.GlyphIndex(ch)
+		adv := float64(font.GlyphAdvance(glyph)) * t.Size / upem * scale * m.a
+		if adv <= 0 {
+			adv = t.Size * m.a * 0.5
+		}
+		charBox := Box{X: px, Y: py - t.Size*m.d, W: adv, H: t.Size * m.d}
+		bounds = unionTextBox(bounds, charBox)
+	}
+	if !hasVisible || bounds.W <= 0 || bounds.H <= 0 {
+		return paragraphCandidate{}, false
+	}
+	fx, fy := m.Transform(firstPt.X, firstPt.Y)
+	lx, ly := m.Transform(lastPt.X, lastPt.Y)
+	lastGlyph := font.GlyphIndex(lastChar)
+	firstGlyph := font.GlyphIndex(firstChar)
+	for _, mapping := range t.CGTransform {
+		glyphs := parseInts(mapping.Glyphs)
+		if len(glyphs) == 0 {
+			continue
+		}
+		if mapping.CodePosition == 0 {
+			firstGlyph = uint16(glyphs[0])
+		}
+		if visibleCount-1 >= mapping.CodePosition && visibleCount-1 < mapping.CodePosition+mapping.CodeCount {
+			idx := visibleCount - 1 - mapping.CodePosition
+			if idx >= 0 && idx < len(glyphs) {
+				lastGlyph = uint16(glyphs[idx])
+			}
+		}
+	}
+	firstAdv := float64(font.GlyphAdvance(firstGlyph)) * t.Size / upem * scale * m.a
+	lastAdv := float64(font.GlyphAdvance(lastGlyph)) * t.Size / upem * scale * m.a
+	if firstAdv <= 0 {
+		firstAdv = t.Size * m.a * 0.5
+	}
+	right := lx + lastAdv
+	if right < bounds.X+bounds.W {
+		right = bounds.X + bounds.W
+	}
+	return paragraphCandidate{
+		id:           id,
+		index:        index,
+		position:     pos,
+		bounds:       bounds,
+		baseline:     fy,
+		endBaseline:  ly,
+		left:         fx,
+		right:        right,
+		size:         t.Size * m.d,
+		firstAdvance: firstAdv,
+		text:         text,
+		multiLine:    multiLine,
+	}, true
+}
+
+// hasVerticalBarrier 判断同一行两段文字之间是否存在竖线或图片阻隔
+// 入参: left 左段右边缘, right 右段左边缘, top 行顶, bottom 行底, obstacles 非文本阻隔列表
+// 返回: bool 是否存在垂直阻隔
+func hasVerticalBarrier(left, right, top, bottom float64, obstacles []paragraphObstacle) bool {
+	if right <= left {
+		return false
+	}
+	gapBox := Box{X: left, Y: top, W: right - left, H: bottom - top}
+	for _, obs := range obstacles {
+		if !boxesIntersect(obs.bounds, gapBox) {
+			continue
+		}
+		if obs.isImage {
+			return true
+		}
+		if obs.bounds.H >= (bottom-top)*0.7 && obs.bounds.W <= math.Max(1.5, right-left) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasHorizontalBarrier 判断上下两行之间是否存在表格横线、分隔线或插图阻隔
+// 入参: upper 上行, lower 下行, obstacles 非文本阻隔列表
+// 返回: bool 是否存在水平阻隔
+func hasHorizontalBarrier(upper, lower paragraphLine, obstacles []paragraphObstacle) bool {
+	x1 := math.Min(upper.left, lower.left)
+	x2 := math.Max(upper.right, lower.right)
+	width := x2 - x1
+	if width <= 0 {
+		return false
+	}
+	yTop := upper.bounds.Y + upper.bounds.H - 0.35
+	yBottom := lower.bounds.Y + 0.35
+	if yBottom <= yTop {
+		yTop = upper.endBaseline
+		yBottom = lower.baseline - lower.size*0.6
+	}
+	if yBottom <= yTop {
+		return false
+	}
+	band := Box{X: x1, Y: yTop, W: width, H: yBottom - yTop}
+	for _, obs := range obstacles {
+		if !boxesIntersect(obs.bounds, band) {
+			continue
+		}
+		if obs.isImage {
+			return true
+		}
+		overlapX := math.Min(obs.bounds.X+obs.bounds.W, x2) - math.Max(obs.bounds.X, x1)
+		if overlapX >= width*0.3 && obs.bounds.H <= math.Max(2.5, (yBottom-yTop)*1.5) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildParagraphLines 将同容器候选文字按基线聚类并按列间距和竖向阻隔切分为逻辑行段
+// 入参: candidates 候选文字列表, obstacles 非文本阻隔列表, seedPos 种子在候选中的下标
+// 返回: []paragraphLine 按垂直阅读顺序排列的行段列表, int 种子所在行段下标
+func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphObstacle, seedPos int) ([]paragraphLine, int) {
+	order := make([]int, len(candidates))
+	for i := range candidates {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if candidates[a].baseline < candidates[b].baseline {
+			return -1
+		}
+		if candidates[a].baseline > candidates[b].baseline {
+			return 1
+		}
+		if candidates[a].left < candidates[b].left {
+			return -1
+		}
+		if candidates[a].left > candidates[b].left {
+			return 1
+		}
+		return 0
+	})
+	var lines []paragraphLine
+	seedLine := -1
+	for start := 0; start < len(order); {
+		first := candidates[order[start]]
+		end := start + 1
+		if !first.multiLine {
+			for end < len(order) {
+				next := candidates[order[end]]
+				if next.multiLine || next.baseline-first.baseline > selectionLineTolerance(first.size, next.size) {
+					break
+				}
+				end++
+			}
+		}
+		row := order[start:end]
+		slices.SortStableFunc(row, func(a, b int) int {
+			if candidates[a].left < candidates[b].left {
+				return -1
+			}
+			if candidates[a].left > candidates[b].left {
+				return 1
+			}
+			return 0
+		})
+		segStart := 0
+		for segStart < len(row) {
+			segEnd := segStart + 1
+			for segEnd < len(row) {
+				prev := candidates[row[segEnd-1]]
+				curr := candidates[row[segEnd]]
+				maxSize := math.Max(prev.size, curr.size)
+				gap := curr.left - prev.right
+				if gap > maxSize*2.2 || gap < -maxSize*0.2 {
+					break
+				}
+				top := math.Min(prev.bounds.Y, curr.bounds.Y)
+				bottom := math.Max(prev.bounds.Y+prev.bounds.H, curr.bounds.Y+curr.bounds.H)
+				if hasVerticalBarrier(prev.right, curr.left, top, bottom, obstacles) {
+					break
+				}
+				segEnd++
+			}
+			seg := paragraphLine{}
+			var sb strings.Builder
+			for k := segStart; k < segEnd; k++ {
+				candIdx := row[k]
+				c := candidates[candIdx]
+				if candIdx == seedPos {
+					seedLine = len(lines)
+				}
+				seg.items = append(seg.items, c)
+				seg.bounds = unionTextBox(seg.bounds, c.bounds)
+				if k == segStart {
+					seg.baseline = c.baseline
+					seg.left = c.left
+					seg.firstAdv = c.firstAdvance
+				}
+				seg.endBaseline = math.Max(seg.endBaseline, c.endBaseline)
+				if c.right > seg.right {
+					seg.right = c.right
+				}
+				if c.size > seg.size {
+					seg.size = c.size
+				}
+				sb.WriteString(c.text)
+			}
+			seg.text = sb.String()
+			lines = append(lines, seg)
+			segStart = segEnd
+		}
+		start = end
+	}
+	return lines, seedLine
+}
+
+// endsWithSentencePunctuation 判断行尾非空字符是否为常见句末标点
+// 入参: text 行文本
+// 返回: bool 是否以句末标点结束
+func endsWithSentencePunctuation(text string) bool {
+	trimmed := strings.TrimRightFunc(text, unicode.IsSpace)
+	if trimmed == "" {
+		return false
+	}
+	runes := []rune(trimmed)
+	switch runes[len(runes)-1] {
+	case '。', '！', '？', '；', '：', '.', '!', '?', ';', ':':
+		return true
+	}
+	return false
+}
+
+// expandParagraphLines 从种子行段向上和向下贪心聚合属于同一逻辑段落的相邻行段
+// 入参: lines 全容器逻辑行段列表, seedLine 种子行段下标, obstacles 非文本阻隔列表
+// 返回: []paragraphLine 按从上到下排列的段落行段列表
+func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []paragraphObstacle) []paragraphLine {
+	selected := []paragraphLine{lines[seedLine]}
+	paraLeft := lines[seedLine].left
+	paraRight := lines[seedLine].right
+	var spacings []float64
+	avgSpacing := func() float64 {
+		if len(spacings) == 0 {
+			return 0
+		}
+		sum := 0.0
+		for _, v := range spacings {
+			sum += v
+		}
+		return sum / float64(len(spacings))
+	}
+	compatible := func(upper, lower paragraphLine, allowUpperIndent bool) (float64, bool) {
+		dy := lower.baseline - upper.endBaseline
+		maxSize := math.Max(upper.size, lower.size)
+		minSize := math.Min(upper.size, lower.size)
+		if minSize <= 0 || maxSize/minSize > 1.18 {
+			return 0, false
+		}
+		if dy < maxSize*0.85 || dy > maxSize*2.45 {
+			return 0, false
+		}
+		if avg := avgSpacing(); avg > 0 && math.Abs(dy-avg) > math.Max(1.2, avg*0.3) {
+			return 0, false
+		}
+		overlap := math.Min(upper.right, lower.right) - math.Max(upper.left, lower.left)
+		if overlap <= 0 {
+			return 0, false
+		}
+		leftDiff := math.Abs(upper.left - lower.left)
+		rightDiff := math.Abs(upper.right - lower.right)
+		centerDiff := math.Abs((upper.left+upper.right)/2 - (lower.left+lower.right)/2)
+		isLeftAligned := leftDiff <= maxSize*0.65
+		isFirstIndent := allowUpperIndent && upper.left-lower.left > maxSize*0.65 && upper.left-lower.left <= maxSize*2.8 && (upper.right >= lower.right-maxSize*2.5 || rightDiff <= maxSize*1.2)
+		isCenterAligned := centerDiff <= maxSize*0.65
+		isRightAligned := rightDiff <= maxSize*0.65
+		if !isLeftAligned && !isFirstIndent && !isCenterAligned && !isRightAligned {
+			return 0, false
+		}
+		if hasHorizontalBarrier(upper, lower, obstacles) {
+			return 0, false
+		}
+		return dy, true
+	}
+	findNext := func(current paragraphLine, down bool) int {
+		best := -1
+		bestDy := math.MaxFloat64
+		for i, cand := range lines {
+			var dy float64
+			if down {
+				dy = cand.baseline - current.endBaseline
+			} else {
+				dy = current.baseline - cand.endBaseline
+			}
+			if dy <= 0 || dy >= bestDy {
+				continue
+			}
+			overlap := math.Min(current.right, cand.right) - math.Max(current.left, cand.left)
+			if overlap <= 0 {
+				continue
+			}
+			maxSize := math.Max(current.size, cand.size)
+			if dy > maxSize*3.0 {
+				continue
+			}
+			best = i
+			bestDy = dy
+		}
+		return best
+	}
+	for {
+		curr := selected[len(selected)-1]
+		nextIdx := findNext(curr, true)
+		if nextIdx < 0 {
+			break
+		}
+		next := lines[nextIdx]
+		maxSize := math.Max(curr.size, next.size)
+		if len(selected) >= 2 && paraRight-curr.right > maxSize*2.2 && (endsWithSentencePunctuation(curr.text) || curr.right-curr.left < (paraRight-paraLeft)*0.75) {
+			break
+		}
+		if next.left-paraLeft > maxSize*0.8 && next.left-curr.left > maxSize*0.8 {
+			break
+		}
+		dy, ok := compatible(curr, next, len(selected) == 1)
+		if !ok {
+			break
+		}
+		selected = append(selected, next)
+		spacings = append(spacings, dy)
+		if next.left < paraLeft {
+			paraLeft = next.left
+		}
+		if next.right > paraRight {
+			paraRight = next.right
+		}
+	}
+	for {
+		curr := selected[0]
+		if len(selected) >= 2 && curr.left-selected[1].left > math.Max(curr.size, selected[1].size)*0.8 {
+			break
+		}
+		prevIdx := findNext(curr, false)
+		if prevIdx < 0 {
+			break
+		}
+		prev := lines[prevIdx]
+		maxSize := math.Max(prev.size, curr.size)
+		if paraRight-prev.right > maxSize*2.2 && (endsWithSentencePunctuation(prev.text) || prev.right-prev.left < (paraRight-paraLeft)*0.78) {
+			break
+		}
+		dy, ok := compatible(prev, curr, true)
+		if !ok {
+			break
+		}
+		selected = append([]paragraphLine{prev}, selected...)
+		spacings = append(spacings, dy)
+		if prev.left < paraLeft {
+			paraLeft = prev.left
+		}
+		if prev.right > paraRight {
+			paraRight = prev.right
+		}
+	}
+	return selected
+}
+
+// buildTextParagraph 将聚合后的逻辑行段校验并构造完整的TextParagraph与流式RichText
+// 入参: page 页面索引, root 父复合路径, lines 聚合行段, seed 种子候选
+// 返回: TextParagraph 段落模型, error 分析错误
+func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragraphLine, seed paragraphCandidate) (TextParagraph, error) {
+	selection := TextSelection{Root: root}
+	for _, line := range lines {
+		for _, item := range line.items {
+			if root != nil {
+				selection.Indexes = append(selection.Indexes, item.index)
+			} else {
+				selection.IDs = append(selection.IDs, item.id)
+			}
+		}
+	}
+	analysis, err := e.AnalyzeTextSelection(page, selection)
+	if err != nil {
+		fallback := TextSelection{Root: root}
+		if root != nil {
+			fallback.Indexes = []int{seed.index}
+		} else {
+			fallback.IDs = []string{seed.id}
+		}
+		analysis, err = e.AnalyzeTextSelection(page, fallback)
+		if err != nil {
+			return TextParagraph{}, err
+		}
+		lines = []paragraphLine{{
+			items: []paragraphCandidate{seed}, bounds: seed.bounds, baseline: seed.baseline, endBaseline: seed.endBaseline,
+			left: seed.left, right: seed.right, size: seed.size, firstAdv: seed.firstAdvance, text: seed.text,
+		}}
+	}
+	runByKey := make(map[string]TextFormat, len(analysis.Parts))
+	for i, part := range analysis.Parts {
+		key := part.ID
+		if root != nil {
+			key = strconv.Itoa(part.Index)
+		}
+		if i < len(analysis.RichText.Runs) {
+			runByKey[key] = analysis.RichText.Runs[i].Format
+		}
+	}
+	paraLeft := lines[0].left
+	paraRight := lines[0].right
+	top := lines[0].bounds.Y
+	bottom := lines[0].bounds.Y + lines[0].bounds.H
+	maxSize := lines[0].size
+	for _, line := range lines[1:] {
+		if line.left < paraLeft {
+			paraLeft = line.left
+		}
+		if line.right > paraRight {
+			paraRight = line.right
+		}
+		if line.bounds.Y < top {
+			top = line.bounds.Y
+		}
+		if line.bounds.Y+line.bounds.H > bottom {
+			bottom = line.bounds.Y + line.bounds.H
+		}
+		if line.size > maxSize {
+			maxSize = line.size
+		}
+	}
+	firstIndent := 0.0
+	if len(lines) >= 2 {
+		bodyLeft := lines[1].left
+		for _, line := range lines[2:] {
+			if line.left < bodyLeft {
+				bodyLeft = line.left
+			}
+		}
+		bodyAligned := true
+		for _, line := range lines[1:] {
+			if math.Abs(line.left-bodyLeft) > maxSize*0.65 {
+				bodyAligned = false
+				break
+			}
+		}
+		if bodyAligned && lines[0].left-bodyLeft >= maxSize*0.75 && lines[0].left-bodyLeft <= maxSize*2.8 {
+			firstIndent = math.Round((lines[0].left-bodyLeft)*100) / 100
+			paraLeft = bodyLeft
+		}
+	}
+	lineHeight := 0.0
+	if len(lines) >= 2 {
+		sumDy, count := 0.0, 0
+		for i := 1; i < len(lines); i++ {
+			dy := lines[i].baseline - lines[i-1].endBaseline
+			if dy > 0 {
+				sumDy += dy
+				count++
+			}
+		}
+		if count > 0 {
+			lineHeight = math.Round((sumDy/float64(count))*100) / 100
+		}
+	}
+	align := detectParagraphAlign(lines, paraLeft, paraRight, firstIndent, maxSize)
+	var runs []RichTextRun
+	appendRun := func(text string, format TextFormat) {
+		if text == "" {
+			return
+		}
+		if len(runs) > 0 && runs[len(runs)-1].Format == format {
+			runs[len(runs)-1].Text += text
+			return
+		}
+		runs = append(runs, RichTextRun{Text: text, Format: format})
+	}
+	for i, line := range lines {
+		var lastFmt TextFormat
+		for j, item := range line.items {
+			key := item.id
+			if root != nil {
+				key = strconv.Itoa(item.index)
+			}
+			fmtStyle := runByKey[key]
+			if j > 0 {
+				prev := line.items[j-1]
+				gap := item.left - prev.right
+				if gap >= math.Min(prev.size, item.size)*0.22 && !strings.HasSuffix(prev.text, " ") && !strings.HasPrefix(item.text, " ") {
+					appendRun(" ", fmtStyle)
+				}
+			}
+			appendRun(item.text, fmtStyle)
+			lastFmt = fmtStyle
+		}
+		if i+1 < len(lines) {
+			next := lines[i+1]
+			softWrap := !strings.HasSuffix(line.text, "\n") && line.right+next.firstAdv >= paraRight-maxSize*0.65
+			if softWrap {
+				if needsJoinSpace(line.text, next.text) {
+					appendRun(" ", lastFmt)
+				}
+			} else {
+				appendRun("\n", lastFmt)
+			}
+		}
+	}
+	firstAscent := lines[0].size * 0.85
+	if len(lines[0].items) > 0 {
+		maxAscent := 0.0
+		for _, item := range lines[0].items {
+			key := item.id
+			if root != nil {
+				key = strconv.Itoa(item.index)
+			}
+			fmtStyle := runByKey[key]
+			if font, err := e.editorFont(fmtStyle.Font); err == nil && font.UnitsPerEm() > 0 {
+				a, _, _ := font.VerticalMetrics()
+				if asc := float64(a) * fmtStyle.Size / float64(font.UnitsPerEm()); asc > maxAscent {
+					maxAscent = asc
+				}
+			}
+		}
+		if maxAscent > 0 {
+			firstAscent = maxAscent
+		}
+	}
+	top = lines[0].baseline - firstAscent
+	paraWidth := math.Max(maxSize, paraRight-paraLeft+0.05)
+	bounds := Box{X: paraLeft, Y: top, W: paraWidth, H: math.Max(maxSize, bottom-top)}
+	rich := RichText{
+		Runs: runs,
+		Layout: TextLayout{
+			Wrap:            len(lines) > 1,
+			Align:           align,
+			LineHeight:      lineHeight,
+			FirstLineIndent: firstIndent,
+			AutoBidi:        true,
+		},
+	}
+	return TextParagraph{
+		Selection:       analysis.Selection,
+		Analysis:        analysis,
+		RichText:        rich,
+		Bounds:          bounds,
+		LineCount:       len(lines),
+		LineHeight:      lineHeight,
+		FirstLineIndent: firstIndent,
+		Align:           align,
+		Reflow:          analysis.Reflow,
+	}, nil
+}
+
+// detectParagraphAlign 根据行起止边界与中心位置推断段落对齐方式
+// 入参: lines 段落行列表, paraLeft 段落左边界, paraRight 段落右边界, firstIndent 首行缩进, maxSize 最大字号
+// 返回: string 对齐方式（left、center、right或justify）
+func detectParagraphAlign(lines []paragraphLine, paraLeft, paraRight, firstIndent, maxSize float64) string {
+	if len(lines) < 2 {
+		return "left"
+	}
+	tol := maxSize * 0.65
+	center := (paraLeft + paraRight) / 2
+	allLeft, allRight, allCenter := true, true, true
+	fullRightCount := 0
+	for i, line := range lines {
+		expectedLeft := paraLeft
+		if i == 0 && firstIndent > 0 {
+			expectedLeft += firstIndent
+		}
+		if math.Abs(line.left-expectedLeft) > tol {
+			allLeft = false
+		}
+		if math.Abs(line.right-paraRight) > tol {
+			allRight = false
+		} else if i < len(lines)-1 {
+			fullRightCount++
+		}
+		if math.Abs((line.left+line.right)/2-center) > tol {
+			allCenter = false
+		}
+	}
+	if allLeft && fullRightCount >= len(lines)-1 && len(lines) >= 2 {
+		return "justify"
+	}
+	if allLeft {
+		return "left"
+	}
+	if allCenter {
+		return "center"
+	}
+	if allRight {
+		return "right"
+	}
+	return "left"
+}
+
+// needsJoinSpace 判断软折行拼接的两行文本之间是否需要补充空格以防英文数字粘连
+// 入参: left 上行文本, right 下行文本
+// 返回: bool 是否需要补空格
+func needsJoinSpace(left, right string) bool {
+	if left == "" || right == "" {
+		return false
+	}
+	lr := []rune(left)
+	rr := []rune(right)
+	a, b := lr[len(lr)-1], rr[0]
+	if unicode.IsSpace(a) || unicode.IsSpace(b) || a == '-' {
+		return false
+	}
+	isASCIIWord := func(r rune) bool {
+		return r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z'
+	}
+	return isASCIIWord(a) && isASCIIWord(b)
+}
+
+// shiftFollowingParagraphs 在段落重排高度变化后安全顺延同容器内同栏下方的后续文本块
+// 仅在增高逼近撞车或缩短收拢正文空洞时平移，遇阻隔或越过页底安全区自动停止，属于同一撤销事务
+// 入参: page 页面索引, root 父复合路径（顶层为nil）, selfID 新段落标识, selfIndex 复合内新段落序号, oldBox 原段落范围, newBox 新段落范围, lineHeight 行距
+// 返回: error 变换错误
+func (e *Editor) shiftFollowingParagraphs(page int, root *ObjectPath, selfID string, selfIndex int, oldBox, newBox Box, lineHeight float64) error {
+	oldBottom := oldBox.Y + oldBox.H
+	newBottom := newBox.Y + newBox.H
+	deltaY := newBottom - oldBottom
+	if math.Abs(deltaY) <= 0.25 {
+		return nil
+	}
+	pageBox, err := e.pageAreaBox(page)
+	if err != nil {
+		return err
+	}
+	footerLimit := pageBox.Y + pageBox.H*0.9
+	safeBottom := pageBox.Y + pageBox.H - 5
+	type movableBlock struct {
+		id     string
+		index  int
+		bounds Box
+	}
+	var below []movableBlock
+	var barriers []Box
+	if root != nil {
+		members, err := e.CompositeObjects(page, *root)
+		if err != nil || selfIndex < 0 || selfIndex >= len(members) {
+			return nil
+		}
+		selfContainer := members[selfIndex].Position.Container
+		for i, member := range members {
+			if i == selfIndex || member.Position.Container != selfContainer {
+				continue
+			}
+			box := member.Bounds
+			if box.W <= 0 || box.H <= 0 || box.Y < oldBottom-0.5 {
+				continue
+			}
+			overlapX := math.Min(box.X+box.W, oldBox.X+oldBox.W) - math.Max(box.X, oldBox.X)
+			if overlapX <= 0 {
+				continue
+			}
+			if box.W > oldBox.W*1.6 || box.Y >= footerLimit {
+				barriers = append(barriers, box)
+				continue
+			}
+			isText := member.Object.Type == "TextObject"
+			if !isText && member.Object.Type == "CompositeObject" {
+				if _, _, _, richErr := e.CompositeRichText(page, member); richErr == nil {
+					isText = true
+				}
+			}
+			if !isText || !member.Capabilities.Transform {
+				barriers = append(barriers, box)
+				continue
+			}
+			below = append(below, movableBlock{index: i, bounds: box})
+		}
+	} else {
+		layer, _, err := e.findObject(page, selfID)
+		if err != nil {
+			return nil
+		}
+		info, err := e.PageObjectInfo(page)
+		if err != nil {
+			return nil
+		}
+		_, containerIndexes := e.objectOrderIndexes(page, layer, selfID)
+		for _, layerIdx := range containerIndexes {
+			object := layer.Objects[layerIdx]
+			id := editorObjectID(object)
+			if id == selfID {
+				continue
+			}
+			box, ok := objectBoundaryBox(object)
+			if !ok || box.Y < oldBottom-0.5 {
+				continue
+			}
+			overlapX := math.Min(box.X+box.W, oldBox.X+oldBox.W) - math.Max(box.X, oldBox.X)
+			if overlapX <= 0 {
+				continue
+			}
+			if box.W > oldBox.W*1.6 || box.Y >= footerLimit {
+				barriers = append(barriers, box)
+				continue
+			}
+			isText := object.Type == "TextObject"
+			if !isText && object.Type == "CompositeObject" {
+				if _, richErr := e.RichText(page, id); richErr == nil {
+					isText = true
+				}
+			}
+			entry, exists := info[id]
+			if !isText || !exists || !entry.Capabilities.Transform {
+				barriers = append(barriers, box)
+				continue
+			}
+			below = append(below, movableBlock{id: id, bounds: box})
+		}
+	}
+	if len(below) == 0 {
+		return nil
+	}
+	slices.SortFunc(below, func(a, b movableBlock) int {
+		if a.bounds.Y < b.bounds.Y {
+			return -1
+		}
+		if a.bounds.Y > b.bounds.Y {
+			return 1
+		}
+		return 0
+	})
+	firstBarrierY := safeBottom
+	for _, b := range barriers {
+		if b.Y < firstBarrierY {
+			firstBarrierY = b.Y
+		}
+	}
+	first := below[0]
+	if first.bounds.Y >= firstBarrierY {
+		return nil
+	}
+	step := lineHeight
+	if step <= 0 {
+		step = 5
+	}
+	if deltaY > 0 {
+		if newBottom+0.5 <= first.bounds.Y {
+			return nil
+		}
+	} else {
+		if first.bounds.Y-oldBottom > step*2.5 {
+			return nil
+		}
+	}
+	var targets []movableBlock
+	for _, item := range below {
+		if item.bounds.Y >= firstBarrierY {
+			break
+		}
+		if deltaY > 0 && item.bounds.Y+item.bounds.H+deltaY > firstBarrierY-0.5 {
+			return nil
+		}
+		targets = append(targets, item)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	shift := TranslationMatrix(0, deltaY)
+	if root != nil {
+		indexes := make([]int, len(targets))
+		for i, item := range targets {
+			indexes[i] = item.index
+		}
+		return e.TransformCompositeObjectsMatrix(page, *root, indexes, shift)
+	}
+	ids := make([]string, len(targets))
+	for i, item := range targets {
+		ids[i] = item.id
+	}
+	return e.TransformObjectsMatrix(page, ids, shift)
+}

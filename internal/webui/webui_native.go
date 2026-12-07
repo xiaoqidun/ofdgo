@@ -212,7 +212,7 @@ func renderPriority(args []any) (int, bool) {
 func nativeReadOnly(name string) bool {
 	switch name {
 	case "ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoDestinationView",
-		"ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
+		"ofdgoDetectParagraph", "ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
 		"ofdgoEditorInfo", "ofdgoExportAttachment", "ofdgoExportDocument", "ofdgoExportFormats", "ofdgoExportImages",
 		"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportVersion",
 		"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
@@ -1800,6 +1800,7 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 		fontAnnotations: renderer.RenderAnnotations(),
 		editing:         source.editing,
 		sourceSyncGen:   source.sourceSyncGen,
+		editorObjCache:  source.editorObjCache,
 	}, nil
 }
 

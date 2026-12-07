@@ -354,11 +354,28 @@ func (e *Editor) TransformCompositeObjects(page int, path ObjectPath, indexes []
 	return e.changeCompositeObjects(page, path, indexes, func(Box) Matrix { return Matrix{a: scale, d: scale, e: dx, f: dy} })
 }
 
+// TransformCompositeObjectsMatrix 对内部选区施加可逆页面仿射变换，只隔离被修改实例的资源
+// 入参: page 页面索引, path 父复合对象路径, indexes 成员序号, matrix 有限可逆页面变换
+// 返回: error 错误信息
+func (e *Editor) TransformCompositeObjectsMatrix(page int, path ObjectPath, indexes []int, matrix Matrix) error {
+	if _, ok := matrix.Invert(); !ok {
+		return fmt.Errorf("composite transform must be finite and invertible")
+	}
+	return e.changeCompositeObjects(page, path, indexes, func(Box) Matrix { return matrix })
+}
+
 // RotateCompositeObjects 绕内部选区的可见中心旋转，提交一次撤销记录
-// 入参: page 页面索引, path 父复合对象路径, indexes 成员序号, degrees 顺时针角度，为90度的整数倍
+// 入参: page 页面索引, path 父复合对象路径, indexes 成员序号, degrees 顺时针角度
 // 返回: error 错误信息
 func (e *Editor) RotateCompositeObjects(page int, path ObjectPath, indexes []int, degrees int) error {
-	m, err := editorRotation(degrees)
+	return e.RotateCompositeObjectsAngle(page, path, indexes, float64(degrees))
+}
+
+// RotateCompositeObjectsAngle 绕内部选区的可见中心按任意角度旋转，提交一次撤销记录
+// 入参: page 页面索引, path 父复合对象路径, indexes 成员序号, degrees 顺时针角度，单位为度
+// 返回: error 错误信息
+func (e *Editor) RotateCompositeObjectsAngle(page int, path ObjectPath, indexes []int, degrees float64) error {
+	m, err := editorRotationAngle(degrees)
 	if err != nil {
 		return err
 	}

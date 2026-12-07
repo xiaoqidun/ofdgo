@@ -4237,6 +4237,48 @@ button.outline-link:hover {
 	cursor: crosshair;
 }
 
+.edit-rotate {
+	left: 50%;
+	top: calc(-22px / var(--surface-scale));
+	width: calc(10px / var(--surface-scale));
+	height: calc(10px / var(--surface-scale));
+	border-radius: 50%;
+	cursor: grab;
+}
+
+.edit-rotate:hover,
+.edit-rotating .edit-rotate {
+	background: var(--accent);
+	cursor: grabbing;
+}
+
+.edit-rotate::after {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	width: calc(1px / var(--surface-scale));
+	height: calc(17px / var(--surface-scale));
+	background: var(--accent);
+	transform-origin: top center;
+	transform: translate(-50%, 0) rotate(var(--rotate-stem, 0deg)) translateY(calc(5px / var(--surface-scale)));
+	pointer-events: none;
+	content: "";
+}
+
+.edit-angle-tip {
+	position: absolute;
+	z-index: 3;
+	padding: calc(2px / var(--surface-scale)) calc(6px / var(--surface-scale));
+	border-radius: calc(4px / var(--surface-scale));
+	background: var(--accent);
+	color: #fff;
+	font-size: calc(11px / var(--surface-scale));
+	line-height: 1.3;
+	white-space: nowrap;
+	pointer-events: none;
+	transform-origin: center center;
+}
+
 .page-surface.sideways {
 	--resize-diagonal: nesw-resize;
 	--resize-antidiagonal: nwse-resize;

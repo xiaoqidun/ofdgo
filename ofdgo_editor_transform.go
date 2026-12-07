@@ -22,15 +22,59 @@ import (
 	"slices"
 )
 
-// editorRotation 返回无浮点误差的直角旋转矩阵
-// 入参: degrees 顺时针角度，仅支持90度的整数倍
+// editorRotationAngle 返回顺时针任意角度的旋转矩阵，90度整数倍使用精确直角矩阵
+// 入参: degrees 顺时针角度，单位为度
 // 返回: Matrix 旋转, error 角度错误
-func editorRotation(degrees int) (Matrix, error) {
-	if degrees%90 != 0 {
-		return Matrix{}, fmt.Errorf("rotation must be a multiple of 90 degrees")
+func editorRotationAngle(degrees float64) (Matrix, error) {
+	if !finite(degrees) {
+		return Matrix{}, fmt.Errorf("rotation angle must be finite")
 	}
-	turn := (degrees%360 + 360) % 360 / 90
-	return [...]Matrix{IdentityMatrix(), {b: 1, c: -1}, {a: -1, d: -1}, {b: -1, c: 1}}[turn], nil
+	normalized := math.Mod(degrees, 360)
+	if normalized < 0 {
+		normalized += 360
+	}
+	quarter := math.Round(normalized / 90)
+	if math.Abs(normalized-quarter*90) <= 1e-12 {
+		turn := int(quarter) % 4
+		return [...]Matrix{IdentityMatrix(), {b: 1, c: -1}, {a: -1, d: -1}, {b: -1, c: 1}}[turn], nil
+	}
+	rad := normalized * math.Pi / 180
+	cos, sin := math.Cos(rad), math.Sin(rad)
+	return Matrix{a: cos, b: sin, c: -sin, d: cos}, nil
+}
+
+// clipsContainedInBox 判断既有裁剪集合是否已将绘制范围严格约束在指定边界内
+// 入参: clips 变换前的裁剪集合, objectCTM 对象变换前的CTM, before 对象变换前的尺寸边界
+// 返回: bool 是否已被更紧裁剪包含，为true时追加外框裁剪数学等价冗余
+func clipsContainedInBox(clips *Clips, objectCTM Matrix, before Box) bool {
+	if clips == nil || len(clips.Clip) == 0 || before.W <= 0 || before.H <= 0 {
+		return false
+	}
+	const eps = 1e-5
+	usesObj := clips.usesObjectMatrix()
+	for _, clip := range clips.Clip {
+		if len(clip.Area) != 1 || len(clip.Area[0].Path) != 1 || len(clip.Area[0].Text) != 0 {
+			continue
+		}
+		area := clip.Area[0]
+		path := area.Path[0]
+		bounds, err := ParseBox(path.Boundary)
+		if err != nil || bounds.W <= 0 || bounds.H <= 0 {
+			continue
+		}
+		m := NewMatrix(area.CTM)
+		if usesObj {
+			m = objectCTM.Multiply(m)
+		}
+		box := m.TransformBox(bounds)
+		if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) {
+			continue
+		}
+		if box.X >= -eps && box.Y >= -eps && box.X+box.W <= before.W+eps && box.Y+box.H <= before.H+eps {
+			return true
+		}
+	}
+	return false
 }
 
 // editorFlip 返回指定方向的镜像矩阵
@@ -72,6 +116,11 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 		boundary, ctm = &object.CompositeObject.Boundary, &object.CompositeObject.CTM
 	}
 	before, _ := ParseBox(*boundary)
+	beforeCTM := NewMatrix(*ctm)
+	if object.Type == "ImageObject" && *ctm == "" {
+		beforeCTM = Matrix{a: before.W, d: before.H}
+	}
+	beforeClipped := clipsContainedInBox(*editorObjectClips(&object), beforeCTM, before)
 	after := matrix.TransformBox(before)
 	if object.Type == "ImageObject" && *ctm == "" {
 		if matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1 {
@@ -86,7 +135,7 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 	if clips := editorObjectClips(&object); *clips != nil && !(*clips).usesObjectMatrix() {
 		*clips = transformObjectClips(*clips, local)
 	}
-	if !matrixAxisAligned(matrix) && before.W > 0 && before.H > 0 {
+	if !matrixAxisAligned(matrix) && !beforeClipped && before.W > 0 && before.H > 0 {
 		clips := editorObjectClips(&object)
 		if *clips == nil {
 			*clips = &Clips{}
@@ -227,16 +276,32 @@ func (e *Editor) TransformObjectsMatrix(page int, ids []string, matrix Matrix) e
 // 入参: page 页面索引, id 对象标识, degrees 顺时针角度
 // 返回: error 错误信息
 func (e *Editor) RotateObject(page int, id string, degrees int) error {
-	return e.RotateObjects(page, []string{id}, degrees)
+	return e.RotateObjectsAngle(page, []string{id}, float64(degrees))
+}
+
+// RotateObjectAngle 绕对象可见范围中心按任意角度旋转
+// 入参: page 页面索引, id 对象标识, degrees 顺时针角度，单位为度
+// 返回: error 错误信息
+func (e *Editor) RotateObjectAngle(page int, id string, degrees float64) error {
+	return e.RotateObjectsAngle(page, []string{id}, degrees)
 }
 
 // RotateObjects 绕同页选区的可见范围中心旋转
 // 保留相对位置及资源，一次撤销恢复全部
 // 必要时将图片转为复合对象，保留原内容及标识
-// 入参: page 页面索引, ids 对象标识, degrees 顺时针角度，仅支持90度的整数倍
+// 入参: page 页面索引, ids 对象标识, degrees 顺时针角度
 // 返回: error 错误信息
 func (e *Editor) RotateObjects(page int, ids []string, degrees int) error {
-	matrix, err := editorRotation(degrees)
+	return e.RotateObjectsAngle(page, ids, float64(degrees))
+}
+
+// RotateObjectsAngle 绕同页选区的可见范围中心按任意角度旋转
+// 保留相对位置及资源，90度整数倍保持零浮点误差，一次撤销恢复全部
+// 必要时将图片转为复合对象，保留原内容及标识
+// 入参: page 页面索引, ids 对象标识, degrees 顺时针角度，单位为度
+// 返回: error 错误信息
+func (e *Editor) RotateObjectsAngle(page int, ids []string, degrees float64) error {
+	matrix, err := editorRotationAngle(degrees)
 	if err != nil {
 		return err
 	}

@@ -38,16 +38,19 @@ type TextSelection struct {
 
 // TextSelectionEdit 指定码点范围替换，空Text表示删除，Font覆盖所有剩余文字
 // Reflow非空时使用完整富文本显式重排并忽略范围和Text，Width为可选页面段落宽度，单位为毫米
+// Origin非空时覆盖重排结果的页面左上角原点，ShiftFollowing为true时重排后防重叠顺延同栏下方内容
 // Size为页面毫米字号，零值保持原字号，Color为空保持原颜色，FontData优先于Font
 type TextSelectionEdit struct {
-	Start, End int
-	Text       string
-	Font       string
-	FontData   []byte
-	Size       float64
-	Color      string
-	Reflow     *RichText
-	Width      float64
+	Start, End     int
+	Text           string
+	Font           string
+	FontData       []byte
+	Size           float64
+	Color          string
+	Reflow         *RichText
+	Width          float64
+	Origin         *Point
+	ShiftFollowing bool
 }
 
 // TextSelectionPart 保存源图元及合并文本码点范围，Matrix将TextObject局部坐标映射至页面
@@ -264,6 +267,9 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 	result := TextSelectionAnalysis{Selection: selection, Replace: true, Delete: true, Reflow: true}
 	result.Selection.IDs = slices.Clone(selection.IDs)
 	result.Selection.Indexes = slices.Clone(selection.Indexes)
+	var compositeRenderer *Renderer
+	var compositeNodes []*editorCompositeNode
+	var topLayer *Layer
 	if selection.Root != nil {
 		root := cloneEditorData(*selection.Root)
 		result.Selection.Root = &root
@@ -275,6 +281,7 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			return result, err
 		}
 		defer reader.Close()
+		compositeRenderer, compositeNodes = renderer, nodes
 		members, err := e.measureCompositeSelection(renderer, nodes, selection.Indexes)
 		if err != nil {
 			return result, err
@@ -314,6 +321,9 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			if err != nil {
 				return result, err
 			}
+			if topLayer == nil {
+				topLayer = layer
+			}
 			resolved, err := e.resolveEditorStyle(object, layer.DrawParam)
 			if err != nil {
 				return result, err
@@ -324,16 +334,6 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			}
 			container, _ := e.objectOrderIndexes(page, layer, t.ID)
 			result.Parts = append(result.Parts, TextSelectionPart{ID: t.ID, Index: position.Index, TextObject: resolved.TextObject, raw: t, Matrix: TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(t.CTM)), position: position, container: container})
-		}
-	}
-	positions := make([]int, len(result.Parts))
-	for i, part := range result.Parts {
-		positions[i] = part.position.Index
-	}
-	slices.Sort(positions)
-	for i := 1; i < len(positions); i++ {
-		if positions[i] != positions[i-1]+1 {
-			return result, fmt.Errorf("text selection skips unselected container members")
 		}
 	}
 	for i := range result.Parts {
@@ -384,6 +384,9 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			result.Reflow = false
 		}
 	}
+	if err := e.validateSelectionOrder(page, selection, result.Parts, result.Bounds, topLayer, compositeRenderer, compositeNodes); err != nil {
+		return result, err
+	}
 	slices.SortFunc(result.Parts, func(a, b TextSelectionPart) int {
 		ax, ay := a.Matrix.Transform(a.points[0].X, a.points[0].Y)
 		bx, by := b.Matrix.Transform(b.points[0].X, b.points[0].Y)
@@ -404,11 +407,13 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 	for start := 0; start < len(result.Parts); {
 		first := result.Parts[start]
 		_, anchor := first.Matrix.Transform(first.points[0].X, first.points[0].Y)
+		firstSize := first.TextObject.Size * first.Matrix.d
 		end := start + 1
 		for end < len(result.Parts) {
 			part := result.Parts[end]
 			_, y := part.Matrix.Transform(part.points[0].X, part.points[0].Y)
-			if y-anchor > 1e-6 {
+			partSize := part.TextObject.Size * part.Matrix.d
+			if y-anchor > selectionLineTolerance(firstSize, partSize) {
 				break
 			}
 			end++
@@ -426,26 +431,32 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		})
 		start = end
 	}
-	var baseline, lastEnd, lastOrigin, previousSize, rowStart float64
+	var baseline, lastEnd, lastOrigin, previousSize, rowStart, rowEnd float64
 	var text strings.Builder
 	offset := 0
 	for i := range result.Parts {
 		p := &result.Parts[i]
 		x, y := p.Matrix.Transform(p.points[0].X, p.points[0].Y)
-		if i > 0 && (y < baseline-1e-6 || math.Abs(y-baseline) < 1e-6 && (x <= lastOrigin+1e-7 || x < lastEnd-1e-7)) {
-			return result, fmt.Errorf("text objects overlap or interleave")
-		}
 		size := p.TextObject.Size * p.Matrix.d
+		limit := math.Max(size, previousSize)
+		rowTol := selectionLineTolerance(size, previousSize)
+		sameLine := i > 0 && math.Abs(y-baseline) <= rowTol
 		if i > 0 {
-			limit := math.Max(size, previousSize)
-			if math.Abs(y-baseline) < 1e-6 && x-lastEnd > limit*8 || y > baseline+1e-6 && (y-baseline > limit*3 || math.Abs(x-rowStart) > limit*2) {
+			if y < baseline-rowTol || sameLine && (x <= lastOrigin+1e-7 || x < lastEnd-limit*0.18) {
+				return result, fmt.Errorf("text objects overlap or interleave")
+			}
+			if sameLine && x-lastEnd > limit*8 {
+				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
+			}
+			if !sameLine && (y-baseline > limit*3 || math.Abs(x-rowStart) > limit*3.5 && x >= rowEnd) {
 				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
 			}
 		}
-		if i == 0 || y > baseline+1e-6 {
+		if i == 0 || !sameLine {
 			rowStart = x
+			rowEnd = x
 		}
-		if i > 0 && y > baseline+1e-6 {
+		if i > 0 && !sameLine {
 			text.WriteByte('\n')
 			offset++
 			result.RichText.Runs[len(result.RichText.Runs)-1].Text += "\n"
@@ -470,6 +481,9 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			scale = 1
 		}
 		lastEnd = lastOrigin + float64(font.GlyphAdvance(glyph))*p.TextObject.Size/float64(font.UnitsPerEm())*scale*p.Matrix.a
+		if lastEnd > rowEnd {
+			rowEnd = lastEnd
+		}
 		previousSize = size
 		value := p.TextObject.Text()
 		p.Start = offset
@@ -634,6 +648,11 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 		if err != nil {
 			return result, err
 		}
+		originX, originY := analysis.Bounds.X, analysis.Bounds.Y
+		if edit.Origin != nil && finite(edit.Origin.X) && finite(edit.Origin.Y) {
+			originX, originY = edit.Origin.X, edit.Origin.Y
+			result.Bounds.X, result.Bounds.Y = originX, originY
+		}
 		result.Text = value.Text()
 		for _, object := range layout.objects {
 			if object.Type != "TextObject" {
@@ -643,7 +662,7 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 			if err != nil {
 				return result, err
 			}
-			part := TextSelectionPart{Index: -1, TextObject: object.TextObject, Matrix: TranslationMatrix(analysis.Bounds.X+box.X, analysis.Bounds.Y+box.Y).Multiply(NewMatrix(object.TextObject.CTM))}
+			part := TextSelectionPart{Index: -1, TextObject: object.TextObject, Matrix: TranslationMatrix(originX+box.X, originY+box.Y).Multiply(NewMatrix(object.TextObject.CTM))}
 			part.Color = "0 0 0"
 			if object.TextObject.FillColor != nil {
 				part.Color = object.TextObject.FillColor.Value
@@ -802,13 +821,27 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 		}
 	}
 	box := preview.Bounds
+	if edit.Origin != nil && finite(edit.Origin.X) && finite(edit.Origin.Y) {
+		box.X, box.Y = edit.Origin.X, edit.Origin.Y
+	}
 	if edit.Width != 0 {
 		box.W = edit.Width
+	}
+	oldBox := preview.Bounds
+	if edit.Origin != nil && finite(edit.Origin.X) {
+		if edit.Origin.X < oldBox.X {
+			oldBox.W += oldBox.X - edit.Origin.X
+			oldBox.X = edit.Origin.X
+		}
+	}
+	if box.W > oldBox.W {
+		oldBox.W = box.W
 	}
 	object, meta, err := e.prepareRichText(box, value)
 	if err != nil {
 		return err
 	}
+	newBox, _ := ParseBox(object.CompositeObject.Boundary)
 	first := preview.analysis.Parts[0]
 	if selection.Root == nil {
 		object.CompositeObject.ID = first.ID
@@ -824,7 +857,13 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 				return err
 			}
 		}
-		return e.putRichTextMetadata(page, first.ID, meta, -1)
+		if err := e.putRichTextMetadata(page, first.ID, meta, -1); err != nil {
+			return err
+		}
+		if edit.ShiftFollowing {
+			return e.shiftFollowingParagraphs(page, nil, first.ID, -1, oldBox, newBox, value.Layout.LineHeight)
+		}
+		return nil
 	}
 	if err := e.editCompositeObjects(page, *selection.Root, selection.Indexes, func(_ *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
 		for i, node := range nodes {
@@ -860,5 +899,11 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 	if err != nil {
 		return err
 	}
-	return e.putCompositeRichTextMetadata(page, member.Object, meta, -1)
+	if err := e.putCompositeRichTextMetadata(page, member.Object, meta, -1); err != nil {
+		return err
+	}
+	if edit.ShiftFollowing {
+		return e.shiftFollowingParagraphs(page, selection.Root, "", index, oldBox, newBox, value.Layout.LineHeight)
+	}
+	return nil
 }

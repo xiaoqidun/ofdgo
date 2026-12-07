@@ -22,6 +22,163 @@ const PAGE_LAYOUT_GAP = 16;
 const svgFontBytes = new WeakMap();
 let textMeasure = null;
 
+function fastHash(value) {
+	if (!value) return "0";
+	let h1 = 0x811c9dc5, h2 = 0x9e3779b1;
+	for (let i = 0; i < value.length; i++) {
+		const c = value.charCodeAt(i);
+		h1 = Math.imul(h1 ^ c, 0x01000193);
+		h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+	}
+	return `${value.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+function sameElementAttributes(a, b) {
+	if (a.attributes.length !== b.attributes.length) return false;
+	for (const attr of a.attributes) {
+		if (b.getAttribute(attr.name) !== attr.value) return false;
+	}
+	return true;
+}
+
+function syncElementAttributes(target, source) {
+	for (const attr of [...target.attributes]) {
+		if (!source.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+	}
+	for (const attr of source.attributes) {
+		if (target.getAttribute(attr.name) !== attr.value) target.setAttribute(attr.name, attr.value);
+	}
+}
+
+function patchSVGDefs(oldDefs, newDefs) {
+	const oldById = new Map();
+	for (const child of [...oldDefs.children]) {
+		const id = child.getAttribute("id");
+		if (id) oldById.set(id, child);
+		else child.remove();
+	}
+	const kept = new Set();
+	for (const next of [...newDefs.children]) {
+		const id = next.getAttribute("id");
+		const existing = id ? oldById.get(id) : null;
+		if (existing) {
+			kept.add(id);
+			if (!existing.isEqualNode(next)) existing.replaceWith(next);
+		} else {
+			oldDefs.append(next);
+		}
+	}
+	for (const [id, node] of oldById) {
+		if (!kept.has(id)) node.remove();
+	}
+}
+
+function cleanSVGPreviewState(root) {
+	for (const node of root.querySelectorAll("[data-ofd-object], [data-ofd-child]")) {
+		if (node.hasAttribute("transform")) node.removeAttribute("transform");
+		if (node.classList.contains("edit-text-source")) {
+			node.classList.remove("edit-text-source");
+			if (!node.classList.length) node.removeAttribute("class");
+		}
+	}
+}
+
+function svgNodeKey(node) {
+	if (node?.nodeType !== 1) return "";
+	const obj = node.getAttribute("data-ofd-object");
+	if (obj) return `o:${obj}`;
+	const child = node.getAttribute("data-ofd-child");
+	return child ? `c:${child}` : "";
+}
+
+function patchSVGContainer(oldParent, newParent) {
+	const oldByKey = new Map();
+	for (const child of oldParent.childNodes) {
+		const key = svgNodeKey(child);
+		if (key && !oldByKey.has(key)) oldByKey.set(key, child);
+	}
+	const nextChildren = [...newParent.childNodes];
+	const nextKeys = new Set();
+	for (const node of nextChildren) {
+		const key = svgNodeKey(node);
+		if (key) nextKeys.add(key);
+	}
+	let cursor = oldParent.firstChild;
+	for (const next of nextChildren) {
+		const key = svgNodeKey(next);
+		if (key) {
+			const match = oldByKey.get(key);
+			if (match) {
+				oldByKey.delete(key);
+				if (match.isEqualNode(next)) {
+					if (match !== cursor) oldParent.insertBefore(match, cursor);
+					else cursor = cursor.nextSibling;
+				} else if (match.tagName === next.tagName && match.tagName.toLowerCase() === "g"
+					&& match.querySelector("[data-ofd-child]") && next.querySelector("[data-ofd-child]")) {
+					if (match !== cursor) oldParent.insertBefore(match, cursor);
+					else cursor = cursor.nextSibling;
+					syncElementAttributes(match, next);
+					patchSVGContainer(match, next);
+				} else {
+					if (match === cursor) cursor = cursor.nextSibling;
+					match.remove();
+					oldParent.insertBefore(next, cursor);
+				}
+			} else {
+				oldParent.insertBefore(next, cursor);
+			}
+			continue;
+		}
+		while (cursor && svgNodeKey(cursor) && oldByKey.has(svgNodeKey(cursor))) {
+			const skipped = cursor;
+			cursor = cursor.nextSibling;
+			if (!nextKeys.has(svgNodeKey(skipped))) {
+				oldByKey.delete(svgNodeKey(skipped));
+				skipped.remove();
+			}
+		}
+		if (cursor && cursor.nodeType === next.nodeType && !svgNodeKey(cursor)) {
+			if (cursor.nodeType === 1 && cursor.tagName === next.tagName) {
+				const tag = cursor.tagName.toLowerCase();
+				if (tag === "defs") {
+					patchSVGDefs(cursor, next);
+					cursor = cursor.nextSibling;
+					continue;
+				}
+				if (cursor.isEqualNode(next)) {
+					cursor = cursor.nextSibling;
+					continue;
+				}
+				if (tag === "g" && sameElementAttributes(cursor, next)) {
+					patchSVGContainer(cursor, next);
+					cursor = cursor.nextSibling;
+					continue;
+				}
+			} else if (cursor.isEqualNode(next)) {
+				cursor = cursor.nextSibling;
+				continue;
+			}
+			const after = cursor.nextSibling;
+			cursor.replaceWith(next);
+			cursor = after;
+		} else {
+			oldParent.insertBefore(next, cursor);
+		}
+	}
+	while (cursor) {
+		const remove = cursor;
+		cursor = cursor.nextSibling;
+		remove.remove();
+	}
+	for (const stale of oldByKey.values()) stale.remove();
+}
+
+function patchSVGInPlace(oldSvg, newSvg) {
+	cleanSVGPreviewState(oldSvg);
+	syncElementAttributes(oldSvg, newSvg);
+	patchSVGContainer(oldSvg, newSvg);
+}
+
 export function resolveDefaultView({ viewportWidth = window.innerWidth, pageCount = 0, pageLayout = 1, page = null, rotation = 0 } = {}) {
 	if (viewportWidth <= DEFAULT_VIEW_POLICY.compactWidth) {
 		return { continuous: DEFAULT_VIEW_POLICY.compact.continuous, fitMode: DEFAULT_VIEW_POLICY.compact.fitMode };
@@ -40,6 +197,14 @@ export function createPageView(context) {
 	let appliedHeightFitWidthLimit = 0;
 	let widthFitTarget = 0;
 	let appliedWidthFitTarget = 0;
+	const thumbRefreshTimers = new Map();
+	const clearThumbRefreshTimers = () => {
+		for (const entry of thumbRefreshTimers.values()) {
+			clearTimeout(entry.timer);
+			if (entry.idle && typeof cancelIdleCallback === "function") cancelIdleCallback(entry.idle);
+		}
+		thumbRefreshTimers.clear();
+	};
 	const pageView = {
 		defaultView(page = pageView.currentPageInfo()) {
 			return resolveDefaultView({
@@ -477,9 +642,35 @@ export function createPageView(context) {
 			return canceled;
 		},
 
+		cancelPageTasks(index) {
+			const state = context.state;
+			const pending = thumbRefreshTimers.get(index);
+			if (pending) {
+				clearTimeout(pending.timer);
+				if (pending.idle && typeof cancelIdleCallback === "function") cancelIdleCallback(pending.idle);
+				thumbRefreshTimers.delete(index);
+			}
+			const present = state.pagePresentQueue.get(index);
+			if (present) {
+				state.pagePresentQueue.delete(index);
+				present.resolve(null);
+			}
+			state.pageRenderQueue = state.pageRenderQueue.filter(task => {
+				if (task.index !== index) return true;
+				pageView.cancelPageTask(task);
+				return false;
+			});
+			for (const task of [...state.pageInFlight.values()]) {
+				if (task.index === index) pageView.cancelPageTask(task);
+			}
+			state.detachedPages.delete(index);
+			state.thumbCache.delete(index);
+		},
+
 		resetPageLoading() {
 			const state = context.state;
 			state.pageLoadSeq++;
+			clearThumbRefreshTimers();
 			context.releaseMediaPlayers();
 			if (state.pagePresentFrame) cancelAnimationFrame(state.pagePresentFrame);
 			state.pagePresentFrame = 0;
@@ -846,8 +1037,13 @@ export function createPageView(context) {
 							task.resolve(null);
 							continue;
 						}
-						const rawTextLen = typeof page.text === "string" ? page.text.length : 0;
-						const rawAnnLen = typeof page.annotations === "string" ? page.annotations.length : 0;
+						const rawText = typeof page.text === "string" ? page.text : "";
+						const rawAnn = typeof page.annotations === "string" ? page.annotations : "";
+						const rawTextLen = rawText.length;
+						const rawAnnLen = rawAnn.length;
+						page.textHash = fastHash(rawText);
+						page.annotationsHash = fastHash(rawAnn);
+						page.linksHash = fastHash(JSON.stringify(page.links || []));
 						if (typeof page.text === "string") page.text = page.text ? JSON.parse(page.text) : { runs: [] };
 						else if (!page.text) page.text = { runs: [] };
 						if (typeof page.annotations === "string") page.annotations = page.annotations ? JSON.parse(page.annotations) : [];
@@ -1121,7 +1317,7 @@ export function createPageView(context) {
 			});
 		},
 
-		mountPageSVG(index, page, openSeq = context.state.openSeq, textLayer = null) {
+		mountPageSVG(index, page, openSeq = context.state.openSeq, textLayer = null, options = {}) {
 			if (openSeq !== context.state.openSeq) {
 				return;
 			}
@@ -1155,18 +1351,55 @@ export function createPageView(context) {
 			}
 			const svg = pageView.parseSVG(page.svg, `p${openSeq}-${index}`);
 			svg.classList.add("ofd-svg");
+			const existingSvg = options.patch && context.state.editing && pageView.displayMode() === "svg"
+				? surface.querySelector(":scope > .ofd-svg") : null;
+			if (existingSvg && shell.classList.contains("rendered")) {
+				patchSVGInPlace(existingSvg, svg);
+				delete shell.dataset.textPending;
+				const existingText = surface.querySelector(":scope > .text-layer");
+				if (!existingText || !page.textHash || surface.dataset.textHash !== page.textHash) {
+					const nextText = textLayer || pageView.createTextLayer(page.text);
+					if (existingText) existingText.replaceWith(nextText);
+					else if (existingSvg.nextSibling) surface.insertBefore(nextText, existingSvg.nextSibling);
+					else surface.append(nextText);
+					if (page.textHash) surface.dataset.textHash = page.textHash;
+				}
+				if (context.state.editing && context.state.editorInfo && pageView.displayMode() === "svg") {
+					context.mountEditorObjects(index, page, surface);
+				}
+				if (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash) {
+					context.mountAnnotationNotes(index, surface, page.annotations);
+					if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
+				}
+				if (!page.linksHash || surface.dataset.linksHash !== page.linksHash) {
+					for (const link of surface.querySelectorAll(":scope > .page-link")) link.remove();
+					context.mountPageLinks(page, surface);
+					if (page.linksHash) surface.dataset.linksHash = page.linksHash;
+				}
+				context.renderSearchHighlights(index);
+				const info = pageView.pageInfo(index);
+				if (info) pageView.layoutPageShell(shell, info);
+				return;
+			}
 			surface.replaceChildren(svg);
 			if (textLayer === false && !context.state.editing) {
 				shell.dataset.textPending = "1";
+				delete surface.dataset.textHash;
 			} else {
 				delete shell.dataset.textPending;
 				surface.append(textLayer || pageView.createTextLayer(page.text));
+				if (page.textHash) surface.dataset.textHash = page.textHash;
+				else delete surface.dataset.textHash;
 			}
 			if (context.state.editing && context.state.editorInfo && pageView.displayMode() === "svg") {
 				context.mountEditorObjects(index, page, surface);
 			}
 			context.mountAnnotationNotes(index, surface, page.annotations);
+			if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
+			else delete surface.dataset.annotationsHash;
 			context.mountPageLinks(page, surface);
+			if (page.linksHash) surface.dataset.linksHash = page.linksHash;
+			else delete surface.dataset.linksHash;
 			shell.classList.add("rendered");
 			context.renderSearchHighlights(index);
 			const info = pageView.pageInfo(index);
@@ -1970,6 +2203,7 @@ export function createPageView(context) {
 		},
 
 		resetThumbnails() {
+			clearThumbRefreshTimers();
 			context.state.visibleThumbnails.clear();
 			if (context.state.thumbnailObserver) {
 				context.state.thumbnailObserver.disconnect();
@@ -2132,6 +2366,37 @@ export function createPageView(context) {
 			if (thumb) {
 				pageView.setThumbnailContent(thumb, pageView.getThumbnailSVG(index), index, openSeq);
 			}
+		},
+
+		scheduleThumbnailRefresh(index, openSeq = context.state.openSeq) {
+			const state = context.state;
+			const existing = thumbRefreshTimers.get(index);
+			if (existing) {
+				clearTimeout(existing.timer);
+				if (existing.idle && typeof cancelIdleCallback === "function") cancelIdleCallback(existing.idle);
+				thumbRefreshTimers.delete(index);
+			}
+			const thumb = state.thumbnailWindow?.nodes.get(index)?.querySelector(".thumb-paper")
+				|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
+			if (!thumb) return;
+			const visible = state.showPages && !context.el.pageList.hidden
+				&& (!state.thumbnailObserver || state.visibleThumbnails.has(index) || index === state.pageIndex);
+			if (!visible) {
+				delete thumb.dataset.renderKey;
+				return;
+			}
+			const entry = { timer: 0, idle: 0 };
+			const run = () => {
+				if (thumbRefreshTimers.get(index) === entry) thumbRefreshTimers.delete(index);
+				if (openSeq !== context.state.openSeq) return;
+				pageView.updateThumbnail(index, openSeq);
+			};
+			entry.timer = setTimeout(() => {
+				entry.timer = 0;
+				if (typeof requestIdleCallback === "function") entry.idle = requestIdleCallback(run, { timeout: 250 });
+				else run();
+			}, 120);
+			thumbRefreshTimers.set(index, entry);
 		},
 
 		markThumbnailError(index) {

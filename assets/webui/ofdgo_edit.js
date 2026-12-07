@@ -461,7 +461,7 @@ export class CanvasEditor {
 			if (!event.altKey && this.enabled && item && !item.items && !this.input && !this.options.busy()
 				&& target && (!target.dataset.corner || item.type === "TextObject")
 				&& this.targetAt({ target, clientX: event.clientX, clientY: event.clientY }) === item) {
-				this.options.onEdit(item, canEditObject(item, "children") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null);
+				this.options.onEdit(item, canEditObject(item, "children") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
 			}
 		});
 		viewer.addEventListener("scroll", () => this.scroll());
@@ -570,6 +570,18 @@ export class CanvasEditor {
 	}
 
 	place(item, change = { x: 0, y: 0, scale: 1 }) {
+		if (change.angle) {
+			const { x: cx, y: cy } = change.center || rotationCenter(item);
+			for (const member of item.items || [item]) {
+				member.artwork?.setAttribute("transform", `rotate(${change.angle} ${cx} ${cy})`);
+			}
+			const originX = (cx - item.x) * PX_PER_MM, originY = (cy - item.y) * PX_PER_MM;
+			item.node.style.transformOrigin = `${originX}px ${originY}px`;
+			item.node.style.transform = `rotate(${change.angle}deg)`;
+			return;
+		}
+		item.node.style.transform = "";
+		item.node.style.transformOrigin = "";
 		if (item.items) {
 			for (const member of item.items) this.place(member, {
 				x: change.x + (member.x - item.x) * (change.scale - 1),
@@ -621,6 +633,18 @@ export class CanvasEditor {
 		for (const handle of item.node.children) {
 			const corner = handle.dataset.corner;
 			if (!corner) continue;
+			if (corner === "rotate") {
+				const topX = a * (box.x + box.width / 2) + c * box.y + e;
+				const topY = b * (box.x + box.width / 2) + d * box.y + f;
+				const nyLen = Math.hypot(c, d) || 1;
+				const ux = -c / nyLen, uy = -d / nyLen;
+				const surfaceScale = Number.parseFloat(getComputedStyle(item.surface).getPropertyValue("--surface-scale")) || 1;
+				const stem = 22 / (PX_PER_MM * surfaceScale);
+				handle.style.left = `${(topX - bounds.x) * scale * PX_PER_MM + ux * stem * PX_PER_MM}px`;
+				handle.style.top = `${(topY - bounds.y) * scale * PX_PER_MM + uy * stem * PX_PER_MM}px`;
+				handle.style.setProperty("--rotate-stem", `${Math.atan2(uy, ux) * 180 / Math.PI + 90}deg`);
+				continue;
+			}
 			const x = box.x + box.width * (corner.includes("w") ? 0 : corner.includes("e") ? 1 : .5);
 			const y = box.y + box.height * (corner.includes("n") ? 0 : corner.includes("s") ? 1 : .5);
 			handle.style.left = `${(a * x + c * y + e - bounds.x) * scale * PX_PER_MM}px`;
@@ -640,7 +664,7 @@ export class CanvasEditor {
 		});
 		if (lineShape(item.shape)) {
 			for (const handle of item.node.children) {
-				if (!handle.dataset.corner) continue;
+				if (!handle.dataset.corner || handle.dataset.corner === "rotate") continue;
 				const end = handle.dataset.corner === "end";
 				handle.style.left = `${(box.x + (end ? box.width : 0) - x) * PX_PER_MM}px`;
 				handle.style.top = `${(box.y + (end ? box.height : 0) - y) * PX_PER_MM}px`;
@@ -696,7 +720,9 @@ export class CanvasEditor {
 		if (items.length > 1) {
 			const node = document.createElement("div");
 			node.className = "edit-layer edit-selection";
-			for (const corner of canEditObject(this.selected, "transform") ? ["nw", "ne", "sw", "se"] : []) {
+			const corners = canEditObject(this.selected, "transform") ? ["nw", "ne", "sw", "se"] : [];
+			if (canRotateObject(this.selected)) corners.push("rotate");
+			for (const corner of corners) {
 				const handle = document.createElement("span");
 				handle.className = `edit-handle edit-${corner}`;
 				handle.dataset.corner = corner;
@@ -710,8 +736,9 @@ export class CanvasEditor {
 			const item = items[0];
 			const handles = !canEditObject(item, "transform") ? [] : lineShape(item.shape) ? ["start", "end"]
 				: item.shape || item.oriented || canEditObject(item, "stretch") ? ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
-					: item.type === "TextObject" && canEditObject(item, "reflow") && canEditObject(item, "layoutKnown")
+					: item.type === "TextObject" && canEditObject(item, "reflow") && canEditObject(item, "layoutKnown") && isAxisAlignedMatrix(item.textFrame?.matrix)
 						? ["nw", "ne", "sw", "se", "w", "e"] : ["nw", "ne", "sw", "se"];
+			if (canRotateObject(item)) handles.push("rotate");
 			for (const corner of handles) {
 				const handle = document.createElement("span");
 				handle.className = `edit-handle edit-${corner}`;
@@ -843,9 +870,27 @@ export class CanvasEditor {
 			return;
 		}
 		const item = this.selected;
+		const corner = !item.items || target === item ? resizeCorner(node, event) : "";
+		if (corner === "rotate") {
+			if (!canRotateObject(item)) return;
+			const rect = item.surface.getBoundingClientRect(), rotation = this.options.rotation();
+			const center = rotationCenter(item);
+			const from = pagePoint(event.clientX, event.clientY, rect, item.page, rotation);
+			const startAngle = Math.atan2(from.y - center.y, from.x - center.x) * 180 / Math.PI;
+			const baseAngle = item.items ? 0 : item.angle || 0;
+			const tip = document.createElement("div");
+			tip.className = "edit-angle-tip";
+			tip.hidden = true;
+			item.surface.append(tip);
+			item.surface.classList.add("edit-rotating");
+			this.drag = { item, rotate: true, pointerID: event.pointerId, rect, rotation, center, startAngle, baseAngle, delta: 0, tip,
+				clientX: event.clientX, clientY: event.clientY };
+			this.viewer.setPointerCapture(event.pointerId);
+			return;
+		}
 		if (!canEditObject(item, "move")) return;
 		this.drag = {
-			item, pointerID: event.pointerId, corner: !item.items || target === item ? resizeCorner(node, event) : "",
+			item, pointerID: event.pointerId, corner,
 			rect: item.surface.getBoundingClientRect(), rotation: this.options.rotation(),
 			clientX: event.clientX, clientY: event.clientY,
 		};
@@ -958,6 +1003,31 @@ export class CanvasEditor {
 		if (drag.marquee) {
 			this.moveMarquee(event, drag);
 			this.autoScroll(drag);
+			return;
+		}
+		if (drag.rotate) {
+			const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.item.page, drag.rotation);
+			if (!drag.moved && Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < 3) return;
+			drag.moved = true;
+			let delta = normalizeAngle(Math.atan2(to.y - drag.center.y, to.x - drag.center.x) * 180 / Math.PI - drag.startAngle);
+			const total = normalizeAngle(drag.baseAngle + delta);
+			if (event.shiftKey) {
+				const snapped = Math.round(total / 15) * 15;
+				delta = normalizeAngle(snapped - drag.baseAngle);
+			} else if (!event.altKey) {
+				const nearestRight = Math.round(total / 90) * 90;
+				if (Math.abs(normalizeAngle(total - nearestRight)) <= 2.5) delta = normalizeAngle(nearestRight - drag.baseAngle);
+				else if (Math.abs(delta) <= 2.5) delta = 0;
+			}
+			drag.delta = delta;
+			this.place(drag.item, { x: 0, y: 0, scale: 1, angle: delta, center: drag.center });
+			const display = drag.item.items ? delta : normalizeAngle(drag.baseAngle + delta);
+			const rounded = Math.round(display * 10) / 10;
+			drag.tip.textContent = `${drag.item.items && rounded > 0 ? "+" : ""}${rounded}°`;
+			drag.tip.hidden = false;
+			drag.tip.style.left = `${to.x * PX_PER_MM}px`;
+			drag.tip.style.top = `${to.y * PX_PER_MM}px`;
+			drag.tip.style.transform = `translate(-50%, -150%) rotate(${-drag.rotation}deg)`;
 			return;
 		}
 		if (!drag.change && !drag.box && Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < 3) {
@@ -1117,6 +1187,19 @@ export class CanvasEditor {
 			this.viewer.releasePointerCapture(drag.pointerID);
 			return;
 		}
+		if (drag.rotate) {
+			this.drag = null;
+			drag.tip?.remove();
+			drag.item.surface.classList.remove("edit-rotating");
+			this.viewer.releasePointerCapture(drag.pointerID);
+			if (Math.abs(drag.delta) > 1e-4 && this.options.onRotate) {
+				Promise.resolve(this.options.onRotate(drag.item, drag.delta)).then(
+					saved => { if (!saved || drag.item.node.isConnected) this.place(drag.item); },
+					() => this.place(drag.item)
+				);
+			} else this.place(drag.item);
+			return;
+		}
 		if (drag.shape) {
 			this.drag = null;
 			this.viewer.releasePointerCapture(drag.pointerID);
@@ -1155,10 +1238,16 @@ export class CanvasEditor {
 			const geometry = drag.item.oriented?.box || drag.item.geometry || (frame ? { x: drag.item.x, width: textFrameBox(drag.item).width } : drag.item);
 			const changed = Object.keys(drag.box).some((key) => drag.box[key] !== geometry[key]);
 			const apply = drag.item.shape || drag.item.oriented ? this.options.onReshape : canEditObject(drag.item, "stretch") ? this.options.onResize : this.options.onTextWidth;
-			Promise.resolve(changed && apply(drag.item, drag.box)).finally(() => {
-				drag.preview?.remove();
-				this.place(drag.item);
-			});
+			Promise.resolve(changed && apply(drag.item, drag.box)).then(
+				saved => {
+					drag.preview?.remove();
+					if (!saved || drag.item.node.isConnected) this.place(drag.item);
+				},
+				() => {
+					drag.preview?.remove();
+					this.place(drag.item);
+				}
+			);
 			return;
 		}
 		if (drag.change && (drag.change.x || drag.change.y || drag.change.scale !== 1)) {
@@ -1166,7 +1255,10 @@ export class CanvasEditor {
 			drag.extent?.remove();
 			drag.guides?.preview.remove();
 			this.viewer.releasePointerCapture(drag.pointerID);
-			Promise.resolve(this.options.onTransform(drag.item, drag.change)).finally(() => this.place(drag.item));
+			Promise.resolve(this.options.onTransform(drag.item, drag.change)).then(
+				saved => { if (!saved || drag.item.node.isConnected) this.place(drag.item); },
+				() => this.place(drag.item)
+			);
 		} else this.cancel();
 	}
 
@@ -1175,6 +1267,8 @@ export class CanvasEditor {
 		this.drag = null;
 		if (drag) {
 			drag.extent?.remove();
+			drag.tip?.remove();
+			drag.item?.surface?.classList.remove("edit-rotating");
 			for (const item of drag.erased || []) item.node.classList.remove("erasing");
 			if (drag.crop) {
 				this.crop.box = drag.box;
@@ -2008,7 +2102,8 @@ export class CanvasEditor {
 			editing.input.contentEditable = "false";
 			let saved = false;
 			try {
-				saved = value === "" && !editing.item.draft && !editing.item.selectionIDs ? await this.options.onDelete(editing.item)
+				saved = value === "" && !editing.item.draft && (!editing.item.selectionIDs || editing.item.paragraphIDs)
+					? await this.options.onDelete(editing.item.paragraphIDs ? { ...editing.item, id: editing.item.paragraphIDs, items: editing.item.items } : editing.item)
 					: editing.rich ? await this.options.onCommitRichText(editing.item, editing.rich.model, editing.rich.fonts)
 					: await this.options.onCommitText(editing.style ? { ...editing.item, ...editing.style } : editing.item, value, editing.fontData, editing.style?.color ?? null, !!editing.reflow);
 			} catch (error) {
@@ -2048,7 +2143,8 @@ export class CanvasEditor {
 			}
 			for (const face of editing.faces?.values() || []) document.fonts.delete(face);
 			document.fonts.delete(editing.face);
-			if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
+			if (editing.item.paragraphIDs && editing.item.sourceItem && this.selected === editing.item) this.select(editing.item.sourceItem);
+			else if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
 			if (editing.item.draft && this.selected === editing.item) this.select(null);
 			this.options.onTextChange();
 		}
@@ -2492,9 +2588,9 @@ function arrowPath(shape, box) {
 
 function resizeCorner(node, event) {
 	let corner = event.target.dataset.corner || "", distance = Infinity;
-	if (!corner) return corner;
+	if (!corner || corner === "rotate") return corner;
 	for (const handle of node.children) {
-		if (!handle.dataset.corner) continue;
+		if (!handle.dataset.corner || handle.dataset.corner === "rotate") continue;
 		const rect = handle.getBoundingClientRect();
 		const next = (event.clientX - rect.left - rect.width / 2) ** 2 + (event.clientY - rect.top - rect.height / 2) ** 2;
 		if (next < distance || next === distance && handle.dataset.corner === event.target.dataset.corner) {
@@ -2503,6 +2599,30 @@ function resizeCorner(node, event) {
 		}
 	}
 	return corner;
+}
+
+function canRotateObject(item) {
+	if (!item) return false;
+	const objects = item.items || [item];
+	if (objects.some(member => member.type === "Signature")) return false;
+	return canEditObject(item, objects.some(member => member.scoped) ? "transform" : "arrange");
+}
+
+function isAxisAlignedMatrix(matrix) {
+	if (!matrix) return true;
+	const [a, b, c, d] = matrix;
+	return Math.abs(b) < 1e-9 && Math.abs(c) < 1e-9 || Math.abs(a) < 1e-9 && Math.abs(d) < 1e-9;
+}
+
+function rotationCenter(item) {
+	const bounds = selectionBounds((item.items || [item]).map(member => member.bounds || member));
+	return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+}
+
+function normalizeAngle(degrees) {
+	let angle = ((degrees + 180) % 360 + 360) % 360 - 180;
+	if (Math.abs(angle + 180) < 1e-9) angle = 180;
+	return Math.abs(angle) < 1e-9 ? 0 : angle;
 }
 
 function transformedBox(box, matrix) {

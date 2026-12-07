@@ -122,6 +122,64 @@ type session struct {
 	revision            uint64
 	baseRevision        uint64
 	sourceSyncGen       uint64
+	editorObjCache      *editorObjectCache
+}
+
+// editorObjectCache 并发安全地缓存编辑态近期渲染页的图形和图片几何快照
+type editorObjectCache struct {
+	mu    sync.RWMutex
+	pages map[int]*editorPageObjectCache
+}
+
+// newEditorObjectCache 创建编辑态页面几何缓存容器
+// 返回: *editorObjectCache 缓存实例
+func newEditorObjectCache() *editorObjectCache {
+	return &editorObjectCache{pages: make(map[int]*editorPageObjectCache)}
+}
+
+// get 获取指定页且页面边框一致的只读几何缓存快照
+// 入参: index 页面索引, pageBox 页面物理边界框
+// 返回: *editorPageObjectCache 命中快照，未命中返回nil
+func (c *editorObjectCache) get(index int, pageBox ofdgo.Box) *editorPageObjectCache {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	entry := c.pages[index]
+	c.mu.RUnlock()
+	if entry == nil || entry.pageBox != pageBox {
+		return nil
+	}
+	return entry
+}
+
+// set 更新指定页几何快照并将缓存页数限制在上限内
+// 入参: index 页面索引, entry 新的不可变几何快照
+func (c *editorObjectCache) set(index int, entry *editorPageObjectCache) {
+	if c == nil || entry == nil || len(entry.entries) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if _, exists := c.pages[index]; !exists && len(c.pages) >= 8 {
+		clear(c.pages)
+	}
+	c.pages[index] = entry
+	c.mu.Unlock()
+}
+
+// editorPageObjectCache 缓存单页编辑态中未变图形和图片的几何与轮廓计算结果
+type editorPageObjectCache struct {
+	pageBox ofdgo.Box
+	entries map[string]editorCachedGeometry
+}
+
+// editorCachedGeometry 保存单个无继承绘制参数的图形或图片几何快照
+type editorCachedGeometry struct {
+	object     ofdgo.GraphicObject
+	box        ofdgo.Box
+	contours   []ofdgo.ObjectContour
+	outline    string
+	hasOutline bool
 }
 
 // documentMeta 文档描述，供信息展示与包内文档管理共用
@@ -695,6 +753,7 @@ func newSession(reader *ofdgo.Reader, opts openOptions) (*session, error) {
 		svgFonts:        make(map[string][]byte),
 		fontScanMu:      &sync.Mutex{},
 		fontAnnotations: renderer.RenderAnnotations(),
+		editorObjCache:  newEditorObjectCache(),
 	}, nil
 }
 
@@ -4861,6 +4920,8 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 	offsetX, offsetY := -pageBox.X, -pageBox.Y
 	hasOffset := offsetX != 0 || offsetY != 0
 	shift := ofdgo.TranslationMatrix(offsetX, offsetY)
+	prevCache := e.currentSession.editorObjCache.get(index, pageBox)
+	nextCache := &editorPageObjectCache{pageBox: pageBox, entries: make(map[string]editorCachedGeometry)}
 	textBoxes := make(map[string]ofdgo.Box)
 	for _, run := range text.Runs {
 		for _, box := range run.Boxes {
@@ -4894,17 +4955,28 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 			capability := info[id].Capabilities
 			var box ofdgo.Box
 			var contours []ofdgo.ObjectContour
+			cacheable := layer.DrawParam == "" && (object.Type == "PathObject" && object.PathObject.DrawParam == "" || object.Type == "ImageObject" && object.ImageObject.DrawParam == "")
+			cachedEntry, cacheHit := editorCachedGeometry{}, false
+			if cacheable && prevCache != nil {
+				if entry, ok := prevCache.entries[id]; ok && reflect.DeepEqual(entry.object, object) {
+					cachedEntry, cacheHit = entry, true
+				}
+			}
 			switch object.Type {
 			case "TextObject":
 				box = textBoxes[id]
 			default:
-				box, contours, err = e.currentSession.Renderer.ObjectGeometryContext(e.operationContext(), object, layer.DrawParam)
-				if err == nil && hasOffset {
-					if box.W > 0 && box.H > 0 {
-						box.X += offsetX
-						box.Y += offsetY
+				if cacheHit {
+					box, contours, err = cachedEntry.box, cachedEntry.contours, nil
+				} else {
+					box, contours, err = e.currentSession.Renderer.ObjectGeometryContext(e.operationContext(), object, layer.DrawParam)
+					if err == nil && hasOffset {
+						if box.W > 0 && box.H > 0 {
+							box.X += offsetX
+							box.Y += offsetY
+						}
+						contours = translateContours(contours, offsetX, offsetY)
 					}
-					contours = translateContours(contours, offsetX, offsetY)
 				}
 			}
 			if err != nil {
@@ -4912,9 +4984,10 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 			}
 			if box.W > 0 && box.H > 0 {
 				position := info[id].Position
-				item := map[string]any{"id": id, "type": object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": order, "position": position.Index, "count": position.Count, "container": position.Container,
+				item := map[string]any{"id": id, "type": object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": order, "position": position.Index, "count": position.Count, "container": position.Container, "angle": objectAngle(object),
 					"capabilities": e.editorCapabilities(capability, object.Type)}
 				e.editorAppearance(item, object, capability.Paint, e.editorPathScale(object.PathObject))
+				outlineCached, hasOutlineCached := "", false
 				if object.Type == "PathObject" {
 					path := object.PathObject
 					kind, geometry := path.Shape()
@@ -4925,11 +4998,15 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 						}
 						item["shape"] = string(kind)
 						item["geometry"] = map[string]any{"x": geometry.X, "y": geometry.Y, "width": geometry.W, "height": geometry.H}
+					} else if cacheHit && cachedEntry.hasOutline {
+						item["outline"] = cachedEntry.outline
+						outlineCached, hasOutlineCached = cachedEntry.outline, true
 					} else if outline, err := e.currentSession.Renderer.PathOutline(path); err == nil {
 						if hasOffset {
 							outline = translateSVGPath(outline, offsetX, offsetY)
 						}
 						item["outline"] = outline
+						outlineCached, hasOutlineCached = outline, true
 					}
 					if kind == "" && capability.Update {
 						if kind, box, matrix := path.ShapeFrame(); kind != "" {
@@ -4939,6 +5016,9 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 							item["oriented"] = map[string]any{"kind": string(kind), "box": e.editorBox(box), "matrix": e.editorMatrix(matrix)}
 						}
 					}
+				}
+				if cacheable {
+					nextCache.entries[id] = editorCachedGeometry{object: object, box: box, contours: contours, outline: outlineCached, hasOutline: hasOutlineCached}
 				}
 				if object.Type == "PathObject" || object.Type == "ImageObject" || object.Type == "CompositeObject" {
 					paths := make([]any, len(contours))
@@ -5008,6 +5088,9 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				objects = append(objects, item)
 			}
 		}
+	}
+	if len(nextCache.entries) > 0 {
+		e.currentSession.editorObjCache.set(index, nextCache)
 	}
 	annotations, err := e.currentSession.Reader.PageAnnotations(page.ID)
 	if err != nil {
@@ -5388,7 +5471,7 @@ func (e *businessEngine) changeSelection(args []platformValue) (any, error) {
 			}
 			return e.currentEditor.EraseTargetsPath(page, paths, points)
 		case "rotate":
-			return e.currentEditor.RotateTargets(page, paths, args[3].Int())
+			return e.currentEditor.RotateTargetsAngle(page, paths, args[3].Float())
 		case "flip":
 			return e.currentEditor.FlipTargets(page, paths, args[3].String())
 		case "resize":
@@ -5409,6 +5492,12 @@ func (e *businessEngine) changeSelection(args []platformValue) (any, error) {
 				return err
 			}
 			matrix := ofdgo.NewMatrix(fmt.Sprintf("%g 0 0 %g %g %g", scale, scale, dx, dy))
+			return e.currentEditor.TransformTargets(page, paths, matrix)
+		case "matrix":
+			matrix, err := e.pageMatrixFromViewport(page, args[3:])
+			if err != nil {
+				return err
+			}
 			return e.currentEditor.TransformTargets(page, paths, matrix)
 		default:
 			return fmt.Errorf("unsupported mixed selection operation %q", operation)
@@ -5657,7 +5746,7 @@ func (e *businessEngine) compositeObjects(args []platformValue) (any, error) {
 		box.X += offsetX
 		box.Y += offsetY
 		contours := translateContours(member.Contours, offsetX, offsetY)
-		item := map[string]any{"id": fmt.Sprintf("%s/%d", key, i), "type": member.Object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": i, "position": member.Position.Index, "count": member.Position.Count, "container": key + ":" + member.Position.Container, "scoped": true, "parent": key, "contours": contours,
+		item := map[string]any{"id": fmt.Sprintf("%s/%d", key, i), "type": member.Object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": i, "position": member.Position.Index, "count": member.Position.Count, "container": key + ":" + member.Position.Container, "scoped": true, "parent": key, "contours": contours, "angle": matrixAngle(member.Matrix),
 			"capabilities": e.editorCapabilities(member.Capabilities, member.Object.Type)}
 		e.editorAppearance(item, member.Object, member.Capabilities.Paint, member.StrokeScale)
 		if member.Object.Type == "ImageObject" {
@@ -5834,8 +5923,14 @@ func (e *businessEngine) changeCompositeObjects(args []platformValue) (any, erro
 				return err
 			}
 			return e.currentEditor.TransformCompositeObjects(page, path, indexes, dx, dy, args[6].Float())
+		case "matrix":
+			matrix, err := e.pageMatrixFromViewport(page, args[4:])
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.TransformCompositeObjectsMatrix(page, path, indexes, matrix)
 		case "rotate":
-			return e.currentEditor.RotateCompositeObjects(page, path, indexes, args[4].Int())
+			return e.currentEditor.RotateCompositeObjectsAngle(page, path, indexes, args[4].Float())
 		case "flip":
 			return e.currentEditor.FlipCompositeObjects(page, path, indexes, args[4].String())
 		case "resize":
@@ -6172,6 +6267,141 @@ func (e *businessEngine) readTextSelection(ids []string) (ofdgo.TextSelection, e
 		}
 	}
 	return selection, nil
+}
+
+// detectParagraph 探测指定文字对象所属的逻辑段落并返回流式富文本模型与所需字体
+// 仅当聚合出多个对象且可安全重排时返回整段信息，独立单行返回single=true
+// 入参: args 页码和种子对象标识
+// 返回: any 段落聚合结果, error 探测错误
+func (e *businessEngine) detectParagraph(args []platformValue) (any, error) {
+	if e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	pageIndex := args[0].Int()
+	seedKey := args[1].String()
+	path, err := e.compositePath(seedKey)
+	if err != nil {
+		return nil, err
+	}
+	paragraph, err := e.currentEditor.DetectTextParagraph(pageIndex, path)
+	if err != nil {
+		return successResult(map[string]any{"single": true}), nil
+	}
+	var ids []string
+	if paragraph.Selection.Root != nil {
+		prefix := seedKey[:strings.LastIndex(seedKey, "/")]
+		for _, idx := range paragraph.Selection.Indexes {
+			ids = append(ids, fmt.Sprintf("%s/%d", prefix, idx))
+		}
+	} else {
+		ids = append(ids, paragraph.Selection.IDs...)
+	}
+	if len(ids) <= 1 || !paragraph.Reflow {
+		return successResult(map[string]any{"single": true}), nil
+	}
+	pageBox, err := e.editorPageBox(pageIndex)
+	if err != nil {
+		return nil, err
+	}
+	bounds := paragraph.Bounds
+	bounds.X -= pageBox.X
+	bounds.Y -= pageBox.Y
+	frame := map[string]any{
+		"width":  bounds.W,
+		"height": bounds.H,
+		"matrix": e.editorMatrix(ofdgo.TranslationMatrix(bounds.X, bounds.Y)),
+	}
+	fonts, err := e.currentEditor.RichTextFonts(paragraph.RichText)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(map[string]any{
+		"single":    false,
+		"ids":       ids,
+		"lineCount": paragraph.LineCount,
+		"model":     e.browserRichText(paragraph.RichText),
+		"frame":     frame,
+		"bounds":    e.editorBox(bounds),
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := platformParseJSON(data)
+	fontList := make([]any, 0, len(fonts))
+	for key, raw := range fonts {
+		_, fixed, _, _, fixErr := basefont.FixDataAggressive(raw, false, false)
+		if fixErr != nil {
+			return nil, fixErr
+		}
+		fontList = append(fontList, map[string]any{"key": key, "data": bytesToJS(fixed)})
+	}
+	result["fonts"] = fontList
+	return successResult(result), nil
+}
+
+// commitParagraph 原子提交智能聚合段落的流式富文本修改并按需防重叠顺延同栏下方内容
+// 入参: args 页码、成员路径列表、富文本JSON、视口段落框、可选字体集合和顺延开关
+// 返回: any 文档及新选区信息, error 提交错误
+func (e *businessEngine) commitParagraph(args []platformValue) (any, error) {
+	if e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	page := args[0].Int()
+	ids := e.stringsFromJS(args[1])
+	selection, err := e.readTextSelection(ids)
+	if err != nil {
+		return nil, err
+	}
+	value, err := e.readRichText(args[2])
+	if err != nil {
+		return nil, err
+	}
+	pageBox, err := e.editorPageBox(page)
+	if err != nil {
+		return nil, err
+	}
+	frame := args[3]
+	origin := ofdgo.Point{X: frame.Get("x").Float() + pageBox.X, Y: frame.Get("y").Float() + pageBox.Y}
+	width := frame.Get("width").Float()
+	shiftFollowing := len(args) > 5 && args[5].Bool()
+	var selected []string
+	result, err := e.changeObjects(func() error {
+		if len(args) > 4 {
+			if err := e.importRichTextFonts(&value, args[4]); err != nil {
+				return err
+			}
+		}
+		analysis, err := e.currentEditor.AnalyzeTextSelection(page, selection)
+		if err != nil {
+			return err
+		}
+		edit := ofdgo.TextSelectionEdit{Reflow: &value, Width: width, Origin: &origin, ShiftFollowing: shiftFollowing}
+		if err := e.currentEditor.UpdateTextSelection(page, analysis.Selection, edit); err != nil {
+			return err
+		}
+		first := analysis.Parts[0]
+		if analysis.Selection.Root == nil {
+			selected = []string{first.ID}
+		} else {
+			keptIndex := first.Index
+			for _, part := range analysis.Parts[1:] {
+				if part.Index < first.Index {
+					keptIndex--
+				}
+			}
+			key := ids[0][:strings.LastIndex(ids[0], "/")]
+			selected = []string{fmt.Sprintf("%s/%d", key, keptIndex)}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	info, ok := result.(editorInfo)
+	if !ok {
+		return result, nil
+	}
+	return editorSelectionInfo{editorInfo: info, SelectedIDs: selected}, nil
 }
 
 // textSelection 分析联合文字并加载预览所需字体，不改变文档资源
@@ -9204,6 +9434,9 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 					}
 				}
 			}
+			if e.currentSession.editorObjCache != nil {
+				nextSession.editorObjCache = e.currentSession.editorObjCache
+			}
 		}
 		if editor == e.currentEditor {
 			nextSession.input, e.currentSession.input = e.currentSession.input, nil
@@ -9401,13 +9634,66 @@ func (e *businessEngine) editorMatrix(matrix ofdgo.Matrix) []any {
 	return []any{ax - x, ay - y, bx - x, by - y, x, y}
 }
 
-// rotateObjects 旋转同页选区，通用几何与历史记录由库负责
+// rotateObjects 按任意角度旋转同页选区，通用几何与历史记录由库负责
 // 入参: args 页面索引、对象标识数组和顺时针角度
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) rotateObjects(args []platformValue) (any, error) {
 	return e.changeObjects(func() error {
-		return e.currentEditor.RotateObjects(args[0].Int(), e.stringsFromJS(args[1]), args[2].Int())
+		return e.currentEditor.RotateObjectsAngle(args[0].Int(), e.stringsFromJS(args[1]), args[2].Float())
 	})
+}
+
+// transformObjectsMatrix 对同页选区施加任意可逆仿射变换，生成一次撤销记录
+// 入参: args 页面索引、对象标识数组及视口坐标中的6元仿射矩阵分量
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) transformObjectsMatrix(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page := args[0].Int()
+		matrix, err := e.pageMatrixFromViewport(page, args[2:])
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.TransformObjectsMatrix(page, e.stringsFromJS(args[1]), matrix)
+	})
+}
+
+// objectAngle 提取图形对象当前主轴的顺时针旋转角度
+// 入参: object 图形对象
+// 返回: float64 顺时针角度，单位为度
+func objectAngle(object ofdgo.GraphicObject) float64 {
+	var ctm string
+	switch object.Type {
+	case "TextObject":
+		ctm = object.TextObject.CTM
+	case "PathObject":
+		ctm = object.PathObject.CTM
+	case "ImageObject":
+		ctm = object.ImageObject.CTM
+	case "CompositeObject":
+		ctm = object.CompositeObject.CTM
+	}
+	if ctm == "" {
+		return 0
+	}
+	return matrixAngle(ofdgo.NewMatrix(ctm))
+}
+
+// matrixAngle 从仿射变换矩阵提取主轴顺时针角度并规整到(-180,180]
+// 入参: matrix 变换矩阵
+// 返回: float64 顺时针角度，单位为度
+func matrixAngle(matrix ofdgo.Matrix) float64 {
+	v := matrix.Values()
+	if math.Hypot(v[0], v[1]) == 0 {
+		return 0
+	}
+	deg := math.Atan2(v[1], v[0]) * 180 / math.Pi
+	if math.Abs(deg) <= 1e-6 || math.Abs(math.Abs(deg)-360) <= 1e-6 {
+		return 0
+	}
+	if math.Abs(deg+180) <= 1e-6 {
+		return 180
+	}
+	return math.Round(deg*100) / 100
 }
 
 // flipObjects 镜像同页选区
@@ -10555,6 +10841,8 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoUpdateText":             e.updateText,
 		"ofdgoPreviewText":            e.previewText,
 		"ofdgoTextSelection":          e.textSelection,
+		"ofdgoDetectParagraph":        e.detectParagraph,
+		"ofdgoCommitParagraph":        e.commitParagraph,
 		"ofdgoPreviewTextSelection":   e.previewTextSelection,
 		"ofdgoUpdateTextSelection":    e.updateTextSelection,
 		"ofdgoStyleText":              e.styleText,
@@ -10579,6 +10867,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoLayoutText":             e.layoutText,
 		"ofdgoLayoutTexts":            e.layoutTexts,
 		"ofdgoTransformObjects":       e.transformObjects,
+		"ofdgoTransformMatrix":        e.transformObjectsMatrix,
 		"ofdgoCompositeObjects":       e.compositeObjects,
 		"ofdgoChangeCompositeObjects": e.changeCompositeObjects,
 		"ofdgoAlignObjects":           e.alignObjects,
@@ -10681,6 +10970,28 @@ func (e *businessEngine) pageTransformFromViewport(page int, dx, dy, scale float
 		return 0, 0, err
 	}
 	return dx + (1-scale)*pageBox.X, dy + (1-scale)*pageBox.Y, nil
+}
+
+// pageMatrixFromViewport 将视口坐标中的6元仿射矩阵换算为页面物理坐标系矩阵
+// 入参: page 页面索引, args 至少6个浮点参数(a,b,c,d,e,f)
+// 返回: ofdgo.Matrix 页面坐标矩阵, error 参数或页码错误
+func (e *businessEngine) pageMatrixFromViewport(page int, args []platformValue) (ofdgo.Matrix, error) {
+	if len(args) < 6 {
+		return ofdgo.Matrix{}, fmt.Errorf("matrix transform requires six components")
+	}
+	var values [6]float64
+	for i := range values {
+		values[i] = args[i].Float()
+	}
+	matrix := ofdgo.MatrixFromValues(values)
+	pageBox, err := e.editorPageBox(page)
+	if err != nil {
+		return ofdgo.Matrix{}, err
+	}
+	if pageBox.X != 0 || pageBox.Y != 0 {
+		matrix = ofdgo.TranslationMatrix(pageBox.X, pageBox.Y).Multiply(matrix).Multiply(ofdgo.TranslationMatrix(-pageBox.X, -pageBox.Y))
+	}
+	return matrix, nil
 }
 
 // viewportLinkDest 将链接或书签目标换算为视口坐标，PDF导入目标保留原坐标语义

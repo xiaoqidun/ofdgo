@@ -320,6 +320,9 @@ const el = {
 	objectWidth: document.querySelector("#objectWidth"),
 	objectHeight: document.querySelector("#objectHeight"),
 	objectAspect: document.querySelector("#objectAspect"),
+	objectAngle: document.querySelector("#objectAngle"),
+	objectSkewX: document.querySelector("#objectSkewX"),
+	objectSkewY: document.querySelector("#objectSkewY"),
 	objectStylePanel: document.querySelector("#objectStylePanel"),
 	objectStyleForm: document.querySelector("#objectStyleForm"),
 	groupObjectsButton: document.querySelector("#groupObjectsButton"),
@@ -602,7 +605,7 @@ const canvasEditor = new CanvasEditor(el.viewerPanel, {
 	getTextClipboard: () => workspace.textClipboard,
 	setTextClipboard: clipboard => { workspace.textClipboard = clipboard; },
 	scrollBy: (x, y) => { el.viewerPanel.scrollLeft += x; pageView.scrollViewerBy(y); },
-	busy: () => document.body.hasAttribute("data-busy"),
+	busy: () => document.body.hasAttribute("data-busy") || Boolean(documentTab().lightEditTask),
 	rotation: () => state.rotation,
 	canInsert: (index) => pageCan("insert", index),
 	onPage: (index) => {
@@ -619,6 +622,7 @@ const canvasEditor = new CanvasEditor(el.viewerPanel, {
 	},
 	onTransform: (item, change) => changeDocument(item.items ? "ofdgoTransformObjects" : "ofdgoTransformObject", item,
 		change.x + item.x * (1 - change.scale), change.y + item.y * (1 - change.scale), change.scale),
+	onRotate: (item, degrees) => changeDocument("ofdgoRotateObjects", { ...item, id: (item.items || [item]).map(member => member.id) }, degrees),
 	onNudgeChange: () => {
 		updatePendingChanges();
 		el.undoButton.disabled = !state.ready || state.exporting || !state.editorInfo?.canUndo && !canvasEditor.nudgeChanged();
@@ -976,13 +980,14 @@ function isTextControlNode(node) {
 }
 
 function hasPendingCanvasEdit(keepText = false) {
-	return Boolean(canvasEditor.nudge || canvasEditor.nudgeCommit || !keepText && canvasEditor.input || canvasEditor.crop || canvasEditor.cropCommit);
+	return Boolean(documentTab().lightEditPromise || canvasEditor.nudge || canvasEditor.nudgeCommit || !keepText && canvasEditor.input || canvasEditor.crop || canvasEditor.cropCommit);
 }
 
 async function commitPendingEdit(tab = documentTab(), options = {}) {
 	const { keepText = false, requireEditing = false, allowBusy = false } = options;
 	const target = tab?.state;
 	if (!target) return false;
+	if (tab.lightEditPromise) await tab.lightEditPromise.catch(() => {});
 	const content = documentContentKey(target), sessionSeq = target.sessionSeq;
 	const active = () => isForegroundDocument(tab)
 		&& content === documentContentKey(tab.state)
@@ -1770,15 +1775,48 @@ el.objectBoundsForm.addEventListener("submit", async event => {
 	if (!resolved || resolved.stale) { el.objectBoundsPanel.close(); return; }
 	const { item, items } = resolved;
 	const values = [el.objectX, el.objectY, el.objectWidth, el.objectHeight].map(objectDimension);
-	let saved;
-	if (item.oriented) {
-		const [a, b, c, d, e, f] = item.oriented.matrix, determinant = a * d - b * c;
-		const x = values[0] - e, y = values[1] - f;
-		saved = await changeDocument("ofdgoReshapeObject", item, (d * x - c * y) / determinant, (a * y - b * x) / determinant, values[2] / Math.hypot(a, b), values[3] / Math.hypot(c, d), true);
-	} else if (item.shape) {
-		if (lineShape(item.shape)) { values[2] *= Math.sign(item.geometry.width); values[3] *= Math.sign(item.geometry.height); }
-		saved = await changeDocument("ofdgoReshapeObject", item, ...values);
-	} else saved = await changeDocument("ofdgoResizeObjects", { ...item, id: items.map(member => member.id) }, ...values);
+	const orig = state.boundsOriginal;
+	const angle = Number(el.objectAngle.value) || 0;
+	const skewX = Number(el.objectSkewX.value) || 0;
+	const skewY = Number(el.objectSkewY.value) || 0;
+	const deltaAngle = angle - (orig.angle || 0);
+	const boundsChanged = Math.abs(values[0] - orig.x) > 1e-6 || Math.abs(values[1] - orig.y) > 1e-6
+		|| Math.abs(values[2] - orig.width) > 1e-6 || Math.abs(values[3] - orig.height) > 1e-6;
+	const angleChanged = Math.abs(deltaAngle) > 1e-6;
+	const skewChanged = Math.abs(skewX) > 1e-6 || Math.abs(skewY) > 1e-6;
+	const idsItem = { ...item, id: items.map(member => member.id) };
+	let saved = true;
+	if (angleChanged && !boundsChanged && !skewChanged) {
+		saved = await changeDocument("ofdgoRotateObjects", idsItem, deltaAngle);
+	} else if (skewChanged || boundsChanged && angleChanged) {
+		const before = selectionBounds(items.map(member => member.bounds || member));
+		const sx = boundsChanged && orig.width > 0 ? values[2] / orig.width : 1;
+		const sy = boundsChanged && orig.height > 0 ? values[3] / orig.height : 1;
+		if (boundsChanged && Math.abs(sx - sy) > 1e-6 && !item.shape && !item.oriented && !canEditObject(item, "stretch")) {
+			el.objectBoundsStatus.textContent = "该对象不支持非等比缩放";
+			return;
+		}
+		const tx = boundsChanged ? values[0] - orig.x * sx : 0;
+		const ty = boundsChanged ? values[1] - orig.y * sy : 0;
+		const cx = (before.x + before.width / 2) * sx + tx;
+		const cy = (before.y + before.height / 2) * sy + ty;
+		const rad = deltaAngle * Math.PI / 180;
+		const cos = Math.cos(rad), sin = Math.sin(rad);
+		const kx = Math.tan(skewX * Math.PI / 180), ky = Math.tan(skewY * Math.PI / 180);
+		const a1 = cos + kx * sin, b1 = ky * cos + sin, c1 = -sin + kx * cos, d1 = -ky * sin + cos;
+		const e0 = cx + a1 * (tx - cx) + c1 * (ty - cy);
+		const f0 = cy + b1 * (tx - cx) + d1 * (ty - cy);
+		saved = await changeDocument("ofdgoTransformMatrix", idsItem, a1 * sx, b1 * sx, c1 * sy, d1 * sy, e0, f0);
+	} else if (boundsChanged) {
+		if (item.oriented) {
+			const [a, b, c, d, e, f] = item.oriented.matrix, determinant = a * d - b * c;
+			const x = values[0] - e, y = values[1] - f;
+			saved = await changeDocument("ofdgoReshapeObject", item, (d * x - c * y) / determinant, (a * y - b * x) / determinant, values[2] / Math.hypot(a, b), values[3] / Math.hypot(c, d), true);
+		} else if (item.shape) {
+			if (lineShape(item.shape)) { values[2] *= Math.sign(item.geometry.width); values[3] *= Math.sign(item.geometry.height); }
+			saved = await changeDocument("ofdgoReshapeObject", item, ...values);
+		} else saved = await changeDocument("ofdgoResizeObjects", idsItem, ...values);
+	}
 	if (saved) {
 		if (!isForegroundDocument(owner)) owner.state.boundsTarget = null;
 		documentDialogs.closeFor(owner, el.objectBoundsPanel);
@@ -3038,9 +3076,16 @@ function openObjectBounds() {
 		box = { x: a * frame.box.x + c * frame.box.y + e, y: b * frame.box.x + d * frame.box.y + f,
 			width: frame.box.width * Math.hypot(a, b), height: frame.box.height * Math.hypot(c, d) };
 	}
+	const members = item.items || [item];
+	const rotatable = !members.some(member => member.type === "Signature") && canEditObject(item, members.some(member => member.scoped) ? "transform" : "arrange");
+	const baseAngle = item.items ? 0 : item.angle || 0;
 	state.boundsTarget = target;
-	state.boundsOriginal = { x: box.x, y: box.y, width: Math.abs(box.width), height: Math.abs(box.height) };
+	state.boundsOriginal = { x: box.x, y: box.y, width: Math.abs(box.width), height: Math.abs(box.height), angle: baseAngle };
 	for (const [input, key] of [[el.objectX,"x"], [el.objectY,"y"], [el.objectWidth,"width"], [el.objectHeight,"height"]]) setObjectDimension(input, state.boundsOriginal[key]);
+	el.objectAngle.value = String(baseAngle);
+	el.objectSkewX.value = "0";
+	el.objectSkewY.value = "0";
+	el.objectAngle.disabled = el.objectSkewX.disabled = el.objectSkewY.disabled = !rotatable;
 	el.objectAspect.checked = true;
 	el.objectAspect.disabled = !item.shape && !item.oriented && !canEditObject(item, "stretch") || lineShape(item.shape) && (!box.width || !box.height);
 	el.objectWidth.disabled = lineShape(item.shape) && !box.width;
@@ -3683,7 +3728,7 @@ async function closeApplicationWindow() {
 function createDocumentTab(value = createDocumentState()) {
 	return { id: ++workspace.nextID, state: value, resources: createResourceManager(), settings: createSettings(),
 		invoice: createInvoicePanel(), worker: null, promise: null, closed: false, localFonts: [], view: null, status: STATUS.ready,
-		busy: false, editPreparing: false, editSwitching: false, progress: null, opening: null, importLoadingSeq: 0, loadingSeq: 0, pendingAutoFonts: false, touched: Date.now() };
+		busy: false, lightEditTask: false, lightEditPromise: null, editPreparing: false, editSwitching: false, progress: null, opening: null, importLoadingSeq: 0, loadingSeq: 0, pendingAutoFonts: false, touched: Date.now() };
 }
 
 function advanceDocumentSequence(keepSession = false) {
@@ -5490,10 +5535,10 @@ function updateAnnotationFields() {
 	}
 }
 
-async function editCanvasObject(item, point = null) {
+async function editCanvasObject(item, point = null, singleObject = false) {
 	const tab = documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
-	if (!state.editing || document.body.hasAttribute("data-busy") || canvasEditor.input) return;
+	if (!state.editing || document.body.hasAttribute("data-busy") || tab.lightEditTask || canvasEditor.input) return;
 	if (item.items) {
 		if (!item.items.every(member => member.type === "TextObject" && !member.richText)) return;
 		const openSeq = state.openSeq;
@@ -5539,6 +5584,36 @@ async function editCanvasObject(item, point = null) {
 	tab.editTask = true;
 	setBusy(true, "", 0, "", tab);
 	try {
+		if (!singleObject && !item.richText && !canEditObject(item, "layoutKnown")) {
+			const detected = await callWASM("ofdgoDetectParagraph", item.index, item.id);
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
+			if (detected && !detected.single && detected.ids?.length > 1) {
+				const byId = new Map(canvasEditor.pageItems(item.index).map(member => [member.id, member]));
+				const members = detected.ids.map(id => byId.get(id)).filter(Boolean);
+				if (members.length === detected.ids.length) {
+					const faces = new Map(), resources = new Map();
+					for (const font of detected.fonts || []) {
+						resources.set(font.key, font.data);
+						faces.set(font.key, await new FontFace(`ofdgo-paragraph-${randomID()}`, font.data, fontFaceStyle(font.data)).load());
+					}
+					if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !item.node.isConnected) return;
+					const firstFont = detected.model.runs[0]?.format?.font || item.font;
+					const firstFace = faces.get(firstFont) || faces.values().next().value;
+					if (firstFace) {
+						const paragraphItem = {
+							...item, id: detected.ids[0], paragraphIDs: detected.ids, selectionIDs: detected.ids, items: members,
+							sourceItem: item, lineCount: detected.lineCount,
+							x: detected.bounds.x, y: detected.bounds.y, width: detected.bounds.width, height: detected.bounds.height,
+							textFrame: detected.frame, richText: detected.model,
+							capabilities: { ...item.capabilities, textContent: true, reflow: true, layoutKnown: true, replaceFont: true, paint: true },
+						};
+						canvasEditor.editText(paragraphItem, firstFace, null, { model: detected.model, faces, resources, frame: detected.frame, reflow: true });
+						setStatus(`已智能聚合${detected.lineCount}行段落，支持自动换行重排（按住Ctrl双击可单行编辑）`);
+						return;
+					}
+				}
+			}
+		}
 		const data = await callWASM("ofdgoEditorFont", item.font, !canEditObject(item, "layoutKnown"));
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 		const face = new FontFace(`ofdgo-edit-${item.font}`, data.bytes, fontFaceStyle(data.bytes));
@@ -5795,8 +5870,8 @@ async function ensureRichInput(reflow = false) {
 		editing = canvasEditor.input;
 	}
 	if (!editing) return false;
-	if (editing.item.selectionIDs) return false;
 	if (editing.rich) return true;
+	if (editing.item.selectionIDs) return false;
 	if (editing.composing || editing.saving) return false;
 	const tab = documentTab();
 	let rich = await loadRichText(editing.item, editing.face, tab, editing.fontResource, reflow);
@@ -5899,7 +5974,7 @@ async function validateRichText(item, model, width, fonts = []) {
 	const prepared = [...fonts], attempted = new Set();
 	while (true) {
 		try {
-			await callWASM("ofdgoPreviewRichText", item.index, item.draft ? "" : item.id, JSON.stringify(model), width, prepared);
+			await callWASM("ofdgoPreviewRichText", item.index, item.draft || item.paragraphIDs ? "" : item.id, JSON.stringify(model), width, prepared);
 			if (tab.closed || wasmSeq !== state.wasmSeq || openSeq !== state.openSeq) throw new Error("文档已更改");
 			return prepared;
 		} catch (error) {
@@ -5941,6 +6016,12 @@ async function validateRichText(item, model, width, fonts = []) {
 }
 
 function saveRichText(item, model, fonts = [], box = item) {
+	if (item.paragraphIDs) {
+		const width = box.frameWidth ?? item.textFrame?.width ?? box.width;
+		const boundary = { x: box.x, y: box.y, width, height: box.height };
+		return changeDocument("ofdgoCommitParagraph", item, JSON.stringify(model), boundary,
+			() => validateRichText(item, model, width, fonts), true);
+	}
 	const boundary = { x: box.x, y: box.y, width: box.width, height: box.height };
 	if (item.richReflow) boundary.reflow = true;
 	if (box.frameWidth !== undefined) Object.assign(boundary, { frameWidth: box.frameWidth, frameOffset: box.frameOffset || 0 });
@@ -6639,10 +6720,21 @@ function updateDrawingControls() {
 	el.shapeStrokeColor.disabled = el.shapeWidth.disabled = styleDisabled || !line && !el.shapeStroke.checked && !el.shapeStroke.indeterminate;
 }
 
+const LIGHT_EDIT_OPERATIONS = new Set([
+	"ofdgoTransformObject", "ofdgoTransformObjects", "ofdgoTransformMatrix", "ofdgoRotateObjects", "ofdgoFlipObjects", "ofdgoResizeObjects",
+	"ofdgoAlignObject", "ofdgoAlignObjects", "ofdgoDistributeObjects", "ofdgoStyleObjects", "ofdgoUpdatePathStyle", "ofdgoCompositeTextColor",
+	"ofdgoUpdateText", "ofdgoStyleText", "ofdgoFormatText", "ofdgoStyleTextFonts", "ofdgoLayoutText", "ofdgoLayoutTexts",
+	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop",
+	"ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine", "ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle",
+	"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects",
+	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertInk", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
+	"ofdgoUndo", "ofdgoRedo",
+]);
+
 async function changeDocument(name, item, ...args) {
 	const tab = documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
-	if (!state.editing || document.body.hasAttribute("data-busy")) {
+	if (!state.editing || document.body.hasAttribute("data-busy") || tab.lightEditTask) {
 		return;
 	}
 	let openSeq = state.openSeq;
@@ -6655,12 +6747,26 @@ async function changeDocument(name, item, ...args) {
 	const { scrollLeft, scrollTop } = el.viewerPanel;
 	const importing = name === "ofdgoImportPages" || name === "ofdgoImportImages" || name === "ofdgoImportDocuments";
 	const changingFont = name === "ofdgoChangeFontBinding" || name === "ofdgoProcessFonts";
-	tab.editTask = true;
+	const lightEdit = LIGHT_EDIT_OPERATIONS.has(name) && !importing && !changingFont;
 	let refreshManagement = false;
 	state.imageImporting = name === "ofdgoImportImages";
 	if (importing) state.importing = true;
 	if (name === "ofdgoProcessFonts") state.fontProcessResult = null;
-	setBusy(true, importing ? name === "ofdgoImportDocuments" ? "正在导入文档" : "正在导入页面" : name === "ofdgoProcessFonts" ? args[0] === 2 ? "正在外置字体" : "正在嵌入字体" : "", null);
+	let lightBusyTimer = null;
+	let finishLightEdit = null;
+	if (lightEdit) {
+		tab.lightEditTask = true;
+		tab.lightEditPromise = new Promise(resolve => { finishLightEdit = resolve; });
+		lightBusyTimer = window.setTimeout(() => {
+			if (tab.lightEditTask && isForegroundDocument(tab) && openSeq === state.openSeq) {
+				tab.editTask = true;
+				setBusy(true, "", null, "", tab);
+			}
+		}, 180);
+	} else {
+		tab.editTask = true;
+		setBusy(true, importing ? name === "ofdgoImportDocuments" ? "正在导入文档" : "正在导入页面" : name === "ofdgoProcessFonts" ? args[0] === 2 ? "正在外置字体" : "正在嵌入字体" : "", null);
+	}
 	const progressTimer = name === "ofdgoChangeFontBinding" ? window.setTimeout(() => {
 		if (isForegroundDocument(tab) && openSeq === state.openSeq && document.body.hasAttribute("data-busy")) {
 			el.progressPanel.hidden = false;
@@ -6673,7 +6779,7 @@ async function changeDocument(name, item, ...args) {
 			return;
 		}
 		const scope = objectParent(item);
-		const operation = { ofdgoTransformObject: "transform", ofdgoTransformObjects: "transform", ofdgoRotateObjects: "rotate", ofdgoFlipObjects: "flip", ofdgoResizeObjects: "resize",
+		const operation = { ofdgoTransformObject: "transform", ofdgoTransformObjects: "transform", ofdgoTransformMatrix: "matrix", ofdgoRotateObjects: "rotate", ofdgoFlipObjects: "flip", ofdgoResizeObjects: "resize",
 			ofdgoAlignObject: "align", ofdgoAlignObjects: "align", ofdgoDistributeObjects: "distribute", ofdgoStyleObjects: "style", ofdgoUpdatePathStyle: "paint", ofdgoCompositeTextColor: "textColor",
 			ofdgoUpdateText: "text", ofdgoStyleText: "textStyle", ofdgoFormatText: "formatText", ofdgoCropImage: "crop", ofdgoLayoutText: "layout", ofdgoFitImage: "fit", ofdgoResetCompositeCrop: "resetCrop",
 			ofdgoReshapeObject: "reshape", ofdgoReshapeLine: "line", ofdgoEraseObjects: "erase", ofdgoEraseObjectsPath: "erasePath", ofdgoPasteStyle: "pasteStyle",
@@ -6687,9 +6793,12 @@ async function changeDocument(name, item, ...args) {
 		const scopedRichText = scoped && name === "ofdgoSaveRichText";
 		if (scopedRichText) args.push(scope);
 		const textSelection = name === "ofdgoUpdateTextSelection";
-		if (scoped && !operation && !textSelection && !scopedRichText && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)) throw new Error("内部对象暂不支持此操作");
+		const commitParagraph = name === "ofdgoCommitParagraph";
+		if (scoped && !operation && !textSelection && !commitParagraph && !scopedRichText && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)) throw new Error("内部对象暂不支持此操作");
 		const doc = ["ofdgoStyleText", "ofdgoFormatText", "ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)
 			? await callWASM(name, item.index, ids, ...args)
+			: commitParagraph
+			? await callWASM(name, item.index, item.paragraphIDs, ...args)
 			: textSelection
 			? await callWASM(name, item.index, item.selectionIDs, ...args)
 			: scoped && operation && (scope === null || operation === "copy" && members.some(member => member.container !== members[0].container))
@@ -6716,17 +6825,19 @@ async function changeDocument(name, item, ...args) {
 		}
 		if (name === "ofdgoChangeInvoice") invoicePanel.result = doc.invoiceResult;
 		if (name === "ofdgoProcessFonts") state.fontProcessResult = doc.fontChanges || [];
-		if (doc.revision === state.editorInfo?.revision && !(name === "ofdgoSaveRichText" && canvasEditor.input?.refreshPending)) {
+		if (doc.revision === state.editorInfo?.revision && !((name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph") && canvasEditor.input?.refreshPending)) {
 			return true;
 		}
-		const richEditing = name === "ofdgoSaveRichText" && canvasEditor.input?.rich && canvasEditor.input;
+		const richEditing = (name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph") && canvasEditor.input?.rich && canvasEditor.input;
 		if (richEditing?.saving) {
 			richEditing.rich.initial = JSON.stringify(richEditing.rich.model);
 			richEditing.refreshPending = true;
 		}
-		if (richEditing?.saving && richEditing.item.draft && doc.selectedIDs?.length) {
+		if (richEditing?.saving && (richEditing.item.draft || richEditing.item.paragraphIDs) && doc.selectedIDs?.length) {
 			richEditing.item.id = doc.selectedIDs[0];
 			richEditing.item.draft = false;
+			delete richEditing.item.paragraphIDs;
+			delete richEditing.item.selectionIDs;
 		}
 		const restoredView = name === "ofdgoUndo" ? state.editorViews.get(revision) : name === "ofdgoRedo" ? state.editorViews.get(doc.revision) : null;
 		if (restoredView?.reading && state.savedRevision === revision) state.savedRevision = doc.revision;
@@ -6802,24 +6913,33 @@ async function changeDocument(name, item, ...args) {
 			canvasEditor.pendingSelection = { index: item?.index ?? args[0], ids: name === "ofdgoInsertInk" ? [] : doc.selectedIDs };
 		}
 		if (scoped && name === "ofdgoOrderObjects") canvasEditor.pendingSelection = { index: item.index, ids: doc.selectedIDs };
-		if (textSelection) canvasEditor.pendingSelection = { index: item.index, ids: doc.selectedIDs || [] };
-		openSeq = advanceDocumentSequence(true);
-		if (changingFont) {
-			await refreshFontBinding(doc, openSeq);
-		} else if (restoring && !doc.changes?.all && doc.changes?.pages?.length === 1 && doc.changes.pages[0] === state.pageIndex && (restoredIndex < 0 || restoredIndex === state.pageIndex)) {
-			if (location) canvasEditor.pendingSelection = {index:state.pageIndex, ids:location.ids};
-			await refreshEditorPage(doc, state.pageIndex, openSeq, clearSelection);
-		} else if (item || ["ofdgoPasteObjects", "ofdgoImportObjects"].includes(name) || inserting || editingAnnotation) {
-			await refreshEditorPage(doc, item ? item.index : args[0], openSeq, clearSelection);
+		if (textSelection || commitParagraph) canvasEditor.pendingSelection = { index: item.index, ids: doc.selectedIDs || [] };
+		const singlePageUndo = restoring && !doc.changes?.all && doc.changes?.pages?.length === 1 && doc.changes.pages[0] === state.pageIndex && (restoredIndex < 0 || restoredIndex === state.pageIndex);
+		const singlePageEdit = !changingFont && (singlePageUndo || Boolean(item) || ["ofdgoPasteObjects", "ofdgoImportObjects"].includes(name) || inserting || editingAnnotation);
+		const targetPageIndex = singlePageUndo ? state.pageIndex : item ? item.index : args[0];
+		const oldTargetPage = state.doc.pages?.[targetPageIndex];
+		const newTargetPage = doc.pages?.[targetPageIndex];
+		const inPlacePage = singlePageEdit && !doc.resynchronized && Boolean(oldTargetPage && newTargetPage
+			&& oldTargetPage.id === newTargetPage.id && oldTargetPage.width === newTargetPage.width && oldTargetPage.height === newTargetPage.height);
+		if (singlePageUndo && location) canvasEditor.pendingSelection = { index: state.pageIndex, ids: location.ids };
+		if (inPlacePage) {
+			await refreshEditorPage(doc, targetPageIndex, openSeq, clearSelection, { inPlace: true });
 		} else {
-			const samePage = pageIndexByID(doc.pages, previous.id);
-			const pageIndex = restoredIndex >= 0 ? restoredIndex : doc.pageIndex ?? (samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage);
-			const page = doc.pages[pageIndex];
-			const keepScroll = doc.pageIndex === undefined && page.id === previous.id && pageIndex === state.pageIndex
-				&& page.width === previous.width && page.height === previous.height;
-			await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex, fitMode: state.fitMode, scale: state.scale,
-				keepPreview: true, clearSelection, selection: restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : null,
-				previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
+			openSeq = advanceDocumentSequence(true);
+			if (changingFont) {
+				await refreshFontBinding(doc, openSeq);
+			} else if (singlePageEdit) {
+				await refreshEditorPage(doc, targetPageIndex, openSeq, clearSelection);
+			} else {
+				const samePage = pageIndexByID(doc.pages, previous.id);
+				const pageIndex = restoredIndex >= 0 ? restoredIndex : doc.pageIndex ?? (samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage);
+				const page = doc.pages[pageIndex];
+				const keepScroll = doc.pageIndex === undefined && page.id === previous.id && pageIndex === state.pageIndex
+					&& page.width === previous.width && page.height === previous.height;
+				await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex, fitMode: state.fitMode, scale: state.scale,
+					keepPreview: true, clearSelection, selection: restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : null,
+					previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
+			}
 		}
 		if (openSeq === state.openSeq) {
 			if (isForegroundDocument(tab)) {
@@ -6834,7 +6954,7 @@ async function changeDocument(name, item, ...args) {
 		if (changingFont) err.message = fontBindingError(err.message);
 		if (name === "ofdgoChangeInvoice") err.message = invoiceIssues([err.message]);
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) {
-			if (name === "ofdgoSaveRichText" && canvasEditor.input?.saving) {
+			if ((name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph") && canvasEditor.input?.saving) {
 				canvasEditor.setTextError(err);
 			} else if (settingsElements.Panel.open) {
 				settingsElements.Status.textContent = err.message;
@@ -6878,7 +6998,14 @@ async function changeDocument(name, item, ...args) {
 		}
 	} finally {
 		if (progressTimer !== null) window.clearTimeout(progressTimer);
+		if (lightBusyTimer !== null) window.clearTimeout(lightBusyTimer);
+		const hadBusy = tab.editTask;
+		tab.lightEditTask = false;
 		tab.editTask = false;
+		if (finishLightEdit) {
+			tab.lightEditPromise = null;
+			finishLightEdit();
+		}
 		if (importing) {
 			state.importing = false;
 			state.imageImporting = false;
@@ -6889,7 +7016,13 @@ async function changeDocument(name, item, ...args) {
 				el.importCancel.disabled = false;
 			}
 		}
-		setBusy(false, "", 0, "", tab);
+		if (hadBusy || !lightEdit) {
+			setBusy(false, "", 0, "", tab);
+		} else if (isForegroundDocument(tab)) {
+			if (state.fontSyncPending) window.setTimeout(syncUserFonts, 0);
+			if (state.fontRenderPending) window.setTimeout(refreshPendingFonts, 0);
+			if (tab.pendingAutoFonts) window.setTimeout(() => runPendingAutoFonts(tab), 0);
+		}
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) {
 			if (refreshManagement) await refreshDocumentManagement();
 			if (toolbarFocus?.isConnected && !toolbarFocus.disabled) toolbarFocus.focus({ preventScroll: true });
@@ -6946,16 +7079,18 @@ async function refreshFontBinding(doc, openSeq) {
 	}
 }
 
-async function refreshEditorPage(doc, index, openSeq, clearSelection = false) {
+async function refreshEditorPage(doc, index, openSeq, clearSelection = false, options = {}) {
 	if (doc.resynchronized) {
 		await openDocument({doc, openSeq, skipAutoFonts:true, pageIndex:state.pageIndex, fitMode:state.fitMode, scale:state.scale, keepPreview:true, clearSelection, resetEditor:false});
 		return;
 	}
+	const inPlace = Boolean(options.inPlace);
 	state.doc = doc;
 	const retained = doc.detailsUnchanged && !doc.detailsPending && !doc.detailsError;
-	const search = refreshSearchPages([index], openSeq);
+	const search = state.searchQuery ? refreshSearchPages([index], openSeq) : null;
 	state.documentSelection = null;
-	pageView.resetPageLoading();
+	if (inPlace) pageView.cancelPageTasks(index);
+	else pageView.resetPageLoading();
 	let details;
 	try {
 		const [page, prepared] = await Promise.all([
@@ -6972,8 +7107,9 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false) {
 			canvasEditor.clearSelection();
 			canvasEditor.pendingSelection = pending;
 		}
-		pageView.mountPageSVG(index, page, openSeq);
-		pageView.updateThumbnail(index, openSeq);
+		pageView.mountPageSVG(index, page, openSeq, null, { patch: inPlace });
+		if (inPlace) pageView.scheduleThumbnailRefresh(index, openSeq);
+		else pageView.updateThumbnail(index, openSeq);
 		setStatus(pageStatus(state.pageIndex, doc.pageCount));
 	} catch (err) {
 		if (openSeq === state.openSeq) {
@@ -6995,12 +7131,14 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false) {
 	} finally {
 		if (openSeq === state.openSeq) {
 			pageView.releasePageResources();
-			renderMeta(true);
+			if (!inPlace || !retained) renderMeta(true);
 			updateControls();
-			loadDocumentDetails(openSeq, details);
-			await search;
-			for (const shell of el.svgHost.children) pageView.observeFlowPage(shell);
-			for (const button of el.pageList.children) pageView.observeThumbnail(button, Number(button.dataset.pageIndex), openSeq);
+			if (!inPlace || !retained) loadDocumentDetails(openSeq, details);
+			if (search && !inPlace) await search;
+			if (!inPlace) {
+				for (const shell of el.svgHost.children) pageView.observeFlowPage(shell);
+				for (const button of el.pageList.children) pageView.observeThumbnail(button, Number(button.dataset.pageIndex), openSeq);
+			}
 		}
 	}
 }
@@ -8256,7 +8394,7 @@ async function runDocumentAutoLocalFonts(openSeq, tab = documentTab()) {
 async function runPendingAutoFonts(tab = documentTab()) {
 	if (!tab || tab.closed || !tab.pendingAutoFonts || !isForegroundDocument(tab)) return;
 	const state = tab.state;
-	if (!state.doc || !state.ready || tab.opening || tab.editTask || tab.fontTask || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return;
+	if (!state.doc || !state.ready || tab.opening || tab.editTask || tab.lightEditTask || tab.fontTask || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return;
 	if (state.sourceFormat && !state.sourceComplete && !state.editorInfo) return;
 	tab.pendingAutoFonts = false;
 	if (!fontManager.canReadLocal() || fontManager.permission === "denied") return;
