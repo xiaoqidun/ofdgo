@@ -143,17 +143,19 @@ func (r *Renderer) decodeTexture(texture *U3DTexture) (*image.NRGBA64, error) {
 		return nil, err
 	}
 	pixels := image.NewNRGBA64(image.Rect(0, 0, int(texture.Width), int(texture.Height)))
-	for y := range pixels.Rect.Dy() {
-		if err := r.ctx.Err(); err != nil {
-			return nil, err
-		}
-		for x := range pixels.Rect.Dx() {
-			if x%4096 == 0 {
+	if !(len(texture.Images) == 1 && covered == 15) {
+		pix := pixels.Pix
+		if len(pix) > 0 {
+			fill := min(len(pix), 4096)
+			for i := range fill {
+				pix[i] = 0xff
+			}
+			for done := fill; done < len(pix); done *= 2 {
 				if err := r.ctx.Err(); err != nil {
 					return nil, err
 				}
+				copy(pix[done:], pix[:done])
 			}
-			pixels.SetNRGBA64(x, y, color.NRGBA64{65535, 65535, 65535, 65535})
 		}
 	}
 	for _, source := range texture.Images {
@@ -251,31 +253,264 @@ func (r *Renderer) textureChannels(pixels *image.NRGBA64, source U3DTextureImage
 	}
 	channels := u3dTextureChannels(source.Channels)
 	grayAlpha := source.Channels == 1 && (cfg.ColorModel == color.GrayModel || cfg.ColorModel == color.Gray16Model)
+	fullMask := channels == 15 && !grayAlpha
+	dstPix := pixels.Pix
+	dstStride := pixels.Stride
+	switch src := img.(type) {
+	case *image.NRGBA64:
+		if fullMask {
+			rowBytes := cfg.Width * 8
+			for y := range cfg.Height {
+				if err := r.ctx.Err(); err != nil {
+					return err
+				}
+				copy(dstPix[y*dstStride:y*dstStride+rowBytes], src.Pix[y*src.Stride:y*src.Stride+rowBytes])
+			}
+			return r.ctx.Err()
+		}
+		for y := range cfg.Height {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			sRow := src.Pix[y*src.Stride:]
+			dRow := dstPix[y*dstStride:]
+			for x := range cfg.Width {
+				so, do := x*8, x*8
+				if channels&8 != 0 {
+					dRow[do], dRow[do+1] = sRow[so], sRow[so+1]
+				}
+				if channels&4 != 0 {
+					dRow[do+2], dRow[do+3] = sRow[so+2], sRow[so+3]
+				}
+				if channels&2 != 0 {
+					dRow[do+4], dRow[do+5] = sRow[so+4], sRow[so+5]
+				}
+				if channels&1 != 0 {
+					if grayAlpha {
+						dRow[do+6], dRow[do+7] = sRow[so], sRow[so+1]
+					} else {
+						dRow[do+6], dRow[do+7] = sRow[so+6], sRow[so+7]
+					}
+				}
+			}
+		}
+		return r.ctx.Err()
+	case *image.NRGBA:
+		for y := range cfg.Height {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			sRow := src.Pix[y*src.Stride:]
+			dRow := dstPix[y*dstStride:]
+			if fullMask {
+				for x := range cfg.Width {
+					so, do := x*4, x*8
+					rv, gv, bv, av := sRow[so], sRow[so+1], sRow[so+2], sRow[so+3]
+					dRow[do], dRow[do+1] = rv, rv
+					dRow[do+2], dRow[do+3] = gv, gv
+					dRow[do+4], dRow[do+5] = bv, bv
+					dRow[do+6], dRow[do+7] = av, av
+				}
+				continue
+			}
+			for x := range cfg.Width {
+				so, do := x*4, x*8
+				if channels&8 != 0 {
+					rv := sRow[so]
+					dRow[do], dRow[do+1] = rv, rv
+				}
+				if channels&4 != 0 {
+					gv := sRow[so+1]
+					dRow[do+2], dRow[do+3] = gv, gv
+				}
+				if channels&2 != 0 {
+					bv := sRow[so+2]
+					dRow[do+4], dRow[do+5] = bv, bv
+				}
+				if channels&1 != 0 {
+					av := sRow[so+3]
+					if grayAlpha {
+						av = sRow[so]
+					}
+					dRow[do+6], dRow[do+7] = av, av
+				}
+			}
+		}
+		return r.ctx.Err()
+	case *image.RGBA:
+		for y := range cfg.Height {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			sRow := src.Pix[y*src.Stride:]
+			dRow := dstPix[y*dstStride:]
+			for x := range cfg.Width {
+				so, do := x*4, x*8
+				rv, gv, bv, av := uint32(sRow[so]), uint32(sRow[so+1]), uint32(sRow[so+2]), uint32(sRow[so+3])
+				var r16, g16, b16, a16 uint16
+				if av == 255 {
+					r16, g16, b16, a16 = uint16(rv)*257, uint16(gv)*257, uint16(bv)*257, 0xffff
+				} else if av != 0 {
+					r16 = uint16(min(rv, av) * 0xffff / av)
+					g16 = uint16(min(gv, av) * 0xffff / av)
+					b16 = uint16(min(bv, av) * 0xffff / av)
+					a16 = uint16(av) * 257
+				}
+				if fullMask {
+					dRow[do], dRow[do+1] = byte(r16>>8), byte(r16)
+					dRow[do+2], dRow[do+3] = byte(g16>>8), byte(g16)
+					dRow[do+4], dRow[do+5] = byte(b16>>8), byte(b16)
+					dRow[do+6], dRow[do+7] = byte(a16>>8), byte(a16)
+					continue
+				}
+				if channels&8 != 0 {
+					dRow[do], dRow[do+1] = byte(r16>>8), byte(r16)
+				}
+				if channels&4 != 0 {
+					dRow[do+2], dRow[do+3] = byte(g16>>8), byte(g16)
+				}
+				if channels&2 != 0 {
+					dRow[do+4], dRow[do+5] = byte(b16>>8), byte(b16)
+				}
+				if channels&1 != 0 {
+					if grayAlpha {
+						dRow[do+6], dRow[do+7] = byte(r16>>8), byte(r16)
+					} else {
+						dRow[do+6], dRow[do+7] = byte(a16>>8), byte(a16)
+					}
+				}
+			}
+		}
+		return r.ctx.Err()
+	case *image.YCbCr:
+		for y := range cfg.Height {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			dRow := dstPix[y*dstStride:]
+			yiBase := y * src.YStride
+			for x := range cfg.Width {
+				ci := src.COffset(x, y)
+				rv, gv, bv := color.YCbCrToRGB(src.Y[yiBase+x], src.Cb[ci], src.Cr[ci])
+				do := x * 8
+				if fullMask {
+					dRow[do], dRow[do+1] = rv, rv
+					dRow[do+2], dRow[do+3] = gv, gv
+					dRow[do+4], dRow[do+5] = bv, bv
+					dRow[do+6], dRow[do+7] = 0xff, 0xff
+					continue
+				}
+				if channels&8 != 0 {
+					dRow[do], dRow[do+1] = rv, rv
+				}
+				if channels&4 != 0 {
+					dRow[do+2], dRow[do+3] = gv, gv
+				}
+				if channels&2 != 0 {
+					dRow[do+4], dRow[do+5] = bv, bv
+				}
+				if channels&1 != 0 {
+					if grayAlpha {
+						dRow[do+6], dRow[do+7] = rv, rv
+					} else {
+						dRow[do+6], dRow[do+7] = 0xff, 0xff
+					}
+				}
+			}
+		}
+		return r.ctx.Err()
+	case *image.Gray:
+		for y := range cfg.Height {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			sRow := src.Pix[y*src.Stride:]
+			dRow := dstPix[y*dstStride:]
+			if grayAlpha {
+				for x := range cfg.Width {
+					v := sRow[x]
+					do := x * 8
+					dRow[do+6], dRow[do+7] = v, v
+				}
+				continue
+			}
+			for x := range cfg.Width {
+				v := sRow[x]
+				do := x * 8
+				if channels&8 != 0 {
+					dRow[do], dRow[do+1] = v, v
+				}
+				if channels&4 != 0 {
+					dRow[do+2], dRow[do+3] = v, v
+				}
+				if channels&2 != 0 {
+					dRow[do+4], dRow[do+5] = v, v
+				}
+				if channels&1 != 0 {
+					dRow[do+6], dRow[do+7] = 0xff, 0xff
+				}
+			}
+		}
+		return r.ctx.Err()
+	case *image.Gray16:
+		for y := range cfg.Height {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			sRow := src.Pix[y*src.Stride:]
+			dRow := dstPix[y*dstStride:]
+			if grayAlpha {
+				for x := range cfg.Width {
+					so, do := x*2, x*8
+					dRow[do+6], dRow[do+7] = sRow[so], sRow[so+1]
+				}
+				continue
+			}
+			for x := range cfg.Width {
+				so, do := x*2, x*8
+				hi, lo := sRow[so], sRow[so+1]
+				if channels&8 != 0 {
+					dRow[do], dRow[do+1] = hi, lo
+				}
+				if channels&4 != 0 {
+					dRow[do+2], dRow[do+3] = hi, lo
+				}
+				if channels&2 != 0 {
+					dRow[do+4], dRow[do+5] = hi, lo
+				}
+				if channels&1 != 0 {
+					dRow[do+6], dRow[do+7] = 0xff, 0xff
+				}
+			}
+		}
+		return r.ctx.Err()
+	}
 	for y := range cfg.Height {
+		dRow := dstPix[y*dstStride:]
 		for x := range cfg.Width {
-			if x%4096 == 0 {
+			if x&4095 == 0 {
 				if err := r.ctx.Err(); err != nil {
 					return err
 				}
 			}
 			value := baseimage.NRGBA64At(img, x, y)
-			current := pixels.NRGBA64At(x, y)
+			do := x * 8
 			if channels&8 != 0 {
-				current.R = value.R
+				dRow[do], dRow[do+1] = byte(value.R>>8), byte(value.R)
 			}
 			if channels&4 != 0 {
-				current.G = value.G
+				dRow[do+2], dRow[do+3] = byte(value.G>>8), byte(value.G)
 			}
 			if channels&2 != 0 {
-				current.B = value.B
+				dRow[do+4], dRow[do+5] = byte(value.B>>8), byte(value.B)
 			}
 			if channels&1 != 0 {
-				current.A = value.A
+				a := value.A
 				if grayAlpha {
-					current.A = value.R
+					a = value.R
 				}
+				dRow[do+6], dRow[do+7] = byte(a>>8), byte(a)
 			}
-			pixels.SetNRGBA64(x, y, current)
 		}
 	}
 	return r.ctx.Err()

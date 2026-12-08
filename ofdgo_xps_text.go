@@ -97,6 +97,7 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.capturePageState(ev.State)
 	c.clearPendingImageLink()
 	if len(ev.Glyphs) == 0 {
 		return nil

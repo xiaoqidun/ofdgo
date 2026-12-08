@@ -18,10 +18,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"slices"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
-// stampContentKey 区分印章内容、物理尺寸、裁剪、字体栅格化精度与非标准兼容选项，不含放置位置
+// stampContentKey 区分印章内容、物理尺寸、裁剪、字体栅格化精度、色彩空间分支与非标准兼容选项，不含放置位置
 type stampContentKey struct {
 	data          [32]byte
 	kind          string
@@ -30,18 +33,32 @@ type stampContentKey struct {
 	clip          Box
 	clipped       bool
 	annotations   bool
+	nonSRGB       bool
 	compat        CompatibilityOptions
 }
 
-// stampContentState 保存有界的共享签章编译结果及配置
+// stampContentState 保存跨页及跨Fork共享的有界签章编译结果及配置
 type stampContentState struct {
-	runtime *Runtime
-	config  RenderBackends
-	cache   renderCache[stampContentKey, []RasterCommand]
+	runtime    *Runtime
+	config     RenderBackends
+	cache      *renderCache[stampContentKey, []RasterCommand]
+	sceneCache *renderCache[stampContentKey, *gfxgo.Scene]
 }
 
-// stampContentStateKey 隔离渲染器私有的共享签章数据
+// stampContentStateKey 隔离渲染器共享的签章缓存数据
 type stampContentStateKey struct{}
+
+// gfxPatternSceneKey 标识直录模式下可跨对象复用的原生底纹单元场景
+type gfxPatternSceneKey struct {
+	pattern       *Pattern
+	dpi           float64
+	printing      bool
+	printContents string
+	pageScope     *pdfPageScopeNode
+	reflect       string
+	xstep, ystep  float64
+	tileScale     float64
+}
 
 // patternCellKey 区分共享底纹、透明度、透明组归属、分辨率、页面资源作用域、打印状态、底纹页变换与影响单元语义的变换
 type patternCellKey struct {
@@ -56,6 +73,9 @@ type patternCellKey struct {
 	hasPatternPage bool
 	patternPage    [6]float64
 }
+
+// clearOnPathCaseChange 标记签章缓存随路径大小写兼容选项变更而失效
+func (stampContentStateKey) clearOnPathCaseChange() {}
 
 // patternCellTranslatable 检查无需按页面位置重新解释的叶子单元
 // 入参: pattern 底纹画刷
@@ -134,10 +154,100 @@ func geometryFromRaster(path []RasterSegment) GeometryPath {
 	return result
 }
 
+// clear 清空全部已缓存的签章指令与直录矢量场景
+func (s *stampContentState) clear() {
+	if s == nil {
+		return
+	}
+	if s.cache != nil {
+		s.cache.clear()
+	}
+	if s.sceneCache != nil {
+		s.sceneCache.clear()
+	}
+}
+
 // resetFonts 使包含文字的签章编译结果随字体配置失效
 func (s *stampContentState) resetFonts() {
-	s.cache.clear()
-	s.cache = *newRenderCache[stampContentKey, []RasterCommand](s.runtime, 16<<20)
+	s.clear()
+}
+
+// isDefaultStampBackends 判断签章编译依赖的字体、几何、编译与光栅后端是否均为线程安全的内置实现
+// 入参: b 后端组合
+// 返回: bool 是否可安全跨Fork共享签章缓存
+func isDefaultStampBackends(b RenderBackends) bool {
+	if b.Fonts != nil {
+		switch b.Fonts.(type) {
+		case SFNTBackend, *SFNTBackend, DefaultBackend, *DefaultBackend:
+		default:
+			return false
+		}
+	}
+	if b.Geometry != nil {
+		switch b.Geometry.(type) {
+		case DefaultBackend, *DefaultBackend:
+		default:
+			return false
+		}
+	}
+	if b.Compiler != nil {
+		switch b.Compiler.(type) {
+		case DefaultBackend, *DefaultBackend, OFDCompiler, *OFDCompiler:
+		default:
+			return false
+		}
+	}
+	if b.Raster != nil {
+		if _, ok := defaultRasterBackend(b.Raster); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// stampContentState 获取或初始化跨页与跨Fork共享的签章编译缓存状态
+// 返回: *stampContentState 共享签章缓存状态
+func (r *Renderer) stampContentState() *stampContentState {
+	if r == nil {
+		return nil
+	}
+	config := r.backends
+	if isDefaultStampBackends(config) {
+		if state, ok := r.sharedBackendStates[stampContentStateKey{}].(*stampContentState); ok && state != nil {
+			return state
+		}
+		if r.sharedBackendStates == nil {
+			r.sharedBackendStates = make(map[any]any)
+		}
+		rt := r.runtime()
+		state := &stampContentState{
+			runtime:    rt,
+			config:     config,
+			cache:      newRenderCache[stampContentKey, []RasterCommand](rt, 16<<20),
+			sceneCache: newRenderCache[stampContentKey, *gfxgo.Scene](rt, 16<<20),
+		}
+		r.sharedBackendStates[stampContentStateKey{}] = state
+		return state
+	}
+	if state, ok := r.backendStates[stampContentStateKey{}].(*stampContentState); ok && state != nil &&
+		sameBackend(state.config.Fonts, config.Fonts) &&
+		sameBackend(state.config.Geometry, config.Geometry) &&
+		sameBackend(state.config.Compiler, config.Compiler) &&
+		sameBackend(state.config.Raster, config.Raster) {
+		return state
+	}
+	if r.backendStates == nil {
+		r.backendStates = make(map[any]any)
+	}
+	rt := r.runtime()
+	state := &stampContentState{
+		runtime:    rt,
+		config:     config,
+		cache:      newRenderCache[stampContentKey, []RasterCommand](rt, 16<<20),
+		sceneCache: newRenderCache[stampContentKey, *gfxgo.Scene](rt, 16<<20),
+	}
+	r.backendStates[stampContentStateKey{}] = state
+	return state
 }
 
 // sharedStamp 复用相同签章的解码、嵌套文档编译及局部裁剪，不缓存放置位置
@@ -155,39 +265,549 @@ func (c *semanticCompiler) sharedStamp(stamp Stamp, compile func(*semanticCompil
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	state, _ := r.backendStates[stampContentStateKey{}].(*stampContentState)
-	config := r.backends
-	if state == nil || !sameBackend(state.config.Fonts, config.Fonts) || !sameBackend(state.config.Geometry, config.Geometry) ||
-		!sameBackend(state.config.Compiler, config.Compiler) || !sameBackend(state.config.Raster, config.Raster) {
-		state = &stampContentState{config: config, runtime: r.runtime()}
-		state.resetFonts()
-		r.backendStates[stampContentStateKey{}] = state
+	state := r.stampContentState()
+	dpi := r.dpi
+	if c.page != nil && c.page.DPI > 0 {
+		dpi = c.page.DPI
 	}
-	key := stampContentKey{data: sha256.Sum256(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: c.page.DPI, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, compat: r.compatibility.normalized()}
+	key := stampContentKey{data: sha256.Sum256(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: dpi, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, nonSRGB: c.gfxNonSRGB, compat: r.compatibility.normalized()}
 	if stamp.Clip != nil {
 		key.clip = *stamp.Clip
 	}
-	commands, ok := state.cache.get(key)
-	if !ok {
+	if c.gfxRec != nil {
+		return c.sharedStampGfx(ctx, state, key, stamp, compile)
+	}
+	buildCommands := func() ([]RasterCommand, int, error) {
 		local := stamp
 		local.Box.X, local.Box.Y = 0, 0
-		page := &RasterPage{Width: c.page.Width, Height: c.page.Height, DPI: c.page.DPI}
-		child := &semanticCompiler{renderer: r, geometry: c.geometry, page: page, patterns: c.patterns}
-		err := compile(child, local)
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return cancelErr
+		page := &RasterPage{Width: c.page.Width, Height: c.page.Height, DPI: dpi}
+		stack := c.cloneStampStack(key)
+		child := &semanticCompiler{renderer: r, geometry: c.geometry, page: page, patterns: c.patterns, gfxStampStack: stack}
+		if err := compile(child, local); err != nil {
+			return nil, 0, err
 		}
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return nil, 0, cancelErr
+		}
+		commands := page.Commands
+		return commands, rasterCommandsCost(commands, state.cache.limit), nil
+	}
+	var commands []RasterCommand
+	var err error
+	if c.gfxStampStack[key] {
+		commands, _, err = buildCommands()
+	} else {
+		commands, err = state.cache.load(ctx, key, buildCommands)
+	}
+	if err != nil {
+		return err
+	}
+	c.page.Commands = append(c.page.Commands, translatePatternCommands(commands, stamp.Box.X, stamp.Box.Y)...)
+	return nil
+}
+
+// cloneStampStack 复制当前印章调用栈并加入新键以防止自引用印章死锁
+// 入参: key 当前印章键
+// 返回: map[stampContentKey]bool 更新后的调用栈副本
+func (c *semanticCompiler) cloneStampStack(key stampContentKey) map[stampContentKey]bool {
+	next := make(map[stampContentKey]bool, len(c.gfxStampStack)+1)
+	for k, v := range c.gfxStampStack {
+		next[k] = v
+	}
+	next[key] = true
+	return next
+}
+
+// sharedStampGfx 在直录模式下复用跨页共享的不可变签章gfxgo.Scene并以平移实例直接合成
+// 入参: ctx 取消Context, state 共享签章状态, key 签章缓存键, stamp 签章定义, compile 签章编译方法
+// 返回: error 解析、编译或取消错误
+func (c *semanticCompiler) sharedStampGfx(ctx context.Context, state *stampContentState, key stampContentKey, stamp Stamp, compile func(*semanticCompiler, Stamp) error) error {
+	r := c.renderer
+	buildScene := func() (*gfxgo.Scene, int, error) {
+		local := stamp
+		local.Box.X, local.Box.Y = 0, 0
+		subRec := gfxgo.NewRecorder()
+		subState := &gfxRecordState{surfaceCache: r.gfxSurfaceCache(), transient: false}
+		subPixelH := max(1, int(math.Floor(stamp.Box.H*c.gfxScale+0.5)))
+		child := &semanticCompiler{
+			renderer:      r,
+			geometry:      c.geometry,
+			patterns:      c.patterns,
+			gfxRec:        subRec,
+			gfxScale:      c.gfxScale,
+			gfxPxScale:    gfxgo.Identity(),
+			gfxPageW:      stamp.Box.W,
+			gfxPageH:      stamp.Box.H,
+			gfxPixelH:     subPixelH,
+			gfxState:      subState,
+			gfxNonSRGB:    c.gfxNonSRGB,
+			gfxStampStack: c.cloneStampStack(key),
+		}
+		if err := compile(child, local); err != nil {
+			return nil, 0, err
+		}
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return nil, 0, cancelErr
+		}
+		scene := subRec.Finish()
+		cost := max(512, scene.OpCount()*256)
+		return scene, cost, nil
+	}
+	var subScene *gfxgo.Scene
+	var err error
+	if c.gfxStampStack[key] {
+		subScene, _, err = buildScene()
+	} else {
+		subScene, err = state.sceneCache.load(ctx, key, buildScene)
+	}
+	if err != nil {
+		return err
+	}
+	if subScene == nil || subScene.Empty() {
+		return nil
+	}
+	c.gfxRec.SetMatrix(c.gfxPxScale)
+	c.gfxRec.DrawScene(subScene, gfxgo.Translate(stamp.Box.X, stamp.Box.Y), 1)
+	return nil
+}
+
+// patternCellNativeSafe 检查底纹单元内容是否可无损交由原生gfxgo.PatternPaint光栅化
+// 入参: r 渲染器, pattern 底纹画刷, matrix 底纹到页面变换矩阵
+// 返回: bool 是否安全走原生PatternPaint
+func patternCellNativeSafe(r *Renderer, pattern *PatternPaint, matrix Matrix) bool {
+	det := math.Abs(matrix.a*matrix.d - matrix.b*matrix.c)
+	nonUnitScale := math.Abs(det-1) > 1e-6
+	nonSimilarity := !matrixIsSimilarity(matrix)
+	checkColor := func(fc *FillColor) bool {
+		return fc == nil || fc.Pattern == nil
+	}
+	for object := range pattern.CellContent.objects() {
+		switch object.Type {
+		case "PathObject":
+			p := object.PathObject
+			if !checkColor(p.FillColor) || !checkColor((*FillColor)(p.StrokeColor)) {
+				return false
+			}
+			hasStroke := p.Stroke == nil || *p.Stroke
+			if nonSimilarity && hasStroke {
+				return false
+			}
+			if p.DrawParam != "" {
+				if dp := r.drawParamDefaults(p.DrawParam, nil); dp != nil {
+					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
+						return false
+					}
+					if nonUnitScale && p.LineWidth == 0 && (!dp.LineWidthSet || dp.LineWidth == 0) && hasStroke {
+						return false
+					}
+				}
+			} else if nonUnitScale && p.LineWidth == 0 && hasStroke {
+				return false
+			}
+		case "TextObject":
+			t := object.TextObject
+			if !checkColor(t.FillColor) || !checkColor((*FillColor)(t.StrokeColor)) {
+				return false
+			}
+			if nonSimilarity && t.Stroke != nil && *t.Stroke {
+				return false
+			}
+			if t.DrawParam != "" {
+				if dp := r.drawParamDefaults(t.DrawParam, nil); dp != nil {
+					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
+						return false
+					}
+				}
+			}
+		case "ImageObject":
+			img := object.ImageObject
+			if img.Border != nil {
+				if !checkColor((*FillColor)(img.Border.BorderColor)) || nonSimilarity {
+					return false
+				}
+			}
+			if img.DrawParam != "" {
+				if dp := r.drawParamDefaults(img.DrawParam, nil); dp != nil {
+					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
+						return false
+					}
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// buildNativePatternScene 将底纹单周期或无重叠反射超级周期录制为不可变gfxgo.Scene
+// 入参: ctx 取消Context, pattern 底纹画刷, xstep 横向步长, ystep 纵向步长, cols 横向反射周期数, rows 纵向反射周期数, tileScale 瓷砖等效像素每毫米比例
+// 返回: *gfxgo.Scene 瓷砖子场景, error 录制或取消错误
+func (c *semanticCompiler) buildNativePatternScene(ctx context.Context, pattern *PatternPaint, xstep, ystep float64, cols, rows int, tileScale float64) (*gfxgo.Scene, error) {
+	key := gfxPatternSceneKey{
+		pattern:       pattern.Pattern,
+		dpi:           c.renderer.dpi,
+		printing:      c.renderer.printing,
+		printContents: c.renderer.printContents,
+		pageScope:     c.internPageScope(c.renderer.pageResources),
+		reflect:       pattern.ReflectMethod,
+		xstep:         xstep,
+		ystep:         ystep,
+		tileScale:     tileScale,
+	}
+	if cached, ok := c.gfxPatterns[key]; ok {
+		return cached, nil
+	}
+	if c.patternReferences == nil {
+		c.patternReferences = make(map[*Pattern]bool)
+	}
+	c.patternReferences[pattern.Pattern] = true
+	defer delete(c.patternReferences, pattern.Pattern)
+	subRec := gfxgo.NewRecorder()
+	subState := &gfxRecordState{surfaceCache: c.renderer.gfxSurfaceCache(), transient: false}
+	subW := pattern.Width
+	subH := pattern.Height
+	if cols > 1 {
+		subW = float64(cols) * xstep
+	}
+	if rows > 1 {
+		subH = float64(rows) * ystep
+	}
+	child := &semanticCompiler{
+		renderer:          c.renderer,
+		geometry:          c.geometry,
+		patterns:          c.patterns,
+		pattern:           true,
+		patternReferences: c.patternReferences,
+		pageScopes:        c.pageScopes,
+		gfxRec:            subRec,
+		gfxScale:          tileScale,
+		gfxPxScale:        gfxgo.Identity(),
+		gfxPageW:          subW,
+		gfxPageH:          subH,
+		gfxPixelH:         max(1, int(math.Floor(subH*tileScale+0.5))),
+		gfxState:          subState,
+		gfxPattern:        true,
+		gfxPatterns:       c.gfxPatterns,
+		gfxStampStack:     c.gfxStampStack,
+	}
+	defer func() {
+		if c.pageScopes == nil && child.pageScopes != nil {
+			c.pageScopes = child.pageScopes
+		}
+	}()
+	cellClipPath := geometryRectangle(Box{W: pattern.Width, H: pattern.Height})
+	for ry := range rows {
+		for rx := range cols {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			tileMat := TranslationMatrix(float64(rx)*xstep, float64(ry)*ystep)
+			if rx == 1 {
+				tileMat = tileMat.Multiply(Matrix{a: -1, d: 1, e: pattern.Width})
+			}
+			if ry == 1 {
+				tileMat = tileMat.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
+			}
+			tileClip, err := c.geometry.Transform(cellClipPath, tileMat)
+			if err != nil {
+				return nil, err
+			}
+			for object := range pattern.CellContent.objects() {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if err := c.renderer.WalkObjectContext(ctx, &object, RenderState{Defaults: nil, Parent: &tileMat, BoundaryInCTM: true, Clip: &tileClip}, child); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	scene := subRec.Finish()
+	if c.gfxPatterns == nil {
+		c.gfxPatterns = make(map[gfxPatternSceneKey]*gfxgo.Scene)
+	}
+	c.gfxPatterns[key] = scene
+	return scene, nil
+}
+
+// fillPatternGfx 在直录模式下优先使用原生gfxgo.PatternPaint填充底纹，超限或复杂嵌套时回退矢量直录展开
+// 入参: path 页面路径, evenOdd 是否奇偶填充规则, clip 可选页面裁剪, pattern 底纹画刷, object 对象原点矩阵
+// 返回: error 编译或取消错误
+func (c *semanticCompiler) fillPatternGfx(path GeometryPath, evenOdd bool, clip *GeometryPath, pattern *PatternPaint, object Matrix) error {
+	ctx := c.renderer.pageContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	xstep, ystep := pattern.XStep, pattern.YStep
+	if xstep <= 0 {
+		xstep = pattern.Width
+	}
+	if ystep <= 0 {
+		ystep = pattern.Height
+	}
+	if xstep <= 0 || ystep <= 0 {
+		return fmt.Errorf("invalid pattern cell size")
+	}
+	matrix := NewMatrix(pattern.CTM)
+	if pattern.RelativeTo != "Page" {
+		matrix = object.Multiply(matrix)
+	} else if c.patternPage != nil {
+		matrix = c.patternPage.Multiply(matrix)
+	}
+	if _, ok := matrix.Invert(); !ok {
+		return fmt.Errorf("invalid pattern transform")
+	}
+	if pattern.Width <= 0 || pattern.Height <= 0 || pattern.CellContent.empty() {
+		return nil
+	}
+	if c.patternReferences[pattern.Pattern] {
+		return fmt.Errorf("cyclic pattern paint")
+	}
+	patternAlpha := fillAlphaByte(pattern.Alpha)
+	if patternAlpha == 0 {
+		return nil
+	}
+	cols, rows := 1, 1
+	switch pattern.ReflectMethod {
+	case "Column":
+		cols = 2
+	case "Row":
+		rows = 2
+	case "RowAndColumn":
+		cols, rows = 2, 2
+	}
+	reflected := cols > 1 || rows > 1
+	canNative := !c.gfxPattern && !c.gfxNonSRGB && patternCellNativeSafe(c.renderer, pattern, matrix)
+	if canNative && reflected && (pattern.Width > xstep+1e-9 || pattern.Height > ystep+1e-9) {
+		canNative = false
+	}
+	if canNative && !reflected && pattern.Width > xstep+1e-9 && pattern.Height > ystep+1e-9 {
+		canNative = false
+	}
+	if canNative && !reflected && (pattern.Width > 7*xstep || pattern.Height > 7*ystep) {
+		canNative = false
+	}
+	var tileW, tileH, stepX, stepY float64
+	if canNative {
+		if reflected {
+			stepX, stepY = float64(cols)*xstep, float64(rows)*ystep
+			tileW, tileH = stepX, stepY
+		} else {
+			stepX, stepY = xstep, ystep
+			tileW, tileH = min(pattern.Width, xstep), min(pattern.Height, ystep)
+		}
+		devScaleX := max(math.Hypot(matrix.a, matrix.b)*c.gfxScale, 1)
+		devScaleY := max(math.Hypot(matrix.c, matrix.d)*c.gfxScale, 1)
+		if tileW*devScaleX > 2048 || tileH*devScaleY > 2048 {
+			canNative = false
+		}
+	}
+	if canNative {
+		tileScale := max(c.gfxScale*math.Sqrt(math.Abs(matrix.a*matrix.d-matrix.b*matrix.c)), 1)
+		tileScene, err := c.buildNativePatternScene(ctx, pattern, xstep, ystep, cols, rows, tileScale)
 		if err != nil {
 			return err
 		}
-		commands = page.Commands
-		cost := rasterCommandsCost(commands, state.cache.limit)
-		if err := ctx.Err(); err != nil {
+		if tileScene == nil || tileScene.Empty() {
+			return nil
+		}
+		areaPath, err := geometryPathToGfxPath(c.geometry, path)
+		if err != nil {
 			return err
 		}
-		state.cache.put(key, commands, cost)
+		if areaPath.Empty() {
+			return nil
+		}
+		var clipPath gfxgo.Path
+		if clip != nil && len(*clip) > 0 {
+			clipPath, err = geometryPathToGfxPath(c.geometry, *clip)
+			if err != nil {
+				return err
+			}
+			if clipPath.Empty() {
+				return nil
+			}
+		}
+		boundsW, boundsH := pattern.Width, pattern.Height
+		if reflected {
+			boundsW, boundsH = stepX, stepY
+		}
+		patPaint := gfxgo.PatternPaint(gfxgo.PatternSpec{
+			Scene:  tileScene,
+			Bounds: gfxgo.RectXYWH(0, 0, boundsW, boundsH),
+			XStep:  stepX,
+			YStep:  stepY,
+			Matrix: gfxgo.Affine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f),
+			Filter: gfxgo.FilterAuto,
+		})
+		rule := gfxgo.FillNonZero
+		if evenOdd {
+			rule = gfxgo.FillEvenOdd
+		}
+		c.gfxRec.SetMatrix(c.gfxPxScale)
+		if !clipPath.Empty() {
+			c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
+		}
+		if patternAlpha < 255 {
+			c.gfxRec.PushLayer(gfxgo.LayerSpec{Opacity: new(float32(patternAlpha) / 255.0), Isolated: true})
+			c.gfxRec.Fill(areaPath, rule, patPaint)
+			c.gfxRec.PopLayer()
+		} else {
+			c.gfxRec.Fill(areaPath, rule, patPaint)
+		}
+		if !clipPath.Empty() {
+			c.gfxRec.PopClip()
+		}
+		return nil
 	}
-	c.page.Commands = append(c.page.Commands, translatePatternCommands(commands, stamp.Box.X, stamp.Box.Y)...)
+	return c.fillPatternGfxExpand(ctx, path, evenOdd, clip, pattern, matrix, xstep, ystep, patternAlpha)
+}
+
+// fillPatternGfxExpand 在直录模式下针对超大瓷砖或重叠反射等非常规底纹直接展开录制到gfxgo.Recorder
+// 入参: ctx 取消Context, path 页面路径, evenOdd 奇偶规则, clip 页面裁剪, pattern 底纹画刷, matrix 底纹变换矩阵, xstep 横向步长, ystep 纵向步长, patternAlpha 底纹透明度
+// 返回: error 编译或取消错误
+func (c *semanticCompiler) fillPatternGfxExpand(ctx context.Context, path GeometryPath, evenOdd bool, clip *GeometryPath, pattern *PatternPaint, matrix Matrix, xstep, ystep float64, patternAlpha uint8) error {
+	inverse, ok := matrix.Invert()
+	if !ok {
+		return fmt.Errorf("invalid pattern transform")
+	}
+	areaPath, err := geometryPathToGfxPath(c.geometry, path)
+	if err != nil {
+		return err
+	}
+	if areaPath.Empty() {
+		return nil
+	}
+	var clipPath gfxgo.Path
+	if clip != nil && len(*clip) > 0 {
+		clipPath, err = geometryPathToGfxPath(c.geometry, *clip)
+		if err != nil {
+			return err
+		}
+		if clipPath.Empty() {
+			return nil
+		}
+	}
+	box, err := c.geometry.Bounds(path)
+	if err != nil {
+		return err
+	}
+	if clip != nil && len(*clip) > 0 {
+		if cbox, cerr := c.geometry.Bounds(*clip); cerr == nil {
+			x0 := max(box.X, cbox.X)
+			y0 := max(box.Y, cbox.Y)
+			x1 := min(box.X+box.W, cbox.X+cbox.W)
+			y1 := min(box.Y+box.H, cbox.Y+cbox.H)
+			if x1 <= x0 || y1 <= y0 {
+				return nil
+			}
+			box = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+		}
+	}
+	box = inverse.TransformBox(box)
+	startXF := math.Floor((box.X-pattern.Width)/xstep) - 1
+	endXF := math.Ceil((box.X+box.W)/xstep) + 1
+	startYF := math.Floor((box.Y-pattern.Height)/ystep) - 1
+	endYF := math.Ceil((box.Y+box.H)/ystep) + 1
+	if !finite(startXF) || !finite(endXF) || !finite(startYF) || !finite(endYF) {
+		return fmt.Errorf("invalid pattern bounds")
+	}
+	countX, countY := endXF-startXF+1, endYF-startYF+1
+	if countX <= 0 || countY <= 0 {
+		return nil
+	}
+	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
+		return fmt.Errorf("pattern tile count exceeds limit")
+	}
+	if c.patternReferences == nil {
+		c.patternReferences = make(map[*Pattern]bool)
+	}
+	c.patternReferences[pattern.Pattern] = true
+	defer delete(c.patternReferences, pattern.Pattern)
+	objectCount := 0
+	for range pattern.CellContent.objects() {
+		objectCount++
+		if objectCount > 1 {
+			break
+		}
+	}
+	useGroup := patternAlpha < 255 && (objectCount > 1 || (countX > 1 && xstep < pattern.Width) || (countY > 1 && ystep < pattern.Height))
+	rule := gfxgo.FillNonZero
+	if evenOdd {
+		rule = gfxgo.FillEvenOdd
+	}
+	c.gfxRec.SetMatrix(c.gfxPxScale)
+	if !clipPath.Empty() {
+		c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
+		defer c.gfxRec.PopClip()
+	}
+	if useGroup {
+		c.gfxRec.PushLayer(gfxgo.LayerSpec{Opacity: new(float32(patternAlpha) / 255.0), Isolated: true, Clip: areaPath, ClipRule: rule})
+		defer c.gfxRec.PopLayer()
+	} else {
+		c.gfxRec.PushClip(areaPath, rule)
+		defer c.gfxRec.PopClip()
+	}
+	prevPatternPage := c.renderer.patternPage
+	defer func() { c.renderer.patternPage = prevPatternPage }()
+	for x, endX := int(startXF), int(endXF); x <= endX; x++ {
+		for y, endY := int(startYF), int(endYF); y <= endY; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			tile := matrix.Multiply(TranslationMatrix(float64(x)*xstep, float64(y)*ystep))
+			if x%2 != 0 && (pattern.ReflectMethod == "Column" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: -1, d: 1, e: pattern.Width})
+			}
+			if y%2 != 0 && (pattern.ReflectMethod == "Row" || pattern.ReflectMethod == "RowAndColumn") {
+				tile = tile.Multiply(Matrix{a: 1, d: -1, f: pattern.Height})
+			}
+			cellClip, err := c.renderer.geometryExtentClip(pattern.Width, pattern.Height, tile, nil)
+			if err != nil {
+				return err
+			}
+			tilePage := tile
+			child := &semanticCompiler{
+				renderer:          c.renderer,
+				geometry:          c.geometry,
+				patterns:          c.patterns,
+				pattern:           true,
+				patternReferences: c.patternReferences,
+				patternPage:       &tilePage,
+				pageScopes:        c.pageScopes,
+				gfxRec:            c.gfxRec,
+				gfxScale:          c.gfxScale,
+				gfxPxScale:        c.gfxPxScale,
+				gfxPageW:          c.gfxPageW,
+				gfxPageH:          c.gfxPageH,
+				gfxPixelH:         c.gfxPixelH,
+				gfxState:          c.gfxState,
+				gfxPattern:        c.gfxPattern,
+				gfxNonSRGB:        c.gfxNonSRGB,
+				gfxPatterns:       c.gfxPatterns,
+				gfxStampStack:     c.gfxStampStack,
+			}
+			c.renderer.patternPage = &tilePage
+			for object := range pattern.CellContent.objects() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !useGroup && patternAlpha < 255 {
+					object = mergeGraphicObjectAlpha(object, pattern.Alpha)
+				}
+				if err := c.renderer.WalkObjectContext(ctx, &object, RenderState{Defaults: nil, Parent: &tile, BoundaryInCTM: true, Clip: cellClip}, child); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 

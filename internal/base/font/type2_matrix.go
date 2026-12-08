@@ -95,19 +95,22 @@ func (s *type2State) transformedPoint() (float64, float64) {
 // 入参: op 已校验的路径指令, a 操作数
 // 返回: error 输出编码错误
 func (s *type2State) emitTransformedPath(op int, a []float64) error {
-	emit := func(op int, values ...float64) error {
-		m := s.matrix
-		var transformed [12]float64
-		for i := 0; i < len(values); i += 2 {
-			x, y := values[i], values[i+1]
-			transformed[i], transformed[i+1] = m[0]*x+m[2]*y, m[1]*x+m[3]*y
-		}
-		return s.emit(op, transformed[:len(values)])
+	m := s.matrix
+	var buf [6]float64
+	emitLine := func(x, y float64) error {
+		buf[0], buf[1] = m[0]*x+m[2]*y, m[1]*x+m[3]*y
+		return s.emit(5, buf[:2])
+	}
+	emitCurve := func(x1, y1, x2, y2, x3, y3 float64) error {
+		buf[0], buf[1] = m[0]*x1+m[2]*y1, m[1]*x1+m[3]*y1
+		buf[2], buf[3] = m[0]*x2+m[2]*y2, m[1]*x2+m[3]*y2
+		buf[4], buf[5] = m[0]*x3+m[2]*y3, m[1]*x3+m[3]*y3
+		return s.emit(8, buf[:6])
 	}
 	switch op {
 	case 5:
 		for i := 0; i < len(a); i += 2 {
-			if err := emit(5, a[i], a[i+1]); err != nil {
+			if err := emitLine(a[i], a[i+1]); err != nil {
 				return err
 			}
 		}
@@ -119,7 +122,7 @@ func (s *type2State) emitTransformedPath(op int, a []float64) error {
 			} else {
 				y = value
 			}
-			if err := emit(5, x, y); err != nil {
+			if err := emitLine(x, y); err != nil {
 				return err
 			}
 		}
@@ -131,17 +134,17 @@ func (s *type2State) emitTransformedPath(op int, a []float64) error {
 			start = len(a) - 6
 		}
 		for i := 0; i < start; i += 2 {
-			if err := emit(5, a[i], a[i+1]); err != nil {
+			if err := emitLine(a[i], a[i+1]); err != nil {
 				return err
 			}
 		}
 		for i := start; i < end; i += 6 {
-			if err := emit(8, a[i:i+6]...); err != nil {
+			if err := emitCurve(a[i], a[i+1], a[i+2], a[i+3], a[i+4], a[i+5]); err != nil {
 				return err
 			}
 		}
 		if end < len(a) {
-			return emit(5, a[end], a[end+1])
+			return emitLine(a[end], a[end+1])
 		}
 	case 26, 27:
 		first := 0.0
@@ -151,9 +154,9 @@ func (s *type2State) emitTransformedPath(op int, a []float64) error {
 		for i := 0; i < len(a); i += 4 {
 			var err error
 			if op == 26 {
-				err = emit(8, first, a[i], a[i+1], a[i+2], 0, a[i+3])
+				err = emitCurve(first, a[i], a[i+1], a[i+2], 0, a[i+3])
 			} else {
-				err = emit(8, a[i], first, a[i+1], a[i+2], a[i+3], 0)
+				err = emitCurve(a[i], first, a[i+1], a[i+2], a[i+3], 0)
 			}
 			if err != nil {
 				return err
@@ -169,9 +172,9 @@ func (s *type2State) emitTransformedPath(op int, a []float64) error {
 			}
 			var err error
 			if horizontal {
-				err = emit(8, a[i], 0, a[i+1], a[i+2], last, a[i+3])
+				err = emitCurve(a[i], 0, a[i+1], a[i+2], last, a[i+3])
 			} else {
-				err = emit(8, 0, a[i], a[i+1], a[i+2], a[i+3], last)
+				err = emitCurve(0, a[i], a[i+1], a[i+2], a[i+3], last)
 			}
 			if err != nil {
 				return err
@@ -179,20 +182,20 @@ func (s *type2State) emitTransformedPath(op int, a []float64) error {
 			horizontal = !horizontal
 		}
 	case 1234:
-		if err := emit(8, a[0], 0, a[1], a[2], a[3], 0); err != nil {
+		if err := emitCurve(a[0], 0, a[1], a[2], a[3], 0); err != nil {
 			return err
 		}
-		return emit(8, a[4], 0, a[5], -a[2], a[6], 0)
+		return emitCurve(a[4], 0, a[5], -a[2], a[6], 0)
 	case 1235:
-		if err := emit(8, a[:6]...); err != nil {
+		if err := emitCurve(a[0], a[1], a[2], a[3], a[4], a[5]); err != nil {
 			return err
 		}
-		return emit(8, a[6:12]...)
+		return emitCurve(a[6], a[7], a[8], a[9], a[10], a[11])
 	case 1236:
-		if err := emit(8, a[0], a[1], a[2], a[3], a[4], 0); err != nil {
+		if err := emitCurve(a[0], a[1], a[2], a[3], a[4], 0); err != nil {
 			return err
 		}
-		return emit(8, a[5], 0, a[6], a[7], a[8], -a[1]-a[3]-a[7])
+		return emitCurve(a[5], 0, a[6], a[7], a[8], -a[1]-a[3]-a[7])
 	case 1237:
 		x, y := 0.0, 0.0
 		for i := 0; i < 10; i += 2 {
@@ -202,10 +205,10 @@ func (s *type2State) emitTransformedPath(op int, a []float64) error {
 		if math.Abs(x) > math.Abs(y) {
 			lastX, lastY = a[10], -y
 		}
-		if err := emit(8, a[:6]...); err != nil {
+		if err := emitCurve(a[0], a[1], a[2], a[3], a[4], a[5]); err != nil {
 			return err
 		}
-		return emit(8, a[6], a[7], a[8], a[9], lastX, lastY)
+		return emitCurve(a[6], a[7], a[8], a[9], lastX, lastY)
 	}
 	return nil
 }

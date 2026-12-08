@@ -31,6 +31,15 @@ type pdfDestinationFontBackend struct {
 	FontBackend
 }
 
+// pdfOutlineNode 暂存选页裁剪阶段的PDF目录层级节点
+type pdfOutlineNode struct {
+	title     string
+	expanded  bool
+	hadTarget bool
+	actions   []Action
+	children  []*pdfOutlineNode
+}
+
 // ResolveFont 沿用字体匹配，只在实际绘制缺少字体数据时中止度量
 // 入参: renderer 度量渲染器, id 字体标识, exact 是否禁止无关回退
 // 返回: ResolvedFont 字体资源, error 解析或缺失错误
@@ -163,6 +172,7 @@ func (p *pdfImporter) eventActions(ctx context.Context, object pdfgo.Object, eve
 		annotation := source
 		annotation.Dictionary = pdfgo.Dictionary{"A": info.Dictionary}
 		warned = false
+		p.prunedAction = false
 		warnings := p.warningTotal
 		converted, err := p.convertLinkActions(annotation, p.warning == nil, currentPage)
 		if err != nil {
@@ -170,7 +180,7 @@ func (p *pdfImporter) eventActions(ctx context.Context, object pdfgo.Object, eve
 			*currentPage = -1
 			return conversionErr
 		}
-		if p.warning != nil && (converted == nil || warned || p.warningTotal != warnings) {
+		if p.warning != nil && ((converted == nil && !p.prunedAction) || warned || p.warningTotal != warnings) {
 			if err := retain(nil); err != nil {
 				conversionErr = err
 				return err
@@ -358,10 +368,27 @@ func (p *pdfImporter) destinationBounds(page *pdfgo.Page) (Box, error) {
 	return box, nil
 }
 
+// prunePDFOutlineNodes 剪枝指向未选页且无有效子节点的目录条目
+// 入参: nodes 同级目录节点切片
+// 返回: []*pdfOutlineNode 过滤后的节点切片
+func prunePDFOutlineNodes(nodes []*pdfOutlineNode) []*pdfOutlineNode {
+	kept := nodes[:0]
+	for _, node := range nodes {
+		node.children = prunePDFOutlineNodes(node.children)
+		if len(node.actions) > 0 || !node.hadTarget || len(node.children) > 0 {
+			kept = append(kept, node)
+		}
+	}
+	return kept
+}
+
 // outlines 按先序批量转换目录，保留层级、展开状态和动作顺序
 // 入参: ctx 取消上下文
 // 返回: error 严格模式转换错误或取消错误
 func (p *pdfImporter) outlines(ctx context.Context) error {
+	if p.selectedOnly {
+		return p.outlinesSelected(ctx)
+	}
 	count := 0
 	var conversionErr error
 	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
@@ -414,6 +441,86 @@ func (p *pdfImporter) outlines(ctx context.Context) error {
 	if count > 0 {
 		p.editor.outlines = bytes.TrimPrefix(data, []byte(xml.Header))
 	}
+	return nil
+}
+
+// outlinesSelected 在按需选页模式下收集、剪枝并编码保留指向已选页的目录树
+// 入参: ctx 取消上下文
+// 返回: error 严格模式转换错误或取消错误
+func (p *pdfImporter) outlinesSelected(ctx context.Context) error {
+	var roots []*pdfOutlineNode
+	var stack []*pdfOutlineNode
+	var conversionErr error
+	err := p.reader.WalkOutlines(ctx, func(level int, item pdfgo.OutlineItem) error {
+		actions, err := p.outlineActions(ctx, item)
+		if err != nil {
+			conversionErr = err
+			return err
+		}
+		node := &pdfOutlineNode{
+			title:     item.Title,
+			expanded:  item.Expanded,
+			hadTarget: item.Action != nil || item.Destination != nil,
+			actions:   actions,
+		}
+		if level < 0 {
+			level = 0
+		}
+		if level < len(stack) {
+			stack = stack[:level]
+		}
+		if len(stack) == 0 {
+			roots = append(roots, node)
+		} else {
+			parent := stack[len(stack)-1]
+			parent.children = append(parent.children, node)
+		}
+		stack = append(stack, node)
+		return nil
+	})
+	if conversionErr != nil {
+		return conversionErr
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if p.warning == nil || !pdfAuxiliaryError(err) {
+			return err
+		}
+		object, readErr := p.pdfCatalogObject("Outlines")
+		if readErr != nil {
+			return readErr
+		}
+		return p.recoverPDFObject(ctx, "Outlines", object, err)
+	}
+	roots = prunePDFOutlineNodes(roots)
+	if len(roots) == 0 {
+		return nil
+	}
+	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.root("Outlines", nil)
+		var writeNodes func(nodes []*pdfOutlineNode)
+		writeNodes = func(nodes []*pdfOutlineNode) {
+			for _, node := range nodes {
+				if x.err != nil {
+					return
+				}
+				attrs := ofdAttrs{{Name: xml.Name{Local: "Title"}, Value: node.title}}
+				attrs.add("Expanded", strconv.FormatBool(node.expanded))
+				x.start("OutlineElem", attrs)
+				x.actions(node.actions)
+				writeNodes(node.children)
+				x.end("OutlineElem")
+			}
+		}
+		writeNodes(roots)
+		x.end("Outlines")
+	})
+	if err != nil {
+		return err
+	}
+	p.editor.outlines = bytes.TrimPrefix(data, []byte(xml.Header))
 	return nil
 }
 

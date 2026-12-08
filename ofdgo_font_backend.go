@@ -248,6 +248,13 @@ func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
 		id = definition.ID
 	}
 	prepared := &PreparedFont{ResolvedFont: resolved, definition: definition}
+	if r.textContentOnly && len(resolved.Data) == len(lightMetricsSentinel) && resolved.Data[0] == lightMetricsSentinel[0] && resolved.digest != ([32]byte{}) {
+		localCache[id] = prepared
+		if origID != id {
+			localCache[origID] = prepared
+		}
+		return prepared, nil
+	}
 	if definition != nil && definition.FontFile != "" && len(resolved.Data) > 0 {
 		digest := resolved.digest
 		if digest == ([32]byte{}) {

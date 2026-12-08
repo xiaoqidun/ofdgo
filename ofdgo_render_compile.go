@@ -21,6 +21,8 @@ import (
 	"math"
 	"slices"
 	"strconv"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // maxPatternTiles 限制单次底纹填充展开的最大平铺单元数，防止极小步长引发拒绝服务
@@ -54,6 +56,17 @@ type semanticCompiler struct {
 	patternReferences                    map[*Pattern]bool
 	patternPage                          *Matrix
 	pageScopes                           map[pdfPageScopeNode]*pdfPageScopeNode
+	gfxRec                               *gfxgo.Recorder
+	gfxScale                             float64
+	gfxPxScale                           gfxgo.Matrix
+	gfxPageW                             float64
+	gfxPageH                             float64
+	gfxPixelH                            int
+	gfxState                             *gfxRecordState
+	gfxPattern                           bool
+	gfxNonSRGB                           bool
+	gfxPatterns                          map[gfxPatternSceneKey]*gfxgo.Scene
+	gfxStampStack                        map[stampContentKey]bool
 }
 
 // newSemanticCompiler 绑定当前字体和几何能力
@@ -294,7 +307,18 @@ func (c *semanticCompiler) DrawObject(object *GraphicObject, state RenderState) 
 // 入参: alpha 对象级透明度
 // 返回: bool 是否开启了透明组
 func (c *semanticCompiler) BeginTransparencyGroup(alpha uint8) bool {
-	if c.measure || c.textOnly || c.page == nil {
+	if c.measure || c.textOnly {
+		return false
+	}
+	if c.gfxRec != nil {
+		if alpha == 255 {
+			return false
+		}
+		c.gfxRec.SetMatrix(c.gfxPxScale)
+		c.gfxRec.PushLayer(gfxgo.LayerSpec{Opacity: new(float32(alpha) / 255.0), Isolated: true})
+		return true
+	}
+	if c.page == nil {
 		return false
 	}
 	c.page.Commands = append(c.page.Commands, RasterCommand{Group: RasterGroupBegin, GroupAlpha: alpha})
@@ -303,6 +327,10 @@ func (c *semanticCompiler) BeginTransparencyGroup(alpha uint8) bool {
 
 // EndTransparencyGroup 结束当前离屏透明组
 func (c *semanticCompiler) EndTransparencyGroup() {
+	if c.gfxRec != nil {
+		c.gfxRec.PopLayer()
+		return
+	}
 	if c.page != nil {
 		c.page.Commands = append(c.page.Commands, RasterCommand{Group: RasterGroupEnd})
 	}
@@ -381,6 +409,9 @@ func (c *semanticCompiler) fill(path GeometryPath, paint Paint, evenOdd bool, cl
 	if !c.measure && paint.Kind != PaintPattern {
 		return c.command(path, paint, evenOdd, clip, shadingMatrix, nil)
 	}
+	if !c.measure && paint.Kind == PaintPattern && c.gfxRec != nil {
+		return c.fillPatternGfx(path, evenOdd, clip, paint.Pattern, matrix)
+	}
 	var err error
 	if evenOdd && (clip != nil || paint.Kind == PaintPattern || paint.Gradient != nil || paint.Mesh != nil) {
 		path, err = c.geometry.Normalize(path, true)
@@ -422,10 +453,141 @@ func (c *semanticCompiler) fill(path GeometryPath, paint Paint, evenOdd bool, cl
 	return nil
 }
 
+// commandGfx 将单条路径填充或描边直接录制到gfxgo.Recorder，免除中间RasterSegment与RasterCommand分配
+// 入参: path 页面路径, paint 画刷, evenOdd 奇偶规则, clip 绘制裁剪, shadingMatrix 渐变矩阵, stroke 页面描边样式
+// 返回: error 路径、样式或矩阵错误
+func (c *semanticCompiler) commandGfx(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shadingMatrix Matrix, stroke *StrokeOptions) error {
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	if stroke != nil {
+		if err := validateStrokeOptions(*stroke); err != nil {
+			return err
+		}
+	}
+	var clipPath gfxgo.Path
+	if clip != nil && len(*clip) > 0 {
+		var err error
+		clipPath, err = geometryPathToGfxPath(c.geometry, *clip)
+		if err != nil {
+			return err
+		}
+		if clipPath.Empty() {
+			return nil
+		}
+	}
+	hasClip := !clipPath.Empty()
+	if paint.Gradient == nil && paint.Mesh == nil {
+		p, err := geometryPathToGfxPath(c.geometry, path)
+		if err != nil {
+			return err
+		}
+		if p.Empty() {
+			return nil
+		}
+		gfxPaint := gfxgo.Solid(gfxgo.FromPremulRGBA(paint.Color))
+		c.gfxRec.SetMatrix(c.gfxPxScale)
+		if hasClip {
+			c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
+		}
+		if stroke != nil {
+			style := gfxStrokeStyleFromOptions(*stroke)
+			if style.Tolerance <= 0 {
+				style.Tolerance = max(0.002, 0.25/c.gfxScale)
+			}
+			c.gfxRec.Stroke(p, style, gfxPaint)
+		} else {
+			rule := gfxgo.FillNonZero
+			if evenOdd {
+				rule = gfxgo.FillEvenOdd
+			}
+			c.gfxRec.Fill(p, rule, gfxPaint)
+		}
+		if hasClip {
+			c.gfxRec.PopClip()
+		}
+		return nil
+	}
+	var grad *RasterGradient
+	var view Matrix
+	if paint.Gradient != nil {
+		grad, view = semanticGradient(paint, shadingMatrix)
+	} else {
+		grad = &RasterGradient{Kind: RasterMesh, Mesh: paint.Mesh}
+		view = shadingMatrix
+	}
+	inverse, ok := view.Invert()
+	if !ok {
+		if paint.Mesh != nil {
+			return fmt.Errorf("invalid mesh shading transform")
+		}
+		return fmt.Errorf("invalid shading transform")
+	}
+	viewGfx := gfxgo.Affine(view.a, view.b, view.c, view.d, view.e, view.f)
+	if stroke != nil {
+		p, err := geometryPathToGfxPath(c.geometry, path)
+		if err != nil {
+			return err
+		}
+		if p.Empty() {
+			return nil
+		}
+		gfxPaint, err := rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: grad}, viewGfx)
+		if err != nil {
+			return err
+		}
+		style := gfxStrokeStyleFromOptions(*stroke)
+		if style.Tolerance <= 0 {
+			style.Tolerance = max(0.002, 0.25/c.gfxScale)
+		}
+		c.gfxRec.SetMatrix(c.gfxPxScale)
+		if hasClip {
+			c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
+		}
+		c.gfxRec.Stroke(p, style, gfxPaint)
+		if hasClip {
+			c.gfxRec.PopClip()
+		}
+		return nil
+	}
+	localPath, err := c.geometry.Transform(path, inverse)
+	if err != nil {
+		return err
+	}
+	p, err := geometryPathToGfxPath(c.geometry, localPath)
+	if err != nil {
+		return err
+	}
+	if p.Empty() {
+		return nil
+	}
+	gfxPaint, err := rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: grad}, gfxgo.Identity())
+	if err != nil {
+		return err
+	}
+	if hasClip {
+		c.gfxRec.SetMatrix(c.gfxPxScale)
+		c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
+	}
+	rule := gfxgo.FillNonZero
+	if evenOdd {
+		rule = gfxgo.FillEvenOdd
+	}
+	c.gfxRec.SetMatrix(c.gfxPxScale.Mul(viewGfx))
+	c.gfxRec.Fill(p, rule, gfxPaint)
+	if hasClip {
+		c.gfxRec.PopClip()
+	}
+	return nil
+}
+
 // command 保留路径、画刷与绘制裁剪，不提前求几何交集或展开描边
 // 入参: path 页面路径, paint 画刷, evenOdd 奇偶规则, clip 绘制裁剪, shadingMatrix 渐变矩阵, stroke 页面描边样式
 // 返回: error 路径或矩阵错误
 func (c *semanticCompiler) command(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shadingMatrix Matrix, stroke *StrokeOptions) error {
+	if c.gfxRec != nil {
+		return c.commandGfx(path, paint, evenOdd, clip, shadingMatrix, stroke)
+	}
 	var err error
 	command := RasterCommand{Paint: RasterPaint{Color: paint.Color}, EvenOdd: evenOdd, Transform: RasterMatrix{1, 0, 0, 1, 0, 0}}
 	command.Stroke = stroke
@@ -730,7 +892,7 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 // 入参: object 文字对象, state 继承状态
 // 返回: error 字体或几何错误
 func (c *semanticCompiler) textObject(object TextObject, state RenderState) error {
-	if object.Visible != nil && !*object.Visible {
+	if state.Hidden || object.Visible != nil && !*object.Visible {
 		return nil
 	}
 	shouldFill := object.Fill == nil || *object.Fill
@@ -738,6 +900,50 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	needText := !c.pattern && (c.textOnly || c.renderer.OnPageText != nil)
 	if !shouldFill && !shouldStroke && !needText {
 		return nil
+	}
+	if c.gfxRec != nil && !c.measure && !c.textOnly && !needText && shouldFill && !shouldStroke {
+		if objAlpha := fillAlphaByte(object.Alpha); objAlpha > 0 {
+			_, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
+			style := c.objectStyle(object.pathStyle(), state.Defaults, linear)
+			fill := Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+			if style.fill != nil {
+				var err error
+				fill, err = c.renderer.ResolvePaint(style.fill)
+				if err != nil {
+					return err
+				}
+			}
+			if fill.Kind == PaintSolid && fill.Color.A > 0 {
+				directRun, ok, err := c.renderer.prepareDirectGlyphRun(object, state)
+				if err != nil {
+					return err
+				}
+				if ok {
+					if len(directRun.run.Glyphs) == 0 {
+						return nil
+					}
+					var clipPath gfxgo.Path
+					if directRun.clip != nil && len(*directRun.clip) > 0 {
+						clipPath, err = geometryPathToGfxPath(c.geometry, *directRun.clip)
+						if err != nil {
+							return err
+						}
+						if clipPath.Empty() {
+							return nil
+						}
+					}
+					c.gfxRec.SetMatrix(c.gfxPxScale)
+					if !clipPath.Empty() {
+						c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
+					}
+					c.gfxRec.DrawGlyphRun(directRun.run, gfxgo.Solid(gfxgo.FromPremulRGBA(fill.Color)))
+					if !clipPath.Empty() {
+						c.gfxRec.PopClip()
+					}
+					return nil
+				}
+			}
+		}
 	}
 	mode := textPosGlyphsOnly
 	if c.textOnly && c.renderer.textContentOnly {
@@ -750,6 +956,9 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	positioned, err := c.renderer.positionText(object, state, mode)
 	if err != nil {
 		return err
+	}
+	if positioned.Clip != nil && len(*positioned.Clip) == 0 {
+		return nil
 	}
 	if needText && positioned.Run.Text != "" {
 		c.text.Runs = append(c.text.Runs, positioned.Run)

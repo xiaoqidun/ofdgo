@@ -22,11 +22,14 @@ import (
 	"fmt"
 	"image"
 	"image/gif"
+	"image/png"
 	"io"
 	"maps"
 	"math"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/j2kgo"
+	"github.com/xiaoqidun/jxlgo"
 	"github.com/xiaoqidun/jxrgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
@@ -81,6 +84,230 @@ func outputImageFormat(data []byte) string {
 	return ""
 }
 
+// isPNGSignature 判断字节是否以标准PNG签名开头
+// 入参: data 图像字节
+// 返回: bool 是否为PNG格式
+func isPNGSignature(data []byte) bool {
+	return len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A
+}
+
+// pngChunkInfo 解析PNG块结构以识别特殊色彩块与像素密度，仅扫描块头不解压像素
+// 入参: data PNG原始字节
+// 返回: baseimage.Density 像素密度, bool 是否含需保留的特殊色彩块, bool 结构是否合法
+func pngChunkInfo(data []byte) (baseimage.Density, bool, bool) {
+	if !isPNGSignature(data) {
+		return baseimage.Density{}, false, false
+	}
+	var density baseimage.Density
+	special := false
+	pos := 8
+	for pos+12 <= len(data) {
+		length := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		if length < 0 || pos+12+length > len(data) {
+			return baseimage.Density{}, false, false
+		}
+		chunkType := string(data[pos+4 : pos+8])
+		payload := data[pos+8 : pos+8+length]
+		switch chunkType {
+		case "IHDR", "PLTE", "IDAT", "IEND", "tRNS":
+		case "pHYs":
+			if length == 9 {
+				x := binary.BigEndian.Uint32(payload[0:4])
+				y := binary.BigEndian.Uint32(payload[4:8])
+				if x > 0 && y > 0 {
+					density = baseimage.Density{X: float64(x), Y: float64(y), Unit: payload[8]}
+				}
+			}
+		case "iCCP", "cHRM", "gAMA", "sRGB", "sBIT", "cICP", "mDCv", "cLLi", "acTL", "fcTL", "fdAT":
+			special = true
+		default:
+			if len(chunkType) == 4 && chunkType[0]&0x20 == 0 {
+				special = true
+			}
+		}
+		pos += 12 + length
+		if chunkType == "IEND" {
+			return density, special, true
+		}
+	}
+	return baseimage.Density{}, false, false
+}
+
+// is16BitImage 判断图像是否包含16位通道精度
+// 入参: img 图像实例
+// 返回: bool 是否为16位图像
+func is16BitImage(img image.Image) bool {
+	switch img.(type) {
+	case *image.Gray16, *image.RGBA64, *image.NRGBA64:
+		return true
+	}
+	return false
+}
+
+// imageIsOpaque 快速判定图像是否完全不透明
+// 入参: img 图像实例
+// 返回: bool 是否不透明
+func imageIsOpaque(img image.Image) bool {
+	if opaque, ok := img.(interface{ Opaque() bool }); ok {
+		return opaque.Opaque()
+	}
+	return false
+}
+
+// gfxCompressionLevel 将OFD压缩选项映射为gfxgo PNG压缩等级
+// 入参: options 压缩选项
+// 返回: int PNG压缩等级(1..9)
+func gfxCompressionLevel(options CompressionOptions) int {
+	if options.Mode == CompressionLossless {
+		return 7
+	}
+	switch options.Level {
+	case CompressionStrong:
+		return 9
+	case CompressionMedium:
+		return 7
+	default:
+		return 6
+	}
+}
+
+// gfxImageWorkers 返回适合当前并发上下文的图像编码线程数，避免嵌套池过载
+// 入参: ctx 取消上下文
+// 返回: int 工作线程数
+func gfxImageWorkers(ctx context.Context) int {
+	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
+		return 1
+	}
+	return max(1, conversionWorkers(ctx))
+}
+
+// encodePNGWithGFX 使用优化后的gfxgo PNG编码器编码8位图像，16位图像沿用无损16位编码
+// 入参: ctx 取消上下文, dst 目标缓冲, pixels 像素图像, options 压缩选项
+// 返回: error 编码或取消错误
+func encodePNGWithGFX(ctx context.Context, dst *bytes.Buffer, pixels image.Image, options CompressionOptions) error {
+	if is16BitImage(pixels) {
+		return pdfgo.EncodePNGWithOptions(ctx, dst, pixels, options.pdfOptions())
+	}
+	return gfxgo.EncodePNGContext(ctx, dst, pixels, gfxgo.PNGEncodeOptions{
+		CompressionLevel: gfxCompressionLevel(options),
+		Workers:          gfxImageWorkers(ctx),
+		KnownOpaque:      imageIsOpaque(pixels),
+	})
+}
+
+// encodeImageWithGFX 按无损或有损策略通过gfxgo编码图像，有损不透明图像在JPEG与PNG间择小
+// 入参: ctx 取消上下文, pixels 像素图像, options 压缩选项
+// 返回: []byte 图像编码, error 编码或取消错误
+func encodeImageWithGFX(ctx context.Context, pixels image.Image, options CompressionOptions) ([]byte, error) {
+	opaque := imageIsOpaque(pixels)
+	if options.Mode == CompressionLossy && opaque {
+		var jpgBuf bytes.Buffer
+		err := gfxgo.EncodeJPEGContext(ctx, &jpgBuf, pixels, gfxgo.JPEGEncodeOptions{
+			Quality:        options.ImageQuality(),
+			Workers:        gfxImageWorkers(ctx),
+			OptimizeCoding: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		bounds := pixels.Bounds().Size()
+		rawBytes := int64(bounds.X) * int64(bounds.Y) * 3
+		if bounds.X*bounds.Y > 65536 && int64(jpgBuf.Len())*5 <= rawBytes*2 {
+			return jpgBuf.Bytes(), nil
+		}
+		var pngBuf bytes.Buffer
+		if pngErr := encodePNGWithGFX(ctx, &pngBuf, pixels, options); pngErr == nil && pngBuf.Len() < jpgBuf.Len() {
+			return pngBuf.Bytes(), nil
+		}
+		return jpgBuf.Bytes(), nil
+	}
+	var pngBuf bytes.Buffer
+	if err := encodePNGWithGFX(ctx, &pngBuf, pixels, options); err != nil {
+		return nil, err
+	}
+	return pngBuf.Bytes(), nil
+}
+
+// gifHasMultipleFrames 仅扫描GIF块头以检测是否包含多帧图像描述符，多帧立即跳过免全帧解码
+// 入参: data GIF原始字节
+// 返回: bool 是否为多帧GIF
+func gifHasMultipleFrames(data []byte) bool {
+	if len(data) < 13 || (!bytes.HasPrefix(data, []byte("GIF87a")) && !bytes.HasPrefix(data, []byte("GIF89a"))) {
+		return false
+	}
+	pos := 13
+	if data[10]&0x80 != 0 {
+		pos += 3 * (1 << (int(data[10]&0x07) + 1))
+	}
+	frames := 0
+	for pos < len(data) {
+		switch data[pos] {
+		case 0x3B:
+			return false
+		case 0x2C:
+			frames++
+			if frames >= 2 {
+				return true
+			}
+			if pos+10 > len(data) {
+				return false
+			}
+			packed := data[pos+9]
+			pos += 10
+			if packed&0x80 != 0 {
+				pos += 3 * (1 << (int(packed&0x07) + 1))
+			}
+			if pos >= len(data) {
+				return false
+			}
+			pos++
+			for pos < len(data) {
+				n := int(data[pos])
+				pos++
+				if n == 0 {
+					break
+				}
+				pos += n
+			}
+		case 0x21:
+			if pos+2 > len(data) {
+				return false
+			}
+			pos += 2
+			for pos < len(data) {
+				n := int(data[pos])
+				pos++
+				if n == 0 {
+					break
+				}
+				pos += n
+			}
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// optimizePNGResource 使用优化后的gfxgo编码器无损或有损重压标准PNG，保留密度并保护特殊色彩块
+// 入参: ctx 取消上下文, data PNG编码, options 压缩选项, size 显示像素需求
+// 返回: []byte 压缩结果，未变小时保留原数据, error 编码或取消错误
+func optimizePNGResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
+	density, special, valid := pngChunkInfo(data)
+	if !valid || special {
+		return pdfgo.OptimizeImageResource(ctx, data, options.pdfOptions(), size)
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width) > outputOptimizationBufferLimit/8/int64(cfg.Height) {
+		return data, ctx.Err()
+	}
+	pixels, err := png.Decode(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
+	if err != nil {
+		return data, ctx.Err()
+	}
+	return optimizeRasterResource(ctx, data, pixels, options, size, density)
+}
+
 // optimizeImageResource 优化可完整保留的BMP、TIFF、JPEG XR、静态GIF及有损JP2，复用图像压缩和降采样策略
 // 原始模式及无法保留的色彩配置不转换，仅采用小于原始编码的结果
 // 入参: ctx 取消Context, data 图片编码, options 压缩选项, size 像素需求
@@ -99,6 +326,9 @@ func optimizeImageResource(ctx context.Context, data []byte, options Compression
 		if baseimage.IsJXR(data) {
 			return optimizeJXRResource(ctx, data, options, size)
 		}
+		if baseimage.IsJXL(data) {
+			return optimizeJXLResource(ctx, data, options, size)
+		}
 		if bytes.HasPrefix(data, []byte("BM")) {
 			return optimizeBMPResource(ctx, data, options, size)
 		}
@@ -107,6 +337,9 @@ func optimizeImageResource(ctx context.Context, data []byte, options Compression
 		}
 		if options.Mode == CompressionLossy && (isJP2Container(data) || isJ2KCodestream(data)) {
 			return optimizeJP2Resource(ctx, data, options, size)
+		}
+		if isPNGSignature(data) {
+			return optimizePNGResource(ctx, data, options, size)
 		}
 	}
 	return pdfgo.OptimizeImageResource(ctx, data, options.pdfOptions(), size)
@@ -180,6 +413,68 @@ func optimizeJXRResource(ctx context.Context, data []byte, options CompressionOp
 		return data, ctx.Err()
 	}
 	pixels, err := raster.Display(ctx, &jxrgo.DisplayOptions{ApplyICC: true, Limits: jxrgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)}})
+	if err != nil || pixels == nil {
+		return data, ctx.Err()
+	}
+	return optimizeRasterResource(ctx, data, pixels, options, size, density)
+}
+
+// jxlLosslessPreservable 判断静态JPEG XL图像是否可无损转换为标准sRGB PNG而不损失广色域、HDR、预乘、扩展元数据或浮点采样
+// 入参: info JPEG XL图像元数据
+// 返回: bool 是否允许在无损压缩模式下转换
+func jxlLosslessPreservable(info jxlgo.Info) bool {
+	if info.HaveAnimation || info.BitDepth.FloatSample || info.BitDepth.BitsPerSample > 16 || len(info.ICCProfile) > 0 || len(info.Exif) > 0 || len(info.XML) > 0 || len(info.JUMBF) > 0 {
+		return false
+	}
+	for _, extra := range info.ExtraChannels {
+		if extra.Type != jxlgo.ExtraChannelAlpha || extra.AlphaAssociated {
+			return false
+		}
+	}
+	ce := info.ColorEncoding
+	if ce.ColorSpace != jxlgo.ColorSpaceRGB && ce.ColorSpace != jxlgo.ColorSpaceGray {
+		return false
+	}
+	if ce.ColorSpace == jxlgo.ColorSpaceRGB && ce.Primaries != jxlgo.PrimariesSRGB {
+		return false
+	}
+	return ce.WhitePoint == jxlgo.WhitePointD65 && ce.TransferFunction == jxlgo.TransferSRGB
+}
+
+// optimizeJXLResource 压缩静态单帧JPEG XL为更小的标准PNG或有损JPEG，保留EXIF物理分辨率
+// 动画及无损模式下无法完整保留色彩与扩展元数据时保持原编码
+// 入参: ctx 取消Context, data JPEG XL编码, options 压缩选项, size 显示像素需求
+// 返回: []byte 图片编码，超限或失败时保留原文, error 编码或取消错误
+func optimizeJXLResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
+	workers := conversionWorkers(ctx)
+	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
+		workers = 1
+	}
+	dec, err := jxlgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), &jxlgo.DecodeOptions{
+		Workers: max(1, workers),
+		Limits:  jxlgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
+		Warning: func(jxlgo.Diagnostic) {},
+	})
+	if err != nil {
+		return data, ctx.Err()
+	}
+	defer func() { _ = dec.Close() }()
+	info := dec.Info()
+	if info.HaveAnimation || info.Width <= 0 || info.Height <= 0 || int64(info.Width) > outputOptimizationBufferLimit/8/int64(info.Height) {
+		return data, ctx.Err()
+	}
+	if options.Mode == CompressionLossless && !jxlLosslessPreservable(info) {
+		return data, ctx.Err()
+	}
+	var density baseimage.Density
+	if xdpi, ydpi, ok := baseimage.JXLPageDensity(info, 96); ok && xdpi > 0 && ydpi > 0 && finite(xdpi) && finite(ydpi) {
+		density = baseimage.Density{X: xdpi / 0.0254, Y: ydpi / 0.0254, Unit: 1}
+	}
+	raster, err := dec.Decode(ctx)
+	if err != nil {
+		return data, ctx.Err()
+	}
+	pixels, err := raster.Display(ctx, &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true, Limits: jxlgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)}})
 	if err != nil || pixels == nil {
 		return data, ctx.Err()
 	}
@@ -267,10 +562,10 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 	var err error
 	if hasDensity && options.Mode != CompressionLossy {
 		var encoded bytes.Buffer
-		err = pdfgo.EncodePNGWithOptions(ctx, &encoded, pixels, options.pdfOptions())
+		err = encodePNGWithGFX(ctx, &encoded, pixels, options)
 		candidate = encoded.Bytes()
 	} else {
-		candidate, err = pdfgo.EncodeImageResource(ctx, pixels, options.pdfOptions())
+		candidate, err = encodeImageWithGFX(ctx, pixels, options)
 	}
 	if err != nil {
 		if errors.Is(err, io.ErrShortBuffer) {
@@ -286,7 +581,7 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 				densityWritten = true
 			} else {
 				var encoded bytes.Buffer
-				if pngErr := pdfgo.EncodePNGWithOptions(ctx, &encoded, pixels, options.pdfOptions()); pngErr != nil {
+				if pngErr := encodePNGWithGFX(ctx, &encoded, pixels, options); pngErr != nil {
 					if errors.Is(pngErr, io.ErrShortBuffer) {
 						return data, ctx.Err()
 					}
@@ -318,6 +613,9 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 // 入参: ctx 取消Context, data GIF编码, options 压缩选项, size 显示像素需求
 // 返回: []byte 图片编码，不可转换时保留原文, error 编码或取消错误
 func optimizeGIFResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
+	if gifHasMultipleFrames(data) {
+		return data, ctx.Err()
+	}
 	cfg, err := gif.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width) > outputOptimizationBufferLimit/4/int64(cfg.Height) {
 		return data, ctx.Err()

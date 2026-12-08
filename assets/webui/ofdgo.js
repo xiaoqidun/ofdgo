@@ -11980,7 +11980,7 @@ function chooseResourceFile(action) {
 	if (!item) return;
 	resourceManager.fileAction = {action, item, sequence: state.openSeq, scope: documentPanelScope(state)};
 	resourceElements.File.value = "";
-	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr"}[item.kind] || "";
+	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr,.jxl"}[item.kind] || "";
 	resourceElements.File.click();
 }
 
@@ -12044,7 +12044,7 @@ async function previewManagedResource() {
 	if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 	const format = item.kind === "Font" ? "svg" : item.format.toLowerCase();
 	let previewBlob;
-	if (item.kind === "Image" && /^(tiff?|jb2|jbig2|gbig2|wdp|hdp|jxr)$/.test(format)) {
+	if (item.kind === "Image" && /^(tiff?|jb2|jbig2|gbig2|wdp|hdp|jxr|jxl|jp2|j2k)$/.test(format)) {
 		const preview = await callTabWASM(tab, "ofdgoImagePreview", new Uint8Array(await result.blob.arrayBuffer()), 1600);
 		if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 		previewBlob = new Blob([preview.bytes], {type: "image/png"});
@@ -14241,8 +14241,8 @@ async function pasteEditorContent(event) {
 			setStatus("一次粘贴一张图片");
 			return;
 		}
-		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jxr|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|wdp|hdp|jxr|jb2|jbig2)$/i.test(files[0].name || "")) {
-			setStatus("仅支持PNG、JPG、BMP、TIFF、JBIG2、JPEG XR、WebP、GIF图片");
+		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jxr|jxl|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|wdp|hdp|jxr|jxl|jb2|jbig2)$/i.test(files[0].name || "")) {
+			setStatus("仅支持PNG、JPG、BMP、TIFF、JBIG2、JPEG XR、JPEG XL、WebP、GIF图片");
 			return;
 		}
 		await changeDocument("ofdgoInsertImage", null, index, normalizeImageBytes(files[0]), x, y, width);
@@ -17784,7 +17784,7 @@ el.signaturePhotoFile.addEventListener("change", async () => {
 	const seq = ++signaturePhotoSeq;
 	el.stampLibraryStatus.textContent = "";
 	try {
-		const raw = new Uint8Array(await file.arrayBuffer());
+		const raw = await normalizeImageBytes(file);
 		if (seq !== signaturePhotoSeq || !isForegroundDocument(owner) || !el.stampLibraryPanel.open) return;
 		const res = await callTabWASM(owner, "ofdgoRemoveImageBackground", raw, 225);
 		if (seq !== signaturePhotoSeq || !isForegroundDocument(owner) || !el.stampLibraryPanel.open) return;

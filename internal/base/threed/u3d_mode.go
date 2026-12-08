@@ -114,14 +114,14 @@ func (mode U3DRenderMode) silhouette() bool {
 }
 
 // modeTriangle 根据当前模式绘制原三角面、原始边或顶点，不为裁剪边界生成网格边
-// 入参: triangle 相机空间顶点, shader 着色器, pass 绘制轮次
+// 入参: triangle 相机空间顶点, shader 着色器, textures 预解析纹理组, fog 雾效常量
 // 返回: error 数值、资源或取消错误
-func (r *Renderer) modeTriangle(triangle [3]u3dVertex, shader U3DShader, pass U3DViewPass) error {
+func (r *Renderer) modeTriangle(triangle [3]u3dVertex, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {
 	if r.depthOnly || r.mode == U3DRenderSolid || r.mode.silhouette() {
-		return r.sectionTriangle(triangle, shader, pass)
+		return r.sectionTriangle(triangle, shader, textures, fog)
 	}
 	if r.mode == U3DRenderSolidWireframe {
-		if err := r.sectionTriangle(triangle, shader, pass); err != nil {
+		if err := r.sectionTriangle(triangle, shader, textures, fog); err != nil {
 			return err
 		}
 	}
@@ -130,6 +130,7 @@ func (r *Renderer) modeTriangle(triangle [3]u3dVertex, shader U3DShader, pass U3
 			triangle[i].color = [4]float64{r.auxiliaryColor[0], r.auxiliaryColor[1], r.auxiliaryColor[2], 1}
 		}
 		shader = U3DShader{Blend: 0x606}
+		textures = nil
 	}
 	normal := u3dTriangleNormal([3]u3dVector{triangle[0].point, triangle[1].point, triangle[2].point})
 	for i, vertex := range triangle {
@@ -142,7 +143,7 @@ func (r *Renderer) modeTriangle(triangle [3]u3dVertex, shader U3DShader, pass U3
 			if !fresh {
 				continue
 			}
-			err = r.modePoint(vertex, shader, pass)
+			err = r.modePoint(vertex, shader, textures, fog)
 		} else {
 			fresh, uniqueErr := r.uniquePrimitive(vertex, triangle[(i+1)%3], shader)
 			if uniqueErr != nil {
@@ -151,7 +152,7 @@ func (r *Renderer) modeTriangle(triangle [3]u3dVertex, shader U3DShader, pass U3
 			if !fresh {
 				continue
 			}
-			err = r.modeLine(vertex, triangle[(i+1)%3], normal, triangle[0].point, shader, pass)
+			err = r.modeLine(vertex, triangle[(i+1)%3], normal, triangle[0].point, shader, textures, fog)
 		}
 		if err != nil {
 			return err
@@ -170,11 +171,11 @@ func (r *Renderer) modeTriangle(triangle [3]u3dVertex, shader U3DShader, pass U3
 }
 
 // modeLine 对原始网格边应用剖切与视锥裁剪，再按像素深度绘制
-// 入参: a 起点, b 终点, normal 面法线, origin 面上点, shader 着色器, pass 绘制轮次
+// 入参: a 起点, b 终点, normal 面法线, origin 面上点, shader 着色器, textures 预解析纹理组, fog 雾效常量
 // 返回: error 数值、资源或取消错误
-func (r *Renderer) modeLine(a, b u3dVertex, normal, origin u3dVector, shader U3DShader, pass U3DViewPass) error {
+func (r *Renderer) modeLine(a, b u3dVertex, normal, origin u3dVector, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {
 	for i, section := range r.sections {
-		if i%256 == 0 {
+		if i&255 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
@@ -184,8 +185,8 @@ func (r *Renderer) modeLine(a, b u3dVertex, normal, origin u3dVector, shader U3D
 			return err
 		}
 	}
-	for i, plane := range r.frustumPlanes() {
-		if i == 1 && r.camera.Far == 0 && !r.camera.ClipFar {
+	for i, plane := range r.frustum {
+		if i == 1 && !r.clipFar {
 			continue
 		}
 		keep, err := u3dClipLine(&a, &b, plane)
@@ -193,18 +194,18 @@ func (r *Renderer) modeLine(a, b u3dVertex, normal, origin u3dVector, shader U3D
 			return err
 		}
 	}
-	return r.rasterLine(a, b, normal, origin, shader, pass)
+	return r.rasterLine(a, b, normal, origin, shader, textures, fog)
 }
 
 // modePoint 绘制原始顶点，不在裁剪边界补充顶点
-// 入参: vertex 顶点, shader 着色器, pass 绘制轮次
+// 入参: vertex 顶点, shader 着色器, textures 预解析纹理组, fog 雾效常量
 // 返回: error 数值、资源或取消错误
-func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, pass U3DViewPass) error {
+func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
 	for i, section := range r.sections {
-		if i%256 == 0 {
+		if i&255 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
@@ -217,8 +218,8 @@ func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, pass U3DViewPas
 			return nil
 		}
 	}
-	for i, plane := range r.frustumPlanes() {
-		if i == 1 && r.camera.Far == 0 && !r.camera.ClipFar {
+	for i, plane := range r.frustum {
+		if i == 1 && !r.clipFar {
 			continue
 		}
 		distance := u3dPlaneDistance(plane, vertex.point)
@@ -233,8 +234,8 @@ func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, pass U3DViewPas
 	if r.camera.Perspective {
 		q = 1 / vertex.point[2]
 	}
-	x := math.Floor(r.viewport[0] + r.viewport[2]/2 + r.camera.ShiftX + vertex.point[0]*r.camera.ScaleX*q)
-	y := math.Floor(r.viewport[1] + r.viewport[3]/2 + r.camera.ShiftY - vertex.point[1]*r.camera.ScaleY*q)
+	x := math.Floor(r.projCenterX + vertex.point[0]*r.camera.ScaleX*q)
+	y := math.Floor(r.projCenterY - vertex.point[1]*r.camera.ScaleY*q)
 	if !finite(x) || !finite(y) {
 		return fmt.Errorf("invalid U3D projected vertex")
 	}
@@ -245,14 +246,10 @@ func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, pass U3DViewPas
 	if vertex.point[2] > r.frame[pixel].depth {
 		return nil
 	}
-	textures, err := r.shaderTextures(shader)
-	if err != nil {
-		return err
-	}
 	if err := r.textureColor(textures, &vertex.color, &vertex.texture, vertex.point, vertex.opacityOverride); err != nil {
 		return err
 	}
-	visible, err := u3dFragmentColor(&vertex.color, vertex.point, &shader, &pass)
+	visible, err := u3dFragmentColor(&vertex.color, vertex.point, &shader, fog)
 	if err != nil || !visible {
 		return err
 	}
@@ -261,12 +258,13 @@ func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, pass U3DViewPas
 }
 
 // drawBounds 在模型局部空间计算包围盒，再应用实例变换，不以世界坐标轴重建包围盒
-// 入参: instance 场景实例, node 模型节点, mesh 网格, pass 绘制轮次, passIndex 轮次索引
+// 入参: instance 场景实例, node 模型节点, mesh 网格, fog 雾效常量, passIndex 轮次索引
 // 返回: error 几何、数值、预算或取消错误
-func (r *Renderer) drawBounds(instance u3dInstance, node *U3DNode, mesh *U3DMesh, pass U3DViewPass, passIndex int) error {
+func (r *Renderer) drawBounds(instance u3dInstance, node *U3DNode, mesh *U3DMesh, fog *u3dPassFog, passIndex int) error {
 	minimum := u3dVector{math.Inf(1), math.Inf(1), math.Inf(1)}
 	maximum := u3dVector{math.Inf(-1), math.Inf(-1), math.Inf(-1)}
 	visible := false
+	seen := make([]uint64, (len(mesh.Positions)+63)/64)
 	for i := range len(mesh.Faces) + len(mesh.Lines) + len(mesh.Points) {
 		shading, corners := mesh.primitive(i)
 		shaders := node.Shaders
@@ -276,7 +274,7 @@ func (r *Renderer) drawBounds(instance u3dInstance, node *U3DNode, mesh *U3DMesh
 		if i >= len(mesh.Faces)+len(mesh.Lines) {
 			shaders = node.PointShaders
 		}
-		if i%256 == 0 {
+		if i&255 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
@@ -292,10 +290,17 @@ func (r *Renderer) drawBounds(instance u3dInstance, node *U3DNode, mesh *U3DMesh
 			}
 		}
 		for _, corner := range corners {
-			if uint64(corner.Position) >= uint64(len(mesh.Positions)) {
+			pos := corner.Position
+			if uint64(pos) >= uint64(len(mesh.Positions)) {
 				return fmt.Errorf("invalid U3D bounds position index")
 			}
-			for j, value := range mesh.Positions[corner.Position] {
+			word, bit := pos>>6, uint64(1)<<(pos&63)
+			if seen[word]&bit != 0 {
+				continue
+			}
+			seen[word] |= bit
+			p := mesh.Positions[pos]
+			for j, value := range p {
 				v := float64(value)
 				if !finite(v) {
 					return fmt.Errorf("invalid U3D bounds position")
@@ -343,7 +348,7 @@ func (r *Renderer) drawBounds(instance u3dInstance, node *U3DNode, mesh *U3DMesh
 		for i := 1; i < 3; i++ {
 			triangle := [3]u3dVertex{vertices[face[0]], vertices[face[i]], vertices[face[i+1]]}
 			r.order++
-			if err := r.sectionTriangle(triangle, shader, pass); err != nil {
+			if err := r.sectionTriangle(triangle, shader, nil, fog); err != nil {
 				return err
 			}
 		}
@@ -371,7 +376,7 @@ func (r *Renderer) drawBounds(instance u3dInstance, node *U3DNode, mesh *U3DMesh
 			}
 			a.color = [4]float64{r.auxiliaryColor[0], r.auxiliaryColor[1], r.auxiliaryColor[2], alpha}
 			b.color = a.color
-			if err := r.modeLine(a, b, normal, a.point, shader, pass); err != nil {
+			if err := r.modeLine(a, b, normal, a.point, shader, nil, fog); err != nil {
 				return err
 			}
 		}

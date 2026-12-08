@@ -937,8 +937,8 @@ func (e *Editor) ResizePages(indexes []int, width, height float64) error {
 	return nil
 }
 
-// AddImage 注册PNG、JPEG、BMP、单页TIFF、JBIG2或JPEG XR图片，重复资源复用标识，引用后写入文档
-// 不透明纯黑白PNG仅在不含附加信息且无损JBIG2编码更小时转换，JPEG XR自动转为无损PNG或JBIG2，其他图片保留原始编码
+// AddImage 注册PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XR或JPEG XL图片，重复资源复用标识，引用后写入文档
+// 不透明纯黑白PNG仅在不含附加信息且无损JBIG2编码更小时转换，JPEG XR与JPEG XL自动转为无损PNG或JBIG2，其他标准图片保留原始编码
 // 入参: data 图片数据
 // 返回: string 图片资源标识, error 错误信息
 func (e *Editor) AddImage(data []byte) (string, error) {
@@ -1118,13 +1118,20 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 		return fmt.Errorf("object %q is not an image", id)
 	}
 	var decoded image.Image
-	var jxrEncoded []byte
-	var jxrFormat string
-	var jxrBounds image.Point
-	var jxrChecksum [32]byte
+	var convertedEncoded []byte
+	var convertedFormat string
+	var convertedBounds image.Point
+	var convertedChecksum [32]byte
 	if baseimage.IsJXR(data) {
-		jxrChecksum = sha256.Sum256(data)
-		jxrEncoded, jxrFormat, decoded, jxrBounds, err = encodeJXRForOFD(context.Background(), data, nil)
+		convertedChecksum = sha256.Sum256(data)
+		convertedEncoded, convertedFormat, decoded, convertedBounds, err = encodeJXRForOFD(context.Background(), data, nil)
+		if err != nil {
+			restore()
+			return err
+		}
+	} else if baseimage.IsJXL(data) {
+		convertedChecksum = sha256.Sum256(data)
+		convertedEncoded, convertedFormat, decoded, convertedBounds, err = encodeJXLForOFD(context.Background(), data, nil)
 		if err != nil {
 			restore()
 			return err
@@ -1146,8 +1153,8 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 	return e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
 		var resource string
-		if len(jxrEncoded) > 0 {
-			resource, err = e.addImage(context.Background(), jxrEncoded, jxrBounds, jxrFormat, decoded, jxrChecksum, false)
+		if len(convertedEncoded) > 0 {
+			resource, err = e.addImage(context.Background(), convertedEncoded, convertedBounds, convertedFormat, decoded, convertedChecksum, false)
 		} else {
 			resource, err = e.addDecodedImage(data, decoded)
 		}
@@ -1238,6 +1245,13 @@ func (e *Editor) addDecodedImageContext(ctx context.Context, data []byte, decode
 		}
 		return e.addImage(ctx, converted, bounds, convertedFormat, img, checksum, false)
 	}
+	if baseimage.IsJXL(data) {
+		converted, convertedFormat, img, bounds, err := encodeJXLForOFD(ctx, data, decoded)
+		if err != nil {
+			return "", err
+		}
+		return e.addImage(ctx, converted, bounds, convertedFormat, img, checksum, false)
+	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return "", err
@@ -1252,8 +1266,8 @@ func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, fo
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" && format != "jxr") || size.X <= 0 || size.Y <= 0 {
-		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2 and JPEG XR images are supported")
+	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" && format != "jxr" && format != "jxl") || size.X <= 0 || size.Y <= 0 {
+		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2, JPEG XR and JPEG XL images are supported")
 	}
 	key := editorResourceKey{checksum: checksum, index: -1}
 	if id, ok := e.resourceID[key]; ok {
@@ -1269,6 +1283,12 @@ func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, fo
 	}
 	if format == "jxr" {
 		converted, convertedFormat, img, bounds, err := encodeJXRForOFD(ctx, data, decoded)
+		if err != nil {
+			return "", err
+		}
+		data, format, decoded, size = converted, convertedFormat, img, bounds
+	} else if format == "jxl" {
+		converted, convertedFormat, img, bounds, err := encodeJXLForOFD(ctx, data, decoded)
 		if err != nil {
 			return "", err
 		}

@@ -17,6 +17,8 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -42,15 +44,18 @@ const (
 	fontSourceSystem
 )
 
-// systemFontIndex 按需建立只读系统字体索引
-var systemFontIndex = sync.OnceValue(indexSystemFonts)
+// lightVerticalMetrics 保存纯文本提取所需的最小垂直行度量，避免整字体解析与读盘
+type lightVerticalMetrics struct {
+	units    uint16
+	ascender uint16
+	desc     uint16
+	gap      uint16
+}
 
-// processFontMu、processFontBytes与processFontMap共同维护进程级只读磁盘字体缓存
-var (
-	processFontMu    sync.RWMutex
-	processFontBytes int
-	processFontMap   = make(map[processFontKey][]byte)
-)
+// standard14FontMetrics 将PDF标准14字体内置度量适配为FontMetrics，支持无触盘回退
+type standard14FontMetrics struct {
+	*basefont.Standard14Metrics
+}
 
 // processFontKey 区分磁盘系统字体路径、大小、修改时间及集合面索引
 type processFontKey struct {
@@ -127,6 +132,106 @@ type fontSourceCache struct {
 	fallbackRead bool
 }
 
+// lightMetricsSentinel 标记纯文本提取时仅读取head与hhea探测得到的轻量垂直度量
+var lightMetricsSentinel = []byte{0x00}
+
+// processFontMu、processFontBytes与processFontMap共同维护进程级只读磁盘字体缓存
+var (
+	processFontMu    sync.RWMutex
+	processFontBytes int
+	processFontMap   = make(map[processFontKey][]byte)
+)
+
+// Standard14FontMetrics 按字体名称与款式返回PDF标准14字体的轻量内置度量，免触盘查询字宽与行高
+// 入参: names 字体名称列表, bold 是否粗体, italic 是否斜体
+// 返回: FontMetrics 标准字体度量, bool 是否命中
+func Standard14FontMetrics(names []string, bold, italic bool) (FontMetrics, bool) {
+	m, ok := basefont.LookupStandard14(names, bold, italic)
+	if !ok {
+		return nil, false
+	}
+	return standard14FontMetrics{Standard14Metrics: m}, true
+}
+
+// UnitsPerEm 返回字体设计单位
+// 返回: uint16 每em单位数
+func (m lightVerticalMetrics) UnitsPerEm() uint16 { return m.units }
+
+// NumGlyphs 返回占位字形数
+// 返回: uint16 字形数
+func (m lightVerticalMetrics) NumGlyphs() uint16 { return 0 }
+
+// GlyphIndex 轻量垂直度量不提供字形映射，返回0
+// 入参: rune 字符
+// 返回: uint16 固定为0
+func (m lightVerticalMetrics) GlyphIndex(rune) uint16 { return 0 }
+
+// GlyphAdvance 轻量垂直度量不提供水平字宽，返回0
+// 入参: uint16 字形编号
+// 返回: uint16 固定为0
+func (m lightVerticalMetrics) GlyphAdvance(uint16) uint16 { return 0 }
+
+// VerticalMetrics 返回上升高度、下降高度和行间隙
+// 返回: uint16 上升高度, uint16 下降高度, uint16 行间隙
+func (m lightVerticalMetrics) VerticalMetrics() (uint16, uint16, uint16) {
+	return m.ascender, m.desc, m.gap
+}
+
+// Write 轻量垂直度量不含完整字体字节，返回nil
+// 返回: []byte 空切片
+func (m lightVerticalMetrics) Write() []byte { return nil }
+
+// Write 标准14内置度量不含实体字体字节，返回nil
+// 返回: []byte 空切片
+func (standard14FontMetrics) Write() []byte { return nil }
+
+// Error 返回字面解析错误描述
+// 返回: string 错误信息
+func (e fontFaceResolveError) Error() string { return e.err.Error() }
+
+// Unwrap 返回底层字面解析错误
+// 返回: error 底层错误
+func (e fontFaceResolveError) Unwrap() error { return e.err }
+
+// lightMetricsDigest 计算轻量垂直度量的隔离缓存摘要，避免与实体字体SHA-256键冲突
+// 入参: units 每em设计单位, asc 上升高度, desc 下降高度, gap 行间隙
+// 返回: [32]byte 隔离缓存摘要
+func lightMetricsDigest(units, asc, desc, gap uint16) [32]byte {
+	var buf [24]byte
+	copy(buf[:16], "ofdgo-vmetrics0:")
+	binary.BigEndian.PutUint16(buf[16:18], units)
+	binary.BigEndian.PutUint16(buf[18:20], asc)
+	binary.BigEndian.PutUint16(buf[20:22], desc)
+	binary.BigEndian.PutUint16(buf[22:24], gap)
+	return sha256.Sum256(buf[:])
+}
+
+// probeFontSourceLightMetrics 在纯文本提取模式下仅读约90字节head与hhea表探测垂直行度量
+// 入参: source 字体来源
+// 返回: ResolvedFont 携带隔离摘要与占位数据的结果, bool 是否成功探测
+func (r *Renderer) probeFontSourceLightMetrics(source fontSource) (ResolvedFont, bool) {
+	if source.kind != fontSourceFile || r.fontMetrics == nil {
+		return ResolvedFont{}, false
+	}
+	file, err := os.Open(source.name)
+	if err != nil {
+		return ResolvedFont{}, false
+	}
+	info, statErr := file.Stat()
+	if statErr != nil || info.IsDir() {
+		_ = file.Close()
+		return ResolvedFont{}, false
+	}
+	units, asc, desc, gap, err := basefont.ReadFontVerticalMetricsAt(file, info.Size(), source.face)
+	_ = file.Close()
+	if err != nil {
+		return ResolvedFont{}, false
+	}
+	digest := lightMetricsDigest(units, asc, desc, gap)
+	r.fontMetrics.put(digest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
+	return ResolvedFont{Data: lightMetricsSentinel, Source: source.name, Exact: source.exact, digest: digest}, true
+}
+
 // getProcessFontCache 读取进程级只读磁盘字体缓存
 // 入参: key 磁盘字体缓存键
 // 返回: []byte 只读字体数据, bool 是否命中
@@ -154,14 +259,6 @@ func putProcessFontCache(key processFontKey, data []byte) {
 	}
 	processFontMu.Unlock()
 }
-
-// Error 返回字面解析错误描述
-// 返回: string 错误信息
-func (e fontFaceResolveError) Error() string { return e.err.Error() }
-
-// Unwrap 返回底层字面解析错误
-// 返回: error 底层错误
-func (e fontFaceResolveError) Unwrap() error { return e.err }
 
 // newSharedFontSourceIndex 创建并发安全的共享字体来源索引
 // 返回: *sharedFontSourceIndex 共享字体来源索引
@@ -204,12 +301,6 @@ func appendFontSource(sources []fontSource, seen map[fontSourceKey]bool, source 
 	return append(sources, source)
 }
 
-// indexSystemFonts 并发读取系统字体表头名称并按原序确定性汇总，保留集合索引
-// 返回: *basefont.FileIndex 字体文件倒排索引
-func indexSystemFonts() *basefont.FileIndex {
-	return indexFontFiles(basefont.SystemFiles())
-}
-
 // indexFontFiles 并发读取磁盘字体文件表头名称并构建确定性倒排索引
 // 入参: files 字体文件路径列表
 // 返回: *basefont.FileIndex 字体文件倒排索引
@@ -219,7 +310,7 @@ func indexFontFiles(files []string) *basefont.FileIndex {
 	if n == 0 {
 		return basefont.BuildFileIndex(candidates)
 	}
-	workers := min(runtime.GOMAXPROCS(0), 8, n)
+	workers := min(max(runtime.GOMAXPROCS(0)*2, 4), 16, n)
 	if workers <= 1 {
 		for i, candidate := range candidates {
 			file, err := os.Open(candidate.Name)
@@ -345,7 +436,7 @@ func (c *fontSourceCache) child() *fontSourceCache {
 func fontSourceCacheKey(source fontSource, definition *Font) (fontSourceKey, bool) {
 	key := fontSourceKey{kind: source.kind, index: source.index, face: source.face, name: source.name}
 	if source.kind == fontSourceSystem {
-		matches := systemFontIndex().Matches([]string{source.name}, definition.Bold, definition.Italic)
+		matches := basefont.MatchSystemFonts([]string{source.name}, definition.Bold, definition.Italic)
 		if len(matches) == 0 {
 			return fontSourceKey{}, false
 		}
@@ -452,6 +543,15 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 		definition = &Font{ID: id}
 	}
 	if definition.FontFile != "" {
+		if r.textContentOnly && r.fontMetrics != nil {
+			if data, err := r.reader.readFontData(definition, true); err == nil {
+				if units, asc, desc, gap, probeErr := basefont.ReadFontVerticalMetricsAt(bytes.NewReader(data), int64(len(data)), 0); probeErr == nil {
+					digest := lightMetricsDigest(units, asc, desc, gap)
+					r.fontMetrics.put(digest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
+					return ResolvedFont{Data: lightMetricsSentinel, Source: path.Base(definition.FontFile), Exact: true, digest: digest}, nil
+				}
+			}
+		}
 		data, err := r.reader.readFontData(definition, true)
 		if err != nil {
 			return ResolvedFont{}, err
@@ -462,6 +562,14 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 		}
 		return ResolvedFont{Data: data, Source: path.Base(definition.FontFile), Face: face, Exact: true}, nil
 	}
+	if r.textContentOnly && !exact && r.fontMetrics != nil {
+		if std, ok := basefont.LookupStandard14([]string{definition.FontName, definition.FamilyName}, definition.Bold, definition.Italic); ok {
+			asc, desc, gap := std.VerticalMetrics()
+			digest := lightMetricsDigest(std.UnitsPerEm(), asc, desc, gap)
+			r.fontMetrics.put(digest, standard14FontMetrics{Standard14Metrics: std}, 128)
+			return ResolvedFont{Data: lightMetricsSentinel, Source: std.Name(), Exact: false, digest: digest}, nil
+		}
+	}
 	if _, ok := backend.(SFNTBackend); ok {
 		ctx := r.pageContext
 		if ctx == nil {
@@ -470,6 +578,11 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 		for _, source := range r.fontSources(id, definition) {
 			if exact && !source.exact {
 				continue
+			}
+			if r.textContentOnly {
+				if light, ok := r.probeFontSourceLightMetrics(source); ok {
+					return light, nil
+				}
 			}
 			key, ok := fontSourceCacheKey(source, definition)
 			if !ok {
@@ -601,7 +714,7 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 	sortFontSources(sources)
 	systemStart := len(sources)
 	if basefont.CanLoadSystemFonts() {
-		for _, match := range systemFontIndex().Matches(names, bold, italic) {
+		for _, match := range basefont.MatchSystemFonts(names, bold, italic) {
 			sources = appendFontSource(sources, seen, fontSource{kind: fontSourceFile, name: match.Name, face: match.Face, exact: match.Rank == basefont.MatchExact, priority: min(match.Priority, 0)})
 		}
 		for _, name := range basefont.SystemNames(names...) {
@@ -618,7 +731,7 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 	sortFontSources(sources[systemStart:])
 	if basefont.CanLoadSystemFonts() {
 		for _, fallbackName := range standardSymbolFallbackNames(names...) {
-			for _, match := range systemFontIndex().Matches([]string{fallbackName}, bold, italic) {
+			for _, match := range basefont.MatchSystemFonts([]string{fallbackName}, bold, italic) {
 				sources = appendFontSource(sources, seen, fontSource{kind: fontSourceFile, name: match.Name, face: match.Face, exact: false})
 			}
 		}

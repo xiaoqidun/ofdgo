@@ -17,10 +17,13 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/xml"
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -30,6 +33,22 @@ type TemplateReference struct {
 	PageIndex int
 	PageID    string
 	Template
+}
+
+// editorTemplateObjectKey 区分跨页相同静态对象的归一化签名与页面尺寸层次
+type editorTemplateObjectKey struct {
+	pageArea PageArea
+	zOrder   string
+	digest   [32]byte
+}
+
+// editorTemplateBatch 聚合同一页面集合上连续剥离的多个静态前缀或后缀对象
+type editorTemplateBatch struct {
+	area    PageArea
+	zOrder  string
+	head    bool
+	pages   []int
+	objects []GraphicObject
 }
 
 // editorTemplateOrder 将省略的模板默认层次规范化为Background
@@ -682,4 +701,207 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 		}
 		return e.commitLayerTemplateParts(r, map[string][]byte{r.documentRoot: nextDoc})
 	})
+}
+
+// editorStaticTemplateObject 检查对象是否允许提升为静态模板对象，并返回清空ID后的签名摘要
+// 入参: ctx 取消Context, obj 图形对象, boundIDs 绑定逻辑结构树的对象标识集合
+// 返回: [32]byte 归一化内容摘要, bool 是否允许提升, error 编码或取消错误
+func editorStaticTemplateObject(ctx context.Context, obj GraphicObject, boundIDs map[string]bool) ([32]byte, bool, error) {
+	switch obj.Type {
+	case "PathObject":
+		if len(obj.PathObject.Actions) != 0 || boundIDs[obj.PathObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		obj.PathObject.ID = ""
+	case "TextObject":
+		if len(obj.TextObject.Actions) != 0 || boundIDs[obj.TextObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		obj.TextObject.ID = ""
+	case "ImageObject":
+		if obj.ImageObject.ResourceID == "" || len(obj.ImageObject.Actions) != 0 || boundIDs[obj.ImageObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		obj.ImageObject.ID = ""
+	case "CompositeObject":
+		if obj.CompositeObject.ResourceID == "" || len(obj.CompositeObject.Actions) != 0 || boundIDs[obj.CompositeObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		obj.CompositeObject.ID = ""
+	default:
+		return [32]byte{}, false, nil
+	}
+	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.root("ObjWrap", nil)
+		x.object(obj, false)
+		x.end("ObjWrap")
+	})
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	return sha256.Sum256(data), true, nil
+}
+
+// editorClearGraphicObjectID 清空图形对象标识以便在模板页中重新分配唯一编号
+// 入参: obj 图形对象副本
+// 返回: GraphicObject 清空标识后的对象
+func editorClearGraphicObjectID(obj GraphicObject) GraphicObject {
+	switch obj.Type {
+	case "PathObject":
+		obj.PathObject.ID = ""
+	case "TextObject":
+		obj.TextObject.ID = ""
+	case "ImageObject":
+		obj.ImageObject.ID = ""
+	case "CompositeObject":
+		obj.CompositeObject.ID = ""
+	}
+	return obj
+}
+
+// editorPageSetDigest 生成有序页面索引切片的固定摘要，用于合并同页集连续模板对象
+// 入参: pages 有序页面索引切片
+// 返回: [32]byte 页面集合摘要
+func editorPageSetDigest(pages []int) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	for _, p := range pages {
+		binary.LittleEndian.PutUint64(buf[:], uint64(p))
+		_, _ = h.Write(buf[:])
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// promoteStaticTemplateEdges 将多页首尾重复的静态页眉页脚与背景前景对象提升为标准OFD模板页
+// 入参: ctx 取消Context, boundIDs 绑定逻辑结构树的对象标识集合
+// 返回: error 模板编码或注册错误
+func (e *Editor) promoteStaticTemplateEdges(ctx context.Context, boundIDs map[string]bool) error {
+	if len(e.pages) < 2 {
+		return nil
+	}
+	promoteEdge := func(zOrder string, head bool) error {
+		var batches []*editorTemplateBatch
+		pageLastBatch := make([]*editorTemplateBatch, len(e.pages))
+		lastBySet := make(map[[32]byte]*editorTemplateBatch)
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			groups := make(map[editorTemplateObjectKey][]int)
+			var order []editorTemplateObjectKey
+			for i := range e.pages {
+				page := &e.pages[i]
+				if page.Area.PhysicalBox == "" || len(page.PageRes) != 0 || len(page.Content.Layer) != 1 {
+					continue
+				}
+				layer := page.Content.Layer[0]
+				if layer.DrawParam != "" || (layer.Type != "" && layer.Type != "Body") {
+					continue
+				}
+				objs := layer.Objects
+				if len(objs) == 0 {
+					continue
+				}
+				pos := len(objs) - 1
+				if head {
+					pos = 0
+				}
+				digest, ok, err := editorStaticTemplateObject(ctx, objs[pos], boundIDs)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+				key := editorTemplateObjectKey{pageArea: page.Area, zOrder: zOrder, digest: digest}
+				if len(groups[key]) == 0 {
+					order = append(order, key)
+				}
+				groups[key] = append(groups[key], i)
+			}
+			promoted := false
+			for _, key := range order {
+				pages := groups[key]
+				if len(pages) < 2 {
+					continue
+				}
+				samplePage := &e.pages[pages[0]]
+				sampleObjs := samplePage.Content.Layer[0].Objects
+				pos := len(sampleObjs) - 1
+				if head {
+					pos = 0
+				}
+				sampleObj := editorClearGraphicObjectID(cloneEditorData(sampleObjs[pos]))
+				setKey := editorPageSetDigest(pages)
+				batch := lastBySet[setKey]
+				canAppend := batch != nil && batch.area == samplePage.Area && slices.Equal(batch.pages, pages)
+				if canAppend {
+					for _, pageIndex := range pages {
+						if pageLastBatch[pageIndex] != batch {
+							canAppend = false
+							break
+						}
+					}
+				}
+				if canAppend {
+					batch.objects = append(batch.objects, sampleObj)
+				} else {
+					batch = &editorTemplateBatch{
+						area:    samplePage.Area,
+						zOrder:  zOrder,
+						head:    head,
+						pages:   slices.Clone(pages),
+						objects: []GraphicObject{sampleObj},
+					}
+					batches = append(batches, batch)
+					lastBySet[setKey] = batch
+				}
+				for _, pageIndex := range pages {
+					page := &e.pages[pageIndex]
+					objs := page.Content.Layer[0].Objects
+					if head {
+						page.Content.Layer[0].Objects = objs[1:]
+					} else {
+						page.Content.Layer[0].Objects = objs[:len(objs)-1]
+					}
+					pageLastBatch[pageIndex] = batch
+				}
+				promoted = true
+			}
+			if !promoted {
+				break
+			}
+		}
+		for _, batch := range batches {
+			if !batch.head && len(batch.objects) > 1 {
+				slices.Reverse(batch.objects)
+			}
+			tplID, err := e.addOwnedTemplatePage(ctx, batch.area, batch.objects, batch.zOrder, "")
+			if err != nil {
+				return err
+			}
+			for _, pageIndex := range batch.pages {
+				page := &e.pages[pageIndex]
+				if batch.head {
+					page.Template = append(page.Template, Template{TemplateID: tplID, ZOrder: batch.zOrder})
+				} else {
+					insertAt := len(page.Template)
+					for idx, tpl := range page.Template {
+						if tpl.ZOrder == batch.zOrder {
+							insertAt = idx
+							break
+						}
+					}
+					page.Template = slices.Insert(page.Template, insertAt, Template{TemplateID: tplID, ZOrder: batch.zOrder})
+				}
+			}
+		}
+		return nil
+	}
+	if err := promoteEdge("Background", true); err != nil {
+		return err
+	}
+	return promoteEdge("Foreground", false)
 }

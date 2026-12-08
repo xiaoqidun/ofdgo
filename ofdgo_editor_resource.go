@@ -695,6 +695,7 @@ func (e *Editor) ReplaceResource(ctx context.Context, kind, id, format string, d
 		if len(data) == 0 {
 			return fmt.Errorf("empty media data")
 		}
+		payload := data
 		if kind == "Image" {
 			img, actual, err := baseimage.DecodePixelsContext(ctx, data)
 			if err != nil {
@@ -703,16 +704,39 @@ func (e *Editor) ReplaceResource(ctx context.Context, kind, id, format string, d
 			if err := validateResourceImageMask(ctx, catalog, targetIdx, img); err != nil {
 				return err
 			}
-			format = actual
+			switch actual {
+			case "png", "jpeg", "bmp", "tiff", "jbig2":
+				if err := validateImageStructure(ctx, data, actual); err != nil {
+					return err
+				}
+				format = actual
+			default:
+				converted, convertedFormat, err := encodeNonStandardImageForOFD(ctx, data, actual, img)
+				if err != nil {
+					return err
+				}
+				payload, format = converted, convertedFormat
+			}
 		}
-		if item.Size == uint64(len(data)) && strings.EqualFold(item.Format, strings.TrimSpace(format)) {
-			equal, err := packageDataEqual(ctx, reader, item.File, data)
+		if item.Size == uint64(len(payload)) && strings.EqualFold(item.Format, strings.TrimSpace(format)) {
+			equal, err := packageDataEqual(ctx, reader, item.File, payload)
 			if err != nil || equal {
 				return err
 			}
 		}
-		name := packageAvailableName(reader, changes, path.Join(e.packageDirectory(), "Res", "Media", "Media_"+item.ID))
-		changes[name] = bytes.Clone(data)
+		ext := ""
+		if kind == "Image" {
+			switch format {
+			case "jpeg":
+				ext = ".jpg"
+			case "jbig2":
+				ext = ".jb2"
+			default:
+				ext = "." + format
+			}
+		}
+		name := packageAvailableName(reader, changes, path.Join(e.packageDirectory(), "Res", "Media", "Media_"+item.ID+ext))
+		changes[name] = bytes.Clone(payload)
 		fragment, err := editorXMLStandaloneContext(ctx, target.file.data[target.node.start:target.node.end], target.node)
 		if err != nil {
 			return err

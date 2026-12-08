@@ -204,6 +204,16 @@ func PageMetadataContext(ctx context.Context, data []byte, format string, dpi fl
 		}
 		return info, ctx.Err()
 	}
+	if format == "jxl" {
+		jxlInfo, err := DecodeJXLInfoContext(ctx, data)
+		if err != nil {
+			return info, err
+		}
+		if xdpi, ydpi, ok := JXLPageDensity(jxlInfo, dpi); ok {
+			info.XDPI, info.YDPI = xdpi, ydpi
+		}
+		return info, ctx.Err()
+	}
 	var exif []byte
 	var directory uint32
 	scaleX, scaleY := 1.0, 1.0

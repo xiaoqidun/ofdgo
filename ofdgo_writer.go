@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"reflect"
@@ -1048,6 +1049,245 @@ func (x *ofdXML) flushIfNeeded() {
 	}
 }
 
+// ofdCompactNumber 按1纳米精度量化毫米数值至至多6位小数，去除多余尾零和负零
+// 入参: value 毫米数值
+// 返回: string 紧凑数值文本
+func ofdCompactNumber(value float64) string {
+	if !finite(value) || math.Abs(value) >= 1e12 {
+		return ofdNumber(value)
+	}
+	rounded := math.Round(value*1000000) / 1000000
+	if rounded == 0 {
+		return "0"
+	}
+	var buf [32]byte
+	out := strconv.AppendFloat(buf[:0], rounded, 'f', 6, 64)
+	if dot := bytes.IndexByte(out, '.'); dot >= 0 {
+		end := len(out)
+		for end > dot+1 && out[end-1] == '0' {
+			end--
+		}
+		if end == dot+1 {
+			end = dot
+		}
+		out = out[:end]
+	}
+	return string(out)
+}
+
+// ofdCompactList 将空格分隔的毫米数值序列量化至至多6位小数并去尾零，含非数字字段时原样保留
+// 入参: value 坐标或矩形文本
+// 返回: string 紧凑文本
+func ofdCompactList(value string) string {
+	if value == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(value))
+	first := true
+	for i := 0; i < len(value); {
+		field, next := nextField(value, i, true)
+		i = next
+		if field == "" {
+			break
+		}
+		num, err := strconv.ParseFloat(field, 64)
+		if err != nil || !finite(num) {
+			return value
+		}
+		if !first {
+			b.WriteByte(' ')
+		}
+		first = false
+		b.WriteString(ofdCompactNumber(num))
+	}
+	if first {
+		return ""
+	}
+	return b.String()
+}
+
+// ofdCompactCTM 按需省略单位变换矩阵，平移分量量化至至多6位小数并保留线性缩放分量精度
+// 入参: value 变换矩阵文本, omitIdentity 是否省略单位矩阵（ImageObject必须保留单位阵以区分自动撑满边界）
+// 返回: string 紧凑变换矩阵
+func ofdCompactCTM(value string, omitIdentity bool) string {
+	if value == "" {
+		return ""
+	}
+	var vals [6]float64
+	count := 0
+	for i := 0; i < len(value); {
+		field, next := nextField(value, i, true)
+		i = next
+		if field == "" {
+			break
+		}
+		if count >= 6 {
+			return value
+		}
+		num, err := strconv.ParseFloat(field, 64)
+		if err != nil || !finite(num) {
+			return value
+		}
+		vals[count] = num
+		count++
+	}
+	if count != 6 {
+		return value
+	}
+	if omitIdentity && vals[0] == 1 && vals[1] == 0 && vals[2] == 0 && vals[3] == 1 && vals[4] == 0 && vals[5] == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(value))
+	for idx, num := range vals {
+		if idx > 0 {
+			b.WriteByte(' ')
+		}
+		if idx >= 4 {
+			b.WriteString(ofdCompactNumber(num))
+		} else {
+			b.WriteString(ofdNumber(num))
+		}
+	}
+	return b.String()
+}
+
+// ofdCompactDelta 按1纳米精度量化DeltaX或DeltaY并启用GB/T 33190标准g N V游程压缩
+// 入参: value 原始位移数组文本
+// 返回: string 紧凑位移数组文本
+func ofdCompactDelta(value string) string {
+	if value == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(value))
+	first := true
+	runVal := ""
+	runCount := 0
+	flush := func() {
+		if runCount == 0 {
+			return
+		}
+		if !first {
+			b.WriteByte(' ')
+		}
+		first = false
+		if runCount >= 3 {
+			var nBuf [20]byte
+			nBytes := strconv.AppendInt(nBuf[:0], int64(runCount), 10)
+			if 3+len(nBytes)+len(runVal) < runCount*(len(runVal)+1)-1 {
+				b.WriteString("g ")
+				b.Write(nBytes)
+				b.WriteByte(' ')
+				b.WriteString(runVal)
+				runCount = 0
+				return
+			}
+		}
+		for k := range runCount {
+			if k > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(runVal)
+		}
+		runCount = 0
+	}
+	for i := 0; i < len(value); {
+		field, next := nextField(value, i, true)
+		i = next
+		if field == "" {
+			break
+		}
+		repeat := 1
+		if field == "g" {
+			cntField, next2 := nextField(value, i, true)
+			valField, next3 := nextField(value, next2, true)
+			cnt, err := strconv.Atoi(cntField)
+			if err != nil || cnt <= 0 || valField == "" {
+				return value
+			}
+			repeat = cnt
+			field = valField
+			i = next3
+		}
+		num, err := strconv.ParseFloat(field, 64)
+		if err != nil || !finite(num) {
+			return value
+		}
+		formatted := ofdCompactNumber(num)
+		if runCount > 0 && runVal == formatted {
+			runCount += repeat
+		} else {
+			flush()
+			runVal = formatted
+			runCount = repeat
+		}
+	}
+	flush()
+	return b.String()
+}
+
+// writeEscapedTextCode 仅对首尾及连续空格转义为&#x20;，单个中间空格保持原字符
+// 入参: value 文本编码内容
+func (x *ofdXML) writeEscapedTextCode(value string) {
+	last := 0
+	n := len(value)
+	for i := 0; i < n; {
+		b := value[i]
+		if b < utf8.RuneSelf {
+			var esc string
+			switch b {
+			case '&':
+				esc = "&amp;"
+			case '<':
+				esc = "&lt;"
+			case '>':
+				esc = "&gt;"
+			case '"':
+				esc = "&#34;"
+			case '\'':
+				esc = "&#39;"
+			case '\t':
+				esc = "&#x9;"
+			case '\n':
+				esc = "&#xA;"
+			case '\r':
+				esc = "&#xD;"
+			case ' ':
+				if i == 0 || i == n-1 || value[i-1] == ' ' || value[i+1] == ' ' {
+					esc = "&#x20;"
+				}
+			default:
+				if b < 0x20 {
+					esc = "\uFFFD"
+				}
+			}
+			if esc != "" {
+				if i > last {
+					x.buf.WriteString(value[last:i])
+				}
+				x.buf.WriteString(esc)
+				last = i + 1
+			}
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(value[i:])
+		if (r == utf8.RuneError && width == 1) || r == 0xFFFE || r == 0xFFFF {
+			if i > last {
+				x.buf.WriteString(value[last:i])
+			}
+			x.buf.WriteString("\uFFFD")
+			last = i + width
+		}
+		i += width
+	}
+	if last < n {
+		x.buf.WriteString(value[last:])
+	}
+}
+
 // writeEscaped 按XML 1.0规范单遍高速转义文本至内部缓冲，escapeSpace为true时同时转义空格
 // 入参: value 原始文本, escapeSpace 是否将空格转为&#x20;
 func (x *ofdXML) writeEscaped(value string, escapeSpace bool) {
@@ -1254,11 +1494,13 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		}
 		attrs.add("Name", obj.Name)
 		attrs.add("DrawParam", obj.DrawParam)
-		attrs.add("Boundary", obj.Boundary)
-		attrs.add("CTM", obj.CTM)
+		attrs.add("Boundary", ofdCompactList(obj.Boundary))
+		attrs.add("CTM", ofdCompactCTM(obj.CTM, true))
 		attrs.add("Font", obj.Font)
-		attrs.number("Size", obj.Size)
-		attrs.number("HScale", obj.HScale)
+		attrs.compactNumber("Size", obj.Size)
+		if obj.HScale != 0 && obj.HScale != 1 {
+			attrs.number("HScale", obj.HScale)
+		}
 		if obj.WeightSet && obj.Weight == 0 {
 			attrs.add("Weight", "0")
 		} else {
@@ -1289,10 +1531,10 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		} else if obj.ItalicSet {
 			attrs.add("Italic", "false")
 		}
-		attrs.flag("Visible", obj.Visible)
-		attrs.flag("Stroke", obj.Stroke)
-		attrs.flag("Fill", obj.Fill)
-		attrs.alpha(obj.Alpha)
+		attrs.flagDefault("Visible", obj.Visible, true)
+		attrs.flagDefault("Stroke", obj.Stroke, false)
+		attrs.flagDefault("Fill", obj.Fill, true)
+		attrs.alphaDefault(obj.Alpha)
 		fill, stroke = obj.FillColor, (*FillColor)(obj.StrokeColor)
 		actions = obj.Actions
 	case "PathObject", "Path":
@@ -1302,8 +1544,8 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		}
 		attrs.add("Name", obj.Name)
 		attrs.add("DrawParam", obj.DrawParam)
-		attrs.add("Boundary", obj.Boundary)
-		attrs.add("CTM", obj.CTM)
+		attrs.add("Boundary", ofdCompactList(obj.Boundary))
+		attrs.add("CTM", ofdCompactCTM(obj.CTM, true))
 		attrs.number("LineWidth", obj.LineWidth)
 		if obj.LineWidthSet && obj.LineWidth == 0 {
 			attrs.add("LineWidth", "0")
@@ -1323,18 +1565,23 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		if obj.DashOffset != nil {
 			attrs.add("DashOffset", ofdNumber(*obj.DashOffset))
 		}
-		attrs.flag("Visible", obj.Visible)
-		attrs.flag("Stroke", obj.Stroke)
-		attrs.flag("Fill", obj.Fill)
-		attrs.alpha(obj.Alpha)
+		attrs.flagDefault("Visible", obj.Visible, true)
+		if object.Type == "PathObject" {
+			attrs.flagDefault("Stroke", obj.Stroke, true)
+			attrs.flagDefault("Fill", obj.Fill, false)
+		} else {
+			attrs.flag("Stroke", obj.Stroke)
+			attrs.flag("Fill", obj.Fill)
+		}
+		attrs.alphaDefault(obj.Alpha)
 		fill, stroke = obj.FillColor, (*FillColor)(obj.StrokeColor)
 		actions = obj.Actions
 	case "ImageObject":
 		obj := object.ImageObject
 		attrs.add("ID", obj.ID)
 		attrs.add("Name", obj.Name)
-		attrs.add("Boundary", obj.Boundary)
-		attrs.add("CTM", obj.CTM)
+		attrs.add("Boundary", ofdCompactList(obj.Boundary))
+		attrs.add("CTM", ofdCompactCTM(obj.CTM, false))
 		attrs.add("ResourceID", obj.ResourceID)
 		attrs.add("ImageMask", obj.ImageMask)
 		attrs.add("Substitution", obj.Substitution)
@@ -1357,15 +1604,15 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		if obj.DashOffset != nil {
 			attrs.add("DashOffset", ofdNumber(*obj.DashOffset))
 		}
-		attrs.flag("Visible", obj.Visible)
-		attrs.alpha(obj.Alpha)
+		attrs.flagDefault("Visible", obj.Visible, true)
+		attrs.alphaDefault(obj.Alpha)
 		actions = obj.Actions
 	case "CompositeObject":
 		obj := object.CompositeObject
 		attrs.add("ID", obj.ID)
 		attrs.add("Name", obj.Name)
-		attrs.add("Boundary", obj.Boundary)
-		attrs.add("CTM", obj.CTM)
+		attrs.add("Boundary", ofdCompactList(obj.Boundary))
+		attrs.add("CTM", ofdCompactCTM(obj.CTM, true))
 		attrs.add("ResourceID", obj.ResourceID)
 		attrs.add("DrawParam", obj.DrawParam)
 		attrs.number("LineWidth", obj.LineWidth)
@@ -1386,8 +1633,8 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		if obj.DashOffset != nil {
 			attrs.add("DashOffset", ofdNumber(*obj.DashOffset))
 		}
-		attrs.flag("Visible", obj.Visible)
-		attrs.alpha(obj.Alpha)
+		attrs.flagDefault("Visible", obj.Visible, true)
+		attrs.alphaDefault(obj.Alpha)
 		actions = obj.Actions
 	}
 	x.attrs = attrs
@@ -1417,16 +1664,24 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		x.color("FillColor", fill)
 		x.color("StrokeColor", stroke)
 		transforms := object.TextObject.CGTransform
+		preserveLayoutText := object.TextObject.layout != nil
 		if len(transforms) == 0 {
 			for _, code := range object.TextObject.TextCode {
 				if x.err != nil {
 					return
 				}
 				attrs := x.attrs[:0]
-				attrs.add("X", code.X)
-				attrs.add("Y", code.Y)
-				attrs.add("DeltaX", code.DeltaX)
-				attrs.add("DeltaY", code.DeltaY)
+				if preserveLayoutText {
+					attrs.add("X", code.X)
+					attrs.add("Y", code.Y)
+					attrs.add("DeltaX", code.DeltaX)
+					attrs.add("DeltaY", code.DeltaY)
+				} else {
+					attrs.add("X", ofdCompactList(code.X))
+					attrs.add("Y", ofdCompactList(code.Y))
+					attrs.add("DeltaX", ofdCompactDelta(code.DeltaX))
+					attrs.add("DeltaY", ofdCompactDelta(code.DeltaY))
+				}
 				x.attrs = attrs
 				x.textCode(code.Value, attrs)
 			}
@@ -1490,10 +1745,17 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 					index++
 				}
 				attrs := x.attrs[:0]
-				attrs.add("X", code.X)
-				attrs.add("Y", code.Y)
-				attrs.add("DeltaX", code.DeltaX)
-				attrs.add("DeltaY", code.DeltaY)
+				if preserveLayoutText {
+					attrs.add("X", code.X)
+					attrs.add("Y", code.Y)
+					attrs.add("DeltaX", code.DeltaX)
+					attrs.add("DeltaY", code.DeltaY)
+				} else {
+					attrs.add("X", ofdCompactList(code.X))
+					attrs.add("Y", ofdCompactList(code.Y))
+					attrs.add("DeltaX", ofdCompactDelta(code.DeltaX))
+					attrs.add("DeltaY", ofdCompactDelta(code.DeltaY))
+				}
 				x.attrs = attrs
 				x.textCode(code.Value, attrs)
 				offset = end
@@ -1567,7 +1829,7 @@ func (x *ofdXML) textCode(value string, attrs ofdAttrs) {
 		x.buf.WriteByte('"')
 	}
 	x.buf.WriteByte('>')
-	x.writeEscaped(value, true)
+	x.writeEscapedTextCode(value)
 	x.buf.WriteString("</ofd:TextCode>")
 	x.flushIfNeeded()
 	if x.references != nil {
@@ -1589,7 +1851,7 @@ func (x *ofdXML) color(name string, color *FillColor) {
 	if color.Index != nil {
 		attrs.add("Index", strconv.Itoa(*color.Index))
 	}
-	attrs.alpha(color.Alpha)
+	attrs.alphaDefault(color.Alpha)
 	x.start(name, attrs)
 	if color.AxialShd != nil {
 		shading := color.AxialShd
@@ -1682,7 +1944,7 @@ func (x *ofdXML) element(name string, value any) {
 		if value.Index != nil {
 			attrs.add("Index", strconv.Itoa(*value.Index))
 		}
-		attrs.alpha(value.Alpha)
+		attrs.alphaDefault(value.Alpha)
 	case *Dest:
 		var err error
 		attrs, err = value.attributes()
@@ -1865,6 +2127,14 @@ func (a *ofdAttrs) number(name string, value float64) {
 	}
 }
 
+// compactNumber 添加量化至至多6位小数的非零毫米数值属性
+// 入参: name 属性名, value 毫米数值
+func (a *ofdAttrs) compactNumber(name string, value float64) {
+	if value != 0 {
+		a.add(name, ofdCompactNumber(value))
+	}
+}
+
 // flag 添加显式布尔属性
 // 入参: name 属性名, value 布尔值
 func (a *ofdAttrs) flag(name string, value *bool) {
@@ -1873,10 +2143,26 @@ func (a *ofdAttrs) flag(name string, value *bool) {
 	}
 }
 
+// flagDefault 省略等于GB/T 33190规范默认值的布尔属性
+// 入参: name 属性名, value 布尔值, def 标准默认值
+func (a *ofdAttrs) flagDefault(name string, value *bool, def bool) {
+	if value != nil && *value != def {
+		a.add(name, strconv.FormatBool(*value))
+	}
+}
+
 // alpha 添加显式透明度
 // 入参: value 透明度
 func (a *ofdAttrs) alpha(value *int) {
 	if value != nil {
+		a.add("Alpha", strconv.Itoa(*value))
+	}
+}
+
+// alphaDefault 省略等于规范默认值255的不透明度属性
+// 入参: value 透明度
+func (a *ofdAttrs) alphaDefault(value *int) {
+	if value != nil && *value != 255 {
 		a.add("Alpha", strconv.Itoa(*value))
 	}
 }
@@ -2088,7 +2374,7 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 		return output.count, err
 	}
 	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
-		if len(e.removedPages) == 0 && len(e.origins) == 0 {
+		if len(e.origins) == 0 {
 			_, err := e.writeStreamingCompressed(ctx, archive, output, fonts, progress)
 			return flushOutput(err)
 		}
@@ -2138,7 +2424,7 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 			data = subset
 		}
 		method := uint16(zip.Deflate)
-		if compressed || isPrecompressedOutputData(name, data) {
+		if e.output != nil && e.output.storeOnly || compressed || isPrecompressedOutputData(name, data) {
 			method = zip.Store
 		}
 		header := zip.FileHeader{Name: name, Method: method}
@@ -3447,6 +3733,12 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 		return 0, err
 	}
 	generated := make(map[string]editorGeneratedReferences, len(e.pages))
+	defer func() {
+		cleanupStagedFiles(generated)
+		if e.output != nil && e.output.scan != nil {
+			e.output.scan.cleanupStagedFiles()
+		}
+	}()
 	progressCtx := progress.withContext(ctx)
 	pipeline := newZipParallelWriter(e, archive, ctx)
 	defer pipeline.close()
@@ -3472,8 +3764,24 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 			return output.count, err
 		}
 		data := pageBuf.Bytes()
+		if len(e.removedPages) != 0 && bytes.Contains(data, []byte("PageID")) {
+			pruned, pruneErr := pruneCreatedPageReferences(ctx, data, e.removedPages)
+			if pruneErr != nil {
+				return output.count, pruneErr
+			}
+			if !bytes.Equal(pruned, data) {
+				data = pruned
+				rescan := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+				_, safe := rescan.scanContext(ctx, bytes.NewReader(data), name)
+				scan.refs, scan.safe, scan.seen, scan.stack = rescan, safe, safe, nil
+			}
+		}
 		if scan.safe && scan.seen && len(scan.stack) == 0 {
-			header := zip.FileHeader{Name: name, Method: zip.Deflate}
+			method := uint16(zip.Deflate)
+			if e.output != nil && e.output.storeOnly {
+				method = zip.Store
+			}
+			header := zip.FileHeader{Name: name, Method: method}
 			if pipeline != nil {
 				if err := pipeline.submitEntry(header, bytes.Clone(data)); err != nil {
 					return output.count, err
@@ -3502,7 +3810,20 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 		return output.count, err
 	}
 	for _, name := range slices.Sorted(maps.Keys(parts)) {
-		if removed[cleanPackagePath(name)] || parts[name] == nil {
+		if removed[cleanPackagePath(name)] {
+			continue
+		}
+		if parts[name] == nil {
+			if staged := generated[name].staged; staged != nil {
+				header := zip.FileHeader{Name: name}
+				if pipeline != nil {
+					if err := pipeline.submitStaged(header, staged); err != nil {
+						return output.count, err
+					}
+				} else if err := e.writeStagedPage(archive, header, staged); err != nil {
+					return output.count, err
+				}
+			}
 			continue
 		}
 		header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, parts[name])}

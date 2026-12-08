@@ -67,18 +67,6 @@ type pdfIsolatedGroupImage struct {
 	localBox Box
 }
 
-// pdfTemplateCandidateKey 区分多页固定位置高频表单模板的提升签名
-type pdfTemplateCandidateKey struct {
-	resourceID  string
-	boundary    string
-	ctm         string
-	pageArea    PageArea
-	zOrder      string
-	alpha       int
-	clipsDigest [32]byte
-	hasClips    bool
-}
-
 // pdfFormResource 保存生成内容及资源编号，复用前核对完整内容
 type pdfFormResource struct {
 	content []byte
@@ -246,40 +234,6 @@ func sameClipPrefix(a, b []pdfgo.Path) bool {
 // 返回: bool 是否可省略CTM属性
 func pdfIdentityTransform(m pdfgo.Matrix, box Box) bool {
 	return math.Abs(m[0]-1) <= 1e-9 && math.Abs(m[1]) <= 1e-9 && math.Abs(m[2]) <= 1e-9 && math.Abs(m[3]-1) <= 1e-9 && math.Abs(m[4]-box.X) <= 1e-9 && math.Abs(m[5]-box.Y) <= 1e-9
-}
-
-// templateCandidateKey 为固定位置复合对象构造模板提升匹配键
-// 入参: ctx 取消上下文, unit 复合对象, area 页面区域, zOrder 目标模板层次
-// 返回: pdfTemplateCandidateKey 模板签名, bool 是否允许提升, error 编码错误
-func templateCandidateKey(ctx context.Context, unit CompositeObject, area PageArea, zOrder string) (pdfTemplateCandidateKey, bool, error) {
-	if area.PhysicalBox == "" {
-		return pdfTemplateCandidateKey{}, false, nil
-	}
-	alpha := -1
-	if unit.Alpha != nil {
-		alpha = *unit.Alpha
-	}
-	key := pdfTemplateCandidateKey{
-		resourceID: unit.ResourceID,
-		boundary:   unit.Boundary,
-		ctm:        unit.CTM,
-		pageArea:   area,
-		zOrder:     zOrder,
-		alpha:      alpha,
-	}
-	if unit.Clips != nil {
-		data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
-			x.root("ClipsWrap", nil)
-			x.clips(unit.Clips, unit.CTM)
-			x.end("ClipsWrap")
-		})
-		if err != nil {
-			return pdfTemplateCandidateKey{}, false, err
-		}
-		key.hasClips = true
-		key.clipsDigest = sha256.Sum256(data)
-	}
-	return key, true, nil
 }
 
 // canonicalFormFloat 将毫米浮点坐标量化到1e-5精度，消除矩阵求逆产生的末位舍入噪声
@@ -998,30 +952,33 @@ func (p *pdfImporter) probeNeighborFormRefs(local map[pdfFormIdentity]int) map[p
 	return found
 }
 
-// scanFormRefCounts 轻量扫描各页资源字典，统计跨页共享表单的间接引用频次
+// scanResourceRefCounts 轻量扫描各页资源字典，同步统计跨页共享表单与图像的间接引用频次
 // 入参: ctx 取消上下文
-// 返回: map[pdfgo.Reference]int 表单引用出现页数及嵌套计数
-func (p *pdfImporter) scanFormRefCounts(ctx context.Context) map[pdfgo.Reference]int {
+// 返回: map[pdfgo.Reference]int 表单引用频次, map[pdfgo.Reference]int 图像引用频次
+func (p *pdfImporter) scanResourceRefCounts(ctx context.Context) (map[pdfgo.Reference]int, map[pdfgo.Reference]int) {
 	if p.reader == nil || len(p.pageOrder) == 0 || ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
-	counts := make(map[pdfgo.Reference]int)
-	var scanDict func(dict pdfgo.Dictionary, pageSeen map[pdfgo.Reference]bool, depth int)
-	scanDict = func(dict pdfgo.Dictionary, pageSeen map[pdfgo.Reference]bool, depth int) {
+	formCounts := make(map[pdfgo.Reference]int)
+	imageCounts := make(map[pdfgo.Reference]int)
+	formImages := make(map[pdfgo.Reference][]pdfgo.Reference)
+	var scanDict func(dict pdfgo.Dictionary, pageSeenForm map[pdfgo.Reference]bool, depth int) []pdfgo.Reference
+	scanDict = func(dict pdfgo.Dictionary, pageSeenForm map[pdfgo.Reference]bool, depth int) []pdfgo.Reference {
 		if dict == nil || depth > 8 || ctx.Err() != nil {
-			return
+			return nil
 		}
 		xobjVal, err := p.reader.Resolve(dict["XObject"])
 		if err != nil {
-			return
+			return nil
 		}
 		xobjs, ok := xobjVal.(pdfgo.Dictionary)
 		if !ok {
-			return
+			return nil
 		}
+		var collected []pdfgo.Reference
 		for _, entry := range xobjs {
 			ref, ok := entry.(pdfgo.Reference)
-			if !ok || pageSeen[ref] {
+			if !ok {
 				continue
 			}
 			resolved, err := p.reader.Resolve(ref)
@@ -1033,28 +990,47 @@ func (p *pdfImporter) scanFormRefCounts(ctx context.Context) map[pdfgo.Reference
 				continue
 			}
 			subtype, err := p.reader.Resolve(stream.Dictionary["Subtype"])
-			if err != nil || subtype != pdfgo.Name("Form") {
+			if err != nil {
 				continue
 			}
-			pageSeen[ref] = true
-			counts[ref]++
+			if subtype == pdfgo.Name("Image") {
+				imageCounts[ref]++
+				collected = append(collected, ref)
+				continue
+			}
+			if subtype != pdfgo.Name("Form") || pageSeenForm[ref] {
+				continue
+			}
+			pageSeenForm[ref] = true
+			formCounts[ref]++
+			if cached, exists := formImages[ref]; exists {
+				for _, imgRef := range cached {
+					imageCounts[imgRef]++
+				}
+				collected = append(collected, cached...)
+				continue
+			}
+			var nested []pdfgo.Reference
 			if resVal, err := p.reader.Resolve(stream.Dictionary["Resources"]); err == nil {
 				if resDict, ok := resVal.(pdfgo.Dictionary); ok {
-					scanDict(resDict, pageSeen, depth+1)
+					nested = scanDict(resDict, pageSeenForm, depth+1)
 				}
 			}
+			formImages[ref] = nested
+			collected = append(collected, nested...)
 		}
+		return collected
 	}
 	for _, page := range p.pageOrder {
 		if ctx.Err() != nil {
-			return nil
+			return nil, nil
 		}
 		scanDict(page.Resources, make(map[pdfgo.Reference]bool), 0)
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
-	return counts
+	return formCounts, imageCounts
 }
 
 // compositeForm 优先按表单局部坐标构建共享矢量资源，异常矩阵时回退页面坐标复用
@@ -1581,102 +1557,11 @@ func (p *pdfImporter) effectiveStructureSequence(sequence *pdfgo.ContentSequence
 	return nil
 }
 
-// promoteTemplatePages 将多页固定位置处于底层或顶层且无穿插遮挡的高频表单自动提升为OFD模板页
+// promoteTemplatePages 将多页固定位置处于底层或顶层且无穿插遮挡的重复静态对象提升为OFD模板页
 // 入参: ctx 取消上下文
 // 返回: error 模板页编码或注册错误
 func (p *pdfImporter) promoteTemplatePages(ctx context.Context) error {
-	if len(p.editor.pages) < 2 {
-		return nil
-	}
-	boundIDs := p.structureBoundObjectIDs()
-	promoteEdge := func(zOrder string, head bool) error {
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			groups := make(map[pdfTemplateCandidateKey][]int)
-			var order []pdfTemplateCandidateKey
-			for i := range p.editor.pages {
-				page := &p.editor.pages[i]
-				if len(page.Content.Layer) == 0 {
-					continue
-				}
-				objs := page.Content.Layer[0].Objects
-				if len(objs) == 0 {
-					continue
-				}
-				pos := len(objs) - 1
-				if head {
-					pos = 0
-				}
-				obj := objs[pos]
-				if obj.Type != "CompositeObject" {
-					continue
-				}
-				unit := obj.CompositeObject
-				if unit.ResourceID == "" || len(unit.Actions) != 0 || boundIDs[unit.ID] {
-					continue
-				}
-				key, ok, err := templateCandidateKey(ctx, unit, page.Area, zOrder)
-				if err != nil {
-					return err
-				}
-				if !ok {
-					continue
-				}
-				if len(groups[key]) == 0 {
-					order = append(order, key)
-				}
-				groups[key] = append(groups[key], i)
-			}
-			promoted := false
-			for _, key := range order {
-				pages := groups[key]
-				if len(pages) < 2 {
-					continue
-				}
-				samplePage := &p.editor.pages[pages[0]]
-				sampleObjs := samplePage.Content.Layer[0].Objects
-				pos := len(sampleObjs) - 1
-				if head {
-					pos = 0
-				}
-				sampleObj := cloneEditorData(sampleObjs[pos])
-				sampleObj.CompositeObject.ID = ""
-				tplID, err := p.editor.addOwnedTemplatePage(ctx, samplePage.Area, []GraphicObject{sampleObj}, zOrder, "")
-				if err != nil {
-					return err
-				}
-				for _, pageIndex := range pages {
-					page := &p.editor.pages[pageIndex]
-					objs := page.Content.Layer[0].Objects
-					if head {
-						page.Content.Layer[0].Objects = objs[1:]
-						page.Template = append(page.Template, Template{TemplateID: tplID, ZOrder: zOrder})
-					} else {
-						page.Content.Layer[0].Objects = objs[:len(objs)-1]
-						insertAt := len(page.Template)
-						for idx, tpl := range page.Template {
-							if tpl.ZOrder == zOrder {
-								insertAt = idx
-								break
-							}
-						}
-						page.Template = slices.Insert(page.Template, insertAt, Template{TemplateID: tplID, ZOrder: zOrder})
-					}
-				}
-				promoted = true
-			}
-			if !promoted {
-				break
-			}
-		}
-		return nil
-	}
-	if err := promoteEdge("Background", true); err != nil {
-		return err
-	}
-	return promoteEdge("Foreground", false)
+	return p.editor.promoteStaticTemplateEdges(ctx, p.structureBoundObjectIDs())
 }
 
 // structureBoundObjectIDs 收集已绑定逻辑结构树的对象标识，避免提升模板破坏结构引用

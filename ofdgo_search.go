@@ -727,8 +727,11 @@ func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, opti
 	if err != nil {
 		return err
 	}
-	if len(indices) >= 16 {
+	if len(indices) >= 4 {
 		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
+		if workers < 2 && len(indices) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
+			workers = 2
+		}
 		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
 			workers = shared.options.Parallelism
 		}
@@ -754,7 +757,7 @@ func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, opti
 	return ctx.Err()
 }
 
-// Token 读取文字页面所需的XML节点
+// Token 读取文字页面所需的XML节点，跳过独立路径、图片、裁剪与纯绘制属性
 // 返回: xml.Token XML节点, error 错误信息
 func (d *textPageTokens) Token() (xml.Token, error) {
 	for {
@@ -764,9 +767,22 @@ func (d *textPageTokens) Token() (xml.Token, error) {
 		}
 		switch node := token.(type) {
 		case xml.StartElement:
-			if len(d.parents) > 0 && (node.Name.Local == "PathObject" || node.Name.Local == "ImageObject") {
-				switch d.parents[len(d.parents)-1] {
-				case "Layer", "PageBlock", "CompositeGraphicUnit", "CompositeObject":
+			if len(d.parents) > 0 {
+				parent := d.parents[len(d.parents)-1]
+				skip := false
+				switch node.Name.Local {
+				case "PathObject", "ImageObject":
+					switch parent {
+					case "Layer", "PageBlock", "CompositeGraphicUnit", "CompositeObject":
+						skip = true
+					}
+				case "Clips", "FillColor", "StrokeColor", "Actions", "Border":
+					switch parent {
+					case "TextObject", "CompositeObject", "Layer", "PageBlock", "CompositeGraphicUnit", "Page":
+						skip = true
+					}
+				}
+				if skip {
 					if err := d.Decoder.Skip(); err != nil {
 						return nil, err
 					}
@@ -779,6 +795,47 @@ func (d *textPageTokens) Token() (xml.Token, error) {
 		}
 		return token, nil
 	}
+}
+
+// forkTextReadOnly 创建轻量只读文本渲染器副本，共享底层字体与模板缓存并跳过无关渲染后端状态拷贝
+// 入参: ctx 取消上下文
+// 返回: *Renderer 轻量只读文本渲染器, error 准备或取消错误
+func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reader, err := r.reader.Fork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	composites := r.compositeGraphicUnits
+	if r.hasBaseScope {
+		composites = r.scopedComposites
+	}
+	for k, v := range composites {
+		reader.compositeGraphicUnitCache[k] = v
+	}
+	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithRenderCompatibility(r.compatibility), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
+	next.ownsReader = true
+	next.rasterDisabled = true
+	next.decodeImages = false
+	next.textContentOnly = r.textContentOnly
+	next.templatePages = r.sharedTemplateCache()
+	for k, v := range r.templatePageCache {
+		next.templatePageCache[k] = v
+	}
+	next.fontPreparations = r.fontPreparations
+	next.fontMetrics = r.fontMetrics
+	if r.fontSourcesCache != nil && next.fontSourcesCache != nil {
+		next.fontSourcesCache.data = r.fontSourcesCache.data
+		next.fontSourcesCache.collections = r.fontSourcesCache.collections
+		next.fontSourcesCache.resolved = r.fontSourcesCache.resolved
+		next.fontSourcesCache.shared = r.fontSourcesCache.shared
+	}
+	return next, nil
 }
 
 // searchTextParallel 使用有限工作协程并发预筛和提取多页文字，严格按页序回调并响应取消
@@ -796,7 +853,7 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 		}
 	}()
 	for range workers {
-		forked, err := r.Fork(searchCtx)
+		forked, err := r.forkTextReadOnly(searchCtx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

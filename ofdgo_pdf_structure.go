@@ -1253,6 +1253,9 @@ func (p *pdfImporter) readStructureBindings(ctx context.Context) error {
 		if item.Type != "MCR" && item.Type != "OBJR" {
 			return nil
 		}
+		if p.selectedOnly && p.pages[item.Page] == nil && p.sourcePages[item.Page] {
+			return nil
+		}
 		content, err := p.cachedStructureContent(item)
 		if err != nil {
 			return err
@@ -1521,6 +1524,9 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 		node := StructureNode{Name: string(item.Type), Namespace: pdfStructureNamespace}
 		var content pdfgo.StructureContent
 		if item.Type == "MCR" || item.Type == "OBJR" {
+			if p.selectedOnly && p.pages[item.Page] == nil && p.sourcePages[item.Page] {
+				return ctx.Err()
+			}
 			content, err = p.cachedStructureContent(item)
 			if err != nil {
 				return err
@@ -1617,7 +1623,7 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 			}
 			node.Children = append(node.Children, extensions...)
 			targets, exists := objects[pdfStructureObject{reader: p.reader, page: item.Page, object: item.Target}]
-			if !exists {
+			if !exists && !(p.selectedOnly && item.Page != (pdfgo.Reference{}) && p.pages[item.Page] == nil) {
 				kind, err := p.reader.Resolve(content.Dictionary["Type"])
 				if err != nil {
 					return err
@@ -1666,12 +1672,48 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 	if len(values.objects) != 0 {
 		root.Children = append(root.Children, StructureNode{Name: "SourceObjects", Namespace: pdfStructureNamespace, Children: values.objects})
 	}
+	if p.selectedOnly {
+		var hasSelected bool
+		root.Children, hasSelected = prunePDFStructureNodes(root.Children)
+		if !hasSelected {
+			return nil
+		}
+	}
 	data, err := encodeStructureNodeContext(ctx, root)
 	if err != nil {
 		return err
 	}
 	_, err = p.editor.addStructureXML(ctx, CustomTag{TypeID: pdfStructureTagType, NameSpace: pdfStructureNamespace}, data)
 	return err
+}
+
+// prunePDFStructureNodes 递归剪枝选页后不含任何选中页图元引用的空结构子树
+// 入参: nodes 结构子节点切片
+// 返回: []StructureNode 裁剪后节点切片, bool 是否包含选中页图元引用
+func prunePDFStructureNodes(nodes []StructureNode) ([]StructureNode, bool) {
+	kept := make([]StructureNode, 0, len(nodes))
+	anyRef := false
+	for _, node := range nodes {
+		if node.Namespace != pdfStructureNamespace {
+			kept = append(kept, node)
+			continue
+		}
+		switch node.Name {
+		case "ObjectRef":
+			kept = append(kept, node)
+			anyRef = true
+		case "MCR", "OBJR", "StructElem":
+			children, hasRef := prunePDFStructureNodes(node.Children)
+			if hasRef {
+				node.Children = children
+				kept = append(kept, node)
+				anyRef = true
+			}
+		default:
+			kept = append(kept, node)
+		}
+	}
+	return kept, anyRef
 }
 
 // pdfCatalogObject 获取文档级原始字段，不预先解析字段值

@@ -37,52 +37,62 @@ type tiffPlaneInput struct {
 
 // planarTIFFImage 组合颜色与Alpha分量，保留交错步长并按需映射调色板
 type planarTIFFImage struct {
-	planes         []image.Image
-	bounds         image.Rectangle
-	depth          uint32
-	packed         [5]uint32
-	offsets        [5]int
-	alpha          uint32
-	gray           bool
-	cmyk           bool
-	dotRange       [4][2]uint16
-	palette        []color.NRGBA64
-	stride         int
-	invert         bool
-	predictorWidth int
+	planes          []image.Image
+	bounds          image.Rectangle
+	depth           uint32
+	packed          [5]uint32
+	offsets         [5]int
+	alpha           uint32
+	gray            bool
+	cmyk            bool
+	defaultDotRange bool
+	dotRange        [4][2]uint16
+	palette         []color.NRGBA64
+	stride          int
+	invert          bool
+	predictorWidth  int
 }
 
-// decodeTIFFPixels 按存储方式解码指定目录并统一颜色和显示方向
+// tiffPlaneBuild 保存单个平面的原生紧凑解码规格或兼容目录
+type tiffPlaneBuild struct {
+	packed    *tiffPackedSpec
+	directory []byte
+}
+
+// decodeTIFFRawPixels 仅解码TIFF原始像素，不应用ICC配置转换和方向变换
 // 入参: ctx 取消上下文，可为nil, data TIFF编码, layout 目录布局
-// 返回: image.Image 图像, error 解码或取消错误
-func decodeTIFFPixels(ctx context.Context, data []byte, layout TIFFLayout) (image.Image, error) {
-	profile, err := readTIFFColorProfile(ctx, data, layout)
-	if err != nil {
-		return nil, err
-	}
+// 返回: image.Image 原始像素图像, error 解码或取消错误
+func decodeTIFFRawPixels(ctx context.Context, data []byte, layout TIFFLayout) (image.Image, error) {
 	var ranges [][2]int64
+	var err error
 	if layout.compression < 2 || layout.compression > 4 {
 		ranges, err = tiffBitOrderRanges(ctx, data, layout)
 		if err != nil {
 			return nil, err
 		}
 	}
-	var pixels image.Image
 	if layout.compression >= 2 && layout.compression <= 4 {
-		pixels, err = decodeTIFFFax(ctx, data, layout)
+		return decodeTIFFFax(ctx, data, layout)
+	}
+	if layout.needsSampleView() {
+		result, builds, err := tiffPlaneDirectories(ctx, data, layout)
 		if err != nil {
 			return nil, err
 		}
-	} else if layout.needsSampleView() {
-		result, directories, err := tiffPlaneDirectories(ctx, data, layout)
-		if err != nil {
-			return nil, err
+		var order binary.ByteOrder = binary.LittleEndian
+		if data[0] == 'M' {
+			order = binary.BigEndian
 		}
-		for _, directory := range directories {
-			input := &tiffPlaneInput{source: data, directory: directory, order: binary.LittleEndian, ctx: ctx}
-			if data[0] == 'M' {
-				input.order = binary.BigEndian
+		for _, build := range builds {
+			if build.packed != nil {
+				plane, err := decodeTIFFPackedPlane(ctx, data, order, layout.Width, layout.Height, *build.packed)
+				if err != nil {
+					return nil, err
+				}
+				result.planes = append(result.planes, plane)
+				continue
 			}
+			input := &tiffPlaneInput{source: data, directory: build.directory, order: order, ctx: ctx}
 			plane, err := decodeTIFFBitOrder(input, ranges)
 			if err != nil {
 				return nil, err
@@ -94,25 +104,40 @@ func decodeTIFFPixels(ctx context.Context, data []byte, layout TIFFLayout) (imag
 			}
 			result.planes = append(result.planes, plane)
 		}
-		pixels = result
-	} else {
-		input := newTIFFDirectoryInput(data, layout.Offset)
-		input.ctx = ctx
-		var err error
-		pixels, err = decodeTIFFBitOrder(input, ranges)
-		if err != nil {
-			return nil, err
-		}
+		return result, nil
+	}
+	input := newTIFFDirectoryInput(data, layout.Offset)
+	input.ctx = ctx
+	return decodeTIFFBitOrder(input, ranges)
+}
+
+// decodeTIFFPixels 按存储方式解码指定目录并统一颜色和显示方向
+// 入参: ctx 取消上下文，可为nil, data TIFF编码, layout 目录布局
+// 返回: image.Image 图像, error 解码或取消错误
+func decodeTIFFPixels(ctx context.Context, data []byte, layout TIFFLayout) (image.Image, error) {
+	profile, err := readTIFFColorProfile(ctx, data, layout)
+	if err != nil {
+		return nil, err
+	}
+	pixels, err := decodeTIFFRawPixels(ctx, data, layout)
+	if err != nil {
+		return nil, err
 	}
 	if profile != nil {
 		pixels, err = applyTIFFColorProfile(ctx, pixels, profile)
 		if err != nil {
 			return nil, err
 		}
+		if ci, ok := pixels.(*colorImage); ok {
+			ci.rawTIFF = &tiffRawSource{data: data, layout: layout}
+		}
 	} else if cmyk, ok := pixels.(*planarTIFFImage); ok && cmyk.cmyk {
 		pixels, err = applyTIFFColorProfile(ctx, pixels, &pdfgo.ColorSpace{Model: "DeviceCMYK"})
 		if err != nil {
 			return nil, err
+		}
+		if ci, ok := pixels.(*colorImage); ok {
+			ci.rawTIFF = &tiffRawSource{data: data, layout: layout}
 		}
 	}
 	if ctx != nil {
@@ -126,10 +151,10 @@ func decodeTIFFPixels(ctx context.Context, data []byte, layout TIFFLayout) (imag
 	return pixels, nil
 }
 
-// tiffPlaneDirectories 为颜色、Alpha或调色板索引构建单通道目录，跳过无显示用途的独立平面
+// tiffPlaneDirectories 为颜色、Alpha或调色板索引构建单通道目录或紧凑规格，跳过无显示用途的独立平面
 // 入参: ctx 取消上下文，可为nil, data TIFF编码, layout 已校验的主图布局
-// 返回: *planarTIFFImage 像素布局, [][]byte 各分量目录, error 字段或布局错误
-func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (*planarTIFFImage, [][]byte, error) {
+// 返回: *planarTIFFImage 像素布局, []tiffPlaneBuild 各分量构建规格, error 字段或布局错误
+func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (*planarTIFFImage, []tiffPlaneBuild, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -229,21 +254,22 @@ func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (
 	if err != nil {
 		return nil, nil, err
 	}
+	var tileHeight, rowsPerStrip uint32
 	blocks := uint64(0)
 	locations, lengths := uint16(273), uint16(279)
 	if width != 0 {
-		height, err := value(323, 0)
-		if err != nil || height == 0 || width%16 != 0 || height%16 != 0 {
+		tileHeight, err = value(323, 0)
+		if err != nil || tileHeight == 0 || width%16 != 0 || tileHeight%16 != 0 {
 			return nil, nil, fmt.Errorf("invalid TIFF tile dimensions")
 		}
-		blocks = ((uint64(layout.Width)-1)/uint64(width) + 1) * ((uint64(layout.Height)-1)/uint64(height) + 1)
+		blocks = ((uint64(layout.Width)-1)/uint64(width) + 1) * ((uint64(layout.Height)-1)/uint64(tileHeight) + 1)
 		locations, lengths = 324, 325
 	} else {
-		rows, err := value(278, math.MaxUint32)
-		if err != nil || rows == 0 {
+		rowsPerStrip, err = value(278, math.MaxUint32)
+		if err != nil || rowsPerStrip == 0 {
 			return nil, nil, fmt.Errorf("invalid TIFF rows per strip")
 		}
-		blocks = (uint64(layout.Height)-1)/uint64(rows) + 1
+		blocks = (uint64(layout.Height)-1)/uint64(rowsPerStrip) + 1
 	}
 	if blocks > math.MaxUint32/uint64(planes) {
 		return nil, nil, fmt.Errorf("too many TIFF plane blocks")
@@ -274,7 +300,7 @@ func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (
 			return nil, nil, fmt.Errorf("invalid TIFF sample array")
 		}
 	}
-	var directories [][]byte
+	var builds []tiffPlaneBuild
 	var firstDepth uint32
 	for plane := uint32(0); plane < samples; plane++ {
 		if ctx != nil {
@@ -341,12 +367,15 @@ func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (
 			result.dotRange[plane] = [2]uint16{uint16(low * 65535 / (1<<depth - 1)), uint16(high * 65535 / (1<<depth - 1))}
 		}
 		factor := uint64(max(result.stride, 1))
+		nativePacked := (depth == 2 || depth == 4) && fill == 1 && canDecodeTIFFPacked(compression)
 		if depth == 1 && predictor == 2 {
 			result.packed[slot] = 1
 		}
 		if depth == 2 || depth == 4 {
 			result.packed[slot] = depth
-			factor *= uint64(depth)
+			if !nativePacked {
+				factor *= uint64(depth)
+			}
 			if compression == 2 || compression == 3 || compression == 4 {
 				return nil, nil, fmt.Errorf("unsupported TIFF packed plane compression")
 			}
@@ -358,7 +387,7 @@ func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (
 		if uint64(layout.Width)*pixelBytes > uint64(math.MaxInt)/uint64(layout.Height) || uint64(layout.Width)*factor > math.MaxUint32 || uint64(width)*factor > math.MaxUint32 {
 			return nil, nil, fmt.Errorf("TIFF plane dimensions exceed format limit")
 		}
-		if predictor == 2 && (result.stride > 1 || depth < 8) {
+		if predictor == 2 && !nativePacked && (result.stride > 1 || depth < 8) {
 			result.predictorWidth = layout.Width
 			if width != 0 {
 				result.predictorWidth = int(width)
@@ -393,6 +422,28 @@ func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (
 			}
 		}
 		if result.stride > 1 && plane != 0 {
+			continue
+		}
+		if nativePacked {
+			rows := int(min(rowsPerStrip, uint32(layout.Height)))
+			if width != 0 {
+				rows = 0
+			}
+			builds = append(builds, tiffPlaneBuild{
+				packed: &tiffPackedSpec{
+					bits:        uint8(depth),
+					samples:     max(result.stride, 1),
+					compression: compression,
+					predictor:   predictor,
+					tileWidth:   int(width),
+					tileHeight:  int(tileHeight),
+					rowsPerStr:  rows,
+					blockStart:  uint32(blocks) * plane,
+					blockCount:  uint32(blocks),
+					locEntry:    entries[locations],
+					lenEntry:    entries[lengths],
+				},
+			})
 			continue
 		}
 		directory := make([]byte, 2, 6+count*12)
@@ -447,9 +498,15 @@ func tiffPlaneDirectories(ctx context.Context, data []byte, layout TIFFLayout) (
 			directory = append(directory, entry...)
 		}
 		order.PutUint16(directory, uint16((len(directory)-2)/12))
-		directories = append(directories, append(directory, 0, 0, 0, 0))
+		builds = append(builds, tiffPlaneBuild{directory: append(directory, 0, 0, 0, 0)})
 	}
-	return result, directories, nil
+	if result.cmyk {
+		result.defaultDotRange = result.dotRange[0] == [2]uint16{0, 65535} &&
+			result.dotRange[1] == [2]uint16{0, 65535} &&
+			result.dotRange[2] == [2]uint16{0, 65535} &&
+			result.dotRange[3] == [2]uint16{0, 65535}
+	}
+	return result, builds, nil
 }
 
 // restoreTIFFPrediction 在解码缓冲内恢复水平差分，各行及瓦片独立计算
@@ -580,9 +637,7 @@ func (layout TIFFLayout) DecodedPixelBytes() uint64 {
 		return 16 + profile
 	}
 	bytes := uint64(1)
-	if layout.depth == 2 || layout.depth == 4 {
-		bytes = uint64(layout.depth)
-	} else if layout.depth > 8 {
+	if layout.depth > 8 {
 		bytes = 2
 	}
 	return max(uint64(8), samples*bytes) + profile
@@ -769,6 +824,8 @@ func (p *planarTIFFImage) sampleAt(i, x, y int) uint16 {
 		plane = p.planes[i]
 	}
 	switch plane := plane.(type) {
+	case *packedBitsPlane:
+		return plane.sampleAt(sx, y)
 	case *image.Gray:
 		if bits := p.packed[i]; bits != 0 {
 			var value uint16
@@ -786,15 +843,140 @@ func (p *planarTIFFImage) sampleAt(i, x, y int) uint16 {
 	}
 }
 
-// inksAt 按网点范围读取CMYK覆盖量，范围外采样按端点截断，透明度独立归一化
+// sampleAt8 读取一个分量并扩展为八位无符号值
+// 入参: i 分量序号, x 横坐标, y 纵坐标
+// 返回: uint8 8位归一化采样值
+func (p *planarTIFFImage) sampleAt8(i, x, y int) uint8 {
+	plane, sx := p.planes[0], x
+	if p.stride > 1 {
+		sx = x*p.stride + i + p.offsets[i]
+	} else {
+		plane = p.planes[i]
+	}
+	switch plane := plane.(type) {
+	case *packedBitsPlane:
+		return plane.sampleAt8(sx, y)
+	case *image.Gray:
+		if bits := p.packed[i]; bits != 0 {
+			var value uint16
+			for bit := range int(bits) {
+				value = value<<1 | uint16(plane.GrayAt(sx*int(bits)+bit, y).Y>>7)
+			}
+			return uint8(value * (255 / uint16(1<<bits-1)))
+		}
+		return plane.Pix[(y-plane.Rect.Min.Y)*plane.Stride+(sx-plane.Rect.Min.X)]
+	case *image.Gray16:
+		return uint8(plane.Gray16At(sx, y).Y >> 8)
+	default:
+		v, _, _, _ := plane.At(sx, y).RGBA()
+		return uint8(v >> 8)
+	}
+}
+
+// sampleColorRow8 批量采样一整行8位非预乘RGB或CMYK分量及可选透明度
+// 入参: dst 打包颜色目标行, alpha 可选8位透明度目标行, y 行坐标, comps 颜色通道数
+func (p *planarTIFFImage) sampleColorRow8(dst []byte, alpha []byte, y, comps int) {
+	w := p.bounds.Dx()
+	minX := p.bounds.Min.X
+	if p.stride > 1 {
+		stride := p.stride
+		switch plane := p.planes[0].(type) {
+		case *image.Gray:
+			if p.packed[0] == 0 {
+				row := plane.Pix[(y-plane.Rect.Min.Y)*plane.Stride:]
+				alphaOff := comps + p.offsets[comps]
+				for x := range w {
+					base := (minX+x)*stride - plane.Rect.Min.X
+					do := x * comps
+					for c := range comps {
+						dst[do+c] = row[base+c]
+					}
+					if alpha != nil {
+						alpha[x] = row[base+alphaOff]
+					}
+				}
+				return
+			}
+		case *packedBitsPlane:
+			alphaOff := comps + p.offsets[comps]
+			for x := range w {
+				base := (minX + x) * stride
+				do := x * comps
+				for c := range comps {
+					dst[do+c] = plane.sampleAt8(base+c, y)
+				}
+				if alpha != nil {
+					alpha[x] = plane.sampleAt8(base+alphaOff, y)
+				}
+			}
+			return
+		}
+	} else {
+		allGray := true
+		for c := range comps {
+			if _, ok := p.planes[c].(*image.Gray); !ok || p.packed[c] != 0 {
+				allGray = false
+				break
+			}
+		}
+		if alpha != nil {
+			if _, ok := p.planes[comps].(*image.Gray); !ok || p.packed[comps] != 0 {
+				allGray = false
+			}
+		}
+		if allGray {
+			var rows [5][]byte
+			var minXs [5]int
+			for c := range comps {
+				g := p.planes[c].(*image.Gray)
+				rows[c] = g.Pix[(y-g.Rect.Min.Y)*g.Stride:]
+				minXs[c] = minX - g.Rect.Min.X
+			}
+			if alpha != nil {
+				g := p.planes[comps].(*image.Gray)
+				rows[comps] = g.Pix[(y-g.Rect.Min.Y)*g.Stride:]
+				minXs[comps] = minX - g.Rect.Min.X
+			}
+			for x := range w {
+				do := x * comps
+				for c := range comps {
+					dst[do+c] = rows[c][minXs[c]+x]
+				}
+				if alpha != nil {
+					alpha[x] = rows[comps][minXs[comps]+x]
+				}
+			}
+			return
+		}
+	}
+	for x := range w {
+		sx := minX + x
+		do := x * comps
+		for c := range comps {
+			dst[do+c] = p.sampleAt8(c, sx, y)
+		}
+		if alpha != nil {
+			alpha[x] = p.sampleAt8(comps, sx, y)
+		}
+	}
+}
+
+// inksAt 按网点范围读取CMYK覆盖量，默认网点区间走无除法快路，透明度独立归一化
 // 入参: x 横坐标, y 纵坐标
 // 返回: [5]uint16 青、品红、黄、黑及透明度
 func (p *planarTIFFImage) inksAt(x, y int) [5]uint16 {
 	values := [5]uint16{0, 0, 0, 0, 65535}
-	for i := range 4 {
-		value := int64(p.sampleAt(i, x, y))
-		low, high := int64(p.dotRange[i][0]), int64(p.dotRange[i][1])
-		values[i] = uint16(max(0, min(65535, (value-low)*65535/(high-low))))
+	if p.defaultDotRange {
+		values[0] = p.sampleAt(0, x, y)
+		values[1] = p.sampleAt(1, x, y)
+		values[2] = p.sampleAt(2, x, y)
+		values[3] = p.sampleAt(3, x, y)
+	} else {
+		for i := range 4 {
+			value := int64(p.sampleAt(i, x, y))
+			low, high := int64(p.dotRange[i][0]), int64(p.dotRange[i][1])
+			values[i] = uint16(max(0, min(65535, (value-low)*65535/(high-low))))
+		}
 	}
 	if p.alpha != 0 {
 		values[4] = p.sampleAt(4, x, y)

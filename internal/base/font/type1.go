@@ -415,15 +415,21 @@ func encodeType2Number(target *bytes.Buffer, value float64) error {
 			target.WriteByte(byte(integer + 139))
 		case integer >= 108 && integer <= 1131:
 			integer -= 108
-			target.WriteByte(byte(247 + integer/256))
-			target.WriteByte(byte(integer % 256))
+			var buf [2]byte
+			buf[0] = byte(247 + integer>>8)
+			buf[1] = byte(integer)
+			target.Write(buf[:])
 		case integer <= -108 && integer >= -1131:
 			integer = -integer - 108
-			target.WriteByte(byte(251 + integer/256))
-			target.WriteByte(byte(integer % 256))
+			var buf [2]byte
+			buf[0] = byte(251 + integer>>8)
+			buf[1] = byte(integer)
+			target.Write(buf[:])
 		default:
-			target.WriteByte(28)
-			_ = binary.Write(target, binary.BigEndian, int16(integer))
+			var buf [3]byte
+			buf[0] = 28
+			binary.BigEndian.PutUint16(buf[1:], uint16(int16(integer)))
+			target.Write(buf[:])
 		}
 		return nil
 	}
@@ -431,8 +437,10 @@ func encodeType2Number(target *bytes.Buffer, value float64) error {
 	if fixed < math.MinInt32 || fixed > math.MaxInt32 {
 		return fmt.Errorf("Type2 fixed operand out of range")
 	}
-	target.WriteByte(255)
-	_ = binary.Write(target, binary.BigEndian, int32(fixed))
+	var buf [5]byte
+	buf[0] = 255
+	binary.BigEndian.PutUint32(buf[1:], uint32(int32(fixed)))
+	target.Write(buf[:])
 	return nil
 }
 

@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"image/png"
 	"math"
 	"strconv"
 	"strings"
@@ -360,7 +359,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 		return nil, true, nil
 	}
 	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, tileImg); err != nil {
+	if err := encodePDFPNGContext(ctx, &pngBuf, tileImg, pdfImageOpaque(tileImg), 1); err != nil {
 		return nil, false, err
 	}
 	resID, err := p.registerEncodedImage(ctx, pngBuf.Bytes(), tileImg)

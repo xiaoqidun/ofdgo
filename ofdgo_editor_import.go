@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // PageImportOptions 页面导入选项，零值仅导入页面及其关联资源
@@ -161,10 +162,16 @@ func editorImportKey(value string) string {
 	return value
 }
 
-// editorImportText 获取节点直接文本，解码XML实体
+// editorImportText 获取节点直接文本，纯文本叶子零解码直取，含实体或子节点时解码XML实体
 // 入参: data XML, node 节点
 // 返回: string 文本
 func editorImportText(data []byte, node *editorXML) string {
+	if node.open < node.close && node.close <= len(data) && len(node.children) == 0 {
+		raw := data[node.open:node.close]
+		if bytes.IndexByte(raw, '&') < 0 && bytes.IndexByte(raw, '<') < 0 && bytes.IndexByte(raw, '\r') < 0 {
+			return string(raw)
+		}
+	}
 	var value struct {
 		Text string `xml:",chardata"`
 	}
@@ -1201,48 +1208,200 @@ func (m *editorPageImport) templateObjectIDs(node *editorXML, ids map[string]str
 	}
 }
 
+// writeImportEscapedXML 按XML 1.0规则将文本直接转义写入共享缓冲，无特殊字节时零拷贝直写
+// 入参: buf 目标缓冲, value 原始文本
+func writeImportEscapedXML(buf *bytes.Buffer, value string) {
+	last := 0
+	for i := 0; i < len(value); {
+		b := value[i]
+		if b < utf8.RuneSelf {
+			var esc string
+			switch b {
+			case '&':
+				esc = "&amp;"
+			case '<':
+				esc = "&lt;"
+			case '>':
+				esc = "&gt;"
+			case '"':
+				esc = "&#34;"
+			case '\'':
+				esc = "&#39;"
+			case '\t':
+				esc = "&#x9;"
+			case '\n':
+				esc = "&#xA;"
+			case '\r':
+				esc = "&#xD;"
+			default:
+				if b < 0x20 {
+					esc = "\uFFFD"
+				}
+			}
+			if esc != "" {
+				if i > last {
+					buf.WriteString(value[last:i])
+				}
+				buf.WriteString(esc)
+				last = i + 1
+			}
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(value[i:])
+		if (r == utf8.RuneError && width == 1) || r == 0xFFFE || r == 0xFFFF {
+			if i > last {
+				buf.WriteString(value[last:i])
+			}
+			buf.WriteString("\uFFFD")
+			last = i + width
+		}
+		i += width
+	}
+	if last < len(value) {
+		buf.WriteString(value[last:])
+	}
+}
+
+// writeImportStartTag 将标准ofd起始标签与属性直写至共享缓冲，保留外部命名空间属性语义
+// 入参: buf 目标缓冲, name 元素本地名, attrs 属性列表, withRootNS 是否声明xmlns:ofd
+// 返回: error 编码错误
+func writeImportStartTag(buf *bytes.Buffer, name string, attrs ofdAttrs, withRootNS bool) error {
+	hasExternalSpace := false
+	for _, attr := range attrs {
+		if attr.Name.Space != "" && attr.Name.Space != XMLNamespace && attr.Name.Space != "xml" {
+			hasExternalSpace = true
+			break
+		}
+	}
+	if hasExternalSpace {
+		startAttrs := make([]xml.Attr, 0, len(attrs)+1)
+		startAttrs = append(startAttrs, attrs...)
+		if withRootNS {
+			startAttrs = append(startAttrs, xml.Attr{Name: xml.Name{Local: "xmlns:ofd"}, Value: ofdNamespace2016})
+		}
+		var tmp bytes.Buffer
+		enc := xml.NewEncoder(&tmp)
+		if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "ofd:" + name}, Attr: startAttrs}); err != nil {
+			return err
+		}
+		if err := enc.Flush(); err != nil {
+			return err
+		}
+		buf.Write(tmp.Bytes())
+		return nil
+	}
+	buf.WriteString("<ofd:")
+	buf.WriteString(name)
+	for _, attr := range attrs {
+		buf.WriteByte(' ')
+		if attr.Name.Space == XMLNamespace || attr.Name.Space == "xml" {
+			buf.WriteString("xml:")
+		}
+		buf.WriteString(attr.Name.Local)
+		buf.WriteString(`="`)
+		writeImportEscapedXML(buf, attr.Value)
+		buf.WriteByte('"')
+	}
+	if withRootNS {
+		buf.WriteString(` xmlns:ofd="`)
+		buf.WriteString(ofdNamespace2016)
+		buf.WriteByte('"')
+	}
+	buf.WriteByte('>')
+	return nil
+}
+
+// writeImportEndTag 将标准ofd结束标签直写至共享缓冲
+// 入参: buf 目标缓冲, name 元素本地名
+func writeImportEndTag(buf *bytes.Buffer, name string) {
+	buf.WriteString("</ofd:")
+	buf.WriteString(name)
+	buf.WriteByte('>')
+}
+
+// writeImportTextTag 将标准ofd文本节点直写至共享缓冲
+// 入参: buf 目标缓冲, name 元素本地名, value 文本内容, withRootNS 是否声明xmlns:ofd
+func writeImportTextTag(buf *bytes.Buffer, name, value string, withRootNS bool) {
+	buf.WriteString("<ofd:")
+	buf.WriteString(name)
+	if withRootNS {
+		buf.WriteString(` xmlns:ofd="`)
+		buf.WriteString(ofdNamespace2016)
+		buf.WriteByte('"')
+	}
+	buf.WriteByte('>')
+	writeImportEscapedXML(buf, value)
+	writeImportEndTag(buf, name)
+}
+
 // encode 编码标准OFD节点，重映射引用并将旧式裁剪换算到标准坐标
 // 入参: entry 来源条目, node 当前节点
 // 返回: []byte 独立XML片段, error 错误信息
 func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]byte, error) {
+	var buf bytes.Buffer
+	if est := node.end - node.start; est > 0 {
+		buf.Grow(est + 64)
+	}
+	if err := m.encodeTo(&buf, entry, node); err != nil {
+		return nil, err
+	}
+	if buf.Len() == 0 {
+		return nil, nil
+	}
+	return buf.Bytes(), nil
+}
+
+// encodeTo 将标准OFD节点流式编码至共享缓冲，消除逐节点新建xml.Encoder与中间字节拷贝
+// 入参: buf 共享输出缓冲, entry 来源条目, node 当前节点
+// 返回: error 错误信息
+func (m *editorPageImport) encodeTo(buf *bytes.Buffer, entry editorImportEntry, node *editorXML) error {
+	return m.encodeNode(buf, entry, node, true)
+}
+
+// encodeNode 递归流式编码OFD节点，仅在独立根节点声明xmlns:ofd命名空间
+// 入参: buf 共享输出缓冲, entry 来源条目, node 当前节点, root 是否为独立片段根
+// 返回: error 错误信息
+func (m *editorPageImport) encodeNode(buf *bytes.Buffer, entry editorImportEntry, node *editorXML, root bool) error {
 	if m.ctx != nil {
 		if err := m.ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if classifyOFDNamespace(node.name.Space) == ofdXMLUnknown {
-		return nil, fmt.Errorf("cannot remap extension namespace %q", node.name.Space)
+		return fmt.Errorf("cannot remap extension namespace %q", node.name.Space)
 	}
 	name := node.name.Local
 	if name == "PageRes" {
 		if m.copyPage {
 			loc, err := m.resolve(entry.name, "", strings.TrimSpace(editorImportText(entry.data, node)))
 			if err != nil {
-				return nil, err
+				return err
 			}
-			return editorXMLText("PageRes", "/"+loc), nil
+			writeImportTextTag(buf, "PageRes", "/"+loc, root)
 		}
-		return nil, nil
+		return nil
 	}
 	if name == "StampAnnot" && !m.pages[editorImportKey(node.attr("PageRef"))] {
-		return nil, nil
+		return nil
 	}
 	if name == "Action" {
 		if gotoNode := node.child("Goto"); gotoNode != nil {
 			var action Goto
 			if err := xml.Unmarshal(entry.data[gotoNode.start:gotoNode.end], &action); err != nil {
-				return nil, err
+				return err
 			}
 			dest := gotoDest(&action, m.bookmarks)
 			if dest == nil || (!m.copyPage && !m.pages[editorImportKey(dest.PageID)]) {
 				if !m.copyPage && m.strictLinks {
-					return nil, fmt.Errorf("object link targets a page outside the imported selection")
+					return fmt.Errorf("object link targets a page outside the imported selection")
 				}
-				return nil, nil
+				return nil
 			}
 		}
 	}
-	var attrs ofdAttrs
+	var attrsBuf [8]xml.Attr
+	attrs := ofdAttrs(attrsBuf[:0])
 	for _, attr := range node.attrs {
 		if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" {
 			continue
@@ -1294,7 +1453,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			value, err = m.resource(entry.scope, value, kind)
 		case "TemplateID":
 			if _, exists := m.templates[editorImportKey(value)]; !exists {
-				return nil, fmt.Errorf("template %q not found", value)
+				return fmt.Errorf("template %q not found", value)
 			}
 			value, err = m.reference(value)
 		case "PageRef", "RefId":
@@ -1302,7 +1461,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 		case "BaseLoc", "FileRef":
 			loc, resolveErr := m.resolve(entry.name, entry.base, value)
 			if resolveErr != nil {
-				return nil, resolveErr
+				return resolveErr
 			}
 			if key == "FileRef" {
 				value, err = m.copyData(loc, "", true)
@@ -1311,7 +1470,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 				if name == "Signature" {
 					id, idErr := m.signatureID(entry.name, name, node.attr("ID"))
 					if idErr != nil {
-						return nil, idErr
+						return idErr
 					}
 					directory = path.Join("Signs", "Sign_"+id)
 				}
@@ -1323,13 +1482,13 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			if name == "ColorSpace" {
 				loc, resolveErr := m.resolve(entry.name, entry.base, strings.TrimSpace(value))
 				if resolveErr != nil {
-					return nil, resolveErr
+					return resolveErr
 				}
 				value, err = m.copyData(loc, path.Join("Res/ColorSpaces", path.Base(loc)), false)
 			}
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: key}, Value: value})
 	}
@@ -1340,7 +1499,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			var err error
 			transformed, err = strconv.ParseBool(clips.attr("TransFlag"))
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 		if transformed && clips.parent != nil {
@@ -1352,16 +1511,18 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 	if m.defaultCS != "" && (name == "FillColor" || name == "StrokeColor" || name == "Color") && node.attr("ColorSpace") == "" {
 		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "ColorSpace"}, Value: m.defaultCS})
 	}
-	var content []byte
+	mark := buf.Len()
+	if err := writeImportStartTag(buf, name, attrs, root); err != nil {
+		return err
+	}
+	bodyStart := buf.Len()
 	pageContent := name == "Page" && node.parent == nil
 	if pageContent {
 		for _, child := range node.children {
 			if child.matchesOFD("PageRes") || !entry.template && child.matchesOFD("Template") {
-				encoded, err := m.encode(entry, child)
-				if err != nil {
-					return nil, err
+				if err := m.encodeNode(buf, entry, child, false); err != nil {
+					return err
 				}
-				content = append(content, encoded...)
 			}
 		}
 		local := node.child("Area")
@@ -1374,25 +1535,19 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			}
 			area, err := m.reader.resolvePageArea(PageArea{}, templates)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			var fields []byte
+			buf.WriteString("<ofd:Area>")
 			for _, field := range [][2]string{{"PhysicalBox", area.PhysicalBox}, {"ApplicationBox", area.ApplicationBox}, {"ContentBox", area.ContentBox}, {"BleedBox", area.BleedBox}} {
 				if field[1] != "" {
-					fields = append(fields, editorXMLText(field[0], field[1])...)
+					writeImportTextTag(buf, field[0], field[1], false)
 				}
 			}
-			encoded, err := editorXMLContainer("Area", nil, fields)
-			if err != nil {
-				return nil, err
-			}
-			content = append(content, encoded...)
+			buf.WriteString("</ofd:Area>")
 		} else {
-			encoded, err := m.encode(entry, local)
-			if err != nil {
-				return nil, err
+			if err := m.encodeNode(buf, entry, local, false); err != nil {
+				return err
 			}
-			content = append(content, encoded...)
 		}
 	}
 	for _, child := range node.children {
@@ -1403,28 +1558,25 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			if dest, ok := m.bookmarks[child.attr("Name")]; ok {
 				encoded, err := xml.Marshal(dest)
 				if err != nil {
-					return nil, err
+					return err
 				}
-				root, err := parseEditorXMLContext(m.ctx, encoded)
+				destRoot, err := parseEditorXMLContext(m.ctx, encoded)
 				if err != nil {
-					return nil, err
+					return err
 				}
-				encoded, err = m.encode(editorImportEntry{data: encoded}, root)
-				if err != nil {
-					return nil, err
+				if err := m.encodeNode(buf, editorImportEntry{data: encoded}, destRoot, false); err != nil {
+					return err
 				}
-				content = append(content, encoded...)
 			}
 			continue
 		}
-		encoded, err := m.encode(entry, child)
-		if err != nil {
-			return nil, err
+		if err := m.encodeNode(buf, entry, child, false); err != nil {
+			return err
 		}
-		content = append(content, encoded...)
 	}
-	if name == "Actions" && len(content) == 0 {
-		return nil, nil
+	if name == "Actions" && buf.Len() == bodyStart {
+		buf.Truncate(mark)
+		return nil
 	}
 	if len(node.children) == 0 {
 		value := editorImportText(entry.data, node)
@@ -1433,7 +1585,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 		case "FontFile", "MediaFile", "Profile", "SignedValue", "BaseLoc":
 			loc, resolveErr := m.resolve(entry.name, entry.base, strings.TrimSpace(value))
 			if resolveErr != nil {
-				return nil, resolveErr
+				return resolveErr
 			}
 			directory := "Res"
 			file := path.Base(loc)
@@ -1467,7 +1619,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 		case "FileLoc":
 			loc, resolveErr := m.resolve(entry.name, "", strings.TrimSpace(value))
 			if resolveErr != nil {
-				return nil, resolveErr
+				return resolveErr
 			}
 			if node.parent != nil && node.parent.name.Local == "Attachment" {
 				value, err = m.copyData(loc, path.Join("Attachments", path.Base(loc)), false)
@@ -1476,22 +1628,18 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 				candidate := path.Join(m.directory, "Annotations", "Page_"+m.id(pageID)+".xml")
 				value, err = m.copyXML(loc, candidate, false, m.pageScopes[editorImportKey(pageID)])
 			} else {
-				return nil, fmt.Errorf("missing parent node for FileLoc")
+				return fmt.Errorf("missing parent node for FileLoc")
 			}
 		case "Substitution", "Thumbnail":
 			value, err = m.resource(entry.scope, strings.TrimSpace(value), "Image")
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		var escaped bytes.Buffer
-		if err := xml.EscapeText(&escaped, []byte(value)); err != nil {
-			return nil, err
-		}
-		content = append(content, escaped.Bytes()...)
+		writeImportEscapedXML(buf, value)
 	}
-	encoded, err := editorXMLContainer(name, attrs, content)
-	return bytes.TrimPrefix(encoded, []byte(xml.Header)), err
+	writeImportEndTag(buf, name)
+	return nil
 }
 
 // annotations 复制所选页面的注释索引
@@ -1509,18 +1657,17 @@ func (m *editorPageImport) annotations() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var entries []byte
+	var buf bytes.Buffer
+	entry := editorImportEntry{name: name, data: data}
 	for _, node := range root.children {
 		if !m.pages[editorImportKey(node.attr("PageID"))] {
 			continue
 		}
-		encoded, err := m.encode(editorImportEntry{name: name, data: data}, node)
-		if err != nil {
+		if err := m.encodeTo(&buf, entry, node); err != nil {
 			return nil, err
 		}
-		entries = append(entries, encoded...)
 	}
-	return entries, nil
+	return buf.Bytes(), nil
 }
 
 // attachment 复制页面动作引用的附件，不导入无关附件
@@ -1747,7 +1894,8 @@ func (m *editorPageImport) signatures() ([]byte, error) {
 			allowed[[2]string{entry.ID, entry.BaseLoc}] = true
 		}
 	}
-	var entries []byte
+	var sigBuf bytes.Buffer
+	sigEntry := editorImportEntry{name: name, data: data}
 	for _, node := range root.children {
 		if node.name.Local != "Signature" {
 			continue
@@ -1770,13 +1918,11 @@ func (m *editorPageImport) signatures() ([]byte, error) {
 		if !matched {
 			continue
 		}
-		encoded, err := m.encode(editorImportEntry{name: name, data: data}, node)
-		if err != nil {
+		if err := m.encodeTo(&sigBuf, sigEntry, node); err != nil {
 			return nil, err
 		}
-		entries = append(entries, encoded...)
 	}
-	return entries, nil
+	return sigBuf.Bytes(), nil
 }
 
 // merge 合并包索引及资源图，原有页面和元数据保持原文

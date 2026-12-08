@@ -42,33 +42,6 @@ type pdfBoundedTableCache[V any] struct {
 	items map[[32]byte]V
 }
 
-// get 查询缓存映射表
-// 入参: key 字体字节摘要
-// 返回: V 缓存值, bool 是否命中
-func (c *pdfBoundedTableCache[V]) get(key [32]byte) (V, bool) {
-	c.mu.RLock()
-	v, ok := c.items[key]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-// put 写入只读映射表，达到容量上限时重置以维持有界内存
-// 入参: key 字体字节摘要, value 只读映射表
-func (c *pdfBoundedTableCache[V]) put(key [32]byte, value V) {
-	c.mu.Lock()
-	if c.items == nil || len(c.items) >= c.limit {
-		c.items = make(map[[32]byte]V)
-	}
-	c.items[key] = value
-	c.mu.Unlock()
-}
-
-// pdfGSUBVertCache 按字体字节摘要有界缓存只读的OpenType竖排替换映射表
-var pdfGSUBVertCache = pdfBoundedTableCache[map[uint16]uint16]{limit: 512}
-
-// pdfExternalCIDCmapCache 按字体字节摘要有界缓存只读的GID到Unicode反向映射表
-var pdfExternalCIDCmapCache = pdfBoundedTableCache[map[uint16]rune]{limit: 512}
-
 // pdfImportedFont 保存单次导入共用的字体资源、度量及源字形映射，不保存文档标识
 type pdfImportedFont struct {
 	resource      *FontResource
@@ -127,40 +100,14 @@ type pdfExternalFontKey struct {
 type pdfSharedExternalFontEntry struct {
 	done          chan struct{}
 	metrics       FontMetrics
+	data          []byte
+	digest        [32]byte
+	vertOnce      sync.Once
 	vert          map[uint16]uint16
 	gidToRune     map[uint16]rune
 	missing       bool
 	outlinesMu    sync.Mutex
 	glyphOutlines map[pdfGlyphOutlineKey]GeometryPath
-}
-
-// cachedGlyphOutline 按字形编号与毫米字号复用外部字体的只读字形轮廓
-// 入参: outline 轮廓提供方, gid 字形编号, size 毫米字号
-// 返回: GeometryPath 字形轮廓, error 提取错误
-func (e *pdfSharedExternalFontEntry) cachedGlyphOutline(outline FontOutlines, gid uint16, size float64) (GeometryPath, error) {
-	if e == nil {
-		return outline.GlyphOutline(gid, size)
-	}
-	key := pdfGlyphOutlineKey{gid: gid, size: math.Float64bits(size)}
-	e.outlinesMu.Lock()
-	if cached, ok := e.glyphOutlines[key]; ok {
-		e.outlinesMu.Unlock()
-		return cached, nil
-	}
-	e.outlinesMu.Unlock()
-	path, err := outline.GlyphOutline(gid, size)
-	if err != nil {
-		return nil, err
-	}
-	e.outlinesMu.Lock()
-	if e.glyphOutlines == nil {
-		e.glyphOutlines = make(map[pdfGlyphOutlineKey]GeometryPath)
-	}
-	if len(e.glyphOutlines) < 2048 {
-		e.glyphOutlines[key] = path
-	}
-	e.outlinesMu.Unlock()
-	return path, nil
 }
 
 // pdfSharedFontCache 跨并行工作Goroutine共享内嵌字体与外部字体解析结果
@@ -236,6 +183,83 @@ type pdfClipTextEntry struct {
 	paths []PathObject
 }
 
+// pdfGSUBVertCache 按字体字节摘要有界缓存只读的OpenType竖排替换映射表
+var pdfGSUBVertCache = pdfBoundedTableCache[map[uint16]uint16]{limit: 512}
+
+// pdfExternalCIDCmapCache 按字体字节摘要有界缓存只读的GID到Unicode反向映射表
+var pdfExternalCIDCmapCache = pdfBoundedTableCache[map[uint16]rune]{limit: 512}
+
+// get 查询缓存映射表
+// 入参: key 字体字节摘要
+// 返回: V 缓存值, bool 是否命中
+func (c *pdfBoundedTableCache[V]) get(key [32]byte) (V, bool) {
+	c.mu.RLock()
+	v, ok := c.items[key]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+// put 写入只读映射表，达到容量上限时重置以维持有界内存
+// 入参: key 字体字节摘要, value 只读映射表
+func (c *pdfBoundedTableCache[V]) put(key [32]byte, value V) {
+	c.mu.Lock()
+	if c.items == nil || len(c.items) >= c.limit {
+		c.items = make(map[[32]byte]V)
+	}
+	c.items[key] = value
+	c.mu.Unlock()
+}
+
+// verticalMap 仅在竖排文本需要时惰性解析并按字体摘要缓存GSUB竖排替换表
+// 返回: map[uint16]uint16 竖排替换表
+func (e *pdfSharedExternalFontEntry) verticalMap() map[uint16]uint16 {
+	if e == nil || e.missing {
+		return nil
+	}
+	e.vertOnce.Do(func() {
+		if len(e.data) == 0 {
+			return
+		}
+		if cached, ok := pdfGSUBVertCache.get(e.digest); ok {
+			e.vert = cached
+		} else {
+			e.vert = pdfParseGSUBVertical(e.data)
+			pdfGSUBVertCache.put(e.digest, e.vert)
+		}
+		e.data = nil
+	})
+	return e.vert
+}
+
+// cachedGlyphOutline 按字形编号与毫米字号复用外部字体的只读字形轮廓
+// 入参: outline 轮廓提供方, gid 字形编号, size 毫米字号
+// 返回: GeometryPath 字形轮廓, error 提取错误
+func (e *pdfSharedExternalFontEntry) cachedGlyphOutline(outline FontOutlines, gid uint16, size float64) (GeometryPath, error) {
+	if e == nil {
+		return outline.GlyphOutline(gid, size)
+	}
+	key := pdfGlyphOutlineKey{gid: gid, size: math.Float64bits(size)}
+	e.outlinesMu.Lock()
+	if cached, ok := e.glyphOutlines[key]; ok {
+		e.outlinesMu.Unlock()
+		return cached, nil
+	}
+	e.outlinesMu.Unlock()
+	path, err := outline.GlyphOutline(gid, size)
+	if err != nil {
+		return nil, err
+	}
+	e.outlinesMu.Lock()
+	if e.glyphOutlines == nil {
+		e.glyphOutlines = make(map[pdfGlyphOutlineKey]GeometryPath)
+	}
+	if len(e.glyphOutlines) < 2048 {
+		e.glyphOutlines[key] = path
+	}
+	e.outlinesMu.Unlock()
+	return path, nil
+}
+
 // cachedGlyphOutline 按字形编号与毫米字号复用只读字形轮廓，控制缓存容量上限
 // 入参: outline 轮廓提供方, gid 字形编号, size 毫米字号
 // 返回: GeometryPath 字形轮廓, error 提取错误
@@ -294,10 +318,11 @@ func (c *pdfSharedFontCache) acquireExternal(key pdfExternalFontKey) (*pdfShared
 }
 
 // finishExternal 完成共享外部字体条目解析并唤醒等待方
-// 入参: entry 占位条目, metrics 字体度量, vert 竖排替换表, gidToRune 反向字形映射, missing 是否缺失
-func (c *pdfSharedFontCache) finishExternal(entry *pdfSharedExternalFontEntry, metrics FontMetrics, vert map[uint16]uint16, gidToRune map[uint16]rune, missing bool) {
+// 入参: entry 占位条目, metrics 字体度量, data 原始字体字节供竖排惰性解析, digest 字体摘要, gidToRune 反向字形映射, missing 是否缺失
+func (c *pdfSharedFontCache) finishExternal(entry *pdfSharedExternalFontEntry, metrics FontMetrics, data []byte, digest [32]byte, gidToRune map[uint16]rune, missing bool) {
 	entry.metrics = metrics
-	entry.vert = vert
+	entry.data = data
+	entry.digest = digest
 	entry.gidToRune = gidToRune
 	entry.missing = missing
 	close(entry.done)
@@ -1309,16 +1334,16 @@ func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfS
 	finished := false
 	defer func() {
 		if sharedOwner && !finished {
-			p.sharedFonts.finishExternal(sharedEntry, nil, nil, nil, true)
+			p.sharedFonts.finishExternal(sharedEntry, nil, nil, [32]byte{}, nil, true)
 		}
 	}()
-	finish := func(metrics FontMetrics, vert map[uint16]uint16, gidToRune map[uint16]rune, missing bool) *pdfSharedExternalFontEntry {
+	finish := func(metrics FontMetrics, data []byte, digest [32]byte, gidToRune map[uint16]rune, missing bool) *pdfSharedExternalFontEntry {
 		if sharedOwner {
 			finished = true
-			p.sharedFonts.finishExternal(sharedEntry, metrics, vert, gidToRune, missing)
+			p.sharedFonts.finishExternal(sharedEntry, metrics, data, digest, gidToRune, missing)
 			return sharedEntry
 		}
-		return &pdfSharedExternalFontEntry{metrics: metrics, vert: vert, gidToRune: gidToRune, missing: missing}
+		return &pdfSharedExternalFontEntry{metrics: metrics, data: data, digest: digest, gidToRune: gidToRune, missing: missing}
 	}
 	resolveID := external.ID
 	if resolveID == "" {
@@ -1327,14 +1352,14 @@ func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfS
 	reader := &Reader{doc: &Document{}, fontResourcesRead: true, fontCache: map[string]*Font{resolveID: external}}
 	resolved, err := p.editor.newRenderer(reader).ResolveFont(resolveID, exact)
 	if err != nil || len(resolved.Data) == 0 {
-		return finish(nil, nil, nil, true)
+		return finish(nil, nil, [32]byte{}, nil, true)
 	}
 	metrics, err := p.editor.backends.Fonts.OpenFont(resolved.Data)
 	if err != nil {
-		return finish(nil, nil, nil, true)
+		return finish(nil, nil, [32]byte{}, nil, true)
 	}
 	digest := sha256.Sum256(resolved.Data)
-	var vert map[uint16]uint16
+	var vertData []byte
 	var gidToRune map[uint16]rune
 	if exact {
 		if cached, ok := pdfExternalCIDCmapCache.get(digest); ok {
@@ -1344,14 +1369,9 @@ func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfS
 			pdfExternalCIDCmapCache.put(digest, gidToRune)
 		}
 	} else {
-		if cached, ok := pdfGSUBVertCache.get(digest); ok {
-			vert = cached
-		} else {
-			vert = pdfParseGSUBVertical(resolved.Data)
-			pdfGSUBVertCache.put(digest, vert)
-		}
+		vertData = resolved.Data
 	}
-	return finish(metrics, vert, gidToRune, false)
+	return finish(metrics, vertData, digest, gidToRune, false)
 }
 
 // fallbackExternalFontByPDF 按PDF源字体特征解析外部字体条目，无需向编辑器注册临时资源
@@ -1382,7 +1402,33 @@ func (p *pdfImporter) fallbackExternalFontByPDF(font *pdfgo.Font, exact bool) (*
 	return p.resolveExternalFontEntry(external, exact), external, nil
 }
 
-// fallbackExternalFont 解析非内嵌字体实际渲染所用的系统回退字体度量及竖排替换映射
+// fallbackExternalFontMetrics 仅解析非内嵌字体系统回退度量，横排文本不触发GSUB竖排表解析
+// 入参: id 字体资源标识
+// 返回: FontMetrics 回退字体度量
+func (p *pdfImporter) fallbackExternalFontMetrics(id string) FontMetrics {
+	if p.editor == nil || p.editor.backends.Fonts == nil {
+		return nil
+	}
+	cacheKey := "\x00fb:" + id
+	if cached := p.editor.fontMetrics[cacheKey]; cached != nil {
+		return cached
+	}
+	external := p.lookupExternalFont(id)
+	if external == nil {
+		return nil
+	}
+	entry := p.resolveExternalFontEntry(external, false)
+	if entry == nil || entry.missing || entry.metrics == nil {
+		return nil
+	}
+	if p.editor.fontMetrics == nil {
+		p.editor.fontMetrics = make(map[string]FontMetrics)
+	}
+	p.editor.fontMetrics[cacheKey] = entry.metrics
+	return entry.metrics
+}
+
+// fallbackExternalFont 解析非内嵌字体实际渲染所用的系统回退字体度量及惰性竖排替换映射
 // 入参: id 字体资源标识
 // 返回: FontMetrics 回退字体度量, map[uint16]uint16 竖排替换表
 func (p *pdfImporter) fallbackExternalFont(id string) (FontMetrics, map[uint16]uint16) {
@@ -1394,7 +1440,6 @@ func (p *pdfImporter) fallbackExternalFont(id string) (FontMetrics, map[uint16]u
 		if holder, ok := p.editor.fontMetrics[cacheKey+":v"].(pdfFallbackVertHolder); ok {
 			return cached, holder.vert
 		}
-		return cached, nil
 	}
 	external := p.lookupExternalFont(id)
 	if external == nil {
@@ -1404,12 +1449,13 @@ func (p *pdfImporter) fallbackExternalFont(id string) (FontMetrics, map[uint16]u
 	if entry == nil || entry.missing || entry.metrics == nil {
 		return nil, nil
 	}
+	vert := entry.verticalMap()
 	if p.editor.fontMetrics == nil {
 		p.editor.fontMetrics = make(map[string]FontMetrics)
 	}
 	p.editor.fontMetrics[cacheKey] = entry.metrics
-	p.editor.fontMetrics[cacheKey+":v"] = pdfFallbackVertHolder{vert: entry.vert}
-	return entry.metrics, entry.vert
+	p.editor.fontMetrics[cacheKey+":v"] = pdfFallbackVertHolder{vert: vert}
+	return entry.metrics, vert
 }
 
 // pdfIsPrivateUseRune 判断Unicode码点是否位于私用区，反向映射优先选用标准码点
@@ -1540,12 +1586,86 @@ func pdfSimpleFontWidthScales(font *pdfgo.Font, glyphs []pdfgo.Glyph, metrics Fo
 			continue
 		}
 		ratio := glyph.Width / adv
-		if math.Abs(ratio-1) > 0.05 && ratio >= 0.05 && ratio <= 20 {
+		if math.Abs(ratio-1) > 0.005 && ratio >= 0.05 && ratio <= 20 {
 			scales[i] = ratio
 			changed = true
 		}
 	}
 	return scales, changed
+}
+
+// pdfClipsIntersectionBox 计算所有几何裁剪路径在OFD页面坐标下的保守外接框交集
+// 入参: clips PDF裁剪路径序列, matrix PDF到OFD毫米的页面矩阵
+// 返回: Box 保守裁剪交集矩形, bool 是否存在有效几何裁剪, bool 裁剪交集是否为空
+func pdfClipsIntersectionBox(clips []pdfgo.Path, matrix pdfgo.Matrix) (Box, bool, bool) {
+	hasClip := false
+	var interMinX, interMinY, interMaxX, interMaxY float64
+	for _, clip := range clips {
+		if len(clip.Text) != 0 {
+			continue
+		}
+		if len(clip.Segments) == 0 {
+			return Box{}, true, true
+		}
+		minX, minY := math.Inf(1), math.Inf(1)
+		maxX, maxY := math.Inf(-1), math.Inf(-1)
+		hasPts := false
+		for _, seg := range clip.Segments {
+			for _, pt := range seg.Points {
+				mp := matrix.Apply(pt)
+				if !finite(mp.X) || !finite(mp.Y) {
+					return Box{}, false, false
+				}
+				if mp.X < minX {
+					minX = mp.X
+				}
+				if mp.X > maxX {
+					maxX = mp.X
+				}
+				if mp.Y < minY {
+					minY = mp.Y
+				}
+				if mp.Y > maxY {
+					maxY = mp.Y
+				}
+				hasPts = true
+			}
+		}
+		if !hasPts || maxX <= minX || maxY <= minY {
+			return Box{}, true, true
+		}
+		if !hasClip {
+			interMinX, interMinY, interMaxX, interMaxY = minX, minY, maxX, maxY
+			hasClip = true
+		} else {
+			if minX > interMinX {
+				interMinX = minX
+			}
+			if minY > interMinY {
+				interMinY = minY
+			}
+			if maxX < interMaxX {
+				interMaxX = maxX
+			}
+			if maxY < interMaxY {
+				interMaxY = maxY
+			}
+			if interMaxX <= interMinX || interMaxY <= interMinY {
+				return Box{}, true, true
+			}
+		}
+	}
+	if !hasClip {
+		return Box{}, false, false
+	}
+	return Box{X: interMinX, Y: interMinY, W: interMaxX - interMinX, H: interMaxY - interMinY}, true, false
+}
+
+// pdfBoxIntersectsClip 判断矩形边界与裁剪外接框在容差内是否相交
+// 入参: box 对象外接框, clip 裁剪交集框, eps 浮点边界容差
+// 返回: bool 是否相交
+func pdfBoxIntersectsClip(box, clip Box, eps float64) bool {
+	return box.X+box.W > clip.X-eps && box.X < clip.X+clip.W+eps && box.Y+box.H > clip.Y-eps && box.Y < clip.Y+clip.H+eps
 }
 
 // text 保留字形及逐字基线，外部字体优先复用同名内嵌资源
@@ -1710,7 +1830,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	}
 	fill, stroke, visible := paintMode == 0 || paintMode == 2, paintMode == 1 || paintMode == 2, true
 	if !embedded && !skipSplit && !font.Vertical && font.MissingWidths && len(mark.Glyphs) > 0 && len(mark.Positions) == len(mark.Glyphs) {
-		fbMetrics, _ := p.fallbackExternalFont(id)
+		fbMetrics := p.fallbackExternalFontMetrics(id)
 		glyphs := slices.Clone(mark.Glyphs)
 		positions := slices.Clone(mark.Positions)
 		extraX := 0.0
@@ -1920,12 +2040,12 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				}
 			}
 		} else if !font.Vertical && mark.Clip == nil {
-			fbMetrics, _ := p.fallbackExternalFont(id)
+			fbMetrics := p.fallbackExternalFontMetrics(id)
 			if scales, changed := pdfSimpleFontWidthScales(font, mark.Glyphs, fbMetrics); changed {
 				same := true
 				firstScale := scales[0]
 				for i := 1; i < len(scales); i++ {
-					if math.Abs(scales[i]-firstScale) > 1e-4 {
+					if math.Abs(scales[i]-firstScale) > 0.005 {
 						same = false
 						break
 					}
@@ -1935,7 +2055,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				} else {
 					for s := 0; s < len(mark.Glyphs); {
 						e := s + 1
-						for e < len(mark.Glyphs) && math.Abs(scales[e]-scales[s]) <= 1e-4 {
+						for e < len(mark.Glyphs) && math.Abs(scales[e]-scales[s]) <= 0.005 {
 							e++
 						}
 						sub := mark
@@ -2035,10 +2155,22 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			object.CGTransform = make([]CGTransform, 0, len(mark.Glyphs))
 		}
 	}
+	var clipBounds Box
+	hasClipBounds, emptyClip := false, false
+	if mark.Clip == nil && len(mark.Style.Clips) > 0 {
+		clipBounds, hasClipBounds, emptyClip = pdfClipsIntersectionBox(mark.Style.Clips, p.matrix)
+		if emptyClip {
+			return nil
+		}
+	}
+	var glyphBoxes []Box
+	if hasClipBounds && mark.Replacement == nil && !mergeEmptyCluster && len(mark.Glyphs) > 1 {
+		glyphBoxes = make([]Box, len(mark.Glyphs))
+	}
 	position := 0
 	var extMetrics FontMetrics
 	if !embedded && !outlineDraw {
-		extMetrics, _ = p.fallbackExternalFont(id)
+		extMetrics = p.fallbackExternalFontMetrics(id)
 	}
 	for n, glyph := range mark.Glyphs {
 		if err := p.ctx.Err(); err != nil {
@@ -2116,10 +2248,14 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		} else {
 			escaped := escapeOFDText(glyph.Text)
 			count := utf8.RuneCountInString(glyph.Text)
-			hasTransform := embedded || undefined
+			hasTransform := undefined || count != 1 || (embedded && gid == 0)
+			if !hasTransform && embedded {
+				r, _ := utf8.DecodeRuneInString(glyph.Text)
+				hasTransform = metrics.GlyphIndex(r) != gid
+			}
 			if mark.Replacement != nil {
 				object.TextCode = append(object.TextCode, TextCode{X: pdfNumbers(itemX), Y: pdfNumbers(itemY), Value: escaped})
-				if hasTransform {
+				if embedded || hasTransform {
 					object.CGTransform = append(object.CGTransform, CGTransform{CodePosition: position, CodeCount: count, GlyphCount: 1, Glyphs: strconv.Itoa(int(gid))})
 				}
 			} else if len(pendingEmpty) > 0 {
@@ -2179,8 +2315,16 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 					}
 				}
 			}
+			var glyphExtent pdfPointBounds
 			for _, point := range []pdfgo.Point{{X: bounds.X, Y: bounds.Y}, {X: bounds.X + bounds.W, Y: bounds.Y}, {X: bounds.X, Y: bounds.Y + bounds.H}, {X: bounds.X + bounds.W, Y: bounds.Y + bounds.H}} {
-				extent.add(m.Apply(pdfgo.Point{X: origin.X*unit + point.X*mark.HorizontalScale*widthScale, Y: -origin.Y*unit + point.Y}))
+				pt := m.Apply(pdfgo.Point{X: origin.X*unit + point.X*mark.HorizontalScale*widthScale, Y: -origin.Y*unit + point.Y})
+				extent.add(pt)
+				if glyphBoxes != nil {
+					glyphExtent.add(pt)
+				}
+			}
+			if glyphBoxes != nil {
+				glyphBoxes[n] = glyphExtent.box()
 			}
 			if outlineDraw {
 				matrix := mark.Matrix.Mul(pdfgo.Matrix{mark.HorizontalScale * widthScale / unit, 0, 0, -1 / unit, origin.X, origin.Y})
@@ -2229,8 +2373,16 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 					bounds = Box{X: b.XMin / 1000 * object.Size * mark.HorizontalScale, Y: -b.YMax / 1000 * object.Size, W: (b.XMax - b.XMin) / 1000 * object.Size * mark.HorizontalScale, H: (b.YMax - b.YMin) / 1000 * object.Size}
 				}
 			}
+			var glyphExtent pdfPointBounds
 			for _, point := range []pdfgo.Point{{X: bounds.X, Y: bounds.Y}, {X: bounds.X + bounds.W, Y: bounds.Y}, {X: bounds.X, Y: bounds.Y + bounds.H}, {X: bounds.X + bounds.W, Y: bounds.Y + bounds.H}} {
-				extent.add(m.Apply(pdfgo.Point{X: origin.X*unit + point.X, Y: -origin.Y*unit + point.Y}))
+				pt := m.Apply(pdfgo.Point{X: origin.X*unit + point.X, Y: -origin.Y*unit + point.Y})
+				extent.add(pt)
+				if glyphBoxes != nil {
+					glyphExtent.add(pt)
+				}
+			}
+			if glyphBoxes != nil {
+				glyphBoxes[n] = glyphExtent.box()
 			}
 		}
 	}
@@ -2240,6 +2392,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		pdfCompactTextRuns(&object, items)
 	}
 	box := extent.box()
+	strokeMargin := 0.0
 	if stroke && !outlineStroke {
 		strokeMatrix := mark.StrokeMatrix
 		if strokeMatrix == (pdfgo.Matrix{}) {
@@ -2258,6 +2411,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		if mark.Style.LineWidth == 0 {
 			margin = math.Max(margin, 0.25)
 		}
+		strokeMargin = margin
 		box = Box{X: box.X - margin, Y: box.Y - margin, W: box.W + 2*margin, H: box.H + 2*margin}
 		object.LineWidth = lineWidth / scale
 		object.LineWidthSet = object.LineWidth == 0
@@ -2269,6 +2423,43 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			object.DashPattern = pdfDashPattern(mark.Style.Dash, strokeScale)
 			phase := mark.Style.DashPhase * strokeScale
 			object.DashOffset = &phase
+		}
+	}
+	if hasClipBounds && mark.Clip == nil {
+		if !pdfBoxIntersectsClip(box, clipBounds, 1e-4) {
+			return nil
+		}
+		if glyphBoxes != nil {
+			clippedOut := 0
+			for i := range glyphBoxes {
+				gb := glyphBoxes[i]
+				if strokeMargin > 0 {
+					gb = Box{X: gb.X - strokeMargin, Y: gb.Y - strokeMargin, W: gb.W + 2*strokeMargin, H: gb.H + 2*strokeMargin}
+				}
+				if !pdfBoxIntersectsClip(gb, clipBounds, 1e-4) {
+					clippedOut++
+				}
+			}
+			if clippedOut == len(glyphBoxes) {
+				return nil
+			}
+			if clippedOut > 0 {
+				keptGlyphs := make([]pdfgo.Glyph, 0, len(mark.Glyphs)-clippedOut)
+				keptPositions := make([]pdfgo.Point, 0, len(mark.Positions)-clippedOut)
+				for i := range glyphBoxes {
+					gb := glyphBoxes[i]
+					if strokeMargin > 0 {
+						gb = Box{X: gb.X - strokeMargin, Y: gb.Y - strokeMargin, W: gb.W + 2*strokeMargin, H: gb.H + 2*strokeMargin}
+					}
+					if pdfBoxIntersectsClip(gb, clipBounds, 1e-4) {
+						keptGlyphs = append(keptGlyphs, mark.Glyphs[i])
+						keptPositions = append(keptPositions, mark.Positions[i])
+					}
+				}
+				filtered := mark
+				filtered.Glyphs, filtered.Positions = keptGlyphs, keptPositions
+				return p.textRender(filtered, widthScale, true, forceOutlineFill, verticalRotateText)
+			}
 		}
 	}
 	object.Boundary = pdfBoundary(box)
@@ -2330,7 +2521,10 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		if matrix == (pdfgo.Matrix{}) {
 			matrix = pdfgo.Identity()
 		}
-		if outlineStroke && !fill && !forceOutlineFill && mark.Clip == nil && len(glyphPaths) > 1 {
+		strokePaint := mark.Style.Stroke
+		canMergeStroke := outlineStroke && !fill && !forceOutlineFill && !verticalFallbackOutline && mark.Clip == nil && len(glyphPaths) > 1 &&
+			strokePaint.Alpha >= 1 && strokePaint.Axial == nil && strokePaint.Radial == nil && strokePaint.Function == nil && strokePaint.Mesh == nil && strokePaint.Tiling == nil && strokePaint.Shading == nil
+		if canMergeStroke {
 			totalSegs := 0
 			for _, path := range glyphPaths {
 				totalSegs += len(path.Segments)

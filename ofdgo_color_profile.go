@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -33,8 +34,13 @@ type colorProfileKey struct {
 // colorProfile 保存包内配置的不可变解析结果，不跨阅读器或文档共享
 type colorProfile struct {
 	space *pdfgo.ColorSpace
+	conv  pdfgo.ColorConverter
+	ready bool
 	err   error
 }
+
+// ofdDeviceRGBSpace 保存包级只读DeviceRGB目标颜色空间
+var ofdDeviceRGBSpace = &pdfgo.ColorSpace{Model: "DeviceRGB"}
 
 // parseColorProfile 验证OFD模型与ICC源模型一致，不以设备色替代声明的配置
 // 入参: kind OFD颜色模型, data ICC文件
@@ -44,11 +50,16 @@ func parseColorProfile(kind string, data []byte) (*colorProfile, error) {
 	if len(data) < 132 || model == "" || string(data[16:20]) != model {
 		return nil, fmt.Errorf("ICC source model does not match OFD color space %q", kind)
 	}
-	space, err := pdfgo.NewICCColorSpace(data)
+	space, err := baseimage.CachedICCColorSpace(data)
 	if err != nil {
 		return nil, err
 	}
-	return &colorProfile{space: space}, nil
+	prof := &colorProfile{space: space}
+	if conv, convErr := ofdDeviceRGBSpace.PrepareConversion(space, space.DefaultIntent(), pdfgo.ColorConversion{}); convErr == nil {
+		prof.conv = conv
+		prof.ready = true
+	}
+	return prof, nil
 }
 
 // displayColor 按源模型及配置转换显示颜色，保持源分量精度
@@ -82,6 +93,10 @@ func profileColor(rgb [3]float64, alpha float64) color.RGBA {
 // 入参: values 源分量
 // 返回: [3]float64 sRGB分量, error 变换错误
 func (p *colorProfile) srgb(values [4]float64) ([3]float64, error) {
+	if p.ready {
+		out, err := p.conv.Convert(values[:p.space.Components()])
+		return [3]float64{out[0], out[1], out[2]}, err
+	}
 	return p.space.SRGB(values[:p.space.Components()], p.space.DefaultIntent())
 }
 

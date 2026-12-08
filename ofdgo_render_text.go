@@ -19,7 +19,10 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
+	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
@@ -65,6 +68,12 @@ type glyphOutlineKey struct {
 	bold   bool
 }
 
+// directGlyphRun 保存直录模式下可直接提交给gfxgo.Recorder.DrawGlyphRun的字形运行与裁剪
+type directGlyphRun struct {
+	run  gfxgo.GlyphRun
+	clip *GeometryPath
+}
+
 // renderObjectMatrix 统一边界、局部变换与父变换的组合顺序
 // 入参: boundary 对象边界, local 局部矩阵, state 继承状态
 // 返回: Matrix 页面矩阵, Matrix 不含边界平移的组合矩阵
@@ -107,11 +116,48 @@ func sfntTablesItalic(tables map[string][]byte) bool {
 	return false
 }
 
+// asSFNTFontMetrics 识别内置只读并发安全的SFNT字体度量实现
+// 入参: metrics 字体度量接口
+// 返回: sfntFontMetrics 内置字体度量值, bool 是否匹配
+func asSFNTFontMetrics(metrics FontMetrics) (sfntFontMetrics, bool) {
+	switch m := metrics.(type) {
+	case sfntFontMetrics:
+		return m, m.SFNT != nil
+	case *sfntFontMetrics:
+		if m != nil && m.SFNT != nil {
+			return *m, true
+		}
+	}
+	return sfntFontMetrics{}, false
+}
+
+// directGlyphFontID 根据字体SHA-256摘要、字号与伪粗体状态生成稳定的非零字形缓存字体编号
+// 入参: digest 字体数据SHA-256摘要, size 毫米字号, bold 是否伪粗体
+// 返回: uint64 字体缓存编号, uint32 字形标志位
+func directGlyphFontID(digest [32]byte, size float64, bold bool) (uint64, uint32) {
+	id := binary.LittleEndian.Uint64(digest[0:8]) ^ binary.LittleEndian.Uint64(digest[8:16]) ^ binary.LittleEndian.Uint64(digest[16:24]) ^ binary.LittleEndian.Uint64(digest[24:32])
+	var flags uint32
+	if bold {
+		flags = 1
+		bits := math.Float64bits(size)
+		bits ^= bits >> 30
+		bits *= 0xbf58476d1ce4e5b9
+		bits ^= bits >> 27
+		bits *= 0x94d049bb133111eb
+		bits ^= bits >> 31
+		id ^= bits
+	}
+	if id == 0 {
+		id = 1
+	}
+	return id, flags
+}
+
 // preparedFontBold 读取已准备字体的OpenType表以判定字库本身是否为粗体
 // 入参: prepared 已准备字体, metrics 字体度量
 // 返回: bool 字体本身是否为粗体
 func preparedFontBold(prepared *PreparedFont, metrics FontMetrics) bool {
-	if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
+	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
 		return sfntTablesBold(sfnt.Tables)
 	}
 	if prepared == nil || len(prepared.Data) == 0 {
@@ -128,7 +174,7 @@ func preparedFontBold(prepared *PreparedFont, metrics FontMetrics) bool {
 // 入参: prepared 已准备字体, metrics 字体度量
 // 返回: bool 字体本身是否为斜体
 func preparedFontItalic(prepared *PreparedFont, metrics FontMetrics) bool {
-	if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
+	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
 		return sfntTablesItalic(sfnt.Tables)
 	}
 	if prepared == nil || len(prepared.Data) == 0 {
@@ -139,6 +185,264 @@ func preparedFontItalic(prepared *PreparedFont, metrics FontMetrics) bool {
 		return false
 	}
 	return sfntTablesItalic(tables)
+}
+
+// directGlyphOutlineFunc 构造不捕获Renderer的线程安全字形局部轮廓回调供gfxgo字形缓存按需调用
+// 入参: sfnt 内置SFNT字体度量, digest 字体摘要, outlineSize 提取字号, bold 是否伪粗体, outlines 共享字形轮廓缓存
+// 返回: gfxgo.GlyphOutlineFunc 局部轮廓回调
+func directGlyphOutlineFunc(sfnt sfntFontMetrics, digest [32]byte, outlineSize float64, bold bool, outlines *renderCache[glyphOutlineKey, GeometryPath]) gfxgo.GlyphOutlineFunc {
+	return func(gid uint32) (gfxgo.Path, bool) {
+		if gid > math.MaxUint16 {
+			return gfxgo.Path{}, false
+		}
+		g16 := uint16(gid)
+		key := glyphOutlineKey{digest: digest, glyph: g16, size: outlineSize, bold: bold}
+		if outlines != nil {
+			if cached, ok := outlines.get(key); ok {
+				if len(cached) == 0 {
+					return gfxgo.Path{}, false
+				}
+				p, err := geometryPathToGfxPath(nil, geometryClose(cached))
+				return p, err == nil && !p.Empty()
+			}
+		}
+		var path GeometryPath
+		var err error
+		if bold {
+			baseKey := glyphOutlineKey{digest: digest, glyph: g16, size: outlineSize}
+			hasBase := false
+			if outlines != nil {
+				if base, ok := outlines.get(baseKey); ok {
+					path = base
+					hasBase = true
+				}
+			}
+			if !hasBase {
+				path, err = sfnt.GlyphOutline(g16, outlineSize)
+				if err != nil {
+					return gfxgo.Path{}, false
+				}
+				if outlines != nil {
+					outlines.put(baseKey, path, len(path)*96+128)
+				}
+			}
+			if len(path) > 0 {
+				path, err = gfxBoldGlyphPath(path, outlineSize*0.04)
+				if err != nil {
+					return gfxgo.Path{}, false
+				}
+			}
+		} else {
+			path, err = sfnt.GlyphOutline(g16, outlineSize)
+			if err != nil {
+				return gfxgo.Path{}, false
+			}
+		}
+		if outlines != nil {
+			outlines.put(key, path, len(path)*96+128)
+		}
+		if len(path) == 0 {
+			return gfxgo.Path{}, false
+		}
+		p, err := geometryPathToGfxPath(nil, geometryClose(path))
+		return p, err == nil && !p.Empty()
+	}
+}
+
+// prepareDirectGlyphRun 为直录模式下的实色文字快速构建gfxgo.GlyphRun，免除逐字轮廓解析与路径变换
+// 入参: object 文字对象, state 继承状态
+// 返回: directGlyphRun 定位字形运行, bool 是否命中直录字形缓存通道, error 字体或几何错误
+func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState) (directGlyphRun, bool, error) {
+	if state.Hidden || object.Visible != nil && !*object.Visible {
+		return directGlyphRun{}, true, nil
+	}
+	if state.Clip != nil && len(*state.Clip) == 0 {
+		return directGlyphRun{}, true, nil
+	}
+	size := object.Size
+	if !finite(size) || size <= 0 {
+		size = 3.5
+	}
+	local := NewMatrix(object.CTM)
+	matrix, linear := renderObjectMatrix(object.Boundary, local, state)
+	clip, err := r.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	if err != nil {
+		return directGlyphRun{}, false, err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return directGlyphRun{}, true, nil
+	}
+	horizontal := object.HScale
+	if !finite(horizontal) || horizontal <= 0 {
+		horizontal = 1
+	}
+	id := object.Font
+	prepared, err := r.prepareFontNative(id)
+	if err != nil {
+		return directGlyphRun{}, false, err
+	}
+	if len(prepared.Data) == 0 {
+		return directGlyphRun{}, true, nil
+	}
+	metrics, err := r.preparedMetrics(prepared)
+	if err != nil {
+		return directGlyphRun{}, false, err
+	}
+	sfnt, ok := asSFNTFontMetrics(metrics)
+	if !ok || prepared.digest == ([32]byte{}) {
+		return directGlyphRun{}, false, nil
+	}
+	weight := object.Weight
+	italic := object.Italic
+	bold := weight >= 700
+	if definition := r.fontDefinition(id); definition != nil {
+		if bold && basefont.NoSyntheticBold(definition.FontName, definition.FamilyName) {
+			bold = false
+		}
+		if definition.Bold {
+			bold = true
+		}
+		if definition.Italic {
+			italic = true
+		}
+	}
+	if bold && sfntTablesBold(sfnt.Tables) {
+		bold = false
+	}
+	if italic && sfntTablesItalic(sfnt.Tables) {
+		italic = false
+	}
+	ascent, descent, _ := sfnt.VerticalMetrics()
+	upem := max(float64(sfnt.UnitsPerEm()), 1)
+	unit := size / upem
+	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
+	transforms := r.textObjectGlyphTransforms(id, object)
+	angle := float64(object.CharDirection) * math.Pi / 180
+	rotate := Matrix{a: math.Cos(angle), b: math.Sin(angle), c: -math.Sin(angle), d: math.Cos(angle)}
+	glyphMat := Matrix{a: linear.a, b: linear.b, c: linear.c, d: linear.d}.Multiply(rotate).Multiply(Matrix{a: horizontal, d: 1})
+	if italic {
+		glyphMat = glyphMat.Multiply(Matrix{a: 1, c: -0.3, d: 1})
+	}
+	outlineSize := 1.0
+	fontMat := gfxgo.Affine(glyphMat.a*size, glyphMat.b*size, glyphMat.c*size, glyphMat.d*size, 0, 0)
+	if bold {
+		outlineSize = size
+		fontMat = gfxgo.Affine(glyphMat.a, glyphMat.b, glyphMat.c, glyphMat.d, 0, 0)
+	}
+	if !finite(fontMat[0]) || !finite(fontMat[1]) || !finite(fontMat[3]) || !finite(fontMat[4]) {
+		return directGlyphRun{}, false, nil
+	}
+	numGlyphs := sfnt.NumGlyphs()
+	totalEst := 0
+	for _, code := range object.TextCode {
+		totalEst += len(code.Value)
+	}
+	items := make([]gfxgo.GlyphItem, 0, min(totalEst, 256))
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	codeOffset := 0
+	for _, code := range object.TextCode {
+		runes := textCodeRunes(code.Value)
+		var idBuf [64]uint16
+		var ids []uint16
+		if code.Index == "" && len(transforms) == 0 {
+			if len(runes) <= len(idBuf) {
+				ids = idBuf[:len(runes)]
+			} else {
+				ids = make([]uint16, len(runes))
+			}
+			for i, ch := range runes {
+				ids[i] = sfnt.GlyphIndex(ch)
+			}
+		} else {
+			var glyphs []textGlyph
+			if code.Index != "" {
+				glyphs = r.parseIndexGlyphs(code.Index, id)
+			} else {
+				glyphs = textCodeGlyphs(runes, transforms, codeOffset)
+			}
+			if len(glyphs) <= len(idBuf) {
+				ids = idBuf[:len(glyphs)]
+			} else {
+				ids = make([]uint16, len(glyphs))
+			}
+			for i, glyph := range glyphs {
+				if glyph.GlyphID > math.MaxUint16 || glyph.GlyphID < 0 && glyph.Text == "" {
+					return directGlyphRun{}, false, fmt.Errorf("invalid glyph index %d", glyph.GlyphID)
+				}
+				gid := uint16(glyph.GlyphID)
+				if glyph.GlyphID < 0 {
+					characters := []rune(glyph.Text)
+					gid = sfnt.GlyphIndex(characters[0])
+				}
+				ids[i] = gid
+			}
+		}
+		positioner := NewTextPositioner(code, object.ReadDirection)
+		for i, gid := range ids {
+			if i&63 == 0 && r.pageContext != nil {
+				if err := r.pageContext.Err(); err != nil {
+					return directGlyphRun{}, false, err
+				}
+			}
+			if gid >= numGlyphs {
+				return directGlyphRun{}, false, fmt.Errorf("invalid glyph or size")
+			}
+			origin := positioner.Next()
+			x, y := matrix.Transform(origin.X, origin.Y)
+			if !finite(x) || !finite(y) {
+				return directGlyphRun{}, false, nil
+			}
+			if x < minX {
+				minX = x
+			}
+			if x > maxX {
+				maxX = x
+			}
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+			items = append(items, gfxgo.GlyphItem{GID: uint32(gid), X: x, Y: y})
+		}
+		codeOffset += len(runes)
+	}
+	if len(items) == 0 {
+		return directGlyphRun{clip: clip}, true, nil
+	}
+	asc := max(float64(ascent)*unit, size)
+	desc := max(float64(descent)*unit, size*0.5)
+	padBox := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d}.TransformBox(Box{
+		X: -size * 1.5,
+		Y: -asc * 1.5,
+		W: size * 3.5,
+		H: (asc + desc) * 1.5,
+	})
+	fontID, flags := directGlyphFontID(prepared.digest, size, bold)
+	bounds := gfxgo.Rect{
+		Min: gfxgo.Pt(minX+padBox.X, minY+padBox.Y),
+		Max: gfxgo.Pt(maxX+padBox.X+padBox.W, maxY+padBox.Y+padBox.H),
+	}
+	if bounds.Empty() {
+		bounds = gfxgo.Rect{
+			Min: gfxgo.Pt(minX-size, minY-size),
+			Max: gfxgo.Pt(maxX+size, maxY+size),
+		}
+	}
+	return directGlyphRun{
+		run: gfxgo.GlyphRun{
+			FontID:     fontID,
+			Glyphs:     items,
+			FontMatrix: fontMat,
+			Rule:       gfxgo.FillNonZero,
+			Flags:      flags,
+			Bounds:     bounds,
+			Outline:    directGlyphOutlineFunc(sfnt, prepared.digest, outlineSize, bold, r.glyphOutlines),
+		},
+		clip: clip,
+	}, true, nil
 }
 
 // PositionText 定位文字、字形与搜索范围，不依赖页面输出后端
@@ -247,22 +551,176 @@ func clipConvQuadByRect(quad [4]Point, rect Box) ([8]Point, int) {
 	return bufA, n
 }
 
+// filterPlaceholderRunes 剔除无Unicode映射字形注入的U+00A4伪占位字符并生成字符索引重映射表
+// 入参: rawText 原始拼接文本, object 文字对象, transforms 字形变换映射, metrics 字体度量，可为nil
+// 返回: string 过滤后的纯文本, []int 字符索引重映射表, bool 是否发生过滤
+func filterPlaceholderRunes(rawText string, object TextObject, transforms map[int]textGlyphTransform, metrics FontMetrics) (string, []int, bool) {
+	if !strings.ContainsRune(rawText, '\u00a4') {
+		return rawText, nil, false
+	}
+	hasMetrics := metrics != nil
+	var currencyGID uint16
+	if hasMetrics {
+		currencyGID = metrics.GlyphIndex('\u00a4')
+	}
+	isPlaceholder := func(codePos int) bool {
+		for start, tr := range transforms {
+			count := tr.CodeCount
+			if count <= 0 {
+				count = 1
+			}
+			if codePos >= start && codePos < start+count {
+				if !hasMetrics || currencyGID == 0 {
+					return true
+				}
+				return len(tr.Glyphs) != 1 || tr.Glyphs[0].GlyphID != int(currencyGID)
+			}
+		}
+		return hasMetrics && currencyGID == 0
+	}
+	lines := newTextLineScanner(object)
+	rawRunes := []rune(rawText)
+	remap := make([]int, len(rawRunes)+1)
+	var b strings.Builder
+	b.Grow(len(rawText))
+	rawIdx, outIdx, codeOffset := 0, 0, 0
+	hasNonBreak := false
+	for _, code := range object.TextCode {
+		if lines.next(code) {
+			if rawIdx < len(rawRunes) {
+				remap[rawIdx] = outIdx
+				b.WriteByte('\n')
+				rawIdx++
+				outIdx++
+			}
+		}
+		if code.Index != "" {
+			if rawIdx < len(rawRunes) {
+				remap[rawIdx] = outIdx
+				b.WriteRune('\uFFFC')
+				rawIdx++
+				outIdx++
+				hasNonBreak = true
+			}
+			codeOffset += len(textCodeRunes(code.Value))
+			continue
+		}
+		runes := textCodeRunes(code.Value)
+		for i, ch := range runes {
+			if rawIdx >= len(rawRunes) {
+				break
+			}
+			remap[rawIdx] = outIdx
+			if ch == '\u00a4' && isPlaceholder(codeOffset+i) {
+				rawIdx++
+				continue
+			}
+			b.WriteRune(ch)
+			rawIdx++
+			outIdx++
+			if ch != '\n' {
+				hasNonBreak = true
+			}
+		}
+		codeOffset += len(runes)
+	}
+	for rawIdx < len(rawRunes) {
+		remap[rawIdx] = outIdx
+		ch := rawRunes[rawIdx]
+		b.WriteRune(ch)
+		rawIdx++
+		outIdx++
+		if ch != '\n' {
+			hasNonBreak = true
+		}
+	}
+	remap[len(rawRunes)] = outIdx
+	if outIdx == len(rawRunes) {
+		return rawText, nil, false
+	}
+	if !hasNonBreak {
+		clear(remap)
+		return "", remap, true
+	}
+	return b.String(), remap, true
+}
+
+// boxHasNonPositiveSize 零分配快检OFD Boundary矩形宽高是否非正，非标准格式时回退ParseBox判定
+// 入参: boundary 矩形边界属性字符串
+// 返回: bool 是否合法且宽或高小于等于0
+func boxHasNonPositiveSize(boundary string) bool {
+	end := len(boundary)
+	for end > 0 && (boundary[end-1] == ' ' || boundary[end-1] == '\t' || boundary[end-1] == '\r' || boundary[end-1] == '\n') {
+		end--
+	}
+	if end == 0 {
+		return false
+	}
+	hStart := end
+	for hStart > 0 && boundary[hStart-1] != ' ' && boundary[hStart-1] != '\t' && boundary[hStart-1] != '\r' && boundary[hStart-1] != '\n' {
+		hStart--
+	}
+	hStr := boundary[hStart:end]
+	wEnd := hStart
+	for wEnd > 0 && (boundary[wEnd-1] == ' ' || boundary[wEnd-1] == '\t' || boundary[wEnd-1] == '\r' || boundary[wEnd-1] == '\n') {
+		wEnd--
+	}
+	if wEnd == 0 {
+		return false
+	}
+	wStart := wEnd
+	for wStart > 0 && boundary[wStart-1] != ' ' && boundary[wStart-1] != '\t' && boundary[wStart-1] != '\r' && boundary[wStart-1] != '\n' {
+		wStart--
+	}
+	wStr := boundary[wStart:wEnd]
+	isSimplePositive := func(s string) bool {
+		if len(s) == 0 {
+			return false
+		}
+		hasNonZero := false
+		seenDot := false
+		for i := range len(s) {
+			c := s[i]
+			if c >= '1' && c <= '9' {
+				hasNonZero = true
+			} else if c == '0' {
+			} else if c == '.' && !seenDot {
+				seenDot = true
+			} else {
+				return false
+			}
+		}
+		return hasNonZero
+	}
+	if isSimplePositive(wStr) && isSimplePositive(hStr) {
+		return false
+	}
+	box, err := ParseBox(boundary)
+	return err == nil && (box.W <= 0 || box.H <= 0)
+}
+
 // positionText 提取原文，按需计算字形轮廓与搜索范围
 // 入参: object 文字对象, state 继承状态, mode 定位模式
 // 返回: *PositionedText 定位结果, error 字体或几何错误
 func (r *Renderer) positionText(object TextObject, state RenderState, mode textPositionMode) (*PositionedText, error) {
+	result := &PositionedText{}
+	if state.Hidden || object.Visible != nil && !*object.Visible {
+		return result, nil
+	}
+	if state.Clip != nil && len(*state.Clip) == 0 {
+		return result, nil
+	}
 	size := object.Size
 	if !finite(size) || size <= 0 {
 		size = 3.5
 	}
 	effectiveObj := object
 	effectiveObj.Size = size
-	result := &PositionedText{}
 	if mode == textPosContentOnly {
-		if state.Hidden || object.Visible != nil && !*object.Visible {
-			result.Run = TextRun{ID: object.ID, Text: effectiveObj.Text()}
+		if object.Boundary != "" && boxHasNonPositiveSize(object.Boundary) {
 			return result, nil
 		}
+		var metrics FontMetrics
 		if len(object.TextCode) > 1 && object.ReadDirection == 0 && object.CharDirection == 0 {
 			if object.TextCode[0].Y == "" {
 				prepared, err := r.prepareFontNative(object.Font)
@@ -270,7 +728,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 					return nil, err
 				}
 				if len(prepared.Data) > 0 {
-					metrics, err := r.preparedMetrics(prepared)
+					metrics, err = r.preparedMetrics(prepared)
 					if err != nil {
 						return nil, err
 					}
@@ -282,20 +740,23 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				effectiveObj.TextCode = textCodeOrigins(object.TextCode, 0)
 			}
 		}
-		result.Run = TextRun{ID: object.ID, Text: effectiveObj.Text()}
+		rawText := effectiveObj.Text()
+		if strings.ContainsRune(rawText, '\u00a4') {
+			if metrics == nil {
+				if prepared, err := r.prepareFontNative(object.Font); err == nil && len(prepared.Data) > 0 {
+					metrics, _ = r.preparedMetrics(prepared)
+				}
+			}
+			transforms := r.textObjectGlyphTransforms(object.Font, effectiveObj)
+			rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, transforms, metrics)
+		}
+		if rawText != "" {
+			result.Run = TextRun{ID: object.ID, Text: rawText}
+		}
 		return result, nil
 	}
 	needMetrics := mode == textPosFull || mode == textPosMetricsOnly
 	needGlyphs := mode == textPosFull || mode == textPosGlyphsOnly
-	if mode != textPosGlyphsOnly {
-		result.Run = TextRun{ID: object.ID, Text: effectiveObj.Text()}
-		if needMetrics {
-			result.Run.Boxes = make([]Box, len([]rune(result.Run.Text)))
-		}
-	}
-	if state.Hidden || object.Visible != nil && !*object.Visible {
-		return result, nil
-	}
 	geometry, err := r.Geometry()
 	if err != nil {
 		return nil, err
@@ -307,6 +768,9 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	if err != nil {
 		return nil, err
 	}
+	if result.Clip != nil && len(*result.Clip) == 0 {
+		return result, nil
+	}
 	horizontal := object.HScale
 	if !finite(horizontal) || horizontal <= 0 {
 		horizontal = 1
@@ -317,7 +781,20 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		return nil, err
 	}
 	if len(prepared.Data) == 0 {
-		if !needMetrics {
+		if mode != textPosGlyphsOnly {
+			rawText := effectiveObj.Text()
+			if strings.ContainsRune(rawText, '\u00a4') {
+				transforms := r.textObjectGlyphTransforms(id, effectiveObj)
+				rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, transforms, nil)
+			}
+			if rawText != "" {
+				result.Run = TextRun{ID: object.ID, Text: rawText}
+				if needMetrics {
+					result.Run.Boxes = make([]Box, utf8.RuneCountInString(rawText))
+				}
+			}
+		}
+		if !needMetrics || len(result.Run.Boxes) == 0 {
 			return result, nil
 		}
 		box, _ := ParseBox(object.Boundary)
@@ -365,14 +842,18 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	}
 	ascent, descent, _ := metrics.VerticalMetrics()
 	unit := size / float64(metrics.UnitsPerEm())
-	origCodes := object.TextCode
-	object.TextCode = textCodeOrigins(origCodes, float64(ascent)*unit)
+	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
 	effectiveObj.TextCode = object.TextCode
-	if mode != textPosGlyphsOnly && len(object.TextCode) > 0 && &object.TextCode[0] != &origCodes[0] {
-		if text := effectiveObj.Text(); text != result.Run.Text {
-			result.Run.Text = text
+	transforms := r.textObjectGlyphTransforms(id, object)
+	var runeRemap []int
+	if mode != textPosGlyphsOnly {
+		rawText := effectiveObj.Text()
+		filteredText, remap, _ := filterPlaceholderRunes(rawText, effectiveObj, transforms, metrics)
+		runeRemap = remap
+		if filteredText != "" {
+			result.Run = TextRun{ID: object.ID, Text: filteredText}
 			if needMetrics {
-				result.Run.Boxes = make([]Box, len([]rune(text)))
+				result.Run.Boxes = make([]Box, utf8.RuneCountInString(filteredText))
 			}
 		}
 	}
@@ -381,7 +862,6 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	case DefaultBackend, *DefaultBackend:
 		isDefaultGeom = true
 	}
-	transforms := r.textObjectGlyphTransforms(id, object)
 	codeOffset, textOffset := 0, 0
 	angle := float64(object.CharDirection) * math.Pi / 180
 	rotate := Matrix{a: math.Cos(angle), b: math.Sin(angle), c: -math.Sin(angle), d: math.Cos(angle)}
@@ -645,11 +1125,18 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 			}
 			span := spans[i]
 			startIdx, endIdx := textOffset+span[0], textOffset+span[1]
-			for j := startIdx; j < endIdx; j++ {
-				result.Run.Boxes[j] = unionTextBox(result.Run.Boxes[j], box)
+			if runeRemap != nil {
+				maxPos := len(runeRemap) - 1
+				startIdx = runeRemap[min(startIdx, maxPos)]
+				endIdx = runeRemap[min(endIdx, maxPos)]
 			}
-			if err := result.Run.addGeometrySpan(geometry, startIdx, endIdx, bounds, transform, result.Clip); err != nil {
-				return nil, err
+			if startIdx < endIdx {
+				for j := startIdx; j < endIdx && j < len(result.Run.Boxes); j++ {
+					result.Run.Boxes[j] = unionTextBox(result.Run.Boxes[j], box)
+				}
+				if err := result.Run.addGeometrySpan(geometry, startIdx, endIdx, bounds, transform, result.Clip); err != nil {
+					return nil, err
+				}
 			}
 			if needGlyphs {
 				var fontPtr *PreparedFont

@@ -32,6 +32,25 @@ type fontNameRecord struct {
 	Offset   uint16
 }
 
+// prefetchedReaderAt 复用文件头部预读缓冲以减少字体名称探测时的磁盘系统调用次数
+type prefetchedReaderAt struct {
+	base io.ReaderAt
+	head []byte
+}
+
+// ReadAt 优先从内存头部缓冲切片复制，超出预读区再回落底层随机读
+// 入参: p 目标切片, off 文件偏移
+// 返回: int 实际读取字节数, error 读取错误
+func (r *prefetchedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= 0 && off < int64(len(r.head)) {
+		avail := int64(len(r.head)) - off
+		if int64(len(p)) <= avail {
+			return copy(p, r.head[off:]), nil
+		}
+	}
+	return r.base.ReadAt(p, off)
+}
+
 // FileNames 按字体索引读取字体或集合中各项的名称
 // 入参: file 字体数据
 // 返回: [][]string 各字体名称及带样式的字体族名称
@@ -39,12 +58,15 @@ func FileNames(file io.ReaderAt) [][]string {
 	if file == nil {
 		return nil
 	}
-	var header [12]byte
-	if err := readAtFull(file, header[:], 0); err != nil {
+	var headBuf [8192]byte
+	n, err := file.ReadAt(headBuf[:], 0)
+	if n < 12 || (err != nil && err != io.EOF) {
 		return nil
 	}
+	reader := &prefetchedReaderAt{base: file, head: headBuf[:n]}
+	header := headBuf[:12]
 	if string(header[:4]) != "ttcf" {
-		return [][]string{fontFaceNames(file, 0, nil)}
+		return [][]string{fontFaceNames(reader, 0, nil)}
 	}
 	version := binary.BigEndian.Uint32(header[4:])
 	if version != 0x00010000 && version != 0x00020000 {
@@ -55,7 +77,7 @@ func FileNames(file io.ReaderAt) [][]string {
 		return nil
 	}
 	rawOffsets := make([]byte, count*4)
-	if err := readAtFull(file, rawOffsets, 12); err != nil {
+	if err := readAtFull(reader, rawOffsets, 12); err != nil {
 		return nil
 	}
 	faces := make([][]string, 0, count)
@@ -67,7 +89,7 @@ func FileNames(file io.ReaderAt) [][]string {
 			faces = append(faces, append([]string(nil), cached...))
 			continue
 		}
-		names := fontFaceNames(file, int64(faceOffset), tableCache)
+		names := fontFaceNames(reader, int64(faceOffset), tableCache)
 		faceCache[faceOffset] = names
 		faces = append(faces, append([]string(nil), names...))
 	}

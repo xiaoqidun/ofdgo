@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"image"
 	"maps"
 	"math"
 	"runtime"
@@ -111,6 +112,21 @@ type pdfImport struct {
 	targetSync        *pdfLiveReader
 	err               error
 	finished          bool
+	oneShot           bool
+}
+
+// pdfImportConfig 配置PDF内部按需选页下推与一次性导入行为
+type pdfImportConfig struct {
+	pages     []int
+	pageRange string
+	oneShot   bool
+}
+
+// pdfPreparedImageMeta 传递工作Goroutine已完成预处理的图像尺寸、格式与摘要
+type pdfPreparedImageMeta struct {
+	size     image.Point
+	format   string
+	checksum [32]byte
 }
 
 // pdfLiveReader 维护渐进PDF转换的常驻增量阅读器状态，采用写时复制兼容并发只读视图
@@ -169,6 +185,10 @@ type pdfImporter struct {
 	pageOrder               []*pdfgo.Page
 	pageIDs                 map[pdfgo.Reference]string
 	pageIndexes             map[pdfgo.Reference]int
+	selectedOnly            bool
+	sourcePages             map[pdfgo.Reference]bool
+	prunedAction            bool
+	workerImageChecksums    map[string][32]byte
 	destinationBoxes        map[pdfgo.Reference]Box
 	imageIDs                map[pdfImageKey][]pdfImageResource
 	imageContents           *renderCache[pdfImageContentKey, pdfImageContent]
@@ -193,6 +213,7 @@ type pdfImporter struct {
 	compositeCache          *pdfCompositeCache
 	compositeNodes          []pdfCompositeNode
 	compositeSpace          *pdfgo.ColorSpace
+	implicitOverprint       bool
 	compositeBackdropPage   *pdfgo.Page
 	compositeBackdropLoaded bool
 	compositeBackdropNodes  []pdfCompositeNode
@@ -214,6 +235,7 @@ type pdfImporter struct {
 	imageScaleBoost         float64
 	sharedImages            *pdfSharedImageCache
 	sharedFonts             *pdfSharedFontCache
+	sharedThreeD            *pdfSharedThreeDCache
 	formRefCounts           map[pdfgo.Reference]int
 	seenFormPages           map[pdfgo.Reference]int
 	pageSeenForms           map[pdfgo.Reference]bool
@@ -272,7 +294,9 @@ type pdfPageWorkResult struct {
 	observed            []*pdfgo.ContentSequence
 	addedResources      []editorResource
 	addedFonts          map[string]*FontResource
+	addedFontHashes     map[string][32]byte
 	addedMetrics        map[string]FontMetrics
+	addedImages         map[string]pdfPreparedImageMeta
 	addedForms          map[string]pdfFormRecord
 	optimizedImages     map[[32]byte]CompressionOptions
 	compositeSpace      *pdfgo.ColorSpace
@@ -292,6 +316,31 @@ type pdfPageWorkResult struct {
 // 入参: ctx 取消Context, input 调用方持有的输入源, options 转换选项
 // 返回: *pdfImport 增量转换会话, error 读取错误
 func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pdfImport, error) {
+	return newPDFImportWithConfig(ctx, input, options, pdfImportConfig{})
+}
+
+// importPDFForConvert 在Convert路径下按需选页下推并一次性导入PDF文档，跳过全书深拷贝与未选页转换
+// 入参: ctx 取消Context, input 随机输入源, options 导入选项, pages 零基页索引，可为nil, pageRange 一基页码表达式
+// 返回: *Editor 编辑文档, ImportReport 导入报告, bool 是否已下推完成选页, error 导入错误
+func importPDFForConvert(ctx context.Context, input *Input, options ImportOptions, pages []int, pageRange string) (*Editor, ImportReport, bool, error) {
+	hasSelection := len(pages) > 0 || strings.TrimSpace(pageRange) != ""
+	session, err := newPDFImportWithConfig(ctx, input, options, pdfImportConfig{
+		pages:     pages,
+		pageRange: pageRange,
+		oneShot:   true,
+	})
+	if err != nil {
+		return nil, ImportReport{}, hasSelection, err
+	}
+	defer session.Close()
+	editor, report, err := session.Finish(ctx)
+	return editor, report, hasSelection, err
+}
+
+// newPDFImportWithConfig 建立PDF页面索引与文档信息，支持按需选页前置校验下推与一次性模式
+// 入参: ctx 取消Context, input 调用方持有的输入源, options 转换选项, cfg 内部配置
+// 返回: *pdfImport 转换会话, error 读取或页码校验错误
+func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOptions, cfg pdfImportConfig) (*pdfImport, error) {
 	if options.Runtime == nil {
 		options.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}
@@ -340,7 +389,7 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
-	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCache(), sharedFonts: newPDFSharedFontCache()}
+	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCache(), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache()}
 	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx)}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
@@ -414,19 +463,66 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	if err := progress.report("pages", 0, 0); err != nil {
 		return nil, err
 	}
-	err = reader.WalkPages(ctx, func(index int, page *pdfgo.Page) error {
-		_, width, height := codecpdf.PageMatrix(page)
-		if _, err := editor.AddPage(width, height); err != nil {
-			return err
+	hasSelection := len(cfg.pages) > 0 || strings.TrimSpace(cfg.pageRange) != ""
+	if hasSelection {
+		var allPages []*pdfgo.Page
+		err = reader.WalkPages(ctx, func(_ int, page *pdfgo.Page) error {
+			allPages = append(allPages, page)
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		importer.pages[page.Reference] = page
-		importer.pageOrder = append(importer.pageOrder, page)
-		importer.pageIDs[page.Reference] = editor.pages[index].ID
-		importer.pageIndexes[page.Reference] = index
-		return progress.report("pages", index+1, 0)
-	})
-	if err != nil {
-		return nil, err
+		if len(allPages) == 0 {
+			return nil, fmt.Errorf("PDF contains no pages")
+		}
+		selected := cfg.pages
+		if strings.TrimSpace(cfg.pageRange) != "" {
+			selected, err = ParsePageRange(cfg.pageRange, len(allPages))
+			if err != nil {
+				return nil, err
+			}
+		}
+		indices, err := exportPageIndices(len(allPages), selected)
+		if err != nil {
+			return nil, err
+		}
+		if len(indices) < len(allPages) {
+			importer.selectedOnly = true
+			importer.sourcePages = make(map[pdfgo.Reference]bool, len(allPages))
+			for _, page := range allPages {
+				importer.sourcePages[page.Reference] = true
+			}
+		}
+		for newIdx, srcIdx := range indices {
+			page := allPages[srcIdx]
+			_, width, height := codecpdf.PageMatrix(page)
+			if _, err := editor.AddPage(width, height); err != nil {
+				return nil, err
+			}
+			importer.pages[page.Reference] = page
+			importer.pageOrder = append(importer.pageOrder, page)
+			importer.pageIDs[page.Reference] = editor.pages[newIdx].ID
+			importer.pageIndexes[page.Reference] = newIdx
+			if err := progress.report("pages", newIdx+1, len(indices)); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		err = reader.WalkPages(ctx, func(index int, page *pdfgo.Page) error {
+			_, width, height := codecpdf.PageMatrix(page)
+			if _, err := editor.AddPage(width, height); err != nil {
+				return err
+			}
+			importer.pages[page.Reference] = page
+			importer.pageOrder = append(importer.pageOrder, page)
+			importer.pageIDs[page.Reference] = editor.pages[index].ID
+			importer.pageIndexes[page.Reference] = index
+			return progress.report("pages", index+1, 0)
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(editor.pages) != 0 {
 		importer.page = -1
@@ -456,7 +552,7 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 		return nil, err
 	}
 	keep = true
-	return &pdfImport{input: input, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}}, nil
+	return &pdfImport{input: input, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}, oneShot: cfg.oneShot}, nil
 }
 
 // hashPDFObject 按确定性规范序列化PDF对象写入哈希，间接引用保留对象编号
@@ -1468,6 +1564,25 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	}
 	importer := p.importer
 	editor := importer.editor
+	if p.oneShot {
+		importer.ctx = importer.runtime.context(ctx)
+		if err := importer.promoteTemplatePages(importer.ctx); err != nil {
+			if !isPDFImportCanceled(ctx, err) {
+				p.err = err
+			}
+			return nil, ImportReport{}, fmt.Errorf("promote PDF templates: %w", err)
+		}
+		if err := importer.documentStructures(importer.ctx); err != nil {
+			if !isPDFImportCanceled(ctx, err) {
+				p.err = err
+			}
+			return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
+		}
+		p.docID = editor.Info.DocID
+		p.finished = true
+		importer.editor = nil
+		return editor, importer.report, nil
+	}
 	savedPages := cloneEditorData(editor.pages)
 	savedResources := slices.Clone(editor.resources)
 	savedMaxID := editor.maxID
@@ -2802,10 +2917,12 @@ func (p *pdfImport) finishPages(ctx context.Context) error {
 	importer.ctx = importer.runtime.context(ctx)
 	ctx = importer.ctx
 	if len(pending) >= 2 && importer.formRefCounts == nil {
-		importer.formRefCounts = importer.scanFormRefCounts(ctx)
+		formCounts, imageCounts := importer.scanResourceRefCounts(ctx)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		importer.formRefCounts = formCounts
+		importer.sharedImages.setRefCounts(imageCounts)
 	}
 	fingerprintLeaders := make(map[[32]byte]int)
 	duplicateOf := make(map[int]int)
@@ -2881,8 +2998,12 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 	if importer.sharedFonts == nil {
 		importer.sharedFonts = newPDFSharedFontCache()
 	}
+	if importer.sharedThreeD == nil {
+		importer.sharedThreeD = newPDFSharedThreeDCache()
+	}
 	sharedImages := importer.sharedImages
 	sharedFonts := importer.sharedFonts
+	sharedThreeD := importer.sharedThreeD
 	var pageMarked map[pdfgo.Reference][]pdfStructureContent
 	if importer.structureBindings != nil && len(importer.structureBindings.marked) != 0 {
 		pageMarked = make(map[pdfgo.Reference][]pdfStructureContent)
@@ -2900,7 +3021,7 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 		wg.Add(1)
 		go func(workerSlot int) {
 			defer wg.Done()
-			p.runPageWorker(workCtx, workerSlot, jobs, results, sharedImages, sharedFonts, pageMarked)
+			p.runPageWorker(workCtx, workerSlot, jobs, results, sharedImages, sharedFonts, sharedThreeD, pageMarked)
 		}(slot)
 	}
 	workerIDMaps := make([]map[string]string, workers)
@@ -3027,8 +3148,8 @@ func (p *pdfImporter) canParallelAnnotations(ctx context.Context, annotations []
 }
 
 // runPageWorker 在独立阅读器与编辑器上下文中并发执行单页PDF正文图元与独立外观注解转换
-// 入参: ctx 工作上下文, slot 工作Goroutine编号, jobs 页码任务Channel, results 结果Channel, sharedImages 共享图像编码缓存, sharedFonts 共享字体解析缓存, pageMarked 结构树标记索引
-func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
+// 入参: ctx 工作上下文, slot 工作Goroutine编号, jobs 页码任务Channel, results 结果Channel, sharedImages 共享图像编码缓存, sharedFonts 共享字体解析缓存, sharedThreeD 共享三维模型缓存, pageMarked 结构树标记索引
+func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, sharedThreeD *pdfSharedThreeDCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
 	mainImporter := p.importer
 	workerRenderer := NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
 	workerRenderer.dpi = mainImporter.renderer.dpi
@@ -3041,25 +3162,29 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 	workerEditor.fontSourcesCache = workerRenderer.fontSourcesCache
 	_, _ = workerEditor.AddPage(1, 1)
 	workerImporter := &pdfImporter{
-		runtime:       mainImporter.runtime,
-		ctx:           ctx,
-		editor:        workerEditor,
-		renderer:      workerRenderer,
-		rasterDPI:     mainImporter.rasterDPI,
-		page:          -1,
-		fontIDs:       map[*pdfgo.Font]string{},
-		fonts:         map[*pdfgo.Font]*pdfImportedFont{},
-		pages:         mainImporter.pages,
-		pageOrder:     mainImporter.pageOrder,
-		pageIDs:       mainImporter.pageIDs,
-		pageIndexes:   mainImporter.pageIndexes,
-		compression:   mainImporter.compression,
-		imageWorkers:  1,
-		sharedImages:  sharedImages,
-		sharedFonts:   sharedFonts,
-		formRefCounts: mainImporter.formRefCounts,
-		recordForms:   true,
-		formRecords:   make(map[string]pdfFormRecord),
+		runtime:              mainImporter.runtime,
+		ctx:                  ctx,
+		editor:               workerEditor,
+		renderer:             workerRenderer,
+		rasterDPI:            mainImporter.rasterDPI,
+		page:                 -1,
+		fontIDs:              map[*pdfgo.Font]string{},
+		fonts:                map[*pdfgo.Font]*pdfImportedFont{},
+		pages:                mainImporter.pages,
+		pageOrder:            mainImporter.pageOrder,
+		pageIDs:              mainImporter.pageIDs,
+		pageIndexes:          mainImporter.pageIndexes,
+		selectedOnly:         mainImporter.selectedOnly,
+		sourcePages:          mainImporter.sourcePages,
+		workerImageChecksums: make(map[string][32]byte),
+		compression:          mainImporter.compression,
+		imageWorkers:         1,
+		sharedImages:         sharedImages,
+		sharedFonts:          sharedFonts,
+		sharedThreeD:         sharedThreeD,
+		formRefCounts:        mainImporter.formRefCounts,
+		recordForms:          true,
+		formRecords:          make(map[string]pdfFormRecord),
 	}
 	var workerWarning func(pdfgo.Diagnostic)
 	if !p.options.Strict {
@@ -3215,7 +3340,9 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 		if len(workerEditor.resources) > resStart {
 			added := slices.Clone(workerEditor.resources[resStart:])
 			res.addedResources = added
-			for _, item := range added {
+			for i := range added {
+				item := added[i]
+				workerEditor.resources[resStart+i].data = nil
 				if item.font != nil {
 					if parsed := workerEditor.fonts[item.font.ID]; parsed != nil {
 						if res.addedFonts == nil {
@@ -3229,6 +3356,34 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 						}
 						res.addedMetrics[item.font.ID] = metrics
 					}
+					if item.font.FontFile != "" && len(item.data) != 0 {
+						if res.addedFontHashes == nil {
+							res.addedFontHashes = make(map[string][32]byte)
+						}
+						res.addedFontHashes[item.font.ID] = sha256.Sum256(item.data)
+					}
+				}
+				if item.image != nil {
+					checksum, ok := workerImporter.workerImageChecksums[item.image.ID]
+					if !ok {
+						checksum = sha256.Sum256(item.data)
+					}
+					if res.addedImages == nil {
+						res.addedImages = make(map[string]pdfPreparedImageMeta)
+					}
+					res.addedImages[item.image.ID] = pdfPreparedImageMeta{
+						size:     workerEditor.images[item.image.ID],
+						format:   strings.ToLower(item.image.Format),
+						checksum: checksum,
+					}
+					if len(workerEditor.optimizedImages) != 0 {
+						if opt, ok := workerEditor.optimizedImages[checksum]; ok {
+							if res.optimizedImages == nil {
+								res.optimizedImages = make(map[[32]byte]CompressionOptions)
+							}
+							res.optimizedImages[checksum] = opt
+						}
+					}
 				}
 				if item.composite != "" && workerImporter.formRecords != nil {
 					if rec, ok := workerImporter.formRecords[item.composite]; ok {
@@ -3238,9 +3393,6 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 						res.addedForms[item.composite] = rec
 					}
 				}
-			}
-			if len(workerEditor.optimizedImages) != 0 {
-				res.optimizedImages = maps.Clone(workerEditor.optimizedImages)
 			}
 		}
 		res.objects = objects
@@ -3363,7 +3515,11 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 						return err
 					}
 				}
-				mainID, err = importer.editor.addFontResource(parsed, sha256.Sum256(resource.data))
+				fontHash, ok := res.addedFontHashes[resource.font.ID]
+				if !ok {
+					fontHash = sha256.Sum256(resource.data)
+				}
+				mainID, err = importer.editor.addFontResource(parsed, fontHash)
 				if err == nil {
 					if metrics, ok := res.addedMetrics[resource.font.ID]; ok {
 						importer.editor.fontMetrics[mainID] = metrics
@@ -3377,13 +3533,28 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			}
 			idMap[resource.font.ID] = mainID
 		case resource.image != nil:
-			mainID, err := importer.editor.addDecodedImageContext(ctx, resource.data, nil)
-			if err != nil {
-				return err
-			}
-			if len(res.optimizedImages) != 0 {
-				if opt, ok := res.optimizedImages[sha256.Sum256(resource.data)]; ok {
-					importer.editor.markOptimizedImage(mainID, opt)
+			var mainID string
+			var err error
+			if meta, ok := res.addedImages[resource.image.ID]; ok && meta.size.X > 0 && meta.size.Y > 0 && meta.format != "" {
+				mainID, err = importer.editor.addOwnedPreparedImageContext(ctx, resource.data, meta.size, meta.format, meta.checksum)
+				if err != nil {
+					return err
+				}
+				if len(res.optimizedImages) != 0 {
+					if opt, ok := res.optimizedImages[meta.checksum]; ok {
+						importer.editor.markOptimizedImageHash(meta.checksum, opt)
+					}
+				}
+			} else {
+				mainID, err = importer.editor.addDecodedImageContext(ctx, resource.data, nil)
+				if err != nil {
+					return err
+				}
+				if len(res.optimizedImages) != 0 {
+					checksum := sha256.Sum256(resource.data)
+					if opt, ok := res.optimizedImages[checksum]; ok {
+						importer.editor.markOptimizedImageHash(checksum, opt)
+					}
 				}
 			}
 			idMap[resource.image.ID] = mainID

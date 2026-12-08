@@ -710,74 +710,242 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 		return nil, false, err
 	}
 	markReferenceFilesUnsafe(usage, references, reader.resolvePackagePath)
-	type docFontScan struct {
-		document int
-		scan     *editorFontDocument
+	type docFontDecl struct {
+		id       string
+		name     string
+		location string
 	}
-	scans := make([]docFontScan, 0, reader.DocumentCount())
-	for document := range reader.DocumentCount() {
-		scan, err := scanEditorFontFilesMode(ctx, reader, document, nil, false, nil)
-		if err != nil {
+	type docFontEntry struct {
+		document     int
+		fonts        map[string]docFontDecl
+		duplicateIDs map[string]bool
+	}
+	resourceSet := make(map[string]bool, len(resources))
+	for _, resPath := range resources {
+		resourceSet[resPath] = true
+	}
+	docCount := reader.DocumentCount()
+	docResources := make([][]string, docCount)
+	if reader.ofd != nil && len(reader.ofd.DocBody) == docCount && references != nil {
+		for docIdx := range docCount {
+			docRoot := reader.ofd.DocBody[docIdx].DocRoot
+			if reader.ofd.DocBody[docIdx].versioned || docIdx == reader.documentIndex && reader.selectedVersion != nil {
+				view, viewErr := editorDocumentViewContext(ctx, reader, docIdx)
+				if viewErr != nil {
+					return nil, false, viewErr
+				}
+				resolvedRoot, rootErr := view.DocumentRootContext(ctx)
+				view.Close()
+				if rootErr != nil {
+					return nil, false, rootErr
+				}
+				docRoot = resolvedRoot
+			}
+			rootPath := reader.resolvePackagePath(docRoot)
+			if rootPath == "" || rootPath == "." {
+				continue
+			}
+			visited := make(map[string]bool)
+			queue := []string{rootPath}
+			visited[rootPath] = true
+			var foundRes []string
+			for head := 0; head < len(queue); head++ {
+				cur := queue[head]
+				if resourceSet[cur] {
+					foundRes = append(foundRes, cur)
+				}
+				nodeRefs := references[cur]
+				if nodeRefs == nil {
+					continue
+				}
+				for target, role := range nodeRefs.roles {
+					if role&packageReferenceXML == 0 {
+						continue
+					}
+					next := reader.resolvePackagePath(target)
+					if next == "" || next == "." || visited[next] {
+						continue
+					}
+					visited[next] = true
+					queue = append(queue, next)
+				}
+			}
+			slices.Sort(foundRes)
+			docResources[docIdx] = foundRes
+		}
+	} else {
+		sortedRes := slices.Clone(resources)
+		slices.Sort(sortedRes)
+		for docIdx := range docCount {
+			docResources[docIdx] = sortedRes
+		}
+	}
+	parsedResFonts := make(map[string][]docFontDecl, len(resources))
+	for _, resPath := range resources {
+		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		scans = append(scans, docFontScan{document: document, scan: scan})
+		resData, readErr := read(resPath)
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		root, parseErr := parseEditorXMLContext(ctx, resData)
+		if parseErr != nil {
+			return nil, false, parseErr
+		}
+		baseLoc := root.attr("BaseLoc")
+		var decls []docFontDecl
+		for fontNode := range editorResourceNodes(root, "Fonts", "Font") {
+			if fontNode.childAt("FontFile", 1) != nil {
+				return nil, false, fmt.Errorf("multiple font files for %s", fontNode.attr("ID"))
+			}
+			var font Font
+			if err := xml.Unmarshal(resData[fontNode.start:fontNode.end], &font); err != nil {
+				return nil, false, err
+			}
+			id := editorResourceID(font.ID)
+			if id == "" {
+				continue
+			}
+			loc := ""
+			if font.FontFile != "" {
+				loc = resolveResourcePath(resPath, baseLoc, font.FontFile)
+			}
+			decls = append(decls, docFontDecl{id: id, name: font.FontName, location: loc})
+		}
+		parsedResFonts[resPath] = decls
+	}
+	entries := make([]docFontEntry, 0, docCount)
+	for docIdx := range docCount {
+		entry := docFontEntry{document: docIdx, fonts: make(map[string]docFontDecl), duplicateIDs: make(map[string]bool)}
+		for _, resPath := range docResources[docIdx] {
+			fileSeen := make(map[string]bool)
+			for _, decl := range parsedResFonts[resPath] {
+				if fileSeen[decl.id] {
+					return nil, false, fmt.Errorf("missing or duplicate font ID %q", decl.id)
+				}
+				fileSeen[decl.id] = true
+				if _, exists := entry.fonts[decl.id]; exists {
+					entry.duplicateIDs[decl.id] = true
+				} else {
+					entry.fonts[decl.id] = decl
+				}
+			}
+		}
+		entries = append(entries, entry)
 	}
 	type subsetFileOutcome struct {
 		shrunk bool
 		reason string
 	}
 	processed := make(map[string]subsetFileOutcome)
-	var extra []FontChange
+	type pendingSubsetFont struct {
+		cleanLoc string
+		rawLoc   string
+		data     []byte
+		key      editorSourceFontKey
+		usage    *editorFontUsage
+	}
+	var pending []pendingSubsetFont
+	var batchTasks []editorSourceFontTask
+	seenLoc := make(map[string]bool)
+	seenTaskKey := make(map[editorSourceFontKey]bool)
+	for _, entry := range entries {
+		for _, id := range slices.Sorted(maps.Keys(entry.fonts)) {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			decl := entry.fonts[id]
+			if decl.location == "" || entry.duplicateIDs[id] {
+				continue
+			}
+			cleanLoc := reader.resolvePackagePath(decl.location)
+			if seenLoc[cleanLoc] {
+				continue
+			}
+			seenLoc[cleanLoc] = true
+			if protectedFiles[cleanLoc] || protectedFiles[cleanPackagePath(decl.location)] || versionProtected[cleanLoc] || versionProtected[cleanPackagePath(decl.location)] {
+				processed[cleanLoc] = subsetFileOutcome{}
+				continue
+			}
+			fontUsage := usage[cleanLoc]
+			if fontUsage == nil {
+				fontUsage = usage[cleanPackagePath(decl.location)]
+			}
+			if fontUsage == nil || fontUsage.unsafe || len(fontUsage.chars)+len(fontUsage.glyphs) == 0 {
+				processed[cleanLoc] = subsetFileOutcome{}
+				continue
+			}
+			data, readErr := read(cleanLoc)
+			if readErr != nil {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				processed[cleanLoc] = subsetFileOutcome{reason: readErr.Error()}
+				continue
+			}
+			if bytes.HasPrefix(data, []byte("ttcf")) {
+				processed[cleanLoc] = subsetFileOutcome{}
+				continue
+			}
+			cacheKey, chars, glyphs := buildEditorSourceFontKey(data, fontUsage)
+			pending = append(pending, pendingSubsetFont{cleanLoc: cleanLoc, rawLoc: decl.location, data: data, key: cacheKey, usage: fontUsage})
+			if !seenTaskKey[cacheKey] {
+				seenTaskKey[cacheKey] = true
+				batchTasks = append(batchTasks, editorSourceFontTask{name: cleanLoc, key: cacheKey, data: data, characters: chars, glyphs: glyphs})
+			}
+		}
+	}
+	var fontCache editorSourceFontCache
+	var batchErrs map[editorSourceFontKey]error
+	if len(batchTasks) >= 2 {
+		var batchErr error
+		batchErrs, batchErr = fontCache.prepareBatch(ctx, e.backends.FontResources, batchTasks)
+		if batchErr != nil {
+			return nil, false, batchErr
+		}
+	}
 	changed := false
-	for _, entry := range scans {
-		ids := slices.Sorted(maps.Keys(entry.scan.fonts))
+	for _, item := range pending {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		var outcome subsetFileOutcome
+		if subErr := batchErrs[item.key]; subErr != nil {
+			outcome.reason = subErr.Error()
+		} else {
+			candidate, subErr := fontCache.subset(ctx, e.backends.FontResources, item.data, item.usage)
+			if subErr != nil {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				outcome.reason = subErr.Error()
+			} else if len(candidate) > 0 && len(candidate) < len(item.data) {
+				if reader.files == nil {
+					reader.files = make(map[string][]byte)
+				}
+				reader.files[item.cleanLoc] = candidate
+				outcome.shrunk = true
+				changed = true
+			}
+		}
+		processed[item.cleanLoc] = outcome
+	}
+	var extra []FontChange
+	for _, entry := range entries {
+		ids := slices.Sorted(maps.Keys(entry.fonts))
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}
-			decl := entry.scan.fonts[id]
-			if decl.location == "" || entry.scan.duplicateIDs[id] {
+			decl := entry.fonts[id]
+			if decl.location == "" || entry.duplicateIDs[id] {
 				continue
 			}
 			cleanLoc := reader.resolvePackagePath(decl.location)
-			outcome, done := processed[cleanLoc]
-			if !done {
-				if !protectedFiles[cleanLoc] && !protectedFiles[cleanPackagePath(decl.location)] && !versionProtected[cleanLoc] && !versionProtected[cleanPackagePath(decl.location)] {
-					fontUsage := usage[cleanLoc]
-					if fontUsage == nil {
-						fontUsage = usage[cleanPackagePath(decl.location)]
-					}
-					if fontUsage != nil && !fontUsage.unsafe && len(fontUsage.chars)+len(fontUsage.glyphs) != 0 {
-						data, readErr := read(cleanLoc)
-						if readErr != nil {
-							if ctx.Err() != nil {
-								return nil, false, ctx.Err()
-							}
-							outcome.reason = readErr.Error()
-						} else if !bytes.HasPrefix(data, []byte("ttcf")) {
-							chars := slices.Sorted(maps.Keys(fontUsage.chars))
-							glyphs := slices.Sorted(maps.Keys(fontUsage.glyphs))
-							candidate, subErr := e.backends.FontResources.SubsetSourceFont(data, FontUsage{Characters: chars, Glyphs: glyphs})
-							if subErr != nil {
-								if ctx.Err() != nil {
-									return nil, false, ctx.Err()
-								}
-								outcome.reason = subErr.Error()
-							} else if len(candidate) > 0 && len(candidate) < len(data) {
-								if reader.files == nil {
-									reader.files = make(map[string][]byte)
-								}
-								reader.files[cleanLoc] = candidate
-								outcome.shrunk = true
-								changed = true
-							}
-						}
-					}
-				}
-				processed[cleanLoc] = outcome
-			}
+			outcome := processed[cleanLoc]
 			if (outcome.shrunk || outcome.reason != "") && (skipReport == nil || !skipReport(entry.document, id)) {
-				extra = append(extra, FontChange{DocumentIndex: entry.document, ID: id, Name: decl.font.FontName, Changed: outcome.shrunk, Reason: outcome.reason})
+				extra = append(extra, FontChange{DocumentIndex: entry.document, ID: id, Name: decl.name, Changed: outcome.shrunk, Reason: outcome.reason})
 				if progress != nil {
 					if err := progress("fonts", reported+len(extra), 0); err != nil {
 						return nil, false, err

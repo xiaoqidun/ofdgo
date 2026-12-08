@@ -149,6 +149,7 @@ func (r *Renderer) PrepareSections(sections []U3DCrossSection) error {
 func (r *Renderer) sceneDiagonal() (float64, error) {
 	minimum := u3dVector{math.Inf(1), math.Inf(1), math.Inf(1)}
 	maximum := u3dVector{math.Inf(-1), math.Inf(-1), math.Inf(-1)}
+	var seen []uint64
 	for _, instance := range r.scene {
 		if err := r.ctx.Err(); err != nil {
 			return 0, err
@@ -158,18 +159,31 @@ func (r *Renderer) sceneDiagonal() (float64, error) {
 		if node.Kind != "Model" || mesh == nil {
 			continue
 		}
+		words := (len(mesh.Positions) + 63) / 64
+		if cap(seen) < words {
+			seen = make([]uint64, words)
+		} else {
+			seen = seen[:words]
+			clear(seen)
+		}
 		for i := range len(mesh.Faces) + len(mesh.Lines) + len(mesh.Points) {
 			_, corners := mesh.primitive(i)
-			if i%256 == 0 {
+			if i&255 == 0 {
 				if err := r.ctx.Err(); err != nil {
 					return 0, err
 				}
 			}
 			for _, corner := range corners {
-				if uint64(corner.Position) >= uint64(len(mesh.Positions)) {
+				pos := corner.Position
+				if uint64(pos) >= uint64(len(mesh.Positions)) {
 					return 0, fmt.Errorf("invalid U3D position index")
 				}
-				p := mesh.Positions[corner.Position]
+				word, bit := pos>>6, uint64(1)<<(pos&63)
+				if seen[word]&bit != 0 {
+					continue
+				}
+				seen[word] |= bit
+				p := mesh.Positions[pos]
 				world := instance.world.point(u3dVector{float64(p[0]), float64(p[1]), float64(p[2])})
 				for j, v := range world {
 					if !finite(v) {
@@ -192,11 +206,11 @@ func (r *Renderer) sceneDiagonal() (float64, error) {
 }
 
 // sectionTriangle 用复用的凸多边形缓存应用全部剖切面，再进行视锥裁剪
-// 入参: triangle 三角面, shader 着色器, pass 绘制轮次
+// 入参: triangle 三角面, shader 着色器, textures 预解析纹理组, fog 雾效常量
 // 返回: error 数值、资源或取消错误
-func (r *Renderer) sectionTriangle(triangle [3]u3dVertex, shader U3DShader, pass U3DViewPass) error {
+func (r *Renderer) sectionTriangle(triangle [3]u3dVertex, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {
 	if len(r.sections) == 0 {
-		return r.clipTriangle(triangle, shader, pass)
+		return r.clipTriangle(triangle, shader, textures, fog)
 	}
 	copy(r.sectionScratch[0], triangle[:])
 	size, current := 3, 0
@@ -208,7 +222,7 @@ func (r *Renderer) sectionTriangle(triangle [3]u3dVertex, shader U3DShader, pass
 		previous := r.sectionScratch[current][size-1]
 		previousDistance := u3dPlaneDistance(section.plane, previous.point)
 		for i, vertex := range r.sectionScratch[current][:size] {
-			if i%256 == 0 {
+			if i&255 == 0 {
 				if err := r.ctx.Err(); err != nil {
 					return err
 				}
@@ -245,7 +259,7 @@ func (r *Renderer) sectionTriangle(triangle [3]u3dVertex, shader U3DShader, pass
 		return nil
 	}
 	for i := 1; i+1 < size; i++ {
-		if err := r.clipTriangle([3]u3dVertex{r.sectionScratch[current][0], r.sectionScratch[current][i], r.sectionScratch[current][i+1]}, shader, pass); err != nil {
+		if err := r.clipTriangle([3]u3dVertex{r.sectionScratch[current][0], r.sectionScratch[current][i], r.sectionScratch[current][i+1]}, shader, textures, fog); err != nil {
 			return err
 		}
 	}
@@ -274,7 +288,7 @@ func (r *Renderer) drawSectionPlanes() error {
 		}
 		for i := 1; i < 3; i++ {
 			r.order++
-			if err := r.clipTriangle([3]u3dVertex{section.corners[0], section.corners[i], section.corners[i+1]}, U3DShader{Blend: 0x606}, U3DViewPass{}); err != nil {
+			if err := r.clipTriangle([3]u3dVertex{section.corners[0], section.corners[i], section.corners[i+1]}, U3DShader{Blend: 0x606}, nil, nil); err != nil {
 				return err
 			}
 		}

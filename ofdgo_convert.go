@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -394,7 +395,21 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			report.Unchanged = true
 			return report, nil
 		}
-		result, optimizeErr := pdfReader.OptimizeTo(ctx, writer, pdfgo.OptimizeOptions{Compression: options.Compression.pdfOptions(), Creator: ofdCreator, OnProgress: writeProgress})
+		outWriter := writer
+		var outFlush func() error
+		if writer != nil {
+			switch writer.(type) {
+			case *bufio.Writer, *bytes.Buffer:
+			default:
+				bw := bufio.NewWriterSize(writer, 64<<10)
+				outWriter = bw
+				outFlush = bw.Flush
+			}
+		}
+		result, optimizeErr := pdfReader.OptimizeTo(ctx, outWriter, pdfgo.OptimizeOptions{Compression: options.Compression.pdfOptions(), Creator: ofdCreator, OnProgress: writeProgress})
+		if optimizeErr == nil && outFlush != nil {
+			optimizeErr = outFlush()
+		}
 		flushWarnings()
 		report.Bytes, report.Unchanged = result.Bytes, result.Preserved
 		return report, optimizeErr
@@ -403,6 +418,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return convertXPSNative(ctx, operationInput, size, writer, format, options, report, progress)
 	}
 	importedPages := 0
+	pushedPages := false
 	switch report.InputFormat {
 	case FormatOFD:
 		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+4)
@@ -450,29 +466,41 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			importOpts.RendererOptions = append(importOpts.RendererOptions, WithRenderBackends(*options.Backends))
 		}
 		var importReport ImportReport
-		editor, importReport, err = Import(ctx, operationInput, importOpts)
+		if report.InputFormat == FormatPDF {
+			editor, importReport, pushedPages, err = importPDFForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
+		} else {
+			editor, importReport, pushedPages, err = importXPSForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
+		}
 		report.Warnings = importReport.Warnings
 		importedPages = importReport.Pages
 		if err != nil {
 			return report, err
 		}
 		defer editor.Close()
-		if isXPSInput && !importOpts.ExtractDocument && editor.DocumentCount() > 1 && (format != FormatOFD || options.Pages != nil || strings.TrimSpace(options.PageRange) != "") {
+		if !pushedPages && isXPSInput && !importOpts.ExtractDocument && editor.DocumentCount() > 1 && format != FormatOFD {
 			if err = mergeEditorDocumentsToFirst(ctx, editor); err != nil {
 				return report, err
 			}
 		}
 		count = editor.PageCount()
 	}
-	if strings.TrimSpace(options.PageRange) != "" {
-		options.Pages, err = ParsePageRange(options.PageRange, count)
+	var indices []int
+	if pushedPages {
+		indices = make([]int, count)
+		for i := range count {
+			indices[i] = i
+		}
+	} else {
+		if strings.TrimSpace(options.PageRange) != "" {
+			options.Pages, err = ParsePageRange(options.PageRange, count)
+			if err != nil {
+				return report, err
+			}
+		}
+		indices, err = exportPageIndices(count, options.Pages)
 		if err != nil {
 			return report, err
 		}
-	}
-	indices, err := exportPageIndices(count, options.Pages)
-	if err != nil {
-		return report, err
 	}
 	report.Pages = len(indices)
 	if report.InputFormat == FormatOFD && format == FormatOFD && !extractDoc && options.Pages == nil && reader.DocumentCount() > 1 {
@@ -557,7 +585,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				return report, err
 			}
 		}
-		if options.Pages == nil {
+		if options.Pages == nil || pushedPages {
 			if report.InputFormat == FormatPDF && options.FontMode == FontKeep {
 				_, err = editor.writeConvertedPDF(ctx, countingWriter, options.Compression)
 			} else {
@@ -567,6 +595,17 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			_, err = editor.WritePagesTo(ctx, countingWriter, indices, WriteOptions{Compression: options.Compression})
 		}
 		return report, err
+	}
+	var bufferedOut io.Writer = countingWriter
+	var flushOut func() error
+	if writer != nil {
+		switch writer.(type) {
+		case *bufio.Writer, *bytes.Buffer:
+		default:
+			bw := bufio.NewWriterSize(countingWriter, 64<<10)
+			bufferedOut = bw
+			flushOut = bw.Flush
+		}
 	}
 	if reader == nil {
 		if err = progress("prepare", 0, count); err != nil {
@@ -579,7 +618,10 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		defer reader.Close()
 	}
 	if (format == FormatXPS || format == FormatOXPS) && report.InputFormat == FormatOFD && !options.ExtractDocument && options.VersionID == "" && options.DocumentIndex == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && reader.DocumentCount() > 1 {
-		report.Pages, err = renderMultiDocOFDToXPS(ctx, reader, format, countingWriter, options, progress)
+		report.Pages, err = renderMultiDocOFDToXPS(ctx, reader, format, bufferedOut, options, progress)
+		if err == nil && flushOut != nil {
+			err = flushOut()
+		}
 		return report, err
 	}
 	renderer := NewRenderer(reader, options.RendererOptions...)
@@ -595,15 +637,18 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	switch format {
 	case FormatPDF:
-		err = renderer.RenderToMultiPagePDFContext(ctx, countingWriter, indices...)
+		err = renderer.RenderToMultiPagePDFContext(ctx, bufferedOut, indices...)
 	case FormatTXT:
-		err = renderer.RenderToMultiPageTextContext(ctx, countingWriter, indices...)
+		err = renderer.RenderToMultiPageTextContext(ctx, bufferedOut, indices...)
 	case FormatXPS:
-		err = renderer.RenderToMultiPageXPSContext(ctx, countingWriter, indices...)
+		err = renderer.RenderToMultiPageXPSContext(ctx, bufferedOut, indices...)
 	case FormatOXPS:
-		err = renderer.RenderToMultiPageOpenXPSContext(ctx, countingWriter, indices...)
+		err = renderer.RenderToMultiPageOpenXPSContext(ctx, bufferedOut, indices...)
 	default:
-		err = convertPagedOutput(ctx, renderer, indices, format, countingWriter, &report, options.PageOutput, progress)
+		err = convertPagedOutput(ctx, renderer, indices, format, bufferedOut, &report, options.PageOutput, progress)
+	}
+	if err == nil && flushOut != nil {
+		err = flushOut()
 	}
 	return report, err
 }

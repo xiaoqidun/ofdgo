@@ -20,11 +20,18 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 )
+
+// xpsImportConfig 配置XPS内部按需选页下推参数
+type xpsImportConfig struct {
+	pages     []int
+	pageRange string
+}
 
 // xpsImport 按页渐进转换XPS或OpenXPS文档，实例需串行使用，输入源由调用方持有至Close
 // 页面阅读快照独立于后续转换，Finish完成全部页面、多文档与全局结构后交付独立编辑文档
@@ -85,6 +92,11 @@ type xpsImporter struct {
 	allDocuments       bool
 	pageOffset         int
 	pageCount          int
+	sourcePages        []int
+	sourceDocs         []int
+	involvedDocs       []int
+	globalToLocal      map[int]int
+	selectedOnly       bool
 	collectStreamLinks bool
 	pagePartIndex      map[string]int
 	streamAnchors      map[string][]xpsStreamAnchor
@@ -158,10 +170,54 @@ func xpsFormatString(format xpsgo.Format) string {
 	}
 }
 
+// globalPageIndex 返回局部页序号对应的源XPS包全局零基页索引
+// 入参: localPage 编辑器内零基页序号
+// 返回: int 源XPS全局零基页序号
+func (p *xpsImporter) globalPageIndex(localPage int) int {
+	if p.sourcePages != nil && localPage >= 0 && localPage < len(p.sourcePages) {
+		return p.sourcePages[localPage]
+	}
+	return p.pageOffset + localPage
+}
+
+// pageDocIndex 返回局部页序号对应的源XPS文档零基索引
+// 入参: localPage 编辑器内零基页序号
+// 返回: int 源XPS文档零基索引
+func (p *xpsImporter) pageDocIndex(localPage int) int {
+	if p.sourceDocs != nil && localPage >= 0 && localPage < len(p.sourceDocs) {
+		return p.sourceDocs[localPage]
+	}
+	return p.docIndex
+}
+
 // newXPSImport 建立XPS或OpenXPS页面索引与文档元数据，不立即转换页面绘制图元
 // 入参: ctx 取消Context, input 调用方持有的随机输入源, options 导入选项
 // 返回: *xpsImport 渐进导入会话, error 读取或校验错误
 func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xpsImport, error) {
+	return newXPSImportWithConfig(ctx, input, options, xpsImportConfig{})
+}
+
+// importXPSForConvert 在Convert路径下前置校验页码并按需下推至XPS导入，跳过未选页解析与二次重打包
+// 入参: ctx 取消Context, input 随机输入源, options 导入选项, pages 零基页索引，可为nil, pageRange 一基页码表达式
+// 返回: *Editor 编辑文档, ImportReport 导入报告, bool 是否已下推完成选页, error 导入或页码校验错误
+func importXPSForConvert(ctx context.Context, input *Input, options ImportOptions, pages []int, pageRange string) (*Editor, ImportReport, bool, error) {
+	hasSelection := len(pages) > 0 || strings.TrimSpace(pageRange) != ""
+	session, err := newXPSImportWithConfig(ctx, input, options, xpsImportConfig{
+		pages:     pages,
+		pageRange: pageRange,
+	})
+	if err != nil {
+		return nil, ImportReport{}, hasSelection, err
+	}
+	defer session.Close()
+	editor, report, err := session.Finish(ctx)
+	return editor, report, hasSelection, err
+}
+
+// newXPSImportWithConfig 建立XPS或OpenXPS页面索引与文档元数据，支持按需选页前置校验下推
+// 入参: ctx 取消Context, input 调用方持有的随机输入源, options 导入选项, cfg 内部选页配置
+// 返回: *xpsImport 渐进导入会话, error 读取或校验错误
+func newXPSImportWithConfig(ctx context.Context, input *Input, options ImportOptions, cfg xpsImportConfig) (*xpsImport, error) {
 	if options.Runtime == nil {
 		options.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}
@@ -228,8 +284,14 @@ func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xp
 	if xpsReader.DocumentCount() == 0 || options.DocumentIndex >= xpsReader.DocumentCount() {
 		return nil, fmt.Errorf("XPS document index %d out of range", options.DocumentIndex)
 	}
-	allDocs := !options.ExtractDocument && options.DocumentIndex == 0 && xpsReader.DocumentCount() > 1
-	importer, err := newXPSDocumentImporter(ctx, xpsReader, xpsReader, options.DocumentIndex, allDocs, options, renderer, rasterDPI, progress)
+	hasSelection := len(cfg.pages) > 0 || strings.TrimSpace(cfg.pageRange) != ""
+	allDocs := !hasSelection && !options.ExtractDocument && options.DocumentIndex == 0 && xpsReader.DocumentCount() > 1
+	var importer *xpsImporter
+	if hasSelection {
+		importer, err = newXPSSelectedImporter(ctx, xpsReader, xpsReader, options, renderer, rasterDPI, progress, cfg)
+	} else {
+		importer, err = newXPSDocumentImporter(ctx, xpsReader, xpsReader, options.DocumentIndex, allDocs, options, renderer, rasterDPI, progress)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +328,244 @@ func newXPSImport(ctx context.Context, input *Input, options ImportOptions) (*xp
 		nextDocIndex: 1,
 		syncMu:       &sync.RWMutex{},
 	}, nil
+}
+
+// newXPSSelectedImporter 前置校验页码并仅针对选中页构建单文档XPS导入器，支持单文档与跨文档连续页号选页
+// 入参: ctx 取消Context, reader XPS阅读器, source 场景资源源, options 导入选项, renderer 渲染器配置, rasterDPI 光栅回退精度, progress 进度回调, cfg 选页配置
+// 返回: *xpsImporter 选页导入器, error 页码越界或初始化错误
+func newXPSSelectedImporter(ctx context.Context, reader *xpsgo.Reader, source xpsgo.SceneSource, options ImportOptions, renderer *Renderer, rasterDPI float64, progress editorProgress, cfg xpsImportConfig) (*xpsImporter, error) {
+	extractSingle := options.ExtractDocument || options.DocumentIndex > 0
+	var allRefs []xpsgo.PageReference
+	var allGlobal []int
+	var allDocs []int
+	if extractSingle {
+		doc, err := reader.Document(options.DocumentIndex)
+		if err != nil {
+			return nil, fmt.Errorf("read XPS document %d: %w", options.DocumentIndex+1, err)
+		}
+		if len(doc.Pages) == 0 {
+			return nil, fmt.Errorf("XPS document %d contains no pages", options.DocumentIndex+1)
+		}
+		offset := 0
+		for i := range options.DocumentIndex {
+			prev, prevErr := reader.Document(i)
+			if prevErr != nil {
+				return nil, prevErr
+			}
+			offset += len(prev.Pages)
+		}
+		allRefs = doc.Pages
+		allGlobal = make([]int, len(doc.Pages))
+		allDocs = make([]int, len(doc.Pages))
+		for i := range doc.Pages {
+			allGlobal[i] = offset + i
+			allDocs[i] = options.DocumentIndex
+		}
+	} else {
+		globalIdx := 0
+		for docIdx := range reader.DocumentCount() {
+			doc, err := reader.Document(docIdx)
+			if err != nil {
+				return nil, fmt.Errorf("read XPS document %d: %w", docIdx+1, err)
+			}
+			for _, ref := range doc.Pages {
+				allRefs = append(allRefs, ref)
+				allGlobal = append(allGlobal, globalIdx)
+				allDocs = append(allDocs, docIdx)
+				globalIdx++
+			}
+		}
+		if len(allRefs) == 0 {
+			return nil, fmt.Errorf("XPS document 1 contains no pages")
+		}
+	}
+	selected := cfg.pages
+	var err error
+	if strings.TrimSpace(cfg.pageRange) != "" {
+		selected, err = ParsePageRange(cfg.pageRange, len(allRefs))
+		if err != nil {
+			return nil, err
+		}
+	}
+	indices, err := exportPageIndices(len(allRefs), selected)
+	if err != nil {
+		return nil, err
+	}
+	selRefs := make([]xpsgo.PageReference, len(indices))
+	selGlobal := make([]int, len(indices))
+	selDocs := make([]int, len(indices))
+	globalToLocal := make(map[int]int, len(indices))
+	docSeen := make(map[int]bool)
+	var involvedDocs []int
+	for i, srcIdx := range indices {
+		selRefs[i] = allRefs[srcIdx]
+		selGlobal[i] = allGlobal[srcIdx]
+		selDocs[i] = allDocs[srcIdx]
+		globalToLocal[selGlobal[i]] = i
+		if !docSeen[selDocs[i]] {
+			docSeen[selDocs[i]] = true
+			involvedDocs = append(involvedDocs, selDocs[i])
+		}
+	}
+	editor := NewEditor()
+	editor.runtime = options.Runtime
+	editor.SetCompatibility(renderer.Compatibility())
+	editor.SetRenderBackends(renderer.Backends())
+	editor.fontDirs, editor.fontFS = renderer.FontSources()
+	editor.fontSourcesCache = renderer.fontSourcesCache
+	imp := &xpsImporter{
+		runtime:         options.Runtime,
+		ctx:             ctx,
+		reader:          reader,
+		source:          source,
+		editor:          editor,
+		renderer:        renderer,
+		fontResources:   editor.backends.FontResources,
+		fontBackend:     editor.backends.Fonts,
+		format:          xpsFormatString(source.Format()),
+		docIndex:        options.DocumentIndex,
+		allDocuments:    false,
+		pageCount:       len(selRefs),
+		sourcePages:     selGlobal,
+		sourceDocs:      selDocs,
+		involvedDocs:    involvedDocs,
+		globalToLocal:   globalToLocal,
+		selectedOnly:    len(indices) < len(allRefs),
+		pagePartIndex:   make(map[string]int, len(selRefs)),
+		pageIDs:         make([]string, len(selRefs)),
+		pageRefs:        selRefs,
+		pageHeadersDone: make([]bool, len(selRefs)),
+		rasterDPI:       rasterDPI,
+		strict:          options.Strict,
+		compression:     options.Compression,
+		fonts:           make(map[string]*xpsImportedFont),
+		fontByHash:      make(map[[32]byte]*xpsImportedFont),
+		images:          make(map[string]string),
+		imageByHash:     make(map[[32]byte]string),
+		colorSpaces:     make(map[[32]byte]string),
+		warningSeen:     make(map[Diagnostic]bool),
+		report:          ImportReport{InputFormat: xpsFormatString(source.Format()), Documents: 1},
+	}
+	if err := progress.report("pages", 0, len(selRefs)); err != nil {
+		_ = editor.Close()
+		return nil, err
+	}
+	var missing []int
+	for i, ref := range selRefs {
+		if ref.Width <= 0 || ref.Height <= 0 {
+			missing = append(missing, i)
+		}
+	}
+	var loadedHeaders []*xpsgo.PageHeader
+	var loadedErrs []error
+	if len(missing) > 0 {
+		loadedHeaders = make([]*xpsgo.PageHeader, len(selRefs))
+		loadedErrs = make([]error, len(selRefs))
+		workers := min(len(missing), conversionWorkers(ctx))
+		if workers <= 1 {
+			for _, idx := range missing {
+				if err := ctx.Err(); err != nil {
+					_ = editor.Close()
+					return nil, err
+				}
+				loadedHeaders[idx], loadedErrs[idx] = reader.PageHeader(ctx, selGlobal[idx])
+			}
+		} else {
+			jobs := make(chan int, workers*2)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						if ctx.Err() != nil {
+							loadedErrs[idx] = ctx.Err()
+							continue
+						}
+						loadedHeaders[idx], loadedErrs[idx] = reader.PageHeader(ctx, selGlobal[idx])
+					}
+				}()
+			}
+			for _, idx := range missing {
+				if ctx.Err() != nil {
+					break
+				}
+				jobs <- idx
+			}
+			close(jobs)
+			wg.Wait()
+			if err := ctx.Err(); err != nil {
+				_ = editor.Close()
+				return nil, err
+			}
+		}
+	}
+	for i, ref := range selRefs {
+		if err := ctx.Err(); err != nil {
+			_ = editor.Close()
+			return nil, err
+		}
+		w, h := ref.Width, ref.Height
+		var contentBox, bleedBox xpsgo.Rect
+		hasContent, hasBleed := false, false
+		if loadedHeaders != nil && (ref.Width <= 0 || ref.Height <= 0) {
+			imp.pageHeadersDone[i] = true
+			header, herr := loadedHeaders[i], loadedErrs[i]
+			if herr != nil {
+				if ctx.Err() != nil {
+					_ = editor.Close()
+					return nil, ctx.Err()
+				}
+				if options.Strict {
+					_ = editor.Close()
+					return nil, fmt.Errorf("read XPS page %d header: %w", i+1, herr)
+				}
+				imp.addWarning(Diagnostic{Document: selDocs[i] + 1, Page: i + 1, Part: ref.Part, Element: "FixedPage", Message: herr.Error()})
+			} else if header != nil {
+				if header.Width > 0 {
+					w = header.Width
+				}
+				if header.Height > 0 {
+					h = header.Height
+				}
+				contentBox, hasContent = header.ContentBox, header.HasContentBox
+				bleedBox, hasBleed = header.BleedBox, header.HasBleedBox
+			}
+		}
+		if w <= 0 {
+			w = 816
+		}
+		if h <= 0 {
+			h = 1056
+		}
+		widthMM := w * codecxps.MMPerUnit
+		heightMM := h * codecxps.MMPerUnit
+		if _, err := editor.AddPage(widthMM, heightMM); err != nil {
+			_ = editor.Close()
+			return nil, err
+		}
+		if hasContent && contentBox.Width > 0 && contentBox.Height > 0 {
+			editor.pages[i].Area.ContentBox = codecxps.FormatNumbers(contentBox.X*codecxps.MMPerUnit, contentBox.Y*codecxps.MMPerUnit, contentBox.Width*codecxps.MMPerUnit, contentBox.Height*codecxps.MMPerUnit)
+		}
+		if hasBleed && bleedBox.Width > 0 && bleedBox.Height > 0 {
+			editor.pages[i].Area.BleedBox = codecxps.FormatNumbers(bleedBox.X*codecxps.MMPerUnit, bleedBox.Y*codecxps.MMPerUnit, bleedBox.Width*codecxps.MMPerUnit, bleedBox.Height*codecxps.MMPerUnit)
+		}
+		imp.pageIDs[i] = editor.pages[i].ID
+		imp.pagePartIndex[ref.Part] = i
+		if err := progress.report("pages", i+1, len(selRefs)); err != nil {
+			_ = editor.Close()
+			return nil, err
+		}
+	}
+	if err := imp.importMetadata(ctx); err != nil {
+		_ = editor.Close()
+		return nil, fmt.Errorf("import XPS metadata: %w", err)
+	}
+	if err := imp.importOutlines(ctx); err != nil {
+		_ = editor.Close()
+		return nil, fmt.Errorf("import XPS outlines: %w", err)
+	}
+	return imp, nil
 }
 
 // newXPSDocumentImporter 为指定XPS固定文档初始化OFD编辑器、页面骨架、大纲与元数据
@@ -922,7 +1222,7 @@ func (p *xpsImporter) applyPageHeader(ctx context.Context, localPage int, header
 		if localPage < len(p.pageRefs) {
 			part = p.pageRefs[localPage].Part
 		}
-		p.addWarning(Diagnostic{Document: p.docIndex + 1, Page: localPage + 1, Part: part, Element: "FixedPage", Message: herr.Error()})
+		p.addWarning(Diagnostic{Document: p.pageDocIndex(localPage) + 1, Page: localPage + 1, Part: part, Element: "FixedPage", Message: herr.Error()})
 		return nil
 	}
 	if header == nil {
@@ -946,12 +1246,7 @@ func (p *xpsImporter) applyPageHeader(ctx context.Context, localPage int, header
 // 入参: ctx 取消Context, localPage 零基文档内页序号
 // 返回: error 遍历或提交错误
 func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) error {
-	if localPage >= 0 && localPage < len(p.pageHeadersDone) && !p.pageHeadersDone[localPage] {
-		header, herr := p.reader.PageHeader(ctx, p.pageOffset+localPage)
-		if err := p.applyPageHeader(ctx, localPage, header, herr); err != nil {
-			return err
-		}
-	}
+	globalPage := p.globalPageIndex(localPage)
 	conv := &xpsSceneConverter{
 		importer:  p,
 		ctx:       ctx,
@@ -965,8 +1260,18 @@ func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) erro
 		IncludeInvisible:       true,
 		RenderFallbackDPI:      p.rasterDPI,
 	}
-	if err := p.reader.Walk(ctx, p.pageOffset+localPage, visitor, walkOpts); err != nil {
+	if err := p.reader.Walk(ctx, globalPage, visitor, walkOpts); err != nil {
 		return err
+	}
+	if localPage >= 0 && localPage < len(p.pageHeadersDone) && !p.pageHeadersDone[localPage] {
+		header := conv.capturedPageHeader()
+		var herr error
+		if header == nil {
+			header, herr = p.reader.PageHeader(ctx, globalPage)
+		}
+		if err := p.applyPageHeader(ctx, localPage, header, herr); err != nil {
+			return err
+		}
 	}
 	return conv.commit()
 }

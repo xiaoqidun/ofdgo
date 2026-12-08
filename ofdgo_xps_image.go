@@ -21,8 +21,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
-	"image/jpeg"
-	"image/png"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
@@ -36,6 +34,7 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.capturePageState(ev.State)
 	c.clearPendingImageLink()
 	forceFallback := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
 	if !forceFallback && ev.TileMode != xpsgo.TileNone {
@@ -213,7 +212,7 @@ func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart
 	if err != nil {
 		return nil, fmt.Errorf("convert XPS image %s: %w", imagePart, err)
 	}
-	encoded, err := encodeXPSImportedImage(nrgba, p.compression)
+	encoded, err := encodeXPSImportedImageContext(ctx, nrgba, p.compression)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +269,7 @@ func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart stri
 			if convErr != nil {
 				return "", convErr
 			}
-			encoded, encErr := encodeXPSImportedImage(nrgba, p.compression)
+			encoded, encErr := encodeXPSImportedImageContext(ctx, nrgba, p.compression)
 			if encErr != nil {
 				return "", encErr
 			}
@@ -292,22 +291,26 @@ func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart stri
 	return id, nil
 }
 
-// encodeXPSImportedImage 按压缩选项将解码后的NRGBA图像编码为JPEG或无损PNG
-// 入参: img NRGBA图像, compression 压缩配置
-// 返回: []byte 编码字节, error 编码错误
-func encodeXPSImportedImage(img *image.NRGBA, compression CompressionOptions) ([]byte, error) {
-	if compression.Mode == CompressionLossy && pdfImageOpaque(img) {
+// encodeXPSImportedImageContext 按压缩选项将解码后的NRGBA图像使用gfxgo编码为最优JPEG或紧凑无损PNG
+// 入参: ctx 取消Context, img NRGBA图像, compression 压缩配置
+// 返回: []byte 编码字节, error 编码或取消错误
+func encodeXPSImportedImageContext(ctx context.Context, img *image.NRGBA, compression CompressionOptions) ([]byte, error) {
+	opaque := pdfImageOpaque(img)
+	if compression.Mode == CompressionLossy && opaque {
 		quality := compression.ImageQuality()
 		if quality <= 0 {
 			quality = 85
 		}
 		var buf bytes.Buffer
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err == nil {
+		if err := encodePDFJPEGContext(ctx, &buf, img, quality, 1); err == nil {
 			return buf.Bytes(), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	if err := encodePDFPNGContext(ctx, &buf, img, opaque, 1); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

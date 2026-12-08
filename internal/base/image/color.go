@@ -29,10 +29,17 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// colorImage 保留源采样及独立的十六位显示像素
+// tiffRawSource 保存按需重解原始未变换TIFF像素的轻量引用
+type tiffRawSource struct {
+	data   []byte
+	layout TIFFLayout
+}
+
+// colorImage 保存独立十六位显示像素与不透明标记，不长期滞留源像素缓冲
 type colorImage struct {
 	*image.NRGBA64
-	source image.Image
+	opaque  bool
+	rawTIFF *tiffRawSource
 }
 
 // pngColor 保存PNG校准空间及缺省sRGB传递函数
@@ -265,7 +272,7 @@ func jpegColorProfile(ctx context.Context, data []byte, model color.Model) ([]by
 	return profile, nil
 }
 
-// jpegDisplayImage 统一JPEG显示变换，保留源分量并精确复用相邻同色的ICC结果
+// jpegDisplayImage 统一JPEG显示变换，按行块并行调用批量ColorConverter直写Pix
 // 入参: ctx 取消上下文, source 源像素, profile 颜色配置，可为nil
 // 返回: image.Image 显示像素, error 变换或取消错误
 func jpegDisplayImage(ctx context.Context, source image.Image, profile *pdfgo.ColorSpace) (image.Image, error) {
@@ -276,46 +283,57 @@ func jpegDisplayImage(ctx context.Context, source image.Image, profile *pdfgo.Co
 		}
 		return source, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	bounds := cmyk.Bounds()
-	if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > math.MaxInt/8/bounds.Dy() {
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 || w > math.MaxInt/8/h {
 		return nil, fmt.Errorf("JPEG color image dimensions exceed capacity")
 	}
-	pixels := image.NewNRGBA64(bounds)
+	srcSpace := profile
 	var intent pdfgo.Name
-	if profile != nil {
-		intent = profile.DefaultIntent()
+	if srcSpace == nil {
+		srcSpace = &pdfgo.ColorSpace{Model: "DeviceCMYK"}
+	} else {
+		intent = srcSpace.DefaultIntent()
 	}
-	var previous color.CMYK
-	var previousPixel color.NRGBA64
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if (x-bounds.Min.X)&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
+	dstSpace := &pdfgo.ColorSpace{Model: "DeviceRGB"}
+	conv, err := dstSpace.PrepareConversion(srcSpace, intent, pdfgo.ColorConversion{})
+	if err != nil {
+		return nil, err
+	}
+	pixels := image.NewNRGBA64(bounds)
+	rowSrcBytes := w * 4
+	err = parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		rgbRow := make([]byte, w*3)
+		for y := y0; y < y1; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			ink := cmyk.CMYKAt(x, y)
-			if previousPixel.A != 0 && ink == previous {
-				pixels.SetNRGBA64(x, y, previousPixel)
-				continue
+			srcOff := y * cmyk.Stride
+			if err := conv.ConvertRow(rgbRow, cmyk.Pix[srcOff:srcOff+rowSrcBytes]); err != nil {
+				return err
 			}
-			var rgb [3]float64
-			if profile == nil {
-				rgb = pdfgo.DeviceCMYKToSRGB(float64(ink.C)/255, float64(ink.M)/255, float64(ink.Y)/255, float64(ink.K)/255)
-			} else {
-				values := [4]float64{float64(ink.C) / 255, float64(ink.M) / 255, float64(ink.Y) / 255, float64(ink.K) / 255}
-				var err error
-				rgb, err = profile.SRGB(values[:], intent)
-				if err != nil {
-					return nil, err
-				}
+			dstRow := pixels.Pix[y*pixels.Stride:]
+			for x := range w {
+				so, do := x*3, x*8
+				rv, gv, bv := rgbRow[so], rgbRow[so+1], rgbRow[so+2]
+				dstRow[do], dstRow[do+1] = rv, rv
+				dstRow[do+2], dstRow[do+3] = gv, gv
+				dstRow[do+4], dstRow[do+5] = bv, bv
+				dstRow[do+6], dstRow[do+7] = 0xff, 0xff
 			}
-			previous = ink
-			previousPixel = color.NRGBA64{R: colorWord(rgb[0]), G: colorWord(rgb[1]), B: colorWord(rgb[2]), A: 65535}
-			pixels.SetNRGBA64(x, y, previousPixel)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &colorImage{NRGBA64: pixels, source: source}, nil
+	return &colorImage{NRGBA64: pixels, opaque: true}, nil
 }
 
 // colorWord 将归一化颜色舍入为十六位分量

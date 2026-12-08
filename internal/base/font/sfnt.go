@@ -51,12 +51,23 @@ type SFNT struct {
 	cidToGID                           map[uint16]uint16
 }
 
+// sfntCmapFormat4 保存有序cmap format 4原始段表偏移，用于二分查找和按需反查
+type sfntCmapFormat4 struct {
+	data     []byte
+	segCount int
+	endPos   int
+	startPos int
+	deltaPos int
+	rangePos int
+}
+
 // sfntCmap 保存编码记录及字符映射，连续区间与共享子表不重复展开
 type sfntCmap struct {
 	platform, encoding, format uint16
 	offset                     uint32
 	mapping                    map[rune]uint16
 	groups                     []byte
+	format4                    *sfntCmapFormat4
 	entries                    uint64
 	duplicate                  bool
 }
@@ -111,6 +122,12 @@ func ParseSFNTTables(table map[string][]byte) (*SFNT, error) {
 	f.hasCmapVariations = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.format == 14 })
 	for _, cmap := range f.cmaps {
 		if cmap.duplicate {
+			continue
+		}
+		if cmap.format4 != nil {
+			if cmap.format4.hasOutOfRange(f.count) {
+				return nil, fmt.Errorf("cmap glyph index out of range")
+			}
 			continue
 		}
 		if cmap.groups != nil {
@@ -169,7 +186,13 @@ func readSFNTCmaps(data []byte) ([]sfntCmap, error) {
 			case 0:
 				parseCmapFormat0(sub, cmap.mapping)
 			case 4:
-				parseCmapFormat4(sub, cmap.mapping)
+				if f4, entries, ok := parseSFNTFormat4(sub); ok {
+					cmap.format4 = f4
+					cmap.entries = entries
+					cmap.mapping = nil
+				} else {
+					parseCmapFormat4(sub, cmap.mapping)
+				}
 			case 6:
 				parseCmapFormat6(sub, cmap.mapping)
 			case 12:
@@ -375,10 +398,168 @@ func (c sfntCmap) priority() int {
 	return 4
 }
 
+// parseSFNTFormat4 校验有序cmap format 4原始段表并统计有效映射数，无序时回退展开表
+// 入参: sub Format4子表字节
+// 返回: *sfntCmapFormat4 原始段表视图, uint64 有效映射数, bool 是否支持二分查找
+func parseSFNTFormat4(sub []byte) (*sfntCmapFormat4, uint64, bool) {
+	if len(sub) < 16 {
+		return nil, 0, false
+	}
+	length := int(binary.BigEndian.Uint16(sub[2:4]))
+	if length > len(sub) {
+		length = len(sub)
+	}
+	segCount := int(binary.BigEndian.Uint16(sub[6:8]) / 2)
+	endPos := 14
+	startPos := endPos + segCount*2 + 2
+	deltaPos := startPos + segCount*2
+	rangePos := deltaPos + segCount*2
+	if segCount == 0 || rangePos+segCount*2 > length {
+		return nil, 0, false
+	}
+	var entries uint64
+	hasPrev := false
+	var prevEnd uint16
+	for i := range segCount {
+		end := binary.BigEndian.Uint16(sub[endPos+i*2:])
+		start := binary.BigEndian.Uint16(sub[startPos+i*2:])
+		if start > end {
+			return nil, 0, false
+		}
+		if hasPrev && start <= prevEnd {
+			return nil, 0, false
+		}
+		hasPrev = true
+		prevEnd = end
+		if start == 0xFFFF && end == 0xFFFF {
+			continue
+		}
+		delta := binary.BigEndian.Uint16(sub[deltaPos+i*2:])
+		rangeOffsetPos := rangePos + i*2
+		rangeOffset := binary.BigEndian.Uint16(sub[rangeOffsetPos:])
+		if rangeOffset == 0 {
+			span := uint64(end) - uint64(start) + 1
+			zeroCode := uint16(0 - delta)
+			if zeroCode >= start && zeroCode <= end {
+				span--
+			}
+			entries += span
+			continue
+		}
+		for c := uint32(start); c <= uint32(end); c++ {
+			gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
+			if gidPos+2 > length {
+				continue
+			}
+			gid := binary.BigEndian.Uint16(sub[gidPos:])
+			if gid != 0 && uint16(gid+delta) != 0 {
+				entries++
+			}
+		}
+	}
+	return &sfntCmapFormat4{
+		data:     sub[:length],
+		segCount: segCount,
+		endPos:   endPos,
+		startPos: startPos,
+		deltaPos: deltaPos,
+		rangePos: rangePos,
+	}, entries, true
+}
+
+// hasOutOfRange 检查原始Format4段表是否包含越界字形编号
+// 入参: count 字体总字形数
+// 返回: bool 是否存在越界非零字形编号
+func (f4 *sfntCmapFormat4) hasOutOfRange(count uint16) bool {
+	for i := range f4.segCount {
+		end := binary.BigEndian.Uint16(f4.data[f4.endPos+i*2:])
+		start := binary.BigEndian.Uint16(f4.data[f4.startPos+i*2:])
+		if start == 0xFFFF && end == 0xFFFF {
+			continue
+		}
+		delta := binary.BigEndian.Uint16(f4.data[f4.deltaPos+i*2:])
+		rangeOffsetPos := f4.rangePos + i*2
+		rangeOffset := binary.BigEndian.Uint16(f4.data[rangeOffsetPos:])
+		if rangeOffset == 0 {
+			lo := uint32(uint16(start + delta))
+			span := uint32(end - start)
+			maxGID := uint16(0xFFFF)
+			if lo+span < 0x10000 {
+				maxGID = uint16(lo + span)
+			}
+			if maxGID != 0 && maxGID >= count {
+				return true
+			}
+			continue
+		}
+		for c := uint32(start); c <= uint32(end); c++ {
+			gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
+			if gidPos+2 > len(f4.data) {
+				continue
+			}
+			gid := binary.BigEndian.Uint16(f4.data[gidPos:])
+			if gid != 0 {
+				gid = uint16(gid + delta)
+				if gid != 0 && gid >= count {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// lookup 在有序Format4原始段表上二分查找BMP码点对应的字形编号
+// 入参: char 字符
+// 返回: uint16 字形编号, bool 是否存在映射
+func (f4 *sfntCmapFormat4) lookup(char rune) (uint16, bool) {
+	if char < 0 || char > 0xFFFF {
+		return 0, false
+	}
+	code := uint16(char)
+	low, high := 0, f4.segCount
+	for low < high {
+		mid := low + (high-low)/2
+		if binary.BigEndian.Uint16(f4.data[f4.endPos+mid*2:]) < code {
+			low = mid + 1
+		} else {
+			high = mid
+		}
+	}
+	if low >= f4.segCount {
+		return 0, false
+	}
+	end := binary.BigEndian.Uint16(f4.data[f4.endPos+low*2:])
+	start := binary.BigEndian.Uint16(f4.data[f4.startPos+low*2:])
+	if code < start || code > end || start == 0xFFFF && end == 0xFFFF {
+		return 0, false
+	}
+	delta := binary.BigEndian.Uint16(f4.data[f4.deltaPos+low*2:])
+	rangeOffsetPos := f4.rangePos + low*2
+	rangeOffset := binary.BigEndian.Uint16(f4.data[rangeOffsetPos:])
+	var gid uint16
+	if rangeOffset == 0 {
+		gid = uint16(code + delta)
+	} else {
+		gidPos := rangeOffsetPos + int(rangeOffset) + int(code-start)*2
+		if gidPos+2 > len(f4.data) {
+			return 0, false
+		}
+		gid = binary.BigEndian.Uint16(f4.data[gidPos:])
+		if gid != 0 {
+			gid = uint16(gid + delta)
+		}
+	}
+	return gid, gid != 0
+}
+
 // lookup 查找原字符映射，连续编码段使用有序区间查询
 // 入参: char 字符
 // 返回: uint16 字形编号, bool 是否存在映射
 func (c sfntCmap) lookup(char rune) (uint16, bool) {
+	if c.format4 != nil {
+		return c.format4.lookup(char)
+	}
 	if glyph, ok := c.mapping[char]; ok {
 		return glyph, true
 	}
@@ -485,6 +666,54 @@ func (f *SFNT) glyphCharacters(gid uint16) []rune {
 				continue
 			}
 			groupCap += len(cmap.groups) / 12
+			if cmap.format4 != nil {
+				groupCap += cmap.format4.segCount
+				f4 := cmap.format4
+				for i := range f4.segCount {
+					end := binary.BigEndian.Uint16(f4.data[f4.endPos+i*2:])
+					start := binary.BigEndian.Uint16(f4.data[f4.startPos+i*2:])
+					if start == 0xFFFF && end == 0xFFFF {
+						continue
+					}
+					rangeOffsetPos := f4.rangePos + i*2
+					rangeOffset := binary.BigEndian.Uint16(f4.data[rangeOffsetPos:])
+					if rangeOffset == 0 {
+						continue
+					}
+					delta := binary.BigEndian.Uint16(f4.data[f4.deltaPos+i*2:])
+					for c := uint32(start); c <= uint32(end); c++ {
+						gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
+						if gidPos+2 > len(f4.data) {
+							continue
+						}
+						glyph := binary.BigEndian.Uint16(f4.data[gidPos:])
+						if glyph == 0 {
+							continue
+						}
+						glyph = uint16(glyph + delta)
+						if glyph == 0 {
+							continue
+						}
+						char := rune(c)
+						mapped := char
+						if !f.hasUnicodeCmap && !f.hasSymbolCmap && cmap.isMacRoman() {
+							if char < 0 || char > 0xFF {
+								continue
+							}
+							if char >= 0x80 {
+								mapped = charmap.Macintosh.DecodeByte(byte(char))
+								if mapped == utf8.RuneError || !utf8.ValidRune(mapped) {
+									continue
+								}
+							}
+						}
+						if !seen[mapped] && f.GlyphIndex(char) == glyph {
+							f.reverse[glyph] = append(f.reverse[glyph], mapped)
+							seen[mapped] = true
+						}
+					}
+				}
+			}
 			for char, glyph := range cmap.mapping {
 				if glyph == 0 {
 					continue
@@ -507,14 +736,81 @@ func (f *SFNT) glyphCharacters(gid uint16) []rune {
 				}
 			}
 		}
-		for _, chars := range f.reverse {
-			slices.Sort(chars)
-		}
 		if groupCap > 0 {
 			groups := make([]sfntReverseGroup, 0, groupCap)
 			for _, cmap := range f.cmaps {
 				if f.skipReverseCmap(cmap) {
 					continue
+				}
+				if cmap.format4 != nil {
+					f4 := cmap.format4
+					isMac := !f.hasUnicodeCmap && !f.hasSymbolCmap && cmap.isMacRoman()
+					for i := range f4.segCount {
+						end := binary.BigEndian.Uint16(f4.data[f4.endPos+i*2:])
+						start := binary.BigEndian.Uint16(f4.data[f4.startPos+i*2:])
+						if start == 0xFFFF && end == 0xFFFF {
+							continue
+						}
+						if binary.BigEndian.Uint16(f4.data[f4.rangePos+i*2:]) != 0 {
+							continue
+						}
+						delta := binary.BigEndian.Uint16(f4.data[f4.deltaPos+i*2:])
+						if isMac {
+							for c := uint32(start); c <= uint32(end) && c <= 0xFF; c++ {
+								glyph := uint16(uint16(c) + delta)
+								if glyph == 0 {
+									continue
+								}
+								char := rune(c)
+								mapped := char
+								if char >= 0x80 {
+									mapped = charmap.Macintosh.DecodeByte(byte(char))
+									if mapped == utf8.RuneError || !utf8.ValidRune(mapped) {
+										continue
+									}
+								}
+								if !seen[mapped] && f.GlyphIndex(char) == glyph {
+									f.reverse[glyph] = append(f.reverse[glyph], mapped)
+									seen[mapped] = true
+								}
+							}
+							continue
+						}
+						lo := uint32(uint16(start + delta))
+						span := uint32(end - start)
+						if lo+span < 0x10000 {
+							sGID, sChar := lo, uint32(start)
+							if sGID == 0 {
+								if span == 0 {
+									continue
+								}
+								sGID++
+								sChar++
+							}
+							groups = append(groups, sfntReverseGroup{
+								startGID:  uint16(sGID),
+								endGID:    uint16(lo + span),
+								startChar: sChar,
+							})
+						} else {
+							firstLen := 0x10000 - lo
+							if lo != 0 {
+								groups = append(groups, sfntReverseGroup{
+									startGID:  uint16(lo),
+									endGID:    0xFFFF,
+									startChar: uint32(start),
+								})
+							}
+							rem := span + 1 - firstLen
+							if rem > 1 {
+								groups = append(groups, sfntReverseGroup{
+									startGID:  1,
+									endGID:    uint16(rem - 1),
+									startChar: uint32(start) + firstLen + 1,
+								})
+							}
+						}
+					}
 				}
 				for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
 					group := cmap.groups[offset:]
@@ -562,6 +858,9 @@ func (f *SFNT) glyphCharacters(gid uint16) []rune {
 				}
 				f.reverseGroups = groups
 			}
+		}
+		for _, chars := range f.reverse {
+			slices.Sort(chars)
 		}
 	})
 	if gid == 0 {

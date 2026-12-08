@@ -26,24 +26,24 @@ import (
 
 // pdfCompositeImageSampler 将单张图像的逆矩阵、像素视图、蒙版底色与色彩转换器提到像素循环外复用
 type pdfCompositeImageSampler struct {
-	mark         *pdfgo.ImageMark
-	space        *pdfgo.ColorSpace
-	inverse      pdfgo.Matrix
-	process      *pdfgo.ImageProcess
-	source       *pdfgo.ImageComponents
-	bounds       image.Rectangle
-	dx, dy       int
-	fdx, fdy     float64
-	interpolate  bool
-	imageMask    bool
-	maskPattern  bool
-	maskSolid    bool
-	maskColor    [4]float64
-	maskVisible  bool
-	sameSpace    bool
-	srcComps     int
-	converter    pdfgo.ColorConverter
-	cacheColor   *pdfCompositeImageColor
+	mark        *pdfgo.ImageMark
+	space       *pdfgo.ColorSpace
+	inverse     pdfgo.Matrix
+	process     *pdfgo.ImageProcess
+	source      *pdfgo.ImageComponents
+	bounds      image.Rectangle
+	dx, dy      int
+	fdx, fdy    float64
+	interpolate bool
+	imageMask   bool
+	maskPattern bool
+	maskSolid   bool
+	maskColor   [4]float64
+	maskVisible bool
+	sameSpace   bool
+	srcComps    int
+	converter   pdfgo.ColorConverter
+	cacheColor  *pdfCompositeImageColor
 }
 
 // draw 按原始顺序在当前颜色空间绘制图元及透明组
@@ -649,33 +649,79 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 			}
 		}
 		components := parent.Components()
-		var prevIn, prevOut [4]float64
-		prevReady := false
-		for i := range pixels {
-			if i%pdfCompositeTileSize == 0 {
-				if err := c.importer.ctx.Err(); err != nil {
+		if !sameSpace && parent.Model != "Lab" && converter.SourceComponents() > 0 && converter.DestinationComponents() > 0 {
+			srcC, dstC := converter.SourceComponents(), converter.DestinationComponents()
+			batchSrc := make([]float64, 0, min(len(pixels), 1024)*srcC)
+			batchDst := make([]float64, 0, min(len(pixels), 1024)*dstC)
+			batchIdx := make([]int, 0, min(len(pixels), 1024))
+			flushBg := func() error {
+				if len(batchIdx) == 0 {
+					return nil
+				}
+				batchDst = batchDst[:len(batchIdx)*dstC]
+				if err := converter.ConvertSlice(batchDst, batchSrc); err != nil {
 					return err
 				}
+				for k, idx := range batchIdx {
+					var v [4]float64
+					copy(v[:dstC], batchDst[k*dstC:(k+1)*dstC])
+					background[idx] = pdfCompositePixel{Values: v, Alpha: pixels[idx].Alpha}
+				}
+				batchSrc = batchSrc[:0]
+				batchIdx = batchIdx[:0]
+				return nil
 			}
-			pixel := &pixels[i]
-			if pixel.Alpha == 0 {
-				background[i] = pdfCompositePixel{}
-				continue
-			}
-			values := pixel.Values
-			if !sameSpace {
-				if prevReady && values == prevIn {
-					values = prevOut
-				} else {
-					converted, err := converter.Convert(values[:components])
-					if err != nil {
+			for i := range pixels {
+				if i%pdfCompositeTileSize == 0 {
+					if err := c.importer.ctx.Err(); err != nil {
 						return err
 					}
-					prevIn, prevOut, prevReady = values, converted, true
-					values = converted
+				}
+				pixel := &pixels[i]
+				if pixel.Alpha == 0 {
+					background[i] = pdfCompositePixel{}
+					continue
+				}
+				batchSrc = append(batchSrc, pixel.Values[:srcC]...)
+				batchIdx = append(batchIdx, i)
+				if len(batchIdx) == 1024 {
+					if err := flushBg(); err != nil {
+						return err
+					}
 				}
 			}
-			background[i] = pdfCompositePixel{Values: values, Alpha: pixel.Alpha}
+			if err := flushBg(); err != nil {
+				return err
+			}
+		} else {
+			var prevIn, prevOut [4]float64
+			prevReady := false
+			for i := range pixels {
+				if i%pdfCompositeTileSize == 0 {
+					if err := c.importer.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				pixel := &pixels[i]
+				if pixel.Alpha == 0 {
+					background[i] = pdfCompositePixel{}
+					continue
+				}
+				values := pixel.Values
+				if !sameSpace {
+					if prevReady && values == prevIn {
+						values = prevOut
+					} else {
+						converted, err := converter.Convert(values[:components])
+						if err != nil {
+							return err
+						}
+						prevIn, prevOut, prevReady = values, converted, true
+						values = converted
+					}
+				}
+				background[i] = pdfCompositePixel{Values: values, Alpha: pixel.Alpha}
+			}
 		}
 		if !sharedInitial {
 			copy(result, initial)
@@ -1418,4 +1464,603 @@ func (s *pdfCompositeColorSampler) color(point pdfgo.Point) ([4]float64, bool, e
 		s.values[key] = values
 	}
 	return values, visible, err
+}
+
+// draw32 在常规sRGB或Gray空间使用24字节单精度缓冲顺序绘制图元及透明组
+// 入参: nodes 图元列表, pixels 单精度像素缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) draw32(nodes []pdfCompositeNode, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
+	if err := c.importer.ctx.Err(); err != nil {
+		return err
+	}
+	for _, node := range nodes {
+		if err := c.importer.ctx.Err(); err != nil {
+			return err
+		}
+		if node.group != nil {
+			if err := c.drawGroup32(node, pixels, space); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := c.drawMark32(node, pixels, space); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drawMark32 在单精度路径下绘制单个图元的填充与描边并保留挖空语义
+// 入参: node 图元, pixels 单精度像素缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) drawMark32(node pdfCompositeNode, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
+	box, err := c.markBounds(node)
+	if err != nil {
+		return err
+	}
+	region := c.pixelBounds(box)
+	if region.Empty() {
+		return nil
+	}
+	style, fill, stroke := node.style()
+	mask, err := c.mask(style.SoftMask, space)
+	if err != nil {
+		return err
+	}
+	var initial []codecpdf.CompositePixel32
+	if fill && stroke {
+		initial = c.acquirePixels32(len(pixels))
+		defer c.releasePixels32(initial)
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			start, end := y*c.width+region.Min.X, y*c.width+region.Max.X
+			copy(initial[start:end], pixels[start:end])
+		}
+	}
+	for _, outline := range []bool{false, true} {
+		if outline && !stroke || !outline && !fill {
+			continue
+		}
+		paint := style.Fill
+		if outline {
+			paint = style.Stroke
+		}
+		var knockout []codecpdf.CompositePixel32
+		if outline {
+			knockout = initial
+		}
+		if err := c.drawPaint32(node, outline, paint, style.BlendMode, mask, knockout, pixels, space); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drawPaint32 在单精度路径下结合几何覆盖、纯色快路、渐变与图像采样完成混合
+// 入参: node 图元, outline 描边标志, paint 画刷, mode 混合模式, mask 可选软蒙版, initial 挖空初始背景, pixels 输出缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint pdfgo.Paint, mode pdfgo.Name, mask []float64, initial []codecpdf.CompositePixel32, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
+	coverage, covRect, err := c.coverageRect(node, outline)
+	if err != nil || coverage == nil {
+		return err
+	}
+	defer c.releaseCoverage(coverage)
+	style, _, _ := node.style()
+	imageShape := false
+	if node.image != nil && (node.image.Image.ImageMask || node.image.Image.Mask != nil) {
+		soft, err := node.image.Image.HasSoftMask()
+		if err != nil {
+			return err
+		}
+		imageShape = !soft
+	}
+	step := 25.4 / c.importer.rasterDPI
+	solid := paint.Axial == nil && paint.Radial == nil && paint.Function == nil && paint.Tiling == nil && paint.Mesh == nil && paint.Shading == nil
+	uniform := node.image == nil && solid
+	var shading []pdfShadingPixel
+	if paint.Mesh != nil && (node.image == nil || node.image.Image.ImageMask) {
+		shading, err = c.mesh(paint.Mesh, space, style.ColorConversion)
+		if err != nil {
+			return err
+		}
+	} else if (paint.Axial != nil || paint.Radial != nil || paint.Function != nil) && (node.image == nil || node.image.Image.ImageMask) {
+		shading, err = c.gradient(paint, space, &node, outline)
+		if err != nil {
+			return err
+		}
+	}
+	var sampler *pdfCompositeColorSampler
+	if g := paint.Axial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
+		sampler = &pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion}
+	}
+	if g := paint.Radial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
+		sampler = &pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion}
+	}
+	region := covRect
+	var uniformPoint pdfgo.Point
+	if sampler != nil && node.image == nil && !region.Empty() && c.inverse[1] == 0 && c.inverse[2] == 0 {
+		first := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(region.Min.Y)+.5)*step})
+		last := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Max.X)-.5)*step, Y: c.box.Y + (float64(region.Max.Y)-.5)*step})
+		if sampler.constant(first, last) {
+			uniform, uniformPoint = true, first
+		}
+	}
+	graySpace := space.Model == "DeviceGray" && !space.Calibrated()
+	recordOrigin := func() {
+		if c.origins == nil {
+			return
+		}
+		switch {
+		case node.path != nil:
+			c.origins.add(node.path.Sequence)
+		case node.text != nil:
+			origin := c.importer.textOrigin(*node.text)
+			c.origins.add(origin.sequence)
+			for _, sequence := range origin.related {
+				c.origins.add(sequence)
+			}
+		case node.image != nil:
+			c.origins.add(node.image.Sequence)
+		}
+	}
+	covW := covRect.Dx()
+	if uniform && !style.AlphaIsShape && codecpdf.NormalBlend(mode) && mask == nil && initial == nil {
+		var uVals [4]float64
+		if sampler != nil {
+			uVals, _, err = sampler.color(uniformPoint)
+		} else {
+			uVals, _, err = codecpdf.CompositeColor(paint, pdfgo.Point{}, space, style.RenderingIntent, style.ColorConversion)
+		}
+		if err != nil {
+			return err
+		}
+		sr, sg, sb := float32(uVals[0]), float32(uVals[1]), float32(uVals[2])
+		if graySpace {
+			sg, sb = sr, sr
+		}
+		pa := float32(paint.Alpha)
+		originRecorded := c.origins == nil
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			if y&15 == 0 {
+				if err := c.importer.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			cy := y - covRect.Min.Y
+			row := codecpdf.CoverageRow(coverage, cy, 0, covW)
+			rowBase := y * c.width
+			if row != nil {
+				for x := region.Min.X; x < region.Max.X; x++ {
+					aByte := row[4*(x-covRect.Min.X)+3]
+					if aByte == 0 {
+						continue
+					}
+					if !originRecorded {
+						recordOrigin()
+						originRecorded = true
+					}
+					tp := &pixels[rowBase+x]
+					if aByte == 255 && pa == 1 {
+						*tp = codecpdf.CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+						continue
+					}
+					shape := codecpdf.Inv255LUT32[aByte]
+					sa := shape * pa
+					if sa > 0 {
+						da := tp.Alpha
+						if da <= 0 || sa >= 1 {
+							tp.R, tp.G, tp.B = sr, sg, sb
+							tp.Alpha = sa
+						} else {
+							invA := 1 - sa
+							outA := sa + da*invA
+							invOut := 1 / outA
+							wB := da * invA * invOut
+							wS := sa * invOut
+							tp.R = tp.R*wB + sr*wS
+							tp.G = tp.G*wB + sg*wS
+							tp.B = tp.B*wB + sb*wS
+							tp.Alpha = outA
+						}
+						tp.Effect = sa + tp.Effect*(1-sa)
+					}
+					tp.Shape = shape + tp.Shape*(1-shape)
+					if tp.Effect > tp.Shape {
+						tp.Effect = tp.Shape
+					}
+				}
+				continue
+			}
+			for x := region.Min.X; x < region.Max.X; x++ {
+				a := baseimage.AlphaAt(coverage, x-covRect.Min.X, cy)
+				if a == 0 {
+					continue
+				}
+				if !originRecorded {
+					recordOrigin()
+					originRecorded = true
+				}
+				tp := &pixels[rowBase+x]
+				shape := float32(a) / 65535
+				sa := shape * pa
+				if sa > 0 {
+					if err := codecpdf.CompositeOver32(tp, sr, sg, sb, sa, space, mode); err != nil {
+						return err
+					}
+				}
+				tp.Shape = shape + tp.Shape*(1-shape)
+				if tp.Effect > tp.Shape {
+					tp.Effect = tp.Shape
+				}
+			}
+		}
+		return nil
+	}
+	var imgSampler *pdfCompositeImageSampler
+	if node.image != nil && !region.Empty() {
+		imgSampler, err = c.prepareImageSampler(node.image, space)
+		if err != nil {
+			return err
+		}
+	}
+	var uniformValues [4]float64
+	uniformReady := false
+	originRecorded := c.origins == nil
+	pageDx, pageDy := c.inverse[0]*step, c.inverse[1]*step
+	for y := region.Min.Y; y < region.Max.Y; y++ {
+		if y&15 == 0 {
+			if err := c.importer.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		cy := y - covRect.Min.Y
+		row := codecpdf.CoverageRow(coverage, cy, 0, covW)
+		rowBase := y * c.width
+		pagePt := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
+		for x := region.Min.X; x < region.Max.X; x++ {
+			curPt := pagePt
+			pagePt.X += pageDx
+			pagePt.Y += pageDy
+			cx := x - covRect.Min.X
+			var shape float32
+			if row != nil {
+				aByte := row[4*cx+3]
+				if aByte == 0 {
+					continue
+				}
+				shape = codecpdf.Inv255LUT32[aByte]
+			} else {
+				a := baseimage.AlphaAt(coverage, cx, cy)
+				if a == 0 {
+					continue
+				}
+				shape = float32(a) / 65535
+			}
+			index := rowBase + x
+			opacity := float32(paint.Alpha)
+			if mask != nil {
+				opacity *= float32(mask[index])
+			}
+			var sr, sg, sb float32
+			if shading != nil {
+				sv := shading[index]
+				sr, sg, sb = float32(sv.Values[0]), float32(sv.Values[1]), float32(sv.Values[2])
+				if paint.Mesh == nil {
+					shape = float32(sv.Shape)
+				} else {
+					shape *= float32(sv.Shape)
+				}
+				if node.image != nil && paint.Mesh != nil {
+					_, alpha, imgErr := imgSampler.color(curPt)
+					if imgErr != nil {
+						return imgErr
+					}
+					if c.shadingSource || imageShape {
+						shape *= float32(alpha)
+					} else {
+						opacity *= float32(alpha)
+					}
+				}
+			} else if uniform {
+				if !uniformReady {
+					if sampler != nil {
+						uniformValues, _, err = sampler.color(uniformPoint)
+					} else {
+						uniformValues, _, err = codecpdf.CompositeColor(paint, pdfgo.Point{}, space, style.RenderingIntent, style.ColorConversion)
+					}
+					if err != nil {
+						return err
+					}
+					uniformReady = true
+				}
+				sr, sg, sb = float32(uniformValues[0]), float32(uniformValues[1]), float32(uniformValues[2])
+			} else if node.image != nil {
+				vals, alpha, imgErr := imgSampler.color(curPt)
+				if imgErr != nil {
+					return imgErr
+				}
+				if sampler != nil {
+					var visible bool
+					vals, visible, err = sampler.color(curPt)
+					if err != nil {
+						return err
+					}
+					if !visible {
+						alpha = 0
+					}
+				}
+				sr, sg, sb = float32(vals[0]), float32(vals[1]), float32(vals[2])
+				if c.shadingSource || imageShape {
+					shape *= float32(alpha)
+				} else {
+					opacity *= float32(alpha)
+				}
+			} else {
+				var vals [4]float64
+				var visible bool
+				if sampler != nil {
+					vals, visible, err = sampler.color(curPt)
+				} else {
+					vals, visible, err = codecpdf.CompositeColor(paint, curPt, space, style.RenderingIntent, style.ColorConversion)
+				}
+				if err != nil {
+					return err
+				}
+				if !visible {
+					shape = 0
+				}
+				sr, sg, sb = float32(vals[0]), float32(vals[1]), float32(vals[2])
+			}
+			if graySpace {
+				sg, sb = sr, sr
+			}
+			if style.AlphaIsShape {
+				shape, opacity = shape*opacity, 1
+			}
+			if !originRecorded && shape != 0 {
+				recordOrigin()
+				originRecorded = true
+			}
+			if initial != nil {
+				pixel := initial[index]
+				if err := codecpdf.CompositeOver32(&pixel, sr, sg, sb, opacity, space, mode); err != nil {
+					return err
+				}
+				if shape >= 1 {
+					tp := &pixels[index]
+					tp.R, tp.G, tp.B = pixel.R, pixel.G, pixel.B
+					tp.Alpha, tp.Effect, tp.Shape = pixel.Alpha, pixel.Effect, 1
+				} else {
+					codecpdf.CompositeInterpolate32(&pixels[index], pixel, shape)
+					pixels[index].Shape = pixels[index].Shape*(1-shape) + shape
+					if pixels[index].Effect > pixels[index].Shape {
+						pixels[index].Effect = pixels[index].Shape
+					}
+				}
+			} else {
+				tp := &pixels[index]
+				if err := codecpdf.CompositeOver32(tp, sr, sg, sb, shape*opacity, space, mode); err != nil {
+					return err
+				}
+				tp.Shape = shape + tp.Shape*(1-shape)
+				if tp.Effect > tp.Shape {
+					tp.Effect = tp.Shape
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// drawGroup32 在单精度路径下按紧包围盒裁剪透明组并复用池化单精度缓冲
+// 入参: node 透明组, pixels 父组像素, parent 父混合空间
+// 返回: error 颜色或合成错误
+func (c *pdfCompositor) drawGroup32(node pdfCompositeNode, pixels []codecpdf.CompositePixel32, parent *pdfgo.ColorSpace) error {
+	g := node.group
+	b, err := c.groupBounds(node)
+	if err != nil {
+		return err
+	}
+	if b.W <= 0 || b.H <= 0 || b.X >= c.box.X+c.box.W || b.Y >= c.box.Y+c.box.H || b.X+b.W <= c.box.X || b.Y+b.H <= c.box.Y {
+		return nil
+	}
+	region := c.pixelBounds(b)
+	if region.Empty() {
+		return nil
+	}
+	space := g.ColorSpace
+	if space == nil {
+		space = parent
+	}
+	sharedInitial := !g.Isolated && !g.Knockout
+	if sharedInitial && g.Alpha == 1 && g.SoftMask == nil && codecpdf.NormalBlend(g.BlendMode) {
+		return c.draw32(node.children, pixels, space)
+	}
+	subW, subH := region.Dx(), region.Dy()
+	if subW < c.width || subH < c.height {
+		step := 25.4 / c.importer.rasterDPI
+		sub := *c
+		sub.box = Box{X: c.box.X + float64(region.Min.X)*step, Y: c.box.Y + float64(region.Min.Y)*step, W: float64(subW) * step, H: float64(subH) * step}
+		sub.width, sub.height = subW, subH
+		sub.masks = map[*pdfgo.SoftMask][]float64{}
+		sub.clipMasks = nil
+		sub.gradients, sub.meshes = nil, nil
+		subPixels := c.acquirePixels32(subW * subH)
+		defer c.releasePixels32(subPixels)
+		for y := range subH {
+			srcOff := (region.Min.Y+y)*c.width + region.Min.X
+			dstOff := y * subW
+			copy(subPixels[dstOff:dstOff+subW], pixels[srcOff:srcOff+subW])
+		}
+		err := sub.drawGroupRegion32(node, subPixels, space, sharedInitial, image.Rect(0, 0, subW, subH))
+		sub.releaseMasks()
+		if err != nil {
+			return err
+		}
+		for y := range subH {
+			dstOff := (region.Min.Y+y)*c.width + region.Min.X
+			srcOff := y * subW
+			copy(pixels[dstOff:dstOff+subW], subPixels[srcOff:srcOff+subW])
+		}
+		return nil
+	}
+	return c.drawGroupRegion32(node, pixels, space, sharedInitial, region)
+}
+
+// drawGroupRegion32 在单精度紧致区域内执行透明组隔离、挖空与背景移除合成
+// 入参: node 透明组, pixels 父区域像素, space 混合空间, sharedInitial 是否共享背景, region 覆盖区域
+// 返回: error 颜色或合成错误
+func (c *pdfCompositor) drawGroupRegion32(node pdfCompositeNode, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace, sharedInitial bool, region image.Rectangle) error {
+	g := node.group
+	var initial []codecpdf.CompositePixel32
+	if sharedInitial {
+		initial = pixels
+	} else if !g.Isolated || g.Knockout {
+		initial = c.acquirePixels32(len(pixels))
+		defer c.releasePixels32(initial)
+	}
+	result := c.acquirePixels32(len(pixels))
+	defer c.releasePixels32(result)
+	if g.Isolated {
+		if initial != nil {
+			clear(initial)
+		}
+		clear(result)
+	} else {
+		background := initial
+		if sharedInitial {
+			background = result
+		}
+		for i := range pixels {
+			p := &pixels[i]
+			if p.Alpha == 0 {
+				background[i] = codecpdf.CompositePixel32{}
+				continue
+			}
+			background[i] = codecpdf.CompositePixel32{R: p.R, G: p.G, B: p.B, Alpha: p.Alpha}
+		}
+		if !sharedInitial {
+			copy(result, initial)
+		}
+	}
+	local := *c
+	if g.Knockout {
+		if err := local.drawKnockout32(node.children, initial, result, space); err != nil {
+			return err
+		}
+	} else {
+		if err := local.draw32(node.children, result, space); err != nil {
+			return err
+		}
+	}
+	c.gradients, c.meshes, c.clipMasks = local.gradients, local.meshes, local.clipMasks
+	mask, err := c.mask(g.SoftMask, space)
+	if err != nil {
+		return err
+	}
+	if g.AlphaIsShape {
+		a32 := float32(g.Alpha)
+		for i := range result {
+			scale := a32
+			if mask != nil {
+				scale *= float32(mask[i])
+			}
+			result[i].Shape *= scale
+		}
+	}
+	return codecpdf.CompositeGroupRegion32(c.importer.ctx, pixels, initial, result, c.width, region, space, float32(g.Alpha), mask, g.BlendMode)
+}
+
+// drawKnockout32 在单精度路径下执行挖空透明组逐对象替换合成
+// 入参: nodes 子节点列表, initial 组初始背景, pixels 当前累积结果, space 混合空间
+// 返回: error 绘制或取消错误
+func (c *pdfCompositor) drawKnockout32(nodes []pdfCompositeNode, initial, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
+	if err := c.importer.ctx.Err(); err != nil {
+		return err
+	}
+	var candidate []codecpdf.CompositePixel32
+	local := *c
+	ensureCandidate := func() {
+		if candidate == nil {
+			candidate = c.acquirePixels32(len(initial))
+			copy(candidate, initial)
+		}
+	}
+	defer func() {
+		if candidate != nil {
+			c.releasePixels32(candidate)
+		}
+	}()
+	for _, node := range nodes {
+		if node.group == nil {
+			style, fill, stroke := node.style()
+			if fill != stroke {
+				box, err := c.markBounds(node)
+				if err != nil {
+					return err
+				}
+				if c.pixelBounds(box).Empty() {
+					continue
+				}
+				paint := style.Fill
+				if stroke {
+					paint = style.Stroke
+				}
+				mask, err := c.mask(style.SoftMask, space)
+				if err != nil {
+					return err
+				}
+				if err := c.drawPaint32(node, stroke, paint, style.BlendMode, mask, initial, pixels, space); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		var box Box
+		var err error
+		if node.group != nil {
+			box, err = c.groupBounds(node)
+		} else {
+			box, err = c.markBounds(node)
+		}
+		if err != nil {
+			return err
+		}
+		region := c.pixelBounds(box)
+		if region.Empty() {
+			continue
+		}
+		ensureCandidate()
+		if err := local.draw32([]pdfCompositeNode{node}, candidate, space); err != nil {
+			return err
+		}
+		isGroup := node.group != nil
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			if y&15 == 0 {
+				if err := c.importer.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			rowStart, rowEnd := y*c.width+region.Min.X, y*c.width+region.Max.X
+			for i := rowStart; i < rowEnd; i++ {
+				cp := &candidate[i]
+				if !isGroup && cp.Shape == 0 {
+					continue
+				}
+				ip := &initial[i]
+				if isGroup && cp.Shape == 0 && cp.Alpha == ip.Alpha && cp.Effect == ip.Effect && cp.R == ip.R && cp.G == ip.G && cp.B == ip.B {
+					continue
+				}
+				src := *cp
+				init := *ip
+				*cp = init
+				if src.Shape != 0 {
+					codecpdf.CompositeKnockout32(&pixels[i], init, src)
+				}
+			}
+		}
+	}
+	if candidate != nil {
+		c.gradients, c.meshes, c.clipMasks = local.gradients, local.meshes, local.clipMasks
+	}
+	return nil
 }

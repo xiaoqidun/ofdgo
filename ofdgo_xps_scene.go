@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"image/png"
 	"math"
 
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
@@ -31,9 +30,42 @@ type xpsSceneConverter struct {
 	ctx              context.Context
 	pageIndex        int
 	objects          []GraphicObject
+	hasPageState     bool
+	pageState        xpsgo.WalkState
 	lastImageLinkGeo *xpsgo.Geometry
 	lastImageLinkURI string
 	lastImageLinkMat xpsgo.Matrix
+}
+
+// capturePageState 在首次场景事件到达时记录页面宽高、内容框与出血框，避免冗余PageHeader解压
+// 入参: state 场景遍历图形状态
+func (c *xpsSceneConverter) capturePageState(state xpsgo.WalkState) {
+	if !c.hasPageState && state.PageWidth > 0 && state.PageHeight > 0 {
+		c.hasPageState = true
+		c.pageState = state
+	}
+}
+
+// capturedPageHeader 由已捕获的遍历状态构造轻量PageHeader，空白页无事件时返回nil
+// 返回: *xpsgo.PageHeader 页面头信息
+func (c *xpsSceneConverter) capturedPageHeader() *xpsgo.PageHeader {
+	if !c.hasPageState {
+		return nil
+	}
+	s := c.pageState
+	header := &xpsgo.PageHeader{
+		Width:  s.PageWidth,
+		Height: s.PageHeight,
+	}
+	if s.PageContentBox.Width > 0 && s.PageContentBox.Height > 0 && (s.PageContentBox.X != 0 || s.PageContentBox.Y != 0 || s.PageContentBox.Width != s.PageWidth || s.PageContentBox.Height != s.PageHeight) {
+		header.HasContentBox = true
+		header.ContentBox = s.PageContentBox
+	}
+	if s.PageBleedBox.Width > 0 && s.PageBleedBox.Height > 0 && (s.PageBleedBox.X != 0 || s.PageBleedBox.Y != 0 || s.PageBleedBox.Width != s.PageWidth || s.PageBleedBox.Height != s.PageHeight) {
+		header.HasBleedBox = true
+		header.BleedBox = s.PageBleedBox
+	}
+	return header
 }
 
 // setPendingImageLink 记录刚由ImageBrush填充绑定的路径链接，避免紧随其后的描边事件重复记链
@@ -166,6 +198,7 @@ func (c *xpsSceneConverter) onEnterGroup(ctx context.Context, ev xpsgo.WalkGroup
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.capturePageState(ev.State)
 	c.clearPendingImageLink()
 	otherReasons := ev.FallbackReasons &^ xpsgo.FallbackMissingWatermarkFont
 	needFallback := ev.State.OpacityMask != nil || (ev.NeedsRasterFallback && (otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone))
@@ -219,6 +252,7 @@ func (c *xpsSceneConverter) onPath(ctx context.Context, ev xpsgo.WalkPathEvent) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.capturePageState(ev.State)
 	if ev.Fill == nil && ev.State.NavigateURI != "" && c.consumePendingImageLink(ev.Data, ev.State.NavigateURI, ev.State.Matrix) {
 		ev.State.NavigateURI = ""
 	} else {
@@ -559,7 +593,7 @@ func (c *xpsSceneConverter) rasterizeElement(ctx context.Context, elem xpsgo.Ele
 		return nil
 	}
 	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, rendered.Image); err != nil {
+	if err := encodePDFPNGContext(ctx, &pngBuf, rendered.Image, pdfImageOpaque(rendered.Image), 1); err != nil {
 		return err
 	}
 	resID, err := c.importer.registerEncodedImage(ctx, pngBuf.Bytes(), rendered.Image)

@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -281,7 +282,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 				return err
 			}
 		}
-		if readerMayHavePageAnnotations(r.reader, page.ID) {
+		if readerMayHavePageAnnotations(r.reader, page.ID) && (!r.textOnly || readerPageAnnotationsMayHaveText(ctx, r.reader, page.ID)) {
 			annotations, err := r.reader.pageAnnotationsContext(ctx, page.ID)
 			if err != nil {
 				return err
@@ -385,6 +386,39 @@ func (r *Renderer) walkTemplatePage(template *PageContent, offsetX, offsetY floa
 		}
 	}
 	return nil
+}
+
+// readerPageAnnotationsMayHaveText 快速字节探针判定页面注释是否可能包含文本或复合图元，免去纯链接注释XML解码
+// 入参: ctx 取消Context, r 文档阅读器, pageID 页面标识
+// 返回: bool 是否需要解码注释XML以提取文本
+func readerPageAnnotationsMayHaveText(ctx context.Context, r *Reader, pageID string) bool {
+	if r == nil {
+		return false
+	}
+	resolvedID := r.resolveAnnotPageID(pageID)
+	if r.doc == nil && r.ofd == nil && r.pageAnnotFiles == nil {
+		return len(r.annots[resolvedID]) > 0
+	}
+	if r.pageAnnotsLoaded != nil && (r.pageAnnotsLoaded[resolvedID] || r.pageAnnotsLoaded[pageID]) {
+		return len(r.annots[resolvedID]) > 0
+	}
+	paths := r.pageAnnotFiles[resolvedID]
+	if len(paths) == 0 {
+		return len(r.annots[resolvedID]) > 0
+	}
+	for _, annotPath := range paths {
+		raw, err := r.readFileViewContext(ctx, annotPath)
+		if err != nil {
+			return true
+		}
+		if len(raw) >= 2 && (raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0 || raw[1] == 0) {
+			return true
+		}
+		if bytes.Contains(raw, []byte("<!ENTITY")) || bytes.Contains(raw, []byte("TextObject")) || bytes.Contains(raw, []byte("CompositeObject")) {
+			return true
+		}
+	}
+	return len(r.annots[resolvedID]) > 0
 }
 
 // walkAnnotation 访问独立注解外观并保持分组、定位与外观边界裁剪

@@ -1130,6 +1130,9 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			}
 			value.DrawParam = v
 		case "LineWidth":
+			if textOnly {
+				continue
+			}
 			v, ok := parseFastXMLFloat(a.val)
 			if !ok {
 				return false
@@ -1137,12 +1140,18 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			value.LineWidth = v
 			value.LineWidthSet = v == 0
 		case "Cap":
+			if textOnly {
+				continue
+			}
 			v, ok := decodeXMLAttrValue(a.val)
 			if !ok {
 				return false
 			}
 			value.Cap = v
 		case "DashPattern":
+			if textOnly {
+				continue
+			}
 			v, ok := decodeXMLAttrValue(a.val)
 			if !ok {
 				return false
@@ -1150,18 +1159,27 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			value.DashPattern = v
 			value.DashPatternSet = v == ""
 		case "DashOffset":
+			if textOnly {
+				continue
+			}
 			v, ok := parseFastXMLFloat(a.val)
 			if !ok {
 				return false
 			}
 			value.DashOffset = &v
 		case "Join":
+			if textOnly {
+				continue
+			}
 			v, ok := decodeXMLAttrValue(a.val)
 			if !ok {
 				return false
 			}
 			value.Join = v
 		case "MiterLimit":
+			if textOnly {
+				continue
+			}
 			v, ok := parseFastXMLFloat(a.val)
 			if !ok {
 				return false
@@ -1219,6 +1237,9 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			}
 			value.CTM = v
 		case "Alpha":
+			if textOnly {
+				continue
+			}
 			v, ok := parseFastXMLInt(a.val)
 			if !ok {
 				return false
@@ -1231,12 +1252,18 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			}
 			value.Visible = &v
 		case "Fill":
+			if textOnly {
+				continue
+			}
 			v, ok := parseFastXMLBool(a.val)
 			if !ok {
 				return false
 			}
 			value.Fill = &v
 		case "Stroke":
+			if textOnly {
+				continue
+			}
 			v, ok := parseFastXMLBool(a.val)
 			if !ok {
 				return false

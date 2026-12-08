@@ -84,19 +84,6 @@ type xpsStreamSession struct {
 	errVal      atomic.Pointer[error]
 }
 
-// newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
-// 入参: ctx 取消Context, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
-// 返回: *xpsStreamSession 初始化后的写出会话
-func newXPSStreamSession(ctx context.Context, writer *xpsgo.StreamWriter, renderer *Renderer, compression CompressionOptions) *xpsStreamSession {
-	return &xpsStreamSession{
-		ctx:         ctx,
-		writer:      writer,
-		renderer:    renderer,
-		compression: compression,
-		pngEncoder:  gfxgo.NewPNGEncoder(),
-	}
-}
-
 // xpsCompiledPage 保存单页XPS页面预备结果与错误
 type xpsCompiledPage struct {
 	prepared *xpsgo.PreparedPage
@@ -131,6 +118,12 @@ type xpsExportImage struct {
 	uri      string
 	viewboxW float64
 	viewboxH float64
+}
+
+// xpsPreloadedPage 保存在链接预扫阶段已读取的页面原始XML或只读解析内容，供渲染阶段复用以消除重复解压
+type xpsPreloadedPage struct {
+	raw     []byte
+	content *PageContent
 }
 
 // RenderXPS 按指定方言流式输出多页XPS 1.0或OpenXPS文档，保留文字、矢量、图像、书签、链接与元数据
@@ -241,8 +234,9 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 	s.pageAnchors = make(map[int][]xpsPageAnchor)
 	s.anchorSeen = make(map[string]bool)
 	var cachedLinks map[int][]PageLink
+	var preloaded []xpsPreloadedPage
 	if !r.printing {
-		cachedLinks, err = s.collectNavigationAnchors(ctx, r, docIdx, pages, pageIDToIndex)
+		cachedLinks, preloaded, err = s.collectNavigationAnchors(ctx, r, docIdx, pages, pageIDToIndex)
 		if err != nil {
 			return err
 		}
@@ -256,7 +250,25 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			return xpsCompiledPage{err: err}
 		}
 		pageCopy := pages[idx]
-		content, err := pageCopy.ReadContent(pageCtx, pageRenderer.reader)
+		var content *PageContent
+		var err error
+		if idx < len(preloaded) {
+			if preloaded[idx].content != nil {
+				content = preloaded[idx].content
+			} else if len(preloaded[idx].raw) > 0 && pageRenderer.reader != nil {
+				content, err = xpsDecodePageFromRaw(pageCtx, pageRenderer.reader, pageCopy.Source, preloaded[idx].raw)
+				preloaded[idx].raw = nil
+			}
+		}
+		if content == nil && err == nil {
+			if pageCopy.Content != nil {
+				content = pageCopy.Content
+			} else if pageRenderer.reader != nil && pageCopy.Source.BaseLoc != "" {
+				content, err = pageRenderer.reader.readPageContentReadOnly(pageCtx, pageCopy.Source, false, false)
+			} else {
+				content, err = pageCopy.ReadContent(pageCtx, pageRenderer.reader)
+			}
+		}
 		if err != nil {
 			return xpsCompiledPage{err: fmt.Errorf("failed to read page %d: %w", idx+1, err)}
 		}
@@ -303,6 +315,9 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 		pageParts[i] = pagePart
 		pages[i].Content = nil
+		if i < len(preloaded) {
+			preloaded[i] = xpsPreloadedPage{}
+		}
 		if progress != nil {
 			if err := progress(i+1, len(pages)); err != nil {
 				return err
@@ -494,9 +509,9 @@ func (s *xpsStreamSession) registerDestAnchor(docIdx, targetIdx int, pages []Ren
 }
 
 // xpsRawXMLMayHaveActions 检测原始XML字节是否可能包含动作、组合图元或模板引用
-// 入参: raw 原始XML字节, checkTemplate 是否检查模板引用
+// 入参: raw 原始XML字节, checkTemplate 是否检查模板引用, checkComposite 是否检查文档级复合图元引用
 // 返回: bool 可能存在动作时为真
-func xpsRawXMLMayHaveActions(raw []byte, checkTemplate bool) bool {
+func xpsRawXMLMayHaveActions(raw []byte, checkTemplate, checkComposite bool) bool {
 	if len(raw) == 0 {
 		return false
 	}
@@ -506,57 +521,112 @@ func xpsRawXMLMayHaveActions(raw []byte, checkTemplate bool) bool {
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return true
 	}
-	if bytes.Contains(raw, []byte("Actions")) || bytes.Contains(raw, []byte("CompositeObject")) {
+	if bytes.Contains(raw, []byte("Actions")) {
+		return true
+	}
+	if bytes.Contains(raw, []byte("CompositeObject")) && (checkComposite || bytes.Contains(raw, []byte("PageRes"))) {
 		return true
 	}
 	return checkTemplate && bytes.Contains(raw, []byte("Template"))
 }
 
-// xpsCanSkipPageLinks 判定未预加载页面是否可零XML解析跳过链接预扫
-// 入参: ctx 取消Context, r 渲染器, source 页面描述, anyTemplateMayHaveLinks 文档是否存在可能含动作的模板页
-// 返回: bool 可安全跳过时为真, error 注释读取或取消错误
-func xpsCanSkipPageLinks(ctx context.Context, r *Renderer, source Page, anyTemplateMayHaveLinks bool) (bool, error) {
+// newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
+// 入参: ctx 取消Context, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
+// 返回: *xpsStreamSession 初始化后的写出会话
+func newXPSStreamSession(ctx context.Context, writer *xpsgo.StreamWriter, renderer *Renderer, compression CompressionOptions) *xpsStreamSession {
+	return &xpsStreamSession{
+		ctx:         ctx,
+		writer:      writer,
+		renderer:    renderer,
+		compression: compression,
+		pngEncoder:  gfxgo.NewPNGEncoder(),
+	}
+}
+
+// xpsDecodePageFromRaw 使用已读取的页面原始XML字节直接构建只读PageContent，免去二次ZIP解压
+// 入参: ctx 取消Context, r 阅读器, page 页面索引描述, raw 已解压页面XML字节
+// 返回: *PageContent 只读页面内容, error 解析或资源加载错误
+func xpsDecodePageFromRaw(ctx context.Context, r *Reader, page Page, raw []byte) (*PageContent, error) {
+	if r.pageReady != nil && !r.pageReady[page.ID] {
+		return nil, ErrIncompleteDocument
+	}
+	if r.doc == nil && r.ofd != nil {
+		if _, err := r.docStructureContext(ctx); err != nil {
+			return nil, err
+		}
+	}
+	content, err := decodePageContent(ctx, raw, false, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal page content: %w", err)
+	}
+	content.ID = page.ID
+	fullPath := r.ResPath(page.BaseLoc)
+	content.pageResources, err = r.collectPageResourcesContext(ctx, fullPath, &content)
+	if err != nil {
+		return nil, err
+	}
+	content.Area, err = r.resolvePageAreaContext(ctx, content.Area, content.Template)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.pageAnnotationsContext(ctx, page.ID); err != nil {
+		return nil, err
+	}
+	if err := r.ensurePageStampsContext(ctx, page.ID); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &content, nil
+}
+
+// xpsCanSkipPageLinks 判定未预加载页面是否可零XML解析跳过链接预扫，同时返回已读取原始XML字节及内存源标记
+// 入参: ctx 取消Context, r 渲染器, source 页面描述, anyTemplateMayHaveLinks 文档是否存在可能含动作的模板页, anyCompositeMayHaveLinks 文档级资源是否可能含带动作复合图元
+// 返回: bool 可安全跳过时为真, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, error 注释读取或取消错误
+func xpsCanSkipPageLinks(ctx context.Context, r *Renderer, source Page, anyTemplateMayHaveLinks, anyCompositeMayHaveLinks bool) (bool, []byte, bool, error) {
 	if r.reader == nil || source.BaseLoc == "" || source.ID == "" {
-		return false, nil
+		return false, nil, false, nil
 	}
 	if r.reader.pageReady != nil && !r.reader.pageReady[source.ID] {
-		return false, nil
+		return false, nil, false, nil
 	}
 	fullPath := r.reader.ResPath(source.BaseLoc)
 	cleanPath := r.reader.resolvePackagePath(fullPath)
-	if r.reader.memPages != nil && r.reader.files[cleanPath] == nil && r.reader.memPages[cleanPath] != nil {
-		return false, nil
+	_, inMem := r.reader.files[cleanPath]
+	if r.reader.memPages != nil && !inMem && r.reader.memPages[cleanPath] != nil {
+		return false, nil, false, nil
 	}
 	if r.renderAnnotations {
 		annots, err := r.reader.pageAnnotationsContext(ctx, source.ID)
 		if err != nil {
-			return false, err
+			return false, nil, false, err
 		}
 		if len(annots) > 0 {
-			return false, nil
+			return false, nil, false, nil
 		}
 	}
 	raw, err := r.reader.readFileViewContext(ctx, fullPath)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return false, nil, false, ctx.Err()
 		}
-		return false, nil
+		return false, nil, false, nil
 	}
-	return !xpsRawXMLMayHaveActions(raw, anyTemplateMayHaveLinks), nil
+	return !xpsRawXMLMayHaveActions(raw, anyTemplateMayHaveLinks, anyCompositeMayHaveLinks), raw, inMem, nil
 }
 
-// collectNavigationAnchors 在逐页写出前预扫大纲与页内跳转，收集需注入目标页的精确坐标锚点并缓存每页链接
+// collectNavigationAnchors 在逐页写出前预扫大纲与页内跳转，收集需注入目标页的精确坐标锚点并缓存已读页面内容与链接
 // 入参: ctx 取消Context, r 渲染器, docIdx 文档序号, pages 待导出页面列表, pageIDToIndex 页ID到导出页序映射
-// 返回: map[int][]PageLink 每页链接缓存, error 读取或取消错误
-func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Renderer, docIdx int, pages []RenderDocumentPage, pageIDToIndex map[string]int) (map[int][]PageLink, error) {
+// 返回: map[int][]PageLink 每页链接缓存, []xpsPreloadedPage 有界预加载页面缓存, error 读取或取消错误
+func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Renderer, docIdx int, pages []RenderDocumentPage, pageIDToIndex map[string]int) (map[int][]PageLink, []xpsPreloadedPage, error) {
 	var doc *Document
 	if r.reader != nil {
 		var err error
 		doc, err = r.reader.docContext(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, nil, ctx.Err()
 			}
 		} else if doc != nil && len(doc.Outlines.OutlineElem) > 0 {
 			bookmarks := xpsDocumentBookmarks(doc)
@@ -579,41 +649,80 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 			walkOutlines(doc.Outlines.OutlineElem)
 		}
 	}
+	anyCompositeMayHaveLinks := false
+	if r.reader != nil && doc != nil {
+		checkResList := func(locs []string) bool {
+			for _, loc := range locs {
+				raw, rErr := r.reader.readFileViewContext(ctx, r.reader.ResPath(loc))
+				if rErr != nil || xpsRawXMLMayHaveActions(raw, false, false) {
+					return true
+				}
+			}
+			return false
+		}
+		anyCompositeMayHaveLinks = checkResList(doc.CommonData.PublicRes) || checkResList(doc.CommonData.DocumentRes)
+	}
 	anyTemplateMayHaveLinks := false
 	if r.reader != nil && doc != nil && len(doc.CommonData.TemplatePage) > 0 {
 		for _, tpl := range doc.CommonData.TemplatePage {
 			raw, rErr := r.reader.readFileViewContext(ctx, r.reader.ResPath(tpl.BaseLoc))
-			if rErr != nil || xpsRawXMLMayHaveActions(raw, true) {
+			if rErr != nil || xpsRawXMLMayHaveActions(raw, true, anyCompositeMayHaveLinks) {
 				anyTemplateMayHaveLinks = true
 				break
 			}
 		}
 	}
+	const preloadBudget = 64 << 20
+	preloaded := make([]xpsPreloadedPage, len(pages))
+	preloadUsed := 0
 	var pageLinks map[int][]PageLink
 	for i := range pages {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		var raw []byte
 		if pages[i].Content == nil && r.reader != nil {
-			skip, skipErr := xpsCanSkipPageLinks(ctx, r, pages[i].Source, anyTemplateMayHaveLinks)
+			skip, rawBytes, inMem, skipErr := xpsCanSkipPageLinks(ctx, r, pages[i].Source, anyTemplateMayHaveLinks, anyCompositeMayHaveLinks)
 			if skipErr != nil {
-				return nil, skipErr
+				return nil, nil, skipErr
 			}
+			raw = rawBytes
 			if skip {
+				if !inMem && len(raw) > 0 && preloadUsed+len(raw) <= preloadBudget {
+					preloaded[i].raw = raw
+					preloadUsed += len(raw)
+				}
 				continue
 			}
 		}
-		pageCopy := pages[i]
-		content, err := pageCopy.ReadContent(ctx, r.reader)
+		var content *PageContent
+		var err error
+		if pages[i].Content != nil {
+			content = pages[i].Content
+		} else if len(raw) > 0 && r.reader != nil {
+			content, err = xpsDecodePageFromRaw(ctx, r.reader, pages[i].Source, raw)
+		} else if r.reader != nil && pages[i].Source.BaseLoc != "" {
+			content, err = r.reader.readPageContentReadOnly(ctx, pages[i].Source, false, false)
+		} else {
+			pageCopy := pages[i]
+			content, err = pageCopy.ReadContent(ctx, r.reader)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("failed to read page %d: %w", i+1, err)
+			return nil, nil, fmt.Errorf("failed to read page %d: %w", i+1, err)
 		}
 		if content == nil {
 			continue
 		}
+		if pages[i].Content == nil {
+			est := max(4096, len(raw)*8)
+			if preloadUsed+est <= preloadBudget {
+				preloaded[i].content = content
+				preloadUsed += est
+			}
+		}
 		links, err := r.PageLinksContext(ctx, content)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read page %d links: %w", i+1, err)
+			return nil, nil, fmt.Errorf("failed to read page %d links: %w", i+1, err)
 		}
 		if len(links) == 0 {
 			continue
@@ -630,7 +739,7 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 			}
 		}
 	}
-	return pageLinks, nil
+	return pageLinks, preloaded, nil
 }
 
 // appendPageAnchors 向目标XPS页追加透明无画刷命名路径元素并登记至LinkTargets以支持页内精确跳转

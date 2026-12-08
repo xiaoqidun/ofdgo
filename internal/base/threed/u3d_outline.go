@@ -37,24 +37,9 @@ type u3dOutlineEdge struct {
 }
 
 // outlineFace 收集当前绘制轮次中的原始网格边，正面法线在同一半圆内取角度极值
-// 入参: outline 共享边索引, world 世界坐标, vertices 相机顶点, front 是否正面, visible 是否绘制面, shaders 着色列表, passIndex 轮次
+// 入参: outline 共享边索引, world 世界坐标, vertices 相机顶点, front 是否正面, visible 是否绘制面
 // 返回: error 数值、预算或取消错误
-func (r *Renderer) outlineFace(outline *u3dOutline, world [3]u3dVector, vertices [3]u3dVertex, front, visible bool, shaders []string, passIndex int) error {
-	active := false
-	for i, name := range shaders {
-		if i%128 == 0 {
-			if err := r.ctx.Err(); err != nil {
-				return err
-			}
-		}
-		if r.shaderPass(name)&(1<<passIndex) != 0 {
-			active = true
-			break
-		}
-	}
-	if !active {
-		return nil
-	}
+func (r *Renderer) outlineFace(outline *u3dOutline, world [3]u3dVector, vertices [3]u3dVertex, front, visible bool) error {
 	normal := u3dTriangleNormal(world)
 	if normal == (u3dVector{}) {
 		return nil
@@ -114,13 +99,13 @@ func (r *Renderer) outlineFace(outline *u3dOutline, world [3]u3dVector, vertices
 }
 
 // drawOutline 绘制外缘、正背面交界和达到夹角的共享边，沿用像素深度去除遮挡
-// 入参: outline 共享边索引, pass 绘制轮次
+// 入参: outline 共享边索引, fog 雾效常量
 // 返回: error 数值、资源或取消错误
-func (r *Renderer) drawOutline(outline *u3dOutline, pass U3DViewPass) error {
+func (r *Renderer) drawOutline(outline *u3dOutline, fog *u3dPassFog) error {
 	shader := U3DShader{Blend: 0x606}
 	color := [4]float64{r.auxiliaryColor[0], r.auxiliaryColor[1], r.auxiliaryColor[2], 1}
 	for i, edge := range outline.edges {
-		if i%128 == 0 {
+		if i&127 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
@@ -141,7 +126,7 @@ func (r *Renderer) drawOutline(outline *u3dOutline, pass U3DViewPass) error {
 			if i == 1 && normal == normals[0] {
 				continue
 			}
-			if err := r.modeLine(a, b, normal, edge.a, shader, pass); err != nil {
+			if err := r.modeLine(a, b, normal, edge.a, shader, nil, fog); err != nil {
 				return err
 			}
 		}

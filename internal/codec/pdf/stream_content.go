@@ -434,10 +434,14 @@ func (b *ContentBuilder) ClearTextIsolation() {
 	b.hasSavedState = false
 }
 
-// EndText 闭合当前活跃的PDF文字对象
+// EndText 闭合当前活跃的PDF文字对象并在非零渲染模式时复位0 Tr
 func (b *ContentBuilder) EndText() {
 	if !b.inText {
 		return
+	}
+	if b.state.textRenderMode > 0 {
+		b.buf = append(b.buf, " 0 Tr"...)
+		b.state.textRenderMode = 0
 	}
 	b.buf = append(b.buf, " ET"...)
 	b.inText = false
@@ -596,6 +600,9 @@ func (b *ContentBuilder) RenderGlyphs(font *FontSource, size float64, vertical b
 		b.setTextRenderMode(2)
 		b.setStroke(fill, m)
 		b.setLineWidth(fauxBold * size * 2)
+		b.setLineCap(gfxgo.CapRound)
+		b.setLineJoin(gfxgo.JoinRound, 10)
+		b.setDashes(0, nil)
 	} else {
 		b.setTextRenderMode(0)
 	}
@@ -1289,12 +1296,17 @@ func appendPDFDash(dst []byte, dashPhase float64, arr []float64) []byte {
 // 入参: dashPhase 虚线相位, dashArray 虚线数组
 func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
 	dashPhase, arr := normalizePDFDash(dashPhase, dashArray)
+	if len(arr) == 0 {
+		if len(b.state.dashes) == 1 && b.state.dashes[0] == 0 {
+			return
+		}
+		b.buf = append(b.buf, " [] 0 d"...)
+		b.state.dashes = []float64{0}
+		return
+	}
 	dashes := make([]float64, len(arr)+1)
 	copy(dashes, arr)
 	dashes[len(arr)] = dashPhase
-	if len(dashes) == 1 {
-		dashes[0] = 0
-	}
 	if slices.Equal(dashes, b.state.dashes) {
 		return
 	}

@@ -24,15 +24,22 @@ import (
 	"hash/crc32"
 	"io"
 	"maps"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
 )
 
-// editorStagedPage 保存单次写出的压缩页面及校验值，不持有未压缩XML
+// editorStagedFileThreshold 定义大图重压结果直写临时暂存文件以释放堆内存的字节门槛
+const editorStagedFileThreshold = 1 << 20
+
+// editorStagedPage 保存单次写出的预压缩页面或落盘大图暂存文件及校验值，不持有未压缩大缓冲
 type editorStagedPage struct {
 	data     []byte
+	filePath string
+	method   uint16
 	size     uint64
+	compSize uint64
 	checksum uint32
 }
 
@@ -49,10 +56,110 @@ type editorPageEncoding struct {
 	checksum uint32
 }
 
-// open 流式读取暂存页面，仅用于无法完整收集编码引用的分支
-// 返回: io.ReadCloser 页面解压流
+// stagedFlateFileReader 包装落盘压缩文件的流式解压读取器并在关闭时释放文件描述符
+type stagedFlateFileReader struct {
+	file   *os.File
+	reader io.ReadCloser
+}
+
+// errReadCloser 将延迟打开错误显式传递给流式读取方，避免静默返回空EOF
+type errReadCloser struct {
+	err error
+}
+
+// Read 返回暂存文件打开阶段捕获的错误
+// 入参: _ 忽略目标缓冲
+// 返回: int 恒为0, error 原始打开错误
+func (r *errReadCloser) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+// Close 实现io.Closer接口且无额外释放资源
+// 返回: error 恒为nil
+func (r *errReadCloser) Close() error {
+	return nil
+}
+
+// newEditorStagedFile 将重压后的大媒体资源直写临时暂存文件以释放堆内存
+// 入参: data 已编码资源字节, method ZIP存储方式
+// 返回: *editorStagedPage 暂存文件句柄, error 创建或写入错误
+func newEditorStagedFile(data []byte, method uint16) (*editorStagedPage, error) {
+	f, err := os.CreateTemp("", "ofdgo-stage-*.tmp")
+	if err != nil {
+		return nil, err
+	}
+	name := f.Name()
+	checksum := crc32.ChecksumIEEE(data)
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(name)
+		return nil, writeErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(name)
+		return nil, closeErr
+	}
+	return &editorStagedPage{
+		filePath: name,
+		method:   method,
+		size:     uint64(len(data)),
+		compSize: uint64(len(data)),
+		checksum: checksum,
+	}, nil
+}
+
+// cleanup 释放落盘暂存的临时文件，可安全重复调用
+func (p *editorStagedPage) cleanup() {
+	if p == nil || p.filePath == "" {
+		return
+	}
+	_ = os.Remove(p.filePath)
+	p.filePath = ""
+}
+
+// cleanupStagedFiles 批量清理本次写出生成的落盘暂存文件
+// 入参: generated 生成条目引用表
+func cleanupStagedFiles(generated map[string]editorGeneratedReferences) {
+	for _, entry := range generated {
+		if entry.staged != nil {
+			entry.staged.cleanup()
+		}
+	}
+}
+
+// open 流式读取暂存页面或落盘暂存文件，仅用于无法完整收集编码引用的分支
+// 返回: io.ReadCloser 原始字节流
 func (p *editorStagedPage) open() io.ReadCloser {
+	if p.filePath != "" {
+		f, err := os.Open(p.filePath)
+		if err != nil {
+			return &errReadCloser{err: err}
+		}
+		if p.method == zip.Deflate {
+			return &stagedFlateFileReader{file: f, reader: flate.NewReader(f)}
+		}
+		return f
+	}
 	return flate.NewReader(bytes.NewReader(p.data))
+}
+
+// Read 从压缩文件流中读取解压数据
+// 入参: p 目标缓冲
+// 返回: int 读取字节数, error 读取错误
+func (r *stagedFlateFileReader) Read(p []byte) (int, error) {
+	return r.reader.Read(p)
+}
+
+// Close 同步关闭解压器与底层文件句柄
+// 返回: error 首个关闭错误
+func (r *stagedFlateFileReader) Close() error {
+	err1 := r.reader.Close()
+	err2 := r.file.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
 // release 释放输出引用并按需归还对象池中的压缩器
@@ -1161,6 +1268,10 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		ctx = e.output.ctx
 	}
 	generated := make(map[string]editorGeneratedReferences)
+	defer cleanupStagedFiles(generated)
+	if e.output != nil {
+		defer e.output.cleanupStaged()
+	}
 	parts, retiredParts, sigRemaps, err := e.sourcePartsWithRemaps(ctx, progress, generated, true, true)
 	if err != nil {
 		return 0, err
@@ -1287,7 +1398,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		compOpts = e.output.options
 	}
 	configureArchive(archive, compOpts)
-	pipeline := newZipParallelWriter(e, archive, ctx)
+	pipeline := newZipParallelWriterAll(e, archive, ctx)
 	defer pipeline.close()
 	if reader.zip != nil {
 		_ = archive.SetComment(reader.zip.Comment)
@@ -1400,7 +1511,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 					}
 				}
 				method := uint16(zip.Store)
-				if !isPrecompressedOutputExt(name) {
+				if !(e.output != nil && e.output.storeOnly) && !isPrecompressedOutputExt(name) {
 					method = zip.Deflate
 				}
 				header := zip.FileHeader{Name: name, Method: method}
@@ -1528,33 +1639,61 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	return reader, retired, nil
 }
 
-// writeStagedPage 直接写入已经压缩的自产页面，保持ZIP条目属性和取消语义
-// 入参: archive 输出归档, header 条目属性, page 暂存页面
-// 返回: error 写入、短写或取消错误
+// writeStagedPage 将已预压缩页面或落盘暂存媒体按原始压缩流直写ZIP，避免二次缓冲与重复压缩
+// 入参: archive 输出ZIP归档, header 条目头, page 暂存句柄
+// 返回: error 写入或取消错误
 func (e *Editor) writeStagedPage(archive *zip.Writer, header zip.FileHeader, page *editorStagedPage) error {
 	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
 		if err := editorProgress(e.OnWriteProgress).report("compress", e.output.completed, 0); err != nil {
 			return err
 		}
 	}
-	prepareOutputHeader(&header, zip.Deflate, page.size, uint64(len(page.data)), page.checksum)
+	method := page.method
+	if method == 0 && page.filePath == "" {
+		method = zip.Deflate
+	}
+	compSize := page.compSize
+	if compSize == 0 {
+		compSize = uint64(len(page.data))
+	}
+	prepareOutputHeader(&header, method, page.size, compSize, page.checksum)
 	entry, err := archive.CreateRaw(&header)
 	if err != nil {
 		return err
 	}
-	for offset := 0; offset < len(page.data); {
+	if page.filePath != "" {
+		f, openErr := os.Open(page.filePath)
+		if openErr != nil {
+			return openErr
+		}
+		var ctx context.Context
 		if e.output != nil {
-			if err := e.output.ctx.Err(); err != nil {
-				return err
+			ctx = e.output.ctx
+		}
+		buf := make([]byte, 64<<10)
+		_, copyErr := io.CopyBuffer(entry, imageInput{ReadCloser: f, ctx: ctx}, buf)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	} else {
+		for offset := 0; offset < len(page.data); {
+			if e.output != nil {
+				if err := e.output.ctx.Err(); err != nil {
+					return err
+				}
 			}
+			end := min(offset+64<<10, len(page.data))
+			if n, err := entry.Write(page.data[offset:end]); err != nil {
+				return err
+			} else if n != end-offset {
+				return io.ErrShortWrite
+			}
+			offset = end
 		}
-		end := min(offset+64<<10, len(page.data))
-		if n, err := entry.Write(page.data[offset:end]); err != nil {
-			return err
-		} else if n != end-offset {
-			return io.ErrShortWrite
-		}
-		offset = end
 	}
 	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
 		e.output.completed++

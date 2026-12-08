@@ -21,12 +21,19 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
-// sfntGlyphBoundsLimit 限制单个字体保留的字形与字号边界数量
-const sfntGlyphBoundsLimit = 4096
+// sfntGlyphBoundsSlot 保存单个字形的无量纲设计单位边界及原子状态
+type sfntGlyphBoundsSlot struct {
+	state atomic.Uint32
+	box   Box
+}
+
+// sfntGlyphBoundsBlock 保存256个连续字形的无量纲边界
+type sfntGlyphBoundsBlock [256]sfntGlyphBoundsSlot
 
 // FontResource 保存独立字体数据、标准元信息与只读度量，不包含绘图库类型
 type FontResource struct {
@@ -65,22 +72,15 @@ type sfntFontMetrics struct {
 	bounds   *sfntFontBounds
 }
 
-// sfntFontBounds 缓存已成功提取的字形边界与只读写出数据，不保留轮廓或失败结果
+// sfntFontBounds 缓存已成功提取的无量纲字形边界与只读写出数据，不保留轮廓或失败结果
 type sfntFontBounds struct {
-	mu        sync.Mutex
-	values    map[sfntGlyphSize]Box
+	blocks    [256]atomic.Pointer[sfntGlyphBoundsBlock]
 	writeOnce sync.Once
 	written   []byte
 	digest    [32]byte
 	faceOnce  sync.Once
 	face      FontFace
 	faceErr   error
-}
-
-// sfntGlyphSize 区分字形编号及精确毫米字号
-type sfntGlyphSize struct {
-	glyph uint16
-	size  float64
 }
 
 // glyphGeometry 将字体轮廓转换为纵轴向下的几何路径
@@ -208,17 +208,17 @@ func (f sfntFontMetrics) Write() []byte {
 	return slices.Clone(data)
 }
 
-// resolvedWrite 复用只读写出数据、摘要与首个字面信息
+// resolvedWrite 复用只读写出数据、摘要与首个字面信息，避免重复解析SFNT表
 // 返回: []byte 字体字节, [32]byte 内容摘要, FontFace 字面信息, error 解析错误
 func (f sfntFontMetrics) resolvedWrite() ([]byte, [32]byte, FontFace, error) {
 	data, digest := f.cachedWrite()
 	f.bounds.faceOnce.Do(func() {
-		faces, err := (FontFile{Data: data}).Faces()
-		if err != nil {
-			f.bounds.faceErr = err
+		face := basefont.TableFaceInfo(f.Tables, 0, 0xffff, 0xffff)
+		if face.FullName == "" {
+			f.bounds.faceErr = fmt.Errorf("font 0 has no usable name")
 			return
 		}
-		f.bounds.face = faces[0]
+		f.bounds.face = FontFace(face)
 	})
 	if f.bounds.faceErr != nil {
 		return nil, [32]byte{}, FontFace{}, f.bounds.faceErr
@@ -240,32 +240,63 @@ func (f sfntFontMetrics) GlyphOutline(glyph uint16, size float64) (GeometryPath,
 	return path.path, nil
 }
 
-// GlyphBounds 返回字形轮廓的精确边界，重复编号及字号复用有限缓存
+// GlyphBounds 返回字形轮廓的精确边界，按无量纲数组索引缓存消除锁争用与满表清空
 // 入参: glyph 字形编号, size 字号，单位为毫米
 // 返回: Box 字形边界, error 字形解析错误
 func (f sfntFontMetrics) GlyphBounds(glyph uint16, size float64) (Box, error) {
-	key := sfntGlyphSize{glyph: glyph, size: size}
-	f.bounds.mu.Lock()
-	value, ok := f.bounds.values[key]
-	f.bounds.mu.Unlock()
-	if ok {
-		return value, nil
+	if !rasterPositive(size) || glyph >= f.NumGlyphs() {
+		return Box{}, fmt.Errorf("invalid glyph or size")
 	}
-	outline, err := f.GlyphOutline(glyph, size)
+	scale := size / float64(f.UnitsPerEm())
+	bi, si := glyph>>8, glyph&0xFF
+	if block := f.bounds.blocks[bi].Load(); block != nil {
+		slot := &block[si]
+		switch slot.state.Load() {
+		case 1:
+			b := slot.box
+			return Box{X: b.X * scale, Y: b.Y * scale, W: b.W * scale, H: b.H * scale}, nil
+		case 2:
+			return Box{}, nil
+		}
+	}
+	var unitBox Box
+	empty, err := f.outlines.EmptyGlyph(glyph)
 	if err != nil {
 		return Box{}, err
 	}
-	value, err = outline.Bounds()
-	if err != nil {
-		return Box{}, err
+	if !empty {
+		outline, outlineErr := f.GlyphOutline(glyph, float64(f.UnitsPerEm()))
+		if outlineErr != nil {
+			return Box{}, outlineErr
+		}
+		unitBox, outlineErr = outline.Bounds()
+		if outlineErr != nil {
+			return Box{}, outlineErr
+		}
+		empty = unitBox == (Box{})
 	}
-	f.bounds.mu.Lock()
-	if f.bounds.values == nil || len(f.bounds.values) >= sfntGlyphBoundsLimit {
-		f.bounds.values = make(map[sfntGlyphSize]Box)
+	block := f.bounds.blocks[bi].Load()
+	if block == nil {
+		created := new(sfntGlyphBoundsBlock)
+		if f.bounds.blocks[bi].CompareAndSwap(nil, created) {
+			block = created
+		} else {
+			block = f.bounds.blocks[bi].Load()
+		}
 	}
-	f.bounds.values[key] = value
-	f.bounds.mu.Unlock()
-	return value, nil
+	slot := &block[si]
+	if slot.state.CompareAndSwap(0, 3) {
+		if empty {
+			slot.state.Store(2)
+		} else {
+			slot.box = unitBox
+			slot.state.Store(1)
+		}
+	}
+	if empty {
+		return Box{}, nil
+	}
+	return Box{X: unitBox.X * scale, Y: unitBox.Y * scale, W: unitBox.W * scale, H: unitBox.H * scale}, nil
 }
 
 // GlyphWarning 返回无效字形指令后保留设计轮廓的提示，原始字体不变

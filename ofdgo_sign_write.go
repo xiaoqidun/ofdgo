@@ -29,6 +29,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -271,7 +273,13 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 		}
 		var count int64
 		output := convertWriter{ctx: ctx, writer: writer, count: &count}
-		_, err := io.Copy(output, io.NewSectionReader(&staged, 0, staged.size))
+		buffered, bw := wrapBufferedOutput(output)
+		copyBuf := acquireSM4Buf()
+		_, err := io.CopyBuffer(buffered, io.NewSectionReader(&staged, 0, staged.size), *copyBuf)
+		releaseSM4Buf(copyBuf)
+		if err == nil && bw != nil {
+			err = bw.Flush()
+		}
 		return count, err
 	}
 	var count int64
@@ -312,13 +320,14 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		return err
 	}
 	digestCache := make(map[[2]string][]byte, len(r.fileNames)+8)
+	sigFileCache := make(map[string]*SignatureFile, 8)
 	var parsedExisting signatureVerifyOptions
 	for _, opt := range options.ExistingVerifyOptions {
 		if opt != nil {
 			opt(&parsedExisting)
 		}
 	}
-	existingVerifyOptions := append([]SignatureVerifyOption{withSignatureDigestCache(digestCache)}, options.ExistingVerifyOptions...)
+	existingVerifyOptions := append([]SignatureVerifyOption{withSignatureDigestCache(digestCache), withSignatureFileCache(sigFileCache)}, options.ExistingVerifyOptions...)
 	existingVerifyOptions = append(existingVerifyOptions, WithSignatureCert(identity.cert.Raw))
 	verifyOptions := slices.Clone(existingVerifyOptions)
 	if len(options.Intermediates) != 0 {
@@ -402,8 +411,9 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			if err != nil {
 				return err
 			}
-			optimizer := &Editor{backends: defaultRenderBackends(), runtime: runtime, compatibility: compatibility, source: &editorSource{reader: r}, output: &outputOptimization{ctx: ctx, options: options.Compression, sizes: sizes, images: images, protectedFiles: compressProtected, protectionReady: true}}
+			optimizer := &Editor{backends: defaultRenderBackends(), runtime: runtime, compatibility: compatibility, source: &editorSource{reader: r}, output: &outputOptimization{ctx: ctx, options: options.Compression, sizes: sizes, images: images, protectedFiles: compressProtected, protectionReady: true, scan: &packageScanSnapshot{}}}
 			defer optimizer.output.release()
+			defer optimizer.output.cleanupStaged()
 			optimizer.OnWriteProgress = func(stage string, completed, total int) error {
 				return options.progress.report(stage, completed, total)
 			}
@@ -563,11 +573,13 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	}
 	oldCount := len(currentEntries)
 	currentProtected := make(map[string]bool)
+	var preVerifiedOld map[[2]string]SignatureVerifyReport
 	if options.Mode == SignatureAppend && oldCount > 0 {
 		reports, err := r.VerifyDocumentSignaturesContext(ctx, index, existingVerifyOptions...)
 		if err != nil {
 			return err
 		}
+		preVerifiedOld = make(map[[2]string]SignatureVerifyReport, len(reports))
 		ids := make(map[string]bool)
 		for _, report := range reports {
 			if report.ID == "" || ids[report.ID] {
@@ -577,6 +589,10 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 				return fmt.Errorf("existing signature %s is invalid: %s", report.ID, signatureVerifyReportReason(report))
 			}
 			ids[report.ID] = true
+			preSigPath := cleanPackagePath(signatureRefPath(listPath, report.BaseLoc))
+			if validPackagePath(preSigPath) {
+				preVerifiedOld[[2]string{report.ID, preSigPath}] = report
+			}
 			for _, ref := range report.References {
 				cleanRef := cleanPackagePath(ref.Path)
 				actualRef := r.resolvePackagePath(cleanRef)
@@ -1047,6 +1063,11 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 					if origProtected {
 						break
 					}
+					if okList, probeErr := r.isSignatureListFile(ctx, loc); probeErr != nil {
+						return probeErr
+					} else if !okList {
+						continue
+					}
 					raw, readErr := r.readFileViewContext(ctx, loc)
 					if readErr != nil {
 						if ctx.Err() != nil {
@@ -1103,10 +1124,15 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	}
 	refs := SignatureReferences{CheckMethod: identity.digest}
 	algKey, hasAlgKey := canonicalSignatureDigestKey(identity.digest)
+	type sigRefTask struct {
+		origIdx   int
+		name      string
+		cleanName string
+		digest    []byte
+	}
+	tasks := make([]sigRefTask, 0, len(names))
+	missing := make([]int, 0, len(names))
 	for idx, name := range names {
-		if err := options.progress.report("signature-references", idx, len(names)); err != nil {
-			return err
-		}
 		if name == listPath && !options.Lock {
 			continue
 		}
@@ -1117,20 +1143,98 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 				digest = bytes.Clone(cached)
 			}
 		}
+		pos := len(tasks)
+		tasks = append(tasks, sigRefTask{origIdx: idx, name: name, cleanName: cleanName, digest: digest})
 		if digest == nil {
-			if data, ok := overlay[cleanName]; ok {
-				digest, err = signatureDigest(identity.digest, data)
-			} else {
-				digest, err = scoped.streamSignatureDigest(ctx, identity.digest, cleanName)
-			}
-			if err != nil {
-				return err
-			}
+			missing = append(missing, pos)
+		}
+	}
+	digestWorkers := min(conversionWorkers(ctx), 8)
+	if runtime != nil && runtime.options.Parallelism > 0 && runtime.options.Parallelism < digestWorkers {
+		digestWorkers = runtime.options.Parallelism
+	}
+	if len(missing) >= 4 && digestWorkers > 1 {
+		if digestWorkers > len(missing) {
+			digestWorkers = len(missing)
+		}
+		if scoped.compatibility.IgnorePathCase {
+			scoped.ensureArchiveLower()
+		}
+		workCtx, workCancel := context.WithCancel(ctx)
+		var firstErr error
+		var errOnce sync.Once
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(digestWorkers)
+		for range digestWorkers {
+			go func() {
+				defer wg.Done()
+				for {
+					mPos := int(next.Add(1) - 1)
+					if mPos >= len(missing) || workCtx.Err() != nil {
+						return
+					}
+					tIdx := missing[mPos]
+					cleanName := tasks[tIdx].cleanName
+					var d []byte
+					var dErr error
+					if data, ok := overlay[cleanName]; ok {
+						d, dErr = signatureDigest(identity.digest, data)
+					} else {
+						d, dErr = scoped.streamSignatureDigest(workCtx, identity.digest, cleanName)
+					}
+					if dErr != nil {
+						errOnce.Do(func() {
+							firstErr = dErr
+							workCancel()
+						})
+						return
+					}
+					tasks[tIdx].digest = d
+				}
+			}()
+		}
+		wg.Wait()
+		workCancel()
+		if firstErr != nil {
+			return firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, tIdx := range missing {
 			if hasAlgKey {
-				digestCache[[2]string{cleanName, algKey}] = bytes.Clone(digest)
+				digestCache[[2]string{tasks[tIdx].cleanName, algKey}] = bytes.Clone(tasks[tIdx].digest)
 			}
 		}
-		refs.Reference = append(refs.Reference, SignatureReference{FileRef: "/" + name, CheckValue: base64.StdEncoding.EncodeToString(digest)})
+		for _, task := range tasks {
+			if err := options.progress.report("signature-references", task.origIdx, len(names)); err != nil {
+				return err
+			}
+			refs.Reference = append(refs.Reference, SignatureReference{FileRef: "/" + task.name, CheckValue: base64.StdEncoding.EncodeToString(task.digest)})
+		}
+	} else {
+		for i := range tasks {
+			if err := options.progress.report("signature-references", tasks[i].origIdx, len(names)); err != nil {
+				return err
+			}
+			digest := tasks[i].digest
+			if digest == nil {
+				cleanName := tasks[i].cleanName
+				if data, ok := overlay[cleanName]; ok {
+					digest, err = signatureDigest(identity.digest, data)
+				} else {
+					digest, err = scoped.streamSignatureDigest(ctx, identity.digest, cleanName)
+				}
+				if err != nil {
+					return err
+				}
+				if hasAlgKey {
+					digestCache[[2]string{cleanName, algKey}] = bytes.Clone(digest)
+				}
+			}
+			refs.Reference = append(refs.Reference, SignatureReference{FileRef: "/" + tasks[i].name, CheckValue: base64.StdEncoding.EncodeToString(digest)})
+		}
 	}
 	if err := options.progress.report("signature-references", len(names), len(names)); err != nil {
 		return err
@@ -1174,13 +1278,28 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		}
 	}
 	expectedCount := oldCount + mergedCurrent + keptSharedCurrent + 1
-	hasExisting := oldCount+mergedCurrent+keptSharedCurrent > 0
 	needNewVerifyTime := parsedExisting.VerifyTime != nil || (len(parsedExisting.TrustCerts) != 0 && len(options.TrustRoots) != 0)
-	postVerifyOptions := verifyOptions
-	if needNewVerifyTime && !hasExisting {
-		postVerifyOptions = append(slices.Clone(verifyOptions), WithSignatureVerifyTime(options.Time))
+	var perIDOpts map[string][]SignatureVerifyOption
+	if needNewVerifyTime {
+		perIDOpts = map[string][]SignatureVerifyOption{id: {WithSignatureVerifyTime(options.Time)}}
 	}
-	reports, err := check.VerifyDocumentSignaturesContext(ctx, index, postVerifyOptions...)
+	var reuseOld map[[2]string]SignatureVerifyReport
+	if options.Mode == SignatureAppend && len(preVerifiedOld) != 0 && replacedListFrom == "" &&
+		len(removedSigFiles) == 0 && len(optAdded) == 0 && len(optRemovedFiles) == 0 &&
+		parsedExisting.Timestamp == nil && parsedExisting.Revocation == nil &&
+		(parsedExisting.Policy == nil || !parsedExisting.Policy.RequireDocumentCoverage) &&
+		(!parsedExisting.hasCompatibility || parsedExisting.compatibility.IgnorePathCase == check.compatibility.IgnorePathCase) {
+		reuseOld = make(map[[2]string]SignatureVerifyReport, len(preVerifiedOld))
+		for key, prev := range preVerifiedOld {
+			if key[0] == id || mergedSet[key[0]] || keptSharedSet[key[0]] {
+				continue
+			}
+			if signatureReportUnaffectedByOverlay(check, key[1], prev, sigFileCache, overlay) {
+				reuseOld[key] = prev
+			}
+		}
+	}
+	reports, err := check.verifyDocumentSignaturesWithOverrides(ctx, index, selectedVersion, reuseOld, perIDOpts, verifyOptions...)
 	if err != nil {
 		return err
 	}
@@ -1191,23 +1310,6 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	for _, report := range reports {
 		if report.ID == id {
 			foundNew = true
-			if needNewVerifyTime && hasExisting {
-				docRoot, err := check.DocumentRootContext(ctx)
-				if err != nil {
-					return err
-				}
-				var newOpts signatureVerifyOptions
-				for _, opt := range append(slices.Clone(verifyOptions), WithSignatureVerifyTime(options.Time)) {
-					if opt != nil {
-						opt(&newOpts)
-					}
-				}
-				newOpts.DocIndex, newOpts.DocRoot = index, docRoot
-				if check.versionInfo != nil {
-					newOpts.VersionID = check.versionInfo.ID
-				}
-				report = check.verifySignature(ctx, listPath, &list, addedEntry, &newOpts)
-			}
 		}
 		if !report.Valid && !((mergedSet[report.ID] || keptSharedSet[report.ID]) && signatureImportedEvidenceValid(report)) {
 			return fmt.Errorf("written signature %s failed verification: %s", report.ID, signatureVerifyReportReason(report))
@@ -1483,7 +1585,47 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 	return names, ctx.Err()
 }
 
-// isSignatureListFile 判断包内路径是否指向标准OFD签名列表XML文件
+// signatureReportUnaffectedByOverlay 判断追加签章时旧签名自身及其全部保护引用是否与本次改写集合零交集
+// 入参: r 校验视图阅读器, sigPath 旧签名文件路径, prev 预检通过的旧签名报告, sigFiles 预检解析的签名文件缓存, overlay 本次改写文件集
+// 返回: bool 是否可安全复用预检结论
+func signatureReportUnaffectedByOverlay(r *Reader, sigPath string, prev SignatureVerifyReport, sigFiles map[string]*SignatureFile, overlay map[string][]byte) bool {
+	if !prev.Valid || !validPackagePath(sigPath) || len(prev.References) == 0 {
+		return false
+	}
+	touched := func(p string) bool {
+		clean := cleanPackagePath(p)
+		if !validPackagePath(clean) {
+			return true
+		}
+		if _, ok := overlay[clean]; ok {
+			return true
+		}
+		actual := r.resolvePackagePath(clean)
+		_, ok := overlay[actual]
+		return ok
+	}
+	if touched(sigPath) {
+		return false
+	}
+	sf := sigFiles[sigPath]
+	if sf == nil {
+		return false
+	}
+	if touched(signatureRefPath(sigPath, sf.SignedValue)) {
+		return false
+	}
+	if strings.TrimSpace(sf.SignedInfo.Seal.BaseLoc) != "" && touched(signatureRefPath(sigPath, sf.SignedInfo.Seal.BaseLoc)) {
+		return false
+	}
+	for _, ref := range prev.References {
+		if touched(ref.Path) {
+			return false
+		}
+	}
+	return true
+}
+
+// isSignatureListFile 流式探测首标签判断包内路径是否指向标准OFD签名列表XML文件
 // 入参: ctx 取消上下文, name 包内路径
 // 返回: bool 是否签名列表文件, error 取消错误
 func (r *Reader) isSignatureListFile(ctx context.Context, name string) (bool, error) {
@@ -1493,6 +1635,13 @@ func (r *Reader) isSignatureListFile(ctx context.Context, name string) (bool, er
 	clean := cleanPackagePath(name)
 	if !validPackagePath(clean) || clean == "OFD.xml" || !strings.EqualFold(path.Ext(clean), ".xml") {
 		return false, nil
+	}
+	rootName, ok, err := r.probeRootElementContext(ctx, clean)
+	if err != nil {
+		return false, err
+	}
+	if !ok || rootName.Local != "Signatures" || classifyOFDNamespace(rootName.Space) == ofdXMLUnknown {
+		return false, ctx.Err()
 	}
 	raw, err := r.readFileViewContext(ctx, clean)
 	if err != nil {
@@ -3076,7 +3225,8 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 		}
 	}
 	names := slices.Sorted(maps.Keys(namesSet))
-	w := zip.NewWriter(writer)
+	buffered, bw := wrapBufferedOutput(writer)
+	w := zip.NewWriter(buffered)
 	configureArchive(w, compression)
 	var copyBuf []byte
 	for _, name := range names {
@@ -3084,7 +3234,11 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 			return err
 		}
 		if data, changed := overlay[name]; changed {
-			f, err := w.Create(name)
+			method := uint16(zip.Deflate)
+			if isPrecompressedOutputData(name, data) {
+				method = zip.Store
+			}
+			f, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 			if err != nil {
 				return err
 			}
@@ -3110,7 +3264,7 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 					return err
 				}
 				if copyBuf == nil {
-					copyBuf = make([]byte, 32<<10)
+					copyBuf = make([]byte, 64<<10)
 				}
 				if _, err := io.CopyBuffer(rawWriter, imageInput{ReadCloser: io.NopCloser(rawReader), ctx: ctx}, copyBuf); err != nil {
 					return err
@@ -3130,7 +3284,7 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 				return err
 			}
 			if copyBuf == nil {
-				copyBuf = make([]byte, 32<<10)
+				copyBuf = make([]byte, 64<<10)
 			}
 			_, copyErr := io.CopyBuffer(f, imageInput{ReadCloser: rc, ctx: ctx}, copyBuf)
 			closeErr := rc.Close()
@@ -3153,7 +3307,7 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 				return err
 			}
 			if copyBuf == nil {
-				copyBuf = make([]byte, 32<<10)
+				copyBuf = make([]byte, 64<<10)
 			}
 			_, copyErr := io.CopyBuffer(f, imageInput{ReadCloser: rc, ctx: ctx}, copyBuf)
 			closeErr := rc.Close()
@@ -3169,6 +3323,11 @@ func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *
 	}
 	if err := w.Close(); err != nil {
 		return err
+	}
+	if bw != nil {
+		if err := bw.Flush(); err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
 }

@@ -27,18 +27,27 @@ func u3dTextureSample(texture *image.NRGBA64, x, y float64) [4]float64 {
 	x, y = x-.5, y-.5
 	x0, y0 := int(math.Floor(x)), int(math.Floor(y))
 	fx, fy := x-float64(x0), y-float64(y0)
-	wx, wy := [2]float64{1 - fx, fx}, [2]float64{1 - fy, fy}
+	wx0, wx1 := 1-fx, fx
+	wy0, wy1 := 1-fy, fy
+	maxX, maxY := texture.Rect.Max.X-1, texture.Rect.Max.Y-1
+	py0, py1 := min(max(0, y0), maxY), min(max(0, y0+1), maxY)
+	px0, px1 := min(max(0, x0), maxX), min(max(0, x0+1), maxX)
+	pix := texture.Pix
+	stride := texture.Stride
+	minX, minY := texture.Rect.Min.X, texture.Rect.Min.Y
+	row0, row1 := (py0-minY)*stride, (py1-minY)*stride
+	col0, col1 := (px0-minX)*8, (px1-minX)*8
+	offs := [4]int{row0 + col0, row0 + col1, row1 + col0, row1 + col1}
+	weights := [4]float64{wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1}
 	var result [4]float64
-	for row := range 2 {
-		for col := range 2 {
-			weight := wx[col] * wy[row]
-			c := texture.NRGBA64At(min(max(0, x0+col), texture.Rect.Max.X-1), min(max(0, y0+row), texture.Rect.Max.Y-1))
-			alpha := float64(c.A) / 65535
-			result[0] += float64(c.R) / 65535 * alpha * weight
-			result[1] += float64(c.G) / 65535 * alpha * weight
-			result[2] += float64(c.B) / 65535 * alpha * weight
-			result[3] += alpha * weight
-		}
+	for i := range 4 {
+		o := offs[i]
+		alpha := float64(uint16(pix[o+6])<<8|uint16(pix[o+7])) * u3dInv65535
+		aw := alpha * weights[i]
+		result[0] += float64(uint16(pix[o])<<8|uint16(pix[o+1])) * u3dInv65535 * aw
+		result[1] += float64(uint16(pix[o+2])<<8|uint16(pix[o+3])) * u3dInv65535 * aw
+		result[2] += float64(uint16(pix[o+4])<<8|uint16(pix[o+5])) * u3dInv65535 * aw
+		result[3] += aw
 	}
 	return result
 }

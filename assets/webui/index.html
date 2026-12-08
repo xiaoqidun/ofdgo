@@ -388,7 +388,7 @@
 				<div id="createImagesRow" class="form-row" hidden>
 					<span>图片</span>
 					<div class="create-image-actions"><button id="createImageAdd" class="button" type="button">添加图片</button><div id="createImageOrder" class="form-options"><label><input type="radio" name="imageOrder" value="name-asc" checked><span>名称升序</span></label><label><input type="radio" name="imageOrder" value="name-desc"><span>名称降序</span></label><label><input type="radio" name="imageOrder" value="time-asc"><span>时间升序</span></label><label><input type="radio" name="imageOrder" value="time-desc"><span>时间降序</span></label><label><input type="radio" name="imageOrder" value="added"><span>添加顺序</span></label></div></div>
-					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr" multiple hidden disabled>
+					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr,.jxl" multiple hidden disabled>
 				</div>
 				<div id="createImageQueue" hidden>
 					<div id="createImageList" class="create-image-list"></div>
@@ -652,7 +652,7 @@
 				<label class="form-row" data-annotation="replace"><span>原文</span><select id="annotationOld"></select></label>
 				<label class="form-row" data-annotation="replace"><span>字体</span><select id="annotationFont"><option value="keep">原有</option><option value="current">当前</option></select></label>
 				<label class="form-row" id="annotationTextRow"><span>内容</span><textarea id="annotationText" rows="2" required></textarea></label>
-				<label class="form-row" id="annotationImageRow" hidden><span>图片</span><input id="annotationImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.wdp,.hdp,.jxr,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp"></label>
+				<label class="form-row" id="annotationImageRow" hidden><span>图片</span><input id="annotationImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.wdp,.hdp,.jxr,.jxl,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp,image/jxl"></label>
 				<label class="form-row" data-annotation="note highlight watermark stamp link"><span>作者</span><input id="annotationAuthor" type="text"></label>
 				<label class="form-row" data-annotation="link"><span>目标</span><select id="annotationLinkKind"><option value="uri">网址</option><option value="page">页面</option><option value="keep" hidden>原有</option></select></label>
 				<label class="form-row" data-annotation="link" id="annotationAddressRow"><span>网址</span><input id="annotationAddress" type="text"></label>
@@ -744,7 +744,7 @@
 							<div class="form-row"><label for="signatureColor">墨色</label><input id="signatureColor" class="color-input" type="color" value="#111827"></div>
 							<div class="form-row"><label for="signatureWidth">笔粗</label><input id="signatureWidth" type="range" min="1.5" max="8" step="0.5" value="3"></div>
 						</div>
-						<input id="signaturePhotoFile" type="file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
+						<input id="signaturePhotoFile" type="file" accept=".jxl,image/png,image/jpeg,image/webp,image/bmp,image/jxl" hidden>
 					</div>
 				</div>
 				<div class="settings-footer stamp-footer">
@@ -825,7 +825,7 @@
 				<h2 id="insertTitle" class="form-title">添加图片</h2>
 				<div class="form-row">
 					<label for="insertImage">图片</label>
-					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.wdp,.hdp,.jxr,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp" required autofocus>
+					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.wdp,.hdp,.jxr,.jxl,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp,image/jxl" required autofocus>
 				</div>
 				<div id="insertFitRow" class="form-row" hidden>
 					<label for="insertFit">缩放</label>

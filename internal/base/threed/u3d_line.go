@@ -88,9 +88,9 @@ func u3dClipLine(a, b *u3dVertex, plane [4]float64) (bool, error) {
 }
 
 // drawPrimitives 绘制作者点集及线集，独立着色且不参与面的背向剔除
-// 入参: instance 场景实例, node 模型节点, mesh 属性数组, positions 世界位置, normals 世界法线, pass 绘制轮次, passIndex 轮次索引
+// 入参: instance 场景实例, node 模型节点, mesh 属性数组, positions 世界位置, camPositions 相机位置, outcodes 视锥编码, normals 世界法线, fog 雾效常量, passIndex 轮次索引
 // 返回: error 几何、资源或取消错误
-func (r *Renderer) drawPrimitives(instance u3dInstance, node *U3DNode, mesh *U3DMesh, positions, normals []u3dVector, pass U3DViewPass, passIndex int) error {
+func (r *Renderer) drawPrimitives(instance u3dInstance, node *U3DNode, mesh *U3DMesh, positions, camPositions []u3dVector, outcodes []uint8, normals []u3dVector, fog *u3dPassFog, passIndex int) error {
 	if r.depthOnly {
 		return nil
 	}
@@ -98,7 +98,7 @@ func (r *Renderer) drawPrimitives(instance u3dInstance, node *U3DNode, mesh *U3D
 	for index := range len(mesh.Lines) + len(mesh.Points) {
 		shadingIndex, corners := mesh.primitive(len(mesh.Faces) + index)
 		point := index >= len(mesh.Lines)
-		if index%128 == 0 {
+		if index&127 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
@@ -116,13 +116,11 @@ func (r *Renderer) drawPrimitives(instance u3dInstance, node *U3DNode, mesh *U3D
 			if uint64(corner.Position) >= uint64(len(positions)) || shaded && (!mesh.ExcludeNormals && uint64(corner.Normal) >= uint64(len(normals)) || shading.Attributes&1 != 0 && uint64(corner.Diffuse) >= uint64(len(mesh.Diffuse)) || shading.Attributes&2 != 0 && uint64(corner.Specular) >= uint64(len(mesh.Specular))) {
 				return fmt.Errorf("invalid U3D render primitive corner index")
 			}
-			world[i] = positions[corner.Position]
-			vertices[i].point = r.toCamera.point(world[i])
-			for _, value := range vertices[i].point {
-				if !finite(value) {
-					return fmt.Errorf("invalid U3D primitive camera position")
-				}
+			if outcodes[corner.Position]&0x80 != 0 {
+				return fmt.Errorf("invalid U3D primitive camera position")
 			}
+			world[i] = positions[corner.Position]
+			vertices[i].point = camPositions[corner.Position]
 		}
 		shaderNames := []string{""}
 		shaders := node.LineShaders
@@ -186,7 +184,7 @@ func (r *Renderer) drawPrimitives(instance u3dInstance, node *U3DNode, mesh *U3D
 				}
 			}
 			if point {
-				if err := r.modePoint(vertices[0], style.shader, pass); err != nil {
+				if err := r.modePoint(vertices[0], style.shader, textures, fog); err != nil {
 					return err
 				}
 				continue
@@ -198,16 +196,16 @@ func (r *Renderer) drawPrimitives(instance u3dInstance, node *U3DNode, mesh *U3D
 						return err
 					}
 					if fresh {
-						if err := r.modePoint(vertex, style.shader, pass); err != nil {
+						if err := r.modePoint(vertex, style.shader, textures, fog); err != nil {
 							return err
 						}
 					}
 				}
-			} else if err := r.modeLine(vertices[0], vertices[1], u3dVector{}, u3dVector{}, style.shader, pass); err != nil {
+			} else if err := r.modeLine(vertices[0], vertices[1], u3dVector{}, u3dVector{}, style.shader, textures, fog); err != nil {
 				return err
 			}
 			for index, section := range r.sections {
-				if index%256 == 0 {
+				if index&255 == 0 {
 					if err := r.ctx.Err(); err != nil {
 						return err
 					}
@@ -252,8 +250,8 @@ func (r *Renderer) lineIntersection(line [2]u3dVertex, index int) error {
 			}
 		}
 	}
-	for i, plane := range r.frustumPlanes() {
-		if i == 1 && r.camera.Far == 0 && !r.camera.ClipFar {
+	for i, plane := range r.frustum {
+		if i == 1 && !r.clipFar {
 			continue
 		}
 		distance := u3dPlaneDistance(plane, point.point)
@@ -336,8 +334,8 @@ func (r *Renderer) sectionIntersection(triangle [3]u3dVertex, index int) error {
 			}
 		}
 	}
-	for i, plane := range r.frustumPlanes() {
-		if i == 1 && r.camera.Far == 0 && !r.camera.ClipFar {
+	for i, plane := range r.frustum {
+		if i == 1 && !r.clipFar {
 			continue
 		}
 		keep, err := u3dClipLine(&a, &b, plane)
@@ -355,19 +353,14 @@ func (r *Renderer) sectionIntersection(triangle [3]u3dVertex, index int) error {
 func (r *Renderer) rasterSectionLine(a, b u3dVertex, rgb [3]float64, normal, origin u3dVector) error {
 	a.color = [4]float64{rgb[0], rgb[1], rgb[2], 1}
 	b.color = a.color
-	return r.rasterLine(a, b, normal, origin, U3DShader{Blend: 0x606}, U3DViewPass{})
+	return r.rasterLine(a, b, normal, origin, U3DShader{Blend: 0x606}, nil, nil)
 }
 
 // rasterLine 绘制单像素线段，颜色与深度按透视插值，面深度偏移防止自身遮挡
-// 入参: a 已裁剪起点, b 已裁剪终点, normal 面法线, origin 面上点, shader 着色器, pass 绘制轮次
+// 入参: a 已裁剪起点, b 已裁剪终点, normal 面法线, origin 面上点, shader 着色器, textures 预解析纹理组, fog 雾效常量
 // 返回: error 数值、资源或取消错误
-func (r *Renderer) rasterLine(a, b u3dVertex, normal, origin u3dVector, shader U3DShader, pass U3DViewPass) error {
-	textures, err := r.shaderTextures(shader)
-	if err != nil {
-		return err
-	}
-	cx := r.viewport[0] + r.viewport[2]/2 + r.camera.ShiftX
-	cy := r.viewport[1] + r.viewport[3]/2 + r.camera.ShiftY
+func (r *Renderer) rasterLine(a, b u3dVertex, normal, origin u3dVector, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {
+	cx, cy := r.projCenterX, r.projCenterY
 	planes := [4][4]float64{{r.camera.ScaleX, 0, 0, cx}, {-r.camera.ScaleX, 0, 0, float64(r.output.Rect.Dx()) - cx}, {0, -r.camera.ScaleY, 0, cy}, {0, r.camera.ScaleY, 0, float64(r.output.Rect.Dy()) - cy}}
 	for _, plane := range planes {
 		if r.camera.Perspective {
@@ -401,7 +394,7 @@ func (r *Renderer) rasterLine(a, b u3dVertex, normal, origin u3dVector, shader U
 	r.order++
 	previousPixel := -1
 	for i := 0; i <= count; i++ {
-		if i%1024 == 0 {
+		if i&1023 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
@@ -423,13 +416,13 @@ func (r *Renderer) rasterLine(a, b u3dVertex, normal, origin u3dVector, shader U
 			depth = 1 / (q[0]*(1-t) + q[1]*t)
 			weight = t * q[1] * depth
 		}
-		ray := u3dVector{(px + .5 - cx) / r.camera.ScaleX, (cy - py - .5) / r.camera.ScaleY, 1}
+		ray := u3dVector{(px + .5 - cx) * r.invScaleX, (cy - py - .5) * r.invScaleY, 1}
 		denominator := normal[2]
 		numerator := normal.dot(origin) - normal[0]*ray[0] - normal[1]*ray[1]
 		if r.camera.Perspective {
 			denominator, numerator = normal.dot(ray), normal.dot(origin)
 		}
-		if sampled := numerator / denominator; finite(sampled) && sampled >= r.camera.Near && (r.camera.Far == 0 && !r.camera.ClipFar || sampled <= r.camera.Far) {
+		if sampled := numerator / denominator; finite(sampled) && sampled >= r.camera.Near && (!r.clipFar || sampled <= r.camera.Far) {
 			depth = sampled
 		}
 		depth -= 8 * math.Abs(depth-math.Nextafter(depth, math.Inf(-1)))
@@ -438,7 +431,7 @@ func (r *Renderer) rasterLine(a, b u3dVertex, normal, origin u3dVector, shader U
 			if err := r.textureColor(textures, &vertex.color, &vertex.texture, vertex.point, vertex.opacityOverride); err != nil {
 				return err
 			}
-			visible, err := u3dFragmentColor(&vertex.color, vertex.point, &shader, &pass)
+			visible, err := u3dFragmentColor(&vertex.color, vertex.point, &shader, fog)
 			if err != nil {
 				return err
 			}

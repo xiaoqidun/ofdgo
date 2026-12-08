@@ -547,22 +547,46 @@ func (p *pdfImporter) gradientError(paint pdfgo.Paint) error {
 	}
 	if paint.Mesh != nil {
 		mesh := paint.Mesh
+		cache := p.compositingCache()
+		if cachedErr, seen := cache.meshErrors[mesh]; seen {
+			return cachedErr
+		}
+		recordMeshErr := func(err error) error {
+			if cache.meshErrors == nil {
+				cache.meshErrors = make(map[*pdfgo.MeshGradient]error)
+			}
+			cache.meshErrors[mesh] = err
+			return err
+		}
 		if len(mesh.Patches) != 0 || len(mesh.Triangles) == 0 {
-			return &pdfgo.UnsupportedError{Feature: "nonlinear mesh conversion"}
+			return recordMeshErr(&pdfgo.UnsupportedError{Feature: "nonlinear mesh conversion"})
+		}
+		if mesh.Space.Calibrated() && !pdfICCTransfer(mesh.Space) && !mesh.Space.SRGBEquivalent() {
+			return recordMeshErr(&pdfgo.UnsupportedError{Feature: "nonlinear calibrated mesh conversion"})
+		}
+		cached := pdfCachedLinearMesh{
+			colors: make([][3][4]float64, len(mesh.Triangles)),
+			linear: make([]bool, len(mesh.Triangles)),
 		}
 		for i := range mesh.Triangles {
 			if err := p.ctx.Err(); err != nil {
 				return err
 			}
-			if _, err := mesh.LinearColors(i); err != nil {
-				if _, err := p.linearMeshTriangles(mesh, i); err != nil {
-					return err
+			if cols, err := mesh.LinearColors(i); err == nil {
+				cached.colors[i] = cols
+				cached.linear[i] = true
+			} else if _, err := p.linearMeshTriangles(mesh, i); err != nil {
+				if p.ctx.Err() == nil {
+					recordMeshErr(err)
 				}
+				return err
 			}
 		}
-		if mesh.Space.Calibrated() && !pdfICCTransfer(mesh.Space) && !mesh.Space.SRGBEquivalent() {
-			return &pdfgo.UnsupportedError{Feature: "nonlinear calibrated mesh conversion"}
+		if cache.meshLinear == nil {
+			cache.meshLinear = make(map[*pdfgo.MeshGradient]pdfCachedLinearMesh)
 		}
+		cache.meshLinear[mesh] = cached
+		return recordMeshErr(nil)
 	}
 	if paint.Axial != nil {
 		if err := pdfGradientStopsError(paint.Axial.Stops, paint.Axial.Space); err != nil {
@@ -939,6 +963,7 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 	const samples = 4
 	var baseCoverage image.Image
 	var hiCoverage image.Image
+	var hiOriginX, hiOriginY int
 	var domainGeometry pdfCompositeGeometry
 	domainClipped := node != nil && paint.Function != nil && background == nil
 	if node != nil {
@@ -980,24 +1005,44 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 		}
 		defer c.releaseCoverage(baseCoverage)
 	}
-	ensureHiCoverage := func() (image.Image, error) {
-		if node == nil || hiCoverage != nil {
-			return hiCoverage, nil
+	step := 25.4 / c.importer.rasterDPI
+	renderHiCoverageBox := func(minX, minY, maxX, maxY int) (image.Image, error) {
+		if node == nil || maxX <= minX || maxY <= minY {
+			return nil, nil
+		}
+		subBox := Box{
+			X: c.box.X + float64(minX)*step,
+			Y: c.box.Y + float64(minY)*step,
+			W: float64(maxX-minX) * step,
+			H: float64(maxY-minY) * step,
 		}
 		local, importer := *c, *c.importer
 		importer.rasterDPI *= samples
 		local.importer = &importer
+		local.box = subBox
+		local.width = (maxX - minX) * samples
+		local.height = (maxY - minY) * samples
 		local.masks = nil
 		local.clipMasks = nil
+		var img image.Image
 		var err error
 		if domainClipped {
 			if domainGeometry.scene != nil {
-				hiCoverage, err = importer.renderGroupScene(domainGeometry.scene, c.box)
+				img, err = importer.renderGroupScene(domainGeometry.scene, subBox)
 			}
 		} else {
-			hiCoverage, err = local.coverage(*node, outline)
+			img, err = local.coverage(*node, outline)
 			local.releaseMasks()
 		}
+		return img, err
+	}
+	ensureHiCoverage := func() (image.Image, error) {
+		if node == nil || hiCoverage != nil {
+			return hiCoverage, nil
+		}
+		var err error
+		hiOriginX, hiOriginY = 0, 0
+		hiCoverage, err = renderHiCoverageBox(0, 0, c.width, c.height)
 		return hiCoverage, err
 	}
 	var position pdfgo.GradientPosition
@@ -1023,18 +1068,108 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 		}
 	}
 	components := source.Components()
-	step := 25.4 / c.importer.rasterDPI
-	var boundsMat, domainMat pdfgo.Matrix
+	var boundsMat, domainMat, pixelToShading pdfgo.Matrix
 	var boundsMarginX, boundsMarginY, domainMarginX, domainMarginY float64
 	if bounds != nil {
 		boundsMat = inverse.Mul(c.inverse)
 		boundsMarginX = (math.Abs(boundsMat[0]) + math.Abs(boundsMat[2])) * step * 0.55
 		boundsMarginY = (math.Abs(boundsMat[1]) + math.Abs(boundsMat[3])) * step * 0.55
 	}
-	if paint.Function != nil && !domainClipped {
+	if paint.Function != nil {
 		domainMat = functionInverse.Mul(c.inverse)
-		domainMarginX = (math.Abs(domainMat[0]) + math.Abs(domainMat[2])) * step * 0.55
-		domainMarginY = (math.Abs(domainMat[1]) + math.Abs(domainMat[3])) * step * 0.55
+		pixelToShading = domainMat
+		if !domainClipped {
+			domainMarginX = (math.Abs(domainMat[0]) + math.Abs(domainMat[2])) * step * 0.55
+			domainMarginY = (math.Abs(domainMat[1]) + math.Abs(domainMat[3])) * step * 0.55
+		}
+	} else if paint.Radial != nil {
+		pixelToShading = inverse.Mul(c.inverse)
+	} else {
+		pixelToShading = c.inverse
+	}
+	axialAnalytic := false
+	var axialT0, axialDtX, axialDtY, axialDtHalf float64
+	var axialExt [2]bool
+	if g := paint.Axial; g != nil {
+		axialExt = g.Extend
+		dx, dy := g.End.X-g.Start.X, g.End.Y-g.Start.Y
+		len2 := dx*dx + dy*dy
+		if len2 > 0 && finite(len2) {
+			axMat := c.inverse
+			if g.Matrix != (pdfgo.Matrix{}) {
+				if axInv, ok := g.Matrix.Inverse(); ok {
+					axMat = axInv.Mul(c.inverse)
+				} else {
+					len2 = 0
+				}
+			}
+			if len2 > 0 {
+				invLen2 := 1 / len2
+				p0 := axMat.Apply(pdfgo.Point{X: c.box.X + 0.5*step, Y: c.box.Y + 0.5*step})
+				axialT0 = ((p0.X-g.Start.X)*dx + (p0.Y-g.Start.Y)*dy) * invLen2
+				axialDtX = (axMat[0]*dx + axMat[1]*dy) * step * invLen2
+				axialDtY = (axMat[2]*dx + axMat[3]*dy) * step * invLen2
+				axialDtHalf = (math.Abs(axialDtX) + math.Abs(axialDtY)) * 0.505
+				axialAnalytic = finite(axialT0) && finite(axialDtX) && finite(axialDtY) && finite(axialDtHalf)
+			}
+		}
+	}
+	radialAnalytic := false
+	var radS, radE, radM pdfgo.Point
+	var radR0, radR1, radPixHalf, radEnvR, radDistSE float64
+	var radExt [2]bool
+	if g := paint.Radial; g != nil {
+		radS, radE = g.Start, g.End
+		radM = pdfgo.Point{X: 0.5 * (radS.X + radE.X), Y: 0.5 * (radS.Y + radE.Y)}
+		radR0, radR1 = g.StartRadius, g.EndRadius
+		radDistSE = math.Hypot(radE.X-radS.X, radE.Y-radS.Y)
+		radEnvR = 0.5*radDistSE + math.Max(radR0, radR1)
+		radExt = g.Extend
+		radPixHalf = 0.5 * step * (math.Hypot(pixelToShading[0], pixelToShading[1]) + math.Hypot(pixelToShading[2], pixelToShading[3])) * 1.02
+		radialAnalytic = finite(radPixHalf) && finite(radEnvR) && radPixHalf > 0
+	}
+	evalShading := func(shadPt pdfgo.Point) ([4]float64, bool, error) {
+		var values [4]float64
+		var visible bool
+		var err error
+		if g := paint.Function; g != nil {
+			visible = domainClipped || shadPt.X >= g.Domain.XMin && shadPt.X <= g.Domain.XMax && shadPt.Y >= g.Domain.YMin && shadPt.Y <= g.Domain.YMax
+			if visible {
+				if colorants != nil {
+					values, err = colorants.PointAt(shadPt)
+				} else {
+					values, err = g.ValuesAt(shadPt)
+					if err == nil && !sameSpace {
+						values, err = converter.Convert(values[:components])
+					}
+				}
+			}
+		} else {
+			var parameter float64
+			parameter, visible = position.PositionAt(shadPt)
+			if visible {
+				if colorants != nil {
+					values, err = colorants.At(parameter)
+				} else if paint.Axial != nil {
+					values, err = paint.Axial.ValuesAt(parameter)
+				} else {
+					values, err = paint.Radial.ValuesAt(parameter)
+				}
+				if err == nil && colorants == nil && !sameSpace {
+					values, err = converter.Convert(values[:components])
+				}
+			}
+		}
+		if err != nil {
+			return [4]float64{}, false, err
+		}
+		if !visible {
+			if background == nil {
+				return [4]float64{}, false, nil
+			}
+			return backgroundValues, true, nil
+		}
+		return values, true, nil
 	}
 	evalSample := func(pagePoint pdfgo.Point) ([4]float64, bool, bool, error) {
 		point := pagePoint
@@ -1050,48 +1185,11 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 		if paint.Radial != nil {
 			point = local
 		}
-		var values [4]float64
-		var visible bool
-		var err error
-		if g := paint.Function; g != nil {
-			local = functionInverse.Apply(point)
-			visible = domainClipped || local.X >= g.Domain.XMin && local.X <= g.Domain.XMax && local.Y >= g.Domain.YMin && local.Y <= g.Domain.YMax
-			if visible {
-				if colorants != nil {
-					values, err = colorants.PointAt(local)
-				} else {
-					values, err = g.ValuesAt(local)
-					if err == nil && !sameSpace {
-						values, err = converter.Convert(values[:components])
-					}
-				}
-			}
-		} else {
-			var parameter float64
-			parameter, visible = position.PositionAt(point)
-			if visible {
-				if colorants != nil {
-					values, err = colorants.At(parameter)
-				} else if paint.Axial != nil {
-					values, err = paint.Axial.ValuesAt(parameter)
-				} else {
-					values, err = paint.Radial.ValuesAt(parameter)
-				}
-				if err == nil && colorants == nil && !sameSpace {
-					values, err = converter.Convert(values[:components])
-				}
-			}
+		if paint.Function != nil {
+			point = functionInverse.Apply(point)
 		}
-		if err != nil {
-			return [4]float64{}, false, false, err
-		}
-		if !visible {
-			if background == nil {
-				return [4]float64{}, false, false, nil
-			}
-			return backgroundValues, true, false, nil
-		}
-		return values, true, false, nil
+		values, ok, err := evalShading(point)
+		return values, ok, false, err
 	}
 	isImageNode := node != nil && node.image != nil
 	var imgSampler *pdfCompositeImageSampler
@@ -1104,35 +1202,62 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 	}
 	extendBoth := paint.Axial != nil && paint.Axial.Extend == [2]bool{true, true}
 	pixels := make([]pdfShadingPixel, c.width*c.height)
-	evalSupersample := func(x, y int, pixel *pdfShadingPixel) error {
-		hi, err := ensureHiCoverage()
-		if err != nil {
-			return err
-		}
+	evalSupersampleWith := func(x, y int, pixel *pdfShadingPixel, hi image.Image, ox, oy int) error {
+		subStep := step / samples
+		subShadDx, subShadDy := pixelToShading[0]*subStep, pixelToShading[1]*subStep
+		subBndDx, subBndDy := boundsMat[0]*subStep, boundsMat[1]*subStep
+		baseOFDX := c.box.X + float64(x)*step + 0.5*subStep
+		baseOFDY := c.box.Y + float64(y)*step + 0.5*subStep
 		for sy := range samples {
+			rowOFD := pdfgo.Point{X: baseOFDX, Y: baseOFDY + float64(sy)*subStep}
+			shadPt := pixelToShading.Apply(rowOFD)
+			var bndPt pdfgo.Point
+			if bounds != nil {
+				bndPt = boundsMat.Apply(rowOFD)
+			}
 			for sx := range samples {
 				weight := 1.0
 				if hi != nil {
-					a := baseimage.AlphaAt(hi, x*samples+sx, y*samples+sy)
+					a := baseimage.AlphaAt(hi, (x-ox)*samples+sx, (y-oy)*samples+sy)
 					weight = float64(a) / 65535
 					if weight == 0 {
+						shadPt.X += subShadDx
+						shadPt.Y += subShadDy
+						bndPt.X += subBndDx
+						bndPt.Y += subBndDy
 						continue
 					}
 				}
-				pagePoint := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(x)+(float64(sx)+.5)/samples)*step, Y: c.box.Y + (float64(y)+(float64(sy)+.5)/samples)*step})
-				values, ok, outBounds, err := evalSample(pagePoint)
+				if bounds != nil && (bndPt.X < bounds.XMin || bndPt.X > bounds.XMax || bndPt.Y < bounds.YMin || bndPt.Y > bounds.YMax) {
+					shadPt.X += subShadDx
+					shadPt.Y += subShadDy
+					bndPt.X += subBndDx
+					bndPt.Y += subBndDy
+					continue
+				}
+				var values [4]float64
+				var ok bool
+				var err error
+				if imgSampler != nil {
+					pagePoint := c.inverse.Apply(pdfgo.Point{X: baseOFDX + float64(sx)*subStep, Y: rowOFD.Y})
+					values, ok, _, err = evalSample(pagePoint)
+					if err == nil && ok {
+						var alpha float64
+						_, alpha, err = imgSampler.color(pagePoint)
+						weight *= alpha
+					}
+				} else {
+					values, ok, err = evalShading(shadPt)
+				}
+				shadPt.X += subShadDx
+				shadPt.Y += subShadDy
+				bndPt.X += subBndDx
+				bndPt.Y += subBndDy
 				if err != nil {
 					return err
 				}
-				if outBounds || !ok {
+				if !ok {
 					continue
-				}
-				if imgSampler != nil {
-					_, alpha, err := imgSampler.color(pagePoint)
-					if err != nil {
-						return err
-					}
-					weight *= alpha
 				}
 				for i, value := range values {
 					pixel.Values[i] += value * weight
@@ -1141,13 +1266,20 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 			}
 		}
 		if pixel.Shape != 0 {
-			for i := range pixel.Values {
-				pixel.Values[i] /= pixel.Shape
-			}
+			inv := 1 / pixel.Shape
+			pixel.Values[0] *= inv
+			pixel.Values[1] *= inv
+			pixel.Values[2] *= inv
+			pixel.Values[3] *= inv
 			pixel.Shape /= samples * samples
 		}
 		return nil
 	}
+	shadDx, shadDy := pixelToShading[0]*step, pixelToShading[1]*step
+	bndDx, bndDy := boundsMat[0]*step, boundsMat[1]*step
+	domDx, domDy := domainMat[0]*step, domainMat[1]*step
+	halfShadX, halfShadY := 0.5*shadDx, 0.5*shadDy
+	halfShadVX, halfShadVY := 0.5*pixelToShading[2]*step, 0.5*pixelToShading[3]*step
 	evalRowRange := func(y0, y1 int, deferSupersample bool) error {
 		for y := y0; y < y1; y++ {
 			if err := c.importer.ctx.Err(); err != nil {
@@ -1157,8 +1289,26 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 			if baseCoverage != nil {
 				covRow = codecpdf.CoverageRow(baseCoverage, y, 0, c.width)
 			}
-			centerOFDY := c.box.Y + (float64(y)+.5)*step
+			rowOFD := pdfgo.Point{X: c.box.X + 0.5*step, Y: c.box.Y + (float64(y)+0.5)*step}
+			shadPt := pixelToShading.Apply(rowOFD)
+			var bp, dp pdfgo.Point
+			if bounds != nil {
+				bp = boundsMat.Apply(rowOFD)
+			}
+			if paint.Function != nil && !domainClipped {
+				dp = domainMat.Apply(rowOFD)
+			}
+			axialT := axialT0 + float64(y)*axialDtY
+			rowOff := y * c.width
 			for x := range c.width {
+				curShad, curBp, curDp, curT := shadPt, bp, dp, axialT
+				shadPt.X += shadDx
+				shadPt.Y += shadDy
+				bp.X += bndDx
+				bp.Y += bndDy
+				dp.X += domDx
+				dp.Y += domDy
+				axialT += axialDtX
 				baseA := uint32(65535)
 				if baseCoverage != nil {
 					if covRow != nil {
@@ -1170,56 +1320,108 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 						continue
 					}
 				}
-				pixel := &pixels[y*c.width+x]
-				centerOFD := pdfgo.Point{X: c.box.X + (float64(x)+.5)*step, Y: centerOFDY}
+				pixel := &pixels[rowOff+x]
 				supersample := isImageNode || baseA < 65535
 				if !supersample && bounds != nil {
-					bp := boundsMat.Apply(centerOFD)
-					if bp.X+boundsMarginX < bounds.XMin || bp.X-boundsMarginX > bounds.XMax || bp.Y+boundsMarginY < bounds.YMin || bp.Y-boundsMarginY > bounds.YMax {
+					if curBp.X+boundsMarginX < bounds.XMin || curBp.X-boundsMarginX > bounds.XMax || curBp.Y+boundsMarginY < bounds.YMin || curBp.Y-boundsMarginY > bounds.YMax {
 						continue
 					}
-					if bp.X-boundsMarginX < bounds.XMin || bp.X+boundsMarginX > bounds.XMax || bp.Y-boundsMarginY < bounds.YMin || bp.Y+boundsMarginY > bounds.YMax {
+					if curBp.X-boundsMarginX < bounds.XMin || curBp.X+boundsMarginX > bounds.XMax || curBp.Y-boundsMarginY < bounds.YMin || curBp.Y+boundsMarginY > bounds.YMax {
 						supersample = true
 					}
 				}
 				if !supersample && paint.Function != nil && !domainClipped {
 					g := paint.Function
-					dp := domainMat.Apply(centerOFD)
-					if dp.X+domainMarginX < g.Domain.XMin || dp.X-domainMarginX > g.Domain.XMax || dp.Y+domainMarginY < g.Domain.YMin || dp.Y-domainMarginY > g.Domain.YMax {
+					if curDp.X+domainMarginX < g.Domain.XMin || curDp.X-domainMarginX > g.Domain.XMax || curDp.Y+domainMarginY < g.Domain.YMin || curDp.Y-domainMarginY > g.Domain.YMax {
 						if background == nil {
 							continue
 						}
 						pixel.Values, pixel.Shape = backgroundValues, 1
 						continue
 					}
-					if dp.X-domainMarginX < g.Domain.XMin || dp.X+domainMarginX > g.Domain.XMax || dp.Y-domainMarginY < g.Domain.YMin || dp.Y+domainMarginY > g.Domain.YMax {
+					if curDp.X-domainMarginX < g.Domain.XMin || curDp.X+domainMarginX > g.Domain.XMax || curDp.Y-domainMarginY < g.Domain.YMin || curDp.Y+domainMarginY > g.Domain.YMax {
 						supersample = true
 					}
 				}
-				if !supersample && (paint.Axial != nil && !extendBoth || paint.Radial != nil) {
-					half := 0.5 * step
-					visCount := 0
-					for _, delta := range [4]pdfgo.Point{{X: -half, Y: -half}, {X: half, Y: -half}, {X: half, Y: half}, {X: -half, Y: half}} {
-						pt := c.inverse.Apply(pdfgo.Point{X: centerOFD.X + delta.X, Y: centerOFD.Y + delta.Y})
-						if paint.Radial != nil {
-							pt = inverse.Apply(pt)
-						}
-						if _, vis := position.PositionAt(pt); vis {
-							visCount++
-						}
-					}
-					if visCount != 0 && visCount != 4 {
-						supersample = true
-					} else if visCount == 0 {
-						if background == nil {
+				if !supersample && paint.Axial != nil && !extendBoth {
+					if axialAnalytic {
+						if !axialExt[0] && curT+axialDtHalf < 0 || !axialExt[1] && curT-axialDtHalf > 1 {
+							if background == nil {
+								continue
+							}
+							pixel.Values, pixel.Shape = backgroundValues, 1
 							continue
 						}
-						pixel.Values, pixel.Shape = backgroundValues, 1
-						continue
+						if !axialExt[0] && curT-axialDtHalf < 0 || !axialExt[1] && curT+axialDtHalf > 1 {
+							supersample = true
+						}
+					} else {
+						visCount := 0
+						for _, corner := range [4]pdfgo.Point{
+							{X: curShad.X - halfShadX - halfShadVX, Y: curShad.Y - halfShadY - halfShadVY},
+							{X: curShad.X + halfShadX - halfShadVX, Y: curShad.Y + halfShadY - halfShadVY},
+							{X: curShad.X + halfShadX + halfShadVX, Y: curShad.Y + halfShadY + halfShadVY},
+							{X: curShad.X - halfShadX + halfShadVX, Y: curShad.Y - halfShadY + halfShadVY},
+						} {
+							if _, vis := position.PositionAt(corner); vis {
+								visCount++
+							}
+						}
+						if visCount != 0 && visCount != 4 {
+							supersample = true
+						} else if visCount == 0 {
+							if background == nil {
+								continue
+							}
+							pixel.Values, pixel.Shape = backgroundValues, 1
+							continue
+						}
+					}
+				}
+				if !supersample && paint.Radial != nil {
+					resolved := false
+					if radialAnalytic {
+						d0 := math.Hypot(curShad.X-radS.X, curShad.Y-radS.Y)
+						d1 := math.Hypot(curShad.X-radE.X, curShad.Y-radE.Y)
+						if radR0 > 0 && d0+radPixHalf <= radR0 || radR1 > 0 && d1+radPixHalf <= radR1 {
+							resolved = true
+						} else if !radExt[0] && !radExt[1] && math.Hypot(curShad.X-radM.X, curShad.Y-radM.Y)-radPixHalf > radEnvR {
+							if background == nil {
+								continue
+							}
+							pixel.Values, pixel.Shape = backgroundValues, 1
+							continue
+						} else if radExt[1] && radR1 > radR0+radDistSE && d1-radPixHalf > radR1 {
+							resolved = true
+						} else if radExt[0] && radR0 > radR1+radDistSE && d0-radPixHalf > radR0 {
+							resolved = true
+						}
+					}
+					if !resolved {
+						visCount := 0
+						for _, corner := range [4]pdfgo.Point{
+							{X: curShad.X - halfShadX - halfShadVX, Y: curShad.Y - halfShadY - halfShadVY},
+							{X: curShad.X + halfShadX - halfShadVX, Y: curShad.Y + halfShadY - halfShadVY},
+							{X: curShad.X + halfShadX + halfShadVX, Y: curShad.Y + halfShadY + halfShadVY},
+							{X: curShad.X - halfShadX + halfShadVX, Y: curShad.Y - halfShadY + halfShadVY},
+						} {
+							if _, vis := position.PositionAt(corner); vis {
+								visCount++
+							}
+						}
+						if visCount != 0 && visCount != 4 {
+							supersample = true
+						} else if visCount == 0 {
+							if background == nil {
+								continue
+							}
+							pixel.Values, pixel.Shape = backgroundValues, 1
+							continue
+						}
 					}
 				}
 				if !supersample {
-					values, ok, _, err := evalSample(c.inverse.Apply(centerOFD))
+					values, ok, err := evalShading(curShad)
 					if err != nil {
 						return err
 					}
@@ -1232,7 +1434,11 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 					pixel.Shape = -1
 					continue
 				}
-				if err := evalSupersample(x, y, pixel); err != nil {
+				hi, err := ensureHiCoverage()
+				if err != nil {
+					return err
+				}
+				if err := evalSupersampleWith(x, y, pixel, hi, hiOriginX, hiOriginY); err != nil {
 					return err
 				}
 			}
@@ -1261,15 +1467,69 @@ func (c *pdfCompositor) gradient(paint pdfgo.Paint, space *pdfgo.ColorSpace, nod
 				return nil, err
 			}
 		}
+		ssMinX, ssMinY := c.width, c.height
+		ssMaxX, ssMaxY := 0, 0
 		for y := range c.height {
 			rowOff := y * c.width
 			for x := range c.width {
-				pixel := &pixels[rowOff+x]
-				if pixel.Shape >= 0 {
-					continue
+				if pixels[rowOff+x].Shape < 0 {
+					if x < ssMinX {
+						ssMinX = x
+					}
+					if x+1 > ssMaxX {
+						ssMaxX = x + 1
+					}
+					if y < ssMinY {
+						ssMinY = y
+					}
+					if y+1 > ssMaxY {
+						ssMaxY = y + 1
+					}
 				}
-				pixel.Shape = 0
-				if err := evalSupersample(x, y, pixel); err != nil {
+			}
+		}
+		if ssMaxX > ssMinX && ssMaxY > ssMinY {
+			var localHi image.Image
+			if node != nil {
+				var err error
+				localHi, err = renderHiCoverageBox(ssMinX, ssMinY, ssMaxX, ssMaxY)
+				if err != nil {
+					return nil, err
+				}
+			}
+			ssRows := ssMaxY - ssMinY
+			ssWorkers := min(workers, max(1, ssRows/4))
+			ssErrs := make([]error, ssWorkers)
+			var swg sync.WaitGroup
+			for w := range ssWorkers {
+				sy0 := ssMinY + w*ssRows/ssWorkers
+				sy1 := ssMinY + (w+1)*ssRows/ssWorkers
+				swg.Add(1)
+				go func(idx, startY, endY int) {
+					defer swg.Done()
+					for y := startY; y < endY; y++ {
+						if err := c.importer.ctx.Err(); err != nil {
+							ssErrs[idx] = err
+							return
+						}
+						rowOff := y * c.width
+						for x := ssMinX; x < ssMaxX; x++ {
+							pixel := &pixels[rowOff+x]
+							if pixel.Shape >= 0 {
+								continue
+							}
+							pixel.Shape = 0
+							if err := evalSupersampleWith(x, y, pixel, localHi, ssMinX, ssMinY); err != nil {
+								ssErrs[idx] = err
+								return
+							}
+						}
+					}
+				}(w, sy0, sy1)
+			}
+			swg.Wait()
+			for _, err := range ssErrs {
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -1478,26 +1738,45 @@ func (p *pdfImporter) meshColor(paint pdfgo.Paint, box Box) (*FillColor, error) 
 	var previous pdfgo.MeshTriangle
 	var previousColors [3][4]float64
 	var colors [3][4]float64
+	comp := mesh.Space.Components()
 	for i := range previous.Colors {
-		previous.Colors[i] = previousColors[i][:mesh.Space.Components()]
+		previous.Colors[i] = previousColors[i][:comp]
 	}
+	cachedLinear, hasCachedLinear := p.compositingCache().meshLinear[mesh]
+	nativeCMYK := mesh.Space.Model == "DeviceCMYK" && !mesh.Space.Calibrated()
 	for index, triangle := range mesh.Triangles {
 		if err := p.ctx.Err(); err != nil {
 			return nil, err
 		}
-		var err error
-		colors, err = mesh.LinearColors(index)
 		var triangles []pdfgo.MeshTriangle
-		if err != nil {
-			triangles, err = p.linearMeshTriangles(mesh, index)
-			if err != nil {
-				return nil, err
+		if hasCachedLinear && index < len(cachedLinear.linear) {
+			if cachedLinear.linear[index] {
+				colors = cachedLinear.colors[index]
+				for i := range triangle.Colors {
+					triangle.Colors[i] = colors[i][:comp]
+				}
+				triangles = []pdfgo.MeshTriangle{triangle}
+			} else {
+				var err error
+				triangles, err = p.linearMeshTriangles(mesh, index)
+				if err != nil {
+					return nil, err
+				}
 			}
 		} else {
-			for i := range triangle.Colors {
-				triangle.Colors[i] = colors[i][:mesh.Space.Components()]
+			var err error
+			colors, err = mesh.LinearColors(index)
+			if err != nil {
+				triangles, err = p.linearMeshTriangles(mesh, index)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				for i := range triangle.Colors {
+					triangle.Colors[i] = colors[i][:comp]
+				}
+				triangles = []pdfgo.MeshTriangle{triangle}
 			}
-			triangles = []pdfgo.MeshTriangle{triangle}
 		}
 		for _, triangle := range triangles {
 			if err := p.ctx.Err(); err != nil {
@@ -1518,20 +1797,24 @@ func (p *pdfImporter) meshColor(paint pdfgo.Paint, box Box) (*FillColor, error) 
 				}
 				values := triangle.Colors[i]
 				if icc != "" {
-					value, err := pdfICCValues(values, mesh.Space.Components())
+					value, err := pdfICCValues(values, comp)
 					if err != nil {
 						return nil, err
 					}
 					shading.Point = append(shading.Point, ShdPoint{X: point.X - box.X, Y: point.Y - box.Y, EdgeFlag: flag, Color: ShdColor{Value: value, ColorSpace: icc}})
 					continue
 				}
-				rgb, err := mesh.Space.SRGB(values[:mesh.Space.Components()], mesh.Intent)
-				if err != nil {
-					return nil, err
-				}
-				color := pdfgo.Paint{RGB: rgb, Alpha: 1}
-				if mesh.Space.Model == "DeviceCMYK" && !mesh.Space.Calibrated() {
-					color.CMYK = (*[4]float64)(values)
+				var color pdfgo.Paint
+				if nativeCMYK {
+					var cmykVals [4]float64
+					copy(cmykVals[:], values)
+					color = pdfgo.Paint{CMYK: &cmykVals, Alpha: 1}
+				} else {
+					rgb, err := mesh.Space.SRGB(values[:comp], mesh.Intent)
+					if err != nil {
+						return nil, err
+					}
+					color = pdfgo.Paint{RGB: rgb, Alpha: 1}
 				}
 				converted, err := p.color(color, mesh.Intent)
 				if err != nil {

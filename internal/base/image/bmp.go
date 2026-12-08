@@ -16,11 +16,15 @@ package image
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"math/bits"
+
+	"github.com/xiaoqidun/jxlgo"
 )
 
 // bmpColorMask 保存一个BMP颜色分量的位域位置和取值范围
@@ -43,6 +47,13 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 		}
 		size := layout.DisplaySize()
 		return image.Config{Width: size.X, Height: size.Y}, "tiff", nil
+	}
+	if IsJXL(prefix) {
+		info, err := jxlgo.DecodeInfo(context.Background(), buffer, jxlDecodeOptions(0, ignoreJXLWarning))
+		if err != nil {
+			return image.Config{}, "jxl", err
+		}
+		return image.Config{ColorModel: color.NRGBA64Model, Width: info.Width, Height: info.Height}, "jxl", nil
 	}
 	if len(prefix) == 34 && string(prefix[:2]) == "BM" {
 		header := binary.LittleEndian.Uint32(prefix[14:18])

@@ -796,6 +796,10 @@ func (p *pdfImporter) linkAction(annotation pdfgo.Annotation, strict bool, curre
 		}
 		targetPage := p.pages[destination.Page]
 		if targetPage == nil {
+			if p.selectedOnly && p.sourcePages[destination.Page] {
+				p.prunedAction = true
+				return nil, nil
+			}
 			if !strict {
 				p.addWarning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF link targets a page outside the document page tree; link omitted"})
 				return nil, nil

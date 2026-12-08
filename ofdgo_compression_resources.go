@@ -15,9 +15,11 @@
 package ofdgo
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/xml"
 	"fmt"
 	"image"
@@ -306,6 +308,140 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 	return e.compressResourceReferencesWithConverged(parts, reader, removed, generated, nil)
 }
 
+// cloneFontUsageMap 深拷贝资源引用的字体用字集合，避免复用快照时外部修改污染缓存
+// 入参: src 源字体用字映射
+// 返回: map[string]*editorFontUsage 独立拷贝
+func cloneFontUsageMap(src map[string]*editorFontUsage) map[string]*editorFontUsage {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]*editorFontUsage, len(src))
+	for k, v := range src {
+		if v == nil {
+			dst[k] = nil
+			continue
+		}
+		dst[k] = &editorFontUsage{
+			chars:  maps.Clone(v.chars),
+			glyphs: maps.Clone(v.glyphs),
+			unsafe: v.unsafe,
+		}
+	}
+	return dst
+}
+
+// cloneCustomTagFiles 深拷贝标引文件切片映射
+// 入参: src 源标引文件映射
+// 返回: map[string][]CustomTag 独立拷贝
+func cloneCustomTagFiles(src map[string][]CustomTag) map[string][]CustomTag {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string][]CustomTag, len(src))
+	for k, v := range src {
+		dst[k] = slices.Clone(v)
+	}
+	return dst
+}
+
+// cloneEditorResourceRefs 克隆资源引用快照供调用方安全使用或持久化保存
+// 入参: src 源资源引用集合
+// 返回: *editorResourceRefs 独立拷贝
+func cloneEditorResourceRefs(src *editorResourceRefs) *editorResourceRefs {
+	if src == nil {
+		return nil
+	}
+	return &editorResourceRefs{
+		ids:            maps.Clone(src.ids),
+		files:          maps.Clone(src.files),
+		fonts:          cloneFontUsageMap(src.fonts),
+		definedIDs:     maps.Clone(src.definedIDs),
+		versions:       maps.Clone(src.versions),
+		documents:      maps.Clone(src.documents),
+		roles:          maps.Clone(src.roles),
+		definitions:    clonePerFileRefs(src.definitions),
+		customTagFiles: cloneCustomTagFiles(src.customTagFiles),
+		fontUnsafe:     src.fontUnsafe,
+	}
+}
+
+// clonePerFileRefs 克隆逐文件资源引用映射
+// 入参: src 源逐文件引用映射
+// 返回: map[string]*editorResourceRefs 独立拷贝
+func clonePerFileRefs(src map[string]*editorResourceRefs) map[string]*editorResourceRefs {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]*editorResourceRefs, len(src))
+	for k, v := range src {
+		dst[k] = cloneEditorResourceRefs(v)
+	}
+	return dst
+}
+
+// outputScanCacheKey 计算当前文件清单、变动XML与落盘暂存资源的指纹，支持会话级单趟扫描快照与超集复用
+// 入参: names 扫描范围, parts 输出改动, generated 自产引用与暂存页映射
+// 返回: [32]byte 会话快照指纹
+func outputScanCacheKey(names map[string]bool, parts map[string][]byte, generated map[string]editorGeneratedReferences) [32]byte {
+	h := sha256.New()
+	var meta [12]byte
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		_, _ = h.Write([]byte(name))
+		_, _ = h.Write([]byte{0})
+		if data, ok := parts[name]; ok {
+			if data == nil {
+				_, _ = h.Write([]byte{2})
+				if gen, hasGen := generated[name]; hasGen && gen.staged != nil {
+					binary.LittleEndian.PutUint64(meta[:8], gen.staged.size)
+					binary.LittleEndian.PutUint32(meta[8:], gen.staged.checksum)
+					_, _ = h.Write(meta[:])
+					_, _ = h.Write([]byte(gen.staged.filePath))
+					_, _ = h.Write([]byte{0})
+				}
+			} else {
+				_, _ = h.Write([]byte{1})
+				sum := sha256.Sum256(data)
+				_, _ = h.Write(sum[:])
+			}
+		}
+	}
+	return [32]byte(h.Sum(nil))
+}
+
+// scanOutputResourcesSnapshot 优先复用会话级不可变扫描快照，将压缩与多版本字体剪裁收敛为单趟全包扫描
+// 入参: ctx 取消上下文, reader 原包, parts 输出改动, generated 自产引用, names 扫描范围, progress 进度, collect 是否保留逐文件引用
+// 返回: *editorResourceRefs 全部引用, []string 资源索引, map[string]*editorResourceRefs 文件引用, bool 是否可优化, error 读取或取消错误
+func (e *Editor) scanOutputResourcesSnapshot(ctx context.Context, reader *Reader, parts map[string][]byte, generated map[string]editorGeneratedReferences, names map[string]bool, progress editorProgress, collect bool) (*editorResourceRefs, []string, map[string]*editorResourceRefs, bool, error) {
+	if e.output != nil && e.output.scan != nil {
+		snap := e.output.scan
+		key := outputScanCacheKey(names, parts, generated)
+		if snap.resScanReady && snap.resScanKey == key && (snap.resScanCollect || !collect) {
+			var perFile map[string]*editorResourceRefs
+			if collect {
+				perFile = clonePerFileRefs(snap.resReferences)
+			}
+			return cloneEditorResourceRefs(snap.resRefs), slices.Clone(snap.resResources), perFile, snap.resSafe, nil
+		}
+		refs, resources, references, safe, err := e.scanOutputResources(ctx, reader, parts, generated, names, progress, collect)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		snap.resScanReady = true
+		snap.resScanKey = key
+		snap.resScanCollect = collect
+		snap.resRefs = cloneEditorResourceRefs(refs)
+		snap.resResources = slices.Clone(resources)
+		if collect {
+			snap.resReferences = clonePerFileRefs(references)
+		} else {
+			snap.resReferences = nil
+		}
+		snap.resSafe = safe
+		return refs, resources, references, safe, nil
+	}
+	return e.scanOutputResources(ctx, reader, parts, generated, names, progress, collect)
+}
+
 // compressResourceReferencesWithConverged 优化资源并记录已成功裁剪收敛的字体哈希
 // 入参: parts 输出改动, reader 原包, removed 已移除条目, generated 本次自产页面及引用, converged 已裁剪字体哈希输出集合，可为nil
 // 返回: error 读取或取消错误
@@ -369,16 +505,25 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 	}
 	resolve := func(target string) string { return resolveOutputPath(actual, lower, target) }
 	collect := reader != nil && reader.DocumentCount() > 1 && e.backends.FontResources != nil
-	refs, resources, references, safe, err := e.scanOutputResources(e.output.ctx, reader, parts, generated, names, nil, collect)
+	refs, resources, references, safe, err := e.scanOutputResourcesSnapshot(e.output.ctx, reader, parts, generated, names, nil, collect)
 	if err != nil || !safe {
 		return err
 	}
 	currentVersioned := reader != nil && reader.currentVersioned()
 	packageVersioned := reader != nil && reader.packageVersioned()
 	if packageVersioned {
-		preserved, err := reader.versionPreservedFiles(e.output.ctx)
-		if err != nil {
-			return err
+		var preserved map[string]bool
+		if e.output != nil && e.output.scan != nil && e.output.scan.preservedReady {
+			preserved = e.output.scan.preservedFiles
+		} else {
+			preserved, err = reader.versionPreservedFiles(e.output.ctx)
+			if err != nil {
+				return err
+			}
+			if e.output != nil && e.output.scan != nil {
+				e.output.scan.preservedReady = true
+				e.output.scan.preservedFiles = preserved
+			}
 		}
 		for name := range preserved {
 			if !currentVersioned || !selected[name] {
@@ -655,6 +800,21 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 							removed[key] = true
 						}
 					}
+					if candidate != nil && generated != nil && len(data) >= editorStagedFileThreshold && isPrecompressedOutputData(locations[key], data) {
+						targetName := locations[key]
+						if staged, stageErr := newEditorStagedFile(data, zip.Store); stageErr == nil {
+							if e.output != nil && e.output.scan != nil {
+								e.output.scan.trackStagedFile(staged.filePath)
+							}
+							parts[targetName] = nil
+							entry := generated[targetName]
+							if entry.staged != nil {
+								entry.staged.cleanup()
+							}
+							entry.staged = staged
+							generated[targetName] = entry
+						}
+					}
 				}
 			}
 			scope := resourceScope{role, selected[key]}
@@ -666,6 +826,12 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 				aliases[key] = first
 				removed[key] = true
 				delete(parts, locations[key])
+				if generated != nil {
+					if entry, exists := generated[locations[key]]; exists && entry.staged != nil {
+						entry.staged.cleanup()
+						delete(generated, locations[key])
+					}
+				}
 			} else {
 				seen[scope][hash] = key
 			}

@@ -641,7 +641,7 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 				}
 			}
 		}
-		if space.Model == "DeviceCMYK" && style.ColorConversion != (pdfgo.ColorConversion{}) {
+		if space.Model == "DeviceCMYK" && style.ColorConversion != (pdfgo.ColorConversion{}) && (!p.implicitOverprint || style.FillOverprint || style.StrokeOverprint) {
 			if node.image != nil && !node.image.Image.ImageMask {
 				_, native, err := codecpdf.ImageProcessColorants(node.image.Image)
 				if err != nil {
@@ -690,6 +690,18 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 	opaque, err := p.opaque(node, space)
 	if err != nil {
 		return false, err
+	}
+	if !opaque && p.implicitOverprint && node.group != nil {
+		srgb := &pdfgo.ColorSpace{Model: "DeviceRGB"}
+		if srgbOpaque, srgbErr := p.opaque(node, srgb); srgbErr != nil {
+			return false, srgbErr
+		} else if srgbOpaque {
+			if hasOP, opErr := p.processOverprint([]pdfCompositeNode{node}); opErr != nil {
+				return false, opErr
+			} else if !hasOP {
+				opaque = true
+			}
+		}
 	}
 	if !opaque && !(space.SRGBEquivalent() && (directGroup || node.direct())) {
 		if node.textObject != nil && space.SRGBEquivalent() {

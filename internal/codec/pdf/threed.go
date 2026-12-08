@@ -92,15 +92,6 @@ func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.
 		return nil, err
 	}
 	render.View = view
-	camera.ScaleX, camera.ScaleY, camera.Near = 1, 1, 1
-	render.Camera = &camera
-	passes, err := r.SelectView(render)
-	if err != nil {
-		return nil, err
-	}
-	if err := r.PrepareSections(render.Sections); err != nil {
-		return nil, err
-	}
 	scale, err := projection.ScaleFactor(source.ViewBox, source.AnnotationBox)
 	if err != nil {
 		return nil, err
@@ -114,6 +105,7 @@ func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.
 	if !finite(camera.ScaleX) || !finite(camera.ScaleY) || camera.ScaleX <= 0 || camera.ScaleY <= 0 {
 		return nil, fmt.Errorf("invalid PDF 3D projection scale")
 	}
+	var passes []basethreed.U3DViewPass
 	switch projection.Clipping {
 	case "XNF":
 		camera.Near = 0
@@ -123,6 +115,7 @@ func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.
 		if !finite(camera.Near) || camera.Near < 0 || camera.Perspective && camera.Near == 0 {
 			return nil, fmt.Errorf("invalid PDF 3D near distance")
 		}
+		clipEmpty := false
 		if projection.Far != nil {
 			camera.ClipFar = true
 			camera.Far = *projection.Far
@@ -130,11 +123,31 @@ func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.
 				return nil, fmt.Errorf("invalid PDF 3D far distance")
 			}
 			if camera.Far < camera.Near {
-				passes, camera.Far = nil, 0
+				clipEmpty, camera.Far = true, 0
 				camera.ClipFar = false
 			}
 		}
+		render.Camera = &camera
+		passes, err = r.SelectView(render)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.PrepareSections(render.Sections); err != nil {
+			return nil, err
+		}
+		if clipEmpty {
+			passes = nil
+		}
 	case "ANF":
+		camera.Near = 1
+		render.Camera = &camera
+		passes, err = r.SelectView(render)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.PrepareSections(render.Sections); err != nil {
+			return nil, err
+		}
 		minimum, maximum, found, err := r.DepthRange()
 		if err != nil {
 			return nil, err
@@ -156,11 +169,13 @@ func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.
 		if !finite(camera.Far) || camera.Far <= camera.Near {
 			camera.Far = 0
 		}
+		if len(passes) != 0 {
+			if _, err := r.SelectView(render); err != nil {
+				return nil, err
+			}
+		}
 	default:
 		return nil, fmt.Errorf("invalid PDF 3D clipping style")
-	}
-	if _, err := r.SelectView(render); err != nil {
-		return nil, err
 	}
 	if source.Lighting.Subtype != "Artwork" && source.Lighting.Subtype != "" {
 		if err := r.Reserve(uint64(len(source.Lighting.Lights)), 56); err != nil {
@@ -189,36 +204,42 @@ func RenderThreeD(ctx context.Context, model *basethreed.U3DModel, source pdfgo.
 func threeDCamera(ctx context.Context, model *basethreed.U3DModel, renderer *basethreed.Renderer, source pdfgo.ThreeDCamera) (basethreed.U3DCamera, string, error) {
 	var camera basethreed.U3DCamera
 	selected := -1
-	for i, node := range model.Nodes {
-		if i%256 == 0 {
-			if err := ctx.Err(); err != nil {
-				return camera, "", err
+	if source.Source == "M" {
+		for i, node := range model.Nodes {
+			if i%256 == 0 {
+				if err := ctx.Err(); err != nil {
+					return camera, "", err
+				}
+			}
+			if node.Kind == "View" {
+				selected = i
+				break
 			}
 		}
-		if node.Kind == "View" {
-			selected = i
-			break
-		}
-	}
-	if source.Source == "M" {
 		m := source.Matrix
 		camera.ToWorld = [16]float64{m[0], m[1], m[2], 0, m[3], m[4], m[5], 0, m[6], m[7], m[8], 0, m[9], m[10], m[11], 1}
 	} else {
 		if source.Source != "" && source.Source != "U3D" || source.Source == "U3D" && len(source.Path) == 0 {
 			return camera, "", fmt.Errorf("invalid PDF 3D camera source")
 		}
+		targetName := ""
 		if source.Source == "U3D" {
-			selected = -1
-			for i, node := range model.Nodes {
-				if i%256 == 0 {
-					if err := ctx.Err(); err != nil {
-						return camera, "", err
-					}
+			targetName = source.Path[len(source.Path)-1]
+		}
+		for i, node := range model.Nodes {
+			if i%256 == 0 {
+				if err := ctx.Err(); err != nil {
+					return camera, "", err
 				}
-				if node.Name == source.Path[len(source.Path)-1] {
+			}
+			if targetName != "" {
+				if node.Name == targetName {
 					selected = i
 					break
 				}
+			} else if node.Kind == "View" {
+				selected = i
+				break
 			}
 		}
 		if selected < 0 || model.Nodes[selected].Kind != "View" {

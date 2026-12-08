@@ -21,7 +21,7 @@ import (
 	"runtime"
 )
 
-// SystemFiles 获取当前系统可访问的字体文件，不读取字体内容
+// SystemFiles 获取当前系统可访问的字体文件，对重复或符号链接目录去重且不读取字体内容
 // 返回: []string 去重后的字体路径，不支持系统字体的环境返回空列表
 func SystemFiles() []string {
 	if !CanLoadSystemFonts() {
@@ -29,8 +29,33 @@ func SystemFiles() []string {
 	}
 	var files []string
 	seen := make(map[string]bool)
+	var visitedDirs []os.FileInfo
+	seenDirs := make(map[string]bool)
 	for _, dir := range systemDirs() {
-		_ = filepath.WalkDir(dir, func(name string, entry fs.DirEntry, err error) error {
+		if dir == "" {
+			continue
+		}
+		clean := filepath.Clean(dir)
+		if seenDirs[clean] {
+			continue
+		}
+		seenDirs[clean] = true
+		info, err := os.Stat(clean)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		dupDir := false
+		for _, prev := range visitedDirs {
+			if os.SameFile(prev, info) {
+				dupDir = true
+				break
+			}
+		}
+		if dupDir {
+			continue
+		}
+		visitedDirs = append(visitedDirs, info)
+		_ = filepath.WalkDir(clean, func(name string, entry fs.DirEntry, err error) error {
 			if err == nil && !entry.IsDir() && IsFontFileName(name) && !seen[name] {
 				seen[name] = true
 				files = append(files, name)

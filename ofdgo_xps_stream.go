@@ -320,24 +320,24 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		w, h := sp.Reference.Width, sp.Reference.Height
 		var contentBox, bleedBox xpsgo.Rect
 		hasContent, hasBleed := false, false
-		header, herr := sp.PageHeader(pageCtx)
-		if herr != nil {
+		page, pErr := sp.Page(pageCtx)
+		if pErr != nil {
 			if pageCtx.Err() != nil {
 				return pageCtx.Err()
 			}
 			if options.Import.Strict {
-				return fmt.Errorf("read XPS stream page header: %w", herr)
+				return fmt.Errorf("read XPS stream page header: %w", pErr)
 			}
-			imp.addWarning(Diagnostic{Document: docIdx + 1, Page: len(imp.editor.pages) + 1, Part: sp.Part(), Element: "FixedPage", Message: herr.Error()})
-		} else if header != nil {
-			if header.Width > 0 {
-				w = header.Width
+			imp.addWarning(Diagnostic{Document: docIdx + 1, Page: len(imp.editor.pages) + 1, Part: sp.Part(), Element: "FixedPage", Message: pErr.Error()})
+		} else if page != nil {
+			if page.Width > 0 {
+				w = page.Width
 			}
-			if header.Height > 0 {
-				h = header.Height
+			if page.Height > 0 {
+				h = page.Height
 			}
-			contentBox, hasContent = header.ContentBox, header.HasContentBox
-			bleedBox, hasBleed = header.BleedBox, header.HasBleedBox
+			contentBox, hasContent = page.ContentBox, page.HasContentBox
+			bleedBox, hasBleed = page.BleedBox, page.HasBleedBox
 		}
 		if w <= 0 {
 			w = 816
@@ -357,7 +357,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		}
 		imp.pageIDs = append(imp.pageIDs, imp.editor.pages[localIdx].ID)
 		imp.pagePartIndex[sp.Part()] = localIdx
-		imp.recordStreamPageAnchors(pageCtx, sp, localIdx)
+		imp.recordStreamPageAnchors(page, localIdx)
 		conv := &xpsSceneConverter{importer: imp, ctx: pageCtx, pageIndex: localIdx}
 		walkOpts := &xpsgo.WalkOptions{
 			ExpandVisualBrush:      true,
@@ -454,7 +454,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		return nil, rep, err
 	}
 	if ds := outlines[mainImp.docIndex]; ds != nil && ds.Outline != nil {
-		if err := mainImp.applyDocumentOutline(ctx, ds.Part, ds.Outline); err != nil {
+		if err := mainImp.applyDocumentOutline(ctx, mainImp.docIndex, ds.Part, ds.Outline); err != nil {
 			if options.Import.Strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 				rep := partialReport()
 				cleanup()
@@ -472,7 +472,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 			return nil, rep, err
 		}
 		if ds := outlines[sub.docIndex]; ds != nil && ds.Outline != nil {
-			if err := sub.applyDocumentOutline(ctx, ds.Part, ds.Outline); err != nil {
+			if err := sub.applyDocumentOutline(ctx, sub.docIndex, ds.Part, ds.Outline); err != nil {
 				if options.Import.Strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 					rep := partialReport()
 					cleanup()
@@ -644,10 +644,9 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 }
 
 // recordStreamPageAnchors 采集流式页面及其命名元素的页序与坐标，供目录与跳转动作解析
-// 入参: ctx 取消Context, sp 当前流式页面, localIdx 本地页索引
-func (p *xpsImporter) recordStreamPageAnchors(ctx context.Context, sp *xpsgo.StreamPage, localIdx int) {
-	page, err := sp.Page(ctx)
-	if err != nil || page == nil {
+// 入参: page 已解析的当前流式页面, localIdx 本地页索引
+func (p *xpsImporter) recordStreamPageAnchors(page *xpsgo.Page, localIdx int) {
+	if page == nil {
 		return
 	}
 	if page.Name != "" {

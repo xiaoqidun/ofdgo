@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"image"
-	"io"
 	"sync"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
@@ -65,7 +64,7 @@ func imageWorkingSet(ctx context.Context, data []byte, limit int) int {
 		}
 		return len(data) + tiffImageWorkingSet(layout, available)
 	}
-	config, _, err := baseimage.DecodeConfig(imageInput{ReadCloser: io.NopCloser(input), ctx: ctx})
+	config, _, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil || config.Width <= 0 || config.Height <= 0 {
 		return limit
 	}

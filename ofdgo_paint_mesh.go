@@ -62,16 +62,36 @@ type MeshShading struct {
 	Background color.RGBA
 }
 
-// MeshSampler 保存独立网格快照和空间索引，支持并发采样
+// MeshSampler 保存独立网格快照、预计算重心参数和空间索引，支持并发采样
 type MeshSampler struct {
 	mesh  MeshShading
+	tris  []meshPrecompTri
 	nodes []meshSampleNode
 }
 
-// meshSampleNode 保存连续三角形组的包围盒及右子树位置
+// meshPrecompTri 保存预计算重心线性系数、外扩包围盒与原始绘制顺序
+type meshPrecompTri struct {
+	cx, cy                 float64
+	uX, uY, vX, vY         float64
+	minX, minY, maxX, maxY float64
+	centX, centY           float64
+	order                  int
+	fallback               bool
+	tri                    [3]MeshVertex
+}
+
+// meshSampleNode 保存空间BVH节点包围盒、叶子区间、右子树与最大绘制顺序
 type meshSampleNode struct {
 	minX, minY, maxX, maxY float64
+	first, count           int
 	right                  int
+	maxOrder               int
+}
+
+// meshSAHBucket 保存SAH分桶划分时的包围盒与三角形计数
+type meshSAHBucket struct {
+	minX, minY, maxX, maxY float64
+	count                  int
 }
 
 // meshTriangleColor 按面积权重采样单个三角形，范围外不产生颜色
@@ -89,16 +109,91 @@ func meshTriangleColor(triangle *[3]MeshVertex, x, y float64) (color.RGBA, bool)
 	if u < -1e-12 || v < -1e-12 || w < -1e-12 {
 		return color.RGBA{}, false
 	}
-	var values [4]float64
-	alpha := 0.0
-	for j, weight := range [3]float64{u, v, w} {
-		alpha += weight * triangle[j].Alpha
-		for k := range values {
-			values[k] += weight * triangle[j].Values[k]
-		}
+	return meshInterpolateColor(triangle, u, v, w), true
+}
+
+// meshInterpolateColor 按重心权重插值三角形顶点颜色分量并预乘输出
+// 入参: triangle 三角形顶点, u 顶点0权重, v 顶点1权重, w 顶点2权重
+// 返回: color.RGBA 预乘颜色
+func meshInterpolateColor(triangle *[3]MeshVertex, u, v, w float64) color.RGBA {
+	v0, v1, v2 := &triangle[0], &triangle[1], &triangle[2]
+	alpha := u*v0.Alpha + v*v1.Alpha + w*v2.Alpha
+	values := [4]float64{
+		u*v0.Values[0] + v*v1.Values[0] + w*v2.Values[0],
+		u*v0.Values[1] + v*v1.Values[1] + w*v2.Values[1],
+		u*v0.Values[2] + v*v1.Values[2] + w*v2.Values[2],
+		u*v0.Values[3] + v*v1.Values[3] + w*v2.Values[3],
 	}
-	red, green, blue := triangle[0].rgb(values)
-	return color.RGBA{meshByte(red * alpha), meshByte(green * alpha), meshByte(blue * alpha), meshByte(alpha)}, true
+	red, green, blue := v0.rgb(values)
+	return color.RGBA{meshByte(red * alpha), meshByte(green * alpha), meshByte(blue * alpha), meshByte(alpha)}
+}
+
+// sample 使用预计算重心系数无除法采样单个三角形，异常尺度自动回退精确公式
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA 预乘颜色, bool 是否位于三角形内
+func (t *meshPrecompTri) sample(x, y float64) (color.RGBA, bool) {
+	if x < t.minX || x > t.maxX || y < t.minY || y > t.maxY {
+		return color.RGBA{}, false
+	}
+	if t.fallback {
+		return meshTriangleColor(&t.tri, x, y)
+	}
+	dx, dy := x-t.cx, y-t.cy
+	u := t.uX*dx + t.uY*dy
+	if u < -1e-12 {
+		return color.RGBA{}, false
+	}
+	v := t.vX*dx + t.vY*dy
+	if v < -1e-12 {
+		return color.RGBA{}, false
+	}
+	w := 1 - u - v
+	if w < -1e-12 {
+		return color.RGBA{}, false
+	}
+	return meshInterpolateColor(&t.tri, u, v, w), true
+}
+
+// buildPrecompTri 预计算单个三角形的重心线性边缘向量、逆分母与容差包围盒
+// 入参: tri 三角形顶点, order 原始绘制顺序索引
+// 返回: meshPrecompTri 预计算三角形, bool 是否非退化有效
+func buildPrecompTri(tri [3]MeshVertex, order int) (meshPrecompTri, bool) {
+	a, b, c := tri[0].Point, tri[1].Point, tri[2].Point
+	e0x, e0y := b.Y-c.Y, c.X-b.X
+	e1x, e1y := c.Y-a.Y, a.X-c.X
+	d := e0x*(a.X-c.X) + e0y*(a.Y-c.Y)
+	if d == 0 {
+		return meshPrecompTri{}, false
+	}
+	pt := meshPrecompTri{cx: c.X, cy: c.Y, order: order, tri: tri}
+	if !finite(d) {
+		pt.minX, pt.minY, pt.maxX, pt.maxY = math.Inf(-1), math.Inf(-1), math.Inf(1), math.Inf(1)
+		pt.fallback = true
+		return pt, true
+	}
+	minX := min(a.X, min(b.X, c.X))
+	maxX := max(a.X, max(b.X, c.X))
+	minY := min(a.Y, min(b.Y, c.Y))
+	maxY := max(a.Y, max(b.Y, c.Y))
+	if finite(minX) && finite(minY) && finite(maxX) && finite(maxY) {
+		dx := 2e-12*(maxX-minX) + 1e-14*math.Max(math.Abs(minX), math.Abs(maxX))
+		dy := 2e-12*(maxY-minY) + 1e-14*math.Max(math.Abs(minY), math.Abs(maxY))
+		pt.minX, pt.maxX = math.Nextafter(minX-dx, math.Inf(-1)), math.Nextafter(maxX+dx, math.Inf(1))
+		pt.minY, pt.maxY = math.Nextafter(minY-dy, math.Inf(-1)), math.Nextafter(maxY+dy, math.Inf(1))
+		pt.centX = (a.X + b.X + c.X) * (1.0 / 3.0)
+		pt.centY = (a.Y + b.Y + c.Y) * (1.0 / 3.0)
+	} else {
+		pt.minX, pt.minY, pt.maxX, pt.maxY = math.Inf(-1), math.Inf(-1), math.Inf(1), math.Inf(1)
+	}
+	invD := 1.0 / d
+	uX, uY := e0x*invD, e0y*invD
+	vX, vY := e1x*invD, e1y*invD
+	if !finite(invD) || invD == 0 || !finite(uX) || !finite(uY) || !finite(vX) || !finite(vY) {
+		pt.fallback = true
+		return pt, true
+	}
+	pt.uX, pt.uY, pt.vX, pt.vY = uX, uY, vX, vY
+	return pt, true
 }
 
 // meshTriangleIndices 校验控制点并生成共享边或格构三角形编号
@@ -262,29 +357,108 @@ func (m *MeshShading) At(x, y float64) color.RGBA {
 	return m.Background
 }
 
-// NewSampler 创建网格快照，后续修改原网格不影响采样结果
+// NewSampler 创建网格快照并预计算三角形重心与SAH空间索引，后续修改原网格不影响采样结果
 // 返回: *MeshSampler 只读采样器
 func (m *MeshShading) NewSampler() *MeshSampler {
 	s := &MeshSampler{}
-	if m != nil {
-		s.mesh = *m
-		s.mesh.Triangles = slices.Clone(m.Triangles)
-		if len(m.Triangles) > 8 {
-			s.build(0, len(m.Triangles))
+	if m == nil {
+		return s
+	}
+	s.mesh = MeshShading{Background: m.Background}
+	if len(m.Triangles) == 0 {
+		return s
+	}
+	s.tris = make([]meshPrecompTri, 0, len(m.Triangles))
+	for i, tri := range m.Triangles {
+		if pt, ok := buildPrecompTri(tri, i); ok {
+			s.tris = append(s.tris, pt)
 		}
+	}
+	if len(s.tris) > 4 {
+		s.nodes = make([]meshSampleNode, 0, len(s.tris))
+		s.build(0, len(s.tris))
 	}
 	return s
 }
 
-// At 采样快照中的预乘颜色，后绘制的三角形优先
+// At 采样快照中的预乘颜色，按最长轴SAH空间BVH与最大绘制顺序剪枝，后绘制的三角形优先
 // 入参: x 横坐标, y 纵坐标
 // 返回: color.RGBA 预乘颜色
 func (s *MeshSampler) At(x, y float64) color.RGBA {
-	if len(s.nodes) == 0 || !finite(x) || !finite(y) {
-		return s.mesh.At(x, y)
+	if len(s.tris) == 0 || !finite(x) || !finite(y) {
+		return s.mesh.Background
 	}
-	if value, ok := s.sample(0, 0, len(s.mesh.Triangles), x, y); ok {
-		return value
+	if len(s.nodes) == 0 {
+		for i := len(s.tris) - 1; i >= 0; i-- {
+			if value, ok := s.tris[i].sample(x, y); ok {
+				return value
+			}
+		}
+		return s.mesh.Background
+	}
+	root := s.nodes[0]
+	if x < root.minX || x > root.maxX || y < root.minY || y > root.maxY {
+		return s.mesh.Background
+	}
+	var stack [64]int
+	stack[0] = 0
+	top := 1
+	bestOrder := -1
+	var bestColor color.RGBA
+	for top > 0 {
+		top--
+		idx := stack[top]
+		node := s.nodes[idx]
+		if node.maxOrder <= bestOrder || x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
+			continue
+		}
+		if node.count > 0 {
+			for i := node.first + node.count - 1; i >= node.first; i-- {
+				t := &s.tris[i]
+				if t.order <= bestOrder {
+					break
+				}
+				if value, ok := t.sample(x, y); ok {
+					bestOrder = t.order
+					bestColor = value
+					break
+				}
+			}
+			continue
+		}
+		leftIdx, rightIdx := idx+1, node.right
+		leftNode, rightNode := s.nodes[leftIdx], s.nodes[rightIdx]
+		leftHit := leftNode.maxOrder > bestOrder && x >= leftNode.minX && x <= leftNode.maxX && y >= leftNode.minY && y <= leftNode.maxY
+		rightHit := rightNode.maxOrder > bestOrder && x >= rightNode.minX && x <= rightNode.maxX && y >= rightNode.minY && y <= rightNode.maxY
+		if leftHit && rightHit {
+			if top+2 <= len(stack) {
+				if rightNode.maxOrder >= leftNode.maxOrder {
+					stack[top] = leftIdx
+					stack[top+1] = rightIdx
+				} else {
+					stack[top] = rightIdx
+					stack[top+1] = leftIdx
+				}
+				top += 2
+			} else {
+				if rightNode.maxOrder >= leftNode.maxOrder {
+					s.sampleRecursive(rightIdx, x, y, &bestOrder, &bestColor)
+					s.sampleRecursive(leftIdx, x, y, &bestOrder, &bestColor)
+				} else {
+					s.sampleRecursive(leftIdx, x, y, &bestOrder, &bestColor)
+					s.sampleRecursive(rightIdx, x, y, &bestOrder, &bestColor)
+				}
+			}
+		} else if leftHit {
+			stack[top] = leftIdx
+			top++
+		} else if rightHit {
+			stack[top] = rightIdx
+			top++
+		}
+	}
+	if bestOrder >= 0 {
+		return bestColor
 	}
 	return s.mesh.Background
 }
@@ -396,62 +570,195 @@ func (v MeshVertex) rgb(values [4]float64) (float64, float64, float64) {
 	return rgb[0], rgb[1], rgb[2]
 }
 
-// build 按绘制顺序构建包围盒层级，不重排原三角形
+// meshBoxArea 计算二维包围盒表面积权重供SAH划分评估
+// 入参: minX 最小X, minY 最小Y, maxX 最大X, maxY 最大Y
+// 返回: float64 有效面积权重
+func meshBoxArea(minX, minY, maxX, maxY float64) float64 {
+	dx, dy := maxX-minX, maxY-minY
+	if dx <= 0 || dy <= 0 || !finite(dx) || !finite(dy) {
+		return 0
+	}
+	return dx*dy + 1e-12*(dx+dy)
+}
+
+// build 按最长轴SAH分桶或质心中位划分空间BVH，保留每个三角形的原始绘制顺序索引
 // 入参: first 起始三角形, end 结束位置
 // 返回: int 节点位置
 func (s *MeshSampler) build(first, end int) int {
 	index := len(s.nodes)
 	s.nodes = append(s.nodes, meshSampleNode{})
-	if end-first <= 8 {
-		node := meshSampleNode{minX: math.Inf(1), minY: math.Inf(1), maxX: math.Inf(-1), maxY: math.Inf(-1)}
-		for _, triangle := range s.mesh.Triangles[first:end] {
-			a, b, c := triangle[0].Point, triangle[1].Point, triangle[2].Point
-			d := (b.Y-c.Y)*(a.X-c.X) + (c.X-b.X)*(a.Y-c.Y)
-			if !finite(d) {
-				node = meshSampleNode{minX: math.Inf(-1), minY: math.Inf(-1), maxX: math.Inf(1), maxY: math.Inf(1)}
-				break
-			}
-			for _, vertex := range triangle {
-				node.minX, node.minY = math.Min(node.minX, vertex.Point.X), math.Min(node.minY, vertex.Point.Y)
-				node.maxX, node.maxY = math.Max(node.maxX, vertex.Point.X), math.Max(node.maxY, vertex.Point.Y)
-			}
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	cMinX, cMinY := math.Inf(1), math.Inf(1)
+	cMaxX, cMaxY := math.Inf(-1), math.Inf(-1)
+	maxOrder := -1
+	for i := first; i < end; i++ {
+		t := &s.tris[i]
+		minX, minY = math.Min(minX, t.minX), math.Min(minY, t.minY)
+		maxX, maxY = math.Max(maxX, t.maxX), math.Max(maxY, t.maxY)
+		if finite(t.centX) && finite(t.centY) {
+			cMinX, cMinY = math.Min(cMinX, t.centX), math.Min(cMinY, t.centY)
+			cMaxX, cMaxY = math.Max(cMaxX, t.centX), math.Max(cMaxY, t.centY)
 		}
-		if finite(node.minX) && finite(node.minY) && finite(node.maxX) && finite(node.maxY) {
-			dx := 2e-12*(node.maxX-node.minX) + 1e-14*math.Max(math.Abs(node.minX), math.Abs(node.maxX))
-			dy := 2e-12*(node.maxY-node.minY) + 1e-14*math.Max(math.Abs(node.minY), math.Abs(node.maxY))
-			node.minX, node.maxX = math.Nextafter(node.minX-dx, math.Inf(-1)), math.Nextafter(node.maxX+dx, math.Inf(1))
-			node.minY, node.maxY = math.Nextafter(node.minY-dy, math.Inf(-1)), math.Nextafter(node.maxY+dy, math.Inf(1))
+		if t.order > maxOrder {
+			maxOrder = t.order
 		}
-		s.nodes[index] = node
+	}
+	count := end - first
+	if count <= 4 {
+		slices.SortFunc(s.tris[first:end], func(a, b meshPrecompTri) int {
+			if a.order < b.order {
+				return -1
+			}
+			if a.order > b.order {
+				return 1
+			}
+			return 0
+		})
+		s.nodes[index] = meshSampleNode{minX: minX, minY: minY, maxX: maxX, maxY: maxY, first: first, count: count, maxOrder: maxOrder}
 		return index
 	}
-	middle := first + (end-first)/2
+	spanX, spanY := cMaxX-cMinX, cMaxY-cMinY
+	axisY := finite(spanY) && (!finite(spanX) || spanY > spanX)
+	cMin, span := cMinX, spanX
+	if axisY {
+		cMin, span = cMinY, spanY
+	}
+	middle := first + count/2
+	if finite(span) && span > 0 {
+		const numBuckets = 8
+		var buckets [numBuckets]meshSAHBucket
+		for i := range buckets {
+			buckets[i] = meshSAHBucket{minX: math.Inf(1), minY: math.Inf(1), maxX: math.Inf(-1), maxY: math.Inf(-1)}
+		}
+		scale := float64(numBuckets) / span
+		for i := first; i < end; i++ {
+			t := &s.tris[i]
+			c := t.centX
+			if axisY {
+				c = t.centY
+			}
+			b := int((c - cMin) * scale)
+			if b < 0 {
+				b = 0
+			} else if b >= numBuckets {
+				b = numBuckets - 1
+			}
+			bk := &buckets[b]
+			bk.count++
+			bk.minX, bk.minY = math.Min(bk.minX, t.minX), math.Min(bk.minY, t.minY)
+			bk.maxX, bk.maxY = math.Max(bk.maxX, t.maxX), math.Max(bk.maxY, t.maxY)
+		}
+		var leftCost [numBuckets - 1]float64
+		var leftCount [numBuckets - 1]int
+		lMinX, lMinY, lMaxX, lMaxY, lCnt := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1), 0
+		for i := range numBuckets - 1 {
+			bk := buckets[i]
+			if bk.count > 0 {
+				lMinX, lMinY = math.Min(lMinX, bk.minX), math.Min(lMinY, bk.minY)
+				lMaxX, lMaxY = math.Max(lMaxX, bk.maxX), math.Max(lMaxY, bk.maxY)
+				lCnt += bk.count
+			}
+			leftCount[i] = lCnt
+			leftCost[i] = float64(lCnt) * meshBoxArea(lMinX, lMinY, lMaxX, lMaxY)
+		}
+		bestSplit := -1
+		bestCost := math.Inf(1)
+		rMinX, rMinY, rMaxX, rMaxY, rCnt := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1), 0
+		for i := numBuckets - 1; i > 0; i-- {
+			bk := buckets[i]
+			if bk.count > 0 {
+				rMinX, rMinY = math.Min(rMinX, bk.minX), math.Min(rMinY, bk.minY)
+				rMaxX, rMaxY = math.Max(rMaxX, bk.maxX), math.Max(rMaxY, bk.maxY)
+				rCnt += bk.count
+			}
+			if leftCount[i-1] > 0 && rCnt > 0 {
+				cost := leftCost[i-1] + float64(rCnt)*meshBoxArea(rMinX, rMinY, rMaxX, rMaxY)
+				if cost < bestCost {
+					bestCost = cost
+					bestSplit = i
+				}
+			}
+		}
+		if bestSplit > 0 {
+			i, j := first, end-1
+			for i <= j {
+				c := s.tris[i].centX
+				if axisY {
+					c = s.tris[i].centY
+				}
+				b := int((c - cMin) * scale)
+				if b < 0 {
+					b = 0
+				} else if b >= numBuckets {
+					b = numBuckets - 1
+				}
+				if b < bestSplit {
+					i++
+				} else {
+					s.tris[i], s.tris[j] = s.tris[j], s.tris[i]
+					j--
+				}
+			}
+			if i > first && i < end {
+				middle = i
+			}
+		} else {
+			slices.SortFunc(s.tris[first:end], func(a, b meshPrecompTri) int {
+				ca, cb := a.centX, b.centX
+				if axisY {
+					ca, cb = a.centY, b.centY
+				}
+				if ca < cb {
+					return -1
+				}
+				if ca > cb {
+					return 1
+				}
+				if a.order < b.order {
+					return -1
+				}
+				if a.order > b.order {
+					return 1
+				}
+				return 0
+			})
+		}
+	}
 	left := s.build(first, middle)
 	right := s.build(middle, end)
 	a, b := s.nodes[left], s.nodes[right]
-	s.nodes[index] = meshSampleNode{minX: math.Min(a.minX, b.minX), minY: math.Min(a.minY, b.minY), maxX: math.Max(a.maxX, b.maxX), maxY: math.Max(a.maxY, b.maxY), right: right}
+	s.nodes[index] = meshSampleNode{minX: math.Min(a.minX, b.minX), minY: math.Min(a.minY, b.minY), maxX: math.Max(a.maxX, b.maxX), maxY: math.Max(a.maxY, b.maxY), right: right, maxOrder: max(a.maxOrder, b.maxOrder)}
 	return index
 }
 
-// sample 优先查询后绘制的区域，包围盒外跳过整组三角形
-// 入参: index 节点位置, first 起始三角形, end 结束位置, x 横坐标, y 纵坐标
-// 返回: color.RGBA 采样颜色, bool 是否命中
-func (s *MeshSampler) sample(index, first, end int, x, y float64) (color.RGBA, bool) {
-	node := s.nodes[index]
-	if x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
-		return color.RGBA{}, false
+// sampleRecursive 在极深退化树超出固定栈深时回退递归采样，保持最大绘制顺序剪枝
+// 入参: idx 节点索引, x 横坐标, y 纵坐标, bestOrder 当前最高绘制顺序指针, bestColor 当前命中颜色指针
+func (s *MeshSampler) sampleRecursive(idx int, x, y float64, bestOrder *int, bestColor *color.RGBA) {
+	node := s.nodes[idx]
+	if node.maxOrder <= *bestOrder || x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
+		return
 	}
-	if end-first <= 8 {
-		for i := end - 1; i >= first; i-- {
-			if value, ok := meshTriangleColor(&s.mesh.Triangles[i], x, y); ok {
-				return value, true
+	if node.count > 0 {
+		for i := node.first + node.count - 1; i >= node.first; i-- {
+			t := &s.tris[i]
+			if t.order <= *bestOrder {
+				break
+			}
+			if value, ok := t.sample(x, y); ok {
+				*bestOrder = t.order
+				*bestColor = value
+				break
 			}
 		}
-		return color.RGBA{}, false
+		return
 	}
-	middle := first + (end-first)/2
-	if value, ok := s.sample(node.right, middle, end, x, y); ok {
-		return value, true
+	leftIdx, rightIdx := idx+1, node.right
+	if s.nodes[rightIdx].maxOrder >= s.nodes[leftIdx].maxOrder {
+		s.sampleRecursive(rightIdx, x, y, bestOrder, bestColor)
+		s.sampleRecursive(leftIdx, x, y, bestOrder, bestColor)
+	} else {
+		s.sampleRecursive(leftIdx, x, y, bestOrder, bestColor)
+		s.sampleRecursive(rightIdx, x, y, bestOrder, bestColor)
 	}
-	return s.sample(index+1, first, middle, x, y)
 }

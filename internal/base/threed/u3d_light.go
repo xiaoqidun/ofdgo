@@ -32,10 +32,27 @@ type U3DLighting struct {
 	DiffuseOffset [3]float64
 }
 
-// u3dRenderLight 保存世界空间的光源位置与正Z发射方向
+// u3dPassFog 保存单轮预计算的雾效常量
+type u3dPassFog struct {
+	mode     uint32
+	fogFar   float64
+	span     float64
+	invSpan  float64
+	expScale float64
+	color    [3]float64
+}
+
+// u3dRenderLight 保存世界空间的光源位置、方向与预计算光照常量
 type u3dRenderLight struct {
-	value               U3DLight
-	position, direction u3dVector
+	kind                  uint8
+	specular, spotFalloff bool
+	position, direction   u3dVector
+	negDir                u3dVector
+	color                 [3]float64
+	intensity             float64
+	attenuation           [3]float64
+	cosHalfSpot           float64
+	invSpotRange          float64
 }
 
 // u3dRenderStyle 保存当前着色器的有效材质参数
@@ -45,34 +62,68 @@ type u3dRenderStyle struct {
 	opacity, exponent                    float64
 }
 
+// u3dLength 计算三维向量模长，常规尺度单次开方避免重复缩放
+// 入参: v 三维向量
+// 返回: float64 向量模长
+func u3dLength(v u3dVector) float64 {
+	scale := max(math.Abs(v[0]), math.Abs(v[1]), math.Abs(v[2]))
+	if scale == 0 || !finite(scale) {
+		return scale
+	}
+	if scale > 1e-150 && scale < 1e150 {
+		return math.Sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2])
+	}
+	inv := 1 / scale
+	x, y, z := v[0]*inv, v[1]*inv, v[2]*inv
+	return math.Sqrt(x*x+y*y+z*z) * scale
+}
+
+// u3dLengthAndUnit 单次开方同时返回向量模长与单位方向
+// 入参: v 三维向量
+// 返回: float64 向量模长, u3dVector 单位向量
+func u3dLengthAndUnit(v u3dVector) (float64, u3dVector) {
+	scale := max(math.Abs(v[0]), math.Abs(v[1]), math.Abs(v[2]))
+	if scale == 0 || !finite(scale) {
+		return scale, u3dVector{}
+	}
+	if scale > 1e-150 && scale < 1e150 {
+		dist := math.Sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2])
+		inv := 1 / dist
+		return dist, u3dVector{v[0] * inv, v[1] * inv, v[2] * inv}
+	}
+	invScale := 1 / scale
+	x, y, z := v[0]*invScale, v[1]*invScale, v[2]*invScale
+	norm := math.Sqrt(x*x + y*y + z*z)
+	if norm == 0 || !finite(norm) {
+		return 0, u3dVector{}
+	}
+	invNorm := 1 / norm
+	return norm * scale, u3dVector{x * invNorm, y * invNorm, z * invNorm}
+}
+
 // u3dFragmentColor 对点、线、面的插值颜色应用透明度测试和相机空间雾效
-// 入参: color 待更新的未预乘颜色, position 相机位置, shader 着色器, pass 绘制轮次
+// 入参: color 待更新的未预乘颜色, position 相机位置, shader 着色器, fog 雾效常量
 // 返回: bool 是否绘制, error 非有限颜色错误
-func u3dFragmentColor(color *[4]float64, position u3dVector, shader *U3DShader, pass *U3DViewPass) (bool, error) {
-	for _, value := range color {
-		if !finite(value) {
-			return false, fmt.Errorf("invalid U3D fragment color")
-		}
+func u3dFragmentColor(color *[4]float64, position u3dVector, shader *U3DShader, fog *u3dPassFog) (bool, error) {
+	if !finite(color[0]) || !finite(color[1]) || !finite(color[2]) || !finite(color[3]) {
+		return false, fmt.Errorf("invalid U3D fragment color")
 	}
 	color[3] = min(1, max(0, color[3]))
 	if shader.Attributes&2 != 0 && !u3dAlphaTest(shader.AlphaFunction, color[3], float64(shader.AlphaReference)) {
 		return false, nil
 	}
-	if pass.Attributes&1 != 0 {
-		distance := math.Hypot(math.Hypot(position[0], position[1]), position[2])
+	if fog != nil {
+		distance := u3dLength(position)
 		var factor float64
-		if pass.FogMode == 0 {
-			span := float64(pass.FogFar) - float64(pass.FogNear)
-			if !finite(span) || span <= 0 {
-				return false, fmt.Errorf("invalid U3D fog range")
+		if fog.mode == 0 {
+			if finite(fog.invSpan) {
+				factor = (fog.fogFar - distance) * fog.invSpan
+			} else {
+				factor = (fog.fogFar - distance) / fog.span
 			}
-			factor = (float64(pass.FogFar) - distance) / span
 		} else {
-			if !finite(float64(pass.FogFar)) || pass.FogFar <= 0 {
-				return false, fmt.Errorf("invalid U3D fog range")
-			}
-			amount := distance * math.Log(100) / float64(pass.FogFar)
-			if pass.FogMode == 2 {
+			amount := distance * fog.expScale
+			if fog.mode == 2 {
 				amount *= amount
 			}
 			factor = math.Exp(-amount)
@@ -81,13 +132,14 @@ func u3dFragmentColor(color *[4]float64, position u3dVector, shader *U3DShader, 
 			return false, fmt.Errorf("invalid U3D fog factor")
 		}
 		factor = min(1, max(0, factor))
-		for c := range 3 {
-			color[c] = color[c]*factor + float64(pass.FogColor[c])*(1-factor)
-		}
+		invFactor := 1 - factor
+		color[0] = color[0]*factor + fog.color[0]*invFactor
+		color[1] = color[1]*factor + fog.color[1]*invFactor
+		color[2] = color[2]*factor + fog.color[2]*invFactor
 	}
-	for c := range 3 {
-		color[c] = min(1, max(0, color[c]))
-	}
+	color[0] = min(1, max(0, color[0]))
+	color[1] = min(1, max(0, color[1]))
+	color[2] = min(1, max(0, color[2]))
 	return true, nil
 }
 
@@ -166,9 +218,26 @@ func (r *Renderer) collectLights() error {
 			return fmt.Errorf("invalid U3D spot angle")
 		}
 		world := instance.world
-		item := u3dRenderLight{value: light, position: u3dVector{world[12], world[13], world[14]}, direction: (u3dVector{world[8], world[9], world[10]}).unit()}
-		if (light.Kind == 1 || light.Kind == 3) && item.direction == (u3dVector{}) {
+		dir := (u3dVector{world[8], world[9], world[10]}).unit()
+		if (light.Kind == 1 || light.Kind == 3) && dir == (u3dVector{}) {
 			return fmt.Errorf("invalid U3D light direction")
+		}
+		item := u3dRenderLight{
+			kind:        light.Kind,
+			specular:    light.Attributes&2 != 0,
+			position:    u3dVector{world[12], world[13], world[14]},
+			direction:   dir,
+			negDir:      u3dVector{-dir[0], -dir[1], -dir[2]},
+			color:       [3]float64{float64(light.Color[0]), float64(light.Color[1]), float64(light.Color[2])},
+			intensity:   float64(light.Intensity),
+			attenuation: [3]float64{float64(light.Attenuation[0]), float64(light.Attenuation[1]), float64(light.Attenuation[2])},
+		}
+		if light.Kind == 3 {
+			item.cosHalfSpot = math.Cos(float64(light.SpotAngle) * math.Pi / 360)
+			if light.Attributes&4 != 0 && item.cosHalfSpot < 1 {
+				item.spotFalloff = true
+				item.invSpotRange = 1 / (1 - item.cosHalfSpot)
+			}
 		}
 		if len(r.lights) == cap(r.lights) {
 			capacity := max(8, cap(r.lights)*2)
@@ -220,7 +289,14 @@ func (r *Renderer) overrideLighting(lighting *U3DLighting) error {
 		if direction == (u3dVector{}) {
 			return fmt.Errorf("invalid U3D directional light direction")
 		}
-		r.lights[i] = u3dRenderLight{value: U3DLight{Attributes: 3, Kind: 1, Intensity: 1}, direction: direction}
+		r.lights[i] = u3dRenderLight{
+			kind:      1,
+			specular:  true,
+			direction: direction,
+			negDir:    u3dVector{-direction[0], -direction[1], -direction[2]},
+			color:     light.Color,
+			intensity: 1,
+		}
 	}
 	r.lighting = lighting
 	return nil
@@ -326,66 +402,58 @@ func (r *Renderer) shade(position, normal u3dVector, style u3dRenderStyle, diffu
 			style.diffuse[c] += r.lighting.DiffuseOffset[c]
 		}
 	}
-	eye := (u3dVector{r.camera.ToWorld[12], r.camera.ToWorld[13], r.camera.ToWorld[14]}).sub(position).unit()
-	if !r.camera.Perspective {
-		eye = (u3dVector{-r.camera.ToWorld[8], -r.camera.ToWorld[9], -r.camera.ToWorld[10]}).unit()
-		if r.camera.ToWorld == ([16]float64{}) {
-			eye = u3dVector{0, 0, -1}
-		}
+	eye := r.orthoEye
+	if r.camera.Perspective {
+		_, eye = u3dLengthAndUnit(r.camWorldPos.sub(position))
 	}
-	for i, light := range r.lights {
-		if i%256 == 0 {
+	for i := range r.lights {
+		if i&255 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return color, err
 			}
 		}
-		value := light.value
-		if value.Kind == 0 {
-			for c := range 3 {
-				color[c] += style.ambient[c] * float64(value.Color[c])
-			}
+		light := &r.lights[i]
+		if light.kind == 0 {
+			color[0] += style.ambient[0] * light.color[0]
+			color[1] += style.ambient[1] * light.color[1]
+			color[2] += style.ambient[2] * light.color[2]
 			continue
 		}
-		incoming := u3dVector{-light.direction[0], -light.direction[1], -light.direction[2]}
-		factor := float64(value.Intensity)
-		if value.Kind >= 2 {
-			incoming = light.position.sub(position)
-			distance := math.Hypot(math.Hypot(incoming[0], incoming[1]), incoming[2])
-			denominator := float64(value.Attenuation[0]) + float64(value.Attenuation[1])*distance + float64(value.Attenuation[2])*distance*distance
+		incoming := light.negDir
+		factor := light.intensity
+		if light.kind >= 2 {
+			var distance float64
+			distance, incoming = u3dLengthAndUnit(light.position.sub(position))
+			denominator := light.attenuation[0] + light.attenuation[1]*distance + light.attenuation[2]*distance*distance
 			if !finite(denominator) || denominator == 0 {
 				return color, fmt.Errorf("invalid U3D point attenuation")
 			}
 			factor /= denominator
-			incoming = incoming.unit()
-			if value.Kind == 3 {
-				cosine := -incoming.dot(light.direction)
-				cutoff := math.Cos(float64(value.SpotAngle) * math.Pi / 360)
-				if cosine < cutoff {
+			if light.kind == 3 {
+				cosine := -(incoming[0]*light.direction[0] + incoming[1]*light.direction[1] + incoming[2]*light.direction[2])
+				if cosine < light.cosHalfSpot {
 					continue
 				}
-				if value.Attributes&4 != 0 && cutoff < 1 {
-					factor *= min(1, max(0, (cosine-cutoff)/(1-cutoff)))
+				if light.spotFalloff {
+					factor *= min(1, max(0, (cosine-light.cosHalfSpot)*light.invSpotRange))
 				}
 			}
 		}
-		diffuseAmount := max(0, normal.dot(incoming))
+		diffuseAmount := max(0, normal[0]*incoming[0]+normal[1]*incoming[1]+normal[2]*incoming[2])
 		specularAmount := 0.0
-		if diffuseAmount > 0 && style.exponent > 0 && value.Attributes&2 != 0 {
-			reflection := u3dVector{2*diffuseAmount*normal[0] - incoming[0], 2*diffuseAmount*normal[1] - incoming[1], 2*diffuseAmount*normal[2] - incoming[2]}
-			specularAmount = math.Pow(max(0, reflection.dot(eye)), style.exponent)
-		}
-		for c := range 3 {
-			lightColor := float64(value.Color[c])
-			if r.lighting != nil {
-				lightColor = r.lighting.Lights[i].Color[c]
+		if diffuseAmount > 0 && style.exponent > 0 && light.specular {
+			d2 := 2 * diffuseAmount
+			dotEye := (d2*normal[0]-incoming[0])*eye[0] + (d2*normal[1]-incoming[1])*eye[1] + (d2*normal[2]-incoming[2])*eye[2]
+			if dotEye > 0 {
+				specularAmount = math.Pow(dotEye, style.exponent)
 			}
-			color[c] += lightColor * factor * (style.diffuse[c]*diffuseAmount + style.specular[c]*specularAmount)
 		}
+		color[0] += light.color[0] * factor * (style.diffuse[0]*diffuseAmount + style.specular[0]*specularAmount)
+		color[1] += light.color[1] * factor * (style.diffuse[1]*diffuseAmount + style.specular[1]*specularAmount)
+		color[2] += light.color[2] * factor * (style.diffuse[2]*diffuseAmount + style.specular[2]*specularAmount)
 	}
-	for _, v := range color {
-		if !finite(v) {
-			return color, fmt.Errorf("invalid U3D lighting result")
-		}
+	if !finite(color[0]) || !finite(color[1]) || !finite(color[2]) || !finite(color[3]) {
+		return color, fmt.Errorf("invalid U3D lighting result")
 	}
 	return color, nil
 }

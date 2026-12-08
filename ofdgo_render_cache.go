@@ -679,4 +679,7 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	dst.sharedBackendStates[svgTemplateCacheKey{}] = src.svgTemplateFragments()
 	dst.sharedBackendStates[imageEffectCacheKey{}] = src.imageEffectCache()
 	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = src.gfxSurfaceCache()
+	if isDefaultStampBackends(src.backends) {
+		dst.sharedBackendStates[stampContentStateKey{}] = src.stampContentState()
+	}
 }

@@ -204,6 +204,26 @@ func ttOutlineOnly(tables map[string][]byte, code []byte) (bool, error) {
 	return false, nil
 }
 
+// EmptyGlyph 快速判定TrueType字形是否为空轮廓，非空或CFF字形返回false由轮廓求精确包围盒
+// 入参: glyph 字形编号
+// 返回: bool 是否确定为空字形, error 索引或头错误
+func (f *Outliner) EmptyGlyph(glyph uint16) (bool, error) {
+	if f == nil || f.Font == nil || !f.Font.IsTrueType {
+		return false, nil
+	}
+	data, err := trueTypeGlyphData(f.Font.Tables, glyph)
+	if err != nil {
+		return false, err
+	}
+	if len(data) == 0 {
+		return true, nil
+	}
+	if len(data) < 10 {
+		return false, fmt.Errorf("truncated TrueType glyph header")
+	}
+	return int16(binary.BigEndian.Uint16(data[0:2])) == 0, nil
+}
+
 // Path 按字体设计坐标提取闭合轮廓，TrueType保留字形指令处理
 // 入参: path 路径接收器, glyph 字形编号, scale 字体单位缩放
 // 返回: error 字形解析错误

@@ -20,6 +20,9 @@ import (
 	"math"
 )
 
+// u3dInv65535 16位通道归一化倒数
+const u3dInv65535 = 1.0 / 65535.0
+
 // U3DTextureLayer 保存单个着色器纹理通道，矩阵按列排列
 // Blend依次以0至3表示相乘、相加、替换及线性混合，BlendSource为1时使用BlendConstant
 // Mode依次以0至4表示模型坐标、平面、圆柱、球面及反射映射
@@ -64,42 +67,71 @@ func u3dShaderSample(texture *image.NRGBA64, u, v float64, repeat uint8, alpha b
 	x, y := u*float64(w)-.5, v*float64(h)-.5
 	x0, y0 := int(math.Floor(x)), int(math.Floor(y))
 	fx, fy := x-float64(x0), y-float64(y0)
-	wx, wy := [2]float64{1 - fx, fx}, [2]float64{1 - fy, fy}
+	wx0, wx1 := 1-fx, fx
+	wy0, wy1 := 1-fy, fy
+	var py0, py1, px0, px1 int
+	if repeat&2 != 0 {
+		py0 = (y0 + h) % h
+		py1 = (y0 + 1 + h) % h
+	} else {
+		py0 = min(h-1, max(0, y0))
+		py1 = min(h-1, max(0, y0+1))
+	}
+	if repeat&1 != 0 {
+		px0 = (x0 + w) % w
+		px1 = (x0 + 1 + w) % w
+	} else {
+		px0 = min(w-1, max(0, x0))
+		px1 = min(w-1, max(0, x0+1))
+	}
+	pix := texture.Pix
+	stride := texture.Stride
+	minX, minY := texture.Rect.Min.X, texture.Rect.Min.Y
+	row0 := (py0 - minY) * stride
+	row1 := (py1 - minY) * stride
+	col0 := (px0 - minX) * 8
+	col1 := (px1 - minX) * 8
+	offs := [4]int{row0 + col0, row0 + col1, row1 + col0, row1 + col1}
+	weights := [4]float64{wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1}
+	if !alpha {
+		var rSum, gSum, bSum float64
+		for i := range 4 {
+			o := offs[i]
+			wt := weights[i]
+			rSum += float64(uint16(pix[o])<<8|uint16(pix[o+1])) * wt
+			gSum += float64(uint16(pix[o+2])<<8|uint16(pix[o+3])) * wt
+			bSum += float64(uint16(pix[o+4])<<8|uint16(pix[o+5])) * wt
+		}
+		return [4]float64{rSum * u3dInv65535, gSum * u3dInv65535, bSum * u3dInv65535, 1}
+	}
 	var result [4]float64
 	var transparent [3]float64
-	for row := range 2 {
-		py := min(h-1, max(0, y0+row))
-		if repeat&2 != 0 {
-			py = (y0 + row + h) % h
-		}
-		for col := range 2 {
-			px := min(w-1, max(0, x0+col))
-			if repeat&1 != 0 {
-				px = (x0 + col + w) % w
-			}
-			c := texture.NRGBA64At(px, py)
-			a := 1.0
-			if alpha {
-				a = float64(c.A) / 65535
-			}
-			weight := wx[col] * wy[row]
-			if a == 0 {
-				transparent[0] += float64(c.R) / 65535 * weight
-				transparent[1] += float64(c.G) / 65535 * weight
-				transparent[2] += float64(c.B) / 65535 * weight
-			}
-			result[0] += float64(c.R) / 65535 * a * weight
-			result[1] += float64(c.G) / 65535 * a * weight
-			result[2] += float64(c.B) / 65535 * a * weight
-			result[3] += a * weight
+	for i := range 4 {
+		o := offs[i]
+		wt := weights[i]
+		cr := float64(uint16(pix[o])<<8|uint16(pix[o+1])) * u3dInv65535
+		cg := float64(uint16(pix[o+2])<<8|uint16(pix[o+3])) * u3dInv65535
+		cb := float64(uint16(pix[o+4])<<8|uint16(pix[o+5])) * u3dInv65535
+		ca := float64(uint16(pix[o+6])<<8|uint16(pix[o+7])) * u3dInv65535
+		if ca == 0 {
+			transparent[0] += cr * wt
+			transparent[1] += cg * wt
+			transparent[2] += cb * wt
+		} else {
+			aw := ca * wt
+			result[0] += cr * aw
+			result[1] += cg * aw
+			result[2] += cb * aw
+			result[3] += aw
 		}
 	}
 	if result[3] != 0 {
-		for c := range 3 {
-			result[c] /= result[3]
-		}
+		invA := 1 / result[3]
+		result[0] *= invA
+		result[1] *= invA
+		result[2] *= invA
 	} else {
-		copy(result[:3], transparent[:])
+		result[0], result[1], result[2] = transparent[0], transparent[1], transparent[2]
 	}
 	return result
 }

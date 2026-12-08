@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"slices"
 	"strings"
 )
 
@@ -87,6 +86,7 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 		optional bool
 	}
 	queue := []scanTarget{{name: entry}}
+	var customTagsSafeChecked, customTagsSafe bool
 	for len(queue) != 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -143,18 +143,21 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 			if node.matchesOFD("Attachments") || node.matchesOFD("Signatures") {
 				return nil
 			}
-			if slices.Contains([]string{"CustomTags", "Extensions", "ExtendData", "Data"}, node.name.Local) {
+			switch node.name.Local {
+			case "CustomTags", "Extensions", "ExtendData", "Data":
 				if node.matchesOFD("CustomTags") {
-					var safe bool
-					if stream == nil {
-						safe, err = richTextTagsFontSafe(ctx, reader, index)
-					} else {
-						safe, err = customTagsResourceSafe(ctx, reader, index)
+					if !customTagsSafeChecked {
+						if stream == nil {
+							customTagsSafe, err = richTextTagsFontSafe(ctx, reader, index)
+						} else {
+							customTagsSafe, err = customTagsResourceSafe(ctx, reader, index)
+						}
+						if err != nil {
+							return err
+						}
+						customTagsSafeChecked = true
 					}
-					if err != nil {
-						return err
-					}
-					if safe {
+					if customTagsSafe {
 						return nil
 					}
 				}

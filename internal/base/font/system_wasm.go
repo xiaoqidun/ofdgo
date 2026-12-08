@@ -19,3 +19,12 @@ package font
 // CanLoadSystemFonts 判断当前运行环境是否允许读取系统字体
 // 返回: bool 是否允许读取
 func CanLoadSystemFonts() bool { return false }
+
+// MatchSystemFonts 在WASM环境中不读取本地系统字体，返回空列表
+// 入参: names 请求字体名称列表, bold 是否粗体, italic 是否斜体
+// 返回: []FileMatch 空匹配列表
+func MatchSystemFonts(names []string, bold, italic bool) []FileMatch { return nil }
+
+// SystemFontIndex 在WASM环境中返回空索引
+// 返回: *FileIndex 空索引
+func SystemFontIndex() *FileIndex { return nil }

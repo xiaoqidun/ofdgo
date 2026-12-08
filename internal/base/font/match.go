@@ -30,6 +30,60 @@ const (
 	MatchFuzzy
 )
 
+// FileCandidate 字体文件候选
+type FileCandidate struct {
+	Name       string
+	Face       int
+	base       string
+	lowerBase  string
+	filename   string
+	normalized string
+	names      []string
+	fold       string
+}
+
+// FileMatch 字体文件匹配结果
+type FileMatch struct {
+	Name      string
+	Face      int
+	Priority  int
+	Rank      int
+	styleRank int
+	sortName  string
+}
+
+// FileIndex 保存字体文件候选及按规范化名称与文件名建立的只读倒排索引
+type FileIndex struct {
+	candidates  []FileCandidate
+	byName      map[string][]int
+	byLowerBase map[string][]int
+	byPrefix    map[string][]int
+}
+
+// matchRule 字体匹配规则
+type matchRule struct {
+	Keys            []string
+	Names           []string
+	Files           []string
+	System          string
+	NoSyntheticBold bool
+}
+
+// patternMatcher 字体文件匹配器
+type patternMatcher struct {
+	pattern      string
+	lowerPattern string
+	stem         string
+	aliases      []string
+	priority     int
+}
+
+// fileKey 字体文件与集合索引的去重键
+type fileKey struct {
+	Name string
+	Face int
+}
+
 // matchRules 保存常用字体的名称、文件名及系统字体匹配规则
 var matchRules = normalizeMatchRules([]matchRule{
 	{
@@ -110,50 +164,13 @@ var matchRules = normalizeMatchRules([]matchRule{
 // fontNameReplacer 移除字体名称匹配时忽略的分隔符
 var fontNameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "")
 
-// FileCandidate 字体文件候选
-type FileCandidate struct {
-	Name       string
-	Face       int
-	base       string
-	lowerBase  string
-	filename   string
-	normalized string
-	names      []string
-	fold       string
-}
-
-// FileMatch 字体文件匹配结果
-type FileMatch struct {
-	Name      string
-	Face      int
-	Priority  int
-	Rank      int
-	styleRank int
-	sortName  string
-}
-
-// matchRule 字体匹配规则
-type matchRule struct {
-	Keys            []string
-	Names           []string
-	Files           []string
-	System          string
-	NoSyntheticBold bool
-}
-
-// patternMatcher 字体文件匹配器
-type patternMatcher struct {
-	pattern      string
-	lowerPattern string
-	stem         string
-	aliases      []string
-	priority     int
-}
-
-// fileKey 字体文件与集合索引的去重键
-type fileKey struct {
-	Name string
-	Face int
+// knownStyleSuffixes 列出字体精确匹配允许追加的全部已知样式后缀
+var knownStyleSuffixes = [...]string{
+	"r", "regular", "normal", "roman", "常规",
+	"b", "bd", "bold",
+	"i", "it", "italic", "oblique", "slanted",
+	"bi", "bolditalic", "boldoblique", "boldslanted",
+	"italicbold", "obliquebold", "slantedbold",
 }
 
 // NormalizeName 规范化字体名称
@@ -338,35 +355,146 @@ func NameIndex(faces [][]string, names []string, bold, italic bool) int {
 	return 0
 }
 
-// knownStyleSuffixes 列出字体精确匹配允许追加的全部已知样式后缀
-var knownStyleSuffixes = [...]string{
-	"r", "regular", "normal", "roman", "常规",
-	"b", "bd", "bold",
-	"i", "it", "italic", "oblique", "slanted",
-	"bi", "bolditalic", "boldoblique", "boldslanted",
-	"italicbold", "obliquebold", "slantedbold",
-}
-
-// FileIndex 保存字体文件候选及按规范化名称建立的只读倒排索引
-type FileIndex struct {
-	candidates []FileCandidate
-	byName     map[string][]int
-}
-
-// BuildFileIndex 为字体文件候选构建规范化名称倒排索引，候选列表后续不得修改
+// BuildFileIndex 为字体文件候选构建规范化名称、文件名与前缀倒排索引，候选列表后续不得修改
 // 入参: candidates 字体文件候选列表
 // 返回: *FileIndex 字体文件倒排索引
 func BuildFileIndex(candidates []FileCandidate) *FileIndex {
 	byName := make(map[string][]int, len(candidates))
+	byLowerBase := make(map[string][]int, len(candidates))
+	byPrefix := make(map[string][]int, len(candidates))
 	for i, file := range candidates {
 		if file.normalized != "" {
 			byName[file.normalized] = append(byName[file.normalized], i)
+			if len(file.normalized) >= 2 {
+				prefix := file.normalized[:2]
+				byPrefix[prefix] = append(byPrefix[prefix], i)
+			}
 		}
 		if file.filename != "" && file.filename != file.normalized {
 			byName[file.filename] = append(byName[file.filename], i)
+			if len(file.filename) >= 2 {
+				prefix := file.filename[:2]
+				if len(file.normalized) < 2 || file.normalized[:2] != prefix {
+					byPrefix[prefix] = append(byPrefix[prefix], i)
+				}
+			}
+		}
+		if file.lowerBase != "" {
+			byLowerBase[file.lowerBase] = append(byLowerBase[file.lowerBase], i)
 		}
 	}
-	return &FileIndex{candidates: candidates, byName: byName}
+	return &FileIndex{candidates: candidates, byName: byName, byLowerBase: byLowerBase, byPrefix: byPrefix}
+}
+
+// ProbePaths 基于文件名倒排索引按规范名映射定位最可能命中的少量候选路径，不触盘读取文件内容
+// 入参: names 请求字体名称, bold 是否粗体, italic 是否斜体, limit 最大候选路径数
+// 返回: []string 按样式与名称优先级排序的去重路径列表
+func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) []string {
+	if idx == nil || len(idx.candidates) == 0 || len(names) == 0 {
+		return nil
+	}
+	wantBold, wantItalic := bold, italic
+	for _, name := range names {
+		if _, nb, ni := SplitNameStyle(name); nb || ni {
+			wantBold = wantBold || nb
+			wantItalic = wantItalic || ni
+		}
+	}
+	type scoredPath struct {
+		name      string
+		styleRank int
+		priority  int
+	}
+	var scored []scoredPath
+	seen := make(map[string]int, 8)
+	addCandidate := func(pos int, matcher patternMatcher, priority int) {
+		file := idx.candidates[pos]
+		key := strings.ToLower(file.Name)
+		sr := fileStyleRank(matcher.styleSuffixNormalized(matcher.candidateName(file)), wantBold, wantItalic)
+		if existing, ok := seen[key]; ok {
+			if sr < scored[existing].styleRank || (sr == scored[existing].styleRank && priority < scored[existing].priority) {
+				scored[existing].styleRank = sr
+				scored[existing].priority = priority
+			}
+			return
+		}
+		seen[key] = len(scored)
+		scored = append(scored, scoredPath{name: file.Name, styleRank: sr, priority: priority})
+	}
+	addStem := func(stem string, priority int) {
+		if stem == "" {
+			return
+		}
+		matcher := patternMatcher{stem: stem, priority: priority}
+		for _, pos := range idx.byName[stem] {
+			addCandidate(pos, matcher, priority)
+		}
+		for _, suffix := range knownStyleSuffixes {
+			for _, pos := range idx.byName[stem+suffix] {
+				addCandidate(pos, matcher, priority)
+			}
+		}
+	}
+	for i, name := range names {
+		if name == "" {
+			continue
+		}
+		basePriority := (i - len(names)) * 4
+		base, _, _ := SplitNameStyle(name)
+		origNorm := NormalizeName(name)
+		addStem(origNorm, basePriority)
+		for _, variant := range styleNameVariants(base, wantBold, wantItalic) {
+			if variant != origNorm {
+				addStem(variant, basePriority+1)
+			}
+		}
+		if baseNorm := NormalizeName(base); baseNorm != "" && baseNorm != origNorm {
+			addStem(baseNorm, basePriority+2)
+		}
+		for _, alias := range qualifiedNames(name) {
+			addStem(NormalizeName(alias), basePriority+3)
+		}
+	}
+	for pIdx, pattern := range filePatterns(names...) {
+		matcher := newPatternMatcher(pattern)
+		matcher.priority = pIdx
+		if !strings.ContainsAny(matcher.lowerPattern, "*?[") {
+			for _, pos := range idx.byLowerBase[matcher.lowerPattern] {
+				addCandidate(pos, matcher, pIdx)
+			}
+		}
+		if matcher.stem != "" {
+			addStem(matcher.stem, pIdx)
+			for _, alias := range matcher.aliases {
+				addStem(alias, pIdx)
+			}
+			if len(matcher.stem) >= 2 {
+				for _, pos := range idx.byPrefix[matcher.stem[:2]] {
+					file := idx.candidates[pos]
+					if rank := matcher.rankCandidate(file); rank == MatchExact || rank == MatchPartial {
+						addCandidate(pos, matcher, pIdx+rank*16)
+					}
+				}
+			}
+		}
+	}
+	if len(scored) == 0 {
+		return nil
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].styleRank != scored[j].styleRank {
+			return scored[i].styleRank < scored[j].styleRank
+		}
+		return scored[i].priority < scored[j].priority
+	})
+	if limit > 0 && len(scored) > limit {
+		scored = scored[:limit]
+	}
+	paths := make([]string, len(scored))
+	for i, item := range scored {
+		paths[i] = item.name
+	}
+	return paths
 }
 
 // Matches 使用预建倒排索引匹配字体文件候选
@@ -376,7 +504,7 @@ func (idx *FileIndex) Matches(names []string, bold, italic bool) []FileMatch {
 	if idx == nil || len(idx.candidates) == 0 {
 		return nil
 	}
-	return matchFileCandidates(idx.candidates, idx.byName, names, bold, italic)
+	return matchFileCandidates(idx.candidates, idx, names, bold, italic)
 }
 
 // FileMatches 匹配字体文件候选
@@ -393,14 +521,20 @@ func FileMatches(candidates []FileCandidate, names []string, bold, italic bool) 
 }
 
 // matchFileCandidates 执行字体文件候选匹配，提供倒排表时精确匹配走哈希索引
-// 入参: candidates 字体候选, byName 可选规范名称倒排表, names 字体名称, bold 是否粗体, italic 是否斜体
+// 入参: candidates 字体候选, index 可选倒排索引, names 字体名称, bold 是否粗体, italic 是否斜体
 // 返回: []FileMatch 按优先级排列的字体匹配
-func matchFileCandidates(candidates []FileCandidate, byName map[string][]int, names []string, bold, italic bool) []FileMatch {
+func matchFileCandidates(candidates []FileCandidate, index *FileIndex, names []string, bold, italic bool) []FileMatch {
+	var byName map[string][]int
+	var byLowerBase map[string][]int
+	if index != nil {
+		byName = index.byName
+		byLowerBase = index.byLowerBase
+	}
 	matches := make([]FileMatch, 0, min(len(candidates), 32))
 	seen := make(map[fileKey]int, min(len(candidates), 32))
 	if len(names) == 0 {
 		for _, name := range DefaultSystemNames() {
-			matches = append(matches, matchFileCandidates(candidates, byName, []string{name}, bold, italic)...)
+			matches = append(matches, matchFileCandidates(candidates, index, []string{name}, bold, italic)...)
 		}
 		sort.SliceStable(matches, func(i, j int) bool {
 			return matches[i].Rank < matches[j].Rank
@@ -484,6 +618,14 @@ func matchFileCandidates(candidates []FileCandidate, byName map[string][]int, na
 		}
 	}
 	for _, matcher := range newPatternMatchers(filePatterns(names...)) {
+		if matcher.stem == "" && byLowerBase != nil && !strings.ContainsAny(matcher.lowerPattern, "*?[") {
+			for _, pos := range byLowerBase[matcher.lowerPattern] {
+				file := candidates[pos]
+				rank := matcher.rankCandidate(file)
+				appendFileMatch(&matches, seen, matcher, file, rank, wantBold, wantItalic)
+			}
+			continue
+		}
 		for _, file := range candidates {
 			rank := matcher.rankCandidate(file)
 			appendFileMatch(&matches, seen, matcher, file, rank, wantBold, wantItalic)

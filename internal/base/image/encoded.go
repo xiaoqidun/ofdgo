@@ -102,7 +102,7 @@ func newEncodedImageContext(ctx context.Context, data []byte) (*EncodedImage, er
 	}
 	if isEightBitRGBModel(config.ColorModel) {
 		if img.profile != nil {
-			if space, profileErr := pdfgo.NewICCColorSpace(img.profile); profileErr == nil {
+			if space, profileErr := CachedICCColorSpace(img.profile); profileErr == nil {
 				if isEquivalentSRGBSpace(space, false) {
 					img.profile = nil
 				} else {
@@ -269,6 +269,20 @@ func (img *EncodedImage) decodeTransient(ctx context.Context) (image.Image, erro
 	return pixels, err
 }
 
+// decodeRawPixels 仅解码底层压缩字节流，不执行显示色彩变换也不写入长期缓存
+// 入参: ctx 取消上下文
+// 返回: image.Image 原始解码像素, error 解码或取消错误
+func (img *EncodedImage) decodeRawPixels(ctx context.Context) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pixels, _, err := image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(img.data)), ctx: ctx})
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return nil, cancelErr
+	}
+	return pixels, err
+}
+
 // decodePixels 解码底层字节流并按需执行色彩空间转换
 // 入参: ctx 取消上下文
 // 返回: image.Image 解码像素, error 解码或色彩错误
@@ -277,7 +291,7 @@ func (img *EncodedImage) decodePixels(ctx context.Context) (image.Image, error) 
 	if err == nil && (img.format == "jpeg" || img.profile != nil) {
 		profile := img.colorSpace
 		if profile == nil && img.profile != nil {
-			profile, err = pdfgo.NewICCColorSpace(img.profile)
+			profile, err = CachedICCColorSpace(img.profile)
 		}
 		if err == nil {
 			pixels, err = jpegDisplayImage(ctx, pixels, profile)

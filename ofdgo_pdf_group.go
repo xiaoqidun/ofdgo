@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"image"
@@ -1291,6 +1292,7 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 	var encoded []byte
 	decoded := img
 	optimized := false
+	prepared := false
 	if p.compression.Mode == CompressionLossy {
 		var err error
 		encoded, err = pdfgo.EncodeImageResource(p.ctx, img, p.compression.pdfOptions())
@@ -1304,19 +1306,32 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 	}
 	if len(encoded) == 0 {
 		var data bytes.Buffer
-		if err := pdfgo.EncodePNG(p.ctx, &data, img); err != nil {
+		if err := encodePDFPNGContext(p.ctx, &data, img, pdfImageOpaque(img), max(1, p.imageWorkers)); err != nil {
 			return err
 		}
 		encoded = data.Bytes()
+		prepared = !pdfImageIsBinary(img)
 	}
 	if err := p.ctx.Err(); err != nil {
 		return err
 	}
-	id, err := p.editor.addDecodedImageContext(p.ctx, encoded, decoded)
+	var id string
+	var err error
+	var checksum [32]byte
+	prevResLen := len(p.editor.resources)
+	if prepared {
+		checksum = sha256.Sum256(encoded)
+		id, err = p.editor.addOwnedPreparedImageContext(p.ctx, encoded, img.Bounds().Size(), "png", checksum)
+		if err == nil && p.workerImageChecksums != nil {
+			p.workerImageChecksums[id] = checksum
+		}
+	} else {
+		id, err = p.editor.addDecodedImageContext(p.ctx, encoded, decoded)
+	}
 	if err != nil {
 		return err
 	}
-	if optimized {
+	if optimized && len(p.editor.resources) > prevResLen {
 		p.editor.markOptimizedImage(id, p.compression)
 	}
 	alpha := int(math.Round(opacity * 255))

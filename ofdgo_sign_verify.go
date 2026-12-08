@@ -35,6 +35,7 @@ import (
 	"math/big"
 	"path"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,12 +45,6 @@ import (
 	"github.com/emmansun/gmsm/sm3"
 	"github.com/emmansun/gmsm/smx509"
 )
-
-// signatureMethodReplacer 移除签名算法名称中的分隔符
-var signatureMethodReplacer = strings.NewReplacer("-", "", "_", "", " ", "")
-
-// signatureCSTZone 表示无时区签名时间默认使用的CST东八区
-var signatureCSTZone = time.FixedZone("CST", 8*3600)
 
 // signerCertTime 记录单个SignerInfo证书及其独立声明的签名时间
 type signerCertTime struct {
@@ -177,6 +172,146 @@ type signatureVerifyOptions struct {
 	hasCompatibility bool
 	digestCache      map[[2]string][]byte
 	sigFileCache     map[string]*SignatureFile
+	cacheMu          *sync.Mutex
+}
+
+// sm3HashPool 复用SM3哈希实例降低多文件摘要分配开销
+var sm3HashPool = sync.Pool{
+	New: func() any {
+		return sm3.New()
+	},
+}
+
+// sigDigestCopyBufPool 复用64KiB流式摘要读取缓冲，避免每次io.Copy分配32KiB切片
+var sigDigestCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 64<<10)
+		return &buf
+	},
+}
+
+// sigCertParseCache 并发安全缓存已解析的只读X.509证书对象，降低重复ASN.1解析开销
+var sigCertParseCache = struct {
+	mu    sync.RWMutex
+	items map[[32]byte]*smx509.Certificate
+}{
+	items: make(map[[32]byte]*smx509.Certificate, 64),
+}
+
+// sigCertPoolCache 并发安全缓存已构建的只读X.509证书池，避免多签名重复重建证书链池
+var sigCertPoolCache = struct {
+	mu    sync.RWMutex
+	items map[[32]byte]*smx509.CertPool
+}{
+	items: make(map[[32]byte]*smx509.CertPool, 32),
+}
+
+// emptySigCertPool 复用空证书池实例
+var emptySigCertPool = smx509.NewCertPool()
+
+// signatureMethodReplacer 移除签名算法名称中的分隔符
+var signatureMethodReplacer = strings.NewReplacer("-", "", "_", "", " ", "")
+
+// signatureCSTZone 表示无时区签名时间默认使用的CST东八区
+var signatureCSTZone = time.FixedZone("CST", 8*3600)
+
+// sumSM3Pooled 复用池化SM3哈希器计算字节摘要
+// 入参: data 原文数据
+// 返回: []byte 32字节SM3摘要
+func sumSM3Pooled(data []byte) []byte {
+	h := sm3HashPool.Get().(hash.Hash)
+	h.Reset()
+	_, _ = h.Write(data)
+	out := h.Sum(make([]byte, 0, 32))
+	h.Reset()
+	sm3HashPool.Put(h)
+	return out
+}
+
+// cachedSignatureCertPool 按证书内容集合构建并缓存只读X.509证书池
+// 入参: certs 原始证书DER或PEM列表
+// 返回: *smx509.CertPool 只读证书池, error 证书解析错误
+func cachedSignatureCertPool(certs [][]byte) (*smx509.CertPool, error) {
+	if len(certs) == 0 {
+		return emptySigCertPool, nil
+	}
+	parsed := make([]*smx509.Certificate, 0, len(certs))
+	hashes := make([][32]byte, 0, len(certs))
+	for _, raw := range certs {
+		ca, err := parseSignatureCertificate(raw)
+		if err != nil {
+			return nil, err
+		}
+		parsed = append(parsed, ca)
+		hashes = append(hashes, sha256.Sum256(ca.Raw))
+	}
+	slices.SortFunc(hashes, func(a, b [32]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	hasher := sha256.New()
+	var prev [32]byte
+	for i, h := range hashes {
+		if i > 0 && h == prev {
+			continue
+		}
+		prev = h
+		_, _ = hasher.Write(h[:])
+	}
+	var poolKey [32]byte
+	hasher.Sum(poolKey[:0])
+	sigCertPoolCache.mu.RLock()
+	cached := sigCertPoolCache.items[poolKey]
+	sigCertPoolCache.mu.RUnlock()
+	if cached != nil {
+		return cached, nil
+	}
+	pool := smx509.NewCertPool()
+	for _, ca := range parsed {
+		addSignatureCertificate(pool, ca)
+	}
+	sigCertPoolCache.mu.Lock()
+	if existing := sigCertPoolCache.items[poolKey]; existing != nil {
+		sigCertPoolCache.mu.Unlock()
+		return existing, nil
+	}
+	if len(sigCertPoolCache.items) >= 128 {
+		clear(sigCertPoolCache.items)
+	}
+	sigCertPoolCache.items[poolKey] = pool
+	sigCertPoolCache.mu.Unlock()
+	return pool, nil
+}
+
+// getSigFile 并发安全读取会话级签名XML解析缓存
+// 入参: key 规范化包内路径
+// 返回: *SignatureFile 缓存对象, bool 是否命中
+func (o *signatureVerifyOptions) getSigFile(key string) (*SignatureFile, bool) {
+	if o == nil || o.sigFileCache == nil {
+		return nil, false
+	}
+	if o.cacheMu != nil {
+		o.cacheMu.Lock()
+		v, ok := o.sigFileCache[key]
+		o.cacheMu.Unlock()
+		return v, ok
+	}
+	v, ok := o.sigFileCache[key]
+	return v, ok
+}
+
+// putSigFile 并发安全写入会话级签名XML解析缓存
+// 入参: key 规范化包内路径, value 已解析签名结构
+func (o *signatureVerifyOptions) putSigFile(key string, value *SignatureFile) {
+	if o == nil || o.sigFileCache == nil {
+		return
+	}
+	if o.cacheMu != nil {
+		o.cacheMu.Lock()
+		o.sigFileCache[key] = value
+		o.cacheMu.Unlock()
+		return
+	}
+	o.sigFileCache[key] = value
 }
 
 // WithSignatureCert 添加数字签名验证证书
@@ -460,7 +595,7 @@ func signatureDigest(method string, data []byte) ([]byte, error) {
 		return sum[:], nil
 	}
 	if isSM3DigestMethod(method) {
-		return signSM3(data), nil
+		return sumSM3Pooled(data), nil
 	}
 	if h, ok := signatureDigestHash(method); ok {
 		return signatureHashBytes(h, data), nil
@@ -877,20 +1012,15 @@ func verifySignatureCertificateTrust(cert []byte, pool, trusts [][]byte, at time
 // 入参: cert 目标证书, pool 中间证书, trusts 信任根, at 验证时间, usage 扩展用途
 // 返回: error 验证错误
 func verifySignatureCertificateChain(cert *smx509.Certificate, pool, trusts [][]byte, at time.Time, usage smx509.ExtKeyUsage) error {
-	roots, intermediates := smx509.NewCertPool(), smx509.NewCertPool()
-	for _, group := range []struct {
-		data [][]byte
-		pool *smx509.CertPool
-	}{{trusts, roots}, {pool, intermediates}} {
-		for _, data := range group.data {
-			ca, err := parseSignatureCertificate(data)
-			if err != nil {
-				return err
-			}
-			addSignatureCertificate(group.pool, ca)
-		}
+	roots, err := cachedSignatureCertPool(trusts)
+	if err != nil {
+		return err
 	}
-	_, err := cert.Verify(smx509.VerifyOptions{Roots: roots, Intermediates: intermediates, CurrentTime: at, KeyUsages: []smx509.ExtKeyUsage{usage}})
+	intermediates, err := cachedSignatureCertPool(pool)
+	if err != nil {
+		return err
+	}
+	_, err = cert.Verify(smx509.VerifyOptions{Roots: roots, Intermediates: intermediates, CurrentTime: at, KeyUsages: []smx509.ExtKeyUsage{usage}})
 	return err
 }
 
@@ -1027,7 +1157,27 @@ func parseSignatureCertificate(data []byte) (*smx509.Certificate, error) {
 		}
 		data = block.Bytes
 	}
-	return smx509.ParseCertificate(data)
+	if len(data) == 0 {
+		return smx509.ParseCertificate(data)
+	}
+	key := sha256.Sum256(data)
+	sigCertParseCache.mu.RLock()
+	cached := sigCertParseCache.items[key]
+	sigCertParseCache.mu.RUnlock()
+	if cached != nil && bytes.Equal(cached.Raw, data) {
+		return cached, nil
+	}
+	parsed, err := smx509.ParseCertificate(data)
+	if err != nil {
+		return nil, err
+	}
+	sigCertParseCache.mu.Lock()
+	if len(sigCertParseCache.items) >= 512 {
+		clear(sigCertParseCache.items)
+	}
+	sigCertParseCache.items[key] = parsed
+	sigCertParseCache.mu.Unlock()
+	return parsed, nil
 }
 
 // asn1Time 解析ASN.1时间，无时区GeneralizedTime统一按CST东八区解析
@@ -1231,10 +1381,26 @@ func (r *Reader) VerifyDocumentVersionSignaturesContext(ctx context.Context, doc
 	return r.verifyDocumentSignaturesContext(ctx, docIndex, &id, opts...)
 }
 
+// withSignatureFileCache 为单次签章或验签会话注入共享签名XML解析缓存
+// 入参: cache 路径到已解析SignatureFile的映射
+// 返回: SignatureVerifyOption 签名验证选项
+func withSignatureFileCache(cache map[string]*SignatureFile) SignatureVerifyOption {
+	return func(o *signatureVerifyOptions) {
+		o.sigFileCache = cache
+	}
+}
+
 // verifyDocumentSignaturesContext 按指定文档索引与版本选择执行签名验证
 // 入参: ctx 取消上下文, index 文档索引, selectedVersion 显式版本选择，nil表示按默认规则选择, opts 签名验证选项
 // 返回: []SignatureVerifyReport 签名验证报告, error 验证或取消错误
 func (r *Reader) verifyDocumentSignaturesContext(ctx context.Context, index int, selectedVersion *string, opts ...SignatureVerifyOption) ([]SignatureVerifyReport, error) {
+	return r.verifyDocumentSignaturesWithOverrides(ctx, index, selectedVersion, nil, nil, opts...)
+}
+
+// verifyDocumentSignaturesWithOverrides 按指定文档与版本执行签名验证，支持按签名标识复用会话已验结论与覆盖单条验签选项
+// 入参: ctx 取消上下文, index 文档索引, selectedVersion 显式版本选择, reuse 会话可复用已验报告（按签名ID与规范路径索引）, perIDOpts 指定签名ID的追加验签选项, opts 基础验证选项
+// 返回: []SignatureVerifyReport 签名验证报告, error 验证或取消错误
+func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, index int, selectedVersion *string, reuse map[[2]string]SignatureVerifyReport, perIDOpts map[string][]SignatureVerifyOption, opts ...SignatureVerifyOption) ([]SignatureVerifyReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1329,12 +1495,80 @@ func (r *Reader) verifyDocumentSignaturesContext(ctx context.Context, index int,
 	if err != nil {
 		return nil, err
 	}
-	reports := make([]SignatureVerifyReport, 0, len(entries))
-	for _, sigRef := range entries {
+	if effectiveCompat.IgnorePathCase {
+		view.ensureArchiveLower()
+	}
+	reports := make([]SignatureVerifyReport, len(entries))
+	pending := make([]int, 0, len(entries))
+	for i, sigRef := range entries {
+		if len(reuse) != 0 {
+			sigPath := cleanPackagePath(signatureRefPath(sigListPath, sigRef.BaseLoc))
+			if cached, ok := reuse[[2]string{sigRef.ID, sigPath}]; ok {
+				reports[i] = cached
+				continue
+			}
+		}
+		pending = append(pending, i)
+	}
+	if len(pending) == 0 {
+		return reports, ctx.Err()
+	}
+	entryOptions := func(sigID string, base *signatureVerifyOptions) *signatureVerifyOptions {
+		extra := perIDOpts[sigID]
+		if len(extra) == 0 {
+			return base
+		}
+		cloned := *base
+		for _, opt := range extra {
+			if opt != nil {
+				opt(&cloned)
+			}
+		}
+		cloned.DocIndex, cloned.DocRoot, cloned.VersionID = base.DocIndex, base.DocRoot, base.VersionID
+		cloned.digestCache, cloned.sigFileCache, cloned.cacheMu = base.digestCache, base.sigFileCache, base.cacheMu
+		return &cloned
+	}
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	if r.runtime != nil && r.runtime.options.Parallelism > 0 && r.runtime.options.Parallelism < workers {
+		workers = r.runtime.options.Parallelism
+	}
+	hasExternalFetch := options.Revocation != nil && options.Revocation.Fetch != nil || options.Timestamp != nil && options.Timestamp.Fetch != nil
+	if len(pending) >= 2 && workers > 1 && !hasExternalFetch {
+		if options.cacheMu == nil {
+			options.cacheMu = &sync.Mutex{}
+		}
+		if workers > len(pending) {
+			workers = len(pending)
+		}
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(next.Add(1) - 1)
+					if pos >= len(pending) || ctx.Err() != nil {
+						return
+					}
+					idx := pending[pos]
+					sigRef := entries[idx]
+					reports[idx] = view.verifySignature(ctx, sigListPath, &signatures, sigRef, entryOptions(sigRef.ID, &options))
+				}
+			}()
+		}
+		wg.Wait()
 		if err := ctx.Err(); err != nil {
 			return reports, err
 		}
-		reports = append(reports, view.verifySignature(ctx, sigListPath, &signatures, sigRef, &options))
+		return reports, nil
+	}
+	for _, idx := range pending {
+		if err := ctx.Err(); err != nil {
+			return reports, err
+		}
+		sigRef := entries[idx]
+		reports[idx] = view.verifySignature(ctx, sigListPath, &signatures, sigRef, entryOptions(sigRef.ID, &options))
 	}
 	return reports, ctx.Err()
 }
@@ -1506,9 +1740,7 @@ func (r *Reader) verifySignature(ctx context.Context, sigListPath string, sigLis
 		report.Error = err.Error()
 		return report
 	}
-	if options.sigFileCache != nil {
-		options.sigFileCache[cleanPackagePath(sigPath)] = sigFile
-	}
+	options.putSigFile(cleanPackagePath(sigPath), sigFile)
 	report.Provider = sigFile.SignedInfo.Provider
 	report.SignatureMethod = strings.TrimSpace(sigFile.SignedInfo.SignatureMethod)
 	report.SignatureDateTime = sigFile.SignedInfo.SignatureDateTime
@@ -1516,7 +1748,7 @@ func (r *Reader) verifySignature(ctx context.Context, sigListPath string, sigLis
 	if report.DigestMethod == "" {
 		report.DigestMethod = "MD5"
 	}
-	report.References = r.verifySignatureReferences(ctx, sigPath, sigFile.SignedInfo.References, options.digestCache)
+	report.References = r.verifySignatureReferencesWithLock(ctx, sigPath, sigFile.SignedInfo.References, options.digestCache, options.cacheMu)
 	if err := ctx.Err(); err != nil {
 		report.Error = err.Error()
 		return report
@@ -1682,6 +1914,13 @@ func (r *Reader) verifySignature(ctx context.Context, sigListPath string, sigLis
 // 入参: ctx 取消上下文, sigPath 签名文件路径, refs 签名保护文件列表, cache 共享摘要缓存
 // 返回: []SignatureReferenceVerify 保护文件验证结果
 func (r *Reader) verifySignatureReferences(ctx context.Context, sigPath string, refs SignatureReferences, cache map[[2]string][]byte) []SignatureReferenceVerify {
+	return r.verifySignatureReferencesWithLock(ctx, sigPath, refs, cache, nil)
+}
+
+// verifySignatureReferencesWithLock 使用可选外部互斥锁验证签名保护文件列表，支持跨签名并发共享摘要缓存
+// 入参: ctx 取消上下文, sigPath 签名文件路径, refs 签名保护文件列表, cache 共享摘要缓存, cacheMu 外部共享缓存锁
+// 返回: []SignatureReferenceVerify 保护文件验证结果
+func (r *Reader) verifySignatureReferencesWithLock(ctx context.Context, sigPath string, refs SignatureReferences, cache map[[2]string][]byte, cacheMu *sync.Mutex) []SignatureReferenceVerify {
 	count := len(refs.Reference)
 	results := make([]SignatureReferenceVerify, count)
 	counts := make(map[string]int, count)
@@ -1713,7 +1952,7 @@ func (r *Reader) verifySignatureReferences(ctx context.Context, sigPath string, 
 				results[idx].Error = err.Error()
 				continue
 			}
-			results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, nil)
+			results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, cacheMu)
 		}
 		return results
 	}
@@ -1721,7 +1960,9 @@ func (r *Reader) verifySignatureReferences(ctx context.Context, sigPath string, 
 		workers = len(pending)
 	}
 	completed := make([]bool, len(pending))
-	var cacheMu sync.Mutex
+	if cacheMu == nil {
+		cacheMu = &sync.Mutex{}
+	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -1734,7 +1975,7 @@ func (r *Reader) verifySignatureReferences(ctx context.Context, sigPath string, 
 					return
 				}
 				idx := pending[pos]
-				results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, &cacheMu)
+				results[idx] = r.verifySignatureReference(ctx, sigPath, refs.CheckMethod, refs.Reference[idx], cache, cacheMu)
 				completed[pos] = true
 			}
 		}()
@@ -1816,11 +2057,14 @@ func (r *Reader) verifySignatureReference(ctx context.Context, sigPath, method s
 // 返回: []byte 摘要值, error 读取、不支持算法或取消错误
 func (r *Reader) streamSignatureDigest(ctx context.Context, method, refPath string) ([]byte, error) {
 	var digest hash.Hash
+	pooledSM3 := false
 	switch {
 	case strings.TrimSpace(method) == "":
 		digest = md5.New()
 	case isSM3DigestMethod(method):
-		digest = sm3.New()
+		digest = sm3HashPool.Get().(hash.Hash)
+		digest.Reset()
+		pooledSM3 = true
 	default:
 		algorithm, ok := signatureDigestHash(method)
 		if !ok {
@@ -1828,11 +2072,19 @@ func (r *Reader) streamSignatureDigest(ctx context.Context, method, refPath stri
 		}
 		digest = algorithm.New()
 	}
+	if pooledSM3 {
+		defer func() {
+			digest.Reset()
+			sm3HashPool.Put(digest)
+		}()
+	}
 	input, err := r.openFile(refPath)
 	if err != nil {
 		return nil, err
 	}
-	_, err = io.Copy(digest, imageInput{ReadCloser: input, ctx: ctx})
+	bufPtr := sigDigestCopyBufPool.Get().(*[]byte)
+	_, err = io.CopyBuffer(digest, imageInput{ReadCloser: input, ctx: ctx}, *bufPtr)
+	sigDigestCopyBufPool.Put(bufPtr)
 	closeErr := input.Close()
 	if err != nil {
 		return nil, err
@@ -1843,5 +2095,5 @@ func (r *Reader) streamSignatureDigest(ctx context.Context, method, refPath stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return digest.Sum(nil), nil
+	return digest.Sum(make([]byte, 0, digest.Size())), nil
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"math"
 
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -32,6 +33,23 @@ type CompositePixel struct {
 	Effect float64
 	Shape  float64
 }
+
+// CompositePixel32 为常规DeviceRGB、sRGB及DeviceGray透明组提供24字节紧致单精度像素布局
+type CompositePixel32 struct {
+	R, G, B float32
+	Alpha   float32
+	Effect  float32
+	Shape   float32
+}
+
+// Inv255LUT32 预计算8位覆盖率到单精度[0,1]映射表
+var Inv255LUT32 = func() [256]float32 {
+	var lut [256]float32
+	for i := range lut {
+		lut[i] = float32(i) / 255
+	}
+	return lut
+}()
 
 // TransferCache 在页面内复用设备传递函数，零值可用
 // 缓存与所属阅读器同生命周期，不用于并发解析
@@ -657,6 +675,320 @@ slow:
 	backdrop.Alpha = combined
 	backdrop.Effect = alpha + backdrop.Effect*(1-alpha)
 	return nil
+}
+
+// blendSeparable32 按ISO 32000-1表136计算单精度可分离混合函数，非可分离模式返回false
+// 入参: mode 混合模式, b 背景分量, s 源分量
+// 返回: float32 混合分量, bool 是否命中可分离内联模式
+func blendSeparable32(mode pdfgo.Name, b, s float32) (float32, bool) {
+	switch mode {
+	case "Multiply":
+		return b * s, true
+	case "Screen":
+		return b + s - b*s, true
+	case "Darken":
+		if b < s {
+			return b, true
+		}
+		return s, true
+	case "Lighten":
+		if b > s {
+			return b, true
+		}
+		return s, true
+	case "Difference":
+		if b > s {
+			return b - s, true
+		}
+		return s - b, true
+	case "Exclusion":
+		return b + s - 2*b*s, true
+	case "ColorDodge":
+		if b == 0 {
+			return 0, true
+		}
+		if s >= 1 {
+			return 1, true
+		}
+		v := b / (1 - s)
+		if v > 1 {
+			v = 1
+		}
+		return v, true
+	case "ColorBurn":
+		if b >= 1 {
+			return 1, true
+		}
+		if s == 0 {
+			return 0, true
+		}
+		v := 1 - (1-b)/s
+		if v < 0 {
+			v = 0
+		}
+		return v, true
+	case "HardLight":
+		if s <= 0.5 {
+			return b * (2 * s), true
+		}
+		s2 := 2*s - 1
+		return b + s2 - b*s2, true
+	case "Overlay":
+		if b <= 0.5 {
+			return s * (2 * b), true
+		}
+		b2 := 2*b - 1
+		return s + b2 - s*b2, true
+	case "SoftLight":
+		if s <= 0.5 {
+			return b - (1-2*s)*b*(1-b), true
+		}
+		var d float32
+		if b <= 0.25 {
+			d = ((16*b-12)*b + 4) * b
+		} else {
+			d = float32(math.Sqrt(float64(b)))
+		}
+		return b + (2*s-1)*(d-b), true
+	default:
+		return 0, false
+	}
+}
+
+// clamp01f32 将单精度分量截断至合法单位区间
+// 入参: v 输入分量
+// 返回: float32 截断结果
+func clamp01f32(v float32) float32 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// CompositeOver32 在DeviceRGB、sRGB或DeviceGray空间内按单精度合成单像素
+// 入参: backdrop 背景及输出像素, sr 源红或灰分量, sg 源绿分量, sb 源蓝分量, alpha 源不透明度, space 混合空间, mode 混合模式
+// 返回: error 未支持的混合模式错误
+func CompositeOver32(backdrop *CompositePixel32, sr, sg, sb, alpha float32, space *pdfgo.ColorSpace, mode pdfgo.Name) error {
+	if alpha <= 0 {
+		return nil
+	}
+	if alpha > 1 {
+		alpha = 1
+	}
+	ba := backdrop.Alpha
+	if NormalBlend(mode) {
+		if ba <= 0 || alpha >= 1 {
+			backdrop.R, backdrop.G, backdrop.B = sr, sg, sb
+			backdrop.Alpha = alpha
+			backdrop.Effect = clamp01f32(alpha + backdrop.Effect*(1-alpha))
+			return nil
+		}
+		invA := 1 - alpha
+		combined := alpha + ba*invA
+		invC := 1 / combined
+		wB := ba * invA * invC
+		wS := alpha * invC
+		backdrop.R = clamp01f32(backdrop.R*wB + sr*wS)
+		backdrop.G = clamp01f32(backdrop.G*wB + sg*wS)
+		backdrop.B = clamp01f32(backdrop.B*wB + sb*wS)
+		backdrop.Alpha = clamp01f32(combined)
+		backdrop.Effect = clamp01f32(alpha + backdrop.Effect*invA)
+		return nil
+	}
+	if ba <= 0 {
+		backdrop.R, backdrop.G, backdrop.B = sr, sg, sb
+		backdrop.Alpha = alpha
+		backdrop.Effect = clamp01f32(alpha + backdrop.Effect*(1-alpha))
+		return nil
+	}
+	if br, ok := blendSeparable32(mode, backdrop.R, sr); ok {
+		bg, _ := blendSeparable32(mode, backdrop.G, sg)
+		bb, _ := blendSeparable32(mode, backdrop.B, sb)
+		invA := 1 - alpha
+		invBa := 1 - ba
+		combined := alpha + ba*invA
+		invC := 1 / combined
+		wB := invA * ba * invC
+		wS := alpha * invBa * invC
+		wM := alpha * ba * invC
+		backdrop.R = clamp01f32(wB*backdrop.R + wS*sr + wM*br)
+		backdrop.G = clamp01f32(wB*backdrop.G + wS*sg + wM*bg)
+		backdrop.B = clamp01f32(wB*backdrop.B + wS*sb + wM*bb)
+		backdrop.Alpha = clamp01f32(combined)
+		backdrop.Effect = clamp01f32(alpha + backdrop.Effect*invA)
+		return nil
+	}
+	comp := space.Components()
+	var bArr, sArr [4]float64
+	bArr[0], bArr[1], bArr[2] = float64(backdrop.R), float64(backdrop.G), float64(backdrop.B)
+	sArr[0], sArr[1], sArr[2] = float64(sr), float64(sg), float64(sb)
+	values, combined, err := space.Composite(bArr[:comp], sArr[:comp], float64(ba), float64(alpha), mode)
+	if err != nil {
+		return err
+	}
+	backdrop.R = float32(values[0])
+	if comp >= 3 {
+		backdrop.G, backdrop.B = float32(values[1]), float32(values[2])
+	} else {
+		backdrop.G, backdrop.B = backdrop.R, backdrop.R
+	}
+	backdrop.Alpha = float32(combined)
+	backdrop.Effect = clamp01f32(alpha + backdrop.Effect*(1-alpha))
+	return nil
+}
+
+// CompositeInterpolate32 按形状覆盖率单精度插值预乘颜色及累计透明度
+// 入参: target 原像素与输出, source 替换像素, shape 覆盖率
+func CompositeInterpolate32(target *CompositePixel32, source CompositePixel32, shape float32) {
+	invShape := 1 - shape
+	tAlpha, sAlpha := target.Alpha, source.Alpha
+	alpha := clamp01f32(tAlpha*invShape + sAlpha*shape)
+	if alpha > 0 {
+		invA := 1 / alpha
+		wT := tAlpha * invShape * invA
+		wS := sAlpha * shape * invA
+		target.R = clamp01f32(target.R*wT + source.R*wS)
+		target.G = clamp01f32(target.G*wT + source.G*wS)
+		target.B = clamp01f32(target.B*wT + source.B*wS)
+	}
+	target.Alpha = alpha
+	target.Effect = clamp01f32(target.Effect*invShape + source.Effect*shape)
+}
+
+// CompositeKnockout32 按ISO 32000-1单精度挖空公式合并对象结果
+// 入参: target 累计组结果, initial 初始背景, source 对象合成结果
+func CompositeKnockout32(target *CompositePixel32, initial, source CompositePixel32) {
+	f := source.Shape
+	if f == 0 && source.Effect == 0 {
+		return
+	}
+	invF := 1 - f
+	tAlpha, iAlpha, sAlpha := target.Alpha, initial.Alpha, source.Alpha
+	alpha := tAlpha*invF + sAlpha - iAlpha*invF
+	if alpha > 0 {
+		invA := 1 / alpha
+		target.R = clamp01f32((target.R*tAlpha*invF + source.R*sAlpha - initial.R*iAlpha*invF) * invA)
+		target.G = clamp01f32((target.G*tAlpha*invF + source.G*sAlpha - initial.G*iAlpha*invF) * invA)
+		target.B = clamp01f32((target.B*tAlpha*invF + source.B*sAlpha - initial.B*iAlpha*invF) * invA)
+	}
+	target.Alpha = clamp01f32(alpha)
+	target.Effect = clamp01f32(target.Effect*invF + source.Effect)
+	target.Shape = clamp01f32(target.Shape*invF + f)
+}
+
+// CompositeGroupRegion32 在同空间单精度透明组覆盖区域执行背景移除、混合与形状累计
+// 入参: ctx 取消Context, pixels 父组输出, initial 初始背景，nil表示隔离透明底, result 组结果, stride 行跨度, region 覆盖区域, space 组混合空间, opacity 组不透明度, mask 可选软蒙版, mode 混合模式
+// 返回: error 混合或取消错误
+func CompositeGroupRegion32(ctx context.Context, pixels, initial, result []CompositePixel32, stride int, region image.Rectangle, space *pdfgo.ColorSpace, opacity float32, mask []float64, mode pdfgo.Name) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if region.Empty() {
+		return nil
+	}
+	normal := NormalBlend(mode)
+	var zero CompositePixel32
+	for y := region.Min.Y; y < region.Max.Y; y++ {
+		if y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		rowStart, rowEnd := y*stride+region.Min.X, y*stride+region.Max.X
+		for i := rowStart; i < rowEnd; i++ {
+			alpha := opacity
+			if mask != nil {
+				alpha *= float32(mask[i])
+			}
+			pixel := &result[i]
+			cur := &pixels[i]
+			init := &zero
+			if initial != nil {
+				init = &initial[i]
+			}
+			if pixel.Effect == 0 && pixel.Shape == 0 && pixel.Alpha == 0 && init.Alpha == 0 {
+				continue
+			}
+			effAlpha := pixel.Effect * alpha
+			if effAlpha <= 0 {
+				cur.Shape = clamp01f32(cur.Shape + pixel.Shape*(1-cur.Shape))
+				continue
+			}
+			var sr, sg, sb float32
+			if init.Alpha == 0 && pixel.Alpha == pixel.Effect {
+				sr, sg, sb = pixel.R, pixel.G, pixel.B
+			} else {
+				invEff := 1 - pixel.Effect
+				invE := 1 / pixel.Effect
+				sr = clamp01f32((pixel.R*pixel.Alpha - init.R*init.Alpha*invEff) * invE)
+				sg = clamp01f32((pixel.G*pixel.Alpha - init.G*init.Alpha*invEff) * invE)
+				sb = clamp01f32((pixel.B*pixel.Alpha - init.B*init.Alpha*invEff) * invE)
+			}
+			bounded := cur.Effect <= cur.Shape && pixel.Effect <= pixel.Shape
+			if normal {
+				if cur.Alpha <= 0 || effAlpha >= 1 {
+					cur.R, cur.G, cur.B = sr, sg, sb
+					cur.Alpha = clamp01f32(effAlpha)
+				} else {
+					invA := 1 - effAlpha
+					combined := effAlpha + cur.Alpha*invA
+					invC := 1 / combined
+					wB := invA * cur.Alpha * invC
+					wS := effAlpha * invC
+					cur.R = clamp01f32(wB*cur.R + wS*sr)
+					cur.G = clamp01f32(wB*cur.G + wS*sg)
+					cur.B = clamp01f32(wB*cur.B + wS*sb)
+					cur.Alpha = clamp01f32(combined)
+				}
+				cur.Effect = clamp01f32(effAlpha + cur.Effect*(1-effAlpha))
+			} else {
+				if err := CompositeOver32(cur, sr, sg, sb, effAlpha, space, mode); err != nil {
+					return err
+				}
+			}
+			shp := clamp01f32(pixel.Shape + cur.Shape*(1-pixel.Shape))
+			if bounded && cur.Effect > shp {
+				cur.Effect = shp
+			}
+			cur.Shape = shp
+		}
+	}
+	return nil
+}
+
+// CompositeWriteTileOutput32 将单精度sRGB或DeviceGray合成块直接量化写入NRGBA输出图像
+// 入参: pixels 单精度块像素, output 目标NRGBA图像, x 块左偏移, y 块上偏移, width 块宽, height 块高, gray 是否单通道灰度, flatten 是否平铺白底
+func CompositeWriteTileOutput32(pixels []CompositePixel32, output *image.NRGBA, x, y, width, height int, gray, flatten bool) {
+	for ry := range height {
+		rowStart := ry * width
+		pixRow := output.Pix[(y+ry)*output.Stride+x*4:]
+		for rx := range width {
+			p := pixels[rowStart+rx]
+			if p.Effect == 0 {
+				continue
+			}
+			r, g, b := p.R, p.G, p.B
+			if gray {
+				g, b = r, r
+			}
+			a := p.Alpha
+			if flatten {
+				invA := 1 - a
+				r = a*r + invA
+				g = a*g + invA
+				b = a*b + invA
+				a = 1
+			}
+			off := rx * 4
+			pixRow[off] = uint8(clamp01f32(r)*255 + 0.5)
+			pixRow[off+1] = uint8(clamp01f32(g)*255 + 0.5)
+			pixRow[off+2] = uint8(clamp01f32(b)*255 + 0.5)
+			pixRow[off+3] = uint8(clamp01f32(a)*255 + 0.5)
+		}
+	}
 }
 
 // PaintChannels 选择兼容叠印实际使用源颜色的通道

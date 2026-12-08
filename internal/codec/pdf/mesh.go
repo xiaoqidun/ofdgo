@@ -24,10 +24,36 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// MeshPrepared 保存变换后的网格补片和三角形及其包围盒，供各瓦片按需流式细分
+// meshSampleGridPool 复用网格光栅化超采样缓冲，避免每个瓦片重复分配与清零整块网格
+var meshSampleGridPool sync.Pool
+
+// meshSubTriangle 保存预细分后的单个网格三角形及其包围盒与来源补片编号
+type meshSubTriangle struct {
+	v0, v1, v2             meshVertex
+	minX, minY, maxX, maxY float64
+	patchID                int
+}
+
+// meshSpatialIndex 为预细分三角形提供均匀网格空间索引，支持跨瓦片O(1)相交查询
+type meshSpatialIndex struct {
+	minX, minY float64
+	invW, invH float64
+	cols, rows int
+	cells      [][]int
+}
+
+// MeshPrepared 保存变换后的网格补片、三角形及按DPI复用的预细分空间索引
 type MeshPrepared struct {
-	patches   []meshPreparedPatch
-	triangles []meshPreparedTriangle
+	patches      []meshPreparedPatch
+	triangles    []meshPreparedTriangle
+	minX, minY   float64
+	maxX, maxY   float64
+	hasBounds    bool
+	subMu        sync.Mutex
+	subDPI       float64
+	subReady     bool
+	subTriangles []meshSubTriangle
+	subIndex     *meshSpatialIndex
 }
 
 // meshPreparedPatch 保存单个变换后的双三次曲面控制点及包围盒
@@ -127,6 +153,23 @@ func PrepareMesh(ctx context.Context, mesh *pdfgo.MeshGradient, matrix pdfgo.Mat
 		}
 		out.minX, out.minY, out.maxX, out.maxY = minX, minY, maxX, maxY
 		prepared.patches[index] = out
+		if !prepared.hasBounds {
+			prepared.minX, prepared.minY, prepared.maxX, prepared.maxY = minX, minY, maxX, maxY
+			prepared.hasBounds = true
+		} else {
+			if minX < prepared.minX {
+				prepared.minX = minX
+			}
+			if minY < prepared.minY {
+				prepared.minY = minY
+			}
+			if maxX > prepared.maxX {
+				prepared.maxX = maxX
+			}
+			if maxY > prepared.maxY {
+				prepared.maxY = maxY
+			}
+		}
 	}
 	for index, triangle := range mesh.Triangles {
 		if index%CompositeTileSize == 0 {
@@ -138,13 +181,34 @@ func PrepareMesh(ctx context.Context, mesh *pdfgo.MeshGradient, matrix pdfgo.Mat
 		if !finite(p0.X) || !finite(p0.Y) || !finite(p1.X) || !finite(p1.Y) || !finite(p2.X) || !finite(p2.Y) {
 			return nil, fmt.Errorf("invalid mesh triangle coordinates")
 		}
+		tMinX := math.Min(p0.X, math.Min(p1.X, p2.X))
+		tMinY := math.Min(p0.Y, math.Min(p1.Y, p2.Y))
+		tMaxX := math.Max(p0.X, math.Max(p1.X, p2.X))
+		tMaxY := math.Max(p0.Y, math.Max(p1.Y, p2.Y))
 		prepared.triangles[index] = meshPreparedTriangle{
 			vertices: [3]meshVertex{{p0, 0, 0}, {p1, 1, 0}, {p2, 0, 1}},
-			minX:     math.Min(p0.X, math.Min(p1.X, p2.X)),
-			minY:     math.Min(p0.Y, math.Min(p1.Y, p2.Y)),
-			maxX:     math.Max(p0.X, math.Max(p1.X, p2.X)),
-			maxY:     math.Max(p0.Y, math.Max(p1.Y, p2.Y)),
+			minX:     tMinX,
+			minY:     tMinY,
+			maxX:     tMaxX,
+			maxY:     tMaxY,
 			patch:    len(mesh.Patches) + index,
+		}
+		if !prepared.hasBounds {
+			prepared.minX, prepared.minY, prepared.maxX, prepared.maxY = tMinX, tMinY, tMaxX, tMaxY
+			prepared.hasBounds = true
+		} else {
+			if tMinX < prepared.minX {
+				prepared.minX = tMinX
+			}
+			if tMinY < prepared.minY {
+				prepared.minY = tMinY
+			}
+			if tMaxX > prepared.maxX {
+				prepared.maxX = tMaxX
+			}
+			if tMaxY > prepared.maxY {
+				prepared.maxY = tMaxY
+			}
 		}
 	}
 	return prepared, nil
@@ -248,10 +312,73 @@ func rasterMeshTriangle(grid []meshSample, w, h int, scale, originX, originY flo
 	}
 }
 
-// rasterMeshPatch 对落在当前瓦片内的双三次曲面按二阶导数与像素跨度自适应递归细分光栅化
-// 入参: ctx 取消上下文, grid 超采样网格, w 网格宽度, h 网格高度, scale 毫米到子像素缩放比例, originX 瓦片毫米原点X, originY 瓦片毫米原点Y, tileMinX 瓦片左边界, tileMinY 瓦片下边界, tileMaxX 瓦片右边界, tileMaxY 瓦片上边界, flatLimit 平直度阈值, subPxMM 子像素毫米尺寸, pts 曲面控制点网格, u0 起始u参数, u1 结束u参数, v0 起始v参数, v1 结束v参数, patchID 补片一基编号, depth 当前递归深度, steps 递归步数计数
+// meshExceedsFlatLimit 使用纯平方距离判别式判断a+b是否严格超过平直度阈值，彻底消除math.Sqrt
+// 入参: a2 第一项平方, b2 第二项平方, limit2 阈值平方
+// 返回: bool 是否需要继续细分
+func meshExceedsFlatLimit(a2, b2, limit2 float64) bool {
+	sum := a2 + b2
+	if sum > limit2 {
+		return true
+	}
+	if 2*sum <= limit2 {
+		return false
+	}
+	rem := limit2 - sum
+	return 4*a2*b2 > rem*rem
+}
+
+// acquireMeshGrid 从对象池借用并仅清零紧致尺寸的超采样网格切片
+// 入参: count 所需采样点数量
+// 返回: []meshSample 已清零切片
+func acquireMeshGrid(count int) []meshSample {
+	if count <= 0 {
+		return nil
+	}
+	if v := meshSampleGridPool.Get(); v != nil {
+		buf := *v.(*[]meshSample)
+		if cap(buf) >= count {
+			buf = buf[:count]
+			clear(buf)
+			return buf
+		}
+	}
+	return make([]meshSample, count)
+}
+
+// releaseMeshGrid 将容量在合理上限内的超采样网格归还对象池
+// 入参: grid 待归还网格切片
+func releaseMeshGrid(grid []meshSample) {
+	if cap(grid) == 0 || cap(grid) > 1<<20 {
+		return
+	}
+	buf := grid[:0]
+	meshSampleGridPool.Put(&buf)
+}
+
+// appendMeshSubTriangle 向预细分列表追加有效包围盒的网格三角形
+// 入参: dst 目标三角形列表指针, v0 顶点0, v1 顶点1, v2 顶点2, patchID 补片一基编号
+func appendMeshSubTriangle(dst *[]meshSubTriangle, v0, v1, v2 meshVertex, patchID int) {
+	ax, ay := v0.point.X, v0.point.Y
+	bx, by := v1.point.X, v1.point.Y
+	cx, cy := v2.point.X, v2.point.Y
+	if (by-cy)*(ax-cx)+(cx-bx)*(ay-cy) == 0 {
+		return
+	}
+	minX := math.Min(ax, math.Min(bx, cx))
+	maxX := math.Max(ax, math.Max(bx, cx))
+	minY := math.Min(ay, math.Min(by, cy))
+	maxY := math.Max(ay, math.Max(by, cy))
+	*dst = append(*dst, meshSubTriangle{
+		v0: v0, v1: v1, v2: v2,
+		minX: minX, minY: minY, maxX: maxX, maxY: maxY,
+		patchID: patchID,
+	})
+}
+
+// subdivideMeshPatch 对单个双三次曲面按平方距离平坦度判别递归预细分并收集三角形
+// 入参: ctx 取消Context, dst 目标三角形列表指针, flatLimit2 平直度阈值平方, subPxMM 子像素毫米尺寸, pts 曲面控制点, u0 起始u, u1 结束u, v0 起始v, v1 结束v, patchID 补片一基编号, depth 递归深度, steps 步数计数
 // 返回: error 取消错误
-func rasterMeshPatch(ctx context.Context, grid []meshSample, w, h int, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM float64, pts [4][4]pdfgo.Point, u0, u1, v0, v1 float64, patchID, depth int, steps *int) error {
+func subdivideMeshPatch(ctx context.Context, dst *[]meshSubTriangle, flatLimit2, subPxMM float64, pts [4][4]pdfgo.Point, u0, u1, v0, v1 float64, patchID, depth int, steps *int) error {
 	*steps++
 	if *steps&1023 == 0 {
 		if err := ctx.Err(); err != nil {
@@ -275,12 +402,8 @@ func rasterMeshPatch(ctx context.Context, grid []meshSample, w, h int, scale, or
 			}
 		}
 	}
-	if maxX < tileMinX || minX > tileMaxX || maxY < tileMinY || minY > tileMaxY {
-		return nil
-	}
-	split := depth < 11 && (maxX-minX > subPxMM || maxY-minY > subPxMM)
 	var needU, needV bool
-	if split {
+	if depth < 11 && (maxX-minX > subPxMM || maxY-minY > subPxMM) {
 		var duu2, dvv2, duv2 float64
 		for i := range 4 {
 			for j := range 4 {
@@ -308,19 +431,16 @@ func rasterMeshPatch(ctx context.Context, grid []meshSample, w, h int, scale, or
 				}
 			}
 		}
-		duu := 6 * math.Sqrt(duu2)
-		dvv := 6 * math.Sqrt(dvv2)
-		duv := 9 * math.Sqrt(duv2)
-		needU = duu+duv > flatLimit
-		needV = dvv+duv > flatLimit
+		needU = meshExceedsFlatLimit(36*duu2, 81*duv2, flatLimit2)
+		needV = meshExceedsFlatLimit(36*dvv2, 81*duv2, flatLimit2)
 	}
 	if !needU && !needV {
 		p00 := meshVertex{pts[0][0], u0, v0}
 		p10 := meshVertex{pts[3][0], u1, v0}
 		p01 := meshVertex{pts[0][3], u0, v1}
 		p11 := meshVertex{pts[3][3], u1, v1}
-		rasterMeshTriangle(grid, w, h, scale, originX, originY, p00, p10, p01, patchID)
-		rasterMeshTriangle(grid, w, h, scale, originX, originY, p10, p11, p01, patchID)
+		appendMeshSubTriangle(dst, p00, p10, p01, patchID)
+		appendMeshSubTriangle(dst, p10, p11, p01, patchID)
 		return nil
 	}
 	if needU && needV {
@@ -328,78 +448,266 @@ func rasterMeshPatch(ctx context.Context, grid []meshSample, w, h int, scale, or
 		left, right := meshSplitPatchU(pts)
 		lb, lt := meshSplitPatchV(left)
 		rb, rt := meshSplitPatchV(right)
-		if err := rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, lb, u0, um, v0, vm, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, lb, u0, um, v0, vm, patchID, depth+1, steps); err != nil {
 			return err
 		}
-		if err := rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, rb, um, u1, v0, vm, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, rb, um, u1, v0, vm, patchID, depth+1, steps); err != nil {
 			return err
 		}
-		if err := rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, lt, u0, um, vm, v1, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, lt, u0, um, vm, v1, patchID, depth+1, steps); err != nil {
 			return err
 		}
-		return rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, rt, um, u1, vm, v1, patchID, depth+1, steps)
+		return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, rt, um, u1, vm, v1, patchID, depth+1, steps)
 	}
 	if needU {
 		um := (u0 + u1) * 0.5
 		left, right := meshSplitPatchU(pts)
-		if err := rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, left, u0, um, v0, v1, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, left, u0, um, v0, v1, patchID, depth+1, steps); err != nil {
 			return err
 		}
-		return rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, right, um, u1, v0, v1, patchID, depth+1, steps)
+		return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, right, um, u1, v0, v1, patchID, depth+1, steps)
 	}
 	vm := (v0 + v1) * 0.5
 	bottom, top := meshSplitPatchV(pts)
-	if err := rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, bottom, u0, u1, v0, vm, patchID, depth+1, steps); err != nil {
+	if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, bottom, u0, u1, v0, vm, patchID, depth+1, steps); err != nil {
 		return err
 	}
-	return rasterMeshPatch(ctx, grid, w, h, scale, originX, originY, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, top, u0, u1, vm, v1, patchID, depth+1, steps)
+	return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, top, u0, u1, vm, v1, patchID, depth+1, steps)
 }
 
-// MeshRasterPrepared 对预处理网格按当前瓦片包围盒裁剪并逐片流式光栅化采样
-// 入参: ctx 取消上下文, mesh 原曲面, prepared 预处理网格, space 混合空间, converter 已准备的颜色转换, options 采样配置
+// buildMeshSpatialIndex 为预细分三角形列表建立均匀网格空间索引以加速跨瓦片查询
+// 入参: tris 预细分三角形列表, minX 总左界, minY 总下界, maxX 总右界, maxY 总上界
+// 返回: *meshSpatialIndex 空间索引，三角形很少时返回nil
+func buildMeshSpatialIndex(tris []meshSubTriangle, minX, minY, maxX, maxY float64) *meshSpatialIndex {
+	if len(tris) < 32 {
+		return nil
+	}
+	spanX, spanY := maxX-minX, maxY-minY
+	if spanX <= 0 || spanY <= 0 {
+		return nil
+	}
+	dim := min(64, max(4, int(math.Sqrt(float64(len(tris))/4))))
+	cols, rows := dim, dim
+	invW, invH := float64(cols)/spanX, float64(rows)/spanY
+	idx := &meshSpatialIndex{
+		minX: minX, minY: minY,
+		invW: invW, invH: invH,
+		cols: cols, rows: rows,
+		cells: make([][]int, cols*rows),
+	}
+	for i := range tris {
+		t := &tris[i]
+		c0 := max(0, min(cols-1, int(math.Floor((t.minX-minX)*invW))))
+		c1 := max(0, min(cols-1, int(math.Floor((t.maxX-minX)*invW))))
+		r0 := max(0, min(rows-1, int(math.Floor((t.minY-minY)*invH))))
+		r1 := max(0, min(rows-1, int(math.Floor((t.maxY-minY)*invH))))
+		for r := r0; r <= r1; r++ {
+			off := r * cols
+			for c := c0; c <= c1; c++ {
+				idx.cells[off+c] = append(idx.cells[off+c], i)
+			}
+		}
+	}
+	return idx
+}
+
+// ensureSubdivided 按目标DPI预细分网格一次并建立空间索引供所有瓦片并发复用
+// 入参: ctx 取消Context, dpi 光栅分辨率, samples 单轴超采样倍数
+// 返回: []meshSubTriangle 预细分三角形列表, *meshSpatialIndex 空间索引, error 取消错误
+func (p *MeshPrepared) ensureSubdivided(ctx context.Context, dpi float64, samples int) ([]meshSubTriangle, *meshSpatialIndex, error) {
+	p.subMu.Lock()
+	defer p.subMu.Unlock()
+	if p.subReady && p.subDPI == dpi {
+		return p.subTriangles, p.subIndex, nil
+	}
+	pxMM := 25.4 / dpi
+	flatLimit := pxMM / 8.0
+	flatLimit2 := flatLimit * flatLimit
+	subPxMM := pxMM / float64(samples)
+	tris := make([]meshSubTriangle, 0, len(p.patches)*8+len(p.triangles))
+	steps := 0
+	for i := range p.patches {
+		patch := &p.patches[i]
+		if err := subdivideMeshPatch(ctx, &tris, flatLimit2, subPxMM, patch.points, 0, 1, 0, 1, patch.index+1, 0, &steps); err != nil {
+			return nil, nil, err
+		}
+	}
+	for i := range p.triangles {
+		if i%CompositeTileSize == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+		}
+		t := &p.triangles[i]
+		appendMeshSubTriangle(&tris, t.vertices[0], t.vertices[1], t.vertices[2], t.patch+1)
+	}
+	idx := buildMeshSpatialIndex(tris, p.minX, p.minY, p.maxX, p.maxY)
+	p.subDPI = dpi
+	p.subTriangles = tris
+	p.subIndex = idx
+	p.subReady = true
+	return tris, idx, nil
+}
+
+// meshLinearAffineSpace 判断网格源颜色空间到混合目标空间的转换是否严格线性仿射
+// 入参: src 源颜色空间, dst 目标混合空间
+// 返回: bool 转换是否严格线性仿射
+func meshLinearAffineSpace(src, dst *pdfgo.ColorSpace) bool {
+	if src == nil || dst == nil {
+		return false
+	}
+	if src.Equal(dst) {
+		return true
+	}
+	if src.Calibrated() || dst.Calibrated() {
+		return false
+	}
+	return (src.Model == "DeviceRGB" || src.Model == "DeviceGray") && (dst.Model == "DeviceRGB" || dst.Model == "DeviceGray")
+}
+
+// meshLinearPatches 逐补片验证无着色函数、线性色彩空间且四角双线性交叉项为零
+// 入参: mesh 网格着色对象, space 目标混合空间
+// 返回: []bool 逐补片是否满足严格仿射线性均值快路
+func meshLinearPatches(mesh *pdfgo.MeshGradient, space *pdfgo.ColorSpace) []bool {
+	if mesh == nil || mesh.Bounds != nil || mesh.UsesFunction() || len(mesh.Patches) == 0 || !meshLinearAffineSpace(mesh.Space, space) {
+		return nil
+	}
+	comp := mesh.Space.Components()
+	if comp <= 0 {
+		return nil
+	}
+	flags := make([]bool, len(mesh.Patches))
+	anyLinear := false
+	for i, patch := range mesh.Patches {
+		c00, c01, c11, c10 := patch.Colors[0], patch.Colors[1], patch.Colors[2], patch.Colors[3]
+		if len(c00) != comp || len(c01) != comp || len(c11) != comp || len(c10) != comp {
+			continue
+		}
+		affine := true
+		for k := range comp {
+			if math.Abs(c00[k]-c10[k]-c01[k]+c11[k]) > 1e-12 {
+				affine = false
+				break
+			}
+		}
+		if affine {
+			flags[i] = true
+			anyLinear = true
+		}
+	}
+	if !anyLinear {
+		return nil
+	}
+	return flags
+}
+
+// MeshRasterPrepared 对预处理网格按当前瓦片紧致包围盒查询预细分索引并池化采样
+// 入参: ctx 取消Context, mesh 原曲面, prepared 预处理网格, space 混合空间, converter 已准备的颜色转换, options 采样配置
 // 返回: []ShadingPixel 颜色及覆盖, error 几何、颜色或取消错误
 func MeshRasterPrepared(ctx context.Context, mesh *pdfgo.MeshGradient, prepared *MeshPrepared, space *pdfgo.ColorSpace, converter pdfgo.ColorConverter, options MeshRasterOptions) ([]ShadingPixel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	const samples = 4
-	w, h := options.Width*samples, options.Height*samples
-	grid := make([]meshSample, w*h)
 	pxMM := 25.4 / options.DPI
-	scale := float64(samples) / pxMM
 	tileMinX, tileMinY := options.Origin.X, options.Origin.Y
 	tileMaxX, tileMaxY := tileMinX+float64(options.Width)*pxMM, tileMinY+float64(options.Height)*pxMM
-	flatLimit := pxMM / 8.0
-	subPxMM := pxMM / float64(samples)
-	steps := 0
-	for i := range prepared.patches {
-		p := &prepared.patches[i]
-		if p.maxX < tileMinX || p.minX > tileMaxX || p.maxY < tileMinY || p.minY > tileMaxY {
-			continue
+	if !prepared.hasBounds || prepared.maxX < tileMinX || prepared.minX > tileMaxX || prepared.maxY < tileMinY || prepared.minY > tileMaxY {
+		if mesh.Background == nil {
+			return make([]ShadingPixel, options.Width*options.Height), nil
 		}
-		if err := rasterMeshPatch(ctx, grid, w, h, scale, options.Origin.X, options.Origin.Y, tileMinX, tileMinY, tileMaxX, tileMaxY, flatLimit, subPxMM, p.points, 0, 1, 0, 1, p.index+1, 0, &steps); err != nil {
-			return nil, err
+		return sampleMeshGrid(ctx, mesh, nil, 0, 0, 0, 0, 0, float64(samples)/pxMM, samples, space, converter, options)
+	}
+	tris, idx, err := prepared.ensureSubdivided(ctx, options.DPI, samples)
+	if err != nil {
+		return nil, err
+	}
+	var hitTris []int
+	bMinX, bMinY := math.Inf(1), math.Inf(1)
+	bMaxX, bMaxY := math.Inf(-1), math.Inf(-1)
+	collectTri := func(ti int) {
+		t := &tris[ti]
+		if t.maxX < tileMinX || t.minX > tileMaxX || t.maxY < tileMinY || t.minY > tileMaxY {
+			return
+		}
+		hitTris = append(hitTris, ti)
+		if t.minX < bMinX {
+			bMinX = t.minX
+		}
+		if t.minY < bMinY {
+			bMinY = t.minY
+		}
+		if t.maxX > bMaxX {
+			bMaxX = t.maxX
+		}
+		if t.maxY > bMaxY {
+			bMaxY = t.maxY
 		}
 	}
-	for i := range prepared.triangles {
-		if i%CompositeTileSize == 0 {
+	if idx != nil {
+		c0 := max(0, min(idx.cols-1, int(math.Floor((tileMinX-idx.minX)*idx.invW))))
+		c1 := max(0, min(idx.cols-1, int(math.Floor((tileMaxX-idx.minX)*idx.invW))))
+		r0 := max(0, min(idx.rows-1, int(math.Floor((tileMinY-idx.minY)*idx.invH))))
+		r1 := max(0, min(idx.rows-1, int(math.Floor((tileMaxY-idx.minY)*idx.invH))))
+		seen := make(map[int]struct{})
+		for r := r0; r <= r1; r++ {
+			off := r * idx.cols
+			for c := c0; c <= c1; c++ {
+				for _, ti := range idx.cells[off+c] {
+					if _, dup := seen[ti]; dup {
+						continue
+					}
+					seen[ti] = struct{}{}
+					collectTri(ti)
+				}
+			}
+		}
+		if len(hitTris) > 1 {
+			slices.Sort(hitTris)
+		}
+	} else {
+		for ti := range tris {
+			collectTri(ti)
+		}
+	}
+	if len(hitTris) == 0 {
+		if mesh.Background == nil {
+			return make([]ShadingPixel, options.Width*options.Height), nil
+		}
+		return sampleMeshGrid(ctx, mesh, nil, 0, 0, 0, 0, 0, float64(samples)/pxMM, samples, space, converter, options)
+	}
+	pixX0 := max(0, int(math.Floor((bMinX-tileMinX)/pxMM)))
+	pixY0 := max(0, int(math.Floor((bMinY-tileMinY)/pxMM)))
+	pixX1 := min(options.Width, int(math.Ceil((bMaxX-tileMinX)/pxMM)))
+	pixY1 := min(options.Height, int(math.Ceil((bMaxY-tileMinY)/pxMM)))
+	if pixX1 <= pixX0 || pixY1 <= pixY0 {
+		if mesh.Background == nil {
+			return make([]ShadingPixel, options.Width*options.Height), nil
+		}
+		return sampleMeshGrid(ctx, mesh, nil, 0, 0, 0, 0, 0, float64(samples)/pxMM, samples, space, converter, options)
+	}
+	gw, gh := (pixX1-pixX0)*samples, (pixY1-pixY0)*samples
+	grid := acquireMeshGrid(gw * gh)
+	defer releaseMeshGrid(grid)
+	scale := float64(samples) / pxMM
+	subOriginX := tileMinX + float64(pixX0)*pxMM
+	subOriginY := tileMinY + float64(pixY0)*pxMM
+	for i, ti := range hitTris {
+		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		t := &prepared.triangles[i]
-		if t.maxX < tileMinX || t.minX > tileMaxX || t.maxY < tileMinY || t.minY > tileMaxY {
-			continue
-		}
-		rasterMeshTriangle(grid, w, h, scale, options.Origin.X, options.Origin.Y, t.vertices[0], t.vertices[1], t.vertices[2], t.patch+1)
+		t := &tris[ti]
+		rasterMeshTriangle(grid, gw, gh, scale, subOriginX, subOriginY, t.v0, t.v1, t.v2, t.patchID)
 	}
-	return sampleMeshGrid(ctx, mesh, grid, w, scale, samples, space, converter, options)
+	return sampleMeshGrid(ctx, mesh, grid, gw, pixX0, pixY0, pixX1, pixY1, scale, samples, space, converter, options)
 }
 
-// sampleMeshGrid 对超采样网格执行颜色插值、边界裁切与箱式下采样
-// 入参: ctx 取消上下文, mesh 原曲面, grid 超采样网格, w 网格宽度, scale 毫米到子像素缩放比例, samples 单轴超采样倍数, space 混合空间, converter 已准备的颜色转换, options 采样配置
+// sampleMeshGrid 对紧致超采样网格执行颜色插值、批量色空间转换、边界裁切与箱式下采样
+// 入参: ctx 取消Context, mesh 原曲面, grid 紧致超采样网格, gw 网格宽度, pixX0 紧致左像素, pixY0 紧致上像素, pixX1 紧致右像素, pixY1 紧致下像素, scale 毫米到子像素缩放比例, samples 单轴超采样倍数, space 混合空间, converter 已准备的颜色转换, options 采样配置
 // 返回: []ShadingPixel 颜色及覆盖, error 几何、颜色或取消错误
-func sampleMeshGrid(ctx context.Context, mesh *pdfgo.MeshGradient, grid []meshSample, w int, scale float64, samples int, space *pdfgo.ColorSpace, converter pdfgo.ColorConverter, options MeshRasterOptions) ([]ShadingPixel, error) {
+func sampleMeshGrid(ctx context.Context, mesh *pdfgo.MeshGradient, grid []meshSample, gw, pixX0, pixY0, pixX1, pixY1 int, scale float64, samples int, space *pdfgo.ColorSpace, converter pdfgo.ColorConverter, options MeshRasterOptions) ([]ShadingPixel, error) {
 	pixels := make([]ShadingPixel, options.Width*options.Height)
 	var background [4]float64
 	if mesh.Background != nil {
@@ -418,50 +726,92 @@ func sampleMeshGrid(ctx context.Context, mesh *pdfgo.MeshGradient, grid []meshSa
 		}
 	}
 	sameSpace := mesh.Space != nil && space != nil && mesh.Space.Equal(space)
-	directLinearPatch := mesh.Bounds == nil && mesh.Space != nil && mesh.Space.Components() > 1 && len(mesh.Patches) > 0 && len(mesh.Patches[0].Colors[0]) == mesh.Space.Components()
+	linearFlags := meshLinearPatches(mesh, space)
+	srcComp := 0
+	dstComp := 0
+	useBatchConvert := false
+	if !sameSpace && mesh.Space != nil && mesh.Space.Model != "Lab" {
+		srcComp = converter.SourceComponents()
+		dstComp = converter.DestinationComponents()
+		useBatchConvert = srcComp > 0 && dstComp > 0
+	}
+	rowStartY, rowEndY := pixY0, pixY1
+	colStartX, colEndX := pixX0, pixX1
+	if mesh.Background != nil {
+		rowStartY, rowEndY = 0, options.Height
+		colStartX, colEndX = 0, options.Width
+	}
 	sampleRows := func(start, end int) error {
-		var colors map[[4]float64][4]float64
-		if !sameSpace {
-			colors = make(map[[4]float64][4]float64)
-		}
 		colorants := PrepareShadingColorants(pdfgo.Paint{Mesh: mesh}, space, options.SoftMask)
 		var sampler *pdfgo.MeshSampler
 		if colorants == nil {
 			sampler = mesh.NewSampler()
 		}
-		useFastPixel := directLinearPatch && colorants == nil && samples == 4
+		useFastPixel := linearFlags != nil && colorants == nil && samples == 4
 		components := mesh.Space.Components()
-		convertValues := func(values [4]float64) ([4]float64, error) {
-			if sameSpace || colorants != nil {
-				return values, nil
+		var batchSrc []float64
+		var batchDst []float64
+		var batchIdx []int
+		var batchWeight []float64
+		batchEnabled := useBatchConvert && colorants == nil
+		if batchEnabled {
+			capPixels := max(1, colEndX-colStartX)
+			batchSrc = make([]float64, 0, capPixels*srcComp)
+			batchDst = make([]float64, 0, capPixels*dstComp)
+			batchIdx = make([]int, 0, capPixels)
+			batchWeight = make([]float64, 0, capPixels)
+		}
+		flushBatch := func() error {
+			if len(batchIdx) == 0 {
+				return nil
 			}
-			if cached, ok := colors[values]; ok {
-				return cached, nil
+			n := len(batchIdx)
+			if cap(batchDst) < n*dstComp {
+				batchDst = make([]float64, n*dstComp)
+			} else {
+				batchDst = batchDst[:n*dstComp]
 			}
-			source := values
-			converted, err := converter.Convert(values[:components])
-			if err != nil {
-				return [4]float64{}, err
+			if err := converter.ConvertSlice(batchDst, batchSrc); err != nil {
+				return err
 			}
-			if len(colors) == 2*CompositeTileSize {
-				clear(colors)
+			for i, pIdx := range batchIdx {
+				wt := batchWeight[i]
+				off := i * dstComp
+				px := &pixels[pIdx]
+				for ch := range dstComp {
+					px.Values[ch] += batchDst[off+ch] * wt
+				}
+				px.Shape += wt
 			}
-			colors[source] = converted
-			return converted, nil
+			batchSrc = batchSrc[:0]
+			batchIdx = batchIdx[:0]
+			batchWeight = batchWeight[:0]
+			return nil
 		}
 		for py := start; py < end; py++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			y0 := py * samples
+			inGridY := py >= pixY0 && py < pixY1
+			y0 := (py - pixY0) * samples
 			pixRowOff := py * options.Width
-			for px := 0; px < options.Width; px++ {
-				x0 := px * samples
-				if useFastPixel {
-					r0 := y0*w + x0
-					r1 := r0 + w
-					r2 := r1 + w
-					r3 := r2 + w
+			for px := colStartX; px < colEndX; px++ {
+				inGrid := inGridY && px >= pixX0 && px < pixX1
+				if !inGrid {
+					if mesh.Background == nil {
+						continue
+					}
+					if mesh.Bounds == nil {
+						pixels[pixRowOff+px] = ShadingPixel{Values: [4]float64{background[0] * 16, background[1] * 16, background[2] * 16, background[3] * 16}, Shape: 16}
+						continue
+					}
+				}
+				if useFastPixel && inGrid {
+					x0 := (px - pixX0) * samples
+					r0 := y0*gw + x0
+					r1 := r0 + gw
+					r2 := r1 + gw
+					r3 := r2 + gw
 					p0 := grid[r0].patch
 					if p0 == 0 && mesh.Background == nil &&
 						grid[r0+1].patch == 0 && grid[r0+2].patch == 0 && grid[r0+3].patch == 0 &&
@@ -470,7 +820,7 @@ func sampleMeshGrid(ctx context.Context, mesh *pdfgo.MeshGradient, grid []meshSa
 						grid[r3].patch == 0 && grid[r3+1].patch == 0 && grid[r3+2].patch == 0 && grid[r3+3].patch == 0 {
 						continue
 					}
-					if p0 > 0 && p0 <= len(mesh.Patches) &&
+					if p0 > 0 && p0 <= len(linearFlags) && linearFlags[p0-1] &&
 						grid[r0+1].patch == p0 && grid[r0+2].patch == p0 && grid[r0+3].patch == p0 &&
 						grid[r1].patch == p0 && grid[r1+1].patch == p0 && grid[r1+2].patch == p0 && grid[r1+3].patch == p0 &&
 						grid[r2].patch == p0 && grid[r2+1].patch == p0 && grid[r2+2].patch == p0 && grid[r2+3].patch == p0 &&
@@ -487,83 +837,129 @@ func sampleMeshGrid(ctx context.Context, mesh *pdfgo.MeshGradient, grid []meshSa
 						if err != nil {
 							return err
 						}
-						values, err = convertValues(values)
-						if err != nil {
-							return err
+						if sameSpace {
+							pixels[pixRowOff+px] = ShadingPixel{Values: [4]float64{values[0] * 16, values[1] * 16, values[2] * 16, values[3] * 16}, Shape: 16}
+						} else if batchEnabled {
+							batchSrc = append(batchSrc, values[:srcComp]...)
+							batchIdx = append(batchIdx, pixRowOff+px)
+							batchWeight = append(batchWeight, 16)
+						} else {
+							values, err = converter.Convert(values[:components])
+							if err != nil {
+								return err
+							}
+							pixels[pixRowOff+px] = ShadingPixel{Values: [4]float64{values[0] * 16, values[1] * 16, values[2] * 16, values[3] * 16}, Shape: 16}
 						}
-						pixels[pixRowOff+px] = ShadingPixel{Values: [4]float64{values[0] * 16, values[1] * 16, values[2] * 16, values[3] * 16}, Shape: 16}
 						continue
 					}
 				}
 				pixel := &pixels[pixRowOff+px]
-				for sy := y0; sy < y0+samples; sy++ {
-					rowOff := sy * w
-					for sx := x0; sx < x0+samples; sx++ {
+				for syLocal := range samples {
+					syAbs := py*samples + syLocal
+					rowOff := (y0 + syLocal) * gw
+					for sxLocal := range samples {
+						sxAbs := px*samples + sxLocal
 						if box := mesh.Bounds; box != nil {
-							point := inverse.Apply(pdfgo.Point{X: options.Origin.X + (float64(sx)+.5)/scale, Y: options.Origin.Y + (float64(sy)+.5)/scale})
+							point := inverse.Apply(pdfgo.Point{X: options.Origin.X + (float64(sxAbs)+.5)/scale, Y: options.Origin.Y + (float64(syAbs)+.5)/scale})
 							if point.X < box.XMin || point.X > box.XMax || point.Y < box.YMin || point.Y > box.YMax {
 								continue
 							}
 						}
-						sample := grid[rowOff+sx]
+						var sample meshSample
+						if inGrid {
+							sample = grid[rowOff+(px-pixX0)*samples+sxLocal]
+						}
 						if sample.patch == 0 && mesh.Background == nil {
 							continue
 						}
-						values := background
-						if sample.patch != 0 {
-							var err error
-							if colorants != nil {
-								values, err = colorants.MeshAt(sample.patch-1, sample.u, sample.v)
-							} else {
-								values, err = sampler.ValuesAt(sample.patch-1, sample.u, sample.v)
+						if sample.patch == 0 {
+							for i, value := range background {
+								pixel.Values[i] += value
 							}
+							pixel.Shape++
+							continue
+						}
+						var values [4]float64
+						var err error
+						if colorants != nil {
+							values, err = colorants.MeshAt(sample.patch-1, sample.u, sample.v)
+						} else {
+							values, err = sampler.ValuesAt(sample.patch-1, sample.u, sample.v)
+						}
+						if err != nil {
+							return err
+						}
+						if sameSpace || colorants != nil {
+							for i, value := range values {
+								pixel.Values[i] += value
+							}
+							pixel.Shape++
+						} else if batchEnabled {
+							batchSrc = append(batchSrc, values[:srcComp]...)
+							batchIdx = append(batchIdx, pixRowOff+px)
+							batchWeight = append(batchWeight, 1)
+						} else {
+							values, err = converter.Convert(values[:components])
 							if err != nil {
 								return err
 							}
-							values, err = convertValues(values)
-							if err != nil {
-								return err
+							for i, value := range values {
+								pixel.Values[i] += value
 							}
+							pixel.Shape++
 						}
-						for i, value := range values {
-							pixel.Values[i] += value
-						}
-						pixel.Shape++
 					}
+				}
+			}
+			if batchEnabled {
+				if err := flushBatch(); err != nil {
+					return err
 				}
 			}
 		}
 		return ctx.Err()
 	}
-	workers := min(max(1, options.Workers), max(1, options.Height/32))
+	activeRows := rowEndY - rowStartY
+	workers := min(max(1, options.Workers), max(1, activeRows/32))
+	if activeRows <= 0 {
+		return pixels, nil
+	}
 	if workers == 1 {
-		if err := sampleRows(0, options.Height); err != nil {
+		if err := sampleRows(rowStartY, rowEndY); err != nil {
 			return nil, err
 		}
 	} else {
 		var group sync.WaitGroup
-		errors := make([]error, workers)
+		errs := make([]error, workers)
 		for worker := range workers {
+			s := rowStartY + worker*activeRows/workers
+			e := rowStartY + (worker+1)*activeRows/workers
 			group.Go(func() {
-				errors[worker] = sampleRows(worker*options.Height/workers, (worker+1)*options.Height/workers)
+				errs[worker] = sampleRows(s, e)
 			})
 		}
 		group.Wait()
-		for _, err := range errors {
+		for _, err := range errs {
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
-	for i := range pixels {
-		pixel := &pixels[i]
-		if pixel.Shape == 0 {
-			continue
+	invSamples2 := 1.0 / float64(samples*samples)
+	for py := rowStartY; py < rowEndY; py++ {
+		off := py * options.Width
+		for px := colStartX; px < colEndX; px++ {
+			pixel := &pixels[off+px]
+			if pixel.Shape == 0 {
+				continue
+			}
+			inv := 1.0 / pixel.Shape
+			pixel.Values[0] *= inv
+			pixel.Values[1] *= inv
+			pixel.Values[2] *= inv
+			pixel.Values[3] *= inv
+			pixel.Shape *= invSamples2
 		}
-		for j := range pixel.Values {
-			pixel.Values[j] /= pixel.Shape
-		}
-		pixel.Shape /= float64(samples * samples)
 	}
 	return pixels, nil
 }

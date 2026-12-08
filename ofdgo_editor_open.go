@@ -159,7 +159,7 @@ type editorMaxIDChunkResult struct {
 // 返回: bool 是否应跳过XML标识扫描
 func isNonXMLPackageFile(name string) bool {
 	switch strings.ToLower(path.Ext(name)) {
-	case ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".jb2", ".jbig2", ".jp2", ".jpx", ".gif", ".webp",
+	case ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".jb2", ".jbig2", ".jp2", ".j2k", ".jpx", ".jxr", ".wdp", ".hdp", ".jxl", ".gif", ".webp",
 		".ttf", ".otf", ".ttc", ".otc", ".cff", ".woff", ".woff2", ".icc", ".icm",
 		".mp3", ".wav", ".mp4", ".esl", ".ses", ".dat", ".bin":
 		return true

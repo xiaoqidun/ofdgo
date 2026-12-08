@@ -25,6 +25,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/xiaoqidun/jxlgo"
 	"github.com/xiaoqidun/jxrgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
@@ -139,6 +140,101 @@ func encodeJXRForOFDWithInfo(ctx context.Context, data []byte, decoded image.Ima
 		}
 	}
 	return pngBytes, "png", decoded, jxrInfo, bounds, ctx.Err()
+}
+
+// encodeJXLForOFD 解码静态JPEG XL并转为符合GB/T 33190标准的JBIG2或带物理密度的PNG编码
+// 入参: ctx 取消Context, data JPEG XL编码数据, decoded 已解码像素，可为nil
+// 返回: []byte 标准图像编码, string 标准格式名png或jbig2, image.Image 已解码像素, image.Point 像素尺寸, error 解码或编码错误
+func encodeJXLForOFD(ctx context.Context, data []byte, decoded image.Image) ([]byte, string, image.Image, image.Point, error) {
+	encoded, format, img, _, bounds, err := encodeJXLForOFDWithInfo(ctx, data, decoded)
+	return encoded, format, img, bounds, err
+}
+
+// encodeJXLForOFDWithInfo 单次零拷贝解码静态JPEG XL并转为JBIG2或带物理密度的PNG，同时返回元数据
+// 入参: ctx 取消Context, data JPEG XL编码数据, decoded 已解码像素，可为nil
+// 返回: []byte 标准图像编码, string 标准格式名, image.Image 已解码像素, jxlgo.Info 图像元数据, image.Point 像素尺寸, error 解码或编码错误
+func encodeJXLForOFDWithInfo(ctx context.Context, data []byte, decoded image.Image) ([]byte, string, image.Image, jxlgo.Info, image.Point, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+	}
+	var jxlInfo jxlgo.Info
+	hasInfo := false
+	if decoded == nil {
+		var err error
+		decoded, jxlInfo, err = baseimage.DecodeJXLWithInfoContext(ctx, data, 0, func(jxlgo.Diagnostic) {})
+		if err != nil {
+			return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+		}
+		hasInfo = true
+	} else if info, err := baseimage.DecodeJXLInfoContext(ctx, data); err == nil {
+		jxlInfo = info
+		hasInfo = true
+	}
+	if hasInfo {
+		if err := baseimage.ValidateStaticJXL(jxlInfo); err != nil {
+			return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+		}
+	}
+	bounds := decoded.Bounds().Size()
+	if bounds.X <= 0 || bounds.Y <= 0 {
+		return nil, "", nil, jxlgo.Info{}, image.Point{}, fmt.Errorf("invalid JPEG XL dimensions")
+	}
+	var encoded bytes.Buffer
+	if err := pdfgo.EncodePNG(ctx, &encoded, decoded); err != nil {
+		return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+	}
+	pngBytes := encoded.Bytes()
+	if uint64(bounds.X)*uint64(bounds.Y) <= 64<<20 {
+		compact, err := editorBinaryImage(ctx, pngBytes, decoded)
+		if err != nil {
+			return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+		}
+		if compact != nil {
+			return compact, "jbig2", decoded, jxlInfo, bounds, ctx.Err()
+		}
+	}
+	if hasInfo {
+		if xdpi, ydpi, ok := baseimage.JXLPageDensity(jxlInfo, 96); ok && xdpi > 0 && ydpi > 0 && finite(xdpi) && finite(ydpi) {
+			density := baseimage.Density{X: xdpi / 0.0254, Y: ydpi / 0.0254, Unit: 1}
+			if withDensity, ok := baseimage.WithPNGDensity(pngBytes, density); ok {
+				pngBytes = withDensity
+			}
+		}
+	}
+	return pngBytes, "png", decoded, jxlInfo, bounds, ctx.Err()
+}
+
+// encodeNonStandardImageForOFD 将非OFD标准格式图像统一转为无损PNG或JBIG2，避免其他阅读器无法显示
+// 入参: ctx 取消Context, data 原始图像字节, actual 探测格式, decoded 已解码像素
+// 返回: []byte 标准图像编码, string 标准格式名png或jbig2, error 编码或取消错误
+func encodeNonStandardImageForOFD(ctx context.Context, data []byte, actual string, decoded image.Image) ([]byte, string, error) {
+	if actual == "jxr" || baseimage.IsJXR(data) {
+		converted, convertedFormat, _, _, err := encodeJXRForOFD(ctx, data, decoded)
+		return converted, convertedFormat, err
+	}
+	if actual == "jxl" || baseimage.IsJXL(data) {
+		converted, convertedFormat, _, _, err := encodeJXLForOFD(ctx, data, decoded)
+		return converted, convertedFormat, err
+	}
+	bounds := decoded.Bounds().Size()
+	if bounds.X <= 0 || bounds.Y <= 0 {
+		return nil, "", fmt.Errorf("invalid image dimensions")
+	}
+	var encoded bytes.Buffer
+	if err := pdfgo.EncodePNG(ctx, &encoded, decoded); err != nil {
+		return nil, "", err
+	}
+	pngBytes := encoded.Bytes()
+	if uint64(bounds.X)*uint64(bounds.Y) <= 64<<20 {
+		compact, err := editorBinaryImage(ctx, pngBytes, decoded)
+		if err != nil {
+			return nil, "", err
+		}
+		if compact != nil {
+			return compact, "jbig2", ctx.Err()
+		}
+	}
+	return pngBytes, "png", ctx.Err()
 }
 
 // RenderImagePreview 输出最长边不超过size像素的PNG预览，并返回建页物理尺寸
@@ -271,12 +367,32 @@ func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions
 		}
 		return editorPreparedImage{checksum: checksum, info: info, data: converted, format: convertedFormat}, nil
 	}
+	if baseimage.IsJXL(data) {
+		converted, convertedFormat, _, jxlInfo, bounds, err := encodeJXLForOFDWithInfo(ctx, data, nil)
+		if err != nil {
+			return editorPreparedImage{}, err
+		}
+		fallbackDPI := options.DPI
+		if fallbackDPI <= 0 {
+			fallbackDPI = 96
+		}
+		xdpi, ydpi, _ := baseimage.JXLPageDensity(jxlInfo, fallbackDPI)
+		info = editorImagePageInfo{format: "jxl", payload: converted, payloadFormat: convertedFormat, size: bounds, metadata: baseimage.PageInfo{XDPI: xdpi, YDPI: ydpi, Orientation: 1}}
+		if mu != nil {
+			mu.Lock()
+			verified[checksum] = info
+			mu.Unlock()
+		} else {
+			verified[checksum] = info
+		}
+		return editorPreparedImage{checksum: checksum, info: info, data: converted, format: convertedFormat}, nil
+	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return editorPreparedImage{}, err
 	}
 	if format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" {
-		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2 and JPEG XR images are supported")
+		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2, JPEG XR and JPEG XL images are supported")
 	}
 	if config.Width <= 0 || config.Height <= 0 {
 		return editorPreparedImage{}, fmt.Errorf("invalid image dimensions")
@@ -778,7 +894,7 @@ func imagePageOrientation(orientation int, w, h float64) Matrix {
 	}
 }
 
-// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2或JPEG XR逐张建页并插入指定位置，一次操作计入一条撤销记录
+// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XR或JPEG XL逐张建页并插入指定位置，一次操作计入一条撤销记录
 // 保留像素及透明度，方向通过对象变换实现，不重新采样；图片压缩沿用AddImage规则
 // 同一批次的相同图片复用校验及元数据，不额外保留像素数据
 // 失败或取消时不修改文档

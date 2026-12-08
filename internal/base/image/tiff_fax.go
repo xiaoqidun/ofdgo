@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"math/bits"
 
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -112,7 +111,8 @@ func decodeTIFFFax(ctx context.Context, data []byte, layout TIFFLayout) (image.I
 	if blocks != uint64(order.Uint32(locations[4:])) || blocks != uint64(order.Uint32(lengths[4:])) {
 		return nil, fmt.Errorf("invalid TIFF fax block count")
 	}
-	result := &tiffFaxImage{bounds: image.Rect(0, 0, layout.Width, layout.Height), width: int(width), height: int(height), across: int(across)}
+	result := &tiffFaxImage{bounds: image.Rect(0, 0, layout.Width, layout.Height), width: int(width), height: int(height), across: int(across), blocks: make([]image.Image, 0, blocks)}
+	var reverseBuf []byte
 	for i := uint64(0); i < blocks; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -127,14 +127,17 @@ func decodeTIFFFax(ctx context.Context, data []byte, layout TIFFLayout) (image.I
 		}
 		encoded := data[uint64(at) : uint64(at)+uint64(size)]
 		if layout.fillOrder == 2 {
-			reversed := make([]byte, len(encoded))
+			if cap(reverseBuf) < len(encoded) {
+				reverseBuf = make([]byte, len(encoded))
+			}
+			reversed := reverseBuf[:len(encoded)]
 			for start := 0; start < len(encoded); {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				end := start + min(32768, len(encoded)-start)
 				for j := start; j < end; j++ {
-					reversed[j] = bits.Reverse8(encoded[j])
+					reversed[j] = bitReverseTable[encoded[j]]
 				}
 				start = end
 			}
@@ -196,9 +199,27 @@ func (s *tiffFaxImage) ColorModel() color.Model { return color.GrayModel }
 // 入参: x 横向像素坐标, y 纵向像素坐标
 // 返回: color.Color 像素颜色
 func (s *tiffFaxImage) At(x, y int) color.Color {
+	return s.GrayAt(x, y)
+}
+
+// GrayAt 直接读取所属条带或瓦片中的灰度像素，避免逐像素接口装箱
+// 入参: x 横向像素坐标, y 纵向像素坐标
+// 返回: color.Gray 灰度像素
+func (s *tiffFaxImage) GrayAt(x, y int) color.Gray {
 	if !image.Pt(x, y).In(s.bounds) {
 		return color.Gray{}
 	}
 	block := s.blocks[(y/s.height)*s.across+x/s.width]
-	return block.At(x%s.width, y%s.height)
+	bx, by := x%s.width, y%s.height
+	switch b := block.(type) {
+	case *image.Gray:
+		return b.GrayAt(bx, by)
+	case interface{ GrayAt(int, int) color.Gray }:
+		return b.GrayAt(bx, by)
+	case image.RGBA64Image:
+		r, g, bl, _ := b.RGBA64At(bx, by).RGBA()
+		return color.Gray{Y: uint8((19595*r + 38470*g + 7471*bl + 1<<15) >> 24)}
+	default:
+		return color.GrayModel.Convert(block.At(bx, by)).(color.Gray)
+	}
 }

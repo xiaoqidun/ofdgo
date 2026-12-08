@@ -21,14 +21,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
-	"image/jpeg"
 	"math"
 
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
-	xdraw "golang.org/x/image/draw"
 )
 
 // emitImage 将图片输出为精确定位的XPS ImageBrush Path元素，保留原图直通与独立几何裁剪
@@ -141,9 +139,11 @@ func (s *xpsStreamSession) addImage(ctx context.Context, img image.Image, placed
 		targetW := int(math.Round(widthMM * float64(s.compression.ImageDPI()) / 25.4))
 		targetH := int(math.Round(heightMM * float64(s.compression.ImageDPI()) / 25.4))
 		if targetW > 0 && targetH > 0 && (targetW < w || targetH < h) {
-			dst := image.NewNRGBA(image.Rect(0, 0, min(w, targetW), min(h, targetH)))
-			xdraw.CatmullRom.Scale(dst, dst.Bounds(), pixels, pixels.Bounds(), xdraw.Src, nil)
-			pixels = dst
+			resized, rErr := gfxgo.ResizeImageContext(ctx, pixels, min(w, targetW), min(h, targetH), gfxgo.FilterBicubic)
+			if rErr != nil {
+				return xpsExportImage{}, rErr
+			}
+			pixels = resized
 		}
 	}
 	return s.addGoImage(ctx, pixels)
@@ -192,6 +192,9 @@ func xpsPNGEffectiveDPI(data []byte) (float64, float64, bool) {
 			return 0, 0, false
 		}
 		kind := string(data[offset+4 : offset+8])
+		if kind == "acTL" {
+			return 0, 0, false
+		}
 		payload := data[offset+8 : offset+8+int(n)]
 		if kind == "pHYs" {
 			if len(payload) != 9 {
@@ -461,12 +464,13 @@ func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xps
 	b := img.Bounds()
 	fw, fh := float64(b.Dx()), float64(b.Dy())
 	var buf bytes.Buffer
-	if s.compression.Mode == CompressionLossy && pdfImageOpaque(img) {
+	opaque := pdfImageOpaque(img)
+	if s.compression.Mode == CompressionLossy && opaque {
 		quality := s.compression.ImageQuality()
 		if quality <= 0 {
 			quality = 85
 		}
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err == nil {
+		if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: quality, OptimizeCoding: true}); err == nil {
 			return s.addRawImage(ctx, buf.Bytes(), fw, fh)
 		}
 		buf.Reset()
@@ -475,7 +479,7 @@ func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xps
 	if s.compression.Mode == CompressionLossless {
 		level = 6
 	}
-	if err := gfxgo.EncodePNGContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: level, Workers: 1, Encoder: s.pngEncoder}); err != nil {
+	if err := gfxgo.EncodePNGContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: level, Workers: 1, Encoder: s.pngEncoder, KnownOpaque: opaque}); err != nil {
 		return xpsExportImage{}, err
 	}
 	return s.addRawImage(ctx, buf.Bytes(), fw, fh)

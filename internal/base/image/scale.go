@@ -15,8 +15,11 @@
 package image
 
 import (
+	"context"
 	"image"
 	"math"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // UseNearestNeighbor 判断当前图像绘制是否应采用最近邻放大采样
@@ -34,4 +37,15 @@ func UseNearestNeighbor(b image.Rectangle, m [6]float64, interpolate *bool) bool
 		return sx >= 1 && sy >= 1 && (sx > 1 || sy > 1)
 	}
 	return b.Dx() <= 8 && b.Dy() <= 8 && sx >= 4 && sy >= 4
+}
+
+// ResizeImageContext 复用gfxgo高精度缩放器将图像缩放至目标尺寸并响应Context取消
+// 入参: ctx 取消Context, src 源图像, dstW 目标宽度, dstH 目标高度, nearest 是否采用最近邻过滤
+// 返回: *image.RGBA 缩放结果图像, error 参数或取消错误
+func ResizeImageContext(ctx context.Context, src image.Image, dstW, dstH int, nearest bool) (*image.RGBA, error) {
+	filter := gfxgo.FilterBicubic
+	if nearest {
+		filter = gfxgo.FilterNearest
+	}
+	return gfxgo.ResizeImageContext(ctx, src, dstW, dstH, filter)
 }

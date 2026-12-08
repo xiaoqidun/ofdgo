@@ -21,12 +21,16 @@ import (
 	"encoding/binary"
 	"image"
 	"io"
+	"sync"
 
 	"github.com/xiaoqidun/jbig2"
 )
 
 // pngBinaryProbeLimit 限制黑白检查读取的压缩数据与块头总量
 const pngBinaryProbeLimit = 4 << 20
+
+// pngBinaryZlibPool 复用PNG黑白探测所需的zlib解压器，避免频繁分配32KB滑动窗口
+var pngBinaryZlibPool sync.Pool
 
 // pngBinaryProbe 按需读取连续的IDAT块，不复制压缩数据
 type pngBinaryProbe struct {
@@ -43,6 +47,9 @@ func editorBinaryImage(ctx context.Context, data []byte, img image.Image) ([]byt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if img != nil && imageDefinitelyNonBinary(img) {
+		return nil, ctx.Err()
+	}
 	if !pngBinarySource(ctx, data) {
 		return nil, ctx.Err()
 	}
@@ -55,6 +62,9 @@ func editorBinaryImage(ctx context.Context, data []byte, img image.Image) ([]byt
 		if err != nil {
 			return nil, ctx.Err()
 		}
+		if imageDefinitelyNonBinary(img) {
+			return nil, ctx.Err()
+		}
 	}
 	var output bytes.Buffer
 	if err := jbig2.EncodeContext(ctx, &output, img, &jbig2.Options{MaxPageBytes: uint64(len(data))}); err != nil || output.Len() >= len(data) {
@@ -64,6 +74,73 @@ func editorBinaryImage(ctx context.Context, data []byte, img image.Image) ([]byt
 		return nil, err
 	}
 	return output.Bytes(), nil
+}
+
+// imageDefinitelyNonBinary 快速采样已解码图像的首尾行，确认存在灰阶、彩色或半透明像素时立即早退
+// 入参: img 已解码图像
+// 返回: bool 是否确定非纯不透明黑白图像
+func imageDefinitelyNonBinary(img image.Image) bool {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	checkRows := min(h, 4)
+	switch src := img.(type) {
+	case *image.NRGBA:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				off := row + x*4
+				r, g, bl, a := src.Pix[off], src.Pix[off+1], src.Pix[off+2], src.Pix[off+3]
+				if a != 255 || r != g || r != bl || (r != 0 && r != 255) {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.RGBA:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				off := row + x*4
+				r, g, bl, a := src.Pix[off], src.Pix[off+1], src.Pix[off+2], src.Pix[off+3]
+				if a != 255 || r != g || r != bl || (r != 0 && r != 255) {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.Gray:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				v := src.Pix[row+x]
+				if v != 0 && v != 255 {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.NRGBA64:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				off := row + x*8
+				if src.Pix[off+6] != 255 || src.Pix[off+7] != 255 {
+					return true
+				}
+				v := src.Pix[off]
+				if (v != 0 && v != 255) || src.Pix[off+1] != v || src.Pix[off+2] != v || src.Pix[off+3] != v || src.Pix[off+4] != v || src.Pix[off+5] != v {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.YCbCr:
+		return true
+	}
+	return false
 }
 
 // pngBinarySource 检查PNG是否仅含图像与透明度数据，避免转为JBIG2时丢失附加信息
@@ -140,11 +217,23 @@ func pngNonBinaryImage(ctx context.Context, data []byte) bool {
 		probe.data = probe.data[int(length):]
 		probe.remaining -= int(length)
 	}
-	stream, err := zlib.NewReader(&probe)
-	if err != nil {
-		return false
+	var stream io.ReadCloser
+	if pooled := pngBinaryZlibPool.Get(); pooled != nil {
+		if resetter, ok := pooled.(zlib.Resetter); ok && resetter.Reset(&probe, nil) == nil {
+			stream = pooled.(io.ReadCloser)
+		}
 	}
-	defer stream.Close()
+	if stream == nil {
+		var err error
+		stream, err = zlib.NewReader(&probe)
+		if err != nil {
+			return false
+		}
+	}
+	defer func() {
+		_ = stream.Close()
+		pngBinaryZlibPool.Put(stream)
+	}()
 	row := make([]byte, int(size)+1)
 	previous := make([]byte, int(size))
 	rows := min(int64(height), 64, (1<<20)/int64(len(row)))

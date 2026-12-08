@@ -895,33 +895,46 @@ func (area *PageArea) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error
 	})
 }
 
-// UnmarshalXML 读取标准页面引用，忽略外部扩展中的同名条目
+// UnmarshalXML 读取标准页面引用，采用无反射Token循环提取ID与BaseLoc加速十万级页面列表解析
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解析错误
 func (pages *Pages) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	*pages = Pages{}
-	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		if node.Name.Local != "Page" {
-			return d.Skip()
-		}
-		var page Page
-		for _, attr := range node.Attr {
-			if attr.Name.Space != "" {
-				continue
-			}
-			switch attr.Name.Local {
-			case "ID":
-				page.ID = attr.Value
-			case "BaseLoc":
-				page.BaseLoc = attr.Value
-			}
-		}
-		if err := d.Skip(); err != nil {
+	for {
+		token, err := d.Token()
+		if err != nil {
 			return err
 		}
-		pages.Page = append(pages.Page, page)
-		return nil
-	})
+		switch node := token.(type) {
+		case xml.StartElement:
+			if node.Name.Local != "Page" || !ofdXMLChild(start.Name, node.Name) {
+				if err := d.Skip(); err != nil {
+					return err
+				}
+				continue
+			}
+			var page Page
+			for _, attr := range node.Attr {
+				if attr.Name.Space != "" {
+					continue
+				}
+				switch attr.Name.Local {
+				case "ID":
+					page.ID = attr.Value
+				case "BaseLoc":
+					page.BaseLoc = attr.Value
+				}
+			}
+			if err := d.Skip(); err != nil {
+				return err
+			}
+			pages.Page = append(pages.Page, page)
+		case xml.EndElement:
+			if node.Name == start.Name {
+				return nil
+			}
+		}
+	}
 }
 
 // UnmarshalXML 读取OFD书签列表，跳过外部同名条目

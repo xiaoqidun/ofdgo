@@ -47,7 +47,22 @@ type xpsPageRenderer struct {
 	patternPage       *Matrix
 	patternReferences map[*Pattern]bool
 	glyphBounds       map[xpsGlyphBoundsKey]Box
+	pendingGlyphs     *xpsPendingGlyphRun
 	text              PageText
+}
+
+// xpsPendingGlyphRun 暂存同容器同样式相邻文本行以便按ECMA-388 Indices标准合批为单个Glyphs元素
+type xpsPendingGlyphRun struct {
+	font      *xpsExportFont
+	emSizeXPS float64
+	fill      color.NRGBA
+	fauxBold  bool
+	hasLin    bool
+	hasText   bool
+	xpsLin    xpsgo.Matrix
+	invLin    xpsgo.Matrix
+	glyphs    []xpsPositionedGlyph
+	clusters  []xpsPositionedCluster
 }
 
 // xpsPositionedGlyph 保存单个已定位字形的编号与双坐标系坐标
@@ -100,21 +115,29 @@ func (r *xpsPageRenderer) renderPage(page *PageContent, fillWhite bool) error {
 	if err := r.renderer.WalkPageContext(r.ctx, page, r); err != nil {
 		return err
 	}
+	r.flushPendingGlyphs()
 	if r.renderer.OnPageText != nil {
 		r.renderer.OnPageText(page, &r.text)
 	}
 	return nil
 }
 
-// appendElement 将XPS元素追加到当前隔离组或页面根节点
+// appendElementRaw 直接向当前隔离组或页面根节点追加元素，不触发待合批字形刷新
 // 入参: elem 待追加的视觉元素
-func (r *xpsPageRenderer) appendElement(elem xpsgo.Element) {
+func (r *xpsPageRenderer) appendElementRaw(elem xpsgo.Element) {
 	if len(r.groupStack) > 0 {
 		top := r.groupStack[len(r.groupStack)-1]
 		top.Elements = append(top.Elements, elem)
 		return
 	}
 	r.page.Elements = append(r.page.Elements, elem)
+}
+
+// appendElement 先刷新待合批字形再向当前隔离组或页面根节点追加元素，保证严格绘制顺序
+// 入参: elem 待追加的视觉元素
+func (r *xpsPageRenderer) appendElement(elem xpsgo.Element) {
+	r.flushPendingGlyphs()
+	r.appendElementRaw(elem)
 }
 
 // BeginTransparencyGroup 在XPS页面上压入带Opacity的隔离Canvas组，实现PageTransparencyGroups
@@ -124,20 +147,239 @@ func (r *xpsPageRenderer) BeginTransparencyGroup(alpha uint8) bool {
 	if r.session.sessionErr() != nil {
 		return false
 	}
+	r.flushPendingGlyphs()
 	group := xpsgo.NewCanvas()
 	if alpha < 255 {
 		group.Opacity = float64(alpha) / 255.0
 	}
-	r.appendElement(group)
+	r.appendElementRaw(group)
 	r.groupStack = append(r.groupStack, group)
 	return true
 }
 
 // EndTransparencyGroup 弹出当前透明隔离组，实现PageTransparencyGroups
 func (r *xpsPageRenderer) EndTransparencyGroup() {
+	r.flushPendingGlyphs()
 	if len(r.groupStack) > 0 {
 		r.groupStack = r.groupStack[:len(r.groupStack)-1]
 	}
+}
+
+// buildXPSTextGlyphsElement 将单段同行已定位字形簇构建为标准XPS Glyphs元素
+// 入参: ctx 取消Context, font 已注册字体, emSizeXPS DIP字号, fill 非预乘填充色, fauxBold 是否伪粗体, hasLin 是否有线性变换, xpsLin 线性矩阵, invLin 逆线性矩阵, allGlyphs 字形切片, run 字形簇切片
+// 返回: *xpsgo.Glyphs 构建完成的Glyphs元素, bool 是否成功构建, error 构建错误
+func buildXPSTextGlyphsElement(
+	ctx context.Context,
+	font *xpsExportFont,
+	emSizeXPS float64,
+	fill color.NRGBA,
+	fauxBold bool,
+	hasLin bool,
+	xpsLin, invLin xpsgo.Matrix,
+	allGlyphs []xpsPositionedGlyph,
+	run []xpsPositionedCluster,
+) (*xpsgo.Glyphs, bool, error) {
+	if len(run) == 0 {
+		return nil, true, nil
+	}
+	totalGlyphs := 0
+	hasAnyText := false
+	textsBuf := make([]string, len(run))
+	for i, cl := range run {
+		totalGlyphs += cl.end - cl.start
+		textsBuf[i] = cleanGlyphText(cl.text)
+		if textsBuf[i] != "" {
+			hasAnyText = true
+		}
+	}
+	if totalGlyphs == 0 {
+		return nil, true, nil
+	}
+	first := allGlyphs[run[0].start]
+	origin := xpsgo.Point{X: first.xpsX, Y: first.xpsY}
+	localXsBuf := make([]float64, 0, totalGlyphs)
+	for _, cl := range run {
+		for _, g := range allGlyphs[cl.start:cl.end] {
+			dx, dy := g.xpsX-origin.X, g.xpsY-origin.Y
+			if hasLin {
+				dx = invLin.A*dx + invLin.C*dy
+			}
+			localXsBuf = append(localXsBuf, dx)
+		}
+	}
+	clustersBuf := make([]xpsgo.GlyphBuildCluster, len(run))
+	itemsBuf := make([]xpsgo.GlyphBuildItem, totalGlyphs)
+	gIdx := 0
+	for ci, cl := range run {
+		txt := textsBuf[ci]
+		if hasAnyText && txt == "" {
+			txt = " "
+		}
+		itemStart := gIdx
+		for _, g := range allGlyphs[cl.start:cl.end] {
+			item := xpsgo.GlyphBuildItem{GlyphID: g.gid}
+			if gIdx+1 < totalGlyphs {
+				adv := (localXsBuf[gIdx+1] - localXsBuf[gIdx]) * 100.0 / emSizeXPS
+				if !finite(adv) || adv < -1e-4 {
+					return nil, false, nil
+				}
+				if adv < 0 {
+					adv = 0
+				}
+				item.AdvanceWidth = adv
+				item.HasAdvanceWidth = true
+			}
+			itemsBuf[gIdx] = item
+			gIdx++
+		}
+		clustersBuf[ci] = xpsgo.GlyphBuildCluster{Text: txt, Glyphs: itemsBuf[itemStart:gIdx]}
+	}
+	opts := &xpsgo.GlyphsBuildOptions{
+		Fill:                    xpsgo.SolidBrush(fill),
+		OmitDefaultAdvanceWidth: true,
+	}
+	if fauxBold {
+		opts.StyleSimulations = xpsgo.StyleSimulationBold
+	}
+	emitOrigin := origin
+	if hasLin {
+		emitOrigin = xpsgo.Point{}
+		mat := xpsgo.Matrix{A: xpsLin.A, B: xpsLin.B, C: xpsLin.C, D: xpsLin.D, E: origin.X, F: origin.Y}
+		opts.RenderTransform = &mat
+	}
+	gb := xpsgo.NewGlyphsBuilder(font.uri, font.resource, emSizeXPS)
+	glyphsElem, err := gb.BuildClusters(ctx, clustersBuf, emitOrigin, opts)
+	if err != nil || glyphsElem == nil {
+		return nil, false, err
+	}
+	return glyphsElem, true, nil
+}
+
+// flushPendingGlyphs 将暂存的合批文本行提交为单个XPS Glyphs元素并清空暂存状态
+func (r *xpsPageRenderer) flushPendingGlyphs() {
+	pending := r.pendingGlyphs
+	if pending == nil || len(pending.clusters) == 0 {
+		r.pendingGlyphs = nil
+		return
+	}
+	r.pendingGlyphs = nil
+	elem, ok, err := buildXPSTextGlyphsElement(
+		r.ctx,
+		pending.font,
+		pending.emSizeXPS,
+		pending.fill,
+		pending.fauxBold,
+		pending.hasLin,
+		pending.xpsLin,
+		pending.invLin,
+		pending.glyphs,
+		pending.clusters,
+	)
+	if !ok {
+		if err != nil {
+			r.session.recordErr(err)
+		} else if r.ctx.Err() != nil {
+			r.session.recordErr(r.ctx.Err())
+		} else {
+			r.session.recordErr(fmt.Errorf("failed to build XPS glyphs element"))
+		}
+		return
+	}
+	if elem != nil {
+		r.appendElementRaw(elem)
+	}
+}
+
+// xpsRunHasText 判断单段字形簇是否包含清洗后非空的可搜索原文
+// 入参: run 字形簇列表
+// 返回: bool 是否含有效文本
+func xpsRunHasText(run []xpsPositionedCluster) bool {
+	for _, cl := range run {
+		if cleanGlyphText(cl.text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// xpsRunCanBuildGlyphs 前置校验单段同行字形推进是否有限且单调非负，避免合批延迟阶段才发现不可构建
+// 入参: emSizeXPS DIP字号, hasLin 是否有线性变换, invLin 逆线性矩阵, allGlyphs 字形切片, run 字形簇切片
+// 返回: bool 是否满足单元素Glyphs前置构建约束
+func xpsRunCanBuildGlyphs(emSizeXPS float64, hasLin bool, invLin xpsgo.Matrix, allGlyphs []xpsPositionedGlyph, run []xpsPositionedCluster) bool {
+	if len(run) == 0 || !finite(emSizeXPS) || emSizeXPS <= 0 {
+		return false
+	}
+	var origin xpsgo.Point
+	var prevX float64
+	started := false
+	for _, cl := range run {
+		for _, g := range allGlyphs[cl.start:cl.end] {
+			if !started {
+				origin = xpsgo.Point{X: g.xpsX, Y: g.xpsY}
+				prevX = 0
+				started = true
+				continue
+			}
+			dx, dy := g.xpsX-origin.X, g.xpsY-origin.Y
+			if hasLin {
+				dx = invLin.A*dx + invLin.C*dy
+			}
+			adv := (dx - prevX) * 100.0 / emSizeXPS
+			if !finite(adv) || adv < -1e-4 {
+				return false
+			}
+			prevX = dx
+		}
+	}
+	return true
+}
+
+// canMergePendingGlyphRun 判断新文本行是否与当前暂存行样式、文本态一致且位于同一单调递增基线上
+// 入参: pending 当前暂存行, font 字体, emSizeXPS 字号, fill 非预乘色, fauxBold 伪粗体, hasLin 线性标志, runHasText 新行是否含原文, xpsLin 线性矩阵, first 新行首字形, lastNew 新行尾字形, addClusters 新增簇数, addGlyphs 新增字形数
+// 返回: bool 是否可安全合批
+func canMergePendingGlyphRun(
+	pending *xpsPendingGlyphRun,
+	font *xpsExportFont,
+	emSizeXPS float64,
+	fill color.NRGBA,
+	fauxBold bool,
+	hasLin bool,
+	runHasText bool,
+	xpsLin xpsgo.Matrix,
+	first, lastNew xpsPositionedGlyph,
+	addClusters, addGlyphs int,
+) bool {
+	if pending == nil || len(pending.glyphs) == 0 || len(pending.clusters) == 0 {
+		return false
+	}
+	if pending.font != font || pending.fill != fill || pending.fauxBold != fauxBold || pending.hasLin != hasLin || pending.hasText != runHasText {
+		return false
+	}
+	if math.Abs(pending.emSizeXPS-emSizeXPS) > 1e-6 {
+		return false
+	}
+	if hasLin && (math.Abs(pending.xpsLin.A-xpsLin.A) > 1e-6 || math.Abs(pending.xpsLin.B-xpsLin.B) > 1e-6 || math.Abs(pending.xpsLin.C-xpsLin.C) > 1e-6 || math.Abs(pending.xpsLin.D-xpsLin.D) > 1e-6) {
+		return false
+	}
+	if len(pending.clusters)+addClusters > 4096 || len(pending.glyphs)+addGlyphs > 4096 {
+		return false
+	}
+	last := pending.glyphs[len(pending.glyphs)-1]
+	dx, dy := first.xpsX-last.xpsX, first.xpsY-last.xpsY
+	if hasLin {
+		dx, dy = pending.invLin.A*dx+pending.invLin.C*dy, pending.invLin.B*dx+pending.invLin.D*dy
+	}
+	if math.Abs(dy) > 1e-2 || dx < 0 || dx > emSizeXPS*12 {
+		return false
+	}
+	origin := pending.glyphs[0]
+	dx0, dy0 := first.xpsX-origin.xpsX, first.xpsY-origin.xpsY
+	dx1, dy1 := lastNew.xpsX-origin.xpsX, lastNew.xpsY-origin.xpsY
+	if hasLin {
+		dx0, dy0 = pending.invLin.A*dx0+pending.invLin.C*dy0, pending.invLin.B*dx0+pending.invLin.D*dy0
+		dx1, dy1 = pending.invLin.A*dx1+pending.invLin.C*dy1, pending.invLin.B*dx1+pending.invLin.D*dy1
+	}
+	return math.Abs(dy0) <= 1e-2 && dx0 >= 0 && math.Abs(dy1) <= 1e-2 && dx1 >= dx0
 }
 
 // DrawObject 将单个OFD图形对象按类型分发写入XPS页面，实现PageVisitor
@@ -430,8 +672,8 @@ func (r *xpsPageRenderer) buildClipGeometry(clip *GeometryPath, targetBounds Box
 	}
 	if rect, ok := geometryRectangleBounds(*clip); ok {
 		if targetBounds.W >= 0 && targetBounds.H >= 0 &&
-			targetBounds.X >= rect.X-1e-6 && targetBounds.Y >= rect.Y-1e-6 &&
-			targetBounds.X+targetBounds.W <= rect.X+rect.W+1e-6 && targetBounds.Y+targetBounds.H <= rect.Y+rect.H+1e-6 {
+			targetBounds.X >= rect.X-1e-5 && targetBounds.Y >= rect.Y-1e-5 &&
+			targetBounds.X+targetBounds.W <= rect.X+rect.W+1e-5 && targetBounds.Y+targetBounds.H <= rect.Y+rect.H+1e-5 {
 			return nil, false, nil
 		}
 	}
@@ -1413,13 +1655,11 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			return false
 		}
 	}
-	var elements []xpsgo.Element
 	var allGlyphs []xpsPositionedGlyph
-	var textsBuf []string
-	var localXsBuf []float64
-	var clustersBuf []xpsgo.GlyphBuildCluster
-	var itemsBuf []xpsgo.GlyphBuildItem
-	var runBuf []xpsPositionedCluster
+	var runs [][]xpsPositionedCluster
+	var run []xpsPositionedCluster
+	var lastGlyph xpsPositionedGlyph
+	hasLast := false
 	sameRun := func(prev, cur xpsPositionedGlyph) bool {
 		dx, dy := cur.xpsX-prev.xpsX, cur.xpsY-prev.xpsY
 		if hasLin {
@@ -1427,101 +1667,13 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		}
 		return math.Abs(dy) <= 1e-2 && dx >= 0
 	}
-	flushRun := func(run []xpsPositionedCluster) bool {
+	commitRun := func() {
 		if len(run) == 0 {
-			return true
+			return
 		}
-		totalGlyphs := 0
-		hasAnyText := false
-		if cap(textsBuf) < len(run) {
-			textsBuf = make([]string, len(run))
-		} else {
-			textsBuf = textsBuf[:len(run)]
-		}
-		for i, cl := range run {
-			totalGlyphs += cl.end - cl.start
-			textsBuf[i] = cleanGlyphText(cl.text)
-			if textsBuf[i] != "" {
-				hasAnyText = true
-			}
-		}
-		if totalGlyphs == 0 {
-			return true
-		}
-		first := allGlyphs[run[0].start]
-		origin := xpsgo.Point{X: first.xpsX, Y: first.xpsY}
-		if cap(localXsBuf) < totalGlyphs {
-			localXsBuf = make([]float64, 0, totalGlyphs)
-		} else {
-			localXsBuf = localXsBuf[:0]
-		}
-		for _, cl := range run {
-			for _, g := range allGlyphs[cl.start:cl.end] {
-				dx, dy := g.xpsX-origin.X, g.xpsY-origin.Y
-				if hasLin {
-					dx = invLin.A*dx + invLin.C*dy
-				}
-				localXsBuf = append(localXsBuf, dx)
-			}
-		}
-		if cap(clustersBuf) < len(run) {
-			clustersBuf = make([]xpsgo.GlyphBuildCluster, len(run))
-		} else {
-			clustersBuf = clustersBuf[:len(run)]
-		}
-		if cap(itemsBuf) < totalGlyphs {
-			itemsBuf = make([]xpsgo.GlyphBuildItem, totalGlyphs)
-		} else {
-			itemsBuf = itemsBuf[:totalGlyphs]
-		}
-		gIdx := 0
-		for ci, cl := range run {
-			txt := textsBuf[ci]
-			if hasAnyText && txt == "" {
-				txt = " "
-			}
-			itemStart := gIdx
-			for _, g := range allGlyphs[cl.start:cl.end] {
-				item := xpsgo.GlyphBuildItem{GlyphID: g.gid}
-				if gIdx+1 < totalGlyphs {
-					adv := (localXsBuf[gIdx+1] - localXsBuf[gIdx]) * 100.0 / emSizeXPS
-					if !finite(adv) || adv < -1e-4 {
-						return false
-					}
-					if adv < 0 {
-						adv = 0
-					}
-					item.AdvanceWidth = adv
-					item.HasAdvanceWidth = true
-				}
-				itemsBuf[gIdx] = item
-				gIdx++
-			}
-			clustersBuf[ci] = xpsgo.GlyphBuildCluster{Text: txt, Glyphs: itemsBuf[itemStart:gIdx]}
-		}
-		opts := &xpsgo.GlyphsBuildOptions{
-			Fill:                    xpsgo.SolidBrush(unpremultiplyRGBA(fillRGBA)),
-			OmitDefaultAdvanceWidth: true,
-		}
-		if fauxBold > 0 {
-			opts.StyleSimulations = xpsgo.StyleSimulationBold
-		}
-		emitOrigin := origin
-		if hasLin {
-			emitOrigin = xpsgo.Point{}
-			mat := xpsgo.Matrix{A: xpsLin.A, B: xpsLin.B, C: xpsLin.C, D: xpsLin.D, E: origin.X, F: origin.Y}
-			opts.RenderTransform = &mat
-		}
-		gb := xpsgo.NewGlyphsBuilder(exportedFont.uri, exportedFont.resource, emSizeXPS)
-		glyphsElem, err := gb.BuildClusters(pr.ctx, clustersBuf, emitOrigin, opts)
-		if err != nil || glyphsElem == nil {
-			if pr.ctx.Err() != nil {
-				pr.session.recordErr(pr.ctx.Err())
-			}
-			return false
-		}
-		elements = append(elements, glyphsElem)
-		return true
+		runs = append(runs, slices.Clone(run))
+		run = run[:0]
+		hasLast = false
 	}
 	resolveGlyph := func(glyph textGlyph, pos Point) (int, bool) {
 		gid, resolved := xpsResolveGlyphID(metrics, numGlyphs, glyph)
@@ -1549,52 +1701,43 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		}
 		return ""
 	}
+	pushSegment := func(seg xpsPositionedCluster) {
+		if seg.end <= seg.start {
+			return
+		}
+		firstGlyph := allGlyphs[seg.start]
+		if hasLast && (!sameRun(lastGlyph, firstGlyph) || !sameRun(allGlyphs[run[0].start], firstGlyph)) {
+			commitRun()
+		}
+		run = append(run, seg)
+		lastGlyph = allGlyphs[seg.end-1]
+		hasLast = true
+	}
+	pushCluster := func(text string, startIdx, endIdx int) {
+		if endIdx <= startIdx {
+			return
+		}
+		segStart := startIdx
+		for k := startIdx + 1; k < endIdx; k++ {
+			if !sameRun(allGlyphs[k-1], allGlyphs[k]) {
+				segText := ""
+				if segStart == startIdx {
+					segText = text
+				}
+				pushSegment(xpsPositionedCluster{text: segText, start: segStart, end: k})
+				segStart = k
+			}
+		}
+		segText := ""
+		if segStart == startIdx {
+			segText = text
+		}
+		pushSegment(xpsPositionedCluster{text: segText, start: segStart, end: endIdx})
+	}
 	codePos := 0
 	for _, tc := range obj.TextCode {
 		runes := textCodeRunes(tc.Value)
 		positioner := NewTextPositioner(tc, obj.ReadDirection)
-		run := runBuf[:0]
-		var lastGlyph xpsPositionedGlyph
-		hasLast := false
-		pushSegment := func(seg xpsPositionedCluster) bool {
-			if seg.end <= seg.start {
-				return true
-			}
-			firstGlyph := allGlyphs[seg.start]
-			if hasLast && (!sameRun(lastGlyph, firstGlyph) || !sameRun(allGlyphs[run[0].start], firstGlyph)) {
-				if !flushRun(run) {
-					return false
-				}
-				run = run[:0]
-			}
-			run = append(run, seg)
-			lastGlyph = allGlyphs[seg.end-1]
-			hasLast = true
-			return true
-		}
-		pushCluster := func(text string, startIdx, endIdx int) bool {
-			if endIdx <= startIdx {
-				return true
-			}
-			segStart := startIdx
-			for k := startIdx + 1; k < endIdx; k++ {
-				if !sameRun(allGlyphs[k-1], allGlyphs[k]) {
-					segText := ""
-					if segStart == startIdx {
-						segText = text
-					}
-					if !pushSegment(xpsPositionedCluster{text: segText, start: segStart, end: k}) {
-						return false
-					}
-					segStart = k
-				}
-			}
-			segText := ""
-			if segStart == startIdx {
-				segText = text
-			}
-			return pushSegment(xpsPositionedCluster{text: segText, start: segStart, end: endIdx})
-		}
 		if tc.Index != "" {
 			glyphs := pr.renderer.parseIndexGlyphs(tc.Index, fontID)
 			for i, glyph := range glyphs {
@@ -1610,9 +1753,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 				} else {
 					txt = lookupCmapRune(allGlyphs[idx].gid)
 				}
-				if !pushCluster(txt, idx, idx+1) {
-					return false
-				}
+				pushCluster(txt, idx, idx+1)
 			}
 		} else {
 			for i := 0; i < len(runes); {
@@ -1624,9 +1765,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 							if !resolved {
 								return false
 							}
-							if !pushCluster(string(chunk[k]), idx, idx+1) {
-								return false
-							}
+							pushCluster(string(chunk[k]), idx, idx+1)
 						}
 					} else {
 						startIdx := len(allGlyphs)
@@ -1635,9 +1774,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 								return false
 							}
 						}
-						if !pushCluster(string(chunk), startIdx, len(allGlyphs)) {
-							return false
-						}
+						pushCluster(string(chunk), startIdx, len(allGlyphs))
 					}
 					i += tr.CodeCount
 					continue
@@ -1647,25 +1784,38 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 				if !resolved {
 					return false
 				}
-				if !pushCluster(string(runes[i]), idx, idx+1) {
-					return false
-				}
+				pushCluster(string(runes[i]), idx, idx+1)
 				i++
 			}
 		}
-		if !flushRun(run) {
-			return false
-		}
-		runBuf = run
 		codePos += len(runes)
 	}
-	if len(elements) == 0 {
+	commitRun()
+	if len(runs) == 0 {
 		return true
 	}
 	if pr.glyphBounds == nil {
 		pr.glyphBounds = make(map[xpsGlyphBoundsKey]Box)
 	}
+	fillNRGBA := unpremultiplyRGBA(fillRGBA)
+	isFauxBold := fauxBold > 0
 	if xpsTextNeedsClip(pr.glyphBounds, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
+		elements := make([]xpsgo.Element, 0, len(runs))
+		for _, r := range runs {
+			elem, ok, _ := buildXPSTextGlyphsElement(pr.ctx, exportedFont, emSizeXPS, fillNRGBA, isFauxBold, hasLin, xpsLin, invLin, allGlyphs, r)
+			if !ok {
+				if pr.ctx.Err() != nil {
+					pr.session.recordErr(pr.ctx.Err())
+				}
+				return false
+			}
+			if elem != nil {
+				elements = append(elements, elem)
+			}
+		}
+		if len(elements) == 0 {
+			return true
+		}
 		gp, err := geometryToGfxPath(*clip)
 		if err != nil {
 			return false
@@ -1683,8 +1833,64 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		pr.appendElement(wrapper)
 		return true
 	}
-	for _, elem := range elements {
-		pr.appendElement(elem)
+	for _, r := range runs {
+		if len(r) == 0 {
+			continue
+		}
+		if !xpsRunCanBuildGlyphs(emSizeXPS, hasLin, invLin, allGlyphs, r) {
+			return false
+		}
+	}
+	for _, r := range runs {
+		if len(r) == 0 {
+			continue
+		}
+		totalGlyphs := 0
+		for _, cl := range r {
+			totalGlyphs += cl.end - cl.start
+		}
+		if totalGlyphs == 0 {
+			continue
+		}
+		first := allGlyphs[r[0].start]
+		lastNew := allGlyphs[r[len(r)-1].end-1]
+		runHasText := xpsRunHasText(r)
+		if canMergePendingGlyphRun(pr.pendingGlyphs, exportedFont, emSizeXPS, fillNRGBA, isFauxBold, hasLin, runHasText, xpsLin, first, lastNew, len(r), totalGlyphs) {
+			pending := pr.pendingGlyphs
+			for _, cl := range r {
+				base := len(pending.glyphs)
+				pending.glyphs = append(pending.glyphs, allGlyphs[cl.start:cl.end]...)
+				pending.clusters = append(pending.clusters, xpsPositionedCluster{
+					text:  cl.text,
+					start: base,
+					end:   len(pending.glyphs),
+				})
+			}
+			continue
+		}
+		pr.flushPendingGlyphs()
+		next := &xpsPendingGlyphRun{
+			font:      exportedFont,
+			emSizeXPS: emSizeXPS,
+			fill:      fillNRGBA,
+			fauxBold:  isFauxBold,
+			hasLin:    hasLin,
+			hasText:   runHasText,
+			xpsLin:    xpsLin,
+			invLin:    invLin,
+			glyphs:    make([]xpsPositionedGlyph, 0, totalGlyphs),
+			clusters:  make([]xpsPositionedCluster, 0, len(r)),
+		}
+		for _, cl := range r {
+			base := len(next.glyphs)
+			next.glyphs = append(next.glyphs, allGlyphs[cl.start:cl.end]...)
+			next.clusters = append(next.clusters, xpsPositionedCluster{
+				text:  cl.text,
+				start: base,
+				end:   len(next.glyphs),
+			})
+		}
+		pr.pendingGlyphs = next
 	}
 	return true
 }

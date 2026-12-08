@@ -38,16 +38,29 @@ type textPositionValues struct {
 	present    bool
 }
 
-// textLineScanner 顺序判断文本段换行，复用继承坐标和字符到字形的变换
+// textLineTransform 保存按字符位置排序的字形计数变换
+type textLineTransform struct {
+	codePosition int
+	codeCount    int
+	glyphCount   int
+}
+
+// textLineScanner 顺序判断文本段换行，使用线性游标复用继承坐标和字符到字形的变换
 type textLineScanner struct {
 	size       float64
 	enabled    bool
 	started    bool
-	firstX     string
+	hasFirstX  bool
+	hasPrevX   bool
+	hasPrevY   bool
+	firstX     float64
+	prevX      float64
+	prevY      float64
 	previous   TextCode
 	offset     int
 	pending    []CGTransform
-	transforms map[int][2]int
+	transforms []textLineTransform
+	cursor     int
 }
 
 // NewTextPositioner 创建单个TextCode的定位器，按阅读方向应用增量位移
@@ -74,7 +87,7 @@ func NewTextPositioner(code TextCode, direction int) TextPositioner {
 // 入参: obj 定位文字
 // 返回: textLineScanner 扫描状态
 func newTextLineScanner(obj TextObject) textLineScanner {
-	return textLineScanner{size: obj.Size, enabled: len(obj.TextCode) > 1 && obj.ReadDirection == 0 && obj.CharDirection == 0, previous: TextCode{X: "0", Y: "0"}, pending: obj.CGTransform}
+	return textLineScanner{size: obj.Size, enabled: len(obj.TextCode) > 1 && obj.ReadDirection == 0 && obj.CharDirection == 0, hasPrevX: true, hasPrevY: true, previous: TextCode{X: "0", Y: "0"}, pending: obj.CGTransform}
 }
 
 // textCodeOrigins 按标准继承文本段原点，首段缺失坐标时以零横坐标和字体上升高度容错恢复
@@ -252,27 +265,112 @@ func (v *textPositionValues) field() string {
 	return field
 }
 
-// glyphCount 首次需要字形范围时解析变换，后续文本段复用结果
+// textCodeGlyphCountLinear 使用线性游标按文本段的字符起点统计实际字形数量
+// 入参: code 文本段, offset 对象内字符起点, transforms 按位置升序排列的变换列表, cursor 游标位置指针
+// 返回: int 字形数量
+func textCodeGlyphCountLinear(code TextCode, offset int, transforms []textLineTransform, cursor *int) int {
+	if code.Index != "" {
+		return textCodeGlyphCount(code, offset, nil)
+	}
+	count := textCodeRuneCount(code.Value)
+	if len(transforms) == 0 || count == 0 {
+		return count
+	}
+	glyphs := 0
+	idx := *cursor
+	if idx >= len(transforms) || transforms[idx].codePosition > offset {
+		idx = 0
+	}
+	for i := 0; i < count; {
+		pos := offset + i
+		for idx < len(transforms) && transforms[idx].codePosition < pos {
+			idx++
+		}
+		if idx < len(transforms) && transforms[idx].codePosition == pos && transforms[idx].codeCount <= count-i {
+			i += transforms[idx].codeCount
+			glyphs += transforms[idx].glyphCount
+			idx++
+		} else {
+			i++
+			glyphs++
+		}
+	}
+	*cursor = idx
+	return glyphs
+}
+
+// countGlyphIDFields 无分配统计字形编号列表中的有效整数数量
+// 入参: glyphs 空格分隔的字形编号文本, limit 数量上限，非正数不限制
+// 返回: int 有效字形数量
+func countGlyphIDFields(glyphs string, limit int) int {
+	count := 0
+	for i := 0; i < len(glyphs); {
+		field, next := nextField(glyphs, i, false)
+		i = next
+		if field == "" {
+			break
+		}
+		if _, err := strconv.Atoi(field); err != nil {
+			continue
+		}
+		count++
+		if limit > 0 && count >= limit {
+			return limit
+		}
+	}
+	return count
+}
+
+// glyphCount 首次需要字形范围时构建有序变换列表，后续文本段线性游标复用结果
 // 入参: code 文本段, offset 对象内字符起点
 // 返回: int 字形数量
 func (s *textLineScanner) glyphCount(code TextCode, offset int) int {
 	if len(s.pending) != 0 {
-		s.transforms = make(map[int][2]int, len(s.pending))
+		s.transforms = make([]textLineTransform, 0, len(s.pending))
+		sorted := true
+		hasDup := false
+		for _, transform := range s.pending {
+			if transform.CodePosition < 0 {
+				continue
+			}
+			glyphs := countGlyphIDFields(transform.Glyphs, transform.GlyphCount)
+			if glyphs <= 0 {
+				continue
+			}
+			if len(s.transforms) > 0 {
+				prev := s.transforms[len(s.transforms)-1].codePosition
+				if transform.CodePosition < prev {
+					sorted = false
+				} else if transform.CodePosition == prev {
+					hasDup = true
+				}
+			}
+			s.transforms = append(s.transforms, textLineTransform{
+				codePosition: transform.CodePosition,
+				codeCount:    max(1, transform.CodeCount),
+				glyphCount:   glyphs,
+			})
+		}
+		if !sorted {
+			slices.SortStableFunc(s.transforms, func(a, b textLineTransform) int {
+				return a.codePosition - b.codePosition
+			})
+			hasDup = true
+		}
+		if hasDup {
+			out := s.transforms[:0]
+			for _, item := range s.transforms {
+				if len(out) > 0 && out[len(out)-1].codePosition == item.codePosition {
+					out[len(out)-1] = item
+				} else {
+					out = append(out, item)
+				}
+			}
+			s.transforms = out
+		}
+		s.pending = nil
 	}
-	for _, transform := range s.pending {
-		if transform.CodePosition < 0 {
-			continue
-		}
-		glyphs := len(parseInts(transform.Glyphs))
-		if transform.GlyphCount > 0 {
-			glyphs = min(glyphs, transform.GlyphCount)
-		}
-		if glyphs > 0 {
-			s.transforms[transform.CodePosition] = [2]int{max(1, transform.CodeCount), glyphs}
-		}
-	}
-	s.pending = nil
-	return textCodeGlyphCount(code, offset, s.transforms)
+	return textCodeGlyphCountLinear(code, offset, s.transforms, &s.cursor)
 }
 
 // next 继承文本段原点并根据实际字形范围判断是否换行
@@ -283,39 +381,56 @@ func (s *textLineScanner) next(code TextCode) bool {
 		return false
 	}
 	previous, offset := s.previous, s.offset
+	prevX, okPrevX := s.prevX, s.hasPrevX
+	prevY, okPrevY := s.prevY, s.hasPrevY
 	if s.started && (len(s.pending) != 0 || len(s.transforms) != 0) {
 		s.offset += textCodeRuneCount(previous.Value)
 	}
+	var x, y float64
+	var okX, okY bool
 	if code.X == "" {
-		code.X = firstPositionCoord(previous.X)
+		if okPrevX {
+			x, okX = prevX, true
+			code.X = ofdNumber(prevX)
+		} else {
+			code.X = previous.X
+		}
+	} else {
+		x, okX = firstPositionValue(code.X)
 	}
 	if code.Y == "" {
-		code.Y = firstPositionCoord(previous.Y)
+		if okPrevY {
+			y, okY = prevY, true
+			code.Y = ofdNumber(prevY)
+		} else {
+			code.Y = previous.Y
+		}
+	} else if code.Y == previous.Y && okPrevY {
+		y, okY = prevY, true
+	} else {
+		y, okY = firstPositionValue(code.Y)
 	}
 	s.previous = code
+	s.prevX, s.hasPrevX = x, okX
+	s.prevY, s.hasPrevY = y, okY
 	if !s.started {
-		s.started, s.firstX = true, firstPositionCoord(code.X)
+		s.started, s.firstX, s.hasFirstX = true, x, okX
 		return false
 	}
-	x, okX := firstPositionValue(code.X)
-	start, okStart := firstPositionValue(s.firstX)
-	y, okY := firstPositionValue(code.Y)
-	prev, okPrev := firstPositionValue(previous.Y)
-	if !okX || !okStart || !okY || !okPrev {
+	if !okX || !s.hasFirstX || !okY || !okPrevY {
 		return false
 	}
-	if x == start && y != prev {
+	if x == s.firstX && y != prevY {
 		return true
 	}
-	left, okLeft := firstPositionValue(previous.X)
-	if !okLeft || s.size <= 0 || y-prev < s.size/2 || previous.DeltaY != "" || code.DeltaY != "" {
+	if !okPrevX || s.size <= 0 || y-prevY < s.size/2 || previous.DeltaY != "" || code.DeltaY != "" {
 		return false
 	}
 	count := s.glyphCount(previous, offset)
 	if count == 0 {
 		return false
 	}
-	right := left + s.size
+	right := prevX + s.size
 	positioner := NewTextPositioner(previous, 0)
 	for range count {
 		right = math.Max(right, positioner.Next().X+s.size)

@@ -280,6 +280,10 @@ func (p *xpsImporter) forkForWorker(shared *xpsSharedParseCache) *xpsImporter {
 		docIndex:      p.docIndex,
 		pageOffset:    p.pageOffset,
 		pageCount:     p.pageCount,
+		sourcePages:   p.sourcePages,
+		sourceDocs:    p.sourceDocs,
+		globalToLocal: p.globalToLocal,
+		selectedOnly:  p.selectedOnly,
 		pagePartIndex: p.pagePartIndex,
 		pageIDs:       p.pageIDs,
 		rasterDPI:     p.rasterDPI,
@@ -369,10 +373,7 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 					close(task.done)
 					continue
 				}
-				if task.localPage >= 0 && task.localPage < len(p.pageHeadersDone) && !p.pageHeadersDone[task.localPage] {
-					task.header, task.headerErr = p.reader.PageHeader(runCtx, p.pageOffset+task.localPage)
-					task.hasHeader = true
-				}
+				globalPage := p.globalPageIndex(task.localPage)
 				workerImp := p.forkForWorker(shared)
 				workerImp.ctx = runCtx
 				conv := &xpsSceneConverter{
@@ -381,9 +382,16 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 					pageIndex: task.localPage,
 				}
 				localWalk := walkOpts
-				if err := workerImp.reader.Walk(runCtx, workerImp.pageOffset+task.localPage, conv.visitor(), &localWalk); err != nil {
+				if err := workerImp.reader.Walk(runCtx, globalPage, conv.visitor(), &localWalk); err != nil {
 					task.err = err
 				} else {
+					if task.localPage >= 0 && task.localPage < len(p.pageHeadersDone) && !p.pageHeadersDone[task.localPage] {
+						task.header = conv.capturedPageHeader()
+						if task.header == nil {
+							task.header, task.headerErr = p.reader.PageHeader(runCtx, globalPage)
+						}
+						task.hasHeader = true
+					}
 					task.objects = conv.objects
 					task.stage = workerImp.stage
 					task.report = workerImp.report

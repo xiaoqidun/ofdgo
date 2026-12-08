@@ -451,10 +451,8 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 			excluded[cleanList] = true
 		}
 		loadSigFile := func(target string) (*SignatureFile, error) {
-			if o.sigFileCache != nil {
-				if cached, ok := o.sigFileCache[target]; ok {
-					return cached, nil
-				}
+			if cached, ok := o.getSigFile(target); ok {
+				return cached, nil
 			}
 			raw, err := r.readFileViewContext(ctx, target)
 			if err != nil {
@@ -464,9 +462,7 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 			if err != nil {
 				return nil, err
 			}
-			if o.sigFileCache != nil {
-				o.sigFileCache[target] = parsed
-			}
+			o.putSigFile(target, parsed)
 			return parsed, nil
 		}
 		name := r.resolvePackagePath(signatureRefPath(listPath, report.BaseLoc))
@@ -479,8 +475,8 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 				report.CoverageError = err.Error()
 				return
 			}
-		} else if o.sigFileCache != nil {
-			o.sigFileCache[name] = file
+		} else {
+			o.putSigFile(name, file)
 		}
 		if !contentRequired[name] {
 			excluded[name] = true

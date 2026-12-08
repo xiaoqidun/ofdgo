@@ -81,6 +81,10 @@ func DecodeContext(ctx context.Context, data []byte) (img image.Image, format st
 		img, err := DecodeJXRContext(ctx, data)
 		return img, "jxr", err
 	}
+	if IsJXL(data) {
+		img, err := DecodeJXLContext(ctx, data)
+		return img, "jxl", err
+	}
 	img, format, err = image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	if err == nil {
 		return img, NormalizeFormat(format), nil
@@ -181,6 +185,10 @@ func DecodeConfigDataContext(ctx context.Context, data []byte) (config image.Con
 	if IsJXR(data) {
 		cfg, err := DecodeJXRConfigContext(ctx, data)
 		return cfg, "jxr", err
+	}
+	if IsJXL(data) {
+		cfg, err := DecodeJXLConfigContext(ctx, data)
+		return cfg, "jxl", err
 	}
 	cfg, format, err := image.DecodeConfig(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	if err == nil {
@@ -316,11 +324,20 @@ func PixelDataContext(ctx context.Context, img image.Image) (image.Image, error)
 // 入参: ctx 取消Context，nil使用后台Context, img 图片对象
 // 返回: image.Image 原始解码像素, error 解码或取消错误
 func RawPixelDataContext(ctx context.Context, img image.Image) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if encoded, ok := img.(*EncodedImage); ok {
+		return encoded.decodeRawPixels(ctx)
+	}
 	pixels, err := PixelDataContext(ctx, img)
 	if err != nil {
 		return nil, err
 	}
-	return rawImageSource(pixels), nil
+	return rawImageSourceContext(ctx, pixels)
 }
 
 // DecodeTransientContext 获取单次临时解码像素，惰性编码图片未缓存时不长期驻留像素缓冲
@@ -335,6 +352,10 @@ func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, 
 // 返回: color.Gray 灰度像素
 func GrayAt(img image.Image, x, y int) color.Gray {
 	switch src := img.(type) {
+	case *image.Gray:
+		return src.GrayAt(x, y)
+	case *tiffFaxImage:
+		return src.GrayAt(x, y)
 	case *EncodedImage:
 		pixels, err := src.Image()
 		if err != nil {
@@ -342,7 +363,8 @@ func GrayAt(img image.Image, x, y int) color.Gray {
 		}
 		return GrayAt(pixels, x, y)
 	case *colorImage:
-		return GrayAt(src.source, x, y)
+		r, g, b, _ := src.RGBA64At(x, y).RGBA()
+		return color.Gray{Y: uint8((19595*r + 38470*g + 7471*b + 1<<15) >> 24)}
 	case *maskedTIFFImage:
 		if src.alphaAt(x, y) == 0 {
 			return color.Gray{}
@@ -371,14 +393,11 @@ func GrayAt(img image.Image, x, y int) color.Gray {
 		if src.cmyk {
 			return src.cmykGrayAt(x, y)
 		}
-	}
-	if src, ok := img.(*image.Gray); ok {
+	case interface{ GrayAt(int, int) color.Gray }:
 		return src.GrayAt(x, y)
-	}
-	if src, ok := img.(*image.Paletted); ok {
+	case *image.Paletted:
 		return color.GrayModel.Convert(src.At(x, y)).(color.Gray)
-	}
-	if src, ok := img.(image.RGBA64Image); ok {
+	case image.RGBA64Image:
 		r, g, b, _ := src.RGBA64At(x, y).RGBA()
 		return color.Gray{Y: uint8((19595*r + 38470*g + 7471*b + 1<<15) >> 24)}
 	}
@@ -678,10 +697,10 @@ func transparentPaddingColor(c color.NRGBA) color.NRGBA {
 func isOpaqueImage(img image.Image) bool {
 	for img != nil {
 		switch src := img.(type) {
-		case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr:
+		case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr, *tiffFaxImage:
 			return true
 		case *colorImage:
-			img = src.source
+			return src.opaque
 		case *orientedTIFFImage:
 			img = src.source
 		case *planarTIFFImage:
@@ -909,26 +928,40 @@ func scanPalettedZeroAlpha(ctx context.Context, src *image.Paletted, w, h int) (
 	return false, ctx.Err()
 }
 
-// rawImageSource 剥离显示色彩配置包装并保留方向与透明蒙版结构
-// 入参: img 已解码图像
-// 返回: image.Image 底层原始采样图像
-func rawImageSource(img image.Image) image.Image {
+// rawImageSourceContext 按需恢复未应用显示色彩配置的原始采样图像，保留方向与透明蒙版结构
+// 入参: ctx 取消Context, img 已解码图像
+// 返回: image.Image 底层原始采样图像, error 解码或取消错误
+func rawImageSourceContext(ctx context.Context, img image.Image) (image.Image, error) {
 	switch src := img.(type) {
 	case *colorImage:
-		return rawImageSource(src.source)
+		if src.rawTIFF != nil {
+			return decodeTIFFRawPixels(ctx, src.rawTIFF.data, src.rawTIFF.layout)
+		}
+		return src, nil
 	case *orientedTIFFImage:
-		if raw := rawImageSource(src.source); raw != src.source {
-			copy := *src
-			copy.source = raw
-			return &copy
+		raw, err := rawImageSourceContext(ctx, src.source)
+		if err != nil {
+			return nil, err
+		}
+		if raw != src.source {
+			copied := *src
+			copied.source = raw
+			return &copied, nil
 		}
 	case *maskedTIFFImage:
-		rawSrc, rawMask := rawImageSource(src.source), rawImageSource(src.mask)
+		rawSrc, err := rawImageSourceContext(ctx, src.source)
+		if err != nil {
+			return nil, err
+		}
+		rawMask, err := rawImageSourceContext(ctx, src.mask)
+		if err != nil {
+			return nil, err
+		}
 		if rawSrc != src.source || rawMask != src.mask {
-			return &maskedTIFFImage{source: rawSrc, mask: rawMask, bounds: src.bounds}
+			return &maskedTIFFImage{source: rawSrc, mask: rawMask, bounds: src.bounds}, nil
 		}
 	}
-	return img
+	return img, nil
 }
 
 // Bounds 返回含采样边距的图像边界

@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"context"
 	"encoding/xml"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -36,6 +37,58 @@ type textGlyph struct {
 type textGlyphTransform struct {
 	CodeCount int
 	Glyphs    []textGlyph
+}
+
+// textGlyphTransformEntry 按字符位置排序的字形变换项
+type textGlyphTransformEntry struct {
+	CodePosition int
+	CodeCount    int
+	Glyphs       []textGlyph
+}
+
+// textGlyphTransformCursor 基于有序切片的线性游标，消除逐对象临时map分配
+type textGlyphTransformCursor struct {
+	entries []textGlyphTransformEntry
+	index   int
+}
+
+// lookup 按单调递增的字符偏移查找对应变换，保留同位置后写覆盖语义
+// 入参: pos 文本对象内字符偏移
+// 返回: textGlyphTransformEntry 匹配变换, bool 是否命中
+func (c *textGlyphTransformCursor) lookup(pos int) (textGlyphTransformEntry, bool) {
+	if c == nil || len(c.entries) == 0 {
+		return textGlyphTransformEntry{}, false
+	}
+	if c.index >= len(c.entries) || c.entries[c.index].CodePosition > pos {
+		c.index = 0
+	}
+	for c.index < len(c.entries) && c.entries[c.index].CodePosition < pos {
+		c.index++
+	}
+	if c.index < len(c.entries) && c.entries[c.index].CodePosition == pos {
+		return c.entries[c.index], true
+	}
+	return textGlyphTransformEntry{}, false
+}
+
+// glyphs 使用线性游标将文本字符与CGTransform展开为绘制字形列表
+// 入参: runes 文本字符, codeOffset 文本编码偏移
+// 返回: []textGlyph 绘制字形列表
+func (c *textGlyphTransformCursor) glyphs(runes []rune, codeOffset int) []textGlyph {
+	if c == nil || len(c.entries) == 0 {
+		return textRuneGlyphs(runes)
+	}
+	glyphs := make([]textGlyph, 0, len(runes))
+	for i := 0; i < len(runes); {
+		if entry, ok := c.lookup(codeOffset + i); ok && i+entry.CodeCount <= len(runes) {
+			glyphs = append(glyphs, entry.Glyphs...)
+			i += entry.CodeCount
+			continue
+		}
+		glyphs = append(glyphs, textGlyph{Text: string(runes[i]), GlyphID: -1})
+		i++
+	}
+	return glyphs
 }
 
 // parseHex4Code 解析4位十六进制ASCII字符为uint16
@@ -214,9 +267,32 @@ func textCodeRunesContext(ctx context.Context, value string) ([]rune, error) {
 	return runes[:written], nil
 }
 
+// textCodeText 零分配快速解码不含转义与换行的TextCode文本，其余回退完整转义解码
+// 入参: value 文本编码内容
+// 返回: string 解码后文本
+func textCodeText(value string) string {
+	if strings.ContainsAny(value, "\r\n") {
+		value = strings.TrimSpace(value)
+	}
+	if !strings.Contains(value, "\\") && utf8.ValidString(value) {
+		return value
+	}
+	return string(textCodeRunes(value))
+}
+
 // Text 获取定位后的文字，横向换行以换行符分隔，字形索引以占位字符表示
 // 返回: string 原文
 func (obj TextObject) Text() string {
+	if len(obj.TextCode) == 0 {
+		return ""
+	}
+	if len(obj.TextCode) == 1 {
+		code := obj.TextCode[0]
+		if code.Index == "" {
+			return textCodeText(code.Value)
+		}
+		return "\uFFFC"
+	}
 	lines := newTextLineScanner(obj)
 	var text strings.Builder
 	for _, code := range obj.TextCode {
@@ -224,7 +300,7 @@ func (obj TextObject) Text() string {
 			text.WriteByte('\n')
 		}
 		if code.Index == "" {
-			text.WriteString(string(textCodeRunes(code.Value)))
+			text.WriteString(textCodeText(code.Value))
 		} else {
 			text.WriteRune('\uFFFC')
 		}
@@ -551,38 +627,144 @@ func (r *Renderer) textObjectFontID(text TextObject) string {
 	return text.Font
 }
 
-// textObjectGlyphTransforms 获取文本对象的字形变换
-// 入参: fontID 字体ID, text 文本对象
-// 返回: map[int]textGlyphTransform 文本位置到字形变换的映射
-func (r *Renderer) textObjectGlyphTransforms(fontID string, text TextObject) map[int]textGlyphTransform {
-	if fontID == "" || len(text.CGTransform) == 0 {
-		return nil
-	}
-	result := make(map[int]textGlyphTransform, len(text.CGTransform))
-	for _, transform := range text.CGTransform {
-		ids := parseInts(transform.Glyphs)
-		glyphCount := len(ids)
-		if transform.GlyphCount > 0 && transform.GlyphCount < glyphCount {
-			glyphCount = transform.GlyphCount
+// textGlyphFromPrepared 按已定位字体快速映射字形ID或CID为绘制字形
+// 入参: prepared 已准备字体, glyphID 字形ID或CID
+// 返回: textGlyph 绘制字形
+func textGlyphFromPrepared(prepared *PreparedFont, glyphID int) textGlyph {
+	if glyphID >= 0 && glyphID <= 0xFFFF && prepared != nil {
+		id := uint16(glyphID)
+		if len(prepared.cidToGID) > 0 {
+			if prepared.preferCID {
+				if gid, ok := prepared.cidToGID[id]; ok {
+					return textGlyph{GlyphID: int(gid)}
+				}
+			}
+			if prepared.numGlyphs > 0 && id < prepared.numGlyphs {
+				return textGlyph{GlyphID: int(id)}
+			}
+			if gid, ok := prepared.cidToGID[id]; ok {
+				return textGlyph{GlyphID: int(gid)}
+			}
 		}
-		if glyphCount == 0 {
+		if !prepared.hasPacked {
+			if prepared.numGlyphs == 0 || id < prepared.numGlyphs {
+				return textGlyph{GlyphID: int(id)}
+			}
+			return textGlyph{GlyphID: glyphID}
+		}
+		if prepared.preferCID {
+			if r, ok := prepared.CIDs[id]; ok {
+				return textGlyph{Text: string(r), GlyphID: glyphID}
+			}
+		}
+		if r, ok := prepared.Glyphs[id]; ok {
+			return textGlyph{Text: string(r), GlyphID: glyphID}
+		}
+		if r, ok := prepared.CIDs[id]; ok {
+			return textGlyph{Text: string(r), GlyphID: glyphID}
+		}
+	}
+	return textGlyph{GlyphID: glyphID}
+}
+
+// appendParsedTextGlyphs 无额外整数切片分配地将空格分隔的字形编号追加为绘制字形
+// 入参: dst 目标切片, prepared 已准备字体, glyphs 字形编号文本, limit 最大数量限制，非正数表示不限
+// 返回: []textGlyph 追加后的字形切片, int 本次新增数量
+func appendParsedTextGlyphs(dst []textGlyph, prepared *PreparedFont, glyphs string, limit int) ([]textGlyph, int) {
+	added := 0
+	for i := 0; i < len(glyphs); {
+		field, next := nextField(glyphs, i, false)
+		i = next
+		if field == "" {
+			break
+		}
+		id, err := strconv.Atoi(field)
+		if err != nil {
+			continue
+		}
+		dst = append(dst, textGlyphFromPrepared(prepared, id))
+		added++
+		if limit > 0 && added >= limit {
+			break
+		}
+	}
+	return dst, added
+}
+
+// textObjectGlyphTransformCursor 构建基于线性游标的有序字形变换表，零map分配
+// 入参: fontID 字体ID, text 文本对象
+// 返回: textGlyphTransformCursor 线性游标
+func (r *Renderer) textObjectGlyphTransformCursor(fontID string, text TextObject) textGlyphTransformCursor {
+	if fontID == "" || len(text.CGTransform) == 0 {
+		return textGlyphTransformCursor{}
+	}
+	prepared := r.preparedFontForID(fontID)
+	entries := make([]textGlyphTransformEntry, 0, len(text.CGTransform))
+	pool := make([]textGlyph, 0, len(text.CGTransform)*2)
+	sorted := true
+	hasDup := false
+	for _, transform := range text.CGTransform {
+		start := len(pool)
+		var count int
+		pool, count = appendParsedTextGlyphs(pool, prepared, transform.Glyphs, transform.GlyphCount)
+		if count == 0 {
 			continue
 		}
 		codeCount := transform.CodeCount
 		if codeCount <= 0 {
 			codeCount = 1
 		}
-		glyphs := make([]textGlyph, glyphCount)
-		for i := range glyphs {
-			glyphs[i] = r.textGlyphFromID(fontID, ids[i])
+		if len(entries) > 0 {
+			prev := entries[len(entries)-1].CodePosition
+			if transform.CodePosition < prev {
+				sorted = false
+			} else if transform.CodePosition == prev {
+				hasDup = true
+			}
 		}
-		result[transform.CodePosition] = textGlyphTransform{
-			CodeCount: codeCount,
-			Glyphs:    glyphs,
-		}
+		entries = append(entries, textGlyphTransformEntry{
+			CodePosition: transform.CodePosition,
+			CodeCount:    codeCount,
+			Glyphs:       pool[start : start+count : start+count],
+		})
 	}
-	if len(result) == 0 {
+	if len(entries) == 0 {
+		return textGlyphTransformCursor{}
+	}
+	if !sorted {
+		slices.SortStableFunc(entries, func(a, b textGlyphTransformEntry) int {
+			return a.CodePosition - b.CodePosition
+		})
+		hasDup = true
+	}
+	if hasDup {
+		out := entries[:0]
+		for i := range entries {
+			if len(out) > 0 && out[len(out)-1].CodePosition == entries[i].CodePosition {
+				out[len(out)-1] = entries[i]
+			} else {
+				out = append(out, entries[i])
+			}
+		}
+		entries = out
+	}
+	return textGlyphTransformCursor{entries: entries}
+}
+
+// textObjectGlyphTransforms 获取文本对象的字形变换
+// 入参: fontID 字体ID, text 文本对象
+// 返回: map[int]textGlyphTransform 文本位置到字形变换的映射
+func (r *Renderer) textObjectGlyphTransforms(fontID string, text TextObject) map[int]textGlyphTransform {
+	cursor := r.textObjectGlyphTransformCursor(fontID, text)
+	if len(cursor.entries) == 0 {
 		return nil
+	}
+	result := make(map[int]textGlyphTransform, len(cursor.entries))
+	for _, entry := range cursor.entries {
+		result[entry.CodePosition] = textGlyphTransform{
+			CodeCount: entry.CodeCount,
+			Glyphs:    entry.Glyphs,
+		}
 	}
 	return result
 }

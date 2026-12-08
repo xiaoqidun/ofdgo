@@ -22,6 +22,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -151,12 +152,15 @@ func (c *semanticCompiler) addImage(img image.Image, matrix Matrix, clip *Geomet
 // 入参: img 图像, matrix 像素到页面矩阵, clip 页面裁剪, interpolate 可选插值开关, shared 是否明确跨页共享, pagePrivate 是否页面私有资源
 // 返回: error 裁剪转换错误
 func (c *semanticCompiler) addImageWithLocality(img image.Image, matrix Matrix, clip *GeometryPath, interpolate *bool, shared, pagePrivate bool) error {
-	command := RasterCommand{Image: img, Interpolate: interpolate, Transform: RasterMatrix(matrix.Values()), imageShared: shared, imagePagePrivate: pagePrivate}
 	if clip != nil {
+		if len(*clip) == 0 {
+			return nil
+		}
 		if box, ok := geometryRectangleBounds(*clip); ok {
 			bounds := img.Bounds()
 			visible := matrix.TransformBox(Box{X: float64(bounds.Min.X), Y: float64(bounds.Min.Y), W: float64(bounds.Dx()), H: float64(bounds.Dy())})
-			if box.X <= visible.X && box.Y <= visible.Y && visible.X+visible.W <= box.X+box.W && visible.Y+visible.H <= box.Y+box.H {
+			const clipEps = 1e-5
+			if box.X <= visible.X+clipEps && box.Y <= visible.Y+clipEps && visible.X+visible.W <= box.X+box.W+clipEps && visible.Y+visible.H <= box.Y+box.H+clipEps {
 				clip = nil
 			}
 		} else {
@@ -170,6 +174,50 @@ func (c *semanticCompiler) addImageWithLocality(img image.Image, matrix Matrix, 
 			}
 		}
 	}
+	if c.gfxRec != nil {
+		ctx := c.renderer.pageContext
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		surf, bounds, err := acquireImageSurface(ctx, img, shared, pagePrivate, c.gfxState)
+		if err != nil {
+			return err
+		}
+		var clipPath gfxgo.Path
+		if clip != nil && len(*clip) > 0 {
+			clipPath, err = geometryPathToGfxPath(c.geometry, *clip)
+			if err != nil {
+				return err
+			}
+			if clipPath.Empty() {
+				return nil
+			}
+		}
+		pm := RasterMatrix(matrix.Values())
+		for i := range pm {
+			pm[i] *= c.gfxScale
+		}
+		pm[5] += float64(c.gfxPixelH) - c.gfxPageH*c.gfxScale
+		filter := gfxgo.FilterAuto
+		if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), interpolate) {
+			filter = gfxgo.FilterNearest
+		}
+		m := c.gfxPxScale.Mul(gfxgo.Affine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f))
+		if bounds.Min.X != 0 || bounds.Min.Y != 0 {
+			m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
+		}
+		if !clipPath.Empty() {
+			c.gfxRec.SetMatrix(c.gfxPxScale)
+			c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
+		}
+		c.gfxRec.SetMatrix(m)
+		c.gfxRec.DrawImage(surf, gfxgo.RectXYWH(0, 0, float64(bounds.Dx()), float64(bounds.Dy())), filter, 1)
+		if !clipPath.Empty() {
+			c.gfxRec.PopClip()
+		}
+		return nil
+	}
+	command := RasterCommand{Image: img, Interpolate: interpolate, Transform: RasterMatrix(matrix.Values()), imageShared: shared, imagePagePrivate: pagePrivate}
 	if clip != nil {
 		var err error
 		command.Clip, err = c.segments(*clip)
@@ -227,9 +275,11 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 		var segments []RasterSegment
 		if rasterPositive(clipBox.W) && rasterPositive(clipBox.H) {
 			clip = geometryRectangle(clipBox)
-			segments, err = c.segments(clip)
-			if err != nil {
-				return err
+			if c.gfxRec == nil {
+				segments, err = c.segments(clip)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		renderer := c.renderer.syncChildRenderer(reader)
@@ -247,6 +297,18 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 				}
 			}
 		}
+		var gfxClipPath gfxgo.Path
+		if c.gfxRec != nil && len(clip) > 0 {
+			gfxClipPath, err = geometryPathToGfxPath(c.geometry, clip)
+			if err != nil {
+				return err
+			}
+			if !gfxClipPath.Empty() {
+				c.gfxRec.SetMatrix(c.gfxPxScale)
+				c.gfxRec.PushClip(gfxClipPath, gfxgo.FillNonZero)
+				defer c.gfxRec.PopClip()
+			}
+		}
 		for _, reference := range document.Pages.Page {
 			content, err := reader.PageContentContext(ctx, reference)
 			if err != nil {
@@ -260,6 +322,43 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 				continue
 			}
 			matrix := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / page.Width, d: stamp.Box.H / page.Height})
+			if c.gfxRec != nil {
+				transformed := make([]RasterCommand, len(page.Commands))
+				rasterMat := RasterMatrix(matrix.Values())
+				strokeScale := math.Sqrt(math.Abs(matrix.a*matrix.d - matrix.b*matrix.c))
+				for idx, command := range page.Commands {
+					if idx&31 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if command.Group == RasterGroupNone {
+						command.Transform = RasterMatrix(matrix.Multiply(MatrixFromValues([6]float64(command.Transform))).Values())
+						if command.Stroke != nil {
+							stroke := *command.Stroke
+							stroke.Width *= strokeScale
+							stroke.DashOffset, stroke.Dashes = scaleDashPattern(stroke.DashOffset, stroke.Dashes, strokeScale)
+							command.Stroke = &stroke
+						}
+					}
+					if command.Clip != nil {
+						command.Clip = slices.Clone(command.Clip)
+						for i := range command.Clip {
+							segment := command.Clip[i]
+							segment.End = rasterMat.Apply(segment.End)
+							segment.Control1 = rasterMat.Apply(segment.Control1)
+							segment.Control2 = rasterMat.Apply(segment.Control2)
+							command.Clip[i] = segment
+						}
+					}
+					transformed[idx] = command
+				}
+				targetPage := &RasterPage{Width: c.gfxPageW, Height: c.gfxPageH, DPI: c.renderer.dpi}
+				if err := (DefaultBackend{}).recordRasterCommands(ctx, c.gfxRec, targetPage, transformed, c.gfxScale, c.gfxPxScale, c.gfxPixelH, c.gfxState); err != nil {
+					return err
+				}
+				continue
+			}
 			for _, command := range page.Commands {
 				if err := ctx.Err(); err != nil {
 					return err

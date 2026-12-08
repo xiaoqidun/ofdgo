@@ -26,12 +26,10 @@ import (
 	"math"
 	"sync"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
-
-// pdfImageZlibPools 按zlib压缩级别复用预测器流式压缩写入器
-var pdfImageZlibPools [12]sync.Pool
 
 // PDF图像导出像素与单缓冲分配上限，防止恶意超大尺寸触发内存耗尽或32位乘法溢出
 const (
@@ -47,6 +45,19 @@ type EncodedImageStream struct {
 	SMaskDict pdfgo.Dictionary
 	SMaskData []byte
 }
+
+// rgba8ProbeResult 保存8位RGBA图像零分配单遍扫描得到的色彩、透明度与预测器特征
+type rgba8ProbeResult struct {
+	hasAlpha      bool
+	isGray        bool
+	isBinary      bool
+	alphaBinary   bool
+	rgbPreferUp   bool
+	alphaPreferUp bool
+}
+
+// pdfImageZlibPools 按zlib压缩级别复用预测器流式压缩写入器
+var pdfImageZlibPools [12]sync.Pool
 
 // EncodeRawImageStream 按压缩配置编码直通JPEG、JPX或JBIG2原始流，无更小候选时零重编码直通
 // 入参: ctx 取消上下文, raw 原始图像流, compression 压缩配置, target 目标降采样尺寸
@@ -78,11 +89,8 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 						}
 					}
 					var jbuf bytes.Buffer
-					if jerr := jpeg.Encode(&jbuf, candidateImg, &jpeg.Options{Quality: compression.ImageQuality()}); jerr == nil {
+					if jerr := gfxgo.EncodeJPEGContext(ctx, &jbuf, candidateImg, gfxgo.JPEGEncodeOptions{Quality: compression.ImageQuality(), OptimizeCoding: true}); jerr == nil {
 						cand := jbuf.Bytes()
-						if opt, oerr := pdfgo.OptimizeJPEG(ctx, cand); oerr == nil && len(opt) < len(cand) {
-							cand = opt
-						}
 						if len(cand) < len(data) {
 							data = cand
 							b := candidateImg.Bounds()
@@ -519,6 +527,10 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 		}
 		return EncodedImageStream{Dict: mainDict, Data: mainData}, nil
 	}
+	switch pixels.(type) {
+	case *image.NRGBA, *image.RGBA:
+		return encodeRGBA8Streaming(ctx, pixels, compression, level, interpolate)
+	}
 	rgb := make([]byte, n*3)
 	var alpha []byte
 	hasAlpha := false
@@ -533,120 +545,39 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			}
 		}
 	}
-	switch src := pixels.(type) {
-	case *image.NRGBA:
-		for y := range h {
-			if err := ctx.Err(); err != nil {
-				return EncodedImageStream{}, err
-			}
-			srcRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
-			dstOff := y * w
-			for x := range w {
-				si := x * 4
-				r, g, bl, a := srcRow[si], srcRow[si+1], srcRow[si+2], srcRow[si+3]
-				idx := dstOff + x
-				if a != 255 {
-					if !hasAlpha {
-						ensureAlpha(idx)
-						hasAlpha = true
-					}
-					if a != 0 {
-						alphaBinary = false
-					}
-					alpha[idx] = a
-				} else if hasAlpha {
-					alpha[idx] = 255
-				}
-				if a != 0 {
-					ri := idx * 3
-					rgb[ri], rgb[ri+1], rgb[ri+2] = r, g, bl
-					if r != g || g != bl {
-						isGray = false
-						isBinary = false
-					} else if r != 0 && r != 255 {
-						isBinary = false
-					}
-				}
-			}
+	for y := range h {
+		if err := ctx.Err(); err != nil {
+			return EncodedImageStream{}, err
 		}
-	case *image.RGBA:
-		for y := range h {
-			if err := ctx.Err(); err != nil {
-				return EncodedImageStream{}, err
-			}
-			srcRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
-			dstOff := y * w
-			for x := range w {
-				si := x * 4
-				pr, pg, pb, a := srcRow[si], srcRow[si+1], srcRow[si+2], srcRow[si+3]
-				idx := dstOff + x
-				if a != 255 {
-					if !hasAlpha {
-						ensureAlpha(idx)
-						hasAlpha = true
-					}
-					if a != 0 {
-						alphaBinary = false
-					}
-					alpha[idx] = a
-				} else if hasAlpha {
-					alpha[idx] = 255
-				}
-				if a != 0 {
-					var r, g, bl byte
-					if a == 255 {
-						r, g, bl = pr, pg, pb
-					} else {
-						r = byte(min(255, (uint32(pr)*255+uint32(a)/2)/uint32(a)))
-						g = byte(min(255, (uint32(pg)*255+uint32(a)/2)/uint32(a)))
-						bl = byte(min(255, (uint32(pb)*255+uint32(a)/2)/uint32(a)))
-					}
-					ri := idx * 3
-					rgb[ri], rgb[ri+1], rgb[ri+2] = r, g, bl
-					if r != g || g != bl {
-						isGray = false
-						isBinary = false
-					} else if r != 0 && r != 255 {
-						isBinary = false
-					}
+		dstOff := y * w
+		for x := range w {
+			if x&4095 == 4095 {
+				if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
 				}
 			}
-		}
-	default:
-		for y := range h {
-			if err := ctx.Err(); err != nil {
-				return EncodedImageStream{}, err
-			}
-			dstOff := y * w
-			for x := range w {
-				if x&4095 == 4095 {
-					if err := ctx.Err(); err != nil {
-						return EncodedImageStream{}, err
-					}
-				}
-				c := baseimage.NRGBAAt(pixels, b.Min.X+x, b.Min.Y+y)
-				idx := dstOff + x
-				if c.A != 255 {
-					if !hasAlpha {
-						ensureAlpha(idx)
-						hasAlpha = true
-					}
-					if c.A != 0 {
-						alphaBinary = false
-					}
-					alpha[idx] = c.A
-				} else if hasAlpha {
-					alpha[idx] = 255
+			c := baseimage.NRGBAAt(pixels, b.Min.X+x, b.Min.Y+y)
+			idx := dstOff + x
+			if c.A != 255 {
+				if !hasAlpha {
+					ensureAlpha(idx)
+					hasAlpha = true
 				}
 				if c.A != 0 {
-					ri := idx * 3
-					rgb[ri], rgb[ri+1], rgb[ri+2] = c.R, c.G, c.B
-					if c.R != c.G || c.G != c.B {
-						isGray = false
-						isBinary = false
-					} else if c.R != 0 && c.R != 255 {
-						isBinary = false
-					}
+					alphaBinary = false
+				}
+				alpha[idx] = c.A
+			} else if hasAlpha {
+				alpha[idx] = 255
+			}
+			if c.A != 0 {
+				ri := idx * 3
+				rgb[ri], rgb[ri+1], rgb[ri+2] = c.R, c.G, c.B
+				if c.R != c.G || c.G != c.B {
+					isGray = false
+					isBinary = false
+				} else if c.R != 0 && c.R != 255 {
+					isBinary = false
 				}
 			}
 		}
@@ -717,18 +648,493 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 	return res, nil
 }
 
-// tryLossyJPEG 尝试以有损JPEG编码并优化，仅当体积小于既有无损流时采纳
+// acquireImageZlibWriter 从对象池借用并绑定目标缓冲的zlib压缩写入器
+// 入参: dst 输出缓冲, level zlib压缩级别
+// 返回: *zlib.Writer 压缩写入器, int 池槽位, error 级别错误
+func acquireImageZlibWriter(dst io.Writer, level int) (*zlib.Writer, int, error) {
+	slot := zlibPoolSlot(level)
+	if slot >= 0 {
+		if cached := pdfImageZlibPools[slot].Get(); cached != nil {
+			zw := cached.(*zlib.Writer)
+			zw.Reset(dst)
+			return zw, slot, nil
+		}
+	}
+	zw, err := zlib.NewWriterLevel(dst, level)
+	if err != nil {
+		return nil, -1, err
+	}
+	return zw, slot, nil
+}
+
+// releaseImageZlibWriter 将已关闭的zlib压缩写入器解除输出引用并归还对象池
+// 入参: zw 压缩写入器, slot 池槽位
+func releaseImageZlibWriter(zw *zlib.Writer, slot int) {
+	if zw == nil || slot < 0 {
+		return
+	}
+	zw.Reset(io.Discard)
+	pdfImageZlibPools[slot].Put(zw)
+}
+
+// extractRGBA8Row 将*image.NRGBA或*image.RGBA单行像素分离为非预乘RGB与Alpha行缓冲
+// 入参: pixels 源图像, y 行号, w 宽度, isNRGBA 是否为NRGBA, rgbDst RGB目标行, aDst Alpha目标行
+func extractRGBA8Row(pixels image.Image, y, w int, isNRGBA bool, rgbDst, aDst []byte) {
+	if isNRGBA {
+		src := pixels.(*image.NRGBA)
+		b := src.Bounds()
+		srcRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
+		for x := range w {
+			si, ri := x*4, x*3
+			a := srcRow[si+3]
+			if aDst != nil {
+				aDst[x] = a
+			}
+			if a != 0 {
+				rgbDst[ri], rgbDst[ri+1], rgbDst[ri+2] = srcRow[si], srcRow[si+1], srcRow[si+2]
+			} else {
+				rgbDst[ri], rgbDst[ri+1], rgbDst[ri+2] = 0, 0, 0
+			}
+		}
+		return
+	}
+	src := pixels.(*image.RGBA)
+	b := src.Bounds()
+	srcRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
+	for x := range w {
+		si, ri := x*4, x*3
+		pr, pg, pb, a := srcRow[si], srcRow[si+1], srcRow[si+2], srcRow[si+3]
+		if aDst != nil {
+			aDst[x] = a
+		}
+		if a == 255 {
+			rgbDst[ri], rgbDst[ri+1], rgbDst[ri+2] = pr, pg, pb
+		} else if a != 0 {
+			ua := uint32(a)
+			half := ua >> 1
+			rgbDst[ri] = byte(min(255, (uint32(pr)*255+half)/ua))
+			rgbDst[ri+1] = byte(min(255, (uint32(pg)*255+half)/ua))
+			rgbDst[ri+2] = byte(min(255, (uint32(pb)*255+half)/ua))
+		} else {
+			rgbDst[ri], rgbDst[ri+1], rgbDst[ri+2] = 0, 0, 0
+		}
+	}
+}
+
+// probeRGBA8Image 零分配单遍扫描8位RGBA图像，检测灰度、二值、透明通道与PNG Up预测器收益
+// 入参: ctx 取消上下文, pixels 源*image.NRGBA或*image.RGBA
+// 返回: rgba8ProbeResult 探测结果, error 取消错误
+func probeRGBA8Image(ctx context.Context, pixels image.Image) (rgba8ProbeResult, error) {
+	b := pixels.Bounds()
+	w, h := b.Dx(), b.Dy()
+	res := rgba8ProbeResult{isGray: true, isBinary: true, alphaBinary: true}
+	stepY := max(1, h/32)
+	var rgbPlain, rgbUp, aPlain, aUp uint64
+	absI8 := func(v byte) uint64 {
+		d := int(int8(v))
+		if d < 0 {
+			d = -d
+		}
+		return uint64(d)
+	}
+	if src, ok := pixels.(*image.NRGBA); ok {
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return res, err
+				}
+			}
+			row := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
+			samplePred := h > 1 && y > 0 && (y-1)%stepY == 0
+			var prevRow []byte
+			if samplePred {
+				prevRow = src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y-1):]
+			}
+			for x := range w {
+				si := x * 4
+				r, g, bl, a := row[si], row[si+1], row[si+2], row[si+3]
+				if a != 255 {
+					res.hasAlpha = true
+					if a != 0 {
+						res.alphaBinary = false
+					}
+				}
+				if a != 0 && (res.isGray || res.isBinary) {
+					if r != g || g != bl {
+						res.isGray = false
+						res.isBinary = false
+					} else if r != 0 && r != 255 {
+						res.isBinary = false
+					}
+				}
+				if samplePred && x&7 == 0 {
+					var pr, pa byte
+					if prevRow[si+3] != 0 {
+						pr = prevRow[si]
+					}
+					pa = prevRow[si+3]
+					curR := byte(0)
+					if a != 0 {
+						curR = r
+					}
+					rgbPlain += absI8(curR)
+					rgbUp += absI8(curR - pr)
+					aPlain += absI8(a)
+					aUp += absI8(a - pa)
+				}
+			}
+		}
+	} else {
+		src := pixels.(*image.RGBA)
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return res, err
+				}
+			}
+			row := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
+			samplePred := h > 1 && y > 0 && (y-1)%stepY == 0
+			var prevRow []byte
+			if samplePred {
+				prevRow = src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y-1):]
+			}
+			for x := range w {
+				si := x * 4
+				pr, pg, pb, a := row[si], row[si+1], row[si+2], row[si+3]
+				if a != 255 {
+					res.hasAlpha = true
+					if a != 0 {
+						res.alphaBinary = false
+					}
+				}
+				var r byte
+				if a == 255 {
+					r = pr
+					if res.isGray || res.isBinary {
+						if pr != pg || pg != pb {
+							res.isGray = false
+							res.isBinary = false
+						} else if pr != 0 && pr != 255 {
+							res.isBinary = false
+						}
+					}
+				} else if a != 0 {
+					ua := uint32(a)
+					half := ua >> 1
+					r = byte(min(255, (uint32(pr)*255+half)/ua))
+					if res.isGray || res.isBinary {
+						g := byte(min(255, (uint32(pg)*255+half)/ua))
+						bl := byte(min(255, (uint32(pb)*255+half)/ua))
+						if r != g || g != bl {
+							res.isGray = false
+							res.isBinary = false
+						} else if r != 0 && r != 255 {
+							res.isBinary = false
+						}
+					}
+				}
+				if samplePred && x&7 == 0 {
+					var prevR byte
+					pa := prevRow[si+3]
+					if pa == 255 {
+						prevR = prevRow[si]
+					} else if pa != 0 {
+						prevR = byte(min(255, (uint32(prevRow[si])*255+uint32(pa)/2)/uint32(pa)))
+					}
+					rgbPlain += absI8(r)
+					rgbUp += absI8(r - prevR)
+					aPlain += absI8(a)
+					aUp += absI8(a - pa)
+				}
+			}
+		}
+	}
+	res.rgbPreferUp = h > 1 && w*h*3 >= 64 && rgbUp < rgbPlain
+	res.alphaPreferUp = h > 1 && w*h >= 64 && aUp < aPlain
+	return res, nil
+}
+
+// writeStreamRow 将单行样本按原始或PNG Up预测器直喂zlib写入器
+// 入参: zw zlib写入器, cur 当前行样本, prev 上一行样本(首行为nil), enc 预测输出行(长度len(cur)+1), useUp 是否启用Up预测器
+// 返回: error 写入错误
+func writeStreamRow(zw *zlib.Writer, cur, prev, enc []byte, useUp bool) error {
+	if !useUp {
+		_, err := zw.Write(cur)
+		return err
+	}
+	enc[0] = 2
+	if prev == nil {
+		copy(enc[1:], cur)
+	} else {
+		for i, v := range cur {
+			enc[1+i] = v - prev[i]
+		}
+	}
+	_, err := zw.Write(enc)
+	return err
+}
+
+// pack1BitRow 将单行0/255灰度样本打包进预分配的1位大端行缓冲
+// 入参: src 单行灰度样本, dst 目标1位行缓冲
+func pack1BitRow(src, dst []byte) {
+	clear(dst)
+	for x, v := range src {
+		if v != 0 {
+			dst[x>>3] |= 0x80 >> uint(x&7)
+		}
+	}
+}
+
+// makeUpDecodeParms 构造PNG Up(Predictor=12)标准PDF解码参数字典
+// 入参: width 图像宽, colors 通道数, bpc 位深
+// 返回: pdfgo.Dictionary 解码参数字典
+func makeUpDecodeParms(width, colors, bpc int) pdfgo.Dictionary {
+	return pdfgo.Dictionary{
+		"Predictor":        pdfgo.Integer(12),
+		"Colors":           pdfgo.Integer(colors),
+		"BitsPerComponent": pdfgo.Integer(bpc),
+		"Columns":          pdfgo.Integer(width),
+	}
+}
+
+// encodeRGBA8Streaming 对8位NRGBA/RGBA图像执行行级流式RGB+Alpha分流，消除整图RGB/Alpha大缓冲分配
+// 入参: ctx 取消上下文, pixels 源*image.NRGBA或*image.RGBA, compression 压缩配置, level zlib级别, interpolate 可选插值开关
+// 返回: EncodedImageStream 编码结果, error 编码或取消错误
+func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
+	b := pixels.Bounds()
+	w, h := b.Dx(), b.Dy()
+	_, isNRGBA := pixels.(*image.NRGBA)
+	probe, err := probeRGBA8Image(ctx, pixels)
+	if err != nil {
+		return EncodedImageStream{}, err
+	}
+	tryBoth := compression.Mode == pdfgo.CompressionLossless
+	streamPass := func(useMainUp, useAlphaUp, needMain, needAlpha bool) ([]byte, []byte, error) {
+		var mainBuf, alphaBuf bytes.Buffer
+		var mainZW, alphaZW *zlib.Writer
+		mainSlot, alphaSlot := -1, -1
+		if needMain {
+			mainZW, mainSlot, err = acquireImageZlibWriter(&mainBuf, level)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer func() {
+				if mainZW != nil {
+					_ = mainZW.Close()
+				}
+			}()
+		}
+		if needAlpha {
+			alphaZW, alphaSlot, err = acquireImageZlibWriter(&alphaBuf, level)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer func() {
+				if alphaZW != nil {
+					_ = alphaZW.Close()
+				}
+			}()
+		}
+		rgbCur := make([]byte, w*3)
+		var mainPrev, mainEnc, grayCur, mainPack []byte
+		if needMain {
+			if probe.isGray {
+				grayCur = make([]byte, w)
+				if probe.isBinary {
+					mainPack = make([]byte, (w+7)/8)
+				} else if useMainUp {
+					mainPrev = make([]byte, w)
+					mainEnc = make([]byte, w+1)
+				}
+			} else if useMainUp {
+				mainPrev = make([]byte, w*3)
+				mainEnc = make([]byte, w*3+1)
+			}
+		}
+		var aCur, aPrev, aEnc, aPack []byte
+		if needAlpha {
+			aCur = make([]byte, w)
+			if probe.alphaBinary {
+				aPack = make([]byte, (w+7)/8)
+			} else if useAlphaUp {
+				aPrev = make([]byte, w)
+				aEnc = make([]byte, w+1)
+			}
+		}
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+			extractRGBA8Row(pixels, y, w, isNRGBA, rgbCur, aCur)
+			if needMain {
+				if probe.isGray {
+					for x := range w {
+						grayCur[x] = rgbCur[x*3]
+					}
+					if probe.isBinary {
+						pack1BitRow(grayCur, mainPack)
+						if _, err := mainZW.Write(mainPack); err != nil {
+							return nil, nil, err
+						}
+					} else {
+						var prev []byte
+						if y > 0 {
+							prev = mainPrev
+						}
+						if err := writeStreamRow(mainZW, grayCur, prev, mainEnc, useMainUp); err != nil {
+							return nil, nil, err
+						}
+						if useMainUp {
+							mainPrev, grayCur = grayCur, mainPrev
+						}
+					}
+				} else {
+					var prev []byte
+					if y > 0 {
+						prev = mainPrev
+					}
+					if err := writeStreamRow(mainZW, rgbCur, prev, mainEnc, useMainUp); err != nil {
+						return nil, nil, err
+					}
+					if useMainUp {
+						mainPrev, rgbCur = rgbCur, mainPrev
+					}
+				}
+			}
+			if needAlpha {
+				if probe.alphaBinary {
+					pack1BitRow(aCur, aPack)
+					if _, err := alphaZW.Write(aPack); err != nil {
+						return nil, nil, err
+					}
+				} else {
+					var prev []byte
+					if y > 0 {
+						prev = aPrev
+					}
+					if err := writeStreamRow(alphaZW, aCur, prev, aEnc, useAlphaUp); err != nil {
+						return nil, nil, err
+					}
+					if useAlphaUp {
+						aPrev, aCur = aCur, aPrev
+					}
+				}
+			}
+		}
+		if mainZW != nil {
+			if err := mainZW.Close(); err != nil {
+				return nil, nil, err
+			}
+			releaseImageZlibWriter(mainZW, mainSlot)
+			mainZW = nil
+		}
+		if alphaZW != nil {
+			if err := alphaZW.Close(); err != nil {
+				return nil, nil, err
+			}
+			releaseImageZlibWriter(alphaZW, alphaSlot)
+			alphaZW = nil
+		}
+		return mainBuf.Bytes(), alphaBuf.Bytes(), nil
+	}
+	canMainUp := h > 1 && !probe.isBinary && ((probe.isGray && w*h >= 64) || (!probe.isGray && w*h*3 >= 64))
+	canAlphaUp := probe.hasAlpha && h > 1 && !probe.alphaBinary && w*h >= 64
+	var mainData, alphaData []byte
+	var mainUp, alphaUp bool
+	if !tryBoth {
+		mainUp = canMainUp && probe.rgbPreferUp
+		alphaUp = canAlphaUp && probe.alphaPreferUp
+		mainData, alphaData, err = streamPass(mainUp, alphaUp, true, probe.hasAlpha)
+		if err != nil {
+			return EncodedImageStream{}, err
+		}
+	} else {
+		plainMain, plainAlpha, pErr := streamPass(false, false, true, probe.hasAlpha)
+		if pErr != nil {
+			return EncodedImageStream{}, pErr
+		}
+		mainData, alphaData = plainMain, plainAlpha
+		if canMainUp || canAlphaUp {
+			upMain, upAlpha, uErr := streamPass(canMainUp, canAlphaUp, canMainUp, canAlphaUp)
+			if uErr != nil {
+				return EncodedImageStream{}, uErr
+			}
+			if canMainUp && len(upMain) < len(mainData) {
+				mainData = upMain
+				mainUp = true
+			}
+			if canAlphaUp && len(upAlpha) < len(alphaData) {
+				alphaData = upAlpha
+				alphaUp = true
+			}
+		}
+	}
+	var mainDict pdfgo.Dictionary
+	if probe.isGray {
+		if probe.isBinary {
+			mainDict = makeImageDict(w, h, "DeviceGray", 1, "FlateDecode", nil, interpolate)
+		} else {
+			var parms pdfgo.Dictionary
+			if mainUp {
+				parms = makeUpDecodeParms(w, 1, 8)
+			}
+			mainDict = makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
+			if compression.Mode == pdfgo.CompressionLossy && !probe.hasAlpha {
+				grayImg := image.NewGray(image.Rect(0, 0, w, h))
+				rgbRow := make([]byte, w*3)
+				for y := range h {
+					extractRGBA8Row(pixels, y, w, isNRGBA, rgbRow, nil)
+					dstRow := grayImg.Pix[y*grayImg.Stride:]
+					for x := range w {
+						dstRow[x] = rgbRow[x*3]
+					}
+				}
+				if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+					mainData = jpg
+					mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+				}
+			}
+		}
+	} else {
+		var parms pdfgo.Dictionary
+		if mainUp {
+			parms = makeUpDecodeParms(w, 3, 8)
+		}
+		mainDict = makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", parms, interpolate)
+		if compression.Mode == pdfgo.CompressionLossy && !probe.hasAlpha {
+			if jpg, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
+				mainData = jpg
+				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+			}
+		}
+	}
+	res := EncodedImageStream{Dict: mainDict, Data: mainData}
+	if probe.hasAlpha {
+		if probe.alphaBinary {
+			res.SMaskDict = makeImageDict(w, h, "DeviceGray", 1, "FlateDecode", nil, interpolate)
+		} else {
+			var parms pdfgo.Dictionary
+			if alphaUp {
+				parms = makeUpDecodeParms(w, 1, 8)
+			}
+			res.SMaskDict = makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
+		}
+		res.SMaskData = alphaData
+	}
+	return res, nil
+}
+
+// tryLossyJPEG 尝试以gfxgo最优Huffman表编码有损JPEG，仅当体积小于既有无损流时采纳
 // 入参: ctx 取消上下文, img 源图像, quality JPEG质量, maxBytes 现有无损流字节数
 // 返回: []byte JPEG字节, bool 是否更小可采纳
 func tryLossyJPEG(ctx context.Context, img image.Image, quality, maxBytes int) ([]byte, bool) {
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+	if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: quality, OptimizeCoding: true}); err != nil {
 		return nil, false
 	}
 	cand := buf.Bytes()
-	if opt, err := pdfgo.OptimizeJPEG(ctx, cand); err == nil && len(opt) < len(cand) {
-		cand = opt
-	}
 	if len(cand) < maxBytes {
 		return cand, true
 	}

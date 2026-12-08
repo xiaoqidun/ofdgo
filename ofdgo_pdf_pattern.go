@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"image"
 	"math"
@@ -419,10 +420,20 @@ func (p *pdfImporter) foldDensePattern(source *pdfgo.TilingPattern, cell pdfImpo
 		folded = cropped
 	}
 	var encoded bytes.Buffer
-	if err := pdfgo.EncodePNG(p.ctx, &encoded, folded); err != nil {
+	if err := encodePDFPNGContext(p.ctx, &encoded, folded, pdfImageOpaque(folded), max(1, p.imageWorkers)); err != nil {
 		return false, err
 	}
-	id, err := p.editor.addDecodedImageContext(p.ctx, encoded.Bytes(), folded)
+	var id string
+	if !pdfImageIsBinary(folded) {
+		raw := encoded.Bytes()
+		checksum := sha256.Sum256(raw)
+		id, err = p.editor.addOwnedPreparedImageContext(p.ctx, raw, folded.Bounds().Size(), "png", checksum)
+		if err == nil && p.workerImageChecksums != nil {
+			p.workerImageChecksums[id] = checksum
+		}
+	} else {
+		id, err = p.editor.addDecodedImageContext(p.ctx, encoded.Bytes(), folded)
+	}
 	if err != nil {
 		return false, err
 	}

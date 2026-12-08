@@ -26,6 +26,16 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
+// xpsOutlineNode 暂存选页裁剪阶段的XPS目录层级节点
+type xpsOutlineNode struct {
+	level      int32
+	title      string
+	hadTarget  bool
+	targetPage int
+	actions    []Action
+	children   []*xpsOutlineNode
+}
+
 // importMetadata 将XPS核心属性元数据映射并写入OFD DocInfo
 // 入参: ctx 取消Context
 // 返回: error 读取错误
@@ -130,27 +140,125 @@ func (p *xpsImporter) importOutlines(ctx context.Context) error {
 	if p.reader == nil {
 		return nil
 	}
-	ds, err := p.reader.DocumentStructure(ctx, p.docIndex)
-	if err != nil {
-		if errors.Is(err, xpsgo.ErrNotFound) {
-			return nil
+	docs := p.involvedDocs
+	if len(docs) == 0 {
+		docs = []int{p.docIndex}
+	}
+	for _, docIdx := range docs {
+		ds, err := p.reader.DocumentStructure(ctx, docIdx)
+		if err != nil {
+			if errors.Is(err, xpsgo.ErrNotFound) {
+				continue
+			}
+			if p.strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				return err
+			}
+			p.addWarning(Diagnostic{Document: docIdx + 1, Message: err.Error()})
+			continue
 		}
-		if p.strict || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		if ds == nil || ds.Outline == nil || len(ds.Outline.Entries) == 0 {
+			continue
+		}
+		if err := p.applyDocumentOutline(ctx, docIdx, ds.Part, ds.Outline); err != nil {
 			return err
 		}
-		p.addWarning(Diagnostic{Document: p.docIndex + 1, Message: err.Error()})
-		return nil
 	}
-	if ds == nil || ds.Outline == nil || len(ds.Outline.Entries) == 0 {
-		return nil
+	return nil
+}
+
+// pruneXPSOutlineNodes 自底向上剪枝指向未选页且无有效子节点的XPS目录条目
+// 入参: nodes 同级目录节点切片
+// 返回: []*xpsOutlineNode 过滤后的节点切片
+func pruneXPSOutlineNodes(nodes []*xpsOutlineNode) []*xpsOutlineNode {
+	kept := nodes[:0]
+	for _, node := range nodes {
+		node.children = pruneXPSOutlineNodes(node.children)
+		if len(node.actions) > 0 || !node.hadTarget || len(node.children) > 0 {
+			kept = append(kept, node)
+		}
 	}
-	return p.applyDocumentOutline(ctx, ds.Part, ds.Outline)
+	return kept
 }
 
 // applyDocumentOutline 按Level层级将DocumentOutline条目写入编辑器大纲树
-// 入参: ctx 取消Context, basePart 结构部件URI, outline 源目录树
+// 入参: ctx 取消Context, docIdx 源文档零基索引, basePart 结构部件URI, outline 源目录树
 // 返回: error 添加错误
-func (p *xpsImporter) applyDocumentOutline(ctx context.Context, basePart string, outline *xpsgo.DocumentOutline) error {
+func (p *xpsImporter) applyDocumentOutline(ctx context.Context, docIdx int, basePart string, outline *xpsgo.DocumentOutline) error {
+	if p.selectedOnly {
+		var roots []*xpsOutlineNode
+		var stack []*xpsOutlineNode
+		for _, entry := range outline.Entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			title := strings.TrimSpace(entry.Description)
+			if title == "" {
+				title = entry.Target
+			}
+			if title == "" {
+				continue
+			}
+			targetPage := -1
+			var actions []Action
+			if entry.Target != "" {
+				actions = p.resolveLinkAction(ctx, basePart, entry.Target)
+				if len(actions) > 0 && actions[0].Goto != nil && actions[0].Goto.Dest != nil {
+					for idx, pid := range p.pageIDs {
+						if pid == actions[0].Goto.Dest.PageID {
+							targetPage = idx
+							break
+						}
+					}
+				}
+			}
+			for len(stack) > 0 && stack[len(stack)-1].level >= entry.Level {
+				stack = stack[:len(stack)-1]
+			}
+			node := &xpsOutlineNode{
+				level:      entry.Level,
+				title:      title,
+				hadTarget:  entry.Target != "",
+				targetPage: targetPage,
+				actions:    actions,
+			}
+			if len(stack) == 0 {
+				roots = append(roots, node)
+			} else {
+				parent := stack[len(stack)-1]
+				parent.children = append(parent.children, node)
+			}
+			stack = append(stack, node)
+		}
+		roots = pruneXPSOutlineNodes(roots)
+		var emit func(parent []int, list []*xpsOutlineNode) error
+		emit = func(parent []int, list []*xpsOutlineNode) error {
+			for _, node := range list {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				nodePath, err := p.editor.AddOutline(parent, node.title, node.targetPage)
+				if err != nil {
+					if p.strict {
+						return err
+					}
+					continue
+				}
+				if len(node.actions) > 0 {
+					if err := p.editor.SetOutlineActions(nodePath, node.actions); err != nil {
+						if p.strict {
+							return err
+						}
+						p.addWarning(Diagnostic{Document: docIdx + 1, Part: basePart, Element: "OutlineEntry", Message: err.Error()})
+					}
+				}
+				if err := emit(nodePath, node.children); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return emit(nil, roots)
+	}
 	type stackFrame struct {
 		level int32
 		path  []int
@@ -199,7 +307,7 @@ func (p *xpsImporter) applyDocumentOutline(ctx context.Context, basePart string,
 				if p.strict {
 					return err
 				}
-				p.addWarning(Diagnostic{Document: p.docIndex + 1, Part: basePart, Element: "OutlineEntry", Message: err.Error()})
+				p.addWarning(Diagnostic{Document: docIdx + 1, Part: basePart, Element: "OutlineEntry", Message: err.Error()})
 			}
 		}
 		stack = append(stack, stackFrame{level: entry.Level, path: nodePath})
@@ -242,7 +350,9 @@ func (p *xpsImporter) resolveLinkAction(ctx context.Context, basePart, uri strin
 	}
 	localIdx, ok := p.pagePartIndex[target.Part]
 	if !ok {
-		if target.Page >= p.pageOffset && target.Page < p.pageOffset+len(p.pageIDs) {
+		if p.sourcePages != nil {
+			localIdx, ok = p.globalToLocal[target.Page]
+		} else if target.Page >= p.pageOffset && target.Page < p.pageOffset+len(p.pageIDs) {
 			localIdx = target.Page - p.pageOffset
 			ok = true
 		}

@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path"
 	"slices"
+	"strings"
 )
 
 // fontCleanupDirectory 检查SFNT表目录或字体集合索引，不读取字形数据
@@ -146,23 +148,14 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 		}
 	}
 	var stagedRaw map[string][]byte
+	stagedSkipped := make(map[string]*editorStagedPage)
 	for name, data := range parts {
 		if data != nil {
 			view.files[name] = data
 			continue
 		}
 		if staged := generated[name].staged; staged != nil {
-			input := imageInput{ReadCloser: staged.open(), ctx: ctx}
-			raw, readErr := io.ReadAll(input)
-			_ = input.Close()
-			if readErr != nil {
-				return readErr
-			}
-			view.files[name] = raw
-			if stagedRaw == nil {
-				stagedRaw = make(map[string][]byte)
-			}
-			stagedRaw[name] = raw
+			stagedSkipped[name] = staged
 		}
 	}
 	if err := view.initRootContext(ctx); err != nil {
@@ -208,6 +201,9 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 					continue
 				}
 				seen[name] = true
+				if stagedSkipped[name] != nil {
+					continue
+				}
 				candidate, err := view.fontCleanupCandidate(ctx, name)
 				if err != nil {
 					return err
@@ -218,8 +214,36 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 			}
 		}
 	}
-	if err := pruneUnreferencedFiles(ctx, view, slices.Collect(maps.Keys(candidates))...); err != nil {
-		return err
+	if len(candidates) > 0 {
+		for name, staged := range stagedSkipped {
+			ref := generated[name].refs
+			needsLoad := ref == nil
+			if !needsLoad {
+				for cand := range candidates {
+					if ref.files[cand] {
+						needsLoad = true
+						break
+					}
+				}
+			}
+			if !needsLoad {
+				continue
+			}
+			input := imageInput{ReadCloser: staged.open(), ctx: ctx}
+			raw, readErr := io.ReadAll(input)
+			_ = input.Close()
+			if readErr != nil {
+				return readErr
+			}
+			view.files[name] = raw
+			if stagedRaw == nil {
+				stagedRaw = make(map[string][]byte)
+			}
+			stagedRaw[name] = raw
+		}
+		if err := pruneUnreferencedFiles(ctx, view, slices.Collect(maps.Keys(candidates))...); err != nil {
+			return err
+		}
 	}
 	if err := e.subsetPackageFonts(ctx, view, parts, removed, generated, protectedFiles, compressedFonts); err != nil {
 		return err
@@ -247,10 +271,24 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 	return nil
 }
 
-// fontCleanupCandidate 检查字体目录与文件范围，仅将可识别字体交给引用清理流程
+// isNonFontCleanupExt 判断扩展名是否属于明显的XML或媒体非字体文件，免去无效开流探头
+// 入参: name 包内路径
+// 返回: bool 是否可跳过字体头探测
+func isNonFontCleanupExt(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".xml", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".jp2", ".j2k", ".jb2", ".jbig2", ".jxr", ".wdp", ".hdp", ".jxl", ".webp", ".icc", ".icm", ".esl", ".pdf", ".svg", ".txt", ".json":
+		return true
+	}
+	return false
+}
+
+// fontCleanupCandidate 检查字体目录与文件范围，按扩展名跳过明显非字体后仅将可识别字体交给引用清理流程
 // 入参: ctx 取消上下文, name 包内文件路径
 // 返回: bool 是否为候选字体, error 读取或取消错误
 func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, error) {
+	if isNonFontCleanupExt(name) {
+		return false, ctx.Err()
+	}
 	input, err := r.openFile(name)
 	if err != nil {
 		return false, err
@@ -294,8 +332,8 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 	var references map[string]*editorResourceRefs
 	var safe bool
 	var err error
-	if e.output != nil && e.output.references != nil {
-		refs, resources, references, safe, err = scanEditorResourceFiles(ctx, e.source.reader, view.files, generated, names, nil, progress, true, e.output.references)
+	if e.output != nil && (e.output.references != nil || e.output.scan != nil) {
+		refs, resources, references, safe, err = e.scanOutputResourcesSnapshot(ctx, e.source.reader, view.files, generated, names, progress, true)
 	} else {
 		refs, resources, references, safe, err = scanEditorResources(ctx, view, view.files, generated, names, progress, true)
 	}

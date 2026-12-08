@@ -171,6 +171,12 @@ type pdfConservativeBounds struct {
 	unbounded bool
 }
 
+// pdfCachedLinearMesh 缓存单页三角网格的线性颜色预评估结果，避免重复计算
+type pdfCachedLinearMesh struct {
+	colors [][3][4]float64
+	linear []bool
+}
+
 // pdfCompositeCache 在单页内复用几何、图像分量及蒙版内容
 type pdfCompositeCache struct {
 	runtime         *Runtime
@@ -186,6 +192,8 @@ type pdfCompositeCache struct {
 	imageColor      pdfCompositeImageColor
 	masks           map[*pdfgo.SoftMask][]pdfCompositeNode
 	meshes          map[*pdfgo.MeshGradient]*codecpdf.MeshPrepared
+	meshErrors      map[*pdfgo.MeshGradient]error
+	meshLinear      map[*pdfgo.MeshGradient]pdfCachedLinearMesh
 	linearMeshes    *renderCache[pdfLinearMeshKey, []pdfgo.MeshTriangle]
 	patterns        map[pdfgo.Paint]*pdfCompositePattern
 	shadingPatterns map[*pdfgo.ShadingPattern][]pdfCompositeNode
@@ -196,12 +204,168 @@ type pdfCompositeCache struct {
 	groups          map[*pdfgo.GroupMark]Box
 }
 
-// pdfCompositeScratch 复用像素及蒙版缓冲，不跨页持有活动内容
+// pdfCompositeScratch 复用像素及蒙版缓冲，通过全局对象池跨合成区域复用
 type pdfCompositeScratch struct {
 	pixels     codecpdf.CompositeBuffers[pdfCompositePixel]
+	pixels32   codecpdf.CompositeBuffers[codecpdf.CompositePixel32]
 	masks      codecpdf.CompositeBuffers[float64]
 	channels   codecpdf.CompositeBuffers[uint8]
 	subRasters [8][]byte
+}
+
+// pdfCompositeScratchPool 全局复用局部合成临时缓冲，消除反复分配与大块清零开销
+var pdfCompositeScratchPool = sync.Pool{
+	New: func() any { return &pdfCompositeScratch{} },
+}
+
+// pdfCompositeTilePool 全局复用双精度合成瓦片像素主缓冲
+var pdfCompositeTilePool sync.Pool
+
+// pdfCompositeTile32Pool 全局复用单精度合成瓦片像素主缓冲
+var pdfCompositeTile32Pool sync.Pool
+
+// pdfCompositeNRGBAPool 全局复用中小尺寸局部合成NRGBA输出像素切片
+var pdfCompositeNRGBAPool sync.Pool
+
+// acquireCompositeScratch 从全局池借用局部合成暂存器
+// 返回: *pdfCompositeScratch 可独占复用的暂存器
+func acquireCompositeScratch() *pdfCompositeScratch {
+	return pdfCompositeScratchPool.Get().(*pdfCompositeScratch)
+}
+
+// releaseCompositeScratch 将局部合成暂存器归还全局池
+// 入参: s 待归还暂存器
+func releaseCompositeScratch(s *pdfCompositeScratch) {
+	if s != nil {
+		pdfCompositeScratchPool.Put(s)
+	}
+}
+
+// acquireCompositeTile 从全局池借用双精度瓦片主像素切片
+// 入参: count 所需像素数
+// 返回: []pdfCompositePixel 瓦片缓冲
+func acquireCompositeTile(count int) []pdfCompositePixel {
+	if v := pdfCompositeTilePool.Get(); v != nil {
+		buf := *v.(*[]pdfCompositePixel)
+		if cap(buf) >= count {
+			return buf[:count]
+		}
+	}
+	return make([]pdfCompositePixel, count)
+}
+
+// releaseCompositeTile 归还双精度瓦片主像素切片至全局池
+// 入参: buf 待归还切片
+func releaseCompositeTile(buf []pdfCompositePixel) {
+	if cap(buf) == 0 || cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
+		return
+	}
+	b := buf[:0]
+	pdfCompositeTilePool.Put(&b)
+}
+
+// acquireCompositeTile32 从全局池借用单精度瓦片主像素切片
+// 入参: count 所需像素数
+// 返回: []codecpdf.CompositePixel32 单精度瓦片缓冲
+func acquireCompositeTile32(count int) []codecpdf.CompositePixel32 {
+	if v := pdfCompositeTile32Pool.Get(); v != nil {
+		buf := *v.(*[]codecpdf.CompositePixel32)
+		if cap(buf) >= count {
+			return buf[:count]
+		}
+	}
+	return make([]codecpdf.CompositePixel32, count)
+}
+
+// releaseCompositeTile32 归还单精度瓦片主像素切片至全局池
+// 入参: buf 待归还切片
+func releaseCompositeTile32(buf []codecpdf.CompositePixel32) {
+	if cap(buf) == 0 || cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
+		return
+	}
+	b := buf[:0]
+	pdfCompositeTile32Pool.Put(&b)
+}
+
+// acquireCompositeNRGBA 为局部合成借用已清零的NRGBA输出图像，大尺寸直接独立分配
+// 入参: w 图像宽度, h 图像高度
+// 返回: *image.NRGBA 输出图像, bool 是否来自池化缓冲
+func acquireCompositeNRGBA(w, h int) (*image.NRGBA, bool) {
+	need := w * h * 4
+	if need <= 0 || need > 8<<20 {
+		return image.NewNRGBA(image.Rect(0, 0, w, h)), false
+	}
+	if v := pdfCompositeNRGBAPool.Get(); v != nil {
+		pix := *v.(*[]byte)
+		if cap(pix) >= need {
+			pix = pix[:need]
+			clear(pix)
+			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true
+		}
+	}
+	pix := make([]byte, need)
+	return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true
+}
+
+// releaseCompositeNRGBA 在编码完成后将池化NRGBA底层切片归还全局池
+// 入参: img 输出图像, pooled 是否来自池化分配
+func releaseCompositeNRGBA(img *image.NRGBA, pooled bool) {
+	if !pooled || img == nil || cap(img.Pix) == 0 || cap(img.Pix) > 8<<20 {
+		return
+	}
+	pix := img.Pix[:0]
+	pdfCompositeNRGBAPool.Put(&pix)
+}
+
+// compositeNodeSupportsFast32 递归检查节点树是否满足常规sRGB或Gray单精度快路条件
+// 入参: node 合成节点, space 页面混合空间
+// 返回: bool 是否允许走单精度快路
+func compositeNodeSupportsFast32(node pdfCompositeNode, space *pdfgo.ColorSpace) bool {
+	if g := node.group; g != nil {
+		if g.ColorSpace != nil && !g.ColorSpace.Equal(space) {
+			if !(space.SRGBEquivalent() && g.ColorSpace.SRGBEquivalent()) {
+				return false
+			}
+		}
+		for _, child := range node.children {
+			if !compositeNodeSupportsFast32(child, space) {
+				return false
+			}
+		}
+		return true
+	}
+	s, fill, stroke := node.style()
+	if s.Transfer != nil || s.Halftone != nil || s.FillOverprint || s.StrokeOverprint {
+		return false
+	}
+	if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil) {
+		return false
+	}
+	if stroke && (s.Stroke.Tiling != nil || s.Stroke.Shading != nil) {
+		return false
+	}
+	return true
+}
+
+// compositeCanUseFast32 判断局部合成区域是否启用24字节单精度快路
+// 入参: space 页面混合空间, hasTransfer 是否含设备传递函数, backdrop 背景节点列表, node 目标节点
+// 返回: bool 是否启用单精度快路
+func compositeCanUseFast32(space *pdfgo.ColorSpace, hasTransfer bool, backdrop []pdfCompositeNode, node pdfCompositeNode) bool {
+	if hasTransfer || space == nil {
+		return false
+	}
+	if !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
+		return false
+	}
+	if !compositeNodeSupportsFast32(node, space) {
+		return false
+	}
+	for _, b := range backdrop {
+		if !compositeNodeSupportsFast32(b, space) {
+			return false
+		}
+	}
+	return true
 }
 
 // direct 检查sRGB图元能否使用标准OFD透明度而无需背景合成
@@ -799,6 +963,24 @@ func (c *pdfCompositor) releasePixels(pixels []pdfCompositePixel) {
 	}
 }
 
+// acquirePixels32 为当前合成器借用单精度像素缓冲
+// 入参: count 所需像素数量
+// 返回: []codecpdf.CompositePixel32 尚未初始化的单精度缓冲
+func (c *pdfCompositor) acquirePixels32(count int) []codecpdf.CompositePixel32 {
+	if c.scratch == nil {
+		c.scratch = &pdfCompositeScratch{}
+	}
+	return c.scratch.pixels32.Acquire(count)
+}
+
+// releasePixels32 归还当前调用不再访问的单精度像素缓冲
+// 入参: pixels 当前调用借用的缓冲
+func (c *pdfCompositor) releasePixels32(pixels []codecpdf.CompositePixel32) {
+	if c.scratch != nil {
+		c.scratch.pixels32.Release(pixels)
+	}
+}
+
 // acquireChannels 借用图案通道标记，仅在设备函数需要时分配
 // 入参: count 当前块像素数
 // 返回: []uint8 尚未初始化的独占通道缓冲
@@ -1221,7 +1403,10 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 						return err
 					}
 				}
-				if len(mark.Glyphs) > 1 && (mark.Style.AlphaIsShape || mark.Style.Fill.Alpha != 1 || mark.Style.Stroke.Alpha != 1 || mark.Style.SoftMask != nil || !codecpdf.NormalBlend(mark.Style.BlendMode) || mark.Mode%4 == 1 || mark.Mode%4 == 2) {
+				paintMode := mark.Mode % 4
+				needsFill := paintMode == 0 || paintMode == 2
+				needsStroke := paintMode == 1 || paintMode == 2
+				if len(mark.Glyphs) > 1 && (mark.Style.AlphaIsShape || mark.Style.SoftMask != nil || !codecpdf.NormalBlend(mark.Style.BlendMode) || needsFill && mark.Style.Fill.Alpha != 1 || needsStroke && mark.Style.Stroke.Alpha != 1) {
 					for i := range mark.Glyphs {
 						glyph := mark
 						glyph.Glyphs, glyph.Positions, glyph.Clip = mark.Glyphs[i:i+1], mark.Positions[i:i+1], nil
@@ -1371,6 +1556,7 @@ func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Vis
 			nodes = nodes[0].children
 		}
 	}
+	implicitOverprint := false
 	if space == nil {
 		space = &pdfgo.ColorSpace{Model: "DeviceRGB"}
 		found, err := p.processOverprint(nodes)
@@ -1379,11 +1565,17 @@ func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Vis
 		}
 		if found {
 			space = &pdfgo.ColorSpace{Model: "DeviceCMYK"}
+			implicitOverprint = true
 		}
 	}
 	p.compositeNodes = nil
 	p.transferBackdrop = false
 	p.compositeSpace = space
+	prevImplicitOverprint := p.implicitOverprint
+	p.implicitOverprint = implicitOverprint
+	defer func() {
+		p.implicitOverprint = prevImplicitOverprint
+	}()
 	device, err := p.transferDevice(space, nodes)
 	if err != nil {
 		return err
@@ -1437,12 +1629,20 @@ func pdfSameColorSpace(a, b *pdfgo.ColorSpace) bool {
 // 入参: a 首样式, b 后续样式, mode 文本渲染模式
 // 返回: bool 是否完全等价
 func pdfSameTextStyle(a, b pdfgo.Style, mode int) bool {
-	if a.BlendMode != b.BlendMode || a.AlphaIsShape != b.AlphaIsShape || a.FillOverprint != b.FillOverprint || a.StrokeOverprint != b.StrokeOverprint || a.RenderingIntent != b.RenderingIntent || a.ColorConversion != b.ColorConversion || a.SoftMask != b.SoftMask || a.Transfer != b.Transfer || a.Halftone != b.Halftone || a.Fill.RGB != b.Fill.RGB || a.Fill.Alpha != b.Fill.Alpha || !pdfSameColorSpace(a.Fill.Space, b.Fill.Space) || a.Fill.Values != b.Fill.Values || a.Fill.None != b.Fill.None || len(a.Clips) != len(b.Clips) {
+	if a.BlendMode != b.BlendMode || a.AlphaIsShape != b.AlphaIsShape || a.FillOverprint != b.FillOverprint || a.StrokeOverprint != b.StrokeOverprint || a.RenderingIntent != b.RenderingIntent || a.ColorConversion != b.ColorConversion || a.SoftMask != b.SoftMask || a.Transfer != b.Transfer || a.Halftone != b.Halftone || len(a.Clips) != len(b.Clips) {
 		return false
 	}
-	if mode == 2 {
+	if mode != 1 {
+		if a.Fill.RGB != b.Fill.RGB || a.Fill.Alpha != b.Fill.Alpha || !pdfSameColorSpace(a.Fill.Space, b.Fill.Space) || a.Fill.Values != b.Fill.Values || a.Fill.None != b.Fill.None {
+			return false
+		}
+	}
+	if mode == 1 || mode == 2 {
 		if a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPhase != b.DashPhase || a.StrokeAdjust != b.StrokeAdjust || !slices.Equal(a.Dash, b.Dash) || a.Stroke.RGB != b.Stroke.RGB || a.Stroke.Alpha != b.Stroke.Alpha || !pdfSameColorSpace(a.Stroke.Space, b.Stroke.Space) || a.Stroke.Values != b.Stroke.Values || a.Stroke.None != b.Stroke.None || a.Stroke.CMYK != b.Stroke.CMYK || a.Stroke.Colorant != b.Stroke.Colorant || a.Stroke.Process != b.Stroke.Process || a.Stroke.Tiling != nil || b.Stroke.Tiling != nil || a.Stroke.Axial != nil || b.Stroke.Axial != nil || a.Stroke.Radial != nil || b.Stroke.Radial != nil || a.Stroke.Mesh != nil || b.Stroke.Mesh != nil || a.Stroke.Function != nil || b.Stroke.Function != nil || a.Stroke.Shading != nil || b.Stroke.Shading != nil {
 			return false
+		}
+		if mode == 1 && len(a.Clips) == 0 {
+			return true
 		}
 	}
 	if len(a.Clips) == 0 && a.Fill.CMYK == b.Fill.CMYK && a.Fill.Colorant == b.Fill.Colorant && a.Fill.Process == b.Fill.Process && a.Fill.Tiling == nil && b.Fill.Tiling == nil && a.Fill.Axial == nil && b.Fill.Axial == nil && a.Fill.Radial == nil && b.Fill.Radial == nil && a.Fill.Mesh == nil && b.Fill.Mesh == nil && a.Fill.Function == nil && b.Fill.Function == nil && a.Fill.Shading == nil && b.Fill.Shading == nil {
@@ -1465,21 +1665,23 @@ func pdfGlyphAdvance(glyph pdfgo.Glyph, size, hscale float64) float64 {
 // 入参: mark 文本图元
 // 返回: bool 是否允许参与同行合并
 func canMergeDirectTextMark(mark *pdfgo.TextMark) bool {
-	if mark == nil || mark.Font == nil || mark.Font.Subtype == "Type3" || mark.Size <= 0 || mark.HorizontalScale <= 0 || mark.Clip != nil || mark.Replacement != nil || (mark.Mode != 0 && mark.Mode != 2 && mark.Mode != 3) || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
+	if mark == nil || mark.Font == nil || mark.Font.Subtype == "Type3" || mark.Size <= 0 || mark.HorizontalScale <= 0 || mark.Clip != nil || mark.Replacement != nil || (mark.Mode != 0 && mark.Mode != 1 && mark.Mode != 2 && mark.Mode != 3) || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
 		return false
 	}
 	s := mark.Style
 	if s.SoftMask != nil || s.Transfer != nil || s.Halftone != nil || s.AlphaIsShape || s.FillOverprint || !codecpdf.NormalBlend(s.BlendMode) {
 		return false
 	}
-	f := s.Fill
-	if mark.Mode != 3 && f.Alpha != 1 {
-		return false
+	if mark.Mode != 1 {
+		f := s.Fill
+		if mark.Mode != 3 && f.Alpha != 1 {
+			return false
+		}
+		if f.Tiling != nil || f.Axial != nil || f.Radial != nil || f.Mesh != nil || f.Function != nil || f.Shading != nil {
+			return false
+		}
 	}
-	if f.Tiling != nil || f.Axial != nil || f.Radial != nil || f.Mesh != nil || f.Function != nil || f.Shading != nil {
-		return false
-	}
-	if mark.Mode == 2 {
+	if mark.Mode == 1 || mark.Mode == 2 {
 		st := s.Stroke
 		if s.StrokeOverprint || st.Alpha != 1 || st.Tiling != nil || st.Axial != nil || st.Radial != nil || st.Mesh != nil || st.Function != nil || st.Shading != nil {
 			return false
@@ -1505,7 +1707,7 @@ func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.Text
 	prevGlyph := first.Glyphs[len(first.Glyphs)-1]
 	yTol := 0.05 * first.Size
 	ySnap := 1e-4 * first.Size
-	minGap, maxGap := -0.25*first.Size, 3*first.Size
+	minGap, maxGap := -0.25*first.Size, 24*first.Size
 	end := start + 1
 	totalGlyphs := len(first.Glyphs)
 	for end < len(nodes) {
@@ -1519,7 +1721,7 @@ func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.Text
 		if m.Font != first.Font || m.Size != first.Size || m.HorizontalScale != first.HorizontalScale || m.Mode != first.Mode || m.Clip != nil || m.Replacement != nil || len(m.Glyphs) == 0 || len(m.Glyphs) != len(m.Positions) {
 			break
 		}
-		if m.Mode == 2 && m.StrokeMatrix != first.StrokeMatrix {
+		if (m.Mode == 1 || m.Mode == 2) && m.StrokeMatrix != first.StrokeMatrix {
 			break
 		}
 		if hasStructure && m.Sequence != first.Sequence {
@@ -1884,16 +2086,24 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 	if !ok {
 		return fmt.Errorf("invalid PDF compositing transform")
 	}
+	step := 25.4 / p.rasterDPI
+	alignedX := math.Floor(box.X/step) * step
+	alignedY := math.Floor(box.Y/step) * step
+	alignedX1 := math.Ceil((box.X+box.W)/step) * step
+	alignedY1 := math.Ceil((box.Y+box.H)/step) * step
+	box = Box{X: alignedX, Y: alignedY, W: alignedX1 - alignedX, H: alignedY1 - alignedY}
 	w, h, err := (&RasterPage{Width: box.W, Height: box.H, DPI: p.rasterDPI}).PixelSize()
 	if err != nil {
 		return err
 	}
+	box.W = float64(w) * step
+	box.H = float64(h) * step
 	if err := p.ctx.Err(); err != nil {
 		return err
 	}
-	output := image.NewNRGBA(image.Rect(0, 0, w, h))
+	output, pooledOutput := acquireCompositeNRGBA(w, h)
+	defer releaseCompositeNRGBA(output, pooledOutput)
 	cache := p.compositingCache()
-	step := 25.4 / p.rasterDPI
 	tilesX := (w + pdfCompositeTileSize - 1) / pdfCompositeTileSize
 	tilesY := (h + pdfCompositeTileSize - 1) / pdfCompositeTileSize
 	var filteredBackdrop []pdfCompositeNode
@@ -1969,8 +2179,9 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 			}
 		}
 	}
-	buffer := make([]pdfCompositePixel, min(pdfCompositeTileSize, w)*min(pdfCompositeTileSize, h))
-	scratch := &pdfCompositeScratch{}
+	tileCap := min(pdfCompositeTileSize, w) * min(pdfCompositeTileSize, h)
+	scratch := acquireCompositeScratch()
+	defer releaseCompositeScratch(scratch)
 	var transfers []*pdfgo.TransferFunction
 	var previousTransfers []*pdfgo.TransferFunction
 	device := p.transferModel
@@ -1986,16 +2197,53 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 		hasTransfer = hasTransfer || found
 	}
 	if hasTransfer {
-		transfers = make([]*pdfgo.TransferFunction, len(buffer))
-		previousTransfers = make([]*pdfgo.TransferFunction, len(buffer))
+		transfers = make([]*pdfgo.TransferFunction, tileCap)
+		previousTransfers = make([]*pdfgo.TransferFunction, tileCap)
 	}
 	var origins pdfOriginSet
+	if compositeCanUseFast32(space, hasTransfer, filteredBackdrop, node) {
+		buffer32 := acquireCompositeTile32(tileCap)
+		defer releaseCompositeTile32(buffer32)
+		graySpace := space.Model == "DeviceGray" && !space.Calibrated()
+		for ty, y := 0, 0; y < h; ty, y = ty+1, y+pdfCompositeTileSize {
+			for tx, x := 0, 0; x < w; tx, x = tx+1, x+pdfCompositeTileSize {
+				if err := p.ctx.Err(); err != nil {
+					return err
+				}
+				width, height := min(pdfCompositeTileSize, w-x), min(pdfCompositeTileSize, h-y)
+				c := pdfCompositor{importer: p, box: Box{X: box.X + float64(x)*step, Y: box.Y + float64(y)*step, W: float64(width) * step, H: float64(height) * step}, width: width, height: height, inverse: inverse, cache: cache, scratch: scratch, origins: &origins, masks: map[*pdfgo.SoftMask][]float64{}}
+				pixels := buffer32[:width*height]
+				clear(pixels)
+				tileBackdrop := filteredBackdrop
+				if tileBuckets != nil {
+					tileBackdrop = tileBuckets[ty*tilesX+tx]
+				}
+				if len(tileBackdrop) != 0 {
+					if err := c.draw32(tileBackdrop, pixels, space); err != nil {
+						c.releaseMasks()
+						return err
+					}
+					for i := range pixels {
+						pixels[i].Effect = 0
+					}
+				}
+				if err := c.draw32([]pdfCompositeNode{node}, pixels, space); err != nil {
+					c.releaseMasks()
+					return err
+				}
+				codecpdf.CompositeWriteTileOutput32(pixels, output, x, y, width, height, graySpace, flatten)
+				c.releaseMasks()
+			}
+		}
+		return p.appendRasterGroup(output, box, 1, origins.origin)
+	}
+	buffer := acquireCompositeTile(tileCap)
+	defer releaseCompositeTile(buffer)
 	for ty, y := 0, 0; y < h; ty, y = ty+1, y+pdfCompositeTileSize {
 		for tx, x := 0, 0; x < w; tx, x = tx+1, x+pdfCompositeTileSize {
 			if err := p.ctx.Err(); err != nil {
 				return err
 			}
-			runtime.Gosched()
 			width, height := min(pdfCompositeTileSize, w-x), min(pdfCompositeTileSize, h-y)
 			c := pdfCompositor{importer: p, box: Box{X: box.X + float64(x)*step, Y: box.Y + float64(y)*step, W: float64(width) * step, H: float64(height) * step}, width: width, height: height, inverse: inverse, cache: cache, scratch: scratch, origins: &origins, masks: map[*pdfgo.SoftMask][]float64{}}
 			if transfers != nil {
@@ -2033,11 +2281,37 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 	return p.appendRasterGroup(output, box, 1, origins.origin)
 }
 
-// compositeWriteTileOutput 将合成块像素转换到sRGB并写入输出图像，对非sRGB大块启用多行并行
+// compositeWriteTileOutput 将合成块像素转换到sRGB并写入输出图像，优先使用批量ColorConverter转换与公式快路
 // 入参: ctx 上下文, pixels 合成像素, output 输出图像, x 块左偏移, y 块上偏移, width 块宽, height 块高, space 混合空间, flatten 是否平铺白底, transfers 传递函数表, previousTransfers 背景传递函数表, device 设备空间名
 // 返回: error 转换或取消错误
 func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, output *image.NRGBA, x, y, width, height int, space *pdfgo.ColorSpace, flatten bool, transfers, previousTransfers []*pdfgo.TransferFunction, device pdfgo.Name) error {
+	srgbSpace := &pdfgo.ColorSpace{Model: "DeviceRGB"}
+	fastSRGB := transfers == nil && space.SRGBEquivalent()
+	fastGray := transfers == nil && space != nil && space.Model == "DeviceGray" && !space.Calibrated()
+	fastCMYK := transfers == nil && space != nil && space.Model == "DeviceCMYK" && !space.Calibrated()
+	var converter pdfgo.ColorConverter
+	useBatch := false
+	srcComp := 0
+	if transfers == nil && !fastSRGB && !fastGray && !fastCMYK && space != nil {
+		var err error
+		converter, err = srgbSpace.PrepareConversion(space, "RelativeColorimetric", pdfgo.ColorConversion{})
+		if err != nil {
+			return err
+		}
+		if space.Model != "Lab" && converter.SourceComponents() > 0 && converter.DestinationComponents() == 3 {
+			srcComp = converter.SourceComponents()
+			useBatch = true
+		}
+	}
 	writeRows := func(y0, y1 int) error {
+		var batchSrc []float64
+		var batchDst []float64
+		var batchCols []int
+		if useBatch {
+			batchSrc = make([]float64, 0, width*srcComp)
+			batchDst = make([]float64, 0, width*3)
+			batchCols = make([]int, 0, width)
+		}
 		var colorValues [4]float64
 		var colorRGB [3]float64
 		colorReady := false
@@ -2047,6 +2321,43 @@ func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, o
 			}
 			rowStart := ry * width
 			pixRow := output.Pix[(y+ry)*output.Stride+x*4:]
+			if useBatch {
+				batchSrc = batchSrc[:0]
+				batchCols = batchCols[:0]
+				for rx := range width {
+					pixel := pixels[rowStart+rx]
+					if pixel.Effect == 0 {
+						continue
+					}
+					batchSrc = append(batchSrc, pixel.Values[:srcComp]...)
+					batchCols = append(batchCols, rx)
+				}
+				if len(batchCols) == 0 {
+					continue
+				}
+				batchDst = batchDst[:len(batchCols)*3]
+				if err := converter.ConvertSlice(batchDst, batchSrc); err != nil {
+					return err
+				}
+				for idx, rx := range batchCols {
+					pixel := pixels[rowStart+rx]
+					r, g, b := batchDst[idx*3], batchDst[idx*3+1], batchDst[idx*3+2]
+					alpha := pixel.Alpha
+					if flatten {
+						invA := 1 - alpha
+						r = alpha*r + invA
+						g = alpha*g + invA
+						b = alpha*b + invA
+						alpha = 1
+					}
+					off := rx * 4
+					pixRow[off] = uint8(math.Round(r * 255))
+					pixRow[off+1] = uint8(math.Round(g * 255))
+					pixRow[off+2] = uint8(math.Round(b * 255))
+					pixRow[off+3] = uint8(math.Round(alpha * 255))
+				}
+				continue
+			}
 			for rx := range width {
 				i := rowStart + rx
 				pixel := pixels[i]
@@ -2055,7 +2366,15 @@ func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, o
 				}
 				var rgb [3]float64
 				var err error
-				if transfers != nil && device == "DeviceCMYK" {
+				if fastSRGB {
+					rgb = [3]float64{pixel.Values[0], pixel.Values[1], pixel.Values[2]}
+				} else if fastGray {
+					g := pixel.Values[0]
+					rgb = [3]float64{g, g, g}
+				} else if fastCMYK {
+					k := 1 - pixel.Values[3]
+					rgb = [3]float64{(1 - pixel.Values[0]) * k, (1 - pixel.Values[1]) * k, (1 - pixel.Values[2]) * k}
+				} else if transfers != nil && device == "DeviceCMYK" {
 					values := pixel.Values
 					if flatten {
 						for j := range values {
@@ -2072,8 +2391,11 @@ func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, o
 					if colorReady && pixel.Values == colorValues {
 						rgb = colorRGB
 					} else {
-						rgb, err = codecpdf.OutputColor(space, pixel.Values)
-						if err == nil {
+						converted, convErr := converter.Convert(pixel.Values[:space.Components()])
+						if convErr != nil {
+							err = convErr
+						} else {
+							rgb = [3]float64{converted[0], converted[1], converted[2]}
 							colorValues, colorRGB, colorReady = pixel.Values, rgb, true
 						}
 					}
@@ -2107,7 +2429,7 @@ func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, o
 		return nil
 	}
 	workers := conversionWorkers(ctx)
-	if workers > 1 && transfers == nil && !space.SRGBEquivalent() && height >= 32 && width*height >= 4096 {
+	if workers > 1 && transfers == nil && !fastSRGB && !fastGray && !fastCMYK && height >= 32 && width*height >= 4096 {
 		if workers > height/8 {
 			workers = max(1, height/8)
 		}

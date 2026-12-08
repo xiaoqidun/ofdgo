@@ -16,9 +16,11 @@ package ofdgo
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"maps"
 	"path"
 	"strings"
@@ -326,6 +328,52 @@ func (r *Reader) versionMatchedSignatureKeys(ctx context.Context, listPath strin
 	return keys
 }
 
+// probeRootElementContext 流式仅读取XML首个StartElement即刻关闭流，避免整文件解压与反序列化
+// 入参: ctx 取消上下文, name 包内文件路径
+// 返回: xml.Name 根元素名称与命名空间, bool 是否存在有效根元素, error 取消错误
+func (r *Reader) probeRootElementContext(ctx context.Context, name string) (xml.Name, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return xml.Name{}, false, err
+	}
+	clean := cleanPackagePath(name)
+	if !validPackagePath(clean) {
+		return xml.Name{}, false, nil
+	}
+	var src io.Reader
+	var closer io.Closer
+	if data, ok := r.files[clean]; ok {
+		src = bytes.NewReader(data)
+	} else {
+		rc, err := r.openFile(clean)
+		if err != nil {
+			if ctx.Err() != nil {
+				return xml.Name{}, false, ctx.Err()
+			}
+			return xml.Name{}, false, nil
+		}
+		src, closer = imageInput{ReadCloser: rc, ctx: ctx}, rc
+	}
+	if closer != nil {
+		defer closer.Close()
+	}
+	decoder := xml.NewDecoder(src)
+	for {
+		if err := ctx.Err(); err != nil {
+			return xml.Name{}, false, err
+		}
+		tok, err := decoder.Token()
+		if err != nil {
+			if ctx.Err() != nil {
+				return xml.Name{}, false, ctx.Err()
+			}
+			return xml.Name{}, false, nil
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			return se.Name, true, nil
+		}
+	}
+}
+
 // versionOwnSignatureListContext 从当前版本文件清单中查找包含本版本有效签名的独立签名列表
 // 入参: ctx 取消上下文, version 当前版本描述, preferredDir 优先匹配的目录路径
 // 返回: string 命中的独立签名列表包内路径，未命中返回空字符串
@@ -349,6 +397,10 @@ func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version Doc
 			continue
 		}
 		seen[loc] = true
+		rootName, ok, probeErr := r.probeRootElementContext(ctx, loc)
+		if probeErr != nil || !ok || rootName.Local != "Signatures" || classifyOFDNamespace(rootName.Space) == ofdXMLUnknown {
+			continue
+		}
 		raw, err := r.readFileViewContext(ctx, loc)
 		if err != nil {
 			continue

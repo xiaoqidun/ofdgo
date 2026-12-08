@@ -21,6 +21,7 @@ import (
 	"maps"
 	"math"
 	"strings"
+	"sync"
 
 	basethreed "github.com/xiaoqidun/ofdgo/internal/base/threed"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
@@ -30,10 +31,127 @@ import (
 // pdfModelAttachmentLimit 限制单次转换保留的共享模型索引数量
 const pdfModelAttachmentLimit = 1024
 
+// pdfThreeDKey 按流对象引用或流指针唯一标识三维模型源
+type pdfThreeDKey struct {
+	ref    pdfgo.Reference
+	stream *pdfgo.Stream
+}
+
+// pdfSharedThreeDEntry 保存单次解码后的只读U3D模型结果
+type pdfSharedThreeDEntry struct {
+	done  chan struct{}
+	model *basethreed.U3DModel
+	err   error
+}
+
+// pdfSharedThreeDCache 在PDF转写会话及并行Worker间缓存已解码的只读U3D模型
+type pdfSharedThreeDCache struct {
+	mu      sync.Mutex
+	entries map[pdfThreeDKey]*pdfSharedThreeDEntry
+}
+
 // pdfThreeDMarkupState 复用同页批注的宿主解析及模型校验，不保留模型解码缓冲
 type pdfThreeDMarkupState struct {
 	sources map[pdfgo.Reference]pdfgo.ThreeD
 	sums    map[*pdfgo.Stream][16]byte
+}
+
+// newPDFSharedThreeDCache 创建会话级U3D模型解码缓存
+// 返回: *pdfSharedThreeDCache 并发安全缓存
+func newPDFSharedThreeDCache() *pdfSharedThreeDCache {
+	return &pdfSharedThreeDCache{entries: make(map[pdfThreeDKey]*pdfSharedThreeDEntry)}
+}
+
+// has 检查指定模型键是否已存在解码缓存条目
+// 入参: key 三维模型标识键
+// 返回: bool 是否已缓存
+func (c *pdfSharedThreeDCache) has(key pdfThreeDKey) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	entry, ok := c.entries[key]
+	c.mu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case <-entry.done:
+		return entry.err == nil && entry.model != nil
+	default:
+		return false
+	}
+}
+
+// load 并发去重解码并缓存只读U3D模型，失败时不占位
+// 入参: ctx 取消Context, key 模型键, decode 实际解码函数
+// 返回: *basethreed.U3DModel 只读模型, error 解码或取消错误
+func (c *pdfSharedThreeDCache) load(ctx context.Context, key pdfThreeDKey, decode func() (*basethreed.U3DModel, error)) (*basethreed.U3DModel, error) {
+	if c == nil || (key.ref == (pdfgo.Reference{}) && key.stream == nil) {
+		return decode()
+	}
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-entry.done:
+			return entry.model, entry.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if len(c.entries) >= pdfModelAttachmentLimit {
+		c.mu.Unlock()
+		return decode()
+	}
+	entry := &pdfSharedThreeDEntry{done: make(chan struct{})}
+	c.entries[key] = entry
+	c.mu.Unlock()
+	model, err := decode()
+	entry.model, entry.err = model, err
+	if err != nil {
+		c.mu.Lock()
+		if c.entries[key] == entry {
+			delete(c.entries, key)
+		}
+		c.mu.Unlock()
+	}
+	close(entry.done)
+	return model, err
+}
+
+// threeDModelKey 为PDF三维模型流构造稳定去重键
+// 入参: stream 模型流指针
+// 返回: pdfThreeDKey 去重键
+func (p *pdfImporter) threeDModelKey(stream *pdfgo.Stream) pdfThreeDKey {
+	if stream == nil {
+		return pdfThreeDKey{}
+	}
+	if !p.hasReferenceDocuments() && stream.Reference != (pdfgo.Reference{}) {
+		return pdfThreeDKey{ref: stream.Reference}
+	}
+	return pdfThreeDKey{ref: stream.Reference, stream: stream}
+}
+
+// decodeU3DModel 获取并缓存只读U3D模型，避免同文档多视图或多页重复全量解码
+// 入参: ctx 取消Context, stream 模型流, data 原始模型字节，可为空时从流读取
+// 返回: *basethreed.U3DModel 只读模型, error 解码或取消错误
+func (p *pdfImporter) decodeU3DModel(ctx context.Context, stream *pdfgo.Stream, data []byte) (*basethreed.U3DModel, error) {
+	if p.sharedThreeD == nil {
+		p.sharedThreeD = newPDFSharedThreeDCache()
+	}
+	key := p.threeDModelKey(stream)
+	return p.sharedThreeD.load(ctx, key, func() (*basethreed.U3DModel, error) {
+		raw := data
+		if len(raw) == 0 && stream != nil && p.reader != nil {
+			var err error
+			raw, err = p.reader.DecodeStreamContext(ctx, stream)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return basethreed.DecodeU3D(ctx, raw, basethreed.U3DOptions{})
+	})
 }
 
 // threeDAnnotation 按非交互呈现规则处理激活状态，保留原始模型与附件动作
@@ -71,10 +189,12 @@ func (p *pdfImporter) threeDAnnotation(ctx context.Context, page *pdfgo.Page, an
 	var paint func(*pdfImporter) error
 	hasStaticView := false
 	if source.ActivationPolicy.Activation != "XA" {
-		if data == nil {
-			data, err = p.editor.source.reader.AttachmentData(id)
-			if err != nil {
-				return err
+		if data == nil && (source.Format != "U3D" || p.sharedThreeD == nil || !p.sharedThreeD.has(p.threeDModelKey(source.Stream))) {
+			if p.editor.source != nil && p.editor.source.reader != nil {
+				data, err = p.editor.source.reader.AttachmentData(id)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		paint, err = p.threeDPainter(ctx, page, source, annotation, data)
@@ -150,7 +270,7 @@ func (p *pdfImporter) threeDPainter(ctx context.Context, page *pdfgo.Page, sourc
 		if source.Format != "U3D" {
 			return nil, &pdfgo.UnsupportedError{Feature: "3D model format " + string(source.Format)}
 		}
-		model, err := basethreed.DecodeU3D(ctx, data, basethreed.U3DOptions{})
+		model, err := p.decodeU3DModel(ctx, source.Stream, data)
 		if err != nil {
 			return nil, err
 		}
