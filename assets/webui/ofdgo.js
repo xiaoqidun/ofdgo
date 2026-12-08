@@ -3507,13 +3507,12 @@ function addGradientStop(position, color, transparency, source) {
 	const row = document.createElement("div");
 	row.paintSource = source;
 	row.className = "gradient-stop-row";
-	for (const [type, value, label] of [["color", color, "色标颜色"], ["number", position, "色标位置"], ["number", transparency, "色标透明度"]]) {
+	for (const [type, value] of [["color", color], ["number", position], ["number", transparency]]) {
 		const input = document.createElement("input");
 		input.type = type;
 		if (type === "color") input.className = "color-input";
 		input.value = value;
 		input.disabled = el.gradientKind.value === "keep";
-		input.title = label;
 		if (type === "number") { input.min = "0"; input.max = "100"; input.step = "any"; input.required = true; }
 		row.append(input);
 	}
@@ -3696,7 +3695,6 @@ async function loadImportFile() {
 				}));
 				el.importStatus.textContent = `共${state.importDocumentCount}个文档${info?.documentsSigned || state.doc.signatureCount ? " · 合并后需验签" : ""}`;
 			} else {
-				el.importPages.title = state.importPageCount ? `页码 1-${state.importPageCount}` : "页码";
 				el.importStatus.textContent = info?.signed ? "保留签章外观，原签名不再有效" : "";
 			}
 			el.importSubmit.disabled = !(state.importDocumentMode ? state.importDocumentCount : state.importPageCount);
@@ -8987,7 +8985,6 @@ function renderFontList() {
 		const enabled = document.createElement("input");
 		enabled.type = "checkbox";
 		enabled.checked = font.enabled;
-		enabled.title = "启用字体";
 		const enabledText = document.createElement("span");
 		enabledText.textContent = font.enabled ? "启用" : "停用";
 		enabled.addEventListener("change", async () => {
@@ -8996,7 +8993,6 @@ function renderFontList() {
 		const name = document.createElement("input");
 		name.className = "font-name-input";
 		name.value = font.name;
-		name.title = "字体文件名或匹配名";
 		name.addEventListener("change", async () => {
 			const next = name.value.trim();
 			if (!next) {
@@ -10200,10 +10196,11 @@ function renderInvoiceBasic(container, draft) {
 		for (const field of fields.filter(field => field.group === group)) {
 			const value = invoiceValue(draft.invoice, field.field);
 			const display = field.field === "standard" ? draft.detail.standardLabel || value : value;
-			invoiceInput(grid, labels[field.field.split(".").at(-1)] || field.label, `Field_${field.field.replaceAll(".", "_")}`, display, value => {
+			const input = invoiceInput(grid, labels[field.field.split(".").at(-1)] || field.label, `Field_${field.field.replaceAll(".", "_")}`, display, value => {
 				invoiceSetValue(draft.invoice, field.field, -1, value);
 				invoiceDirty(draft, "model");
-			}, !state.editing || !(field.editable || !draft.entry && field.field === "currency" && invoiceIsXBRL(draft.invoice)) || !!draft.entry && !draft.detail.capabilities?.edit).title = display !== value ? value : field.label;
+			}, !state.editing || !(field.editable || !draft.entry && field.field === "currency" && invoiceIsXBRL(draft.invoice)) || !!draft.entry && !draft.detail.capabilities?.edit);
+			if (display !== value) input.title = value;
 		}
 	}
 	if (!draft.entry) renderInvoiceAdvanced(container, draft);
@@ -10239,16 +10236,16 @@ function renderInvoiceAdvanced(container, draft) {
 	invoiceInput(details, "名称", "Name", draft.options.name, value => { draft.options.name = value; invoiceDirty(draft, "model"); });
 	const encoding = draft.options.encoding;
 	if (invoiceIsXBRL(draft.invoice)) {
-		invoiceInput(details, "模式", "SchemaRef", encoding.schemaRef, value => { encoding.schemaRef = value; invoiceDirty(draft, "model"); }).title = "schemaRef";
+		invoiceInput(details, "模式", "SchemaRef", encoding.schemaRef, value => { encoding.schemaRef = value; invoiceDirty(draft, "model"); });
 		for (const [key, label] of [["id", "标识"], ["identifier", "主体"], ["scheme", "方案"], ["instant", "时点"], ["startDate", "起日"], ["endDate", "止日"]]) {
-			invoiceInput(details, label, `Context_${key}`, encoding.context[key], value => { encoding.context[key] = value; invoiceDirty(draft, "model"); }).title = `context.${key}`;
+			invoiceInput(details, label, `Context_${key}`, encoding.context[key], value => { encoding.context[key] = value; invoiceDirty(draft, "model"); });
 		}
 		for (const [index, unit] of encoding.units.entries()) {
 			const row = document.createElement("div");
 			row.className = "invoice-unit";
 			details.append(row);
 			for (const [key, label] of [["id", "标识"], ["namespace", "空间"], ["name", "单位"]]) {
-				invoiceInput(row, label, `Unit_${index}_${key}`, unit[key], value => { unit[key] = value; invoiceDirty(draft, "model"); }).title = key === "namespace" ? "命名空间" : label;
+				invoiceInput(row, label, `Unit_${index}_${key}`, unit[key], value => { unit[key] = value; invoiceDirty(draft, "model"); });
 			}
 			settingsButton("删除", () => {
 				encoding.units.splice(index, 1);
@@ -10410,7 +10407,7 @@ function renderInvoiceFields(container, draft) {
 		invoiceInput(container, label, `FactMeta_${key}`, fact[key], value => {
 			fact[key] = value;
 			invoiceDirty(draft, "model");
-		}, !fresh || !state.editing).title = key === "namespace" ? "命名空间" : key === "context" ? "上下文标识" : label;
+		}, !fresh || !state.editing);
 	}
 	if (fact.source?.nodePath) invoiceInput(container, "路径", "FactPath", fact.source.nodePath, () => {}, true);
 	const update = (key, value) => {
@@ -11091,7 +11088,7 @@ function renderStyleResourceSettings(kind) {
 		}
 		settingsSelect(content, "端点", "Cap", [["", "继承"], ["Butt", "平头"], ["Round", "圆头"], ["Square", "方头"]], value.Cap || "");
 		settingsSelect(content, "转角", "Join", [["", "继承"], ["Miter", "尖角"], ["Round", "圆角"], ["Bevel", "斜角"]], value.Join || "");
-		settingsField(content, "间隔", "DashPattern", value.DashPattern || "").title = "虚线间隔";
+		settingsField(content, "间隔", "DashPattern", value.DashPattern || "");
 		settingsField(content, "偏移", "DashOffset", value.DashOffset ?? "", "number", "mm");
 		for (const [key, label] of [["FillColor", "填充"], ["StrokeColor", "描边"]]) {
 			settingsSelect(content, label, key + "Mode", [["keep", "原有"], ["inherit", "继承"], ["solid", "颜色"]], "keep");
@@ -12789,7 +12786,6 @@ function buildBatchRow(item, index) {
 	const pages = document.createElement("input");
 	pages.type = "text";
 	pages.placeholder = "全部";
-	pages.title = "如1-3,5；留空为全部";
 	pages.value = item.pages;
 	pages.disabled = batch.running;
 	pagesCell.append(pages);
