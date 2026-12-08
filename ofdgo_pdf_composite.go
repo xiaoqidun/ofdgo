@@ -164,6 +164,13 @@ type pdfCompositeImageColor struct {
 	ready      bool
 }
 
+// pdfConservativeBounds 保存在PDF原始坐标系中的保守外接矩形，供O(1)相交排斥复用
+type pdfConservativeBounds struct {
+	rect      pdfgo.Rectangle
+	empty     bool
+	unbounded bool
+}
+
 // pdfCompositeCache 在单页内复用几何、图像分量及蒙版内容
 type pdfCompositeCache struct {
 	runtime         *Runtime
@@ -171,6 +178,8 @@ type pdfCompositeCache struct {
 	clips           *renderCache[[32]byte, *pdfCompositeClip]
 	clipPathKeys    map[pdfClipPathRefKey][32]byte
 	bounds          map[pdfCompositeKey]Box
+	pdfNodeBounds   map[pdfCompositeKey]pdfConservativeBounds
+	pdfGroupBounds  map[*pdfgo.GroupMark]pdfConservativeBounds
 	images          map[*pdfgo.Image]*pdfgo.ImageComponents
 	imageMatrix     map[*pdfgo.ImageMark]pdfgo.Matrix
 	imageProcesses  map[pdfImageProcessKey]*pdfgo.ImageProcess
@@ -842,6 +851,213 @@ func (c *pdfCompositeCache) clipCache() *renderCache[[32]byte, *pdfCompositeClip
 	return c.clips
 }
 
+// forAnnotation 派生批注坐标独立视图，共享所有坐标平移无关缓存并隔离受平移影响的页面几何缓存
+// 返回: *pdfCompositeCache 批注合成缓存
+func (c *pdfCompositeCache) forAnnotation() *pdfCompositeCache {
+	if c == nil {
+		return nil
+	}
+	if c.clipPathKeys == nil {
+		c.clipPathKeys = make(map[pdfClipPathRefKey][32]byte)
+	}
+	if c.pdfNodeBounds == nil {
+		c.pdfNodeBounds = make(map[pdfCompositeKey]pdfConservativeBounds)
+	}
+	if c.pdfGroupBounds == nil {
+		c.pdfGroupBounds = make(map[*pdfgo.GroupMark]pdfConservativeBounds)
+	}
+	if c.images == nil {
+		c.images = make(map[*pdfgo.Image]*pdfgo.ImageComponents)
+	}
+	if c.imageProcesses == nil {
+		c.imageProcesses = make(map[pdfImageProcessKey]*pdfgo.ImageProcess)
+	}
+	if c.masks == nil {
+		c.masks = make(map[*pdfgo.SoftMask][]pdfCompositeNode)
+	}
+	if c.meshes == nil {
+		c.meshes = make(map[*pdfgo.MeshGradient]*codecpdf.MeshPrepared)
+	}
+	if c.shadingPatterns == nil {
+		c.shadingPatterns = make(map[*pdfgo.ShadingPattern][]pdfCompositeNode)
+	}
+	if c.shadingSources == nil {
+		c.shadingSources = make(map[pdfShadingSourceKey][]pdfCompositeNode)
+	}
+	if c.textDisjoint == nil {
+		c.textDisjoint = make(map[*pdfgo.GroupMark]bool)
+	}
+	return &pdfCompositeCache{
+		runtime:         c.runtime,
+		clipPathKeys:    c.clipPathKeys,
+		pdfNodeBounds:   c.pdfNodeBounds,
+		pdfGroupBounds:  c.pdfGroupBounds,
+		images:          c.images,
+		imageProcesses:  c.imageProcesses,
+		masks:           c.masks,
+		meshes:          c.meshes,
+		linearMeshes:    c.linearMeshes,
+		shadingPatterns: c.shadingPatterns,
+		shadingSources:  c.shadingSources,
+		transfers:       c.transfers,
+		textDisjoint:    c.textDisjoint,
+	}
+}
+
+// conservativePDFBounds 计算并缓存节点在PDF原始坐标系中的保守轴对齐外接矩形
+// 入参: node 目标节点, inverse 页面毫米坐标到PDF坐标的逆矩阵, step 单像素毫米步长
+// 返回: pdfConservativeBounds 保守边界
+func (c *pdfCompositeCache) conservativePDFBounds(node pdfCompositeNode, inverse pdfgo.Matrix, step float64) pdfConservativeBounds {
+	if node.group != nil {
+		if cached, ok := c.pdfGroupBounds[node.group]; ok {
+			return cached
+		}
+		res := pdfConservativeBounds{empty: true}
+		for _, child := range node.children {
+			cb := c.conservativePDFBounds(child, inverse, step)
+			if cb.unbounded {
+				res = pdfConservativeBounds{unbounded: true}
+				break
+			}
+			if cb.empty {
+				continue
+			}
+			if res.empty {
+				res = cb
+			} else {
+				res.rect.XMin = math.Min(res.rect.XMin, cb.rect.XMin)
+				res.rect.YMin = math.Min(res.rect.YMin, cb.rect.YMin)
+				res.rect.XMax = math.Max(res.rect.XMax, cb.rect.XMax)
+				res.rect.YMax = math.Max(res.rect.YMax, cb.rect.YMax)
+			}
+		}
+		if c.pdfGroupBounds == nil {
+			c.pdfGroupBounds = make(map[*pdfgo.GroupMark]pdfConservativeBounds)
+		}
+		c.pdfGroupBounds[node.group] = res
+		return res
+	}
+	key := pdfCompositeKey{path: node.path, text: node.text, image: node.image}
+	if cached, ok := c.pdfNodeBounds[key]; ok {
+		return cached
+	}
+	store := func(v pdfConservativeBounds) pdfConservativeBounds {
+		if c.pdfNodeBounds == nil {
+			c.pdfNodeBounds = make(map[pdfCompositeKey]pdfConservativeBounds)
+		}
+		c.pdfNodeBounds[key] = v
+		return v
+	}
+	hairlineX := 2 * step * (math.Abs(inverse[0]) + math.Abs(inverse[2]))
+	hairlineY := 2 * step * (math.Abs(inverse[1]) + math.Abs(inverse[3]))
+	if !finite(hairlineX) || !finite(hairlineY) {
+		return store(pdfConservativeBounds{unbounded: true})
+	}
+	if node.path != nil {
+		mark := node.path
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		found := false
+		for _, seg := range mark.Path.Segments {
+			for _, pt := range seg.Points {
+				if !finite(pt.X) || !finite(pt.Y) {
+					return store(pdfConservativeBounds{unbounded: true})
+				}
+				minX, minY = math.Min(minX, pt.X), math.Min(minY, pt.Y)
+				maxX, maxY = math.Max(maxX, pt.X), math.Max(maxY, pt.Y)
+				found = true
+			}
+		}
+		if !found {
+			return store(pdfConservativeBounds{empty: true})
+		}
+		dx, dy := hairlineX, hairlineY
+		if mark.Stroke {
+			m := mark.StrokeMatrix
+			if m == (pdfgo.Matrix{}) {
+				m = pdfgo.Identity()
+			}
+			half := math.Max(mark.Style.LineWidth/2*math.Max(1, mark.Style.MiterLimit), 0)
+			dx += half * (math.Abs(m[0]) + math.Abs(m[2]))
+			dy += half * (math.Abs(m[1]) + math.Abs(m[3]))
+			if !finite(dx) || !finite(dy) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+		}
+		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - dx, YMin: minY - dy, XMax: maxX + dx, YMax: maxY + dy}})
+	}
+	if node.image != nil {
+		m := node.image.Matrix
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, pt := range [4]pdfgo.Point{{}, {X: 1}, {X: 1, Y: 1}, {Y: 1}} {
+			p := m.Apply(pt)
+			if !finite(p.X) || !finite(p.Y) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+			minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
+			maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
+		}
+		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - hairlineX, YMin: minY - hairlineY, XMax: maxX + hairlineX, YMax: maxY + hairlineY}})
+	}
+	if node.text != nil {
+		mark := node.text
+		if len(mark.Positions) == 0 {
+			return store(pdfConservativeBounds{empty: true})
+		}
+		font := mark.Font
+		if font == nil || font.Subtype == "Type3" || !finite(mark.Size) || !finite(mark.HorizontalScale) {
+			return store(pdfConservativeBounds{unbounded: true})
+		}
+		b := font.BoundingBox
+		if b == nil {
+			b = font.FallbackBoundingBox
+		}
+		if b == nil || !finite(b.XMin) || !finite(b.YMin) || !finite(b.XMax) || !finite(b.YMax) {
+			return store(pdfConservativeBounds{unbounded: true})
+		}
+		minOX, minOY, maxOX, maxOY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, pos := range mark.Positions {
+			if !finite(pos.X) || !finite(pos.Y) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+			minOX, minOY = math.Min(minOX, pos.X), math.Min(minOY, pos.Y)
+			maxOX, maxOY = math.Max(maxOX, pos.X), math.Max(maxOY, pos.Y)
+		}
+		size := math.Abs(mark.Size)
+		hscale := math.Abs(mark.HorizontalScale)
+		x0 := (math.Min(b.XMin, -500) - 500) * size * hscale / 1000
+		x1 := (math.Max(b.XMax, 1000) + 500) * size * hscale / 1000
+		y0 := (math.Min(b.YMin, -500) - 500) * size / 1000
+		y1 := (math.Max(b.YMax, 1000) + 500) * size / 1000
+		lx0, lx1 := minOX+x0, maxOX+x1
+		ly0, ly1 := minOY+y0, maxOY+y1
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, pt := range [4]pdfgo.Point{{X: lx0, Y: ly0}, {X: lx1, Y: ly0}, {X: lx1, Y: ly1}, {X: lx0, Y: ly1}} {
+			p := mark.Matrix.Apply(pt)
+			if !finite(p.X) || !finite(p.Y) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+			minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
+			maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
+		}
+		dx, dy := hairlineX, hairlineY
+		mode := mark.Mode % 4
+		if mode == 1 || mode == 2 {
+			m := mark.StrokeMatrix
+			if m == (pdfgo.Matrix{}) {
+				m = pdfgo.Identity()
+			}
+			half := math.Max(mark.Style.LineWidth/2*math.Max(1, mark.Style.MiterLimit), 0)
+			dx += half * (math.Abs(m[0]) + math.Abs(m[2]))
+			dy += half * (math.Abs(m[1]) + math.Abs(m[3]))
+			if !finite(dx) || !finite(dy) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+		}
+		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - dx, YMin: minY - dy, XMax: maxX + dx, YMax: maxY + dy}})
+	}
+	return store(pdfConservativeBounds{unbounded: true})
+}
+
 // compositingCache 按需创建单页合成缓存，页面切换时由导入器释放
 // 返回: *pdfCompositeCache 当前页面缓存
 func (p *pdfImporter) compositingCache() *pdfCompositeCache {
@@ -899,6 +1115,8 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 	var externalNames map[string]bool
 	var embeddedFonts map[*pdfgo.Font]bool
 	var textMarks []pdfgo.TextMark
+	var pathMarks []pdfgo.PathMark
+	var imageMarks []pdfgo.ImageMark
 	replacements := pdfTextReplacements{importer: p, widget: widget}
 	warning := p.warning
 	if backdrop {
@@ -913,6 +1131,20 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 		}
 		textMarks = append(textMarks, mark)
 		return &textMarks[len(textMarks)-1]
+	}
+	storePath := func(mark pdfgo.PathMark) *pdfgo.PathMark {
+		if len(pathMarks) == cap(pathMarks) {
+			pathMarks = make([]pdfgo.PathMark, 0, min(64, max(8, cap(pathMarks)*2)))
+		}
+		pathMarks = append(pathMarks, mark)
+		return &pathMarks[len(pathMarks)-1]
+	}
+	storeImage := func(mark pdfgo.ImageMark) *pdfgo.ImageMark {
+		if len(imageMarks) == cap(imageMarks) {
+			imageMarks = make([]pdfgo.ImageMark, 0, min(64, max(8, cap(imageMarks)*2)))
+		}
+		imageMarks = append(imageMarks, mark)
+		return &imageMarks[len(imageMarks)-1]
 	}
 	var collect func(func(pdfgo.Visitor) error, *pdfgo.ReplacementText) ([]pdfCompositeNode, error)
 	collect = func(walk func(pdfgo.Visitor) error, replacement *pdfgo.ReplacementText) ([]pdfCompositeNode, error) {
@@ -947,7 +1179,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 					return err
 				}
 			}
-			nodes = append(nodes, pdfCompositeNode{path: &mark})
+			nodes = append(nodes, pdfCompositeNode{path: storePath(mark)})
 			return nil
 		}
 		v.Text = func(mark pdfgo.TextMark) error {
@@ -1032,7 +1264,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 					return err
 				}
 			}
-			nodes = append(nodes, pdfCompositeNode{image: &mark})
+			nodes = append(nodes, pdfCompositeNode{image: storeImage(mark)})
 			return nil
 		}
 		v.Group = func(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error) error {
@@ -1389,18 +1621,54 @@ func (p *pdfImporter) emitDirectNodes(nodes []pdfCompositeNode, visitor pdfgo.Vi
 	return nil
 }
 
-// independentFromBackdrop 判断单个非直通图元能否在透明底上独立合成，无需重绘前序背景
-// 入参: node 当前图元, space 页面混合空间
-// 返回: bool 是否与前序背景无关
-func (p *pdfImporter) independentFromBackdrop(node pdfCompositeNode, space *pdfgo.ColorSpace) bool {
-	if !space.SRGBEquivalent() || node.group != nil || node.image != nil {
+// pdfNodeHasHalftone 递归检查图元或透明组是否包含网屏设置
+// 入参: node 待检查图元或透明组
+// 返回: bool 是否含网屏设置
+func pdfNodeHasHalftone(node pdfCompositeNode) bool {
+	if node.group != nil {
+		for _, child := range node.children {
+			if pdfNodeHasHalftone(child) {
+				return true
+			}
+		}
 		return false
+	}
+	s, _, _ := node.style()
+	return s.Halftone != nil
+}
+
+// independentFromBackdrop 按ISO 32000-1第11章透明合成公式判断节点能否在透明底独立合成而无需前序背景
+// 入参: node 当前图元或透明组, space 页面混合空间
+// 返回: bool 是否与前序背景数学无关
+func (p *pdfImporter) independentFromBackdrop(node pdfCompositeNode, space *pdfgo.ColorSpace) bool {
+	if !space.SRGBEquivalent() {
+		return false
+	}
+	if g := node.group; g != nil {
+		if !codecpdf.NormalBlend(g.BlendMode) || g.AlphaIsShape {
+			return false
+		}
+		if g.Isolated {
+			return !pdfNodeHasHalftone(node)
+		}
+		if g.Alpha != 1 || g.Knockout || g.SoftMask != nil || g.ColorSpace != nil && !g.ColorSpace.SRGBEquivalent() {
+			return false
+		}
+		for _, child := range node.children {
+			if !p.independentFromBackdrop(child, space) {
+				return false
+			}
+		}
+		return true
 	}
 	s, fill, stroke := node.style()
-	if !fill || !stroke || s.SoftMask != nil || s.AlphaIsShape || s.FillOverprint || s.StrokeOverprint || s.Transfer != nil || s.Halftone != nil || !codecpdf.NormalBlend(s.BlendMode) {
+	if s.AlphaIsShape || s.FillOverprint || s.StrokeOverprint || s.Transfer != nil || s.Halftone != nil || !codecpdf.NormalBlend(s.BlendMode) {
 		return false
 	}
-	return s.Fill.Tiling == nil && s.Stroke.Tiling == nil && s.Fill.Shading == nil && s.Stroke.Shading == nil
+	if fill && s.Fill.Tiling != nil || stroke && s.Stroke.Tiling != nil {
+		return false
+	}
+	return true
 }
 
 // compositeObjects 按绘制顺序转换图元并保留后续混合所需的背景
@@ -1494,6 +1762,15 @@ func (p *pdfImporter) compositeObjects(nodes []pdfCompositeNode) error {
 				return fmt.Errorf("convert graphic %d: %w", i+1, err)
 			}
 		} else {
+			if !p.transferBackdrop && !transfer && space.SRGBEquivalent() && node.group != nil && node.textObject == nil && node.glyph == nil {
+				g := node.group
+				if !g.Isolated && g.Alpha == 1 && !g.Knockout && !g.AlphaIsShape && g.SoftMask == nil && codecpdf.NormalBlend(g.BlendMode) && (g.ColorSpace == nil || g.ColorSpace.SRGBEquivalent()) {
+					if err := p.compositeObjects(node.children); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			if p.warning == nil {
 				return &pdfgo.UnsupportedError{Feature: "page color-space compositing"}
 			}
@@ -1622,6 +1899,23 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 	var filteredBackdrop []pdfCompositeNode
 	var tileBuckets [][]pdfCompositeNode
 	if len(backdrop) != 0 {
+		pad := 2 * step
+		txMin, tyMin, txMax, tyMax := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		targetFinite := true
+		for _, pt := range [4]pdfgo.Point{
+			{X: box.X - pad, Y: box.Y - pad},
+			{X: box.X + box.W + pad, Y: box.Y - pad},
+			{X: box.X + box.W + pad, Y: box.Y + box.H + pad},
+			{X: box.X - pad, Y: box.Y + box.H + pad},
+		} {
+			p0 := inverse.Apply(pt)
+			if !finite(p0.X) || !finite(p0.Y) {
+				targetFinite = false
+				break
+			}
+			txMin, tyMin = math.Min(txMin, p0.X), math.Min(tyMin, p0.Y)
+			txMax, tyMax = math.Max(txMax, p0.X), math.Max(tyMax, p0.Y)
+		}
 		boundsCalc := pdfCompositor{importer: p, cache: cache}
 		useBuckets := tilesX*tilesY > 1
 		if useBuckets {
@@ -1631,6 +1925,15 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 		for _, prev := range backdrop {
 			if err := p.ctx.Err(); err != nil {
 				return err
+			}
+			if targetFinite {
+				pb := cache.conservativePDFBounds(prev, inverse, step)
+				if pb.empty {
+					continue
+				}
+				if !pb.unbounded && (pb.rect.XMax <= txMin || pb.rect.XMin >= txMax || pb.rect.YMax <= tyMin || pb.rect.YMin >= tyMax) {
+					continue
+				}
 			}
 			var prevBox Box
 			if prev.group != nil {

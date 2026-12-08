@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"unicode/utf16"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -46,11 +47,51 @@ func EmbeddedFontName(name string) string {
 	return name[7:]
 }
 
+// FontProgramNeedsGlyphMap 判断字体封装过程是否依赖PDF源字体的GlyphMap映射
+// 入参: program 原始字体程序字节, programType 字体程序类型, subtype PDF字体子类型, recoverProgram 是否允许容器恢复
+// 返回: bool 是否需要计算GlyphMap以区分或重建cmap表
+func FontProgramNeedsGlyphMap(program []byte, programType, subtype pdfgo.Name, recoverProgram bool) bool {
+	if programType == "FontFile" || programType == "Type1C" || programType == "CIDFontType0C" {
+		return true
+	}
+	if len(program) >= 4 && program[0] == 1 && program[1] == 0 && program[2] >= 4 && program[3] >= 1 && program[3] <= 4 {
+		return true
+	}
+	tables, err := basefont.FileTables(program, 0)
+	if err != nil || len(tables["maxp"]) < 6 {
+		return true
+	}
+	if recoverProgram && len(tables["CFF "]) != 0 && tables["glyf"] == nil {
+		maxp := tables["maxp"]
+		if binary.BigEndian.Uint32(maxp) == 0x00010000 || binary.BigEndian.Uint32(maxp) == 0x00005000 && len(maxp) != 6 {
+			return true
+		}
+	}
+	cmapData := tables["cmap"]
+	if len(cmapData) == 0 {
+		return true
+	}
+	if (subtype == "Type0" || subtype == "TrueType") && cmapNeedsRebuild(cmapData) {
+		return true
+	}
+	if subtype == "Type0" {
+		count := binary.BigEndian.Uint16(tables["maxp"][4:6])
+		if basefont.CmapHasOutOfRangeGlyph(cmapData, count) {
+			for _, glyph := range basefont.ParseCmapMappings(cmapData) {
+				if glyph >= count {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // FontProgram 为PDF子集字体补齐封装表，保留字形轮廓和编号
 // 无效字符表按PDF已解码字形重建，不改变字符对应的字形编号
-// 入参: source PDF字体, type1 已解析的Type1程序，nil时按需解析
+// 入参: source PDF字体, type1 已解析的Type1程序，nil时按需解析, glyphMap 预计算的字形映射，nil时按需获取
 // 返回: []byte 封装后的字体数据, FontRepair 字体修复范围, error 错误信息
-func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program) ([]byte, FontRepair, error) {
+func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program, glyphMap map[rune]uint16) ([]byte, FontRepair, error) {
 	var repair FontRepair
 	program := source.Program
 	if source.ProgramType == "FontFile" {
@@ -138,7 +179,7 @@ func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program) ([]byte, Font
 		changed = true
 	}
 	invalidCmap := false
-	if source.Subtype == "TrueType" || source.Subtype == "Type0" {
+	if (source.Subtype == "TrueType" || source.Subtype == "Type0") && basefont.CmapHasOutOfRangeGlyph(tables["cmap"], count) {
 		mapping := basefont.ParseCmapMappings(tables["cmap"])
 		for char, glyph := range mapping {
 			if glyph >= count {
@@ -152,9 +193,14 @@ func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program) ([]byte, Font
 		}
 	}
 	if len(tables["cmap"]) == 0 || source.Subtype == "Type0" && invalidCmap || (source.Subtype == "Type0" || source.Subtype == "TrueType") && cmapNeedsRebuild(tables["cmap"]) {
-		mapping, err := source.GlyphMap()
-		if err != nil {
-			return nil, repair, err
+		var mapping map[rune]uint16
+		if glyphMap != nil {
+			mapping = maps.Clone(glyphMap)
+		} else {
+			mapping, err = source.GlyphMap()
+			if err != nil {
+				return nil, repair, err
+			}
 		}
 		for _, glyph := range mapping {
 			if glyph >= count {

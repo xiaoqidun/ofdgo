@@ -22,11 +22,16 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"math"
+	"sync"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
+
+// pdfImageZlibPools 按zlib压缩级别复用预测器流式压缩写入器
+var pdfImageZlibPools [12]sync.Pool
 
 // PDF图像导出像素与单缓冲分配上限，防止恶意超大尺寸触发内存耗尽或32位乘法溢出
 const (
@@ -105,8 +110,13 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 	if bpc > 0 {
 		dict["BitsPerComponent"] = pdfgo.Integer(bpc)
 	}
-	if colorSpace != "" {
+	if raw.ColorSpaceObj != nil {
+		dict["ColorSpace"] = raw.ColorSpaceObj
+	} else if colorSpace != "" {
 		dict["ColorSpace"] = pdfgo.Name(colorSpace)
+	}
+	if len(raw.DecodeParms) > 0 {
+		dict["DecodeParms"] = raw.DecodeParms
 	}
 	return EncodedImageStream{Dict: dict, Data: data}, ctx.Err()
 }
@@ -173,22 +183,23 @@ func EncodePDFImageStreamInterpolate(ctx context.Context, src image.Image, compr
 		b = pixels.Bounds()
 		w, h = b.Dx(), b.Dy()
 	}
+	tryBoth := compression.Mode == pdfgo.CompressionLossless
 	switch img := pixels.(type) {
 	case *image.CMYK:
-		return encodeCMYKPDFImage(ctx, img, level, interpolate)
+		return encodeCMYKPDFImage(ctx, img, level, tryBoth, interpolate)
 	case *image.Gray16:
 		if !lossy && gray16Needs16Bit(img) {
-			return encodeGray16PDFImage(ctx, img, level, interpolate)
+			return encodeGray16PDFImage(ctx, img, level, tryBoth, interpolate)
 		}
 	case *image.NRGBA64:
 		if !lossy && nrgba64Needs16Bit(img) {
-			return encodeNRGBA64PDFImage(ctx, img, level, interpolate)
+			return encodeNRGBA64PDFImage(ctx, img, level, tryBoth, interpolate)
 		}
 	}
 	if !lossy && (pixels.ColorModel() == color.NRGBA64Model || pixels.ColorModel() == color.RGBA64Model) {
 		if n64, ok := pixels.(interface{ NRGBA64At(int, int) color.NRGBA64 }); ok {
 			if has16BitPrecision(ctx, b, n64) {
-				return encodeGeneric16PDFImage(ctx, b, n64, level, interpolate)
+				return encodeGeneric16PDFImage(ctx, b, n64, level, tryBoth, interpolate)
 			}
 		}
 	}
@@ -269,25 +280,31 @@ func checkedSampleBytes(w, h, bytesPerPixel int) (int, error) {
 	return int(uw * uh * ub), nil
 }
 
-// encodeCMYKPDFImage 将CMYK图像按原始四通道无损编码为PDF图像流
-// 入参: ctx 取消上下文, img CMYK图像, level zlib级别, interpolate 可选插值开关
+// encodeCMYKPDFImage 将CMYK图像按原始四通道无损编码为PDF图像流，连续步幅零拷贝复用像素
+// 入参: ctx 取消上下文, img CMYK图像, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
-func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, level int, interpolate *bool) (EncodedImageStream, error) {
+func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	rawSize, err := checkedSampleBytes(w, h, 4)
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
-	raw := make([]byte, rawSize)
-	for y := range h {
-		if err := ctx.Err(); err != nil {
-			return EncodedImageStream{}, err
+	var raw []byte
+	start := img.PixOffset(b.Min.X, b.Min.Y)
+	if img.Stride == w*4 && start >= 0 && start+rawSize <= len(img.Pix) {
+		raw = img.Pix[start : start+rawSize]
+	} else {
+		raw = make([]byte, rawSize)
+		for y := range h {
+			if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
+			}
+			srcRow := img.Pix[img.PixOffset(b.Min.X, b.Min.Y+y):]
+			copy(raw[y*w*4:(y+1)*w*4], srcRow[:w*4])
 		}
-		srcRow := img.Pix[img.PixOffset(b.Min.X, b.Min.Y+y):]
-		copy(raw[y*w*4:(y+1)*w*4], srcRow[:w*4])
 	}
-	data, parms, err := compressImageSamples(raw, w, h, 4, 8, level)
+	data, parms, err := compressImageSamples(raw, w, h, 4, 8, level, tryBoth)
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
@@ -295,25 +312,31 @@ func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, level int, interpo
 	return EncodedImageStream{Dict: dict, Data: data}, nil
 }
 
-// encodeGray16PDFImage 保留16位灰度精度编码为PDF图像流
-// 入参: ctx 取消上下文, img 16位灰度图, level zlib级别, interpolate 可选插值开关
+// encodeGray16PDFImage 保留16位灰度精度编码为PDF图像流，连续步幅零拷贝复用像素
+// 入参: ctx 取消上下文, img 16位灰度图, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
-func encodeGray16PDFImage(ctx context.Context, img *image.Gray16, level int, interpolate *bool) (EncodedImageStream, error) {
+func encodeGray16PDFImage(ctx context.Context, img *image.Gray16, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	rawSize, err := checkedSampleBytes(w, h, 2)
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
-	raw := make([]byte, rawSize)
-	for y := range h {
-		if err := ctx.Err(); err != nil {
-			return EncodedImageStream{}, err
+	var raw []byte
+	start := img.PixOffset(b.Min.X, b.Min.Y)
+	if img.Stride == w*2 && start >= 0 && start+rawSize <= len(img.Pix) {
+		raw = img.Pix[start : start+rawSize]
+	} else {
+		raw = make([]byte, rawSize)
+		for y := range h {
+			if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
+			}
+			srcRow := img.Pix[img.PixOffset(b.Min.X, b.Min.Y+y):]
+			copy(raw[y*w*2:(y+1)*w*2], srcRow[:w*2])
 		}
-		srcRow := img.Pix[img.PixOffset(b.Min.X, b.Min.Y+y):]
-		copy(raw[y*w*2:(y+1)*w*2], srcRow[:w*2])
 	}
-	data, parms, err := compressImageSamples(raw, w, h, 1, 16, level)
+	data, parms, err := compressImageSamples(raw, w, h, 1, 16, level, tryBoth)
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
@@ -322,9 +345,9 @@ func encodeGray16PDFImage(ctx context.Context, img *image.Gray16, level int, int
 }
 
 // encodeNRGBA64PDFImage 保留16位非预乘RGB与软蒙版精度编码为PDF图像流
-// 入参: ctx 取消上下文, img 16位非预乘图, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, img 16位非预乘图, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
-func encodeNRGBA64PDFImage(ctx context.Context, img *image.NRGBA64, level int, interpolate *bool) (EncodedImageStream, error) {
+func encodeNRGBA64PDFImage(ctx context.Context, img *image.NRGBA64, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if _, err := checkedSampleBytes(w, h, 8); err != nil {
@@ -352,7 +375,7 @@ func encodeNRGBA64PDFImage(ctx context.Context, img *image.NRGBA64, level int, i
 			}
 		}
 	}
-	rgbData, rgbParms, err := compressImageSamples(rgb, w, h, 3, 16, level)
+	rgbData, rgbParms, err := compressImageSamples(rgb, w, h, 3, 16, level, tryBoth)
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
@@ -361,7 +384,7 @@ func encodeNRGBA64PDFImage(ctx context.Context, img *image.NRGBA64, level int, i
 		Data: rgbData,
 	}
 	if hasAlpha {
-		aData, aParms, err := compressImageSamples(alpha, w, h, 1, 16, level)
+		aData, aParms, err := compressImageSamples(alpha, w, h, 1, 16, level, tryBoth)
 		if err != nil {
 			return EncodedImageStream{}, err
 		}
@@ -372,9 +395,9 @@ func encodeNRGBA64PDFImage(ctx context.Context, img *image.NRGBA64, level int, i
 }
 
 // encodeGeneric16PDFImage 保留任意16位非预乘图像视图精度编码为PDF图像流
-// 入参: ctx 取消上下文, b 图像范围, src 16位像素访问器, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, b 图像范围, src 16位像素访问器, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
-func encodeGeneric16PDFImage(ctx context.Context, b image.Rectangle, src interface{ NRGBA64At(int, int) color.NRGBA64 }, level int, interpolate *bool) (EncodedImageStream, error) {
+func encodeGeneric16PDFImage(ctx context.Context, b image.Rectangle, src interface{ NRGBA64At(int, int) color.NRGBA64 }, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
 	w, h := b.Dx(), b.Dy()
 	if _, err := checkedSampleBytes(w, h, 8); err != nil {
 		return EncodedImageStream{}, err
@@ -403,7 +426,7 @@ func encodeGeneric16PDFImage(ctx context.Context, b image.Rectangle, src interfa
 			}
 		}
 	}
-	rgbData, rgbParms, err := compressImageSamples(rgb, w, h, 3, 16, level)
+	rgbData, rgbParms, err := compressImageSamples(rgb, w, h, 3, 16, level, tryBoth)
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
@@ -412,7 +435,7 @@ func encodeGeneric16PDFImage(ctx context.Context, b image.Rectangle, src interfa
 		Data: rgbData,
 	}
 	if hasAlpha {
-		aData, aParms, err := compressImageSamples(alpha, w, h, 1, 16, level)
+		aData, aParms, err := compressImageSamples(alpha, w, h, 1, 16, level, tryBoth)
 		if err != nil {
 			return EncodedImageStream{}, err
 		}
@@ -432,29 +455,85 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 		return EncodedImageStream{}, err
 	}
 	n := w * h
+	tryBoth := compression.Mode == pdfgo.CompressionLossless
+	if src, ok := pixels.(*image.Gray); ok {
+		var gray []byte
+		start := src.PixOffset(b.Min.X, b.Min.Y)
+		isBinary := true
+		if src.Stride == w && start >= 0 && start+n <= len(src.Pix) {
+			gray = src.Pix[start : start+n]
+			for y := range h {
+				if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
+				}
+				row := gray[y*w : (y+1)*w]
+				for _, v := range row {
+					if v != 0 && v != 255 {
+						isBinary = false
+						break
+					}
+				}
+				if !isBinary {
+					break
+				}
+			}
+		} else {
+			gray = make([]byte, n)
+			for y := range h {
+				if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
+				}
+				srcRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y) : src.PixOffset(b.Min.X, b.Min.Y+y)+w]
+				dstRow := gray[y*w : (y+1)*w]
+				copy(dstRow, srcRow)
+				if isBinary {
+					for _, v := range srcRow {
+						if v != 0 && v != 255 {
+							isBinary = false
+							break
+						}
+					}
+				}
+			}
+		}
+		if isBinary {
+			packed := pack1BitSamples(gray, w, h)
+			comp, _, err := pdfgo.CompressFlate(nil, nil, level, packed)
+			if err != nil {
+				return EncodedImageStream{}, err
+			}
+			return EncodedImageStream{Dict: makeImageDict(w, h, "DeviceGray", 1, "FlateDecode", nil, interpolate), Data: comp}, nil
+		}
+		comp, parms, err := compressImageSamples(gray, w, h, 1, 8, level, tryBoth)
+		if err != nil {
+			return EncodedImageStream{}, err
+		}
+		mainData := comp
+		mainDict := makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
+		if compression.Mode == pdfgo.CompressionLossy {
+			grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
+			if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+				mainData = jpg
+				mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+			}
+		}
+		return EncodedImageStream{Dict: mainDict, Data: mainData}, nil
+	}
 	rgb := make([]byte, n*3)
-	alpha := make([]byte, n)
+	var alpha []byte
 	hasAlpha := false
 	isGray := true
 	isBinary := true
 	alphaBinary := true
-	switch src := pixels.(type) {
-	case *image.Gray:
-		for y := range h {
-			if err := ctx.Err(); err != nil {
-				return EncodedImageStream{}, err
-			}
-			srcRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
-			dstOff := y * w
-			for x := range w {
-				v := srcRow[x]
-				if v != 0 && v != 255 {
-					isBinary = false
-				}
-				alpha[dstOff+x] = 255
-				rgb[(dstOff+x)*3] = v
+	ensureAlpha := func(pos int) {
+		if alpha == nil {
+			alpha = make([]byte, n)
+			for i := range pos {
+				alpha[i] = 255
 			}
 		}
+	}
+	switch src := pixels.(type) {
 	case *image.NRGBA:
 		for y := range h {
 			if err := ctx.Err(); err != nil {
@@ -465,15 +544,21 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			for x := range w {
 				si := x * 4
 				r, g, bl, a := srcRow[si], srcRow[si+1], srcRow[si+2], srcRow[si+3]
+				idx := dstOff + x
 				if a != 255 {
-					hasAlpha = true
+					if !hasAlpha {
+						ensureAlpha(idx)
+						hasAlpha = true
+					}
 					if a != 0 {
 						alphaBinary = false
 					}
+					alpha[idx] = a
+				} else if hasAlpha {
+					alpha[idx] = 255
 				}
-				alpha[dstOff+x] = a
 				if a != 0 {
-					ri := (dstOff + x) * 3
+					ri := idx * 3
 					rgb[ri], rgb[ri+1], rgb[ri+2] = r, g, bl
 					if r != g || g != bl {
 						isGray = false
@@ -494,13 +579,19 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			for x := range w {
 				si := x * 4
 				pr, pg, pb, a := srcRow[si], srcRow[si+1], srcRow[si+2], srcRow[si+3]
+				idx := dstOff + x
 				if a != 255 {
-					hasAlpha = true
+					if !hasAlpha {
+						ensureAlpha(idx)
+						hasAlpha = true
+					}
 					if a != 0 {
 						alphaBinary = false
 					}
+					alpha[idx] = a
+				} else if hasAlpha {
+					alpha[idx] = 255
 				}
-				alpha[dstOff+x] = a
 				if a != 0 {
 					var r, g, bl byte
 					if a == 255 {
@@ -510,7 +601,7 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 						g = byte(min(255, (uint32(pg)*255+uint32(a)/2)/uint32(a)))
 						bl = byte(min(255, (uint32(pb)*255+uint32(a)/2)/uint32(a)))
 					}
-					ri := (dstOff + x) * 3
+					ri := idx * 3
 					rgb[ri], rgb[ri+1], rgb[ri+2] = r, g, bl
 					if r != g || g != bl {
 						isGray = false
@@ -534,15 +625,21 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 					}
 				}
 				c := baseimage.NRGBAAt(pixels, b.Min.X+x, b.Min.Y+y)
+				idx := dstOff + x
 				if c.A != 255 {
-					hasAlpha = true
+					if !hasAlpha {
+						ensureAlpha(idx)
+						hasAlpha = true
+					}
 					if c.A != 0 {
 						alphaBinary = false
 					}
+					alpha[idx] = c.A
+				} else if hasAlpha {
+					alpha[idx] = 255
 				}
-				alpha[dstOff+x] = c.A
 				if c.A != 0 {
-					ri := (dstOff + x) * 3
+					ri := idx * 3
 					rgb[ri], rgb[ri+1], rgb[ri+2] = c.R, c.G, c.B
 					if c.R != c.G || c.G != c.B {
 						isGray = false
@@ -557,10 +654,10 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 	var mainData []byte
 	var mainDict pdfgo.Dictionary
 	if isGray {
-		gray := make([]byte, n)
 		for i := range n {
-			gray[i] = rgb[i*3]
+			rgb[i] = rgb[i*3]
 		}
+		gray := rgb[:n]
 		if isBinary {
 			packed := pack1BitSamples(gray, w, h)
 			comp, _, err := pdfgo.CompressFlate(nil, nil, level, packed)
@@ -570,7 +667,7 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			mainData = comp
 			mainDict = makeImageDict(w, h, "DeviceGray", 1, "FlateDecode", nil, interpolate)
 		} else {
-			comp, parms, err := compressImageSamples(gray, w, h, 1, 8, level)
+			comp, parms, err := compressImageSamples(gray, w, h, 1, 8, level, tryBoth)
 			if err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -585,7 +682,7 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			}
 		}
 	} else {
-		comp, parms, err := compressImageSamples(rgb, w, h, 3, 8, level)
+		comp, parms, err := compressImageSamples(rgb, w, h, 3, 8, level, tryBoth)
 		if err != nil {
 			return EncodedImageStream{}, err
 		}
@@ -609,7 +706,7 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			res.SMaskDict = makeImageDict(w, h, "DeviceGray", 1, "FlateDecode", nil, interpolate)
 			res.SMaskData = comp
 		} else {
-			comp, parms, err := compressImageSamples(alpha, w, h, 1, 8, level)
+			comp, parms, err := compressImageSamples(alpha, w, h, 1, 8, level, tryBoth)
 			if err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -638,10 +735,94 @@ func tryLossyJPEG(ctx context.Context, img image.Image, quality, maxBytes int) (
 	return nil, false
 }
 
-// compressImageSamples 比较PNG Up预测器与纯Flate压缩体积，择优返回最小载荷与解码参数
-// 入参: raw 紧凑样本字节, width 宽度, height 高度, colors 通道数, bpc 位深, level zlib级别
+// zlibPoolSlot 将zlib压缩级别映射到池槽位索引
+// 入参: level zlib压缩级别
+// 返回: int 池槽位索引，非法级别返回-1
+func zlibPoolSlot(level int) int {
+	slot := level + 2
+	if slot < 0 || slot >= len(pdfImageZlibPools) {
+		return -1
+	}
+	return slot
+}
+
+// preferUpPredictor 通过8步长低开销行采样提前判定PNG Up预测器是否优于纯Flate
+// 入参: raw 紧凑样本字节, height 高度, rowBytes 单行字节数
+// 返回: bool 是否优先选择PNG Up预测器
+func preferUpPredictor(raw []byte, height, rowBytes int) bool {
+	stepY := max(1, height/32)
+	var plainScore, upScore uint64
+	for y := 1; y < height; y += stepY {
+		src := raw[y*rowBytes : (y+1)*rowBytes]
+		prev := raw[(y-1)*rowBytes : y*rowBytes]
+		for j := 0; j < rowBytes; j += 8 {
+			pv := int(int8(src[j]))
+			if pv < 0 {
+				pv = -pv
+			}
+			uv := int(int8(src[j] - prev[j]))
+			if uv < 0 {
+				uv = -uv
+			}
+			plainScore += uint64(pv)
+			upScore += uint64(uv)
+		}
+	}
+	return upScore < plainScore
+}
+
+// compressImageSamplesUp 单行流式应用PNG Up预测器并写入池化zlib压缩器，避免整图临时缓冲分配
+// 入参: raw 紧凑样本字节, height 高度, rowBytes 单行字节数, level zlib级别
+// 返回: []byte 压缩载荷, error 压缩错误
+func compressImageSamplesUp(raw []byte, height, rowBytes, level int) ([]byte, error) {
+	var zbuf bytes.Buffer
+	var zw *zlib.Writer
+	slot := zlibPoolSlot(level)
+	if slot >= 0 {
+		if cached := pdfImageZlibPools[slot].Get(); cached != nil {
+			zw = cached.(*zlib.Writer)
+			zw.Reset(&zbuf)
+		}
+	}
+	if zw == nil {
+		var err error
+		zw, err = zlib.NewWriterLevel(&zbuf, level)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rowBuf := make([]byte, rowBytes+1)
+	rowBuf[0] = 2
+	var prev []byte
+	for y := range height {
+		src := raw[y*rowBytes : (y+1)*rowBytes]
+		if prev == nil {
+			copy(rowBuf[1:], src)
+		} else {
+			for j := range rowBytes {
+				rowBuf[1+j] = src[j] - prev[j]
+			}
+		}
+		if _, err := zw.Write(rowBuf); err != nil {
+			_ = zw.Close()
+			return nil, err
+		}
+		prev = src
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	if slot >= 0 {
+		zw.Reset(io.Discard)
+		pdfImageZlibPools[slot].Put(zw)
+	}
+	return zbuf.Bytes(), nil
+}
+
+// compressImageSamples 压缩图像样本，默认模式按8步长采样单遍择优，显式无损模式双压择最小
+// 入参: raw 紧凑样本字节, width 宽度, height 高度, colors 通道数, bpc 位深, level zlib级别, tryBoth 是否双压择优
 // 返回: []byte 压缩载荷, pdfgo.Dictionary 解码参数(无预测器时为nil), error 压缩错误
-func compressImageSamples(raw []byte, width, height, colors, bpc, level int) ([]byte, pdfgo.Dictionary, error) {
+func compressImageSamples(raw []byte, width, height, colors, bpc, level int, tryBoth bool) ([]byte, pdfgo.Dictionary, error) {
 	if width <= 0 || height <= 0 || colors <= 0 || bpc <= 0 {
 		return nil, nil, fmt.Errorf("invalid PDF image sample layout")
 	}
@@ -655,45 +836,39 @@ func compressImageSamples(raw []byte, width, height, colors, bpc, level int) ([]
 		return nil, nil, fmt.Errorf("invalid PDF image sample buffer")
 	}
 	rowBytes := int(rowBytesU64)
-	var zw *zlib.Writer
-	var zbuf bytes.Buffer
-	plain, zw, err := pdfgo.CompressFlate(zw, &zbuf, level, raw)
-	if err != nil {
-		return nil, nil, err
-	}
-	if height <= 1 || len(raw) < 64 {
-		return plain, nil, nil
-	}
-	if rowBytesU64+1 > limit/uint64(height) {
-		return plain, nil, nil
-	}
-	filtered := make([]byte, height*(rowBytes+1))
-	var prev []byte
-	for y := range height {
-		src := raw[y*rowBytes : (y+1)*rowBytes]
-		dst := filtered[y*(rowBytes+1):]
-		dst[0] = 2
-		if prev == nil {
-			copy(dst[1:], src)
-		} else {
-			for j := range rowBytes {
-				dst[1+j] = src[j] - prev[j]
-			}
-		}
-		prev = src
-	}
-	pred, _, err := pdfgo.CompressFlate(zw, &zbuf, level, filtered)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(pred) < len(plain) {
-		parms := pdfgo.Dictionary{
+	canPred := height > 1 && len(raw) >= 64 && rowBytesU64+1 <= limit/uint64(height)
+	makeParms := func() pdfgo.Dictionary {
+		return pdfgo.Dictionary{
 			"Predictor":        pdfgo.Integer(12),
 			"Colors":           pdfgo.Integer(colors),
 			"BitsPerComponent": pdfgo.Integer(bpc),
 			"Columns":          pdfgo.Integer(width),
 		}
-		return pred, parms, nil
+	}
+	if !tryBoth {
+		if canPred && preferUpPredictor(raw, height, rowBytes) {
+			pred, err := compressImageSamplesUp(raw, height, rowBytes, level)
+			if err != nil {
+				return nil, nil, err
+			}
+			return pred, makeParms(), nil
+		}
+		plain, _, err := pdfgo.CompressFlate(nil, nil, level, raw)
+		return plain, nil, err
+	}
+	plain, _, err := pdfgo.CompressFlate(nil, nil, level, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !canPred {
+		return plain, nil, nil
+	}
+	pred, err := compressImageSamplesUp(raw, height, rowBytes, level)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(pred) < len(plain) {
+		return pred, makeParms(), nil
 	}
 	return plain, nil, nil
 }

@@ -362,7 +362,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		walkOpts := &xpsgo.WalkOptions{
 			ExpandVisualBrush:      true,
 			ExpandTiledVisualBrush: false,
-			ResolveGlyphOutlines:   true,
+			ResolveGlyphOutlines:   false,
 			IncludeInvisible:       true,
 			RenderFallbackDPI:      rasterDPI,
 		}
@@ -557,7 +557,7 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 		walkOpts := &xpsgo.WalkOptions{
 			ExpandVisualBrush:      true,
 			ExpandTiledVisualBrush: false,
-			ResolveGlyphOutlines:   true,
+			ResolveGlyphOutlines:   false,
 			IncludeInvisible:       true,
 			RenderFallbackDPI:      rasterDPI,
 		}

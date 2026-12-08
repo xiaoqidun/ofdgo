@@ -17,7 +17,46 @@ package image
 import (
 	"context"
 	"image"
+	"image/color"
 )
+
+// unmultiplyWhiteMul 预建256项白底反预乘定点数乘法右移表，与整数除法逐bit等价
+var unmultiplyWhiteMul [256]uint32
+
+// init 预计算白底反预乘20位定点乘法系数表
+func init() {
+	for a := 1; a <= 254; a++ {
+		unmultiplyWhiteMul[a] = (uint32(255)<<20 + uint32(a) - 1) / uint32(a)
+	}
+}
+
+// ycbcrToRGBExact 按与标准库color.YCbCrToRGB逐bit等价的整数公式转换YCbCr像素
+// 入参: y 亮度, cb 蓝色色度, cr 红色色度
+// 返回: uint8 红色, uint8 绿色, uint8 蓝色
+func ycbcrToRGBExact(y, cb, cr uint8) (uint8, uint8, uint8) {
+	yy1 := int32(y) * 0x10101
+	cb1 := int32(cb) - 128
+	cr1 := int32(cr) - 128
+	r := yy1 + 91881*cr1
+	if uint32(r)&0xff000000 == 0 {
+		r >>= 16
+	} else {
+		r = ^(r >> 31)
+	}
+	g := yy1 - 22554*cb1 - 46802*cr1
+	if uint32(g)&0xff000000 == 0 {
+		g >>= 16
+	} else {
+		g = ^(g >> 31)
+	}
+	b := yy1 + 116130*cb1
+	if uint32(b)&0xff000000 == 0 {
+		b >>= 16
+	} else {
+		b = ^(b >> 31)
+	}
+	return uint8(r), uint8(g), uint8(b)
+}
 
 // IsFullyOpaque 判断图像全部像素是否均为完全不透明
 // 入参: ctx 取消上下文，可为空, img 图像对象
@@ -56,18 +95,17 @@ func IsFullyOpaque(ctx context.Context, img image.Image) (bool, error) {
 	case *image.Paletted:
 		return scanPalettedOpaque(ctx, src, w, h)
 	}
+	hasCancel := ctx.Done() != nil
+	fast, isRGBA64 := img.(image.RGBA64Image)
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if (x-bounds.Min.X)&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			var a uint32
-			if fast, ok := img.(image.RGBA64Image); ok {
+			if isRGBA64 {
 				a = uint32(fast.RGBA64At(x, y).A)
 			} else {
 				_, _, _, a = img.At(x, y).RGBA()
@@ -88,17 +126,15 @@ func scanOpaque4(ctx context.Context, pix []byte, stride, w, h int) (bool, error
 	if stride < rowBytes || len(pix) < (h-1)*stride+rowBytes {
 		return false, ctx.Err()
 	}
+	hasCancel := ctx.Done() != nil
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		row := pix[y*stride : y*stride+rowBytes]
 		for i := 3; i < rowBytes; i += 4 {
-			if i&1023 == 3 && i > 3 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			if row[i] != 255 {
 				return false, nil
 			}
@@ -115,17 +151,15 @@ func scanOpaque8(ctx context.Context, pix []byte, stride, w, h int) (bool, error
 	if stride < rowBytes || len(pix) < (h-1)*stride+rowBytes {
 		return false, ctx.Err()
 	}
+	hasCancel := ctx.Done() != nil
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		row := pix[y*stride : y*stride+rowBytes]
 		for i := 6; i < rowBytes; i += 8 {
-			if i&2047 == 6 && i > 6 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			if row[i] != 255 || row[i+1] != 255 {
 				return false, nil
 			}
@@ -141,17 +175,15 @@ func scanOpaque1(ctx context.Context, pix []byte, stride, w, h int) (bool, error
 	if stride < w || len(pix) < (h-1)*stride+w {
 		return false, ctx.Err()
 	}
+	hasCancel := ctx.Done() != nil
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		row := pix[y*stride : y*stride+w]
 		for x := 0; x < w; x++ {
-			if x&255 == 0 && x > 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			if row[x] != 255 {
 				return false, nil
 			}
@@ -168,17 +200,15 @@ func scanOpaque2(ctx context.Context, pix []byte, stride, w, h int) (bool, error
 	if stride < rowBytes || len(pix) < (h-1)*stride+rowBytes {
 		return false, ctx.Err()
 	}
+	hasCancel := ctx.Done() != nil
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		row := pix[y*stride : y*stride+rowBytes]
 		for i := 0; i < rowBytes; i += 2 {
-			if i&511 == 0 && i > 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			if row[i] != 255 || row[i+1] != 255 {
 				return false, nil
 			}
@@ -206,17 +236,15 @@ func scanPalettedOpaque(ctx context.Context, src *image.Paletted, w, h int) (boo
 	if !hasTransparent {
 		return true, nil
 	}
+	hasCancel := ctx.Done() != nil
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		row := src.Pix[y*src.Stride : y*src.Stride+w]
 		for x := 0; x < w; x++ {
-			if x&255 == 0 && x > 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			if transparentIdx[row[x]] {
 				return false, nil
 			}
@@ -259,18 +287,16 @@ func ApplyStampCompatibility(ctx context.Context, src image.Image, transparentWh
 	if !unmultiply && alpha == 255 {
 		return src, nil
 	}
+	hasCancel := ctx.Done() != nil
 	if !unmultiply && HighPrecision(pixels) {
 		out := image.NewNRGBA64(bounds)
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 			}
 			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if (x-bounds.Min.X)&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
 				c := NRGBA64At(pixels, x, y)
 				c.A = uint16((uint32(c.A)*uint32(alpha) + 127) / 255)
 				out.SetNRGBA64(x, y, c)
@@ -279,26 +305,20 @@ func ApplyStampCompatibility(ctx context.Context, src image.Image, transparentWh
 		return out, ctx.Err()
 	}
 	out := image.NewNRGBA(bounds)
-	srcNRGBA, isNRGBA := pixels.(*image.NRGBA)
-	srcRGBA, isRGBA := pixels.(*image.RGBA)
 	scaleAlpha := alpha < 255
 	aFactor := uint32(alpha)
-	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
-		sy := bounds.Min.Y + y
-		if isNRGBA {
-			srcOff := srcNRGBA.PixOffset(bounds.Min.X, sy)
-			srcRow := srcNRGBA.Pix[srcOff : srcOff+w*4]
-			for x := 0; x < w; x++ {
-				if x&255 == 0 && x > 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
+	switch typed := pixels.(type) {
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-				i := x * 4
+			}
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+			srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			srcRow := typed.Pix[srcOff : srcOff+w*4]
+			for i := 0; i < w*4; i += 4 {
 				r, g, b, a := srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3]
 				if unmultiply {
 					r, g, b, a = unmultiplyWhitePixel(r, g, b)
@@ -308,18 +328,19 @@ func ApplyStampCompatibility(ctx context.Context, src image.Image, transparentWh
 				}
 				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
 			}
-			continue
 		}
-		if isRGBA {
-			srcOff := srcRGBA.PixOffset(bounds.Min.X, sy)
-			srcRow := srcRGBA.Pix[srcOff : srcOff+w*4]
-			for x := 0; x < w; x++ {
-				if x&255 == 0 && x > 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
+		return out, ctx.Err()
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-				i := x * 4
+			}
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+			srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			srcRow := typed.Pix[srcOff : srcOff+w*4]
+			for i := 0; i < w*4; i += 4 {
 				r, g, b, a := srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3]
 				if unmultiply {
 					r, g, b, a = unmultiplyWhitePixel(r, g, b)
@@ -333,14 +354,140 @@ func ApplyStampCompatibility(ctx context.Context, src image.Image, transparentWh
 				}
 				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
 			}
-			continue
 		}
-		for x := 0; x < w; x++ {
-			if x&255 == 0 && x > 0 {
+		return out, ctx.Err()
+	case *image.YCbCr:
+		sub := typed.SubsampleRatio
+		fast1x := sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440
+		fast2x := (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (bounds.Min.X&1) == 0
+		for y := 0; y < h; y++ {
+			if hasCancel {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 			}
+			sy := bounds.Min.Y + y
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+			yOff := typed.YOffset(bounds.Min.X, sy)
+			yRow := typed.Y[yOff : yOff+w]
+			if fast1x {
+				cOff := typed.COffset(bounds.Min.X, sy)
+				cbRow := typed.Cb[cOff : cOff+w]
+				crRow := typed.Cr[cOff : cOff+w]
+				for x := 0; x < w; x++ {
+					r, g, b := ycbcrToRGBExact(yRow[x], cbRow[x], crRow[x])
+					a := uint8(255)
+					if unmultiply {
+						r, g, b, a = unmultiplyWhitePixel(r, g, b)
+					}
+					if scaleAlpha {
+						a = uint8((uint32(a)*aFactor + 127) / 255)
+					}
+					i := x * 4
+					dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+				}
+			} else if fast2x {
+				cOff := typed.COffset(bounds.Min.X, sy)
+				cw := (w + 1) >> 1
+				cbRow := typed.Cb[cOff : cOff+cw]
+				crRow := typed.Cr[cOff : cOff+cw]
+				for x := 0; x < w; x++ {
+					cx := x >> 1
+					r, g, b := ycbcrToRGBExact(yRow[x], cbRow[cx], crRow[cx])
+					a := uint8(255)
+					if unmultiply {
+						r, g, b, a = unmultiplyWhitePixel(r, g, b)
+					}
+					if scaleAlpha {
+						a = uint8((uint32(a)*aFactor + 127) / 255)
+					}
+					i := x * 4
+					dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+				}
+			} else {
+				for x := 0; x < w; x++ {
+					ci := typed.COffset(bounds.Min.X+x, sy)
+					r, g, b := ycbcrToRGBExact(yRow[x], typed.Cb[ci], typed.Cr[ci])
+					a := uint8(255)
+					if unmultiply {
+						r, g, b, a = unmultiplyWhitePixel(r, g, b)
+					}
+					if scaleAlpha {
+						a = uint8((uint32(a)*aFactor + 127) / 255)
+					}
+					i := x * 4
+					dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+				}
+			}
+		}
+		return out, ctx.Err()
+	case *image.Paletted:
+		var lut [256][4]byte
+		for idx := 0; idx < len(typed.Palette) && idx < 256; idx++ {
+			c := color.NRGBAModel.Convert(typed.Palette[idx]).(color.NRGBA)
+			r, g, b, a := c.R, c.G, c.B, c.A
+			if unmultiply {
+				r, g, b, a = unmultiplyWhitePixel(r, g, b)
+			}
+			if scaleAlpha {
+				a = uint8((uint32(a)*aFactor + 127) / 255)
+			}
+			lut[idx] = [4]byte{r, g, b, a}
+		}
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+			srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			srcRow := typed.Pix[srcOff : srcOff+w]
+			for x := 0; x < w; x++ {
+				px := lut[srcRow[x]]
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = px[0], px[1], px[2], px[3]
+			}
+		}
+		return out, ctx.Err()
+	case *image.Gray:
+		var lut [256][4]byte
+		for v := 0; v < 256; v++ {
+			r, g, b, a := uint8(v), uint8(v), uint8(v), uint8(255)
+			if unmultiply {
+				r, g, b, a = unmultiplyWhitePixel(r, g, b)
+			}
+			if scaleAlpha {
+				a = uint8((uint32(a)*aFactor + 127) / 255)
+			}
+			lut[v] = [4]byte{r, g, b, a}
+		}
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+			srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			srcRow := typed.Pix[srcOff : srcOff+w]
+			for x := 0; x < w; x++ {
+				px := lut[srcRow[x]]
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = px[0], px[1], px[2], px[3]
+			}
+		}
+		return out, ctx.Err()
+	}
+	for y := 0; y < h; y++ {
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+		sy := bounds.Min.Y + y
+		for x := 0; x < w; x++ {
 			c := NRGBAAt(pixels, bounds.Min.X+x, sy)
 			r, g, b, a := c.R, c.G, c.B, c.A
 			if unmultiply {
@@ -368,9 +515,8 @@ func unmultiplyWhitePixel(r, g, b uint8) (uint8, uint8, uint8, uint8) {
 	if w == 0 {
 		return r, g, b, 255
 	}
-	da := uint32(a)
-	half := da / 2
-	return uint8((uint32(r-w)*255 + half) / da), uint8((uint32(g-w)*255 + half) / da), uint8((uint32(b-w)*255 + half) / da), a
+	mul := unmultiplyWhiteMul[a]
+	return uint8((uint32(r-w)*mul + 1<<19) >> 20), uint8((uint32(g-w)*mul + 1<<19) >> 20), uint8((uint32(b-w)*mul + 1<<19) >> 20), a
 }
 
 // IsAlphaOnlyMask 判断蒙版图像是否为全黑RGB且仅靠Alpha通道表达可见区域的剪影蒙版
@@ -391,19 +537,67 @@ func IsAlphaOnlyMask(ctx context.Context, mask image.Image) (bool, error) {
 	if w <= 0 || h <= 0 {
 		return false, nil
 	}
+	hasCancel := ctx.Done() != nil
 	hasAlpha := false
 	hasTransparent := false
+	switch src := mask.(type) {
+	case *image.NRGBA:
+		rowBytes := w * 4
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			off := src.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			row := src.Pix[off : off+rowBytes]
+			for i := 0; i < rowBytes; i += 4 {
+				a := row[i+3]
+				if a > 0 {
+					if row[i] != 0 || row[i+1] != 0 || row[i+2] != 0 {
+						return false, nil
+					}
+					hasAlpha = true
+				}
+				if a < 255 {
+					hasTransparent = true
+				}
+			}
+		}
+		return hasAlpha && hasTransparent, ctx.Err()
+	case *image.RGBA:
+		rowBytes := w * 4
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			off := src.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			row := src.Pix[off : off+rowBytes]
+			for i := 0; i < rowBytes; i += 4 {
+				if row[i] != 0 || row[i+1] != 0 || row[i+2] != 0 {
+					return false, nil
+				}
+				a := row[i+3]
+				if a > 0 {
+					hasAlpha = true
+				}
+				if a < 255 {
+					hasTransparent = true
+				}
+			}
+		}
+		return hasAlpha && hasTransparent, ctx.Err()
+	}
 	if fast, ok := mask.(image.RGBA64Image); ok {
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return false, err
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
 			}
 			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if (x-bounds.Min.X)&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return false, err
-					}
-				}
 				p := fast.RGBA64At(x, y)
 				if p.R != 0 || p.G != 0 || p.B != 0 {
 					return false, nil
@@ -419,15 +613,12 @@ func IsAlphaOnlyMask(ctx context.Context, mask image.Image) (bool, error) {
 		return hasAlpha && hasTransparent, ctx.Err()
 	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if (x-bounds.Min.X)&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			r, g, b, a := mask.At(x, y).RGBA()
 			if r != 0 || g != 0 || b != 0 {
 				return false, nil

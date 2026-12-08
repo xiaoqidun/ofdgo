@@ -112,8 +112,8 @@ type fontFaceResolveError struct {
 type sharedFontSourceIndex struct {
 	mu          sync.RWMutex
 	candidates  map[fontCandidateKey][]fontSource
-	directories map[string][]basefont.FileCandidate
-	filesystems map[int][]basefont.FileCandidate
+	directories map[string]*basefont.FileIndex
+	filesystems map[int]*basefont.FileIndex
 	names       map[int][]string
 }
 
@@ -166,7 +166,7 @@ func (e fontFaceResolveError) Unwrap() error { return e.err }
 // newSharedFontSourceIndex 创建并发安全的共享字体来源索引
 // 返回: *sharedFontSourceIndex 共享字体来源索引
 func newSharedFontSourceIndex() *sharedFontSourceIndex {
-	return &sharedFontSourceIndex{candidates: make(map[fontCandidateKey][]fontSource), directories: make(map[string][]basefont.FileCandidate), filesystems: make(map[int][]basefont.FileCandidate), names: make(map[int][]string)}
+	return &sharedFontSourceIndex{candidates: make(map[fontCandidateKey][]fontSource), directories: make(map[string]*basefont.FileIndex), filesystems: make(map[int]*basefont.FileIndex), names: make(map[int][]string)}
 }
 
 // newFontSourceCache 创建独立字体来源缓存
@@ -205,13 +205,19 @@ func appendFontSource(sources []fontSource, seen map[fontSourceKey]bool, source 
 }
 
 // indexSystemFonts 并发读取系统字体表头名称并按原序确定性汇总，保留集合索引
-// 返回: []basefont.FileCandidate 字体候选
-func indexSystemFonts() []basefont.FileCandidate {
-	files := basefont.SystemFiles()
+// 返回: *basefont.FileIndex 字体文件倒排索引
+func indexSystemFonts() *basefont.FileIndex {
+	return indexFontFiles(basefont.SystemFiles())
+}
+
+// indexFontFiles 并发读取磁盘字体文件表头名称并构建确定性倒排索引
+// 入参: files 字体文件路径列表
+// 返回: *basefont.FileIndex 字体文件倒排索引
+func indexFontFiles(files []string) *basefont.FileIndex {
 	candidates := basefont.FileCandidates(files, filepath.Base)
 	n := len(candidates)
 	if n == 0 {
-		return candidates
+		return basefont.BuildFileIndex(candidates)
 	}
 	workers := min(runtime.GOMAXPROCS(0), 8, n)
 	if workers <= 1 {
@@ -223,7 +229,7 @@ func indexSystemFonts() []basefont.FileCandidate {
 			candidates = basefont.AppendFileNames(candidates, i, basefont.FileNames(file))
 			file.Close()
 		}
-		return candidates
+		return basefont.BuildFileIndex(candidates)
 	}
 	allNames := make([][][]string, n)
 	var next atomic.Int64
@@ -252,7 +258,7 @@ func indexSystemFonts() []basefont.FileCandidate {
 			candidates = basefont.AppendFileNames(candidates, i, allNames[i])
 		}
 	}
-	return candidates
+	return basefont.BuildFileIndex(candidates)
 }
 
 // getCandidates 读取共享字体候选列表
@@ -275,37 +281,37 @@ func (s *sharedFontSourceIndex) setCandidates(key fontCandidateKey, sources []fo
 
 // getDirectory 读取共享目录字体索引
 // 入参: dir 字体目录
-// 返回: []basefont.FileCandidate 候选列表, bool 是否命中
-func (s *sharedFontSourceIndex) getDirectory(dir string) ([]basefont.FileCandidate, bool) {
+// 返回: *basefont.FileIndex 倒排索引, bool 是否命中
+func (s *sharedFontSourceIndex) getDirectory(dir string) (*basefont.FileIndex, bool) {
 	s.mu.RLock()
-	candidates, ok := s.directories[dir]
+	index, ok := s.directories[dir]
 	s.mu.RUnlock()
-	return candidates, ok
+	return index, ok
 }
 
 // setDirectory 写入共享目录字体索引
-// 入参: dir 字体目录, candidates 候选列表
-func (s *sharedFontSourceIndex) setDirectory(dir string, candidates []basefont.FileCandidate) {
+// 入参: dir 字体目录, index 倒排索引
+func (s *sharedFontSourceIndex) setDirectory(dir string, index *basefont.FileIndex) {
 	s.mu.Lock()
-	s.directories[dir] = candidates
+	s.directories[dir] = index
 	s.mu.Unlock()
 }
 
 // getFilesystem 读取共享文件系统字体索引
 // 入参: index 文件系统索引
-// 返回: []basefont.FileCandidate 候选列表, bool 是否命中
-func (s *sharedFontSourceIndex) getFilesystem(index int) ([]basefont.FileCandidate, bool) {
+// 返回: *basefont.FileIndex 倒排索引, bool 是否命中
+func (s *sharedFontSourceIndex) getFilesystem(index int) (*basefont.FileIndex, bool) {
 	s.mu.RLock()
-	candidates, ok := s.filesystems[index]
+	idx, ok := s.filesystems[index]
 	s.mu.RUnlock()
-	return candidates, ok
+	return idx, ok
 }
 
 // setFilesystem 写入共享文件系统字体索引
-// 入参: index 文件系统索引, candidates 候选列表
-func (s *sharedFontSourceIndex) setFilesystem(index int, candidates []basefont.FileCandidate) {
+// 入参: index 文件系统索引, idx 倒排索引
+func (s *sharedFontSourceIndex) setFilesystem(index int, idx *basefont.FileIndex) {
 	s.mu.Lock()
-	s.filesystems[index] = candidates
+	s.filesystems[index] = idx
 	s.mu.Unlock()
 }
 
@@ -339,7 +345,7 @@ func (c *fontSourceCache) child() *fontSourceCache {
 func fontSourceCacheKey(source fontSource, definition *Font) (fontSourceKey, bool) {
 	key := fontSourceKey{kind: source.kind, index: source.index, face: source.face, name: source.name}
 	if source.kind == fontSourceSystem {
-		matches := basefont.FileMatches(systemFontIndex(), []string{source.name}, definition.Bold, definition.Italic)
+		matches := systemFontIndex().Matches([]string{source.name}, definition.Bold, definition.Italic)
 		if len(matches) == 0 {
 			return fontSourceKey{}, false
 		}
@@ -482,6 +488,9 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 				if err != nil {
 					return fontSourceResolved{}, 0, fontFaceResolveError{err: err}
 				}
+				if r.fontMetrics != nil {
+					r.fontMetrics.put(digest, metrics, len(written)+512)
+				}
 				return fontSourceResolved{data: written, digest: digest, face: face}, len(written) + 256, nil
 			})
 			if err != nil {
@@ -537,6 +546,9 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 					var digest [32]byte
 					if typed, ok := metrics.(*sfntFontMetrics); ok {
 						written, digest = typed.cachedWrite()
+						if r.fontMetrics != nil {
+							r.fontMetrics.put(digest, metrics, len(written)+512)
+						}
 					} else {
 						written = metrics.Write()
 					}
@@ -589,7 +601,7 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 	sortFontSources(sources)
 	systemStart := len(sources)
 	if basefont.CanLoadSystemFonts() {
-		for _, match := range basefont.FileMatches(systemFontIndex(), names, bold, italic) {
+		for _, match := range systemFontIndex().Matches(names, bold, italic) {
 			sources = appendFontSource(sources, seen, fontSource{kind: fontSourceFile, name: match.Name, face: match.Face, exact: match.Rank == basefont.MatchExact, priority: min(match.Priority, 0)})
 		}
 		for _, name := range basefont.SystemNames(names...) {
@@ -606,7 +618,7 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 	sortFontSources(sources[systemStart:])
 	if basefont.CanLoadSystemFonts() {
 		for _, fallbackName := range standardSymbolFallbackNames(names...) {
-			for _, match := range basefont.FileMatches(systemFontIndex(), []string{fallbackName}, bold, italic) {
+			for _, match := range systemFontIndex().Matches([]string{fallbackName}, bold, italic) {
 				sources = appendFontSource(sources, seen, fontSource{kind: fontSourceFile, name: match.Name, face: match.Face, exact: false})
 			}
 		}
@@ -631,25 +643,17 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 	return sources
 }
 
-// matchFontFiles 查找字体文件
+// matchFontFiles 查找字体文件，首次访问目录时并发扫描并建立倒排索引
 // 入参: dir 字体目录, names 字体名称, bold 是否粗体, italic 是否斜体
 // 返回: []basefont.FileMatch 字体匹配列表
 func (r *Renderer) matchFontFiles(dir string, names []string, bold, italic bool) []basefont.FileMatch {
-	candidates, ok := r.fontSourcesCache.shared.getDirectory(dir)
+	index, ok := r.fontSourcesCache.shared.getDirectory(dir)
 	if !ok {
 		files, _ := filepath.Glob(filepath.Join(dir, "*"))
-		candidates = basefont.FileCandidates(files, filepath.Base)
-		for i, candidate := range candidates {
-			file, err := os.Open(candidate.Name)
-			if err != nil {
-				continue
-			}
-			candidates = basefont.AppendFileNames(candidates, i, basefont.FileNames(file))
-			file.Close()
-		}
-		r.fontSourcesCache.shared.setDirectory(dir, candidates)
+		index = indexFontFiles(files)
+		r.fontSourcesCache.shared.setDirectory(dir, index)
 	}
-	return basefont.FileMatches(candidates, names, bold, italic)
+	return index.Matches(names, bold, italic)
 }
 
 // matchFontFS 匹配字体文件系统中的字体名称
@@ -658,15 +662,15 @@ func (r *Renderer) matchFontFiles(dir string, names []string, bold, italic bool)
 func (r *Renderer) matchFontFS(index int, names []string, bold, italic bool) []basefont.FileMatch {
 	fsys := r.fontFS[index]
 	if fonts, ok := fsys.(*FontFS); ok {
-		return basefont.FileMatches(fonts.candidates, names, bold, italic)
+		return fonts.index.Matches(names, bold, italic)
 	}
-	candidates, ok := r.fontSourcesCache.shared.getFilesystem(index)
+	fileIndex, ok := r.fontSourcesCache.shared.getFilesystem(index)
 	if !ok {
 		files, err := r.fontFSNames(index)
 		if err != nil {
 			return nil
 		}
-		candidates = basefont.FileCandidates(files, path.Base)
+		candidates := basefont.FileCandidates(files, path.Base)
 		for i, candidate := range candidates {
 			file, err := fsys.Open(candidate.Name)
 			if err != nil {
@@ -683,9 +687,10 @@ func (r *Renderer) matchFontFS(index int, names []string, bold, italic bool) []b
 			candidates = basefont.AppendFileNames(candidates, i, basefont.FileNames(reader))
 			file.Close()
 		}
-		r.fontSourcesCache.shared.setFilesystem(index, candidates)
+		fileIndex = basefont.BuildFileIndex(candidates)
+		r.fontSourcesCache.shared.setFilesystem(index, fileIndex)
 	}
-	return basefont.FileMatches(candidates, names, bold, italic)
+	return fileIndex.Matches(names, bold, italic)
 }
 
 // fontFSNames 复用当前字体来源的目录条目，保留无扩展名文件的回退，失败结果不缓存

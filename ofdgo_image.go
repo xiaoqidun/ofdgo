@@ -20,6 +20,7 @@ import (
 	"image"
 	"image/color"
 
+	"github.com/xiaoqidun/jbig2"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -85,6 +86,241 @@ func unwrapEncodedImage(img image.Image) image.Image {
 	return img
 }
 
+// buildMaskRowReader 循环外单次按蒙版具体像素类型特化生成行读取器
+// 入参: mask 蒙版像素图像, maskBounds 蒙版边界, w 行宽, relaxMask 是否放宽二值限制, alphaOnly 是否纯Alpha剪影蒙版
+// 返回: func(int, []uint8) error 按零基行索引填充蒙版Alpha切片的读取函数
+func buildMaskRowReader(mask image.Image, maskBounds image.Rectangle, w int, relaxMask, alphaOnly bool) func(int, []uint8) error {
+	minX, minY := maskBounds.Min.X, maskBounds.Min.Y
+	switch m := mask.(type) {
+	case *jbig2.Image:
+		return func(y int, dst []uint8) error {
+			rb := m.RowBytes(minY + y)
+			if len(rb) == 0 {
+				clear(dst[:w])
+				return nil
+			}
+			for x := 0; x < w; x++ {
+				sx := minX + x
+				bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+				dst[x] = bit - 1
+			}
+			return nil
+		}
+	case *image.Gray:
+		if relaxMask {
+			return func(y int, dst []uint8) error {
+				off := m.PixOffset(minX, minY+y)
+				copy(dst[:w], m.Pix[off:off+w])
+				return nil
+			}
+		}
+		return func(y int, dst []uint8) error {
+			sy := minY + y
+			off := m.PixOffset(minX, sy)
+			row := m.Pix[off : off+w]
+			for x := 0; x < w; x++ {
+				v := row[x]
+				if v != 0 && v != 255 {
+					return fmt.Errorf("image mask contains non-binary pixel at (%d, %d)", minX+x, sy)
+				}
+				dst[x] = v
+			}
+			return nil
+		}
+	case *image.NRGBA:
+		if !relaxMask {
+			return func(y int, dst []uint8) error {
+				sy := minY + y
+				off := m.PixOffset(minX, sy)
+				row := m.Pix[off : off+w*4]
+				for x := 0; x < w; x++ {
+					i := x * 4
+					r := row[i]
+					if row[i+3] != 255 || r != row[i+1] || r != row[i+2] || (r != 0 && r != 255) {
+						return fmt.Errorf("image mask contains non-binary pixel at (%d, %d)", minX+x, sy)
+					}
+					dst[x] = r
+				}
+				return nil
+			}
+		}
+		if alphaOnly {
+			return func(y int, dst []uint8) error {
+				off := m.PixOffset(minX, minY+y)
+				row := m.Pix[off : off+w*4]
+				for x := 0; x < w; x++ {
+					dst[x] = row[x*4+3]
+				}
+				return nil
+			}
+		}
+		return func(y int, dst []uint8) error {
+			off := m.PixOffset(minX, minY+y)
+			row := m.Pix[off : off+w*4]
+			for x := 0; x < w; x++ {
+				i := x * 4
+				a := uint32(row[i+3])
+				var r16, g16, b16 uint32
+				if a == 255 {
+					r16 = uint32(row[i]) * 257
+					g16 = uint32(row[i+1]) * 257
+					b16 = uint32(row[i+2]) * 257
+				} else if a != 0 {
+					r16 = uint32(row[i]) * 0x101 * a / 0xff
+					g16 = uint32(row[i+1]) * 0x101 * a / 0xff
+					b16 = uint32(row[i+2]) * 0x101 * a / 0xff
+				}
+				luma := (299*r16 + 587*g16 + 114*b16 + 500) / 1000
+				dst[x] = uint8((luma + 128) / 257)
+			}
+			return nil
+		}
+	case *image.RGBA:
+		if !relaxMask {
+			return func(y int, dst []uint8) error {
+				sy := minY + y
+				off := m.PixOffset(minX, sy)
+				row := m.Pix[off : off+w*4]
+				for x := 0; x < w; x++ {
+					i := x * 4
+					r := row[i]
+					if row[i+3] != 255 || r != row[i+1] || r != row[i+2] || (r != 0 && r != 255) {
+						return fmt.Errorf("image mask contains non-binary pixel at (%d, %d)", minX+x, sy)
+					}
+					dst[x] = r
+				}
+				return nil
+			}
+		}
+		if alphaOnly {
+			return func(y int, dst []uint8) error {
+				off := m.PixOffset(minX, minY+y)
+				row := m.Pix[off : off+w*4]
+				for x := 0; x < w; x++ {
+					dst[x] = row[x*4+3]
+				}
+				return nil
+			}
+		}
+		return func(y int, dst []uint8) error {
+			off := m.PixOffset(minX, minY+y)
+			row := m.Pix[off : off+w*4]
+			for x := 0; x < w; x++ {
+				i := x * 4
+				r16 := uint32(row[i]) * 257
+				g16 := uint32(row[i+1]) * 257
+				b16 := uint32(row[i+2]) * 257
+				luma := (299*r16 + 587*g16 + 114*b16 + 500) / 1000
+				dst[x] = uint8((luma + 128) / 257)
+			}
+			return nil
+		}
+	default:
+		if relaxMask {
+			return func(y int, dst []uint8) error {
+				sy := minY + y
+				for x := 0; x < w; x++ {
+					dst[x] = baseimage.RelaxedMaskAlphaAt(mask, minX+x, sy, alphaOnly)
+				}
+				return nil
+			}
+		}
+		return func(y int, dst []uint8) error {
+			sy := minY + y
+			for x := 0; x < w; x++ {
+				v, err := imageMaskAlpha(mask, minX+x, sy)
+				if err != nil {
+					return err
+				}
+				dst[x] = v
+			}
+			return nil
+		}
+	}
+}
+
+// copySourceRowToNRGBA 按源图具体像素类型单遍拷贝一行像素至目标NRGBA行缓冲
+// 入参: source 解包源图像, bounds 源图像边界, dstRow 目标NRGBA行切片, y 零基行号, w 宽度, palLUT 调色板缓存表
+func copySourceRowToNRGBA(source image.Image, bounds image.Rectangle, dstRow []byte, y, w int, palLUT *[256][4]byte) {
+	sy := bounds.Min.Y + y
+	switch src := source.(type) {
+	case *image.NRGBA:
+		off := src.PixOffset(bounds.Min.X, sy)
+		copy(dstRow, src.Pix[off:off+w*4])
+	case *image.RGBA:
+		off := src.PixOffset(bounds.Min.X, sy)
+		srcRow := src.Pix[off : off+w*4]
+		for i := 0; i < w*4; i += 4 {
+			a := srcRow[i+3]
+			if a == 255 {
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = srcRow[i], srcRow[i+1], srcRow[i+2], 255
+			} else if a == 0 {
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = 0, 0, 0, 0
+			} else {
+				da := uint32(a)
+				r := min(uint32(srcRow[i]), da) * 0xffff / da
+				g := min(uint32(srcRow[i+1]), da) * 0xffff / da
+				b := min(uint32(srcRow[i+2]), da) * 0xffff / da
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = uint8(r>>8), uint8(g>>8), uint8(b>>8), a
+			}
+		}
+	case *image.YCbCr:
+		sub := src.SubsampleRatio
+		yOff := src.YOffset(bounds.Min.X, sy)
+		yRow := src.Y[yOff : yOff+w]
+		if sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440 {
+			cOff := src.COffset(bounds.Min.X, sy)
+			cbRow := src.Cb[cOff : cOff+w]
+			crRow := src.Cr[cOff : cOff+w]
+			for x := 0; x < w; x++ {
+				r, g, b := color.YCbCrToRGB(yRow[x], cbRow[x], crRow[x])
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, 255
+			}
+		} else if (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (bounds.Min.X&1) == 0 {
+			cOff := src.COffset(bounds.Min.X, sy)
+			cw := (w + 1) >> 1
+			cbRow := src.Cb[cOff : cOff+cw]
+			crRow := src.Cr[cOff : cOff+cw]
+			for x := 0; x < w; x++ {
+				cx := x >> 1
+				r, g, b := color.YCbCrToRGB(yRow[x], cbRow[cx], crRow[cx])
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, 255
+			}
+		} else {
+			for x := 0; x < w; x++ {
+				ci := src.COffset(bounds.Min.X+x, sy)
+				r, g, b := color.YCbCrToRGB(yRow[x], src.Cb[ci], src.Cr[ci])
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, 255
+			}
+		}
+	case *image.Paletted:
+		off := src.PixOffset(bounds.Min.X, sy)
+		srcRow := src.Pix[off : off+w]
+		for x := 0; x < w; x++ {
+			px := palLUT[srcRow[x]]
+			i := x * 4
+			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = px[0], px[1], px[2], px[3]
+		}
+	case *image.Gray:
+		off := src.PixOffset(bounds.Min.X, sy)
+		srcRow := src.Pix[off : off+w]
+		for x := 0; x < w; x++ {
+			v := srcRow[x]
+			i := x * 4
+			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
+		}
+	default:
+		for x := 0; x < w; x++ {
+			c := baseimage.NRGBAAt(source, bounds.Min.X+x, sy)
+			i := x * 4
+			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = c.R, c.G, c.B, c.A
+		}
+	}
+}
+
 // imageWithEffectsCompat 合并图像蒙版、对象透明度与非标准兼容效果，保留原图采样精度及只读像素
 // 入参: ctx 取消上下文，nil使用后台上下文, img 原图, mask 蒙版图像，可为空, alpha 对象透明度，可为空, relaxMask 是否放宽蒙版校验, transparentStamp 是否将印章白色背景转为透明
 // 返回: image.Image 处理后的图片, error 蒙版、解码或取消错误
@@ -102,23 +338,35 @@ func imageWithEffectsCompat(ctx context.Context, img, mask image.Image, alpha *i
 	if img == nil {
 		return nil, nil
 	}
+	var inPlaceOut *image.NRGBA
 	if transparentStamp {
-		processed, err := baseimage.ApplyStampCompatibility(ctx, unwrapEncodedImage(img), true, 255)
+		rawImg := unwrapEncodedImage(img)
+		processed, err := baseimage.ApplyStampCompatibility(ctx, rawImg, true, 255)
 		if err != nil {
 			return nil, err
+		}
+		if nrgba, ok := processed.(*image.NRGBA); ok && processed != rawImg {
+			inPlaceOut = nrgba
 		}
 		img = wrapEncodedImage(processed)
 	}
 	if mask == nil && a == 255 {
 		return img, nil
 	}
-	source, err := baseimage.PixelDataContext(ctx, unwrapEncodedImage(img))
-	if err != nil {
-		return nil, err
+	var source image.Image
+	var err error
+	if inPlaceOut != nil {
+		source = inPlaceOut
+	} else {
+		source, err = baseimage.PixelDataContext(ctx, unwrapEncodedImage(img))
+		if err != nil {
+			return nil, err
+		}
 	}
 	bounds := source.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
 	var maskBounds image.Rectangle
-	alphaOnly := false
+	var readMaskRow func(int, []uint8) error
 	if mask != nil {
 		mask, err = baseimage.RawPixelDataContext(ctx, unwrapEncodedImage(mask))
 		if err != nil {
@@ -128,38 +376,43 @@ func imageWithEffectsCompat(ctx context.Context, img, mask image.Image, alpha *i
 		if bounds.Empty() || bounds.Size() != maskBounds.Size() {
 			return nil, fmt.Errorf("image mask dimensions differ from source")
 		}
+		alphaOnly := false
 		if relaxMask {
 			alphaOnly, err = baseimage.IsAlphaOnlyMask(ctx, mask)
 			if err != nil {
 				return nil, err
 			}
 		}
+		readMaskRow = buildMaskRowReader(mask, maskBounds, w, relaxMask, alphaOnly)
 	}
-	if baseimage.HighPrecision(source) {
+	hasCancel := ctx.Done() != nil
+	var maskRow []uint8
+	if readMaskRow != nil && w > 0 {
+		maskRow = make([]uint8, w)
+	}
+	if inPlaceOut == nil && baseimage.HighPrecision(source) {
 		out := image.NewNRGBA64(bounds)
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if (x-bounds.Min.X)&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
+		ua := uint64(a)
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-				pixel := baseimage.NRGBA64At(source, x, y)
-				if mask != nil {
-					var value uint8
-					if relaxMask {
-						value = baseimage.RelaxedMaskAlphaAt(mask, maskBounds.Min.X+x-bounds.Min.X, maskBounds.Min.Y+y-bounds.Min.Y, alphaOnly)
-					} else {
-						value, err = imageMaskAlpha(mask, maskBounds.Min.X+x-bounds.Min.X, maskBounds.Min.Y+y-bounds.Min.Y)
-						if err != nil {
-							return nil, err
-						}
-					}
-					pixel.A = uint16((uint64(pixel.A)*uint64(a)*uint64(value) + 32512) / 65025)
+			}
+			if readMaskRow != nil {
+				if err := readMaskRow(y, maskRow); err != nil {
+					return nil, err
+				}
+			}
+			sy := bounds.Min.Y + y
+			for x := 0; x < w; x++ {
+				pixel := baseimage.NRGBA64At(source, bounds.Min.X+x, sy)
+				if readMaskRow != nil {
+					pixel.A = uint16((uint64(pixel.A)*ua*uint64(maskRow[x]) + 32512) / 65025)
 				} else {
 					pixel.A = uint16(uint32(pixel.A) * uint32(a) / 255)
 				}
-				out.SetNRGBA64(x, y, pixel)
+				out.SetNRGBA64(bounds.Min.X+x, sy, pixel)
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -167,44 +420,40 @@ func imageWithEffectsCompat(ctx context.Context, img, mask image.Image, alpha *i
 		}
 		return out, nil
 	}
-	out := image.NewNRGBA(bounds)
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	out := inPlaceOut
+	var palLUT [256][4]byte
+	if out == nil {
+		out = image.NewNRGBA(bounds)
+		if pal, ok := source.(*image.Paletted); ok {
+			for idx := 0; idx < len(pal.Palette) && idx < 256; idx++ {
+				c := color.NRGBAModel.Convert(pal.Palette[idx]).(color.NRGBA)
+				palLUT[idx] = [4]byte{c.R, c.G, c.B, c.A}
+			}
 		}
-		row := out.Pix[(y-bounds.Min.Y)*out.Stride : (y-bounds.Min.Y+1)*out.Stride]
-		if src, ok := source.(*image.NRGBA); ok {
-			offset := src.PixOffset(bounds.Min.X, y)
-			copy(row, src.Pix[offset:offset+len(row)])
+	}
+	ua := uint32(a)
+	for y := 0; y < h; y++ {
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		row := out.Pix[y*out.Stride : y*out.Stride+w*4]
+		if inPlaceOut == nil {
+			copySourceRowToNRGBA(source, bounds, row, y, w, &palLUT)
+		}
+		if readMaskRow != nil {
+			if err := readMaskRow(y, maskRow); err != nil {
+				return nil, err
+			}
+			for x := 0; x < w; x++ {
+				i := x*4 + 3
+				row[i] = uint8((uint32(row[i])*ua*uint32(maskRow[x]) + 32512) / 65025)
+			}
 		} else {
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if (x-bounds.Min.X)&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				out.SetNRGBA(x, y, baseimage.NRGBAAt(source, x, y))
-			}
-		}
-		for x := 0; x < bounds.Dx(); x++ {
-			if x&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			if mask != nil {
-				var value uint8
-				if relaxMask {
-					value = baseimage.RelaxedMaskAlphaAt(mask, maskBounds.Min.X+x, maskBounds.Min.Y+y-bounds.Min.Y, alphaOnly)
-				} else {
-					value, err = imageMaskAlpha(mask, maskBounds.Min.X+x, maskBounds.Min.Y+y-bounds.Min.Y)
-					if err != nil {
-						return nil, err
-					}
-				}
-				row[x*4+3] = uint8((uint32(row[x*4+3])*uint32(a)*uint32(value) + 32512) / 65025)
-			} else {
-				row[x*4+3] = uint8(int(row[x*4+3]) * a / 255)
+			for x := 0; x < w; x++ {
+				i := x*4 + 3
+				row[i] = uint8(int(row[i]) * a / 255)
 			}
 		}
 	}
@@ -242,6 +491,9 @@ func validateImageMask(ctx context.Context, mask image.Image, size image.Point) 
 // 入参: ctx 取消上下文, mask 蒙版图像, size 原图尺寸, relax 是否放宽尺寸与二值像素限制
 // 返回: error 解码、尺寸、像素或取消错误
 func validateImageMaskCompat(ctx context.Context, mask image.Image, size image.Point, relax bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if size.X <= 0 || size.Y <= 0 {
 		return fmt.Errorf("image mask dimensions differ from source")
 	}
@@ -253,19 +505,80 @@ func validateImageMaskCompat(ctx context.Context, mask image.Image, size image.P
 		return err
 	}
 	bounds := mask.Bounds()
-	if bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
 		return fmt.Errorf("image mask dimensions differ from source")
 	}
 	if relax {
 		return ctx.Err()
 	}
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if (x-bounds.Min.X)&255 == 0 {
+	hasCancel := ctx.Done() != nil
+	switch m := mask.(type) {
+	case *jbig2.Image:
+		return ctx.Err()
+	case *image.Gray:
+		for y := 0; y < h; y++ {
+			if hasCancel {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
+			sy := bounds.Min.Y + y
+			off := m.PixOffset(bounds.Min.X, sy)
+			row := m.Pix[off : off+w]
+			for x := 0; x < w; x++ {
+				if row[x] != 0 && row[x] != 255 {
+					return fmt.Errorf("image mask contains non-binary pixel at (%d, %d)", bounds.Min.X+x, sy)
+				}
+			}
+		}
+		return ctx.Err()
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sy := bounds.Min.Y + y
+			off := m.PixOffset(bounds.Min.X, sy)
+			row := m.Pix[off : off+w*4]
+			for x := 0; x < w; x++ {
+				i := x * 4
+				r := row[i]
+				if row[i+3] != 255 || r != row[i+1] || r != row[i+2] || (r != 0 && r != 255) {
+					return fmt.Errorf("image mask contains non-binary pixel at (%d, %d)", bounds.Min.X+x, sy)
+				}
+			}
+		}
+		return ctx.Err()
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sy := bounds.Min.Y + y
+			off := m.PixOffset(bounds.Min.X, sy)
+			row := m.Pix[off : off+w*4]
+			for x := 0; x < w; x++ {
+				i := x * 4
+				r := row[i]
+				if row[i+3] != 255 || r != row[i+1] || r != row[i+2] || (r != 0 && r != 255) {
+					return fmt.Errorf("image mask contains non-binary pixel at (%d, %d)", bounds.Min.X+x, sy)
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			if _, err := imageMaskAlpha(mask, x, y); err != nil {
 				return err
 			}
@@ -423,14 +736,6 @@ func (s *resampledImageMask) RGBA64At(x, y int) color.RGBA64 {
 	}
 	value := uint16(s.GrayAt(x, y).Y) * 257
 	return color.RGBA64{R: value, G: value, B: value, A: 65535}
-}
-
-// imageObjectResource 在打印或高分辨率下优先读取替换图，失败时回退另一图像，零解码路径不展开像素
-// 入参: object 图像对象
-// 返回: image.Image 图片资源, error 读取或解码错误
-func (r *Renderer) imageObjectResource(object ImageObject) (image.Image, error) {
-	img, _, err := r.imageObjectResourceWithPath(object)
-	return img, err
 }
 
 // imageObjectResourceWithPath 读取图像对象并返回实际选用的规范化包路径

@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -59,6 +60,7 @@ type SFNTBackend struct{}
 type sfntFontMetrics struct {
 	*basefont.SFNT
 	*fontShaper
+	raw      []byte
 	outlines *basefont.Outliner
 	bounds   *sfntFontBounds
 }
@@ -119,7 +121,11 @@ func (SFNTBackend) OpenFont(data []byte) (FontMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	metrics := &sfntFontMetrics{SFNT: sfnt, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
+	var raw []byte
+	if len(data) >= 12 && !bytes.HasPrefix(data, []byte("ttcf")) {
+		raw = data
+	}
+	metrics := &sfntFontMetrics{SFNT: sfnt, raw: raw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
 	metrics.fontShaper = &fontShaper{metrics: metrics}
 	return metrics, nil
 }
@@ -181,11 +187,15 @@ func (SFNTBackend) SubsetSourceFont(data []byte, usage FontUsage) ([]byte, error
 	return basefont.SubsetSourceSFNT(data, u), nil
 }
 
-// cachedWrite 返回只读缓存的字体字节与摘要
+// cachedWrite 返回只读缓存的字体字节与摘要，未修改表时零拷贝复用原独立字体切片
 // 返回: []byte 只读字体数据, [32]byte 内容摘要
 func (f sfntFontMetrics) cachedWrite() ([]byte, [32]byte) {
 	f.bounds.writeOnce.Do(func() {
-		f.bounds.written = f.SFNT.Write()
+		if len(f.raw) > 0 {
+			f.bounds.written = f.raw
+		} else {
+			f.bounds.written = f.SFNT.Write()
+		}
 		f.bounds.digest = sha256.Sum256(f.bounds.written)
 	})
 	return f.bounds.written, f.bounds.digest

@@ -212,7 +212,17 @@ func (p *pdfImporter) tilingPattern(source *pdfgo.TilingPattern, base pdfgo.Pain
 		base.Alpha = 1
 		key.base = base
 	}
-	if cached, ok := p.patternCells.get(key); ok {
+	cached, ok := p.patternCells.get(key)
+	if !ok && len(p.resourceOwners) != 0 {
+		ownerKey := key
+		for _, owner := range p.resourceOwners {
+			ownerKey.editor = owner
+			if cached, ok = p.patternCells.get(ownerKey); ok {
+				break
+			}
+		}
+	}
+	if ok {
 		pattern := cloneEditorData(cached.pattern)
 		if cached.origin.sequence != nil || len(cached.origin.related) != 0 {
 			if p.patternOrigins == nil {
@@ -231,7 +241,7 @@ func (p *pdfImporter) tilingPattern(source *pdfgo.TilingPattern, base pdfgo.Pain
 	}
 	cost := pdfPatternCellCost(reflect.ValueOf(pattern), p.patternCells.limit, 0)
 	cost += int(reflect.TypeFor[pdfPatternCell]().Size()) + len(p.patternOrigins[pattern].related)*int(reflect.TypeFor[*pdfgo.ContentSequence]().Size())
-	if cost <= p.patternCells.limit {
+	if !p.ephemeral && cost <= p.patternCells.limit {
 		p.patternCells.put(key, pdfPatternCell{pattern: cloneEditorData(pattern), origin: p.patternOrigins[pattern]}, cost)
 	}
 	return pattern, p.ctx.Err()

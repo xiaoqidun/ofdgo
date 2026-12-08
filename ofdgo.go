@@ -27,6 +27,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 )
@@ -34,10 +35,16 @@ import (
 // ErrSameFile 表示输出流指向当前正在读取的输入文件
 var ErrSameFile = errors.New("output refers to the active input file")
 
+// inputMemReader 封装纯内存只读随机读取器，供无锁原子快路读取
+type inputMemReader struct {
+	reader io.ReaderAt
+}
+
 // Input 统一文件、内存及顺序流的随机读取，可并发读取和关闭，不可复制
 // 调用方应在阅读、编辑及转换结束后调用Close，借入的数据需在此期间保持不变
 // 借入的随机读取器应支持并发ReadAt，Close不会关闭调用方传入的读取器
 type Input struct {
+	mem    atomic.Pointer[inputMemReader]
 	mu     sync.RWMutex
 	reader io.ReaderAt
 	size   int64
@@ -224,9 +231,12 @@ func ReadInput(ctx context.Context, reader io.Reader, options InputOptions) (*In
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	input.reader = bytes.NewReader(memory.Bytes())
 	if input.file != nil {
 		input.reader = input.file
+	} else {
+		memReader := bytes.NewReader(memory.Bytes())
+		input.reader = memReader
+		input.mem.Store(&inputMemReader{reader: memReader})
 	}
 	success = true
 	return input, nil
@@ -410,16 +420,21 @@ func (s *Input) Size() int64 {
 	return s.size
 }
 
-// ReadAt 读取指定位置的数据，关闭后返回os.ErrClosed
+// ReadAt 读取指定位置的数据，自有不可变内存源走无锁快路，关闭后返回os.ErrClosed
 // 入参: data 目标缓冲区, offset 字节偏移
 // 返回: int 读取字节数, error 读取错误
 func (s *Input) ReadAt(data []byte, offset int64) (int, error) {
+	if holder := s.mem.Load(); holder != nil {
+		return readBoundedAt(holder.reader, s.size, data, offset)
+	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if s.reader == nil {
+		s.mu.RUnlock()
 		return 0, os.ErrClosed
 	}
-	return readBoundedAt(s.reader, s.size, data, offset)
+	n, err := readBoundedAt(s.reader, s.size, data, offset)
+	s.mu.RUnlock()
+	return n, err
 }
 
 // Close 释放自有文件和缓存，等待正在进行的读取结束，可重复调用
@@ -427,6 +442,7 @@ func (s *Input) ReadAt(data []byte, offset int64) (int, error) {
 func (s *Input) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.mem.Store(nil)
 	s.reader = nil
 	if s.file == nil {
 		return nil

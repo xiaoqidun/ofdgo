@@ -23,8 +23,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
+	"io"
 	"math"
 	"reflect"
 	"slices"
@@ -42,6 +44,12 @@ import (
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
+
+// emptyZlibStream 为最小合法空zlib压缩流，用于归还zlib解压器前释放源切片引用
+var emptyZlibStream = []byte{0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01}
+
+// pngIDATZlibReaderPool 复用PNG直通校验使用的zlib解压器以消除逐图32KiB堆分配
+var pngIDATZlibReaderPool sync.Pool
 
 // pdfRendererCtxKey 用于在页面渲染Context中传递当前PDF渲染器
 type pdfRendererCtxKey struct{}
@@ -368,10 +376,10 @@ func (s *pdfStreamSession) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pd
 	return s.graphics.ShadingPattern(paint, m)
 }
 
-// fontSource 按字节摘要与声明样式并发安全地解析并缓存PDF输出字体来源
-// 入参: prepared 已准备字体, def 可选字体定义
+// fontSource 按字节摘要与声明样式并发安全地解析并缓存PDF输出字体来源，复用已有只读SFNT与摘要
+// 入参: prepared 已准备字体, metrics 可选字体度量, def 可选字体定义
 // 返回: *codecpdf.FontSource 字体来源, error 解析错误
-func (s *pdfStreamSession) fontSource(prepared *PreparedFont, def *Font) (*codecpdf.FontSource, error) {
+func (s *pdfStreamSession) fontSource(prepared *PreparedFont, metrics FontMetrics, def *Font) (*codecpdf.FontSource, error) {
 	if prepared == nil || len(prepared.Data) == 0 {
 		return nil, fmt.Errorf("empty font data")
 	}
@@ -395,11 +403,19 @@ func (s *pdfStreamSession) fontSource(prepared *PreparedFont, def *Font) (*codec
 		return cached, nil
 	}
 	s.fontMu.Unlock()
-	src, err := codecpdf.NewFontSource(name, prepared.Data, bold, italic)
+	var src *codecpdf.FontSource
+	var err error
+	if typed, ok := metrics.(*sfntFontMetrics); ok && typed != nil && typed.SFNT != nil {
+		src, err = codecpdf.NewFontSourceFromSFNT(name, prepared.Data, typed.SFNT, digest, bold, italic)
+	} else {
+		src, err = codecpdf.NewFontSource(name, prepared.Data, bold, italic)
+		if err == nil {
+			src.Digest = digest
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	src.Digest = digest
 	s.fontMu.Lock()
 	defer s.fontMu.Unlock()
 	if existing, ok := s.fontSources[key]; ok {
@@ -1772,9 +1788,19 @@ func (p *pdfRenderer) emitImage(img image.Image, placed Matrix, clip *GeometryPa
 		return fmt.Errorf("PDF output image pixel bounds differ")
 	}
 	if rawPass == nil {
-		if encoded, ok := img.(*EncodedImage); ok && encoded.MIME() == "image/jpeg" {
-			if rawImg := p.rawJPEGFromEncoded(encoded); rawImg != nil {
-				rawPass = rawImg.raw
+		if encoded, ok := img.(*EncodedImage); ok {
+			switch encoded.MIME() {
+			case "image/jpeg":
+				if rawImg := p.rawJPEGFromEncoded(encoded); rawImg != nil {
+					rawPass = rawImg.raw
+				}
+			case "image/png":
+				transparentStamp := p.renderer != nil && p.renderer.renderingStamp && p.renderer.compatibility.TransparentStampBackground
+				if !transparentStamp && p.session.compression.Mode != CompressionLossy {
+					if rawImg := p.rawPNGFromEncoded(encoded); rawImg != nil {
+						rawPass = rawImg.raw
+					}
+				}
 			}
 		}
 	}
@@ -1907,7 +1933,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 			}
 		}
 	}
-	prepared, err := p.renderer.PrepareFont(object.Font)
+	prepared, err := p.renderer.prepareFontNative(object.Font)
 	if err != nil {
 		return err
 	}
@@ -1920,7 +1946,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 			return err
 		}
 		def := p.renderer.fontDefinition(object.Font)
-		fontSrc, _ = p.session.fontSource(prepared, def)
+		fontSrc, _ = p.session.fontSource(prepared, metrics, def)
 		bold := object.Weight >= 700
 		italic := object.Italic
 		if def != nil {
@@ -2439,23 +2465,6 @@ func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID stri
 			codePos += len(runes)
 			continue
 		}
-		if len(transforms) == 0 {
-			for _, ch := range runes {
-				if ch > 0xFFFF {
-					return true
-				}
-				gid := fontSrc.SFNT.GlyphIndex(ch)
-				if gid == 0 {
-					return true
-				}
-				mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
-				if !has || mapped != ch {
-					return true
-				}
-			}
-			codePos += len(runes)
-			continue
-		}
 		glyphs := textCodeGlyphs(runes, transforms, codePos)
 		if len(glyphs) != len(runes) {
 			return true
@@ -2507,8 +2516,8 @@ func (p *pdfRenderer) pdfActualText(object TextObject, fontID string, fontSrc *c
 			text.WriteString(string(runes))
 			continue
 		}
-		if reverse == nil && fontSrc != nil && fontSrc.SFNT != nil {
-			reverse = basefont.ReverseCmap(fontSrc.SFNT.Tables["cmap"])
+		if reverse == nil && fontSrc != nil {
+			reverse = fontSrc.ReverseCmap()
 		}
 		glyphs := p.renderer.parseIndexGlyphs(code.Index, fontID)
 		mapped := false
@@ -2533,64 +2542,124 @@ func (p *pdfRenderer) pdfActualText(object TextObject, fontID string, fontSrc *c
 	return text.String()
 }
 
-// validJPEGStream 按JPEG标记结构快速校验字节流完整性，不执行像素解码
-// 入参: data JPEG原始字节
-// 返回: bool 字节流是否完整包含SOI、SOF、SOS与EOI
-func validJPEGStream(data []byte) bool {
+// probePDFRawJPEG 单遍扫描JPEG标记结构并校验8位灰度或YCbCr直通前置条件
+// 入参: ctx 取消Context, data JPEG原始字节, checkColor 是否对携带ICC的配置校验非sRGB变换
+// 返回: int 宽度, int 高度, string PDF颜色空间名, bool 是否允许零重编码直通
+func probePDFRawJPEG(ctx context.Context, data []byte, checkColor bool) (int, int, string, bool) {
 	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-		return false
+		return 0, 0, "", false
 	}
 	hasSOF := false
 	hasSOS := false
+	hasICC := false
+	hasAdobe := false
+	var adobeTransform byte
+	var width, height, numComp int
+	var compIDs [3]byte
 	i := 2
 	for i < len(data) {
 		if data[i] != 0xFF {
-			return false
+			return 0, 0, "", false
 		}
 		for i < len(data) && data[i] == 0xFF {
 			i++
 		}
 		if i >= len(data) {
-			return false
+			return 0, 0, "", false
 		}
 		marker := data[i]
 		i++
 		if marker == 0x00 || marker == 0xD8 {
-			return false
+			return 0, 0, "", false
 		}
 		if marker == 0xD9 {
-			return hasSOF && hasSOS
+			if !hasSOF || !hasSOS || width <= 0 || height <= 0 {
+				return 0, 0, "", false
+			}
+			if uint64(width) > (128<<20)/uint64(height) {
+				return 0, 0, "", false
+			}
+			colorSpace := ""
+			switch numComp {
+			case 1:
+				colorSpace = "DeviceGray"
+			case 3:
+				if (compIDs[0] == 'R' && compIDs[1] == 'G' && compIDs[2] == 'B') || (hasAdobe && adobeTransform == 0) {
+					return 0, 0, "", false
+				}
+				colorSpace = "DeviceRGB"
+			default:
+				return 0, 0, "", false
+			}
+			if hasICC && checkColor {
+				enc, _, err := baseimage.DecodeContext(ctx, data)
+				if err != nil {
+					return 0, 0, "", false
+				}
+				encoded, ok := wrapEncodedImage(enc).(*EncodedImage)
+				if !ok || encoded.inner == nil || encoded.inner.NeedsColorTransform() {
+					return 0, 0, "", false
+				}
+			}
+			return width, height, colorSpace, true
 		}
 		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
 			continue
 		}
 		if i+2 > len(data) {
-			return false
+			return 0, 0, "", false
 		}
 		segLen := int(data[i])<<8 | int(data[i+1])
 		if segLen < 2 || i+segLen > len(data) {
-			return false
+			return 0, 0, "", false
 		}
+		payload := data[i+2 : i+segLen]
 		if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
-			if segLen < 8 {
-				return false
+			if marker != 0xC0 && marker != 0xC1 && marker != 0xC2 {
+				return 0, 0, "", false
 			}
+			if hasSOF || len(payload) < 6 {
+				return 0, 0, "", false
+			}
+			precision := payload[0]
+			h := int(payload[1])<<8 | int(payload[2])
+			w := int(payload[3])<<8 | int(payload[4])
+			nc := int(payload[5])
+			if precision != 8 || w <= 0 || h <= 0 || (nc != 1 && nc != 3) || len(payload) != 6+nc*3 {
+				return 0, 0, "", false
+			}
+			for c := range nc {
+				compIDs[c] = payload[6+c*3]
+				hv := payload[6+c*3+1]
+				if (hv>>4) == 0 || (hv&0x0F) == 0 {
+					return 0, 0, "", false
+				}
+			}
+			width, height, numComp = w, h, nc
 			hasSOF = true
-		}
-		if marker == 0xDA {
+		} else if marker == 0xE2 {
+			if len(payload) >= 14 && bytes.HasPrefix(payload, []byte("ICC_PROFILE\x00")) {
+				hasICC = true
+			}
+		} else if marker == 0xEE {
+			if len(payload) >= 12 && bytes.HasPrefix(payload, []byte("Adobe")) {
+				hasAdobe = true
+				adobeTransform = payload[11]
+			}
+		} else if marker == 0xDA {
 			if !hasSOF || segLen < 6 {
-				return false
+				return 0, 0, "", false
 			}
 			hasSOS = true
 			i += segLen
 			for i < len(data) {
 				idx := bytes.IndexByte(data[i:], 0xFF)
 				if idx < 0 {
-					return false
+					return 0, 0, "", false
 				}
 				i += idx
 				if i+1 >= len(data) {
-					return false
+					return 0, 0, "", false
 				}
 				if data[i+1] == 0x00 {
 					i += 2
@@ -2601,7 +2670,7 @@ func validJPEGStream(data []byte) bool {
 					j++
 				}
 				if j >= len(data) {
-					return false
+					return 0, 0, "", false
 				}
 				next := data[j]
 				if next >= 0xD0 && next <= 0xD7 {
@@ -2609,7 +2678,7 @@ func validJPEGStream(data []byte) bool {
 					continue
 				}
 				if next == 0x00 {
-					return false
+					return 0, 0, "", false
 				}
 				i = j - 1
 				break
@@ -2618,10 +2687,324 @@ func validJPEGStream(data []byte) bool {
 		}
 		i += segLen
 	}
-	return false
+	return 0, 0, "", false
 }
 
-// tryPDFRawImage 检测不透明JPEG、JP2/JPX与JBIG2原始流并构造零像素重编码直通对象
+// probePDFRawPNG 按ISO 32000-1 §7.4.4.3严格白名单校验非交错8位PNG并返回IDAT直通流描述
+// 入参: ctx 取消Context, data PNG原始字节, checkColor 是否对色彩辅助块校验非sRGB变换
+// 返回: *codecpdf.RawImage 直通图像流，不满足白名单时返回nil
+func probePDFRawPNG(ctx context.Context, data []byte, checkColor bool) *codecpdf.RawImage {
+	if len(data) < 33 || !baseimage.IsPNG(data) {
+		return nil
+	}
+	if binary.BigEndian.Uint32(data[8:12]) != 13 || string(data[12:16]) != "IHDR" {
+		return nil
+	}
+	if crc32.ChecksumIEEE(data[12:29]) != binary.BigEndian.Uint32(data[29:33]) {
+		return nil
+	}
+	ihdr := data[16:29]
+	wU32 := binary.BigEndian.Uint32(ihdr[0:4])
+	hU32 := binary.BigEndian.Uint32(ihdr[4:8])
+	if wU32 == 0 || hU32 == 0 || wU32 > 0x7FFFFFFF || hU32 > 0x7FFFFFFF {
+		return nil
+	}
+	w, h := int(wU32), int(hU32)
+	if uint64(w) > (128<<20)/uint64(h) {
+		return nil
+	}
+	bitDepth, colorType, compression, filter, interlace := ihdr[8], ihdr[9], ihdr[10], ihdr[11], ihdr[12]
+	if bitDepth != 8 || compression != 0 || filter != 0 || interlace != 0 || (colorType != 0 && colorType != 2 && colorType != 3) {
+		return nil
+	}
+	var plte []byte
+	seenPLTE := false
+	seenIDAT := false
+	idatClosed := false
+	seenIEND := false
+	hasColorChunk := false
+	idatCount := 0
+	var firstIDAT []byte
+	var idatBuf []byte
+	offset := 33
+	for offset < len(data) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if offset+12 > len(data) {
+			return nil
+		}
+		chunkLen := binary.BigEndian.Uint32(data[offset : offset+4])
+		if chunkLen > 0x7FFFFFFF || uint64(offset)+12+uint64(chunkLen) > uint64(len(data)) {
+			return nil
+		}
+		n := int(chunkLen)
+		typeBytes := data[offset+4 : offset+8]
+		payload := data[offset+8 : offset+8+n]
+		crc := binary.BigEndian.Uint32(data[offset+8+n : offset+12+n])
+		if crc32.ChecksumIEEE(data[offset+4:offset+8+n]) != crc {
+			return nil
+		}
+		offset += 12 + n
+		kind := string(typeBytes)
+		switch kind {
+		case "IHDR", "tRNS", "cICP", "mDCV", "cLLI", "sBIT", "acTL", "fcTL", "fdAT":
+			return nil
+		case "PLTE":
+			if seenPLTE || seenIDAT || colorType == 0 || n < 3 || n > 768 || n%3 != 0 {
+				return nil
+			}
+			seenPLTE = true
+			plte = payload
+		case "IDAT":
+			if idatClosed || (colorType == 3 && !seenPLTE) {
+				return nil
+			}
+			seenIDAT = true
+			if n > 0 {
+				if idatCount == 0 {
+					firstIDAT = payload
+				} else if idatCount == 1 {
+					idatBuf = make([]byte, 0, len(firstIDAT)+n)
+					idatBuf = append(idatBuf, firstIDAT...)
+					idatBuf = append(idatBuf, payload...)
+				} else {
+					idatBuf = append(idatBuf, payload...)
+				}
+				idatCount++
+			}
+		case "IEND":
+			if n != 0 || offset != len(data) {
+				return nil
+			}
+			seenIEND = true
+		default:
+			if seenIDAT {
+				idatClosed = true
+			}
+			if typeBytes[0]&0x20 == 0 {
+				return nil
+			}
+			if kind == "iCCP" || kind == "gAMA" || kind == "cHRM" {
+				hasColorChunk = true
+			}
+		}
+		if seenIEND {
+			break
+		}
+	}
+	if !seenIEND || !seenIDAT || (colorType == 3 && !seenPLTE) {
+		return nil
+	}
+	idat := firstIDAT
+	if idatCount > 1 {
+		idat = idatBuf
+	}
+	if len(idat) < 6 {
+		return nil
+	}
+	cmf, flg := idat[0], idat[1]
+	if cmf&0x0F != 8 || (cmf>>4) > 7 || (uint16(cmf)<<8|uint16(flg))%31 != 0 || flg&0x20 != 0 {
+		return nil
+	}
+	if hasColorChunk && checkColor {
+		enc, _, err := baseimage.DecodeContext(ctx, data)
+		if err != nil {
+			return nil
+		}
+		encoded, ok := wrapEncodedImage(enc).(*EncodedImage)
+		if !ok || encoded.inner == nil || encoded.inner.NeedsColorTransform() {
+			return nil
+		}
+	}
+	colors := 1
+	plteCount := 0
+	switch colorType {
+	case 0:
+		colors = 1
+	case 2:
+		colors = 3
+	case 3:
+		colors = 1
+		plteCount = len(plte) / 3
+	}
+	if !verifyPNGIDATStream(ctx, idat, w, h, colors, plteCount) {
+		return nil
+	}
+	raw := &codecpdf.RawImage{
+		Filter:           "FlateDecode",
+		Width:            w,
+		Height:           h,
+		BitsPerComponent: 8,
+		Data:             idat,
+	}
+	switch colorType {
+	case 0:
+		raw.ColorSpace = "DeviceGray"
+	case 2:
+		raw.ColorSpace = "DeviceRGB"
+	case 3:
+		raw.ColorSpaceObj = pdfgo.Array{pdfgo.Name("Indexed"), pdfgo.Name("DeviceRGB"), pdfgo.Integer(plteCount - 1), pdfgo.String(plte)}
+	}
+	raw.DecodeParms = pdfgo.Dictionary{
+		"Predictor":        pdfgo.Integer(15),
+		"Colors":           pdfgo.Integer(colors),
+		"BitsPerComponent": pdfgo.Integer(8),
+		"Columns":          pdfgo.Integer(w),
+	}
+	return raw
+}
+
+// acquirePNGIDATZlibReader 从对象池借用并重置zlib解压器
+// 入参: src 源字节读取器
+// 返回: io.ReadCloser zlib解压器, error 流头错误
+func acquirePNGIDATZlibReader(src io.Reader) (io.ReadCloser, error) {
+	if v := pngIDATZlibReaderPool.Get(); v != nil {
+		zr := v.(io.ReadCloser)
+		if err := zr.(zlib.Resetter).Reset(src, nil); err != nil {
+			_ = zr.(zlib.Resetter).Reset(bytes.NewReader(emptyZlibStream), nil)
+			pngIDATZlibReaderPool.Put(zr)
+			return nil, err
+		}
+		return zr, nil
+	}
+	return zlib.NewReader(src)
+}
+
+// releasePNGIDATZlibReader 解除源引用并将zlib解压器归还对象池
+// 入参: zr zlib解压器
+func releasePNGIDATZlibReader(zr io.ReadCloser) {
+	if zr == nil {
+		return
+	}
+	if zr.(zlib.Resetter).Reset(bytes.NewReader(emptyZlibStream), nil) == nil {
+		pngIDATZlibReaderPool.Put(zr)
+	}
+}
+
+// pngPaethPredictor 按RFC 2083计算Paeth滤波预测值
+// 入参: a 左邻像素, b 上邻像素, c 左上邻像素
+// 返回: byte 预测字节
+func pngPaethPredictor(a, b, c byte) byte {
+	pa := int(b) - int(c)
+	pb := int(a) - int(c)
+	pc := pa + pb
+	if pa < 0 {
+		pa = -pa
+	}
+	if pb < 0 {
+		pb = -pb
+	}
+	if pc < 0 {
+		pc = -pc
+	}
+	if pa <= pb && pa <= pc {
+		return a
+	}
+	if pb <= pc {
+		return b
+	}
+	return c
+}
+
+// verifyPNGIDATStream 流式校验PNG的IDAT压缩流长度、每行滤波类型、反滤波调色板索引及Adler-32完整性
+// 入参: ctx 取消Context, idat 合并后的IDAT载荷, w/h 图像宽高, colors 每像素字节数, plteCount 索引色调色板条目数(非索引为0)
+// 返回: bool 流结构与校验和是否完好
+func verifyPNGIDATStream(ctx context.Context, idat []byte, w, h, colors, plteCount int) bool {
+	if w <= 0 || h <= 0 || colors <= 0 || uint64(w) > uint64(math.MaxInt-1)/uint64(colors) {
+		return false
+	}
+	payloadLen := w * colors
+	if payloadLen+1 > 64<<20 {
+		return false
+	}
+	zr, err := acquirePNGIDATZlibReader(bytes.NewReader(idat))
+	if err != nil {
+		return false
+	}
+	defer releasePNGIDATZlibReader(zr)
+	if plteCount > 0 && plteCount < 256 {
+		rowBuf := make([]byte, 1+payloadLen)
+		curRow := make([]byte, payloadLen)
+		prevRow := make([]byte, payloadLen)
+		for y := range h {
+			if y&63 == 0 && ctx.Err() != nil {
+				return false
+			}
+			if _, err := io.ReadFull(zr, rowBuf); err != nil {
+				return false
+			}
+			filter := rowBuf[0]
+			if filter > 4 {
+				return false
+			}
+			raw := rowBuf[1:]
+			switch filter {
+			case 0:
+				copy(curRow, raw)
+			case 1:
+				var left byte
+				for x, v := range raw {
+					left += v
+					curRow[x] = left
+				}
+			case 2:
+				for x, v := range raw {
+					curRow[x] = v + prevRow[x]
+				}
+			case 3:
+				var left byte
+				for x, v := range raw {
+					curRow[x] = v + byte((int(left)+int(prevRow[x]))>>1)
+					left = curRow[x]
+				}
+			case 4:
+				var left, prevLeft byte
+				for x, v := range raw {
+					up := prevRow[x]
+					curRow[x] = v + pngPaethPredictor(left, up, prevLeft)
+					left = curRow[x]
+					prevLeft = up
+				}
+			}
+			for _, idx := range curRow {
+				if int(idx) >= plteCount {
+					return false
+				}
+			}
+			prevRow, curRow = curRow, prevRow
+		}
+	} else {
+		var filterByte [1]byte
+		var scratch [32 << 10]byte
+		for y := range h {
+			if y&63 == 0 && ctx.Err() != nil {
+				return false
+			}
+			if _, err := io.ReadFull(zr, filterByte[:]); err != nil {
+				return false
+			}
+			if filterByte[0] > 4 {
+				return false
+			}
+			rem := payloadLen
+			for rem > 0 {
+				chunk := min(rem, len(scratch))
+				if _, err := io.ReadFull(zr, scratch[:chunk]); err != nil {
+					return false
+				}
+				rem -= chunk
+			}
+		}
+	}
+	var extra [1]byte
+	if n, err := zr.Read(extra[:]); n != 0 || err != io.EOF {
+		return false
+	}
+	return zr.Close() == nil
+}
+
+// tryPDFRawImage 检测不透明JPEG、非交错8位PNG、JP2/JPX与JBIG2原始流并构造零像素重编码直通对象
 // 入参: ctx 取消Context, data 原始图像字节
 // 返回: *pdfRawImage 可直通图像，不满足条件时为nil
 func tryPDFRawImage(ctx context.Context, data []byte) *pdfRawImage {
@@ -2631,32 +3014,17 @@ func tryPDFRawImage(ctx context.Context, data []byte) *pdfRawImage {
 	if ctx.Err() != nil || len(data) == 0 {
 		return nil
 	}
-	if baseimage.IsJPEG(data) && validJPEGStream(data) {
-		enc, _, err := baseimage.DecodeContext(ctx, data)
-		if err != nil {
-			return nil
+	if baseimage.IsJPEG(data) {
+		if w, h, cs, ok := probePDFRawJPEG(ctx, data, true); ok {
+			return &pdfRawImage{raw: &codecpdf.RawImage{Filter: "DCTDecode", Width: w, Height: h, BitsPerComponent: 8, ColorSpace: cs, Data: data}}
 		}
-		encoded, ok := wrapEncodedImage(enc).(*EncodedImage)
-		if !ok {
-			return nil
+		return nil
+	}
+	if baseimage.IsPNG(data) {
+		if raw := probePDFRawPNG(ctx, data, true); raw != nil {
+			return &pdfRawImage{raw: raw}
 		}
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || encoded.Bounds() != image.Rect(0, 0, cfg.Width, cfg.Height) {
-			return nil
-		}
-		if encoded.ColorModel() != cfg.ColorModel {
-			return nil
-		}
-		colorSpace := ""
-		switch cfg.ColorModel {
-		case color.YCbCrModel:
-			colorSpace = "DeviceRGB"
-		case color.GrayModel:
-			colorSpace = "DeviceGray"
-		default:
-			return nil
-		}
-		return &pdfRawImage{raw: &codecpdf.RawImage{Filter: "DCTDecode", Width: cfg.Width, Height: cfg.Height, BitsPerComponent: 8, ColorSpace: colorSpace, Data: data}}
+		return nil
 	}
 	if isJP2Container(data) || isJ2KCodestream(data) {
 		decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(data), nil)
@@ -2862,6 +3230,9 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 	if err != nil {
 		return nil
 	}
+	if p.session.compression.Mode == CompressionLossy && baseimage.IsPNG(data) {
+		return nil
+	}
 	digest := sha256.Sum256(data)
 	p.session.rawMu.Lock()
 	if cached, found := p.session.rawDigest[digest]; found {
@@ -2893,34 +3264,57 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 // 入参: encoded 惰性编码JPEG图像
 // 返回: *pdfRawImage 可直通JPEG对象，不满足条件时为nil
 func (p *pdfRenderer) rawJPEGFromEncoded(encoded *EncodedImage) *pdfRawImage {
-	data := encoded.Bytes()
-	if !validJPEGStream(data) {
+	if encoded == nil || encoded.inner == nil || encoded.inner.NeedsColorTransform() {
 		return nil
 	}
-	digest := sha256.Sum256(data)
+	data := encoded.Bytes()
+	digest, _ := encoded.ContentMeta()
 	p.session.rawMu.Lock()
 	if cached, found := p.session.rawDigest[digest]; found {
 		p.session.rawMu.Unlock()
 		return cached
 	}
 	p.session.rawMu.Unlock()
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || encoded.Bounds() != image.Rect(0, 0, cfg.Width, cfg.Height) {
+	w, h, colorSpace, ok := probePDFRawJPEG(p.ctx, data, false)
+	if !ok || encoded.Bounds() != image.Rect(0, 0, w, h) {
 		return nil
 	}
-	if encoded.ColorModel() != cfg.ColorModel {
+	model := encoded.ColorModel()
+	if colorSpace == "DeviceRGB" && model != color.YCbCrModel || colorSpace == "DeviceGray" && model != color.GrayModel {
 		return nil
 	}
-	colorSpace := ""
-	switch cfg.ColorModel {
-	case color.YCbCrModel:
-		colorSpace = "DeviceRGB"
-	case color.GrayModel:
-		colorSpace = "DeviceGray"
-	default:
+	raw := &pdfRawImage{raw: &codecpdf.RawImage{Filter: "DCTDecode", Width: w, Height: h, BitsPerComponent: 8, ColorSpace: colorSpace, Data: data}}
+	raw.raw.Key = raw
+	p.session.rawMu.Lock()
+	if existing, found := p.session.rawDigest[digest]; found {
+		p.session.rawMu.Unlock()
+		return existing
+	}
+	p.session.rawDigest[digest] = raw
+	p.session.rawMu.Unlock()
+	return raw
+}
+
+// rawPNGFromEncoded 将符合严格白名单的惰性PNG图像转入内容去重的FlateDecode Predictor 15直通对象
+// 入参: encoded 惰性编码PNG图像
+// 返回: *pdfRawImage 可直通PNG对象，不满足条件时为nil
+func (p *pdfRenderer) rawPNGFromEncoded(encoded *EncodedImage) *pdfRawImage {
+	if encoded == nil || encoded.inner == nil || encoded.inner.NeedsColorTransform() {
 		return nil
 	}
-	raw := &pdfRawImage{raw: &codecpdf.RawImage{Filter: "DCTDecode", Width: cfg.Width, Height: cfg.Height, BitsPerComponent: 8, ColorSpace: colorSpace, Data: data}}
+	data := encoded.Bytes()
+	digest, _ := encoded.ContentMeta()
+	p.session.rawMu.Lock()
+	if cached, found := p.session.rawDigest[digest]; found {
+		p.session.rawMu.Unlock()
+		return cached
+	}
+	p.session.rawMu.Unlock()
+	rawInfo := probePDFRawPNG(p.ctx, data, false)
+	if rawInfo == nil || encoded.Bounds() != image.Rect(0, 0, rawInfo.Width, rawInfo.Height) {
+		return nil
+	}
+	raw := &pdfRawImage{raw: rawInfo}
 	raw.raw.Key = raw
 	p.session.rawMu.Lock()
 	if existing, found := p.session.rawDigest[digest]; found {

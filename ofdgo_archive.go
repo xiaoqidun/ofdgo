@@ -314,19 +314,39 @@ func writeArchiveStream(ctx context.Context, archive *zip.Writer, file ArchiveFi
 	return nil
 }
 
-// configureArchive 统一归档压缩等级，在单个归档内复用压缩器
+// pooledFlateWriteCloser 包装池化压缩器并在关闭时重置归还
+type pooledFlateWriteCloser struct {
+	pool   *sync.Pool
+	writer *flate.Writer
+}
+
+// Write 写入待压缩字节
+// 入参: data 输入字节
+// 返回: int 写入字节数, error 压缩错误
+func (p *pooledFlateWriteCloser) Write(data []byte) (int, error) {
+	return p.writer.Write(data)
+}
+
+// Close 完成当前条目压缩并将压缩器归还对象池
+// 返回: error 冲刷关闭错误
+func (p *pooledFlateWriteCloser) Close() error {
+	err := p.writer.Close()
+	p.writer.Reset(io.Discard)
+	p.pool.Put(p.writer)
+	p.writer = nil
+	return err
+}
+
+// configureArchive 统一归档压缩等级并接入全局池化压缩器复用
 // 入参: archive 归档写入器, options 压缩配置
 func configureArchive(archive *zip.Writer, options CompressionOptions) {
+	pool := &archiveDefaultDeflaterPool
 	if options.Mode != CompressionUnchanged {
-		var compressor *flate.Writer
-		archive.RegisterCompressor(zip.Deflate, func(writer io.Writer) (io.WriteCloser, error) {
-			if compressor == nil {
-				var err error
-				compressor, err = flate.NewWriter(writer, flate.BestCompression)
-				return compressor, err
-			}
-			compressor.Reset(writer)
-			return compressor, nil
-		})
+		pool = &outputDeflaterPool
 	}
+	archive.RegisterCompressor(zip.Deflate, func(writer io.Writer) (io.WriteCloser, error) {
+		deflater := pool.Get().(*flate.Writer)
+		deflater.Reset(writer)
+		return &pooledFlateWriteCloser{pool: pool, writer: deflater}, nil
+	})
 }

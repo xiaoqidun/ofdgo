@@ -314,7 +314,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 	if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
 		return nil
 	}
-	if r.reader != nil {
+	if !r.textOnly && r.reader != nil {
 		if err := r.reader.ensureSignatureIndexContext(ctx); err != nil {
 			return err
 		}
@@ -376,6 +376,9 @@ func (r *Renderer) walkTemplatePage(template *PageContent, offsetX, offsetY floa
 	}
 	restoreTpl := r.bindParsedResources(template.pageResources)
 	defer restoreTpl()
+	prevTpl := r.renderingTemplate
+	r.renderingTemplate = true
+	defer func() { r.renderingTemplate = prevTpl }()
 	for templateOrder := range 3 {
 		if err := r.walkLayers(template.Content.Layer, templateOrder, pageOrigin, visitor); err != nil {
 			return err

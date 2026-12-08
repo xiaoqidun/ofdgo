@@ -40,13 +40,41 @@ func FixDataAggressive(data []byte, fixCmap, fixName bool) (bool, []byte, map[ru
 		if err != nil {
 			return false, data, nil, false, err
 		}
-		return true, otf, mapping, false, nil
+		return true, otf, mapping, true, nil
 	}
 	if !isTrueType && !isOpenType {
 		return false, data, nil, false, nil
 	}
 	fixed, newData, mapping, mc, err := fixTrueType(data, fixCmap, fixName)
 	return fixed, newData, mapping, mc, err
+}
+
+// FixDataForNative 仅在字体缺失必需表、裸CFF、目录损坏或缺失可用cmap时执行修复，健康SFNT零拷贝直通
+// 入参: data 原始字体数据, fixName 是否修复name
+// 返回: bool 是否修复, []byte 修复后数据, bool 是否缺失原始cmap, error 错误信息
+func FixDataForNative(data []byte, fixName bool) (bool, []byte, bool, error) {
+	if len(data) < 4 {
+		return false, data, false, nil
+	}
+	tag := string(data[0:4])
+	u32Tag := binary.BigEndian.Uint32(data[0:4])
+	isTrueType := u32Tag == 0x00010000 || tag == "true"
+	isOpenType := tag == "OTTO"
+	if tag == "ttcf" {
+		return false, data, false, nil
+	}
+	if isBareCFFData(data) {
+		otf, _, err := WrapCFFToOTF(data)
+		if err != nil {
+			return false, data, false, err
+		}
+		return true, otf, true, nil
+	}
+	if !isTrueType && !isOpenType {
+		return false, data, false, nil
+	}
+	fixed, newData, _, mc, err := fixTrueTypeMode(data, false, true, fixName)
+	return fixed, newData, mc, err
 }
 
 // isBareCFFData 检查是否为CFF裸字体数据

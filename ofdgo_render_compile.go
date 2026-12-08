@@ -196,7 +196,7 @@ func (OFDCompiler) CompilePage(ctx context.Context, r *Renderer, page *PageConte
 	return c.page, nil
 }
 
-// PageText 提取与页面绘制相同定位的原文，不读取图片像素
+// PageText 提取与页面绘制相同定位的原文，不读取图片像素与签章媒体
 // 入参: ctx 取消上下文, r 渲染器, page 页面
 // 返回: *PageText 页面文字, error 定位或取消错误
 func (OFDCompiler) PageText(ctx context.Context, r *Renderer, page *PageContent) (*PageText, error) {
@@ -206,9 +206,9 @@ func (OFDCompiler) PageText(ctx context.Context, r *Renderer, page *PageContent)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	prevCtx := r.pageContext
-	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
+	prevCtx, prevTextOnly := r.pageContext, r.textOnly
+	r.pageContext, r.textOnly = ctx, true
+	defer func() { r.pageContext, r.textOnly = prevCtx, prevTextOnly }()
 	defer r.bindPageResources(page)()
 	if _, err := r.PageBoxContext(ctx, page); err != nil {
 		return nil, err

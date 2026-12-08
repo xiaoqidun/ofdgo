@@ -146,6 +146,71 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// whiteBgEntry 保存单个最小通道亮度值对应的去白底查找表项
+type whiteBgEntry struct {
+	factor   float64
+	inv      float64
+	bg       float64
+	alpha255 uint8
+	kind     uint8
+}
+
+// defaultWhiteBgTable与defaultWhiteBgChan为默认阈值225预建精确去白底查找表
+var (
+	defaultWhiteBgTable [256]whiteBgEntry
+	defaultWhiteBgChan  [65][256]uint8
+)
+
+// init 预计算默认阈值225的去白底平滑过渡与通道反混合表
+func init() {
+	buildWhiteBgTable(225, &defaultWhiteBgTable)
+	for minC := 161; minC <= 224; minC++ {
+		e := defaultWhiteBgTable[minC]
+		idx := minC - 161
+		for ch := 0; ch < 256; ch++ {
+			v := math.Max(0, math.Min(255, (float64(ch)-e.bg)*e.inv))
+			defaultWhiteBgChan[idx][ch] = uint8(math.Round(v))
+		}
+	}
+}
+
+// buildWhiteBgTable 按指定白色阈值构造256项精确去白底参数查找表
+// 入参: threshold 白色亮度阈值, table 目标256项参数表
+func buildWhiteBgTable(threshold uint8, table *[256]whiteBgEntry) {
+	whiteDist := 255.0 - float64(threshold)
+	solidDist := math.Min(255.0, whiteDist+65.0)
+	span := math.Max(1.0, solidDist-whiteDist)
+	for minC := 0; minC < 256; minC++ {
+		dist := 255.0 - float64(minC)
+		if dist <= whiteDist {
+			table[minC] = whiteBgEntry{kind: 0}
+			continue
+		}
+		if dist >= solidDist {
+			table[minC] = whiteBgEntry{factor: 1.0, alpha255: 255, kind: 1}
+			continue
+		}
+		t := (dist - whiteDist) / span
+		factor := t * t * (3.0 - 2.0*t)
+		if factor <= 0 {
+			table[minC] = whiteBgEntry{kind: 0}
+			continue
+		}
+		alpha := math.Round(255.0 * factor)
+		if alpha <= 0 {
+			table[minC] = whiteBgEntry{kind: 0}
+			continue
+		}
+		table[minC] = whiteBgEntry{
+			factor:   factor,
+			inv:      1.0 / factor,
+			bg:       255.0 * (1.0 - factor),
+			alpha255: uint8(min(255, int(alpha))),
+			kind:     2,
+		}
+	}
+}
+
 // RemoveWhiteBackground 将签名照片或浅色底图的白色背景平滑转为透明Alpha并反混合去白边，输出透明PNG
 // 入参: data 原图字节（PNG/JPEG/BMP/WebP/TIFF）, threshold 白色亮度阈值（0时默认225）
 // 返回: []byte 透明底PNG字节, error 解码或编码错误
@@ -157,53 +222,152 @@ func RemoveWhiteBackground(data []byte, threshold uint8) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	th := float64(threshold)
-	if threshold == 0 {
-		th = 225
+	pixels, err := baseimage.PixelDataContext(context.Background(), src)
+	if err != nil {
+		return nil, err
 	}
-	whiteDist := 255.0 - th
-	solidDist := math.Min(255.0, whiteDist+65.0)
-	span := math.Max(1.0, solidDist-whiteDist)
-	bounds := src.Bounds()
+	bounds := pixels.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
 		return nil, fmt.Errorf("empty image dimensions")
 	}
+	useDefault := threshold == 0 || threshold == 225
+	var customTable [256]whiteBgEntry
+	table := &defaultWhiteBgTable
+	if !useDefault {
+		buildWhiteBgTable(threshold, &customTable)
+		table = &customTable
+	}
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			c := color.NRGBAModel.Convert(src.At(bounds.Min.X+x, bounds.Min.Y+y)).(color.NRGBA)
-			if c.A == 0 {
-				continue
+	writePixel := func(dstRow []byte, off int, r, g, b, a uint8) {
+		if a == 0 {
+			return
+		}
+		minC := min(r, min(g, b))
+		e := table[minC]
+		if e.kind == 0 {
+			return
+		}
+		if e.kind == 1 {
+			dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = r, g, b, a
+			return
+		}
+		var outA uint8
+		if a == 255 {
+			outA = e.alpha255
+		} else {
+			alpha := math.Round(float64(a) * e.factor)
+			if alpha <= 0 {
+				return
 			}
-			minC := float64(min(c.R, min(c.G, c.B)))
-			dist := 255.0 - minC
-			if dist <= whiteDist {
-				continue
+			outA = uint8(min(255, int(alpha)))
+		}
+		if useDefault {
+			ch := &defaultWhiteBgChan[int(minC)-161]
+			dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = ch[r], ch[g], ch[b], outA
+			return
+		}
+		dstRow[off] = uint8(math.Round(math.Max(0, math.Min(255, (float64(r)-e.bg)*e.inv))))
+		dstRow[off+1] = uint8(math.Round(math.Max(0, math.Min(255, (float64(g)-e.bg)*e.inv))))
+		dstRow[off+2] = uint8(math.Round(math.Max(0, math.Min(255, (float64(b)-e.bg)*e.inv))))
+		dstRow[off+3] = outA
+	}
+	switch typed := pixels.(type) {
+	case *image.NRGBA:
+		rowBytes := w * 4
+		for y := 0; y < h; y++ {
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+rowBytes]
+			srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			srcRow := typed.Pix[srcOff : srcOff+rowBytes]
+			for i := 0; i < rowBytes; i += 4 {
+				writePixel(dstRow, i, srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3])
 			}
-			factor := 1.0
-			r, g, b := float64(c.R), float64(c.G), float64(c.B)
-			if dist < solidDist {
-				t := (dist - whiteDist) / span
-				factor = t * t * (3.0 - 2.0*t)
-				if factor <= 0 {
+		}
+	case *image.RGBA:
+		rowBytes := w * 4
+		for y := 0; y < h; y++ {
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+rowBytes]
+			srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			srcRow := typed.Pix[srcOff : srcOff+rowBytes]
+			for i := 0; i < rowBytes; i += 4 {
+				a := srcRow[i+3]
+				if a == 0 {
 					continue
 				}
-				inv := 1.0 / factor
-				bg := 255.0 * (1.0 - factor)
-				r = math.Max(0, math.Min(255, (r-bg)*inv))
-				g = math.Max(0, math.Min(255, (g-bg)*inv))
-				b = math.Max(0, math.Min(255, (b-bg)*inv))
+				r, g, b := srcRow[i], srcRow[i+1], srcRow[i+2]
+				if a != 255 {
+					da := uint32(a)
+					r = uint8(((min(uint32(r), da) * 0xffff) / da) >> 8)
+					g = uint8(((min(uint32(g), da) * 0xffff) / da) >> 8)
+					b = uint8(((min(uint32(b), da) * 0xffff) / da) >> 8)
+				}
+				writePixel(dstRow, i, r, g, b, a)
 			}
-			alpha := math.Round(float64(c.A) * factor)
-			if alpha <= 0 {
-				continue
+		}
+	case *image.YCbCr:
+		sub := typed.SubsampleRatio
+		fast1x := sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440
+		fast2x := (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (bounds.Min.X&1) == 0
+		for y := 0; y < h; y++ {
+			sy := bounds.Min.Y + y
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			yOff := typed.YOffset(bounds.Min.X, sy)
+			yRow := typed.Y[yOff : yOff+w]
+			if fast1x {
+				cOff := typed.COffset(bounds.Min.X, sy)
+				cbRow := typed.Cb[cOff : cOff+w]
+				crRow := typed.Cr[cOff : cOff+w]
+				for x := 0; x < w; x++ {
+					r, g, b := color.YCbCrToRGB(yRow[x], cbRow[x], crRow[x])
+					writePixel(dstRow, x*4, r, g, b, 255)
+				}
+			} else if fast2x {
+				cOff := typed.COffset(bounds.Min.X, sy)
+				cw := (w + 1) >> 1
+				cbRow := typed.Cb[cOff : cOff+cw]
+				crRow := typed.Cr[cOff : cOff+cw]
+				for x := 0; x < w; x++ {
+					cx := x >> 1
+					r, g, b := color.YCbCrToRGB(yRow[x], cbRow[cx], crRow[cx])
+					writePixel(dstRow, x*4, r, g, b, 255)
+				}
+			} else {
+				for x := 0; x < w; x++ {
+					ci := typed.COffset(bounds.Min.X+x, sy)
+					r, g, b := color.YCbCrToRGB(yRow[x], typed.Cb[ci], typed.Cr[ci])
+					writePixel(dstRow, x*4, r, g, b, 255)
+				}
 			}
-			dst.SetNRGBA(x, y, color.NRGBA{R: uint8(math.Round(r)), G: uint8(math.Round(g)), B: uint8(math.Round(b)), A: uint8(min(255, int(alpha)))})
+		}
+	case *image.Gray:
+		var grayLUT [256][4]byte
+		for v := 0; v < 256; v++ {
+			writePixel(grayLUT[v][:], 0, uint8(v), uint8(v), uint8(v), 255)
+		}
+		for y := 0; y < h; y++ {
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			srcRow := typed.Pix[srcOff : srcOff+w]
+			for x := 0; x < w; x++ {
+				px := grayLUT[srcRow[x]]
+				if px[3] != 0 {
+					off := x * 4
+					dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = px[0], px[1], px[2], px[3]
+				}
+			}
+		}
+	default:
+		for y := 0; y < h; y++ {
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			sy := bounds.Min.Y + y
+			for x := 0; x < w; x++ {
+				c := color.NRGBAModel.Convert(pixels.At(bounds.Min.X+x, sy)).(color.NRGBA)
+				writePixel(dstRow, x*4, c.R, c.G, c.B, c.A)
+			}
 		}
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, dst); err != nil {
+	if err := gfxgo.EncodePNGContext(context.Background(), &buf, dst, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

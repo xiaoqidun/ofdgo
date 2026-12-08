@@ -427,64 +427,127 @@ func (p GeometryPath) Transform(matrix Matrix) (GeometryPath, error) {
 	return result, nil
 }
 
-// encode 按目标格式写入路径，圆弧标志采用两种格式均支持的0和1
-// 入参: svg 是否使用SVG指令
-// 返回: string 路径数据, error 不支持的路径指令
-func (p GeometryPath) encode(svg bool) (string, error) {
-	var value strings.Builder
+// appendGeometryPath 按目标格式零分配追加几何路径到字节切片，不保留尾随空格
+// 入参: buf 目标切片, p 几何路径, svg 是否使用SVG指令
+// 返回: []byte 追加后的字节切片, error 非有限坐标或不支持指令错误
+func appendGeometryPath(buf []byte, p GeometryPath, svg bool) ([]byte, error) {
+	first := true
 	for _, segment := range p {
 		switch segment.Verb {
 		case GeometryMove, GeometryLine:
 			if !finite(segment.End.X) || !finite(segment.End.Y) {
-				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				return buf, fmt.Errorf("invalid non-finite geometry coordinate")
 			}
 		case GeometryQuad:
 			if !finite(segment.Control1.X) || !finite(segment.Control1.Y) || !finite(segment.End.X) || !finite(segment.End.Y) {
-				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				return buf, fmt.Errorf("invalid non-finite geometry coordinate")
 			}
 		case GeometryCubic:
 			if !finite(segment.Control1.X) || !finite(segment.Control1.Y) || !finite(segment.Control2.X) || !finite(segment.Control2.Y) || !finite(segment.End.X) || !finite(segment.End.Y) {
-				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				return buf, fmt.Errorf("invalid non-finite geometry coordinate")
 			}
 		case GeometryArc:
 			if !finite(segment.RadiusX) || !finite(segment.RadiusY) || !finite(segment.Rotation) || !finite(segment.End.X) || !finite(segment.End.Y) {
-				return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				return buf, fmt.Errorf("invalid non-finite geometry coordinate")
 			}
 		}
-		x, y := ofdNumber(segment.End.X), ofdNumber(segment.End.Y)
+		if !first {
+			buf = append(buf, ' ')
+		}
+		first = false
 		switch segment.Verb {
 		case GeometryMove:
-			fmt.Fprintf(&value, "M %s %s ", x, y)
+			buf = append(buf, 'M', ' ')
+			buf = appendOFDNumber(buf, segment.End.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.Y)
 		case GeometryLine:
-			fmt.Fprintf(&value, "L %s %s ", x, y)
+			buf = append(buf, 'L', ' ')
+			buf = appendOFDNumber(buf, segment.End.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.Y)
 		case GeometryQuad:
-			fmt.Fprintf(&value, "Q %s %s %s %s ", ofdNumber(segment.Control1.X), ofdNumber(segment.Control1.Y), x, y)
+			buf = append(buf, 'Q', ' ')
+			buf = appendOFDNumber(buf, segment.Control1.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.Control1.Y)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.Y)
 		case GeometryCubic:
-			command := "B"
 			if svg {
-				command = "C"
+				buf = append(buf, 'C', ' ')
+			} else {
+				buf = append(buf, 'B', ' ')
 			}
-			fmt.Fprintf(&value, "%s %s %s %s %s %s %s ", command, ofdNumber(segment.Control1.X), ofdNumber(segment.Control1.Y), ofdNumber(segment.Control2.X), ofdNumber(segment.Control2.Y), x, y)
+			buf = appendOFDNumber(buf, segment.Control1.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.Control1.Y)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.Control2.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.Control2.Y)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.Y)
 		case GeometryArc:
-			large, sweep := 0, 0
+			buf = append(buf, 'A', ' ')
+			buf = appendOFDNumber(buf, segment.RadiusX)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.RadiusY)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.Rotation)
+			buf = append(buf, ' ')
 			if segment.Large {
-				large = 1
+				buf = append(buf, '1')
+			} else {
+				buf = append(buf, '0')
 			}
+			buf = append(buf, ' ')
 			if segment.Sweep {
-				sweep = 1
+				buf = append(buf, '1')
+			} else {
+				buf = append(buf, '0')
 			}
-			fmt.Fprintf(&value, "A %s %s %s %d %d %s %s ", ofdNumber(segment.RadiusX), ofdNumber(segment.RadiusY), ofdNumber(segment.Rotation), large, sweep, x, y)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.X)
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, segment.End.Y)
 		case GeometryClose:
 			if svg {
-				value.WriteString("Z ")
+				buf = append(buf, 'Z')
 			} else {
-				value.WriteString("C ")
+				buf = append(buf, 'C')
 			}
 		default:
-			return "", fmt.Errorf("unsupported geometry command %d", segment.Verb)
+			return buf, fmt.Errorf("unsupported geometry command %d", segment.Verb)
 		}
 	}
-	return strings.TrimSpace(value.String()), nil
+	return buf, nil
+}
+
+// appendGeometryPathSVG 将几何路径按SVG路径语法零分配追加到字节切片
+// 入参: buf 目标切片, p 几何路径
+// 返回: []byte 追加后的字节切片, error 非有限坐标或不支持指令错误
+func appendGeometryPathSVG(buf []byte, p GeometryPath) ([]byte, error) {
+	return appendGeometryPath(buf, p, true)
+}
+
+// encode 按目标格式写入路径，圆弧标志采用两种格式均支持的0和1
+// 入参: svg 是否使用SVG指令
+// 返回: string 路径数据, error 不支持的路径指令
+func (p GeometryPath) encode(svg bool) (string, error) {
+	if len(p) == 0 {
+		return "", nil
+	}
+	buf := make([]byte, 0, len(p)*24)
+	out, err := appendGeometryPath(buf, p, svg)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 // validate 校验公共路径指令、子路径起点和有限坐标

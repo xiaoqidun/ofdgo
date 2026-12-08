@@ -339,10 +339,12 @@ func (p *pdfImporter) annotations(ctx context.Context, page *pdfgo.Page, strict 
 		}
 		savedDataLen := len(p.annotationData)
 		savedBindingsLen := len(p.annotationBindings)
+		savedPreparedLen := len(p.preparedAnnotations)
 		savedText, savedPath, savedImage, savedLinks := p.report.TextObjects, p.report.PathObjects, p.report.ImageObjects, p.report.Links
 		if err := p.convertAnnotation(ctx, page, annotation, markup, &markupState, strict); err != nil {
 			p.annotationData = p.annotationData[:savedDataLen]
 			p.annotationBindings = p.annotationBindings[:savedBindingsLen]
+			p.preparedAnnotations = p.preparedAnnotations[:savedPreparedLen]
 			p.report.TextObjects, p.report.PathObjects, p.report.ImageObjects, p.report.Links = savedText, savedPath, savedImage, savedLinks
 			if err := p.recoverAnnotationObject(ctx, "Annotation", annotation.Dictionary, err); err != nil {
 				return err

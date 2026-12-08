@@ -37,6 +37,38 @@ import (
 // xpsMaxImagePixels 定义XPS与OpenXPS读写、转换及打印统一使用的单图最大解码像素上限
 const xpsMaxImagePixels uint64 = 128 << 20
 
+// xpsStreamShardCount 指定XPS会话字体与图像哈希分片数量
+const xpsStreamShardCount = 16
+
+// xpsFontCall 合并同一字体摘要的并发解析与延迟注册请求
+type xpsFontCall struct {
+	done     chan struct{}
+	entry    *xpsExportFont
+	ok       bool
+	canceled bool
+}
+
+// xpsImageCall 合并同一图像摘要的并发流式写出请求
+type xpsImageCall struct {
+	done  chan struct{}
+	entry xpsExportImage
+	err   error
+}
+
+// xpsFontShard 隔离单个哈希分片的字体注册去重表与在途调用
+type xpsFontShard struct {
+	mu       sync.Mutex
+	entries  map[[32]byte]*xpsExportFont
+	inflight map[[32]byte]*xpsFontCall
+}
+
+// xpsImageShard 隔离单个哈希分片的图像写出去重表与在途调用
+type xpsImageShard struct {
+	mu       sync.Mutex
+	entries  map[[32]byte]xpsExportImage
+	inflight map[[32]byte]*xpsImageCall
+}
+
 // xpsStreamSession 管理单次XPS或OpenXPS流式写出期间共享的字体与图像去重缓存
 type xpsStreamSession struct {
 	ctx         context.Context
@@ -44,12 +76,25 @@ type xpsStreamSession struct {
 	renderer    *Renderer
 	compression CompressionOptions
 	mu          sync.Mutex
-	fonts       map[[32]byte]*xpsExportFont
-	images      map[[32]byte]xpsExportImage
+	fontShards  [xpsStreamShardCount]xpsFontShard
+	imageShards [xpsStreamShardCount]xpsImageShard
 	pngEncoder  *gfxgo.PNGEncoder
 	pageAnchors map[int][]xpsPageAnchor
 	anchorSeen  map[string]bool
 	errVal      atomic.Pointer[error]
+}
+
+// newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
+// 入参: ctx 取消Context, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
+// 返回: *xpsStreamSession 初始化后的写出会话
+func newXPSStreamSession(ctx context.Context, writer *xpsgo.StreamWriter, renderer *Renderer, compression CompressionOptions) *xpsStreamSession {
+	return &xpsStreamSession{
+		ctx:         ctx,
+		writer:      writer,
+		renderer:    renderer,
+		compression: compression,
+		pngEncoder:  gfxgo.NewPNGEncoder(),
+	}
 }
 
 // xpsCompiledPage 保存单页XPS页面预备结果与错误
@@ -73,10 +118,12 @@ type xpsPageAnchor struct {
 	y    float64
 }
 
-// xpsExportFont 缓存延迟子集化注册后的字体URI及解析模型
+// xpsExportFont 缓存延迟子集化注册后的字体URI、解析模型与惰性反向cmap表
 type xpsExportFont struct {
-	uri      string
-	resource *xpsgo.FontResource
+	uri         string
+	resource    *xpsgo.FontResource
+	reverseOnce sync.Once
+	reverseCmap map[uint16]rune
 }
 
 // xpsExportImage 缓存已写入流式写出器的图像URI与96DPI逻辑视图框尺寸
@@ -116,15 +163,7 @@ func (DefaultBackend) RenderXPS(ctx context.Context, r *Renderer, format string,
 	if err != nil {
 		return err
 	}
-	session := &xpsStreamSession{
-		ctx:         ctx,
-		writer:      sw,
-		renderer:    r,
-		compression: r.compression,
-		fonts:       make(map[[32]byte]*xpsExportFont),
-		images:      make(map[[32]byte]xpsExportImage),
-		pngEncoder:  gfxgo.NewPNGEncoder(),
-	}
+	session := newXPSStreamSession(ctx, sw, r, r.compression)
 	if err := session.writeDocumentPages(ctx, r, pages, progress); err != nil {
 		return err
 	}

@@ -168,10 +168,35 @@ func (m Matrix) TransformBox(box Box) Box {
 	return Box{X: left, Y: top, W: right - left, H: bottom - top}
 }
 
+// appendOFDNumber 将有限浮点数零分配追加到字节切片，与ofdNumber格式完全一致
+// 入参: buf 目标切片, value 数值
+// 返回: []byte 追加后的字节切片
+func appendOFDNumber(buf []byte, value float64) []byte {
+	return strconv.AppendFloat(buf, value, 'f', -1, 64)
+}
+
+// appendMatrix 将六个仿射矩阵分量以空格分隔零分配追加到字节切片
+// 入参: buf 目标切片, m 仿射变换矩阵
+// 返回: []byte 追加后的字节切片
+func appendMatrix(buf []byte, m Matrix) []byte {
+	buf = appendOFDNumber(buf, m.a)
+	buf = append(buf, ' ')
+	buf = appendOFDNumber(buf, m.b)
+	buf = append(buf, ' ')
+	buf = appendOFDNumber(buf, m.c)
+	buf = append(buf, ' ')
+	buf = appendOFDNumber(buf, m.d)
+	buf = append(buf, ' ')
+	buf = appendOFDNumber(buf, m.e)
+	buf = append(buf, ' ')
+	return appendOFDNumber(buf, m.f)
+}
+
 // String 返回标准CTM属性值
 // 返回: string 六个空格分隔的矩阵分量
 func (m Matrix) String() string {
-	return fmt.Sprintf("%s %s %s %s %s %s", ofdNumber(m.a), ofdNumber(m.b), ofdNumber(m.c), ofdNumber(m.d), ofdNumber(m.e), ofdNumber(m.f))
+	var tmp [160]byte
+	return string(appendMatrix(tmp[:0], m))
 }
 
 // Invert 求仿射矩阵的逆变换

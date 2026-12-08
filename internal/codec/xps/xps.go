@@ -17,7 +17,6 @@ package xps
 import (
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/xiaoqidun/xpsgo"
 )
@@ -129,6 +128,50 @@ func IsIdentity(m xpsgo.Matrix) bool {
 	return math.Abs(m.A-1) <= 1e-9 && math.Abs(m.B) <= 1e-9 && math.Abs(m.C) <= 1e-9 && math.Abs(m.D-1) <= 1e-9 && math.Abs(m.E) <= 1e-9 && math.Abs(m.F) <= 1e-9
 }
 
+// appendTrimmedCoord 使用固定6位小数追加毫米坐标并去除尾部多余零与小数点，保留纳米级精度
+// 入参: dst 目标字节缓冲, v 坐标值
+// 返回: []byte 追加后的字节缓冲
+func appendTrimmedCoord(dst []byte, v float64) []byte {
+	if math.Abs(v) < 1e-12 {
+		return append(dst, '0')
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) >= 1e12 {
+		return strconv.AppendFloat(dst, v, 'g', -1, 64)
+	}
+	start := len(dst)
+	dst = strconv.AppendFloat(dst, v, 'f', 6, 64)
+	end := len(dst)
+	for end > start && dst[end-1] == '0' {
+		end--
+	}
+	if end > start && dst[end-1] == '.' {
+		end--
+	}
+	dst = dst[:end]
+	if len(dst)-start == 2 && dst[start] == '-' && dst[start+1] == '0' {
+		dst[start] = '0'
+		dst = dst[:start+1]
+	}
+	return dst
+}
+
+// appendTrimmedNumber 追加通用数值，对常规毫米坐标保留6位小数并去尾零，对极小非零比例保留足够有效精度
+// 入参: dst 目标字节缓冲, v 浮点数值
+// 返回: []byte 追加后的字节缓冲
+func appendTrimmedNumber(dst []byte, v float64) []byte {
+	if math.Abs(v) < 1e-12 {
+		return append(dst, '0')
+	}
+	av := math.Abs(v)
+	if math.IsNaN(v) || math.IsInf(v, 0) || av >= 1e12 {
+		return strconv.AppendFloat(dst, v, 'g', -1, 64)
+	}
+	if av < 1e-4 {
+		return strconv.AppendFloat(dst, v, 'g', 9, 64)
+	}
+	return appendTrimmedCoord(dst, v)
+}
+
 // FormatNumbers 按OFD数值词法序列化空格分隔的浮点列表
 // 入参: values 浮点值列表
 // 返回: string 空格分隔字符串
@@ -139,19 +182,33 @@ func FormatNumbers(values ...float64) string {
 		if i != 0 {
 			out = append(out, ' ')
 		}
-		if math.Abs(v) < 1e-12 {
-			v = 0
-		}
-		out = strconv.AppendFloat(out, v, 'g', -1, 64)
+		out = appendTrimmedNumber(out, v)
 	}
 	return string(out)
 }
 
-// FormatMatrix 按OFD六参数顺序格式化仿射矩阵
+// FormatMatrix 按OFD六参数顺序格式化仿射矩阵并保留完整有效精度
 // 入参: m 仿射矩阵
 // 返回: string OFD CTM属性文本
 func FormatMatrix(m xpsgo.Matrix) string {
-	return FormatNumbers(m.A, m.B, m.C, m.D, m.E, m.F)
+	var buf [160]byte
+	out := buf[:0]
+	vals := [6]float64{m.A, m.B, m.C, m.D, m.E, m.F}
+	for i, v := range vals {
+		if i != 0 {
+			out = append(out, ' ')
+		}
+		if math.Abs(v) < 1e-12 {
+			out = append(out, '0')
+			continue
+		}
+		if i < 4 {
+			out = strconv.AppendFloat(out, v, 'g', 12, 64)
+		} else {
+			out = appendTrimmedNumber(out, v)
+		}
+	}
+	return string(out)
 }
 
 // EffectiveMatrix 合并几何自身变换与外部累积变换
@@ -286,20 +343,18 @@ func GeometryToAbbreviatedData(geo *xpsgo.Geometry, matrix xpsgo.Matrix, offsetX
 		return "", false
 	}
 	m := EffectiveMatrix(geo, matrix)
-	var b strings.Builder
+	est := 0
+	for _, fig := range geo.Figures {
+		if !fillOnly || fig.IsFilled {
+			est += 24 + len(fig.Segments)*28
+		}
+	}
+	buf := make([]byte, 0, est)
 	writeCoord := func(p xpsgo.Point) {
-		b.WriteByte(' ')
-		x := p.X - offsetX
-		y := p.Y - offsetY
-		if math.Abs(x) < 1e-12 {
-			x = 0
-		}
-		if math.Abs(y) < 1e-12 {
-			y = 0
-		}
-		b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
-		b.WriteByte(' ')
-		b.WriteString(strconv.FormatFloat(y, 'g', -1, 64))
+		buf = append(buf, ' ')
+		buf = appendTrimmedCoord(buf, p.X-offsetX)
+		buf = append(buf, ' ')
+		buf = appendTrimmedCoord(buf, p.Y-offsetY)
 	}
 	written := false
 	for _, fig := range geo.Figures {
@@ -307,34 +362,34 @@ func GeometryToAbbreviatedData(geo *xpsgo.Geometry, matrix xpsgo.Matrix, offsetX
 			continue
 		}
 		if written {
-			b.WriteByte(' ')
+			buf = append(buf, ' ')
 		}
 		cur := fig.StartPoint
-		b.WriteByte('M')
+		buf = append(buf, 'M')
 		writeCoord(ApplyPoint(m, cur))
 		written = true
 		for _, seg := range fig.Segments {
 			switch seg.Kind {
 			case xpsgo.GeometryLine:
-				b.WriteString(" L")
+				buf = append(buf, ' ', 'L')
 				writeCoord(ApplyPoint(m, seg.Point))
 			case xpsgo.GeometryQuadratic:
-				b.WriteString(" Q")
+				buf = append(buf, ' ', 'Q')
 				writeCoord(ApplyPoint(m, seg.Control1))
 				writeCoord(ApplyPoint(m, seg.Point))
 			case xpsgo.GeometryCubic:
-				b.WriteString(" B")
+				buf = append(buf, ' ', 'B')
 				writeCoord(ApplyPoint(m, seg.Control1))
 				writeCoord(ApplyPoint(m, seg.Control2))
 				writeCoord(ApplyPoint(m, seg.Point))
 			case xpsgo.GeometryArc:
 				cubics := arcToCubics(cur, seg)
 				if len(cubics) == 0 {
-					b.WriteString(" L")
+					buf = append(buf, ' ', 'L')
 					writeCoord(ApplyPoint(m, seg.Point))
 				} else {
 					for _, c := range cubics {
-						b.WriteString(" B")
+						buf = append(buf, ' ', 'B')
 						writeCoord(ApplyPoint(m, c[0]))
 						writeCoord(ApplyPoint(m, c[1]))
 						writeCoord(ApplyPoint(m, c[2]))
@@ -344,10 +399,10 @@ func GeometryToAbbreviatedData(geo *xpsgo.Geometry, matrix xpsgo.Matrix, offsetX
 			cur = seg.Point
 		}
 		if fig.IsClosed {
-			b.WriteString(" C")
+			buf = append(buf, ' ', 'C')
 		}
 	}
-	return b.String(), written
+	return string(buf), written
 }
 
 // arcToCubics 将XPS端点参数椭圆弧精确分解为最多四段三次贝塞尔曲线

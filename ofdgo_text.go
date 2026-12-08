@@ -38,17 +38,63 @@ type textGlyphTransform struct {
 	Glyphs    []textGlyph
 }
 
-// textCodeRuneCount 统计文本编码中的字符数，识别转义及XML排版空白
+// parseHex4Code 解析4位十六进制ASCII字符为uint16
+// 入参: s 长度不少于4的字符串
+// 返回: uint16 解析数值, bool 是否合法十六进制
+func parseHex4Code(s string) (uint16, bool) {
+	var v uint16
+	for i := range 4 {
+		c := s[i]
+		var d uint16
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = v<<4 | d
+	}
+	return v, true
+}
+
+// textCodeRuneCount 零分配统计文本编码中的字符数，识别转义及XML排版空白
 // 入参: value 文本编码内容
 // 返回: int 字符数量
 func textCodeRuneCount(value string) int {
-	if strings.Contains(value, "\\") {
-		return len(textCodeRunes(value))
-	}
 	if strings.ContainsAny(value, "\r\n") {
 		value = strings.TrimSpace(value)
 	}
-	return utf8.RuneCountInString(value)
+	if !strings.Contains(value, "\\") {
+		return utf8.RuneCountInString(value)
+	}
+	count := 0
+	for i := 0; i < len(value); {
+		if value[i] == '\\' && i+5 <= len(value) {
+			if code, ok := parseHex4Code(value[i+1 : i+5]); ok {
+				decoded := rune(code)
+				if !utf16.IsSurrogate(decoded) {
+					count++
+					i += 5
+					continue
+				}
+				if decoded >= 0xd800 && decoded <= 0xdbff && i+10 <= len(value) && value[i+5] == '\\' {
+					if low, ok := parseHex4Code(value[i+6 : i+10]); ok && low >= 0xdc00 && low <= 0xdfff {
+						count++
+						i += 10
+						continue
+					}
+				}
+			}
+		}
+		_, width := utf8.DecodeRuneInString(value[i:])
+		count++
+		i += width
+	}
+	return count
 }
 
 // textCodeGlyphs 获取文本编码对应的绘制字形
@@ -541,12 +587,43 @@ func (r *Renderer) textObjectGlyphTransforms(fontID string, text TextObject) map
 	return result
 }
 
-// textGlyphFromID 获取字形ID对应的绘制字形
+// preparedFontForID 优先返回原生准备字体，未命中时回退带私用区映射的准备字体
+// 入参: fontID 字体ID
+// 返回: *PreparedFont 已准备字体
+func (r *Renderer) preparedFontForID(fontID string) *PreparedFont {
+	if prepared := r.preparedNativeFonts[fontID]; prepared != nil {
+		return prepared
+	}
+	return r.preparedFonts[fontID]
+}
+
+// textGlyphFromID 获取字形ID对应的绘制字形，原生路径优先直接返回uint16 GID
 // 入参: fontID 字体ID, glyphID 字形ID或CID
 // 返回: textGlyph 绘制字形
 func (r *Renderer) textGlyphFromID(fontID string, glyphID int) textGlyph {
-	if mapped, ok := r.fontGlyphRune(fontID, glyphID); ok {
-		return textGlyph{Text: string(mapped), GlyphID: -1}
+	if glyphID >= 0 && glyphID <= 0xFFFF {
+		if prepared := r.preparedFontForID(fontID); prepared != nil {
+			id := uint16(glyphID)
+			if len(prepared.cidToGID) > 0 {
+				if prepared.preferCID {
+					if gid, ok := prepared.cidToGID[id]; ok {
+						return textGlyph{GlyphID: int(gid)}
+					}
+				}
+				if prepared.numGlyphs > 0 && id < prepared.numGlyphs {
+					return textGlyph{GlyphID: int(id)}
+				}
+				if gid, ok := prepared.cidToGID[id]; ok {
+					return textGlyph{GlyphID: int(gid)}
+				}
+			}
+			if !prepared.hasPacked {
+				return textGlyph{GlyphID: glyphID}
+			}
+			if mapped, ok := r.fontGlyphRune(fontID, glyphID); ok {
+				return textGlyph{Text: string(mapped), GlyphID: -1}
+			}
+		}
 	}
 	return textGlyph{GlyphID: glyphID}
 }

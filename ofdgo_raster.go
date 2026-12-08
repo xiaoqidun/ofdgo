@@ -62,6 +62,9 @@ const (
 // renderRGBAPoolLimit 限制池化复用的单张RGBA画布最大字节数，避免超大页常驻堆内存
 const renderRGBAPoolLimit = 64 << 20
 
+// transientImageSurfaceThreshold 定义启用临时解码与池化Surface的单张图像解码像素字节阈值
+const transientImageSurfaceThreshold = 8 << 20
+
 // renderRGBAPool 跨单页PNG与JPEG导出并发安全复用临时RGBA画布
 var renderRGBAPool = sync.Pool{}
 
@@ -115,16 +118,18 @@ type RasterGroupKind uint8
 // Clip为页面坐标裁剪，适用于路径、图像和透明组，nil表示不裁剪，空切片表示全部裁去
 // Stroke非空时为描边，宽度与虚线使用页面毫米，不随Transform再次缩放
 type RasterCommand struct {
-	Path        []RasterSegment
-	Paint       RasterPaint
-	EvenOdd     bool
-	Transform   RasterMatrix
-	Image       image.Image
-	Interpolate *bool
-	Clip        []RasterSegment
-	Stroke      *StrokeOptions
-	Group       RasterGroupKind
-	GroupAlpha  uint8
+	Path             []RasterSegment
+	Paint            RasterPaint
+	EvenOdd          bool
+	Transform        RasterMatrix
+	Image            image.Image
+	Interpolate      *bool
+	Clip             []RasterSegment
+	Stroke           *StrokeOptions
+	Group            RasterGroupKind
+	GroupAlpha       uint8
+	imageShared      bool
+	imagePagePrivate bool
 }
 
 // RasterPaint 预乘RGBA纯色或渐变，Gradient非空时忽略Color
@@ -213,10 +218,49 @@ type rasterScene struct {
 	page    *RasterPage
 }
 
-// gfxCompiledScene 保存不可变预编译矢量场景与像素尺寸
+// gfxCompiledScene 保存不可变预编译矢量场景、提升背景、像素尺寸及可选临时池化图像表面
 type gfxCompiledScene struct {
-	scene *gfxgo.Scene
-	w, h  int
+	scene          *gfxgo.Scene
+	background     *gfxgo.Color
+	w, h           int
+	pooledSurfaces []*gfxgo.Surface
+}
+
+// release 归还一次性渲染期间借用的全部池化图像表面，幂等且nil安全
+func (s *gfxCompiledScene) release() {
+	if s == nil || len(s.pooledSurfaces) == 0 {
+		return
+	}
+	for i, surf := range s.pooledSurfaces {
+		if surf != nil {
+			surf.Release()
+			s.pooledSurfaces[i] = nil
+		}
+	}
+	s.pooledSurfaces = nil
+}
+
+// gfxRecordState 保存单次场景录制期间的局部图像去重表、共享Surface缓存及待释放池化表面
+type gfxRecordState struct {
+	pageSurfaces   map[image.Image]*gfxgo.Surface
+	surfaceCache   *gfxSurfaceCache
+	pooledSurfaces []*gfxgo.Surface
+	transient      bool
+}
+
+// defaultRasterBackend 判断光栅后端是否为内置DefaultBackend并返回其值副本
+// 入参: backend 光栅后端
+// 返回: DefaultBackend 默认后端值, bool 是否为默认后端
+func defaultRasterBackend(backend RasterBackend) (DefaultBackend, bool) {
+	switch b := backend.(type) {
+	case DefaultBackend:
+		return b, true
+	case *DefaultBackend:
+		if b != nil {
+			return *b, true
+		}
+	}
+	return DefaultBackend{}, false
 }
 
 // gfxRasterScene 持有预编译gfxgo不可变场景，支持并发无锁重复渲染与原子更新
@@ -360,20 +404,96 @@ func (b DefaultBackend) Prepare(page *RasterPage) (RasterScene, error) {
 // 入参: ctx 取消Context, page 只读页面
 // 返回: image.Image 图像, error 绘制或取消错误
 func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Image, error) {
+	return b.renderTransientImage(ctx, page, nil)
+}
+
+// renderTransientImage 一次性编译并光栅化页面为独立RGBA图像，渲染完毕立即归还临时池化图像表面
+// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存
+// 返回: image.Image 独立图像, error 绘制或取消错误
+func (b DefaultBackend) renderTransientImage(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache) (image.Image, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	compiled, err := b.compileGfxScene(ctx, page)
+	compiled, err := b.compileGfxSceneWithOptions(ctx, page, surfaceCache, true)
 	if err != nil {
 		return nil, err
 	}
+	defer compiled.release()
 	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
 	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
 		ColorSpace: b.ColorSpace.gfxSpace(),
+		Background: compiled.background,
+		Workers:    renderTileWorkers(ctx),
 	}); err != nil {
 		return nil, err
 	}
 	return img, nil
+}
+
+// renderTransientPooled 一次性编译并光栅化页面至调用方持久画布或预算池Surface，即时释放源图Surface并返回精确不透明标记
+// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存, scratch 可选调用方独占持久画布指针
+// 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
+func (b DefaultBackend) renderTransientPooled(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, nil, err
+	}
+	compiled, err := b.compileGfxSceneWithOptions(ctx, page, surfaceCache, true)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	defer compiled.release()
+	space := b.ColorSpace.gfxSpace()
+	bg := compiled.background
+	if bg == nil {
+		bg = &gfxgo.Transparent
+	}
+	if scratch != nil {
+		need := 4 * compiled.w * compiled.h
+		buf := *scratch
+		if buf == nil || cap(buf.Pix) < need {
+			buf = image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
+			if cap(buf.Pix) <= renderRGBAPoolLimit {
+				*scratch = buf
+			}
+		} else {
+			buf.Pix = buf.Pix[:need]
+			buf.Stride = 4 * compiled.w
+			buf.Rect = image.Rect(0, 0, compiled.w, compiled.h)
+		}
+		dstSurf := gfxgo.Surface{
+			Width:    compiled.w,
+			Height:   compiled.h,
+			Stride:   buf.Stride,
+			Channels: 4,
+			Format:   gfxgo.PixelRGBA8Premul,
+			Space:    space,
+			Data:     buf.Pix,
+		}
+		if err := gfxgo.Render(ctx, compiled.scene, &dstSurf, gfxgo.RenderOptions{
+			ColorSpace: space,
+			Background: bg,
+			Workers:    renderTileWorkers(ctx),
+		}); err != nil {
+			return nil, false, nil, err
+		}
+		return buf, dstSurf.Opaque, noopRenderRelease, nil
+	}
+	dstSurf, err := gfxgo.AcquireSurface(compiled.w, compiled.h, gfxgo.PixelRGBA8Premul, space)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if err := gfxgo.Render(ctx, compiled.scene, dstSurf, gfxgo.RenderOptions{
+		ColorSpace: space,
+		Background: bg,
+		Workers:    renderTileWorkers(ctx),
+	}); err != nil {
+		dstSurf.Release()
+		return nil, false, nil, err
+	}
+	return dstSurf.AsRGBA(), dstSurf.Opaque, dstSurf.Release, nil
 }
 
 // RenderInto 按取消Context在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
@@ -393,13 +513,19 @@ func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target
 	if target == nil || target.Rect != image.Rect(0, 0, w, h) || target.Stride != 4*w || len(target.Pix) < 4*w*h {
 		return fmt.Errorf("invalid raster target buffer")
 	}
-	compiled, err := b.compileGfxScene(ctx, page)
+	compiled, err := b.compileGfxSceneWithOptions(ctx, page, nil, true)
 	if err != nil {
 		return err
 	}
+	defer compiled.release()
+	bg := compiled.background
+	if bg == nil {
+		bg = &gfxgo.Transparent
+	}
 	return gfxgo.RenderInto(ctx, compiled.scene, target, gfxgo.RenderOptions{
 		ColorSpace: b.ColorSpace.gfxSpace(),
-		Background: &gfxgo.Transparent,
+		Background: bg,
+		Workers:    renderTileWorkers(ctx),
 	})
 }
 
@@ -694,6 +820,8 @@ func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error)
 	img := image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
 	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
 		ColorSpace: s.space,
+		Background: cur.background,
+		Workers:    renderTileWorkers(ctx),
 	}); err != nil {
 		return nil, err
 	}
@@ -734,9 +862,14 @@ func (s *gfxRasterScene) renderPooledContext(ctx context.Context, scratch **imag
 	} else {
 		img, release = acquireRenderRGBA(cur.w, cur.h)
 	}
+	bg := cur.background
+	if bg == nil {
+		bg = &gfxgo.Transparent
+	}
 	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
 		ColorSpace: s.space,
-		Background: &gfxgo.Transparent,
+		Background: bg,
+		Workers:    renderTileWorkers(ctx),
 	}); err != nil {
 		release()
 		return nil, nil, err
@@ -771,10 +904,66 @@ func (b DefaultBackend) prepareContext(ctx context.Context, page *RasterPage) (R
 	return scene, nil
 }
 
+// extractSceneBackground 探测首条覆盖整页的无裁剪不透明纯色轴对齐矩形并提升为渲染背景色
+// 入参: page 只读页面, w 目标像素宽, h 目标像素高, scale 像素每毫米比例
+// 返回: *gfxgo.Color 提升后的背景色，不可提升时为nil, []RasterCommand 剩余绘制指令
+func extractSceneBackground(page *RasterPage, w, h int, scale float64) (*gfxgo.Color, []RasterCommand) {
+	if len(page.Commands) == 0 {
+		return nil, page.Commands
+	}
+	cmd := page.Commands[0]
+	if cmd.Group != RasterGroupNone || cmd.Image != nil || cmd.Stroke != nil || cmd.Clip != nil || cmd.Paint.Gradient != nil || cmd.Paint.Color.A != 255 {
+		return nil, page.Commands
+	}
+	var pts [4]RasterPoint
+	n := len(cmd.Path)
+	if n == 5 && cmd.Path[0].Verb == RasterMove && cmd.Path[1].Verb == RasterLine && cmd.Path[2].Verb == RasterLine && cmd.Path[3].Verb == RasterLine && cmd.Path[4].Verb == RasterClose {
+		pts = [4]RasterPoint{cmd.Path[0].End, cmd.Path[1].End, cmd.Path[2].End, cmd.Path[3].End}
+	} else if n == 6 && cmd.Path[0].Verb == RasterMove && cmd.Path[1].Verb == RasterLine && cmd.Path[2].Verb == RasterLine && cmd.Path[3].Verb == RasterLine && cmd.Path[4].Verb == RasterLine && cmd.Path[5].Verb == RasterClose && cmd.Path[4].End == cmd.Path[0].End {
+		pts = [4]RasterPoint{cmd.Path[0].End, cmd.Path[1].End, cmd.Path[2].End, cmd.Path[3].End}
+	} else {
+		return nil, page.Commands
+	}
+	var q [4]RasterPoint
+	for i, pt := range pts {
+		p := cmd.Transform.Apply(pt)
+		px, py := p.X*scale, p.Y*scale
+		if !finite(px) || !finite(py) {
+			return nil, page.Commands
+		}
+		q[i] = RasterPoint{X: px, Y: py}
+	}
+	const eps = 1e-6
+	hv := math.Abs(q[0].Y-q[1].Y) <= eps && math.Abs(q[1].X-q[2].X) <= eps && math.Abs(q[2].Y-q[3].Y) <= eps && math.Abs(q[3].X-q[0].X) <= eps
+	vh := math.Abs(q[0].X-q[1].X) <= eps && math.Abs(q[1].Y-q[2].Y) <= eps && math.Abs(q[2].X-q[3].X) <= eps && math.Abs(q[3].Y-q[0].Y) <= eps
+	if !hv && !vh {
+		return nil, page.Commands
+	}
+	minX := min(min(q[0].X, q[1].X), min(q[2].X, q[3].X))
+	maxX := max(max(q[0].X, q[1].X), max(q[2].X, q[3].X))
+	minY := min(min(q[0].Y, q[1].Y), min(q[2].Y, q[3].Y))
+	maxY := max(max(q[0].Y, q[1].Y), max(q[2].Y, q[3].Y))
+	fw, fh := float64(w), float64(h)
+	needX := min(fw, page.Width*scale)
+	needY := min(fh, page.Height*scale)
+	if minX > eps || minY > eps || maxX < needX-eps || maxY < needY-eps || fw-maxX > 0.5+eps || fh-maxY > 0.5+eps {
+		return nil, page.Commands
+	}
+	bg := gfxgo.FromPremulRGBA(cmd.Paint.Color)
+	return &bg, page.Commands[1:]
+}
+
 // compileGfxScene 将只读RasterPage录制成不可变gfxgo.Scene
 // 入参: ctx 取消Context, page 只读页面
 // 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
 func (b DefaultBackend) compileGfxScene(ctx context.Context, page *RasterPage) (*gfxCompiledScene, error) {
+	return b.compileGfxSceneWithOptions(ctx, page, nil, false)
+}
+
+// compileGfxSceneWithOptions 将只读RasterPage录制成不可变gfxgo.Scene并按需启用跨页Surface缓存与临时池化
+// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
+// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
+func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -784,21 +973,103 @@ func (b DefaultBackend) compileGfxScene(ctx context.Context, page *RasterPage) (
 	}
 	scale := page.DPI / 25.4
 	pxScale := gfxgo.Scale(scale, scale)
+	bg, commands := extractSceneBackground(page, w, h, scale)
 	rec := gfxgo.NewRecorder()
-	var imgSurfaces map[image.Image]*gfxgo.Surface
-	if err := b.recordRasterCommands(ctx, rec, page, page.Commands, scale, pxScale, h, &imgSurfaces); err != nil {
+	state := &gfxRecordState{surfaceCache: surfaceCache, transient: transient}
+	ok := false
+	defer func() {
+		if !ok {
+			for _, surf := range state.pooledSurfaces {
+				if surf != nil {
+					surf.Release()
+				}
+			}
+		}
+	}()
+	if err := b.recordRasterCommands(ctx, rec, page, commands, scale, pxScale, h, state); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &gfxCompiledScene{scene: rec.Finish(), w: w, h: h}, nil
+	ok = true
+	return &gfxCompiledScene{scene: rec.Finish(), background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
+}
+
+// acquireRasterImageSurface 按图像共享属性与尺寸分流获取只读或临时池化gfxgo.Surface
+// 入参: ctx 取消Context, cmd 图像绘制指令, state 当前场景录制状态
+// 返回: *gfxgo.Surface 图像表面, image.Rectangle 图像边界, error 解码、转换或取消错误
+func acquireRasterImageSurface(ctx context.Context, cmd RasterCommand, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
+	rawKey := unwrapEncodedImage(cmd.Image)
+	ptrKey := isPointerImage(rawKey)
+	if ptrKey && state.pageSurfaces != nil {
+		if cached, ok := state.pageSurfaces[rawKey]; ok {
+			bounds := cmd.Image.Bounds()
+			if bounds.Dx() != cached.Width || bounds.Dy() != cached.Height {
+				bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+cached.Width, bounds.Min.Y+cached.Height)
+			}
+			return cached, bounds, nil
+		}
+	}
+	bounds := cmd.Image.Bounds()
+	pxBytes := int64(bounds.Dx()) * int64(bounds.Dy()) * 4
+	canCache := state.surfaceCache != nil && ptrKey && !cmd.imagePagePrivate && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
+	useSharedCache := canCache && (cmd.imageShared || pxBytes < transientImageSurfaceThreshold || state.surfaceCache.markAndCheckShared(rawKey))
+	var surf *gfxgo.Surface
+	var err error
+	if useSharedCache {
+		surf, err = state.surfaceCache.cache.load(ctx, rawKey, func() (*gfxgo.Surface, int, error) {
+			source, decErr := baseimage.PixelDataTransientContext(ctx, rawKey)
+			if decErr != nil {
+				return nil, 0, decErr
+			}
+			s, convErr := gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
+			source = nil
+			if convErr != nil {
+				return nil, 0, convErr
+			}
+			return s, s.Stride * s.Height, nil
+		})
+		if err != nil {
+			return nil, image.Rectangle{}, err
+		}
+		if bounds.Dx() != surf.Width || bounds.Dy() != surf.Height {
+			bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+surf.Width, bounds.Min.Y+surf.Height)
+		}
+	} else {
+		source, decErr := baseimage.PixelDataTransientContext(ctx, rawKey)
+		if decErr != nil {
+			return nil, image.Rectangle{}, decErr
+		}
+		bounds = source.Bounds()
+		if state.transient && (cmd.imagePagePrivate || pxBytes >= transientImageSurfaceThreshold || !canCache) {
+			surf, err = gfxgo.SurfaceFromImagePooledContext(ctx, source, gfxgo.SRGB())
+			source = nil
+			if err != nil {
+				return nil, image.Rectangle{}, err
+			}
+			state.pooledSurfaces = append(state.pooledSurfaces, surf)
+		} else {
+			surf, err = gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
+			source = nil
+			if err != nil {
+				return nil, image.Rectangle{}, err
+			}
+		}
+	}
+	if ptrKey {
+		if state.pageSurfaces == nil {
+			state.pageSurfaces = make(map[image.Image]*gfxgo.Surface)
+		}
+		state.pageSurfaces[rawKey] = surf
+	}
+	return surf, bounds, nil
 }
 
 // recordRasterCommands 将RasterCommand序列录制为gfxgo场景指令并支持嵌套透明组与裁剪
-// 入参: ctx 取消Context, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, imgSurfaces 图像表面缓存指针
+// 入参: ctx 取消Context, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, state 录制状态
 // 返回: error 录制或取消错误
-func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Recorder, page *RasterPage, commands []RasterCommand, scale float64, pxScale gfxgo.Matrix, pageH int, imgSurfaces *map[image.Image]*gfxgo.Surface) error {
+func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Recorder, page *RasterPage, commands []RasterCommand, scale float64, pxScale gfxgo.Matrix, pageH int, state *gfxRecordState) error {
 	for i := 0; i < len(commands); i++ {
 		if i&31 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -824,12 +1095,12 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 				if !clipPath.Empty() {
 					rec.SetMatrix(pxScale)
 					rec.PushClip(clipPath, gfxgo.FillNonZero)
-					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, imgSurfaces); err != nil {
+					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
 						return err
 					}
 					rec.PopClip()
 				} else {
-					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, imgSurfaces); err != nil {
+					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
 						return err
 					}
 				}
@@ -844,7 +1115,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			}
 			rec.SetMatrix(pxScale)
 			rec.PushLayer(spec)
-			if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, imgSurfaces); err != nil {
+			if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
 				return err
 			}
 			rec.PopLayer()
@@ -867,31 +1138,10 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			rec.PushClip(clipPath, gfxgo.FillNonZero)
 		}
 		if cmd.Image != nil {
-			source, err := baseimage.PixelDataContext(ctx, cmd.Image)
+			surf, bounds, err := acquireRasterImageSurface(ctx, cmd, state)
 			if err != nil {
 				return fmt.Errorf("raster image %d: %w", i, err)
 			}
-			var surf *gfxgo.Surface
-			if isPointerImage(source) {
-				if *imgSurfaces == nil {
-					*imgSurfaces = make(map[image.Image]*gfxgo.Surface)
-				}
-				if cached, ok := (*imgSurfaces)[source]; ok {
-					surf = cached
-				} else {
-					surf, err = gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
-					if err != nil {
-						return fmt.Errorf("raster image %d: %w", i, err)
-					}
-					(*imgSurfaces)[source] = surf
-				}
-			} else {
-				surf, err = gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
-				if err != nil {
-					return fmt.Errorf("raster image %d: %w", i, err)
-				}
-			}
-			bounds := source.Bounds()
 			pm := page.PixelTransform(cmd.Transform, pageH)
 			filter := gfxgo.FilterAuto
 			if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), cmd.Interpolate) {

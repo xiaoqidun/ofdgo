@@ -270,7 +270,164 @@ func (b *pdfPointBounds) box() Box {
 	return Box{X: b.minX, Y: b.minY, W: math.Max(b.maxX-b.minX, 1e-6), H: math.Max(b.maxY-b.minY, 1e-6)}
 }
 
-// compileCoverage 直接编译无文字裁剪的填充覆盖，其他语义交给配置的页面编译器
+// pdfStrokeOptions 按OFD路径编译器规则换算PDF描边样式与虚线参数
+// 入参: style PDF图形样式, scale 坐标缩放比例
+// 返回: StrokeOptions 描边选项
+func pdfStrokeOptions(style pdfgo.Style, scale float64) StrokeOptions {
+	opts := StrokeOptions{Width: style.LineWidth * scale, Cap: "Butt", Join: "Miter", MiterLimit: defaultMiterLimit}
+	if capName := pdfLineCapName(style.Cap); capName != "" {
+		opts.Cap = capName
+	}
+	if joinName := pdfLineJoinName(style.Join); joinName != "" {
+		opts.Join = joinName
+	}
+	if style.MiterLimit > 0 {
+		opts.MiterLimit = style.MiterLimit
+	}
+	if len(style.Dash) > 0 {
+		dashes := make([]float64, max(2, len(style.Dash)))
+		for i, value := range style.Dash {
+			dashes[i] = value * scale
+		}
+		if len(style.Dash) == 1 {
+			dashes[1] = dashes[0]
+		}
+		opts.DashOffset, opts.Dashes = scaleDashPattern(style.DashPhase*scale, dashes, 1)
+	}
+	return opts
+}
+
+// appendCoverageCommand 将单条已关闭覆盖轮廓按裁剪策略提交到语义编译器
+// 入参: compiler 语义编译器, geometry 几何后端, clip 目标裁剪区, deferredClip 是否保留延迟裁剪, path 待提交轮廓, evenOdd 是否奇偶填充
+// 返回: error 裁剪或编译错误
+func appendCoverageCommand(compiler *semanticCompiler, geometry GeometryBackend, clip *pdfCompositeClip, deferredClip bool, path GeometryPath, evenOdd bool) error {
+	if len(path) == 0 {
+		return nil
+	}
+	pathBox := pdfGeometryPathBounds(path)
+	cb := clip.box
+	if pathBox.W <= 0 || pathBox.H <= 0 || cb.W <= 0 || cb.H <= 0 || pathBox.X >= cb.X+cb.W || pathBox.Y >= cb.Y+cb.H || pathBox.X+pathBox.W <= cb.X || pathBox.Y+pathBox.H <= cb.Y {
+		return nil
+	}
+	white := Paint{Color: color.RGBA{255, 255, 255, 255}}
+	if !clip.isRect && len(clip.path) > 64 {
+		return compiler.command(path, white, evenOdd, nil, IdentityMatrix(), nil)
+	}
+	if clip.isRect {
+		rect := clip.rect
+		if pathBox.X >= rect.X && pathBox.Y >= rect.Y && pathBox.X+pathBox.W <= rect.X+rect.W && pathBox.Y+pathBox.H <= rect.Y+rect.H {
+			return compiler.command(path, white, evenOdd, nil, IdentityMatrix(), nil)
+		}
+		left, top := math.Max(rect.X, pathBox.X), math.Max(rect.Y, pathBox.Y)
+		right, bottom := math.Min(rect.X+rect.W, pathBox.X+pathBox.W), math.Min(rect.Y+rect.H, pathBox.Y+pathBox.H)
+		rectClip := geometryRectangle(Box{X: left, Y: top, W: right - left, H: bottom - top})
+		if !evenOdd {
+			clipped, linear, clipErr := clipLinearFillGeometry(path, rectClip)
+			if clipErr != nil {
+				return clipErr
+			}
+			if linear {
+				return compiler.command(clipped, white, false, nil, IdentityMatrix(), nil)
+			}
+		}
+		if deferredClip {
+			return compiler.command(path, white, evenOdd, &rectClip, IdentityMatrix(), nil)
+		}
+		var err error
+		if evenOdd {
+			path, err = geometry.Normalize(path, true)
+			if err != nil {
+				return err
+			}
+			evenOdd = false
+		}
+		clipped, linear, clipErr := clipLinearFillGeometry(path, rectClip)
+		if clipErr != nil {
+			return clipErr
+		}
+		if linear {
+			path = clipped
+		} else {
+			path, err = clipGeometry(geometry, path, &rectClip)
+			if err != nil {
+				return err
+			}
+		}
+		return compiler.command(path, white, evenOdd, nil, IdentityMatrix(), nil)
+	}
+	boundary := geometryRectangle(pathBox)
+	clipPath, err := clipGeometry(geometry, clip.path, &boundary)
+	if err != nil {
+		return err
+	}
+	if deferredClip {
+		return compiler.command(path, white, evenOdd, &clipPath, IdentityMatrix(), nil)
+	}
+	box, err := geometry.Bounds(path)
+	if err != nil {
+		return err
+	}
+	rect, rectangle := geometryRectangleBounds(clipPath)
+	if !rectangle || box.X < rect.X || box.Y < rect.Y || box.X+box.W > rect.X+rect.W || box.Y+box.H > rect.Y+rect.H {
+		if evenOdd {
+			path, err = geometry.Normalize(path, true)
+			if err != nil {
+				return err
+			}
+			evenOdd = false
+		}
+		var clipped GeometryPath
+		var linear bool
+		var clipErr error
+		if rectangle {
+			clipped, linear, clipErr = clipLinearFillGeometry(path, clipPath)
+		}
+		if clipErr != nil {
+			return clipErr
+		}
+		if linear {
+			path = clipped
+		} else {
+			path, err = clipGeometry(geometry, path, &clipPath)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return compiler.command(path, white, evenOdd, nil, IdentityMatrix(), nil)
+}
+
+// finalizeCoverageScene 汇总覆盖场景边界并保留复杂裁剪的延迟光栅蒙版引用
+// 入参: page 已编译场景, clip 目标裁剪区
+// 返回: pdfCompositeGeometry 覆盖场景与边界, error 度量错误
+func (p *pdfImporter) finalizeCoverageScene(page *RasterPage, clip *pdfCompositeClip) (pdfCompositeGeometry, error) {
+	if page == nil || len(page.Commands) == 0 {
+		return pdfCompositeGeometry{}, nil
+	}
+	scene, box, err := p.groupSceneBounds(page)
+	if err != nil || scene == nil {
+		return pdfCompositeGeometry{}, err
+	}
+	if !clip.isRect && len(clip.path) > 64 {
+		cb := clip.box
+		left, top := math.Max(box.X, cb.X), math.Max(box.Y, cb.Y)
+		right, bottom := math.Min(box.X+box.W, cb.X+cb.W), math.Min(box.Y+box.H, cb.Y+cb.H)
+		if right <= left || bottom <= top {
+			return pdfCompositeGeometry{}, nil
+		}
+		step := 25.4 / p.rasterDPI
+		x, y := math.Max(0, math.Floor(left/step)*step), math.Max(0, math.Floor(top/step)*step)
+		xend, yend := math.Ceil(math.Min(p.pageWidth, right)/step)*step, math.Ceil(math.Min(p.pageHeight, bottom)/step)*step
+		box = Box{X: x, Y: y, W: xend - x, H: yend - y}
+		if box.W <= 0 || box.H <= 0 {
+			return pdfCompositeGeometry{}, nil
+		}
+		return pdfCompositeGeometry{scene: scene, box: box, clip: clip}, nil
+	}
+	return pdfCompositeGeometry{scene: scene, box: box}, nil
+}
+
+// compileCoverage 直接编译无文字裁剪的路径、图像与文本覆盖，其他语义交给配置的页面编译器
 // 入参: node 图元, stroke 是否描边
 // 返回: pdfCompositeGeometry 覆盖场景与延迟裁剪, error 编译错误
 func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCompositeGeometry, error) {
@@ -281,10 +438,13 @@ func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCo
 		scene, box, err := p.compileGroup(func(local *pdfImporter) error { return node.coverage(local, stroke) })
 		return pdfCompositeGeometry{scene: scene, box: box}, err
 	}
-	if stroke || node.path == nil && node.image == nil {
+	if node.path == nil && node.image == nil && node.text == nil {
 		return fallback()
 	}
-	if node.path != nil && node.path.Fill && !node.path.Stroke && node.path.StrokeMatrix == (pdfgo.Matrix{}) {
+	if stroke && node.image != nil {
+		return fallback()
+	}
+	if !stroke && node.path != nil && node.path.Fill && !node.path.Stroke && node.path.StrokeMatrix == (pdfgo.Matrix{}) {
 		if _, hairlines := pdfSplitDegenerateFillPath(node.path.Path, p.matrix); len(hairlines.Segments) != 0 {
 			return fallback()
 		}
@@ -312,6 +472,145 @@ func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCo
 	default:
 		return fallback()
 	}
+	if node.text != nil {
+		outlines, transforms, handled, err := p.resolveDirectTextOutlines(*node.text, stroke)
+		if err != nil {
+			return pdfCompositeGeometry{}, err
+		}
+		if !handled {
+			return fallback()
+		}
+		if len(outlines) == 0 {
+			return pdfCompositeGeometry{}, nil
+		}
+		var strokeOpts StrokeOptions
+		if stroke {
+			strokeMatrix := node.text.StrokeMatrix
+			if strokeMatrix == (pdfgo.Matrix{}) {
+				strokeMatrix = pdfgo.Identity()
+			}
+			if !pdfMatrixSimilarity(p.matrix) || !pdfMatrixSimilarity(strokeMatrix) {
+				return fallback()
+			}
+			strokeScale := math.Hypot(p.matrix[0], p.matrix[1]) * math.Hypot(strokeMatrix[0], strokeMatrix[1])
+			strokeOpts = pdfStrokeOptions(node.text.Style, strokeScale)
+			strokeOpts.Width = p.renderer.deviceLineWidth(strokeOpts.Width)
+		}
+		clip, err := p.coverageClip(style.Clips, geometry)
+		if err != nil || clip == nil || len(clip.path) == 0 {
+			return pdfCompositeGeometry{}, err
+		}
+		compiler := semanticCompiler{geometry: geometry, page: &RasterPage{Width: p.pageWidth, Height: p.pageHeight, DPI: p.rasterDPI}}
+		for i, gPath := range outlines {
+			if err := p.ctx.Err(); err != nil {
+				return pdfCompositeGeometry{}, err
+			}
+			pagePath, err := geometry.Transform(gPath, MatrixFromValues([6]float64(p.matrix.Mul(transforms[i]))))
+			if err != nil {
+				return pdfCompositeGeometry{}, err
+			}
+			if stroke {
+				pagePath, err = geometry.Stroke(pagePath, strokeOpts)
+				if err != nil {
+					return pdfCompositeGeometry{}, err
+				}
+			} else {
+				pagePath = geometryClose(pagePath)
+			}
+			if err := appendCoverageCommand(&compiler, geometry, clip, deferredClip, pagePath, false); err != nil {
+				return pdfCompositeGeometry{}, err
+			}
+		}
+		return p.finalizeCoverageScene(compiler.page, clip)
+	}
+	if node.path != nil && stroke {
+		mark := *node.path
+		var strokePath GeometryPath
+		var strokeOpts *StrokeOptions
+		if mark.StrokeMatrix == (pdfgo.Matrix{}) {
+			strokePath, err = pdfGeometryPath(p.ctx, mark.Path, p.matrix)
+			if err != nil {
+				return pdfCompositeGeometry{}, err
+			}
+			if len(strokePath) == 0 {
+				return pdfCompositeGeometry{}, p.emptyPaintedPath()
+			}
+			scale := math.Hypot(p.matrix[0], p.matrix[1])
+			opts := pdfStrokeOptions(mark.Style, scale)
+			opts.Width = p.renderer.deviceLineWidth(opts.Width)
+			strokeOpts = &opts
+		} else {
+			inverse, ok := mark.StrokeMatrix.Inverse()
+			if !ok {
+				return pdfCompositeGeometry{}, fmt.Errorf("invalid PDF stroke matrix")
+			}
+			localPath, err := pdfGeometryPath(p.ctx, mark.Path, inverse)
+			if err != nil {
+				return pdfCompositeGeometry{}, err
+			}
+			if len(localPath) == 0 {
+				return pdfCompositeGeometry{}, p.emptyPaintedPath()
+			}
+			m := p.matrix.Mul(mark.StrokeMatrix)
+			mat := MatrixFromValues([6]float64(m))
+			linear := Matrix{a: m[0], b: m[1], c: m[2], d: m[3]}
+			opts := pdfStrokeOptions(mark.Style, 1)
+			if matrixIsSimilarity(linear) {
+				strokePath, err = geometry.Transform(localPath, mat)
+				if err != nil {
+					return pdfCompositeGeometry{}, err
+				}
+				if s := math.Sqrt(math.Abs(linear.a*linear.d - linear.b*linear.c)); s > 0 {
+					opts.Width *= s
+					opts.DashOffset, opts.Dashes = scaleDashPattern(opts.DashOffset, opts.Dashes, s)
+				}
+				opts.Width = p.renderer.deviceLineWidth(opts.Width)
+				strokeOpts = &opts
+			} else {
+				opts.Width = p.renderer.localStrokeWidth(opts.Width, linear)
+				outline, err := geometry.Stroke(localPath, opts)
+				if err != nil {
+					return pdfCompositeGeometry{}, err
+				}
+				strokePath, err = geometry.Transform(outline, mat)
+				if err != nil {
+					return pdfCompositeGeometry{}, err
+				}
+			}
+		}
+		if len(strokePath) == 0 {
+			return pdfCompositeGeometry{}, nil
+		}
+		clip, err := p.coverageClip(style.Clips, geometry)
+		if err != nil || clip == nil || len(clip.path) == 0 {
+			return pdfCompositeGeometry{}, err
+		}
+		compiler := semanticCompiler{geometry: geometry, page: &RasterPage{Width: p.pageWidth, Height: p.pageHeight, DPI: p.rasterDPI}}
+		if strokeOpts == nil {
+			if err := appendCoverageCommand(&compiler, geometry, clip, deferredClip, strokePath, false); err != nil {
+				return pdfCompositeGeometry{}, err
+			}
+			return p.finalizeCoverageScene(compiler.page, clip)
+		}
+		pathBox := pdfGeometryPathBounds(strokePath)
+		margin := strokeOpts.Width / 2 * math.Max(1, strokeOpts.MiterLimit)
+		pathBox = Box{X: pathBox.X - margin, Y: pathBox.Y - margin, W: pathBox.W + 2*margin, H: pathBox.H + 2*margin}
+		cb := clip.box
+		if pathBox.W <= 0 || pathBox.H <= 0 || cb.W <= 0 || cb.H <= 0 || pathBox.X >= cb.X+cb.W || pathBox.Y >= cb.Y+cb.H || pathBox.X+pathBox.W <= cb.X || pathBox.Y+pathBox.H <= cb.Y {
+			return pdfCompositeGeometry{}, nil
+		}
+		var cmdClip *GeometryPath
+		if !(!clip.isRect && len(clip.path) > 64) {
+			if !clip.isRect || pathBox.X < clip.rect.X || pathBox.Y < clip.rect.Y || pathBox.X+pathBox.W > clip.rect.X+clip.rect.W || pathBox.Y+pathBox.H > clip.rect.Y+clip.rect.H {
+				clipCopy := clip.path
+				cmdClip = &clipCopy
+			}
+		}
+		if err := compiler.command(strokePath, Paint{Color: color.RGBA{255, 255, 255, 255}}, false, cmdClip, IdentityMatrix(), strokeOpts); err != nil {
+			return pdfCompositeGeometry{}, err
+		}
+		return p.finalizeCoverageScene(compiler.page, clip)
+	}
 	var path GeometryPath
 	evenOdd := false
 	if node.path != nil {
@@ -332,148 +631,10 @@ func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCo
 		return pdfCompositeGeometry{}, err
 	}
 	compiler := semanticCompiler{geometry: geometry, page: &RasterPage{Width: p.pageWidth, Height: p.pageHeight, DPI: p.rasterDPI}}
-	var bounds pdfPointBounds
-	for _, segment := range path {
-		if segment.Verb != GeometryClose {
-			bounds.add(pdfgo.Point{X: segment.End.X, Y: segment.End.Y})
-		}
-		if segment.Verb == GeometryCubic {
-			bounds.add(pdfgo.Point{X: segment.Control1.X, Y: segment.Control1.Y})
-			bounds.add(pdfgo.Point{X: segment.Control2.X, Y: segment.Control2.Y})
-		}
-	}
-	pathBox := bounds.box()
-	cb := clip.box
-	if pathBox.W <= 0 || pathBox.H <= 0 || cb.W <= 0 || cb.H <= 0 || pathBox.X >= cb.X+cb.W || pathBox.Y >= cb.Y+cb.H || pathBox.X+pathBox.W <= cb.X || pathBox.Y+pathBox.H <= cb.Y {
-		return pdfCompositeGeometry{}, nil
-	}
-	if !clip.isRect && len(clip.path) > 64 {
-		if err := compiler.command(path, Paint{Color: color.RGBA{255, 255, 255, 255}}, evenOdd, nil, IdentityMatrix(), nil); err != nil {
-			return pdfCompositeGeometry{}, err
-		}
-		scene, box, err := p.groupSceneBounds(compiler.page)
-		if err != nil || scene == nil {
-			return pdfCompositeGeometry{}, err
-		}
-		left, top := math.Max(box.X, cb.X), math.Max(box.Y, cb.Y)
-		right, bottom := math.Min(box.X+box.W, cb.X+cb.W), math.Min(box.Y+box.H, cb.Y+cb.H)
-		if right <= left || bottom <= top {
-			return pdfCompositeGeometry{}, nil
-		}
-		step := 25.4 / p.rasterDPI
-		x, y := math.Max(0, math.Floor(left/step)*step), math.Max(0, math.Floor(top/step)*step)
-		xend, yend := math.Ceil(math.Min(p.pageWidth, right)/step)*step, math.Ceil(math.Min(p.pageHeight, bottom)/step)*step
-		box = Box{X: x, Y: y, W: xend - x, H: yend - y}
-		if box.W <= 0 || box.H <= 0 {
-			return pdfCompositeGeometry{}, nil
-		}
-		return pdfCompositeGeometry{scene: scene, box: box, clip: clip}, nil
-	}
-	if clip.isRect {
-		rect := clip.rect
-		if pathBox.X >= rect.X && pathBox.Y >= rect.Y && pathBox.X+pathBox.W <= rect.X+rect.W && pathBox.Y+pathBox.H <= rect.Y+rect.H {
-			if err := compiler.command(path, Paint{Color: color.RGBA{255, 255, 255, 255}}, evenOdd, nil, IdentityMatrix(), nil); err != nil {
-				return pdfCompositeGeometry{}, err
-			}
-			scene, box, err := p.groupSceneBounds(compiler.page)
-			return pdfCompositeGeometry{scene: scene, box: box}, err
-		}
-		left, top := math.Max(rect.X, pathBox.X), math.Max(rect.Y, pathBox.Y)
-		right, bottom := math.Min(rect.X+rect.W, pathBox.X+pathBox.W), math.Min(rect.Y+rect.H, pathBox.Y+pathBox.H)
-		rectClip := geometryRectangle(Box{X: left, Y: top, W: right - left, H: bottom - top})
-		if !evenOdd {
-			clipped, linear, clipErr := clipLinearFillGeometry(path, rectClip)
-			if clipErr != nil {
-				return pdfCompositeGeometry{}, clipErr
-			}
-			if linear {
-				if err := compiler.command(clipped, Paint{Color: color.RGBA{255, 255, 255, 255}}, false, nil, IdentityMatrix(), nil); err != nil {
-					return pdfCompositeGeometry{}, err
-				}
-				scene, box, err := p.groupSceneBounds(compiler.page)
-				return pdfCompositeGeometry{scene: scene, box: box}, err
-			}
-		}
-		if deferredClip {
-			if err := compiler.command(path, Paint{Color: color.RGBA{255, 255, 255, 255}}, evenOdd, &rectClip, IdentityMatrix(), nil); err != nil {
-				return pdfCompositeGeometry{}, err
-			}
-			scene, box, err := p.groupSceneBounds(compiler.page)
-			return pdfCompositeGeometry{scene: scene, box: box}, err
-		}
-		if evenOdd {
-			path, err = geometry.Normalize(path, true)
-			if err != nil {
-				return pdfCompositeGeometry{}, err
-			}
-			evenOdd = false
-		}
-		clipped, linear, clipErr := clipLinearFillGeometry(path, rectClip)
-		if clipErr != nil {
-			return pdfCompositeGeometry{}, clipErr
-		}
-		if linear {
-			path = clipped
-		} else {
-			path, err = clipGeometry(geometry, path, &rectClip)
-			if err != nil {
-				return pdfCompositeGeometry{}, err
-			}
-		}
-		if err := compiler.command(path, Paint{Color: color.RGBA{255, 255, 255, 255}}, evenOdd, nil, IdentityMatrix(), nil); err != nil {
-			return pdfCompositeGeometry{}, err
-		}
-		scene, box, err := p.groupSceneBounds(compiler.page)
-		return pdfCompositeGeometry{scene: scene, box: box}, err
-	}
-	boundary := geometryRectangle(pathBox)
-	clipPath, err := clipGeometry(geometry, clip.path, &boundary)
-	if err != nil {
+	if err := appendCoverageCommand(&compiler, geometry, clip, deferredClip, path, evenOdd); err != nil {
 		return pdfCompositeGeometry{}, err
 	}
-	if deferredClip {
-		if err := compiler.command(path, Paint{Color: color.RGBA{255, 255, 255, 255}}, evenOdd, &clipPath, IdentityMatrix(), nil); err != nil {
-			return pdfCompositeGeometry{}, err
-		}
-		scene, box, err := p.groupSceneBounds(compiler.page)
-		return pdfCompositeGeometry{scene: scene, box: box}, err
-	}
-	box, err := geometry.Bounds(path)
-	if err != nil {
-		return pdfCompositeGeometry{}, err
-	}
-	rect, rectangle := geometryRectangleBounds(clipPath)
-	if !rectangle || box.X < rect.X || box.Y < rect.Y || box.X+box.W > rect.X+rect.W || box.Y+box.H > rect.Y+rect.H {
-		if evenOdd {
-			path, err = geometry.Normalize(path, true)
-			if err != nil {
-				return pdfCompositeGeometry{}, err
-			}
-			evenOdd = false
-		}
-		var clipped GeometryPath
-		var linear bool
-		var clipErr error
-		if rectangle {
-			clipped, linear, clipErr = clipLinearFillGeometry(path, clipPath)
-		}
-		if clipErr != nil {
-			return pdfCompositeGeometry{}, clipErr
-		}
-		if linear {
-			path = clipped
-		} else {
-			path, err = clipGeometry(geometry, path, &clipPath)
-			if err != nil {
-				return pdfCompositeGeometry{}, err
-			}
-		}
-	}
-	if err := compiler.command(path, Paint{Color: color.RGBA{255, 255, 255, 255}}, evenOdd, nil, IdentityMatrix(), nil); err != nil {
-		return pdfCompositeGeometry{}, err
-	}
-	scene, box, err := p.groupSceneBounds(compiler.page)
-	return pdfCompositeGeometry{scene: scene, box: box}, err
+	return p.finalizeCoverageScene(compiler.page, clip)
 }
 
 // pdfGeometryPathBounds 计算几何路径控制点外接框，用于快速跳过冗余矩形裁剪

@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"context"
@@ -23,6 +24,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"maps"
 	"os"
@@ -126,6 +128,7 @@ type pageContentKey struct {
 	path      string
 	digest    [32]byte
 	textOnly  bool
+	typed     bool
 }
 
 // documentPageList 仅读取文档中的页面索引，统计页数时不构建其他结构
@@ -2402,6 +2405,169 @@ func (r *Reader) readFileView(name string) ([]byte, error) {
 	return data, err
 }
 
+// maxZipEntryPrealloc 限制单条目解压前按声明大小的预分配上限，防止畸形头触发内存放大
+const maxZipEntryPrealloc = 8 << 20
+
+// zipFlateEOF 作为归还池化解压器时切断底层数据源引用的空读取器
+var zipFlateEOF = bytes.NewReader(nil)
+
+// zipFlateReaderPool 复用带32KiB读缓冲的DEFLATE解压器
+var zipFlateReaderPool = sync.Pool{
+	New: func() any {
+		br := bufio.NewReaderSize(zipFlateEOF, 32<<10)
+		return &pooledZipFlateReader{br: br, fr: flate.NewReader(br)}
+	},
+}
+
+// pooledZipFlateReader 绑定复用读缓冲与flate解压器，避免flate.Reset隐式分配bufio.Reader
+type pooledZipFlateReader struct {
+	br *bufio.Reader
+	fr io.ReadCloser
+}
+
+// acquireZipFlateReader 从对象池获取并重置DEFLATE解压器
+// 入参: raw 原始压缩流
+// 返回: *pooledZipFlateReader 已重置的池化解压器
+func acquireZipFlateReader(raw io.Reader) *pooledZipFlateReader {
+	p := zipFlateReaderPool.Get().(*pooledZipFlateReader)
+	p.br.Reset(raw)
+	_ = p.fr.(flate.Resetter).Reset(p.br, nil)
+	return p
+}
+
+// releaseZipFlateReader 清除底层流引用并将解压器归还对象池
+// 入参: p 待归还的池化解压器
+func releaseZipFlateReader(p *pooledZipFlateReader) {
+	p.br.Reset(zipFlateEOF)
+	_ = p.fr.(flate.Resetter).Reset(zipFlateEOF, nil)
+	zipFlateReaderPool.Put(p)
+}
+
+// readZipFileContext 复用池化解压器与有界预分配读取ZIP条目，严格校验CRC32、长度与entryLimit
+// 入参: ctx 取消上下文, zf ZIP条目, name 条目路径, limit 最大解压字节上限
+// 返回: []byte 解压后的完整字节, error 读取、校验、超限或取消错误
+func readZipFileContext(ctx context.Context, zf *zip.File, name string, limit int64) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	raw, err := zf.OpenRaw()
+	if err != nil {
+		return nil, err
+	}
+	if zf.Method == zip.Store {
+		if zf.CompressedSize64 == zf.UncompressedSize64 && zf.UncompressedSize64 <= maxZipEntryPrealloc && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+			size := int(zf.UncompressedSize64)
+			out := make([]byte, size)
+			if size <= 256<<10 {
+				if size > 0 {
+					if _, err := io.ReadFull(raw, out); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				for off := 0; off < size; {
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					end := min(off+256<<10, size)
+					if _, err := io.ReadFull(raw, out[off:end]); err != nil {
+						return nil, err
+					}
+					off = end
+				}
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if crc32.ChecksumIEEE(out) != zf.CRC32 {
+				return nil, zip.ErrChecksum
+			}
+			return out, nil
+		}
+		return readZipStreamBounded(ctx, raw, zf, name, limit)
+	}
+	p := acquireZipFlateReader(raw)
+	defer releaseZipFlateReader(p)
+	return readZipStreamBounded(ctx, p.fr, zf, name, limit)
+}
+
+// readZipStreamBounded 按有界预分配流式读入条目并实时计算CRC32，严格检查长度与容量上限
+// 入参: ctx 取消上下文, src 数据流, zf ZIP条目, name 条目路径, limit 最大解压字节上限
+// 返回: []byte 完整条目字节, error 读取、校验、超限或取消错误
+func readZipStreamBounded(ctx context.Context, src io.Reader, zf *zip.File, name string, limit int64) ([]byte, error) {
+	prealloc := 512
+	if zf.UncompressedSize64 > 0 {
+		est := zf.UncompressedSize64
+		if limit > 0 && est > uint64(limit) {
+			est = uint64(limit)
+		}
+		if est > maxZipEntryPrealloc {
+			est = maxZipEntryPrealloc
+		}
+		prealloc = int(est) + 1
+	}
+	out := make([]byte, 0, prealloc)
+	var sum uint32
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) == cap(out) {
+			nextCap := cap(out) * 2
+			if nextCap < 4096 {
+				nextCap = 4096
+			}
+			if limit > 0 && int64(nextCap)-1 > limit {
+				nextCap = int(limit) + 1
+			}
+			grown := make([]byte, len(out), nextCap)
+			copy(grown, out)
+			out = grown
+		}
+		readEnd := cap(out)
+		if readEnd-len(out) > 256<<10 {
+			readEnd = len(out) + 256<<10
+		}
+		if limit > 0 {
+			if rem := limit - int64(len(out)); rem < int64(readEnd-len(out)) {
+				readEnd = len(out) + int(rem) + 1
+			}
+		}
+		n, readErr := src.Read(out[len(out):readEnd])
+		if n > 0 {
+			chunk := out[len(out) : len(out)+n]
+			sum = crc32.Update(sum, crc32.IEEETable, chunk)
+			out = out[:len(out)+n]
+			if limit > 0 && int64(len(out)) > limit {
+				return nil, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if uint64(len(out)) != zf.UncompressedSize64 || sum != zf.CRC32 {
+		return nil, zip.ErrChecksum
+	}
+	return out, nil
+}
+
 // readFileViewContext 读取包内文件并响应取消，已加载数据直接借用
 // 入参: ctx 取消上下文, name 文件名
 // 返回: []byte 只读文件内容, error 读取或取消错误
@@ -2415,6 +2581,9 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 	}
 	if page := r.memPages[clean]; page != nil {
 		return encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
+	}
+	if zf, ok := r.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
+		return readZipFileContext(ctx, zf, clean, r.entryLimit())
 	}
 	input, err := r.openFile(clean)
 	if err != nil {
@@ -2452,7 +2621,11 @@ func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 		data, err := encodeOFDXMLContext(context.Background(), func(x *ofdXML) { x.page(*page) })
 		return data, false, err
 	}
-	if _, ok := r.packageFile(name); ok {
+	if zf, ok := r.packageFile(name); ok {
+		if zf.Method == zip.Deflate || zf.Method == zip.Store {
+			data, err := readZipFileContext(nil, zf, name, r.entryLimit())
+			return data, false, err
+		}
 		input, err := r.openFile(name)
 		if err != nil {
 			return nil, false, err
@@ -2935,14 +3108,30 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				content, err = decodePageContent(ctx, data, textOnly, clone)
 			} else {
 				var parsed PageContent
-				parsed, err = r.pageContents.load(ctx, pageContentKey{archiveID: r.archiveID, path: cleanPath, textOnly: textOnly}, func() (PageContent, int, error) {
-					data, readErr := r.readFileViewContext(ctx, fullPath)
-					if readErr != nil {
-						return PageContent{}, 0, readErr
+				key := pageContentKey{archiveID: r.archiveID, path: cleanPath, textOnly: textOnly, typed: clone}
+				if !clone {
+					if cached, ok := r.pageContents.get(pageContentKey{archiveID: r.archiveID, path: cleanPath, textOnly: textOnly, typed: true}); ok {
+						parsed = cached
+					} else {
+						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+							data, readErr := r.readFileViewContext(ctx, fullPath)
+							if readErr != nil {
+								return PageContent{}, 0, readErr
+							}
+							decoded, decErr := decodePageContent(ctx, data, textOnly, false)
+							return decoded, len(data)*16 + 4096, decErr
+						})
 					}
-					decoded, decErr := decodePageContent(ctx, data, textOnly, false)
-					return decoded, len(data)*16 + 4096, decErr
-				})
+				} else {
+					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+						data, readErr := r.readFileViewContext(ctx, fullPath)
+						if readErr != nil {
+							return PageContent{}, 0, readErr
+						}
+						decoded, decErr := decodePageContent(ctx, data, textOnly, true)
+						return decoded, len(data)*16 + 4096, decErr
+					})
+				}
 				if err == nil {
 					if clone {
 						content, err = clonePageContentWithTyped(ctx, parsed)
@@ -2965,10 +3154,23 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				content, err = decodePageContent(ctx, data, textOnly, clone)
 			} else {
 				var parsed PageContent
-				parsed, err = r.pageContents.load(ctx, pageContentKey{digest: sha256.Sum256(data), textOnly: textOnly}, func() (PageContent, int, error) {
-					decoded, decErr := decodePageContent(ctx, data, textOnly, false)
-					return decoded, len(data)*16 + 4096, decErr
-				})
+				digest := sha256.Sum256(data)
+				key := pageContentKey{digest: digest, textOnly: textOnly, typed: clone}
+				if !clone {
+					if cached, ok := r.pageContents.get(pageContentKey{digest: digest, textOnly: textOnly, typed: true}); ok {
+						parsed = cached
+					} else {
+						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+							decoded, decErr := decodePageContent(ctx, data, textOnly, false)
+							return decoded, len(data)*16 + 4096, decErr
+						})
+					}
+				} else {
+					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+						decoded, decErr := decodePageContent(ctx, data, textOnly, true)
+						return decoded, len(data)*16 + 4096, decErr
+					})
+				}
 				if err == nil {
 					if clone {
 						content, err = clonePageContentWithTyped(ctx, parsed)

@@ -38,6 +38,13 @@ type textPositionMode uint8
 type PositionedGlyph struct {
 	Path       GeometryPath
 	Start, End int
+	fontDigest [32]byte
+	fontPtr    *PreparedFont
+	glyphID    uint16
+	flags      uint8
+	size       float64
+	linear     [4]float64
+	x, y       float64
 }
 
 // PositionedText 保存绘制、搜索和度量共同使用的定位结果
@@ -251,6 +258,33 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	effectiveObj := object
 	effectiveObj.Size = size
 	result := &PositionedText{}
+	if mode == textPosContentOnly {
+		if state.Hidden || object.Visible != nil && !*object.Visible {
+			result.Run = TextRun{ID: object.ID, Text: effectiveObj.Text()}
+			return result, nil
+		}
+		if len(object.TextCode) > 1 && object.ReadDirection == 0 && object.CharDirection == 0 {
+			if object.TextCode[0].Y == "" {
+				prepared, err := r.prepareFontNative(object.Font)
+				if err != nil {
+					return nil, err
+				}
+				if len(prepared.Data) > 0 {
+					metrics, err := r.preparedMetrics(prepared)
+					if err != nil {
+						return nil, err
+					}
+					ascent, _, _ := metrics.VerticalMetrics()
+					unit := size / float64(metrics.UnitsPerEm())
+					effectiveObj.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
+				}
+			} else {
+				effectiveObj.TextCode = textCodeOrigins(object.TextCode, 0)
+			}
+		}
+		result.Run = TextRun{ID: object.ID, Text: effectiveObj.Text()}
+		return result, nil
+	}
 	needMetrics := mode == textPosFull || mode == textPosMetricsOnly
 	needGlyphs := mode == textPosFull || mode == textPosGlyphsOnly
 	if mode != textPosGlyphsOnly {
@@ -278,7 +312,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		horizontal = 1
 	}
 	id := object.Font
-	prepared, err := r.PrepareFont(id)
+	prepared, err := r.prepareFontNative(id)
 	if err != nil {
 		return nil, err
 	}
@@ -341,9 +375,6 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				result.Run.Boxes = make([]Box, len([]rune(text)))
 			}
 		}
-	}
-	if mode == textPosContentOnly {
-		return result, nil
 	}
 	var isDefaultGeom bool
 	switch geometry.(type) {
@@ -501,7 +532,28 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				if err != nil {
 					return nil, err
 				}
-				result.Glyphs = append(result.Glyphs, PositionedGlyph{Path: placed})
+				var fontPtr *PreparedFont
+				if prepared.digest == ([32]byte{}) {
+					fontPtr = prepared
+				}
+				var glyphFlags uint8
+				if bold {
+					glyphFlags |= 1
+				}
+				if italic && !inlineItalic {
+					glyphFlags |= 2
+				}
+				result.Glyphs = append(result.Glyphs, PositionedGlyph{
+					Path:       placed,
+					fontDigest: prepared.digest,
+					fontPtr:    fontPtr,
+					glyphID:    gid,
+					flags:      glyphFlags,
+					size:       size,
+					linear:     [4]float64{glyphMat.a, glyphMat.b, glyphMat.c, glyphMat.d},
+					x:          x,
+					y:          y,
+				})
 				continue
 			}
 			width := float64(metrics.GlyphAdvance(gid)) * unit
@@ -600,7 +652,30 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				return nil, err
 			}
 			if needGlyphs {
-				result.Glyphs = append(result.Glyphs, PositionedGlyph{Path: placed, Start: startIdx, End: endIdx})
+				var fontPtr *PreparedFont
+				if prepared.digest == ([32]byte{}) {
+					fontPtr = prepared
+				}
+				var glyphFlags uint8
+				if bold {
+					glyphFlags |= 1
+				}
+				if italic && !inlineItalic {
+					glyphFlags |= 2
+				}
+				result.Glyphs = append(result.Glyphs, PositionedGlyph{
+					Path:       placed,
+					Start:      startIdx,
+					End:        endIdx,
+					fontDigest: prepared.digest,
+					fontPtr:    fontPtr,
+					glyphID:    gid,
+					flags:      glyphFlags,
+					size:       size,
+					linear:     [4]float64{glyphMat.a, glyphMat.b, glyphMat.c, glyphMat.d},
+					x:          x,
+					y:          y,
+				})
 			}
 		}
 		codeOffset += len(runes)

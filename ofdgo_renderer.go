@@ -69,7 +69,8 @@ type Renderer struct {
 	sharedBackendStates   map[any]any
 	resolvedFonts         map[resolvedFontKey]resolvedFontResult
 	preparedFonts         map[string]*PreparedFont
-	fontPreparations      *renderCache[[32]byte, PreparedFont]
+	preparedNativeFonts   map[string]*PreparedFont
+	fontPreparations      *renderCache[preparedFontCacheKey, PreparedFont]
 	fontSourcesCache      *fontSourceCache
 	fontMetrics           *renderCache[[32]byte, FontMetrics]
 	glyphOutlines         *renderCache[glyphOutlineKey, GeometryPath]
@@ -80,6 +81,7 @@ type Renderer struct {
 	transparentBackground bool
 	compatibility         CompatibilityOptions
 	renderingStamp        bool
+	renderingTemplate     bool
 	stampBox              Box
 	stampBgPending        bool
 	renderRGBA            *image.RGBA

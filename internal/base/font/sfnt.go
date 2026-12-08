@@ -17,15 +17,23 @@ package font
 import (
 	"encoding/binary"
 	"fmt"
-	"iter"
 	"maps"
 	"slices"
+	"sort"
 	"sync"
 	"unicode/utf8"
 
 	"github.com/go-text/typesetting/font/opentype/tables"
 	"golang.org/x/text/encoding/charmap"
 )
+
+// sfntReverseGroup 保存按起始字形编号排序的连续区间及前缀最大结束编号
+type sfntReverseGroup struct {
+	startGID  uint16
+	endGID    uint16
+	maxEndGID uint16
+	startChar uint32
+}
 
 // SFNT 保存独立字体表和基础度量，不包含绘图库对象
 type SFNT struct {
@@ -38,6 +46,7 @@ type SFNT struct {
 	units, count, horizontal, vertical uint16
 	reverseOnce                        sync.Once
 	reverse                            map[uint16][]rune
+	reverseGroups                      []sfntReverseGroup
 	cidOnce                            sync.Once
 	cidToGID                           map[uint16]uint16
 }
@@ -104,7 +113,17 @@ func ParseSFNTTables(table map[string][]byte) (*SFNT, error) {
 		if cmap.duplicate {
 			continue
 		}
-		for _, glyph := range cmap.pairs() {
+		if cmap.groups != nil {
+			for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
+				group := cmap.groups[offset:]
+				first, last, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
+				if maxGID, ok := format12GroupMaxGID(first, last, glyph); ok && maxGID >= f.count {
+					return nil, fmt.Errorf("cmap glyph index out of range")
+				}
+			}
+			continue
+		}
+		for _, glyph := range cmap.mapping {
 			if glyph >= f.count {
 				return nil, fmt.Errorf("cmap glyph index out of range")
 			}
@@ -170,8 +189,9 @@ func readSFNTCmaps(data []byte) ([]sfntCmap, error) {
 						}
 						if cmap.groups != nil {
 							cmap.mapping = nil
-							for range cmap.pairs() {
-								cmap.entries++
+							for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
+								group := cmap.groups[offset:]
+								cmap.entries += format12GroupValidCount(binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:]))
 							}
 						}
 					}
@@ -355,32 +375,6 @@ func (c sfntCmap) priority() int {
 	return 4
 }
 
-// pairs 按原映射返回字符与字形，连续编码段不展开存储
-// 返回: iter.Seq2[rune, uint16] 非零有效字符映射
-func (c sfntCmap) pairs() iter.Seq2[rune, uint16] {
-	return func(yield func(rune, uint16) bool) {
-		for char, glyph := range c.mapping {
-			if !yield(char, glyph) {
-				return
-			}
-		}
-		for offset := 0; offset+12 <= len(c.groups); offset += 12 {
-			group := c.groups[offset:]
-			first, last, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
-			if first > last || first > utf8.MaxRune || glyph > 65535 {
-				continue
-			}
-			end := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
-			for char := uint64(first); char <= end; char++ {
-				id := uint16(uint64(glyph) + char - uint64(first))
-				if id != 0 && utf8.ValidRune(rune(char)) && !yield(rune(char), id) {
-					return
-				}
-			}
-		}
-	}
-}
-
 // lookup 查找原字符映射，连续编码段使用有序区间查询
 // 入参: char 字符
 // 返回: uint16 字形编号, bool 是否存在映射
@@ -431,17 +425,66 @@ func (f *SFNT) skipReverseCmap(c sfntCmap) bool {
 	return !c.isMacRoman()
 }
 
-// glyphCharacters 返回指向指定字形的全部字符，连续区间按需反查
+// format12GroupValidCount 按区间算术统计单个格式12分组内的有效非零映射数，精确排除代理区
+// 入参: first 起始码点, last 结束码点, glyph 起始字形编号
+// 返回: uint64 有效映射项数量
+func format12GroupValidCount(first, last, glyph uint32) uint64 {
+	if first > last || first > utf8.MaxRune || glyph > 65535 {
+		return 0
+	}
+	lo := uint64(first)
+	hi := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
+	if glyph == 0 {
+		lo++
+	}
+	if lo > hi {
+		return 0
+	}
+	total := hi - lo + 1
+	if lo <= 0xDFFF && hi >= 0xD800 {
+		total -= min(hi, 0xDFFF) - max(lo, 0xD800) + 1
+	}
+	return total
+}
+
+// format12GroupMaxGID 计算单个格式12分组内有效非零映射的最大字形编号，精确排除代理区
+// 入参: first 起始码点, last 结束码点, glyph 起始字形编号
+// 返回: uint16 最大字形编号, bool 是否存在有效映射
+func format12GroupMaxGID(first, last, glyph uint32) (uint16, bool) {
+	if first > last || first > utf8.MaxRune || glyph > 65535 {
+		return 0, false
+	}
+	lo := uint64(first)
+	hi := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
+	if glyph == 0 {
+		lo++
+	}
+	if lo > hi {
+		return 0, false
+	}
+	maxChar := hi
+	if maxChar >= 0xD800 && maxChar <= 0xDFFF {
+		if lo >= 0xD800 {
+			return 0, false
+		}
+		maxChar = 0xD7FF
+	}
+	return uint16(uint64(glyph) + maxChar - uint64(first)), true
+}
+
+// glyphCharacters 返回指向指定字形的全部字符，连续区间通过排序前缀索引二分反查
 // 入参: gid 字形编号
 // 返回: []rune 排序后的字符
 func (f *SFNT) glyphCharacters(gid uint16) []rune {
 	f.reverseOnce.Do(func() {
 		f.reverse = make(map[uint16][]rune)
 		seen := make(map[rune]bool)
+		var groupCap int
 		for _, cmap := range f.cmaps {
 			if f.skipReverseCmap(cmap) {
 				continue
 			}
+			groupCap += len(cmap.groups) / 12
 			for char, glyph := range cmap.mapping {
 				if glyph == 0 {
 					continue
@@ -467,29 +510,89 @@ func (f *SFNT) glyphCharacters(gid uint16) []rune {
 		for _, chars := range f.reverse {
 			slices.Sort(chars)
 		}
+		if groupCap > 0 {
+			groups := make([]sfntReverseGroup, 0, groupCap)
+			for _, cmap := range f.cmaps {
+				if f.skipReverseCmap(cmap) {
+					continue
+				}
+				for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
+					group := cmap.groups[offset:]
+					first, last, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
+					if first > last || first > utf8.MaxRune || glyph > 65535 {
+						continue
+					}
+					lo := uint64(first)
+					hi := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
+					if glyph == 0 {
+						lo++
+					}
+					if lo > hi {
+						continue
+					}
+					groups = append(groups, sfntReverseGroup{
+						startGID:  uint16(uint64(glyph) + lo - uint64(first)),
+						endGID:    uint16(uint64(glyph) + hi - uint64(first)),
+						startChar: uint32(lo),
+					})
+				}
+			}
+			if len(groups) > 0 {
+				slices.SortFunc(groups, func(a, b sfntReverseGroup) int {
+					if a.startGID != b.startGID {
+						return int(a.startGID) - int(b.startGID)
+					}
+					if a.endGID != b.endGID {
+						return int(a.endGID) - int(b.endGID)
+					}
+					if a.startChar < b.startChar {
+						return -1
+					}
+					if a.startChar > b.startChar {
+						return 1
+					}
+					return 0
+				})
+				var maxEnd uint16
+				for i := range groups {
+					if groups[i].endGID > maxEnd {
+						maxEnd = groups[i].endGID
+					}
+					groups[i].maxEndGID = maxEnd
+				}
+				f.reverseGroups = groups
+			}
+		}
 	})
 	if gid == 0 {
 		return nil
 	}
-	chars := slices.Clone(f.reverse[gid])
-	for _, cmap := range f.cmaps {
-		if f.skipReverseCmap(cmap) {
+	base := f.reverse[gid]
+	if len(f.reverseGroups) == 0 {
+		return slices.Clone(base)
+	}
+	groups := f.reverseGroups
+	hi := sort.Search(len(groups), func(i int) bool { return groups[i].startGID > gid })
+	var chars []rune
+	if len(base) > 0 {
+		chars = slices.Clone(base)
+	}
+	added := false
+	for i := hi - 1; i >= 0 && groups[i].maxEndGID >= gid; i-- {
+		if gid > groups[i].endGID {
 			continue
 		}
-		for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
-			group := cmap.groups[offset:]
-			first, last, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
-			if first > last || uint32(gid) < glyph {
-				continue
-			}
-			char := uint64(first) + uint64(uint32(gid)-glyph)
-			if char <= uint64(last) && char <= utf8.MaxRune && utf8.ValidRune(rune(char)) && f.GlyphIndex(rune(char)) == gid {
-				chars = append(chars, rune(char))
-			}
+		char := rune(groups[i].startChar + uint32(gid-groups[i].startGID))
+		if utf8.ValidRune(char) && f.GlyphIndex(char) == gid {
+			chars = append(chars, char)
+			added = true
 		}
 	}
-	slices.Sort(chars)
-	return slices.Compact(chars)
+	if added {
+		slices.Sort(chars)
+		return slices.Compact(chars)
+	}
+	return chars
 }
 
 // sideBearing 返回指定方向的字形边距

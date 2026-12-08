@@ -148,6 +148,9 @@ type pdfImporter struct {
 	fonts                   map[*pdfgo.Font]*pdfImportedFont
 	fontPrograms            map[pdfFontProgramKey]*pdfImportedFont
 	symbolFonts             map[*pdfgo.Font]*pdfImportedFont
+	externalFonts           map[string]*Font
+	ephemeral               bool
+	resourceOwners          []*Editor
 	fontWarnings            map[string]bool
 	clipTexts               map[*pdfgo.TextClip]pdfClipTextEntry
 	textOrigins             map[*pdfgo.ReplacementText]pdfObjectOrigin
@@ -196,6 +199,8 @@ type pdfImporter struct {
 	patternCells            *renderCache[pdfPatternCellKey, pdfPatternCell]
 	patternOrigins          map[*Pattern]pdfObjectOrigin
 	annotationData          []byte
+	collectAnnotations      bool
+	preparedAnnotations     []pdfPreparedAnnotation
 	resolveFile             pdfgo.FileResolver
 	resolveReference        codecpdf.ReferenceSourceResolver
 	references              *codecpdf.ReferenceCache
@@ -258,25 +263,28 @@ type pdfPageCompositeMeta struct {
 	transferBackdrop bool
 }
 
-// pdfPageWorkResult 保存单个工作Goroutine完成的页面正文转换及增量资源
+// pdfPageWorkResult 保存单个工作Goroutine完成的页面正文转换、预处注解及增量资源
 type pdfPageWorkResult struct {
-	pageIndex        int
-	workerSlot       int
-	objects          []GraphicObject
-	bindings         []pdfStructureBinding
-	observed         []*pdfgo.ContentSequence
-	addedResources   []editorResource
-	addedFonts       map[string]*FontResource
-	addedMetrics     map[string]FontMetrics
-	addedForms       map[string]pdfFormRecord
-	optimizedImages  map[[32]byte]CompressionOptions
-	compositeSpace   *pdfgo.ColorSpace
-	transferModel    pdfgo.Name
-	transferBackdrop bool
-	report           ImportReport
-	warnings         []pdfWarningEntry
-	needsSerial      bool
-	err              error
+	pageIndex           int
+	workerSlot          int
+	objects             []GraphicObject
+	bindings            []pdfStructureBinding
+	observed            []*pdfgo.ContentSequence
+	addedResources      []editorResource
+	addedFonts          map[string]*FontResource
+	addedMetrics        map[string]FontMetrics
+	addedForms          map[string]pdfFormRecord
+	optimizedImages     map[[32]byte]CompressionOptions
+	compositeSpace      *pdfgo.ColorSpace
+	transferModel       pdfgo.Name
+	transferBackdrop    bool
+	bodyReport          ImportReport
+	report              ImportReport
+	annotationsHandled  bool
+	preparedAnnotations []pdfPreparedAnnotation
+	warnings            []pdfWarningEntry
+	needsSerial         bool
+	err                 error
 }
 
 // newPDFImport 建立PDF页面索引和文档信息，不转换页面图元
@@ -332,7 +340,7 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
-	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}}
+	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCache(), sharedFonts: newPDFSharedFontCache()}
 	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx)}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
@@ -2053,6 +2061,8 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.imageScaleBoost = 0
 	p.annotationData = nil
 	p.annotationBindings = nil
+	p.collectAnnotations = false
+	p.preparedAnnotations = nil
 	p.movieBounds = nil
 }
 
@@ -2063,6 +2073,8 @@ func (p *pdfImporter) clearPageState() {
 	p.objects = nil
 	p.annotationData = nil
 	p.annotationBindings = nil
+	p.collectAnnotations = false
+	p.preparedAnnotations = nil
 	p.compositeCache = nil
 	p.compositeNodes = nil
 	p.compositeSpace = nil
@@ -2863,8 +2875,14 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 	importer := p.importer
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sharedImages := newPDFSharedImageCache()
-	sharedFonts := newPDFSharedFontCache()
+	if importer.sharedImages == nil {
+		importer.sharedImages = newPDFSharedImageCache()
+	}
+	if importer.sharedFonts == nil {
+		importer.sharedFonts = newPDFSharedFontCache()
+	}
+	sharedImages := importer.sharedImages
+	sharedFonts := importer.sharedFonts
 	var pageMarked map[pdfgo.Reference][]pdfStructureContent
 	if importer.structureBindings != nil && len(importer.structureBindings.marked) != 0 {
 		pageMarked = make(map[pdfgo.Reference][]pdfStructureContent)
@@ -2975,7 +2993,40 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 	return ctx.Err()
 }
 
-// runPageWorker 在独立阅读器与编辑器上下文中并发执行单页PDF正文图元转换
+// canParallelAnnotations 检查当前页全部注解是否仅依赖静态外观与本页背景，不含文档级目标、附件、媒体或触发动作
+// 入参: ctx 工作上下文, annotations 当前页全部注解, strict 是否严格模式
+// 返回: bool 是否可在工作Goroutine并发预处理
+func (p *pdfImporter) canParallelAnnotations(ctx context.Context, annotations []pdfgo.Annotation, strict bool) bool {
+	if len(annotations) == 0 {
+		return true
+	}
+	markups, err := p.reader.ReadThreeDMarkups(ctx, annotations)
+	if err != nil || len(markups) != 0 {
+		return false
+	}
+	for _, annot := range annotations {
+		switch annot.Subtype {
+		case "Stamp", "Watermark", "Highlight", "Underline", "Squiggly", "StrikeOut", "Text", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine", "Caret", "Ink", "Popup", "Widget", "Redact":
+		default:
+			return false
+		}
+		if annot.Dictionary["AA"] != nil || annot.Dictionary["A"] != nil || annot.Dictionary["OC"] != nil {
+			return false
+		}
+		if annot.Subtype == "Widget" {
+			if strict {
+				return false
+			}
+			field, err := p.reader.ReadField(annot)
+			if err != nil || field["AA"] != nil || field["A"] != nil || field["OC"] != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// runPageWorker 在独立阅读器与编辑器上下文中并发执行单页PDF正文图元与独立外观注解转换
 // 入参: ctx 工作上下文, slot 工作Goroutine编号, jobs 页码任务Channel, results 结果Channel, sharedImages 共享图像编码缓存, sharedFonts 共享字体解析缓存, pageMarked 结构树标记索引
 func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
 	mainImporter := p.importer
@@ -3008,6 +3059,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 		sharedFonts:   sharedFonts,
 		formRefCounts: mainImporter.formRefCounts,
 		recordForms:   true,
+		formRecords:   make(map[string]pdfFormRecord),
 	}
 	var workerWarning func(pdfgo.Diagnostic)
 	if !p.options.Strict {
@@ -3104,12 +3156,60 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 				}
 			}
 		}
+		bodyReport := workerImporter.report
+		bodyTransferBackdrop := workerImporter.transferBackdrop
+		annotationsHandled := false
+		var preparedAnnots []pdfPreparedAnnotation
+		annots, annotListErr := workerImporter.pageAnnotations(ctx, page)
+		if annotListErr == nil && workerEditor.source == nil {
+			if len(annots) == 0 {
+				annotationsHandled = true
+			} else if workerImporter.canParallelAnnotations(ctx, annots, p.options.Strict) {
+				workerImporter.compositeBackdropLoaded = true
+				workerImporter.collectAnnotations = true
+				workerImporter.preparedAnnotations = nil
+				annotErr := workerImporter.annotations(ctx, page, p.options.Strict)
+				workerImporter.collectAnnotations = false
+				if annotErr != nil || workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
+					if workerImporter.references != nil {
+						workerImporter.references.Close()
+						workerImporter.references = nil
+					}
+					workerImporter.usedReferences = false
+					workerImporter.preparedAnnotations = nil
+					if annotErr != nil && ctx.Err() != nil {
+						res.err = annotErr
+						results <- res
+						continue
+					}
+					if workerEditor.source != nil || len(workerEditor.resources) > resStart {
+						serialOnly = true
+					}
+					res.needsSerial = true
+					results <- res
+					continue
+				}
+				annotationsHandled = true
+				preparedAnnots = workerImporter.preparedAnnotations
+				workerImporter.preparedAnnotations = nil
+			}
+		} else if workerEditor.source != nil {
+			serialOnly = true
+			res.needsSerial = true
+			results <- res
+			continue
+		}
 		var observed []*pdfgo.ContentSequence
 		if workerImporter.structureBindings != nil {
 			observed = workerImporter.structureBindings.contents
 			rebindSequences(observed, workerReader, mainImporter.reader, page, mainPage)
 			for _, binding := range bindings {
 				rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
+			}
+			for i := range preparedAnnots {
+				for _, binding := range preparedAnnots[i].contentBindings {
+					rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
+				}
 			}
 		}
 		if len(workerEditor.resources) > resStart {
@@ -3148,8 +3248,11 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 		res.observed = observed
 		res.compositeSpace = workerImporter.compositeSpace
 		res.transferModel = workerImporter.transferModel
-		res.transferBackdrop = workerImporter.transferBackdrop
+		res.transferBackdrop = bodyTransferBackdrop
+		res.bodyReport = bodyReport
 		res.report = workerImporter.report
+		res.annotationsHandled = annotationsHandled
+		res.preparedAnnotations = preparedAnnots
 		res.warnings = workerImporter.warningEntries()
 		results <- res
 	}
@@ -3323,8 +3426,31 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			importer.structureBindings.observe(ctx, seq)
 		}
 	}
-	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	if res.annotationsHandled {
+		for i := range res.preparedAnnotations {
+			prep := res.preparedAnnotations[i]
+			if prep.annotation.Appearance != nil && len(prep.annotation.Appearance.Objects) != 0 {
+				remapGraphicObjects(prep.annotation.Appearance.Objects, idMap)
+			}
+			_, objectIDs, data, err := importer.editor.prepareAnnotationWithIDs(index, prep.annotation)
+			if err != nil {
+				return fmt.Errorf("import PDF page %d: PDF annotation: %w", index+1, err)
+			}
+			if importer.structureBindings != nil && (prep.hasStructParent || len(prep.contentBindings) != 0) {
+				var binding pdfStructureObjectBinding
+				binding.ids = objectIDs
+				binding.content = prep.contentBindings
+				if prep.hasStructParent {
+					binding.source = pdfStructureObject{reader: importer.reader, page: page.Reference, object: prep.annotRef}
+				}
+				importer.annotationBindings = append(importer.annotationBindings, binding)
+			}
+			importer.annotationData = append(importer.annotationData, bytes.TrimPrefix(data, []byte(xml.Header))...)
+		}
+	} else {
+		if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
+			return fmt.Errorf("import PDF page %d: %w", index+1, err)
+		}
 	}
 	if err := importer.commitAnnotations(); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
@@ -3332,10 +3458,11 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 	if importer.pageBodyCounts == nil {
 		importer.pageBodyCounts = make(map[int][3]int)
 	}
-	importer.pageBodyCounts[index] = [3]int{res.report.TextObjects, res.report.PathObjects, res.report.ImageObjects}
+	importer.pageBodyCounts[index] = [3]int{res.bodyReport.TextObjects, res.bodyReport.PathObjects, res.bodyReport.ImageObjects}
 	importer.report.TextObjects += res.report.TextObjects
 	importer.report.PathObjects += res.report.PathObjects
 	importer.report.ImageObjects += res.report.ImageObjects
+	importer.report.Links += res.report.Links
 	for _, entry := range res.warnings {
 		w := entry.diagnostic
 		if isPDFFontDedupWarning(w.Message) {

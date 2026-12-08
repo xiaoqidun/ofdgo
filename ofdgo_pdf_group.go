@@ -779,6 +779,302 @@ func (p *pdfImporter) renderGroup(build func(*pdfImporter) error, viewport *Box)
 	return img, box, err
 }
 
+// clonePDFImageIDs 复制图像资源索引映射及其值切片，防止局部导入器污染父级切片
+// 入参: source 源图像索引表
+// 返回: map[pdfImageKey][]pdfImageResource 独立浅拷贝映射
+func clonePDFImageIDs(source map[pdfImageKey][]pdfImageResource) map[pdfImageKey][]pdfImageResource {
+	if len(source) == 0 {
+		return nil
+	}
+	cloned := make(map[pdfImageKey][]pdfImageResource, len(source))
+	for k, v := range source {
+		cloned[k] = slices.Clone(v)
+	}
+	return cloned
+}
+
+// syncReferencedResources 按需从父级编辑器零拷贝同步局部对象实际引用的外部资源及其传递依赖
+func (p *pdfImporter) syncReferencedResources() {
+	if len(p.resourceOwners) == 0 {
+		return
+	}
+	present := make(map[string]bool, len(p.editor.resources))
+	presentNames := make(map[string]bool, len(p.editor.resources))
+	for _, res := range p.editor.resources {
+		if res.font != nil {
+			present[res.font.ID] = true
+		} else if res.image != nil {
+			present[res.image.ID] = true
+		} else if res.space != nil {
+			present[res.space.ID] = true
+		} else if res.draw != nil {
+			present[res.draw.ID] = true
+		} else if res.composite != "" {
+			present[res.composite] = true
+		}
+		if res.name != "" {
+			presentNames[cleanPackagePath(res.name)] = true
+		}
+	}
+	attachNamed := func(owner *Editor, rawName string) {
+		target := cleanPackagePath(rawName)
+		if target == "" || target == "." || presentNames[target] {
+			return
+		}
+		for _, item := range owner.resources {
+			if item.name != "" && cleanPackagePath(item.name) == target && len(item.data) != 0 {
+				p.editor.resources = append(p.editor.resources, editorResource{name: item.name, data: item.data})
+				presentNames[target] = true
+				return
+			}
+		}
+	}
+	type ownerRes struct {
+		owner *Editor
+		res   editorResource
+	}
+	var ownerIndex map[string]ownerRes
+	buildOwnerIndex := func() {
+		if ownerIndex != nil {
+			return
+		}
+		total := 0
+		for _, owner := range p.resourceOwners {
+			total += len(owner.resources)
+		}
+		ownerIndex = make(map[string]ownerRes, total)
+		for _, owner := range p.resourceOwners {
+			for _, res := range owner.resources {
+				var rid string
+				switch {
+				case res.font != nil:
+					rid = res.font.ID
+				case res.image != nil:
+					rid = res.image.ID
+				case res.space != nil:
+					rid = res.space.ID
+				case res.draw != nil:
+					rid = res.draw.ID
+				case res.composite != "":
+					rid = res.composite
+				}
+				if rid != "" {
+					if _, exists := ownerIndex[rid]; !exists {
+						ownerIndex[rid] = ownerRes{owner: owner, res: res}
+					}
+				}
+			}
+		}
+	}
+	var visitColor func(c *FillColor)
+	var ensureID func(id string)
+	ensureID = func(id string) {
+		if id == "" || present[id] {
+			return
+		}
+		buildOwnerIndex()
+		entry, ok := ownerIndex[id]
+		if !ok {
+			return
+		}
+		owner, res := entry.owner, entry.res
+		switch {
+		case res.font != nil:
+			if parsed := owner.fonts[id]; parsed != nil {
+				if p.editor.fonts == nil {
+					p.editor.fonts = make(map[string]*FontResource)
+				}
+				p.editor.fonts[id] = parsed
+			}
+			if metrics, ok := owner.fontMetrics[id]; ok {
+				if p.editor.fontMetrics == nil {
+					p.editor.fontMetrics = make(map[string]FontMetrics)
+				}
+				p.editor.fontMetrics[id] = metrics
+			}
+		case res.image != nil:
+			if dim, ok := owner.images[id]; ok {
+				if p.editor.images == nil {
+					p.editor.images = make(map[string]image.Point)
+				}
+				p.editor.images[id] = dim
+			}
+		}
+		present[id] = true
+		p.editor.resources = append(p.editor.resources, res)
+		if res.name != "" {
+			presentNames[cleanPackagePath(res.name)] = true
+		}
+		if res.image != nil && res.image.MediaFile != "" && len(res.data) == 0 {
+			attachNamed(owner, res.image.MediaFile)
+		}
+		if res.space != nil && res.space.Profile != "" && len(res.data) == 0 {
+			attachNamed(owner, res.space.Profile)
+		}
+		if res.composite != "" {
+			for _, ref := range res.references {
+				ensureID(ref)
+			}
+		}
+		if res.draw != nil {
+			ensureID(res.draw.Relative)
+			visitColor(res.draw.FillColor)
+			visitColor((*FillColor)(res.draw.StrokeColor))
+		}
+	}
+	var visitClips func(clips *Clips)
+	var visitText func(t *TextObject)
+	var visitPath func(pt *PathObject)
+	var visitImage func(im *ImageObject)
+	var visitComposite func(cp *CompositeObject)
+	var visitBlock func(blk *PageBlock)
+	var visitObj func(obj *GraphicObject)
+	visitShd := func(c *ShdColor) {
+		if c != nil {
+			ensureID(c.ColorSpace)
+		}
+	}
+	visitColor = func(c *FillColor) {
+		if c == nil {
+			return
+		}
+		ensureID(c.ColorSpace)
+		if c.AxialShd != nil {
+			for i := range c.AxialShd.Segment {
+				visitShd(&c.AxialShd.Segment[i].Color)
+			}
+		}
+		if c.RadialShd != nil {
+			for i := range c.RadialShd.Segment {
+				visitShd(&c.RadialShd.Segment[i].Color)
+			}
+		}
+		if c.GouraudShd != nil {
+			for i := range c.GouraudShd.Point {
+				visitShd(&c.GouraudShd.Point[i].Color)
+			}
+			visitShd(c.GouraudShd.BackColor)
+		}
+		if c.LaGouraudShd != nil {
+			for i := range c.LaGouraudShd.Point {
+				visitShd(&c.LaGouraudShd.Point[i].Color)
+			}
+			visitShd(c.LaGouraudShd.BackColor)
+		}
+		if c.Pattern != nil {
+			cell := &c.Pattern.CellContent
+			ensureID(cell.Thumbnail)
+			for i := range cell.Objects {
+				visitObj(&cell.Objects[i])
+			}
+			for i := range cell.TextObject {
+				visitText(&cell.TextObject[i])
+			}
+			for i := range cell.PathObject {
+				visitPath(&cell.PathObject[i])
+			}
+			for i := range cell.ImageObject {
+				visitImage(&cell.ImageObject[i])
+			}
+			for i := range cell.CompositeObject {
+				visitComposite(&cell.CompositeObject[i])
+			}
+			for i := range cell.PageBlock {
+				visitBlock(&cell.PageBlock[i])
+			}
+		}
+	}
+	visitClips = func(clips *Clips) {
+		if clips == nil {
+			return
+		}
+		for i := range clips.Clip {
+			for j := range clips.Clip[i].Area {
+				area := &clips.Clip[i].Area[j]
+				ensureID(area.DrawParam)
+				for k := range area.Path {
+					visitPath(&area.Path[k])
+				}
+				for k := range area.Text {
+					visitText(&area.Text[k])
+				}
+			}
+		}
+	}
+	visitText = func(t *TextObject) {
+		ensureID(t.Font)
+		ensureID(t.DrawParam)
+		visitColor(t.FillColor)
+		visitColor((*FillColor)(t.StrokeColor))
+		visitClips(t.Clips)
+	}
+	visitPath = func(pt *PathObject) {
+		ensureID(pt.DrawParam)
+		visitColor(pt.FillColor)
+		visitColor((*FillColor)(pt.StrokeColor))
+		visitClips(pt.Clips)
+	}
+	visitImage = func(im *ImageObject) {
+		ensureID(im.ResourceID)
+		ensureID(im.ImageMask)
+		ensureID(im.Substitution)
+		ensureID(im.DrawParam)
+		visitClips(im.Clips)
+		if im.Border != nil {
+			visitColor((*FillColor)(im.Border.BorderColor))
+		}
+	}
+	visitComposite = func(cp *CompositeObject) {
+		ensureID(cp.ResourceID)
+		ensureID(cp.DrawParam)
+		visitClips(cp.Clips)
+	}
+	visitBlock = func(blk *PageBlock) {
+		for i := range blk.Objects {
+			visitObj(&blk.Objects[i])
+		}
+		for i := range blk.TextObject {
+			visitText(&blk.TextObject[i])
+		}
+		for i := range blk.PathObject {
+			visitPath(&blk.PathObject[i])
+		}
+		for i := range blk.ImageObject {
+			visitImage(&blk.ImageObject[i])
+		}
+		for i := range blk.CompositeObject {
+			visitComposite(&blk.CompositeObject[i])
+		}
+		for i := range blk.PageBlock {
+			visitBlock(&blk.PageBlock[i])
+		}
+	}
+	visitObj = func(obj *GraphicObject) {
+		switch obj.Type {
+		case "TextObject", "Text":
+			visitText(&obj.TextObject)
+		case "PathObject", "Path":
+			visitPath(&obj.PathObject)
+		case "ImageObject":
+			visitImage(&obj.ImageObject)
+		case "CompositeObject":
+			visitComposite(&obj.CompositeObject)
+		}
+	}
+	if p.objects != nil {
+		for _, part := range p.objects.parts {
+			for i := range part {
+				visitObj(&part[i])
+			}
+		}
+	}
+	for i := 0; i < len(p.editor.resources); i++ {
+		for _, ref := range p.editor.resources[i].references {
+			ensureID(ref)
+		}
+	}
+}
+
 // compileGroup 编译局部图元并计算页面内的像素对齐边界
 // 入参: build 局部图元构建函数
 // 返回: *RasterPage 中立绘制场景, Box 页面区域, error 编译错误
@@ -795,6 +1091,10 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 	editor.SetFontFS(p.editor.fontFS...)
 	editor.fontSourcesCache = p.renderer.fontSourcesCache
 	editor.validatedPaths = p.editor.pathValidationCache()
+	shareEditorIDs := p.editor.source == nil && p.editor.maxID < maxUnitID-100000
+	if shareEditorIDs {
+		editor.maxID = p.editor.maxID
+	}
 	if _, err := editor.AddPage(p.pageWidth, p.pageHeight); err != nil {
 		return nil, box, err
 	}
@@ -810,6 +1110,15 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 	if p.clipPaths == nil {
 		p.clipPaths = newRenderCache[[32]byte, pdfClipPath](p.runtime, 8<<20)
 	}
+	if p.sharedFonts == nil {
+		p.sharedFonts = newPDFSharedFontCache()
+	}
+	if p.sharedImages == nil {
+		p.sharedImages = newPDFSharedImageCache()
+	}
+	if p.maskClips == nil {
+		p.maskClips = make(map[*pdfgo.SoftMask]pdfgo.Path)
+	}
 	local := pdfImporter{
 		runtime:          p.runtime,
 		ctx:              p.ctx,
@@ -817,6 +1126,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		editor:           editor,
 		renderer:         p.renderer,
 		matrix:           p.matrix,
+		patternOffset:    p.patternOffset,
 		pageBox:          p.pageBox,
 		pageWidth:        p.pageWidth,
 		pageHeight:       p.pageHeight,
@@ -834,6 +1144,29 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		symbolFonts:      p.symbolFonts,
 		clipPaths:        p.clipPaths,
 		textOrigins:      maps.Clone(p.textOrigins),
+		sharedFonts:      p.sharedFonts,
+		sharedImages:     p.sharedImages,
+		maskClips:        p.maskClips,
+		ephemeral:        true,
+	}
+	if shareEditorIDs {
+		owners := make([]*Editor, 0, len(p.resourceOwners)+1)
+		owners = append(owners, p.editor)
+		owners = append(owners, p.resourceOwners...)
+		local.resourceOwners = owners
+		local.cmykSpace = p.cmykSpace
+		local.rgbSpace = p.rgbSpace
+		local.iccSpaces = maps.Clone(p.iccSpaces)
+		local.imageIDs = clonePDFImageIDs(p.imageIDs)
+		local.imageContents = p.imageContents
+		local.patternCells = p.patternCells
+		local.clipTexts = maps.Clone(p.clipTexts)
+		if len(p.fontIDs) != 0 {
+			local.fontIDs = maps.Clone(p.fontIDs)
+		}
+		if len(p.externalFonts) != 0 {
+			local.externalFonts = maps.Clone(p.externalFonts)
+		}
 	}
 	defer p.mergeReferences(&local)
 	if err := build(&local); err != nil {
@@ -845,6 +1178,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 	if local.objects.len() == 0 {
 		return nil, box, nil
 	}
+	local.syncReferencedResources()
 	if err := local.commitObjects(); err != nil {
 		return nil, box, err
 	}

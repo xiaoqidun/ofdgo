@@ -37,12 +37,26 @@ const cmapChunkLimit = 100
 
 // FontSource 描述独立于绘图库的PDF输出字体来源与只读SFNT解析结构
 type FontSource struct {
-	Digest [32]byte
-	Name   string
-	Bold   bool
-	Italic bool
-	Data   []byte
-	SFNT   *basefont.SFNT
+	Digest      [32]byte
+	Name        string
+	Bold        bool
+	Italic      bool
+	Data        []byte
+	SFNT        *basefont.SFNT
+	reverseOnce sync.Once
+	reverseCmap map[uint16]rune
+}
+
+// ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
+// 返回: map[uint16]rune 反向映射表
+func (s *FontSource) ReverseCmap() map[uint16]rune {
+	if s == nil || s.SFNT == nil {
+		return nil
+	}
+	s.reverseOnce.Do(func() {
+		s.reverseCmap = basefont.ReverseCmap(s.SFNT.Tables["cmap"])
+	})
+	return s.reverseCmap
 }
 
 // glyphSubsetter 维护源字形编号到连续子集CID的单调双向映射
@@ -104,11 +118,24 @@ func NewFontSource(name string, data []byte, bold, italic bool) (*FontSource, er
 	if err != nil {
 		return nil, err
 	}
+	return NewFontSourceFromSFNT(name, data, sfnt, sha256.Sum256(data), bold, italic)
+}
+
+// NewFontSourceFromSFNT 复用已解析的只读SFNT与内容摘要构造PDF输出字体来源
+// 入参: name 字体名称, data SFNT字节, sfnt 已解析字体, digest 内容摘要, bold 是否粗体, italic 是否斜体
+// 返回: *FontSource 字体来源, error 解析错误
+func NewFontSourceFromSFNT(name string, data []byte, sfnt *basefont.SFNT, digest [32]byte, bold, italic bool) (*FontSource, error) {
+	if sfnt == nil {
+		return NewFontSource(name, data, bold, italic)
+	}
 	if strings.TrimSpace(name) == "" {
 		name = basefont.SFNTName(sfnt, 6, 4, 1)
 	}
+	if digest == ([32]byte{}) {
+		digest = sha256.Sum256(data)
+	}
 	return &FontSource{
-		Digest: sha256.Sum256(data),
+		Digest: digest,
 		Name:   name,
 		Bold:   bold,
 		Italic: italic,
@@ -461,6 +488,22 @@ func buildFontWidthsArray(widths []int, dw int) pdfgo.Array {
 	return w
 }
 
+// appendHex4 以零分配方式将16位整数按四位大写十六进制包裹尖括号写入缓冲
+// 入参: dst 目标字节缓冲, v 16位数值
+// 返回: []byte 追加后的字节缓冲
+func appendHex4(dst []byte, v uint16) []byte {
+	const digits = "0123456789ABCDEF"
+	return append(dst, '<', digits[(v>>12)&0xF], digits[(v>>8)&0xF], digits[(v>>4)&0xF], digits[v&0xF], '>')
+}
+
+// appendHex8 以零分配方式将32位整数按八位大写十六进制包裹尖括号写入缓冲
+// 入参: dst 目标字节缓冲, v 32位数值
+// 返回: []byte 追加后的字节缓冲
+func appendHex8(dst []byte, v uint32) []byte {
+	const digits = "0123456789ABCDEF"
+	return append(dst, '<', digits[(v>>28)&0xF], digits[(v>>24)&0xF], digits[(v>>20)&0xF], digits[(v>>16)&0xF], digits[(v>>12)&0xF], digits[(v>>8)&0xF], digits[(v>>4)&0xF], digits[v&0xF], '>')
+}
+
 // buildToUnicodeCMap 生成遵循ISO 32000-1每百条分块限制的ToUnicode CMap字节流
 // 入参: parsed 已解析标准SFNT字体, glyphIDs 子集字形列表
 // 返回: []byte ToUnicode CMap流
@@ -508,34 +551,48 @@ func buildToUnicodeCMap(parsed *basefont.SFNT, glyphIDs []uint16) []byte {
 		}
 	}
 	flush()
-	var buf bytes.Buffer
-	buf.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry(Adobe)/Ordering(UCS)/Supplement 0>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF> endcodespacerange")
+	const header = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry(Adobe)/Ordering(UCS)/Supplement 0>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF> endcodespacerange"
+	const trailer = "\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+	buf := make([]byte, 0, len(header)+len(trailer)+len(ranges)*28+len(chars)*20+64)
+	buf = append(buf, header...)
 	for i := 0; i < len(ranges); i += cmapChunkLimit {
 		chunk := ranges[i:min(i+cmapChunkLimit, len(ranges))]
-		fmt.Fprintf(&buf, "\n%d beginbfrange", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " beginbfrange"...)
 		for _, item := range chunk {
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.start)
+			buf = append(buf, ' ')
+			buf = appendHex4(buf, item.end)
+			buf = append(buf, ' ')
 			if item.unicode > 0xFFFF {
-				fmt.Fprintf(&buf, "\n<%04X> <%04X> <%08X>", item.start, item.end, item.unicode)
+				buf = appendHex8(buf, item.unicode)
 			} else {
-				fmt.Fprintf(&buf, "\n<%04X> <%04X> <%04X>", item.start, item.end, item.unicode)
+				buf = appendHex4(buf, uint16(item.unicode))
 			}
 		}
-		buf.WriteString("\nendbfrange")
+		buf = append(buf, "\nendbfrange"...)
 	}
 	for i := 0; i < len(chars); i += cmapChunkLimit {
 		chunk := chars[i:min(i+cmapChunkLimit, len(chars))]
-		fmt.Fprintf(&buf, "\n%d beginbfchar", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " beginbfchar"...)
 		for _, item := range chunk {
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.cid)
+			buf = append(buf, ' ')
 			if item.unicode > 0xFFFF {
-				fmt.Fprintf(&buf, "\n<%04X> <%08X>", item.cid, item.unicode)
+				buf = appendHex8(buf, item.unicode)
 			} else {
-				fmt.Fprintf(&buf, "\n<%04X> <%04X>", item.cid, item.unicode)
+				buf = appendHex4(buf, uint16(item.unicode))
 			}
 		}
-		buf.WriteString("\nendbfchar")
+		buf = append(buf, "\nendbfchar"...)
 	}
-	buf.WriteString("\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
-	return buf.Bytes()
+	buf = append(buf, trailer...)
+	return buf
 }
 
 // buildCIDWidthsArray 按稀疏目标CID排序并压缩构造CIDFont的W宽度数组
@@ -743,32 +800,48 @@ func buildCIDEncodingCMap(cmapName, registry, ordering string, supplement, wMode
 		}
 		flush()
 	}
-	var buf bytes.Buffer
-	buf.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry")
-	buf.Write(pdfgo.AppendString(buf.AvailableBuffer(), []byte(registry)))
-	buf.WriteString("/Ordering")
-	buf.Write(pdfgo.AppendString(buf.AvailableBuffer(), []byte(ordering)))
-	fmt.Fprintf(&buf, "/Supplement %d>> def\n/CMapName ", supplement)
-	buf.Write(pdfgo.AppendName(buf.AvailableBuffer(), cmapName))
-	fmt.Fprintf(&buf, " def\n/CMapType 1 def\n/WMode %d def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange", wMode)
+	buf := make([]byte, 0, 256+len(ranges)*24+len(chars)*16)
+	buf = append(buf, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry"...)
+	buf = pdfgo.AppendString(buf, []byte(registry))
+	buf = append(buf, "/Ordering"...)
+	buf = pdfgo.AppendString(buf, []byte(ordering))
+	buf = append(buf, "/Supplement "...)
+	buf = strconv.AppendInt(buf, int64(supplement), 10)
+	buf = append(buf, ">> def\n/CMapName "...)
+	buf = pdfgo.AppendName(buf, cmapName)
+	buf = append(buf, " def\n/CMapType 1 def\n/WMode "...)
+	buf = strconv.AppendInt(buf, int64(wMode), 10)
+	buf = append(buf, " def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange"...)
 	for i := 0; i < len(ranges); i += cmapChunkLimit {
 		chunk := ranges[i:min(i+cmapChunkLimit, len(ranges))]
-		fmt.Fprintf(&buf, "\n%d begincidrange", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " begincidrange"...)
 		for _, item := range chunk {
-			fmt.Fprintf(&buf, "\n<%04X> <%04X> %d", item.start, item.end, item.cid)
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.start)
+			buf = append(buf, ' ')
+			buf = appendHex4(buf, item.end)
+			buf = append(buf, ' ')
+			buf = strconv.AppendUint(buf, uint64(item.cid), 10)
 		}
-		buf.WriteString("\nendcidrange")
+		buf = append(buf, "\nendcidrange"...)
 	}
 	for i := 0; i < len(chars); i += cmapChunkLimit {
 		chunk := chars[i:min(i+cmapChunkLimit, len(chars))]
-		fmt.Fprintf(&buf, "\n%d begincidchar", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " begincidchar"...)
 		for _, item := range chunk {
-			fmt.Fprintf(&buf, "\n<%04X> %d", item.code, item.cid)
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.code)
+			buf = append(buf, ' ')
+			buf = strconv.AppendUint(buf, uint64(item.cid), 10)
 		}
-		buf.WriteString("\nendcidchar")
+		buf = append(buf, "\nendcidchar"...)
 	}
-	buf.WriteString("\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
-	return buf.Bytes()
+	buf = append(buf, "\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"...)
+	return buf
 }
 
 // fontSubsetTag 按字体程序、对象编号与书写方向生成高熵确定性六位大写子集前缀

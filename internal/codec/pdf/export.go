@@ -14,7 +14,11 @@
 
 package pdf
 
-import "image"
+import (
+	"image"
+
+	"github.com/xiaoqidun/pdfgo"
+)
 
 // PtPerMM 为毫米到PDF点的换算系数
 const PtPerMM = 72.0 / 25.4
@@ -27,6 +31,8 @@ type RawImage struct {
 	Height           int
 	BitsPerComponent int
 	ColorSpace       string
+	ColorSpaceObj    pdfgo.Object
+	DecodeParms      pdfgo.Dictionary
 	Data             []byte
 	Interpolate      *bool
 }

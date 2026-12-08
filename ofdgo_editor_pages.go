@@ -1493,7 +1493,8 @@ func marshalTransformedTemplateXML(page *PageContent) ([]byte, error) {
 		layer.Objects = slices.Clone(layer.Objects)
 	}
 	var buf bytes.Buffer
-	out := ofdXML{w: &buf}
+	out := acquireOFDXML(&buf, false)
+	defer releaseOFDXML(out)
 	out.page(copyPage)
 	if err := out.finish(); err != nil {
 		return nil, err

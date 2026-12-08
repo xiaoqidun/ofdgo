@@ -86,9 +86,6 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	if bytes.Contains(data[pos:], []byte("<!DOCTYPE")) || bytes.Contains(data[pos:], []byte("<!ENTITY")) {
 		return PageContent{}, false, nil
 	}
-	if !textOnly && bytes.Contains(data[pos:], []byte("PageBlock")) {
-		return PageContent{}, false, nil
-	}
 	s := fastXMLScanner{
 		ctx:      ctx,
 		data:     data,
@@ -968,7 +965,11 @@ func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, 
 	rem := len(s.data) - s.pos
 	est := min(max(rem/384, 4), 4096)
 	layer.Objects = make([]GraphicObject, 0, est)
-	if !s.decodeLayerChildren(parent, &layer.Objects, nil, textOnly) {
+	var blocks *[]PageBlock
+	if fillTyped {
+		blocks = &layer.PageBlock
+	}
+	if !s.decodeLayerChildren(parent, &layer.Objects, blocks, nil, textOnly, fillTyped) {
 		return false
 	}
 	s.popNS(parent.nsMark)
@@ -978,10 +979,10 @@ func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, 
 	return true
 }
 
-// decodeLayerChildren 解析Layer或PageBlock内的所有图元并原地写入Objects切片
-// 入参: parent 容器标签, objects 图元输出切片指针, blockStack 当前页块层级栈, textOnly 仅文字模式
+// decodeLayerChildren 解析Layer或PageBlock内的所有图元并原地写入Objects切片，按需同步装配PageBlock树
+// 入参: parent 容器标签, objects 图元输出切片指针, blocks 可选页块树输出切片指针, blockStack 当前页块层级栈, textOnly 仅文字模式, fillTyped 是否填充按类型切片与页块树
 // 返回: bool 是否成功
-func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]GraphicObject, blockStack []string, textOnly bool) bool {
+func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]GraphicObject, blocks *[]PageBlock, blockStack []string, textOnly, fillTyped bool) bool {
 	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
 	for {
 		child, ok := s.nextChildOrEnd(parent.fullName)
@@ -1051,8 +1052,41 @@ func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]Graph
 			nextStack := make([]string, len(blockStack)+1)
 			copy(nextStack, blockStack)
 			nextStack[len(blockStack)] = id
+			if fillTyped && blocks != nil {
+				block := PageBlock{ID: id}
+				before := len(*objects)
+				if !child.selfEnd {
+					if !s.decodeLayerChildren(child, objects, &block.PageBlock, nextStack, textOnly, true) {
+						return false
+					}
+				}
+				s.popNS(child.nsMark)
+				if len(*objects) > before {
+					added := (*objects)[before:]
+					block.Objects = make([]GraphicObject, len(added))
+					copy(block.Objects, added)
+					depth := len(nextStack)
+					for i := range added {
+						if len(added[i].pageBlocks) != depth {
+							continue
+						}
+						switch added[i].Type {
+						case "TextObject":
+							block.TextObject = append(block.TextObject, added[i].TextObject)
+						case "PathObject":
+							block.PathObject = append(block.PathObject, added[i].PathObject)
+						case "ImageObject":
+							block.ImageObject = append(block.ImageObject, added[i].ImageObject)
+						case "CompositeObject":
+							block.CompositeObject = append(block.CompositeObject, added[i].CompositeObject)
+						}
+					}
+				}
+				*blocks = append(*blocks, block)
+				continue
+			}
 			if !child.selfEnd {
-				if !s.decodeLayerChildren(child, objects, nextStack, textOnly) {
+				if !s.decodeLayerChildren(child, objects, nil, nextStack, textOnly, false) {
 					return false
 				}
 			}

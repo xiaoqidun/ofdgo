@@ -327,16 +327,7 @@ func RawPixelDataContext(ctx context.Context, img image.Image) (image.Image, err
 // 入参: ctx 取消Context，nil使用后台Context, img 图片对象
 // 返回: image.Image 解码像素, error 解码或取消错误
 func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if encoded, ok := img.(*EncodedImage); ok {
-		return encoded.decodeTransient(ctx)
-	}
-	return PixelDataContext(ctx, img)
+	return PixelDataTransientContext(ctx, img)
 }
 
 // GrayAt 获取图片灰度像素

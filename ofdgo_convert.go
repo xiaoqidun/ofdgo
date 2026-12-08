@@ -940,13 +940,7 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 	if err != nil {
 		return 0, err
 	}
-	session := &xpsStreamSession{
-		ctx:         ctx,
-		writer:      sw,
-		compression: options.Compression,
-		fonts:       make(map[[32]byte]*xpsExportFont),
-		images:      make(map[[32]byte]xpsExportImage),
-	}
+	session := newXPSStreamSession(ctx, sw, nil, options.Compression)
 	donePages := 0
 	for docIdx, r := range renderers {
 		session.renderer = r
@@ -1212,8 +1206,8 @@ func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, 
 		report.OutputFormat = OutputFormat{Value: "zip", Label: "ZIP", Extension: "zip", MIME: "application/zip"}
 		return renderer.RenderToZIPContext(ctx, writer, format, indices...)
 	}
-	workers := min(len(indices), conversionWorkers(ctx))
-	if workers <= 1 || renderer.OnPageText != nil || !rendererUsesDefaultBackends(renderer.backends) {
+	totalWorkers := conversionWorkers(ctx)
+	if len(indices) <= 1 || totalWorkers <= 1 || renderer.OnPageText != nil || !rendererUsesDefaultBackends(renderer.backends) {
 		for i, index := range indices {
 			if err := progress("export", i, len(indices)); err != nil {
 				return err
@@ -1230,7 +1224,7 @@ func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, 
 		}
 		return progress("export", len(indices), len(indices))
 	}
-	if err := renderer.renderPagesParallel(ctx, indices, format, false, report.OutputFormat.Raster, workers, func(i, index int, data []byte) error {
+	if err := renderer.renderPagesParallel(ctx, indices, format, false, report.OutputFormat.Raster, totalWorkers, func(i, index int, data []byte) error {
 		if err := progress("export", i, len(indices)); err != nil {
 			return err
 		}

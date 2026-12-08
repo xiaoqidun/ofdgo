@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -123,8 +124,17 @@ type PreparedFont struct {
 	ResolvedFont
 	Glyphs     map[uint16]rune
 	CIDs       map[uint16]rune
+	cidToGID   map[uint16]uint16
+	numGlyphs  uint16
 	preferCID  bool
+	hasPacked  bool
 	definition *Font
+}
+
+// preparedFontCacheKey 按原始字体摘要与是否构建私用区映射隔离准备结果
+type preparedFontCacheKey struct {
+	digest  [32]byte
+	fixCmap bool
 }
 
 // FontBackend 统一字体来源与度量，exact禁止使用无关回退字体
@@ -190,6 +200,25 @@ func (r *Renderer) ResolveFont(id string, exact bool) (ResolvedFont, error) {
 // 入参: id 字体资源标识
 // 返回: *PreparedFont 绘制字体, error 字体解析错误
 func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
+	return r.prepareFont(id, true)
+}
+
+// prepareFontNative 为库内原生渲染与导出准备字体，默认后端跳过私用区cmap重建
+// 入参: id 字体资源标识
+// 返回: *PreparedFont 绘制字体, error 字体解析错误
+func (r *Renderer) prepareFontNative(id string) (*PreparedFont, error) {
+	switch r.backends.Fonts.(type) {
+	case SFNTBackend, *SFNTBackend:
+		return r.prepareFont(id, false)
+	default:
+		return r.prepareFont(id, true)
+	}
+}
+
+// prepareFont 按是否构建私用区映射准备并缓存字体，健康SFNT在原生路径零拷贝直通
+// 入参: id 字体资源标识, fixCmap 是否强制重建含私用区cmap及Glyphs映射
+// 返回: *PreparedFont 绘制字体, error 字体解析错误
+func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
 	if r.pageContext != nil {
 		if err := r.pageContext.Err(); err != nil {
 			return nil, err
@@ -200,9 +229,13 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 	if definition != nil && definition.ID != "" {
 		id = definition.ID
 	}
-	if cached := r.preparedFonts[id]; cached != nil && cached.definition == definition {
+	localCache := r.preparedFonts
+	if !fixCmap {
+		localCache = r.preparedNativeFonts
+	}
+	if cached := localCache[id]; cached != nil && cached.definition == definition {
 		if origID != id {
-			r.preparedFonts[origID] = cached
+			localCache[origID] = cached
 		}
 		return cached, nil
 	}
@@ -216,17 +249,50 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 	}
 	prepared := &PreparedFont{ResolvedFont: resolved, definition: definition}
 	if definition != nil && definition.FontFile != "" && len(resolved.Data) > 0 {
-		key := r.fontDigest(resolved.Data)
+		digest := resolved.digest
+		if digest == ([32]byte{}) {
+			digest = r.fontDigest(resolved.Data)
+		}
+		key := preparedFontCacheKey{digest: digest, fixCmap: fixCmap}
 		ctx := r.pageContext
 		if ctx == nil {
 			ctx = r.outputContext()
 		}
 		content, err := r.fontPreparations.load(ctx, key, func() (PreparedFont, int, error) {
-			out := PreparedFont{ResolvedFont: ResolvedFont{Data: resolved.Data}, CIDs: basefont.GetCFFCIDRuneMap(resolved.Data)}
-			if _, data, mapping, missingCmap, fixErr := basefont.FixDataAggressive(resolved.Data, true, true); fixErr == nil {
+			out := PreparedFont{ResolvedFont: ResolvedFont{Data: resolved.Data, digest: digest}, hasPacked: fixCmap}
+			if !fixCmap {
+				if fixed, data, missingCmap, fixErr := basefont.FixDataForNative(resolved.Data, true); fixErr == nil {
+					out.Data = data
+					if fixed {
+						out.digest = r.fontDigest(data)
+					}
+					out.numGlyphs = sfntDataNumGlyphs(out.Data)
+					if cidToGID := basefont.CFFCIDToGID(resolved.Data); len(cidToGID) > 0 {
+						out.cidToGID = cidToGID
+						if missingCmap || !basefont.HasSFNTCmapMapping(resolved.Data) {
+							out.preferCID = true
+						}
+					}
+				} else {
+					out.numGlyphs = sfntDataNumGlyphs(out.Data)
+					out.cidToGID = basefont.CFFCIDToGID(resolved.Data)
+				}
+			} else if fixed, data, mapping, missingCmap, fixErr := basefont.FixDataAggressive(resolved.Data, true, true); fixErr == nil {
 				out.Data = data
+				if fixed {
+					out.digest = r.fontDigest(data)
+				}
+				out.numGlyphs = sfntDataNumGlyphs(out.Data)
+				cidToGID := basefont.CFFCIDToGID(resolved.Data)
+				if len(cidToGID) > 0 {
+					out.cidToGID = cidToGID
+				}
 				if mapping != nil {
-					out.Glyphs = make(map[uint16]rune)
+					glyphCap := len(mapping)
+					if out.numGlyphs > 0 && int(out.numGlyphs) < glyphCap {
+						glyphCap = int(out.numGlyphs)
+					}
+					out.Glyphs = make(map[uint16]rune, glyphCap)
 					for character, glyph := range mapping {
 						if character == basefont.PackedGlyphRune(glyph) {
 							out.Glyphs[glyph] = character
@@ -237,7 +303,7 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 							out.Glyphs[glyph] = character
 						}
 					}
-					if cidToGID := basefont.CFFCIDToGID(resolved.Data); len(cidToGID) > 0 {
+					if len(cidToGID) > 0 {
 						cids := make(map[uint16]rune, len(cidToGID))
 						for cid, gid := range cidToGID {
 							if mapped, ok := out.Glyphs[gid]; ok {
@@ -245,28 +311,54 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 							}
 						}
 						out.CIDs = cids
-						if missingCmap {
-							out.preferCID = true
-						} else if tables, err := basefont.FileTables(resolved.Data, 0); err != nil || len(basefont.ParseCmapMappings(tables["cmap"])) == 0 {
+						if missingCmap || !basefont.HasSFNTCmapMapping(resolved.Data) {
 							out.preferCID = true
 						}
 					}
 				}
+			} else {
+				out.CIDs = basefont.GetCFFCIDRuneMap(resolved.Data)
+				out.cidToGID = basefont.CFFCIDToGID(resolved.Data)
+				out.numGlyphs = sfntDataNumGlyphs(out.Data)
 			}
-			out.digest = r.fontDigest(out.Data)
-			cost := len(out.Data) + (len(out.Glyphs)+len(out.CIDs))*16 + 512
+			cost := len(out.Data) + (len(out.Glyphs)+len(out.CIDs)+len(out.cidToGID))*16 + 512
 			return out, cost, nil
 		})
 		if err != nil {
 			return nil, err
 		}
-		prepared.Data, prepared.Glyphs, prepared.CIDs, prepared.preferCID, prepared.digest = content.Data, content.Glyphs, content.CIDs, content.preferCID, content.digest
+		prepared.Data, prepared.Glyphs, prepared.CIDs, prepared.cidToGID, prepared.numGlyphs, prepared.preferCID, prepared.hasPacked, prepared.digest = content.Data, content.Glyphs, content.CIDs, content.cidToGID, content.numGlyphs, content.preferCID, content.hasPacked, content.digest
 	}
-	r.preparedFonts[id] = prepared
+	localCache[id] = prepared
 	if origID != id {
-		r.preparedFonts[origID] = prepared
+		localCache[origID] = prepared
 	}
 	return prepared, nil
+}
+
+// sfntDataNumGlyphs 零分配读取独立SFNT数据maxp表中的字形总数
+// 入参: data SFNT字体字节
+// 返回: uint16 字形总数，无法识别时返回0
+func sfntDataNumGlyphs(data []byte) uint16 {
+	if len(data) < 12 {
+		return 0
+	}
+	numTables := int(binary.BigEndian.Uint16(data[4:6]))
+	if len(data) < 12+numTables*16 {
+		return 0
+	}
+	for i := range numTables {
+		pos := 12 + i*16
+		if data[pos] == 'm' && data[pos+1] == 'a' && data[pos+2] == 'x' && data[pos+3] == 'p' {
+			off := uint64(binary.BigEndian.Uint32(data[pos+8 : pos+12]))
+			length := uint64(binary.BigEndian.Uint32(data[pos+12 : pos+16]))
+			if length >= 6 && off+6 <= uint64(len(data)) {
+				return binary.BigEndian.Uint16(data[int(off)+4 : int(off)+6])
+			}
+			return 0
+		}
+	}
+	return 0
 }
 
 // fontDigest 计算字体字节内容的SHA-256摘要
@@ -287,7 +379,8 @@ func (r *Renderer) resetFontBackendCache() {
 	runtime := r.runtime()
 	r.sharedBackendStates = make(map[any]any)
 	r.preparedFonts = make(map[string]*PreparedFont)
-	r.fontPreparations = newRenderCache[[32]byte, PreparedFont](runtime, 64<<20)
+	r.preparedNativeFonts = make(map[string]*PreparedFont)
+	r.fontPreparations = newRenderCache[preparedFontCacheKey, PreparedFont](runtime, 64<<20)
 	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
 	if r.fontSourcesCache != nil {
 		r.fontSourcesCache.fallback = ResolvedFont{}

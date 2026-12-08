@@ -90,6 +90,8 @@ type xpsImporter struct {
 	streamAnchors      map[string][]xpsStreamAnchor
 	deferredLinks      []xpsDeferredStreamLink
 	pageIDs            []string
+	pageRefs           []xpsgo.PageReference
+	pageHeadersDone    []bool
 	rasterDPI          float64
 	strict             bool
 	compression        CompressionOptions
@@ -292,35 +294,87 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	imp := &xpsImporter{
-		runtime:       options.Runtime,
-		ctx:           ctx,
-		reader:        reader,
-		source:        source,
-		editor:        editor,
-		renderer:      renderer,
-		fontResources: editor.backends.FontResources,
-		fontBackend:   editor.backends.Fonts,
-		format:        xpsFormatString(source.Format()),
-		docIndex:      docIndex,
-		allDocuments:  allDocs,
-		pageOffset:    pageOffset,
-		pageCount:     len(doc.Pages),
-		pagePartIndex: make(map[string]int, len(doc.Pages)),
-		pageIDs:       make([]string, len(doc.Pages)),
-		rasterDPI:     rasterDPI,
-		strict:        options.Strict,
-		compression:   options.Compression,
-		fonts:         make(map[string]*xpsImportedFont),
-		fontByHash:    make(map[[32]byte]*xpsImportedFont),
-		images:        make(map[string]string),
-		imageByHash:   make(map[[32]byte]string),
-		colorSpaces:   make(map[[32]byte]string),
-		warningSeen:   make(map[Diagnostic]bool),
-		report:        ImportReport{InputFormat: xpsFormatString(source.Format()), Documents: 1},
+		runtime:         options.Runtime,
+		ctx:             ctx,
+		reader:          reader,
+		source:          source,
+		editor:          editor,
+		renderer:        renderer,
+		fontResources:   editor.backends.FontResources,
+		fontBackend:     editor.backends.Fonts,
+		format:          xpsFormatString(source.Format()),
+		docIndex:        docIndex,
+		allDocuments:    allDocs,
+		pageOffset:      pageOffset,
+		pageCount:       len(doc.Pages),
+		pagePartIndex:   make(map[string]int, len(doc.Pages)),
+		pageIDs:         make([]string, len(doc.Pages)),
+		pageRefs:        doc.Pages,
+		pageHeadersDone: make([]bool, len(doc.Pages)),
+		rasterDPI:       rasterDPI,
+		strict:          options.Strict,
+		compression:     options.Compression,
+		fonts:           make(map[string]*xpsImportedFont),
+		fontByHash:      make(map[[32]byte]*xpsImportedFont),
+		images:          make(map[string]string),
+		imageByHash:     make(map[[32]byte]string),
+		colorSpaces:     make(map[[32]byte]string),
+		warningSeen:     make(map[Diagnostic]bool),
+		report:          ImportReport{InputFormat: xpsFormatString(source.Format()), Documents: 1},
 	}
 	if err := progress.report("pages", 0, len(doc.Pages)); err != nil {
 		_ = editor.Close()
 		return nil, err
+	}
+	var missing []int
+	for i, ref := range doc.Pages {
+		if ref.Width <= 0 || ref.Height <= 0 {
+			missing = append(missing, i)
+		}
+	}
+	var loadedHeaders []*xpsgo.PageHeader
+	var loadedErrs []error
+	if len(missing) > 0 {
+		loadedHeaders = make([]*xpsgo.PageHeader, len(doc.Pages))
+		loadedErrs = make([]error, len(doc.Pages))
+		workers := min(len(missing), conversionWorkers(ctx))
+		if workers <= 1 {
+			for _, idx := range missing {
+				if err := ctx.Err(); err != nil {
+					_ = editor.Close()
+					return nil, err
+				}
+				loadedHeaders[idx], loadedErrs[idx] = reader.PageHeader(ctx, pageOffset+idx)
+			}
+		} else {
+			jobs := make(chan int, workers*2)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						if ctx.Err() != nil {
+							loadedErrs[idx] = ctx.Err()
+							continue
+						}
+						loadedHeaders[idx], loadedErrs[idx] = reader.PageHeader(ctx, pageOffset+idx)
+					}
+				}()
+			}
+			for _, idx := range missing {
+				if ctx.Err() != nil {
+					break
+				}
+				jobs <- idx
+			}
+			close(jobs)
+			wg.Wait()
+			if err := ctx.Err(); err != nil {
+				_ = editor.Close()
+				return nil, err
+			}
+		}
 	}
 	for i, ref := range doc.Pages {
 		if err := ctx.Err(); err != nil {
@@ -330,26 +384,29 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		w, h := ref.Width, ref.Height
 		var contentBox, bleedBox xpsgo.Rect
 		hasContent, hasBleed := false, false
-		header, herr := reader.PageHeader(ctx, pageOffset+i)
-		if herr != nil {
-			if ctx.Err() != nil {
-				_ = editor.Close()
-				return nil, ctx.Err()
+		if loadedHeaders != nil && (ref.Width <= 0 || ref.Height <= 0) {
+			imp.pageHeadersDone[i] = true
+			header, herr := loadedHeaders[i], loadedErrs[i]
+			if herr != nil {
+				if ctx.Err() != nil {
+					_ = editor.Close()
+					return nil, ctx.Err()
+				}
+				if options.Strict {
+					_ = editor.Close()
+					return nil, fmt.Errorf("read XPS page %d header: %w", i+1, herr)
+				}
+				imp.addWarning(Diagnostic{Document: docIndex + 1, Page: i + 1, Part: ref.Part, Element: "FixedPage", Message: herr.Error()})
+			} else if header != nil {
+				if header.Width > 0 {
+					w = header.Width
+				}
+				if header.Height > 0 {
+					h = header.Height
+				}
+				contentBox, hasContent = header.ContentBox, header.HasContentBox
+				bleedBox, hasBleed = header.BleedBox, header.HasBleedBox
 			}
-			if options.Strict {
-				_ = editor.Close()
-				return nil, fmt.Errorf("read XPS page %d header: %w", i+1, herr)
-			}
-			imp.addWarning(Diagnostic{Document: docIndex + 1, Page: i + 1, Part: ref.Part, Element: "FixedPage", Message: herr.Error()})
-		} else if header != nil {
-			if header.Width > 0 {
-				w = header.Width
-			}
-			if header.Height > 0 {
-				h = header.Height
-			}
-			contentBox, hasContent = header.ContentBox, header.HasContentBox
-			bleedBox, hasBleed = header.BleedBox, header.HasBleedBox
 		}
 		if w <= 0 {
 			w = 816
@@ -844,10 +901,57 @@ func (p *xpsImporter) addWarning(diag Diagnostic) {
 	p.report.Warnings = append(p.report.Warnings, diag)
 }
 
+// applyPageHeader 按页面根元素元数据回填OFD页面物理框、内容框与出血框
+// 入参: ctx 取消Context, localPage 零基文档内页序号, header 已读取的页面头, herr 读取错误
+// 返回: error 严格模式或取消错误
+func (p *xpsImporter) applyPageHeader(ctx context.Context, localPage int, header *xpsgo.PageHeader, herr error) error {
+	if localPage < 0 || localPage >= len(p.editor.pages) {
+		return nil
+	}
+	if localPage < len(p.pageHeadersDone) {
+		p.pageHeadersDone[localPage] = true
+	}
+	if herr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if p.strict {
+			return fmt.Errorf("read XPS page %d header: %w", localPage+1, herr)
+		}
+		part := ""
+		if localPage < len(p.pageRefs) {
+			part = p.pageRefs[localPage].Part
+		}
+		p.addWarning(Diagnostic{Document: p.docIndex + 1, Page: localPage + 1, Part: part, Element: "FixedPage", Message: herr.Error()})
+		return nil
+	}
+	if header == nil {
+		return nil
+	}
+	if header.Width > 0 && header.Height > 0 {
+		widthMM := header.Width * codecxps.MMPerUnit
+		heightMM := header.Height * codecxps.MMPerUnit
+		p.editor.pages[localPage].Area.PhysicalBox = fmt.Sprintf("0 0 %s %s", ofdNumber(widthMM), ofdNumber(heightMM))
+	}
+	if header.HasContentBox && header.ContentBox.Width > 0 && header.ContentBox.Height > 0 {
+		p.editor.pages[localPage].Area.ContentBox = codecxps.FormatNumbers(header.ContentBox.X*codecxps.MMPerUnit, header.ContentBox.Y*codecxps.MMPerUnit, header.ContentBox.Width*codecxps.MMPerUnit, header.ContentBox.Height*codecxps.MMPerUnit)
+	}
+	if header.HasBleedBox && header.BleedBox.Width > 0 && header.BleedBox.Height > 0 {
+		p.editor.pages[localPage].Area.BleedBox = codecxps.FormatNumbers(header.BleedBox.X*codecxps.MMPerUnit, header.BleedBox.Y*codecxps.MMPerUnit, header.BleedBox.Width*codecxps.MMPerUnit, header.BleedBox.Height*codecxps.MMPerUnit)
+	}
+	return nil
+}
+
 // convertReaderPage 遍历并转换随机阅读器中的单页到编辑器对应页
 // 入参: ctx 取消Context, localPage 零基文档内页序号
 // 返回: error 遍历或提交错误
 func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) error {
+	if localPage >= 0 && localPage < len(p.pageHeadersDone) && !p.pageHeadersDone[localPage] {
+		header, herr := p.reader.PageHeader(ctx, p.pageOffset+localPage)
+		if err := p.applyPageHeader(ctx, localPage, header, herr); err != nil {
+			return err
+		}
+	}
 	conv := &xpsSceneConverter{
 		importer:  p,
 		ctx:       ctx,
@@ -857,7 +961,7 @@ func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) erro
 	walkOpts := &xpsgo.WalkOptions{
 		ExpandVisualBrush:      true,
 		ExpandTiledVisualBrush: false,
-		ResolveGlyphOutlines:   true,
+		ResolveGlyphOutlines:   false,
 		IncludeInvisible:       true,
 		RenderFallbackDPI:      p.rasterDPI,
 	}

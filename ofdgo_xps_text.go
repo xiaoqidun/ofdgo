@@ -69,6 +69,27 @@ func glyphOutlinesComplete(ev xpsgo.WalkGlyphsEvent) bool {
 	return nonEmpty > 0
 }
 
+// resolveGlyphOutlines 仅在必须退化为矢量轮廓时按需单行解析字形几何，命中xpsgo跨页轮廓缓存
+// 入参: ctx 取消Context, ev 字形绘制事件
+// 返回: xpsgo.WalkGlyphsEvent 附带轮廓的事件, bool 轮廓是否完整可用, error 取消错误
+func (c *xpsSceneConverter) resolveGlyphOutlines(ctx context.Context, ev xpsgo.WalkGlyphsEvent) (xpsgo.WalkGlyphsEvent, bool, error) {
+	if glyphOutlinesComplete(ev) {
+		return ev, true, nil
+	}
+	if c.importer == nil || c.importer.source == nil {
+		return ev, false, nil
+	}
+	outlines, err := c.importer.source.ResolveGlyphsOutlines(ctx, ev)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ev, false, ctx.Err()
+		}
+		return ev, false, nil
+	}
+	ev.Outlines = outlines
+	return ev, glyphOutlinesComplete(ev), nil
+}
+
 // onGlyphs 将XPS字形序列转换为OFD TextObject，支持ODTTF解混淆、TTC拆面、字形簇与轮廓回退
 // 入参: ctx 取消Context, ev 字形绘制事件
 // 返回: error 转换错误
@@ -83,8 +104,14 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 	if ev.Fill != nil {
 		hasSpecialEffect := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
 		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackVisualBrushTile | xpsgo.FallbackImageTile | xpsgo.FallbackMissingWatermarkFont)
-		if !hasSpecialEffect && ev.NeedsRasterFallback && otherReasons == xpsgo.FallbackBitmapFont && glyphOutlinesComplete(ev) {
-			return c.emitGlyphOutlines(ctx, ev)
+		if !hasSpecialEffect && ev.NeedsRasterFallback && otherReasons == xpsgo.FallbackBitmapFont {
+			resolvedEv, ok, err := c.resolveGlyphOutlines(ctx, ev)
+			if err != nil {
+				return err
+			}
+			if ok {
+				return c.emitGlyphOutlines(ctx, resolvedEv)
+			}
 		}
 		if hasSpecialEffect || (ev.NeedsRasterFallback && (otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone)) {
 			if c.importer.strict {
@@ -104,8 +131,12 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 		if errors.Is(err, ErrBackendUnavailable) || c.importer.strict {
 			return err
 		}
-		if glyphOutlinesComplete(ev) {
-			return c.emitGlyphOutlines(ctx, ev)
+		resolvedEv, ok, outlineErr := c.resolveGlyphOutlines(ctx, ev)
+		if outlineErr != nil {
+			return outlineErr
+		}
+		if ok {
+			return c.emitGlyphOutlines(ctx, resolvedEv)
 		}
 		c.importer.addWarning(Diagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.FontPart, Element: "Glyphs", Message: err.Error()})
 		if elem := ev.Element(); elem != nil {
@@ -192,22 +223,6 @@ func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM f
 			addPoint(gx+p.X, gy+p.Y)
 		}
 	}
-	if len(ev.Outlines) == len(ev.Glyphs) {
-		toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
-		for i, outline := range ev.Outlines {
-			if outline == nil || len(outline.Figures) == 0 {
-				continue
-			}
-			glyphMat := toMM
-			if outline.Transform == nil {
-				glyphMat = codecxps.Multiply(toMM, ev.Glyphs[i].Transform)
-			}
-			if ob, ok := codecxps.GeometryBounds(outline, glyphMat); ok {
-				addPoint(ob.X, ob.Y)
-				addPoint(ob.X+ob.Width, ob.Y+ob.Height)
-			}
-		}
-	}
 	if !found {
 		first := ev.Glyphs[0]
 		px := first.Transform.E * codecxps.MMPerUnit
@@ -263,8 +278,12 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 		var ok bool
 		invLin, ok = codecxps.Invert(linearMat)
 		if !ok {
-			if glyphOutlinesComplete(ev) {
-				return c.emitGlyphOutlines(ctx, ev)
+			resolvedEv, okOutline, outlineErr := c.resolveGlyphOutlines(ctx, ev)
+			if outlineErr != nil {
+				return outlineErr
+			}
+			if okOutline {
+				return c.emitGlyphOutlines(ctx, resolvedEv)
 			}
 			return nil
 		}
@@ -505,6 +524,13 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 			ext = ".otf"
 		}
 		parsed, err := p.fontResources.OpenFontResource(FontFile{Name: fontName + ext, Data: sfnt}, 0)
+		if err != nil {
+			if fixed, repaired, _, _, fixErr := basefont.FixDataAggressive(sfnt, true, true); fixErr == nil && fixed && len(repaired) > 0 {
+				if retryParsed, retryErr := p.fontResources.OpenFontResource(FontFile{Name: fontName + ext, Data: repaired}, 0); retryErr == nil {
+					parsed, err, sfnt = retryParsed, nil, repaired
+				}
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("parse XPS font %s: %w", fontURI, err)
 		}

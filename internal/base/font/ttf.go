@@ -54,6 +54,13 @@ func NormalizeOS2(data []byte) []byte {
 // 入参: data 原始字体数据, fixCmap 是否修复cmap, fixName 是否修复name
 // 返回: bool 是否修复, []byte 修复后数据, map[rune]uint16 字符映射, bool 是否缺失cmap, error 错误信息
 func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uint16, bool, error) {
+	return fixTrueTypeMode(data, fixCmap, false, fixName)
+}
+
+// fixTrueTypeMode 按需修复TrueType/OpenType字体表，repairMissingCmap仅在缺失可用cmap时补建标准cmap
+// 入参: data 原始字体数据, fixCmap 是否强制重建含私用区cmap, repairMissingCmap 缺失cmap时是否补建标准cmap, fixName 是否修复name
+// 返回: bool 是否修复, []byte 修复后数据, map[rune]uint16 字符映射, bool 是否缺失cmap, error 错误信息
+func fixTrueTypeMode(data []byte, fixCmap, repairMissingCmap, fixName bool) (bool, []byte, map[rune]uint16, bool, error) {
 	original := data
 	data, err := DefaultCFF2Font(data)
 	if err != nil {
@@ -146,6 +153,9 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		}
 	}
 	missingName := existingTables["name"] == nil
+	if !missingName && fixName && SFNTName(&SFNT{Tables: existingTables}, 6, 4, 1) == "" {
+		missingName = true
+	}
 	missingPost := existingTables["post"] == nil
 	var numGlyphs uint16
 	if !missingMaxp {
@@ -212,7 +222,8 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 	if !missingPost && hasBadPostTable(existingTables["post"], numGlyphs, !isCFFSfnt) {
 		missingPost = true
 	}
-	if !fixCmap && !missingHead && !missingMaxp && !missingHhea && !missingHmtx &&
+	needCmapFix := fixCmap || (repairMissingCmap && missingCmap)
+	if !needCmapFix && !missingHead && !missingMaxp && !missingHhea && !missingHmtx &&
 		!missingOS2 && !(missingName && fixName) && !missingPost && !malformedDirectory {
 		return false, data, nil, missingCmap, nil
 	}
@@ -271,7 +282,7 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		newTables["OS/2"] = BuildOS2TableWithMetrics(ascender, descender)
 	}
 	var mapping map[rune]uint16
-	if fixCmap {
+	if needCmapFix {
 		if !missingCmap {
 			mapping = ParseCmapMappings(newTables["cmap"])
 		}
@@ -281,8 +292,13 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		if mapping == nil {
 			mapping = make(map[rune]uint16, numGlyphs)
 		}
-		newTables["cmap"] = buildPackedCmapTable(numGlyphs, mapping)
-		AddPackedGlyphMapping(mapping, numGlyphs)
+		if fixCmap {
+			newTables["cmap"] = buildPackedCmapTable(numGlyphs, mapping)
+			AddPackedGlyphMapping(mapping, numGlyphs)
+		} else {
+			newTables["cmap"] = BuildCmapTable(numGlyphs, mapping)
+			mapping = nil
+		}
 	}
 	if missingName && fixName {
 		newTables["name"] = buildNameTable()

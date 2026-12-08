@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -131,10 +132,21 @@ type ofdCountingWriter struct {
 	count  int64
 }
 
+// ofdXMLPool 复用XML编码器及其内部缓冲区与属性切片
+var ofdXMLPool = sync.Pool{
+	New: func() any {
+		x := &ofdXML{attrs: make(ofdAttrs, 0, 24)}
+		x.ownedBuf.Grow(4096)
+		return x
+	},
+}
+
 // ofdXML 使用标准ofd命名空间写出XML
 type ofdXML struct {
 	w          io.Writer
-	buf        bytes.Buffer
+	buf        *bytes.Buffer
+	ownedBuf   bytes.Buffer
+	direct     bool
 	references *editorReferenceScan
 	ctx        context.Context
 	attrs      ofdAttrs
@@ -166,12 +178,89 @@ func NewFileOutput(name string) (Output, error) {
 	return &fileOutput{target: target}, nil
 }
 
+// wrapBufferedOutput 为非缓冲输出流包装256KiB写入缓冲，降低小块写入系统调用
+// 入参: writer 目标输出流
+// 返回: io.Writer 包装后输出流, *bufio.Writer 需在结束时冲刷的缓冲写入器
+func wrapBufferedOutput(writer io.Writer) (io.Writer, *bufio.Writer) {
+	switch writer.(type) {
+	case *bufio.Writer, *bytes.Buffer:
+		return writer, nil
+	}
+	bw := bufio.NewWriterSize(writer, 256<<10)
+	return bw, bw
+}
+
+// acquireOFDXML 从对象池借用XML编码器，目标为*bytes.Buffer时直写以消除二次拷贝
+// 入参: writer 输出流, withHeader 是否写入XML声明头
+// 返回: *ofdXML 编码器
+func acquireOFDXML(writer io.Writer, withHeader bool) *ofdXML {
+	x := ofdXMLPool.Get().(*ofdXML)
+	x.w = writer
+	x.references = nil
+	x.ctx = nil
+	x.err = nil
+	x.attrs = x.attrs[:0]
+	if target, ok := writer.(*bytes.Buffer); ok {
+		x.buf = target
+		x.direct = true
+		if target.Cap() < 4096 {
+			target.Grow(4096)
+		}
+	} else {
+		x.ownedBuf.Reset()
+		if x.ownedBuf.Cap() < 4096 {
+			x.ownedBuf.Grow(4096)
+		}
+		x.buf = &x.ownedBuf
+		x.direct = false
+	}
+	if withHeader {
+		x.buf.WriteString(xml.Header)
+	}
+	return x
+}
+
+// releaseOFDXML 清理引用并将XML编码器归还对象池
+// 入参: x 待归还编码器
+func releaseOFDXML(x *ofdXML) {
+	if x == nil {
+		return
+	}
+	x.w = nil
+	x.buf = nil
+	x.direct = false
+	x.references = nil
+	x.ctx = nil
+	x.err = nil
+	if cap(x.attrs) > 128 {
+		x.attrs = nil
+	} else {
+		clear(x.attrs[:cap(x.attrs)])
+		x.attrs = x.attrs[:0]
+	}
+	if x.ownedBuf.Cap() > 256<<10 {
+		x.ownedBuf = bytes.Buffer{}
+	} else {
+		x.ownedBuf.Reset()
+	}
+	ofdXMLPool.Put(x)
+}
+
 // newOFDXML 创建XML编码器
 // 入参: writer 输出流
 // 返回: *ofdXML 编码器
 func newOFDXML(writer io.Writer) *ofdXML {
 	x := &ofdXML{w: writer}
-	x.buf.Grow(4096)
+	if target, ok := writer.(*bytes.Buffer); ok {
+		x.buf = target
+		x.direct = true
+		if target.Cap() < 4096 {
+			target.Grow(4096)
+		}
+	} else {
+		x.ownedBuf.Grow(4096)
+		x.buf = &x.ownedBuf
+	}
 	x.buf.WriteString(xml.Header)
 	return x
 }
@@ -250,7 +339,8 @@ func encodeOFDXML(encode func(*ofdXML)) ([]byte, error) {
 // 返回: []byte XML数据, error 编码或取消错误
 func encodeOFDXMLContext(ctx context.Context, encode func(*ofdXML)) ([]byte, error) {
 	var data bytes.Buffer
-	x := newOFDXML(&data)
+	x := acquireOFDXML(&data, true)
+	defer releaseOFDXML(x)
 	x.ctx = ctx
 	if !x.checkContext() {
 		return nil, x.err
@@ -778,7 +868,8 @@ func (x *ofdXML) graphicObjects(objects []GraphicObject, blocks []PageBlock) {
 		return
 	}
 	var open []string
-	emitted := make(map[string]bool)
+	var emitted map[string]bool
+	trackEmitted := len(blocks) > 0
 	for _, object := range objects {
 		if x.err != nil {
 			return
@@ -795,7 +886,12 @@ func (x *ofdXML) graphicObjects(objects []GraphicObject, blocks []PageBlock) {
 			var attrs ofdAttrs
 			attrs.add("ID", target[i])
 			x.start("PageBlock", attrs)
-			emitted[target[i]] = true
+			if trackEmitted {
+				if emitted == nil {
+					emitted = make(map[string]bool, len(blocks))
+				}
+				emitted[target[i]] = true
+			}
 		}
 		open = target
 		x.object(object, false)
@@ -803,7 +899,9 @@ func (x *ofdXML) graphicObjects(objects []GraphicObject, blocks []PageBlock) {
 	for range open {
 		x.end("PageBlock")
 	}
-	x.emitEmptyPageBlocks(blocks, emitted)
+	if trackEmitted {
+		x.emitEmptyPageBlocks(blocks, emitted)
+	}
 }
 
 // pageBlock 递归写出结构化PageBlock节点及其内部对象
@@ -944,7 +1042,7 @@ func (x *ofdXML) resources(fonts, images []editorResource, spaces []ColorSpace) 
 
 // flushIfNeeded 当内部缓冲达到阈值时刷写到底层输出流
 func (x *ofdXML) flushIfNeeded() {
-	if x.err == nil && x.buf.Len() >= 16384 {
+	if !x.direct && x.err == nil && x.buf.Len() >= 16384 {
 		_, x.err = x.w.Write(x.buf.Bytes())
 		x.buf.Reset()
 	}
@@ -1128,7 +1226,7 @@ func (x *ofdXML) finish() error {
 	if !x.checkContext() {
 		return x.err
 	}
-	if x.buf.Len() > 0 {
+	if !x.direct && x.buf.Len() > 0 {
 		_, x.err = x.w.Write(x.buf.Bytes())
 		x.buf.Reset()
 	}
@@ -1319,72 +1417,87 @@ func (x *ofdXML) object(object GraphicObject, root bool) {
 		x.color("FillColor", fill)
 		x.color("StrokeColor", stroke)
 		transforms := object.TextObject.CGTransform
-		if len(transforms) > 1 {
-			sorted := true
-			for i := 1; i < len(transforms); i++ {
-				if transforms[i].CodePosition < transforms[i-1].CodePosition {
-					sorted = false
-					break
-				}
-			}
-			if !sorted {
-				transforms = slices.Clone(transforms)
-				slices.SortStableFunc(transforms, func(a, b CGTransform) int {
-					return cmp.Compare(a.CodePosition, b.CodePosition)
-				})
-			}
-		}
-		totalRunes := 0
-		for _, code := range object.TextObject.TextCode {
-			totalRunes += len(textCodeRunes(code.Value))
-		}
-		offset, index := 0, 0
-		for _, code := range object.TextObject.TextCode {
-			if x.err != nil {
-				return
-			}
-			end := offset + len(textCodeRunes(code.Value))
-			for index < len(transforms) && transforms[index].CodePosition < offset {
-				index++
-			}
-			for index < len(transforms) && transforms[index].CodePosition < end {
+		if len(transforms) == 0 {
+			for _, code := range object.TextObject.TextCode {
 				if x.err != nil {
 					return
 				}
-				transform := transforms[index]
-				codeCount := transform.CodeCount
-				if codeCount <= 0 {
-					codeCount = 1
-				}
-				if maxCount := totalRunes - transform.CodePosition; maxCount > 0 && codeCount > maxCount {
-					codeCount = maxCount
-				}
-				glyphCount := transform.GlyphCount
-				if glyphCount <= 0 {
-					if fields := len(strings.Fields(transform.Glyphs)); fields > 0 {
-						glyphCount = fields
-					} else {
-						glyphCount = 1
+				attrs := x.attrs[:0]
+				attrs.add("X", code.X)
+				attrs.add("Y", code.Y)
+				attrs.add("DeltaX", code.DeltaX)
+				attrs.add("DeltaY", code.DeltaY)
+				x.attrs = attrs
+				x.textCode(code.Value, attrs)
+			}
+		} else {
+			if len(transforms) > 1 {
+				sorted := true
+				for i := 1; i < len(transforms); i++ {
+					if transforms[i].CodePosition < transforms[i-1].CodePosition {
+						sorted = false
+						break
 					}
 				}
-				attrs := x.attrs[:0]
-				attrs.add("CodePosition", strconv.Itoa(transform.CodePosition-offset))
-				attrs.add("CodeCount", strconv.Itoa(codeCount))
-				attrs.add("GlyphCount", strconv.Itoa(glyphCount))
-				x.attrs = attrs
-				x.start("CGTransform", attrs)
-				x.text("Glyphs", transform.Glyphs)
-				x.end("CGTransform")
-				index++
+				if !sorted {
+					transforms = slices.Clone(transforms)
+					slices.SortStableFunc(transforms, func(a, b CGTransform) int {
+						return cmp.Compare(a.CodePosition, b.CodePosition)
+					})
+				}
 			}
-			attrs := x.attrs[:0]
-			attrs.add("X", code.X)
-			attrs.add("Y", code.Y)
-			attrs.add("DeltaX", code.DeltaX)
-			attrs.add("DeltaY", code.DeltaY)
-			x.attrs = attrs
-			x.textCode(code.Value, attrs)
-			offset = end
+			totalRunes := 0
+			for _, code := range object.TextObject.TextCode {
+				totalRunes += textCodeRuneCount(code.Value)
+			}
+			offset, index := 0, 0
+			for _, code := range object.TextObject.TextCode {
+				if x.err != nil {
+					return
+				}
+				end := offset + textCodeRuneCount(code.Value)
+				for index < len(transforms) && transforms[index].CodePosition < offset {
+					index++
+				}
+				for index < len(transforms) && transforms[index].CodePosition < end {
+					if x.err != nil {
+						return
+					}
+					transform := transforms[index]
+					codeCount := transform.CodeCount
+					if codeCount <= 0 {
+						codeCount = 1
+					}
+					if maxCount := totalRunes - transform.CodePosition; maxCount > 0 && codeCount > maxCount {
+						codeCount = maxCount
+					}
+					glyphCount := transform.GlyphCount
+					if glyphCount <= 0 {
+						if fields := len(strings.Fields(transform.Glyphs)); fields > 0 {
+							glyphCount = fields
+						} else {
+							glyphCount = 1
+						}
+					}
+					attrs := x.attrs[:0]
+					attrs.add("CodePosition", strconv.Itoa(transform.CodePosition-offset))
+					attrs.add("CodeCount", strconv.Itoa(codeCount))
+					attrs.add("GlyphCount", strconv.Itoa(glyphCount))
+					x.attrs = attrs
+					x.start("CGTransform", attrs)
+					x.text("Glyphs", transform.Glyphs)
+					x.end("CGTransform")
+					index++
+				}
+				attrs := x.attrs[:0]
+				attrs.add("X", code.X)
+				attrs.add("Y", code.Y)
+				attrs.add("DeltaX", code.DeltaX)
+				attrs.add("DeltaY", code.DeltaY)
+				x.attrs = attrs
+				x.textCode(code.Value, attrs)
+				offset = end
+			}
 		}
 	}
 	x.end(tagName)
@@ -1961,10 +2074,23 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 		return 0, err
 	}
 	output := &ofdCountingWriter{writer: writer}
-	archive := zip.NewWriter(output)
+	buffered, bw := wrapBufferedOutput(output)
+	archive := zip.NewWriter(buffered)
+	var compOpts CompressionOptions
+	if e.output != nil {
+		compOpts = e.output.options
+	}
+	configureArchive(archive, compOpts)
+	flushOutput := func(err error) (int64, error) {
+		if err == nil && bw != nil {
+			err = bw.Flush()
+		}
+		return output.count, err
+	}
 	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
 		if len(e.removedPages) == 0 && len(e.origins) == 0 {
-			return e.writeStreamingCompressed(ctx, archive, output, fonts, progress)
+			_, err := e.writeStreamingCompressed(ctx, archive, output, fonts, progress)
+			return flushOutput(err)
 		}
 		parts := make(map[string][]byte)
 		err := e.writeParts(ctx, func(name string, data []byte, _ bool) error {
@@ -1981,31 +2107,54 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 		if err := e.compressResourceParts(parts, nil, removed); err != nil {
 			return 0, err
 		}
+		pipeline := newZipParallelWriter(e, archive, ctx)
+		defer pipeline.close()
 		for _, name := range slices.Sorted(maps.Keys(parts)) {
 			if removed[cleanPackagePath(name)] {
 				continue
 			}
-			if err := e.writeOutputEntry(archive, zip.FileHeader{Name: name, Method: zip.Deflate}, parts[name]); err != nil {
+			header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, parts[name])}
+			if pipeline != nil {
+				if err := pipeline.submitEntry(header, parts[name]); err != nil {
+					return output.count, err
+				}
+			} else if err := e.writeOutputEntry(archive, header, parts[name]); err != nil {
 				return output.count, err
 			}
 		}
+		if pipeline != nil {
+			if err := pipeline.flush(); err != nil {
+				return output.count, err
+			}
+			pipeline.close()
+		}
 		err = archive.Close()
-		return output.count, err
+		return flushOutput(err)
 	}
+	pipeline := newZipParallelWriterAll(e, archive, ctx)
+	defer pipeline.close()
 	err = e.writeParts(ctx, func(name string, data []byte, compressed bool) error {
 		if subset, ok := fonts[name]; ok {
 			data = subset
 		}
 		method := uint16(zip.Deflate)
-		if compressed {
+		if compressed || isPrecompressedOutputData(name, data) {
 			method = zip.Store
 		}
-		return e.writeOutputEntry(archive, zip.FileHeader{Name: name, Method: method}, data)
+		header := zip.FileHeader{Name: name, Method: method}
+		if pipeline != nil {
+			return pipeline.submitEntry(header, data)
+		}
+		return e.writeOutputEntry(archive, header, data)
 	}, progress)
+	if err == nil && pipeline != nil {
+		err = pipeline.flush()
+		pipeline.close()
+	}
 	if err == nil {
 		err = archive.Close()
 	}
-	return output.count, err
+	return flushOutput(err)
 }
 
 // reader 生成内存快照，保存时复用准备进度，预览时不触发回调
@@ -2364,13 +2513,15 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 						} else {
 							pageBuf.Reset()
 						}
-						x := newOFDXML(&pageBuf)
+						x := acquireOFDXML(&pageBuf, true)
 						x.ctx = ctx
 						x.page(page)
-						if err := x.finish(); err != nil {
+						err = x.finish()
+						releaseOFDXML(x)
+						if err != nil {
 							return err
 						}
-						data = pageBuf.Bytes()
+						data = bytes.Clone(pageBuf.Bytes())
 					} else {
 						data, err = encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(page) })
 						if err != nil {
@@ -2409,7 +2560,7 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 			if resource.name == "" || written[resource.name] {
 				continue
 			}
-			if err := write(resource.name, resource.data, resource.image != nil); err != nil {
+			if err := write(resource.name, resource.data, isPrecompressedOutputData(resource.name, resource.data)); err != nil {
 				return err
 			}
 			written[resource.name] = true
@@ -2421,7 +2572,7 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 			if written[resource.name] {
 				continue
 			}
-			if err := write(resource.name, resource.data, mediaUsed); err != nil {
+			if err := write(resource.name, resource.data, isPrecompressedOutputData(resource.name, resource.data)); err != nil {
 				return err
 			}
 			written[resource.name] = true
@@ -2431,7 +2582,7 @@ func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, [
 		if written[name] {
 			continue
 		}
-		if err := write(name, extraParts[name], false); err != nil {
+		if err := write(name, extraParts[name], isPrecompressedOutputData(name, extraParts[name])); err != nil {
 			return err
 		}
 		written[name] = true
@@ -3297,6 +3448,8 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 	}
 	generated := make(map[string]editorGeneratedReferences, len(e.pages))
 	progressCtx := progress.withContext(ctx)
+	pipeline := newZipParallelWriter(e, archive, ctx)
+	defer pipeline.close()
 	var pageBuf bytes.Buffer
 	for i, page := range e.pages {
 		if err := progressCtx.report("pages", i, len(e.pages)); err != nil {
@@ -3309,16 +3462,23 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 			pageBuf.Reset()
 		}
 		scan := &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, name: name, safe: true}
-		x := newOFDXML(&pageBuf)
+		x := acquireOFDXML(&pageBuf, true)
 		x.ctx = ctx
 		x.references = scan
 		x.page(page)
-		if err := x.finish(); err != nil {
+		err = x.finish()
+		releaseOFDXML(x)
+		if err != nil {
 			return output.count, err
 		}
 		data := pageBuf.Bytes()
 		if scan.safe && scan.seen && len(scan.stack) == 0 {
-			if err := e.writeOutputEntry(archive, zip.FileHeader{Name: name, Method: zip.Deflate}, data); err != nil {
+			header := zip.FileHeader{Name: name, Method: zip.Deflate}
+			if pipeline != nil {
+				if err := pipeline.submitEntry(header, bytes.Clone(data)); err != nil {
+					return output.count, err
+				}
+			} else if err := e.writeOutputEntry(archive, header, data); err != nil {
 				return output.count, err
 			}
 			parts[name] = nil
@@ -3345,9 +3505,20 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 		if removed[cleanPackagePath(name)] || parts[name] == nil {
 			continue
 		}
-		if err := e.writeOutputEntry(archive, zip.FileHeader{Name: name, Method: zip.Deflate}, parts[name]); err != nil {
+		header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, parts[name])}
+		if pipeline != nil {
+			if err := pipeline.submitEntry(header, parts[name]); err != nil {
+				return output.count, err
+			}
+		} else if err := e.writeOutputEntry(archive, header, parts[name]); err != nil {
 			return output.count, err
 		}
+	}
+	if pipeline != nil {
+		if err := pipeline.flush(); err != nil {
+			return output.count, err
+		}
+		pipeline.close()
 	}
 	err = archive.Close()
 	return output.count, err

@@ -87,8 +87,9 @@ func (s *editorPageStager) encode(editor *Editor, page PageContent, references *
 		s.compressor.Reset(&data)
 	}
 	output := editorPageEncoding{writer: s.compressor}
-	x := &ofdXML{w: &output, references: references}
-	x.buf.Grow(4096)
+	x := acquireOFDXML(&output, false)
+	defer releaseOFDXML(x)
+	x.references = references
 	if editor.output != nil {
 		x.ctx = editor.output.ctx
 	}
@@ -1279,10 +1280,13 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		return 0, err
 	}
 	output := &ofdCountingWriter{writer: writer}
-	archive := zip.NewWriter(output)
-	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
-		configureArchive(archive, e.output.options)
+	buffered, bw := wrapBufferedOutput(output)
+	archive := zip.NewWriter(buffered)
+	var compOpts CompressionOptions
+	if e.output != nil {
+		compOpts = e.output.options
 	}
+	configureArchive(archive, compOpts)
 	pipeline := newZipParallelWriter(e, archive, ctx)
 	defer pipeline.close()
 	if reader.zip != nil {
@@ -1379,7 +1383,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 						if closeErr != nil {
 							return output.count, closeErr
 						}
-						header := zip.FileHeader{Name: name, Method: zip.Deflate}
+						header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, data)}
 						if pipeline != nil {
 							if err := pipeline.submitEntry(header, data); err != nil {
 								return output.count, err
@@ -1421,11 +1425,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(remaining)) {
-		method := uint16(zip.Store)
-		if !isPrecompressedOutputExt(name) {
-			method = zip.Deflate
-		}
-		header := zip.FileHeader{Name: name, Method: method}
+		header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, remaining[name])}
 		if staged := generated[name].staged; remaining[name] == nil && staged != nil {
 			if pipeline != nil {
 				if err := pipeline.submitStaged(header, staged); err != nil {
@@ -1449,6 +1449,9 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		pipeline.close()
 	}
 	err = archive.Close()
+	if err == nil && bw != nil {
+		err = bw.Flush()
+	}
 	return output.count, err
 }
 

@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"image"
 	"image/jpeg"
 	"math"
@@ -122,7 +123,8 @@ func (s *xpsStreamSession) addImage(ctx context.Context, img image.Image, placed
 	if encoded, ok := img.(*EncodedImage); ok && s.compression.Mode != CompressionLossy && encoded.inner != nil && !encoded.inner.NeedsColorTransform() {
 		raw := encoded.Bytes()
 		if vbW, vbH, direct := xpsRawImageViewbox(raw, w, h); direct {
-			if expImg, rawErr := s.addRawImage(ctx, raw, vbW, vbH); rawErr == nil {
+			digest, _ := encoded.ContentMeta()
+			if expImg, rawErr := s.addRawImageWithDigest(ctx, raw, digest, vbW, vbH); rawErr == nil {
 				return expImg, nil
 			} else if ctx.Err() != nil {
 				return xpsExportImage{}, ctx.Err()
@@ -383,22 +385,73 @@ func xpsTIFFIFDDPI(data []byte) (float64, float64, bool, bool, bool) {
 // 入参: ctx 取消Context, raw 原始编码字节, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
 // 返回: xpsExportImage 图像信息, error 写入错误
 func (s *xpsStreamSession) addRawImage(ctx context.Context, raw []byte, vbW, vbH float64) (xpsExportImage, error) {
-	digest := sha256.Sum256(raw)
-	s.mu.Lock()
-	if existing, ok := s.images[digest]; ok {
-		s.mu.Unlock()
-		return existing, nil
+	return s.addRawImageWithDigest(ctx, raw, [32]byte{}, vbW, vbH)
+}
+
+// addRawImageWithDigest 按哈希分片singleflight去重写入原始图像字节流，避免重复SHA-256与并发重复写
+// 入参: ctx 取消Context, raw 原始编码字节, digest 预计算SHA-256摘要，零值时自动计算, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
+// 返回: xpsExportImage 图像信息, error 写入错误
+func (s *xpsStreamSession) addRawImageWithDigest(ctx context.Context, raw []byte, digest [32]byte, vbW, vbH float64) (xpsExportImage, error) {
+	if digest == ([32]byte{}) {
+		digest = sha256.Sum256(raw)
 	}
-	s.mu.Unlock()
-	uri, err := s.writer.AddImageWithOptions(ctx, raw, &xpsgo.AddImageOptions{Deduplicate: true})
-	if err != nil {
-		return xpsExportImage{}, err
+	shard := &s.imageShards[digest[0]&(xpsStreamShardCount-1)]
+	for {
+		shard.mu.Lock()
+		if existing, ok := shard.entries[digest]; ok {
+			shard.mu.Unlock()
+			return existing, nil
+		}
+		if call, ok := shard.inflight[digest]; ok {
+			shard.mu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return xpsExportImage{}, ctx.Err()
+			}
+			if call.err == nil {
+				return call.entry, nil
+			}
+			if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+				if err := ctx.Err(); err != nil {
+					return xpsExportImage{}, err
+				}
+				continue
+			}
+			return xpsExportImage{}, call.err
+		}
+		call := &xpsImageCall{done: make(chan struct{})}
+		if shard.inflight == nil {
+			shard.inflight = make(map[[32]byte]*xpsImageCall)
+		}
+		shard.inflight[digest] = call
+		shard.mu.Unlock()
+		var entry xpsExportImage
+		var err error
+		func() {
+			defer func() {
+				call.entry, call.err = entry, err
+				shard.mu.Lock()
+				if err == nil && entry.uri != "" {
+					if shard.entries == nil {
+						shard.entries = make(map[[32]byte]xpsExportImage)
+					}
+					shard.entries[digest] = entry
+				}
+				if shard.inflight[digest] == call {
+					delete(shard.inflight, digest)
+				}
+				shard.mu.Unlock()
+				close(call.done)
+			}()
+			var uri string
+			uri, err = s.writer.AddImageWithOptions(ctx, raw, &xpsgo.AddImageOptions{Deduplicate: false})
+			if err == nil {
+				entry = xpsExportImage{uri: uri, viewboxW: vbW, viewboxH: vbH}
+			}
+		}()
+		return entry, err
 	}
-	entry := xpsExportImage{uri: uri, viewboxW: vbW, viewboxH: vbH}
-	s.mu.Lock()
-	s.images[digest] = entry
-	s.mu.Unlock()
-	return entry, nil
 }
 
 // addGoImage 按压缩选项将Go图像编码为PNG或JPEG并去重写入流式写出器

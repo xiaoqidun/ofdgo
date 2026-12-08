@@ -25,6 +25,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -97,8 +98,63 @@ type renderCacheEntry[K comparable, V any] struct {
 // imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
 type imageEffectCacheKey struct{}
 
+// gfxSurfaceCacheKey 区分跨渲染器共享的只读光栅图像Surface缓存
+type gfxSurfaceCacheKey struct{}
+
+// gfxSurfaceCache 管理跨页复用的文档公共与模板图像Surface预算缓存及跨页复现探测
+type gfxSurfaceCache struct {
+	cache *renderCache[image.Image, *gfxgo.Surface]
+	mu    sync.Mutex
+	seen  map[image.Image]struct{}
+}
+
 // clearOnPathCaseChange 标记效果图像缓存受包路径大小写兼容模式影响
 func (imageEffectCacheKey) clearOnPathCaseChange() {}
+
+// clearOnPathCaseChange 标记光栅图像Surface缓存受包路径大小写兼容模式影响
+func (gfxSurfaceCacheKey) clearOnPathCaseChange() {}
+
+// clear 释放共享Surface缓存及已见图像集合
+func (c *gfxSurfaceCache) clear() {
+	if c == nil {
+		return
+	}
+	c.cache.clear()
+	c.mu.Lock()
+	c.seen = nil
+	c.mu.Unlock()
+}
+
+// maxItemBytes 返回允许长期驻留跨页Surface缓存的单张图像字节上限
+// 返回: int 单张上限字节数
+func (c *gfxSurfaceCache) maxItemBytes() int {
+	if c == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.limit / 2
+}
+
+// markAndCheckShared 记录文档公共图像指针并在第二次及以上跨页复现时返回true
+// 入参: key 图像指针键
+// 返回: bool 是否已被跨页复用
+func (c *gfxSurfaceCache) markAndCheckShared(key image.Image) bool {
+	if c == nil || key == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen == nil {
+		c.seen = make(map[image.Image]struct{})
+	}
+	if _, ok := c.seen[key]; ok {
+		return true
+	}
+	if len(c.seen) >= 4096 {
+		clear(c.seen)
+	}
+	c.seen[key] = struct{}{}
+	return false
+}
 
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
 // 入参: options 并行及内存选项
@@ -599,10 +655,28 @@ func (r *Renderer) imageEffectCache() *renderCache[imageEffectKey, image.Image] 
 	return sharedBackendCache[imageEffectKey, image.Image](r, imageEffectCacheKey{}, 32<<20)
 }
 
+// gfxSurfaceCache 获取跨渲染器共享的只读光栅图像Surface缓存
+// 返回: *gfxSurfaceCache 图像Surface预算缓存
+func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
+	if r == nil {
+		return nil
+	}
+	if state, ok := r.sharedBackendStates[gfxSurfaceCacheKey{}]; ok {
+		return state.(*gfxSurfaceCache)
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	cache := &gfxSurfaceCache{cache: newRenderCache[image.Image, *gfxgo.Surface](r.runtime(), 64<<20)}
+	r.sharedBackendStates[gfxSurfaceCacheKey{}] = cache
+	return cache
+}
+
 // forkSharedState 将默认后端的线程安全共享缓存传递给Fork子渲染器
 // 入参: src 源渲染器, dst 目标子渲染器
 func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	dst.sharedBackendStates[svgResourceCacheKey{}] = src.svgImageResources()
 	dst.sharedBackendStates[svgTemplateCacheKey{}] = src.svgTemplateFragments()
 	dst.sharedBackendStates[imageEffectCacheKey{}] = src.imageEffectCache()
+	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = src.gfxSurfaceCache()
 }

@@ -168,6 +168,286 @@ func ParseCmapMappings(data []byte) map[rune]uint16 {
 	return result
 }
 
+// CmapHasOutOfRangeGlyph 无分配快速判断cmap表中是否存在越界字形编号
+// 入参: data cmap表数据, count 字体总字形数
+// 返回: bool 是否可能存在大于等于count的字形编号
+func CmapHasOutOfRangeGlyph(data []byte, count uint16) bool {
+	if len(data) < 4 {
+		return false
+	}
+	numTables := int(binary.BigEndian.Uint16(data[2:4]))
+	for i := range numTables {
+		pos := 4 + i*8
+		if pos+8 > len(data) {
+			break
+		}
+		platformID := binary.BigEndian.Uint16(data[pos : pos+2])
+		if platformID != 0 && platformID != 3 {
+			continue
+		}
+		offset := uint64(binary.BigEndian.Uint32(data[pos+4 : pos+8]))
+		if offset+2 > uint64(len(data)) {
+			continue
+		}
+		sub := data[offset:]
+		switch binary.BigEndian.Uint16(sub[0:2]) {
+		case 0:
+			if len(sub) >= 262 {
+				for c := range 256 {
+					if gid := uint16(sub[6+c]); gid != 0 && gid >= count {
+						return true
+					}
+				}
+			}
+		case 4:
+			if cmapFormat4HasOutOfRange(sub, count) {
+				return true
+			}
+		case 6:
+			if len(sub) >= 10 {
+				entryCount := int(binary.BigEndian.Uint16(sub[8:10]))
+				for j := 0; j < entryCount && 10+j*2+2 <= len(sub); j++ {
+					if gid := binary.BigEndian.Uint16(sub[10+j*2:]); gid != 0 && gid >= count {
+						return true
+					}
+				}
+			}
+		case 12:
+			if len(sub) >= 16 {
+				length := uint64(binary.BigEndian.Uint32(sub[4:8]))
+				nGroups := uint64(binary.BigEndian.Uint32(sub[12:16]))
+				if length >= 16 && length <= uint64(len(sub)) && nGroups <= (length-16)/12 {
+					for j := uint64(0); j < nGroups; j++ {
+						gPos := 16 + int(j)*12
+						startChar := binary.BigEndian.Uint32(sub[gPos:])
+						endChar := binary.BigEndian.Uint32(sub[gPos+4:])
+						startGID := binary.BigEndian.Uint32(sub[gPos+8:])
+						if startChar > endChar || startGID > 65535 || startChar > utf8.MaxRune {
+							continue
+						}
+						last := min(uint64(endChar), uint64(startChar)+65535-uint64(startGID), uint64(utf8.MaxRune))
+						if uint64(startGID)+last-uint64(startChar) < uint64(count) {
+							continue
+						}
+						for c := uint64(startChar); c <= last; c++ {
+							gid := uint64(startGID) + c - uint64(startChar)
+							if gid != 0 && gid >= uint64(count) && utf8.ValidRune(rune(c)) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		case 2, 8, 10, 13:
+			return true
+		}
+	}
+	return false
+}
+
+// cmapFormat4HasOutOfRange 无分配检查Format4子表是否含越界字形编号
+// 入参: data Format4子表数据, count 字体总字形数
+// 返回: bool 是否存在大于等于count的非零字形编号
+func cmapFormat4HasOutOfRange(data []byte, count uint16) bool {
+	if len(data) < 16 {
+		return false
+	}
+	length := int(binary.BigEndian.Uint16(data[2:4]))
+	if length > len(data) {
+		length = len(data)
+	}
+	segCount := int(binary.BigEndian.Uint16(data[6:8]) / 2)
+	endPos := 14
+	startPos := endPos + segCount*2 + 2
+	deltaPos := startPos + segCount*2
+	rangePos := deltaPos + segCount*2
+	if rangePos+segCount*2 > length {
+		return false
+	}
+	for i := 0; i < segCount; i++ {
+		end := binary.BigEndian.Uint16(data[endPos+i*2:])
+		start := binary.BigEndian.Uint16(data[startPos+i*2:])
+		if start == 0xFFFF && end == 0xFFFF {
+			continue
+		}
+		delta := int16(binary.BigEndian.Uint16(data[deltaPos+i*2:]))
+		rangeOffsetPos := rangePos + i*2
+		rangeOffset := binary.BigEndian.Uint16(data[rangeOffsetPos:])
+		for c := start; c <= end; c++ {
+			var gid uint16
+			if rangeOffset == 0 {
+				gid = uint16(int(c) + int(delta))
+			} else {
+				gidPos := rangeOffsetPos + int(rangeOffset) + int(c-start)*2
+				if gidPos+2 > length {
+					continue
+				}
+				gid = binary.BigEndian.Uint16(data[gidPos:])
+				if gid != 0 {
+					gid = uint16(int(gid) + int(delta))
+				}
+			}
+			if gid != 0 && gid >= count {
+				return true
+			}
+			if c == 0xFFFF {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// HasSFNTCmapMapping 快速判断独立SFNT数据是否包含非空的Unicode字符映射表
+// 入参: data 字体数据
+// 返回: bool 是否含有效非空映射
+func HasSFNTCmapMapping(data []byte) bool {
+	if len(data) < 12 || isBareCFFData(data) {
+		return false
+	}
+	numTables := int(binary.BigEndian.Uint16(data[4:6]))
+	if len(data) < 12+numTables*16 {
+		return false
+	}
+	var cmapData []byte
+	for i := range numTables {
+		pos := 12 + i*16
+		if data[pos] == 'c' && data[pos+1] == 'm' && data[pos+2] == 'a' && data[pos+3] == 'p' {
+			off := uint64(binary.BigEndian.Uint32(data[pos+8 : pos+12]))
+			length := uint64(binary.BigEndian.Uint32(data[pos+12 : pos+16]))
+			if off+length > uint64(len(data)) {
+				return false
+			}
+			cmapData = data[int(off) : int(off)+int(length)]
+			break
+		}
+	}
+	return hasCmapMapping(cmapData)
+}
+
+// hasCmapMapping 无分配检查cmap表是否存在至少一条有效的非零字形映射
+// 入参: data cmap表数据
+// 返回: bool 是否含非空映射
+func hasCmapMapping(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	numTables := int(binary.BigEndian.Uint16(data[2:4]))
+	for i := range numTables {
+		pos := 4 + i*8
+		if pos+8 > len(data) {
+			break
+		}
+		platformID := binary.BigEndian.Uint16(data[pos : pos+2])
+		if platformID != 0 && platformID != 3 {
+			continue
+		}
+		offset := uint64(binary.BigEndian.Uint32(data[pos+4 : pos+8]))
+		if offset+2 > uint64(len(data)) {
+			continue
+		}
+		sub := data[offset:]
+		switch binary.BigEndian.Uint16(sub[0:2]) {
+		case 0:
+			if len(sub) >= 262 {
+				for c := range 256 {
+					if sub[6+c] != 0 {
+						return true
+					}
+				}
+			}
+		case 4:
+			if hasCmapFormat4Mapping(sub) {
+				return true
+			}
+		case 6:
+			if len(sub) >= 10 {
+				entryCount := int(binary.BigEndian.Uint16(sub[8:10]))
+				if len(sub) >= 10+entryCount*2 {
+					for j := range entryCount {
+						if binary.BigEndian.Uint16(sub[10+j*2:12+j*2]) != 0 {
+							return true
+						}
+					}
+				}
+			}
+		case 12:
+			if len(sub) >= 16 {
+				length := uint64(binary.BigEndian.Uint32(sub[4:8]))
+				count := uint64(binary.BigEndian.Uint32(sub[12:16]))
+				if length >= 16 && length <= uint64(len(sub)) && count <= (length-16)/12 {
+					for j := range int(count) {
+						off := 16 + j*12
+						first := binary.BigEndian.Uint32(sub[off : off+4])
+						last := binary.BigEndian.Uint32(sub[off+4 : off+8])
+						glyph := binary.BigEndian.Uint32(sub[off+8 : off+12])
+						if format12GroupValidCount(first, last, glyph) > 0 {
+							return true
+						}
+					}
+				}
+			}
+		case 2:
+			if mapping, err := parseCmapFormat2(sub); err == nil && len(mapping) > 0 {
+				return true
+			}
+		case 8, 10, 13:
+			if mapping, err := parseCmapExtended(sub); err == nil && len(mapping) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasCmapFormat4Mapping 无分配判断Format4子表是否包含有效非零字形映射
+// 入参: sub Format4子表数据
+// 返回: bool 是否含非空映射
+func hasCmapFormat4Mapping(sub []byte) bool {
+	if len(sub) < 14 {
+		return false
+	}
+	segCount := int(binary.BigEndian.Uint16(sub[6:8])) / 2
+	endOff := 14
+	startOff := endOff + segCount*2 + 2
+	deltaOff := startOff + segCount*2
+	rangeOff := deltaOff + segCount*2
+	if len(sub) < rangeOff+segCount*2 {
+		return false
+	}
+	for i := range segCount {
+		end := binary.BigEndian.Uint16(sub[endOff+i*2 : endOff+i*2+2])
+		start := binary.BigEndian.Uint16(sub[startOff+i*2 : startOff+i*2+2])
+		if start == 0xFFFF && end == 0xFFFF || start > end {
+			continue
+		}
+		delta := binary.BigEndian.Uint16(sub[deltaOff+i*2 : deltaOff+i*2+2])
+		ro := binary.BigEndian.Uint16(sub[rangeOff+i*2 : rangeOff+i*2+2])
+		for c := uint32(start); c <= uint32(end); c++ {
+			if c >= 0xD800 && c <= 0xDFFF {
+				continue
+			}
+			var gid uint16
+			if ro == 0 {
+				gid = uint16(c) + delta
+			} else {
+				addr := rangeOff + i*2 + int(ro) + int(c-uint32(start))*2
+				if addr+2 > len(sub) {
+					break
+				}
+				gid = binary.BigEndian.Uint16(sub[addr : addr+2])
+				if gid != 0 {
+					gid += delta
+				}
+			}
+			if gid != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ReverseCmap 从OpenType cmap表构建字形编号到Unicode码点的反查表
 // 入参: data cmap表数据
 // 返回: map[uint16]rune 字形编号到Unicode字符的映射

@@ -49,10 +49,10 @@ type FontFile struct {
 
 // FontFS 缓存字体数据及名称索引的只读文件系统
 type FontFS struct {
-	files      map[string][]byte
-	loaders    map[string]*lazyFontEntry
-	names      []string
-	candidates []basefont.FileCandidate
+	files   map[string][]byte
+	loaders map[string]*lazyFontEntry
+	names   []string
+	index   *basefont.FileIndex
 }
 
 // lazyFontEntry 按需加载单个字体文件并缓存非取消与非超时结果
@@ -125,7 +125,7 @@ func NewLazyFontFS(names []string, load func(string) ([]byte, error)) *FontFS {
 		fsys.loaders[name] = &lazyFontEntry{original: original, loader: load}
 	}
 	sort.Strings(fsys.names)
-	fsys.candidates = basefont.FileCandidates(fsys.names, path.Base)
+	fsys.index = basefont.BuildFileIndex(basefont.FileCandidates(fsys.names, path.Base))
 	return fsys
 }
 
@@ -151,10 +151,11 @@ func buildFontFS(fonts []FontFile, clone bool) *FontFS {
 		}
 	}
 	sort.Strings(fsys.names)
-	fsys.candidates = basefont.FileCandidates(fsys.names, path.Base)
-	for i, file := range fsys.candidates {
-		fsys.candidates = basefont.AppendFileNames(fsys.candidates, i, basefont.FileNames(bytes.NewReader(fsys.files[file.Name])))
+	candidates := basefont.FileCandidates(fsys.names, path.Base)
+	for i, file := range candidates {
+		candidates = basefont.AppendFileNames(candidates, i, basefont.FileNames(bytes.NewReader(fsys.files[file.Name])))
 	}
+	fsys.index = basefont.BuildFileIndex(candidates)
 	return fsys
 }
 
@@ -293,7 +294,7 @@ func (fsys *FontFS) MatchStyle(bold, italic bool, names ...string) (string, bool
 		return "", false
 	}
 	if len(names) > 0 {
-		if matches := basefont.FileMatches(fsys.candidates, names, bold, italic); len(matches) > 0 {
+		if matches := fsys.index.Matches(names, bold, italic); len(matches) > 0 {
 			return matches[0].Name, true
 		}
 	}
@@ -316,16 +317,16 @@ func (r *Reader) MatchFontFiles(files []string, ids ...string) ([]string, error)
 			fonts = append(fonts, Font{ID: id})
 		}
 	}
-	candidates := basefont.FileCandidates(files, path.Base)
+	index := basefont.BuildFileIndex(basefont.FileCandidates(files, path.Base))
 	names := make([]string, 0, len(fonts))
 	seen := make(map[string]bool)
 	for _, font := range fonts {
 		if font.FontFile != "" {
 			continue
 		}
-		matches := basefont.FileMatches(candidates, []string{font.FontName, font.FamilyName}, font.Bold, font.Italic)
+		matches := index.Matches([]string{font.FontName, font.FamilyName}, font.Bold, font.Italic)
 		if len(matches) == 0 {
-			matches = basefont.FileMatches(candidates, nil, font.Bold, font.Italic)
+			matches = index.Matches(nil, font.Bold, font.Italic)
 		}
 		if len(matches) > 0 {
 			name := matches[0].Name
@@ -457,7 +458,7 @@ func (i fontFileInfo) Sys() any {
 // 入参: bold 是否粗体, italic 是否斜体
 // 返回: []string 字体文件列表
 func (fsys *FontFS) fallbackFonts(bold, italic bool) []string {
-	if matches := basefont.FileMatches(fsys.candidates, nil, bold, italic); len(matches) > 0 {
+	if matches := fsys.index.Matches(nil, bold, italic); len(matches) > 0 {
 		return basefont.FileMatchNames(matches)
 	}
 	if len(fsys.names) > 0 {

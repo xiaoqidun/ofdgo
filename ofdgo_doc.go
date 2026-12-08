@@ -905,7 +905,18 @@ func (pages *Pages) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 			return d.Skip()
 		}
 		var page Page
-		if err := d.DecodeElement(&page, &node); err != nil {
+		for _, attr := range node.Attr {
+			if attr.Name.Space != "" {
+				continue
+			}
+			switch attr.Name.Local {
+			case "ID":
+				page.ID = attr.Value
+			case "BaseLoc":
+				page.BaseLoc = attr.Value
+			}
+		}
+		if err := d.Skip(); err != nil {
 			return err
 		}
 		pages.Page = append(pages.Page, page)

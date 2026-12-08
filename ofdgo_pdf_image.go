@@ -455,7 +455,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 						data, encodeErr = source.JPEGFileContext(p.ctx)
 					}
 					if encodeErr == nil && len(data) == 0 && !source.ImageMask && p.compression.Mode != CompressionLossy {
-						data, encodeErr = codecpdf.EncodeCMYKTIFF(p.ctx, source)
+						data, encodeErr = codecpdf.EncodeCMYKTIFFWithReader(p.ctx, p.reader, source)
 					}
 				}
 				if encodeErr == nil && len(data) == 0 {
@@ -517,7 +517,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 		if optimized {
 			p.editor.markOptimizedImage(id, p.compression)
 		}
-		if cacheable {
+		if cacheable && !p.ephemeral {
 			p.imageContents.put(contentKey, pdfImageContent{source: source, id: id}, len(source.Stream.Data)+65536)
 		}
 	}

@@ -59,10 +59,11 @@ type xpsPositionedGlyph struct {
 	mmY  float64
 }
 
-// xpsPositionedCluster 保存单个字形簇的真实原文及关联定位字形列表
+// xpsPositionedCluster 保存单个字形簇的真实原文及在连续定位切片中的区间索引
 type xpsPositionedCluster struct {
-	text   string
-	glyphs []xpsPositionedGlyph
+	text  string
+	start int
+	end   int
 }
 
 // renderPage 遍历单页OFD语义并生成原生XPS页面元素树
@@ -1066,7 +1067,7 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 			}
 		}
 	}
-	prepared, err := r.renderer.PrepareFont(object.Font)
+	prepared, err := r.renderer.prepareFontNative(object.Font)
 	if err != nil {
 		return err
 	}
@@ -1204,6 +1205,22 @@ func cleanGlyphText(s string) string {
 	return b.String()
 }
 
+// reverseCmapTable 惰性解析并并发安全缓存字体GID到Unicode的反向映射表
+// 入参: metrics 字体度量, data 原始SFNT字体字节
+// 返回: map[uint16]rune 反向映射表
+func (f *xpsExportFont) reverseCmapTable(metrics FontMetrics, data []byte) map[uint16]rune {
+	f.reverseOnce.Do(func() {
+		if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
+			f.reverseCmap = basefont.ReverseCmap(sfnt.Tables["cmap"])
+			return
+		}
+		if tables, err := basefont.FileTables(data, 0); err == nil {
+			f.reverseCmap = basefont.ReverseCmap(tables["cmap"])
+		}
+	})
+	return f.reverseCmap
+}
+
 // xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
 // 入参: boundsCache 单工作Goroutine字形包围盒缓存, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
 // 返回: bool 是否需要输出裁剪容器
@@ -1211,15 +1228,16 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geomet
 	if clip == nil {
 		return false
 	}
-	if fauxBold > 0 {
-		return true
-	}
 	rect, ok := geometryRectangleBounds(*clip)
 	if !ok {
 		return true
 	}
 	if prepared == nil || metrics == nil || len(glyphs) == 0 {
 		return true
+	}
+	boldPad := 0.0
+	if fauxBold > 0 {
+		boldPad = sizeMM * fauxBold * 2
 	}
 	const tol = 1e-4
 	minX, minY := rect.X-tol, rect.Y-tol
@@ -1272,6 +1290,12 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geomet
 			if lb == (Box{}) {
 				continue
 			}
+			if boldPad > 0 {
+				lb.X -= boldPad
+				lb.Y -= boldPad
+				lb.W += boldPad * 2
+				lb.H += boldPad * 2
+			}
 			box := gm.TransformBox(lb)
 			box.X += g.mmX
 			box.Y += g.mmY
@@ -1296,6 +1320,12 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geomet
 		lb, err := geometry.Bounds(outlines[i])
 		if err != nil {
 			return true
+		}
+		if boldPad > 0 {
+			lb.X -= boldPad
+			lb.Y -= boldPad
+			lb.W += boldPad * 2
+			lb.H += boldPad * 2
 		}
 		box := gm.TransformBox(lb)
 		box.X += g.mmX
@@ -1385,6 +1415,11 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	}
 	var elements []xpsgo.Element
 	var allGlyphs []xpsPositionedGlyph
+	var textsBuf []string
+	var localXsBuf []float64
+	var clustersBuf []xpsgo.GlyphBuildCluster
+	var itemsBuf []xpsgo.GlyphBuildItem
+	var runBuf []xpsPositionedCluster
 	sameRun := func(prev, cur xpsPositionedGlyph) bool {
 		dx, dy := cur.xpsX-prev.xpsX, cur.xpsY-prev.xpsY
 		if hasLin {
@@ -1398,41 +1433,58 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		}
 		totalGlyphs := 0
 		hasAnyText := false
-		texts := make([]string, len(run))
+		if cap(textsBuf) < len(run) {
+			textsBuf = make([]string, len(run))
+		} else {
+			textsBuf = textsBuf[:len(run)]
+		}
 		for i, cl := range run {
-			totalGlyphs += len(cl.glyphs)
-			texts[i] = cleanGlyphText(cl.text)
-			if texts[i] != "" {
+			totalGlyphs += cl.end - cl.start
+			textsBuf[i] = cleanGlyphText(cl.text)
+			if textsBuf[i] != "" {
 				hasAnyText = true
 			}
 		}
 		if totalGlyphs == 0 {
 			return true
 		}
-		first := run[0].glyphs[0]
+		first := allGlyphs[run[0].start]
 		origin := xpsgo.Point{X: first.xpsX, Y: first.xpsY}
-		localXs := make([]float64, 0, totalGlyphs)
+		if cap(localXsBuf) < totalGlyphs {
+			localXsBuf = make([]float64, 0, totalGlyphs)
+		} else {
+			localXsBuf = localXsBuf[:0]
+		}
 		for _, cl := range run {
-			for _, g := range cl.glyphs {
+			for _, g := range allGlyphs[cl.start:cl.end] {
 				dx, dy := g.xpsX-origin.X, g.xpsY-origin.Y
 				if hasLin {
 					dx = invLin.A*dx + invLin.C*dy
 				}
-				localXs = append(localXs, dx)
+				localXsBuf = append(localXsBuf, dx)
 			}
 		}
-		clusters := make([]xpsgo.GlyphBuildCluster, len(run))
+		if cap(clustersBuf) < len(run) {
+			clustersBuf = make([]xpsgo.GlyphBuildCluster, len(run))
+		} else {
+			clustersBuf = clustersBuf[:len(run)]
+		}
+		if cap(itemsBuf) < totalGlyphs {
+			itemsBuf = make([]xpsgo.GlyphBuildItem, totalGlyphs)
+		} else {
+			itemsBuf = itemsBuf[:totalGlyphs]
+		}
 		gIdx := 0
 		for ci, cl := range run {
-			txt := texts[ci]
+			txt := textsBuf[ci]
 			if hasAnyText && txt == "" {
 				txt = " "
 			}
-			items := make([]xpsgo.GlyphBuildItem, len(cl.glyphs))
-			for gi, g := range cl.glyphs {
+			itemStart := gIdx
+			for _, g := range allGlyphs[cl.start:cl.end] {
 				item := xpsgo.GlyphBuildItem{GlyphID: g.gid}
 				if gIdx+1 < totalGlyphs {
-					adv := (localXs[gIdx+1] - localXs[gIdx]) * 100.0 / emSizeXPS
+					adv := (localXsBuf[gIdx+1] - localXsBuf[gIdx]) * 100.0 / emSizeXPS
 					if !finite(adv) || adv < -1e-4 {
 						return false
 					}
@@ -1442,10 +1494,10 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 					item.AdvanceWidth = adv
 					item.HasAdvanceWidth = true
 				}
-				items[gi] = item
+				itemsBuf[gIdx] = item
 				gIdx++
 			}
-			clusters[ci] = xpsgo.GlyphBuildCluster{Text: txt, Glyphs: items}
+			clustersBuf[ci] = xpsgo.GlyphBuildCluster{Text: txt, Glyphs: itemsBuf[itemStart:gIdx]}
 		}
 		opts := &xpsgo.GlyphsBuildOptions{
 			Fill:                    xpsgo.SolidBrush(unpremultiplyRGBA(fillRGBA)),
@@ -1461,7 +1513,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			opts.RenderTransform = &mat
 		}
 		gb := xpsgo.NewGlyphsBuilder(exportedFont.uri, exportedFont.resource, emSizeXPS)
-		glyphsElem, err := gb.BuildClusters(pr.ctx, clusters, emitOrigin, opts)
+		glyphsElem, err := gb.BuildClusters(pr.ctx, clustersBuf, emitOrigin, opts)
 		if err != nil || glyphsElem == nil {
 			if pr.ctx.Err() != nil {
 				pr.session.recordErr(pr.ctx.Err())
@@ -1471,10 +1523,10 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		elements = append(elements, glyphsElem)
 		return true
 	}
-	resolveGlyph := func(glyph textGlyph, pos Point) (xpsPositionedGlyph, bool) {
+	resolveGlyph := func(glyph textGlyph, pos Point) (int, bool) {
 		gid, resolved := xpsResolveGlyphID(metrics, numGlyphs, glyph)
 		if !resolved {
-			return xpsPositionedGlyph{}, false
+			return -1, false
 		}
 		px, py := matrix.Transform(pos.X, pos.Y)
 		pg := xpsPositionedGlyph{
@@ -1484,24 +1536,15 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			mmX:  px,
 			mmY:  py,
 		}
+		idx := len(allGlyphs)
 		allGlyphs = append(allGlyphs, pg)
-		return pg, true
+		return idx, true
 	}
-	var reverseCmap map[uint16]rune
-	reverseLoaded := false
 	lookupCmapRune := func(gid uint16) string {
 		if gid == 0 {
 			return ""
 		}
-		if !reverseLoaded {
-			reverseLoaded = true
-			if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
-				reverseCmap = basefont.ReverseCmap(sfnt.Tables["cmap"])
-			} else if tables, err := basefont.FileTables(prepared.Data, 0); err == nil {
-				reverseCmap = basefont.ReverseCmap(tables["cmap"])
-			}
-		}
-		if ch, ok := reverseCmap[gid]; ok && !isPackedGlyphRune(ch) {
+		if ch, ok := exportedFont.reverseCmapTable(metrics, prepared.Data)[gid]; ok && !isPackedGlyphRune(ch) {
 			return string(ch)
 		}
 		return ""
@@ -1510,51 +1553,52 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	for _, tc := range obj.TextCode {
 		runes := textCodeRunes(tc.Value)
 		positioner := NewTextPositioner(tc, obj.ReadDirection)
-		var run []xpsPositionedCluster
+		run := runBuf[:0]
 		var lastGlyph xpsPositionedGlyph
 		hasLast := false
 		pushSegment := func(seg xpsPositionedCluster) bool {
-			if len(seg.glyphs) == 0 {
+			if seg.end <= seg.start {
 				return true
 			}
-			if hasLast && (!sameRun(lastGlyph, seg.glyphs[0]) || !sameRun(run[0].glyphs[0], seg.glyphs[0])) {
+			firstGlyph := allGlyphs[seg.start]
+			if hasLast && (!sameRun(lastGlyph, firstGlyph) || !sameRun(allGlyphs[run[0].start], firstGlyph)) {
 				if !flushRun(run) {
 					return false
 				}
 				run = run[:0]
 			}
 			run = append(run, seg)
-			lastGlyph = seg.glyphs[len(seg.glyphs)-1]
+			lastGlyph = allGlyphs[seg.end-1]
 			hasLast = true
 			return true
 		}
-		pushCluster := func(cl xpsPositionedCluster) bool {
-			if len(cl.glyphs) == 0 {
+		pushCluster := func(text string, startIdx, endIdx int) bool {
+			if endIdx <= startIdx {
 				return true
 			}
-			start := 0
-			for k := 1; k < len(cl.glyphs); k++ {
-				if !sameRun(cl.glyphs[k-1], cl.glyphs[k]) {
+			segStart := startIdx
+			for k := startIdx + 1; k < endIdx; k++ {
+				if !sameRun(allGlyphs[k-1], allGlyphs[k]) {
 					segText := ""
-					if start == 0 {
-						segText = cl.text
+					if segStart == startIdx {
+						segText = text
 					}
-					if !pushSegment(xpsPositionedCluster{text: segText, glyphs: cl.glyphs[start:k]}) {
+					if !pushSegment(xpsPositionedCluster{text: segText, start: segStart, end: k}) {
 						return false
 					}
-					start = k
+					segStart = k
 				}
 			}
 			segText := ""
-			if start == 0 {
-				segText = cl.text
+			if segStart == startIdx {
+				segText = text
 			}
-			return pushSegment(xpsPositionedCluster{text: segText, glyphs: cl.glyphs[start:]})
+			return pushSegment(xpsPositionedCluster{text: segText, start: segStart, end: endIdx})
 		}
 		if tc.Index != "" {
 			glyphs := pr.renderer.parseIndexGlyphs(tc.Index, fontID)
 			for i, glyph := range glyphs {
-				pg, ok := resolveGlyph(glyph, positioner.Next())
+				idx, ok := resolveGlyph(glyph, positioner.Next())
 				if !ok {
 					return false
 				}
@@ -1564,9 +1608,9 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 				} else if cleaned := cleanGlyphText(glyph.Text); cleaned != "" {
 					txt = cleaned
 				} else {
-					txt = lookupCmapRune(pg.gid)
+					txt = lookupCmapRune(allGlyphs[idx].gid)
 				}
-				if !pushCluster(xpsPositionedCluster{text: txt, glyphs: []xpsPositionedGlyph{pg}}) {
+				if !pushCluster(txt, idx, idx+1) {
 					return false
 				}
 			}
@@ -1576,24 +1620,22 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 					chunk := runes[i : i+tr.CodeCount]
 					if len(chunk) == len(tr.Glyphs) {
 						for k, g := range tr.Glyphs {
-							pg, resolved := resolveGlyph(g, positioner.Next())
+							idx, resolved := resolveGlyph(g, positioner.Next())
 							if !resolved {
 								return false
 							}
-							if !pushCluster(xpsPositionedCluster{text: string(chunk[k]), glyphs: []xpsPositionedGlyph{pg}}) {
+							if !pushCluster(string(chunk[k]), idx, idx+1) {
 								return false
 							}
 						}
 					} else {
-						pgs := make([]xpsPositionedGlyph, len(tr.Glyphs))
-						for k, g := range tr.Glyphs {
-							pg, resolved := resolveGlyph(g, positioner.Next())
-							if !resolved {
+						startIdx := len(allGlyphs)
+						for _, g := range tr.Glyphs {
+							if _, resolved := resolveGlyph(g, positioner.Next()); !resolved {
 								return false
 							}
-							pgs[k] = pg
 						}
-						if !pushCluster(xpsPositionedCluster{text: string(chunk), glyphs: pgs}) {
+						if !pushCluster(string(chunk), startIdx, len(allGlyphs)) {
 							return false
 						}
 					}
@@ -1601,11 +1643,11 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 					continue
 				}
 				g := textGlyph{Text: string(runes[i]), GlyphID: -1}
-				pg, resolved := resolveGlyph(g, positioner.Next())
+				idx, resolved := resolveGlyph(g, positioner.Next())
 				if !resolved {
 					return false
 				}
-				if !pushCluster(xpsPositionedCluster{text: string(runes[i]), glyphs: []xpsPositionedGlyph{pg}}) {
+				if !pushCluster(string(runes[i]), idx, idx+1) {
 					return false
 				}
 				i++
@@ -1614,6 +1656,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		if !flushRun(run) {
 			return false
 		}
+		runBuf = run
 		codePos += len(runes)
 	}
 	if len(elements) == 0 {
@@ -1646,7 +1689,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	return true
 }
 
-// registerSFNTData 按内容哈希去重注册原始SFNT字体数据为延迟子集化混淆字体
+// registerSFNTData 按内容哈希分片singleflight去重注册原始SFNT字体数据为延迟子集化混淆字体
 // 入参: ctx 取消Context, data SFNT字体字节, key 可选预计算SHA-256摘要
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
 func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, key [32]byte) (*xpsExportFont, bool) {
@@ -1660,43 +1703,78 @@ func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, ke
 	if key == ([32]byte{}) {
 		key = sha256.Sum256(data)
 	}
-	s.mu.Lock()
-	if existing, ok := s.fonts[key]; ok {
-		s.mu.Unlock()
-		return existing, existing != nil
-	}
-	s.mu.Unlock()
-	parsed, err := xpsgo.ParseFontResource(ctx, data, 0)
-	if err != nil || parsed == nil {
-		if ctx.Err() != nil {
-			s.recordErr(ctx.Err())
+	shard := &s.fontShards[key[0]&(xpsStreamShardCount-1)]
+	for {
+		shard.mu.Lock()
+		if existing, ok := shard.entries[key]; ok {
+			shard.mu.Unlock()
+			return existing, existing != nil
 		}
-		return nil, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if existing, ok := s.fonts[key]; ok {
-		return existing, existing != nil
-	}
-	obfuscate := true
-	uri, err := s.writer.RegisterDeferredFont(ctx, data, &xpsgo.AddFontOptions{
-		Obfuscate: &obfuscate,
-	})
-	if err != nil {
-		if ctx.Err() != nil {
-			s.recordErr(ctx.Err())
-			return nil, false
+		if call, ok := shard.inflight[key]; ok {
+			shard.mu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				s.recordErr(ctx.Err())
+				return nil, false
+			}
+			if call.canceled && ctx.Err() == nil {
+				continue
+			}
+			return call.entry, call.ok
 		}
-		if errors.Is(err, xpsgo.ErrRestricted) || errors.Is(err, xpsgo.ErrUnsupported) {
-			s.fonts[key] = nil
-			return nil, false
+		call := &xpsFontCall{done: make(chan struct{})}
+		if shard.inflight == nil {
+			shard.inflight = make(map[[32]byte]*xpsFontCall)
 		}
-		s.recordErr(err)
-		return nil, false
+		shard.inflight[key] = call
+		shard.mu.Unlock()
+		var entry *xpsExportFont
+		cacheNeg := false
+		canceled := false
+		func() {
+			defer func() {
+				call.entry, call.ok, call.canceled = entry, entry != nil, canceled
+				shard.mu.Lock()
+				if entry != nil || cacheNeg {
+					if shard.entries == nil {
+						shard.entries = make(map[[32]byte]*xpsExportFont)
+					}
+					shard.entries[key] = entry
+				}
+				if shard.inflight[key] == call {
+					delete(shard.inflight, key)
+				}
+				shard.mu.Unlock()
+				close(call.done)
+			}()
+			parsed, err := xpsgo.ParseFontResource(ctx, data, 0)
+			if err != nil || parsed == nil {
+				if ctx.Err() != nil {
+					canceled = true
+					s.recordErr(ctx.Err())
+				}
+				return
+			}
+			obfuscate := true
+			uri, regErr := s.writer.RegisterDeferredFont(ctx, data, &xpsgo.AddFontOptions{
+				Obfuscate: &obfuscate,
+			})
+			if regErr != nil {
+				if ctx.Err() != nil {
+					canceled = true
+					s.recordErr(ctx.Err())
+				} else if errors.Is(regErr, xpsgo.ErrRestricted) || errors.Is(regErr, xpsgo.ErrUnsupported) {
+					cacheNeg = true
+				} else {
+					s.recordErr(regErr)
+				}
+				return
+			}
+			entry = &xpsExportFont{uri: uri, resource: parsed}
+		}()
+		return entry, entry != nil
 	}
-	entry := &xpsExportFont{uri: uri, resource: parsed}
-	s.fonts[key] = entry
-	return entry, true
 }
 
 // xpsCapFromString 将OFD线帽字符串映射为XPS LineCap

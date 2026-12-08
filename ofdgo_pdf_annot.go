@@ -28,6 +28,14 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pdfPreparedAnnotation 保存工作Goroutine预处理的批注外观及结构树绑定，待主Goroutine映射资源标识后提交
+type pdfPreparedAnnotation struct {
+	annotation      Annotation
+	contentBindings []pdfStructureBinding
+	annotRef        pdfgo.Reference
+	hasStructParent bool
+}
+
 // pdfAnnotationType 将具有静态外观的PDF注解类别对应到OFD注解类别
 // 入参: subtype PDF注解类别
 // 返回: string OFD注解类别，空字符串表示需单独处理
@@ -468,7 +476,9 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 	stamp.objects = nil
 	stamp.report = ImportReport{}
 	stamp.resetWarnings()
-	stamp.compositeCache = nil
+	stamp.collectAnnotations = false
+	stamp.preparedAnnotations = nil
+	stamp.compositeCache = p.compositingCache().forAnnotation()
 	stamp.compositeNodes = p.compositeNodes[:len(p.compositeNodes):len(p.compositeNodes)]
 	if !skipAppearance {
 		stamp.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
@@ -607,25 +617,42 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		}
 		converted.Parameters.Parameter = append(converted.Parameters.Parameter, AnnotationParameter{Name: "PDF.M", Value: modified})
 	}
-	_, objectIDs, data, err := p.editor.prepareAnnotationWithIDs(p.page, converted)
-	if err != nil {
-		return fmt.Errorf("PDF annotation: %w", err)
-	}
-	var binding pdfStructureObjectBinding
-	if p.structureBindings != nil {
-		binding.content, err = stamp.objects.structureBindings(ctx)
+	if p.collectAnnotations {
+		var contentBindings []pdfStructureBinding
+		if p.structureBindings != nil {
+			contentBindings, err = stamp.objects.structureBindings(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		hasStructParent := p.structureBindings != nil && annotation.Reference != (pdfgo.Reference{}) && annotation.Dictionary["StructParent"] != nil
+		p.preparedAnnotations = append(p.preparedAnnotations, pdfPreparedAnnotation{
+			annotation:      converted,
+			contentBindings: contentBindings,
+			annotRef:        annotation.Reference,
+			hasStructParent: hasStructParent,
+		})
+	} else {
+		_, objectIDs, data, err := p.editor.prepareAnnotationWithIDs(p.page, converted)
 		if err != nil {
-			return err
+			return fmt.Errorf("PDF annotation: %w", err)
 		}
-		if annotation.Reference != (pdfgo.Reference{}) && annotation.Dictionary["StructParent"] != nil {
-			binding.source = pdfStructureObject{reader: p.reader, page: page.Reference, object: annotation.Reference}
+		var binding pdfStructureObjectBinding
+		if p.structureBindings != nil {
+			binding.content, err = stamp.objects.structureBindings(ctx)
+			if err != nil {
+				return err
+			}
+			if annotation.Reference != (pdfgo.Reference{}) && annotation.Dictionary["StructParent"] != nil {
+				binding.source = pdfStructureObject{reader: p.reader, page: page.Reference, object: annotation.Reference}
+			}
 		}
+		if binding.source.object != (pdfgo.Reference{}) || len(binding.content) != 0 {
+			binding.ids = objectIDs
+			p.annotationBindings = append(p.annotationBindings, binding)
+		}
+		p.annotationData = append(p.annotationData, bytes.TrimPrefix(data, []byte(xml.Header))...)
 	}
-	if binding.source.object != (pdfgo.Reference{}) || len(binding.content) != 0 {
-		binding.ids = objectIDs
-		p.annotationBindings = append(p.annotationBindings, binding)
-	}
-	p.annotationData = append(p.annotationData, bytes.TrimPrefix(data, []byte(xml.Header))...)
 	if !paintFailed {
 		p.mergeAnnotationStamp(&stamp)
 		if flags&(2|32) == 0 && !invisible {
@@ -759,6 +786,15 @@ func (p *pdfImporter) mergeAnnotationStamp(stamp *pdfImporter) {
 	if p.symbolFonts == nil {
 		p.symbolFonts = stamp.symbolFonts
 	}
+	if p.externalFonts == nil {
+		p.externalFonts = stamp.externalFonts
+	}
+	if p.compositeCache != nil && stamp.compositeCache != nil {
+		if p.compositeCache.linearMeshes == nil {
+			p.compositeCache.linearMeshes = stamp.compositeCache.linearMeshes
+		}
+		p.compositeCache.transfers = stamp.compositeCache.transfers
+	}
 	if p.fontWarnings == nil {
 		p.fontWarnings = stamp.fontWarnings
 	}
@@ -819,5 +855,12 @@ func (p *pdfImporter) mergeAnnotationStamp(stamp *pdfImporter) {
 	}
 	if p.isolatedGroupImages == nil {
 		p.isolatedGroupImages = stamp.isolatedGroupImages
+	}
+	if len(stamp.formRecords) != 0 {
+		if p.formRecords == nil {
+			p.formRecords = stamp.formRecords
+		} else {
+			maps.Copy(p.formRecords, stamp.formRecords)
+		}
 	}
 }

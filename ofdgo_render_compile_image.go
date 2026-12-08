@@ -97,21 +97,15 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 			return err
 		}
 	} else {
-		img, err := c.renderer.imageObjectResource(object)
-		if err != nil {
-			return err
-		}
-		mask, err := c.renderer.imageObjectMask(object, img)
-		if err != nil {
-			return err
-		}
-		img, err = imageWithEffectsCompat(c.renderer.pageContext, img, mask, imgAlpha, c.renderer.compatibility.RelaxImageMask, c.renderer.renderingStamp && c.renderer.compatibility.TransparentStampBackground)
+		img, _, _, err := c.renderer.imageObjectWithEffects(object, imgAlpha)
 		if err != nil {
 			return err
 		}
 		bounds := img.Bounds()
 		placed := matrix.Multiply(Matrix{a: 1 / float64(bounds.Dx()), d: 1 / float64(bounds.Dy())}).Multiply(TranslationMatrix(-float64(bounds.Min.X), -float64(bounds.Min.Y)))
-		if err := c.addImage(img, placed, clip, object.interpolate); err != nil {
+		pagePrivate := c.renderer.isPageLocalImageObject(object)
+		shared := c.renderer.renderingTemplate || (!pagePrivate && int64(bounds.Dx())*int64(bounds.Dy())*4 < transientImageSurfaceThreshold)
+		if err := c.addImageWithLocality(img, placed, clip, object.interpolate, shared, pagePrivate); err != nil {
 			return err
 		}
 	}
@@ -127,11 +121,37 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 	return nil
 }
 
+// isPageLocalImageObject 判断图像对象是否由当前页面局部资源声明且非模板页资源
+// 入参: object 图像对象
+// 返回: bool 是否为页面私有图像资源
+func (r *Renderer) isPageLocalImageObject(object ImageObject) bool {
+	if r == nil || r.renderingTemplate || len(r.pageResources) == 0 {
+		return false
+	}
+	id := object.ResourceID
+	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) && (r.printing || r.dpi >= 300) {
+		id = object.Substitution
+	}
+	for i := len(r.pageResources) - 1; i >= 0; i-- {
+		if p, ok := r.pageResources[i].resPaths.get(id); ok && p != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // addImage 保留图像资源、插值开关与页面坐标裁剪，延迟像素采样
 // 入参: img 图像, matrix 像素到页面矩阵, clip 页面裁剪, interpolate 可选插值开关
 // 返回: error 裁剪转换错误
 func (c *semanticCompiler) addImage(img image.Image, matrix Matrix, clip *GeometryPath, interpolate *bool) error {
-	command := RasterCommand{Image: img, Interpolate: interpolate, Transform: RasterMatrix(matrix.Values())}
+	return c.addImageWithLocality(img, matrix, clip, interpolate, false, false)
+}
+
+// addImageWithLocality 保留图像资源与跨页复用标记，指导光栅层在池化临时解码与共享Surface缓存间分流
+// 入参: img 图像, matrix 像素到页面矩阵, clip 页面裁剪, interpolate 可选插值开关, shared 是否明确跨页共享, pagePrivate 是否页面私有资源
+// 返回: error 裁剪转换错误
+func (c *semanticCompiler) addImageWithLocality(img image.Image, matrix Matrix, clip *GeometryPath, interpolate *bool, shared, pagePrivate bool) error {
+	command := RasterCommand{Image: img, Interpolate: interpolate, Transform: RasterMatrix(matrix.Values()), imageShared: shared, imagePagePrivate: pagePrivate}
 	if clip != nil {
 		if box, ok := geometryRectangleBounds(*clip); ok {
 			bounds := img.Bounds()
@@ -306,5 +326,5 @@ func (c *semanticCompiler) stampImage(img image.Image, stamp Stamp) error {
 	}
 	bounds := img.Bounds()
 	matrix := TranslationMatrix(box.X, box.Y).Multiply(Matrix{a: box.W / float64(bounds.Dx()), d: box.H / float64(bounds.Dy())}).Multiply(TranslationMatrix(-float64(bounds.Min.X), -float64(bounds.Min.Y)))
-	return c.addImage(img, matrix, clip, nil)
+	return c.addImageWithLocality(img, matrix, clip, nil, true, false)
 }

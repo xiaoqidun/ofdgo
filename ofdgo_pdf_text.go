@@ -35,8 +35,39 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// pdfGSUBVertCache 按字体字节摘要缓存只读的OpenType竖排替换映射表
-var pdfGSUBVertCache sync.Map
+// pdfBoundedTableCache 按字体摘要有界缓存只读OpenType映射表，避免长期运行进程内存无界增长
+type pdfBoundedTableCache[V any] struct {
+	mu    sync.RWMutex
+	limit int
+	items map[[32]byte]V
+}
+
+// get 查询缓存映射表
+// 入参: key 字体字节摘要
+// 返回: V 缓存值, bool 是否命中
+func (c *pdfBoundedTableCache[V]) get(key [32]byte) (V, bool) {
+	c.mu.RLock()
+	v, ok := c.items[key]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+// put 写入只读映射表，达到容量上限时重置以维持有界内存
+// 入参: key 字体字节摘要, value 只读映射表
+func (c *pdfBoundedTableCache[V]) put(key [32]byte, value V) {
+	c.mu.Lock()
+	if c.items == nil || len(c.items) >= c.limit {
+		c.items = make(map[[32]byte]V)
+	}
+	c.items[key] = value
+	c.mu.Unlock()
+}
+
+// pdfGSUBVertCache 按字体字节摘要有界缓存只读的OpenType竖排替换映射表
+var pdfGSUBVertCache = pdfBoundedTableCache[map[uint16]uint16]{limit: 512}
+
+// pdfExternalCIDCmapCache 按字体字节摘要有界缓存只读的GID到Unicode反向映射表
+var pdfExternalCIDCmapCache = pdfBoundedTableCache[map[uint16]rune]{limit: 512}
 
 // pdfImportedFont 保存单次导入共用的字体资源、度量及源字形映射，不保存文档标识
 type pdfImportedFont struct {
@@ -53,6 +84,12 @@ type pdfImportedFont struct {
 type pdfGlyphOutlineKey struct {
 	gid  uint16
 	size uint64
+}
+
+// pdfSharedSourceKey 区分跨工作Goroutine按只读PDF源字体指针索引的解析条目
+type pdfSharedSourceKey struct {
+	source *pdfgo.Font
+	strict bool
 }
 
 // pdfSharedFontKey 区分跨工作Goroutine共享的源字体字节、类型、编码映射、名称与严格模式
@@ -76,10 +113,63 @@ type pdfSharedFontEntry struct {
 	err              error
 }
 
-// pdfSharedFontCache 跨并行工作Goroutine共享内嵌字体清洗、封装与解析结果
+// pdfExternalFontKey 区分规范化的非内嵌外部字体特征及精确匹配模式
+type pdfExternalFontKey struct {
+	fontName   string
+	familyName string
+	charset    string
+	bold       bool
+	italic     bool
+	exact      bool
+}
+
+// pdfSharedExternalFontEntry 保存导入级并发共享的外部字体度量、映射表与只读字形轮廓缓存
+type pdfSharedExternalFontEntry struct {
+	done          chan struct{}
+	metrics       FontMetrics
+	vert          map[uint16]uint16
+	gidToRune     map[uint16]rune
+	missing       bool
+	outlinesMu    sync.Mutex
+	glyphOutlines map[pdfGlyphOutlineKey]GeometryPath
+}
+
+// cachedGlyphOutline 按字形编号与毫米字号复用外部字体的只读字形轮廓
+// 入参: outline 轮廓提供方, gid 字形编号, size 毫米字号
+// 返回: GeometryPath 字形轮廓, error 提取错误
+func (e *pdfSharedExternalFontEntry) cachedGlyphOutline(outline FontOutlines, gid uint16, size float64) (GeometryPath, error) {
+	if e == nil {
+		return outline.GlyphOutline(gid, size)
+	}
+	key := pdfGlyphOutlineKey{gid: gid, size: math.Float64bits(size)}
+	e.outlinesMu.Lock()
+	if cached, ok := e.glyphOutlines[key]; ok {
+		e.outlinesMu.Unlock()
+		return cached, nil
+	}
+	e.outlinesMu.Unlock()
+	path, err := outline.GlyphOutline(gid, size)
+	if err != nil {
+		return nil, err
+	}
+	e.outlinesMu.Lock()
+	if e.glyphOutlines == nil {
+		e.glyphOutlines = make(map[pdfGlyphOutlineKey]GeometryPath)
+	}
+	if len(e.glyphOutlines) < 2048 {
+		e.glyphOutlines[key] = path
+	}
+	e.outlinesMu.Unlock()
+	return path, nil
+}
+
+// pdfSharedFontCache 跨并行工作Goroutine共享内嵌字体与外部字体解析结果
 type pdfSharedFontCache struct {
-	mu      sync.Mutex
-	entries map[pdfSharedFontKey]*pdfSharedFontEntry
+	mu       sync.Mutex
+	bySource map[pdfSharedSourceKey]*pdfSharedFontEntry
+	entries  map[pdfSharedFontKey]*pdfSharedFontEntry
+	extMu    sync.Mutex
+	external map[pdfExternalFontKey]*pdfSharedExternalFontEntry
 }
 
 // pdfFontProgramKey 区分字体封装内容及交给资源后端的来源名称
@@ -178,7 +268,39 @@ func (f *pdfImportedFont) cachedGlyphOutline(outline FontOutlines, gid uint16, s
 // newPDFSharedFontCache 创建跨工作Goroutine字体解析缓存
 // 返回: *pdfSharedFontCache 并发安全的字体缓存
 func newPDFSharedFontCache() *pdfSharedFontCache {
-	return &pdfSharedFontCache{entries: make(map[pdfSharedFontKey]*pdfSharedFontEntry)}
+	return &pdfSharedFontCache{
+		bySource: make(map[pdfSharedSourceKey]*pdfSharedFontEntry),
+		entries:  make(map[pdfSharedFontKey]*pdfSharedFontEntry),
+		external: make(map[pdfExternalFontKey]*pdfSharedExternalFontEntry),
+	}
+}
+
+// acquireExternal 获取或占位指定规范特征的外部字体解析条目
+// 入参: key 规范化外部字体特征键
+// 返回: *pdfSharedExternalFontEntry 共享条目, bool 是否由当前调用方负责解析
+func (c *pdfSharedFontCache) acquireExternal(key pdfExternalFontKey) (*pdfSharedExternalFontEntry, bool) {
+	c.extMu.Lock()
+	if c.external == nil {
+		c.external = make(map[pdfExternalFontKey]*pdfSharedExternalFontEntry)
+	}
+	if entry, ok := c.external[key]; ok {
+		c.extMu.Unlock()
+		return entry, false
+	}
+	entry := &pdfSharedExternalFontEntry{done: make(chan struct{})}
+	c.external[key] = entry
+	c.extMu.Unlock()
+	return entry, true
+}
+
+// finishExternal 完成共享外部字体条目解析并唤醒等待方
+// 入参: entry 占位条目, metrics 字体度量, vert 竖排替换表, gidToRune 反向字形映射, missing 是否缺失
+func (c *pdfSharedFontCache) finishExternal(entry *pdfSharedExternalFontEntry, metrics FontMetrics, vert map[uint16]uint16, gidToRune map[uint16]rune, missing bool) {
+	entry.metrics = metrics
+	entry.vert = vert
+	entry.gidToRune = gidToRune
+	entry.missing = missing
+	close(entry.done)
 }
 
 // canShareImportedFont 判断当前后端组合是否支持跨工作Goroutine共享只读字体实例
@@ -1094,6 +1216,172 @@ func (r *pdfTextReplacements) clear(nodes []pdfCompositeNode) {
 	}
 }
 
+// lookupExternalFont 按资源标识在当前及父级编辑器中定位非内嵌字体定义
+// 入参: id 字体资源标识
+// 返回: *Font 外部字体定义，未找到返回nil
+func (p *pdfImporter) lookupExternalFont(id string) *Font {
+	if external, ok := p.externalFonts[id]; ok {
+		return external
+	}
+	if p.editor != nil {
+		for _, resource := range p.editor.resources {
+			if resource.font != nil && resource.font.ID == id {
+				if p.externalFonts == nil {
+					p.externalFonts = make(map[string]*Font)
+				}
+				p.externalFonts[id] = resource.font
+				return resource.font
+			}
+		}
+	}
+	for _, owner := range p.resourceOwners {
+		for _, resource := range owner.resources {
+			if resource.font != nil && resource.font.ID == id {
+				if p.externalFonts == nil {
+					p.externalFonts = make(map[string]*Font)
+				}
+				p.externalFonts[id] = resource.font
+				return resource.font
+			}
+		}
+	}
+	return nil
+}
+
+// pdfParseExternalCIDCmap 解析OpenType字体cmap表的确定性GID到Unicode反向映射
+// 入参: data 字体原始字节
+// 返回: map[uint16]rune GID到Unicode反向映射表
+func pdfParseExternalCIDCmap(data []byte) map[uint16]rune {
+	tbls, tblErr := basefont.FileTables(data, 0)
+	if tblErr != nil || len(tbls["cmap"]) == 0 {
+		return nil
+	}
+	cmap := basefont.ParseCmapMappings(tbls["cmap"])
+	gidToRune := make(map[uint16]rune, len(cmap))
+	for r, gid := range cmap {
+		if gid == 0 || r == 0 {
+			continue
+		}
+		prev, exists := gidToRune[gid]
+		if !exists || pdfPreferMappedRune(r, prev) {
+			gidToRune[gid] = r
+		}
+	}
+	return gidToRune
+}
+
+// resolveExternalFontEntry 按规范字体特征解析并跨导入上下文共享外部字体度量与映射表
+// 入参: external 外部字体定义, exact 是否要求精确同名匹配
+// 返回: *pdfSharedExternalFontEntry 解析结果条目
+func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfSharedExternalFontEntry {
+	if external == nil || p.editor == nil || p.editor.backends.Fonts == nil {
+		return &pdfSharedExternalFontEntry{missing: true}
+	}
+	key := pdfExternalFontKey{
+		fontName:   strings.TrimSpace(external.FontName),
+		familyName: strings.TrimSpace(external.FamilyName),
+		charset:    strings.TrimSpace(external.Charset),
+		bold:       external.Bold,
+		italic:     external.Italic,
+		exact:      exact,
+	}
+	if key.familyName == "" {
+		key.familyName = key.fontName
+	}
+	useShared := p.sharedFonts != nil && canShareImportedFont(p.editor.backends)
+	var sharedEntry *pdfSharedExternalFontEntry
+	sharedOwner := false
+	if useShared {
+		sharedEntry, sharedOwner = p.sharedFonts.acquireExternal(key)
+		if !sharedOwner {
+			if p.ctx != nil {
+				select {
+				case <-sharedEntry.done:
+					return sharedEntry
+				case <-p.ctx.Done():
+					return &pdfSharedExternalFontEntry{missing: true}
+				}
+			}
+			<-sharedEntry.done
+			return sharedEntry
+		}
+	}
+	finished := false
+	defer func() {
+		if sharedOwner && !finished {
+			p.sharedFonts.finishExternal(sharedEntry, nil, nil, nil, true)
+		}
+	}()
+	finish := func(metrics FontMetrics, vert map[uint16]uint16, gidToRune map[uint16]rune, missing bool) *pdfSharedExternalFontEntry {
+		if sharedOwner {
+			finished = true
+			p.sharedFonts.finishExternal(sharedEntry, metrics, vert, gidToRune, missing)
+			return sharedEntry
+		}
+		return &pdfSharedExternalFontEntry{metrics: metrics, vert: vert, gidToRune: gidToRune, missing: missing}
+	}
+	resolveID := external.ID
+	if resolveID == "" {
+		resolveID = "ext"
+	}
+	reader := &Reader{doc: &Document{}, fontResourcesRead: true, fontCache: map[string]*Font{resolveID: external}}
+	resolved, err := p.editor.newRenderer(reader).ResolveFont(resolveID, exact)
+	if err != nil || len(resolved.Data) == 0 {
+		return finish(nil, nil, nil, true)
+	}
+	metrics, err := p.editor.backends.Fonts.OpenFont(resolved.Data)
+	if err != nil {
+		return finish(nil, nil, nil, true)
+	}
+	digest := sha256.Sum256(resolved.Data)
+	var vert map[uint16]uint16
+	var gidToRune map[uint16]rune
+	if exact {
+		if cached, ok := pdfExternalCIDCmapCache.get(digest); ok {
+			gidToRune = cached
+		} else {
+			gidToRune = pdfParseExternalCIDCmap(resolved.Data)
+			pdfExternalCIDCmapCache.put(digest, gidToRune)
+		}
+	} else {
+		if cached, ok := pdfGSUBVertCache.get(digest); ok {
+			vert = cached
+		} else {
+			vert = pdfParseGSUBVertical(resolved.Data)
+			pdfGSUBVertCache.put(digest, vert)
+		}
+	}
+	return finish(metrics, vert, gidToRune, false)
+}
+
+// fallbackExternalFontByPDF 按PDF源字体特征解析外部字体条目，无需向编辑器注册临时资源
+// 入参: font 源PDF字体, exact 是否精确同名匹配
+// 返回: *pdfSharedExternalFontEntry 共享外部字体条目, *Font 规范化外部字体定义, error 描述符错误
+func (p *pdfImporter) fallbackExternalFontByPDF(font *pdfgo.Font, exact bool) (*pdfSharedExternalFontEntry, *Font, error) {
+	if font == nil {
+		return nil, nil, nil
+	}
+	if id := p.fontIDs[font]; id != "" {
+		if external := p.lookupExternalFont(id); external != nil {
+			return p.resolveExternalFontEntry(external, exact), external, nil
+		}
+	}
+	family, bold, italic, err := p.externalFontDescriptor(font)
+	if err != nil {
+		return nil, nil, err
+	}
+	name := strings.TrimSpace(font.Name)
+	if name == "" {
+		return nil, nil, nil
+	}
+	family = strings.TrimSpace(family)
+	if family == "" {
+		family = name
+	}
+	external := &Font{ID: "ext", FontName: name, FamilyName: family, Bold: bold, Italic: italic}
+	return p.resolveExternalFontEntry(external, exact), external, nil
+}
+
 // fallbackExternalFont 解析非内嵌字体实际渲染所用的系统回退字体度量及竖排替换映射
 // 入参: id 字体资源标识
 // 返回: FontMetrics 回退字体度量, map[uint16]uint16 竖排替换表
@@ -1108,39 +1396,20 @@ func (p *pdfImporter) fallbackExternalFont(id string) (FontMetrics, map[uint16]u
 		}
 		return cached, nil
 	}
-	var external *Font
-	for _, resource := range p.editor.resources {
-		if resource.font != nil && resource.font.ID == id {
-			external = resource.font
-			break
-		}
-	}
+	external := p.lookupExternalFont(id)
 	if external == nil {
 		return nil, nil
 	}
-	reader := &Reader{doc: &Document{}, fontResourcesRead: true, fontCache: map[string]*Font{id: external}}
-	resolved, err := p.editor.newRenderer(reader).ResolveFont(id, false)
-	if err != nil || len(resolved.Data) == 0 {
+	entry := p.resolveExternalFontEntry(external, false)
+	if entry == nil || entry.missing || entry.metrics == nil {
 		return nil, nil
-	}
-	metrics, err := p.editor.backends.Fonts.OpenFont(resolved.Data)
-	if err != nil {
-		return nil, nil
-	}
-	digest := sha256.Sum256(resolved.Data)
-	var vert map[uint16]uint16
-	if raw, ok := pdfGSUBVertCache.Load(digest); ok {
-		vert, _ = raw.(map[uint16]uint16)
-	} else {
-		vert = pdfParseGSUBVertical(resolved.Data)
-		pdfGSUBVertCache.Store(digest, vert)
 	}
 	if p.editor.fontMetrics == nil {
 		p.editor.fontMetrics = make(map[string]FontMetrics)
 	}
-	p.editor.fontMetrics[cacheKey] = metrics
-	p.editor.fontMetrics[cacheKey+":v"] = pdfFallbackVertHolder{vert: vert}
-	return metrics, vert
+	p.editor.fontMetrics[cacheKey] = entry.metrics
+	p.editor.fontMetrics[cacheKey+":v"] = pdfFallbackVertHolder{vert: entry.vert}
+	return entry.metrics, entry.vert
 }
 
 // pdfIsPrivateUseRune 判断Unicode码点是否位于私用区，反向映射优先选用标准码点
@@ -1182,44 +1451,19 @@ func (p *pdfImporter) exactExternalCIDFont(id string) (FontMetrics, map[uint16]r
 		p.editor.fontMetrics[cacheKey] = pdfExactCIDFontHolder{missing: true}
 		return nil, nil
 	}
-	var external *Font
-	for _, resource := range p.editor.resources {
-		if resource.font != nil && resource.font.ID == id {
-			external = resource.font
-			break
-		}
-	}
+	external := p.lookupExternalFont(id)
 	if external == nil {
 		return storeMissing()
 	}
-	reader := &Reader{doc: &Document{}, fontResourcesRead: true, fontCache: map[string]*Font{id: external}}
-	resolved, err := p.editor.newRenderer(reader).ResolveFont(id, true)
-	if err != nil || len(resolved.Data) == 0 {
+	entry := p.resolveExternalFontEntry(external, true)
+	if entry == nil || entry.missing || entry.metrics == nil {
 		return storeMissing()
-	}
-	metrics, err := p.editor.backends.Fonts.OpenFont(resolved.Data)
-	if err != nil {
-		return storeMissing()
-	}
-	var gidToRune map[uint16]rune
-	if tbls, tblErr := basefont.FileTables(resolved.Data, 0); tblErr == nil && len(tbls["cmap"]) > 0 {
-		cmap := basefont.ParseCmapMappings(tbls["cmap"])
-		gidToRune = make(map[uint16]rune, len(cmap))
-		for r, gid := range cmap {
-			if gid == 0 || r == 0 {
-				continue
-			}
-			prev, exists := gidToRune[gid]
-			if !exists || pdfPreferMappedRune(r, prev) {
-				gidToRune[gid] = r
-			}
-		}
 	}
 	if p.editor.fontMetrics == nil {
 		p.editor.fontMetrics = make(map[string]FontMetrics)
 	}
-	p.editor.fontMetrics[cacheKey] = pdfExactCIDFontHolder{FontMetrics: metrics, gidToRune: gidToRune}
-	return metrics, gidToRune
+	p.editor.fontMetrics[cacheKey] = pdfExactCIDFontHolder{FontMetrics: entry.metrics, gidToRune: entry.gidToRune}
+	return entry.metrics, entry.gidToRune
 }
 
 // pdfMissingWidthFallbackAdvance 计算缺Widths非内嵌简单字体的回退千分之一字宽
@@ -1430,6 +1674,16 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				return descErr
 			}
 			id, err = p.editor.addExternalFont(font.Name, family, "", bold, italic)
+			if err == nil {
+				if p.externalFonts == nil {
+					p.externalFonts = make(map[string]*Font)
+				}
+				if len(p.editor.resources) > 0 {
+					if last := p.editor.resources[len(p.editor.resources)-1]; last.font != nil && last.font.ID == id {
+						p.externalFonts[id] = last.font
+					}
+				}
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("PDF font %s resource: %w", font.Name, err)
@@ -1729,7 +1983,11 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 	}
 	if needOutline && !embedded && outline == nil {
-		if resolved, err := p.editor.editorFont(id); err == nil {
+		resolved, _ := p.exactExternalCIDFont(id)
+		if resolved == nil && p.editor.source != nil {
+			resolved, _ = p.editor.editorFont(id)
+		}
+		if resolved != nil {
 			if provider, ok := resolved.(FontOutlines); ok {
 				metrics, outline = resolved, provider
 				for _, glyph := range mark.Glyphs {
@@ -2150,6 +2408,176 @@ func (p *pdfImporter) degenerateText(mark pdfgo.TextMark) error {
 	return nil
 }
 
+// resolveDirectTextOutlines 在内置字体后端下直接提取文本图元的缓存字形轮廓与坐标变换
+// 入参: mark 文本图元, stroke 是否用于描边
+// 返回: []GeometryPath 原始毫米字形轮廓, []pdfgo.Matrix 各字形到PDF坐标系的变换, bool 是否命中快路, error 字体解析错误
+func (p *pdfImporter) resolveDirectTextOutlines(mark pdfgo.TextMark, stroke bool) ([]GeometryPath, []pdfgo.Matrix, bool, error) {
+	font := mark.Font
+	if font == nil || font.Subtype == "Type3" || mark.Size == 0 || mark.HorizontalScale == 0 || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
+		return nil, nil, false, nil
+	}
+	if p.editor == nil || !canShareImportedFont(p.editor.backends) {
+		return nil, nil, false, nil
+	}
+	if mark.Size < 0 || mark.HorizontalScale < 0 {
+		x, y := math.Copysign(1, mark.Size*mark.HorizontalScale), math.Copysign(1, mark.Size)
+		mark.Matrix = mark.Matrix.Mul(pdfgo.Matrix{x, 0, 0, y, 0, 0})
+		mark.Size, mark.HorizontalScale = math.Abs(mark.Size), math.Abs(mark.HorizontalScale)
+		positions := make([]pdfgo.Point, len(mark.Positions))
+		for i, pos := range mark.Positions {
+			positions[i] = pdfgo.Point{X: pos.X * x, Y: pos.Y * y}
+		}
+		mark.Positions = positions
+	}
+	const unit = 25.4 / 72
+	sizeMM := mark.Size * unit
+	embedded := len(font.Program) != 0
+	var imported *pdfImportedFont
+	var extEntry *pdfSharedExternalFontEntry
+	var metrics FontMetrics
+	var outline FontOutlines
+	reused, symbol := false, false
+	if embedded {
+		if font.ProgramType != "FontFile" && font.ProgramType != "FontFile2" && font.ProgramType != "OpenType" && font.ProgramType != "Type1C" && font.ProgramType != "CIDFontType0C" {
+			return nil, nil, false, nil
+		}
+		var err error
+		imported, err = p.importedFont(font)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if imported == nil || imported.repairLimit != 0 {
+			return nil, nil, false, nil
+		}
+		var ok bool
+		metrics = imported.metrics
+		outline, ok = metrics.(FontOutlines)
+		if !ok || outline == nil {
+			return nil, nil, false, nil
+		}
+	} else {
+		imported = p.embeddedTextFont(font, mark.Glyphs)
+		if imported == nil {
+			var err error
+			imported, err = p.symbolFont(font)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			symbol = imported != nil
+		}
+		if imported != nil {
+			reused, embedded = true, true
+			metrics = imported.metrics
+			var ok bool
+			outline, ok = metrics.(FontOutlines)
+			if !ok || outline == nil {
+				return nil, nil, false, nil
+			}
+		} else {
+			if font.Vertical || font.MissingWidths || font.Recovered {
+				return nil, nil, false, nil
+			}
+			if font.Subtype == "Type0" {
+				for _, g := range mark.Glyphs {
+					if g.Text == "" && g.Name != ".notdef" {
+						return nil, nil, false, nil
+					}
+				}
+			}
+			entry, external, err := p.fallbackExternalFontByPDF(font, stroke)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if entry == nil || entry.missing || entry.metrics == nil || external == nil || external.Bold || external.Italic {
+				return nil, nil, false, nil
+			}
+			if font.Dictionary != nil && font.Dictionary["Widths"] != nil {
+				if _, changed := pdfSimpleFontWidthScales(font, mark.Glyphs, entry.metrics); changed {
+					return nil, nil, false, nil
+				}
+			}
+			var ok bool
+			metrics = entry.metrics
+			outline, ok = metrics.(FontOutlines)
+			if !ok || outline == nil {
+				return nil, nil, false, nil
+			}
+			extEntry = entry
+		}
+	}
+	diagnostics, hasDiag := outline.(FontGlyphDiagnostics)
+	outlines := make([]GeometryPath, 0, len(mark.Glyphs))
+	transforms := make([]pdfgo.Matrix, 0, len(mark.Glyphs))
+	for i, glyph := range mark.Glyphs {
+		if err := p.ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
+		var gid uint16
+		if embedded {
+			if reused {
+				if symbol {
+					gid = imported.type1Glyphs[glyph.Name]
+				} else {
+					if utf8.RuneCountInString(glyph.Text) != 1 {
+						return nil, nil, false, nil
+					}
+					char, _ := utf8.DecodeRuneInString(glyph.Text)
+					gid = metrics.GlyphIndex(char)
+				}
+			} else if font.ProgramType == "FontFile" {
+				gid = imported.type1Glyphs[glyph.Name]
+			} else if glyph.HasID {
+				gid = glyph.ID
+			} else {
+				if glyph.Name == ".notdef" {
+					gid = 0
+				} else {
+					if utf8.RuneCountInString(glyph.Text) != 1 {
+						return nil, nil, false, nil
+					}
+					char, _ := utf8.DecodeRuneInString(glyph.Text)
+					gid = metrics.GlyphIndex(char)
+					if gid == 0 && char != 0 {
+						return nil, nil, false, nil
+					}
+				}
+			}
+			if gid >= metrics.NumGlyphs() {
+				return nil, nil, false, nil
+			}
+		} else {
+			if glyph.Name == ".notdef" || glyph.HasID || utf8.RuneCountInString(glyph.Text) != 1 {
+				return nil, nil, false, nil
+			}
+			char, _ := utf8.DecodeRuneInString(glyph.Text)
+			gid = metrics.GlyphIndex(char)
+			if gid == 0 && char != 0 {
+				return nil, nil, false, nil
+			}
+		}
+		if hasDiag && diagnostics.GlyphWarning(gid) != nil {
+			return nil, nil, false, nil
+		}
+		var gPath GeometryPath
+		var err error
+		if embedded && imported != nil {
+			gPath, err = imported.cachedGlyphOutline(outline, gid, sizeMM)
+		} else {
+			gPath, err = extEntry.cachedGlyphOutline(outline, gid, sizeMM)
+		}
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if len(gPath) == 0 {
+			continue
+		}
+		origin := mark.Positions[i]
+		outlines = append(outlines, gPath)
+		transforms = append(transforms, mark.Matrix.Mul(pdfgo.Matrix{mark.HorizontalScale / unit, 0, 0, -1 / unit, origin.X, origin.Y}))
+	}
+	return outlines, transforms, true, nil
+}
+
 // disjointText 检查实际字形轮廓是否互不相交，允许无重叠挖空文字直接保留
 // 入参: node 隐式文字组
 // 返回: bool 是否互不相交, error 轮廓编译错误
@@ -2161,6 +2589,16 @@ func (p *pdfImporter) disjointText(node pdfCompositeNode) (bool, error) {
 	geometry, err := p.renderer.Geometry()
 	if err != nil {
 		return false, err
+	}
+	defaultGeom := false
+	switch geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		defaultGeom = true
+	}
+	defaultComp := false
+	switch p.editor.Backends().Compiler.(type) {
+	case DefaultBackend, *DefaultBackend, OFDCompiler, *OFDCompiler:
+		defaultComp = true
 	}
 	var inverse pdfgo.Matrix
 	var boxes []Box
@@ -2179,42 +2617,120 @@ func (p *pdfImporter) disjointText(node pdfCompositeNode) (bool, error) {
 				return false, nil
 			}
 		}
-		scene, _, err := p.compileGroup(func(local *pdfImporter) error {
-			if child.group != nil {
-				return child.coverage(local, false)
-			}
-			_, fill, stroke := child.style()
-			if fill {
-				if err := child.coverage(local, false); err != nil {
-					return err
+		var box Box
+		fast := false
+		if defaultGeom && defaultComp && child.group == nil && child.text != nil {
+			style, fill, stroke := child.style()
+			if fill && !stroke && len(style.Clips) == 0 {
+				outlines, transforms, handled, err := p.resolveDirectTextOutlines(*child.text, false)
+				if err != nil {
+					return false, err
+				}
+				if handled {
+					fast = true
+					for i, gPath := range outlines {
+						pageMat := p.matrix.Mul(transforms[i])
+						pagePath, err := geometry.Transform(gPath, MatrixFromValues([6]float64(pageMat)))
+						if err != nil {
+							return false, err
+						}
+						pageBounds, err := geometry.Bounds(pagePath)
+						if err != nil {
+							return false, err
+						}
+						if pageBounds.W <= 0 || pageBounds.H <= 0 || pageBounds.X >= p.pageWidth || pageBounds.Y >= p.pageHeight || pageBounds.X+pageBounds.W <= 0 || pageBounds.Y+pageBounds.H <= 0 {
+							continue
+						}
+						textPath, err := geometry.Transform(pagePath, MatrixFromValues([6]float64(inverse)))
+						if err != nil {
+							return false, err
+						}
+						bounds, err := geometry.Bounds(textPath)
+						if err != nil {
+							return false, err
+						}
+						box = unionTextBox(box, bounds)
+					}
 				}
 			}
-			if stroke {
-				return child.coverage(local, true)
+			if !fast && (fill || stroke) {
+				var scenes []*RasterPage
+				covOK := true
+				for _, doStroke := range [2]bool{false, true} {
+					if doStroke && !stroke || !doStroke && !fill {
+						continue
+					}
+					cov, err := p.compileCoverage(child, doStroke)
+					if err != nil {
+						return false, err
+					}
+					if cov.clip != nil {
+						covOK = false
+						break
+					}
+					if cov.scene != nil {
+						scenes = append(scenes, cov.scene)
+					}
+				}
+				if covOK {
+					fast = true
+					for _, scene := range scenes {
+						for _, command := range scene.Commands {
+							path, err := rasterCommandGeometry(geometry, command)
+							if err != nil {
+								return false, err
+							}
+							path, err = geometry.Transform(path, MatrixFromValues([6]float64(inverse)))
+							if err != nil {
+								return false, err
+							}
+							bounds, err := geometry.Bounds(path)
+							if err != nil {
+								return false, err
+							}
+							box = unionTextBox(box, bounds)
+						}
+					}
+				}
 			}
-			return nil
-		})
-		if err != nil {
-			return false, err
 		}
-		if scene == nil {
-			continue
-		}
-		var box Box
-		for _, command := range scene.Commands {
-			path, err := rasterCommandGeometry(geometry, command)
+		if !fast {
+			scene, _, err := p.compileGroup(func(local *pdfImporter) error {
+				if child.group != nil {
+					return child.coverage(local, false)
+				}
+				_, fill, stroke := child.style()
+				if fill {
+					if err := child.coverage(local, false); err != nil {
+						return err
+					}
+				}
+				if stroke {
+					return child.coverage(local, true)
+				}
+				return nil
+			})
 			if err != nil {
 				return false, err
 			}
-			path, err = geometry.Transform(path, MatrixFromValues([6]float64(inverse)))
-			if err != nil {
-				return false, err
+			if scene == nil {
+				continue
 			}
-			bounds, err := geometry.Bounds(path)
-			if err != nil {
-				return false, err
+			for _, command := range scene.Commands {
+				path, err := rasterCommandGeometry(geometry, command)
+				if err != nil {
+					return false, err
+				}
+				path, err = geometry.Transform(path, MatrixFromValues([6]float64(inverse)))
+				if err != nil {
+					return false, err
+				}
+				bounds, err := geometry.Bounds(path)
+				if err != nil {
+					return false, err
+				}
+				box = unionTextBox(box, bounds)
 			}
-			box = unionTextBox(box, bounds)
 		}
 		if box.W <= 0 || box.H <= 0 {
 			continue
@@ -2298,6 +2814,8 @@ func (p *pdfImporter) embeddedTextFont(source *pdfgo.Font, glyphs []pdfgo.Glyph)
 	if matched == nil {
 		return nil
 	}
+	boundsProvider, hasBounds := matched.metrics.(FontGlyphBounds)
+	outlineProvider, hasOutline := matched.metrics.(FontOutlines)
 	for _, glyph := range glyphs {
 		if glyph.Name == ".notdef" || utf8.RuneCountInString(glyph.Text) != 1 {
 			return nil
@@ -2306,6 +2824,19 @@ func (p *pdfImporter) embeddedTextFont(source *pdfgo.Font, glyphs []pdfgo.Glyph)
 		id := matched.metrics.GlyphIndex(char)
 		if id == 0 || id >= matched.metrics.NumGlyphs() || matched.repairLimit != 0 && id >= matched.repairLimit {
 			return nil
+		}
+		if !unicode.IsSpace(char) {
+			if hasBounds {
+				gb, err := boundsProvider.GlyphBounds(id, 1000)
+				if err != nil || gb.W <= 0 && gb.H <= 0 {
+					return nil
+				}
+			} else if hasOutline {
+				path, err := matched.cachedGlyphOutline(outlineProvider, id, 1000)
+				if err != nil || len(path) == 0 {
+					return nil
+				}
+			}
 		}
 	}
 	return matched
@@ -2318,23 +2849,40 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	if cached := p.fonts[source]; cached != nil {
 		return cached, nil
 	}
+	reuseShared := func(existing *pdfSharedFontEntry) (*pdfImportedFont, error) {
+		if source.Recovered || existing.programRecovered {
+			if err := p.preservePDFObject(p.ctx, "Font", source.Dictionary); err != nil {
+				return nil, err
+			}
+		}
+		if existing.programRecovered && p.warning != nil {
+			p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF font %s container and metrics normalized from embedded program; original glyph IDs retained", source.Name)})
+		}
+		if existing.repairLocations && p.warning != nil {
+			p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF font %s has invalid glyph locations; index rebuilt with original glyph IDs", source.Name)})
+		}
+		if p.fonts == nil {
+			p.fonts = make(map[*pdfgo.Font]*pdfImportedFont)
+		}
+		p.fonts[source] = existing.font
+		return existing.font, nil
+	}
 	var sharedEntry *pdfSharedFontEntry
+	var sourceKey pdfSharedSourceKey
 	var sharedKey pdfSharedFontKey
+	registeredEntry := false
+	var precomputedGlyphMap map[rune]uint16
 	useShared := p.sharedFonts != nil && canShareImportedFont(p.editor.backends)
 	if useShared {
-		glyphMapSum, hasGlyphMap, ok := pdfSharedFontGlyphMapSum(p.ctx, source)
-		if !ok {
-			useShared = false
-		} else {
-			sharedKey = pdfSharedFontKey{sum: sha256.Sum256(source.Program), size: len(source.Program), name: source.Name, subtype: source.Subtype, programType: source.ProgramType, glyphMapSum: glyphMapSum, hasGlyphMap: hasGlyphMap, strict: p.warning == nil}
-		}
-	}
-	if useShared {
+		sourceKey = pdfSharedSourceKey{source: source, strict: p.warning == nil}
 		p.sharedFonts.mu.Lock()
-		existing, ok := p.sharedFonts.entries[sharedKey]
+		if p.sharedFonts.bySource == nil {
+			p.sharedFonts.bySource = make(map[pdfSharedSourceKey]*pdfSharedFontEntry)
+		}
+		existing, ok := p.sharedFonts.bySource[sourceKey]
 		if !ok {
 			sharedEntry = &pdfSharedFontEntry{done: make(chan struct{})}
-			p.sharedFonts.entries[sharedKey] = sharedEntry
+			p.sharedFonts.bySource[sourceKey] = sharedEntry
 		}
 		p.sharedFonts.mu.Unlock()
 		if ok {
@@ -2347,22 +2895,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 				return nil, existing.err
 			}
 			if existing.font != nil {
-				if source.Recovered || existing.programRecovered {
-					if err := p.preservePDFObject(p.ctx, "Font", source.Dictionary); err != nil {
-						return nil, err
-					}
-				}
-				if existing.programRecovered && p.warning != nil {
-					p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF font %s container and metrics normalized from embedded program; original glyph IDs retained", source.Name)})
-				}
-				if existing.repairLocations && p.warning != nil {
-					p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF font %s has invalid glyph locations; index rebuilt with original glyph IDs", source.Name)})
-				}
-				if p.fonts == nil {
-					p.fonts = make(map[*pdfgo.Font]*pdfImportedFont)
-				}
-				p.fonts[source] = existing.font
-				return existing.font, nil
+				return reuseShared(existing)
 			}
 		}
 	}
@@ -2370,9 +2903,12 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		if sharedEntry == nil {
 			return
 		}
-		if err != nil {
+		if err != nil || font == nil {
 			p.sharedFonts.mu.Lock()
-			if p.sharedFonts.entries[sharedKey] == sharedEntry {
+			if p.sharedFonts.bySource[sourceKey] == sharedEntry {
+				delete(p.sharedFonts.bySource, sourceKey)
+			}
+			if registeredEntry && p.sharedFonts.entries[sharedKey] == sharedEntry {
 				delete(p.sharedFonts.entries, sharedKey)
 			}
 			p.sharedFonts.mu.Unlock()
@@ -2389,6 +2925,49 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			finishShared(nil, false, false, nil)
 		}
 	}()
+	if sharedEntry != nil {
+		var glyphMapSum [32]byte
+		hasGlyphMap := false
+		keyValid := true
+		if codecpdf.FontProgramNeedsGlyphMap(source.Program, source.ProgramType, source.Subtype, p.warning != nil) {
+			var ok bool
+			precomputedGlyphMap, glyphMapSum, hasGlyphMap, ok = pdfSharedFontGlyphMap(p.ctx, source)
+			if !ok {
+				if err := p.ctx.Err(); err != nil {
+					finishShared(nil, false, false, err)
+					return nil, err
+				}
+				keyValid = false
+			}
+		}
+		if keyValid {
+			sharedKey = pdfSharedFontKey{sum: sha256.Sum256(source.Program), size: len(source.Program), name: source.Name, subtype: source.Subtype, programType: source.ProgramType, glyphMapSum: glyphMapSum, hasGlyphMap: hasGlyphMap, strict: p.warning == nil}
+			p.sharedFonts.mu.Lock()
+			existing, ok := p.sharedFonts.entries[sharedKey]
+			if !ok {
+				p.sharedFonts.entries[sharedKey] = sharedEntry
+				registeredEntry = true
+			}
+			p.sharedFonts.mu.Unlock()
+			if ok {
+				select {
+				case <-existing.done:
+				case <-p.ctx.Done():
+					err := p.ctx.Err()
+					finishShared(nil, false, false, err)
+					return nil, err
+				}
+				if existing.err != nil {
+					finishShared(nil, false, false, existing.err)
+					return nil, existing.err
+				}
+				if existing.font != nil {
+					finishShared(existing.font, existing.programRecovered, existing.repairLocations, nil)
+					return reuseShared(existing)
+				}
+			}
+		}
+	}
 	var type1 *basefont.Type1Program
 	result := &pdfImportedFont{}
 	programSource := *source
@@ -2416,7 +2995,10 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		type1 = &parsed
 		result.type1Glyphs = parsed.GlyphIDs()
 	}
-	program, repair, err := codecpdf.FontProgram(&programSource, type1)
+	if programRecovered {
+		precomputedGlyphMap = nil
+	}
+	program, repair, err := codecpdf.FontProgram(&programSource, type1, precomputedGlyphMap)
 	if err != nil {
 		err = fmt.Errorf("PDF font %s program: %w", source.Name, err)
 		finishShared(nil, false, false, err)
@@ -2487,17 +3069,17 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	return result, nil
 }
 
-// pdfSharedFontGlyphMapSum 计算PDF源字体字典字形映射指纹以隔离共享缓存键
+// pdfSharedFontGlyphMap 计算PDF源字体字典字形映射及其指纹以隔离共享缓存键并供封装复用
 // 入参: ctx 取消Context, source PDF源字体
-// 返回: [32]byte 映射摘要, bool 是否存在非空映射, bool 计算是否有效
-func pdfSharedFontGlyphMapSum(ctx context.Context, source *pdfgo.Font) ([32]byte, bool, bool) {
+// 返回: map[rune]uint16 字形映射, [32]byte 映射摘要, bool 是否存在非空映射, bool 计算是否有效
+func pdfSharedFontGlyphMap(ctx context.Context, source *pdfgo.Font) (map[rune]uint16, [32]byte, bool, bool) {
 	var zero [32]byte
 	mapping, err := source.GlyphMapContext(ctx)
 	if err != nil {
-		return zero, false, false
+		return nil, zero, false, false
 	}
 	if len(mapping) == 0 {
-		return zero, false, true
+		return mapping, zero, false, true
 	}
 	h := sha256.New()
 	var buf [6]byte
@@ -2508,7 +3090,7 @@ func pdfSharedFontGlyphMapSum(ctx context.Context, source *pdfgo.Font) ([32]byte
 	}
 	var sum [32]byte
 	h.Sum(sum[:0])
-	return sum, true, true
+	return mapping, sum, true, true
 }
 
 // symbolFont 加载标准符号字体，保留原字形编号和源字形名称
