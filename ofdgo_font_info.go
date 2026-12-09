@@ -105,11 +105,14 @@ type fontUsageObject struct {
 // 入参: renderer 新快照的渲染器, pages 变化页码
 // 返回: *FontInfoScanner 独立增量扫描器, error 页面不匹配
 func (s *FontInfoScanner) Refresh(renderer *Renderer, pages []int) (*FontInfoScanner, error) {
+	if s == nil || s.doc == nil || s.renderer == nil {
+		return nil, fmt.Errorf("font info scanner is not initialized")
+	}
 	doc, err := renderer.fontInfoDocument()
 	if err != nil {
 		return nil, err
 	}
-	if !reflect.DeepEqual(s.doc.Pages, doc.Pages) || !reflect.DeepEqual(s.doc.CommonData.TemplatePage, doc.CommonData.TemplatePage) || s.renderer.renderAnnotations != renderer.renderAnnotations {
+	if !reflect.DeepEqual(s.doc.Pages, doc.Pages) || !reflect.DeepEqual(s.doc.CommonData.TemplatePage, doc.CommonData.TemplatePage) || s.renderer.renderAnnotations != renderer.renderAnnotations || s.renderer.renderAnnotations && s.renderer.printing != renderer.printing {
 		return nil, fmt.Errorf("font info pages changed")
 	}
 	pending := slices.Clone(s.pending)
@@ -170,7 +173,14 @@ func (s *FontInfoScanner) Infos() ([]FontInfo, error) {
 // Fonts 获取OFD声明的文档及页面局部字体列表，保留不同页面资源文件的同名局部字体且不加载注解或签名
 // 返回: []Font 字体列表, error 错误信息
 func (r *Reader) Fonts() ([]Font, error) {
-	entries, err := r.declaredFonts()
+	return r.FontsContext(context.Background())
+}
+
+// FontsContext 按取消Context获取OFD声明的文档及页面局部字体列表，保留不同页面资源文件的同名局部字体且不加载注解或签名
+// 入参: ctx 取消Context，nil使用后台Context
+// 返回: []Font 字体列表, error 结构读取或取消错误
+func (r *Reader) FontsContext(ctx context.Context) ([]Font, error) {
+	entries, err := r.declaredFontsContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -400,26 +410,54 @@ func (r *Reader) localizedFontFaceAt(font Font, fontPath string, platform, langu
 	return &face, nil
 }
 
-// declaredFonts 收集文档级与页面局部资源中声明的独立字体条目
-// 返回: []declaredFontEntry 绑定作用域键的字体列表, error 结构读取错误
-func (r *Reader) declaredFonts() ([]declaredFontEntry, error) {
-	doc, err := r.docStructure()
+// declaredFontsContext 按取消Context收集文档级与页面局部资源中声明的独立字体条目
+// 入参: ctx 取消Context，nil使用后台Context
+// 返回: []declaredFontEntry 绑定作用域键的字体列表, error 结构读取或取消错误
+func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	doc, err := r.docStructureContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if !r.fontResourcesRead {
 		for _, page := range doc.Pages.Page {
-			header, err := r.readPageHeaderContext(context.Background(), page)
-			if err == nil {
-				_, _ = r.collectPageResourcesContext(context.Background(), r.ResPath(page.BaseLoc), &header)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			header, err := r.readPageHeaderContext(ctx, page)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if _, err := r.collectPageResourcesContext(ctx, r.ResPath(page.BaseLoc), &header); err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 		}
 		for _, template := range doc.CommonData.TemplatePage {
-			ref := Page{BaseLoc: template.BaseLoc}
-			header, err := r.readPageHeaderContext(context.Background(), ref)
-			if err == nil {
-				_, _ = r.collectPageResourcesContext(context.Background(), r.ResPath(ref.BaseLoc), &header)
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
+			ref := Page{BaseLoc: template.BaseLoc}
+			header, err := r.readPageHeaderContext(ctx, ref)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if _, err := r.collectPageResourcesContext(ctx, r.ResPath(ref.BaseLoc), &header); err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		r.fontResourcesRead = true
 	}
@@ -533,7 +571,7 @@ func (r *Reader) embeddedFontDefinition(id string) (*Font, error) {
 		}
 	}
 	if !r.fontResourcesRead {
-		if _, err := r.declaredFonts(); err != nil {
+		if _, err := r.declaredFontsContext(context.Background()); err != nil {
 			return nil, err
 		}
 	}
@@ -700,7 +738,7 @@ func (r *Renderer) fontInfoDocument() (*Document, error) {
 // 入参: usage 字体使用次数
 // 返回: []FontInfo 字体诊断列表, error 错误信息
 func (r *Renderer) fontInfos(usage map[string]int) ([]FontInfo, error) {
-	entries, err := r.reader.declaredFonts()
+	entries, err := r.reader.declaredFontsContext(r.outputContext())
 	if err != nil {
 		return nil, err
 	}

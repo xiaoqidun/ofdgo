@@ -3910,11 +3910,12 @@ button.outline-link:hover {
 	display: none;
 	position: absolute;
 	inset: 0;
+	z-index: 4;
 	pointer-events: none;
 }
 
 .edit-object.edit-parent {
-	outline: 1px dashed var(--line);
+	outline: calc(1px / var(--surface-scale, 1)) dashed var(--line);
 }
 
 .edit-text-source {
@@ -4020,6 +4021,7 @@ button.outline-link:hover {
 .edit-preview {
 	position: absolute;
 	inset: 0;
+	z-index: 5;
 	width: 100%;
 	height: 100%;
 	pointer-events: none;
@@ -4206,6 +4208,7 @@ button.outline-link:hover {
 }
 
 .edit-crop {
+	z-index: 6;
 	pointer-events: auto;
 	touch-action: none;
 	cursor: move;
@@ -4336,11 +4339,31 @@ button.outline-link:hover {
 .text-layer {
 	position: absolute;
 	inset: 0;
+	z-index: 1;
 	overflow: hidden;
 	color: transparent;
 	opacity: 0.24;
-	pointer-events: none;
+	pointer-events: auto;
+	-webkit-user-select: text;
+	user-select: text;
 	text-size-adjust: none;
+}
+
+.pan-mode .text-layer,
+.pan-mode .text-run > span,
+.panning .text-layer,
+.panning .text-run > span,
+.editing .text-layer,
+.editing .text-run > span,
+.editing-select .text-layer,
+.editing-select .text-run > span,
+.editing-draw .text-layer,
+.editing-draw .text-run > span,
+.seal-picking .text-layer,
+.seal-picking .text-run > span {
+	pointer-events: none;
+	-webkit-user-select: none;
+	user-select: none;
 }
 
 .text-run > span {
@@ -4348,6 +4371,8 @@ button.outline-link:hover {
 	left: 0;
 	top: 0;
 	font: 100px/1 sans-serif;
+	font-kerning: none;
+	font-variant-ligatures: none;
 	white-space: pre;
 	transform-origin: 0 0;
 	cursor: text;
@@ -4361,11 +4386,12 @@ button.outline-link:hover {
 
 .page-link {
 	position: absolute;
+	z-index: 2;
 }
 
 .page-media {
 	position: absolute;
-	z-index: 1;
+	z-index: 3;
 	object-fit: contain;
 }
 
@@ -4442,6 +4468,7 @@ audio.page-media {
 
 .annotation-note {
 	position: absolute;
+	z-index: 3;
 	opacity: 0;
 	pointer-events: none;
 	width: 22px;
@@ -4499,7 +4526,11 @@ audio.page-media {
 }
 
 .seal-picking .page-link,
-.panning .page-link {
+.seal-picking .page-region-link path,
+.panning .page-link,
+.panning .page-region-link path,
+.pan-mode .page-link,
+.pan-mode .page-region-link path {
 	pointer-events: none;
 }
 

@@ -26,6 +26,9 @@ import (
 	webuiassets "github.com/xiaoqidun/ofdgo/assets/webui"
 )
 
+// systemDark 查询操作系统当前是否偏好深色外观
+var systemDark = guigo.SystemDark
+
 // themeColors 返回应用对应外观的原生标题栏配色
 // 入参: dark 是否使用深色
 // 返回: guigo.TitleBarColors 标题栏配色
@@ -46,7 +49,7 @@ func resolveThemeDark(theme string) bool {
 	case "light":
 		return false
 	default:
-		return guigo.SystemDark()
+		return systemDark()
 	}
 }
 
@@ -99,7 +102,7 @@ func (h *host) themeIndex() ([]byte, error) {
 // setTheme 串行更新窗口配色及材质，仅在持久化字段变化时原子写入config.json
 // 入参: theme 主题设置, dark 当前深色标志, material 窗口材质
 // 返回: error 校验、持久化或窗口更新错误
-func (h *host) setTheme(theme string, dark bool, material string) (err error) {
+func (h *host) setTheme(theme string, dark bool, material string) error {
 	appearance := applicationAppearance{Theme: theme, Material: material}
 	if err := appearance.validate(); err != nil {
 		return err
@@ -110,32 +113,43 @@ func (h *host) setTheme(theme string, dark bool, material string) (err error) {
 	case "dark":
 		dark = true
 	}
-	h.configMu.Lock()
-	defer h.configMu.Unlock()
+	h.themeMu.Lock()
+	defer h.themeMu.Unlock()
 	window := h.waitWindow()
 	if window == nil {
 		return fmt.Errorf("窗口尚未就绪")
 	}
+	return h.applyThemeLocked(appearance, dark, window.SetWindowMaterial, window.SetTitleBarColors)
+}
+
+// applyThemeLocked 在themeMu保护下执行窗口跨线程外观更新，仅读写配置时短持configMu
+// 入参: appearance 目标外观配置, dark 目标深色状态, setMaterial 窗口材质更新回调, setColors 标题栏配色更新回调
+// 返回: error 更新或持久化错误
+func (h *host) applyThemeLocked(appearance applicationAppearance, dark bool, setMaterial func(guigo.WindowMaterial) error, setColors func(guigo.TitleBarColors) error) (err error) {
+	h.configMu.Lock()
 	previous := h.config.Appearance
 	previousDark := h.themeDark
+	h.configMu.Unlock()
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, window.SetWindowMaterial(windowMaterial(previous.Material)), window.SetTitleBarColors(themeColors(previousDark)))
+			err = errors.Join(err, setMaterial(windowMaterial(previous.Material)), setColors(themeColors(previousDark)))
 		}
 	}()
-	if err = window.SetWindowMaterial(windowMaterial(appearance.Material)); err != nil {
+	if err = setMaterial(windowMaterial(appearance.Material)); err != nil {
 		return err
 	}
-	if err = window.SetTitleBarColors(themeColors(dark)); err != nil {
+	if err = setColors(themeColors(dark)); err != nil {
 		return err
 	}
+	h.configMu.Lock()
 	if h.config.Appearance != appearance {
 		next := h.config
 		next.Appearance = appearance
-		if err = h.saveConfigLocked(next); err != nil {
-			return err
-		}
+		err = h.saveConfigLocked(next)
 	}
-	h.themeDark = dark
-	return nil
+	if err == nil {
+		h.themeDark = dark
+	}
+	h.configMu.Unlock()
+	return err
 }

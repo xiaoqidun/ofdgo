@@ -7,7 +7,7 @@ require (
 	github.com/emmansun/gmsm v0.45.5
 	github.com/go-text/typesetting v0.3.5
 	github.com/xiaoqidun/gfxgo v1.0.6
-	github.com/xiaoqidun/guigo v1.1.0
+	github.com/xiaoqidun/guigo v1.1.2
 	github.com/xiaoqidun/j2kgo v1.0.11
 	github.com/xiaoqidun/jbig2 v1.1.18
 	github.com/xiaoqidun/jxlgo v1.0.1
@@ -15,7 +15,7 @@ require (
 	github.com/xiaoqidun/pdfgo v1.1.5
 	github.com/xiaoqidun/xpsgo v1.0.5
 	golang.org/x/image v0.48.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.44.0
 )
 

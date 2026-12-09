@@ -138,7 +138,7 @@ func (e *Editor) SelectVersionContext(ctx context.Context, id string) error {
 		return err
 	}
 	*e = next
-	e.recordTransaction(before)
+	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: true})
 	return nil
 }
 

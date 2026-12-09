@@ -2645,8 +2645,25 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 	e.resetFontCache()
 	next.idsReady = true
 	e.outlines = outlines
+	fontsChanged := len(m.pageScopesByPath) != 0 || len(m.templateParts) != 0
+	if !fontsChanged {
+		for _, group := range m.usedGroups {
+			if group == "Fonts" {
+				fontsChanged = true
+				break
+			}
+		}
+	}
+	if !fontsChanged && copyPage {
+		for _, index := range indexes {
+			if !e.pageNoLocalRes(index) {
+				fontsChanged = true
+				break
+			}
+		}
+	}
 	e.pages = slices.Insert(e.pages, at, added...)
-	if change := e.recordChange(); change != nil {
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
 		var afterTail editorTailResources
 		var origTail editorTailResources
 		change.undo = func(e *Editor) {

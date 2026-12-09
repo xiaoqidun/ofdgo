@@ -1006,7 +1006,7 @@ func (e *Editor) changeResource(ctx context.Context, kind, id string, replace fu
 	if err := pruneUnreferencedFiles(ctx, reader, item.File); err != nil {
 		return err
 	}
-	return e.commitResourceSnapshot(ctx, reader)
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, false, kind == "Font")
 }
 
 // bindResourceAction 修改单个资源的点击动作，沿用图元编辑的版本隔离及撤销机制

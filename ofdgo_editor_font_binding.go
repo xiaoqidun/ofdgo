@@ -663,7 +663,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		if err := pruneUnreferencedFiles(ctx, reader, externalFiles...); err != nil {
 			return nil, err
 		}
-		err = e.commitResourceSnapshotWithCompaction(ctx, reader, true)
+		err = e.commitResourceSnapshotWithCompaction(ctx, reader, true, true)
 	}
 	return report, err
 }
@@ -1051,7 +1051,7 @@ func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file 
 			return err
 		}
 	}
-	return e.commitResourceSnapshotWithCompaction(ctx, reader, true)
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, true, true)
 }
 
 // changeFontSnapshot 校验字体全部文字引用并修改独立阅读器，不改写正文定位
@@ -1286,13 +1286,13 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 // 入参: ctx 取消Context, reader 修改后的独立快照
 // 返回: error 重建错误
 func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) error {
-	return e.commitResourceSnapshotWithCompaction(ctx, reader, false)
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, false, false)
 }
 
 // commitResourceSnapshotWithCompaction 重建资源缓存并按需标记输出前资源整理与字体裁剪状态
-// 入参: ctx 取消Context, reader 修改后的独立快照, forceShrink 是否强制标记待裁剪
+// 入参: ctx 取消Context, reader 修改后的独立快照, forceShrink 是否强制标记待裁剪, fontsChanged 是否明确变更字体声明
 // 返回: error 重建错误
-func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reader *Reader, forceShrink bool) error {
+func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reader *Reader, forceShrink, fontsChanged bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1385,8 +1385,11 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 	}
 	before := e.transactionSnapshot()
 	before.pdfDestinations = e.pdfDestinations.clone()
+	if !fontsChanged {
+		fontsChanged = hasMaterializedFont || !sameEditorSourceFonts(before.source, next.source) || !sameEditorFontResources(before.resources, next.resources)
+	}
 	e.restoreResourceSnapshot(*next)
-	if change := e.recordChange(); change != nil {
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
 		after := e.transactionSnapshot()
 		after.pdfDestinations = e.pdfDestinations.clone()
 		before.history, after.history = nil, nil
@@ -1408,7 +1411,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 // 返回: error 取消错误
 func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) error {
 	e.maxID = max(e.maxID, source.maxID)
-	if len(source.resources) == 0 && len(source.resourceID) == 0 {
+	if len(source.resources) == 0 && len(source.resourceID) == 0 && len(source.pendingFonts) == 0 {
 		return ctx.Err()
 	}
 	used := make(map[string]bool)
@@ -1462,6 +1465,14 @@ func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) err
 		if font := source.fonts[id]; font != nil {
 			e.fonts[id] = font
 		}
+		if resource.font != nil {
+			if key := editorResourceID(id); key != "" && source.pendingFonts[key] {
+				if e.pendingFonts == nil {
+					e.pendingFonts = make(map[string]bool)
+				}
+				e.pendingFonts[key] = true
+			}
+		}
 		if size, exists := source.images[id]; exists {
 			e.images[id] = size
 		}
@@ -1495,6 +1506,12 @@ func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) err
 	}
 	if retained[source.fontRegistration.id] {
 		e.fontRegistration = source.fontRegistration
+	}
+	if source.pendingFonts[""] {
+		if e.pendingFonts == nil {
+			e.pendingFonts = make(map[string]bool)
+		}
+		e.pendingFonts[""] = true
 	}
 	return ctx.Err()
 }

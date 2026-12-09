@@ -3,6 +3,7 @@ export class VirtualList {
 		this.container = container;
 		this.render = render;
 		this.rows = new Map();
+		this.rowHeight = 100;
 		this.content = document.createElement("div");
 		this.content.style.position = "relative";
 		this.observer = new ResizeObserver(() => {
@@ -25,7 +26,9 @@ export class VirtualList {
 			if (index < 0 || index >= this.view.items.length) return;
 			event.preventDefault();
 			this.update(index);
-			const next = this.rows.get(index).querySelectorAll("button:not(:disabled)");
+			const targetRow = this.rows.get(index);
+			if (!targetRow) return;
+			const next = targetRow.querySelectorAll("button:not(:disabled)");
 			next[event.shiftKey ? next.length - 1 : 0]?.focus();
 		});
 	}
@@ -52,7 +55,7 @@ export class VirtualList {
 	layout(start = 0) {
 		const view = this.view;
 		if (!start) this.offsets = [0];
-		for (let index = start; index < view.items.length; index++) this.offsets.push(this.offsets.at(-1) + (view.heights.get(view.items[index]) || 100));
+		for (let index = start; index < view.items.length; index++) this.offsets.push(this.offsets.at(-1) + (view.heights.get(view.items[index]) || this.rowHeight));
 		this.content.style.height = `${this.offsets.at(-1)}px`;
 		for (const [index, row] of this.rows) row.style.top = `${this.offsets[index]}px`;
 	}
@@ -74,7 +77,10 @@ export class VirtualList {
 		let changed = view.width !== width;
 		if (changed) { view.width = width; view.heights.clear(); }
 		for (const [index, row] of this.rows) {
-			const height = parseFloat(getComputedStyle(row).height), item = view.items[index];
+			const computed = parseFloat(getComputedStyle(row).height);
+			const measured = Number.isFinite(computed) && computed > 0 ? computed : row.getBoundingClientRect().height;
+			const height = Number.isFinite(measured) && measured > 0 ? measured : this.rowHeight;
+			const item = view.items[index];
 			if (view.heights.get(item) !== height) { view.heights.set(item, height); changed = true; }
 		}
 		if (changed) {
@@ -467,7 +473,11 @@ export class DocumentDialogs {
 
 export class SelectPicker {
 	constructor(onOpen, beforeOpen = null) {
-		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, selected: -1, query: "", queryTime: 0, frame: 0, touchClick: false, openSeq: 0, opening: null });
+		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, activeOption: null, selected: -1, query: "", queryTime: 0, touchClick: false, openSeq: 0, opening: null, resizeObserver: null, ancestorObserver: null });
+		this.handleScroll = event => {
+			if (this.select && !this.list.contains(event.target)) this.sync();
+		};
+		this.handleResize = () => this.sync();
 		this.list = document.createElement("div");
 		this.list.className = "dropdown-list";
 		this.list.setAttribute("popover", "manual");
@@ -505,10 +515,6 @@ export class SelectPicker {
 		window.addEventListener("focusin", event => {
 			if (this.select && event.target !== this.select && !this.list.contains(event.target)) this.close();
 		});
-		window.addEventListener("scroll", event => {
-			if (this.select && !this.list.contains(event.target)) this.position();
-		}, true);
-		window.addEventListener("resize", () => this.close());
 		window.addEventListener("blur", () => this.close());
 		window.addEventListener("pagehide", () => this.close());
 		document.addEventListener("close", event => {
@@ -567,9 +573,22 @@ export class SelectPicker {
 		this.position();
 		if (!this.select) return;
 		this.activate(this.active);
-		this.observer = new MutationObserver(() => this.render());
+		this.observer = new MutationObserver(() => {
+			if (!this.select) return;
+			if (!this.canOpen(this.select)) { this.close(); return; }
+			this.render();
+		});
 		this.observer.observe(select, { subtree: true, childList: true, characterData: true, attributes: true });
-		this.watch();
+		this.ancestorObserver = new MutationObserver(() => this.sync());
+		for (let node = select.parentElement; node; node = node.parentElement) {
+			this.ancestorObserver.observe(node, { attributes: true, attributeFilter: ["hidden", "inert", "open", "disabled"], childList: node === select.parentElement });
+		}
+		this.resizeObserver = new ResizeObserver(() => this.sync());
+		this.resizeObserver.observe(select);
+		window.addEventListener("scroll", this.handleScroll, true);
+		window.addEventListener("resize", this.handleResize);
+		window.visualViewport?.addEventListener("resize", this.handleResize);
+		window.visualViewport?.addEventListener("scroll", this.handleResize);
 	}
 
 	render() {
@@ -578,12 +597,14 @@ export class SelectPicker {
 		const previous = this.options[this.active]?.option, changed = this.selected !== select.selectedIndex;
 		this.selected = select.selectedIndex;
 		this.options = [...select.options].filter(option => !option.hidden && !option.parentElement.hidden).map(option => ({
-			option, disabled: option.disabled || option.parentElement.tagName === "OPTGROUP" && option.parentElement.disabled,
+			option, disabled: option.disabled || option.parentElement.tagName === "OPTGROUP" && option.parentElement.disabled, row: null,
 		}));
 		if (!this.options.length) { this.close(); return; }
+		this.activeOption = null;
 		this.list.replaceChildren();
 		let group = null;
-		for (const [index, { option, disabled }] of this.options.entries()) {
+		for (const [index, item] of this.options.entries()) {
+			const { option, disabled } = item;
 			if (option.parentElement.tagName === "OPTGROUP" && group !== option.parentElement) {
 				group = option.parentElement;
 				const heading = document.createElement("div");
@@ -595,10 +616,12 @@ export class SelectPicker {
 			row.className = "dropdown-option";
 			row.dataset.index = String(index);
 			row.dataset.disabled = String(disabled);
+			row.dataset.selected = "false";
 			const label = document.createElement("span");
 			label.textContent = option.label;
 			row.append(label);
 			row.title = option.title;
+			item.row = row;
 			this.list.append(row);
 		}
 		const selected = this.options.findIndex(({ option, disabled }) => !disabled && option === (changed ? select.selectedOptions[0] : previous));
@@ -606,15 +629,12 @@ export class SelectPicker {
 		if (this.list.matches(":popover-open")) this.position();
 	}
 
-	watch() {
+	sync() {
 		const select = this.select;
 		if (!select) return;
-		if (!select.isConnected || select.matches(":disabled") || !select.getClientRects().length || select.closest("[hidden], [inert], dialog:not([open])")) {
-			this.close();
-			return;
-		}
+		if (!this.canOpen(select)) { this.close(); return; }
 		if (this.selected !== select.selectedIndex) this.render();
-		if (this.select) this.frame = requestAnimationFrame(() => this.watch());
+		else this.position();
 	}
 
 	position() {
@@ -623,9 +643,12 @@ export class SelectPicker {
 
 	activate(index) {
 		this.active = index;
-		for (const row of this.list.querySelectorAll(".dropdown-option")) {
-			row.dataset.selected = String(Number(row.dataset.index) === index);
-			if (row.dataset.selected === "true" && this.list.matches(":popover-open")) row.scrollIntoView({ block: "nearest" });
+		const next = this.options[index]?.row || null;
+		if (this.activeOption && this.activeOption !== next) this.activeOption.dataset.selected = "false";
+		this.activeOption = next;
+		if (next) {
+			next.dataset.selected = "true";
+			if (this.list.matches(":popover-open")) next.scrollIntoView({ block: "nearest" });
 		}
 	}
 
@@ -647,14 +670,21 @@ export class SelectPicker {
 		if (!this.select) return;
 		this.observer?.disconnect();
 		this.observer = null;
-		cancelAnimationFrame(this.frame);
-		this.frame = 0;
+		this.ancestorObserver?.disconnect();
+		this.ancestorObserver = null;
+		this.resizeObserver?.disconnect();
+		this.resizeObserver = null;
+		window.removeEventListener("scroll", this.handleScroll, true);
+		window.removeEventListener("resize", this.handleResize);
+		window.visualViewport?.removeEventListener("resize", this.handleResize);
+		window.visualViewport?.removeEventListener("scroll", this.handleResize);
 		this.list.hidePopover();
 		this.list.remove();
 		this.list.replaceChildren();
 		this.select = null;
 		this.options = [];
 		this.active = this.selected = -1;
+		this.activeOption = null;
 		this.query = "";
 		this.queryTime = 0;
 	}
@@ -680,7 +710,7 @@ export class SelectPicker {
 			if (this.select && (open || !["ArrowDown", "ArrowUp"].includes(key))) {
 				const available = this.options.flatMap(({ disabled }, index) => disabled ? [] : [index]);
 				const at = available.indexOf(this.active), direction = ["ArrowUp", "PageUp"].includes(key) ? -1 : 1;
-				const step = key.startsWith("Page") ? Math.max(1, Math.floor(this.list.clientHeight / (this.list.querySelector(".dropdown-option")?.offsetHeight || 32)) - 1) : 1;
+				const step = key.startsWith("Page") ? Math.max(1, Math.floor(this.list.clientHeight / (this.activeOption?.offsetHeight || this.options[0]?.row?.offsetHeight || 32)) - 1) : 1;
 				const next = key === "Home" ? 0 : key === "End" ? available.length - 1 : Math.max(0, Math.min(available.length - 1, at + direction * step));
 				this.activate(available[next] ?? -1);
 			}

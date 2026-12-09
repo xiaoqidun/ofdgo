@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"context"
+	"embed"
 	"fmt"
 	"image"
 	"io/fs"
@@ -196,6 +197,36 @@ func sameForker(left, right any) bool {
 	return reflect.DeepEqual(left, right)
 }
 
+// sameInheritFontFS 判断两个外部字体文件系统列表是否全部为不可变且等价实例
+// 入参: left 原配置, right 新配置
+// 返回: bool 是否一致
+func sameInheritFontFS(left, right []fs.FS) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] == nil || right[i] == nil {
+			if left[i] != right[i] {
+				return false
+			}
+			continue
+		}
+		if lf, lok := left[i].(*FontFS); lok {
+			rf, rok := right[i].(*FontFS)
+			if !rok || lf != rf {
+				return false
+			}
+			continue
+		}
+		le, lok := left[i].(embed.FS)
+		re, rok := right[i].(embed.FS)
+		if !lok || !rok || le != re {
+			return false
+		}
+	}
+	return true
+}
+
 // Reader 返回当前渲染器绑定的阅读器实例
 // 返回: *Reader 阅读器实例
 func (r *Renderer) Reader() *Reader {
@@ -293,6 +324,50 @@ func (r *Renderer) SVGPathMerge() SVGPathMergeOptions {
 func (r *Renderer) SetSVGPathMerge(options SVGPathMergeOptions) {
 	if r != nil {
 		r.svgPathMerge = options.normalize()
+	}
+}
+
+// InheritCache 跨快照继承源渲染器的线程安全内容派生缓存，不共享依赖旧包路径或非线程安全缓冲的状态
+// sameFonts为true时沿用字体准备缓存，外部字体源与后端配置一致时同步复用只读字体索引与度量
+// 继承过程须与src串行，完成后两个实例可安全并发渲染
+// 入参: src 源渲染器, sameFonts 新旧快照字体声明是否一致
+func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
+	if r == nil || src == nil || r == src {
+		return
+	}
+	sameFontsBackend := sameBackend(r.backends.Fonts, src.backends.Fonts)
+	if sameFontsBackend {
+		if src.fontMetrics != nil {
+			r.fontMetrics = src.fontMetrics
+		}
+		if sameBackend(r.backends.Geometry, src.backends.Geometry) && src.glyphOutlines != nil {
+			r.glyphOutlines = src.glyphOutlines
+		}
+		if sameFonts && src.fontPreparations != nil {
+			r.fontPreparations = src.fontPreparations
+		}
+	}
+	if src.fontSourcesCache != nil && src.fontSourcesCache.shared != nil && src.fontSourcesCache.data != nil && src.fontSourcesCache.collections != nil && slices.Equal(r.fontDirs, src.fontDirs) && sameInheritFontFS(r.fontFS, src.fontFS) {
+		var resolved *renderCache[fontSourceKey, fontSourceResolved]
+		if sameFontsBackend && src.fontSourcesCache.resolved != nil {
+			resolved = src.fontSourcesCache.resolved
+		} else {
+			resolved = newRenderCache[fontSourceKey, fontSourceResolved](r.runtime(), 64<<20)
+		}
+		r.fontSourcesCache = &fontSourceCache{
+			shared:      src.fontSourcesCache.shared,
+			data:        src.fontSourcesCache.data,
+			collections: src.fontSourcesCache.collections,
+			resolved:    resolved,
+		}
+	}
+	if sameBackend(r.backends.SVG, src.backends.SVG) && src.sharedBackendStates != nil {
+		if cache, ok := src.sharedBackendStates[svgResourceCacheKey{}].(*renderCache[svgImageResourceKey, SVGImage]); ok && cache != nil {
+			if r.sharedBackendStates == nil {
+				r.sharedBackendStates = make(map[any]any)
+			}
+			r.sharedBackendStates[svgResourceCacheKey{}] = cache
+		}
 	}
 }
 

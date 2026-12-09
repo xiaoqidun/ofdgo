@@ -78,6 +78,12 @@ type shellExecuteInfo struct {
 	hProcess       windows.Handle
 }
 
+// canElevate 返回当前平台是否支持按需拉起UAC提权进程
+// 返回: bool 是否支持提权
+func canElevate() bool {
+	return true
+}
+
 // HandleElevated 拦截内部--elevate参数，连接纯内存管道执行白名单Go函数后静默退出
 // 入参: args 命令行参数列表
 // 返回: int 进程退出码, bool 是否已由提权处理器接管

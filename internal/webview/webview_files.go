@@ -32,9 +32,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xiaoqidun/guigo"
 	"github.com/xiaoqidun/ofdgo"
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 )
+
+// maxReserveAttempts 限制独占预留输出文件或目录时的最大重名尝试次数
+const maxReserveAttempts = 10000
 
 // fileEntry 保存窗口授权的文件或目录
 type fileEntry struct {
@@ -195,7 +199,7 @@ func saveError(err error) error {
 		return errors.New("目标文件正在保存中，请稍后再试")
 	}
 	if errors.Is(err, os.ErrPermission) {
-		return errors.New("没有写入该文件的权限")
+		return &guigo.BridgeError{Name: "NotAllowedError", Message: "没有写入该文件的权限"}
 	}
 	return err
 }
@@ -209,10 +213,13 @@ func (s *fileStore) add(name string, directory, writable bool) (map[string]any, 
 		return nil, err
 	}
 	if info.IsDir() != directory {
-		return nil, fmt.Errorf("文件类型不匹配")
+		if info.IsDir() {
+			return nil, fmt.Errorf("不支持打开文件夹: %s", filepath.Base(name))
+		}
+		return nil, fmt.Errorf("不是有效目录: %s", filepath.Base(name))
 	}
 	if !directory && !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("文件类型不匹配")
+		return nil, fmt.Errorf("不支持的文件类型: %s", filepath.Base(name))
 	}
 	var target ofdgo.Output
 	if !directory && writable {
@@ -380,7 +387,7 @@ func (s *fileStore) file(id string) (map[string]any, error) {
 				return nil, err
 			}
 			if !info.Mode().IsRegular() {
-				return nil, fmt.Errorf("文件类型不匹配")
+				return nil, fmt.Errorf("不支持的文件类型: %s", entry.name)
 			}
 			size = info.Size()
 			modified = info.ModTime().UnixMilli()
@@ -1063,21 +1070,34 @@ func (s *fileStore) child(id, name string, directory, create bool) (map[string]a
 // 入参: id 目录授权标识, base 基础名称, extension 扩展名, directory 是否创建目录
 // 返回: string 输出基础名称, string 输出入口名称, error 创建错误
 func (s *fileStore) reserve(id, base, extension string, directory bool) (string, string, error) {
+	return s.reserveWithLimit(id, base, extension, directory, maxReserveAttempts)
+}
+
+// reserveWithLimit 在锁外按上限独占创建输出入口，仅读取目录路径与登记结果时短持全局锁
+// 入参: id 目录授权标识, base 基础名称, extension 扩展名, directory 是否创建目录, limit 最大尝试次数
+// 返回: string 输出基础名称, string 输出入口名称, error 创建错误
+func (s *fileStore) reserveWithLimit(id, base, extension string, directory bool, limit int) (string, string, error) {
 	if !fs.ValidPath(base) || base == "." || strings.ContainsAny(base+extension, "/\\:") {
 		return "", "", fmt.Errorf("文件名无效")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.closed {
+		s.mu.Unlock()
+		return "", "", os.ErrClosed
+	}
 	parent := s.entries[id]
 	if parent == nil || !parent.directory || parent.retired {
+		s.mu.Unlock()
 		return "", "", fmt.Errorf("目录授权无效")
 	}
-	root, err := os.OpenRoot(parent.path)
+	parentPath := parent.path
+	s.mu.Unlock()
+	root, err := os.OpenRoot(parentPath)
 	if err != nil {
 		return "", "", err
 	}
 	defer root.Close()
-	for suffix := 0; ; suffix++ {
+	for suffix := 0; suffix < limit; suffix++ {
 		stem := base
 		if suffix > 0 {
 			stem = fmt.Sprintf("%s (%d)", base, suffix+1)
@@ -1094,7 +1114,7 @@ func (s *fileStore) reserve(id, base, extension string, directory bool) (string,
 			if err == nil {
 				err = file.Close()
 				if err != nil {
-					root.Remove(name)
+					_ = root.Remove(name)
 				}
 			}
 		}
@@ -1104,10 +1124,23 @@ func (s *fileStore) reserve(id, base, extension string, directory bool) (string,
 		if err != nil {
 			return "", "", err
 		}
+		s.mu.Lock()
+		current := s.entries[id]
+		if s.closed || current == nil || !current.directory || current.retired {
+			closed := s.closed
+			s.mu.Unlock()
+			_ = root.Remove(name)
+			if closed {
+				return "", "", os.ErrClosed
+			}
+			return "", "", fmt.Errorf("目录授权无效")
+		}
 		key := rand.Text()
-		s.registerEntry(&fileEntry{id: key, parentID: id, path: filepath.Join(parent.path, name), name: name, directory: directory, owned: true}, true)
+		s.registerEntry(&fileEntry{id: key, parentID: id, path: filepath.Join(parentPath, name), name: name, directory: directory, owned: true}, true)
+		s.mu.Unlock()
 		return stem, name, nil
 	}
+	return "", "", fmt.Errorf("输出文件重名过多，无法预留文件名")
 }
 
 // begin 创建文件写入事务
@@ -1143,6 +1176,34 @@ func (s *fileStore) begin(ctx context.Context, id string) (*fileWriter, error) {
 	writer := &fileWriter{id: rand.Text(), entryID: id, store: s, output: output}
 	s.writers[writer.id] = writer
 	return writer, nil
+}
+
+// committedFile 基于已提交文件条目登记挂接在其名下的只读临时读取描述
+// 入参: id 已提交文件授权标识
+// 返回: map[string]any 原生只读文件描述, error 登记错误
+func (s *fileStore) committedFile(id string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, os.ErrClosed
+	}
+	entry := s.entries[id]
+	if entry == nil || entry.directory || entry.retired || entry.path == "" {
+		return nil, fmt.Errorf("文件授权无效")
+	}
+	info, err := os.Stat(entry.path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("文件类型不匹配")
+	}
+	size := info.Size()
+	modified := info.ModTime().UnixMilli()
+	entry.size, entry.modTime = size, modified
+	fileID := rand.Text()
+	s.registerEntry(&fileEntry{id: fileID, parentID: id, path: entry.path, name: entry.name, size: size, modTime: modified, readOnly: true}, false)
+	return map[string]any{"nativeFile": fileID, "name": entry.name, "size": size, "lastModified": modified, "url": "/__native/data/" + fileID, "temporary": true}, nil
 }
 
 // hasActiveHolder 判断授权标识是否仍被任一会话持有，调用方持有mu

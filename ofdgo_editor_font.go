@@ -476,6 +476,7 @@ func (e *Editor) addExternalFont(name, family, charset string, bold, italic bool
 	e.resources = append(e.resources, editorResource{font: &Font{ID: id, FontName: name, FamilyName: family, Charset: charset, Bold: bold, Italic: italic}})
 	e.resourceID[key] = id
 	e.fontRenderer = nil
+	e.markFontChange(id, false)
 	return id, nil
 }
 
@@ -709,6 +710,7 @@ func (e *Editor) addFontResource(parsed *FontResource, checksum [32]byte) (strin
 		e.fonts[id] = parsed
 		e.resourceID[key] = id
 		delete(e.fontMetrics, id)
+		e.markFontChange(id, true)
 		return id, nil
 	}
 	if err := e.prepareSourceIDs(); err != nil {
@@ -730,6 +732,7 @@ func (e *Editor) addFontResource(parsed *FontResource, checksum [32]byte) (strin
 	e.resources = append(e.resources, resource)
 	e.fonts[id] = parsed
 	e.resourceID[key] = id
+	e.markFontChange(id, false)
 	return id, nil
 }
 

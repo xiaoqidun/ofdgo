@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -43,14 +42,13 @@ type platformValue = js.Value
 
 // wasmEngines 管理共享运行时的独立浏览器业务会话
 type wasmEngines struct {
-	runtime *ofdgo.Runtime
-	engines map[string]*businessEngine
+	registry *wasmEngineRegistry
 }
 
 // RunWASM 注册浏览器WASM接口并阻塞运行
 func RunWASM() {
 	runtime, _ := ofdgo.NewRuntime(ofdgo.RuntimeOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
-	engines := &wasmEngines{runtime: runtime, engines: make(map[string]*businessEngine)}
+	engines := &wasmEngines{registry: newWasmEngineRegistry(runtime)}
 	registerCallback("ofdgoEngineOpen", engines.open)
 	registerAsyncCallback("ofdgoEngineCall", engines.prepareCall)
 	registerCallback("ofdgoEngineClose", engines.close)
@@ -241,12 +239,7 @@ func (w *wasmEngines) open(args []js.Value) (any, error) {
 	if len(args) != 1 || args[0].Type() != js.TypeString || args[0].String() == "" {
 		return nil, fmt.Errorf("missing engine ID")
 	}
-	id := args[0].String()
-	if w.engines[id] != nil {
-		return nil, fmt.Errorf("engine already exists: %s", id)
-	}
-	w.engines[id] = &businessEngine{runtime: w.runtime}
-	return nil, nil
+	return nil, w.registry.open(args[0].String())
 }
 
 // prepareCall 在浏览器主线程同步校验会话并原子取出保存快照，再返回异步执行函数
@@ -256,22 +249,21 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 	if len(args) < 3 || args[0].Type() != js.TypeString || args[1].Type() != js.TypeString {
 		return nil, fmt.Errorf("missing engine ID or operation")
 	}
-	e := w.engines[args[0].String()]
-	if e == nil {
-		return nil, fmt.Errorf("unknown engine: %s", args[0].String())
+	slot, err := w.registry.get(args[0].String())
+	if err != nil {
+		return nil, err
 	}
 	name := args[1].String()
 	checkpoint := args[2]
 	callArgs := append([]js.Value(nil), args[3:]...)
-	if name == "ofdgoRenderPage" && len(callArgs) > 8 {
-		callArgs = callArgs[:8]
+	if name == "ofdgoRenderPage" && len(callArgs) > 10 {
+		callArgs = callArgs[:10]
 	}
 	if name == "ofdgoSaveSnapshot" {
-		snapshot := e.takeSaveSnapshot()
-		if snapshot == nil {
-			return nil, fmt.Errorf("save snapshot is not prepared")
+		snapshot, runtime, snapErr := slot.takeSaveSnapshot()
+		if snapErr != nil {
+			return nil, snapErr
 		}
-		runtime := e.runtime
 		return func() (any, error) {
 			defer func() { _ = snapshot.Close() }()
 			output := &businessEngine{runtime: runtime, ctx: context.Background()}
@@ -286,15 +278,20 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 			return output.saveEditor(snapshot, callArgs)
 		}, nil
 	}
+	if slot.isClosed() {
+		return nil, fmt.Errorf("engine is closed")
+	}
 	return func() (any, error) {
-		return w.executeCall(e, name, checkpoint, callArgs)
+		return slot.runSerial(context.Background(), func(runCtx context.Context, e *businessEngine) (any, error) {
+			return w.executeCall(runCtx, e, name, checkpoint, callArgs)
+		})
 	}, nil
 }
 
 // executeCall 按会话分派业务命令并统一绑定本次调用的取消Context
-// 入参: e 业务引擎, name 命令名称, checkpoint 取消检查回调, callArgs 业务参数
+// 入参: runCtx 槽位活跃Context, e 业务引擎, name 命令名称, checkpoint 取消检查回调, callArgs 业务参数
 // 返回: any 业务结果, error 调用错误
-func (w *wasmEngines) executeCall(e *businessEngine, name string, checkpoint js.Value, callArgs []js.Value) (any, error) {
+func (w *wasmEngines) executeCall(runCtx context.Context, e *businessEngine, name string, checkpoint js.Value, callArgs []js.Value) (any, error) {
 	fn := e.businessCommands()[name]
 	if fn == nil {
 		return nil, fmt.Errorf("unknown operation: %s", name)
@@ -302,7 +299,7 @@ func (w *wasmEngines) executeCall(e *businessEngine, name string, checkpoint js.
 	if err := e.checkDocument(name); err != nil {
 		return nil, err
 	}
-	e.ctx = context.Background()
+	e.ctx = runCtx
 	if checkpoint.Type() == js.TypeFunction {
 		operation := e.newOutputContext(checkpoint)
 		defer operation.cancel()
@@ -340,21 +337,7 @@ func (w *wasmEngines) close(args []js.Value) (any, error) {
 	if len(args) != 1 || args[0].Type() != js.TypeString || args[0].String() == "" {
 		return nil, fmt.Errorf("missing engine ID")
 	}
-	id := args[0].String()
-	e := w.engines[id]
-	if e == nil {
-		return nil, nil
-	}
-	delete(w.engines, id)
-	e.releaseBatchFonts()
-	_, _ = e.discardPrint(nil)
-	e.closeSaveSnapshot()
-	e.clearPortableObjects()
-	e.clearSource()
-	e.clearImport()
-	err := errors.Join(e.closeCurrentEditor(), e.currentSession.close())
-	*e = businessEngine{}
-	return nil, err
+	return nil, w.registry.close(args[0].String())
 }
 
 // loadConversionFont 按需读取浏览器已授权字体，不预读系统字体目录

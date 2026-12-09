@@ -27,19 +27,22 @@ import (
 
 // EditorChanges 描述最近一次修改或历史回放的刷新范围
 // All表示文档结构或共享资源变化；否则Pages为受影响的零基页码
+// FontsChanged表示文档级或页面局部字体声明发生变化
 // 返回值只覆盖最近一次操作，调用方应在每次操作后读取
 type EditorChanges struct {
-	All   bool  `json:"all"`
-	Pages []int `json:"pages,omitempty"`
+	All          bool  `json:"all"`
+	Pages        []int `json:"pages,omitempty"`
+	FontsChanged bool  `json:"fontsChanged,omitempty"`
 }
 
 // editorChange 页面或对象操作及其修订标识
 type editorChange struct {
-	undo    func(*Editor)
-	redo    func(*Editor)
-	before  uint64
-	after   uint64
-	changes EditorChanges
+	undo          func(*Editor)
+	redo          func(*Editor)
+	before        uint64
+	after         uint64
+	changes       EditorChanges
+	consumedFonts []string
 }
 
 // editorOriginChange 记录单次按页增量事务中发生变动的单个对象原文映射
@@ -259,10 +262,83 @@ func samePDFDestinations(a, b *pdfDestinations) bool {
 	return maps.Equal(a.targets, b.targets)
 }
 
+// sameEditorFontResources 比较两份资源列表中的字体声明与数据是否完全一致
+// 入参: a 事务前资源列表, b 事务后资源列表
+// 返回: bool 是否一致
+func sameEditorFontResources(a, b []editorResource) bool {
+	ia, ib := 0, 0
+	for {
+		for ia < len(a) && a[ia].font == nil {
+			ia++
+		}
+		for ib < len(b) && b[ib].font == nil {
+			ib++
+		}
+		if ia == len(a) || ib == len(b) {
+			return ia == len(a) && ib == len(b)
+		}
+		fa, fb := a[ia], b[ib]
+		if *fa.font != *fb.font || fa.upgradedSource != fb.upgradedSource || fa.name != fb.name || len(fa.data) != len(fb.data) || (len(fa.data) > 0 && &fa.data[0] != &fb.data[0] && !bytes.Equal(fa.data, fb.data)) {
+			return false
+		}
+		ia++
+		ib++
+	}
+}
+
+// sameEditorSourceFonts 判断两个文档来源快照的文档级字体声明、模板页及字体字节是否一致
+// 入参: a 事务前来源, b 事务后来源
+// 返回: bool 是否一致
+func sameEditorSourceFonts(a, b *editorSource) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.reader == b.reader && a.document == b.document {
+		return true
+	}
+	if a.reader == nil || b.reader == nil || a.document == nil || b.document == nil {
+		return false
+	}
+	if !slices.Equal(a.document.CommonData.PublicRes, b.document.CommonData.PublicRes) || !slices.Equal(a.document.CommonData.DocumentRes, b.document.CommonData.DocumentRes) || !slices.Equal(a.document.CommonData.TemplatePage, b.document.CommonData.TemplatePage) {
+		return false
+	}
+	if len(a.reader.fontCache) != len(b.reader.fontCache) {
+		return false
+	}
+	for id, fa := range a.reader.fontCache {
+		fb, ok := b.reader.fontCache[id]
+		if !ok || (fa == nil) != (fb == nil) {
+			return false
+		}
+		if fa == nil {
+			continue
+		}
+		if *fa != *fb {
+			return false
+		}
+		if fa.FontFile != "" {
+			pa := a.reader.resolvePackagePath(a.reader.ResPath(fa.FontFile))
+			pb := b.reader.resolvePackagePath(b.reader.ResPath(fb.FontFile))
+			if pa != pb {
+				return false
+			}
+			da, aInFiles := a.reader.files[pa]
+			db, bInFiles := b.reader.files[pb]
+			if aInFiles != bInFiles || (aInFiles && !bytes.Equal(da, db)) || (!aInFiles && (a.reader.zip != b.reader.zip || a.reader.encryptedSource() != b.reader.encryptedSource())) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Changes 获取最近一次有效修改的独立刷新范围
 // 返回: EditorChanges 变化范围；未发生修改时为空
 func (e *Editor) Changes() EditorChanges {
-	return EditorChanges{All: e.changes.All, Pages: slices.Clone(e.changes.Pages)}
+	return EditorChanges{All: e.changes.All, Pages: slices.Clone(e.changes.Pages), FontsChanged: e.changes.FontsChanged}
 }
 
 // Transaction 将多项修改作为一次原子操作提交，失败时保留原文档及历史
@@ -278,7 +354,9 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	next.encHold = beforeHold.clone()
 	next.history, next.historyIndex, next.historyLimit = nil, 0, 0
 	pending := &EditorChanges{}
+	var pendingConsumed []string
 	next.transactionChanges = pending
+	next.transactionConsumed = &pendingConsumed
 	*e = next
 	committed := false
 	defer func() {
@@ -301,9 +379,10 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	changed := e.revision != before.revision
 	changes := *pending
 	if e.transactionChanges != pending {
-		changes = EditorChanges{All: true}
+		changes = EditorChanges{All: true, FontsChanged: true}
 	}
 	e.transactionChanges = before.transactionChanges
+	e.transactionConsumed = before.transactionConsumed
 	if e.ownedTx == pending {
 		e.ownedTx = before.transactionChanges
 	}
@@ -322,8 +401,16 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 		e.fontMetrics = make(map[string]FontMetrics)
 	}
 	if changed {
+		if !changes.FontsChanged && e.transactionFontsChanged(&before, changes) {
+			changes.FontsChanged = true
+		}
 		e.serial, e.revision = before.serial, before.revision
-		e.recordTransaction(before, changes)
+		e.recordTransactionConsumed(before, changes, pendingConsumed)
+	} else if changes.FontsChanged {
+		if before.transactionChanges != nil {
+			before.transactionChanges.FontsChanged = true
+		}
+		e.changes.FontsChanged = true
 	}
 	committed = true
 	return nil
@@ -369,6 +456,14 @@ func (e *Editor) Undo() bool {
 	e.historyIndex--
 	change := e.history[e.historyIndex]
 	change.undo(e)
+	if len(change.consumedFonts) != 0 {
+		if e.pendingFonts == nil {
+			e.pendingFonts = make(map[string]bool, len(change.consumedFonts))
+		}
+		for _, key := range change.consumedFonts {
+			e.pendingFonts[key] = true
+		}
+	}
 	e.changes, e.objectIndices = change.changes, nil
 	e.invalidatePreviewPages(change.changes)
 	e.revision = change.before
@@ -383,6 +478,9 @@ func (e *Editor) Redo() bool {
 	}
 	change := e.history[e.historyIndex]
 	change.redo(e)
+	for _, key := range change.consumedFonts {
+		delete(e.pendingFonts, key)
+	}
 	e.changes, e.objectIndices = change.changes, nil
 	e.invalidatePreviewPages(change.changes)
 	e.historyIndex++
@@ -400,6 +498,9 @@ func (e *Editor) Revision() uint64 {
 // merge 合并同一事务中的变化范围
 // 入参: change 待合并的变化
 func (c *EditorChanges) merge(change EditorChanges) {
+	if change.FontsChanged {
+		c.FontsChanged = true
+	}
 	if c.All {
 		return
 	}
@@ -437,6 +538,7 @@ func (e *Editor) transactionState() Editor {
 	next.outlines = slices.Clone(e.outlines)
 	next.pdfDestinations = e.pdfDestinations.clone()
 	next.previewPages = maps.Clone(e.previewPages)
+	next.pendingFonts = maps.Clone(e.pendingFonts)
 	next.pageScope = slices.Clone(e.pageScope)
 	next.fontMetrics = maps.Clone(e.fontMetrics)
 	next.objectIndices = nil
@@ -468,6 +570,7 @@ func (e *Editor) transactionStateSharedSource() Editor {
 	next.outlines = slices.Clone(e.outlines)
 	next.pdfDestinations = e.pdfDestinations.clone()
 	next.previewPages = maps.Clone(e.previewPages)
+	next.pendingFonts = maps.Clone(e.pendingFonts)
 	next.pageScope = slices.Clone(e.pageScope)
 	next.fontMetrics = maps.Clone(e.fontMetrics)
 	next.objectIndices = nil
@@ -931,8 +1034,29 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 		return
 	}
 	if e.sameFontCacheView(source) {
-		if len(source.resources) > len(e.resources) {
-			e.resources = append(e.resources, source.resources[len(e.resources):]...)
+		prevLen := len(e.resources)
+		if len(source.resources) > prevLen {
+			added := source.resources[prevLen:]
+			e.resources = append(e.resources, added...)
+			if len(source.pendingFonts) != 0 {
+				for _, resource := range added {
+					if resource.font == nil {
+						continue
+					}
+					if resource.upgradedSource && source.pendingFonts[""] {
+						if e.pendingFonts == nil {
+							e.pendingFonts = make(map[string]bool)
+						}
+						e.pendingFonts[""] = true
+					}
+					if key := editorResourceID(resource.font.ID); key != "" && source.pendingFonts[key] {
+						if e.pendingFonts == nil {
+							e.pendingFonts = make(map[string]bool)
+						}
+						e.pendingFonts[key] = true
+					}
+				}
+			}
 		}
 		maps.Copy(e.fonts, source.fonts)
 		maps.Copy(e.images, source.images)
@@ -976,6 +1100,12 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 		existing[key] = true
 		recordExistingResourceFile(existingFiles, resource)
 		added[id] = true
+		if resource.font != nil && source.pendingFonts[key] {
+			if e.pendingFonts == nil {
+				e.pendingFonts = make(map[string]bool)
+			}
+			e.pendingFonts[key] = true
+		}
 	}
 	for id, font := range source.fonts {
 		if added[id] {
@@ -1015,11 +1145,37 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 // recordTransaction 记录事务快照，单页对象事务仅存按页增量，结构级事务保留完整快照
 // 入参: before 修改前的文档状态, changes 可选的事务变化范围
 func (e *Editor) recordTransaction(before Editor, changes ...EditorChanges) {
-	scope := EditorChanges{All: true}
+	scope := EditorChanges{All: true, FontsChanged: true}
 	if len(changes) != 0 {
 		scope = changes[0]
 	}
-	if change := e.recordChangeScope(scope); change != nil {
+	e.recordTransactionConsumed(before, scope, nil)
+}
+
+// recordTransactionConsumed 记录事务快照并补齐事务内消费的待消费字体列表
+// 入参: before 修改前的文档状态, scope 事务变化范围, extraConsumed 事务内累积消费的字体规范键
+func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, extraConsumed []string) {
+	change := e.recordChangeScope(scope)
+	if e.sameDocument(&before) && (len(before.pendingFonts) != 0 || len(extraConsumed) != 0) {
+		appendConsumed := func(key string) {
+			if e.pendingFonts[key] {
+				return
+			}
+			if e.transactionConsumed != nil && !slices.Contains(*e.transactionConsumed, key) {
+				*e.transactionConsumed = append(*e.transactionConsumed, key)
+			}
+			if change != nil && !slices.Contains(change.consumedFonts, key) {
+				change.consumedFonts = append(change.consumedFonts, key)
+			}
+		}
+		for key := range before.pendingFonts {
+			appendConsumed(key)
+		}
+		for _, key := range extraConsumed {
+			appendConsumed(key)
+		}
+	}
+	if change != nil {
 		if e.canRecordPageDelta(&before, scope) {
 			indexes := slices.Clone(scope.Pages)
 			beforePages, afterPages := make([]PageContent, len(indexes)), make([]PageContent, len(indexes))
@@ -1183,6 +1339,277 @@ func (e *Editor) syncLoadedSourcePages() {
 	}
 }
 
+// transactionFontsChanged 核验事务前后是否发生文档级字体声明或变更页PageRes变化
+// 入参: before 事务前编辑器快照, scope 事务变更范围
+// 返回: bool 是否发生字体声明变化
+func (e *Editor) transactionFontsChanged(before *Editor, scope EditorChanges) bool {
+	if !e.sameDocument(before) || !maps.Equal(before.fonts, e.fonts) || !sameEditorFontResources(before.resources, e.resources) || !sameEditorSourceFonts(before.source, e.source) {
+		return true
+	}
+	checkPageRes := func(bp, ep PageContent) bool {
+		if isUnloadedSourcePage(bp) && e.source != nil {
+			if src := e.source.pages[bp.ID]; src != nil && src.original != nil {
+				bp = editorSourceInitialPage(src)
+			}
+		}
+		if isUnloadedSourcePage(ep) && before.source != nil {
+			if src := before.source.pages[ep.ID]; src != nil && src.original != nil {
+				ep = editorSourceInitialPage(src)
+			}
+		}
+		return !slices.Equal(bp.PageRes, ep.PageRes) || !slices.Equal(bp.pageResources, ep.pageResources)
+	}
+	if !scope.All {
+		if len(before.pages) != len(e.pages) {
+			return true
+		}
+		for _, index := range scope.Pages {
+			if index < 0 || index >= len(e.pages) || checkPageRes(before.pages[index], e.pages[index]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(before.pages) == len(e.pages) {
+		sameOrder := true
+		for i := range e.pages {
+			if before.pages[i].ID != e.pages[i].ID {
+				sameOrder = false
+				break
+			}
+			if checkPageRes(before.pages[i], e.pages[i]) {
+				return true
+			}
+		}
+		if sameOrder {
+			return false
+		}
+	}
+	afterByID := make(map[string]PageContent, len(e.pages))
+	for _, p := range e.pages {
+		afterByID[p.ID] = p
+	}
+	beforeByID := make(map[string]PageContent, len(before.pages))
+	for i, p := range before.pages {
+		beforeByID[p.ID] = p
+		if np, ok := afterByID[p.ID]; !ok {
+			if !before.pageNoLocalRes(i) {
+				return true
+			}
+		} else if checkPageRes(p, np) {
+			return true
+		}
+	}
+	for i, p := range e.pages {
+		if _, ok := beforeByID[p.ID]; !ok && !e.pageNoLocalRes(i) {
+			return true
+		}
+	}
+	return false
+}
+
+// markFontChange 标记新增或升级字体声明，同步刷新最近变更、当前事务及待消费跟踪集合
+// 入参: id 字体资源标识, upgraded 是否为升级同源旧字体
+func (e *Editor) markFontChange(id string, upgraded bool) {
+	e.changes.FontsChanged = true
+	if e.transactionChanges != nil {
+		e.transactionChanges.FontsChanged = true
+	}
+	if e.pendingFonts == nil {
+		e.pendingFonts = make(map[string]bool)
+	}
+	if upgraded {
+		e.pendingFonts[""] = true
+		return
+	}
+	if key := editorResourceID(id); key != "" {
+		e.pendingFonts[key] = true
+	}
+}
+
+// consumePendingFonts 检查受影响页面是否首次引用待消费字体，命中后移出集合并返回被消费键列表
+// 入参: scope 变更范围
+// 返回: []string 本次消费的字体规范键
+func (e *Editor) consumePendingFonts(scope EditorChanges) []string {
+	if len(e.pendingFonts) == 0 {
+		return nil
+	}
+	var consumed []string
+	if e.pendingFonts[""] {
+		delete(e.pendingFonts, "")
+		consumed = append(consumed, "")
+	}
+	if len(e.pendingFonts) == 0 {
+		return consumed
+	}
+	mark := func(fontID string) {
+		if fontID == "" {
+			return
+		}
+		key := editorResourceID(fontID)
+		if key == "" {
+			key = fontID
+		}
+		if e.pendingFonts[key] {
+			delete(e.pendingFonts, key)
+			consumed = append(consumed, key)
+		}
+	}
+	var scanObject func(obj GraphicObject)
+	var scanClips func(clips *Clips)
+	var scanPattern func(fill *FillColor)
+	scanClips = func(clips *Clips) {
+		if clips == nil || len(e.pendingFonts) == 0 {
+			return
+		}
+		for _, clip := range clips.Clip {
+			for _, area := range clip.Area {
+				for _, text := range area.Text {
+					mark(text.Font)
+					scanClips(text.Clips)
+				}
+			}
+		}
+	}
+	scanPattern = func(fill *FillColor) {
+		if fill == nil || fill.Pattern == nil || len(e.pendingFonts) == 0 {
+			return
+		}
+		for obj := range fill.Pattern.CellContent.objects() {
+			scanObject(obj)
+		}
+	}
+	scanObject = func(obj GraphicObject) {
+		if len(e.pendingFonts) == 0 {
+			return
+		}
+		switch obj.Type {
+		case "TextObject":
+			if obj.TextObject != nil {
+				mark(obj.TextObject.Font)
+				scanClips(obj.TextObject.Clips)
+				scanPattern(obj.TextObject.FillColor)
+				scanPattern((*FillColor)(obj.TextObject.StrokeColor))
+			}
+		case "PathObject":
+			if obj.PathObject != nil {
+				scanClips(obj.PathObject.Clips)
+				scanPattern(obj.PathObject.FillColor)
+				scanPattern((*FillColor)(obj.PathObject.StrokeColor))
+			}
+		case "ImageObject":
+			if obj.ImageObject != nil {
+				scanClips(obj.ImageObject.Clips)
+				if obj.ImageObject.Border != nil {
+					scanPattern((*FillColor)(obj.ImageObject.Border.BorderColor))
+				}
+			}
+		case "CompositeObject":
+			if obj.CompositeObject != nil {
+				scanClips(obj.CompositeObject.Clips)
+			}
+		}
+	}
+	var scanBlocks func(blocks []PageBlock)
+	scanBlocks = func(blocks []PageBlock) {
+		for _, block := range blocks {
+			if len(e.pendingFonts) == 0 {
+				return
+			}
+			for _, obj := range block.Objects {
+				scanObject(obj)
+			}
+			for i := range block.TextObject {
+				scanObject(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i]})
+			}
+			for i := range block.PathObject {
+				scanObject(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i]})
+			}
+			for i := range block.ImageObject {
+				scanObject(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i]})
+			}
+			for i := range block.CompositeObject {
+				scanObject(GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i]})
+			}
+			scanBlocks(block.PageBlock)
+		}
+	}
+	scanPage := func(index int) {
+		if index < 0 || index >= len(e.pages) || len(e.pendingFonts) == 0 {
+			return
+		}
+		page := e.pages[index]
+		if isUnloadedSourcePage(page) {
+			return
+		}
+		for _, layer := range page.Content.Layer {
+			for _, obj := range layer.Objects {
+				scanObject(obj)
+			}
+			for i := range layer.TextObject {
+				scanObject(GraphicObject{Type: "TextObject", TextObject: &layer.TextObject[i]})
+			}
+			for i := range layer.PathObject {
+				scanObject(GraphicObject{Type: "PathObject", PathObject: &layer.PathObject[i]})
+			}
+			for i := range layer.ImageObject {
+				scanObject(GraphicObject{Type: "ImageObject", ImageObject: &layer.ImageObject[i]})
+			}
+			for i := range layer.CompositeObject {
+				scanObject(GraphicObject{Type: "CompositeObject", CompositeObject: &layer.CompositeObject[i]})
+			}
+			scanBlocks(layer.PageBlock)
+		}
+	}
+	if scope.All {
+		for index := range e.pages {
+			scanPage(index)
+		}
+	} else {
+		for _, index := range scope.Pages {
+			scanPage(index)
+		}
+	}
+	return consumed
+}
+
+// consumePendingFontsInParts 检查待提交XML增量部件是否引用了待消费新字体，命中后移出集合并返回被消费键列表
+// 入参: parts 待提交包文件映射
+// 返回: []string 本次消费的字体规范键
+func (e *Editor) consumePendingFontsInParts(parts map[string][]byte) []string {
+	if len(e.pendingFonts) == 0 || len(parts) == 0 {
+		return nil
+	}
+	var consumed []string
+	if e.pendingFonts[""] {
+		delete(e.pendingFonts, "")
+		consumed = append(consumed, "")
+	}
+	if len(e.pendingFonts) == 0 {
+		return consumed
+	}
+	for _, data := range parts {
+		if len(e.pendingFonts) == 0 {
+			break
+		}
+		refs, err := editorResourceReferences(data)
+		if err != nil {
+			continue
+		}
+		for _, ref := range refs {
+			key := editorResourceID(ref)
+			if key == "" {
+				key = ref
+			}
+			if e.pendingFonts[key] {
+				delete(e.pendingFonts, key)
+				consumed = append(consumed, key)
+			}
+		}
+	}
+	return consumed
+}
+
 // recordChange 分配修订标识并为已完成的有效修改预留记录
 // 入参: pages 受影响页码，省略表示全局变化
 // 返回: *editorChange 记录，未启用历史时为nil
@@ -1194,6 +1621,13 @@ func (e *Editor) recordChange(pages ...int) *editorChange {
 // 入参: scope 变更范围
 // 返回: *editorChange 可补充回放操作的记录
 func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
+	consumed := e.consumePendingFonts(scope)
+	if len(consumed) != 0 {
+		scope.FontsChanged = true
+		if e.transactionConsumed != nil {
+			*e.transactionConsumed = append(*e.transactionConsumed, consumed...)
+		}
+	}
 	e.invalidatePreviewPages(scope)
 	e.objectIndices = nil
 	e.changes = scope
@@ -1201,7 +1635,7 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 		e.transactionChanges.merge(scope)
 	}
 	e.serial++
-	change := editorChange{before: e.revision, after: e.serial, changes: scope}
+	change := editorChange{before: e.revision, after: e.serial, changes: scope, consumedFonts: consumed}
 	e.revision = e.serial
 	if e.historyLimit == 0 {
 		return nil

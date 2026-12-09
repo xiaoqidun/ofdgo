@@ -1079,6 +1079,7 @@ func (e *Editor) promoteScopedResource(id, kind string, srcScope, dstScope []*pa
 			res = editorResource{font: &f}
 		}
 		e.resources = append(e.resources, res)
+		e.markFontChange(newID, false)
 	case "MultiMedias":
 		mmRoot, parseErr := parseEditorXML(standalone)
 		if parseErr != nil {

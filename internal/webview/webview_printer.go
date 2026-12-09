@@ -46,6 +46,9 @@ type virtualPrinterStatus struct {
 func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
 	h.printerOpMu.Lock()
 	defer h.printerOpMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	h.configMu.Lock()
 	cfg := h.config.VirtualPrinter
 	h.configMu.Unlock()
@@ -53,19 +56,24 @@ func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
 		return
 	}
 	h.printerMu.Lock()
-	defer h.printerMu.Unlock()
 	if h.printerClosed || h.printerServer != nil {
+		h.printerMu.Unlock()
 		return
 	}
+	h.printerMu.Unlock()
 	srv, err := h.newVirtualPrinterServer(ctx, cfg.ListenAddress)
 	if err != nil {
 		if printer.Probe(cfg.ListenAddress) == "" {
+			h.printerMu.Lock()
 			h.printerError = err.Error()
+			h.printerMu.Unlock()
 		}
 		return
 	}
+	h.printerMu.Lock()
 	h.printerServer = srv
 	h.printerError = ""
+	h.printerMu.Unlock()
 }
 
 // stopVirtualPrinter 关闭正在运行的本地IPP虚拟打印服务并清理临时目录
@@ -123,7 +131,7 @@ func (h *host) queryVirtualPrinter() virtualPrinterStatus {
 	}
 }
 
-// updateVirtualPrinter 校验、热应用并持久化虚拟打印配置，服务启动失败时回滚先前状态
+// updateVirtualPrinter 校验、热应用并持久化虚拟打印配置，新服务启动或保存失败时保留原服务无断流
 // 入参: raw 前端传入配置
 // 返回: virtualPrinterStatus 最新状态, error 校验、启动或保存错误
 func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrinterStatus, error) {
@@ -142,47 +150,32 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 		return virtualPrinterStatus{}, errors.New("宿主已关闭")
 	}
 	oldSrv := h.printerServer
-	if oldSrv == nil && printer.Probe(next.ListenAddress) != "" {
-		h.printerMu.Unlock()
-		return h.queryVirtualPrinter(), nil
-	}
-	needRestart := !next.Enabled || oldSrv == nil || previous.ListenAddress != next.ListenAddress
-	stoppedOld := false
-	if needRestart && oldSrv != nil {
-		h.printerServer = nil
-		h.printerMu.Unlock()
-		_ = oldSrv.Close()
-		stoppedOld = true
-		h.printerMu.Lock()
-	}
+	h.printerMu.Unlock()
 	var startedSrv *printer.Server
-	if next.Enabled && (needRestart || h.printerServer == nil) {
+	var closeOld bool
+	var clearError bool
+	if !next.Enabled {
+		closeOld = oldSrv != nil
+		clearError = true
+	} else if oldSrv == nil && printer.Probe(next.ListenAddress) != "" {
+		if previous.ListenAddress != next.ListenAddress {
+			return virtualPrinterStatus{}, errors.New("目标地址已有打印服务运行")
+		}
+		clearError = true
+	} else if oldSrv == nil || previous.ListenAddress != next.ListenAddress {
 		srv, startErr := h.newVirtualPrinterServer(context.Background(), next.ListenAddress)
 		if startErr != nil {
-			conflict := printer.Probe(next.ListenAddress) != ""
-			if previous.Enabled {
-				if restored, restoreErr := h.newVirtualPrinterServer(context.Background(), previous.ListenAddress); restoreErr == nil {
-					h.printerServer = restored
-					h.printerError = ""
-				} else if printer.Probe(previous.ListenAddress) == "" {
-					h.printerError = restoreErr.Error()
-				}
-			}
-			h.printerMu.Unlock()
-			if conflict {
+			if printer.Probe(next.ListenAddress) != "" {
 				return virtualPrinterStatus{}, errors.New("目标地址已有打印服务运行")
 			}
 			return virtualPrinterStatus{}, fmt.Errorf("启动虚拟打印服务失败: %w", startErr)
 		}
-		h.printerServer = srv
-		h.printerError = ""
 		startedSrv = srv
-	} else if !next.Enabled {
-		h.printerError = ""
+		closeOld = oldSrv != nil
+		clearError = true
 	}
-	h.printerMu.Unlock()
 	h.configMu.Lock()
-	saveErr := error(nil)
+	var saveErr error
 	if h.config.VirtualPrinter != next {
 		updated := h.config
 		updated.VirtualPrinter = next
@@ -191,26 +184,24 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 	h.configMu.Unlock()
 	if saveErr != nil {
 		if startedSrv != nil {
-			h.printerMu.Lock()
-			if h.printerServer == startedSrv {
-				h.printerServer = nil
-			}
-			h.printerMu.Unlock()
 			_ = startedSrv.Close()
 		}
-		if stoppedOld && previous.Enabled {
-			h.printerMu.Lock()
-			if !h.printerClosed && h.printerServer == nil {
-				if restored, restoreErr := h.newVirtualPrinterServer(context.Background(), previous.ListenAddress); restoreErr == nil {
-					h.printerServer = restored
-					h.printerError = ""
-				} else if printer.Probe(previous.ListenAddress) == "" {
-					h.printerError = restoreErr.Error()
-				}
-			}
-			h.printerMu.Unlock()
-		}
 		return virtualPrinterStatus{}, saveErr
+	}
+	if startedSrv != nil || closeOld || clearError {
+		h.printerMu.Lock()
+		if startedSrv != nil {
+			h.printerServer = startedSrv
+		} else if closeOld {
+			h.printerServer = nil
+		}
+		if clearError {
+			h.printerError = ""
+		}
+		h.printerMu.Unlock()
+	}
+	if closeOld && oldSrv != nil {
+		_ = oldSrv.Close()
 	}
 	return h.queryVirtualPrinter(), nil
 }
@@ -330,26 +321,7 @@ func (h *host) prepareVirtualPrinterOutput(ctx context.Context, job printer.Job)
 		DefaultName: printer.SanitizeFileName(job.Name) + ".ofd",
 		Filters:     []guigo.FileFilter{{Name: "OFD文档", Pattern: "*.ofd"}},
 	}
-	var targetPath string
-	var err error
-	var retryTimer *time.Timer
-	for {
-		targetPath, err = window.SaveFile(ctx, opts)
-		if !errors.Is(err, guigo.ErrDialogBusy) {
-			break
-		}
-		if retryTimer == nil {
-			retryTimer = time.NewTimer(250 * time.Millisecond)
-			defer retryTimer.Stop()
-		} else {
-			retryTimer.Reset(250 * time.Millisecond)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-retryTimer.C:
-		}
-	}
+	targetPath, err := h.promptVirtualPrinterPath(ctx, opts, window.Activate, window.SaveFile)
 	if errors.Is(err, guigo.ErrCanceled) {
 		return nil, nil
 	}
@@ -362,4 +334,36 @@ func (h *host) prepareVirtualPrinterOutput(ctx context.Context, job printer.Job)
 	return func(_ context.Context, out printer.Output) error {
 		return printer.SaveToFile(out.Path, targetPath)
 	}, nil
+}
+
+// promptVirtualPrinterPath 唤起主窗口并等待保存对话框空闲后获取目标路径，繁忙时提示先关闭当前对话框
+// 入参: ctx 作业准备Context, opts 保存对话框选项, activate 窗口激活回调, saveFile 保存对话框回调
+// 返回: string 目标文件路径, error 取消或对话框错误
+func (h *host) promptVirtualPrinterPath(ctx context.Context, opts guigo.DialogOptions, activate func() error, saveFile func(context.Context, guigo.DialogOptions) (string, error)) (string, error) {
+	if activate != nil {
+		_ = activate()
+	}
+	var retryTimer *time.Timer
+	busyNotified := false
+	for {
+		targetPath, err := saveFile(ctx, opts)
+		if !errors.Is(err, guigo.ErrDialogBusy) {
+			return targetPath, err
+		}
+		if !busyNotified {
+			busyNotified = true
+			h.emit("ofdgo.error", "当前已有打开的对话框，请先关闭后再保存虚拟打印文档")
+		}
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(250 * time.Millisecond)
+			defer retryTimer.Stop()
+		} else {
+			retryTimer.Reset(250 * time.Millisecond)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-retryTimer.C:
+		}
+	}
 }

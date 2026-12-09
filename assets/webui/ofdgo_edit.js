@@ -6,6 +6,7 @@ const PX_PER_MM = 96 / 25.4;
 const FORMAT_KEYS = ["font", "size", "color", "bold", "italic", "underline", "strikeout", "shadow", "background"];
 const RICH_CLIPBOARD = "application/x-ofdgo-rich-text";
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+let textMeasureContext = null;
 
 export class RichTextSession {
 	constructor(editor, model, faces = new Map(), imports = [], resources = new Map()) {
@@ -26,6 +27,9 @@ export class RichTextSession {
 		this.caret = [0, 0];
 		this.entries = [{ typing: { ...this.typing }, caret: [...this.caret] }];
 		this.index = 0;
+		this.distributeCache = new Map();
+		this.pendingDistribute = new Map();
+		this.distributeFrame = 0;
 		this.selectionListener = () => {
 			if (editor.input !== this.editing || this.rendering || this.editing.composing) return;
 			const caret = editTextSelection(this.editing.input);
@@ -48,10 +52,12 @@ export class RichTextSession {
 		return graphemeRange(this.text, ...[...this.caret].sort((a, b) => a - b));
 	}
 	formatAt(position) {
+		const text = this.text;
+		const target = position > 0 && text[position - 1] === "\n" && position < text.length ? position + 1 : position;
 		let offset = 0;
 		for (const run of this.model.runs) {
 			offset += run.text.length;
-			if (position <= offset) return run.format;
+			if (target <= offset) return run.format;
 		}
 		return this.model.runs.at(-1)?.format || this.typing;
 	}
@@ -172,11 +178,12 @@ export class RichTextSession {
 	}
 	readInput() {
 		if (this.editing.composing) return;
+		const before = this.beforeCaret;
+		this.beforeCaret = null;
 		const value = editTextValue(this.editing.input), previous = this.text;
 		if (value === previous) return;
 		const caret = editTextSelection(this.editing.input) || this.caret;
 		let start = 0, end = previous.length, nextEnd = value.length;
-		const before = this.beforeCaret;
 		if (before && value.startsWith(previous.slice(0, before[0])) && value.endsWith(previous.slice(before[1]))
 			&& value.length >= previous.length - before[1] + before[0]) {
 			start = before[0]; end = before[1]; nextEnd = value.length - (previous.length - end);
@@ -191,7 +198,7 @@ export class RichTextSession {
 		this.model.runs = normalizeRuns([...sliceRuns(this.model.runs, 0, start),
 			{ text: value.slice(start, nextEnd), format: { ...this.typing } }, ...sliceRuns(this.model.runs, end, previous.length)]);
 		this.caret = caret;
-		this.beforeCaret = null;
+		if (nextEnd === start && end > start && this.model.runs.length) this.typing = { ...this.formatAt(Math.min(...caret)) };
 		this.record(runs);
 		this.render();
 	}
@@ -243,7 +250,7 @@ export class RichTextSession {
 	}
 	render() {
 		this.rendering = true;
-		const input = this.editing.input, layout = this.model.layout, lines = [[]], positions = [], distributed = [];
+		const input = this.editing.input, layout = this.model.layout, lines = [[]], distributed = [];
 		const autoWidth = this.model.autoWidth && !layout.wrap;
 		Object.assign(input.style, { whiteSpace: layout.wrap ? "pre-wrap" : "pre",
 			lineHeight: layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal",
@@ -258,7 +265,6 @@ export class RichTextSession {
 		if (!lines[0].length) lines[0].push({ text: "", format: this.typing });
 		this.editor.fitTextInput();
 		const previous = this.renderedLines || [];
-		let offset = 0;
 		this.renderedLines = lines.map((parts, index) => {
 			const layout = { ...this.model.layout, ...this.model.paragraphs?.[index] };
 			const align = layout.align || this.model.layout.align || "left";
@@ -285,31 +291,78 @@ export class RichTextSession {
 					lineHeight: layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal", letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`, textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`,
 					textAlignLast: !distribute && align === "distributed" ? "justify" : "auto", textJustify: align === "distributed" ? "inter-character" : "auto" });
 			}
-			if (distribute && (autoWidth || previous[index]?.node !== paragraph)) distributed.push(paragraph);
+			if (distribute && (autoWidth || previous[index]?.node !== paragraph)) distributed.push({ paragraph, key });
 			if (input.childNodes[index] !== paragraph) input.insertBefore(paragraph, input.childNodes[index] || null);
 			return { key, node: paragraph };
 		});
 		while (input.childNodes.length > lines.length) input.lastChild.remove();
 		if (autoWidth) input.style.width = getComputedStyle(input).width;
-		for (const paragraph of distributed) distributeParagraph(input, paragraph);
-		for (const [index, paragraph] of [...input.children].entries()) {
-			if (index) offset++;
-			const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
-			let node;
-			while ((node = walker.nextNode())) {
-				positions.push({ node, start: offset, end: offset + node.textContent.length });
-				offset += node.textContent.length;
+		if (distributed.length) {
+			const width = input.offsetWidth;
+			for (const entry of distributed) {
+				const cacheKey = `${entry.key}|${width}`;
+				const cached = this.distributeCache.get(cacheKey);
+				if (cached) {
+					this.pendingDistribute.delete(entry.paragraph);
+					applyDistributedParagraph(entry.paragraph, cached);
+				} else {
+					this.pendingDistribute.set(entry.paragraph, entry);
+				}
 			}
+		}
+		for (const paragraph of this.pendingDistribute.keys()) {
+			if (paragraph.parentNode !== input) this.pendingDistribute.delete(paragraph);
 		}
 		input.style.fontSize = this.model.runs.length ? "0px" : `${this.typing.size * PX_PER_MM}px`;
 		input.style.caretColor = this.typing.color || "#000000";
 		this.editing.range = null;
 		input.focus({ preventScroll: true });
-		restoreTextSelection(positions, this.caret);
+		restoreTextSelection(collectTextPositions(input), this.caret);
 		this.rendering = false;
+		if (this.pendingDistribute.size) this.scheduleDistribute();
+		else if (this.distributeFrame) { cancelAnimationFrame(this.distributeFrame); this.distributeFrame = 0; }
+	}
+	scheduleDistribute() {
+		cancelAnimationFrame(this.distributeFrame);
+		this.distributeFrame = requestAnimationFrame(() => {
+			this.distributeFrame = 0;
+			if (this.editor.input !== this.editing || this.editing.composing || this.editing.saving) return;
+			const input = this.editing.input;
+			const active = [...this.pendingDistribute.values()].filter(entry => entry.paragraph.parentNode === input);
+			this.pendingDistribute.clear();
+			if (!active.length) return;
+			const width = input.offsetWidth;
+			const uncached = [];
+			for (const entry of active) {
+				entry.cacheKey = `${entry.key}|${width}`;
+				if (!this.distributeCache.has(entry.cacheKey)) uncached.push(entry);
+			}
+			if (uncached.length) {
+				const measured = measureDistributedParagraphs(input, uncached.map(entry => entry.paragraph), width);
+				for (let i = 0; i < uncached.length; i++) {
+					if (this.distributeCache.size >= 128) this.distributeCache.delete(this.distributeCache.keys().next().value);
+					this.distributeCache.set(uncached[i].cacheKey, measured[i]);
+				}
+			}
+			const caret = editTextSelection(input) || this.caret;
+			this.rendering = true;
+			try {
+				for (const entry of active) {
+					const rows = this.distributeCache.get(entry.cacheKey);
+					if (rows?.length) applyDistributedParagraph(entry.paragraph, rows);
+				}
+				restoreTextSelection(collectTextPositions(input), caret);
+			} finally {
+				this.rendering = false;
+			}
+		});
 	}
 	destroy() {
 		clearTimeout(this.previewTimer);
+		cancelAnimationFrame(this.distributeFrame);
+		this.distributeFrame = 0;
+		this.pendingDistribute.clear();
+		this.distributeCache.clear();
 		document.removeEventListener("selectionchange", this.selectionListener);
 		for (const face of this.faces.values()) document.fonts.delete(face);
 	}
@@ -394,7 +447,7 @@ export class ObjectIndex {
 		this.root = build(0, items.length);
 	}
 
-	queryBox(box) {
+	queryBox(box, parent = "") {
 		const result = [];
 		const intersects = node => node.x <= box.x + box.width && node.x + node.width >= box.x
 			&& node.y <= box.y + box.height && node.y + node.height >= box.y;
@@ -402,13 +455,29 @@ export class ObjectIndex {
 			if (!node || !intersects(node)) return;
 			if (node.items) {
 				for (const item of node.items) {
-					if (!item.parent && item.x >= box.x && item.x + item.width <= box.x + box.width
+					if ((item.parent || "") === parent && item.x >= box.x && item.x + item.width <= box.x + box.width
 						&& item.y >= box.y && item.y + item.height <= box.y + box.height) result.push(item);
 				}
 			} else { visit(node.left); visit(node.right); }
 		};
 		visit(this.root);
 		return result.sort((a, b) => a.order - b.order);
+	}
+
+	queryIntersects(box) {
+		const result = [];
+		const intersects = node => node.x <= box.x + box.width && node.x + node.width >= box.x
+			&& node.y <= box.y + box.height && node.y + node.height >= box.y;
+		const visit = node => {
+			if (!node || !intersects(node)) return;
+			if (node.items) {
+				for (const item of node.items) {
+					if (intersects(item)) result.push(item);
+				}
+			} else { visit(node.left); visit(node.right); }
+		};
+		visit(this.root);
+		return result.sort((a, b) => b.order - a.order);
 	}
 
 	query(point, tolerance = 0) {
@@ -438,6 +507,13 @@ export class CanvasEditor {
 		this.parentNodes = new Set();
 		this.tool = "";
 		this.clearSeq = 0;
+		this.inkQueue = [];
+		this.inkLayers = new Map();
+		this.inkSubmitting = false;
+		this.inkFlushing = false;
+		this.inkFlushPromise = null;
+		this.nudgeTimer = null;
+		this.pendingNudge = null;
 		viewer.addEventListener("pointerdown", (event) => this.start(event));
 		viewer.addEventListener("pointermove", (event) => this.move(event));
 		viewer.addEventListener("pointerup", (event) => this.end(event));
@@ -480,8 +556,16 @@ export class CanvasEditor {
 		if (!enabled) {
 			this.setTool("");
 			this.clear();
-			this.pageItemMap.clear();
 		}
+	}
+
+	clearPages() {
+		this.pageItemMap.clear();
+		this.clearInkQueue();
+	}
+
+	detachPage(index) {
+		this.pageItemMap.delete(index);
 	}
 
 	setTool(tool) {
@@ -495,76 +579,125 @@ export class CanvasEditor {
 	}
 
 	mount(index, page, surface) {
-		surface.querySelector(".edit-layer")?.remove();
 		const crop = this.crop?.item.index === index ? this.crop : null;
+		const keepCrop = Boolean(crop && !crop.committing);
 		if (crop) this.closeCrop(true);
 		const pending = this.pendingSelection?.index === index;
-		const selected = new Set(pending ? this.pendingSelection.ids || page.objects.slice(-1).map(item => item.id)
-			: this.items().filter(item => item.index === index && typeof item.id === "string").map(item => item.id));
+		const prevSelectedIds = new Set(this.items().filter(item => item.index === index && typeof item.id === "string").map(item => item.id));
+		const selected = new Set(pending ? this.pendingSelection.ids || page.objects.slice(-1).map(item => item.id) : prevSelectedIds);
 		const selection = [], items = [];
-		const layer = document.createElement("div");
-		layer.className = "edit-layer";
+		const existingLayer = surface.querySelector(":scope > .edit-layer:not(.edit-selection):not(.edit-crop)");
+		const existingEntry = this.pageItemMap.get(index);
+		const reuse = Boolean(existingLayer && existingEntry?.layer === existingLayer);
+		const oldById = reuse ? existingEntry.byId : null;
+		const layer = reuse ? existingLayer : document.createElement("div");
+		if (!reuse) {
+			existingLayer?.remove();
+			layer.className = "edit-layer";
+		}
 		const artwork = new Map([...surface.querySelectorAll("[data-ofd-object], [data-ofd-child]")].map((node, order) => [node.getAttribute("data-ofd-object") || node.getAttribute("data-ofd-child"), { node, order }]));
 		const paintOrder = object => artwork.get(object.id)?.order ?? artwork.get(object.id.split("/")[0])?.order ?? 0;
 		const objects = [...page.objects].sort((a, b) => paintOrder(a) - paintOrder(b));
+		const seenIds = new Set();
 		for (const [order, object] of objects.entries()) {
-			const node = document.createElement("div");
-			node.className = "edit-object";
+			const oldItem = !seenIds.has(object.id) ? oldById?.get(object.id) : null;
+			seenIds.add(object.id);
+			let node = oldItem?.node;
+			if (!node) {
+				node = document.createElement("div");
+				node.className = "edit-object";
+				node.tabIndex = 0;
+				node.addEventListener("focus", () => {
+					const current = this.nodes.get(node);
+					if (!current) return;
+					if (this.input) this.selectAfterText(current);
+					else this.select(current);
+				});
+			}
 			node.classList.toggle("read-only", !canEditObject(object, "move"));
-			node.title = objectEditReason(object);
-			node.tabIndex = 0;
+			const title = objectEditReason(object);
+			if (node.title !== title) node.title = title;
 			const item = { ...object, order, index, page: { width: page.width, height: page.height }, node, surface };
 			item.artwork = artwork.get(object.id)?.node;
+			const oldNote = oldItem ? node.querySelector(":scope > .edit-note-icon") : null;
 			if (object.note) {
-				const icon = document.createElement("span");
-				icon.className = "edit-note-icon";
-				icon.textContent = "\u24d8";
-				node.append(icon);
-			}
-			if (object.type === "PathObject" && (object.shape || object.outline || object.contours?.length)) {
-				node.classList.add("edit-contour");
-				const svg = document.createElementNS(SVG_NAMESPACE, "svg");
-				svg.classList.add("edit-outline");
-				svg.setAttribute("preserveAspectRatio", "none");
-				let contour;
-				if (object.shape || object.oriented || !object.contours?.length) {
-					const shape = object.shape || object.oriented?.kind;
-					contour = document.createElementNS(SVG_NAMESPACE, shape === "line" ? "line" : shape === "ellipse" ? "ellipse" : shape === "rectangle" ? "rect" : "path");
-					if (!shape) contour.setAttribute("d", object.outline);
-					svg.append(contour);
-				} else {
-					for (const path of object.contours) {
-						const contour = document.createElementNS(SVG_NAMESPACE, "path");
-						contour.setAttribute("d", path.path);
-						svg.append(contour);
-					}
+				if (!oldNote) {
+					const icon = document.createElement("span");
+					icon.className = "edit-note-icon";
+					icon.textContent = "\u24d8";
+					node.append(icon);
 				}
-				node.append(svg);
-				item.contour = { svg, path: contour };
+			} else if (oldNote) {
+				oldNote.remove();
+			}
+			const needContour = object.type === "PathObject" && Boolean(object.shape || object.outline || object.contours?.length);
+			if (needContour) {
+				node.classList.add("edit-contour");
+				const single = Boolean(object.shape || object.oriented || !object.contours?.length);
+				const shape = object.shape || object.oriented?.kind || "";
+				const tag = shape === "line" ? "line" : shape === "ellipse" ? "ellipse" : shape === "rectangle" ? "rect" : "path";
+				const contourKey = single ? `s:${tag}:${shape ? "" : object.outline || ""}` : `m:${object.contours.map(path => path.path).join("\0")}`;
+				if (oldItem?.contour && oldItem.contourKey === contourKey && oldItem.contour.svg.parentNode === node) {
+					item.contour = oldItem.contour;
+					item.contourKey = contourKey;
+				} else {
+					oldItem?.contour?.svg.remove();
+					const svg = document.createElementNS(SVG_NAMESPACE, "svg");
+					svg.classList.add("edit-outline");
+					svg.setAttribute("preserveAspectRatio", "none");
+					let contour;
+					if (single) {
+						contour = document.createElementNS(SVG_NAMESPACE, tag);
+						if (!shape) contour.setAttribute("d", object.outline);
+						svg.append(contour);
+					} else {
+						for (const path of object.contours) {
+							const element = document.createElementNS(SVG_NAMESPACE, "path");
+							element.setAttribute("d", path.path);
+							svg.append(element);
+						}
+					}
+					node.append(svg);
+					item.contour = { svg, path: contour };
+					item.contourKey = contourKey;
+				}
+			} else {
+				node.classList.remove("edit-contour");
+				oldItem?.contour?.svg.remove();
 			}
 			this.nodes.set(node, item);
 			items.push(item);
-			node.addEventListener("focus", () => {
-				if (this.input) this.selectAfterText(item);
-				else this.select(item);
-			});
-			this.place(item);
-			layer.append(node);
-			if (selected.has(object.id)) {
-				selection.push(item);
+			const unchanged = Boolean(oldItem && !prevSelectedIds.has(object.id) && !selected.has(object.id)
+				&& !node.style.transform && !item.artwork?.hasAttribute("transform")
+				&& oldItem.x === item.x && oldItem.y === item.y && oldItem.width === item.width && oldItem.height === item.height
+				&& !item.oriented && !oldItem.oriented && !item.shape && !oldItem.shape && !item.textFrame && !oldItem.textFrame
+				&& (!item.contour || oldItem.contourKey === item.contourKey));
+			if (!unchanged) this.place(item);
+			if (selected.has(object.id)) selection.push(item);
+		}
+		if (reuse) {
+			for (const [id, oldItem] of oldById) {
+				if (!seenIds.has(id)) oldItem.node.remove();
 			}
+			for (let i = 0; i < items.length; i++) {
+				const node = items[i].node;
+				if (layer.childNodes[i] !== node) layer.insertBefore(node, layer.childNodes[i] || null);
+			}
+		} else {
+			for (const item of items) layer.append(item.node);
+			surface.append(layer);
 		}
 		this.pages.set(surface, { index, width: page.width, height: page.height, items, hitIndex: new ObjectIndex(items) });
 		this.pageItemMap.set(index, { layer, items, byId: new Map(items.map(item => [item.id, item])) });
-		surface.append(layer);
 		if (pending || selected.size) this.setSelection(selection, true);
 		if (pending) this.pendingSelection = null;
-		if (crop && selection.length === 1 && selection[0].id === crop.item.id
+		this.reconcileInkPreview(index, page, surface);
+		if (keepCrop && selection.length === 1 && selection[0].id === crop.item.id
 			&& ["x", "y", "width", "height"].every(key => selection[0][key] === crop.item[key])) {
 			this.startCrop(selection[0], crop.pagePreview);
 			this.crop.box = { ...crop.box };
 			this.paintCrop();
-		} else if (crop) {
+		} else if (keepCrop) {
 			crop.pagePreview.urls.forEach(url => URL.revokeObjectURL(url));
 		}
 	}
@@ -655,6 +788,7 @@ export class CanvasEditor {
 			const y = box.y + box.height * (corner.includes("n") ? 0 : corner.includes("s") ? 1 : .5);
 			handle.style.left = `${(a * x + c * y + e - bounds.x) * scale * PX_PER_MM}px`;
 			handle.style.top = `${(b * x + d * y + f - bounds.y) * scale * PX_PER_MM}px`;
+			handle.style.cursor = orientedCursor(corner, frame.matrix, this.options.rotation());
 		}
 		const { svg, path } = item.contour;
 		svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
@@ -711,9 +845,16 @@ export class CanvasEditor {
 			return true;
 		});
 		this.cancelNudge();
+		if (!restoring && items.length && !this.input) {
+			const domSelection = document.getSelection();
+			if (domSelection && !domSelection.isCollapsed) {
+				const anchor = domSelection.anchorNode?.nodeType === 1 ? domSelection.anchorNode : domSelection.anchorNode?.parentElement;
+				if (!anchor?.closest("input, textarea, [contenteditable]")) domSelection.removeAllRanges();
+			}
+		}
 		const previous = this.selected;
 		if (this.crop && (items.length !== 1 || items[0] !== this.crop.item)) this.closeCrop();
-		if (this.selected?.items) this.selected.node.remove();
+		if (this.selected?.items && this.selected.node?.classList.contains("edit-selection")) this.selected.node.remove();
 		for (const item of this.items()) {
 			item.node.classList.remove("selected", "multi-selected");
 			item.node.setAttribute("data-pressed", "false");
@@ -821,15 +962,21 @@ export class CanvasEditor {
 		}
 		if (this.input) {
 			if (event.button === 0 && !this.input.input.contains(event.target)) {
-				if (this.input.composing) this.commitText();
-				else {
+				if (this.input.composing) {
+					this.input.pendingSelectTarget = {
+						target: this.targetAt(event),
+						index: this.pages.get(event.target.closest(".page-surface"))?.index,
+					};
+					this.commitText();
+				} else {
 					event.preventDefault();
 					this.selectAfterText(this.targetAt(event), this.pages.get(event.target.closest(".page-surface"))?.index);
 				}
 			}
 			return;
 		}
-		if (!this.enabled || this.options.busy() || this.nudgeCommit || event.button !== 0 || this.drag) {
+		const blocked = this.tool.startsWith("pen-") ? this.isInkBlocked() : this.options.busy();
+		if (!this.enabled || blocked || this.nudgeCommit || event.button !== 0 || this.drag) {
 			return;
 		}
 		if (this.crop) {
@@ -840,8 +987,11 @@ export class CanvasEditor {
 			event.preventDefault();
 			this.focus();
 			const { item, box } = this.crop;
+			const rect = item.surface.getBoundingClientRect(), rotation = this.options.rotation();
 			this.drag = { crop: true, box: { ...box }, pointerID: event.pointerId, corner: resizeCorner(this.crop.node, event),
-				page: item.page, rect: item.surface.getBoundingClientRect(), rotation: this.options.rotation(), clientX: event.clientX, clientY: event.clientY };
+				page: item.page, surface: item.surface, rect, rotation,
+				origin: pagePoint(event.clientX, event.clientY, rect, item.page, rotation),
+				clientX: event.clientX, clientY: event.clientY };
 			this.viewer.setPointerCapture(event.pointerId);
 			return;
 		}
@@ -900,17 +1050,6 @@ export class CanvasEditor {
 			rect: item.surface.getBoundingClientRect(), rotation: this.options.rotation(),
 			clientX: event.clientX, clientY: event.clientY,
 		};
-		const extent = this.drag.extent = document.createElement("div");
-		Object.assign(extent.style, { position: "absolute", left: "0", top: "0", pointerEvents: "none",
-			width: `${this.viewer.scrollWidth}px`, height: `${this.viewer.scrollHeight}px` });
-		this.viewer.append(extent);
-		if (!this.drag.corner) {
-			const selected = this.items();
-			const targets = (this.pages.get(item.surface)?.items || [])
-				.filter(member => !selected.some(item => item === member || typeof item.id === "string" && typeof member.id === "string" && (item.id.startsWith(member.id + "/") || member.id.startsWith(item.id + "/"))));
-			targets.push({ x: 0, y: 0, ...item.page });
-			this.drag.alignment = new AlignmentIndex(targets);
-		}
 		this.viewer.setPointerCapture(event.pointerId);
 	}
 
@@ -989,21 +1128,25 @@ export class CanvasEditor {
 		drag.pointer = event;
 		if (drag.ink) {
 			this.moveInk(event, drag);
+			this.autoScroll(drag);
 			return;
 		}
 		if (drag.erase) {
 			this.moveErase(event, drag);
+			this.autoScroll(drag);
 			return;
 		}
 		if (drag.crop) {
-			const from = pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
+			const from = drag.origin ||= pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
 			const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
 			this.crop.box = cropBox(drag.box, this.crop.item.imageBounds, to.x - from.x, to.y - from.y, drag.corner);
 			this.paintCrop();
+			this.autoScroll(drag);
 			return;
 		}
 		if (drag.shape) {
 			this.moveShape(event, drag);
+			this.autoScroll(drag);
 			return;
 		}
 		if (drag.marquee) {
@@ -1038,6 +1181,12 @@ export class CanvasEditor {
 		}
 		if (!drag.change && !drag.box && Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < 3) {
 			return;
+		}
+		if (!drag.extent) {
+			const extent = drag.extent = document.createElement("div");
+			Object.assign(extent.style, { position: "absolute", left: "0", top: "0", pointerEvents: "none",
+				width: `${this.viewer.scrollWidth}px`, height: `${this.viewer.scrollHeight}px` });
+			this.viewer.append(extent);
 		}
 		const from = drag.origin ||= pagePoint(drag.clientX, drag.clientY, drag.rect, drag.item.page, drag.rotation);
 		const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.item.page, drag.rotation);
@@ -1079,23 +1228,34 @@ export class CanvasEditor {
 			drag.box = reshapeBox(drag.item, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
 			const original = drag.item.geometry, box = drag.box || original;
 			this.placeShape(drag.item, box);
-			let a, b = 0, c = 0, d;
 			if (lineShape(drag.item.shape)) {
-				const length = original.width ** 2 + original.height ** 2;
-				a = d = (box.width * original.width + box.height * original.height) / length;
-				b = (box.height * original.width - box.width * original.height) / length;
-				c = -b;
-			} else {
-				a = box.width / original.width;
-				d = box.height / original.height;
+				if (!drag.preview) {
+					const shapeNode = drag.item.artwork?.matches?.("path, line") ? drag.item.artwork : drag.item.artwork?.querySelector?.("path, line");
+					const stroke = shapeNode?.getAttribute("stroke") || drag.item.strokeColor || "#000000";
+					const lineWidth = Number.parseFloat(shapeNode?.getAttribute("stroke-width")) || drag.item.lineWidth || 0.353;
+					const created = this.createPreview(drag.item.surface, drag.item.page, drag.item.shape, { fill: false, stroke: true, strokeColor: stroke, lineWidth });
+					created.node.setAttribute("stroke-linecap", shapeNode?.getAttribute("stroke-linecap") || "round");
+					created.node.setAttribute("stroke-linejoin", shapeNode?.getAttribute("stroke-linejoin") || "round");
+					const dash = shapeNode?.getAttribute("stroke-dasharray");
+					if (dash) created.node.setAttribute("stroke-dasharray", dash);
+					const strokeOpacity = shapeNode?.getAttribute("stroke-opacity");
+					if (strokeOpacity) created.node.setAttribute("stroke-opacity", strokeOpacity);
+					const opacity = shapeNode?.getAttribute("opacity") || (drag.item.alpha != null && drag.item.alpha < 255 ? String(drag.item.alpha / 255) : "");
+					if (opacity) created.node.setAttribute("opacity", opacity);
+					drag.preview = created.preview;
+					drag.previewNode = created.node;
+					if (drag.item.artwork) {
+						drag.hiddenArtwork = drag.item.artwork;
+						drag.artworkVisibility = drag.item.artwork.style.visibility;
+						drag.item.artwork.style.visibility = "hidden";
+					}
+				}
+				paintShape(drag.previewNode, drag.item.shape, box);
+				return;
 			}
-			const x = box.x - a * original.x - c * original.y, y = box.y - b * original.x - d * original.y;
-			drag.item.artwork?.setAttribute("transform", `matrix(${a} ${b} ${c} ${d} ${x} ${y})`);
-			if (lineShape(drag.item.shape) && drag.item.shape !== "line") {
-				const path = drag.item.contour.path;
-				path.setAttribute("d", arrowPath(drag.item.shape, original));
-				path.setAttribute("transform", `matrix(${a} ${b} ${c} ${d} ${x - Math.min(box.x, box.x + box.width)} ${y - Math.min(box.y, box.y + box.height)})`);
-			}
+			const a = box.width / original.width, d = box.height / original.height;
+			const x = box.x - a * original.x, y = box.y - d * original.y;
+			drag.item.artwork?.setAttribute("transform", `matrix(${a} 0 0 ${d} ${x} ${y})`);
 			return;
 		}
 		const transform = drag.item.type === "TextObject" ? textTransform : objectTransform;
@@ -1110,13 +1270,23 @@ export class CanvasEditor {
 
 	scroll() {
 		const drag = this.drag;
-		if (!drag || !drag.item && !drag.marquee || !drag.pointer) {
+		if (!drag) return;
+		const surface = drag.item?.surface || drag.surface;
+		if (!surface?.isConnected) {
 			this.cancel();
 			return;
 		}
-		drag.origin ||= pagePoint(drag.clientX, drag.clientY, drag.rect, drag.item?.page || drag.page, drag.rotation);
-		drag.rect = (drag.item?.surface || drag.surface).getBoundingClientRect();
-		this.move(drag.pointer);
+		const page = drag.item?.page || drag.page;
+		if (drag.clientX !== undefined && drag.clientY !== undefined && !drag.origin && page) {
+			drag.origin = pagePoint(drag.clientX, drag.clientY, drag.rect, page, drag.rotation);
+		}
+		drag.rect = surface.getBoundingClientRect();
+		if (drag.pointer) {
+			const pointer = drag.pointer;
+			this.move({ pointerId: pointer.pointerId, clientX: pointer.clientX, clientY: pointer.clientY,
+				shiftKey: pointer.shiftKey, altKey: pointer.altKey, pointerType: pointer.pointerType,
+				pressure: pointer.pressure, timeStamp: performance.now(), type: "pointermove", preventDefault() {} });
+		}
 	}
 
 	autoScroll(drag) {
@@ -1142,6 +1312,13 @@ export class CanvasEditor {
 
 	snap(drag, bypass = false) {
 		const { item, rect, rotation, change } = drag;
+		if (!bypass && !drag.alignment) {
+			const selected = this.items();
+			const targets = (this.pages.get(item.surface)?.items || [])
+				.filter(member => !selected.some(entry => entry === member || typeof entry.id === "string" && typeof member.id === "string" && (entry.id.startsWith(member.id + "/") || member.id.startsWith(entry.id + "/"))));
+			targets.push({ x: 0, y: 0, ...item.page });
+			drag.alignment = new AlignmentIndex(targets);
+		}
 		const { x, y, path } = bypass ? { x: 0, y: 0, path: "" } : drag.alignment.snap({ ...item, x: item.x + change.x, y: item.y + change.y }, {
 			x: drag.axis === "y" ? 0 : 4 * item.page.width / (rotation % 180 ? rect.height : rect.width),
 			y: drag.axis === "x" ? 0 : 4 * item.page.height / (rotation % 180 ? rect.width : rect.height),
@@ -1166,12 +1343,8 @@ export class CanvasEditor {
 		this.move(event);
 		if (drag.ink) {
 			this.drag = null;
-			this.viewer.releasePointerCapture(drag.pointerID);
-			if (drag.pressure && drag.points.every(point => point.pressure === 0)) {
-				drag.preview.remove();
-				return;
-			}
-			Promise.resolve(this.options.onDrawInk(drag.page.index, drag.points, drag.style, drag.pressure)).finally(() => drag.preview.remove());
+			if (this.viewer.hasPointerCapture(drag.pointerID)) this.viewer.releasePointerCapture(drag.pointerID);
+			this.finishInk(drag);
 			return;
 		}
 		if (drag.erase) {
@@ -1217,7 +1390,7 @@ export class CanvasEditor {
 			this.drag = null;
 			this.viewer.releasePointerCapture(drag.pointerID);
 			if (drag.annotation) {
-				const point = pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
+				const point = drag.origin || pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
 				const box = drag.box || { ...point, width: drag.annotation === "watermark" ? 0 : drag.annotation === "note" ? 5 : 40, height: drag.annotation === "watermark" ? 0 : drag.annotation === "note" ? 5 : 12 };
 				drag.preview.remove();
 				this.setTool("");
@@ -1225,7 +1398,7 @@ export class CanvasEditor {
 				return;
 			}
 			if (drag.shape === "text") {
-				const from = pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
+				const from = drag.origin || pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
 				const x = Math.max(0, Math.min(from.x, drag.page.width - 1));
 				const y = Math.max(0, Math.min(from.y, drag.page.height - 1));
 				const box = drag.box ? { ...drag.box, wrap: true } : { x, y, width: Math.min(80, drag.page.width - x), height: 5, wrap: false };
@@ -1251,13 +1424,17 @@ export class CanvasEditor {
 			const geometry = drag.item.oriented?.box || drag.item.geometry || (frame ? { x: drag.item.x, width: textFrameBox(drag.item).width } : drag.item);
 			const changed = Object.keys(drag.box).some((key) => drag.box[key] !== geometry[key]);
 			const apply = drag.item.shape || drag.item.oriented ? this.options.onReshape : canEditObject(drag.item, "stretch") ? this.options.onResize : this.options.onTextWidth;
+			const cleanupPreview = () => {
+				drag.preview?.remove();
+				if (drag.hiddenArtwork) drag.hiddenArtwork.style.visibility = drag.artworkVisibility;
+			};
 			Promise.resolve(changed && apply(drag.item, drag.box)).then(
 				saved => {
-					drag.preview?.remove();
+					cleanupPreview();
 					if (!saved || drag.item.node.isConnected) this.place(drag.item);
 				},
 				() => {
-					drag.preview?.remove();
+					cleanupPreview();
 					this.place(drag.item);
 				}
 			);
@@ -1282,6 +1459,7 @@ export class CanvasEditor {
 			drag.extent?.remove();
 			drag.tip?.remove();
 			drag.item?.surface?.classList.remove("edit-rotating");
+			if (drag.hiddenArtwork) drag.hiddenArtwork.style.visibility = drag.artworkVisibility;
 			for (const item of drag.erased || []) item.node.classList.remove("erasing");
 			if (drag.crop) {
 				this.crop.box = drag.box;
@@ -1289,6 +1467,7 @@ export class CanvasEditor {
 			}
 			drag.preview?.remove();
 			drag.guides?.preview.remove();
+			if (drag.ink) this.redrawInkSurface(drag.surface);
 			if (drag.marquee) this.setSelection(drag.before);
 			if (drag.item) {
 				this.place(drag.item);
@@ -1299,6 +1478,112 @@ export class CanvasEditor {
 		}
 	}
 
+	isInkBlocked() {
+		return Boolean((this.options.heavyBusy || this.options.busy)());
+	}
+
+	flushInk() {
+		return this.inkFlushPromise || Promise.resolve(true);
+	}
+
+	clearInkQueue() {
+		this.inkQueue.length = 0;
+		for (const layer of this.inkLayers.values()) layer.canvas.remove();
+		this.inkLayers.clear();
+	}
+
+	ensureInkLayer(surface, page, rect, rotation) {
+		const dispW = rotation % 180 ? rect.height : rect.width, dispH = rotation % 180 ? rect.width : rect.height;
+		const dpr = Math.min(window.devicePixelRatio || 1, 3);
+		const cap = Math.min(1, 4096 / Math.max(dispW * dpr, dispH * dpr, 1));
+		const width = Math.max(1, Math.round(dispW * dpr * cap)), height = Math.max(1, Math.round(dispH * dpr * cap));
+		let layer = this.inkLayers.get(surface);
+		let resized = false;
+		if (!layer) {
+			const canvas = document.createElement("canvas");
+			canvas.className = "edit-preview edit-ink-preview";
+			canvas.width = width;
+			canvas.height = height;
+			Object.assign(canvas.style, { position: "absolute", inset: "0", width: "100%", height: "100%", pointerEvents: "none" });
+			const ctx = canvas.getContext("2d");
+			surface.append(canvas);
+			layer = { canvas, ctx, width, height, pageWidth: page.width, pageHeight: page.height };
+			this.inkLayers.set(surface, layer);
+		} else {
+			if (layer.canvas.parentNode !== surface) surface.append(layer.canvas);
+			if (Math.abs(layer.width - width) > 2 || Math.abs(layer.height - height) > 2 || layer.pageWidth !== page.width || layer.pageHeight !== page.height) {
+				layer.canvas.width = width;
+				layer.canvas.height = height;
+				layer.width = width;
+				layer.height = height;
+				layer.pageWidth = page.width;
+				layer.pageHeight = page.height;
+				resized = true;
+			}
+		}
+		layer.ctx.setTransform(layer.width / page.width, 0, 0, layer.height / page.height, 0, 0);
+		if (resized) this.redrawInkSurface(surface);
+		return layer;
+	}
+
+	redrawInkSurface(surface) {
+		const layer = this.inkLayers.get(surface);
+		const pending = this.inkQueue.filter(stroke => stroke.surface === surface);
+		const active = this.drag?.ink && this.drag.surface === surface ? this.drag : null;
+		if (!pending.length && !active) {
+			if (layer) {
+				layer.canvas.remove();
+				this.inkLayers.delete(surface);
+			}
+			return;
+		}
+		if (!layer) return;
+		const { canvas, ctx } = layer;
+		if (canvas.parentNode !== surface && surface.isConnected) surface.append(canvas);
+		ctx.save();
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+		ctx.restore();
+		ctx.setTransform(layer.width / layer.pageWidth, 0, 0, layer.height / layer.pageHeight, 0, 0);
+		for (const stroke of pending) drawInkStroke(ctx, stroke.points, stroke.style, stroke.pressure);
+		if (active) drawInkStroke(ctx, active.points, active.style, active.pressure);
+	}
+
+	reconcileInkPreview(index, page, surface) {
+		let touched = false;
+		for (const stroke of this.inkQueue) {
+			if (stroke.pageIndex !== index) continue;
+			if (stroke.surface !== surface) {
+				const oldSurface = stroke.surface;
+				stroke.surface = surface;
+				this.redrawInkSurface(oldSurface);
+			}
+			touched = true;
+		}
+		const active = this.drag?.ink && this.drag.page.index === index ? this.drag : null;
+		if (active) {
+			if (active.surface !== surface) {
+				const oldSurface = active.surface;
+				active.surface = surface;
+				this.redrawInkSurface(oldSurface);
+			}
+			touched = true;
+		}
+		if (!touched && !this.inkLayers.has(surface)) return;
+		const hasVisible = Boolean(active || this.inkQueue.some(stroke => stroke.surface === surface));
+		if (hasVisible) {
+			const rect = surface.getBoundingClientRect();
+			if (rect.width > 0 && rect.height > 0) {
+				const layer = this.ensureInkLayer(surface, page, rect, this.options.rotation());
+				if (active) {
+					active.layer = layer;
+					active.rect = rect;
+				}
+			}
+		}
+		this.redrawInkSurface(surface);
+	}
+
 	startInk(event) {
 		const surface = event.target.closest(".page-surface") || this.nearestSurface(event), page = this.pages.get(surface);
 		if (!page || !this.options.canInsert(page.index)) return;
@@ -1306,43 +1591,96 @@ export class CanvasEditor {
 		this.focus();
 		const style = { ...this.options.drawStyle(), fill: false, stroke: true };
 		const pressure = this.tool === "pen-pressure";
-		const preview = this.createPreview(surface, page, "path", pressure ? { ...style, fill: true, fillColor: style.strokeColor, stroke: false } : style);
-		preview.node.setAttribute("stroke-linecap", "round");
-		preview.node.setAttribute("stroke-linejoin", "round");
-		this.drag = { ink: true, pressure, points: [], path: "", page, surface, style, ...preview, pointerID: event.pointerId,
-			rect: surface.getBoundingClientRect(), rotation: this.options.rotation() };
+		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
+		const layer = this.ensureInkLayer(surface, page, rect, rotation);
+		this.drag = { ink: true, pressure, realPressure: false, points: [], lastTime: event.timeStamp || performance.now(),
+			page, surface, style, layer, pointerID: event.pointerId, rect, rotation };
 		this.viewer.setPointerCapture(event.pointerId);
 		this.moveInk(event, this.drag);
 	}
 
 	moveInk(event, drag) {
 		const coalesced = event.getCoalescedEvents?.() || [];
-		let chunk = "";
-		for (const sample of coalesced.length ? coalesced : [event]) {
+		const list = coalesced.length ? coalesced : [event];
+		const pxSize = drag.page.width / Math.max(1, drag.rotation % 180 ? drag.rect.height : drag.rect.width);
+		const minDist = Math.max(0.12, Math.min(0.4, pxSize * 0.75));
+		const isUp = event.type === "pointerup";
+		const ctx = drag.layer.ctx;
+		for (const sample of list) {
 			const point = pagePoint(sample.clientX, sample.clientY, drag.rect, drag.page, drag.rotation);
 			const last = drag.points.at(-1);
-			point.pressure = sample.pointerType === "pen" ? event.type === "pointerup" ? last?.pressure ?? sample.pressure : sample.pressure : 0.5;
-			if (last && Math.hypot(point.x-last.x, point.y-last.y) < 0.05 && Math.abs(point.pressure-last.pressure) < 0.01) continue;
-			drag.points.push(point);
+			const time = sample.timeStamp || performance.now();
+			const dist = last ? Math.hypot(point.x - last.x, point.y - last.y) : Infinity;
 			if (!drag.pressure) {
-				chunk += `${last ? " L" : "M"}${point.x} ${point.y}`;
+				point.pressure = 0.5;
+			} else if (sample.pointerType === "pen") {
+				if (sample.pressure > 0 && Math.abs(sample.pressure - 0.5) > 1e-3) drag.realPressure = true;
+				if (drag.realPressure) point.pressure = isUp ? last?.pressure ?? sample.pressure : sample.pressure;
+				else if (sample.pressure === 0) point.pressure = isUp ? last?.pressure ?? 0 : 0;
+				else point.pressure = simulateInkPressure(last, dist, time - drag.lastTime);
 			} else {
-				const radius = drag.style.lineWidth * point.pressure / 2;
-				if (radius > 0) chunk += `${drag.path || chunk ? " " : ""}M${point.x+radius} ${point.y}a${radius} ${radius} 0 1 1 ${-2*radius} 0a${radius} ${radius} 0 1 1 ${2*radius} 0Z`;
-				if (last) {
-					const r = drag.style.lineWidth * last.pressure / 2, dx = point.x-last.x, dy = point.y-last.y, length = Math.hypot(dx,dy);
-					if ((radius > 0 || r > 0) && length > Math.abs(radius-r)) {
-						const x = dx/length, y = dy/length, a = (r-radius)/length, b = Math.sqrt(1-a*a);
-						const nx = a*x-b*y, ny = a*y+b*x, mx = a*x+b*y, my = a*y-b*x;
-						chunk += `${drag.path || chunk ? " " : ""}M${last.x+r*mx} ${last.y+r*my}L${point.x+radius*mx} ${point.y+radius*my}L${point.x+radius*nx} ${point.y+radius*ny}L${last.x+r*nx} ${last.y+r*ny}Z`;
-					}
+				point.pressure = simulateInkPressure(last, dist, time - drag.lastTime);
+			}
+			point.pressure = Math.max(0, Math.min(1, point.pressure));
+			if (last) {
+				if (isUp) {
+					if (dist < 0.02) continue;
+				} else if (drag.pressure ? dist < minDist && Math.abs(point.pressure - last.pressure) < 0.03 : dist < minDist) {
+					continue;
 				}
 			}
+			drag.lastTime = time;
+			drag.points.push(point);
+			drawInkSegment(ctx, last, point, drag.style, drag.pressure);
 		}
-		if (!chunk) return;
-		drag.path += chunk;
-		const dot = drag.points.length === 1 && !drag.pressure ? "l0.001 0" : "";
-		drag.node.setAttribute("d", drag.path + dot);
+	}
+
+	finishInk(drag) {
+		if (!drag.points.length || drag.pressure && drag.points.every(point => point.pressure === 0)) {
+			this.redrawInkSurface(drag.surface);
+			return;
+		}
+		const points = simplifyInkPoints(drag.points, drag.style.lineWidth, drag.pressure);
+		if (!points.length) {
+			this.redrawInkSurface(drag.surface);
+			return;
+		}
+		this.inkQueue.push({ pageIndex: drag.page.index, surface: drag.surface, page: drag.page,
+			points, style: drag.style, pressure: drag.pressure, state: "queued" });
+		this.drainInkQueue();
+	}
+
+	drainInkQueue() {
+		if (this.inkFlushing) return this.inkFlushPromise;
+		this.inkFlushing = true;
+		this.inkFlushPromise = (async () => {
+			while (this.inkQueue.length) {
+				const stroke = this.inkQueue.find(entry => entry.state === "queued");
+				if (!stroke) break;
+				if (!stroke.surface.isConnected) {
+					const idx = this.inkQueue.indexOf(stroke);
+					if (idx >= 0) this.inkQueue.splice(idx, 1);
+					this.redrawInkSurface(stroke.surface);
+					continue;
+				}
+				stroke.state = "submitting";
+				this.inkSubmitting = true;
+				try {
+					await this.options.onDrawInk(stroke.pageIndex, stroke.points, stroke.style, stroke.pressure);
+				} catch {
+				} finally {
+					this.inkSubmitting = false;
+				}
+				const idx = this.inkQueue.indexOf(stroke);
+				if (idx >= 0) this.inkQueue.splice(idx, 1);
+				this.redrawInkSurface(stroke.surface);
+			}
+			return true;
+		})().finally(() => {
+			this.inkFlushing = false;
+			this.inkFlushPromise = null;
+		});
+		return this.inkFlushPromise;
 	}
 
 	startErase(event) {
@@ -1351,9 +1689,10 @@ export class CanvasEditor {
 		if (!page) return;
 		event.preventDefault();
 		this.focus();
+		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
 		this.drag = { erase: this.tool, page, surface, items: page.items.filter(item => !item.parent),
 			erased: new Set(), shape: "rectangle", pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY,
-			rect: surface.getBoundingClientRect(), rotation: this.options.rotation() };
+			origin: pagePoint(event.clientX, event.clientY, rect, page, rotation), rect, rotation };
 		if (this.tool === "erase-region") Object.assign(this.drag, this.createPreview(surface, page, "rectangle",
 			{ fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 }));
 		if (this.tool === "erase-redact") {
@@ -1372,11 +1711,11 @@ export class CanvasEditor {
 
 	moveErase(event, drag) {
 		if (drag.erase === "erase-region" || drag.erase === "erase-redact") { this.moveShape(event, drag); return; }
-		const point = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
 		if (drag.points) {
-			const last = drag.lastPointer;
-			if (last && Math.hypot(event.clientX - last.x, event.clientY - last.y) < 2) return;
-			drag.lastPointer = { x: event.clientX, y: event.clientY };
+			const point = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
+			const last = drag.points.at(-1);
+			const minStep = 2 * drag.page.width / Math.max(1, drag.rotation % 180 ? drag.rect.height : drag.rect.width);
+			if (last && Math.hypot(point.x - last.x, point.y - last.y) < minStep) return;
 			drag.points.push(point);
 			const box = drag.box || { x: point.x, y: point.y, width: 0, height: 0 };
 			const right = Math.max(box.x + box.width, point.x), bottom = Math.max(box.y + box.height, point.y);
@@ -1386,9 +1725,56 @@ export class CanvasEditor {
 			drag.node.setAttribute("d", `${drag.path} Z`);
 			return;
 		}
-		const tolerance = 3 * drag.page.width / (drag.rotation % 180 ? drag.rect.height : drag.rect.width);
-		const item = drag.page.hitIndex.query(point, tolerance).find(item => !item.parent && !drag.erased.has(item) && this.contains(item, point, tolerance));
-		if (item) { drag.erased.add(item); item.node.classList.add("erasing"); }
+		const tolerance = 3 * drag.page.width / Math.max(1, drag.rotation % 180 ? drag.rect.height : drag.rect.width);
+		const coalesced = event.getCoalescedEvents?.() || [];
+		for (const sample of coalesced.length ? coalesced : [event]) {
+			const point = pagePoint(sample.clientX, sample.clientY, drag.rect, drag.page, drag.rotation);
+			const prev = drag.lastErasePoint;
+			drag.lastErasePoint = point;
+			if (!prev) {
+				const hit = drag.page.hitIndex.query(point, tolerance).find(item => !item.parent && !drag.erased.has(item) && this.contains(item, point, tolerance));
+				if (hit) { drag.erased.add(hit); hit.node.classList.add("erasing"); }
+				continue;
+			}
+			const minX = Math.min(prev.x, point.x) - tolerance, minY = Math.min(prev.y, point.y) - tolerance;
+			const maxX = Math.max(prev.x, point.x) + tolerance, maxY = Math.max(prev.y, point.y) + tolerance;
+			const candidates = drag.page.hitIndex.queryIntersects({ x: minX, y: minY, width: maxX - minX, height: maxY - minY })
+				.filter(item => !item.parent && !drag.erased.has(item));
+			if (!candidates.length) continue;
+			const contourCandidates = [];
+			for (const candidate of candidates) {
+				if (!candidate.contours) {
+					if (segmentIntersectsBox(prev, point, candidate)) {
+						drag.erased.add(candidate);
+						candidate.node.classList.add("erasing");
+					}
+				} else if (segmentIntersectsBox(prev, point, candidate, tolerance)) {
+					contourCandidates.push(candidate);
+				}
+			}
+			if (!contourCandidates.length) continue;
+			const dx = point.x - prev.x, dy = point.y - prev.y, dist = Math.hypot(dx, dy);
+			const step = Math.max(tolerance * 0.45, 0.2);
+			const steps = Math.max(1, Math.min(256, Math.ceil(dist / step)));
+			for (let i = 1; i <= steps; i++) {
+				const t = i / steps;
+				const pt = { x: prev.x + dx * t, y: prev.y + dy * t };
+				for (const candidate of contourCandidates) {
+					if (drag.erased.has(candidate)) continue;
+					if (this.contains(candidate, pt, tolerance)) {
+						drag.erased.add(candidate);
+						candidate.node.classList.add("erasing");
+					}
+				}
+			}
+		}
+	}
+
+	activeParent(index, items = this.items()) {
+		if (!items.length) return "";
+		const parent = items[0].parent || "";
+		if (!parent) return "";
+		return items.every(item => item.index === index && (item.parent || "") === parent) ? parent : "";
 	}
 
 	startMarquee(event, additive) {
@@ -1399,12 +1785,18 @@ export class CanvasEditor {
 		}
 		event.preventDefault();
 		const before = this.items();
-		const base = additive ? before.filter(item => item.index === page.index) : [];
+		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
+		const origin = pagePoint(event.clientX, event.clientY, rect, page, rotation);
+		const scopeParent = this.activeParent(page.index, before);
+		const parentItem = scopeParent ? this.pageItem(page.index, scopeParent) : null;
+		const insideParent = Boolean(parentItem && origin.x >= parentItem.x && origin.x <= parentItem.x + parentItem.width
+			&& origin.y >= parentItem.y && origin.y <= parentItem.y + parentItem.height);
+		const marqueeParent = scopeParent && (additive || insideParent) ? scopeParent : "";
+		const base = additive ? before.filter(item => item.index === page.index && (item.parent || "") === marqueeParent) : [];
 		this.setSelection(base);
-		this.drag = { marquee: true, page, surface, before, base,
+		this.drag = { marquee: true, page, surface, before, base, parent: marqueeParent, origin,
 			...this.createPreview(surface, page, "rectangle", { fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 }),
-			pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY,
-			rect: surface.getBoundingClientRect(), rotation: this.options.rotation() };
+			pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY, rect, rotation };
 		this.viewer.setPointerCapture(event.pointerId);
 	}
 
@@ -1413,10 +1805,11 @@ export class CanvasEditor {
 		const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
 		const box = { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.abs(to.x-from.x), height: Math.abs(to.y-from.y) };
 		paintShape(drag.node, "rectangle", box);
-		if (Math.hypot(event.clientX-drag.clientX, event.clientY-drag.clientY) < 3) return;
+		drag.moved ||= Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) >= 3 || Math.hypot(to.x - from.x, to.y - from.y) > 0.2;
+		if (!drag.moved) return;
 		const items = [...drag.base];
 		const selected = new Set(items);
-		for (const item of drag.page.hitIndex.queryBox(box)) {
+		for (const item of drag.page.hitIndex.queryBox(box, drag.parent || "")) {
 			if (!selected.has(item)) items.push(item);
 		}
 		this.setSelection(items);
@@ -1440,9 +1833,11 @@ export class CanvasEditor {
 			style.fill = false;
 			style.stroke = true;
 		}
+		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
+		const rawOrigin = pagePoint(event.clientX, event.clientY, rect, page, rotation);
+		const origin = { x: Math.max(0, Math.min(rawOrigin.x, page.width)), y: Math.max(0, Math.min(rawOrigin.y, page.height)) };
 		this.drag = { shape, annotation, page, surface, ...this.createPreview(surface, page, shape === "text" ? "rectangle" : shape, style), style, pointerID: event.pointerId,
-			rect: surface.getBoundingClientRect(), rotation: this.options.rotation(),
-			clientX: event.clientX, clientY: event.clientY };
+			rect, rotation, origin, clientX: event.clientX, clientY: event.clientY };
 		if (annotation === "watermark") this.drag.node.setAttribute("vector-effect", "non-scaling-stroke");
 		this.viewer.setPointerCapture(event.pointerId);
 	}
@@ -1476,16 +1871,34 @@ export class CanvasEditor {
 	}
 
 	moveShape(event, drag) {
-		const point = (x, y) => {
-			const p = pagePoint(x, y, drag.rect, drag.page, drag.rotation);
-			return drag.shape === "text" ? { x: Math.max(0, Math.min(p.x, drag.page.width)), y: Math.max(0, Math.min(p.y, drag.page.height)) } : p;
-		};
-		const from = point(drag.clientX, drag.clientY);
-		const to = constrainedPoint(from, point(event.clientX, event.clientY), drag.shape, event.shiftKey && drag.shape !== "text");
+		const clamp = p => ({ x: Math.max(0, Math.min(p.x, drag.page.width)), y: Math.max(0, Math.min(p.y, drag.page.height)) });
+		const from = drag.origin = drag.origin ? clamp(drag.origin) : clamp(pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation));
+		const raw = clamp(pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation));
+		const shift = event.shiftKey && drag.shape !== "text";
+		let to = constrainedPoint(from, raw, drag.shape, shift);
+		if (shift) {
+			const dx = to.x - from.x, dy = to.y - from.y;
+			if (lineShape(drag.shape)) {
+				let t = 1;
+				if (dx > 0) t = Math.min(t, (drag.page.width - from.x) / dx);
+				else if (dx < 0) t = Math.min(t, -from.x / dx);
+				if (dy > 0) t = Math.min(t, (drag.page.height - from.y) / dy);
+				else if (dy < 0) t = Math.min(t, -from.y / dy);
+				t = Math.max(0, t);
+				to = { x: from.x + dx * t, y: from.y + dy * t };
+			} else {
+				const maxX = dx < 0 ? from.x : drag.page.width - from.x;
+				const maxY = dy < 0 ? from.y : drag.page.height - from.y;
+				const size = Math.min(Math.abs(dx), Math.abs(dy), maxX, maxY);
+				to = { x: from.x + (dx < 0 ? -size : size), y: from.y + (dy < 0 ? -size : size) };
+			}
+		}
+		to = clamp(to);
 		const x = Math.min(from.x, to.x), y = Math.min(from.y, to.y);
-		const width = Math.abs(to.x - from.x), height = drag.shape === "text" ? Math.max(5, Math.abs(to.y - from.y)) : Math.abs(to.y - from.y);
-		const valid = Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) >= 3
-			&& (lineShape(drag.shape) ? width > 0 || height > 0 : width > 0 && height > 0);
+		const width = Math.abs(to.x - from.x);
+		const height = drag.shape === "text" ? Math.min(Math.max(5, Math.abs(to.y - from.y)), Math.max(0, drag.page.height - y)) : Math.abs(to.y - from.y);
+		const moved = Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) >= 3 || Math.hypot(to.x - from.x, to.y - from.y) > 0.2;
+		const valid = moved && (lineShape(drag.shape) ? width > 0 || height > 0 : width > 0 && height > 0);
 		drag.box = valid ? lineShape(drag.shape)
 			? { x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y }
 			: { x, y, width, height } : null;
@@ -1503,14 +1916,39 @@ export class CanvasEditor {
 
 	keyUp(event) {
 		this.modifierChange(event);
-		if (this.nudge?.keys.delete(event.key) && !this.nudge.keys.size) return this.commitNudge();
+		if (this.nudge?.keys.delete(event.key) && !this.nudge.keys.size) this.scheduleNudgeCommit();
+	}
+
+	nudgeStep(item, shiftKey) {
+		const rect = item.surface.getBoundingClientRect();
+		const pxPerMm = (this.options.rotation() % 180 ? rect.height : rect.width) / item.page.width;
+		const base = Math.round(Math.max(0.1, Math.min(1, 1 / (pxPerMm || PX_PER_MM))) * 100) / 100;
+		return shiftKey ? Math.round(base * 10 * 100) / 100 : base;
+	}
+
+	scheduleNudgeCommit() {
+		clearTimeout(this.nudgeTimer);
+		this.nudgeTimer = setTimeout(() => {
+			this.nudgeTimer = null;
+			this.commitNudge();
+		}, 350);
 	}
 
 	nudgeChanged() {
-		return Boolean(this.nudge && (this.nudge.x || this.nudge.y));
+		return Boolean(this.nudge && (this.nudge.x || this.nudge.y) || this.pendingNudge && (this.pendingNudge.x || this.pendingNudge.y));
+	}
+
+	discardPendingNudge() {
+		if (!this.nudge && !this.pendingNudge) return false;
+		const changed = this.nudgeChanged();
+		this.cancelNudge();
+		return changed;
 	}
 
 	cancelNudge() {
+		clearTimeout(this.nudgeTimer);
+		this.nudgeTimer = null;
+		this.pendingNudge = null;
 		const nudge = this.nudge;
 		this.nudge = null;
 		if (nudge) {
@@ -1520,14 +1958,27 @@ export class CanvasEditor {
 	}
 
 	commitNudge() {
+		clearTimeout(this.nudgeTimer);
+		this.nudgeTimer = null;
 		if (this.nudgeCommit) return this.nudgeCommit;
 		const nudge = this.nudge;
 		if (!nudge) return Promise.resolve(true);
 		this.nudge = null;
+		const clearSeq = this.clearSeq;
 		this.nudgeCommit = Promise.resolve().then(() => nudge.x || nudge.y
 			? this.options.onTransform(nudge.item, { x: nudge.x, y: nudge.y, scale: 1 }) : true).finally(() => {
-			this.place(nudge.item);
+			if (nudge.item.node.isConnected) this.place(nudge.item);
 			this.nudgeCommit = null;
+			const queued = this.pendingNudge;
+			this.pendingNudge = null;
+			if (queued && this.clearSeq === clearSeq && this.enabled && this.selected && this.selected.index === queued.index && canEditObject(this.selected, "move")) {
+				const currentIDs = this.items().map(member => member.id).join("\0");
+				if (currentIDs === queued.ids && (queued.x || queued.y)) {
+					this.nudge = { item: this.selected, x: queued.x, y: queued.y, keys: new Set() };
+					this.place(this.nudge.item, { x: queued.x, y: queued.y, scale: 1 });
+					this.scheduleNudgeCommit();
+				}
+			}
 			this.options.onNudgeChange?.();
 		});
 		return this.nudgeCommit;
@@ -1563,19 +2014,41 @@ export class CanvasEditor {
 			event.stopPropagation();
 			return;
 		}
+		const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+		if (this.nudgeCommit && !this.input && this.enabled && this.selected && !this.drag
+			&& !event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing
+			&& directions[event.key] && canEditObject(this.selected, "move") && !document.body.hasAttribute("data-busy")) {
+			event.preventDefault();
+			event.stopPropagation();
+			const [x, y] = directions[event.key];
+			const [dx, dy] = [[x, y], [y, -x], [-x, -y], [-y, x]][this.options.rotation() / 90];
+			const step = this.nudgeStep(this.selected, event.shiftKey);
+			const ids = this.items().map(member => member.id).join("\0");
+			if (!this.pendingNudge || this.pendingNudge.index !== this.selected.index || this.pendingNudge.ids !== ids) {
+				this.pendingNudge = { index: this.selected.index, ids, x: 0, y: 0 };
+			}
+			this.pendingNudge.x = Math.round((this.pendingNudge.x + dx * step) * 1000) / 1000;
+			this.pendingNudge.y = Math.round((this.pendingNudge.y + dy * step) * 1000) / 1000;
+			return;
+		}
 		if (this.input || !this.enabled || !this.selected || this.options.busy() || this.nudgeCommit || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
 			return;
 		}
 		if (event.key === "Tab" && !this.drag && !this.nudge) {
-			const items = this.pageItems(this.selected.index);
+			const selectedItems = this.items();
+			const scopeParent = (event.shiftKey ? selectedItems[0] : selectedItems.at(-1))?.parent || "";
+			const items = this.pageItems(this.selected.index).filter(item => (item.parent || "") === scopeParent);
 			if (items.length) {
 				event.preventDefault();
 				event.stopPropagation();
-				this.select(items[(items.indexOf(this.selected) + (event.shiftKey ? -1 : 1) + items.length) % items.length]);
+				const indexes = selectedItems.map(item => items.indexOf(item)).filter(index => index >= 0);
+				const anchorIndex = indexes.length ? (event.shiftKey ? Math.min(...indexes) : Math.max(...indexes)) : -1;
+				const next = anchorIndex < 0 ? (event.shiftKey ? items.length - 1 : 0)
+					: (anchorIndex + (event.shiftKey ? -1 : 1) + items.length) % items.length;
+				this.select(items[next]);
 			}
 			return;
 		}
-		const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 		const edit = event.key === "Enter" || event.key === "F2";
 		const remove = event.key === "Delete" || event.key === "Backspace";
 		if (event.key !== "Escape" && !remove && !edit && !directions[event.key]) {
@@ -1598,12 +2071,13 @@ export class CanvasEditor {
 		} else if (!this.drag && directions[event.key] && canEditObject(this.selected, "move")) {
 			const [x, y] = directions[event.key];
 			const [dx, dy] = [[x, y], [y, -x], [-x, -y], [-y, x]][this.options.rotation() / 90];
-			const step = event.shiftKey ? 10 : 1;
+			const step = this.nudgeStep(this.selected, event.shiftKey);
 			const nudge = this.nudge ||= { item: this.selected, x: 0, y: 0, keys: new Set() };
 			nudge.keys.add(event.key);
-			nudge.x += dx * step;
-			nudge.y += dy * step;
+			nudge.x = Math.round((nudge.x + dx * step) * 1000) / 1000;
+			nudge.y = Math.round((nudge.y + dy * step) * 1000) / 1000;
 			this.place(nudge.item, { x: nudge.x, y: nudge.y, scale: 1 });
+			this.scheduleNudgeCommit();
 			this.options.onNudgeChange?.();
 		}
 	}
@@ -1660,6 +2134,13 @@ export class CanvasEditor {
 		this.fitTextInput();
 		if (source) this.paintSourceText(source);
 		input.addEventListener("input", () => {
+			if (editing.composing) return;
+			if (editing.source) {
+				const selection = document.getSelection();
+				const anchor = selection?.anchorNode;
+				const glyphSpan = (anchor?.nodeType === 1 ? anchor : anchor?.parentElement)?.closest?.("span[data-glyph]");
+				if (glyphSpan && glyphSpan.textContent !== glyphSpan.dataset.sourceChar) glyphSpan.removeAttribute("data-glyph");
+			}
 			editing.rich?.readInput();
 			this.recordSourceText();
 			this.options.onTextChange();
@@ -1670,7 +2151,6 @@ export class CanvasEditor {
 			if (editing.rich) editing.rich.beforeCaret = editing.rich.selection();
 			this.rememberSourceSelection();
 			editing.composing = true;
-			if (editing.source) this.paintSourceDraft();
 		});
 		input.addEventListener("compositionend", () => {
 			editing.composing = false;
@@ -1678,8 +2158,15 @@ export class CanvasEditor {
 			this.recordSourceText();
 			this.options.onTextChange();
 			Promise.resolve().then(() => {
-				if (this.input === editing && editing.commitAfterComposition) this.commitText();
-				else this.previewSourceText();
+				if (this.input !== editing) return;
+				if (editing.commitAfterComposition) {
+					const pending = editing.pendingSelectTarget;
+					editing.pendingSelectTarget = null;
+					if (pending) this.selectAfterText(pending.target, pending.index);
+					else this.commitText();
+				} else {
+					this.previewSourceText();
+				}
 			});
 		});
 		input.addEventListener("paste", event => {
@@ -1765,6 +2252,12 @@ export class CanvasEditor {
 			} else if ((editing.source || editing.rich) && (event.ctrlKey || event.metaKey) && !event.altKey && ["z", "y"].includes(event.key.toLowerCase())) {
 				event.preventDefault();
 				this.textUndo(event.key.toLowerCase() === "y" || event.shiftKey ? 1 : -1);
+			} else if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+				event.preventDefault();
+				if (!event.shiftKey) {
+					if (editing.rich) editing.rich.replace([{ text: "    ", format: { ...editing.rich.typing } }]);
+					else document.execCommand("insertText", false, "    ");
+				}
 			} else if (event.key === "Escape") {
 				event.preventDefault();
 				this.closeText();
@@ -1866,6 +2359,11 @@ export class CanvasEditor {
 		}
 		editing.rich = session;
 		editing.source = false;
+		clearTimeout(editing.previewTimer);
+		editing.previewTimer = null;
+		editing.previewResolve?.();
+		editing.previewResolve = null;
+		editing.input.style.writingMode = "";
 		document.removeEventListener("selectionchange", editing.selectionListener);
 		editing.history = null;
 		editing.range = null;
@@ -1904,9 +2402,10 @@ export class CanvasEditor {
 			document.fonts.add(entry.face);
 			Object.assign(editing, { face: entry.face, fontData: entry.fontData, fontChoice: entry.fontChoice, style: entry.style, reflow: entry.reflow });
 			editing.input.style.fontFamily = `"${entry.face.family}"`;
-			editing.input.style.fontSize = `${(entry.style?.size || editing.item.size) * PX_PER_MM * sourceTextScale(editing)}px`;
+			if (Number.isFinite(entry.style?.size || editing.item.size)) editing.input.style.fontSize = `${(entry.style?.size || editing.item.size) * PX_PER_MM * sourceTextScale(editing)}px`;
 			editing.input.style.color = entry.style?.color || editing.item.color;
 		}
+		if (editing.vertical) editing.input.style.writingMode = "vertical-rl";
 		let position = 0;
 		for (const text of entry.value.split("\n")) {
 			const paragraph = document.createElement("div");
@@ -1920,53 +2419,48 @@ export class CanvasEditor {
 		editing.input.replaceChildren(fragment);
 		restoreTextSelection(positions, entry.caret);
 		this.options.onTextChange();
-		this.previewSourceText();
+		this.previewSourceText(true);
 	}
 
-	async previewSourceText() {
+	previewSourceText(immediate = false) {
 		const editing = this.input;
-		if (!editing?.source || editing.saving) return;
-		this.paintSourceDraft();
-		if (editing.composing) return;
-		const value = editTextValue(editing.input), font = editing.fontData;
-		const size = editing.style?.size ?? (editing.item.selectionIDs ? null : editing.item.size), color = editing.style?.color ?? null, reflow = !!editing.reflow;
-		if (value === "") {
-			this.setTextError(null);
-			return;
-		}
-		const current = () => this.input === editing && !editing.rich && !editing.composing && !editing.saving && editing.fontData === font
-			&& (editing.style?.size ?? (editing.item.selectionIDs ? null : editing.item.size)) === size
-			&& (editing.style?.color ?? null) === color && !!editing.reflow === reflow && editTextValue(editing.input) === value;
-		try {
-			const source = await this.options.onPreviewText(editing.item, value, font, size, reflow, color);
-			if (!current()) return;
-			this.setTextError(null);
-			this.paintSourceText(source);
-		} catch (err) {
-			if (!current()) return;
-			this.setTextError(err);
-		}
-	}
-
-	paintSourceDraft() {
-		const editing = this.input, input = editing.input;
-		editing.glyphPositions = null;
-		for (const span of input.querySelectorAll("[data-glyph]")) span.removeAttribute("data-glyph");
-		if (editing.composing) return;
-		const value = editTextValue(input), caret = editTextSelection(input, editing.range);
-		const fragment = document.createDocumentFragment(), positions = [];
-		let position = 0;
-		for (const text of value.split("\n")) {
-			const line = document.createElement("div"), node = document.createTextNode(text);
-			line.append(node);
-			if (!text) line.append(document.createElement("br"));
-			fragment.append(line);
-			positions.push({ node, start: position, end: position + text.length });
-			position += text.length + 1;
-		}
-		input.replaceChildren(fragment);
-		Object.assign(input.style, { width: "max-content", height: "auto", minWidth: value ? "0px" : `${(editing.style?.size || editing.item.size) * PX_PER_MM * sourceTextScale(editing) + 4}px` });
-		restoreTextSelection(positions, caret, editing.range);
+		if (!editing?.source || editing.saving || editing.composing) return Promise.resolve();
+		clearTimeout(editing.previewTimer);
+		editing.previewTimer = null;
+		editing.previewResolve?.();
+		editing.previewResolve = null;
+		const seq = editing.previewSeq = (editing.previewSeq || 0) + 1;
+		const run = async () => {
+			if (this.input !== editing || editing.rich || editing.saving || editing.composing || editing.previewSeq !== seq) return;
+			const value = editTextValue(editing.input), font = editing.fontData;
+			const size = editing.style?.size ?? (editing.item.selectionIDs ? null : editing.item.size), color = editing.style?.color ?? null, reflow = !!editing.reflow;
+			if (value === "") {
+				this.setTextError(null);
+				return;
+			}
+			const current = () => this.input === editing && !editing.rich && !editing.composing && !editing.saving && editing.previewSeq === seq
+				&& editing.fontData === font
+				&& (editing.style?.size ?? (editing.item.selectionIDs ? null : editing.item.size)) === size
+				&& (editing.style?.color ?? null) === color && !!editing.reflow === reflow && editTextValue(editing.input) === value;
+			try {
+				const source = await this.options.onPreviewText(editing.item, value, font, size, reflow, color);
+				if (!current()) return;
+				this.setTextError(null);
+				this.paintSourceText(source);
+			} catch (err) {
+				if (!current()) return;
+				this.setTextError(err);
+			}
+		};
+		if (immediate) return run();
+		return new Promise(resolve => {
+			editing.previewResolve = resolve;
+			editing.previewTimer = setTimeout(() => {
+				editing.previewTimer = null;
+				editing.previewResolve = null;
+				run().finally(resolve);
+			}, 200);
+		});
 	}
 
 	paintSourceText(source) {
@@ -1974,9 +2468,17 @@ export class CanvasEditor {
 		const caret = editTextSelection(input, editing.range);
 		const displayScale = sourceTextScale(editing), unit = PX_PER_MM * displayScale;
 		const size = (editing.style?.size || item.size) * unit;
-		const context = document.createElement("canvas").getContext("2d");
+		const context = measureContext();
 		context.font = `${source.italic ? "italic" : "normal"} ${source.weight || 400} ${size}px "${face.family}"`;
-		Object.assign(input.style, { fontSize: `${size}px`, lineHeight: `${size}px`, fontWeight: String(source.weight || 400), fontStyle: source.italic ? "italic" : "normal" });
+		let dxSum = 0, dySum = 0;
+		for (const run of source.runs) {
+			for (let i = 1; i < (run.positions?.length || 0); i++) {
+				dxSum += Math.abs(run.positions[i][0] - run.positions[i - 1][0]);
+				dySum += Math.abs(run.positions[i][1] - run.positions[i - 1][1]);
+			}
+		}
+		editing.vertical = dySum > dxSum * 1.5;
+		Object.assign(input.style, { writingMode: "", fontSize: `${size}px`, lineHeight: `${size}px`, fontWeight: String(source.weight || 400), fontStyle: source.italic ? "italic" : "normal" });
 		const fragment = document.createDocumentFragment(), positions = [], glyphPositions = [];
 		let line, lineIndex = -1, naturalX = 0, position = 0, glyphIndex = 0;
 		let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
@@ -2015,6 +2517,7 @@ export class CanvasEditor {
 				const glyph = source.glyphs?.[glyphIndex];
 				if (glyph) {
 					span.dataset.glyph = glyph;
+					span.dataset.sourceChar = char;
 					glyphPositions.push({ span, start: position, end: position + char.length });
 				}
 				Object.assign(span.style, { display: "inline-block", verticalAlign: "top", fontFamily: `"${runFace.family}"`, fontSize: `${runSize}px`, lineHeight: `${lineHeight}px`,
@@ -2072,17 +2575,31 @@ export class CanvasEditor {
 
 	setTextStyle(values) {
 		const editing = this.input;
+		if (!editing || !values) return;
 		if (editing.rich) { editing.rich.apply(values); return; }
-		const style = { ...editing.style, ...values };
+		const { face, fontData, fontChoice, ...rest } = values;
+		if (face) {
+			if (![...editing.faces?.values() || []].includes(editing.face) && editing.face !== face) document.fonts.delete(editing.face);
+			document.fonts.add(face);
+			editing.face = face;
+			editing.input.style.fontFamily = `"${face.family}"`;
+		}
+		if ("fontData" in values) editing.fontData = fontData;
+		if ("fontChoice" in values) editing.fontChoice = fontChoice;
+		const style = { ...editing.style };
+		for (const [key, value] of Object.entries(rest)) if (value !== undefined) style[key] = value;
 		for (const key of Object.keys(style)) if (!editing.item.selectionIDs && style[key] === editing.item[key]) delete style[key];
 		editing.style = Object.keys(style).length ? style : null;
 		const item = { ...editing.item, ...editing.style };
-		editing.input.style.fontSize = `${item.size * PX_PER_MM * sourceTextScale(editing)}px`;
-		editing.input.style.color = item.color;
+		if (Number.isFinite(item.size) && item.size > 0) editing.input.style.fontSize = `${item.size * PX_PER_MM * sourceTextScale(editing)}px`;
+		if (item.color) {
+			editing.input.style.color = item.color;
+			if ("color" in rest) for (const span of editing.input.querySelectorAll("span")) span.style.color = item.color;
+		}
 		this.recordSourceText();
 		this.fitTextInput();
 		this.options.onTextChange();
-		if ("size" in values || editing.item.selectionIDs) this.previewSourceText();
+		if ("size" in rest || face || "fontData" in values || editing.item.selectionIDs) this.previewSourceText(true);
 	}
 
 	textChanged() {
@@ -2151,6 +2668,10 @@ export class CanvasEditor {
 		this.setTextError(null);
 		this.input = null;
 		if (editing) {
+			clearTimeout(editing.previewTimer);
+			editing.previewTimer = null;
+			editing.previewResolve?.();
+			editing.previewResolve = null;
 			if (editing.selectionListener) document.removeEventListener("selectionchange", editing.selectionListener);
 			editing.rich?.destroy();
 			editing.input.remove();
@@ -2162,8 +2683,14 @@ export class CanvasEditor {
 			}
 			for (const face of editing.faces?.values() || []) document.fonts.delete(face);
 			document.fonts.delete(editing.face);
-			if (editing.item.paragraphIDs && editing.item.sourceItem && this.selected === editing.item) this.select(editing.item.sourceItem);
-			else if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
+			if (editing.item.paragraphIDs && editing.item.sourceItem) {
+				if (this.nodes.get(editing.item.sourceItem.node) === editing.item.sourceItem) {
+					if (this.selected === editing.item) this.select(editing.item.sourceItem);
+					else this.place(editing.item.sourceItem);
+				} else if (this.selected === editing.item) {
+					this.select(null);
+				}
+			} else if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
 			if (editing.item.draft && this.selected === editing.item) this.select(null);
 			this.options.onTextChange();
 		}
@@ -2217,9 +2744,17 @@ export class CanvasEditor {
 			this.closeCrop();
 			return Promise.resolve(true);
 		}
-		const promise = Promise.resolve(this.options.onCrop(crop.item, crop.box)).then(saved => {
-			if (saved && this.crop === crop) this.closeCrop();
+		crop.committing = true;
+		const promise = Promise.resolve().then(() => this.options.onCrop(crop.item, crop.box)).then(saved => {
+			if (saved) {
+				if (this.crop === crop) this.closeCrop();
+			} else if (this.crop === crop) {
+				crop.committing = false;
+			}
 			return Boolean(saved);
+		}, error => {
+			if (this.crop === crop) crop.committing = false;
+			throw error;
 		}).finally(() => {
 			if (this.cropCommit === promise) this.cropCommit = null;
 		});
@@ -2234,8 +2769,13 @@ export class CanvasEditor {
 		this.crop = null;
 		crop.node.remove();
 		crop.preview.remove();
-		crop.pagePreview.svg.replaceWith(crop.original);
-		if (!keepPreview) crop.pagePreview.urls.forEach(url => URL.revokeObjectURL(url));
+		const committed = Boolean(keepPreview && crop.committing);
+		if (!committed) crop.pagePreview.svg.replaceWith(crop.original);
+		if (!keepPreview || committed) {
+			crop.pagePreview.urls.forEach(url => URL.revokeObjectURL(url));
+			crop.original = null;
+			crop.pagePreview = null;
+		}
 		crop.item.surface.classList.remove("cropping");
 		this.options.onCropChange();
 	}
@@ -2463,53 +3003,244 @@ function replaceParagraphs(model, text, start, end, inserted, paragraphs) {
 		...inserted.split("\n").map((_, i) => ({ ...(paragraphs?.[i] || current[first]) })), ...current.slice(last + 1)];
 }
 
-function distributeParagraph(input, paragraph) {
-	const probe = input.cloneNode(false), copy = paragraph.cloneNode(true);
-	Object.assign(probe.style, { position: "fixed", transform: "none", visibility: "hidden", pointerEvents: "none", width: `${input.offsetWidth}px` });
+function measureContext() {
+	return textMeasureContext ||= document.createElement("canvas").getContext("2d");
+}
+
+function orientedCursor(corner, matrix, rotation) {
+	const [a, b, c, d] = matrix;
+	const lx = corner.includes("e") ? 1 : corner.includes("w") ? -1 : 0;
+	const ly = corner.includes("s") ? 1 : corner.includes("n") ? -1 : 0;
+	const vx = a * lx + c * ly, vy = b * lx + d * ly;
+	const angle = Math.atan2(vy, vx) * 180 / Math.PI + rotation;
+	return ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"][(Math.round(angle / 45) % 4 + 4) % 4];
+}
+
+function collectTextPositions(input) {
+	const positions = [];
+	let offset = 0;
+	for (const [index, paragraph] of [...input.children].entries()) {
+		if (index) offset++;
+		const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
+		let node;
+		while ((node = walker.nextNode())) {
+			positions.push({ node, start: offset, end: offset + node.textContent.length });
+			offset += node.textContent.length;
+		}
+	}
+	return positions;
+}
+
+function measureDistributedParagraphs(input, paragraphs, containerWidth) {
+	const probe = input.cloneNode(false);
+	Object.assign(probe.style, { position: "fixed", transform: "none", visibility: "hidden", pointerEvents: "none", width: `${containerWidth}px` });
 	probe.contentEditable = "false";
-	probe.append(copy);
+	const copies = paragraphs.map(paragraph => {
+		const copy = paragraph.cloneNode(true);
+		probe.append(copy);
+		return copy;
+	});
 	document.body.append(probe);
 	try {
-		const lines = [], range = document.createRange(), width = copy.clientWidth;
-		const spacing = parseFloat(getComputedStyle(copy).letterSpacing) || 0;
-		const indent = parseFloat(getComputedStyle(copy).textIndent) || 0;
-		for (const span of copy.children) {
-			const node = span.firstChild;
-			if (node?.nodeType !== 3) continue;
-			for (const part of graphemes.segment(node.textContent)) {
-				range.setStart(node, part.index); range.setEnd(node, part.index + part.segment.length);
-				const rect = range.getBoundingClientRect();
-				let line = lines.at(-1);
-				if (!line || rect.top >= line.bottom - 0.5 || rect.bottom <= line.top + 0.5) {
-					line = { top: rect.top, bottom: rect.bottom, parts: [] }; lines.push(line);
-				}
-				line.parts.push({ text: part.segment, width: rect.width, style: span.style.cssText });
-			}
-		}
-		if (!lines.length) return;
-		paragraph.replaceChildren();
-		for (const [index, line] of lines.entries()) {
-			if (index) { const wrap = document.createElement("br"); wrap.dataset.textWrap = "true"; paragraph.append(wrap); }
-			const row = document.createElement("span");
-			row.style.whiteSpace = "pre";
-			let end = line.parts.length;
-			while (end && line.parts[end - 1].text === " ") end--;
-			const length = line.parts.slice(0, end).reduce((sum, part) => sum + part.width, 0) - (end ? spacing : 0);
-			const extra = end > 1 ? Math.max(0, width - (index ? 0 : indent) - length) / (end - 1) : 0;
-			let previous;
-			for (const [i, part] of line.parts.entries()) {
-				const tracking = i < end - 1 ? spacing + extra : i === end - 1 ? 0 : spacing;
-				const key = `${part.style}:${tracking}`;
-				if (previous?.key === key) previous.node.firstChild.appendData(part.text);
-				else {
-					const span = document.createElement("span"); span.style.cssText = part.style;
-					span.style.letterSpacing = `${tracking}px`; span.textContent = part.text; row.append(span);
-					previous = {key, node:span};
+		const range = document.createRange();
+		return copies.map(copy => {
+			const lines = [], width = copy.clientWidth;
+			const style = getComputedStyle(copy);
+			const spacing = parseFloat(style.letterSpacing) || 0;
+			const indent = parseFloat(style.textIndent) || 0;
+			for (const span of copy.children) {
+				const node = span.firstChild;
+				if (node?.nodeType !== 3) continue;
+				for (const part of graphemes.segment(node.textContent)) {
+					range.setStart(node, part.index);
+					range.setEnd(node, part.index + part.segment.length);
+					const rect = range.getBoundingClientRect();
+					let line = lines.at(-1);
+					if (!line || rect.top >= line.bottom - 0.5 || rect.bottom <= line.top + 0.5) {
+						line = { top: rect.top, bottom: rect.bottom, parts: [] };
+						lines.push(line);
+					}
+					line.parts.push({ text: part.segment, width: rect.width, style: span.style.cssText });
 				}
 			}
-			paragraph.append(row);
+			return lines.map((line, index) => {
+				let end = line.parts.length;
+				while (end && line.parts[end - 1].text === " ") end--;
+				const length = line.parts.slice(0, end).reduce((sum, part) => sum + part.width, 0) - (end ? spacing : 0);
+				const extra = end > 1 ? Math.max(0, width - (index ? 0 : indent) - length) / (end - 1) : 0;
+				const spans = [];
+				for (const [i, part] of line.parts.entries()) {
+					const tracking = i < end - 1 ? spacing + extra : i === end - 1 ? 0 : spacing;
+					const prev = spans.at(-1);
+					if (prev && prev.style === part.style && prev.tracking === tracking) prev.text += part.text;
+					else spans.push({ style: part.style, tracking, text: part.text });
+				}
+				return spans;
+			});
+		});
+	} finally {
+		probe.remove();
+	}
+}
+
+function applyDistributedParagraph(paragraph, rows) {
+	if (!rows.length) return;
+	const fragment = document.createDocumentFragment();
+	for (const [index, spans] of rows.entries()) {
+		if (index) {
+			const wrap = document.createElement("br");
+			wrap.dataset.textWrap = "true";
+			fragment.append(wrap);
 		}
-	} finally { probe.remove(); }
+		const row = document.createElement("span");
+		row.style.whiteSpace = "pre";
+		for (const item of spans) {
+			const span = document.createElement("span");
+			span.style.cssText = item.style;
+			span.style.letterSpacing = `${item.tracking}px`;
+			span.textContent = item.text;
+			row.append(span);
+		}
+		fragment.append(row);
+	}
+	paragraph.replaceChildren(fragment);
+}
+
+function segmentIntersectsBox(a, b, box, pad = 0) {
+	let t0 = 0, t1 = 1;
+	const dx = b.x - a.x, dy = b.y - a.y;
+	for (const [p, q] of [[-dx, a.x - (box.x - pad)], [dx, box.x + box.width + pad - a.x], [-dy, a.y - (box.y - pad)], [dy, box.y + box.height + pad - a.y]]) {
+		if (Math.abs(p) < 1e-12) {
+			if (q < 0) return false;
+		} else {
+			const r = q / p;
+			if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+			else { if (r < t0) return false; if (r < t1) t1 = r; }
+		}
+	}
+	return t0 <= t1;
+}
+
+function simulateInkPressure(last, dist, dt) {
+	if (!last) return 0.62;
+	const speed = dist / Math.max(1, dt);
+	const target = 0.22 + 0.7 / (1 + speed * 2.2);
+	const prev = last.pressure ?? 0.62;
+	return prev + (target - prev) * 0.35;
+}
+
+function drawInkSegment(ctx, prev, point, style, pressure) {
+	if (!pressure) {
+		ctx.strokeStyle = style.strokeColor;
+		ctx.fillStyle = style.strokeColor;
+		ctx.lineWidth = style.lineWidth;
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
+		if (!prev) {
+			ctx.beginPath();
+			ctx.arc(point.x, point.y, style.lineWidth / 2, 0, Math.PI * 2);
+			ctx.fill();
+			return;
+		}
+		ctx.beginPath();
+		ctx.moveTo(prev.x, prev.y);
+		ctx.lineTo(point.x, point.y);
+		ctx.stroke();
+		return;
+	}
+	ctx.fillStyle = style.strokeColor;
+	const r2 = style.lineWidth * point.pressure / 2;
+	if (r2 > 0) {
+		ctx.beginPath();
+		ctx.arc(point.x, point.y, r2, 0, Math.PI * 2);
+		ctx.fill();
+	}
+	if (!prev) return;
+	const r1 = style.lineWidth * prev.pressure / 2;
+	const dx = point.x - prev.x, dy = point.y - prev.y, length = Math.hypot(dx, dy);
+	if ((r2 > 0 || r1 > 0) && length > Math.abs(r2 - r1)) {
+		const ux = dx / length, uy = dy / length, a = (r1 - r2) / length, b = Math.sqrt(Math.max(0, 1 - a * a));
+		const nx = a * ux - b * uy, ny = a * uy + b * ux, mx = a * ux + b * uy, my = a * uy - b * ux;
+		ctx.beginPath();
+		ctx.moveTo(prev.x + r1 * mx, prev.y + r1 * my);
+		ctx.lineTo(point.x + r2 * mx, point.y + r2 * my);
+		ctx.lineTo(point.x + r2 * nx, point.y + r2 * ny);
+		ctx.lineTo(prev.x + r1 * nx, prev.y + r1 * ny);
+		ctx.closePath();
+		ctx.fill();
+	}
+}
+
+function drawInkStroke(ctx, points, style, pressure) {
+	if (!points.length) return;
+	if (!pressure) {
+		ctx.strokeStyle = style.strokeColor;
+		ctx.fillStyle = style.strokeColor;
+		ctx.lineWidth = style.lineWidth;
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
+		if (points.length === 1) {
+			ctx.beginPath();
+			ctx.arc(points[0].x, points[0].y, style.lineWidth / 2, 0, Math.PI * 2);
+			ctx.fill();
+			return;
+		}
+		ctx.beginPath();
+		ctx.moveTo(points[0].x, points[0].y);
+		for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+		ctx.stroke();
+		return;
+	}
+	for (let i = 0; i < points.length; i++) drawInkSegment(ctx, i ? points[i - 1] : null, points[i], style, true);
+}
+
+function simplifyInkPoints(points, lineWidth, pressure) {
+	const round2 = value => Math.round(value * 100) / 100;
+	const pack = list => {
+		const out = [];
+		for (const p of list) {
+			const item = { x: round2(p.x), y: round2(p.y), pressure: round2(Math.max(0, Math.min(1, p.pressure))) };
+			const prev = out.at(-1);
+			if (prev && prev.x === item.x && prev.y === item.y && (!pressure || prev.pressure === item.pressure)) continue;
+			out.push(item);
+		}
+		return out;
+	};
+	if (points.length <= 2) return pack(points);
+	const keep = new Uint8Array(points.length);
+	keep[0] = 1;
+	keep[points.length - 1] = 1;
+	const epsilon = Math.max(0.06, Math.min(0.18, lineWidth * 0.08));
+	const stack = [[0, points.length - 1]];
+	while (stack.length) {
+		const [first, last] = stack.pop();
+		const a = points[first], b = points[last];
+		const dx = b.x - a.x, dy = b.y - a.y, lenSq = dx * dx + dy * dy;
+		let maxErr = 0, index = -1;
+		for (let i = first + 1; i < last; i++) {
+			const p = points[i];
+			let err, t = 0;
+			if (lenSq < 1e-12) {
+				err = Math.hypot(p.x - a.x, p.y - a.y);
+			} else {
+				t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+				err = Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+			}
+			if (pressure) {
+				const pInterp = a.pressure + (b.pressure - a.pressure) * t;
+				err = Math.max(err, Math.abs(p.pressure - pInterp) * lineWidth * 0.5);
+			}
+			if (err > maxErr) { maxErr = err; index = i; }
+		}
+		if (maxErr > epsilon && index >= 0) {
+			keep[index] = 1;
+			if (index - first > 1) stack.push([first, index]);
+			if (last - index > 1) stack.push([index, last]);
+		}
+	}
+	const kept = [];
+	for (let i = 0; i < points.length; i++) if (keep[i]) kept.push(points[i]);
+	return pack(kept);
 }
 
 function normalizeRuns(runs) {

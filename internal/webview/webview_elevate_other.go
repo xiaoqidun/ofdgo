@@ -18,6 +18,12 @@ package webview
 
 import "github.com/xiaoqidun/ofdgo/internal/printer"
 
+// canElevate 返回当前平台是否支持按需拉起UAC提权进程
+// 返回: bool 是否支持提权
+func canElevate() bool {
+	return false
+}
+
 // HandleElevated 在非Windows平台直接返回未拦截
 // 入参: args 命令行参数列表
 // 返回: int 退出码, bool 是否为内部提权任务

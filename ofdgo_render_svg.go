@@ -26,6 +26,7 @@ import (
 	"html"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"io"
 	"math"
 	"slices"
@@ -269,10 +270,13 @@ type SVGResources struct {
 }
 
 // PreviewOptions 指定页面显示方式，光栅预览不提供SVG对象分组
+// RasterFormat指定光栅预览编码格式，空或"png"为PNG，"jpeg"/"jpg"(不区分大小写)为JPEG；JPEGQuality非正数默认85
 // KnownResources标识调用方已持有的资源以避免重复返回数据，IDPrefix指定SVG内部局部ID前缀
 // Precision指定纯矢量路径毫米坐标小数位数(非正数默认3位)，PathMerge覆盖单次渲染的路径合并策略
 type PreviewOptions struct {
 	Raster         bool
+	RasterFormat   string
+	JPEGQuality    int
 	Objects        bool
 	KnownResources map[string]bool
 	IDPrefix       string
@@ -659,12 +663,28 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 	if options.Objects {
 		return SVGResources{}, fmt.Errorf("raster preview does not provide SVG object groups")
 	}
+	mime := "image/png"
+	switch strings.ToLower(strings.TrimSpace(options.RasterFormat)) {
+	case "", "png":
+	case "jpeg", "jpg":
+		mime = "image/jpeg"
+	default:
+		return SVGResources{}, fmt.Errorf("unsupported raster preview format: %q", options.RasterFormat)
+	}
 	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return SVGResources{}, err
 	}
 	var pixels bytes.Buffer
-	if err := r.RenderToPNGContext(ctx, page, &pixels); err != nil {
+	if mime == "image/jpeg" {
+		quality := options.JPEGQuality
+		if quality <= 0 {
+			quality = 85
+		}
+		if err := r.RenderToJPEGContext(ctx, page, &pixels, &jpeg.Options{Quality: quality}); err != nil {
+			return SVGResources{}, err
+		}
+	} else if err := r.RenderToPNGContext(ctx, page, &pixels); err != nil {
 		return SVGResources{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -675,7 +695,7 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 	if err != nil {
 		return SVGResources{}, err
 	}
-	return SVGResources{Images: []SVGImage{{Name: name, MIME: "image/png", Data: pixels.Bytes()}}}, nil
+	return SVGResources{Images: []SVGImage{{Name: name, MIME: mime, Data: pixels.Bytes()}}}, nil
 }
 
 // RenderFontPreview 将指定字体的前32个可见字形绘制为独立SVG，不依赖字符映射或浏览器字体

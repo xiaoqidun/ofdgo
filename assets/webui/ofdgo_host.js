@@ -1,9 +1,10 @@
 import { setInputFiles } from "./ofdgo_util.js";
 
+const WRITE_CHUNK_BYTES = 4 * 1024 * 1024;
 const engineRuntimes = new Map();
 const READ_ONLY_OPERATIONS = new Set([
-	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoDestinationView",
-	"ofdgoDetectParagraph", "ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
+	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDestinationView",
+	"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
 	"ofdgoEditorInfo", "ofdgoExportAttachment", "ofdgoExportDocument", "ofdgoExportFormats", "ofdgoExportImages",
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
@@ -640,8 +641,28 @@ class NativeHandle {
 	async createWritable() {
 		const {writer} = await this.host.call("write.begin", {handle:this.nativeHandle});
 		return {
-			write: data => this.host.call("write.data", {writer, data}),
-			close: () => this.host.call("write.commit", {writer}),
+			write: async (data, signal) => {
+				signal?.throwIfAborted();
+				if (data instanceof Blob && data.size > WRITE_CHUNK_BYTES) {
+					for (let offset = 0; offset < data.size; offset += WRITE_CHUNK_BYTES) {
+						signal?.throwIfAborted();
+						await this.host.call("write.data", {writer, data:data.slice(offset, offset + WRITE_CHUNK_BYTES)}, signal);
+					}
+					return;
+				}
+				if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+					const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+					if (bytes.byteLength > WRITE_CHUNK_BYTES) {
+						for (let offset = 0; offset < bytes.byteLength; offset += WRITE_CHUNK_BYTES) {
+							signal?.throwIfAborted();
+							await this.host.call("write.data", {writer, data:bytes.subarray(offset, offset + WRITE_CHUNK_BYTES)}, signal);
+						}
+						return;
+					}
+				}
+				await this.host.call("write.data", {writer, data}, signal);
+			},
+			close: signal => this.host.call("write.commit", {writer}, signal),
 			abort: () => this.host.call("write.abort", {writer}),
 		};
 	}
@@ -694,6 +715,7 @@ class NativeHost {
 			signal?.throwIfAborted();
 			return await file.arrayBuffer(signal);
 		} finally {
+			this.resources?.unregister(file);
 			await this.call("release", {file:file.nativeFile}).catch(() => {});
 			if (acquired) {
 				if (this.readQueue.length) {
@@ -943,11 +965,11 @@ class NativeHost {
 		}, true);
 	}
 
-	async download(data, mime, name) {
+	async download(data, mime, name, signal) {
 		const handle = await this.savePicker({suggestedName:name});
 		try {
 			const writer = await handle.createWritable();
-			try { await writer.write(data); await writer.close(); }
+			try { await writer.write(data, signal); await writer.close(signal); }
 			catch (error) { await writer.abort().catch(() => {}); throw error; }
 		} finally {
 			await this.release(handle);

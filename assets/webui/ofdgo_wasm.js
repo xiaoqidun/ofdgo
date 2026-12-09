@@ -211,6 +211,7 @@ async function handleMessage(engine, { id, name, args }) {
 	const processingFonts = name === "ofdgoProcessFonts";
 	const saving = name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot" || name === "ofdgoSaveSigned";
 	const resources = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave"].includes(name);
+	const searching = name === "ofdgoSearchPage" || name === "ofdgoSearchPages";
 	if (engine.convertingSource) {
 		const checked = JSON.parse(await globalThis.ofdgoEngineCall(engine.id, "ofdgoCheckDocument", null, name));
 		if (!checked.ok) { postMessage({id, ...checked}); operations.delete(id); return; }
@@ -362,7 +363,7 @@ async function handleMessage(engine, { id, name, args }) {
 		await output?.abort().catch(() => {});
 		const result = { id, ok: false, error: err.message, errorName: err.name };
 		if (signal?.aborted) {
-			result.error = resources ? "查询已取消" : importing ? "导入已取消" : converting ? "转换已取消" : processingFonts ? "处理已取消" : cancellable ? "导出已取消" : "操作已取消";
+			result.error = resources || searching ? "查询已取消" : importing ? "导入已取消" : converting ? "转换已取消" : processingFonts ? "处理已取消" : cancellable ? "导出已取消" : "操作已取消";
 			result.canceled = true;
 		}
 		postMessage(result);

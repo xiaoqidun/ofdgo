@@ -92,7 +92,7 @@ func (e *Editor) SelectDocumentContext(ctx context.Context, index int) error {
 		return err
 	}
 	*e = next
-	e.recordTransaction(before)
+	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: true})
 	return nil
 }
 
@@ -740,7 +740,7 @@ func (e *Editor) editDocumentSnapshotCore(ctx context.Context, reader *Reader, r
 		afterAdopt(&next, reader)
 	}
 	*e = next
-	e.recordTransaction(before)
+	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: !sameDoc})
 	return nil
 }
 
@@ -780,6 +780,25 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 		}
 		if _, err := next.retainMaterializedFonts(ctx, e); err != nil {
 			return err
+		}
+		if len(e.pendingFonts) != 0 {
+			for _, resource := range next.resources {
+				if resource.font == nil {
+					continue
+				}
+				if resource.upgradedSource && e.pendingFonts[""] {
+					if next.pendingFonts == nil {
+						next.pendingFonts = make(map[string]bool)
+					}
+					next.pendingFonts[""] = true
+				}
+				if key := editorResourceID(resource.font.ID); key != "" && e.pendingFonts[key] {
+					if next.pendingFonts == nil {
+						next.pendingFonts = make(map[string]bool)
+					}
+					next.pendingFonts[key] = true
+				}
+			}
 		}
 		if err := next.retainLoadedStates(ctx, e); err != nil {
 			return err

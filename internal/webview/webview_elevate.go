@@ -19,6 +19,7 @@ package webview
 import (
 	"errors"
 
+	"github.com/xiaoqidun/guigo"
 	"github.com/xiaoqidun/ofdgo/internal/printer"
 )
 
@@ -46,6 +47,10 @@ func executeElevatedAction(req elevatedRequest) error {
 		return printer.InstallSystemPrinter(req.URL)
 	case "printer.uninstall":
 		return printer.UninstallSystemPrinter()
+	case "association.register":
+		return associationError(applyAssociations(guigo.AssociationMachine, false))
+	case "association.remove":
+		return associationError(applyAssociations(guigo.AssociationMachine, true))
 	default:
 		return errors.New("不支持的特权任务")
 	}

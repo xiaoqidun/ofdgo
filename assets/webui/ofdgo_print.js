@@ -1,4 +1,5 @@
 const BROWSER_PRINT_DESTROYED_TIMEOUT_MS = 60000;
+const BROWSER_PRINT_FALLBACK_DELAY_MS = 800;
 let printQueue = Promise.resolve();
 let printInstanceSequence = 0;
 
@@ -14,6 +15,8 @@ export class PrintDialog {
 		this.queue = Promise.resolve();
 		this.sequence = 0;
 		this.urls = [];
+		this.previewOwned = false;
+		this.previewCache = null;
 		this.el.Settings.addEventListener("input", event => { if (event.target === this.el.Printer) this.choosePrinter(); else if (event.target !== this.el.Format) this.schedule(); });
 		this.el.Properties.addEventListener("click", () => this.properties());
 		this.el.Form.addEventListener("submit", event => { event.preventDefault(); this.print(); });
@@ -39,21 +42,61 @@ export class PrintDialog {
 		this.printMedia = typeof window.matchMedia === "function" ? window.matchMedia("print") : null;
 		this.browserPrintTimer = 0;
 		this.destroyedPrintTimer = 0;
-		this.browserPrintFallback = () => {
-			if (this.waiting !== "browser") return;
+		this.browserPrintBlurred = false;
+		this.browserPrintMediaMatched = false;
+		this.browserPrinting = false;
+		this.scheduleBrowserPrintFallback = () => {
+			if (this.waiting !== "browser" || this.browserPrinting) return;
 			clearTimeout(this.browserPrintTimer);
 			this.browserPrintTimer = setTimeout(() => {
-				if (this.waiting === "browser" && !this.printMedia?.matches) this.finishPrint("打印窗口已关闭");
-			}, 300);
+				this.browserPrintTimer = 0;
+				if (this.waiting === "browser" && !this.browserPrinting && !this.printMedia?.matches && document.hasFocus()) this.finishPrint("打印窗口已关闭");
+			}, BROWSER_PRINT_FALLBACK_DELAY_MS);
+		};
+		this.browserPrintBlur = () => {
+			if (this.waiting !== "browser") return;
+			this.browserPrintBlurred = true;
+			clearTimeout(this.browserPrintTimer);
+			this.browserPrintTimer = 0;
+		};
+		this.browserPrintFocus = () => {
+			if (this.waiting !== "browser" || !this.browserPrintBlurred || this.printMedia?.matches) return;
+			this.browserPrinting = false;
+			this.scheduleBrowserPrintFallback();
 		};
 		this.browserPrintMediaChange = event => {
-			if (!event.matches) this.browserPrintFallback();
+			if (this.waiting !== "browser") return;
+			if (event.matches) {
+				this.browserPrintMediaMatched = true;
+				this.browserPrinting = true;
+				clearTimeout(this.browserPrintTimer);
+				this.browserPrintTimer = 0;
+			} else {
+				this.browserPrinting = false;
+				if (this.browserPrintMediaMatched) this.scheduleBrowserPrintFallback();
+			}
 		};
 		this.browserPrintVisibility = () => {
-			if (document.visibilityState === "visible") this.browserPrintFallback();
+			if (this.waiting !== "browser") return;
+			if (document.visibilityState !== "visible") {
+				this.browserPrintBlurred = true;
+				clearTimeout(this.browserPrintTimer);
+				this.browserPrintTimer = 0;
+			} else if (this.browserPrintBlurred && !this.printMedia?.matches) {
+				this.browserPrinting = false;
+				this.scheduleBrowserPrintFallback();
+			}
 		};
-		this.afterPrint = () => { if (this.waiting === "browser") this.finishPrint("打印窗口已关闭"); };
+		this.afterPrint = () => {
+			this.browserPrinting = false;
+			if (this.waiting === "browser") this.finishPrint("打印窗口已关闭");
+		};
 		this.beforePrint = () => {
+			if (this.waiting === "browser") {
+				this.browserPrinting = true;
+				clearTimeout(this.browserPrintTimer);
+				this.browserPrintTimer = 0;
+			}
 			if (!this.context || !this.el.Panel.open) return;
 			const root = document.querySelector("#ofdgoPrintDocument");
 			const owned = Boolean(this.releasePrint && root?.dataset.printOwner === this.instanceId);
@@ -77,6 +120,7 @@ export class PrintDialog {
 		this.restoring = true;
 		this.prepared = false;
 		this.layout = null;
+		this.previewCache = null;
 		this.job = this.profile = null;
 		this.side = 0;
 		this.sequence++;
@@ -100,6 +144,42 @@ export class PrintDialog {
 
 	isDevice() { return this.el.Printer.value.startsWith("device:"); }
 	manual() { return this.el.Duplex.value.startsWith("manual"); }
+
+	createPaperOption(paper) {
+		const option = new Option(paper.name, paper.id ? `id:${paper.id}` : `${paper.width},${paper.height}`);
+		option.dataset.paperId = paper.id || "";
+		option.dataset.width = String(paper.width);
+		option.dataset.height = String(paper.height);
+		return option;
+	}
+
+	selectPaper(options, customPaper) {
+		const el = this.el.Paper;
+		const paperId = options?.paperId || "";
+		const width = options?.width, height = options?.height;
+		let matched = paperId ? [...el.options].find(option => option.dataset.paperId === paperId) : null;
+		if (!matched && width > 0 && height > 0) {
+			matched = [...el.options].find(option => option.value === `${width},${height}` || Number(option.dataset.width) === width && Number(option.dataset.height) === height);
+		}
+		if (matched) {
+			el.value = matched.value;
+			return true;
+		}
+		if (customPaper && width > 0 && height > 0) {
+			el.value = "custom";
+			this.el.Width.value = width;
+			this.el.Height.value = height;
+			return true;
+		}
+		el.value = "";
+		return false;
+	}
+
+	releaseSideURL(url, owned) {
+		if (!url) return;
+		if (owned) URL.revokeObjectURL(url);
+		else if (!url.startsWith("blob:")) this.nativeHost?.call("release", {svgUrl:url}).catch(() => {});
+	}
 
 	async loadDevices(saved) {
 		const sequence = ++this.sequence;
@@ -134,8 +214,12 @@ export class PrintDialog {
 
 	async choosePrinter(saved) {
 		const sequence = ++this.sequence;
-		const paper = this.el.Paper.value;
+		const previousOption = this.el.Paper.selectedOptions[0];
+		const paper = this.el.Paper.value === "custom" || this.el.Paper.value === "source"
+			? this.el.Paper.value
+			: previousOption?.dataset.width ? `${previousOption.dataset.width},${previousOption.dataset.height}` : this.el.Paper.value;
 		this.layout = this.job = this.profile = null;
+		this.previewCache = null;
 		this.loading = true;
 		this.status();
 		this.controls();
@@ -158,11 +242,9 @@ export class PrintDialog {
 				const profile = await this.nativeHost.call("print.query", {printer:this.el.Printer.value.slice(7), copies:1, duplex:"simplex"});
 				if (!this.current(sequence)) return;
 				this.profile = profile;
-				this.el.Paper.replaceChildren(...profile.papers.map(paper => new Option(paper.name, `${paper.width},${paper.height}`)));
+				this.el.Paper.replaceChildren(...profile.papers.map(paper => this.createPaperOption(paper)));
 				if (profile.customPaper) this.el.Paper.add(new Option("自定尺寸", "custom"));
-				this.el.Paper.value = `${profile.options.width},${profile.options.height}`;
-				if (!this.el.Paper.value && profile.customPaper) { this.el.Paper.value = "custom"; this.el.Width.value = profile.options.width; this.el.Height.value = profile.options.height; }
-				if (!this.el.Paper.value) throw new Error("设备默认纸张不在支持列表中");
+				if (!this.selectPaper(profile.options, profile.customPaper)) throw new Error("设备默认纸张不在支持列表中");
 				this.el.Orientation.value = profile.options.orientation;
 				this.el.Copies.max = Math.min(999, profile.maxCopies || 999);
 				this.el.Copies.value = 1;
@@ -220,9 +302,9 @@ export class PrintDialog {
 		const currentPaper = el.Paper.value;
 		const currentWidth = el.Width.value;
 		const currentHeight = el.Height.value;
-		el.Paper.replaceChildren(...after.papers.map(paper => new Option(paper.name, `${paper.width},${paper.height}`)));
+		el.Paper.replaceChildren(...after.papers.map(paper => this.createPaperOption(paper)));
 		if (after.customPaper) el.Paper.add(new Option("自定尺寸", "custom"));
-		const paperChanged = !before || after.options.width !== before.options.width || after.options.height !== before.options.height;
+		const paperChanged = !before || (after.options.paperId || "") !== (before.options.paperId || "") || after.options.width !== before.options.width || after.options.height !== before.options.height;
 		if (!paperChanged) {
 			el.Paper.value = currentPaper;
 			if (el.Paper.value === "custom") {
@@ -231,12 +313,7 @@ export class PrintDialog {
 			}
 		}
 		if (paperChanged || !el.Paper.value) {
-			el.Paper.value = `${after.options.width},${after.options.height}`;
-			if (!el.Paper.value && after.customPaper) {
-				el.Paper.value = "custom";
-				el.Width.value = after.options.width;
-				el.Height.value = after.options.height;
-			}
+			this.selectPaper(after.options, after.customPaper);
 		}
 		if (!el.Paper.value && el.Paper.options.length) el.Paper.selectedIndex = 0;
 		if (before && after.options.orientation && after.options.orientation !== before.options.orientation && el.Mode.value !== "booklet") {
@@ -260,9 +337,13 @@ export class PrintDialog {
 	}
 
 	deviceOptions() {
-		const [width, height] = this.el.Paper.value === "custom" ? [Number(this.el.Width.value), Number(this.el.Height.value)] : this.el.Paper.value.split(",").map(Number);
+		const option = this.el.Paper.selectedOptions[0];
+		const [width, height] = this.el.Paper.value === "custom"
+			? [Number(this.el.Width.value), Number(this.el.Height.value)]
+			: option?.dataset.width ? [Number(option.dataset.width), Number(option.dataset.height)] : this.el.Paper.value.split(",").map(Number);
+		const paperId = this.el.Paper.value === "custom" ? "" : option?.dataset.paperId || "";
 		const manual = this.manual(), partial = this.el.Sides.value !== "all";
-		return {printer:this.el.Printer.value.slice(7), width, height, orientation:this.el.Orientation.value,
+		return {printer:this.el.Printer.value.slice(7), ...(paperId ? {paperId} : {}), width, height, orientation:this.el.Orientation.value,
 			copies:Number(this.el.Copies.value), collation:this.el.Collation.checked ? "collated" : "uncollated",
 			duplex:manual || partial ? "simplex" : this.el.Duplex.value, color:this.el.Grayscale.checked ? "grayscale" : "color",
 			scale:1, pagesPerSide:1, margins:{top:0,right:0,bottom:0,left:0},
@@ -276,7 +357,10 @@ export class PrintDialog {
 			if (!el[name].value.trim() || !Number.isFinite(value)) throw new Error("请输入有效数值");
 			return value;
 		};
-		let [paperWidth, paperHeight] = el.Paper.value === "source" ? [0, 0] : el.Paper.value === "custom" ? [number("Width"), number("Height")] : el.Paper.value.split(",").map(Number);
+		const option = el.Paper.selectedOptions[0];
+		let [paperWidth, paperHeight] = el.Paper.value === "source" ? [0, 0]
+			: el.Paper.value === "custom" ? [number("Width"), number("Height")]
+			: option?.dataset.width ? [Number(option.dataset.width), Number(option.dataset.height)] : el.Paper.value.split(",").map(Number);
 		if (el.Orientation.value === "landscape") [paperWidth, paperHeight] = [paperHeight, paperWidth];
 		if (profile) [paperWidth, paperHeight] = [profile.width, profile.height];
 		const scope = el.Scope.value;
@@ -334,6 +418,7 @@ export class PrintDialog {
 		el.DPI.disabled = !el.Raster.checked && !el.Grayscale.checked;
 		const sequence = ++this.sequence;
 		this.layout = null;
+		this.previewCache = null;
 		this.job = null;
 		this.status();
 		this.controls();
@@ -348,6 +433,7 @@ export class PrintDialog {
 		if (updates) Object.assign(this.context, updates);
 		this.prepared = false;
 		this.layout = null;
+		this.previewCache = null;
 		this.job = null;
 		this.previewSequence = (this.previewSequence || 0) + 1;
 		this.schedule();
@@ -400,31 +486,50 @@ export class PrintDialog {
 		this.side = index;
 		this.controls();
 		try {
-			let {svg} = await this.context.call("ofdgoPrintSide", index);
-			if (!this.current(sequence) || preview !== this.previewSequence) return;
-			if (this.profile) {
-				const area = this.profile.printableArea;
-				const end = svg.lastIndexOf("</svg>");
-				if (end >= 0) svg = `${svg.slice(0, end)}<rect x="${area.x}" y="${area.y}" width="${area.width}" height="${area.height}" fill="none" stroke="#88949e" stroke-width="0.2" stroke-dasharray="1 1"/>${svg.slice(end)}`;
+			const result = await this.context.call("ofdgoPrintSide", index);
+			const external = typeof result?.svgUrl === "string" && result.svgUrl.length > 0;
+			if (!this.current(sequence) || preview !== this.previewSequence) {
+				if (external) this.releaseSideURL(result.svgUrl, false);
+				return;
 			}
-			const url = URL.createObjectURL(new Blob([svg], {type:"image/svg+xml"}));
+			const blob = external ? null : new Blob([result?.svg || ""], {type:"image/svg+xml"});
+			const url = external ? result.svgUrl : URL.createObjectURL(blob);
+			const owned = !external;
 			const img = new Image();
 			img.src = url;
-			try { await img.decode(); } catch (error) { URL.revokeObjectURL(url); throw error; }
-			if (!this.current(sequence) || preview !== this.previewSequence) { URL.revokeObjectURL(url); return; }
-			if (this.previewURL) URL.revokeObjectURL(this.previewURL);
+			try { await img.decode(); } catch (error) { this.releaseSideURL(url, owned); throw error; }
+			if (!this.current(sequence) || preview !== this.previewSequence) { if (owned) URL.revokeObjectURL(url); return; }
+			if (this.previewURL && this.previewOwned) URL.revokeObjectURL(this.previewURL);
 			this.previewURL = url;
-			this.el.Preview.replaceChildren(img);
+			this.previewOwned = owned;
+			this.previewCache = blob ? {layout:this.layout, side:index, blob, bytes:blob.size} : null;
+			const frame = document.createElement("div");
+			frame.style.position = "relative";
+			frame.append(img);
+			const side = this.layout.sides[index];
+			const area = this.profile?.printableArea;
+			if (area && side.width > 0 && side.height > 0) {
+				const box = document.createElement("div");
+				box.style.cssText = `position:absolute;left:${area.x / side.width * 100}%;top:${area.y / side.height * 100}%;width:${area.width / side.width * 100}%;height:${area.height / side.height * 100}%;border:1px dashed #88949e;pointer-events:none;box-sizing:border-box;`;
+				frame.append(box);
+			}
+			this.el.Preview.replaceChildren(frame);
 			this.resize();
-		} catch (error) { if (this.current(sequence) && preview === this.previewSequence) { this.status(error.message); this.layout = null; this.controls(); } }
+		} catch (error) { if (this.current(sequence) && preview === this.previewSequence) { this.status(error.message); this.layout = null; this.previewCache = null; this.controls(); } }
 	}
 
 	resize() {
 		const img = this.el.Preview.querySelector("img"), side = this.layout?.sides[this.side];
 		if (!img || !side || !this.previewSize) return;
 		const factor = Math.min(this.previewSize.width / side.width, this.previewSize.height / side.height);
-		img.style.width = `${Math.max(1, side.width * factor)}px`;
-		img.style.height = `${Math.max(1, side.height * factor)}px`;
+		const width = `${Math.max(1, side.width * factor)}px`;
+		const height = `${Math.max(1, side.height * factor)}px`;
+		img.style.width = width;
+		img.style.height = height;
+		if (img.parentElement && img.parentElement !== this.el.Preview) {
+			img.parentElement.style.width = width;
+			img.parentElement.style.height = height;
+		}
 	}
 
 	status(text = "", busy = false, completed = 0, total = 0) {
@@ -479,7 +584,8 @@ export class PrintDialog {
 
 	watchBrowserPrint() {
 		this.clearBrowserPrintWatch();
-		window.addEventListener("focus", this.browserPrintFallback);
+		window.addEventListener("blur", this.browserPrintBlur);
+		window.addEventListener("focus", this.browserPrintFocus);
 		document.addEventListener("visibilitychange", this.browserPrintVisibility);
 		this.printMedia?.addEventListener?.("change", this.browserPrintMediaChange);
 	}
@@ -489,7 +595,11 @@ export class PrintDialog {
 		this.browserPrintTimer = 0;
 		clearTimeout(this.destroyedPrintTimer);
 		this.destroyedPrintTimer = 0;
-		window.removeEventListener("focus", this.browserPrintFallback);
+		this.browserPrintBlurred = false;
+		this.browserPrintMediaMatched = false;
+		this.browserPrinting = false;
+		window.removeEventListener("blur", this.browserPrintBlur);
+		window.removeEventListener("focus", this.browserPrintFocus);
 		document.removeEventListener("visibilitychange", this.browserPrintVisibility);
 		this.printMedia?.removeEventListener?.("change", this.browserPrintMediaChange);
 	}
@@ -533,33 +643,84 @@ export class PrintDialog {
 			style.textContent = this.layout.sides.map((side, i) => `@page ofdgoPrint${i}{size:${side.width}mm ${side.height}mm;margin:0}`).join("");
 			this.root.append(style);
 			const raster = this.el.Raster.checked || this.el.Grayscale.checked;
-			let totalBytes = 0;
-			this.status("正在准备纸面", true, 0, this.layout.sides.length);
-			for (let i = 0; i < this.layout.sides.length; i++) {
-				if (!this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
-				const {svg} = await context.call("ofdgoPrintSide", i);
-				if (!this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
-				totalBytes += svg.length;
-				const deferDecode = raster && this.layout.sides.length > 8 || totalBytes > 32 * 1024 * 1024;
-				const url = URL.createObjectURL(new Blob([svg], {type:"image/svg+xml"}));
-				this.urls.push(url);
-				const img = new Image(), section = document.createElement("section"), side = this.layout.sides[i];
-				img.decoding = deferDecode ? "async" : "sync";
-				const loaded = deferDecode ? new Promise((resolve, reject) => {
-					img.addEventListener("load", resolve, {once:true});
-					img.addEventListener("error", () => reject(new Error("纸面加载失败")), {once:true});
-				}) : null;
-				img.src = url;
-				section.append(img);
-				section.style.cssText = `page:ofdgoPrint${i};width:${side.width}mm;height:${side.height}mm`;
-				this.root.append(section);
-				if (deferDecode) {
-					if (!img.complete) await loaded;
-					if ((i + 1) % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-				} else {
-					await img.decode();
+			const sides = this.layout.sides;
+			const cached = this.previewCache?.layout === this.layout ? this.previewCache : null;
+			const concurrency = Math.min(sides.length, raster ? 2 : 3);
+			const pending = new Map();
+			let nextFetch = 0;
+			const enqueue = () => {
+				while (nextFetch < sides.length && pending.size < concurrency) {
+					const index = nextFetch++;
+					const task = cached && cached.side === index && cached.blob
+						? Promise.resolve({blob:cached.blob, bytes:cached.bytes})
+						: context.call("ofdgoPrintSide", index);
+					task.catch(() => {});
+					pending.set(index, task);
 				}
-				if (this.current(sequence)) this.status("正在准备纸面", true, i + 1, this.layout.sides.length);
+			};
+			let totalBytes = 0;
+			this.status("正在准备纸面", true, 0, sides.length);
+			try {
+				enqueue();
+				for (let i = 0; i < sides.length; i++) {
+					if (!this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
+					enqueue();
+					const result = await pending.get(i);
+					pending.delete(i);
+					const external = typeof result?.svgUrl === "string" && result.svgUrl.length > 0;
+					if (!this.current(sequence)) {
+						if (external) this.releaseSideURL(result.svgUrl, false);
+						throw new DOMException("打印已取消", "AbortError");
+					}
+					enqueue();
+					let url, owned, bytes;
+					if (result?.blob) {
+						url = URL.createObjectURL(result.blob);
+						owned = true;
+						bytes = result.bytes || result.blob.size;
+					} else if (external) {
+						url = result.svgUrl;
+						owned = false;
+						bytes = Number(result.svgBytes) || 0;
+					} else {
+						const blob = new Blob([result?.svg || ""], {type:"image/svg+xml"});
+						url = URL.createObjectURL(blob);
+						owned = true;
+						bytes = blob.size;
+					}
+					if (owned) this.urls.push(url);
+					totalBytes += bytes;
+					const deferDecode = raster && sides.length > 8 || totalBytes > 32 * 1024 * 1024;
+					const img = new Image(), section = document.createElement("section"), side = sides[i];
+					img.decoding = deferDecode ? "async" : "sync";
+					const loaded = deferDecode ? new Promise((resolve, reject) => {
+						img.addEventListener("load", resolve, {once:true});
+						img.addEventListener("error", () => reject(new Error("纸面加载失败")), {once:true});
+					}) : null;
+					img.src = url;
+					section.append(img);
+					section.style.cssText = `page:ofdgoPrint${i};width:${side.width}mm;height:${side.height}mm`;
+					this.root.append(section);
+					try {
+						if (deferDecode) {
+							if (!img.complete) await loaded;
+							if ((i + 1) % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+						} else {
+							await img.decode();
+						}
+					} catch (error) {
+						if (!owned) this.releaseSideURL(url, false);
+						throw error;
+					}
+					if (this.current(sequence)) this.status("正在准备纸面", true, i + 1, sides.length);
+				}
+			} finally {
+				for (const task of pending.values()) {
+					task.then(result => {
+						if (typeof result?.svgUrl === "string" && result.svgUrl) this.releaseSideURL(result.svgUrl, false);
+					}, () => {});
+				}
+				pending.clear();
 			}
 			await document.fonts.ready;
 			if (!this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
@@ -679,8 +840,10 @@ export class PrintDialog {
 		clearTimeout(this.timer);
 		if (context) this.cancel(context.tab);
 		if (!this.waiting) this.finishPrint();
-		if (this.previewURL) URL.revokeObjectURL(this.previewURL);
+		if (this.previewURL && this.previewOwned) URL.revokeObjectURL(this.previewURL);
 		this.previewURL = null;
+		this.previewOwned = false;
+		this.previewCache = null;
 		this.el.Preview.replaceChildren();
 		this.context = null;
 		this.queue = this.queue.catch(() => {}).then(() => context?.call("ofdgoDiscardPrint").catch(() => {}));

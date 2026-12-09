@@ -64,6 +64,296 @@ func canCommitIncrementalParts(base *editorSource, parts map[string][]byte) bool
 	return true
 }
 
+// xmlRootLocalName 解析XML字节流的根元素名称
+// 入参: data XML字节内容
+// 返回: xml.Name 根元素名称, bool 是否成功解析
+func xmlRootLocalName(data []byte) (xml.Name, bool) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return xml.Name{}, false
+		}
+		if start, ok := tok.(xml.StartElement); ok {
+			return start.Name, true
+		}
+	}
+}
+
+// annotationPartsAffectFonts 判断增量包提交是否影响文档级字体声明、模板页或页面局部PageRes
+// 入参: ctx 取消Context, base 原包快照, prevDoc 原文档结构, doc 新文档结构, reader 新阅读器, inPlace 是否原地更新, docChanged/versionChanged/docResDirty 各类变更标记, dirtyResFiles/dirtyPageHeaders 受影响缓存路径, backups 文件备份, pageHeaderBackups 页头备份, updates 变更文件集
+// 返回: bool 是否影响字体声明
+func annotationPartsAffectFonts(ctx context.Context, base *editorSource, prevDoc, doc *Document, reader *Reader, inPlace, docChanged, versionChanged, docResDirty bool, dirtyResFiles, dirtyPageHeaders []string, backups map[string]editorFileBackup, pageHeaderBackups map[string]editorPageHeaderBackup, updates map[string][]byte) bool {
+	if docResDirty || len(dirtyResFiles) != 0 || versionChanged {
+		return true
+	}
+	if prevDoc == nil && base != nil {
+		prevDoc = base.document
+	}
+	if docChanged && prevDoc != nil && doc != nil {
+		if !slices.Equal(prevDoc.CommonData.PublicRes, doc.CommonData.PublicRes) || !slices.Equal(prevDoc.CommonData.DocumentRes, doc.CommonData.DocumentRes) || !slices.Equal(prevDoc.CommonData.TemplatePage, doc.CommonData.TemplatePage) {
+			return true
+		}
+	}
+	checkFonts := func(r *Reader) bool {
+		if r == nil {
+			return false
+		}
+		for _, f := range r.fontCache {
+			if f != nil && f.FontFile != "" {
+				if _, hit := updates[r.resolvePackagePath(r.ResPath(f.FontFile))]; hit {
+					return true
+				}
+			}
+		}
+		for _, parsed := range r.resFileCache {
+			if parsed == nil {
+				continue
+			}
+			for _, f := range parsed.fonts.exact {
+				if f != nil && f.FontFile != "" {
+					if _, hit := updates[r.resolvePackagePath(r.ResPath(f.FontFile))]; hit {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if checkFonts(base.reader) || (reader != base.reader && checkFonts(reader)) {
+		return true
+	}
+	checkTemplates := func(r *Reader, d *Document) bool {
+		if r == nil || d == nil {
+			return false
+		}
+		for _, tpl := range d.CommonData.TemplatePage {
+			if _, hit := updates[r.resolvePackagePath(r.ResPath(tpl.BaseLoc))]; hit {
+				return true
+			}
+		}
+		return false
+	}
+	if checkTemplates(base.reader, prevDoc) || checkTemplates(reader, doc) {
+		return true
+	}
+	readOldFileBytes := func(name string) ([]byte, bool, bool) {
+		if !inPlace {
+			if !base.reader.hasPackageFile(name) {
+				return nil, false, true
+			}
+			oldData, err := base.reader.readFileViewContext(ctx, name)
+			if err != nil {
+				return nil, true, false
+			}
+			return oldData, true, true
+		}
+		if backup, ok := backups[name]; ok {
+			if backup.existed {
+				return backup.data, true, true
+			}
+			if !backup.inIndex && base.reader.memPages[name] == nil {
+				return nil, false, true
+			}
+			backing := *base.reader
+			backing.files = nil
+			oldData, err := backing.readFileViewContext(ctx, name)
+			if err != nil {
+				return nil, true, false
+			}
+			return oldData, true, true
+		}
+		if !base.reader.hasPackageFile(name) {
+			return nil, false, true
+		}
+		oldData, err := base.reader.readFileViewContext(ctx, name)
+		if err != nil {
+			return nil, true, false
+		}
+		return oldData, true, true
+	}
+	readOldPageRes := func(name string) ([]string, bool, bool) {
+		if backup, ok := pageHeaderBackups[name]; ok && backup.existed {
+			return backup.content.PageRes, true, true
+		}
+		if !inPlace {
+			if oldHdr, ok := base.reader.pageHeaderCache[name]; ok {
+				return oldHdr.PageRes, true, true
+			}
+		} else if _, overridden := backups[name]; !overridden {
+			if oldHdr, ok := base.reader.pageHeaderCache[name]; ok {
+				return oldHdr.PageRes, true, true
+			}
+		}
+		oldData, existed, ok := readOldFileBytes(name)
+		if !ok || !existed {
+			return nil, existed, ok
+		}
+		parsed, parseErr := parsePageHeaderReaderContext(ctx, bytes.NewReader(oldData))
+		if parseErr != nil {
+			return nil, true, false
+		}
+		return parsed.PageRes, true, true
+	}
+	readNewPageRes := func(name string) ([]string, bool) {
+		if newData, ok := updates[name]; ok {
+			parsed, err := parsePageHeaderReaderContext(ctx, bytes.NewReader(newData))
+			if err != nil {
+				return nil, false
+			}
+			return parsed.PageRes, true
+		}
+		if newHdr, ok := reader.pageHeaderCache[name]; ok {
+			return newHdr.PageRes, true
+		}
+		newData, err := reader.readFileViewContext(ctx, name)
+		if err != nil {
+			return nil, false
+		}
+		parsed, err := parsePageHeaderReaderContext(ctx, bytes.NewReader(newData))
+		if err != nil {
+			return nil, false
+		}
+		return parsed.PageRes, true
+	}
+	if docChanged && prevDoc != nil && doc != nil {
+		pageKey := func(id string) string {
+			if key := editorResourceID(id); key != "" {
+				return key
+			}
+			return id
+		}
+		oldPages := make(map[string]string, len(prevDoc.Pages.Page))
+		for _, page := range prevDoc.Pages.Page {
+			oldPages[pageKey(page.ID)] = base.reader.resolvePackagePath(base.reader.ResPath(page.BaseLoc))
+		}
+		newPages := make(map[string]string, len(doc.Pages.Page))
+		for _, page := range doc.Pages.Page {
+			newPages[pageKey(page.ID)] = reader.resolvePackagePath(reader.ResPath(page.BaseLoc))
+		}
+		for id, oldPath := range oldPages {
+			newPath, exists := newPages[id]
+			if !exists {
+				oldRes, existed, ok := readOldPageRes(oldPath)
+				if !ok || (existed && len(oldRes) != 0) {
+					return true
+				}
+				continue
+			}
+			if newPath != oldPath {
+				oldRes, _, oldOK := readOldPageRes(oldPath)
+				newRes, newOK := readNewPageRes(newPath)
+				if !oldOK || !newOK || !slices.Equal(oldRes, newRes) {
+					return true
+				}
+			}
+		}
+		for id, newPath := range newPages {
+			if _, exists := oldPages[id]; !exists {
+				newRes, newOK := readNewPageRes(newPath)
+				if !newOK || len(newRes) != 0 {
+					return true
+				}
+			}
+		}
+	}
+	pagePaths := make(map[string]bool, len(dirtyPageHeaders))
+	for _, name := range dirtyPageHeaders {
+		pagePaths[name] = true
+	}
+	if doc != nil {
+		for _, page := range doc.Pages.Page {
+			name := reader.resolvePackagePath(reader.ResPath(page.BaseLoc))
+			if _, hit := updates[name]; hit {
+				pagePaths[name] = true
+			}
+		}
+	}
+	for name := range pagePaths {
+		newData, ok := updates[name]
+		if !ok {
+			continue
+		}
+		newHdr, err := parsePageHeaderReaderContext(ctx, bytes.NewReader(newData))
+		if err != nil {
+			return true
+		}
+		oldRes, existed, oldOK := readOldPageRes(name)
+		if !oldOK {
+			return true
+		}
+		if !existed {
+			if len(newHdr.PageRes) != 0 {
+				return true
+			}
+			continue
+		}
+		if !slices.Equal(oldRes, newHdr.PageRes) {
+			return true
+		}
+	}
+	knownNonRes := make(map[string]bool)
+	recordDocNonRes := func(r *Reader, d *Document) {
+		if r == nil {
+			return
+		}
+		if r.documentRoot != "" {
+			knownNonRes[r.resolvePackagePath(r.documentRoot)] = true
+		}
+		if r.versionInfo != nil && r.versionInfo.Location != "" {
+			knownNonRes[r.resolvePackagePath(r.versionInfo.Location)] = true
+		}
+		for name := range r.annotationFiles {
+			knownNonRes[name] = true
+		}
+		if d == nil {
+			return
+		}
+		if d.Annotations != "" {
+			knownNonRes[r.resolvePackagePath(r.ResPath(d.Annotations))] = true
+		}
+		if strings.TrimSpace(d.Attachments.Path) != "" {
+			knownNonRes[r.resolvePackagePath(r.ResPath(d.Attachments.Path))] = true
+		}
+		if strings.TrimSpace(d.CustomTags.Path) != "" {
+			knownNonRes[r.resolvePackagePath(r.ResPath(d.CustomTags.Path))] = true
+		}
+		if strings.TrimSpace(d.Extensions.Path) != "" {
+			knownNonRes[r.resolvePackagePath(r.ResPath(d.Extensions.Path))] = true
+		}
+	}
+	recordDocNonRes(base.reader, prevDoc)
+	recordDocNonRes(reader, doc)
+	isOFDResXML := func(data []byte) bool {
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 || trimmed[0] != '<' {
+			return false
+		}
+		root, ok := xmlRootLocalName(trimmed)
+		return ok && root.Local == "Res" && classifyOFDNamespace(root.Space) != ofdXMLUnknown
+	}
+	for name, data := range updates {
+		if pagePaths[name] {
+			continue
+		}
+		if isOFDResXML(data) {
+			return true
+		}
+		if knownNonRes[name] {
+			continue
+		}
+		trimmed := bytes.TrimSpace(data)
+		if !strings.EqualFold(path.Ext(name), ".xml") && (len(trimmed) == 0 || trimmed[0] != '<') {
+			continue
+		}
+		oldData, existed, oldOK := readOldFileBytes(name)
+		if !oldOK || (existed && isOFDResXML(oldData)) {
+			return true
+		}
+	}
+	return false
+}
+
 // AddAnnotation 新增标准注解并分配独立标识，外观中的基本对象使用注解局部毫米坐标
 // Appearance.Objects为空时使用分类对象集合，输入对象及资源不被修改
 // 入参: index 页面索引, annotation 注解内容，ID由编辑器生成，空LastModDate使用当前日期
@@ -735,7 +1025,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		for name, data := range updates {
 			oldData, existed := reader.files[name]
 			_, inIndex := reader.fileIndex[name]
-			backups[name] = editorFileBackup{data: oldData, existed: existed, inIndex: inIndex || reader.encryptedSource().has(name)}
+			backups[name] = editorFileBackup{data: oldData, existed: existed, inIndex: inIndex || reader.encryptedSource().has(name) || reader.memPages[name] != nil}
 			reader.files[name] = data
 			reader.fileNames[name] = true
 		}
@@ -959,7 +1249,18 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
 	e.syncSourceFontIndexAfterCommit(before, &after, reader, updates, docChanged, annChanged, tagChanged, extChanged, versionChanged, docResDirty, len(dirtyResFiles) != 0, len(dirtyPageHeaders) != 0)
-	if change := e.recordChange(); change != nil {
+	fontsChanged := annotationPartsAffectFonts(ctx, base, prevDoc, doc, reader, inPlace, docChanged, versionChanged, docResDirty, dirtyResFiles, dirtyPageHeaders, backups, pageHeaderBackups, updates)
+	consumed := e.consumePendingFontsInParts(updates)
+	if len(consumed) != 0 {
+		fontsChanged = true
+		if e.transactionConsumed != nil {
+			*e.transactionConsumed = append(*e.transactionConsumed, consumed...)
+		}
+	}
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
+		if len(consumed) != 0 {
+			change.consumedFonts = append(change.consumedFonts, consumed...)
+		}
 		if inPlace {
 			change.undo = func(e *Editor) {
 				for name, backup := range backups {
@@ -1109,6 +1410,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	if files == nil {
 		files = make(map[string][]byte)
 	}
+	updates := make(map[string][]byte, len(parts))
 	for name, data := range parts {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1118,6 +1420,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			return fmt.Errorf("invalid package path: %q", name)
 		}
 		files[name] = data
+		updates[name] = data
 	}
 	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
@@ -1177,7 +1480,73 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
 	e.invalidateSourceFontCache(false)
-	if change := e.recordChange(); change != nil {
+	fontsChanged := before == nil || !sameEditorSourceFonts(before, &after)
+	if !fontsChanged && len(updates) != 0 {
+		ofdPath := reader.resolvePackagePath("OFD.xml")
+		for name := range updates {
+			if name == ofdPath || strings.EqualFold(name, "OFD.xml") {
+				fontsChanged = true
+				break
+			}
+		}
+		if !fontsChanged && !sameEditorSourceFonts(base, &after) {
+			fontsChanged = true
+		}
+		if !fontsChanged {
+			docPath := base.reader.resolvePackagePath(base.reader.documentRoot)
+			newDocPath := reader.resolvePackagePath(reader.documentRoot)
+			_, docChanged := updates[docPath]
+			if !docChanged && newDocPath != docPath {
+				docChanged = true
+			}
+			versionChanged := false
+			if base.reader.versionInfo != nil {
+				_, versionChanged = updates[base.reader.resolvePackagePath(base.reader.versionInfo.Location)]
+			}
+			prevDoc := base.document
+			if prevDoc == nil {
+				prevDoc = base.reader.doc
+			}
+			docResDirty := false
+			if prevDoc != nil {
+				for _, res := range prevDoc.CommonData.PublicRes {
+					if _, hit := updates[base.reader.resolvePackagePath(base.reader.ResPath(res))]; hit {
+						docResDirty = true
+						break
+					}
+				}
+				if !docResDirty {
+					for _, res := range prevDoc.CommonData.DocumentRes {
+						if _, hit := updates[base.reader.resolvePackagePath(base.reader.ResPath(res))]; hit {
+							docResDirty = true
+							break
+						}
+					}
+				}
+			}
+			var dirtyResFiles, dirtyPageHeaders []string
+			for name := range updates {
+				if base.reader.resFileCache[name] != nil || base.reader.resourcesRead[name] {
+					dirtyResFiles = append(dirtyResFiles, name)
+				}
+				if _, isPage := base.reader.pageHeaderCache[name]; isPage {
+					dirtyPageHeaders = append(dirtyPageHeaders, name)
+				}
+			}
+			fontsChanged = annotationPartsAffectFonts(ctx, base, prevDoc, doc, reader, false, docChanged, versionChanged, docResDirty, dirtyResFiles, dirtyPageHeaders, nil, nil, updates)
+		}
+	}
+	consumed := e.consumePendingFontsInParts(updates)
+	if len(consumed) != 0 {
+		fontsChanged = true
+		if e.transactionConsumed != nil {
+			*e.transactionConsumed = append(*e.transactionConsumed, consumed...)
+		}
+	}
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
+		if len(consumed) != 0 {
+			change.consumedFonts = append(change.consumedFonts, consumed...)
+		}
 		change.undo = func(e *Editor) {
 			if before == nil {
 				e.resources = restoreBaseResources(e.resources, beforeResources)

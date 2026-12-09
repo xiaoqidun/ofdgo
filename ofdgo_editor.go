@@ -51,60 +51,62 @@ const maxUnitID uint64 = 1<<32 - 1
 // 阶段可重复，准备完成不代表保存成功
 // 回调不可重入修改编辑器，可返回context.Canceled等调用方停止原因
 type Editor struct {
-	OnWriteProgress    func(stage string, completed, total int) error
-	Info               DocInfo
-	pages              []PageContent
-	resources          []editorResource
-	runtime            *Runtime
-	pdfDestinations    *pdfDestinations
-	fonts              map[string]*FontResource
-	fontRegistration   editorFontRegistration
-	fontDirs           []string
-	fontFS             []fs.FS
-	fontRenderer       *Renderer
-	fontSourcesCache   *fontSourceCache
-	fontMetrics        map[string]FontMetrics
-	backends           RenderBackends
-	backendsSet        bool
-	images             map[string]image.Point
-	optimizedImages    map[[32]byte]CompressionOptions
-	resourceID         map[editorResourceKey]string
-	promoted           map[string]string
-	maxID              uint64
-	history            []editorChange
-	historyIndex       int
-	historyLimit       int
-	revision           uint64
-	serial             uint64
-	source             *editorSource
-	sourceFile         os.FileInfo
-	origins            map[string]*editorObjectOrigin
-	removedPages       map[string]bool
-	structureRemaps    map[string][]map[string]string
-	outlines           []byte
-	encryption         *encryptionState
-	encHold            *encryptionHold
-	output             *outputOptimization
-	saveTarget         Output
-	snapshotArchive    *editorSnapshotArchive
-	previewPages       map[string][]byte
-	validatedPaths     *renderCache[string, bool]
-	changes            EditorChanges
-	transactionChanges *EditorChanges
-	objectIndices      map[string]*editorObjectIndex
-	richIndex          *richTextIndex
-	pageScope          []*parsedRes
-	nameCache          *editorNameCache
-	ownedReader        *Reader
-	ownedOwner         *Editor
-	ownedTx            *EditorChanges
-	identityCounter    *uint64
-	compatibility      CompatibilityOptions
-	docTokens          map[string]uint64
-	verTokens          map[string]uint64
-	pruneComposites    bool
-	sourceFontIndex    *editorSourceFontIndex
-	sourceEpoch        uint64
+	OnWriteProgress     func(stage string, completed, total int) error
+	Info                DocInfo
+	pages               []PageContent
+	resources           []editorResource
+	runtime             *Runtime
+	pdfDestinations     *pdfDestinations
+	fonts               map[string]*FontResource
+	fontRegistration    editorFontRegistration
+	fontDirs            []string
+	fontFS              []fs.FS
+	fontRenderer        *Renderer
+	fontSourcesCache    *fontSourceCache
+	fontMetrics         map[string]FontMetrics
+	backends            RenderBackends
+	backendsSet         bool
+	images              map[string]image.Point
+	optimizedImages     map[[32]byte]CompressionOptions
+	resourceID          map[editorResourceKey]string
+	promoted            map[string]string
+	maxID               uint64
+	history             []editorChange
+	historyIndex        int
+	historyLimit        int
+	revision            uint64
+	serial              uint64
+	source              *editorSource
+	sourceFile          os.FileInfo
+	origins             map[string]*editorObjectOrigin
+	removedPages        map[string]bool
+	structureRemaps     map[string][]map[string]string
+	outlines            []byte
+	encryption          *encryptionState
+	encHold             *encryptionHold
+	output              *outputOptimization
+	saveTarget          Output
+	snapshotArchive     *editorSnapshotArchive
+	previewPages        map[string][]byte
+	validatedPaths      *renderCache[string, bool]
+	changes             EditorChanges
+	transactionChanges  *EditorChanges
+	transactionConsumed *[]string
+	pendingFonts        map[string]bool
+	objectIndices       map[string]*editorObjectIndex
+	richIndex           *richTextIndex
+	pageScope           []*parsedRes
+	nameCache           *editorNameCache
+	ownedReader         *Reader
+	ownedOwner          *Editor
+	ownedTx             *EditorChanges
+	identityCounter     *uint64
+	compatibility       CompatibilityOptions
+	docTokens           map[string]uint64
+	verTokens           map[string]uint64
+	pruneComposites     bool
+	sourceFontIndex     *editorSourceFontIndex
+	sourceEpoch         uint64
 }
 
 // editorResource 文档内嵌资源
@@ -805,8 +807,16 @@ func (e *Editor) DeletePages(indexes []int) error {
 		clear(e.pages[len(kept):])
 		e.pages = kept
 	}
+	fontsChanged := false
+	for _, index := range indexes {
+		if !e.pageNoLocalRes(index) {
+			fontsChanged = true
+			break
+		}
+	}
 	previousRemoved := e.removedPages
-	if change := e.recordChange(); change != nil {
+	remove(e)
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
 		change.undo = func(e *Editor) {
 			e.removedPages = previousRemoved
 			pages := make([]PageContent, len(e.pages)+len(saved))
@@ -824,7 +834,6 @@ func (e *Editor) DeletePages(indexes []int) error {
 		}
 		change.redo = remove
 	}
-	remove(e)
 	return nil
 }
 
