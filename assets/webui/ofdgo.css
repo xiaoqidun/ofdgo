@@ -1722,30 +1722,10 @@ button:not(:disabled):hover {
 	width: 360px;
 }
 
-.create-dialog.create-images {
-	width: 600px;
-}
-
-.create-images .create-paper-options {
-	display: grid;
-	grid-template-columns: repeat(2, minmax(0, 1fr));
-	column-gap: 12px;
-}
-
 .create-image-actions {
 	display: grid;
-	grid-template-columns: repeat(6, minmax(0, 1fr));
+	grid-template-columns: repeat(3, minmax(0, 1fr));
 	gap: 4px;
-}
-
-@media (max-width: 600px) {
-	.create-images .create-paper-options {
-		grid-template-columns: minmax(0, 1fr);
-	}
-
-	.create-image-actions {
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-	}
 }
 
 #createImageQueue {

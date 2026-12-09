@@ -5257,7 +5257,6 @@ function updateCreateOptions() {
 	el.createSize.querySelector('[value="image"]').hidden = !images;
 	el.createSize.querySelector('[value="image"]').disabled = !images;
 	el.createImageQueue.hidden = !images || !state.createImageQueue?.entries.length;
-	el.createPanel.classList.toggle("create-images", images);
 	el.createImageAdd.disabled = busy;
 	for (const input of el.createImageOrder.querySelectorAll("input")) input.disabled = busy;
 	const dimensions = !images || el.createSize.value !== "image";
