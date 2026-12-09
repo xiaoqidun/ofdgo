@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -34,8 +35,11 @@ import (
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
 
-// processFontCacheLimit 限制进程级只读系统字体解包缓存总字节数
-const processFontCacheLimit = 64 << 20
+// processFontCacheLimit与processFontCacheMaxItem限制进程级只读系统字体解包缓存总字节数与单条上限
+const (
+	processFontCacheLimit   = 96 << 20
+	processFontCacheMaxItem = 48 << 20
+)
 
 // 字体来源：文件、文件系统和系统字体
 const (
@@ -63,6 +67,13 @@ type processFontKey struct {
 	size    int64
 	modTime int64
 	face    int
+}
+
+// processFontEntry 保存进程级只读磁盘字体缓存条目及其SHA-256摘要
+type processFontEntry struct {
+	key    processFontKey
+	data   []byte
+	digest [32]byte
 }
 
 // fontSourceKind 字体来源类型
@@ -95,10 +106,11 @@ type fontCandidateKey struct {
 	italic     bool
 }
 
-// fontSourceData 保存读取结果，避免重复打开同一字体文件
+// fontSourceData 保存读取结果与只读内容摘要，避免重复打开同一字体文件
 type fontSourceData struct {
-	data []byte
-	err  error
+	data   []byte
+	digest [32]byte
+	err    error
 }
 
 // fontSourceResolved 保存默认后端解析后的只读外部字体结果
@@ -135,11 +147,12 @@ type fontSourceCache struct {
 // lightMetricsSentinel 标记纯文本提取时仅读取head与hhea探测得到的轻量垂直度量
 var lightMetricsSentinel = []byte{0x00}
 
-// processFontMu、processFontBytes与processFontMap共同维护进程级只读磁盘字体缓存
+// processFontMu、processFontBytes、processFontMap与processFontOrder共同维护进程级只读磁盘字体LRU缓存
 var (
-	processFontMu    sync.RWMutex
+	processFontMu    sync.Mutex
 	processFontBytes int
-	processFontMap   = make(map[processFontKey][]byte)
+	processFontMap   = make(map[processFontKey]*list.Element)
+	processFontOrder = list.New()
 )
 
 // Standard14FontMetrics 按字体名称与款式返回PDF标准14字体的轻量内置度量，免触盘查询字宽与行高
@@ -232,32 +245,59 @@ func (r *Renderer) probeFontSourceLightMetrics(source fontSource) (ResolvedFont,
 	return ResolvedFont{Data: lightMetricsSentinel, Source: source.name, Exact: source.exact, digest: digest}, true
 }
 
-// getProcessFontCache 读取进程级只读磁盘字体缓存
+// getProcessFontCache 读取进程级只读磁盘字体LRU缓存并更新访问热度
 // 入参: key 磁盘字体缓存键
-// 返回: []byte 只读字体数据, bool 是否命中
-func getProcessFontCache(key processFontKey) ([]byte, bool) {
-	processFontMu.RLock()
-	data, ok := processFontMap[key]
-	processFontMu.RUnlock()
-	return data, ok
+// 返回: []byte 只读字体数据, [32]byte 内容摘要, bool 是否命中
+func getProcessFontCache(key processFontKey) ([]byte, [32]byte, bool) {
+	processFontMu.Lock()
+	elem, ok := processFontMap[key]
+	if ok {
+		processFontOrder.MoveToFront(elem)
+		entry := elem.Value.(*processFontEntry)
+		processFontMu.Unlock()
+		return entry.data, entry.digest, true
+	}
+	processFontMu.Unlock()
+	return nil, [32]byte{}, false
 }
 
-// putProcessFontCache 写入进程级只读磁盘字体缓存，超总字节预算时清空重填
-// 入参: key 磁盘字体缓存键, data 只读字体数据
-func putProcessFontCache(key processFontKey, data []byte) {
-	if len(data) == 0 || len(data) > processFontCacheLimit/2 {
+// putProcessFontCache 写入进程级只读磁盘字体LRU缓存，超总字节预算时逐条淘汰最久未用项
+// 入参: key 磁盘字体缓存键, data 只读字体数据, digest 内容摘要
+func putProcessFontCache(key processFontKey, data []byte, digest [32]byte) {
+	if len(data) == 0 || len(data) > processFontCacheMaxItem {
 		return
 	}
 	processFontMu.Lock()
-	if _, exists := processFontMap[key]; !exists {
-		if processFontBytes+len(data) > processFontCacheLimit {
-			clear(processFontMap)
-			processFontBytes = 0
-		}
-		processFontMap[key] = data
-		processFontBytes += len(data)
+	if elem, exists := processFontMap[key]; exists {
+		processFontOrder.MoveToFront(elem)
+		processFontMu.Unlock()
+		return
 	}
+	for processFontOrder.Len() > 0 && processFontBytes+len(data) > processFontCacheLimit {
+		tail := processFontOrder.Back()
+		processFontOrder.Remove(tail)
+		evicted := tail.Value.(*processFontEntry)
+		delete(processFontMap, evicted.key)
+		processFontBytes -= len(evicted.data)
+	}
+	elem := processFontOrder.PushFront(&processFontEntry{key: key, data: data, digest: digest})
+	processFontMap[key] = elem
+	processFontBytes += len(data)
 	processFontMu.Unlock()
+}
+
+// extractCollectionFontCached 提取TTC集合中的单个只读字体并命中进程级OTF序列化缓存
+// 入参: data 集合字体数据, index 集合内字体索引
+// 返回: []byte 只读单字体字节, error 提取或序列化错误
+func extractCollectionFontCached(data []byte, index int) ([]byte, error) {
+	tables, err := basefont.FileTables(data, index)
+	if err != nil {
+		return nil, err
+	}
+	if len(tables["head"]) < 12 {
+		return nil, fmt.Errorf("invalid head font table")
+	}
+	return basefont.SerializeOTFCached(tables)
 }
 
 // newSharedFontSourceIndex 创建并发安全的共享字体来源索引
@@ -460,8 +500,16 @@ func (r *Renderer) readFontSource(source fontSource, definition *Font) ([]byte, 
 // 入参: key 规范字体缓存键
 // 返回: []byte 字体数据, error 读取或集合错误
 func (r *Renderer) readFontSourceKey(key fontSourceKey) ([]byte, error) {
+	data, _, err := r.readFontSourceKeyWithDigest(key)
+	return data, err
+}
+
+// readFontSourceKeyWithDigest 按规范缓存键读取独立字体、规范符号映射并复用只读内容摘要
+// 入参: key 规范字体缓存键
+// 返回: []byte 字体数据, [32]byte 内容摘要, error 读取或集合错误
+func (r *Renderer) readFontSourceKeyWithDigest(key fontSourceKey) ([]byte, [32]byte, error) {
 	if cached, ok := r.fontSourcesCache.data.get(key); ok {
-		return cached.data, cached.err
+		return cached.data, cached.digest, cached.err
 	}
 	var procKey processFontKey
 	useProcCache := false
@@ -469,9 +517,9 @@ func (r *Renderer) readFontSourceKey(key fontSourceKey) ([]byte, error) {
 		if info, err := os.Stat(key.name); err == nil && info.Mode().IsRegular() {
 			procKey = processFontKey{path: filepath.Clean(key.name), size: info.Size(), modTime: info.ModTime().UnixNano(), face: key.face}
 			useProcCache = true
-			if cached, ok := getProcessFontCache(procKey); ok {
-				r.fontSourcesCache.data.put(key, fontSourceData{cached, nil}, len(cached)+256)
-				return cached, nil
+			if cached, digest, ok := getProcessFontCache(procKey); ok {
+				r.fontSourcesCache.data.put(key, fontSourceData{data: cached, digest: digest}, len(cached)+256)
+				return cached, digest, nil
 			}
 		}
 	}
@@ -495,33 +543,48 @@ func (r *Renderer) readFontSourceKey(key fontSourceKey) ([]byte, error) {
 		return raw, len(raw) + 256, nil
 	})
 	if err == nil && bytes.HasPrefix(data, []byte("ttcf")) {
-		data, err = basefont.ExtractCollectionFont(data, key.face)
+		data, err = extractCollectionFontCached(data, key.face)
 	}
 	if err == nil {
 		data, _, err = basefont.SymbolProgram(ctx, data, "")
 	}
-	if err == nil && useProcCache {
-		putProcessFontCache(procKey, data)
+	var digest [32]byte
+	if err == nil && len(data) > 0 {
+		digest = sha256.Sum256(data)
+		if useProcCache {
+			putProcessFontCache(procKey, data, digest)
+		}
 	}
 	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		r.fontSourcesCache.data.put(key, fontSourceData{data, err}, len(data)+256)
+		r.fontSourcesCache.data.put(key, fontSourceData{data: data, digest: digest, err: err}, len(data)+256)
 	}
-	return data, err
+	return data, digest, err
 }
 
 // fontSourceMatch 匹配可被当前字体后端解析的来源
 // 入参: backend 字体后端, fontID 字体ID, definition 字体定义, exact 是否禁止无关回退
 // 返回: fontSource 字体来源, FontMetrics 独立字体度量
 func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definition *Font, exact bool) (fontSource, FontMetrics) {
+	_, isSFNT := backend.(SFNTBackend)
 	for _, source := range r.fontSources(fontID, definition) {
 		if exact && !source.exact {
 			continue
 		}
-		data, err := r.readFontSource(source, definition)
+		key, ok := fontSourceCacheKey(source, definition)
+		if !ok {
+			continue
+		}
+		data, digest, err := r.readFontSourceKeyWithDigest(key)
 		if err != nil {
 			continue
 		}
-		if metrics, err := backend.OpenFont(data); err == nil {
+		var metrics FontMetrics
+		if isSFNT {
+			metrics, err = openSFNTFont(data, digest)
+		} else {
+			metrics, err = backend.OpenFont(data)
+		}
+		if err == nil {
 			return source, metrics
 		}
 	}
@@ -589,11 +652,11 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 				continue
 			}
 			resolved, err := r.fontSourcesCache.resolved.load(ctx, key, func() (fontSourceResolved, int, error) {
-				data, err := r.readFontSourceKey(key)
+				data, digest, err := r.readFontSourceKeyWithDigest(key)
 				if err != nil {
 					return fontSourceResolved{}, 0, err
 				}
-				metrics, err := backend.OpenFont(data)
+				metrics, err := openSFNTFont(data, digest)
 				if err != nil {
 					return fontSourceResolved{}, 0, err
 				}
@@ -648,12 +711,22 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 	if !r.fontSourcesCache.fallbackRead {
 		r.fontSourcesCache.fallbackRead = true
 		if basefont.CanLoadSystemFonts() {
+			_, isSFNT := backend.(SFNTBackend)
 			for _, name := range basefont.DefaultSystemNames() {
-				data, err := r.readFontSource(fontSource{kind: fontSourceSystem, name: name}, &Font{})
+				key, ok := fontSourceCacheKey(fontSource{kind: fontSourceSystem, name: name}, &Font{})
+				if !ok {
+					continue
+				}
+				data, digest, err := r.readFontSourceKeyWithDigest(key)
 				if err != nil {
 					continue
 				}
-				metrics, err := backend.OpenFont(data)
+				var metrics FontMetrics
+				if isSFNT {
+					metrics, err = openSFNTFont(data, digest)
+				} else {
+					metrics, err = backend.OpenFont(data)
+				}
 				if err == nil {
 					var written []byte
 					var digest [32]byte

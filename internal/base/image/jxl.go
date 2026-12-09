@@ -15,7 +15,6 @@
 package image
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -52,7 +51,7 @@ func DecodeJXLWithInfoContext(ctx context.Context, data []byte, workers int, war
 	if err := ctx.Err(); err != nil {
 		return nil, jxlgo.Info{}, err
 	}
-	dec, err := jxlgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxlDecodeOptions(workers, warning))
+	dec, err := jxlgo.NewDecoderBytes(ctx, data, jxlDecodeOptions(workers, warning))
 	if err != nil {
 		return nil, jxlgo.Info{}, err
 	}
@@ -91,12 +90,7 @@ func DecodeJXLInfoContext(ctx context.Context, data []byte) (jxlgo.Info, error) 
 	if err := ctx.Err(); err != nil {
 		return jxlgo.Info{}, err
 	}
-	dec, err := jxlgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxlDecodeOptions(0, ignoreJXLWarning))
-	if err != nil {
-		return jxlgo.Info{}, err
-	}
-	defer func() { _ = dec.Close() }()
-	return dec.Info(), nil
+	return jxlgo.DecodeInfoBytes(ctx, data, jxlDecodeOptions(0, ignoreJXLWarning))
 }
 
 // ValidateStaticJXL 校验JPEG XL不包含多帧动画，供OFD静态资源导入入口复用

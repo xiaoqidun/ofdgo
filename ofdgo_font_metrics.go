@@ -113,21 +113,7 @@ func (b SFNTBackend) ResolveFont(r *Renderer, id string, exact bool) (ResolvedFo
 // 入参: data 字体数据
 // 返回: FontMetrics 字体度量, error 解析错误
 func (SFNTBackend) OpenFont(data []byte) (FontMetrics, error) {
-	data, err := basefont.DefaultCFF2Font(data)
-	if err != nil {
-		return nil, err
-	}
-	sfnt, err := basefont.ParseSFNT(data)
-	if err != nil {
-		return nil, err
-	}
-	var raw []byte
-	if len(data) >= 12 && !bytes.HasPrefix(data, []byte("ttcf")) {
-		raw = data
-	}
-	metrics := &sfntFontMetrics{SFNT: sfnt, raw: raw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
-	metrics.fontShaper = &fontShaper{metrics: metrics}
-	return metrics, nil
+	return openSFNTFont(data, [32]byte{})
 }
 
 // Name 返回资源后端标识
@@ -147,7 +133,7 @@ func (SFNTBackend) OpenFontResource(file FontFile, index int) (*FontResource, er
 	if err != nil {
 		return nil, err
 	}
-	sfnt, err := basefont.ParseSFNT(data)
+	sfnt, err := basefont.ParseSFNTCached(data)
 	if err != nil {
 		return nil, err
 	}
@@ -193,8 +179,8 @@ func (f sfntFontMetrics) cachedWrite() ([]byte, [32]byte) {
 	f.bounds.writeOnce.Do(func() {
 		if len(f.raw) > 0 {
 			f.bounds.written = f.raw
-		} else {
-			f.bounds.written = f.SFNT.Write()
+		} else if data, err := f.SFNT.SerializedOTF(); err == nil {
+			f.bounds.written = data
 		}
 		f.bounds.digest = sha256.Sum256(f.bounds.written)
 	})
@@ -357,6 +343,41 @@ func (p *glyphGeometry) CubeTo(ax, ay, bx, by, x, y float64) {
 // Close 闭合当前子路径
 func (p *glyphGeometry) Close() { p.path = append(p.path, GeometrySegment{Verb: GeometryClose}) }
 
-// Write 返回未改动元信息的字体数据
+// Write 返回未改动元信息的独立字体数据副本
 // 返回: []byte 字体数据
-func (f sfntResourceMetrics) Write() []byte { return f.SFNT.Write() }
+func (f sfntResourceMetrics) Write() []byte {
+	data, err := f.SFNT.SerializedOTF()
+	if err != nil {
+		return nil
+	}
+	return slices.Clone(data)
+}
+
+// openSFNTFont 按可选摘要复用进程级只读SFNT缓存构建字体度量
+// 入参: data 字体字节, digest 可选SHA-256摘要
+// 返回: FontMetrics 字体度量, error 解析错误
+func openSFNTFont(data []byte, digest [32]byte) (FontMetrics, error) {
+	converted, err := basefont.DefaultCFF2Font(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(converted) != len(data) || (len(data) > 0 && &converted[0] != &data[0]) {
+		digest = [32]byte{}
+	}
+	sfnt, err := basefont.ParseSFNTCachedByDigest(digest, converted)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	if len(converted) >= 12 && !bytes.HasPrefix(converted, []byte("ttcf")) {
+		raw = converted
+	}
+	metrics := &sfntFontMetrics{SFNT: sfnt, raw: raw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
+	if digest != ([32]byte{}) && len(raw) > 0 {
+		metrics.bounds.written = raw
+		metrics.bounds.digest = digest
+		metrics.bounds.writeOnce.Do(func() {})
+	}
+	metrics.fontShaper = &fontShaper{metrics: metrics}
+	return metrics, nil
+}

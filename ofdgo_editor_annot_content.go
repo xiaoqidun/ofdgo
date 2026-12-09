@@ -194,13 +194,13 @@ func (e *Editor) prepareAnnotationWithIDs(index int, annotation Annotation) (str
 	if len(objects) == 0 {
 		objects = nil
 		for _, object := range annotation.Appearance.TextObject {
-			objects = append(objects, GraphicObject{Type: "TextObject", TextObject: object})
+			objects = append(objects, GraphicObject{Type: "TextObject", TextObject: &object})
 		}
 		for _, object := range annotation.Appearance.PathObject {
-			objects = append(objects, GraphicObject{Type: "PathObject", PathObject: object})
+			objects = append(objects, GraphicObject{Type: "PathObject", PathObject: &object})
 		}
 		for _, object := range annotation.Appearance.ImageObject {
-			objects = append(objects, GraphicObject{Type: "ImageObject", ImageObject: object})
+			objects = append(objects, GraphicObject{Type: "ImageObject", ImageObject: &object})
 		}
 		if len(annotation.Appearance.CompositeObject) != 0 {
 			return "", nil, nil, fmt.Errorf("use composite copy to insert existing complex content")
@@ -958,6 +958,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 	e.ownedOwner = e
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
+	e.syncSourceFontIndexAfterCommit(before, &after, reader, updates, docChanged, annChanged, tagChanged, extChanged, versionChanged, docResDirty, len(dirtyResFiles) != 0, len(dirtyPageHeaders) != 0)
 	if change := e.recordChange(); change != nil {
 		if inPlace {
 			change.undo = func(e *Editor) {
@@ -1004,6 +1005,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, beforeResources)
 				}
 				e.source = before
+				e.invalidateSourceFontCache(false)
 				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
@@ -1040,6 +1042,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, resources)
 				}
 				e.source = &after
+				e.invalidateSourceFontCache(false)
 				e.alignSourceRuntime()
 			}
 		} else {
@@ -1048,6 +1051,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, beforeResources)
 				}
 				e.source = before
+				e.invalidateSourceFontCache(false)
 				e.resetFontCache()
 				e.alignSourceRuntime()
 			}
@@ -1056,6 +1060,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, resources)
 				}
 				e.source = &after
+				e.invalidateSourceFontCache(false)
 				e.resetFontCache()
 				e.alignSourceRuntime()
 			}
@@ -1171,12 +1176,14 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	e.ownedOwner = e
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
+	e.invalidateSourceFontCache(false)
 	if change := e.recordChange(); change != nil {
 		change.undo = func(e *Editor) {
 			if before == nil {
 				e.resources = restoreBaseResources(e.resources, beforeResources)
 			}
 			e.source = before
+			e.invalidateSourceFontCache(false)
 			e.resetFontCache()
 			e.alignSourceRuntime()
 		}
@@ -1185,6 +1192,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 				e.resources = restoreBaseResources(e.resources, resources)
 			}
 			e.source = &after
+			e.invalidateSourceFontCache(false)
 			e.resetFontCache()
 			e.alignSourceRuntime()
 		}
@@ -1388,6 +1396,7 @@ func (e *Editor) writeAnnotationScope(page int, id string, data []byte, states m
 		if change := e.recordChange(page); change != nil {
 			change.undo = func(e *Editor) {
 				e.source = before
+				e.invalidateSourceFontCache(false)
 				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {

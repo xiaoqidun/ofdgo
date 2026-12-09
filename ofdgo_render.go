@@ -239,7 +239,7 @@ func (r *Renderer) RenderPageByIndexContext(ctx context.Context, index int) (*Ra
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	page, err := r.reader.PageContentByIndexContext(ctx, index)
+	page, err := r.reader.readPageContentByIndexReadOnly(ctx, index, false)
 	if err != nil {
 		return nil, err
 	}

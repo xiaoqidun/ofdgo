@@ -19,10 +19,23 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 )
+
+// xpsTextScratch 保存XPS文字转换期间跨对象复用的临时切片与字符串构建缓冲
+type xpsTextScratch struct {
+	locs        []xpsgo.Point
+	dxVals      []float64
+	dyVals      []float64
+	units       []uint16
+	runes       []rune
+	textBuilder strings.Builder
+	gidBuilder  strings.Builder
+	numBuf      []byte
+}
 
 // xpsSceneConverter 驱动单页或拼版纸面的统一场景遍历，生成OFD图形对象序列
 type xpsSceneConverter struct {
@@ -30,6 +43,8 @@ type xpsSceneConverter struct {
 	ctx              context.Context
 	pageIndex        int
 	objects          []GraphicObject
+	arena            graphicObjectArena
+	scratch          *xpsTextScratch
 	hasPageState     bool
 	pageState        xpsgo.WalkState
 	lastImageLinkGeo *xpsgo.Geometry
@@ -309,15 +324,12 @@ func (c *xpsSceneConverter) onPath(ctx context.Context, ev xpsgo.WalkPathEvent) 
 									if len(actions) == 0 {
 										c.deferStreamLinkIfNeeded(strokeEv.State, nil, box, clips)
 									} else if abbr, valid := codecxps.GeometryToAbbreviatedData(strokeEv.Data, pageMatrix, box.X, box.Y, false); valid {
-										fillFalse := false
-										strokeFalse := false
-										hotspot := PathObject{
-											Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-											Fill:            &fillFalse,
-											Stroke:          &strokeFalse,
-											AbbreviatedData: abbr,
-											Actions:         actions,
-										}
+										hotspot := c.arena.allocPath()
+										hotspot.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+										hotspot.Fill = c.arena.allocBool(false)
+										hotspot.Stroke = c.arena.allocBool(false)
+										hotspot.AbbreviatedData = abbr
+										hotspot.Actions = actions
 										if clips != nil {
 											hotspot.Clips = clips
 										}
@@ -376,15 +388,12 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 			c.deferStreamLinkIfNeeded(state, nil, box, clips)
 			return false, nil
 		}
-		fillFalse := false
-		strokeFalse := false
-		hotspot := PathObject{
-			Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-			Fill:            &fillFalse,
-			Stroke:          &strokeFalse,
-			AbbreviatedData: abbr,
-			Actions:         actions,
-		}
+		hotspot := c.arena.allocPath()
+		hotspot.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+		hotspot.Fill = c.arena.allocBool(false)
+		hotspot.Stroke = c.arena.allocBool(false)
+		hotspot.AbbreviatedData = abbr
+		hotspot.Actions = actions
 		if clips != nil {
 			hotspot.Clips = clips
 		}
@@ -396,16 +405,13 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 	if emptyClip {
 		return false, nil
 	}
-	fillTrue := true
-	strokeFalse := false
-	pathObj := PathObject{
-		Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-		Fill:            &fillTrue,
-		Stroke:          &strokeFalse,
-		FillColor:       fillColor,
-		AbbreviatedData: abbr,
-		Actions:         actions,
-	}
+	pathObj := c.arena.allocPath()
+	pathObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	pathObj.Fill = c.arena.allocBool(true)
+	pathObj.Stroke = c.arena.allocBool(false)
+	pathObj.FillColor = fillColor
+	pathObj.AbbreviatedData = abbr
+	pathObj.Actions = actions
 	if geo.FillRule == xpsgo.GeometryEvenOdd {
 		pathObj.Rule = "Even-Odd"
 	}
@@ -468,15 +474,12 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 			c.deferStreamLinkIfNeeded(ev.State, nil, box, clips)
 			return nil
 		}
-		fillFalse := false
-		strokeFalse := false
-		hotspot := PathObject{
-			Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-			Fill:            &fillFalse,
-			Stroke:          &strokeFalse,
-			AbbreviatedData: abbr,
-			Actions:         actions,
-		}
+		hotspot := c.arena.allocPath()
+		hotspot.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+		hotspot.Fill = c.arena.allocBool(false)
+		hotspot.Stroke = c.arena.allocBool(false)
+		hotspot.AbbreviatedData = abbr
+		hotspot.Actions = actions
 		if clips != nil {
 			hotspot.Clips = clips
 		}
@@ -488,21 +491,18 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 	if emptyClip {
 		return nil
 	}
-	fillFalse := false
-	strokeTrue := true
 	strokeColor := (*StrokeColor)(fillColor)
-	pathObj := PathObject{
-		Boundary:        codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-		Fill:            &fillFalse,
-		Stroke:          &strokeTrue,
-		StrokeColor:     strokeColor,
-		LineWidth:       lineWidth,
-		LineWidthSet:    true,
-		Cap:             codecxps.MapLineCap(ev.StrokeStartLineCap),
-		Join:            codecxps.MapLineJoin(ev.StrokeLineJoin),
-		AbbreviatedData: abbr,
-		Actions:         actions,
-	}
+	pathObj := c.arena.allocPath()
+	pathObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	pathObj.Fill = c.arena.allocBool(false)
+	pathObj.Stroke = c.arena.allocBool(true)
+	pathObj.StrokeColor = strokeColor
+	pathObj.LineWidth = lineWidth
+	pathObj.LineWidthSet = true
+	pathObj.Cap = codecxps.MapLineCap(ev.StrokeStartLineCap)
+	pathObj.Join = codecxps.MapLineJoin(ev.StrokeLineJoin)
+	pathObj.AbbreviatedData = abbr
+	pathObj.Actions = actions
 	if ev.StrokeMiterLimit > 0 {
 		pathObj.MiterLimit = ev.StrokeMiterLimit
 		pathObj.MiterLimitSet = true
@@ -518,8 +518,7 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 		pathObj.DashPattern = codecxps.FormatNumbers(scaled...)
 		pathObj.DashPatternSet = true
 		if ev.StrokeDashOffset != 0 {
-			offset := ev.StrokeDashOffset * lineWidth
-			pathObj.DashOffset = &offset
+			pathObj.DashOffset = c.arena.allocFloat64(ev.StrokeDashOffset * lineWidth)
 		}
 	}
 	if clips != nil {
@@ -607,12 +606,11 @@ func (c *xpsSceneConverter) rasterizeElement(ctx context.Context, elem xpsgo.Ele
 		Height: rendered.PageRect.Height * codecxps.MMPerUnit,
 	})
 	actions := c.resolveActions(ctx, state)
-	imgObj := ImageObject{
-		Boundary:   codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-		CTM:        codecxps.FormatNumbers(box.W, 0, 0, box.H, 0, 0),
-		ResourceID: resID,
-		Actions:    actions,
-	}
+	imgObj := c.arena.allocImage()
+	imgObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	imgObj.CTM = codecxps.FormatNumbers(box.W, 0, 0, box.H, 0, 0)
+	imgObj.ResourceID = resID
+	imgObj.Actions = actions
 	c.deferStreamLinkIfNeeded(state, actions, box, nil)
 	c.objects = append(c.objects, GraphicObject{Type: "ImageObject", ImageObject: imgObj})
 	c.importer.report.ImageObjects++

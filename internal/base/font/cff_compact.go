@@ -315,7 +315,11 @@ func compactCFFTables(font *SFNT, cff []byte, ids []uint16, sourceMapping map[ru
 			tables[tag] = bytes.Clone(data)
 		}
 	}
-	var hmtx, vmtx []byte
+	hmtx := make([]byte, 0, len(ids)*4)
+	var vmtx []byte
+	if font.vertical != 0 {
+		vmtx = make([]byte, 0, len(ids)*4)
+	}
 	remap := make(map[uint16]uint16, len(ids))
 	for index, gid := range ids {
 		remap[gid] = uint16(index)

@@ -61,7 +61,7 @@ func buildLinkAnnotation(item LinkAnnotation) (Annotation, error) {
 		Creator: item.Creator,
 		Appearance: &Appearance{
 			Boundary: editorBoxString(item.Box),
-			Objects:  []GraphicObject{{Type: "PathObject", PathObject: object}},
+			Objects:  []GraphicObject{{Type: "PathObject", PathObject: &object}},
 		},
 	}, nil
 }

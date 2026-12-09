@@ -29,13 +29,29 @@ func mergeGraphicObjectAlpha(obj GraphicObject, alpha *int) GraphicObject {
 	}
 	switch obj.Type {
 	case "TextObject":
-		obj.TextObject.Alpha = mergeAlpha(obj.TextObject.Alpha, alpha)
+		if obj.TextObject != nil {
+			copied := *obj.TextObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.TextObject = &copied
+		}
 	case "PathObject":
-		obj.PathObject.Alpha = mergeAlpha(obj.PathObject.Alpha, alpha)
+		if obj.PathObject != nil {
+			copied := *obj.PathObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.PathObject = &copied
+		}
 	case "ImageObject":
-		obj.ImageObject.Alpha = mergeAlpha(obj.ImageObject.Alpha, alpha)
+		if obj.ImageObject != nil {
+			copied := *obj.ImageObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.ImageObject = &copied
+		}
 	case "CompositeObject":
-		obj.CompositeObject.Alpha = mergeAlpha(obj.CompositeObject.Alpha, alpha)
+		if obj.CompositeObject != nil {
+			copied := *obj.CompositeObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.CompositeObject = &copied
+		}
 	}
 	return obj
 }

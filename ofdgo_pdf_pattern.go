@@ -447,10 +447,10 @@ func (p *pdfImporter) foldDensePattern(source *pdfgo.TilingPattern, cell pdfImpo
 		periodH := math.Max(ystep*unit, 32*25.4/(dpi*scaleY))
 		pattern.Height, pattern.YStep = periodH, periodH
 	}
-	pattern.CellContent.Objects = []GraphicObject{{Type: "ImageObject", ImageObject: ImageObject{
+	pattern.CellContent.Objects = []GraphicObject{{Type: "ImageObject", ImageObject: &ImageObject{
 		ResourceID: id,
 		Boundary:   pdfBoundary(Box{W: pattern.Width, H: pattern.Height}),
-		CTM:        pdfNumbers(pattern.Width, 0, 0, pattern.Height, 0, 0),
+		CTM:        pdfMatrixNumbers(pattern.Width, 0, 0, pattern.Height, 0, 0),
 	}}}
 	if !p.rasterWarned {
 		p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF effect locally composited at %g DPI; other objects retained", dpi)})
@@ -518,7 +518,7 @@ func translatePatternTileObject(object GraphicObject, dx, dy float64) (GraphicOb
 		}
 		values[4] += dx
 		values[5] += dy
-		color.Pattern.CTM = pdfNumbers(values...)
+		color.Pattern.CTM = pdfMatrixNumbers(values...)
 		return nil
 	}
 	switch translated.Type {
@@ -584,7 +584,7 @@ func (p *pdfImporter) buildTilingPattern(source *pdfgo.TilingPattern, base pdfgo
 	pageM := m
 	pageM[4] += p.patternOffset.X
 	pageM[5] += p.patternOffset.Y
-	pattern := &Pattern{Width: math.Min(width, xstep) * unit, Height: math.Min(height, ystep) * unit, XStep: xstep * unit, YStep: ystep * unit, RelativeTo: "Page", CTM: pdfNumbers(pageM[:]...)}
+	pattern := &Pattern{Width: math.Min(width, xstep) * unit, Height: math.Min(height, ystep) * unit, XStep: xstep * unit, YStep: ystep * unit, RelativeTo: "Page", CTM: pdfMatrixNumbers(pageM[:]...)}
 	repeatWidth, repeatHeight := width, height
 	if continuousX {
 		pattern.Width, pattern.XStep, repeatWidth = width*unit, width*unit, xstep

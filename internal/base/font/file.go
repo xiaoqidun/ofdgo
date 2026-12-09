@@ -266,7 +266,7 @@ func MissingGlyphs(data []byte, text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sfnt, err := ParseSFNT(data)
+	sfnt, err := ParseSFNTCached(data)
 	if err != nil {
 		return "", err
 	}

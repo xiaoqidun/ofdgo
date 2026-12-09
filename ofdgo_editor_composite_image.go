@@ -182,7 +182,7 @@ func (e *Editor) ResetImageCrop(page int, id string) error {
 	if object.Type != "ImageObject" {
 		return fmt.Errorf("object %q is not an image", id)
 	}
-	if object.state.crop == nil {
+	if object.state == nil || object.state.crop == nil {
 		return nil
 	}
 	origin := e.snapshotOrigin(object)
@@ -202,11 +202,11 @@ func (e *Editor) ResetImageCrop(page int, id string) error {
 	if err != nil {
 		return err
 	}
-	node.setState(object.state)
+	node.setState(object.compositeState())
 	if err := resetCompositeImageCrop(node); err != nil {
 		return err
 	}
-	node.object.state = node.states[id]
+	node.object.setCompositeState(node.states[id])
 	if origin == nil {
 		return e.UpdateObject(page, id, node.object)
 	}
@@ -236,7 +236,7 @@ func (e *Editor) FitCompositeImage(page int, path ObjectPath, index int, mode st
 			return err
 		}
 		object := cloneEditorData(node.object)
-		if err := e.fitImage(&object.ImageObject, mode); err != nil {
+		if err := e.fitImage(object.ImageObject, mode); err != nil {
 			return err
 		}
 		object.ImageObject.Clips = node.object.ImageObject.Clips

@@ -1528,7 +1528,10 @@ func (e *Editor) retainLoadedStates(ctx context.Context, source *Editor) error {
 		saved := make(map[string]GraphicObject)
 		for _, layer := range oldPage.Content.Layer {
 			for _, obj := range layer.Objects {
-				if obj.state != (editorCompositeState{}) || obj.TextObject.layout != nil || len(obj.CompositeObject.states) != 0 {
+				hasState := obj.state != nil && *obj.state != (editorCompositeState{})
+				hasLayout := obj.Type == "TextObject" && obj.TextObject.layout != nil
+				hasStates := obj.Type == "CompositeObject" && len(obj.CompositeObject.states) != 0
+				if hasState || hasLayout || hasStates {
 					saved[editorObjectID(obj)] = obj
 				}
 			}
@@ -1547,11 +1550,11 @@ func (e *Editor) retainLoadedStates(ctx context.Context, source *Editor) error {
 				if !found {
 					continue
 				}
-				target.state = prev.state
-				if target.Type == "TextObject" && prev.TextObject.layout != nil && target.TextObject.textDigest() == prev.TextObject.textDigest() {
+				target.setCompositeState(prev.compositeState())
+				if target.Type == "TextObject" && prev.Type == "TextObject" && prev.TextObject.layout != nil && target.TextObject.textDigest() == prev.TextObject.textDigest() {
 					target.TextObject.layout = prev.TextObject.layout
 				}
-				if len(prev.CompositeObject.states) != 0 {
+				if target.Type == "CompositeObject" && prev.Type == "CompositeObject" && len(prev.CompositeObject.states) != 0 {
 					target.CompositeObject.states = maps.Clone(prev.CompositeObject.states)
 				}
 			}

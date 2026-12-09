@@ -2454,10 +2454,14 @@ func (e *Editor) importSelection(ctx context.Context, source *Editor, sourcePage
 				return err
 			}
 			object := layer.Objects[0]
-			object.TextObject.layout = objects[i].TextObject.layout
-			object.state = objects[i].state
-			srcStates := source.collectCompositeStates(objects[i].CompositeObject)
-			object.CompositeObject.states = remapCompositeStates(srcStates, migration.ids)
+			if object.Type == "TextObject" {
+				object.TextObject.layout = objects[i].TextObject.layout
+			}
+			object.setCompositeState(objects[i].compositeState())
+			if object.Type == "CompositeObject" {
+				srcStates := source.collectCompositeStates(*objects[i].CompositeObject)
+				object.CompositeObject.states = remapCompositeStates(srcStates, migration.ids)
+			}
 			imported[i], err = editor.copiedObjectStyle(object, layer.DrawParam)
 			if err != nil {
 				return err
@@ -2600,12 +2604,14 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 			for _, layer := range e.pages[index].Content.Layer {
 				for _, object := range layer.Objects {
 					id := m.ids[editorObjectID(object)]
-					state := object.state
-					if layout := object.TextObject.layout; object.Type == "TextObject" && layout != nil {
-						state.layout = layout
+					state := object.compositeState()
+					if object.Type == "TextObject" && object.TextObject.layout != nil {
+						state.layout = object.TextObject.layout
 					}
 					states[id] = state
-					groups[id] = remapCompositeStates(object.CompositeObject.states, m.ids)
+					if object.Type == "CompositeObject" {
+						groups[id] = remapCompositeStates(object.CompositeObject.states, m.ids)
+					}
 				}
 			}
 			if err := preview.loadSourcePage(i); err != nil {
@@ -2615,11 +2621,14 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 				for k := range added[i].Content.Layer[j].Objects {
 					object := &added[i].Content.Layer[j].Objects[k]
 					id := editorObjectID(*object)
-					object.state = states[id]
+					state := states[id]
+					object.setCompositeState(state)
 					if object.Type == "TextObject" {
-						object.TextObject.layout = object.state.layout
+						object.TextObject.layout = state.layout
 					}
-					object.CompositeObject.states = groups[id]
+					if object.Type == "CompositeObject" {
+						object.CompositeObject.states = groups[id]
+					}
 				}
 			}
 		}

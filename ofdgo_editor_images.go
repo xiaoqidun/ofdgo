@@ -1109,7 +1109,7 @@ func (e *Editor) commitPreparedImagePage(ctx context.Context, prepared editorPre
 		return 0, err
 	}
 	matrix := imagePageOrientation(metadata.Orientation, w, h)
-	_, err = e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: ImageObject{
+	_, err = e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: &ImageObject{
 		ResourceID: resource,
 		Boundary:   fmt.Sprintf("%s %s %s %s", ofdNumber((pw-w)/2), ofdNumber((ph-h)/2), ofdNumber(w), ofdNumber(h)),
 		CTM:        matrix.String(),

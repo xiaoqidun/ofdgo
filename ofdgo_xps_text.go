@@ -289,7 +289,10 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 			return nil
 		}
 	}
-	textStr, cgs, startX, startY, deltaX, deltaY := buildOFDTextPayload(ev, font, box, invLin, useCTM)
+	if c.scratch == nil {
+		c.scratch = &xpsTextScratch{}
+	}
+	textStr, cgs, startX, startY, deltaX, deltaY := buildOFDTextPayload(ev, font, box, invLin, useCTM, c.scratch)
 	if textStr == "" {
 		return nil
 	}
@@ -300,20 +303,17 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 		DeltaY: deltaY,
 		Value:  textStr,
 	}
-	fillFlag := fillColor != nil
-	strokeFalse := false
 	actions := c.resolveActions(ctx, ev.State)
-	textObj := TextObject{
-		Boundary:    codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-		Font:        font.id,
-		Size:        sizeMM,
-		Fill:        &fillFlag,
-		Stroke:      &strokeFalse,
-		FillColor:   fillColor,
-		TextCode:    []TextCode{tc},
-		CGTransform: cgs,
-		Actions:     actions,
-	}
+	textObj := c.arena.allocText()
+	textObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	textObj.Font = font.id
+	textObj.Size = sizeMM
+	textObj.Fill = c.arena.allocBool(fillColor != nil)
+	textObj.Stroke = c.arena.allocBool(false)
+	textObj.FillColor = fillColor
+	textObj.TextCode = c.arena.allocTextCode(tc)
+	textObj.CGTransform = cgs
+	textObj.Actions = actions
 	if useCTM {
 		textObj.CTM = codecxps.FormatMatrix(linearMat)
 	}
@@ -321,10 +321,8 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 		textObj.Weight = 700
 		textObj.WeightSet = true
 		if fillColor != nil && !font.bold && basefont.NoSyntheticBold(font.fontName, font.familyName) {
-			strokeTrue := true
-			strokeColor := (*StrokeColor)(fillColor)
-			textObj.Stroke = &strokeTrue
-			textObj.StrokeColor = strokeColor
+			textObj.Stroke = c.arena.allocBool(true)
+			textObj.StrokeColor = (*StrokeColor)(fillColor)
 			textObj.LineWidth = sizeMM * 0.02
 			textObj.LineWidthSet = true
 		}
@@ -342,15 +340,21 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 	return nil
 }
 
-// buildOFDTextPayload 根据XPS字形页面锚点、局部逆变换与簇映射构造OFD TextCode坐标与CGTransform
-// 入参: ev 字形绘制事件, font 已注册字体, box 对象毫米外接框, invLin 线性逆矩阵, useCTM 是否启用对象CTM
+// buildOFDTextPayload 根据XPS字形页面锚点、局部逆变换与簇映射构造OFD TextCode坐标与CGTransform，复用临时切片与字符串缓冲
+// 入参: ev 字形绘制事件, font 已注册字体, box 对象毫米外接框, invLin 线性逆矩阵, useCTM 是否启用对象CTM, scratch 可复用缓冲
 // 返回: string 文本内容, []CGTransform 字形映射, float64 起始X, float64 起始Y, string 横向步进, string 纵向步进
-func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Box, invLin xpsgo.Matrix, useCTM bool) (string, []CGTransform, float64, float64, string, string) {
+func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Box, invLin xpsgo.Matrix, useCTM bool, scratch *xpsTextScratch) (string, []CGTransform, float64, float64, string, string) {
 	n := len(ev.Glyphs)
 	if n == 0 {
 		return "", nil, 0, 0, "", ""
 	}
-	locs := make([]xpsgo.Point, n)
+	if scratch == nil {
+		scratch = &xpsTextScratch{}
+	}
+	if cap(scratch.locs) < n {
+		scratch.locs = make([]xpsgo.Point, n)
+	}
+	locs := scratch.locs[:n]
 	for i, g := range ev.Glyphs {
 		rel := xpsgo.Point{
 			X: g.Transform.E*codecxps.MMPerUnit - box.X,
@@ -362,30 +366,50 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 			locs[i] = rel
 		}
 	}
-	var dxVals, dyVals []float64
-	hasDX, hasDY := false, false
-	for i := 1; i < n; i++ {
-		dx := locs[i].X - locs[i-1].X
-		dy := locs[i].Y - locs[i-1].Y
-		if math.Abs(dx) > 1e-6 {
-			hasDX = true
-		}
-		if math.Abs(dy) > 1e-6 {
-			hasDY = true
-		}
-		dxVals = append(dxVals, dx)
-		dyVals = append(dyVals, dy)
-	}
 	dxStr, dyStr := "", ""
-	if hasDX {
-		dxStr = codecxps.FormatNumbers(dxVals...)
+	if n > 1 {
+		m := n - 1
+		if cap(scratch.dxVals) < m {
+			scratch.dxVals = make([]float64, m)
+		}
+		if cap(scratch.dyVals) < m {
+			scratch.dyVals = make([]float64, m)
+		}
+		dxVals := scratch.dxVals[:m]
+		dyVals := scratch.dyVals[:m]
+		hasDX, hasDY := false, false
+		for i := 1; i < n; i++ {
+			dx := locs[i].X - locs[i-1].X
+			dy := locs[i].Y - locs[i-1].Y
+			if math.Abs(dx) > 1e-6 {
+				hasDX = true
+			}
+			if math.Abs(dy) > 1e-6 {
+				hasDY = true
+			}
+			dxVals[i-1] = dx
+			dyVals[i-1] = dy
+		}
+		if hasDX {
+			dxStr = codecxps.FormatNumbers(dxVals...)
+		}
+		if hasDY {
+			dyStr = codecxps.FormatNumbers(dyVals...)
+		}
 	}
-	if hasDY {
-		dyStr = codecxps.FormatNumbers(dyVals...)
+	units := scratch.units[:0]
+	for _, r := range ev.Text {
+		if r <= 0xFFFF {
+			units = append(units, uint16(r))
+		} else {
+			r1, r2 := utf16.EncodeRune(r)
+			units = append(units, uint16(r1), uint16(r2))
+		}
 	}
-	var textBuilder strings.Builder
+	scratch.units = units
+	scratch.textBuilder.Reset()
+	scratch.textBuilder.Grow(len(ev.Text))
 	var cgs []CGTransform
-	units := utf16.Encode([]rune(ev.Text))
 	codePos := 0
 	for i := 0; i < n; {
 		clusterID := ev.Glyphs[i].Cluster
@@ -402,20 +426,36 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 				tEnd = ev.Glyphs[k].TextEnd
 			}
 		}
-		chunk := ""
+		runes := scratch.runes[:0]
 		if tStart >= 0 && tEnd > tStart && tEnd <= len(units) {
-			chunk = string(utf16.Decode(units[tStart:tEnd]))
+			for u := tStart; u < tEnd; u++ {
+				r1 := rune(units[u])
+				if r1 < 0xD800 || r1 > 0xDFFF {
+					runes = append(runes, r1)
+				} else if r1 <= 0xDBFF && u+1 < tEnd && units[u+1] >= 0xDC00 && units[u+1] <= 0xDFFF {
+					runes = append(runes, utf16.DecodeRune(r1, rune(units[u+1])))
+					u++
+				} else {
+					runes = append(runes, utf8.RuneError)
+				}
+			}
 		}
-		if chunk == "" {
-			chunk = " "
+		if len(runes) == 0 {
+			runes = append(runes, ' ')
 		}
-		codeCount := utf8.RuneCountInString(chunk)
+		scratch.runes = runes
+		codeCount := len(runes)
 		glyphCount := j - i
-		textBuilder.WriteString(escapeOFDText(chunk))
+		for _, char := range runes {
+			if char < ' ' || char == '\\' || char == '\ufffe' || char == '\uffff' {
+				fmt.Fprintf(&scratch.textBuilder, "\\%04X", char)
+			} else {
+				scratch.textBuilder.WriteRune(char)
+			}
+		}
 		needCG := codeCount != glyphCount || ev.BidiLevel&1 == 1
 		if !needCG {
-			k := 0
-			for _, r := range chunk {
+			for k, r := range runes {
 				if ev.Glyphs[i+k].ExplicitIndex || font == nil || font.metrics == nil {
 					needCG = true
 					break
@@ -424,28 +464,28 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 					needCG = true
 					break
 				}
-				k++
 			}
 		}
 		if needCG {
-			var gids strings.Builder
+			scratch.gidBuilder.Reset()
 			for k := i; k < j; k++ {
 				if k > i {
-					gids.WriteByte(' ')
+					scratch.gidBuilder.WriteByte(' ')
 				}
-				gids.WriteString(strconv.FormatUint(uint64(ev.Glyphs[k].Index), 10))
+				scratch.numBuf = strconv.AppendUint(scratch.numBuf[:0], uint64(ev.Glyphs[k].Index), 10)
+				scratch.gidBuilder.Write(scratch.numBuf)
 			}
 			cgs = append(cgs, CGTransform{
 				CodePosition: codePos,
 				CodeCount:    codeCount,
 				GlyphCount:   glyphCount,
-				Glyphs:       gids.String(),
+				Glyphs:       scratch.gidBuilder.String(),
 			})
 		}
 		codePos += codeCount
 		i = j
 	}
-	return textBuilder.String(), cgs, locs[0].X, locs[0].Y, dxStr, dyStr
+	return scratch.textBuilder.String(), cgs, locs[0].X, locs[0].Y, dxStr, dyStr
 }
 
 // emitGlyphOutlines 将字形矢量轮廓直接输出为OFD PathObject集合

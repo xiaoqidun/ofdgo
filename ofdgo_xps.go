@@ -1251,6 +1251,8 @@ func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) erro
 		importer:  p,
 		ctx:       ctx,
 		pageIndex: localPage,
+		objects:   make([]GraphicObject, 0, 128),
+		scratch:   &xpsTextScratch{},
 	}
 	visitor := conv.visitor()
 	walkOpts := &xpsgo.WalkOptions{

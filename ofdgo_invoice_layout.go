@@ -641,10 +641,10 @@ func (e *Editor) AppendInvoicePages(ctx context.Context, invoice Invoice, option
 			}
 			label.Boundary = fmt.Sprintf("%s %s %s %s", ofdNumber(options.Margin), ofdNumber(y), ofdNumber(labelWidth), ofdNumber(rowHeight))
 			value.Boundary = fmt.Sprintf("%s %s %s %s", ofdNumber(options.Margin+labelWidth+gap), ofdNumber(y), ofdNumber(width-labelWidth-gap), ofdNumber(rowHeight))
-			if _, err := editor.AddObject(page, GraphicObject{Type: "TextObject", TextObject: label}); err != nil {
+			if _, err := editor.AddObject(page, GraphicObject{Type: "TextObject", TextObject: &label}); err != nil {
 				return err
 			}
-			id, err := editor.AddObject(page, GraphicObject{Type: "TextObject", TextObject: value})
+			id, err := editor.AddObject(page, GraphicObject{Type: "TextObject", TextObject: &value})
 			if err != nil {
 				return err
 			}
@@ -708,7 +708,7 @@ func (e *Editor) SyncInvoicePages(ctx context.Context, invoice Invoice, bindings
 			if object.Type != "TextObject" {
 				return fmt.Errorf("invoice binding %q is not text", binding.Field)
 			}
-			text := &object.TextObject
+			text := object.TextObject
 			if text.CTM != "" || text.Clips != nil || text.Italic || text.Weight > 400 || text.DrawParam != "" || text.Stroke != nil && *text.Stroke || text.HScale != 0 && text.HScale != 1 {
 				return fmt.Errorf("invoice binding %q requires plain untransformed text", binding.Field)
 			}
@@ -768,7 +768,7 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 		if err != nil || matches != 1 || object.Type != "TextObject" {
 			return fmt.Errorf("invoice slot requires one direct text object")
 		}
-		text := &object.TextObject
+		text := object.TextObject
 		if text.CTM != "" || text.Clips != nil || text.ReadDirection != 0 || text.CharDirection != 0 || text.Italic || text.Weight > 400 || text.DrawParam != "" || text.Stroke != nil && *text.Stroke || !finite(text.HScale) || text.HScale < 0 || len(text.TextCode) == 0 {
 			return fmt.Errorf("invoice slot requires plain horizontal text without transforms")
 		}
@@ -888,7 +888,7 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 			return err
 		}
 		current := &slots[i]
-		text := &current.object.TextObject
+		text := current.object.TextObject
 		if font != "" {
 			text.Font = font
 		}
@@ -927,7 +927,7 @@ func (e *Editor) layoutInvoiceReferenceSlots(ctx context.Context, bindings []Inv
 			return err
 		}
 		if current.object.TextObject.Text() != "" {
-			checked := cloneEditorData(current.object.TextObject)
+			checked := cloneEditorData(*current.object.TextObject)
 			if err := e.prepareText(&checked); err != nil {
 				return err
 			}

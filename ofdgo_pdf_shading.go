@@ -307,16 +307,19 @@ func pdfClipAxialBand(box Box, start, end pdfgo.Point, hasLo bool, lo float64, h
 	if math.Abs(area) <= 1e-12*box.W*box.H {
 		return "", false, nil
 	}
-	data := ""
+	buf := make([]byte, 0, len(poly)*24+4)
 	for i, pt := range poly {
 		if i == 0 {
-			data = "M "
+			buf = append(buf, 'M', ' ')
 		} else {
-			data += " L "
+			buf = append(buf, ' ', 'L', ' ')
 		}
-		data += pdfNumbers(pt.X, pt.Y)
+		buf = codecpdf.AppendMM(buf, pt.X)
+		buf = append(buf, ' ')
+		buf = codecpdf.AppendMM(buf, pt.Y)
 	}
-	return data + " C", true, nil
+	buf = append(buf, ' ', 'C')
+	return string(buf), true, nil
 }
 
 // pdfGradientPattern 判断渐变是否需要底纹保留边界、背景或硬跳变矢量条带
@@ -404,15 +407,20 @@ func pdfAxialBackground(shading *AxialShd, box Box) (string, error) {
 		if len(points) < 3 {
 			continue
 		}
+		var buf []byte
+		buf = append(buf, data...)
 		for i, point := range points {
 			if i == 0 {
-				data += " M "
+				buf = append(buf, ' ', 'M', ' ')
 			} else {
-				data += " L "
+				buf = append(buf, ' ', 'L', ' ')
 			}
-			data += pdfNumbers(point.X, point.Y)
+			buf = codecpdf.AppendMM(buf, point.X)
+			buf = append(buf, ' ')
+			buf = codecpdf.AppendMM(buf, point.Y)
 		}
-		data += " C"
+		buf = append(buf, ' ', 'C')
+		data = string(buf)
 	}
 	return data, nil
 }
@@ -774,20 +782,24 @@ func (p *pdfImporter) gradientPattern(paint pdfgo.Paint, box Box) (*FillColor, e
 	var clipPath PathObject
 	if bounds != nil {
 		points := [4]pdfgo.Point{{X: bounds.XMin, Y: bounds.YMin}, {X: bounds.XMax, Y: bounds.YMin}, {X: bounds.XMax, Y: bounds.YMax}, {X: bounds.XMin, Y: bounds.YMax}}
-		data := ""
+		var buf [128]byte
+		data := buf[:0]
 		for i, point := range points {
 			point = matrix.Apply(point)
 			if !finite(point.X) || !finite(point.Y) {
 				return nil, fmt.Errorf("invalid PDF gradient bounds")
 			}
 			if i == 0 {
-				data = "M "
+				data = append(data, 'M', ' ')
 			} else {
-				data += " L "
+				data = append(data, ' ', 'L', ' ')
 			}
-			data += pdfNumbers(point.X-box.X, point.Y-box.Y)
+			data = codecpdf.AppendMM(data, point.X-box.X)
+			data = append(data, ' ')
+			data = codecpdf.AppendMM(data, point.Y-box.Y)
 		}
-		clipPath = PathObject{Boundary: boundary, AbbreviatedData: data + " C", Fill: &filled, Stroke: &stroked}
+		data = append(data, ' ', 'C')
+		clipPath = PathObject{Boundary: boundary, AbbreviatedData: string(data), Fill: &filled, Stroke: &stroked}
 	}
 	if paint.Axial != nil && pdfGradientDiscontinuous(paint.Axial.Stops) {
 		objects, err := p.axialDiscontinuousObjects(paint.Axial, box, clipPath, bounds != nil)
@@ -1592,7 +1604,29 @@ func (p *pdfImporter) color(paint pdfgo.Paint, intent pdfgo.Name) (*FillColor, e
 		}
 		return &FillColor{ColorSpace: p.rgbSpace, Value: value, Alpha: &alpha}, nil
 	}
-	return &FillColor{Value: pdfNumbers(math.Round(paint.RGB[0]*255), math.Round(paint.RGB[1]*255), math.Round(paint.RGB[2]*255)), Alpha: &alpha}, nil
+	return &FillColor{Value: pdfRGB8String(math.Round(paint.RGB[0]*255), math.Round(paint.RGB[1]*255), math.Round(paint.RGB[2]*255)), Alpha: &alpha}, nil
+}
+
+// pdfRGB8String 零浮点格式化8位RGB三通道文本，对纯黑与纯白直接返回常量
+// 入参: rf 红色通道值, gf 绿色通道值, bf 蓝色通道值
+// 返回: string 空格分隔的RGB数值文本
+func pdfRGB8String(rf, gf, bf float64) string {
+	if rf == 0 && gf == 0 && bf == 0 {
+		return "0 0 0"
+	}
+	if rf == 255 && gf == 255 && bf == 255 {
+		return "255 255 255"
+	}
+	if rf >= 0 && rf <= 255 && gf >= 0 && gf <= 255 && bf >= 0 && bf <= 255 {
+		var buf [16]byte
+		out := strconv.AppendInt(buf[:0], int64(rf), 10)
+		out = append(out, ' ')
+		out = strconv.AppendInt(out, int64(gf), 10)
+		out = append(out, ' ')
+		out = strconv.AppendInt(out, int64(bf), 10)
+		return string(out)
+	}
+	return pdfNumbers(rf, gf, bf)
 }
 
 // paintColor 将页面渐变转换为对象局部坐标

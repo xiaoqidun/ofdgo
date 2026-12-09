@@ -103,6 +103,8 @@ type Editor struct {
 	docTokens          map[string]uint64
 	verTokens          map[string]uint64
 	pruneComposites    bool
+	sourceFontIndex    *editorSourceFontIndex
+	sourceEpoch        uint64
 }
 
 // editorResource 文档内嵌资源
@@ -169,15 +171,36 @@ func formatUnitID(id uint64) string {
 // 入参: object 对象内容
 // 返回: GraphicObject 独立副本, error 错误信息
 func cloneEditorObject(object GraphicObject) (GraphicObject, error) {
+	var state *editorCompositeState
+	if object.state != nil {
+		copied := *object.state
+		state = &copied
+	}
 	switch object.Type {
 	case "TextObject":
-		return GraphicObject{Type: object.Type, TextObject: cloneEditorData(object.TextObject), state: object.state}, nil
+		var obj TextObject
+		if object.TextObject != nil {
+			obj = cloneEditorData(*object.TextObject)
+		}
+		return GraphicObject{Type: object.Type, TextObject: &obj, state: state}, nil
 	case "PathObject":
-		return GraphicObject{Type: object.Type, PathObject: cloneEditorData(object.PathObject), state: object.state}, nil
+		var obj PathObject
+		if object.PathObject != nil {
+			obj = cloneEditorData(*object.PathObject)
+		}
+		return GraphicObject{Type: object.Type, PathObject: &obj, state: state}, nil
 	case "ImageObject":
-		return GraphicObject{Type: object.Type, ImageObject: cloneEditorData(object.ImageObject), state: object.state}, nil
+		var obj ImageObject
+		if object.ImageObject != nil {
+			obj = cloneEditorData(*object.ImageObject)
+		}
+		return GraphicObject{Type: object.Type, ImageObject: &obj, state: state}, nil
 	case "CompositeObject":
-		return GraphicObject{Type: "CompositeObject", CompositeObject: cloneEditorData(object.CompositeObject), state: object.state}, nil
+		var obj CompositeObject
+		if object.CompositeObject != nil {
+			obj = cloneEditorData(*object.CompositeObject)
+		}
+		return GraphicObject{Type: "CompositeObject", CompositeObject: &obj, state: state}, nil
 	}
 	return GraphicObject{}, fmt.Errorf("unsupported object type %q", object.Type)
 }
@@ -192,7 +215,7 @@ func transformEditorObject(object GraphicObject, dx, dy, scale float64) (Graphic
 	var boundary, ctm *string
 	switch object.Type {
 	case "TextObject":
-		obj := &object.TextObject
+		obj := object.TextObject
 		boundary, ctm = &obj.Boundary, &obj.CTM
 		if scale != 1 {
 			obj.Size *= scale
@@ -648,13 +671,13 @@ func (e *Editor) PageContext(ctx context.Context, index int) (*PageContent, erro
 			}
 			switch object.Type {
 			case "TextObject":
-				layer.TextObject = append(layer.TextObject, object.TextObject)
+				layer.TextObject = append(layer.TextObject, *object.TextObject)
 			case "PathObject":
-				layer.PathObject = append(layer.PathObject, object.PathObject)
+				layer.PathObject = append(layer.PathObject, *object.PathObject)
 			case "ImageObject":
-				layer.ImageObject = append(layer.ImageObject, object.ImageObject)
+				layer.ImageObject = append(layer.ImageObject, *object.ImageObject)
 			case "CompositeObject":
-				layer.CompositeObject = append(layer.CompositeObject, object.CompositeObject)
+				layer.CompositeObject = append(layer.CompositeObject, *object.CompositeObject)
 			}
 		}
 	}
@@ -996,13 +1019,21 @@ func (e *Editor) Object(page int, id string) (GraphicObject, error) {
 func (e *Editor) UpdateObject(page int, id string, object GraphicObject) error {
 	switch object.Type {
 	case "TextObject":
-		object.TextObject.ID = id
+		copied := *object.TextObject
+		copied.ID = id
+		object.TextObject = &copied
 	case "PathObject":
-		object.PathObject.ID = id
+		copied := *object.PathObject
+		copied.ID = id
+		object.PathObject = &copied
 	case "ImageObject":
-		object.ImageObject.ID = id
+		copied := *object.ImageObject
+		copied.ID = id
+		object.ImageObject = &copied
 	case "CompositeObject":
-		object.CompositeObject.ID = id
+		copied := *object.CompositeObject
+		copied.ID = id
+		object.CompositeObject = &copied
 	default:
 		return fmt.Errorf("unsupported object type %q", object.Type)
 	}
@@ -1061,11 +1092,11 @@ func (e *Editor) MoveObject(page int, id string, to int) error {
 // 返回: string 对象标识, error 错误信息
 func (e *Editor) AddText(page int, box Box, value, fontID string, size float64) (string, error) {
 	defer e.bindPageIndex(page)()
-	object := GraphicObject{Type: "TextObject", TextObject: TextObject{
+	object := GraphicObject{Type: "TextObject", TextObject: &TextObject{
 		Boundary: fmt.Sprintf("%s %s %s %s", ofdNumber(box.X), ofdNumber(box.Y), ofdNumber(box.W), ofdNumber(box.H)),
 		Font:     fontID, Size: size,
 	}}
-	if err := e.LayoutText(&object.TextObject, value, TextLayout{}); err != nil {
+	if err := e.LayoutText(object.TextObject, value, TextLayout{}); err != nil {
 		return "", err
 	}
 	return e.AddObject(page, object)
@@ -1081,13 +1112,13 @@ func (e *Editor) UpdateText(page int, id, value, fontID string, size float64) er
 	if err != nil {
 		return err
 	}
-	object := layer.Objects[index]
-	if object.Type != "TextObject" {
+	if layer.Objects[index].Type != "TextObject" {
 		return fmt.Errorf("object %q is not text", id)
 	}
+	object := copyEditorGraphicObject(layer.Objects[index])
 	object.TextObject.Font, object.TextObject.Size = fontID, size
 	_, layout := object.TextObject.TextLayout()
-	if err := e.LayoutText(&object.TextObject, value, layout); err != nil {
+	if err := e.LayoutText(object.TextObject, value, layout); err != nil {
 		return err
 	}
 	return e.UpdateObject(page, id, object)
@@ -1166,10 +1197,15 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 		}
 		object.ImageObject.ResourceID = resource
 		if fit != "" {
-			if err := e.fitImage(&object.ImageObject, fit); err != nil {
+			if err := e.fitImage(object.ImageObject, fit); err != nil {
 				return err
 			}
-			object.state.crop = nil
+			if object.state != nil {
+				object.state.crop = nil
+				if *object.state == (editorCompositeState{}) {
+					object.state = nil
+				}
+			}
 		}
 		return e.UpdateObject(page, id, object)
 	})
@@ -1464,6 +1500,7 @@ func (v *editorValidation) prepareObjectCopy(id string, object GraphicObject) (G
 // 返回: GraphicObject 对象内容, error 错误信息
 func (v *editorValidation) prepareObject(id string, object GraphicObject) (GraphicObject, error) {
 	e := v.Editor
+	object = copyEditorGraphicObject(object)
 	var boundary, ctm, drawParam, join string
 	var alpha *int
 	var clips *Clips
@@ -1471,12 +1508,15 @@ func (v *editorValidation) prepareObject(id string, object GraphicObject) (Graph
 	var fill, stroke *FillColor
 	switch object.Type {
 	case "TextObject":
-		obj := &object.TextObject
+		if object.TextObject == nil {
+			object.TextObject = new(TextObject)
+		}
+		obj := object.TextObject
 		codes := obj.TextCode
 		if err := e.prepareText(obj); err != nil {
 			return GraphicObject{}, err
 		}
-		if origin := e.objectOrigin(id); origin != nil && slices.Equal(codes, origin.object.TextObject.TextCode) {
+		if origin := e.objectOrigin(id); origin != nil && origin.object.TextObject != nil && slices.Equal(codes, origin.object.TextObject.TextCode) {
 			obj.TextCode = codes
 		}
 		obj.ID = id
@@ -1485,7 +1525,10 @@ func (v *editorValidation) prepareObject(id string, object GraphicObject) (Graph
 		alpha, clips, actions = obj.Alpha, obj.Clips, obj.Actions
 		fill, stroke = obj.FillColor, (*FillColor)(obj.StrokeColor)
 	case "PathObject":
-		obj := &object.PathObject
+		if object.PathObject == nil {
+			object.PathObject = new(PathObject)
+		}
+		obj := object.PathObject
 		if err := v.creationPath(obj.AbbreviatedData); err != nil {
 			return GraphicObject{}, err
 		}
@@ -1501,7 +1544,10 @@ func (v *editorValidation) prepareObject(id string, object GraphicObject) (Graph
 		alpha, clips, actions = obj.Alpha, obj.Clips, obj.Actions
 		fill, stroke = obj.FillColor, (*FillColor)(obj.StrokeColor)
 	case "ImageObject":
-		obj := &object.ImageObject
+		if object.ImageObject == nil {
+			object.ImageObject = new(ImageObject)
+		}
+		obj := object.ImageObject
 		if err := validateEditorStroke(PathObject{LineWidth: obj.LineWidth, Cap: obj.Cap, Join: obj.Join, MiterLimit: obj.MiterLimit, DashOffset: obj.DashOffset, DashPattern: obj.DashPattern}); err != nil {
 			return GraphicObject{}, err
 		}
@@ -1529,7 +1575,10 @@ func (v *editorValidation) prepareObject(id string, object GraphicObject) (Graph
 		join = obj.Join
 		alpha, clips, actions = obj.Alpha, obj.Clips, obj.Actions
 	case "CompositeObject":
-		obj := &object.CompositeObject
+		if object.CompositeObject == nil {
+			object.CompositeObject = new(CompositeObject)
+		}
+		obj := object.CompositeObject
 		if obj.ResourceID == "" {
 			return GraphicObject{}, fmt.Errorf("composite requires a vector resource")
 		}
@@ -1628,7 +1677,8 @@ func (v *editorValidation) validateObjectClips(clips *Clips) error {
 				if path.ID != "" || path.Clips != nil {
 					return fmt.Errorf("clip paths must not have object IDs or nested clips")
 				}
-				if _, err := v.prepareObject("", GraphicObject{Type: "PathObject", PathObject: path}); err != nil {
+				copiedPath := path
+				if _, err := v.prepareObject("", GraphicObject{Type: "PathObject", PathObject: &copiedPath}); err != nil {
 					return err
 				}
 			}
@@ -1636,7 +1686,8 @@ func (v *editorValidation) validateObjectClips(clips *Clips) error {
 				if text.ID != "" || text.Clips != nil || text.Actions != nil {
 					return fmt.Errorf("clip text must not have object IDs, actions or nested clips")
 				}
-				if _, err := v.prepareObject("", GraphicObject{Type: "TextObject", TextObject: text}); err != nil {
+				copiedText := text
+				if _, err := v.prepareObject("", GraphicObject{Type: "TextObject", TextObject: &copiedText}); err != nil {
 					return err
 				}
 			}

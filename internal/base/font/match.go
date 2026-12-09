@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // 字体匹配按精确、部分和模糊匹配排列，零值表示未匹配
@@ -28,7 +29,172 @@ const (
 	MatchExact
 	MatchPartial
 	MatchFuzzy
+	patternMatcherCacheLimit = 512
 )
+
+// matchRules、fontNameReplacer、knownStyleSuffixes与patternMatcherCache维护字体匹配规则与只读匹配器缓存
+var (
+	matchRules = normalizeMatchRules([]matchRule{
+		{
+			Keys:            []string{"小标宋", "方正小标宋", "xiaobiaosong", "fzxiaobiaosong", "fzxbs"},
+			Names:           []string{"小标宋体", "方正小标宋简体", "FZXiaoBiaoSong-B05", "FZXiaoBiaoSong-B05S"},
+			Files:           []string{"FZXBSJW.TTF", "fzxbs*.ttf", "fzxbs*.otf", "fzxiaobiaosong*.ttf", "fzxiaobiaosong*.otf", "xiaobiaosong*.ttf", "xiaobiaosong*.otf"},
+			FallbackFiles:   []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "SourceHanSerif*.ttc", "simsun*.ttc", "simsun*.ttf"},
+			System:          "FZXiaoBiaoSong-B05S",
+			NoSyntheticBold: true,
+		},
+		{
+			Keys:          []string{"宋体", "新宋体", "simsun", "nsimsun", "simsunextb", "song", "songti", "stsong", "书宋", "方正书宋", "fzss", "fzshusong"},
+			Names:         []string{"宋体", "新宋体", "SimSun", "NSimSun", "SongTi", "STSong", "方正书宋简体", "FZShuSong-Z01", "FZShuSong-Z01S"},
+			Files:         []string{"simsun.ttc", "simsun.ttf", "simsun*.ttc", "simsun*.ttf", "nsimsun.ttf", "nsimsun*.ttf", "nsimsun*.ttc", "STSONG.TTF", "FZSSJW.TTF", "fzss*.ttf", "fzss*.otf", "songti*.ttc", "songti*.ttf"},
+			FallbackFiles: []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "SourceHanSerif*.ttc", "ARPLUMing*.ttc", "uming*.ttc", "wqy-zenhei*.ttc", "NotoSansCJK*.ttc"},
+			System:        "SimSun",
+		},
+		{
+			Keys:          []string{"黑体", "hei", "simhei", "heiti", "sthei", "方正黑体", "fzht", "fzhei"},
+			Names:         []string{"黑体", "SimHei", "HeiTi", "STHeiti", "方正黑体简体", "FZHei-B01", "FZHei-B01S"},
+			Files:         []string{"simhei.ttf", "simhei*.ttf", "simhei*.ttc", "STXIHEI.TTF", "stheiti*.ttc", "FZHT_GB18030.TTF", "FZHTJW.TTF", "fzht*.ttf", "fzht*.otf"},
+			FallbackFiles: []string{"NotoSansCJK*.ttc", "NotoSansCJK*.otf", "SourceHanSans*.otf", "SourceHanSans*.ttc", "wqy-zenhei*.ttc", "wqy-zenhei*.ttf", "wqy-microhei*.ttc"},
+			System:        "SimHei",
+		},
+		{
+			Keys:          []string{"楷体", "kai", "kaiti", "simkai", "stkaiti", "方正楷体", "fzkt", "fzkai"},
+			Names:         []string{"楷体", "KaiTi", "SimKai", "STKaiti", "方正楷体简体", "FZKai-Z03", "FZKai-Z03S"},
+			Files:         []string{"simkai.ttf", "simkai*.ttf", "kaiti.ttf", "kaiti*.ttf", "STKAITI.TTF", "FZKTJ.TTF", "FZKTJW.TTF", "fzkai*.ttf", "fzkai*.otf", "fzkt*.ttf", "fzkt*.otf"},
+			FallbackFiles: []string{"ARPLUKai*.ttc", "ukai*.ttc", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "wqy-zenhei*.ttc"},
+			System:        "KaiTi",
+		},
+		{
+			Keys:          []string{"仿宋", "fang", "fangsong", "simfang", "stfangsong", "方正仿宋", "fzfs", "fzfangsong"},
+			Names:         []string{"仿宋", "FangSong", "SimFang", "STFangsong", "方正仿宋简体", "FZFangSong-Z02", "FZFangSong-Z02S"},
+			Files:         []string{"simfang.ttf", "simfang*.ttf", "fangsong.ttf", "fangsong*.ttf", "STFANGSO.TTF", "FZFSJ.TTF", "FZFSJW.TTF", "fzfs*.ttf", "fzfs*.otf"},
+			FallbackFiles: []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "wqy-zenhei*.ttc"},
+			System:        "FangSong",
+		},
+		{
+			Keys:          []string{"微软雅黑", "microsoftyahei", "yahei", "msyh"},
+			Names:         []string{"微软雅黑", "Microsoft YaHei", "YaHei", "MSYH"},
+			Files:         []string{"msyh.ttc", "msyh.ttf", "msyh*.ttc", "msyh*.ttf"},
+			FallbackFiles: []string{"NotoSansCJK*.ttc", "NotoSansCJK*.otf", "SourceHanSans*.otf", "wqy-zenhei*.ttc", "wqy-microhei*.ttc"},
+			System:        "Microsoft YaHei",
+		},
+		{
+			Keys:          []string{"notosanscjk", "notosanscjksc", "notosanscjktc", "notosanscjkjp", "notosanscjkkr", "sourcehansans", "sourcehansanssc", "sourcehansanscn", "思源黑体"},
+			Names:         []string{"Noto Sans CJK SC", "Noto Sans CJK", "Source Han Sans SC", "Source Han Sans CN", "思源黑体"},
+			Files:         []string{"NotoSansCJK*.ttc", "NotoSansCJK*.otf", "NotoSansSC*.otf", "NotoSansSC*.ttf", "SourceHanSans*.otf", "SourceHanSans*.ttc"},
+			FallbackFiles: []string{"wqy-zenhei*.ttc", "wqy-microhei*.ttc", "msyh*.ttc", "simhei*.ttf"},
+			System:        "Noto Sans CJK SC",
+		},
+		{
+			Keys:          []string{"notoserifcjk", "notoserifcjksc", "notoserifcjktc", "sourcehanserif", "sourcehanserifsc", "sourcehanserifcn", "思源宋体"},
+			Names:         []string{"Noto Serif CJK SC", "Noto Serif CJK", "Source Han Serif SC", "Source Han Serif CN", "思源宋体"},
+			Files:         []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "NotoSerifSC*.otf", "NotoSerifSC*.ttf", "SourceHanSerif*.otf", "SourceHanSerif*.ttc"},
+			FallbackFiles: []string{"simsun*.ttc", "simsun*.ttf", "ARPLUMing*.ttc", "uming*.ttc"},
+			System:        "Noto Serif CJK SC",
+		},
+		{
+			Keys:          []string{"wenquanyizenhei", "wqyzenhei", "文泉驿正黑", "wenquanyimicrohei", "wqymicrohei", "文泉驿微米黑"},
+			Names:         []string{"WenQuanYi Zen Hei", "文泉驿正黑", "WenQuanYi Micro Hei", "文泉驿微米黑"},
+			Files:         []string{"wqy-zenhei*.ttc", "wqy-zenhei*.ttf", "wqy-microhei*.ttc", "wqy-microhei*.ttf"},
+			FallbackFiles: []string{"NotoSansCJK*.ttc", "NotoSansCJK*.otf", "simhei*.ttf"},
+			System:        "WenQuanYi Zen Hei",
+		},
+		{
+			Keys:          []string{"arialblack"},
+			Names:         []string{"Arial Black", "ArialBlack"},
+			Files:         []string{"ariblk.ttf", "arial black*.ttf", "arialblack*.ttf"},
+			FallbackFiles: []string{"LiberationSans-Bold*.ttf", "DejaVuSans-Bold*.ttf", "NotoSans-Bold*.ttf"},
+			System:        "Arial Black",
+		},
+		{
+			Keys:          []string{"arial"},
+			Names:         []string{"Arial"},
+			Files:         []string{"arial.ttf", "arial*.ttf"},
+			FallbackFiles: []string{"LiberationSans*.ttf", "LiberationSans*.otf", "DejaVuSans*.ttf", "NotoSans-*.ttf", "NimbusSans*.otf"},
+			System:        "Arial",
+		},
+		{
+			Keys:          []string{"helvetica", "helveticaneue"},
+			Names:         []string{"Helvetica", "Arial"},
+			Files:         []string{"helvetica*.ttf", "helvetica*.otf", "helvetica*.ttc", "arial.ttf", "arial*.ttf"},
+			FallbackFiles: []string{"LiberationSans*.ttf", "LiberationSans*.otf", "NimbusSans*.otf", "DejaVuSans*.ttf", "NotoSans-*.ttf", "FreeSans*.ttf"},
+			System:        "Arial",
+		},
+		{
+			Keys:          []string{"couriernew", "courier"},
+			Names:         []string{"Courier New", "CourierNew", "Courier"},
+			Files:         []string{"cour.ttf", "cour*.ttf", "courier new*.ttf", "courier*.ttf", "courier*.ttc"},
+			FallbackFiles: []string{"LiberationMono*.ttf", "LiberationMono*.otf", "DejaVuSansMono*.ttf", "NimbusMono*.otf", "NotoSansMono*.ttf", "FreeMono*.ttf"},
+			System:        "Courier New",
+		},
+		{
+			Keys:          []string{"segoeui"},
+			Names:         []string{"Segoe UI", "SegoeUI"},
+			Files:         []string{"segoeui.ttf", "segoe*.ttf"},
+			FallbackFiles: []string{"LiberationSans*.ttf", "DejaVuSans*.ttf", "NotoSans-*.ttf"},
+			System:        "Segoe UI",
+		},
+		{
+			Keys:          []string{"timesnewroman", "times", "timesroman"},
+			Names:         []string{"Times New Roman", "TimesNewRoman"},
+			Files:         []string{"times.ttf", "times*.ttf", "times*.ttc", "times new roman*.ttf"},
+			FallbackFiles: []string{"LiberationSerif*.ttf", "LiberationSerif*.otf", "NimbusRoman*.otf", "DejaVuSerif*.ttf", "NotoSerif-*.ttf", "FreeSerif*.ttf"},
+			System:        "Times New Roman",
+		},
+		{
+			Keys:   []string{"liberationsans"},
+			Names:  []string{"Liberation Sans"},
+			Files:  []string{"LiberationSans*.ttf", "LiberationSans*.otf"},
+			System: "Liberation Sans",
+		},
+		{
+			Keys:   []string{"liberationserif"},
+			Names:  []string{"Liberation Serif"},
+			Files:  []string{"LiberationSerif*.ttf", "LiberationSerif*.otf"},
+			System: "Liberation Serif",
+		},
+		{
+			Keys:   []string{"liberationmono"},
+			Names:  []string{"Liberation Mono"},
+			Files:  []string{"LiberationMono*.ttf", "LiberationMono*.otf"},
+			System: "Liberation Mono",
+		},
+		{
+			Keys:   []string{"dejavusansmono"},
+			Names:  []string{"DejaVu Sans Mono"},
+			Files:  []string{"DejaVuSansMono*.ttf", "DejaVuSansMono*.otf"},
+			System: "DejaVu Sans Mono",
+		},
+		{
+			Keys:   []string{"dejavusans"},
+			Names:  []string{"DejaVu Sans"},
+			Files:  []string{"DejaVuSans*.ttf", "DejaVuSans*.otf"},
+			System: "DejaVu Sans",
+		},
+		{
+			Keys:   []string{"dejavuserif"},
+			Names:  []string{"DejaVu Serif"},
+			Files:  []string{"DejaVuSerif*.ttf", "DejaVuSerif*.otf"},
+			System: "DejaVu Serif",
+		},
+	})
+	fontNameReplacer   = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "")
+	knownStyleSuffixes = [...]string{
+		"r", "regular", "normal", "roman", "常规",
+		"b", "bd", "bold",
+		"i", "it", "italic", "oblique", "slanted",
+		"bi", "bolditalic", "boldoblique", "boldslanted",
+		"italicbold", "obliquebold", "slantedbold",
+	}
+	patternMatcherCacheMu sync.RWMutex
+	patternMatcherCache   = make(map[string]patternMatcher, 128)
+)
+
+// candidateFace 共享同一字体文件字面的规范化内部名称及首字节位图
+type candidateFace struct {
+	names      []string
+	firstBytes [4]uint64
+}
 
 // FileCandidate 字体文件候选
 type FileCandidate struct {
@@ -38,8 +204,10 @@ type FileCandidate struct {
 	lowerBase  string
 	filename   string
 	normalized string
-	names      []string
+	face       *candidateFace
 	fold       string
+	normMask   uint64
+	fileMask   uint64
 }
 
 // FileMatch 字体文件匹配结果
@@ -58,6 +226,8 @@ type FileIndex struct {
 	byName      map[string][]int
 	byLowerBase map[string][]int
 	byPrefix    map[string][]int
+	faceSlots   []int
+	faceCount   int
 }
 
 // matchRule 字体匹配规则
@@ -65,8 +235,15 @@ type matchRule struct {
 	Keys            []string
 	Names           []string
 	Files           []string
+	FallbackFiles   []string
 	System          string
 	NoSyntheticBold bool
+}
+
+// patternSpec 记录文件匹配模式及优先级层级
+type patternSpec struct {
+	pattern string
+	tier    int
 }
 
 // patternMatcher 字体文件匹配器
@@ -76,6 +253,15 @@ type patternMatcher struct {
 	stem         string
 	aliases      []string
 	priority     int
+	tier         int
+	stemFirst    [4]uint64
+	stemMask     uint64
+	aliasMasks   []uint64
+	simpleGlob   bool
+	globPrefix   string
+	globSuffix   string
+	lowerPrefix  string
+	lowerSuffix  string
 }
 
 // fileKey 字体文件与集合索引的去重键
@@ -84,99 +270,23 @@ type fileKey struct {
 	Face int
 }
 
-// matchRules 保存常用字体的名称、文件名及系统字体匹配规则
-var matchRules = normalizeMatchRules([]matchRule{
-	{
-		Keys:            []string{"小标宋", "方正小标宋", "xiaobiaosong", "fzxiaobiaosong", "fzxbs"},
-		Names:           []string{"小标宋体", "方正小标宋简体", "FZXiaoBiaoSong-B05", "FZXiaoBiaoSong-B05S"},
-		Files:           []string{"FZXBSJW.TTF", "fzxbs*.ttf", "fzxiaobiaosong*.ttf", "xiaobiaosong*.ttf"},
-		System:          "FZXiaoBiaoSong-B05S",
-		NoSyntheticBold: true,
-	},
-	{
-		Keys:   []string{"宋体", "新宋体", "simsun", "nsimsun", "simsunextb", "song", "songti", "stsong", "书宋", "方正书宋"},
-		Names:  []string{"宋体", "新宋体", "SimSun", "NSimSun", "SongTi", "STSong"},
-		Files:  []string{"simsun.ttc", "simsun.ttf", "nsimsun.ttf", "STSONG.TTF"},
-		System: "SimSun",
-	},
-	{
-		Keys:   []string{"黑体", "hei", "simhei", "heiti", "sthei", "方正黑体"},
-		Names:  []string{"黑体", "SimHei", "HeiTi", "STHeiti", "方正黑体简体"},
-		Files:  []string{"simhei.ttf", "STXIHEI.TTF", "FZHT_GB18030.TTF", "fzht*.ttf"},
-		System: "SimHei",
-	},
-	{
-		Keys:   []string{"楷体", "kai", "kaiti", "simkai", "stkaiti", "方正楷体"},
-		Names:  []string{"楷体", "KaiTi", "SimKai", "STKaiti", "方正楷体简体"},
-		Files:  []string{"simkai.ttf", "kaiti.ttf", "STKAITI.TTF", "FZKTJ.TTF", "fzkai*.ttf", "fzkt*.ttf"},
-		System: "KaiTi",
-	},
-	{
-		Keys:   []string{"仿宋", "fang", "fangsong", "simfang", "stfangsong", "方正仿宋"},
-		Names:  []string{"仿宋", "FangSong", "SimFang", "STFangsong", "方正仿宋简体"},
-		Files:  []string{"simfang.ttf", "fangsong.ttf", "STFANGSO.TTF", "FZFSJ.TTF", "fzfs*.ttf"},
-		System: "FangSong",
-	},
-	{
-		Keys:   []string{"微软雅黑", "microsoftyahei", "yahei", "msyh"},
-		Names:  []string{"微软雅黑", "Microsoft YaHei", "YaHei", "MSYH"},
-		Files:  []string{"msyh.ttc", "msyh.ttf"},
-		System: "Microsoft YaHei",
-	},
-	{
-		Keys:   []string{"arialblack"},
-		Names:  []string{"Arial Black", "ArialBlack"},
-		Files:  []string{"ariblk.ttf", "arial black*.ttf", "arialblack*.ttf"},
-		System: "Arial Black",
-	},
-	{
-		Keys:   []string{"arial"},
-		Names:  []string{"Arial"},
-		Files:  []string{"arial.ttf", "arial*.ttf"},
-		System: "Arial",
-	},
-	{
-		Keys:   []string{"helvetica"},
-		Names:  []string{"Helvetica", "Arial"},
-		Files:  []string{"arial.ttf", "arial*.ttf"},
-		System: "Arial",
-	},
-	{
-		Keys:   []string{"couriernew", "courier"},
-		Names:  []string{"Courier New", "CourierNew", "Courier"},
-		Files:  []string{"cour.ttf", "courier new*.ttf", "courier*.ttf"},
-		System: "Courier New",
-	},
-	{
-		Keys:   []string{"segoeui"},
-		Names:  []string{"Segoe UI", "SegoeUI"},
-		Files:  []string{"segoeui.ttf", "segoe*.ttf"},
-		System: "Segoe UI",
-	},
-	{
-		Keys:   []string{"timesnewroman", "times"},
-		Names:  []string{"Times New Roman", "TimesNewRoman"},
-		Files:  []string{"times.ttf", "times new roman*.ttf", "times*.ttf"},
-		System: "Times New Roman",
-	},
-})
-
-// fontNameReplacer 移除字体名称匹配时忽略的分隔符
-var fontNameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "")
-
-// knownStyleSuffixes 列出字体精确匹配允许追加的全部已知样式后缀
-var knownStyleSuffixes = [...]string{
-	"r", "regular", "normal", "roman", "常规",
-	"b", "bd", "bold",
-	"i", "it", "italic", "oblique", "slanted",
-	"bi", "bolditalic", "boldoblique", "boldslanted",
-	"italicbold", "obliquebold", "slantedbold",
-}
-
 // NormalizeName 规范化字体名称
 // 入参: name 字体名称
 // 返回: string 规范化后的字体名称
 func NormalizeName(name string) string {
+	if name == "" {
+		return ""
+	}
+	ascii := true
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return normalizeASCIIFontName(name)
+	}
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = path.Base(strings.TrimSpace(name))
 	if IsFontFileName(name) {
@@ -214,28 +324,14 @@ func SplitNameStyle(name string) (string, bool, bool) {
 // 入参: name 文件名
 // 返回: bool 是否为字体文件
 func IsFontFileName(name string) bool {
-	switch strings.ToLower(path.Ext(name)) {
-	case ".ttf", ".otf", ".ttc", ".otc":
-		return true
-	default:
+	n := len(name)
+	if n < 4 || name[n-4] != '.' {
 		return false
 	}
-}
-
-// appendFontName 追加字体名称
-// 入参: names 字体名称列表, seen 去重映射, name 字体名称
-// 返回: []string 字体名称列表
-func appendFontName(names []string, seen map[string]bool, name string) []string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return names
-	}
-	key := NormalizeName(name)
-	if key == "" || seen[key] {
-		return names
-	}
-	seen[key] = true
-	return append(names, name)
+	c1 := asciiLower(name[n-3])
+	c2 := asciiLower(name[n-2])
+	c3 := asciiLower(name[n-1])
+	return (c1 == 't' || c1 == 'o') && c2 == 't' && (c3 == 'f' || c3 == 'c')
 }
 
 // ExactCandidateNames 获取精确字体候选名称
@@ -243,31 +339,6 @@ func appendFontName(names []string, seen map[string]bool, name string) []string 
 // 返回: []string 精确字体候选名称
 func ExactCandidateNames(names ...string) []string {
 	return candidateNamesByLevel(MatchExact, names...)
-}
-
-// filePatterns 获取字体文件匹配模式
-// 入参: names 字体名称列表
-// 返回: []string 字体文件匹配模式
-func filePatterns(names ...string) []string {
-	names = expandPatternNames(names)
-	var result []string
-	seen := make(map[string]bool)
-	levels := matchLevels(names)
-	for level := MatchExact; level <= MatchFuzzy; level++ {
-		for _, name := range candidateNamesAtLevel(level, names, levels) {
-			result = appendPattern(result, seen, name+"*")
-		}
-		for i := range names {
-			for j, rule := range matchRules {
-				if levels[i*len(matchRules)+j] == level {
-					for _, item := range rule.Files {
-						result = appendPattern(result, seen, item)
-					}
-				}
-			}
-		}
-	}
-	return result
 }
 
 // SystemNames 获取系统字体名称
@@ -289,7 +360,8 @@ func SystemNames(names ...string) []string {
 func DefaultSystemNames() []string {
 	return []string{
 		"SimSun", "Microsoft YaHei", "SimHei", "KaiTi", "FangSong",
-		"Noto Sans CJK SC", "Source Han Sans SC", "Arial", "Segoe UI", "Times New Roman",
+		"Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Zen Hei",
+		"Arial", "Segoe UI", "Times New Roman", "Liberation Sans", "DejaVu Sans",
 	}
 }
 
@@ -318,14 +390,13 @@ func NoSyntheticBold(names ...string) bool {
 func AppendFileNames(candidates []FileCandidate, index int, faces [][]string) []FileCandidate {
 	file := candidates[index]
 	replaced := false
-	for face, names := range faces {
-		file.Face = face
-		file.names = make([]string, len(names))
-		for i, name := range names {
-			file.names[i] = NormalizeName(name)
-		}
-		for _, name := range file.names {
+	for faceIdx, names := range faces {
+		file.Face = faceIdx
+		cf := newCandidateFace(names)
+		file.face = cf
+		for _, name := range cf.names {
 			file.normalized = name
+			file.normMask = strCharMask(name)
 			if !replaced {
 				candidates[index] = file
 				replaced = true
@@ -362,7 +433,22 @@ func BuildFileIndex(candidates []FileCandidate) *FileIndex {
 	byName := make(map[string][]int, len(candidates))
 	byLowerBase := make(map[string][]int, len(candidates))
 	byPrefix := make(map[string][]int, len(candidates))
-	for i, file := range candidates {
+	faceSlots := make([]int, len(candidates))
+	faceIDs := make(map[*candidateFace]int, len(candidates))
+	faceCount := 0
+	for i := range candidates {
+		file := &candidates[i]
+		if file.face != nil {
+			slot, ok := faceIDs[file.face]
+			if !ok {
+				slot = faceCount
+				faceCount++
+				faceIDs[file.face] = slot
+			}
+			faceSlots[i] = slot
+		} else {
+			faceSlots[i] = -1
+		}
 		if file.normalized != "" {
 			byName[file.normalized] = append(byName[file.normalized], i)
 			if len(file.normalized) >= 2 {
@@ -383,12 +469,19 @@ func BuildFileIndex(candidates []FileCandidate) *FileIndex {
 			byLowerBase[file.lowerBase] = append(byLowerBase[file.lowerBase], i)
 		}
 	}
-	return &FileIndex{candidates: candidates, byName: byName, byLowerBase: byLowerBase, byPrefix: byPrefix}
+	return &FileIndex{
+		candidates:  candidates,
+		byName:      byName,
+		byLowerBase: byLowerBase,
+		byPrefix:    byPrefix,
+		faceSlots:   faceSlots,
+		faceCount:   faceCount,
+	}
 }
 
 // ProbePaths 基于文件名倒排索引按规范名映射定位最可能命中的少量候选路径，不触盘读取文件内容
 // 入参: names 请求字体名称, bold 是否粗体, italic 是否斜体, limit 最大候选路径数
-// 返回: []string 按样式与名称优先级排序的去重路径列表
+// 返回: []string 按层级、样式与名称优先级排序的去重路径列表
 func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) []string {
 	if idx == nil || len(idx.candidates) == 0 || len(names) == 0 {
 		return nil
@@ -402,36 +495,40 @@ func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) [
 	}
 	type scoredPath struct {
 		name      string
+		tier      int
 		styleRank int
 		priority  int
 	}
 	var scored []scoredPath
 	seen := make(map[string]int, 8)
-	addCandidate := func(pos int, matcher patternMatcher, priority int) {
-		file := idx.candidates[pos]
-		key := strings.ToLower(file.Name)
+	addCandidate := func(pos int, matcher *patternMatcher, tier, priority int) {
+		file := &idx.candidates[pos]
+		key := file.fold
 		sr := fileStyleRank(matcher.styleSuffixNormalized(matcher.candidateName(file)), wantBold, wantItalic)
 		if existing, ok := seen[key]; ok {
-			if sr < scored[existing].styleRank || (sr == scored[existing].styleRank && priority < scored[existing].priority) {
-				scored[existing].styleRank = sr
-				scored[existing].priority = priority
+			cur := &scored[existing]
+			if tier < cur.tier || (tier == cur.tier && (sr < cur.styleRank || (sr == cur.styleRank && priority < cur.priority))) {
+				cur.tier = tier
+				cur.styleRank = sr
+				cur.priority = priority
 			}
 			return
 		}
 		seen[key] = len(scored)
-		scored = append(scored, scoredPath{name: file.Name, styleRank: sr, priority: priority})
+		scored = append(scored, scoredPath{name: file.Name, tier: tier, styleRank: sr, priority: priority})
 	}
-	addStem := func(stem string, priority int) {
+	addStem := func(stem string, tier, priority int) {
 		if stem == "" {
 			return
 		}
-		matcher := patternMatcher{stem: stem, priority: priority}
+		matcher := patternMatcher{stem: stem, stemMask: strCharMask(stem), priority: priority, tier: tier}
+		setFirstByteBit(&matcher.stemFirst, stem)
 		for _, pos := range idx.byName[stem] {
-			addCandidate(pos, matcher, priority)
+			addCandidate(pos, &matcher, tier, priority)
 		}
 		for _, suffix := range knownStyleSuffixes {
 			for _, pos := range idx.byName[stem+suffix] {
-				addCandidate(pos, matcher, priority)
+				addCandidate(pos, &matcher, tier, priority)
 			}
 		}
 	}
@@ -442,37 +539,38 @@ func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) [
 		basePriority := (i - len(names)) * 4
 		base, _, _ := SplitNameStyle(name)
 		origNorm := NormalizeName(name)
-		addStem(origNorm, basePriority)
+		addStem(origNorm, 0, basePriority)
 		for _, variant := range styleNameVariants(base, wantBold, wantItalic) {
 			if variant != origNorm {
-				addStem(variant, basePriority+1)
+				addStem(variant, 0, basePriority+1)
 			}
 		}
 		if baseNorm := NormalizeName(base); baseNorm != "" && baseNorm != origNorm {
-			addStem(baseNorm, basePriority+2)
+			addStem(baseNorm, 0, basePriority+2)
 		}
 		for _, alias := range qualifiedNames(name) {
-			addStem(NormalizeName(alias), basePriority+3)
+			addStem(NormalizeName(alias), 0, basePriority+3)
 		}
 	}
-	for pIdx, pattern := range filePatterns(names...) {
-		matcher := newPatternMatcher(pattern)
+	for pIdx, spec := range filePatternSpecs(names, true) {
+		matcher := cachedPatternMatcher(spec.pattern)
 		matcher.priority = pIdx
+		matcher.tier = spec.tier
 		if !strings.ContainsAny(matcher.lowerPattern, "*?[") {
 			for _, pos := range idx.byLowerBase[matcher.lowerPattern] {
-				addCandidate(pos, matcher, pIdx)
+				addCandidate(pos, &matcher, spec.tier, pIdx)
 			}
 		}
 		if matcher.stem != "" {
-			addStem(matcher.stem, pIdx)
+			addStem(matcher.stem, spec.tier, pIdx)
 			for _, alias := range matcher.aliases {
-				addStem(alias, pIdx)
+				addStem(alias, spec.tier, pIdx)
 			}
 			if len(matcher.stem) >= 2 {
 				for _, pos := range idx.byPrefix[matcher.stem[:2]] {
-					file := idx.candidates[pos]
-					if rank := matcher.rankCandidate(file); rank == MatchExact || rank == MatchPartial {
-						addCandidate(pos, matcher, pIdx+rank*16)
+					file := &idx.candidates[pos]
+					if rank, _ := matcher.rankAndName(file, nil, -1); rank == MatchExact || rank == MatchPartial {
+						addCandidate(pos, &matcher, spec.tier, pIdx+rank*16)
 					}
 				}
 			}
@@ -482,6 +580,9 @@ func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) [
 		return nil
 	}
 	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].tier != scored[j].tier {
+			return scored[i].tier < scored[j].tier
+		}
 		if scored[i].styleRank != scored[j].styleRank {
 			return scored[i].styleRank < scored[j].styleRank
 		}
@@ -520,121 +621,6 @@ func FileMatches(candidates []FileCandidate, names []string, bold, italic bool) 
 	return matchFileCandidates(candidates, nil, names, bold, italic)
 }
 
-// matchFileCandidates 执行字体文件候选匹配，提供倒排表时精确匹配走哈希索引
-// 入参: candidates 字体候选, index 可选倒排索引, names 字体名称, bold 是否粗体, italic 是否斜体
-// 返回: []FileMatch 按优先级排列的字体匹配
-func matchFileCandidates(candidates []FileCandidate, index *FileIndex, names []string, bold, italic bool) []FileMatch {
-	var byName map[string][]int
-	var byLowerBase map[string][]int
-	if index != nil {
-		byName = index.byName
-		byLowerBase = index.byLowerBase
-	}
-	matches := make([]FileMatch, 0, min(len(candidates), 32))
-	seen := make(map[fileKey]int, min(len(candidates), 32))
-	if len(names) == 0 {
-		for _, name := range DefaultSystemNames() {
-			matches = append(matches, matchFileCandidates(candidates, index, []string{name}, bold, italic)...)
-		}
-		sort.SliceStable(matches, func(i, j int) bool {
-			return matches[i].Rank < matches[j].Rank
-		})
-		unique := matches[:0]
-		for _, match := range matches {
-			key := fileKey{strings.ToLower(match.Name), match.Face}
-			if _, ok := seen[key]; !ok {
-				seen[key] = len(unique)
-				unique = append(unique, match)
-			}
-		}
-		return unique
-	}
-	wantBold, wantItalic := bold, italic
-	for _, name := range names {
-		if _, nameBold, nameItalic := SplitNameStyle(name); nameBold || nameItalic {
-			wantBold = wantBold || nameBold
-			wantItalic = wantItalic || nameItalic
-		}
-	}
-	var hitBuf [16]int
-	for i, name := range names {
-		if name == "" {
-			continue
-		}
-		basePriority := (i - len(names)) * 4
-		base, _, _ := SplitNameStyle(name)
-		origNorm := NormalizeName(name)
-		matchExact := func(stem string, priority int) {
-			if stem == "" {
-				return
-			}
-			matcher := patternMatcher{stem: stem, priority: priority}
-			if byName != nil {
-				hits := hitBuf[:0]
-				if list := byName[stem]; len(list) > 0 {
-					hits = append(hits, list...)
-				}
-				for _, suffix := range knownStyleSuffixes {
-					if list := byName[stem+suffix]; len(list) > 0 {
-						hits = append(hits, list...)
-					}
-				}
-				if len(hits) == 0 {
-					return
-				}
-				if len(hits) > 1 {
-					slices.Sort(hits)
-				}
-				prev := -1
-				for _, pos := range hits {
-					if pos == prev {
-						continue
-					}
-					prev = pos
-					file := candidates[pos]
-					if rank := matcher.rankCandidate(file); rank == MatchExact {
-						appendFileMatch(&matches, seen, matcher, file, rank, wantBold, wantItalic)
-					}
-				}
-				return
-			}
-			for _, file := range candidates {
-				if rank := matcher.rankCandidate(file); rank == MatchExact {
-					appendFileMatch(&matches, seen, matcher, file, rank, wantBold, wantItalic)
-				}
-			}
-		}
-		matchExact(origNorm, basePriority)
-		for _, variant := range styleNameVariants(base, wantBold, wantItalic) {
-			if variant != origNorm {
-				matchExact(variant, basePriority+1)
-			}
-		}
-		if baseNorm := NormalizeName(base); baseNorm != "" && baseNorm != origNorm {
-			matchExact(baseNorm, basePriority+2)
-		}
-		for _, alias := range qualifiedNames(name) {
-			matchExact(NormalizeName(alias), basePriority+3)
-		}
-	}
-	for _, matcher := range newPatternMatchers(filePatterns(names...)) {
-		if matcher.stem == "" && byLowerBase != nil && !strings.ContainsAny(matcher.lowerPattern, "*?[") {
-			for _, pos := range byLowerBase[matcher.lowerPattern] {
-				file := candidates[pos]
-				rank := matcher.rankCandidate(file)
-				appendFileMatch(&matches, seen, matcher, file, rank, wantBold, wantItalic)
-			}
-			continue
-		}
-		for _, file := range candidates {
-			rank := matcher.rankCandidate(file)
-			appendFileMatch(&matches, seen, matcher, file, rank, wantBold, wantItalic)
-		}
-	}
-	sortFileMatches(matches)
-	return matches
-}
-
 // FileCandidates 筛选字体文件候选
 // 入参: names 文件名列表, base 文件名提取函数
 // 返回: []FileCandidate 字体文件候选列表
@@ -643,7 +629,8 @@ func FileCandidates(names []string, base func(string) string) []FileCandidate {
 	for _, name := range names {
 		if IsFontFileName(name) {
 			baseName := base(name)
-			normalized := NormalizeName(strings.TrimSuffix(baseName, path.Ext(baseName)))
+			normalized := NormalizeName(baseName)
+			mask := strCharMask(normalized)
 			files = append(files, FileCandidate{
 				Name:       name,
 				base:       baseName,
@@ -651,6 +638,8 @@ func FileCandidates(names []string, base func(string) string) []FileCandidate {
 				filename:   normalized,
 				normalized: normalized,
 				fold:       strings.ToLower(name),
+				normMask:   mask,
+				fileMask:   mask,
 			})
 		}
 	}
@@ -673,7 +662,384 @@ func FileMatchNames(matches []FileMatch) []string {
 	return names
 }
 
-// newPatternMatcher 创建字体文件匹配器
+// asciiLower 将ASCII大写字母转为小写
+// 入参: c ASCII字节
+// 返回: byte 小写字节
+func asciiLower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// normalizeASCIIFontName 零额外中间分配地规范化纯ASCII字体名称
+// 入参: name 纯ASCII字体名称
+// 返回: string 规范化后的名称
+func normalizeASCIIFontName(name string) string {
+	start, end := 0, len(name)
+	for start < end && (name[start] == ' ' || name[start] == '\t' || name[start] == '\n' || name[start] == '\r' || name[start] == '\v' || name[start] == '\f') {
+		start++
+	}
+	for end > start && (name[end-1] == ' ' || name[end-1] == '\t' || name[end-1] == '\n' || name[end-1] == '\r' || name[end-1] == '\v' || name[end-1] == '\f') {
+		end--
+	}
+	if start == end {
+		return "."
+	}
+	s := name[start:end]
+	lastSep := -1
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' || s[i] == '\\' {
+			lastSep = i
+			break
+		}
+	}
+	if lastSep == len(s)-1 {
+		for len(s) > 0 && (s[len(s)-1] == '/' || s[len(s)-1] == '\\') {
+			s = s[:len(s)-1]
+		}
+		if len(s) == 0 {
+			return "/"
+		}
+		lastSep = -1
+		for i := len(s) - 1; i >= 0; i-- {
+			if s[i] == '/' || s[i] == '\\' {
+				lastSep = i
+				break
+			}
+		}
+	}
+	if lastSep >= 0 {
+		s = s[lastSep+1:]
+	}
+	if IsFontFileName(s) {
+		s = s[:len(s)-4]
+	}
+	clean := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || c == ' ' || c == '-' || c == '_' || c == ',' || c == '(' || c == ')' || c == '\t' || c == '\n' || c == '\r' {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var stackBuf [64]byte
+	var dst []byte
+	if len(s) <= len(stackBuf) {
+		dst = stackBuf[:0]
+	} else {
+		dst = make([]byte, 0, len(s))
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '-' || c == '_' || c == ',' || c == '(' || c == ')' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			continue
+		}
+		dst = append(dst, asciiLower(c))
+	}
+	return string(dst)
+}
+
+// setFirstByteBit 将非空字符串的首字节登记到256位掩码中
+// 入参: mask 256位掩码指针, s 待登记字符串
+func setFirstByteBit(mask *[4]uint64, s string) {
+	if s == "" {
+		return
+	}
+	b := s[0]
+	mask[b>>6] |= 1 << (b & 63)
+}
+
+// masksOverlap 判断两个256位首字节掩码是否存在交集
+// 入参: a 掩码A, b 掩码B
+// 返回: bool 是否存在交集
+func masksOverlap(a, b [4]uint64) bool {
+	return (a[0]&b[0])|(a[1]&b[1])|(a[2]&b[2])|(a[3]&b[3]) != 0
+}
+
+// strCharMask 计算字符串所含字节的64位集合掩码，用于O(1)排除不可能的子串匹配
+// 入参: s 目标字符串
+// 返回: uint64 64位字节集合掩码
+func strCharMask(s string) uint64 {
+	var mask uint64
+	for i := 0; i < len(s); i++ {
+		mask |= 1 << (s[i] & 63)
+	}
+	return mask
+}
+
+// newCandidateFace 规范化、去重并构建同字面共享名称集合及首字节位图
+// 入参: names 原始内部名称列表
+// 返回: *candidateFace 共享字面名称集合
+func newCandidateFace(names []string) *candidateFace {
+	cf := &candidateFace{names: make([]string, 0, len(names))}
+	for _, name := range names {
+		norm := NormalizeName(name)
+		if !slices.Contains(cf.names, norm) {
+			cf.names = append(cf.names, norm)
+			setFirstByteBit(&cf.firstBytes, norm)
+		}
+	}
+	return cf
+}
+
+// appendFontName 追加字体名称
+// 入参: names 字体名称列表, seen 去重映射, name 字体名称
+// 返回: []string 字体名称列表
+func appendFontName(names []string, seen map[string]bool, name string) []string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return names
+	}
+	key := NormalizeName(name)
+	if key == "" || seen[key] {
+		return names
+	}
+	seen[key] = true
+	return append(names, name)
+}
+
+// filePatternSpecs 获取带优先级层级的字体文件匹配模式列表
+// 入参: names 字体名称列表, includeFallback 是否追加跨平台替代文件模式
+// 返回: []patternSpec 字体文件匹配模式与层级
+func filePatternSpecs(names []string, includeFallback bool) []patternSpec {
+	names = expandPatternNames(names)
+	var result []patternSpec
+	var fallbacks []patternSpec
+	seen := make(map[string]bool, len(names)*4)
+	levels := matchLevels(names)
+	addSpec := func(dst *[]patternSpec, pattern string, tier int) {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			return
+		}
+		key := strings.ToLower(pattern)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		*dst = append(*dst, patternSpec{pattern: pattern, tier: tier})
+	}
+	for level := MatchExact; level <= MatchFuzzy; level++ {
+		for _, name := range candidateNamesAtLevel(level, names, levels) {
+			addSpec(&result, name+"*", 0)
+		}
+		for i := range names {
+			for j, rule := range matchRules {
+				if levels[i*len(matchRules)+j] == level {
+					for _, item := range rule.Files {
+						addSpec(&result, item, 0)
+					}
+					if includeFallback {
+						for _, item := range rule.FallbackFiles {
+							addSpec(&fallbacks, item, 1)
+						}
+					}
+				}
+			}
+		}
+	}
+	return append(result, fallbacks...)
+}
+
+// matchFileCandidates 执行字体文件候选匹配，提供倒排表时精确匹配走哈希索引并缓存同字面名称判定
+// 入参: candidates 字体候选, index 可选倒排索引, names 字体名称, bold 是否粗体, italic 是否斜体
+// 返回: []FileMatch 按优先级排列的字体匹配
+func matchFileCandidates(candidates []FileCandidate, index *FileIndex, names []string, bold, italic bool) []FileMatch {
+	return matchFileCandidatesWithFallback(candidates, index, names, bold, italic, false)
+}
+
+// matchFileCandidatesWithFallback 执行字体文件候选匹配，可按需启用跨平台替代文件模式
+// 入参: candidates 字体候选, index 可选倒排索引, names 字体名称, bold 是否粗体, italic 是否斜体, includeFallback 是否允许跨平台替代文件匹配
+// 返回: []FileMatch 按优先级排列的字体匹配
+func matchFileCandidatesWithFallback(candidates []FileCandidate, index *FileIndex, names []string, bold, italic, includeFallback bool) []FileMatch {
+	var byName map[string][]int
+	var byLowerBase map[string][]int
+	var faceSlots []int
+	faceCount := 0
+	if index != nil {
+		byName = index.byName
+		byLowerBase = index.byLowerBase
+		faceSlots = index.faceSlots
+		faceCount = index.faceCount
+	}
+	matches := make([]FileMatch, 0, min(len(candidates), 32))
+	seen := make(map[fileKey]int, min(len(candidates), 32))
+	if len(names) == 0 {
+		for _, name := range DefaultSystemNames() {
+			matches = append(matches, matchFileCandidatesWithFallback(candidates, index, []string{name}, bold, italic, includeFallback)...)
+		}
+		sort.SliceStable(matches, func(i, j int) bool {
+			return matches[i].Rank < matches[j].Rank
+		})
+		unique := matches[:0]
+		for _, match := range matches {
+			key := fileKey{strings.ToLower(match.Name), match.Face}
+			if _, ok := seen[key]; !ok {
+				seen[key] = len(unique)
+				unique = append(unique, match)
+			}
+		}
+		return unique
+	}
+	wantBold, wantItalic := bold, italic
+	for _, name := range names {
+		if _, nameBold, nameItalic := SplitNameStyle(name); nameBold || nameItalic {
+			wantBold = wantBold || nameBold
+			wantItalic = wantItalic || nameItalic
+		}
+	}
+	var hitBuf [16]int
+	var faceCacheStack [256]uint8
+	var faceCache []uint8
+	if faceCount > 0 {
+		if faceCount <= len(faceCacheStack) {
+			faceCache = faceCacheStack[:faceCount]
+		} else {
+			faceCache = make([]uint8, faceCount)
+		}
+	}
+	for i, name := range names {
+		if name == "" {
+			continue
+		}
+		basePriority := (i - len(names)) * 4
+		base, _, _ := SplitNameStyle(name)
+		origNorm := NormalizeName(name)
+		matchExact := func(stem string, priority int) {
+			if stem == "" {
+				return
+			}
+			matcher := patternMatcher{stem: stem, stemMask: strCharMask(stem), priority: priority}
+			setFirstByteBit(&matcher.stemFirst, stem)
+			if byName != nil {
+				hits := hitBuf[:0]
+				if list := byName[stem]; len(list) > 0 {
+					hits = append(hits, list...)
+				}
+				for _, suffix := range knownStyleSuffixes {
+					if list := byName[stem+suffix]; len(list) > 0 {
+						hits = append(hits, list...)
+					}
+				}
+				if len(hits) == 0 {
+					return
+				}
+				if len(hits) > 1 {
+					slices.Sort(hits)
+				}
+				prev := -1
+				for _, pos := range hits {
+					if pos == prev {
+						continue
+					}
+					prev = pos
+					file := &candidates[pos]
+					if rank, candName := matcher.rankAndName(file, nil, -1); rank == MatchExact {
+						appendFileMatch(&matches, seen, &matcher, file, rank, candName, wantBold, wantItalic)
+					}
+				}
+				return
+			}
+			for j := range candidates {
+				file := &candidates[j]
+				if rank, candName := matcher.rankAndName(file, nil, -1); rank == MatchExact {
+					appendFileMatch(&matches, seen, &matcher, file, rank, candName, wantBold, wantItalic)
+				}
+			}
+		}
+		matchExact(origNorm, basePriority)
+		for _, variant := range styleNameVariants(base, wantBold, wantItalic) {
+			if variant != origNorm {
+				matchExact(variant, basePriority+1)
+			}
+		}
+		if baseNorm := NormalizeName(base); baseNorm != "" && baseNorm != origNorm {
+			matchExact(baseNorm, basePriority+2)
+		}
+		for _, alias := range qualifiedNames(name) {
+			matchExact(NormalizeName(alias), basePriority+3)
+		}
+	}
+	specs := filePatternSpecs(names, includeFallback)
+	scannedStems := make(map[string]bool, len(specs))
+	for priority, spec := range specs {
+		matcher := cachedPatternMatcher(spec.pattern)
+		matcher.priority = priority
+		matcher.tier = spec.tier
+		if matcher.stem == "" && byLowerBase != nil && !strings.ContainsAny(matcher.lowerPattern, "*?[") {
+			for _, pos := range byLowerBase[matcher.lowerPattern] {
+				file := &candidates[pos]
+				rank, candName := matcher.rankAndName(file, nil, -1)
+				appendFileMatch(&matches, seen, &matcher, file, rank, candName, wantBold, wantItalic)
+			}
+			continue
+		}
+		if matcher.stem != "" && scannedStems[matcher.stem] {
+			if byLowerBase != nil && !strings.ContainsAny(matcher.lowerPattern, "*?[") {
+				for _, pos := range byLowerBase[matcher.lowerPattern] {
+					file := &candidates[pos]
+					appendFileMatch(&matches, seen, &matcher, file, MatchFuzzy, file.filename, wantBold, wantItalic)
+				}
+				continue
+			}
+			for j := range candidates {
+				file := &candidates[j]
+				if matcher.matchGlob(file.base, file.lowerBase) {
+					appendFileMatch(&matches, seen, &matcher, file, MatchFuzzy, file.filename, wantBold, wantItalic)
+				}
+			}
+			continue
+		}
+		if matcher.stem != "" {
+			scannedStems[matcher.stem] = true
+			for _, alias := range matcher.aliases {
+				scannedStems[alias] = true
+			}
+		}
+		if len(faceCache) > 0 {
+			clear(faceCache)
+		}
+		for j := range candidates {
+			file := &candidates[j]
+			slot := -1
+			if faceSlots != nil {
+				slot = faceSlots[j]
+			}
+			rank, candName := matcher.rankAndName(file, faceCache, slot)
+			if rank != MatchNone {
+				appendFileMatch(&matches, seen, &matcher, file, rank, candName, wantBold, wantItalic)
+			}
+		}
+	}
+	sortFileMatches(matches)
+	return matches
+}
+
+// cachedPatternMatcher 从进程级只读缓存获取预构建的字体文件匹配器
+// 入参: pattern 匹配模式
+// 返回: patternMatcher 预构建匹配器副本
+func cachedPatternMatcher(pattern string) patternMatcher {
+	patternMatcherCacheMu.RLock()
+	cached, ok := patternMatcherCache[pattern]
+	patternMatcherCacheMu.RUnlock()
+	if ok {
+		return cached
+	}
+	matcher := newPatternMatcher(pattern)
+	patternMatcherCacheMu.Lock()
+	if len(patternMatcherCache) >= patternMatcherCacheLimit {
+		clear(patternMatcherCache)
+	}
+	patternMatcherCache[pattern] = matcher
+	patternMatcherCacheMu.Unlock()
+	return matcher
+}
+
+// newPatternMatcher 创建字体文件匹配器并预计算首字节位图、字符集掩码与简单通配符前后缀
 // 入参: pattern 匹配模式
 // 返回: patternMatcher 字体文件匹配器
 func newPatternMatcher(pattern string) patternMatcher {
@@ -683,11 +1049,29 @@ func newPatternMatcher(pattern string) patternMatcher {
 		stem:         patternStem(pattern),
 	}
 	if matcher.stem != "" {
+		setFirstByteBit(&matcher.stemFirst, matcher.stem)
+		matcher.stemMask = strCharMask(matcher.stem)
 		for _, alias := range ExactCandidateNames(matcher.stem) {
 			alias = NormalizeName(alias)
-			if alias != "" {
+			if alias != "" && alias != matcher.stem && !slices.Contains(matcher.aliases, alias) {
 				matcher.aliases = append(matcher.aliases, alias)
+				matcher.aliasMasks = append(matcher.aliasMasks, strCharMask(alias))
+				setFirstByteBit(&matcher.stemFirst, alias)
 			}
+		}
+	}
+	if pattern != "" && !strings.ContainsAny(pattern, "?[\\") {
+		if idx := strings.IndexByte(pattern, '*'); idx < 0 {
+			matcher.simpleGlob = true
+			matcher.globPrefix = pattern
+			matcher.lowerPrefix = matcher.lowerPattern
+		} else if strings.IndexByte(pattern[idx+1:], '*') < 0 {
+			matcher.simpleGlob = true
+			matcher.globPrefix = pattern[:idx]
+			matcher.globSuffix = pattern[idx+1:]
+			lIdx := strings.IndexByte(matcher.lowerPattern, '*')
+			matcher.lowerPrefix = matcher.lowerPattern[:lIdx]
+			matcher.lowerSuffix = matcher.lowerPattern[lIdx+1:]
 		}
 	}
 	return matcher
@@ -780,7 +1164,7 @@ func candidateNamesByLevel(maxLevel int, names ...string) []string {
 func patternStem(pattern string) string {
 	stem := strings.TrimSuffix(pattern, "*")
 	if IsFontFileName(stem) {
-		stem = strings.TrimSuffix(stem, path.Ext(stem))
+		stem = stem[:len(stem)-4]
 	}
 	if index := strings.IndexAny(stem, "*?["); index >= 0 {
 		stem = stem[:index]
@@ -849,44 +1233,15 @@ func ruleMatchLevel(rule matchRule, name string) int {
 	return level
 }
 
-// appendPattern 追加字体文件匹配模式
-// 入参: patterns 匹配模式列表, seen 去重映射, pattern 匹配模式
-// 返回: []string 匹配模式列表
-func appendPattern(patterns []string, seen map[string]bool, pattern string) []string {
-	pattern = strings.TrimSpace(pattern)
-	if pattern == "" {
-		return patterns
-	}
-	key := strings.ToLower(pattern)
-	if seen[key] {
-		return patterns
-	}
-	seen[key] = true
-	return append(patterns, pattern)
-}
-
-// newPatternMatchers 创建字体文件匹配器列表
-// 入参: patterns 匹配模式列表
-// 返回: []patternMatcher 字体文件匹配器列表
-func newPatternMatchers(patterns []string) []patternMatcher {
-	matchers := make([]patternMatcher, 0, len(patterns))
-	for priority, pattern := range patterns {
-		matcher := newPatternMatcher(pattern)
-		matcher.priority = priority
-		matchers = append(matchers, matcher)
-	}
-	return matchers
-}
-
 // appendFileMatch 追加字体文件匹配结果
-// 入参: matches 匹配结果, seen 已匹配文件, matcher 匹配器, file 字体文件候选, rank 匹配等级, bold 是否粗体, italic 是否斜体
-func appendFileMatch(matches *[]FileMatch, seen map[fileKey]int, matcher patternMatcher, file FileCandidate, rank int, bold, italic bool) {
+// 入参: matches 匹配结果, seen 已匹配文件, matcher 匹配器, file 字体文件候选, rank 匹配等级, candName 匹配使用的规范名, bold 是否粗体, italic 是否斜体
+func appendFileMatch(matches *[]FileMatch, seen map[fileKey]int, matcher *patternMatcher, file *FileCandidate, rank int, candName string, bold, italic bool) {
 	if rank == MatchNone {
 		return
 	}
-	suffix := matcher.styleSuffixNormalized(matcher.candidateName(file))
+	suffix := matcher.styleSuffixNormalized(candName)
 	if rank == MatchFuzzy {
-		suffix = matcher.styleSuffixNormalized(NormalizeName(file.base))
+		suffix = matcher.styleSuffixNormalized(file.filename)
 	}
 	next := FileMatch{
 		Name:      file.Name,
@@ -1133,91 +1488,153 @@ func expandPatternNames(names []string) []string {
 	return expanded
 }
 
-// rankCandidate 获取字体文件候选匹配等级
-// 入参: file 字体文件候选
+// matchGlob 检查文件名是否匹配通配符模式，简单单星号模式走零分配前后缀快路
+// 入参: base 原始文件名, lowerBase 小写文件名
+// 返回: bool 是否匹配
+func (m *patternMatcher) matchGlob(base, lowerBase string) bool {
+	if m.pattern == "" {
+		return false
+	}
+	if m.simpleGlob {
+		if m.globSuffix == "" {
+			if m.globPrefix == m.pattern {
+				if base == m.globPrefix || lowerBase == m.lowerPrefix {
+					return true
+				}
+				return false
+			}
+			return strings.HasPrefix(base, m.globPrefix) || strings.HasPrefix(lowerBase, m.lowerPrefix)
+		}
+		if len(base) >= len(m.globPrefix)+len(m.globSuffix) && strings.HasPrefix(base, m.globPrefix) && strings.HasSuffix(base, m.globSuffix) {
+			return true
+		}
+		return len(lowerBase) >= len(m.lowerPrefix)+len(m.lowerSuffix) && strings.HasPrefix(lowerBase, m.lowerPrefix) && strings.HasSuffix(lowerBase, m.lowerSuffix)
+	}
+	if exactPath, _ := path.Match(m.pattern, base); exactPath {
+		return true
+	}
+	lowerPath, _ := path.Match(m.lowerPattern, lowerBase)
+	return lowerPath
+}
+
+// rankName 仅依据单个规范化名称与字符集掩码单遍计算匹配等级
+// 入参: name 规范化字体名称, nameMask 名称字符集掩码
 // 返回: int 匹配等级
-func (m patternMatcher) rankCandidate(file FileCandidate) int {
-	if m.stem == "" {
-		if exactPath, _ := path.Match(m.pattern, file.base); exactPath {
-			return MatchFuzzy
+func (m *patternMatcher) rankName(name string, nameMask uint64) int {
+	best := MatchNone
+	if nameMask&m.stemMask == m.stemMask {
+		if name == m.stem {
+			return MatchExact
 		}
-		if lowerPath, _ := path.Match(m.lowerPattern, file.lowerBase); lowerPath {
-			return MatchFuzzy
+		if strings.HasPrefix(name, m.stem) {
+			if fileKnownStyleSuffix(name[len(m.stem):]) {
+				return MatchExact
+			}
+			best = MatchPartial
+		} else if strings.Contains(name, m.stem) {
+			best = MatchFuzzy
 		}
-		return MatchNone
 	}
-	name := m.candidateName(file)
-	if name == m.stem {
-		return MatchExact
-	}
-	for _, alias := range m.aliases {
+	for i, alias := range m.aliases {
+		if nameMask&m.aliasMasks[i] != m.aliasMasks[i] {
+			continue
+		}
 		if name == alias {
 			return MatchExact
 		}
-	}
-	if fileKnownStyleSuffix(m.styleSuffixNormalized(name)) {
-		return MatchExact
-	}
-	if strings.HasPrefix(name, m.stem) {
-		return MatchPartial
-	}
-	for _, alias := range m.aliases {
 		if strings.HasPrefix(name, alias) {
-			return MatchPartial
+			if fileKnownStyleSuffix(name[len(alias):]) {
+				return MatchExact
+			}
+			best = MatchPartial
+		} else if best == MatchNone && strings.Contains(name, alias) {
+			best = MatchFuzzy
 		}
 	}
-	if strings.Contains(name, m.stem) {
-		return MatchFuzzy
-	}
-	for _, alias := range m.aliases {
-		if strings.Contains(name, alias) {
-			return MatchFuzzy
+	return best
+}
+
+// rankAndName 计算候选字体匹配等级并同步返回所用规范名称，利用首字节位图、字符集掩码与同字面缓存消除重复扫描
+// 入参: file 字体文件候选, faceCache 可选同字面命中状态缓存(0未知/1命中/2未命中), faceSlot 字面缓存槽位
+// 返回: int 匹配等级, string 匹配所用规范名
+func (m *patternMatcher) rankAndName(file *FileCandidate, faceCache []uint8, faceSlot int) (int, string) {
+	if m.stem == "" {
+		if m.matchGlob(file.base, file.lowerBase) {
+			return MatchFuzzy, ""
 		}
+		return MatchNone, ""
 	}
-	if m.pattern != "" {
-		if exactPath, _ := path.Match(m.pattern, file.base); exactPath {
-			return MatchFuzzy
-		}
-		if lowerPath, _ := path.Match(m.lowerPattern, file.lowerBase); lowerPath {
-			return MatchFuzzy
-		}
+	name, nameMask := m.candidateNameAndMask(file, faceCache, faceSlot)
+	if rank := m.rankName(name, nameMask); rank != MatchNone {
+		return rank, name
 	}
-	return MatchNone
+	if m.matchGlob(file.base, file.lowerBase) {
+		return MatchFuzzy, name
+	}
+	return MatchNone, name
 }
 
 // candidateName 保留同族内部名称的区分，只有无关联时使用调用方文件别名
 // 入参: file 字体文件候选
 // 返回: string 用于统一匹配名称与样式的规范名称
-func (m patternMatcher) candidateName(file FileCandidate) string {
-	if len(file.names) == 0 || file.base == "" || m.stem == "" {
-		return file.normalized
+func (m *patternMatcher) candidateName(file *FileCandidate) string {
+	name, _ := m.candidateNameAndMask(file, nil, -1)
+	return name
+}
+
+// candidateNameAndMask 结合首字节位图剪枝与字面状态缓存计算候选规范名称及其字符集掩码
+// 入参: file 字体文件候选, faceCache 可选字面状态缓存, faceSlot 槽位索引
+// 返回: string 规范化候选名称, uint64 对应字符集掩码
+func (m *patternMatcher) candidateNameAndMask(file *FileCandidate, faceCache []uint8, faceSlot int) (string, uint64) {
+	if file.face == nil || len(file.face.names) == 0 || file.base == "" || m.stem == "" || file.normalized == file.filename {
+		return file.normalized, file.normMask
 	}
-	for _, name := range file.names {
+	if !masksOverlap(file.face.firstBytes, m.stemFirst) {
+		return file.filename, file.fileMask
+	}
+	if faceSlot >= 0 && faceSlot < len(faceCache) {
+		if state := faceCache[faceSlot]; state != 0 {
+			if state == 1 {
+				return file.normalized, file.normMask
+			}
+			return file.filename, file.fileMask
+		}
+	}
+	for _, name := range file.face.names {
 		if strings.HasPrefix(name, m.stem) {
-			return file.normalized
+			if faceSlot >= 0 && faceSlot < len(faceCache) {
+				faceCache[faceSlot] = 1
+			}
+			return file.normalized, file.normMask
 		}
 		for _, alias := range m.aliases {
 			if strings.HasPrefix(name, alias) {
-				return file.normalized
+				if faceSlot >= 0 && faceSlot < len(faceCache) {
+					faceCache[faceSlot] = 1
+				}
+				return file.normalized, file.normMask
 			}
 		}
 	}
-	return file.filename
+	if faceSlot >= 0 && faceSlot < len(faceCache) {
+		faceCache[faceSlot] = 2
+	}
+	return file.filename, file.fileMask
 }
 
 // styleSuffixNormalized 获取规范字体名称的样式后缀
 // 入参: name 规范字体名称
 // 返回: string 样式后缀
-func (m patternMatcher) styleSuffixNormalized(name string) string {
+func (m *patternMatcher) styleSuffixNormalized(name string) string {
 	if m.stem == "" || name == "" {
 		return ""
 	}
 	if strings.HasPrefix(name, m.stem) {
-		return strings.TrimPrefix(name, m.stem)
+		return name[len(m.stem):]
 	}
 	for _, alias := range m.aliases {
 		if strings.HasPrefix(name, alias) {
-			return strings.TrimPrefix(name, alias)
+			return name[len(alias):]
 		}
 	}
 	return ""

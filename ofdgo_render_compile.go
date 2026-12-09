@@ -44,6 +44,14 @@ type semanticStyle struct {
 	localOptions StrokeOptions
 }
 
+// gfxClipLayer 表示压入gfxgo原生裁剪栈的单层精确路径、填充规则与可选轴对齐矩形标记
+type gfxClipLayer struct {
+	path   gfxgo.Path
+	rule   gfxgo.FillRule
+	isRect bool
+	rect   Box
+}
+
 // semanticCompiler 将公共页面语义编译为路径和原始图片，绘制、搜索和度量共享定位
 type semanticCompiler struct {
 	renderer                             *Renderer
@@ -288,14 +296,14 @@ func (c *semanticCompiler) DrawObject(object *GraphicObject, state RenderState) 
 	}
 	switch object.Type {
 	case "TextObject":
-		return c.textObject(object.TextObject, state)
+		return c.textObject(*object.TextObject, state)
 	case "PathObject":
 		if !c.textOnly {
-			return c.pathObject(object.PathObject, state)
+			return c.pathObject(*object.PathObject, state)
 		}
 	case "ImageObject":
 		if !c.textOnly {
-			return c.imageObject(object.ImageObject, state)
+			return c.imageObject(*object.ImageObject, state)
 		}
 	default:
 		return fmt.Errorf("unsupported graphic object %q", object.Type)
@@ -815,9 +823,29 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 	if err != nil {
 		return err
 	}
-	clip, err := c.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
-	if err != nil {
-		return err
+	var clip *GeometryPath
+	var patternClip *GeometryPath
+	if c.gfxRec != nil && !c.measure {
+		layers, clipBounds, hasClipBounds, clippedOut, clipErr := c.resolveGfxClipStack(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+		if clipErr != nil {
+			return clipErr
+		}
+		if clippedOut {
+			return nil
+		}
+		if len(layers) > 0 {
+			pushed := c.pushGfxClipStack(layers, nil)
+			defer c.popGfxClipStack(pushed)
+			if hasClipBounds {
+				rect := geometryRectangle(clipBounds)
+				patternClip = &rect
+			}
+		}
+	} else {
+		clip, err = c.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+		if err != nil {
+			return err
+		}
 	}
 	useGroup := !c.measure && shouldFill && shouldStroke && objAlpha < 255
 	styleObj := object
@@ -867,11 +895,19 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 		defer c.EndTransparencyGroup()
 	}
 	if shouldFill {
-		if err := c.fill(path, fillPaint, object.Rule == "Even-Odd", clip, shading, shading); err != nil {
+		fillClip := clip
+		if fillClip == nil && fillPaint.Kind == PaintPattern {
+			fillClip = patternClip
+		}
+		if err := c.fill(path, fillPaint, object.Rule == "Even-Odd", fillClip, shading, shading); err != nil {
 			return err
 		}
 	}
 	if shouldStroke {
+		strokeClip := clip
+		if strokeClip == nil && strokePaint.Kind == PaintPattern {
+			strokeClip = patternClip
+		}
 		if !matrixIsSimilarity(linear) && len(localPath) > 0 && paintVisible(strokePaint) {
 			outline, err := c.geometry.Stroke(localPath, style.localOptions)
 			if err != nil {
@@ -881,9 +917,9 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 			if err != nil {
 				return err
 			}
-			return c.fill(outline, strokePaint, false, clip, shading, shading)
+			return c.fill(outline, strokePaint, false, strokeClip, shading, shading)
 		}
-		return c.stroke(path, strokePaint, style.options, clip, shading, shading)
+		return c.stroke(path, strokePaint, style.options, strokeClip, shading, shading)
 	}
 	return nil
 }
@@ -900,6 +936,27 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	needText := !c.pattern && (c.textOnly || c.renderer.OnPageText != nil)
 	if !shouldFill && !shouldStroke && !needText {
 		return nil
+	}
+	useNativeClip := c.gfxRec != nil && !c.measure && !c.textOnly && !needText && (object.Clips != nil || state.Clip != nil)
+	var nativePatternClip *GeometryPath
+	if useNativeClip {
+		layers, clipBounds, hasClipBounds, clippedOut, clipErr := c.resolveGfxClipStack(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+		if clipErr != nil {
+			return clipErr
+		}
+		if clippedOut {
+			return nil
+		}
+		if len(layers) > 0 {
+			pushed := c.pushGfxClipStack(layers, nil)
+			defer c.popGfxClipStack(pushed)
+			if hasClipBounds {
+				rect := geometryRectangle(clipBounds)
+				nativePatternClip = &rect
+			}
+		}
+		object.Clips = nil
+		state.Clip = nil
 	}
 	if c.gfxRec != nil && !c.measure && !c.textOnly && !needText && shouldFill && !shouldStroke {
 		if objAlpha := fillAlphaByte(object.Alpha); objAlpha > 0 {
@@ -923,7 +980,7 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 						return nil
 					}
 					var clipPath gfxgo.Path
-					if directRun.clip != nil && len(*directRun.clip) > 0 {
+					if !useNativeClip && directRun.clip != nil && len(*directRun.clip) > 0 {
 						clipPath, err = geometryPathToGfxPath(c.geometry, *directRun.clip)
 						if err != nil {
 							return err
@@ -959,6 +1016,9 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	}
 	if positioned.Clip != nil && len(*positioned.Clip) == 0 {
 		return nil
+	}
+	if useNativeClip {
+		positioned.Clip = nil
 	}
 	if needText && positioned.Run.Text != "" {
 		c.text.Runs = append(c.text.Runs, positioned.Run)
@@ -1030,11 +1090,19 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	}
 	for _, glyph := range positioned.Glyphs {
 		if shouldFill {
-			if err := c.fill(glyph.Path, fill, false, positioned.Clip, shading, shading); err != nil {
+			fillClip := positioned.Clip
+			if fillClip == nil && fill.Kind == PaintPattern {
+				fillClip = nativePatternClip
+			}
+			if err := c.fill(glyph.Path, fill, false, fillClip, shading, shading); err != nil {
 				return err
 			}
 		}
 		if shouldStroke && len(glyph.Path) > 0 {
+			strokeClip := positioned.Clip
+			if strokeClip == nil && stroke.Kind == PaintPattern {
+				strokeClip = nativePatternClip
+			}
 			if nonUniform && paintVisible(stroke) {
 				localGlyph, err := c.geometry.Transform(glyph.Path, invLinear)
 				if err != nil {
@@ -1048,12 +1116,12 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 				if err != nil {
 					return err
 				}
-				if err := c.fill(outline, stroke, false, positioned.Clip, shading, shading); err != nil {
+				if err := c.fill(outline, stroke, false, strokeClip, shading, shading); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := c.stroke(glyph.Path, stroke, style.options, positioned.Clip, shading, shading); err != nil {
+			if err := c.stroke(glyph.Path, stroke, style.options, strokeClip, shading, shading); err != nil {
 				return err
 			}
 		}
@@ -1226,6 +1294,252 @@ func (c *semanticCompiler) shadingClip(path GeometryPath, paint Paint, matrix Ma
 		}
 	}
 	return c.geometry.Transform(local, view)
+}
+
+// resolveGfxClipStack 为gfxgo直录后端将父裁剪、对象边界与多层显式Clips拆解为原生裁剪栈，免去跨层平面布尔求交
+// 入参: clips 对象显式裁剪, boundary 对象边界, local 对象局部矩阵, state 继承状态
+// 返回: []gfxClipLayer 待压栈裁剪层, Box 已知裁剪包围盒交集, bool 是否存在有效包围盒, bool 是否已完全裁空, error 路径或嵌套深度错误
+func (c *semanticCompiler) resolveGfxClipStack(clips *Clips, boundary string, local Matrix, state RenderState) ([]gfxClipLayer, Box, bool, bool, error) {
+	var hasRect bool
+	var rectBox Box
+	var hasBounds bool
+	var clipBounds Box
+	var nonRect []gfxClipLayer
+	intersectBounds := func(b Box) bool {
+		if !hasBounds {
+			clipBounds = b
+			hasBounds = true
+			return b.W > 0 && b.H > 0
+		}
+		x0 := max(clipBounds.X, b.X)
+		y0 := max(clipBounds.Y, b.Y)
+		x1 := min(clipBounds.X+clipBounds.W, b.X+b.W)
+		y1 := min(clipBounds.Y+clipBounds.H, b.Y+b.H)
+		if x1 <= x0 || y1 <= y0 {
+			return false
+		}
+		clipBounds = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+		return true
+	}
+	addGeomPath := func(gp GeometryPath, rule gfxgo.FillRule) (bool, error) {
+		if len(gp) == 0 {
+			return true, nil
+		}
+		if rule == gfxgo.FillNonZero {
+			if rb, ok := geometryRectangleBounds(gp); ok {
+				if rb.W <= 0 || rb.H <= 0 {
+					return true, nil
+				}
+				if !hasRect {
+					rectBox = rb
+					hasRect = true
+				} else {
+					x0 := max(rectBox.X, rb.X)
+					y0 := max(rectBox.Y, rb.Y)
+					x1 := min(rectBox.X+rectBox.W, rb.X+rb.W)
+					y1 := min(rectBox.Y+rectBox.H, rb.Y+rb.H)
+					if x1 <= x0 || y1 <= y0 {
+						return true, nil
+					}
+					rectBox = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+				}
+				if !intersectBounds(rb) {
+					return true, nil
+				}
+				return false, nil
+			}
+		}
+		p, err := geometryPathToGfxPath(c.geometry, gp)
+		if err != nil {
+			return false, err
+		}
+		if p.Empty() {
+			return true, nil
+		}
+		pb := p.Bounds()
+		if !intersectBounds(Box{X: pb.Min.X, Y: pb.Min.Y, W: pb.Width(), H: pb.Height()}) {
+			return true, nil
+		}
+		nonRect = append(nonRect, gfxClipLayer{path: p, rule: rule})
+		return false, nil
+	}
+	if state.Clip != nil {
+		if err := state.Clip.validate(); err != nil {
+			return nil, Box{}, false, false, err
+		}
+		if empty, err := addGeomPath(*state.Clip, gfxgo.FillNonZero); err != nil || empty {
+			return nil, Box{}, false, empty, err
+		}
+	}
+	if boundary != "" {
+		box, err := ParseBox(boundary)
+		if err != nil {
+			return nil, Box{}, false, false, err
+		}
+		if box.W <= 0 || box.H <= 0 {
+			return nil, Box{}, false, true, nil
+		}
+		bmat, _ := renderObjectMatrix(boundary, IdentityMatrix(), state)
+		rectPath, err := c.geometry.Transform(geometryRectangle(Box{W: box.W, H: box.H}), bmat)
+		if err != nil {
+			return nil, Box{}, false, false, err
+		}
+		if empty, err := addGeomPath(rectPath, gfxgo.FillNonZero); err != nil || empty {
+			return nil, Box{}, false, empty, err
+		}
+	}
+	if clips != nil {
+		if c.renderer.clipDepth >= maxClipDepth {
+			return nil, Box{}, false, false, fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
+		}
+		c.renderer.clipDepth++
+		defer func() {
+			c.renderer.clipDepth--
+		}()
+		clipMat, _ := renderObjectMatrix(boundary, local, state)
+		if !clips.usesObjectMatrix() {
+			clipMat, _ = renderObjectMatrix(boundary, IdentityMatrix(), state)
+		}
+		for _, clip := range clips.Clip {
+			var singleArea *ClipArea
+			var singlePath *PathObject
+			canDirect := true
+			for ai := range clip.Area {
+				area := &clip.Area[ai]
+				if len(area.Text) > 0 {
+					canDirect = false
+					break
+				}
+				for pi := range area.Path {
+					po := &area.Path[pi]
+					if po.Visible != nil && !*po.Visible {
+						continue
+					}
+					if singlePath != nil || (po.Stroke != nil && *po.Stroke) {
+						canDirect = false
+						break
+					}
+					singleArea = area
+					singlePath = po
+				}
+				if !canDirect {
+					break
+				}
+			}
+			if canDirect {
+				if singlePath == nil {
+					return nil, Box{}, false, true, nil
+				}
+				raw, err := ParseGeometryPath(singlePath.AbbreviatedData)
+				if err != nil {
+					return nil, Box{}, false, false, err
+				}
+				if len(raw) == 0 {
+					return nil, Box{}, false, true, nil
+				}
+				areaCTM := clipMat.Multiply(NewMatrix(singleArea.CTM))
+				pBox, _ := ParseBox(singlePath.Boundary)
+				pLocal := NewMatrix(singlePath.CTM)
+				m := areaCTM.Multiply(TranslationMatrix(pBox.X, pBox.Y)).Multiply(pLocal)
+				transformed, err := c.geometry.Transform(geometryClose(raw), m)
+				if err != nil {
+					return nil, Box{}, false, false, err
+				}
+				rule := gfxgo.FillNonZero
+				if singlePath.Rule == "Even-Odd" {
+					rule = gfxgo.FillEvenOdd
+				}
+				if empty, err := addGeomPath(transformed, rule); err != nil || empty {
+					return nil, Box{}, false, empty, err
+				}
+				if singlePath.Boundary != "" || singlePath.Clips != nil {
+					subLayers, _, _, subEmpty, subErr := c.resolveGfxClipStack(singlePath.Clips, singlePath.Boundary, pLocal, RenderState{Parent: &areaCTM, BoundaryInCTM: true})
+					if subErr != nil {
+						return nil, Box{}, false, false, subErr
+					}
+					if subEmpty {
+						return nil, Box{}, false, true, nil
+					}
+					for _, sl := range subLayers {
+						if sl.isRect {
+							if !hasRect {
+								rectBox = sl.rect
+								hasRect = true
+							} else {
+								x0 := max(rectBox.X, sl.rect.X)
+								y0 := max(rectBox.Y, sl.rect.Y)
+								x1 := min(rectBox.X+rectBox.W, sl.rect.X+sl.rect.W)
+								y1 := min(rectBox.Y+rectBox.H, sl.rect.Y+sl.rect.H)
+								if x1 <= x0 || y1 <= y0 {
+									return nil, Box{}, false, true, nil
+								}
+								rectBox = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+							}
+							if !intersectBounds(sl.rect) {
+								return nil, Box{}, false, true, nil
+							}
+							continue
+						}
+						pb := sl.path.Bounds()
+						if !intersectBounds(Box{X: pb.Min.X, Y: pb.Min.Y, W: pb.Width(), H: pb.Height()}) {
+							return nil, Box{}, false, true, nil
+						}
+						nonRect = append(nonRect, sl)
+					}
+				}
+				continue
+			}
+			unionClip, err := c.geometry.Clip(c.renderer, &Clips{Clip: []Clip{clip}}, clipMat, nil)
+			if err != nil {
+				return nil, Box{}, false, false, err
+			}
+			if unionClip == nil || len(*unionClip) == 0 {
+				return nil, Box{}, false, true, nil
+			}
+			if empty, err := addGeomPath(*unionClip, gfxgo.FillNonZero); err != nil || empty {
+				return nil, Box{}, false, empty, err
+			}
+		}
+	}
+	layers := make([]gfxClipLayer, 0, len(nonRect)+1)
+	if hasRect {
+		var b gfxgo.PathBuilder
+		b.AddRect(gfxgo.RectXYWH(rectBox.X, rectBox.Y, rectBox.W, rectBox.H))
+		layers = append(layers, gfxClipLayer{path: b.Build(), rule: gfxgo.FillNonZero, isRect: true, rect: rectBox})
+	}
+	layers = append(layers, nonRect...)
+	return layers, clipBounds, hasBounds, false, nil
+}
+
+// pushGfxClipStack 将原生裁剪层压入gfxgo.Recorder裁剪栈，按可选目标外接矩形跳过冗余全包含矩形层
+// 入参: layers 裁剪层列表, targetBounds 可选目标图元外接矩形
+// 返回: int 实际压栈层数
+func (c *semanticCompiler) pushGfxClipStack(layers []gfxClipLayer, targetBounds *Box) int {
+	pushed := 0
+	const clipEps = 1e-5
+	for _, layer := range layers {
+		if targetBounds != nil && layer.isRect &&
+			layer.rect.X <= targetBounds.X+clipEps &&
+			layer.rect.Y <= targetBounds.Y+clipEps &&
+			targetBounds.X+targetBounds.W <= layer.rect.X+layer.rect.W+clipEps &&
+			targetBounds.Y+targetBounds.H <= layer.rect.Y+layer.rect.H+clipEps {
+			continue
+		}
+		if pushed == 0 {
+			c.gfxRec.SetMatrix(c.gfxPxScale)
+		}
+		c.gfxRec.PushClip(layer.path, layer.rule)
+		pushed++
+	}
+	return pushed
+}
+
+// popGfxClipStack 成对弹出指定层数的gfxgo.Recorder裁剪栈
+// 入参: count 已压栈层数
+func (c *semanticCompiler) popGfxClipStack(count int) {
+	for range count {
+		c.gfxRec.PopClip()
+	}
 }
 
 // localStrokeWidth 按页面设备最小线宽约束折算对象局部描边线宽

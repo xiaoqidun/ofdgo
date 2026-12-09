@@ -111,7 +111,7 @@ func DecodeJXRWithInfoContext(ctx context.Context, data []byte, workers int, war
 	if err := ctx.Err(); err != nil {
 		return nil, jxrgo.Info{}, err
 	}
-	dec, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(workers, warning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(workers, warning))
 	if err != nil {
 		return nil, jxrgo.Info{}, err
 	}
@@ -156,7 +156,7 @@ func DecodeJXRInfoContext(ctx context.Context, data []byte) (jxrgo.Info, error) 
 	if err := ctx.Err(); err != nil {
 		return jxrgo.Info{}, err
 	}
-	dec, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(0, ignoreJXRWarning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(0, ignoreJXRWarning))
 	if err != nil {
 		return jxrgo.Info{}, err
 	}

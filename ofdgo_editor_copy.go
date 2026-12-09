@@ -308,22 +308,126 @@ func editorCloneFields(kind reflect.Type) []int {
 // 返回: GraphicObject 独立副本
 func copyEditorGraphicObject(value GraphicObject) GraphicObject {
 	value.pageBlocks = slices.Clone(value.pageBlocks)
+	if value.state != nil {
+		copied := *value.state
+		value.state = &copied
+	}
 	switch value.Type {
 	case "TextObject", "Text":
-		value.TextObject = copyEditorTextObject(value.TextObject)
+		if value.TextObject != nil {
+			copied := copyEditorTextObject(*value.TextObject)
+			value.TextObject = &copied
+		}
 	case "PathObject", "Path":
-		value.PathObject = copyEditorPathObject(value.PathObject)
+		if value.PathObject != nil {
+			copied := copyEditorPathObject(*value.PathObject)
+			value.PathObject = &copied
+		}
 	case "ImageObject":
-		value.ImageObject = copyEditorImageObject(value.ImageObject)
+		if value.ImageObject != nil {
+			copied := copyEditorImageObject(*value.ImageObject)
+			value.ImageObject = &copied
+		}
 	case "CompositeObject":
-		value.CompositeObject = copyEditorCompositeObject(value.CompositeObject)
+		if value.CompositeObject != nil {
+			copied := copyEditorCompositeObject(*value.CompositeObject)
+			value.CompositeObject = &copied
+		}
 	default:
-		value.TextObject = copyEditorTextObject(value.TextObject)
-		value.PathObject = copyEditorPathObject(value.PathObject)
-		value.ImageObject = copyEditorImageObject(value.ImageObject)
-		value.CompositeObject = copyEditorCompositeObject(value.CompositeObject)
+		if value.TextObject != nil {
+			copied := copyEditorTextObject(*value.TextObject)
+			value.TextObject = &copied
+		}
+		if value.PathObject != nil {
+			copied := copyEditorPathObject(*value.PathObject)
+			value.PathObject = &copied
+		}
+		if value.ImageObject != nil {
+			copied := copyEditorImageObject(*value.ImageObject)
+			value.ImageObject = &copied
+		}
+		if value.CompositeObject != nil {
+			copied := copyEditorCompositeObject(*value.CompositeObject)
+			value.CompositeObject = &copied
+		}
 	}
 	return value
+}
+
+// copyEditorGraphicObjectsBatch 按对象种类一次性块分配克隆图形对象切片，消除逐对象小堆分配
+// 入参: ctx 可选取消Context, src 原图形对象切片
+// 返回: []GraphicObject 独立副本切片, error 取消错误
+func copyEditorGraphicObjectsBatch(ctx context.Context, src []GraphicObject) ([]GraphicObject, error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	var nText, nPath, nImage, nComposite int
+	for i := range src {
+		if src[i].TextObject != nil {
+			nText++
+		}
+		if src[i].PathObject != nil {
+			nPath++
+		}
+		if src[i].ImageObject != nil {
+			nImage++
+		}
+		if src[i].CompositeObject != nil {
+			nComposite++
+		}
+	}
+	var texts []TextObject
+	var paths []PathObject
+	var images []ImageObject
+	var composites []CompositeObject
+	if nText != 0 {
+		texts = make([]TextObject, nText)
+	}
+	if nPath != 0 {
+		paths = make([]PathObject, nPath)
+	}
+	if nImage != 0 {
+		images = make([]ImageObject, nImage)
+	}
+	if nComposite != 0 {
+		composites = make([]CompositeObject, nComposite)
+	}
+	var ti, pi, ii, ci int
+	out := make([]GraphicObject, len(src))
+	for i, obj := range src {
+		if ctx != nil && i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		obj.pageBlocks = slices.Clone(obj.pageBlocks)
+		if obj.state != nil {
+			copied := *obj.state
+			obj.state = &copied
+		}
+		if obj.TextObject != nil {
+			texts[ti] = copyEditorTextObject(*obj.TextObject)
+			obj.TextObject = &texts[ti]
+			ti++
+		}
+		if obj.PathObject != nil {
+			paths[pi] = copyEditorPathObject(*obj.PathObject)
+			obj.PathObject = &paths[pi]
+			pi++
+		}
+		if obj.ImageObject != nil {
+			images[ii] = copyEditorImageObject(*obj.ImageObject)
+			obj.ImageObject = &images[ii]
+			ii++
+		}
+		if obj.CompositeObject != nil {
+			composites[ci] = copyEditorCompositeObject(*obj.CompositeObject)
+			obj.CompositeObject = &composites[ci]
+			ci++
+		}
+		out[i] = obj
+	}
+	return out, nil
 }
 
 // copyEditorTextObject 复制TextObject的可变字段，保留内部只读状态
@@ -439,10 +543,7 @@ func copyEditorCompositeObject(value CompositeObject) CompositeObject {
 func copyEditorCompositeGraphicUnit(value CompositeGraphicUnit) CompositeGraphicUnit {
 	hasTyped := len(value.TextObject)+len(value.PathObject)+len(value.ImageObject)+len(value.CompositeObject) != 0
 	if len(value.Objects) != 0 {
-		value.Objects = slices.Clone(value.Objects)
-		for i := range value.Objects {
-			value.Objects[i] = copyEditorGraphicObject(value.Objects[i])
-		}
+		value.Objects, _ = copyEditorGraphicObjectsBatch(nil, value.Objects)
 		if hasTyped {
 			fillTypedObjects(value.Objects, &value.TextObject, &value.PathObject, &value.ImageObject, &value.CompositeObject)
 		} else {
@@ -495,10 +596,7 @@ func copyEditorPageBlocks(blocks []PageBlock) []PageBlock {
 	out := slices.Clone(blocks)
 	for i := range out {
 		if len(out[i].Objects) != 0 {
-			out[i].Objects = slices.Clone(out[i].Objects)
-			for j := range out[i].Objects {
-				out[i].Objects[j] = copyEditorGraphicObject(out[i].Objects[j])
-			}
+			out[i].Objects, _ = copyEditorGraphicObjectsBatch(nil, out[i].Objects)
 		}
 		if len(out[i].TextObject) != 0 {
 			out[i].TextObject = slices.Clone(out[i].TextObject)
@@ -536,10 +634,7 @@ func copyEditorLayer(value Layer) Layer {
 	value.PageBlock = copyEditorPageBlocks(value.PageBlock)
 	hasTyped := len(value.TextObject)+len(value.PathObject)+len(value.ImageObject)+len(value.CompositeObject) != 0
 	if len(value.Objects) != 0 {
-		value.Objects = slices.Clone(value.Objects)
-		for i := range value.Objects {
-			value.Objects[i] = copyEditorGraphicObject(value.Objects[i])
-		}
+		value.Objects, _ = copyEditorGraphicObjectsBatch(nil, value.Objects)
 		if hasTyped {
 			fillTypedObjects(value.Objects, &value.TextObject, &value.PathObject, &value.ImageObject, &value.CompositeObject)
 		} else {
@@ -602,13 +697,21 @@ func fillTypedObjects(objects []GraphicObject, texts *[]TextObject, paths *[]Pat
 	for i := range objects {
 		switch objects[i].Type {
 		case "TextObject", "Text":
-			textSlice = append(textSlice, objects[i].TextObject)
+			if objects[i].TextObject != nil {
+				textSlice = append(textSlice, *objects[i].TextObject)
+			}
 		case "PathObject", "Path":
-			pathSlice = append(pathSlice, objects[i].PathObject)
+			if objects[i].PathObject != nil {
+				pathSlice = append(pathSlice, *objects[i].PathObject)
+			}
 		case "ImageObject":
-			imageSlice = append(imageSlice, objects[i].ImageObject)
+			if objects[i].ImageObject != nil {
+				imageSlice = append(imageSlice, *objects[i].ImageObject)
+			}
 		case "CompositeObject":
-			compositeSlice = append(compositeSlice, objects[i].CompositeObject)
+			if objects[i].CompositeObject != nil {
+				compositeSlice = append(compositeSlice, *objects[i].CompositeObject)
+			}
 		}
 	}
 	*texts, *paths, *images, *composites = textSlice, pathSlice, imageSlice, compositeSlice
@@ -633,14 +736,9 @@ func clonePageContentWithTyped(ctx context.Context, value PageContent) (PageCont
 			}
 			layer := Layer{ID: srcLayer.ID, Type: srcLayer.Type, DrawParam: srcLayer.DrawParam, PageBlock: copyEditorPageBlocks(srcLayer.PageBlock)}
 			if len(srcLayer.Objects) != 0 {
-				objects := make([]GraphicObject, len(srcLayer.Objects))
-				for j, object := range srcLayer.Objects {
-					if j&255 == 0 {
-						if err := ctx.Err(); err != nil {
-							return PageContent{}, err
-						}
-					}
-					objects[j] = copyEditorGraphicObject(object)
+				objects, err := copyEditorGraphicObjectsBatch(ctx, srcLayer.Objects)
+				if err != nil {
+					return PageContent{}, err
 				}
 				layer.Objects = objects
 				fillTypedObjects(layer.Objects, &layer.TextObject, &layer.PathObject, &layer.ImageObject, &layer.CompositeObject)
@@ -659,17 +757,23 @@ func clonePageContentWithTyped(ctx context.Context, value PageContent) (PageCont
 // copyStrokeFlags 在XML反序列化后保留图元显式零值描边与字形属性标志
 // 入参: dst 目标图元指针, src 来源图元
 func copyStrokeFlags(dst *GraphicObject, src GraphicObject) {
-	dst.TextObject.LineWidthSet = src.TextObject.LineWidthSet
-	dst.TextObject.MiterLimitSet = src.TextObject.MiterLimitSet
-	dst.TextObject.WeightSet = src.TextObject.WeightSet
-	dst.TextObject.ItalicSet = src.TextObject.ItalicSet
-	dst.TextObject.DashPatternSet = src.TextObject.DashPatternSet
-	dst.PathObject.LineWidthSet = src.PathObject.LineWidthSet
-	dst.PathObject.MiterLimitSet = src.PathObject.MiterLimitSet
-	dst.PathObject.DashPatternSet = src.PathObject.DashPatternSet
-	dst.ImageObject.LineWidthSet = src.ImageObject.LineWidthSet
-	dst.ImageObject.MiterLimitSet = src.ImageObject.MiterLimitSet
-	dst.ImageObject.DashPatternSet = src.ImageObject.DashPatternSet
+	if dst.TextObject != nil && src.TextObject != nil {
+		dst.TextObject.LineWidthSet = src.TextObject.LineWidthSet
+		dst.TextObject.MiterLimitSet = src.TextObject.MiterLimitSet
+		dst.TextObject.WeightSet = src.TextObject.WeightSet
+		dst.TextObject.ItalicSet = src.TextObject.ItalicSet
+		dst.TextObject.DashPatternSet = src.TextObject.DashPatternSet
+	}
+	if dst.PathObject != nil && src.PathObject != nil {
+		dst.PathObject.LineWidthSet = src.PathObject.LineWidthSet
+		dst.PathObject.MiterLimitSet = src.PathObject.MiterLimitSet
+		dst.PathObject.DashPatternSet = src.PathObject.DashPatternSet
+	}
+	if dst.ImageObject != nil && src.ImageObject != nil {
+		dst.ImageObject.LineWidthSet = src.ImageObject.LineWidthSet
+		dst.ImageObject.MiterLimitSet = src.ImageObject.MiterLimitSet
+		dst.ImageObject.DashPatternSet = src.ImageObject.DashPatternSet
+	}
 }
 
 // copiedObjectStyle 保留复杂路径的原始颜色引用，普通对象沿用有效样式快照
@@ -764,21 +868,29 @@ func (e *Editor) copyObjectOrigin(before, after GraphicObject, maximum *uint64) 
 	var target any
 	switch result.Type {
 	case "TextObject":
-		target = &result.TextObject
+		result.TextObject = new(TextObject)
+		target = result.TextObject
 	case "PathObject":
-		target = &result.PathObject
+		result.PathObject = new(PathObject)
+		target = result.PathObject
 	case "ImageObject":
-		target = &result.ImageObject
+		result.ImageObject = new(ImageObject)
+		target = result.ImageObject
 	case "CompositeObject":
-		target = &result.CompositeObject
+		result.CompositeObject = new(CompositeObject)
+		target = result.CompositeObject
 	}
 	if err := xml.Unmarshal(data, target); err != nil {
 		return GraphicObject{}, nil, err
 	}
-	result.TextObject.layout = after.TextObject.layout
+	if result.Type == "TextObject" && after.Type == "TextObject" {
+		result.TextObject.layout = after.TextObject.layout
+	}
 	copyStrokeFlags(&result, after)
-	result.state = after.state
-	result.CompositeObject.states = remapCompositeStates(after.CompositeObject.states, ids)
+	result.setCompositeState(after.compositeState())
+	if result.Type == "CompositeObject" && after.Type == "CompositeObject" {
+		result.CompositeObject.states = remapCompositeStates(after.CompositeObject.states, ids)
+	}
 	root.parent = origin.node.parent
 	return result, &editorObjectOrigin{page: origin.page, data: data, node: root, object: result}, nil
 }
@@ -1300,21 +1412,29 @@ func (e *Editor) remapCopiedObject(object GraphicObject, origin *editorObjectOri
 	var target any
 	switch result.Type {
 	case "TextObject":
-		target = &result.TextObject
+		result.TextObject = new(TextObject)
+		target = result.TextObject
 	case "PathObject":
-		target = &result.PathObject
+		result.PathObject = new(PathObject)
+		target = result.PathObject
 	case "ImageObject":
-		target = &result.ImageObject
+		result.ImageObject = new(ImageObject)
+		target = result.ImageObject
 	case "CompositeObject":
-		target = &result.CompositeObject
+		result.CompositeObject = new(CompositeObject)
+		target = result.CompositeObject
 	}
 	if err := xml.Unmarshal(remapped, target); err != nil {
 		return GraphicObject{}, nil, err
 	}
-	result.TextObject.layout = object.TextObject.layout
+	if result.Type == "TextObject" && object.Type == "TextObject" {
+		result.TextObject.layout = object.TextObject.layout
+	}
 	copyStrokeFlags(&result, object)
-	result.state = object.state
-	result.CompositeObject.states = object.CompositeObject.states
+	result.setCompositeState(object.compositeState())
+	if result.Type == "CompositeObject" && object.Type == "CompositeObject" {
+		result.CompositeObject.states = object.CompositeObject.states
+	}
 	if origin == nil {
 		return result, nil, nil
 	}

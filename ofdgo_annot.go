@@ -348,26 +348,26 @@ func (a *Appearance) objects() iter.Seq[*GraphicObject] {
 			}
 			return
 		}
-		for _, object := range a.TextObject {
-			item := GraphicObject{Type: "TextObject", TextObject: object}
+		for i := range a.TextObject {
+			item := GraphicObject{Type: "TextObject", TextObject: &a.TextObject[i]}
 			if !yield(&item) {
 				return
 			}
 		}
-		for _, object := range a.PathObject {
-			item := GraphicObject{Type: "PathObject", PathObject: object}
+		for i := range a.PathObject {
+			item := GraphicObject{Type: "PathObject", PathObject: &a.PathObject[i]}
 			if !yield(&item) {
 				return
 			}
 		}
-		for _, object := range a.ImageObject {
-			item := GraphicObject{Type: "ImageObject", ImageObject: object}
+		for i := range a.ImageObject {
+			item := GraphicObject{Type: "ImageObject", ImageObject: &a.ImageObject[i]}
 			if !yield(&item) {
 				return
 			}
 		}
-		for _, object := range a.CompositeObject {
-			item := GraphicObject{Type: "CompositeObject", CompositeObject: object}
+		for i := range a.CompositeObject {
+			item := GraphicObject{Type: "CompositeObject", CompositeObject: &a.CompositeObject[i]}
 			if !yield(&item) {
 				return
 			}
@@ -397,26 +397,26 @@ func yieldPageBlockPtrs(block *PageBlock, prefix []string, yield func(*GraphicOb
 		}
 		return true
 	}
-	for _, object := range block.TextObject {
-		item := GraphicObject{Type: "TextObject", TextObject: object, pageBlocks: stack}
+	for i := range block.TextObject {
+		item := GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i], pageBlocks: stack}
 		if !yield(&item) {
 			return false
 		}
 	}
-	for _, object := range block.PathObject {
-		item := GraphicObject{Type: "PathObject", PathObject: object, pageBlocks: stack}
+	for i := range block.PathObject {
+		item := GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i], pageBlocks: stack}
 		if !yield(&item) {
 			return false
 		}
 	}
-	for _, object := range block.ImageObject {
-		item := GraphicObject{Type: "ImageObject", ImageObject: object, pageBlocks: stack}
+	for i := range block.ImageObject {
+		item := GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i], pageBlocks: stack}
 		if !yield(&item) {
 			return false
 		}
 	}
-	for _, object := range block.CompositeObject {
-		item := GraphicObject{Type: "CompositeObject", CompositeObject: object, pageBlocks: stack}
+	for i := range block.CompositeObject {
+		item := GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i], pageBlocks: stack}
 		if !yield(&item) {
 			return false
 		}
@@ -427,17 +427,6 @@ func yieldPageBlockPtrs(block *PageBlock, prefix []string, yield func(*GraphicOb
 		}
 	}
 	return true
-}
-
-// annotationInfos 提取已加载页面的注释摘要列表
-// 入参: index 页面索引, pageID 页面标识
-// 返回: []AnnotationInfo 注释信息
-func (r *Reader) annotationInfos(index int, pageID string) []AnnotationInfo {
-	var infos []AnnotationInfo
-	for _, annotation := range r.annots[r.resolveAnnotPageID(pageID)] {
-		infos = append(infos, annotationInfo(index, pageID, annotation))
-	}
-	return infos
 }
 
 // ensureAnnotationIndexContext 按需读取文档注释入口索引，不解析分页外观内容

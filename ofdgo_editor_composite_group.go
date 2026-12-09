@@ -94,8 +94,10 @@ func (e *Editor) UngroupCompositeObject(page int, path ObjectPath, index int) ([
 				var content []byte
 				for i, object := range objects {
 					content = append(content, object.origin.data...)
-					maps.Copy(node.owner.states, object.CompositeObject.states)
-					node.owner.states[editorObjectID(object)] = object.state
+					if object.Type == "CompositeObject" {
+						maps.Copy(node.owner.states, object.CompositeObject.states)
+					}
+					node.owner.states[editorObjectID(object)] = object.compositeState()
 					result = append(result, index+i)
 				}
 				delete(node.owner.states, outerID)
@@ -261,11 +263,14 @@ func (e *Editor) ungroupCompositeNode(renderer *Renderer, node *editorCompositeN
 			if err != nil {
 				return err
 			}
-			states := maps.Clone(object.CompositeObject.states)
+			var states map[string]editorCompositeState
+			if object.Type == "CompositeObject" {
+				states = maps.Clone(object.CompositeObject.states)
+			}
 			if states == nil {
 				states = make(map[string]editorCompositeState)
 			}
-			states[editorObjectID(object)] = object.state
+			states[editorObjectID(object)] = object.compositeState()
 			if len(ids) != 0 {
 				states = remapCompositeStates(states, ids)
 			}
@@ -280,11 +285,14 @@ func (e *Editor) ungroupCompositeNode(renderer *Renderer, node *editorCompositeN
 				}
 			}
 			member.node.parent = &editorXML{name: xml.Name{Local: "Layer"}, parent: &editorXML{name: xml.Name{Local: "Content"}}}
-			member.object.state = states[editorObjectID(member.object)]
-			if member.object.state.layout != nil {
-				member.object.TextObject.layout = member.object.state.layout
+			state := states[editorObjectID(member.object)]
+			member.object.setCompositeState(state)
+			if member.object.Type == "TextObject" && state.layout != nil {
+				member.object.TextObject.layout = state.layout
 			}
-			member.object.CompositeObject.states = states
+			if member.object.Type == "CompositeObject" {
+				member.object.CompositeObject.states = states
+			}
 			member.object.origin = &editorObjectOrigin{editor: e, document: e.documentIdentity(), data: member.data, node: member.node, object: member.object}
 			objects[i] = member.object
 		}

@@ -303,11 +303,11 @@ func (p *fontUsagePage) decodeObjects(d *xml.Decoder, start xml.StartElement, de
 			graphic := GraphicObject{Type: node.Name.Local}
 			switch node.Name.Local {
 			case "TextObject":
-				graphic.TextObject = TextObject{Font: obj.Font, DrawParam: obj.DrawParam, Fill: obj.Fill, Stroke: obj.Stroke, FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, Clips: obj.Clips}
+				graphic.TextObject = &TextObject{Font: obj.Font, DrawParam: obj.DrawParam, Fill: obj.Fill, Stroke: obj.Stroke, FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, Clips: obj.Clips}
 			case "PathObject":
-				graphic.PathObject = PathObject{DrawParam: obj.DrawParam, Fill: obj.Fill, Stroke: obj.Stroke, FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, Clips: obj.Clips}
+				graphic.PathObject = &PathObject{DrawParam: obj.DrawParam, Fill: obj.Fill, Stroke: obj.Stroke, FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, Clips: obj.Clips}
 			case "ImageObject":
-				graphic.ImageObject = ImageObject{Border: obj.Border, Clips: obj.Clips}
+				graphic.ImageObject = &ImageObject{Border: obj.Border, Clips: obj.Clips}
 			}
 			p.renderer.countObjectFonts(graphic, p.usage, defaults, nil)
 			return nil
@@ -598,7 +598,14 @@ func (r *Reader) readFontData(f *Font, readonly bool) ([]byte, error) {
 	}
 	if bytes.HasPrefix(data, []byte("ttcf")) {
 		index := basefont.CollectionIndex(data, []string{f.FontName, f.FamilyName}, f.Bold, f.Italic)
-		return basefont.ExtractCollectionFont(data, index)
+		extracted, extErr := extractCollectionFontCached(data, index)
+		if extErr != nil {
+			return nil, extErr
+		}
+		if !readonly {
+			return slices.Clone(extracted), nil
+		}
+		return extracted, nil
 	}
 	return data, nil
 }
@@ -761,23 +768,31 @@ func (r *Renderer) fontInfo(font Font, fontPath string) FontInfo {
 	}
 	if r.backends.Fonts != nil {
 		if source, metrics := r.fontSourceMatch(r.backends.Fonts, font.ID, &font, false); metrics != nil {
-			data, err := r.readFontSource(source, &font)
-			if err == nil {
-				faces, err := (FontFile{Data: data}).Faces()
-				if err == nil && len(faces) != 0 {
-					face := faces[0]
-					face.Index = source.face
-					info.Matched = source.name
-					info.MatchedFace = &face
-					if source.exact {
-						info.Status = FontStatusMatched
-						info.Detail = "使用外部字体文件"
-					} else {
-						info.Status = FontStatusFallback
-						info.Detail = "使用外部字体回退"
-					}
-					return info
+			var face FontFace
+			var faceOK bool
+			if typed, ok := metrics.(*sfntFontMetrics); ok {
+				if _, _, resolvedFace, faceErr := typed.resolvedWrite(); faceErr == nil {
+					face = resolvedFace
+					faceOK = true
 				}
+			} else if data, err := r.readFontSource(source, &font); err == nil {
+				if faces, faceErr := (FontFile{Data: data}).Faces(); faceErr == nil && len(faces) != 0 {
+					face = faces[0]
+					faceOK = true
+				}
+			}
+			if faceOK {
+				face.Index = source.face
+				info.Matched = source.name
+				info.MatchedFace = &face
+				if source.exact {
+					info.Status = FontStatusMatched
+					info.Detail = "使用外部字体文件"
+				} else {
+					info.Status = FontStatusFallback
+					info.Detail = "使用外部字体回退"
+				}
+				return info
 			}
 		}
 	}
@@ -896,14 +911,14 @@ func (r *Renderer) countLayerFonts(layer Layer, usage map[string]int) {
 		}
 		return
 	}
-	for _, text := range layer.TextObject {
-		r.countObjectFonts(GraphicObject{Type: "TextObject", TextObject: text}, usage, defaults, nil)
+	for i := range layer.TextObject {
+		r.countObjectFonts(GraphicObject{Type: "TextObject", TextObject: &layer.TextObject[i]}, usage, defaults, nil)
 	}
-	for _, path := range layer.PathObject {
-		r.countObjectFonts(GraphicObject{Type: "PathObject", PathObject: path}, usage, defaults, nil)
+	for i := range layer.PathObject {
+		r.countObjectFonts(GraphicObject{Type: "PathObject", PathObject: &layer.PathObject[i]}, usage, defaults, nil)
 	}
-	for _, image := range layer.ImageObject {
-		r.countObjectFonts(GraphicObject{Type: "ImageObject", ImageObject: image}, usage, defaults, nil)
+	for i := range layer.ImageObject {
+		r.countObjectFonts(GraphicObject{Type: "ImageObject", ImageObject: &layer.ImageObject[i]}, usage, defaults, nil)
 	}
 	for _, obj := range layer.CompositeObject {
 		r.countCompositeFonts(obj, usage, defaults, nil)
@@ -921,14 +936,14 @@ func (r *Renderer) countPageBlockFonts(blocks []PageBlock, usage map[string]int,
 			}
 			continue
 		}
-		for _, text := range block.TextObject {
-			r.countObjectFonts(GraphicObject{Type: "TextObject", TextObject: text}, usage, defaults, nil)
+		for i := range block.TextObject {
+			r.countObjectFonts(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i]}, usage, defaults, nil)
 		}
-		for _, path := range block.PathObject {
-			r.countObjectFonts(GraphicObject{Type: "PathObject", PathObject: path}, usage, defaults, nil)
+		for i := range block.PathObject {
+			r.countObjectFonts(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i]}, usage, defaults, nil)
 		}
-		for _, image := range block.ImageObject {
-			r.countObjectFonts(GraphicObject{Type: "ImageObject", ImageObject: image}, usage, defaults, nil)
+		for i := range block.ImageObject {
+			r.countObjectFonts(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i]}, usage, defaults, nil)
 		}
 		for _, obj := range block.CompositeObject {
 			r.countCompositeFonts(obj, usage, defaults, nil)
@@ -947,7 +962,7 @@ func (r *Renderer) countObjectFonts(obj GraphicObject, usage map[string]int, def
 	case "TextObject":
 		text := obj.TextObject
 		defaults = r.drawParamDefaults(text.DrawParam, defaults)
-		r.countTextFont(text, usage)
+		r.countTextFont(*text, usage)
 		fill, stroke = text.FillColor, text.StrokeColor
 		shouldFill = text.Fill == nil || *text.Fill
 		shouldStroke = text.Stroke != nil && *text.Stroke
@@ -965,7 +980,7 @@ func (r *Renderer) countObjectFonts(obj GraphicObject, usage map[string]int, def
 		}
 		return
 	case "CompositeObject":
-		r.countCompositeFonts(obj.CompositeObject, usage, defaults, visited)
+		r.countCompositeFonts(*obj.CompositeObject, usage, defaults, visited)
 		return
 	}
 	if defaults != nil {

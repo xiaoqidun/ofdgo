@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -276,7 +277,13 @@ func (img *EncodedImage) decodeRawPixels(ctx context.Context) (image.Image, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	pixels, _, err := image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(img.data)), ctx: ctx})
+	var pixels image.Image
+	var err error
+	if img.format == "jpeg" {
+		pixels, err = gfxgo.DecodeJPEGContext(ctx, img.data, gfxgo.JPEGDecodeOptions{})
+	} else {
+		pixels, _, err = image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(img.data)), ctx: ctx})
+	}
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return nil, cancelErr
 	}
@@ -287,7 +294,13 @@ func (img *EncodedImage) decodeRawPixels(ctx context.Context) (image.Image, erro
 // 入参: ctx 取消上下文
 // 返回: image.Image 解码像素, error 解码或色彩错误
 func (img *EncodedImage) decodePixels(ctx context.Context) (image.Image, error) {
-	pixels, _, err := image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(img.data)), ctx: ctx})
+	var pixels image.Image
+	var err error
+	if img.format == "jpeg" {
+		pixels, err = gfxgo.DecodeJPEGContext(ctx, img.data, gfxgo.JPEGDecodeOptions{})
+	} else {
+		pixels, _, err = image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(img.data)), ctx: ctx})
+	}
 	if err == nil && (img.format == "jpeg" || img.profile != nil) {
 		profile := img.colorSpace
 		if profile == nil && img.profile != nil {

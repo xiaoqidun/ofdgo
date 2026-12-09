@@ -361,14 +361,8 @@ func (r *editorResourceRefs) scanCustomTagEntries(ctx context.Context, input io.
 			if tag.SchemaLoc != "" {
 				return false
 			}
-			root, err := parseStructure(ctx, data, tag)
-			if err != nil || root == nil {
-				return false
-			}
-			if isText && (root.Name != "Text" || root.Namespace != textNamespace) {
-				return false
-			}
-			if isRich && (root.Name != "RichText" || root.Namespace != richTextNamespace) {
+			matched, err := verifyStructureStream(ctx, data, tag, structureVerifyRootMatch)
+			if err != nil || !matched {
 				return false
 			}
 			if !scannedInternal {
@@ -381,8 +375,8 @@ func (r *editorResourceRefs) scanCustomTagEntries(ctx context.Context, input io.
 			}
 			continue
 		}
-		root, err := parseStructure(ctx, data, tag)
-		if err != nil || !knownResourceSafeCustomTag(tag, root) {
+		safe, err := verifyStructureStream(ctx, data, tag, structureVerifyKnownResource)
+		if err != nil || !safe {
 			return false
 		}
 	}

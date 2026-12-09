@@ -27,15 +27,19 @@ import (
 
 // editorFontDocument 保存一个文档的字体声明与完整内容引用，不进入附件和签名封装
 type editorFontDocument struct {
-	reader       *Reader
-	index        int
-	files        map[string]*editorFontXML
-	fonts        map[string]*editorFontDeclaration
-	duplicateIDs map[string]bool
-	texts        map[string][]editorFontText
-	fontCache    editorBindingFontCache
-	fontReader   *Reader
-	unsafe       bool
+	reader         *Reader
+	index          int
+	files          map[string]*editorFontXML
+	fonts          map[string]*editorFontDeclaration
+	duplicateIDs   map[string]bool
+	texts          map[string][]editorFontText
+	fontCache      editorBindingFontCache
+	fontReader     *Reader
+	unsafe         bool
+	hasCustomTags  bool
+	nonTagUnsafe   bool
+	customTagsSafe bool
+	customTagFiles map[string]bool
 }
 
 // editorFontXML 保存字体声明及文字引用所在的XML
@@ -138,6 +142,7 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 			}
 			if classifyOFDNamespace(node.name.Space) == ofdXMLUnknown {
 				scan.unsafe = true
+				scan.nonTagUnsafe = true
 				return nil
 			}
 			if node.matchesOFD("Attachments") || node.matchesOFD("Signatures") {
@@ -146,27 +151,35 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 			switch node.name.Local {
 			case "CustomTags", "Extensions", "ExtendData", "Data":
 				if node.matchesOFD("CustomTags") {
+					scan.hasCustomTags = true
 					if !customTagsSafeChecked {
+						var tagFiles map[string]bool
 						if stream == nil {
-							customTagsSafe, err = richTextTagsFontSafe(ctx, reader, index)
+							customTagsSafe, tagFiles, err = richTextTagsFontSafeTracked(ctx, reader, index)
 						} else {
-							customTagsSafe, err = customTagsResourceSafe(ctx, reader, index)
+							customTagsSafe, tagFiles, err = customTagsResourceSafeTracked(ctx, reader, index)
 						}
 						if err != nil {
 							return err
 						}
+						scan.customTagsSafe = customTagsSafe
+						scan.customTagFiles = tagFiles
 						customTagsSafeChecked = true
 					}
 					if customTagsSafe {
 						return nil
 					}
+					scan.unsafe = true
+					return nil
 				}
 				scan.unsafe = true
+				scan.nonTagUnsafe = true
 				return nil
 			}
 			for _, attr := range node.attrs {
 				if attr.Name.Space != "" && attr.Name.Space != "xmlns" && attr.Name.Space != XMLNamespace {
 					scan.unsafe = true
+					scan.nonTagUnsafe = true
 				}
 			}
 			if node.matchesOFD("Font") && node.parent != nil && node.parent.matchesOFD("Fonts") && root.matchesOFD("Res") {
@@ -199,6 +212,7 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 				}
 				if id == "" {
 					scan.unsafe = true
+					scan.nonTagUnsafe = true
 				}
 			}
 			value, optional := "", false
@@ -297,42 +311,67 @@ func editorDocumentViewContext(ctx context.Context, reader *Reader, index int) (
 	return next, nil
 }
 
-// customTagsResourceSafe 按已知命名空间白名单核验自定义标引，未知行业命名空间不推定其资源引用语义
-// 入参: ctx 取消上下文, reader 包阅读器, index 文档索引
-// 返回: bool 是否满足已知命名空间资源引用完整性, error 读取或取消错误
-func customTagsResourceSafe(ctx context.Context, reader *Reader, index int) (bool, error) {
+// customTagsResourceSafeTracked 零建树单遍流式校验自定义标引资源安全性并收集涉及的标引文件路径
+// 入参: ctx 取消Context, reader 包阅读器, index 文档索引
+// 返回: bool 是否满足已知命名空间资源引用完整性, map[string]bool 涉及的标引包内路径集合, error 读取或取消错误
+func customTagsResourceSafeTracked(ctx context.Context, reader *Reader, index int) (bool, map[string]bool, error) {
 	view, err := editorDocumentViewContext(ctx, reader, index)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer view.Close()
 	tags, err := view.CustomTagsContext(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
+	}
+	var tagFiles map[string]bool
+	recordFile := func(loc string) {
+		if strings.TrimSpace(loc) == "" {
+			return
+		}
+		if tagFiles == nil {
+			tagFiles = make(map[string]bool, len(tags)+1)
+		}
+		resolved := view.ResPath(loc)
+		tagFiles[resolved] = true
+		if actual := view.resolvePackagePath(resolved); actual != "" {
+			tagFiles[actual] = true
+		}
+	}
+	if doc, docErr := view.docContext(ctx); docErr == nil && doc != nil && strings.TrimSpace(doc.CustomTags.Path) != "" {
+		recordFile(doc.CustomTags.Path)
 	}
 	for _, tag := range tags {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, tagFiles, err
+		}
+		recordFile(tag.FileLoc)
+		if tag.SchemaLoc != "" {
+			recordFile(tag.SchemaLoc)
 		}
 		if strings.TrimSpace(tag.FileLoc) == "" || !isKnownResourceSafeTagMeta(tag) {
-			return false, nil
+			return false, tagFiles, nil
 		}
 		if tag.SchemaLoc != "" {
 			schemaFile, err := view.openFile(view.ResPath(tag.SchemaLoc))
 			if err != nil {
-				return false, nil
+				return false, tagFiles, nil
 			}
 			_ = schemaFile.Close()
 		}
-		structure, err := view.readStructureContext(ctx, tag)
+		data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
 		if err != nil {
-			return false, ctx.Err()
+			return false, tagFiles, ctx.Err()
 		}
-		if !knownResourceSafeCustomTag(tag, structure.Root) {
-			return false, nil
+		safe, err := verifyStructureStream(ctx, data, tag, structureVerifyKnownResource)
+		if err != nil {
+			return false, tagFiles, ctx.Err()
+		}
+		if !safe {
+			return false, tagFiles, nil
 		}
 	}
-	return true, ctx.Err()
+	return true, tagFiles, ctx.Err()
 }
 
 // apply 隔离其他文档及版本的共享文件，提交字体修改和路径引用

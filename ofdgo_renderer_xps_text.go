@@ -394,11 +394,11 @@ func (r *xpsPageRenderer) DrawObject(object *GraphicObject, state RenderState) e
 	}
 	switch object.Type {
 	case "PathObject":
-		return r.drawPathObject(object.PathObject, state)
+		return r.drawPathObject(*object.PathObject, state)
 	case "TextObject":
-		return r.drawTextObject(object.TextObject, state)
+		return r.drawTextObject(*object.TextObject, state)
 	case "ImageObject":
-		return r.drawImageObject(object.ImageObject, state)
+		return r.drawImageObject(*object.ImageObject, state)
 	default:
 		return fmt.Errorf("unsupported graphic object %q", object.Type)
 	}
@@ -510,7 +510,7 @@ func (r *xpsPageRenderer) drawOFDStamp(s Stamp) error {
 		holder.Opacity = float64(alpha) / 255.0
 	}
 	for _, ref := range doc.Pages.Page {
-		content, err := reader.PageContentContext(r.ctx, ref)
+		content, err := reader.readPageContentReadOnly(r.ctx, ref, false, false)
 		if err != nil {
 			return err
 		}

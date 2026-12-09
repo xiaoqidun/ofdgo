@@ -66,6 +66,36 @@ const (
 	zipPreparedLargeEntry
 )
 
+// zipParallelMinEntries与zipParallelMinBytes定义启用并行ZIP压缩的最小条目与字节阈值，低于阈值走单线程同步直压
+const (
+	zipParallelMinEntries = 8
+	zipParallelMinBytes   = 256 << 10
+	maxOutputPooledBuf    = 2 << 20
+)
+
+// outputDeflaterPool 复用最高压缩等级编码器，不保留输出流引用
+var outputDeflaterPool = sync.Pool{
+	New: func() any {
+		writer, _ := flate.NewWriter(io.Discard, flate.BestCompression)
+		return writer
+	},
+}
+
+// zipCopyBufPool 复用ZIP流式读取与复制所需的32KiB缓冲
+var zipCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
+// outputBytesBufPool 复用ZIP预压缩与有界图像编码的临时输出缓冲，消除翻倍扩容与早停废弃垃圾
+var outputBytesBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
 // CompressionMode 选择原始、无损或有损输出策略
 type CompressionMode uint8
 
@@ -129,44 +159,40 @@ type outputCompressionBuffer struct {
 // zipPreparedKind 标识并行预压缩条目的最终写出方式
 type zipPreparedKind uint8
 
-// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果与同步信号
+// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果、池化输出缓冲与同步信号
 type zipPreparedEntry struct {
-	kind     zipPreparedKind
-	header   zip.FileHeader
-	data     []byte
-	payload  []byte
-	file     *zip.File
-	staged   *editorStagedPage
-	estBytes int64
-	err      error
-	done     chan struct{}
+	kind       zipPreparedKind
+	header     zip.FileHeader
+	data       []byte
+	payload    []byte
+	payloadBuf *bytes.Buffer
+	file       *zip.File
+	staged     *editorStagedPage
+	estBytes   int64
+	err        error
+	done       chan struct{}
 }
 
-// zipParallelWriter 在有界滑动窗口与内存预算内并行预压缩ZIP条目，环形缓冲零搬移按序写出
+// zipParallelWriter 在有界滑动窗口与内存预算内并行预压缩ZIP条目，小文档自动切换单线程同步直压零Goroutine写出
 type zipParallelWriter struct {
-	editor   *Editor
-	archive  *zip.Writer
-	ctx      context.Context
-	cancel   context.CancelFunc
-	jobs     chan *zipPreparedEntry
-	ring     []*zipPreparedEntry
-	head     int
-	count    int
-	window   int
-	maxBytes int64
-	inFlight int64
-	copyBuf  []byte
-	group    sync.WaitGroup
-	optimize bool
-	closed   bool
-}
-
-// outputDeflaterPool 复用最高压缩等级编码器，不保留输出流引用
-var outputDeflaterPool = sync.Pool{
-	New: func() any {
-		writer, _ := flate.NewWriter(io.Discard, flate.BestCompression)
-		return writer
-	},
+	editor     *Editor
+	archive    *zip.Writer
+	ctx        context.Context
+	cancel     context.CancelFunc
+	jobs       chan *zipPreparedEntry
+	ring       []*zipPreparedEntry
+	head       int
+	count      int
+	window     int
+	maxBytes   int64
+	inFlight   int64
+	copyBufPtr *[]byte
+	copyBuf    []byte
+	deflater   *flate.Writer
+	group      sync.WaitGroup
+	optimize   bool
+	syncDirect bool
+	closed     bool
 }
 
 // Validate 检查压缩档位、画质及精度范围
@@ -256,9 +282,106 @@ func (o *outputOptimization) cleanupStaged() {
 	}
 }
 
-// newZipParallelWriter 在压缩写包且具备多核预算时创建有界并行预压缩流水线
+// acquireZipCopyBuf 从对象池借用32KiB复制缓冲
+// 返回: *[]byte 池化句柄, []byte 字节切片
+func acquireZipCopyBuf() (*[]byte, []byte) {
+	ptr := zipCopyBufPool.Get().(*[]byte)
+	return ptr, *ptr
+}
+
+// releaseZipCopyBuf 将32KiB复制缓冲归还对象池
+// 入参: ptr 池化句柄
+func releaseZipCopyBuf(ptr *[]byte) {
+	if ptr != nil {
+		zipCopyBufPool.Put(ptr)
+	}
+}
+
+// estimateZipWriteScale 快速估算本次ZIP写出的条目数与总未压缩字节数，超出小文档阈值后立即早停
+// 入参: editor 编辑器快照
+// 返回: int 估算条目数, uint64 估算未压缩字节数, bool 是否可确定规模
+func estimateZipWriteScale(editor *Editor) (int, uint64, bool) {
+	if editor == nil {
+		return 0, 0, false
+	}
+	entries := 0
+	var total uint64
+	addResourceSizes := func() bool {
+		for i := range editor.resources {
+			if editor.resources[i].name == "" {
+				continue
+			}
+			entries++
+			total += uint64(len(editor.resources[i].data))
+			if entries > zipParallelMinEntries || total > zipParallelMinBytes {
+				return false
+			}
+		}
+		return true
+	}
+	if editor.source != nil && editor.source.reader != nil {
+		reader := editor.source.reader
+		if reader.zip != nil {
+			for _, f := range reader.zip.File {
+				if isZipDirEntry(f) {
+					continue
+				}
+				entries++
+				total += f.UncompressedSize64
+				if entries > zipParallelMinEntries || total > zipParallelMinBytes {
+					return entries, total, true
+				}
+			}
+		} else if src := reader.encryptedSource(); src != nil {
+			for _, name := range src.names() {
+				entries++
+				if sz, ok := src.size(name); ok {
+					total += sz
+				}
+				if entries > zipParallelMinEntries || total > zipParallelMinBytes {
+					return entries, total, true
+				}
+			}
+		}
+		for name, data := range reader.files {
+			if reader.zip == nil || reader.fileIndex[name] == nil {
+				entries++
+			}
+			total += uint64(len(data))
+			if entries > zipParallelMinEntries || total > zipParallelMinBytes {
+				return entries, total, true
+			}
+		}
+		if !addResourceSizes() {
+			return entries, total, true
+		}
+		return entries, total, true
+	}
+	if len(editor.pages) == 0 {
+		return 0, 0, true
+	}
+	entries = len(editor.pages) + 3
+	if entries > zipParallelMinEntries {
+		return entries, total, true
+	}
+	if !addResourceSizes() {
+		return entries, total, true
+	}
+	for i := range editor.pages {
+		total += 512
+		for j := range editor.pages[i].Content.Layer {
+			total += uint64(len(editor.pages[i].Content.Layer[j].Objects)) * 256
+			if total > zipParallelMinBytes {
+				return entries, total, true
+			}
+		}
+	}
+	return entries, total, true
+}
+
+// newZipParallelWriter 在压缩写包且具备多核预算时创建有界并行预压缩流水线，小文档走同步直压快路
 // 入参: editor 编辑器快照, archive 输出归档, ctx 取消上下文
-// 返回: *zipParallelWriter 并行预压缩流水线，无需并行时返回nil
+// 返回: *zipParallelWriter 预压缩流水线，单核时返回nil
 func newZipParallelWriter(editor *Editor, archive *zip.Writer, ctx context.Context) *zipParallelWriter {
 	if editor.output == nil || editor.output.storeOnly || editor.output.options.Mode == CompressionUnchanged {
 		return nil
@@ -266,9 +389,9 @@ func newZipParallelWriter(editor *Editor, archive *zip.Writer, ctx context.Conte
 	return newZipParallelWriterWithMode(editor, archive, ctx, true)
 }
 
-// newZipParallelWriterAll 为原始及优化压缩写包创建有界并行预压缩流水线
+// newZipParallelWriterAll 为原始及优化压缩写包创建有界并行预压缩流水线，小文档走同步直压快路
 // 入参: editor 编辑器快照, archive 输出归档, ctx 取消上下文
-// 返回: *zipParallelWriter 并行预压缩流水线，单核时返回nil
+// 返回: *zipParallelWriter 预压缩流水线，单核时返回nil
 func newZipParallelWriterAll(editor *Editor, archive *zip.Writer, ctx context.Context) *zipParallelWriter {
 	if editor.output != nil && editor.output.storeOnly {
 		return nil
@@ -277,13 +400,33 @@ func newZipParallelWriterAll(editor *Editor, archive *zip.Writer, ctx context.Co
 	return newZipParallelWriterWithMode(editor, archive, ctx, optimize)
 }
 
-// newZipParallelWriterWithMode 按压缩模式初始化有界并行预压缩工作池
-// 入参: editor 编辑器快照, archive 输出归档, ctx 取消上下文, optimize 是否执行体积优化重压
-// 返回: *zipParallelWriter 并行预压缩流水线，单核时返回nil
+// newZipParallelWriterWithMode 按压缩模式与文档规模初始化同步直压或有界并行预压缩流水线
+// 入参: editor 编辑器快照, archive 输出归档, ctx 取消Context, optimize 是否执行体积优化重压
+// 返回: *zipParallelWriter 预压缩流水线，单核时返回nil
 func newZipParallelWriterWithMode(editor *Editor, archive *zip.Writer, ctx context.Context, optimize bool) *zipParallelWriter {
+	entries, estBytes, known := estimateZipWriteScale(editor)
+	return newZipParallelWriterWithHint(editor, archive, ctx, optimize, entries, estBytes, known)
+}
+
+// newZipParallelWriterWithHint 按已知或估算的条目与字节规模初始化同步直压或有界并行预压缩流水线
+// 入参: editor 编辑器快照, archive 输出归档, ctx 取消Context, optimize 是否执行体积优化重压, entries 估算条目数, estBytes 估算字节数, known 是否已确定规模
+// 返回: *zipParallelWriter 预压缩流水线，单核时返回nil
+func newZipParallelWriterWithHint(editor *Editor, archive *zip.Writer, ctx context.Context, optimize bool, entries int, estBytes uint64, known bool) *zipParallelWriter {
 	workers := conversionWorkers(ctx)
 	if workers <= 1 {
 		return nil
+	}
+	if known && entries <= zipParallelMinEntries && estBytes <= zipParallelMinBytes {
+		return &zipParallelWriter{
+			editor:     editor,
+			archive:    archive,
+			ctx:        ctx,
+			optimize:   optimize,
+			syncDirect: true,
+		}
+	}
+	if known && entries > 0 && entries < workers {
+		workers = entries
 	}
 	window := min(workers*2, 32)
 	maxBytes := int64(min(int64(workers)*(8<<20), 64<<20))
@@ -302,7 +445,6 @@ func newZipParallelWriterWithMode(editor *Editor, archive *zip.Writer, ctx conte
 		ring:     make([]*zipPreparedEntry, window),
 		window:   window,
 		maxBytes: maxBytes,
-		copyBuf:  make([]byte, 32*1024),
 		optimize: optimize,
 	}
 	for range workers {
@@ -482,108 +624,162 @@ func outputEntryMethod(name string, data []byte) uint16 {
 	return zip.Deflate
 }
 
-// compressDefaultBytesWithDeflater 使用默认压缩器完整压缩内存数据并响应取消
-// 入参: ctx 取消上下文, deflater 压缩器, data 未压缩数据
-// 返回: []byte DEFLATE编码字节, error 取消或编码错误
-func compressDefaultBytesWithDeflater(ctx context.Context, deflater *flate.Writer, data []byte) ([]byte, error) {
-	var compressed bytes.Buffer
-	deflater.Reset(&compressed)
+// acquireOutputBytesBuf 从对象池借用有界输出缓冲并按需预增长以消除多轮翻倍扩容
+// 入参: hint 预估输出字节数
+// 返回: *bytes.Buffer 可写缓冲
+func acquireOutputBytesBuf(hint int) *bytes.Buffer {
+	buf := outputBytesBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if hint > 0 {
+		want := min(hint, maxOutputPooledBuf)
+		if buf.Cap() < want {
+			buf.Grow(want)
+		}
+	}
+	return buf
+}
+
+// releaseOutputBytesBuf 重置并归还不超过上限的输出缓冲，避免超大块常驻对象池
+// 入参: buf 待归还缓冲
+func releaseOutputBytesBuf(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() <= maxOutputPooledBuf {
+		buf.Reset()
+		outputBytesBufPool.Put(buf)
+	}
+}
+
+// compressDefaultBytesWithDeflater 使用默认压缩器完整压缩内存数据并响应取消，返回池化缓冲由调用方写出后归还
+// 入参: ctx 取消Context, deflater 压缩器, data 未压缩数据
+// 返回: []byte DEFLATE编码字节, *bytes.Buffer 池化缓冲, error 取消或编码错误
+func compressDefaultBytesWithDeflater(ctx context.Context, deflater *flate.Writer, data []byte) ([]byte, *bytes.Buffer, error) {
+	compressed := acquireOutputBytesBuf(min(len(data)/3+256, 256<<10))
+	deflater.Reset(compressed)
 	for offset := 0; offset < len(data); {
 		if err := ctx.Err(); err != nil {
 			deflater.Reset(io.Discard)
-			return nil, err
+			releaseOutputBytesBuf(compressed)
+			return nil, nil, err
 		}
 		end := min(offset+64<<10, len(data))
 		if _, err := deflater.Write(data[offset:end]); err != nil {
 			deflater.Reset(io.Discard)
-			return nil, err
+			releaseOutputBytesBuf(compressed)
+			return nil, nil, err
 		}
 		offset = end
 	}
 	if err := deflater.Close(); err != nil {
 		deflater.Reset(io.Discard)
-		return nil, err
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, err
 	}
-	return compressed.Bytes(), ctx.Err()
+	if err := ctx.Err(); err != nil {
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, err
+	}
+	return compressed.Bytes(), compressed, nil
 }
 
-// compressOutputBytesWithDeflater 使用指定压缩器压缩内存数据并限制候选体积
-// 入参: ctx 取消上下文, deflater 压缩器, data 未压缩数据, limit 候选体积上限
-// 返回: []byte 更小的DEFLATE编码, error 取消或编码错误
-func compressOutputBytesWithDeflater(ctx context.Context, deflater *flate.Writer, data []byte, limit int) ([]byte, error) {
-	var compressed bytes.Buffer
-	output := &outputCompressionBuffer{buffer: &compressed, limit: min(limit, outputOptimizationBufferLimit)}
+// compressOutputBytesWithDeflater 使用指定压缩器压缩内存数据并限制候选体积，超限即归还池化缓冲零垃圾退出
+// 入参: ctx 取消Context, deflater 压缩器, data 未压缩数据, limit 候选体积上限
+// 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 取消或编码错误
+func compressOutputBytesWithDeflater(ctx context.Context, deflater *flate.Writer, data []byte, limit int) ([]byte, *bytes.Buffer, error) {
+	bound := min(limit, outputOptimizationBufferLimit)
+	compressed := acquireOutputBytesBuf(min(bound/2+256, 256<<10))
+	output := &outputCompressionBuffer{buffer: compressed, limit: bound}
 	deflater.Reset(output)
 	for offset := 0; offset < len(data); {
 		if err := ctx.Err(); err != nil {
 			deflater.Reset(io.Discard)
-			return nil, err
+			releaseOutputBytesBuf(compressed)
+			return nil, nil, err
 		}
 		end := min(offset+64<<10, len(data))
 		if _, err := deflater.Write(data[offset:end]); err != nil {
 			deflater.Reset(io.Discard)
+			releaseOutputBytesBuf(compressed)
 			if err == io.ErrShortBuffer {
-				return nil, ctx.Err()
+				return nil, nil, ctx.Err()
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		offset = end
 	}
 	if err := deflater.Close(); err != nil {
 		deflater.Reset(io.Discard)
+		releaseOutputBytesBuf(compressed)
 		if err == io.ErrShortBuffer {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	if compressed.Len() >= limit {
-		return nil, ctx.Err()
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, ctx.Err()
 	}
-	return compressed.Bytes(), ctx.Err()
+	if err := ctx.Err(); err != nil {
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, err
+	}
+	return compressed.Bytes(), compressed, nil
 }
 
-// compressOutputFileWithDeflater 分块重压缩ZIP条目，超过体积上限时立即早停
-// 入参: ctx 取消上下文, deflater 压缩器, file 原始条目, buffer 读取缓冲, limit 候选体积上限
-// 返回: []byte 更小的DEFLATE编码, error 读取、编码或取消错误
-func compressOutputFileWithDeflater(ctx context.Context, deflater *flate.Writer, file *zip.File, buffer []byte, limit int) ([]byte, error) {
+// compressOutputFileWithDeflater 分块重压缩ZIP条目，超过体积上限时立即早停并归还池化缓冲
+// 入参: ctx 取消Context, deflater 压缩器, file 原始条目, buffer 读取缓冲, limit 候选体积上限
+// 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 读取、编码或取消错误
+func compressOutputFileWithDeflater(ctx context.Context, deflater *flate.Writer, file *zip.File, buffer []byte, limit int) ([]byte, *bytes.Buffer, error) {
 	input, err := file.Open()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer input.Close()
-	var compressed bytes.Buffer
-	output := &outputCompressionBuffer{buffer: &compressed, limit: min(limit, outputOptimizationBufferLimit)}
+	bound := min(limit, outputOptimizationBufferLimit)
+	hint := min(bound/3+256, 256<<10)
+	if file.Method == zip.Deflate {
+		hint = min(bound, 512<<10)
+	}
+	compressed := acquireOutputBytesBuf(hint)
+	output := &outputCompressionBuffer{buffer: compressed, limit: bound}
 	deflater.Reset(output)
 	source := imageInput{ReadCloser: input, ctx: ctx}
 	_, err = io.CopyBuffer(deflater, source, buffer)
 	if output.exceeded {
 		deflater.Reset(io.Discard)
+		releaseOutputBytesBuf(compressed)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, nil, ctxErr
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	closeErr := deflater.Close()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		deflater.Reset(io.Discard)
-		return nil, ctxErr
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, ctxErr
 	}
 	if err != nil {
 		deflater.Reset(io.Discard)
-		return nil, err
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, err
 	}
 	if output.exceeded {
 		deflater.Reset(io.Discard)
-		return nil, nil
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, nil
 	}
 	if closeErr != nil {
 		deflater.Reset(io.Discard)
-		return nil, closeErr
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, closeErr
 	}
 	if compressed.Len() >= limit {
-		return nil, nil
+		releaseOutputBytesBuf(compressed)
+		return nil, nil, nil
 	}
-	return compressed.Bytes(), nil
+	return compressed.Bytes(), compressed, nil
 }
 
 // prepareOutputHeader 更新原始ZIP编码属性，保留名称、备注和字符集标记
@@ -633,7 +829,7 @@ func outputZIPExtra(extra []byte) []byte {
 }
 
 // WriteToWithOptions 按压缩策略写出OFD，签名文档不额外改写资源内容
-// 入参: ctx 取消上下文, writer 输出流, options 输出配置
+// 入参: ctx 取消Context, writer 输出流, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, options WriteOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
@@ -651,7 +847,7 @@ func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, optio
 // WritePagesTo 按指定顺序另存页面，仅为所选页面准备资源和压缩计划
 // 保留关联资源、目录、注释和签章外观，生成新文档标识，不改变原文档和撤销记录
 // 签章外观不代表原签名在导出文档中仍有效，页码不可重复或为空
-// 入参: ctx 取消上下文, writer 输出流, indexes 零基页码, options 输出配置
+// 入参: ctx 取消Context, writer 输出流, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []int, options WriteOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
@@ -673,7 +869,7 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 }
 
 // WritePagesToOutput 通过输出事务原子另存指定页面，取消或失败时自动回滚事务
-// 入参: ctx 取消上下文, target 保存目标, indexes 零基页码, options 输出配置
+// 入参: ctx 取消Context, target 保存目标, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes []int, options WriteOptions) (n int64, err error) {
 	if target == nil {
@@ -733,7 +929,31 @@ func (b *outputCompressionBuffer) Write(data []byte) (int, error) {
 	return b.buffer.Write(data)
 }
 
-// workerLoop 复用压缩器与读取缓冲并行处理预压缩任务
+// ensureCopyBuf 按需从对象池借用单份32KiB流式复制缓冲，在close时统一归还
+// 返回: []byte 32KiB复制缓冲
+func (w *zipParallelWriter) ensureCopyBuf() []byte {
+	if w.copyBufPtr == nil {
+		w.copyBufPtr, w.copyBuf = acquireZipCopyBuf()
+	}
+	return w.copyBuf
+}
+
+// ensureDeflater 在单线程同步直压模式下按需从对象池借用单个flate.Writer，在close时重置归还
+// 返回: *flate.Writer 复用的压缩器
+func (w *zipParallelWriter) ensureDeflater() *flate.Writer {
+	if w.deflater != nil {
+		return w.deflater
+	}
+	if w.optimize {
+		w.deflater = acquireOutputDeflater(io.Discard)
+	} else {
+		w.deflater = archiveDefaultDeflaterPool.Get().(*flate.Writer)
+		w.deflater.Reset(io.Discard)
+	}
+	return w.deflater
+}
+
+// workerLoop 复用池化压缩器与32KiB读取缓冲并行处理预压缩任务
 func (w *zipParallelWriter) workerLoop() {
 	var deflater *flate.Writer
 	if w.optimize {
@@ -747,7 +967,8 @@ func (w *zipParallelWriter) workerLoop() {
 			archiveDefaultDeflaterPool.Put(deflater)
 		}()
 	}
-	buffer := make([]byte, 32*1024)
+	bufPtr, buffer := acquireZipCopyBuf()
+	defer releaseZipCopyBuf(bufPtr)
 	for entry := range w.jobs {
 		if err := w.ctx.Err(); err != nil {
 			entry.err = err
@@ -759,13 +980,26 @@ func (w *zipParallelWriter) workerLoop() {
 	}
 }
 
+// release 归还条目的池化预压缩输出缓冲并清空切片引用，支持幂等调用
+func (e *zipPreparedEntry) release() {
+	if e == nil {
+		return
+	}
+	e.payload = nil
+	e.data = nil
+	if e.payloadBuf != nil {
+		releaseOutputBytesBuf(e.payloadBuf)
+		e.payloadBuf = nil
+	}
+}
+
 // prepareEntry 执行单个内存或原ZIP条目的预压缩与校验和计算
 // 入参: entry 任务条目, deflater 复用压缩器, buffer 读取缓冲
 func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *flate.Writer, buffer []byte) {
 	if entry.file != nil {
 		file := entry.file
 		limit := min(file.CompressedSize64, file.UncompressedSize64)
-		compressed, err := compressOutputFileWithDeflater(w.ctx, deflater, file, buffer, int(limit))
+		compressed, buf, err := compressOutputFileWithDeflater(w.ctx, deflater, file, buffer, int(limit))
 		if err != nil {
 			entry.err = err
 			return
@@ -774,6 +1008,7 @@ func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *flat
 			prepareOutputHeader(&entry.header, zip.Deflate, file.UncompressedSize64, uint64(len(compressed)), file.CRC32)
 			entry.kind = zipPreparedBytes
 			entry.payload = compressed
+			entry.payloadBuf = buf
 			entry.file = nil
 		} else if file.UncompressedSize64 < file.CompressedSize64 {
 			entry.kind = zipPreparedStoreFile
@@ -789,36 +1024,42 @@ func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *flat
 			method = zip.Store
 		}
 		payload := data
+		var payloadBuf *bytes.Buffer
 		if method == zip.Deflate {
-			compressed, err := compressDefaultBytesWithDeflater(w.ctx, deflater, data)
+			compressed, buf, err := compressDefaultBytesWithDeflater(w.ctx, deflater, data)
 			if err != nil {
 				entry.err = err
 				return
 			}
 			payload = compressed
+			payloadBuf = buf
 		}
 		prepareOutputHeader(&entry.header, method, uint64(len(data)), uint64(len(payload)), crc32.ChecksumIEEE(data))
 		entry.kind = zipPreparedBytes
 		entry.payload = payload
+		entry.payloadBuf = payloadBuf
 		entry.data = nil
 		return
 	}
 	payload := data
+	var payloadBuf *bytes.Buffer
 	method := uint16(zip.Store)
 	if !isPrecompressedOutputData(entry.header.Name, data) {
-		compressed, err := compressOutputBytesWithDeflater(w.ctx, deflater, data, len(data))
+		compressed, buf, err := compressOutputBytesWithDeflater(w.ctx, deflater, data, len(data))
 		if err != nil {
 			entry.err = err
 			return
 		}
 		if compressed != nil {
 			payload = compressed
+			payloadBuf = buf
 			method = zip.Deflate
 		}
 	}
 	prepareOutputHeader(&entry.header, method, uint64(len(data)), uint64(len(payload)), crc32.ChecksumIEEE(data))
 	entry.kind = zipPreparedBytes
 	entry.payload = payload
+	entry.payloadBuf = payloadBuf
 	entry.data = nil
 }
 
@@ -899,6 +1140,14 @@ func (w *zipParallelWriter) writeHead() error {
 		<-entry.done
 	}
 	w.inFlight -= entry.estBytes
+	return w.writePreparedEntry(entry)
+}
+
+// writePreparedEntry 将已预处理的条目写入目标ZIP归档并触发一致的进度与取消检查
+// 入参: entry 已就绪条目
+// 返回: error 写出或取消错误
+func (w *zipParallelWriter) writePreparedEntry(entry *zipPreparedEntry) error {
+	defer entry.release()
 	if entry.err != nil {
 		return entry.err
 	}
@@ -965,7 +1214,7 @@ func (w *zipParallelWriter) writeHead() error {
 		if err != nil {
 			return err
 		}
-		if _, err := io.CopyBuffer(out, imageInput{ReadCloser: io.NopCloser(payload), ctx: runCtx}, w.copyBuf); err != nil {
+		if _, err := io.CopyBuffer(out, imageInput{ReadCloser: io.NopCloser(payload), ctx: runCtx}, w.ensureCopyBuf()); err != nil {
 			return err
 		}
 		if w.optimize {
@@ -989,7 +1238,7 @@ func (w *zipParallelWriter) writeHead() error {
 		if err != nil {
 			return err
 		}
-		if _, err := io.CopyBuffer(out, imageInput{ReadCloser: io.NopCloser(input), ctx: runCtx}, w.copyBuf); err != nil {
+		if _, err := io.CopyBuffer(out, imageInput{ReadCloser: io.NopCloser(input), ctx: runCtx}, w.ensureCopyBuf()); err != nil {
 			return err
 		}
 		if w.optimize {
@@ -1001,11 +1250,15 @@ func (w *zipParallelWriter) writeHead() error {
 	return nil
 }
 
-// submitDir 按序提交目录条目，不阻塞后台预压缩
+// submitDir 按序提交目录条目，同步模式直写、并行模式不阻塞后台预压缩
 // 入参: header 目录条目属性
 // 返回: error 写出或取消错误
 func (w *zipParallelWriter) submitDir(header zip.FileHeader) error {
 	header.Extra = outputZIPExtra(header.Extra)
+	if w.syncDirect {
+		entry := zipPreparedEntry{kind: zipPreparedDir, header: header}
+		return w.writePreparedEntry(&entry)
+	}
 	if err := w.waitCapacity(0); err != nil {
 		return err
 	}
@@ -1017,6 +1270,10 @@ func (w *zipParallelWriter) submitDir(header zip.FileHeader) error {
 // 入参: header 条目属性, staged 暂存句柄
 // 返回: error 写出或取消错误
 func (w *zipParallelWriter) submitStaged(header zip.FileHeader, staged *editorStagedPage) error {
+	if w.syncDirect {
+		entry := zipPreparedEntry{kind: zipPreparedStaged, header: header, staged: staged}
+		return w.writePreparedEntry(&entry)
+	}
 	if err := w.waitCapacity(0); err != nil {
 		return err
 	}
@@ -1024,20 +1281,36 @@ func (w *zipParallelWriter) submitStaged(header zip.FileHeader, staged *editorSt
 	return nil
 }
 
-// submitEntry 按序提交内存条目，已压缩内容采用Store，其余交由worker并行预压缩
+// submitEntry 按序提交内存条目，同步模式单线程复用池化压缩器直写，并行模式交由worker预压缩
 // 入参: header 条目属性, data 原始数据
 // 返回: error 写出或取消错误
 func (w *zipParallelWriter) submitEntry(header zip.FileHeader, data []byte) error {
 	header.Extra = outputZIPExtra(header.Extra)
-	if isPrecompressedOutputData(header.Name, data) {
+	precompressed := isPrecompressedOutputData(header.Name, data)
+	if precompressed {
 		header.Method = zip.Store
 	}
 	if len(data) > outputOptimizationBufferLimit {
+		if w.syncDirect {
+			entry := zipPreparedEntry{kind: zipPreparedLargeEntry, header: header, data: data}
+			return w.writePreparedEntry(&entry)
+		}
 		if err := w.waitCapacity(0); err != nil {
 			return err
 		}
 		w.pushRing(&zipPreparedEntry{kind: zipPreparedLargeEntry, header: header, data: data})
 		return nil
+	}
+	if w.syncDirect {
+		entry := zipPreparedEntry{kind: zipPreparedBytes, header: header, data: data}
+		if (!w.optimize && header.Method == zip.Store) || (w.optimize && precompressed) {
+			prepareOutputHeader(&entry.header, zip.Store, uint64(len(data)), uint64(len(data)), crc32.ChecksumIEEE(data))
+			entry.payload = data
+			entry.data = nil
+		} else {
+			w.prepareEntry(&entry, w.ensureDeflater(), nil)
+		}
+		return w.writePreparedEntry(&entry)
 	}
 	est := int64(len(data)) + 4096
 	if err := w.waitCapacity(est); err != nil {
@@ -1056,13 +1329,17 @@ func (w *zipParallelWriter) submitEntry(header zip.FileHeader, data []byte) erro
 	return nil
 }
 
-// submitFile 按序提交未修改的原ZIP条目，非优化模式、已压缩后缀与已压缩TIFF零解压直通，其余并行预压缩
+// submitFile 按序提交未修改的原ZIP条目，非优化模式、已压缩后缀与已压缩TIFF零解压直通，其余按模式同步或并行预压缩
 // 入参: file 原始ZIP条目
 // 返回: error 写出或取消错误
 func (w *zipParallelWriter) submitFile(file *zip.File) error {
 	header := file.FileHeader
 	header.Extra = outputZIPExtra(header.Extra)
 	if !w.optimize || file.UncompressedSize64 > outputOptimizationBufferLimit {
+		if w.syncDirect {
+			entry := zipPreparedEntry{kind: zipPreparedRawFile, header: header, file: file}
+			return w.writePreparedEntry(&entry)
+		}
 		if err := w.waitCapacity(0); err != nil {
 			return err
 		}
@@ -1070,15 +1347,24 @@ func (w *zipParallelWriter) submitFile(file *zip.File) error {
 		return nil
 	}
 	if isPrecompressedOutputExt(file.Name) || isCompressedTIFFFile(file) {
-		if err := w.waitCapacity(0); err != nil {
-			return err
-		}
 		kind := zipPreparedRawFile
 		if file.UncompressedSize64 < file.CompressedSize64 {
 			kind = zipPreparedStoreFile
 		}
+		if w.syncDirect {
+			entry := zipPreparedEntry{kind: kind, header: header, file: file}
+			return w.writePreparedEntry(&entry)
+		}
+		if err := w.waitCapacity(0); err != nil {
+			return err
+		}
 		w.pushRing(&zipPreparedEntry{kind: kind, header: header, file: file})
 		return nil
+	}
+	if w.syncDirect {
+		entry := zipPreparedEntry{kind: zipPreparedRawFile, header: header, file: file}
+		w.prepareEntry(&entry, w.ensureDeflater(), w.ensureCopyBuf())
+		return w.writePreparedEntry(&entry)
 	}
 	est := int64(min(file.UncompressedSize64, file.CompressedSize64)) + 4096
 	if err := w.waitCapacity(est); err != nil {
@@ -1100,9 +1386,11 @@ func (w *zipParallelWriter) submitFile(file *zip.File) error {
 // flush 排空并按序写出环形队列中全部剩余条目
 // 返回: error 写出或取消错误
 func (w *zipParallelWriter) flush() error {
-	for w.count > 0 {
-		if err := w.writeHead(); err != nil {
-			return err
+	if !w.syncDirect {
+		for w.count > 0 {
+			if err := w.writeHead(); err != nil {
+				return err
+			}
 		}
 	}
 	if w.editor.output != nil && w.editor.output.ctx != nil {
@@ -1111,19 +1399,42 @@ func (w *zipParallelWriter) flush() error {
 	return w.ctx.Err()
 }
 
-// close 取消并等待全部后台预压缩worker退出，可重复调用
+// close 取消并等待全部后台预压缩worker退出并归还池化压缩器与缓冲，可重复调用
 func (w *zipParallelWriter) close() {
 	if w == nil || w.closed {
 		return
 	}
 	w.closed = true
-	w.cancel()
-	close(w.jobs)
-	w.group.Wait()
+	if !w.syncDirect {
+		w.cancel()
+		close(w.jobs)
+		w.group.Wait()
+		for w.count > 0 {
+			entry := w.ring[w.head]
+			w.ring[w.head] = nil
+			w.head = (w.head + 1) % len(w.ring)
+			w.count--
+			entry.release()
+		}
+	}
+	if w.deflater != nil {
+		if w.optimize {
+			releaseOutputDeflater(w.deflater)
+		} else {
+			w.deflater.Reset(io.Discard)
+			archiveDefaultDeflaterPool.Put(w.deflater)
+		}
+		w.deflater = nil
+	}
+	if w.copyBufPtr != nil {
+		releaseZipCopyBuf(w.copyBufPtr)
+		w.copyBufPtr = nil
+		w.copyBuf = nil
+	}
 }
 
 // outputSnapshot 创建只读输出配置，原签名存在时仅调整ZIP封装
-// 入参: ctx 取消上下文, options 输出配置
+// 入参: ctx 取消Context, options 输出配置
 // 返回: *Editor 输出快照, error 配置或资源错误
 func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Editor, error) {
 	ctx = e.runtime.context(ctx)
@@ -1179,14 +1490,24 @@ func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Edi
 			}
 		}
 	}
-	if err := snapshot.compressPatternPaints(); err != nil {
-		return nil, err
+	skipPattern := false
+	if e.source != nil {
+		var preErr error
+		skipPattern, preErr = snapshot.prescanSourceOutputResources(ctx)
+		if preErr != nil {
+			return nil, preErr
+		}
+	}
+	if !skipPattern {
+		if err := snapshot.compressPatternPaints(); err != nil {
+			return nil, err
+		}
 	}
 	return &snapshot, nil
 }
 
 // planMemoryLossyImages 在无源包新建模式下直接统计内存页面模型与资源映射，免建整包快照
-// 入参: ctx 取消上下文, options 压缩配置
+// 入参: ctx 取消Context, options 压缩配置
 // 返回: map[string]bool 允许有损压缩的图片路径, map[string]image.Point 最大显示像素需求, bool 是否可直接复用内存规划
 func (e *Editor) planMemoryLossyImages(ctx context.Context, options CompressionOptions) (map[string]bool, map[string]image.Point, bool) {
 	if e.source != nil || len(e.origins) != 0 {
@@ -1264,7 +1585,7 @@ func (e *Editor) planMemoryLossyImages(ctx context.Context, options CompressionO
 	walkObj = func(obj GraphicObject, m Matrix) bool {
 		switch obj.Type {
 		case "ImageObject", "Image":
-			return recordImage(obj.ImageObject, m)
+			return recordImage(*obj.ImageObject, m)
 		case "CompositeObject", "Composite":
 			return false
 		case "PathObject", "Path":
@@ -1296,7 +1617,7 @@ func (e *Editor) planMemoryLossyImages(ctx context.Context, options CompressionO
 }
 
 // compressionImageSafety 按当前入口保护蒙版及其原图和替换图像，不完整的文档结构不参与降采样
-// 入参: ctx 取消上下文, images 图片资源
+// 入参: ctx 取消Context, images 图片资源
 // 返回: map[string]bool 只能无损处理的资源路径, bool 是否可分析尺寸, error 读取或取消错误
 func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo) (map[string]bool, bool, error) {
 	names := make(map[string]bool)
@@ -1338,6 +1659,25 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 			return nil, false, err
 		}
 		if strings.HasSuffix(name, "/") {
+			continue
+		}
+		data, release, readErr := r.readFileViewPooledContext(ctx, name)
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		fastMasks, fastSafe, handled, fastErr := scanCompressionImageSafetyFast(ctx, data, name, structured)
+		release()
+		if fastErr != nil {
+			return nil, false, fastErr
+		}
+		if handled {
+			if !fastSafe {
+				safe = false
+				break
+			}
+			for _, id := range fastMasks {
+				masks[id] = true
+			}
 			continue
 		}
 		input, err := r.openFile(name)
@@ -1433,7 +1773,7 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 
 // signatureReferenceFiles 收集包内活动签名列表及版本独立签名列表中全部签名文件、签名值、印章及Reference保护集路径
 // excludeDoc大于等于0时跳过该索引对应的文档
-// 入参: ctx 取消上下文, excludeDoc 排除文档索引
+// 入参: ctx 取消Context, excludeDoc 排除文档索引
 // 返回: map[string]bool 受保护文件路径, error 读取或取消错误
 func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (map[string]bool, error) {
 	if ctx == nil {
@@ -1682,7 +2022,7 @@ func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (m
 }
 
 // documentVersionsForIndex 读取指定文档索引的全部具名版本清单
-// 入参: ctx 取消上下文, docIndex 文档索引
+// 入参: ctx 取消Context, docIndex 文档索引
 // 返回: []DocumentVersionInfo 版本信息列表, error 读取、解析或取消错误
 func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]DocumentVersionInfo, error) {
 	if docIndex == r.documentIndex {
@@ -1695,7 +2035,7 @@ func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]
 }
 
 // versionHasIndependentSignatureList 流式检查具名版本清单中是否存在有效的独立签名列表文件
-// 入参: ctx 取消上下文, versions 文档具名版本列表
+// 入参: ctx 取消Context, versions 文档具名版本列表
 // 返回: bool 是否存在独立签名列表, error 取消错误
 func (r *Reader) versionHasIndependentSignatureList(ctx context.Context, versions []DocumentVersionInfo) (bool, error) {
 	seen := make(map[string]bool)
@@ -2097,16 +2437,19 @@ func (e *Editor) writeOutputEntry(archive *zip.Writer, header zip.FileHeader, da
 	}
 	payload := data
 	header.Method = zip.Store
+	var compressedBuf *bytes.Buffer
 	if !precompressed {
-		compressed, err := e.compressOutputBytes(data, len(data))
+		compressed, buf, err := e.compressOutputBytes(data, len(data))
 		if err != nil {
 			return err
 		}
 		if compressed != nil {
 			payload = compressed
+			compressedBuf = buf
 			header.Method = zip.Deflate
 		}
 	}
+	defer releaseOutputBytesBuf(compressedBuf)
 	prepareOutputHeader(&header, header.Method, uint64(len(data)), uint64(len(payload)), crc32.ChecksumIEEE(data))
 	entry, err := archive.CreateRaw(&header)
 	if err != nil {
@@ -2142,15 +2485,15 @@ func (e *Editor) writeOutputBytes(writer io.Writer, data []byte) error {
 
 // compressOutputBytes 复用压缩器并限制候选体积，无收益时返回空值
 // 入参: data 未压缩数据, limit 候选体积上限
-// 返回: []byte 更小的DEFLATE编码, error 取消或编码错误
-func (e *Editor) compressOutputBytes(data []byte, limit int) ([]byte, error) {
+// 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 取消或编码错误
+func (e *Editor) compressOutputBytes(data []byte, limit int) ([]byte, *bytes.Buffer, error) {
 	return compressOutputBytesWithDeflater(e.output.ctx, e.output.compressor(io.Discard), data, limit)
 }
 
 // compressOutputFile 分块重压缩ZIP条目，超过体积上限且可回退时立即早停
 // 入参: file 原始条目, buffer 读取缓冲, limit 候选体积上限
-// 返回: []byte 更小的DEFLATE编码, error 读取、编码或取消错误
-func (e *Editor) compressOutputFile(file *zip.File, buffer []byte, limit int) ([]byte, error) {
+// 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 读取、编码或取消错误
+func (e *Editor) compressOutputFile(file *zip.File, buffer []byte, limit int) ([]byte, *bytes.Buffer, error) {
 	return compressOutputFileWithDeflater(e.output.ctx, e.output.compressor(io.Discard), file, buffer, limit)
 }
 
@@ -2178,6 +2521,10 @@ func (e *Editor) writeOutputFile(archive *zip.Writer, file *zip.File, buffer []b
 	header := file.FileHeader
 	header.Extra = outputZIPExtra(header.Extra)
 	var payload io.Reader
+	var compressedBuf *bytes.Buffer
+	defer func() {
+		releaseOutputBytesBuf(compressedBuf)
+	}()
 	if file.UncompressedSize64 <= outputOptimizationBufferLimit {
 		if isPrecompressedOutputExt(file.Name) || isCompressedTIFFFile(file) {
 			if file.UncompressedSize64 < file.CompressedSize64 {
@@ -2191,11 +2538,12 @@ func (e *Editor) writeOutputFile(archive *zip.Writer, file *zip.File, buffer []b
 			}
 		} else {
 			limit := min(file.CompressedSize64, file.UncompressedSize64)
-			compressed, err := e.compressOutputFile(file, buffer, int(limit))
+			compressed, buf, err := e.compressOutputFile(file, buffer, int(limit))
 			if err != nil {
 				return err
 			}
 			if compressed != nil {
+				compressedBuf = buf
 				prepareOutputHeader(&header, zip.Deflate, file.UncompressedSize64, uint64(len(compressed)), file.CRC32)
 				payload = bytes.NewReader(compressed)
 			} else if file.UncompressedSize64 < file.CompressedSize64 {
@@ -2234,4 +2582,356 @@ func (r *Renderer) outputContext() context.Context {
 		return r.pageContext
 	}
 	return context.Background()
+}
+
+// scanCompressionImageSafetyFast 单遍零反射扫描结构XML以收集蒙版关联图像并校验命名空间与结构安全性
+// 入参: ctx 取消Context, data 文件字节, name 文件路径, structured 是否结构化XML模式
+// 返回: []string 需保护的规范资源ID列表, bool 是否安全, bool 是否由快速扫描器完成, error 取消错误
+func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name string, structured bool) ([]string, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, err
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if len(data) >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
+		return nil, false, false, nil
+	}
+	n := len(data)
+	for pos < n && isXMLSpace(data[pos]) {
+		pos++
+	}
+	if pos >= n || data[pos] != '<' {
+		return nil, !structured && !strings.EqualFold(path.Ext(name), ".xml"), true, nil
+	}
+	type safetyFrame struct {
+		fullName []byte
+		local    string
+		space    string
+		nsMark   int
+	}
+	s := fastDocScanner{ctx: ctx, data: data, pos: pos, ns: make([]fastXMLNSBinding, 0, 8)}
+	stack := make([]safetyFrame, 0, 16)
+	var masks []string
+	seen := false
+	for {
+		s.steps++
+		if s.steps&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, false, err
+			}
+		}
+		if len(stack) == 0 {
+			s.skipWS()
+			if s.pos >= n {
+				return masks, seen, true, nil
+			}
+			if data[s.pos] != '<' {
+				return nil, false, true, nil
+			}
+		} else {
+			lt := bytes.IndexByte(data[s.pos:], '<')
+			if lt < 0 {
+				return nil, false, false, nil
+			}
+			if lt > 0 && !validFastXMLCharData(data[s.pos:s.pos+lt]) {
+				return nil, false, false, nil
+			}
+			s.pos += lt
+		}
+		if s.pos+1 >= n {
+			return nil, false, false, nil
+		}
+		next := data[s.pos+1]
+		if next == '!' {
+			if s.pos+4 <= n && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return nil, false, false, nil
+				}
+				continue
+			}
+			if len(stack) > 0 && s.pos+9 <= n && bytes.Equal(data[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(data[s.pos+9:], []byte("]]>"))
+				if idx < 0 {
+					return nil, false, false, nil
+				}
+				s.pos += 9 + idx + 3
+				continue
+			}
+			return nil, false, false, nil
+		}
+		if next == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return nil, false, false, nil
+			}
+			continue
+		}
+		if next == '/' {
+			if len(stack) == 0 {
+				return nil, false, false, nil
+			}
+			endStart := s.pos + 2
+			gt := bytes.IndexByte(data[endStart:], '>')
+			if gt < 0 {
+				return nil, false, false, nil
+			}
+			endName := bytes.TrimRight(data[endStart:endStart+gt], " \t\r\n")
+			top := stack[len(stack)-1]
+			if !bytes.Equal(endName, top.fullName) {
+				return nil, false, false, nil
+			}
+			s.pos = endStart + gt + 1
+			s.popNS(top.nsMark)
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		p := s.pos + 1
+		if p >= n || !validFastXMLNameStart(data[p]) {
+			return nil, false, false, nil
+		}
+		nameStart := p
+		colon := -1
+		for p < n {
+			c := data[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return nil, false, false, nil
+				}
+				colon = p
+			} else if c == '<' || c == '"' || c == '\'' || c == '=' || c < 0x20 {
+				return nil, false, false, nil
+			}
+			p++
+		}
+		if p == nameStart || p >= n {
+			return nil, false, false, nil
+		}
+		fullName := data[nameStart:p]
+		var prefix, localBytes []byte
+		if colon >= 0 {
+			prefix = data[nameStart:colon]
+			localBytes = data[colon+1 : p]
+			if len(prefix) == 0 || len(localBytes) == 0 || !validFastXMLNameStart(localBytes[0]) {
+				return nil, false, false, nil
+			}
+		} else {
+			localBytes = fullName
+		}
+		nsMark := len(s.ns)
+		var resRaw, subRaw, maskRaw []byte
+		var hasRes, hasSub, hasMask, selfEnd bool
+		var seenAttrs [16][]byte
+		seenCount := 0
+		needSpace := false
+		for {
+			wsStart := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n {
+				return nil, false, false, nil
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				if p+1 >= n || data[p+1] != '>' {
+					return nil, false, false, nil
+				}
+				selfEnd = true
+				p += 2
+				break
+			}
+			if needSpace && p == wsStart {
+				return nil, false, false, nil
+			}
+			if !validFastXMLNameStart(data[p]) {
+				return nil, false, false, nil
+			}
+			aStart := p
+			aColon := -1
+			for p < n {
+				c := data[p]
+				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+					break
+				}
+				if c == ':' {
+					if aColon >= 0 {
+						return nil, false, false, nil
+					}
+					aColon = p
+				} else if c == '<' || c == '"' || c == '\'' || c < 0x20 {
+					return nil, false, false, nil
+				}
+				p++
+			}
+			aEnd := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if aEnd == aStart || p >= n || data[p] != '=' {
+				return nil, false, false, nil
+			}
+			p++
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n || (data[p] != '"' && data[p] != '\'') {
+				return nil, false, false, nil
+			}
+			quote := data[p]
+			p++
+			vStart := p
+			hasAmp := false
+			for p < n && data[p] != quote {
+				b := data[p]
+				if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+					return nil, false, false, nil
+				}
+				if b == '&' {
+					hasAmp = true
+				}
+				p++
+			}
+			if p >= n {
+				return nil, false, false, nil
+			}
+			val := data[vStart:p]
+			p++
+			needSpace = true
+			fullAttr := data[aStart:aEnd]
+			if seenCount >= len(seenAttrs) {
+				return nil, false, false, nil
+			}
+			for i := 0; i < seenCount; i++ {
+				if bytes.Equal(seenAttrs[i], fullAttr) {
+					return nil, false, false, nil
+				}
+			}
+			seenAttrs[seenCount] = fullAttr
+			seenCount++
+			if aColon >= 0 {
+				aPrefix := data[aStart:aColon]
+				aLocal := data[aColon+1 : aEnd]
+				if len(aPrefix) == 0 || len(aLocal) == 0 || !validFastXMLNameStart(aLocal[0]) {
+					return nil, false, false, nil
+				}
+				if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
+					uri, ok := decodeXMLAttrValue(val)
+					if !ok {
+						return nil, false, false, nil
+					}
+					s.ns = append(s.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
+					continue
+				}
+				if len(aPrefix) != 3 || aPrefix[0] != 'x' || aPrefix[1] != 'm' || aPrefix[2] != 'l' {
+					return nil, false, false, nil
+				}
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return nil, false, false, nil
+					}
+				}
+				continue
+			}
+			aLocal := data[aStart:aEnd]
+			if len(aLocal) == 5 && string(aLocal) == "xmlns" {
+				uri, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false, false, nil
+				}
+				s.ns = append(s.ns, fastXMLNSBinding{prefix: "", uri: uri})
+				continue
+			}
+			switch string(aLocal) {
+			case "ResourceID":
+				resRaw = val
+				hasRes = true
+			case "Substitution":
+				subRaw = val
+				hasSub = true
+			case "ImageMask":
+				maskRaw = val
+				hasMask = true
+			default:
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return nil, false, false, nil
+					}
+				}
+			}
+		}
+		space, bound := s.lookupNS(prefix)
+		if !bound {
+			return nil, false, false, nil
+		}
+		s.pos = p
+		if len(stack) == 0 && seen {
+			return nil, false, true, nil
+		}
+		seen = true
+		if len(stack) != 0 && classifyOFDNamespace(space) == ofdXMLUnknown && space != stack[len(stack)-1].space {
+			return nil, false, true, nil
+		}
+		local := ""
+		if len(localBytes) == 9 && string(localBytes) == "Extension" {
+			local = "Extension"
+		} else if len(localBytes) == 4 && string(localBytes) == "Data" {
+			local = "Data"
+		}
+		if len(stack) != 0 && stack[len(stack)-1].local == "Extension" && local == "Data" {
+			if !selfEnd && !s.skipElement(fullName) {
+				return nil, false, false, nil
+			}
+			s.popNS(nsMark)
+			continue
+		}
+		if hasMask {
+			mv, ok := decodeXMLAttrValue(maskRaw)
+			if !ok {
+				return nil, false, false, nil
+			}
+			masks = append(masks, editorResourceID(mv))
+			resID := ""
+			if hasRes {
+				rv, ok := decodeXMLAttrValue(resRaw)
+				if !ok {
+					return nil, false, false, nil
+				}
+				resID = editorResourceID(rv)
+			}
+			masks = append(masks, resID)
+			if hasSub {
+				sv, ok := decodeXMLAttrValue(subRaw)
+				if !ok {
+					return nil, false, false, nil
+				}
+				if subID := editorResourceID(sv); subID != "" {
+					masks = append(masks, subID)
+				}
+			}
+		} else {
+			if hasRes && bytes.IndexByte(resRaw, '&') >= 0 {
+				if _, ok := decodeXMLAttrValue(resRaw); !ok {
+					return nil, false, false, nil
+				}
+			}
+			if hasSub && bytes.IndexByte(subRaw, '&') >= 0 {
+				if _, ok := decodeXMLAttrValue(subRaw); !ok {
+					return nil, false, false, nil
+				}
+			}
+		}
+		if selfEnd {
+			s.popNS(nsMark)
+			continue
+		}
+		stack = append(stack, safetyFrame{fullName: fullName, local: local, space: space, nsMark: nsMark})
+	}
 }

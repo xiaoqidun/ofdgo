@@ -691,9 +691,13 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 			for k := range page.Content.Layer[j].Objects {
 				object := &page.Content.Layer[j].Objects[k]
 				if old, ok := states[editorObjectID(*object)]; ok {
-					object.state = old.state
-					object.TextObject.layout = old.TextObject.layout
-					object.CompositeObject.states = old.CompositeObject.states
+					object.setCompositeState(old.compositeState())
+					if object.Type == "TextObject" && old.Type == "TextObject" {
+						object.TextObject.layout = old.TextObject.layout
+					}
+					if object.Type == "CompositeObject" && old.Type == "CompositeObject" {
+						object.CompositeObject.states = old.CompositeObject.states
+					}
 				}
 			}
 		}
@@ -906,9 +910,13 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 					for k := range page.Content.Layer[j].Objects {
 						object := &page.Content.Layer[j].Objects[k]
 						if old, ok := states[editorObjectID(*object)]; ok {
-							object.state = old.state
-							object.TextObject.layout = old.TextObject.layout
-							object.CompositeObject.states = old.CompositeObject.states
+							object.setCompositeState(old.compositeState())
+							if object.Type == "TextObject" && old.Type == "TextObject" {
+								object.TextObject.layout = old.TextObject.layout
+							}
+							if object.Type == "CompositeObject" && old.Type == "CompositeObject" {
+								object.CompositeObject.states = old.CompositeObject.states
+							}
 						}
 					}
 				}

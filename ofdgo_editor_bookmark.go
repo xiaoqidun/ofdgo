@@ -573,9 +573,13 @@ func (e *Editor) commitBookmarkSnapshot(reader *Reader) error {
 			for k := range current.Content.Layer[j].Objects {
 				object := &current.Content.Layer[j].Objects[k]
 				previous := states[editorObjectID(*object)]
-				object.state = previous.state
-				object.TextObject.layout = previous.TextObject.layout
-				object.CompositeObject.states = previous.CompositeObject.states
+				object.setCompositeState(previous.compositeState())
+				if object.Type == "TextObject" && previous.Type == "TextObject" {
+					object.TextObject.layout = previous.TextObject.layout
+				}
+				if object.Type == "CompositeObject" && previous.Type == "CompositeObject" {
+					object.CompositeObject.states = previous.CompositeObject.states
+				}
 			}
 		}
 	}

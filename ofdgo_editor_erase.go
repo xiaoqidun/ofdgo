@@ -571,12 +571,12 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 			case "TextObject":
 				t := object.TextObject
 				runs := textRunsByID[t.ID]
-				action, nextText := e.redactTextObject(t, runs, boxes, pageBox)
+				action, nextText := e.redactTextObject(*t, runs, boxes, pageBox)
 				if action == 2 {
 					toDelete = append(toDelete, t.ID)
 					report.RemovedText++
 				} else if action == 1 {
-					toUpdate = append(toUpdate, GraphicObject{Type: "TextObject", TextObject: nextText})
+					toUpdate = append(toUpdate, GraphicObject{Type: "TextObject", TextObject: &nextText})
 					report.RemovedText++
 				}
 			case "ImageObject":
@@ -585,7 +585,7 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 				if !ok || !boxIntersectsAny(imgBox, boxes) {
 					continue
 				}
-				masked, err := e.redactImagePixels(renderer, img, IdentityMatrix(), boxes, fillRGBA)
+				masked, err := e.redactImagePixels(renderer, *img, IdentityMatrix(), boxes, fillRGBA)
 				if err != nil {
 					return err
 				}
@@ -607,12 +607,12 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 				if !ok || !boxIntersectsAny(pathBox, boxes) {
 					continue
 				}
-				action, nextPath := e.redactPathObject(pathObj, pathBox, boxes)
+				action, nextPath := e.redactPathObject(*pathObj, pathBox, boxes)
 				if action == 2 {
 					toDelete = append(toDelete, pathObj.ID)
 					report.MaskedPaths++
 				} else if action == 1 {
-					toUpdate = append(toUpdate, GraphicObject{Type: "PathObject", PathObject: nextPath})
+					toUpdate = append(toUpdate, GraphicObject{Type: "PathObject", PathObject: &nextPath})
 					report.MaskedPaths++
 				}
 			case "CompositeObject":
@@ -687,7 +687,7 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 			FillColor:       &FillColor{Value: fillColor},
 			AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(rb.W), ofdNumber(rb.W), ofdNumber(rb.H), ofdNumber(rb.H)),
 		}
-		maskID, err := e.AddObject(page, GraphicObject{Type: "PathObject", PathObject: maskPath})
+		maskID, err := e.AddObject(page, GraphicObject{Type: "PathObject", PathObject: &maskPath})
 		if err != nil {
 			return err
 		}
@@ -697,7 +697,7 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 			if err != nil {
 				return err
 			}
-			txtID, err := e.AddObject(page, GraphicObject{Type: "TextObject", TextObject: txt})
+			txtID, err := e.AddObject(page, GraphicObject{Type: "TextObject", TextObject: &txt})
 			if err != nil {
 				return err
 			}
@@ -1408,12 +1408,12 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 			for bi, rb := range boxes {
 				localBoxes[bi] = inv.TransformBox(rb)
 			}
-			positioned, posErr := r.positionText(t, RenderState{}, textPosMetricsOnly)
+			positioned, posErr := r.positionText(*t, RenderState{}, textPosMetricsOnly)
 			if posErr != nil {
 				deleteMember = true
 				return nil
 			}
-			action, nextText := e.redactTextObject(t, []TextRun{positioned.Run}, localBoxes, Box{})
+			action, nextText := e.redactTextObject(*t, []TextRun{positioned.Run}, localBoxes, Box{})
 			if action == 0 {
 				return nil
 			}
@@ -1422,7 +1422,7 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 				return nil
 			}
 			nextObj := cloneEditorData(node.object)
-			nextObj.TextObject = nextText
+			nextObj.TextObject = &nextText
 			if err := node.update(nextObj); err != nil {
 				return err
 			}
@@ -1461,7 +1461,7 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 				deleteMember = true
 				return nil
 			}
-			action, nextPath := e.redactPathObject(p, localBox, localBoxes)
+			action, nextPath := e.redactPathObject(*p, localBox, localBoxes)
 			if action == 0 {
 				return nil
 			}
@@ -1470,7 +1470,7 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 				return nil
 			}
 			nextObj := cloneEditorData(node.object)
-			nextObj.PathObject = nextPath
+			nextObj.PathObject = &nextPath
 			if err := node.update(nextObj); err != nil {
 				return err
 			}
@@ -1492,15 +1492,13 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 			if node.object.Type != "ImageObject" {
 				return nil
 			}
-			img := node.object.ImageObject
+			img := *node.object.ImageObject
 			parentMat := node.parent
 			if !node.boundaryInCTM {
 				b, bErr := ParseBox(img.Boundary)
 				if bErr == nil {
-					imgCopy := img
-					imgCopy.Boundary = editorBoxString(Box{X: 0, Y: 0, W: b.W, H: b.H})
+					img.Boundary = editorBoxString(Box{X: 0, Y: 0, W: b.W, H: b.H})
 					parentMat = TranslationMatrix(b.X, b.Y).Multiply(node.parent)
-					img = imgCopy
 				}
 			}
 			masked, maskErr := e.redactImagePixels(r, img, parentMat, boxes, fillRGBA)
@@ -1634,7 +1632,7 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGB
 			for _, obj := range layer.Objects {
 				switch obj.Type {
 				case "TextObject":
-					action, nextText := e.redactTextObject(obj.TextObject, runsByID[obj.TextObject.ID], boxes, tplBox)
+					action, nextText := e.redactTextObject(*obj.TextObject, runsByID[obj.TextObject.ID], boxes, tplBox)
 					if action == 2 {
 						tplChanged = true
 						report.RemovedText++
@@ -1643,12 +1641,12 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGB
 					if action == 1 {
 						tplChanged = true
 						report.RemovedText++
-						kept = append(kept, GraphicObject{Type: "TextObject", TextObject: nextText})
+						kept = append(kept, GraphicObject{Type: "TextObject", TextObject: &nextText})
 						continue
 					}
 				case "ImageObject":
 					if imgBox, ok := objectBoundaryBox(obj); ok && boxIntersectsAny(imgBox, boxes) {
-						masked, maskErr := e.redactImagePixels(tplRenderer, obj.ImageObject, IdentityMatrix(), boxes, fillRGBA)
+						masked, maskErr := e.redactImagePixels(tplRenderer, *obj.ImageObject, IdentityMatrix(), boxes, fillRGBA)
 						if maskErr != nil {
 							restoreScope()
 							unbindTpl()
@@ -1673,7 +1671,7 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGB
 					}
 				case "PathObject":
 					if pathBox, ok := objectBoundaryBox(obj); ok && boxIntersectsAny(pathBox, boxes) {
-						action, nextPath := e.redactPathObject(obj.PathObject, pathBox, boxes)
+						action, nextPath := e.redactPathObject(*obj.PathObject, pathBox, boxes)
 						if action == 2 {
 							tplChanged = true
 							report.MaskedPaths++
@@ -1682,7 +1680,7 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGB
 						if action == 1 {
 							tplChanged = true
 							report.MaskedPaths++
-							kept = append(kept, GraphicObject{Type: "PathObject", PathObject: nextPath})
+							kept = append(kept, GraphicObject{Type: "PathObject", PathObject: &nextPath})
 							continue
 						}
 					}

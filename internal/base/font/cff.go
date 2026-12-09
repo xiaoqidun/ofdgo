@@ -31,13 +31,22 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-// cffCleanLimit 限制已规范化CFF不动点哈希缓存条目上限
-const cffCleanLimit = 512
+// cffCleanLimit与cffArenaPool上限控制CFF不动点缓存与多FD清洗复用池容量
+const (
+	cffCleanLimit        = 512
+	cffArenaPoolMaxBytes = 32 << 20
+	cffEndsPoolMaxLen    = 131072
+)
 
-// cffCleanMu与cffCleanKnown共同保护已规范化CFF不动点哈希缓存
+// cffCleanMu、cffCleanKnown与cffSanitizePool分别维护CFF不动点缓存与多FD清洗复用缓冲池
 var (
-	cffCleanMu    sync.RWMutex
-	cffCleanKnown = make(map[cffCleanKey]struct{})
+	cffCleanMu      sync.RWMutex
+	cffCleanKnown   = make(map[cffCleanKey]struct{})
+	cffSanitizePool = sync.Pool{
+		New: func() any {
+			return &cffSanitizeScratch{}
+		},
+	}
 )
 
 // cffDict 使用float64存储所有数值，以统一处理整数和实数
@@ -49,6 +58,22 @@ type cffCleanKey struct {
 	size  int
 	units uint16
 	norm  bool
+}
+
+// cffSanitizeScratch 复用多FD CFF清洗过程中的连续字形缓冲、偏移表与单字形输出缓冲
+type cffSanitizeScratch struct {
+	arena  []byte
+	ends   []int
+	output bytes.Buffer
+}
+
+// cffIndexPayload 描述待写入CFF输出流的字形索引载荷，支持既有索引字节或原地编码arena视图
+type cffIndexPayload struct {
+	raw     []byte
+	arena   []byte
+	ends    []int
+	offSize int
+	size    int
 }
 
 // isCFFClean 检查指定CFF数据是否已处于清洗或指定设计单位的规范化不动点
@@ -766,11 +791,13 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	if transformed {
 		target = &type2Font{}
 	}
-	inlined := make([][]byte, len(charStrings))
-	ranges := make([][2]int, len(charStrings))
-	arena := make([]byte, 0, len(data))
-	var output bytes.Buffer
+	scratch := acquireCFFSanitizeScratch(len(data), len(charStrings))
+	defer releaseCFFSanitizeScratch(scratch)
+	arena := scratch.arena
+	ends := scratch.ends
+	output := &scratch.output
 	var stack [48]float64
+	var steps int
 	for gid, cs := range charStrings {
 		font := &fonts[fdSelect[gid]]
 		if kind == 1 {
@@ -780,8 +807,8 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 			}
 		}
 		output.Reset()
-		steps := 0
-		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: &output, stripHints: true}
+		steps = 0
+		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: output, stripHints: true}
 		if !isIdentityCFFMatrix(matrices[fdSelect[gid]]) {
 			state.matrix = &matrices[fdSelect[gid]]
 		}
@@ -791,13 +818,11 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		if _, err := state.run(cs, 0); err != nil {
 			return nil, fmt.Errorf("CFF glyph %d: %w", gid, err)
 		}
-		start := len(arena)
 		arena = append(arena, output.Bytes()...)
-		ranges[gid] = [2]int{start, len(arena)}
+		ends = append(ends, len(arena))
 	}
-	for gid, r := range ranges {
-		inlined[gid] = arena[r[0]:r[1]:r[1]]
-	}
+	scratch.arena = arena
+	scratch.ends = ends
 	ros := slices.Clone(topDict[1230])
 	for op := 1230; op <= 1238; op++ {
 		delete(topDict, op)
@@ -837,20 +862,21 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		return nil, err
 	}
 	finalPrivData := encodeCFFDict(privateDict)
-	charStringsData, err := encodeCFFIndexChecked(inlined)
+	charPayload, err := makeCFFArenaPayload(arena, ends)
 	if err != nil {
 		return nil, err
 	}
+	numGlyphs := len(ends)
 	var out []byte
-	if len(inlined)-1 > 64999 && len(ros) == 3 {
-		out, err = encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, len(inlined), nil, charStringsData, nil, finalPrivData, nil)
+	if numGlyphs-1 > 64999 && len(ros) == 3 {
+		out, err = encodeSanitizedCIDCFFPayload([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, numGlyphs, nil, charPayload, nil, finalPrivData, nil)
 	} else {
 		var charsetData []byte
-		stringIndexData, charsetData, err = sanitizedCFFCharset(stringIndexData, len(inlined))
+		stringIndexData, charsetData, err = sanitizedCFFCharset(stringIndexData, numGlyphs)
 		if err != nil {
 			return nil, err
 		}
-		out, err = encodeSanitizedCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, stringIndexData, []byte{0, 0}, charsetData, charStringsData, finalPrivData, nil)
+		out, err = encodeSanitizedCFFPayload([]byte{1, 0, 4, 4}, nameIndexData, topDict, stringIndexData, []byte{0, 0}, charsetData, charPayload, finalPrivData, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -948,8 +974,12 @@ func sanitizedCFFCharset(stringIndexData []byte, numGlyphs int) ([]byte, []byte,
 	extendStrings := func(startSID, count int) ([]byte, error) {
 		combined := make([][]byte, len(origStrings)+count)
 		copy(combined, origStrings)
+		strBuf := make([]byte, 0, count*7)
 		for i := range count {
-			combined[len(origStrings)+i] = strconv.AppendInt([]byte{'g'}, int64(startSID+i), 10)
+			start := len(strBuf)
+			strBuf = append(strBuf, 'g')
+			strBuf = strconv.AppendInt(strBuf, int64(startSID+i), 10)
+			combined[len(origStrings)+i] = strBuf[start:len(strBuf)]
 		}
 		return encodeCFFIndexChecked(combined)
 	}
@@ -980,6 +1010,13 @@ func sanitizedCFFCharset(stringIndexData []byte, numGlyphs int) ([]byte, []byte,
 // 入参: header 头部, names 名称索引, dict 顶层字典, strings 字符串索引, globals 全局子程序索引, charset 字符集, chars 字形索引, private 私有字典, locals 局部子程序索引
 // 返回: []byte CFF字体数据, error 索引编码错误
 func encodeSanitizedCFF(header, names []byte, dict cffDict, strings, globals, charset, chars, private, locals []byte) ([]byte, error) {
+	return encodeSanitizedCFFPayload(header, names, dict, strings, globals, charset, cffIndexPayload{raw: chars, size: len(chars)}, private, locals)
+}
+
+// encodeSanitizedCFFPayload 按字典编码长度收敛偏移并一次性分配组装规范化字体
+// 入参: header 头部, names 名称索引, dict 顶层字典, strings 字符串索引, globals 全局子程序索引, charset 字符集, chars 字形索引载荷, private 私有字典, locals 局部子程序索引
+// 返回: []byte CFF字体数据, error 索引编码错误
+func encodeSanitizedCFFPayload(header, names []byte, dict cffDict, strings, globals, charset []byte, chars cffIndexPayload, private, locals []byte) ([]byte, error) {
 	if len(charset) > 0 {
 		dict[15] = []float64{0}
 	}
@@ -995,7 +1032,7 @@ func encodeSanitizedCFF(header, names []byte, dict cffDict, strings, globals, ch
 		}
 		charsetOffset := prefix + len(top)
 		charOffset := charsetOffset + len(charset)
-		privateOffset := charOffset + len(chars)
+		privateOffset := charOffset + chars.size
 		if (len(charset) == 0 || dict[15][0] == float64(charsetOffset)) && dict[17][0] == float64(charOffset) && dict[18][1] == float64(privateOffset) {
 			break
 		}
@@ -1005,12 +1042,19 @@ func encodeSanitizedCFF(header, names []byte, dict cffDict, strings, globals, ch
 		dict[17][0] = float64(charOffset)
 		dict[18][1] = float64(privateOffset)
 	}
-	var out bytes.Buffer
-	out.Grow(prefix + len(top) + len(charset) + len(chars) + len(private) + len(locals))
-	for _, part := range [][]byte{header, names, top, strings, globals, charset, chars, private, locals} {
-		out.Write(part)
-	}
-	return out.Bytes(), nil
+	total := prefix + len(top) + len(charset) + chars.size + len(private) + len(locals)
+	out := make([]byte, total)
+	pos := 0
+	pos += copy(out[pos:], header)
+	pos += copy(out[pos:], names)
+	pos += copy(out[pos:], top)
+	pos += copy(out[pos:], strings)
+	pos += copy(out[pos:], globals)
+	pos += copy(out[pos:], charset)
+	pos += chars.writeTo(out[pos : pos+chars.size])
+	pos += copy(out[pos:], private)
+	copy(out[pos:], locals)
+	return out, nil
 }
 
 // readRawCFFCharset 从原始CFF字典提取有效CID/SID字符集并编码为紧凑格式
@@ -1032,6 +1076,13 @@ func readRawCFFCharset(data []byte, dict cffDict, numGlyphs int) []byte {
 // 入参: header 头部, names 名称索引, dict 顶层字典, ros 注册排序补充信息, strings 字符串索引, globals 全局子程序索引, numGlyphs 字形总数, charset 可选字符集字节, chars 字形索引, fdExtra 可选FD附加字段, private 私有字典, locals 局部子程序索引
 // 返回: []byte CID CFF字体数据, error 字形数或偏移错误
 func encodeSanitizedCIDCFF(header, names []byte, dict cffDict, ros []float64, strings, globals []byte, numGlyphs int, charset, chars []byte, fdExtra cffDict, private, locals []byte) ([]byte, error) {
+	return encodeSanitizedCIDCFFPayload(header, names, dict, ros, strings, globals, numGlyphs, charset, cffIndexPayload{raw: chars, size: len(chars)}, fdExtra, private, locals)
+}
+
+// encodeSanitizedCIDCFFPayload 按单字体字典格式一次性分配组装标准CID CFF字体
+// 入参: header 头部, names 名称索引, dict 顶层字典, ros 注册排序补充信息, strings 字符串索引, globals 全局子程序索引, numGlyphs 字形总数, charset 可选字符集字节, chars 字形索引载荷, fdExtra 可选FD附加字段, private 私有字典, locals 局部子程序索引
+// 返回: []byte CID CFF字体数据, error 字形数或偏移错误
+func encodeSanitizedCIDCFFPayload(header, names []byte, dict cffDict, ros []float64, strings, globals []byte, numGlyphs int, charset []byte, chars cffIndexPayload, fdExtra cffDict, private, locals []byte) ([]byte, error) {
 	if numGlyphs < 2 || numGlyphs > 65535 {
 		return nil, fmt.Errorf("invalid CID CFF glyph count %d", numGlyphs)
 	}
@@ -1061,7 +1112,7 @@ func encodeSanitizedCIDCFF(header, names []byte, dict cffDict, ros []float64, st
 		charsetOff := prefix + len(top)
 		selectOff := charsetOff + len(charset)
 		charOff := selectOff + len(fdSelect)
-		arrayOff := charOff + len(chars)
+		arrayOff := charOff + chars.size
 		privOff := arrayOff + len(fdArray)
 		dict[15] = []float64{float64(charsetOff)}
 		dict[1237] = []float64{float64(selectOff)}
@@ -1077,12 +1128,20 @@ func encodeSanitizedCIDCFF(header, names []byte, dict cffDict, ros []float64, st
 			return nil, err
 		}
 		if len(nextTop) == len(top) && len(nextArray) == len(fdArray) {
-			var out bytes.Buffer
-			out.Grow(privOff + len(private) + len(locals))
-			for _, part := range [][]byte{header, names, nextTop, strings, globals, charset, fdSelect, chars, nextArray, private, locals} {
-				out.Write(part)
-			}
-			return out.Bytes(), nil
+			out := make([]byte, privOff+len(private)+len(locals))
+			pos := 0
+			pos += copy(out[pos:], header)
+			pos += copy(out[pos:], names)
+			pos += copy(out[pos:], nextTop)
+			pos += copy(out[pos:], strings)
+			pos += copy(out[pos:], globals)
+			pos += copy(out[pos:], charset)
+			pos += copy(out[pos:], fdSelect)
+			pos += chars.writeTo(out[pos : pos+chars.size])
+			pos += copy(out[pos:], nextArray)
+			pos += copy(out[pos:], private)
+			copy(out[pos:], locals)
+			return out, nil
 		}
 	}
 	return nil, fmt.Errorf("CID CFF offsets did not converge")
@@ -1292,8 +1351,13 @@ func parseCFFReal(data []byte) (string, int) {
 // 入参: dict CFF字典映射
 // 返回: []byte 编码后的字典数据
 func encodeCFFDict(dict cffDict) []byte {
-	buf := new(bytes.Buffer)
+	var keyStack [64]int
 	var keys []int
+	if len(dict) <= len(keyStack) {
+		keys = keyStack[:0]
+	} else {
+		keys = make([]int, 0, len(dict))
+	}
 	for k := range dict {
 		keys = append(keys, k)
 	}
@@ -1305,102 +1369,140 @@ func encodeCFFDict(dict cffDict) []byte {
 			break
 		}
 	}
+	out := make([]byte, 0, len(dict)*12)
 	for _, op := range keys {
 		vals := dict[op]
 		if len(vals) == 0 && (op >= 6 && op <= 9 || op == 1212 || op == 1213) {
 			continue
 		}
 		for _, val := range vals {
-			encodeNumberCFF(buf, val)
+			out = appendNumberCFF(out, val)
 		}
 		if op >= 1200 {
-			buf.WriteByte(12)
-			buf.WriteByte(byte(op - 1200))
+			out = append(out, 12, byte(op-1200))
 		} else {
-			buf.WriteByte(byte(op))
+			out = append(out, byte(op))
 		}
 	}
-	return buf.Bytes()
+	return out
 }
 
-// encodeNumberCFF 编码单个数值到CFF格式
-// 入参: buf 缓冲区, val 数值
-func encodeNumberCFF(buf *bytes.Buffer, val float64) {
+// appendNumberCFF 将单个数值按CFF格式零反射追加到字节切片
+// 入参: dst 目标字节切片, val 数值
+// 返回: []byte 追加后的字节切片
+func appendNumberCFF(dst []byte, val float64) []byte {
 	if val == math.Trunc(val) && val >= math.MinInt32 && val <= math.MaxInt32 {
 		iv := int(val)
 		if iv >= -107 && iv <= 107 {
-			buf.WriteByte(byte(iv + 139))
-		} else if iv >= 108 && iv <= 1131 {
+			return append(dst, byte(iv+139))
+		}
+		if iv >= 108 && iv <= 1131 {
 			iv -= 108
-			buf.WriteByte(byte((iv >> 8) + 247))
-			buf.WriteByte(byte(iv & 0xFF))
-		} else if iv >= -1131 && iv <= -108 {
+			return append(dst, byte((iv>>8)+247), byte(iv&0xFF))
+		}
+		if iv >= -1131 && iv <= -108 {
 			iv = -iv - 108
-			buf.WriteByte(byte((iv >> 8) + 251))
-			buf.WriteByte(byte(iv & 0xFF))
-		} else if iv >= -32768 && iv <= 32767 {
-			buf.WriteByte(28)
-			binary.Write(buf, binary.BigEndian, int16(iv))
-		} else {
-			buf.WriteByte(29)
-			binary.Write(buf, binary.BigEndian, int32(iv))
+			return append(dst, byte((iv>>8)+251), byte(iv&0xFF))
 		}
-	} else {
-		s := strconv.FormatFloat(val, 'g', -1, 64)
-		buf.WriteByte(30)
-		var nibbles []byte
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			var n byte
-			switch c {
-			case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-				n = byte(c - '0')
-			case '.':
-				n = 0xA
-			case 'E', 'e':
-				n = 0xB
-				if i+1 < len(s) && s[i+1] == '-' {
-					n = 0xC
-					i++
-				} else if i+1 < len(s) && s[i+1] == '+' {
-					i++
-				}
-			case '-':
-				n = 0xE
-			}
-			nibbles = append(nibbles, n)
+		if iv >= -32768 && iv <= 32767 {
+			dst = append(dst, 28)
+			return binary.BigEndian.AppendUint16(dst, uint16(int16(iv)))
 		}
-		nibbles = append(nibbles, 0xF)
-		if len(nibbles)%2 != 0 {
-			nibbles = append(nibbles, 0xF)
-		}
-		for i := 0; i < len(nibbles); i += 2 {
-			b := nibbles[i] << 4
-			if i+1 < len(nibbles) {
-				b |= nibbles[i+1]
-			}
-			buf.WriteByte(b)
-		}
+		dst = append(dst, 29)
+		return binary.BigEndian.AppendUint32(dst, uint32(int32(iv)))
 	}
+	var numStack [32]byte
+	s := strconv.AppendFloat(numStack[:0], val, 'g', -1, 64)
+	dst = append(dst, 30)
+	var nibbleStack [64]byte
+	nibbles := nibbleStack[:0]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		var n byte
+		switch c {
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			n = c - '0'
+		case '.':
+			n = 0xA
+		case 'E', 'e':
+			n = 0xB
+			if i+1 < len(s) && s[i+1] == '-' {
+				n = 0xC
+				i++
+			} else if i+1 < len(s) && s[i+1] == '+' {
+				i++
+			}
+		case '-':
+			n = 0xE
+		}
+		nibbles = append(nibbles, n)
+	}
+	nibbles = append(nibbles, 0xF)
+	if len(nibbles)%2 != 0 {
+		nibbles = append(nibbles, 0xF)
+	}
+	for i := 0; i < len(nibbles); i += 2 {
+		dst = append(dst, (nibbles[i]<<4)|nibbles[i+1])
+	}
+	return dst
 }
 
-// encodeCFFIndexChecked 校验项数和偏移范围后编码CFF索引结构
-// 入参: items 数据项列表
-// 返回: []byte 编码后的索引数据, error 项数或大小超限错误
-func encodeCFFIndexChecked(items [][]byte) ([]byte, error) {
-	count := len(items)
+// acquireCFFSanitizeScratch 从复用池借用多FD清洗临时缓冲并按需预留容量
+// 入参: dataLen 原始CFF字节长度, glyphCount 字形总数
+// 返回: *cffSanitizeScratch 临时缓冲实例
+func acquireCFFSanitizeScratch(dataLen, glyphCount int) *cffSanitizeScratch {
+	scratch := cffSanitizePool.Get().(*cffSanitizeScratch)
+	arenaCap := max(dataLen, glyphCount*16)
+	if cap(scratch.arena) < arenaCap {
+		scratch.arena = make([]byte, 0, arenaCap)
+	} else {
+		scratch.arena = scratch.arena[:0]
+	}
+	if cap(scratch.ends) < glyphCount {
+		scratch.ends = make([]int, 0, glyphCount)
+	} else {
+		scratch.ends = scratch.ends[:0]
+	}
+	scratch.output.Reset()
+	if scratch.output.Cap() < 256 {
+		scratch.output.Grow(256)
+	}
+	return scratch
+}
+
+// releaseCFFSanitizeScratch 归还多FD清洗临时缓冲并释放超限切片以防大内存常驻
+// 入参: scratch 临时缓冲实例
+func releaseCFFSanitizeScratch(scratch *cffSanitizeScratch) {
+	if cap(scratch.arena) > cffArenaPoolMaxBytes {
+		scratch.arena = nil
+	} else {
+		scratch.arena = scratch.arena[:0]
+	}
+	if cap(scratch.ends) > cffEndsPoolMaxLen {
+		scratch.ends = nil
+	} else {
+		scratch.ends = scratch.ends[:0]
+	}
+	if scratch.output.Cap() > 65536 {
+		scratch.output = bytes.Buffer{}
+	} else {
+		scratch.output.Reset()
+	}
+	cffSanitizePool.Put(scratch)
+}
+
+// cffIndexLayout 校验索引项数与字节总量并计算偏移宽度与总编码长度
+// 入参: count 项数, totalSize 条目字节总长
+// 返回: int 偏移宽度(1..4), int 编码总字节数, error 超限错误
+func cffIndexLayout(count int, totalSize uint64) (int, int, error) {
 	if count == 0 {
-		return []byte{0, 0}, nil
+		return 0, 2, nil
 	}
 	if count > math.MaxUint16 {
-		return nil, fmt.Errorf("CFF index count %d exceeds %d", count, math.MaxUint16)
-	}
-	var totalSize uint64
-	for _, item := range items {
-		totalSize += uint64(len(item))
+		return 0, 0, fmt.Errorf("CFF index count %d exceeds %d", count, math.MaxUint16)
 	}
 	if totalSize+1 > math.MaxUint32 {
-		return nil, fmt.Errorf("CFF index size %d exceeds uint32 limit", totalSize)
+		return 0, 0, fmt.Errorf("CFF index size %d exceeds uint32 limit", totalSize)
 	}
 	offSize := 1
 	if totalSize+1 > 255 {
@@ -1414,20 +1516,130 @@ func encodeCFFIndexChecked(items [][]byte) ([]byte, error) {
 	}
 	base := uint64(3) + uint64(count+1)*uint64(offSize)
 	if base+totalSize > uint64(int(^uint(0)>>1)) {
-		return nil, fmt.Errorf("CFF index buffer exceeds capacity")
+		return 0, 0, fmt.Errorf("CFF index buffer exceeds capacity")
 	}
-	data := make([]byte, int(base+totalSize))
-	binary.BigEndian.PutUint16(data, uint16(count))
+	return offSize, int(base + totalSize), nil
+}
+
+// makeCFFArenaPayload 校验连续arena字形切片并构造原地编码索引载荷
+// 入参: arena 连续字形字节, ends 各字形结束偏移
+// 返回: cffIndexPayload 索引载荷, error 超限错误
+func makeCFFArenaPayload(arena []byte, ends []int) (cffIndexPayload, error) {
+	offSize, total, err := cffIndexLayout(len(ends), uint64(len(arena)))
+	if err != nil {
+		return cffIndexPayload{}, err
+	}
+	return cffIndexPayload{arena: arena, ends: ends, offSize: offSize, size: total}, nil
+}
+
+// writeTo 将索引载荷一次性写入预分配目标切片并返回写入字节数
+// 入参: dst 目标切片（长度精确等于p.size）
+// 返回: int 写入字节数
+func (p cffIndexPayload) writeTo(dst []byte) int {
+	if p.raw != nil {
+		return copy(dst, p.raw)
+	}
+	count := len(p.ends)
+	if count == 0 {
+		dst[0], dst[1] = 0, 0
+		return 2
+	}
+	binary.BigEndian.PutUint16(dst[0:2], uint16(count))
+	dst[2] = byte(p.offSize)
+	offPos := 3
+	switch p.offSize {
+	case 1:
+		dst[offPos] = 1
+		offPos++
+		for _, end := range p.ends {
+			dst[offPos] = byte(end + 1)
+			offPos++
+		}
+	case 2:
+		binary.BigEndian.PutUint16(dst[offPos:], 1)
+		offPos += 2
+		for _, end := range p.ends {
+			binary.BigEndian.PutUint16(dst[offPos:], uint16(end+1))
+			offPos += 2
+		}
+	case 3:
+		dst[offPos], dst[offPos+1], dst[offPos+2] = 0, 0, 1
+		offPos += 3
+		for _, end := range p.ends {
+			v := uint32(end + 1)
+			dst[offPos], dst[offPos+1], dst[offPos+2] = byte(v>>16), byte(v>>8), byte(v)
+			offPos += 3
+		}
+	default:
+		binary.BigEndian.PutUint32(dst[offPos:], 1)
+		offPos += 4
+		for _, end := range p.ends {
+			binary.BigEndian.PutUint32(dst[offPos:], uint32(end+1))
+			offPos += 4
+		}
+	}
+	copy(dst[offPos:], p.arena)
+	return p.size
+}
+
+// encodeCFFIndexChecked 校验项数和偏移范围后一次性精确分配并编码CFF索引结构
+// 入参: items 数据项列表
+// 返回: []byte 编码后的索引数据, error 项数或大小超限错误
+func encodeCFFIndexChecked(items [][]byte) ([]byte, error) {
+	count := len(items)
+	if count == 0 {
+		return []byte{0, 0}, nil
+	}
+	var totalSize uint64
+	for _, item := range items {
+		totalSize += uint64(len(item))
+	}
+	offSize, total, err := cffIndexLayout(count, totalSize)
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, total)
+	binary.BigEndian.PutUint16(data[0:2], uint16(count))
 	data[2] = byte(offSize)
-	offset := uint64(1)
-	for i := 0; i <= count; i++ {
-		for j := 0; j < offSize; j++ {
-			data[3+i*offSize+offSize-1-j] = byte(offset >> (8 * j))
+	offPos := 3
+	offset := uint32(1)
+	switch offSize {
+	case 1:
+		data[offPos] = 1
+		offPos++
+		for _, item := range items {
+			offset += uint32(len(item))
+			data[offPos] = byte(offset)
+			offPos++
 		}
-		if i < count {
-			copy(data[base+offset-1:], items[i])
-			offset += uint64(len(items[i]))
+	case 2:
+		binary.BigEndian.PutUint16(data[offPos:], 1)
+		offPos += 2
+		for _, item := range items {
+			offset += uint32(len(item))
+			binary.BigEndian.PutUint16(data[offPos:], uint16(offset))
+			offPos += 2
 		}
+	case 3:
+		data[offPos], data[offPos+1], data[offPos+2] = 0, 0, 1
+		offPos += 3
+		for _, item := range items {
+			offset += uint32(len(item))
+			data[offPos], data[offPos+1], data[offPos+2] = byte(offset>>16), byte(offset>>8), byte(offset)
+			offPos += 3
+		}
+	default:
+		binary.BigEndian.PutUint32(data[offPos:], 1)
+		offPos += 4
+		for _, item := range items {
+			offset += uint32(len(item))
+			binary.BigEndian.PutUint32(data[offPos:], offset)
+			offPos += 4
+		}
+	}
+	dataPos := offPos
+	for _, item := range items {
+		dataPos += copy(data[dataPos:], item)
 	}
 	return data, nil
 }
@@ -1540,11 +1752,12 @@ func parseCFFWidths(data []byte, numGlyphs int) ([]uint16, error) {
 	}
 	widths := make([]uint16, numGlyphs)
 	var stack [48]float64
+	var steps int
 	for gid, program := range font.chars {
 		if len(program) == 0 {
 			program = []byte{14}
 		}
-		steps := 0
+		steps = 0
 		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
 		if _, err := state.run(program, 0); err != nil && !state.widthSet {
 			state.width = font.def

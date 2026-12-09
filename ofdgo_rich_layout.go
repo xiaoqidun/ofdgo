@@ -340,7 +340,7 @@ func richUnion(a, b Box) Box {
 // 返回: GraphicObject 路径图元
 func richRectangle(box Box, color string) GraphicObject {
 	fill, stroke := true, false
-	return GraphicObject{Type: "PathObject", PathObject: PathObject{Boundary: editorBoxString(box), Fill: &fill, Stroke: &stroke, FillColor: &FillColor{Value: color}, AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(box.W), ofdNumber(box.W), ofdNumber(box.H), ofdNumber(box.H))}}
+	return GraphicObject{Type: "PathObject", PathObject: &PathObject{Boundary: editorBoxString(box), Fill: &fill, Stroke: &stroke, FillColor: &FillColor{Value: color}, AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(box.W), ofdNumber(box.W), ofdNumber(box.H), ofdNumber(box.H))}}
 }
 
 // LayoutRichText 生成局部坐标的标准文字和路径，不修改页面或编辑历史
@@ -587,7 +587,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 						return richLayout{}, err
 					}
 					path.FillColor = &FillColor{Value: "128 128 128"}
-					shadows = append(shadows, GraphicObject{Type: "PathObject", PathObject: path})
+					shadows = append(shadows, GraphicObject{Type: "PathObject", PathObject: &path})
 				}
 				anchor := len(result.objects)
 				for _, owner := range owners[from+span.start : from+span.end] {
@@ -595,7 +595,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 						result.anchors[owner] = anchor
 					}
 				}
-				result.objects = append(result.objects, GraphicObject{Type: "TextObject", TextObject: text})
+				result.objects = append(result.objects, GraphicObject{Type: "TextObject", TextObject: &text})
 				thickness := max(0.05, format.Size*0.05)
 				if format.Underline && decorationWidth > 0 {
 					result.objects = append(result.objects, richRectangle(Box{X: span.x, Y: y + ascent + format.Size*0.1, W: decorationWidth, H: thickness}, richColor(format.Color)))
@@ -650,13 +650,13 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 		text.Visible = &visible
 		text.TextCode = []TextCode{{X: "0", Y: ofdNumber(metrics[i].ascent), Value: " "}}
 		result.anchors[i] = len(result.objects)
-		result.objects = append(result.objects, GraphicObject{Type: "TextObject", TextObject: text})
+		result.objects = append(result.objects, GraphicObject{Type: "TextObject", TextObject: &text})
 	}
 	for i := range result.objects {
 		if result.objects[i].Type != "TextObject" {
 			continue
 		}
-		text := &result.objects[i].TextObject
+		text := result.objects[i].TextObject
 		text.Boundary = editorBoxString(result.bounds)
 		for j := range text.TextCode {
 			code := &text.TextCode[j]

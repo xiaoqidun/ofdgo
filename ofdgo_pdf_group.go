@@ -481,6 +481,340 @@ func (p *pdfImporter) group(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error
 	return err
 }
 
+// pdfSameGroupPaint 零分配比较两个纯色画刷是否等价，仅在双侧均含独立专色结构时回退深度比较
+// 入参: a 首画刷, b 次画刷
+// 返回: bool 是否完全等价
+func pdfSameGroupPaint(a, b pdfgo.Paint) bool {
+	if a.RGB != b.RGB || a.Alpha != b.Alpha || a.Values != b.Values || a.None != b.None || a.SourceSpace != b.SourceSpace || a.Process != b.Process || !pdfSameColorSpace(a.Space, b.Space) {
+		return false
+	}
+	if a.CMYK != b.CMYK {
+		if a.CMYK == nil || b.CMYK == nil || *a.CMYK != *b.CMYK {
+			return false
+		}
+	}
+	if a.Colorant != b.Colorant {
+		if a.Colorant == nil || b.Colorant == nil || !reflect.DeepEqual(a.Colorant, b.Colorant) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfSingleSegmentStroke 解析构造单直线段无虚线描边的正绕向严格凸闭合轮廓及精确包围盒，跳过平面布尔归一化
+// 入参: shape 单条几何路径, width 描边线宽, capName 线帽样式名
+// 返回: GeometryPath 正绕向闭合轮廓, Box 精确包围盒, bool 是否命中快路
+func pdfSingleSegmentStroke(shape GeometryPath, width float64, capName string) (GeometryPath, Box, bool) {
+	if len(shape) != 2 || shape[0].Verb != GeometryMove || shape[1].Verb != GeometryLine || width <= 0 || !finite(width) {
+		return nil, Box{}, false
+	}
+	p0, p1 := shape[0].End, shape[1].End
+	dx, dy := p1.X-p0.X, p1.Y-p0.Y
+	dist := math.Hypot(dx, dy)
+	if dist <= 1e-9 || !finite(dist) {
+		return nil, Box{}, false
+	}
+	half := width * 0.5
+	tx, ty := dx/dist, dy/dist
+	nx, ny := -ty*half, tx*half
+	if capName == "Round" {
+		const kappa = 0.5522847498307936
+		rx, ry := tx*half, ty*half
+		kx, ky := rx*kappa, ry*kappa
+		knx, kny := nx*kappa, ny*kappa
+		q0 := Point{X: p0.X - nx, Y: p0.Y - ny}
+		q1 := Point{X: p1.X - nx, Y: p1.Y - ny}
+		q2 := Point{X: p1.X + rx, Y: p1.Y + ry}
+		q3 := Point{X: p1.X + nx, Y: p1.Y + ny}
+		q4 := Point{X: p0.X + nx, Y: p0.Y + ny}
+		q5 := Point{X: p0.X - rx, Y: p0.Y - ry}
+		out := GeometryPath{
+			{Verb: GeometryMove, End: q0},
+			{Verb: GeometryLine, End: q1},
+			{Verb: GeometryCubic, Control1: Point{X: q1.X + kx, Y: q1.Y + ky}, Control2: Point{X: q2.X - knx, Y: q2.Y - kny}, End: q2},
+			{Verb: GeometryCubic, Control1: Point{X: q2.X + knx, Y: q2.Y + kny}, Control2: Point{X: q3.X + kx, Y: q3.Y + ky}, End: q3},
+			{Verb: GeometryLine, End: q4},
+			{Verb: GeometryCubic, Control1: Point{X: q4.X - kx, Y: q4.Y - ky}, Control2: Point{X: q5.X + knx, Y: q5.Y + kny}, End: q5},
+			{Verb: GeometryCubic, Control1: Point{X: q5.X - knx, Y: q5.Y - kny}, Control2: Point{X: q0.X - kx, Y: q0.Y - ky}, End: q0},
+			{Verb: GeometryClose},
+		}
+		minX, maxX := math.Min(p0.X, p1.X)-half, math.Max(p0.X, p1.X)+half
+		minY, maxY := math.Min(p0.Y, p1.Y)-half, math.Max(p0.Y, p1.Y)+half
+		return out, Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}, true
+	}
+	if capName == "Square" {
+		p0 = Point{X: p0.X - tx*half, Y: p0.Y - ty*half}
+		p1 = Point{X: p1.X + tx*half, Y: p1.Y + ty*half}
+	} else if capName != "Butt" {
+		return nil, Box{}, false
+	}
+	v0 := Point{X: p0.X - nx, Y: p0.Y - ny}
+	v1 := Point{X: p1.X - nx, Y: p1.Y - ny}
+	v2 := Point{X: p1.X + nx, Y: p1.Y + ny}
+	v3 := Point{X: p0.X + nx, Y: p0.Y + ny}
+	minX := math.Min(math.Min(v0.X, v1.X), math.Min(v2.X, v3.X))
+	maxX := math.Max(math.Max(v0.X, v1.X), math.Max(v2.X, v3.X))
+	minY := math.Min(math.Min(v0.Y, v1.Y), math.Min(v2.Y, v3.Y))
+	maxY := math.Max(math.Max(v0.Y, v1.Y), math.Max(v2.Y, v3.Y))
+	out := GeometryPath{
+		{Verb: GeometryMove, End: v0},
+		{Verb: GeometryLine, End: v1},
+		{Verb: GeometryLine, End: v2},
+		{Verb: GeometryLine, End: v3},
+		{Verb: GeometryClose},
+	}
+	return out, Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}, true
+}
+
+// pdfEnsurePositiveConvex 零分配检测单圈纯直线严格凸多边形并统一为正有向面积绕向，免去布尔简化开销
+// 入参: path 待检路径, inPlace 是否允许原地翻转独占切片
+// 返回: GeometryPath 正绕向闭合凸路径, bool 是否为严格凸单圈多边形
+func pdfEnsurePositiveConvex(path GeometryPath, inPlace bool) (GeometryPath, bool) {
+	if len(path) < 3 || path[0].Verb != GeometryMove {
+		return nil, false
+	}
+	var stack [64]Point
+	pts := stack[:0]
+	closed := false
+	for i, seg := range path {
+		switch seg.Verb {
+		case GeometryMove:
+			if i != 0 {
+				return nil, false
+			}
+			pts = append(pts, seg.End)
+		case GeometryLine:
+			if closed {
+				return nil, false
+			}
+			last := pts[len(pts)-1]
+			if math.Abs(seg.End.X-last.X) > 1e-12 || math.Abs(seg.End.Y-last.Y) > 1e-12 {
+				pts = append(pts, seg.End)
+			}
+		case GeometryClose:
+			if closed {
+				return nil, false
+			}
+			closed = true
+		default:
+			return nil, false
+		}
+	}
+	if len(pts) > 1 && math.Abs(pts[len(pts)-1].X-pts[0].X) <= 1e-12 && math.Abs(pts[len(pts)-1].Y-pts[0].Y) <= 1e-12 {
+		pts = pts[:len(pts)-1]
+	}
+	n := len(pts)
+	if n < 3 {
+		return nil, false
+	}
+	sign := 0
+	area2 := 0.0
+	for i := range n {
+		a := pts[i]
+		b := pts[(i+1)%n]
+		c := pts[(i+2)%n]
+		area2 += a.X*b.Y - b.X*a.Y
+		cross := (b.X-a.X)*(c.Y-b.Y) - (b.Y-a.Y)*(c.X-b.X)
+		if math.Abs(cross) <= 1e-12 {
+			continue
+		}
+		curSign := 1
+		if cross < 0 {
+			curSign = -1
+		}
+		if sign == 0 {
+			sign = curSign
+		} else if sign != curSign {
+			return nil, false
+		}
+	}
+	if sign == 0 || math.Abs(area2) <= 1e-12 {
+		return nil, false
+	}
+	if area2 > 0 && closed {
+		return path, true
+	}
+	if inPlace && len(path) == n+1 && closed {
+		path[0] = GeometrySegment{Verb: GeometryMove, End: pts[0]}
+		for i := 1; i < n; i++ {
+			path[i] = GeometrySegment{Verb: GeometryLine, End: pts[n-i]}
+		}
+		path[n] = GeometrySegment{Verb: GeometryClose}
+		return path, true
+	}
+	out := make(GeometryPath, n+1)
+	if area2 > 0 {
+		out[0] = GeometrySegment{Verb: GeometryMove, End: pts[0]}
+		for i := 1; i < n; i++ {
+			out[i] = GeometrySegment{Verb: GeometryLine, End: pts[i]}
+		}
+	} else {
+		out[0] = GeometrySegment{Verb: GeometryMove, End: pts[0]}
+		for i := 1; i < n; i++ {
+			out[i] = GeometrySegment{Verb: GeometryLine, End: pts[n-i]}
+		}
+	}
+	out[n] = GeometrySegment{Verb: GeometryClose}
+	return out, true
+}
+
+// pdfGroupPathsBounds 无需拼接切片即可计算多段几何路径的精确并集外接框
+// 入参: geometry 几何后端, isDefault 是否默认后端, paths 几何路径列表
+// 返回: Box 精确外接框, error 边界度量错误
+func pdfGroupPathsBounds(geometry GeometryBackend, isDefault bool, paths []GeometryPath) (Box, error) {
+	var total Box
+	hasTotal := false
+	for _, path := range paths {
+		if len(path) == 0 {
+			continue
+		}
+		var box Box
+		linear := isDefault
+		if linear {
+			for _, seg := range path {
+				if seg.Verb != GeometryMove && seg.Verb != GeometryLine && seg.Verb != GeometryClose {
+					linear = false
+					break
+				}
+			}
+		}
+		if linear {
+			var b pdfPointBounds
+			for _, seg := range path {
+				if seg.Verb != GeometryClose {
+					b.add(pdfgo.Point{X: seg.End.X, Y: seg.End.Y})
+				}
+			}
+			if !b.found {
+				continue
+			}
+			box = Box{X: b.minX, Y: b.minY, W: b.maxX - b.minX, H: b.maxY - b.minY}
+		} else {
+			var err error
+			box, err = geometry.Bounds(path)
+			if err != nil {
+				return Box{}, err
+			}
+		}
+		total = geometryBoxUnion(total, box, hasTotal)
+		hasTotal = true
+	}
+	return total, nil
+}
+
+// pdfEncodeGeometryPathsOFD 将多条几何路径按统一原点偏移直接以纳米级毫米精度流式编码为OFD路径数据
+// 入参: paths 几何路径列表, offsetX 原点X, offsetY 原点Y
+// 返回: string OFD紧缩路径数据, error 非有限坐标或不支持指令错误
+func pdfEncodeGeometryPathsOFD(paths []GeometryPath, offsetX, offsetY float64) (string, error) {
+	estBytes := 0
+	for _, p := range paths {
+		for _, seg := range p {
+			switch seg.Verb {
+			case GeometryMove, GeometryLine:
+				estBytes += 26
+			case GeometryQuad:
+				estBytes += 46
+			case GeometryCubic:
+				estBytes += 68
+			case GeometryArc:
+				estBytes += 60
+			case GeometryClose:
+				estBytes += 2
+			}
+		}
+	}
+	if estBytes == 0 {
+		return "", nil
+	}
+	buf := make([]byte, 0, estBytes)
+	first := true
+	for _, p := range paths {
+		for _, seg := range p {
+			if !first {
+				buf = append(buf, ' ')
+			}
+			first = false
+			switch seg.Verb {
+			case GeometryMove:
+				if !finite(seg.End.X) || !finite(seg.End.Y) {
+					return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				}
+				buf = append(buf, 'M', ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.Y-offsetY)
+			case GeometryLine:
+				if !finite(seg.End.X) || !finite(seg.End.Y) {
+					return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				}
+				buf = append(buf, 'L', ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.Y-offsetY)
+			case GeometryQuad:
+				if !finite(seg.Control1.X) || !finite(seg.Control1.Y) || !finite(seg.End.X) || !finite(seg.End.Y) {
+					return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				}
+				buf = append(buf, 'Q', ' ')
+				buf = codecpdf.AppendMM(buf, seg.Control1.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.Control1.Y-offsetY)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.Y-offsetY)
+			case GeometryCubic:
+				if !finite(seg.Control1.X) || !finite(seg.Control1.Y) || !finite(seg.Control2.X) || !finite(seg.Control2.Y) || !finite(seg.End.X) || !finite(seg.End.Y) {
+					return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				}
+				buf = append(buf, 'B', ' ')
+				buf = codecpdf.AppendMM(buf, seg.Control1.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.Control1.Y-offsetY)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.Control2.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.Control2.Y-offsetY)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.Y-offsetY)
+			case GeometryArc:
+				if !finite(seg.RadiusX) || !finite(seg.RadiusY) || !finite(seg.Rotation) || !finite(seg.End.X) || !finite(seg.End.Y) {
+					return "", fmt.Errorf("invalid non-finite geometry coordinate")
+				}
+				buf = append(buf, 'A', ' ')
+				buf = codecpdf.AppendMM(buf, seg.RadiusX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.RadiusY)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.Rotation)
+				buf = append(buf, ' ')
+				if seg.Large {
+					buf = append(buf, '1')
+				} else {
+					buf = append(buf, '0')
+				}
+				buf = append(buf, ' ')
+				if seg.Sweep {
+					buf = append(buf, '1')
+				} else {
+					buf = append(buf, '0')
+				}
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.X-offsetX)
+				buf = append(buf, ' ')
+				buf = codecpdf.AppendMM(buf, seg.End.Y-offsetY)
+			case GeometryClose:
+				buf = append(buf, 'C')
+			default:
+				return "", fmt.Errorf("unsupported geometry command %d", seg.Verb)
+			}
+		}
+	}
+	return string(buf), nil
+}
+
 // groupPaths 将正常混合的透明路径组分解为标准矢量区域
 // 入参: mark 组状态, walk 内容访问函数, visitor 页面访问器
 // 返回: error 无法矢量表达或几何错误
@@ -489,6 +823,7 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 	if err != nil {
 		return err
 	}
+	_, isDefault := geometry.(DefaultBackend)
 	var regions []pdfPaintRegion
 	var combined []pdfGroupShape
 	var combinedBox Box
@@ -528,15 +863,11 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 		if path.Style.SoftMask != nil || path.Style.BlendMode != "" && path.Style.BlendMode != "Normal" && path.Style.BlendMode != "Compatible" {
 			return &pdfgo.UnsupportedError{Feature: "masked or blended transparent group content"}
 		}
-		data, err := codecpdf.PathData(p.ctx, path.Path, p.matrix, 0, 0)
+		shape, err := pdfGeometryPath(p.ctx, path.Path, p.matrix)
 		if err != nil {
 			return err
 		}
-		shape, err := ParseGeometryPath(data)
-		if err != nil {
-			return err
-		}
-		for _, stroke := range []bool{false, true} {
+		for _, stroke := range [2]bool{false, true} {
 			if stroke && !path.Stroke || !stroke && !path.Fill {
 				continue
 			}
@@ -552,71 +883,107 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 			}
 			opaque = opaque && color.Alpha == 1
 			if paint == nil {
-				paint, clips = &color, path.Style.Clips
+				c := color
+				paint, clips = &c, path.Style.Clips
 				intent = path.Style.RenderingIntent
 				origin = pdfObjectOrigin{sequence: path.Sequence}
-			} else if !reflect.DeepEqual(clips, path.Style.Clips) {
+			} else if !sameClipPrefix(clips, path.Style.Clips) {
 				return fmt.Errorf("%w: independently clipped group content", errPDFGroupRaster)
-			} else if color.Alpha != 1 || !reflect.DeepEqual(*paint, color) || intent != path.Style.RenderingIntent {
+			} else if color.Alpha != 1 || !pdfSameGroupPaint(*paint, color) || intent != path.Style.RenderingIntent {
 				if len(combined) != 0 {
 					regions = append(regions, pdfPaintRegion{paint: *paint, shapes: combined, box: combinedBox, intent: intent, origin: origin})
 					combined = nil
 					combinedBox = Box{}
 				}
-				paint = &color
+				c := color
+				paint = &c
 				intent = path.Style.RenderingIntent
 				origin = pdfObjectOrigin{sequence: path.Sequence}
 			}
 			outline := shape
 			evenOdd := path.Path.EvenOdd
+			preNormalized := false
+			var preBox Box
+			hasPreBox := false
 			if stroke {
 				if path.Style.LineWidth == 0 {
 					return fmt.Errorf("%w: zero-width group stroke", errPDFGroupRaster)
 				}
-				strokeShape, strokeScale, tolerance := shape, scale, 0.001
-				var strokeTransform pdfgo.Matrix
-				if path.StrokeMatrix != (pdfgo.Matrix{}) {
-					inverse, ok := path.StrokeMatrix.Inverse()
-					if !ok {
-						return fmt.Errorf("invalid PDF stroke matrix")
+				capName := pdfLineCapName(path.Style.Cap)
+				if isDefault && len(path.Style.Dash) == 0 && path.StrokeMatrix == (pdfgo.Matrix{}) {
+					if fastOutline, fastBox, ok := pdfSingleSegmentStroke(shape, path.Style.LineWidth*scale, capName); ok {
+						outline = fastOutline
+						preBox, hasPreBox = fastBox, true
+						preNormalized = true
 					}
-					local := pdfImporter{matrix: inverse}
-					data, err = codecpdf.PathData(p.ctx, path.Path, local.matrix, 0, 0)
+				}
+				if !preNormalized {
+					strokeShape, strokeScale, tolerance := shape, scale, 0.001
+					var strokeTransform pdfgo.Matrix
+					if path.StrokeMatrix != (pdfgo.Matrix{}) {
+						inverse, ok := path.StrokeMatrix.Inverse()
+						if !ok {
+							return fmt.Errorf("invalid PDF stroke matrix")
+						}
+						strokeShape, err = pdfGeometryPath(p.ctx, path.Path, inverse)
+						if err != nil {
+							return err
+						}
+						strokeScale = 1
+						strokeTransform = p.matrix.Mul(path.StrokeMatrix)
+						tolerance /= math.Max(math.Hypot(strokeTransform[0], strokeTransform[2]), math.Hypot(strokeTransform[1], strokeTransform[3]))
+					}
+					var dashes []float64
+					if len(path.Style.Dash) != 0 {
+						dashes = make([]float64, len(path.Style.Dash))
+						for i, dash := range path.Style.Dash {
+							dashes[i] = dash * strokeScale
+						}
+					}
+					outline, err = geometry.Stroke(strokeShape, StrokeOptions{Width: path.Style.LineWidth * strokeScale, Cap: capName, Join: pdfLineJoinName(path.Style.Join), MiterLimit: path.Style.MiterLimit, DashOffset: path.Style.DashPhase * strokeScale, Dashes: dashes, Tolerance: tolerance})
 					if err != nil {
 						return err
 					}
-					strokeShape, err = ParseGeometryPath(data)
-					if err != nil {
-						return err
+					if strokeTransform != (pdfgo.Matrix{}) {
+						outline, err = geometry.Transform(outline, MatrixFromValues([6]float64(strokeTransform)))
+						if err != nil {
+							return err
+						}
 					}
-					strokeScale = 1
-					strokeTransform = p.matrix.Mul(path.StrokeMatrix)
-					tolerance /= math.Max(math.Hypot(strokeTransform[0], strokeTransform[2]), math.Hypot(strokeTransform[1], strokeTransform[3]))
+					evenOdd = false
 				}
-				dashes := make([]float64, len(path.Style.Dash))
-				for i, dash := range path.Style.Dash {
-					dashes[i] = dash * strokeScale
+			}
+			if !preNormalized && isDefault {
+				if convex, ok := pdfEnsurePositiveConvex(outline, stroke); ok {
+					outline = convex
+					preNormalized = true
 				}
-				outline, err = geometry.Stroke(strokeShape, StrokeOptions{Width: path.Style.LineWidth * strokeScale, Cap: pdfLineCapName(path.Style.Cap), Join: pdfLineJoinName(path.Style.Join), MiterLimit: path.Style.MiterLimit, DashOffset: path.Style.DashPhase * strokeScale, Dashes: dashes, Tolerance: tolerance})
+			}
+			if !preNormalized {
+				outline, err = geometry.Normalize(outline, evenOdd)
 				if err != nil {
 					return err
 				}
-				if strokeTransform != (pdfgo.Matrix{}) {
-					outline, err = geometry.Transform(outline, NewMatrix(pdfNumbers(strokeTransform[:]...)))
-					if err != nil {
-						return err
-					}
-				}
-				evenOdd = false
-			}
-			outline, err = geometry.Normalize(outline, evenOdd)
-			if err != nil {
-				return err
 			}
 			if err := p.ctx.Err(); err != nil {
 				return err
 			}
 			if len(outline) != 0 {
+				if hasPreBox {
+					rectBox, isRect := geometryRectangleBounds(outline)
+					box := preBox
+					if isRect {
+						box = rectBox
+					}
+					if len(combined) == 0 {
+						origin = pdfObjectOrigin{sequence: path.Sequence}
+					} else {
+						origin = origin.merge(pdfObjectOrigin{sequence: path.Sequence})
+					}
+					combinedBox = geometryBoxUnion(combinedBox, box, len(combined) != 0)
+					combined = append(combined, pdfGroupShape{path: outline, box: box, rect: isRect})
+					continue
+				}
 				shapes, err := pdfNewGroupShapes(outline)
 				if err != nil {
 					return err
@@ -665,46 +1032,58 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 	}
 	emitted := make([]emittedRegion, 0, len(regions))
 	var covered pdfShapeIndex
+	var parts []GeometryPath
 	for i := len(regions) - 1; i >= 0; i-- {
 		if err := p.ctx.Err(); err != nil {
 			return err
 		}
 		region := regions[i]
-		var visible GeometryPath
+		parts = parts[:0]
+		if cap(parts) < len(region.shapes) {
+			parts = make([]GeometryPath, 0, len(region.shapes))
+		}
 		if opaque {
-			for _, shape := range region.shapes {
-				if err := p.ctx.Err(); err != nil {
-					return err
+			if len(covered.shapes) == 0 || !geometryBoxesOverlap(region.box, covered.bounds, geometryOverlapEpsilon) {
+				for _, shape := range region.shapes {
+					if len(shape.path) != 0 {
+						parts = append(parts, shape.path)
+					}
 				}
-				part, err := pdfSubtractShape(p.ctx, geometry, shape, &covered)
-				if err != nil {
-					return err
-				}
-				if len(part) != 0 {
-					visible = append(visible, part...)
+			} else {
+				for _, shape := range region.shapes {
+					if err := p.ctx.Err(); err != nil {
+						return err
+					}
+					part, err := pdfSubtractShape(p.ctx, geometry, shape, &covered)
+					if err != nil {
+						return err
+					}
+					if len(part) != 0 {
+						parts = append(parts, part)
+					}
 				}
 			}
 			if i > 0 {
 				covered.add(region.shapes)
 			}
 		} else {
-			visible = region.flatPath()
+			for _, shape := range region.shapes {
+				if len(shape.path) != 0 {
+					parts = append(parts, shape.path)
+				}
+			}
 		}
-		if len(visible) == 0 {
+		if len(parts) == 0 {
 			continue
 		}
-		box, err := geometry.Bounds(visible)
+		box, err := pdfGroupPathsBounds(geometry, isDefault, parts)
 		if err != nil {
 			return err
 		}
 		if box.W == 0 || box.H == 0 {
 			continue
 		}
-		visible, err = geometry.Transform(visible, TranslationMatrix(-box.X, -box.Y))
-		if err != nil {
-			return err
-		}
-		data, err := visible.OFD()
+		data, err := pdfEncodeGeometryPathsOFD(parts, box.X, box.Y)
 		if err != nil {
 			return err
 		}
@@ -719,7 +1098,7 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 			return err
 		}
 		object := PathObject{Boundary: pdfBoundary(box), AbbreviatedData: data, Fill: &fill, Stroke: &stroke, FillColor: color, Clips: objectClips}
-		emitted = append(emitted, emittedRegion{object: GraphicObject{Type: "PathObject", PathObject: object}, origin: region.origin})
+		emitted = append(emitted, emittedRegion{object: GraphicObject{Type: "PathObject", PathObject: &object}, origin: region.origin})
 	}
 	for i := len(emitted) - 1; i >= 0; i-- {
 		p.appendOriginObject(emitted[i].object, emitted[i].origin)
@@ -1053,13 +1432,13 @@ func (p *pdfImporter) syncReferencedResources() {
 	visitObj = func(obj *GraphicObject) {
 		switch obj.Type {
 		case "TextObject", "Text":
-			visitText(&obj.TextObject)
+			visitText(obj.TextObject)
 		case "PathObject", "Path":
-			visitPath(&obj.PathObject)
+			visitPath(obj.PathObject)
 		case "ImageObject":
-			visitImage(&obj.ImageObject)
+			visitImage(obj.ImageObject)
 		case "CompositeObject":
-			visitComposite(&obj.CompositeObject)
+			visitComposite(obj.CompositeObject)
 		}
 	}
 	if p.objects != nil {
@@ -1335,8 +1714,8 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 		p.editor.markOptimizedImage(id, p.compression)
 	}
 	alpha := int(math.Round(opacity * 255))
-	object := ImageObject{ResourceID: id, Boundary: pdfBoundary(box), CTM: pdfNumbers(box.W, 0, 0, box.H, 0, 0), Alpha: &alpha}
-	p.appendOriginObject(GraphicObject{Type: "ImageObject", ImageObject: object}, origin)
+	object := ImageObject{ResourceID: id, Boundary: pdfBoundary(box), CTM: pdfMatrixNumbers(box.W, 0, 0, box.H, 0, 0), Alpha: &alpha}
+	p.appendOriginObject(GraphicObject{Type: "ImageObject", ImageObject: &object}, origin)
 	p.report.ImageObjects++
 	if !p.rasterWarned {
 		p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF effect locally composited at %g DPI; other objects retained", p.rasterDPI)})

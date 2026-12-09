@@ -143,11 +143,13 @@ func (e *Editor) GroupObjects(page int, ids []string) (id string, err error) {
 			return "", err
 		}
 		content = append(content, bytes.TrimPrefix(data, []byte(xml.Header))...)
-		maps.Copy(states, object.CompositeObject.states)
-		state := object.state
+		if object.Type == "CompositeObject" {
+			maps.Copy(states, object.CompositeObject.states)
+		}
+		state := object.compositeState()
 		if object.Type == "TextObject" && object.TextObject.layout != nil {
 			state.layout = object.TextObject.layout
-			state.origin, err = e.textLayoutOrigin(object.TextObject)
+			state.origin, err = e.textLayoutOrigin(*object.TextObject)
 			if err != nil {
 				return "", err
 			}
@@ -238,8 +240,12 @@ func (e *Editor) UngroupObject(page int, id string) ([]string, error) {
 				object := &objects[i]
 				copy := *object.origin
 				copy.node.parent = origin.node.parent
-				copy.object.TextObject.layout = object.TextObject.layout
-				copy.object.CompositeObject.states = object.CompositeObject.states
+				if copy.object.Type == "TextObject" && object.Type == "TextObject" {
+					copy.object.TextObject.layout = object.TextObject.layout
+				}
+				if copy.object.Type == "CompositeObject" && object.Type == "CompositeObject" {
+					copy.object.CompositeObject.states = object.CompositeObject.states
+				}
 				object.origin = nil
 				objID := editorObjectID(*object)
 				origins[objID] = &copy

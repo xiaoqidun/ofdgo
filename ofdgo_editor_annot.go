@@ -82,7 +82,7 @@ func NewImageStampAnnotation(options ImageStampOptions) (Annotation, error) {
 	}
 	object := GraphicObject{
 		Type: "ImageObject",
-		ImageObject: ImageObject{
+		ImageObject: &ImageObject{
 			ResourceID: options.ResourceID,
 			Boundary:   editorBoxString(Box{W: outerBox.W, H: outerBox.H}),
 			CTM:        ctm.String(),

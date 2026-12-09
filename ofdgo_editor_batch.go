@@ -978,8 +978,11 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 				}
 			}
 		}
-		if !preserveContent && after[i].Type == "ImageObject" && after[i].state.crop != nil && (before[i].Type != "ImageObject" || after[i].ImageObject.Clips == nil || !reflect.DeepEqual(before[i].ImageObject.Clips, after[i].ImageObject.Clips)) {
+		if !preserveContent && after[i].Type == "ImageObject" && after[i].state != nil && after[i].state.crop != nil && (before[i].Type != "ImageObject" || after[i].ImageObject.Clips == nil || !reflect.DeepEqual(before[i].ImageObject.Clips, after[i].ImageObject.Clips)) {
 			after[i].state.crop = nil
+			if *after[i].state == (editorCompositeState{}) {
+				after[i].state = nil
+			}
 		}
 		if next := origins[ids[i]]; next != nil {
 			if beforeOrigins == nil {

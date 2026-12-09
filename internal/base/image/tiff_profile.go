@@ -178,7 +178,7 @@ func applyImageColorProfile(ctx context.Context, source image.Image, profile *pd
 	}
 	model := source.ColorModel()
 	premultiplied := model == color.RGBAModel || model == color.RGBA64Model
-	if !linearSRGB && !premultiplied {
+	if !linearSRGB && model != color.RGBA64Model {
 		if handled, err := applyEightBitProfileRows(ctx, source, result, &conv, components); handled || err != nil {
 			if err != nil {
 				return nil, err
@@ -544,6 +544,47 @@ func applyEightBitProfileRows(ctx context.Context, source image.Image, result *i
 					dRow[do+2], dRow[do+3] = gv, gv
 					dRow[do+4], dRow[do+5] = bv, bv
 					dRow[do+6], dRow[do+7] = 0xff, 0xff
+				}
+			}
+			return nil
+		})
+	case *image.RGBA:
+		if components != 3 {
+			return false, nil
+		}
+		return true, parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			srcRow := make([]byte, w*3)
+			rgbRow := make([]byte, w*3)
+			for y := y0; y < y1; y++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				sRow := src.Pix[y*src.Stride:]
+				for x := range w {
+					so, to := x*4, x*3
+					a := sRow[so+3]
+					if a == 255 {
+						srcRow[to], srcRow[to+1], srcRow[to+2] = sRow[so], sRow[so+1], sRow[so+2]
+					} else if a == 0 {
+						srcRow[to], srcRow[to+1], srcRow[to+2] = 0, 0, 0
+					} else {
+						da := uint32(a)
+						srcRow[to] = uint8((min(uint32(sRow[so]), da) * 0xffff / da) >> 8)
+						srcRow[to+1] = uint8((min(uint32(sRow[so+1]), da) * 0xffff / da) >> 8)
+						srcRow[to+2] = uint8((min(uint32(sRow[so+2]), da) * 0xffff / da) >> 8)
+					}
+				}
+				if err := conv.ConvertRow(rgbRow, srcRow); err != nil {
+					return err
+				}
+				dRow := result.Pix[y*result.Stride:]
+				for x := range w {
+					so, do := x*3, x*8
+					rv, gv, bv, av := rgbRow[so], rgbRow[so+1], rgbRow[so+2], sRow[x*4+3]
+					dRow[do], dRow[do+1] = rv, rv
+					dRow[do+2], dRow[do+3] = gv, gv
+					dRow[do+4], dRow[do+5] = bv, bv
+					dRow[do+6], dRow[do+7] = av, av
 				}
 			}
 			return nil

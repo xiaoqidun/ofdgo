@@ -374,7 +374,7 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 		if object.Type != "TextObject" {
 			return fmt.Errorf("object %q is not text", id)
 		}
-		if err := e.RewriteText(&object.TextObject, value); err != nil {
+		if err := e.RewriteText(object.TextObject, value); err != nil {
 			return err
 		}
 		return e.updateObjects(page, []GraphicObject{object}, true)
@@ -400,14 +400,14 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 		if capability.LayoutKnown {
 			_, layout = object.TextObject.TextLayout()
 		}
-		if err := e.LayoutText(&object.TextObject, value, layout); err != nil {
+		if err := e.LayoutText(object.TextObject, value, layout); err != nil {
 			return err
 		}
 		style.Font, style.Size = "", 0
 		style.Reflow = false
 	}
 	if !capability.LayoutKnown && !reflow && style.Font != "" {
-		if err := e.RewriteTextWithFont(&object.TextObject, value, style.Font); err != nil {
+		if err := e.RewriteTextWithFont(object.TextObject, value, style.Font); err != nil {
 			return err
 		}
 		style.Font = ""
@@ -416,7 +416,7 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 	if err != nil {
 		return err
 	}
-	text := &updates[0].TextObject
+	text := updates[0].TextObject
 	if reflow {
 		return e.updateObjects(page, updates, true)
 	}
@@ -594,7 +594,7 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 		position += len(after)
 	}
 	check.CGTransform = transforms
-	if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: check}); err != nil {
+	if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: &check}); err != nil {
 		return err
 	}
 	obj.TextCode, obj.CGTransform, obj.layout = codes, transforms, nil
@@ -689,7 +689,7 @@ func (e *Editor) styleTextObjects(objects []GraphicObject, style TextStyle) ([]G
 			return nil, fmt.Errorf("object %q is not text", id)
 		}
 		updates[i] = cloneEditorData(object)
-		text := &updates[i].TextObject
+		text := updates[i].TextObject
 		value, layout := text.TextLayout()
 		known := e.objectOrigin(id) == nil || text.layout != nil
 		if style.Reflow {
@@ -1084,7 +1084,7 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 			objBox, ok := objectBoundaryBox(obj)
 			runes := []rune(obj.TextObject.Text())
 			if part.Start >= 0 && part.End >= part.Start && part.End <= len(runes) && (!ok || matchBoxesOverlapObject(match.Boxes, pageBox, objBox)) && matchTextEq(string(runes[part.Start:part.End]), match.Text) {
-				return e.replaceTopLevelText(page, part.ID, obj.TextObject, part.Start, part.End, replacement, fontID, reflow)
+				return e.replaceTopLevelText(page, part.ID, *obj.TextObject, part.Start, part.End, replacement, fontID, reflow)
 			}
 		}
 		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match, caseSensitive); ok {

@@ -335,7 +335,7 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 				}
 				continue
 			}
-			cand, ok := e.makeParagraphCandidate(member.Object.TextObject.ID, idx, member.Position, member.Object.TextObject, member.Matrix)
+			cand, ok := e.makeParagraphCandidate(member.Object.TextObject.ID, idx, member.Position, *member.Object.TextObject, member.Matrix)
 			if !ok {
 				if idx == seedIdx {
 					return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")
@@ -410,7 +410,7 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 			continue
 		}
 		matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(object.TextObject.CTM))
-		cand, valid := e.makeParagraphCandidate(id, entry.Position.Index, entry.Position, resolved.TextObject, matrix)
+		cand, valid := e.makeParagraphCandidate(id, entry.Position.Index, entry.Position, *resolved.TextObject, matrix)
 		if !valid {
 			if id == seedID {
 				return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")

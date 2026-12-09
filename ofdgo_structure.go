@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,108 +91,10 @@ type StructureTarget struct {
 // 入参: ctx 取消上下文, data 标引XML, tag 标引入口
 // 返回: *StructureNode 根节点, error 解析、限额或取消错误
 func parseStructure(ctx context.Context, data []byte, tag CustomTag) (*StructureNode, error) {
-	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
-	d := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
-	var root *StructureNode
-	var stack []*StructureNode
-	var text []*strings.Builder
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		token, err := d.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		switch token := token.(type) {
-		case xml.StartElement:
-			if len(stack) >= 128 {
-				return nil, fmt.Errorf("custom tag structure limit exceeded")
-			}
-			if len(stack) == len(text) {
-				text = append(text, new(strings.Builder))
-			}
-			node := StructureNode{Name: token.Name.Local, Namespace: token.Name.Space}
-			attributes := make(map[xml.Name]bool, len(token.Attr))
-			for _, attr := range token.Attr {
-				if attributes[attr.Name] {
-					return nil, fmt.Errorf("duplicate custom tag attribute")
-				}
-				attributes[attr.Name] = true
-				if attr.Name.Space != "xmlns" && !(attr.Name.Space == "" && attr.Name.Local == "xmlns") {
-					node.Attributes = append(node.Attributes, StructureAttribute{Name: attr.Name.Local, Namespace: attr.Name.Space, Value: attr.Value})
-				}
-			}
-			if len(stack) == 0 {
-				if root != nil {
-					return nil, fmt.Errorf("multiple custom tag roots")
-				}
-				root = &node
-				stack = append(stack, root)
-			} else {
-				parent := stack[len(stack)-1]
-				parent.Children = append(parent.Children, node)
-				stack = append(stack, &parent.Children[len(parent.Children)-1])
-			}
-		case xml.CharData:
-			if len(stack) > 0 {
-				text[len(stack)-1].Write(token)
-			} else if strings.Trim(string(token), " \t\r\n") != "" {
-				return nil, fmt.Errorf("text outside custom tag root")
-			}
-		case xml.EndElement:
-			node := stack[len(stack)-1]
-			builder := text[len(stack)-1]
-			node.Text = builder.String()
-			builder.Reset()
-			official := structureOfficial(tag, root.Namespace)
-			for _, parent := range stack {
-				official = official && parent.Namespace == root.Namespace
-			}
-			if official && node.Name == "ObjectRef" && len(node.Children) == 0 {
-				var page string
-				for _, attr := range node.Attributes {
-					if attr.Name == "PageRef" && attr.Namespace == "" {
-						page = attr.Value
-					}
-				}
-				ids := structureObjectIDs(node.Text)
-				if editorResourceID(page) == "" || len(ids) == 0 {
-					return nil, fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
-				}
-				for _, id := range ids {
-					if editorResourceID(id) == "" {
-						return nil, fmt.Errorf("invalid custom tag object identifier: %s", id)
-					}
-				}
-				node.References = []StructureReference{{PageID: page, ObjectIDs: ids}}
-			}
-			stack = stack[:len(stack)-1]
-		}
+	if root, ok, err := parseStructureFast(ctx, data, tag); ok || err != nil {
+		return root, err
 	}
-	if root == nil {
-		return nil, fmt.Errorf("empty custom tag document")
-	}
-	if structureInvoiceReferences(root) {
-		var bind func(*StructureNode)
-		bind = func(node *StructureNode) {
-			if node.Name == "ObjectRef" {
-				for _, attr := range node.Attributes {
-					if attr.Name == "PageRef" && attr.Namespace == "" {
-						node.References = []StructureReference{{PageID: attr.Value, ObjectIDs: structureObjectIDs(node.Text)}}
-					}
-				}
-			}
-			for i := range node.Children {
-				bind(&node.Children[i])
-			}
-		}
-		bind(root)
-	}
-	return root, nil
+	return parseStructureStd(ctx, data, tag)
 }
 
 // structureInvoiceReferences 仅识别已核实的root和InvoiceNo发票引用树，不扩展公文类型规则
@@ -313,49 +214,7 @@ func encodeStructureNode(node StructureNode) ([]byte, error) {
 // 入参: ctx 取消上下文, node 根节点
 // 返回: []byte XML片段, error 名称、深度、编码或取消错误
 func encodeStructureNodeContext(ctx context.Context, node StructureNode) ([]byte, error) {
-	var output bytes.Buffer
-	encoder := xml.NewEncoder(&output)
-	var write func(StructureNode, int) error
-	write = func(node StructureNode, depth int) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if depth > 128 {
-			return fmt.Errorf("custom tag structure limit exceeded")
-		}
-		if err := validateStructureNode(node); err != nil {
-			return err
-		}
-		start := xml.StartElement{Name: xml.Name{Space: node.Namespace, Local: node.Name}}
-		switch node.Namespace {
-		case "":
-			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: ""})
-		case XMLNamespace:
-			start.Name = xml.Name{Local: "xml:" + node.Name}
-		}
-		for _, attr := range node.Attributes {
-			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Space: attr.Namespace, Local: attr.Name}, Value: attr.Value})
-		}
-		if err := encoder.EncodeToken(start); err != nil {
-			return err
-		}
-		if err := encoder.EncodeToken(xml.CharData(node.Text)); err != nil {
-			return err
-		}
-		for _, child := range node.Children {
-			if err := write(child, depth+1); err != nil {
-				return err
-			}
-		}
-		return encoder.EncodeToken(start.End())
-	}
-	if err := write(node, 1); err != nil {
-		return nil, err
-	}
-	if err := encoder.Close(); err != nil {
-		return nil, err
-	}
-	return output.Bytes(), nil
+	return encodeStructureNodeFast(ctx, node)
 }
 
 // validateStructureNode 校验标引节点名称、属性和文本
@@ -626,7 +485,7 @@ func (r *Renderer) StructureTargetsContext(ctx context.Context, index int, path 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		content, err := r.reader.PageContentByIndexContext(ctx, page-1)
+		content, err := r.reader.readPageContentByIndexReadOnly(ctx, page-1, false)
 		if err != nil {
 			return nil, err
 		}
@@ -673,8 +532,11 @@ func (r *Reader) structureReferenceTags(ctx context.Context, tags []CustomTag) (
 	for i, tag := range tags {
 		known[i] = structureOfficial(tag, tag.NameSpace)
 		if !known[i] {
-			item, err := r.readStructureContext(ctx, tag)
-			known[i] = err == nil && item.CanBind
+			data, err := r.readFileViewContext(ctx, r.ResPath(tag.FileLoc))
+			if err == nil {
+				canBind, verifyErr := verifyStructureStream(ctx, data, tag, structureVerifyCanBind)
+				known[i] = verifyErr == nil && canBind
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err

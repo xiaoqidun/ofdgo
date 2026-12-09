@@ -119,17 +119,49 @@ func pdfGlyphPath(outline GeometryPath, matrix pdfgo.Matrix) (pdfgo.Path, error)
 	return path, nil
 }
 
-// pdfNumbers 按OFD数值格式序列化坐标
+// pdfRoundMM 将常规毫米浮点字段量化至纳米级6位小数，极小非零值保持原精度避免退化为零
+// 入参: v 毫米浮点数值
+// 返回: float64 量化后的毫米数值
+func pdfRoundMM(v float64) float64 {
+	if v == 0 || !finite(v) || math.Abs(v) >= 1e9 || math.Abs(v) < 1e-3 {
+		return v
+	}
+	return math.Round(v*1e6) / 1e6
+}
+
+// pdfNumbers 按纳米级毫米精度序列化OFD数值，去尾零并消除负零
 // 入参: values 数值列表
 // 返回: string 空格分隔的数值
 func pdfNumbers(values ...float64) string {
+	if len(values) == 1 {
+		return codecpdf.FormatMM(values[0])
+	}
 	var buffer [128]byte
 	data := buffer[:0]
 	for n, v := range values {
 		if n != 0 {
 			data = append(data, ' ')
 		}
-		data = strconv.AppendFloat(data, v, 'g', -1, 64)
+		data = codecpdf.AppendMM(data, v)
+	}
+	return string(data)
+}
+
+// pdfMatrixNumbers 序列化6参数OFD变换矩阵，平移分量用纳米级毫米格式，极小线性缩放分量保留7位有效数字防止退化
+// 入参: values 6参数仿射矩阵分量
+// 返回: string 空格分隔的矩阵字符串
+func pdfMatrixNumbers(values ...float64) string {
+	var buffer [128]byte
+	data := buffer[:0]
+	for n, v := range values {
+		if n != 0 {
+			data = append(data, ' ')
+		}
+		if n < 4 && v != 0 && math.Abs(v) < 0.01 && finite(v) {
+			data = strconv.AppendFloat(data, v, 'g', 7, 64)
+		} else {
+			data = codecpdf.AppendMM(data, v)
+		}
 	}
 	return string(data)
 }
@@ -851,97 +883,108 @@ func pdfClipExtremeLinearPath(path pdfgo.Path, matrix pdfgo.Matrix, clips []pdfg
 	return pdfgo.Path{EvenOdd: path.EvenOdd, Segments: result}, true, len(result) == 0
 }
 
-// pdfSplitDegenerateFillPath 分离零面积共线填充子路径为极细线段，保留正面积填充及单点路径
+// pdfDegenerateFillSubpath 零分配判定单个填充子路径是否为共线零面积退化细线
+// 入参: sub 单个子路径指令切片, matrix 页面变换矩阵
+// 返回: pdfgo.Point 投影最小端点原始坐标, pdfgo.Point 投影最大端点原始坐标, bool 是否为共线细线
+func pdfDegenerateFillSubpath(sub []pdfgo.Segment, matrix pdfgo.Matrix) (pdfgo.Point, pdfgo.Point, bool) {
+	var p0, farthestPt pdfgo.Point
+	var p0Raw pdfgo.Point
+	ptCount := 0
+	maxDist := 0.0
+	for _, seg := range sub {
+		switch seg.Operator {
+		case "M", "L":
+			if len(seg.Points) != 1 {
+				return pdfgo.Point{}, pdfgo.Point{}, false
+			}
+			pt := matrix.Apply(seg.Points[0])
+			if !finite(pt.X) || !finite(pt.Y) {
+				return pdfgo.Point{}, pdfgo.Point{}, false
+			}
+			if ptCount == 0 {
+				p0, p0Raw = pt, seg.Points[0]
+			} else if d := math.Hypot(pt.X-p0.X, pt.Y-p0.Y); d > maxDist {
+				maxDist = d
+				farthestPt = pt
+			}
+			ptCount++
+		case "C":
+		default:
+			return pdfgo.Point{}, pdfgo.Point{}, false
+		}
+	}
+	if ptCount < 2 || maxDist <= 1e-6 {
+		return pdfgo.Point{}, pdfgo.Point{}, false
+	}
+	dx, dy := farthestPt.X-p0.X, farthestPt.Y-p0.Y
+	minProj, maxProj := 0.0, 0.0
+	minRaw, maxRaw := p0Raw, p0Raw
+	for _, seg := range sub {
+		if seg.Operator != "M" && seg.Operator != "L" {
+			continue
+		}
+		pt := matrix.Apply(seg.Points[0])
+		perp := math.Abs((pt.X-p0.X)*dy-(pt.Y-p0.Y)*dx) / maxDist
+		if perp > 1e-6 {
+			return pdfgo.Point{}, pdfgo.Point{}, false
+		}
+		proj := ((pt.X-p0.X)*dx + (pt.Y-p0.Y)*dy) / maxDist
+		if proj < minProj {
+			minProj, minRaw = proj, seg.Points[0]
+		}
+		if proj > maxProj {
+			maxProj, maxRaw = proj, seg.Points[0]
+		}
+	}
+	if maxProj-minProj <= 1e-6 {
+		return pdfgo.Point{}, pdfgo.Point{}, false
+	}
+	return minRaw, maxRaw, true
+}
+
+// pdfSplitDegenerateFillPath 分离零面积共线填充子路径为极细线段，常规路径零分配直接返回
 // 入参: path PDF路径, matrix 页面变换矩阵
 // 返回: pdfgo.Path 保留原填充的子路径, pdfgo.Path 需按极细描边绘制的退化线段
 func pdfSplitDegenerateFillPath(path pdfgo.Path, matrix pdfgo.Matrix) (pdfgo.Path, pdfgo.Path) {
-	if len(path.Segments) < 2 {
+	segs := path.Segments
+	if len(segs) < 2 {
 		return path, pdfgo.Path{}
 	}
 	var remaining, hairlines []pdfgo.Segment
-	var sub []pdfgo.Segment
 	hasHairline := false
-	flush := func() {
-		if len(sub) == 0 {
+	subStart := 0
+	process := func(start, end int) {
+		if end <= start {
 			return
 		}
-		linear := true
-		var rawPts, mappedPts []pdfgo.Point
-		for _, seg := range sub {
-			switch seg.Operator {
-			case "M", "L":
-				if len(seg.Points) != 1 {
-					linear = false
-					break
-				}
-				pt := matrix.Apply(seg.Points[0])
-				if !finite(pt.X) || !finite(pt.Y) {
-					linear = false
-					break
-				}
-				rawPts = append(rawPts, seg.Points[0])
-				mappedPts = append(mappedPts, pt)
-			case "C":
-			default:
-				linear = false
+		if minRaw, maxRaw, ok := pdfDegenerateFillSubpath(segs[start:end], matrix); ok {
+			if !hasHairline {
+				hasHairline = true
+				remaining = make([]pdfgo.Segment, 0, len(segs)-(end-start))
+				remaining = append(remaining, segs[:start]...)
+				hairlines = make([]pdfgo.Segment, 0, 4)
 			}
-			if !linear {
-				break
-			}
+			hairlines = append(hairlines,
+				pdfgo.Segment{Operator: "M", Points: []pdfgo.Point{minRaw}},
+				pdfgo.Segment{Operator: "L", Points: []pdfgo.Point{maxRaw}},
+			)
+			return
 		}
-		if linear && len(mappedPts) >= 2 {
-			p0 := mappedPts[0]
-			farthest := 0
-			maxDist := 0.0
-			for i := 1; i < len(mappedPts); i++ {
-				if d := math.Hypot(mappedPts[i].X-p0.X, mappedPts[i].Y-p0.Y); d > maxDist {
-					maxDist = d
-					farthest = i
-				}
-			}
-			if maxDist > 1e-6 {
-				dx, dy := mappedPts[farthest].X-p0.X, mappedPts[farthest].Y-p0.Y
-				collinear := true
-				minProj, maxProj := 0.0, 0.0
-				minIdx, maxIdx := 0, 0
-				for i, pt := range mappedPts {
-					perp := math.Abs((pt.X-p0.X)*dy-(pt.Y-p0.Y)*dx) / maxDist
-					if perp > 1e-6 {
-						collinear = false
-						break
-					}
-					proj := ((pt.X-p0.X)*dx + (pt.Y-p0.Y)*dy) / maxDist
-					if proj < minProj {
-						minProj, minIdx = proj, i
-					}
-					if proj > maxProj {
-						maxProj, maxIdx = proj, i
-					}
-				}
-				if collinear && maxProj-minProj > 1e-6 {
-					hasHairline = true
-					hairlines = append(hairlines,
-						pdfgo.Segment{Operator: "M", Points: []pdfgo.Point{rawPts[minIdx]}},
-						pdfgo.Segment{Operator: "L", Points: []pdfgo.Point{rawPts[maxIdx]}},
-					)
-					sub = sub[:0]
-					return
-				}
-			}
+		if hasHairline {
+			remaining = append(remaining, segs[start:end]...)
 		}
-		remaining = append(remaining, sub...)
-		sub = sub[:0]
 	}
-	for _, seg := range path.Segments {
-		if seg.Operator == "M" && len(sub) > 0 {
-			flush()
+	for i, seg := range segs {
+		if seg.Operator == "M" && i > subStart {
+			process(subStart, i)
+			subStart = i
 		}
-		sub = append(sub, seg)
 		if seg.Operator == "C" {
-			flush()
+			process(subStart, i+1)
+			subStart = i + 1
 		}
 	}
-	flush()
+	process(subStart, len(segs))
 	if !hasHairline {
 		return path, pdfgo.Path{}
 	}
@@ -1111,8 +1154,9 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 	if err != nil {
 		if p.rasterMaskAllowed(err) {
 			mask := mark.Style.SoftMask
-			mark.Style.SoftMask = nil
-			return p.rasterGroup(pdfgo.GroupMark{Alpha: 1, SoftMask: mask}, func(v pdfgo.Visitor) error { return v.Path(mark) })
+			copied := mark
+			copied.Style.SoftMask = nil
+			return p.rasterGroup(pdfgo.GroupMark{Alpha: 1, SoftMask: mask}, func(v pdfgo.Visitor) error { return v.Path(copied) })
 		}
 		return err
 	}
@@ -1185,7 +1229,7 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 	} else {
 		m := p.matrix.Mul(mark.StrokeMatrix)
 		m[4], m[5] = m[4]-box.X, m[5]-box.Y
-		ctm = pdfNumbers(m[:]...)
+		ctm = pdfMatrixNumbers(m[:]...)
 	}
 	var objectAlpha *int
 	fillSource, strokeSource := mark.Style.Fill, mark.Style.Stroke
@@ -1194,22 +1238,16 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 		objectAlpha = &alpha
 		fillSource.Alpha, strokeSource.Alpha = 1, 1
 	}
-	paint := func(value pdfgo.Paint) (*FillColor, error) {
-		if value.Tiling == nil && value.Axial == nil && value.Radial == nil && value.Mesh == nil && value.Function == nil && value.Shading == nil {
-			return p.color(value, mark.Style.RenderingIntent)
-		}
-		return p.paintColor(value, box, mark.Style.RenderingIntent)
-	}
 	var fillColor *FillColor
 	if mark.Fill {
-		fillColor, err = paint(fillSource)
+		fillColor, err = p.pathPaintColor(fillSource, box, mark.Style.RenderingIntent)
 		if err != nil {
 			return err
 		}
 	}
 	var strokeColor *StrokeColor
 	if mark.Stroke {
-		strokePaint, err := paint(strokeSource)
+		strokePaint, err := p.pathPaintColor(strokeSource, box, mark.Style.RenderingIntent)
 		if err != nil {
 			return err
 		}
@@ -1224,19 +1262,30 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 	if err != nil {
 		return err
 	}
-	object := PathObject{Boundary: pdfBoundary(box), CTM: ctm, AbbreviatedData: data, Fill: &mark.Fill, Stroke: &mark.Stroke, FillColor: fillColor, StrokeColor: strokeColor, Alpha: objectAlpha, LineWidth: mark.Style.LineWidth * scale, Cap: pdfLineCapName(mark.Style.Cap), Join: pdfLineJoinName(mark.Style.Join), MiterLimit: mark.Style.MiterLimit, Clips: clips}
+	fillFlag, strokeFlag := mark.Fill, mark.Stroke
+	object := PathObject{Boundary: pdfBoundary(box), CTM: ctm, AbbreviatedData: data, Fill: &fillFlag, Stroke: &strokeFlag, FillColor: fillColor, StrokeColor: strokeColor, Alpha: objectAlpha, LineWidth: pdfRoundMM(mark.Style.LineWidth * scale), Cap: pdfLineCapName(mark.Style.Cap), Join: pdfLineJoinName(mark.Style.Join), MiterLimit: mark.Style.MiterLimit, Clips: clips}
 	object.LineWidthSet = object.LineWidth == 0
 	if mark.Path.EvenOdd {
 		object.Rule = "Even-Odd"
 	}
 	if len(mark.Style.Dash) > 0 {
 		object.DashPattern = pdfDashPattern(mark.Style.Dash, scale)
-		phase := mark.Style.DashPhase * scale
+		phase := pdfRoundMM(mark.Style.DashPhase * scale)
 		object.DashOffset = &phase
 	}
-	p.appendSequenceObject(GraphicObject{Type: "PathObject", PathObject: object}, mark.Sequence)
+	p.appendSequenceObject(GraphicObject{Type: "PathObject", PathObject: &object}, mark.Sequence)
 	p.report.PathObjects++
 	return nil
+}
+
+// pathPaintColor 按纯色或渐变底纹分支转换路径画刷颜色，避免调用处闭包捕获引发堆逃逸
+// 入参: value PDF画刷, box 路径边界, intent 渲染意图
+// 返回: *FillColor OFD填充颜色, error 转换错误
+func (p *pdfImporter) pathPaintColor(value pdfgo.Paint, box Box, intent pdfgo.Name) (*FillColor, error) {
+	if value.Tiling == nil && value.Axial == nil && value.Radial == nil && value.Mesh == nil && value.Function == nil && value.Shading == nil {
+		return p.color(value, intent)
+	}
+	return p.paintColor(value, box, intent)
 }
 
 // emptyPaintedPath 按诊断策略忽略不绘制内容的空路径，严格模式仍拒绝
@@ -1344,7 +1393,7 @@ func (p *pdfImporter) sharedClipObjects(objects []GraphicObject) ([]GraphicObjec
 			p.formRecords[id] = pdfFormRecord{objects: saved, width: p.pageWidth, height: p.pageHeight}
 		}
 		mapped.recordOrigin(len(output), p.objects.origin(start))
-		output = append(output, GraphicObject{Type: "CompositeObject", CompositeObject: CompositeObject{
+		output = append(output, GraphicObject{Type: "CompositeObject", CompositeObject: &CompositeObject{
 			Boundary: pdfBoundary(Box{W: p.pageWidth, H: p.pageHeight}), ResourceID: id, Clips: clips,
 		}})
 		start = end

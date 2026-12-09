@@ -121,6 +121,7 @@ type pdfFormEntry struct {
 	done              chan struct{}
 	waitingOn         *pdfFormEntry
 	finished          bool
+	empty             bool
 	name              pdfgo.Name
 	ref               pdfgo.Reference
 	width             float64
@@ -163,30 +164,31 @@ type pdfGlyphItem struct {
 
 // pdfStreamSession 管理整份PDF输出期间并发安全的共享字体、图像、Form及图形资源表
 type pdfStreamSession struct {
-	writer        *pdfgo.StreamWriter
-	compression   CompressionOptions
-	compress      bool
-	compressLevel int
-	fonts         *codecpdf.FontRegistry
-	graphics      *codecpdf.GraphicResourceRegistry
-	fontMu        sync.Mutex
-	fontSources   map[pdfFontSourceKey]*codecpdf.FontSource
-	rawMu         sync.Mutex
-	rawCache      map[pdfRawCacheKey]*pdfRawImage
-	rawDigest     map[[32]byte]*pdfRawImage
-	imgMu         sync.Mutex
-	imgEntries    map[pdfImageCacheKey]*pdfEncodedImageEntry
-	imgSeq        int
-	imgUniqueSeq  atomic.Uint64
-	pendingImages []*pdfEncodedImageEntry
-	formMu        sync.Mutex
-	formSeq       int
-	templateForms map[pdfTemplateFormKey]*pdfFormEntry
-	stampForms    map[pdfStampFormKey]*pdfStampFormGroup
-	compForms     map[pdfCompositeFormKey]*pdfFormEntry
-	pageScopes    map[pdfPageScopeNode]*pdfPageScopeNode
-	pendingForms  []*pdfFormEntry
-	contentRefs   map[[32]byte]pdfgo.Reference
+	writer          *pdfgo.StreamWriter
+	compression     CompressionOptions
+	compress        bool
+	compressLevel   int
+	fonts           *codecpdf.FontRegistry
+	graphics        *codecpdf.GraphicResourceRegistry
+	fontMu          sync.Mutex
+	fontSources     map[pdfFontSourceKey]*codecpdf.FontSource
+	rawMu           sync.Mutex
+	rawCache        map[pdfRawCacheKey]*pdfRawImage
+	rawDigest       map[[32]byte]*pdfRawImage
+	imgMu           sync.Mutex
+	imgEntries      map[pdfImageCacheKey]*pdfEncodedImageEntry
+	imgSeq          int
+	imgUniqueSeq    atomic.Uint64
+	pendingImages   []*pdfEncodedImageEntry
+	formMu          sync.Mutex
+	formSeq         int
+	sharedTemplates map[*PageContent]bool
+	templateForms   map[pdfTemplateFormKey]*pdfFormEntry
+	stampForms      map[pdfStampFormKey]*pdfStampFormGroup
+	compForms       map[pdfCompositeFormKey]*pdfFormEntry
+	pageScopes      map[pdfPageScopeNode]*pdfPageScopeNode
+	pendingForms    []*pdfFormEntry
+	contentRefs     map[[32]byte]pdfgo.Reference
 }
 
 // pdfRenderer PDF单遍流式页面与Form渲染器，直接实现原生PageVisitor与Form复用协议
@@ -738,6 +740,9 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 	if p.renderer == nil || p.renderer.OnPageText != nil || template == nil {
 		return false, nil
 	}
+	if p.session.sharedTemplates != nil && !p.session.sharedTemplates[template] {
+		return false, nil
+	}
 	key := pdfTemplateFormKey{
 		template:      template,
 		width:         p.width,
@@ -758,6 +763,9 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 		}
 		if existing.err != nil {
 			return true, existing.err
+		}
+		if existing.empty {
+			return true, nil
 		}
 		inv := 1.0 / codecpdf.PtPerMM
 		p.content.DrawForm(existing.name, existing.ref, gfxgo.Scale(inv, inv), gfxgo.Path{}, 255)
@@ -789,13 +797,14 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 		close(entry.done)
 	}()
 	subPDF := newPDFFormRenderer(p.session, p.ctx, p.renderer, p.width, p.height)
+	initLen := len(subPDF.content.Bytes())
 	subPDF.activeComp = p.activeComp
 	subPDF.patternPage = p.patternPage
 	func() {
-		prevCtx, prevRes := p.renderer.pageContext, p.renderer.pageResources
-		p.renderer.pageContext, p.renderer.pageResources = context.WithValue(p.ctx, pdfRendererCtxKey{}, subPDF), nil
+		prevCtx, prevRes, prevTpl := p.renderer.pageContext, p.renderer.pageResources, p.renderer.renderingTemplate
+		p.renderer.pageContext, p.renderer.pageResources, p.renderer.renderingTemplate = context.WithValue(p.ctx, pdfRendererCtxKey{}, subPDF), nil, true
 		defer func() {
-			p.renderer.pageContext, p.renderer.pageResources = prevCtx, prevRes
+			p.renderer.pageContext, p.renderer.pageResources, p.renderer.renderingTemplate = prevCtx, prevRes, prevTpl
 		}()
 		restoreTpl := p.renderer.bindParsedResources(template.pageResources)
 		defer restoreTpl()
@@ -810,6 +819,11 @@ func (p *pdfRenderer) renderTemplatePage(template *PageContent, offsetX, offsetY
 	}
 	if walkErr == nil {
 		raw := subPDF.content.Bytes()
+		if len(raw) <= initLen {
+			entry.empty = true
+			completed = true
+			return true, nil
+		}
 		data := raw
 		compressed := false
 		if p.session.compress {
@@ -1096,11 +1110,11 @@ func (p *pdfRenderer) DrawObject(object *GraphicObject, state RenderState) error
 	}
 	switch object.Type {
 	case "PathObject":
-		return p.drawPathObject(object.PathObject, state)
+		return p.drawPathObject(*object.PathObject, state)
 	case "TextObject":
-		return p.drawTextObject(object.TextObject, state)
+		return p.drawTextObject(*object.TextObject, state)
 	case "ImageObject":
-		return p.drawImageObject(object.ImageObject, state)
+		return p.drawImageObject(*object.ImageObject, state)
 	default:
 		return fmt.Errorf("unsupported graphic object %q", object.Type)
 	}
@@ -1232,7 +1246,7 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 			child.renderingStamp = true
 			forms := make([]pdfStampPageForm, 0, len(doc.Pages.Page))
 			for _, ref := range doc.Pages.Page {
-				content, err := reader.PageContentContext(ctx, ref)
+				content, err := reader.readPageContentReadOnly(ctx, ref, false, false)
 				if err != nil {
 					compileErr = err
 					break

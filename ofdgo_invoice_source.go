@@ -264,7 +264,7 @@ func (r *Reader) readInvoiceXML(ctx context.Context, data []byte, source Invoice
 			for _, ref := range refs {
 				page, _ := resourceValue(pages, ref.PageID)
 				if page != 0 && cache[page] == nil {
-					content, err := r.PageContentByIndexContext(ctx, page-1)
+					content, err := r.readPageContentByIndexReadOnly(ctx, page-1, true)
 					if err != nil {
 						return err
 					}

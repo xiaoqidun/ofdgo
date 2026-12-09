@@ -145,11 +145,11 @@ func (e *Editor) UpdatePathStyle(page int, ids []string, style PathStyle) error 
 				return fmt.Errorf("object %q cannot be painted: %w", ids[i], capability.editError())
 			}
 		}
-		updated, err := StylePath(objects[i].PathObject, style)
+		updated, err := StylePath(*objects[i].PathObject, style)
 		if err != nil {
 			return err
 		}
-		objects[i].PathObject = updated
+		objects[i].PathObject = &updated
 	}
 	return e.updateObjects(page, objects, true)
 }

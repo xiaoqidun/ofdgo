@@ -667,7 +667,7 @@ func (r *Renderer) ResourceLocations(ctx context.Context, kind, id string, refer
 		if ref.PageIndex >= 0 && ref.PageIndex != page || !hasObjectWanted {
 			continue
 		}
-		content, err := r.reader.PageContentByIndexContext(ctx, page)
+		content, err := r.reader.readPageContentByIndexReadOnly(ctx, page, false)
 		if err != nil {
 			return nil, err
 		}

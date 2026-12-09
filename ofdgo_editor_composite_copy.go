@@ -368,11 +368,14 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 		if err != nil {
 			return err
 		}
-		object.state = copy.states[editorObjectID(copy.object)]
-		if object.state.layout != nil {
-			object.TextObject.layout = object.state.layout
+		state := copy.states[editorObjectID(copy.object)]
+		object.setCompositeState(state)
+		if object.Type == "TextObject" {
+			if state.layout != nil {
+				object.TextObject.layout = state.layout
+			}
+			copy.object.TextObject.layout = object.TextObject.layout
 		}
-		copy.object.TextObject.layout = object.TextObject.layout
 		if object.Type == "CompositeObject" {
 			object.CompositeObject.states = maps.Clone(copy.states)
 			copy.object.CompositeObject.states = object.CompositeObject.states

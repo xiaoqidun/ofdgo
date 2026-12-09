@@ -245,7 +245,7 @@ func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit Tex
 			}
 			next := selectionUpdatedText(part, edit)
 			if !reflect.DeepEqual(next, part.raw) {
-				updates = append(updates, GraphicObject{Type: "TextObject", TextObject: next})
+				updates = append(updates, GraphicObject{Type: "TextObject", TextObject: &next})
 			}
 		}
 		if len(updates) > 0 {
@@ -292,7 +292,7 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 				return result, fmt.Errorf("selection member is not editable text")
 			}
 			node := nodes[selection.Indexes[i]]
-			result.Parts = append(result.Parts, TextSelectionPart{ID: member.Object.TextObject.ID, Index: selection.Indexes[i], TextObject: member.Object.TextObject, raw: node.object.TextObject, Matrix: member.Matrix, position: member.Position, container: node.span.parent})
+			result.Parts = append(result.Parts, TextSelectionPart{ID: member.Object.TextObject.ID, Index: selection.Indexes[i], TextObject: *member.Object.TextObject, raw: *node.object.TextObject, Matrix: member.Matrix, position: member.Position, container: node.span.parent})
 		}
 	} else {
 		if len(selection.Indexes) != 0 || len(selection.IDs) == 0 {
@@ -334,7 +334,7 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 				return result, err
 			}
 			container, _ := e.objectOrderIndexes(page, layer, t.ID)
-			result.Parts = append(result.Parts, TextSelectionPart{ID: t.ID, Index: position.Index, TextObject: resolved.TextObject, raw: t, Matrix: TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(t.CTM)), position: position, container: container})
+			result.Parts = append(result.Parts, TextSelectionPart{ID: t.ID, Index: position.Index, TextObject: *resolved.TextObject, raw: *t, Matrix: TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(t.CTM)), position: position, container: container})
 		}
 	}
 	for i := range result.Parts {
@@ -687,12 +687,12 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 			if err != nil {
 				return result, err
 			}
-			part := TextSelectionPart{Index: -1, TextObject: object.TextObject, Matrix: TranslationMatrix(originX+box.X, originY+box.Y).Multiply(NewMatrix(object.TextObject.CTM))}
+			part := TextSelectionPart{Index: -1, TextObject: *object.TextObject, Matrix: TranslationMatrix(originX+box.X, originY+box.Y).Multiply(NewMatrix(object.TextObject.CTM))}
 			part.Color = "0 0 0"
 			if object.TextObject.FillColor != nil {
 				part.Color = object.TextObject.FillColor.Value
 			}
-			points, err := e.selectionTextPoints(object.TextObject)
+			points, err := e.selectionTextPoints(*object.TextObject)
 			if err != nil {
 				return result, err
 			}
@@ -793,7 +793,7 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 				}
 				t.FillColor = editorStyleColor(fill, t.FillColor)
 			}
-			if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: t}); err != nil {
+			if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: &t}); err != nil {
 				return result, err
 			}
 			if result.Text != "" && source.Start > 0 && []rune(analysis.Text)[source.Start-1] == '\n' {

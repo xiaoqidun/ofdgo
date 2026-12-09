@@ -28,7 +28,20 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
+
+// fastRefScannerPool 复用零反射资源引用扫描器及其内部栈与属性缓冲
+var fastRefScannerPool = sync.Pool{
+	New: func() any {
+		return &fastRefScanner{
+			ns:    make([]fastXMLNSBinding, 0, 8),
+			attrs: make([]fastRawAttr, 0, 16),
+			stack: make([]fastRefFrame, 0, 16),
+		}
+	},
+}
 
 // outputImageKey 区分相同图像的压缩配置和像素需求，不跨写出保留状态
 type outputImageKey struct {
@@ -41,6 +54,52 @@ type outputImageKey struct {
 type editorProfileReference struct {
 	index string
 	id    string
+}
+
+// fastRawAttr 保存零拷贝扫描出的属性原始切片信息
+type fastRawAttr struct {
+	full   []byte
+	prefix []byte
+	local  []byte
+	val    []byte
+	hasAmp bool
+}
+
+// fastRefFrame 保存零反射资源引用扫描器的元素栈帧
+type fastRefFrame struct {
+	fullName []byte
+	local    string
+	nsMark   int
+	font     *editorFontUsage
+	capture  bool
+}
+
+// fastRefScanner 在只读UTF-8字节切片上执行与editorReferenceScan语义等价的单遍零反射扫描
+type fastRefScanner struct {
+	ns    []fastXMLNSBinding
+	attrs []fastRawAttr
+	stack []fastRefFrame
+	text  strings.Builder
+}
+
+// fastResFontEntry 保存快速资源索引扫描器提取的单条字体声明
+type fastResFontEntry struct {
+	id       string
+	charset  string
+	fontFile string
+}
+
+// fastResMediaEntry 保存快速资源索引扫描器提取的单条多媒体声明
+type fastResMediaEntry struct {
+	mediaType string
+	mediaFile string
+}
+
+// fastResSummary 保存快速资源索引扫描器提取的Res摘要
+type fastResSummary struct {
+	baseLoc string
+	fonts   []fastResFontEntry
+	medias  []fastResMediaEntry
 }
 
 // outputResourceSize 获取资源的实际输出大小，优先使用本次改动及已加载数据
@@ -68,7 +127,7 @@ func outputResourceSize(reader *Reader, parts map[string][]byte, name string) (u
 }
 
 // outputResourceDigest 流式计算资源摘要，不将原包中的大文件加载到内存
-// 入参: ctx 取消上下文, reader 原包，可为空, parts 输出改动, name 资源路径, buffer 复用缓冲
+// 入参: ctx 取消Context, reader 原包，可为空, parts 输出改动, name 资源路径, buffer 复用缓冲
 // 返回: [32]byte 内容摘要, error 读取或取消错误
 func outputResourceDigest(ctx context.Context, reader *Reader, parts map[string][]byte, name string, buffer []byte) ([32]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -100,7 +159,7 @@ func outputResourceDigest(ctx context.Context, reader *Reader, parts map[string]
 }
 
 // resourceFontUsageWithResolver 按已确认的文档作用域合并各字体文件的字符和字形引用，并按需映射至物理路径
-// 入参: ctx 取消上下文, resources 资源索引, scoped 各索引的用字范围, read 输出文件读取方法, resolve 路径归一化函数
+// 入参: ctx 取消Context, resources 资源索引, scoped 各索引的用字范围, read 输出文件读取方法, resolve 路径归一化函数
 // 返回: map[string]*editorFontUsage 各字体文件的用字, error 读取或取消错误
 func resourceFontUsageWithResolver(ctx context.Context, resources []string, scoped map[string]*editorResourceRefs, read func(string) ([]byte, error), resolve func(string) string) (map[string]*editorFontUsage, error) {
 	result := make(map[string]*editorFontUsage)
@@ -122,6 +181,37 @@ func resourceFontUsageWithResolver(ctx context.Context, resources []string, scop
 		data, err := read(name)
 		if err != nil {
 			return nil, err
+		}
+		if summary, ok, fastErr := scanResFontAndMediaFast(ctx, data); fastErr != nil {
+			return nil, fastErr
+		} else if ok {
+			for _, f := range summary.fonts {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				rawLoc := editorResourceLocation(name, summary.baseLoc, f.fontFile)
+				rawAlt := cleanPackagePath(resolveResourcePath(name, summary.baseLoc, f.fontFile))
+				location := mapPath(rawLoc)
+				alternate := mapPath(rawAlt)
+				id := editorResourceID(f.id)
+				usage := refs.fonts[id]
+				unsafe := refs.fontUnsafe || id == "" || f.charset != "" && !strings.EqualFold(f.charset, "unicode") || rawLoc != rawAlt || refs.ids[id] && usage == nil
+				for i, p := range [2]string{location, alternate} {
+					if i == 1 && p == location {
+						continue
+					}
+					if result[p] == nil {
+						result[p] = newEditorFontUsage()
+					}
+					result[p].merge(usage, unsafe)
+				}
+			}
+			for _, m := range summary.medias {
+				for _, location := range [2]string{mapPath(editorResourceLocation(name, summary.baseLoc, m.mediaFile)), mapPath(cleanPackagePath(resolveResourcePath(name, summary.baseLoc, m.mediaFile)))} {
+					protected[location] = true
+				}
+			}
+			continue
 		}
 		root, err := parseEditorXMLContext(ctx, data)
 		if err != nil {
@@ -179,7 +269,7 @@ func resourceFontUsageWithResolver(ctx context.Context, resources []string, scop
 }
 
 // compactResourceProfiles 合并相同颜色配置文件，保留颜色空间声明和独立文件引用
-// 入参: ctx 取消上下文, reader 原包，可为空, parts 输出改动, profiles 配置文件引用, protected 不可替换的文件, removed 待移除文件
+// 入参: ctx 取消Context, reader 原包，可为空, parts 输出改动, profiles 配置文件引用, protected 不可替换的文件, removed 待移除文件
 // 返回: error 读取、改写或取消错误
 func compactResourceProfiles(ctx context.Context, reader *Reader, parts map[string][]byte, profiles map[string][]editorProfileReference, protected, removed map[string]bool) error {
 	if len(profiles) < 2 {
@@ -409,7 +499,7 @@ func outputScanCacheKey(names map[string]bool, parts map[string][]byte, generate
 }
 
 // scanOutputResourcesSnapshot 优先复用会话级不可变扫描快照，将压缩与多版本字体剪裁收敛为单趟全包扫描
-// 入参: ctx 取消上下文, reader 原包, parts 输出改动, generated 自产引用, names 扫描范围, progress 进度, collect 是否保留逐文件引用
+// 入参: ctx 取消Context, reader 原包, parts 输出改动, generated 自产引用, names 扫描范围, progress 进度, collect 是否保留逐文件引用
 // 返回: *editorResourceRefs 全部引用, []string 资源索引, map[string]*editorResourceRefs 文件引用, bool 是否可优化, error 读取或取消错误
 func (e *Editor) scanOutputResourcesSnapshot(ctx context.Context, reader *Reader, parts map[string][]byte, generated map[string]editorGeneratedReferences, names map[string]bool, progress editorProgress, collect bool) (*editorResourceRefs, []string, map[string]*editorResourceRefs, bool, error) {
 	if e.output != nil && e.output.scan != nil {
@@ -545,18 +635,75 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 	}
 	files := make(map[resourceFile]bool)
 	for _, name := range resources {
-		data, err := read(name)
-		if err != nil {
-			return err
+		var data []byte
+		release := nopZipRelease
+		if partData, ok := parts[name]; ok {
+			data = partData
+		} else {
+			data, release, err = reader.readFileViewPooledContext(e.output.ctx, name)
+			if err != nil {
+				return err
+			}
+		}
+		preserved := refs.versions[cleanPackagePath(name)] || e.output.protectedFiles[cleanPackagePath(name)]
+		if summary, ok, fastErr := scanResFontAndMediaFast(e.output.ctx, data); fastErr != nil {
+			release()
+			return fastErr
+		} else if ok {
+			release()
+			for _, f := range summary.fonts {
+				if err := e.output.ctx.Err(); err != nil {
+					return err
+				}
+				rawLoc := editorResourceLocation(name, summary.baseLoc, f.fontFile)
+				rawAlt := cleanPackagePath(resolveResourcePath(name, summary.baseLoc, f.fontFile))
+				key := resolve(rawLoc)
+				if selected != nil && !selected[cleanPackagePath(name)] && selected[key] {
+					continue
+				}
+				if preserved {
+					refs.files[key] = true
+					continue
+				}
+				if rawLoc != rawAlt {
+					return nil
+				}
+				if actual[key] != "" && !refs.files[key] {
+					files[resourceFile{key, "FontFile"}] = true
+				}
+			}
+			for _, m := range summary.medias {
+				if err := e.output.ctx.Err(); err != nil {
+					return err
+				}
+				rawLoc := editorResourceLocation(name, summary.baseLoc, m.mediaFile)
+				rawAlt := cleanPackagePath(resolveResourcePath(name, summary.baseLoc, m.mediaFile))
+				key := resolve(rawLoc)
+				if selected != nil && !selected[cleanPackagePath(name)] && selected[key] {
+					continue
+				}
+				if preserved || m.mediaType != "Image" {
+					refs.files[key] = true
+					continue
+				}
+				if rawLoc != rawAlt {
+					return nil
+				}
+				if actual[key] != "" && !refs.files[key] {
+					files[resourceFile{key, "MediaFile"}] = true
+				}
+			}
+			continue
 		}
 		root, err := parseEditorXMLContext(e.output.ctx, data)
 		if err != nil {
+			release()
 			return err
 		}
-		preserved := refs.versions[cleanPackagePath(name)] || e.output.protectedFiles[cleanPackagePath(name)]
 		for _, group := range root.children {
 			for _, node := range group.children {
 				if err := e.output.ctx.Err(); err != nil {
+					release()
 					return err
 				}
 				field := ""
@@ -575,6 +722,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 				}
 				var value string
 				if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
+					release()
 					return err
 				}
 				rawLoc := editorResourceLocation(name, root.attr("BaseLoc"), value)
@@ -588,6 +736,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 					continue
 				}
 				if rawLoc != rawAlt {
+					release()
 					return nil
 				}
 				if actual[key] != "" && !refs.files[key] {
@@ -595,6 +744,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 				}
 			}
 		}
+		release()
 	}
 	var fontUsage map[string]*editorFontUsage
 	if references != nil {
@@ -678,7 +828,11 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 	if err != nil {
 		return err
 	}
+	var hashBufPtr *[]byte
 	var hashBuffer []byte
+	defer func() {
+		releaseZipCopyBuf(hashBufPtr)
+	}()
 	for _, key := range ordered {
 		if refs.files[key] || files[resourceFile{key, "FontFile"}] && files[resourceFile{key, "MediaFile"}] {
 			continue
@@ -711,7 +865,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 					source.key.hash = sha256.Sum256(data)
 				} else {
 					if hashBuffer == nil {
-						hashBuffer = make([]byte, 32*1024)
+						hashBufPtr, hashBuffer = acquireZipCopyBuf()
 					}
 					source.key.hash, err = outputResourceDigest(e.output.ctx, reader, parts, actual[key], hashBuffer)
 					if err != nil {
@@ -985,7 +1139,7 @@ func (e *Editor) prepareOutputFonts(keys []string, usages map[string]*editorFont
 }
 
 // compressionFontUsageWithResolver 按文档合并共享字体用字并支持将路径归一化为物理条目路径
-// 入参: ctx 取消上下文, documents 文档入口, resources 资源索引, references 各文件引用, read 输出文件读取方法, resolve 路径归一化函数
+// 入参: ctx 取消Context, documents 文档入口, resources 资源索引, references 各文件引用, read 输出文件读取方法, resolve 路径归一化函数
 // 返回: map[string]*editorFontUsage 各字体文件的用字，无法确定作用域时为空, error 读取或取消错误
 func (r *Reader) compressionFontUsageWithResolver(ctx context.Context, documents map[string]bool, resources []string, references map[string]*editorResourceRefs, read func(string) ([]byte, error), resolve func(string) string) (map[string]*editorFontUsage, error) {
 	selected := ""
@@ -1004,4 +1158,1569 @@ func (r *Reader) compressionFontUsageWithResolver(ctx context.Context, documents
 		return nil, err
 	}
 	return resourceFontUsageWithResolver(ctx, resources, scoped, read, resolve)
+}
+
+// fastRefKnownLocal 将资源引用扫描关注的标准OFD元素名映射为编译期常量，减少热路径堆分配
+// 入参: b 本地元素名字节
+// 返回: string 规范本地元素名
+func fastRefKnownLocal(b []byte) string {
+	switch string(b) {
+	case "TextObject":
+		return "TextObject"
+	case "TextCode":
+		return "TextCode"
+	case "PathObject":
+		return "PathObject"
+	case "AbbreviatedData":
+		return "AbbreviatedData"
+	case "FillColor":
+		return "FillColor"
+	case "StrokeColor":
+		return "StrokeColor"
+	case "ImageObject":
+		return "ImageObject"
+	case "CGTransform":
+		return "CGTransform"
+	case "Glyphs":
+		return "Glyphs"
+	case "Layer":
+		return "Layer"
+	case "PageBlock":
+		return "PageBlock"
+	case "Clips":
+		return "Clips"
+	case "Clip":
+		return "Clip"
+	case "Area":
+		return "Area"
+	case "Path":
+		return "Path"
+	case "Text":
+		return "Text"
+	case "Page":
+		return "Page"
+	case "Content":
+		return "Content"
+	case "Pattern":
+		return "Pattern"
+	case "CellContent":
+		return "CellContent"
+	case "CompositeObject":
+		return "CompositeObject"
+	case "Template":
+		return "Template"
+	case "PageRes":
+		return "PageRes"
+	case "OFD":
+		return "OFD"
+	case "DocBody":
+		return "DocBody"
+	case "DocInfo":
+		return "DocInfo"
+	case "DocRoot":
+		return "DocRoot"
+	case "Versions":
+		return "Versions"
+	case "Version":
+		return "Version"
+	case "DocVersion":
+		return "DocVersion"
+	case "FileList":
+		return "FileList"
+	case "File":
+		return "File"
+	case "Signatures":
+		return "Signatures"
+	case "Signature":
+		return "Signature"
+	case "SignedValue":
+		return "SignedValue"
+	case "Seal":
+		return "Seal"
+	case "Cover":
+		return "Cover"
+	case "Document":
+		return "Document"
+	case "CommonData":
+		return "CommonData"
+	case "PublicRes":
+		return "PublicRes"
+	case "DocumentRes":
+		return "DocumentRes"
+	case "TemplatePage":
+		return "TemplatePage"
+	case "Pages":
+		return "Pages"
+	case "DefaultCS":
+		return "DefaultCS"
+	case "Annotations":
+		return "Annotations"
+	case "Attachments":
+		return "Attachments"
+	case "Attachment":
+		return "Attachment"
+	case "CustomTags":
+		return "CustomTags"
+	case "CustomTag":
+		return "CustomTag"
+	case "Extensions":
+		return "Extensions"
+	case "Extension":
+		return "Extension"
+	case "ExtendData":
+		return "ExtendData"
+	case "Data":
+		return "Data"
+	case "RichText":
+		return "RichText"
+	case "Res":
+		return "Res"
+	case "Fonts":
+		return "Fonts"
+	case "Font":
+		return "Font"
+	case "FontFile":
+		return "FontFile"
+	case "MultiMedias":
+		return "MultiMedias"
+	case "MultiMedia":
+		return "MultiMedia"
+	case "MediaFile":
+		return "MediaFile"
+	case "ColorSpaces":
+		return "ColorSpaces"
+	case "ColorSpace":
+		return "ColorSpace"
+	case "DrawParams":
+		return "DrawParams"
+	case "DrawParam":
+		return "DrawParam"
+	case "CompositeGraphicUnits":
+		return "CompositeGraphicUnits"
+	case "CompositeGraphicUnit":
+		return "CompositeGraphicUnit"
+	case "FileLoc":
+		return "FileLoc"
+	case "FileRef":
+		return "FileRef"
+	case "Profile":
+		return "Profile"
+	case "SchemaLoc":
+		return "SchemaLoc"
+	case "BaseLoc":
+		return "BaseLoc"
+	case "Thumbnail":
+		return "Thumbnail"
+	case "Substitution":
+		return "Substitution"
+	case "Border":
+		return "Border"
+	case "BorderColor":
+		return "BorderColor"
+	case "AxialShd":
+		return "AxialShd"
+	case "RadialShd":
+		return "RadialShd"
+	case "Segment":
+		return "Segment"
+	case "Color":
+		return "Color"
+	case "GouraudShd":
+		return "GouraudShd"
+	case "LaGouraudShd":
+		return "LaGouraudShd"
+	case "Point":
+		return "Point"
+	case "BackColor":
+		return "BackColor"
+	case "Actions":
+		return "Actions"
+	case "Action":
+		return "Action"
+	case "Dest":
+		return "Dest"
+	case "Goto":
+		return "Goto"
+	case "Sound":
+		return "Sound"
+	case "Movie":
+		return "Movie"
+	case "Annot":
+		return "Annot"
+	case "Appearance":
+		return "Appearance"
+	case "Parameters":
+		return "Parameters"
+	case "Parameter":
+		return "Parameter"
+	case "Outlines":
+		return "Outlines"
+	case "OutlineElem":
+		return "OutlineElem"
+	case "Bookmarks":
+		return "Bookmarks"
+	case "Bookmark":
+		return "Bookmark"
+	case "PageAnnot":
+		return "PageAnnot"
+	case "Relative":
+		return "Relative"
+	case "ResourceID":
+		return "ResourceID"
+	case "ImageMask":
+		return "ImageMask"
+	case "TemplateID":
+		return "TemplateID"
+	case "PageID":
+		return "PageID"
+	case "PageRef":
+		return "PageRef"
+	case "RefId":
+		return "RefId"
+	default:
+		return ""
+	}
+}
+
+// fastRefKnownAttr 将资源引用扫描关注的标准属性名映射为编译期常量，其余高频坐标属性直接忽略
+// 入参: b 属性本地名字节
+// 返回: string 规范属性名，无需关注时返回空串
+func fastRefKnownAttr(b []byte) string {
+	switch string(b) {
+	case "Font":
+		return "Font"
+	case "ResourceID":
+		return "ResourceID"
+	case "Substitution":
+		return "Substitution"
+	case "ImageMask":
+		return "ImageMask"
+	case "Relative":
+		return "Relative"
+	case "DrawParam":
+		return "DrawParam"
+	case "ColorSpace":
+		return "ColorSpace"
+	case "DefaultCS":
+		return "DefaultCS"
+	case "Thumbnail":
+		return "Thumbnail"
+	case "TemplateID":
+		return "TemplateID"
+	case "PageID":
+		return "PageID"
+	case "PageRef":
+		return "PageRef"
+	case "RefId":
+		return "RefId"
+	case "ID":
+		return "ID"
+	case "Index":
+		return "Index"
+	case "BaseLoc":
+		return "BaseLoc"
+	case "Link":
+		return "Link"
+	case "Profile":
+		return "Profile"
+	case "DocRoot":
+		return "DocRoot"
+	case "Signatures":
+		return "Signatures"
+	case "Cover":
+		return "Cover"
+	case "PublicRes":
+		return "PublicRes"
+	case "DocumentRes":
+		return "DocumentRes"
+	case "PageRes":
+		return "PageRes"
+	case "Annotations":
+		return "Annotations"
+	case "CustomTags":
+		return "CustomTags"
+	case "Attachments":
+		return "Attachments"
+	case "FileLoc":
+		return "FileLoc"
+	case "FileRef":
+		return "FileRef"
+	case "SignedValue":
+		return "SignedValue"
+	case "SchemaLoc":
+		return "SchemaLoc"
+	case "ExtendData":
+		return "ExtendData"
+	case "File":
+		return "File"
+	case "FontFile":
+		return "FontFile"
+	case "MediaFile":
+		return "MediaFile"
+	default:
+		return ""
+	}
+}
+
+// scanTextCodeCharsFast 在不含实体与转义的UTF-8 TextCode字节上零分配记录全部字符码点
+// 入参: usage 字体用字集合, raw 原始文本字节
+// 返回: bool 是否完成快速记录，遇特殊字符返回false交由标准路径处理
+func scanTextCodeCharsFast(usage *editorFontUsage, raw []byte) bool {
+	for _, b := range raw {
+		if b == '&' || b == '\\' || b == '\r' || b == '\n' {
+			return false
+		}
+	}
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			usage.chars[rune(b)] = true
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(raw[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false
+		}
+		usage.chars[r] = true
+		i += size
+	}
+	return true
+}
+
+// scanGlyphsFast 在纯ASCII字形列表字节上零分配解析字形编号并记录至字体用字集合
+// 入参: usage 字体用字集合, raw 原始字形列表字节
+// 返回: bool 是否完成快速解析，遇实体或非ASCII返回false交由标准路径处理
+func scanGlyphsFast(usage *editorFontUsage, raw []byte) bool {
+	i, n := 0, len(raw)
+	for i < n {
+		b := raw[i]
+		if b == '&' || b >= utf8.RuneSelf {
+			return false
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' {
+			i++
+			continue
+		}
+		start := i
+		var val uint32
+		for i < n {
+			c := raw[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' {
+				break
+			}
+			if c < '0' || c > '9' {
+				if c == '&' || c >= utf8.RuneSelf {
+					return false
+				}
+				usage.unsafe = true
+				return true
+			}
+			val = val*10 + uint32(c-'0')
+			if val > 65535 {
+				usage.unsafe = true
+				return true
+			}
+			i++
+		}
+		if i > start {
+			usage.glyphs[uint16(val)] = true
+		}
+	}
+	return true
+}
+
+// recordScanFileReference 按节点位置记录结构文件与原始数据依赖，与editorReferenceScan.fileReference语义一致
+// 入参: refs 目标引用集合, fileName 当前XML路径, base 资源基准路径, root 根节点, parent 父节点, elem 当前节点, attr 属性名, value 引用值
+func recordScanFileReference(refs *editorResourceRefs, fileName, base, root, parent, elem, attr, value string) {
+	if root == "DocVersion" && parent == "FileList" && elem == "File" || root == "CustomTags" && parent == "CustomTag" && elem == "FileLoc" || strings.TrimSpace(value) == "" {
+		return
+	}
+	kind := packageReference(root, parent, elem, attr)
+	if kind == packageReferenceNone {
+		return
+	}
+	if refs.roles == nil {
+		refs.roles = make(map[string]int)
+	}
+	refs.roles[resolveResourcePath(fileName, base, value)] |= kind
+}
+
+// scanResourceRefsFast 对只读UTF-8字节切片执行单遍零反射资源引用扫描，与editorResourceRefs.scanContext语义100%等价
+// 遇到非UTF-8、标引/扩展节点、未知命名空间或异常语法时返回handled=false，由标准scanContext接管
+// 入参: ctx 取消Context, data 文件字节, name 包内路径, dst 输出引用集合
+// 返回: bool 是否资源索引, bool 是否包含Pattern元素, bool 是否由快速扫描器完成, bool 是否安全
+func scanResourceRefsFast(ctx context.Context, data []byte, name string, dst *editorResourceRefs) (bool, bool, bool, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, false, false, false
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if len(data) >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
+		return false, false, false, false
+	}
+	n := len(data)
+	for pos < n && isXMLSpace(data[pos]) {
+		pos++
+	}
+	if pos >= n || data[pos] != '<' {
+		return false, false, true, !strings.EqualFold(path.Ext(name), ".xml")
+	}
+	sc := fastRefScannerPool.Get().(*fastRefScanner)
+	sc.ns = sc.ns[:0]
+	sc.attrs = sc.attrs[:0]
+	sc.stack = sc.stack[:0]
+	sc.text.Reset()
+	defer func() {
+		clear(sc.ns[:cap(sc.ns)])
+		sc.ns = sc.ns[:0]
+		clear(sc.attrs[:cap(sc.attrs)])
+		sc.attrs = sc.attrs[:0]
+		clear(sc.stack[:cap(sc.stack)])
+		sc.stack = sc.stack[:0]
+		if sc.text.Cap() > 64<<10 {
+			sc.text = strings.Builder{}
+		} else {
+			sc.text.Reset()
+		}
+		fastRefScannerPool.Put(sc)
+	}()
+	lookupNS := func(prefix []byte) (string, bool) {
+		if len(prefix) == 3 && prefix[0] == 'x' && prefix[1] == 'm' && prefix[2] == 'l' {
+			return XMLNamespace, true
+		}
+		for i := len(sc.ns) - 1; i >= 0; i-- {
+			if len(sc.ns[i].prefix) == len(prefix) && (len(prefix) == 0 || sc.ns[i].prefix == string(prefix)) {
+				return sc.ns[i].uri, true
+			}
+		}
+		if len(prefix) == 0 {
+			return "", true
+		}
+		return "", false
+	}
+	seen := false
+	isResource := false
+	hasPattern := false
+	base := ""
+	steps := 0
+	var directText []byte
+	hasDirectText := false
+	for {
+		steps++
+		if steps&4095 == 0 && ctx != nil && ctx.Err() != nil {
+			return false, false, false, false
+		}
+		if len(sc.stack) == 0 {
+			for pos < n && isXMLSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return isResource, hasPattern, true, seen
+			}
+			if data[pos] != '<' {
+				return false, false, false, false
+			}
+		} else {
+			lt := bytes.IndexByte(data[pos:], '<')
+			if lt < 0 {
+				return false, false, false, false
+			}
+			if lt > 0 {
+				chunk := data[pos : pos+lt]
+				top := &sc.stack[len(sc.stack)-1]
+				if top.capture {
+					if sc.text.Len() == 0 && !hasDirectText && bytes.IndexByte(chunk, '&') < 0 && bytes.IndexByte(chunk, '\r') < 0 {
+						directText = chunk
+						hasDirectText = true
+					} else {
+						if hasDirectText {
+							sc.text.Write(directText)
+							directText = nil
+							hasDirectText = false
+						}
+						decoded, ok := decodeXMLTextChunk(chunk)
+						if !ok {
+							return false, false, false, false
+						}
+						sc.text.WriteString(decoded)
+					}
+				} else if !validFastXMLCharData(chunk) {
+					return false, false, false, false
+				}
+				pos += lt
+			}
+		}
+		if pos+1 >= n {
+			return false, false, false, false
+		}
+		next := data[pos+1]
+		if next == '!' {
+			if pos+4 <= n && data[pos+2] == '-' && data[pos+3] == '-' {
+				idx := bytes.Index(data[pos+4:], []byte("-->"))
+				if idx < 0 || bytes.Contains(data[pos+4:pos+4+idx], []byte("--")) {
+					return false, false, false, false
+				}
+				pos += 4 + idx + 3
+				continue
+			}
+			if len(sc.stack) > 0 && pos+9 <= n && bytes.Equal(data[pos:pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(data[pos+9:], []byte("]]>"))
+				if idx < 0 {
+					return false, false, false, false
+				}
+				if sc.stack[len(sc.stack)-1].capture {
+					if hasDirectText {
+						sc.text.Write(directText)
+						directText = nil
+						hasDirectText = false
+					}
+					sc.text.Write(data[pos+9 : pos+9+idx])
+				}
+				pos += 9 + idx + 3
+				continue
+			}
+			return false, false, false, false
+		}
+		if next == '?' {
+			idx := bytes.Index(data[pos+2:], []byte("?>"))
+			if idx < 0 {
+				return false, false, false, false
+			}
+			body := data[pos+2 : pos+2+idx]
+			pos += 2 + idx + 2
+			if len(body) >= 3 && (body[0] == 'x' || body[0] == 'X') && (body[1] == 'm' || body[1] == 'M') && (body[2] == 'l' || body[2] == 'L') {
+				if len(body) == 3 || isXMLSpace(body[3]) {
+					if ei := bytes.Index(body, []byte("encoding")); ei >= 0 {
+						rest := body[ei+8:]
+						eq := bytes.IndexByte(rest, '=')
+						if eq < 0 {
+							return false, false, false, false
+						}
+						rest = bytes.TrimLeft(rest[eq+1:], " \t\r\n")
+						if len(rest) < 2 || (rest[0] != '"' && rest[0] != '\'') {
+							return false, false, false, false
+						}
+						end := bytes.IndexByte(rest[1:], rest[0])
+						if end < 0 {
+							return false, false, false, false
+						}
+						enc := strings.ToLower(strings.TrimSpace(string(rest[1 : 1+end])))
+						if enc != "" && enc != "utf-8" && enc != "utf8" {
+							return false, false, false, false
+						}
+					}
+				}
+			}
+			continue
+		}
+		if next == '/' {
+			if len(sc.stack) == 0 {
+				return false, false, false, false
+			}
+			endStart := pos + 2
+			gt := bytes.IndexByte(data[endStart:], '>')
+			if gt < 0 {
+				return false, false, false, false
+			}
+			endName := bytes.TrimRight(data[endStart:endStart+gt], " \t\r\n")
+			top := sc.stack[len(sc.stack)-1]
+			if !bytes.Equal(endName, top.fullName) {
+				return false, false, false, false
+			}
+			pos = endStart + gt + 1
+			if top.capture {
+				fastDone := false
+				if hasDirectText && top.font != nil && (top.local == "TextCode" || top.local == "Glyphs") {
+					if top.local == "TextCode" {
+						fastDone = scanTextCodeCharsFast(top.font, directText)
+					} else {
+						fastDone = scanGlyphsFast(top.font, directText)
+					}
+				}
+				if !fastDone {
+					var textVal string
+					if hasDirectText {
+						textVal = string(directText)
+					} else {
+						textVal = sc.text.String()
+					}
+					if textVal != "" {
+						dst.reference(name, base, top.local, textVal, isResource)
+						if len(sc.stack) >= 2 {
+							recordScanFileReference(dst, name, base, sc.stack[0].local, sc.stack[len(sc.stack)-2].local, top.local, "", textVal)
+						}
+						if len(sc.stack) == 3 && sc.stack[0].local == "DocVersion" && sc.stack[1].local == "FileList" && top.local == "File" {
+							if loc := editorResourceLocation(name, "", textVal); loc != "" {
+								if dst.versions == nil {
+									dst.versions = make(map[string]bool)
+								}
+								dst.versions[loc] = true
+							}
+						}
+						if top.local == "Font" && strings.TrimSpace(textVal) != "" {
+							dst.fontUsage(textVal).unsafe = true
+						}
+						if top.font != nil {
+							if err := top.font.text(ctx, top.local, textVal); err != nil {
+								return false, false, false, false
+							}
+						}
+					}
+				}
+			}
+			sc.ns = sc.ns[:top.nsMark]
+			sc.stack = sc.stack[:len(sc.stack)-1]
+			sc.text.Reset()
+			directText = nil
+			hasDirectText = false
+			continue
+		}
+		p := pos + 1
+		if p >= n || !validFastXMLNameStart(data[p]) {
+			return false, false, false, false
+		}
+		nameStart := p
+		colon := -1
+		for p < n {
+			c := data[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return false, false, false, false
+				}
+				colon = p
+			} else if c == '<' || c == '"' || c == '\'' || c == '=' || c < 0x20 {
+				return false, false, false, false
+			}
+			p++
+		}
+		if p == nameStart || p >= n {
+			return false, false, false, false
+		}
+		fullName := data[nameStart:p]
+		var prefix, localBytes []byte
+		if colon >= 0 {
+			prefix = data[nameStart:colon]
+			localBytes = data[colon+1 : p]
+			if len(prefix) == 0 || len(localBytes) == 0 || !validFastXMLNameStart(localBytes[0]) {
+				return false, false, false, false
+			}
+		} else {
+			localBytes = fullName
+		}
+		nsMark := len(sc.ns)
+		sc.attrs = sc.attrs[:0]
+		selfEnd := false
+		needSpace := false
+		for {
+			wsStart := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n {
+				return false, false, false, false
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				if p+1 >= n || data[p+1] != '>' {
+					return false, false, false, false
+				}
+				selfEnd = true
+				p += 2
+				break
+			}
+			if needSpace && p == wsStart {
+				return false, false, false, false
+			}
+			if !validFastXMLNameStart(data[p]) {
+				return false, false, false, false
+			}
+			aStart := p
+			aColon := -1
+			for p < n {
+				c := data[p]
+				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+					break
+				}
+				if c == ':' {
+					if aColon >= 0 {
+						return false, false, false, false
+					}
+					aColon = p
+				} else if c == '<' || c == '"' || c == '\'' || c < 0x20 {
+					return false, false, false, false
+				}
+				p++
+			}
+			aEnd := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if aEnd == aStart || p >= n || data[p] != '=' {
+				return false, false, false, false
+			}
+			p++
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n || (data[p] != '"' && data[p] != '\'') {
+				return false, false, false, false
+			}
+			quote := data[p]
+			p++
+			vStart := p
+			hasAmp := false
+			for p < n && data[p] != quote {
+				b := data[p]
+				if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+					return false, false, false, false
+				}
+				if b == '&' {
+					hasAmp = true
+				}
+				p++
+			}
+			if p >= n {
+				return false, false, false, false
+			}
+			val := data[vStart:p]
+			p++
+			needSpace = true
+			fullAttr := data[aStart:aEnd]
+			for i := range sc.attrs {
+				if bytes.Equal(sc.attrs[i].full, fullAttr) {
+					return false, false, false, false
+				}
+			}
+			if aColon >= 0 {
+				aPrefix := data[aStart:aColon]
+				aLocal := data[aColon+1 : aEnd]
+				if len(aPrefix) == 0 || len(aLocal) == 0 || !validFastXMLNameStart(aLocal[0]) {
+					return false, false, false, false
+				}
+				if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
+					uri, ok := decodeXMLAttrValue(val)
+					if !ok {
+						return false, false, false, false
+					}
+					sc.ns = append(sc.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
+					sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, prefix: aPrefix, local: aLocal})
+					continue
+				}
+				if len(aPrefix) != 3 || aPrefix[0] != 'x' || aPrefix[1] != 'm' || aPrefix[2] != 'l' {
+					return false, false, false, false
+				}
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return false, false, false, false
+					}
+				}
+				sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, prefix: aPrefix, local: aLocal})
+				continue
+			}
+			aLocal := data[aStart:aEnd]
+			if len(aLocal) == 5 && string(aLocal) == "xmlns" {
+				uri, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return false, false, false, false
+				}
+				sc.ns = append(sc.ns, fastXMLNSBinding{prefix: "", uri: uri})
+				sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, local: aLocal})
+				continue
+			}
+			sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, local: aLocal, val: val, hasAmp: hasAmp})
+		}
+		space, bound := lookupNS(prefix)
+		if !bound || classifyOFDNamespace(space) == ofdXMLUnknown {
+			return false, false, false, false
+		}
+		pos = p
+		local := fastRefKnownLocal(localBytes)
+		switch local {
+		case "CustomTags", "CustomTag", "Extensions", "ExtendData", "Data", "RichText":
+			return false, false, false, false
+		case "Text":
+			if len(sc.stack) == 0 {
+				return false, false, false, false
+			}
+		case "Pattern":
+			hasPattern = true
+		}
+		if len(sc.stack) == 0 {
+			if seen {
+				return false, false, false, false
+			}
+			seen = true
+			if local == "Document" {
+				if dst.documents == nil {
+					dst.documents = make(map[string]bool)
+				}
+				dst.documents[name] = true
+			}
+			isResource = local == "Res"
+			if isResource {
+				for _, attr := range sc.attrs {
+					if len(attr.prefix) == 0 && len(attr.local) == 7 && string(attr.local) == "BaseLoc" {
+						v, ok := decodeXMLAttrValue(attr.val)
+						if !ok {
+							return false, false, false, false
+						}
+						base = v
+					}
+				}
+			}
+		}
+		var usage *editorFontUsage
+		if len(sc.stack) > 0 {
+			usage = sc.stack[len(sc.stack)-1].font
+			if usage != nil && (sc.stack[len(sc.stack)-1].local == "TextCode" || sc.stack[len(sc.stack)-1].local == "Glyphs") {
+				usage.unsafe = true
+			}
+		}
+		rootLocal, parentLocal := local, ""
+		if len(sc.stack) > 0 {
+			rootLocal = sc.stack[0].local
+			parentLocal = sc.stack[len(sc.stack)-1].local
+		}
+		for _, attr := range sc.attrs {
+			if len(attr.prefix) > 0 || (len(attr.local) == 5 && string(attr.local) == "xmlns") {
+				continue
+			}
+			key := fastRefKnownAttr(attr.local)
+			if key == "" {
+				if attr.hasAmp {
+					if _, ok := decodeXMLAttrValue(attr.val); !ok {
+						return false, false, false, false
+					}
+				}
+				continue
+			}
+			valStr, ok := decodeXMLAttrValue(attr.val)
+			if !ok {
+				return false, false, false, false
+			}
+			if key != "ID" {
+				dst.reference(name, base, key, valStr, isResource)
+			} else if isResource && len(sc.stack) == 2 && editorResourceElement(sc.stack[1].local) == local {
+				if id := editorResourceID(valStr); id != "" {
+					if dst.definedIDs == nil {
+						dst.definedIDs = make(map[string]int)
+					}
+					dst.definedIDs[id]++
+				}
+			}
+			recordScanFileReference(dst, name, base, rootLocal, parentLocal, local, key, valStr)
+			if key == "Font" {
+				usage = dst.fontUsage(valStr)
+				if local != "TextObject" && local != "Text" {
+					usage.unsafe = true
+				}
+			}
+			if local == "TextCode" && key == "Index" && valStr != "" && usage != nil {
+				if err := usage.index(ctx, valStr); err != nil {
+					return false, false, false, false
+				}
+			}
+		}
+		sc.text.Reset()
+		directText = nil
+		hasDirectText = false
+		if selfEnd {
+			sc.ns = sc.ns[:nsMark]
+			continue
+		}
+		capture := editorResourceReferenceKind(local, isResource) != editorReferenceNone || usage != nil && (local == "TextCode" || local == "Glyphs")
+		if !capture && len(sc.stack) >= 1 && packageReference(rootLocal, parentLocal, local, "") != packageReferenceNone {
+			capture = true
+		}
+		sc.stack = append(sc.stack, fastRefFrame{fullName: fullName, local: local, nsMark: nsMark, font: usage, capture: capture})
+	}
+}
+
+// scanResFontAndMediaFast 零反射单遍扫描Res.xml中的BaseLoc、Fonts/Font与MultiMedias/MultiMedia条目，遇非标准结构返回ok=false回退
+// 入参: ctx 取消Context, data Res.xml字节
+// 返回: fastResSummary 摘要信息, bool 是否成功完成快速扫描, error 取消错误
+func scanResFontAndMediaFast(ctx context.Context, data []byte) (fastResSummary, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return fastResSummary{}, false, err
+	}
+	if len(data) < 7 {
+		return fastResSummary{}, false, nil
+	}
+	pos := 0
+	if data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return fastResSummary{}, false, nil
+	}
+	sc := fastRefScannerPool.Get().(*fastRefScanner)
+	sc.ns = sc.ns[:0]
+	sc.attrs = sc.attrs[:0]
+	sc.stack = sc.stack[:0]
+	sc.text.Reset()
+	defer func() {
+		clear(sc.ns[:cap(sc.ns)])
+		sc.ns = sc.ns[:0]
+		clear(sc.attrs[:cap(sc.attrs)])
+		sc.attrs = sc.attrs[:0]
+		clear(sc.stack[:cap(sc.stack)])
+		sc.stack = sc.stack[:0]
+		if sc.text.Cap() > 64<<10 {
+			sc.text = strings.Builder{}
+		} else {
+			sc.text.Reset()
+		}
+		fastRefScannerPool.Put(sc)
+	}()
+	lookupNS := func(prefix []byte) (string, bool) {
+		if len(prefix) == 3 && prefix[0] == 'x' && prefix[1] == 'm' && prefix[2] == 'l' {
+			return XMLNamespace, true
+		}
+		for i := len(sc.ns) - 1; i >= 0; i-- {
+			if len(sc.ns[i].prefix) == len(prefix) && (len(prefix) == 0 || sc.ns[i].prefix == string(prefix)) {
+				return sc.ns[i].uri, true
+			}
+		}
+		if len(prefix) == 0 {
+			return "", true
+		}
+		return "", false
+	}
+	var summary fastResSummary
+	var curFont fastResFontEntry
+	var curMedia fastResMediaEntry
+	inFont, hasFontFile := false, false
+	inMedia, hasMediaFile := false, false
+	seen := false
+	n := len(data)
+	steps := 0
+	for {
+		steps++
+		if steps&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return fastResSummary{}, false, err
+			}
+		}
+		if len(sc.stack) == 0 {
+			for pos < n && isXMLSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return summary, seen, nil
+			}
+			if data[pos] != '<' {
+				return fastResSummary{}, false, nil
+			}
+		} else {
+			lt := bytes.IndexByte(data[pos:], '<')
+			if lt < 0 {
+				return fastResSummary{}, false, nil
+			}
+			if lt > 0 {
+				chunk := data[pos : pos+lt]
+				if sc.stack[len(sc.stack)-1].capture {
+					decoded, ok := decodeXMLTextChunk(chunk)
+					if !ok {
+						return fastResSummary{}, false, nil
+					}
+					sc.text.WriteString(decoded)
+				} else if !validFastXMLCharData(chunk) {
+					return fastResSummary{}, false, nil
+				}
+				pos += lt
+			}
+		}
+		if pos+1 >= n {
+			return fastResSummary{}, false, nil
+		}
+		next := data[pos+1]
+		if next == '!' {
+			if pos+4 <= n && data[pos+2] == '-' && data[pos+3] == '-' {
+				idx := bytes.Index(data[pos+4:], []byte("-->"))
+				if idx < 0 || bytes.Contains(data[pos+4:pos+4+idx], []byte("--")) {
+					return fastResSummary{}, false, nil
+				}
+				pos += 4 + idx + 3
+				continue
+			}
+			if len(sc.stack) > 0 && pos+9 <= n && bytes.Equal(data[pos:pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(data[pos+9:], []byte("]]>"))
+				if idx < 0 {
+					return fastResSummary{}, false, nil
+				}
+				if sc.stack[len(sc.stack)-1].capture {
+					sc.text.Write(data[pos+9 : pos+9+idx])
+				}
+				pos += 9 + idx + 3
+				continue
+			}
+			return fastResSummary{}, false, nil
+		}
+		if next == '?' {
+			idx := bytes.Index(data[pos+2:], []byte("?>"))
+			if idx < 0 {
+				return fastResSummary{}, false, nil
+			}
+			body := data[pos+2 : pos+2+idx]
+			pos += 2 + idx + 2
+			if len(body) >= 3 && (body[0] == 'x' || body[0] == 'X') && (body[1] == 'm' || body[1] == 'M') && (body[2] == 'l' || body[2] == 'L') {
+				if len(body) == 3 || isXMLSpace(body[3]) {
+					if ei := bytes.Index(body, []byte("encoding")); ei >= 0 {
+						rest := body[ei+8:]
+						eq := bytes.IndexByte(rest, '=')
+						if eq < 0 {
+							return fastResSummary{}, false, nil
+						}
+						rest = bytes.TrimLeft(rest[eq+1:], " \t\r\n")
+						if len(rest) < 2 || (rest[0] != '"' && rest[0] != '\'') {
+							return fastResSummary{}, false, nil
+						}
+						end := bytes.IndexByte(rest[1:], rest[0])
+						if end < 0 {
+							return fastResSummary{}, false, nil
+						}
+						enc := strings.ToLower(strings.TrimSpace(string(rest[1 : 1+end])))
+						if enc != "" && enc != "utf-8" && enc != "utf8" {
+							return fastResSummary{}, false, nil
+						}
+					}
+				}
+			}
+			continue
+		}
+		if next == '/' {
+			if len(sc.stack) == 0 {
+				return fastResSummary{}, false, nil
+			}
+			endStart := pos + 2
+			gt := bytes.IndexByte(data[endStart:], '>')
+			if gt < 0 {
+				return fastResSummary{}, false, nil
+			}
+			endName := bytes.TrimRight(data[endStart:endStart+gt], " \t\r\n")
+			top := sc.stack[len(sc.stack)-1]
+			if !bytes.Equal(endName, top.fullName) {
+				return fastResSummary{}, false, nil
+			}
+			pos = endStart + gt + 1
+			depth := len(sc.stack)
+			if depth == 4 && top.capture {
+				if inFont && top.local == "FontFile" && !hasFontFile {
+					curFont.fontFile = sc.text.String()
+					hasFontFile = true
+				} else if inMedia && top.local == "MediaFile" && !hasMediaFile {
+					curMedia.mediaFile = sc.text.String()
+					hasMediaFile = true
+				}
+			} else if depth == 3 {
+				if inFont {
+					if hasFontFile {
+						summary.fonts = append(summary.fonts, curFont)
+					}
+					inFont, hasFontFile = false, false
+				} else if inMedia {
+					if hasMediaFile {
+						summary.medias = append(summary.medias, curMedia)
+					}
+					inMedia, hasMediaFile = false, false
+				}
+			}
+			sc.ns = sc.ns[:top.nsMark]
+			sc.stack = sc.stack[:depth-1]
+			sc.text.Reset()
+			continue
+		}
+		p := pos + 1
+		if p >= n || !validFastXMLNameStart(data[p]) {
+			return fastResSummary{}, false, nil
+		}
+		nameStart := p
+		colon := -1
+		for p < n {
+			c := data[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return fastResSummary{}, false, nil
+				}
+				colon = p
+			} else if c == '<' || c == '"' || c == '\'' || c == '=' || c < 0x20 {
+				return fastResSummary{}, false, nil
+			}
+			p++
+		}
+		if p == nameStart || p >= n {
+			return fastResSummary{}, false, nil
+		}
+		fullName := data[nameStart:p]
+		var prefix, localBytes []byte
+		if colon >= 0 {
+			prefix = data[nameStart:colon]
+			localBytes = data[colon+1 : p]
+			if len(prefix) == 0 || len(localBytes) == 0 || !validFastXMLNameStart(localBytes[0]) {
+				return fastResSummary{}, false, nil
+			}
+		} else {
+			localBytes = fullName
+		}
+		nsMark := len(sc.ns)
+		sc.attrs = sc.attrs[:0]
+		selfEnd := false
+		needSpace := false
+		for {
+			wsStart := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n {
+				return fastResSummary{}, false, nil
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				if p+1 >= n || data[p+1] != '>' {
+					return fastResSummary{}, false, nil
+				}
+				selfEnd = true
+				p += 2
+				break
+			}
+			if needSpace && p == wsStart {
+				return fastResSummary{}, false, nil
+			}
+			if !validFastXMLNameStart(data[p]) {
+				return fastResSummary{}, false, nil
+			}
+			aStart := p
+			aColon := -1
+			for p < n {
+				c := data[p]
+				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+					break
+				}
+				if c == ':' {
+					if aColon >= 0 {
+						return fastResSummary{}, false, nil
+					}
+					aColon = p
+				} else if c == '<' || c == '"' || c == '\'' || c < 0x20 {
+					return fastResSummary{}, false, nil
+				}
+				p++
+			}
+			aEnd := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if aEnd == aStart || p >= n || data[p] != '=' {
+				return fastResSummary{}, false, nil
+			}
+			p++
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n || (data[p] != '"' && data[p] != '\'') {
+				return fastResSummary{}, false, nil
+			}
+			quote := data[p]
+			p++
+			vStart := p
+			hasAmp := false
+			for p < n && data[p] != quote {
+				b := data[p]
+				if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+					return fastResSummary{}, false, nil
+				}
+				if b == '&' {
+					hasAmp = true
+				}
+				p++
+			}
+			if p >= n {
+				return fastResSummary{}, false, nil
+			}
+			val := data[vStart:p]
+			p++
+			needSpace = true
+			fullAttr := data[aStart:aEnd]
+			for i := range sc.attrs {
+				if bytes.Equal(sc.attrs[i].full, fullAttr) {
+					return fastResSummary{}, false, nil
+				}
+			}
+			if aColon >= 0 {
+				aPrefix := data[aStart:aColon]
+				aLocal := data[aColon+1 : aEnd]
+				if len(aPrefix) == 0 || len(aLocal) == 0 || !validFastXMLNameStart(aLocal[0]) {
+					return fastResSummary{}, false, nil
+				}
+				if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
+					uri, ok := decodeXMLAttrValue(val)
+					if !ok {
+						return fastResSummary{}, false, nil
+					}
+					sc.ns = append(sc.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
+					sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, prefix: aPrefix, local: aLocal})
+					continue
+				}
+				if len(aPrefix) != 3 || aPrefix[0] != 'x' || aPrefix[1] != 'm' || aPrefix[2] != 'l' {
+					return fastResSummary{}, false, nil
+				}
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return fastResSummary{}, false, nil
+					}
+				}
+				sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, prefix: aPrefix, local: aLocal})
+				continue
+			}
+			aLocal := data[aStart:aEnd]
+			if len(aLocal) == 5 && string(aLocal) == "xmlns" {
+				uri, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return fastResSummary{}, false, nil
+				}
+				sc.ns = append(sc.ns, fastXMLNSBinding{prefix: "", uri: uri})
+				sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, local: aLocal})
+				continue
+			}
+			sc.attrs = append(sc.attrs, fastRawAttr{full: fullAttr, local: aLocal, val: val, hasAmp: hasAmp})
+		}
+		space, bound := lookupNS(prefix)
+		if !bound || classifyOFDNamespace(space) == ofdXMLUnknown {
+			return fastResSummary{}, false, nil
+		}
+		pos = p
+		local := fastRefKnownLocal(localBytes)
+		depth := len(sc.stack)
+		if depth == 0 {
+			if seen || local != "Res" {
+				return fastResSummary{}, false, nil
+			}
+			seen = true
+			for _, attr := range sc.attrs {
+				if len(attr.prefix) == 0 && len(attr.local) == 7 && string(attr.local) == "BaseLoc" {
+					v, ok := decodeXMLAttrValue(attr.val)
+					if !ok {
+						return fastResSummary{}, false, nil
+					}
+					summary.baseLoc = v
+				} else if attr.hasAmp {
+					if _, ok := decodeXMLAttrValue(attr.val); !ok {
+						return fastResSummary{}, false, nil
+					}
+				}
+			}
+		} else if depth == 2 {
+			parent := sc.stack[1].local
+			if parent == "Fonts" && local == "Font" {
+				curFont = fastResFontEntry{}
+				for _, attr := range sc.attrs {
+					if len(attr.prefix) > 0 {
+						continue
+					}
+					switch string(attr.local) {
+					case "ID":
+						v, ok := decodeXMLAttrValue(attr.val)
+						if !ok {
+							return fastResSummary{}, false, nil
+						}
+						curFont.id = v
+					case "Charset":
+						v, ok := decodeXMLAttrValue(attr.val)
+						if !ok {
+							return fastResSummary{}, false, nil
+						}
+						curFont.charset = v
+					default:
+						if attr.hasAmp {
+							if _, ok := decodeXMLAttrValue(attr.val); !ok {
+								return fastResSummary{}, false, nil
+							}
+						}
+					}
+				}
+				if !selfEnd {
+					inFont, hasFontFile = true, false
+				}
+			} else if parent == "MultiMedias" && local == "MultiMedia" {
+				curMedia = fastResMediaEntry{}
+				for _, attr := range sc.attrs {
+					if len(attr.prefix) > 0 {
+						continue
+					}
+					if len(attr.local) == 4 && string(attr.local) == "Type" {
+						v, ok := decodeXMLAttrValue(attr.val)
+						if !ok {
+							return fastResSummary{}, false, nil
+						}
+						curMedia.mediaType = v
+					} else if attr.hasAmp {
+						if _, ok := decodeXMLAttrValue(attr.val); !ok {
+							return fastResSummary{}, false, nil
+						}
+					}
+				}
+				if !selfEnd {
+					inMedia, hasMediaFile = true, false
+				}
+			}
+		} else if depth == 3 && selfEnd {
+			if inFont && local == "FontFile" && !hasFontFile {
+				curFont.fontFile = ""
+				hasFontFile = true
+			} else if inMedia && local == "MediaFile" && !hasMediaFile {
+				curMedia.mediaFile = ""
+				hasMediaFile = true
+			}
+		} else if depth >= 4 && sc.stack[depth-1].capture {
+			return fastResSummary{}, false, nil
+		}
+		if selfEnd {
+			sc.ns = sc.ns[:nsMark]
+			continue
+		}
+		capture := depth == 3 && (inFont && local == "FontFile" || inMedia && local == "MediaFile")
+		sc.stack = append(sc.stack, fastRefFrame{fullName: fullName, local: local, nsMark: nsMark, capture: capture})
+		sc.text.Reset()
+	}
+}
+
+// editorMemoryHasPattern 判断编辑器内存或已加载页面中是否存在待提取的底纹颜色对象
+// 返回: bool 是否存在可提取底纹对象
+func (e *Editor) editorMemoryHasPattern() bool {
+	for _, page := range e.pages {
+		if len(page.pageResources) > 0 {
+			continue
+		}
+		if e.source != nil {
+			if srcPage := e.source.pages[page.ID]; srcPage != nil {
+				if protectedOutputPath(e.source.reader, e.source.reader.ResPath(srcPage.ref.BaseLoc), e.output.protectedFiles) {
+					continue
+				}
+				if srcPage.original != nil && len(srcPage.original.pageResources) > 0 {
+					continue
+				}
+			}
+		}
+		for _, layer := range page.Content.Layer {
+			if layer.DrawParam != "" {
+				continue
+			}
+			for _, object := range layer.Objects {
+				fill, stroke := compressionObjectPattern(object)
+				if fill != nil || stroke != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// prescanSourceOutputResources 单遍零反射预扫描不可变源包结构XML并填充本次输出引用缓存，同时判定是否可跳过Pattern全包重扫
+// 入参: ctx 取消Context
+// 返回: bool 是否可安全跳过compressPatternPaints, error 取消错误
+func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error) {
+	if e.source == nil || e.source.reader == nil || e.output == nil || e.output.protected {
+		return false, nil
+	}
+	reader := e.source.reader
+	if reader.zip == nil || reader.ofd == nil || len(reader.ofd.DocBody) == 0 {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	cache := e.output.references
+	if cache == nil {
+		cache = newRenderCache[editorScanKey, editorScanValue](nil, 32<<20)
+		e.output.references = cache
+	}
+	sourceCache := e.source.scanCache
+	entryLimit := reader.entryLimit()
+	workers := min(conversionWorkers(ctx), 4)
+	queue := []string{reader.resolvePackagePath("OFD.xml")}
+	if reader.documentIndex >= 0 && reader.documentIndex < len(reader.ofd.DocBody) && reader.ofd.DocBody[reader.documentIndex].versioned {
+		if entry, err := reader.DocumentRootContext(ctx); err == nil {
+			queue = append(queue, reader.resolvePackagePath(entry))
+		}
+	}
+	seen := make(map[string]bool, len(reader.fileIndex))
+	scannedClean := make(map[string]bool, len(e.pages)+16)
+	patternFound := false
+	type prescanJob struct {
+		name string
+		zf   *zip.File
+	}
+	type prescanResult struct {
+		name       string
+		refs       *editorResourceRefs
+		extraXML   []string
+		resource   bool
+		hasPattern bool
+		handled    bool
+		safe       bool
+		readOK     bool
+		fromCache  bool
+	}
+	scanOne := func(name string, zf *zip.File) prescanResult {
+		var data []byte
+		release := nopZipRelease
+		var err error
+		if zf != nil && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
+			data, release, err = readZipFilePooledContext(ctx, zf, name, entryLimit)
+		} else {
+			data, release, err = reader.readFileViewPooledContext(ctx, name)
+		}
+		if err != nil {
+			return prescanResult{name: name}
+		}
+		local := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+		res, hasPat, handled, safe := scanResourceRefsFast(ctx, data, name, local)
+		var extraXML []string
+		if !handled {
+			if !hasPat {
+				hasPat = hasXMLPatternTag(data)
+			}
+			if depRefs, depOK, _ := scanDocumentFileReferencesFast(ctx, data, name, false); depOK {
+				for _, ref := range depRefs {
+					if ref.kind == packageReferenceXML {
+						extraXML = append(extraXML, ref.target)
+					}
+				}
+			}
+		}
+		release()
+		return prescanResult{name: name, refs: local, extraXML: extraXML, resource: res, hasPattern: hasPat, handled: handled, safe: safe, readOK: true}
+	}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		batch := make([]prescanJob, 0, len(queue))
+		for _, rawName := range queue {
+			name := reader.resolvePackagePath(rawName)
+			if name == "" || seen[name] || strings.HasSuffix(name, "/") {
+				continue
+			}
+			seen[name] = true
+			if !reader.hasPackageFile(name) {
+				continue
+			}
+			var zf *zip.File
+			if reader.files[name] == nil {
+				zf, _ = reader.packageFile(name)
+			}
+			batch = append(batch, prescanJob{name: name, zf: zf})
+		}
+		queue = queue[:0]
+		if len(batch) == 0 {
+			break
+		}
+		results := make([]prescanResult, len(batch))
+		var parallelIdxs []int
+		for i, job := range batch {
+			if sourceCache != nil && job.zf != nil {
+				if cached, ok := sourceCache.get(editorSourceScanKey{name: job.name}); ok {
+					results[i] = prescanResult{name: job.name, refs: cached.refs, resource: cached.resource, handled: true, safe: true, fromCache: true}
+					continue
+				}
+			}
+			if job.zf != nil && (job.zf.Method == zip.Deflate || job.zf.Method == zip.Store) {
+				parallelIdxs = append(parallelIdxs, i)
+				continue
+			}
+			results[i] = scanOne(job.name, nil)
+		}
+		if len(parallelIdxs) >= 4 && workers > 1 {
+			wCount := min(workers, len(parallelIdxs))
+			ch := make(chan int, len(parallelIdxs))
+			for _, idx := range parallelIdxs {
+				ch <- idx
+			}
+			close(ch)
+			var wg sync.WaitGroup
+			wg.Add(wCount)
+			for range wCount {
+				go func() {
+					defer wg.Done()
+					for idx := range ch {
+						if ctx.Err() != nil {
+							return
+						}
+						results[idx] = scanOne(batch[idx].name, batch[idx].zf)
+					}
+				}()
+			}
+			wg.Wait()
+		} else {
+			for _, idx := range parallelIdxs {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				results[idx] = scanOne(batch[idx].name, batch[idx].zf)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		for _, res := range results {
+			if res.fromCache {
+				for target, role := range res.refs.roles {
+					if role&packageReferenceXML != 0 {
+						queue = append(queue, target)
+					}
+				}
+				continue
+			}
+			if !res.readOK {
+				continue
+			}
+			if res.hasPattern {
+				patternFound = true
+			} else {
+				scannedClean[cleanPackagePath(res.name)] = true
+			}
+			if !res.handled || !res.safe {
+				queue = append(queue, res.extraXML...)
+				continue
+			}
+			value := editorScanValue{refs: res.refs, resource: res.resource}
+			cache.put(editorScanKey{reader: reader, name: res.name}, value, value.memorySize()+len(res.name))
+			for target, role := range res.refs.roles {
+				if role&packageReferenceXML != 0 {
+					queue = append(queue, target)
+				}
+			}
+		}
+	}
+	if patternFound || e.editorMemoryHasPattern() {
+		return false, ctx.Err()
+	}
+	for _, page := range e.pages {
+		srcPage := e.source.pages[page.ID]
+		if srcPage == nil || srcPage.original != nil {
+			continue
+		}
+		loc := cleanPackagePath(reader.ResPath(srcPage.ref.BaseLoc))
+		if protectedOutputPath(reader, loc, e.output.protectedFiles) {
+			continue
+		}
+		if !scannedClean[loc] {
+			return false, ctx.Err()
+		}
+	}
+	return true, ctx.Err()
 }

@@ -126,10 +126,11 @@ type svgImageResourceKey struct {
 	target  image.Point
 }
 
-// svgClipDef 保存原生SVG裁剪路径标识与路径数据
+// svgClipDef 保存原生SVG裁剪路径标识、路径数据与奇偶裁剪规则标志
 type svgClipDef struct {
-	id   string
-	path string
+	id      string
+	path    string
+	evenOdd bool
 }
 
 // svgTemplateKey 按模板页、视口、精度、合并模式、分辨率、压缩、兼容选项与资源模式区分共享SVG片段
@@ -999,17 +1000,17 @@ func (v *svgPageVisitor) initObjectIndex(page *PageContent) {
 					v.exportObjects = append(v.exportObjects, svgExportObject{object: object, id: id})
 				}
 			}
-			for _, object := range layer.TextObject {
-				appendExport(GraphicObject{Type: "TextObject", TextObject: object})
+			for j := range layer.TextObject {
+				appendExport(GraphicObject{Type: "TextObject", TextObject: &layer.TextObject[j]})
 			}
-			for _, object := range layer.PathObject {
-				appendExport(GraphicObject{Type: "PathObject", PathObject: object})
+			for j := range layer.PathObject {
+				appendExport(GraphicObject{Type: "PathObject", PathObject: &layer.PathObject[j]})
 			}
-			for _, object := range layer.ImageObject {
-				appendExport(GraphicObject{Type: "ImageObject", ImageObject: object})
+			for j := range layer.ImageObject {
+				appendExport(GraphicObject{Type: "ImageObject", ImageObject: &layer.ImageObject[j]})
 			}
-			for _, object := range layer.CompositeObject {
-				appendExport(GraphicObject{Type: "CompositeObject", CompositeObject: object})
+			for j := range layer.CompositeObject {
+				appendExport(GraphicObject{Type: "CompositeObject", CompositeObject: &layer.CompositeObject[j]})
 			}
 			for j := range layer.PageBlock {
 				yieldPageBlockPtrs(&layer.PageBlock[j], nil, func(object *GraphicObject) bool {
@@ -1344,11 +1345,15 @@ func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error
 		}
 		v.seen[clipID] = true
 		if v.collectClips {
-			v.clipDefs = append(v.clipDefs, svgClipDef{id: clipID, path: def.path})
+			v.clipDefs = append(v.clipDefs, svgClipDef{id: clipID, path: def.path, evenOdd: def.evenOdd})
 		} else {
 			dbuf := append(v.defBuf[:0], `<clipPath id="`...)
 			dbuf = append(dbuf, clipID...)
-			dbuf = append(dbuf, `"><path d="`...)
+			if def.evenOdd {
+				dbuf = append(dbuf, `"><path clip-rule="evenodd" d="`...)
+			} else {
+				dbuf = append(dbuf, `"><path d="`...)
+			}
 			dbuf = append(dbuf, def.path...)
 			dbuf = append(dbuf, `"/></clipPath>`...)
 			v.defBuf = dbuf
@@ -1396,11 +1401,11 @@ func (v *svgPageVisitor) DrawObject(object *GraphicObject, state RenderState) er
 	}
 	switch object.Type {
 	case "PathObject":
-		return v.drawPathObject(object.PathObject, state)
+		return v.drawPathObject(*object.PathObject, state)
 	case "TextObject":
-		return v.drawTextObject(object.TextObject, state)
+		return v.drawTextObject(*object.TextObject, state)
 	case "ImageObject":
-		return v.drawImageObject(object.ImageObject, state)
+		return v.drawImageObject(*object.ImageObject, state)
 	default:
 		return fmt.Errorf("unsupported graphic object %q", object.Type)
 	}
@@ -1488,7 +1493,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 			defer v.endSuppressObjects()
 		}
 		for _, reference := range document.Pages.Page {
-			content, err := reader.PageContentContext(v.ctx, reference)
+			content, err := reader.readPageContentReadOnly(v.ctx, reference, false, false)
 			if err != nil {
 				return err
 			}
@@ -2130,14 +2135,24 @@ func (v *svgPageVisitor) simplifyClip(path GeometryPath, clip *GeometryPath) *Ge
 	return clip
 }
 
-// ensureClipDef 去重注册原生SVG裁剪路径定义并返回有效ID，矩形裁剪走零SHA-256快查
+// ensureClipDef 去重注册原生SVG非零规则裁剪路径定义并返回有效ID，矩形裁剪走零SHA-256快查
 // 入参: clip 页面裁剪路径
 // 返回: string 裁剪路径标识, error 编码或写入错误
 func (v *svgPageVisitor) ensureClipDef(clip *GeometryPath) (string, error) {
-	rect, isRect := geometryRectangleBounds(*clip)
-	if isRect && v.clipRects != nil {
-		if id, ok := v.clipRects[rect]; ok {
-			return id, nil
+	return v.ensureClipDefWithRule(clip, false)
+}
+
+// ensureClipDefWithRule 按指定填充规则去重注册原生SVG裁剪路径定义并返回有效ID
+// 入参: clip 页面裁剪路径, evenOdd 是否使用奇偶裁剪规则
+// 返回: string 裁剪路径标识, error 编码或写入错误
+func (v *svgPageVisitor) ensureClipDefWithRule(clip *GeometryPath, evenOdd bool) (string, error) {
+	rect, isRect := Box{}, false
+	if !evenOdd {
+		rect, isRect = geometryRectangleBounds(*clip)
+		if isRect && v.clipRects != nil {
+			if id, ok := v.clipRects[rect]; ok {
+				return id, nil
+			}
 		}
 	}
 	clipBytes, err := appendGeometryPathSVG(v.defBuf[:0], *clip)
@@ -2145,7 +2160,15 @@ func (v *svgPageVisitor) ensureClipDef(clip *GeometryPath) (string, error) {
 	if err != nil || len(clipBytes) == 0 {
 		return "", err
 	}
-	sum := sha256.Sum256(clipBytes)
+	var sum [32]byte
+	if evenOdd {
+		h := sha256.New()
+		h.Write([]byte("eo:"))
+		h.Write(clipBytes)
+		h.Sum(sum[:0])
+	} else {
+		sum = sha256.Sum256(clipBytes)
+	}
 	var idBuf [96]byte
 	idSlice := idBuf[:0]
 	if !v.collectClips && v.escapedIDPrefix != "" {
@@ -2159,11 +2182,15 @@ func (v *svgPageVisitor) ensureClipDef(clip *GeometryPath) (string, error) {
 	if !v.seen[clipID] {
 		v.seen[clipID] = true
 		if v.collectClips {
-			v.clipDefs = append(v.clipDefs, svgClipDef{id: clipID, path: string(clipBytes)})
+			v.clipDefs = append(v.clipDefs, svgClipDef{id: clipID, path: string(clipBytes), evenOdd: evenOdd})
 		} else {
 			out := append(v.scratch[:0], `<clipPath id="`...)
 			out = append(out, clipID...)
-			out = append(out, `"><path d="`...)
+			if evenOdd {
+				out = append(out, `"><path clip-rule="evenodd" d="`...)
+			} else {
+				out = append(out, `"><path d="`...)
+			}
 			out = append(out, clipBytes...)
 			out = append(out, `"/></clipPath>`...)
 			v.scratch = out
@@ -2530,25 +2557,184 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 	return v.err
 }
 
-// fillGradient 输出SVG原生线性或径向渐变并按完整参数哈希去重，复杂延伸、周期或自定义采样回退至局部高精度光栅嵌入
+// svgGradientCanStraightInterp 判断渐变色标在SVG非预乘sRGB插值下是否与预乘插值等价
+// 入参: stops 渐变色标列表
+// 返回: bool 是否可精确直出原生SVG渐变
+func svgGradientCanStraightInterp(stops []ColorStop) bool {
+	if len(stops) == 0 {
+		return false
+	}
+	for i := 1; i < len(stops); i++ {
+		a, b := stops[i-1].Color, stops[i].Color
+		if a.A == b.A {
+			continue
+		}
+		if a.A == 0 || b.A == 0 {
+			return false
+		}
+		ua, ub := unpremultiplyRGBA(a), unpremultiplyRGBA(b)
+		if ua.R != ub.R || ua.G != ub.G || ua.B != ub.B {
+			return false
+		}
+	}
+	return true
+}
+
+// svgCircleCurvePath 将正圆路径转换为三次贝塞尔曲线并应用仿射变换，确保旋转椭圆弧在全部SVG实现中精确一致
+// 入参: geometry 几何后端, center 圆心, radius 半径, m 局部到页面变换矩阵
+// 返回: GeometryPath 页面坐标曲线路径, error 展开或变换错误
+func svgCircleCurvePath(geometry GeometryBackend, center Point, radius float64, m Matrix) (GeometryPath, error) {
+	circle := geometryCircle(RasterPoint{X: center.X, Y: center.Y}, radius)
+	if curves, ok := geometry.(GeometryCurves); ok {
+		var err error
+		circle, err = curves.Curves(circle)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return geometry.Transform(circle, m)
+}
+
+// fillGradient 输出SVG原生线性或径向渐变并按完整参数哈希去重，支持周期、椭圆变换与截断裁剪，仅将SVG规范不可表达的渐变回退光栅化
 // 入参: path 填充路径, paint 渐变画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变变换矩阵
 // 返回: error 渲染或写入错误
 func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bool, clip *GeometryPath, shdMatrix Matrix) error {
 	s := paint.Gradient
-	if s == nil {
+	if s == nil || len(s.Stops) == 0 {
 		return nil
 	}
 	extend, _ := strconv.Atoi(s.Extend)
-	length := math.Hypot(s.End.X-s.Start.X, s.End.Y-s.Start.Y)
-	nonUnitPeriod := s.MapUnit > 0 && length > 0 && math.Abs(s.MapUnit-length) > 1e-6
-	canNative := s.Sample == nil && (s.Extend == "" || extend == 3) && !nonUnitPeriod && (s.MapType == "" || s.MapType == "Direct" || s.MapType == "Repeat" || s.MapType == "Reflect")
-	if canNative && paint.Kind == PaintRadial {
-		if s.Eccentricity > 0 && s.Eccentricity < 1 || length >= math.Abs(s.EndRadius-s.StartRadius) {
-			canNative = false
+	if s.Extend == "" {
+		extend = 3
+	}
+	if s.Sample != nil || extend < 0 || extend > 3 || !svgGradientCanStraightInterp(s.Stops) {
+		return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	if s.MapType != "" && s.MapType != "Direct" && s.MapType != "Repeat" && s.MapType != "Reflect" {
+		return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	}
+	isCyclic := s.MapType == "Repeat" || s.MapType == "Reflect"
+	origLen := math.Hypot(s.End.X-s.Start.X, s.End.Y-s.Start.Y)
+	period := 1.0
+	if isCyclic && s.MapUnit > 0 && origLen > 1e-9 {
+		period = s.MapUnit / origLen
+		if !finite(period) || period <= 1e-6 {
+			return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
 		}
 	}
-	if !canNative {
-		return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+	effStart, effEnd := s.Start, s.End
+	effR0, effR1 := s.StartRadius, s.EndRadius
+	effMat := shdMatrix
+	var extClip *GeometryPath
+	extClipEvenOdd := false
+	if paint.Kind == PaintLinear {
+		dx, dy := s.End.X-s.Start.X, s.End.Y-s.Start.Y
+		if math.Hypot(dx, dy) <= 1e-9 {
+			return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+		}
+		if extend != 3 {
+			invShd, ok := shdMatrix.Invert()
+			if !ok {
+				return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+			}
+			axis := Matrix{a: dx, b: dy, c: -dy, d: dx, e: s.Start.X, f: s.Start.Y}
+			invAxis, ok := axis.Invert()
+			if !ok {
+				return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+			}
+			pb, err := v.geometry.Bounds(path)
+			if err != nil {
+				return err
+			}
+			ab := invAxis.TransformBox(invShd.TransformBox(pb))
+			tMin, tMax := ab.X, ab.X+ab.W
+			clipped := false
+			if extend&1 == 0 && tMin < 0 {
+				tMin = 0
+				clipped = true
+			}
+			if extend&2 == 0 && tMax > 1 {
+				tMax = 1
+				clipped = true
+			}
+			if tMax <= tMin {
+				return nil
+			}
+			if clipped {
+				padY := max(ab.H*0.05, 1.0)
+				band := geometryRectangle(Box{X: tMin, Y: ab.Y - padY, W: tMax - tMin, H: ab.H + padY*2})
+				bandPage, err := v.geometry.Transform(band, shdMatrix.Multiply(axis))
+				if err != nil {
+					return err
+				}
+				extClip = &bandPage
+			}
+		}
+		if isCyclic && math.Abs(period-1) > 1e-6 {
+			effEnd = Point{X: s.Start.X + dx*period, Y: s.Start.Y + dy*period}
+		}
+	} else {
+		if s.Eccentricity > 0 && s.Eccentricity < 1 {
+			angle := s.Angle * math.Pi / 180
+			view := TranslationMatrix(s.Start.X, s.Start.Y).
+				Multiply(Matrix{a: math.Cos(angle), b: math.Sin(angle), c: -math.Sin(angle), d: math.Cos(angle)}).
+				Multiply(Matrix{a: 1, d: math.Sqrt(1 - s.Eccentricity*s.Eccentricity)}).
+				Multiply(TranslationMatrix(-s.Start.X, -s.Start.Y))
+			invView, ok := view.Invert()
+			if !ok {
+				return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+			}
+			effEnd.X, effEnd.Y = invView.Transform(effEnd.X, effEnd.Y)
+			effMat = effMat.Multiply(view)
+		} else if s.Eccentricity != 0 {
+			return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+		}
+		if math.Hypot(effEnd.X-effStart.X, effEnd.Y-effStart.Y) >= math.Abs(effR1-effR0)-1e-9 {
+			return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+		}
+		origEnd, origR0, origR1 := effEnd, effR0, effR1
+		if isCyclic && math.Abs(period-1) > 1e-6 {
+			scaledR1 := effR0 + (effR1-effR0)*period
+			if !finite(scaledR1) || scaledR1 < 0 || (effR0 > 0 && scaledR1 <= effR0) {
+				return v.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
+			}
+			effEnd = Point{X: effStart.X + (effEnd.X-effStart.X)*period, Y: effStart.Y + (effEnd.Y-effStart.Y)*period}
+			effR1 = scaledR1
+		}
+		if extend != 3 {
+			inner, outer, rInner, rOuter, normExt := effStart, origEnd, origR0, origR1, extend
+			if rOuter < rInner {
+				inner, outer, rInner, rOuter = outer, inner, rOuter, rInner
+				normExt = (normExt&1)<<1 | (normExt&2)>>1
+			}
+			needOuter := normExt&2 == 0
+			needInner := normExt&1 == 0 && rInner > 0
+			if needOuter || needInner {
+				var clipGeom GeometryPath
+				if needOuter {
+					outerPath, err := svgCircleCurvePath(v.geometry, outer, rOuter, effMat)
+					if err != nil {
+						return err
+					}
+					clipGeom = append(clipGeom, outerPath...)
+				} else {
+					pb, err := v.geometry.Bounds(path)
+					if err != nil {
+						return err
+					}
+					clipGeom = append(clipGeom, geometryRectangle(Box{X: pb.X - 1, Y: pb.Y - 1, W: pb.W + 2, H: pb.H + 2})...)
+				}
+				if needInner {
+					innerPath, err := svgCircleCurvePath(v.geometry, inner, rInner, effMat)
+					if err != nil {
+						return err
+					}
+					clipGeom = append(clipGeom, innerPath...)
+					extClipEvenOdd = true
+				}
+				extClip = &clipGeom
+			}
+		}
 	}
 	v.flushPendingPath()
 	if v.err != nil {
@@ -2561,18 +2747,18 @@ func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bo
 		tagOpen = `<linearGradient`
 		body = append(body, tagOpen...)
 		body = append(body, ` gradientUnits="userSpaceOnUse" x1="`...)
-		body = appendOFDNumber(body, s.Start.X)
+		body = appendOFDNumber(body, effStart.X)
 		body = append(body, `" y1="`...)
-		body = appendOFDNumber(body, s.Start.Y)
+		body = appendOFDNumber(body, effStart.Y)
 		body = append(body, `" x2="`...)
-		body = appendOFDNumber(body, s.End.X)
+		body = appendOFDNumber(body, effEnd.X)
 		body = append(body, `" y2="`...)
-		body = appendOFDNumber(body, s.End.Y)
+		body = appendOFDNumber(body, effEnd.Y)
 		body = append(body, '"')
 	} else {
 		tagOpen = `<radialGradient`
-		fx, fy, fr := s.Start.X, s.Start.Y, s.StartRadius
-		cx, cy, r := s.End.X, s.End.Y, s.EndRadius
+		fx, fy, fr := effStart.X, effStart.Y, effR0
+		cx, cy, r := effEnd.X, effEnd.Y, effR1
 		if fr > r {
 			fx, fy, fr, cx, cy, r = cx, cy, r, fx, fy, fr
 			rev := make([]ColorStop, len(stops))
@@ -2599,9 +2785,9 @@ func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bo
 			body = append(body, '"')
 		}
 	}
-	if shdMatrix != IdentityMatrix() {
+	if effMat != IdentityMatrix() {
 		body = append(body, ` gradientTransform="matrix(`...)
-		body = appendMatrix(body, shdMatrix)
+		body = appendMatrix(body, effMat)
 		body = append(body, `)"`...)
 	}
 	switch s.MapType {
@@ -2658,10 +2844,23 @@ func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bo
 			return err
 		}
 	}
+	var extClipID string
+	if extClip != nil {
+		var err error
+		extClipID, err = v.ensureClipDefWithRule(extClip, extClipEvenOdd)
+		if err != nil {
+			return err
+		}
+	}
 	output := v.pathData[:0]
 	if clipID != "" {
 		output = append(output, `<g clip-path="url(#`...)
 		output = append(output, clipID...)
+		output = append(output, `)">`...)
+	}
+	if extClipID != "" {
+		output = append(output, `<g clip-path="url(#`...)
+		output = append(output, extClipID...)
 		output = append(output, `)">`...)
 	}
 	output = append(output, `<path d="`...)
@@ -2678,6 +2877,9 @@ func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bo
 		output = append(output, ` fill-rule="evenodd"`...)
 	}
 	output = append(output, '/', '>')
+	if extClipID != "" {
+		output = append(output, `</g>`...)
+	}
 	if clipID != "" {
 		output = append(output, `</g>`...)
 	}
@@ -3583,7 +3785,13 @@ func sameSVGExportObject(a, b *GraphicObject) bool {
 	}
 	switch a.Type {
 	case "TextObject":
-		x, y := &a.TextObject, &b.TextObject
+		x, y := a.TextObject, b.TextObject
+		if x == y {
+			return true
+		}
+		if x == nil || y == nil {
+			return false
+		}
 		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
 			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Cap == y.Cap && x.DashPattern == y.DashPattern && x.DashOffset == y.DashOffset &&
 			x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.Font == y.Font && sameSVGFloat64(x.Size, y.Size) &&
@@ -3594,7 +3802,13 @@ func sameSVGExportObject(a, b *GraphicObject) bool {
 			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
 			x.WeightSet == y.WeightSet && x.ItalicSet == y.ItalicSet && x.DashPatternSet == y.DashPatternSet && x.layout == y.layout
 	case "PathObject":
-		x, y := &a.PathObject, &b.PathObject
+		x, y := a.PathObject, b.PathObject
+		if x == y {
+			return true
+		}
+		if x == nil || y == nil {
+			return false
+		}
 		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
 			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Join == y.Join && x.Cap == y.Cap && x.DashOffset == y.DashOffset &&
 			x.DashPattern == y.DashPattern && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.CTM == y.CTM && x.Alpha == y.Alpha &&
@@ -3603,7 +3817,13 @@ func sameSVGExportObject(a, b *GraphicObject) bool {
 			sameSVGSliceHeader(x.Actions, y.Actions) && x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet &&
 			x.DashPatternSet == y.DashPatternSet
 	case "ImageObject":
-		x, y := &a.ImageObject, &b.ImageObject
+		x, y := a.ImageObject, b.ImageObject
+		if x == y {
+			return true
+		}
+		if x == nil || y == nil {
+			return false
+		}
 		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.DrawParam == y.DrawParam &&
 			sameSVGFloat64(x.LineWidth, y.LineWidth) && x.Cap == y.Cap && x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) &&
 			x.DashOffset == y.DashOffset && x.DashPattern == y.DashPattern && x.ResourceID == y.ResourceID && x.Substitution == y.Substitution &&
@@ -3611,7 +3831,13 @@ func sameSVGExportObject(a, b *GraphicObject) bool {
 			x.Border == y.Border && x.Clips == y.Clips && sameSVGSliceHeader(x.Actions, y.Actions) &&
 			x.LineWidthSet == y.LineWidthSet && x.MiterLimitSet == y.MiterLimitSet && x.DashPatternSet == y.DashPatternSet && x.interpolate == y.interpolate
 	case "CompositeObject":
-		x, y := &a.CompositeObject, &b.CompositeObject
+		x, y := a.CompositeObject, b.CompositeObject
+		if x == y {
+			return true
+		}
+		if x == nil || y == nil {
+			return false
+		}
 		return x.ID == y.ID && x.Name == y.Name && x.Boundary == y.Boundary && x.CTM == y.CTM &&
 			x.ResourceID == y.ResourceID && x.DrawParam == y.DrawParam && sameSVGFloat64(x.LineWidth, y.LineWidth) &&
 			x.Cap == y.Cap && x.Join == y.Join && sameSVGFloat64(x.MiterLimit, y.MiterLimit) && x.DashOffset == y.DashOffset &&
@@ -4124,19 +4350,7 @@ func materializeSVGImage(ctx context.Context, img image.Image, limit int) (image
 		}
 		return out, nil
 	}
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := range h {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		row := out.Pix[y*out.Stride : y*out.Stride+w*4]
-		for x := range w {
-			c := baseimage.NRGBAAt(img, bounds.Min.X+x, bounds.Min.Y+y)
-			off := x * 4
-			row[off], row[off+1], row[off+2], row[off+3] = c.R, c.G, c.B, c.A
-		}
-	}
-	return out, nil
+	return baseimage.ToNRGBA(ctx, img)
 }
 
 // svgPixelDigest 对编码图像或标准像素缓冲计算完整摘要，不展开延迟图像

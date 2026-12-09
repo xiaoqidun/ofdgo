@@ -38,6 +38,15 @@ type bmpColorMask struct {
 // 入参: input 图片输入流
 // 返回: image.Config 图片配置, string 图片格式, error 头部错误
 func DecodeConfig(input io.Reader) (image.Config, string, error) {
+	if raw, ok := input.(interface{ Bytes() []byte }); ok {
+		if data := raw.Bytes(); IsJXL(data) {
+			info, err := jxlgo.DecodeInfoBytes(context.Background(), data, jxlDecodeOptions(0, ignoreJXLWarning))
+			if err != nil {
+				return image.Config{}, "jxl", err
+			}
+			return image.Config{ColorModel: color.NRGBA64Model, Width: info.Width, Height: info.Height}, "jxl", nil
+		}
+	}
 	buffer := bufio.NewReader(input)
 	prefix, _ := buffer.Peek(34)
 	if IsTIFF(prefix) {

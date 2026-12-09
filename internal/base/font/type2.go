@@ -230,6 +230,7 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 	if matrix != nil {
 		ranges = make([][2]int, len(font.chars))
 	}
+	var steps int
 	for gid, program := range font.chars {
 		if len(program) == 0 {
 			if matrix == nil {
@@ -238,7 +239,7 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 			program = []byte{14}
 		}
 		if matrix == nil {
-			steps := 0
+			steps = 0
 			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps}
 			if _, err := state.run(program, 0); err != nil {
 				return nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
@@ -248,7 +249,7 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 			}
 		}
 		output.Reset()
-		steps := 0
+		steps = 0
 		state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: &output}
 		if matrix != nil {
 			state.matrix, state.widthTarget, state.stripHints = matrix, &zeroWidthTarget, true

@@ -24,6 +24,9 @@ import (
 	"sync/atomic"
 )
 
+// defaultSystemFontProbe 保存进程级共享的系统字体两阶段探测实例
+var defaultSystemFontProbe systemFontProbe
+
 // systemFontProbe 维护系统字体目录文件名索引、按需单文件探测缓存与全量回退索引
 type systemFontProbe struct {
 	listOnce  sync.Once
@@ -34,10 +37,9 @@ type systemFontProbe struct {
 	fullOnce  sync.Once
 	fullIndex *FileIndex
 	fullReady atomic.Bool
+	listFiles func() []string
+	readNames func(string) [][]string
 }
-
-// defaultSystemFontProbe 保存进程级共享的系统字体两阶段探测实例
-var defaultSystemFontProbe systemFontProbe
 
 // CanLoadSystemFonts 判断当前运行环境是否允许读取系统字体
 // 返回: bool 是否允许读取
@@ -59,7 +61,11 @@ func SystemFontIndex() *FileIndex {
 // initList 列出系统字体目录文件名并建立无触盘倒排索引
 func (p *systemFontProbe) initList() {
 	p.listOnce.Do(func() {
-		p.files = SystemFiles()
+		if p.listFiles != nil {
+			p.files = p.listFiles()
+		} else {
+			p.files = SystemFiles()
+		}
 		p.nameIndex = BuildFileIndex(FileCandidates(p.files, filepath.Base))
 		p.probed = make(map[string][][]string, 16)
 	})
@@ -75,11 +81,15 @@ func (p *systemFontProbe) probeFile(name string) [][]string {
 	if ok {
 		return cached
 	}
-	file, err := os.Open(name)
 	var faces [][]string
-	if err == nil {
-		faces = FileNames(file)
-		_ = file.Close()
+	if p.readNames != nil {
+		faces = p.readNames(name)
+	} else {
+		file, err := os.Open(name)
+		if err == nil {
+			faces = FileNames(file)
+			_ = file.Close()
+		}
 	}
 	p.probedMu.Lock()
 	if existing, exists := p.probed[name]; exists {
@@ -91,7 +101,7 @@ func (p *systemFontProbe) probeFile(name string) [][]string {
 	return faces
 }
 
-// match 执行两阶段按需探针，精确命中即停，未命中时回退全目录索引
+// match 执行两阶段按需探针，文件名高置信度命中即停，未命中时回退全目录索引
 // 入参: names 字体名称, bold 是否粗体, italic 是否斜体
 // 返回: []FileMatch 字体匹配结果
 func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
@@ -102,12 +112,14 @@ func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
 	if len(p.files) == 0 {
 		return nil
 	}
-	if len(names) == 0 {
-		return p.full().Matches(nil, bold, italic)
+	queryNames := names
+	if len(queryNames) == 0 {
+		queryNames = DefaultSystemNames()
 	}
-	paths := p.nameIndex.ProbePaths(names, bold, italic, 6)
+	paths := p.nameIndex.ProbePaths(queryNames, bold, italic, 6)
 	if len(paths) > 0 {
 		var exactMatches []FileMatch
+		var partialMatches []FileMatch
 		var probedCandidates []FileCandidate
 		opened := 0
 		for _, candidatePath := range paths {
@@ -119,21 +131,27 @@ func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
 			}
 			single = AppendFileNames(single, 0, faces)
 			probedCandidates = append(probedCandidates, single...)
-			matches := FileMatches(single, names, bold, italic)
-			if len(matches) > 0 && matches[0].Rank == MatchExact && matches[0].styleRank == 0 {
+			matches := matchFileCandidatesWithFallback(single, nil, queryNames, bold, italic, true)
+			if len(matches) > 0 && matches[0].Rank == MatchExact && matches[0].styleRank == 0 && (len(exactMatches) == 0 || matches[0].Priority <= exactMatches[0].Priority) {
 				return matches
 			}
 			for _, m := range matches {
 				if m.Rank == MatchExact {
-					exactMatches = append(exactMatches, m)
+					if len(exactMatches) == 0 || m.Priority < exactMatches[0].Priority {
+						exactMatches = append([]FileMatch{m}, exactMatches...)
+					} else {
+						exactMatches = append(exactMatches, m)
+					}
+				} else if m.Rank == MatchPartial {
+					partialMatches = append(partialMatches, m)
 				}
 			}
 			if opened >= 3 && len(exactMatches) > 0 {
 				break
 			}
 		}
-		if len(exactMatches) > 0 {
-			return BuildFileIndex(probedCandidates).Matches(names, bold, italic)
+		if len(exactMatches) > 0 || len(partialMatches) > 0 {
+			return matchFileCandidatesWithFallback(probedCandidates, BuildFileIndex(probedCandidates), queryNames, bold, italic, true)
 		}
 	}
 	return p.full().Matches(names, bold, italic)
@@ -162,15 +180,22 @@ func (p *systemFontProbe) full() *FileIndex {
 			}
 		}
 		p.probedMu.RUnlock()
+		readOne := func(path string) [][]string {
+			if p.readNames != nil {
+				return p.readNames(path)
+			}
+			file, err := os.Open(path)
+			if err != nil {
+				return nil
+			}
+			faces := FileNames(file)
+			_ = file.Close()
+			return faces
+		}
 		workers := min(max(runtime.GOMAXPROCS(0)*2, 4), 16, len(pending))
 		if workers <= 1 {
 			for _, idx := range pending {
-				file, err := os.Open(candidates[idx].Name)
-				if err != nil {
-					continue
-				}
-				allNames[idx] = FileNames(file)
-				_ = file.Close()
+				allNames[idx] = readOne(candidates[idx].Name)
 			}
 		} else {
 			var next atomic.Int64
@@ -185,12 +210,7 @@ func (p *systemFontProbe) full() *FileIndex {
 							return
 						}
 						idx := pending[k]
-						file, err := os.Open(candidates[idx].Name)
-						if err != nil {
-							continue
-						}
-						allNames[idx] = FileNames(file)
-						_ = file.Close()
+						allNames[idx] = readOne(candidates[idx].Name)
 					}
 				}()
 			}

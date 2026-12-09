@@ -24,6 +24,23 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// 图像直接采样视图格式常量
+const (
+	pdfImageSampleNone uint8 = iota
+	pdfImageSampleRGBA8
+	pdfImageSampleGray8
+	pdfImageSampleCMYK8
+)
+
+// pdfInv255LUT64 预计算8位样本到双精度单位区间映射表
+var pdfInv255LUT64 = func() [256]float64 {
+	var lut [256]float64
+	for i := range lut {
+		lut[i] = float64(i) / 255
+	}
+	return lut
+}()
+
 // pdfCompositeImageSampler 将单张图像的逆矩阵、像素视图、蒙版底色与色彩转换器提到像素循环外复用
 type pdfCompositeImageSampler struct {
 	mark        *pdfgo.ImageMark
@@ -31,6 +48,9 @@ type pdfCompositeImageSampler struct {
 	inverse     pdfgo.Matrix
 	process     *pdfgo.ImageProcess
 	source      *pdfgo.ImageComponents
+	fastPix     []byte
+	fastStride  int
+	fastKind    uint8
 	bounds      image.Rectangle
 	dx, dy      int
 	fdx, fdy    float64
@@ -44,6 +64,7 @@ type pdfCompositeImageSampler struct {
 	srcComps    int
 	converter   pdfgo.ColorConverter
 	cacheColor  *pdfCompositeImageColor
+	convertBuf  [4]float64
 }
 
 // draw 按原始顺序在当前颜色空间绘制图元及透明组
@@ -292,13 +313,18 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 	composedReady := false
 	originRecorded := c.origins == nil
 	covW := covRect.Dx()
+	pageDx, pageDy := c.inverse[0]*step, c.inverse[1]*step
 	for y := region.Min.Y; y < region.Max.Y; y++ {
 		if err := c.importer.ctx.Err(); err != nil {
 			return err
 		}
 		cy := y - covRect.Min.Y
 		row := codecpdf.CoverageRow(coverage, cy, 0, covW)
+		pagePt := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
 		for x := region.Min.X; x < region.Max.X; x++ {
+			curPt := pagePt
+			pagePt.X += pageDx
+			pagePt.Y += pageDy
 			cx := x - covRect.Min.X
 			var a uint32
 			if row != nil {
@@ -331,9 +357,8 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 					opacity *= sample.Alpha / sample.Shape
 				}
 				if node.image != nil && paint.Shading == nil {
-					point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(x)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
 					var alpha float64
-					_, alpha, err = imgSampler.color(point)
+					_, alpha, err = imgSampler.color(curPt)
 					if imageShape {
 						selectionShape *= alpha
 						shape *= alpha
@@ -349,9 +374,8 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 					shape *= shading[index].Shape
 				}
 				if node.image != nil && paint.Mesh != nil {
-					point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(x)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
 					var alpha float64
-					_, alpha, err = imgSampler.color(point)
+					_, alpha, err = imgSampler.color(curPt)
 					if imageShape {
 						selectionShape *= alpha
 					}
@@ -382,16 +406,15 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 				}
 				values = uniformValues
 			} else {
-				point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(x)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
 				if node.image != nil {
 					var alpha float64
-					values, alpha, err = imgSampler.color(point)
+					values, alpha, err = imgSampler.color(curPt)
 					if nativePaint != nil {
 						values = nativePaint.Values
 					}
 					if err == nil && sampler != nil {
 						var visible bool
-						values, visible, err = sampler.color(point)
+						values, visible, err = sampler.color(curPt)
 						if !visible {
 							alpha = 0
 						}
@@ -407,9 +430,9 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 				} else {
 					var visible bool
 					if sampler != nil {
-						values, visible, err = sampler.color(point)
+						values, visible, err = sampler.color(curPt)
 					} else {
-						values, visible, err = codecpdf.CompositeColor(paint, point, space, style.RenderingIntent, style.ColorConversion)
+						values, visible, err = codecpdf.CompositeColor(paint, curPt, space, style.RenderingIntent, style.ColorConversion)
 					}
 					if !visible {
 						shape = 0
@@ -1253,6 +1276,15 @@ func (c *pdfCompositor) prepareImageSampler(mark *pdfgo.ImageMark, space *pdfgo.
 		interpolate: mark.Image.Interpolate,
 		imageMask:   mark.Image.ImageMask,
 	}
+	if process == nil && source != nil {
+		if pix, stride, ok := source.RGBA8Bytes(); ok {
+			s.fastPix, s.fastStride, s.fastKind = pix, stride, pdfImageSampleRGBA8
+		} else if pix, stride, ok := source.Gray8Bytes(); ok {
+			s.fastPix, s.fastStride, s.fastKind = pix, stride, pdfImageSampleGray8
+		} else if pix, stride, ok := source.CMYK8Bytes(); ok {
+			s.fastPix, s.fastStride, s.fastKind = pix, stride, pdfImageSampleCMYK8
+		}
+	}
 	if s.imageMask {
 		fill := mark.Style.Fill
 		if fill.Tiling != nil || fill.Shading != nil {
@@ -1297,6 +1329,18 @@ func (s *pdfCompositeImageSampler) sampleAt(x, y int) ([4]float64, float64) {
 		y = 0
 	} else if y >= s.dy {
 		y = s.dy - 1
+	}
+	switch s.fastKind {
+	case pdfImageSampleRGBA8:
+		off := y*s.fastStride + x*4
+		pix := s.fastPix[off : off+3 : off+3]
+		return [4]float64{pdfInv255LUT64[pix[0]], pdfInv255LUT64[pix[1]], pdfInv255LUT64[pix[2]], 0}, 1
+	case pdfImageSampleGray8:
+		return [4]float64{pdfInv255LUT64[s.fastPix[y*s.fastStride+x]], 0, 0, 0}, 1
+	case pdfImageSampleCMYK8:
+		off := y*s.fastStride + x*4
+		pix := s.fastPix[off : off+4 : off+4]
+		return [4]float64{pdfInv255LUT64[pix[0]], pdfInv255LUT64[pix[1]], pdfInv255LUT64[pix[2]], pdfInv255LUT64[pix[3]]}, 1
 	}
 	sx, sy := s.bounds.Min.X+x, s.bounds.Min.Y+y
 	if s.process != nil {
@@ -1366,7 +1410,8 @@ func (s *pdfCompositeImageSampler) color(point pdfgo.Point) ([4]float64, float64
 	if s.cacheColor.ready && s.cacheColor.input == values {
 		return s.cacheColor.output, alpha, nil
 	}
-	converted, err := s.converter.Convert(values[:s.srcComps])
+	s.convertBuf = values
+	converted, err := s.converter.Convert(s.convertBuf[:s.srcComps])
 	if err == nil {
 		s.cacheColor.input, s.cacheColor.output, s.cacheColor.ready = values, converted, true
 	}
@@ -1454,7 +1499,8 @@ func (s *pdfCompositeColorSampler) color(point pdfgo.Point) ([4]float64, bool, e
 			s.converted = err == nil
 		}
 		if err == nil {
-			values, err = s.converter.Convert(values[:source.Components()])
+			s.convertBuf = values
+			values, err = s.converter.Convert(s.convertBuf[:source.Components()])
 		}
 	}
 	if err == nil && (g != nil || key != position) && len(s.values) < 2*pdfCompositeTileSize {
@@ -1700,6 +1746,124 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 		imgSampler, err = c.prepareImageSampler(node.image, space)
 		if err != nil {
 			return err
+		}
+		if shading == nil && sampler == nil && !imgSampler.imageMask && imgSampler.sameSpace && !imgSampler.interpolate && (imgSampler.fastKind == pdfImageSampleRGBA8 || imgSampler.fastKind == pdfImageSampleGray8) && !style.AlphaIsShape && codecpdf.NormalBlend(mode) && mask == nil && initial == nil {
+			pa := float32(paint.Alpha)
+			originRecorded := c.origins == nil
+			pageDx, pageDy := c.inverse[0]*step, c.inverse[1]*step
+			imgInv := imgSampler.inverse
+			fdx, fdy := imgSampler.fdx, imgSampler.fdy
+			dx, dy := imgSampler.dx, imgSampler.dy
+			fastPix, fastStride, fastKind := imgSampler.fastPix, imgSampler.fastStride, imgSampler.fastKind
+			useImageShape := c.shadingSource || imageShape
+			for y := region.Min.Y; y < region.Max.Y; y++ {
+				if y&15 == 0 {
+					if err := c.importer.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				cy := y - covRect.Min.Y
+				row := codecpdf.CoverageRow(coverage, cy, 0, covW)
+				rowBase := y * c.width
+				pagePt := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
+				for x := region.Min.X; x < region.Max.X; x++ {
+					curPt := pagePt
+					pagePt.X += pageDx
+					pagePt.Y += pageDy
+					cx := x - covRect.Min.X
+					var aByte uint8
+					var shape float32
+					if row != nil {
+						aByte = row[4*cx+3]
+						if aByte == 0 {
+							continue
+						}
+						shape = codecpdf.Inv255LUT32[aByte]
+					} else {
+						a := baseimage.AlphaAt(coverage, cx, cy)
+						if a == 0 {
+							continue
+						}
+						if a == 65535 {
+							aByte = 255
+						}
+						shape = float32(a) / 65535
+					}
+					uv := imgInv.Apply(curPt)
+					if uv.X < 0 || uv.X > 1 || uv.Y < 0 || uv.Y > 1 {
+						if useImageShape {
+							continue
+						}
+						if !originRecorded {
+							recordOrigin()
+							originRecorded = true
+						}
+						tp := &pixels[rowBase+x]
+						tp.Shape = shape + tp.Shape*(1-shape)
+						if tp.Effect > tp.Shape {
+							tp.Effect = tp.Shape
+						}
+						continue
+					}
+					fx, fy := uv.X*fdx-.5, (1-uv.Y)*fdy-.5
+					sx, sy := int(math.Floor(fx+.5)), int(math.Floor(fy+.5))
+					if sx < 0 {
+						sx = 0
+					} else if sx >= dx {
+						sx = dx - 1
+					}
+					if sy < 0 {
+						sy = 0
+					} else if sy >= dy {
+						sy = dy - 1
+					}
+					var sr, sg, sb float32
+					if fastKind == pdfImageSampleRGBA8 {
+						off := sy*fastStride + sx*4
+						sr = codecpdf.Inv255LUT32[fastPix[off]]
+						sg = codecpdf.Inv255LUT32[fastPix[off+1]]
+						sb = codecpdf.Inv255LUT32[fastPix[off+2]]
+					} else {
+						sr = codecpdf.Inv255LUT32[fastPix[sy*fastStride+sx]]
+					}
+					if graySpace {
+						sg, sb = sr, sr
+					}
+					if !originRecorded {
+						recordOrigin()
+						originRecorded = true
+					}
+					tp := &pixels[rowBase+x]
+					if aByte == 255 && pa == 1 {
+						*tp = codecpdf.CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+						continue
+					}
+					sa := shape * pa
+					if sa > 0 {
+						da := tp.Alpha
+						if da <= 0 || sa >= 1 {
+							tp.R, tp.G, tp.B = sr, sg, sb
+							tp.Alpha = sa
+						} else {
+							invA := 1 - sa
+							outA := sa + da*invA
+							invOut := 1 / outA
+							wB := da * invA * invOut
+							wS := sa * invOut
+							tp.R = tp.R*wB + sr*wS
+							tp.G = tp.G*wB + sg*wS
+							tp.B = tp.B*wB + sb*wS
+							tp.Alpha = outA
+						}
+						tp.Effect = sa + tp.Effect*(1-sa)
+					}
+					tp.Shape = shape + tp.Shape*(1-shape)
+					if tp.Effect > tp.Shape {
+						tp.Effect = tp.Shape
+					}
+				}
+			}
+			return nil
 		}
 	}
 	var uniformValues [4]float64

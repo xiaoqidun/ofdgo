@@ -70,14 +70,28 @@ type PageBlock struct {
 // GraphicObject 图形对象
 type GraphicObject struct {
 	Type            string
-	TextObject      TextObject
-	PathObject      PathObject
-	ImageObject     ImageObject
-	CompositeObject CompositeObject
+	TextObject      *TextObject
+	PathObject      *PathObject
+	ImageObject     *ImageObject
+	CompositeObject *CompositeObject
 	origin          *editorObjectOrigin
-	state           editorCompositeState
+	state           *editorCompositeState
 	richText        *richTextSnapshot
 	pageBlocks      []string
+}
+
+// graphicObjectArena 按递增固定块批量分配图元与常见标量指针，消除逐对象小堆分配与扩容重定位
+type graphicObjectArena struct {
+	texts        []TextObject
+	paths        []PathObject
+	images       []ImageObject
+	composites   []CompositeObject
+	textCodes    []TextCode
+	cgTransforms []CGTransform
+	fillColors   []FillColor
+	bools        []bool
+	ints         []int
+	floats       []float64
 }
 
 // CompositeObject 复合图元引用对象
@@ -380,4 +394,215 @@ func (content *Content) UnmarshalXML(d *xml.Decoder, start xml.StartElement) err
 		content.Layer = append(content.Layer, layer)
 		return nil
 	})
+}
+
+// compositeState 读取图形对象关联的会话排版与裁剪状态副本
+// 返回: editorCompositeState 会话状态
+func (o GraphicObject) compositeState() editorCompositeState {
+	if o.state == nil {
+		return editorCompositeState{}
+	}
+	return *o.state
+}
+
+// setCompositeState 更新图形对象关联的会话排版与裁剪状态，零值时释放指针
+// 入参: state 会话状态
+func (o *GraphicObject) setCompositeState(state editorCompositeState) {
+	if state == (editorCompositeState{}) {
+		o.state = nil
+		return
+	}
+	copied := state
+	o.state = &copied
+}
+
+// allocText 从块分配器获取一个零值TextObject指针
+// 返回: *TextObject 文本对象指针
+func (a *graphicObjectArena) allocText() *TextObject {
+	if len(a.texts) == cap(a.texts) {
+		size := 16
+		if cap(a.texts) > 0 {
+			size = min(cap(a.texts)*2, 256)
+		}
+		a.texts = make([]TextObject, 0, size)
+	}
+	idx := len(a.texts)
+	a.texts = a.texts[:idx+1]
+	return &a.texts[idx]
+}
+
+// allocPath 从块分配器获取一个零值PathObject指针
+// 返回: *PathObject 路径对象指针
+func (a *graphicObjectArena) allocPath() *PathObject {
+	if len(a.paths) == cap(a.paths) {
+		size := 16
+		if cap(a.paths) > 0 {
+			size = min(cap(a.paths)*2, 256)
+		}
+		a.paths = make([]PathObject, 0, size)
+	}
+	idx := len(a.paths)
+	a.paths = a.paths[:idx+1]
+	return &a.paths[idx]
+}
+
+// allocImage 从块分配器获取一个零值ImageObject指针
+// 返回: *ImageObject 图像对象指针
+func (a *graphicObjectArena) allocImage() *ImageObject {
+	if len(a.images) == cap(a.images) {
+		size := 4
+		if cap(a.images) > 0 {
+			size = min(cap(a.images)*2, 64)
+		}
+		a.images = make([]ImageObject, 0, size)
+	}
+	idx := len(a.images)
+	a.images = a.images[:idx+1]
+	return &a.images[idx]
+}
+
+// allocComposite 从块分配器获取一个零值CompositeObject指针
+// 返回: *CompositeObject 复合对象指针
+func (a *graphicObjectArena) allocComposite() *CompositeObject {
+	if len(a.composites) == cap(a.composites) {
+		size := 4
+		if cap(a.composites) > 0 {
+			size = min(cap(a.composites)*2, 64)
+		}
+		a.composites = make([]CompositeObject, 0, size)
+	}
+	idx := len(a.composites)
+	a.composites = a.composites[:idx+1]
+	return &a.composites[idx]
+}
+
+// allocTextCode 从块分配器获取容量锁死为1的单元素TextCode切片
+// 入参: code 文本编码内容
+// 返回: []TextCode 单元素切片
+func (a *graphicObjectArena) allocTextCode(code TextCode) []TextCode {
+	if len(a.textCodes) == cap(a.textCodes) {
+		size := 16
+		if cap(a.textCodes) > 0 {
+			size = min(cap(a.textCodes)*2, 256)
+		}
+		a.textCodes = make([]TextCode, 0, size)
+	}
+	idx := len(a.textCodes)
+	a.textCodes = a.textCodes[:idx+1]
+	a.textCodes[idx] = code
+	return a.textCodes[idx : idx+1 : idx+1]
+}
+
+// allocTextCodes 从块分配器批量复制TextCode切片，消除逐元素append倍增拷贝
+// 入参: src 临时收集的文本编码切片
+// 返回: []TextCode 容量锁死的文本编码切片
+func (a *graphicObjectArena) allocTextCodes(src []TextCode) []TextCode {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if cap(a.textCodes)-len(a.textCodes) < n {
+		size := 32
+		if cap(a.textCodes) > 0 {
+			size = min(cap(a.textCodes)*2, 512)
+		}
+		if size < n {
+			size = n
+		}
+		a.textCodes = make([]TextCode, 0, size)
+	}
+	start := len(a.textCodes)
+	a.textCodes = a.textCodes[:start+n]
+	copy(a.textCodes[start:], src)
+	return a.textCodes[start : start+n : start+n]
+}
+
+// allocCGTransforms 从块分配器批量复制CGTransform切片，消除逐对象小切片堆分配
+// 入参: src 临时收集的字符字形映射切片
+// 返回: []CGTransform 容量锁死的字符字形映射切片
+func (a *graphicObjectArena) allocCGTransforms(src []CGTransform) []CGTransform {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if cap(a.cgTransforms)-len(a.cgTransforms) < n {
+		size := 32
+		if cap(a.cgTransforms) > 0 {
+			size = min(cap(a.cgTransforms)*2, 512)
+		}
+		if size < n {
+			size = n
+		}
+		a.cgTransforms = make([]CGTransform, 0, size)
+	}
+	start := len(a.cgTransforms)
+	a.cgTransforms = a.cgTransforms[:start+n]
+	copy(a.cgTransforms[start:], src)
+	return a.cgTransforms[start : start+n : start+n]
+}
+
+// allocFillColor 从块分配器获取一个零值FillColor指针
+// 返回: *FillColor 颜色指针
+func (a *graphicObjectArena) allocFillColor() *FillColor {
+	if len(a.fillColors) == cap(a.fillColors) {
+		size := 16
+		if cap(a.fillColors) > 0 {
+			size = min(cap(a.fillColors)*2, 256)
+		}
+		a.fillColors = make([]FillColor, 0, size)
+	}
+	idx := len(a.fillColors)
+	a.fillColors = a.fillColors[:idx+1]
+	return &a.fillColors[idx]
+}
+
+// allocBool 从块分配器分配布尔指针，避免单字节逃逸分配
+// 入参: v 布尔值
+// 返回: *bool 布尔指针
+func (a *graphicObjectArena) allocBool(v bool) *bool {
+	if len(a.bools) == cap(a.bools) {
+		size := 32
+		if cap(a.bools) > 0 {
+			size = min(cap(a.bools)*2, 256)
+		}
+		a.bools = make([]bool, 0, size)
+	}
+	idx := len(a.bools)
+	a.bools = a.bools[:idx+1]
+	a.bools[idx] = v
+	return &a.bools[idx]
+}
+
+// allocInt 从块分配器分配整数指针，避免单字逃逸分配
+// 入参: v 整数值
+// 返回: *int 整数指针
+func (a *graphicObjectArena) allocInt(v int) *int {
+	if len(a.ints) == cap(a.ints) {
+		size := 16
+		if cap(a.ints) > 0 {
+			size = min(cap(a.ints)*2, 128)
+		}
+		a.ints = make([]int, 0, size)
+	}
+	idx := len(a.ints)
+	a.ints = a.ints[:idx+1]
+	a.ints[idx] = v
+	return &a.ints[idx]
+}
+
+// allocFloat64 从块分配器分配浮点指针，避免单字逃逸分配
+// 入参: v 浮点值
+// 返回: *float64 浮点指针
+func (a *graphicObjectArena) allocFloat64(v float64) *float64 {
+	if len(a.floats) == cap(a.floats) {
+		size := 16
+		if cap(a.floats) > 0 {
+			size = min(cap(a.floats)*2, 128)
+		}
+		a.floats = make([]float64, 0, size)
+	}
+	idx := len(a.floats)
+	a.floats = a.floats[:idx+1]
+	a.floats[idx] = v
+	return &a.floats[idx]
 }

@@ -48,7 +48,7 @@ func (r *Renderer) StructureObjects(page int) ([]StructureTarget, error) {
 // 入参: ctx 取消上下文, page 从0开始的页面索引
 // 返回: []StructureTarget 候选图元，不计算Bounds, error 页面读取、遍历或取消错误
 func (r *Renderer) StructureObjectsContext(ctx context.Context, page int) ([]StructureTarget, error) {
-	content, err := r.reader.PageContentByIndexContext(ctx, page)
+	content, err := r.reader.readPageContentByIndexReadOnly(ctx, page, false)
 	if err != nil {
 		return nil, err
 	}

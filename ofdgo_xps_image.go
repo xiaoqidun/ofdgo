@@ -125,16 +125,14 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 		return nil
 	}
 	actions := c.resolveActions(ctx, ev.State)
-	imgObj := ImageObject{
-		Boundary:   codecxps.FormatNumbers(box.X, box.Y, box.W, box.H),
-		CTM:        codecxps.FormatMatrix(ctm),
-		ResourceID: resID,
-		Actions:    actions,
-	}
+	imgObj := c.arena.allocImage()
+	imgObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	imgObj.CTM = codecxps.FormatMatrix(ctm)
+	imgObj.ResourceID = resID
+	imgObj.Actions = actions
 	alphaByte := xpsClampByte(ev.State.Opacity)
 	if alphaByte < 255 {
-		a := alphaByte
-		imgObj.Alpha = &a
+		imgObj.Alpha = c.arena.allocInt(alphaByte)
 	}
 	if clips != nil {
 		imgObj.Clips = clips

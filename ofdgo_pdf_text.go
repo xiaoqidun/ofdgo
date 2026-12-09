@@ -183,6 +183,23 @@ type pdfClipTextEntry struct {
 	paths []PathObject
 }
 
+// pdfMergedTextState 跟踪正在连续合并的同层同行文本对象可变状态，避免重复解析与二次方字符串拼接
+type pdfMergedTextState struct {
+	base        *TextObject
+	box         Box
+	initBox     Box
+	ctm         Matrix
+	pageOriginX float64
+	pageOriginY float64
+	lastX       float64
+	lastY       float64
+	totalRunes  int
+	lastDeltas  []float64
+	lastVal     strings.Builder
+	transforms  []CGTransform
+	dirty       bool
+}
+
 // pdfGSUBVertCache 按字体字节摘要有界缓存只读的OpenType竖排替换映射表
 var pdfGSUBVertCache = pdfBoundedTableCache[map[uint16]uint16]{limit: 512}
 
@@ -2131,7 +2148,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	outlineDraw := outlineStroke || outlineFill
 	var glyphPaths []pdfgo.Path
 	var extent pdfPointBounds
-	object := TextObject{Font: id, Size: mark.Size * unit, HScale: mark.HorizontalScale * widthScale}
+	object := TextObject{Font: id, Size: pdfRoundMM(mark.Size * unit), HScale: mark.HorizontalScale * widthScale}
 	if verticalRotateText {
 		object.CharDirection = 90
 	}
@@ -2413,7 +2430,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 		strokeMargin = margin
 		box = Box{X: box.X - margin, Y: box.Y - margin, W: box.W + 2*margin, H: box.H + 2*margin}
-		object.LineWidth = lineWidth / scale
+		object.LineWidth = pdfRoundMM(lineWidth / scale)
 		object.LineWidthSet = object.LineWidth == 0
 		object.Cap = pdfLineCapName(mark.Style.Cap)
 		object.Join = pdfLineJoinName(mark.Style.Join)
@@ -2421,7 +2438,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		if len(mark.Style.Dash) > 0 {
 			strokeScale := math.Hypot(p.matrix[0], p.matrix[1]) * sx / scale
 			object.DashPattern = pdfDashPattern(mark.Style.Dash, strokeScale)
-			phase := mark.Style.DashPhase * strokeScale
+			phase := pdfRoundMM(mark.Style.DashPhase * strokeScale)
 			object.DashOffset = &phase
 		}
 	}
@@ -2474,7 +2491,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	if box.X >= p.pageWidth || box.Y >= p.pageHeight || box.X+box.W <= 0 || box.Y+box.H <= 0 {
 		visible = false
 	}
-	object.CTM = pdfNumbers(m[0], m[1], m[2], m[3], m[4]-box.X, m[5]-box.Y)
+	object.CTM = pdfMatrixNumbers(m[0], m[1], m[2], m[3], m[4]-box.X, m[5]-box.Y)
 	object.Fill = &fill
 	object.Stroke = &stroke
 	object.Visible = &visible
@@ -2556,7 +2573,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 		object.Fill, object.Stroke = new(bool), new(bool)
 	}
-	p.appendOriginObject(GraphicObject{Type: "TextObject", TextObject: object}, p.textOrigin(mark))
+	p.appendOriginObject(GraphicObject{Type: "TextObject", TextObject: &object}, p.textOrigin(mark))
 	p.report.TextObjects++
 	return nil
 }
@@ -3336,14 +3353,513 @@ func (p *pdfImporter) symbolFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 	return result, nil
 }
 
-// textOrigin 获取合并文字的完整来源，普通文字沿用原始区段
+// textOrigin 获取文字对象的完整来源区段并标记替换文本区段以防止跨边界合并
 // 入参: mark 文字图元
 // 返回: pdfObjectOrigin 来源区段
 func (p *pdfImporter) textOrigin(mark pdfgo.TextMark) pdfObjectOrigin {
 	if origin, ok := p.textOrigins[mark.Replacement]; ok {
+		origin.replacement = true
 		return origin
 	}
-	return pdfObjectOrigin{sequence: mark.Sequence}
+	return pdfObjectOrigin{sequence: mark.Sequence, replacement: mark.Replacement != nil}
+}
+
+// pdfOriginHasStructure 判断对象来源是否承载逻辑结构标签或混色多区段
+// 入参: origin 对象来源
+// 返回: bool 是否含结构绑定或混色区段
+func pdfOriginHasStructure(origin pdfObjectOrigin) bool {
+	if len(origin.related) != 0 {
+		return true
+	}
+	return pdfSequenceHasStructure(origin.sequence)
+}
+
+// pdfTextBoolEqual 按默认值比较两个布尔指针
+// 入参: a 首指针, b 次指针, def nil时的默认值
+// 返回: bool 是否语义相等
+func pdfTextBoolEqual(a, b *bool, def bool) bool {
+	va, vb := def, def
+	if a != nil {
+		va = *a
+	}
+	if b != nil {
+		vb = *b
+	}
+	return va == vb
+}
+
+// pdfTextFloatPtrEqual 比较两个浮点指针是否在容差内等价
+// 入参: a 首指针, b 次指针
+// 返回: bool 是否等价
+func pdfTextFloatPtrEqual(a, b *float64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return math.Abs(*a-*b) <= 1e-6
+}
+
+// pdfSameSolidOFDColor 判断两个OFD颜色是否为完全等价且完全不透明的纯色
+// 入参: a 首颜色, b 次颜色
+// 返回: bool 是否等价纯色
+func pdfSameSolidOFDColor(a, b *FillColor) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.AxialShd != nil || b.AxialShd != nil || a.RadialShd != nil || b.RadialShd != nil || a.GouraudShd != nil || b.GouraudShd != nil || a.LaGouraudShd != nil || b.LaGouraudShd != nil || a.Pattern != nil || b.Pattern != nil {
+		return false
+	}
+	if a.Alpha != nil && *a.Alpha != 255 || b.Alpha != nil && *b.Alpha != 255 {
+		return false
+	}
+	return a.ColorSpace == b.ColorSpace && a.Value == b.Value
+}
+
+// pdfParseTextDeltas 解析OFD文本步进属性（支持g计数压缩格式与空格分隔浮点列表）
+// 入参: raw DeltaX或DeltaY属性字符串
+// 返回: []float64 展开后的步进切片, bool 解析是否成功
+func pdfParseTextDeltas(raw string) ([]float64, bool) {
+	if raw == "" {
+		return nil, true
+	}
+	var out []float64
+	pos := 0
+	for {
+		tok, next := nextField(raw, pos, false)
+		if tok == "" {
+			break
+		}
+		pos = next
+		if tok == "g" {
+			cntTok, next2 := nextField(raw, pos, false)
+			if cntTok == "" {
+				return nil, false
+			}
+			pos = next2
+			valTok, next3 := nextField(raw, pos, false)
+			if valTok == "" {
+				return nil, false
+			}
+			pos = next3
+			cnt, err1 := strconv.Atoi(cntTok)
+			val, err2 := strconv.ParseFloat(valTok, 64)
+			if err1 != nil || err2 != nil || cnt < 0 || !finite(val) {
+				return nil, false
+			}
+			for range cnt {
+				out = append(out, val)
+			}
+			continue
+		}
+		val, err := strconv.ParseFloat(tok, 64)
+		if err != nil || !finite(val) {
+			return nil, false
+		}
+		out = append(out, val)
+	}
+	return out, true
+}
+
+// pdfTextCodeGlyphCount 计算单条TextCode对应的字形数与字符数，若CGTransform跨边界返回-1
+// 入参: tc 目标文本编码, codeStart 该条编码在TextObject内的起始字符偏移, transforms 字形变换列表
+// 返回: int 字形数量（异常返回-1）, int 字符数量
+func pdfTextCodeGlyphCount(tc TextCode, codeStart int, transforms []CGTransform) (int, int) {
+	runes := textCodeRuneCount(tc.Value)
+	if runes <= 0 {
+		return -1, 0
+	}
+	codeEnd := codeStart + runes
+	glyphs := runes
+	for _, tr := range transforms {
+		cc := tr.CodeCount
+		if cc <= 0 {
+			cc = 1
+		}
+		gc := tr.GlyphCount
+		if gc <= 0 {
+			gc = 1
+		}
+		trEnd := tr.CodePosition + cc
+		if trEnd <= codeStart || tr.CodePosition >= codeEnd {
+			continue
+		}
+		if tr.CodePosition < codeStart || trEnd > codeEnd {
+			return -1, runes
+		}
+		glyphs += gc - cc
+	}
+	if glyphs <= 0 {
+		return -1, runes
+	}
+	return glyphs, runes
+}
+
+// pdfTextClipsEquivalent 校验两个文本对象在页面坐标系下的裁剪区是否完全等价
+// 入参: a 首裁剪, b 次裁剪, boxA 首对象边界, boxB 次对象边界
+// 返回: bool 裁剪是否页面坐标等价
+func pdfTextClipsEquivalent(a, b *Clips, boxA, boxB Box) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil || a.usesObjectMatrix() || b.usesObjectMatrix() || len(a.Clip) != len(b.Clip) {
+		return false
+	}
+	transA, transB := "", ""
+	if boxA.X != 0 || boxA.Y != 0 {
+		transA = pdfNumbers(1, 0, 0, 1, -boxA.X, -boxA.Y)
+	}
+	if boxB.X != 0 || boxB.Y != 0 {
+		transB = pdfNumbers(1, 0, 0, 1, -boxB.X, -boxB.Y)
+	}
+	for i := range a.Clip {
+		if len(a.Clip[i].Area) != 1 || len(b.Clip[i].Area) != 1 {
+			return false
+		}
+		aa, ba := a.Clip[i].Area[0], b.Clip[i].Area[0]
+		if aa.CTM != transA || ba.CTM != transB || aa.DrawParam != ba.DrawParam || !reflect.DeepEqual(aa.Path, ba.Path) || !reflect.DeepEqual(aa.Text, ba.Text) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfRebaseTextClips 克隆文本裁剪并将各裁剪区域平移矩阵更新至新的合并边界原点
+// 入参: clips 原裁剪区, newBox 合并后新边界
+// 返回: *Clips 更新平移后的独立裁剪区
+func pdfRebaseTextClips(clips *Clips, newBox Box) *Clips {
+	if clips == nil {
+		return nil
+	}
+	trans := ""
+	if newBox.X != 0 || newBox.Y != 0 {
+		trans = pdfNumbers(1, 0, 0, 1, -newBox.X, -newBox.Y)
+	}
+	out := &Clips{Clip: make([]Clip, len(clips.Clip))}
+	for i, c := range clips.Clip {
+		area := c.Area[0]
+		area.CTM = trans
+		out.Clip[i].Area = []ClipArea{area}
+	}
+	return out
+}
+
+// pdfTextStylesMatch 校验两个TextObject在字体、字号、颜色、描边、不透明度及阅读方向上是否完全一致
+// 入参: a 首文字对象, b 次文字对象
+// 返回: bool 是否满足同样式合并前提
+func pdfTextStylesMatch(a, b *TextObject) bool {
+	if a.Font == "" || a.Font != b.Font || a.Size <= 0 || math.Abs(a.Size-b.Size) > 1e-6 || a.Weight != b.Weight || a.Italic != b.Italic || math.Abs(a.HScale-b.HScale) > 1e-6 {
+		return false
+	}
+	if a.ReadDirection != 0 || b.ReadDirection != 0 || a.CharDirection != 0 || b.CharDirection != 0 || a.DrawParam != b.DrawParam {
+		return false
+	}
+	if len(a.Actions) != 0 || len(b.Actions) != 0 {
+		return false
+	}
+	if a.Alpha != nil && *a.Alpha != 255 || b.Alpha != nil && *b.Alpha != 255 {
+		return false
+	}
+	if !pdfTextBoolEqual(a.Fill, b.Fill, true) || !pdfTextBoolEqual(a.Stroke, b.Stroke, false) || !pdfTextBoolEqual(a.Visible, b.Visible, true) {
+		return false
+	}
+	if !pdfSameSolidOFDColor(a.FillColor, b.FillColor) {
+		return false
+	}
+	if b.Stroke != nil && *b.Stroke {
+		if !pdfSameSolidOFDColor((*FillColor)(a.StrokeColor), (*FillColor)(b.StrokeColor)) {
+			return false
+		}
+		if math.Abs(a.LineWidth-b.LineWidth) > 1e-6 || a.LineWidthSet != b.LineWidthSet || a.Cap != b.Cap || a.Join != b.Join || math.Abs(a.MiterLimit-b.MiterLimit) > 1e-6 || a.DashPattern != b.DashPattern || !pdfTextFloatPtrEqual(a.DashOffset, b.DashOffset) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfInitMergedTextState 从首个候选TextObject初始化可变同行合并状态
+// 入参: to 候选文字对象
+// 返回: pdfMergedTextState 合并状态, bool 是否具备合并起始条件
+func pdfInitMergedTextState(to *TextObject) (pdfMergedTextState, bool) {
+	if to == nil || len(to.TextCode) == 0 || to.Font == "" || to.Size <= 0 || to.ReadDirection != 0 || to.CharDirection != 0 || len(to.Actions) != 0 {
+		return pdfMergedTextState{}, false
+	}
+	if to.Alpha != nil && *to.Alpha != 255 {
+		return pdfMergedTextState{}, false
+	}
+	lastTC := to.TextCode[len(to.TextCode)-1]
+	if lastTC.Index != "" || lastTC.DeltaY != "" || lastTC.Value == "" || strings.HasSuffix(lastTC.Value, "\\") {
+		return pdfMergedTextState{}, false
+	}
+	box, err := ParseBox(to.Boundary)
+	if err != nil {
+		return pdfMergedTextState{}, false
+	}
+	ctm := IdentityMatrix()
+	if to.CTM != "" {
+		ctm = NewMatrix(to.CTM)
+	}
+	if math.Abs(ctm.b) > 1e-9 || math.Abs(ctm.c) > 1e-9 || ctm.a <= 0 || ctm.d <= 0 || !finite(ctm.a) || !finite(ctm.d) || !finite(ctm.e) || !finite(ctm.f) {
+		return pdfMergedTextState{}, false
+	}
+	x0, err1 := strconv.ParseFloat(lastTC.X, 64)
+	y0, err2 := strconv.ParseFloat(lastTC.Y, 64)
+	if err1 != nil || err2 != nil || !finite(x0) || !finite(y0) {
+		return pdfMergedTextState{}, false
+	}
+	codeStart := 0
+	for i := 0; i < len(to.TextCode)-1; i++ {
+		codeStart += textCodeRuneCount(to.TextCode[i].Value)
+	}
+	glyphCount, lastRunes := pdfTextCodeGlyphCount(lastTC, codeStart, to.CGTransform)
+	if glyphCount <= 0 {
+		return pdfMergedTextState{}, false
+	}
+	deltas, ok := pdfParseTextDeltas(lastTC.DeltaX)
+	if !ok {
+		return pdfMergedTextState{}, false
+	}
+	if len(deltas) == 0 && glyphCount > 1 && lastTC.DeltaX == "" {
+		deltas = make([]float64, glyphCount-1)
+	} else if len(deltas) != glyphCount-1 {
+		return pdfMergedTextState{}, false
+	}
+	lastX := x0
+	for _, d := range deltas {
+		lastX += d
+	}
+	return pdfMergedTextState{
+		base:        to,
+		box:         box,
+		initBox:     box,
+		ctm:         ctm,
+		pageOriginX: box.X + ctm.e,
+		pageOriginY: box.Y + ctm.f,
+		lastX:       lastX,
+		lastY:       y0,
+		totalRunes:  codeStart + lastRunes,
+		lastDeltas:  deltas,
+	}, true
+}
+
+// pdfTryAppendTextObject 尝试将紧邻的同行同样式TextObject无损并入当前合并状态
+// 入参: state 当前合并状态, src 待并入文字对象
+// 返回: bool 是否成功并入
+func pdfTryAppendTextObject(state *pdfMergedTextState, src *TextObject) bool {
+	if !pdfTextStylesMatch(state.base, src) || len(src.TextCode) != 1 {
+		return false
+	}
+	tcB := src.TextCode[0]
+	if tcB.Index != "" || tcB.DeltaY != "" || tcB.Value == "" || strings.HasSuffix(tcB.Value, "\\") {
+		return false
+	}
+	boxB, err := ParseBox(src.Boundary)
+	if err != nil {
+		return false
+	}
+	if !pdfTextClipsEquivalent(state.base.Clips, src.Clips, state.initBox, boxB) {
+		return false
+	}
+	ctmB := IdentityMatrix()
+	if src.CTM != "" {
+		ctmB = NewMatrix(src.CTM)
+	}
+	if math.Abs(ctmB.b) > 1e-9 || math.Abs(ctmB.c) > 1e-9 || math.Abs(ctmB.a-state.ctm.a) > 1e-6 || math.Abs(ctmB.d-state.ctm.d) > 1e-6 || !finite(ctmB.e) || !finite(ctmB.f) {
+		return false
+	}
+	xB, err1 := strconv.ParseFloat(tcB.X, 64)
+	yB, err2 := strconv.ParseFloat(tcB.Y, 64)
+	if err1 != nil || err2 != nil || !finite(xB) || !finite(yB) {
+		return false
+	}
+	gB, runesB := pdfTextCodeGlyphCount(tcB, 0, src.CGTransform)
+	if gB <= 0 {
+		return false
+	}
+	deltasB, ok := pdfParseTextDeltas(tcB.DeltaX)
+	if !ok {
+		return false
+	}
+	if len(deltasB) == 0 && gB > 1 && tcB.DeltaX == "" {
+		deltasB = make([]float64, gB-1)
+	} else if len(deltasB) != gB-1 {
+		return false
+	}
+	pageLastXA := state.pageOriginX + state.ctm.a*state.lastX
+	pageLastYA := state.pageOriginY + state.ctm.d*state.lastY
+	pageFirstXB := boxB.X + ctmB.a*xB + ctmB.e
+	pageFirstYB := boxB.Y + ctmB.d*yB + ctmB.f
+	if math.Abs(pageFirstYB-pageLastYA) > 1e-4 {
+		return false
+	}
+	hscale := state.base.HScale
+	if hscale <= 0 {
+		hscale = 1
+	}
+	effSizeMM := state.base.Size * state.ctm.a * hscale
+	stepMM := pageFirstXB - pageLastXA
+	gapMM := boxB.X - (state.box.X + state.box.W)
+	if stepMM < -0.05*effSizeMM || pageFirstXB < state.box.X-0.05*effSizeMM || stepMM > 4.0*effSizeMM || gapMM > 2.5*effSizeMM {
+		return false
+	}
+	xBInA := (pageFirstXB - state.pageOriginX) / state.ctm.a
+	bridgeDX := xBInA - state.lastX
+	if !finite(bridgeDX) {
+		return false
+	}
+	if !state.dirty {
+		state.lastVal.Reset()
+		state.lastVal.WriteString(state.base.TextCode[len(state.base.TextCode)-1].Value)
+		if len(state.base.CGTransform) != 0 {
+			state.transforms = slices.Clone(state.base.CGTransform)
+		}
+		state.dirty = true
+	}
+	if math.Abs(bridgeDX) < 1e9 {
+		bridgeDX = math.Round(bridgeDX*1e6) / 1e6
+	}
+	state.lastDeltas = append(state.lastDeltas, bridgeDX)
+	state.lastX += bridgeDX
+	for _, d := range deltasB {
+		if math.Abs(d) < 1e9 {
+			d = math.Round(d*1e6) / 1e6
+		}
+		state.lastDeltas = append(state.lastDeltas, d)
+		state.lastX += d
+	}
+	state.lastVal.WriteString(tcB.Value)
+	for _, tr := range src.CGTransform {
+		shifted := tr
+		shifted.CodePosition += state.totalRunes
+		if n := len(state.transforms); n > 0 {
+			prev := &state.transforms[n-1]
+			if prev.CodeCount > 0 && prev.CodeCount == prev.GlyphCount && shifted.CodeCount > 0 && shifted.CodeCount == shifted.GlyphCount && prev.CodePosition+prev.CodeCount == shifted.CodePosition {
+				prev.CodeCount += shifted.CodeCount
+				prev.GlyphCount += shifted.GlyphCount
+				prev.Glyphs += " " + shifted.Glyphs
+				continue
+			}
+		}
+		state.transforms = append(state.transforms, shifted)
+	}
+	state.totalRunes += runesB
+	state.box = geometryBoxUnion(state.box, boxB, true)
+	return true
+}
+
+// finish 将累计合并状态写回独立TextObject，精确更新Boundary、CTM、TextCode、CGTransform及Clips
+// 返回: *TextObject 更新后的独立文本对象
+func (s *pdfMergedTextState) finish() *TextObject {
+	merged := *s.base
+	merged.Boundary = pdfBoundary(s.box)
+	merged.CTM = pdfMatrixNumbers(s.ctm.a, s.ctm.b, s.ctm.c, s.ctm.d, s.pageOriginX-s.box.X, s.pageOriginY-s.box.Y)
+	codes := slices.Clone(s.base.TextCode)
+	last := &codes[len(codes)-1]
+	last.Value = s.lastVal.String()
+	last.DeltaX = pdfNumbers(s.lastDeltas...)
+	merged.TextCode = codes
+	merged.CGTransform = s.transforms
+	if s.base.Clips != nil {
+		merged.Clips = pdfRebaseTextClips(s.base.Clips, s.box)
+	}
+	return &merged
+}
+
+// mergeAdjacentTextObjects 在提交前严格无损合并同层相邻、同样式、同基线的TextObject并同步来源区段
+// 入参: objects 当前页面按绘制顺序排列的图形对象
+// 返回: []GraphicObject 合并后对象列表, int 合并减少的文本对象数量, error 取消错误
+func (p *pdfImporter) mergeAdjacentTextObjects(objects []GraphicObject) ([]GraphicObject, int, error) {
+	if len(objects) < 2 {
+		return objects, 0, nil
+	}
+	hasDocStructure := p.structureBindings != nil && p.hasDocumentStructure()
+	var output []GraphicObject
+	var mapped pdfObjectBuffer
+	mergedCount := 0
+	for i := 0; i < len(objects); {
+		if i&255 == 0 {
+			if err := p.ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
+		if objects[i].Type != "TextObject" || objects[i].TextObject == nil {
+			if output != nil {
+				mapped.recordOrigin(len(output), p.objects.origin(i))
+				output = append(output, objects[i])
+			}
+			i++
+			continue
+		}
+		origA := p.objects.origin(i)
+		if origA.replacement || i+1 >= len(objects) || objects[i+1].Type != "TextObject" || objects[i+1].TextObject == nil {
+			if output != nil {
+				mapped.recordOrigin(len(output), origA)
+				output = append(output, objects[i])
+			}
+			i++
+			continue
+		}
+		state, ok := pdfInitMergedTextState(objects[i].TextObject)
+		if !ok {
+			if output != nil {
+				mapped.recordOrigin(len(output), origA)
+				output = append(output, objects[i])
+			}
+			i++
+			continue
+		}
+		origAHasStruct := hasDocStructure || pdfOriginHasStructure(origA)
+		j := i + 1
+		for j < len(objects) && objects[j].Type == "TextObject" && objects[j].TextObject != nil {
+			origB := p.objects.origin(j)
+			if origB.replacement {
+				break
+			}
+			if !origA.equal(origB) && (origAHasStruct || pdfOriginHasStructure(origB)) {
+				break
+			}
+			if !pdfTryAppendTextObject(&state, objects[j].TextObject) {
+				break
+			}
+			j++
+		}
+		if !state.dirty {
+			if output != nil {
+				mapped.recordOrigin(len(output), origA)
+				output = append(output, objects[i])
+			}
+			i++
+			continue
+		}
+		if output == nil {
+			output = append(make([]GraphicObject, 0, len(objects)), objects[:i]...)
+			if p.objects != nil {
+				for _, run := range p.objects.sequences {
+					if run.start >= i {
+						break
+					}
+					mapped.sequences = append(mapped.sequences, run)
+				}
+			}
+		}
+		mapped.recordOrigin(len(output), origA)
+		output = append(output, GraphicObject{Type: "TextObject", TextObject: state.finish()})
+		mergedCount += j - i - 1
+		i = j
+	}
+	if output == nil {
+		return objects, 0, nil
+	}
+	if p.objects != nil {
+		mapped.parts = [][]GraphicObject{output}
+		mapped.size = len(output)
+		*p.objects = mapped
+	}
+	return output, mergedCount, nil
 }
 
 // externalFontDescriptor 从PDF字体名称与字体描述符提取家族名称及粗斜体样式

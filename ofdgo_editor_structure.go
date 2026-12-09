@@ -84,7 +84,7 @@ func structurePageObjectIDs(ctx context.Context, reader *Reader, page Page) (map
 	if _, err := reader.docContext(ctx); err != nil {
 		return nil, err
 	}
-	content, err := reader.PageContentContext(ctx, page)
+	content, err := reader.readPageContentReadOnly(ctx, page, false, false)
 	if err != nil {
 		return nil, err
 	}

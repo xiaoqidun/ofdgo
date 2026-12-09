@@ -55,6 +55,9 @@ const (
 	FormatOXPS = "oxps"
 )
 
+// convertBufioWriterPool 跨调用复用64KiB转换输出写缓冲，降低小文档冷启动分配
+var convertBufioWriterPool sync.Pool
+
 // OutputFormat 描述文档输出格式，Paged表示逐页文件，Raster表示受DPI控制的位图
 type OutputFormat struct {
 	Value     string `json:"value"`
@@ -401,7 +404,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			switch writer.(type) {
 			case *bufio.Writer, *bytes.Buffer:
 			default:
-				bw := bufio.NewWriterSize(writer, 64<<10)
+				bw := acquireConvertBufioWriter(writer)
+				defer releaseConvertBufioWriter(bw)
 				outWriter = bw
 				outFlush = bw.Flush
 			}
@@ -602,7 +606,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		switch writer.(type) {
 		case *bufio.Writer, *bytes.Buffer:
 		default:
-			bw := bufio.NewWriterSize(countingWriter, 64<<10)
+			bw := acquireConvertBufioWriter(countingWriter)
+			defer releaseConvertBufioWriter(bw)
 			bufferedOut = bw
 			flushOut = bw.Flush
 		}
@@ -1257,7 +1262,7 @@ func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, 
 			if err := progress("export", i, len(indices)); err != nil {
 				return err
 			}
-			page, readErr := renderer.reader.PageContentByIndexContext(ctx, index)
+			page, readErr := renderer.reader.readPageContentByIndexReadOnly(ctx, index, format == FormatTXT)
 			if readErr != nil {
 				return readErr
 			}
@@ -1734,4 +1739,26 @@ func (p *ConversionPool) release(image bool, size int64) {
 		close(p.changed)
 	}
 	p.changed = make(chan struct{})
+}
+
+// acquireConvertBufioWriter 从对象池借用64KiB转换写缓冲并绑定目标流
+// 入参: w 目标输出流
+// 返回: *bufio.Writer 绑定后的写缓冲
+func acquireConvertBufioWriter(w io.Writer) *bufio.Writer {
+	if v := convertBufioWriterPool.Get(); v != nil {
+		bw := v.(*bufio.Writer)
+		bw.Reset(w)
+		return bw
+	}
+	return bufio.NewWriterSize(w, 64<<10)
+}
+
+// releaseConvertBufioWriter 解除目标流引用并将写缓冲归还对象池
+// 入参: bw 待归还写缓冲
+func releaseConvertBufioWriter(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(io.Discard)
+	convertBufioWriterPool.Put(bw)
 }

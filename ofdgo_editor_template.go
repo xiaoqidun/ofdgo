@@ -712,22 +712,30 @@ func editorStaticTemplateObject(ctx context.Context, obj GraphicObject, boundIDs
 		if len(obj.PathObject.Actions) != 0 || boundIDs[obj.PathObject.ID] {
 			return [32]byte{}, false, nil
 		}
-		obj.PathObject.ID = ""
+		copied := *obj.PathObject
+		copied.ID = ""
+		obj.PathObject = &copied
 	case "TextObject":
 		if len(obj.TextObject.Actions) != 0 || boundIDs[obj.TextObject.ID] {
 			return [32]byte{}, false, nil
 		}
-		obj.TextObject.ID = ""
+		copied := *obj.TextObject
+		copied.ID = ""
+		obj.TextObject = &copied
 	case "ImageObject":
 		if obj.ImageObject.ResourceID == "" || len(obj.ImageObject.Actions) != 0 || boundIDs[obj.ImageObject.ID] {
 			return [32]byte{}, false, nil
 		}
-		obj.ImageObject.ID = ""
+		copied := *obj.ImageObject
+		copied.ID = ""
+		obj.ImageObject = &copied
 	case "CompositeObject":
 		if obj.CompositeObject.ResourceID == "" || len(obj.CompositeObject.Actions) != 0 || boundIDs[obj.CompositeObject.ID] {
 			return [32]byte{}, false, nil
 		}
-		obj.CompositeObject.ID = ""
+		copied := *obj.CompositeObject
+		copied.ID = ""
+		obj.CompositeObject = &copied
 	default:
 		return [32]byte{}, false, nil
 	}
@@ -748,13 +756,21 @@ func editorStaticTemplateObject(ctx context.Context, obj GraphicObject, boundIDs
 func editorClearGraphicObjectID(obj GraphicObject) GraphicObject {
 	switch obj.Type {
 	case "PathObject":
-		obj.PathObject.ID = ""
+		copied := *obj.PathObject
+		copied.ID = ""
+		obj.PathObject = &copied
 	case "TextObject":
-		obj.TextObject.ID = ""
+		copied := *obj.TextObject
+		copied.ID = ""
+		obj.TextObject = &copied
 	case "ImageObject":
-		obj.ImageObject.ID = ""
+		copied := *obj.ImageObject
+		copied.ID = ""
+		obj.ImageObject = &copied
 	case "CompositeObject":
-		obj.CompositeObject.ID = ""
+		copied := *obj.CompositeObject
+		copied.ID = ""
+		obj.CompositeObject = &copied
 	}
 	return obj
 }

@@ -541,23 +541,6 @@ func (b DefaultBackend) renderCompiledPooled(ctx context.Context, compiled *gfxC
 	return dstSurf.AsRGBA(), dstSurf.Opaque, dstSurf.Release, nil
 }
 
-// renderTransientPooled 一次性编译并光栅化页面至调用方持久画布或预算池Surface，即时释放源图Surface并返回精确不透明标记
-// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存, scratch 可选调用方独占持久画布指针
-// 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
-func (b DefaultBackend) renderTransientPooled(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, nil, err
-	}
-	compiled, err := b.compileGfxSceneWithOptions(ctx, page, surfaceCache, true)
-	if err != nil {
-		return nil, false, nil, err
-	}
-	return b.renderCompiledPooled(ctx, compiled, scratch)
-}
-
 // RenderInto 按取消Context在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
 // 入参: ctx 取消Context, page 只读页面, target 原点为零且尺寸匹配的目标缓冲
 // 返回: error 参数、取消或绘制错误

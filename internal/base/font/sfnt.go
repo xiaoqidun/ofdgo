@@ -49,6 +49,9 @@ type SFNT struct {
 	reverseGroups                      []sfntReverseGroup
 	cidOnce                            sync.Once
 	cidToGID                           map[uint16]uint16
+	serializedOnce                     sync.Once
+	serializedData                     []byte
+	serializedErr                      error
 }
 
 // sfntCmapFormat4 保存有序cmap format 4原始段表偏移，用于二分查找和按需反查

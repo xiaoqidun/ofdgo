@@ -38,7 +38,7 @@ import (
 
 // pdfObjectChunkLimit限制导入暂存片段容量，pdfWarningPageLimit限制同类告警的页级展开条数
 const (
-	pdfObjectChunkLimit = 256
+	pdfObjectChunkLimit = 1024
 	pdfWarningPageLimit = 8
 )
 
@@ -261,8 +261,9 @@ type pdfObjectSequence struct {
 
 // pdfObjectOrigin 保存图元的来源区段，混合区域同时保留参与合成的区段
 type pdfObjectOrigin struct {
-	sequence *pdfgo.ContentSequence
-	related  []*pdfgo.ContentSequence
+	sequence    *pdfgo.ContentSequence
+	related     []*pdfgo.ContentSequence
+	replacement bool
 }
 
 // pdfOriginSet 按首次出现顺序收集来源，仅在出现不同区段时分配去重表
@@ -497,7 +498,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		for newIdx, srcIdx := range indices {
 			page := allPages[srcIdx]
 			_, width, height := codecpdf.PageMatrix(page)
-			if _, err := editor.AddPage(width, height); err != nil {
+			if _, err := editor.AddPage(pdfRoundMM(width), pdfRoundMM(height)); err != nil {
 				return nil, err
 			}
 			importer.pages[page.Reference] = page
@@ -511,7 +512,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	} else {
 		err = reader.WalkPages(ctx, func(index int, page *pdfgo.Page) error {
 			_, width, height := codecpdf.PageMatrix(page)
-			if _, err := editor.AddPage(width, height); err != nil {
+			if _, err := editor.AddPage(pdfRoundMM(width), pdfRoundMM(height)); err != nil {
 				return err
 			}
 			importer.pages[page.Reference] = page
@@ -1117,13 +1118,13 @@ func remapGraphicObjects(objects []GraphicObject, idMap map[string]string) {
 		seen[obj] = true
 		switch obj.Type {
 		case "TextObject", "Text":
-			remapText(&obj.TextObject)
+			remapText(obj.TextObject)
 		case "PathObject", "Path":
-			remapPath(&obj.PathObject)
+			remapPath(obj.PathObject)
 		case "ImageObject":
-			remapImage(&obj.ImageObject)
+			remapImage(obj.ImageObject)
 		case "CompositeObject":
-			remapComposite(&obj.CompositeObject)
+			remapComposite(obj.CompositeObject)
 		}
 	}
 	for i := range objects {
@@ -1371,8 +1372,14 @@ func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 	if err := importer.commitAnnotations(); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
 	}
+	beforeCommitText := importer.report.TextObjects
 	if err := importer.commitObjects(); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	if merged := beforeCommitText - importer.report.TextObjects; merged > 0 {
+		counts := importer.pageBodyCounts[index]
+		counts[0] -= merged
+		importer.pageBodyCounts[index] = counts
 	}
 	importer.report.Pages++
 	if err := editorProgress(p.options.OnProgress).withContext(ctx).report("convert", importer.report.Pages, len(p.ready)); err != nil {
@@ -2359,6 +2366,11 @@ func (p *pdfImporter) commitObjects() error {
 	if err != nil {
 		return err
 	}
+	objects, mergedText, err := p.mergeAdjacentTextObjects(objects)
+	if err != nil {
+		return err
+	}
+	p.report.TextObjects -= mergedText
 	objects, err = p.sharedClipObjects(objects)
 	if err != nil {
 		return err
@@ -2691,6 +2703,15 @@ func (p *pdfImporter) pageContentFingerprint(ctx context.Context, page *pdfgo.Pa
 	return sum, true
 }
 
+// reserve 预留初始连续对象存储容量，降低大页面分块扩容与整理拷贝
+// 入参: additional 预计新增对象数
+func (b *pdfObjectBuffer) reserve(additional int) {
+	if additional <= 0 || b.size != 0 || len(b.parts) != 0 {
+		return
+	}
+	b.parts = [][]GraphicObject{make([]GraphicObject, 0, min(additional, 65536))}
+}
+
 // appendOrigin 按来源连续存储对象，混合区域保留多个区段
 // 入参: object 独立对象, origin 来源区段
 func (b *pdfObjectBuffer) appendOrigin(object GraphicObject, origin pdfObjectOrigin) {
@@ -2698,14 +2719,14 @@ func (b *pdfObjectBuffer) appendOrigin(object GraphicObject, origin pdfObjectOri
 	index := len(b.parts) - 1
 	if index == 0 && len(b.parts[0]) == cap(b.parts[0]) && cap(b.parts[0]) < pdfObjectChunkLimit {
 		part := b.parts[0]
-		next := make([]GraphicObject, len(part), min(pdfObjectChunkLimit, max(1, cap(part)*2)))
+		next := make([]GraphicObject, len(part), min(pdfObjectChunkLimit, max(8, cap(part)*2)))
 		copy(next, part)
 		b.parts[0] = next
 	}
 	if index < 0 || len(b.parts[index]) == cap(b.parts[index]) {
 		capacity := pdfObjectChunkLimit
 		if index < 0 {
-			capacity = 1
+			capacity = 8
 		}
 		b.parts = append(b.parts, make([]GraphicObject, 0, capacity))
 		index++
@@ -2845,7 +2866,7 @@ func (b *pdfObjectBuffer) data(ctx context.Context) ([]GraphicObject, error) {
 // 入参: other 待比较来源
 // 返回: bool 是否相同
 func (o pdfObjectOrigin) equal(other pdfObjectOrigin) bool {
-	return o.sequence == other.sequence && slices.Equal(o.related, other.related)
+	return o.sequence == other.sequence && o.replacement == other.replacement && slices.Equal(o.related, other.related)
 }
 
 // merge 合并参与混色的来源，不修改已有区段切片
@@ -2856,6 +2877,7 @@ func (o pdfObjectOrigin) merge(other pdfObjectOrigin) pdfObjectOrigin {
 		return o
 	}
 	result := o
+	result.replacement = result.replacement || other.replacement
 	copied := false
 	appendSequence := func(sequence *pdfgo.ContentSequence) {
 		if sequence != result.sequence && !slices.Contains(result.related, sequence) {
@@ -3266,6 +3288,14 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 				results <- res
 				continue
 			}
+			var mergedText int
+			objects, mergedText, err = workerImporter.mergeAdjacentTextObjects(objects)
+			if err != nil {
+				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+				results <- res
+				continue
+			}
+			workerImporter.report.TextObjects -= mergedText
 			objects, err = workerImporter.sharedClipObjects(objects)
 			if err != nil {
 				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)

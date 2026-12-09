@@ -358,7 +358,7 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		imp.pageIDs = append(imp.pageIDs, imp.editor.pages[localIdx].ID)
 		imp.pagePartIndex[sp.Part()] = localIdx
 		imp.recordStreamPageAnchors(page, localIdx)
-		conv := &xpsSceneConverter{importer: imp, ctx: pageCtx, pageIndex: localIdx}
+		conv := &xpsSceneConverter{importer: imp, ctx: pageCtx, pageIndex: localIdx, objects: make([]GraphicObject, 0, 128), scratch: &xpsTextScratch{}}
 		walkOpts := &xpsgo.WalkOptions{
 			ExpandVisualBrush:      true,
 			ExpandTiledVisualBrush: false,
@@ -553,7 +553,7 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 		}
 		pageIdx := len(imp.editor.pages) - 1
 		imp.pageIDs = append(imp.pageIDs, imp.editor.pages[pageIdx].ID)
-		conv := &xpsSceneConverter{importer: imp, ctx: sheetCtx, pageIndex: pageIdx}
+		conv := &xpsSceneConverter{importer: imp, ctx: sheetCtx, pageIndex: pageIdx, objects: make([]GraphicObject, 0, 128), scratch: &xpsTextScratch{}}
 		walkOpts := &xpsgo.WalkOptions{
 			ExpandVisualBrush:      true,
 			ExpandTiledVisualBrush: false,
@@ -733,7 +733,7 @@ func (p *xpsImporter) resolveDeferredStreamLinks(ctx context.Context) error {
 		if _, exists := byPage[item.pageIdx]; !exists {
 			pageOrder = append(pageOrder, item.pageIdx)
 		}
-		byPage[item.pageIdx] = append(byPage[item.pageIdx], GraphicObject{Type: "PathObject", PathObject: hotspot})
+		byPage[item.pageIdx] = append(byPage[item.pageIdx], GraphicObject{Type: "PathObject", PathObject: &hotspot})
 		p.report.PathObjects++
 		p.report.Links += len(actions)
 	}

@@ -33,9 +33,6 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// pdfSharedPNGEncoder 复用并发安全的紧凑PNG编码器，避免重复分配DEFLATE与条带缓冲
-var pdfSharedPNGEncoder = gfxgo.NewPNGEncoder()
-
 // PDF原生有损照片防膨胀JPEG编码与超大图像降采样护栏参数
 const (
 	pdfPhotoJPEGQuality    = 92
@@ -46,6 +43,9 @@ const (
 	pdfExtremeDPIThreshold = 1200.0
 	pdfGuardMinDPI         = 600.0
 )
+
+// pdfSharedPNGEncoder 复用并发安全的紧凑PNG编码器，避免重复分配DEFLATE与条带缓冲
+var pdfSharedPNGEncoder = gfxgo.NewPNGEncoder()
 
 // pdfImageKey 区分图像引用或流、渲染意图、原生输出空间、模板填充色及采样尺寸
 type pdfImageKey struct {
@@ -795,8 +795,8 @@ func (p *pdfImporter) appendImage(mark pdfgo.ImageMark, id string) error {
 		enabled := true
 		interpolate = &enabled
 	}
-	object := ImageObject{Boundary: pdfBoundary(box), ResourceID: id, CTM: pdfNumbers(m[0], m[1], m[2], m[3], m[4]-box.X, m[5]-box.Y), Alpha: &alpha, Clips: clips, interpolate: interpolate}
-	p.appendSequenceObject(GraphicObject{Type: "ImageObject", ImageObject: object}, mark.Sequence)
+	object := ImageObject{Boundary: pdfBoundary(box), ResourceID: id, CTM: pdfMatrixNumbers(m[0], m[1], m[2], m[3], m[4]-box.X, m[5]-box.Y), Alpha: &alpha, Clips: clips, interpolate: interpolate}
+	p.appendSequenceObject(GraphicObject{Type: "ImageObject", ImageObject: &object}, mark.Sequence)
 	p.report.ImageObjects++
 	return nil
 }

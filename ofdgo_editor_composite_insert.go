@@ -75,8 +75,12 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 		if owner.ref != nil {
 			owner = owner.ref
 		}
-		box, _ := ParseBox(owner.object.CompositeObject.Boundary)
-		parent := owner.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(NewMatrix(owner.object.CompositeObject.CTM))
+		var boundary, ctm string
+		if owner.object.CompositeObject != nil {
+			boundary, ctm = owner.object.CompositeObject.Boundary, owner.object.CompositeObject.CTM
+		}
+		box, _ := ParseBox(boundary)
+		parent := owner.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(NewMatrix(ctm))
 		inverse, ok := parent.Invert()
 		if !ok {
 			return fmt.Errorf("composite insertion requires an invertible transform")
@@ -156,7 +160,9 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 				}
 			}
 			node.parent, node.boundaryInCTM = IdentityMatrix(), true
-			node.setStates(object.CompositeObject.states)
+			if object.Type == "CompositeObject" {
+				node.setStates(object.CompositeObject.states)
+			}
 			node.drawParams = []string{targetLayerStyle}
 			if object.Type == "CompositeObject" {
 				if err := node.convertCoordinates(IdentityMatrix(), true); err != nil {
@@ -174,8 +180,8 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 					return err
 				}
 			}
-			state := object.state
-			if object.TextObject.layout != nil && !reflect.DeepEqual(state.layout, object.TextObject.layout) {
+			state := object.compositeState()
+			if object.Type == "TextObject" && object.TextObject.layout != nil && !reflect.DeepEqual(state.layout, object.TextObject.layout) {
 				y, _ := strconv.ParseFloat(object.TextObject.TextCode[0].Y, 64)
 				state.layout, state.origin = object.TextObject.layout, [2]float64{0, y}
 			}
@@ -251,7 +257,7 @@ func (e *Editor) isolateCompositeStyle(node *editorCompositeNode) error {
 		if err != nil {
 			return err
 		}
-		object := node.object
+		object := copyEditorGraphicObject(node.object)
 		if object.Type == "PathObject" {
 			object.PathObject.DrawParam = id
 		} else {
@@ -304,12 +310,13 @@ func (e *Editor) isolateCompositeDefaultPaint(node *editorCompositeNode) error {
 					return err
 				}
 			}
+			updated := copyEditorGraphicObject(object)
 			if path {
-				object.PathObject.FillColor = transparent
+				updated.PathObject.FillColor = transparent
 			} else {
-				object.TextObject.StrokeColor = (*StrokeColor)(transparent)
+				updated.TextObject.StrokeColor = (*StrokeColor)(transparent)
 			}
-			return current.update(object)
+			return current.update(updated)
 		}
 		if object.Type != "CompositeObject" && object.Type != "CompositeGraphicUnit" {
 			return nil
@@ -402,9 +409,9 @@ func (e *Editor) isolateCompositeDefaultPaint(node *editorCompositeNode) error {
 			current.data, current.node, current.object, current.unit, current.changed = next.data, next.node, next.object, next.unit, true
 		}
 		if replacement != id {
-			object = current.object
-			object.CompositeObject.ResourceID = replacement
-			return current.update(object)
+			updated := copyEditorGraphicObject(current.object)
+			updated.CompositeObject.ResourceID = replacement
+			return current.update(updated)
 		}
 		return nil
 	}

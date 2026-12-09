@@ -16,6 +16,8 @@ package image
 
 import (
 	"image"
+
+	"github.com/xiaoqidun/jbig2"
 )
 
 // StorageCost 预留十六位像素空间，并计入编码、调色板与底层像素缓冲容量
@@ -70,6 +72,12 @@ func StorageCost(img image.Image, limit int) int {
 		buffers[0] = cap(source.Pix)
 	case *image.CMYK:
 		buffers[0] = cap(source.Pix)
+	case jbig2.PackedBitmap:
+		buffers[0] = cap(source.Pix)
+	case *jbig2.PackedBitmap:
+		if source != nil {
+			buffers[0] = cap(source.Pix)
+		}
 	case *image.Paletted:
 		if cap(source.Palette) > (limit-cost)/16 {
 			return limit + 1

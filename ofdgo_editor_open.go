@@ -544,11 +544,11 @@ func editorPreservedObject(before, after GraphicObject) bool {
 		return false
 	}
 	before = cloneEditorData(before)
-	before.state = after.state
+	before.setCompositeState(after.compositeState())
 	before.richText = after.richText
 	switch before.Type {
 	case "TextObject":
-		a, b := &before.TextObject, after.TextObject
+		a, b := before.TextObject, after.TextObject
 		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
 		a.Fill, a.Stroke, a.FillColor, a.StrokeColor, a.LineWidth = b.Fill, b.Stroke, b.FillColor, b.StrokeColor, b.LineWidth
 		a.LineWidthSet = b.LineWidthSet
@@ -556,7 +556,7 @@ func editorPreservedObject(before, after GraphicObject) bool {
 		a.DashOffset, a.DashPattern, a.Cap, a.Join = b.DashOffset, b.DashPattern, b.Cap, b.Join
 		a.DashPatternSet = b.DashPatternSet
 	case "PathObject":
-		a, b := &before.PathObject, after.PathObject
+		a, b := before.PathObject, after.PathObject
 		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
 		a.Fill, a.Stroke, a.FillColor, a.StrokeColor, a.LineWidth = b.Fill, b.Stroke, b.FillColor, b.StrokeColor, b.LineWidth
 		a.LineWidthSet = b.LineWidthSet
@@ -564,10 +564,10 @@ func editorPreservedObject(before, after GraphicObject) bool {
 		a.DashOffset, a.DashPattern, a.Cap, a.Join = b.DashOffset, b.DashPattern, b.Cap, b.Join
 		a.DashPatternSet = b.DashPatternSet
 	case "ImageObject":
-		a, b := &before.ImageObject, after.ImageObject
+		a, b := before.ImageObject, after.ImageObject
 		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
 	case "CompositeObject":
-		a, b := &before.CompositeObject, after.CompositeObject
+		a, b := before.CompositeObject, after.CompositeObject
 		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
 	default:
 		return false
@@ -1558,10 +1558,10 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorXML]bool) ObjectCapabilities {
 	id := editorObjectID(object)
 	all := ObjectCapabilities{Update: true, Paint: object.Type == "TextObject" || object.Type == "PathObject", ReplaceFont: object.Type == "TextObject", Reflow: object.Type == "TextObject" && object.TextObject.ReadDirection == 0 && object.TextObject.CharDirection == 0, LayoutKnown: object.Type == "TextObject" && (e.objectOrigin(id) == nil || object.TextObject.layout != nil), Transform: true, Arrange: true, Copy: true, Delete: true, Order: true}
-	all.ResetCrop = object.Type == "ImageObject" && object.state.crop != nil
+	all.ResetCrop = object.Type == "ImageObject" && object.state != nil && object.state.crop != nil
 	origin := e.objectOrigin(id)
 	if origin == nil {
-		all.TextContent = all.Reflow && (object.TextObject.layout != nil || len(object.TextObject.CGTransform) == 0 && !textHasComplexHorizontalOffsets(object.TextObject))
+		all.TextContent = all.Reflow && (object.TextObject.layout != nil || len(object.TextObject.CGTransform) == 0 && !textHasComplexHorizontalOffsets(*object.TextObject))
 		all.RewriteText = object.Type == "TextObject"
 		all.Stretch = object.Type == "ImageObject"
 		all.ReplaceImage = object.Type == "ImageObject"
@@ -1590,7 +1590,7 @@ func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorX
 		all.Order = editorContainerOrderable(node.parent)
 		orderable[node.parent] = all.Order
 	}
-	all.Ungroup = all.Order && e.compositeUngroupable(node) && object.CompositeObject.ResourceID != ""
+	all.Ungroup = all.Order && e.compositeUngroupable(node) && object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.ResourceID != ""
 	all.Copy = editorXMLCopyable(node) && (origin.reason == nil || object.Type == "PathObject" && editReason(origin.reason) == EditUnsupportedColor)
 	if origin.reason != nil {
 		all.Update, all.Reflow, all.ReplaceFont, all.Paint = false, false, false, false
@@ -1599,7 +1599,7 @@ func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorX
 	} else if !editorXMLSupported(node) {
 		all.Update, all.Reflow, all.ReplaceFont = false, false, false
 		all.Reason, all.ReasonCode = "content can only be edited with its original structure preserved", EditUnsupportedObject
-	} else if _, err := e.prepareObject(id, object); err != nil {
+	} else if _, err := e.prepareObject(id, copyEditorGraphicObject(object)); err != nil {
 		all.Update, all.Reflow, all.Reason = false, false, err.Error()
 		all.ReasonCode = editReason(err)
 		errors.As(err, &all.MissingGlyphs)
@@ -1612,13 +1612,13 @@ func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorX
 		all.FitImage = err == nil
 	}
 	if object.Type == "TextObject" {
-		all.TextContent = all.Update && object.TextObject.ReadDirection == 0 && object.TextObject.CharDirection == 0 && (all.LayoutKnown || len(object.TextObject.CGTransform) == 0 && !textHasComplexHorizontalOffsets(object.TextObject))
+		all.TextContent = all.Update && object.TextObject.ReadDirection == 0 && object.TextObject.CharDirection == 0 && (all.LayoutKnown || len(object.TextObject.CGTransform) == 0 && !textHasComplexHorizontalOffsets(*object.TextObject))
 		all.RewriteText = all.TextContent
 		if !all.RewriteText {
-			text := object.TextObject
+			text := copyEditorTextObject(*object.TextObject)
 			all.RewriteText = e.RewriteText(&text, text.Text()) == nil
 		}
-		all.Arrange = all.Update || e.editorTextMeasurable(object.TextObject)
+		all.Arrange = all.Update || e.editorTextMeasurable(*object.TextObject)
 		if _, err := object.TextObject.TextFrame(); err != nil {
 			all.Reflow = false
 		}
@@ -1721,8 +1721,20 @@ func (v *editorValidation) prepareCopiedObject(id string, object GraphicObject) 
 // 入参: before 原对象, after 新对象
 // 返回: error 错误信息
 func (e *Editor) validatePreservedAppearance(before, after GraphicObject) error {
-	old := []*FillColor{before.TextObject.FillColor, (*FillColor)(before.TextObject.StrokeColor), before.PathObject.FillColor, (*FillColor)(before.PathObject.StrokeColor)}
-	next := []*FillColor{after.TextObject.FillColor, (*FillColor)(after.TextObject.StrokeColor), after.PathObject.FillColor, (*FillColor)(after.PathObject.StrokeColor)}
+	var old [4]*FillColor
+	if before.TextObject != nil {
+		old[0], old[1] = before.TextObject.FillColor, (*FillColor)(before.TextObject.StrokeColor)
+	}
+	if before.PathObject != nil {
+		old[2], old[3] = before.PathObject.FillColor, (*FillColor)(before.PathObject.StrokeColor)
+	}
+	var next [4]*FillColor
+	if after.TextObject != nil {
+		next[0], next[1] = after.TextObject.FillColor, (*FillColor)(after.TextObject.StrokeColor)
+	}
+	if after.PathObject != nil {
+		next[2], next[3] = after.PathObject.FillColor, (*FillColor)(after.PathObject.StrokeColor)
+	}
 	for i, value := range next {
 		if !reflect.DeepEqual(old[i], value) {
 			if err := e.editorColor(value); err != nil {
@@ -1753,7 +1765,7 @@ func (e *Editor) validatePreservedAppearance(before, after GraphicObject) error 
 		}
 	}
 	if after.Type == "PathObject" {
-		return validateEditorStroke(after.PathObject)
+		return validateEditorStroke(*after.PathObject)
 	}
 	return nil
 }

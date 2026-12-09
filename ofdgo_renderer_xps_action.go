@@ -120,10 +120,11 @@ type xpsExportImage struct {
 	viewboxH float64
 }
 
-// xpsPreloadedPage 保存在链接预扫阶段已读取的页面原始XML或只读解析内容，供渲染阶段复用以消除重复解压
+// xpsPreloadedPage 保存在链接预扫阶段已读取的页面原始XML、只读解析内容与延迟链接标记，供渲染阶段复用以消除重复解压
 type xpsPreloadedPage struct {
-	raw     []byte
-	content *PageContent
+	raw              []byte
+	content          *PageContent
+	needCompileLinks bool
 }
 
 // RenderXPS 按指定方言流式输出多页XPS 1.0或OpenXPS文档，保留文字、矢量、图像、书签、链接与元数据
@@ -231,12 +232,58 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			pageIDToIndex[p.Content.ID] = i
 		}
 	}
+	workers := 1
+	if len(pages) > 1 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
+		w := conversionWorkers(r.runtime().context(ctx))
+		if w > 1 {
+			workers = min(len(pages), min(w, 8))
+		}
+	}
+	if r.reader != nil {
+		if r.renderAnnotations {
+			if _, docErr := r.reader.docContext(ctx); docErr == nil {
+				if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+					return err
+				}
+			} else if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		if err := r.reader.ensureSignatureIndexContext(ctx); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	var forkedRenderers []*Renderer
+	var cleanupForks []*Renderer
+	defer func() {
+		for _, forked := range cleanupForks {
+			_ = forked.Close()
+		}
+	}()
+	if workers > 1 {
+		forkedRenderers = make([]*Renderer, 0, workers)
+		for range workers {
+			forked, forkErr := r.Fork(ctx)
+			if forkErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				forkedRenderers = nil
+				break
+			}
+			forkedRenderers = append(forkedRenderers, forked)
+			cleanupForks = append(cleanupForks, forked)
+		}
+		if len(forkedRenderers) == 0 {
+			workers = 1
+		}
+	}
 	s.pageAnchors = make(map[int][]xpsPageAnchor)
 	s.anchorSeen = make(map[string]bool)
 	var cachedLinks map[int][]PageLink
 	var preloaded []xpsPreloadedPage
 	if !r.printing {
-		cachedLinks, preloaded, err = s.collectNavigationAnchors(ctx, r, docIdx, pages, pageIDToIndex)
+		cachedLinks, preloaded, err = s.collectNavigationAnchors(ctx, r, docIdx, pages, pageIDToIndex, forkedRenderers)
 		if err != nil {
 			return err
 		}
@@ -298,8 +345,25 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			return xpsCompiledPage{err: fmt.Errorf("failed to render XPS page %d: %w", idx+1, sessErr)}
 		}
 		if !pageRenderer.printing {
+			links := cachedLinks[idx]
+			if len(links) == 0 && (len(pages) == 1 || (idx < len(preloaded) && preloaded[idx].needCompileLinks)) {
+				var linkErr error
+				links, linkErr = pageRenderer.PageLinksContext(pageCtx, content)
+				if linkErr != nil {
+					return xpsCompiledPage{err: fmt.Errorf("failed to read page %d links: %w", idx+1, linkErr)}
+				}
+				if len(pages) == 1 {
+					for _, link := range links {
+						if link.URI == "" && link.Dest != nil && link.Dest.PageID != "" {
+							if targetIdx, ok := resourceValue(pageIDToIndex, link.Dest.PageID); ok {
+								s.registerDestAnchor(docIdx, targetIdx, pages, link.Dest)
+							}
+						}
+					}
+				}
+			}
 			s.appendPageAnchors(xpsPage, idx)
-			s.appendPageLinks(cachedLinks[idx], xpsPage, docIdx, docPart, pages, pageIDToIndex)
+			s.appendPageLinks(links, xpsPage, docIdx, docPart, pages, pageIDToIndex)
 		}
 		prepared, err := s.writer.PreparePage(pageCtx, xpsPage)
 		if err != nil {
@@ -324,38 +388,6 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			}
 		}
 		return nil
-	}
-	workers := 1
-	if len(pages) > 1 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
-		w := conversionWorkers(r.runtime().context(ctx))
-		if w > 1 {
-			workers = min(len(pages), min(w, 8))
-		}
-	}
-	var forkedRenderers []*Renderer
-	var cleanupForks []*Renderer
-	defer func() {
-		for _, forked := range cleanupForks {
-			_ = forked.Close()
-		}
-	}()
-	if workers > 1 {
-		forkedRenderers = make([]*Renderer, 0, workers)
-		for range workers {
-			forked, forkErr := r.Fork(ctx)
-			if forkErr != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				forkedRenderers = nil
-				break
-			}
-			forkedRenderers = append(forkedRenderers, forked)
-			cleanupForks = append(cleanupForks, forked)
-		}
-		if len(forkedRenderers) == 0 {
-			workers = 1
-		}
 	}
 	if workers == 1 {
 		glyphBounds := make(map[xpsGlyphBoundsKey]Box)
@@ -508,26 +540,52 @@ func (s *xpsStreamSession) registerDestAnchor(docIdx, targetIdx int, pages []Ren
 	return name
 }
 
+// xpsRawXMLActionFlags 检测原始XML字节是否可能包含动作以及页内Goto跳转，以区分纯外链页与跨页锚点页
+// 入参: raw 原始XML字节, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
+// 返回: bool 是否可能含动作, bool 是否可能含页内Goto跳转
+func xpsRawXMLActionFlags(raw []byte, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool) {
+	if len(raw) == 0 {
+		return false, false
+	}
+	if len(raw) >= 2 && (raw[0] == 0xff && raw[1] == 0xfe || raw[0] == 0xfe && raw[1] == 0xff) {
+		return true, true
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return true, true
+	}
+	hasActions, hasGoto := false, false
+	if bytes.Contains(raw, []byte("Actions")) {
+		hasActions = true
+		if bytes.Contains(raw, []byte("Goto")) {
+			hasGoto = true
+		}
+	}
+	if bytes.Contains(raw, []byte("CompositeObject")) {
+		hasPageRes := bytes.Contains(raw, []byte("PageRes"))
+		if checkCompAct || hasPageRes {
+			hasActions = true
+		}
+		if checkCompGoto || hasPageRes {
+			hasGoto = true
+		}
+	}
+	if (checkTplAct || checkTplGoto) && bytes.Contains(raw, []byte("Template")) {
+		if checkTplAct {
+			hasActions = true
+		}
+		if checkTplGoto {
+			hasGoto = true
+		}
+	}
+	return hasActions, hasGoto
+}
+
 // xpsRawXMLMayHaveActions 检测原始XML字节是否可能包含动作、组合图元或模板引用
 // 入参: raw 原始XML字节, checkTemplate 是否检查模板引用, checkComposite 是否检查文档级复合图元引用
 // 返回: bool 可能存在动作时为真
 func xpsRawXMLMayHaveActions(raw []byte, checkTemplate, checkComposite bool) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	if len(raw) >= 2 && (raw[0] == 0xff && raw[1] == 0xfe || raw[0] == 0xfe && raw[1] == 0xff) {
-		return true
-	}
-	if bytes.IndexByte(raw, 0) >= 0 {
-		return true
-	}
-	if bytes.Contains(raw, []byte("Actions")) {
-		return true
-	}
-	if bytes.Contains(raw, []byte("CompositeObject")) && (checkComposite || bytes.Contains(raw, []byte("PageRes"))) {
-		return true
-	}
-	return checkTemplate && bytes.Contains(raw, []byte("Template"))
+	hasActions, _ := xpsRawXMLActionFlags(raw, checkTemplate, checkTemplate, checkComposite, checkComposite)
+	return hasActions
 }
 
 // newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
@@ -581,45 +639,46 @@ func xpsDecodePageFromRaw(ctx context.Context, r *Reader, page Page, raw []byte)
 	return &content, nil
 }
 
-// xpsCanSkipPageLinks 判定未预加载页面是否可零XML解析跳过链接预扫，同时返回已读取原始XML字节及内存源标记
-// 入参: ctx 取消Context, r 渲染器, source 页面描述, anyTemplateMayHaveLinks 文档是否存在可能含动作的模板页, anyCompositeMayHaveLinks 文档级资源是否可能含带动作复合图元
-// 返回: bool 可安全跳过时为真, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, error 注释读取或取消错误
-func xpsCanSkipPageLinks(ctx context.Context, r *Renderer, source Page, anyTemplateMayHaveLinks, anyCompositeMayHaveLinks bool) (bool, []byte, bool, error) {
+// xpsProbePageLinks 判定未预加载页面是否含动作或页内Goto跳转，同时返回已读取原始XML字节及内存源标记
+// 入参: ctx 取消Context, r 渲染器, source 页面描述, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
+// 返回: bool 是否可能含动作, bool 是否可能含Goto跳转, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, error 注释读取或取消错误
+func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool, []byte, bool, error) {
 	if r.reader == nil || source.BaseLoc == "" || source.ID == "" {
-		return false, nil, false, nil
+		return true, true, nil, false, nil
 	}
 	if r.reader.pageReady != nil && !r.reader.pageReady[source.ID] {
-		return false, nil, false, nil
+		return true, true, nil, false, nil
 	}
 	fullPath := r.reader.ResPath(source.BaseLoc)
 	cleanPath := r.reader.resolvePackagePath(fullPath)
 	_, inMem := r.reader.files[cleanPath]
 	if r.reader.memPages != nil && !inMem && r.reader.memPages[cleanPath] != nil {
-		return false, nil, false, nil
+		return true, true, nil, false, nil
 	}
-	if r.renderAnnotations {
+	if r.renderAnnotations && readerMayHavePageAnnotations(r.reader, source.ID) {
 		annots, err := r.reader.pageAnnotationsContext(ctx, source.ID)
 		if err != nil {
-			return false, nil, false, err
+			return false, false, nil, false, err
 		}
 		if len(annots) > 0 {
-			return false, nil, false, nil
+			return true, true, nil, false, nil
 		}
 	}
 	raw, err := r.reader.readFileViewContext(ctx, fullPath)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, nil, false, ctx.Err()
+			return false, false, nil, false, ctx.Err()
 		}
-		return false, nil, false, nil
+		return true, true, nil, false, nil
 	}
-	return !xpsRawXMLMayHaveActions(raw, anyTemplateMayHaveLinks, anyCompositeMayHaveLinks), raw, inMem, nil
+	hasActions, hasGoto := xpsRawXMLActionFlags(raw, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto)
+	return hasActions, hasGoto, raw, inMem, nil
 }
 
-// collectNavigationAnchors 在逐页写出前预扫大纲与页内跳转，收集需注入目标页的精确坐标锚点并缓存已读页面内容与链接
-// 入参: ctx 取消Context, r 渲染器, docIdx 文档序号, pages 待导出页面列表, pageIDToIndex 页ID到导出页序映射
+// collectNavigationAnchors 在逐页写出前按需并多核预扫大纲与页内Goto跳转，收集目标页锚点并复用已读页面消除二次解压
+// 入参: ctx 取消Context, r 渲染器, docIdx 文档序号, pages 待导出页面列表, pageIDToIndex 页ID到导出页序映射, forkedRenderers 可复用并行渲染器集合
 // 返回: map[int][]PageLink 每页链接缓存, []xpsPreloadedPage 有界预加载页面缓存, error 读取或取消错误
-func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Renderer, docIdx int, pages []RenderDocumentPage, pageIDToIndex map[string]int) (map[int][]PageLink, []xpsPreloadedPage, error) {
+func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Renderer, docIdx int, pages []RenderDocumentPage, pageIDToIndex map[string]int, forkedRenderers []*Renderer) (map[int][]PageLink, []xpsPreloadedPage, error) {
 	var doc *Document
 	if r.reader != nil {
 		var err error
@@ -649,81 +708,160 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 			walkOutlines(doc.Outlines.OutlineElem)
 		}
 	}
-	anyCompositeMayHaveLinks := false
+	if len(pages) <= 1 {
+		return nil, nil, nil
+	}
+	anyCompAct, anyCompGoto := false, false
 	if r.reader != nil && doc != nil {
-		checkResList := func(locs []string) bool {
+		checkResList := func(locs []string) (bool, bool) {
+			act, gt := false, false
 			for _, loc := range locs {
 				raw, rErr := r.reader.readFileViewContext(ctx, r.reader.ResPath(loc))
-				if rErr != nil || xpsRawXMLMayHaveActions(raw, false, false) {
-					return true
+				if rErr != nil {
+					return true, true
+				}
+				a, g := xpsRawXMLActionFlags(raw, false, false, false, false)
+				act = act || a
+				gt = gt || g
+				if act && gt {
+					break
 				}
 			}
-			return false
+			return act, gt
 		}
-		anyCompositeMayHaveLinks = checkResList(doc.CommonData.PublicRes) || checkResList(doc.CommonData.DocumentRes)
+		a1, g1 := checkResList(doc.CommonData.PublicRes)
+		a2, g2 := checkResList(doc.CommonData.DocumentRes)
+		anyCompAct = a1 || a2
+		anyCompGoto = g1 || g2
 	}
-	anyTemplateMayHaveLinks := false
+	anyTplAct, anyTplGoto := false, false
 	if r.reader != nil && doc != nil && len(doc.CommonData.TemplatePage) > 0 {
 		for _, tpl := range doc.CommonData.TemplatePage {
 			raw, rErr := r.reader.readFileViewContext(ctx, r.reader.ResPath(tpl.BaseLoc))
-			if rErr != nil || xpsRawXMLMayHaveActions(raw, true, anyCompositeMayHaveLinks) {
-				anyTemplateMayHaveLinks = true
+			if rErr != nil {
+				anyTplAct, anyTplGoto = true, true
+				break
+			}
+			a, g := xpsRawXMLActionFlags(raw, true, true, anyCompAct, anyCompGoto)
+			anyTplAct = anyTplAct || a
+			anyTplGoto = anyTplGoto || g
+			if anyTplAct && anyTplGoto {
 				break
 			}
 		}
 	}
-	const preloadBudget = 64 << 20
+	const preloadBudget int64 = 64 << 20
 	preloaded := make([]xpsPreloadedPage, len(pages))
-	preloadUsed := 0
-	var pageLinks map[int][]PageLink
-	for i := range pages {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+	perPageLinks := make([][]PageLink, len(pages))
+	var preloadUsed atomic.Int64
+	tryReserve := func(size int64) bool {
+		if size <= 0 {
+			return false
+		}
+		if preloadUsed.Add(size) <= preloadBudget {
+			return true
+		}
+		preloadUsed.Add(-size)
+		return false
+	}
+	scanOne := func(scanCtx context.Context, scanRenderer *Renderer, i int) error {
+		if err := scanCtx.Err(); err != nil {
+			return err
 		}
 		var raw []byte
-		if pages[i].Content == nil && r.reader != nil {
-			skip, rawBytes, inMem, skipErr := xpsCanSkipPageLinks(ctx, r, pages[i].Source, anyTemplateMayHaveLinks, anyCompositeMayHaveLinks)
-			if skipErr != nil {
-				return nil, nil, skipErr
+		inMem := false
+		if pages[i].Content == nil && scanRenderer.reader != nil {
+			hasActions, hasGoto, rawBytes, rawInMem, probeErr := xpsProbePageLinks(scanCtx, scanRenderer, pages[i].Source, anyTplAct, anyTplGoto, anyCompAct, anyCompGoto)
+			if probeErr != nil {
+				return probeErr
 			}
 			raw = rawBytes
-			if skip {
-				if !inMem && len(raw) > 0 && preloadUsed+len(raw) <= preloadBudget {
+			inMem = rawInMem
+			if !hasGoto {
+				if !inMem && len(raw) > 0 && tryReserve(int64(len(raw))) {
 					preloaded[i].raw = raw
-					preloadUsed += len(raw)
 				}
-				continue
+				if hasActions {
+					preloaded[i].needCompileLinks = true
+				}
+				return nil
 			}
 		}
 		var content *PageContent
 		var err error
 		if pages[i].Content != nil {
 			content = pages[i].Content
-		} else if len(raw) > 0 && r.reader != nil {
-			content, err = xpsDecodePageFromRaw(ctx, r.reader, pages[i].Source, raw)
-		} else if r.reader != nil && pages[i].Source.BaseLoc != "" {
-			content, err = r.reader.readPageContentReadOnly(ctx, pages[i].Source, false, false)
+		} else if len(raw) > 0 && scanRenderer.reader != nil {
+			content, err = xpsDecodePageFromRaw(scanCtx, scanRenderer.reader, pages[i].Source, raw)
+		} else if scanRenderer.reader != nil && pages[i].Source.BaseLoc != "" {
+			content, err = scanRenderer.reader.readPageContentReadOnly(scanCtx, pages[i].Source, false, false)
 		} else {
 			pageCopy := pages[i]
-			content, err = pageCopy.ReadContent(ctx, r.reader)
+			content, err = pageCopy.ReadContent(scanCtx, scanRenderer.reader)
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to read page %d: %w", i+1, err)
+			return fmt.Errorf("failed to read page %d: %w", i+1, err)
 		}
 		if content == nil {
-			continue
+			return nil
 		}
 		if pages[i].Content == nil {
-			est := max(4096, len(raw)*8)
-			if preloadUsed+est <= preloadBudget {
+			est := int64(max(4096, len(raw)*8))
+			if tryReserve(est) {
 				preloaded[i].content = content
-				preloadUsed += est
+			} else if !inMem && len(raw) > 0 && tryReserve(int64(len(raw))) {
+				preloaded[i].raw = raw
 			}
 		}
-		links, err := r.PageLinksContext(ctx, content)
+		links, err := scanRenderer.PageLinksContext(scanCtx, content)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to read page %d links: %w", i+1, err)
+			return fmt.Errorf("failed to read page %d links: %w", i+1, err)
 		}
+		if len(links) > 0 {
+			perPageLinks[i] = links
+		}
+		return nil
+	}
+	if len(forkedRenderers) > 1 && len(pages) >= 8 {
+		scanCtx, cancelScan := context.WithCancel(ctx)
+		defer cancelScan()
+		var nextIdx atomic.Int64
+		var firstErr atomic.Pointer[error]
+		var wg sync.WaitGroup
+		for _, forked := range forkedRenderers {
+			wg.Add(1)
+			go func(workerRenderer *Renderer) {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(pages) || scanCtx.Err() != nil {
+						return
+					}
+					if err := scanOne(scanCtx, workerRenderer, i); err != nil {
+						if firstErr.CompareAndSwap(nil, &err) {
+							cancelScan()
+						}
+						return
+					}
+				}
+			}(forked)
+		}
+		wg.Wait()
+		if errPtr := firstErr.Load(); errPtr != nil {
+			return nil, nil, *errPtr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		for i := range pages {
+			if err := scanOne(ctx, r, i); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	var pageLinks map[int][]PageLink
+	for i, links := range perPageLinks {
 		if len(links) == 0 {
 			continue
 		}

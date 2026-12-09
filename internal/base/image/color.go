@@ -279,7 +279,13 @@ func jpegDisplayImage(ctx context.Context, source image.Image, profile *pdfgo.Co
 	cmyk, ok := source.(*image.CMYK)
 	if !ok {
 		if profile != nil {
-			return applyTIFFColorProfile(ctx, source, profile)
+			out, err := applyTIFFColorProfile(ctx, source, profile)
+			if err == nil {
+				if ci, isColor := out.(*colorImage); isColor {
+					ci.opaque = true
+				}
+			}
+			return out, err
 		}
 		return source, nil
 	}

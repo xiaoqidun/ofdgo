@@ -38,6 +38,9 @@ import (
 // compressionPatternImageLimit 限制底纹尺寸分析的变换组合数，超限时保留原图尺寸
 const compressionPatternImageLimit = 65536
 
+// compressionPNGEncoder 复用并发安全的gfxgo无损PNG条带编码器与DEFLATE状态，避免逐图重建分配
+var compressionPNGEncoder = gfxgo.NewPNGEncoder()
+
 // outputImageNestedKey 标记当前图像优化处于外层并行池中，避免解码器嵌套并发
 type outputImageNestedKey struct{}
 
@@ -91,25 +94,31 @@ func isPNGSignature(data []byte) bool {
 	return len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A
 }
 
-// pngChunkInfo 解析PNG块结构以识别特殊色彩块与像素密度，仅扫描块头不解压像素
+// pngChunkInfo 解析PNG块结构以识别宽高、特殊色彩块与像素密度，仅扫描块头不解压像素
 // 入参: data PNG原始字节
-// 返回: baseimage.Density 像素密度, bool 是否含需保留的特殊色彩块, bool 结构是否合法
-func pngChunkInfo(data []byte) (baseimage.Density, bool, bool) {
+// 返回: baseimage.Density 像素密度, int 图像宽度, int 图像高度, bool 是否含需保留的特殊色彩块, bool 结构是否合法
+func pngChunkInfo(data []byte) (baseimage.Density, int, int, bool, bool) {
 	if !isPNGSignature(data) {
-		return baseimage.Density{}, false, false
+		return baseimage.Density{}, 0, 0, false, false
 	}
 	var density baseimage.Density
+	width, height := 0, 0
 	special := false
 	pos := 8
 	for pos+12 <= len(data) {
 		length := int(binary.BigEndian.Uint32(data[pos : pos+4]))
 		if length < 0 || pos+12+length > len(data) {
-			return baseimage.Density{}, false, false
+			return baseimage.Density{}, 0, 0, false, false
 		}
 		chunkType := string(data[pos+4 : pos+8])
 		payload := data[pos+8 : pos+8+length]
 		switch chunkType {
-		case "IHDR", "PLTE", "IDAT", "IEND", "tRNS":
+		case "IHDR":
+			if length == 13 && width == 0 && height == 0 {
+				width = int(binary.BigEndian.Uint32(payload[0:4]))
+				height = int(binary.BigEndian.Uint32(payload[4:8]))
+			}
+		case "PLTE", "IDAT", "IEND", "tRNS":
 		case "pHYs":
 			if length == 9 {
 				x := binary.BigEndian.Uint32(payload[0:4])
@@ -127,10 +136,10 @@ func pngChunkInfo(data []byte) (baseimage.Density, bool, bool) {
 		}
 		pos += 12 + length
 		if chunkType == "IEND" {
-			return density, special, true
+			return density, width, height, special, true
 		}
 	}
-	return baseimage.Density{}, false, false
+	return baseimage.Density{}, 0, 0, false, false
 }
 
 // is16BitImage 判断图像是否包含16位通道精度
@@ -181,51 +190,72 @@ func gfxImageWorkers(ctx context.Context) int {
 	return max(1, conversionWorkers(ctx))
 }
 
-// encodePNGWithGFX 使用优化后的gfxgo PNG编码器编码8位图像，16位图像沿用无损16位编码
-// 入参: ctx 取消上下文, dst 目标缓冲, pixels 像素图像, options 压缩选项
+// encodePNGWithGFX 使用复用条带状态的gfxgo PNG编码器编码8位图像，16位图像沿用无损16位编码
+// 入参: ctx 取消Context, dst 目标输出流, pixels 像素图像, options 压缩选项
 // 返回: error 编码或取消错误
-func encodePNGWithGFX(ctx context.Context, dst *bytes.Buffer, pixels image.Image, options CompressionOptions) error {
+func encodePNGWithGFX(ctx context.Context, dst io.Writer, pixels image.Image, options CompressionOptions) error {
 	if is16BitImage(pixels) {
 		return pdfgo.EncodePNGWithOptions(ctx, dst, pixels, options.pdfOptions())
 	}
 	return gfxgo.EncodePNGContext(ctx, dst, pixels, gfxgo.PNGEncodeOptions{
 		CompressionLevel: gfxCompressionLevel(options),
 		Workers:          gfxImageWorkers(ctx),
+		Encoder:          compressionPNGEncoder,
 		KnownOpaque:      imageIsOpaque(pixels),
 	})
 }
 
-// encodeImageWithGFX 按无损或有损策略通过gfxgo编码图像，有损不透明图像在JPEG与PNG间择小
-// 入参: ctx 取消上下文, pixels 像素图像, options 压缩选项
-// 返回: []byte 图像编码, error 编码或取消错误
-func encodeImageWithGFX(ctx context.Context, pixels image.Image, options CompressionOptions) ([]byte, error) {
+// encodePNGToBytesBounded 在有界体积上限内借用池化缓冲编码PNG，超出上限立即早停零废弃分配
+// 入参: ctx 取消Context, pixels 像素图像, options 压缩选项, limit 最大候选字节数
+// 返回: []byte PNG编码字节, error 编码、超限或取消错误
+func encodePNGToBytesBounded(ctx context.Context, pixels image.Image, options CompressionOptions, limit int) ([]byte, error) {
+	if limit <= 0 {
+		return nil, io.ErrShortBuffer
+	}
+	buf := acquireOutputBytesBuf(min(limit, 512<<10))
+	defer releaseOutputBytesBuf(buf)
+	bounded := &outputCompressionBuffer{buffer: buf, limit: limit}
+	if err := encodePNGWithGFX(ctx, bounded, pixels, options); err != nil {
+		return nil, err
+	}
+	return bytes.Clone(buf.Bytes()), nil
+}
+
+// encodeImageWithGFX 按无损或有损策略通过gfxgo有界编码图像，有损不透明图像在JPEG与PNG间择小并早停超限候选
+// 入参: ctx 取消Context, pixels 像素图像, options 压缩选项, limit 最大候选字节数
+// 返回: []byte 图像编码, error 编码、超限或取消错误
+func encodeImageWithGFX(ctx context.Context, pixels image.Image, options CompressionOptions, limit int) ([]byte, error) {
+	if limit <= 0 {
+		return nil, io.ErrShortBuffer
+	}
 	opaque := imageIsOpaque(pixels)
 	if options.Mode == CompressionLossy && opaque {
-		var jpgBuf bytes.Buffer
-		err := gfxgo.EncodeJPEGContext(ctx, &jpgBuf, pixels, gfxgo.JPEGEncodeOptions{
+		jpgBuf := acquireOutputBytesBuf(min(limit, 256<<10))
+		defer releaseOutputBytesBuf(jpgBuf)
+		jpgOut := &outputCompressionBuffer{buffer: jpgBuf, limit: limit}
+		err := gfxgo.EncodeJPEGContext(ctx, jpgOut, pixels, gfxgo.JPEGEncodeOptions{
 			Quality:        options.ImageQuality(),
 			Workers:        gfxImageWorkers(ctx),
 			OptimizeCoding: true,
 		})
 		if err != nil {
+			if errors.Is(err, io.ErrShortBuffer) {
+				return encodePNGToBytesBounded(ctx, pixels, options, limit)
+			}
 			return nil, err
 		}
 		bounds := pixels.Bounds().Size()
 		rawBytes := int64(bounds.X) * int64(bounds.Y) * 3
 		if bounds.X*bounds.Y > 65536 && int64(jpgBuf.Len())*5 <= rawBytes*2 {
-			return jpgBuf.Bytes(), nil
+			return bytes.Clone(jpgBuf.Bytes()), nil
 		}
-		var pngBuf bytes.Buffer
-		if pngErr := encodePNGWithGFX(ctx, &pngBuf, pixels, options); pngErr == nil && pngBuf.Len() < jpgBuf.Len() {
-			return pngBuf.Bytes(), nil
+		pngLimit := min(limit, jpgBuf.Len()-1)
+		if pngData, pngErr := encodePNGToBytesBounded(ctx, pixels, options, pngLimit); pngErr == nil && len(pngData) < jpgBuf.Len() {
+			return pngData, nil
 		}
-		return jpgBuf.Bytes(), nil
+		return bytes.Clone(jpgBuf.Bytes()), nil
 	}
-	var pngBuf bytes.Buffer
-	if err := encodePNGWithGFX(ctx, &pngBuf, pixels, options); err != nil {
-		return nil, err
-	}
-	return pngBuf.Bytes(), nil
+	return encodePNGToBytesBounded(ctx, pixels, options, limit)
 }
 
 // gifHasMultipleFrames 仅扫描GIF块头以检测是否包含多帧图像描述符，多帧立即跳过免全帧解码
@@ -290,15 +320,14 @@ func gifHasMultipleFrames(data []byte) bool {
 }
 
 // optimizePNGResource 使用优化后的gfxgo编码器无损或有损重压标准PNG，保留密度并保护特殊色彩块
-// 入参: ctx 取消上下文, data PNG编码, options 压缩选项, size 显示像素需求
+// 入参: ctx 取消Context, data PNG编码, options 压缩选项, size 显示像素需求
 // 返回: []byte 压缩结果，未变小时保留原数据, error 编码或取消错误
 func optimizePNGResource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
-	density, special, valid := pngChunkInfo(data)
+	density, width, height, special, valid := pngChunkInfo(data)
 	if !valid || special {
 		return pdfgo.OptimizeImageResource(ctx, data, options.pdfOptions(), size)
 	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width) > outputOptimizationBufferLimit/8/int64(cfg.Height) {
+	if width <= 0 || height <= 0 || int64(width) > outputOptimizationBufferLimit/8/int64(height) {
 		return data, ctx.Err()
 	}
 	pixels, err := png.Decode(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
@@ -379,7 +408,7 @@ func optimizeJXRResource(ctx context.Context, data []byte, options CompressionOp
 	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
 		workers = 1
 	}
-	dec, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), &jxrgo.DecodeOptions{
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, &jxrgo.DecodeOptions{
 		Workers: max(1, workers),
 		Limits:  jxrgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
 		Warning: func(jxrgo.Diagnostic) {},
@@ -450,7 +479,7 @@ func optimizeJXLResource(ctx context.Context, data []byte, options CompressionOp
 	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
 		workers = 1
 	}
-	dec, err := jxlgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), &jxlgo.DecodeOptions{
+	dec, err := jxlgo.NewDecoderBytes(ctx, data, &jxlgo.DecodeOptions{
 		Workers: max(1, workers),
 		Limits:  jxlgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
 		Warning: func(jxlgo.Diagnostic) {},
@@ -558,14 +587,16 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 	if !ok {
 		return data, ctx.Err()
 	}
+	maxLimit := min(len(data)-1, outputOptimizationBufferLimit)
+	if maxLimit <= 0 {
+		return data, ctx.Err()
+	}
 	var candidate []byte
 	var err error
 	if hasDensity && options.Mode != CompressionLossy {
-		var encoded bytes.Buffer
-		err = encodePNGWithGFX(ctx, &encoded, pixels, options)
-		candidate = encoded.Bytes()
+		candidate, err = encodePNGToBytesBounded(ctx, pixels, options, maxLimit-baseimage.PNGDensityChunkSize)
 	} else {
-		candidate, err = encodeImageWithGFX(ctx, pixels, options)
+		candidate, err = encodeImageWithGFX(ctx, pixels, options, maxLimit)
 	}
 	if err != nil {
 		if errors.Is(err, io.ErrShortBuffer) {
@@ -580,14 +611,14 @@ func optimizeRasterResource(ctx context.Context, data []byte, pixels image.Image
 				candidate = withDensity
 				densityWritten = true
 			} else {
-				var encoded bytes.Buffer
-				if pngErr := encodePNGWithGFX(ctx, &encoded, pixels, options); pngErr != nil {
+				var pngErr error
+				candidate, pngErr = encodePNGToBytesBounded(ctx, pixels, options, maxLimit-baseimage.PNGDensityChunkSize)
+				if pngErr != nil {
 					if errors.Is(pngErr, io.ErrShortBuffer) {
 						return data, ctx.Err()
 					}
 					return nil, pngErr
 				}
-				candidate = encoded.Bytes()
 			}
 		}
 		if !densityWritten {
@@ -635,15 +666,19 @@ func optimizeGIFResource(ctx context.Context, data []byte, options CompressionOp
 // 入参: ctx 取消Context, data JP2或J2K编码, options 压缩选项, size 显示像素需求
 // 返回: []byte 图片编码，超限或失败时保留原文, error 编码或取消错误
 func optimizeJP2Resource(ctx context.Context, data []byte, options CompressionOptions, size image.Point) ([]byte, error) {
-	cfg, err := j2kgo.DecodeConfigContext(ctx, bytes.NewReader(data), nil)
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width) > outputOptimizationBufferLimit/8/int64(cfg.Height) {
+	info, err := baseimage.DecodeJ2KInfoContext(ctx, data, nil)
+	if err != nil {
+		return data, ctx.Err()
+	}
+	bounds := info.Bounds.Size()
+	if bounds.X <= 0 || bounds.Y <= 0 || int64(bounds.X) > outputOptimizationBufferLimit/8/int64(bounds.Y) {
 		return data, ctx.Err()
 	}
 	workers := conversionWorkers(ctx)
 	if nested, _ := ctx.Value(outputImageNestedKey{}).(bool); nested {
 		workers = 1
 	}
-	pixels, err := j2kgo.DecodeContext(ctx, bytes.NewReader(data), &j2kgo.DecodeOptions{
+	pixels, err := baseimage.DecodeJ2KContext(ctx, data, &j2kgo.DecodeOptions{
 		Workers: max(1, workers),
 		Limits:  j2kgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)},
 	})
@@ -718,7 +753,7 @@ func (v *compressionImages) DrawObject(object *GraphicObject, state RenderState)
 	}
 	switch object.Type {
 	case "PathObject":
-		return v.objectPatterns(object.PathObject, state)
+		return v.objectPatterns(*object.PathObject, state)
 	case "TextObject":
 		text := object.TextObject
 		return v.objectPatterns(PathObject{Boundary: text.Boundary, CTM: text.CTM, DrawParam: text.DrawParam, FillColor: text.FillColor, StrokeColor: text.StrokeColor}, state)
@@ -1069,7 +1104,7 @@ func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		page, err := r.PageContentContext(ctx, ref)
+		page, err := r.readPageContentReadOnly(ctx, ref, false, false)
 		if err != nil {
 			return nil, ctx.Err()
 		}

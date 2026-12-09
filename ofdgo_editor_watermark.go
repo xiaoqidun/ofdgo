@@ -82,9 +82,13 @@ func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, o
 			object := base
 			boundary := editorBoxString(Box{X: x, Y: y, W: extent.W, H: extent.H})
 			if object.Type == "TextObject" {
-				object.TextObject.Boundary = boundary
+				copied := *object.TextObject
+				copied.Boundary = boundary
+				object.TextObject = &copied
 			} else {
-				object.ImageObject.Boundary = boundary
+				copied := *object.ImageObject
+				copied.Boundary = boundary
+				object.ImageObject = &copied
 			}
 			annotation.Appearance.Objects = append(annotation.Appearance.Objects, object)
 		}

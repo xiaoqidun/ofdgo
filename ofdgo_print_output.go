@@ -720,7 +720,7 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 				return err
 			}
 			data, err := p.pages.load(ctx, placement.PageIndex, func() ([]byte, int, error) {
-				page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
+				page, err := p.renderer.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -821,7 +821,7 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 		key := compiledKey{page: placement.PageIndex, dpi: compileDPI}
 		compiled, ok := compiledCache[key]
 		if !ok {
-			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
+			page, err := p.renderer.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
 			if err != nil {
 				return nil, err
 			}
@@ -975,7 +975,7 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
+			page, err := p.renderer.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
 			if err != nil {
 				return err
 			}

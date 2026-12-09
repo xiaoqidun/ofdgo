@@ -1910,13 +1910,6 @@ func (r *Reader) verifySignature(ctx context.Context, sigListPath string, sigLis
 	return report
 }
 
-// verifySignatureReferences 验证签名保护文件列表，检测重复引用并在取消时保留全部条目
-// 入参: ctx 取消上下文, sigPath 签名文件路径, refs 签名保护文件列表, cache 共享摘要缓存
-// 返回: []SignatureReferenceVerify 保护文件验证结果
-func (r *Reader) verifySignatureReferences(ctx context.Context, sigPath string, refs SignatureReferences, cache map[[2]string][]byte) []SignatureReferenceVerify {
-	return r.verifySignatureReferencesWithLock(ctx, sigPath, refs, cache, nil)
-}
-
 // verifySignatureReferencesWithLock 使用可选外部互斥锁验证签名保护文件列表，支持跨签名并发共享摘要缓存
 // 入参: ctx 取消上下文, sigPath 签名文件路径, refs 签名保护文件列表, cache 共享摘要缓存, cacheMu 外部共享缓存锁
 // 返回: []SignatureReferenceVerify 保护文件验证结果

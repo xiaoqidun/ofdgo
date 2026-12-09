@@ -72,32 +72,32 @@ func decodeGraphicObject(d *xml.Decoder, start xml.StartElement, target graphicO
 	}
 	switch start.Name.Local {
 	case "TextObject":
-		var obj TextObject
-		if err := d.DecodeElement(&obj, &start); err != nil {
+		obj := new(TextObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
 			return true, err
 		}
-		*target.text = append(*target.text, obj)
+		*target.text = append(*target.text, *obj)
 		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, TextObject: obj, pageBlocks: blocks})
 	case "PathObject":
-		var obj PathObject
-		if err := d.DecodeElement(&obj, &start); err != nil {
+		obj := new(PathObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
 			return true, err
 		}
-		*target.path = append(*target.path, obj)
+		*target.path = append(*target.path, *obj)
 		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, PathObject: obj, pageBlocks: blocks})
 	case "ImageObject":
-		var obj ImageObject
-		if err := d.DecodeElement(&obj, &start); err != nil {
+		obj := new(ImageObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
 			return true, err
 		}
-		*target.image = append(*target.image, obj)
+		*target.image = append(*target.image, *obj)
 		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, ImageObject: obj, pageBlocks: blocks})
 	case "CompositeObject":
-		var obj CompositeObject
-		if err := d.DecodeElement(&obj, &start); err != nil {
+		obj := new(CompositeObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
 			return true, err
 		}
-		*target.composite = append(*target.composite, obj)
+		*target.composite = append(*target.composite, *obj)
 		*target.objects = append(*target.objects, GraphicObject{Type: "CompositeObject", CompositeObject: obj, pageBlocks: blocks})
 	default:
 		return false, nil
@@ -128,13 +128,13 @@ func decodePageBlock(d *xml.Decoder, start xml.StartElement, target graphicObjec
 			block.Objects = append(block.Objects, obj)
 			switch obj.Type {
 			case "TextObject":
-				block.TextObject = append(block.TextObject, obj.TextObject)
+				block.TextObject = append(block.TextObject, *obj.TextObject)
 			case "PathObject":
-				block.PathObject = append(block.PathObject, obj.PathObject)
+				block.PathObject = append(block.PathObject, *obj.PathObject)
 			case "ImageObject":
-				block.ImageObject = append(block.ImageObject, obj.ImageObject)
+				block.ImageObject = append(block.ImageObject, *obj.ImageObject)
 			case "CompositeObject":
-				block.CompositeObject = append(block.CompositeObject, obj.CompositeObject)
+				block.CompositeObject = append(block.CompositeObject, *obj.CompositeObject)
 			}
 			return nil
 		}
@@ -202,13 +202,21 @@ func attrValue(start xml.StartElement, name string) string {
 func (o GraphicObject) Actions() []Action {
 	switch o.Type {
 	case "TextObject":
-		return cloneEditorData(o.TextObject.Actions)
+		if o.TextObject != nil {
+			return cloneEditorData(o.TextObject.Actions)
+		}
 	case "PathObject", "Path":
-		return cloneEditorData(o.PathObject.Actions)
+		if o.PathObject != nil {
+			return cloneEditorData(o.PathObject.Actions)
+		}
 	case "ImageObject":
-		return cloneEditorData(o.ImageObject.Actions)
+		if o.ImageObject != nil {
+			return cloneEditorData(o.ImageObject.Actions)
+		}
 	case "CompositeObject":
-		return cloneEditorData(o.CompositeObject.Actions)
+		if o.CompositeObject != nil {
+			return cloneEditorData(o.CompositeObject.Actions)
+		}
 	}
 	return nil
 }
@@ -917,23 +925,23 @@ func (p PatternContent) objects() iter.Seq[GraphicObject] {
 			}
 			return
 		}
-		for _, object := range p.TextObject {
-			if !yield(GraphicObject{Type: "TextObject", TextObject: object}) {
+		for i := range p.TextObject {
+			if !yield(GraphicObject{Type: "TextObject", TextObject: &p.TextObject[i]}) {
 				return
 			}
 		}
-		for _, object := range p.PathObject {
-			if !yield(GraphicObject{Type: "PathObject", PathObject: object}) {
+		for i := range p.PathObject {
+			if !yield(GraphicObject{Type: "PathObject", PathObject: &p.PathObject[i]}) {
 				return
 			}
 		}
-		for _, object := range p.ImageObject {
-			if !yield(GraphicObject{Type: "ImageObject", ImageObject: object}) {
+		for i := range p.ImageObject {
+			if !yield(GraphicObject{Type: "ImageObject", ImageObject: &p.ImageObject[i]}) {
 				return
 			}
 		}
-		for _, object := range p.CompositeObject {
-			if !yield(GraphicObject{Type: "CompositeObject", CompositeObject: object}) {
+		for i := range p.CompositeObject {
+			if !yield(GraphicObject{Type: "CompositeObject", CompositeObject: &p.CompositeObject[i]}) {
 				return
 			}
 		}
@@ -961,23 +969,23 @@ func yieldPageBlockObjects(block PageBlock, prefix []string, yield func(GraphicO
 		}
 		return true
 	}
-	for _, object := range block.TextObject {
-		if !yield(GraphicObject{Type: "TextObject", TextObject: object, pageBlocks: stack}) {
+	for i := range block.TextObject {
+		if !yield(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i], pageBlocks: stack}) {
 			return false
 		}
 	}
-	for _, object := range block.PathObject {
-		if !yield(GraphicObject{Type: "PathObject", PathObject: object, pageBlocks: stack}) {
+	for i := range block.PathObject {
+		if !yield(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i], pageBlocks: stack}) {
 			return false
 		}
 	}
-	for _, object := range block.ImageObject {
-		if !yield(GraphicObject{Type: "ImageObject", ImageObject: object, pageBlocks: stack}) {
+	for i := range block.ImageObject {
+		if !yield(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i], pageBlocks: stack}) {
 			return false
 		}
 	}
-	for _, object := range block.CompositeObject {
-		if !yield(GraphicObject{Type: "CompositeObject", CompositeObject: object, pageBlocks: stack}) {
+	for i := range block.CompositeObject {
+		if !yield(GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i], pageBlocks: stack}) {
 			return false
 		}
 	}

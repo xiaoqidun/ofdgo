@@ -21,8 +21,24 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
+
+// fastXMLScannerPool 复用页面快速XML扫描器的解析期临时缓冲切片
+var fastXMLScannerPool = sync.Pool{
+	New: func() any {
+		return &fastXMLScanner{
+			ns:             make([]fastXMLNSBinding, 0, 8),
+			attrPool:       make([]fastXMLAttr, 0, 32),
+			scratchCodes:   make([]TextCode, 0, 16),
+			scratchPending: make([]fastPendingTransform, 0, 16),
+			scratchCG:      make([]CGTransform, 0, 16),
+			scratchOffsets: make([]int, 0, 16),
+			scratchLengths: make([]int, 0, 16),
+		}
+	},
+}
 
 // fastXMLNSBinding 保存单个命名空间前缀绑定记录
 type fastXMLNSBinding struct {
@@ -50,15 +66,23 @@ type fastXMLTag struct {
 
 // fastXMLScanner 在只读UTF-8字节切片上执行零反射OFD页面XML扫描
 type fastXMLScanner struct {
-	ctx       context.Context
-	data      []byte
-	pos       int
-	ns        []fastXMLNSBinding
-	attrPool  []fastXMLAttr
-	steps     int
-	clipDepth int
-	failed    bool
-	err       error
+	ctx            context.Context
+	data           []byte
+	pos            int
+	ns             []fastXMLNSBinding
+	attrPool       []fastXMLAttr
+	arena          graphicObjectArena
+	intern         [24]string
+	internLen      int
+	scratchCodes   []TextCode
+	scratchPending []fastPendingTransform
+	scratchCG      []CGTransform
+	scratchOffsets []int
+	scratchLengths []int
+	steps          int
+	clipDepth      int
+	failed         bool
+	err            error
 }
 
 // fastPendingTransform 记录与TextCode交错出现的CGTransform位置，语义与TextObject.UnmarshalXML一致
@@ -86,13 +110,46 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	if bytes.Contains(data[pos:], []byte("<!DOCTYPE")) || bytes.Contains(data[pos:], []byte("<!ENTITY")) {
 		return PageContent{}, false, nil
 	}
-	s := fastXMLScanner{
-		ctx:      ctx,
-		data:     data,
-		pos:      pos,
-		ns:       make([]fastXMLNSBinding, 0, 8),
-		attrPool: make([]fastXMLAttr, 0, 32),
-	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.arena = graphicObjectArena{}
+	s.internLen = 0
+	s.scratchCodes = s.scratchCodes[:0]
+	s.scratchPending = s.scratchPending[:0]
+	s.scratchCG = s.scratchCG[:0]
+	s.scratchOffsets = s.scratchOffsets[:0]
+	s.scratchLengths = s.scratchLengths[:0]
+	s.steps = 0
+	s.clipDepth = 0
+	s.failed = false
+	s.err = nil
+	defer func() {
+		s.ctx = nil
+		s.data = nil
+		s.arena = graphicObjectArena{}
+		clear(s.ns[:cap(s.ns)])
+		s.ns = s.ns[:0]
+		clear(s.attrPool[:cap(s.attrPool)])
+		s.attrPool = s.attrPool[:0]
+		clear(s.intern[:s.internLen])
+		s.internLen = 0
+		clear(s.scratchCodes[:cap(s.scratchCodes)])
+		s.scratchCodes = s.scratchCodes[:0]
+		clear(s.scratchPending[:cap(s.scratchPending)])
+		s.scratchPending = s.scratchPending[:0]
+		clear(s.scratchCG[:cap(s.scratchCG)])
+		s.scratchCG = s.scratchCG[:0]
+		s.scratchOffsets = s.scratchOffsets[:0]
+		s.scratchLengths = s.scratchLengths[:0]
+		s.err = nil
+		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
+			fastXMLScannerPool.Put(s)
+		}
+	}()
 	tag, ok := s.nextStartTag()
 	if !ok || s.failed || string(tag.local) != "Page" {
 		if s.err != nil {
@@ -146,6 +203,38 @@ func (s *fastXMLScanner) popNS(mark int) {
 	if mark <= len(s.ns) {
 		s.ns = s.ns[:mark]
 	}
+}
+
+// decodeAttrIntern 解码XML短属性值并在当前页面定长表内零分配驻留高频重复串
+// 入参: raw 原始属性值字节
+// 返回: string 解码后字符串, bool 是否合法
+func (s *fastXMLScanner) decodeAttrIntern(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	if len(raw) <= 48 {
+		hasSpecial := false
+		for _, b := range raw {
+			if b == '&' || b == '\r' || b == '\n' || b == '\t' {
+				hasSpecial = true
+				break
+			}
+		}
+		if !hasSpecial {
+			for i := 0; i < s.internLen; i++ {
+				if s.intern[i] == string(raw) {
+					return s.intern[i], true
+				}
+			}
+			v := string(raw)
+			if s.internLen < len(s.intern) {
+				s.intern[s.internLen] = v
+				s.internLen++
+			}
+			return v, true
+		}
+	}
+	return decodeXMLAttrValue(raw)
 }
 
 // skipWS 跳过XML空白字符
@@ -277,6 +366,13 @@ func (s *fastXMLScanner) nextStartTag() (fastXMLTag, bool) {
 // 入参: parentFullName 父元素完整标签名
 // 返回: fastXMLTag 子标签, bool 是否为子标签(false且未失败表示遇到父闭合标签)
 func (s *fastXMLScanner) nextChildOrEnd(parentFullName []byte) (fastXMLTag, bool) {
+	return s.nextChildOrEndSkip(parentFullName, false)
+}
+
+// nextChildOrEndSkip 在父元素体内扫描下一个直接子起始标签，按需零属性解析跳过PathObject与ImageObject整棵子树
+// 入参: parentFullName 父元素完整标签名, skipPathImage 是否跳过路径与图像图元
+// 返回: fastXMLTag 子标签, bool 是否为子标签(false且未失败表示遇到父闭合标签)
+func (s *fastXMLScanner) nextChildOrEndSkip(parentFullName []byte, skipPathImage bool) (fastXMLTag, bool) {
 	s.steps++
 	if s.steps&255 == 0 {
 		if s.ctx.Err() != nil {
@@ -340,10 +436,84 @@ func (s *fastXMLScanner) nextChildOrEnd(parentFullName []byte) (fastXMLTag, bool
 			}
 			continue
 		}
+		if skipPathImage {
+			if skipped, ok := s.tryFastSkipPathOrImage(); skipped {
+				if !ok {
+					return fastXMLTag{}, false
+				}
+				continue
+			}
+		}
 		return s.parseStartTag(s.pos)
 	}
 	s.failed = true
 	return fastXMLTag{}, false
+}
+
+// tryFastSkipPathOrImage 在textOnly模式下免属性解析地直接跳过PathObject或ImageObject元素及其子树
+// 返回: bool 是否命中PathObject或ImageObject, bool 跳过过程是否正常无语法错误
+func (s *fastXMLScanner) tryFastSkipPathOrImage() (bool, bool) {
+	d := s.data
+	n := len(d)
+	p := s.pos + 1
+	nameStart := p
+	colon := -1
+	for p < n {
+		c := d[p]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+			break
+		}
+		if c == ':' {
+			if colon >= 0 {
+				return false, true
+			}
+			colon = p
+		}
+		p++
+	}
+	if p == nameStart || p >= n {
+		return false, true
+	}
+	local := d[nameStart:p]
+	if colon >= 0 {
+		local = d[colon+1 : p]
+	}
+	if !(len(local) == 10 && string(local) == "PathObject" || len(local) == 11 && string(local) == "ImageObject") {
+		return false, true
+	}
+	fullName := d[nameStart:p]
+	inQuote := byte(0)
+	selfEnd := false
+	for p < n {
+		b := d[p]
+		if inQuote != 0 {
+			if b == inQuote {
+				inQuote = 0
+			}
+			p++
+			continue
+		}
+		if b == '"' || b == '\'' {
+			inQuote = b
+			p++
+			continue
+		}
+		if b == '>' {
+			selfEnd = d[p-1] == '/'
+			p++
+			break
+		}
+		p++
+	}
+	if inQuote != 0 || p > n {
+		s.failed = true
+		return true, false
+	}
+	s.pos = p
+	if selfEnd {
+		return true, true
+	}
+	return true, s.skipElement(fastXMLTag{fullName: fullName, nsMark: len(s.ns)})
 }
 
 // parseStartTag 从'<'位置解析标签名、命名空间绑定和属性列表
@@ -963,7 +1133,10 @@ func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, 
 		return true
 	}
 	rem := len(s.data) - s.pos
-	est := min(max(rem/384, 4), 4096)
+	est := min(max(rem/512, 4), 2048)
+	if textOnly {
+		est = min(max(rem/1024, 4), 1024)
+	}
 	layer.Objects = make([]GraphicObject, 0, est)
 	var blocks *[]PageBlock
 	if fillTyped {
@@ -985,7 +1158,7 @@ func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, 
 func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]GraphicObject, blocks *[]PageBlock, blockStack []string, textOnly, fillTyped bool) bool {
 	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
 	for {
-		child, ok := s.nextChildOrEnd(parent.fullName)
+		child, ok := s.nextChildOrEndSkip(parent.fullName, textOnly)
 		if !ok {
 			return !s.failed
 		}
@@ -997,11 +1170,11 @@ func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]Graph
 		}
 		switch string(child.local) {
 		case "TextObject":
-			idx := len(*objects)
-			*objects = append(*objects, GraphicObject{Type: "TextObject", pageBlocks: blockStack})
-			if !s.decodeTextObject(child, &(*objects)[idx].TextObject, textOnly) {
+			obj := s.arena.allocText()
+			if !s.decodeTextObject(child, obj, textOnly) {
 				return false
 			}
+			*objects = append(*objects, GraphicObject{Type: "TextObject", TextObject: obj, pageBlocks: blockStack})
 		case "PathObject":
 			if textOnly {
 				if !s.skipElement(child) {
@@ -1009,11 +1182,11 @@ func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]Graph
 				}
 				continue
 			}
-			idx := len(*objects)
-			*objects = append(*objects, GraphicObject{Type: "PathObject", pageBlocks: blockStack})
-			if !s.decodePathObject(child, &(*objects)[idx].PathObject) {
+			obj := s.arena.allocPath()
+			if !s.decodePathObject(child, obj) {
 				return false
 			}
+			*objects = append(*objects, GraphicObject{Type: "PathObject", PathObject: obj, pageBlocks: blockStack})
 		case "ImageObject":
 			if textOnly {
 				if !s.skipElement(child) {
@@ -1021,17 +1194,17 @@ func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]Graph
 				}
 				continue
 			}
-			idx := len(*objects)
-			*objects = append(*objects, GraphicObject{Type: "ImageObject", pageBlocks: blockStack})
-			if !s.decodeImageObject(child, &(*objects)[idx].ImageObject) {
+			obj := s.arena.allocImage()
+			if !s.decodeImageObject(child, obj) {
 				return false
 			}
+			*objects = append(*objects, GraphicObject{Type: "ImageObject", ImageObject: obj, pageBlocks: blockStack})
 		case "CompositeObject":
-			idx := len(*objects)
-			*objects = append(*objects, GraphicObject{Type: "CompositeObject", pageBlocks: blockStack})
-			if !s.decodeCompositeObject(child, &(*objects)[idx].CompositeObject, textOnly) {
+			obj := s.arena.allocComposite()
+			if !s.decodeCompositeObject(child, obj, textOnly) {
 				return false
 			}
+			*objects = append(*objects, GraphicObject{Type: "CompositeObject", CompositeObject: obj, pageBlocks: blockStack})
 		case "PageBlock":
 			if len(blockStack) >= maxPageBlockDepth {
 				s.err = fmt.Errorf("page block nesting depth exceeds limit %d", maxPageBlockDepth)
@@ -1072,13 +1245,13 @@ func (s *fastXMLScanner) decodeLayerChildren(parent fastXMLTag, objects *[]Graph
 						}
 						switch added[i].Type {
 						case "TextObject":
-							block.TextObject = append(block.TextObject, added[i].TextObject)
+							block.TextObject = append(block.TextObject, *added[i].TextObject)
 						case "PathObject":
-							block.PathObject = append(block.PathObject, added[i].PathObject)
+							block.PathObject = append(block.PathObject, *added[i].PathObject)
 						case "ImageObject":
-							block.ImageObject = append(block.ImageObject, added[i].ImageObject)
+							block.ImageObject = append(block.ImageObject, *added[i].ImageObject)
 						case "CompositeObject":
-							block.CompositeObject = append(block.CompositeObject, added[i].CompositeObject)
+							block.CompositeObject = append(block.CompositeObject, *added[i].CompositeObject)
 						}
 					}
 				}
@@ -1124,7 +1297,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			}
 			value.Boundary = v
 		case "DrawParam":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1143,7 +1316,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			if textOnly {
 				continue
 			}
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1166,12 +1339,12 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			if !ok {
 				return false
 			}
-			value.DashOffset = &v
+			value.DashOffset = s.arena.allocFloat64(v)
 		case "Join":
 			if textOnly {
 				continue
 			}
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1187,7 +1360,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			value.MiterLimit = v
 			value.MiterLimitSet = v == 0
 		case "Font":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1231,7 +1404,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			}
 			value.CharDirection = v
 		case "CTM":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1244,13 +1417,13 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			if !ok {
 				return false
 			}
-			value.Alpha = &v
+			value.Alpha = s.arena.allocInt(v)
 		case "Visible":
 			v, ok := parseFastXMLBool(a.val)
 			if !ok {
 				return false
 			}
-			value.Visible = &v
+			value.Visible = s.arena.allocBool(v)
 		case "Fill":
 			if textOnly {
 				continue
@@ -1259,7 +1432,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			if !ok {
 				return false
 			}
-			value.Fill = &v
+			value.Fill = s.arena.allocBool(v)
 		case "Stroke":
 			if textOnly {
 				continue
@@ -1268,7 +1441,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			if !ok {
 				return false
 			}
-			value.Stroke = &v
+			value.Stroke = s.arena.allocBool(v)
 		}
 	}
 	if tag.selfEnd {
@@ -1276,7 +1449,12 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 		return true
 	}
 	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
-	var pending []fastPendingTransform
+	baseCodes := len(s.scratchCodes)
+	basePending := len(s.scratchPending)
+	defer func() {
+		s.scratchCodes = s.scratchCodes[:baseCodes]
+		s.scratchPending = s.scratchPending[:basePending]
+	}()
 	for {
 		child, ok := s.nextChildOrEnd(tag.fullName)
 		if !ok {
@@ -1297,13 +1475,13 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			for _, a := range child.attrs {
 				switch string(a.local) {
 				case "X":
-					v, ok := decodeXMLAttrValue(a.val)
+					v, ok := s.decodeAttrIntern(a.val)
 					if !ok {
 						return false
 					}
 					code.X = v
 				case "Y":
-					v, ok := decodeXMLAttrValue(a.val)
+					v, ok := s.decodeAttrIntern(a.val)
 					if !ok {
 						return false
 					}
@@ -1333,7 +1511,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 				return false
 			}
 			code.Value = text
-			value.TextCode = append(value.TextCode, code)
+			s.scratchCodes = append(s.scratchCodes, code)
 		case "FillColor":
 			if textOnly {
 				if !s.skipElement(child) {
@@ -1363,7 +1541,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			if !ok {
 				return false
 			}
-			pending = append(pending, fastPendingTransform{item: item, afterCodes: len(value.TextCode)})
+			s.scratchPending = append(s.scratchPending, fastPendingTransform{item: item, afterCodes: len(s.scratchCodes) - baseCodes})
 		case "Clips":
 			clips, ok := s.decodeClips(child)
 			if !ok {
@@ -1389,16 +1567,32 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 		}
 	}
 	s.popNS(tag.nsMark)
+	codes := s.scratchCodes[baseCodes:]
+	if len(codes) != 0 {
+		value.TextCode = s.arena.allocTextCodes(codes)
+	}
+	pending := s.scratchPending[basePending:]
 	if len(pending) != 0 && len(value.TextCode) != 0 {
-		offsets := make([]int, len(value.TextCode))
-		lengths := make([]int, len(value.TextCode))
+		nCodes := len(value.TextCode)
+		if cap(s.scratchOffsets) < nCodes {
+			s.scratchOffsets = make([]int, nCodes)
+		} else {
+			s.scratchOffsets = s.scratchOffsets[:nCodes]
+		}
+		if cap(s.scratchLengths) < nCodes {
+			s.scratchLengths = make([]int, nCodes)
+		} else {
+			s.scratchLengths = s.scratchLengths[:nCodes]
+		}
+		offsets := s.scratchOffsets
+		lengths := s.scratchLengths
 		total := 0
 		for i, code := range value.TextCode {
 			offsets[i] = total
-			lengths[i] = len(textCodeRunes(code.Value))
+			lengths[i] = countTextCodeRunes(code.Value)
 			total += lengths[i]
 		}
-		valid := make([]CGTransform, 0, len(pending))
+		baseCG := len(s.scratchCG)
 		for _, entry := range pending {
 			item := entry.item
 			if item.CodePosition < 0 {
@@ -1429,16 +1623,19 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 				item.CodeCount = total - pos
 			}
 			if item.GlyphCount <= 0 {
-				if n := len(strings.Fields(item.Glyphs)); n > 0 {
+				if n := countASCIIFields(item.Glyphs); n > 0 {
 					item.GlyphCount = n
 				} else {
 					item.GlyphCount = 1
 				}
 			}
 			item.CodePosition = pos
-			valid = append(valid, item)
+			s.scratchCG = append(s.scratchCG, item)
 		}
-		value.CGTransform = valid
+		if len(s.scratchCG) > baseCG {
+			value.CGTransform = s.arena.allocCGTransforms(s.scratchCG[baseCG:])
+		}
+		s.scratchCG = s.scratchCG[:baseCG]
 	}
 	return true
 }
@@ -1524,7 +1721,7 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 			}
 			p.Boundary = v
 		case "DrawParam":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1537,13 +1734,13 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 			p.LineWidth = v
 			p.LineWidthSet = v == 0
 		case "Join":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
 			p.Join = v
 		case "Cap":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1553,7 +1750,7 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 			if !ok {
 				return false
 			}
-			p.DashOffset = &v
+			p.DashOffset = s.arena.allocFloat64(v)
 		case "DashPattern":
 			v, ok := decodeXMLAttrValue(a.val)
 			if !ok {
@@ -1569,7 +1766,7 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 			p.MiterLimit = v
 			p.MiterLimitSet = v == 0
 		case "CTM":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1579,27 +1776,27 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 			if !ok {
 				return false
 			}
-			p.Alpha = &v
+			p.Alpha = s.arena.allocInt(v)
 		case "Visible":
 			v, ok := parseFastXMLBool(a.val)
 			if !ok {
 				return false
 			}
-			p.Visible = &v
+			p.Visible = s.arena.allocBool(v)
 		case "Stroke":
 			v, ok := parseFastXMLBool(a.val)
 			if !ok {
 				return false
 			}
-			p.Stroke = &v
+			p.Stroke = s.arena.allocBool(v)
 		case "Fill":
 			v, ok := parseFastXMLBool(a.val)
 			if !ok {
 				return false
 			}
-			p.Fill = &v
+			p.Fill = s.arena.allocBool(v)
 		case "Rule":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1723,7 +1920,7 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			if !ok {
 				return false
 			}
-			img.DashOffset = &v
+			img.DashOffset = s.arena.allocFloat64(v)
 		case "DashPattern":
 			v, ok := decodeXMLAttrValue(a.val)
 			if !ok {
@@ -1732,7 +1929,7 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			img.DashPattern = v
 			img.DashPatternSet = v == ""
 		case "ResourceID":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1750,7 +1947,7 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			}
 			img.ImageMask = v
 		case "CTM":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1760,13 +1957,13 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			if !ok {
 				return false
 			}
-			img.Alpha = &v
+			img.Alpha = s.arena.allocInt(v)
 		case "Visible":
 			v, ok := parseFastXMLBool(a.val)
 			if !ok {
 				return false
 			}
-			img.Visible = &v
+			img.Visible = s.arena.allocBool(v)
 		}
 	}
 	if tag.selfEnd {
@@ -1850,24 +2047,33 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 			}
 			c.CTM = v
 		case "DrawParam":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
 			c.DrawParam = v
 		case "Cap":
-			v, ok := decodeXMLAttrValue(a.val)
+			if textOnly {
+				continue
+			}
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
 			c.Cap = v
 		case "Join":
-			v, ok := decodeXMLAttrValue(a.val)
+			if textOnly {
+				continue
+			}
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
 			c.Join = v
 		case "DashPattern":
+			if textOnly {
+				continue
+			}
 			v, ok := decodeXMLAttrValue(a.val)
 			if !ok {
 				return false
@@ -1875,6 +2081,9 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 			c.DashPattern = v
 			c.DashPatternSet = v == ""
 		case "LineWidth":
+			if textOnly {
+				continue
+			}
 			if len(bytes.TrimSpace(a.val)) != 0 {
 				v, ok := parseFastXMLFloat(a.val)
 				if !ok {
@@ -1884,6 +2093,9 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 				c.LineWidthSet = v == 0
 			}
 		case "MiterLimit":
+			if textOnly {
+				continue
+			}
 			if len(bytes.TrimSpace(a.val)) != 0 {
 				v, ok := parseFastXMLFloat(a.val)
 				if !ok {
@@ -1893,20 +2105,26 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 				c.MiterLimitSet = v == 0
 			}
 		case "DashOffset":
+			if textOnly {
+				continue
+			}
 			if len(bytes.TrimSpace(a.val)) != 0 {
 				v, ok := parseFastXMLFloat(a.val)
 				if !ok {
 					return false
 				}
-				c.DashOffset = &v
+				c.DashOffset = s.arena.allocFloat64(v)
 			}
 		case "Alpha":
+			if textOnly {
+				continue
+			}
 			if len(bytes.TrimSpace(a.val)) != 0 {
 				v, ok := parseFastXMLInt(a.val)
 				if !ok {
 					return false
 				}
-				c.Alpha = &v
+				c.Alpha = s.arena.allocInt(v)
 			}
 		case "Visible":
 			if len(bytes.TrimSpace(a.val)) != 0 {
@@ -1914,7 +2132,7 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 				if !ok {
 					return false
 				}
-				c.Visible = &v
+				c.Visible = s.arena.allocBool(v)
 			}
 		}
 	}
@@ -1986,17 +2204,17 @@ func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
 		}
 		s.pos += 2 + gt + 1
 	}
-	fc := &FillColor{}
+	fc := s.arena.allocFillColor()
 	for _, a := range tag.attrs {
 		switch string(a.local) {
 		case "Value":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return nil, false
 			}
 			fc.Value = v
 		case "ColorSpace":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return nil, false
 			}
@@ -2010,7 +2228,7 @@ func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
 					return nil, false
 				}
 			}
-			fc.Index = &v
+			fc.Index = s.arena.allocInt(v)
 		case "Alpha":
 			v := 0
 			if len(bytes.TrimSpace(a.val)) != 0 {
@@ -2020,7 +2238,7 @@ func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
 					return nil, false
 				}
 			}
-			fc.Alpha = &v
+			fc.Alpha = s.arena.allocInt(v)
 		}
 	}
 	s.popNS(tag.nsMark)
@@ -2370,4 +2588,38 @@ func parseFastXMLBool(raw []byte) (bool, bool) {
 	}
 	v, err := strconv.ParseBool(string(trimmed))
 	return v, err == nil
+}
+
+// countTextCodeRunes 零分配统计TextCode文本解码后的字符数，仅在含反斜杠转义时回退完整解码
+// 入参: value 文本编码字符串
+// 返回: int 字符数量
+func countTextCodeRunes(value string) int {
+	if strings.ContainsAny(value, "\r\n") {
+		value = strings.TrimSpace(value)
+	}
+	if strings.IndexByte(value, '\\') >= 0 {
+		return len(textCodeRunes(value))
+	}
+	return utf8.RuneCountInString(value)
+}
+
+// countASCIIFields 零分配统计以空白分隔的词段数量，遇非ASCII字节回退strings.Fields保证等价
+// 入参: s 原始字符串
+// 返回: int 词段数量
+func countASCIIFields(s string) int {
+	count := 0
+	inField := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return len(strings.Fields(s))
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			inField = false
+		} else if !inField {
+			inField = true
+			count++
+		}
+	}
+	return count
 }

@@ -157,23 +157,27 @@ func richTextDigest(objects []GraphicObject) string {
 	for i := range copy {
 		o := &copy[i]
 		o.origin = nil
-		o.state = editorCompositeState{}
-		o.TextObject.ID = ""
-		o.TextObject.Font = ""
-		o.TextObject.CGTransform = nil
-		o.TextObject.layout = nil
-		o.PathObject.ID = ""
-		if o.TextObject.FillColor != nil {
-			o.TextObject.FillColor.ColorSpace = ""
+		o.state = nil
+		if o.TextObject != nil {
+			o.TextObject.ID = ""
+			o.TextObject.Font = ""
+			o.TextObject.CGTransform = nil
+			o.TextObject.layout = nil
+			if o.TextObject.FillColor != nil {
+				o.TextObject.FillColor.ColorSpace = ""
+			}
+			if o.TextObject.StrokeColor != nil {
+				o.TextObject.StrokeColor.ColorSpace = ""
+			}
 		}
-		if o.TextObject.StrokeColor != nil {
-			o.TextObject.StrokeColor.ColorSpace = ""
-		}
-		if o.PathObject.FillColor != nil {
-			o.PathObject.FillColor.ColorSpace = ""
-		}
-		if o.PathObject.StrokeColor != nil {
-			o.PathObject.StrokeColor.ColorSpace = ""
+		if o.PathObject != nil {
+			o.PathObject.ID = ""
+			if o.PathObject.FillColor != nil {
+				o.PathObject.FillColor.ColorSpace = ""
+			}
+			if o.PathObject.StrokeColor != nil {
+				o.PathObject.StrokeColor.ColorSpace = ""
+			}
 		}
 	}
 	data, _ := json.Marshal(copy)
@@ -197,96 +201,101 @@ func buildTextLayoutNode(group textLayoutGroup) StructureNode {
 	return StructureNode{Name: "Text", Namespace: textNamespace, Text: group.metadata, Children: children}
 }
 
-// richTextTagsFontSafe 仅允许完整识别且不含资源编号的本库标引通过字体重绑定检查
-// 入参: ctx 取消上下文, reader 包阅读器, index 文档索引
-// 返回: bool 是否可以排除字体引用, error 读取或取消错误
-func richTextTagsFontSafe(ctx context.Context, reader *Reader, index int) (bool, error) {
+// richTextTagsFontSafeTracked 零建树单遍流式校验自定义标引是否不含字体资源引用并收集涉及的标引文件路径
+// 入参: ctx 取消Context, reader 包阅读器, index 文档索引
+// 返回: bool 是否可以排除字体引用, map[string]bool 涉及的标引包内路径集合, error 读取或取消错误
+func richTextTagsFontSafeTracked(ctx context.Context, reader *Reader, index int) (bool, map[string]bool, error) {
 	view, err := editorDocumentViewContext(ctx, reader, index)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer view.Close()
 	tags, err := view.CustomTagsContext(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
+	}
+	var tagFiles map[string]bool
+	recordFile := func(loc string) {
+		if strings.TrimSpace(loc) == "" {
+			return
+		}
+		if tagFiles == nil {
+			tagFiles = make(map[string]bool, len(tags)+1)
+		}
+		resolved := view.ResPath(loc)
+		tagFiles[resolved] = true
+		if actual := view.resolvePackagePath(resolved); actual != "" {
+			tagFiles[actual] = true
+		}
+	}
+	if doc, docErr := view.docContext(ctx); docErr == nil && doc != nil && strings.TrimSpace(doc.CustomTags.Path) != "" {
+		recordFile(doc.CustomTags.Path)
 	}
 	for _, tag := range tags {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, tagFiles, err
+		}
+		recordFile(tag.FileLoc)
+		if tag.SchemaLoc != "" {
+			recordFile(tag.SchemaLoc)
 		}
 		if tag.TypeID == textTagType && tag.NameSpace == textNamespace {
 			if tag.SchemaLoc != "" {
-				return false, nil
+				return false, tagFiles, nil
 			}
-			structure, err := view.readStructureContext(ctx, tag)
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
 			if err != nil {
-				return false, err
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			root := structure.Root
-			if root.Name != "Text" || root.Namespace != textNamespace || len(root.Attributes) != 0 || !textMetadataFontSafe(root.Text) {
-				return false, nil
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyTextTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			for _, child := range root.Children {
-				if child.Name != "ObjectRef" || child.Namespace != textNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
-					return false, nil
-				}
+			if !safe {
+				return false, tagFiles, nil
 			}
 			continue
 		}
 		if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace {
 			if tag.SchemaLoc != "" {
-				return false, nil
+				return false, tagFiles, nil
 			}
-			structure, err := view.readStructureContext(ctx, tag)
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
 			if err != nil {
-				return false, err
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			root := structure.Root
-			if root.Name != "RichText" || root.Namespace != richTextNamespace || len(root.Attributes) != 0 {
-				return false, nil
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyRichTextTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			if isRichTextAggregateRoot(root) {
-				for _, item := range root.Children {
-					if item.Name != "Entry" || item.Namespace != richTextNamespace || len(item.Attributes) != 0 || !richTextMetadataFontSafe(item.Text) {
-						return false, nil
-					}
-					for _, child := range item.Children {
-						if child.Name != "ObjectRef" || child.Namespace != richTextNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
-							return false, nil
-						}
-					}
-				}
-				continue
-			}
-			if !richTextMetadataFontSafe(root.Text) {
-				return false, nil
-			}
-			for _, child := range root.Children {
-				if child.Name != "ObjectRef" || child.Namespace != richTextNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
-					return false, nil
-				}
+			if !safe {
+				return false, tagFiles, nil
 			}
 			continue
 		}
 		if strings.TrimSpace(tag.FileLoc) == "" || !isKnownResourceSafeTagMeta(tag) {
-			return false, nil
+			return false, tagFiles, nil
 		}
 		if tag.SchemaLoc != "" {
 			schemaFile, err := view.openFile(view.ResPath(tag.SchemaLoc))
 			if err != nil {
-				return false, nil
+				return false, tagFiles, nil
 			}
 			_ = schemaFile.Close()
 		}
-		structure, err := view.readStructureContext(ctx, tag)
+		data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
 		if err != nil {
-			return false, ctx.Err()
+			return false, tagFiles, ctx.Err()
 		}
-		if !knownResourceSafeCustomTag(tag, structure.Root) {
-			return false, nil
+		safe, err := verifyStructureStream(ctx, data, tag, structureVerifyKnownResource)
+		if err != nil {
+			return false, tagFiles, ctx.Err()
+		}
+		if !safe {
+			return false, tagFiles, nil
 		}
 	}
-	return true, ctx.Err()
+	return true, tagFiles, ctx.Err()
 }
 
 // textMetadataFontSafe 核对本库普通文字元数据不包含字体资源编号或未知字段
@@ -568,7 +577,7 @@ func (e *Editor) PrepareRichText(page int, path ObjectPath, reflow bool) (RichTe
 		if err != nil {
 			return RichText{}, Box{}, Matrix{}, err
 		}
-		text = object.TextObject
+		text = *object.TextObject
 		box, err := creationBox(text.Boundary)
 		if err != nil {
 			return RichText{}, Box{}, Matrix{}, err
@@ -584,7 +593,7 @@ func (e *Editor) PrepareRichText(page int, path ObjectPath, reflow bool) (RichTe
 		if member.Object.Type != "TextObject" {
 			return e.CompositeRichText(page, member)
 		}
-		text, matrix = member.Object.TextObject, member.Matrix
+		text, matrix = *member.Object.TextObject, member.Matrix
 	}
 	frame, err := text.TextFrame()
 	if err != nil {
@@ -796,7 +805,7 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 			if !node.boundaryInCTM {
 				object = compositeBoundary(object, node.parent, true)
 			}
-			unit := &object.CompositeObject
+			unit := object.CompositeObject
 			box, err := creationBox(unit.Boundary)
 			if err != nil {
 				return err
@@ -922,7 +931,8 @@ func (e *Editor) prepareRichText(box Box, value RichText) (GraphicObject, richTe
 	for i := range meta.Value.Runs {
 		meta.Value.Runs[i].Format.Font = ""
 	}
-	object := GraphicObject{Type: "CompositeObject", CompositeObject: richTextPlacement(meta, TranslationMatrix(box.X, box.Y))}
+	placement := richTextPlacement(meta, TranslationMatrix(box.X, box.Y))
+	object := GraphicObject{Type: "CompositeObject", CompositeObject: &placement}
 	object.CompositeObject.ResourceID = resource
 	return object, meta, nil
 }
@@ -1710,7 +1720,7 @@ func (e *Editor) restoreCompositeNodeTextLayout(n *editorCompositeNode) {
 	}
 	state := n.states[id]
 	state.layout = layout
-	if origin, err := e.textLayoutOrigin(n.object.TextObject); err == nil {
+	if origin, err := e.textLayoutOrigin(*n.object.TextObject); err == nil {
 		state.origin = origin
 	}
 	n.states[id] = state
@@ -1757,7 +1767,7 @@ func (e *Editor) collectCompositeStates(obj CompositeObject) map[string]editorCo
 	visitUnit = func(unit CompositeGraphicUnit) {
 		for child := range unit.objects() {
 			if child.Type == "CompositeObject" {
-				visitComposite(child.CompositeObject)
+				visitComposite(*child.CompositeObject)
 			}
 		}
 	}
@@ -1874,9 +1884,9 @@ func (e *Editor) restoreObjectTextLayouts(pageID string, object *GraphicObject, 
 			for i := range unit.Objects {
 				switch unit.Objects[i].Type {
 				case "TextObject":
-					recordText(&unit.Objects[i].TextObject)
+					recordText(unit.Objects[i].TextObject)
 				case "CompositeObject":
-					visitObject(&unit.Objects[i].CompositeObject)
+					visitObject(unit.Objects[i].CompositeObject)
 				}
 			}
 			for i := range unit.TextObject {
@@ -1886,7 +1896,7 @@ func (e *Editor) restoreObjectTextLayouts(pageID string, object *GraphicObject, 
 				visitObject(&unit.CompositeObject[i])
 			}
 		}
-		visitObject(&object.CompositeObject)
+		visitObject(object.CompositeObject)
 		if len(states) != 0 {
 			object.CompositeObject.states = states
 		}
@@ -2018,11 +2028,11 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 						layout = e.lookupTextLayout(altPageID, child.TextObject.ID, digest)
 					}
 				}
-				if err := recordText(pageID, child.TextObject, layout); err != nil {
+				if err := recordText(pageID, *child.TextObject, layout); err != nil {
 					return err
 				}
 			case "CompositeObject":
-				if err := visitComposite(pageID, altPageID, child.CompositeObject, states, visiting); err != nil {
+				if err := visitComposite(pageID, altPageID, *child.CompositeObject, states, visiting); err != nil {
 					return err
 				}
 			}
@@ -2039,7 +2049,7 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 			switch objects[i].Type {
 			case "TextObject":
 				layout := objects[i].TextObject.layout
-				if layout == nil && objects[i].state.layout != nil {
+				if layout == nil && objects[i].state != nil && objects[i].state.layout != nil {
 					layout = objects[i].state.layout
 				}
 				if layout == nil && e != nil {
@@ -2049,11 +2059,11 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 						layout = e.lookupTextLayout(altPageID, objects[i].TextObject.ID, digest)
 					}
 				}
-				if err := recordText(pageID, objects[i].TextObject, layout); err != nil {
+				if err := recordText(pageID, *objects[i].TextObject, layout); err != nil {
 					return err
 				}
 			case "CompositeObject":
-				if err := visitComposite(pageID, altPageID, objects[i].CompositeObject, objects[i].CompositeObject.states, make(map[string]bool)); err != nil {
+				if err := visitComposite(pageID, altPageID, *objects[i].CompositeObject, objects[i].CompositeObject.states, make(map[string]bool)); err != nil {
 					return err
 				}
 			}
@@ -2419,7 +2429,7 @@ func (e *Editor) promoteRichText(page int, object GraphicObject) (RichText, erro
 	if err != nil {
 		return RichText{}, err
 	}
-	return e.promoteTextValue(object.TextObject)
+	return e.promoteTextValue(*object.TextObject)
 }
 
 // promoteTextValue 校验普通文字是否可无损提升，保留明确段落或可验证单行布局
@@ -2851,7 +2861,7 @@ func (e *Editor) updateCompositePlainRichText(page int, path ObjectPath, index i
 		}
 		unit := richTextPlacement(meta, inverse.Multiply(matrix))
 		unit.ID, unit.ResourceID = node.object.TextObject.ID, next.CompositeObject.ResourceID
-		next.CompositeObject = unit
+		next.CompositeObject = &unit
 		if !node.boundaryInCTM {
 			next = compositeBoundary(next, node.parent, false)
 		}
@@ -2934,7 +2944,7 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 					}
 					list = append(list, capturedText{digest: digest, layout: layout})
 				case "CompositeObject":
-					visitComposite(child.CompositeObject, states)
+					visitComposite(*child.CompositeObject, states)
 				}
 			}
 		}
@@ -2989,14 +2999,14 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 							}
 							st := states[child.TextObject.ID]
 							st.layout = item.layout
-							if origin, err := e.textLayoutOrigin(child.TextObject); err == nil {
+							if origin, err := e.textLayoutOrigin(*child.TextObject); err == nil {
 								st.origin = origin
 							}
 							states[child.TextObject.ID] = st
 						}
 					}
 				case "CompositeObject":
-					visitComposite(child.CompositeObject)
+					visitComposite(*child.CompositeObject)
 				}
 			}
 		}
@@ -3012,7 +3022,11 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 		if err != nil {
 			return err
 		}
-		captured := captureTree(source, srcPageID, before, before.CompositeObject.states)
+		var beforeStates map[string]editorCompositeState
+		if before.Type == "CompositeObject" {
+			beforeStates = before.CompositeObject.states
+		}
+		captured := captureTree(source, srcPageID, before, beforeStates)
 		hasAny := slices.ContainsFunc(captured, func(c capturedText) bool { return c.layout != nil })
 		if !hasAny {
 			continue
@@ -3026,14 +3040,20 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 			target.TextObject.layout = captured[0].layout
 			if origin := e.origins[copied[i]]; origin != nil {
 				copiedOrigin := *origin
-				copiedOrigin.object.TextObject.layout = captured[0].layout
+				copiedOrigin.object = copyEditorGraphicObject(origin.object)
+				if copiedOrigin.object.Type == "TextObject" {
+					copiedOrigin.object.TextObject.layout = captured[0].layout
+				}
 				e.origins[copied[i]] = &copiedOrigin
 			}
 		} else if target.Type == "CompositeObject" {
 			target.CompositeObject.states = applyUnitStates(CompositeGraphicUnit{Objects: []GraphicObject{*target}}, captured, target.CompositeObject.states)
 			if origin := e.origins[copied[i]]; origin != nil {
 				copiedOrigin := *origin
-				copiedOrigin.object.CompositeObject.states = target.CompositeObject.states
+				copiedOrigin.object = copyEditorGraphicObject(origin.object)
+				if copiedOrigin.object.Type == "CompositeObject" {
+					copiedOrigin.object.CompositeObject.states = target.CompositeObject.states
+				}
 				e.origins[copied[i]] = &copiedOrigin
 			}
 		}

@@ -20,7 +20,6 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -140,6 +139,7 @@ type pdfCompositeColorSampler struct {
 	position   pdfgo.GradientPosition
 	converter  pdfgo.ColorConverter
 	colorants  *codecpdf.ShadingColorants
+	convertBuf [4]float64
 	prepared   bool
 	converted  bool
 }
@@ -1309,21 +1309,21 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 			mark.Replacement = nil
 		}
 		if len(textMarks) == cap(textMarks) {
-			textMarks = make([]pdfgo.TextMark, 0, min(64, max(8, cap(textMarks)*2)))
+			textMarks = make([]pdfgo.TextMark, 0, min(1024, max(16, cap(textMarks)*2)))
 		}
 		textMarks = append(textMarks, mark)
 		return &textMarks[len(textMarks)-1]
 	}
 	storePath := func(mark pdfgo.PathMark) *pdfgo.PathMark {
 		if len(pathMarks) == cap(pathMarks) {
-			pathMarks = make([]pdfgo.PathMark, 0, min(64, max(8, cap(pathMarks)*2)))
+			pathMarks = make([]pdfgo.PathMark, 0, min(1024, max(16, cap(pathMarks)*2)))
 		}
 		pathMarks = append(pathMarks, mark)
 		return &pathMarks[len(pathMarks)-1]
 	}
 	storeImage := func(mark pdfgo.ImageMark) *pdfgo.ImageMark {
 		if len(imageMarks) == cap(imageMarks) {
-			imageMarks = make([]pdfgo.ImageMark, 0, min(64, max(8, cap(imageMarks)*2)))
+			imageMarks = make([]pdfgo.ImageMark, 0, min(1024, max(16, cap(imageMarks)*2)))
 		}
 		imageMarks = append(imageMarks, mark)
 		return &imageMarks[len(imageMarks)-1]
@@ -1625,30 +1625,36 @@ func pdfSameColorSpace(a, b *pdfgo.ColorSpace) bool {
 	return a == b || a != nil && b != nil && a.Equal(b)
 }
 
+// pdfSequenceHasStructure 判断内容区段或其祖先链是否包含MCID或间接结构对象标记
+// 入参: seq 内容区段
+// 返回: bool 是否包含结构绑定语义
+func pdfSequenceHasStructure(seq *pdfgo.ContentSequence) bool {
+	for cur := seq; cur != nil; cur = cur.Parent {
+		if cur.Properties["MCID"] != nil || cur.Object != (pdfgo.Reference{}) {
+			return true
+		}
+	}
+	return false
+}
+
 // pdfSameTextStyle 判断两个直通纯色文本图元的绘制样式是否完全等价
 // 入参: a 首样式, b 后续样式, mode 文本渲染模式
 // 返回: bool 是否完全等价
 func pdfSameTextStyle(a, b pdfgo.Style, mode int) bool {
-	if a.BlendMode != b.BlendMode || a.AlphaIsShape != b.AlphaIsShape || a.FillOverprint != b.FillOverprint || a.StrokeOverprint != b.StrokeOverprint || a.RenderingIntent != b.RenderingIntent || a.ColorConversion != b.ColorConversion || a.SoftMask != b.SoftMask || a.Transfer != b.Transfer || a.Halftone != b.Halftone || len(a.Clips) != len(b.Clips) {
+	if a.BlendMode != b.BlendMode || a.AlphaIsShape != b.AlphaIsShape || a.FillOverprint != b.FillOverprint || a.StrokeOverprint != b.StrokeOverprint || a.RenderingIntent != b.RenderingIntent || a.ColorConversion != b.ColorConversion || a.SoftMask != b.SoftMask || a.Transfer != b.Transfer || a.Halftone != b.Halftone || !sameClipPrefix(a.Clips, b.Clips) {
 		return false
 	}
 	if mode != 1 {
-		if a.Fill.RGB != b.Fill.RGB || a.Fill.Alpha != b.Fill.Alpha || !pdfSameColorSpace(a.Fill.Space, b.Fill.Space) || a.Fill.Values != b.Fill.Values || a.Fill.None != b.Fill.None {
+		if a.Fill.Tiling != nil || b.Fill.Tiling != nil || a.Fill.Axial != nil || b.Fill.Axial != nil || a.Fill.Radial != nil || b.Fill.Radial != nil || a.Fill.Mesh != nil || b.Fill.Mesh != nil || a.Fill.Function != nil || b.Fill.Function != nil || a.Fill.Shading != nil || b.Fill.Shading != nil || !pdfSameGroupPaint(a.Fill, b.Fill) {
 			return false
 		}
 	}
 	if mode == 1 || mode == 2 {
-		if a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPhase != b.DashPhase || a.StrokeAdjust != b.StrokeAdjust || !slices.Equal(a.Dash, b.Dash) || a.Stroke.RGB != b.Stroke.RGB || a.Stroke.Alpha != b.Stroke.Alpha || !pdfSameColorSpace(a.Stroke.Space, b.Stroke.Space) || a.Stroke.Values != b.Stroke.Values || a.Stroke.None != b.Stroke.None || a.Stroke.CMYK != b.Stroke.CMYK || a.Stroke.Colorant != b.Stroke.Colorant || a.Stroke.Process != b.Stroke.Process || a.Stroke.Tiling != nil || b.Stroke.Tiling != nil || a.Stroke.Axial != nil || b.Stroke.Axial != nil || a.Stroke.Radial != nil || b.Stroke.Radial != nil || a.Stroke.Mesh != nil || b.Stroke.Mesh != nil || a.Stroke.Function != nil || b.Stroke.Function != nil || a.Stroke.Shading != nil || b.Stroke.Shading != nil {
+		if a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPhase != b.DashPhase || a.StrokeAdjust != b.StrokeAdjust || !slices.Equal(a.Dash, b.Dash) || a.Stroke.Tiling != nil || b.Stroke.Tiling != nil || a.Stroke.Axial != nil || b.Stroke.Axial != nil || a.Stroke.Radial != nil || b.Stroke.Radial != nil || a.Stroke.Mesh != nil || b.Stroke.Mesh != nil || a.Stroke.Function != nil || b.Stroke.Function != nil || a.Stroke.Shading != nil || b.Stroke.Shading != nil || !pdfSameGroupPaint(a.Stroke, b.Stroke) {
 			return false
 		}
-		if mode == 1 && len(a.Clips) == 0 {
-			return true
-		}
 	}
-	if len(a.Clips) == 0 && a.Fill.CMYK == b.Fill.CMYK && a.Fill.Colorant == b.Fill.Colorant && a.Fill.Process == b.Fill.Process && a.Fill.Tiling == nil && b.Fill.Tiling == nil && a.Fill.Axial == nil && b.Fill.Axial == nil && a.Fill.Radial == nil && b.Fill.Radial == nil && a.Fill.Mesh == nil && b.Fill.Mesh == nil && a.Fill.Function == nil && b.Fill.Function == nil && a.Fill.Shading == nil && b.Fill.Shading == nil {
-		return true
-	}
-	return reflect.DeepEqual(a, b)
+	return true
 }
 
 // pdfGlyphAdvance 估算字形在文本坐标系中的水平前进宽
@@ -1665,7 +1671,7 @@ func pdfGlyphAdvance(glyph pdfgo.Glyph, size, hscale float64) float64 {
 // 入参: mark 文本图元
 // 返回: bool 是否允许参与同行合并
 func canMergeDirectTextMark(mark *pdfgo.TextMark) bool {
-	if mark == nil || mark.Font == nil || mark.Font.Subtype == "Type3" || mark.Size <= 0 || mark.HorizontalScale <= 0 || mark.Clip != nil || mark.Replacement != nil || (mark.Mode != 0 && mark.Mode != 1 && mark.Mode != 2 && mark.Mode != 3) || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
+	if mark == nil || mark.Font == nil || mark.Font.Subtype == "Type3" || mark.Font.Vertical || mark.Size <= 0 || mark.HorizontalScale <= 0 || mark.Clip != nil || mark.Replacement != nil || (mark.Mode != 0 && mark.Mode != 1 && mark.Mode != 2 && mark.Mode != 3) || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
 		return false
 	}
 	s := mark.Style
@@ -1694,6 +1700,14 @@ func canMergeDirectTextMark(mark *pdfgo.TextMark) bool {
 // 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, hasStructure 是否启用逻辑结构绑定, allow 可选后续节点直通校验
 // 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并
 func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.TextMark, hasStructure bool, allow func(pdfCompositeNode) bool) (pdfgo.TextMark, int, bool) {
+	const unit = 25.4 / 72
+	return mergeDirectTextNodesWithMatrix(nodes, start, first, pdfgo.Matrix{unit, 0, 0, -unit, 0, 0}, hasStructure, allow)
+}
+
+// mergeDirectTextNodesWithMatrix 按页面变换矩阵以1e-4毫米基线精度严格无损合并同层相邻同行同样式文本图元
+// 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, pageMatrix 页面变换矩阵, hasDocStructure 文档是否存在逻辑结构树, allow 可选后续节点直通校验
+// 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并
+func mergeDirectTextNodesWithMatrix(nodes []pdfCompositeNode, start int, first *pdfgo.TextMark, pageMatrix pdfgo.Matrix, hasDocStructure bool, allow func(pdfCompositeNode) bool) (pdfgo.TextMark, int, bool) {
 	if !canMergeDirectTextMark(first) || start+1 >= len(nodes) {
 		return pdfgo.TextMark{}, start + 1, false
 	}
@@ -1701,13 +1715,19 @@ func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.Text
 	if !ok {
 		return pdfgo.TextMark{}, start + 1, false
 	}
+	pageTextM := pageMatrix.Mul(first.Matrix)
+	yScale := math.Hypot(pageTextM[2], pageTextM[3])
+	if yScale <= 0 || !finite(yScale) {
+		return pdfgo.TextMark{}, start + 1, false
+	}
+	yTol := 1e-4 / yScale
+	em := first.Size * first.HorizontalScale
+	minStep, maxStep, maxGap := -0.05*em, 4.0*em, 2.5*em
 	lastPos := first.Positions[len(first.Positions)-1]
 	prevX, prevY := lastPos.X, lastPos.Y
 	baseY := first.Positions[0].Y
 	prevGlyph := first.Glyphs[len(first.Glyphs)-1]
-	yTol := 0.05 * first.Size
-	ySnap := 1e-4 * first.Size
-	minGap, maxGap := -0.25*first.Size, 24*first.Size
+	firstHasStruct := hasDocStructure || pdfSequenceHasStructure(first.Sequence)
 	end := start + 1
 	totalGlyphs := len(first.Glyphs)
 	for end < len(nodes) {
@@ -1724,7 +1744,7 @@ func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.Text
 		if (m.Mode == 1 || m.Mode == 2) && m.StrokeMatrix != first.StrokeMatrix {
 			break
 		}
-		if hasStructure && m.Sequence != first.Sequence {
+		if m.Sequence != first.Sequence && (firstHasStruct || pdfSequenceHasStructure(m.Sequence)) {
 			break
 		}
 		if m.Matrix[0] != first.Matrix[0] || m.Matrix[1] != first.Matrix[1] || m.Matrix[2] != first.Matrix[2] || m.Matrix[3] != first.Matrix[3] {
@@ -1742,8 +1762,9 @@ func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.Text
 		if !finite(firstPt.X) || !finite(firstPt.Y) || math.Abs(firstPt.Y-prevY) > yTol || math.Abs(firstPt.Y-baseY) > yTol {
 			break
 		}
-		gap := firstPt.X - (prevX + pdfGlyphAdvance(prevGlyph, first.Size, first.HorizontalScale))
-		if gap < minGap || gap > maxGap {
+		stepX := firstPt.X - prevX
+		refAdv := math.Min(pdfGlyphAdvance(prevGlyph, first.Size, first.HorizontalScale), em)
+		if stepX < minStep || stepX > maxStep || stepX-refAdv > maxGap {
 			break
 		}
 		valid := true
@@ -1776,7 +1797,7 @@ func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.Text
 		ox, oy := inv0[0]*dx+inv0[2]*dy, inv0[1]*dx+inv0[3]*dy
 		for _, pt := range m.Positions {
 			mapped := pdfgo.Point{X: pt.X + ox, Y: pt.Y + oy}
-			if math.Abs(mapped.Y-baseY) <= ySnap {
+			if math.Abs(mapped.Y-baseY) <= yTol {
 				mapped.Y = baseY
 			}
 			merged.Positions = append(merged.Positions, mapped)
@@ -1786,15 +1807,30 @@ func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.Text
 	return merged, end, true
 }
 
+// emitDirectNode 输出单个已确认直通的节点，避免为单节点分配临时切片
+// 入参: node 直通节点, visitor 目标访问器
+// 返回: error 转换错误
+func (p *pdfImporter) emitDirectNode(node pdfCompositeNode, visitor pdfgo.Visitor) error {
+	if node.textObject != nil || node.glyph != nil {
+		return p.emitDirectNodes(node.children, visitor)
+	}
+	if node.group != nil {
+		return visitor.Group(*node.group, func(v pdfgo.Visitor) error {
+			return p.emitDirectNodes(node.children, v)
+		})
+	}
+	return node.emit(visitor)
+}
+
 // emitDirectNodes 输出已确认直通的节点列表，并合并同层相邻同行同样式文本图元
 // 入参: nodes 同层直通节点, visitor 目标访问器
 // 返回: error 转换错误
 func (p *pdfImporter) emitDirectNodes(nodes []pdfCompositeNode, visitor pdfgo.Visitor) error {
-	hasStructure := p.structureBindings != nil
+	hasDocStructure := p.structureBindings != nil && p.hasDocumentStructure()
 	for i := 0; i < len(nodes); i++ {
 		node := nodes[i]
 		if first, ok := directTextMark(node); ok {
-			if merged, end, ok := mergeDirectTextNodes(nodes, i, first, hasStructure, nil); ok {
+			if merged, end, ok := mergeDirectTextNodesWithMatrix(nodes, i, first, p.matrix, hasDocStructure, nil); ok {
 				if err := visitor.Text(merged); err != nil {
 					return err
 				}
@@ -1892,6 +1928,20 @@ func (p *pdfImporter) compositeObjects(nodes []pdfCompositeNode) error {
 		p.localFormCounts = previousLocalForms
 		p.neighborFormRefs = previousNeighborForms
 	}()
+	if len(nodes) != 0 {
+		if p.objects == nil {
+			p.objects = &pdfObjectBuffer{}
+		}
+		p.objects.reserve(len(nodes))
+		if need := len(p.compositeNodes) + len(nodes); cap(p.compositeNodes) < need {
+			grown := make([]pdfCompositeNode, len(p.compositeNodes), need)
+			copy(grown, p.compositeNodes)
+			p.compositeNodes = grown
+		}
+	}
+	var directVisitor pdfgo.Visitor
+	hasDirectVisitor := false
+	hasDocStructure := p.structureBindings != nil && p.hasDocumentStructure()
 	for i := 0; i < len(nodes); i++ {
 		node := nodes[i]
 		if len(node.forms) > 0 && !p.transferBackdrop {
@@ -1941,6 +1991,10 @@ func (p *pdfImporter) compositeObjects(nodes []pdfCompositeNode) error {
 			direct = false
 		}
 		if direct {
+			if !hasDirectVisitor {
+				directVisitor = p.visitor()
+				hasDirectVisitor = true
+			}
 			if first, ok := directTextMark(node); ok {
 				allowNext := func(next pdfCompositeNode) bool {
 					nextDirect, err := p.directCompositeNode(next, space)
@@ -1950,8 +2004,8 @@ func (p *pdfImporter) compositeObjects(nodes []pdfCompositeNode) error {
 					nextTransfer, err := p.compositeHasTransfer([]pdfCompositeNode{next}, device)
 					return err == nil && !nextTransfer
 				}
-				if merged, end, ok := mergeDirectTextNodes(nodes, i, first, p.structureBindings != nil, allowNext); ok {
-					if err := p.visitor().Text(merged); err != nil {
+				if merged, end, ok := mergeDirectTextNodesWithMatrix(nodes, i, first, p.matrix, hasDocStructure, allowNext); ok {
+					if err := directVisitor.Text(merged); err != nil {
 						return fmt.Errorf("convert graphic %d: %w", i+1, err)
 					}
 					stored := merged
@@ -1960,7 +2014,7 @@ func (p *pdfImporter) compositeObjects(nodes []pdfCompositeNode) error {
 					continue
 				}
 			}
-			if err := p.emitDirectNodes([]pdfCompositeNode{node}, p.visitor()); err != nil {
+			if err := p.emitDirectNode(node, directVisitor); err != nil {
 				return fmt.Errorf("convert graphic %d: %w", i+1, err)
 			}
 		} else {

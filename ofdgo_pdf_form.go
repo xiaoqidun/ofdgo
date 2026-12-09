@@ -241,10 +241,7 @@ func pdfIdentityTransform(m pdfgo.Matrix, box Box) bool {
 // 返回: string 规范化文本
 func canonicalFormFloat(v float64) string {
 	rounded := math.Round(v*1e5) / 1e5
-	if rounded == 0 {
-		rounded = 0
-	}
-	return strconv.FormatFloat(rounded, 'f', -1, 64)
+	return codecpdf.FormatMM(rounded)
 }
 
 // canonicalFormNumberValue 将浮点数值量化到1e-5精度
@@ -301,15 +298,15 @@ func canonicalFormClips(clips *Clips) *Clips {
 			if len(area.Path) != 0 {
 				copyArea.Path = make([]PathObject, len(area.Path))
 				for k, p := range area.Path {
-					obj := canonicalFormObject(GraphicObject{Type: "Path", PathObject: p})
-					copyArea.Path[k] = obj.PathObject
+					obj := canonicalFormObject(GraphicObject{Type: "Path", PathObject: &p})
+					copyArea.Path[k] = *obj.PathObject
 				}
 			}
 			if len(area.Text) != 0 {
 				copyArea.Text = make([]TextObject, len(area.Text))
 				for k, t := range area.Text {
-					obj := canonicalFormObject(GraphicObject{Type: "Text", TextObject: t})
-					copyArea.Text[k] = obj.TextObject
+					obj := canonicalFormObject(GraphicObject{Type: "Text", TextObject: &t})
+					copyArea.Text[k] = *obj.TextObject
 				}
 			}
 			copyClip.Area[j] = copyArea
@@ -381,7 +378,7 @@ func canonicalFormColor(color *FillColor) *FillColor {
 func canonicalFormObject(object GraphicObject) GraphicObject {
 	switch object.Type {
 	case "PathObject", "Path":
-		p := object.PathObject
+		p := *object.PathObject
 		p.Boundary = canonicalFormNumbers(p.Boundary)
 		p.CTM = canonicalFormNumbers(p.CTM)
 		p.AbbreviatedData = canonicalFormNumbers(p.AbbreviatedData)
@@ -395,9 +392,9 @@ func canonicalFormObject(object GraphicObject) GraphicObject {
 		p.Clips = canonicalFormClips(p.Clips)
 		p.FillColor = canonicalFormColor(p.FillColor)
 		p.StrokeColor = (*StrokeColor)(canonicalFormColor((*FillColor)(p.StrokeColor)))
-		object.PathObject = p
+		object.PathObject = &p
 	case "TextObject", "Text":
-		t := object.TextObject
+		t := *object.TextObject
 		t.Boundary = canonicalFormNumbers(t.Boundary)
 		t.CTM = canonicalFormNumbers(t.CTM)
 		t.Size = canonicalFormNumberValue(t.Size)
@@ -423,19 +420,19 @@ func canonicalFormObject(object GraphicObject) GraphicObject {
 		t.Clips = canonicalFormClips(t.Clips)
 		t.FillColor = canonicalFormColor(t.FillColor)
 		t.StrokeColor = (*StrokeColor)(canonicalFormColor((*FillColor)(t.StrokeColor)))
-		object.TextObject = t
+		object.TextObject = &t
 	case "ImageObject":
-		img := object.ImageObject
+		img := *object.ImageObject
 		img.Boundary = canonicalFormNumbers(img.Boundary)
 		img.CTM = canonicalFormNumbers(img.CTM)
 		img.Clips = canonicalFormClips(img.Clips)
-		object.ImageObject = img
+		object.ImageObject = &img
 	case "CompositeObject":
-		c := object.CompositeObject
+		c := *object.CompositeObject
 		c.Boundary = canonicalFormNumbers(c.Boundary)
 		c.CTM = canonicalFormNumbers(c.CTM)
 		c.Clips = canonicalFormClips(c.Clips)
-		object.CompositeObject = c
+		object.CompositeObject = &c
 	}
 	return object
 }
@@ -1215,7 +1212,7 @@ func (p *pdfImporter) compositeFormLocal(mark pdfgo.FormMark, nodes []pdfComposi
 	}
 	ctm := ""
 	if !pdfIdentityTransform(localToPage, instBox) {
-		ctm = pdfNumbers(localToPage[0], localToPage[1], localToPage[2], localToPage[3], localToPage[4]-instBox.X, localToPage[5]-instBox.Y)
+		ctm = pdfMatrixNumbers(localToPage[0], localToPage[1], localToPage[2], localToPage[3], localToPage[4]-instBox.X, localToPage[5]-instBox.Y)
 	}
 	unit := CompositeObject{
 		Boundary:   pdfBoundary(instBox),
@@ -1224,7 +1221,7 @@ func (p *pdfImporter) compositeFormLocal(mark pdfgo.FormMark, nodes []pdfComposi
 		Alpha:      groupAlpha,
 		Clips:      clips,
 	}
-	p.appendSequenceObject(GraphicObject{Type: "CompositeObject", CompositeObject: unit}, sequence)
+	p.appendSequenceObject(GraphicObject{Type: "CompositeObject", CompositeObject: &unit}, sequence)
 	savedObjects = p.objects
 	return true, nil
 }
@@ -1272,7 +1269,7 @@ func (p *pdfImporter) compositeFormPage(nodes []pdfCompositeNode) (bool, error) 
 		return false, err
 	}
 	p.objects = parent
-	p.appendSequenceObject(GraphicObject{Type: "CompositeObject", CompositeObject: CompositeObject{
+	p.appendSequenceObject(GraphicObject{Type: "CompositeObject", CompositeObject: &CompositeObject{
 		Boundary: pdfBoundary(Box{W: p.pageWidth, H: p.pageHeight}), ResourceID: id,
 	}}, sequence)
 	parent = p.objects
@@ -1472,11 +1469,11 @@ func (p *pdfImporter) compositeIsolatedGroupRaster(node pdfCompositeNode) (bool,
 	object := ImageObject{
 		Boundary:   pdfBoundary(instBox),
 		ResourceID: cached.id,
-		CTM:        pdfNumbers(boxMatrix[0], boxMatrix[1], boxMatrix[2], boxMatrix[3], boxMatrix[4]-instBox.X, boxMatrix[5]-instBox.Y),
+		CTM:        pdfMatrixNumbers(boxMatrix[0], boxMatrix[1], boxMatrix[2], boxMatrix[3], boxMatrix[4]-instBox.X, boxMatrix[5]-instBox.Y),
 		Alpha:      &alpha,
 		Clips:      clips,
 	}
-	p.appendSequenceObject(GraphicObject{Type: "ImageObject", ImageObject: object}, sequence)
+	p.appendSequenceObject(GraphicObject{Type: "ImageObject", ImageObject: &object}, sequence)
 	p.report.ImageObjects++
 	return true, nil
 }

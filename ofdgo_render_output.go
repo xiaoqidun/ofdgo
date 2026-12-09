@@ -49,10 +49,10 @@ const xmpNamespace = "http://ns.adobe.com/xap/1.0/"
 const creatorXMP = `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="` + xmpNamespace + `"><xmp:CreatorTool>` + ofdCreator + `</xmp:CreatorTool></rdf:Description></rdf:RDF>`
 
 // convertPageTaskBufLimit 限制池化复用的单页输出缓冲最大容量，超限时直接丢弃由GC回收
-const convertPageTaskBufLimit = 16 << 20
+const convertPageTaskBufLimit = 4 << 20
 
 // defaultRasterParallelBudget 定义光栅多页并发默认内存工作集预算上限
-const defaultRasterParallelBudget = 256 << 20
+const defaultRasterParallelBudget = 96 << 20
 
 // renderWorkerQuotaKey 标识传递瓦片光栅化与图像编码并发核数配额的Context键
 type renderWorkerQuotaKey struct{}
@@ -775,6 +775,10 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 			if bg == nil {
 				bg = &gfxgo.Transparent
 			}
+			pngWorkers := renderPNGWorkers(ctx)
+			if pngWorkers <= 0 {
+				pngWorkers = min(8, runtime.GOMAXPROCS(0))
+			}
 			renderOpts := gfxgo.RenderOptions{
 				ColorSpace: b.ColorSpace.gfxSpace(),
 				Background: bg,
@@ -783,7 +787,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 			}
 			pngOpts := gfxgo.PNGEncodeOptions{
 				CompressionLevel: 5,
-				Workers:          renderPNGWorkers(ctx),
+				Workers:          pngWorkers,
 				TextChunks:       ofdPNGTextChunks,
 				Encoder:          r.pngEncoder,
 				KnownOpaque:      compiled.background != nil && compiled.background.A >= 1,
@@ -1149,7 +1153,7 @@ func planRasterParallelWorkers(ctx context.Context, r *Renderer, doc *Document, 
 			canvasBytes = estimateRasterPageBytes(r, &hdr)
 		}
 	}
-	pageEst := max(canvasBytes*2, int64(16<<20))
+	pageEst := max(canvasBytes, int64(16<<20))
 	pageWorkers := max(1, min(int(memBudget/pageEst), maxPages))
 	innerWorkers := max(1, totalWorkers/pageWorkers)
 	return pageWorkers, innerWorkers
@@ -1200,7 +1204,7 @@ func (r *Renderer) renderPagesParallel(ctx context.Context, indices []int, forma
 	}
 	window := pageWorkers * 2
 	if raster {
-		window = max(pageWorkers, 2)
+		window = pageWorkers
 	}
 	window = min(len(indices), max(1, window))
 	jobs := make(chan *convertPageTask, window)
@@ -1911,6 +1915,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		return err
 	}
 	session := newPDFStreamSession(sw, r.compression)
+	session.sharedTemplates = collectPDFSharedTemplates(ctx, r, doc, pages)
 	navWriter := codecpdf.NewNavWriter(sw)
 	if !r.printing && len(navigation.attachments) > 0 {
 		navWriter.ReserveAttachments(slices.Sorted(maps.Keys(navigation.attachments)))
@@ -1945,6 +1950,11 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	baseLocCache := make(map[pdfPageBaseLocKey]pdfSharedPageRef)
 	var deferredPages []pdfDeferredPage
 	pageRefs := sw.PageRefs()
+	var commonResRef pdfgo.Reference
+	var firstPageResRef pdfgo.Reference
+	var firstPageDict pdfgo.Dictionary
+	firstPagePending := false
+	commonResResolved := len(pages) < 2
 	writeSinglePage := func(i int, contentRef, resRef pdfgo.Reference, usesTransparency bool, contentForNav *PageContent) error {
 		if err := session.flushPending(); err != nil {
 			return err
@@ -1954,11 +1964,33 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 				return fmt.Errorf("failed to read page %d navigation: %w", i+1, err)
 			}
 		}
+		if i == 0 {
+			firstPageResRef = resRef
+		} else if !commonResResolved {
+			commonResResolved = true
+			if resRef == firstPageResRef {
+				commonResRef = firstPageResRef
+				sw.SetPagesResources(commonResRef)
+				delete(firstPageDict, "Resources")
+			} else if len(pages) >= 3 {
+				commonResRef = resRef
+				sw.SetPagesResources(commonResRef)
+			}
+			if firstPagePending {
+				if err := sw.WriteObject(pageRefs[0], firstPageDict); err != nil {
+					return err
+				}
+				firstPagePending = false
+				firstPageDict = nil
+			}
+		}
 		pageDict := pdfgo.Dictionary{
-			"Type":      pdfgo.Name("Page"),
-			"Parent":    sw.PageParent(i),
-			"Resources": resRef,
-			"Contents":  contentRef,
+			"Type":     pdfgo.Name("Page"),
+			"Parent":   sw.PageParent(i),
+			"Contents": contentRef,
+		}
+		if i == 0 || commonResRef == (pdfgo.Reference{}) || resRef != commonResRef {
+			pageDict["Resources"] = resRef
 		}
 		if len(commonMediaBox) == 0 {
 			pageDict["MediaBox"] = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(pages[i].Box.W * codecpdf.PtPerMM), pdfgo.Real(pages[i].Box.H * codecpdf.PtPerMM)}
@@ -1972,7 +2004,13 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		}
 		deferThis := !r.printing && (i == 0 || navigation.hasDeferredMedia())
 		if deferThis {
+			if i == 0 {
+				firstPageDict = pageDict
+			}
 			deferredPages = append(deferredPages, pdfDeferredPage{index: i, dict: pageDict})
+		} else if i == 0 && !commonResResolved {
+			firstPageDict = pageDict
+			firstPagePending = true
 		} else {
 			if !r.printing {
 				if links := navigation.pageNavLinks(i, pageRefs); len(links) > 0 {
@@ -2472,4 +2510,43 @@ func releaseConvertPageTask(task *convertPageTask) {
 	}
 	task.buf.Reset()
 	convertPageTaskPool.Put(task)
+}
+
+// collectPDFSharedTemplates 预统计导出页面集合中被引用至少2次的模板页并预加载其共享指针，单次引用模板留待页面直接内联
+// 入参: ctx 取消Context, r 渲染器, doc 文档定义, pages 待导出页面切片
+// 返回: map[*PageContent]bool 允许编译为共享PDF Form XObject的模板页集合
+func collectPDFSharedTemplates(ctx context.Context, r *Renderer, doc *Document, pages []RenderDocumentPage) map[*PageContent]bool {
+	if r == nil || r.OnPageText != nil || r.reader == nil || doc == nil || len(doc.CommonData.TemplatePage) == 0 {
+		return nil
+	}
+	counts := make(map[string]int, len(doc.CommonData.TemplatePage))
+	for _, page := range pages {
+		var refs []Template
+		if page.Content != nil {
+			refs = page.Content.Template
+		} else if page.Source.BaseLoc != "" {
+			hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
+			if err != nil {
+				return nil
+			}
+			refs = hdr.Template
+		}
+		for _, ref := range refs {
+			key := editorResourceID(ref.TemplateID)
+			if key == "" {
+				key = ref.TemplateID
+			}
+			counts[key]++
+		}
+	}
+	shared := make(map[*PageContent]bool)
+	for tplID, count := range counts {
+		if count < 2 {
+			continue
+		}
+		if tpl := r.loadTemplate(tplID); tpl != nil {
+			shared[tpl] = true
+		}
+	}
+	return shared
 }

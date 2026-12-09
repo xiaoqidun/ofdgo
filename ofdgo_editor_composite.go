@@ -119,16 +119,20 @@ func newEditorCompositeNode(data []byte) (*editorCompositeNode, error) {
 	case "Appearance":
 		var appearance Appearance
 		err = xml.Unmarshal(data, &appearance)
-		object = GraphicObject{Type: "CompositeObject", CompositeObject: CompositeObject{Boundary: appearance.Boundary}}
+		object = GraphicObject{Type: "CompositeObject", CompositeObject: &CompositeObject{Boundary: appearance.Boundary}}
 		unit = &CompositeGraphicUnit{Objects: appearance.Objects, TextObject: appearance.TextObject, PathObject: appearance.PathObject, ImageObject: appearance.ImageObject, CompositeObject: appearance.CompositeObject}
 	case "TextObject":
-		err = xml.Unmarshal(data, &object.TextObject)
+		object.TextObject = new(TextObject)
+		err = xml.Unmarshal(data, object.TextObject)
 	case "PathObject":
-		err = xml.Unmarshal(data, &object.PathObject)
+		object.PathObject = new(PathObject)
+		err = xml.Unmarshal(data, object.PathObject)
 	case "ImageObject":
-		err = xml.Unmarshal(data, &object.ImageObject)
+		object.ImageObject = new(ImageObject)
+		err = xml.Unmarshal(data, object.ImageObject)
 	case "CompositeObject":
-		err = xml.Unmarshal(data, &object.CompositeObject)
+		object.CompositeObject = new(CompositeObject)
+		err = xml.Unmarshal(data, object.CompositeObject)
 	case "CompositeGraphicUnit":
 		unit = new(CompositeGraphicUnit)
 		err = xml.Unmarshal(data, unit)
@@ -231,11 +235,17 @@ func compositeBoundary(object GraphicObject, parent Matrix, inward bool) Graphic
 	box.X, box.Y = matrix.a*box.X+matrix.c*box.Y, matrix.b*box.X+matrix.d*box.Y
 	switch object.Type {
 	case "TextObject":
-		object.TextObject.Boundary = editorBoxString(box)
+		copied := *object.TextObject
+		copied.Boundary = editorBoxString(box)
+		object.TextObject = &copied
 	case "PathObject":
-		object.PathObject.Boundary = editorBoxString(box)
+		copied := *object.PathObject
+		copied.Boundary = editorBoxString(box)
+		object.PathObject = &copied
 	case "ImageObject":
-		object.ImageObject.Boundary = editorBoxString(box)
+		copied := *object.ImageObject
+		copied.Boundary = editorBoxString(box)
+		object.ImageObject = &copied
 	}
 	return object
 }
@@ -478,7 +488,7 @@ func (e *Editor) StyleCompositeObjects(page int, path ObjectPath, indexes []int,
 			case "TextObject":
 				painted = members[i].Object.TextObject.pathStyle()
 			case "PathObject":
-				painted = members[i].Object.PathObject
+				painted = *members[i].Object.PathObject
 			}
 			if members[i].Object.Type == "TextObject" || members[i].Object.Type == "PathObject" {
 				local.FillColor = editorStyleColor(style.FillColor, painted.FillColor)
@@ -571,8 +581,10 @@ func (n *editorCompositeNode) setStates(states map[string]editorCompositeState) 
 		}
 	}
 	visit(n.node)
-	if state, ok := n.states[editorObjectID(n.object)]; ok {
-		n.object.TextObject.layout = state.layout
+	if n.object.Type == "TextObject" {
+		if state, ok := n.states[editorObjectID(n.object)]; ok {
+			n.object.TextObject.layout = state.layout
+		}
 	}
 }
 
@@ -591,7 +603,9 @@ func (n *editorCompositeNode) setState(state editorCompositeState) {
 	} else {
 		n.states[id] = state
 	}
-	n.object.TextObject.layout = state.layout
+	if n.object.Type == "TextObject" {
+		n.object.TextObject.layout = state.layout
+	}
 	n.changed = true
 }
 
@@ -672,7 +686,9 @@ func (e *Editor) compositeScope(page int, path ObjectPath) (*Reader, *Renderer, 
 	}
 	root.node.parent = &editorXML{name: xml.Name{Local: "Layer"}, attrs: []xml.Attr{{Name: xml.Name{Local: "ID"}, Value: layer.ID}, {Name: xml.Name{Local: "DrawParam"}, Value: layer.DrawParam}}, parent: &editorXML{name: xml.Name{Local: "Content"}}}
 	root.pageID = e.pages[page].ID
-	root.setStates(object.CompositeObject.states)
+	if object.Type == "CompositeObject" {
+		root.setStates(object.CompositeObject.states)
+	}
 	reader, err := e.reader(nil)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -750,7 +766,7 @@ func (e *Editor) compositeMembers(n *editorCompositeNode, reader *Reader, render
 					return nil, err
 				}
 			}
-			defaults = renderer.compositeObjectDefaults(c, n.defaults)
+			defaults = renderer.compositeObjectDefaults(*c, n.defaults)
 			drawParams = append(drawParams, c.DrawParam)
 			visible = n.visible && (c.Visible == nil || *c.Visible)
 			alpha = mergeAlpha(n.alpha, c.Alpha)
@@ -901,10 +917,26 @@ func (e *Editor) measureCompositeMembers(renderer *Renderer, nodes []*editorComp
 	for i, node := range nodes {
 		var bounds ObjectMeasurement
 		object := node.object
-		object.TextObject.Alpha, object.PathObject.Alpha = nil, nil
-		object.ImageObject.Alpha, object.CompositeObject.Alpha = nil, nil
-		if object.Type == "PathObject" && object.PathObject.Stroke != nil && !*object.PathObject.Stroke && (object.PathObject.Fill == nil || !*object.PathObject.Fill) {
-			object.PathObject.Stroke = nil
+		switch object.Type {
+		case "TextObject":
+			copied := *object.TextObject
+			copied.Alpha = nil
+			object.TextObject = &copied
+		case "PathObject":
+			copied := *object.PathObject
+			copied.Alpha = nil
+			if copied.Stroke != nil && !*copied.Stroke && (copied.Fill == nil || !*copied.Fill) {
+				copied.Stroke = nil
+			}
+			object.PathObject = &copied
+		case "ImageObject":
+			copied := *object.ImageObject
+			copied.Alpha = nil
+			object.ImageObject = &copied
+		case "CompositeObject":
+			copied := *object.CompositeObject
+			copied.Alpha = nil
+			object.CompositeObject = &copied
 		}
 		if node.visible {
 			var err error
@@ -916,7 +948,7 @@ func (e *Editor) measureCompositeMembers(renderer *Renderer, nodes []*editorComp
 		transform := node.transformable()
 		capability := ObjectCapabilities{Transform: transform, Arrange: transform && bounds.Bounds.W > 0 && bounds.Bounds.H > 0,
 			Delete: true, Copy: transform && editorXMLCopyable(node.node), Order: orderable[node.span.parent], ReplaceImage: node.object.Type == "ImageObject"}
-		capability.Ungroup = transform && capability.Order && e.compositeUngroupable(node.node) && node.object.CompositeObject.ResourceID != ""
+		capability.Ungroup = transform && capability.Order && e.compositeUngroupable(node.node) && node.object.Type == "CompositeObject" && node.object.CompositeObject.ResourceID != ""
 		capability.Stretch = transform && e.objectStretchable(node.object, make(map[string]bool))
 		style, err := e.compositeMemberStyle(node)
 		if !transform {
@@ -932,11 +964,11 @@ func (e *Editor) measureCompositeMembers(renderer *Renderer, nodes []*editorComp
 		if transform && err == nil && node.object.Type == "TextObject" && editorXMLSupported(node.node) {
 			capability.ReplaceFont = true
 			text := cloneEditorData(style.TextObject)
-			if err := e.prepareText(&text); err != nil {
+			if err := e.prepareText(text); err != nil {
 				capability.ReasonCode, capability.Reason = editReason(err), err.Error()
 				errors.As(err, &capability.MissingGlyphs)
 			} else {
-				capability.TextContent = text.ReadDirection == 0 && text.CharDirection == 0 && (text.layout != nil || len(text.CGTransform) == 0 && !textHasComplexHorizontalOffsets(text))
+				capability.TextContent = text.ReadDirection == 0 && text.CharDirection == 0 && (text.layout != nil || len(text.CGTransform) == 0 && !textHasComplexHorizontalOffsets(*text))
 				if _, err := text.TextFrame(); err == nil {
 					capability.Reflow = capability.TextContent
 					capability.LayoutKnown = text.layout != nil
@@ -946,8 +978,8 @@ func (e *Editor) measureCompositeMembers(renderer *Renderer, nodes []*editorComp
 		if transform && err == nil && node.object.Type == "TextObject" {
 			capability.RewriteText = capability.TextContent
 			if !capability.RewriteText {
-				text := style.TextObject
-				capability.RewriteText = e.RewriteText(&text, text.Text()) == nil
+				text := cloneEditorData(style.TextObject)
+				capability.RewriteText = e.RewriteText(text, text.Text()) == nil
 			}
 		}
 		if transform && node.object.Type == "ImageObject" && bounds.Bounds.W > 0 && bounds.Bounds.H > 0 {
@@ -1144,7 +1176,9 @@ func (e *Editor) editCompositeScope(page int, path ObjectPath, edit func(*Render
 		return err
 	}
 	next.setStates(root.states)
-	next.object.CompositeObject.states = next.states
+	if next.object.Type == "CompositeObject" {
+		next.object.CompositeObject.states = next.states
+	}
 	origin := e.objectOrigin(path.ID)
 	next.node.parent = root.node.parent
 	updated := &editorObjectOrigin{data: data, node: next.node, object: next.object}
@@ -1172,7 +1206,7 @@ func (e *Editor) transformCompositeMember(renderer *Renderer, n *editorComposite
 	}
 	local := inverse.Multiply(matrix).Multiply(n.parent)
 	if objectNeedsContainerTransform(object, local, renderer) {
-		object.state = n.states[editorObjectID(object)]
+		object.setCompositeState(n.states[editorObjectID(object)])
 		origin := &editorObjectOrigin{data: n.data, node: n.node, object: n.object}
 		object, err = e.transformObjectResource(object, local, origin, renderer)
 		if err != nil {
@@ -1206,8 +1240,10 @@ func (e *Editor) transformCompositeMember(renderer *Renderer, n *editorComposite
 		return err
 	}
 	n.node, n.object, n.unit, n.changed = updated.node, updated.object, updated.unit, true
-	if state, ok := n.states[editorObjectID(n.object)]; ok && state.layout != nil {
-		n.object.TextObject.layout = state.layout
+	if n.object.Type == "TextObject" {
+		if state, ok := n.states[editorObjectID(n.object)]; ok && state.layout != nil {
+			n.object.TextObject.layout = state.layout
+		}
 	}
 	return nil
 }
@@ -1261,7 +1297,9 @@ func (e *Editor) writeCompositeNode(node *editorCompositeNode) ([]byte, bool, er
 				return nil, false, err
 			}
 			after := node.object
-			after.CompositeObject.ResourceID = id
+			copiedComp := *after.CompositeObject
+			copiedComp.ResourceID = id
+			after.CompositeObject = &copiedComp
 			data, err = editorXMLObject(data, root, node.object, after)
 			if err != nil {
 				return nil, false, err

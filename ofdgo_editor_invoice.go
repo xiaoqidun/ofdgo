@@ -432,7 +432,7 @@ func (r *Reader) CheckInvoiceAppearance(ctx context.Context, source InvoiceSourc
 			issues = append(issues, InvoiceIssue{Code: "appearance-missing", Message: "bound text object is missing", Source: source, Field: binding.Field})
 			continue
 		}
-		if !invoiceAppearanceMatches(object.TextObject, value) {
+		if !invoiceAppearanceMatches(*object.TextObject, value) {
 			issues = append(issues, InvoiceIssue{Code: "appearance-mismatch", Message: "bound text differs from invoice data", Source: source, Field: binding.Field})
 		}
 	}

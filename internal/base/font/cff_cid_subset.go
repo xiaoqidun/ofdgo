@@ -205,7 +205,7 @@ func (f *cidSubsetFont) write(chars [][]byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	suffix := append(stringIndex, globalIndex...)
+	suffixLen := len(stringIndex) + len(globalIndex)
 	selects := encodeCFFSubsetFDSelect(f.selects)
 	programs, err := encodeCFFIndexChecked(chars)
 	if err != nil {
@@ -236,7 +236,7 @@ func (f *cidSubsetFont) write(chars [][]byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		offset := len(f.prefix) + len(top) + len(suffix)
+		offset := len(f.prefix) + len(top) + suffixLen
 		f.top[15] = []float64{float64(offset)}
 		offset += len(f.charset)
 		f.top[1237] = []float64{float64(offset)}
@@ -261,13 +261,19 @@ func (f *cidSubsetFont) write(chars [][]byte) ([]byte, error) {
 		if len(updatedTop) != len(top) || len(updatedArray) != len(array) {
 			continue
 		}
-		result := make([]byte, 0, offset)
-		for _, part := range [][]byte{f.prefix, updatedTop, suffix, f.charset, selects, programs, updatedArray} {
-			result = append(result, part...)
-		}
+		result := make([]byte, offset)
+		pos := 0
+		pos += copy(result[pos:], f.prefix)
+		pos += copy(result[pos:], updatedTop)
+		pos += copy(result[pos:], stringIndex)
+		pos += copy(result[pos:], globalIndex)
+		pos += copy(result[pos:], f.charset)
+		pos += copy(result[pos:], selects)
+		pos += copy(result[pos:], programs)
+		pos += copy(result[pos:], updatedArray)
 		for index := range f.fonts {
-			result = append(result, private[index]...)
-			result = append(result, locals[index]...)
+			pos += copy(result[pos:], private[index])
+			pos += copy(result[pos:], locals[index])
 		}
 		return result, nil
 	}

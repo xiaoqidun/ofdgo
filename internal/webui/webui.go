@@ -1027,10 +1027,14 @@ func estimatePageContentBytes(page *ofdgo.PageContent) int64 {
 			total += int64(len(path.AbbreviatedData))
 		}
 		for _, obj := range layer.Objects {
-			for _, code := range obj.TextObject.TextCode {
-				total += int64(len(code.Value) + len(code.DeltaX) + len(code.DeltaY))
+			if obj.TextObject != nil {
+				for _, code := range obj.TextObject.TextCode {
+					total += int64(len(code.Value) + len(code.DeltaX) + len(code.DeltaY))
+				}
 			}
-			total += int64(len(obj.PathObject.AbbreviatedData))
+			if obj.PathObject != nil {
+				total += int64(len(obj.PathObject.AbbreviatedData))
+			}
 		}
 	}
 	return total
@@ -5080,9 +5084,13 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				position := info[id].Position
 				item := map[string]any{"id": id, "type": object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": order, "position": position.Index, "count": position.Count, "container": position.Container, "angle": objectAngle(object),
 					"capabilities": e.editorCapabilities(capability, object.Type)}
-				e.editorAppearance(item, object, capability.Paint, e.editorPathScale(object.PathObject))
+				scale := 1.0
+				if object.Type == "PathObject" && object.PathObject != nil {
+					scale = e.editorPathScale(*object.PathObject)
+				}
+				e.editorAppearance(item, object, capability.Paint, scale)
 				outlineCached, hasOutlineCached := "", false
-				if object.Type == "PathObject" {
+				if object.Type == "PathObject" && object.PathObject != nil {
 					path := object.PathObject
 					kind, geometry := path.Shape()
 					if kind != "" && capability.Update {
@@ -5095,7 +5103,7 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 					} else if cacheHit && cachedEntry.hasOutline {
 						item["outline"] = cachedEntry.outline
 						outlineCached, hasOutlineCached = cachedEntry.outline, true
-					} else if outline, err := e.currentSession.Renderer.PathOutline(path); err == nil {
+					} else if outline, err := e.currentSession.Renderer.PathOutline(*path); err == nil {
 						if hasOffset {
 							outline = translateSVGPath(outline, offsetX, offsetY)
 						}
@@ -5414,7 +5422,7 @@ func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
 			boundary := fmt.Sprintf("0 0 %g %g", options.Width, options.Height)
 			var object ofdgo.GraphicObject
 			if resource != "" {
-				object = ofdgo.GraphicObject{Type: "ImageObject", ImageObject: ofdgo.ImageObject{ResourceID: resource, Boundary: boundary, Alpha: &options.Alpha}}
+				object = ofdgo.GraphicObject{Type: "ImageObject", ImageObject: &ofdgo.ImageObject{ResourceID: resource, Boundary: boundary, Alpha: &options.Alpha}}
 			} else {
 				text := ofdgo.TextObject{Font: font, Size: options.Size, Boundary: boundary, Alpha: &options.Alpha}
 				if err := e.currentEditor.LayoutText(&text, options.Text, ofdgo.TextLayout{Align: "center"}); err != nil {
@@ -5423,7 +5431,7 @@ func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
 				if err := e.setTextColor(&text, options.Color); err != nil {
 					return err
 				}
-				object = ofdgo.GraphicObject{Type: "TextObject", TextObject: text}
+				object = ofdgo.GraphicObject{Type: "TextObject", TextObject: &text}
 			}
 			added, err := e.currentEditor.AddWatermarks(e.operationContext(), pages, object, ofdgo.WatermarkOptions{Creator: options.Creator, Angle: options.Angle, Tile: options.Tile, Gap: options.Gap, RelativeArea: options.Area})
 			if err != nil {
@@ -5473,7 +5481,7 @@ func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
 							Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
 							Objects: []ofdgo.GraphicObject{{
 								Type: "PathObject",
-								PathObject: ofdgo.PathObject{
+								PathObject: &ofdgo.PathObject{
 									Boundary:        fmt.Sprintf("0 0 %g %g", box.W, box.H),
 									Fill:            &fill,
 									Stroke:          &stroke,
@@ -5714,7 +5722,7 @@ func (e *businessEngine) insertInk(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return e.insertEditorObject(args[0].Int(), ofdgo.GraphicObject{Type: "PathObject", PathObject: path}, args[5:])
+	return e.insertEditorObject(args[0].Int(), ofdgo.GraphicObject{Type: "PathObject", PathObject: &path}, args[5:])
 }
 
 // changeSelection 原子处理正文、注解及内部对象混选，保持统一历史
@@ -6434,10 +6442,10 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	text := object.TextObject
-	if object.Type != "TextObject" {
+	if object.Type != "TextObject" || object.TextObject == nil {
 		return nil, fmt.Errorf("object is not text")
 	}
+	text := object.TextObject
 	editor := e.currentEditor
 	fontID := ""
 	if len(args) > 3 && !args[3].IsNull() {
@@ -6465,7 +6473,7 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		}
 		text.Size = args[4].Float()
 		_, layout := text.TextLayout()
-		if err := editor.LayoutText(&text, args[2].String(), layout); err != nil {
+		if err := editor.LayoutText(text, args[2].String(), layout); err != nil {
 			return nil, err
 		}
 		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
@@ -6477,7 +6485,7 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 				code.X, code.Y = fmt.Sprint(cx+x), fmt.Sprint(cy+y-baseline)
 			}
 		}
-	} else if err := editor.RewriteTextWithFont(&text, args[2].String(), fontID); err != nil {
+	} else if err := editor.RewriteTextWithFont(text, args[2].String(), fontID); err != nil {
 		return nil, err
 	}
 	glyphs := make(map[int]string)
@@ -7037,12 +7045,12 @@ func (e *businessEngine) applyTextUpdate(args []platformValue) error {
 		}
 		object.TextObject.Size = args[4].Float()
 		_, layout := object.TextObject.TextLayout()
-		if err := e.currentEditor.LayoutText(&object.TextObject, args[2].String(), layout); err != nil {
+		if err := e.currentEditor.LayoutText(object.TextObject, args[2].String(), layout); err != nil {
 			return err
 		}
 	}
 	if !args[5].IsNull() {
-		if err := e.setTextColor(&object.TextObject, args[5].String()); err != nil {
+		if err := e.setTextColor(object.TextObject, args[5].String()); err != nil {
 			return err
 		}
 	}
@@ -7582,14 +7590,14 @@ func (e *businessEngine) insertText(args []platformValue) (any, error) {
 		if err != nil {
 			return err
 		}
-		object := ofdgo.GraphicObject{Type: "TextObject", TextObject: ofdgo.TextObject{
+		object := ofdgo.GraphicObject{Type: "TextObject", TextObject: &ofdgo.TextObject{
 			Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
 			Font:     fontID, Size: args[5].Float(),
 		}}
-		if err := editor.LayoutText(&object.TextObject, args[1].String(), ofdgo.TextLayout{AutoBidi: true, Wrap: args[8].Bool(), Align: args[9].String(), LineHeight: args[10].Float(), LetterSpacing: args[11].Float(), LeftIndent: args[12].Float(), RightIndent: args[13].Float(), FirstLineIndent: args[14].Float()}); err != nil {
+		if err := editor.LayoutText(object.TextObject, args[1].String(), ofdgo.TextLayout{AutoBidi: true, Wrap: args[8].Bool(), Align: args[9].String(), LineHeight: args[10].Float(), LetterSpacing: args[11].Float(), LeftIndent: args[12].Float(), RightIndent: args[13].Float(), FirstLineIndent: args[14].Float()}); err != nil {
 			return err
 		}
-		if err := e.setTextColor(&object.TextObject, args[6].String()); err != nil {
+		if err := e.setTextColor(object.TextObject, args[6].String()); err != nil {
 			return err
 		}
 		id, err = e.addEditorObject(page, object, args[15:])
@@ -7701,17 +7709,19 @@ func (e *businessEngine) reshapeObject(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("object is not a path")
 	}
 	box := ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: args[4].Float(), H: args[5].Float()}
+	var reshaped ofdgo.PathObject
 	if len(args) > 6 && args[6].Bool() {
-		object.PathObject, err = object.PathObject.ReshapeFrame(box)
+		reshaped, err = object.PathObject.ReshapeFrame(box)
 	} else {
 		box, err = e.pageBoxFromViewport(page, box)
 		if err == nil {
-			object.PathObject, err = object.PathObject.Reshape(box)
+			reshaped, err = object.PathObject.Reshape(box)
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
+	object.PathObject = &reshaped
 	revision := e.currentEditor.Revision()
 	if err := e.currentEditor.UpdateObject(page, id, object); err != nil {
 		return nil, err
@@ -7739,10 +7749,11 @@ func (e *businessEngine) reshapeLine(args []platformValue) (any, error) {
 		if err != nil {
 			return err
 		}
-		object.PathObject, err = object.PathObject.ReshapeLine(ofdgo.ShapeKind(args[6].String()), box)
+		reshaped, err := object.PathObject.ReshapeLine(ofdgo.ShapeKind(args[6].String()), box)
 		if err != nil {
 			return err
 		}
+		object.PathObject = &reshaped
 		return e.currentEditor.UpdateObject(page, id, object)
 	})
 }
@@ -9712,10 +9723,19 @@ func (e *businessEngine) syncEditorPageIDs(index int, content *ofdgo.PageContent
 				break
 			}
 			before := &dstObjects[j]
-			if before.TextObject.ID != object.TextObject.ID || before.PathObject.ID != object.PathObject.ID || before.ImageObject.ID != object.ImageObject.ID || before.CompositeObject.ID != object.CompositeObject.ID {
+			if before.TextObject != nil && object.TextObject != nil && before.TextObject.ID != object.TextObject.ID {
 				before.TextObject.ID = object.TextObject.ID
+				repaired = true
+			}
+			if before.PathObject != nil && object.PathObject != nil && before.PathObject.ID != object.PathObject.ID {
 				before.PathObject.ID = object.PathObject.ID
+				repaired = true
+			}
+			if before.ImageObject != nil && object.ImageObject != nil && before.ImageObject.ID != object.ImageObject.ID {
 				before.ImageObject.ID = object.ImageObject.ID
+				repaired = true
+			}
+			if before.CompositeObject != nil && object.CompositeObject != nil && before.CompositeObject.ID != object.CompositeObject.ID {
 				before.CompositeObject.ID = object.CompositeObject.ID
 				repaired = true
 			}
@@ -9984,7 +10004,7 @@ func (e *businessEngine) insertShape(args []platformValue) (any, error) {
 	if err := e.setPathStyle(&path, args[6:]); err != nil {
 		return nil, err
 	}
-	return e.insertEditorObject(page, ofdgo.GraphicObject{Type: "PathObject", PathObject: path}, args[11:])
+	return e.insertEditorObject(page, ofdgo.GraphicObject{Type: "PathObject", PathObject: &path}, args[11:])
 }
 
 // updatePathStyle 原子更新选中路径的绘制样式，保留未修改属性
@@ -10319,7 +10339,7 @@ func (e *businessEngine) insertImage(args []platformValue) (any, error) {
 		}
 		box.X += pageBox.X
 		box.Y += pageBox.Y
-		object := ofdgo.GraphicObject{Type: "ImageObject", ImageObject: ofdgo.ImageObject{
+		object := ofdgo.GraphicObject{Type: "ImageObject", ImageObject: &ofdgo.ImageObject{
 			ResourceID: resourceID, Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
 		}}
 		id, err = e.addEditorObject(page, object, args[5:])

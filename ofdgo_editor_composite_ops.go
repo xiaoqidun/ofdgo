@@ -147,7 +147,7 @@ func (e *Editor) ReplaceCompositeImage(page int, path ObjectPath, index int, dat
 		if node.object.Type != "ImageObject" {
 			return fmt.Errorf("composite member is not an image")
 		}
-		object := node.object
+		object := copyEditorGraphicObject(node.object)
 		decoded, _, err := baseimage.DecodePixelsContext(context.Background(), data)
 		if err != nil {
 			return err
@@ -190,11 +190,11 @@ func (e *Editor) ReshapeCompositeFrame(page int, path ObjectPath, index int, box
 		if !node.boundaryInCTM {
 			object = compositeBoundary(object, node.parent, true)
 		}
-		var err error
-		object.PathObject, err = object.PathObject.ReshapeFrame(box)
+		path, err := object.PathObject.ReshapeFrame(box)
 		if err != nil {
 			return err
 		}
+		object.PathObject = &path
 		if !node.boundaryInCTM {
 			object = compositeBoundary(object, node.parent, false)
 		}
@@ -260,20 +260,21 @@ func (e *Editor) CopyCompositeStyle(page int, path ObjectPath, indexes []int, so
 				if err := validateEditorStroke(style); err != nil {
 					return err
 				}
-				object.TextObject = object.TextObject.withPathStyle(style)
+				updated := object.TextObject.withPathStyle(style)
+				object.TextObject = &updated
 				object.TextObject.DrawParam, err = e.neutralDrawParam()
 				if err != nil {
 					return err
 				}
 			case "PathObject":
-				var err error
-				object.PathObject, err = copyEditorPathStyle(object.PathObject, source.PathObject, editorStrokeScale(source.PathObject.CTM)/safeStrokeScale(member.StrokeScale))
+				path, err := copyEditorPathStyle(*object.PathObject, *source.PathObject, editorStrokeScale(source.PathObject.CTM)/safeStrokeScale(member.StrokeScale))
 				if err != nil {
 					return err
 				}
-				if err := validateEditorStroke(object.PathObject); err != nil {
+				if err := validateEditorStroke(path); err != nil {
 					return err
 				}
+				object.PathObject = &path
 				object.PathObject.DrawParam, err = e.neutralDrawParam()
 				if err != nil {
 					return err
@@ -426,18 +427,20 @@ func (e *Editor) reshapeCompositeObject(page int, path ObjectPath, index int, ki
 		if !node.boundaryInCTM {
 			object = compositeBoundary(object, node.parent, true)
 		}
+		var path PathObject
 		var err error
 		if lineShapeKind(kind) {
-			object.PathObject, err = object.PathObject.ReshapeLine(kind, transformLineBox(box, inverse))
+			path, err = object.PathObject.ReshapeLine(kind, transformLineBox(box, inverse))
 		} else {
 			if err := validateCreationBox(box); err != nil {
 				return err
 			}
-			object.PathObject, err = object.PathObject.Reshape(inverse.TransformBox(box))
+			path, err = object.PathObject.Reshape(inverse.TransformBox(box))
 		}
 		if err != nil {
 			return err
 		}
+		object.PathObject = &path
 		if !node.boundaryInCTM {
 			object = compositeBoundary(object, node.parent, false)
 		}

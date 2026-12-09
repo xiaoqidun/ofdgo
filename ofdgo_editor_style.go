@@ -258,7 +258,20 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 				return encodeErr
 			}
 			comparison := object
-			comparison.TextObject.DrawParam, comparison.PathObject.DrawParam, comparison.ImageObject.DrawParam = "", "", ""
+			switch comparison.Type {
+			case "TextObject":
+				copied := *comparison.TextObject
+				copied.DrawParam = ""
+				comparison.TextObject = &copied
+			case "PathObject":
+				copied := *comparison.PathObject
+				copied.DrawParam = ""
+				comparison.PathObject = &copied
+			case "ImageObject":
+				copied := *comparison.ImageObject
+				copied.DrawParam = ""
+				comparison.ImageObject = &copied
+			}
 			newXML, encodeErr := editorObjectXML(comparison)
 			if encodeErr != nil {
 				return encodeErr
@@ -293,17 +306,22 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 		if err != nil {
 			return err
 		}
-		next := GraphicObject{Type: object.Type, state: object.state}
+		next := GraphicObject{Type: object.Type}
+		next.setCompositeState(object.compositeState())
 		var target any
 		switch object.Type {
 		case "TextObject":
-			target = &next.TextObject
+			next.TextObject = new(TextObject)
+			target = next.TextObject
 		case "PathObject":
-			target = &next.PathObject
+			next.PathObject = new(PathObject)
+			target = next.PathObject
 		case "ImageObject":
-			target = &next.ImageObject
+			next.ImageObject = new(ImageObject)
+			target = next.ImageObject
 		default:
-			target = &next.CompositeObject
+			next.CompositeObject = new(CompositeObject)
+			target = next.CompositeObject
 		}
 		if err := xml.Unmarshal(data, target); err != nil {
 			return err
@@ -312,7 +330,7 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 		if err != nil {
 			return err
 		}
-		if next.TextObject.Font == object.TextObject.Font && next.TextObject.Size == object.TextObject.Size {
+		if next.Type == "TextObject" && next.TextObject.Font == object.TextObject.Font && next.TextObject.Size == object.TextObject.Size {
 			next.TextObject.layout = object.TextObject.layout
 		}
 		switch next.Type {
@@ -322,8 +340,9 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 			next.PathObject.DrawParam = id
 		case "ImageObject":
 			next.ImageObject.DrawParam = id
+		case "CompositeObject":
+			next.CompositeObject.states = object.CompositeObject.states
 		}
-		next.CompositeObject.states = object.CompositeObject.states
 		root, err = parseEditorXML(data)
 		if err != nil {
 			return err
@@ -419,7 +438,8 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 			if err != nil {
 				return err
 			}
-			objects[i].TextObject = text.withPathStyle(style)
+			updated := text.withPathStyle(style)
+			objects[i].TextObject = &updated
 		}
 		return e.UpdateObjects(page, objects)
 	}
@@ -427,10 +447,11 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 		object = cloneEditorData(object)
 		switch source.Type {
 		case "PathObject":
-			object.PathObject, err = copyEditorPathStyle(object.PathObject, source.PathObject, editorStrokeScale(source.PathObject.CTM)/editorStrokeScale(object.PathObject.CTM))
+			path, err := copyEditorPathStyle(*object.PathObject, *source.PathObject, editorStrokeScale(source.PathObject.CTM)/editorStrokeScale(object.PathObject.CTM))
 			if err != nil {
 				return err
 			}
+			object.PathObject = &path
 		case "ImageObject":
 			object.ImageObject.Alpha = source.ImageObject.Alpha
 		}
@@ -742,9 +763,10 @@ func (e *Editor) resolveEditorStyleDefaults(object GraphicObject, base *DrawPara
 	if err != nil {
 		return GraphicObject{}, err
 	}
+	object = copyEditorGraphicObject(object)
 	style := mergeDrawParam(*base, dp)
 	if object.Type == "PathObject" {
-		obj := &object.PathObject
+		obj := object.PathObject
 		style = mergeDrawParam(*style, &DrawParam{LineWidth: obj.LineWidth, LineWidthSet: obj.LineWidthSet, Join: obj.Join, Cap: obj.Cap,
 			MiterLimit: obj.MiterLimit, MiterLimitSet: obj.MiterLimitSet, DashPattern: obj.DashPattern, DashPatternSet: obj.DashPatternSet, DashOffset: obj.DashOffset,
 			FillColor: obj.FillColor, StrokeColor: obj.StrokeColor})
@@ -756,7 +778,7 @@ func (e *Editor) resolveEditorStyleDefaults(object GraphicObject, base *DrawPara
 		obj.DashPatternSet = style.DashPatternSet
 		obj.FillColor, obj.StrokeColor = style.FillColor, style.StrokeColor
 	} else {
-		obj := &object.TextObject
+		obj := object.TextObject
 		style = mergeDrawParam(*style, &DrawParam{LineWidth: obj.LineWidth, LineWidthSet: obj.LineWidthSet, Join: obj.Join,
 			MiterLimit: obj.MiterLimit, MiterLimitSet: obj.MiterLimitSet, FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, Cap: obj.Cap,
 			DashPattern: obj.DashPattern, DashPatternSet: obj.DashPatternSet, DashOffset: obj.DashOffset})
@@ -798,6 +820,7 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 			}
 		}
 	}
+	object = copyEditorGraphicObject(object)
 	switch object.Type {
 	case "ImageObject":
 		if style.Alpha != nil {
@@ -808,9 +831,11 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 			object.CompositeObject.Alpha = style.Alpha
 		}
 	case "TextObject", "PathObject":
-		path := object.PathObject
+		var path PathObject
 		if object.Type == "TextObject" {
 			path = object.TextObject.pathStyle()
+		} else {
+			path = *object.PathObject
 		}
 		if style.Alpha != nil {
 			path.Alpha = style.Alpha
@@ -857,9 +882,10 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 			}
 		}
 		if object.Type == "TextObject" {
-			object.TextObject = object.TextObject.withPathStyle(path)
+			updated := object.TextObject.withPathStyle(path)
+			object.TextObject = &updated
 		} else {
-			object.PathObject = path
+			object.PathObject = &path
 		}
 	default:
 		return GraphicObject{}, fmt.Errorf("unsupported object type %q", object.Type)
@@ -875,14 +901,15 @@ func (e *Editor) validateCopyStyle(source GraphicObject) error {
 	var colors []*FillColor
 	switch source.Type {
 	case "TextObject":
-		return e.validateCopyStyle(GraphicObject{Type: "PathObject", PathObject: source.TextObject.pathStyle()})
+		path := source.TextObject.pathStyle()
+		return e.validateCopyStyle(GraphicObject{Type: "PathObject", PathObject: &path})
 	case "PathObject":
 		from := source.PathObject
 		alpha, colors = from.Alpha, []*FillColor{from.FillColor, (*FillColor)(from.StrokeColor)}
 		if from.DrawParam != "" {
 			return fmt.Errorf("style source must have resolved draw parameters")
 		}
-		if err := validateEditorStroke(from); err != nil {
+		if err := validateEditorStroke(*from); err != nil {
 			return err
 		}
 	case "ImageObject":

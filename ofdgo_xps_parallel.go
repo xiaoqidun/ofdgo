@@ -367,6 +367,7 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 		workerWG.Add(1)
 		go func() {
 			defer workerWG.Done()
+			var workerScratch xpsTextScratch
 			for task := range jobs {
 				if err := runCtx.Err(); err != nil {
 					task.err = err
@@ -380,6 +381,8 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 					importer:  workerImp,
 					ctx:       runCtx,
 					pageIndex: task.localPage,
+					objects:   make([]GraphicObject, 0, 128),
+					scratch:   &workerScratch,
 				}
 				localWalk := walkOpts
 				if err := workerImp.reader.Walk(runCtx, globalPage, conv.visitor(), &localWalk); err != nil {

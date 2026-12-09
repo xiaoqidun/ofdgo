@@ -564,7 +564,7 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		}
 		converted.Parameters.Parameter = append(converted.Parameters.Parameter, []AnnotationParameter{
 			{Name: "PDF.Popup.Open", Value: strconv.FormatBool(popup.Open)},
-			{Name: "PDF.Popup.Rect", Value: fmt.Sprintf("%g %g %g %g", popup.Rect.XMin, popup.Rect.YMin, popup.Rect.XMax, popup.Rect.YMax)},
+			{Name: "PDF.Popup.Rect", Value: pdfNumbers(popup.Rect.XMin, popup.Rect.YMin, popup.Rect.XMax, popup.Rect.YMax)},
 		}...)
 	}
 	if annotation.Subtype != "Popup" {
@@ -592,7 +592,7 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 			}
 		}
 		region.Fill, region.Stroke, region.Actions = &no, &no, actions
-		converted.Appearance.Objects = append(converted.Appearance.Objects, GraphicObject{Type: "PathObject", PathObject: region})
+		converted.Appearance.Objects = append(converted.Appearance.Objects, GraphicObject{Type: "PathObject", PathObject: &region})
 	}
 	if flags&(2|32) != 0 || invisible {
 		visible := false

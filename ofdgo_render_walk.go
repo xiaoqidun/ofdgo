@@ -474,23 +474,23 @@ func (r *Renderer) walkLayers(layers []Layer, order int, pageOrigin *Matrix, vis
 			}
 			continue
 		}
-		for _, object := range layer.TextObject {
-			if err := r.walkObject(&GraphicObject{Type: "TextObject", TextObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.TextObject {
+			if err := r.walkObject(&GraphicObject{Type: "TextObject", TextObject: &layer.TextObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
-		for _, object := range layer.PathObject {
-			if err := r.walkObject(&GraphicObject{Type: "PathObject", PathObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.PathObject {
+			if err := r.walkObject(&GraphicObject{Type: "PathObject", PathObject: &layer.PathObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
-		for _, object := range layer.ImageObject {
-			if err := r.walkObject(&GraphicObject{Type: "ImageObject", ImageObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.ImageObject {
+			if err := r.walkObject(&GraphicObject{Type: "ImageObject", ImageObject: &layer.ImageObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
-		for _, object := range layer.CompositeObject {
-			if err := r.walkObject(&GraphicObject{Type: "CompositeObject", CompositeObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.CompositeObject {
+			if err := r.walkObject(&GraphicObject{Type: "CompositeObject", CompositeObject: &layer.CompositeObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
@@ -545,7 +545,7 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 		state.Hidden = state.Hidden || object.PathObject.Visible != nil && !*object.PathObject.Visible
 		if !state.Hidden && r.stampBgPending {
 			r.stampBgPending = false
-			if r.isStampWhiteBackgroundRect(object.PathObject, state) {
+			if r.isStampWhiteBackgroundRect(*object.PathObject, state) {
 				return nil
 			}
 		}
@@ -558,7 +558,7 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 		if groups, ok := visitor.(PageGroups); ok && groups.BeginObject(object) {
 			defer groups.EndObject()
 		}
-		return r.walkComposite(object.CompositeObject, state, visitor, references)
+		return r.walkComposite(*object.CompositeObject, state, visitor, references)
 	default:
 		return fmt.Errorf("unsupported graphic object %q", object.Type)
 	}

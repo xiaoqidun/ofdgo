@@ -73,15 +73,18 @@ func (e *Editor) updateCompositeText(node *editorCompositeNode, member Composite
 	if style.Reflow {
 		options = &TextLayout{AutoBidi: true}
 	}
+	if node.object.Type != "TextObject" {
+		return fmt.Errorf("composite text style is not supported")
+	}
 	rewriteOnly := value != nil && options == nil && frame == nil && style.Color == "" && (style.Font == "" || style.Font == member.Object.TextObject.Font) && (style.Size == 0 || style.Size == member.Object.TextObject.Size)
-	if node.object.Type != "TextObject" || !member.Capabilities.ReplaceFont && !(rewriteOnly && member.Capabilities.RewriteText) {
+	if !member.Capabilities.ReplaceFont && !(rewriteOnly && member.Capabilities.RewriteText) {
 		return fmt.Errorf("composite text style is not supported")
 	}
 	object := cloneEditorData(node.object)
 	text := cloneEditorData(member.Object.TextObject)
 	state := node.states[editorObjectID(node.object)]
 	if state.layout == nil && text.layout != nil {
-		x, _, err := e.richPlainOffset(text)
+		x, _, err := e.richPlainOffset(*text)
 		if err != nil {
 			return err
 		}
@@ -96,7 +99,7 @@ func (e *Editor) updateCompositeText(node *editorCompositeNode, member Composite
 			if value != nil {
 				replacement = *value
 			}
-			if err := e.RewriteTextWithFont(&text, replacement, style.Font); err != nil {
+			if err := e.RewriteTextWithFont(text, replacement, style.Font); err != nil {
 				return err
 			}
 		} else {
@@ -110,21 +113,21 @@ func (e *Editor) updateCompositeText(node *editorCompositeNode, member Composite
 		layout = *options
 	}
 	if frame != nil {
-		var err error
 		if !node.boundaryInCTM {
 			text = compositeBoundary(GraphicObject{Type: "TextObject", TextObject: text}, node.parent, true).TextObject
 		}
-		text, err = text.ResizeTextFrame(frame.X, frame.W)
+		resized, err := text.ResizeTextFrame(frame.X, frame.W)
 		if err != nil {
 			return err
 		}
+		text = &resized
 		if !node.boundaryInCTM {
 			text = compositeBoundary(GraphicObject{Type: "TextObject", TextObject: text}, node.parent, false).TextObject
 		}
 		object.TextObject.Boundary, object.TextObject.CTM = text.Boundary, text.CTM
 	}
 	if options == nil && frame == nil && state.layout == nil && (style.Size == 0 || style.Size == text.Size) && content != original {
-		if err := e.RewriteText(&text, content); err != nil {
+		if err := e.RewriteText(text, content); err != nil {
 			return err
 		}
 		object.TextObject.TextCode = text.TextCode
@@ -143,7 +146,7 @@ func (e *Editor) updateCompositeText(node *editorCompositeNode, member Composite
 			}
 			copy(state.origin[:], origin)
 		}
-		if err := e.layoutCompositeText(&text, content, layout, state.origin); err != nil {
+		if err := e.layoutCompositeText(text, content, layout, state.origin); err != nil {
 			return err
 		}
 		object.TextObject.Size, object.TextObject.TextCode = text.Size, text.TextCode
@@ -154,7 +157,7 @@ func (e *Editor) updateCompositeText(node *editorCompositeNode, member Composite
 		state.layout = text.layout
 	}
 	if style.Font != "" && style.Font != object.TextObject.Font {
-		if err := e.prepareText(&text); err != nil {
+		if err := e.prepareText(text); err != nil {
 			return err
 		}
 		object.TextObject.Font = style.Font

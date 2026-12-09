@@ -352,11 +352,12 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 // 入参: out 内容流缓冲区, values 待编码数值
 // 返回: error 非有限数值错误
 func printPDFNumbers(out *bytes.Buffer, values ...float64) error {
+	var buf [64]byte
 	for _, value := range values {
 		if !finite(value) {
 			return fmt.Errorf("invalid print PDF number")
 		}
-		out.WriteString(strconv.FormatFloat(value, 'f', -1, 64))
+		out.Write(strconv.AppendFloat(buf[:0], value, 'f', -1, 64))
 		out.WriteByte(' ')
 	}
 	return nil

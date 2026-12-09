@@ -257,7 +257,7 @@ func colorNeedsContainerTransform(color *FillColor, matrix Matrix) bool {
 // 返回: bool 是否需要复合容器封装
 func objectNeedsContainerTransform(object GraphicObject, matrix Matrix, renderer *Renderer) bool {
 	if object.Type == "ImageObject" {
-		return imageTransformNeedsContainer(object.ImageObject, matrix)
+		return imageTransformNeedsContainer(*object.ImageObject, matrix)
 	}
 	if matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1 {
 		return false
@@ -729,11 +729,13 @@ func (e *Editor) CropImage(page int, id string, box Box) error {
 	if object.Type != "ImageObject" {
 		return fmt.Errorf("object %q is not an image", id)
 	}
-	image := &object.ImageObject
+	image := object.ImageObject
 	if err := cropImageObject(image, box); err != nil {
 		return err
 	}
-	object.state.crop = nil
+	if object.state != nil {
+		object.state.crop = nil
+	}
 	return e.UpdateObject(page, id, object)
 }
 
@@ -750,10 +752,12 @@ func (e *Editor) FitImage(page int, id, mode string) error {
 	if object.Type != "ImageObject" {
 		return fmt.Errorf("object %q is not an image", id)
 	}
-	if err := e.fitImage(&object.ImageObject, mode); err != nil {
+	if err := e.fitImage(object.ImageObject, mode); err != nil {
 		return err
 	}
-	object.state.crop = nil
+	if object.state != nil {
+		object.state.crop = nil
+	}
 	return e.UpdateObject(page, id, object)
 }
 
@@ -843,7 +847,7 @@ func (e *Editor) transformObject(object GraphicObject, dx, dy, scale float64) (G
 		hasDrawParam := false
 		switch object.Type {
 		case "ImageObject":
-			if imageTransformNeedsContainer(object.ImageObject, Matrix{a: scale, d: scale}) {
+			if imageTransformNeedsContainer(*object.ImageObject, Matrix{a: scale, d: scale}) {
 				return e.transformMatrix(object, matrix)
 			}
 		case "PathObject":
@@ -1092,9 +1096,9 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 	if err != nil {
 		return GraphicObject{}, err
 	}
-	resource.states = map[string]editorCompositeState{childID: object.state}
+	resource.states = map[string]editorCompositeState{childID: object.compositeState()}
 	e.resources = append(e.resources, resource)
-	object = GraphicObject{Type: "CompositeObject", CompositeObject: CompositeObject{ID: origID, ResourceID: id, Boundary: editorBoxString(extent)}}
+	object = GraphicObject{Type: "CompositeObject", CompositeObject: &CompositeObject{ID: origID, ResourceID: id, Boundary: editorBoxString(extent)}}
 	return transformEditorMatrixWithExtent(object, matrix, Box{W: extent.W, H: extent.H}), nil
 }
 

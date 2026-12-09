@@ -385,7 +385,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 		RelativeTo:    "Page",
 		CTM:           codecxps.FormatMatrix(ctm),
 		CellContent: PatternContent{
-			Objects: []GraphicObject{{Type: "ImageObject", ImageObject: cellImg}},
+			Objects: []GraphicObject{{Type: "ImageObject", ImageObject: &cellImg}},
 		},
 	}
 	return &FillColor{Pattern: pattern}, false, nil
@@ -487,7 +487,7 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 								if v.Data.FillRule == xpsgo.GeometryEvenOdd {
 									po.Rule = "Even-Odd"
 								}
-								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
+								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: &po})
 							}
 						}
 					}
@@ -568,7 +568,7 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 										po.DashOffset = &off
 									}
 								}
-								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
+								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: &po})
 							}
 						}
 					}

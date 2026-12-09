@@ -115,7 +115,7 @@ func collectObjectReferences(object GraphicObject, used map[string]bool) {
 		clips = object.ImageObject.Clips
 		actions = object.ImageObject.Actions
 	case "CompositeObject":
-		collectCompositeReferences(object.CompositeObject, used)
+		collectCompositeReferences(*object.CompositeObject, used)
 		actions = object.CompositeObject.Actions
 	}
 	collectActionReferences(actions, used)
@@ -126,10 +126,10 @@ func collectObjectReferences(object GraphicObject, used map[string]bool) {
 		for _, area := range clip.Area {
 			used[area.DrawParam] = true
 			for _, path := range area.Path {
-				collectObjectReferences(GraphicObject{Type: "Path", PathObject: path}, used)
+				collectObjectReferences(GraphicObject{Type: "Path", PathObject: &path}, used)
 			}
 			for _, text := range area.Text {
-				collectObjectReferences(GraphicObject{Type: "Text", TextObject: text}, used)
+				collectObjectReferences(GraphicObject{Type: "Text", TextObject: &text}, used)
 			}
 		}
 	}

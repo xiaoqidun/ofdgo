@@ -69,6 +69,22 @@ var ErrSaveConflict = basefile.ErrChanged
 // ErrSaveBusy 表示保存目标已有其他写入事务
 var ErrSaveBusy = basefile.ErrBusy
 
+// outputBufWriterPool 复用256KiB输出缓冲写入器，归还前重置为io.Discard防止滞留底层流引用
+var outputBufWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, 256<<10)
+	},
+}
+
+// ofdXMLPool 复用XML编码器及其内部缓冲区与属性切片
+var ofdXMLPool = sync.Pool{
+	New: func() any {
+		x := &ofdXML{attrs: make(ofdAttrs, 0, 24)}
+		x.ownedBuf.Grow(4096)
+		return x
+	},
+}
+
 // Output 创建完整文档的输出事务，可用于文件或远程存储
 // 实现需支持并发调用Begin，按目标协调并发写入并校验版本冲突
 // Begin失败时由实现释放资源；事务持有ctx，提交前应检查取消状态
@@ -133,15 +149,6 @@ type ofdCountingWriter struct {
 	count  int64
 }
 
-// ofdXMLPool 复用XML编码器及其内部缓冲区与属性切片
-var ofdXMLPool = sync.Pool{
-	New: func() any {
-		x := &ofdXML{attrs: make(ofdAttrs, 0, 24)}
-		x.ownedBuf.Grow(4096)
-		return x
-	},
-}
-
 // ofdXML 使用标准ofd命名空间写出XML
 type ofdXML struct {
 	w          io.Writer
@@ -179,16 +186,57 @@ func NewFileOutput(name string) (Output, error) {
 	return &fileOutput{target: target}, nil
 }
 
+// isMemoryOutputWriter 判断目标输出流剥离计数与取消包装后是否为纯内存或已缓冲写入器
+// 入参: writer 目标输出流
+// 返回: bool 是否无需额外包装256KiB缓冲
+func isMemoryOutputWriter(writer io.Writer) bool {
+	for {
+		switch w := writer.(type) {
+		case *bufio.Writer, *bytes.Buffer:
+			return true
+		case *ofdCountingWriter:
+			writer = w.writer
+		case convertWriter:
+			writer = w.writer
+		case *convertWriter:
+			writer = w.writer
+		default:
+			return writer == io.Discard
+		}
+	}
+}
+
 // wrapBufferedOutput 为非缓冲输出流包装256KiB写入缓冲，降低小块写入系统调用
 // 入参: writer 目标输出流
 // 返回: io.Writer 包装后输出流, *bufio.Writer 需在结束时冲刷的缓冲写入器
 func wrapBufferedOutput(writer io.Writer) (io.Writer, *bufio.Writer) {
-	switch writer.(type) {
-	case *bufio.Writer, *bytes.Buffer:
+	if isMemoryOutputWriter(writer) {
 		return writer, nil
 	}
 	bw := bufio.NewWriterSize(writer, 256<<10)
 	return bw, bw
+}
+
+// acquireBufferedOutput 从对象池借用256KiB输出缓冲写入器，纯内存或已缓冲流直接透传
+// 入参: writer 目标输出流
+// 返回: io.Writer 包装后输出流, *bufio.Writer 待冲刷与归还的缓冲写入器
+func acquireBufferedOutput(writer io.Writer) (io.Writer, *bufio.Writer) {
+	if isMemoryOutputWriter(writer) {
+		return writer, nil
+	}
+	bw := outputBufWriterPool.Get().(*bufio.Writer)
+	bw.Reset(writer)
+	return bw, bw
+}
+
+// releaseBufferedOutput 清除底层流引用并将缓冲写入器归还对象池
+// 入参: bw 待归还缓冲写入器
+func releaseBufferedOutput(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(io.Discard)
+	outputBufWriterPool.Put(bw)
 }
 
 // acquireOFDXML 从对象池借用XML编码器，目标为*bytes.Buffer时直写以消除二次拷贝
@@ -921,17 +969,17 @@ func (x *ofdXML) pageBlock(block PageBlock) {
 		}
 		x.graphicObjects(trimmed, block.PageBlock)
 	} else {
-		for _, obj := range block.TextObject {
-			x.object(GraphicObject{Type: "TextObject", TextObject: obj}, false)
+		for i := range block.TextObject {
+			x.object(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i]}, false)
 		}
-		for _, obj := range block.PathObject {
-			x.object(GraphicObject{Type: "PathObject", PathObject: obj}, false)
+		for i := range block.PathObject {
+			x.object(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i]}, false)
 		}
-		for _, obj := range block.ImageObject {
-			x.object(GraphicObject{Type: "ImageObject", ImageObject: obj}, false)
+		for i := range block.ImageObject {
+			x.object(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i]}, false)
 		}
-		for _, obj := range block.CompositeObject {
-			x.object(GraphicObject{Type: "CompositeObject", CompositeObject: obj}, false)
+		for i := range block.CompositeObject {
+			x.object(GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i]}, false)
 		}
 		for _, child := range block.PageBlock {
 			x.pageBlock(child)
@@ -1791,20 +1839,20 @@ func (x *ofdXML) clips(clips *Clips, ctm string) {
 			}
 			attrs.add("CTM", area.CTM)
 			attrs.add("DrawParam", area.DrawParam)
-			for _, path := range area.Path {
+			for i := range area.Path {
 				if x.err != nil {
 					return
 				}
 				x.start("Area", attrs)
-				x.object(GraphicObject{Type: "Path", PathObject: path}, false)
+				x.object(GraphicObject{Type: "Path", PathObject: &area.Path[i]}, false)
 				x.end("Area")
 			}
-			for _, text := range area.Text {
+			for i := range area.Text {
 				if x.err != nil {
 					return
 				}
 				x.start("Area", attrs)
-				x.object(GraphicObject{Type: "Text", TextObject: text}, false)
+				x.object(GraphicObject{Type: "Text", TextObject: &area.Text[i]}, false)
 				x.end("Area")
 			}
 		}
@@ -2023,17 +2071,17 @@ func (x *ofdXML) pattern(pattern *Pattern) {
 	if len(pattern.CellContent.Objects) != 0 {
 		x.graphicObjects(pattern.CellContent.Objects, pattern.CellContent.PageBlock)
 	} else {
-		for _, obj := range pattern.CellContent.TextObject {
-			x.object(GraphicObject{Type: "TextObject", TextObject: obj}, false)
+		for i := range pattern.CellContent.TextObject {
+			x.object(GraphicObject{Type: "TextObject", TextObject: &pattern.CellContent.TextObject[i]}, false)
 		}
-		for _, obj := range pattern.CellContent.PathObject {
-			x.object(GraphicObject{Type: "PathObject", PathObject: obj}, false)
+		for i := range pattern.CellContent.PathObject {
+			x.object(GraphicObject{Type: "PathObject", PathObject: &pattern.CellContent.PathObject[i]}, false)
 		}
-		for _, obj := range pattern.CellContent.ImageObject {
-			x.object(GraphicObject{Type: "ImageObject", ImageObject: obj}, false)
+		for i := range pattern.CellContent.ImageObject {
+			x.object(GraphicObject{Type: "ImageObject", ImageObject: &pattern.CellContent.ImageObject[i]}, false)
 		}
-		for _, obj := range pattern.CellContent.CompositeObject {
-			x.object(GraphicObject{Type: "CompositeObject", CompositeObject: obj}, false)
+		for i := range pattern.CellContent.CompositeObject {
+			x.object(GraphicObject{Type: "CompositeObject", CompositeObject: &pattern.CellContent.CompositeObject[i]}, false)
 		}
 		x.graphicObjects(nil, pattern.CellContent.PageBlock)
 	}
@@ -2194,6 +2242,7 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 	}()
 	var count int64
 	archive := zip.NewWriter(convertWriter{ctx: ctx, writer: data, count: &count})
+	configureArchive(archive, CompressionOptions{})
 	for _, file := range source.File {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2360,7 +2409,8 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 		return 0, err
 	}
 	output := &ofdCountingWriter{writer: writer}
-	buffered, bw := wrapBufferedOutput(output)
+	buffered, bw := acquireBufferedOutput(output)
+	defer releaseBufferedOutput(bw)
 	archive := zip.NewWriter(buffered)
 	var compOpts CompressionOptions
 	if e.output != nil {
@@ -2393,7 +2443,16 @@ func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
 		if err := e.compressResourceParts(parts, nil, removed); err != nil {
 			return 0, err
 		}
-		pipeline := newZipParallelWriter(e, archive, ctx)
+		partCount := 0
+		var partBytes uint64
+		for name, data := range parts {
+			if removed[cleanPackagePath(name)] {
+				continue
+			}
+			partCount++
+			partBytes += uint64(len(data))
+		}
+		pipeline := newZipParallelWriterWithHint(e, archive, ctx, true, partCount, partBytes, true)
 		defer pipeline.close()
 		for _, name := range slices.Sorted(maps.Keys(parts)) {
 			if removed[cleanPackagePath(name)] {
@@ -3622,7 +3681,7 @@ func (e *Editor) convertedLossyImages() map[string]bool {
 		for i := range objects {
 			switch objects[i].Type {
 			case "ImageObject":
-				markImage(objects[i].ImageObject)
+				markImage(*objects[i].ImageObject)
 			case "TextObject", "Text":
 				markColor(objects[i].TextObject.FillColor)
 				markColor((*FillColor)(objects[i].TextObject.StrokeColor))
@@ -3634,6 +3693,12 @@ func (e *Editor) convertedLossyImages() map[string]bool {
 	}
 	markXML := func(data []byte) {
 		if !bytes.Contains(data, []byte("ImageMask")) {
+			return
+		}
+		if fastMasks, ok := scanImageMasksFast(data); ok {
+			for _, id := range fastMasks {
+				masked[id] = true
+			}
 			return
 		}
 		decoder := xml.NewDecoder(bytes.NewReader(data))
@@ -4052,4 +4117,195 @@ func (e *Editor) usedOwnedTemplates() ([]TemplatePage, map[string]bool) {
 		files[resource.name] = true
 	}
 	return list, files
+}
+
+// scanImageMasksFast 单遍零反射扫描UTF-8 XML中ImageObject的蒙版与关联资源标识，遇特殊编码或异常语法返回false回退标准库
+// 入参: data XML原始字节
+// 返回: []string 需禁止有损处理的规范资源ID列表, bool 是否完成快速扫描
+func scanImageMasksFast(data []byte) ([]string, bool) {
+	if len(data) < 12 {
+		return nil, false
+	}
+	pos := 0
+	if data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return nil, false
+	}
+	s := fastDocScanner{ctx: context.Background(), data: data, pos: pos}
+	var masked []string
+	n := len(data)
+	for s.pos < n {
+		lt := bytes.IndexByte(data[s.pos:], '<')
+		if lt < 0 {
+			break
+		}
+		s.pos += lt
+		if s.pos+1 >= n {
+			return nil, false
+		}
+		next := data[s.pos+1]
+		if next == '!' {
+			if s.pos+4 <= n && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return nil, false
+				}
+				continue
+			}
+			if s.pos+9 <= n && bytes.Equal(data[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(data[s.pos+9:], []byte("]]>"))
+				if idx < 0 {
+					return nil, false
+				}
+				s.pos += 9 + idx + 3
+				continue
+			}
+			return nil, false
+		}
+		if next == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return nil, false
+			}
+			continue
+		}
+		if next == '/' {
+			gt := bytes.IndexByte(data[s.pos+2:], '>')
+			if gt < 0 {
+				return nil, false
+			}
+			s.pos += 2 + gt + 1
+			continue
+		}
+		p := s.pos + 1
+		nameStart := p
+		colon := -1
+		for p < n {
+			c := data[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return nil, false
+				}
+				colon = p
+			}
+			p++
+		}
+		if p == nameStart || p >= n {
+			return nil, false
+		}
+		local := data[nameStart:p]
+		if colon >= 0 {
+			local = data[colon+1 : p]
+		}
+		if len(local) != 11 || string(local) != "ImageObject" {
+			endPos, _, ok := scanXMLTagEnd(data, p)
+			if !ok {
+				return nil, false
+			}
+			s.pos = endPos
+			continue
+		}
+		var resourceID, substitution string
+		hasMask := false
+		for {
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= n {
+				return nil, false
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				if p+1 >= n || data[p+1] != '>' {
+					return nil, false
+				}
+				p += 2
+				break
+			}
+			aStart := p
+			aColon := -1
+			for p < n {
+				c := data[p]
+				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+					break
+				}
+				if c == ':' {
+					aColon = p
+				}
+				p++
+			}
+			aEnd := p
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if aEnd == aStart || p >= n || data[p] != '=' {
+				return nil, false
+			}
+			p++
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= n || (data[p] != '"' && data[p] != '\'') {
+				return nil, false
+			}
+			quote := data[p]
+			p++
+			vStart := p
+			for p < n && data[p] != quote {
+				if data[p] == '<' {
+					return nil, false
+				}
+				p++
+			}
+			if p >= n {
+				return nil, false
+			}
+			val := data[vStart:p]
+			p++
+			aLocal := data[aStart:aEnd]
+			if aColon >= 0 {
+				aLocal = data[aColon+1 : aEnd]
+			}
+			switch string(aLocal) {
+			case "ResourceID":
+				v, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false
+				}
+				resourceID = editorResourceID(v)
+			case "Substitution":
+				v, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false
+				}
+				substitution = editorResourceID(v)
+			case "ImageMask":
+				v, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false
+				}
+				if id := editorResourceID(v); id != "" {
+					masked = append(masked, id)
+					hasMask = true
+				}
+			}
+		}
+		if hasMask {
+			if resourceID != "" {
+				masked = append(masked, resourceID)
+			}
+			if substitution != "" {
+				masked = append(masked, substitution)
+			}
+		}
+		s.pos = p
+	}
+	return masked, true
 }
