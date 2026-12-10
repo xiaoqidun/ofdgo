@@ -1332,7 +1332,7 @@ func (e *Editor) sourceRGBContext(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// repairSourceObjectIDs 按实际节点区分重复对象，只修复没有引用歧义的编号
+// repairSourceObjectIDs 按实际节点修复缺失与重复的对象标识，只修复没有引用歧义的编号
 // 入参: ctx 取消上下文, data 页面原文, root 页面节点
 // 返回: []byte 编辑副本, bool 是否修复, error 错误信息
 func (e *Editor) repairSourceObjectIDs(ctx context.Context, data []byte, root *editorXML) ([]byte, bool, error) {
@@ -1348,7 +1348,7 @@ func (e *Editor) repairSourceObjectIDs(ctx context.Context, data []byte, root *e
 			if !ofdXMLChild(parent.name, node.name) {
 				continue
 			}
-			id := node.attr("ID")
+			id := strings.TrimSpace(node.attr("ID"))
 			if id == "" || seen[id] {
 				switch node.name.Local {
 				case "TextObject", "PathObject", "ImageObject", "CompositeObject":

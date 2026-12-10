@@ -31,14 +31,6 @@ import (
 // archiveParallelMaxBytes 限制单条目并发预压缩的内存上限，超限文件回退主线程流式写出
 const archiveParallelMaxBytes = 32 << 20
 
-// archiveDefaultDeflaterPool 复用默认压缩等级编码器，不保留输出流引用
-var archiveDefaultDeflaterPool = sync.Pool{
-	New: func() any {
-		writer, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-		return writer
-	},
-}
-
 // ArchiveFile 描述已生成的归档文件，不关闭调用方提供的源读取器
 type ArchiveFile struct {
 	Name  string
@@ -58,6 +50,20 @@ type archiveEntryTask struct {
 	data []byte
 	err  error
 	done chan struct{}
+}
+
+// pooledFlateWriteCloser 包装池化压缩器并在关闭时重置归还
+type pooledFlateWriteCloser struct {
+	pool   *sync.Pool
+	writer *flate.Writer
+}
+
+// archiveDefaultDeflaterPool 复用默认压缩等级编码器，不保留输出流引用
+var archiveDefaultDeflaterPool = sync.Pool{
+	New: func() any {
+		writer, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
+		return writer
+	},
 }
 
 // WriteArchive 分块归档文件，保持文件内容，有损选项在此仅提高ZIP压缩等级
@@ -312,12 +318,6 @@ func writeArchiveStream(ctx context.Context, archive *zip.Writer, file ArchiveFi
 		return io.ErrUnexpectedEOF
 	}
 	return nil
-}
-
-// pooledFlateWriteCloser 包装池化压缩器并在关闭时重置归还
-type pooledFlateWriteCloser struct {
-	pool   *sync.Pool
-	writer *flate.Writer
 }
 
 // Write 写入待压缩字节

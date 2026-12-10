@@ -1215,6 +1215,7 @@ export function createPageView(context) {
 						current.view = current.view || !!options.view;
 						current.refresh = current.refresh || !!options.refresh;
 						current.upgrade = current.upgrade || !!options.upgrade;
+						if (options.selection) current.selection = options.selection;
 						pageView.schedulePageRender();
 						return current.promise;
 					}
@@ -1235,6 +1236,7 @@ export function createPageView(context) {
 				}
 				current.priority = Math.min(current.priority, priority);
 				current.view = current.view || !!options.view;
+				if (options.selection) current.selection = options.selection;
 				return current.promise;
 			}
 			let resolve;
@@ -1245,6 +1247,7 @@ export function createPageView(context) {
 			});
 			const task = {
 				key, index, openSeq, priority, view: !!options.view, preview, refresh: !!options.refresh, upgrade: !!options.upgrade,
+				selection: options.selection || null,
 				editing: !!state.editing, renderDPI: 0, dispatched: false, canceled: false, requestID: 0, controller: null, resolve, reject, promise,
 			};
 			state.pageInFlight.set(key, task);
@@ -1360,7 +1363,7 @@ export function createPageView(context) {
 							task.resolve(null);
 							continue;
 						}
-						if (state.editing && !task.preview) await context.loadEditorMembers(tab, page, task.index);
+						if (state.editing && !task.preview) await context.loadEditorMembers(tab, page, task.index, task.selection);
 						if (staleTask()) {
 							task.resolve(null);
 							continue;

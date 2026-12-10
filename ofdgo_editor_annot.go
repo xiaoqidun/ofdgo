@@ -480,7 +480,7 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 				return err
 			}
 			bounds := matrix.TransformBox(box)
-			if len(members) > 0 {
+			if !matrixAxisAligned(matrix) && len(members) > 0 {
 				var pts []Point
 				allTight := true
 				for _, m := range members {
@@ -506,16 +506,8 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 							break
 						}
 					}
-					intrinsic, _ := objectClippedByBoundary(m.object, parentMat, renderer, layerDP, unitExtent)
-					tb := tightTransformedBounds(m.object, mb, mCTM, parentMat, intrinsic)
-					if m.object.Type == "PathObject" && m.object.PathObject != nil {
-						if pad := annotationPathStrokePad(renderer, m, parentMat.Multiply(mCTM)); pad > 0 {
-							tb.X -= pad
-							tb.Y -= pad
-							tb.W += 2 * pad
-							tb.H += 2 * pad
-						}
-					}
+					intrinsic, clipped, _ := objectIntrinsicBounds(m.object, parentMat, renderer, layerDP, unitExtent)
+					tb := tightTransformedBoundsResolved(m.object, mb, mCTM, parentMat, intrinsic, true, clipped)
 					pts = append(pts, Point{tb.X, tb.Y}, Point{tb.X + tb.W, tb.Y + tb.H})
 				}
 				if allTight && len(pts) > 0 {
@@ -852,68 +844,6 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		})
 	}
 	return commit(e)
-}
-
-// annotationPathStrokePad 计算注解外观中描边路径在变换后的外扩边距，避免强交集裁切粗描边
-// 入参: renderer 页面渲染器, m 注解成员节点, totalMat 路径到页面的复合变换矩阵
-// 返回: float64 描边外扩毫米值
-func annotationPathStrokePad(renderer *Renderer, m *editorCompositeNode, totalMat Matrix) float64 {
-	p := m.object.PathObject
-	if p == nil || (p.Stroke != nil && !*p.Stroke) {
-		return 0
-	}
-	var merged *DrawParam
-	if renderer != nil {
-		for _, id := range m.drawParams {
-			merged = renderer.drawParamDefaults(id, merged)
-		}
-		merged = renderer.drawParamDefaults(p.DrawParam, merged)
-	}
-	lw := defaultPathLineWidth
-	joinStyle, capStyle := p.Join, p.Cap
-	miterLimit := defaultMiterLimit
-	miterSet := false
-	if merged != nil {
-		if merged.LineWidthSet || merged.LineWidth > 0 {
-			lw = merged.LineWidth
-		}
-		if joinStyle == "" {
-			joinStyle = merged.Join
-		}
-		if capStyle == "" {
-			capStyle = merged.Cap
-		}
-		if merged.MiterLimitSet || merged.MiterLimit > 0 {
-			miterLimit, miterSet = merged.MiterLimit, true
-		}
-	}
-	if p.LineWidthSet || p.LineWidth > 0 {
-		lw = p.LineWidth
-	}
-	if p.MiterLimitSet || p.MiterLimit > 0 {
-		miterLimit, miterSet = p.MiterLimit, true
-	}
-	if lw <= 0 {
-		return 0
-	}
-	scale := math.Max(math.Hypot(totalMat.a, totalMat.b), math.Hypot(totalMat.c, totalMat.d))
-	if finite(scale) && scale > 0 {
-		lw *= scale
-	}
-	pad := lw * 0.5
-	if strings.EqualFold(capStyle, "Square") {
-		pad = math.Max(pad, lw*0.5*math.Sqrt2)
-	}
-	if joinStyle == "" || strings.EqualFold(joinStyle, "Miter") {
-		if !miterSet || !finite(miterLimit) || miterLimit < 1 {
-			miterLimit = defaultMiterLimit
-		}
-		pad = math.Max(pad, lw*0.5*miterLimit)
-	}
-	if !finite(pad) || pad <= 0 {
-		return 0
-	}
-	return pad
 }
 
 // clipAnnotationToBox 将部分越界注解的外观边界裁交至目标矩形并同步平移外观成员坐标

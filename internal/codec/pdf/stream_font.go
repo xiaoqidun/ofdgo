@@ -47,18 +47,6 @@ type FontSource struct {
 	reverseCmap map[uint16]rune
 }
 
-// ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
-// 返回: map[uint16]rune 反向映射表
-func (s *FontSource) ReverseCmap() map[uint16]rune {
-	if s == nil || s.SFNT == nil {
-		return nil
-	}
-	s.reverseOnce.Do(func() {
-		s.reverseCmap = basefont.ReverseCmap(s.SFNT.Tables["cmap"])
-	})
-	return s.reverseCmap
-}
-
 // glyphSubsetter 维护源字形编号到连续子集CID的单调双向映射
 type glyphSubsetter struct {
 	index map[uint16]uint16
@@ -108,6 +96,18 @@ type compiledFont struct {
 	subsetTag        string
 	baseFontName     string
 	err              error
+}
+
+// ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
+// 返回: map[uint16]rune 反向映射表
+func (s *FontSource) ReverseCmap() map[uint16]rune {
+	if s == nil || s.SFNT == nil {
+		return nil
+	}
+	s.reverseOnce.Do(func() {
+		s.reverseCmap = basefont.ReverseCmap(s.SFNT.Tables["cmap"])
+	})
+	return s.reverseCmap
 }
 
 // NewFontSource 从只读SFNT字体字节解析并构造PDF输出字体来源

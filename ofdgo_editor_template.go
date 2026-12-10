@@ -72,7 +72,14 @@ func validEditorTemplateOrder(value string) bool {
 // 入参: reader 当前阅读器, id 模板标识
 // 返回: TemplatePage 定义副本, error 文档或标识错误
 func editorTemplateDefinition(reader *Reader, id string) (TemplatePage, error) {
-	doc, err := reader.docInternal()
+	return editorTemplateDefinitionContext(context.Background(), reader, id)
+}
+
+// editorTemplateDefinitionContext 按Context取消查找当前阅读器中的唯一模板定义，拒绝缺失及歧义标识
+// 入参: ctx 取消Context, reader 当前阅读器, id 模板标识
+// 返回: TemplatePage 定义副本, error 文档、标识或取消错误
+func editorTemplateDefinitionContext(ctx context.Context, reader *Reader, id string) (TemplatePage, error) {
+	doc, err := reader.docContext(ctx)
 	if err != nil {
 		return TemplatePage{}, err
 	}
@@ -683,11 +690,13 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 		}
 		var patches []editorXMLPatch
 		retiredPaths := make(map[string]bool)
+		var retiredIDs []string
 		for _, node := range editorStructureChildren(common, "TemplatePage") {
 			key := editorResourceID(node.attr("ID"))
 			if !candidates[key] || referenced[key] {
 				continue
 			}
+			retiredIDs = append(retiredIDs, key)
 			patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
 			if tpl, ok := tplByID[key]; ok {
 				tplPath := cleanPackagePath(r.ResPath(tpl.BaseLoc))
@@ -721,9 +730,16 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 			}
 			maps.Copy(nextSource.retiredAttachments, retiredPaths)
 			nextSource.mayShrinkResources = true
-			return e.commitAnnotationPartsContext(ctx, &nextSource, map[string][]byte{r.documentRoot: nextDoc})
+			if err := e.commitAnnotationPartsContext(ctx, &nextSource, map[string][]byte{r.documentRoot: nextDoc}); err != nil {
+				return err
+			}
+		} else if err := e.commitLayerTemplateParts(r, map[string][]byte{r.documentRoot: nextDoc}); err != nil {
+			return err
 		}
-		return e.commitLayerTemplateParts(r, map[string][]byte{r.documentRoot: nextDoc})
+		for _, id := range retiredIDs {
+			e.clearTemplateState(id)
+		}
+		return nil
 	})
 }
 

@@ -45,6 +45,34 @@ type VisualSealOptions struct {
 	FontData []byte  `json:"-"`
 }
 
+// whiteBgEntry 保存单个最小通道亮度值对应的去白底查找表项
+type whiteBgEntry struct {
+	factor   float64
+	inv      float64
+	bg       float64
+	alpha255 uint8
+	kind     uint8
+}
+
+// defaultWhiteBgTable与defaultWhiteBgChan为默认阈值225预建精确去白底查找表
+var (
+	defaultWhiteBgTable [256]whiteBgEntry
+	defaultWhiteBgChan  [65][256]uint8
+)
+
+// init 预计算默认阈值225的去白底平滑过渡与通道反混合表
+func init() {
+	buildWhiteBgTable(225, &defaultWhiteBgTable)
+	for minC := 161; minC <= 224; minC++ {
+		e := defaultWhiteBgTable[minC]
+		idx := minC - 161
+		for ch := 0; ch < 256; ch++ {
+			v := math.Max(0, math.Min(255, (float64(ch)-e.bg)*e.inv))
+			defaultWhiteBgChan[idx][ch] = uint8(math.Round(v))
+		}
+	}
+}
+
 // GenerateVisualSeal 使用gfxgo高精度抗锯齿渲染圆形公章、椭圆财务章、方形私章或业务图章并返回透明PNG字节
 // 入参: options 印章样式与文字配置
 // 返回: []byte 透明底高清PNG字节, error 参数或渲染错误
@@ -144,34 +172,6 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-// whiteBgEntry 保存单个最小通道亮度值对应的去白底查找表项
-type whiteBgEntry struct {
-	factor   float64
-	inv      float64
-	bg       float64
-	alpha255 uint8
-	kind     uint8
-}
-
-// defaultWhiteBgTable与defaultWhiteBgChan为默认阈值225预建精确去白底查找表
-var (
-	defaultWhiteBgTable [256]whiteBgEntry
-	defaultWhiteBgChan  [65][256]uint8
-)
-
-// init 预计算默认阈值225的去白底平滑过渡与通道反混合表
-func init() {
-	buildWhiteBgTable(225, &defaultWhiteBgTable)
-	for minC := 161; minC <= 224; minC++ {
-		e := defaultWhiteBgTable[minC]
-		idx := minC - 161
-		for ch := 0; ch < 256; ch++ {
-			v := math.Max(0, math.Min(255, (float64(ch)-e.bg)*e.inv))
-			defaultWhiteBgChan[idx][ch] = uint8(math.Round(v))
-		}
-	}
 }
 
 // buildWhiteBgTable 按指定白色阈值构造256项精确去白底参数查找表

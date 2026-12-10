@@ -1011,22 +1011,35 @@ func editorXMLStripInheritedNamespaces(data []byte, parent *editorXML) ([]byte, 
 	if _, exists := inherited["xmlns"]; !exists {
 		inherited["xmlns"] = ""
 	}
-	root, err := parseEditorXML(data)
-	if err != nil {
-		return nil, err
+	d := xml.NewDecoder(bytes.NewReader(data))
+	var rootStart xml.StartElement
+	start, open := -1, -1
+	for {
+		offset := int(d.InputOffset())
+		token, err := d.RawToken()
+		if err == io.EOF {
+			return data, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if se, ok := token.(xml.StartElement); ok {
+			start, open = offset, int(d.InputOffset())
+			rootStart = se
+			break
+		}
 	}
-	d := xml.NewDecoder(bytes.NewReader(data[root.start:root.open]))
-	token, err := d.RawToken()
-	if err != nil {
-		return nil, err
-	}
-	start, ok := token.(xml.StartElement)
-	if !ok {
+	if start < 0 || open <= start || open > len(data) {
 		return data, nil
 	}
-	kept := make([]xml.Attr, 0, len(start.Attr))
+	rel := bytes.IndexByte(data[start:open], '<')
+	if rel < 0 {
+		return data, nil
+	}
+	start += rel
+	kept := make([]xml.Attr, 0, len(rootStart.Attr))
 	stripped := false
-	for _, attr := range start.Attr {
+	for _, attr := range rootStart.Attr {
 		key := ""
 		if attr.Name.Space == "xmlns" {
 			key = "xmlns:" + attr.Name.Local
@@ -1045,9 +1058,9 @@ func editorXMLStripInheritedNamespaces(data []byte, parent *editorXML) ([]byte, 
 		return data, nil
 	}
 	var openTag bytes.Buffer
-	name := start.Name.Local
-	if start.Name.Space != "" {
-		name = start.Name.Space + ":" + name
+	name := rootStart.Name.Local
+	if rootStart.Name.Space != "" {
+		name = rootStart.Name.Space + ":" + name
 	}
 	openTag.WriteByte('<')
 	openTag.WriteString(name)
@@ -1062,12 +1075,12 @@ func editorXMLStripInheritedNamespaces(data []byte, parent *editorXML) ([]byte, 
 		_ = xml.EscapeText(&openTag, []byte(attr.Value))
 		openTag.WriteByte('"')
 	}
-	if root.open == root.end {
+	if open >= start+2 && data[open-2] == '/' {
 		openTag.WriteString("/>")
 	} else {
 		openTag.WriteByte('>')
 	}
-	return editorPatchXML(data, []editorXMLPatch{{root.start, root.open, openTag.Bytes()}}), nil
+	return editorPatchXML(data, []editorXMLPatch{{start, open, openTag.Bytes()}}), nil
 }
 
 // child 查找OFD直接子节点

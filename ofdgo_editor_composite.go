@@ -81,6 +81,7 @@ type editorCompositeNode struct {
 	states          map[string]editorCompositeState
 	inheritedStates map[string]editorCompositeState
 	remaps          []map[string]string
+	assignID        string
 }
 
 // editorCompositeState 保存内部对象的会话排版及可还原裁剪，不写入OFD
@@ -320,13 +321,30 @@ func collectCompositeReferences(composite CompositeObject, used map[string]bool)
 // 入参: page 页面索引, path 复合对象路径
 // 返回: []CompositeMember 按绘制顺序排列的成员, error 错误信息
 func (e *Editor) CompositeObjects(page int, path ObjectPath) ([]CompositeMember, error) {
-	defer e.bindPageIndex(page)()
-	reader, renderer, _, members, err := e.compositeScope(page, path)
+	return e.CompositeObjectsContext(context.Background(), page, path)
+}
+
+// CompositeObjectsContext 按Context取消枚举复合对象的直接可绘制成员，资源引用层不占用路径层级
+// 入参: ctx 取消Context，nil使用后台Context, page 页面索引, path 复合对象路径
+// 返回: []CompositeMember 按绘制顺序排列的成员, error 路径、度量或取消错误
+func (e *Editor) CompositeObjectsContext(ctx context.Context, page int, path ObjectPath) ([]CompositeMember, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	restore, err := e.bindPageIndexContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
-	return e.measureCompositeMembers(renderer, members)
+	defer restore()
+	_, renderer, _, members, cleanup, err := e.compositeScopeContext(ctx, page, path)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	return e.measureCompositeMembersContext(ctx, renderer, members)
 }
 
 // CompositeObject 读取指定内部成员，仅度量该成员并保留完整容器位置
@@ -345,11 +363,11 @@ func (e *Editor) CompositeObject(page int, path ObjectPath, index int) (Composit
 // 返回: []CompositeMember 独立成员快照, error 错误信息
 func (e *Editor) CompositeObjectsAt(page int, path ObjectPath, indexes []int) ([]CompositeMember, error) {
 	defer e.bindPageIndex(page)()
-	reader, renderer, _, nodes, err := e.compositeScope(page, path)
+	_, renderer, _, nodes, cleanup, err := e.compositeScopeContext(context.Background(), page, path)
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
+	defer cleanup()
 	return e.measureCompositeSelection(renderer, nodes, indexes)
 }
 
@@ -655,23 +673,58 @@ func (e *Editor) measureCompositeSelection(renderer *Renderer, nodes []*editorCo
 	return members, nil
 }
 
-// compositeScope 加载所需的复合路径及直接成员，不展开无关子树
+// compositeScope 加载所需的复合路径及直接成员，返回可独立关闭的预览阅读器，不展开无关子树
 // 入参: page 页面索引, path 复合对象路径
 // 返回: *Reader 预览读取器, *Renderer 度量器, *editorCompositeNode 顶层节点, []*editorCompositeNode 成员, error 错误信息
 func (e *Editor) compositeScope(page int, path ObjectPath) (*Reader, *Renderer, *editorCompositeNode, []*editorCompositeNode, error) {
-	defer e.bindPageIndex(page)()
+	reader, renderer, root, members, _, err := e.compositeScopeContext(context.Background(), page, path)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if e.source != nil && reader == e.source.reader {
+		safe := cloneEditorReader(reader)
+		if renderer != nil {
+			renderer.reader = safe
+		}
+		reader = safe
+	}
+	return reader, renderer, root, members, nil
+}
+
+// compositeScopeContext 按Context取消加载所需的复合路径及直接成员，满足只读条件时复用源Reader
+// 入参: ctx 取消Context, page 页面索引, path 复合对象路径
+// 返回: *Reader 预览读取器, *Renderer 度量器, *editorCompositeNode 顶层节点, []*editorCompositeNode 成员, func() 清理函数, error 错误信息
+func (e *Editor) compositeScopeContext(ctx context.Context, page int, path ObjectPath) (*Reader, *Renderer, *editorCompositeNode, []*editorCompositeNode, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	restore, err := e.bindPageIndexContext(ctx, page)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	defer restore()
 	if path.Signature != "" {
-		return nil, nil, nil, nil, fmt.Errorf("signature appearances have no editable children")
+		return nil, nil, nil, nil, nil, fmt.Errorf("signature appearances have no editable children")
 	}
 	if path.Template != "" {
-		return e.templateScope(page, path)
+		return e.templateScopeContext(ctx, page, path)
 	}
 	if path.Annotation != "" {
-		return e.annotationScope(page, path)
+		reader, renderer, root, members, err := e.annotationScope(page, path)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		if renderer != nil {
+			renderer.pageContext = ctx
+		}
+		return reader, renderer, root, members, func() { _ = reader.Close() }, nil
 	}
 	layer, index, err := e.findObject(page, path.ID)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	object := layer.Objects[index]
 	origin := e.objectOrigin(path.ID)
@@ -685,32 +738,43 @@ func (e *Editor) compositeScope(page int, path ObjectPath) (*Reader, *Renderer, 
 		}
 	}
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	root, err := newEditorCompositeNode(data)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	root.node.parent = &editorXML{name: xml.Name{Local: "Layer"}, attrs: []xml.Attr{{Name: xml.Name{Local: "ID"}, Value: layer.ID}, {Name: xml.Name{Local: "DrawParam"}, Value: layer.DrawParam}}, parent: &editorXML{name: xml.Name{Local: "Content"}}}
 	root.pageID = e.pages[page].ID
 	if object.Type == "CompositeObject" {
 		root.setStates(object.CompositeObject.states)
 	}
-	reader, err := e.reader(nil)
-	if err != nil {
-		return nil, nil, nil, nil, err
+	var reader *Reader
+	cleanup := func() {}
+	if e.canReuseSourceReader() {
+		reader = e.source.reader
+	} else {
+		reader, err = e.readerContext(ctx, nil)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		cleanup = func() { _ = reader.Close() }
 	}
-	content, err := reader.PageContentByIndex(page)
+	content, err := reader.PageContentByIndexContext(ctx, page)
 	if err != nil {
-		reader.Close()
-		return nil, nil, nil, nil, err
+		cleanup()
+		return nil, nil, nil, nil, nil, err
 	}
 	renderer := e.newRenderer(reader)
+	renderer.pageContext = ctx
 	renderer.bindPageResources(content)
 	root.parent, root.visible, root.defaults = IdentityMatrix(), true, renderer.drawParamDefaults(layer.DrawParam, nil)
 	root.drawParams = []string{layer.DrawParam}
 	scope := root
 	for depth := 0; ; depth++ {
+		if err = ctx.Err(); err != nil {
+			break
+		}
 		var members []*editorCompositeNode
 		members, err = e.compositeMembers(scope, reader, renderer, make(map[string]bool))
 		if err != nil {
@@ -720,7 +784,7 @@ func (e *Editor) compositeScope(page int, path ObjectPath) (*Reader, *Renderer, 
 			for i, member := range members {
 				member.index = i
 			}
-			return reader, renderer, root, members, nil
+			return reader, renderer, root, members, cleanup, nil
 		}
 		i := path.Children[depth]
 		if i < 0 || i >= len(members) {
@@ -729,8 +793,8 @@ func (e *Editor) compositeScope(page int, path ObjectPath) (*Reader, *Renderer, 
 		}
 		scope = members[i]
 	}
-	reader.Close()
-	return nil, nil, nil, nil, err
+	cleanup()
+	return nil, nil, nil, nil, nil, err
 }
 
 // compositeMembers 展开当前复合实例的资源引用与直接绘制成员
@@ -905,8 +969,26 @@ func (e *Editor) compositeMembers(n *editorCompositeNode, reader *Reader, render
 // 入参: renderer 渲染器, nodes 成员
 // 返回: []CompositeMember 独立快照及操作能力, error 度量错误
 func (e *Editor) measureCompositeMembers(renderer *Renderer, nodes []*editorCompositeNode) ([]CompositeMember, error) {
+	return e.measureCompositeMembersContext(context.Background(), renderer, nodes)
+}
+
+// measureCompositeMembersContext 按Context取消与父变换、裁剪和继承样式度量成员
+// 入参: ctx 取消Context, renderer 渲染器, nodes 成员
+// 返回: []CompositeMember 独立快照及操作能力, error 度量或取消错误
+func (e *Editor) measureCompositeMembersContext(ctx context.Context, renderer *Renderer, nodes []*editorCompositeNode) ([]CompositeMember, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if renderer != nil {
-		defer e.bindParsedScope(renderer.pageResources)()
+		prevCtx := renderer.pageContext
+		renderer.pageContext = ctx
+		defer func() { renderer.pageContext = prevCtx }()
+		prevScope := e.pageScope
+		e.pageScope = renderer.pageResources
+		defer func() { e.pageScope = prevScope }()
 	}
 	result := make([]CompositeMember, len(nodes))
 	positions := make(map[*editorXML]ObjectPosition)
@@ -922,6 +1004,9 @@ func (e *Editor) measureCompositeMembers(renderer *Renderer, nodes []*editorComp
 		positions[parent] = position
 	}
 	for i, node := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var bounds ObjectMeasurement
 		object := node.object
 		switch object.Type {
@@ -1152,13 +1237,15 @@ func (e *Editor) restoreResources(state editorResourceRollback) {
 // 返回: error 错误信息
 func (e *Editor) editCompositeScope(page int, path ObjectPath, edit func(*Renderer, *editorCompositeNode, []*editorCompositeNode) error) (err error) {
 	defer e.bindPageIndex(page)()
-	reader, renderer, root, nodes, err := e.compositeScope(page, path)
+	_, renderer, root, nodes, cleanup, err := e.compositeScopeContext(context.Background(), page, path)
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
-	if path.Template != "" && renderer != nil && len(renderer.pageResources) > 0 {
-		defer e.bindParsedScope(renderer.pageResources)()
+	defer cleanup()
+	if path.Template != "" && renderer != nil {
+		prevScope := e.pageScope
+		e.pageScope = renderer.pageResources
+		defer func() { e.pageScope = prevScope }()
 	}
 	rollback := e.snapshotResources()
 	defer func() {
@@ -1182,7 +1269,7 @@ func (e *Editor) editCompositeScope(page int, path ObjectPath, edit func(*Render
 		return err
 	}
 	if path.Template != "" {
-		return e.remapStructureObjects(page, root.remaps, func() error {
+		return e.remapTemplateStructureObjects(page, path.Template, root.remaps, func() error {
 			return e.writeTemplateScope(page, path.Template, data, root.states)
 		})
 	}
@@ -1340,6 +1427,18 @@ func (e *Editor) writeCompositeNode(node *editorCompositeNode) ([]byte, bool, er
 			}
 			changed = true
 		}
+	}
+	if node.assignID != "" {
+		parsed, err := parseEditorXML(data)
+		if err != nil {
+			return nil, false, err
+		}
+		patch, err := editorXMLAttributePatch(data, parsed, "ID", node.assignID)
+		if err != nil {
+			return nil, false, err
+		}
+		data = editorPatchXML(data, []editorXMLPatch{patch})
+		changed = true
 	}
 	return data, changed, nil
 }

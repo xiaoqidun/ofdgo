@@ -66,6 +66,7 @@ func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int
 				if hasRich {
 					ed.collectCompositeXMLIDs(node.node, removed, visiting, skipRes)
 				}
+				removeCompositeStates(node.owner.states, node.node)
 				node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
 			}
 			return nil
@@ -81,7 +82,7 @@ func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int
 		if len(removed) == 0 {
 			return nil
 		}
-		return e.cleanupRichTextMetadata(page, slices.Collect(maps.Keys(removed)))
+		return e.cleanupCompositeRichTextMetadata(page, path, slices.Collect(maps.Keys(removed)))
 	})
 }
 

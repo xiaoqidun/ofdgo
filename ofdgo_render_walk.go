@@ -372,14 +372,15 @@ func (r *Renderer) WalkObjectContext(ctx context.Context, object *GraphicObject,
 // 返回: error 遍历或访问器错误
 func (r *Renderer) walkTemplatePage(templateID string, template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix, visitor PageVisitor) error {
 	grouped := false
-	if group, ok := visitor.(pageWalkTemplateGroup); ok && !r.renderingTemplate {
-		grouped = group.beginTemplateObjects(templateID)
+	if group, ok := visitor.(pageWalkTemplateGroup); ok && !r.renderingTemplate && group.beginTemplateObjects(templateID) {
+		grouped = true
+		defer group.endTemplateObjects()
 	}
-	if grouped {
-		defer visitor.(pageWalkTemplateGroup).endTemplateObjects()
-	} else if suppressor, ok := visitor.(pageWalkObjectSuppressor); ok {
-		suppressor.beginSuppressObjects()
-		defer suppressor.endSuppressObjects()
+	if !grouped {
+		if suppressor, ok := visitor.(pageWalkObjectSuppressor); ok {
+			suppressor.beginSuppressObjects()
+			defer suppressor.endSuppressObjects()
+		}
 	}
 	if hook, ok := visitor.(pageWalkTemplateRenderer); ok {
 		handled, err := hook.renderTemplatePage(template, offsetX, offsetY, pageOrigin)

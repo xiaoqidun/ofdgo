@@ -3152,6 +3152,7 @@ func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResou
 						return nil, nil, nil, nil, nil, err
 					}
 					collectObjectReferences(object, used)
+					e.collectInlineCompositeReferences(object, used)
 				}
 			}
 			continue
@@ -3227,14 +3228,17 @@ func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResou
 				}
 				before, exists := original[editorObjectID(object)]
 				collectObjectReferences(object, used)
+				e.collectInlineCompositeReferences(object, used)
 				origin := e.objectOrigin(editorObjectID(object))
-				if e.source != nil && (!exists || !reflect.DeepEqual(before, object)) {
+				inlineModified := object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.ResourceID == "" && origin != nil && origin.page == nil
+				if e.source != nil && (!exists || inlineModified || !reflect.DeepEqual(before, object)) {
 					resList, locErr := getLocalRes()
 					if locErr != nil {
 						return nil, nil, nil, nil, nil, locErr
 					}
 					refs := make(map[string]bool)
 					collectObjectReferences(object, refs)
+					e.collectInlineCompositeReferences(object, refs)
 					normalizeResourceReferences(refs)
 					for ref := range refs {
 						if !slices.ContainsFunc(resList, func(parsed *parsedRes) bool { return parsedHasResource(parsed, ref, "") }) {

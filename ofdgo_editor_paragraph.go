@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"slices"
@@ -195,7 +196,11 @@ func (e *Editor) DetectTextParagraph(page int, seed ObjectPath) (TextParagraph, 
 // 入参: page 页面索引, seed 种子路径, excluded 已归属其他段落的顶层对象标识集合
 // 返回: TextParagraph 探测到的段落信息, error 路径或对象错误
 func (e *Editor) detectTextParagraph(page int, seed ObjectPath, excluded map[string]bool) (TextParagraph, error) {
-	defer e.bindPageIndex(page)()
+	restore, err := e.bindObjectPathScope(context.Background(), page, seed)
+	if err != nil {
+		return TextParagraph{}, err
+	}
+	defer restore()
 	kinds := 0
 	if seed.ID != "" {
 		kinds++
@@ -309,11 +314,16 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 	var obstacles []paragraphObstacle
 	seedPos := -1
 	if root != nil {
-		reader, renderer, _, nodes, err := e.compositeScope(page, *root)
+		_, renderer, _, nodes, cleanup, err := e.compositeScopeContext(context.Background(), page, *root)
 		if err != nil {
 			return nil, nil, -1, err
 		}
-		defer reader.Close()
+		defer cleanup()
+		if root.Template != "" && renderer != nil {
+			prevScope := e.pageScope
+			e.pageScope = renderer.pageResources
+			defer func() { e.pageScope = prevScope }()
+		}
 		if seedIdx < 0 || seedIdx >= len(nodes) {
 			return nil, nil, -1, fmt.Errorf("composite seed index %d out of range", seedIdx)
 		}

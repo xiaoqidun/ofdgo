@@ -3454,7 +3454,6 @@ function snapshotEditorItem(item) {
 		type: item.type,
 		order: item.order,
 		scoped: Boolean(item.scoped),
-		template: item.template,
 		container: item.container,
 		parent: item.parent,
 		richText: Boolean(item.richText),
@@ -6199,7 +6198,7 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 				}
 			}
 		}
-		const data = await callWASM("ofdgoEditorFont", item.font, !canEditObject(item, "layoutKnown"));
+		const data = await callWASM("ofdgoEditorFont", item.font, !canEditObject(item, "layoutKnown"), item.index, item.id);
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 		const face = new FontFace(`ofdgo-edit-${item.font}`, data.bytes, fontFaceStyle(data.bytes));
 		await face.load();
@@ -6252,9 +6251,9 @@ function changeAnnotations(item, action, ...args) {
 	return changeDocument("ofdgoChangeAnnotations", { ...item, id: item.items ? item.id : [item.id] }, action, ...args);
 }
 
-async function loadEditorMembers(tab, page, index) {
+async function loadEditorMembers(tab, page, index, selection = canvasEditor.pendingSelection) {
 	const state = tab.state, openSeq = state.openSeq;
-	const pending = canvasEditor.pendingSelection;
+	const pending = selection || canvasEditor.pendingSelection;
 	const ids = (pending?.index === index ? pending.ids || [] : canvasEditor.items().filter(item => item.index === index).map(item => item.id)).filter(id => typeof id === "string" && id);
 	page.members ||= new Map();
 	const paths = new Set();
@@ -6576,7 +6575,7 @@ async function validateRichText(item, model, width, fonts = []) {
 			const id = error.missingGlyphs?.fontID;
 			if (!id || attempted.has(id) || prepared.some(font => font.key === id) || tab.closed || wasmSeq !== state.wasmSeq || openSeq !== state.openSeq) throw error;
 			attempted.add(id);
-			const original = (await callWASM("ofdgoEditorFont", id)).bytes;
+			const original = (await callWASM("ofdgoEditorFont", id, false, item.index, item.draft || item.paragraphIDs ? "" : item.id)).bytes;
 			const [source] = await callWASM("ofdgoFontFaces", original);
 			if (!source?.postscriptName || !source.familyKey) throw error;
 			await fontManager.loadFaces(data => callWASM("ofdgoFontFaces", data));
@@ -7062,6 +7061,8 @@ async function insertObject(event) {
 	}
 	const before = editorLocation(), revision = state.editorInfo.revision;
 	const originalDocument = state.doc;
+	const previous = originalDocument.pages?.[state.pageIndex];
+	const scrollLeft = el.viewerPanel.scrollLeft, scrollTop = el.viewerPanel.scrollTop;
 	const file = el.insertImage.files[0], fit = el.insertFit.value;
 	const index = item?.index ?? state.pageIndex;
 	const page = state.doc.pages[index];
@@ -7111,9 +7112,23 @@ async function insertObject(event) {
 		state.selectObjects = true;
 		pageView.setPan(false);
 		const oldPage = originalDocument.pages?.[index], newPage = doc.pages?.[index];
-		const inPlace = !doc.resynchronized && Boolean(oldPage && newPage && oldPage.id === newPage.id && oldPage.width === newPage.width && oldPage.height === newPage.height && pageView.pageShell(index));
+		const multiPageAllChanged = Boolean(doc.changes?.all) && doc.pageCount > 1;
+		const inPlace = !multiPageAllChanged && !doc.resynchronized && Boolean(oldPage && newPage && oldPage.id === newPage.id && oldPage.width === newPage.width && oldPage.height === newPage.height && pageView.pageShell(index));
 		if (inPlace) {
 			await refreshEditorPage(doc, index, openSeq, false, { inPlace: true });
+		} else if (multiPageAllChanged) {
+			openSeq = advanceDocumentSequence(true);
+			const samePage = previous ? pageIndexByID(doc.pages, previous.id) : -1;
+			const targetPage = samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage;
+			const target = doc.pages[targetPage];
+			const keepScroll = Boolean(previous && target && target.id === previous.id && targetPage === state.pageIndex
+				&& target.width === previous.width && target.height === previous.height);
+			const selection = item
+				? { index: item.index, ids: doc.selectedIDs?.length ? doc.selectedIDs : [item.id] }
+				: { index, ids: doc.selectedIDs };
+			await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex: targetPage, fitMode: state.fitMode, scale: state.scale,
+				keepPreview: true, clearSelection: false, selection,
+				previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
 		} else {
 			openSeq = advanceDocumentSequence(true);
 			await refreshEditorPage(doc, index, openSeq);
@@ -9987,10 +10002,10 @@ async function openDocument(options = {}) {
 			const indices = new Set([pageIndex, ...previewIDs.map(id => pageIndexByID(doc.pages, id)).filter(index => index >= 0)]);
 			for (const index of indices) {
 				if (options.throwError) {
-					await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+					await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true, selection: options.selection });
 				} else {
 					try {
-						await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+						await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true, selection: options.selection });
 					} catch (err) {
 						previewErrors ??= new Map();
 						previewErrors.set(index, err);

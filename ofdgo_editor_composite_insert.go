@@ -109,7 +109,7 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 			}
 		}
 		dstScope := e.pageLocalScope(page)
-		if owner.object.Type == "Page" && renderer != nil {
+		if path.Template != "" && renderer != nil {
 			dstScope = renderer.pageResources
 		}
 		var content []byte
@@ -239,7 +239,11 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 					if owner.node.open == owner.node.end {
 						owner.patches = append(owner.patches, editorXMLContent(owner.data, owner.node, contentFrag))
 					} else {
-						owner.patches = append(owner.patches, editorXMLPatch{owner.node.close, owner.node.close, contentFrag})
+						pos := owner.node.close
+						if actions := owner.node.child("Actions"); actions != nil {
+							pos = actions.start
+						}
+						owner.patches = append(owner.patches, editorXMLPatch{pos, pos, contentFrag})
 					}
 				}
 			}

@@ -1744,6 +1744,23 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 	return &e.history[e.historyIndex-1]
 }
 
+// collectInlineCompositeReferences 收集无ResourceID的内联复合对象原文中引用的资源标识
+// 入参: object 图形对象, used 目标引用集合
+func (e *Editor) collectInlineCompositeReferences(object GraphicObject, used map[string]bool) {
+	if object.Type != "CompositeObject" || object.CompositeObject == nil || object.CompositeObject.ResourceID != "" {
+		return
+	}
+	origin := e.objectOrigin(object.CompositeObject.ID)
+	if origin == nil || len(origin.data) == 0 {
+		return
+	}
+	if refs, err := editorResourceReferences(origin.data); err == nil {
+		for _, ref := range refs {
+			used[ref] = true
+		}
+	}
+}
+
 // referencedEditorResources 收集当前文档页面与增量XML包文件直接或传递引用的已注册资源规范化标识
 // 返回: []string 规范化资源标识切片
 func (e *Editor) referencedEditorResources() []string {
@@ -1771,6 +1788,7 @@ func (e *Editor) referencedEditorResources() []string {
 			}
 			for _, obj := range layer.Objects {
 				collectObjectReferences(obj, used)
+				e.collectInlineCompositeReferences(obj, used)
 			}
 		}
 	}

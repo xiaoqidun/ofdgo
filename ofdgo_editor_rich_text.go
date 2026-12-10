@@ -71,16 +71,14 @@ type textLayoutEntry struct {
 
 // richTextIndex 缓存当前文档修订的标引，不创建页面预览快照
 type richTextIndex struct {
-	source           *editorSource
-	revision         uint64
-	remaps           map[string]int
-	entries          map[string]richTextEntry
-	objectEntries    map[string]richTextEntry
-	ambiguousEntries map[string]bool
-	layouts          map[string]textLayoutEntry
-	objectLayouts    map[string]textLayoutEntry
-	ambiguousObjs    map[string]bool
-	err              error
+	source        *editorSource
+	revision      uint64
+	remaps        map[string]int
+	entries       map[string]richTextEntry
+	layouts       map[string]textLayoutEntry
+	objectLayouts map[string]textLayoutEntry
+	ambiguousObjs map[string]bool
+	err           error
 }
 
 // textLayoutGroup 聚合相同普通文字排版语义的页面对象引用
@@ -486,7 +484,11 @@ func (e *Editor) AddCompositeRichText(page int, path ObjectPath, box Box, value 
 		if _, err := e.page(page); err != nil {
 			return err
 		}
-		defer e.bindPageIndex(page)()
+		restore, err := e.bindObjectPathScope(context.Background(), page, path)
+		if err != nil {
+			return err
+		}
+		defer restore()
 		if _, err := creationBox(editorBoxString(box)); err != nil {
 			return err
 		}
@@ -549,7 +551,11 @@ func (e *Editor) TargetRichText(page int, path ObjectPath) (RichText, error) {
 // 入参: page 页面索引, path 完整对象路径, reflow 是否允许重排普通文字
 // 返回: RichText 内容, Box 局部编辑框, Matrix 页面变换, error 路径、外观或排版错误
 func (e *Editor) PrepareRichText(page int, path ObjectPath, reflow bool) (RichText, Box, Matrix, error) {
-	defer e.bindPageIndex(page)()
+	restore, err := e.bindObjectPathScope(context.Background(), page, path)
+	if err != nil {
+		return RichText{}, Box{}, Matrix{}, err
+	}
+	defer restore()
 	var text TextObject
 	var matrix Matrix
 	if len(path.Children) == 0 {
@@ -773,7 +779,11 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 		value.AutoWidth = false
 	}
 	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
+		restore, err := e.bindObjectPathScope(context.Background(), page, path)
+		if err != nil {
+			return err
+		}
+		defer restore()
 		member, err := e.CompositeObject(page, path, index)
 		if err != nil {
 			return err
@@ -949,15 +959,14 @@ func (e *Editor) richTextEntry(page int, id string) (richTextEntry, error) {
 	}
 	objKey := editorResourceID(id)
 	entry, ok := index.entries[editorResourceID(e.pages[page].ID)+"/"+objKey]
-	if !ok && len(e.pages[page].Template) != 0 {
-		for _, tpl := range e.pages[page].Template {
-			if candidate, exists := index.entries[editorResourceID(tpl.TemplateID)+"/"+objKey]; exists {
-				entry, ok = candidate, true
-				break
+	if !ok {
+		if templates, err := e.PageTemplates(page); err == nil {
+			for _, tpl := range templates {
+				if candidate, exists := index.entries[editorResourceID(tpl.TemplateID)+"/"+objKey]; exists {
+					entry, ok = candidate, true
+					break
+				}
 			}
-		}
-		if !ok && !index.ambiguousEntries[objKey] {
-			entry, ok = index.objectEntries[objKey]
 		}
 	}
 	if !ok {
@@ -981,19 +990,8 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 			return index
 		}
 	}
-	index := &richTextIndex{source: e.source, revision: e.revision, remaps: e.structureRemapStarts(), entries: make(map[string]richTextEntry), objectEntries: make(map[string]richTextEntry), ambiguousEntries: make(map[string]bool), layouts: make(map[string]textLayoutEntry), objectLayouts: make(map[string]textLayoutEntry), ambiguousObjs: make(map[string]bool)}
+	index := &richTextIndex{source: e.source, revision: e.revision, remaps: e.structureRemapStarts(), entries: make(map[string]richTextEntry), layouts: make(map[string]textLayoutEntry), objectLayouts: make(map[string]textLayoutEntry), ambiguousObjs: make(map[string]bool)}
 	e.richIndex = index
-	recordObjectEntry := func(objKey string, entry richTextEntry) {
-		if objKey == "" {
-			return
-		}
-		if prev, exists := index.objectEntries[objKey]; exists && (prev.err != entry.err || prev.metadata.Digest != entry.metadata.Digest) {
-			delete(index.objectEntries, objKey)
-			index.ambiguousEntries[objKey] = true
-		} else if !index.ambiguousEntries[objKey] {
-			index.objectEntries[objKey] = entry
-		}
-	}
 	if e.source == nil {
 		return index
 	}
@@ -1079,7 +1077,6 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 								entry.err = fmt.Errorf("ambiguous rich text metadata")
 							}
 							index.entries[key] = entry
-							recordObjectEntry(objKey, entry)
 						}
 					}
 				}
@@ -1097,7 +1094,6 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 						entry.err = fmt.Errorf("ambiguous rich text metadata")
 					}
 					index.entries[key] = entry
-					recordObjectEntry(objKey, entry)
 				}
 			}
 		}
@@ -2123,8 +2119,25 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 				return nil, err
 			}
 		}
-		if e != nil && e.source != nil && len(page.Template) != 0 {
-			for _, tplRef := range page.Template {
+		pageTemplates := page.Template
+		if len(pageTemplates) == 0 && e != nil && e.source != nil {
+			if src := e.source.pages[page.ID]; src != nil && src.original == nil {
+				readCtx := ctx
+				if readCtx == nil {
+					readCtx = context.Background()
+				}
+				header, hdrErr := e.source.reader.readPageHeaderContext(readCtx, src.ref)
+				if hdrErr != nil {
+					if readCtx.Err() != nil {
+						return nil, readCtx.Err()
+					}
+				} else {
+					pageTemplates = header.Template
+				}
+			}
+		}
+		if e != nil && e.source != nil && len(pageTemplates) != 0 {
+			for _, tplRef := range pageTemplates {
 				tplKey := editorResourceID(tplRef.TemplateID)
 				if tplKey == "" {
 					continue
@@ -2250,15 +2263,54 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 			}
 		}
 	}
-	if len(e.source.templateStates) != 0 {
+	dirtyTemplates := make(map[string]bool, len(e.source.templateStates))
+	for key := range e.source.templateStates {
+		dirtyTemplates[key] = true
+	}
+	if e.source.document != nil && e.source.reader != nil {
+		dirtyPaths := make(map[string]bool, len(parts))
+		for name := range parts {
+			dirtyPaths[cleanPackagePath(e.source.reader.resolvePackagePath(name))] = true
+		}
+		for name, data := range e.source.reader.files {
+			clean := cleanPackagePath(e.source.reader.resolvePackagePath(name))
+			if initial, ok := e.source.initialFiles[clean]; !ok || !sameByteSlice(initial, data) {
+				dirtyPaths[clean] = true
+			}
+		}
+		if len(dirtyPaths) != 0 {
+			for _, tpl := range e.source.document.CommonData.TemplatePage {
+				tplPath := cleanPackagePath(e.source.reader.resolvePackagePath(e.source.reader.ResPath(tpl.BaseLoc)))
+				if dirtyPaths[tplPath] {
+					dirtyTemplates[templateStateKey(tpl.ID)] = true
+				}
+			}
+		}
+	}
+	templateChangedPages := make(map[string]bool)
+	if len(dirtyTemplates) != 0 {
 		for _, page := range e.pages {
 			pageKey := editorResourceID(page.ID)
-			if pageKey == "" || !activePages[pageKey] || collectPages[pageKey] {
+			if pageKey == "" || !activePages[pageKey] {
 				continue
 			}
-			for _, tplRef := range page.Template {
-				if _, ok := e.source.templateStates[templateStateKey(tplRef.TemplateID)]; ok {
+			templates := page.Template
+			if len(templates) == 0 {
+				if src := e.source.pages[page.ID]; src != nil && src.original == nil {
+					header, hdrErr := e.source.reader.readPageHeaderContext(ctx, src.ref)
+					if hdrErr != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+					} else {
+						templates = header.Template
+					}
+				}
+			}
+			for _, tplRef := range templates {
+				if dirtyTemplates[templateStateKey(tplRef.TemplateID)] {
 					collectPages[pageKey] = true
+					templateChangedPages[pageKey] = true
 					break
 				}
 			}
@@ -2286,7 +2338,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		for key := range existing.layouts {
 			if slash := strings.IndexByte(key, '/'); slash > 0 {
 				pKey := key[:slash]
-				if loadedPages[pKey] || annotChangedPages[pKey] || !activePages[pKey] || e.pruneComposites {
+				if loadedPages[pKey] || annotChangedPages[pKey] || templateChangedPages[pKey] || dirtyTemplates[pKey] || !activePages[pKey] || e.pruneComposites {
 					hasExistingTouched = true
 					break
 				}
@@ -2343,7 +2395,8 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 				return pageID, nil, nil
 			}
 			var live map[string]bool
-			if e.pruneComposites {
+			needLive := e.pruneComposites || templateChangedPages[pKey]
+			if needLive {
 				if liveObjects == nil {
 					liveObjects = make(map[string]map[string]bool)
 				}
@@ -2370,7 +2423,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 					liveObjects[pKey] = live
 				}
 			}
-			if !e.pruneComposites && len(collectedObjects[pKey]) == 0 && len(e.source.structureObjects[pKey]) == 0 {
+			if !needLive && len(collectedObjects[pKey]) == 0 && len(e.source.structureObjects[pKey]) == 0 {
 				keptCount += len(ids)
 				return pageID, ids, nil
 			}
@@ -2380,7 +2433,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 				if collectedObjects[pKey][oKey] || e.source.structureObjects[pKey][oKey] {
 					continue
 				}
-				if e.pruneComposites && !live[oKey] {
+				if needLive && !live[oKey] {
 					continue
 				}
 				remaining = append(remaining, id)

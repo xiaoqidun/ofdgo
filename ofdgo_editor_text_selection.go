@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"math"
@@ -170,7 +171,15 @@ func (e *Editor) PreviewTextSelection(page int, selection TextSelection, edit Te
 		return TextSelectionPreview{}, err
 	}
 	copy := e.transactionSnapshot()
-	defer copy.bindPageIndex(page)()
+	var scopePath ObjectPath
+	if selection.Root != nil {
+		scopePath = *selection.Root
+	}
+	restore, err := copy.bindObjectPathScope(context.Background(), page, scopePath)
+	if err != nil {
+		return TextSelectionPreview{}, err
+	}
+	defer restore()
 	if err := copy.prepareTextSelectionEdit(&edit); err != nil {
 		return TextSelectionPreview{}, err
 	}
@@ -196,7 +205,15 @@ func (e *Editor) UpdateTextSelectionWithResult(page int, selection TextSelection
 	}
 	var updatedSelection TextSelection
 	err = e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
+		var scopePath ObjectPath
+		if selection.Root != nil {
+			scopePath = *selection.Root
+		}
+		restore, err := e.bindObjectPathScope(context.Background(), page, scopePath)
+		if err != nil {
+			return err
+		}
+		defer restore()
 		if err := e.prepareTextSelectionEdit(&edit); err != nil {
 			return err
 		}
@@ -228,6 +245,7 @@ func (e *Editor) UpdateTextSelectionWithResult(page int, selection TextSelection
 					}
 					part := &preview.Parts[index]
 					if part.Deleted {
+						removeCompositeStates(node.owner.states, node.node)
 						node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
 						continue
 					}
@@ -285,7 +303,15 @@ func (e *Editor) UpdateTextSelectionWithResult(page int, selection TextSelection
 // 入参: page 页面索引, selection 文字选区
 // 返回: TextSelectionAnalysis 分析快照, error 选择或布局错误
 func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSelectionAnalysis, error) {
-	defer e.bindPageIndex(page)()
+	var scopePath ObjectPath
+	if selection.Root != nil {
+		scopePath = *selection.Root
+	}
+	restore, err := e.bindObjectPathScope(context.Background(), page, scopePath)
+	if err != nil {
+		return TextSelectionAnalysis{}, err
+	}
+	defer restore()
 	result := TextSelectionAnalysis{Selection: selection, Replace: true, Delete: true, Reflow: true}
 	result.Selection.IDs = slices.Clone(selection.IDs)
 	result.Selection.Indexes = slices.Clone(selection.Indexes)

@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"maps"
@@ -36,6 +37,18 @@ type CompositeSelection struct {
 	source     *editorSourcePage
 	pageScope  []*parsedRes
 	richText   map[int]*richTextSnapshot
+}
+
+// templateNodeLayer 查找模板页节点所属的图层节点
+// 入参: node 模板页XML节点
+// 返回: *editorXML 所属图层节点，未找到时返回nil
+func templateNodeLayer(node *editorXML) *editorXML {
+	for cur := node; cur != nil; cur = cur.parent {
+		if cur.matchesOFD("Layer") {
+			return cur
+		}
+	}
+	return nil
 }
 
 // compositeContainers 获取直接内容容器，序号不随绘制成员增删变化
@@ -77,11 +90,11 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 	if _, err := e.page(page); err != nil {
 		return nil, err
 	}
-	reader, renderer, root, nodes, err := e.compositeScope(page, path)
+	_, renderer, root, nodes, cleanup, err := e.compositeScopeContext(context.Background(), page, path)
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
+	defer cleanup()
 	if len(indexes) == 0 {
 		return nil, fmt.Errorf("composite selection is empty")
 	}
@@ -99,7 +112,7 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 			selection.source = origin.page
 		}
 	}
-	if selection.source == nil && e.source != nil {
+	if selection.source == nil && path.Template == "" && e.source != nil {
 		selection.source = e.source.pages[e.pages[page].ID]
 	}
 	for j, i := range indexes {
@@ -154,7 +167,9 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 	if _, err := e.page(page); err != nil {
 		return nil, err
 	}
-	if e.pages[page].ID != selection.page || path.ID != selection.path.ID || path.Template != selection.path.Template || path.Annotation != selection.path.Annotation || !slices.Equal(path.Children, selection.path.Children) {
+	sameTemplate := selection.path.Template != "" && sameResourceID(selection.path.Template, path.Template)
+	sameScope := (sameTemplate || e.pages[page].ID == selection.page && path.Template == "" && selection.path.Template == "") && path.ID == selection.path.ID && path.Annotation == selection.path.Annotation && slices.Equal(path.Children, selection.path.Children)
+	if !sameScope {
 		var result []int
 		err := e.pasteCompositeSelection(selection, func(objects []GraphicObject, _ []map[string]string) error {
 			var err error
@@ -198,23 +213,53 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 				return err
 			}
 			maps.Copy(owner.states, states)
-			next, reached := 0, false
-			var count func(*editorCompositeNode)
-			count = func(node *editorCompositeNode) {
-				if node.ref != nil {
-					count(node.ref)
-				}
-				if reached {
-					return
-				}
-				for _, child := range node.children {
-					if node != owner || child.span.start < container.close {
-						next++
+			next := 0
+			if owner.object.Type == "Page" {
+				found := false
+				for _, child := range owner.children {
+					if container.start < child.span.start && child.span.end <= container.close {
+						if !found || child.index+1 > next {
+							next = child.index + 1
+							found = true
+						}
 					}
 				}
-				reached = node == owner
+				if !found {
+					targetLayer := templateNodeLayer(container)
+					targetOrder := 1
+					if targetLayer != nil {
+						targetOrder = layerOrder(targetLayer.attr("Type"))
+					}
+					for _, child := range owner.children {
+						childLayer := templateNodeLayer(child.span)
+						childOrder := 1
+						if childLayer != nil {
+							childOrder = layerOrder(childLayer.attr("Type"))
+						}
+						if childOrder < targetOrder || childOrder == targetOrder && child.span.start < container.close {
+							next++
+						}
+					}
+				}
+			} else {
+				reached := false
+				var count func(*editorCompositeNode)
+				count = func(node *editorCompositeNode) {
+					if node.ref != nil {
+						count(node.ref)
+					}
+					if reached {
+						return
+					}
+					for _, child := range node.children {
+						if node != owner || child.span.start < container.close {
+							next++
+						}
+					}
+					reached = node == owner
+				}
+				count(scope)
 			}
-			count(scope)
 			patch := editorXMLPatch{container.close, container.close, data}
 			if container.open == container.end {
 				patch = editorXMLContent(owner.data, container, data)
@@ -259,15 +304,22 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 	defer reader.Close()
 	renderer := e.newRenderer(reader)
 	scope := selection.pageScope
-	if len(scope) == 0 && selection.source != nil && selection.source.original != nil {
-		scope = selection.source.original.pageResources
-	}
-	if len(scope) == 0 {
-		scope = e.pageScope
+	if selection.path.Template == "" {
+		if len(scope) == 0 && selection.source != nil && selection.source.original != nil {
+			scope = selection.source.original.pageResources
+		}
+		if len(scope) == 0 {
+			scope = e.pageScope
+		}
 	}
 	restoreEditorScope := func() {}
 	restoreRendererScope := func() {}
-	if len(scope) > 0 {
+	if selection.path.Template != "" {
+		prevScope := e.pageScope
+		e.pageScope = scope
+		restoreEditorScope = func() { e.pageScope = prevScope }
+		restoreRendererScope = renderer.bindParsedResources(scope)
+	} else if len(scope) > 0 {
 		restoreEditorScope = e.bindParsedScope(scope)
 		restoreRendererScope = renderer.bindParsedResources(scope)
 	}
@@ -387,7 +439,23 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 			object.CompositeObject.states = maps.Clone(copy.states)
 			copy.object.CompositeObject.states = object.CompositeObject.states
 		}
-		object.origin = &editorObjectOrigin{editor: e, document: e.documentIdentity(), page: selection.source, data: copy.data, node: copy.node, object: copy.object}
+		originPage := selection.source
+		if len(scope) > 0 {
+			if originPage == nil {
+				originPage = &editorSourcePage{original: &PageContent{pageResources: scope}}
+			} else {
+				copiedPage := *originPage
+				if copiedPage.original != nil {
+					copiedOriginal := *copiedPage.original
+					copiedOriginal.pageResources = scope
+					copiedPage.original = &copiedOriginal
+				} else {
+					copiedPage.original = &PageContent{pageResources: scope}
+				}
+				originPage = &copiedPage
+			}
+		}
+		object.origin = &editorObjectOrigin{editor: e, document: e.documentIdentity(), page: originPage, data: copy.data, node: copy.node, object: copy.object}
 		object.richText = selection.richText[i]
 		objects = append(objects, object)
 		remaps = append(remaps, copy.remaps...)

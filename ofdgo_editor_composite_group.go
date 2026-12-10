@@ -107,7 +107,7 @@ func (e *Editor) UngroupCompositeObject(page int, path ObjectPath, index int) ([
 		}); err != nil {
 			return err
 		}
-		return e.cleanupRichTextMetadata(page, []string{outerID})
+		return e.cleanupCompositeRichTextMetadata(page, path, []string{outerID})
 	})
 	if err != nil {
 		return nil, err

@@ -2923,17 +2923,19 @@ export class CanvasEditor {
 			if (editing.selectionListener) document.removeEventListener("selectionchange", editing.selectionListener);
 			editing.rich?.destroy();
 			editing.input.remove();
-			editing.item.artwork?.classList.remove("edit-text-source");
-			editing.item.node.classList.remove("edit-text-source");
+			const clearSource = node => {
+				if (!node) return;
+				node.classList.remove("edit-text-source");
+				if (!node.classList.length) node.removeAttribute("class");
+			};
+			clearSource(editing.item.artwork);
+			clearSource(editing.item.node);
 			for (const member of editing.hiddenMembers || []) {
-				member.artwork?.classList.remove("edit-text-source");
-				member.node.classList.remove("edit-text-source");
+				clearSource(member.artwork);
+				clearSource(member.node);
 			}
 			if (editing.item.surface?.isConnected) {
-				for (const node of editing.item.surface.querySelectorAll(".edit-text-source")) {
-					node.classList.remove("edit-text-source");
-					if (!node.classList.length) node.removeAttribute("class");
-				}
+				for (const node of editing.item.surface.querySelectorAll(".edit-text-source")) clearSource(node);
 			}
 			for (const face of editing.faces?.values() || []) document.fonts.delete(face);
 			document.fonts.delete(editing.face);

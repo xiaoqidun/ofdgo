@@ -250,6 +250,7 @@ func (e *NativeEngine) SetFontDirs(dirs ...string) {
 	if e.currentSession != nil && e.currentSession.Renderer != nil {
 		e.currentSession.Renderer.SetFontDirs(e.fontDirs...)
 		e.currentSession.clearBackendRenderers()
+		e.currentSession.editorObjCache = newEditorObjectCache()
 		e.currentSession.resetFontInfo()
 	}
 	if e.currentEditor != nil && e.currentSession != nil {
@@ -2288,6 +2289,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 					e.clearRenderIdle()
 					ofdgo.WithRenderBackends(backends)(e.currentSession.Renderer)
 					e.currentSession.clearBackendRenderers()
+					e.currentSession.editorObjCache = newEditorObjectCache()
 					if e.currentEditor != nil {
 						e.syncEditorBackends(e.currentEditor, backends)
 					}
