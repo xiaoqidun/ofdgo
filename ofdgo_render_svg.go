@@ -29,6 +29,7 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,6 +165,7 @@ type svgObjectGroup struct {
 	path      string
 	next      int
 	composite bool
+	template  bool
 	silent    bool
 }
 
@@ -204,6 +206,7 @@ type svgPageVisitor struct {
 	exportObjects       []svgExportObject
 	exportCursor        int
 	objectStack         []svgObjectGroup
+	seenTemplates       map[string]bool
 	suppressObjects     int
 	clipDefs            []svgClipDef
 	collectClips        bool
@@ -450,6 +453,9 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	}
 	if v.patternReferences != nil {
 		clear(v.patternReferences)
+	}
+	if v.seenTemplates != nil {
+		clear(v.seenTemplates)
 	}
 	resetBytes := func(b []byte) []byte {
 		if cap(b) > 256<<10 {
@@ -1141,13 +1147,18 @@ func (v *svgPageVisitor) BeginObject(object *GraphicObject) bool {
 			}
 			return false
 		}
-		if !v.objectStack[len(v.objectStack)-1].composite {
-			return false
-		}
 		parent := &v.objectStack[len(v.objectStack)-1]
-		id = parent.path + "/" + strconv.Itoa(parent.next)
-		parent.next++
-		attribute = "data-ofd-child"
+		if parent.template {
+			id = parent.path + "/" + strconv.Itoa(parent.next)
+			parent.next++
+		} else {
+			if !parent.composite {
+				return false
+			}
+			id = parent.path + "/" + strconv.Itoa(parent.next)
+			parent.next++
+			attribute = "data-ofd-child"
+		}
 	}
 	v.flushPendingPath()
 	if v.err != nil {
@@ -1225,6 +1236,35 @@ func (v *svgPageVisitor) endSuppressObjects() {
 	}
 }
 
+// beginTemplateObjects 为页面首次引用的模板页开启可编辑顶层对象分组
+// 入参: id 模板标识
+// 返回: bool 是否开启模板对象分组
+func (v *svgPageVisitor) beginTemplateObjects(id string) bool {
+	if !v.hasObjects || v.suppressObjects > 0 || v.err != nil || id == "" {
+		return false
+	}
+	key := editorResourceID(id)
+	if key == "" {
+		key = id
+	}
+	if v.seenTemplates[key] {
+		return false
+	}
+	if v.seenTemplates == nil {
+		v.seenTemplates = make(map[string]bool)
+	}
+	v.seenTemplates[key] = true
+	v.objectStack = append(v.objectStack, svgObjectGroup{path: "template:" + url.QueryEscape(id), template: true})
+	return true
+}
+
+// endTemplateObjects 结束当前模板页的可编辑顶层对象分组
+func (v *svgPageVisitor) endTemplateObjects() {
+	if len(v.objectStack) > 0 && v.objectStack[len(v.objectStack)-1].template {
+		v.objectStack = v.objectStack[:len(v.objectStack)-1]
+	}
+}
+
 // BeginTransparencyGroup 开启SVG标准透明组隔离
 // 入参: alpha 透明组不透明度
 // 返回: bool 是否成功开启
@@ -1257,7 +1297,7 @@ func (v *svgPageVisitor) EndTransparencyGroup() {
 // 入参: template 模板页内容, offsetX 水平偏移, offsetY 垂直偏移, pageOrigin 页面原点变换
 // 返回: bool 是否已由缓存处理, error 渲染或写入错误
 func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix) (bool, error) {
-	if v.renderer == nil || v.renderer.OnPageText != nil || template == nil || v.renderer.stampBgPending {
+	if v.renderer == nil || v.renderer.OnPageText != nil || v.hasObjects || template == nil || v.renderer.stampBgPending {
 		return false, nil
 	}
 	key := svgTemplateKey{

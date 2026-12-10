@@ -86,7 +86,21 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 			return fmt.Errorf("composite insertion requires an invertible transform")
 		}
 		next := len(members)
-		if container := owner.node.child("Content"); container != nil {
+		var targetLayer *editorXML
+		if owner.object.Type == "Page" {
+			if container := owner.node.child("Content"); container != nil {
+				bestOrder := -1
+				for _, child := range container.children {
+					if child.matchesOFD("Layer") {
+						order := layerOrder(child.attr("Type"))
+						if order >= bestOrder {
+							bestOrder = order
+							targetLayer = child
+						}
+					}
+				}
+			}
+		} else if container := owner.node.child("Content"); container != nil {
 			next = 0
 			for _, member := range members {
 				if member.owner != owner || member.span.start < container.close {
@@ -95,6 +109,9 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 			}
 		}
 		dstScope := e.pageLocalScope(page)
+		if owner.object.Type == "Page" && renderer != nil {
+			dstScope = renderer.pageResources
+		}
 		var content []byte
 		validation := &editorValidation{Editor: e}
 		for _, source := range objects {
@@ -192,7 +209,41 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 			content = append(content, node.data...)
 			result = append(result, next+len(result))
 		}
-		if container := owner.node.child("Content"); container != nil {
+		if owner.object.Type == "Page" {
+			if targetLayer != nil {
+				if targetLayer.open == targetLayer.end {
+					owner.patches = append(owner.patches, editorXMLContent(owner.data, targetLayer, content))
+				} else {
+					owner.patches = append(owner.patches, editorXMLPatch{targetLayer.close, targetLayer.close, content})
+				}
+			} else {
+				layerID, err := e.nextID()
+				if err != nil {
+					return err
+				}
+				layerFrag, err := owner.node.containerXML("Layer", ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: layerID}}, content)
+				if err != nil {
+					return err
+				}
+				if container := owner.node.child("Content"); container != nil {
+					if container.open == container.end {
+						owner.patches = append(owner.patches, editorXMLContent(owner.data, container, layerFrag))
+					} else {
+						owner.patches = append(owner.patches, editorXMLPatch{container.close, container.close, layerFrag})
+					}
+				} else {
+					contentFrag, err := owner.node.containerXML("Content", nil, layerFrag)
+					if err != nil {
+						return err
+					}
+					if owner.node.open == owner.node.end {
+						owner.patches = append(owner.patches, editorXMLContent(owner.data, owner.node, contentFrag))
+					} else {
+						owner.patches = append(owner.patches, editorXMLPatch{owner.node.close, owner.node.close, contentFrag})
+					}
+				}
+			}
+		} else if container := owner.node.child("Content"); container != nil {
 			if container.open == container.end {
 				owner.patches = append(owner.patches, editorXMLContent(owner.data, container, content))
 			} else {

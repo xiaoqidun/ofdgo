@@ -99,6 +99,7 @@ type editorSource struct {
 	pageResLoaded       bool
 	pageResList         []*parsedRes
 	annotationStates    map[string]map[string]editorCompositeState
+	templateStates      map[string]map[string]editorCompositeState
 	annotationPages     map[string]bool
 	retiredAttachments  map[string]bool
 	removedAttachments  map[string]bool
@@ -1348,16 +1349,22 @@ func (e *Editor) repairSourceObjectIDs(ctx context.Context, data []byte, root *e
 				continue
 			}
 			id := node.attr("ID")
-			if id != "" && seen[id] {
+			if id == "" || seen[id] {
 				switch node.name.Local {
 				case "TextObject", "PathObject", "ImageObject", "CompositeObject":
 					nodes = append(nodes, node)
-					duplicates[id] = true
+					if id != "" {
+						duplicates[id] = true
+					}
 				default:
-					return fmt.Errorf("duplicate container ID %q", id)
+					if id != "" {
+						return fmt.Errorf("duplicate container ID %q", id)
+					}
 				}
 			}
-			seen[id] = true
+			if id != "" {
+				seen[id] = true
+			}
 			if node.name.Local == "PageBlock" {
 				if err := visit(node); err != nil {
 					return err
@@ -1378,8 +1385,10 @@ func (e *Editor) repairSourceObjectIDs(ctx context.Context, data []byte, root *e
 	if len(nodes) == 0 {
 		return data, false, nil
 	}
-	if err := e.checkDuplicateObjectReferences(ctx, duplicates); err != nil {
-		return nil, false, err
+	if len(duplicates) != 0 {
+		if err := e.checkDuplicateObjectReferences(ctx, duplicates); err != nil {
+			return nil, false, err
+		}
 	}
 	if err := e.prepareSourceIDsContext(ctx); err != nil {
 		return nil, false, err
@@ -1394,11 +1403,11 @@ func (e *Editor) repairSourceObjectIDs(ctx context.Context, data []byte, root *e
 		if maximum > maxUnitID {
 			return nil, false, fmt.Errorf("MaxUnitID %d exceeds uint32 range", maximum)
 		}
-		encoded, err := editorXMLAttribute(data, node, "ID", formatUnitID(maximum))
+		patch, err := editorXMLAttributePatch(data, node, "ID", formatUnitID(maximum))
 		if err != nil {
 			return nil, false, err
 		}
-		patches = append(patches, editorXMLPatch{node.start, node.end, encoded})
+		patches = append(patches, patch)
 	}
 	e.maxID = maximum
 	return editorPatchXML(data, patches), true, nil

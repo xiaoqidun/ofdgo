@@ -6129,6 +6129,11 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 	var page *ofdgo.PageContent
 	var info map[string]ofdgo.ObjectInfo
 	var stamps []ofdgo.SignatureStampCapability
+	type editorTemplateMembers struct {
+		id      string
+		members []ofdgo.CompositeMember
+	}
+	var templateGroups []editorTemplateMembers
 	var err error
 	e.withEditor(func() {
 		if !reflect.DeepEqual(e.currentEditor.Backends(), e.currentSession.Renderer.Backends()) {
@@ -6143,6 +6148,26 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 			return
 		}
 		stamps, err = e.currentEditor.PageSignatureStampCapabilities(index)
+		if err != nil || len(page.Template) == 0 {
+			return
+		}
+		seenTemplates := make(map[string]bool, len(page.Template))
+		for _, ref := range page.Template {
+			if ref.TemplateID == "" {
+				continue
+			}
+			key := strings.TrimLeft(strings.TrimSpace(ref.TemplateID), "0")
+			if key == "" {
+				key = strings.TrimSpace(ref.TemplateID)
+			}
+			if seenTemplates[key] {
+				continue
+			}
+			seenTemplates[key] = true
+			if members, tplErr := e.currentEditor.CompositeObjects(index, ofdgo.ObjectPath{Template: ref.TemplateID}); tplErr == nil && len(members) != 0 {
+				templateGroups = append(templateGroups, editorTemplateMembers{id: ref.TemplateID, members: members})
+			}
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -6457,6 +6482,27 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				}
 			}
 		})
+	}
+	if len(templateGroups) > 0 {
+		var buildErr error
+		e.withEditor(func() {
+			for _, group := range templateGroups {
+				key := "template:" + url.QueryEscape(group.id)
+				for i, member := range group.members {
+					var item map[string]any
+					item, buildErr = e.buildCompositeMemberItem(index, key, i, member, offsetX, offsetY, hasOffset, shift, group.id)
+					if buildErr != nil {
+						return
+					}
+					if item != nil {
+						objects = append(objects, item)
+					}
+				}
+			}
+		})
+		if buildErr != nil {
+			return nil, buildErr
+		}
 	}
 	annotations, err := e.currentSession.Reader.PageAnnotationsContext(ctx, page.ID)
 	if err != nil {
@@ -7266,6 +7312,12 @@ func (e *businessEngine) compositePath(value string) (ofdgo.ObjectPath, error) {
 	path := ofdgo.ObjectPath{ID: parts[0]}
 	if id, ok := strings.CutPrefix(path.ID, "annotation:"); ok {
 		path.ID, path.Annotation = "", id
+	} else if raw, ok := strings.CutPrefix(path.ID, "template:"); ok {
+		id, err := url.QueryUnescape(raw)
+		if err != nil || id == "" {
+			return ofdgo.ObjectPath{}, fmt.Errorf("invalid template path")
+		}
+		path.ID, path.Template = "", id
 	}
 	for _, part := range parts[1:] {
 		index, err := strconv.Atoi(part)
@@ -7303,77 +7355,101 @@ func (e *businessEngine) compositeObjects(args []platformValue) (any, error) {
 	}
 	objects := make([]any, 0, len(members))
 	for i, member := range members {
-		box := member.Bounds
-		if box.W <= 0 || box.H <= 0 {
-			continue
+		item, err := e.buildCompositeMemberItem(pageIndex, key, i, member, offsetX, offsetY, hasOffset, shift, "")
+		if err != nil {
+			return nil, err
 		}
-		box.X += offsetX
-		box.Y += offsetY
-		contours := translateContours(member.Contours, offsetX, offsetY)
-		item := map[string]any{"id": fmt.Sprintf("%s/%d", key, i), "type": member.Object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": i, "position": member.Position.Index, "count": member.Position.Count, "container": key + ":" + member.Position.Container, "scoped": true, "parent": key, "contours": contours, "angle": matrixAngle(member.Matrix),
-			"capabilities": e.editorCapabilities(member.Capabilities, member.Object.Type)}
-		e.editorAppearance(item, member.Object, member.Capabilities.Paint, member.StrokeScale)
-		if member.Object.Type == "ImageObject" && member.Object.ImageObject != nil {
-			item["imageResource"] = member.Object.ImageObject.ResourceID
+		if item != nil {
+			objects = append(objects, item)
 		}
-		if kind, geometry := member.Shape(); kind != "" {
-			geometry.X += offsetX
-			geometry.Y += offsetY
-			item["shape"], item["geometry"] = string(kind), e.editorBox(geometry)
-		} else if kind, shapeBox, matrix := member.ShapeFrame(); kind != "" {
+	}
+	return objects, nil
+}
+
+// buildCompositeMemberItem 将复合或模板页图元快照转换为编辑画布对象描述
+// 入参: pageIndex 页面索引, key 父容器标识, i 成员序号, member 图元快照, offsetX 视口横偏移, offsetY 视口纵偏移, hasOffset 是否存在视口偏移, shift 视口平移矩阵, templateID 非空表示模板页顶层图元
+// 返回: map[string]any 画布对象，不可见或零尺寸返回nil, error 排版框架读取错误
+func (e *businessEngine) buildCompositeMemberItem(pageIndex int, key string, i int, member ofdgo.CompositeMember, offsetX, offsetY float64, hasOffset bool, shift ofdgo.Matrix, templateID string) (map[string]any, error) {
+	box := member.Bounds
+	if box.W <= 0 || box.H <= 0 {
+		return nil, nil
+	}
+	box.X += offsetX
+	box.Y += offsetY
+	contours := translateContours(member.Contours, offsetX, offsetY)
+	item := map[string]any{"id": fmt.Sprintf("%s/%d", key, i), "type": member.Object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": i, "position": member.Position.Index, "count": member.Position.Count, "container": key + ":" + member.Position.Container, "scoped": true, "contours": contours, "angle": matrixAngle(member.Matrix),
+		"capabilities": e.editorCapabilities(member.Capabilities, member.Object.Type)}
+	if templateID != "" {
+		item["template"] = templateID
+	} else {
+		item["parent"] = key
+	}
+	e.editorAppearance(item, member.Object, member.Capabilities.Paint, member.StrokeScale)
+	if member.Object.Type == "ImageObject" && member.Object.ImageObject != nil {
+		item["imageResource"] = member.Object.ImageObject.ResourceID
+	}
+	if kind, geometry := member.Shape(); kind != "" {
+		geometry.X += offsetX
+		geometry.Y += offsetY
+		item["shape"], item["geometry"] = string(kind), e.editorBox(geometry)
+	} else if kind, shapeBox, matrix := member.ShapeFrame(); kind != "" {
+		if hasOffset {
+			matrix = shift.Multiply(matrix)
+		}
+		item["oriented"] = map[string]any{"kind": string(kind), "box": e.editorBox(shapeBox), "matrix": e.editorMatrix(matrix)}
+	}
+	if member.Object.Type == "TextObject" && member.Object.TextObject != nil {
+		object := member.Object.TextObject
+		value, layout := object.TextLayout()
+		item["text"] = value
+		item["wrap"], item["align"], item["paragraphHeight"] = layout.Wrap, layout.Align, layout.LineHeight
+		item["letterSpacing"] = layout.LetterSpacing
+		item["leftIndent"], item["rightIndent"], item["firstLineIndent"] = layout.LeftIndent, layout.RightIndent, layout.FirstLineIndent
+		fontName := e.pageFontName(pageIndex, object.Font)
+		if templateID != "" {
+			if tplFont := e.templateFontName(templateID, object.Font); tplFont != "" {
+				fontName = tplFont
+			}
+		}
+		item["font"], item["fontName"], item["size"] = object.Font, fontName, object.Size
+		item["bounds"] = e.editorBox(box)
+		if member.Capabilities.Reflow {
+			textMatrix := member.Matrix
+			if hasOffset {
+				textMatrix = shift.Multiply(textMatrix)
+			}
+			inverse, _ := textMatrix.Invert()
+			local := inverse.TransformBox(box)
+			width := math.Max(object.Size, local.X+local.W)
+			if member.Capabilities.LayoutKnown {
+				frame, err := object.TextFrame()
+				if err != nil {
+					return nil, err
+				}
+				item["paragraphWidth"] = frame.W
+				width = frame.W
+			}
+			frame := ofdgo.Box{W: width, H: math.Max(object.Size, local.Y+local.H)}
+			item["textFrame"] = map[string]any{"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(textMatrix)}
+			if member.Capabilities.LayoutKnown {
+				bounds := textMatrix.TransformBox(frame)
+				item["x"], item["y"], item["width"], item["height"] = bounds.X, bounds.Y, bounds.W, bounds.H
+			}
+		}
+	}
+	if member.Capabilities.CropImage {
+		item["imageBounds"] = e.editorBox(box)
+		item["cropped"] = member.Cropped
+	}
+	if member.Object.Type == "CompositeObject" && member.Object.CompositeObject != nil {
+		if value, frame, matrix, err := e.currentEditor.CompositeRichText(pageIndex, member); err == nil {
 			if hasOffset {
 				matrix = shift.Multiply(matrix)
 			}
-			item["oriented"] = map[string]any{"kind": string(kind), "box": e.editorBox(shapeBox), "matrix": e.editorMatrix(matrix)}
+			e.editorRichText(item, member.Object, value, pageIndex, frame, matrix)
 		}
-		if member.Object.Type == "TextObject" && member.Object.TextObject != nil {
-			object := member.Object.TextObject
-			value, layout := object.TextLayout()
-			item["text"] = value
-			item["wrap"], item["align"], item["paragraphHeight"] = layout.Wrap, layout.Align, layout.LineHeight
-			item["letterSpacing"] = layout.LetterSpacing
-			item["leftIndent"], item["rightIndent"], item["firstLineIndent"] = layout.LeftIndent, layout.RightIndent, layout.FirstLineIndent
-			item["font"], item["fontName"], item["size"] = object.Font, e.pageFontName(pageIndex, object.Font), object.Size
-			item["bounds"] = e.editorBox(box)
-			if member.Capabilities.Reflow {
-				textMatrix := member.Matrix
-				if hasOffset {
-					textMatrix = shift.Multiply(textMatrix)
-				}
-				inverse, _ := textMatrix.Invert()
-				local := inverse.TransformBox(box)
-				width := math.Max(object.Size, local.X+local.W)
-				if member.Capabilities.LayoutKnown {
-					frame, err := object.TextFrame()
-					if err != nil {
-						return nil, err
-					}
-					item["paragraphWidth"] = frame.W
-					width = frame.W
-				}
-				frame := ofdgo.Box{W: width, H: math.Max(object.Size, local.Y+local.H)}
-				item["textFrame"] = map[string]any{"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(textMatrix)}
-				if member.Capabilities.LayoutKnown {
-					bounds := textMatrix.TransformBox(frame)
-					item["x"], item["y"], item["width"], item["height"] = bounds.X, bounds.Y, bounds.W, bounds.H
-				}
-			}
-		}
-		if member.Capabilities.CropImage {
-			item["imageBounds"] = e.editorBox(box)
-			item["cropped"] = member.Cropped
-		}
-		if member.Object.Type == "CompositeObject" && member.Object.CompositeObject != nil {
-			if value, frame, matrix, err := e.currentEditor.CompositeRichText(pageIndex, member); err == nil {
-				if hasOffset {
-					matrix = shift.Multiply(matrix)
-				}
-				e.editorRichText(item, member.Object, value, pageIndex, frame, matrix)
-			}
-		}
-		objects = append(objects, item)
 	}
-	return objects, nil
+	return item, nil
 }
 
 // changeCompositeObjects 提交内部选区操作，结构变化后返回新的选区路径
@@ -8561,6 +8637,35 @@ func (e *businessEngine) pageFontName(index int, id string) string {
 	source, _ := e.currentSession.pageContent(index)
 	if font, ok := e.currentSession.Reader.PageFont(source, id); ok {
 		return font.FontName
+	}
+	return ""
+}
+
+// templateFontName 优先按模板页局部资源查找字体名称
+// 入参: templateID 模板标识, id 字体资源标识
+// 返回: string 字体名称
+func (e *businessEngine) templateFontName(templateID, id string) string {
+	if e.currentSession == nil || e.currentSession.Reader == nil || e.currentSession.doc == nil || id == "" {
+		return ""
+	}
+	target := strings.TrimLeft(strings.TrimSpace(templateID), "0")
+	if target == "" {
+		target = strings.TrimSpace(templateID)
+	}
+	for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+		cur := strings.TrimLeft(strings.TrimSpace(tpl.ID), "0")
+		if cur == "" {
+			cur = strings.TrimSpace(tpl.ID)
+		}
+		if cur != target {
+			continue
+		}
+		if content, err := e.currentSession.Reader.PageContent(ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc}); err == nil {
+			if font, ok := e.currentSession.Reader.PageFont(content, id); ok {
+				return font.FontName
+			}
+		}
+		break
 	}
 	return ""
 }

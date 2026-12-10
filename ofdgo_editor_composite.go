@@ -28,12 +28,14 @@ import (
 	"strings"
 )
 
-// ObjectPath 定位页面顶层对象或注解外观内的成员，Children为从0开始的逐层绘制序号
+// ObjectPath 定位页面顶层对象、模板页对象或注解外观内的成员，Children为从0开始的逐层绘制序号
+// Template非空时定位对应模板页内容，ID留空，Children首个序号定位模板页按绘制顺序排列的图元
 // Annotation非空时定位该注解的Appearance，ID留空
 // Signature非空时ID定位该签名的StampAnnot，不包含内部成员
 // 路径不依赖资源标识，几何变换、资源隔离及撤销重做不改变路径；成员增删或排序后需重新枚举
 type ObjectPath struct {
 	ID         string `json:"id"`
+	Template   string `json:"template,omitempty"`
 	Annotation string `json:"annotation,omitempty"`
 	Signature  string `json:"signature,omitempty"`
 	Children   []int  `json:"children,omitempty"`
@@ -116,6 +118,8 @@ func newEditorCompositeNode(data []byte) (*editorCompositeNode, error) {
 	var unit *CompositeGraphicUnit
 	object.Type = node.name.Local
 	switch object.Type {
+	case "Page":
+		object = GraphicObject{Type: "Page"}
 	case "Appearance":
 		var appearance Appearance
 		err = xml.Unmarshal(data, &appearance)
@@ -659,6 +663,9 @@ func (e *Editor) compositeScope(page int, path ObjectPath) (*Reader, *Renderer, 
 	if path.Signature != "" {
 		return nil, nil, nil, nil, fmt.Errorf("signature appearances have no editable children")
 	}
+	if path.Template != "" {
+		return e.templateScope(page, path)
+	}
 	if path.Annotation != "" {
 		return e.annotationScope(page, path)
 	}
@@ -1150,6 +1157,9 @@ func (e *Editor) editCompositeScope(page int, path ObjectPath, edit func(*Render
 		return err
 	}
 	defer reader.Close()
+	if path.Template != "" && renderer != nil && len(renderer.pageResources) > 0 {
+		defer e.bindParsedScope(renderer.pageResources)()
+	}
 	rollback := e.snapshotResources()
 	defer func() {
 		if err != nil {
@@ -1162,9 +1172,19 @@ func (e *Editor) editCompositeScope(page int, path ObjectPath, edit func(*Render
 	if err = edit(renderer, root, nodes); err != nil {
 		return err
 	}
+	if path.Template != "" {
+		if err = e.ensureTemplateNodeIDs(root); err != nil {
+			return err
+		}
+	}
 	data, changed, err := e.writeCompositeNode(root)
 	if err != nil || !changed {
 		return err
+	}
+	if path.Template != "" {
+		return e.remapStructureObjects(page, root.remaps, func() error {
+			return e.writeTemplateScope(page, path.Template, data, root.states)
+		})
 	}
 	if path.Annotation != "" {
 		return e.remapStructureObjects(page, root.remaps, func() error {

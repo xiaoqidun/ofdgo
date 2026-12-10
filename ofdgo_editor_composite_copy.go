@@ -44,7 +44,7 @@ type CompositeSelection struct {
 func compositeContainers(node *editorXML) []*editorXML {
 	var result []*editorXML
 	for _, child := range node.children {
-		if (child.name.Local == "Content" || child.name.Local == "PageBlock") && classifyOFDNamespace(child.name.Space) != ofdXMLUnknown {
+		if (child.name.Local == "Content" || child.name.Local == "Layer" || child.name.Local == "PageBlock") && classifyOFDNamespace(child.name.Space) != ofdXMLUnknown {
 			result = append(result, child)
 		}
 	}
@@ -77,7 +77,7 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 	if _, err := e.page(page); err != nil {
 		return nil, err
 	}
-	reader, _, root, nodes, err := e.compositeScope(page, path)
+	reader, renderer, root, nodes, err := e.compositeScope(page, path)
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +89,12 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 	slices.Sort(indexes)
 	var owner *editorCompositeNode
 	var container *editorXML
-	selection := &CompositeSelection{richText: make(map[int]*richTextSnapshot), editor: e, document: e.documentIdentity(), page: e.pages[page].ID, pageScope: e.pageLocalScope(page), path: ObjectPath{ID: path.ID, Annotation: path.Annotation, Children: slices.Clone(path.Children)}}
-	if path.Annotation == "" {
+	pageScope := e.pageLocalScope(page)
+	if path.Template != "" && renderer != nil {
+		pageScope = renderer.pageResources
+	}
+	selection := &CompositeSelection{richText: make(map[int]*richTextSnapshot), editor: e, document: e.documentIdentity(), page: e.pages[page].ID, pageScope: pageScope, path: ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: slices.Clone(path.Children)}}
+	if path.Annotation == "" && path.Template == "" {
 		if origin := e.objectOrigin(path.ID); origin != nil {
 			selection.source = origin.page
 		}
@@ -150,7 +154,7 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 	if _, err := e.page(page); err != nil {
 		return nil, err
 	}
-	if e.pages[page].ID != selection.page || path.ID != selection.path.ID || path.Annotation != selection.path.Annotation || !slices.Equal(path.Children, selection.path.Children) {
+	if e.pages[page].ID != selection.page || path.ID != selection.path.ID || path.Template != selection.path.Template || path.Annotation != selection.path.Annotation || !slices.Equal(path.Children, selection.path.Children) {
 		var result []int
 		err := e.pasteCompositeSelection(selection, func(objects []GraphicObject, _ []map[string]string) error {
 			var err error

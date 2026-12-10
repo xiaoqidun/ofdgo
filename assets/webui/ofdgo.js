@@ -1940,7 +1940,7 @@ el.pasteIntoButton.addEventListener("click", async () => {
 	}
 	if (!await clip.ready || !isForegroundDocument(owner)) return;
 	const canPasteIntoSelected = resolved.items.length === 1 && resolved.items[0].type === "CompositeObject" && !resolved.items[0].richText && canEditObject(resolved.items[0], "children");
-	const targetParent = canPasteIntoSelected ? resolved.items[0].id : objectParent(resolved.item) || "";
+	const targetParent = canPasteIntoSelected ? resolved.items[0].id : pasteScopeParent(resolved.item);
 	let dx = 3, dy = 3;
 	if (canPasteIntoSelected && clip.bounds) {
 		const host = resolved.items[0];
@@ -3454,6 +3454,7 @@ function snapshotEditorItem(item) {
 		type: item.type,
 		order: item.order,
 		scoped: Boolean(item.scoped),
+		template: item.template,
 		container: item.container,
 		parent: item.parent,
 		richText: Boolean(item.richText),
@@ -3556,7 +3557,7 @@ function openObjectStyle() {
 	el.exportSelectionButton.disabled = !items.length || items.some(item => item.type === "Signature");
 	const clip = workspace.objectClipboard;
 	const pasteParent = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && canEditObject(items[0], "children")
-		? items[0].id : objectParent(canvasEditor.selected);
+		? items[0].id : pasteScopeParent(canvasEditor.selected);
 	const blockedContainer = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && !canEditObject(items[0], "children");
 	el.pasteIntoButton.disabled = !(clip && state.objectClipboardToken === clip.token) || !pageCan("insert") || blockedContainer;
 	el.pasteIntoButton.textContent = pasteParent ? "粘入容器" : "粘贴";
@@ -6006,6 +6007,8 @@ function openObjectPicker(items = canvasEditor.pageItems(state.pageIndex)) {
 		button.type = "button";
 		const labelID = item.id.startsWith("signature:")
 			? item.id.slice(10).split(":").map(part => { try { return decodeURIComponent(part.replaceAll("+", " ")); } catch { return part; } }).join(" / ")
+			: item.id.startsWith("template:")
+			? item.id.slice(9).split("/").map(part => { try { return decodeURIComponent(part.replaceAll("+", " ")); } catch { return part; } }).join(" / ")
 			: item.id.replace("annotation:", "");
 		button.textContent = `${kinds[item.annotationType] || labels[item.type] || "对象"} · ${item.text || item.remark || labelID}`;
 		button.title = button.textContent;
@@ -6224,6 +6227,13 @@ function objectParent(item) {
 	return parents.every(parent => parent === parents[0]) ? parents[0] || "" : null;
 }
 
+function pasteScopeParent(item) {
+	const members = item?.items || (item ? [item] : []);
+	if (!members.length) return "";
+	const parents = members.map(member => member?.parent || "");
+	return parents.every(parent => parent === parents[0]) ? parents[0] || "" : "";
+}
+
 function mountEditorObjects(index, page, surface) {
 	const objects = [];
 	const append = members => {
@@ -6254,7 +6264,7 @@ async function loadEditorMembers(tab, page, index) {
 	}
 	for (const key of [...paths].sort((a, b) => a.split("/").length - b.split("/").length)) {
 		if (page.members.has(key)) continue;
-		const parent = key.includes("/") ? page.members.get(key.slice(0, key.lastIndexOf("/"))) : page.objects;
+		const parent = key.includes("/") ? (page.members.get(key.slice(0, key.lastIndexOf("/"))) || page.objects) : page.objects;
 		if (!parent?.some(item => item.id === key && canEditObject(item, "children"))) continue;
 		const members = await callTabWASM(tab, "ofdgoCompositeObjects", index, key);
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
@@ -7422,8 +7432,9 @@ async function changeDocument(name, item, ...args) {
 					? (queuedMembers && queuedMembers.length === ids.length && queuedMembers.every(Boolean)
 						? queuedMembers
 						: ids.map(id => {
-							const parent = typeof id === "string" && id.includes("/") ? id.slice(0, id.lastIndexOf("/")) : "";
-							return ids.length === 1 ? item : { scoped: Boolean(parent), parent };
+							const templateRoot = typeof id === "string" && id.startsWith("template:") && id.indexOf("/") === id.lastIndexOf("/");
+							const parent = !templateRoot && typeof id === "string" && id.includes("/") ? id.slice(0, id.lastIndexOf("/")) : "";
+							return ids.length === 1 ? item : { scoped: Boolean(parent) || templateRoot, parent };
 						}))
 					: [item];
 				if (pageView.pageShell(item.index)?.classList.contains("rendered") && ids.length && ids.every(id => typeof id === "string")) {
@@ -7659,7 +7670,8 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		const newTargetPage = doc.pages?.[targetPageIndex];
 		const sameTargetPageSize = Boolean(oldTargetPage && newTargetPage
 			&& oldTargetPage.id === newTargetPage.id && oldTargetPage.width === newTargetPage.width && oldTargetPage.height === newTargetPage.height);
-		const singlePageEdit = candidateSinglePage && sameTargetPageSize;
+		const multiPageAllChanged = Boolean(doc.changes?.all) && doc.pageCount > 1;
+		const singlePageEdit = candidateSinglePage && sameTargetPageSize && !multiPageAllChanged;
 		const inPlacePage = singlePageEdit && !doc.resynchronized;
 		const partialUndo = restoring && !doc.resynchronized && !changingFont && Boolean(changedPages?.length) && samePagesGeometry(state.doc, doc);
 		if (singlePageUndo && location) canvasEditor.pendingSelection = { index: singleChangedPage, ids: location.ids };
@@ -7682,8 +7694,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 				const keepScroll = doc.pageIndex === undefined && page.id === previous.id && pageIndex === state.pageIndex
 					&& page.width === previous.width && page.height === previous.height;
 				const keepSearch = name === "ofdgoReplaceText" || name === "ofdgoRedactSearch" || restoring;
+				const fallbackSelection = !clearSelection && item && typeof item.index === "number" && ids.length ? { index: item.index, ids } : null;
 				await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex, fitMode: state.fitMode, scale: state.scale,
-					keepPreview: true, keepSearch, clearSelection, selection: restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : nextSelection,
+					keepPreview: true, keepSearch, clearSelection, selection: restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : (nextSelection || fallbackSelection),
 					previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
 			}
 		}
@@ -14922,7 +14935,7 @@ async function pasteEditorContent(event) {
 				offset[axis] = Math.max(visible[axis] + margin, Math.min(position, visible[axis] + visible[size] - margin - bounds[size])) - bounds[axis];
 			}
 		}
-		const scopeParent = objectParent(canvasEditor.selected) || "";
+		const scopeParent = pasteScopeParent(canvasEditor.selected);
 		const pasteArgs = local && scopeParent ? [index, token, offset.x, offset.y, scopeParent] : [index, local ? token : clipboard.data, offset.x, offset.y];
 		if (await changeDocument(local ? "ofdgoPasteObjects" : "ofdgoImportObjects", null, ...pasteArgs)) {
 			clipboard.target = target;

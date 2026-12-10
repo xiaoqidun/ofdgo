@@ -643,6 +643,7 @@ func (e *Editor) commitBookmarkSnapshot(reader *Reader) error {
 	}
 	if before.source != nil {
 		e.source.annotationStates = before.source.annotationStates
+		e.source.templateStates = before.source.templateStates
 	}
 	return nil
 }

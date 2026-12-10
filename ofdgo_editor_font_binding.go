@@ -1525,12 +1525,21 @@ func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) err
 // 入参: ctx 取消Context, source 修改前的编辑状态
 // 返回: error 页面读取或取消错误
 func (e *Editor) retainLoadedStates(ctx context.Context, source *Editor) error {
-	if source.source != nil && len(source.source.annotationStates) != 0 && e.source != nil {
-		cloned := make(map[string]map[string]editorCompositeState, len(source.source.annotationStates))
-		for key, states := range source.source.annotationStates {
-			cloned[key] = maps.Clone(states)
+	if source.source != nil && e.source != nil {
+		if len(source.source.annotationStates) != 0 {
+			cloned := make(map[string]map[string]editorCompositeState, len(source.source.annotationStates))
+			for key, states := range source.source.annotationStates {
+				cloned[key] = maps.Clone(states)
+			}
+			e.source.annotationStates = cloned
 		}
-		e.source.annotationStates = cloned
+		if len(source.source.templateStates) != 0 {
+			cloned := make(map[string]map[string]editorCompositeState, len(source.source.templateStates))
+			for key, states := range source.source.templateStates {
+				cloned[key] = maps.Clone(states)
+			}
+			e.source.templateStates = cloned
+		}
 	}
 	pageMap := make(map[string]int, len(e.pages))
 	for i, page := range e.pages {

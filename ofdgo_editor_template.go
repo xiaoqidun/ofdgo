@@ -440,7 +440,11 @@ func (e *Editor) ReplaceTemplateFromPage(id string, page int) error {
 			return err
 		}
 		data = editorPatchXML(data, []editorXMLPatch{patch, {next.start, next.end, nil}})
-		return e.commitLayerTemplateParts(r, map[string][]byte{r.documentRoot: data})
+		if err := e.commitLayerTemplateParts(r, map[string][]byte{r.documentRoot: data}); err != nil {
+			return err
+		}
+		e.clearTemplateState(id)
+		return nil
 	})
 }
 
@@ -448,41 +452,47 @@ func (e *Editor) ReplaceTemplateFromPage(id string, page int) error {
 // 入参: id 模板标识
 // 返回: error 标识、被引用或结构错误
 func (e *Editor) DeleteTemplate(id string) error {
-	return e.editTemplateDefinition(id, func(r *Reader, data []byte, node *editorXML) ([]byte, error) {
-		ctx := context.Background()
-		doc, err := r.docInternal()
-		if err != nil {
-			return nil, err
-		}
-		if err := r.preloadPageHeadersContext(ctx, doc.Pages.Page); err != nil {
-			return nil, err
-		}
-		for i, item := range doc.Pages.Page {
-			page, err := r.readPageHeaderContext(ctx, item)
+	return e.Transaction(func(_ *Editor) error {
+		if err := e.editTemplateDefinition(id, func(r *Reader, data []byte, node *editorXML) ([]byte, error) {
+			ctx := context.Background()
+			doc, err := r.docInternal()
 			if err != nil {
 				return nil, err
 			}
-			for _, ref := range page.Template {
-				if sameResourceID(ref.TemplateID, id) {
-					return nil, fmt.Errorf("template %q is referenced by page %d", id, i)
-				}
-			}
-		}
-		for _, tpl := range doc.CommonData.TemplatePage {
-			if sameResourceID(tpl.ID, id) {
-				continue
-			}
-			page, err := r.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
-			if err != nil {
+			if err := r.preloadPageHeadersContext(ctx, doc.Pages.Page); err != nil {
 				return nil, err
 			}
-			for _, ref := range page.Template {
-				if sameResourceID(ref.TemplateID, id) {
-					return nil, fmt.Errorf("template %q is referenced by template %q", id, tpl.ID)
+			for i, item := range doc.Pages.Page {
+				page, err := r.readPageHeaderContext(ctx, item)
+				if err != nil {
+					return nil, err
+				}
+				for _, ref := range page.Template {
+					if sameResourceID(ref.TemplateID, id) {
+						return nil, fmt.Errorf("template %q is referenced by page %d", id, i)
+					}
 				}
 			}
+			for _, tpl := range doc.CommonData.TemplatePage {
+				if sameResourceID(tpl.ID, id) {
+					continue
+				}
+				page, err := r.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+				if err != nil {
+					return nil, err
+				}
+				for _, ref := range page.Template {
+					if sameResourceID(ref.TemplateID, id) {
+						return nil, fmt.Errorf("template %q is referenced by template %q", id, tpl.ID)
+					}
+				}
+			}
+			return editorPatchXML(data, []editorXMLPatch{{node.start, node.end, nil}}), nil
+		}); err != nil {
+			return err
 		}
-		return editorPatchXML(data, []editorXMLPatch{{node.start, node.end, nil}}), nil
+		e.clearTemplateState(id)
+		return nil
 	})
 }
 

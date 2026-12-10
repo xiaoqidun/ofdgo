@@ -66,12 +66,22 @@ func editorTargetGroups(paths []ObjectPath) ([]string, []string, []editorTargetG
 	var objects, annotations []string
 	var groups []editorTargetGroup
 	for i, path := range paths {
-		if path.Signature != "" || (path.ID == "") == (path.Annotation == "") || slices.ContainsFunc(path.Children, func(index int) bool { return index < 0 }) {
+		kinds := 0
+		if path.ID != "" {
+			kinds++
+		}
+		if path.Template != "" {
+			kinds++
+		}
+		if path.Annotation != "" {
+			kinds++
+		}
+		if path.Signature != "" || kinds != 1 || path.Template != "" && len(path.Children) == 0 || slices.ContainsFunc(path.Children, func(index int) bool { return index < 0 }) {
 			return nil, nil, nil, fmt.Errorf("invalid object path")
 		}
 		for _, other := range paths[:i] {
 			length := min(len(path.Children), len(other.Children))
-			if path.ID == other.ID && path.Annotation == other.Annotation && slices.Equal(path.Children[:length], other.Children[:length]) {
+			if path.ID == other.ID && path.Template == other.Template && path.Annotation == other.Annotation && slices.Equal(path.Children[:length], other.Children[:length]) {
 				return nil, nil, nil, fmt.Errorf("selection paths overlap")
 			}
 		}
@@ -86,7 +96,7 @@ func editorTargetGroups(paths []ObjectPath) ([]string, []string, []editorTargetG
 		index := path.Children[len(path.Children)-1]
 		path.Children = slices.Clone(path.Children[:len(path.Children)-1])
 		group := slices.IndexFunc(groups, func(group editorTargetGroup) bool {
-			return path.ID == group.path.ID && path.Annotation == group.path.Annotation && slices.Equal(path.Children, group.path.Children)
+			return path.ID == group.path.ID && path.Template == group.path.Template && path.Annotation == group.path.Annotation && slices.Equal(path.Children, group.path.Children)
 		})
 		if group < 0 {
 			groups = append(groups, editorTargetGroup{path: path, indexes: []int{index}})
@@ -96,6 +106,9 @@ func editorTargetGroups(paths []ObjectPath) ([]string, []string, []editorTargetG
 	}
 	slices.SortFunc(groups, func(a, b editorTargetGroup) int {
 		if order := cmp.Compare(a.path.ID, b.path.ID); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(a.path.Template, b.path.Template); order != 0 {
 			return order
 		}
 		if order := cmp.Compare(a.path.Annotation, b.path.Annotation); order != 0 {
@@ -119,7 +132,7 @@ func splitSignatureTargets(paths []ObjectPath) ([]ObjectPath, []ObjectPath, erro
 			regular = append(regular, path)
 			continue
 		}
-		if path.ID == "" || path.Annotation != "" || len(path.Children) != 0 || slices.ContainsFunc(signatures, func(other ObjectPath) bool { return other.Signature == path.Signature && other.ID == path.ID }) {
+		if path.ID == "" || path.Template != "" || path.Annotation != "" || len(path.Children) != 0 || slices.ContainsFunc(signatures, func(other ObjectPath) bool { return other.Signature == path.Signature && other.ID == path.ID }) {
 			return nil, nil, fmt.Errorf("invalid or duplicate signature appearance path")
 		}
 		signatures = append(signatures, path)
@@ -446,6 +459,9 @@ func (e *Editor) CaptureTargets(page int, paths []ObjectPath) (*ObjectSelection,
 				return -1
 			}
 			return compareEditorPosition(positions[a.ID], positions[b.ID])
+		}
+		if a.Template != b.Template {
+			return cmp.Compare(a.Template, b.Template)
 		}
 		if a.Annotation != b.Annotation {
 			return cmp.Compare(a.Annotation, b.Annotation)
@@ -775,10 +791,10 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 				}
 				continue
 			}
-			parent := ObjectPath{ID: p.ID, Annotation: p.Annotation, Children: p.Children[:len(p.Children)-1]}
+			parent := ObjectPath{ID: p.ID, Template: p.Template, Annotation: p.Annotation, Children: p.Children[:len(p.Children)-1]}
 			idx := -1
 			for bi, existing := range batches {
-				if existing.parent.ID == parent.ID && existing.parent.Annotation == parent.Annotation && slices.Equal(existing.parent.Children, parent.Children) {
+				if existing.parent.ID == parent.ID && existing.parent.Template == parent.Template && existing.parent.Annotation == parent.Annotation && slices.Equal(existing.parent.Children, parent.Children) {
 					idx = bi
 					break
 				}
@@ -845,7 +861,7 @@ func (e *Editor) StyleTargetsFonts(page int, paths []ObjectPath, changes []TextF
 	}
 	return e.Transaction(func(e *Editor) error {
 		for _, path := range paths {
-			if path.Annotation != "" {
+			if path.Annotation != "" || path.Template != "" && len(path.Children) == 0 {
 				return ErrNotRichText
 			}
 			var object GraphicObject

@@ -196,7 +196,17 @@ func (e *Editor) DetectTextParagraph(page int, seed ObjectPath) (TextParagraph, 
 // 返回: TextParagraph 探测到的段落信息, error 路径或对象错误
 func (e *Editor) detectTextParagraph(page int, seed ObjectPath, excluded map[string]bool) (TextParagraph, error) {
 	defer e.bindPageIndex(page)()
-	if seed.Signature != "" || (seed.ID == "") == (seed.Annotation == "") {
+	kinds := 0
+	if seed.ID != "" {
+		kinds++
+	}
+	if seed.Template != "" {
+		kinds++
+	}
+	if seed.Annotation != "" {
+		kinds++
+	}
+	if seed.Signature != "" || kinds != 1 {
 		return TextParagraph{}, fmt.Errorf("invalid text paragraph seed path")
 	}
 	var root *ObjectPath
@@ -208,7 +218,7 @@ func (e *Editor) detectTextParagraph(page int, seed ObjectPath, excluded map[str
 		parent.Children = slices.Clone(parent.Children[:len(parent.Children)-1])
 		root = &parent
 	} else {
-		if seed.Annotation != "" {
+		if seed.Annotation != "" || seed.Template != "" {
 			return TextParagraph{}, fmt.Errorf("paragraph detection requires a text object")
 		}
 		seedID = seed.ID
@@ -1245,7 +1255,7 @@ func (e *Editor) shiftFollowingParagraphs(page int, root *ObjectPath, selfID str
 	}
 	footerLimit := pageBox.Y + pageBox.H*0.9
 	safeBottom := pageBox.Y + pageBox.H - 5
-	if root != nil {
+	if root != nil && (root.Template == "" || len(root.Children) != 0) {
 		if parentBox, bErr := e.TargetsBounds(page, []ObjectPath{*root}); bErr == nil && parentBox.H > 0 {
 			safeBottom = math.Min(safeBottom, parentBox.Y+parentBox.H)
 			footerLimit = math.Max(safeBottom, footerLimit)

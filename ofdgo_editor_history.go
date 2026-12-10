@@ -148,11 +148,16 @@ func sameEditorSourceMeta(a, b *editorSource) bool {
 	if !reflect.DeepEqual(a.info, b.info) || !maps.Equal(a.annotationPages, b.annotationPages) || !maps.Equal(a.retiredAttachments, b.retiredAttachments) || !maps.Equal(a.removedAttachments, b.removedAttachments) {
 		return false
 	}
-	if len(a.annotationStates) != len(b.annotationStates) || len(a.structureObjects) != len(b.structureObjects) || len(a.structureStarts) != len(b.structureStarts) {
+	if len(a.annotationStates) != len(b.annotationStates) || len(a.templateStates) != len(b.templateStates) || len(a.structureObjects) != len(b.structureObjects) || len(a.structureStarts) != len(b.structureStarts) {
 		return false
 	}
 	for k, av := range a.annotationStates {
 		if bv, ok := b.annotationStates[k]; !ok || !maps.Equal(av, bv) {
+			return false
+		}
+	}
+	for k, av := range a.templateStates {
+		if bv, ok := b.templateStates[k]; !ok || !maps.Equal(av, bv) {
 			return false
 		}
 	}
@@ -237,6 +242,7 @@ func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
 	source.info = cloneEditorData(src.info)
 	source.pageResList = slices.Clone(src.pageResList)
 	source.annotationStates = cloneNestedMap(src.annotationStates)
+	source.templateStates = cloneNestedMap(src.templateStates)
 	source.annotationPages = maps.Clone(src.annotationPages)
 	source.retiredAttachments = maps.Clone(src.retiredAttachments)
 	source.removedAttachments = maps.Clone(src.removedAttachments)

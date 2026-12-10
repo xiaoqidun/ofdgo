@@ -65,6 +65,12 @@ type pageWalkObjectSuppressor interface {
 	endSuppressObjects()
 }
 
+// pageWalkTemplateGroup 允许后端访问器为页面直接引用的模板页输出可编辑对象分组
+type pageWalkTemplateGroup interface {
+	beginTemplateObjects(id string) bool
+	endTemplateObjects()
+}
+
 // pageWalkCompositeFormRenderer 允许后端访问器按需将复合图元引用直接输出为表单对象
 type pageWalkCompositeFormRenderer interface {
 	renderCompositeForm(ref *CompositeGraphicUnit, object CompositeObject, matrix Matrix, clip *GeometryPath, references map[*CompositeGraphicUnit]bool) (bool, error)
@@ -267,7 +273,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 				if template == nil {
 					continue
 				}
-				if err := r.walkTemplatePage(template, offsetX, offsetY, pageOrigin, visitor); err != nil {
+				if err := r.walkTemplatePage(ref.TemplateID, template, offsetX, offsetY, pageOrigin, visitor); err != nil {
 					return err
 				}
 			}
@@ -362,10 +368,16 @@ func (r *Renderer) WalkObjectContext(ctx context.Context, object *GraphicObject,
 }
 
 // walkTemplatePage 访问模板页并在访问器支持时复用其缓存或表单输出
-// 入参: template 模板页内容, offsetX 页面视口横偏移, offsetY 页面视口纵偏移, pageOrigin 页面原点变换, visitor 页面访问器
+// 入参: templateID 模板标识, template 模板页内容, offsetX 页面视口横偏移, offsetY 页面视口纵偏移, pageOrigin 页面原点变换, visitor 页面访问器
 // 返回: error 遍历或访问器错误
-func (r *Renderer) walkTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix, visitor PageVisitor) error {
-	if suppressor, ok := visitor.(pageWalkObjectSuppressor); ok {
+func (r *Renderer) walkTemplatePage(templateID string, template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix, visitor PageVisitor) error {
+	grouped := false
+	if group, ok := visitor.(pageWalkTemplateGroup); ok && !r.renderingTemplate {
+		grouped = group.beginTemplateObjects(templateID)
+	}
+	if grouped {
+		defer visitor.(pageWalkTemplateGroup).endTemplateObjects()
+	} else if suppressor, ok := visitor.(pageWalkObjectSuppressor); ok {
 		suppressor.beginSuppressObjects()
 		defer suppressor.endSuppressObjects()
 	}
