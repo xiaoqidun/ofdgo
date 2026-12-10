@@ -499,7 +499,15 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 						unitExtent = Box{W: m.ref.unit.Width, H: m.ref.unit.Height}
 					}
 					parentMat := matrix.Multiply(m.parent)
-					tb, _ := tightTransformedBounds(m.object, mb, mCTM, parentMat, unitExtent)
+					layerDP := ""
+					for i := len(m.drawParams) - 1; i >= 0; i-- {
+						if m.drawParams[i] != "" {
+							layerDP = m.drawParams[i]
+							break
+						}
+					}
+					intrinsic, _ := objectClippedByBoundary(m.object, parentMat, renderer, layerDP, unitExtent)
+					tb := tightTransformedBounds(m.object, mb, mCTM, parentMat, intrinsic)
 					if m.object.Type == "PathObject" && m.object.PathObject != nil {
 						if pad := annotationPathStrokePad(renderer, m, parentMat.Multiply(mCTM)); pad > 0 {
 							tb.X -= pad

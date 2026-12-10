@@ -1225,26 +1225,27 @@ func (e *Editor) transformCompositeMember(renderer *Renderer, n *editorComposite
 		object = compositeBoundary(object, n.parent, true)
 	}
 	local := inverse.Multiply(matrix).Multiply(n.parent)
-	if objectNeedsContainerTransform(object, local, renderer) {
+	layerDrawParam := ""
+	for i := len(n.drawParams) - 1; i >= 0; i-- {
+		if n.drawParams[i] != "" {
+			layerDrawParam = n.drawParams[i]
+			break
+		}
+	}
+	var unitExtent Box
+	if object.Type == "CompositeObject" && n.ref != nil && n.ref.unit != nil && n.ref.unit.Width > 0 && n.ref.unit.Height > 0 {
+		unitExtent = Box{W: n.ref.unit.Width, H: n.ref.unit.Height}
+	}
+	intrinsic, needsClipContainer := objectClippedByBoundary(object, local, renderer, layerDrawParam, unitExtent)
+	if needsClipContainer || objectNeedsContainerTransform(object, local, renderer) {
 		object.setCompositeState(n.states[editorObjectID(object)])
 		origin := &editorObjectOrigin{data: n.data, node: n.node, object: n.object}
-		layerDrawParam := ""
-		for i := len(n.drawParams) - 1; i >= 0; i-- {
-			if n.drawParams[i] != "" {
-				layerDrawParam = n.drawParams[i]
-				break
-			}
-		}
 		object, err = e.transformObjectResource(object, local, origin, renderer, layerDrawParam)
 		if err != nil {
 			return err
 		}
 	} else {
-		var unitExtent Box
-		if object.Type == "CompositeObject" && n.ref != nil && n.ref.unit != nil && n.ref.unit.Width > 0 && n.ref.unit.Height > 0 {
-			unitExtent = Box{W: n.ref.unit.Width, H: n.ref.unit.Height}
-		}
-		object = transformEditorMatrixWithExtent(object, local, unitExtent)
+		object = transformEditorMatrixWithExtent(object, local, intrinsic)
 	}
 	if basic && object.Type == n.object.Type && !n.boundaryInCTM {
 		object = compositeBoundary(object, n.parent, false)
@@ -1291,6 +1292,12 @@ func (e *Editor) writeCompositeNode(node *editorCompositeNode) ([]byte, bool, er
 			return nil, false, err
 		}
 		if changed {
+			if child.span.parent != nil {
+				data, err = editorXMLStripInheritedNamespaces(data, child.span.parent)
+				if err != nil {
+					return nil, false, err
+				}
+			}
 			patches = append(patches, editorXMLPatch{child.span.start, child.span.end, data})
 			node.remaps = append(node.remaps, child.remaps...)
 			removeCompositeStates(states, child.node)

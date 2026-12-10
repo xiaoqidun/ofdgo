@@ -183,13 +183,143 @@ func cornersMatchBox(corners [4]Point, w, h float64) bool {
 	return true
 }
 
+// pathIntrinsicBounds 计算路径对象在自身CTM之前局部空间中的自然外接框，并判定原Boundary是否实质裁切了路径几何
+// 入参: p 路径对象, before 原边界, beforeCTM 原CTM, renderer 资源解析器（可为nil）, layerDrawParam 所在图层绘制参数
+// 返回: Box 局部自然外接框, bool 是否被原Boundary裁切, bool 是否解析成功
+func pathIntrinsicBounds(p *PathObject, before Box, beforeCTM Matrix, renderer *Renderer, layerDrawParam string) (Box, bool, bool) {
+	if p == nil {
+		return Box{}, false, false
+	}
+	raw, err := ParseGeometryPath(p.AbbreviatedData)
+	if err != nil || len(raw) == 0 {
+		return Box{}, false, false
+	}
+	rawBox, err := raw.Bounds()
+	if err != nil {
+		return Box{}, false, false
+	}
+	mappedPath, err := raw.Transform(beforeCTM)
+	if err != nil {
+		return Box{}, false, false
+	}
+	mappedBox, err := mappedPath.Bounds()
+	if err != nil {
+		return Box{}, false, false
+	}
+	eps := math.Max(1e-3, 1e-4*math.Max(before.W, before.H))
+	if mappedBox.X < -eps || mappedBox.Y < -eps || mappedBox.X+mappedBox.W > before.W+eps || mappedBox.Y+mappedBox.H > before.H+eps {
+		return Box{}, true, true
+	}
+	if p.Stroke == nil || *p.Stroke {
+		lw := 0.0
+		if p.LineWidthSet || p.LineWidth > 0 {
+			lw = p.LineWidth
+		} else if renderer != nil {
+			dp := renderer.drawParamDefaults(p.DrawParam, renderer.drawParamDefaults(layerDrawParam, nil))
+			if dp != nil && (dp.LineWidthSet || dp.LineWidth > 0) {
+				lw = dp.LineWidth
+			} else {
+				lw = defaultPathLineWidth
+			}
+		} else {
+			lw = defaultPathLineWidth
+		}
+		if lw > 0 {
+			pad := lw / 2
+			stroked := Box{X: rawBox.X - pad, Y: rawBox.Y - pad, W: rawBox.W + lw, H: rawBox.H + lw}
+			if rawBox.W <= 0 || rawBox.H <= 0 {
+				return stroked, false, true
+			}
+			mappedStroked := beforeCTM.TransformBox(stroked)
+			if mappedStroked.X >= -eps && mappedStroked.Y >= -eps && mappedStroked.X+mappedStroked.W <= before.W+eps && mappedStroked.Y+mappedStroked.H <= before.H+eps {
+				return stroked, false, true
+			}
+		}
+	}
+	if rawBox.W <= 0 || rawBox.H <= 0 {
+		return Box{}, false, false
+	}
+	return rawBox, false, true
+}
+
+// textIntrinsicBounds 度量文字对象在自身CTM之前局部空间中的真实字形外接框，并判定原Boundary是否显著裁切了文字
+// 入参: t 文字对象, before 原边界, beforeCTM 原CTM, renderer 资源度量器, layerDrawParam 所在图层绘制参数
+// 返回: Box 局部紧致外接框, bool 是否被原Boundary显著裁切, bool 是否度量成功
+func textIntrinsicBounds(t *TextObject, before Box, beforeCTM Matrix, renderer *Renderer, layerDrawParam string) (Box, bool, bool) {
+	if t == nil || renderer == nil {
+		return Box{}, false, false
+	}
+	const probeExtent = 1e5
+	probe := *t
+	probe.Boundary = editorBoxString(Box{X: -probeExtent, Y: -probeExtent, W: 2 * probeExtent, H: 2 * probeExtent})
+	probe.CTM = TranslationMatrix(probeExtent, probeExtent).String()
+	probe.Clips = nil
+	rawBox, err := renderer.ObjectBounds(GraphicObject{Type: "TextObject", TextObject: &probe}, layerDrawParam)
+	if err != nil || rawBox.W <= 0 || rawBox.H <= 0 {
+		return Box{}, false, false
+	}
+	mapped := beforeCTM.TransformBox(rawBox)
+	scale := math.Max(math.Hypot(beforeCTM.a, beforeCTM.b), math.Hypot(beforeCTM.c, beforeCTM.d))
+	if !finite(scale) || scale <= 1e-12 {
+		scale = 1
+	}
+	tol := math.Max(0.25, 0.25*t.Size*scale)
+	if mapped.X < -tol || mapped.Y < -tol || mapped.X+mapped.W > before.W+tol || mapped.Y+mapped.H > before.H+tol {
+		return Box{}, true, true
+	}
+	pad := math.Min(0.5, 0.1*t.Size)
+	tight := Box{X: rawBox.X - pad, Y: rawBox.Y - pad, W: rawBox.W + 2*pad, H: rawBox.H + 2*pad}
+	if t.layout != nil {
+		if frame, fErr := t.TextFrame(); fErr == nil && frame.W > 0 && frame.H > 0 {
+			tight = unionTextBox(tight, frame)
+		}
+	}
+	return tight, false, true
+}
+
+// objectClippedByBoundary 判定对象在非轴对齐变换前是否依赖原Boundary裁切超界内容，并返回局部紧致外接框
+// 入参: object 图形对象, matrix 目标变换, renderer 资源度量器（可为nil）, layerDrawParam 所在图层绘制参数, unitExtent 复合资源尺寸
+// 返回: Box 局部紧致外接框, bool 是否需封装复合资源以无歧义保留斜裁剪
+func objectClippedByBoundary(object GraphicObject, matrix Matrix, renderer *Renderer, layerDrawParam string, unitExtent Box) (Box, bool) {
+	rawBoundary, rawCTM := editorGeometry(object)
+	before, err := ParseBox(rawBoundary)
+	if err != nil || before.W <= 0 || before.H <= 0 {
+		return unitExtent, false
+	}
+	beforeCTM := NewMatrix(rawCTM)
+	if object.Type == "ImageObject" && rawCTM == "" {
+		beforeCTM = Matrix{a: before.W, d: before.H}
+	}
+	beforeClipped := clipsContainedInBox(*editorObjectClips(&object), beforeCTM, before)
+	eps := math.Max(1e-4, 1e-5*math.Max(before.W, before.H))
+	var intrinsic Box
+	clipped := false
+	switch object.Type {
+	case "ImageObject":
+		intrinsic = Box{W: 1, H: 1}
+		mapped := beforeCTM.TransformBox(intrinsic)
+		clipped = mapped.X < -eps || mapped.Y < -eps || mapped.X+mapped.W > before.W+eps || mapped.Y+mapped.H > before.H+eps
+	case "CompositeObject":
+		if unitExtent.W > 0 && unitExtent.H > 0 {
+			intrinsic = unitExtent
+			mapped := beforeCTM.TransformBox(intrinsic)
+			clipped = mapped.X < -eps || mapped.Y < -eps || mapped.X+mapped.W > before.W+eps || mapped.Y+mapped.H > before.H+eps
+		}
+	case "PathObject":
+		intrinsic, clipped, _ = pathIntrinsicBounds(object.PathObject, before, beforeCTM, renderer, layerDrawParam)
+	case "TextObject":
+		intrinsic, clipped, _ = textIntrinsicBounds(object.TextObject, before, beforeCTM, renderer, layerDrawParam)
+	}
+	return intrinsic, !matrixAxisAligned(matrix) && !beforeClipped && clipped
+}
+
 // tightTransformedBounds 计算对象在matrix变换后的紧致外接框，防止连续自由旋转导致Boundary指数膨胀
-// 入参: object 原对象, before 原边界, beforeCTM 原CTM, matrix 父坐标系变换, unitExtent 复合资源已知尺寸
-// 返回: Box 紧致变换后外接框, bool 对象内容本身是否已严格受限于紧致外框而无需追加外框裁剪
-func tightTransformedBounds(object GraphicObject, before Box, beforeCTM Matrix, matrix Matrix, unitExtent Box) (Box, bool) {
+// 入参: object 原对象, before 原边界, beforeCTM 原CTM, matrix 父坐标系变换, intrinsic 对象自身CTM前的局部外接框
+// 返回: Box 紧致变换后外接框
+func tightTransformedBounds(object GraphicObject, before Box, beforeCTM Matrix, matrix Matrix, intrinsic Box) Box {
 	fallback := matrix.TransformBox(before)
 	if before.W <= 0 || before.H <= 0 {
-		return fallback, false
+		return fallback
 	}
 	eps := math.Max(1e-4, 1e-5*math.Max(before.W, before.H))
 	toParent := matrix.Multiply(TranslationMatrix(before.X, before.Y))
@@ -218,34 +348,44 @@ func tightTransformedBounds(object GraphicObject, before Box, beforeCTM Matrix, 
 			}
 		}
 		if hasTight {
-			return tight, false
+			return tight
 		}
 	}
-	var intrinsic Box
-	if object.Type == "ImageObject" {
-		intrinsic = Box{W: 1, H: 1}
-	} else if object.Type == "CompositeObject" && unitExtent.W > 0 && unitExtent.H > 0 {
-		intrinsic = unitExtent
+	if intrinsic.W <= 0 || intrinsic.H <= 0 {
+		switch object.Type {
+		case "ImageObject":
+			intrinsic = Box{W: 1, H: 1}
+		case "PathObject":
+			if box, clipped, ok := pathIntrinsicBounds(object.PathObject, before, beforeCTM, nil, ""); ok && !clipped {
+				intrinsic = box
+			}
+		}
 	}
 	if intrinsic.W > 0 && intrinsic.H > 0 {
-		raw := [4]Point{{0, 0}, {intrinsic.W, 0}, {intrinsic.W, intrinsic.H}, {0, intrinsic.H}}
+		raw := [4]Point{
+			{intrinsic.X, intrinsic.Y},
+			{intrinsic.X + intrinsic.W, intrinsic.Y},
+			{intrinsic.X + intrinsic.W, intrinsic.Y + intrinsic.H},
+			{intrinsic.X, intrinsic.Y + intrinsic.H},
+		}
 		var localPts [4]Point
 		for i, pt := range raw {
 			x, y := beforeCTM.Transform(pt.X, pt.Y)
 			localPts[i] = Point{X: x, Y: y}
 		}
-		if localBox, ok := pointsBounds(localPts[:]); ok && localBox.X >= -eps && localBox.Y >= -eps && localBox.X+localBox.W <= before.W+eps && localBox.Y+localBox.H <= before.H+eps {
+		localBox, ok := pointsBounds(localPts[:])
+		if ok && (object.Type == "PathObject" || object.Type == "TextObject" || localBox.X >= -eps && localBox.Y >= -eps && localBox.X+localBox.W <= before.W+eps && localBox.Y+localBox.H <= before.H+eps) {
 			var mapped [4]Point
 			for i, pt := range localPts {
 				x, y := toParent.Transform(pt.X, pt.Y)
 				mapped[i] = Point{X: x, Y: y}
 			}
 			if box, ok := pointsBounds(mapped[:]); ok {
-				return box, true
+				return box
 			}
 		}
 	}
-	return fallback, false
+	return fallback
 }
 
 // editorMatrixSimilarity 判断矩阵线性部分是否为旋转、镜像与均匀缩放组成的相似变换
@@ -465,9 +605,9 @@ func transformEditorMatrix(object GraphicObject, matrix Matrix) GraphicObject {
 }
 
 // transformEditorMatrixWithExtent 在所在坐标系中变换对象，利用紧致几何外框抑制连续旋转膨胀并同步变换对象着色
-// 入参: object 对象, matrix 所在坐标系中的变换, unitExtent 复合资源已知尺寸（非复合对象为零值）
+// 入参: object 对象, matrix 所在坐标系中的变换, intrinsic 对象自身CTM前的局部外接框（未知时为零值）
 // 返回: GraphicObject 变换后的独立对象
-func transformEditorMatrixWithExtent(object GraphicObject, matrix Matrix, unitExtent Box) GraphicObject {
+func transformEditorMatrixWithExtent(object GraphicObject, matrix Matrix, intrinsic Box) GraphicObject {
 	var boundary, ctm *string
 	switch object.Type {
 	case "TextObject":
@@ -484,8 +624,7 @@ func transformEditorMatrixWithExtent(object GraphicObject, matrix Matrix, unitEx
 	if object.Type == "ImageObject" && *ctm == "" {
 		beforeCTM = Matrix{a: before.W, d: before.H}
 	}
-	beforeClipped := clipsContainedInBox(*editorObjectClips(&object), beforeCTM, before)
-	after, alreadyBounded := tightTransformedBounds(object, before, beforeCTM, matrix, unitExtent)
+	after := tightTransformedBounds(object, before, beforeCTM, matrix, intrinsic)
 	if object.Type == "ImageObject" && *ctm == "" {
 		if matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1 &&
 			math.Abs(after.X-(before.X+matrix.e)) <= 1e-9 &&
@@ -515,29 +654,6 @@ func transformEditorMatrixWithExtent(object GraphicObject, matrix Matrix, unitEx
 	}
 	if clips := editorObjectClips(&object); *clips != nil && !(*clips).usesObjectMatrix() {
 		*clips = transformObjectClips(*clips, local)
-	}
-	if !matrixAxisAligned(matrix) && !beforeClipped && !alreadyBounded && before.W > 0 && before.H > 0 {
-		clips := editorObjectClips(&object)
-		if *clips == nil {
-			*clips = &Clips{}
-		} else {
-			copy := **clips
-			copy.Clip = slices.Clone(copy.Clip)
-			*clips = &copy
-		}
-		clipMatrix := local
-		if (*clips).usesObjectMatrix() {
-			if inverse, ok := afterCTM.Invert(); ok {
-				clipMatrix = inverse.Multiply(local)
-			} else {
-				*clips = transformObjectClips(*clips, afterCTM)
-				(*clips).TransFlag = nil
-			}
-		}
-		fill, stroke := true, false
-		path := PathObject{Boundary: editorBoxString(Box{W: before.W, H: before.H}), Fill: &fill, Stroke: &stroke,
-			AbbreviatedData: "M 0 0 L " + ofdNumber(before.W) + " 0 L " + ofdNumber(before.W) + " " + ofdNumber(before.H) + " L 0 " + ofdNumber(before.H) + " C"}
-		(*clips).Clip = append((*clips).Clip, Clip{Area: []ClipArea{{CTM: clipMatrix.String(), Path: []PathObject{path}}}})
 	}
 	pruneRedundantOuterClips(editorObjectClips(&object), afterCTM, after)
 	return object
@@ -960,15 +1076,20 @@ func (e *Editor) transformMatrix(object GraphicObject, matrix Matrix) (GraphicOb
 // 入参: object 对象, matrix 页面变换, lookupOrigin 是否允许从主页面origins查找原文, layerDrawParam 所在图层绘制参数标识
 // 返回: GraphicObject 变换后的对象, error 错误信息
 func (e *Editor) transformMatrixWithOrigin(object GraphicObject, matrix Matrix, lookupOrigin bool, layerDrawParam string) (GraphicObject, error) {
+	pureTranslate := matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1
+	var unitExtent Box
 	if object.Type == "CompositeObject" {
-		var unitExtent Box
 		if resource, err := e.compositeDefinition(object.CompositeObject.ResourceID); err == nil && resource.unit != nil && resource.unit.Width > 0 && resource.unit.Height > 0 {
 			unitExtent = Box{W: resource.unit.Width, H: resource.unit.Height}
 		}
-		return transformEditorMatrixWithExtent(object, matrix, unitExtent), nil
+		intrinsic, needsClipContainer := objectClippedByBoundary(object, matrix, nil, "", unitExtent)
+		if !needsClipContainer {
+			return transformEditorMatrixWithExtent(object, matrix, intrinsic), nil
+		}
 	}
-	needCheckDrawParam := (object.Type == "PathObject" && object.PathObject.DrawParam != "" || object.Type == "TextObject" && object.TextObject.DrawParam != "") && !(matrix.a == 1 && matrix.b == 0 && matrix.c == 0 && matrix.d == 1)
-	if !needCheckDrawParam && !objectNeedsContainerTransform(object, matrix, nil) {
+	needCheckDrawParam := (object.Type == "PathObject" && object.PathObject.DrawParam != "" || object.Type == "TextObject" && object.TextObject.DrawParam != "") && !pureTranslate
+	needRenderer := needCheckDrawParam || !matrixAxisAligned(matrix) || objectNeedsContainerTransform(object, matrix, nil)
+	if object.Type != "CompositeObject" && !needRenderer {
 		return transformEditorMatrix(object, matrix), nil
 	}
 	reader, err := e.reader(nil)
@@ -978,15 +1099,16 @@ func (e *Editor) transformMatrixWithOrigin(object GraphicObject, matrix Matrix, 
 	defer reader.Close()
 	renderer := e.newRenderer(reader)
 	defer renderer.bindParsedResources(e.pageScope)()
-	if !objectNeedsContainerTransform(object, matrix, renderer) {
-		return transformEditorMatrix(object, matrix), nil
-	}
 	var origin *editorObjectOrigin
 	if lookupOrigin {
 		origin = e.objectOrigin(editorObjectID(object))
 		if layerDrawParam == "" {
 			layerDrawParam = e.objectLayerDrawParam(editorObjectID(object), origin)
 		}
+	}
+	intrinsic, needsClipContainer := objectClippedByBoundary(object, matrix, renderer, layerDrawParam, unitExtent)
+	if !needsClipContainer && !objectNeedsContainerTransform(object, matrix, renderer) {
+		return transformEditorMatrixWithExtent(object, matrix, intrinsic), nil
 	}
 	return e.transformObjectResource(object, matrix, origin, renderer, layerDrawParam)
 }
@@ -1115,6 +1237,8 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 		child.PathObject.ID, child.PathObject.Boundary = childID, shifted
 	case "TextObject":
 		child.TextObject.ID, child.TextObject.Boundary = childID, shifted
+	case "CompositeObject":
+		child.CompositeObject.ID, child.CompositeObject.Boundary = childID, shifted
 	}
 	var data []byte
 	if origin == nil {

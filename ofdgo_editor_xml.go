@@ -747,6 +747,10 @@ func editorXMLMergeContent(data []byte, node *editorXML, oldXML []byte, oldNode 
 					if err != nil {
 						return nil, err
 					}
+					fragment, err = editorXMLStripInheritedNamespaces(fragment, node)
+					if err != nil {
+						return nil, err
+					}
 					added = append(added, fragment...)
 				}
 				position := source[len(source)-1].end - node.open
@@ -757,6 +761,10 @@ func editorXMLMergeContent(data []byte, node *editorXML, oldXML []byte, oldNode 
 		newData = nil
 		for _, child := range next {
 			fragment, err := editorXMLEncodedFragment(newXML, child, namespace)
+			if err != nil {
+				return nil, err
+			}
+			fragment, err = editorXMLStripInheritedNamespaces(fragment, node)
 			if err != nil {
 				return nil, err
 			}
@@ -975,6 +983,91 @@ func editorXMLStandaloneRoot(ctx context.Context, data []byte, source, root *edi
 		}
 	}
 	return result, nil
+}
+
+// editorXMLStripInheritedNamespaces 剥离片段根节点中与目标父作用域完全一致的冗余命名空间声明
+// 入参: data XML片段, parent 目标父节点
+// 返回: []byte 清理后的XML片段, error 解析错误
+func editorXMLStripInheritedNamespaces(data []byte, parent *editorXML) ([]byte, error) {
+	if len(data) == 0 || parent == nil {
+		return data, nil
+	}
+	inherited := make(map[string]string)
+	for cur := parent; cur != nil; cur = cur.parent {
+		for _, attr := range cur.attrs {
+			key := ""
+			if attr.Name.Space == "xmlns" {
+				key = "xmlns:" + attr.Name.Local
+			} else if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+				key = "xmlns"
+			}
+			if key != "" {
+				if _, exists := inherited[key]; !exists {
+					inherited[key] = attr.Value
+				}
+			}
+		}
+	}
+	if _, exists := inherited["xmlns"]; !exists {
+		inherited["xmlns"] = ""
+	}
+	root, err := parseEditorXML(data)
+	if err != nil {
+		return nil, err
+	}
+	d := xml.NewDecoder(bytes.NewReader(data[root.start:root.open]))
+	token, err := d.RawToken()
+	if err != nil {
+		return nil, err
+	}
+	start, ok := token.(xml.StartElement)
+	if !ok {
+		return data, nil
+	}
+	kept := make([]xml.Attr, 0, len(start.Attr))
+	stripped := false
+	for _, attr := range start.Attr {
+		key := ""
+		if attr.Name.Space == "xmlns" {
+			key = "xmlns:" + attr.Name.Local
+		} else if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			key = "xmlns"
+		}
+		if key != "" {
+			if val, exists := inherited[key]; exists && val == attr.Value {
+				stripped = true
+				continue
+			}
+		}
+		kept = append(kept, attr)
+	}
+	if !stripped {
+		return data, nil
+	}
+	var openTag bytes.Buffer
+	name := start.Name.Local
+	if start.Name.Space != "" {
+		name = start.Name.Space + ":" + name
+	}
+	openTag.WriteByte('<')
+	openTag.WriteString(name)
+	for _, attr := range kept {
+		key := attr.Name.Local
+		if attr.Name.Space != "" {
+			key = attr.Name.Space + ":" + key
+		}
+		openTag.WriteByte(' ')
+		openTag.WriteString(key)
+		openTag.WriteString(`="`)
+		_ = xml.EscapeText(&openTag, []byte(attr.Value))
+		openTag.WriteByte('"')
+	}
+	if root.open == root.end {
+		openTag.WriteString("/>")
+	} else {
+		openTag.WriteByte('>')
+	}
+	return editorPatchXML(data, []editorXMLPatch{{root.start, root.open, openTag.Bytes()}}), nil
 }
 
 // child 查找OFD直接子节点
