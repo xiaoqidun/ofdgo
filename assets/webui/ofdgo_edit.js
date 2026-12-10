@@ -727,7 +727,7 @@ export class CanvasEditor {
 			}
 			this.nodes.set(node, item);
 			items.push(item);
-			const unchanged = Boolean(oldItem && !prevSelectedIds.has(object.id) && !selected.has(object.id)
+			const unchanged = Boolean(oldItem && !oldItem.previewed && !prevSelectedIds.has(object.id) && !selected.has(object.id)
 				&& !node.style.transform && !item.artwork?.hasAttribute("transform")
 				&& oldItem.x === item.x && oldItem.y === item.y && oldItem.width === item.width && oldItem.height === item.height
 				&& !item.oriented && !oldItem.oriented && !item.shape && !oldItem.shape && !item.textFrame && !oldItem.textFrame
@@ -764,6 +764,7 @@ export class CanvasEditor {
 
 	place(item, change = { x: 0, y: 0, scale: 1 }) {
 		if (change.angle) {
+			item.previewed = true;
 			const { x: cx, y: cy } = change.center || rotationCenter(item);
 			const cxPx = cx * PX_PER_MM, cyPx = cy * PX_PER_MM;
 			const rotateNode = (node, fallbackX, fallbackY) => {
@@ -775,12 +776,14 @@ export class CanvasEditor {
 				node.style.transform = `rotate(${change.angle}deg)`;
 			};
 			for (const member of item.items || [item]) {
+				member.previewed = true;
 				member.artwork?.setAttribute("transform", `rotate(${change.angle} ${cx} ${cy})`);
 				if (item.items) rotateNode(member.node, member.x, member.y);
 			}
 			rotateNode(item.node, item.x, item.y);
 			return;
 		}
+		item.previewed = Boolean(change.x || change.y || change.scale !== 1);
 		item.node.style.transform = "";
 		item.node.style.transformOrigin = "";
 		if (item.items) {
@@ -810,6 +813,22 @@ export class CanvasEditor {
 		});
 		if (item.contour) item.contour.svg.setAttribute("viewBox", `${item.x} ${item.y} ${item.width} ${item.height}`);
 		if (item.textFrame) this.placeTextHandles(item, textFrameBox(item), item, change.scale);
+	}
+
+	restoreItem(item) {
+		if (!item) return;
+		if (item.items) {
+			if (item.node?.isConnected && this.nodes.get(item.node) === item
+				&& item.items.every(member => member.node?.isConnected && this.nodes.get(member.node) === member)) {
+				this.place(item);
+				return;
+			}
+			for (const member of item.items) {
+				if (member.node?.isConnected && this.nodes.get(member.node) === member) this.place(member);
+			}
+			return;
+		}
+		if (item.node?.isConnected && this.nodes.get(item.node) === item) this.place(item);
 	}
 
 	placeTextHandles(item, box, bounds, scale = 1) {
@@ -1283,6 +1302,7 @@ export class CanvasEditor {
 		const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.item.page, drag.rotation);
 		this.autoScroll(drag);
 		if (drag.item.type === "TextObject" && (drag.corner === "w" || drag.corner === "e")) {
+			drag.item.previewed = true;
 			if (drag.item.textFrame) {
 				const frame = drag.item.textFrame, [a, b, c, d] = frame.matrix;
 				const det = a * d - b * c;
@@ -1300,6 +1320,7 @@ export class CanvasEditor {
 			return;
 		}
 		if (canEditObject(drag.item, "stretch") && drag.corner.length === 1) {
+			drag.item.previewed = true;
 			drag.box = reshapeBox({ geometry: drag.item }, to.x - from.x, to.y - from.y, drag.corner, false);
 			const sx = drag.item.width > 1e-6 ? drag.box.width / drag.item.width : 1;
 			const sy = drag.item.height > 1e-6 ? drag.box.height / drag.item.height : 1;
@@ -1311,6 +1332,7 @@ export class CanvasEditor {
 			return;
 		}
 		if (drag.item.oriented && drag.corner) {
+			drag.item.previewed = true;
 			const frame = drag.item.oriented;
 			drag.box = reshapeFrame(frame, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
 			this.placeOriented(drag.item, drag.box);
@@ -1322,6 +1344,7 @@ export class CanvasEditor {
 			return;
 		}
 		if (drag.item.shape && drag.corner) {
+			drag.item.previewed = true;
 			drag.box = reshapeBox(drag.item, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
 			const original = drag.item.geometry, box = drag.box || original;
 			this.placeShape(drag.item, box);
@@ -1479,10 +1502,10 @@ export class CanvasEditor {
 			this.viewer.releasePointerCapture(drag.pointerID);
 			if (Math.abs(drag.delta) > 1e-4 && this.options.onRotate) {
 				Promise.resolve(this.options.onRotate(drag.item, drag.delta)).then(
-					saved => { if (!saved || drag.item.node.isConnected) this.place(drag.item); },
-					() => this.place(drag.item)
+					() => this.restoreItem(drag.item),
+					() => this.restoreItem(drag.item)
 				);
-			} else this.place(drag.item);
+			} else this.restoreItem(drag.item);
 			return;
 		}
 		if (drag.shape) {
@@ -1528,13 +1551,13 @@ export class CanvasEditor {
 				if (drag.hiddenArtwork) drag.hiddenArtwork.style.visibility = drag.artworkVisibility;
 			};
 			Promise.resolve(changed && apply(drag.item, drag.box)).then(
-				saved => {
+				() => {
 					cleanupPreview();
-					if (!saved || drag.item.node.isConnected) this.place(drag.item);
+					this.restoreItem(drag.item);
 				},
 				() => {
 					cleanupPreview();
-					this.place(drag.item);
+					this.restoreItem(drag.item);
 				}
 			);
 			return;
@@ -1545,8 +1568,8 @@ export class CanvasEditor {
 			drag.guides?.preview.remove();
 			this.viewer.releasePointerCapture(drag.pointerID);
 			Promise.resolve(this.options.onTransform(drag.item, drag.change)).then(
-				saved => { if (!saved || drag.item.node.isConnected) this.place(drag.item); },
-				() => this.place(drag.item)
+				() => this.restoreItem(drag.item),
+				() => this.restoreItem(drag.item)
 			);
 		} else this.cancel();
 	}
@@ -1573,9 +1596,7 @@ export class CanvasEditor {
 			drag.guides?.preview.remove();
 			if (drag.ink) this.redrawInkSurface(drag.surface);
 			if (drag.marquee) this.setSelection(drag.before);
-			if (drag.item) {
-				this.place(drag.item);
-			}
+			if (drag.item) this.restoreItem(drag.item);
 			if (this.viewer.hasPointerCapture(drag.pointerID)) {
 				this.viewer.releasePointerCapture(drag.pointerID);
 			}
@@ -2112,7 +2133,7 @@ export class CanvasEditor {
 		const nudge = this.nudge;
 		this.nudge = null;
 		if (nudge) {
-			this.place(nudge.item);
+			this.restoreItem(nudge.item);
 			this.options.onNudgeChange?.();
 		}
 	}
@@ -2127,7 +2148,7 @@ export class CanvasEditor {
 		const clearSeq = this.clearSeq;
 		this.nudgeCommit = Promise.resolve().then(() => nudge.x || nudge.y
 			? this.options.onTransform(nudge.item, { x: nudge.x, y: nudge.y, scale: 1 }) : true).finally(() => {
-			if (nudge.item.node.isConnected) this.place(nudge.item);
+			this.restoreItem(nudge.item);
 			this.nudgeCommit = null;
 			const queued = this.pendingNudge;
 			this.pendingNudge = null;
