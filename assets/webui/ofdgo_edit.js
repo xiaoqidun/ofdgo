@@ -2908,6 +2908,12 @@ export class CanvasEditor {
 				member.artwork?.classList.remove("edit-text-source");
 				member.node.classList.remove("edit-text-source");
 			}
+			if (editing.item.surface?.isConnected) {
+				for (const node of editing.item.surface.querySelectorAll(".edit-text-source")) {
+					node.classList.remove("edit-text-source");
+					if (!node.classList.length) node.removeAttribute("class");
+				}
+			}
 			for (const face of editing.faces?.values() || []) document.fonts.delete(face);
 			document.fonts.delete(editing.face);
 			if (editing.item.paragraphIDs && editing.item.sourceItem) {

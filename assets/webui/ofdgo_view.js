@@ -1778,7 +1778,7 @@ export function createPageView(context) {
 			if (existingSvg && shell.classList.contains("rendered")) {
 				const editing = context.canvasEditor.input;
 				let hiddenTextKeys = null;
-				if (editing && editing.item.index === index) {
+				if (editing && !editing.saving && editing.item.index === index) {
 					hiddenTextKeys = new Set();
 					const addHidden = target => {
 						if (!target) return;
