@@ -124,8 +124,8 @@ export class VirtualList {
 }
 
 export class DocumentDialogs {
-	constructor({ document: root = document, targets = [], titlebar = null } = {}) {
-		Object.assign(this, { document: root, targets, titlebar, owner: null, records: new Map(), tabs: new Map(), released: new WeakSet(), inert: new Map(), styles: new Map() });
+	constructor({ document: root = document, targets = [], titlebar = null, onOpen = null } = {}) {
+		Object.assign(this, { document: root, targets, titlebar, onOpen, owner: null, records: new Map(), tabs: new Map(), released: new WeakSet(), inert: new Map(), styles: new Map() });
 		this.backdrop = root.createElement("div");
 		this.backdrop.className = "document-dialog-backdrop";
 		this.backdrop.hidden = true;
@@ -223,6 +223,7 @@ export class DocumentDialogs {
 		state.stack = state.stack.filter(value => value !== panel);
 		state.stack.push(panel);
 		if (tab !== this.owner) return panel;
+		this.onOpen?.(panel);
 		this.unpaint();
 		this.records.get(panel).owner = tab;
 		this.prepare(entry, panel);
@@ -366,6 +367,7 @@ export class DocumentDialogs {
 		this.register(panel);
 		if (allowStacked ? this.current()?.stack.includes(panel) : [...this.tabs.values()].some(state => state.stack.includes(panel))) throw new Error("Document dialog is already in use");
 		const record = this.records.get(panel);
+		this.onOpen?.(panel);
 		record.application = true;
 		try { record.showModal(); }
 		catch (error) { record.application = false; throw error; }

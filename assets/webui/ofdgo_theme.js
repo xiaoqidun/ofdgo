@@ -45,12 +45,14 @@
 	window.ofdgoConfig = { storageKey: configStorageKey, read: readConfig, write: writeConfig };
 	let mode = root.dataset.themeMode || "";
 	let material = root.dataset.windowChoice || "solid";
-	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null;
+	let hostDark = typeof window.__OFDGO_HOST_DARK__ === "boolean" ? window.__OFDGO_HOST_DARK__ : null;
+	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null, unsubscribeTheme = null;
 	if (!mode) mode = readConfig().appearance.theme;
 	if (!["system", "light", "dark"].includes(mode)) mode = "system";
 	function apply() {
 		root.dataset.themeMode = mode;
-		root.dataset.theme = mode === "system" ? preference.matches ? "dark" : "light" : mode;
+		const dark = mode === "system" ? (hostDark !== null ? hostDark : preference.matches) : mode === "dark";
+		root.dataset.theme = dark ? "dark" : "light";
 		document.querySelector('meta[name="theme-color"]').content = root.dataset.theme === "dark" ? "#272e33" : "#fafbfc";
 		for (const button of document.querySelectorAll("[data-theme-choice]")) button.dataset.pressed = String(button.dataset.themeChoice === mode);
 		for (const button of document.querySelectorAll("[data-material-choice]")) button.dataset.pressed = String(button.dataset.materialChoice === material);
@@ -82,7 +84,7 @@
 		sync();
 	}
 	preference.addEventListener("change", () => {
-		if (mode !== "system") return;
+		if (mode !== "system" || host && hostDark !== null) return;
 		apply();
 		sync();
 	});
@@ -94,6 +96,14 @@
 	window.ofdgoTheme = { set, flush, connect(value, onError) {
 		host = value;
 		report = onError;
+		if (typeof window.__OFDGO_HOST_DARK__ === "boolean") hostDark = window.__OFDGO_HOST_DARK__;
+		unsubscribeTheme?.();
+		unsubscribeTheme = host?.bridge?.on?.("ofdgo.systemTheme", payload => {
+			const dark = typeof payload === "boolean" ? payload : typeof payload?.dark === "boolean" ? payload.dark : null;
+			if (dark === null) return;
+			hostDark = dark;
+			if (mode === "system") apply();
+		}) || null;
 		const materials = (root.dataset.windowMaterials || "").split(",");
 		if (host && materials.length > 1) {
 			document.querySelector(".appearance-material").hidden = false;
@@ -103,7 +113,7 @@
 			}
 		}
 		apply();
-		sync();
+		if (hostDark === null) sync();
 	}};
 	apply();
 	committed = { theme: mode, material };

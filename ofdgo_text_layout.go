@@ -15,11 +15,13 @@
 package ofdgo
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-text/typesetting/segmenter"
@@ -407,7 +409,14 @@ func shapedLineWidth(runes []rune, advances []float64, spacing float64) float64 
 	return width
 }
 
-// validateTextGlyphs 校验显式字形编号及原文区间，不允许跨TextCode或重叠映射
+// splitGlyphIDs 按逗号和空白拆分子集或连字字形编号列表
+// 入参: raw 原始字形编号字符串
+// 返回: []string 字形编号切片
+func splitGlyphIDs(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+}
+
+// validateTextGlyphs 校验显式字形编号及原文区间，按CodePosition稳定排序并兼容逗号或空白分隔
 // 入参: obj 文字对象, glyphCount 字体字形数量
 // 返回: error 无效映射
 func validateTextGlyphs(obj TextObject, glyphCount int) error {
@@ -420,8 +429,10 @@ func validateTextGlyphs(obj TextObject, glyphCount int) error {
 		total += len(textCodeRunes(code.Value))
 		ends = append(ends, total)
 	}
+	transforms := slices.Clone(obj.CGTransform)
+	slices.SortStableFunc(transforms, func(a, b CGTransform) int { return cmp.Compare(a.CodePosition, b.CodePosition) })
 	previous, boundary := 0, 0
-	for _, transform := range obj.CGTransform {
+	for _, transform := range transforms {
 		start, count := transform.CodePosition, transform.CodeCount
 		if start < previous || count <= 0 || start >= total || count > total-start {
 			return fmt.Errorf("invalid glyph character range")
@@ -433,7 +444,7 @@ func validateTextGlyphs(obj TextObject, glyphCount int) error {
 		if end > ends[boundary] {
 			return fmt.Errorf("glyph mapping crosses text codes")
 		}
-		ids := strings.Fields(transform.Glyphs)
+		ids := splitGlyphIDs(transform.Glyphs)
 		if len(ids) == 0 || len(ids) != transform.GlyphCount {
 			return fmt.Errorf("invalid glyph count")
 		}

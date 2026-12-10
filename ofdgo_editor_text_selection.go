@@ -182,22 +182,39 @@ func (e *Editor) PreviewTextSelection(page int, selection TextSelection, edit Te
 // 入参: page 页面索引, selection 文字选区, edit 编辑范围与样式
 // 返回: error 校验或提交错误
 func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit TextSelectionEdit) error {
+	_, err := e.UpdateTextSelectionWithResult(page, selection, edit)
+	return err
+}
+
+// UpdateTextSelectionWithResult 原子提交联合文字修改并返回更新后的选区，避免调用方二次重排与预演
+// 入参: page 页面索引, selection 文字选区, edit 编辑范围与样式
+// 返回: TextSelection 提交后的选区, error 校验或提交错误
+func (e *Editor) UpdateTextSelectionWithResult(page int, selection TextSelection, edit TextSelectionEdit) (TextSelection, error) {
 	analysis, err := e.AnalyzeTextSelection(page, selection)
 	if err != nil {
-		return err
+		return TextSelection{}, err
 	}
-	return e.Transaction(func(e *Editor) error {
+	var updatedSelection TextSelection
+	err = e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
 		if err := e.prepareTextSelectionEdit(&edit); err != nil {
 			return err
+		}
+		if edit.Reflow != nil {
+			if !analysis.Reflow {
+				return fmt.Errorf("selection appearance cannot be safely reflowed")
+			}
+			if err := e.reflowTextSelection(page, selection, edit, analysis); err != nil {
+				return err
+			}
+			updatedSelection = selectionAfterTextEdit(analysis, nil, true)
+			return nil
 		}
 		preview, err := e.previewTextSelection(analysis, edit)
 		if err != nil {
 			return err
 		}
-		if edit.Reflow != nil {
-			return e.reflowTextSelection(page, selection, edit, preview)
-		}
+		updatedSelection = preview.Selection
 		if selection.Root != nil {
 			parts := make(map[int]int, len(preview.Parts))
 			for i, part := range preview.Parts {
@@ -258,6 +275,10 @@ func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit Tex
 		}
 		return nil
 	})
+	if err != nil {
+		return TextSelection{}, err
+	}
+	return cloneEditorData(updatedSelection), nil
 }
 
 // analyzeTextSelection 在隔离资源视图中计算选区和逐字坐标
@@ -837,9 +858,9 @@ func (e *Editor) prepareTextSelectionEdit(edit *TextSelectionEdit) error {
 }
 
 // reflowTextSelection 将富文本排版结果替换至首个源位置，其他源成员一并删除
-// 入参: page 页面索引, selection 原选择, edit 编辑参数, preview 布局预览
+// 入参: page 页面索引, selection 原选择, edit 编辑参数, analysis 选区分析快照
 // 返回: error 排版或提交错误
-func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit TextSelectionEdit, preview TextSelectionPreview) error {
+func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit TextSelectionEdit, analysis TextSelectionAnalysis) error {
 	value := cloneEditorData(*edit.Reflow)
 	for i := range value.Runs {
 		if edit.Font != "" {
@@ -852,14 +873,14 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 			value.Runs[i].Format.Color = edit.Color
 		}
 	}
-	box := preview.analysis.Bounds
+	box := analysis.Bounds
 	if edit.Origin != nil {
 		box.X, box.Y = edit.Origin.X, edit.Origin.Y
 	}
 	if edit.Width != 0 {
 		box.W = edit.Width
 	}
-	oldBox := preview.analysis.Bounds
+	oldBox := analysis.Bounds
 	if edit.Origin != nil && edit.Origin.X < oldBox.X {
 		oldBox.W += oldBox.X - edit.Origin.X
 		oldBox.X = edit.Origin.X
@@ -872,14 +893,14 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 		return err
 	}
 	newBox, _ := ParseBox(object.CompositeObject.Boundary)
-	first := preview.analysis.Parts[0]
+	first := analysis.Parts[0]
 	if selection.Root == nil {
 		object.CompositeObject.ID = first.ID
 		if err := e.updateObjects(page, []GraphicObject{object}, true); err != nil {
 			return err
 		}
 		var deleted []string
-		for _, part := range preview.analysis.Parts[1:] {
+		for _, part := range analysis.Parts[1:] {
 			deleted = append(deleted, part.ID)
 		}
 		if len(deleted) > 0 {
@@ -920,7 +941,7 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 		return err
 	}
 	index := first.Index
-	for _, part := range preview.analysis.Parts[1:] {
+	for _, part := range analysis.Parts[1:] {
 		if part.Index < first.Index {
 			index--
 		}
@@ -938,7 +959,7 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 	return nil
 }
 
-// scaleTextCodeDeltas 在非重排字号缩放时按比例同步缩放TextCode字距及同基线起始横坐标
+// scaleTextCodeDeltas 在非重排字号缩放时按行分组缩放同行X/DeltaX并按比例同步缩放行间Y偏移
 // 入参: t 文字对象指针, scale 字号缩放因子
 func scaleTextCodeDeltas(t *TextObject, scale float64) {
 	if len(t.TextCode) == 0 || !finite(scale) || scale <= 0 {
@@ -966,8 +987,54 @@ func scaleTextCodeDeltas(t *TextObject, scale float64) {
 		}
 		return strings.Join(out, " ")
 	}
-	baseX, xOK := strconv.ParseFloat(strings.TrimSpace(t.TextCode[0].X), 64)
-	baseY, yOK := strconv.ParseFloat(strings.TrimSpace(t.TextCode[0].Y), 64)
+	scaleCoords := func(raw string, origin float64) (string, bool) {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return raw, false
+		}
+		out := make([]string, 0, len(fields))
+		changed := false
+		for i := 0; i < len(fields); i++ {
+			if fields[i] == "g" && i+2 < len(fields) {
+				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil {
+					nv := origin + (v-origin)*scale
+					if finite(nv) {
+						if math.Abs(nv-v) > 1e-6 {
+							changed = true
+						}
+						out = append(out, "g", fields[i+1], ofdNumber(nv))
+						i += 2
+						continue
+					}
+				}
+			}
+			if v, err := strconv.ParseFloat(fields[i], 64); err == nil {
+				nv := origin + (v-origin)*scale
+				if finite(nv) {
+					if math.Abs(nv-v) > 1e-6 {
+						changed = true
+					}
+					out = append(out, ofdNumber(nv))
+					continue
+				}
+			}
+			out = append(out, fields[i])
+		}
+		if !changed {
+			return raw, false
+		}
+		return strings.Join(out, " "), true
+	}
+	type textLineGroup struct {
+		origY   float64
+		scaledY float64
+		baseX   float64
+	}
+	resolved := textCodeOrigins(t.TextCode, 0)
+	firstY, firstYOK := firstPositionValue(resolved[0].Y)
+	var lines []textLineGroup
+	var prevWrittenX, prevWrittenY float64
+	hasPrevX, hasPrevY := false, false
 	for i := range t.TextCode {
 		if t.TextCode[i].DeltaX != "" {
 			t.TextCode[i].DeltaX = scaleDelta(t.TextCode[i].DeltaX)
@@ -975,12 +1042,63 @@ func scaleTextCodeDeltas(t *TextObject, scale float64) {
 		if t.TextCode[i].DeltaY != "" {
 			t.TextCode[i].DeltaY = scaleDelta(t.TextCode[i].DeltaY)
 		}
-		if i > 0 && xOK == nil && yOK == nil {
-			cx, cxErr := strconv.ParseFloat(strings.TrimSpace(t.TextCode[i].X), 64)
-			cy, cyErr := strconv.ParseFloat(strings.TrimSpace(t.TextCode[i].Y), 64)
-			if cxErr == nil && cyErr == nil && math.Abs(cy-baseY) <= 1e-3 && finite(baseX+(cx-baseX)*scale) {
-				t.TextCode[i].X = ofdNumber(baseX + (cx-baseX)*scale)
+		cx, cxOK := firstPositionValue(resolved[i].X)
+		cy, cyOK := firstPositionValue(resolved[i].Y)
+		if !cxOK || !cyOK || !firstYOK {
+			continue
+		}
+		lineIdx := -1
+		for li := range lines {
+			if math.Abs(cy-lines[li].origY) <= 1e-3 {
+				lineIdx = li
+				break
 			}
+		}
+		var group textLineGroup
+		var targetX, targetY float64
+		if lineIdx < 0 {
+			scaledY := firstY + (cy-firstY)*scale
+			if !finite(scaledY) {
+				scaledY = cy
+			}
+			group = textLineGroup{origY: cy, scaledY: scaledY, baseX: cx}
+			lines = append(lines, group)
+			targetX, targetY = cx, scaledY
+		} else {
+			group = lines[lineIdx]
+			targetX = group.baseX + (cx-group.baseX)*scale
+			if !finite(targetX) {
+				targetX = cx
+			}
+			targetY = group.scaledY
+		}
+		if t.TextCode[i].X != "" {
+			if nextX, changed := scaleCoords(t.TextCode[i].X, group.baseX); changed {
+				t.TextCode[i].X = nextX
+			}
+		} else if hasPrevX && math.Abs(prevWrittenX-targetX) > 1e-6 {
+			t.TextCode[i].X = ofdNumber(targetX)
+		}
+		if t.TextCode[i].Y != "" {
+			if nextY, changed := scaleCoords(t.TextCode[i].Y, firstY); changed {
+				t.TextCode[i].Y = nextY
+			}
+		} else if hasPrevY && math.Abs(prevWrittenY-targetY) > 1e-6 {
+			t.TextCode[i].Y = ofdNumber(targetY)
+		}
+		if t.TextCode[i].X != "" {
+			if vx, ok := firstPositionValue(t.TextCode[i].X); ok {
+				prevWrittenX, hasPrevX = vx, true
+			}
+		} else if !hasPrevX {
+			prevWrittenX, hasPrevX = targetX, true
+		}
+		if t.TextCode[i].Y != "" {
+			if vy, ok := firstPositionValue(t.TextCode[i].Y); ok {
+				prevWrittenY, hasPrevY = vy, true
+			}
+		} else if !hasPrevY {
+			prevWrittenY, hasPrevY = targetY, true
 		}
 	}
 }

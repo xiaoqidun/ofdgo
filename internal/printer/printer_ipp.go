@@ -57,36 +57,24 @@ const (
 	opGetJobs              = 0x000A
 	opGetPrinterAttributes = 0x000B
 
-	statusOK                   = 0x0000
-	statusClientBadRequest     = 0x0400
-	statusClientNotFound       = 0x0406
-	statusClientFormatNotSupp  = 0x040A
-	statusClientNotPossible    = 0x0404
-	statusClientRequestTooBig  = 0x0408
-	statusServerOpNotSupported = 0x0501
-	statusServerVerNotSupp     = 0x0503
-	statusServerBusy           = 0x0507
+	statusOK                        = 0x0000
+	statusClientBadRequest          = 0x0400
+	statusClientNotPossible         = 0x0404
+	statusClientNotFound            = 0x0406
+	statusClientRequestTooBig       = 0x0408
+	statusClientFormatNotSupp       = 0x040A
+	statusClientDocumentFormatError = 0x0410
+	statusServerOpNotSupported      = 0x0501
+	statusServerVerNotSupp          = 0x0503
+	statusServerBusy                = 0x0507
 
 	jobStatePending     = 3
 	jobStatePendingHeld = 4
+	jobStateProcessing  = 5
 	jobStateCanceled    = 7
+	jobStateAborted     = 8
 	jobStateCompleted   = 9
 )
-
-// standardMedia 定义支持的标准纸张关键词及百分之一毫米尺寸
-var standardMedia = []struct {
-	keyword string
-	width   int32
-	height  int32
-}{
-	{keyword: "iso_a4_210x297mm", width: 21000, height: 29700},
-	{keyword: "iso_a3_297x420mm", width: 29700, height: 42000},
-	{keyword: "iso_a5_148x210mm", width: 14800, height: 21000},
-	{keyword: "iso_b4_250x353mm", width: 25000, height: 35300},
-	{keyword: "iso_b5_176x250mm", width: 17600, height: 25000},
-	{keyword: "na_letter_8.5x11in", width: 21590, height: 27940},
-	{keyword: "na_legal_8.5x14in", width: 21590, height: 35560},
-}
 
 // ippAttribute 保存解析后的单条IPP属性
 type ippAttribute struct {
@@ -108,6 +96,21 @@ type ippMessage struct {
 // ippWriter 构造符合RFC 8010的IPP二进制报文
 type ippWriter struct {
 	buf bytes.Buffer
+}
+
+// standardMedia 定义支持的标准纸张关键词及百分之一毫米尺寸
+var standardMedia = []struct {
+	keyword string
+	width   int32
+	height  int32
+}{
+	{keyword: "iso_a4_210x297mm", width: 21000, height: 29700},
+	{keyword: "iso_a3_297x420mm", width: 29700, height: 42000},
+	{keyword: "iso_a5_148x210mm", width: 14800, height: 21000},
+	{keyword: "iso_b4_250x353mm", width: 25000, height: 35300},
+	{keyword: "iso_b5_176x250mm", width: 17600, height: 25000},
+	{keyword: "na_letter_8.5x11in", width: 21590, height: 27940},
+	{keyword: "na_legal_8.5x14in", width: 21590, height: 35560},
 }
 
 // readIPPMessage 从带缓冲流解析IPP请求头与全部属性段，保留后续文档载荷待流式读取
@@ -380,7 +383,7 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 	w.writeInt(tagEnum, "printer-state", 3)
 	w.writeString(tagKeyword, "printer-state-reasons", "none")
 	w.writeBool("printer-is-accepting-jobs", true)
-	w.writeInt(tagInteger, "queued-job-count", 0)
+	w.writeInt(tagInteger, "queued-job-count", s.queuedJobCount())
 	w.writeInt(tagInteger, "printer-up-time", s.uptimeSeconds())
 	w.writeStrings(tagKeyword, "ipp-versions-supported", "1.1", "2.0")
 	w.writeString(tagKeyword, "ipp-features-supported", "ipp-everywhere")
@@ -476,13 +479,29 @@ func (s *Server) writeJobAttributes(w *ippWriter, printerURI string, job *jobSta
 	case jobStateCompleted:
 		w.writeString(tagKeyword, "job-state-reasons", "job-completed-successfully")
 		w.writeInt(tagInteger, "time-at-completed", job.completed)
-		w.writeInt(tagInteger, "job-impressions-completed", 1)
+		impressions := int32(job.pages)
+		if impressions < 1 {
+			impressions = 1
+		}
+		w.writeInt(tagInteger, "job-impressions-completed", impressions)
 	case jobStateCanceled:
 		w.writeString(tagKeyword, "job-state-reasons", "job-canceled-by-user")
+		if job.completed > 0 {
+			w.writeInt(tagInteger, "time-at-completed", job.completed)
+		}
+	case jobStateAborted:
+		w.writeString(tagKeyword, "job-state-reasons", "aborted-by-system")
+		if job.completed > 0 {
+			w.writeInt(tagInteger, "time-at-completed", job.completed)
+		}
+	case jobStateProcessing:
+		w.writeString(tagKeyword, "job-state-reasons", "job-printing")
 	default:
 		w.writeString(tagKeyword, "job-state-reasons", "none")
 	}
 	w.writeInt(tagInteger, "time-at-creation", job.createdAt)
-	w.writeInt(tagInteger, "time-at-processing", job.createdAt)
+	if job.processingAt > 0 {
+		w.writeInt(tagInteger, "time-at-processing", job.processingAt)
+	}
 	w.writeInt(tagInteger, "job-printer-up-time", s.uptimeSeconds())
 }

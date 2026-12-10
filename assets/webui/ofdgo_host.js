@@ -9,13 +9,14 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoPreviewImage",
-	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintPDF",
-	"ofdgoPrintSide", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
+	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
+	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 	"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
-	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateInvoice",
+	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
+	"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp",
 ]);
 const SOURCE_REPLACE_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument",
@@ -394,6 +395,11 @@ class BrowserEngine {
 
 	closeSlot(slot, error = new DOMException("页面加载已取消", "AbortError")) {
 		if (!this.slots.delete(slot)) return;
+		if (slot.active) {
+			clearTimeout(slot.active.timer);
+			slot.active.timer = 0;
+			slot.active = null;
+		}
 		slot.worker.terminate();
 		for (const [id, request] of this.fontRequests) if (request.worker === slot.worker) this.fontRequests.delete(id);
 		slot.rejectReady(error);
@@ -401,12 +407,28 @@ class BrowserEngine {
 		slot.pending.clear();
 	}
 
+	cancelSlot(slot, requestID) {
+		const active = slot?.active;
+		if (!active || active.requestID !== requestID || active.canceled) return;
+		active.canceled = true;
+		if (active.callID != null) {
+			const callID = active.callID;
+			try { slot.worker.postMessage({type:"cancel", id:callID}); } catch {}
+			clearTimeout(active.timer);
+			active.timer = setTimeout(() => {
+				if (slot.active === active && this.slots.has(slot)) this.closeSlot(slot);
+			}, 3000);
+		} else {
+			active.rejectReady?.(new DOMException("页面加载已取消", "AbortError"));
+		}
+	}
+
 	createSlot(source) {
 		const started = performance.now();
 		const worker = createEngineWorker({page:true, url:this.workerURL});
 		worker.setForeground(this.foreground);
 		worker.pausePages(this.pagesPaused);
-		const slot = {worker, pending: new Map(), busy: false, memory: Math.max(128 << 20, this.memory), pages:new Set(), lastPage:0};
+		const slot = {worker, pending: new Map(), busy: false, active: null, memory: Math.max(128 << 20, this.memory), pages:new Set(), lastPage:0};
 		worker.reservation = slot.memory;
 		worker.reclaim = () => { if (!slot.busy) this.closeSlot(slot); };
 		const ready = new Promise((resolve, reject) => {
@@ -453,10 +475,11 @@ class BrowserEngine {
 		return slot;
 	}
 
-	callSlot(slot, name, args, preload = false) {
+	callSlot(slot, name, args, preload = false, onId = null) {
 		return new Promise((resolve, reject) => {
 			if (!this.slots.has(slot)) { reject(new DOMException("页面加载已取消", "AbortError")); return; }
 			const id = --this.sequence;
+			onId?.(id);
 			slot.pending.set(id, {resolve, reject});
 			try { slot.worker.postMessage({id, name, args, preload}); }
 			catch (error) { slot.pending.delete(id); reject(error); }
@@ -519,7 +542,7 @@ class BrowserEngine {
 		}
 		if (data.type === "cancel") {
 			const slot = this.requests.get(data.id);
-			if (slot && slot !== this.primary) this.closeSlot(slot);
+			if (slot && slot !== this.primary) this.cancelSlot(slot, data.id);
 			else this.primary.postMessage(data);
 			return;
 		}
@@ -539,11 +562,23 @@ class BrowserEngine {
 	renderSlot(slot, data, transfer) {
 		slot.busy = true;
 		slot.requestID = data.id;
+		const active = {requestID:data.id, callID:null, canceled:false, timer:0, rejectReady:null};
+		slot.active = active;
 		this.requests.set(data.id, slot);
 		const revision = this.revision;
 		let fallback = false;
-		slot.ready.then(() => this.callSlot(slot, data.name, data.args, !!data.preload)).then(result => {
-			if (revision !== this.revision) throw new DOMException("页面加载已取消", "AbortError");
+		const ready = new Promise((resolve, reject) => {
+			active.rejectReady = reject;
+			slot.ready.then(resolve, reject);
+		});
+		ready.then(() => {
+			active.rejectReady = null;
+			if (active.canceled || revision !== this.revision) throw new DOMException("页面加载已取消", "AbortError");
+			return this.callSlot(slot, data.name, data.args, !!data.preload, id => {
+				active.callID = id;
+			});
+		}).then(result => {
+			if (active.canceled || revision !== this.revision) throw new DOMException("页面加载已取消", "AbortError");
 			const annotations = typeof result.data.annotations === "string" ? (JSON.parse(result.data.annotations || "null") || []) : (result.data.annotations || []);
 			if (this.source.external && (annotations.length || result.data.links?.length)) {
 				this.primaryPages.add(data.args[0]);
@@ -558,7 +593,7 @@ class BrowserEngine {
 			if (slot.pages.size > 16) slot.pages.delete(slot.pages.values().next().value);
 			if (!this.closed) this.onmessage?.({data: {...result, engineID:this.engineID, id: data.id}});
 		}).catch(error => {
-			if (!this.closed && revision === this.revision && error.name !== "AbortError") {
+			if (!this.closed && revision === this.revision && !active.canceled && error.name !== "AbortError") {
 				this.closeSlot(slot, error);
 				this.parallelism = Math.max(1, this.slots.size + 1);
 				this.requests.set(data.id, this.primary);
@@ -566,10 +601,15 @@ class BrowserEngine {
 				this.primary.postMessage(data, transfer);
 				return;
 			}
-			if (!this.closed) this.onmessage?.({data: {engineID:this.engineID, id: data.id, ok: false, error: error.message, canceled: error.name === "AbortError"}});
+			if (!this.closed) this.onmessage?.({data: {engineID:this.engineID, id: data.id, ok: false, error: error.message, canceled: active.canceled || error.name === "AbortError"}});
 		}).finally(() => {
+			clearTimeout(active.timer);
+			active.timer = 0;
+			if (slot.active === active) {
+				slot.active = null;
+				slot.busy = false;
+			}
 			if (!fallback) this.requests.delete(data.id);
-			slot.busy = false;
 			slot.worker.reservation = 0;
 			const memory = engineScheduler.memory;
 			if (memory > this.budget) { this.closeSlot(slot); this.parallelism = Math.max(1, this.slots.size + 1); }

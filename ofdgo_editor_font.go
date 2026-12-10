@@ -398,6 +398,28 @@ func runFontSubsetTasks(ctx context.Context, count int, fn func(context.Context,
 // 入参: file 字体文件, index 集合内字体索引，单字体为0
 // 返回: string 字体资源标识, error 错误信息
 func (e *Editor) AddFont(file FontFile, index int) (string, error) {
+	id, err := e.addFontFile(file, index)
+	if err == nil {
+		e.pinResource(id)
+	}
+	return id, err
+}
+
+// AddExternalFont 注册不含字体文件的名称引用，重复注册复用标识，由阅读环境匹配
+// 入参: name 字体名称
+// 返回: string 字体资源标识, error 错误信息
+func (e *Editor) AddExternalFont(name string) (string, error) {
+	id, err := e.addExternalFont(name, "", "", false, false)
+	if err == nil {
+		e.pinResource(id)
+	}
+	return id, err
+}
+
+// addFontFile 内部解析并注册OpenType字体，不标记为调用方持久持有资源
+// 入参: file 字体文件, index 集合内字体索引，单字体为0
+// 返回: string 字体资源标识, error 错误信息
+func (e *Editor) addFontFile(file FontFile, index int) (string, error) {
 	if e.backends.FontResources == nil {
 		return "", fmt.Errorf("font resources: %w", ErrBackendUnavailable)
 	}
@@ -416,13 +438,6 @@ func (e *Editor) AddFont(file FontFile, index int) (string, error) {
 		e.fontRegistration = editorFontRegistration{checksum: checksum, name: file.Name, index: index, id: id}
 	}
 	return id, err
-}
-
-// AddExternalFont 注册不含字体文件的名称引用，重复注册复用标识，由阅读环境匹配
-// 入参: name 字体名称
-// 返回: string 字体资源标识, error 错误信息
-func (e *Editor) AddExternalFont(name string) (string, error) {
-	return e.addExternalFont(name, "", "", false, false)
 }
 
 // addExternalFont 注册不含字体文件的名称引用并保留家族名、字符集与粗斜体属性，重复注册复用标识

@@ -23,6 +23,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"maps"
 	"math"
 	"path"
 	"reflect"
@@ -57,6 +58,19 @@ type RedactionReport struct {
 	MaskedImages       int   `json:"maskedImages"`
 	MaskedPaths        int   `json:"maskedPaths"`
 	RemovedAnnotations int   `json:"removedAnnotations"`
+}
+
+// pathRedactionState 保存路径脱敏几何相交判定的中间几何结果，供差集切除复用
+type pathRedactionState struct {
+	geom          GeometryBackend
+	fill          bool
+	stroke        bool
+	fillGeom      GeometryPath
+	strokeGeom    GeometryPath
+	fillOK        bool
+	strokeOK      bool
+	strokeUniform bool
+	geomReady     bool
 }
 
 // editorObjectClips 获取基本对象的裁剪字段
@@ -413,20 +427,26 @@ func (e *Editor) RedactSearch(pages []int, query string, search SearchOptions, o
 		if textErr != nil {
 			return RedactionReport{}, textErr
 		}
-		annots, annotErr := e.Annotations(page)
-		if annotErr != nil {
-			return RedactionReport{}, annotErr
+		var annots []Annotation
+		if e.source != nil && e.source.document != nil && e.source.document.Annotations != "" {
+			if _, docErr := e.source.reader.docInternal(); docErr != nil {
+				return RedactionReport{}, docErr
+			}
+			var annotErr error
+			annots, annotErr = e.source.reader.pageAnnotationsContext(context.Background(), e.pages[page].ID)
+			if annotErr != nil {
+				return RedactionReport{}, annotErr
+			}
 		}
 		if err := text.searchCompiled(context.Background(), compiled, func(match TextMatch) error {
-			for _, b := range mergeLineBoxes(match.Boxes) {
-				rb := Box{X: b.X + pageBox.X, Y: b.Y + pageBox.Y, W: b.W, H: b.H}
+			for _, matchBox := range mergeLineBoxes(match.Boxes) {
+				rb := Box{X: matchBox.X + pageBox.X, Y: matchBox.Y + pageBox.Y, W: matchBox.W, H: matchBox.H}
 				byPage[page] = append(byPage[page], rb)
 				for _, annot := range annots {
-					if annot.ID == "" || (annot.Width <= 0 && annot.Height <= 0) {
+					if annot.ID == "" || annot.Appearance == nil {
 						continue
 					}
-					ab := Box{X: annot.X, Y: annot.Y, W: annot.Width, H: annot.Height}
-					if boxesIntersect(ab, rb) {
+					if ab, parseErr := ParseBox(annot.Appearance.Boundary); parseErr == nil && boxOrPointHitsBoxes(ab, []Box{rb}) {
 						if forceAnnotsByPage[page] == nil {
 							forceAnnotsByPage[page] = make(map[string]bool)
 						}
@@ -478,7 +498,7 @@ func (e *Editor) applyRedactions(byPage map[int][]Box, forceAnnots map[int]map[s
 	err := e.Transaction(func(e *Editor) error {
 		overlayFont := options.OverlayFont
 		if options.OverlayText != "" && len(options.OverlayFontData) > 0 {
-			id, addErr := e.AddFont(FontFile{Data: options.OverlayFontData}, 0)
+			id, addErr := e.addFontFile(FontFile{Data: options.OverlayFontData}, 0)
 			if addErr != nil {
 				return addErr
 			}
@@ -590,7 +610,7 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 					return err
 				}
 				if masked != nil {
-					resID, err := e.AddImage(masked)
+					resID, err := e.addDecodedImage(masked, nil)
 					if err != nil {
 						return err
 					}
@@ -607,7 +627,7 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 				if !ok || !boxIntersectsAny(pathBox, boxes) {
 					continue
 				}
-				action, nextPath := e.redactPathObject(*pathObj, pathBox, boxes)
+				action, nextPath := e.redactPathObject(*pathObj, layer.DrawParam, pathBox, boxes)
 				if action == 2 {
 					toDelete = append(toDelete, pathObj.ID)
 					report.MaskedPaths++
@@ -641,15 +661,18 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 		}
 	}
 	for _, compID := range compositeIDs {
-		if _, err := e.redactCompositePath(page, ObjectPath{ID: compID}, boxes, fillRGBA, report); err != nil {
+		if _, _, err := e.redactCompositePath(page, ObjectPath{ID: compID}, compID, boxes, fillRGBA, report); err != nil {
 			return err
 		}
 	}
-	if err := e.redactPageTemplates(page, boxes, pageBox, fillRGBA, report); err != nil {
+	if err := e.redactPageTemplates(page, boxes, fillRGBA, report); err != nil {
 		return err
 	}
-	if cleanRemarks || len(forceAnnots) > 0 {
-		annots, err := e.Annotations(page)
+	if e.source != nil && e.source.document.Annotations != "" {
+		if _, err := e.source.reader.docInternal(); err != nil {
+			return err
+		}
+		annots, err := e.source.reader.pageAnnotationsContext(context.Background(), content.ID)
 		if err != nil {
 			return err
 		}
@@ -658,15 +681,7 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 			if annot.ID == "" {
 				continue
 			}
-			if forceAnnots[annot.ID] {
-				delAnnots = append(delAnnots, annot.ID)
-				continue
-			}
-			if !cleanRemarks || (annot.Width <= 0 && annot.Height <= 0) {
-				continue
-			}
-			ab := Box{X: annot.X, Y: annot.Y, W: annot.Width, H: annot.Height}
-			if boxIntersectsAny(ab, boxes) {
+			if forceAnnots[annot.ID] || annotationHitsRedaction(annot, boxes, cleanRemarks) {
 				delAnnots = append(delAnnots, annot.ID)
 			}
 		}
@@ -870,62 +885,151 @@ func estimateRedactionTextWidth(txt TextObject, metrics FontMetrics) float64 {
 	return total
 }
 
-// redactPathObject 对与脱敏框相交的路径执行物理矢量差集切除或整对象销毁，绝不以裁剪掩盖明文
-// 入参: pathObj 原路径对象, pathBox 路径页面边界, boxes 页面脱敏框列表
-// 返回: int 0不变、1差集重写、2整对象删除, PathObject 差集重写后的路径对象
-func (e *Editor) redactPathObject(pathObj PathObject, pathBox Box, boxes []Box) (int, PathObject) {
-	if boxContainedInAny(pathBox, boxes) {
-		return 2, PathObject{}
+// pathIntersectsBoxes 完整合并图层与绘制参数并判断路径真实填充或描边几何是否与脱敏框相交
+// 入参: pathObj 原路径对象, layerDrawParam 图层绘制参数标识, parentMat 父容器变换矩阵, pathBox 路径外接框, boxes 脱敏框列表
+// 返回: bool 是否相交, pathRedactionState 中间几何状态
+func (e *Editor) pathIntersectsBoxes(pathObj PathObject, layerDrawParam string, parentMat Matrix, pathBox Box, boxes []Box) (bool, pathRedactionState) {
+	fill := pathObj.Fill != nil && *pathObj.Fill
+	stroke := pathObj.Stroke == nil || *pathObj.Stroke
+	if !fill && !stroke {
+		return false, pathRedactionState{}
 	}
 	geom, err := e.Geometry()
 	if err != nil {
+		return true, pathRedactionState{fill: fill, stroke: stroke}
+	}
+	srcPath, err := geom.Path(pathObj)
+	if err != nil || len(srcPath) == 0 {
+		return true, pathRedactionState{geom: geom, fill: fill, stroke: stroke}
+	}
+	if parentMat != IdentityMatrix() {
+		srcPath, err = geom.Transform(srcPath, parentMat)
+		if err != nil || len(srcPath) == 0 {
+			return true, pathRedactionState{geom: geom, fill: fill, stroke: stroke}
+		}
+	}
+	state := pathRedactionState{geom: geom, fill: fill, stroke: stroke, strokeUniform: true}
+	if fill {
+		if normalized, nErr := geom.Normalize(srcPath, strings.EqualFold(pathObj.Rule, "Even-Odd")); nErr == nil && len(normalized) > 0 {
+			state.fillGeom, state.fillOK = normalized, true
+		}
+	}
+	if stroke {
+		var merged DrawParam
+		if layerDrawParam != "" {
+			if dp, dpErr := e.editorDrawParam(layerDrawParam, make(map[string]bool)); dpErr == nil && dp != nil {
+				merged = *dp
+			}
+		}
+		if pathObj.DrawParam != "" {
+			if dp, dpErr := e.editorDrawParam(pathObj.DrawParam, make(map[string]bool)); dpErr == nil && dp != nil {
+				merged = *mergeDrawParam(merged, dp)
+			}
+		}
+		lw := defaultPathLineWidth
+		if merged.LineWidthSet || merged.LineWidth > 0 {
+			lw = merged.LineWidth
+		}
+		if pathObj.LineWidthSet || pathObj.LineWidth > 0 {
+			lw = pathObj.LineWidth
+		}
+		capStyle, joinStyle := merged.Cap, merged.Join
+		if pathObj.Cap != "" {
+			capStyle = pathObj.Cap
+		}
+		if pathObj.Join != "" {
+			joinStyle = pathObj.Join
+		}
+		miterLimit, miterSet := merged.MiterLimit, merged.MiterLimitSet || merged.MiterLimit > 0
+		if pathObj.MiterLimitSet || pathObj.MiterLimit > 0 {
+			miterLimit, miterSet = pathObj.MiterLimit, true
+		}
+		totalMat := parentMat
+		if pathObj.CTM != "" {
+			totalMat = totalMat.Multiply(NewMatrix(pathObj.CTM))
+		}
+		if totalMat != IdentityMatrix() {
+			if scale, ok := editorMatrixSimilarity(totalMat); ok {
+				lw *= scale
+			} else {
+				state.strokeUniform = false
+				scale = math.Max(math.Hypot(totalMat.a, totalMat.b), math.Hypot(totalMat.c, totalMat.d))
+				if finite(scale) && scale > 0 {
+					lw *= scale
+				}
+			}
+		}
+		if lw <= 0 {
+			lw = defaultPathLineWidth
+		}
+		opts := StrokeOptions{Width: lw, Cap: capStyle, Join: joinStyle, MiterLimit: miterLimit, MiterLimitSet: miterSet}
+		if stroked, sErr := geom.Stroke(srcPath, opts); sErr == nil && len(stroked) > 0 {
+			state.strokeGeom, state.strokeOK = stroked, true
+		}
+	}
+	state.geomReady = (!fill || state.fillOK) && (!stroke || state.strokeOK)
+	if !state.geomReady {
+		return true, state
+	}
+	for _, rb := range boxes {
+		if !boxesIntersect(pathBox, rb) {
+			continue
+		}
+		rect := geometryRectangle(rb)
+		if state.fillOK {
+			inter, iErr := geom.Combine(state.fillGeom, rect, GeometryIntersect)
+			if iErr != nil || len(inter) > 0 {
+				return true, state
+			}
+		}
+		if state.strokeOK {
+			inter, iErr := geom.Combine(state.strokeGeom, rect, GeometryIntersect)
+			if iErr != nil || len(inter) > 0 {
+				return true, state
+			}
+		}
+	}
+	return false, state
+}
+
+// redactPathObject 先做真实路径几何相交测试，未相交直接保留，相交后再视属性执行物理矢量差集切除或整对象销毁
+// 入参: pathObj 原路径对象, layerDrawParam 图层绘制参数标识, pathBox 路径页面边界, boxes 页面脱敏框列表
+// 返回: int 0不变、1差集重写、2整对象删除, PathObject 差集重写后的路径对象
+func (e *Editor) redactPathObject(pathObj PathObject, layerDrawParam string, pathBox Box, boxes []Box) (int, PathObject) {
+	fill := pathObj.Fill != nil && *pathObj.Fill
+	stroke := pathObj.Stroke == nil || *pathObj.Stroke
+	if !fill && !stroke {
+		return 0, PathObject{}
+	}
+	if boxContainedInAny(pathBox, boxes) {
 		return 2, PathObject{}
 	}
-	if pathObj.DrawParam != "" || pathObj.Clips != nil || pathObj.DashPattern != "" {
+	hit, state := e.pathIntersectsBoxes(pathObj, layerDrawParam, IdentityMatrix(), pathBox, boxes)
+	if !hit {
+		return 0, PathObject{}
+	}
+	if layerDrawParam != "" || pathObj.DrawParam != "" || pathObj.Clips != nil || pathObj.DashPattern != "" {
 		return 2, PathObject{}
 	}
 	if (pathObj.FillColor != nil && colorHasLocalShading(pathObj.FillColor)) || (pathObj.StrokeColor != nil && colorHasLocalShading((*FillColor)(pathObj.StrokeColor))) {
 		return 2, PathObject{}
 	}
-	fill := pathObj.Fill != nil && *pathObj.Fill
-	stroke := pathObj.Stroke == nil || *pathObj.Stroke
-	if fill && stroke {
-		return 2, PathObject{}
-	}
-	srcPath, err := geom.Path(pathObj)
-	if err != nil || len(srcPath) == 0 {
+	if fill && stroke || stroke && !state.strokeUniform || state.geom == nil {
 		return 2, PathObject{}
 	}
 	var working GeometryPath
 	if fill {
-		working, err = geom.Normalize(srcPath, strings.EqualFold(pathObj.Rule, "Even-Odd"))
-		if err != nil || len(working) == 0 {
+		if !state.fillOK {
 			return 2, PathObject{}
 		}
-	} else if stroke {
-		lw := 0.353
-		if pathObj.LineWidth > 0 {
-			lw = pathObj.LineWidth
-		}
-		if pathObj.CTM != "" {
-			if scale, ok := editorMatrixSimilarity(NewMatrix(pathObj.CTM)); ok {
-				lw *= scale
-			} else {
-				return 2, PathObject{}
-			}
-		}
-		opts := StrokeOptions{Width: lw, Cap: pathObj.Cap, Join: pathObj.Join}
-		if pathObj.MiterLimitSet || pathObj.MiterLimit > 0 {
-			opts.MiterLimit = pathObj.MiterLimit
-			opts.MiterLimitSet = true
-		}
-		working, err = geom.Stroke(srcPath, opts)
-		if err != nil || len(working) == 0 {
-			return 2, PathObject{}
-		}
+		working = state.fillGeom
 	} else {
-		return 2, PathObject{}
+		if !state.strokeOK {
+			return 2, PathObject{}
+		}
+		working = state.strokeGeom
 	}
+	geom := state.geom
 	intersected := false
 	rem := working
 	for _, rb := range boxes {
@@ -941,6 +1045,7 @@ func (e *Editor) redactPathObject(pathObj PathObject, pathBox Box, boxes []Box) 
 			continue
 		}
 		intersected = true
+		var err error
 		rem, err = geom.Combine(rem, rect, GeometrySubtract)
 		if err != nil {
 			return 2, PathObject{}
@@ -1030,7 +1135,7 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 	var clipPtErr error
 	var objMat Matrix
 	if t.Clips != nil && boundErr == nil {
-		clipPoints, clipPtErr = e.selectionTextPoints(t)
+		clipPoints, _, clipPtErr = e.redactTextPoints(t)
 		objMat = TranslationMatrix(boundary.X, boundary.Y).Multiply(NewMatrix(t.CTM))
 	}
 	effective := make([]effChar, 0, len(chars))
@@ -1117,10 +1222,11 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 	if keptCount == 0 {
 		return 2, TextObject{}
 	}
-	points, err := e.selectionTextPoints(t)
+	points, ascent, err := e.redactTextPoints(t)
 	if err != nil || len(points) != len(chars) {
 		return 2, TextObject{}
 	}
+	resolvedCodes := textCodeOrigins(t.TextCode, ascent)
 	clusterByStart := make(map[int]cgCluster, len(clusters))
 	for _, c := range clusters {
 		if c.valid {
@@ -1178,9 +1284,15 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 		}
 	}
 	offset := 0
-	for _, tc := range t.TextCode {
+	for i, tc := range t.TextCode {
 		n := len(textCodeRunes(tc.Value))
-		if n == 0 || offset+n > len(effective) {
+		if tc.Index != "" {
+			n = 1
+		}
+		if n == 0 {
+			continue
+		}
+		if offset+n > len(effective) {
 			break
 		}
 		allKeep := true
@@ -1191,18 +1303,23 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 			}
 		}
 		if allKeep {
-			codes = append(codes, cloneEditorData(tc))
+			kept := cloneEditorData(tc)
+			kept.X, kept.Y = resolvedCodes[i].X, resolvedCodes[i].Y
+			codes = append(codes, kept)
 			for k := offset; k < offset+n; k++ {
 				oldToNew[k] = keptIdx
 				keptIdx++
 			}
-		} else {
+		} else if tc.Index == "" {
 			emitRange(offset, offset+n)
 		}
 		offset += n
 	}
 	if offset < len(effective) {
 		emitRange(offset, len(effective))
+	}
+	if len(codes) == 0 {
+		return 2, TextObject{}
 	}
 	var transforms []CGTransform
 	for _, c := range clusters {
@@ -1333,18 +1450,19 @@ func (e *Editor) redactImagePixels(renderer *Renderer, img ImageObject, parentMa
 	return buf.Bytes(), nil
 }
 
-// redactCompositePath 递归物理销毁复合对象内部与脱敏框相交的文字、路径及局部像素图片，并同步清除富文本明文元数据
-// 入参: page 零基页码, path 复合对象路径, boxes 页面脱敏框列表, fillRGBA 遮罩像素色, report 统计累计
-// 返回: bool 该复合对象是否已被整体删空, error 编辑错误
-func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fillRGBA color.NRGBA, report *RedactionReport) (bool, error) {
+// redactCompositePath 递归物理销毁复合对象内部与脱敏框相交的文字、路径及局部像素图片，并同步清除嵌套富文本明文元数据
+// 入参: page 零基页码, path 复合对象路径, selfID 当前复合对象标识, boxes 页面脱敏框列表, fillRGBA 遮罩像素色, report 统计累计
+// 返回: bool 该复合对象是否已被整体删空, bool 该复合对象内部是否发生修改, error 编辑错误
+func (e *Editor) redactCompositePath(page int, path ObjectPath, selfID string, boxes []Box, fillRGBA color.NRGBA, report *RedactionReport) (bool, bool, error) {
 	members, err := e.CompositeObjects(page, path)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var delIndexes []int
 	var partialImages []int
 	var partialTexts []int
 	var partialPaths []int
+	var dirtyIDs []string
 	modified := false
 	for i, m := range members {
 		if !boxIntersectsAny(m.Bounds, boxes) {
@@ -1374,17 +1492,18 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 			}
 		case "CompositeObject":
 			subPath := ObjectPath{ID: path.ID, Children: append(slices.Clone(path.Children), i)}
+			subID := editorObjectID(m.Object)
 			if boxContainedInAny(m.Bounds, boxes) {
 				delIndexes = append(delIndexes, i)
 				e.countCompositeRedactionStats(page, subPath, report)
 			} else {
-				emptied, subErr := e.redactCompositePath(page, subPath, boxes, fillRGBA, report)
+				emptied, subModified, subErr := e.redactCompositePath(page, subPath, subID, boxes, fillRGBA, report)
 				if subErr != nil {
-					return false, subErr
+					return false, false, subErr
 				}
 				if emptied {
 					delIndexes = append(delIndexes, i)
-				} else {
+				} else if subModified {
 					modified = true
 				}
 			}
@@ -1426,12 +1545,15 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 			if err := node.update(nextObj); err != nil {
 				return err
 			}
+			if id := editorObjectID(node.object); id != "" {
+				dirtyIDs = append(dirtyIDs, id)
+			}
 			modified = true
 			report.RemovedText++
 			return nil
 		})
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if deleteMember {
 			delIndexes = append(delIndexes, txtIdx)
@@ -1461,7 +1583,14 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 				deleteMember = true
 				return nil
 			}
-			action, nextPath := e.redactPathObject(*p, localBox, localBoxes)
+			layerDP := ""
+			for i := len(node.drawParams) - 1; i >= 0; i-- {
+				if node.drawParams[i] != "" {
+					layerDP = node.drawParams[i]
+					break
+				}
+			}
+			action, nextPath := e.redactPathObject(*p, layerDP, localBox, localBoxes)
 			if action == 0 {
 				return nil
 			}
@@ -1474,12 +1603,15 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 			if err := node.update(nextObj); err != nil {
 				return err
 			}
+			if id := editorObjectID(node.object); id != "" {
+				dirtyIDs = append(dirtyIDs, id)
+			}
 			modified = true
 			report.MaskedPaths++
 			return nil
 		})
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if deleteMember {
 			delIndexes = append(delIndexes, pathIdx)
@@ -1505,7 +1637,7 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 			if maskErr != nil || masked == nil {
 				return maskErr
 			}
-			resID, addErr := e.AddImage(masked)
+			resID, addErr := e.addDecodedImage(masked, nil)
 			if addErr != nil {
 				return addErr
 			}
@@ -1516,38 +1648,85 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, boxes []Box, fil
 			if err := node.update(nextObj); err != nil {
 				return err
 			}
+			if id := editorObjectID(node.object); id != "" {
+				dirtyIDs = append(dirtyIDs, id)
+			}
 			modified = true
 			report.MaskedImages++
 			return nil
 		})
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	if len(delIndexes) == len(members) && len(members) > 0 {
 		if len(path.Children) == 0 {
-			return true, e.DeleteObject(page, path.ID)
+			return true, true, e.DeleteObject(page, path.ID)
 		}
-		return true, nil
+		if e.source != nil && len(e.richTextMetadataIndex().entries) > 0 {
+			removed := make(map[string]bool)
+			if key := editorResourceID(selfID); key != "" {
+				removed[key] = true
+			}
+			for _, id := range dirtyIDs {
+				if key := editorResourceID(id); key != "" {
+					removed[key] = true
+				}
+			}
+			parentPath := ObjectPath{ID: path.ID, Children: path.Children[:len(path.Children)-1]}
+			selfIdx := path.Children[len(path.Children)-1]
+			if reader, _, _, parentNodes, scopeErr := e.compositeScope(page, parentPath); scopeErr == nil {
+				skipRes := e.pageActiveCompositeResources(page, map[string]bool{editorResourceID(path.ID): true})
+				if skipRes == nil {
+					skipRes = make(map[string]bool)
+				}
+				for i, sibling := range parentNodes {
+					if i != selfIdx {
+						e.collectActiveCompositeResourcesFromXML(sibling.node, skipRes, make(map[string]bool))
+					}
+				}
+				if selfIdx >= 0 && selfIdx < len(parentNodes) {
+					e.collectCompositeXMLIDs(parentNodes[selfIdx].node, removed, make(map[string]bool), skipRes)
+				}
+				_ = reader.Close()
+			} else {
+				for _, m := range members {
+					if key := editorResourceID(editorObjectID(m.Object)); key != "" {
+						removed[key] = true
+					}
+				}
+			}
+			if len(removed) > 0 {
+				if err := e.cleanupRichTextMetadata(page, slices.Collect(maps.Keys(removed))); err != nil {
+					return false, false, err
+				}
+			}
+		}
+		return true, true, nil
 	}
 	if len(delIndexes) > 0 {
 		if err := e.DeleteCompositeObjects(page, path, delIndexes); err != nil {
-			return false, err
+			return false, false, err
 		}
 		modified = true
 	}
-	if modified && len(path.Children) == 0 && e.hasRichTextMetadata(page, []string{path.ID}) {
-		if err := e.cleanupRichTextMetadata(page, []string{path.ID}); err != nil {
-			return false, err
+	if modified {
+		if selfID != "" {
+			dirtyIDs = append(dirtyIDs, selfID)
+		}
+		if len(dirtyIDs) > 0 {
+			if err := e.cleanupRichTextMetadata(page, dirtyIDs); err != nil {
+				return false, false, err
+			}
 		}
 	}
-	return false, nil
+	return false, modified, nil
 }
 
 // redactPageTemplates 检查并隔离脱敏当前页绑定的模板页中被脱敏框命中的内容，避免污染其他页面
-// 入参: page 零基页码, boxes 页面脱敏框列表, pageBox 页面物理边界, fillRGBA 遮罩像素色, report 统计累计
+// 入参: page 零基页码, boxes 页面脱敏框列表, fillRGBA 遮罩像素色, report 统计累计
 // 返回: error 模板读写或脱敏错误
-func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGBA color.NRGBA, report *RedactionReport) error {
+func (e *Editor) redactPageTemplates(page int, boxes []Box, fillRGBA color.NRGBA, report *RedactionReport) error {
 	templates, err := e.PageTemplates(page)
 	if err != nil || len(templates) == 0 {
 		return err
@@ -1653,7 +1832,7 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGB
 							return "", false, maskErr
 						}
 						if masked != nil {
-							resID, addErr := e.AddImage(masked)
+							resID, addErr := e.addDecodedImage(masked, nil)
 							if addErr != nil {
 								restoreScope()
 								unbindTpl()
@@ -1671,7 +1850,7 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGB
 					}
 				case "PathObject":
 					if pathBox, ok := objectBoundaryBox(obj); ok && boxIntersectsAny(pathBox, boxes) {
-						action, nextPath := e.redactPathObject(*obj.PathObject, pathBox, boxes)
+						action, nextPath := e.redactPathObject(*obj.PathObject, layer.DrawParam, pathBox, boxes)
 						if action == 2 {
 							tplChanged = true
 							report.MaskedPaths++
@@ -1686,9 +1865,21 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, pageBox Box, fillRGB
 					}
 				case "CompositeObject":
 					if compBox, ok := objectBoundaryBox(obj); ok && boxIntersectsAny(compBox, boxes) {
-						tplChanged = true
-						e.countCompositeObjectStats(obj.CompositeObject.ResourceID, report, make(map[string]bool))
-						continue
+						action, nextComp, compErr := e.redactTemplateComposite(tplRenderer, *obj.CompositeObject, layer.DrawParam, IdentityMatrix(), boxes, fillRGBA, report, make(map[string]bool))
+						if compErr != nil {
+							restoreScope()
+							unbindTpl()
+							return "", false, compErr
+						}
+						if action == 2 {
+							tplChanged = true
+							continue
+						}
+						if action == 1 {
+							tplChanged = true
+							kept = append(kept, GraphicObject{Type: "CompositeObject", CompositeObject: &nextComp})
+							continue
+						}
 					}
 				}
 				kept = append(kept, obj)
@@ -1935,4 +2126,309 @@ func parseRGBString(raw string, fallback color.NRGBA) color.NRGBA {
 // 返回: bool 是否有效
 func checkValidRedactText(text string) bool {
 	return utf8.ValidString(text) && !strings.ContainsAny(text, "\r\t")
+}
+
+// pointInAnyBox 判断坐标点是否落入任一矩形区域内
+// 入参: x 横坐标, y 纵坐标, list 候选区域列表
+// 返回: bool 是否落入
+func pointInAnyBox(x, y float64, list []Box) bool {
+	const eps = 1e-4
+	for _, rb := range list {
+		if x >= rb.X-eps && x <= rb.X+rb.W+eps && y >= rb.Y-eps && y <= rb.Y+rb.H+eps {
+			return true
+		}
+	}
+	return false
+}
+
+// boxOrPointHitsBoxes 判断包含零宽高线段或点的矩形边界是否与任一脱敏框相交
+// 入参: ab 目标边界, boxes 脱敏框列表
+// 返回: bool 是否命中
+func boxOrPointHitsBoxes(ab Box, boxes []Box) bool {
+	if ab.W > 0 && ab.H > 0 {
+		return boxIntersectsAny(ab, boxes)
+	}
+	if ab.W <= 0 && ab.H <= 0 {
+		return pointInAnyBox(ab.X, ab.Y, boxes)
+	}
+	const eps = 1e-4
+	x1, y1, x2, y2 := ab.X, ab.Y, ab.X+max(0, ab.W), ab.Y+max(0, ab.H)
+	for _, rb := range boxes {
+		if x1 <= rb.X+rb.W+eps && x2 >= rb.X-eps && y1 <= rb.Y+rb.H+eps && y2 >= rb.Y-eps {
+			return true
+		}
+	}
+	return false
+}
+
+// annotationHitsRedaction 判断批注是否需要随脱敏清除，落入脱敏区的图形及定位备注批注均强制清除
+// 入参: annot 完整批注, boxes 页面脱敏框列表, cleanRemarks 是否清理无位置纯页级备注
+// 返回: bool 是否需要清除
+func annotationHitsRedaction(annot Annotation, boxes []Box, cleanRemarks bool) bool {
+	if annot.Appearance != nil {
+		if ab, err := ParseBox(annot.Appearance.Boundary); err == nil {
+			return boxOrPointHitsBoxes(ab, boxes)
+		}
+		return cleanRemarks
+	}
+	return cleanRemarks && strings.TrimSpace(annot.Remark) != ""
+}
+
+// redactTextPoints 计算脱敏文字对象的字符定位点与字体上升高度，兼容仅含Index的TextCode
+// 入参: t 文字对象
+// 返回: []Point 含换行占位的码点原点, float64 字体上升高度, error 字体或映射错误
+func (e *Editor) redactTextPoints(t TextObject) ([]Point, float64, error) {
+	font, err := e.editorFont(t.Font)
+	if err != nil {
+		return nil, 0, err
+	}
+	ascentRaw, _, _ := font.VerticalMetrics()
+	ascent := float64(ascentRaw) * t.Size / float64(font.UnitsPerEm())
+	var points []Point
+	lines := newTextLineScanner(t)
+	mappings := make(map[int]CGTransform, len(t.CGTransform))
+	for _, mapping := range t.CGTransform {
+		mappings[mapping.CodePosition] = mapping
+	}
+	offset := 0
+	for _, code := range textCodeOrigins(t.TextCode, ascent) {
+		if lines.next(code) {
+			points = append(points, Point{})
+		}
+		position := NewTextPositioner(code, t.ReadDirection)
+		if code.Index != "" {
+			points = append(points, position.Next())
+			offset++
+			continue
+		}
+		chars := textCodeRunes(code.Value)
+		for i := 0; i < len(chars); {
+			mapping, ok := mappings[offset+i]
+			if !ok {
+				points = append(points, position.Next())
+				i++
+				continue
+			}
+			if mapping.CodeCount <= 0 || mapping.GlyphCount <= 0 || i+mapping.CodeCount > len(chars) {
+				return nil, 0, fmt.Errorf("invalid text character mapping")
+			}
+			glyphPoints := make([]Point, mapping.GlyphCount)
+			for j := range glyphPoints {
+				glyphPoints[j] = position.Next()
+			}
+			for j := 0; j < mapping.CodeCount; j++ {
+				points = append(points, glyphPoints[min(j, len(glyphPoints)-1)])
+			}
+			i += mapping.CodeCount
+		}
+		offset += len(chars)
+	}
+	if len(points) == 0 || len(points) != utf8.RuneCountInString(t.Text()) {
+		return nil, 0, fmt.Errorf("text redaction requires a nonempty character mapping")
+	}
+	return points, ascent, nil
+}
+
+// redactTemplateComposite 递归检查模板页复合图元内部成员真实几何相交情况，未相交保留，相交时精确脱敏或删空
+// 入参: tplRenderer 模板渲染器, comp 复合对象, layerDrawParam 所属图层绘制参数标识, parentMat 父页面变换矩阵, boxes 页面脱敏框列表, fillRGBA 遮罩像素色, report 统计累计, visiting 防循环访问集合
+// 返回: int 0未变化、1局部改写、2整体删除, CompositeObject 局部改写后的复合对象, error 编辑错误
+func (e *Editor) redactTemplateComposite(tplRenderer *Renderer, comp CompositeObject, layerDrawParam string, parentMat Matrix, boxes []Box, fillRGBA color.NRGBA, report *RedactionReport, visiting map[string]bool) (int, CompositeObject, error) {
+	cb, err := ParseBox(comp.Boundary)
+	if err != nil {
+		e.countCompositeObjectStats(comp.ResourceID, report, make(map[string]bool))
+		return 2, CompositeObject{}, nil
+	}
+	pageCompBox := parentMat.TransformBox(cb)
+	if !boxIntersectsAny(pageCompBox, boxes) {
+		return 0, CompositeObject{}, nil
+	}
+	if boxContainedInAny(pageCompBox, boxes) {
+		e.countCompositeObjectStats(comp.ResourceID, report, make(map[string]bool))
+		return 2, CompositeObject{}, nil
+	}
+	resKey := editorResourceID(comp.ResourceID)
+	if resKey == "" {
+		resKey = comp.ResourceID
+	}
+	if resKey == "" || visiting[resKey] {
+		e.countCompositeObjectStats(comp.ResourceID, report, make(map[string]bool))
+		return 2, CompositeObject{}, nil
+	}
+	visiting[resKey] = true
+	defer delete(visiting, resKey)
+	var unit *CompositeGraphicUnit
+	if tplRenderer != nil {
+		unit = tplRenderer.compositeDefinition(comp.ResourceID)
+	}
+	if unit == nil {
+		if def, defErr := e.compositeDefinition(comp.ResourceID); defErr == nil && def != nil {
+			unit = def.unit
+		}
+	}
+	if unit == nil {
+		e.countCompositeObjectStats(comp.ResourceID, report, make(map[string]bool))
+		return 2, CompositeObject{}, nil
+	}
+	compMat := parentMat.Multiply(TranslationMatrix(cb.X, cb.Y)).Multiply(NewMatrix(comp.CTM))
+	inv, invertible := compMat.Invert()
+	axisAligned := invertible && matrixAxisAligned(compMat)
+	var localBoxes []Box
+	if axisAligned {
+		localBoxes = make([]Box, len(boxes))
+		for i, rb := range boxes {
+			localBoxes[i] = inv.TransformBox(rb)
+		}
+	}
+	var kept []GraphicObject
+	changed := false
+	for child := range unit.objects() {
+		switch child.Type {
+		case "TextObject":
+			t := *child.TextObject
+			tBox, ok := objectBoundaryBox(child)
+			if !ok {
+				kept = append(kept, child)
+				continue
+			}
+			if axisAligned {
+				if !boxIntersectsAny(tBox, localBoxes) {
+					kept = append(kept, child)
+					continue
+				}
+				positioned, posErr := tplRenderer.positionText(t, RenderState{}, textPosMetricsOnly)
+				if posErr != nil {
+					changed = true
+					report.RemovedText++
+					continue
+				}
+				action, nextText := e.redactTextObject(t, []TextRun{positioned.Run}, localBoxes, Box{})
+				if action == 2 {
+					changed = true
+					report.RemovedText++
+					continue
+				}
+				if action == 1 {
+					changed = true
+					report.RemovedText++
+					kept = append(kept, GraphicObject{Type: "TextObject", TextObject: &nextText})
+					continue
+				}
+			} else if boxIntersectsAny(compMat.TransformBox(tBox), boxes) {
+				changed = true
+				report.RemovedText++
+				continue
+			}
+			kept = append(kept, child)
+		case "PathObject":
+			p := *child.PathObject
+			pBox, ok := objectBoundaryBox(child)
+			if !ok {
+				kept = append(kept, child)
+				continue
+			}
+			if axisAligned {
+				if !boxIntersectsAny(pBox, localBoxes) {
+					kept = append(kept, child)
+					continue
+				}
+				action, nextPath := e.redactPathObject(p, layerDrawParam, pBox, localBoxes)
+				if action == 2 {
+					changed = true
+					report.MaskedPaths++
+					continue
+				}
+				if action == 1 {
+					changed = true
+					report.MaskedPaths++
+					kept = append(kept, GraphicObject{Type: "PathObject", PathObject: &nextPath})
+					continue
+				}
+			} else if pagePBox := compMat.TransformBox(pBox); boxIntersectsAny(pagePBox, boxes) {
+				if hit, _ := e.pathIntersectsBoxes(p, layerDrawParam, compMat, pagePBox, boxes); hit {
+					changed = true
+					report.MaskedPaths++
+					continue
+				}
+			}
+			kept = append(kept, child)
+		case "ImageObject":
+			img := *child.ImageObject
+			imgBox, ok := objectBoundaryBox(child)
+			if ok && boxIntersectsAny(compMat.TransformBox(imgBox), boxes) {
+				masked, maskErr := e.redactImagePixels(tplRenderer, img, compMat, boxes, fillRGBA)
+				if maskErr != nil {
+					return 0, CompositeObject{}, maskErr
+				}
+				if masked != nil {
+					resID, addErr := e.addDecodedImage(masked, nil)
+					if addErr != nil {
+						return 0, CompositeObject{}, addErr
+					}
+					nextImg := cloneEditorData(child.ImageObject)
+					nextImg.ResourceID = resID
+					nextImg.Substitution = ""
+					nextImg.ImageMask = ""
+					changed = true
+					report.MaskedImages++
+					kept = append(kept, GraphicObject{Type: "ImageObject", ImageObject: nextImg})
+					continue
+				}
+			}
+			kept = append(kept, child)
+		case "CompositeObject":
+			subAction, nextSub, subErr := e.redactTemplateComposite(tplRenderer, *child.CompositeObject, layerDrawParam, compMat, boxes, fillRGBA, report, visiting)
+			if subErr != nil {
+				return 0, CompositeObject{}, subErr
+			}
+			if subAction == 2 {
+				changed = true
+				continue
+			}
+			if subAction == 1 {
+				changed = true
+				kept = append(kept, GraphicObject{Type: "CompositeObject", CompositeObject: &nextSub})
+				continue
+			}
+			kept = append(kept, child)
+		default:
+			kept = append(kept, child)
+		}
+	}
+	if !changed {
+		return 0, CompositeObject{}, nil
+	}
+	if len(kept) == 0 {
+		return 2, CompositeObject{}, nil
+	}
+	var contentBuf bytes.Buffer
+	for _, item := range kept {
+		encoded, encErr := editorObjectXML(item)
+		if encErr != nil {
+			return 0, CompositeObject{}, encErr
+		}
+		contentBuf.Write(bytes.TrimPrefix(encoded, []byte(xml.Header)))
+	}
+	contentXML, err := editorXMLContainer("Content", nil, contentBuf.Bytes())
+	if err != nil {
+		return 0, CompositeObject{}, err
+	}
+	unitW, unitH := unit.Width, unit.Height
+	if unitW <= 0 {
+		unitW = cb.W
+	}
+	if unitH <= 0 {
+		unitH = cb.H
+	}
+	attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: "0"}, {Name: xml.Name{Local: "Width"}, Value: ofdNumber(unitW)}, {Name: xml.Name{Local: "Height"}, Value: ofdNumber(unitH)}}
+	unitXML, err := editorXMLContainer("CompositeGraphicUnit", attrs, bytes.TrimPrefix(contentXML, []byte(xml.Header)))
+	if err != nil {
+		return 0, CompositeObject{}, err
+	}
+	newResID, err := e.addCompositeResource(unitXML, nil)
+	if err != nil {
+		return 0, CompositeObject{}, err
+	}
+	nextComp := cloneEditorData(comp)
+	nextComp.ResourceID = newResID
+	return 1, nextComp, nil
 }

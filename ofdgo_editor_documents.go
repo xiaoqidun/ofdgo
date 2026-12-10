@@ -809,7 +809,7 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 		next.source.removedAttachments = maps.Clone(e.source.removedAttachments)
 		next.source.idsReady = next.source.idsReady || e.source.idsReady
 	}
-	next.history, next.historyIndex, next.historyLimit = e.history, e.historyIndex, e.historyLimit
+	next.history, next.historyIndex, next.historyLimit, next.historyBaseRefs = e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs
 	next.revision, next.serial = e.revision, e.serial
 	next.OnWriteProgress, next.output = e.OnWriteProgress, e.output
 	next.encryption = e.encryption

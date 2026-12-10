@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"strconv"
 )
 
@@ -137,14 +138,40 @@ func (e *Editor) updateCompositeText(node *editorCompositeNode, member Composite
 			text.Size = style.Size
 		}
 		if state.layout == nil {
-			if len(text.TextCode) == 0 {
+			before := *member.Object.TextObject
+			if len(before.TextCode) == 0 {
 				return fmt.Errorf("text codes are empty")
 			}
-			origin, err := creationNumbers(text.TextCode[0].X+" "+text.TextCode[0].Y, 2)
+			resolved := textCodeOrigins(before.TextCode, 0)
+			origin, err := creationNumbers(resolved[0].X+" "+resolved[0].Y, 2)
 			if err != nil {
 				return err
 			}
-			copy(state.origin[:], origin)
+			netX := origin[0]
+			if layout.Align == "center" || layout.Align == "right" || layout.Align == "justify" || layout.Align == "distributed" {
+				netX = 0
+			} else {
+				probe := cloneEditorData(before)
+				if style.Font != "" && probe.Font != style.Font {
+					if _, fontErr := e.editorFont(probe.Font); fontErr != nil {
+						probe.Font = style.Font
+					}
+				}
+				if err := e.LayoutText(&probe, original, layout); err == nil && len(probe.TextCode) > 0 {
+					if baseX, parseErr := strconv.ParseFloat(probe.TextCode[0].X, 64); parseErr == nil && finite(baseX) && baseX != 0 {
+						if baseX > 0 {
+							netX = math.Max(0, origin[0]-baseX)
+						} else if origin[0] == 0 {
+							netX = 0
+						} else {
+							netX = origin[0] - baseX
+						}
+					}
+				}
+			}
+			state.origin = [2]float64{netX, origin[1]}
+		} else if options != nil && (layout.Align == "center" || layout.Align == "right" || layout.Align == "justify" || layout.Align == "distributed") {
+			state.origin[0] = 0
 		}
 		if err := e.layoutCompositeText(text, content, layout, state.origin); err != nil {
 			return err

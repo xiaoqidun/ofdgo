@@ -178,8 +178,11 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 				}
 				container = containers[index]
 			}
-			box, _ := ParseBox(owner.object.CompositeObject.Boundary)
-			parent := owner.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(NewMatrix(owner.object.CompositeObject.CTM))
+			parent := owner.parent
+			if owner.object.CompositeObject != nil {
+				box, _ := ParseBox(owner.object.CompositeObject.Boundary)
+				parent = parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(NewMatrix(owner.object.CompositeObject.CTM))
+			}
 			nodes := make([]*editorCompositeNode, len(selection.nodes))
 			for i, node := range selection.nodes {
 				copy := *node

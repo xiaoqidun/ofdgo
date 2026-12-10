@@ -16,6 +16,7 @@ package webview
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -48,11 +49,19 @@ func instanceDirectory(path string) (string, error) {
 	}
 }
 
-// fontNameLanguage 获取系统显示语言对应的OpenType名称表标识
-// 返回: uint16 名称表平台标识, uint16 系统显示语言标识
-func fontNameLanguage() (uint16, uint16) {
-	language, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetUserDefaultUILanguage").Call()
-	return 3, uint16(language)
+// systemFontDirs 返回Windows系统及当前用户字体目录列表
+// 返回: []string 字体目录列表
+func systemFontDirs() []string {
+	var dirs []string
+	if winDir := os.Getenv("WINDIR"); winDir != "" {
+		dirs = append(dirs, filepath.Join(winDir, "Fonts"))
+	} else {
+		dirs = append(dirs, `C:\Windows\Fonts`)
+	}
+	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+		dirs = append(dirs, filepath.Join(localAppData, "Microsoft", "Windows", "Fonts"))
+	}
+	return dirs
 }
 
 // conversionMemory 预留系统内存后返回可用于新增转换的额度
@@ -75,4 +84,31 @@ func conversionMemory() int64 {
 		return 0
 	}
 	return max(0, int64(min(status.available, status.availablePage))-int64(status.total/8))
+}
+
+// lockTempDir 在临时目录内创建并持有进程级非阻塞独占锁，防止活跃目录被其他实例误删
+// 入参: dir 临时目录路径
+// 返回: *os.File 锁文件句柄, error 加锁错误
+func lockTempDir(dir string) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(dir, tempDirLockName), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	var ov windows.Overlapped
+	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// unlockTempDir 释放临时目录锁文件句柄
+// 入参: file 锁文件句柄
+func unlockTempDir(file *os.File) {
+	if file == nil {
+		return
+	}
+	var ov windows.Overlapped
+	_ = windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, &ov)
+	_ = file.Close()
 }

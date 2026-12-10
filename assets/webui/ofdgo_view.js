@@ -29,6 +29,44 @@ const stateDetachedThumbs = new WeakMap();
 const textWidthCache = new Map();
 let textMeasure = null;
 
+class SizedMap extends Map {
+	constructor(measure) {
+		super();
+		this.measure = measure;
+		this.totalBytes = 0;
+	}
+
+	set(key, value) {
+		if (super.has(key)) this.totalBytes = Math.max(0, this.totalBytes - (this.measure(super.get(key)) || 0));
+		this.totalBytes += this.measure(value) || 0;
+		return super.set(key, value);
+	}
+
+	delete(key) {
+		if (!super.has(key)) return false;
+		this.totalBytes = Math.max(0, this.totalBytes - (this.measure(super.get(key)) || 0));
+		return super.delete(key);
+	}
+
+	clear() {
+		this.totalBytes = 0;
+		super.clear();
+	}
+}
+
+export function createCacheMaps() {
+	return {
+		pageCache: new SizedMap(page => page?.cacheBytes || 0),
+		thumbCache: new SizedMap(page => page?.cacheBytes || 0),
+		svgImages: new SizedMap(image => image?.size || 0),
+		svgFonts: new SizedMap(face => svgFontBytes.get(face) || 0),
+	};
+}
+
+function mapTotalBytes(map) {
+	return map?.totalBytes || 0;
+}
+
 function pageCacheBudget(rasterMode) {
 	if (nativeHost?.cacheBytes) return nativeHost.cacheBytes;
 	if (!rasterMode) return PAGE_CACHE_BYTES;
@@ -319,10 +357,15 @@ function patchSVGContainer(oldParent, newParent) {
 	for (const stale of oldByKey.values()) stale.remove();
 }
 
-function patchSVGInPlace(oldSvg, newSvg) {
+function patchSVGInPlace(oldSvg, newSvg, preserveHidden = null) {
 	cleanSVGPreviewState(oldSvg);
 	syncElementAttributes(oldSvg, newSvg);
 	patchSVGContainer(oldSvg, newSvg);
+	if (preserveHidden?.size) {
+		for (const node of oldSvg.querySelectorAll("[data-ofd-object], [data-ofd-child]")) {
+			if (preserveHidden.has(svgNodeKey(node))) node.classList.add("edit-text-source");
+		}
+	}
 }
 
 export function resolveDefaultView({ viewportWidth = window.innerWidth, pageCount = 0, pageLayout = 1, page = null, rotation = 0 } = {}) {
@@ -463,6 +506,10 @@ export function createPageView(context) {
 						const nextGap = Number.parseFloat(getComputedStyle(context.el.svgHost).rowGap) || 0;
 						if (state.pageWindow.gap !== nextGap) pageView.layoutPages();
 					}
+				}
+				if (options.fit !== false && stableSingleWidth) {
+					const displayScale = pageView.pageScale(pageView.currentPageInfo());
+					context.el.zoomLabel.textContent = `${Math.round(displayScale * 100)}%`;
 				}
 				const scrollOptions = { preserveInline: sameSpreadRow && state.fitMode === "free" };
 				if (options.scroll !== false) {
@@ -987,11 +1034,13 @@ export function createPageView(context) {
 			const endpointShell = node => (node?.nodeType === 1 ? node : node?.parentElement)?.closest?.(".page-shell");
 			const selectedEndpoint = range && (!context.state.documentSelection || !context.isDocumentSelection(range))
 				&& (endpointShell(range.startContainer) === shell || endpointShell(range.endContainer) === shell);
-			if (context.canvasEditor.input?.item.index === index || context.canvasEditor.crop?.item.index === index || selectedEndpoint) {
+			const hasPendingInk = Boolean(context.canvasEditor.hasPageInk?.(index));
+			if (context.canvasEditor.input?.item.index === index || context.canvasEditor.crop?.item.index === index || hasPendingInk || selectedEndpoint) {
 				context.state.selectedPages.add(index);
 				return;
 			}
 			const surface = shell.querySelector(".page-surface");
+			context.canvasEditor.detachPage?.(index, surface);
 			const hasMedia = !!surface.querySelector("audio, video");
 			context.releaseMediaPlayers(surface);
 			const cachedPage = context.state.pageCache.get(index);
@@ -1112,6 +1161,7 @@ export function createPageView(context) {
 					upgrade: true,
 				});
 				if (!current() || !page || state.pageCache.get(index) !== page) return;
+				state.detachedPages.delete(index);
 				const shell = pageView.pageShell(index);
 				if (shell?.classList.contains("rendered")) {
 					pageView.mountPageSVG(index, page, openSeq, null, { upgrade: true });
@@ -1123,9 +1173,6 @@ export function createPageView(context) {
 				if (current() && thumb) {
 					delete thumb.dataset.renderKey;
 					if (pageView.thumbnailsVisible()) pageView.updateThumbnail(index, openSeq);
-					if (!thumb.dataset.renderKey && thumb.querySelector(".thumb-svg")) {
-						pageView.setThumbnailContent(thumb, "", index, openSeq);
-					}
 				}
 				if (current()) pageView.trimPageCache();
 			} catch (err) {
@@ -1328,11 +1375,12 @@ export function createPageView(context) {
 						for (const image of images) {
 							if (image.url) {
 								const existing = state.svgImages.get(image.name);
+								if (existing?.native && existing.url === image.url && existing.size === (image.size || 0)) continue;
 								if (existing && !existing.native) URL.revokeObjectURL(existing.url);
-								state.svgImages.set(image.name, { url: image.url, size: image.size || 0, native: true });
+								state.svgImages.set(image.name, { url: image.url, size: image.size || 0, native: true, decoded: false });
 							} else if (image.bytes && !state.svgImages.has(image.name)) {
 								const blob = new Blob([image.bytes], { type: image.mime });
-								state.svgImages.set(image.name, { url: URL.createObjectURL(blob), size: blob.size, native: false });
+								state.svgImages.set(image.name, { url: URL.createObjectURL(blob), size: blob.size, native: false, decoded: false });
 							}
 						}
 						page.imageNames = images.map((image) => image.name);
@@ -1340,10 +1388,12 @@ export function createPageView(context) {
 						if (task.upgrade || task.refresh && state.editing) {
 							await Promise.all(page.imageNames.map(name => {
 								const entry = state.svgImages.get(name);
-								if (!entry) return Promise.resolve();
+								if (!entry || entry.decoded) return Promise.resolve();
 								const image = new Image();
 								image.src = entry.url;
-								return image.decode().catch(() => {});
+								return image.decode().then(() => {
+									if (state.svgImages.get(name) === entry) entry.decoded = true;
+								}).catch(() => {});
 							}));
 						}
 						if (staleTask()) {
@@ -1658,7 +1708,7 @@ export function createPageView(context) {
 								const detached = !state.editing ? state.detachedPages.get(task.index) : null;
 								if (detached && detached.openSeq === task.openSeq && detached.page === task.page) {
 									pageView.mountPageSVG(task.index, task.page, task.openSeq, null);
-								} else if (state.viewerFastScroll && !state.editing) {
+								} else if (state.viewerFastScroll || state.editing) {
 									pageView.mountPageSVG(task.index, task.page, task.openSeq, false);
 								} else {
 									task.text ||= pageView.createTextLayerParts(task.page.text);
@@ -1726,18 +1776,30 @@ export function createPageView(context) {
 			const existingSvg = options.patch && context.state.editing && pageView.displayMode() === "svg" && !surface.classList.contains("cropping")
 				? surface.querySelector(":scope > .ofd-svg") : null;
 			if (existingSvg && shell.classList.contains("rendered")) {
-				patchSVGInPlace(existingSvg, svg);
-				clearFlowPageError(shell, index);
-				delete shell.dataset.textPending;
-				const existingText = surface.querySelector(":scope > .text-layer");
-				if (!existingText || !page.textHash || surface.dataset.textHash !== page.textHash) {
-					const nextText = textLayer || pageView.createTextLayer(page.text);
-					if (existingText) existingText.replaceWith(nextText);
-					else if (existingSvg.nextSibling) surface.insertBefore(nextText, existingSvg.nextSibling);
-					else surface.append(nextText);
-					if (page.textHash) surface.dataset.textHash = page.textHash;
+				const editing = context.canvasEditor.input;
+				let hiddenTextKeys = null;
+				if (editing && editing.item.index === index) {
+					hiddenTextKeys = new Set();
+					const addHidden = target => {
+						if (!target) return;
+						const key = target.artwork ? svgNodeKey(target.artwork) : (target.id ? (target.parent ? `c:${target.id}` : `o:${target.id}`) : "");
+						if (key) hiddenTextKeys.add(key);
+					};
+					addHidden(editing.item);
+					for (const member of editing.hiddenMembers || []) addHidden(member);
 				}
-				if (context.state.editing && context.state.editorInfo && pageView.displayMode() === "svg") {
+				patchSVGInPlace(existingSvg, svg, hiddenTextKeys);
+				clearFlowPageError(shell, index);
+				const existingText = surface.querySelector(":scope > .text-layer");
+				if (existingText && (!page.textHash || surface.dataset.textHash !== page.textHash)) {
+					existingText.remove();
+					delete surface.dataset.textHash;
+					shell.dataset.textPending = "1";
+				} else if (!existingText) {
+					shell.dataset.textPending = "1";
+					delete surface.dataset.textHash;
+				}
+				if (context.state.editorInfo && pageView.displayMode() === "svg") {
 					context.mountEditorObjects(index, page, surface);
 				}
 				if (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash) {
@@ -1754,8 +1816,11 @@ export function createPageView(context) {
 				if (info) pageView.layoutPageShell(shell, info);
 				return;
 			}
+			const preservedInk = context.state.editing && context.canvasEditor.hasPageInk?.(index)
+				? surface.querySelector(":scope > .edit-ink-preview") : null;
 			surface.replaceChildren(svg);
-			if (textLayer === false && !context.state.editing) {
+			if (preservedInk) surface.append(preservedInk);
+			if (textLayer === false || context.state.editing) {
 				shell.dataset.textPending = "1";
 				delete surface.dataset.textHash;
 			} else {
@@ -1796,6 +1861,7 @@ export function createPageView(context) {
 			const layer = pageView.createTextLayer(page.text);
 			if (svg?.nextSibling) surface.insertBefore(layer, svg.nextSibling);
 			else surface.append(layer);
+			if (page.textHash) surface.dataset.textHash = page.textHash;
 			delete shell.dataset.textPending;
 			context.renderSearchHighlights(index);
 			return true;
@@ -1803,7 +1869,11 @@ export function createPageView(context) {
 
 		hydrateTargetTextLayer(event) {
 			if (!context.state.doc || context.state.editing) return;
-			const shell = event.target?.closest?.(".page-shell");
+			if (event.type === "pointermove" && !(event.buttons & 1)) return;
+			let shell = event.target?.closest?.(".page-shell");
+			if (!shell && event.type === "pointermove" && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+				shell = document.elementFromPoint(event.clientX, event.clientY)?.closest?.(".page-shell") || null;
+			}
 			if (shell?.dataset.textPending === "1") pageView.hydratePageTextLayer(Number(shell.dataset.pageIndex), shell);
 		},
 
@@ -1837,10 +1907,9 @@ export function createPageView(context) {
 			if (state.pagePrefetchIndex !== null && start !== state.pagePrefetchIndex) state.pagePrefetchDirection = Math.sign(start - state.pagePrefetchIndex);
 			const direction = state.pagePrefetchDirection || 1;
 			state.pagePrefetchIndex = start;
-			let bytes = 0;
-			for (const page of state.pageCache.values()) bytes += page.cacheBytes || 0;
-			for (const image of state.svgImages.values()) bytes += image.size || 0;
-			for (const face of state.svgFonts.values()) bytes += svgFontBytes.get(face) || 0;
+			const bytes = mapTotalBytes(state.pageCache)
+				+ mapTotalBytes(state.svgImages)
+				+ mapTotalBytes(state.svgFonts);
 			const budget = pageCacheBudget(pageView.displayMode() === "raster");
 			const cost = Math.max(512 << 10, bytes / Math.max(1, state.pageCache.size));
 			const pageCount = state.doc.pageCount || 0;
@@ -1877,7 +1946,7 @@ export function createPageView(context) {
 			const viewportHeight = viewer.clientHeight;
 			const viewportWidth = viewer.clientWidth;
 			const blockSpace = pageView.pageBlockSpace();
-			const space = context.state.fitMode === "height" && !context.state.continuous
+			const space = (context.state.fitMode === "height" || context.state.fitMode === "width") && !context.state.continuous
 				? Math.max(blockSpace, (viewportHeight - row.height) / 2)
 				: blockSpace;
 			pageView.syncPageWindow(view, row.top - space);
@@ -2417,6 +2486,7 @@ export function createPageView(context) {
 				surface.style.setProperty("--surface-scale", String(scale));
 				surface.style.setProperty("--surface-rotation", `${context.state.rotation}deg`);
 				surface.classList.toggle("sideways", context.state.rotation % 180 !== 0);
+				surface._layoutNotes?.();
 			}
 		},
 
@@ -2925,7 +2995,8 @@ export function createPageView(context) {
 			const run = () => {
 				if (thumbRefreshTimers.get(index) === entry) thumbRefreshTimers.delete(index);
 				if (openSeq !== context.state.openSeq) return;
-				pageView.updateThumbnail(index, openSeq);
+				if (!pageView.getThumbnailSVG(index)) pageView.renderThumbnail(index, openSeq);
+				else pageView.updateThumbnail(index, openSeq);
 			};
 			entry.timer = setTimeout(() => {
 				entry.timer = 0;
@@ -2981,6 +3052,7 @@ export function createPageView(context) {
 				deferAfterPendingEdit(context.documentTab(), () => pageView.rotatePages());
 				return;
 			}
+			const anchor = context.state.fitMode !== "height" ? pageView.scaleAnchor() : null;
 			context.state.rotation = (context.state.rotation + 90) % 360;
 			context.clearRegionHighlights();
 			context.el.viewerPanel.classList.remove("single-page-fits-height");
@@ -2991,7 +3063,8 @@ export function createPageView(context) {
 			} else {
 				pageView.applyFit(false);
 			}
-			pageView.scrollToPage(context.state.pageIndex);
+			if (context.state.fitMode !== "height" && anchor) pageView.restoreScaleAnchor(anchor);
+			else pageView.scrollToPage(context.state.pageIndex);
 			if (pageView.thumbnailsVisible()) pageView.revealThumbnail(context.state.pageIndex);
 		},
 
@@ -3380,11 +3453,12 @@ export function createPageView(context) {
 
 		trimWorkspaceCaches() {
 			const budget = nativeHost?.cacheBytes || Math.max(PAGE_CACHE_BYTES, Math.min(256 << 20, engineLimits().memoryBytes / 4));
-			const bytes = tab => [...tab.state.pageCache.values()].reduce((sum, page) => sum + (page.cacheBytes || 0), 0)
-				+ [...(tab.state.thumbCache?.values() || [])].reduce((sum, page) => sum + (page.cacheBytes || 0), 0)
-				+ [...tab.state.svgImages.values()].reduce((sum, image) => sum + (image.size || 0), 0)
-				+ [...tab.state.svgFonts.values()].reduce((sum, face) => sum + (svgFontBytes.get(face) || 0), 0);
-			let total = context.tabs.reduce((sum, tab) => sum + bytes(tab), 0);
+			const bytes = tab => mapTotalBytes(tab.state.pageCache)
+				+ mapTotalBytes(tab.state.thumbCache)
+				+ mapTotalBytes(tab.state.svgImages)
+				+ mapTotalBytes(tab.state.svgFonts);
+			let total = 0;
+			for (const tab of context.tabs) total += bytes(tab);
 			for (const tab of context.tabs.filter(tab => tab !== context.activeTab).sort((a, b) => a.touched - b.touched)) {
 				if (total <= budget) break;
 				const previous = bytes(tab);

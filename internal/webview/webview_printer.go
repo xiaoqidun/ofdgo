@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -131,7 +133,57 @@ func (h *host) queryVirtualPrinter() virtualPrinterStatus {
 	}
 }
 
-// updateVirtualPrinter 校验、热应用并持久化虚拟打印配置，新服务启动或保存失败时保留原服务无断流
+// sameListenPort 判断两个监听地址是否使用相同端口
+// 入参: a 监听地址A, b 监听地址B
+// 返回: bool 端口相同且非空时返回true
+func sameListenPort(a, b string) bool {
+	_, portA, errA := net.SplitHostPort(a)
+	_, portB, errB := net.SplitHostPort(b)
+	return errA == nil && errB == nil && portA != "" && portA == portB
+}
+
+// acquirePrinterDialog 获取虚拟打印保存对话框串行令牌并支持排队期间响应Context取消
+// 入参: ctx 调用Context
+// 返回: func() 令牌释放函数, error 取消错误
+func (h *host) acquirePrinterDialog(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	h.printerDialogMu.Lock()
+	if h.printerDialogSem == nil {
+		h.printerDialogSem = make(chan struct{}, 1)
+	}
+	sem := h.printerDialogSem
+	h.printerDialogMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// rollbackVirtualPrinter 在同端口切换或保存失败后尝试恢复原监听地址服务
+// 入参: listenAddr 原监听地址
+func (h *host) rollbackVirtualPrinter(listenAddr string) {
+	srv, err := h.newVirtualPrinterServer(context.Background(), listenAddr)
+	h.printerMu.Lock()
+	if err == nil && !h.printerClosed {
+		h.printerServer = srv
+		h.printerError = ""
+		h.printerMu.Unlock()
+		return
+	}
+	if err != nil {
+		h.printerError = fmt.Sprintf("回滚虚拟打印服务失败: %v", err)
+	}
+	h.printerMu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
+
+// updateVirtualPrinter 校验、热应用并持久化虚拟打印配置，同端口切换先停旧再启新并在失败时自动回滚
 // 入参: raw 前端传入配置
 // 返回: virtualPrinterStatus 最新状态, error 校验、启动或保存错误
 func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrinterStatus, error) {
@@ -153,6 +205,7 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 	h.printerMu.Unlock()
 	var startedSrv *printer.Server
 	var closeOld bool
+	var stoppedOld bool
 	var clearError bool
 	if !next.Enabled {
 		closeOld = oldSrv != nil
@@ -163,15 +216,28 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 		}
 		clearError = true
 	} else if oldSrv == nil || previous.ListenAddress != next.ListenAddress {
+		if oldSrv != nil && sameListenPort(previous.ListenAddress, next.ListenAddress) {
+			h.printerMu.Lock()
+			if h.printerServer == oldSrv {
+				h.printerServer = nil
+			}
+			h.printerMu.Unlock()
+			_ = oldSrv.Close()
+			stoppedOld = true
+		}
 		srv, startErr := h.newVirtualPrinterServer(context.Background(), next.ListenAddress)
 		if startErr != nil {
-			if printer.Probe(next.ListenAddress) != "" {
+			occupied := printer.Probe(next.ListenAddress) != ""
+			if stoppedOld {
+				h.rollbackVirtualPrinter(previous.ListenAddress)
+			}
+			if occupied {
 				return virtualPrinterStatus{}, errors.New("目标地址已有打印服务运行")
 			}
 			return virtualPrinterStatus{}, fmt.Errorf("启动虚拟打印服务失败: %w", startErr)
 		}
 		startedSrv = srv
-		closeOld = oldSrv != nil
+		closeOld = oldSrv != nil && !stoppedOld
 		clearError = true
 	}
 	h.configMu.Lock()
@@ -185,6 +251,9 @@ func (h *host) updateVirtualPrinter(raw applicationVirtualPrinter) (virtualPrint
 	if saveErr != nil {
 		if startedSrv != nil {
 			_ = startedSrv.Close()
+		}
+		if stoppedOld {
+			h.rollbackVirtualPrinter(previous.ListenAddress)
 		}
 		return virtualPrinterStatus{}, saveErr
 	}
@@ -281,12 +350,16 @@ func (h *host) pickVirtualPrinterDirectory(ctx context.Context) (string, error) 
 // 入参: ctx 生命周期Context, listenAddr 监听地址
 // 返回: *printer.Server 服务实例, error 启动错误
 func (h *host) newVirtualPrinterServer(ctx context.Context, listenAddr string) (*printer.Server, error) {
+	if h.startPrinterFn != nil {
+		return h.startPrinterFn(ctx, listenAddr)
+	}
 	return printer.Start(ctx, printer.Options{
-		ListenAddr: listenAddr,
-		Name:       printer.DefaultName,
-		Mode:       printer.ModeDesktop,
-		Runtime:    h.runtime,
-		OnPrepare:  h.prepareVirtualPrinterOutput,
+		ListenAddr:     listenAddr,
+		Name:           printer.DefaultName,
+		Mode:           printer.ModeDesktop,
+		Runtime:        h.runtime,
+		ConvertWorkers: min(4, max(2, runtime.GOMAXPROCS(0)/2)),
+		OnPrepare:      h.prepareVirtualPrinterOutput,
 		OnError: func(err error) {
 			h.emit("ofdgo.error", err.Error())
 		},
@@ -302,13 +375,19 @@ func (h *host) prepareVirtualPrinterOutput(ctx context.Context, job printer.Job)
 	h.configMu.Unlock()
 	if cfg.SaveMode == "silent" && cfg.SaveDirectory != "" {
 		dir := cfg.SaveDirectory
-		return func(_ context.Context, out printer.Output) error {
+		return func(deliverCtx context.Context, out printer.Output) error {
+			if err := deliverCtx.Err(); err != nil {
+				return err
+			}
 			_, err := printer.SaveToDirectory(out.Path, dir, out.JobName)
 			return err
 		}, nil
 	}
-	h.printerDialogMu.Lock()
-	defer h.printerDialogMu.Unlock()
+	releaseDialog, err := h.acquirePrinterDialog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseDialog()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -331,8 +410,8 @@ func (h *host) prepareVirtualPrinterOutput(ctx context.Context, job printer.Job)
 	if !strings.EqualFold(filepath.Ext(targetPath), ".ofd") {
 		targetPath += ".ofd"
 	}
-	return func(_ context.Context, out printer.Output) error {
-		return printer.SaveToFile(out.Path, targetPath)
+	return func(deliverCtx context.Context, out printer.Output) error {
+		return printer.SaveToFileContext(deliverCtx, out.Path, targetPath)
 	}, nil
 }
 

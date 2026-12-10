@@ -444,7 +444,7 @@ func (e *Editor) ReplaceTemplateFromPage(id string, page int) error {
 	})
 }
 
-// DeleteTemplate 删除当前文档未被普通页面引用的模板定义，保留可能被其他文档、版本或扩展引用的文件
+// DeleteTemplate 删除当前文档未被普通页面及其他模板引用的模板定义，保留可能被其他文档、版本或扩展引用的文件
 // 入参: id 模板标识
 // 返回: error 标识、被引用或结构错误
 func (e *Editor) DeleteTemplate(id string) error {
@@ -465,6 +465,20 @@ func (e *Editor) DeleteTemplate(id string) error {
 			for _, ref := range page.Template {
 				if sameResourceID(ref.TemplateID, id) {
 					return nil, fmt.Errorf("template %q is referenced by page %d", id, i)
+				}
+			}
+		}
+		for _, tpl := range doc.CommonData.TemplatePage {
+			if sameResourceID(tpl.ID, id) {
+				continue
+			}
+			page, err := r.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range page.Template {
+				if sameResourceID(ref.TemplateID, id) {
+					return nil, fmt.Errorf("template %q is referenced by template %q", id, tpl.ID)
 				}
 			}
 		}

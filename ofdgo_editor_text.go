@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -36,9 +37,6 @@ const textTagType = "OFDGo.Text"
 
 // textNamespace 标识普通文字编辑语义的命名空间，版本仅随不兼容的语义变更升级
 const textNamespace = "https://ofdgo.aite.me/ns/text/1"
-
-// errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
-var errNoTextReplaced = errors.New("no text replaced")
 
 // MissingGlyphError 字体缺字错误，FontID为OFD字体资源标识，Characters按首次出现顺序保留不重复的缺失字符
 // 可通过errors.As从编辑错误中取得，不表示字体缺失或文件损坏
@@ -115,6 +113,9 @@ type richRangeEdit struct {
 	replacement string
 }
 
+// errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
+var errNoTextReplaced = errors.New("no text replaced")
+
 // missingGlyphError 汇总缺失字符，无缺字时返回nil
 // 入参: id 字体资源标识, characters 缺失字符
 // 返回: error 缺字诊断
@@ -152,6 +153,9 @@ func rewriteTextDeltas(value string, old, replacement []rune, start, end int, ad
 	if len(old) > 0 && (len(old) > 1 || deltas.present) {
 		index := min(start, max(0, len(old)-2))
 		tracking = steps[index] - advance(old[index])
+	}
+	if !complete && start == len(old) && len(old) > 0 && len(replacement) > 0 {
+		steps[len(old)-1] += tracking
 	}
 	result := append([]float64(nil), steps[:start]...)
 	for _, char := range replacement {
@@ -467,8 +471,8 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 		return err
 	}
 	old, next := []rune(obj.Text()), []rune(value)
-	vertical := (obj.ReadDirection == 90 || obj.ReadDirection == 270) && obj.CharDirection == 0 && len(obj.TextCode) == 1 && obj.TextCode[0].DeltaY != ""
-	reverseHorizontal := obj.ReadDirection == 180 && obj.CharDirection == 0 && len(obj.TextCode) == 1 && obj.TextCode[0].DeltaX != ""
+	vertical := (obj.ReadDirection == 90 || obj.ReadDirection == 270) && obj.CharDirection == 0 && len(obj.TextCode) == 1 && (obj.TextCode[0].DeltaY != "" || len(old) == 1)
+	reverseHorizontal := obj.ReadDirection == 180 && obj.CharDirection == 0 && len(obj.TextCode) == 1 && (obj.TextCode[0].DeltaX != "" || len(old) == 1)
 	shapedLayout := obj.layout != nil && (obj.layout.options.Shape || obj.layout.options.Shaping != (TextShapeOptions{}) || obj.layout.options.AutoBidi)
 	complex := obj.ReadDirection != 0 && !vertical && !reverseHorizontal || obj.CharDirection != 0 || len(obj.CGTransform) != 0 || shapedLayout || obj.ReadDirection == 0 && textHasComplexHorizontalOffsets(*obj)
 	if complex && len(old) != len(next) {
@@ -547,6 +551,8 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 				}
 				if codes[i].DeltaX != "" {
 					codes[i].DeltaX = rewriteTextDeltas(codes[i].DeltaX, runes, replacement, from, to, advance)
+				} else if !vertical && len(content) > 1 {
+					codes[i].DeltaX = textAdvanceDeltas(content, advance)
 				}
 				if codes[i].DeltaY != "" {
 					verticalAdvance := func(rune) float64 {
@@ -556,6 +562,8 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 						return 0
 					}
 					codes[i].DeltaY = rewriteTextDeltas(codes[i].DeltaY, runes, replacement, from, to, verticalAdvance)
+				} else if vertical && len(content) > 1 {
+					codes[i].DeltaY = textAdvanceDeltas(content, func(rune) float64 { return obj.Size })
 				}
 				codes[i].Value = escapeOFDText(string(content))
 				changed = true
@@ -569,6 +577,7 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 	}
 	check = *obj
 	check.TextCode = codes
+	slices.SortStableFunc(transforms, func(a, b CGTransform) int { return cmp.Compare(a.CodePosition, b.CodePosition) })
 	position, mapping := 0, 0
 	for i, code := range codes {
 		before, after := textCodeRunes(obj.TextCode[i].Value), textCodeRunes(code.Value)
@@ -585,7 +594,7 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 					if transform.CodeCount != transform.GlyphCount {
 						return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing a combined glyph requires explicit layout")}
 					}
-					glyphs := strings.Fields(transform.Glyphs)
+					glyphs := splitGlyphIDs(transform.Glyphs)
 					glyphs[position+j-transform.CodePosition] = strconv.Itoa(int(sfnt.GlyphIndex(char)))
 					transform.Glyphs = strings.Join(glyphs, " ")
 				}
@@ -601,7 +610,7 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 	return nil
 }
 
-// RewriteTextWithFont 更换字体并修改定位文字，保留原始坐标及逐字映射，失败时不改变对象
+// RewriteTextWithFont 更换字体并修改定位文字，换用完整新字体时清除旧子集CGTransform并按新字体度量更新步进
 // 入参: obj 文字对象, value 新内容, fontID 目标字体，空值沿用原字体
 // 返回: error 字体、定位或字形错误
 func (e *Editor) RewriteTextWithFont(obj *TextObject, value, fontID string) error {
@@ -618,20 +627,12 @@ func (e *Editor) RewriteTextWithFont(obj *TextObject, value, fontID string) erro
 			return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing the font of combined glyphs requires explicit layout")}
 		}
 	}
-	if len(text.CGTransform) != 0 && len([]rune(text.Text())) != len([]rune(value)) {
-		return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing positioned text length requires explicit layout")}
-	}
-	transforms := text.CGTransform
-	text.Font, text.CGTransform = fontID, nil
-	if err := e.RewriteText(&text, value); err != nil {
-		return err
-	}
 	font, err := e.editorFont(fontID)
 	if err != nil {
 		return err
 	}
 	var missing []rune
-	for _, char := range text.Text() {
+	for _, char := range value {
 		if char != '\n' && font.GlyphIndex(char) == 0 {
 			missing = append(missing, char)
 		}
@@ -639,9 +640,13 @@ func (e *Editor) RewriteTextWithFont(obj *TextObject, value, fontID string) erro
 	if err := missingGlyphError(fontID, missing); err != nil {
 		return err
 	}
-	text.Font, text.CGTransform = obj.Font, transforms
-	if err := e.replaceTextFont(&text, fontID); err != nil {
+	hadCGTransform := len(text.CGTransform) != 0
+	text.Font, text.CGTransform = fontID, nil
+	if err := e.RewriteText(&text, value); err != nil {
 		return err
+	}
+	if hadCGTransform {
+		updateTextDeltasForFont(&text, font)
 	}
 	*obj = text
 	return nil
@@ -655,6 +660,83 @@ func (obj TextObject) TextLayout() (string, TextLayout) {
 		return obj.layout.value, obj.layout.options
 	}
 	return obj.Text(), TextLayout{}
+}
+
+// textAdvanceDeltas 按步进函数生成字符间的标准增量位移序列
+// 入参: content 字符序列, advance 字符步进函数
+// 返回: string 空格分隔的位移序列
+func textAdvanceDeltas(content []rune, advance func(rune) float64) string {
+	if len(content) <= 1 {
+		return ""
+	}
+	deltas := make([]string, len(content)-1)
+	for i := range deltas {
+		deltas[i] = ofdNumber(advance(content[i]))
+	}
+	return strings.Join(deltas, " ")
+}
+
+// fillMissingTextDeltas 尽量保留原有自定义字距，仅在缺失或长度不足时按新字体步进补齐
+// 入参: raw 原增量位移序列, runes 字符序列, advance 新字体字符步进函数
+// 返回: string 补齐后的增量位移序列
+func fillMissingTextDeltas(raw string, runes []rune, advance func(rune) float64) string {
+	need := len(runes) - 1
+	if need <= 0 {
+		return raw
+	}
+	if raw == "" {
+		return textAdvanceDeltas(runes, advance)
+	}
+	values := textPositionValues{data: raw, compressed: true}
+	existing := make([]float64, 0, need)
+	for len(existing) < need {
+		v, ok := values.next()
+		if !ok {
+			break
+		}
+		existing = append(existing, v)
+	}
+	if len(existing) == need {
+		return raw
+	}
+	deltas := make([]string, need)
+	for i := 0; i < len(existing); i++ {
+		deltas[i] = ofdNumber(existing[i])
+	}
+	for i := len(existing); i < need; i++ {
+		deltas[i] = ofdNumber(advance(runes[i]))
+	}
+	return strings.Join(deltas, " ")
+}
+
+// updateTextDeltasForFont 在更换新字体并清除旧子集CGTransform后按新字体度量补齐缺失步进并保留自定义字距
+// 入参: obj 文字对象指针, sfnt 新字体度量
+func updateTextDeltasForFont(obj *TextObject, sfnt FontMetrics) {
+	unit := obj.Size / float64(sfnt.UnitsPerEm())
+	if obj.HScale != 0 {
+		unit *= obj.HScale
+	}
+	vertical := obj.ReadDirection == 90 || obj.ReadDirection == 270
+	advance := func(char rune) float64 {
+		return float64(sfnt.GlyphAdvance(sfnt.GlyphIndex(char))) * unit
+	}
+	verticalAdvance := func(char rune) float64 {
+		if obj.CharDirection == 90 || obj.CharDirection == 270 {
+			return advance(char)
+		}
+		return obj.Size
+	}
+	for i := range obj.TextCode {
+		if obj.TextCode[i].Index != "" {
+			continue
+		}
+		runes := textCodeRunes(obj.TextCode[i].Value)
+		if vertical {
+			obj.TextCode[i].DeltaY = fillMissingTextDeltas(obj.TextCode[i].DeltaY, runes, verticalAdvance)
+			continue
+		}
+		obj.TextCode[i].DeltaX = fillMissingTextDeltas(obj.TextCode[i].DeltaX, runes, advance)
+	}
 }
 
 // textDigest 计算与字体编号无关的文字定位摘要

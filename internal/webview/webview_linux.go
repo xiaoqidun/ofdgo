@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // instanceDirectory 解析数据目录的实际路径，使符号链接复用同一实例
@@ -30,37 +31,27 @@ func instanceDirectory(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
 }
 
-// fontNameLanguage 获取Linux区域设置对应的OpenType名称表标识
-// 返回: uint16 名称表平台标识, uint16 显示语言标识
-func fontNameLanguage() (uint16, uint16) {
-	locale := ""
-	for _, name := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
-		if locale = os.Getenv(name); locale != "" {
-			break
+// systemFontDirs 返回Linux系统及当前用户常用字体目录列表
+// 返回: []string 字体目录列表
+func systemFontDirs() []string {
+	home, _ := os.UserHomeDir()
+	dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts"}
+	if home != "" {
+		dirs = append(dirs, filepath.Join(home, ".fonts"))
+	}
+	dataHome := os.Getenv("XDG_DATA_HOME")
+	if dataHome == "" && home != "" {
+		dataHome = filepath.Join(home, ".local", "share")
+	}
+	if dataHome != "" {
+		dirs = append(dirs, filepath.Join(dataHome, "fonts"))
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("XDG_DATA_DIRS")) {
+		if dir != "" {
+			dirs = append(dirs, filepath.Join(dir, "fonts"))
 		}
 	}
-	locale = strings.ToLower(strings.ReplaceAll(locale, "-", "_"))
-	locale, _, _ = strings.Cut(locale, ".")
-	locale, _, _ = strings.Cut(locale, "@")
-	switch locale {
-	case "zh", "zh_cn", "zh_hans":
-		return 3, 0x0804
-	case "zh_hk":
-		return 3, 0x0c04
-	case "zh_mo":
-		return 3, 0x1404
-	case "zh_tw", "zh_hant":
-		return 3, 0x0404
-	case "zh_sg":
-		return 3, 0x1004
-	case "ja", "ja_jp":
-		return 3, 0x0411
-	case "ko", "ko_kr":
-		return 3, 0x0412
-	case "c", "posix", "en", "en_us":
-		return 3, 0x0409
-	}
-	return 0xffff, 0xffff
+	return dirs
 }
 
 // conversionMemory 预留系统内存后返回可用于新增转换的额度
@@ -102,4 +93,29 @@ func conversionMemory() int64 {
 		available = free + buffers + cached
 	}
 	return max(0, available-total/8)
+}
+
+// lockTempDir 在临时目录内创建并持有进程级非阻塞独占锁，防止活跃目录被其他实例误删
+// 入参: dir 临时目录路径
+// 返回: *os.File 锁文件句柄, error 加锁错误
+func lockTempDir(dir string) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(dir, tempDirLockName), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// unlockTempDir 释放临时目录锁文件句柄
+// 入参: file 锁文件句柄
+func unlockTempDir(file *os.File) {
+	if file == nil {
+		return
+	}
+	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	_ = file.Close()
 }

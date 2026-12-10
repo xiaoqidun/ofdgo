@@ -1393,14 +1393,19 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 		after := e.transactionSnapshot()
 		after.pdfDestinations = e.pdfDestinations.clone()
 		before.history, after.history = nil, nil
-		before.encryption, before.encHold, after.encryption, after.encHold = nil, nil, nil, nil
+		before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
+		beforeState, afterState := &before, &after
 		change.undo = func(e *Editor) {
-			after.retainDocumentResources(e)
-			e.restoreResourceSnapshot(before)
+			afterState.retainDocumentResources(e)
+			e.restoreResourceSnapshot(*beforeState)
 		}
 		change.redo = func(e *Editor) {
-			before.retainDocumentResources(e)
-			e.restoreResourceSnapshot(after)
+			beforeState.retainDocumentResources(e)
+			e.restoreResourceSnapshot(*afterState)
+		}
+		change.pruneResources = func(dead map[string]bool) {
+			pruneEditorStateResources(beforeState, dead)
+			pruneEditorStateResources(afterState, dead)
 		}
 	}
 	return nil
@@ -1669,7 +1674,7 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 	if state.identityCounter == nil {
 		state.identityCounter = e.identityCounter
 	}
-	state.history, state.historyIndex, state.historyLimit = e.history, e.historyIndex, e.historyLimit
+	state.history, state.historyIndex, state.historyLimit, state.historyBaseRefs = e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs
 	state.serial, state.revision = e.serial, e.revision
 	if !sameBackend(state.backends.FontResources, e.backends.FontResources) {
 		state.clearFontResourceCache()

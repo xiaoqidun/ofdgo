@@ -238,7 +238,8 @@ func (e *Editor) isolateCompositeStyle(node *editorCompositeNode) error {
 	if err := e.isolateCompositeDefaultPaint(node); err != nil {
 		return err
 	}
-	if node.object.Type == "CompositeObject" || node.object.Type == "CompositeGraphicUnit" || node.object.Type == "PathObject" {
+	switch node.object.Type {
+	case "PathObject", "CompositeObject", "CompositeGraphicUnit":
 		id, err := e.neutralDrawParam()
 		if err != nil {
 			return err
@@ -249,21 +250,44 @@ func (e *Editor) isolateCompositeStyle(node *editorCompositeNode) error {
 				return err
 			}
 		}
-		parameter := node.object.CompositeObject.DrawParam
-		if node.object.Type == "PathObject" {
+		var parameter string
+		switch node.object.Type {
+		case "PathObject":
 			parameter = node.object.PathObject.DrawParam
+		case "CompositeObject":
+			parameter = node.object.CompositeObject.DrawParam
+		case "CompositeGraphicUnit":
+			parameter = node.node.attr("DrawParam")
 		}
 		id, err = e.copyDrawParam(parameter, id, make(map[string]bool))
 		if err != nil {
 			return err
 		}
-		object := copyEditorGraphicObject(node.object)
-		if object.Type == "PathObject" {
+		switch node.object.Type {
+		case "PathObject":
+			object := copyEditorGraphicObject(node.object)
 			object.PathObject.DrawParam = id
-		} else {
+			return node.update(object)
+		case "CompositeObject":
+			object := copyEditorGraphicObject(node.object)
 			object.CompositeObject.DrawParam = id
+			return node.update(object)
+		case "CompositeGraphicUnit":
+			patch, err := editorXMLAttributePatch(node.data, node.node, "DrawParam", id)
+			if err != nil {
+				return err
+			}
+			data := editorPatchXML(node.data, []editorXMLPatch{patch})
+			if bytes.Equal(data, node.data) {
+				return nil
+			}
+			next, err := newEditorCompositeNode(data)
+			if err != nil {
+				return err
+			}
+			node.data, node.node, node.object, node.unit, node.changed = data, next.node, next.object, next.unit, true
+			return nil
 		}
-		return node.update(object)
 	}
 	object, err := e.resolveEditorStyleDefaults(node.object, &DrawParam{})
 	if err != nil {

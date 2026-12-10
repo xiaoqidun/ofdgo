@@ -37,8 +37,21 @@ import (
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 )
 
-// maxReserveAttempts 限制独占预留输出文件或目录时的最大重名尝试次数
-const maxReserveAttempts = 10000
+// 独占预留重名尝试上限、遗留临时目录清理阈值及专属目录标识
+const (
+	maxReserveAttempts = 10000
+	staleTempDirAge    = 24 * time.Hour
+	tempDirPrefix      = "ofdgo-webview-"
+	tempDirLockName    = ".lock"
+)
+
+// fontFileMeta 保存按需读取系统字体的轻量路径元数据，避免启动即常驻大量文件授权条目
+type fontFileMeta struct {
+	path    string
+	name    string
+	size    int64
+	modTime int64
+}
 
 // fileEntry 保存窗口授权的文件或目录
 type fileEntry struct {
@@ -79,11 +92,13 @@ type fileHolder struct {
 type fileStore struct {
 	mu        sync.Mutex
 	entries   map[string]*fileEntry
+	fontFiles map[string]fontFileMeta
 	pathIndex map[string]string
 	children  map[string]map[string]struct{}
 	holders   map[string]*fileHolder
 	writers   map[string]*fileWriter
 	temporary string
+	lockFile  *os.File
 	closed    bool
 }
 
@@ -110,20 +125,100 @@ type packSlotReader struct {
 	id   string
 }
 
-// newFileStore 创建独立文件授权表
+// newFileStore 创建独立文件授权表并清理系统临时目录下过期遗留的宿主临时目录
 // 返回: *fileStore 文件授权表, error 创建错误
 func newFileStore() (*fileStore, error) {
 	dir, err := temporaryDirectory()
 	if err != nil {
 		return nil, err
 	}
-	return &fileStore{entries: make(map[string]*fileEntry), pathIndex: make(map[string]string), children: make(map[string]map[string]struct{}), holders: make(map[string]*fileHolder), writers: make(map[string]*fileWriter), temporary: dir}, nil
+	lock, err := lockTempDir(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	cleanupStaleTempDirs(filepath.Dir(dir), dir, time.Now(), staleTempDirAge)
+	return &fileStore{entries: make(map[string]*fileEntry), fontFiles: make(map[string]fontFileMeta), pathIndex: make(map[string]string), children: make(map[string]map[string]struct{}), holders: make(map[string]*fileHolder), writers: make(map[string]*fileWriter), temporary: dir, lockFile: lock}, nil
+}
+
+// dirLatestModTime 递归统计目录自身及全部子项的最新修改时间
+// 入参: root 目标目录路径
+// 返回: time.Time 最新修改时间, error 遍历或读取元信息错误
+func dirLatestModTime(root string) (time.Time, error) {
+	var latest time.Time
+	err := filepath.WalkDir(root, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if mod := info.ModTime(); mod.After(latest) {
+			latest = mod
+		}
+		return nil
+	})
+	return latest, err
+}
+
+// cleanupStaleTempDirs 清理临时根目录下超过保留期且无存活进程占用的旧ofdgo-webview临时目录
+// 入参: root 临时根目录, currentDir 当前进程临时目录, now 当前时间, maxAge 过期时长阈值
+func cleanupStaleTempDirs(root, currentDir string, now time.Time, maxAge time.Duration) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	currentKey := normalizePath(currentDir)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, tempDirPrefix) {
+			continue
+		}
+		fullPath := filepath.Join(root, name)
+		if normalizePath(fullPath) == currentKey {
+			continue
+		}
+		latest, err := dirLatestModTime(fullPath)
+		if err != nil || latest.IsZero() || now.Sub(latest) < maxAge {
+			continue
+		}
+		lock, err := lockTempDir(fullPath)
+		if err != nil {
+			continue
+		}
+		unlockTempDir(lock)
+		_ = os.RemoveAll(fullPath)
+	}
 }
 
 // temporaryDirectory 创建独立临时目录
 // 返回: string 目录路径, error 创建错误
 func temporaryDirectory() (string, error) {
-	return os.MkdirTemp("", "ofdgo-*")
+	return os.MkdirTemp("", tempDirPrefix+"*")
+}
+
+// openFontFile 按字体元数据在锁外打开只读常规文件并校验文件类型
+// 入参: meta 字体文件元数据
+// 返回: *os.File 已打开文件句柄, os.FileInfo 文件元信息, error 打开或类型错误
+func openFontFile(meta fontFileMeta) (*os.File, os.FileInfo, error) {
+	file, err := basefile.Open(meta.path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("文件类型不匹配")
+	}
+	return file, info, nil
 }
 
 // isNewImageDocument 判断图片导入参数是否为新建文档模式
@@ -245,7 +340,7 @@ func (s *fileStore) add(name string, directory, writable bool) (map[string]any, 
 	return s.descriptor(id), nil
 }
 
-// addFont 登记常驻只读系统字体条目，不初始化保存目标
+// addFont 登记轻量系统字体元数据，仅在读取或匹配命中时按需打开只读句柄
 // 入参: name 字体文件路径, size 文件大小, modTime 修改时间毫秒戳
 // 返回: map[string]any 文件描述, error 登记错误
 func (s *fileStore) addFont(name string, size, modTime int64) (map[string]any, error) {
@@ -254,10 +349,13 @@ func (s *fileStore) addFont(name string, size, modTime int64) (map[string]any, e
 	if s.closed {
 		return nil, os.ErrClosed
 	}
+	if s.fontFiles == nil {
+		s.fontFiles = make(map[string]fontFileMeta)
+	}
 	id := rand.Text()
-	entry := &fileEntry{id: id, path: name, name: filepath.Base(name), size: size, modTime: modTime, readOnly: true, pinned: true}
-	s.registerEntry(entry, false)
-	return map[string]any{"nativeFile": id, "name": entry.name, "size": size, "lastModified": modTime, "url": "/__native/data/" + id}, nil
+	base := filepath.Base(name)
+	s.fontFiles[id] = fontFileMeta{path: name, name: base, size: size, modTime: modTime}
+	return map[string]any{"nativeFile": id, "name": base, "size": size, "lastModified": modTime, "url": "/__native/data/" + id}, nil
 }
 
 // addDrop 登记拖放文件及读取快照，失败时撤销本次授权
@@ -539,45 +637,84 @@ func (s *fileStore) beginHolderCall(holder, name string, args []any) func(bool) 
 // 返回: io.ReaderAt 随机读取器, int64 文件大小, error 读取错误
 func (s *fileStore) resolveHolder(holder, id string) (io.ReaderAt, int64, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, 0, os.ErrClosed
 	}
 	state, ok := s.holders[holder]
 	if !ok || state == nil {
+		s.mu.Unlock()
 		return nil, 0, os.ErrClosed
 	}
 	if entry := state.entries[id]; entry != nil && entry.file != nil {
 		info, err := entry.file.Stat()
+		file := entry.file
+		s.mu.Unlock()
 		if err != nil {
 			return nil, 0, err
 		}
-		return entry.file, info.Size(), nil
+		return file, info.Size(), nil
 	}
 	raw := s.entries[id]
 	if raw == nil || raw.directory || raw.retired {
-		return nil, 0, fmt.Errorf("文件授权无效")
+		meta, fontOK := s.fontFiles[id]
+		s.mu.Unlock()
+		if !fontOK {
+			return nil, 0, fmt.Errorf("文件授权无效")
+		}
+		file, info, err := openFontFile(meta)
+		if err != nil {
+			return nil, 0, err
+		}
+		s.mu.Lock()
+		if s.closed || s.holders[holder] != state {
+			s.mu.Unlock()
+			_ = file.Close()
+			return nil, 0, os.ErrClosed
+		}
+		if currentMeta, exists := s.fontFiles[id]; !exists || currentMeta != meta {
+			s.mu.Unlock()
+			_ = file.Close()
+			return nil, 0, fmt.Errorf("文件授权无效")
+		}
+		if existing := state.entries[id]; existing != nil && existing.file != nil {
+			existingFile, existingSize := existing.file, existing.size
+			s.mu.Unlock()
+			_ = file.Close()
+			return existingFile, existingSize, nil
+		}
+		entry := &fileEntry{id: id, path: meta.path, name: meta.name, size: info.Size(), modTime: info.ModTime().UnixMilli(), file: file, readOnly: true, retired: true, readers: 1}
+		state.entries[id] = entry
+		s.mu.Unlock()
+		return file, entry.size, nil
 	}
 	if raw.data != nil {
-		return bytes.NewReader(raw.data), int64(len(raw.data)), nil
+		data := raw.data
+		s.mu.Unlock()
+		return bytes.NewReader(data), int64(len(data)), nil
 	}
 	if state.packing > 0 && state.pack != nil && !raw.temporary {
-		info, err := os.Stat(raw.path)
+		pack, path := state.pack, raw.path
+		s.mu.Unlock()
+		info, err := os.Stat(path)
 		if err != nil {
 			return nil, 0, err
 		}
 		if !info.Mode().IsRegular() {
 			return nil, 0, fmt.Errorf("文件类型不匹配")
 		}
-		return packSlotReader{slot: state.pack, id: id}, info.Size(), nil
+		return packSlotReader{slot: pack, id: id}, info.Size(), nil
 	}
 	entry, size, err := s.openEntry(id)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, 0, err
 	}
 	state.entries[id] = entry
 	entry.readers++
-	return entry.file, size, nil
+	file := entry.file
+	s.mu.Unlock()
+	return file, size, nil
 }
 
 // closeHolder 释放指定会话持有的全部文件引用
@@ -623,21 +760,36 @@ func (s *fileStore) closeHolder(holder string) error {
 // 返回: io.ReaderAt 随机读取器, int64 文件大小, func() error 释放函数, error 读取错误
 func (s *fileStore) acquire(id string) (io.ReaderAt, int64, func() error, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, 0, nil, os.ErrClosed
+	}
+	if s.entries[id] == nil {
+		if meta, ok := s.fontFiles[id]; ok {
+			s.mu.Unlock()
+			file, info, err := openFontFile(meta)
+			if err != nil {
+				return nil, 0, nil, err
+			}
+			return file, info.Size(), file.Close, nil
+		}
 	}
 	entry, size, err := s.openEntry(id)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, 0, nil, err
 	}
 	if entry.data != nil {
-		return bytes.NewReader(entry.data), size, func() error { return nil }, nil
+		data := entry.data
+		s.mu.Unlock()
+		return bytes.NewReader(data), size, func() error { return nil }, nil
 	}
 	entry.readers++
+	file := entry.file
+	s.mu.Unlock()
 	var once sync.Once
 	var closeErr error
-	return entry.file, size, func() error {
+	return file, size, func() error {
 		once.Do(func() { closeErr = s.releaseEntry(entry) })
 		return closeErr
 	}, nil
@@ -842,34 +994,53 @@ func (s *fileStore) bytes(ctx context.Context, data []byte) map[string]any {
 // 返回: io.ReaderAt 随机读取器, int64 文件大小, func() error 关闭函数, error 读取错误
 func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.entries[id]
-	if entry == nil || entry.directory || entry.retired {
+	if s.closed {
+		s.mu.Unlock()
 		return nil, 0, nil, os.ErrNotExist
 	}
+	entry := s.entries[id]
+	if entry == nil || entry.directory || entry.retired {
+		meta, ok := s.fontFiles[id]
+		s.mu.Unlock()
+		if !ok {
+			return nil, 0, nil, os.ErrNotExist
+		}
+		file, info, err := openFontFile(meta)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		return file, info.Size(), file.Close, nil
+	}
 	if entry.data != nil {
-		return bytes.NewReader(entry.data), int64(len(entry.data)), nil, nil
+		data := entry.data
+		s.mu.Unlock()
+		return bytes.NewReader(data), int64(len(data)), nil, nil
 	}
 	if entry.file != nil && !entry.temporary {
 		info, err := entry.file.Stat()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, 0, nil, err
 		}
 		entry.readers++
+		file := entry.file
+		s.mu.Unlock()
 		var once sync.Once
 		var closeErr error
-		return entry.file, info.Size(), func() error {
+		return file, info.Size(), func() error {
 			once.Do(func() { closeErr = s.releaseEntry(entry) })
 			return closeErr
 		}, nil
 	}
-	file, err := basefile.Open(entry.path)
+	path := entry.path
+	s.mu.Unlock()
+	file, err := basefile.Open(path)
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	info, err := file.Stat()
 	if err != nil {
-		file.Close()
+		_ = file.Close()
 		return nil, 0, nil, err
 	}
 	return file, info.Size(), file.Close, nil
@@ -1157,11 +1328,11 @@ func (s *fileStore) begin(ctx context.Context, id string) (*fileWriter, error) {
 		return nil, fmt.Errorf("输出授权无效")
 	}
 	if entry.readOnly {
-		return nil, fmt.Errorf("文件为只读，无法写入")
+		return nil, &guigo.BridgeError{Name: "NotAllowedError", Message: "文件为只读，无法写入"}
 	}
 	if entry.saveTarget == nil {
 		if linfo, lerr := os.Lstat(entry.path); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
-			return nil, fmt.Errorf("不支持直接覆盖符号链接，请另存为")
+			return nil, &guigo.BridgeError{Name: "NotAllowedError", Message: "不支持直接覆盖符号链接，请另存为"}
 		}
 		var err error
 		entry.saveTarget, err = ofdgo.NewFileOutput(entry.path)
@@ -1367,6 +1538,8 @@ func (s *fileStore) serve(w http.ResponseWriter, r *http.Request) {
 	name := ""
 	if entry != nil && !entry.retired {
 		name = entry.name
+	} else if meta, ok := s.fontFiles[id]; ok {
+		name = meta.name
 	}
 	s.mu.Unlock()
 	reader, size, release, err := s.acquire(id)
@@ -1379,7 +1552,7 @@ func (s *fileStore) serve(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, name, time.Time{}, io.NewSectionReader(reader, 0, size))
 }
 
-// close 释放授权文件与未提交输出
+// close 强制释放全部残留只读句柄、授权文件、打包槽位与未提交输出并清理临时目录
 // 返回: error 清理错误
 func (s *fileStore) close() error {
 	s.mu.Lock()
@@ -1390,22 +1563,58 @@ func (s *fileStore) close() error {
 	s.closed = true
 	writers := s.writers
 	entries := s.entries
+	holders := s.holders
 	s.writers = make(map[string]*fileWriter)
 	s.entries = make(map[string]*fileEntry)
+	s.fontFiles = make(map[string]fontFileMeta)
 	s.pathIndex = make(map[string]string)
 	s.children = make(map[string]map[string]struct{})
+	s.holders = make(map[string]*fileHolder)
 	var stops []func() bool
 	var files []*os.File
+	var packs []*packFileSlot
+	seenFiles := make(map[*os.File]struct{})
+	collectFile := func(f *os.File) {
+		if f == nil {
+			return
+		}
+		if _, dup := seenFiles[f]; dup {
+			return
+		}
+		seenFiles[f] = struct{}{}
+		files = append(files, f)
+	}
 	for _, entry := range entries {
 		if entry.stop != nil {
 			stops = append(stops, entry.stop)
 			entry.stop = nil
 		}
-		file, _ := s.retireEntry(entry)
-		if file != nil {
-			files = append(files, file)
+		entry.retired = true
+		entry.data = nil
+		collectFile(entry.file)
+		entry.file = nil
+	}
+	for _, holder := range holders {
+		if holder == nil {
+			continue
+		}
+		if holder.pack != nil {
+			packs = append(packs, holder.pack)
+			holder.pack = nil
+		}
+		for _, entry := range holder.entries {
+			if entry == nil {
+				continue
+			}
+			entry.retired = true
+			entry.data = nil
+			collectFile(entry.file)
+			entry.file = nil
 		}
 	}
+	tempDir := s.temporary
+	lockFile := s.lockFile
+	s.lockFile = nil
 	s.mu.Unlock()
 	var err error
 	for _, writer := range writers {
@@ -1414,10 +1623,14 @@ func (s *fileStore) close() error {
 	for _, stop := range stops {
 		stop()
 	}
+	for _, pack := range packs {
+		err = errors.Join(err, pack.close())
+	}
 	for _, file := range files {
 		err = errors.Join(err, file.Close())
 	}
-	return errors.Join(err, os.RemoveAll(s.temporary))
+	unlockTempDir(lockFile)
+	return errors.Join(err, os.RemoveAll(tempDir))
 }
 
 // Write 追加输出数据

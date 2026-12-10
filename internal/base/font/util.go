@@ -18,9 +18,19 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
+	"slices"
 	"sort"
+	"strings"
 )
+
+// sfntTableRecord 保存字体表目录中的表标签与文件字节范围
+type sfntTableRecord struct {
+	tag    string
+	start  uint64
+	length uint64
+}
 
 // ExtractCollectionFont 提取集合中的单个OpenType字体，保留表内容并重新计算校验和
 // 入参: data 集合数据, index 字体索引
@@ -34,6 +44,158 @@ func ExtractCollectionFont(data []byte, index int) ([]byte, error) {
 		return nil, fmt.Errorf("invalid head font table")
 	}
 	return SerializeOTF(tables)
+}
+
+// ExtractCollectionFontAt 通过io.ReaderAt仅读取集合头、目标子字体表目录及对应表字节并一次分配组装单字体
+// 入参: reader 随机读取流, size 文件总字节数, index 零起始字体索引
+// 返回: []byte 独立单字体数据, error 读取、格式或索引错误
+func ExtractCollectionFontAt(reader io.ReaderAt, size int64, index int) ([]byte, error) {
+	records, hasCFF, err := readFaceDirectoryAt(reader, size, index)
+	if err != nil {
+		return nil, err
+	}
+	headerSize := uint64(12 + 16*len(records))
+	totalSize := headerSize
+	hasValidHead := false
+	for _, rec := range records {
+		if rec.tag == "head" && rec.length >= 12 {
+			hasValidHead = true
+		}
+		totalSize += (rec.length + 3) &^ 3
+		if totalSize > math.MaxUint32 || totalSize > uint64(math.MaxInt) {
+			return nil, fmt.Errorf("font table data too large")
+		}
+	}
+	if !hasValidHead {
+		return nil, fmt.Errorf("invalid head font table")
+	}
+	slices.SortFunc(records, func(a, b sfntTableRecord) int {
+		return strings.Compare(a.tag, b.tag)
+	})
+	data := make([]byte, int(totalSize))
+	numTables := len(records)
+	entrySelector := 0
+	for 1<<(entrySelector+1) <= numTables {
+		entrySelector++
+	}
+	searchRange := 1 << (entrySelector + 4)
+	rangeShift := numTables*16 - searchRange
+	if hasCFF {
+		copy(data, "OTTO")
+	} else {
+		binary.BigEndian.PutUint32(data, 0x00010000)
+	}
+	binary.BigEndian.PutUint16(data[4:], uint16(numTables))
+	binary.BigEndian.PutUint16(data[6:], uint16(searchRange))
+	binary.BigEndian.PutUint16(data[8:], uint16(entrySelector))
+	binary.BigEndian.PutUint16(data[10:], uint16(rangeShift))
+	offset, adjustment := int(headerSize), 0
+	var checksum uint32
+	for i, rec := range records {
+		rawLen := int(rec.length)
+		paddedLen := (rawLen + 3) &^ 3
+		padded := data[offset : offset+paddedLen]
+		if rawLen > 0 {
+			if err := readAtFull(reader, padded[:rawLen], int64(rec.start)); err != nil {
+				return nil, err
+			}
+		}
+		if rec.tag == "head" {
+			clear(padded[8:12])
+			adjustment = offset + 8
+		}
+		record := data[12+i*16 : 28+i*16]
+		copy(record, rec.tag)
+		tableChecksum := calcTableChecksum(padded)
+		checksum += tableChecksum
+		binary.BigEndian.PutUint32(record[4:], tableChecksum)
+		binary.BigEndian.PutUint32(record[8:], uint32(offset))
+		binary.BigEndian.PutUint32(record[12:], uint32(rawLen))
+		offset += paddedLen
+	}
+	if adjustment != 0 {
+		binary.BigEndian.PutUint32(data[adjustment:], 0xB1B0AFBA-checksum-calcTableChecksum(data[:headerSize]))
+	}
+	return data, nil
+}
+
+// readFaceDirectoryAt 通过io.ReaderAt解析单字体或TTC集合指定字面的表目录记录
+// 入参: reader 随机读取流, size 文件总字节数, index 零起始字体索引
+// 返回: []sfntTableRecord 表目录记录列表, bool 是否包含CFF轮廓表, error 读取、格式或索引错误
+func readFaceDirectoryAt(reader io.ReaderAt, size int64, index int) ([]sfntTableRecord, bool, error) {
+	if reader == nil || size < 12 {
+		return nil, false, fmt.Errorf("invalid font header")
+	}
+	fileSize := uint64(size)
+	var header [12]byte
+	if err := readAtFull(reader, header[:], 0); err != nil {
+		return nil, false, err
+	}
+	var faceOffset uint64
+	switch string(header[:4]) {
+	case "\x00\x01\x00\x00", "OTTO", "true":
+		if index != 0 {
+			return nil, false, fmt.Errorf("invalid font index %d", index)
+		}
+	case "ttcf":
+		version := binary.BigEndian.Uint32(header[4:])
+		count := uint64(binary.BigEndian.Uint32(header[8:]))
+		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > (fileSize-12)/4 || count > maxFaceCount {
+			return nil, false, fmt.Errorf("invalid font collection header")
+		}
+		if index < 0 || uint64(index) >= count {
+			return nil, false, fmt.Errorf("invalid font index %d", index)
+		}
+		var offBuf [4]byte
+		if err := readAtFull(reader, offBuf[:], 12+int64(index)*4); err != nil {
+			return nil, false, err
+		}
+		faceOffset = uint64(binary.BigEndian.Uint32(offBuf[:]))
+		if faceOffset > fileSize-12 {
+			return nil, false, fmt.Errorf("invalid font offset")
+		}
+	default:
+		return nil, false, fmt.Errorf("invalid OpenType header")
+	}
+	sfntHeader := header
+	if faceOffset != 0 {
+		if err := readAtFull(reader, sfntHeader[:], int64(faceOffset)); err != nil {
+			return nil, false, err
+		}
+	}
+	if string(sfntHeader[:4]) != "\x00\x01\x00\x00" && string(sfntHeader[:4]) != "OTTO" && string(sfntHeader[:4]) != "true" {
+		return nil, false, fmt.Errorf("invalid OpenType header")
+	}
+	tableCount := uint64(binary.BigEndian.Uint16(sfntHeader[4:]))
+	dirOffset := faceOffset + 12
+	if tableCount == 0 || tableCount > (fileSize-dirOffset)/16 || tableCount > math.MaxUint16/16 {
+		return nil, false, fmt.Errorf("invalid font table directory")
+	}
+	directory := make([]byte, tableCount*16)
+	if err := readAtFull(reader, directory, int64(dirOffset)); err != nil {
+		return nil, false, err
+	}
+	records := make([]sfntTableRecord, 0, tableCount)
+	seen := make(map[string]bool, tableCount)
+	hasCFF := false
+	for i := uint64(0); i < tableCount; i++ {
+		entry := directory[i*16 : (i+1)*16]
+		tag := string(entry[:4])
+		start := uint64(binary.BigEndian.Uint32(entry[8:]))
+		length := uint64(binary.BigEndian.Uint32(entry[12:]))
+		if start > fileSize || length > fileSize-start {
+			return nil, false, fmt.Errorf("invalid %s font table range", tag)
+		}
+		if seen[tag] {
+			return nil, false, fmt.Errorf("duplicate %s font table", tag)
+		}
+		seen[tag] = true
+		if tag == "CFF " || tag == "CFF2" {
+			hasCFF = true
+		}
+		records = append(records, sfntTableRecord{tag: tag, start: start, length: length})
+	}
+	return records, hasCFF, nil
 }
 
 // FileTables 读取单字体或集合指定项的表目录，不复制表数据
@@ -238,7 +400,7 @@ func BuildOS2TableWithMetrics(ascender, descender int16) []byte {
 	return os2.Bytes()
 }
 
-// BuildPostTable 构建post表 (版本3.0, 无字形名称)
+// BuildPostTable 构建post表(版本3.0, 无字形名称)
 // 返回: []byte post表数据
 func BuildPostTable() []byte {
 	buf := new(bytes.Buffer)

@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/xml"
@@ -1105,39 +1106,248 @@ func (e *Editor) objectBounds(page int, objects []GraphicObject) ([]Box, error) 
 	return boxes, nil
 }
 
-// hasRichTextMetadata 判断指定页面的图元列表是否关联富文本标引
+// collectActiveCompositeResourcesFromXML 递归收集存活XML节点及其引用的复合资源规范化标识
+// 入参: node 存活XML节点, active 收集结果集合, visiting 防循环集合
+func (e *Editor) collectActiveCompositeResourcesFromXML(node *editorXML, active, visiting map[string]bool) {
+	if node == nil {
+		return
+	}
+	if node.name.Local == "CompositeObject" {
+		if resID := node.attr("ResourceID"); resID != "" {
+			resKey := editorResourceID(resID)
+			if resKey == "" {
+				resKey = resID
+			}
+			active[resKey] = true
+			if !visiting[resKey] {
+				visiting[resKey] = true
+				if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+					e.collectActiveCompositeResourcesFromXML(def.node, active, visiting)
+				}
+				delete(visiting, resKey)
+			}
+		}
+	}
+	for _, child := range node.children {
+		e.collectActiveCompositeResourcesFromXML(child, active, visiting)
+	}
+}
+
+// pageActiveCompositeResources 收集同页除指定排除对象外仍存活对象引用的复合资源规范化标识，防止误删共享资源标引
+// 入参: page 页面索引, excludeIDs 排除的规范化顶层对象标识集合
+// 返回: map[string]bool 存活对象引用的复合资源规范化标识集合
+func (e *Editor) pageActiveCompositeResources(page int, excludeIDs map[string]bool) map[string]bool {
+	if page < 0 || page >= len(e.pages) {
+		return nil
+	}
+	active := make(map[string]bool)
+	visiting := make(map[string]bool)
+	if !isUnloadedSourcePage(e.pages[page]) {
+		for _, layer := range e.pages[page].Content.Layer {
+			for _, obj := range layer.Objects {
+				if obj.Type != "CompositeObject" || obj.CompositeObject == nil {
+					continue
+				}
+				if excludeIDs[editorResourceID(obj.CompositeObject.ID)] {
+					continue
+				}
+				if resID := obj.CompositeObject.ResourceID; resID != "" {
+					resKey := editorResourceID(resID)
+					if resKey == "" {
+						resKey = resID
+					}
+					active[resKey] = true
+					if !visiting[resKey] {
+						visiting[resKey] = true
+						if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+							e.collectActiveCompositeResourcesFromXML(def.node, active, visiting)
+						}
+						delete(visiting, resKey)
+					}
+				}
+				if origin := e.objectOrigin(obj.CompositeObject.ID); origin != nil && origin.node != nil {
+					e.collectActiveCompositeResourcesFromXML(origin.node, active, visiting)
+				}
+			}
+		}
+		return active
+	}
+	if e.source != nil && e.source.reader != nil {
+		if srcPage := e.source.pages[e.pages[page].ID]; srcPage != nil {
+			if raw, err := e.source.reader.readFileView(e.source.reader.ResPath(srcPage.ref.BaseLoc)); err == nil && bytes.Contains(raw, []byte("CompositeObject")) {
+				if root, parseErr := parseEditorXML(raw); parseErr == nil {
+					var walk func(*editorXML)
+					walk = func(n *editorXML) {
+						if n.name.Local == "CompositeObject" && excludeIDs[editorResourceID(n.attr("ID"))] {
+							return
+						}
+						if n.name.Local == "CompositeObject" {
+							e.collectActiveCompositeResourcesFromXML(n, active, visiting)
+							return
+						}
+						for _, child := range n.children {
+							walk(child)
+						}
+					}
+					walk(root)
+				}
+			}
+		}
+	}
+	return active
+}
+
+// collectCompositeXMLIDs 递归收集复合XML节点及其引用复合资源中的全部图元标识
+// 入参: node XML节点, collected 已收集的规范化标识, visiting 防循环访问的资源集合, skipRes 仍被存活对象共享的复合资源集合
+func (e *Editor) collectCompositeXMLIDs(node *editorXML, collected, visiting, skipRes map[string]bool) {
+	if node == nil {
+		return
+	}
+	if id := editorResourceID(node.attr("ID")); id != "" {
+		collected[id] = true
+	}
+	if node.name.Local == "CompositeObject" {
+		if resID := node.attr("ResourceID"); resID != "" {
+			resKey := editorResourceID(resID)
+			if resKey == "" {
+				resKey = resID
+			}
+			if !skipRes[resKey] && !visiting[resKey] {
+				visiting[resKey] = true
+				if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+					e.collectCompositeXMLIDs(def.node, collected, visiting, skipRes)
+				}
+				delete(visiting, resKey)
+			}
+		}
+	}
+	for _, child := range node.children {
+		e.collectCompositeXMLIDs(child, collected, visiting, skipRes)
+	}
+}
+
+// expandRichTextObjectIDs 递归展开对象列表及其嵌套复合图元中包含的全部规范化标识
+// 入参: page 页面索引, ids 外层或内部图元标识列表
+// 返回: []string 含嵌套子图元在内的去重规范化标识列表
+func (e *Editor) expandRichTextObjectIDs(page int, ids []string) []string {
+	if e.source == nil || len(ids) == 0 {
+		return nil
+	}
+	index := e.richTextMetadataIndex()
+	if len(index.entries) == 0 {
+		return nil
+	}
+	defer e.bindPageIndex(page)()
+	direct := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if key := editorResourceID(id); key != "" {
+			direct[key] = true
+		}
+	}
+	if len(direct) == 0 {
+		return nil
+	}
+	skipRes := e.pageActiveCompositeResources(page, direct)
+	var pageContent *PageContent
+	var positions map[string]editorObjectPosition
+	var normPositions map[string]editorObjectPosition
+	if page >= 0 && page < len(e.pages) && !isUnloadedSourcePage(e.pages[page]) {
+		pageContent = &e.pages[page]
+		positions = e.objectPositions(pageContent)
+	}
+	lookupPosition := func(id, key string) (editorObjectPosition, bool) {
+		if pos, ok := positions[id]; ok {
+			return pos, true
+		}
+		if key != id {
+			if pos, ok := positions[key]; ok {
+				return pos, true
+			}
+		}
+		if normPositions == nil && len(positions) != 0 {
+			normPositions = make(map[string]editorObjectPosition, len(positions))
+			for pid, pos := range positions {
+				if norm := editorResourceID(pid); norm != "" {
+					if _, exists := normPositions[norm]; !exists {
+						normPositions[norm] = pos
+					}
+				}
+			}
+		}
+		pos, ok := normPositions[key]
+		return pos, ok
+	}
+	collected := make(map[string]bool, len(direct))
+	visiting := make(map[string]bool)
+	for _, id := range ids {
+		key := editorResourceID(id)
+		if key == "" {
+			continue
+		}
+		collected[key] = true
+		if origin := e.objectOrigin(id); origin != nil && origin.node != nil && origin.node.name.Local == "CompositeObject" {
+			e.collectCompositeXMLIDs(origin.node, collected, visiting, skipRes)
+		}
+		if pageContent != nil {
+			if pos, ok := lookupPosition(id, key); ok {
+				obj := pageContent.Content.Layer[pos.layer].Objects[pos.index]
+				if obj.Type == "CompositeObject" && obj.CompositeObject != nil && obj.CompositeObject.ResourceID != "" {
+					resID := obj.CompositeObject.ResourceID
+					resKey := editorResourceID(resID)
+					if resKey == "" {
+						resKey = resID
+					}
+					if !skipRes[resKey] && !visiting[resKey] {
+						visiting[resKey] = true
+						if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+							e.collectCompositeXMLIDs(def.node, collected, visiting, skipRes)
+						}
+						delete(visiting, resKey)
+					}
+				}
+			}
+		}
+	}
+	return slices.Collect(maps.Keys(collected))
+}
+
+// hasRichTextMetadata 判断指定页面的图元列表及其嵌套复合对象是否关联富文本标引
 // 入参: page 页面索引, ids 图元标识列表
 // 返回: bool 是否存在富文本标引
 func (e *Editor) hasRichTextMetadata(page int, ids []string) bool {
 	if e.source == nil {
 		return false
 	}
+	expanded := e.expandRichTextObjectIDs(page, ids)
+	if len(expanded) == 0 {
+		return false
+	}
 	pageKey := editorResourceID(e.pages[page].ID)
 	index := e.richTextMetadataIndex()
-	for _, id := range ids {
-		if _, ok := index.entries[pageKey+"/"+editorResourceID(id)]; ok {
+	for _, key := range expanded {
+		if _, ok := index.entries[pageKey+"/"+key]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-// cleanupRichTextMetadata 级联清理被销毁或解组图元关联的富文本标引
-// 入参: page 页面索引, ids 被移除或解组的外层图元标识列表
+// cleanupRichTextMetadata 级联清理被销毁、脱敏或解组图元及其嵌套子对象关联的富文本标引
+// 入参: page 页面索引, ids 受影响的图元标识列表
 // 返回: error 标引编辑或删除错误
 func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 	if e.source == nil {
 		return nil
 	}
+	expanded := e.expandRichTextObjectIDs(page, ids)
+	if len(expanded) == 0 {
+		return nil
+	}
 	pageKey := editorResourceID(e.pages[page].ID)
 	index := e.richTextMetadataIndex()
-	removed := make(map[string]bool, len(ids))
+	removed := make(map[string]bool, len(expanded))
 	entries := make(map[int]bool)
-	for _, id := range ids {
-		objKey := editorResourceID(id)
-		if objKey == "" {
-			continue
-		}
+	for _, objKey := range expanded {
 		removed[objKey] = true
 		if entry, ok := index.entries[pageKey+"/"+objKey]; ok {
 			entries[entry.index] = true
@@ -1146,45 +1356,88 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	links, err := structureRemapLinks(context.Background(), e.structureRemaps[pageKey])
+	ctx := context.Background()
+	links, err := structureRemapLinks(ctx, e.structureRemaps[pageKey])
 	if err != nil {
 		return err
 	}
+	queue := slices.Collect(maps.Keys(removed))
+	for len(queue) != 0 {
+		cur := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		for _, target := range links[cur] {
+			if !removed[target] {
+				removed[target] = true
+				queue = append(queue, target)
+			}
+		}
+	}
 	order := slices.Sorted(maps.Keys(entries))
 	for _, tagIdx := range slices.Backward(order) {
-		empty := false
-		if err := e.editStructure(tagIdx, func(data []byte, _ *editorXML, tag CustomTag) ([]byte, error) {
-			kept := 0
-			updated, rwErr := rewriteStructureReferences(context.Background(), data, tag, func(pageID string, objIDs []string) (string, []string, error) {
-				if editorResourceID(pageID) != pageKey {
-					kept += len(objIDs)
-					return pageID, objIDs, nil
-				}
-				var remaining []string
-				for _, objectID := range objIDs {
-					if !richTextObjectRemoved(editorResourceID(objectID), links, removed) {
-						remaining = append(remaining, objectID)
-					}
-				}
-				kept += len(remaining)
-				return pageID, remaining, nil
-			})
-			if rwErr != nil {
-				return nil, rwErr
-			}
-			if kept == 0 {
-				empty = true
-				return data, nil
-			}
-			return updated, nil
-		}); err != nil {
-			return err
+		tags, tagErr := e.source.reader.CustomTagsContext(ctx)
+		if tagErr != nil {
+			return tagErr
 		}
-		if empty {
+		if tagIdx < 0 || tagIdx >= len(tags) {
+			continue
+		}
+		tag := tags[tagIdx]
+		name := e.source.reader.ResPath(tag.FileLoc)
+		data, readErr := e.source.reader.readFileViewContext(ctx, name)
+		if readErr != nil {
+			return readErr
+		}
+		kept := 0
+		updated, rwErr := rewriteStructureReferences(ctx, data, tag, func(pageID string, objIDs []string) (string, []string, error) {
+			if editorResourceID(pageID) != pageKey {
+				kept += len(objIDs)
+				return pageID, objIDs, nil
+			}
+			var remaining []string
+			for _, objectID := range objIDs {
+				if !richTextObjectRemoved(editorResourceID(objectID), links, removed) {
+					remaining = append(remaining, objectID)
+				}
+			}
+			kept += len(remaining)
+			return pageID, remaining, nil
+		})
+		if rwErr != nil {
+			return rwErr
+		}
+		if kept == 0 {
 			if err := e.DeleteStructure(tagIdx); err != nil {
 				return err
 			}
+			e.invalidateCustomTagsCache()
+			continue
 		}
+		if bytes.Equal(data, updated) {
+			continue
+		}
+		parts := make(map[string][]byte)
+		for i, other := range tags {
+			if i != tagIdx && e.source.reader.ResPath(other.FileLoc) == name {
+				indexName, indexData, _, idxEntries, idxErr := editorStructureIndexContext(ctx, e.source, nil)
+				if idxErr != nil {
+					return idxErr
+				}
+				name = packageAvailableName(e.source.reader, parts, e.packageName("Tags/RichText.xml"))
+				loc := idxEntries[tagIdx].child("FileLoc")
+				if loc == nil {
+					return fmt.Errorf("custom tag requires FileLoc")
+				}
+				var value bytes.Buffer
+				_ = xml.EscapeText(&value, []byte("/"+name))
+				parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
+				break
+			}
+		}
+		parts[name] = updated
+		if err := e.commitAnnotationPartsContext(ctx, e.source, parts); err != nil {
+			return err
+		}
+		e.invalidateCustomTagsCache()
 	}
 	return nil
 }

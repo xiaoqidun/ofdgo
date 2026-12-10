@@ -27,10 +27,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-// errSpoolLimitExceeded 表示单作业文档载荷超出最大允许字节数
-var errSpoolLimitExceeded = errors.New("print job payload exceeds size limit")
+// 单作业载荷超限及作业取消与中止原因错误
+var (
+	errSpoolLimitExceeded = errors.New("print job payload exceeds size limit")
+	errJobCanceled        = errors.New("print job canceled")
+	errJobAborted         = errors.New("print job aborted")
+)
 
 // serveHTTP 处理IPP over HTTP请求并路由至核心IPP操作状态机
 // 入参: w HTTP响应写入器, r HTTP请求
@@ -90,11 +96,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.writeBase(req.major, req.minor, status, req.reqID)
 	case opPrintJob:
-		s.handlePrintJob(&resp, req, br, printerURI)
+		s.handlePrintJob(w, r.Context(), &resp, req, br, printerURI)
 	case opCreateJob:
 		s.handleCreateJob(&resp, req, printerURI)
 	case opSendDocument:
-		s.handleSendDocument(&resp, req, br, printerURI, jobTail)
+		s.handleSendDocument(w, r.Context(), &resp, req, br, printerURI, jobTail)
 	case opGetJobAttributes:
 		s.handleGetJobAttributes(&resp, req, printerURI, jobTail)
 	case opGetJobs:
@@ -181,9 +187,9 @@ func resolveJobID(req *ippMessage, urlTail string) int32 {
 	return 0
 }
 
-// handlePrintJob 处理单步Print-Job请求并流式保存载荷至临时文件
-// 入参: resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI
-func (s *Server) handlePrintJob(resp *ippWriter, req *ippMessage, payload io.Reader, printerURI string) {
+// handlePrintJob 处理单步Print-Job请求，流式保存并校验有效文档后再触发目标准备与后台转换
+// 入参: w HTTP响应写入器, reqCtx 请求Context, resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI
+func (s *Server) handlePrintJob(w http.ResponseWriter, reqCtx context.Context, resp *ippWriter, req *ippMessage, payload io.Reader, printerURI string) {
 	format := req.stringValue("document-format")
 	if !isAcceptedDocumentFormat(format) {
 		resp.writeBase(req.major, req.minor, statusClientFormatNotSupp, req.reqID)
@@ -195,6 +201,7 @@ func (s *Server) handlePrintJob(resp *ippWriter, req *ippMessage, payload io.Rea
 		return
 	}
 	srcPath := filepath.Join(s.tempDir, fmt.Sprintf("job-%d.in", job.id))
+	var jobCtx context.Context
 	s.mu.Lock()
 	if cur := s.jobs[job.id]; cur == nil || cur.state != jobStatePending {
 		s.mu.Unlock()
@@ -203,40 +210,55 @@ func (s *Server) handlePrintJob(resp *ippWriter, req *ippMessage, payload io.Rea
 	} else {
 		cur.sourcePath = srcPath
 		cur.receiving = true
+		jobCtx = cur.ctx
 	}
 	s.mu.Unlock()
-	n, err := s.spoolPayload(srcPath, payload, false, maxSpoolBytes)
+	spoolCtx, stopSpool := s.bindSpoolContext(w, reqCtx, jobCtx)
+	n, err := s.spoolPayload(spoolCtx, srcPath, payload, false, maxSpoolBytes)
+	spoolCanceled := spoolCtx.Err() != nil
+	stopSpool()
 	if err != nil {
-		_ = os.Remove(srcPath)
-		s.markJobCanceled(job.id)
-		status := uint16(statusClientBadRequest)
-		if errors.Is(err, errSpoolLimitExceeded) {
-			status = statusClientRequestTooBig
+		if spoolCanceled {
+			w.Header().Set("Connection", "close")
 		}
+		_ = os.Remove(srcPath)
+		status := s.handleSpoolFailure(job.id, jobCtx, err)
 		resp.writeBase(req.major, req.minor, status, req.reqID)
 		return
 	}
 	if n == 0 {
 		_ = os.Remove(srcPath)
-		s.markJobCanceled(job.id)
+		s.finishJob(job.id, jobStateCanceled, 0)
 		resp.writeBase(req.major, req.minor, statusClientBadRequest, req.reqID)
 		return
 	}
-	snapshot, ok := s.completeJob(job.id, format, n)
+	detectedFormat, err := validateSpoolDocument(jobCtx, srcPath, format)
+	if err != nil {
+		_ = os.Remove(srcPath)
+		status := s.handleFormatFailure(job.id, jobCtx, format, err)
+		resp.writeBase(req.major, req.minor, status, req.reqID)
+		return
+	}
+	snapshot, queued, ok := s.startProcessingJob(job.id, detectedFormat, srcPath, n)
 	if !ok {
 		_ = os.Remove(srcPath)
 		resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
 		return
 	}
+	s.enqueueJob(queued)
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 	s.writeJobAttributes(resp, printerURI, snapshot)
-	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath, prepare: snapshot.prepare})
 }
 
-// handleCreateJob 处理两步式Create-Job请求并分配作业标识
+// handleCreateJob 处理两步式Create-Job请求并分配挂起作业标识，不提前触发目标准备
 // 入参: resp 响应写入器, req IPP请求, printerURI 动态打印机URI
 func (s *Server) handleCreateJob(resp *ippWriter, req *ippMessage, printerURI string) {
-	job := s.newJob(req.stringValue("job-name"), req.stringValue("requesting-user-name"), req.stringValue("document-format"), jobStatePendingHeld)
+	format := req.stringValue("document-format")
+	if !isAcceptedDocumentFormat(format) {
+		resp.writeBase(req.major, req.minor, statusClientFormatNotSupp, req.reqID)
+		return
+	}
+	job := s.newJob(req.stringValue("job-name"), req.stringValue("requesting-user-name"), format, jobStatePendingHeld)
 	if job == nil {
 		resp.writeBase(req.major, req.minor, statusServerBusy, req.reqID)
 		return
@@ -245,9 +267,9 @@ func (s *Server) handleCreateJob(resp *ippWriter, req *ippMessage, printerURI st
 	s.writeJobAttributes(resp, printerURI, job)
 }
 
-// handleSendDocument 处理Send-Document请求，支持分片追加并在末段触发异步转换
-// 入参: resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI, urlTail 作业尾部
-func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io.Reader, printerURI, urlTail string) {
+// handleSendDocument 处理Send-Document请求，支持分片追加并在末段校验通过后触发目标准备与后台转换
+// 入参: w HTTP响应写入器, reqCtx 请求Context, resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI, urlTail 作业尾部
+func (s *Server) handleSendDocument(w http.ResponseWriter, reqCtx context.Context, resp *ippWriter, req *ippMessage, payload io.Reader, printerURI, urlTail string) {
 	id := resolveJobID(req, urlTail)
 	format := req.stringValue("document-format")
 	if !isAcceptedDocumentFormat(format) {
@@ -267,6 +289,10 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 		return
 	}
 	existing := job.bytesCount
+	declaredFormat := job.format
+	if format != "" {
+		declaredFormat = format
+	}
 	srcPath := job.sourcePath
 	appendMode := srcPath != ""
 	if srcPath == "" {
@@ -274,16 +300,19 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 		job.sourcePath = srcPath
 	}
 	job.receiving = true
+	jobCtx := job.ctx
 	s.mu.Unlock()
+	spoolCtx, stopSpool := s.bindSpoolContext(w, reqCtx, jobCtx)
 	remaining := int64(maxSpoolBytes) - existing
-	n, err := s.spoolPayload(srcPath, payload, appendMode, remaining)
+	n, err := s.spoolPayload(spoolCtx, srcPath, payload, appendMode, remaining)
+	spoolCanceled := spoolCtx.Err() != nil
+	stopSpool()
 	if err != nil {
-		_ = os.Remove(srcPath)
-		s.markJobCanceled(id)
-		status := uint16(statusClientBadRequest)
-		if errors.Is(err, errSpoolLimitExceeded) {
-			status = statusClientRequestTooBig
+		if spoolCanceled {
+			w.Header().Set("Connection", "close")
 		}
+		_ = os.Remove(srcPath)
+		status := s.handleSpoolFailure(id, jobCtx, err)
 		resp.writeBase(req.major, req.minor, status, req.reqID)
 		return
 	}
@@ -293,6 +322,7 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 		if cur := s.jobs[id]; cur != nil {
 			cur.receiving = false
 			if cur.state != jobStatePendingHeld {
+				cur.sourcePath = ""
 				s.mu.Unlock()
 				_ = os.Remove(srcPath)
 				resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
@@ -315,19 +345,26 @@ func (s *Server) handleSendDocument(resp *ippWriter, req *ippMessage, payload io
 	}
 	if existing+n == 0 {
 		_ = os.Remove(srcPath)
-		s.markJobCanceled(id)
+		s.finishJob(id, jobStateCanceled, 0)
 		resp.writeBase(req.major, req.minor, statusClientBadRequest, req.reqID)
 		return
 	}
-	snapshot, ok := s.completeJob(id, format, existing+n)
+	detectedFormat, err := validateSpoolDocument(jobCtx, srcPath, declaredFormat)
+	if err != nil {
+		_ = os.Remove(srcPath)
+		status := s.handleFormatFailure(id, jobCtx, declaredFormat, err)
+		resp.writeBase(req.major, req.minor, status, req.reqID)
+		return
+	}
+	snapshot, queued, ok := s.startProcessingJob(id, detectedFormat, srcPath, existing+n)
 	if !ok {
 		_ = os.Remove(srcPath)
 		resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
 		return
 	}
+	s.enqueueJob(queued)
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 	s.writeJobAttributes(resp, printerURI, snapshot)
-	s.enqueueJob(queuedJob{id: snapshot.id, name: snapshot.name, format: snapshot.format, sourcePath: srcPath, prepare: snapshot.prepare})
 }
 
 // handleGetJobAttributes 返回指定作业的当前状态属性
@@ -363,7 +400,7 @@ func (s *Server) handleGetJobs(resp *ippWriter, req *ippMessage, printerURI stri
 		if job == nil {
 			continue
 		}
-		completed := job.state == jobStateCompleted || job.state == jobStateCanceled
+		completed := isTerminalJobState(job.state)
 		if which == "completed" && !completed {
 			continue
 		}
@@ -379,7 +416,7 @@ func (s *Server) handleGetJobs(resp *ippWriter, req *ippMessage, printerURI stri
 	}
 }
 
-// handleCancelJob 取消指定作业并清理尚未消费的临时文件
+// handleCancelJob 取消尚未到达终态的指定作业，中止接收、转换或准备并清理临时文件
 // 入参: resp 响应写入器, req IPP请求, urlTail 作业尾部
 func (s *Server) handleCancelJob(resp *ippWriter, req *ippMessage, urlTail string) {
 	id := resolveJobID(req, urlTail)
@@ -390,20 +427,23 @@ func (s *Server) handleCancelJob(resp *ippWriter, req *ippMessage, urlTail strin
 		resp.writeBase(req.major, req.minor, statusClientNotFound, req.reqID)
 		return
 	}
-	srcPath := ""
-	var prep *jobPrepare
-	if job.state != jobStateCompleted {
-		job.state = jobStateCanceled
-		if !job.receiving {
-			srcPath = job.sourcePath
-			job.sourcePath = ""
-		}
-		prep = job.prepare
-		job.prepare = nil
+	if isTerminalJobState(job.state) {
+		s.mu.Unlock()
+		resp.writeBase(req.major, req.minor, statusClientNotPossible, req.reqID)
+		return
 	}
+	srcPath := ""
+	job.state = jobStateCanceled
+	job.completed = s.uptimeSeconds()
+	if !job.receiving && job.sourcePath != "" {
+		srcPath = job.sourcePath
+		job.sourcePath = ""
+	}
+	job.prepare = nil
+	cancel := job.cancel
 	s.mu.Unlock()
-	if prep != nil {
-		prep.cancel()
+	if cancel != nil {
+		cancel(errJobCanceled)
 	}
 	if srcPath != "" {
 		_ = os.Remove(srcPath)
@@ -411,10 +451,76 @@ func (s *Server) handleCancelJob(resp *ippWriter, req *ippMessage, urlTail strin
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
 }
 
-// spoolPayload 将HTTP流中的文档载荷按字节配额流式写入临时文件
-// 入参: path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 本次最大允许写入字节数
-// 返回: int64 本次写入字节数, error 写入或超限错误
-func (s *Server) spoolPayload(path string, r io.Reader, appendMode bool, limit int64) (int64, error) {
+// bindSpoolContext 联动作业取消、请求断连与HTTP读超时打断以实时中止阻塞的载荷接收
+// 入参: w HTTP响应写入器, reqCtx HTTP请求Context, jobCtx 作业级Context
+// 返回: context.Context 接收阶段Context, func() 资源解绑函数
+func (s *Server) bindSpoolContext(w http.ResponseWriter, reqCtx, jobCtx context.Context) (context.Context, func()) {
+	spoolCtx, cancel := context.WithCancel(jobCtx)
+	stopReq := context.AfterFunc(reqCtx, cancel)
+	var mu sync.Mutex
+	active := true
+	var stopDeadline func() bool
+	if w != nil {
+		rc := http.NewResponseController(w)
+		stopDeadline = context.AfterFunc(spoolCtx, func() {
+			mu.Lock()
+			if active {
+				_ = rc.SetReadDeadline(time.Now())
+			}
+			mu.Unlock()
+		})
+	}
+	return spoolCtx, func() {
+		mu.Lock()
+		active = false
+		mu.Unlock()
+		stopReq()
+		if stopDeadline != nil {
+			stopDeadline()
+		}
+		cancel()
+	}
+}
+
+// handleSpoolFailure 根据载荷接收错误推进作业终态并返回对应IPP状态码
+// 入参: id 作业编号, jobCtx 作业级Context, err 接收错误
+// 返回: uint16 IPP状态码
+func (s *Server) handleSpoolFailure(id int32, jobCtx context.Context, err error) uint16 {
+	if errors.Is(err, errSpoolLimitExceeded) {
+		s.finishJob(id, jobStateAborted, 0)
+		return statusClientRequestTooBig
+	}
+	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil || s.isJobCanceled(id) {
+		s.finishJob(id, jobStateCanceled, 0)
+		return statusClientNotPossible
+	}
+	s.finishJob(id, jobStateAborted, 0)
+	return statusClientBadRequest
+}
+
+// handleFormatFailure 根据文档格式校验错误推进作业终态并返回对应IPP状态码
+// 入参: id 作业编号, jobCtx 作业级Context, declaredFormat IPP声明MIME格式, err 校验错误
+// 返回: uint16 IPP状态码
+func (s *Server) handleFormatFailure(id int32, jobCtx context.Context, declaredFormat string, err error) uint16 {
+	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil || s.isJobCanceled(id) {
+		s.finishJob(id, jobStateCanceled, 0)
+		return statusClientNotPossible
+	}
+	s.finishJob(id, jobStateAborted, 0)
+	if declared, ok := declaredDocumentFormat(declaredFormat); !ok || declared == "" {
+		return statusClientFormatNotSupp
+	}
+	return statusClientDocumentFormatError
+}
+
+// spoolPayload 将HTTP流中的文档载荷按字节配额流式写入临时文件，实时响应取消并清理临时文件
+// 入参: ctx 取消Context, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 本次最大允许写入字节数
+// 返回: int64 本次写入字节数, error 写入、取消或超限错误
+func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, appendMode bool, limit int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(path)
+		return 0, err
+	}
 	if limit < 0 {
 		return 0, errSpoolLimitExceeded
 	}
@@ -428,19 +534,67 @@ func (s *Server) spoolPayload(path string, r io.Reader, appendMode bool, limit i
 	if err != nil {
 		return 0, err
 	}
-	limited := io.LimitReader(r, limit+1)
-	n, copyErr := io.Copy(f, limited)
-	closeErr := f.Close()
-	if copyErr != nil {
-		return n, copyErr
+	buf := make([]byte, spoolCopyBufSize)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return total, err
+		}
+		nr, readErr := r.Read(buf)
+		if nr > 0 {
+			if err := ctx.Err(); err != nil {
+				_ = f.Close()
+				_ = os.Remove(path)
+				return total, err
+			}
+			if total+int64(nr) > limit {
+				_ = f.Close()
+				_ = os.Remove(path)
+				return total + int64(nr), errSpoolLimitExceeded
+			}
+			nw, writeErr := f.Write(buf[:nr])
+			total += int64(nw)
+			if writeErr != nil {
+				_ = f.Close()
+				_ = os.Remove(path)
+				return total, writeErr
+			}
+			if nw != nr {
+				_ = f.Close()
+				_ = os.Remove(path)
+				return total, io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return total, ctxErr
+			}
+			return total, readErr
+		}
 	}
-	if closeErr != nil {
-		return n, closeErr
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return total, err
 	}
-	if n > limit {
-		return n, errSpoolLimitExceeded
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(path)
+		return total, err
 	}
-	return n, nil
+	return total, nil
+}
+
+// isTerminalJobState 判断IPP作业状态是否已到达不可变更的终态
+// 入参: state IPP作业状态枚举值
+// 返回: bool 是否为终态
+func isTerminalJobState(state int32) bool {
+	return state == jobStateCompleted || state == jobStateCanceled || state == jobStateAborted
 }
 
 // newJob 分配新作业记录、清理滞留超期作业并限制活跃未完成作业并发数
@@ -448,10 +602,10 @@ func (s *Server) spoolPayload(path string, r io.Reader, appendMode bool, limit i
 // 返回: *jobState 作业状态快照，活跃作业超限时返回nil
 func (s *Server) newJob(name, user, format string, state int32) *jobState {
 	var stalePaths []string
-	var stalePreps []*jobPrepare
+	var staleCancels []context.CancelCauseFunc
 	defer func() {
-		for _, prep := range stalePreps {
-			prep.cancel()
+		for _, cancel := range staleCancels {
+			cancel(errJobCanceled)
 		}
 		for _, p := range stalePaths {
 			_ = os.Remove(p)
@@ -459,10 +613,10 @@ func (s *Server) newJob(name, user, format string, state int32) *jobState {
 	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stalePaths, stalePreps = s.pruneStaleJobsLocked()
+	stalePaths, staleCancels = s.pruneStaleJobsLocked()
 	active := 0
 	for _, existing := range s.jobs {
-		if existing.state != jobStateCompleted && existing.state != jobStateCanceled {
+		if !isTerminalJobState(existing.state) {
 			active++
 		}
 	}
@@ -477,6 +631,7 @@ func (s *Server) newJob(name, user, format string, state int32) *jobState {
 	if strings.TrimSpace(user) == "" {
 		user = "anonymous"
 	}
+	jobCtx, jobCancel := context.WithCancelCause(s.ctx)
 	job := &jobState{
 		id:        id,
 		name:      name,
@@ -484,9 +639,8 @@ func (s *Server) newJob(name, user, format string, state int32) *jobState {
 		format:    format,
 		state:     state,
 		createdAt: s.uptimeSeconds(),
-	}
-	if !s.closed && s.options.OnPrepare != nil {
-		job.prepare = s.startJobPrepareLocked(job)
+		ctx:       jobCtx,
+		cancel:    jobCancel,
 	}
 	s.jobs[id] = job
 	s.jobOrder = append(s.jobOrder, id)
@@ -495,74 +649,111 @@ func (s *Server) newJob(name, user, format string, state int32) *jobState {
 	return &snapshot
 }
 
-// startJobPrepareLocked 为新打印作业启动并行目标准备Goroutine，调用方持有s.mu
-// 入参: job 新建作业状态
+// startJobPrepareLocked 为已通过格式校验的作业启动目标准备Goroutine，调用方持有s.mu
+// 入参: job 待处理作业状态
 // 返回: *jobPrepare 作业准备同步对象
 func (s *Server) startJobPrepareLocked(job *jobState) *jobPrepare {
-	ctx, cancel := context.WithCancel(s.ctx)
 	prep := &jobPrepare{
-		ctx:    ctx,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		done: make(chan struct{}),
 	}
+	ctx := job.ctx
 	info := Job{ID: job.id, Name: job.name, Format: job.format}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer close(prep.done)
 		deliver, err := s.options.OnPrepare(ctx, info)
 		prep.deliver = deliver
 		prep.err = err
-		if deliver == nil || err != nil {
-			cancel()
+		close(prep.done)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				s.finishJob(info.ID, jobStateCanceled, 0)
+			} else if s.finishJob(info.ID, jobStateAborted, 0) && s.ctx.Err() == nil {
+				s.reportError(err)
+			}
+			return
+		}
+		if deliver == nil {
+			s.finishJob(info.ID, jobStateCanceled, 0)
 		}
 	}()
 	return prep
 }
 
-// completeJob 校验作业仍处于可完成状态后更新为已完成并返回快照，防止并发取消或重复入队
-// 入参: id 作业编号, format 文档格式, totalBytes 载荷总字节数
-// 返回: *jobState 作业状态快照, bool 是否允许继续入队处理
-func (s *Server) completeJob(id int32, format string, totalBytes int64) (*jobState, bool) {
+// startProcessingJob 将已完成接收且格式校验通过的作业推进为processing并延后触发目标准备
+// 入参: id 作业编号, format 校验后的源文档格式, srcPath 临时源文件路径, totalBytes 载荷总字节数
+// 返回: *jobState 作业状态快照, queuedJob 待入队作业, bool 是否允许进入后台处理
+func (s *Server) startProcessingJob(id int32, format, srcPath string, totalBytes int64) (*jobState, queuedJob, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	job := s.jobs[id]
 	if job == nil {
-		return nil, false
+		return nil, queuedJob{}, false
 	}
 	job.receiving = false
-	if job.state == jobStateCanceled || job.state == jobStateCompleted {
+	if s.closed || s.ctx.Err() != nil || isTerminalJobState(job.state) {
 		job.sourcePath = ""
-		return nil, false
+		return nil, queuedJob{}, false
 	}
 	if format != "" {
 		job.format = format
 	}
 	job.sourcePath = ""
 	job.bytesCount = totalBytes
-	job.state = jobStateCompleted
-	job.completed = s.uptimeSeconds()
+	job.state = jobStateProcessing
+	job.processingAt = s.uptimeSeconds()
+	if s.options.OnPrepare != nil {
+		job.prepare = s.startJobPrepareLocked(job)
+	}
 	snapshot := *job
-	job.prepare = nil
-	return &snapshot, true
+	queued := queuedJob{
+		id:         job.id,
+		name:       job.name,
+		format:     job.format,
+		sourcePath: srcPath,
+		ctx:        job.ctx,
+		prepare:    job.prepare,
+	}
+	return &snapshot, queued, true
 }
 
-// markJobCanceled 将指定作业标记为已取消
-// 入参: id 作业编号
-func (s *Server) markJobCanceled(id int32) {
-	var prep *jobPrepare
+// finishJob 原子推进指定作业至终态并触发关联Context取消，仅首次终态切换返回true
+// 入参: id 作业编号, state 目标终态, pages 完成页数
+// 返回: bool 是否为首次成功推进终态
+func (s *Server) finishJob(id int32, state int32, pages int) bool {
+	var cancel context.CancelCauseFunc
+	var srcPath string
 	s.mu.Lock()
-	if job := s.jobs[id]; job != nil {
-		job.state = jobStateCanceled
-		job.receiving = false
+	job := s.jobs[id]
+	if job == nil || isTerminalJobState(job.state) {
+		s.mu.Unlock()
+		return false
+	}
+	job.state = state
+	job.completed = s.uptimeSeconds()
+	job.pages = pages
+	if !job.receiving && job.sourcePath != "" {
+		srcPath = job.sourcePath
 		job.sourcePath = ""
-		prep = job.prepare
-		job.prepare = nil
 	}
+	job.receiving = false
+	job.prepare = nil
+	cancel = job.cancel
 	s.mu.Unlock()
-	if prep != nil {
-		prep.cancel()
+	if cancel != nil {
+		switch state {
+		case jobStateCanceled:
+			cancel(errJobCanceled)
+		case jobStateAborted:
+			cancel(errJobAborted)
+		default:
+			cancel(nil)
+		}
 	}
+	if srcPath != "" {
+		_ = os.Remove(srcPath)
+	}
+	return true
 }
 
 // isJobCanceled 查询指定作业是否已被标记为取消
@@ -576,28 +767,29 @@ func (s *Server) isJobCanceled(id int32) bool {
 }
 
 // pruneStaleJobsLocked 标记并收集长期滞留且未处于接收中的挂起作业，调用方持有s.mu
-// 返回: []string 待删临时文件路径, []*jobPrepare 待取消准备任务
-func (s *Server) pruneStaleJobsLocked() ([]string, []*jobPrepare) {
+// 返回: []string 待删临时文件路径, []context.CancelCauseFunc 待取消作业取消函数
+func (s *Server) pruneStaleJobsLocked() ([]string, []context.CancelCauseFunc) {
 	now := s.uptimeSeconds()
 	var paths []string
-	var preps []*jobPrepare
+	var cancels []context.CancelCauseFunc
 	for _, job := range s.jobs {
 		if job.state == jobStatePendingHeld && !job.receiving && now-job.createdAt >= staleJobAgeSec {
 			job.state = jobStateCanceled
+			job.completed = now
 			if job.sourcePath != "" {
 				paths = append(paths, job.sourcePath)
 				job.sourcePath = ""
 			}
-			if job.prepare != nil {
-				preps = append(preps, job.prepare)
-				job.prepare = nil
+			job.prepare = nil
+			if job.cancel != nil {
+				cancels = append(cancels, job.cancel)
 			}
 		}
 	}
-	return paths, preps
+	return paths, cancels
 }
 
-// trimJobsLocked 淘汰超出保留上限的已完成或已取消旧作业记录，保留所有活跃未完成作业，调用方持有s.mu
+// trimJobsLocked 淘汰超出保留上限的终态旧作业记录，保留所有活跃未完成作业，调用方持有s.mu
 func (s *Server) trimJobsLocked() {
 	if len(s.jobOrder) <= maxRetainedJobs {
 		return
@@ -607,7 +799,7 @@ func (s *Server) trimJobsLocked() {
 	for _, id := range s.jobOrder {
 		if excess > 0 {
 			job := s.jobs[id]
-			if job == nil || job.state == jobStateCompleted || job.state == jobStateCanceled {
+			if job == nil || isTerminalJobState(job.state) {
 				delete(s.jobs, id)
 				excess--
 				continue
@@ -618,15 +810,18 @@ func (s *Server) trimJobsLocked() {
 	s.jobOrder = kept
 }
 
-// enqueueJob 将已完成接收的打印作业放入后台转换队列
+// enqueueJob 将已完成校验的打印作业放入后台有界转换队列
 // 入参: job 待转换作业
 func (s *Server) enqueueJob(job queuedJob) {
+	if job.ctx.Err() != nil || s.ctx.Err() != nil {
+		_ = os.Remove(job.sourcePath)
+		return
+	}
 	select {
 	case s.queue <- job:
+	case <-job.ctx.Done():
+		_ = os.Remove(job.sourcePath)
 	case <-s.ctx.Done():
-		if job.prepare != nil {
-			job.prepare.cancel()
-		}
 		_ = os.Remove(job.sourcePath)
 	}
 }

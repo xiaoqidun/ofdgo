@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/xiaoqidun/guigo"
@@ -39,17 +40,17 @@ func themeColors(dark bool) guigo.TitleBarColors {
 	return guigo.TitleBarColors{Background: "#e8edee", Foreground: "#263238", InactiveBackground: "#eef1f3", InactiveForeground: "#728087"}
 }
 
-// resolveThemeDark 根据主题设置与系统偏好计算当前深色状态
-// 入参: theme 主题设置
+// resolveThemeDarkWithSystem 根据主题设置与指定系统深色偏好计算当前深色状态
+// 入参: theme 主题设置, sysDark 系统当前是否深色
 // 返回: bool 是否使用深色
-func resolveThemeDark(theme string) bool {
+func resolveThemeDarkWithSystem(theme string, sysDark bool) bool {
 	switch theme {
 	case "dark":
 		return true
 	case "light":
 		return false
 	default:
-		return systemDark()
+		return sysDark
 	}
 }
 
@@ -70,7 +71,7 @@ func windowMaterial(value string) guigo.WindowMaterial {
 	return material
 }
 
-// themeIndex 在页面首次绘制前注入当前外观主题与材质属性
+// themeIndex 在页面首次绘制前注入当前外观主题、材质属性与宿主深浅色初始标记
 // 返回: []byte 页面内容, error 资源读取错误
 func (h *host) themeIndex() ([]byte, error) {
 	data, err := webuiassets.NativeFS.ReadFile("index.html")
@@ -79,12 +80,35 @@ func (h *host) themeIndex() ([]byte, error) {
 	}
 	h.configMu.Lock()
 	theme, material := h.config.Appearance.Theme, h.config.Appearance.Material
+	hostDark, ready := h.systemDark, h.systemDarkReady
 	h.configMu.Unlock()
-	if theme == "" {
+	if !ready {
+		hostDark = systemDark()
+		h.configMu.Lock()
+		if !h.systemDarkReady {
+			h.systemDark = hostDark
+			h.systemDarkReady = true
+			if h.config.Appearance.Theme == "" || h.config.Appearance.Theme == "system" {
+				h.themeDark = hostDark
+			}
+		} else {
+			hostDark = h.systemDark
+		}
+		h.configMu.Unlock()
+	}
+	switch theme {
+	case "system", "light", "dark":
+	default:
 		theme = "system"
 	}
-	if material == "" {
+	switch material {
+	case string(guigo.WindowSolid), string(guigo.WindowAcrylic), string(guigo.WindowMicaAlt):
+	default:
 		material = string(guigo.WindowSolid)
+	}
+	effectiveTheme := "light"
+	if resolveThemeDarkWithSystem(theme, hostDark) {
+		effectiveTheme = "dark"
 	}
 	materials := []string{string(guigo.WindowSolid)}
 	for _, choice := range []string{string(guigo.WindowAcrylic), string(guigo.WindowMicaAlt)} {
@@ -96,7 +120,40 @@ func (h *host) themeIndex() ([]byte, error) {
 	if windowMaterial(material) != guigo.WindowSolid {
 		background = " data-window-material"
 	}
-	return bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme-mode="`+theme+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+`>`), 1), nil
+	data = bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme="`+effectiveTheme+`" data-theme-mode="`+theme+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+`>`), 1)
+	themeScript := []byte(`<script src="./ofdgo_theme.js"></script>`)
+	inject := []byte(`<script>window.__OFDGO_HOST_DARK__=` + strconv.FormatBool(hostDark) + `;</script>` + "\n\t" + `<script src="./ofdgo_theme.js"></script>`)
+	return bytes.Replace(data, themeScript, inject, 1), nil
+}
+
+// handleSystemThemeChanged 响应操作系统深浅色变化，同步更新宿主标题栏配色并推送事件至前端
+// 入参: dark 操作系统当前是否为深色模式
+func (h *host) handleSystemThemeChanged(dark bool) {
+	h.themeMu.Lock()
+	h.configMu.Lock()
+	h.systemDark = dark
+	h.systemDarkReady = true
+	theme := h.config.Appearance.Theme
+	followSystem := theme == "" || theme == "system"
+	prevDark := h.themeDark
+	if followSystem {
+		h.themeDark = dark
+	}
+	h.configMu.Unlock()
+	if followSystem && dark != prevDark {
+		if h.setTitleBarColorsFn != nil {
+			_ = h.setTitleBarColorsFn(themeColors(dark))
+		} else {
+			h.mu.Lock()
+			window := h.window
+			h.mu.Unlock()
+			if window != nil {
+				_ = window.SetTitleBarColors(themeColors(dark))
+			}
+		}
+	}
+	h.themeMu.Unlock()
+	h.emit("ofdgo.systemTheme", map[string]any{"dark": dark})
 }
 
 // setTheme 串行更新窗口配色及材质，仅在持久化字段变化时原子写入config.json

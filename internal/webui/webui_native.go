@@ -54,9 +54,6 @@ const (
 	renderQuotaPreview    = 8 << 20
 )
 
-// nativeFields 缓存可直接展开的JSON字段，空值使用标准编码
-var nativeFields sync.Map
-
 // NativeResolver 将授权标识解析为随机读取源，生命周期由宿主管理
 // 入参: token 资源授权标识
 // 返回: io.ReaderAt 随机读取器, int64 资源大小, error 解析错误
@@ -101,9 +98,11 @@ type NativeEngine struct {
 	closedFlag        atomic.Bool
 	pageCount         atomic.Int64
 	configMu          sync.RWMutex
+	initialized       bool
 	detachedCompat    ofdgo.CompatibilityOptions
 	detachedBatchKey  string
 	detachedBatchFS   *ofdgo.FontFS
+	detachedFontDirs  []string
 	ctxMu             sync.Mutex
 	sourceCtx         context.Context
 	editorReadMu      sync.Mutex
@@ -179,10 +178,85 @@ type nativeField struct {
 	omitEmpty bool
 }
 
+// nativeFields 缓存可直接展开的JSON字段，空值使用标准编码
+var nativeFields sync.Map
+
 // NewNativeEngine 创建独立业务会话，resolver不接收未经授权的文件路径
 // 入参: resolve 宿主资源解析回调
 // 返回: *NativeEngine 独立原生业务引擎
 func NewNativeEngine(resolve NativeResolver) *NativeEngine { return &NativeEngine{Resolve: resolve} }
+
+// init 初始化原生引擎的并发调度器、输入解析与字体回调，避免多入口初始化分歧
+func (e *NativeEngine) init() {
+	e.once.Do(func() {
+		e.gate = make(chan struct{}, 1)
+		e.pageCount.Store(-1)
+		e.renderSlots = newRenderLimiter(e.renderParallelism())
+		e.renderContexts = make(map[uint64]context.Context)
+		e.saveContexts = make(map[uint64]context.Context)
+		e.resolveInput = func(ctx context.Context, value any) (io.ReaderAt, int64, error) {
+			return e.resolveNativeInput(ctx, value, false)
+		}
+		e.loadFont = func(name string) ([]byte, error) {
+			if err := e.readerContextErr(); err != nil {
+				return nil, err
+			}
+			if e.LoadFont == nil {
+				return nil, fmt.Errorf("native font resolver is not configured")
+			}
+			return e.LoadFont(e.activeContext(), name)
+		}
+		e.conversionPool = e.ConversionPool
+		e.runtime = e.Runtime
+		e.configMu.Lock()
+		e.fontDirs = slices.Clone(e.detachedFontDirs)
+		e.initialized = true
+		e.configMu.Unlock()
+	})
+}
+
+// SetFontDirs 设置原生引擎的系统字体扫描目录并同步到当前会话与编辑器
+// 入参: dirs 系统字体目录列表
+func (e *NativeEngine) SetFontDirs(dirs ...string) {
+	cleaned := make([]string, 0, len(dirs))
+	seen := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		cleaned = append(cleaned, dir)
+	}
+	e.configMu.Lock()
+	e.detachedFontDirs = slices.Clone(cleaned)
+	initialized := e.initialized
+	e.configMu.Unlock()
+	if !initialized {
+		return
+	}
+	e.init()
+	e.gate <- struct{}{}
+	defer func() { <-e.gate }()
+	if e.closedFlag.Load() {
+		return
+	}
+	if slices.Equal(e.fontDirs, cleaned) {
+		return
+	}
+	_ = e.waitRenders(context.Background())
+	e.clearRenderIdle()
+	e.fontDirs = slices.Clone(cleaned)
+	if e.currentSession != nil && e.currentSession.Renderer != nil {
+		e.currentSession.Renderer.SetFontDirs(e.fontDirs...)
+		e.currentSession.clearBackendRenderers()
+		e.currentSession.resetFontInfo()
+	}
+	if e.currentEditor != nil && e.currentSession != nil {
+		e.syncEditorFontFS(e.currentEditor, e.currentSession.fontFS, e.currentSession.sourceFontFS)
+	}
+	e.syncSessionState()
+}
 
 // newRenderLimiter 创建支持优先级排序与高优保底槽位的渲染限流器
 // 入参: limit 总并行度上限
@@ -224,13 +298,14 @@ func nativeReadOnly(name string) bool {
 		"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 		"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 		"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
-		"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-		"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoPreviewImage",
-		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintPDF",
-		"ofdgoPrintSide", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
+		"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+		"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
+		"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 		"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
 		"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
-		"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateInvoice":
+		"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
+		"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp":
 		return true
 	}
 	return false
@@ -241,7 +316,18 @@ func nativeReadOnly(name string) bool {
 // 返回: bool 是否绕开会话门控
 func nativeDetachedCall(name string) bool {
 	switch name {
-	case "ofdgoConvertFile", "ofdgoPackFiles", "ofdgoDetectFormat":
+	case "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoDetectFormat", "ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal":
+		return true
+	}
+	return false
+}
+
+// nativeConcurrentPrint 判断可在释放全局引擎门控后并发访问当前打印文档快照的操作
+// 入参: name 操作名称
+// 返回: bool 是否走无全局门控打印路径
+func nativeConcurrentPrint(name string) bool {
+	switch name {
+	case "ofdgoPrintPDF", "ofdgoPrintHTML", "ofdgoPrintSide", "ofdgoPrintSideImage":
 		return true
 	}
 	return false
@@ -252,7 +338,7 @@ func nativeDetachedCall(name string) bool {
 // 返回: bool 是否并发导出
 func nativeConcurrentExport(name string) bool {
 	switch name {
-	case "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages", "ofdgoExportAttachment", "ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportVersion", "ofdgoPrintPDF":
+	case "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages", "ofdgoExportAttachment", "ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportVersion":
 		return true
 	}
 	return false
@@ -267,7 +353,7 @@ func nativeConcurrentRead(name string, editing bool) bool {
 		"ofdgoOutlineLinks", "ofdgoDestinationView",
 		"ofdgoAnnotationInfos", "ofdgoDocumentNavigation",
 		"ofdgoStructureTargets", "ofdgoStructureXML", "ofdgoResources", "ofdgoResourceReferences",
-		"ofdgoResourceLocations":
+		"ofdgoResourceLocations", "ofdgoOFDEntrySignatureProtected":
 		return true
 	case "ofdgoOpenLinks", "ofdgoDocumentVersions", "ofdgoInvoices", "ofdgoInvoice", "ofdgoPageSettings":
 		return !editing
@@ -533,6 +619,20 @@ func platformValueOf(v any) platformValue {
 // 返回: platformValue 空参数值
 func platformNull() platformValue { return platformValue{} }
 
+// isArrayValue 判断平台参数是否为非字节切片或数组
+// 入参: v 平台参数值
+// 返回: bool 是否为数组或切片
+func isArrayValue(v platformValue) bool {
+	if v.value == nil {
+		return false
+	}
+	if _, ok := v.value.([]byte); ok {
+		return false
+	}
+	kind := reflect.TypeOf(v.value).Kind()
+	return kind == reflect.Slice || kind == reflect.Array
+}
+
 // platformCopyBytes 复制读取块
 // 入参: dst 目标切片, src 原生字节参数
 // 返回: int 复制字节数
@@ -745,6 +845,25 @@ func scrubNativeCallSecrets(name string, args []any) {
 		if len(args) > 1 {
 			scrubNativeSecretBytes(args[1])
 		}
+	case "ofdgoImportPagesFromInput", "ofdgoImportDocumentsFromInput":
+		if len(args) > 3 {
+			scrubNativeSecretBytes(args[3])
+		}
+	case "ofdgoConvertBatch":
+		if len(args) > 1 {
+			scrubNativeSecretBytes(args[1])
+		}
+		if len(args) > 0 {
+			if items, ok := args[0].([]any); ok {
+				for _, raw := range items {
+					if m, ok := raw.(map[string]any); ok {
+						if opts, exists := m["options"]; exists {
+							scrubNativeSecretBytes(opts)
+						}
+					}
+				}
+			}
+		}
 	case "ofdgoSetEncryption":
 		if len(args) > 0 {
 			scrubNativeSecretBytes(args[0])
@@ -761,27 +880,7 @@ func scrubNativeCallSecrets(name string, args []any) {
 // 取消为协作式检查，不能抢占宿主阻塞的ReadAt、字体读取或加密库内部计算
 func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit func(any)) (result map[string]any) {
 	defer scrubNativeCallSecrets(name, args)
-	e.once.Do(func() {
-		e.gate = make(chan struct{}, 1)
-		e.pageCount.Store(-1)
-		e.renderSlots = newRenderLimiter(e.renderParallelism())
-		e.renderContexts = make(map[uint64]context.Context)
-		e.saveContexts = make(map[uint64]context.Context)
-		e.resolveInput = func(ctx context.Context, value any) (io.ReaderAt, int64, error) {
-			return e.resolveNativeInput(ctx, value, false)
-		}
-		e.loadFont = func(name string) ([]byte, error) {
-			if err := e.readerContextErr(); err != nil {
-				return nil, err
-			}
-			if e.LoadFont == nil {
-				return nil, fmt.Errorf("native font resolver is not configured")
-			}
-			return e.LoadFont(e.activeContext(), name)
-		}
-		e.conversionPool = e.ConversionPool
-		e.runtime = e.Runtime
-	})
+	e.init()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -899,17 +998,17 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		locked = false
 		return e.runMatchFontFiles(ctx, args[0], fontInfos, current, worker, taskID)
 	}
-	if nativeConcurrentExport(name) {
-		if name == "ofdgoPrintPDF" {
-			if e.printDocument == nil {
-				return nativeFailure(fmt.Errorf("print document is not prepared"))
-			}
-			doc := e.printDocument
-			taskID := e.beginReadTask(ctx)
-			<-e.gate
-			locked = false
-			return e.runConcurrentPrintPDF(ctx, args, emit, doc, taskID)
+	if nativeConcurrentPrint(name) {
+		if e.printDocument == nil {
+			return nativeFailure(fmt.Errorf("print document is not prepared"))
 		}
+		doc := e.printDocument
+		taskID := e.beginReadTask(ctx)
+		<-e.gate
+		locked = false
+		return e.runConcurrentPrintOp(ctx, name, args, emit, doc, taskID)
+	}
+	if nativeConcurrentExport(name) {
 		if e.source != nil {
 			return nativeFailure(ofdgo.ErrIncompleteDocument)
 		}
@@ -1102,11 +1201,7 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 // Close 释放会话，不关闭宿主持有的ReaderAt资源
 // 返回: error 关闭错误
 func (e *NativeEngine) Close() error {
-	e.once.Do(func() {
-		e.gate = make(chan struct{}, 1)
-		e.pageCount.Store(-1)
-		e.renderSlots = newRenderLimiter(e.renderParallelism())
-	})
+	e.init()
 	e.gate <- struct{}{}
 	e.configMu.Lock()
 	e.closedFlag.Store(true)
@@ -1400,6 +1495,32 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 			c.event(map[string]any{"type": "output", "name": target.Name})
 		}
 		return []any{read, size, args[1], write, c.progress("conversion", "", true), nativeCallback(c.boundary), checkpoint, args[2], nativeCallback(c.font)}, nil
+	case "ofdgoConvertBatch":
+		if len(args) < 2 {
+			return nil, fmt.Errorf("missing batch conversion arguments")
+		}
+		onDone := nativeCallback(func(values ...any) (any, error) {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+			event := map[string]any{"type": "conversion", "phase": "batch", "completed": values[0], "total": values[1]}
+			if len(values) > 2 {
+				event["index"] = values[2]
+			}
+			if len(values) > 3 {
+				event["name"] = values[3]
+			}
+			if len(values) > 4 && values[4] != "" {
+				event["error"] = values[4]
+			}
+			c.event(event)
+			return nil, c.ctx.Err()
+		})
+		var fontsArg any
+		if len(args) > 2 {
+			fontsArg = args[2]
+		}
+		return []any{args[0], args[1], fontsArg, onDone, checkpoint, nativeCallback(c.font)}, nil
 	case "ofdgoPackFiles":
 		if len(args) != 3 {
 			return nil, fmt.Errorf("missing archive input")
@@ -1452,13 +1573,13 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 	switch name {
 	case "ofdgoResources", "ofdgoPrepareSave", "ofdgoPagesText":
 		return append(args, checkpoint), nil
-	case "ofdgoImportPages", "ofdgoImportDocuments", "ofdgoImportImages":
+	case "ofdgoImportPages", "ofdgoImportDocuments", "ofdgoImportPagesFromInput", "ofdgoImportDocumentsFromInput", "ofdgoImportImages":
 		return append(args, c.progress("import", "", true)), nil
 	case "ofdgoProcessFonts":
 		return append(args, c.progress("fonts", "", true)), nil
 	case "ofdgoOpenSource":
 		return append(args, c.progress("conversion", "", true), nativeCallback(c.font)), nil
-	case "ofdgoExportImages", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoPrintPDF":
+	case "ofdgoExportImages", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoPrintPDF", "ofdgoPrintHTML":
 		if len(args) == 0 {
 			return nil, fmt.Errorf("missing output arguments")
 		}
@@ -1491,7 +1612,7 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 			}
 			args = append(args, c.progress("export", "prepare", true), compression, checkpoint)
 		}
-		if name == "ofdgoPrintPDF" {
+		if name == "ofdgoPrintPDF" || name == "ofdgoPrintHTML" {
 			args = append(args, checkpoint)
 		}
 		if saving {
@@ -1503,7 +1624,7 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 			}
 		} else if name == "ofdgoExportPage" || name == "ofdgoExportDocument" {
 			args = append(args, checkpoint)
-		} else if name != "ofdgoPrintPDF" && name != "ofdgoExportVersion" {
+		} else if name != "ofdgoPrintPDF" && name != "ofdgoPrintHTML" && name != "ofdgoExportVersion" {
 			for _, arg := range args {
 				if m, ok := arg.(map[string]any); ok && m["mode"] != nil {
 					args = append(args, checkpoint)
@@ -1545,7 +1666,7 @@ func (c *nativeCall) finish(name string, result map[string]any) error {
 	}
 	data["size"] = c.size
 	c.committed = true
-	if c.exporting && name != "ofdgoExportMedia" && name != "ofdgoPackFiles" && name != "ofdgoPrintPDF" {
+	if c.exporting && name != "ofdgoExportMedia" && name != "ofdgoPackFiles" && name != "ofdgoPrintPDF" && name != "ofdgoPrintHTML" {
 		c.event(map[string]any{"type": "export", "stage": "save"})
 	}
 	return nil
@@ -1899,6 +2020,8 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 		source:          source,
 		doc:             doc,
 		fontFS:          source.fontFS,
+		sourceFontFS:    source.sourceFontFS,
+		backend:         source.backend,
 		pageCache:       pageCache,
 		boxCache:        append([]pageBoxInfo(nil), source.boxCache...),
 		openActionCache: make([]int8, len(doc.Pages.Page)),
@@ -2152,6 +2275,26 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 				continue
 			}
 		}
+		if len(values) > 1 && values[1].Type() == platformTypeString {
+			if backend := values[1].String(); backend != "" && backend != e.currentSession.backend {
+				backends, backendErr := ofdgo.NewRenderBackends(backend)
+				if backendErr != nil {
+					return nativeFailure(backendErr)
+				}
+				if !reflect.DeepEqual(e.currentSession.Renderer.Backends(), backends) {
+					if err := e.waitRenders(ctx); err != nil {
+						return nativeFailure(err)
+					}
+					e.clearRenderIdle()
+					ofdgo.WithRenderBackends(backends)(e.currentSession.Renderer)
+					e.currentSession.clearBackendRenderers()
+					if e.currentEditor != nil {
+						e.syncEditorBackends(e.currentEditor, backends)
+					}
+				}
+				e.currentSession.backend = backend
+			}
+		}
 		var err error
 		worker, err = e.renderSession(ctx)
 		if err != nil {
@@ -2329,7 +2472,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 		}
 	}
 	deadline := time.Now().Add(32 * time.Millisecond)
-	for pending.next < pending.importer.PageCount() {
+	for {
 		if pending.foregroundWaiters.Load() > 0 {
 			if cancelSource != nil {
 				cancelSource()
@@ -2367,16 +2510,16 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 			cancelSource = e.bindSourceContext(pending, ctx)
 			continue
 		}
-		index := pending.next
-		if !pending.importer.Ready(index) {
-			if err := pending.importer.ConvertPage(ctx, index); err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					pending.retry.Store(true)
-				}
-				return nativeFailure(err)
+		done, err := pending.importer.Step(ctx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				pending.retry.Store(true)
 			}
+			return nativeFailure(err)
 		}
-		pending.next++
+		if done {
+			break
+		}
 		if time.Now().After(deadline) {
 			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 		}
@@ -2427,14 +2570,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 	readerOwned = false
 	e.currentSession.ctx = nil
 	e.currentSession.textCache.Clear()
-	if pending.lazyFontFS != nil {
-		if e.currentSession.fontFS != nil {
-			e.currentSession.Renderer.SetFontFS(e.currentSession.fontFS)
-		} else {
-			e.currentSession.Renderer.SetFontFS()
-		}
-		e.currentSession.clearBackendRenderers()
-	}
+	e.retainSourceFonts(pending)
 	if e.currentSession.Reader.Encryption().Encrypted {
 		e.currentSession.ownedEditor = editor
 		keepEditor = true
@@ -2562,8 +2698,11 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 			return nativeFailure(err)
 		}
 		fontWorker.ctx = ctx
-		done := fontWorker.scanFontInfoBatch()
+		done, scanErr := fontWorker.scanFontInfoBatch(ctx)
 		fontWorker.ctx = nil
+		if scanErr != nil {
+			return nativeFailure(scanErr)
+		}
 		if err := ctx.Err(); err != nil {
 			return nativeFailure(err)
 		}
@@ -2595,7 +2734,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 			case <-ctx.Done():
 				return nativeFailure(ctx.Err())
 			}
-			if !e.closedFlag.Load() && e.currentSession == session && session.editing && session.fontsRead && session.fontScanGen == scanGen {
+			if !e.closedFlag.Load() && e.currentSession == session && session.fontsRead && session.fontScanGen == scanGen {
 				if handoffScan, _ := ownedWorker.fontScan.Refresh(session.Renderer, nil); handoffScan != nil {
 					e.renderMu.Lock()
 					session.fontScan = handoffScan
@@ -2738,10 +2877,11 @@ func (e *NativeEngine) syncSessionState() {
 	e.detachedCompat = e.compatibility
 	e.detachedBatchKey = e.batchFontKey
 	e.detachedBatchFS = e.batchFontFS
+	e.detachedFontDirs = slices.Clone(e.fontDirs)
 	e.configMu.Unlock()
 }
 
-// runDetachedCall 绕开会话门控并发执行与当前文档会话无关的转换、打包和格式探测操作
+// runDetachedCall 绕开会话门控并发执行与当前文档会话无关的转换、打包、诊断和格式探测操作
 // 入参: ctx 取消Context, name 命令名, args 调用参数, emit 进度回调
 // 返回: map[string]any 执行结果
 func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
@@ -2756,6 +2896,7 @@ func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []
 	compat := e.detachedCompat
 	batchKey := e.detachedBatchKey
 	batchFS := e.detachedBatchFS
+	fontDirs := slices.Clone(e.detachedFontDirs)
 	e.saves.Add(1)
 	e.configMu.RUnlock()
 	e.ctxMu.Lock()
@@ -2777,13 +2918,15 @@ func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []
 		compatibility:  compat,
 		batchFontKey:   batchKey,
 		batchFontFS:    batchFS,
+		fontDirs:       fontDirs,
 	}
 	defer func() {
 		if operation.batchFontKey != "" && operation.batchFontKey != batchKey {
 			sharedBatchFonts.releaseOwner(operation, operation.batchFontKey)
 		}
 	}()
-	result, _ := e.execConcurrentOp(ctx, operation, name, nil, args, emit, true)
+	withOutput := name == "ofdgoConvertFile" || name == "ofdgoPackFiles"
+	result, _ := e.execConcurrentOp(ctx, operation, name, nil, args, emit, withOutput)
 	return result
 }
 
@@ -2816,13 +2959,29 @@ func (e *NativeEngine) runMatchFontFiles(ctx context.Context, filesArg any, font
 	return map[string]any{"ok": true, "data": nativePlain(matched)}
 }
 
-// runConcurrentPrintPDF 在引擎门控外流式导出已准备的打印布局，不阻塞阅读翻页
-// 入参: ctx 取消Context, args 调用参数, emit 进度回调, doc 打印文档快照, taskID 任务编号
-// 返回: map[string]any 导出结果
-func (e *NativeEngine) runConcurrentPrintPDF(ctx context.Context, args []any, emit func(any), doc *ofdgo.PrintDocument, taskID uint64) map[string]any {
+// runConcurrentPrintOp 在引擎门控外并发访问已准备的打印文档快照，避免打印导出与纸面渲染互相锁死引擎
+// 入参: ctx 取消Context, name 打印操作名, args 调用参数, emit 进度回调, doc 打印文档快照, taskID 任务编号
+// 返回: map[string]any 打印结果
+func (e *NativeEngine) runConcurrentPrintOp(ctx context.Context, name string, args []any, emit func(any), doc *ofdgo.PrintDocument, taskID uint64) map[string]any {
 	defer e.endReadTask(taskID, nil, nil, false)
 	operation := &businessEngine{printDocument: doc, ctx: ctx}
-	result, _ := e.execConcurrentOp(ctx, operation, "ofdgoPrintPDF", operation.printPDF, args, emit, true)
+	var fn func([]platformValue) (any, error)
+	withOutput := false
+	switch name {
+	case "ofdgoPrintPDF":
+		fn = operation.printPDF
+		withOutput = true
+	case "ofdgoPrintHTML":
+		fn = operation.printHTML
+		withOutput = true
+	case "ofdgoPrintSide":
+		fn = operation.printSide
+	case "ofdgoPrintSideImage":
+		fn = operation.printSideImage
+	default:
+		return nativeFailure(fmt.Errorf("unknown operation: %s", name))
+	}
+	result, _ := e.execConcurrentOp(ctx, operation, name, fn, args, emit, withOutput)
 	return result
 }
 

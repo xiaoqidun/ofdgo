@@ -192,6 +192,16 @@ func platformValueOf(v any) platformValue { return js.ValueOf(v) }
 // 返回: platformValue 空参数值
 func platformNull() platformValue { return js.Null() }
 
+// isArrayValue 判断浏览器参数是否为JS数组
+// 入参: v 浏览器参数值
+// 返回: bool 是否为数组
+func isArrayValue(v platformValue) bool {
+	if isNilValue(v) {
+		return false
+	}
+	return js.Global().Get("Array").Call("isArray", v).Bool()
+}
+
 // platformCopyBytes 复制浏览器字节
 // 入参: dst 目标切片, src 浏览器字节对象
 // 返回: int 复制字节数
@@ -260,13 +270,13 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 		callArgs = callArgs[:10]
 	}
 	if name == "ofdgoSaveSnapshot" {
-		snapshot, runtime, snapErr := slot.takeSaveSnapshot()
+		snapshot, runtime, lifeCtx, snapErr := slot.takeSaveSnapshot()
 		if snapErr != nil {
 			return nil, snapErr
 		}
 		return func() (any, error) {
 			defer func() { _ = snapshot.Close() }()
-			output := &businessEngine{runtime: runtime, ctx: context.Background()}
+			output := &businessEngine{runtime: runtime, ctx: lifeCtx}
 			if checkpoint.Type() == js.TypeFunction {
 				operation := output.newOutputContext(checkpoint)
 				defer operation.cancel()
@@ -379,7 +389,7 @@ func (e *businessEngine) loadConversionFont(load js.Value, name string) ([]byte,
 // 入参: value 浏览器值
 // 返回: []byte 二进制数据, error 错误信息
 func (e *businessEngine) bytesFromJS(value js.Value) ([]byte, error) {
-	if value.IsUndefined() || value.IsNull() {
+	if isNilValue(value) {
 		return nil, fmt.Errorf("missing binary data")
 	}
 	uint8Array := js.Global().Get("Uint8Array")
@@ -401,7 +411,7 @@ func (e *businessEngine) bytesFromJS(value js.Value) ([]byte, error) {
 // 入参: value 浏览器输入参数
 // 返回: *ofdgo.Input 文档输入源, error 读取错误
 func (e *businessEngine) inputFromValue(value platformValue) (*ofdgo.Input, error) {
-	if value.Type() == platformTypeObject && !value.IsNull() && value.Get("read").Type() == platformTypeFunction {
+	if value.Type() == platformTypeObject && !isNilValue(value) && value.Get("read").Type() == platformTypeFunction {
 		sizeVal := value.Get("size")
 		if sizeVal.Type() != platformTypeNumber {
 			return nil, fmt.Errorf("invalid input size")

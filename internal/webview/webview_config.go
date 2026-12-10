@@ -197,9 +197,17 @@ func (h *host) loadConfig() error {
 			}
 		}
 	}
+	var sysDark bool
+	sysReady := false
+	if cfg.Appearance.Theme != "light" && cfg.Appearance.Theme != "dark" {
+		sysDark = systemDark()
+		sysReady = true
+	}
 	h.configMu.Lock()
 	h.config = cfg
-	h.themeDark = resolveThemeDark(cfg.Appearance.Theme)
+	h.systemDark = sysDark
+	h.systemDarkReady = sysReady
+	h.themeDark = resolveThemeDarkWithSystem(cfg.Appearance.Theme, sysDark)
 	h.configMu.Unlock()
 	return nil
 }

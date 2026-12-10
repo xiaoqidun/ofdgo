@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"image"
 	"maps"
 	"path"
@@ -37,12 +38,14 @@ type EditorChanges struct {
 
 // editorChange 页面或对象操作及其修订标识
 type editorChange struct {
-	undo          func(*Editor)
-	redo          func(*Editor)
-	before        uint64
-	after         uint64
-	changes       EditorChanges
-	consumedFonts []string
+	undo           func(*Editor)
+	redo           func(*Editor)
+	before         uint64
+	after          uint64
+	changes        EditorChanges
+	consumedFonts  []string
+	afterRefs      []string
+	pruneResources func(map[string]bool)
 }
 
 // editorOriginChange 记录单次按页增量事务中发生变动的单个对象原文映射
@@ -386,7 +389,7 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	if e.ownedTx == pending {
 		e.ownedTx = before.transactionChanges
 	}
-	e.history, e.historyIndex, e.historyLimit = before.history, before.historyIndex, before.historyLimit
+	e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs = before.history, before.historyIndex, before.historyLimit, before.historyBaseRefs
 	if !sameBackend(e.backends.FontResources, before.backends.FontResources) {
 		e.clearFontResourceCache()
 	}
@@ -395,15 +398,23 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	e.backends, e.fontDirs, e.fontFS = before.backends, before.fontDirs, before.fontFS
 	e.SetRuntime(before.runtime)
 	e.fontSourcesCache = before.fontSourcesCache
-	if !e.sameFontCacheView(&before) || fontConfigChanged {
+	if changed && !changes.FontsChanged && e.transactionFontsChanged(&before, changes) {
+		changes.FontsChanged = true
+	}
+	if !e.sameDocument(&before) || fontConfigChanged {
 		e.fontRenderer, e.fontMetrics = nil, make(map[string]FontMetrics)
+	} else if !e.sameFontCacheView(&before) {
+		e.fontRenderer = nil
+		if changes.FontsChanged || !sameEditorSourceFonts(before.source, e.source) || !sameEditorFontResources(before.resources, e.resources) || !maps.Equal(before.fonts, e.fonts) || e.fontMetrics == nil {
+			e.fontMetrics = make(map[string]FontMetrics)
+		}
 	} else if e.fontMetrics == nil {
 		e.fontMetrics = make(map[string]FontMetrics)
 	}
+	if e.xmlRefCache == nil {
+		e.xmlRefCache = before.xmlRefCache
+	}
 	if changed {
-		if !changes.FontsChanged && e.transactionFontsChanged(&before, changes) {
-			changes.FontsChanged = true
-		}
 		e.serial, e.revision = before.serial, before.revision
 		e.recordTransactionConsumed(before, changes, pendingConsumed)
 	} else if changes.FontsChanged {
@@ -423,15 +434,38 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 func (e *Editor) SetHistoryLimit(limit int) {
 	e.historyLimit = max(0, limit)
 	if e.historyLimit == 0 {
+		var dropped []string
+		dropped = append(dropped, e.historyBaseRefs...)
+		for i := range e.history {
+			dropped = append(dropped, e.history[i].afterRefs...)
+		}
 		e.history = nil
 		e.historyIndex = 0
+		e.historyBaseRefs = nil
+		e.gcDroppedHistoryResources(dropped, nil, false)
+		return
+	}
+	if len(e.history) == 0 {
+		e.historyBaseRefs = e.referencedEditorResources()
 		return
 	}
 	if len(e.history) > e.historyLimit {
 		start := max(0, e.historyIndex-e.historyLimit)
 		end := min(len(e.history), start+e.historyLimit)
+		var dropped []string
+		if start > 0 {
+			dropped = append(dropped, e.historyBaseRefs...)
+			for i := 0; i < start-1; i++ {
+				dropped = append(dropped, e.history[i].afterRefs...)
+			}
+			e.historyBaseRefs = e.history[start-1].afterRefs
+		}
+		for i := end; i < len(e.history); i++ {
+			dropped = append(dropped, e.history[i].afterRefs...)
+		}
 		e.history = slices.Clone(e.history[start:end])
 		e.historyIndex -= start
+		e.gcDroppedHistoryResources(dropped, nil, false)
 	}
 }
 
@@ -537,13 +571,14 @@ func (e *Editor) transactionState() Editor {
 	next.structureRemaps = cloneStructureRemaps(e.structureRemaps)
 	next.outlines = slices.Clone(e.outlines)
 	next.pdfDestinations = e.pdfDestinations.clone()
-	next.previewPages = maps.Clone(e.previewPages)
+	next.previewPages = nil
 	next.pendingFonts = maps.Clone(e.pendingFonts)
 	next.pageScope = slices.Clone(e.pageScope)
 	next.fontMetrics = maps.Clone(e.fontMetrics)
 	next.objectIndices = nil
 	next.nameCache = nil
 	next.richIndex = nil
+	next.xmlRefCache = nil
 	next.source = cloneEditorSourceFields(e.source, true)
 	return next
 }
@@ -569,7 +604,7 @@ func (e *Editor) transactionStateSharedSource() Editor {
 	next.structureRemaps = cloneStructureRemaps(e.structureRemaps)
 	next.outlines = slices.Clone(e.outlines)
 	next.pdfDestinations = e.pdfDestinations.clone()
-	next.previewPages = maps.Clone(e.previewPages)
+	next.previewPages = nil
 	next.pendingFonts = maps.Clone(e.pendingFonts)
 	next.pageScope = slices.Clone(e.pageScope)
 	next.fontMetrics = maps.Clone(e.fontMetrics)
@@ -597,7 +632,8 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	if state.identityCounter == nil {
 		state.identityCounter = e.identityCounter
 	}
-	state.history, state.historyIndex, state.historyLimit = e.history, e.historyIndex, e.historyLimit
+	state.previewPages = nil
+	state.history, state.historyIndex, state.historyLimit, state.historyBaseRefs = e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs
 	state.serial = max(e.serial, state.serial)
 	if !sameBackend(state.backends.FontResources, e.backends.FontResources) {
 		state.clearFontResourceCache()
@@ -605,6 +641,7 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	state.backends, state.fontDirs, state.fontFS = e.backends, e.fontDirs, e.fontFS
 	state.SetRuntime(e.runtime)
 	state.fontSourcesCache = e.fontSourcesCache
+	state.xmlRefCache = e.xmlRefCache
 	state.validatedPaths = e.validatedPaths
 	state.encryption, state.encHold, state.output, state.OnWriteProgress = e.encryption, e.encHold, e.output, e.OnWriteProgress
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile
@@ -1006,23 +1043,16 @@ func (e *Editor) filterTailResourcesAcrossSnapshots(baseLen int, extraPromoted .
 	}
 }
 
-// rebindOrigins 将快照对象原文映射中指向原编辑器的引用重绑定到当前快照
-// 入参: from 原编辑器实例
-func (e *Editor) rebindOrigins(from *Editor) {
-	for id, origin := range e.origins {
-		if origin != nil && origin.editor == from {
-			copied := *origin
-			copied.editor = e
-			e.origins[id] = &copied
-		}
+// pinResource 标记调用方显式注册的资源，避免历史回收销毁调用方持有的资源标识
+// 入参: id 资源标识
+func (e *Editor) pinResource(id string) {
+	if id == "" {
+		return
 	}
-	if e.source != nil {
-		for id, origin := range e.source.origins {
-			if origin != nil && origin.editor == from {
-				copied := *origin
-				copied.editor = e
-				e.source.origins[id] = &copied
-			}
+	for i := len(e.resources) - 1; i >= 0; i-- {
+		if sameResourceID(e.resources[i].id(), id) {
+			e.resources[i].pinned = true
+			return
 		}
 	}
 }
@@ -1035,21 +1065,52 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 	}
 	if e.sameFontCacheView(source) {
 		prevLen := len(e.resources)
-		if len(source.resources) > prevLen {
-			added := source.resources[prevLen:]
-			e.resources = append(e.resources, added...)
-			if len(source.pendingFonts) != 0 {
-				for _, resource := range added {
-					if resource.font == nil {
-						continue
+		if len(source.resources) >= prevLen && (prevLen == 0 || sameResourceID(source.resources[prevLen-1].id(), e.resources[prevLen-1].id())) {
+			if len(source.resources) > prevLen {
+				added := source.resources[prevLen:]
+				e.resources = append(e.resources, added...)
+				if len(source.pendingFonts) != 0 {
+					for _, resource := range added {
+						if resource.font == nil {
+							continue
+						}
+						if resource.upgradedSource && source.pendingFonts[""] {
+							if e.pendingFonts == nil {
+								e.pendingFonts = make(map[string]bool)
+							}
+							e.pendingFonts[""] = true
+						}
+						if key := editorResourceID(resource.font.ID); key != "" && source.pendingFonts[key] {
+							if e.pendingFonts == nil {
+								e.pendingFonts = make(map[string]bool)
+							}
+							e.pendingFonts[key] = true
+						}
 					}
+				}
+			}
+		} else {
+			existing := make(map[string]bool, len(e.resources))
+			for _, res := range e.resources {
+				if key := editorResourceID(res.id()); key != "" {
+					existing[key] = true
+				}
+			}
+			for _, resource := range source.resources {
+				key := editorResourceID(resource.id())
+				if key == "" || existing[key] {
+					continue
+				}
+				e.resources = append(e.resources, resource)
+				existing[key] = true
+				if resource.font != nil && len(source.pendingFonts) != 0 {
 					if resource.upgradedSource && source.pendingFonts[""] {
 						if e.pendingFonts == nil {
 							e.pendingFonts = make(map[string]bool)
 						}
 						e.pendingFonts[""] = true
 					}
-					if key := editorResourceID(resource.font.ID); key != "" && source.pendingFonts[key] {
+					if source.pendingFonts[key] {
 						if e.pendingFonts == nil {
 							e.pendingFonts = make(map[string]bool)
 						}
@@ -1155,6 +1216,9 @@ func (e *Editor) recordTransaction(before Editor, changes ...EditorChanges) {
 // recordTransactionConsumed 记录事务快照并补齐事务内消费的待消费字体列表
 // 入参: before 修改前的文档状态, scope 事务变化范围, extraConsumed 事务内累积消费的字体规范键
 func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, extraConsumed []string) {
+	if e.historyLimit > 0 && len(e.history) == 0 && len(e.historyBaseRefs) == 0 && len(before.resources) != 0 {
+		e.historyBaseRefs = before.referencedEditorResources()
+	}
 	change := e.recordChangeScope(scope)
 	if e.sameDocument(&before) && (len(before.pendingFonts) != 0 || len(extraConsumed) != 0) {
 		appendConsumed := func(key string) {
@@ -1210,28 +1274,38 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 				beforePages[i], afterPages[i] = page, e.pages[index]
 			}
 			after := e.transactionStateSharedSource()
-			before.pages, after.pages, before.history, after.history = nil, nil, nil, nil
-			before.encryption, before.encHold, after.encryption, after.encHold = nil, nil, nil, nil
+			before.pages, after.pages, before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil, nil, nil
+			before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
+			beforeState, afterState := &before, &after
 			change.undo = func(e *Editor) {
-				after.retainDocumentResources(e)
-				e.restorePageTransaction(before, indexes, beforePages)
+				afterState.retainDocumentResources(e)
+				e.restorePageTransaction(*beforeState, indexes, beforePages)
 			}
 			change.redo = func(e *Editor) {
-				before.retainDocumentResources(e)
-				e.restorePageTransaction(after, indexes, afterPages)
+				beforeState.retainDocumentResources(e)
+				e.restorePageTransaction(*afterState, indexes, afterPages)
+			}
+			change.pruneResources = func(dead map[string]bool) {
+				pruneEditorStateResources(beforeState, dead)
+				pruneEditorStateResources(afterState, dead)
 			}
 			return
 		}
 		after := e.transactionSnapshotSharedSource()
-		before.history, after.history = nil, nil
-		before.encryption, before.encHold, after.encryption, after.encHold = nil, nil, nil, nil
+		before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil
+		before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
+		beforeState, afterState := &before, &after
 		change.undo = func(e *Editor) {
-			after.retainDocumentResources(e)
-			e.restoreTransaction(before)
+			afterState.retainDocumentResources(e)
+			e.restoreTransaction(*beforeState)
 		}
 		change.redo = func(e *Editor) {
-			before.retainDocumentResources(e)
-			e.restoreTransaction(after)
+			beforeState.retainDocumentResources(e)
+			e.restoreTransaction(*afterState)
+		}
+		change.pruneResources = func(dead map[string]bool) {
+			pruneEditorStateResources(beforeState, dead)
+			pruneEditorStateResources(afterState, dead)
 		}
 	}
 }
@@ -1640,15 +1714,254 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 	if e.historyLimit == 0 {
 		return nil
 	}
+	var dropped []string
+	if e.historyIndex < len(e.history) {
+		for i := e.historyIndex; i < len(e.history); i++ {
+			dropped = append(dropped, e.history[i].afterRefs...)
+		}
+	}
 	clear(e.history[e.historyIndex:])
 	e.history = e.history[:e.historyIndex]
 	if len(e.history) == e.historyLimit {
+		dropped = append(dropped, e.historyBaseRefs...)
+		e.historyBaseRefs = e.history[0].afterRefs
 		copy(e.history, e.history[1:])
+		e.history[len(e.history)-1] = editorChange{}
 		e.history = e.history[:len(e.history)-1]
 	}
+	change.afterRefs = e.referencedEditorResources()
 	e.history = append(e.history, change)
 	e.historyIndex = len(e.history)
+	if len(dropped) != 0 {
+		e.gcDroppedHistoryResources(dropped, change.afterRefs, true)
+	}
 	return &e.history[e.historyIndex-1]
+}
+
+// referencedEditorResources 收集当前文档页面与增量XML包文件直接或传递引用的已注册资源规范化标识
+// 返回: []string 规范化资源标识切片
+func (e *Editor) referencedEditorResources() []string {
+	if len(e.resources) == 0 {
+		return nil
+	}
+	registered := make(map[string]editorResource, len(e.resources))
+	for _, res := range e.resources {
+		if key := editorResourceID(res.id()); key != "" {
+			registered[key] = res
+		}
+	}
+	if len(registered) == 0 {
+		return nil
+	}
+	used := make(map[string]bool)
+	for i := range e.pages {
+		page := e.pages[i]
+		if isUnloadedSourcePage(page) {
+			continue
+		}
+		for _, layer := range page.Content.Layer {
+			if dp := editorResourceID(layer.DrawParam); dp != "" {
+				used[dp] = true
+			}
+			for _, obj := range layer.Objects {
+				collectObjectReferences(obj, used)
+			}
+		}
+	}
+	if e.source != nil && e.source.reader != nil && len(e.source.reader.files) != 0 {
+		if e.xmlRefCache == nil {
+			e.xmlRefCache = make(map[string]editorXMLRefEntry)
+		}
+		files := e.source.reader.files
+		if len(e.xmlRefCache) > len(files)*2+64 {
+			for name := range e.xmlRefCache {
+				if _, exists := files[name]; !exists {
+					delete(e.xmlRefCache, name)
+				}
+			}
+		}
+		for name, data := range files {
+			if len(data) == 0 || !strings.EqualFold(path.Ext(name), ".xml") {
+				continue
+			}
+			ptr := &data[0]
+			entry, cached := e.xmlRefCache[name]
+			if !cached || entry.ptr != ptr || entry.length != len(data) {
+				digest := sha256.Sum256(data)
+				if cached && entry.digest == digest {
+					entry.ptr, entry.length = ptr, len(data)
+					e.xmlRefCache[name] = entry
+				} else {
+					refs, err := editorResourceReferences(data)
+					if err != nil {
+						refs = nil
+					}
+					entry = editorXMLRefEntry{ptr: ptr, length: len(data), digest: digest, refs: refs}
+					e.xmlRefCache[name] = entry
+				}
+			}
+			for _, ref := range entry.refs {
+				used[ref] = true
+			}
+		}
+	}
+	normalizeResourceReferences(used)
+	active := make(map[string]bool)
+	var queue []string
+	for key := range used {
+		if _, ok := registered[key]; ok && !active[key] {
+			active[key] = true
+			queue = append(queue, key)
+		}
+	}
+	for len(queue) != 0 {
+		cur := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		for _, ref := range registered[cur].references {
+			rk := editorResourceID(ref)
+			if rk == "" {
+				rk = ref
+			}
+			if _, ok := registered[rk]; ok && !active[rk] {
+				active[rk] = true
+				queue = append(queue, rk)
+			}
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	return slices.Collect(maps.Keys(active))
+}
+
+// gcDroppedHistoryResources 回收仅被已截断或超限淘汰历史引用的内部大二进制资源并瘦身存活历史快照，不销毁显式注册资源
+// 入参: dropped 被丢弃历史状态曾引用的资源规范化标识列表, currentRefs 当前已计算的引用标识列表, hasCurrent 是否已提供currentRefs
+func (e *Editor) gcDroppedHistoryResources(dropped, currentRefs []string, hasCurrent bool) {
+	if len(dropped) == 0 || len(e.resources) == 0 {
+		return
+	}
+	candidates := make(map[string]bool, len(dropped))
+	for _, key := range dropped {
+		if key != "" {
+			candidates[key] = true
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	live := make(map[string]bool)
+	if !hasCurrent {
+		currentRefs = e.referencedEditorResources()
+	}
+	for _, key := range currentRefs {
+		live[key] = true
+	}
+	for _, key := range e.historyBaseRefs {
+		live[key] = true
+	}
+	for i := range e.history {
+		for _, key := range e.history[i].afterRefs {
+			live[key] = true
+		}
+	}
+	for _, id := range e.promoted {
+		if key := editorResourceID(id); key != "" {
+			live[key] = true
+		}
+	}
+	registered := make(map[string]editorResource, len(e.resources))
+	for _, res := range e.resources {
+		if key := editorResourceID(res.id()); key != "" {
+			registered[key] = res
+			if res.pinned {
+				live[key] = true
+			}
+		}
+	}
+	queue := slices.Collect(maps.Keys(live))
+	for len(queue) != 0 {
+		cur := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if res, ok := registered[cur]; ok {
+			for _, ref := range res.references {
+				rk := editorResourceID(ref)
+				if rk == "" {
+					rk = ref
+				}
+				if rk != "" && !live[rk] {
+					live[rk] = true
+					queue = append(queue, rk)
+				}
+			}
+		}
+	}
+	dead := make(map[string]bool)
+	for _, res := range e.resources {
+		if res.pinned || res.upgradedSource || (res.image == nil && res.font == nil && res.composite == "") {
+			continue
+		}
+		key := editorResourceID(res.id())
+		if key != "" && candidates[key] && !live[key] {
+			dead[key] = true
+		}
+	}
+	if len(dead) == 0 {
+		return
+	}
+	pruneEditorStateResources(e, dead)
+	for i := range e.history {
+		if e.history[i].pruneResources != nil {
+			e.history[i].pruneResources(dead)
+		}
+	}
+}
+
+// pruneEditorStateResources 从文档或历史状态中彻底摘除已确认死亡的内部大二进制资源及关联缓存
+// 入参: state 目标编辑状态指针, dead 规范化死亡资源标识集合
+func pruneEditorStateResources(state *Editor, dead map[string]bool) {
+	if len(dead) == 0 || len(state.resources) == 0 {
+		return
+	}
+	kept := make([]editorResource, 0, len(state.resources))
+	removedAny := false
+	removedFont := false
+	for _, res := range state.resources {
+		key := editorResourceID(res.id())
+		if key != "" && dead[key] {
+			removedAny = true
+			if res.font != nil {
+				removedFont = true
+			}
+			rawID := res.id()
+			delete(state.images, rawID)
+			delete(state.fonts, rawID)
+			delete(state.pendingFonts, rawID)
+			delete(state.fontMetrics, rawID)
+			if rawID != key {
+				delete(state.images, key)
+				delete(state.fonts, key)
+				delete(state.pendingFonts, key)
+				delete(state.fontMetrics, key)
+			}
+			continue
+		}
+		kept = append(kept, res)
+	}
+	if !removedAny {
+		return
+	}
+	state.resources = kept
+	if removedFont {
+		state.fontRenderer = nil
+	}
+	for k, id := range state.resourceID {
+		if dead[editorResourceID(id)] {
+			delete(state.resourceID, k)
+		}
+	}
+	if state.fontRegistration.id != "" && dead[editorResourceID(state.fontRegistration.id)] {
+		state.fontRegistration = editorFontRegistration{}
+	}
 }
 
 // recordPageAddition 记录新增或复制的页面

@@ -19,7 +19,9 @@ import (
 	"encoding/xml"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -67,11 +69,25 @@ func clipsContainedInBox(clips *Clips, objectCTM Matrix, before Box) bool {
 		if usesObj {
 			m = objectCTM.Multiply(m)
 		}
-		box := m.TransformBox(bounds)
-		if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) {
-			continue
+		inBefore := func(b Box) bool {
+			return finite(b.X) && finite(b.Y) && finite(b.W) && finite(b.H) && b.X >= -eps && b.Y >= -eps && b.X+b.W <= before.W+eps && b.Y+b.H <= before.H+eps
 		}
-		if box.X >= -eps && box.Y >= -eps && box.X+box.W <= before.W+eps && box.Y+box.H <= before.H+eps {
+		box := m.TransformBox(bounds)
+		if path.CTM != "" {
+			pathBox := m.Multiply(TranslationMatrix(bounds.X, bounds.Y)).Multiply(NewMatrix(path.CTM)).TransformBox(Box{W: bounds.W, H: bounds.H})
+			if !inBefore(pathBox) {
+				continue
+			}
+			x1 := math.Max(box.X, pathBox.X)
+			y1 := math.Max(box.Y, pathBox.Y)
+			x2 := math.Min(box.X+box.W, pathBox.X+pathBox.W)
+			y2 := math.Min(box.Y+box.H, pathBox.Y+pathBox.H)
+			if x2 <= x1 || y2 <= y1 {
+				continue
+			}
+			box = Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+		}
+		if inBefore(box) {
 			return true
 		}
 	}
@@ -99,10 +115,24 @@ func clipRectCorners(clip Clip, usesObj bool, objectCTM Matrix) ([4]Point, bool)
 	if usesObj {
 		m = objectCTM.Multiply(m)
 	}
-	raw := [4]Point{{X: bounds.X, Y: bounds.Y}, {X: bounds.X + bounds.W, Y: bounds.Y}, {X: bounds.X + bounds.W, Y: bounds.Y + bounds.H}, {X: bounds.X, Y: bounds.Y + bounds.H}}
+	pathCTM := NewMatrix(path.CTM)
+	localRaw := [4]Point{{0, 0}, {bounds.W, 0}, {bounds.W, bounds.H}, {0, bounds.H}}
+	if path.CTM != "" {
+		eps := math.Max(1e-4, 1e-5*math.Max(bounds.W, bounds.H))
+		var transformed [4]Point
+		for i, pt := range localRaw {
+			x, y := pathCTM.Transform(pt.X, pt.Y)
+			if !finite(x) || !finite(y) || x < -eps || y < -eps || x > bounds.W+eps || y > bounds.H+eps {
+				return [4]Point{}, false
+			}
+			transformed[i] = Point{X: x, Y: y}
+		}
+		localRaw = transformed
+	}
+	toObj := m.Multiply(TranslationMatrix(bounds.X, bounds.Y))
 	var out [4]Point
-	for i, pt := range raw {
-		x, y := m.Transform(pt.X, pt.Y)
+	for i, pt := range localRaw {
+		x, y := toObj.Transform(pt.X, pt.Y)
 		if !finite(x) || !finite(y) {
 			return [4]Point{}, false
 		}
@@ -923,13 +953,13 @@ func (e *Editor) transformObjects(page int, objects []GraphicObject, transform f
 // 入参: object 对象, matrix 页面变换
 // 返回: GraphicObject 变换后的对象, error 错误信息
 func (e *Editor) transformMatrix(object GraphicObject, matrix Matrix) (GraphicObject, error) {
-	return e.transformMatrixWithOrigin(object, matrix, true)
+	return e.transformMatrixWithOrigin(object, matrix, true, "")
 }
 
 // transformMatrixWithOrigin 按是否允许查询主页面来源执行对象矩阵变换，模板对象调用时禁用主页面来源查询
-// 入参: object 对象, matrix 页面变换, lookupOrigin 是否允许从主页面origins查找原文
+// 入参: object 对象, matrix 页面变换, lookupOrigin 是否允许从主页面origins查找原文, layerDrawParam 所在图层绘制参数标识
 // 返回: GraphicObject 变换后的对象, error 错误信息
-func (e *Editor) transformMatrixWithOrigin(object GraphicObject, matrix Matrix, lookupOrigin bool) (GraphicObject, error) {
+func (e *Editor) transformMatrixWithOrigin(object GraphicObject, matrix Matrix, lookupOrigin bool, layerDrawParam string) (GraphicObject, error) {
 	if object.Type == "CompositeObject" {
 		var unitExtent Box
 		if resource, err := e.compositeDefinition(object.CompositeObject.ResourceID); err == nil && resource.unit != nil && resource.unit.Width > 0 && resource.unit.Height > 0 {
@@ -954,8 +984,35 @@ func (e *Editor) transformMatrixWithOrigin(object GraphicObject, matrix Matrix, 
 	var origin *editorObjectOrigin
 	if lookupOrigin {
 		origin = e.objectOrigin(editorObjectID(object))
+		if layerDrawParam == "" {
+			layerDrawParam = e.objectLayerDrawParam(editorObjectID(object), origin)
+		}
 	}
-	return e.transformObjectResource(object, matrix, origin, renderer)
+	return e.transformObjectResource(object, matrix, origin, renderer, layerDrawParam)
+}
+
+// objectLayerDrawParam 查找页面对象所属图层的绘制参数标识，优先读取已加载页面再回退原文父图层
+// 入参: id 对象标识, origin 原文来源
+// 返回: string 图层绘制参数标识
+func (e *Editor) objectLayerDrawParam(id string, origin *editorObjectOrigin) string {
+	if id != "" {
+		for i := range e.pages {
+			if isUnloadedSourcePage(e.pages[i]) {
+				continue
+			}
+			if pos, ok := e.objectPositions(&e.pages[i])[id]; ok && pos.layer >= 0 && pos.layer < len(e.pages[i].Content.Layer) {
+				return e.pages[i].Content.Layer[pos.layer].DrawParam
+			}
+		}
+	}
+	if origin != nil && origin.node != nil {
+		for parent := origin.node.parent; parent != nil; parent = parent.parent {
+			if parent.name.Local == "Layer" {
+				return parent.attr("DrawParam")
+			}
+		}
+	}
+	return ""
 }
 
 // transformPagePatternShading 在整页旋转或裁剪时同步变换对象携带的页面坐标系底纹
@@ -1027,10 +1084,10 @@ func (e *Editor) objectImagesOnly(object GraphicObject, visiting map[string]bool
 	return true
 }
 
-// transformObjectResource 将需整体着色或带边框的对象封装为复合资源，保留边框、渐变、裁剪及动作
-// 入参: object 基本对象, matrix 变换, origin 原文来源，可为空, renderer 资源度量器
+// transformObjectResource 将需整体着色或带边框的对象封装为复合资源，透传图层线宽并保留段落排版状态
+// 入参: object 基本对象, matrix 变换, origin 原文来源，可为空, renderer 资源度量器, layerDrawParam 所在图层或容器绘制参数
 // 返回: GraphicObject 变换结果, error 错误信息
-func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, origin *editorObjectOrigin, renderer *Renderer) (GraphicObject, error) {
+func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, origin *editorObjectOrigin, renderer *Renderer, layerDrawParam string) (GraphicObject, error) {
 	if err := e.prepareSourceIDs(); err != nil {
 		return GraphicObject{}, err
 	}
@@ -1039,7 +1096,7 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 	if err != nil {
 		return GraphicObject{}, err
 	}
-	visible, err := renderer.ObjectBounds(object, "")
+	visible, err := renderer.ObjectBounds(object, layerDrawParam)
 	if err != nil {
 		return GraphicObject{}, err
 	}
@@ -1096,7 +1153,17 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 	if err != nil {
 		return GraphicObject{}, err
 	}
-	resource.states = map[string]editorCompositeState{childID: object.compositeState()}
+	state := object.compositeState()
+	if object.Type == "TextObject" && object.TextObject.layout != nil && !reflect.DeepEqual(state.layout, object.TextObject.layout) {
+		state.layout = cloneEditorData(object.TextObject.layout)
+		if originPt, originErr := e.textLayoutOrigin(*object.TextObject); originErr == nil {
+			state.origin = originPt
+		} else if len(object.TextObject.TextCode) > 0 {
+			y, _ := strconv.ParseFloat(object.TextObject.TextCode[0].Y, 64)
+			state.origin = [2]float64{0, y}
+		}
+	}
+	resource.states = map[string]editorCompositeState{childID: state}
 	e.resources = append(e.resources, resource)
 	object = GraphicObject{Type: "CompositeObject", CompositeObject: &CompositeObject{ID: origID, ResourceID: id, Boundary: editorBoxString(extent)}}
 	return transformEditorMatrixWithExtent(object, matrix, Box{W: extent.W, H: extent.H}), nil

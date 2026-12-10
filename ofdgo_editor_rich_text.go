@@ -1298,7 +1298,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 	docBuf.Write(fragment)
 	docBuf.WriteString("</RichText>")
 	tagData := docBuf.Bytes()
-	filePath := e.packageName("Tags/RichText.xml")
+	filePath := packageAvailableName(base.reader, nil, e.packageName("Tags/RichText.xml"))
 	attrs := ofdAttrs{}
 	attrs.add("TypeID", richTextTagType)
 	attrs.add("NameSpace", richTextNamespace)
@@ -1460,7 +1460,7 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 			if idxErr != nil {
 				return true, idxErr
 			}
-			name = e.packageName("Tags/RichText.xml")
+			name = packageAvailableName(e.source.reader, parts, e.packageName("Tags/RichText.xml"))
 			loc := entries[index].child("FileLoc")
 			if loc == nil {
 				return true, fmt.Errorf("custom tag requires FileLoc")
@@ -1599,7 +1599,7 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 			if idxErr != nil {
 				return idxErr
 			}
-			name = e.packageName("Tags/RichText.xml")
+			name = packageAvailableName(e.source.reader, parts, e.packageName("Tags/RichText.xml"))
 			loc := entries[entry.index].child("FileLoc")
 			if loc == nil {
 				return fmt.Errorf("custom tag requires FileLoc")

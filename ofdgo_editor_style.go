@@ -368,7 +368,11 @@ func (e *Editor) AddDrawParam(draw DrawParam) (string, error) {
 	if e.output != nil && e.output.ctx != nil {
 		ctx = e.output.ctx
 	}
-	return e.addDrawParam(ctx, draw)
+	id, err := e.addDrawParam(ctx, draw)
+	if err == nil {
+		e.pinResource(id)
+	}
+	return id, err
 }
 
 // StyleObjects 原子更新对象透明度及文字、路径的填充和描边样式

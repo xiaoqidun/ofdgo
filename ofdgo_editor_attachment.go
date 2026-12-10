@@ -127,7 +127,7 @@ func (e *Editor) AddAttachmentContext(ctx context.Context, name string, data []b
 	if maximum > maxUnitID {
 		return "", fmt.Errorf("MaxUnitID %d exceeds uint32 range", maximum)
 	}
-	file := e.packageName("Attachments/Attachment_" + id)
+	file := packageAvailableName(base.reader, nil, e.packageName("Attachments/Attachment_"+id))
 	attrs := ofdAttrs{}
 	attrs.add("ID", id)
 	attrs.add("Name", name)
@@ -188,7 +188,7 @@ func (e *Editor) AddAttachmentContext(ctx context.Context, name string, data []b
 			if err != nil {
 				return "", err
 			}
-			attName := e.packageName("Attachments.xml")
+			attName := packageAvailableName(base.reader, parts, e.packageName("Attachments.xml"))
 			parts[attName] = container
 			position := doc.close
 			if next := doc.child("Extensions"); next != nil {
@@ -280,7 +280,7 @@ func (e *Editor) ReplaceAttachmentContext(ctx context.Context, id string, data [
 		if maximum+1 > maxUnitID {
 			return nil, fmt.Errorf("MaxUnitID %d exceeds uint32 range", maximum+1)
 		}
-		file := e.packageName("Attachments/Attachment_" + formatUnitID(maximum+1))
+		file := packageAvailableName(e.source.reader, parts, e.packageName("Attachments/Attachment_"+formatUnitID(maximum+1)))
 		var location bytes.Buffer
 		if err := xml.EscapeText(&location, []byte("/"+file)); err != nil {
 			return nil, err

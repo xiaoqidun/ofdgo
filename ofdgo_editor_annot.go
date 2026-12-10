@@ -22,6 +22,7 @@ import (
 	"maps"
 	"math"
 	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -474,11 +475,10 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 				return err
 			}
 			path := ObjectPath{Annotation: id}
-			reader, _, _, members, err := edit.compositeScope(page, path)
+			reader, renderer, _, members, err := edit.compositeScope(page, path)
 			if err != nil {
 				return err
 			}
-			reader.Close()
 			bounds := matrix.TransformBox(box)
 			if len(members) > 0 {
 				var pts []Point
@@ -498,7 +498,16 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 					if m.object.Type == "CompositeObject" && m.ref != nil && m.ref.unit != nil && m.ref.unit.Width > 0 && m.ref.unit.Height > 0 {
 						unitExtent = Box{W: m.ref.unit.Width, H: m.ref.unit.Height}
 					}
-					tb, _ := tightTransformedBounds(m.object, mb, mCTM, matrix.Multiply(m.parent), unitExtent)
+					parentMat := matrix.Multiply(m.parent)
+					tb, _ := tightTransformedBounds(m.object, mb, mCTM, parentMat, unitExtent)
+					if m.object.Type == "PathObject" && m.object.PathObject != nil {
+						if pad := annotationPathStrokePad(renderer, m, parentMat.Multiply(mCTM)); pad > 0 {
+							tb.X -= pad
+							tb.Y -= pad
+							tb.W += 2 * pad
+							tb.H += 2 * pad
+						}
+					}
 					pts = append(pts, Point{tb.X, tb.Y}, Point{tb.X + tb.W, tb.Y + tb.H})
 				}
 				if allTight && len(pts) > 0 {
@@ -513,6 +522,7 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 					}
 				}
 			}
+			reader.Close()
 			if !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W < 0 || bounds.H < 0 {
 				return fmt.Errorf("annotation transform exceeds finite range")
 			}
@@ -634,6 +644,12 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 	parts := make(map[string][]byte)
 	var patches []editorXMLPatch
 	found := make(map[string]bool, len(ids))
+	retiredFiles := make(map[string]bool)
+	deletedAnnots := make(map[string]bool)
+	deletedRawAnnots := make(map[string]bool)
+	deletedRichIDs := make(map[string]bool)
+	hasRichIndex := len(e.richTextMetadataIndex().entries) > 0
+	pageEmptied := false
 	remaining := 0
 	pageID := editorResourceID(e.pages[index].ID)
 	for _, ref := range root.children {
@@ -660,6 +676,23 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		if err != nil {
 			return err
 		}
+		var skipRes map[string]bool
+		if hasRichIndex {
+			restoreScope := e.bindPageIndex(index)
+			skipRes = e.pageActiveCompositeResources(index, nil)
+			if skipRes == nil {
+				skipRes = make(map[string]bool)
+			}
+			for _, other := range page.children {
+				if !other.matchesOFD("Annot") || wanted[editorResourceID(other.attr("ID"))] {
+					continue
+				}
+				if app := other.child("Appearance"); app != nil {
+					e.collectActiveCompositeResourcesFromXML(app, skipRes, make(map[string]bool))
+				}
+			}
+			restoreScope()
+		}
 		var changes []editorXMLPatch
 		count := 0
 		for _, node := range page.children {
@@ -667,7 +700,8 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 				continue
 			}
 			count++
-			id := editorResourceID(node.attr("ID"))
+			rawID := node.attr("ID")
+			id := editorResourceID(rawID)
 			if !wanted[id] {
 				continue
 			}
@@ -681,6 +715,17 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 			}
 			if value == nil {
 				count--
+				deletedAnnots[id] = true
+				if rawID != "" {
+					deletedRawAnnots[rawID] = true
+				}
+				if hasRichIndex {
+					if app := node.child("Appearance"); app != nil {
+						restoreScope := e.bindPageIndex(index)
+						e.collectCompositeXMLIDs(app, deletedRichIDs, make(map[string]bool), skipRes)
+						restoreScope()
+					}
+				}
 			}
 			if !bytes.Equal(value, content[node.start:node.end]) {
 				changes = append(changes, editorXMLPatch{node.start, node.end, value})
@@ -703,8 +748,9 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		if count == 0 {
 			patches = append(patches, editorXMLPatch{ref.start, ref.end, nil})
 			remaining--
+			pageEmptied = true
 			if !sharedFile {
-				parts[file] = editorPatchXML(content, changes)
+				retiredFiles[file] = true
 			}
 			continue
 		}
@@ -722,8 +768,8 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		}
 	}
 	if len(patches) != 0 {
-		parts[name] = editorPatchXML(data, patches)
 		if remaining == 0 {
+			retiredFiles[name] = true
 			docName, err := editorPageLocation(reader, nil, "", "/"+reader.documentRoot)
 			if err != nil {
 				return err
@@ -740,16 +786,126 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 			if err != nil {
 				return err
 			}
+		} else {
+			parts[name] = editorPatchXML(data, patches)
 		}
 	}
 	if len(parts) == 0 {
 		return nil
 	}
-	base, err := e.annotationStructureSource(index, wanted)
-	if err != nil {
-		return err
+	commit := func(ed *Editor) error {
+		base, err := ed.annotationStructureSource(index, wanted)
+		if err != nil {
+			return err
+		}
+		next := *base
+		if len(retiredFiles) > 0 {
+			retired := maps.Clone(next.retiredAttachments)
+			if retired == nil {
+				retired = make(map[string]bool, len(retiredFiles))
+			}
+			maps.Copy(retired, retiredFiles)
+			next.retiredAttachments = retired
+		}
+		if len(deletedAnnots) > 0 && len(next.annotationStates) > 0 {
+			states := maps.Clone(next.annotationStates)
+			rawPageID := ed.pages[index].ID
+			for id := range deletedAnnots {
+				delete(states, rawPageID+"/"+id)
+				if pageID != rawPageID {
+					delete(states, pageID+"/"+id)
+				}
+			}
+			for rawID := range deletedRawAnnots {
+				if deletedAnnots[rawID] {
+					continue
+				}
+				delete(states, rawPageID+"/"+rawID)
+				if pageID != rawPageID {
+					delete(states, pageID+"/"+rawID)
+				}
+			}
+			next.annotationStates = states
+		}
+		if pageEmptied && next.annotationPages[ed.pages[index].ID] {
+			pages := maps.Clone(next.annotationPages)
+			delete(pages, ed.pages[index].ID)
+			next.annotationPages = pages
+		}
+		return ed.commitAnnotationParts(&next, parts)
 	}
-	return e.commitAnnotationParts(base, parts)
+	if len(deletedRichIDs) > 0 {
+		richIDs := slices.Collect(maps.Keys(deletedRichIDs))
+		return e.Transaction(func(ed *Editor) error {
+			if err := ed.cleanupRichTextMetadata(index, richIDs); err != nil {
+				return err
+			}
+			return commit(ed)
+		})
+	}
+	return commit(e)
+}
+
+// annotationPathStrokePad 计算注解外观中描边路径在变换后的外扩边距，避免强交集裁切粗描边
+// 入参: renderer 页面渲染器, m 注解成员节点, totalMat 路径到页面的复合变换矩阵
+// 返回: float64 描边外扩毫米值
+func annotationPathStrokePad(renderer *Renderer, m *editorCompositeNode, totalMat Matrix) float64 {
+	p := m.object.PathObject
+	if p == nil || (p.Stroke != nil && !*p.Stroke) {
+		return 0
+	}
+	var merged *DrawParam
+	if renderer != nil {
+		for _, id := range m.drawParams {
+			merged = renderer.drawParamDefaults(id, merged)
+		}
+		merged = renderer.drawParamDefaults(p.DrawParam, merged)
+	}
+	lw := defaultPathLineWidth
+	joinStyle, capStyle := p.Join, p.Cap
+	miterLimit := defaultMiterLimit
+	miterSet := false
+	if merged != nil {
+		if merged.LineWidthSet || merged.LineWidth > 0 {
+			lw = merged.LineWidth
+		}
+		if joinStyle == "" {
+			joinStyle = merged.Join
+		}
+		if capStyle == "" {
+			capStyle = merged.Cap
+		}
+		if merged.MiterLimitSet || merged.MiterLimit > 0 {
+			miterLimit, miterSet = merged.MiterLimit, true
+		}
+	}
+	if p.LineWidthSet || p.LineWidth > 0 {
+		lw = p.LineWidth
+	}
+	if p.MiterLimitSet || p.MiterLimit > 0 {
+		miterLimit, miterSet = p.MiterLimit, true
+	}
+	if lw <= 0 {
+		return 0
+	}
+	scale := math.Max(math.Hypot(totalMat.a, totalMat.b), math.Hypot(totalMat.c, totalMat.d))
+	if finite(scale) && scale > 0 {
+		lw *= scale
+	}
+	pad := lw * 0.5
+	if strings.EqualFold(capStyle, "Square") {
+		pad = math.Max(pad, lw*0.5*math.Sqrt2)
+	}
+	if joinStyle == "" || strings.EqualFold(joinStyle, "Miter") {
+		if !miterSet || !finite(miterLimit) || miterLimit < 1 {
+			miterLimit = defaultMiterLimit
+		}
+		pad = math.Max(pad, lw*0.5*miterLimit)
+	}
+	if !finite(pad) || pad <= 0 {
+		return 0
+	}
+	return pad
 }
 
 // clipAnnotationToBox 将部分越界注解的外观边界裁交至目标矩形并同步平移外观成员坐标

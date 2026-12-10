@@ -870,6 +870,7 @@ func (e *Editor) AddMedia(kind, format string, data []byte) (string, error) {
 	format = strings.ToUpper(strings.TrimSpace(format))
 	key := editorResourceKey{checksum: sha256.Sum256(data), index: -1, kind: kind + "/" + format}
 	if id, ok := e.resourceID[key]; ok {
+		e.pinResource(id)
 		return id, nil
 	}
 	if err := e.prepareSourceIDs(); err != nil {
@@ -880,7 +881,7 @@ func (e *Editor) AddMedia(kind, format string, data []byte) (string, error) {
 		return "", err
 	}
 	name := e.packageName("Res/Media/Media_" + id)
-	e.resources = append(e.resources, editorResource{name: name, data: bytes.Clone(data), image: &MultiMedia{ID: id, Type: kind, Format: format, MediaFile: "/" + name}})
+	e.resources = append(e.resources, editorResource{name: name, data: bytes.Clone(data), image: &MultiMedia{ID: id, Type: kind, Format: format, MediaFile: "/" + name}, pinned: true})
 	e.resourceID[key] = id
 	return id, nil
 }
@@ -927,6 +928,7 @@ func (e *Editor) CopyMedia(id string) (string, error) {
 	}
 	media.ID = mediaID
 	copy.image = &media
+	copy.pinned = true
 	e.resources = append(e.resources, copy)
 	return media.ID, nil
 }

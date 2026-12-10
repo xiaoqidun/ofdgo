@@ -565,6 +565,47 @@ func (r *Renderer) BindPageResources(page *PageContent) func() {
 	return r.bindPageResources(page)
 }
 
+// ResolvedDrawParam 查询当前绑定作用域内的有效绘制参数，自动合并Relative继承链且无XML重扫
+// 优先命中当前页面PageRes作用域，再回退文档DocumentRes与PublicRes内存表
+// 入参: id 绘制参数标识
+// 返回: *DrawParam 合并后的独立绘制参数副本, bool 是否命中
+func (r *Renderer) ResolvedDrawParam(id string) (*DrawParam, bool) {
+	if r == nil || id == "" {
+		return nil, false
+	}
+	if r.reader != nil {
+		if r.reader.doc == nil && r.reader.ofd != nil {
+			ctx := r.pageContext
+			if ctx == nil {
+				ctx = r.outputContext()
+			}
+			_, _ = r.reader.docStructureContext(ctx)
+		}
+		if r.reader.drawParamCache != nil {
+			if r.hasBaseScope {
+				if r.scopedDrawParams == nil || len(r.scopedDrawParams) == 0 && len(r.reader.drawParamCache) != 0 {
+					r.scopedDrawParams = r.reader.drawParamCache
+					r.drawParams = r.mergeScopedDrawParams(r.scopedDrawParams, r.pageResources)
+				}
+			} else if r.drawParams == nil || len(r.drawParams) == 0 && len(r.reader.drawParamCache) != 0 {
+				r.drawParams = r.reader.drawParamCache
+			}
+		}
+	}
+	dp := r.getDrawParam(id, nil)
+	if dp == nil {
+		return nil, false
+	}
+	cloned := cloneDrawParamPtr(dp)
+	if raw, ok := resourceValue(r.drawParams, id); ok && raw != nil && raw.ID != "" {
+		cloned.ID = raw.ID
+	} else {
+		cloned.ID = id
+	}
+	cloned.Relative = ""
+	return cloned, true
+}
+
 // bindPageResources 解析并绑定当前页面的局部资源作用域，返回恢复闭包
 // 入参: page 页面内容
 // 返回: func() 恢复之前的作用域状态

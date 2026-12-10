@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"math"
 )
@@ -185,52 +186,6 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 		}
 	}
 	rawObject := cloneEditorData(object)
-	preview := e.transactionSnapshot()
-	preview.SetHistoryLimit(0)
-	preview.transactionChanges = nil
-	preview.rebindOrigins(e)
-	if object.origin != nil && object.origin.editor == e {
-		copied := *object.origin
-		copied.editor = &preview
-		object.origin = &copied
-	}
-	id, err := preview.AddObject(indexes[0], object)
-	if err != nil {
-		return nil, err
-	}
-	object, err = preview.Object(indexes[0], id)
-	if err != nil {
-		return nil, err
-	}
-	reader, err := preview.readerContext(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	doc, err := reader.docStructureContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	page0, err := reader.PageContentByIndexContext(ctx, indexes[0])
-	if err != nil {
-		return nil, err
-	}
-	renderer := e.newRenderer(reader)
-	unbindRenderer := renderer.bindPageResources(page0)
-	measured := cloneEditorData(object)
-	if measured.Type == "TextObject" {
-		measured.TextObject.Alpha = nil
-	} else {
-		measured.ImageObject.Alpha = nil
-	}
-	bounds, err := renderer.ObjectBounds(measured, "")
-	unbindRenderer()
-	if err != nil {
-		return nil, err
-	}
-	if !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W <= 0 || bounds.H <= 0 {
-		return nil, fmt.Errorf("watermark has no visible content")
-	}
 	var ids []string
 	err = e.Transaction(func(edit *Editor) error {
 		restoreSrc := edit.bindParsedScope(srcScope)
@@ -240,22 +195,51 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 		if prepErr != nil {
 			return prepErr
 		}
+		measureReader, closeMeasure, readerErr := edit.watermarkMeasureReader(ctx, baseObject)
+		if readerErr != nil {
+			return readerErr
+		}
+		if closeMeasure {
+			defer measureReader.Close()
+		}
+		renderer := edit.newRenderer(measureReader)
+		unbindRenderer := renderer.bindParsedResources(srcScope)
+		measured := cloneEditorData(baseObject)
+		if measured.Type == "TextObject" {
+			measured.TextObject.Alpha = nil
+		} else {
+			measured.ImageObject.Alpha = nil
+		}
+		bounds, boundsErr := renderer.ObjectBoundsContext(ctx, measured, "")
+		unbindRenderer()
+		if boundsErr != nil {
+			return boundsErr
+		}
+		if !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W <= 0 || bounds.H <= 0 {
+			return fmt.Errorf("watermark has no visible content")
+		}
 		items := make([][]byte, 0, len(indexes))
 		ids = make([]string, 0, len(indexes))
-		if len(indexes) >= 32 {
-			selected := make([]Page, len(indexes))
-			for i, index := range indexes {
-				selected[i] = doc.Pages.Page[index]
+		if edit.source != nil && len(indexes) >= 32 {
+			selected := make([]Page, 0, len(indexes))
+			for _, index := range indexes {
+				if isUnloadedSourcePage(edit.pages[index]) {
+					if src := edit.source.pages[edit.pages[index].ID]; src != nil {
+						selected = append(selected, src.ref)
+					}
+				}
 			}
-			if err := reader.preloadPageHeadersContext(ctx, selected); err != nil {
-				return err
+			if len(selected) > 0 {
+				if err := edit.source.reader.preloadPageHeadersContext(ctx, selected); err != nil {
+					return err
+				}
 			}
 		}
 		for _, index := range indexes {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			dstScope, area, err := edit.watermarkPageMeta(ctx, index, reader, doc.Pages.Page[index])
+			dstScope, area, err := edit.watermarkPageMeta(ctx, index)
 			if err != nil {
 				return err
 			}
@@ -296,8 +280,162 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 	return ids, nil
 }
 
+// watermarkMeasureReader 构造用于测量单个水印尺寸的最小资源阅读器，避免整文档快照与全页序列化
+// 入参: ctx 取消Context, baseObject 待测量的水印基准对象
+// 返回: *Reader 最小资源阅读器, bool 调用方是否需关闭, error 读取错误
+func (e *Editor) watermarkMeasureReader(ctx context.Context, baseObject GraphicObject) (*Reader, bool, error) {
+	if e.source != nil && e.source.reader != nil {
+		if _, err := e.source.reader.docStructureContext(ctx); err != nil {
+			return nil, false, err
+		}
+		if len(e.resources) == 0 {
+			return e.source.reader, false, nil
+		}
+		r := cloneEditorReader(e.source.reader)
+		if r.files == nil {
+			r.files = make(map[string][]byte, len(e.resources))
+		}
+		if r.fileNames == nil {
+			r.fileNames = make(map[string]bool, len(e.resources))
+		}
+		for _, res := range e.resources {
+			name := cleanPackagePath(res.name)
+			if name == "." {
+				name = ""
+			}
+			if name != "" && len(res.data) != 0 {
+				r.files[name] = res.data
+				r.fileNames[name] = true
+			}
+			if res.font != nil {
+				f := *res.font
+				if r.fontCache == nil {
+					r.fontCache = make(map[string]*Font)
+				}
+				r.fontCache[f.ID] = &f
+				if r.docFonts != nil {
+					r.docFonts.put(f.ID, &f)
+				}
+				delete(r.fontFaces, f.ID)
+				if f.FontFile != "" {
+					if fontPath := cleanPackagePath(r.ResPath(f.FontFile)); fontPath != "" && fontPath != "." {
+						delete(r.fontFaces, fontPath)
+					}
+				}
+				if name != "" {
+					delete(r.fontFaces, name)
+					if r.resMap == nil {
+						r.resMap = make(map[string]string)
+					}
+					r.resMap[f.ID] = name
+					if r.docResPaths != nil {
+						r.docResPaths.put(f.ID, name)
+					}
+				}
+			}
+			if res.image != nil {
+				m := *res.image
+				if r.mediaCache == nil {
+					r.mediaCache = make(map[string]MultiMedia)
+				}
+				r.mediaCache[m.ID] = m
+				if r.docMedias != nil {
+					r.docMedias.put(m.ID, m)
+				}
+				if name != "" {
+					if r.resMap == nil {
+						r.resMap = make(map[string]string)
+					}
+					r.resMap[m.ID] = name
+					if r.docResPaths != nil {
+						r.docResPaths.put(m.ID, name)
+					}
+				}
+			}
+			if res.space != nil {
+				cs := *res.space
+				if r.colorSpaceCache == nil {
+					r.colorSpaceCache = make(map[string]*ColorSpace)
+				}
+				r.colorSpaceCache[cs.ID] = &cs
+				if r.docColorSpaces != nil {
+					r.docColorSpaces.put(cs.ID, &cs)
+				}
+			}
+			if res.draw != nil {
+				dp := *res.draw
+				if r.drawParamCache == nil {
+					r.drawParamCache = make(map[string]*DrawParam)
+				}
+				r.drawParamCache[dp.ID] = &dp
+				if r.docDrawParams != nil {
+					r.docDrawParams.put(dp.ID, &dp)
+				}
+			}
+			if res.composite != "" && len(res.data) != 0 {
+				var parsed Res
+				if xml.Unmarshal(res.data, &parsed) == nil {
+					for i := range parsed.CompositeGraphicUnits.CompositeGraphicUnit {
+						unit := parsed.CompositeGraphicUnits.CompositeGraphicUnit[i]
+						if r.compositeGraphicUnitCache == nil {
+							r.compositeGraphicUnitCache = make(map[string]*CompositeGraphicUnit)
+						}
+						r.compositeGraphicUnitCache[unit.ID] = &unit
+						if r.docComposites != nil {
+							r.docComposites.put(unit.ID, &unit)
+						}
+					}
+				}
+			}
+		}
+		return r, true, nil
+	}
+	mini := Editor{
+		Info:          e.Info,
+		resources:     e.resources,
+		fonts:         e.fonts,
+		images:        e.images,
+		maxID:         e.maxID,
+		runtime:       e.runtime,
+		compatibility: e.compatibility,
+	}
+	sample := cloneEditorData(baseObject)
+	sampleID, err := mini.nextID()
+	if err != nil {
+		return nil, false, err
+	}
+	layerID, err := mini.nextID()
+	if err != nil {
+		return nil, false, err
+	}
+	pageID, err := mini.nextID()
+	if err != nil {
+		return nil, false, err
+	}
+	switch sample.Type {
+	case "TextObject":
+		sample.TextObject.ID = sampleID
+	case "ImageObject":
+		sample.ImageObject.ID = sampleID
+	case "PathObject":
+		sample.PathObject.ID = sampleID
+	case "CompositeObject":
+		sample.CompositeObject.ID = sampleID
+	}
+	mini.pages = []PageContent{{
+		ID:      pageID,
+		Area:    PageArea{PhysicalBox: "0 0 210 297"},
+		Content: Content{Layer: []Layer{{ID: layerID, Type: "Body", Objects: []GraphicObject{sample}}}},
+	}}
+	r, err := mini.readerContext(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	return r, true, nil
+}
+
 // watermarkPageScope 仅读取单页页头资源作用域，避免全量解析页面正文图元
-// 入参: ctx 取消上下文, index 页面索引
+// 入参: ctx 取消Context, index 页面索引
 // 返回: []*parsedRes 页面局部资源作用域, error 读取或取消错误
 func (e *Editor) watermarkPageScope(ctx context.Context, index int) ([]*parsedRes, error) {
 	if err := ctx.Err(); err != nil {
@@ -321,20 +459,47 @@ func (e *Editor) watermarkPageScope(ctx context.Context, index int) ([]*parsedRe
 	return nil, nil
 }
 
-// watermarkPageMeta 按轻量页头一次获取水印目标页的资源作用域与页面尺寸，不解析正文图元DOM
-// 入参: ctx 取消上下文, index 页面索引, reader 预览阅读器, pageRef 预览页面引用
+// watermarkPageMeta 按内存页面或轻量页头获取水印目标页的资源作用域与页面尺寸，不解析未加载正文图元
+// 入参: ctx 取消Context, index 页面索引
 // 返回: []*parsedRes 页面局部资源作用域, PageArea 页面尺寸, error 读取或取消错误
-func (e *Editor) watermarkPageMeta(ctx context.Context, index int, reader *Reader, pageRef Page) ([]*parsedRes, PageArea, error) {
+func (e *Editor) watermarkPageMeta(ctx context.Context, index int) ([]*parsedRes, PageArea, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, PageArea{}, err
 	}
-	scope := e.pageLocalScope(index)
-	header, err := reader.readPageHeaderContext(ctx, pageRef)
+	if e.source == nil || e.source.fromNew && e.source.pages[e.pages[index].ID] == nil {
+		area := e.pages[index].Area
+		if area == (PageArea{}) && len(e.pages) > 0 {
+			area = e.pages[0].Area
+		}
+		return e.pageLocalScope(index), area, nil
+	}
+	reader := e.source.reader
+	if !isUnloadedSourcePage(e.pages[index]) {
+		scope := e.pageLocalScope(index)
+		area, err := reader.resolvePageAreaContext(ctx, e.pages[index].Area, e.pages[index].Template)
+		if err != nil {
+			return nil, PageArea{}, err
+		}
+		return scope, area, nil
+	}
+	source := e.source.pages[e.pages[index].ID]
+	if source == nil {
+		area, err := reader.resolvePageAreaContext(ctx, e.pages[index].Area, e.pages[index].Template)
+		if err != nil {
+			return nil, PageArea{}, err
+		}
+		if area == (PageArea{}) && len(e.pages) > 0 {
+			area = e.pages[0].Area
+		}
+		return nil, area, nil
+	}
+	header, err := reader.readPageHeaderContext(ctx, source.ref)
 	if err != nil {
 		return nil, PageArea{}, err
 	}
-	if len(scope) == 0 && len(header.PageRes) != 0 {
-		scope, err = reader.collectPageResourcesContext(ctx, reader.ResPath(pageRef.BaseLoc), &header)
+	var scope []*parsedRes
+	if len(header.PageRes) != 0 {
+		scope, err = reader.collectPageResourcesContext(ctx, reader.ResPath(source.ref.BaseLoc), &header)
 		if err != nil {
 			return nil, PageArea{}, err
 		}

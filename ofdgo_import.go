@@ -85,6 +85,11 @@ type pdfDestinationSession interface {
 	PDFDestination(ctx context.Context, index int, dest Dest) (PDFDestinationTarget, bool, error)
 }
 
+// steppableImportSession 定义支持按步分片推进渐进导入的内部会话扩展
+type steppableImportSession interface {
+	Step(ctx context.Context) (bool, error)
+}
+
 // Importer 统一按页渐进导入PDF、XPS或OpenXPS文档，实例需串行使用，输入源由调用方持有至Close
 // 页面阅读快照独立于后续转换，Finish完成全部页面与全局结构后交付独立编辑文档
 // 转换失败后可用Reset重建，输入及回调在会话存续期间须保持有效
@@ -289,6 +294,44 @@ func (m *Importer) Reset(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	return m.session.Reset(ctx)
+}
+
+// Step 渐进推进单步转换工作（单页或多文档子文档分片），返回true表示已就绪可快速Finish
+// 入参: ctx 取消Context
+// 返回: bool 全部转换与多文档合并是否均已就绪, error 转换或取消错误
+func (m *Importer) Step(ctx context.Context) (bool, error) {
+	if m == nil || m.session == nil {
+		return false, fmt.Errorf("import session is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if steppable, ok := m.session.(steppableImportSession); ok {
+		return steppable.Step(ctx)
+	}
+	total := m.session.PageCount()
+	next := -1
+	for i := 0; i < total; i++ {
+		if !m.session.Ready(i) {
+			next = i
+			break
+		}
+	}
+	if next < 0 {
+		return true, nil
+	}
+	if err := m.session.ConvertPage(ctx, next); err != nil {
+		return false, err
+	}
+	for i := next + 1; i < total; i++ {
+		if !m.session.Ready(i) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Finish 转换剩余页面并补全全局结构，返回独立编辑文档与导入报告

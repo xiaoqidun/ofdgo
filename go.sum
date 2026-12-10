@@ -10,8 +10,8 @@ github.com/go-text/typesetting-utils v0.0.0-20260419141703-4ffe8874dabc h1:8FGo2
 github.com/go-text/typesetting-utils v0.0.0-20260419141703-4ffe8874dabc/go.mod h1:3/62I4La/HBRX9TcTpBj4eipLiwzf+vhI+7whTc9V7o=
 github.com/xiaoqidun/gfxgo v1.0.6 h1:cV1cP/a84m39/q8YJ3ZSW1UHWb2+oIqALEQBStbLBhc=
 github.com/xiaoqidun/gfxgo v1.0.6/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
-github.com/xiaoqidun/guigo v1.1.2 h1:MQgWKEs+wvxTZZVh373hCVt1qm0qiZJ8ugmDmefBHZk=
-github.com/xiaoqidun/guigo v1.1.2/go.mod h1:Pf/CuImvgiXBeLFASUPn9+zrd0Zme8HmlEMbQ30Oqn0=
+github.com/xiaoqidun/guigo v1.1.3 h1:d0AWh2bxG2c66y80REmpuCCWJyERdR709XJabjkOKMM=
+github.com/xiaoqidun/guigo v1.1.3/go.mod h1:Pf/CuImvgiXBeLFASUPn9+zrd0Zme8HmlEMbQ30Oqn0=
 github.com/xiaoqidun/j2kgo v1.0.11 h1:Qsl9zPRQERS1d+0umZepkMVreMGR2SmBTdBfNpHLzJI=
 github.com/xiaoqidun/j2kgo v1.0.11/go.mod h1:DCwAfuDzCDYqUiAlZ7BDwigTjaXw7o9L1FtEma/D1aA=
 github.com/xiaoqidun/jbig2 v1.2.0 h1:ceJfDMbAQc2JcV2rAQOuYq3RnTUu3KNm1lqzlYCr+YM=

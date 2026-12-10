@@ -664,45 +664,7 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 	if err := scan.apply(ctx, parts); err != nil {
 		return err
 	}
-	previous := e.transactionSnapshot()
-	if err := e.commitResourceSnapshot(ctx, reader); err != nil {
-		return err
-	}
-	prevMap := make(map[string]int, len(previous.pages))
-	for idx, p := range previous.pages {
-		prevMap[p.ID] = idx
-	}
-	for i := range e.pages {
-		oldIndex, exists := prevMap[e.pages[i].ID]
-		if !exists || len(previous.pages[oldIndex].Content.Layer) == 0 {
-			continue
-		}
-		states := make(map[string]GraphicObject)
-		for _, layer := range previous.pages[oldIndex].Content.Layer {
-			for _, object := range layer.Objects {
-				states[editorObjectID(object)] = object
-			}
-		}
-		page, err := e.page(i)
-		if err != nil {
-			return err
-		}
-		for j := range page.Content.Layer {
-			for k := range page.Content.Layer[j].Objects {
-				object := &page.Content.Layer[j].Objects[k]
-				if old, ok := states[editorObjectID(*object)]; ok {
-					object.setCompositeState(old.compositeState())
-					if object.Type == "TextObject" && old.Type == "TextObject" {
-						object.TextObject.layout = old.TextObject.layout
-					}
-					if object.Type == "CompositeObject" && old.Type == "CompositeObject" {
-						object.CompositeObject.states = old.CompositeObject.states
-					}
-				}
-			}
-		}
-	}
-	return nil
+	return e.commitResourceSnapshot(ctx, reader)
 }
 
 // canCommitLayerPartsIncremental 判断图层与模板改动是否可走增量提交而不重建全文档页面索引

@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -74,6 +75,7 @@ type Editor struct {
 	history             []editorChange
 	historyIndex        int
 	historyLimit        int
+	historyBaseRefs     []string
 	revision            uint64
 	serial              uint64
 	source              *editorSource
@@ -107,6 +109,15 @@ type Editor struct {
 	pruneComposites     bool
 	sourceFontIndex     *editorSourceFontIndex
 	sourceEpoch         uint64
+	xmlRefCache         map[string]editorXMLRefEntry
+}
+
+// editorXMLRefEntry 缓存包内静态XML文件的资源引用解析结果
+type editorXMLRefEntry struct {
+	ptr    *byte
+	length int
+	digest [32]byte
+	refs   []string
 }
 
 // editorResource 文档内嵌资源
@@ -127,6 +138,7 @@ type editorResource struct {
 	draw           *DrawParam
 	drawSource     string
 	upgradedSource bool
+	pinned         bool
 }
 
 // editorResourceKey 资源内容和字体集合索引
@@ -982,7 +994,11 @@ func (e *Editor) AddImage(data []byte) (string, error) {
 // 入参: ctx 取消Context, data 图片数据
 // 返回: string 图片资源标识, error 注册或取消错误
 func (e *Editor) AddImageContext(ctx context.Context, data []byte) (string, error) {
-	return e.addDecodedImageContext(ctx, data, nil)
+	id, err := e.addDecodedImageContext(ctx, data, nil)
+	if err == nil {
+		e.pinResource(id)
+	}
+	return id, err
 }
 
 // ImageSize 获取图片资源的像素尺寸，优先复用注册结果，不解码像素
@@ -1755,6 +1771,11 @@ func (e *Editor) prepareText(obj *TextObject) error {
 		}
 	}
 	obj.TextCode = append([]TextCode(nil), obj.TextCode...)
+	var transforms []CGTransform
+	if len(obj.CGTransform) != 0 {
+		transforms = slices.Clone(obj.CGTransform)
+		slices.SortStableFunc(transforms, func(a, b CGTransform) int { return cmp.Compare(a.CodePosition, b.CodePosition) })
+	}
 	var missing []rune
 	position, transform := 0, 0
 	x, y := "", ""
@@ -1777,10 +1798,10 @@ func (e *Editor) prepareText(obj *TextObject) error {
 		code.X, code.Y = x, y
 		runes := textCodeRunes(code.Value)
 		for _, char := range runes {
-			for transform < len(obj.CGTransform) && position >= obj.CGTransform[transform].CodePosition+obj.CGTransform[transform].CodeCount {
+			for transform < len(transforms) && position >= transforms[transform].CodePosition+transforms[transform].CodeCount {
 				transform++
 			}
-			mapped := transform < len(obj.CGTransform) && position >= obj.CGTransform[transform].CodePosition
+			mapped := transform < len(transforms) && position >= transforms[transform].CodePosition
 			if !external && !mapped && sfnt.GlyphIndex(char) == 0 {
 				missing = append(missing, char)
 			}

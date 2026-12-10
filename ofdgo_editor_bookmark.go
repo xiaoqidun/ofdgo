@@ -327,6 +327,9 @@ func editorBookmarkReferences(reader *Reader, name string, next *Bookmark) (map[
 // 入参: data 结构原文；file 错误上下文中的文件名；name 原名称；next 新定义，nil表示检查删除
 // 返回: []byte 修改后的原文；error 解析、属性编码或被引用错误
 func editorBookmarkReferenceXML(data []byte, file, name string, next *Bookmark) ([]byte, error) {
+	if !bytes.Contains(data, []byte("Bookmark")) {
+		return data, nil
+	}
 	root, err := parseEditorXML(data)
 	if err != nil {
 		return nil, err
@@ -481,21 +484,37 @@ func (e *Editor) editBookmark(name string, next *Bookmark, add bool) error {
 			}
 		}
 		parts := make(map[string][]byte)
+		var pending map[string][]byte
+		hasPending := len(e.resources) != 0 || e.outlines != nil || len(e.removedPages) != 0
+		if !hasPending {
+			for i := range e.pages {
+				if !e.originalPage(i) {
+					hasPending = true
+					break
+				}
+			}
+		}
 		if rename || next == nil {
 			ctx := context.Background()
 			if e.output != nil {
 				ctx = e.output.ctx
 			}
-			pending, _, err := e.sourceParts(ctx, nil, nil, false, false)
-			if err != nil {
-				return err
+			scanReader := base.reader
+			if hasPending {
+				pending, _, err = e.sourceParts(ctx, nil, nil, false, false)
+				if err != nil {
+					return err
+				}
+				if len(pending) != 0 {
+					cloned := cloneEditorReader(base.reader)
+					if cloned.files == nil {
+						cloned.files = make(map[string][]byte)
+					}
+					maps.Copy(cloned.files, pending)
+					scanReader = cloned
+				}
 			}
-			reader := cloneEditorReader(base.reader)
-			if reader.files == nil {
-				reader.files = make(map[string][]byte)
-			}
-			maps.Copy(reader.files, pending)
-			parts, err = editorBookmarkReferences(reader, name, next)
+			parts, err = editorBookmarkReferences(scanReader, name, next)
 			if err != nil {
 				return err
 			}
@@ -512,17 +531,52 @@ func (e *Editor) editBookmark(name string, next *Bookmark, add bool) error {
 					e.resources[i].vectorKey = [32]byte{}
 				}
 			}
-			if rename {
-				maps.Copy(pending, parts)
-				parts = pending
-			}
 		}
 		entry := base.reader.documentRoot
+		needsSnapshot := false
+		if rename && len(parts) > 0 {
+			for file := range parts {
+				if _, inPending := pending[file]; inPending || !base.reader.hasPackageFile(file) {
+					needsSnapshot = true
+					break
+				}
+			}
+			if !needsSnapshot && e.outlines != nil {
+				if _, touched := parts[entry]; touched {
+					needsSnapshot = true
+				}
+			}
+			if !needsSnapshot {
+				for i := range e.pages {
+					if isUnloadedSourcePage(e.pages[i]) {
+						continue
+					}
+					if srcPage := base.pages[e.pages[i].ID]; srcPage != nil {
+						pagePath := base.reader.resolvePackagePath(base.reader.ResPath(srcPage.ref.BaseLoc))
+						if _, touched := parts[pagePath]; touched {
+							needsSnapshot = true
+							break
+						}
+					}
+				}
+			}
+		}
 		data, ok := parts[entry]
 		if !ok {
-			data, err = base.reader.readFile(entry)
-			if err != nil {
-				return err
+			if needsSnapshot {
+				if pData, pOK := pending[entry]; pOK {
+					data = pData
+				} else {
+					data, err = base.reader.readFile(entry)
+					if err != nil {
+						return err
+					}
+				}
+			} else {
+				data, err = base.reader.readFile(entry)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		updated, err := editorBookmarkDefinition(data, name, next, add, e.validBookmarkPages())
@@ -533,8 +587,12 @@ func (e *Editor) editBookmark(name string, next *Bookmark, add bool) error {
 			return nil
 		}
 		parts[entry] = updated
-		if !rename {
+		if !needsSnapshot {
 			return e.commitBookmarkParts(base, parts)
+		}
+		if len(pending) != 0 {
+			maps.Copy(pending, parts)
+			parts = pending
 		}
 		working := &Editor{}
 		if err := working.commitBookmarkParts(base, parts); err != nil {
@@ -589,7 +647,7 @@ func (e *Editor) commitBookmarkSnapshot(reader *Reader) error {
 	return nil
 }
 
-// commitBookmarkParts 隔离修改后复用注解快照提交，保守复制路径不覆盖未知扩展可能引用的原文件
+// commitBookmarkParts 执行版本隔离后走增量提交路径，异常结构回退安全隔离路径
 // 入参: base 原包快照；parts 当前入口修改集
 // 返回: error 依赖解析、隔离或提交错误
 func (e *Editor) commitBookmarkParts(base *editorSource, parts map[string][]byte) error {
@@ -600,14 +658,7 @@ func (e *Editor) commitBookmarkParts(base *editorSource, parts map[string][]byte
 			return err
 		}
 	}
-	reader := cloneEditorReader(base.reader)
-	if reader.files == nil {
-		reader.files = make(map[string][]byte)
-	}
-	maps.Copy(reader.files, changes)
-	source := *base
-	source.reader = reader
-	return e.commitAnnotationParts(&source, nil)
+	return e.commitAnnotationParts(base, changes)
 }
 
 // validBookmarkPages 返回当前有效页面标识集合，排除已删除页面

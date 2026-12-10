@@ -1208,7 +1208,14 @@ func (e *Editor) transformCompositeMember(renderer *Renderer, n *editorComposite
 	if objectNeedsContainerTransform(object, local, renderer) {
 		object.setCompositeState(n.states[editorObjectID(object)])
 		origin := &editorObjectOrigin{data: n.data, node: n.node, object: n.object}
-		object, err = e.transformObjectResource(object, local, origin, renderer)
+		layerDrawParam := ""
+		for i := len(n.drawParams) - 1; i >= 0; i-- {
+			if n.drawParams[i] != "" {
+				layerDrawParam = n.drawParams[i]
+				break
+			}
+		}
+		object, err = e.transformObjectResource(object, local, origin, renderer, layerDrawParam)
 		if err != nil {
 			return err
 		}

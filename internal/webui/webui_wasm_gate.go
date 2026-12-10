@@ -32,13 +32,15 @@ type wasmEngineRegistry struct {
 
 // wasmEngineSlot 为单个浏览器业务会话提供串行门控与安全关闭保护
 type wasmEngineSlot struct {
-	engine    *businessEngine
-	gate      chan struct{}
-	done      chan struct{}
-	mu        sync.Mutex
-	closed    bool
-	cancelCtx context.CancelFunc
-	closeErr  error
+	engine     *businessEngine
+	gate       chan struct{}
+	done       chan struct{}
+	mu         sync.Mutex
+	closed     bool
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	cancelCtx  context.CancelFunc
+	closeErr   error
 }
 
 // newWasmEngineRegistry 创建浏览器业务会话注册表
@@ -60,7 +62,8 @@ func (r *wasmEngineRegistry) open(id string) error {
 	if r.slots[id] != nil {
 		return fmt.Errorf("engine already exists: %s", id)
 	}
-	r.slots[id] = &wasmEngineSlot{engine: &businessEngine{runtime: r.runtime}, gate: make(chan struct{}, 1), done: make(chan struct{})}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	r.slots[id] = &wasmEngineSlot{engine: &businessEngine{runtime: r.runtime}, gate: make(chan struct{}, 1), done: make(chan struct{}), lifeCtx: lifeCtx, lifeCancel: lifeCancel}
 	return nil
 }
 
@@ -103,19 +106,23 @@ func (s *wasmEngineSlot) isClosed() bool {
 	return closed
 }
 
-// takeSaveSnapshot 在不阻塞串行门控的前提下原子取出已准备的保存快照
-// 返回: *ofdgo.Editor 保存快照, *ofdgo.Runtime 共享运行时, error 状态或快照错误
-func (s *wasmEngineSlot) takeSaveSnapshot() (*ofdgo.Editor, *ofdgo.Runtime, error) {
+// takeSaveSnapshot 在不阻塞串行门控的前提下原子取出已准备的保存快照与槽位生命周期Context
+// 返回: *ofdgo.Editor 保存快照, *ofdgo.Runtime 共享运行时, context.Context 槽位生命周期Context, error 状态或快照错误
+func (s *wasmEngineSlot) takeSaveSnapshot() (*ofdgo.Editor, *ofdgo.Runtime, context.Context, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.engine == nil {
-		return nil, nil, fmt.Errorf("engine is closed")
+		return nil, nil, nil, fmt.Errorf("engine is closed")
 	}
 	snapshot := s.engine.takeSaveSnapshot()
 	if snapshot == nil {
-		return nil, nil, fmt.Errorf("save snapshot is not prepared")
+		return nil, nil, nil, fmt.Errorf("save snapshot is not prepared")
 	}
-	return snapshot, s.engine.runtime, nil
+	lifeCtx := s.lifeCtx
+	if lifeCtx == nil {
+		lifeCtx = context.Background()
+	}
+	return snapshot, s.engine.runtime, lifeCtx, nil
 }
 
 // runSerial 在串行门控保护下执行业务回调并绑定可随关闭立即取消的Context
@@ -128,8 +135,14 @@ func (s *wasmEngineSlot) runSerial(baseCtx context.Context, fn func(context.Cont
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	var lifeDone <-chan struct{}
+	if s.lifeCtx != nil {
+		lifeDone = s.lifeCtx.Done()
+	}
 	select {
 	case s.gate <- struct{}{}:
+	case <-lifeDone:
+		return nil, fmt.Errorf("engine is closed")
 	case <-baseCtx.Done():
 		return nil, baseCtx.Err()
 	}
@@ -203,7 +216,11 @@ func (s *wasmEngineSlot) close() error {
 	}
 	s.closed = true
 	engine := s.engine
+	lifeCancel := s.lifeCancel
 	s.mu.Unlock()
+	if lifeCancel != nil {
+		lifeCancel()
+	}
 	s.cancelActive()
 	select {
 	case s.gate <- struct{}{}:
@@ -215,17 +232,4 @@ func (s *wasmEngineSlot) close() error {
 		}()
 		return nil
 	}
-}
-
-// closeAndWait 触发关闭并等待在途调用释放门控及底层资源回收完成
-// 返回: error 底层资源关闭错误
-func (s *wasmEngineSlot) closeAndWait() error {
-	if err := s.close(); err != nil {
-		return err
-	}
-	<-s.done
-	s.mu.Lock()
-	err := s.closeErr
-	s.mu.Unlock()
-	return err
 }

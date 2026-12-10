@@ -15,18 +15,23 @@ export class PrintDialog {
 		this.queue = Promise.resolve();
 		this.sequence = 0;
 		this.urls = [];
+		this.previewURL = null;
 		this.previewOwned = false;
 		this.previewCache = null;
+		this.nativePrintSubmitted = false;
+		this.nativePrintWait = null;
+		this.aborting = false;
 		this.el.Settings.addEventListener("input", event => { if (event.target === this.el.Printer) this.choosePrinter(); else if (event.target !== this.el.Format) this.schedule(); });
 		this.el.Properties.addEventListener("click", () => this.properties());
 		this.el.Form.addEventListener("submit", event => { event.preventDefault(); this.print(); });
 		this.el.Cancel.addEventListener("click", () => {
+			if (this.aborting) return;
 			if (this.running && this.waiting !== "native") { this.abortPrint(); return; }
 			this.el.Panel.close();
 		});
 		this.el.Panel.addEventListener("close", () => this.close());
 		this.el.Panel.addEventListener("cancel", event => {
-			if (this.waiting === "native") { event.preventDefault(); return; }
+			if (this.waiting === "native" || this.aborting) { event.preventDefault(); return; }
 			if (this.running) { event.preventDefault(); this.abortPrint(); }
 		});
 		this.el.Previous.addEventListener("click", () => this.preview(this.side - 1));
@@ -179,6 +184,24 @@ export class PrintDialog {
 		if (!url) return;
 		if (owned) URL.revokeObjectURL(url);
 		else if (!url.startsWith("blob:")) this.nativeHost?.call("release", {svgUrl:url}).catch(() => {});
+	}
+
+	clearPreviewURL() {
+		if (!this.previewURL) return;
+		this.releaseSideURL(this.previewURL, this.previewOwned);
+		this.previewURL = null;
+		this.previewOwned = false;
+	}
+
+	waitNativePrint() {
+		if (!this.nativePrintSubmitted || !this.nativeHost) return this.nativePrintWait || Promise.resolve();
+		if (!this.nativePrintWait) {
+			this.nativePrintWait = this.nativeHost.call("window.waitPrint", {}).catch(() => {}).finally(() => {
+				this.nativePrintSubmitted = false;
+				this.nativePrintWait = null;
+			});
+		}
+		return this.nativePrintWait;
 	}
 
 	async loadDevices(saved) {
@@ -498,8 +521,9 @@ export class PrintDialog {
 			const img = new Image();
 			img.src = url;
 			try { await img.decode(); } catch (error) { this.releaseSideURL(url, owned); throw error; }
-			if (!this.current(sequence) || preview !== this.previewSequence) { if (owned) URL.revokeObjectURL(url); return; }
-			if (this.previewURL && this.previewOwned) URL.revokeObjectURL(this.previewURL);
+			if (!this.current(sequence) || preview !== this.previewSequence) { this.releaseSideURL(url, owned); return; }
+			const previousURL = this.previewURL;
+			const previousOwned = this.previewOwned;
 			this.previewURL = url;
 			this.previewOwned = owned;
 			this.previewCache = blob ? {layout:this.layout, side:index, blob, bytes:blob.size} : null;
@@ -514,6 +538,7 @@ export class PrintDialog {
 				frame.append(box);
 			}
 			this.el.Preview.replaceChildren(frame);
+			if (previousURL) this.releaseSideURL(previousURL, previousOwned);
 			this.resize();
 		} catch (error) { if (this.current(sequence) && preview === this.previewSequence) { this.status(error.message); this.layout = null; this.previewCache = null; this.controls(); } }
 	}
@@ -553,7 +578,7 @@ export class PrintDialog {
 		this.el.PageCount.textContent = String(count);
 		this.el.PageControl.style.setProperty("--page-width", `${String(count || 1).length + 0.5}ch`);
 		this.el.Cancel.textContent = busy && this.waiting !== "native" ? "取消" : "关闭";
-		this.el.Cancel.disabled = this.waiting === "native";
+		this.el.Cancel.disabled = this.waiting === "native" || this.aborting;
 	}
 
 	restore(saved) {
@@ -606,9 +631,12 @@ export class PrintDialog {
 
 	armDestroyedPrintTimeout() {
 		clearTimeout(this.destroyedPrintTimer);
-		this.destroyedPrintTimer = setTimeout(() => {
+		this.destroyedPrintTimer = setTimeout(async () => {
 			this.destroyedPrintTimer = 0;
-			if (this.destroyed && (this.waiting === "browser" || this.waiting === "native")) this.finishPrint();
+			if (this.destroyed && (this.waiting === "browser" || this.waiting === "native")) {
+				if (this.nativePrintSubmitted || this.nativePrintWait) await this.waitNativePrint();
+				if (this.destroyed && (this.waiting === "browser" || this.waiting === "native")) this.finishPrint();
+			}
 		}, BROWSER_PRINT_DESTROYED_TIMEOUT_MS);
 	}
 
@@ -688,7 +716,7 @@ export class PrintDialog {
 						owned = true;
 						bytes = blob.size;
 					}
-					if (owned) this.urls.push(url);
+					this.urls.push({url, owned});
 					totalBytes += bytes;
 					const deferDecode = raster && sides.length > 8 || totalBytes > 32 * 1024 * 1024;
 					const img = new Image(), section = document.createElement("section"), side = sides[i];
@@ -701,16 +729,11 @@ export class PrintDialog {
 					section.append(img);
 					section.style.cssText = `page:ofdgoPrint${i};width:${side.width}mm;height:${side.height}mm`;
 					this.root.append(section);
-					try {
-						if (deferDecode) {
-							if (!img.complete) await loaded;
-							if ((i + 1) % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-						} else {
-							await img.decode();
-						}
-					} catch (error) {
-						if (!owned) this.releaseSideURL(url, false);
-						throw error;
+					if (deferDecode) {
+						if (!img.complete) await loaded;
+						if ((i + 1) % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+					} else {
+						await img.decode();
 					}
 					if (this.current(sequence)) this.status("正在准备纸面", true, i + 1, sides.length);
 				}
@@ -733,7 +756,9 @@ export class PrintDialog {
 			this.controls();
 			this.status(job.deviceOptions ? "正在提交打印" : "正在打开打印", true);
 			if (job.deviceOptions) {
+				this.nativePrintSubmitted = true;
 				const result = await this.nativeHost.call("print", {...job.deviceOptions, fingerprint:job.fingerprint}, this.nativePrintController.signal);
+				this.nativePrintSubmitted = false;
 				if (this.releasePrint === release) this.finishPrint(result?.submitted ? "打印已提交" : "打印作业未被接受");
 				if (this.current(sequence) && result?.submitted && job.manual && job.sides === "front") {
 					if (job.backContent) { this.el.Sides.value = "back"; this.schedule(); }
@@ -748,7 +773,9 @@ export class PrintDialog {
 					this.controls();
 					this.watchBrowserPrint();
 				}
+				this.nativePrintSubmitted = true;
 				await this.nativeHost.call("print.dialog", {kind:"system"}, this.nativePrintController.signal);
+				this.nativePrintSubmitted = false;
 				if (capabilities.dialogCompletion && this.releasePrint === release) this.finishPrint("打印窗口已关闭");
 			} else if (typeof window.print === "function") {
 				this.watchBrowserPrint();
@@ -756,6 +783,7 @@ export class PrintDialog {
 			}
 			else throw new Error("当前浏览器不支持打印");
 		} catch (error) {
+			if (this.nativePrintSubmitted || this.nativePrintWait) await this.waitNativePrint();
 			if (this.releasePrint === release) this.finishPrint();
 			if (this.current(sequence)) {
 				this.status(error.name === "AbortError" ? "打印已取消" : error.message);
@@ -768,16 +796,28 @@ export class PrintDialog {
 		}
 	}
 
-	abortPrint() {
+	async abortPrint() {
+		if (this.aborting) return;
+		this.aborting = true;
 		const exporting = this.running === "pdf";
 		this.sequence++;
 		if (this.context) this.cancel(this.context.tab);
-		this.finishPrint(exporting ? "导出已取消" : "打印已取消");
+		try {
+			if (this.nativePrintSubmitted || this.nativePrintWait) {
+				this.el.Cancel.disabled = true;
+				this.nativePrintController?.abort();
+				await this.waitNativePrint();
+			}
+		} finally {
+			this.aborting = false;
+			this.finishPrint(exporting ? "导出已取消" : "打印已取消");
+		}
 	}
 
 	finishPrint(message = "") {
 		this.clearBrowserPrintWatch();
 		this.nativePrintController = null;
+		this.nativePrintSubmitted = false;
 		if (this.previousTitle !== undefined) {
 			if (document.title === this.printTitle) document.title = this.previousTitle;
 			delete this.previousTitle;
@@ -787,7 +827,7 @@ export class PrintDialog {
 			this.root.replaceChildren();
 			delete this.root.dataset.printOwner;
 		}
-		for (const url of this.urls) URL.revokeObjectURL(url);
+		for (const entry of this.urls) this.releaseSideURL(entry.url, entry.owned);
 		this.urls = [];
 		this.releasePrint?.();
 		this.releasePrint = null;
@@ -840,11 +880,9 @@ export class PrintDialog {
 		clearTimeout(this.timer);
 		if (context) this.cancel(context.tab);
 		if (!this.waiting) this.finishPrint();
-		if (this.previewURL && this.previewOwned) URL.revokeObjectURL(this.previewURL);
-		this.previewURL = null;
-		this.previewOwned = false;
-		this.previewCache = null;
 		this.el.Preview.replaceChildren();
+		this.clearPreviewURL();
+		this.previewCache = null;
 		this.context = null;
 		this.queue = this.queue.catch(() => {}).then(() => context?.call("ofdgoDiscardPrint").catch(() => {}));
 	}

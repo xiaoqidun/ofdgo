@@ -173,6 +173,32 @@ func (e *Editor) DeleteStructure(index int) error {
 			base.structureStarts[entry-1] = starts
 		}
 	}
+	if locNode := node.child("FileLoc"); locNode != nil {
+		target := e.source.reader.resolvePackagePath(e.source.reader.ResPath(e.source.reader.resourceLocation(name, "", strings.TrimSpace(editorImportText(data, locNode)))))
+		if validPackagePath(target) {
+			shared := false
+			for i, other := range entries {
+				if i == index {
+					continue
+				}
+				if otherLoc := other.child("FileLoc"); otherLoc != nil {
+					otherTarget := e.source.reader.resolvePackagePath(e.source.reader.ResPath(e.source.reader.resourceLocation(name, "", strings.TrimSpace(editorImportText(data, otherLoc)))))
+					if otherTarget == target {
+						shared = true
+						break
+					}
+				}
+			}
+			if !shared {
+				retired := maps.Clone(base.retiredAttachments)
+				if retired == nil {
+					retired = make(map[string]bool)
+				}
+				retired[target] = true
+				base.retiredAttachments = retired
+			}
+		}
+	}
 	return e.commitAnnotationParts(&base, map[string][]byte{name: editorPatchXML(data, []editorXMLPatch{{node.start, node.end, nil}})})
 }
 

@@ -686,7 +686,7 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 	name := reader.ResPath(base.document.Annotations)
 	var data []byte
 	if base.document.Annotations == "" {
-		name = e.packageName("Annotations.xml")
+		name = packageAvailableName(reader, nil, e.packageName("Annotations.xml"))
 		data, err = editorXMLContainer("Annotations", nil, nil)
 	} else {
 		name = reader.resolvePackagePath(name)
@@ -940,7 +940,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		docResSet[base.reader.resolvePackagePath(base.reader.ResPath(res))] = true
 	}
 	docChanged, annChanged, attChanged, tagChanged, extChanged := false, false, false, false, false
-	versionChanged, docResDirty := false, false
+	versionChanged, docResDirty, nonXMLDirty := false, false, false
 	var dirtyResFiles []string
 	var dirtyPageHeaders []string
 	for name, data := range parts {
@@ -952,6 +952,9 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 			return fmt.Errorf("invalid package path: %q", name)
 		}
 		updates[name] = data
+		if !strings.HasSuffix(strings.ToLower(name), ".xml") {
+			nonXMLDirty = true
+		}
 		if name == docPath {
 			docChanged = true
 		}
@@ -1229,12 +1232,16 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		after.richTextTagPath = ""
 		after.richTextTagIndex = -1
 	}
-	if docResDirty || len(dirtyResFiles) != 0 {
+	fontsChanged := annotationPartsAffectFonts(ctx, base, prevDoc, doc, reader, inPlace, docChanged, versionChanged, docResDirty, dirtyResFiles, dirtyPageHeaders, backups, pageHeaderBackups, updates)
+	fontCacheDirty := fontsChanged || nonXMLDirty
+	if docResDirty || len(dirtyResFiles) != 0 || len(dirtyPageHeaders) != 0 {
 		after.pageResLoaded = false
 		after.pageResList = nil
+	}
+	if fontCacheDirty {
 		e.resetFontCache()
 	} else if !inPlace {
-		e.resetFontCache()
+		e.fontRenderer = nil
 	}
 	if appendOnly {
 		after.recordAppendOnlyFiles(updates)
@@ -1249,7 +1256,6 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
 	e.syncSourceFontIndexAfterCommit(before, &after, reader, updates, docChanged, annChanged, tagChanged, extChanged, versionChanged, docResDirty, len(dirtyResFiles) != 0, len(dirtyPageHeaders) != 0)
-	fontsChanged := annotationPartsAffectFonts(ctx, base, prevDoc, doc, reader, inPlace, docChanged, versionChanged, docResDirty, dirtyResFiles, dirtyPageHeaders, backups, pageHeaderBackups, updates)
 	consumed := e.consumePendingFontsInParts(updates)
 	if len(consumed) != 0 {
 		fontsChanged = true
@@ -1299,7 +1305,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				reader.pageAnnotsLoaded = nil
 				reader.annotCanon = nil
 				reader.annotCanonLen = 0
-				if len(resFileBackups) != 0 {
+				if fontCacheDirty || len(resFileBackups) != 0 {
 					e.resetFontCache()
 				}
 				if before == nil {
@@ -1336,7 +1342,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				reader.pageAnnotsLoaded = nil
 				reader.annotCanon = nil
 				reader.annotCanonLen = 0
-				if len(resFileBackups) != 0 {
+				if fontCacheDirty || len(resFileBackups) != 0 {
 					e.resetFontCache()
 				}
 				if before == nil {
@@ -1353,7 +1359,11 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				}
 				e.source = before
 				e.invalidateSourceFontCache(false)
-				e.resetFontCache()
+				if fontCacheDirty {
+					e.resetFontCache()
+				} else {
+					e.fontRenderer = nil
+				}
 				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
@@ -1362,7 +1372,11 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				}
 				e.source = &after
 				e.invalidateSourceFontCache(false)
-				e.resetFontCache()
+				if fontCacheDirty {
+					e.resetFontCache()
+				} else {
+					e.fontRenderer = nil
+				}
 				e.alignSourceRuntime()
 			}
 		}

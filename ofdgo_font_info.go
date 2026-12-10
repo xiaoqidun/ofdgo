@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -67,6 +68,7 @@ type FontInfoScanner struct {
 	usage    map[string]int
 	pages    []map[string]int
 	pending  []int
+	err      error
 }
 
 // declaredFontEntry 关联字体声明、所属资源文件作用域键及其包内字体路径
@@ -127,11 +129,50 @@ func (s *FontInfoScanner) Refresh(renderer *Renderer, pages []int) (*FontInfoSca
 	return &FontInfoScanner{renderer: renderer, doc: doc, index: s.index, usage: maps.Clone(s.usage), pages: slices.Clone(s.pages), pending: pending}, nil
 }
 
-// Next 统计下一页的字体用量
-// 返回: bool 是否处理了页面，false表示扫描结束
+// Next 统计下一页的字体用量，遇Context取消时不跳页并记录取消错误
+// 返回: bool 是否处理了页面，false表示扫描结束或已取消
 func (s *FontInfoScanner) Next() bool {
-	if len(s.pending) != 0 {
-		index := s.pending[0]
+	ctx := context.Background()
+	if s != nil && s.renderer != nil && s.renderer.pageContext != nil {
+		ctx = s.renderer.pageContext
+	}
+	ok, _ := s.NextContext(ctx)
+	return ok
+}
+
+// NextContext 按取消Context统计下一页的字体用量，遇取消或超时立即返回错误且不推进页码与待刷队列
+// 入参: ctx 取消Context，nil使用后台Context
+// 返回: bool 是否处理了页面, error 取消或超时错误
+func (s *FontInfoScanner) NextContext(ctx context.Context) (bool, error) {
+	if s == nil || s.doc == nil || s.renderer == nil {
+		return false, nil
+	}
+	if len(s.pending) == 0 && s.index >= len(s.doc.Pages.Page) {
+		s.err = nil
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		s.err = err
+		return false, err
+	}
+	fromPending := len(s.pending) != 0
+	index := s.index
+	if fromPending {
+		index = s.pending[0]
+	}
+	counts, err := s.renderer.readPageFontUsageContext(ctx, s.doc.Pages.Page[index])
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil) {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		s.err = err
+		return false, err
+	}
+	s.err = nil
+	if fromPending {
 		s.pending = s.pending[1:]
 		for id, count := range s.pages[index] {
 			s.usage[id] -= count
@@ -140,30 +181,24 @@ func (s *FontInfoScanner) Next() bool {
 			}
 		}
 		s.pages[index] = nil
-		if counts, err := s.renderer.readPageFontUsage(s.doc.Pages.Page[index]); err == nil {
-			s.pages[index] = counts
-			for id, count := range counts {
-				s.usage[id] += count
-			}
-		}
-		return true
+	} else {
+		s.index++
 	}
-	if s.index >= len(s.doc.Pages.Page) {
-		return false
-	}
-	if counts, err := s.renderer.readPageFontUsage(s.doc.Pages.Page[s.index]); err == nil {
-		s.pages[s.index] = counts
+	if err == nil {
+		s.pages[index] = counts
 		for id, count := range counts {
 			s.usage[id] += count
 		}
 	}
-	s.index++
-	return true
+	return true, nil
 }
 
 // Infos 获取扫描结束后的字体诊断，不返回未完成的用量统计
 // 返回: []FontInfo 字体诊断列表, error 错误信息
 func (s *FontInfoScanner) Infos() ([]FontInfo, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	if s.index < len(s.doc.Pages.Page) || len(s.pending) != 0 {
 		return nil, fmt.Errorf("font info scan is not complete")
 	}
@@ -243,7 +278,18 @@ func (r *Renderer) FontInfos() ([]FontInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	for scanner.Next() {
+	ctx := context.Background()
+	if r != nil && r.pageContext != nil {
+		ctx = r.pageContext
+	}
+	for {
+		more, stepErr := scanner.NextContext(ctx)
+		if stepErr != nil {
+			return nil, stepErr
+		}
+		if !more {
+			break
+		}
 	}
 	return scanner.Infos()
 }
@@ -724,7 +770,7 @@ func (r *Renderer) fontInfoDocument() (*Document, error) {
 	if r == nil || r.reader == nil {
 		return nil, fmt.Errorf("ofd renderer is not initialized")
 	}
-	doc, err := r.reader.docInternal()
+	doc, err := r.reader.docStructureContext(r.outputContext())
 	if err != nil {
 		return nil, err
 	}
@@ -852,14 +898,30 @@ func (r *Renderer) fontUsage(pages []*PageContent) map[string]int {
 	return usage
 }
 
-// readPageFontUsage 读取页面及实际绑定模板的字体用量并隔离各自局部资源作用域，不保留页面图元
-// 入参: page 页面引用
+// readPageFontUsageContext 按取消Context读取页面及绑定模板的字体用量并隔离局部资源作用域
+// 入参: ctx 取消Context, page 页面引用
 // 返回: map[string]int 字体使用次数, error 错误信息
-func (r *Renderer) readPageFontUsage(page Page) (map[string]int, error) {
-	header, hdrErr := r.reader.readPageHeader(page)
+func (r *Renderer) readPageFontUsageContext(ctx context.Context, page Page) (map[string]int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	header, hdrErr := r.reader.readPageHeaderContext(ctx, page)
+	if hdrErr != nil && (errors.Is(hdrErr, context.Canceled) || errors.Is(hdrErr, context.DeadlineExceeded) || ctx.Err() != nil) {
+		return nil, hdrErr
+	}
 	var pageRes []*parsedRes
 	if hdrErr == nil {
-		pageRes, _ = r.reader.collectPageResourcesContext(context.Background(), r.reader.ResPath(page.BaseLoc), &header)
+		var resErr error
+		pageRes, resErr = r.reader.collectPageResourcesContext(ctx, r.reader.ResPath(page.BaseLoc), &header)
+		if resErr != nil && (errors.Is(resErr, context.Canceled) || errors.Is(resErr, context.DeadlineExceeded) || ctx.Err() != nil) {
+			return nil, resErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	restore := r.bindParsedResources(pageRes)
 	f, err := r.reader.openFile(r.reader.ResPath(page.BaseLoc))
@@ -871,6 +933,10 @@ func (r *Renderer) readPageFontUsage(page Page) (map[string]int, error) {
 	decErr := xml.NewDecoder(f).Decode(&content)
 	_, copyErr := io.Copy(io.Discard, f)
 	closeErr := f.Close()
+	if err := ctx.Err(); err != nil {
+		restore()
+		return nil, err
+	}
 	if decErr != nil {
 		restore()
 		return nil, decErr
@@ -883,14 +949,26 @@ func (r *Renderer) readPageFontUsage(page Page) (map[string]int, error) {
 		restore()
 		return nil, closeErr
 	}
-	r.countAnnotationFonts(page.ID, content.usage)
+	if err := r.countAnnotationFonts(ctx, page.ID, content.usage); err != nil {
+		restore()
+		return nil, err
+	}
 	restore()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if hdrErr == nil {
 		for _, ref := range header.Template {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if tpl := r.loadTemplate(ref.TemplateID); tpl != nil {
 				r.countTemplateFonts(tpl, content.usage)
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return content.usage, nil
 }
@@ -902,7 +980,7 @@ func (r *Renderer) countPageFonts(page *PageContent, usage map[string]int) {
 	for _, layer := range page.Content.Layer {
 		r.countLayerFonts(layer, usage)
 	}
-	r.countAnnotationFonts(page.ID, usage)
+	_ = r.countAnnotationFonts(r.outputContext(), page.ID, usage)
 	restore()
 	for _, ref := range page.Template {
 		if tpl := r.loadTemplate(ref.TemplateID); tpl != nil {
@@ -920,12 +998,25 @@ func (r *Renderer) countTemplateFonts(tpl *PageContent, usage map[string]int) {
 	}
 }
 
-// countAnnotationFonts 统计页面注释中的字体使用次数
-// 入参: pageID 页面标识, usage 字体使用次数
-func (r *Renderer) countAnnotationFonts(pageID string, usage map[string]int) {
+// countAnnotationFonts 按取消Context统计页面注释中的字体使用次数
+// 入参: ctx 取消Context, pageID 页面标识, usage 字体使用次数
+// 返回: error 取消或超时错误
+func (r *Renderer) countAnnotationFonts(ctx context.Context, pageID string, usage map[string]int) error {
 	if r.renderAnnotations && r.reader != nil {
-		annots, _ := r.reader.pageAnnotationsContext(r.outputContext(), pageID)
+		if ctx == nil {
+			ctx = r.outputContext()
+		}
+		annots, err := r.reader.pageAnnotationsContext(ctx, pageID)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				return err
+			}
+			return nil
+		}
 		for _, annot := range annots {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if r.printing && annot.Print != nil && !*annot.Print {
 				continue
 			}
@@ -937,6 +1028,7 @@ func (r *Renderer) countAnnotationFonts(pageID string, usage map[string]int) {
 			}
 		}
 	}
+	return nil
 }
 
 // countLayerFonts 统计图层字体使用次数

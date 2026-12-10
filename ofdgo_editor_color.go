@@ -198,7 +198,7 @@ func (e *Editor) AddColorSpace(space ColorSpace, profile []byte) (string, error)
 	}
 	space.ID = spaceID
 	space.Palette = slices.Clone(space.Palette)
-	resource := editorResource{space: &space}
+	resource := editorResource{space: &space, pinned: true}
 	if space.profile != nil && space.Profile == "" {
 		resource.name = e.packageName("Res/ColorSpaces/ColorSpace_" + space.ID + ".icc")
 		resource.data = bytes.Clone(profile)

@@ -33,15 +33,55 @@ func transformLineBox(box Box, matrix Matrix) Box {
 	return Box{X: x, Y: y, W: w, H: h}
 }
 
-// DeleteCompositeObjects 删除内部成员，保留容器、未选对象及其他实例，一次撤销恢复全部
+// DeleteCompositeObjects 删除内部成员，保留容器、未选对象及其他实例，同步清理嵌套富文本标引，一次撤销恢复全部
 // 入参: page 页面索引, path 父复合路径, indexes 成员序号
 // 返回: error 错误信息
 func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int) error {
-	return e.editCompositeObjects(page, path, indexes, func(_ *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
-		for _, node := range nodes {
-			node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
+	hasRich := e.source != nil && len(e.richTextMetadataIndex().entries) > 0
+	var removed map[string]bool
+	apply := func(ed *Editor) error {
+		return ed.editCompositeObjects(page, path, indexes, func(_ *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
+			var skipRes map[string]bool
+			var visiting map[string]bool
+			if hasRich {
+				removed = make(map[string]bool)
+				visiting = make(map[string]bool)
+				skipRes = ed.pageActiveCompositeResources(page, map[string]bool{editorResourceID(path.ID): true})
+				if skipRes == nil {
+					skipRes = make(map[string]bool)
+				}
+				selected := make(map[*editorCompositeNode]bool, len(nodes))
+				for _, node := range nodes {
+					selected[node] = true
+				}
+				if len(nodes) > 0 && nodes[0].owner != nil {
+					for _, sibling := range nodes[0].owner.children {
+						if !selected[sibling] {
+							ed.collectActiveCompositeResourcesFromXML(sibling.node, skipRes, make(map[string]bool))
+						}
+					}
+				}
+			}
+			for _, node := range nodes {
+				if hasRich {
+					ed.collectCompositeXMLIDs(node.node, removed, visiting, skipRes)
+				}
+				node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
+			}
+			return nil
+		})
+	}
+	if !hasRich {
+		return apply(e)
+	}
+	return e.Transaction(func(e *Editor) error {
+		if err := apply(e); err != nil {
+			return err
 		}
-		return nil
+		if len(removed) == 0 {
+			return nil
+		}
+		return e.cleanupRichTextMetadata(page, slices.Collect(maps.Keys(removed)))
 	})
 }
 
