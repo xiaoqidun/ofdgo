@@ -6556,6 +6556,15 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				if object.Type == "PathObject" {
 					path := object.PathObject
 					kind, geometry := path.Shape()
+					if capability.Update && (kind == "" || kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) {
+						if frameKind, box, matrix := path.ShapeFrame(); frameKind != "" && (kind == "" || !shapeMatrixUpright(matrix)) {
+							if hasOffset {
+								matrix = shift.Multiply(matrix)
+							}
+							item["oriented"] = map[string]any{"kind": string(frameKind), "box": e.editorBox(box), "matrix": e.editorMatrix(matrix)}
+							kind = ""
+						}
+					}
 					if kind != "" && capability.Update {
 						if hasOffset {
 							geometry.X += offsetX
@@ -6563,22 +6572,16 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 						}
 						item["shape"] = string(kind)
 						item["geometry"] = map[string]any{"x": geometry.X, "y": geometry.Y, "width": geometry.W, "height": geometry.H}
-					} else if cacheHit && cachedEntry.hasOutline {
-						item["outline"] = cachedEntry.outline
-						outlineCached, hasOutlineCached = cachedEntry.outline, true
-					} else if outline, err := e.currentSession.Renderer.PathOutline(*path); err == nil {
-						if hasOffset {
-							outline = translateSVGPath(outline, offsetX, offsetY)
-						}
-						item["outline"] = outline
-						outlineCached, hasOutlineCached = outline, true
-					}
-					if kind == "" && capability.Update {
-						if kind, box, matrix := path.ShapeFrame(); kind != "" {
+					} else if item["oriented"] == nil {
+						if cacheHit && cachedEntry.hasOutline {
+							item["outline"] = cachedEntry.outline
+							outlineCached, hasOutlineCached = cachedEntry.outline, true
+						} else if outline, err := e.currentSession.Renderer.PathOutline(*path); err == nil {
 							if hasOffset {
-								matrix = shift.Multiply(matrix)
+								outline = translateSVGPath(outline, offsetX, offsetY)
 							}
-							item["oriented"] = map[string]any{"kind": string(kind), "box": e.editorBox(box), "matrix": e.editorMatrix(matrix)}
+							item["outline"] = outline
+							outlineCached, hasOutlineCached = outline, true
 						}
 					}
 				}
@@ -7630,9 +7633,20 @@ func (e *businessEngine) buildCompositeMemberBase(pageIndex int, key string, i i
 		item["imageResource"] = member.Object.ImageObject.ResourceID
 	}
 	if kind, geometry := member.Shape(); kind != "" {
-		geometry.X += offsetX
-		geometry.Y += offsetY
-		item["shape"], item["geometry"] = string(kind), e.editorBox(geometry)
+		if (kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) && member.Object.PathObject != nil {
+			if frameKind, shapeBox, matrix := member.ShapeFrame(); frameKind != "" && !shapeMatrixUpright(matrix) {
+				if hasOffset {
+					matrix = shift.Multiply(matrix)
+				}
+				item["oriented"] = map[string]any{"kind": string(frameKind), "box": e.editorBox(shapeBox), "matrix": e.editorMatrix(matrix)}
+				kind = ""
+			}
+		}
+		if kind != "" {
+			geometry.X += offsetX
+			geometry.Y += offsetY
+			item["shape"], item["geometry"] = string(kind), e.editorBox(geometry)
+		}
 	} else if kind, shapeBox, matrix := member.ShapeFrame(); kind != "" {
 		if hasOffset {
 			matrix = shift.Multiply(matrix)
@@ -12086,6 +12100,14 @@ func objectAngle(object ofdgo.GraphicObject) float64 {
 		return 0
 	}
 	return matrixAngle(ofdgo.NewMatrix(ctm))
+}
+
+// shapeMatrixUpright 判断基本图形矩阵是否保持正向轴对齐
+// 入参: matrix 变换矩阵
+// 返回: bool 是否正向轴对齐
+func shapeMatrixUpright(matrix ofdgo.Matrix) bool {
+	v := matrix.Values()
+	return v[0] > 0 && v[3] > 0 && math.Abs(v[1]) <= 1e-9 && math.Abs(v[2]) <= 1e-9
 }
 
 // matrixAngle 从仿射变换矩阵提取主轴顺时针角度并规整到(-180,180]

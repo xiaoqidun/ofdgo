@@ -381,6 +381,9 @@ func pathIntrinsicBounds(p *PathObject, before Box, beforeCTM Matrix, renderer *
 		if inside {
 			return stroked, false, true
 		}
+		if kind, _ := p.Shape(); kind == ShapeArrow || kind == ShapeDoubleArrow {
+			return stroked, false, true
+		}
 		if kind, _, _ := p.ShapeFrame(); kind == ShapeRectangle || kind == ShapeEllipse {
 			return stroked, false, true
 		}

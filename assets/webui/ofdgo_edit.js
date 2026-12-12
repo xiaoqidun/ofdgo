@@ -684,7 +684,7 @@ export class CanvasEditor {
 			} else if (oldNote) {
 				oldNote.remove();
 			}
-			const needContour = object.type === "PathObject" && Boolean(object.shape || object.outline || object.contours?.length);
+			const needContour = object.type === "PathObject" && Boolean(object.shape || object.oriented || object.outline || object.contours?.length);
 			if (needContour) {
 				node.classList.add("edit-contour");
 				const single = Boolean(object.shape || object.oriented || !object.contours?.length);
@@ -857,10 +857,7 @@ export class CanvasEditor {
 				const topX = a * (box.x + box.width / 2) + c * box.y + e;
 				const topY = b * (box.x + box.width / 2) + d * box.y + f;
 				const nyLen = Math.hypot(c, d) || 1;
-				const ux = -c / nyLen, uy = -d / nyLen;
-				handle.style.left = `calc(${(topX - bounds.x) * scale * PX_PER_MM}px + ${ux * 22}px / var(--surface-scale, 1))`;
-				handle.style.top = `calc(${(topY - bounds.y) * scale * PX_PER_MM}px + ${uy * 22}px / var(--surface-scale, 1))`;
-				handle.style.setProperty("--rotate-stem", `${Math.atan2(uy, ux) * 180 / Math.PI + 90}deg`);
+				placeRotateHandle(handle, (topX - bounds.x) * scale * PX_PER_MM, (topY - bounds.y) * scale * PX_PER_MM, -c / nyLen, -d / nyLen);
 				continue;
 			}
 			const x = box.x + box.width * (corner.includes("w") ? 0 : corner.includes("e") ? 1 : .5);
@@ -882,8 +879,15 @@ export class CanvasEditor {
 			width: `${Math.abs(box.width) * PX_PER_MM}px`, height: `${Math.abs(box.height) * PX_PER_MM}px`,
 		});
 		if (lineShape(item.shape)) {
+			const length = Math.hypot(box.width, box.height);
+			const mx = (box.x + box.width / 2 - x) * PX_PER_MM, my = (box.y + box.height / 2 - y) * PX_PER_MM;
+			const ux = length > 1e-9 ? box.height / length : 0, uy = length > 1e-9 ? -box.width / length : -1;
 			for (const handle of item.node.children) {
-				if (!handle.dataset.corner || handle.dataset.corner === "rotate") continue;
+				if (!handle.dataset.corner) continue;
+				if (handle.dataset.corner === "rotate") {
+					placeRotateHandle(handle, mx, my, ux, uy);
+					continue;
+				}
 				const end = handle.dataset.corner === "end";
 				handle.style.left = `${(box.x + (end ? box.width : 0) - x) * PX_PER_MM}px`;
 				handle.style.top = `${(box.y + (end ? box.height : 0) - y) * PX_PER_MM}px`;
@@ -3625,6 +3629,12 @@ function isAxisAlignedMatrix(matrix) {
 	if (!matrix) return true;
 	const [a, b, c, d] = matrix;
 	return Math.abs(b) < 1e-9 && Math.abs(c) < 1e-9 || Math.abs(a) < 1e-9 && Math.abs(d) < 1e-9;
+}
+
+function placeRotateHandle(handle, x, y, ux, uy) {
+	handle.style.left = `calc(${x}px + ${ux * 22}px / var(--surface-scale, 1))`;
+	handle.style.top = `calc(${y}px + ${uy * 22}px / var(--surface-scale, 1))`;
+	handle.style.setProperty("--rotate-stem", `${Math.atan2(uy, ux) * 180 / Math.PI + 90}deg`);
 }
 
 function rotationCenter(item) {
