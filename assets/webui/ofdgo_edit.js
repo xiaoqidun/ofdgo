@@ -684,13 +684,15 @@ export class CanvasEditor {
 			} else if (oldNote) {
 				oldNote.remove();
 			}
-			const needContour = object.type === "PathObject" && Boolean(object.shape || object.oriented || object.outline || object.contours?.length);
+			const framed = Boolean(object.frame && !object.shape && !object.oriented);
+			const needContour = object.type === "PathObject" && Boolean(object.shape || object.oriented || framed || object.outline || object.contours?.length);
 			if (needContour) {
 				node.classList.add("edit-contour");
+				node.classList.toggle("edit-framed", framed);
 				const single = Boolean(object.shape || object.oriented || !object.contours?.length);
 				const shape = object.shape || object.oriented?.kind || "";
 				const tag = shape === "line" ? "line" : shape === "ellipse" ? "ellipse" : shape === "rectangle" ? "rect" : "path";
-				const contourKey = single ? `s:${tag}:${shape ? "" : object.outline || ""}` : `m:${object.contours.map(path => path.path).join("\0")}`;
+				const contourKey = `${framed ? "f:" : ""}${single ? `s:${tag}:${shape ? "" : object.outline || ""}` : `m:${object.contours.map(path => path.path).join("\0")}`}`;
 				if (oldItem?.contour && oldItem.contourKey === contourKey && oldItem.contour.svg.parentNode === node) {
 					item.contour = oldItem.contour;
 					item.contourKey = contourKey;
@@ -699,10 +701,10 @@ export class CanvasEditor {
 					const svg = document.createElementNS(SVG_NAMESPACE, "svg");
 					svg.classList.add("edit-outline");
 					svg.setAttribute("preserveAspectRatio", "none");
-					let contour;
+					let contour, frame;
 					if (single) {
 						contour = document.createElementNS(SVG_NAMESPACE, tag);
-						if (!shape) contour.setAttribute("d", object.outline);
+						if (!shape && object.outline) contour.setAttribute("d", object.outline);
 						svg.append(contour);
 					} else {
 						for (const path of object.contours) {
@@ -711,8 +713,13 @@ export class CanvasEditor {
 							svg.append(element);
 						}
 					}
+					if (framed) {
+						frame = document.createElementNS(SVG_NAMESPACE, "rect");
+						frame.classList.add("edit-frame");
+						svg.append(frame);
+					}
 					node.append(svg);
-					item.contour = { svg, path: contour };
+					item.contour = { svg, path: contour, frame };
 					item.contourKey = contourKey;
 				}
 				if (oldItem?.hitPaths && oldItem.contourKey === contourKey
@@ -722,7 +729,7 @@ export class CanvasEditor {
 					item.hitPaths = oldItem.hitPaths;
 				}
 			} else {
-				node.classList.remove("edit-contour");
+				node.classList.remove("edit-contour", "edit-framed");
 				oldItem?.contour?.svg.remove();
 			}
 			this.nodes.set(node, item);
@@ -730,7 +737,7 @@ export class CanvasEditor {
 			const unchanged = Boolean(oldItem && !oldItem.previewed && !prevSelectedIds.has(object.id) && !selected.has(object.id)
 				&& !node.style.transform && !item.artwork?.hasAttribute("transform")
 				&& oldItem.x === item.x && oldItem.y === item.y && oldItem.width === item.width && oldItem.height === item.height
-				&& !item.oriented && !oldItem.oriented && !item.shape && !oldItem.shape && !item.textFrame && !oldItem.textFrame
+				&& !item.oriented && !oldItem.oriented && !item.frame && !oldItem.frame && !item.shape && !oldItem.shape && !item.textFrame && !oldItem.textFrame
 				&& (!item.contour || oldItem.contourKey === item.contourKey));
 			if (!unchanged) this.place(item);
 			if (selected.has(object.id)) selection.push(item);
@@ -801,6 +808,10 @@ export class CanvasEditor {
 			this.placeOriented(item, item.oriented.box, change);
 			return;
 		}
+		if (item.frame) {
+			this.placeFrame(item, change);
+			return;
+		}
 		if (item.shape) {
 			this.placeShape(item, { x: item.geometry.x + change.x + (item.geometry.x - item.x) * (change.scale - 1),
 				y: item.geometry.y + change.y + (item.geometry.y - item.y) * (change.scale - 1),
@@ -843,8 +854,28 @@ export class CanvasEditor {
 	}
 
 	placeOriented(item, box, change = { x: 0, y: 0, scale: 1 }) {
-		const frame = item.oriented, bounds = transformedBox(box, frame.matrix), scale = change.scale;
-		const [a, b, c, d, e, f] = frame.matrix;
+		const frame = item.oriented;
+		const bounds = this.placeFramedBox(item, frame.matrix, box, change);
+		const { svg, path } = item.contour;
+		svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
+		path.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
+		paintShape(path, frame.kind, box);
+	}
+
+	placeFrame(item, change = { x: 0, y: 0, scale: 1 }) {
+		const frame = item.frame, box = frame.box;
+		const bounds = this.placeFramedBox(item, frame.matrix, box, change);
+		const { svg, frame: rect } = item.contour;
+		svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
+		if (rect) {
+			rect.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
+			paintShape(rect, "rectangle", box);
+		}
+	}
+
+	placeFramedBox(item, matrix, box, change = { x: 0, y: 0, scale: 1 }) {
+		const bounds = transformedBox(box, matrix), scale = change.scale;
+		const [a, b, c, d, e, f] = matrix;
 		Object.assign(item.node.style, {
 			left: `${(item.x + change.x + (bounds.x - item.x) * scale) * PX_PER_MM}px`,
 			top: `${(item.y + change.y + (bounds.y - item.y) * scale) * PX_PER_MM}px`,
@@ -864,12 +895,9 @@ export class CanvasEditor {
 			const y = box.y + box.height * (corner.includes("n") ? 0 : corner.includes("s") ? 1 : .5);
 			handle.style.left = `${(a * x + c * y + e - bounds.x) * scale * PX_PER_MM}px`;
 			handle.style.top = `${(b * x + d * y + f - bounds.y) * scale * PX_PER_MM}px`;
-			handle.style.cursor = orientedCursor(corner, frame.matrix, this.options.rotation());
+			handle.style.cursor = orientedCursor(corner, matrix, this.options.rotation());
 		}
-		const { svg, path } = item.contour;
-		svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
-		path.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
-		paintShape(path, frame.kind, box);
+		return bounds;
 	}
 
 	placeShape(item, box) {
@@ -1384,7 +1412,7 @@ export class CanvasEditor {
 			}
 			return;
 		}
-		const transform = drag.item.type === "TextObject" ? textTransform : objectTransform;
+		const transform = drag.item.type === "TextObject" ? textTransform : drag.item.frame && drag.corner ? frameTransform : objectTransform;
 		drag.change = transform(drag.item, to.x - from.x, to.y - from.y, drag.corner);
 		if (!drag.corner) {
 			drag.axis = event.shiftKey ? Math.abs(drag.change.x) >= Math.abs(drag.change.y) ? "x" : "y" : "";
@@ -3122,6 +3150,23 @@ export function objectTransform(box, dx, dy, corner = "") {
 	const minimum = Math.min(1, 1 / Math.min(box.width, box.height));
 	const scale = Math.max(minimum, 1 + (x * box.width + y * box.height) / (box.width ** 2 + box.height ** 2));
 	return { x: left ? box.width * (1 - scale) : 0, y: top ? box.height * (1 - scale) : 0, scale };
+}
+
+export function frameTransform(item, dx, dy, corner = "") {
+	if (!corner) return { x: dx, y: dy, scale: 1 };
+	if (!(item.width > 1e-6 && item.height > 1e-6)) return { x: 0, y: 0, scale: 1 };
+	const { box, matrix } = item.frame, [a, b, c, d, e, f] = matrix;
+	const lx = corner.includes("w") ? box.x : box.x + box.width;
+	const ly = corner.includes("n") ? box.y : box.y + box.height;
+	const fx = corner.includes("w") ? box.x + box.width : box.x;
+	const fy = corner.includes("n") ? box.y + box.height : box.y;
+	const fixedX = a * fx + c * fy + e, fixedY = b * fx + d * fy + f;
+	const vx = a * lx + c * ly + e - fixedX, vy = b * lx + d * ly + f - fixedY;
+	const lenSq = vx * vx + vy * vy;
+	if (!(lenSq > 1e-12)) return { x: 0, y: 0, scale: 1 };
+	const minimum = Math.min(1, 1 / Math.min(item.width, item.height));
+	const scale = Math.max(minimum, 1 + (dx * vx + dy * vy) / lenSq);
+	return { x: (fixedX - item.x) * (1 - scale), y: (fixedY - item.y) * (1 - scale), scale };
 }
 
 export function textTransform(box, dx, dy, corner) {

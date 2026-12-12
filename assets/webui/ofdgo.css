@@ -4085,6 +4085,18 @@ button.outline-link:hover {
 	stroke-dasharray: 3 2;
 }
 
+.edit-outline > .edit-frame {
+	display: none;
+}
+
+.edit-object.edit-framed.selected:not(.multi-selected):not(.erasing) > .edit-outline > .edit-frame {
+	display: block;
+}
+
+.edit-object.edit-framed.selected:not(.multi-selected):not(.erasing) > .edit-outline > :not(.edit-frame) {
+	display: none;
+}
+
 .outline-tools {
 	display: flex;
 	gap: 6px;

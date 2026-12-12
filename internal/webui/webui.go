@@ -160,6 +160,10 @@ type editorCachedGeometry struct {
 	contours       []ofdgo.ObjectContour
 	outline        string
 	hasOutline     bool
+	frameBox       ofdgo.Box
+	frameMatrix    ofdgo.Matrix
+	hasFrame       bool
+	frameCached    bool
 }
 
 // documentMeta 文档描述，供信息展示与包内文档管理共用
@@ -1228,6 +1232,204 @@ func translateSVGPath(path string, dx, dy float64) string {
 		out.WriteString(strconv.FormatFloat(val, 'g', -1, 64))
 	}
 	return out.String()
+}
+
+// parseSVGGeometryPath 将绝对SVG轮廓路径解析为几何路径，供局部有向选框度量复用
+// 入参: data SVG路径字符串
+// 返回: ofdgo.GeometryPath 几何路径, bool 是否解析成功
+func parseSVGGeometryPath(data string) (ofdgo.GeometryPath, bool) {
+	if data == "" {
+		return nil, false
+	}
+	skipSep := func(pos int) int {
+		for pos < len(data) && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n' || data[pos] == ',') {
+			pos++
+		}
+		return pos
+	}
+	readFlag := func(pos int) (bool, int, bool) {
+		pos = skipSep(pos)
+		if pos >= len(data) || (data[pos] != '0' && data[pos] != '1') {
+			return false, pos, false
+		}
+		return data[pos] == '1', pos + 1, true
+	}
+	readFloat := func(pos int) (float64, int, bool) {
+		pos = skipSep(pos)
+		start := pos
+		if pos < len(data) && (data[pos] == '+' || data[pos] == '-') {
+			pos++
+		}
+		hasDot, hasExp := false, false
+		for pos < len(data) {
+			c := data[pos]
+			if c >= '0' && c <= '9' {
+				pos++
+			} else if c == '.' && !hasDot && !hasExp {
+				hasDot = true
+				pos++
+			} else if (c == 'e' || c == 'E') && !hasExp && pos+1 < len(data) {
+				next := pos + 1
+				if data[next] == '+' || data[next] == '-' {
+					next++
+				}
+				if next < len(data) && data[next] >= '0' && data[next] <= '9' {
+					hasExp = true
+					pos = next + 1
+				} else {
+					break
+				}
+			} else {
+				break
+			}
+		}
+		if pos == start {
+			return 0, pos, false
+		}
+		v, err := strconv.ParseFloat(data[start:pos], 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, pos, false
+		}
+		return v, pos, true
+	}
+	readFloats := func(pos int, dst []float64) (int, bool) {
+		for j := range dst {
+			v, next, ok := readFloat(pos)
+			if !ok {
+				return pos, false
+			}
+			dst[j], pos = v, next
+		}
+		return pos, true
+	}
+	var path ofdgo.GeometryPath
+	var cmd byte
+	var start ofdgo.Point
+	var vals [6]float64
+	started := false
+	for i := 0; i < len(data); {
+		i = skipSep(i)
+		if i >= len(data) {
+			break
+		}
+		ch := data[i]
+		if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
+			cmd = ch
+			i++
+			if cmd == 'Z' || cmd == 'z' {
+				if !started {
+					return nil, false
+				}
+				path = append(path, ofdgo.GeometrySegment{Verb: ofdgo.GeometryClose, End: start})
+				cmd = 0
+			}
+			continue
+		}
+		switch cmd {
+		case 'M', 'L':
+			next, ok := readFloats(i, vals[:2])
+			if !ok {
+				return nil, false
+			}
+			pt := ofdgo.Point{X: vals[0], Y: vals[1]}
+			if cmd == 'M' {
+				start, started = pt, true
+				path = append(path, ofdgo.GeometrySegment{Verb: ofdgo.GeometryMove, End: pt})
+				cmd = 'L'
+			} else {
+				if !started {
+					return nil, false
+				}
+				path = append(path, ofdgo.GeometrySegment{Verb: ofdgo.GeometryLine, End: pt})
+			}
+			i = next
+		case 'Q':
+			next, ok := readFloats(i, vals[:4])
+			if !started || !ok {
+				return nil, false
+			}
+			path = append(path, ofdgo.GeometrySegment{Verb: ofdgo.GeometryQuad, Control1: ofdgo.Point{X: vals[0], Y: vals[1]}, End: ofdgo.Point{X: vals[2], Y: vals[3]}})
+			i = next
+		case 'C':
+			next, ok := readFloats(i, vals[:6])
+			if !started || !ok {
+				return nil, false
+			}
+			path = append(path, ofdgo.GeometrySegment{Verb: ofdgo.GeometryCubic, Control1: ofdgo.Point{X: vals[0], Y: vals[1]}, Control2: ofdgo.Point{X: vals[2], Y: vals[3]}, End: ofdgo.Point{X: vals[4], Y: vals[5]}})
+			i = next
+		case 'A':
+			next, ok := readFloats(i, vals[:3])
+			if !started || !ok {
+				return nil, false
+			}
+			large, next, ok := readFlag(next)
+			if !ok {
+				return nil, false
+			}
+			sweep, next, ok := readFlag(next)
+			if !ok {
+				return nil, false
+			}
+			next, ok = readFloats(next, vals[3:5])
+			if !ok {
+				return nil, false
+			}
+			path = append(path, ofdgo.GeometrySegment{Verb: ofdgo.GeometryArc, RadiusX: math.Abs(vals[0]), RadiusY: math.Abs(vals[1]), Rotation: vals[2], Large: large, Sweep: sweep, End: ofdgo.Point{X: vals[3], Y: vals[4]}})
+			i = next
+		default:
+			return nil, false
+		}
+	}
+	if len(path) == 0 {
+		return nil, false
+	}
+	return path, true
+}
+
+// pathContourFrame 将页面可见轮廓逆变换回对象局部空间，计算自由路径旋转不变的紧致选框
+// 入参: matrix 对象局部到视口坐标系的仿射矩阵, contours 视口坐标下的可见轮廓列表
+// 返回: ofdgo.Box 局部紧致选框, bool 是否计算成功
+func pathContourFrame(matrix ofdgo.Matrix, contours []ofdgo.ObjectContour) (ofdgo.Box, bool) {
+	if len(contours) == 0 {
+		return ofdgo.Box{}, false
+	}
+	inv, ok := matrix.Invert()
+	if !ok {
+		return ofdgo.Box{}, false
+	}
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	found := false
+	for _, contour := range contours {
+		gp, parsed := parseSVGGeometryPath(contour.Path)
+		if !parsed {
+			return ofdgo.Box{}, false
+		}
+		local, err := gp.Transform(inv)
+		if err != nil {
+			return ofdgo.Box{}, false
+		}
+		if len(local) == 0 {
+			continue
+		}
+		bounds, err := local.Bounds()
+		if err != nil {
+			return ofdgo.Box{}, false
+		}
+		minX = math.Min(minX, bounds.X)
+		minY = math.Min(minY, bounds.Y)
+		maxX = math.Max(maxX, bounds.X+bounds.W)
+		maxY = math.Max(maxY, bounds.Y+bounds.H)
+		found = true
+	}
+	if !found || math.IsNaN(minX) || math.IsNaN(minY) || math.IsNaN(maxX) || math.IsNaN(maxY) || math.IsInf(minX, 0) || math.IsInf(minY, 0) || math.IsInf(maxX, 0) || math.IsInf(maxY, 0) {
+		return ofdgo.Box{}, false
+	}
+	w, h := maxX-minX, maxY-minY
+	if w <= 0 || h <= 0 {
+		return ofdgo.Box{}, false
+	}
+	return ofdgo.Box{X: minX, Y: minY, W: w, H: h}, true
 }
 
 // optionalString 读取可选字符串参数，非字符串值返回空字符串
@@ -6553,6 +6755,9 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 					scale = e.editorPathScale(*object.PathObject)
 				}
 				outlineCached, hasOutlineCached := "", false
+				var frameBoxCached ofdgo.Box
+				var frameMatrixCached ofdgo.Matrix
+				hasFrameCached, frameChecked := false, false
 				if object.Type == "PathObject" {
 					path := object.PathObject
 					kind, geometry := path.Shape()
@@ -6583,10 +6788,25 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 							item["outline"] = outline
 							outlineCached, hasOutlineCached = outline, true
 						}
+						if cacheHit && cachedEntry.frameCached {
+							frameBoxCached, frameMatrixCached, hasFrameCached, frameChecked = cachedEntry.frameBox, cachedEntry.frameMatrix, cachedEntry.hasFrame, true
+						} else if boundary, bErr := ofdgo.ParseBox(path.Boundary); bErr == nil {
+							matrix := ofdgo.TranslationMatrix(boundary.X, boundary.Y).Multiply(ofdgo.NewMatrix(path.CTM))
+							if hasOffset {
+								matrix = shift.Multiply(matrix)
+							}
+							if localBox, ok := pathContourFrame(matrix, contours); ok {
+								frameBoxCached, frameMatrixCached, hasFrameCached = localBox, matrix, true
+							}
+							frameChecked = true
+						}
+						if hasFrameCached {
+							item["frame"] = map[string]any{"box": e.editorBox(frameBoxCached), "matrix": e.editorMatrix(frameMatrixCached)}
+						}
 					}
 				}
 				if cacheable {
-					nextCache.entries[id] = editorCachedGeometry{object: object, layerDrawParam: layer.DrawParam, drawDigest: drawDigest, hasDocRes: needDocRes, docResDigest: curDocRes, box: box, contours: contours, outline: outlineCached, hasOutline: hasOutlineCached}
+					nextCache.entries[id] = editorCachedGeometry{object: object, layerDrawParam: layer.DrawParam, drawDigest: drawDigest, hasDocRes: needDocRes, docResDigest: curDocRes, box: box, contours: contours, outline: outlineCached, hasOutline: hasOutlineCached, frameBox: frameBoxCached, frameMatrix: frameMatrixCached, hasFrame: hasFrameCached, frameCached: frameChecked}
 				}
 				if object.Type == "PathObject" || object.Type == "ImageObject" || object.Type == "CompositeObject" {
 					paths := make([]any, len(contours))
@@ -7621,10 +7841,11 @@ func (e *businessEngine) buildCompositeMemberBase(pageIndex int, key string, i i
 	} else {
 		item["parent"] = key
 	}
+	var memberContours []ofdgo.ObjectContour
 	if member.Object.Type == "PathObject" || member.Object.Type == "ImageObject" || member.Object.Type == "CompositeObject" {
-		contours := translateContours(member.Contours, offsetX, offsetY)
-		paths := make([]any, len(contours))
-		for j, contour := range contours {
+		memberContours = translateContours(member.Contours, offsetX, offsetY)
+		paths := make([]any, len(memberContours))
+		for j, contour := range memberContours {
 			paths[j] = map[string]any{"path": contour.Path, "evenOdd": contour.EvenOdd}
 		}
 		item["contours"] = paths
@@ -7652,6 +7873,15 @@ func (e *businessEngine) buildCompositeMemberBase(pageIndex int, key string, i i
 			matrix = shift.Multiply(matrix)
 		}
 		item["oriented"] = map[string]any{"kind": string(kind), "box": e.editorBox(shapeBox), "matrix": e.editorMatrix(matrix)}
+	}
+	if member.Object.Type == "PathObject" && member.Object.PathObject != nil && item["shape"] == nil && item["oriented"] == nil {
+		matrix := member.Matrix
+		if hasOffset {
+			matrix = shift.Multiply(matrix)
+		}
+		if localBox, ok := pathContourFrame(matrix, memberContours); ok {
+			item["frame"] = map[string]any{"box": e.editorBox(localBox), "matrix": e.editorMatrix(matrix)}
+		}
 	}
 	if member.Object.Type == "TextObject" && member.Object.TextObject != nil {
 		object := member.Object.TextObject
