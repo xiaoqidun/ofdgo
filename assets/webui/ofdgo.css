@@ -509,10 +509,64 @@ a:focus-visible {
 	grid-template-columns: repeat(2, var(--editor-control-width));
 }
 
-.editor-actions,
+.editor-actions {
+	grid-template-columns: 36px;
+}
+
+.editor-toolbar .editor-actions .button {
+	padding: 0;
+}
+
+.undo-icon,
+.redo-icon,
+.align-left-icon,
+.align-center-icon,
+.align-right-icon,
+.align-justify-icon,
+.align-distributed-icon {
+	display: inline-block;
+	width: 15px;
+	height: 15px;
+	flex: 0 0 15px;
+	background: currentColor;
+}
+
+.undo-icon,
+.redo-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.redo-icon {
+	transform: scaleX(-1);
+}
+
+.align-left-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='M4 5h16M4 10h11M4 15h16M4 20h11'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.align-center-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='M4 5h16M6.5 10h11M4 15h16M6.5 20h11'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.align-right-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='M4 5h16M9 10h11M4 15h16M9 20h11'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.align-justify-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='M4 5h16M4 10h16M4 15h16M4 20h11'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.align-distributed-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='M4 5h16M4 10h16M4 15h16M4 20h16'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
 .editor-transform,
 .editor-erase {
 	grid-template-columns: var(--editor-control-width);
+}
+
+.editor-erase:has(#eraseButton[data-pressed="true"]:not(:disabled)) #eraseMode:not(:disabled) {
+	color: var(--accent-strong);
 }
 
 .editor-group > .button,
@@ -534,8 +588,30 @@ a:focus-visible {
 	background-position: right 4px center;
 }
 
-.editor-paragraph > .editor-field {
+.text-align-group {
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+	gap: 2px;
+	min-width: 0;
+}
+
+.editor-toolbar .text-align-group .button {
+	width: 100%;
+	min-width: 0;
+	padding: 0;
+}
+
+.paragraph-metrics {
+	grid-column: 1 / -1;
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 6px;
+	min-width: 0;
+}
+
+.paragraph-metrics > .editor-field {
 	grid-column: auto;
+	gap: 4px;
 }
 
 .editor-objects {
@@ -629,7 +705,7 @@ a:focus-visible {
 }
 
 .editor-paragraph {
-	grid-template-columns: var(--editor-control-width) 120px;
+	grid-template-columns: 158px 50px;
 }
 
 .editor-group:has(#textFont) .button {
@@ -652,7 +728,8 @@ a:focus-visible {
 }
 
 .text-highlight,
-.shape-paint {
+.shape-paint,
+.tool-split {
 	display: grid;
 	height: var(--control-height);
 	border-radius: var(--radius-control);
@@ -664,11 +741,13 @@ a:focus-visible {
 	grid-template-columns: minmax(0, 1fr) 11px;
 }
 
-.shape-paint {
+.shape-paint,
+.tool-split {
 	grid-template-columns: minmax(0, 1fr) 15px;
 }
 
 .text-highlight:has([data-pressed="true"]:not(:disabled)),
+.tool-split:has(.button[data-pressed="true"]:not(:disabled)),
 .shape-paint:has(.button[data-pressed="true"]):not(:has(.button:disabled):has(.color-input:disabled)) {
 	background: var(--selected-fill);
 }
@@ -680,16 +759,18 @@ a:focus-visible {
 }
 
 .text-highlight .button,
-.shape-paint .button {
+.shape-paint .button,
+.tool-split .button {
 	min-width: 0;
 	border-radius: var(--radius-control) 0 0 var(--radius-control);
 }
 
-.editor-toolbar .shape-paint .button {
+.editor-toolbar .shape-paint .button,
+.editor-toolbar .tool-split .button {
 	padding: 0;
 }
 
-.editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="true"],
+.editor-toolbar :is(.text-highlight, .shape-paint, .tool-split) .button[data-pressed="true"],
 .editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="mixed"],
 .editor-group:has(#textFont) .text-highlight .button[data-pressed="mixed"]:not(:disabled) {
 	background: transparent;
@@ -709,7 +790,7 @@ a:focus-visible {
 	cursor: default;
 }
 
-.editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="true"]:not(:disabled):hover,
+.editor-toolbar :is(.text-highlight, .shape-paint, .tool-split) .button[data-pressed="true"]:not(:disabled):hover,
 .editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="mixed"]:not(:disabled):hover,
 .editor-group:has(#textFont) .text-highlight .button[data-pressed="mixed"]:not(:disabled):hover {
 	background: color-mix(in srgb, var(--accent) 11%, transparent);
@@ -822,8 +903,44 @@ a:focus-visible {
 	opacity: 0;
 }
 
+.tool-split > select:not([multiple]):not([size]) {
+	min-width: 0;
+	width: 100%;
+	height: 100%;
+	padding: 0;
+	border: 0;
+	border-radius: 0 var(--radius-control) var(--radius-control) 0;
+	background-color: transparent;
+	background-position: center;
+	background-size: 9px 9px;
+	color: transparent;
+	opacity: 0.7;
+	cursor: pointer;
+	transition: background-color 0.16s ease, opacity 0.16s ease;
+}
+
+.tool-split > select:not([multiple]):not([size]):not(:disabled):hover {
+	opacity: 1;
+	background-color: var(--hover-fill);
+}
+
+.tool-split:has(.button[data-pressed="true"]:not(:disabled)) > select:not([multiple]):not([size]):not(:disabled):hover {
+	opacity: 1;
+	background-color: color-mix(in srgb, var(--accent) 11%, transparent);
+}
+
+.tool-split > select:disabled {
+	opacity: 0.48;
+	cursor: not-allowed;
+}
+
+.tool-split option {
+	color: var(--text);
+}
+
 .text-highlight :focus-visible,
-.shape-paint :focus-visible {
+.shape-paint :focus-visible,
+.tool-split :focus-visible {
 	outline-offset: -2px;
 }
 
@@ -5427,23 +5544,29 @@ audio.page-media {
 		background-size: 10px 10px;
 	}
 
+	.editor-group:has(#penTool) {
+		grid-template-columns: repeat(4, 48px);
+	}
+
 	.editor-group:has(#textFont) {
 		grid-template-columns: repeat(7, 36px);
 	}
 
 	.editor-paragraph {
-		grid-template-columns: var(--editor-control-width) 100px;
+		grid-template-columns: 142px 44px;
 	}
 
 	.editor-group:has(#shapeFill) {
 		grid-template-columns: repeat(2, 52px);
 	}
 
-	.shape-paint {
+	.shape-paint,
+	.tool-split {
 		grid-template-columns: minmax(0, 1fr) 14px;
 	}
 
-	.shape-paint .color-input {
+	.shape-paint .color-input,
+	.tool-split > select:not([multiple]):not([size]) {
 		background-position: left 1px center;
 	}
 }

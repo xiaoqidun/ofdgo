@@ -195,7 +195,6 @@ const el = {
 	saveImageButton: document.querySelector("#saveImageButton"),
 	resetCropButton: document.querySelector("#resetCropButton"),
 	multiSelectButton: document.querySelector("#multiSelectButton"),
-	textAlign: document.querySelector("#textAlign"),
 	textWrap: document.querySelector("#textWrap"),
 	textLineHeight: document.querySelector("#textLineHeight"),
 	textSpacing: document.querySelector("#textSpacing"),
@@ -281,6 +280,7 @@ const el = {
 	textSize: document.querySelector("#textSize"),
 	textColor: document.querySelector("#textColor"),
 	drawLineButton: document.querySelector("#drawLineButton"),
+	arrowButton: document.querySelector("#arrowButton"),
 	arrowTool: document.querySelector("#arrowTool"),
 	drawRectangleButton: document.querySelector("#drawRectangleButton"),
 	drawEllipseButton: document.querySelector("#drawEllipseButton"),
@@ -587,6 +587,7 @@ const el = {
 	annotationNote: document.querySelector("#annotationNote"),
 	annotationNoteTitle: document.querySelector("#annotationNoteTitle"),
 	annotationTool: document.querySelector("#annotationTool"),
+	penButton: document.querySelector("#penButton"),
 	penTool: document.querySelector("#penTool"),
 	annotationCreate: document.querySelector("#annotationCreate"),
 	annotationCreateTitle: document.querySelector("#annotationCreateTitle"),
@@ -661,13 +662,15 @@ const selectPicker = new SelectPicker(
 	select => !isTextControlNode(select) && hasPendingCanvasEdit() ? commitPendingEdit(documentTab()) : true,
 );
 const textFormatButtons = [...document.querySelectorAll("[data-text-format]")];
+const textAlignButtons = [...document.querySelectorAll("[data-text-align]")];
 const textBackground = document.querySelector("#textBackground");
+let arrowToolMode = "arrow", penToolMode = "pen-round";
 const editorInputs = new Map();
 const annotationFields = Object.fromEntries(["CreateForm", "CreateCancel", "Content", "Old", "Font", "Text", "TextRow", "Color", "Image", "ImageRow", "Author", "LinkKind", "Address", "AddressRow", "Target", "TargetRow", "X", "Y", "Width", "Height", "Angle", "Opacity", "Tile", "Gap", "GapRow", "Placement", "PlacementLabel", "Pick", "Scope", "Pages"].map(key => [key, document.querySelector(`#annotation${key}`)]));
 const annotationList = new VirtualList(el.annotationsList, createAnnotationRow);
 
 const canvasEditor = new CanvasEditor(el.viewerPanel, {
-	textControls: [el.appearanceButton, el.appearancePanel, el.textAlign, el.textFont, el.textFontToggle, el.textFontAdd, el.textFontList, el.textSize, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, document.querySelector("#textReflow")],
+	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontAdd, el.textFontList, el.textSize, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, document.querySelector("#textReflow")],
 	keepTextFocus: () => el.appearancePanel.open || fontPicker.open || el.confirmPanel.open || el.closePanel.open || el.paragraphPanel.open || canvasEditor.input?.fontDialog,
 	prepareTextCommit: flushEditorInputs,
 	onTextFormat: changeRangeFormat,
@@ -1214,7 +1217,7 @@ for (const button of textFormatButtons) button.addEventListener("click", () => c
 bindEditorInput(textBackground, value => changeRangeFormat("background", value));
 document.addEventListener("pointerdown", flushEditorInputs, true);
 editorClick(el.textWrap, () => changeParagraph(!currentTextStyle().wrap), true);
-el.textAlign.addEventListener("change", () => changeTextAlignment());
+for (const button of textAlignButtons) button.addEventListener("click", () => changeTextAlignment(button.dataset.textAlign));
 bindEditorInput(el.textLineHeight, () => changeParagraph(undefined, "lineHeight"));
 editorClick(el.paragraphButton, () => {
 	const item = currentTextStyle(), editing = canvasEditor.input;
@@ -1456,8 +1459,9 @@ el.redactPanel.addEventListener("close", () => { state.redactRequest = null; el.
 el.redactForm.addEventListener("submit", submitRedactForm);
 el.objectPicker.addEventListener("close", () => { if (!el.objectPicker.open) el.objectPickerList.replaceChildren(); });
 editorSelect(el.penTool, tool => {
+	penToolMode = tool;
 	canvasEditor.select(null);
-	toggleDrawingTool(tool);
+	activateDrawingTool(tool);
 });
 editorSelect(el.annotationTool, async (kind, tab) => {
 	if (kind === "seal") { openStampLibraryPanel(); return; }
@@ -1711,13 +1715,17 @@ for (const [button, direction, command] of [[el.undoButton, -1, "ofdgoUndo"], [e
 for (const [button, tool] of [[el.drawLineButton, "line"], [el.drawRectangleButton, "rectangle"], [el.drawEllipseButton, "ellipse"]]) {
 	editorClick(button, () => toggleDrawingTool(tool));
 }
+editorClick(el.arrowButton, () => toggleDrawingTool(arrowToolMode));
+editorClick(el.penButton, () => {
+	canvasEditor.select(null);
+	toggleDrawingTool(penToolMode);
+});
 editorClick(el.eraseButton, () => toggleDrawingTool(el.eraseMode.value));
 el.eraseMode.addEventListener("change", async () => {
 	const tab = documentTab();
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab, { requireEditing: true })) return;
-	if (isForegroundDocument(tab) && canvasEditor.tool.startsWith("erase-")) {
-		canvasEditor.setTool(el.eraseMode.value);
-		canvasEditor.focus();
+	if (isForegroundDocument(tab) && state.editing && !document.body.hasAttribute("data-busy")) {
+		activateDrawingTool(el.eraseMode.value);
 	}
 });
 for (const button of [el.shapeFill, el.shapeStroke]) {
@@ -1879,17 +1887,15 @@ el.arrowTool.addEventListener("change", async () => {
 	if (await canvasEditor.commitText() && current() && await canvasEditor.commitCrop() && current()) {
 		await waitLightEdit(tab);
 		if (!current()) return;
+		if (tool === "arrow" || tool === "double-arrow") arrowToolMode = tool;
 		const item = canvasEditor.selected;
 		if (lineShape(item?.shape)) {
 			const box = item.geometry;
 			await changeDocument("ofdgoReshapeLine", item, box.x, box.y, box.width, box.height, tool);
 			return;
 		}
-		pageView.setPan(false);
-		state.selectObjects = true;
-		canvasEditor.setTool(tool);
+		activateDrawingTool(tool);
 		updateControls();
-		canvasEditor.focus();
 	}
 });
 el.copyStyleButton.addEventListener("click", async () => {
@@ -7198,9 +7204,10 @@ function inputMillimeters(input, original) {
 	return points === displayPoints(original) ? original : points * 25.4 / 72;
 }
 
-async function changeTextAlignment() {
-	const align = el.textAlign.value, editing = canvasEditor.input, tab = documentTab();
+async function changeTextAlignment(align) {
+	const editing = canvasEditor.input, tab = documentTab();
 	if (!state.ready || state.exporting || document.body.hasAttribute("data-busy") || editing?.composing || editing?.saving || !align) return;
+	if (textAlignButtons.some(button => button.dataset.textAlign === align && button.getAttribute("data-pressed") === "true")) return;
 	const sequence = editing ? editing.alignSequence = (editing.alignSequence || 0) + 1 : 0;
 	try {
 		if (editing) {
@@ -7423,13 +7430,17 @@ async function changeShapeStyle({ target }) {
 	return saved;
 }
 
-function toggleDrawingTool(tool) {
+function activateDrawingTool(tool) {
 	if (!state.editing || document.body.hasAttribute("data-busy")) return;
-	const next = canvasEditor.tool === tool ? "" : tool;
 	state.selectObjects = true;
 	pageView.setPan(false);
-	canvasEditor.setTool(next);
+	canvasEditor.setTool(tool);
 	canvasEditor.focus();
+}
+
+function toggleDrawingTool(tool) {
+	if (!state.editing || document.body.hasAttribute("data-busy")) return;
+	activateDrawingTool(canvasEditor.tool === tool ? "" : tool);
 }
 
 function updateDrawingControls() {
@@ -7444,9 +7455,10 @@ function updateDrawingControls() {
 		setShapePaintState(el.shapeStroke, "true");
 	}
 	const disabled = !state.editing || !state.ready || state.exporting;
-	el.arrowTool.disabled = disabled || !pageCan("insert");
-	el.penTool.disabled = el.arrowTool.disabled;
-	el.penTool.classList.toggle("active", tool.startsWith("pen-"));
+	el.arrowButton.disabled = el.arrowTool.disabled = disabled || !pageCan("insert");
+	el.arrowButton.setAttribute("data-pressed", String(tool === "arrow" || tool === "double-arrow"));
+	el.penButton.disabled = el.penTool.disabled = el.arrowTool.disabled;
+	el.penButton.setAttribute("data-pressed", String(tool.startsWith("pen-")));
 	el.annotationTool.disabled = disabled;
 	for (const [button, name] of [[el.drawLineButton, "line"], [el.drawRectangleButton, "rectangle"], [el.drawEllipseButton, "ellipse"]]) {
 		button.disabled = disabled || !pageCan("insert");
@@ -18469,12 +18481,14 @@ function updateObjectControls(item, reset = false) {
 	el.textWrap.hidden = !!positioned;
 	reflow.disabled = textDisabled || !canEditObject(item, "reflow") || !!canvasEditor.input?.reflow;
 	el.paragraphButton.disabled = el.textLineHeight.disabled;
-	el.textAlign.disabled = el.textSize.disabled || selectionEditing || Boolean(item?.selectionIDs);
+	const alignDisabled = el.textSize.disabled || selectionEditing || Boolean(item?.selectionIDs);
 	const layoutKnown = text === state.textDefaults || Boolean(item?.draft) || canEditObject(item, "layoutKnown");
 	const rich = canvasEditor.input?.rich;
 	const alignment = item?.items && !item.paragraphIDs ? text.align ?? "" : rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : layoutKnown ? text.align || "left" : "";
-	el.textAlign.options[0].textContent = rich || item?.richText || item?.items ? "混合" : "原文";
-	el.textAlign.value = alignment;
+	for (const button of textAlignButtons) {
+		button.disabled = alignDisabled;
+		button.setAttribute("data-pressed", String(!alignDisabled && alignment === button.dataset.textAlign));
+	}
 	el.textLineHeight.placeholder = (rich || item?.richText || item?.items) && text.paragraphHeight === undefined ? "混合" : layoutKnown ? "自动" : "原文";
 	el.textSpacing.placeholder = (rich || item?.richText || item?.items) && text.letterSpacing === undefined ? "混合" : layoutKnown ? "0" : "原文";
 	el.textWrap.setAttribute("data-pressed", !el.textWrap.disabled && selection?.items && text.wrap === undefined ? "mixed" : String(!el.textWrap.disabled && Boolean(text.wrap)));
