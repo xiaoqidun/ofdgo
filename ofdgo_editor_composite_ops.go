@@ -17,9 +17,14 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
+	"image/color"
 	"maps"
+	"math"
+	"reflect"
 	"slices"
+	"strconv"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
@@ -510,4 +515,1047 @@ func (e *Editor) collectCompositeIDs(node *editorXML, ids map[string]string) err
 		}
 	}
 	return nil
+}
+
+// AddCompositeObject 按页面坐标向内部范围末尾添加对象，复用已注册资源
+// 入参: page 页面索引, path 父路径, object 基本对象或复合快照
+// 返回: int 新成员序号, error 错误信息
+func (e *Editor) AddCompositeObject(page int, path ObjectPath, object GraphicObject) (int, error) {
+	indexes, err := e.CopyObjectsToComposite(page, path, []GraphicObject{object}, 0, 0)
+	if err != nil {
+		return 0, err
+	}
+	return indexes[0], nil
+}
+
+// CopyObjectsToComposite 将页面坐标快照复制到内部范围，隔离目标继承样式并分配新标识
+// 保真快照保留原文，全部对象成功后提交一次撤销记录
+// 入参: page 页面索引, path 父路径, objects 当前文档快照或基本对象, dx 页面横向位移, dy 页面纵向位移
+// 返回: []int 新成员序号, error 错误信息
+func (e *Editor) CopyObjectsToComposite(page int, path ObjectPath, objects []GraphicObject, dx, dy float64) ([]int, error) {
+	metadata, err := e.copiedRichTextMetadata(objects)
+	if err != nil {
+		return nil, err
+	}
+	if len(metadata) == 0 {
+		return e.copyObjectsToComposite(page, path, objects, dx, dy)
+	}
+	var indexes []int
+	err = e.Transaction(func(e *Editor) error {
+		var err error
+		indexes, err = e.copyObjectsToComposite(page, path, objects, dx, dy)
+		if err != nil {
+			return err
+		}
+		return e.putCompositeRichTextCopies(page, path, indexes, metadata)
+	})
+	return indexes, err
+}
+
+// copyObjectsToComposite 插入对象原文，由调用方同步富文本语义
+// 入参: page 页面索引, path 父路径, objects 对象快照, dx 横向位移, dy 纵向位移
+// 返回: []int 成员序号, error 校验或提交错误
+func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []GraphicObject, dx, dy float64) ([]int, error) {
+	if !finite(dx) || !finite(dy) {
+		return nil, fmt.Errorf("copy requires finite offsets")
+	}
+	var result []int
+	err := e.editCompositeScope(page, path, func(renderer *Renderer, root *editorCompositeNode, members []*editorCompositeNode) error {
+		if len(objects) == 0 {
+			return nil
+		}
+		owner := root.loadedScope(path.Children)
+		if owner.ref != nil {
+			owner = owner.ref
+		}
+		var boundary, ctm string
+		if owner.object.CompositeObject != nil {
+			boundary, ctm = owner.object.CompositeObject.Boundary, owner.object.CompositeObject.CTM
+		}
+		box, _ := ParseBox(boundary)
+		parent := owner.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(NewMatrix(ctm))
+		inverse, ok := parent.Invert()
+		if !ok {
+			return fmt.Errorf("composite insertion requires an invertible transform")
+		}
+		next := len(members)
+		var targetLayer *editorXML
+		if owner.object.Type == "Page" {
+			if container := owner.node.child("Content"); container != nil {
+				bestOrder := -1
+				for _, child := range container.children {
+					if child.matchesOFD("Layer") {
+						order := layerOrder(child.attr("Type"))
+						if order >= bestOrder {
+							bestOrder = order
+							targetLayer = child
+						}
+					}
+				}
+			}
+		} else if container := owner.node.child("Content"); container != nil {
+			next = 0
+			for _, member := range members {
+				if member.owner != owner || member.span.start < container.close {
+					next++
+				}
+			}
+		}
+		dstScope := e.pageLocalScope(page)
+		if path.Template != "" && renderer != nil {
+			dstScope = renderer.pageResources
+		}
+		var content []byte
+		validation := &editorValidation{Editor: e}
+		for _, source := range objects {
+			var srcScope []*parsedRes
+			restoreOrigin := func() {}
+			if srcOrigin := e.snapshotOrigin(source); srcOrigin != nil && srcOrigin.page != nil && srcOrigin.page.original != nil {
+				srcScope = srcOrigin.page.original.pageResources
+				restoreOrigin = e.bindPageResources(srcOrigin.page.original)
+			}
+			id, err := e.nextID()
+			if err != nil {
+				restoreOrigin()
+				return err
+			}
+			object, err := validation.prepareCopiedObject(id, source)
+			restoreOrigin()
+			if err != nil {
+				return err
+			}
+			maximum := e.maxID
+			object, origin, err := e.copyObjectOrigin(source, object, &maximum)
+			if err != nil {
+				return err
+			}
+			e.maxID = maximum
+			srcLayerStyle := e.copiedLayerStyle(source)
+			object, origin, err = e.remapCopiedObject(object, origin, srcScope, dstScope, page)
+			if err != nil {
+				return err
+			}
+			targetLayerStyle, err := e.copiedTargetLayerStyle(srcLayerStyle, srcScope, dstScope)
+			if err != nil {
+				return err
+			}
+			var data []byte
+			if origin != nil {
+				data, err = editorXMLObject(origin.data, origin.node, origin.object, object)
+				if err == nil {
+					data, err = editorXMLStandalone(data, origin.node)
+				}
+			} else {
+				data, err = editorObjectXML(object)
+			}
+			if err != nil {
+				return err
+			}
+			node, err := newEditorCompositeNode(data)
+			if err != nil {
+				return err
+			}
+			if node.object.Type == "PathObject" {
+				restoreSrc := e.bindParsedScope(srcScope)
+				node.defaults = renderer.drawParamDefaults(srcLayerStyle, nil)
+				style, styleErr := e.resolveEditorStyle(node.object, targetLayerStyle)
+				_, fillErr := e.Color(style.PathObject.FillColor)
+				_, strokeErr := e.Color((*FillColor)(style.PathObject.StrokeColor))
+				restoreSrc()
+				if styleErr != nil && editReason(styleErr) == EditUnsupportedColor || fillErr != nil || strokeErr != nil {
+					node, err = e.wrapCompositePath(renderer, node)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			node.parent, node.boundaryInCTM = IdentityMatrix(), true
+			if object.Type == "CompositeObject" {
+				node.setStates(object.CompositeObject.states)
+			}
+			node.drawParams = []string{targetLayerStyle}
+			if object.Type == "CompositeObject" {
+				if err := node.convertCoordinates(IdentityMatrix(), true); err != nil {
+					return err
+				}
+			}
+			if err := e.isolateCompositeStyle(node); err != nil {
+				return err
+			}
+			if err := e.transformCompositeMember(renderer, node, inverse.Multiply(TranslationMatrix(dx, dy))); err != nil {
+				return err
+			}
+			if !owner.boundaryInCTM {
+				if err := node.convertCoordinates(parent, false); err != nil {
+					return err
+				}
+			}
+			state := object.compositeState()
+			if object.Type == "TextObject" && object.TextObject.layout != nil && !reflect.DeepEqual(state.layout, object.TextObject.layout) {
+				y, _ := strconv.ParseFloat(object.TextObject.TextCode[0].Y, 64)
+				state.layout, state.origin = object.TextObject.layout, [2]float64{0, y}
+			}
+			node.setState(state)
+			for id, state := range node.states {
+				owner.states[id] = state
+			}
+			content = append(content, node.data...)
+			result = append(result, next+len(result))
+		}
+		if owner.object.Type == "Page" {
+			if targetLayer != nil {
+				if targetLayer.open == targetLayer.end {
+					owner.patches = append(owner.patches, editorXMLContent(owner.data, targetLayer, content))
+				} else {
+					owner.patches = append(owner.patches, editorXMLPatch{targetLayer.close, targetLayer.close, content})
+				}
+			} else {
+				layerID, err := e.nextID()
+				if err != nil {
+					return err
+				}
+				layerFrag, err := owner.node.containerXML("Layer", ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: layerID}}, content)
+				if err != nil {
+					return err
+				}
+				if container := owner.node.child("Content"); container != nil {
+					if container.open == container.end {
+						owner.patches = append(owner.patches, editorXMLContent(owner.data, container, layerFrag))
+					} else {
+						owner.patches = append(owner.patches, editorXMLPatch{container.close, container.close, layerFrag})
+					}
+				} else {
+					contentFrag, err := owner.node.containerXML("Content", nil, layerFrag)
+					if err != nil {
+						return err
+					}
+					if owner.node.open == owner.node.end {
+						owner.patches = append(owner.patches, editorXMLContent(owner.data, owner.node, contentFrag))
+					} else {
+						pos := owner.node.close
+						if actions := owner.node.child("Actions"); actions != nil {
+							pos = actions.start
+						}
+						owner.patches = append(owner.patches, editorXMLPatch{pos, pos, contentFrag})
+					}
+				}
+			}
+		} else if container := owner.node.child("Content"); container != nil {
+			if container.open == container.end {
+				owner.patches = append(owner.patches, editorXMLContent(owner.data, container, content))
+			} else {
+				owner.patches = append(owner.patches, editorXMLPatch{container.close, container.close, content})
+			}
+		} else if owner.node.name.Local == "Appearance" {
+			if owner.node.open == owner.node.end {
+				owner.patches = append(owner.patches, editorXMLContent(owner.data, owner.node, content))
+			} else {
+				owner.patches = append(owner.patches, editorXMLPatch{owner.node.close, owner.node.close, content})
+			}
+		} else {
+			content, err := editorXMLContainer("Content", nil, content)
+			if err != nil {
+				return err
+			}
+			content = bytes.TrimPrefix(content, []byte(xml.Header))
+			if owner.node.open == owner.node.end {
+				owner.patches = append(owner.patches, editorXMLContent(owner.data, owner.node, content))
+			} else {
+				owner.patches = append(owner.patches, editorXMLPatch{owner.node.close, owner.node.close, content})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// wrapCompositePath 通过标准矢量实例变换复杂路径，保持渐变坐标与原始颜色节点
+// 入参: renderer 资源度量器, node 复杂路径
+// 返回: *editorCompositeNode 包装节点, error 错误信息
+func (e *Editor) wrapCompositePath(renderer *Renderer, node *editorCompositeNode) (*editorCompositeNode, error) {
+	return e.vectorInstance(renderer, []*editorCompositeNode{node})
+}
+
+// isolateCompositeStyle 固定对象的绘制参数，避免目标容器改变颜色、虚线和端点样式
+// 入参: node 页面坐标中的对象节点
+// 返回: error 错误信息
+func (e *Editor) isolateCompositeStyle(node *editorCompositeNode) error {
+	if err := e.isolateCompositeDefaultPaint(node); err != nil {
+		return err
+	}
+	switch node.object.Type {
+	case "PathObject", "CompositeObject", "CompositeGraphicUnit":
+		id, err := e.neutralDrawParam()
+		if err != nil {
+			return err
+		}
+		for _, source := range node.drawParams {
+			id, err = e.copyDrawParam(source, id, make(map[string]bool))
+			if err != nil {
+				return err
+			}
+		}
+		var parameter string
+		switch node.object.Type {
+		case "PathObject":
+			parameter = node.object.PathObject.DrawParam
+		case "CompositeObject":
+			parameter = node.object.CompositeObject.DrawParam
+		case "CompositeGraphicUnit":
+			parameter = node.node.attr("DrawParam")
+		}
+		id, err = e.copyDrawParam(parameter, id, make(map[string]bool))
+		if err != nil {
+			return err
+		}
+		switch node.object.Type {
+		case "PathObject":
+			object := copyEditorGraphicObject(node.object)
+			object.PathObject.DrawParam = id
+			return node.update(object)
+		case "CompositeObject":
+			object := copyEditorGraphicObject(node.object)
+			object.CompositeObject.DrawParam = id
+			return node.update(object)
+		case "CompositeGraphicUnit":
+			patch, err := editorXMLAttributePatch(node.data, node.node, "DrawParam", id)
+			if err != nil {
+				return err
+			}
+			data := editorPatchXML(node.data, []editorXMLPatch{patch})
+			if bytes.Equal(data, node.data) {
+				return nil
+			}
+			next, err := newEditorCompositeNode(data)
+			if err != nil {
+				return err
+			}
+			node.data, node.node, node.object, node.unit, node.changed = data, next.node, next.object, next.unit, true
+			return nil
+		}
+	}
+	object, err := e.resolveEditorStyleDefaults(node.object, &DrawParam{})
+	if err != nil {
+		return err
+	}
+	if object.Type == "TextObject" {
+		id, err := e.neutralDrawParam()
+		if err != nil {
+			return err
+		}
+		object.TextObject.DrawParam = id
+	}
+	return node.update(object)
+}
+
+// isolateCompositeDefaultPaint 固定基准参数会覆盖的默认透明色，按继承环境复用资源副本
+// 入参: node 待复制的独立节点
+// 返回: error 参数、资源或XML错误
+func (e *Editor) isolateCompositeDefaultPaint(node *editorCompositeNode) error {
+	type resourceKey struct {
+		id           string
+		fill, stroke bool
+	}
+	cache := make(map[resourceKey]string)
+	visiting := make(map[string]bool)
+	var transparent *FillColor
+	var isolate func(*editorCompositeNode, DrawParam) error
+	isolate = func(current *editorCompositeNode, base DrawParam) error {
+		parameter, err := e.editorDrawParam(current.node.attr("DrawParam"), make(map[string]bool))
+		if err != nil {
+			return err
+		}
+		base = *mergeDrawParam(base, parameter)
+		if base.FillColor != nil && base.StrokeColor != nil {
+			return nil
+		}
+		object := current.object
+		path := object.Type == "PathObject" && object.PathObject.FillColor == nil && base.FillColor == nil
+		text := object.Type == "TextObject" && object.TextObject.StrokeColor == nil && base.StrokeColor == nil
+		if path || text {
+			if transparent == nil {
+				transparent, err = e.RGBColor(color.NRGBA{})
+				if err != nil {
+					return err
+				}
+			}
+			updated := copyEditorGraphicObject(object)
+			if path {
+				updated.PathObject.FillColor = transparent
+			} else {
+				updated.TextObject.StrokeColor = (*StrokeColor)(transparent)
+			}
+			return current.update(updated)
+		}
+		if object.Type != "CompositeObject" && object.Type != "CompositeGraphicUnit" {
+			return nil
+		}
+		id := ""
+		if object.Type == "CompositeObject" {
+			id = object.CompositeObject.ResourceID
+		}
+		replacement := id
+		if id != "" {
+			key := resourceKey{editorResourceID(id), base.FillColor != nil, base.StrokeColor != nil}
+			if key.id == "" {
+				key.id = id
+			}
+			if visiting[key.id] {
+				return fmt.Errorf("cyclic composite resource %q", id)
+			}
+			var ok bool
+			replacement, ok = cache[key]
+			if !ok {
+				resource, err := e.compositeDefinition(id)
+				if err != nil {
+					return err
+				}
+				visiting[key.id] = true
+				err = isolate(resource, base)
+				delete(visiting, key.id)
+				if err != nil {
+					return err
+				}
+				replacement = id
+				if resource.changed {
+					for _, entry := range e.resources {
+						if sameResourceID(entry.composite, id) {
+							resource.setStates(entry.states)
+							break
+						}
+					}
+					replacement, err = e.addCompositeResource(resource.data, resource.states)
+					if err != nil {
+						return err
+					}
+					node.remaps = append(node.remaps, e.resources[len(e.resources)-1].objectIDs)
+				}
+				cache[key] = replacement
+			}
+		}
+		var patches []editorXMLPatch
+		var visit func(*editorXML) error
+		visit = func(parent *editorXML) error {
+			for _, child := range parent.children {
+				if classifyOFDNamespace(child.name.Space) == ofdXMLUnknown {
+					continue
+				}
+				switch child.name.Local {
+				case "Content", "PageBlock":
+					if err := visit(child); err != nil {
+						return err
+					}
+				case "TextObject", "PathObject", "CompositeObject", "CompositeGraphicUnit":
+					if child.name.Local == "TextObject" && (base.StrokeColor != nil || child.child("StrokeColor") != nil) || child.name.Local == "PathObject" && (base.FillColor != nil || child.child("FillColor") != nil) {
+						continue
+					}
+					data, err := editorXMLStandalone(current.data[child.start:child.end], child)
+					if err != nil {
+						return err
+					}
+					member, err := newEditorCompositeNode(data)
+					if err != nil {
+						return err
+					}
+					if err := isolate(member, base); err != nil {
+						return err
+					}
+					if member.changed {
+						patches = append(patches, editorXMLPatch{child.start, child.end, member.data})
+					}
+				}
+			}
+			return nil
+		}
+		if err := visit(current.node); err != nil {
+			return err
+		}
+		if len(patches) != 0 {
+			next, err := newEditorCompositeNode(editorPatchXML(current.data, patches))
+			if err != nil {
+				return err
+			}
+			current.data, current.node, current.object, current.unit, current.changed = next.data, next.node, next.object, next.unit, true
+		}
+		if replacement != id {
+			updated := copyEditorGraphicObject(current.object)
+			updated.CompositeObject.ResourceID = replacement
+			return current.update(updated)
+		}
+		return nil
+	}
+	var base DrawParam
+	for _, id := range node.drawParams {
+		parameter, err := e.editorDrawParam(id, make(map[string]bool))
+		if err != nil {
+			return err
+		}
+		base = *mergeDrawParam(base, parameter)
+	}
+	return isolate(node, base)
+}
+
+// neutralDrawParam 注册隔离继承用的基准参数，默认透明色由对象显式保留
+// 返回: string 绘制参数标识, error 错误信息
+func (e *Editor) neutralDrawParam() (string, error) {
+	fill, err := e.RGBColor(color.NRGBA{A: 255})
+	if err != nil {
+		return "", err
+	}
+	zero := 0.0
+	return e.addEditorDrawParam(DrawParam{LineWidth: defaultPathLineWidth, Cap: "Butt", Join: "Miter", MiterLimit: defaultMiterLimit, DashOffset: &zero, DashPatternSet: true, FillColor: fill, StrokeColor: (*StrokeColor)(fill)})
+}
+
+// addEditorDrawParam 注册已校验的绘制参数，相同定义复用资源
+// 入参: draw 绘制参数
+// 返回: string 资源标识, error 错误信息
+func (e *Editor) addEditorDrawParam(draw DrawParam) (string, error) {
+	ctx := context.Background()
+	if e.output != nil && e.output.ctx != nil {
+		ctx = e.output.ctx
+	}
+	return e.addEditorDrawParamContext(ctx, draw)
+}
+
+// addEditorDrawParamContext 注册已校验的参数，编码及引用收集期间响应取消
+// 入参: ctx 取消上下文, draw 绘制参数
+// 返回: string 资源标识, error 编码、扫描或取消错误
+func (e *Editor) addEditorDrawParamContext(ctx context.Context, draw DrawParam) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	draw.ID = ""
+	for _, resource := range e.resources {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if resource.draw != nil {
+			previous := *resource.draw
+			previous.ID = ""
+			if reflect.DeepEqual(previous, draw) {
+				return resource.draw.ID, nil
+			}
+		}
+	}
+	if err := e.prepareSourceIDsContext(ctx); err != nil {
+		return "", err
+	}
+	drawID, err := e.nextID()
+	if err != nil {
+		return "", err
+	}
+	draw.ID = drawID
+	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.root("Res", ofdAttrs{{Name: xml.Name{Local: "BaseLoc"}, Value: "."}})
+		x.start("DrawParams", nil)
+		attrs := ofdAttrs{}
+		for _, pair := range [][2]string{{"ID", draw.ID}, {"Relative", draw.Relative}, {"Cap", draw.Cap}, {"Join", draw.Join}} {
+			attrs.add(pair[0], pair[1])
+		}
+		attrs.number("LineWidth", draw.LineWidth)
+		if draw.LineWidthSet && draw.LineWidth == 0 {
+			attrs.add("LineWidth", "0")
+		}
+		attrs.number("MiterLimit", draw.MiterLimit)
+		if draw.MiterLimitSet && draw.MiterLimit == 0 {
+			attrs.add("MiterLimit", "0")
+		}
+		if draw.DashPattern != "" || draw.DashPatternSet && draw.Relative != "" {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "DashPattern"}, Value: draw.DashPattern})
+		}
+		if draw.DashOffset != nil {
+			attrs.add("DashOffset", ofdNumber(*draw.DashOffset))
+		}
+		x.start("DrawParam", attrs)
+		x.color("FillColor", draw.FillColor)
+		x.color("StrokeColor", (*FillColor)(draw.StrokeColor))
+		x.end("DrawParam")
+		x.end("DrawParams")
+		x.end("Res")
+	})
+	if err != nil {
+		return "", err
+	}
+	refs, err := editorResourceReferencesContext(ctx, data)
+	if err != nil {
+		return "", err
+	}
+	resource := editorResource{name: e.packageName("Res/DrawParams/DrawParam_" + draw.ID + ".xml"), data: data, draw: &draw, references: refs}
+	e.resources = append(e.resources, resource)
+	return draw.ID, nil
+}
+
+// appendCompositeClip 追加独立交集裁剪并记录可还原序号，保留原始裁剪XML
+// 入参: node 对象节点, shape 裁剪路径, matrix 路径到裁剪坐标的变换, track 是否记录还原序号
+// 返回: error 错误信息
+func appendCompositeClip(node *editorCompositeNode, shape PathObject, matrix Matrix, track bool) error {
+	for _, value := range matrix.Values() {
+		if !finite(value) {
+			return fmt.Errorf("clip transform exceeds finite range")
+		}
+	}
+	clip := Clip{Area: []ClipArea{{CTM: matrix.String(), Path: []PathObject{shape}}}}
+	if clips := *editorObjectClips(&node.object); clips != nil && slices.ContainsFunc(clips.Clip, func(previous Clip) bool { return reflect.DeepEqual(previous, clip) }) {
+		return nil
+	}
+	state := node.states[editorObjectID(node.object)]
+	if track {
+		crop := editorCompositeCrop{exists: node.node.child("Clips") != nil}
+		if state.crop != nil {
+			crop = *state.crop
+		}
+		count := 0
+		if clips := node.object.ImageObject.Clips; clips != nil {
+			count = len(clips.Clip)
+		}
+		crop.indexes = append(slices.Clone(crop.indexes), count)
+		state.crop = &crop
+	}
+	data, err := encodeOFDXML(func(x *ofdXML) {
+		x.clips(&Clips{Clip: []Clip{clip}}, "")
+	})
+	if err != nil {
+		return err
+	}
+	data = bytes.TrimPrefix(data, []byte(xml.Header))
+	root, err := parseEditorXML(data)
+	if err != nil {
+		return err
+	}
+	var patch editorXMLPatch
+	if original := node.node.child("Clips"); original != nil {
+		clip, err := editorXMLEncodedFragment(data, root.children[0], original.name.Space)
+		if err != nil {
+			return err
+		}
+		content := append(bytes.Clone(node.data[original.open:original.close]), clip...)
+		patch = editorXMLContent(node.data, original, content)
+	} else {
+		data, err = editorXMLEncodedFragment(data, root, node.node.name.Space)
+		if err != nil {
+			return err
+		}
+		if actions := node.node.child("Actions"); actions != nil {
+			patch = editorXMLPatch{actions.end, actions.end, data}
+		} else {
+			content := append(data, node.data[node.node.open:node.node.close]...)
+			patch = editorXMLContent(node.data, node.node, content)
+		}
+	}
+	updated, err := newEditorCompositeNode(editorPatchXML(node.data, []editorXMLPatch{patch}))
+	if err != nil {
+		return err
+	}
+	node.data, node.node, node.object, node.changed = updated.data, updated.node, updated.object, true
+	node.setState(state)
+	return nil
+}
+
+// resetCompositeImageCrop 恢复图片原始裁剪节点，不还原后续变换和资源替换
+// 入参: node 图片节点
+// 返回: error 错误信息
+func resetCompositeImageCrop(node *editorCompositeNode) error {
+	if node.object.Type != "ImageObject" {
+		return fmt.Errorf("composite member is not an image")
+	}
+	state := node.states[editorObjectID(node.object)]
+	if state.crop == nil {
+		return nil
+	}
+	clips := node.node.child("Clips")
+	if clips == nil || node.object.ImageObject.Clips == nil {
+		state.crop = nil
+		node.setState(state)
+		return nil
+	}
+	var patches []editorXMLPatch
+	if !state.crop.exists && len(node.object.ImageObject.Clips.Clip) == len(state.crop.indexes) {
+		patches = append(patches, editorXMLPatch{clips.start, clips.end, nil})
+	} else {
+		count := 0
+		for _, child := range clips.children {
+			if child.name.Local == "Clip" {
+				if slices.Contains(state.crop.indexes, count) {
+					patches = append(patches, editorXMLPatch{child.start, child.end, nil})
+				}
+				count++
+			}
+		}
+	}
+	updated, err := newEditorCompositeNode(editorPatchXML(node.data, patches))
+	if err != nil {
+		return err
+	}
+	node.data, node.node, node.object, node.changed = updated.data, updated.node, updated.object, true
+	state.crop = nil
+	node.setState(state)
+	return nil
+}
+
+// CropCompositeImage 将内部图片与页面矩形取交集，保留原裁剪、蒙版、变换和边框
+// 只收窄可见区域，撤销恢复上次裁剪，不重采样图片
+// 入参: page 页面索引, path 父复合路径, index 图片序号, box 页面毫米范围
+// 返回: error 错误信息
+func (e *Editor) CropCompositeImage(page int, path ObjectPath, index int, box Box) error {
+	if err := validateCreationBox(box); err != nil {
+		return err
+	}
+	return e.editCompositeObjects(page, path, []int{index}, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
+		node, member := nodes[0], members[0]
+		if !member.Capabilities.CropImage {
+			return fmt.Errorf("composite image cannot be cropped")
+		}
+		before := member.Bounds
+		if box.X <= before.X && box.Y <= before.Y && box.X+box.W >= before.X+before.W && box.Y+box.H >= before.Y+before.H {
+			return nil
+		}
+		if box.X+box.W <= before.X || box.Y+box.H <= before.Y || box.X >= before.X+before.W || box.Y >= before.Y+before.H {
+			return fmt.Errorf("crop does not intersect the image")
+		}
+		clips := node.object.ImageObject.Clips
+		inverse, _ := node.matrix(clips.usesObjectMatrix()).Invert()
+		shape, err := NewShape(ShapeRectangle, box)
+		if err != nil {
+			return err
+		}
+		fill, stroke := true, false
+		shape.Fill, shape.Stroke = &fill, &stroke
+		return appendCompositeClip(node, shape, inverse, true)
+	})
+}
+
+// ResetCompositeImageCrop 仅移除本次编辑追加的裁剪，保留输入文件中的裁剪、蒙版和其他属性
+// 入参: page 页面索引, path 父路径, index 图片序号
+// 返回: error 错误信息
+func (e *Editor) ResetCompositeImageCrop(page int, path ObjectPath, index int) error {
+	return e.editCompositeObjects(page, path, []int{index}, func(_ *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
+		return resetCompositeImageCrop(nodes[0])
+	})
+}
+
+// ResetImageCrop 还原从内部范围粘贴到页面的图片裁剪，保留原始裁剪与父范围限制
+// 仅处理当前会话记录的新增裁剪，无还原记录时不修改对象
+// 入参: page 页面索引, id 图片标识
+// 返回: error 错误信息
+func (e *Editor) ResetImageCrop(page int, id string) error {
+	object, err := e.Object(page, id)
+	if err != nil {
+		return err
+	}
+	if object.Type != "ImageObject" {
+		return fmt.Errorf("object %q is not an image", id)
+	}
+	if object.state == nil || object.state.crop == nil {
+		return nil
+	}
+	origin := e.snapshotOrigin(object)
+	var data []byte
+	if origin == nil {
+		data, err = editorObjectXML(object)
+	} else {
+		data, err = editorXMLObject(origin.data, origin.node, origin.object, object)
+		if err == nil {
+			data, err = editorXMLStandalone(data, origin.node)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	node, err := newEditorCompositeNode(data)
+	if err != nil {
+		return err
+	}
+	node.setState(object.compositeState())
+	if err := resetCompositeImageCrop(node); err != nil {
+		return err
+	}
+	node.object.setCompositeState(node.states[id])
+	if origin == nil {
+		return e.UpdateObject(page, id, node.object)
+	}
+	node.node.parent = origin.node.parent
+	next := &editorObjectOrigin{page: origin.page, data: node.data, node: node.node, object: node.object}
+	return e.updateObjectOrigins(page, []GraphicObject{node.object}, true, map[string]*editorObjectOrigin{id: next})
+}
+
+// FitCompositeImage 按原像素比例适应或填充内部图片框，保留轴方向、原始裁剪和蒙版
+// 入参: page 页面索引, path 父路径, index 图片序号, mode 为contain或cover
+// 返回: error 错误信息
+func (e *Editor) FitCompositeImage(page int, path ObjectPath, index int, mode string) error {
+	return e.editCompositeObjects(page, path, []int{index}, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
+		node := nodes[0]
+		if !members[0].Capabilities.FitImage {
+			return fmt.Errorf("composite image fitting is not supported")
+		}
+		before, changed := node.data, node.changed
+		id := editorObjectID(node.object)
+		state := node.states[id]
+		defer func() {
+			if bytes.Equal(before, node.data) && reflect.DeepEqual(state, node.states[id]) {
+				node.changed = changed
+			}
+		}()
+		if err := resetCompositeImageCrop(node); err != nil {
+			return err
+		}
+		object := cloneEditorData(node.object)
+		if err := e.fitImage(object.ImageObject, mode); err != nil {
+			return err
+		}
+		object.ImageObject.Clips = node.object.ImageObject.Clips
+		if err := node.update(object); err != nil {
+			return err
+		}
+		if mode == "contain" {
+			return nil
+		}
+		box, _ := ParseBox(object.ImageObject.Boundary)
+		shape, err := NewShape(ShapeRectangle, Box{W: box.W, H: box.H})
+		if err != nil {
+			return err
+		}
+		fill, stroke := true, false
+		shape.Fill, shape.Stroke = &fill, &stroke
+		frame := node.parent.Multiply(TranslationMatrix(box.X, box.Y))
+		if !node.boundaryInCTM {
+			frame = TranslationMatrix(box.X, box.Y).Multiply(node.parent)
+		}
+		clips := object.ImageObject.Clips
+		inverse, ok := node.matrix(clips.usesObjectMatrix()).Invert()
+		if !ok {
+			return fmt.Errorf("fitted image transform is not invertible")
+		}
+		return appendCompositeClip(node, shape, inverse.Multiply(frame), true)
+	})
+}
+
+// matrix 获取对象局部坐标到页面的变换，兼容旧式内联边界
+// 入参: transform 是否包含对象CTM
+// 返回: Matrix 坐标变换
+func (n *editorCompositeNode) matrix(transform bool) Matrix {
+	boundary, ctm := editorGeometry(n.object)
+	box, _ := ParseBox(boundary)
+	m := IdentityMatrix()
+	if transform {
+		m = NewMatrix(ctm)
+		if n.object.Type == "ImageObject" && ctm == "" {
+			m = Matrix{a: box.W, d: box.H}
+		}
+	}
+	if n.boundaryInCTM || n.object.Type == "CompositeObject" || n.object.Type == "CompositeGraphicUnit" {
+		return n.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(m)
+	}
+	if !transform {
+		return TranslationMatrix(box.X, box.Y)
+	}
+	return TranslationMatrix(box.X, box.Y).Multiply(n.parent).Multiply(m)
+}
+
+// UpdateCompositeText 修改内部文字，原文保留定位，已知段落按排版选项重排
+// 空样式保留原字体、字号和颜色，显式改变字号时重新排版并保留首行基线
+// 方向和字形映射沿用RewriteText的定位校验，不改变原文中未修改的属性
+// 入参: page 页面索引, path 父复合路径, index 成员序号, value 文字, style 文字样式增量
+// 返回: error 错误信息
+func (e *Editor) UpdateCompositeText(page int, path ObjectPath, index int, value string, style TextStyle) error {
+	return e.changeCompositeText(page, path, []int{index}, &value, style, nil, nil)
+}
+
+// StyleCompositeText 批量修改内部文字字体、字号或颜色，已知段落重排，原文保留定位
+// 更换字体时同步字形索引，无法逐字映射时需显式重排，缺字使整批操作失败
+// 入参: page 页面索引, path 父复合路径, indexes 成员序号, style 文字样式增量
+// 返回: error 错误信息
+func (e *Editor) StyleCompositeText(page int, path ObjectPath, indexes []int, style TextStyle) error {
+	return e.changeCompositeText(page, path, indexes, nil, style, nil, nil)
+}
+
+// LayoutCompositeText 显式重排内部普通文字，保留原始基线、变换、裁剪和绘制属性
+// 段落选项随标准TextCode定位保存，撤销重做及重新打开时恢复
+// 入参: page 页面索引, path 父路径, index 成员序号, value 原文, options 段落选项
+// 返回: error 错误信息
+func (e *Editor) LayoutCompositeText(page int, path ObjectPath, index int, value string, options TextLayout) error {
+	return e.changeCompositeText(page, path, []int{index}, &value, TextStyle{}, &options, nil)
+}
+
+// ResizeCompositeTextFrame 调整内部文字框本地宽度并按指定段落选项重排
+// 入参: page 页面索引, path 父路径, index 成员序号, offset 左侧偏移, width 宽度, options 段落选项
+// 返回: error 错误信息
+func (e *Editor) ResizeCompositeTextFrame(page int, path ObjectPath, index int, offset, width float64, options TextLayout) error {
+	return e.changeCompositeText(page, path, []int{index}, nil, TextStyle{}, &options, &Box{X: offset, W: width})
+}
+
+// changeCompositeText 生成独立文字副本，全部校验通过后合并原文
+// 入参: page 页面索引, path 父复合路径, indexes 成员序号, value 新内容，nil保留定位, style 样式增量, options 显式段落选项, frame 可选文字框调整
+// 返回: error 错误信息
+func (e *Editor) changeCompositeText(page int, path ObjectPath, indexes []int, value *string, style TextStyle, options *TextLayout, frame *Box) error {
+	return e.editCompositeObjects(page, path, indexes, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
+		for i, node := range nodes {
+			if err := e.updateCompositeText(node, members[i], value, style, options, frame); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// updateCompositeText 按有效样式更新单个内部文字节点并保留段落基线
+// 入参: node 原文节点, member 有效快照, value 新内容, style 样式增量, options 段落选项, frame 文字框调整
+// 返回: error 错误信息
+func (e *Editor) updateCompositeText(node *editorCompositeNode, member CompositeMember, value *string, style TextStyle, options *TextLayout, frame *Box) error {
+	if style.Reflow {
+		options = &TextLayout{AutoBidi: true}
+	}
+	if node.object.Type != "TextObject" {
+		return fmt.Errorf("composite text style is not supported")
+	}
+	rewriteOnly := value != nil && options == nil && frame == nil && style.Color == "" && (style.Font == "" || style.Font == member.Object.TextObject.Font) && (style.Size == 0 || style.Size == member.Object.TextObject.Size)
+	if !member.Capabilities.ReplaceFont && !(rewriteOnly && member.Capabilities.RewriteText) {
+		return fmt.Errorf("composite text style is not supported")
+	}
+	object := cloneEditorData(node.object)
+	text := cloneEditorData(member.Object.TextObject)
+	state := node.states[editorObjectID(node.object)]
+	if state.layout == nil && text.layout != nil {
+		x, _, err := e.richPlainOffset(*text)
+		if err != nil {
+			return err
+		}
+		y, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
+		state.layout, state.origin = text.layout, [2]float64{x, y}
+	}
+	content, layout := text.TextLayout()
+	original := content
+	if style.Font != "" {
+		if state.layout == nil && options == nil && (style.Size == 0 || style.Size == text.Size) {
+			replacement := content
+			if value != nil {
+				replacement = *value
+			}
+			if err := e.RewriteTextWithFont(text, replacement, style.Font); err != nil {
+				return err
+			}
+		} else {
+			text.Font = style.Font
+		}
+	}
+	if value != nil {
+		content = *value
+	}
+	if options != nil {
+		layout = *options
+	}
+	if frame != nil {
+		if !node.boundaryInCTM {
+			text = compositeBoundary(GraphicObject{Type: "TextObject", TextObject: text}, node.parent, true).TextObject
+		}
+		resized, err := text.ResizeTextFrame(frame.X, frame.W)
+		if err != nil {
+			return err
+		}
+		text = &resized
+		if !node.boundaryInCTM {
+			text = compositeBoundary(GraphicObject{Type: "TextObject", TextObject: text}, node.parent, false).TextObject
+		}
+		object.TextObject.Boundary, object.TextObject.CTM = text.Boundary, text.CTM
+	}
+	if options == nil && frame == nil && state.layout == nil && (style.Size == 0 || style.Size == text.Size) && content != original {
+		if err := e.RewriteText(text, content); err != nil {
+			return err
+		}
+		object.TextObject.TextCode = text.TextCode
+		object.TextObject.CGTransform = text.CGTransform
+	} else if options != nil || content != original || style.Size != 0 && style.Size != text.Size || state.layout != nil && style.Font != "" && style.Font != object.TextObject.Font {
+		if style.Size != 0 {
+			text.Size = style.Size
+		}
+		if state.layout == nil {
+			before := *member.Object.TextObject
+			if len(before.TextCode) == 0 {
+				return fmt.Errorf("text codes are empty")
+			}
+			resolved := textCodeOrigins(before.TextCode, 0)
+			origin, err := creationNumbers(resolved[0].X+" "+resolved[0].Y, 2)
+			if err != nil {
+				return err
+			}
+			netX := origin[0]
+			if layout.Align == "center" || layout.Align == "right" || layout.Align == "justify" || layout.Align == "distributed" {
+				netX = 0
+			} else {
+				probe := cloneEditorData(before)
+				if style.Font != "" && probe.Font != style.Font {
+					if _, fontErr := e.editorFont(probe.Font); fontErr != nil {
+						probe.Font = style.Font
+					}
+				}
+				if err := e.LayoutText(&probe, original, layout); err == nil && len(probe.TextCode) > 0 {
+					if baseX, parseErr := strconv.ParseFloat(probe.TextCode[0].X, 64); parseErr == nil && finite(baseX) && baseX != 0 {
+						if baseX > 0 {
+							netX = math.Max(0, origin[0]-baseX)
+						} else if origin[0] == 0 {
+							netX = 0
+						} else {
+							netX = origin[0] - baseX
+						}
+					}
+				}
+			}
+			state.origin = [2]float64{netX, origin[1]}
+		} else if options != nil && (layout.Align == "center" || layout.Align == "right" || layout.Align == "justify" || layout.Align == "distributed") {
+			state.origin[0] = 0
+		}
+		if err := e.layoutCompositeText(text, content, layout, state.origin); err != nil {
+			return err
+		}
+		object.TextObject.Size, object.TextObject.TextCode = text.Size, text.TextCode
+		object.TextObject.CGTransform = text.CGTransform
+		if frame != nil {
+			text.layout.autoWidth = false
+		}
+		state.layout = text.layout
+	}
+	if style.Font != "" && style.Font != object.TextObject.Font {
+		if err := e.prepareText(text); err != nil {
+			return err
+		}
+		object.TextObject.Font = style.Font
+		object.TextObject.CGTransform = text.CGTransform
+	}
+	if style.Color != "" {
+		if err := creationColor(&FillColor{Value: style.Color}); err != nil {
+			return err
+		}
+		var r, g, b float64
+		fmt.Sscan(style.Color, &r, &g, &b)
+		fill, err := e.RGBColor(color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255})
+		if err != nil {
+			return err
+		}
+		object.TextObject.FillColor = editorStyleColor(fill, member.Object.TextObject.FillColor)
+	}
+	object.TextObject.layout = state.layout
+	if err := node.update(object); err != nil {
+		return err
+	}
+	node.setState(state)
+	return nil
+}
+
+// layoutCompositeText 重排普通文字并保持原首行基线起点
+// 入参: text 有效文字样式, value 新内容, options 段落选项, origin 原始基线起点
+// 返回: error 错误信息
+func (e *Editor) layoutCompositeText(text *TextObject, value string, options TextLayout, origin [2]float64) error {
+	if err := e.LayoutText(text, value, options); err != nil {
+		return err
+	}
+	baseline, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
+	for i := range text.TextCode {
+		code := &text.TextCode[i]
+		cx, _ := strconv.ParseFloat(code.X, 64)
+		cy, _ := strconv.ParseFloat(code.Y, 64)
+		code.X, code.Y = ofdNumber(cx+origin[0]), ofdNumber(cy+origin[1]-baseline)
+	}
+	return e.prepareText(text)
 }

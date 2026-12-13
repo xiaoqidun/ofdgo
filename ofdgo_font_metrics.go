@@ -16,15 +16,166 @@ package ofdgo
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/go-text/typesetting/di"
+	typefont "github.com/go-text/typesetting/font"
+	"github.com/go-text/typesetting/harfbuzz"
+	"github.com/go-text/typesetting/language"
+	"github.com/go-text/typesetting/shaping"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+	"golang.org/x/image/math/fixed"
 )
+
+// fontShapingBufferLimit 限制字体实例长期保留的字形缓冲容量
+const fontShapingBufferLimit = 4096
+
+// FontMetrics 提供不依赖绘图库的字体度量，所有整数尺寸使用字体设计单位
+// VerticalMetrics依次返回非负的上升高度、下降高度和行间隙
+// Write返回独立的SFNT数据，调用方不得修改字体实例
+type FontMetrics interface {
+	UnitsPerEm() uint16
+	NumGlyphs() uint16
+	GlyphIndex(rune) uint16
+	GlyphAdvance(uint16) uint16
+	VerticalMetrics() (uint16, uint16, uint16)
+	Write() []byte
+}
+
+// FontOutlines 提供基线原点、纵轴向下的字形轮廓，不绑定字体实现
+// GlyphOutline返回只读路径，字号与路径单位为毫米
+type FontOutlines interface {
+	FontMetrics
+	GlyphOutline(glyph uint16, size float64) (GeometryPath, error)
+}
+
+// FontOutlineBatch 批量提取指定字形，不经过字符映射或文字塑形
+// 返回路径与输入编号一一对应，允许重复编号和空轮廓，路径只读
+type FontOutlineBatch interface {
+	FontOutlines
+	GlyphOutlines(glyphs []uint16, size float64) ([]GeometryPath, error)
+}
+
+// FontGlyphDiagnostics 提供已提取字形的恢复提示，不将提示作为轮廓解析失败
+// 字形不存在或不支持的指令仍由GlyphOutline返回错误
+type FontGlyphDiagnostics interface {
+	FontMetrics
+	GlyphWarning(glyph uint16) error
+}
+
+// FontGlyphBounds 提供与字形轮廓一致的边界，字号及边界单位为毫米
+// 不使用字体全局边界替代单个字形，空轮廓返回零边界
+type FontGlyphBounds interface {
+	FontOutlines
+	GlyphBounds(glyph uint16, size float64) (Box, error)
+}
+
+// FontShaper 提供可选的横向文字塑形，仅用于显式新建或重排
+// 字形按逻辑簇顺序排列，Cluster使用原文的符文索引，坐标为毫米且纵轴向下
+type FontShaper interface {
+	FontMetrics
+	ShapeText(value string, size float64) ([]ShapedGlyph, error)
+}
+
+// TextShapeOptions 指定文字塑形参数，Bidi启用双向及脚本分段，不执行字体回退
+// Direction为空或ltr时从左向右，rtl时从右向左；Script为四字母ISO15924代码，空值自动检测
+// Bidi启用时Direction指定段落方向，各文字片段按双向算法排列
+// Language为语言标签，Features为逗号分隔的全局OpenType特性，如kern=0,liga=1，不接受字符区间
+// 零值保持原有FontShaper行为，非零值要求FontShaperOptions能力
+type TextShapeOptions struct {
+	Bidi      bool
+	Direction string
+	Script    string
+	Language  string
+	Features  string
+}
+
+// FontShaperOptions 提供显式可配置塑形，簇与坐标遵循FontShaper约定
+// 右向左文字仍按逻辑簇返回，视觉顺序由X和Y保留
+type FontShaperOptions interface {
+	FontShaper
+	ShapeTextWithOptions(value string, size float64, options TextShapeOptions) ([]ShapedGlyph, error)
+}
+
+// FontShaperRun 保留完整单行原文的上下文，仅塑形指定区间，不执行字体回退
+// start和end为原文的符文索引，区间左闭右开，返回Cluster仍使用原文索引
+// 调用方负责方向和脚本分段，options.Bidi须为false；坐标相对当前区间的基线起点
+// value为已校验的原文符文序列，调用期间不得修改，返回结果不引用该切片
+type FontShaperRun interface {
+	FontShaperOptions
+	ShapeTextRun(value []rune, start, end int, size float64, options TextShapeOptions) ([]ShapedGlyph, error)
+}
+
+// ShapedGlyph 保存塑形后的字形、原文簇和基线定位
+// VisualOrder为簇从左到右的零起始顺序，同簇字形共用顺序
+type ShapedGlyph struct {
+	Glyph         uint16
+	Cluster       int
+	VisualOrder   int
+	X, Y, Advance float64
+}
+
+// ResolvedFont 保存字体来源和只读字体数据，不将外部字体写入文档
+type ResolvedFont struct {
+	Data   []byte
+	Source string
+	Face   *FontFace
+	Exact  bool
+	digest [32]byte
+}
+
+// PreparedFont 保存绘制用字体及GID、CID到包装字符的映射，所有数据只读
+// Data可与源编码不同，原始资源仍由ResolveFont和Reader保留
+type PreparedFont struct {
+	ResolvedFont
+	Glyphs     map[uint16]rune
+	CIDs       map[uint16]rune
+	cidToGID   map[uint16]uint16
+	numGlyphs  uint16
+	preferCID  bool
+	hasPacked  bool
+	definition *Font
+}
+
+// preparedFontCacheKey 按原始字体摘要与是否构建私用区映射隔离准备结果
+type preparedFontCacheKey struct {
+	digest  [32]byte
+	fixCmap bool
+}
+
+// FontBackend 统一字体来源与度量，exact禁止使用无关回退字体
+// ResolveFont不得递归调用Renderer.ResolveFont，OpenFont不得修改输入数据
+type FontBackend interface {
+	Backend
+	ResolveFont(renderer *Renderer, id string, exact bool) (ResolvedFont, error)
+	OpenFont(data []byte) (FontMetrics, error)
+}
+
+// resolvedFontKey 区分只读资源的字体标识与精确匹配要求
+type resolvedFontKey struct {
+	id         string
+	exact      bool
+	definition *Font
+}
+
+// resolvedFontResult 缓存字体解析结果及不可用原因
+type resolvedFontResult struct {
+	font ResolvedFont
+	err  error
+}
 
 // sfntGlyphBoundsSlot 保存单个字形的无量纲设计单位边界及原子状态
 type sfntGlyphBoundsSlot struct {
@@ -88,6 +239,262 @@ type glyphGeometry struct{ path GeometryPath }
 
 // sfntResourceMetrics 隔离资源解析器的度量实现
 type sfntResourceMetrics struct{ *basefont.SFNT }
+
+// fontShaper 使用字体度量和原始数据提供可配置塑形，不依赖绘图后端
+type fontShaper struct {
+	metrics     FontMetrics
+	shapeMu     sync.Mutex
+	shapeFont   *harfbuzz.Font
+	shapeFace   *typefont.Face
+	shapeBuffer *harfbuzz.Buffer
+}
+
+// shapingFace 固定双向排版的字体来源，不隐式替换字体
+type shapingFace struct{ face *typefont.Face }
+
+// ResolveFont 使用配置的字体后端解析资源，保留精确匹配与回退的区别
+// 页面取消及后端取消、超时结果不缓存，后续调用可重试
+// 入参: id 字体资源标识, exact 是否要求精确匹配
+// 返回: ResolvedFont 字体与来源, error 解析错误
+func (r *Renderer) ResolveFont(id string, exact bool) (ResolvedFont, error) {
+	if r.pageContext != nil {
+		if err := r.pageContext.Err(); err != nil {
+			return ResolvedFont{}, err
+		}
+	}
+	if r.backends.Fonts == nil {
+		return ResolvedFont{}, fmt.Errorf("fonts: %w", ErrBackendUnavailable)
+	}
+	key := resolvedFontKey{id: id, exact: exact, definition: r.fontDefinition(id)}
+	if key.definition != nil && key.definition.ID != "" {
+		key.id = key.definition.ID
+	}
+	if cached, ok := r.resolvedFonts[key]; ok {
+		return cached.font, cached.err
+	}
+	resolved, err := r.backends.Fonts.ResolveFont(r, key.id, exact)
+	if r.pageContext != nil {
+		if err := r.pageContext.Err(); err != nil {
+			return ResolvedFont{}, err
+		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ResolvedFont{}, err
+	}
+	key.definition = r.fontDefinition(id)
+	if key.definition != nil && key.definition.ID != "" {
+		key.id = key.definition.ID
+	}
+	r.resolvedFonts[key] = resolvedFontResult{font: resolved, err: err}
+	return resolved, err
+}
+
+// PrepareFont 统一处理内嵌字体包装和索引映射，供各编译器复用并合并并发修复请求
+// 子渲染器按原始内容复用只读包装结果，各文档及页面作用域保留独立的来源信息
+// 入参: id 字体资源标识
+// 返回: *PreparedFont 绘制字体, error 字体解析错误
+func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
+	return r.prepareFont(id, true)
+}
+
+// prepareFontNative 为库内原生渲染与导出准备字体，默认后端跳过私用区cmap重建
+// 入参: id 字体资源标识
+// 返回: *PreparedFont 绘制字体, error 字体解析错误
+func (r *Renderer) prepareFontNative(id string) (*PreparedFont, error) {
+	switch r.backends.Fonts.(type) {
+	case SFNTBackend, *SFNTBackend:
+		return r.prepareFont(id, false)
+	default:
+		return r.prepareFont(id, true)
+	}
+}
+
+// prepareFont 按是否构建私用区映射准备并缓存字体，健康SFNT在原生路径零拷贝直通
+// 入参: id 字体资源标识, fixCmap 是否强制重建含私用区cmap及Glyphs映射
+// 返回: *PreparedFont 绘制字体, error 字体解析错误
+func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
+	if r.pageContext != nil {
+		if err := r.pageContext.Err(); err != nil {
+			return nil, err
+		}
+	}
+	origID := id
+	definition := r.fontDefinition(id)
+	if definition != nil && definition.ID != "" {
+		id = definition.ID
+	}
+	localCache := r.preparedFonts
+	if !fixCmap {
+		localCache = r.preparedNativeFonts
+	}
+	if cached := localCache[id]; cached != nil && cached.definition == definition {
+		if origID != id {
+			localCache[origID] = cached
+		}
+		return cached, nil
+	}
+	resolved, err := r.ResolveFont(id, false)
+	if err != nil {
+		return nil, err
+	}
+	definition = r.fontDefinition(id)
+	if definition != nil && definition.ID != "" {
+		id = definition.ID
+	}
+	prepared := &PreparedFont{ResolvedFont: resolved, definition: definition}
+	if r.textContentOnly && len(resolved.Data) == len(lightMetricsSentinel) && resolved.Data[0] == lightMetricsSentinel[0] && resolved.digest != ([32]byte{}) {
+		localCache[id] = prepared
+		if origID != id {
+			localCache[origID] = prepared
+		}
+		return prepared, nil
+	}
+	if definition != nil && definition.FontFile != "" && len(resolved.Data) > 0 {
+		digest := resolved.digest
+		if digest == ([32]byte{}) {
+			digest = r.fontDigest(resolved.Data)
+		}
+		key := preparedFontCacheKey{digest: digest, fixCmap: fixCmap}
+		ctx := r.pageContext
+		if ctx == nil {
+			ctx = r.outputContext()
+		}
+		content, err := r.fontPreparations.load(ctx, key, func() (PreparedFont, int, error) {
+			out := PreparedFont{ResolvedFont: ResolvedFont{Data: resolved.Data, digest: digest}, hasPacked: fixCmap}
+			if !fixCmap {
+				if fixed, data, missingCmap, fixErr := basefont.FixDataForNative(resolved.Data, true); fixErr == nil {
+					out.Data = data
+					if fixed {
+						out.digest = r.fontDigest(data)
+					}
+					out.numGlyphs = sfntDataNumGlyphs(out.Data)
+					if cidToGID := basefont.CFFCIDToGID(resolved.Data); len(cidToGID) > 0 {
+						out.cidToGID = cidToGID
+						if missingCmap || !basefont.HasSFNTCmapMapping(resolved.Data) {
+							out.preferCID = true
+						}
+					}
+				} else {
+					out.numGlyphs = sfntDataNumGlyphs(out.Data)
+					out.cidToGID = basefont.CFFCIDToGID(resolved.Data)
+				}
+			} else if fixed, data, mapping, missingCmap, fixErr := basefont.FixDataAggressive(resolved.Data, true, true); fixErr == nil {
+				out.Data = data
+				if fixed {
+					out.digest = r.fontDigest(data)
+				}
+				out.numGlyphs = sfntDataNumGlyphs(out.Data)
+				cidToGID := basefont.CFFCIDToGID(resolved.Data)
+				if len(cidToGID) > 0 {
+					out.cidToGID = cidToGID
+				}
+				if mapping != nil {
+					glyphCap := len(mapping)
+					if out.numGlyphs > 0 && int(out.numGlyphs) < glyphCap {
+						glyphCap = int(out.numGlyphs)
+					}
+					out.Glyphs = make(map[uint16]rune, glyphCap)
+					for character, glyph := range mapping {
+						if character == basefont.PackedGlyphRune(glyph) {
+							out.Glyphs[glyph] = character
+						}
+					}
+					for character, glyph := range mapping {
+						if _, ok := out.Glyphs[glyph]; !ok {
+							out.Glyphs[glyph] = character
+						}
+					}
+					if len(cidToGID) > 0 {
+						cids := make(map[uint16]rune, len(cidToGID))
+						for cid, gid := range cidToGID {
+							if mapped, ok := out.Glyphs[gid]; ok {
+								cids[cid] = mapped
+							}
+						}
+						out.CIDs = cids
+						if missingCmap || !basefont.HasSFNTCmapMapping(resolved.Data) {
+							out.preferCID = true
+						}
+					}
+				}
+			} else {
+				out.CIDs = basefont.GetCFFCIDRuneMap(resolved.Data)
+				out.cidToGID = basefont.CFFCIDToGID(resolved.Data)
+				out.numGlyphs = sfntDataNumGlyphs(out.Data)
+			}
+			cost := len(out.Data) + (len(out.Glyphs)+len(out.CIDs)+len(out.cidToGID))*16 + 512
+			return out, cost, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		prepared.Data, prepared.Glyphs, prepared.CIDs, prepared.cidToGID, prepared.numGlyphs, prepared.preferCID, prepared.hasPacked, prepared.digest = content.Data, content.Glyphs, content.CIDs, content.cidToGID, content.numGlyphs, content.preferCID, content.hasPacked, content.digest
+	}
+	localCache[id] = prepared
+	if origID != id {
+		localCache[origID] = prepared
+	}
+	return prepared, nil
+}
+
+// sfntDataNumGlyphs 零分配读取独立SFNT数据maxp表中的字形总数
+// 入参: data SFNT字体字节
+// 返回: uint16 字形总数，无法识别时返回0
+func sfntDataNumGlyphs(data []byte) uint16 {
+	if len(data) < 12 {
+		return 0
+	}
+	numTables := int(binary.BigEndian.Uint16(data[4:6]))
+	if len(data) < 12+numTables*16 {
+		return 0
+	}
+	for i := range numTables {
+		pos := 12 + i*16
+		if data[pos] == 'm' && data[pos+1] == 'a' && data[pos+2] == 'x' && data[pos+3] == 'p' {
+			off := uint64(binary.BigEndian.Uint32(data[pos+8 : pos+12]))
+			length := uint64(binary.BigEndian.Uint32(data[pos+12 : pos+16]))
+			if length >= 6 && off+6 <= uint64(len(data)) {
+				return binary.BigEndian.Uint16(data[int(off)+4 : int(off)+6])
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+// fontDigest 计算字体字节内容的SHA-256摘要
+// 入参: data 字体数据
+// 返回: [32]byte 字体摘要
+func (r *Renderer) fontDigest(data []byte) [32]byte {
+	return sha256.Sum256(data)
+}
+
+// resetFontCache 重置字体解析及字形缓存，替换为新本地实例而不清空跨Fork共享缓存
+func (r *Renderer) resetFontCache() {
+	r.fontSourcesCache = newFontSourceCache(r.runtime())
+	r.resetFontBackendCache()
+}
+
+// resetFontBackendCache 重置后端字体对象缓存，替换为新本地实例而不清空跨Fork共享缓存
+func (r *Renderer) resetFontBackendCache() {
+	runtime := r.runtime()
+	r.sharedBackendStates = make(map[any]any)
+	r.preparedFonts = make(map[string]*PreparedFont)
+	r.preparedNativeFonts = make(map[string]*PreparedFont)
+	r.fontPreparations = newRenderCache[preparedFontCacheKey, PreparedFont](runtime, 64<<20)
+	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
+	if r.fontSourcesCache != nil {
+		r.fontSourcesCache.fallback = ResolvedFont{}
+		r.fontSourcesCache.fallbackRead = false
+	}
+	r.fontMetrics = newRenderCache[[32]byte, FontMetrics](runtime, 64<<20)
+	r.glyphOutlines = newRenderCache[glyphOutlineKey, GeometryPath](runtime, 16<<20)
+	for _, state := range r.backendStates {
+		if fonts, ok := state.(interface{ resetFonts() }); ok {
+			fonts.resetFonts()
+		}
+	}
+}
 
 // sfntSerif 从OpenType OS/2表家族分类与PANOSE参数识别衬线字体
 // 入参: os2 OS/2表字节
@@ -381,3 +788,288 @@ func openSFNTFont(data []byte, digest [32]byte) (FontMetrics, error) {
 	metrics.fontShaper = &fontShaper{metrics: metrics}
 	return metrics, nil
 }
+
+// canonicalLanguageTag 按BCP47语法校验并规范化语言标签，不引入外部语言包
+// 入参: raw 原始语言标签
+// 返回: string 规范化语言标签, error 语法错误
+func canonicalLanguageTag(raw string) (string, error) {
+	normalized := strings.ReplaceAll(raw, "_", "-")
+	if normalized == "" || strings.HasPrefix(normalized, "-") || strings.HasSuffix(normalized, "-") {
+		return "", fmt.Errorf("invalid language tag %q", raw)
+	}
+	parts := strings.Split(normalized, "-")
+	for i, part := range parts {
+		if len(part) == 0 || len(part) > 8 {
+			return "", fmt.Errorf("invalid language tag %q", raw)
+		}
+		alphaOnly := true
+		for j := 0; j < len(part); j++ {
+			c := part[j]
+			isAlpha := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+			isDigit := c >= '0' && c <= '9'
+			if !isAlpha && !isDigit {
+				return "", fmt.Errorf("invalid language tag %q", raw)
+			}
+			if !isAlpha {
+				alphaOnly = false
+			}
+		}
+		if i == 0 {
+			if part == "x" || part == "X" {
+				if len(parts) < 2 {
+					return "", fmt.Errorf("invalid language tag %q", raw)
+				}
+				parts[i] = "x"
+				continue
+			}
+			if !alphaOnly || len(part) == 1 || len(part) == 4 {
+				return "", fmt.Errorf("invalid language tag %q", raw)
+			}
+			parts[i] = strings.ToLower(part)
+			continue
+		}
+		if len(part) == 1 {
+			if i == len(parts)-1 {
+				return "", fmt.Errorf("invalid language tag %q", raw)
+			}
+			parts[i] = strings.ToLower(part)
+		} else if len(part) == 4 && alphaOnly && len(parts[i-1]) > 1 {
+			parts[i] = strings.ToUpper(part[:1]) + strings.ToLower(part[1:])
+		} else if (len(part) == 2 && alphaOnly || len(part) == 3 && !alphaOnly) && len(parts[i-1]) > 1 {
+			parts[i] = strings.ToUpper(part)
+		} else {
+			parts[i] = strings.ToLower(part)
+		}
+	}
+	return strings.Join(parts, "-"), nil
+}
+
+// ShapeText 使用默认选项塑形单行文字，不改动原文定位
+// 入参: value 单行原文, size 毫米字号
+// 返回: []ShapedGlyph 定位字形, error 塑形错误
+func (f *fontShaper) ShapeText(value string, size float64) ([]ShapedGlyph, error) {
+	return f.ShapeTextWithOptions(value, size, TextShapeOptions{})
+}
+
+// ShapeTextWithOptions 使用纯Go塑形引擎保留逻辑簇和视觉位置，可显式启用双向分段
+// 入参: value 单行原文, size 毫米字号, options 塑形选项
+// 返回: []ShapedGlyph 定位字形, error 字符或选项错误
+func (f *fontShaper) ShapeTextWithOptions(value string, size float64, options TextShapeOptions) ([]ShapedGlyph, error) {
+	if !rasterPositive(size) || !utf8.ValidString(value) {
+		return nil, fmt.Errorf("invalid shaping text or size")
+	}
+	runes := []rune(value)
+	return f.shapeTextRun(runes, 0, len(runes), size, options)
+}
+
+// ShapeTextRun 利用原文上下文塑形指定区间，保留原文簇索引
+// 入参: value 已校验的原文符文, start 起始符文索引, end 结束符文索引, size 毫米字号, options 已分段的塑形选项
+// 返回: []ShapedGlyph 原文簇索引及区间内定位字形, error 区间、字符或选项错误
+func (f *fontShaper) ShapeTextRun(value []rune, start, end int, size float64, options TextShapeOptions) ([]ShapedGlyph, error) {
+	if options.Bidi {
+		return nil, fmt.Errorf("bidirectional segmentation is not valid for an individual shaping run")
+	}
+	return f.shapeTextRun(value, start, end, size, options)
+}
+
+// shapeTextRun 共用完整行与局部区间的选项校验、字体初始化及字形塑形
+// 入参: runes 原文符文, start 起始符文索引, end 结束符文索引, size 毫米字号, options 塑形选项
+// 返回: []ShapedGlyph 定位字形, error 字体、区间或选项错误
+func (f *fontShaper) shapeTextRun(runes []rune, start, end int, size float64, options TextShapeOptions) ([]ShapedGlyph, error) {
+	if !rasterPositive(size) {
+		return nil, fmt.Errorf("invalid shaping size")
+	}
+	if start < 0 || end < start || end > len(runes) {
+		return nil, fmt.Errorf("invalid shaping text range")
+	}
+	for _, char := range runes[start:end] {
+		if !utf8.ValidRune(char) || unicode.IsControl(char) || char == '\u2028' || char == '\u2029' {
+			return nil, fmt.Errorf("shaping requires a single text line")
+		}
+	}
+	props := harfbuzz.SegmentProperties{Direction: harfbuzz.LeftToRight}
+	switch options.Direction {
+	case "", "ltr":
+	case "rtl":
+		props.Direction = harfbuzz.RightToLeft
+	default:
+		return nil, fmt.Errorf("shaping direction %q: %w", options.Direction, ErrBackendUnavailable)
+	}
+	if options.Script != "" {
+		if len(options.Script) != 4 || strings.ContainsFunc(options.Script, func(c rune) bool { return c < 'A' || c > 'Z' && c < 'a' || c > 'z' }) {
+			return nil, fmt.Errorf("invalid shaping script %q", options.Script)
+		}
+		props.Script, _ = language.ParseScript(options.Script)
+	}
+	if options.Language != "" {
+		tag, err := canonicalLanguageTag(options.Language)
+		if err != nil {
+			return nil, fmt.Errorf("shaping language: %w", err)
+		}
+		props.Language = language.NewLanguage(tag)
+	}
+	var features []harfbuzz.Feature
+	if options.Features != "" {
+		for _, setting := range strings.Split(options.Features, ",") {
+			setting = strings.TrimSpace(setting)
+			if strings.ContainsAny(setting, "[]") {
+				return nil, fmt.Errorf("shaping feature ranges: %w", ErrBackendUnavailable)
+			}
+			tag, value, hasValue := strings.Cut(setting, "=")
+			if len(tag) != 4 || strings.ContainsFunc(tag, func(c rune) bool { return c < '0' || c > '9' && c < 'A' || c > 'Z' && c < 'a' || c > 'z' }) {
+				return nil, fmt.Errorf("invalid shaping feature %q", setting)
+			}
+			if hasValue {
+				if _, err := strconv.ParseUint(value, 10, 32); err != nil {
+					return nil, fmt.Errorf("shaping feature %q: %w", setting, err)
+				}
+			}
+			feature, err := harfbuzz.ParseFeature(setting)
+			if err != nil {
+				return nil, fmt.Errorf("shaping feature %q: %w", setting, err)
+			}
+			if feature.Start != harfbuzz.FeatureGlobalStart || feature.End != harfbuzz.FeatureGlobalEnd {
+				return nil, fmt.Errorf("shaping feature ranges: %w", ErrBackendUnavailable)
+			}
+			features = append(features, feature)
+		}
+	}
+	if start == end {
+		return nil, nil
+	}
+	f.shapeMu.Lock()
+	defer f.shapeMu.Unlock()
+	if f.shapeFont == nil {
+		face, err := typefont.ParseTTF(bytes.NewReader(f.metrics.Write()))
+		if err != nil {
+			return nil, fmt.Errorf("shaping font: %w", err)
+		}
+		f.shapeFont = harfbuzz.NewFont(face)
+		f.shapeFace = face
+		f.shapeBuffer = harfbuzz.NewBuffer()
+	}
+	if options.Bidi {
+		return f.shapeBidiText(runes, size, props, features)
+	}
+	buffer := f.shapeBuffer
+	buffer.Clear()
+	defer f.releaseShapeBuffer()
+	buffer.Props = props
+	buffer.AddRunes(runes, start, end-start)
+	buffer.GuessSegmentProperties()
+	buffer.Shape(f.shapeFont, features)
+	unit := size / float64(f.metrics.UnitsPerEm())
+	result := make([]ShapedGlyph, len(buffer.Info))
+	var x, y float64
+	previous, order := -1, -1
+	for i, info := range buffer.Info {
+		if info.Glyph >= typefont.GID(f.metrics.NumGlyphs()) {
+			return nil, fmt.Errorf("invalid shaped glyph index %d", info.Glyph)
+		}
+		if info.Cluster < start || info.Cluster >= end {
+			return nil, fmt.Errorf("invalid shaped cluster index %d", info.Cluster)
+		}
+		if info.Cluster != previous {
+			previous = info.Cluster
+			order++
+		}
+		position := buffer.Pos[i]
+		result[i] = ShapedGlyph{Glyph: uint16(info.Glyph), Cluster: info.Cluster, VisualOrder: order,
+			X: (x + float64(position.XOffset)) * unit, Y: -(y + float64(position.YOffset)) * unit,
+			Advance: float64(position.XAdvance) * unit}
+		if !finite(result[i].X) || !finite(result[i].Y) || !finite(result[i].Advance) {
+			return nil, fmt.Errorf("shaped position exceeds finite range")
+		}
+		x += float64(position.XAdvance)
+		y += float64(position.YAdvance)
+	}
+	slices.SortStableFunc(result, func(a, b ShapedGlyph) int { return cmp.Compare(a.Cluster, b.Cluster) })
+	return result, nil
+}
+
+// releaseShapeBuffer 释放原文上下文和超限缓冲，普通文本继续复用已有容量
+func (f *fontShaper) releaseShapeBuffer() {
+	buffer := f.shapeBuffer
+	if cap(buffer.Info) > fontShapingBufferLimit || cap(buffer.Pos) > fontShapingBufferLimit {
+		f.shapeBuffer = harfbuzz.NewBuffer()
+		return
+	}
+	buffer.Clear()
+	buffer.AddRunes(nil, 0, 0)
+}
+
+// shapeBidiText 使用现有分段和行排列引擎生成单行双向字形
+// 入参: runes 原文, size 毫米字号, props 段落属性, features 字体特性
+// 返回: []ShapedGlyph 字形, error 错误信息
+func (f *fontShaper) shapeBidiText(runes []rune, size float64, props harfbuzz.SegmentProperties, features []harfbuzz.Feature) ([]ShapedGlyph, error) {
+	if len(runes) == 0 {
+		return nil, nil
+	}
+	direction := di.DirectionLTR
+	if props.Direction == harfbuzz.RightToLeft {
+		direction = di.DirectionRTL
+	}
+	input := shaping.Input{Text: runes, RunEnd: len(runes), Direction: direction, Face: f.shapeFace, Size: fixed.I(int(f.metrics.UnitsPerEm())), Script: props.Script, Language: props.Language}
+	for _, feature := range features {
+		input.FontFeatures = append(input.FontFeatures, shaping.FontFeature{Tag: feature.Tag, Value: feature.Value})
+	}
+	var segmenter shaping.Segmenter
+	var shaper shaping.HarfbuzzShaper
+	var wrapper shaping.LineWrapper
+	var runs []shaping.Output
+	var advance int64
+	for _, part := range segmenter.Split(input, shapingFace{f.shapeFace}) {
+		if props.Script != 0 {
+			part.Script = props.Script
+		}
+		if props.Language != "" {
+			part.Language = props.Language
+		}
+		run := shaper.Shape(part)
+		for _, glyph := range run.Glyphs {
+			advance += int64(glyph.Advance)
+		}
+		if advance < 0 || advance >= math.MaxInt32 {
+			return nil, fmt.Errorf("shaped line exceeds coordinate range")
+		}
+		runs = append(runs, run)
+	}
+	lines, truncated := wrapper.WrapParagraphF(shaping.WrapConfig{Direction: direction, DisableTrailingWhitespaceTrim: true}, fixed.Int26_6(math.MaxInt32), runes, shaping.NewSliceIterator(runs))
+	if truncated != 0 || len(lines) != 1 {
+		return nil, fmt.Errorf("shaping requires a single text line")
+	}
+	slices.SortFunc(lines[0], func(a, b shaping.Output) int { return cmp.Compare(a.VisualIndex, b.VisualIndex) })
+	unit := size / float64(f.metrics.UnitsPerEm()) / 64
+	var result []ShapedGlyph
+	var x float64
+	visual := make(map[int]int)
+	for _, run := range lines[0] {
+		for _, glyph := range run.Glyphs {
+			if glyph.GlyphID >= typefont.GID(f.metrics.NumGlyphs()) {
+				return nil, fmt.Errorf("invalid shaped glyph index %d", glyph.GlyphID)
+			}
+			cluster := glyph.TextIndex()
+			if cluster < 0 || cluster >= len(runes) {
+				return nil, fmt.Errorf("invalid shaped cluster index %d", cluster)
+			}
+			order, exists := visual[cluster]
+			if !exists {
+				order = len(visual)
+				visual[cluster] = order
+			}
+			shaped := ShapedGlyph{Glyph: uint16(glyph.GlyphID), Cluster: cluster, VisualOrder: order, X: (x + float64(glyph.XOffset)) * unit, Y: -float64(glyph.YOffset) * unit, Advance: float64(glyph.Advance) * unit}
+			if !finite(shaped.X) || !finite(shaped.Y) || !finite(shaped.Advance) {
+				return nil, fmt.Errorf("shaped position exceeds finite range")
+			}
+			result = append(result, shaped)
+			x += float64(glyph.Advance)
+		}
+	}
+	slices.SortStableFunc(result, func(a, b ShapedGlyph) int { return cmp.Compare(a.Cluster, b.Cluster) })
+	return result, nil
+}
+
+// ResolveFace 返回指定字体
+// 入参: char 字符
+// 返回: *typefont.Face 字体
+func (f shapingFace) ResolveFace(char rune) *typefont.Face { return f.face }

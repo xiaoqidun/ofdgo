@@ -22,13 +22,19 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"mime"
 	"path"
 	"reflect"
 	"strings"
+	"sync"
 
+	basethreed "github.com/xiaoqidun/ofdgo/internal/base/threed"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
+
+// pdfModelAttachmentLimit 限制单次转换保留的共享模型索引数量
+const pdfModelAttachmentLimit = 1024
 
 // errPDFMediaRead 标识媒体读取失败，避免作为可恢复的导航问题忽略
 var errPDFMediaRead = errors.New("PDF media read failed")
@@ -62,6 +68,50 @@ type pdfMediaInstanceKey struct {
 type pdfAttachmentKey struct {
 	name   string
 	digest [32]byte
+}
+
+// pdfRenditionImport 保存可转换事件中的屏幕关联，首次遇到呈现动作时建立
+type pdfRenditionImport struct {
+	actions map[pdfgo.Reference][]pdfgo.Dictionary
+	media   map[pdfgo.Reference][]pdfRenditionResource
+	err     error
+}
+
+// pdfRenditionResource 保存屏幕候选媒体及其独立控制标识
+type pdfRenditionResource struct {
+	ID   string
+	Kind string
+}
+
+// pdfRenditionAssignment 区分同一屏幕的呈现定义，重复触发不重复登记
+type pdfRenditionAssignment struct {
+	Screen    pdfgo.Reference
+	Rendition uintptr
+}
+
+// pdfThreeDKey 按流对象引用或流指针唯一标识三维模型源
+type pdfThreeDKey struct {
+	ref    pdfgo.Reference
+	stream *pdfgo.Stream
+}
+
+// pdfSharedThreeDEntry 保存单次解码后的只读U3D模型结果
+type pdfSharedThreeDEntry struct {
+	done  chan struct{}
+	model *basethreed.U3DModel
+	err   error
+}
+
+// pdfSharedThreeDCache 在PDF转写会话及并行Worker间缓存已解码的只读U3D模型
+type pdfSharedThreeDCache struct {
+	mu      sync.Mutex
+	entries map[pdfThreeDKey]*pdfSharedThreeDEntry
+}
+
+// pdfThreeDMarkupState 复用同页批注的宿主解析及模型校验，不保留模型解码缓冲
+type pdfThreeDMarkupState struct {
+	sources map[pdfgo.Reference]pdfgo.ThreeD
+	sums    map[*pdfgo.Stream][16]byte
 }
 
 // pdfMoviePlaybackSupported 判断OFD视频动作能否保持播放内容、声音及控制方式
@@ -641,4 +691,762 @@ func (p *pdfImporter) attachmentFile(name string, data []byte) (string, error) {
 		p.warning(pdfgo.Diagnostic{Message: "PDF attachment name trailing NUL removed; file data retained"})
 	}
 	return id, nil
+}
+
+// screenAnnotation 转换屏幕注解的音视频呈现，不忽略必须遵守的播放器约束
+// 入参: ctx 取消上下文, page PDF页面, annotation 屏幕注解, strict 严格检查开关
+// 返回: error 动作、媒体或外观错误
+func (p *pdfImporter) screenAnnotation(ctx context.Context, page *pdfgo.Page, annotation pdfgo.Annotation, strict bool) error {
+	if annotation.Dictionary["A"] == nil {
+		return p.appearanceAnnotation(ctx, page, annotation)
+	}
+	appearance := annotation
+	appearance.Dictionary = maps.Clone(annotation.Dictionary)
+	delete(appearance.Dictionary, "A")
+	additional, err := p.reader.Resolve(annotation.Dictionary["AA"])
+	if err != nil {
+		if err := p.recoverPDFObject(ctx, "Annotation.AA", annotation.Dictionary["AA"], err); err != nil {
+			return err
+		}
+		delete(appearance.Dictionary, "AA")
+	}
+	if dict, ok := additional.(pdfgo.Dictionary); ok {
+		dict = maps.Clone(dict)
+		delete(dict, "U")
+		appearance.Dictionary["AA"] = dict
+	}
+	if appearance.Dictionary["AP"] == nil {
+		appearance.Dictionary["AP"] = pdfgo.Dictionary{"N": &pdfgo.Stream{Dictionary: pdfgo.Dictionary{
+			"Type": pdfgo.Name("XObject"), "Subtype": pdfgo.Name("Form"), "BBox": pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Integer(1), pdfgo.Integer(1)},
+		}}}
+	}
+	flags, err := p.reader.ReadAnnotationFlags(annotation)
+	if err != nil {
+		if err := p.recoverPDFObject(ctx, "Annotation.F", annotation.Dictionary["F"], err); err != nil {
+			return err
+		}
+		delete(appearance.Dictionary, "F")
+		flags = 0
+	}
+	if flags&64 != 0 {
+		return p.appearanceAnnotation(ctx, page, appearance)
+	}
+	var actions []Action
+	currentPage := p.page
+	if err := p.reader.WalkActions(ctx, annotation.Dictionary["A"], func(info pdfgo.ActionInfo) error {
+		current := annotation
+		current.Dictionary = pdfgo.Dictionary{"A": info.Dictionary}
+		converted, err := p.linkActions(current, strict, &currentPage)
+		actions = append(actions, converted...)
+		return err
+	}); err != nil {
+		if err := p.recoverPDFObject(ctx, "Annotation.Screen.A", annotation.Dictionary["A"], err); err != nil {
+			return err
+		}
+		actions = nil
+	}
+	return p.appearanceAnnotation(ctx, page, appearance, actions...)
+}
+
+// renditionLinkActions 按屏幕关联转换播放及控制，切换视频时先停止其他候选
+// 入参: object PDF媒体动作, source 触发注解，零值表示非图元动作, strict 是否禁止语义损失, currentPage 动作链当前页
+// 返回: []Action 有序OFD动作，无法转换时为空, error 参数、资源或严格模式错误
+func (p *pdfImporter) renditionLinkActions(object pdfgo.Object, source pdfgo.Annotation, strict bool, currentPage int) ([]Action, error) {
+	playback, err := p.reader.ReadRenditionPlayback(p.ctx, object)
+	if err != nil {
+		if !strict && errors.Is(err, pdfgo.ErrInvalidAction) {
+			p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("invalid PDF rendition action ignored: %v", err)})
+			return nil, nil
+		}
+		return nil, err
+	}
+	if playback.Operation == nil || *playback.Operation < 0 || *playback.Operation >= 4 {
+		return nil, p.renditionActionLoss("conditional rendition playback or script", strict)
+	}
+	if _, ok := p.pages[playback.Page]; !ok {
+		return nil, p.renditionActionLoss("screen page is outside the document", strict)
+	}
+	if *playback.Operation != 0 {
+		return p.renditionControls(playback.Annotation.Reference, *playback.Operation, "", strict)
+	}
+	selected, err := playback.Rendition.Select(p.ctx, func(candidate *pdfgo.Rendition) (bool, error) {
+		_, _, viable, err := p.nativeRendition(candidate)
+		return viable, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if selected == nil {
+		return nil, p.renditionActionLoss("no equivalent media rendition", strict)
+	}
+	converted, kind, _, err := p.nativeRendition(selected)
+	if err != nil {
+		return nil, err
+	}
+	if kind == "Video" {
+		parameters, _, err := codecpdf.RenditionParameters(p.reader, selected.Screen, map[pdfgo.Name]func(pdfgo.Object) bool{
+			"W": func(value pdfgo.Object) bool { return value == pdfgo.Integer(0) || value == pdfgo.Integer(3) },
+		})
+		if err != nil {
+			return nil, err
+		}
+		window := pdfgo.Integer(3)
+		if value, ok := parameters["W"].(pdfgo.Integer); ok {
+			window = value
+		}
+		matches := window == 0 && source.Subtype == ""
+		if window == 3 && source.Subtype != "" {
+			index := p.pageIndexes[playback.Page]
+			matches = currentPage == index && p.page == index
+			if matches {
+				if err := p.moviePlaybackBounds(converted.Movie, source, playback.Annotation, currentPage, strict); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if !matches {
+			if err := p.renditionActionLoss("media playback window differs in OFD", strict); err != nil {
+				return nil, err
+			}
+		}
+	}
+	id, err := p.renditionResource(selected, kind, playback)
+	if err != nil || id == "" {
+		return nil, err
+	}
+	controls, err := p.renditionControls(playback.Annotation.Reference, 1, id, strict)
+	if err != nil || controls == nil {
+		return nil, err
+	}
+	if kind == "Audio" {
+		converted.Sound.ResourceID = id
+	} else {
+		converted.Movie.ResourceID = id
+	}
+	if len(selected.Play) != 0 || len(selected.Screen) != 0 || len(selected.Clip.BestEffort) != 0 {
+		p.addWarning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF media rendition converted; best-effort presentation preferences may differ in OFD"})
+	}
+	return append(controls, converted), nil
+}
+
+// renditionResource 注册所选媒体，按屏幕区分播放实例并共用原始文件
+// 入参: selected 已选择的原生呈现, kind 媒体类型, playback 播放目标
+// 返回: string 资源标识，不可用时为空, error 文件或资源错误
+func (p *pdfImporter) renditionResource(selected *pdfgo.Rendition, kind string, playback pdfgo.RenditionPlayback) (string, error) {
+	format := codecpdf.MediaFormat(*selected.Clip.File)
+	if format == "" {
+		mediaType, _, _ := mime.ParseMediaType(selected.Clip.ContentType)
+		format = strings.TrimPrefix(strings.SplitN(mediaType, "/", 2)[1], "x-")
+	}
+	id, err := p.mediaResource(p.ctx, *selected.Clip.File, kind, format, false)
+	if err != nil || id == "" {
+		return "", err
+	}
+	return p.mediaInstance(id, playback.Annotation, p.pageIndexes[playback.Page])
+}
+
+// renditionActionLoss 按导入策略报告媒体控制或呈现差异，不执行脚本
+// 入参: reason 无法等价转换的原因, strict 是否禁止语义损失
+// 返回: error 严格模式错误
+func (p *pdfImporter) renditionActionLoss(reason string, strict bool) error {
+	if strict {
+		return &pdfgo.UnsupportedError{Feature: reason}
+	}
+	p.warning(pdfgo.Diagnostic{Message: "PDF rendition action: " + reason})
+	return nil
+}
+
+// nativeRendition 检查可等价转换的媒体分支，视频不接受无法表达的音量及循环
+// 入参: rendition 媒体呈现或选择器
+// 返回: Action 播放动作, string 媒体类别, bool 是否可用, error 参数错误
+func (p *pdfImporter) nativeRendition(rendition *pdfgo.Rendition) (Action, string, bool, error) {
+	result := Action{Event: "CLICK"}
+	viable, err := codecpdf.RenditionCriteria(p.reader, rendition)
+	if err != nil || !viable {
+		return result, "", false, err
+	}
+	if rendition.Subtype == "SR" {
+		return result, "", true, nil
+	}
+	clip := rendition.Clip
+	if clip == nil || clip.Subtype != "MCD" || clip.File == nil || len(clip.MustHonor) != 0 || len(clip.Players) != 0 {
+		return result, "", false, nil
+	}
+	if clip.File.Embedded == nil && p.resolveFile == nil {
+		return result, "", false, nil
+	}
+	for key, object := range clip.Permissions {
+		value, err := p.reader.Resolve(object)
+		if err != nil {
+			return result, "", false, err
+		}
+		if key == "Type" && value == pdfgo.Name("MediaPermissions") {
+			continue
+		}
+		if key != "TF" {
+			return result, "", false, nil
+		}
+		if _, ok := value.(pdfgo.String); !ok {
+			return result, "", false, fmt.Errorf("invalid media temporary-file permission")
+		}
+	}
+	mediaType, _, err := mime.ParseMediaType(clip.ContentType)
+	if err != nil || !strings.HasPrefix(mediaType, "audio/") && !strings.HasPrefix(mediaType, "video/") {
+		return result, "", false, nil
+	}
+	audio := strings.HasPrefix(mediaType, "audio/")
+	play, viable, err := codecpdf.RenditionParameters(p.reader, rendition.Play, map[pdfgo.Name]func(pdfgo.Object) bool{
+		"V": func(value pdfgo.Object) bool {
+			number, ok := value.(pdfgo.Integer)
+			return ok && number >= 0 && number <= 100 && (audio || number == 100)
+		},
+		"RC": func(value pdfgo.Object) bool {
+			return value == pdfgo.Integer(1) || value == pdfgo.Real(1) || audio && (value == pdfgo.Integer(0) || value == pdfgo.Real(0))
+		},
+		"A": func(value pdfgo.Object) bool { return value == pdfgo.Boolean(true) },
+		"F": func(value pdfgo.Object) bool { return value == pdfgo.Integer(0) || value == pdfgo.Integer(5) },
+	})
+	if err != nil || !viable {
+		return result, "", false, err
+	}
+	screen, viable, err := codecpdf.RenditionParameters(p.reader, rendition.Screen, map[pdfgo.Name]func(pdfgo.Object) bool{
+		"W": func(value pdfgo.Object) bool { return !audio && value == pdfgo.Integer(0) || value == pdfgo.Integer(3) },
+	})
+	if err != nil || !viable {
+		return result, "", false, err
+	}
+	if screen["W"] == pdfgo.Integer(0) {
+		valid, err := codecpdf.RenditionFloatingWindow(p.reader, rendition.Screen)
+		if err != nil || !valid {
+			return result, "", false, err
+		}
+	}
+	volume := 100
+	if value := play["V"]; value != nil {
+		volume = int(value.(pdfgo.Integer))
+	}
+	repeat := false
+	if value := play["RC"]; value != nil && value != pdfgo.Integer(1) && value != pdfgo.Real(1) {
+		repeat = true
+	}
+	if audio {
+		result.Sound = &Sound{Volume: &volume, Repeat: repeat}
+		return result, "Audio", true, nil
+	}
+	result.Movie = &Movie{Operator: "Play"}
+	return result, "Video", true, nil
+}
+
+// renditionControls 生成屏幕关联的控制序列，切换时不停止即将重新播放的资源
+// 入参: screen 屏幕引用, operation 停止、暂停或恢复操作, playing 即将播放的资源，控制动作为空, strict 是否禁止语义损失
+// 返回: []Action 控制序列，nil表示无法转换, error 资源或严格模式错误
+func (p *pdfImporter) renditionControls(screen pdfgo.Reference, operation int64, playing string, strict bool) ([]Action, error) {
+	if p.renditions == nil {
+		p.renditions = &pdfRenditionImport{actions: make(map[pdfgo.Reference][]pdfgo.Dictionary), media: make(map[pdfgo.Reference][]pdfRenditionResource)}
+		p.renditions.err = p.collectRenditions()
+	}
+	if err := p.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.renditions.err != nil {
+		return nil, p.renditionActionLoss("screen associations cannot be determined: "+p.renditions.err.Error(), strict)
+	}
+	resources, err := p.renditionResources(screen, strict)
+	if err != nil {
+		return nil, err
+	}
+	for _, resource := range resources {
+		if resource.Kind != "Video" && (playing == "" || len(resources) > 1) {
+			return nil, p.renditionActionLoss("audio rendition control cannot be represented by OFD Sound", strict)
+		}
+	}
+	operator := map[int64]string{1: "Stop", 2: "Pause", 3: "Resume"}[operation]
+	actions := make([]Action, 0, len(resources))
+	for _, resource := range resources {
+		if resource.ID != playing {
+			actions = append(actions, Action{Event: "CLICK", Movie: &Movie{ResourceID: resource.ID, Operator: operator}})
+		}
+	}
+	return actions, nil
+}
+
+// renditionResources 解析一个屏幕的可用媒体，文件数据仅在该屏幕参与转换时读取
+// 入参: screen 屏幕引用, strict 是否禁止忽略无效动作
+// 返回: []pdfRenditionResource 候选媒体, error 解析、资源或取消错误
+func (p *pdfImporter) renditionResources(screen pdfgo.Reference, strict bool) ([]pdfRenditionResource, error) {
+	if resources, exists := p.renditions.media[screen]; exists {
+		return resources, nil
+	}
+	resources := make([]pdfRenditionResource, 0)
+	seen := make(map[string]bool)
+	for _, object := range p.renditions.actions[screen] {
+		playback, err := p.reader.ReadRenditionPlayback(p.ctx, object)
+		if err != nil {
+			if !strict && errors.Is(err, pdfgo.ErrInvalidAction) {
+				continue
+			}
+			return nil, err
+		}
+		if _, exists := p.pages[playback.Page]; !exists {
+			continue
+		}
+		selected, err := playback.Rendition.Select(p.ctx, func(candidate *pdfgo.Rendition) (bool, error) {
+			_, _, viable, err := p.nativeRendition(candidate)
+			return viable, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		if selected == nil {
+			continue
+		}
+		_, kind, _, err := p.nativeRendition(selected)
+		if err != nil {
+			return nil, err
+		}
+		id, err := p.renditionResource(selected, kind, playback)
+		if err != nil {
+			return nil, err
+		}
+		if id != "" && !seen[id] {
+			seen[id] = true
+			resources = append(resources, pdfRenditionResource{ID: id, Kind: kind})
+		}
+	}
+	p.renditions.media[screen] = resources
+	return resources, p.ctx.Err()
+}
+
+// collectRenditions 索引可转换事件中的媒体关联，不解码媒体或执行脚本
+// 返回: error 动作结构、引用或取消错误
+func (p *pdfImporter) collectRenditions() error {
+	seen := make(map[pdfRenditionAssignment]bool)
+	ignore := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if ctxErr := p.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if p.warning != nil && pdfAuxiliaryError(err) {
+			return nil
+		}
+		return err
+	}
+	collect := func(object pdfgo.Object) error {
+		err := p.reader.WalkActions(p.ctx, object, func(info pdfgo.ActionInfo) error {
+			if info.Type != "Rendition" {
+				return nil
+			}
+			value, err := p.reader.Resolve(info.Dictionary["OP"])
+			if err != nil {
+				return err
+			}
+			if value != pdfgo.Integer(0) && value != pdfgo.Integer(4) {
+				return nil
+			}
+			screen, ok := info.Dictionary["AN"].(pdfgo.Reference)
+			if !ok {
+				return nil
+			}
+			value, err = p.reader.Resolve(info.Dictionary["R"])
+			if err != nil {
+				return err
+			}
+			r, ok := value.(pdfgo.Dictionary)
+			if !ok || r == nil {
+				return nil
+			}
+			key := pdfRenditionAssignment{Screen: screen, Rendition: reflect.ValueOf(r).Pointer()}
+			if !seen[key] {
+				seen[key] = true
+				p.renditions.actions[screen] = append(p.renditions.actions[screen], info.Dictionary)
+			}
+			return nil
+		})
+		return ignore(err)
+	}
+	opened, err := p.reader.ReadOpenAction(p.ctx)
+	if err != nil && !errors.Is(err, pdfgo.ErrInvalidDestination) {
+		if err := ignore(err); err != nil {
+			return err
+		}
+		opened = pdfgo.OpenAction{}
+	}
+	if entry := opened.Entry(); entry != nil {
+		if err := collect(entry); err != nil {
+			return err
+		}
+	}
+	if err := p.reader.WalkOutlines(p.ctx, func(_ int, item pdfgo.OutlineItem) error {
+		return collect(item.Action)
+	}); err != nil {
+		if err := ignore(err); err != nil {
+			return err
+		}
+	}
+	for _, page := range p.pageOrder {
+		triggers, err := p.reader.ReadPageTriggers(p.ctx, page)
+		if err != nil {
+			if err := ignore(err); err != nil {
+				return err
+			}
+			triggers = nil
+		}
+		for _, trigger := range triggers {
+			if trigger.Event == "O" {
+				if err := collect(trigger.Entry()); err != nil {
+					return err
+				}
+			}
+		}
+		annotations, err := page.AnnotationsContext(p.ctx)
+		if err != nil {
+			if err := ignore(err); err != nil {
+				return err
+			}
+			continue
+		}
+		for _, annotation := range annotations {
+			flags, err := p.reader.ReadAnnotationFlags(annotation)
+			if err != nil {
+				if err := ignore(err); err != nil {
+					return err
+				}
+				continue
+			}
+			if flags&64 == 0 && (annotation.Subtype == "Screen" || annotation.Subtype == "Link") {
+				if err := collect(annotation.Dictionary["A"]); err != nil {
+					return err
+				}
+			}
+			triggers, err := p.reader.ReadAnnotationTriggers(p.ctx, annotation)
+			if err != nil {
+				if err := ignore(err); err != nil {
+					return err
+				}
+				continue
+			}
+			for _, trigger := range triggers {
+				if trigger.Event == "PO" || trigger.Event == "U" && flags&64 == 0 && annotation.Subtype != "Widget" {
+					if err := collect(trigger.Entry()); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return p.ctx.Err()
+}
+
+// newPDFSharedThreeDCache 创建会话级U3D模型解码缓存
+// 返回: *pdfSharedThreeDCache 并发安全缓存
+func newPDFSharedThreeDCache() *pdfSharedThreeDCache {
+	return &pdfSharedThreeDCache{entries: make(map[pdfThreeDKey]*pdfSharedThreeDEntry)}
+}
+
+// has 检查指定模型键是否已存在解码缓存条目
+// 入参: key 三维模型标识键
+// 返回: bool 是否已缓存
+func (c *pdfSharedThreeDCache) has(key pdfThreeDKey) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	entry, ok := c.entries[key]
+	c.mu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case <-entry.done:
+		return entry.err == nil && entry.model != nil
+	default:
+		return false
+	}
+}
+
+// load 并发去重解码并缓存只读U3D模型，失败时不占位
+// 入参: ctx 取消Context, key 模型键, decode 实际解码函数
+// 返回: *basethreed.U3DModel 只读模型, error 解码或取消错误
+func (c *pdfSharedThreeDCache) load(ctx context.Context, key pdfThreeDKey, decode func() (*basethreed.U3DModel, error)) (*basethreed.U3DModel, error) {
+	if c == nil || (key.ref == (pdfgo.Reference{}) && key.stream == nil) {
+		return decode()
+	}
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-entry.done:
+			return entry.model, entry.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if len(c.entries) >= pdfModelAttachmentLimit {
+		c.mu.Unlock()
+		return decode()
+	}
+	entry := &pdfSharedThreeDEntry{done: make(chan struct{})}
+	c.entries[key] = entry
+	c.mu.Unlock()
+	model, err := decode()
+	entry.model, entry.err = model, err
+	if err != nil {
+		c.mu.Lock()
+		if c.entries[key] == entry {
+			delete(c.entries, key)
+		}
+		c.mu.Unlock()
+	}
+	close(entry.done)
+	return model, err
+}
+
+// threeDModelKey 为PDF三维模型流构造稳定去重键
+// 入参: stream 模型流指针
+// 返回: pdfThreeDKey 去重键
+func (p *pdfImporter) threeDModelKey(stream *pdfgo.Stream) pdfThreeDKey {
+	if stream == nil {
+		return pdfThreeDKey{}
+	}
+	if !p.hasReferenceDocuments() && stream.Reference != (pdfgo.Reference{}) {
+		return pdfThreeDKey{ref: stream.Reference}
+	}
+	return pdfThreeDKey{ref: stream.Reference, stream: stream}
+}
+
+// decodeU3DModel 获取并缓存只读U3D模型，避免同文档多视图或多页重复全量解码
+// 入参: ctx 取消Context, stream 模型流, data 原始模型字节，可为空时从流读取
+// 返回: *basethreed.U3DModel 只读模型, error 解码或取消错误
+func (p *pdfImporter) decodeU3DModel(ctx context.Context, stream *pdfgo.Stream, data []byte) (*basethreed.U3DModel, error) {
+	if p.sharedThreeD == nil {
+		p.sharedThreeD = newPDFSharedThreeDCache()
+	}
+	key := p.threeDModelKey(stream)
+	return p.sharedThreeD.load(ctx, key, func() (*basethreed.U3DModel, error) {
+		raw := data
+		if len(raw) == 0 && stream != nil && p.reader != nil {
+			var err error
+			raw, err = p.reader.DecodeStreamContext(ctx, stream)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return basethreed.DecodeU3D(ctx, raw, basethreed.U3DOptions{})
+	})
+}
+
+// threeDAnnotation 按非交互呈现规则处理激活状态，保留原始模型与附件动作
+// 入参: ctx 取消上下文, page PDF页面, annotation 三维注解
+// 返回: error 外观、资源或取消错误
+func (p *pdfImporter) threeDAnnotation(ctx context.Context, page *pdfgo.Page, annotation pdfgo.Annotation) error {
+	source, err := p.reader.ReadThreeDContext(ctx, annotation)
+	if err != nil {
+		return p.interactiveAppearanceFallback(ctx, page, annotation, "metadata", err)
+	}
+	var data []byte
+	id := p.modelAttachments[source.Stream]
+	if id == "" {
+		data, err = p.reader.DecodeStreamContext(ctx, source.Stream)
+		if err != nil {
+			return p.interactiveAppearanceFallback(ctx, page, annotation, "model", err)
+		}
+		id, err = p.editor.AddAttachment(fmt.Sprintf("Model_%d.%s", p.page+1, strings.ToLower(string(source.Format))), data)
+		if err != nil {
+			return err
+		}
+		if p.modelAttachments == nil {
+			p.modelAttachments = make(map[*pdfgo.Stream]string)
+		}
+		if len(p.modelAttachments) < pdfModelAttachmentLimit {
+			p.modelAttachments[source.Stream] = id
+		}
+	}
+	action := Action{Event: "CLICK", GotoA: &GotoA{AttachID: id}}
+	appearance, err := p.reader.ReadAnnotationAppearance(annotation)
+	if err != nil {
+		return p.interactiveAppearanceFallback(ctx, page, annotation, "appearance", err)
+	}
+	hasAppearance := appearance != nil
+	var paint func(*pdfImporter) error
+	hasStaticView := false
+	if source.ActivationPolicy.Activation != "XA" {
+		if data == nil && (source.Format != "U3D" || p.sharedThreeD == nil || !p.sharedThreeD.has(p.threeDModelKey(source.Stream))) {
+			if p.editor.source != nil && p.editor.source.reader != nil {
+				data, err = p.editor.source.reader.AttachmentData(id)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		paint, err = p.threeDPainter(ctx, page, source, annotation, data)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			if hasAppearance {
+				p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF 3D rendering unavailable; normal appearance retained: " + err.Error()})
+			} else {
+				p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF 3D rendering unavailable; normal appearance missing: " + err.Error()})
+			}
+		} else {
+			hasStaticView = paint != nil
+		}
+	}
+	if !hasStaticView && !hasAppearance {
+		if err := p.recoverPDFObject(ctx, "Annotation.Appearance", annotation.Dictionary, fmt.Errorf("missing PDF 3D normal appearance")); err != nil {
+			return err
+		}
+		paint = func(*pdfImporter) error { return nil }
+	}
+	if err := p.paintedAnnotation(ctx, page, annotation, paint, action); err != nil {
+		return err
+	}
+	message := "PDF 3D original model retained; normal appearance missing and interactive rendering not transferred to OFD"
+	if hasStaticView {
+		message = "PDF 3D static view and original model retained; interactive rendering not transferred to OFD"
+	} else if hasAppearance {
+		message = "PDF 3D appearance and original model retained; advanced interaction not transferred to OFD"
+	}
+	p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: message})
+	return nil
+}
+
+// threeDPainter 准备三维静态图像，复用库层压缩，失败时不提交注解对象
+// 入参: ctx 取消上下文, page PDF页面, source 三维参数, annotation 注解, data 原始模型
+// 返回: func(*pdfImporter) error 绘制回调, error 模型、绘制或资源错误
+func (p *pdfImporter) threeDPainter(ctx context.Context, page *pdfgo.Page, source pdfgo.ThreeD, annotation pdfgo.Annotation, data []byte) (func(*pdfImporter) error, error) {
+	box := source.ViewBox
+	width, height := box.XMax-box.XMin, box.YMax-box.YMin
+	x, y := annotation.Rect.XMin/2+annotation.Rect.XMax/2, annotation.Rect.YMin/2+annotation.Rect.YMax/2
+	var nodes []pdfCompositeNode
+	if source.Background.RGB == nil {
+		return nil, &pdfgo.UnsupportedError{Feature: "3D background color space"}
+	}
+	if source.Background.EntireAnnotation {
+		r := annotation.Rect
+		path := pdfgo.Path{Segments: []pdfgo.Segment{
+			{Operator: "M", Points: []pdfgo.Point{{X: r.XMin, Y: r.YMin}}},
+			{Operator: "L", Points: []pdfgo.Point{{X: r.XMax, Y: r.YMin}}},
+			{Operator: "L", Points: []pdfgo.Point{{X: r.XMax, Y: r.YMax}}},
+			{Operator: "L", Points: []pdfgo.Point{{X: r.XMin, Y: r.YMax}}},
+			{Operator: "C"},
+		}}
+		nodes = append(nodes, pdfCompositeNode{path: &pdfgo.PathMark{Path: path, Fill: true, Style: pdfgo.Style{Fill: pdfgo.Paint{RGB: *source.Background.RGB, Alpha: 1}}}})
+	}
+	if width > 0 && height > 0 {
+		var overlay []pdfCompositeNode
+		if source.Presentation.Overlay != nil {
+			var err error
+			overlay, err = p.collectCompositeNodes(func(visitor pdfgo.Visitor) error {
+				return p.reader.WalkThreeDOverlay(ctx, page, source, visitor)
+			}, false)
+			if err != nil {
+				return nil, err
+			}
+			source.Presentation.Overlay = nil
+		}
+		if source.Format != "U3D" {
+			return nil, &pdfgo.UnsupportedError{Feature: "3D model format " + string(source.Format)}
+		}
+		model, err := p.decodeU3DModel(ctx, source.Stream, data)
+		if err != nil {
+			return nil, err
+		}
+		widthMM := width * math.Hypot(p.matrix[0], p.matrix[1])
+		heightMM := height * math.Hypot(p.matrix[2], p.matrix[3])
+		const pdfMaxThreeDPixels = 64 << 20
+		w, h := math.Ceil(widthMM*p.rasterDPI/25.4), math.Ceil(heightMM*p.rasterDPI/25.4)
+		if !finite(w) || !finite(h) || w <= 0 || h <= 0 || w > 1<<30 || h > 1<<30 {
+			return nil, fmt.Errorf("invalid PDF 3D raster dimensions")
+		}
+		if w*h > pdfMaxThreeDPixels {
+			if p.warning == nil {
+				return nil, fmt.Errorf("PDF 3D raster pixels exceed limit")
+			}
+			scale := math.Sqrt(pdfMaxThreeDPixels / (w * h))
+			w, h = math.Max(1, math.Floor(w*scale)), math.Max(1, math.Floor(h*scale))
+			p.addWarning(pdfgo.Diagnostic{Page: p.page + 1, Message: fmt.Sprintf("oversized PDF 3D raster scaled to %dx%d", int(w), int(h))})
+		}
+		options := codecpdf.ThreeDRenderOptions{Width: int(w), Height: int(h)}
+		if p.resolveFile != nil {
+			options.ResolveTexture = func(ctx context.Context, address string) ([]byte, error) {
+				return p.resolveFile(ctx, pdfgo.FileSpecification{Name: address, FileSystem: "URL"})
+			}
+		}
+		img, err := codecpdf.RenderThreeD(ctx, model, source, options)
+		if err != nil {
+			return nil, err
+		}
+		resource, err := p.reader.CreateImage(ctx, img, pdfgo.ImageWriteOptions{})
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, pdfCompositeNode{image: &pdfgo.ImageMark{Image: resource, Matrix: pdfgo.Matrix{width, 0, 0, height, x + box.XMin, y + box.YMin}, Style: pdfgo.Style{Fill: pdfgo.Paint{Alpha: 1}}}})
+		nodes = append(nodes, overlay...)
+	}
+	return func(stamp *pdfImporter) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return stamp.compositeObjects(nodes)
+	}, nil
+}
+
+// threeDMarkupAnnotation 应用默认三维视图的批注可见性，其他视图批注保留为隐藏注解
+// 入参: ctx 取消上下文, annotation 批注, markup 关联, state 同页缓存, strict 严格检查开关
+// 返回: pdfgo.Annotation 静态批注, error 关联、校验或取消错误
+func (p *pdfImporter) threeDMarkupAnnotation(ctx context.Context, annotation pdfgo.Annotation, markup *pdfgo.ThreeDMarkup, state *pdfThreeDMarkupState, strict bool) (pdfgo.Annotation, error) {
+	if markup == nil {
+		return annotation, nil
+	}
+	if strict {
+		return annotation, &pdfgo.UnsupportedError{Feature: "3D markup view switching conversion"}
+	}
+	source, ok := state.sources[markup.Annotation.Reference]
+	if !ok || markup.Annotation.Reference == (pdfgo.Reference{}) {
+		var err error
+		source, err = p.reader.ReadThreeDContext(ctx, markup.Annotation)
+		if err != nil {
+			return annotation, p.recoverPDFObject(ctx, "Annotation.ExData", annotation.Dictionary["ExData"], err)
+		}
+		if markup.Annotation.Reference != (pdfgo.Reference{}) {
+			if state.sources == nil {
+				state.sources = make(map[pdfgo.Reference]pdfgo.ThreeD)
+			}
+			state.sources[markup.Annotation.Reference] = source
+		}
+	}
+	if markup.Checksum != nil {
+		sum, ok := state.sums[source.Stream]
+		if !ok {
+			var err error
+			sum, err = p.reader.ThreeDArtworkChecksum(ctx, source.Stream)
+			if err != nil {
+				return annotation, p.recoverPDFObject(ctx, "Annotation.ExData", annotation.Dictionary["ExData"], err)
+			}
+			if state.sums == nil {
+				state.sums = make(map[*pdfgo.Stream][16]byte)
+			}
+			state.sums[source.Stream] = sum
+		}
+		if sum != *markup.Checksum {
+			p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF 3D markup artwork checksum differs; view association may be stale"})
+		}
+	}
+	visible := source.ActivationPolicy.Activation != "XA" && markup.MatchesView(source.SelectedView)
+	if !visible {
+		flags, err := p.reader.ReadAnnotationFlags(annotation)
+		if err != nil {
+			return annotation, p.recoverPDFObject(ctx, "Annotation.F", annotation.Dictionary["F"], err)
+		}
+		annotation.Dictionary = maps.Clone(annotation.Dictionary)
+		annotation.Dictionary["F"] = pdfgo.Integer(flags | 2)
+	}
+	p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF 3D markup default view visibility applied; view switching not transferred"})
+	return annotation, ctx.Err()
 }

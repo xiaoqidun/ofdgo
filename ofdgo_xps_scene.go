@@ -17,10 +17,21 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"image"
 	"math"
+	"path"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
+	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
 	"github.com/xiaoqidun/xpsgo"
 )
@@ -666,4 +677,876 @@ func xpsClampByte(v float64) int {
 		return 255
 	}
 	return int(math.Round(v * 255))
+}
+
+// glyphOutlinesComplete 判断字形事件是否具备完整可用的矢量轮廓，避免纯位图字体或缺失轮廓被静默丢弃
+// 入参: ev 字形绘制事件
+// 返回: bool 轮廓是否完整可用
+func glyphOutlinesComplete(ev xpsgo.WalkGlyphsEvent) bool {
+	if len(ev.Outlines) != len(ev.Glyphs) || len(ev.Outlines) == 0 {
+		return false
+	}
+	var units []uint16
+	nonEmpty := 0
+	for i, outline := range ev.Outlines {
+		if outline != nil && len(outline.Figures) > 0 {
+			nonEmpty++
+			continue
+		}
+		g := ev.Glyphs[i]
+		if g.TextStart < 0 || g.TextEnd <= g.TextStart {
+			return false
+		}
+		if units == nil {
+			units = utf16.Encode([]rune(ev.Text))
+		}
+		if g.TextEnd > len(units) {
+			return false
+		}
+		chunk := string(utf16.Decode(units[g.TextStart:g.TextEnd]))
+		if chunk == "" {
+			return false
+		}
+		for _, r := range chunk {
+			if !unicode.IsSpace(r) {
+				return false
+			}
+		}
+	}
+	return nonEmpty > 0
+}
+
+// resolveGlyphOutlines 仅在必须退化为矢量轮廓时按需单行解析字形几何，命中xpsgo跨页轮廓缓存
+// 入参: ctx 取消Context, ev 字形绘制事件
+// 返回: xpsgo.WalkGlyphsEvent 附带轮廓的事件, bool 轮廓是否完整可用, error 取消错误
+func (c *xpsSceneConverter) resolveGlyphOutlines(ctx context.Context, ev xpsgo.WalkGlyphsEvent) (xpsgo.WalkGlyphsEvent, bool, error) {
+	if glyphOutlinesComplete(ev) {
+		return ev, true, nil
+	}
+	if c.importer == nil || c.importer.source == nil {
+		return ev, false, nil
+	}
+	outlines, err := c.importer.source.ResolveGlyphsOutlines(ctx, ev)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ev, false, ctx.Err()
+		}
+		return ev, false, nil
+	}
+	ev.Outlines = outlines
+	return ev, glyphOutlinesComplete(ev), nil
+}
+
+// onGlyphs 将XPS字形序列转换为OFD TextObject，支持ODTTF解混淆、TTC拆面、字形簇与轮廓回退
+// 入参: ctx 取消Context, ev 字形绘制事件
+// 返回: error 转换错误
+func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.capturePageState(ev.State)
+	c.clearPendingImageLink()
+	if len(ev.Glyphs) == 0 {
+		return nil
+	}
+	if ev.Fill != nil {
+		hasSpecialEffect := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
+		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackVisualBrushTile | xpsgo.FallbackImageTile | xpsgo.FallbackMissingWatermarkFont)
+		if !hasSpecialEffect && ev.NeedsRasterFallback && otherReasons == xpsgo.FallbackBitmapFont {
+			resolvedEv, ok, err := c.resolveGlyphOutlines(ctx, ev)
+			if err != nil {
+				return err
+			}
+			if ok {
+				return c.emitGlyphOutlines(ctx, resolvedEv)
+			}
+		}
+		if hasSpecialEffect || (ev.NeedsRasterFallback && (otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone)) {
+			if c.importer.strict {
+				return fmt.Errorf("XPS glyphs require raster fallback in strict mode")
+			}
+			if elem := ev.Element(); elem != nil {
+				return c.rasterizeElement(ctx, elem, ev.State)
+			}
+			return nil
+		}
+	}
+	importedFont, err := c.importer.loadFont(ctx, ev.FontURI, ev.CollectionIndex, ev.HasCollectionIndex)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, ErrBackendUnavailable) || c.importer.strict {
+			return err
+		}
+		resolvedEv, ok, outlineErr := c.resolveGlyphOutlines(ctx, ev)
+		if outlineErr != nil {
+			return outlineErr
+		}
+		if ok {
+			return c.emitGlyphOutlines(ctx, resolvedEv)
+		}
+		c.importer.addWarning(Diagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.FontPart, Element: "Glyphs", Message: err.Error()})
+		if elem := ev.Element(); elem != nil {
+			return c.rasterizeElement(ctx, elem, ev.State)
+		}
+		return nil
+	}
+	return c.emitTextWithExactPositions(ctx, ev, importedFont)
+}
+
+// xpsGlyphsBoundsMM 按字体真实度量、字形包围盒与可选轮廓经linearMat精确计算OFD TextObject毫米外接框
+// 入参: ev 字形绘制事件, font 已注册字体, sizeMM 毫米字号, linearMat 字形线性变换矩阵, boldSim 是否粗体模拟
+// 返回: Box 毫米外接框
+func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM float64, linearMat xpsgo.Matrix, boldSim bool) Box {
+	ascentMM, descentMM := sizeMM*0.9, sizeMM*0.25
+	var upem float64
+	if font != nil && font.metrics != nil {
+		upem = float64(font.metrics.UnitsPerEm())
+		if upem > 0 {
+			asc, desc, _ := font.metrics.VerticalMetrics()
+			if asc > 0 || desc > 0 {
+				ascentMM = float64(asc) * sizeMM / upem
+				descentMM = float64(desc) * sizeMM / upem
+			}
+		}
+	}
+	if ascentMM < sizeMM*0.5 {
+		ascentMM = sizeMM * 0.85
+	}
+	if descentMM < sizeMM*0.1 {
+		descentMM = sizeMM * 0.2
+	}
+	var glyphBounds FontGlyphBounds
+	if font != nil && font.metrics != nil {
+		glyphBounds, _ = font.metrics.(FontGlyphBounds)
+	}
+	boldPad := 0.0
+	if boldSim {
+		boldPad = sizeMM * 0.04
+	}
+	var minX, minY, maxX, maxY float64
+	found := false
+	addPoint := func(x, y float64) {
+		if !finite(x) || !finite(y) {
+			return
+		}
+		if !found {
+			minX, maxX, minY, maxY, found = x, x, y, y, true
+			return
+		}
+		minX, maxX = min(minX, x), max(maxX, x)
+		minY, maxY = min(minY, y), max(maxY, y)
+	}
+	for _, g := range ev.Glyphs {
+		gx := g.Transform.E * codecxps.MMPerUnit
+		gy := g.Transform.F * codecxps.MMPerUnit
+		advMM := sizeMM * 0.5
+		if font != nil && font.metrics != nil && upem > 0 {
+			if adv := font.metrics.GlyphAdvance(g.Index); adv > 0 {
+				advMM = float64(adv) * sizeMM / upem
+			}
+		}
+		lx0, ly0, lx1, ly1 := 0.0, -ascentMM, advMM, descentMM
+		if glyphBounds != nil {
+			if gb, err := glyphBounds.GlyphBounds(g.Index, sizeMM); err == nil && gb.W > 0 && gb.H > 0 {
+				lx0 = min(lx0, gb.X)
+				ly0 = min(ly0, gb.Y)
+				lx1 = max(lx1, gb.X+gb.W)
+				ly1 = max(ly1, gb.Y+gb.H)
+			}
+		}
+		lx0 -= boldPad
+		ly0 -= boldPad
+		lx1 += boldPad
+		ly1 += boldPad
+		corners := [4]xpsgo.Point{
+			{X: lx0, Y: ly0},
+			{X: lx1, Y: ly0},
+			{X: lx1, Y: ly1},
+			{X: lx0, Y: ly1},
+		}
+		for _, c := range corners {
+			p := codecxps.ApplyPoint(linearMat, c)
+			addPoint(gx+p.X, gy+p.Y)
+		}
+	}
+	if !found {
+		first := ev.Glyphs[0]
+		px := first.Transform.E * codecxps.MMPerUnit
+		py := first.Transform.F * codecxps.MMPerUnit
+		minX, maxX = px-sizeMM*0.5, px+sizeMM*0.5
+		minY, maxY = py-sizeMM, py+sizeMM*0.3
+	}
+	scale := max(1.0, max(math.Hypot(linearMat.A, linearMat.B), math.Hypot(linearMat.C, linearMat.D)))
+	margin := max(0.05, sizeMM*scale*0.03)
+	minX -= margin
+	minY -= margin
+	maxX += margin
+	maxY += margin
+	return xpsRectToBox(xpsgo.Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY})
+}
+
+// emitTextWithExactPositions 构建带精确定位、字体模拟与CGTransform映射的OFD TextObject
+// 入参: ctx 取消Context, ev 字形绘制事件, font 已注册字体
+// 返回: error 转换错误
+func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont) error {
+	sizeMM := ev.FontSize * codecxps.MMPerUnit
+	if sizeMM <= 1e-6 {
+		return nil
+	}
+	boldSim := ev.StyleSimulations == xpsgo.StyleSimulationBold || ev.StyleSimulations == xpsgo.StyleSimulationBoldItalic
+	italicSim := ev.StyleSimulations == xpsgo.StyleSimulationItalic || ev.StyleSimulations == xpsgo.StyleSimulationBoldItalic
+	linearMat := xpsgo.Matrix{A: ev.State.Matrix.A, B: ev.State.Matrix.B, C: ev.State.Matrix.C, D: ev.State.Matrix.D}
+	shear := math.Tan(20 * math.Pi / 180)
+	if ev.IsSideways && italicSim {
+		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: shear, B: -1, C: 1, D: 0})
+	} else if ev.IsSideways {
+		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: 0, B: -1, C: 1, D: 0})
+	} else if italicSim {
+		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: 1, B: 0, C: -shear, D: 1})
+	}
+	box := xpsGlyphsBoundsMM(ev, font, sizeMM, linearMat, boldSim)
+	fillColor, fallback, err := c.importer.buildBrush(ctx, ev.Fill, ev.State, ev.State.Opacity, box)
+	if err != nil {
+		return err
+	}
+	if fallback {
+		if c.importer.strict {
+			return fmt.Errorf("XPS glyphs brush requires raster fallback in strict mode")
+		}
+		if elem := ev.Element(); elem != nil {
+			return c.rasterizeElement(ctx, elem, ev.State)
+		}
+		return nil
+	}
+	useCTM := !codecxps.IsIdentity(linearMat)
+	invLin := codecxps.Identity()
+	if useCTM {
+		var ok bool
+		invLin, ok = codecxps.Invert(linearMat)
+		if !ok {
+			resolvedEv, okOutline, outlineErr := c.resolveGlyphOutlines(ctx, ev)
+			if outlineErr != nil {
+				return outlineErr
+			}
+			if okOutline {
+				return c.emitGlyphOutlines(ctx, resolvedEv)
+			}
+			return nil
+		}
+	}
+	if c.scratch == nil {
+		c.scratch = &xpsTextScratch{}
+	}
+	textStr, cgs, startX, startY, deltaX, deltaY := buildOFDTextPayload(ev, font, box, invLin, useCTM, c.scratch)
+	if textStr == "" {
+		return nil
+	}
+	tc := TextCode{
+		X:      codecxps.FormatNumbers(startX),
+		Y:      codecxps.FormatNumbers(startY),
+		DeltaX: deltaX,
+		DeltaY: deltaY,
+		Value:  textStr,
+	}
+	actions := c.resolveActions(ctx, ev.State)
+	textObj := c.arena.allocText()
+	textObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	textObj.Font = font.id
+	textObj.Size = sizeMM
+	textObj.Fill = c.arena.allocBool(fillColor != nil)
+	textObj.Stroke = c.arena.allocBool(false)
+	textObj.FillColor = fillColor
+	textObj.TextCode = c.arena.allocTextCode(tc)
+	textObj.CGTransform = cgs
+	textObj.Actions = actions
+	if useCTM {
+		textObj.CTM = codecxps.FormatMatrix(linearMat)
+	}
+	if boldSim {
+		textObj.Weight = 700
+		textObj.WeightSet = true
+		if fillColor != nil && !font.bold && basefont.NoSyntheticBold(font.fontName, font.familyName) {
+			textObj.Stroke = c.arena.allocBool(true)
+			textObj.StrokeColor = (*StrokeColor)(fillColor)
+			textObj.LineWidth = sizeMM * 0.02
+			textObj.LineWidthSet = true
+		}
+	}
+	clips, emptyClip := c.buildClips(ev.State.Clip, box)
+	if emptyClip {
+		return nil
+	}
+	if clips != nil {
+		textObj.Clips = clips
+	}
+	c.deferStreamLinkIfNeeded(ev.State, actions, box, clips)
+	c.objects = append(c.objects, GraphicObject{Type: "TextObject", TextObject: textObj})
+	c.importer.report.TextObjects++
+	return nil
+}
+
+// buildOFDTextPayload 根据XPS字形页面锚点、局部逆变换与簇映射构造OFD TextCode坐标与CGTransform，复用临时切片与字符串缓冲
+// 入参: ev 字形绘制事件, font 已注册字体, box 对象毫米外接框, invLin 线性逆矩阵, useCTM 是否启用对象CTM, scratch 可复用缓冲
+// 返回: string 文本内容, []CGTransform 字形映射, float64 起始X, float64 起始Y, string 横向步进, string 纵向步进
+func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Box, invLin xpsgo.Matrix, useCTM bool, scratch *xpsTextScratch) (string, []CGTransform, float64, float64, string, string) {
+	n := len(ev.Glyphs)
+	if n == 0 {
+		return "", nil, 0, 0, "", ""
+	}
+	if scratch == nil {
+		scratch = &xpsTextScratch{}
+	}
+	if cap(scratch.locs) < n {
+		scratch.locs = make([]xpsgo.Point, n)
+	}
+	locs := scratch.locs[:n]
+	for i, g := range ev.Glyphs {
+		rel := xpsgo.Point{
+			X: g.Transform.E*codecxps.MMPerUnit - box.X,
+			Y: g.Transform.F*codecxps.MMPerUnit - box.Y,
+		}
+		if useCTM {
+			locs[i] = codecxps.ApplyPoint(invLin, rel)
+		} else {
+			locs[i] = rel
+		}
+	}
+	dxStr, dyStr := "", ""
+	if n > 1 {
+		m := n - 1
+		if cap(scratch.dxVals) < m {
+			scratch.dxVals = make([]float64, m)
+		}
+		if cap(scratch.dyVals) < m {
+			scratch.dyVals = make([]float64, m)
+		}
+		dxVals := scratch.dxVals[:m]
+		dyVals := scratch.dyVals[:m]
+		hasDX, hasDY := false, false
+		for i := 1; i < n; i++ {
+			dx := locs[i].X - locs[i-1].X
+			dy := locs[i].Y - locs[i-1].Y
+			if math.Abs(dx) > 1e-6 {
+				hasDX = true
+			}
+			if math.Abs(dy) > 1e-6 {
+				hasDY = true
+			}
+			dxVals[i-1] = dx
+			dyVals[i-1] = dy
+		}
+		if hasDX {
+			dxStr = codecxps.FormatNumbers(dxVals...)
+		}
+		if hasDY {
+			dyStr = codecxps.FormatNumbers(dyVals...)
+		}
+	}
+	units := scratch.units[:0]
+	for _, r := range ev.Text {
+		if r <= 0xFFFF {
+			units = append(units, uint16(r))
+		} else {
+			r1, r2 := utf16.EncodeRune(r)
+			units = append(units, uint16(r1), uint16(r2))
+		}
+	}
+	scratch.units = units
+	scratch.textBuilder.Reset()
+	scratch.textBuilder.Grow(len(ev.Text))
+	var cgs []CGTransform
+	codePos := 0
+	for i := 0; i < n; {
+		clusterID := ev.Glyphs[i].Cluster
+		j := i + 1
+		for j < n && ev.Glyphs[j].Cluster == clusterID {
+			j++
+		}
+		tStart, tEnd := ev.Glyphs[i].TextStart, ev.Glyphs[i].TextEnd
+		for k := i + 1; k < j; k++ {
+			if ev.Glyphs[k].TextStart < tStart {
+				tStart = ev.Glyphs[k].TextStart
+			}
+			if ev.Glyphs[k].TextEnd > tEnd {
+				tEnd = ev.Glyphs[k].TextEnd
+			}
+		}
+		runes := scratch.runes[:0]
+		if tStart >= 0 && tEnd > tStart && tEnd <= len(units) {
+			for u := tStart; u < tEnd; u++ {
+				r1 := rune(units[u])
+				if r1 < 0xD800 || r1 > 0xDFFF {
+					runes = append(runes, r1)
+				} else if r1 <= 0xDBFF && u+1 < tEnd && units[u+1] >= 0xDC00 && units[u+1] <= 0xDFFF {
+					runes = append(runes, utf16.DecodeRune(r1, rune(units[u+1])))
+					u++
+				} else {
+					runes = append(runes, utf8.RuneError)
+				}
+			}
+		}
+		if len(runes) == 0 {
+			runes = append(runes, ' ')
+		}
+		scratch.runes = runes
+		codeCount := len(runes)
+		glyphCount := j - i
+		for _, char := range runes {
+			if char < ' ' || char == '\\' || char == '\ufffe' || char == '\uffff' {
+				fmt.Fprintf(&scratch.textBuilder, "\\%04X", char)
+			} else {
+				scratch.textBuilder.WriteRune(char)
+			}
+		}
+		needCG := codeCount != glyphCount || ev.BidiLevel&1 == 1
+		if !needCG {
+			for k, r := range runes {
+				if ev.Glyphs[i+k].ExplicitIndex || font == nil || font.metrics == nil {
+					needCG = true
+					break
+				}
+				if gid := font.metrics.GlyphIndex(r); gid == 0 || gid != ev.Glyphs[i+k].Index {
+					needCG = true
+					break
+				}
+			}
+		}
+		if needCG {
+			scratch.gidBuilder.Reset()
+			for k := i; k < j; k++ {
+				if k > i {
+					scratch.gidBuilder.WriteByte(' ')
+				}
+				scratch.numBuf = strconv.AppendUint(scratch.numBuf[:0], uint64(ev.Glyphs[k].Index), 10)
+				scratch.gidBuilder.Write(scratch.numBuf)
+			}
+			cgs = append(cgs, CGTransform{
+				CodePosition: codePos,
+				CodeCount:    codeCount,
+				GlyphCount:   glyphCount,
+				Glyphs:       scratch.gidBuilder.String(),
+			})
+		}
+		codePos += codeCount
+		i = j
+	}
+	return scratch.textBuilder.String(), cgs, locs[0].X, locs[0].Y, dxStr, dyStr
+}
+
+// emitGlyphOutlines 将字形矢量轮廓直接输出为OFD PathObject集合
+// 入参: ctx 取消Context, ev 字形绘制事件
+// 返回: error 转换错误
+func (c *xpsSceneConverter) emitGlyphOutlines(ctx context.Context, ev xpsgo.WalkGlyphsEvent) error {
+	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
+	state := ev.State
+	actions := c.resolveActions(ctx, state)
+	elem := ev.Element()
+	for i, outline := range ev.Outlines {
+		if outline == nil || len(outline.Figures) == 0 {
+			continue
+		}
+		glyphMat := toMM
+		if outline.Transform == nil && i < len(ev.Glyphs) {
+			glyphMat = codecxps.Multiply(toMM, ev.Glyphs[i].Transform)
+		}
+		beforeObjs := len(c.objects)
+		beforeDeferred := len(c.importer.deferredLinks)
+		rasterized, err := c.emitFilledGeometry(ctx, outline, glyphMat, ev.Fill, state, state.Opacity, actions, elem)
+		if err != nil {
+			return err
+		}
+		if rasterized {
+			return nil
+		}
+		if len(c.objects) > beforeObjs || len(c.importer.deferredLinks) > beforeDeferred {
+			actions = nil
+			state.NavigateURI = ""
+		}
+	}
+	return nil
+}
+
+// loadFont 读取、解混淆并拆包XPS字体，按内容哈希去重注册至OFD编辑器，并发模式下写入页级暂存区
+// 入参: ctx 取消Context, fontURI 字体部件URI, collectionIndex TTC面索引, hasCollection 是否声明集合索引
+// 返回: *xpsImportedFont 已注册或暂存字体记录, error 加载或解析错误
+func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIndex uint32, hasCollection bool) (*xpsImportedFont, error) {
+	baseURI, _, _ := strings.Cut(fontURI, "#")
+	lookupURI := fontURI
+	cacheKey := baseURI
+	if hasCollection {
+		cacheKey = baseURI + "#" + strconv.FormatUint(uint64(collectionIndex), 10)
+		lookupURI = cacheKey
+	}
+	if cached, ok := p.fonts[cacheKey]; ok {
+		return cached, nil
+	}
+	readFont := func() (*xpsCachedFont, error) {
+		fontRes, err := p.source.Font(ctx, lookupURI)
+		if err != nil {
+			return nil, fmt.Errorf("load XPS font %s: %w", fontURI, err)
+		}
+		sfnt, err := fontRes.StandaloneData(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("extract XPS font %s: %w", fontURI, err)
+		}
+		if len(sfnt) == 0 {
+			return nil, fmt.Errorf("empty XPS font %s", fontURI)
+		}
+		if p.fontResources == nil || p.fontBackend == nil {
+			return nil, fmt.Errorf("font backend: %w", ErrBackendUnavailable)
+		}
+		fontName := fontRes.PostScriptName
+		if fontName == "" {
+			fontName = fontRes.FullName
+		}
+		if fontName == "" {
+			fontName = fontRes.FamilyName
+		}
+		if fontName == "" {
+			fontName = strings.TrimSuffix(path.Base(fontRes.Part), path.Ext(fontRes.Part))
+		}
+		ext := ".ttf"
+		if fontRes.IsCFF {
+			ext = ".otf"
+		}
+		parsed, err := p.fontResources.OpenFontResource(FontFile{Name: fontName + ext, Data: sfnt}, 0)
+		if err != nil {
+			if fixed, repaired, _, _, fixErr := basefont.FixDataAggressive(sfnt, true, true); fixErr == nil && fixed && len(repaired) > 0 {
+				if retryParsed, retryErr := p.fontResources.OpenFontResource(FontFile{Name: fontName + ext, Data: repaired}, 0); retryErr == nil {
+					parsed, err, sfnt = retryParsed, nil, repaired
+				}
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse XPS font %s: %w", fontURI, err)
+		}
+		metrics, err := p.fontBackend.OpenFont(parsed.Data)
+		if err != nil {
+			return nil, fmt.Errorf("open XPS font metrics %s: %w", fontURI, err)
+		}
+		return &xpsCachedFont{hash: sha256.Sum256(sfnt), parsed: parsed, metrics: metrics}, nil
+	}
+	var loaded *xpsCachedFont
+	var err error
+	if p.shared != nil {
+		loaded, err = p.shared.loadFont(ctx, cacheKey, readFont)
+	} else {
+		loaded, err = readFont()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if existing, ok := p.fontByHash[loaded.hash]; ok {
+		p.fonts[cacheKey] = existing
+		return existing, nil
+	}
+	var id string
+	if p.stage != nil {
+		id = p.stage.addFont(cacheKey, loaded)
+	} else {
+		id, err = p.editor.addFontResource(loaded.parsed, loaded.hash)
+		if err != nil {
+			return nil, fmt.Errorf("register XPS font %s: %w", fontURI, err)
+		}
+		p.editor.fontMetrics[id] = loaded.metrics
+	}
+	imported := &xpsImportedFont{
+		id:         id,
+		metrics:    loaded.metrics,
+		fontName:   loaded.parsed.Font.FontName,
+		familyName: loaded.parsed.Font.FamilyName,
+		bold:       loaded.parsed.Font.Bold,
+	}
+	p.fonts[cacheKey] = imported
+	p.fontByHash[loaded.hash] = imported
+	return imported, nil
+}
+
+// onImage 将XPS ImageBrush驱动的图像绘制事件转换为OFD ImageObject或平铺图案路径
+// 入参: ctx 取消Context, ev 图像绘制事件
+// 返回: error 转换错误
+func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.capturePageState(ev.State)
+	c.clearPendingImageLink()
+	forceFallback := ev.State.OpacityMask != nil || ev.State.Negative || ev.State.PrintColor.Mode == xpsgo.PrintColorGrayscale || ev.State.PrintColor.Mode == xpsgo.PrintColorMonochrome
+	if !forceFallback && ev.TileMode != xpsgo.TileNone {
+		if ev.ClipPath != nil && ev.Brush != nil {
+			toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
+			pageMatrix := codecxps.Multiply(toMM, ev.State.Matrix)
+			beforeObjs := len(c.objects)
+			beforeDeferred := len(c.importer.deferredLinks)
+			brushCopy := *ev.Brush
+			brushCopy.Opacity = 1
+			_, err := c.emitFilledGeometry(ctx, ev.ClipPath, pageMatrix, &brushCopy, ev.State, ev.State.Opacity, c.resolveActions(ctx, ev.State), ev.Element())
+			if err == nil && ev.State.NavigateURI != "" && (len(c.objects) > beforeObjs || len(c.importer.deferredLinks) > beforeDeferred) {
+				c.setPendingImageLink(ev.ClipPath, ev.State.NavigateURI, ev.State.Matrix)
+			}
+			return err
+		}
+	}
+	if !forceFallback && ev.NeedsRasterFallback {
+		otherReasons := ev.FallbackReasons &^ (xpsgo.FallbackImageViewbox | xpsgo.FallbackImageTile | xpsgo.FallbackMissingWatermarkFont)
+		if otherReasons != 0 || ev.FallbackReasons == xpsgo.FallbackNone || ev.ImageExtent.X <= 0 || ev.ImageExtent.Y <= 0 {
+			forceFallback = true
+		} else if ev.FallbackReasons&xpsgo.FallbackImageViewbox != 0 {
+			if ev.Brush == nil || !finite(ev.Brush.Viewbox.X) || !finite(ev.Brush.Viewbox.Y) || !finite(ev.Brush.Viewbox.Width) || !finite(ev.Brush.Viewbox.Height) || ev.Brush.Viewbox.Width <= 0 || ev.Brush.Viewbox.Height <= 0 || !finite(ev.Brush.Viewport.X) || !finite(ev.Brush.Viewport.Y) || !finite(ev.Brush.Viewport.Width) || !finite(ev.Brush.Viewport.Height) || ev.Brush.Viewport.Width <= 0 || ev.Brush.Viewport.Height <= 0 {
+				forceFallback = true
+			} else if _, invOK := codecxps.Invert(ev.ImageTransform); !invOK {
+				forceFallback = true
+			}
+		}
+	}
+	if forceFallback {
+		if c.importer.strict {
+			return fmt.Errorf("XPS image requires raster fallback in strict mode")
+		}
+		if elem := ev.Element(); elem != nil {
+			beforeObjs := len(c.objects)
+			beforeDeferred := len(c.importer.deferredLinks)
+			if err := c.rasterizeElement(ctx, elem, ev.State); err != nil {
+				return err
+			}
+			if ev.ClipPath != nil && ev.State.NavigateURI != "" && (len(c.objects) > beforeObjs || len(c.importer.deferredLinks) > beforeDeferred) {
+				c.setPendingImageLink(ev.ClipPath, ev.State.NavigateURI, ev.State.Matrix)
+			}
+		}
+		return nil
+	}
+	resID, err := c.importer.loadImage(ctx, ev.ImagePart, ev.ImageProfilePart)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if c.importer.strict {
+			return err
+		}
+		c.importer.addWarning(Diagnostic{Document: c.importer.docIndex + 1, Page: c.pageIndex + 1, Part: ev.ImagePart, Element: "ImageBrush", Message: err.Error()})
+		if elem := ev.Element(); elem != nil {
+			return c.rasterizeElement(ctx, elem, ev.State)
+		}
+		return nil
+	}
+	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
+	unitToExtent := codecxps.Scale(ev.ImageExtent.X, ev.ImageExtent.Y)
+	imgToPageMM := codecxps.Multiply(toMM, codecxps.Multiply(ev.ImageTransform, unitToExtent))
+	imgRect := codecxps.TransformRect(imgToPageMM, xpsgo.Rect{Width: 1, Height: 1})
+	box := xpsRectToBox(imgRect)
+	if ev.ClipPath != nil {
+		pageMat := codecxps.Multiply(toMM, ev.State.Matrix)
+		if clipBounds, ok := codecxps.GeometryBounds(ev.ClipPath, pageMat); ok {
+			box = xpsRectToBox(clipBounds)
+		}
+	}
+	ctm := xpsgo.Matrix{
+		A: imgToPageMM.A,
+		B: imgToPageMM.B,
+		C: imgToPageMM.C,
+		D: imgToPageMM.D,
+		E: imgToPageMM.E - box.X,
+		F: imgToPageMM.F - box.Y,
+	}
+	clipStack := ev.State.Clip
+	if ev.ClipPath != nil {
+		extra := make([]xpsgo.WalkClip, len(clipStack)+1)
+		copy(extra, clipStack)
+		extra[len(clipStack)] = xpsgo.WalkClip{Geometry: ev.ClipPath, Matrix: ev.State.Matrix}
+		clipStack = extra
+	}
+	clips, emptyClip := c.buildClips(clipStack, box)
+	if emptyClip {
+		return nil
+	}
+	actions := c.resolveActions(ctx, ev.State)
+	imgObj := c.arena.allocImage()
+	imgObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	imgObj.CTM = codecxps.FormatMatrix(ctm)
+	imgObj.ResourceID = resID
+	imgObj.Actions = actions
+	alphaByte := xpsClampByte(ev.State.Opacity)
+	if alphaByte < 255 {
+		imgObj.Alpha = c.arena.allocInt(alphaByte)
+	}
+	if clips != nil {
+		imgObj.Clips = clips
+	}
+	c.deferStreamLinkIfNeeded(ev.State, actions, box, clips)
+	if ev.ClipPath != nil && ev.State.NavigateURI != "" {
+		c.setPendingImageLink(ev.ClipPath, ev.State.NavigateURI, ev.State.Matrix)
+	}
+	c.objects = append(c.objects, GraphicObject{Type: "ImageObject", ImageObject: imgObj})
+	c.importer.report.ImageObjects++
+	return nil
+}
+
+// pngHasCICP 检查PNG数据块头是否包含cICP色彩空间描述块
+// 入参: data 原始PNG字节
+// 返回: bool 是否含cICP块
+func pngHasCICP(data []byte) bool {
+	if len(data) < 20 {
+		return false
+	}
+	pos := 8
+	for pos+12 <= len(data) {
+		chunkLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		chunkType := string(data[pos+4 : pos+8])
+		if chunkType == "cICP" {
+			return true
+		}
+		if chunkType == "IDAT" || chunkType == "IEND" {
+			return false
+		}
+		next := pos + 12 + chunkLen
+		if chunkLen < 0 || next <= pos || next > len(data) {
+			return false
+		}
+		pos = next
+	}
+	return false
+}
+
+// decodeXPSImage 读取并按压缩与色彩策略直通或解码编码XPS图像部件
+// 入参: ctx 取消Context, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
+// 返回: *xpsCachedImage 缓存图像结果, error 读取、解码或编码错误
+func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart string) (*xpsCachedImage, error) {
+	if profilePart == "" && p.compression.Mode != CompressionLossy {
+		if raw, err := p.source.ReadPart(ctx, imagePart); err == nil && len(raw) > 0 {
+			if (baseimage.IsPNG(raw) && !pngHasCICP(raw)) || baseimage.IsJPEG(raw) {
+				if cfg, format, cfgErr := baseimage.DecodeConfigDataContext(ctx, raw); cfgErr == nil && (format == "png" || format == "jpeg") && cfg.Width > 0 && cfg.Height > 0 && validateImageStructure(ctx, raw, format) == nil {
+					return &xpsCachedImage{digest: sha256.Sum256(raw), raw: raw, isRaw: true}, nil
+				}
+			}
+		} else if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	imgRes, err := p.source.Image(ctx, imagePart, &xpsgo.ImageOptions{MaxPixels: xpsMaxImagePixels})
+	if err != nil {
+		return nil, fmt.Errorf("decode XPS image %s: %w", imagePart, err)
+	}
+	var convertOpts *xpsgo.ImageConvertOptions
+	if profilePart != "" {
+		prof, pErr := p.source.ReadPart(ctx, profilePart)
+		if pErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if p.strict {
+				return nil, fmt.Errorf("read XPS image profile %s: %w", profilePart, pErr)
+			}
+			p.addWarning(Diagnostic{Document: p.docIndex + 1, Part: profilePart, Element: "ImageBrush", Message: pErr.Error()})
+		} else if len(prof) > 0 {
+			convertOpts = &xpsgo.ImageConvertOptions{Profile: prof}
+		}
+	}
+	nrgba, err := imgRes.ToNRGBA(ctx, convertOpts)
+	if err != nil {
+		return nil, fmt.Errorf("convert XPS image %s: %w", imagePart, err)
+	}
+	encoded, err := encodeXPSImportedImageContext(ctx, nrgba, p.compression)
+	if err != nil {
+		return nil, err
+	}
+	return &xpsCachedImage{digest: sha256.Sum256(encoded), raw: encoded, decoded: nrgba, isRaw: false}, nil
+}
+
+// loadImage 读取XPS图像部件并按压缩与色彩策略直通或转码注册为OFD媒体资源，并发模式下写入页级暂存区
+// 入参: ctx 取消Context, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
+// 返回: string 媒体资源ID或占位标识, error 解码或注册错误
+func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart string) (string, error) {
+	cacheKey := imagePart + "\x00" + profilePart
+	if id, ok := p.images[cacheKey]; ok {
+		return id, nil
+	}
+	if p.stage != nil {
+		var loaded *xpsCachedImage
+		var err error
+		if p.shared != nil {
+			loaded, err = p.shared.loadImage(ctx, cacheKey, func() (*xpsCachedImage, error) {
+				return p.decodeXPSImage(ctx, imagePart, profilePart)
+			})
+		} else {
+			loaded, err = p.decodeXPSImage(ctx, imagePart, profilePart)
+		}
+		if err != nil {
+			return "", err
+		}
+		if id, ok := p.imageByHash[loaded.digest]; ok {
+			p.images[cacheKey] = id
+			return id, nil
+		}
+		placeholder := p.stage.addImage(cacheKey, imagePart, profilePart, loaded)
+		p.images[cacheKey] = placeholder
+		p.imageByHash[loaded.digest] = placeholder
+		return placeholder, nil
+	}
+	loaded, err := p.decodeXPSImage(ctx, imagePart, profilePart)
+	if err != nil {
+		return "", err
+	}
+	if id, ok := p.imageByHash[loaded.digest]; ok {
+		p.images[cacheKey] = id
+		return id, nil
+	}
+	var id string
+	if loaded.isRaw {
+		id, err = p.editor.AddImageContext(ctx, loaded.raw)
+		if err != nil {
+			imgRes, decErr := p.source.Image(ctx, imagePart, &xpsgo.ImageOptions{MaxPixels: xpsMaxImagePixels})
+			if decErr != nil {
+				return "", err
+			}
+			nrgba, convErr := imgRes.ToNRGBA(ctx, nil)
+			if convErr != nil {
+				return "", convErr
+			}
+			encoded, encErr := encodeXPSImportedImageContext(ctx, nrgba, p.compression)
+			if encErr != nil {
+				return "", encErr
+			}
+			loaded = &xpsCachedImage{digest: sha256.Sum256(encoded), raw: encoded, decoded: nrgba}
+			if existID, ok := p.imageByHash[loaded.digest]; ok {
+				p.images[cacheKey] = existID
+				return existID, nil
+			}
+			id, err = p.editor.addDecodedImageContext(ctx, loaded.raw, loaded.decoded)
+		}
+	} else {
+		id, err = p.editor.addDecodedImageContext(ctx, loaded.raw, loaded.decoded)
+	}
+	if err != nil {
+		return "", err
+	}
+	p.images[cacheKey] = id
+	p.imageByHash[loaded.digest] = id
+	return id, nil
+}
+
+// encodeXPSImportedImageContext 按压缩选项将解码后的NRGBA图像使用gfxgo编码为最优JPEG或紧凑无损PNG
+// 入参: ctx 取消Context, img NRGBA图像, compression 压缩配置
+// 返回: []byte 编码字节, error 编码或取消错误
+func encodeXPSImportedImageContext(ctx context.Context, img *image.NRGBA, compression CompressionOptions) ([]byte, error) {
+	opaque := pdfImageOpaque(img)
+	if compression.Mode == CompressionLossy && opaque {
+		quality := compression.ImageQuality()
+		if quality <= 0 {
+			quality = 85
+		}
+		var buf bytes.Buffer
+		if err := encodePDFJPEGContext(ctx, &buf, img, quality, 1); err == nil {
+			return buf.Bytes(), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	var buf bytes.Buffer
+	if err := encodePDFPNGContext(ctx, &buf, img, opaque, 1); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
