@@ -483,7 +483,7 @@ a:focus-visible {
 	display: flex;
 	max-height: 40dvh;
 	overflow: auto;
-	padding: 10px 9px 7px;
+	padding: 10px 0 7px;
 	border-bottom: 1px solid var(--line);
 	background: var(--bar-bg);
 	font-size: 13px;
@@ -1081,16 +1081,7 @@ a:focus-visible {
 	padding: 6px 8px;
 }
 
-.editor-group:first-child {
-	flex-grow: 0.5;
-	justify-content: start;
-	padding-left: 0;
-}
-
 .editor-group:last-child {
-	flex-grow: 0.5;
-	justify-content: end;
-	padding-right: 0;
 	border-right: 0;
 }
 
