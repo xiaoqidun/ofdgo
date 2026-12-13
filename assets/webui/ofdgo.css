@@ -228,11 +228,11 @@
 	--warning-fill: color-mix(in srgb, var(--warning-soft) 85%, transparent);
 }
 
-:root[data-window-material] :is(input:focus, textarea:focus, select:focus, .font-picker:focus-within, .editor-number:focus-within, .page-control:focus-within) {
+:root[data-window-material] :is(input:focus, textarea:focus, select:focus, .font-picker:focus-within, .size-picker:focus-within, .editor-number:focus-within, .page-control:focus-within) {
 	--control-fill: color-mix(in srgb, var(--input) 75%, transparent);
 }
 
-:root[data-window-material] :is(.form-dialog, .font-listbox, .dropdown-list, .progress-panel) {
+:root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .progress-panel) {
 	backdrop-filter: blur(16px);
 }
 
@@ -523,7 +523,9 @@ a:focus-visible {
 .align-center-icon,
 .align-right-icon,
 .align-justify-icon,
-.align-distributed-icon {
+.align-distributed-icon,
+.text-wrap-icon,
+.text-reflow-icon {
 	display: inline-block;
 	width: 15px;
 	height: 15px;
@@ -558,6 +560,14 @@ a:focus-visible {
 
 .align-distributed-icon {
 	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='M4 5h16M4 10h16M4 15h16M4 20h16'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.text-wrap-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 5h16M4 11h12.5a3.5 3.5 0 0 1 0 7H11m2.5-2.5L11 18l2.5 2.5M4 18h3.5'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.text-reflow-icon {
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6h16M4 12h9M4 18h8M17 12a3.5 3.5 0 1 1-1.5 6.6M19.5 12H17v2.5'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 .editor-transform,
@@ -595,7 +605,8 @@ a:focus-visible {
 	min-width: 0;
 }
 
-.editor-toolbar .text-align-group .button {
+.editor-toolbar .text-align-group .button,
+.editor-toolbar .editor-paragraph > .button {
 	width: 100%;
 	min-width: 0;
 	padding: 0;
@@ -696,16 +707,13 @@ a:focus-visible {
 }
 
 .editor-group:has(#textFont) > .text-font {
-	grid-template-columns: minmax(0, 1fr) 64px 32px;
+	grid-template-columns: minmax(0, 1fr) 72px;
 	column-gap: 4px;
 }
 
-#textSize {
-	text-align: left;
-}
-
 .editor-paragraph {
-	grid-template-columns: 158px 50px;
+	grid-template-columns: 162px 32px;
+	column-gap: 8px;
 }
 
 .editor-group:has(#textFont) .button {
@@ -959,7 +967,8 @@ a:focus-visible {
 	grid-template-columns: repeat(2, 60px);
 }
 
-.font-picker {
+.font-picker,
+.size-picker {
 	display: flex;
 	min-width: 0;
 	height: var(--control-height);
@@ -967,25 +976,32 @@ a:focus-visible {
 	background: var(--control-fill);
 }
 
-.font-picker #textFont {
+.font-picker #textFont,
+.size-picker #textSize {
 	flex: 1 1 0;
 	width: 0;
 	min-width: 0;
 	text-overflow: ellipsis;
-	padding: 0 6px;
+	padding: 0 4px 0 6px;
 	border: 0;
 	outline: 0;
 	background: transparent;
 	color: var(--text);
 }
 
-.font-picker:focus-within {
+.size-picker #textSize {
+	font-variant-numeric: tabular-nums;
+}
+
+.font-picker:focus-within,
+.size-picker:focus-within {
 	border-color: var(--focus);
 	outline: 2px solid var(--focus);
 	outline-offset: -2px;
 }
 
-#textFontToggle {
+#textFontToggle,
+#textSizeToggle {
 	width: 24px;
 	min-width: 24px;
 	padding: 0;
@@ -993,7 +1009,13 @@ a:focus-visible {
 	border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
 }
 
-#textFontToggle::after {
+#textSizeToggle {
+	width: 20px;
+	min-width: 20px;
+}
+
+#textFontToggle::after,
+#textSizeToggle::after {
 	content: "";
 	display: inline-block;
 	width: 12px;
@@ -1002,7 +1024,13 @@ a:focus-visible {
 	mask: var(--dropdown-arrow) center / contain no-repeat;
 }
 
+#textSizeToggle::after {
+	width: 10px;
+	height: 10px;
+}
+
 .font-listbox,
+.size-listbox,
 .dropdown-list {
 	position: fixed;
 	margin: 0;
@@ -1018,7 +1046,13 @@ a:focus-visible {
 	border-radius: var(--radius-control);
 }
 
+.size-listbox {
+	font-size: 13px;
+	font-variant-numeric: tabular-nums;
+}
+
 .font-listbox .font-option,
+.size-listbox .size-option,
 .dropdown-list .dropdown-option {
 	display: flex;
 	align-items: baseline;
@@ -1027,6 +1061,11 @@ a:focus-visible {
 	padding: 6px 8px;
 	line-height: 1.4;
 	cursor: pointer;
+}
+
+.size-listbox .size-option {
+	padding: 5px 8px;
+	border-radius: var(--radius-control);
 }
 
 .dropdown-group {
@@ -1042,6 +1081,7 @@ a:focus-visible {
 }
 
 .font-listbox .font-option > span:first-child,
+.size-listbox .size-option > span,
 .dropdown-list .dropdown-option > span {
 	min-width: 0;
 	overflow: hidden;
@@ -1056,23 +1096,27 @@ a:focus-visible {
 }
 
 .font-listbox .font-option:not([data-disabled="true"]):not([data-selected="true"]):hover,
+.size-listbox .size-option:not([data-disabled="true"]):not([data-selected="true"]):hover,
 .dropdown-list .dropdown-option:not([data-disabled="true"]):not([data-selected="true"]):hover {
 	background: var(--hover-fill);
 }
 
 .font-listbox [data-selected="true"],
+.size-listbox [data-selected="true"],
 .dropdown-list [data-selected="true"] {
 	background: var(--selected-fill);
 	color: var(--accent-strong);
 }
 
 .font-listbox [data-disabled="true"],
+.size-listbox [data-disabled="true"],
 .dropdown-list [data-disabled="true"],
 .font-search-empty {
 	color: var(--text-muted);
 }
 
 .font-listbox [data-disabled="true"],
+.size-listbox [data-disabled="true"],
 .dropdown-list [data-disabled="true"] {
 	cursor: default;
 }
@@ -2429,10 +2473,6 @@ button:not(:disabled):hover {
 	grid-column: 1 / -1;
 }
 
-.text-font .icon-button {
-	width: 32px;
-}
-
 .form-row input[data-invalid="true"] {
 	border-color: var(--danger);
 }
@@ -2502,39 +2542,39 @@ body[data-hide-meta] .meta-panel {
 }
 
 @supports selector(::-webkit-scrollbar) {
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar {
 		width: 6px;
 		height: 6px;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-button {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-button {
 		display: none;
 		width: 0;
 		height: 0;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-track,
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-corner {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-track,
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-corner {
 		background: transparent;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-thumb {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel)::-webkit-scrollbar-thumb {
 		background: var(--line-strong);
 		border-radius: 999px;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel):hover::-webkit-scrollbar-thumb {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel):hover::-webkit-scrollbar-thumb {
 		background: var(--text-muted);
 	}
 }
 
 @supports not selector(::-webkit-scrollbar) {
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel) {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel) {
 		scrollbar-width: thin;
 		scrollbar-color: var(--line-strong) transparent;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel):hover {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-panel):hover {
 		scrollbar-color: var(--text-muted) transparent;
 	}
 }
@@ -5481,7 +5521,8 @@ audio.page-media {
 	}
 
 	.editor-paragraph {
-		grid-template-columns: 142px 44px;
+		grid-template-columns: 148px 28px;
+		column-gap: 7px;
 	}
 
 	.editor-group:has(#shapeFill) {
@@ -5745,6 +5786,7 @@ audio.page-media {
 
 .editor-number,
 .font-picker,
+.size-picker,
 .page-control,
 .format-select,
 .order-select {

@@ -124,8 +124,9 @@
 				<span>插入</span>
 			</div>
 			<div class="editor-group">
-				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" tabindex="-1" disabled></button></div><span class="editor-number"><input id="textSize" type="number" min="1" step="any" required disabled></span><button id="textFontAdd" class="icon-button" type="button" title="添加字体">+</button></div>
+				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" tabindex="-1" disabled></button></div><div class="size-picker"><input id="textSize" type="text" autocomplete="off" spellcheck="false" disabled><button id="textSizeToggle" type="button" tabindex="-1" disabled></button></div></div>
 				<div id="textFontList" class="font-listbox" popover="manual"></div>
+				<div id="textSizeList" class="size-listbox" popover="manual"></div>
 				<button id="textBold" class="button text-format-bold" data-text-format="bold" type="button" title="粗体" data-pressed="false" disabled>B</button>
 				<button id="textItalic" class="button text-format-italic" data-text-format="italic" type="button" title="斜体" data-pressed="false" disabled>I</button>
 				<button id="textUnderline" class="button text-format-underline" data-text-format="underline" type="button" title="下划" data-pressed="false" disabled>U</button>
@@ -143,8 +144,8 @@
 					<button class="button text-align-button" data-text-align="justify" type="button" title="两端" data-pressed="false" disabled><span class="align-justify-icon"></span></button>
 					<button class="button text-align-button" data-text-align="distributed" type="button" title="分散" data-pressed="false" disabled><span class="align-distributed-icon"></span></button>
 				</div>
-				<button id="textWrap" class="button" type="button" data-pressed="false" disabled>折行</button>
-				<button id="textReflow" class="button" type="button" hidden>重排</button>
+				<button id="textWrap" class="button" type="button" title="折行" data-pressed="false" disabled><span class="text-wrap-icon"></span></button>
+				<button id="textReflow" class="button" type="button" title="重排" hidden><span class="text-reflow-icon"></span></button>
 				<div class="paragraph-metrics">
 					<label class="editor-field"><span>行距</span><span class="editor-number"><input id="textLineHeight" type="number" min="0" step="any" placeholder="自动" disabled><span>pt</span></span></label>
 					<label class="editor-field"><span>字距</span><span class="editor-number"><input id="textSpacing" type="number" step="any" placeholder="0" disabled><span>pt</span></span></label>

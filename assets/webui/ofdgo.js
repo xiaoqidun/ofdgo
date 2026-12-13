@@ -1,5 +1,5 @@
 import { SVG_NAMESPACE, CanvasEditor, canEditObject, editTextValue, richTextModel, richTextAlignment, richTextLayout, fontFaceStyle, missingGlyphMessage, objectEditReason, selectedText, lineShape, selectionBounds, pagePoint } from "./ofdgo_edit.js";
-import { FontManager, FontPicker } from "./ofdgo_font.js";
+import { FontManager, FontPicker, SizePicker, parseTextSizePoints } from "./ofdgo_font.js";
 import { nativeHost, createEngineWorker, engineLimits, documentBytes, saveFilePicker, directoryPicker } from "./ofdgo_host.js";
 import { PrintDialog } from "./ofdgo_print.js";
 import { DocumentDialogs, SelectPicker, VirtualList, randomID, setInputFiles } from "./ofdgo_util.js";
@@ -201,7 +201,6 @@ const el = {
 	textFont: document.querySelector("#textFont"),
 	textFontToggle: document.querySelector("#textFontToggle"),
 	textFontList: document.querySelector("#textFontList"),
-	textFontAdd: document.querySelector("#textFontAdd"),
 	paragraphButton: document.querySelector("#paragraphButton"),
 	infoButton: document.querySelector("#infoButton"),
 	documentSelect: document.querySelector("#documentSelect"),
@@ -278,6 +277,8 @@ const el = {
 	importCancel: document.querySelector("#importCancel"),
 	importSubmit: document.querySelector("#importSubmit"),
 	textSize: document.querySelector("#textSize"),
+	textSizeToggle: document.querySelector("#textSizeToggle"),
+	textSizeList: document.querySelector("#textSizeList"),
 	textColorButton: document.querySelector("#textColorButton"),
 	textColor: document.querySelector("#textColor"),
 	drawLineButton: document.querySelector("#drawLineButton"),
@@ -657,9 +658,10 @@ const fontManager = new FontManager({
 	onChange: scheduleFontSync,
 	onPermissionChange: updateFontPermissionHint,
 });
-const fontPicker = new FontPicker(el.textFont, el.textFontToggle, el.textFontList, changeTextFont, () => { selectPicker.close(); loadEditorFonts(); }, groupTextFonts);
+const fontPicker = new FontPicker(el.textFont, el.textFontToggle, el.textFontList, changeTextFont, () => { sizePicker.close(); selectPicker.close(); loadEditorFonts(); }, groupTextFonts);
+const sizePicker = new SizePicker(el.textSize, el.textSizeToggle, el.textSizeList, () => changeTextStyle(false), () => { fontPicker.close(); selectPicker.close(); });
 const selectPicker = new SelectPicker(
-	() => fontPicker.prepareCommit(),
+	() => { fontPicker.prepareCommit(); sizePicker.prepareCommit(); },
 	select => !isTextControlNode(select) && hasPendingCanvasEdit() ? commitPendingEdit(documentTab()) : true,
 );
 const textFormatButtons = [...document.querySelectorAll("[data-text-format]")];
@@ -671,8 +673,8 @@ const annotationFields = Object.fromEntries(["CreateForm", "CreateCancel", "Cont
 const annotationList = new VirtualList(el.annotationsList, createAnnotationRow);
 
 const canvasEditor = new CanvasEditor(el.viewerPanel, {
-	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontAdd, el.textFontList, el.textSize, el.textColorButton, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, document.querySelector("#textReflow")],
-	keepTextFocus: () => el.appearancePanel.open || fontPicker.open || el.confirmPanel.open || el.closePanel.open || el.paragraphPanel.open || canvasEditor.input?.fontDialog,
+	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontList, el.textSize, el.textSizeToggle, el.textSizeList, el.textColorButton, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, document.querySelector("#textReflow")],
+	keepTextFocus: () => el.appearancePanel.open || fontPicker.open || sizePicker.open || el.confirmPanel.open || el.closePanel.open || el.paragraphPanel.open || canvasEditor.input?.fontDialog,
 	prepareTextCommit: flushEditorInputs,
 	onTextFormat: changeRangeFormat,
 	onRichInput: ensureRichInput,
@@ -1136,7 +1138,7 @@ async function openPrintPanel() {
 }
 
 el.printButton.addEventListener("click", openPrintPanel);
-el.editorTools.addEventListener("scroll", () => fontPicker.position());
+el.editorTools.addEventListener("scroll", () => { fontPicker.position(); sizePicker.position(); });
 
 function updatePendingChanges() {
 	setDirty(state.encryptionDirty || Boolean(state.editorInfo) && (state.editorInfo.revision !== state.savedRevision
@@ -1212,7 +1214,6 @@ editorClick(el.editObjectButton, () => {
 		editCanvasObject(canvasEditor.selected);
 	}
 });
-bindEditorInput(el.textSize, () => changeTextStyle(false));
 bindEditorInput(el.textColor, () => changeTextStyle(true));
 el.textColorButton.addEventListener("click", () => {
 	if (el.textColorButton.disabled) return;
@@ -1629,7 +1630,7 @@ el.paragraphForm.addEventListener("submit", async event => {
 });
 bindEditorInput(el.textSpacing, () => changeParagraph(undefined, "letterSpacing"));
 el.shapeWidth.addEventListener("focus", () => { el.shapeWidth.defaultValue = el.shapeWidth.value; });
-for (const input of [el.textSize, el.shapeWidth, el.textLineHeight, el.textSpacing]) {
+for (const input of [el.shapeWidth, el.textLineHeight, el.textSpacing]) {
 	input.addEventListener("keydown", (event) => {
 		if (event.isComposing) return;
 		if (event.key === "Enter" || event.key === "Escape") {
@@ -2588,7 +2589,6 @@ el.insertPanel.addEventListener("close", () => {
 	state.insertObject = null;
 });
 el.insertForm.addEventListener("submit", insertObject);
-el.textFontAdd.addEventListener("click", () => openFontFile(el.fontInput));
 el.saveButton.addEventListener("click", () => exportFile(true, null, "ofd", false));
 el.saveAsButton.addEventListener("click", () => exportFile(true, null, "ofd", true));
 editorClick(el.encryptSaveButton, openEncryptionPanel);
@@ -4430,6 +4430,8 @@ function detachDocumentView() {
 	selectPicker.close();
 	fontPicker.close();
 	fontPicker.changing = null;
+	sizePicker.close();
+	sizePicker.changing = null;
 	for (const [input, control] of editorInputs) {
 		editorInputs.set(input, { ...control, pending: null, task: null, handled: true });
 	}
@@ -6582,7 +6584,7 @@ function flushEditorInput(control) {
 
 function flushEditorInputs(event) {
 	const tasks = [...editorInputs.values()].filter(control => !event || !control.input.contains(event.target))
-		.map(flushEditorInput).concat(fontPicker.prepareCommit(event), canvasEditor.input?.fontTask).filter(Boolean);
+		.map(flushEditorInput).concat(fontPicker.prepareCommit(event), sizePicker.prepareCommit(event), canvasEditor.input?.fontTask).filter(Boolean);
 	return tasks.length ? Promise.all(tasks).then(results => results.every(result => result !== false)) : null;
 }
 
@@ -6712,7 +6714,7 @@ async function beginCanvasText(index, box, surface, page) {
 	const font = state.textDefaults.fontChoice || state.textFonts[Number(fontPicker.value)];
 	if (!font || font.disabled) {
 		setStatus("尚未添加字体");
-		el.textFontAdd.focus();
+		el.textFont.focus();
 		return;
 	}
 	const openSeq = state.openSeq;
@@ -7209,9 +7211,12 @@ function displayPoints(length) {
 	return Number((length * 72 / 25.4).toPrecision(6));
 }
 
+function pointsMillimeters(points, original) {
+	return original !== undefined && Math.abs(points - displayPoints(original)) < 1e-4 ? original : points * 25.4 / 72;
+}
+
 function inputMillimeters(input, original) {
-	const points = Number(input.value);
-	return points === displayPoints(original) ? original : points * 25.4 / 72;
+	return pointsMillimeters(Number(input.value), original);
 }
 
 async function changeTextAlignment(align) {
@@ -7289,22 +7294,24 @@ async function changeTextStyle(color) {
 	if (!state.ready || state.exporting || document.body.hasAttribute("data-busy")) {
 		return false;
 	}
-	if (!color && !el.textSize.checkValidity()) {
+	const sizePoints = color ? null : parseTextSizePoints(el.textSize.value);
+	if (!color && (sizePoints === null ? item.size !== undefined : !Number.isFinite(sizePoints))) {
 		showError(new Error("字号无效"), false);
 		updateObjectControls(item, true);
 		return false;
 	}
-	const size = color ? item.size : inputMillimeters(el.textSize, item.size);
+	const size = color || sizePoints === null ? item.size : pointsMillimeters(sizePoints, item.size);
 	const selectedColor = el.textColor.value;
 	const fill = color && selectedColor !== item.color ? selectedColor : null;
 	if (canvasEditor.input) {
 		const editing = canvasEditor.input;
 		if (editing.item.selectionIDs) {
-			if (!color && (!el.textSize.value || !(size > 0))) return false;
+			if (!color && (sizePoints === null || !(size > 0))) return false;
 			canvasEditor.setTextStyle(color ? { color: selectedColor } : { size });
 			updateObjectControls(canvasEditor.selected, true);
 			return true;
 		}
+		if (!color && sizePoints === null) return true;
 		try {
 			if (!await ensureRichInput() || !isForegroundDocument(tab) || editing && canvasEditor.input !== editing) return false;
 		} catch (error) {
@@ -7316,6 +7323,7 @@ async function changeTextStyle(color) {
 		return true;
 	}
 	if (item.richText) {
+		if (!color && sizePoints === null) return true;
 		return Boolean(await changeDocument("ofdgoFormatText", item, JSON.stringify(color ? { color: selectedColor } : { size })));
 	}
 	if (item?.scoped && color) {
@@ -7328,7 +7336,7 @@ async function changeTextStyle(color) {
 	}
 	if (item.items) {
 		if (color ? !canEditObject(item, "paint") : !canEditObject(item, "layoutKnown") || !canEditObject(item, "reflow")) return false;
-		if (!color && !el.textSize.value) return true;
+		if (!color && sizePoints === null) return true;
 		let saved = true;
 		if (size !== item.size || fill !== null) {
 			saved = Boolean(await changeDocument("ofdgoStyleText", { ...item, id: item.items.map(member => member.id) }, null, color ? 0 : size, fill));
@@ -15183,7 +15191,7 @@ async function pasteEditorContent(event) {
 	}
 	if (!font || font.disabled) {
 		setStatus("尚未添加字体");
-		el.textFontAdd.focus();
+		el.textFont.focus();
 		return;
 	}
 	const style = canvasEditor.selected?.items ? state.textDefaults : currentTextStyle();
@@ -18456,9 +18464,8 @@ function updateObjectControls(item, reset = false) {
 	const selectionEditing = Boolean(canvasEditor.input?.item.selectionIDs);
 	const textDisabled = !state.editing || !state.ready || state.exporting || Boolean(item?.items && !selection) || Boolean(canvasEditor.input?.composing || canvasEditor.input?.saving);
 	fontPicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !canEditObject(item, "replaceFont"));
-	el.textSize.disabled = textDisabled || text !== state.textDefaults && !item.draft && (!canEditObject(item, "reflow") || Boolean(item?.items && !item.selectionIDs && !item.paragraphIDs) && !canEditObject(item, "layoutKnown"));
+	sizePicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && (!canEditObject(item, "reflow") || Boolean(item?.items && !item.selectionIDs && !item.paragraphIDs) && !canEditObject(item, "layoutKnown")));
 	el.textColorButton.disabled = el.textColor.disabled = textDisabled || text !== state.textDefaults && !item.draft && !item.richText && !canEditObject(item, "paint");
-	el.textFontAdd.disabled = !state.editing || !state.ready || state.exporting;
 	const formatsDisabled = textDisabled || selectionEditing || Boolean(item && !item.draft && (!selection || !canEditObject(item, "textContent")));
 	const mixedFormat = !formatsDisabled && Boolean(canvasEditor.input?.rich || item?.richText || selection?.items);
 	for (const button of textFormatButtons) {
@@ -18506,10 +18513,7 @@ function updateObjectControls(item, reset = false) {
 		el.textSpacing.value = text.letterSpacing ? String(displayPoints(text.letterSpacing)) : "";
 	}
 	updateTextFonts(item);
-	if (reset || el.textSize.disabled || document.activeElement !== el.textSize) {
-		el.textSize.value = text.size === undefined ? "" : displayPoints(text.size);
-	}
-	el.textSize.placeholder = text.size === undefined ? "混合" : "";
+	sizePicker.setSize(text.size === undefined ? NaN : displayPoints(text.size), reset);
 	const textColorMixed = !el.textColor.disabled && Boolean(selection && !text.color);
 	el.textColor.classList.toggle("mixed-color", textColorMixed);
 	el.textColor.dataset.mixed = textColorMixed ? "1" : "";

@@ -224,6 +224,233 @@ export class FontPicker {
 	}
 }
 
+export const WORD_FONT_SIZES = [
+	{ label: "初号", points: 42 },
+	{ label: "小初", points: 36 },
+	{ label: "一号", points: 26 },
+	{ label: "小一", points: 24 },
+	{ label: "二号", points: 22 },
+	{ label: "小二", points: 18 },
+	{ label: "三号", points: 16 },
+	{ label: "小三", points: 15 },
+	{ label: "四号", points: 14 },
+	{ label: "小四", points: 12 },
+	{ label: "五号", points: 10.5 },
+	{ label: "小五", points: 9 },
+	{ label: "六号", points: 7.5 },
+	{ label: "小六", points: 6.5 },
+	{ label: "七号", points: 5.5 },
+	{ label: "八号", points: 5 },
+	{ label: "5", points: 5 },
+	{ label: "5.5", points: 5.5 },
+	{ label: "6.5", points: 6.5 },
+	{ label: "7.5", points: 7.5 },
+	{ label: "8", points: 8 },
+	{ label: "9", points: 9 },
+	{ label: "10", points: 10 },
+	{ label: "10.5", points: 10.5 },
+	{ label: "11", points: 11 },
+	{ label: "12", points: 12 },
+	{ label: "14", points: 14 },
+	{ label: "16", points: 16 },
+	{ label: "18", points: 18 },
+	{ label: "20", points: 20 },
+	{ label: "22", points: 22 },
+	{ label: "24", points: 24 },
+	{ label: "26", points: 26 },
+	{ label: "28", points: 28 },
+	{ label: "36", points: 36 },
+	{ label: "48", points: 48 },
+	{ label: "72", points: 72 },
+];
+const WORD_FONT_SIZE_BY_LABEL = new Map(WORD_FONT_SIZES.map(item => [item.label, item.points]));
+const WORD_CHINESE_SIZES = WORD_FONT_SIZES.slice(0, 16);
+
+export function parseTextSizePoints(text) {
+	const raw = String(text ?? "").normalize("NFKC").trim();
+	if (!raw) return null;
+	if (WORD_FONT_SIZE_BY_LABEL.has(raw)) return WORD_FONT_SIZE_BY_LABEL.get(raw);
+	const cleaned = raw.replace(/\s*(?:pt|磅)$/i, "");
+	if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(cleaned)) return NaN;
+	const value = Number(cleaned);
+	return Number.isFinite(value) && value >= 1 ? value : NaN;
+}
+
+export function formatTextSize(points) {
+	if (!Number.isFinite(points)) return "";
+	const matched = WORD_CHINESE_SIZES.find(item => Math.abs(item.points - points) < 1e-4);
+	return matched ? matched.label : String(points);
+}
+
+export class SizePicker {
+	constructor(input, toggle, list, onChange, onOpen) {
+		Object.assign(this, { input, toggle, list, onChange, onOpen, value: "", active: -1, selectedOption: null, open: false, dirty: false, changing: null, rendered: false, selectOnMouseUp: false });
+		input.addEventListener("input", () => {
+			this.dirty = true;
+			if (this.open) this.activate(this.matchIndex(input.value));
+		});
+		input.addEventListener("focus", () => input.select());
+		input.addEventListener("pointerdown", () => { this.selectOnMouseUp = document.activeElement !== input; });
+		input.addEventListener("mouseup", event => {
+			if (!this.selectOnMouseUp) return;
+			this.selectOnMouseUp = false;
+			event.preventDefault();
+		});
+		input.addEventListener("keydown", event => this.keyDown(event));
+		input.addEventListener("blur", () => this.commit());
+		toggle.addEventListener("pointerdown", event => event.preventDefault());
+		toggle.addEventListener("click", () => {
+			if (this.open) this.close();
+			else { input.focus(); input.select(); this.show(); }
+		});
+		bindDropdownPointer(list, index => this.choose(index));
+		window.addEventListener("resize", () => this.close());
+	}
+
+	setDisabled(disabled) {
+		if (this.input.disabled !== disabled) this.input.disabled = disabled;
+		if (this.toggle.disabled !== disabled) this.toggle.disabled = disabled;
+		if (disabled && this.open) this.close();
+	}
+
+	setSize(points, reset = false) {
+		const next = formatTextSize(points);
+		this.value = next;
+		const placeholder = next ? "" : "混合";
+		if (this.input.placeholder !== placeholder) this.input.placeholder = placeholder;
+		if (reset || this.input.disabled || document.activeElement !== this.input) {
+			this.dirty = false;
+			this.restore();
+		}
+	}
+
+	restore() {
+		if (this.input.value !== this.value) {
+			this.input.value = this.value;
+			if (document.activeElement === this.input) this.input.select();
+		}
+		if (this.input.scrollLeft) this.input.scrollLeft = 0;
+	}
+
+	matchIndex(text = this.input.value) {
+		const raw = String(text ?? "").normalize("NFKC").trim();
+		if (!raw) return -1;
+		const exact = WORD_FONT_SIZES.findIndex(item => item.label === raw);
+		if (exact >= 0) return exact;
+		const points = parseTextSizePoints(raw);
+		if (!Number.isFinite(points)) return -1;
+		const formatted = formatTextSize(points);
+		return WORD_FONT_SIZES.findIndex(item => item.label === formatted);
+	}
+
+	show() {
+		if (this.input.disabled) return;
+		if (!this.rendered) {
+			const fragment = document.createDocumentFragment();
+			WORD_FONT_SIZES.forEach((entry, index) => {
+				const option = document.createElement("div");
+				option.className = "size-option";
+				option.dataset.index = String(index);
+				const label = document.createElement("span");
+				label.textContent = entry.label;
+				option.append(label);
+				fragment.append(option);
+			});
+			this.list.replaceChildren(fragment);
+			this.rendered = true;
+		}
+		if (!this.open) this.list.showPopover();
+		this.open = true;
+		this.position();
+		const index = this.matchIndex();
+		this.list.scrollTop = 0;
+		this.activate(index);
+		this.onOpen?.();
+	}
+
+	position() {
+		if (!this.open) return;
+		if (!positionDropdown(this.list, this.input.parentElement)) this.close();
+	}
+
+	activate(index) {
+		this.active = index;
+		const option = index >= 0 ? this.list.children[index] : null;
+		if (this.selectedOption !== option) {
+			this.selectedOption?.setAttribute("data-selected", "false");
+			option?.setAttribute("data-selected", "true");
+			this.selectedOption = option;
+		}
+		if (option) option.scrollIntoView({ block: "nearest" });
+	}
+
+	choose(index) {
+		const entry = WORD_FONT_SIZES[index];
+		if (!entry) return;
+		this.dirty = false;
+		if (this.open) { this.open = false; this.list.hidePopover(); }
+		if (formatTextSize(entry.points) === this.value) {
+			this.restore();
+			return;
+		}
+		this.input.value = entry.label;
+		const task = this.changing = Promise.resolve(this.onChange());
+		return task.finally(() => { if (this.changing === task) this.changing = null; });
+	}
+
+	commit() {
+		const raw = this.input.value.trim();
+		const changed = this.dirty && raw !== this.value;
+		this.dirty = false;
+		if (this.open) { this.open = false; this.list.hidePopover(); }
+		if (!changed) {
+			this.restore();
+			return;
+		}
+		const task = this.changing = Promise.resolve(this.onChange());
+		return task.finally(() => { if (this.changing === task) this.changing = null; });
+	}
+
+	prepareCommit(event) {
+		if (!event || ![this.input, this.toggle, this.list].some(node => node.contains(event.target))) {
+			if (this.dirty) return this.commit() || this.changing;
+			if (this.open) this.close();
+		}
+		return this.changing;
+	}
+
+	close() {
+		if (this.open) { this.open = false; this.list.hidePopover(); }
+		this.restore();
+	}
+
+	keyDown(event) {
+		if (event.isComposing || event.key === "Tab" && (event.ctrlKey || event.metaKey || event.altKey)) return;
+		if (!["Escape", "Enter", "ArrowDown", "ArrowUp", "Tab"].includes(event.key)) return;
+		if (event.key !== "Tab") event.stopPropagation();
+		if (event.key === "Escape") {
+			event.preventDefault();
+			const wasOpen = this.open;
+			this.dirty = false;
+			this.close();
+			if (!wasOpen) this.input.blur();
+		} else if (event.key === "Enter") {
+			event.preventDefault();
+			if (event.repeat) return;
+			if (this.open && this.active >= 0) this.choose(this.active);
+			else this.commit();
+		} else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+			event.preventDefault();
+			if (!this.open) { this.show(); return; }
+			const direction = event.key === "ArrowDown" ? 1 : -1;
+			const next = this.active < 0 ? (direction > 0 ? 0 : WORD_FONT_SIZES.length - 1) : Math.max(0, Math.min(WORD_FONT_SIZES.length - 1, this.active + direction));
+			this.activate(next);
+		} else if (event.key === "Tab") {
+			this.commit();
+		}
+	}
+}
+
 export class FontManager {
 	constructor({ onChange, onPermissionChange, host = null }) {
 		this.host = host;
