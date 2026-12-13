@@ -692,7 +692,7 @@ a:focus-visible {
 }
 
 .editor-group:has(#textFont) {
-	grid-template-columns: repeat(7, 36px);
+	grid-template-columns: repeat(5, 32px) repeat(2, 46px);
 }
 
 .editor-group:has(#textFont) > .text-font {
@@ -728,22 +728,15 @@ a:focus-visible {
 }
 
 .text-highlight,
+.text-color,
 .shape-paint,
 .tool-split {
 	display: grid;
+	grid-template-columns: minmax(0, 1fr) 15px;
 	height: var(--control-height);
 	border-radius: var(--radius-control);
 	overflow: hidden;
 	transition: background-color 0.16s ease;
-}
-
-.text-highlight {
-	grid-template-columns: minmax(0, 1fr) 11px;
-}
-
-.shape-paint,
-.tool-split {
-	grid-template-columns: minmax(0, 1fr) 15px;
 }
 
 .text-highlight:has([data-pressed="true"]:not(:disabled)),
@@ -759,10 +752,15 @@ a:focus-visible {
 }
 
 .text-highlight .button,
+.text-color .button,
 .shape-paint .button,
 .tool-split .button {
 	min-width: 0;
 	border-radius: var(--radius-control) 0 0 var(--radius-control);
+}
+
+.editor-group:has(#textFont) .text-color .button {
+	font-size: 14.5px;
 }
 
 .editor-toolbar .shape-paint .button,
@@ -797,26 +795,30 @@ a:focus-visible {
 }
 
 .text-highlight .button span,
-.shape-paint .button span,
-.text-color > span {
+.text-color .button span,
+.shape-paint .button span {
 	display: inline-flex;
 	flex-direction: column;
 	align-items: center;
-	gap: 1.5px;
+	gap: 2px;
 	line-height: 1;
 }
 
 .text-highlight .button span,
-.text-color > span {
+.text-color .button span {
 	padding-top: 1px;
+}
+
+.text-color .button span {
+	line-height: 15px;
 }
 
 .text-highlight .button span::before {
 	content: "";
-	width: 14px;
-	height: 14px;
+	width: 15px;
+	height: 15px;
 	background: currentColor;
-	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15.2 3.3 20.7 8.8 11.4 18.1 5.9 12.6ZM5.9 12.6 3.2 19.8h4.3l3.9-1.7'/%3E%3C/svg%3E") center / contain no-repeat;
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14.5 3.5 20.5 9.5 11.5 18.5 5.5 12.5ZM6.5 13.5 3.5 20.5h5l3-2'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 .shape-paint .button span {
@@ -825,20 +827,24 @@ a:focus-visible {
 }
 
 .text-highlight .button span::after,
-.shape-paint .button span::after,
-.text-color > span::after {
+.text-color .button span::after,
+.shape-paint .button span::after {
 	content: "";
 	height: 2.5px;
 	border-radius: 99px;
 }
 
 .text-highlight .button span::after,
-.text-color > span::after {
-	width: 15px;
+.text-color .button span::after {
+	width: 16px;
 }
 
 .text-highlight .button span::after {
-	background: var(--highlight-color, #ffff00);
+	background: var(--highlight-color, #facc15);
+}
+
+.text-color .button span::after {
+	background: var(--text-color, #000000);
 }
 
 .shape-paint .button span::after {
@@ -857,12 +863,12 @@ a:focus-visible {
 .text-highlight [data-pressed="mixed"]:not(:disabled) span::after,
 .text-highlight:has(.color-input.mixed-color:not(:disabled)) [data-pressed="true"]:not(:disabled) span::after,
 .shape-paint .button[data-pressed="mixed"]:not(:disabled) span::after,
-.shape-paint:has(.color-input.mixed-color:not(:disabled)) .button[data-pressed="true"] span::after,
-.text-color:has(.mixed-color) > span::after {
+.shape-paint:has(.color-input.mixed-color:not(:disabled)) .button[data-pressed="true"] span::after {
 	background: repeating-linear-gradient(135deg, var(--input) 0 3px, var(--accent) 3px 6px);
 }
 
 .text-highlight .color-input,
+.text-color .color-input,
 .shape-paint .color-input {
 	min-width: 0;
 	width: 100%;
@@ -875,11 +881,13 @@ a:focus-visible {
 }
 
 .text-highlight .color-input:not(:disabled),
+.text-color .color-input:not(:disabled),
 .shape-paint .color-input:not(:disabled) {
 	opacity: 0.7;
 }
 
 .text-highlight .color-input:not(:disabled):hover,
+.text-color .color-input:not(:disabled):hover,
 .shape-paint .color-input:not(:disabled):hover {
 	opacity: 1;
 	background-color: var(--hover-fill);
@@ -894,11 +902,13 @@ a:focus-visible {
 }
 
 .text-highlight .color-input::-webkit-color-swatch,
+.text-color .color-input::-webkit-color-swatch,
 .shape-paint .color-input::-webkit-color-swatch {
 	opacity: 0;
 }
 
 .text-highlight .color-input::-moz-color-swatch,
+.text-color .color-input::-moz-color-swatch,
 .shape-paint .color-input::-moz-color-swatch {
 	opacity: 0;
 }
@@ -939,79 +949,10 @@ a:focus-visible {
 }
 
 .text-highlight :focus-visible,
+.text-color :focus-visible,
 .shape-paint :focus-visible,
 .tool-split :focus-visible {
 	outline-offset: -2px;
-}
-
-.text-color {
-	position: relative;
-	display: grid;
-	grid-template-columns: minmax(0, 1fr) 11px;
-	align-items: center;
-	height: var(--control-height);
-	border-radius: var(--radius-control);
-	color: var(--text);
-	transition: background-color 0.16s ease;
-}
-
-.text-color::after {
-	content: "";
-	width: 100%;
-	height: 100%;
-	background: var(--dropdown-arrow) center / 9px 9px no-repeat;
-	opacity: 0.7;
-	pointer-events: none;
-	transition: opacity 0.16s ease;
-}
-
-.text-color:has(:not(:disabled)):hover {
-	background: var(--hover-fill);
-}
-
-.text-color:has(:not(:disabled)):hover::after {
-	opacity: 1;
-}
-
-.text-color:has(:not(:disabled)):active {
-	background-image: linear-gradient(var(--pressed-overlay), var(--pressed-overlay));
-}
-
-.text-color:has(:disabled) {
-	opacity: 0.48;
-	cursor: not-allowed;
-}
-
-.text-color:has(:focus-visible) {
-	outline: 2px solid var(--focus);
-	outline-offset: 2px;
-}
-
-.text-color > span {
-	justify-self: center;
-	font-family: Arial, sans-serif;
-	font-size: 14px;
-	line-height: 14px;
-	pointer-events: none;
-}
-
-.text-color > span::after {
-	background: var(--text-color, #000000);
-}
-
-#textColor {
-	position: absolute;
-	inset: 0;
-	width: 100%;
-	height: 100%;
-	margin: 0;
-	padding: 0;
-	border: 0;
-	opacity: 0;
-}
-
-#textColor:focus-visible {
-	outline: 0;
 }
 
 .editor-group:has(#shapeFill) {
@@ -5548,10 +5489,6 @@ audio.page-media {
 		grid-template-columns: repeat(4, 48px);
 	}
 
-	.editor-group:has(#textFont) {
-		grid-template-columns: repeat(7, 36px);
-	}
-
 	.editor-paragraph {
 		grid-template-columns: 142px 44px;
 	}
@@ -5560,11 +5497,15 @@ audio.page-media {
 		grid-template-columns: repeat(2, 52px);
 	}
 
+	.text-highlight,
+	.text-color,
 	.shape-paint,
 	.tool-split {
 		grid-template-columns: minmax(0, 1fr) 14px;
 	}
 
+	.text-highlight .color-input,
+	.text-color .color-input,
 	.shape-paint .color-input,
 	.tool-split > select:not([multiple]):not([size]) {
 		background-position: left 1px center;

@@ -79,8 +79,8 @@
 		</header>
 		<div id="editorTools" class="editor-toolbar" hidden>
 			<div class="editor-group editor-actions">
-				<button id="undoButton" class="button" type="button" title="撤销" aria-label="撤销" disabled><span class="undo-icon" aria-hidden="true"></span></button>
-				<button id="redoButton" class="button" type="button" title="重做" aria-label="重做" disabled><span class="redo-icon" aria-hidden="true"></span></button>
+				<button id="undoButton" class="button" type="button" title="撤销" disabled><span class="undo-icon"></span></button>
+				<button id="redoButton" class="button" type="button" title="重做" disabled><span class="redo-icon"></span></button>
 				<span>操作</span>
 			</div>
 			<div class="editor-group editor-objects">
@@ -118,8 +118,8 @@
 				<button id="drawLineButton" class="button" type="button" data-pressed="false">直线</button>
 				<button id="drawRectangleButton" class="button" type="button" data-pressed="false">矩形</button>
 				<button id="drawEllipseButton" class="button" type="button" data-pressed="false">椭圆</button>
-				<div class="tool-split"><button id="arrowButton" class="button" type="button" data-pressed="false">箭头</button><select id="arrowTool" aria-label="箭头样式"><option value="" hidden>箭头</option><option value="arrow">单向</option><option value="double-arrow">双向</option><option value="line">直线</option></select></div>
-				<div class="tool-split"><button id="penButton" class="button" type="button" data-pressed="false">画笔</button><select id="penTool" aria-label="画笔类型"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select></div>
+				<div class="tool-split"><button id="arrowButton" class="button" type="button" data-pressed="false">箭头</button><select id="arrowTool"><option value="" hidden>箭头</option><option value="arrow">单向</option><option value="double-arrow">双向</option><option value="line">直线</option></select></div>
+				<div class="tool-split"><button id="penButton" class="button" type="button" data-pressed="false">画笔</button><select id="penTool"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select></div>
 				<select id="annotationTool"><option value="" hidden>注解</option><optgroup label="新增"><option value="note">批注</option><option value="highlight">高亮</option><option value="stamp">印章</option><option value="seal">制章</option><option value="watermark">水印</option><option value="link">链接</option></optgroup><optgroup label="操作"><option value="objects">选取</option><option value="details">说明</option><option value="replace">替换</option></optgroup></select>
 				<span>插入</span>
 			</div>
@@ -131,17 +131,17 @@
 				<button id="textUnderline" class="button text-format-underline" data-text-format="underline" type="button" title="下划线" data-pressed="false" disabled>U</button>
 				<button id="textStrikeout" class="button text-format-strikeout" data-text-format="strikeout" type="button" title="删除线" data-pressed="false" disabled>S</button>
 				<button id="textShadow" class="button text-format-shadow" data-text-format="shadow" type="button" title="阴影" data-pressed="false" disabled>A</button>
-				<div class="text-highlight"><button id="textHighlight" class="button" data-text-format="background" type="button" title="底色" aria-label="底色" data-pressed="false" disabled><span aria-hidden="true"></span></button><input id="textBackground" class="color-input" type="color" value="#ffff00" aria-label="选择底色" disabled></div>
-				<div class="text-color"><span aria-hidden="true">A</span><input id="textColor" class="color-input" type="color" value="#000000" title="文字颜色" disabled></div>
+				<div class="text-highlight"><button id="textHighlight" class="button" data-text-format="background" type="button" title="底色" data-pressed="false" disabled><span></span></button><input id="textBackground" class="color-input" type="color" value="#facc15" disabled></div>
+				<div class="text-color"><button id="textColorButton" class="button" type="button" title="字色" disabled><span>A</span></button><input id="textColor" class="color-input" type="color" value="#000000" disabled></div>
 				<span>文字</span>
 			</div>
 			<div class="editor-group editor-paragraph">
 				<div class="text-align-group">
-					<button class="button text-align-button" data-text-align="left" type="button" title="左齐" aria-label="左齐" data-pressed="false" disabled><span class="align-left-icon" aria-hidden="true"></span></button>
-					<button class="button text-align-button" data-text-align="center" type="button" title="居中" aria-label="居中" data-pressed="false" disabled><span class="align-center-icon" aria-hidden="true"></span></button>
-					<button class="button text-align-button" data-text-align="right" type="button" title="右齐" aria-label="右齐" data-pressed="false" disabled><span class="align-right-icon" aria-hidden="true"></span></button>
-					<button class="button text-align-button" data-text-align="justify" type="button" title="两端" aria-label="两端" data-pressed="false" disabled><span class="align-justify-icon" aria-hidden="true"></span></button>
-					<button class="button text-align-button" data-text-align="distributed" type="button" title="分散" aria-label="分散" data-pressed="false" disabled><span class="align-distributed-icon" aria-hidden="true"></span></button>
+					<button class="button text-align-button" data-text-align="left" type="button" title="左齐" data-pressed="false" disabled><span class="align-left-icon"></span></button>
+					<button class="button text-align-button" data-text-align="center" type="button" title="居中" data-pressed="false" disabled><span class="align-center-icon"></span></button>
+					<button class="button text-align-button" data-text-align="right" type="button" title="右齐" data-pressed="false" disabled><span class="align-right-icon"></span></button>
+					<button class="button text-align-button" data-text-align="justify" type="button" title="两端" data-pressed="false" disabled><span class="align-justify-icon"></span></button>
+					<button class="button text-align-button" data-text-align="distributed" type="button" title="分散" data-pressed="false" disabled><span class="align-distributed-icon"></span></button>
 				</div>
 				<button id="textWrap" class="button" type="button" data-pressed="false" disabled>折行</button>
 				<button id="textReflow" class="button" type="button" hidden>重排</button>
@@ -152,8 +152,8 @@
 				<button id="paragraphButton" class="editor-group-action" type="button" disabled>段落</button>
 			</div>
 			<div class="editor-group">
-				<div class="shape-paint"><button id="shapeFill" class="button" type="button" data-pressed="false"><span>填充</span></button><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb" aria-label="选择填充色"></div>
-				<div class="shape-paint"><button id="shapeStroke" class="button" type="button" data-pressed="true"><span>描边</span></button><input id="shapeStrokeColor" class="color-input" type="color" value="#000000" aria-label="选择描边色"></div>
+				<div class="shape-paint"><button id="shapeFill" class="button" type="button" data-pressed="false"><span>填充</span></button><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb"></div>
+				<div class="shape-paint"><button id="shapeStroke" class="button" type="button" data-pressed="true"><span>描边</span></button><input id="shapeStrokeColor" class="color-input" type="color" value="#000000"></div>
 				<label class="editor-field"><span>线宽</span><span class="editor-number"><input id="shapeWidth" type="number" value="1" min="0" step="any" required><span>pt</span></span></label>
 				<span>图形</span>
 			</div>
@@ -225,7 +225,7 @@
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
 				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps" multiple>
 				<div class="convert-table"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div>
-				<div class="convert-progress"><div id="convertProgress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
+				<div class="convert-progress"><div id="convertProgress" class="progress-track"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
 					<button id="convertAdd" class="button" type="button">添加</button><button id="convertClear" class="button" type="button">清空</button>
 					<div class="convert-options">
