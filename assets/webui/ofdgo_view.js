@@ -122,6 +122,7 @@ function getRuntimeState(state) {
 			thumbPresentQueue: new Map(),
 			thumbPresentFrame: 0,
 			thumbSettleTimer: 0,
+			sizeRelayoutFrame: 0,
 			scrollbarDrag: false,
 		};
 		stateRuntime.set(state, rt);
@@ -1383,6 +1384,10 @@ export function createPageView(context) {
 			for (const entry of rt.textInFlight.values()) entry.controller?.abort();
 			rt.textInFlight.clear();
 			cancelThumbPresentation(rt);
+			if (rt.sizeRelayoutFrame) {
+				cancelAnimationFrame(rt.sizeRelayoutFrame);
+				rt.sizeRelayoutFrame = 0;
+			}
 			for (const entry of rt.thumbPresentQueue.values()) entry.resolve?.(null);
 			rt.thumbPresentQueue.clear();
 			if (state.svgFontLoads) {
@@ -1965,6 +1970,9 @@ export function createPageView(context) {
 							+ (rawTextLen ? 0 : (page.text.runs?.length || 0) * 128)
 							+ (rawAnnLen ? 0 : page.annotations.length * 128)
 							+ decodedBytes;
+						if (page.width > 0 && page.height > 0 && Number.isFinite(page.width) && Number.isFinite(page.height)) {
+							pageView.syncRenderedPageSize(task.index, page.width, page.height, state);
+						}
 						if (typeof page.hasOpenAction === "boolean") {
 							context.setPageOpenAction?.(task.index, page.hasOpenAction, !task.preview);
 						}
@@ -3239,6 +3247,62 @@ export function createPageView(context) {
 
 		pageGroupStart(index = context.state.pageIndex) {
 			return Math.floor(index / context.state.pageLayout) * context.state.pageLayout;
+		},
+
+		syncRenderedPageSize(index, width, height, targetState = context.state) {
+			const doc = targetState?.doc;
+			if (!doc || index < 0 || index >= (doc.pageCount || 0)) return false;
+			if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) return false;
+			const current = pageSizeAt(doc, index);
+			if (current && Math.abs(current.width - width) <= 0.05 && Math.abs(current.height - height) <= 0.05) return false;
+			const sparse = getSparseSizes(doc);
+			if (sparse) {
+				if (Math.abs(width - sparse.base.width) <= 0.05 && Math.abs(height - sparse.base.height) <= 0.05) {
+					sparse.overrides.delete(index);
+				} else {
+					sparse.overrides.set(index, { width, height });
+				}
+			}
+			if (doc.pages) {
+				const existing = doc.pages[index];
+				if (existing && typeof existing === "object") {
+					existing.width = width;
+					existing.height = height;
+					doc.pages[index] = existing;
+				}
+			}
+			if (Array.isArray(doc.pageOverrides)) {
+				const item = doc.pageOverrides.find(entry => entry?.index === index);
+				if (item) {
+					item.width = width;
+					item.height = height;
+				} else {
+					const info = doc.pages?.[index];
+					doc.pageOverrides.push({ index, id: info?.id ?? String(index + 1), width, height, hasOpenAction: Boolean(info?.hasOpenAction) });
+				}
+			} else if (doc.pageOverrides && typeof doc.pageOverrides === "object") {
+				const prev = doc.pageOverrides[index];
+				doc.pageOverrides[index] = prev && typeof prev === "object" ? { ...prev, width, height } : { index, width, height };
+			}
+			const thumbButton = targetState.thumbnailWindow?.nodes.get(index);
+			if (thumbButton) {
+				const sizeText = `${context.formatSize(width)} x ${context.formatSize(height)} mm`;
+				thumbButton.title = sizeText;
+				const sizeNode = thumbButton.querySelector(":scope > .thumb-size");
+				if (sizeNode) sizeNode.textContent = sizeText;
+			}
+			const rt = getRuntimeState(targetState);
+			if (!rt.sizeRelayoutFrame && targetState === context.state) {
+				const openSeq = targetState.openSeq;
+				rt.sizeRelayoutFrame = requestAnimationFrame(() => {
+					rt.sizeRelayoutFrame = 0;
+					if (context.state !== targetState || targetState.openSeq !== openSeq || !targetState.doc) return;
+					const anchor = pageView.scaleAnchor(0);
+					pageView.layoutPages({ anchor });
+					if (targetState.thumbnailWindow) pageView.layoutThumbnails();
+				});
+			}
+			return true;
 		},
 
 		pageGroupSize(index = context.state.pageIndex) {

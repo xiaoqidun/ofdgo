@@ -64,11 +64,14 @@ const batchFontCacheLimit = 4
 // editorObjectCacheBytes 限制编辑态页面几何与整页快照缓存的内存预算
 const editorObjectCacheBytes = 48 << 20
 
-// largeDocLazyPageThreshold 定义触发首屏惰性摘要与按需打开动作探测的页数门槛
+// largeDocLazyPageThreshold 定义触发首屏稀疏摘要与按需打开动作探测的页数门槛
 const largeDocLazyPageThreshold = 64
 
-// largeDocEagerPageCount 定义大文档首屏摘要精确预读尺寸的首页数量
-const largeDocEagerPageCount = 32
+// largeDocLazyPageSizeThreshold 定义大文档首屏跳过全量页头尺寸读取的页数门槛
+const largeDocLazyPageSizeThreshold = 1024
+
+// largeDocEagerPageCount 定义超大文档首屏摘要精确预读尺寸的首页数量
+const largeDocEagerPageCount = 64
 
 // browserReaderChunkSize与browserReaderSlotCount定义WASM分块随机读取的LRU槽位大小与数量
 const (
@@ -16320,7 +16323,7 @@ func (s *session) pageHasOpenAction(index int) bool {
 	return record(err == nil && len(links) > 0)
 }
 
-// pageInfosAt 获取指定页面的真实尺寸，大页数首屏摘要先使用文档默认区域、精确预读前32页尺寸并仅探测首页打开动作
+// pageInfosAt 获取指定页面的真实尺寸，超大文档先精确预读首页尺寸并以众数作为未探测页占位，大页数首屏按需探测打开动作
 // 入参: indexes 页面索引，nil表示完整列表
 // 返回: []pageInfo 独立页面信息列表
 func (s *session) pageInfosAt(indexes []int) []pageInfo {
@@ -16329,7 +16332,7 @@ func (s *session) pageInfosAt(indexes []int) []pageInfo {
 	if indexes != nil {
 		count = len(indexes)
 	}
-	if indexes == nil && count > largeDocLazyPageThreshold {
+	if indexes == nil && count > largeDocLazyPageSizeThreshold {
 		if defaultBox, err := s.Renderer.PageBoxContext(ctx, &ofdgo.PageContent{Area: s.doc.CommonData.PageArea}); err == nil && defaultBox.W > 0 && defaultBox.H > 0 {
 			eager := min(largeDocEagerPageCount, count)
 			var pendingPages []ofdgo.Page
@@ -16347,10 +16350,23 @@ func (s *session) pageInfosAt(indexes []int) []pageInfo {
 					}
 				}
 			}
+			fallbackBox := defaultBox
+			counts := make(map[pageSize]int, eager)
+			bestCount := 0
+			for index := range eager {
+				if cached := s.loadBoxCache(index); cached.valid && cached.box.W > 0 && cached.box.H > 0 {
+					key := pageSize{Width: cached.box.W, Height: cached.box.H}
+					counts[key]++
+					if counts[key] > bestCount {
+						bestCount = counts[key]
+						fallbackBox = cached.box
+					}
+				}
+			}
 			pages := make([]pageInfo, count)
 			for index := range count {
 				page := s.doc.Pages.Page[index]
-				box := defaultBox
+				box := fallbackBox
 				if cached := s.loadBoxCache(index); cached.valid {
 					box = cached.box
 				}
