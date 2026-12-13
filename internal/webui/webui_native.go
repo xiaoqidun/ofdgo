@@ -58,6 +58,7 @@ const (
 	renderBudgetDefault   = 256 << 20
 	renderBudgetMin       = 128 << 20
 	renderBudgetMax       = 512 << 20
+	renderBudgetMaxSkips  = 4
 )
 
 // NativeResolver 将授权标识解析为随机读取源，生命周期由宿主管理
@@ -131,14 +132,18 @@ type NativeEngine struct {
 	bgDone            chan struct{}
 	renderSlots       *renderLimiter
 	renderBudget      *renderMemoryBudget
+	pageTextSlots     chan struct{}
 	renderIdle        []*session
 }
 
 // renderBudgetWaiter 保存交互渲染内存预算队列中的单个等待请求
 type renderBudgetWaiter struct {
-	need    int64
-	ready   chan struct{}
-	granted bool
+	priority int
+	seq      uint64
+	skips    int
+	need     int64
+	ready    chan struct{}
+	granted  bool
 }
 
 // renderMemoryBudget 为交互式页面渲染提供独立于后台批量转换与虚拟打印的内存配额隔离池
@@ -147,6 +152,7 @@ type renderMemoryBudget struct {
 	limit   int64
 	used    int64
 	active  int
+	nextSeq uint64
 	waiters []*renderBudgetWaiter
 }
 
@@ -1143,13 +1149,18 @@ func newPlatformCheckpoint(checkpoint platformValue) (func() error, func()) {
 	if checkpoint.Type() != platformTypeFunction {
 		return nil, nil
 	}
-	return func() error { return awaitExport(checkpoint) }, nil
+	return func() error { return awaitExport(context.Background(), checkpoint) }, nil
 }
 
 // awaitExport 执行可取消宿主回调
-// 入参: fn 宿主回调函数, args 回调参数
+// 入参: ctx 取消Context, fn 宿主回调函数, args 回调参数
 // 返回: error 回调执行错误
-func awaitExport(fn platformValue, args ...any) error {
+func awaitExport(ctx context.Context, fn platformValue, args ...any) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	_, err := invokePlatform(fn, args...)
 	return err
 }
@@ -1300,6 +1311,7 @@ func (e *NativeEngine) init() {
 		e.pageCount.Store(-1)
 		e.renderSlots = newRenderLimiter(e.renderParallelism())
 		e.renderBudget = newRenderMemoryBudget(renderBudgetDefault)
+		e.pageTextSlots = make(chan struct{}, e.renderParallelism())
 		e.renderContexts = make(map[uint64]context.Context)
 		e.renderCtxStops = make(map[uint64]func())
 		e.saveContexts = make(map[uint64]context.Context)
@@ -1520,6 +1532,32 @@ func (e *NativeEngine) clearRenderIdle() {
 	closeSessions(idle)
 }
 
+// renderIdleLimit 返回空闲只读工作会话池的最大保留数量
+// 返回: int 最大空闲会话数量
+func (e *NativeEngine) renderIdleLimit() int {
+	return max(4, e.renderParallelism()*2)
+}
+
+// returnIdleWorkerLocked 在持有renderMu状态下合并工作会话字体缓存并按容量上限归还或淘汰工作会话
+// 入参: mainSession 关联主会话, worker 待归还工作会话, retain 是否允许归还复用
+// 返回: *session 需在锁外关闭释放的工作会话，保留复用时返回nil
+func (e *NativeEngine) returnIdleWorkerLocked(mainSession, worker *session, retain bool) *session {
+	if worker == nil {
+		return nil
+	}
+	if retain && mainSession != nil && e.activeSession == mainSession && worker.source == mainSession {
+		if len(worker.svgFonts) > 0 {
+			mainSession.retainSVGFonts(worker.svgFonts)
+			worker.clearSVGFonts()
+		}
+		if len(e.renderIdle) < e.renderIdleLimit() {
+			e.renderIdle = append(e.renderIdle, worker)
+			return nil
+		}
+	}
+	return worker
+}
+
 // endReadTask 注销前台并发只读或渲染任务，并按条件归还空闲只读会话
 // 入参: id 任务编号, mainSession 关联主会话, worker 只读工作会话, retain 是否归还到空闲池
 func (e *NativeEngine) endReadTask(id uint64, mainSession, worker *session, retain bool) {
@@ -1534,19 +1572,8 @@ func (e *NativeEngine) endReadTask(id uint64, mainSession, worker *session, reta
 	if stopTrack != nil {
 		stopTrack()
 	}
-	var discard *session
 	e.renderMu.Lock()
-	if worker != nil {
-		if retain && mainSession != nil && e.activeSession == mainSession && worker.source == mainSession {
-			if len(worker.svgFonts) > 0 {
-				mainSession.retainSVGFonts(worker.svgFonts)
-				worker.clearSVGFonts()
-			}
-			e.renderIdle = append(e.renderIdle, worker)
-		} else {
-			discard = worker
-		}
-	}
+	discard := e.returnIdleWorkerLocked(mainSession, worker, retain)
 	e.renderCount--
 	if e.renderCount == 0 {
 		close(e.renderDone)
@@ -1571,19 +1598,8 @@ func (e *NativeEngine) endBgTask(id uint64, mainSession, worker *session, retain
 	if stopTrack != nil {
 		stopTrack()
 	}
-	var discard *session
 	e.renderMu.Lock()
-	if worker != nil {
-		if retain && mainSession != nil && e.activeSession == mainSession && worker.source == mainSession {
-			if len(worker.svgFonts) > 0 {
-				mainSession.retainSVGFonts(worker.svgFonts)
-				worker.clearSVGFonts()
-			}
-			e.renderIdle = append(e.renderIdle, worker)
-		} else {
-			discard = worker
-		}
-	}
+	discard := e.returnIdleWorkerLocked(mainSession, worker, retain)
 	e.bgCount--
 	if e.bgCount == 0 {
 		close(e.bgDone)
@@ -2073,7 +2089,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 	}
 	defer releaseSlot()
 	quota := e.estimateRenderQuota(args, preview)
-	releaseBudget, err := e.renderBudget.acquire(ctx, quota)
+	releaseBudget, err := e.renderBudget.acquire(ctx, priority, quota)
 	if err != nil {
 		return nativeFailure(err)
 	}
@@ -2215,6 +2231,15 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 			result = nativeFailure(fmt.Errorf("%v", failure))
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return nativeFailure(err)
+	}
+	select {
+	case e.pageTextSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nativeFailure(ctx.Err())
+	}
+	defer func() { <-e.pageTextSlots }()
 	values := make([]platformValue, len(args))
 	for i, arg := range args {
 		values[i] = platformValueOf(arg)
@@ -2553,7 +2578,16 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 			result = nativeFailure(fmt.Errorf("%v", failure))
 		}
 	}()
-	scanFonts := len(args) > 0 && platformValueOf(args[0]).Bool()
+	scanFonts := false
+	if len(args) > 0 {
+		arg0 := platformValueOf(args[0])
+		if !isNilValue(arg0) {
+			if arg0.Type() != platformTypeBoolean {
+				return nativeFailure(fmt.Errorf("expected boolean value"))
+			}
+			scanFonts = arg0.Bool()
+		}
+	}
 	if err := e.acquireStateRLock(ctx); err != nil {
 		return nativeFailure(err)
 	}
@@ -2876,17 +2910,8 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.baseRevision = 0
 		worker.pageCapCache = nil
 		worker.ctx = nil
-		var discard *session
 		e.renderMu.Lock()
-		if retain && current != nil && e.activeSession == current && worker.source == current && reflect.DeepEqual(worker.Renderer.Backends(), baseBackends) {
-			if len(worker.svgFonts) > 0 {
-				current.retainSVGFonts(worker.svgFonts)
-				worker.clearSVGFonts()
-			}
-			e.renderIdle = append(e.renderIdle, worker)
-		} else {
-			discard = worker
-		}
+		discard := e.returnIdleWorkerLocked(current, worker, retain && reflect.DeepEqual(worker.Renderer.Backends(), baseBackends))
 		e.renderMu.Unlock()
 		if discard != nil {
 			_ = discard.close()
@@ -3589,10 +3614,10 @@ func (e *NativeEngine) readBytes(ctx context.Context, value any) ([]byte, error)
 	return output, nil
 }
 
-// acquire 按估算工作集字节申请交互式渲染内存额度，单页超限时允许在空闲态独占执行
-// 入参: ctx 取消Context, need 估算字节数
+// acquire 按优先级与估算工作集字节申请交互式渲染内存额度，单页超限时允许在空闲态独占执行
+// 入参: ctx 取消Context, priority 调度优先级, need 估算字节数
 // 返回: func() 幂等释放函数, error 取消错误
-func (b *renderMemoryBudget) acquire(ctx context.Context, need int64) (func(), error) {
+func (b *renderMemoryBudget) acquire(ctx context.Context, priority int, need int64) (func(), error) {
 	if b == nil || need <= 0 {
 		return func() {}, ctx.Err()
 	}
@@ -3601,15 +3626,25 @@ func (b *renderMemoryBudget) acquire(ctx context.Context, need int64) (func(), e
 		b.mu.Unlock()
 		return nil, err
 	}
-	if len(b.waiters) == 0 && (b.active == 0 || b.used+need <= b.limit) {
+	if b.canGrantDirectLocked(priority, need) {
+		for _, w := range b.waiters {
+			w.skips++
+		}
 		b.used += need
 		b.active++
 		b.mu.Unlock()
 		var once sync.Once
 		return func() { once.Do(func() { b.release(need) }) }, nil
 	}
-	waiter := &renderBudgetWaiter{need: need, ready: make(chan struct{})}
-	b.waiters = append(b.waiters, waiter)
+	b.nextSeq++
+	waiter := &renderBudgetWaiter{priority: priority, seq: b.nextSeq, need: need, ready: make(chan struct{})}
+	b.insertWaiterLocked(waiter)
+	b.dispatchLocked()
+	if waiter.granted {
+		b.mu.Unlock()
+		var once sync.Once
+		return func() { once.Do(func() { b.release(need) }) }, nil
+	}
 	b.mu.Unlock()
 	select {
 	case <-waiter.ready:
@@ -3624,19 +3659,68 @@ func (b *renderMemoryBudget) acquire(ctx context.Context, need int64) (func(), e
 		if waiter.granted {
 			b.releaseLocked(need)
 		} else {
-			for i, item := range b.waiters {
-				if item == waiter {
-					copy(b.waiters[i:], b.waiters[i+1:])
-					b.waiters[len(b.waiters)-1] = nil
-					b.waiters = b.waiters[:len(b.waiters)-1]
-					break
-				}
-			}
+			b.removeWaiterLocked(waiter)
 			b.dispatchLocked()
 		}
 		b.mu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+// canGrantDirectLocked 判断当前请求是否可直接跳过未饥饿的低优等待者立即获得内存预算
+// 入参: priority 调度优先级, need 估算字节数
+// 返回: bool 是否可直接准入
+func (b *renderMemoryBudget) canGrantDirectLocked(priority int, need int64) bool {
+	if b.active > 0 && b.used+need > b.limit {
+		return false
+	}
+	for _, w := range b.waiters {
+		if w.skips >= renderBudgetMaxSkips || w.priority <= priority {
+			return false
+		}
+	}
+	return true
+}
+
+// insertWaiterLocked 按优先级升序与序号升序插入内存预算等待节点
+// 入参: waiter 等待节点
+func (b *renderMemoryBudget) insertWaiterLocked(waiter *renderBudgetWaiter) {
+	pos := len(b.waiters)
+	for i, item := range b.waiters {
+		if waiter.priority < item.priority || (waiter.priority == item.priority && waiter.seq < item.seq) {
+			pos = i
+			break
+		}
+	}
+	b.waiters = append(b.waiters, nil)
+	copy(b.waiters[pos+1:], b.waiters[pos:])
+	b.waiters[pos] = waiter
+}
+
+// removeWaiterLocked 从等待队列移除指定内存预算等待节点
+// 入参: waiter 等待节点
+func (b *renderMemoryBudget) removeWaiterLocked(waiter *renderBudgetWaiter) {
+	for i, item := range b.waiters {
+		if item == waiter {
+			copy(b.waiters[i:], b.waiters[i+1:])
+			b.waiters[len(b.waiters)-1] = nil
+			b.waiters = b.waiters[:len(b.waiters)-1]
+			return
+		}
+	}
+}
+
+// grantWaiterAtLocked 在持锁状态下批准并唤醒指定下标的等待请求
+// 入参: idx 等待队列下标
+func (b *renderMemoryBudget) grantWaiterAtLocked(idx int) {
+	next := b.waiters[idx]
+	copy(b.waiters[idx:], b.waiters[idx+1:])
+	b.waiters[len(b.waiters)-1] = nil
+	b.waiters = b.waiters[:len(b.waiters)-1]
+	next.granted = true
+	b.used += next.need
+	b.active++
+	close(next.ready)
 }
 
 // release 归还交互式渲染内存额度并唤醒可执行的等待请求
@@ -3657,20 +3741,43 @@ func (b *renderMemoryBudget) releaseLocked(need int64) {
 	b.dispatchLocked()
 }
 
-// dispatchLocked 在持锁状态下按FIFO顺序唤醒满足内存预算的等待者
+// dispatchLocked 在持锁状态下按优先级与防饥饿规则唤醒满足内存预算的等待者
 func (b *renderMemoryBudget) dispatchLocked() {
 	for len(b.waiters) > 0 {
-		next := b.waiters[0]
-		if b.active > 0 && b.used+next.need > b.limit {
+		starvedIdx := -1
+		for i, w := range b.waiters {
+			if w.skips >= renderBudgetMaxSkips {
+				if starvedIdx < 0 || w.seq < b.waiters[starvedIdx].seq {
+					starvedIdx = i
+				}
+			}
+		}
+		if starvedIdx >= 0 {
+			next := b.waiters[starvedIdx]
+			if b.active > 0 && b.used+next.need > b.limit {
+				return
+			}
+			b.grantWaiterAtLocked(starvedIdx)
+			continue
+		}
+		granted := false
+		headPriority := b.waiters[0].priority
+		for i, next := range b.waiters {
+			if next.priority > headPriority {
+				break
+			}
+			if b.active == 0 || b.used+next.need <= b.limit {
+				for j := 0; j < i; j++ {
+					b.waiters[j].skips++
+				}
+				b.grantWaiterAtLocked(i)
+				granted = true
+				break
+			}
+		}
+		if !granted {
 			return
 		}
-		copy(b.waiters, b.waiters[1:])
-		b.waiters[len(b.waiters)-1] = nil
-		b.waiters = b.waiters[:len(b.waiters)-1]
-		next.granted = true
-		b.used += next.need
-		b.active++
-		close(next.ready)
 	}
 }
 
@@ -4242,6 +4349,8 @@ func (c *nativeCall) abort() error {
 	if c.output != nil {
 		if output, ok := c.output.(interface{ Abort() error }); ok {
 			err = output.Abort()
+		} else {
+			err = c.output.Close()
 		}
 		c.output = nil
 	}

@@ -124,6 +124,39 @@ func unwrapEncodedImage(img image.Image) image.Image {
 	return img
 }
 
+// packedBitmapMaskRowReader 构造JBIG2压缩位图蒙版的逐行Alpha读取函数
+// 入参: m 压缩位图, minX 起始横坐标, minY 起始纵坐标, w 行宽
+// 返回: func(int, []uint8) error 按零基行索引填充蒙版Alpha切片的读取函数
+func packedBitmapMaskRowReader(m *jbig2.PackedBitmap, minX, minY, w int) func(int, []uint8) error {
+	if m == nil {
+		return func(y int, dst []uint8) error {
+			clear(dst[:w])
+			return nil
+		}
+	}
+	needBytes := (minX + w + 7) >> 3
+	return func(y int, dst []uint8) error {
+		sy := minY + y
+		rb := m.Row(sy)
+		if minX < 0 || len(rb) < needBytes {
+			for x := 0; x < w; x++ {
+				dst[x] = m.GrayAt(minX+x, sy).Y
+			}
+			return nil
+		}
+		for x := 0; x < w; x++ {
+			sx := minX + x
+			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+			if m.Inverted {
+				dst[x] = bit - 1
+			} else {
+				dst[x] = -bit
+			}
+		}
+		return nil
+	}
+}
+
 // buildMaskRowReader 循环外单次按蒙版具体像素类型特化生成行读取器
 // 入参: mask 蒙版像素图像, maskBounds 蒙版边界, w 行宽, relaxMask 是否放宽二值限制, alphaOnly 是否纯Alpha剪影蒙版
 // 返回: func(int, []uint8) error 按零基行索引填充蒙版Alpha切片的读取函数
@@ -145,55 +178,9 @@ func buildMaskRowReader(mask image.Image, maskBounds image.Rectangle, w int, rel
 			return nil
 		}
 	case *jbig2.PackedBitmap:
-		if m == nil {
-			return func(y int, dst []uint8) error {
-				clear(dst[:w])
-				return nil
-			}
-		}
-		needBytes := (minX + w + 7) >> 3
-		return func(y int, dst []uint8) error {
-			sy := minY + y
-			rb := m.Row(sy)
-			if minX < 0 || len(rb) < needBytes {
-				for x := 0; x < w; x++ {
-					dst[x] = m.GrayAt(minX+x, sy).Y
-				}
-				return nil
-			}
-			for x := 0; x < w; x++ {
-				sx := minX + x
-				bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
-				if m.Inverted {
-					dst[x] = bit - 1
-				} else {
-					dst[x] = -bit
-				}
-			}
-			return nil
-		}
+		return packedBitmapMaskRowReader(m, minX, minY, w)
 	case jbig2.PackedBitmap:
-		needBytes := (minX + w + 7) >> 3
-		return func(y int, dst []uint8) error {
-			sy := minY + y
-			rb := m.Row(sy)
-			if minX < 0 || len(rb) < needBytes {
-				for x := 0; x < w; x++ {
-					dst[x] = m.GrayAt(minX+x, sy).Y
-				}
-				return nil
-			}
-			for x := 0; x < w; x++ {
-				sx := minX + x
-				bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
-				if m.Inverted {
-					dst[x] = bit - 1
-				} else {
-					dst[x] = -bit
-				}
-			}
-			return nil
-		}
+		return packedBitmapMaskRowReader(&m, minX, minY, w)
 	case *image.Gray:
 		if relaxMask {
 			return func(y int, dst []uint8) error {
@@ -401,49 +388,9 @@ func copySourceRowToNRGBA(source image.Image, bounds image.Rectangle, dstRow []b
 			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
 		}
 	case *jbig2.PackedBitmap:
-		if src == nil {
-			clear(dstRow[:w*4])
-			return
-		}
-		rb := src.Row(sy)
-		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
-			for x := 0; x < w; x++ {
-				v := src.GrayAt(bounds.Min.X+x, sy).Y
-				i := x * 4
-				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
-			}
-			return
-		}
-		for x := 0; x < w; x++ {
-			sx := bounds.Min.X + x
-			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
-			v := -bit
-			if src.Inverted {
-				v = bit - 1
-			}
-			i := x * 4
-			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
-		}
+		baseimage.CopyPackedBitmapRowToNRGBA(dstRow, src, bounds, sy, w)
 	case jbig2.PackedBitmap:
-		rb := src.Row(sy)
-		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
-			for x := 0; x < w; x++ {
-				v := src.GrayAt(bounds.Min.X+x, sy).Y
-				i := x * 4
-				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
-			}
-			return
-		}
-		for x := 0; x < w; x++ {
-			sx := bounds.Min.X + x
-			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
-			v := -bit
-			if src.Inverted {
-				v = bit - 1
-			}
-			i := x * 4
-			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
-		}
+		baseimage.CopyPackedBitmapRowToNRGBA(dstRow, &src, bounds, sy, w)
 	default:
 		for x := 0; x < w; x++ {
 			c := baseimage.NRGBAAt(source, bounds.Min.X+x, sy)
@@ -719,6 +666,16 @@ func validateImageMaskCompat(ctx context.Context, mask image.Image, size image.P
 	return ctx.Err()
 }
 
+// imageResourceKey 合并有效十进制标识，非标准标识保留原值，不相互混淆
+// 入参: id 图片标识
+// 返回: string 查找键
+func imageResourceKey(id string) string {
+	if key := editorResourceID(id); key != "" {
+		return key
+	}
+	return id
+}
+
 // Bytes 返回共享只读的原始编码字节，不得修改返回值
 // 返回: []byte 原始编码字节
 func (img *EncodedImage) Bytes() []byte {
@@ -793,21 +750,6 @@ func (img *EncodedImage) ImageContext(ctx context.Context) (image.Image, error) 
 	return img.inner.ImageContext(ctx)
 }
 
-// ImageResource 按页面局部优先资源标识读取只读图片，PNG和JPEG保留原始编码并惰性解码
-// 应先读取源页面以加载页面资源，返回EncodedImage时通过Image检查像素解码错误
-// 入参: id 图片资源标识
-// 返回: image.Image 图片资源, error 读取错误
-func (r *Renderer) ImageResource(id string) (image.Image, error) {
-	if r == nil || r.reader == nil {
-		return nil, fmt.Errorf("image resource %q not found", id)
-	}
-	path, ok := r.reader.resolveResPathScoped(r.pageResources, id)
-	if !ok {
-		return nil, fmt.Errorf("image resource %q not found", id)
-	}
-	return r.cachedImageResource(path)
-}
-
 // Bounds 返回替换图对应的蒙版范围
 // 返回: image.Rectangle 像素区域
 func (s *resampledImageMask) Bounds() image.Rectangle { return s.bounds }
@@ -868,6 +810,21 @@ func (s *resampledImageMask) RGBA64At(x, y int) color.RGBA64 {
 	}
 	value := uint16(s.GrayAt(x, y).Y) * 257
 	return color.RGBA64{R: value, G: value, B: value, A: 65535}
+}
+
+// ImageResource 按页面局部优先资源标识读取只读图片，PNG和JPEG保留原始编码并惰性解码
+// 应先读取源页面以加载页面资源，返回EncodedImage时通过Image检查像素解码错误
+// 入参: id 图片资源标识
+// 返回: image.Image 图片资源, error 读取错误
+func (r *Renderer) ImageResource(id string) (image.Image, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("image resource %q not found", id)
+	}
+	path, ok := r.reader.resolveResPathScoped(r.pageResources, id)
+	if !ok {
+		return nil, fmt.Errorf("image resource %q not found", id)
+	}
+	return r.cachedImageResource(path)
 }
 
 // imageObjectResourceWithPath 读取图像对象并返回实际选用的规范化包路径
@@ -999,7 +956,7 @@ func (r *Renderer) buildImageEffectKey(img image.Image, resPath, maskPath string
 	}
 	key.hasOverride = true
 	if resOver && !maskOver {
-		if enc, ok := img.(*EncodedImage); ok && enc != nil {
+		if enc, ok := img.(*EncodedImage); ok && enc != nil && enc.inner != nil {
 			key.overrideDigest, _ = enc.ContentMeta()
 			return key, true
 		}
@@ -1117,16 +1074,6 @@ func (r *Renderer) readImageResource(resPath string) (image.Image, error) {
 	}
 	img, _, err := baseimage.DecodeContext(ctx, data)
 	return wrapEncodedImage(img), err
-}
-
-// imageResourceKey 合并有效十进制标识，非标准标识保留原值，不相互混淆
-// 入参: id 图片标识
-// 返回: string 查找键
-func imageResourceKey(id string) string {
-	if key := editorResourceID(id); key != "" {
-		return key
-	}
-	return id
 }
 
 // Images 列出文档、页面和模板声明的图片资源，不解码图片像素
@@ -1378,26 +1325,6 @@ func (r *Reader) WriteImagesZIP(ctx context.Context, writer io.Writer, ids ...st
 	return archive.Close()
 }
 
-// Write 检查取消状态后写出原始数据
-// 入参: data 数据块
-// 返回: int 写入字节数, error 写入或取消错误
-func (w imageOutput) Write(data []byte) (int, error) {
-	if err := w.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return w.writer.Write(data)
-}
-
-// Read 检查取消状态后读取原始数据
-// 入参: data 数据缓冲区
-// 返回: int 读取字节数, error 读取或取消错误
-func (r imageInput) Read(data []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.ReadCloser.Read(data)
-}
-
 // parseImageResFileContext 解析单个资源文件内的图片声明并校验同一文件内的标识冲突
 // 入参: ctx 取消上下文, name 规范化资源XML包内路径
 // 返回: []ImageInfo 图片列表, map[string]string 多媒体类型映射, error 读取、冲突或取消错误
@@ -1444,4 +1371,24 @@ func (r *Reader) parseImageResFileContext(ctx context.Context, name string) ([]I
 		items = append(items, item)
 	}
 	return items, mediaTypes, ctx.Err()
+}
+
+// Write 检查取消状态后写出原始数据
+// 入参: data 数据块
+// 返回: int 写入字节数, error 写入或取消错误
+func (w imageOutput) Write(data []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.writer.Write(data)
+}
+
+// Read 检查取消状态后读取原始数据
+// 入参: data 数据缓冲区
+// 返回: int 读取字节数, error 读取或取消错误
+func (r imageInput) Read(data []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.ReadCloser.Read(data)
 }

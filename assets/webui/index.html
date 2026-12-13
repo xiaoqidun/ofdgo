@@ -138,11 +138,11 @@
 			</div>
 			<div class="editor-group editor-paragraph">
 				<div class="text-align-group">
-					<button class="button text-align-button" data-text-align="left" type="button" title="左齐" data-pressed="false" disabled><span class="align-left-icon"></span></button>
-					<button class="button text-align-button" data-text-align="center" type="button" title="居中" data-pressed="false" disabled><span class="align-center-icon"></span></button>
-					<button class="button text-align-button" data-text-align="right" type="button" title="右齐" data-pressed="false" disabled><span class="align-right-icon"></span></button>
-					<button class="button text-align-button" data-text-align="justify" type="button" title="两端" data-pressed="false" disabled><span class="align-justify-icon"></span></button>
-					<button class="button text-align-button" data-text-align="distributed" type="button" title="分散" data-pressed="false" disabled><span class="align-distributed-icon"></span></button>
+					<button class="button" data-text-align="left" type="button" title="左齐" data-pressed="false" disabled><span class="align-left-icon"></span></button>
+					<button class="button" data-text-align="center" type="button" title="居中" data-pressed="false" disabled><span class="align-center-icon"></span></button>
+					<button class="button" data-text-align="right" type="button" title="右齐" data-pressed="false" disabled><span class="align-right-icon"></span></button>
+					<button class="button" data-text-align="justify" type="button" title="两端" data-pressed="false" disabled><span class="align-justify-icon"></span></button>
+					<button class="button" data-text-align="distributed" type="button" title="分散" data-pressed="false" disabled><span class="align-distributed-icon"></span></button>
 				</div>
 				<button id="textWrap" class="button" type="button" title="折行" data-pressed="false" disabled><span class="text-wrap-icon"></span></button>
 				<button id="textReflow" class="button" type="button" title="重排" hidden><span class="text-reflow-icon"></span></button>
@@ -198,7 +198,7 @@
 				<button id="batchPagesButton" class="editor-group-action" type="button">页面</button>
 			</div>
 		</div>
-<dialog id="aboutPanel" class="form-dialog about-dialog">
+		<dialog id="aboutPanel" class="form-dialog about-dialog">
 			<form method="dialog">
 				<h2 id="aboutTitle" class="form-title">软件信息</h2>
 				<div class="about-row"><span>构建版本</span><span id="aboutVersion">develop</span></div>
@@ -739,7 +739,7 @@
 						</div>
 						<div class="stamp-preview-box"><img id="sealPreviewImage" alt="印章预览" hidden><span id="sealPreviewPlaceholder">暂无预览</span></div>
 					</div>
-					<div id="stampSignatureView" class="stamp-pane stamp-signature-pane" hidden>
+					<div id="stampSignatureView" class="stamp-pane" hidden>
 						<div class="signature-pad-wrap"><canvas id="signaturePad" class="signature-pad" width="576" height="188"></canvas></div>
 						<div class="form-pair stamp-last-row">
 							<div class="form-row"><label for="signatureColor">墨色</label><input id="signatureColor" class="color-input" type="color" value="#111827"></div>
@@ -1161,7 +1161,7 @@
 							<button id="fontDirectoryButton" class="small-button" type="button">目录</button>
 						</div>
 					</div>
-						<div id="fontPermissionHint" class="font-permission-hint" hidden>系统字体未授权</div>
+					<div id="fontPermissionHint" class="font-permission-hint" hidden>系统字体未授权</div>
 					<div id="fontList" class="font-list"></div>
 				</section>
 			</aside>

@@ -73,7 +73,7 @@ const largeDocLazyPageSizeThreshold = 1024
 // largeDocEagerPageCount 定义超大文档首屏摘要精确预读尺寸的首页数量
 const largeDocEagerPageCount = 64
 
-// browserReaderChunkSize与browserReaderSlotCount定义WASM分块随机读取的LRU槽位大小与数量
+// 浏览器分块随机读取的LRU缓存块大小与槽位数量
 const (
 	browserReaderChunkSize = 128 << 10
 	browserReaderSlotCount = 12
@@ -541,6 +541,7 @@ type sharedPageCache struct {
 // exportWriter 分块传递导出数据
 type exportWriter struct {
 	write platformValue
+	ctx   context.Context
 }
 
 // browserReaderSlot 保存浏览器随机读取缓存中的单个数据块
@@ -560,7 +561,6 @@ type browserReaderAt struct {
 	checkReady bool
 	closed     bool
 	size       int64
-	data       []byte
 	slots      []browserReaderSlot
 	clock      uint64
 	checked    time.Time
@@ -3543,10 +3543,14 @@ func (c *sharedPageCache) evictLocked() {
 // 入参: data 导出数据
 // 返回: int 写入长度, error 错误信息
 func (w exportWriter) Write(data []byte) (int, error) {
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	size := len(data)
 	for len(data) > 0 {
 		n := min(len(data), 1<<20)
-		if err := awaitExport(w.write, bytesToJS(data[:n])); err != nil {
+		if err := awaitExport(ctx, w.write, bytesToJS(data[:n])); err != nil {
 			return size - len(data), err
 		}
 		data = data[n:]
@@ -3564,7 +3568,6 @@ func (r *browserReaderAt) Close() error {
 	r.checkStop = nil
 	r.checkFn = nil
 	r.checkReady = false
-	r.data = nil
 	r.slots = nil
 	r.mu.Unlock()
 	if stop != nil {
@@ -3631,23 +3634,26 @@ func (r *browserReaderAt) readChunk(data []byte, offset int64) (int, error) {
 		if r.slots[i].offset == start && len(r.slots[i].data) > 0 {
 			r.clock++
 			r.slots[i].used = r.clock
-			r.data = r.slots[i].data
 			return copy(data, r.slots[i].data[offset-start:]), nil
 		}
 	}
-	r.data = nil
 	size := int(min(int64(browserReaderChunkSize), r.size-start))
 	slotIdx := -1
-	if len(r.slots) < browserReaderSlotCount {
-		r.slots = append(r.slots, browserReaderSlot{})
-		slotIdx = len(r.slots) - 1
-	} else {
-		slotIdx = 0
-		for i := 1; i < len(r.slots); i++ {
-			if len(r.slots[i].data) == 0 || r.slots[i].used < r.slots[slotIdx].used {
-				slotIdx = i
-				if len(r.slots[i].data) == 0 {
-					break
+	for i := range r.slots {
+		if len(r.slots[i].data) == 0 {
+			slotIdx = i
+			break
+		}
+	}
+	if slotIdx < 0 {
+		if len(r.slots) < browserReaderSlotCount {
+			r.slots = append(r.slots, browserReaderSlot{})
+			slotIdx = len(r.slots) - 1
+		} else {
+			slotIdx = 0
+			for i := 1; i < len(r.slots); i++ {
+				if r.slots[i].used < r.slots[slotIdx].used {
+					slotIdx = i
 				}
 			}
 		}
@@ -3670,7 +3676,6 @@ func (r *browserReaderAt) readChunk(data []byte, offset int64) (int, error) {
 	r.slots[slotIdx].offset = start
 	r.slots[slotIdx].data = buffer
 	r.slots[slotIdx].used = r.clock
-	r.data = buffer
 	return copy(data, buffer[offset-start:]), nil
 }
 
@@ -4680,6 +4685,8 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	if value := settings.Get("dpi"); value.Type() == platformTypeNumber {
 		dpi = value.Float()
 	}
+	convertCtx := e.newOutputContext(args[6])
+	defer convertCtx.cancel()
 	options := ofdgo.ConvertOptions{
 		Runtime:         e.runtime,
 		OutputFormat:    settings.Get("format").String(),
@@ -4690,7 +4697,7 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		Compatibility:   e.compatibility,
 		RendererOptions: []ofdgo.RendererOption{ofdgo.WithDPI(dpi)},
 		OnProgress: func(progress ofdgo.ConvertProgress) error {
-			return awaitExport(args[4], progress.Stage, progress.Completed, progress.Total)
+			return awaitExport(convertCtx, args[4], progress.Stage, progress.Completed, progress.Total)
 		},
 	}
 	if value := settings.Get("compatibility"); !isNilValue(value) {
@@ -4758,11 +4765,11 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 			format = item
 		}
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[3]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[3], ctx: convertCtx}, 1<<20)
 	if format.Paged {
 		options.PageOutput = func(index int, export func(io.Writer) error) error {
 			name := fmt.Sprintf("%06d.%s", index+1, format.Extension)
-			if err := awaitExport(args[5], "open", name); err != nil {
+			if err := awaitExport(convertCtx, args[5], "open", name); err != nil {
 				return err
 			}
 			if err := export(writer); err != nil {
@@ -4771,9 +4778,9 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 			if err := writer.Flush(); err != nil {
 				return err
 			}
-			return awaitExport(args[5], "close", name)
+			return awaitExport(convertCtx, args[5], "close", name)
 		}
-	} else if err := awaitExport(args[5], "open", "document."+format.Extension); err != nil {
+	} else if err := awaitExport(convertCtx, args[5], "open", "document."+format.Extension); err != nil {
 		return nil, err
 	}
 	reader := &browserReaderAt{read: args[0], checkpoint: args[6], size: int64(args[1].Float())}
@@ -4783,8 +4790,6 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer input.Close()
-	convertCtx := e.newOutputContext(args[6])
-	defer convertCtx.cancel()
 	report, err := ofdgo.Convert(convertCtx, input, writer, options)
 	if err != nil {
 		return nil, err
@@ -4796,7 +4801,7 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		return nil, err
 	}
 	if !format.Paged {
-		if err := awaitExport(args[5], "close", "document."+format.Extension); err != nil {
+		if err := awaitExport(convertCtx, args[5], "close", "document."+format.Extension); err != nil {
 			return nil, err
 		}
 	}
@@ -4810,7 +4815,9 @@ func (e *businessEngine) packFiles(args []platformValue) (any, error) {
 	if len(args) < 5 {
 		return nil, fmt.Errorf("missing archive arguments")
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[2]}, 1<<20)
+	packCtx := e.newOutputContext(args[4])
+	defer packCtx.cancel()
+	writer := bufio.NewWriterSize(exportWriter{write: args[2], ctx: packCtx}, 1<<20)
 	files := args[0]
 	entries := make([]ofdgo.ArchiveFile, files.Length())
 	inputs := make([]*browserReaderAt, files.Length())
@@ -4845,15 +4852,13 @@ func (e *businessEngine) packFiles(args []platformValue) (any, error) {
 		if completed > 0 {
 			_ = inputs[completed-1].Close()
 		}
-		return awaitExport(args[3], completed, total)
+		return awaitExport(packCtx, args[3], completed, total)
 	}}
 	if len(args) > 5 && !isNilValue(args[5]) {
 		if err := e.compressionFromJS(args[5], &options.Compression); err != nil {
 			return nil, err
 		}
 	}
-	packCtx := e.newOutputContext(args[4])
-	defer packCtx.cancel()
 	if _, err := ofdgo.WriteArchive(packCtx, writer, entries, options); err != nil {
 		return nil, err
 	}
@@ -5222,7 +5227,7 @@ func (e *businessEngine) exportImages(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[1]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[1], ctx: e.operationContext()}, 1<<20)
 	mime := "application/octet-stream"
 	if id := args[0].String(); id != "" {
 		input, err := e.currentSession.Reader.OpenImage(e.operationContext(), id)
@@ -5257,7 +5262,7 @@ func (e *businessEngine) exportAttachment(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer stream.Close()
-	writer := bufio.NewWriterSize(exportWriter{write: args[1]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[1], ctx: e.operationContext()}, 1<<20)
 	if _, err := io.Copy(writer, stream); err != nil {
 		return nil, err
 	}
@@ -5285,7 +5290,7 @@ func (e *businessEngine) exportMedia(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer stream.Close()
-	writer := bufio.NewWriterSize(exportWriter{write: args[1]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[1], ctx: e.operationContext()}, 1<<20)
 	if _, err := io.Copy(writer, stream); err != nil {
 		return nil, err
 	}
@@ -5962,7 +5967,7 @@ func (e *businessEngine) exportResource(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer stream.Close()
-	writer := bufio.NewWriterSize(exportWriter{write: args[1]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[1], ctx: e.operationContext()}, 1<<20)
 	if _, err := io.Copy(writer, stream); err != nil {
 		return nil, err
 	}
@@ -6733,7 +6738,7 @@ func (e *businessEngine) exportPage(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer cleanup()
-	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex], ctx: exportSess.outputContext()}, 1<<20)
 	format, err := exportSess.exportPage(args[0].Int(), args[1].String(), args[2].Float(), opts, writer)
 	if err != nil {
 		return nil, err
@@ -6764,9 +6769,10 @@ func (e *businessEngine) exportDocument(args []platformValue) (any, error) {
 	defer cleanup()
 	renderer := exportSess.Renderer
 	prevProgress := renderer.OnExportProgress
+	exportCtx := exportSess.outputContext()
 	if progressIndex >= 0 {
 		renderer.OnExportProgress = func(completed, total int) error {
-			return awaitExport(args[progressIndex], completed, total)
+			return awaitExport(exportCtx, args[progressIndex], completed, total)
 		}
 	} else {
 		renderer.OnExportProgress = nil
@@ -6779,7 +6785,7 @@ func (e *businessEngine) exportDocument(args []platformValue) (any, error) {
 			indices[i] = args[2].Index(i).Int()
 		}
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex], ctx: exportCtx}, 1<<20)
 	format, err := exportSess.exportDocument(args[0].String(), args[1].Float(), opts, e.runtime, writer, indices...)
 	if err != nil {
 		return nil, err
@@ -13455,7 +13461,7 @@ func (e *businessEngine) editorOperationProgress(callback platformValue) func(st
 			return nil
 		}
 		lastStage, lastProgress = stage, time.Now()
-		return awaitExport(callback, stage, completed, total)
+		return awaitExport(e.operationContext(), callback, stage, completed, total)
 	}
 }
 
@@ -14508,6 +14514,12 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			batchOpts.ContinueOnError = v.Bool()
 		}
 	}
+	ctx := e.operationContext()
+	if len(args) > 4 && args[4].Type() == platformTypeFunction {
+		operation := e.newOutputContext(args[4])
+		defer operation.cancel()
+		ctx = operation
+	}
 	completed := 0
 	if len(args) > 3 && args[3].Type() == platformTypeFunction {
 		batchOpts.OnItemDone = func(res ofdgo.BatchConvertResult) error {
@@ -14516,14 +14528,8 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			if res.Err != nil {
 				errText = res.Err.Error()
 			}
-			return awaitExport(args[3], completed, count, res.Index, res.Name, errText)
+			return awaitExport(ctx, args[3], completed, count, res.Index, res.Name, errText)
 		}
-	}
-	ctx := e.operationContext()
-	if len(args) > 4 && args[4].Type() == platformTypeFunction {
-		operation := e.newOutputContext(args[4])
-		defer operation.cancel()
-		ctx = operation
 	}
 	results, batchErr := ofdgo.ConvertBatch(ctx, items, batchOpts)
 	if batchErr != nil {
@@ -14908,7 +14914,7 @@ func (e *businessEngine) saveSigned(args []platformValue) (any, error) {
 		return nil, err
 	}
 	ctx := e.operationContext()
-	writer := bufio.NewWriterSize(exportWriter{write: args[1]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{write: args[1], ctx: ctx}, 1<<20)
 	if plainOutput {
 		var editor *ofdgo.Editor
 		if e.currentEditor != nil {
@@ -15092,13 +15098,13 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
 		return nil, fmt.Errorf("missing output callback")
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[0]}, 1<<20)
 	ctx := e.operationContext()
 	if len(args) > 4 {
 		operation := e.newOutputContext(args[4])
 		defer operation.cancel()
 		ctx = operation
 	}
+	writer := bufio.NewWriterSize(exportWriter{write: args[0], ctx: ctx}, 1<<20)
 	dirs, sources := e.currentSession.Renderer.FontSources()
 	fontNames, fontCallback := e.currentSession.sourceFontNames, e.sourceFont
 	if e.source == nil && e.currentSession.sourceFontFS == nil && len(fontNames) != 0 && (e.loadFont != nil || fontCallback.Type() == platformTypeFunction) {
@@ -15146,7 +15152,6 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 		editor.OnWriteProgress = e.editorOperationProgress(args[1])
 		defer func() { editor.OnWriteProgress = nil }()
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[0]}, 1<<20)
 	var err error
 	var options ofdgo.WriteOptions
 	ctx := e.operationContext()
@@ -15160,6 +15165,7 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 		defer operation.cancel()
 		ctx = operation
 	}
+	writer := bufio.NewWriterSize(exportWriter{write: args[0], ctx: ctx}, 1<<20)
 	if len(args) > 2 && !isNilValue(args[2]) {
 		_, err = editor.WritePagesTo(ctx, writer, e.indexesFromJS(args[2]), options)
 	} else {
@@ -15430,8 +15436,13 @@ func (e *businessEngine) operationContext() context.Context {
 // 入参: page 页面索引
 // 返回: ofdgo.Box 页面物理区域, error 错误信息
 func (e *businessEngine) editorPageBox(page int) (ofdgo.Box, error) {
-	if e.currentSession != nil && page >= 0 && page < len(e.currentSession.boxCache) {
-		return e.currentSession.pageBox(page, nil)
+	if e.currentSession != nil && page >= 0 {
+		e.currentSession.rlockPageMeta()
+		inBoxCache := page < len(e.currentSession.boxCache)
+		e.currentSession.runlockPageMeta()
+		if inBoxCache {
+			return e.currentSession.pageBox(page, nil)
+		}
 	}
 	if e.currentEditor != nil && e.currentSession != nil {
 		content, err := e.currentEditor.PageContext(e.operationContext(), page)

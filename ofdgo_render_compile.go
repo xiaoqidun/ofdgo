@@ -1701,6 +1701,9 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 	return nil
 }
 
+// clearOnPathCaseChange 标记跨页底纹子场景缓存受包路径大小写兼容模式影响
+func (gfxSharedPatternCacheKey) clearOnPathCaseChange() {}
+
 // resolveImageObjectPath 解析图像对象实际引用的规范化包内路径，未绑定归档时返回空串
 // 入参: object 图像对象
 // 返回: string 规范化包内资源路径
@@ -1723,13 +1726,29 @@ func (r *Renderer) resolveImageObjectPath(object ImageObject) string {
 	return ""
 }
 
-// clearOnPathCaseChange 标记跨页底纹子场景缓存受包路径大小写兼容模式影响
-func (gfxSharedPatternCacheKey) clearOnPathCaseChange() {}
-
 // gfxSharedPatterns 获取挂在Renderer.sharedBackendStates上的线程安全跨页只读底纹子场景缓存
 // 返回: *renderCache[gfxSharedPatternKey, *gfxgo.Scene] 共享底纹子场景缓存
 func (r *Renderer) gfxSharedPatterns() *renderCache[gfxSharedPatternKey, *gfxgo.Scene] {
 	return sharedBackendCache[gfxSharedPatternKey, *gfxgo.Scene](r, gfxSharedPatternCacheKey{}, 16<<20)
+}
+
+// isPageLocalImageObject 判断图像对象是否由当前页面局部资源声明且非模板页资源
+// 入参: object 图像对象
+// 返回: bool 是否为页面私有图像资源
+func (r *Renderer) isPageLocalImageObject(object ImageObject) bool {
+	if r == nil || r.renderingTemplate || len(r.pageResources) == 0 {
+		return false
+	}
+	id := object.ResourceID
+	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) && (r.printing || r.dpi >= 300) {
+		id = object.Substitution
+	}
+	for i := len(r.pageResources) - 1; i >= 0; i-- {
+		if p, ok := r.pageResources[i].resPaths.get(id); ok && p != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // estimateGfxPatternSceneCost 估算跨页共享底纹子场景的实际内存成本，计入操作指令、路径、文字与图像像素
@@ -1779,17 +1798,22 @@ func estimateGfxPatternSceneCost(r *Renderer, pattern *PatternPaint, built *gfxg
 					seenImages[imgPath] = struct{}{}
 				}
 				imgBytes := 64 << 10
+				matched := false
 				if r != nil && imgPath != "" && r.imageCache != nil {
 					if img, ok := r.imageCache.get(imgPath); ok && img != nil {
 						b := img.Bounds()
 						if px := int64(b.Dx()) * int64(b.Dy()) * 4; px > 0 {
 							imgBytes = int(min(px, int64(16<<20)))
+							matched = true
 						}
 					}
-				} else if box, err := ParseBox(obj.ImageObject.Boundary); err == nil && box.W > 0 && box.H > 0 {
-					px := int64(math.Ceil(box.W*tileScale)) * int64(math.Ceil(box.H*tileScale)) * 4
-					if px > int64(imgBytes) {
-						imgBytes = int(min(px, int64(16<<20)))
+				}
+				if !matched {
+					if box, err := ParseBox(obj.ImageObject.Boundary); err == nil && box.W > 0 && box.H > 0 {
+						px := int64(math.Ceil(box.W*tileScale)) * int64(math.Ceil(box.H*tileScale)) * 4
+						if px > int64(imgBytes) {
+							imgBytes = int(min(px, int64(16<<20)))
+						}
 					}
 				}
 				cost += imgBytes
@@ -1805,7 +1829,7 @@ func estimateGfxPatternSceneCost(r *Renderer, pattern *PatternPaint, built *gfxg
 // 入参: path 页面路径, evenOdd 是否奇偶填充规则, clip 可选页面裁剪, pattern 底纹画刷, object 对象原点矩阵
 // 返回: error 编译或取消错误
 func (c *semanticCompiler) fillPatternGfxShared(path GeometryPath, evenOdd bool, clip *GeometryPath, pattern *PatternPaint, object Matrix) error {
-	if c.gfxPattern || c.gfxNonSRGB || len(c.renderer.pageResources) != 0 || pattern == nil || pattern.Pattern == nil {
+	if c.gfxPattern || c.gfxNonSRGB || len(c.renderer.pageResources) != 0 || (c.renderer.reader != nil && len(c.renderer.reader.files) > 0) || pattern == nil || pattern.Pattern == nil {
 		return c.fillPatternGfx(path, evenOdd, clip, pattern, object)
 	}
 	xstep, ystep := pattern.XStep, pattern.YStep
@@ -1861,25 +1885,6 @@ func (c *semanticCompiler) fillPatternGfxShared(path GeometryPath, evenOdd bool,
 		}
 	}
 	return nil
-}
-
-// isPageLocalImageObject 判断图像对象是否由当前页面局部资源声明且非模板页资源
-// 入参: object 图像对象
-// 返回: bool 是否为页面私有图像资源
-func (r *Renderer) isPageLocalImageObject(object ImageObject) bool {
-	if r == nil || r.renderingTemplate || len(r.pageResources) == 0 {
-		return false
-	}
-	id := object.ResourceID
-	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) && (r.printing || r.dpi >= 300) {
-		id = object.Substitution
-	}
-	for i := len(r.pageResources) - 1; i >= 0; i-- {
-		if p, ok := r.pageResources[i].resPaths.get(id); ok && p != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // addImage 保留图像资源、插值开关与页面坐标裁剪，延迟像素采样

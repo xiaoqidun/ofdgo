@@ -762,15 +762,56 @@ export function positionDropdown(list, anchor, fit = false) {
 	return true;
 }
 
-export function bindDropdownPointer(list, choose) {
+export function bindDropdownPointer(list, choose, onInteractEnd = null) {
+	let interacting = false;
+	const stop = restoreFocus => {
+		if (!interacting) return;
+		interacting = false;
+		window.removeEventListener("pointerup", onUp, true);
+		window.removeEventListener("pointercancel", onUp, true);
+		window.removeEventListener("mouseup", onUp, true);
+		window.removeEventListener("pointermove", onMove, true);
+		window.removeEventListener("pointerdown", onOutsideDown, true);
+		if (restoreFocus) onInteractEnd?.();
+	};
+	const onUp = () => stop(true);
+	const onMove = event => {
+		if (event.pointerType !== "touch" && (event.buttons & 1) === 0) stop(true);
+	};
+	const onOutsideDown = event => {
+		if (!list.contains(event.target)) stop(false);
+	};
+	const start = () => {
+		if (interacting || !onInteractEnd) return;
+		interacting = true;
+		window.addEventListener("pointerup", onUp, true);
+		window.addEventListener("pointercancel", onUp, true);
+		window.addEventListener("mouseup", onUp, true);
+		window.addEventListener("pointermove", onMove, true);
+		window.addEventListener("pointerdown", onOutsideDown, true);
+	};
 	list.addEventListener("pointerdown", event => {
-		if (event.pointerType !== "touch" && event.target.closest("[data-index]")) event.preventDefault();
+		if (event.pointerType !== "touch" && event.target.closest("[data-index]")) {
+			event.preventDefault();
+			return;
+		}
+		start();
 	});
-	list.addEventListener("mousedown", event => { if (event.target.closest("[data-index]")) event.preventDefault(); });
+	list.addEventListener("mousedown", event => {
+		if (event.target.closest("[data-index]")) {
+			event.preventDefault();
+			return;
+		}
+		start();
+	});
 	list.addEventListener("click", event => {
 		const option = event.target.closest("[data-index]");
 		if (option) choose(Number(option.dataset.index));
 	});
+	return {
+		isInteracting: () => interacting,
+		reset: () => stop(false),
+	};
 }
 
 export function randomID() {

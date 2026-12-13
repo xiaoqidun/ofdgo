@@ -39,23 +39,57 @@ function collectTransferables(data) {
 	return buffers;
 }
 
-function yieldDone(channel, signal, done, err, before) {
-	const deliver = (message, aborted) => {
-		try { done(message, aborted); } catch {}
+function createYielder(signal) {
+	const channel = new MessageChannel();
+	const queue = [];
+	let closed = false;
+	const runItem = (item, forceAborted) => {
+		if (!item || item.settled) return;
+		item.settled = true;
+		const aborted = forceAborted || !!signal?.aborted;
+		try {
+			if (!forceAborted) item.before?.();
+			item.done(item.err?.message || "", aborted);
+		} catch (callbackErr) {
+			try { item.done(callbackErr?.message || item.err?.message || "操作失败", aborted); } catch {}
+		}
 	};
-	try {
-		channel.port1.onmessage = () => {
-			try {
-				before?.();
-				deliver(err?.message || "", !!signal?.aborted);
-			} catch (callbackErr) {
-				deliver(callbackErr?.message || err?.message || "操作失败", !!signal?.aborted);
+	const flush = forceAborted => {
+		while (queue.length) runItem(queue.shift(), forceAborted);
+	};
+	const onAbort = () => flush(true);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	channel.port1.onmessage = () => {
+		if (queue.length) runItem(queue.shift(), false);
+	};
+	return {
+		yield(done, err, before) {
+			if (typeof done !== "function") return;
+			const item = { done, err, before, settled: false };
+			if (closed) {
+				runItem(item, true);
+				return;
 			}
-		};
-		channel.port2.postMessage(null);
-	} catch (postErr) {
-		deliver(postErr?.message || err?.message || "操作失败", !!signal?.aborted);
-	}
+			queue.push(item);
+			try {
+				channel.port2.postMessage(null);
+			} catch (postErr) {
+				const idx = queue.indexOf(item);
+				if (idx >= 0) queue.splice(idx, 1);
+				item.err = postErr || err;
+				runItem(item, !!signal?.aborted);
+			}
+		},
+		close() {
+			if (closed) return;
+			closed = true;
+			signal?.removeEventListener("abort", onAbort);
+			flush(true);
+			channel.port1.onmessage = null;
+			channel.port1.close();
+			channel.port2.close();
+		}
+	};
 }
 
 function requestFont(engine, id, signal, name, done) {
@@ -75,7 +109,7 @@ function requestFont(engine, id, signal, name, done) {
 		signal?.addEventListener("abort", cancel, { once: true });
 		fontRequests.set(request, result => {
 			try {
-				finish(result?.bytes ?? null, result?.error || "", !!signal?.aborted);
+				finish(result?.bytes ?? null, result?.error || "", !!(result?.aborted || signal?.aborted));
 			} catch (err) {
 				finish(null, err?.message || "字体加载失败", !!signal?.aborted);
 			}
@@ -103,8 +137,8 @@ async function handleBatchMessage(engine, { id, name, args }) {
 	const operations = engine.operations;
 	const postMessage = (data, transfer) => self.postMessage({ ...data, engineID: engine.id }, transfer);
 	const signal = operations.get(id).signal;
-	const channel = new MessageChannel();
-	const finish = (done, err) => yieldDone(channel, signal, done, err);
+	const yielder = createYielder(signal);
+	const finish = (done, err) => yielder.yield(done, err);
 	const reader = new FileReaderSync();
 	const read = file => (offset, size) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + size)));
 	let output = null;
@@ -216,8 +250,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 		zeroBuffer(credentials?.password);
 		zeroBuffer(credentials?.key);
 		zeroBuffer(credentials?.keyPassword);
-		channel.port1.close();
-		channel.port2.close();
+		yielder.close();
 		operations.delete(id);
 	}
 }
@@ -227,7 +260,8 @@ async function handleMessage(engine, { id, name, args }) {
 	let output;
 	let saveFile;
 	let saveStamp;
-	let channel;
+	let yielder;
+	const ensureYielder = () => (yielder ||= createYielder(signal));
 	const signal = operations.get(id)?.signal;
 	if (signal?.aborted) {
 		operations.delete(id);
@@ -257,8 +291,7 @@ async function handleMessage(engine, { id, name, args }) {
 		}
 		if (name === "ofdgoDetectFormat") {
 			const file = args[0], reader = new FileReaderSync();
-			channel = new MessageChannel();
-			args = [(offset, size) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + size))), file.size, done => yieldDone(channel, signal, done)];
+			args = [(offset, size) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + size))), file.size, done => ensureYielder().yield(done)];
 		}
 		if (name === "ofdgoChangeAttachment" && (args[0] === "add" || args[0] === "replace")) {
 			const files = args[3], reader = new FileReaderSync();
@@ -282,8 +315,7 @@ async function handleMessage(engine, { id, name, args }) {
 		const chunks = [];
 		let size = 0;
 		if (cancellable) {
-			channel = new MessageChannel();
-			const finish = (done, err, commit = false) => yieldDone(channel, signal, done, err, () => {
+			const finish = (done, err, commit = false) => ensureYielder().yield(done, err, () => {
 				if (commit && !signal?.aborted && !err) operations.delete(id);
 			});
 			if (resources) {
@@ -349,17 +381,15 @@ async function handleMessage(engine, { id, name, args }) {
 			}
 		}
 		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource") {
-			channel ||= new MessageChannel();
 			const context = await globalThis.ofdgoEngineCall(engine.id, "ofdgoSourceContext", null, (phase, completed, total, done) => {
 				try { postMessage({id, type: "conversion", phase, completed, total}); } catch {}
-				yieldDone(channel, signal, done);
+				ensureYielder().yield(done);
 			}, (name, done) => requestFont(engine, id, signal, name, done));
 			engine.convertingSource = JSON.parse(context).data === true;
 		}
 		const started = name === "ofdgoOpen" || name === "ofdgoRenderPage" ? performance.now() : null;
 		const payload = await globalThis.ofdgoEngineCall(engine.id, name, done => {
-			channel ||= new MessageChannel();
-			yieldDone(channel, signal, done);
+			ensureYielder().yield(done);
 		}, ...args);
 		signal?.throwIfAborted();
 		const result = typeof payload === "string" ? JSON.parse(payload) : payload;
@@ -400,8 +430,7 @@ async function handleMessage(engine, { id, name, args }) {
 		zeroBuffer(password);
 		zeroBuffer(key);
 		zeroBuffer(keyPassword);
-		channel?.port1.close();
-		channel?.port2.close();
+		yielder?.close();
 		operations.delete(id);
 	}
 }
@@ -467,6 +496,8 @@ self.onmessage = ({ data }) => {
 	if (data.type === "close") {
 		engine.closed = true;
 		for (const operation of engine.operations.values()) operation.abort();
+		for (const resolve of [...engine.fontRequests.values()]) resolve({ bytes: null, error: "", aborted: true });
+		engine.fontRequests.clear();
 		engine.pending.catch(() => {}).then(async () => {
 			await Promise.allSettled([...engine.active]);
 			await runtimeReady;

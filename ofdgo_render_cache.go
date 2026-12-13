@@ -113,54 +113,6 @@ type gfxSurfaceCache struct {
 	seenPath map[string]struct{}
 }
 
-// clearOnPathCaseChange 标记效果图像缓存受包路径大小写兼容模式影响
-func (imageEffectCacheKey) clearOnPathCaseChange() {}
-
-// clearOnPathCaseChange 标记光栅图像Surface缓存受包路径大小写兼容模式影响
-func (gfxSurfaceCacheKey) clearOnPathCaseChange() {}
-
-// clear 释放共享Surface缓存及已见资源路径集合
-func (c *gfxSurfaceCache) clear() {
-	if c == nil {
-		return
-	}
-	c.cache.clear()
-	c.mu.Lock()
-	c.seenPath = nil
-	c.mu.Unlock()
-}
-
-// maxItemBytes 返回允许长期驻留跨页Surface缓存的单张图像字节上限
-// 返回: int 单张上限字节数
-func (c *gfxSurfaceCache) maxItemBytes() int {
-	if c == nil || c.cache == nil {
-		return 0
-	}
-	return c.cache.limit / 2
-}
-
-// markAndCheckShared 记录文档图像资源路径并在第二次及以上跨页复现时返回true
-// 入参: resPath 规范化图像资源路径
-// 返回: bool 是否已被跨页复用
-func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
-	if c == nil || resPath == "" {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.seenPath == nil {
-		c.seenPath = make(map[string]struct{})
-	}
-	if _, ok := c.seenPath[resPath]; ok {
-		return true
-	}
-	if len(c.seenPath) >= 1024 {
-		clear(c.seenPath)
-	}
-	c.seenPath[resPath] = struct{}{}
-	return false
-}
-
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
 // 入参: options 并行及内存选项
 // 返回: *Runtime 共享运行时策略, error 参数错误
@@ -218,6 +170,21 @@ func newRenderCache[K comparable, V any](runtime *Runtime, baseline int) *render
 		limit = min(limit, share)
 	}
 	return &renderCache[K, V]{runtime: runtime, limit: int(limit)}
+}
+
+// sharedBackendCache 获取或初始化指定键名的线程安全共享缓存
+// 入参: r 渲染器, key 缓存标识键, limit 容量上限字节数
+// 返回: *renderCache[K, V] 共享缓存
+func sharedBackendCache[K comparable, V any](r *Renderer, key any, limit int) *renderCache[K, V] {
+	if state, ok := r.sharedBackendStates[key]; ok {
+		return state.(*renderCache[K, V])
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	cache := newRenderCache[K, V](r.runtime(), limit)
+	r.sharedBackendStates[key] = cache
+	return cache
 }
 
 // rasterCommandCost 按保留容量估算中立指令成本，不含临时后端路径及借用图片
@@ -362,6 +329,148 @@ func (r *Runtime) renderWorkers(explicit int) int {
 	p := r.parallelism()
 	active := max(1, int(r.activeRenders.Load()))
 	return max(1, p/active)
+}
+
+// snapshotSpillLimit 返回快照缓冲的内存溢出阈值，负值表示禁用内存缓冲并立即落盘
+// 返回: int64 溢出阈值字节数
+func (r *Runtime) snapshotSpillLimit() int64 {
+	if r == nil {
+		return editorSnapshotArchiveLimit
+	}
+	if r.snapshotDisabled {
+		return -1
+	}
+	if r.options.SnapshotBytes > 0 {
+		return r.options.SnapshotBytes
+	}
+	return editorSnapshotArchiveLimit
+}
+
+// context 为未指定转换池的操作附加运行时调度器
+// 入参: ctx 操作Context
+// 返回: context.Context 计算Context
+func (r *Runtime) context(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil || r.pool == nil || ctx.Value(conversionPoolKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, conversionPoolKey{}, r.pool)
+}
+
+// refresh 按当前可用内存节流刷新动态预算并在锁外收缩缓存
+func (r *Runtime) refresh() {
+	if r.options.AvailableMemory == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := r.checked.Load()
+	if last != 0 && now-last < int64(250*time.Millisecond) {
+		return
+	}
+	if !r.checked.CompareAndSwap(last, now) {
+		return
+	}
+	limit := min(r.options.CacheBytes, max(0, r.options.AvailableMemory()))
+	r.limit.Store(limit)
+	r.trim(limit)
+}
+
+// reserve 在写入前淘汰旧条目直到满足预算
+// 入参: cost 待写入条目的估算字节数
+func (r *Runtime) reserve(cost int64) {
+	limit := r.limit.Load()
+	for r.used.Load()+cost > limit {
+		if !r.evictOne(false) {
+			return
+		}
+	}
+}
+
+// trim 将全局缓存使用量收缩到上限以内
+// 入参: limit 目标缓存上限
+func (r *Runtime) trim(limit int64) {
+	for r.used.Load() > limit {
+		if !r.evictOne(false) {
+			return
+		}
+	}
+}
+
+// detachNodes 批量从全局淘汰链表移除已本地删除的节点
+// 入参: nodes 待移除节点切片
+func (r *Runtime) detachNodes(nodes []*cacheNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	r.mu.Lock()
+	for _, node := range nodes {
+		if node.element != nil {
+			r.order.Remove(node.element)
+			node.element = nil
+		}
+	}
+	r.mu.Unlock()
+}
+
+// evictOne 按Second-Chance Clock弹出最冷节点并顺带回收失效弱引用僵尸节点，释放运行时锁后执行本地淘汰
+// 入参: force 是否跳过热度标记强制弹出队尾节点
+// 返回: bool 是否成功弹出节点
+func (r *Runtime) evictOne(force bool) bool {
+	r.mu.Lock()
+	n := r.order.Len()
+	if n == 0 {
+		r.mu.Unlock()
+		return false
+	}
+	var victim *cacheNode
+	if !force {
+		limit := min(64, n)
+		for range limit {
+			item := r.order.Back()
+			if item == nil {
+				break
+			}
+			node := item.Value.(*cacheNode)
+			if node.removed.Load() || (node.alive != nil && !node.alive()) {
+				r.order.Remove(item)
+				node.element = nil
+				if node.removed.CompareAndSwap(false, true) {
+					r.used.Add(-node.cost)
+				}
+				r.mu.Unlock()
+				return true
+			}
+			if node.referenced.Swap(false) {
+				r.order.MoveToFront(item)
+				continue
+			}
+			r.order.Remove(item)
+			node.element = nil
+			victim = node
+			break
+		}
+	}
+	if victim == nil {
+		if item := r.order.Back(); item != nil {
+			node := item.Value.(*cacheNode)
+			r.order.Remove(item)
+			node.element = nil
+			victim = node
+		}
+	}
+	r.mu.Unlock()
+	if victim == nil {
+		return false
+	}
+	if victim.removed.CompareAndSwap(false, true) {
+		r.used.Add(-victim.cost)
+		if victim.alive == nil || victim.alive() {
+			victim.evict()
+		}
+	}
+	return true
 }
 
 // evictLocalVictim 在持有写锁时按Second-Chance Clock淘汰本地最冷条目并返回待摘除全局节点
@@ -637,161 +746,52 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 	}
 }
 
-// snapshotSpillLimit 返回快照缓冲的内存溢出阈值，负值表示禁用内存缓冲并立即落盘
-// 返回: int64 溢出阈值字节数
-func (r *Runtime) snapshotSpillLimit() int64 {
-	if r == nil {
-		return editorSnapshotArchiveLimit
-	}
-	if r.snapshotDisabled {
-		return -1
-	}
-	if r.options.SnapshotBytes > 0 {
-		return r.options.SnapshotBytes
-	}
-	return editorSnapshotArchiveLimit
-}
+// clearOnPathCaseChange 标记效果图像缓存受包路径大小写兼容模式影响
+func (imageEffectCacheKey) clearOnPathCaseChange() {}
 
-// context 为未指定转换池的操作附加运行时调度器
-// 入参: ctx 操作Context
-// 返回: context.Context 计算Context
-func (r *Runtime) context(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if r == nil || r.pool == nil || ctx.Value(conversionPoolKey{}) != nil {
-		return ctx
-	}
-	return context.WithValue(ctx, conversionPoolKey{}, r.pool)
-}
+// clearOnPathCaseChange 标记光栅图像Surface缓存受包路径大小写兼容模式影响
+func (gfxSurfaceCacheKey) clearOnPathCaseChange() {}
 
-// refresh 按当前可用内存节流刷新动态预算并在锁外收缩缓存
-func (r *Runtime) refresh() {
-	if r.options.AvailableMemory == nil {
+// clear 释放共享Surface缓存及已见资源路径集合
+func (c *gfxSurfaceCache) clear() {
+	if c == nil {
 		return
 	}
-	now := time.Now().UnixNano()
-	last := r.checked.Load()
-	if last != 0 && now-last < int64(250*time.Millisecond) {
-		return
-	}
-	if !r.checked.CompareAndSwap(last, now) {
-		return
-	}
-	limit := min(r.options.CacheBytes, max(0, r.options.AvailableMemory()))
-	r.limit.Store(limit)
-	r.trim(limit)
+	c.cache.clear()
+	c.mu.Lock()
+	c.seenPath = nil
+	c.mu.Unlock()
 }
 
-// reserve 在写入前淘汰旧条目直到满足预算
-// 入参: cost 待写入条目的估算字节数
-func (r *Runtime) reserve(cost int64) {
-	limit := r.limit.Load()
-	for r.used.Load()+cost > limit {
-		if !r.evictOne(false) {
-			return
-		}
+// maxItemBytes 返回允许长期驻留跨页Surface缓存的单张图像字节上限
+// 返回: int 单张上限字节数
+func (c *gfxSurfaceCache) maxItemBytes() int {
+	if c == nil || c.cache == nil {
+		return 0
 	}
+	return c.cache.limit / 2
 }
 
-// trim 将全局缓存使用量收缩到上限以内
-// 入参: limit 目标缓存上限
-func (r *Runtime) trim(limit int64) {
-	for r.used.Load() > limit {
-		if !r.evictOne(false) {
-			return
-		}
-	}
-}
-
-// detachNodes 批量从全局淘汰链表移除已本地删除的节点
-// 入参: nodes 待移除节点切片
-func (r *Runtime) detachNodes(nodes []*cacheNode) {
-	if len(nodes) == 0 {
-		return
-	}
-	r.mu.Lock()
-	for _, node := range nodes {
-		if node.element != nil {
-			r.order.Remove(node.element)
-			node.element = nil
-		}
-	}
-	r.mu.Unlock()
-}
-
-// evictOne 按Second-Chance Clock弹出最冷节点并顺带回收失效弱引用僵尸节点，释放运行时锁后执行本地淘汰
-// 入参: force 是否跳过热度标记强制弹出队尾节点
-// 返回: bool 是否成功弹出节点
-func (r *Runtime) evictOne(force bool) bool {
-	r.mu.Lock()
-	n := r.order.Len()
-	if n == 0 {
-		r.mu.Unlock()
+// markAndCheckShared 记录文档图像资源路径并在第二次及以上跨页复现时返回true
+// 入参: resPath 规范化图像资源路径
+// 返回: bool 是否已被跨页复用
+func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
+	if c == nil || resPath == "" {
 		return false
 	}
-	var victim *cacheNode
-	if !force {
-		limit := min(64, n)
-		for range limit {
-			item := r.order.Back()
-			if item == nil {
-				break
-			}
-			node := item.Value.(*cacheNode)
-			if node.removed.Load() || (node.alive != nil && !node.alive()) {
-				r.order.Remove(item)
-				node.element = nil
-				if node.removed.CompareAndSwap(false, true) {
-					r.used.Add(-node.cost)
-				}
-				r.mu.Unlock()
-				return true
-			}
-			if node.referenced.Swap(false) {
-				r.order.MoveToFront(item)
-				continue
-			}
-			r.order.Remove(item)
-			node.element = nil
-			victim = node
-			break
-		}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seenPath == nil {
+		c.seenPath = make(map[string]struct{})
 	}
-	if victim == nil {
-		if item := r.order.Back(); item != nil {
-			node := item.Value.(*cacheNode)
-			r.order.Remove(item)
-			node.element = nil
-			victim = node
-		}
+	if _, ok := c.seenPath[resPath]; ok {
+		return true
 	}
-	r.mu.Unlock()
-	if victim == nil {
-		return false
+	if len(c.seenPath) >= 1024 {
+		clear(c.seenPath)
 	}
-	if victim.removed.CompareAndSwap(false, true) {
-		r.used.Add(-victim.cost)
-		if victim.alive == nil || victim.alive() {
-			victim.evict()
-		}
-	}
-	return true
-}
-
-// sharedBackendCache 获取或初始化指定键名的线程安全共享缓存
-// 入参: r 渲染器, key 缓存标识键, limit 容量上限字节数
-// 返回: *renderCache[K, V] 共享缓存
-func sharedBackendCache[K comparable, V any](r *Renderer, key any, limit int) *renderCache[K, V] {
-	if state, ok := r.sharedBackendStates[key]; ok {
-		return state.(*renderCache[K, V])
-	}
-	if r.sharedBackendStates == nil {
-		r.sharedBackendStates = make(map[any]any)
-	}
-	cache := newRenderCache[K, V](r.runtime(), limit)
-	r.sharedBackendStates[key] = cache
-	return cache
+	c.seenPath[resPath] = struct{}{}
+	return false
 }
 
 // imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存

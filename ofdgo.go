@@ -503,6 +503,15 @@ func (o CompatibilityOptions) normalized() CompatibilityOptions {
 	return o
 }
 
+// stampAlphaByte 返回印章整体不透明度对应的单字节透明度因子
+// 返回: uint8 不透明度字节(255表示保持原样)
+func (o CompatibilityOptions) stampAlphaByte() uint8 {
+	if o.StampOpacity <= 0 || o.StampOpacity >= 100 {
+		return 255
+	}
+	return uint8((o.StampOpacity*255 + 50) / 100)
+}
+
 // mergeCompatibility 合并两组非标准兼容选项，布尔开关按逻辑或合并，非零印章不透明度以primary优先
 // 入参: primary 主兼容选项, secondary 补充兼容选项
 // 返回: CompatibilityOptions 合并后的兼容选项
@@ -517,15 +526,6 @@ func mergeCompatibility(primary, secondary CompatibilityOptions) CompatibilityOp
 		merged.StampOpacity = secondary.StampOpacity
 	}
 	return merged
-}
-
-// stampAlphaByte 返回印章整体不透明度对应的单字节透明度因子
-// 返回: uint8 不透明度字节(255表示保持原样)
-func (o CompatibilityOptions) stampAlphaByte() uint8 {
-	if o.StampOpacity <= 0 || o.StampOpacity >= 100 {
-		return 255
-	}
-	return uint8((o.StampOpacity*255 + 50) / 100)
 }
 
 // WithCompatibility 设置阅读器及派生编辑器、渲染器与验签默认继承的非标准兼容选项

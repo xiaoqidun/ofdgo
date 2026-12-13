@@ -279,8 +279,10 @@ const el = {
 	textSize: document.querySelector("#textSize"),
 	textSizeToggle: document.querySelector("#textSizeToggle"),
 	textSizeList: document.querySelector("#textSizeList"),
+	textHighlight: document.querySelector("#textHighlight"),
 	textColorButton: document.querySelector("#textColorButton"),
 	textColor: document.querySelector("#textColor"),
+	textReflow: document.querySelector("#textReflow"),
 	drawLineButton: document.querySelector("#drawLineButton"),
 	arrowButton: document.querySelector("#arrowButton"),
 	arrowTool: document.querySelector("#arrowTool"),
@@ -667,13 +669,13 @@ const selectPicker = new SelectPicker(
 const textFormatButtons = [...document.querySelectorAll("[data-text-format]")];
 const textAlignButtons = [...document.querySelectorAll("[data-text-align]")];
 const textBackground = document.querySelector("#textBackground");
-let arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#000000";
+let arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#000000", textBackgroundChoice = "#facc15", shapeFillColorChoice = "#dcefeb", shapeStrokeColorChoice = "#000000";
 const editorInputs = new Map();
 const annotationFields = Object.fromEntries(["CreateForm", "CreateCancel", "Content", "Old", "Font", "Text", "TextRow", "Color", "Image", "ImageRow", "Author", "LinkKind", "Address", "AddressRow", "Target", "TargetRow", "X", "Y", "Width", "Height", "Angle", "Opacity", "Tile", "Gap", "GapRow", "Placement", "PlacementLabel", "Pick", "Scope", "Pages"].map(key => [key, document.querySelector(`#annotation${key}`)]));
 const annotationList = new VirtualList(el.annotationsList, createAnnotationRow);
 
 const canvasEditor = new CanvasEditor(el.viewerPanel, {
-	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontList, el.textSize, el.textSizeToggle, el.textSizeList, el.textColorButton, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, document.querySelector("#textReflow")],
+	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontList, el.textSize, el.textSizeToggle, el.textSizeList, el.textColorButton, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, el.textReflow],
 	keepTextFocus: () => el.appearancePanel.open || fontPicker.open || sizePicker.open || el.confirmPanel.open || el.closePanel.open || el.paragraphPanel.open || canvasEditor.input?.fontDialog,
 	prepareTextCommit: flushEditorInputs,
 	onTextFormat: changeRangeFormat,
@@ -1215,19 +1217,19 @@ editorClick(el.editObjectButton, () => {
 	}
 });
 bindEditorInput(el.textColor, () => changeTextStyle(true));
-el.textColorButton.addEventListener("click", () => {
+editorClick(el.textColorButton, () => {
 	if (el.textColorButton.disabled) return;
 	delete el.textColor.dataset.mixed;
 	el.textColor.classList.remove("mixed-color");
 	el.textColor.value = textColorChoice;
 	syncColorIndicator(el.textColor);
-	changeTextStyle(true);
-});
+	return changeTextStyle(true);
+}, true);
 for (const button of textFormatButtons) button.addEventListener("click", () => changeRangeFormat(button.dataset.textFormat));
 bindEditorInput(textBackground, value => changeRangeFormat("background", value));
 document.addEventListener("pointerdown", flushEditorInputs, true);
 editorClick(el.textWrap, () => changeParagraph(!currentTextStyle().wrap), true);
-for (const button of textAlignButtons) button.addEventListener("click", () => changeTextAlignment(button.dataset.textAlign));
+for (const button of textAlignButtons) editorClick(button, () => { if (!button.disabled) return changeTextAlignment(button.dataset.textAlign); }, true);
 bindEditorInput(el.textLineHeight, () => changeParagraph(undefined, "lineHeight"));
 editorClick(el.paragraphButton, () => {
 	const item = currentTextStyle(), editing = canvasEditor.input;
@@ -1741,7 +1743,6 @@ el.eraseMode.addEventListener("change", async () => {
 for (const button of [el.shapeFill, el.shapeStroke]) {
 	button.addEventListener("click", () => {
 		if (button.disabled || !state.editing || state.exporting || document.body.hasAttribute("data-busy")) return;
-		setShapePaintState(button, String(!shapePaintPressed(button)));
 		changeShapeStyle({ target: button });
 	});
 }
@@ -2117,7 +2118,7 @@ el.borderEnabled.addEventListener("change", () => {
 		el.borderColorOriginal.hidden = true;
 	}
 });
-document.querySelector("#textReflow").addEventListener("click", reflowCanvasText);
+el.textReflow.addEventListener("click", reflowCanvasText);
 el.objectLinkKind.addEventListener("change", updateObjectLinkFields);
 el.gradientKind.addEventListener("change", () => {
 	const hasGradient = el.gradientKind.value === "linear" || el.gradientKind.value === "radial";
@@ -4414,6 +4415,7 @@ function detachDocumentView() {
 	state.openActionTask = null;
 	state.openActionPending = null;
 	pageView.resetPageLoading();
+	pageView.detachWindows(state);
 	state.detachedPages.clear();
 	state.pageWindow = null;
 	state.thumbnailWindow = null;
@@ -4615,6 +4617,7 @@ async function mountDocumentTab(tab) {
 			tab.refreshPending = false;
 			if (pendingAutoFonts) tab.pendingAutoFonts = false;
 			if (view?.anchor) pageView.restoreScaleAnchor(view.anchor);
+			pageView.flushSizeRelayout(state);
 			showNavigation(view?.navigation || el.pagesTab);
 			el.navigationContent.scrollTop = view?.navigationTop || 0;
 			el.metaPanel.scrollTop = view?.metaTop || 0;
@@ -6545,6 +6548,9 @@ function bindEditorInput(input, change) {
 			delete input.dataset.mixed;
 			input.classList.remove("mixed-color");
 			if (input === el.textColor) textColorChoice = input.value;
+			else if (input === textBackground) textBackgroundChoice = input.value;
+			else if (input === el.shapeFillColor) shapeFillColorChoice = input.value;
+			else if (input === el.shapeStrokeColor) shapeStrokeColorChoice = input.value;
 			syncColorIndicator(input);
 		}
 		const control = editorInputs.get(input);
@@ -6594,7 +6600,7 @@ async function changeRangeFormat(key, value) {
 	const tab = documentTab(), editing = canvasEditor.input;
 	try {
 		if (!canvasEditor.selected && !canvasEditor.input) {
-			state.textDefaults[key] = value ?? (key === "background" ? state.textDefaults.background ? "" : textBackground.value : !state.textDefaults[key]);
+			state.textDefaults[key] = value ?? (key === "background" ? state.textDefaults.background ? "" : textBackgroundChoice : !state.textDefaults[key]);
 			updateObjectControls(null); return true;
 		}
 		const item = canvasEditor.selected;
@@ -6602,13 +6608,13 @@ async function changeRangeFormat(key, value) {
 			const reflow = !canEditObject(item, "layoutKnown");
 			if (reflow && !await confirmTextReflow(item)) return false;
 			const current = currentTextStyle()[key];
-			const patch = { [key]: value ?? (key === "background" ? current ? "" : textBackground.value : current !== true) };
+			const patch = { [key]: value ?? (key === "background" ? current ? "" : textBackgroundChoice : current !== true) };
 			return Boolean(await changeDocument("ofdgoFormatText", { ...item, id: (item.items || [item]).map(member => member.id) }, JSON.stringify(patch), reflow));
 		}
 		if (canvasEditor.input?.item.selectionIDs) return false;
 		if (!await ensureRichInput()) return false;
 		const rich = canvasEditor.input.rich, current = rich.state()[key];
-		rich.apply({ [key]: value ?? (key === "background" ? current ? "" : textBackground.value : current !== true) });
+		rich.apply({ [key]: value ?? (key === "background" ? current ? "" : textBackgroundChoice : current !== true) });
 		return true;
 	} catch (error) {
 		if (isForegroundDocument(tab) && (!editing || canvasEditor.input === editing)) showError(error, false);
@@ -7306,16 +7312,26 @@ async function changeTextStyle(color) {
 	if (canvasEditor.input) {
 		const editing = canvasEditor.input;
 		if (editing.item.selectionIDs) {
-			if (!color && (sizePoints === null || !(size > 0))) return false;
+			if (!color && (sizePoints === null || !(size > 0))) {
+				updateObjectControls(canvasEditor.selected, true);
+				return false;
+			}
 			canvasEditor.setTextStyle(color ? { color: selectedColor } : { size });
 			updateObjectControls(canvasEditor.selected, true);
 			return true;
 		}
-		if (!color && sizePoints === null) return true;
+		if (!color && sizePoints === null) {
+			updateObjectControls(canvasEditor.selected, true);
+			return true;
+		}
 		try {
-			if (!await ensureRichInput() || !isForegroundDocument(tab) || editing && canvasEditor.input !== editing) return false;
+			if (!await ensureRichInput() || !isForegroundDocument(tab) || editing && canvasEditor.input !== editing) {
+				if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
+				return false;
+			}
 		} catch (error) {
 			if (isForegroundDocument(tab) && (!editing || canvasEditor.input === editing)) showError(error, false);
+			if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
 			return false;
 		}
 		canvasEditor.setTextStyle(color ? { color: selectedColor } : { size });
@@ -7323,8 +7339,13 @@ async function changeTextStyle(color) {
 		return true;
 	}
 	if (item.richText) {
-		if (!color && sizePoints === null) return true;
-		return Boolean(await changeDocument("ofdgoFormatText", item, JSON.stringify(color ? { color: selectedColor } : { size })));
+		if (!color && (sizePoints === null || size === item.size)) {
+			updateObjectControls(canvasEditor.selected, true);
+			return true;
+		}
+		const saved = Boolean(await changeDocument("ofdgoFormatText", item, JSON.stringify(color ? { color: selectedColor } : { size })));
+		if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
+		return saved;
 	}
 	if (item?.scoped && color) {
 		let saved = true;
@@ -7335,8 +7356,14 @@ async function changeTextStyle(color) {
 		return saved;
 	}
 	if (item.items) {
-		if (color ? !canEditObject(item, "paint") : !canEditObject(item, "layoutKnown") || !canEditObject(item, "reflow")) return false;
-		if (!color && sizePoints === null) return true;
+		if (color ? !canEditObject(item, "paint") : !canEditObject(item, "layoutKnown") || !canEditObject(item, "reflow")) {
+			updateObjectControls(canvasEditor.selected, true);
+			return false;
+		}
+		if (!color && sizePoints === null) {
+			updateObjectControls(canvasEditor.selected, true);
+			return true;
+		}
 		let saved = true;
 		if (size !== item.size || fill !== null) {
 			saved = Boolean(await changeDocument("ofdgoStyleText", { ...item, id: item.items.map(member => member.id) }, null, color ? 0 : size, fill));
@@ -7353,7 +7380,7 @@ async function changeTextStyle(color) {
 	let saved = true;
 	if (size !== item.size || fill !== null) {
 		if (color ? !canEditObject(item, "paint") : !await confirmTextReflow(item)) {
-			if (isForegroundDocument(tab)) updateObjectControls(item, true);
+			if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
 			return false;
 		}
 		if (!isForegroundDocument(tab)) return false;
@@ -7377,14 +7404,14 @@ function setShapePaintState(button, state) {
 
 function syncColorIndicator(input) {
 	if (input === el.textColor) el.textColorButton.style.setProperty("--text-color", textColorChoice);
-	else if (input === textBackground) document.querySelector("#textHighlight").style.setProperty("--highlight-color", input.value);
-	else if (input === el.shapeFillColor) el.shapeFill.style.setProperty("--paint-color", input.value);
-	else if (input === el.shapeStrokeColor) el.shapeStroke.style.setProperty("--paint-color", input.value);
+	else if (input === textBackground) el.textHighlight.style.setProperty("--highlight-color", input.dataset.mixed ? textBackgroundChoice : input.value);
+	else if (input === el.shapeFillColor) el.shapeFill.style.setProperty("--paint-color", input.dataset.mixed ? shapeFillColorChoice : input.value);
+	else if (input === el.shapeStrokeColor) el.shapeStroke.style.setProperty("--paint-color", input.dataset.mixed ? shapeStrokeColorChoice : input.value);
 }
 
 function shapeStyle() {
-	return { fill: shapePaintPressed(el.shapeFill), fillColor: el.shapeFillColor.value,
-		stroke: shapePaintPressed(el.shapeStroke), strokeColor: el.shapeStrokeColor.value,
+	return { fill: shapePaintPressed(el.shapeFill), fillColor: shapeFillColorChoice,
+		stroke: shapePaintPressed(el.shapeStroke), strokeColor: shapeStrokeColorChoice,
 		lineWidth: Number(el.shapeWidth.value) * 25.4 / 72 };
 }
 
@@ -7401,7 +7428,7 @@ function selectedPath(item) {
 
 async function changeShapeStyle({ target }) {
 	const item = selectedPath(canvasEditor.selected), tab = documentTab();
-	const toggleValue = target === el.shapeFill || target === el.shapeStroke ? shapePaintPressed(target) : null;
+	const toggleValue = target === el.shapeFill || target === el.shapeStroke ? !shapePaintPressed(target) : null;
 	if (!state.editing || state.exporting || document.body.hasAttribute("data-busy")) {
 		return false;
 	}
@@ -7440,7 +7467,8 @@ async function changeShapeStyle({ target }) {
 		if (!isForegroundDocument(tab)) return false;
 		updateObjectControls(canvasEditor.selected, true);
 	} else {
-		if (target === el.shapeFillColor) setShapePaintState(el.shapeFill, "true");
+		if (target === el.shapeFill || target === el.shapeStroke) setShapePaintState(target, String(toggleValue));
+		else if (target === el.shapeFillColor) setShapePaintState(el.shapeFill, "true");
 		else if (target === el.shapeStrokeColor) setShapePaintState(el.shapeStroke, "true");
 		el.shapeWidth.value = String(Number(el.shapeWidth.value));
 	}
@@ -9567,6 +9595,7 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		if (bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom) visibleSet.add(index);
 	}
 	setBusy(true);
+	let deferredRelease = false;
 	try {
 		const fonts = fontsChanged ? await fontManager.files(fontManager.records()) : null;
 		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
@@ -9598,6 +9627,7 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		} : null);
 		pageView.resetPageLoading();
 		clearTabPageCaches(state, { releaseResources: false });
+		deferredRelease = true;
 		for (const [idx, shell] of state.pageWindow.nodes) {
 			if (!visibleSet.has(idx) && shell.classList.contains("rendered")) pageView.unmountPage(idx);
 		}
@@ -9624,7 +9654,6 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 		if (firstError) showError(firstError, false);
 		else setStatus(pageStatus(state.pageIndex, state.doc.pageCount));
-		pageView.releasePageResources();
 		renderMeta(true);
 		updateControls();
 		for (const shell of state.pageWindow.nodes.values()) pageView.observeFlowPage(shell);
@@ -9634,6 +9663,7 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		pageView.onViewerScrollSettled(openSeq);
 		loadDocumentDetails(openSeq);
 	} finally {
+		if (deferredRelease) pageView.releasePageResources(state);
 		if (ownsLoading && tab.loadingSeq === openSeq) tab.loadingSeq = 0;
 		if (openSeq === state.openSeq && isForegroundDocument(tab)) setBusy(false);
 	}
@@ -18398,6 +18428,8 @@ function updateEditorTools() {
 	if (!state.editing) {
 		el.editNotice.hidden = true;
 		el.searchReplacePanel.hidden = true;
+		fontPicker.setDisabled(true);
+		sizePicker.setDisabled(true);
 		if (canvasEditor.enabled) canvasEditor.setEnabled(false);
 		return;
 	}
@@ -18477,8 +18509,9 @@ function updateObjectControls(item, reset = false) {
 	const bgMixed = Boolean(mixedFormat && text.background === undefined);
 	textBackground.classList.toggle("mixed-color", bgMixed);
 	textBackground.dataset.mixed = bgMixed ? "1" : "";
-	if (text.background) textBackground.value = text.background;
-	else if (bgMixed && (reset || document.activeElement !== textBackground)) textBackground.value = "#010101";
+	if (reset || textBackground.disabled || document.activeElement !== textBackground) {
+		textBackground.value = bgMixed ? "#010101" : text.background || textBackgroundChoice;
+	}
 	syncColorIndicator(textBackground);
 	const richHistory = canvasEditor.input?.rich || canvasEditor.input?.history;
 	if (richHistory) {
@@ -18490,7 +18523,7 @@ function updateObjectControls(item, reset = false) {
 	}
 	el.textLineHeight.disabled = el.textSpacing.disabled = el.textSize.disabled || selectionEditing;
 	el.textWrap.disabled = el.textLineHeight.disabled || text === state.textDefaults;
-	const reflow = document.querySelector("#textReflow"), positioned = canvasEditor.input?.source && (item?.selectionIDs || !canEditObject(item, "layoutKnown"));
+	const reflow = el.textReflow, positioned = canvasEditor.input?.source && (item?.selectionIDs || !canEditObject(item, "layoutKnown"));
 	reflow.hidden = !positioned;
 	el.textWrap.hidden = !!positioned;
 	reflow.disabled = textDisabled || !canEditObject(item, "reflow") || !!canvasEditor.input?.reflow;
@@ -18527,11 +18560,13 @@ function updateObjectControls(item, reset = false) {
 		if (path?.items && path[key] === undefined) setShapePaintState(button, "mixed");
 		else if (path) setShapePaintState(button, String(Boolean(path[key])));
 	}
-	for (const [input, key] of [[el.shapeFillColor, "fillColor"], [el.shapeStrokeColor, "strokeColor"]]) {
+	for (const [input, key, choice] of [[el.shapeFillColor, "fillColor", shapeFillColorChoice], [el.shapeStrokeColor, "strokeColor", shapeStrokeColorChoice]]) {
 		const mixed = Boolean(path?.items && path[key] === undefined);
 		input.classList.toggle("mixed-color", mixed);
 		input.dataset.mixed = mixed ? "1" : "";
-		if (path && (reset || document.activeElement !== input)) input.value = mixed ? "#010101" : path[key] || "#000000";
+		if (reset || input.disabled || document.activeElement !== input) {
+			input.value = mixed ? "#010101" : path?.[key] || choice;
+		}
 		syncColorIndicator(input);
 	}
 	el.shapeWidth.placeholder = path?.items && path.lineWidth === undefined ? "混合" : "";

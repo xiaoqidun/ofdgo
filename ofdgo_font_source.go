@@ -50,6 +50,17 @@ const (
 	fontSourceSystem
 )
 
+// lightMetricsSentinel 标记纯文本提取时仅读取head与hhea探测得到的轻量垂直度量
+var lightMetricsSentinel = []byte{0x00}
+
+// processFontMu、processFontBytes、processFontMap与processFontOrder共同维护进程级只读磁盘字体LRU缓存
+var (
+	processFontMu    sync.Mutex
+	processFontBytes int
+	processFontMap   = make(map[processFontKey]*list.Element)
+	processFontOrder = list.New()
+)
+
 // lightVerticalMetrics 保存纯文本提取所需的最小垂直行度量，避免整字体解析与读盘
 type lightVerticalMetrics struct {
 	units    uint16
@@ -160,17 +171,6 @@ type fontSourceCache struct {
 	fallback     ResolvedFont
 	fallbackRead bool
 }
-
-// lightMetricsSentinel 标记纯文本提取时仅读取head与hhea探测得到的轻量垂直度量
-var lightMetricsSentinel = []byte{0x00}
-
-// processFontMu、processFontBytes、processFontMap与processFontOrder共同维护进程级只读磁盘字体LRU缓存
-var (
-	processFontMu    sync.Mutex
-	processFontBytes int
-	processFontMap   = make(map[processFontKey]*list.Element)
-	processFontOrder = list.New()
-)
 
 // Standard14FontMetrics 按字体名称与款式返回PDF标准14字体的轻量内置度量，免触盘查询字宽与行高
 // 入参: names 字体名称列表, bold 是否粗体, italic 是否斜体
@@ -723,7 +723,7 @@ func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definitio
 func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool) (ResolvedFont, error) {
 	ctx := r.pageContext
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = r.outputContext()
 	}
 	definition := r.fontDefinition(id)
 	if definition == nil && r.reader != nil && !r.reader.fontResourcesRead && r.reader.ofd != nil {
@@ -758,10 +758,6 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 		}
 	}
 	if _, ok := backend.(SFNTBackend); ok {
-		loadCtx := r.pageContext
-		if loadCtx == nil {
-			loadCtx = r.outputContext()
-		}
 		for _, source := range r.fontSources(id, definition) {
 			if exact && !source.exact {
 				continue
@@ -775,7 +771,7 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 			if !ok {
 				continue
 			}
-			resolved, err := r.fontSourcesCache.resolved.load(loadCtx, key, func() (fontSourceResolved, int, error) {
+			resolved, err := r.fontSourcesCache.resolved.load(ctx, key, func() (fontSourceResolved, int, error) {
 				data, digest, err := r.readFontSourceKeyWithDigest(key)
 				if err != nil {
 					return fontSourceResolved{}, 0, err

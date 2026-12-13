@@ -24,12 +24,16 @@ import (
 	"math"
 	"sync"
 	"syscall/js"
+	"time"
 
 	"github.com/xiaoqidun/ofdgo"
 )
 
 // wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，超限时转为UTF-8字节数组传输
 const wasmInlineSVGMaxBytes = 128 << 10
+
+// wasmCallbackReleaseGrace 定义取消后等待浏览器异步兜底回调的最大宽限时间
+const wasmCallbackReleaseGrace = 5 * time.Second
 
 // 浏览器JS参数类型常量
 const (
@@ -50,7 +54,10 @@ type wasmEngines struct {
 
 // RunWASM 注册浏览器WASM接口并阻塞运行
 func RunWASM() {
-	runtime, _ := ofdgo.NewRuntime(ofdgo.RuntimeOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
+	runtime, err := ofdgo.NewRuntime(ofdgo.RuntimeOptions{Parallelism: 1, MemoryLimit: 64 << 20, CacheBytes: 48 << 20, SnapshotBytes: 32 << 20})
+	if err != nil {
+		panic(err)
+	}
 	engines := &wasmEngines{registry: newWasmEngineRegistry(runtime)}
 	registerCallback("ofdgoEngineOpen", engines.open)
 	registerAsyncCallback("ofdgoEngineCall", engines.prepareCall)
@@ -59,22 +66,56 @@ func RunWASM() {
 	select {}
 }
 
-// awaitExport 等待浏览器处理导出检查点
-// 入参: fn 浏览器回调, args 回调参数
+// awaitExport 等待浏览器处理导出检查点，支持Context取消与异常恢复并安全延迟释放js.Func
+// 入参: ctx 取消Context, fn 浏览器回调, args 回调参数
 // 返回: error 写入错误或取消原因
-func awaitExport(fn js.Value, args ...any) error {
+func awaitExport(ctx context.Context, fn js.Value, args ...any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	done := make(chan error, 1)
+	var stateMu sync.Mutex
+	var inFlight bool
+	var doneWaiting bool
+	var released bool
+	var graceTimer *time.Timer
+	var callback js.Func
+	releaseLocked := func() {
+		if released || !doneWaiting || inFlight {
+			return
+		}
+		released = true
+		if graceTimer != nil {
+			graceTimer.Stop()
+			graceTimer = nil
+		}
+		callback.Release()
+	}
 	var once sync.Once
 	finish := func(err error) {
 		once.Do(func() { done <- err })
 	}
-	callback := js.FuncOf(func(this js.Value, args []js.Value) any {
+	callback = js.FuncOf(func(this js.Value, args []js.Value) any {
+		stateMu.Lock()
+		if released {
+			stateMu.Unlock()
+			return nil
+		}
+		stateMu.Unlock()
+		var err error
 		defer func() {
 			if failure := recover(); failure != nil {
-				finish(fmt.Errorf("%v", failure))
+				err = fmt.Errorf("%v", failure)
 			}
+			stateMu.Lock()
+			inFlight = false
+			releaseLocked()
+			stateMu.Unlock()
+			finish(err)
 		}()
-		var err error
 		if len(args) > 1 && args[1].Type() == js.TypeBoolean && args[1].Bool() {
 			err = context.Canceled
 		} else if len(args) > 0 && args[0].Type() == js.TypeString {
@@ -82,12 +123,45 @@ func awaitExport(fn js.Value, args ...any) error {
 				err = fmt.Errorf("%s", message)
 			}
 		}
-		finish(err)
 		return nil
 	})
-	defer callback.Release()
-	fn.Invoke(append(args, callback)...)
-	return <-done
+	stateMu.Lock()
+	inFlight = true
+	stateMu.Unlock()
+	_, invokeErr := invokePlatform(fn, append(args, callback)...)
+	if invokeErr != nil {
+		stateMu.Lock()
+		inFlight = false
+		doneWaiting = true
+		releaseLocked()
+		stateMu.Unlock()
+		return invokeErr
+	}
+	select {
+	case err := <-done:
+		stateMu.Lock()
+		doneWaiting = true
+		releaseLocked()
+		stateMu.Unlock()
+		return err
+	case <-ctx.Done():
+		stateMu.Lock()
+		doneWaiting = true
+		releaseLocked()
+		if !released {
+			graceTimer = time.AfterFunc(wasmCallbackReleaseGrace, func() {
+				stateMu.Lock()
+				if !released {
+					released = true
+					graceTimer = nil
+					callback.Release()
+				}
+				stateMu.Unlock()
+			})
+		}
+		stateMu.Unlock()
+		return ctx.Err()
+	}
 }
 
 // rejectedPromise 构造携带异常信息的已拒绝Promise对象
@@ -207,21 +281,25 @@ func successPageResult(data map[string]any) js.Value {
 				jsonBag.Set(key, bytesToJS(raw))
 				hasJSON = true
 			default:
-				if encoded, err := marshalWASMJSON(item); err == nil {
-					jsonBag.Set(key, bytesToJS(encoded))
-					hasJSON = true
-				} else {
-					outData.Set(key, item)
+				encoded, err := marshalWASMJSON(item)
+				if err != nil {
+					if key == "text" {
+						encoded = []byte("{}")
+					} else {
+						encoded = []byte("[]")
+					}
 				}
+				jsonBag.Set(key, bytesToJS(encoded))
+				hasJSON = true
 			}
 		case "objects", "links":
 			if item != nil {
-				if encoded, err := marshalWASMJSON(item); err == nil {
-					jsonBag.Set(key, bytesToJS(encoded))
-					hasJSON = true
-				} else {
-					outData.Set(key, item)
+				encoded, err := marshalWASMJSON(item)
+				if err != nil {
+					encoded = []byte("[]")
 				}
+				jsonBag.Set(key, bytesToJS(encoded))
+				hasJSON = true
 			}
 		case "svg":
 			if svgStr, ok := item.(string); ok && len(svgStr) > wasmInlineSVGMaxBytes {
@@ -310,14 +388,25 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	var released bool
 	var inFlight bool
 	var cbReleased bool
+	var graceTimer *time.Timer
 	var callback js.Func
 	releaseCallbackLocked := func() {
 		if !cbReleased && released && !inFlight {
 			cbReleased = true
+			if graceTimer != nil {
+				graceTimer.Stop()
+				graceTimer = nil
+			}
 			callback.Release()
 		}
 	}
 	callback = js.FuncOf(func(this js.Value, args []js.Value) any {
+		stateMu.Lock()
+		if cbReleased {
+			stateMu.Unlock()
+			return nil
+		}
+		stateMu.Unlock()
 		var err error
 		defer func() {
 			if failure := recover(); failure != nil {
@@ -348,6 +437,17 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 			released = true
 			close(stopCh)
 			releaseCallbackLocked()
+			if !cbReleased {
+				graceTimer = time.AfterFunc(wasmCallbackReleaseGrace, func() {
+					stateMu.Lock()
+					if !cbReleased {
+						cbReleased = true
+						graceTimer = nil
+						callback.Release()
+					}
+					stateMu.Unlock()
+				})
+			}
 			stateMu.Unlock()
 		})
 	}
@@ -588,39 +688,108 @@ func (w *wasmEngines) close(args []js.Value) (any, error) {
 	return nil, w.registry.close(args[0].String())
 }
 
-// loadConversionFont 按需读取浏览器已授权字体，不预读系统字体目录
+// loadConversionFont 按需读取浏览器已授权字体，支持Context取消与异常恢复并安全延迟释放js.Func
 // 入参: load 浏览器读取函数, name 字体文件名
 // 返回: []byte 字体内容, error 读取错误或取消原因
 func (e *businessEngine) loadConversionFont(load js.Value, name string) ([]byte, error) {
-	done := make(chan error, 1)
-	var once sync.Once
-	var data []byte
-	finish := func(err error) {
-		once.Do(func() { done <- err })
+	ctx := e.operationContext()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	callback := js.FuncOf(func(this js.Value, args []js.Value) any {
+	type fontResult struct {
+		data []byte
+		err  error
+	}
+	done := make(chan fontResult, 1)
+	var stateMu sync.Mutex
+	var inFlight bool
+	var doneWaiting bool
+	var released bool
+	var graceTimer *time.Timer
+	var callback js.Func
+	releaseLocked := func() {
+		if released || !doneWaiting || inFlight {
+			return
+		}
+		released = true
+		if graceTimer != nil {
+			graceTimer.Stop()
+			graceTimer = nil
+		}
+		callback.Release()
+	}
+	var once sync.Once
+	finish := func(data []byte, err error) {
+		once.Do(func() { done <- fontResult{data: data, err: err} })
+	}
+	callback = js.FuncOf(func(this js.Value, args []js.Value) any {
+		stateMu.Lock()
+		if released {
+			stateMu.Unlock()
+			return nil
+		}
+		stateMu.Unlock()
+		var data []byte
+		var err error
 		defer func() {
 			if failure := recover(); failure != nil {
-				finish(fmt.Errorf("%v", failure))
+				data = nil
+				err = fmt.Errorf("%v", failure)
 			}
+			stateMu.Lock()
+			inFlight = false
+			releaseLocked()
+			stateMu.Unlock()
+			finish(data, err)
 		}()
-		var err error
-		if len(args) > 2 && args[2].Bool() {
+		if len(args) > 2 && args[2].Type() == js.TypeBoolean && args[2].Bool() {
 			err = context.Canceled
-		} else if len(args) > 1 && args[1].String() != "" {
+		} else if len(args) > 1 && args[1].Type() == js.TypeString && args[1].String() != "" {
 			err = fmt.Errorf("%s", args[1].String())
 		} else if len(args) > 0 {
 			data, err = e.bytesFromJS(args[0])
 		} else {
 			err = fmt.Errorf("missing font data")
 		}
-		finish(err)
 		return nil
 	})
-	defer callback.Release()
-	load.Invoke(name, callback)
-	err := <-done
-	return data, err
+	stateMu.Lock()
+	inFlight = true
+	stateMu.Unlock()
+	_, invokeErr := invokePlatform(load, name, callback)
+	if invokeErr != nil {
+		stateMu.Lock()
+		inFlight = false
+		doneWaiting = true
+		releaseLocked()
+		stateMu.Unlock()
+		return nil, invokeErr
+	}
+	select {
+	case res := <-done:
+		stateMu.Lock()
+		doneWaiting = true
+		releaseLocked()
+		stateMu.Unlock()
+		return res.data, res.err
+	case <-ctx.Done():
+		stateMu.Lock()
+		doneWaiting = true
+		releaseLocked()
+		if !released {
+			graceTimer = time.AfterFunc(wasmCallbackReleaseGrace, func() {
+				stateMu.Lock()
+				if !released {
+					released = true
+					graceTimer = nil
+					callback.Release()
+				}
+				stateMu.Unlock()
+			})
+		}
+		stateMu.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
 // bytesFromJS 从浏览器值读取二进制数据

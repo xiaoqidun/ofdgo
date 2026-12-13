@@ -22,13 +22,19 @@ export class FontPicker {
 		input.addEventListener("pointerdown", event => { if (event.button === 0 && !this.open) event.preventDefault(); });
 		input.addEventListener("click", () => { if (!this.open) { input.focus(); input.select(); this.show(); } });
 		input.addEventListener("keydown", event => this.keyDown(event));
-		input.addEventListener("blur", () => { this.commitExact(); this.close(); });
+		input.addEventListener("blur", () => {
+			if (this.listPointer.isInteracting()) return;
+			this.commitExact();
+			this.close();
+		});
 		toggle.addEventListener("pointerdown", event => event.preventDefault());
 		toggle.addEventListener("click", () => {
 			if (this.open) this.close();
 			else { input.focus(); input.select(); this.show(); }
 		});
-		bindDropdownPointer(list, index => this.choose(index));
+		this.listPointer = bindDropdownPointer(list, index => this.choose(index), () => {
+			if (this.open && !this.input.disabled && document.activeElement !== this.input) this.input.focus({ preventScroll: true });
+		});
 		window.addEventListener("resize", () => this.close());
 	}
 
@@ -146,6 +152,7 @@ export class FontPicker {
 		if (!this.open) this.list.showPopover();
 		this.open = true;
 		this.position();
+		if (!this.open) return;
 		const selected = this.matches.findIndex(({ font, group }) => !font.disabled && group.includes(Number(this.value)));
 		this.activate(selected < 0 ? this.matches.findIndex(({ font }) => !font.disabled) : selected);
 		if (load) this.onOpen?.();
@@ -198,6 +205,7 @@ export class FontPicker {
 	}
 
 	close() {
+		this.listPointer?.reset();
 		if (this.open) { this.open = false; this.list.hidePopover(); }
 		this.restore();
 	}
@@ -297,13 +305,18 @@ export class SizePicker {
 			event.preventDefault();
 		});
 		input.addEventListener("keydown", event => this.keyDown(event));
-		input.addEventListener("blur", () => this.commit());
+		input.addEventListener("blur", () => {
+			if (this.listPointer.isInteracting()) return;
+			this.commit();
+		});
 		toggle.addEventListener("pointerdown", event => event.preventDefault());
 		toggle.addEventListener("click", () => {
 			if (this.open) this.close();
 			else { input.focus(); input.select(); this.show(); }
 		});
-		bindDropdownPointer(list, index => this.choose(index));
+		this.listPointer = bindDropdownPointer(list, index => this.choose(index), () => {
+			if (this.open && !this.input.disabled && document.activeElement !== this.input) this.input.focus({ preventScroll: true });
+		});
 		window.addEventListener("resize", () => this.close());
 	}
 
@@ -362,6 +375,7 @@ export class SizePicker {
 		if (!this.open) this.list.showPopover();
 		this.open = true;
 		this.position();
+		if (!this.open) return;
 		const index = this.matchIndex();
 		this.list.scrollTop = 0;
 		this.activate(index);
@@ -384,31 +398,62 @@ export class SizePicker {
 		if (option) option.scrollIntoView({ block: "nearest" });
 	}
 
+	applyChange() {
+		const token = {};
+		this.changing = token;
+		let result;
+		try { result = Promise.resolve(this.onChange()); }
+		catch {
+			if (this.changing === token) {
+				this.changing = null;
+				this.restore();
+			}
+			return Promise.resolve(false);
+		}
+		const task = result.then(ok => {
+			if (this.changing === task) {
+				this.changing = null;
+				if (ok === false) this.restore();
+			}
+			return ok;
+		}, () => {
+			if (this.changing === task) {
+				this.changing = null;
+				this.restore();
+			}
+			return false;
+		});
+		if (this.changing === token) this.changing = task;
+		return task;
+	}
+
 	choose(index) {
 		const entry = WORD_FONT_SIZES[index];
 		if (!entry) return;
 		this.dirty = false;
+		this.listPointer?.reset();
 		if (this.open) { this.open = false; this.list.hidePopover(); }
 		if (formatTextSize(entry.points) === this.value) {
 			this.restore();
 			return;
 		}
 		this.input.value = entry.label;
-		const task = this.changing = Promise.resolve(this.onChange());
-		return task.finally(() => { if (this.changing === task) this.changing = null; });
+		return this.applyChange();
 	}
 
 	commit() {
 		const raw = this.input.value.trim();
-		const changed = this.dirty && raw !== this.value;
+		const points = parseTextSizePoints(raw);
+		const same = raw === this.value || (this.value !== "" && Number.isFinite(points) && formatTextSize(points) === this.value);
+		const changed = this.dirty && !same;
 		this.dirty = false;
+		this.listPointer?.reset();
 		if (this.open) { this.open = false; this.list.hidePopover(); }
 		if (!changed) {
-			this.restore();
+			if (!this.changing) this.restore();
 			return;
 		}
-		const task = this.changing = Promise.resolve(this.onChange());
-		return task.finally(() => { if (this.changing === task) this.changing = null; });
+		return this.applyChange();
 	}
 
 	prepareCommit(event) {
@@ -420,6 +465,7 @@ export class SizePicker {
 	}
 
 	close() {
+		this.listPointer?.reset();
 		if (this.open) { this.open = false; this.list.hidePopover(); }
 		this.restore();
 	}

@@ -79,13 +79,20 @@ type declaredFontEntry struct {
 	font     Font
 }
 
-// declaredFontsStore 在只读阅读器及Fork间并发共享全书已声明字体与页面局部资源解析结果
+// declaredFontMatch 记录首个声明某字体标识的页面局部资源序号与字体定义
+type declaredFontMatch struct {
+	order int
+	font  *Font
+}
+
+// declaredFontsStore 在只读阅读器及Fork间并发共享全书已声明字体与页面局部字体只读索引
 type declaredFontsStore struct {
 	mu         sync.Mutex
 	ready      bool
 	ignoreCase bool
 	entries    []declaredFontEntry
-	pageRes    []*parsedRes
+	exactFonts map[string]declaredFontMatch
+	canonFonts map[string]declaredFontMatch
 	loading    chan struct{}
 }
 
@@ -433,6 +440,46 @@ func (o *fontUsageObject) UnmarshalXML(d *xml.Decoder, start xml.StartElement) e
 	})
 }
 
+// isReady 判断共享字体表是否已完成完整扫描且路径大小写规则与当前一致
+// 入参: ignoreCase 是否忽略路径大小写
+// 返回: bool 是否可直接复用
+func (s *declaredFontsStore) isReady(ignoreCase bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	ok := s.ready && s.ignoreCase == ignoreCase
+	s.mu.Unlock()
+	return ok
+}
+
+// findFont 在共享扫描完成的页面局部字体只读索引中按常数时间查找指定字体定义
+// 入参: id 字体资源标识, ignoreCase 是否忽略路径大小写
+// 返回: *Font 字体定义
+func (s *declaredFontsStore) findFont(id string, ignoreCase bool) *Font {
+	if s == nil || id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if !s.ready || s.ignoreCase != ignoreCase {
+		s.mu.Unlock()
+		return nil
+	}
+	exactFonts := s.exactFonts
+	canonFonts := s.canonFonts
+	s.mu.Unlock()
+	exact, hasExact := exactFonts[id]
+	if key := editorResourceID(id); key != "" {
+		if canon, hasCanon := canonFonts[key]; hasCanon && (!hasExact || canon.order < exact.order) {
+			return canon.font
+		}
+	}
+	if hasExact {
+		return exact.font
+	}
+	return nil
+}
+
 // localizedFontFaceAt 按指定包内路径读取内嵌字体的本地化名称信息
 // 入参: font 字体定义, fontPath 已解析的包内字体路径, platform 名称表平台标识, language 名称表语言标识
 // 返回: *FontFace 独立字体信息, error 资源或解析错误
@@ -465,43 +512,6 @@ func (r *Reader) localizedFontFaceAt(font Font, fontPath string, platform, langu
 	face := *faces[basefont.NameIndex(names, []string{font.FontName, font.FamilyName}, font.Bold, font.Italic)]
 	face.Names = slices.Clone(face.Names)
 	return &face, nil
-}
-
-// isReady 判断共享字体表是否已完成完整扫描且路径大小写规则与当前一致
-// 入参: ignoreCase 是否忽略路径大小写
-// 返回: bool 是否可直接复用
-func (s *declaredFontsStore) isReady(ignoreCase bool) bool {
-	if s == nil {
-		return false
-	}
-	s.mu.Lock()
-	ok := s.ready && s.ignoreCase == ignoreCase
-	s.mu.Unlock()
-	return ok
-}
-
-// findFont 在共享扫描完成的页面局部资源表中查找指定字体定义
-// 入参: id 字体资源标识
-// 返回: *Font 字体定义
-func (s *declaredFontsStore) findFont(id string) *Font {
-	if s == nil {
-		return nil
-	}
-	s.mu.Lock()
-	ready := s.ready
-	pageRes := s.pageRes
-	s.mu.Unlock()
-	if !ready {
-		return nil
-	}
-	for _, parsed := range pageRes {
-		if parsed != nil {
-			if font, ok := parsed.fonts.get(id); ok && font != nil {
-				return font
-			}
-		}
-	}
-	return nil
 }
 
 // declaredFontsContext 按取消Context收集文档级与页面局部资源中声明的独立字体条目，支持跨Fork并发共享
@@ -678,12 +688,39 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 		addEntry("", r.fontCache[id])
 	}
 	localNames := slices.Sorted(maps.Keys(localResMap))
-	localPageRes := make([]*parsedRes, 0, len(localNames))
-	for _, cleanName := range localNames {
+	var exactFonts map[string]declaredFontMatch
+	var canonFonts map[string]declaredFontMatch
+	for order, cleanName := range localNames {
 		parsed := localResMap[cleanName]
-		localPageRes = append(localPageRes, parsed)
 		for _, id := range slices.Sorted(maps.Keys(parsed.fonts.exact)) {
-			addEntry(cleanName, parsed.fonts.exact[id])
+			font := parsed.fonts.exact[id]
+			addEntry(cleanName, font)
+			if font == nil {
+				continue
+			}
+			if exactFonts == nil {
+				exactFonts = make(map[string]declaredFontMatch)
+			}
+			if _, exists := exactFonts[id]; !exists {
+				exactFonts[id] = declaredFontMatch{order: order, font: font}
+			}
+			if key := editorResourceID(id); key != "" {
+				if _, exists := canonFonts[key]; !exists {
+					if exact, ok := parsed.fonts.exact[key]; ok && exact != nil {
+						if canonFonts == nil {
+							canonFonts = make(map[string]declaredFontMatch)
+						}
+						canonFonts[key] = declaredFontMatch{order: order, font: exact}
+					} else if !parsed.fonts.ambiguous[key] {
+						if canon, ok := parsed.fonts.canonical[key]; ok && canon != nil {
+							if canonFonts == nil {
+								canonFonts = make(map[string]declaredFontMatch)
+							}
+							canonFonts[key] = declaredFontMatch{order: order, font: canon}
+						}
+					}
+				}
+			}
 		}
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -692,7 +729,8 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 	if canShare && ctx.Err() == nil && (scanned || !r.forked) {
 		store.mu.Lock()
 		store.entries = slices.Clone(entries)
-		store.pageRes = localPageRes
+		store.exactFonts = exactFonts
+		store.canonFonts = canonFonts
 		store.ignoreCase = r.compatibility.IgnorePathCase
 		store.ready = true
 		store.mu.Unlock()
@@ -862,7 +900,7 @@ func (r *Reader) fontDefinition(id string) *Font {
 		}
 	}
 	if r.declaredFonts != nil && len(r.files) == 0 && len(r.memPages) == 0 {
-		if font := r.declaredFonts.findFont(id); font != nil {
+		if font := r.declaredFonts.findFont(id, r.compatibility.IgnorePathCase); font != nil {
 			return font
 		}
 	}

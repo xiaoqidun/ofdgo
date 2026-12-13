@@ -67,6 +67,37 @@ const svgBodySpillLimit = 2 << 20
 // svgEmbeddedImageDefLimit 限制单张内嵌图像进入顶部defs聚合的原始字节上限，超限时直接流式内联写出
 const svgEmbeddedImageDefLimit = 256 << 10
 
+// svgNonReusableTemplate 标记含渐变或底纹定义、不可按片段复用的模板页哨兵
+var svgNonReusableTemplate = &svgTemplateFragment{}
+
+// svgNonReusableStamp 标记含局部SVG定义、不可按片段复用的签章哨兵
+var svgNonReusableStamp = &svgStampFragment{}
+
+// svgBufioWriterPool、svgBase64BufPool、svgBytesBufPool与svgVisitorPool复用SVG输出与遍历对象
+var (
+	svgBufioWriterPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(io.Discard, 32<<10)
+		},
+	}
+	svgBase64BufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 64<<10)
+			return &buf
+		},
+	}
+	svgBytesBufPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	svgVisitorPool = sync.Pool{
+		New: func() any {
+			return &svgPageVisitor{}
+		},
+	}
+)
+
 // packed1BitImage 为支持1-bit打包位图零展开直读的隐式Interface
 type packed1BitImage interface {
 	Bounds() image.Rectangle
@@ -371,37 +402,6 @@ type PreviewOptions struct {
 	PathMerge           *SVGPathMergeOptions
 }
 
-// svgNonReusableTemplate 标记含渐变或底纹定义、不可按片段复用的模板页哨兵
-var svgNonReusableTemplate = &svgTemplateFragment{}
-
-// svgNonReusableStamp 标记含局部SVG定义、不可按片段复用的签章哨兵
-var svgNonReusableStamp = &svgStampFragment{}
-
-// svgBufioWriterPool、svgBase64BufPool、svgBytesBufPool与svgVisitorPool复用SVG输出与遍历对象
-var (
-	svgBufioWriterPool = sync.Pool{
-		New: func() any {
-			return bufio.NewWriterSize(io.Discard, 32<<10)
-		},
-	}
-	svgBase64BufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 64<<10)
-			return &buf
-		},
-	}
-	svgBytesBufPool = sync.Pool{
-		New: func() any {
-			return new(bytes.Buffer)
-		},
-	}
-	svgVisitorPool = sync.Pool{
-		New: func() any {
-			return &svgPageVisitor{}
-		},
-	}
-)
-
 // acquireSVGBytesBuf 从对象池借用字节缓冲区
 // 返回: *bytes.Buffer 已重置的缓冲区
 func acquireSVGBytesBuf() *bytes.Buffer {
@@ -692,7 +692,7 @@ func RenderStampToSVG(ctx context.Context, stamp Stamp, writer io.Writer, option
 
 // RenderToSVGWithFonts 渲染为SVG并返回页面引用的字体资源，不在SVG中嵌入字体
 // 入参: page 页面内容, writer 输出流
-// 返回: []SVGFont 字体资源，可按Name复用并按Weight、Style注册，error 错误信息
+// 返回: []SVGFont 字体资源，可按Name复用并按Weight、Style注册, error 错误信息
 func (r *Renderer) RenderToSVGWithFonts(page *PageContent, writer io.Writer) ([]SVGFont, error) {
 	return r.RenderToSVGWithFontsContext(context.Background(), page, writer)
 }
@@ -1623,8 +1623,9 @@ func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error
 			v.err = err
 			return err
 		}
+		v.checkSpill()
 	}
-	return nil
+	return v.err
 }
 
 // DrawObject 将单个叶子图形对象渲染为SVG元素
@@ -1863,9 +1864,6 @@ func (v *svgPageVisitor) appendStampFragment(frag *svgStampFragment, x, y float6
 // 返回: error 渲染或写入错误
 func (v *svgPageVisitor) renderStampDirect(stamp Stamp, grouped bool) error {
 	if stamp.Type == "ofd" {
-		if !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) || (stamp.Clip != nil && (!rasterPositive(stamp.Clip.W) || !rasterPositive(stamp.Clip.H))) {
-			return nil
-		}
 		var opts []ReaderOption
 		if runtime := v.renderer.runtime(); runtime != nil {
 			opts = append(opts, WithRuntime(runtime))
@@ -1975,7 +1973,7 @@ func (v *svgPageVisitor) renderStampDirect(stamp Stamp, grouped bool) error {
 	}
 	img = wrapEncodedImage(img)
 	bounds := img.Bounds()
-	if bounds.Empty() || !rasterPositive(stamp.Box.W) || !rasterPositive(stamp.Box.H) {
+	if bounds.Empty() {
 		return nil
 	}
 	var clip *GeometryPath
@@ -3799,6 +3797,9 @@ func isAxisAlignedMatrix(m Matrix) bool {
 // 返回: svgImageIndexKey 索引键, bool 是否具备稳定只读归档索引键
 func (v *svgPageVisitor) buildImageIndexKey(object ImageObject, alpha *int, matrix Matrix) (svgImageIndexKey, bool) {
 	if v.renderer == nil || v.renderer.reader == nil {
+		return svgImageIndexKey{}, false
+	}
+	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) {
 		return svgImageIndexKey{}, false
 	}
 	resPath := v.renderer.resolveImageObjectPath(object)

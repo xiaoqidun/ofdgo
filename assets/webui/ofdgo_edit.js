@@ -296,11 +296,12 @@ export class RichTextSession {
 			const layout = { ...this.model.layout, ...this.model.paragraphs?.[index] };
 			const align = layout.align || this.model.layout.align || "left";
 			const distribute = align === "distributed" && !SUPPORTS_INTER_CHARACTER;
-			let key = `${align}|${layout.lineHeight || 0}|${layout.letterSpacing || 0}|${layout.leftIndent || 0}|${layout.rightIndent || 0}|${layout.firstLineIndent || 0}|${layout.wrap ? 1 : 0}|${distribute ? cachedInputWidth : ""}`;
+			let baseKey = `${align}|${layout.lineHeight || 0}|${layout.letterSpacing || 0}|${layout.leftIndent || 0}|${layout.rightIndent || 0}|${layout.firstLineIndent || 0}|${layout.wrap ? 1 : 0}`;
 			for (const part of parts) {
 				const f = part.format;
-				key += `\x01${part.text}\x02${f.font}|${f.size}|${f.color}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.underline ? 1 : 0}|${f.strikeout ? 1 : 0}|${f.shadow ? 1 : 0}|${f.background || ""}|${this.faces.get(f.font)?.family || ""}`;
+				baseKey += `\x01${part.text}\x02${f.font}|${f.size}|${f.color}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.underline ? 1 : 0}|${f.strikeout ? 1 : 0}|${f.shadow ? 1 : 0}|${f.background || ""}|${this.faces.get(f.font)?.family || ""}`;
 			}
+			const key = distribute ? `${baseKey}|${cachedInputWidth}` : baseKey;
 			let paragraph = (!autoWidth || !distribute) && previous[index]?.key === key && previous[index].node.parentNode === input ? previous[index].node : null;
 			if (!paragraph) {
 				paragraph = document.createElement("div");
@@ -322,7 +323,7 @@ export class RichTextSession {
 					lineHeight: layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal", letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`, textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`,
 					textAlignLast: !distribute && align === "distributed" ? "justify" : "auto", textJustify: align === "distributed" ? "inter-character" : "auto" });
 			}
-			if (distribute && (autoWidth || previous[index]?.node !== paragraph)) distributed.push({ paragraph, key });
+			if (distribute && (autoWidth || previous[index]?.node !== paragraph)) distributed.push({ paragraph, key: baseKey });
 			if (input.childNodes[index] !== paragraph) input.insertBefore(paragraph, input.childNodes[index] || null);
 			return { key, node: paragraph };
 		});
@@ -565,6 +566,15 @@ export class CanvasEditor {
 			if (!current) return;
 			if (this.input) this.selectAfterText(current);
 			else this.select(current);
+		});
+		viewer.addEventListener("focusout", (event) => {
+			const target = event.target;
+			if (!target?.classList?.contains("edit-object")) return;
+			const current = this.nodes.get(target);
+			if (!current) return;
+			queueMicrotask(() => {
+				if (current.node === target) this.syncItemDOM(current);
+			});
 		});
 		viewer.addEventListener("contextmenu", event => {
 			if (!this.enabled || this.input || this.options.busy()) return;
@@ -2315,9 +2325,7 @@ export class CanvasEditor {
 	}
 
 	moveErase(event, drag) {
-		if (drag.erase === "erase-region" || drag.erase === "erase-redact") { this.moveShape(event, drag); return; }
-		this.enqueueErase(event, drag);
-		this.flushErase(drag, true);
+		this.moveShape(event, drag);
 	}
 
 	activeParent(index, items = this.items()) {
@@ -4040,7 +4048,10 @@ function textOffsetInInput(input, targetNode, targetOffset) {
 	while ((node = walker.nextNode())) {
 		if (stopChild && node === stopChild) break;
 		if (enteredTarget && !targetNode.contains(node)) break;
-		if (node.nodeName === "BR" && node.dataset?.textWrap) continue;
+		if (node.nodeName === "BR" && node.dataset?.textWrap) {
+			if (node === targetNode) break;
+			continue;
+		}
 		const parent = node.parentNode;
 		const previous = prevByParent.get(parent);
 		const block = node.nodeName === "DIV" || node.nodeName === "P";

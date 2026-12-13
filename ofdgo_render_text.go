@@ -458,9 +458,19 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 			}
 			items = append(items, gfxgo.GlyphItem{GID: uint32(gid), X: x, Y: y})
 			if needText || allInsideBoundary {
-				shape, err := sfnt.GlyphBounds(gid, size)
-				if err != nil {
-					return directGlyphRun{}, false, err
+				var shape Box
+				if needText {
+					var err error
+					shape, err = sfnt.GlyphBounds(gid, size)
+					if err != nil {
+						return directGlyphRun{}, false, err
+					}
+				} else {
+					var ok bool
+					shape, ok = sfnt.cachedGlyphBounds(gid, size)
+					if !ok {
+						allInsideBoundary = false
+					}
 				}
 				hasShape := shape != (Box{})
 				transform := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d, e: x, f: y}

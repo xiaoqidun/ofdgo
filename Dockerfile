@@ -11,4 +11,4 @@ WORKDIR /usr/src/app
 COPY main ./main
 
 # 启动命令
-ENTRYPOINT [ "/usr/src/app/main","-listen",":80"]
+ENTRYPOINT ["/usr/src/app/main", "-listen", ":80"]

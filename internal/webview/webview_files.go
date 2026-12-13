@@ -1165,6 +1165,10 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 			_ = s.releaseEntry(entry)
 			return nil, 0, nil, err
 		}
+		if !info.Mode().IsRegular() {
+			_ = s.releaseEntry(entry)
+			return nil, 0, nil, os.ErrInvalid
+		}
 		var once sync.Once
 		var closeErr error
 		return file, info.Size(), func() error {
@@ -1182,6 +1186,10 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 	if err != nil {
 		_ = file.Close()
 		return nil, 0, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, 0, nil, os.ErrInvalid
 	}
 	return file, info.Size(), file.Close, nil
 }

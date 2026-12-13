@@ -675,6 +675,34 @@ func CopyToNRGBA(ctx context.Context, dst *image.NRGBA, src image.Image) error {
 	return ctx.Err()
 }
 
+// CopyPackedBitmapRowToNRGBA 将JBIG2压缩位图的单行像素展开为8位NRGBA字节行
+// 入参: dst 目标NRGBA行缓冲, src 压缩位图, bounds 裁剪边界, sy 源纵坐标, w 行宽
+func CopyPackedBitmapRowToNRGBA(dst []byte, src *jbig2.PackedBitmap, bounds image.Rectangle, sy, w int) {
+	if src == nil {
+		clear(dst[:w*4])
+		return
+	}
+	rb := src.Row(sy)
+	if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
+		for x := range w {
+			v := src.GrayAt(bounds.Min.X+x, sy).Y
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+		}
+		return
+	}
+	for x := range w {
+		sx := bounds.Min.X + x
+		bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+		v := -bit
+		if src.Inverted {
+			v = bit - 1
+		}
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+	}
+}
+
 // CopyRowToNRGBA 将源图像第y行(相对Bounds.Min.Y)批量写入非预乘RGBA字节行缓冲
 // 入参: dst 目标行缓冲(长度至少为w*4), src 源图像, y 相对行号
 func CopyRowToNRGBA(dst []byte, src image.Image, y int) {
@@ -718,49 +746,9 @@ func CopyRowToNRGBA(dst []byte, src image.Image, y int) {
 			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
 		}
 	case *jbig2.PackedBitmap:
-		if s == nil {
-			clear(dst[:w*4])
-			return
-		}
-		rb := s.Row(sy)
-		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
-			for x := range w {
-				v := s.GrayAt(bounds.Min.X+x, sy).Y
-				di := x * 4
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-			}
-			return
-		}
-		for x := range w {
-			sx := bounds.Min.X + x
-			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
-			v := -bit
-			if s.Inverted {
-				v = bit - 1
-			}
-			di := x * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-		}
+		CopyPackedBitmapRowToNRGBA(dst, s, bounds, sy, w)
 	case jbig2.PackedBitmap:
-		rb := s.Row(sy)
-		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
-			for x := range w {
-				v := s.GrayAt(bounds.Min.X+x, sy).Y
-				di := x * 4
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-			}
-			return
-		}
-		for x := range w {
-			sx := bounds.Min.X + x
-			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
-			v := -bit
-			if s.Inverted {
-				v = bit - 1
-			}
-			di := x * 4
-			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-		}
+		CopyPackedBitmapRowToNRGBA(dst, &s, bounds, sy, w)
 	case *image.YCbCr:
 		yOff := s.YOffset(bounds.Min.X, sy)
 		yRow := s.Y[yOff : yOff+w]
@@ -1421,6 +1409,97 @@ func fillPaletteNRGBALUT(lut *[256]color.NRGBA, palette color.Palette) {
 	}
 }
 
+// transparentEdgeColorNRGBA 直读NRGBA底层Pix查找3x3邻域最大不透明度颜色
+// 入参: img NRGBA源图, bounds 源边界, x X坐标, y Y坐标
+// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
+func transparentEdgeColorNRGBA(img *image.NRGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
+	best, alpha := 0, uint8(0)
+	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
+	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
+scan:
+	for ny := top; ny < bottom; ny++ {
+		offset := (ny-bounds.Min.Y)*img.Stride + (left-bounds.Min.X)*4
+		for nx := left; nx < right; nx++ {
+			if (nx != x || ny != y) && img.Pix[offset+3] > alpha {
+				best, alpha = offset, img.Pix[offset+3]
+				if alpha == 255 {
+					break scan
+				}
+			}
+			offset += 4
+		}
+	}
+	if alpha == 0 {
+		return color.NRGBA{}, false
+	}
+	return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
+}
+
+// transparentEdgeColorRGBA 直读RGBA底层Pix查找3x3邻域最大不透明度并反预乘返回补边色
+// 入参: img RGBA源图, bounds 源边界, x X坐标, y Y坐标
+// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
+func transparentEdgeColorRGBA(img *image.RGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
+	best, alpha := 0, uint8(0)
+	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
+	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
+scan:
+	for ny := top; ny < bottom; ny++ {
+		offset := (ny-bounds.Min.Y)*img.Stride + (left-bounds.Min.X)*4
+		for nx := left; nx < right; nx++ {
+			if (nx != x || ny != y) && img.Pix[offset+3] > alpha {
+				best, alpha = offset, img.Pix[offset+3]
+				if alpha == 255 {
+					break scan
+				}
+			}
+			offset += 4
+		}
+	}
+	if alpha == 0 {
+		return color.NRGBA{}, false
+	}
+	if alpha == 255 {
+		return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
+	}
+	da := uint32(alpha)
+	return color.NRGBA{
+		R: uint8((min(uint32(img.Pix[best]), da) * 0xffff / da) >> 8),
+		G: uint8((min(uint32(img.Pix[best+1]), da) * 0xffff / da) >> 8),
+		B: uint8((min(uint32(img.Pix[best+2]), da) * 0xffff / da) >> 8),
+		A: 1,
+	}, true
+}
+
+// transparentEdgeColorPaletted 直读Paletted底层Pix和预展开LUT查找3x3邻域补边色
+// 入参: img 调色板源图, lut 预展开调色板LUT, bounds 源边界, x X坐标, y Y坐标
+// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
+func transparentEdgeColorPaletted(img *image.Paletted, lut *[256]color.NRGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
+	var best color.NRGBA
+	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
+	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
+scan:
+	for ny := top; ny < bottom; ny++ {
+		offset := (ny-bounds.Min.Y)*img.Stride + (left - bounds.Min.X)
+		for nx := left; nx < right; nx++ {
+			if nx != x || ny != y {
+				c := lut[img.Pix[offset]]
+				if c.A > best.A {
+					best = c
+					if best.A == 255 {
+						break scan
+					}
+				}
+			}
+			offset++
+		}
+	}
+	if best.A == 0 {
+		return color.NRGBA{}, false
+	}
+	best.A = 1
+	return best, true
+}
+
 // newTransparentEdgeImage 构造带预缓存源边界与直读快路的透明补边图像包装
 // 入参: source 源图像, rect 补边后边界
 // 返回: *transparentEdgeImage 补边图像
@@ -1659,97 +1738,6 @@ func (s *transparentEdgeImage) CopyToNRGBA(ctx context.Context, dst *image.NRGBA
 		rowLast[i] = 1
 	}
 	return ctx.Err()
-}
-
-// transparentEdgeColorNRGBA 直读NRGBA底层Pix查找3x3邻域最大不透明度颜色
-// 入参: img NRGBA源图, bounds 源边界, x X坐标, y Y坐标
-// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
-func transparentEdgeColorNRGBA(img *image.NRGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
-	best, alpha := 0, uint8(0)
-	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
-	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
-scan:
-	for ny := top; ny < bottom; ny++ {
-		offset := (ny-bounds.Min.Y)*img.Stride + (left-bounds.Min.X)*4
-		for nx := left; nx < right; nx++ {
-			if (nx != x || ny != y) && img.Pix[offset+3] > alpha {
-				best, alpha = offset, img.Pix[offset+3]
-				if alpha == 255 {
-					break scan
-				}
-			}
-			offset += 4
-		}
-	}
-	if alpha == 0 {
-		return color.NRGBA{}, false
-	}
-	return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
-}
-
-// transparentEdgeColorRGBA 直读RGBA底层Pix查找3x3邻域最大不透明度并反预乘返回补边色
-// 入参: img RGBA源图, bounds 源边界, x X坐标, y Y坐标
-// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
-func transparentEdgeColorRGBA(img *image.RGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
-	best, alpha := 0, uint8(0)
-	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
-	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
-scan:
-	for ny := top; ny < bottom; ny++ {
-		offset := (ny-bounds.Min.Y)*img.Stride + (left-bounds.Min.X)*4
-		for nx := left; nx < right; nx++ {
-			if (nx != x || ny != y) && img.Pix[offset+3] > alpha {
-				best, alpha = offset, img.Pix[offset+3]
-				if alpha == 255 {
-					break scan
-				}
-			}
-			offset += 4
-		}
-	}
-	if alpha == 0 {
-		return color.NRGBA{}, false
-	}
-	if alpha == 255 {
-		return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
-	}
-	da := uint32(alpha)
-	return color.NRGBA{
-		R: uint8((min(uint32(img.Pix[best]), da) * 0xffff / da) >> 8),
-		G: uint8((min(uint32(img.Pix[best+1]), da) * 0xffff / da) >> 8),
-		B: uint8((min(uint32(img.Pix[best+2]), da) * 0xffff / da) >> 8),
-		A: 1,
-	}, true
-}
-
-// transparentEdgeColorPaletted 直读Paletted底层Pix和预展开LUT查找3x3邻域补边色
-// 入参: img 调色板源图, lut 预展开调色板LUT, bounds 源边界, x X坐标, y Y坐标
-// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
-func transparentEdgeColorPaletted(img *image.Paletted, lut *[256]color.NRGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
-	var best color.NRGBA
-	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
-	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
-scan:
-	for ny := top; ny < bottom; ny++ {
-		offset := (ny-bounds.Min.Y)*img.Stride + (left - bounds.Min.X)
-		for nx := left; nx < right; nx++ {
-			if nx != x || ny != y {
-				c := lut[img.Pix[offset]]
-				if c.A > best.A {
-					best = c
-					if best.A == 255 {
-						break scan
-					}
-				}
-			}
-			offset++
-		}
-	}
-	if best.A == 0 {
-		return color.NRGBA{}, false
-	}
-	best.A = 1
-	return best, true
 }
 
 // At 返回非预乘像素颜色

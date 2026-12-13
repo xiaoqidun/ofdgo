@@ -21,6 +21,7 @@ import (
 	"image"
 	"io/fs"
 	"maps"
+	"os"
 	"reflect"
 	"slices"
 
@@ -325,6 +326,89 @@ func sameInheritFontFS(left, right []fs.FS) bool {
 		}
 	}
 	return true
+}
+
+// sameUnindexedReaderSource 判断两个无归档标识的阅读器是否共享同一底层来源
+// 入参: left 原阅读器, right 新阅读器
+// 返回: bool 是否同源
+func sameUnindexedReaderSource(left, right *Reader) bool {
+	if left.zip != right.zip || left.encryptedSource() != right.encryptedSource() || left.path != right.path {
+		return false
+	}
+	if left.sourceFile == nil && right.sourceFile == nil {
+		return true
+	}
+	return left.sourceFile != nil && right.sourceFile != nil && os.SameFile(left.sourceFile, right.sourceFile)
+}
+
+// mergeGraphicObjectAlpha 合并图形对象透明度
+// 入参: obj 图形对象, alpha 父级透明度
+// 返回: GraphicObject 合并后的图形对象
+func mergeGraphicObjectAlpha(obj GraphicObject, alpha *int) GraphicObject {
+	if alpha == nil {
+		return obj
+	}
+	switch obj.Type {
+	case "TextObject":
+		if obj.TextObject != nil {
+			copied := *obj.TextObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.TextObject = &copied
+		}
+	case "PathObject":
+		if obj.PathObject != nil {
+			copied := *obj.PathObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.PathObject = &copied
+		}
+	case "ImageObject":
+		if obj.ImageObject != nil {
+			copied := *obj.ImageObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.ImageObject = &copied
+		}
+	case "CompositeObject":
+		if obj.CompositeObject != nil {
+			copied := *obj.CompositeObject
+			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
+			obj.CompositeObject = &copied
+		}
+	}
+	return obj
+}
+
+// mergeDrawParam 合并绘制参数属性
+// 入参: base 基础绘制参数, dp 覆盖绘制参数
+// 返回: *DrawParam 合并后的绘制参数
+func mergeDrawParam(base DrawParam, dp *DrawParam) *DrawParam {
+	if dp.LineWidth > 0 || dp.LineWidthSet {
+		base.LineWidth = dp.LineWidth
+		base.LineWidthSet = dp.LineWidthSet
+	}
+	if dp.Join != "" {
+		base.Join = dp.Join
+	}
+	if dp.Cap != "" {
+		base.Cap = dp.Cap
+	}
+	if dp.DashPattern != "" || dp.DashPatternSet {
+		base.DashPattern = dp.DashPattern
+		base.DashPatternSet = dp.DashPatternSet
+	}
+	if dp.DashOffset != nil {
+		base.DashOffset = dp.DashOffset
+	}
+	if dp.MiterLimit > 0 || dp.MiterLimitSet {
+		base.MiterLimit = dp.MiterLimit
+		base.MiterLimitSet = dp.MiterLimitSet
+	}
+	if dp.FillColor != nil {
+		base.FillColor = dp.FillColor
+	}
+	if dp.StrokeColor != nil {
+		base.StrokeColor = dp.StrokeColor
+	}
+	return &base
 }
 
 // Reader 返回当前渲染器绑定的阅读器实例
@@ -659,7 +743,7 @@ func (r *Renderer) RebindReader(reader *Reader) {
 }
 
 // RebindReaderIncremental 为同源同Runtime增量快照重绑阅读器，清除页面作用域与陈旧模板页并保留跨页派生缓存
-// 调用方须保证新旧快照隶属同一文档与同一Runtime且未原地篡改旧路径只读资源，跨Runtime或不同非零归档将退化为完全重绑，含内存覆写时自动重建imageCache
+// 调用方须保证新旧快照隶属同一文档与同一Runtime且未原地篡改旧路径只读资源，跨Runtime、归档标识不一致或不同来源将退化为完全重绑，含新旧内存覆写时自动重建imageCache并清理共享底纹缓存
 // 入参: reader 新的阅读器快照
 func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	if r == nil || reader == nil {
@@ -675,7 +759,7 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	}
 	prevArchiveID := prev.effectiveArchiveID()
 	newArchiveID := reader.effectiveArchiveID()
-	if prevArchiveID != 0 && newArchiveID != 0 && prevArchiveID != newArchiveID {
+	if prevArchiveID != newArchiveID || (prevArchiveID == 0 && !sameUnindexedReaderSource(prev, reader)) {
 		r.RebindReader(reader)
 		return
 	}
@@ -697,8 +781,12 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
 	r.preparedFonts = make(map[string]*PreparedFont)
 	r.preparedNativeFonts = make(map[string]*PreparedFont)
-	if r.imageCache == nil || len(reader.files) > 0 {
+	hasOverrides := len(prev.files) > 0 || len(reader.files) > 0
+	if r.imageCache == nil || hasOverrides {
 		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
+	}
+	if hasOverrides && r.sharedBackendStates != nil {
+		delete(r.sharedBackendStates, gfxSharedPatternCacheKey{})
 	}
 	if r.fontSourcesCache == nil {
 		r.fontSourcesCache = newFontSourceCache(reader.runtime)
@@ -1041,76 +1129,6 @@ func (r *Renderer) templateOrder(ref Template) int {
 		kind = "Background"
 	}
 	return layerOrder(kind)
-}
-
-// mergeGraphicObjectAlpha 合并图形对象透明度
-// 入参: obj 图形对象, alpha 父级透明度
-// 返回: GraphicObject 合并后的图形对象
-func mergeGraphicObjectAlpha(obj GraphicObject, alpha *int) GraphicObject {
-	if alpha == nil {
-		return obj
-	}
-	switch obj.Type {
-	case "TextObject":
-		if obj.TextObject != nil {
-			copied := *obj.TextObject
-			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
-			obj.TextObject = &copied
-		}
-	case "PathObject":
-		if obj.PathObject != nil {
-			copied := *obj.PathObject
-			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
-			obj.PathObject = &copied
-		}
-	case "ImageObject":
-		if obj.ImageObject != nil {
-			copied := *obj.ImageObject
-			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
-			obj.ImageObject = &copied
-		}
-	case "CompositeObject":
-		if obj.CompositeObject != nil {
-			copied := *obj.CompositeObject
-			copied.Alpha = mergeAlpha(copied.Alpha, alpha)
-			obj.CompositeObject = &copied
-		}
-	}
-	return obj
-}
-
-// mergeDrawParam 合并绘制参数属性
-// 入参: base 基础绘制参数, dp 覆盖绘制参数
-// 返回: *DrawParam 合并后的绘制参数
-func mergeDrawParam(base DrawParam, dp *DrawParam) *DrawParam {
-	if dp.LineWidth > 0 || dp.LineWidthSet {
-		base.LineWidth = dp.LineWidth
-		base.LineWidthSet = dp.LineWidthSet
-	}
-	if dp.Join != "" {
-		base.Join = dp.Join
-	}
-	if dp.Cap != "" {
-		base.Cap = dp.Cap
-	}
-	if dp.DashPattern != "" || dp.DashPatternSet {
-		base.DashPattern = dp.DashPattern
-		base.DashPatternSet = dp.DashPatternSet
-	}
-	if dp.DashOffset != nil {
-		base.DashOffset = dp.DashOffset
-	}
-	if dp.MiterLimit > 0 || dp.MiterLimitSet {
-		base.MiterLimit = dp.MiterLimit
-		base.MiterLimitSet = dp.MiterLimitSet
-	}
-	if dp.FillColor != nil {
-		base.FillColor = dp.FillColor
-	}
-	if dp.StrokeColor != nil {
-		base.StrokeColor = dp.StrokeColor
-	}
-	return &base
 }
 
 // drawParamDefaults 合并绘制参数默认样式

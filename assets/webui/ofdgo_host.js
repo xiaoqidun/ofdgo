@@ -123,11 +123,14 @@ class BrowserScheduler {
 		const {worker, data, transfer} = task;
 		worker.requests.set(requestKey(worker, data), performance.now());
 		worker.operations.set(requestKey(worker, data), data);
-		try { worker.worker.postMessage(data, transfer); }
-		catch (error) {
+		try {
+			worker.worker.postMessage(data, transfer);
+			return true;
+		} catch (error) {
 			worker.requests.delete(requestKey(worker, data));
 			worker.operations.delete(requestKey(worker, data));
 			worker.receive({data:{engineID:data.engineID, id:data.id, ok:false, error:error.message}});
+			return false;
 		}
 	}
 
@@ -159,30 +162,157 @@ class BrowserScheduler {
 				if (this.memory + (64 << 20) <= this.budget) break;
 				if (!worker.requests.size) worker.reclaim?.();
 			}
-			this.queue.sort((a, b) => this.priority(a) - this.priority(b) || a.order - b.order);
-			const isOrderBlocked = candidate => {
-				const readOnly = READ_ONLY_OPERATIONS.has(candidate.data.name);
-				return this.queue.some(previous => previous.worker === candidate.worker && previous.data.engineID === candidate.data.engineID && previous.order < candidate.order && (!readOnly || !READ_ONLY_OPERATIONS.has(previous.data.name)));
-			};
-			for (let i = 0; i < this.queue.length;) {
+			const pending = [];
+			for (let i = 0; i < this.queue.length; i++) {
 				const task = this.queue[i];
-				if (task.worker.closed) { this.queue.splice(i, 1); continue; }
-				if (isOrderBlocked(task)) { i++; continue; }
-				const busy = [...task.worker.operations.values()].some(data => data.engineID === task.data.engineID && data.name !== "ofdgoSaveSnapshot");
-				const snapshot = task.data.name === "ofdgoSaveSnapshot" && [...task.worker.operations.values()].some(data => data.engineID === task.data.engineID && data.name === "ofdgoSaveSnapshot");
+				if (!task.worker.closed) pending.push(task);
+			}
+			if (!pending.length) {
+				this.queue.length = 0;
+				return;
+			}
+			const taskPriorities = new Map();
+			for (let i = 0; i < pending.length; i++) {
+				const task = pending[i];
+				taskPriorities.set(task, this.priority(task));
+			}
+			pending.sort((a, b) => taskPriorities.get(a) - taskPriorities.get(b) || a.order - b.order);
+			const workerStats = new Map();
+			const workerHighActive = new Map();
+			let activeCount = 0;
+			let foregroundActiveCount = 0;
+			const getEngineStat = (worker, engineID, create = false) => {
+				let engines = workerStats.get(worker);
+				if (!engines) {
+					if (!create) return null;
+					engines = new Map();
+					workerStats.set(worker, engines);
+				}
+				let stat = engines.get(engineID);
+				if (!stat && create) {
+					stat = { total: 0, nonSnapshot: 0, snapshot: 0 };
+					engines.set(engineID, stat);
+				}
+				return stat;
+			};
+			for (const worker of this.workers) {
+				if (!worker.operations.size) continue;
+				for (const data of worker.operations.values()) {
+					const stat = getEngineStat(worker, data.engineID, true);
+					if (stat.total === 0) activeCount++;
+					stat.total++;
+					if (data.name === "ofdgoSaveSnapshot") {
+						stat.snapshot++;
+					} else {
+						stat.nonSnapshot++;
+						if (this.owner(worker, data)?.foreground !== false && operationPriority(data) <= 3) {
+							if (!worker.batch) foregroundActiveCount++;
+							if (worker.shared) workerHighActive.set(worker, (workerHighActive.get(worker) || 0) + 1);
+						}
+					}
+				}
+			}
+			const groupsByWorker = new Map();
+			const groups = [];
+			const getGroup = (worker, engineID) => {
+				let byEngine = groupsByWorker.get(worker);
+				if (!byEngine) {
+					byEngine = new Map();
+					groupsByWorker.set(worker, byEngine);
+				}
+				let group = byEngine.get(engineID);
+				if (!group) {
+					group = { anyOrders: [], anyHead: 0, writeOrders: [], writeHead: 0, highWriteOrders: [], highWriteHead: 0, highReadOrders: [], highReadHead: 0, removed: new Set(), hasUnblockedHighFg: false };
+					byEngine.set(engineID, group);
+					groups.push(group);
+				}
+				return group;
+			};
+			const taskMeta = new Map();
+			for (let i = 0; i < pending.length; i++) {
+				const task = pending[i];
+				const readOnly = READ_ONLY_OPERATIONS.has(task.data.name);
 				const taskPrio = operationPriority(task.data);
-				const active = this.active();
-				const interactive = task.worker.primary && this.owner(task.worker, task.data)?.foreground === true && taskPrio <= 3;
-				const foregroundActive = [...this.workers].some(worker => [...worker.operations.values()].some(data => data.name !== "ofdgoSaveSnapshot" && !worker.batch && this.owner(worker, data)?.foreground !== false && operationPriority(data) <= 3));
-				const blockedByHighOnShared = task.worker.shared && taskPrio >= 6 && (
-					[...task.worker.operations.values()].some(data => data.name !== "ofdgoSaveSnapshot" && this.owner(task.worker, data)?.foreground !== false && operationPriority(data) <= 3)
-					|| this.queue.some(other => other !== task && !other.worker.closed && !other.worker.batch && this.owner(other.worker, other.data)?.foreground !== false && operationPriority(other.data) <= 3 && !isOrderBlocked(other))
-				);
-				const continuing = task.worker.primary && [...task.worker.operations.values()].some(data => data.engineID === task.data.engineID);
-				const available = continuing || active < this.limit || interactive && !foregroundActive && active < this.limit + 1;
-				if (busy || snapshot || blockedByHighOnShared || !available || !task.worker.primary && active && this.memory + (64 << 20) > this.budget) { i++; continue; }
-				this.queue.splice(i, 1);
-				this.send(task);
+				const owner = this.owner(task.worker, task.data);
+				const group = getGroup(task.worker, task.data.engineID);
+				group.anyOrders.push(task.order);
+				if (!readOnly) group.writeOrders.push(task.order);
+				if (!task.worker.batch && owner?.foreground !== false && taskPrio <= 3) {
+					if (readOnly) group.highReadOrders.push(task.order);
+					else group.highWriteOrders.push(task.order);
+				}
+				taskMeta.set(task, { readOnly, taskPrio, owner, group });
+			}
+			const minOrder = (orders, group, headKey) => {
+				while (group[headKey] < orders.length && group.removed.has(orders[group[headKey]])) group[headKey]++;
+				return group[headKey] < orders.length ? orders[group[headKey]] : Infinity;
+			};
+			const groupHasUnblockedHighFg = group => {
+				const minAny = minOrder(group.anyOrders, group, "anyHead");
+				const minWrite = minOrder(group.writeOrders, group, "writeHead");
+				const minHighWrite = minOrder(group.highWriteOrders, group, "highWriteHead");
+				const minHighRead = minOrder(group.highReadOrders, group, "highReadHead");
+				return minHighWrite < Infinity && minHighWrite === minAny || minHighRead < minWrite;
+			};
+			let unblockedHighFgCount = 0;
+			for (let i = 0; i < groups.length; i++) {
+				const group = groups[i];
+				group.anyOrders.sort((a, b) => a - b);
+				group.writeOrders.sort((a, b) => a - b);
+				group.highWriteOrders.sort((a, b) => a - b);
+				group.highReadOrders.sort((a, b) => a - b);
+				group.hasUnblockedHighFg = groupHasUnblockedHighFg(group);
+				if (group.hasUnblockedHighFg) unblockedHighFgCount++;
+			}
+			const memoryBudgetExceeded = this.memory + (64 << 20) > this.budget;
+			const remaining = [];
+			this.queue = [];
+			try {
+				for (let i = 0; i < pending.length; i++) {
+					const task = pending[i];
+					const { readOnly, taskPrio, owner, group } = taskMeta.get(task);
+					if (task.worker.closed) {
+						group.removed.add(task.order);
+						const nextUnblocked = groupHasUnblockedHighFg(group);
+						if (nextUnblocked !== group.hasUnblockedHighFg) {
+							unblockedHighFgCount += nextUnblocked ? 1 : -1;
+							group.hasUnblockedHighFg = nextUnblocked;
+						}
+						continue;
+					}
+					const blockedOrder = readOnly ? minOrder(group.writeOrders, group, "writeHead") : minOrder(group.anyOrders, group, "anyHead");
+					if (blockedOrder < task.order) { remaining.push(task); continue; }
+					const stat = getEngineStat(task.worker, task.data.engineID, false);
+					const busy = Boolean(stat && stat.nonSnapshot > 0);
+					const snapshot = task.data.name === "ofdgoSaveSnapshot" && Boolean(stat && stat.snapshot > 0);
+					const interactive = task.worker.primary && owner?.foreground === true && taskPrio <= 3;
+					const blockedByHighOnShared = task.worker.shared && taskPrio >= 6 && ((workerHighActive.get(task.worker) || 0) > 0 || unblockedHighFgCount > 0);
+					const continuing = task.worker.primary && Boolean(stat && stat.total > 0);
+					const available = continuing || activeCount < this.limit || interactive && foregroundActiveCount === 0 && activeCount < this.limit + 1;
+					if (busy || snapshot || blockedByHighOnShared || !available || !task.worker.primary && activeCount && memoryBudgetExceeded) { remaining.push(task); continue; }
+					group.removed.add(task.order);
+					const nextUnblocked = groupHasUnblockedHighFg(group);
+					if (nextUnblocked !== group.hasUnblockedHighFg) {
+						unblockedHighFgCount += nextUnblocked ? 1 : -1;
+						group.hasUnblockedHighFg = nextUnblocked;
+					}
+					if (this.send(task)) {
+						const nextStat = getEngineStat(task.worker, task.data.engineID, true);
+						if (nextStat.total === 0) activeCount++;
+						nextStat.total++;
+						if (task.data.name === "ofdgoSaveSnapshot") {
+							nextStat.snapshot++;
+						} else {
+							nextStat.nonSnapshot++;
+							if (owner?.foreground !== false && taskPrio <= 3) {
+								if (!task.worker.batch) foregroundActiveCount++;
+								if (task.worker.shared) workerHighActive.set(task.worker, (workerHighActive.get(task.worker) || 0) + 1);
+							}
+						}
+					}
+				}
+			} finally {
+				this.queue = this.queue.length ? remaining.concat(this.queue) : remaining;
 			}
 		} finally { this.draining = false; }
 	}

@@ -2050,19 +2050,27 @@ func (r *Reader) forkMutableState(next *Reader) {
 	if r.annotIndexLoaded {
 		next.annotationFiles = r.annotationFiles
 		next.pageAnnotFiles = r.pageAnnotFiles
-		if r.doc != nil && r.doc.Annotations == "" && len(r.annots) > 0 {
-			next.annots = maps.Clone(r.annots)
-			next.pageAnnotsLoaded = maps.Clone(r.pageAnnotsLoaded)
-		} else {
+		if r.doc != nil && r.doc.Annotations != "" && len(r.files) == 0 && len(r.memPages) == 0 && len(r.annots) == 0 {
 			next.annots = nil
 			next.pageAnnotsLoaded = nil
+		} else {
+			if len(r.annots) > 0 {
+				next.annots = cloneEditorMap(r.annots)
+			} else {
+				next.annots = nil
+			}
+			if len(r.pageAnnotsLoaded) > 0 {
+				next.pageAnnotsLoaded = maps.Clone(r.pageAnnotsLoaded)
+			} else {
+				next.pageAnnotsLoaded = nil
+			}
 		}
 	} else {
 		next.annotationFiles = nil
 		next.pageAnnotFiles = nil
 		next.pageAnnotsLoaded = nil
 		if len(r.annots) > 0 {
-			next.annots = maps.Clone(r.annots)
+			next.annots = cloneEditorMap(r.annots)
 		} else {
 			next.annots = nil
 		}
@@ -3649,6 +3657,32 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 			r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 		}
 		maxCacheData := min(maxPageContentCacheXMLBytes, max(0, (r.pageContents.limit-4096)/4))
+		loadCached := func(key pageContentKey, loader func(typed bool) (PageContent, int, error)) (PageContent, error) {
+			var parsed PageContent
+			var loadErr error
+			if !clone {
+				typedKey := key
+				typedKey.typed = true
+				if cached, ok := r.pageContents.get(typedKey); ok {
+					parsed = cached
+				} else {
+					parsed, loadErr = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+						return loader(false)
+					})
+				}
+			} else {
+				parsed, loadErr = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+					return loader(true)
+				})
+			}
+			if loadErr != nil {
+				return PageContent{}, loadErr
+			}
+			if clone {
+				return clonePageContentWithTyped(ctx, parsed)
+			}
+			return parsed, nil
+		}
 		if r.zip != nil && r.archiveID != 0 && !inFiles {
 			zf, ok := r.packageFile(resolvedPath)
 			if !ok {
@@ -3662,43 +3696,16 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				content, err = decodePageContent(ctx, data, textOnly, clone)
 				release()
 			} else {
-				var parsed PageContent
 				key := pageContentKey{archiveID: r.archiveID, path: resolvedPath, textOnly: textOnly, typed: clone}
-				if !clone {
-					if cached, ok := r.pageContents.get(pageContentKey{archiveID: r.archiveID, path: resolvedPath, textOnly: textOnly, typed: true}); ok {
-						parsed = cached
-					} else {
-						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-							data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
-							if readErr != nil {
-								return PageContent{}, 0, readErr
-							}
-							defer release()
-							decoded, decErr := decodePageContent(ctx, data, textOnly, false)
-							return decoded, len(data)*4 + 4096, decErr
-						})
+				content, err = loadCached(key, func(typed bool) (PageContent, int, error) {
+					data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
+					if readErr != nil {
+						return PageContent{}, 0, readErr
 					}
-				} else {
-					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-						data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
-						if readErr != nil {
-							return PageContent{}, 0, readErr
-						}
-						defer release()
-						decoded, decErr := decodePageContent(ctx, data, textOnly, true)
-						return decoded, len(data)*4 + 4096, decErr
-					})
-				}
-				if err == nil {
-					if clone {
-						content, err = clonePageContentWithTyped(ctx, parsed)
-						if err != nil {
-							return nil, err
-						}
-					} else {
-						content = parsed
-					}
-				}
+					defer release()
+					decoded, decErr := decodePageContent(ctx, data, textOnly, typed)
+					return decoded, len(data)*4 + 4096, decErr
+				})
 			}
 		} else if !inFiles && r.encryptedSource() != nil {
 			eid := r.effectiveArchiveID()
@@ -3713,9 +3720,8 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				content, err = decodePageContent(ctx, data, textOnly, clone)
 				release()
 			} else {
-				var parsed PageContent
 				key := pageContentKey{archiveID: eid, path: resolvedPath, textOnly: textOnly, typed: clone}
-				loadEnc := func(typed bool) (PageContent, int, error) {
+				content, err = loadCached(key, func(typed bool) (PageContent, int, error) {
 					data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
 					if readErr != nil {
 						return PageContent{}, 0, readErr
@@ -3729,32 +3735,12 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 						return decoded, r.pageContents.limit + 1, nil
 					}
 					return decoded, len(data)*4 + 4096, nil
-				}
-				if !clone {
-					if cached, ok := r.pageContents.get(pageContentKey{archiveID: eid, path: resolvedPath, textOnly: textOnly, typed: true}); ok {
-						parsed = cached
-					} else {
-						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) { return loadEnc(false) })
-					}
-				} else {
-					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) { return loadEnc(true) })
-				}
-				if err == nil {
-					if clone {
-						content, err = clonePageContentWithTyped(ctx, parsed)
-						if err != nil {
-							return nil, err
-						}
-					} else {
-						content = parsed
-					}
-				}
+				})
 			}
 		} else if inFiles {
 			if len(fileData) > maxCacheData {
 				content, err = decodePageContent(ctx, fileData, textOnly, clone)
 			} else {
-				var parsed PageContent
 				key := pageContentKey{
 					archiveID:   r.effectiveArchiveID(),
 					memOverride: true,
@@ -3763,33 +3749,10 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 					textOnly:    textOnly,
 					typed:       clone,
 				}
-				if !clone {
-					typedKey := key
-					typedKey.typed = true
-					if cached, ok := r.pageContents.get(typedKey); ok {
-						parsed = cached
-					} else {
-						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-							decoded, decErr := decodePageContent(ctx, fileData, textOnly, false)
-							return decoded, len(fileData)*4 + 4096, decErr
-						})
-					}
-				} else {
-					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-						decoded, decErr := decodePageContent(ctx, fileData, textOnly, true)
-						return decoded, len(fileData)*4 + 4096, decErr
-					})
-				}
-				if err == nil {
-					if clone {
-						content, err = clonePageContentWithTyped(ctx, parsed)
-						if err != nil {
-							return nil, err
-						}
-					} else {
-						content = parsed
-					}
-				}
+				content, err = loadCached(key, func(typed bool) (PageContent, int, error) {
+					decoded, decErr := decodePageContent(ctx, fileData, textOnly, typed)
+					return decoded, len(fileData)*4 + 4096, decErr
+				})
 			}
 		} else {
 			data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)

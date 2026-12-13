@@ -633,6 +633,30 @@ func (f sfntFontMetrics) GlyphOutline(glyph uint16, size float64) (GeometryPath,
 	return path.path, nil
 }
 
+// cachedGlyphBounds 仅从无锁原子边界缓存读取已计算的字形边界，未命中时不触发轮廓解析
+// 入参: glyph 字形编号, size 字号，单位为毫米
+// 返回: Box 字形边界, bool 是否命中缓存
+func (f sfntFontMetrics) cachedGlyphBounds(glyph uint16, size float64) (Box, bool) {
+	if !rasterPositive(size) || glyph >= f.NumGlyphs() {
+		return Box{}, false
+	}
+	block := f.bounds.blocks[glyph>>8].Load()
+	if block == nil {
+		return Box{}, false
+	}
+	slot := &block[glyph&0xFF]
+	switch slot.state.Load() {
+	case 1:
+		scale := size / float64(f.UnitsPerEm())
+		b := slot.box
+		return Box{X: b.X * scale, Y: b.Y * scale, W: b.W * scale, H: b.H * scale}, true
+	case 2:
+		return Box{}, true
+	default:
+		return Box{}, false
+	}
+}
+
 // GlyphBounds 返回字形轮廓的精确边界，按无量纲数组索引缓存消除锁争用与满表清空
 // 入参: glyph 字形编号, size 字号，单位为毫米
 // 返回: Box 字形边界, error 字形解析错误
@@ -640,18 +664,11 @@ func (f sfntFontMetrics) GlyphBounds(glyph uint16, size float64) (Box, error) {
 	if !rasterPositive(size) || glyph >= f.NumGlyphs() {
 		return Box{}, fmt.Errorf("invalid glyph or size")
 	}
+	if cached, ok := f.cachedGlyphBounds(glyph, size); ok {
+		return cached, nil
+	}
 	scale := size / float64(f.UnitsPerEm())
 	bi, si := glyph>>8, glyph&0xFF
-	if block := f.bounds.blocks[bi].Load(); block != nil {
-		slot := &block[si]
-		switch slot.state.Load() {
-		case 1:
-			b := slot.box
-			return Box{X: b.X * scale, Y: b.Y * scale, W: b.W * scale, H: b.H * scale}, nil
-		case 2:
-			return Box{}, nil
-		}
-	}
 	var unitBox Box
 	empty, err := f.outlines.EmptyGlyph(glyph)
 	if err != nil {

@@ -628,7 +628,11 @@ func (r *Reader) pageAnnotationsContext(ctx context.Context, pageID string) ([]A
 		r.annots = make(map[string][]Annotation)
 	}
 	if len(loaded) > 0 {
-		r.annots[resolvedID] = append(r.annots[resolvedID], loaded...)
+		if existing := r.annots[resolvedID]; len(existing) == 0 {
+			r.annots[resolvedID] = loaded
+		} else {
+			r.annots[resolvedID] = slices.Concat(existing, loaded)
+		}
 		if r.annotCanon != nil {
 			if canon := editorResourceID(resolvedID); canon != "" {
 				if prev, exists := r.annotCanon[canon]; !exists || resolvedID < prev {
