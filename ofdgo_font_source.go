@@ -28,7 +28,9 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -134,12 +136,27 @@ type sharedFontSourceIndex struct {
 	names       map[int][]string
 }
 
+// embeddedFontKey 按归档标识与规范化包内路径跨页及跨Fork共享内嵌字体只读数据与摘要
+type embeddedFontKey struct {
+	archiveID uint64
+	path      string
+}
+
+// embeddedFontData 保存内嵌字体原始字节、内容摘要、字面信息及集合标记
+type embeddedFontData struct {
+	data         []byte
+	digest       [32]byte
+	faces        []*FontFace
+	isCollection bool
+}
+
 // fontSourceCache 保存字体候选及独立字体数据，按字节预算淘汰，不包含绘图库对象
 type fontSourceCache struct {
 	shared       *sharedFontSourceIndex
 	data         *renderCache[fontSourceKey, fontSourceData]
 	collections  *renderCache[fontSourceKey, []byte]
 	resolved     *renderCache[fontSourceKey, fontSourceResolved]
+	embedded     *renderCache[embeddedFontKey, embeddedFontData]
 	fallback     ResolvedFont
 	fallbackRead bool
 }
@@ -315,6 +332,7 @@ func newFontSourceCache(runtime *Runtime) *fontSourceCache {
 		data:        newRenderCache[fontSourceKey, fontSourceData](runtime, 64<<20),
 		collections: newRenderCache[fontSourceKey, []byte](runtime, 64<<20),
 		resolved:    newRenderCache[fontSourceKey, fontSourceResolved](runtime, 64<<20),
+		embedded:    newRenderCache[embeddedFontKey, embeddedFontData](runtime, 64<<20),
 	}
 }
 
@@ -467,7 +485,25 @@ func (s *sharedFontSourceIndex) setNames(index int, names []string) {
 // child 复用相同来源的文件索引、候选与数据，回退状态保持独立
 // 返回: *fontSourceCache 独立文档缓存
 func (c *fontSourceCache) child() *fontSourceCache {
-	return &fontSourceCache{shared: c.shared, data: c.data, collections: c.collections, resolved: c.resolved}
+	return &fontSourceCache{shared: c.shared, data: c.data, collections: c.collections, resolved: c.resolved, embedded: c.embedded}
+}
+
+// isFontCollectionPath 判断字体文件名是否带有集合字体扩展名
+// 入参: name 字体文件路径
+// 返回: bool 是否为TTC或OTC集合路径
+func isFontCollectionPath(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	return ext == ".ttc" || ext == ".otc"
+}
+
+// readRawFontSource 按字体来源键直接读取原始字体字节
+// 入参: key 规范字体缓存键
+// 返回: []byte 原始字节, error 读取错误
+func (r *Renderer) readRawFontSource(key fontSourceKey) ([]byte, error) {
+	if key.kind == fontSourceFS {
+		return fs.ReadFile(r.fontFS[key.index], key.name)
+	}
+	return os.ReadFile(key.name)
 }
 
 // fontSourceCacheKey 计算外部字体来源的规范缓存键
@@ -504,61 +540,151 @@ func (r *Renderer) readFontSourceKey(key fontSourceKey) ([]byte, error) {
 	return data, err
 }
 
-// readFontSourceKeyWithDigest 按规范缓存键读取独立字体、规范符号映射并复用只读内容摘要
+// readFontSourceKeyWithDigest 按规范缓存键并发去重读取独立字体、解包TTC并复用只读内容摘要
 // 入参: key 规范字体缓存键
 // 返回: []byte 字体数据, [32]byte 内容摘要, error 读取或集合错误
 func (r *Renderer) readFontSourceKeyWithDigest(key fontSourceKey) ([]byte, [32]byte, error) {
 	if cached, ok := r.fontSourcesCache.data.get(key); ok {
 		return cached.data, cached.digest, cached.err
 	}
-	var procKey processFontKey
-	useProcCache := false
-	if key.kind == fontSourceFile {
-		if info, err := os.Stat(key.name); err == nil && info.Mode().IsRegular() {
-			procKey = processFontKey{path: filepath.Clean(key.name), size: info.Size(), modTime: info.ModTime().UnixNano(), face: key.face}
-			useProcCache = true
-			if cached, digest, ok := getProcessFontCache(procKey); ok {
-				r.fontSourcesCache.data.put(key, fontSourceData{data: cached, digest: digest}, len(cached)+256)
-				return cached, digest, nil
-			}
-		}
-	}
-	fileKey := key
-	fileKey.face = 0
 	ctx := r.pageContext
 	if ctx == nil {
 		ctx = r.outputContext()
 	}
-	data, err := r.fontSourcesCache.collections.load(ctx, fileKey, func() ([]byte, int, error) {
-		var raw []byte
+	loaded, err := r.fontSourcesCache.data.load(ctx, key, func() (fontSourceData, int, error) {
+		var procKey processFontKey
+		useProcCache := false
+		if key.kind == fontSourceFile {
+			if info, statErr := os.Stat(key.name); statErr == nil && info.Mode().IsRegular() {
+				procKey = processFontKey{path: filepath.Clean(key.name), size: info.Size(), modTime: info.ModTime().UnixNano(), face: key.face}
+				useProcCache = true
+				if cached, digest, ok := getProcessFontCache(procKey); ok {
+					return fontSourceData{data: cached, digest: digest}, len(cached) + 256, nil
+				}
+			}
+		}
+		var data []byte
 		var readErr error
-		if key.kind == fontSourceFS {
-			raw, readErr = fs.ReadFile(r.fontFS[key.index], key.name)
+		if key.face > 0 || isFontCollectionPath(key.name) {
+			fileKey := key
+			fileKey.face = 0
+			data, readErr = r.fontSourcesCache.collections.load(ctx, fileKey, func() ([]byte, int, error) {
+				raw, rawErr := r.readRawFontSource(key)
+				if rawErr != nil {
+					return nil, 0, rawErr
+				}
+				return raw, len(raw) + 256, nil
+			})
 		} else {
-			raw, readErr = os.ReadFile(key.name)
+			data, readErr = r.readRawFontSource(key)
+			if readErr == nil && bytes.HasPrefix(data, []byte("ttcf")) {
+				fileKey := key
+				fileKey.face = 0
+				r.fontSourcesCache.collections.put(fileKey, data, len(data)+256)
+			}
 		}
-		if readErr != nil {
-			return nil, 0, readErr
+		if readErr == nil && bytes.HasPrefix(data, []byte("ttcf")) {
+			data, readErr = extractCollectionFontCached(data, key.face)
 		}
-		return raw, len(raw) + 256, nil
+		if readErr == nil {
+			data, _, readErr = basefont.SymbolProgram(ctx, data, "")
+		}
+		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+			return fontSourceData{}, 0, readErr
+		}
+		var digest [32]byte
+		if readErr == nil && len(data) > 0 {
+			digest = sha256.Sum256(data)
+			if useProcCache {
+				putProcessFontCache(procKey, data, digest)
+			}
+		}
+		return fontSourceData{data: data, digest: digest, err: readErr}, len(data) + 256, nil
 	})
-	if err == nil && bytes.HasPrefix(data, []byte("ttcf")) {
-		data, err = extractCollectionFontCached(data, key.face)
+	if err != nil {
+		return nil, [32]byte{}, err
 	}
-	if err == nil {
-		data, _, err = basefont.SymbolProgram(ctx, data, "")
+	return loaded.data, loaded.digest, loaded.err
+}
+
+// resolveEmbeddedFontCached 按归档标识与规范化包内路径跨页及跨Fork共享内嵌字体字节、摘要与字面信息
+// 入参: ctx 取消Context, definition 字体定义
+// 返回: []byte 只读字体字节, [32]byte 内容摘要, *FontFace 独立字面副本, error 读取或集合错误
+func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Font) ([]byte, [32]byte, *FontFace, error) {
+	actualPath := r.reader.resolvePackagePath(r.reader.ResPath(definition.FontFile))
+	archiveID := r.reader.effectiveArchiveID()
+	_, inFiles := r.reader.files[actualPath]
+	if !inFiles && archiveID != 0 && r.fontSourcesCache != nil && r.fontSourcesCache.embedded != nil {
+		entry, err := r.fontSourcesCache.embedded.load(ctx, embeddedFontKey{archiveID: archiveID, path: actualPath}, func() (embeddedFontData, int, error) {
+			raw, readErr := r.reader.readFileViewContext(ctx, actualPath)
+			if readErr != nil {
+				return embeddedFontData{}, 0, readErr
+			}
+			isCollection := bytes.HasPrefix(raw, []byte("ttcf"))
+			var digest [32]byte
+			if !isCollection && len(raw) > 0 {
+				digest = sha256.Sum256(raw)
+			}
+			var faces []*FontFace
+			if decoded, decErr := decodeFontContainer(raw); decErr == nil {
+				if count, countErr := basefont.FileCount(decoded); countErr == nil {
+					faces = make([]*FontFace, count)
+					for index := range faces {
+						if tables, tblErr := basefont.FileTables(decoded, index); tblErr == nil {
+							info := FontFace(basefont.TableFaceInfo(tables, index, 0xffff, 0xffff))
+							faces[index] = &info
+						}
+					}
+				}
+			}
+			return embeddedFontData{data: raw, digest: digest, faces: faces, isCollection: isCollection}, len(raw) + 256, nil
+		})
+		if err != nil {
+			return nil, [32]byte{}, nil, err
+		}
+		data := entry.data
+		digest := entry.digest
+		if entry.isCollection {
+			index := basefont.CollectionIndex(data, []string{definition.FontName, definition.FamilyName}, definition.Bold, definition.Italic)
+			extracted, extErr := extractCollectionFontCached(data, index)
+			if extErr != nil {
+				return nil, [32]byte{}, nil, extErr
+			}
+			data = extracted
+			if len(data) > 0 {
+				digest = sha256.Sum256(data)
+			}
+		}
+		var face *FontFace
+		if len(entry.faces) > 0 {
+			names := make([][]string, len(entry.faces))
+			for idx, f := range entry.faces {
+				if f != nil {
+					names[idx] = f.Names
+				}
+			}
+			idx := basefont.NameIndex(names, []string{definition.FontName, definition.FamilyName}, definition.Bold, definition.Italic)
+			if entry.faces[idx] != nil {
+				copied := *entry.faces[idx]
+				copied.Names = slices.Clone(copied.Names)
+				face = &copied
+			}
+		}
+		return data, digest, face, nil
+	}
+	data, err := r.reader.readFontData(definition, true)
+	if err != nil {
+		return nil, [32]byte{}, nil, err
+	}
+	face, err := r.reader.embeddedFontFace(*definition)
+	if err != nil {
+		return nil, [32]byte{}, nil, err
 	}
 	var digest [32]byte
-	if err == nil && len(data) > 0 {
+	if len(data) > 0 {
 		digest = sha256.Sum256(data)
-		if useProcCache {
-			putProcessFontCache(procKey, data, digest)
-		}
 	}
-	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		r.fontSourcesCache.data.put(key, fontSourceData{data: data, digest: digest, err: err}, len(data)+256)
-	}
-	return data, digest, err
+	return data, digest, face, nil
 }
 
 // fontSourceMatch 匹配可被当前字体后端解析的来源
@@ -595,9 +721,13 @@ func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definitio
 // 入参: backend 字体后端, id 字体ID, exact 是否禁止无关回退
 // 返回: ResolvedFont 字体及来源, error 解析错误
 func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool) (ResolvedFont, error) {
+	ctx := r.pageContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	definition := r.fontDefinition(id)
 	if definition == nil && r.reader != nil && !r.reader.fontResourcesRead && r.reader.ofd != nil {
-		if _, err := r.reader.Fonts(); err != nil {
+		if _, err := r.reader.FontsContext(ctx); err != nil {
 			return ResolvedFont{}, err
 		}
 		definition = r.fontDefinition(id)
@@ -606,24 +736,18 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 		definition = &Font{ID: id}
 	}
 	if definition.FontFile != "" {
+		data, digest, face, err := r.resolveEmbeddedFontCached(ctx, definition)
+		if err != nil {
+			return ResolvedFont{}, err
+		}
 		if r.textContentOnly && r.fontMetrics != nil {
-			if data, err := r.reader.readFontData(definition, true); err == nil {
-				if units, asc, desc, gap, probeErr := basefont.ReadFontVerticalMetricsAt(bytes.NewReader(data), int64(len(data)), 0); probeErr == nil {
-					digest := lightMetricsDigest(units, asc, desc, gap)
-					r.fontMetrics.put(digest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
-					return ResolvedFont{Data: lightMetricsSentinel, Source: path.Base(definition.FontFile), Exact: true, digest: digest}, nil
-				}
+			if units, asc, desc, gap, probeErr := basefont.ReadFontVerticalMetricsAt(bytes.NewReader(data), int64(len(data)), 0); probeErr == nil {
+				lightDigest := lightMetricsDigest(units, asc, desc, gap)
+				r.fontMetrics.put(lightDigest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
+				return ResolvedFont{Data: lightMetricsSentinel, Source: path.Base(definition.FontFile), Exact: true, digest: lightDigest}, nil
 			}
 		}
-		data, err := r.reader.readFontData(definition, true)
-		if err != nil {
-			return ResolvedFont{}, err
-		}
-		face, err := r.reader.embeddedFontFace(*definition)
-		if err != nil {
-			return ResolvedFont{}, err
-		}
-		return ResolvedFont{Data: data, Source: path.Base(definition.FontFile), Face: face, Exact: true}, nil
+		return ResolvedFont{Data: data, Source: path.Base(definition.FontFile), Face: face, Exact: true, digest: digest}, nil
 	}
 	if r.textContentOnly && !exact && r.fontMetrics != nil {
 		if std, ok := basefont.LookupStandard14([]string{definition.FontName, definition.FamilyName}, definition.Bold, definition.Italic); ok {
@@ -634,9 +758,9 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 		}
 	}
 	if _, ok := backend.(SFNTBackend); ok {
-		ctx := r.pageContext
-		if ctx == nil {
-			ctx = r.outputContext()
+		loadCtx := r.pageContext
+		if loadCtx == nil {
+			loadCtx = r.outputContext()
 		}
 		for _, source := range r.fontSources(id, definition) {
 			if exact && !source.exact {
@@ -651,7 +775,7 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 			if !ok {
 				continue
 			}
-			resolved, err := r.fontSourcesCache.resolved.load(ctx, key, func() (fontSourceResolved, int, error) {
+			resolved, err := r.fontSourcesCache.resolved.load(loadCtx, key, func() (fontSourceResolved, int, error) {
 				data, digest, err := r.readFontSourceKeyWithDigest(key)
 				if err != nil {
 					return fontSourceResolved{}, 0, err
@@ -664,10 +788,11 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 				if err != nil {
 					return fontSourceResolved{}, 0, fontFaceResolveError{err: err}
 				}
+				cost := len(written) + 512
 				if r.fontMetrics != nil {
-					r.fontMetrics.put(digest, metrics, len(written)+512)
+					r.fontMetrics.put(digest, metrics, cost)
 				}
-				return fontSourceResolved{data: written, digest: digest, face: face}, len(written) + 256, nil
+				return fontSourceResolved{data: written, digest: digest, face: face}, cost, nil
 			})
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

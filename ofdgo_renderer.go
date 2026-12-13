@@ -58,7 +58,6 @@ type Renderer struct {
 	imageCache            *renderCache[string, image.Image]
 	fontDirs              []string
 	fontFS                []fs.FS
-	decodeImages          bool
 	pageText              *PageText
 	pageContext           context.Context
 	textOnly              bool
@@ -187,6 +186,101 @@ func layerOrder(kind string) int {
 		return 2
 	}
 	return 1
+}
+
+// sameMapPointer 判断两个映射是否指向同一底层哈希表或均为空，用于写时复制避免修改共享只读表
+// 入参: a 左侧映射, b 右侧映射
+// 返回: bool 是否为同一底层映射
+func sameMapPointer[M ~map[K]V, K comparable, V any](a, b M) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
+// newForkedRenderer 轻量构造派生渲染器并直接复用父渲染器的线程安全缓存，免去无谓新建与丢弃
+// 入参: src 源渲染器, reader 独立子阅读器, shareImage 是否共享图像缓存
+// 返回: *Renderer 轻量派生渲染器
+func newForkedRenderer(src *Renderer, reader *Reader, shareImage bool) *Renderer {
+	return newDerivedRenderer(src, reader, shareImage, true)
+}
+
+// newDerivedRenderer 构造派生或子渲染器，按需浅拷贝或直接共享sharedBackendStates避免冗余分配
+// 入参: src 源渲染器, reader 子阅读器, shareImage 是否共享图像缓存, cloneSharedStates 是否浅拷贝共享后端状态映射
+// 返回: *Renderer 派生渲染器
+func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedStates bool) *Renderer {
+	if reader.runtime == nil {
+		reader.runtime, _ = NewRuntime(RuntimeOptions{})
+	}
+	rt := reader.runtime
+	imgCache := src.imageCache
+	if !shareImage || imgCache == nil {
+		imgCache = newRenderCache[string, image.Image](rt, imageCacheLimit)
+	}
+	prepCache := src.fontPreparations
+	if prepCache == nil {
+		prepCache = newRenderCache[preparedFontCacheKey, PreparedFont](rt, 64<<20)
+	}
+	metricsCache := src.fontMetrics
+	if metricsCache == nil {
+		metricsCache = newRenderCache[[32]byte, FontMetrics](rt, 64<<20)
+	}
+	outlinesCache := src.glyphOutlines
+	if outlinesCache == nil {
+		outlinesCache = newRenderCache[glyphOutlineKey, GeometryPath](rt, 16<<20)
+	}
+	var sourcesCache *fontSourceCache
+	if src.fontSourcesCache != nil {
+		sourcesCache = src.fontSourcesCache.child()
+	} else {
+		sourcesCache = newFontSourceCache(rt)
+	}
+	tplCache := make(map[string]*PageContent, len(src.templatePageCache))
+	if shareImage {
+		maps.Copy(tplCache, src.templatePageCache)
+	}
+	var sharedStates map[any]any
+	if cloneSharedStates {
+		sharedStates = make(map[any]any, len(src.sharedBackendStates))
+		maps.Copy(sharedStates, src.sharedBackendStates)
+	} else {
+		sharedStates = src.sharedBackendStates
+	}
+	next := &Renderer{
+		reader:                reader,
+		dpi:                   src.dpi,
+		compression:           src.compression,
+		renderAnnotations:     src.renderAnnotations,
+		drawParams:            reader.drawParamCache,
+		compositeGraphicUnits: reader.compositeGraphicUnitCache,
+		templatePageCache:     tplCache,
+		imageCache:            imgCache,
+		fontDirs:              slices.Clone(src.fontDirs),
+		fontFS:                slices.Clone(src.fontFS),
+		printing:              src.printing,
+		printContents:         src.printContents,
+		svgPathMerge:          src.svgPathMerge.normalize(),
+		backends:              src.backends,
+		rasterDisabled:        src.rasterDisabled,
+		backendStates:         make(map[any]any),
+		sharedBackendStates:   sharedStates,
+		resolvedFonts:         make(map[resolvedFontKey]resolvedFontResult),
+		preparedFonts:         make(map[string]*PreparedFont),
+		preparedNativeFonts:   make(map[string]*PreparedFont),
+		fontPreparations:      prepCache,
+		fontSourcesCache:      sourcesCache,
+		fontMetrics:           metricsCache,
+		glyphOutlines:         outlinesCache,
+		transparentBackground: src.transparentBackground,
+		compatibility:         src.compatibility,
+	}
+	if shareImage {
+		next.templatePages = src.sharedTemplateCache()
+	}
+	return next
 }
 
 // sameForker 安全比较两个后端候选是否为同一实例，支持不可比较类型避免Panic
@@ -365,6 +459,7 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 			data:        src.fontSourcesCache.data,
 			collections: src.fontSourcesCache.collections,
 			resolved:    resolved,
+			embedded:    src.fontSourcesCache.embedded,
 		}
 	}
 	if sameBackend(r.backends.SVG, src.backends.SVG) && src.sharedBackendStates != nil {
@@ -373,6 +468,14 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 				r.sharedBackendStates = make(map[any]any)
 			}
 			r.sharedBackendStates[svgResourceCacheKey{}] = cache
+		}
+		if isDefaultStampBackends(r.backends) && isDefaultStampBackends(src.backends) && sameFontsBackend && slices.Equal(r.fontDirs, src.fontDirs) && sameInheritFontFS(r.fontFS, src.fontFS) {
+			if cache, ok := src.sharedBackendStates[svgStampCacheKey{}].(*renderCache[svgStampKey, *svgStampFragment]); ok && cache != nil {
+				if r.sharedBackendStates == nil {
+					r.sharedBackendStates = make(map[any]any)
+				}
+				r.sharedBackendStates[svgStampCacheKey{}] = cache
+			}
 		}
 	}
 }
@@ -399,27 +502,20 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 		drawParams = r.scopedDrawParams
 		composites = r.scopedComposites
 	}
-	maps.Copy(reader.drawParamCache, drawParams)
-	maps.Copy(reader.compositeGraphicUnitCache, composites)
-	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithCompression(r.compression), WithRenderCompatibility(r.compatibility), WithTransparentBackground(r.transparentBackground), WithSVGPathMerge(r.svgPathMerge), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
-	next.ownsReader = true
-	next.rasterDisabled = r.rasterDisabled
-	next.decodeImages = r.decodeImages
-	next.printing = r.printing
-	next.printContents = r.printContents
-	next.imageCache = r.imageCache
-	next.templatePages = r.sharedTemplateCache()
-	maps.Copy(next.templatePageCache, r.templatePageCache)
-	next.fontPreparations = r.fontPreparations
-	next.fontMetrics = r.fontMetrics
-	next.glyphOutlines = r.glyphOutlines
-	if r.fontSourcesCache != nil && next.fontSourcesCache != nil {
-		next.fontSourcesCache.data = r.fontSourcesCache.data
-		next.fontSourcesCache.collections = r.fontSourcesCache.collections
-		next.fontSourcesCache.resolved = r.fontSourcesCache.resolved
-		next.fontSourcesCache.shared = r.fontSourcesCache.shared
+	if len(drawParams) > 0 && !sameMapPointer(reader.drawParamCache, drawParams) {
+		merged := make(map[string]*DrawParam, len(reader.drawParamCache)+len(drawParams))
+		maps.Copy(merged, reader.drawParamCache)
+		maps.Copy(merged, drawParams)
+		reader.drawParamCache = merged
 	}
-	maps.Copy(next.sharedBackendStates, r.sharedBackendStates)
+	if len(composites) > 0 && !sameMapPointer(reader.compositeGraphicUnitCache, composites) {
+		merged := make(map[string]*CompositeGraphicUnit, len(reader.compositeGraphicUnitCache)+len(composites))
+		maps.Copy(merged, reader.compositeGraphicUnitCache)
+		maps.Copy(merged, composites)
+		reader.compositeGraphicUnitCache = merged
+	}
+	next := newForkedRenderer(r, reader, true)
+	next.ownsReader = true
 	var seenForkers []any
 	for _, candidate := range []any{r.backends.FontResources, r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.XPS} {
 		if candidate == nil {
@@ -494,6 +590,7 @@ func (r *Renderer) ClearCache() {
 		r.fontSourcesCache.data.clear()
 		r.fontSourcesCache.collections.clear()
 		r.fontSourcesCache.resolved.clear()
+		r.fontSourcesCache.embedded.clear()
 	}
 	r.fontPreparations.clear()
 	r.fontMetrics.clear()
@@ -559,6 +656,62 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.renderRGBA = nil
 	r.pngEncoder = nil
 	r.resetFontCache()
+}
+
+// RebindReaderIncremental 为同源同Runtime增量快照重绑阅读器，清除页面作用域与陈旧模板页并保留跨页派生缓存
+// 调用方须保证新旧快照隶属同一文档与同一Runtime且未原地篡改旧路径只读资源，跨Runtime或不同非零归档将退化为完全重绑，含内存覆写时自动重建imageCache
+// 入参: reader 新的阅读器快照
+func (r *Renderer) RebindReaderIncremental(reader *Reader) {
+	if r == nil || reader == nil {
+		return
+	}
+	prev := r.reader
+	if reader.runtime == nil {
+		reader.runtime, _ = NewRuntime(RuntimeOptions{})
+	}
+	if prev == nil || prev.runtime != reader.runtime {
+		r.RebindReader(reader)
+		return
+	}
+	prevArchiveID := prev.effectiveArchiveID()
+	newArchiveID := reader.effectiveArchiveID()
+	if prevArchiveID != 0 && newArchiveID != 0 && prevArchiveID != newArchiveID {
+		r.RebindReader(reader)
+		return
+	}
+	if r.ownsReader && prev != reader {
+		_ = prev.Close()
+		r.ownsReader = false
+	}
+	r.reader = reader
+	r.drawParams = reader.drawParamCache
+	r.compositeGraphicUnits = reader.compositeGraphicUnitCache
+	r.hasBaseScope = false
+	r.scopedDrawParams = nil
+	r.scopedComposites = nil
+	r.pageResources = nil
+	r.templatePageCache = make(map[string]*PageContent)
+	r.templatePages = nil
+	r.transparentEdges = nil
+	r.backendStates = make(map[any]any)
+	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
+	r.preparedFonts = make(map[string]*PreparedFont)
+	r.preparedNativeFonts = make(map[string]*PreparedFont)
+	if r.imageCache == nil || len(reader.files) > 0 {
+		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
+	}
+	if r.fontSourcesCache == nil {
+		r.fontSourcesCache = newFontSourceCache(reader.runtime)
+	}
+	if r.fontPreparations == nil {
+		r.fontPreparations = newRenderCache[preparedFontCacheKey, PreparedFont](reader.runtime, 64<<20)
+	}
+	if r.fontMetrics == nil {
+		r.fontMetrics = newRenderCache[[32]byte, FontMetrics](reader.runtime, 64<<20)
+	}
+	if r.glyphOutlines == nil {
+		r.glyphOutlines = newRenderCache[glyphOutlineKey, GeometryPath](reader.runtime, 16<<20)
+	}
 }
 
 // BindPageResources 解析并绑定指定页面的局部资源作用域，返回恢复闭包
@@ -787,33 +940,14 @@ func (r *Renderer) deviceLineWidth(width float64) float64 {
 // 入参: reader 子阅读器
 // 返回: *Renderer 子渲染器
 func (r *Renderer) childRenderer(reader *Reader) *Renderer {
-	opts := []RendererOption{
-		WithDPI(r.dpi),
-		WithAnnotations(r.renderAnnotations),
-		WithRenderCompatibility(r.compatibility),
-		WithSVGPathMerge(r.svgPathMerge),
-		WithRenderBackends(r.backends),
+	if reader == nil {
+		reader = &Reader{}
 	}
-	if len(r.fontDirs) > 0 {
-		opts = append(opts, WithFontDirs(r.fontDirs...))
-	}
-	if len(r.fontFS) > 0 {
-		opts = append(opts, WithFontFS(r.fontFS...))
-	}
-	renderer := NewRenderer(reader, opts...)
-	renderer.rasterDisabled = r.rasterDisabled
-	renderer.printing = r.printing
 	if r.sharedBackendStates == nil {
 		r.sharedBackendStates = make(map[any]any)
 	}
-	renderer.sharedBackendStates = r.sharedBackendStates
-	renderer.fontPreparations = r.fontPreparations
-	renderer.fontMetrics = r.fontMetrics
-	renderer.glyphOutlines = r.glyphOutlines
-	renderer.fontSourcesCache = r.fontSourcesCache.child()
-	renderer.decodeImages = r.decodeImages
+	renderer := newDerivedRenderer(r, reader, false, false)
 	renderer.pageContext = r.pageContext
-	renderer.transparentBackground = r.transparentBackground
 	return renderer
 }
 

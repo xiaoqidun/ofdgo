@@ -48,14 +48,15 @@ type inputMemReader struct {
 // 调用方应在阅读、编辑及转换结束后调用Close，借入的数据需在此期间保持不变
 // 借入的随机读取器应支持并发ReadAt，Close不会关闭调用方传入的读取器
 type Input struct {
-	mem    atomic.Pointer[inputMemReader]
-	mu     sync.RWMutex
-	reader io.ReaderAt
-	size   int64
-	path   string
-	file   *os.File
-	info   os.FileInfo
-	temp   bool
+	mem      atomic.Pointer[inputMemReader]
+	mu       sync.RWMutex
+	reader   io.ReaderAt
+	size     int64
+	path     string
+	file     *os.File
+	info     os.FileInfo
+	temp     bool
+	readPool *inputReadPool
 }
 
 // InputOptions 设置顺序输入的缓存及大小限制，单位为字节
@@ -111,6 +112,7 @@ func OpenFile(ctx context.Context, path string, options InputOptions) (*Input, e
 		input.Close()
 		return nil, err
 	}
+	input.initReadPool()
 	return input, nil
 }
 
@@ -448,7 +450,7 @@ func (s *Input) ReadAt(data []byte, offset int64) (int, error) {
 		s.mu.RUnlock()
 		return 0, os.ErrClosed
 	}
-	n, err := readBoundedAt(s.reader, s.size, data, offset)
+	n, err := s.readAtLocked(data, offset)
 	s.mu.RUnlock()
 	return n, err
 }
@@ -460,12 +462,13 @@ func (s *Input) Close() error {
 	defer s.mu.Unlock()
 	s.mem.Store(nil)
 	s.reader = nil
+	poolErr := s.closeReadPool()
 	if s.file == nil {
-		return nil
+		return poolErr
 	}
 	file := s.file
 	s.file = nil
-	err := file.Close()
+	err := errors.Join(poolErr, file.Close())
 	if s.temp {
 		err = errors.Join(err, os.Remove(file.Name()))
 	}
@@ -553,7 +556,7 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 		r.ensureArchiveLower()
 	}
 	if prev.IgnorePathCase != options.IgnorePathCase && r.memPages == nil {
-		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 		clear(r.pageHeaderCache)
 		if r.pageHeaders != nil {
 			r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
@@ -562,6 +565,9 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 			r.stampSealCache = newStampSealCache(r.runtime)
 		}
 		r.resFileCache = make(map[string]*parsedRes)
+		r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
+		r.declaredFonts = &declaredFontsStore{}
+		r.sigIndex = &signatureIndexStore{}
 		r.resourcesRead = make(map[string]bool)
 		r.fontResourcesRead = false
 		r.imageCatalog = nil

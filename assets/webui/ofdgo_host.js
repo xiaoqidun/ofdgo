@@ -2,6 +2,20 @@ import { setInputFiles } from "./ofdgo_util.js";
 
 const WRITE_CHUNK_BYTES = 4 * 1024 * 1024;
 const engineRuntimes = new Map();
+const utf8Decoder = new TextDecoder();
+const PAYLOAD_URL_FIELDS = [["textUrl", "text", false], ["annotationsUrl", "annotations", false], ["objectsUrl", "objects", true]];
+const SKIP_DECODE_FIELDS = new Set(["text", "runs", "searchMatches", "objects", "annotations", "links", "contours", "outlines", "structures", "glyphs", "positions", "points", "matrix", "boxes"]);
+const BACKGROUND_FONT_OPERATIONS = new Set([
+	"ofdgoFontFaces", "ofdgoFontPreferenceOrder", "ofdgoCheckTextFont", "ofdgoLoadSource",
+]);
+const LOW_READ_OPERATIONS = new Set([
+	"ofdgoPageText", "ofdgoPagesText", "ofdgoSearchPage", "ofdgoSearchPages",
+	"ofdgoDocumentInfo", "ofdgoAnnotationInfos", "ofdgoInvoices", "ofdgoInvoice",
+	"ofdgoResources", "ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets",
+	"ofdgoStructureObjects", "ofdgoStructureTargets", "ofdgoStructureXML",
+	"ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoPackageDocuments",
+	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoMatchFontFiles",
+]);
 const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDestinationView",
 	"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
@@ -10,7 +24,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
 	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 	"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
@@ -27,6 +41,46 @@ let engineSequence = 0;
 
 function replacesSourceSession(name, args) {
 	return SOURCE_REPLACE_OPERATIONS.has(name) || name === "ofdgoImportImages" && Number(args?.[2]) < 0;
+}
+
+function operationPriority(data) {
+	if (typeof data.priority === "number") return data.priority;
+	if (data.name === "ofdgoRenderPage") {
+		if (typeof data.args?.[7] === "number") return data.args[7];
+		return data.args?.[6] ? 5 : data.preload ? 4 : 2;
+	}
+	if (!READ_ONLY_OPERATIONS.has(data.name)) return data.background ? 8 : 0;
+	if (BACKGROUND_FONT_OPERATIONS.has(data.name)) {
+		if (data.name === "ofdgoLoadSource") return 9;
+		return data.background ? 8 : 7;
+	}
+	if (LOW_READ_OPERATIONS.has(data.name)) return data.background ? 7 : 6;
+	if (data.background) return 8;
+	if (data.preload) return 4;
+	return 2;
+}
+
+function unpackWASMMessage(message) {
+	const data = message?.data;
+	if (!data || typeof data !== "object") return;
+	if (ArrayBuffer.isView(data.__svgBytes)) {
+		data.svg = utf8Decoder.decode(data.__svgBytes);
+		delete data.__svgBytes;
+	}
+	const packed = data.__json;
+	if (packed && typeof packed === "object") {
+		for (const key in packed) {
+			if (!Object.prototype.hasOwnProperty.call(packed, key)) continue;
+			const raw = packed[key];
+			const text = ArrayBuffer.isView(raw) ? utf8Decoder.decode(raw) : typeof raw === "string" ? raw : "";
+			if (key === "text" || key === "annotations") {
+				data[key] = text;
+			} else {
+				data[key] = text ? JSON.parse(text) : (key === "objects" || key === "links" ? [] : null);
+			}
+		}
+		delete data.__json;
+	}
 }
 
 class BrowserScheduler {
@@ -53,15 +107,7 @@ class BrowserScheduler {
 
 	priority(task) {
 		const base = Number(task.worker.batch || this.owner(task.worker, task.data)?.foreground === false) * 10;
-		const data = task.data;
-		if (typeof data.priority === "number") return base + data.priority;
-		if (data.name === "ofdgoRenderPage") {
-			if (typeof data.args?.[7] === "number") return base + data.args[7];
-			return base + (data.args?.[6] ? 5 : data.preload ? 6 : 2);
-		}
-		if (data.background) return base + 7;
-		if (data.preload) return base + 6;
-		return base + 1;
+		return base + operationPriority(task.data);
 	}
 
 	submit(worker, data, transfer) {
@@ -94,7 +140,10 @@ class BrowserScheduler {
 		const operation = worker.operations.get(key), owner = this.owner(worker, data);
 		if (worker.primary && started !== undefined && data.ok && owner) {
 			if (operation?.name === "ofdgoOpen") owner.openTime = elapsed;
-			if (operation?.name === "ofdgoRenderPage") owner.pageTime = owner.pageTime ? owner.pageTime * 0.75 + elapsed * 0.25 : elapsed;
+			if (operation?.name === "ofdgoRenderPage") {
+				owner.pageCount = (owner.pageCount || 0) + 1;
+				owner.pageTime = owner.pageTime ? owner.pageTime * 0.65 + elapsed * 0.35 : elapsed;
+			}
 		}
 		worker.requests.delete(key);
 		worker.operations.delete(key);
@@ -111,19 +160,27 @@ class BrowserScheduler {
 				if (!worker.requests.size) worker.reclaim?.();
 			}
 			this.queue.sort((a, b) => this.priority(a) - this.priority(b) || a.order - b.order);
+			const isOrderBlocked = candidate => {
+				const readOnly = READ_ONLY_OPERATIONS.has(candidate.data.name);
+				return this.queue.some(previous => previous.worker === candidate.worker && previous.data.engineID === candidate.data.engineID && previous.order < candidate.order && (!readOnly || !READ_ONLY_OPERATIONS.has(previous.data.name)));
+			};
 			for (let i = 0; i < this.queue.length;) {
 				const task = this.queue[i];
 				if (task.worker.closed) { this.queue.splice(i, 1); continue; }
-				const taskReadOnly = READ_ONLY_OPERATIONS.has(task.data.name);
-				if (this.queue.some(previous => previous.worker === task.worker && previous.data.engineID === task.data.engineID && previous.order < task.order && (!taskReadOnly || !READ_ONLY_OPERATIONS.has(previous.data.name)))) { i++; continue; }
+				if (isOrderBlocked(task)) { i++; continue; }
 				const busy = [...task.worker.operations.values()].some(data => data.engineID === task.data.engineID && data.name !== "ofdgoSaveSnapshot");
 				const snapshot = task.data.name === "ofdgoSaveSnapshot" && [...task.worker.operations.values()].some(data => data.engineID === task.data.engineID && data.name === "ofdgoSaveSnapshot");
+				const taskPrio = operationPriority(task.data);
 				const active = this.active();
-				const interactive = task.worker.primary && this.owner(task.worker, task.data)?.foreground === true && !task.data.preload && !task.data.background;
-				const foregroundActive = [...this.workers].some(worker => [...worker.operations.values()].some(data => data.name !== "ofdgoSaveSnapshot" && worker.primary && this.owner(worker, data)?.foreground === true && !data.preload && !data.background));
+				const interactive = task.worker.primary && this.owner(task.worker, task.data)?.foreground === true && taskPrio <= 3;
+				const foregroundActive = [...this.workers].some(worker => [...worker.operations.values()].some(data => data.name !== "ofdgoSaveSnapshot" && !worker.batch && this.owner(worker, data)?.foreground !== false && operationPriority(data) <= 3));
+				const blockedByHighOnShared = task.worker.shared && taskPrio >= 6 && (
+					[...task.worker.operations.values()].some(data => data.name !== "ofdgoSaveSnapshot" && this.owner(task.worker, data)?.foreground !== false && operationPriority(data) <= 3)
+					|| this.queue.some(other => other !== task && !other.worker.closed && !other.worker.batch && this.owner(other.worker, other.data)?.foreground !== false && operationPriority(other.data) <= 3 && !isOrderBlocked(other))
+				);
 				const continuing = task.worker.primary && [...task.worker.operations.values()].some(data => data.engineID === task.data.engineID);
 				const available = continuing || active < this.limit || interactive && !foregroundActive && active < this.limit + 1;
-				if (busy || snapshot || !available || !task.worker.primary && active && this.memory + (64 << 20) > this.budget) { i++; continue; }
+				if (busy || snapshot || blockedByHighOnShared || !available || !task.worker.primary && active && this.memory + (64 << 20) > this.budget) { i++; continue; }
 				this.queue.splice(i, 1);
 				this.send(task);
 			}
@@ -186,6 +243,7 @@ class BrowserWorker {
 		engineScheduler.workers.add(this);
 		this.worker.onmessage = event => {
 			if (this.closed || event.data.type === "module") return;
+			if (!event.data.type && event.data.ok) unpackWASMMessage(event.data);
 			engineScheduler.complete(this, event.data);
 			if (event.data.type === "exit" && (!this.shared || !event.data.engineID)) this.terminate();
 			try { this.receive(event); }
@@ -390,6 +448,7 @@ class BrowserEngine {
 		this.parallelism = 1;
 		this.startupTime = 0;
 		this.primary.pageTime = 0;
+		this.primary.pageCount = 0;
 		for (const slot of this.slots) this.closeSlot(slot);
 	}
 
@@ -441,7 +500,7 @@ class BrowserEngine {
 				if (data.type === "font") {
 					const request = `${slot.worker.engineID}:${data.request}`;
 					this.fontRequests.set(request, {worker:slot.worker, request:data.request});
-					this.onmessage?.({data:{...data, id:slot.requestID, request}});
+					this.onmessage?.({data:{...data, id:slot.requestID, request, fromSlot:true}});
 					return;
 				}
 				if (data.type) return;
@@ -492,7 +551,12 @@ class BrowserEngine {
 		const pending = [...this.requests.values()].filter(slot => slot === null).length - Number(this.requests.has(data.id));
 		if (!preferred && pending <= 0) return null;
 		let slot = preferred || [...this.slots].filter(slot => !slot.busy).sort((a,b) => Math.abs(a.lastPage-data.args[0])-Math.abs(b.lastPage-data.args[0]))[0];
-		const worthwhile = (this.primary.pageTime || 0) * pending >= Math.max(50, this.startupTime || this.primary.openTime || 0);
+		const avgPageTime = this.primary.pageTime || 0;
+		const threshold = this.startupTime ? Math.min(350, Math.max(60, this.startupTime * 0.5)) : Math.min(240, Math.max(40, (this.primary.openTime || 120) * 0.25));
+		const prio = operationPriority(data);
+		const worthwhile = avgPageTime * Math.max(pending, 1) >= threshold
+			|| prio <= 3 && pending >= 1 && (avgPageTime >= 25 || (this.primary.pageCount || 0) >= 2 && avgPageTime >= 15)
+			|| pending >= 2 && avgPageTime >= 15;
 		if (!slot && worthwhile && this.foreground && !this.pagesPaused && this.slots.size < this.parallelism - 1
 			&& engineScheduler.memory + Math.max(128 << 20, this.memory) <= this.budget) slot = this.createSlot(this.source);
 		return slot;
@@ -756,7 +820,6 @@ class NativeHost {
 			return await file.arrayBuffer(signal);
 		} finally {
 			this.resources?.unregister(file);
-			await this.call("release", {file:file.nativeFile}).catch(() => {});
 			if (acquired) {
 				if (this.readQueue.length) {
 					let best = 0;
@@ -768,24 +831,94 @@ class NativeHost {
 					entry.next();
 				} else this.reading--;
 			}
+			this.call("release", {file:file.nativeFile}).catch(() => {});
+		}
+	}
+
+	async readPayload(target, urlField, valueField, parseJSON, signal) {
+		const url = target[urlField];
+		let consumed = false;
+		try {
+			signal?.throwIfAborted();
+			const response = await fetch(url, {signal});
+			if (!response.ok) throw new Error("读取数据失败");
+			consumed = true;
+			const text = await response.text();
+			signal?.throwIfAborted();
+			target[valueField] = parseJSON ? (text ? JSON.parse(text) : []) : text;
+			delete target[urlField];
+		} catch (error) {
+			if (!consumed && target[urlField] === url) {
+				delete target[urlField];
+				this.call("release", {payloadUrl:url}).catch(() => {});
+			}
+			throw error;
 		}
 	}
 
 	async decode(value, signal, priority = 3) {
-		const reads = [];
-		const visit = (item, field, replace) => {
+		if (!value || typeof value !== "object" || value instanceof Blob || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value;
+		if (value.hasNativeFile === false) {
+			let reads = null;
+			const scanPayloads = target => {
+				for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
+					const spec = PAYLOAD_URL_FIELDS[i];
+					const url = target[spec[0]];
+					if (typeof url === "string" && url.startsWith("/__native/payload/")) {
+						(reads ||= []).push(this.readPayload(target, spec[0], spec[1], spec[2], signal));
+					}
+				}
+			};
+			scanPayloads(value);
+			if (value.data && typeof value.data === "object") scanPayloads(value.data);
+			if (!reads) return value;
+			const results = await Promise.allSettled(reads);
+			const failed = results.find(result => result.status === "rejected");
+			if (failed) throw failed.reason;
+			return value;
+		}
+		let reads = null;
+		const visit = (item, parent, key) => {
 			if (!item || typeof item !== "object" || item instanceof Blob || item instanceof ArrayBuffer || ArrayBuffer.isView(item)) return;
 			if (item.nativeFile) {
 				const file = new NativeFile(item);
-				if (field === "file") replace(file);
-				else reads.push(this.readResource(file, signal, priority).then(bytes => replace(field === "blob" ? new Blob([bytes], {type:item.type}) : new Uint8Array(bytes))));
+				const field = parent && !Array.isArray(parent) ? key : "";
+				if (field === "file") {
+					if (parent) parent[key] = file;
+					else value = file;
+				} else {
+					const isBlob = field === "blob";
+					const type = item.type;
+					(reads ||= []).push(this.readResource(file, signal, priority).then(bytes => {
+						const resolved = isBlob ? new Blob([bytes], {type}) : new Uint8Array(bytes);
+						if (parent) parent[key] = resolved;
+						else value = resolved;
+					}));
+				}
 				return;
 			}
-			for (const [child, content] of Object.entries(item)) {
-				if (content && typeof content === "object") visit(content, Array.isArray(item) ? "" : child, result => item[child] = result);
+			if (Array.isArray(item)) {
+				for (let i = 0; i < item.length; i++) {
+					const content = item[i];
+					if (content && typeof content === "object") visit(content, item, i);
+				}
+				return;
+			}
+			for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
+				const spec = PAYLOAD_URL_FIELDS[i];
+				const url = item[spec[0]];
+				if (typeof url === "string" && url.startsWith("/__native/payload/")) {
+					(reads ||= []).push(this.readPayload(item, spec[0], spec[1], spec[2], signal));
+				}
+			}
+			for (const child in item) {
+				if (!Object.prototype.hasOwnProperty.call(item, child) || SKIP_DECODE_FIELDS.has(child)) continue;
+				const content = item[child];
+				if (content && typeof content === "object") visit(content, item, child);
 			}
 		};
-		visit(value, "", result => value = result);
+		visit(value, null, "");
+		if (!reads) return value;
 		const results = await Promise.allSettled(reads);
 		const failed = results.find(result => result.status === "rejected");
 		if (failed) throw failed.reason;
@@ -801,6 +934,13 @@ class NativeHost {
 		if (typeof value.svgUrl === "string" && value.svgUrl) {
 			if (value.svgUrl.startsWith("blob:")) URL.revokeObjectURL(value.svgUrl);
 			else await this.call("release", {svgUrl:value.svgUrl}).catch(() => {});
+		}
+		for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
+			const url = value[PAYLOAD_URL_FIELDS[i][0]];
+			if (typeof url === "string" && url) {
+				if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+				else await this.call("release", {payloadUrl:url}).catch(() => {});
+			}
 		}
 		if (value.nativeHandle) {
 			if (!temporaryOnly && !exclude?.has(value.nativeHandle)) {
@@ -820,8 +960,18 @@ class NativeHost {
 			}
 			return;
 		}
-		const items = Array.isArray(value) ? value : Object.values(value);
-		for (const item of items) await this.release(item, options, visited);
+		if (Array.isArray(value)) {
+			for (let i = 0; i < value.length; i++) {
+				const item = value[i];
+				if (item && typeof item === "object") await this.release(item, options, visited);
+			}
+			return;
+		}
+		for (const key in value) {
+			if (!Object.prototype.hasOwnProperty.call(value, key) || SKIP_DECODE_FIELDS.has(key)) continue;
+			const item = value[key];
+			if (item && typeof item === "object") await this.release(item, options, visited);
+		}
 	}
 
 	worker() {
@@ -830,12 +980,85 @@ class NativeHost {
 		let unsubscribe;
 		let pending = Promise.resolve();
 		let termination = null;
+		let activeReads = 0;
+		let readOrder = 0;
+		let writeEpoch = 0;
 		const readers = new Set();
+		const readQueue = [];
 		const requests = new Map();
 		const completions = new Map();
 		const emit = data => {
 			if (data.type === "result") { completions.get(data.id)?.(data.result); return; }
 			if (!closed) worker.onmessage?.({data:{...data, engineID:worker.engineID}});
+		};
+		const abortPreloads = reason => {
+			for (let i = readQueue.length - 1; i >= 0; i--) {
+				const entry = readQueue[i];
+				if (entry.preload) {
+					readQueue.splice(i, 1);
+					entry.reject(new DOMException(reason, "AbortError"));
+				}
+			}
+			for (const request of requests.values()) {
+				if (request.preload) request.controller.abort(new DOMException(reason, "AbortError"));
+			}
+		};
+		const drainReads = () => {
+			const baseLimit = Math.max(2, host.parallelism + 2);
+			while (readQueue.length) {
+				let best = 0;
+				for (let i = 1; i < readQueue.length; i++) {
+					const a = readQueue[i], b = readQueue[best];
+					const aBeforeWrite = a.epoch < writeEpoch, bBeforeWrite = b.epoch < writeEpoch;
+					if (aBeforeWrite !== bBeforeWrite) {
+						if (aBeforeWrite) best = i;
+						continue;
+					}
+					if (a.priority < b.priority || a.priority === b.priority && a.order < b.order) best = i;
+				}
+				const next = readQueue[best];
+				const limit = next.priority <= 2 || next.epoch < writeEpoch ? baseLimit + 2 : baseLimit;
+				if (activeReads >= limit) break;
+				readQueue.splice(best, 1);
+				activeReads++;
+				next.start();
+			}
+		};
+		const acquireReadSlot = (data, controller, priority, epoch) => {
+			if (closed) return Promise.reject(new DOMException("会话已关闭", "AbortError"));
+			if (data.preload && worker.pagesPaused) return Promise.reject(new DOMException("预加载已暂停", "AbortError"));
+			if (controller.signal.aborted) return Promise.reject(controller.signal.reason || new DOMException("操作已取消", "AbortError"));
+			return new Promise((resolve, reject) => {
+				const entry = {
+					id: data.id,
+					priority,
+					preload: !!data.preload,
+					epoch,
+					order: ++readOrder,
+					start: () => {
+						controller.signal.removeEventListener("abort", onAbort);
+						resolve();
+					},
+					reject: error => {
+						controller.signal.removeEventListener("abort", onAbort);
+						reject(error);
+					},
+				};
+				const onAbort = () => {
+					const idx = readQueue.indexOf(entry);
+					if (idx >= 0) {
+						readQueue.splice(idx, 1);
+						reject(controller.signal.reason || new DOMException("操作已取消", "AbortError"));
+					}
+				};
+				controller.signal.addEventListener("abort", onAbort, {once:true});
+				readQueue.push(entry);
+				drainReads();
+			});
+		};
+		const releaseReadSlot = () => {
+			activeReads = Math.max(0, activeReads - 1);
+			drainReads();
 		};
 		const ready = host.call("engine.open", {}).then(({engine, parallelism, cacheBytes}) => {
 			worker.engineID = engine;
@@ -844,6 +1067,7 @@ class NativeHost {
 			host.cacheBytes = cacheBytes || host.cacheBytes;
 			unsubscribe = host.bridge.on(`ofdgo.engine.${engine}`, emit);
 			emit({type:"ready"});
+			drainReads();
 			return engine;
 		}).catch(error => { if (!closed) worker.onerror?.({message:error.message}); throw error; });
 		const worker = {
@@ -852,6 +1076,7 @@ class NativeHost {
 			pagesPaused:false,
 			onmessage:null,
 			onerror:null,
+			get closed() { return closed; },
 			configurePages() {},
 			setForeground(foreground) {
 				worker.foreground = !!foreground;
@@ -859,57 +1084,76 @@ class NativeHost {
 			},
 			pausePages(paused = true) {
 				worker.pagesPaused = !!paused;
+				if (worker.pagesPaused) abortPreloads("预加载已暂停");
+				else drainReads();
 			},
 			postMessage(data) {
 				if (closed) return;
 				if (data.type === "cancel") {
-					requests.get(data.id)?.controller.abort();
+					requests.get(data.id)?.controller.abort(new DOMException("操作已取消", "AbortError"));
 					return;
 				}
 				if (data.type === "font") return;
 				const parallel = READ_ONLY_OPERATIONS.has(data.name);
+				if (parallel && data.preload && worker.pagesPaused) {
+					emit({id:data.id, ok:false, canceled:true, error:"预加载已暂停"});
+					return;
+				}
+				if (!parallel && data.name !== "ofdgoSaveSnapshot") {
+					writeEpoch++;
+					abortPreloads("操作已取消");
+				}
 				if (replacesSourceSession(data.name, data.args)) {
 					for (const request of requests.values()) {
 						if (request.name === "ofdgoLoadSource") request.controller.abort();
 					}
 				}
 				const controller = new AbortController();
-				requests.set(data.id, {controller, name:data.name});
-				const priority = typeof data.priority === "number" ? data.priority
-					: data.name === "ofdgoRenderPage" ? (typeof data.args?.[7] === "number" ? data.args[7] : data.args?.[6] ? 5 : 2)
-					: data.background ? 7 : data.preload ? 6 : 3;
+				const priority = operationPriority(data);
+				const preload = Boolean(data.preload || data.name === "ofdgoRenderPage" && priority >= 6);
+				const epoch = writeEpoch;
+				requests.set(data.id, {controller, name:data.name, preload, priority});
 				const barrier = parallel ? pending : Promise.all([pending, ...readers]);
 				const operation = barrier.then(async () => {
-					const engine = await ready;
-					if (closed) return;
-					if (data.preload && worker.pagesPaused) throw new DOMException("预加载已暂停", "AbortError");
-					controller.signal.throwIfAborted();
-					const args = {engine, id:data.id, name:data.name, args:data.args};
-					let result;
-					if (data.name === "ofdgoConvertFile" || data.name === "ofdgoPackFiles") {
-						const completed = new Promise(resolve => completions.set(data.id, resolve));
-						const cancel = () => host.call("engine.cancel", {engine, id:data.id}).catch(() => {});
-						controller.signal.addEventListener("abort", cancel, {once:true});
-						try {
-							await host.call("engine.start", args);
-							if (controller.signal.aborted) cancel();
-							result = await completed;
-							await host.call("engine.finish", {engine, id:data.id});
-						} finally {
-							controller.signal.removeEventListener("abort", cancel);
-							completions.delete(data.id);
-						}
-					} else result = await host.call("engine.call", args, controller.signal);
-					if (closed) { await host.release(result, {temporaryOnly:true}); return; }
-					let decoded;
+					let slotHeld = false;
 					try {
+						if (parallel) {
+							await acquireReadSlot({...data, preload}, controller, priority, epoch);
+							slotHeld = true;
+						}
+						const engine = await ready;
+						if (closed) return;
+						if (preload && worker.pagesPaused) throw new DOMException("预加载已暂停", "AbortError");
 						controller.signal.throwIfAborted();
-						decoded = await host.decode(result, controller.signal, priority);
-						controller.signal.throwIfAborted();
+						const args = {engine, id:data.id, name:data.name, args:data.args};
+						let result;
+						if (data.name === "ofdgoConvertFile" || data.name === "ofdgoPackFiles") {
+							const completed = new Promise(resolve => completions.set(data.id, resolve));
+							const cancel = () => host.call("engine.cancel", {engine, id:data.id}).catch(() => {});
+							controller.signal.addEventListener("abort", cancel, {once:true});
+							try {
+								await host.call("engine.start", args);
+								if (controller.signal.aborted) cancel();
+								result = await completed;
+								await host.call("engine.finish", {engine, id:data.id});
+							} finally {
+								controller.signal.removeEventListener("abort", cancel);
+								completions.delete(data.id);
+							}
+						} else result = await host.call("engine.call", args, controller.signal);
+						if (closed) { await host.release(result, {temporaryOnly:true}); return; }
+						let decoded;
+						try {
+							controller.signal.throwIfAborted();
+							decoded = await host.decode(result, controller.signal, priority);
+							controller.signal.throwIfAborted();
+						}
+						catch (error) { await host.release(result, {temporaryOnly:true}); throw error; }
+						if (closed) { await host.release(result, {temporaryOnly:true}); return; }
+						emit({id:data.id, ...decoded});
+					} finally {
+						if (slotHeld) releaseReadSlot();
 					}
-					catch (error) { await host.release(result, {temporaryOnly:true}); throw error; }
-					if (closed) { await host.release(result, {temporaryOnly:true}); return; }
-					emit({id:data.id, ...decoded});
 				}).catch(error => emit({id:data.id, ok:false, error:error.message, code:error.code, canceled:error.name === "AbortError"})).finally(() => requests.delete(data.id));
 				if (parallel) {
 					readers.add(operation);
@@ -919,6 +1163,10 @@ class NativeHost {
 			terminate() {
 				if (closed) return termination;
 				closed = true;
+				for (let i = readQueue.length - 1; i >= 0; i--) {
+					readQueue[i].reject(new DOMException("会话已关闭", "AbortError"));
+				}
+				readQueue.length = 0;
 				for (const request of requests.values()) request.controller.abort();
 				termination = ready.then(engine => host.call("engine.close", {engine})).catch(() => {}).finally(async () => {
 					unsubscribe?.();

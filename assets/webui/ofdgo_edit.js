@@ -5,6 +5,8 @@ export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const PX_PER_MM = 96 / 25.4;
 const FORMAT_KEYS = ["font", "size", "color", "bold", "italic", "underline", "strikeout", "shadow", "background"];
 const RICH_CLIPBOARD = "application/x-ofdgo-rich-text";
+const VIRTUAL_EDIT_THRESHOLD = 200;
+const SUPPORTS_INTER_CHARACTER = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("text-justify", "inter-character");
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 let textMeasureContext = null;
 
@@ -12,6 +14,7 @@ export class RichTextSession {
 	constructor(editor, model, faces = new Map(), imports = [], resources = new Map()) {
 		this.editor = editor;
 		this.editing = editor.input;
+		this.destroyed = false;
 		this.model = structuredClone(model);
 		this.model.runs = normalizeRuns(model.runs);
 		this.initial = JSON.stringify(this.model);
@@ -36,7 +39,7 @@ export class RichTextSession {
 		this.pendingDistribute = new Map();
 		this.distributeFrame = 0;
 		this.selectionListener = () => {
-			if (editor.input !== this.editing || this.rendering || this.editing.composing) return;
+			if (this.destroyed || editor.input !== this.editing || this.rendering || this.editing.composing) return;
 			const caret = editTextSelection(this.editing.input);
 			if (!caret) return;
 			if (caret.join() !== this.caret.join()) {
@@ -111,7 +114,7 @@ export class RichTextSession {
 		if (changed || paragraphsChanged || layoutChanged) this.preview();
 	}
 	undo(direction) {
-		if (this.editing.composing || this.editing.saving) return;
+		if (this.destroyed || this.editing.composing || this.editing.saving) return;
 		const entry = this.entries[this.index + direction];
 		if (!entry) return;
 		const change = (direction < 0 ? this.entries[this.index] : entry).change;
@@ -134,13 +137,13 @@ export class RichTextSession {
 		this.preview();
 	}
 	preview() {
-		if (!this.editor.options.onPreviewRichText) return;
+		if (this.destroyed || !this.editor.options.onPreviewRichText) return;
 		clearTimeout(this.previewTimer);
 		const sequence = this.previewSequence = (this.previewSequence || 0) + 1;
 		this.previewTimer = setTimeout(async () => {
 			const editing = this.editing;
-			if (this.editor.input !== editing || editing.composing || editing.saving) return;
-			const current = () => this.editor.input === editing && this.previewSequence === sequence && !editing.composing && !editing.saving;
+			if (this.destroyed || this.editor.input !== editing || editing.composing || editing.saving) return;
+			const current = () => !this.destroyed && this.editor.input === editing && this.previewSequence === sequence && !editing.composing && !editing.saving;
 			if (!this.model.runs.length) { this.editor.setTextError(null); return; }
 			try {
 				await this.editor.options.onPreviewRichText(editing.item, this.model, editing.frame.width, this.fonts);
@@ -153,7 +156,7 @@ export class RichTextSession {
 		}, 300);
 	}
 	apply(values) {
-		if (this.editing.composing || this.editing.saving) return;
+		if (this.destroyed || this.editing.composing || this.editing.saving) return;
 		this.remember();
 		const [start, end] = this.selection();
 		const before = this.model.runs;
@@ -173,7 +176,7 @@ export class RichTextSession {
 		this.paragraph({ align: value });
 	}
 	paragraph(values) {
-		if (this.editing.composing || this.editing.saving) return;
+		if (this.destroyed || this.editing.composing || this.editing.saving) return;
 		this.remember();
 		const [start, end] = this.selection(), [first, last] = paragraphRange(this.text, start, end);
 		const { wrap, ...patch } = values;
@@ -184,6 +187,7 @@ export class RichTextSession {
 		this.editor.options.onTextChange();
 	}
 	replace(runs, paragraphs, range) {
+		if (this.destroyed) return;
 		this.remember();
 		const [start, end] = range || this.selection();
 		const before = this.model.runs;
@@ -197,7 +201,7 @@ export class RichTextSession {
 		this.editor.options.onTextChange();
 	}
 	readInput() {
-		if (this.editing.composing) return;
+		if (this.destroyed || this.editing.composing) return;
 		const before = this.beforeCaret;
 		this.beforeCaret = null;
 		const value = editTextValue(this.editing.input), previous = this.text;
@@ -245,7 +249,7 @@ export class RichTextSession {
 	}
 	async paste(event) {
 		event.preventDefault();
-		if (this.editing.composing || this.editing.saving) return;
+		if (this.destroyed || this.editing.composing || this.editing.saving) return;
 		const text = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
 		const copy = this.editor.options.getTextClipboard ? this.editor.options.getTextClipboard() : this.editor.richClipboard;
 		const sameScope = copy?.scope === this.editor.options.textClipboardScope?.();
@@ -259,7 +263,7 @@ export class RichTextSession {
 				const original = this.model.runs, paragraphs = this.model.paragraphs, caret = this.selection();
 				faces = new Map(await Promise.all([...copy.fonts].map(async ([key, data]) =>
 					[key, await new FontFace(`ofdgo-paste-${keys.get(key)}`, data, fontFaceStyle(data)).load()])));
-				if (this.editor.input !== this.editing || this.editing.composing || this.editing.saving || this.model.runs !== original || this.model.paragraphs !== paragraphs || this.selection().join() !== caret.join()) return;
+				if (this.destroyed || this.editor.input !== this.editing || this.editing.composing || this.editing.saving || this.model.runs !== original || this.model.paragraphs !== paragraphs || this.selection().join() !== caret.join()) return;
 			}
 			for (const [key, data] of copy.fonts) this.imports.set(keys.get(key), data);
 			for (const [key, face] of faces) if (!this.faces.has(keys.get(key))) { this.faces.set(keys.get(key), face); document.fonts.add(face); }
@@ -269,6 +273,7 @@ export class RichTextSession {
 		this.replace(runs || [{ text, format: { ...this.typing } }], internal ? copy.paragraphs : null);
 	}
 	render() {
+		if (this.destroyed) return;
 		this.rendering = true;
 		const input = this.editing.input, layout = this.model.layout, lines = [[]], distributed = [];
 		const autoWidth = this.model.autoWidth && !layout.wrap;
@@ -284,12 +289,14 @@ export class RichTextSession {
 		}
 		if (!lines[0].length) lines[0].push({ text: "", format: this.typing });
 		this.editor.fitTextInput();
+		const needsDistributeWidth = !SUPPORTS_INTER_CHARACTER && (layout.align === "distributed" || Boolean(this.model.paragraphs?.some(p => p?.align === "distributed")));
+		const cachedInputWidth = needsDistributeWidth ? input.offsetWidth : 0;
 		const previous = this.renderedLines || [];
 		this.renderedLines = lines.map((parts, index) => {
 			const layout = { ...this.model.layout, ...this.model.paragraphs?.[index] };
 			const align = layout.align || this.model.layout.align || "left";
-			const distribute = align === "distributed" && !CSS.supports("text-justify", "inter-character");
-			let key = `${align}|${layout.lineHeight || 0}|${layout.letterSpacing || 0}|${layout.leftIndent || 0}|${layout.rightIndent || 0}|${layout.firstLineIndent || 0}|${layout.wrap ? 1 : 0}|${distribute ? input.offsetWidth : ""}`;
+			const distribute = align === "distributed" && !SUPPORTS_INTER_CHARACTER;
+			let key = `${align}|${layout.lineHeight || 0}|${layout.letterSpacing || 0}|${layout.leftIndent || 0}|${layout.rightIndent || 0}|${layout.firstLineIndent || 0}|${layout.wrap ? 1 : 0}|${distribute ? cachedInputWidth : ""}`;
 			for (const part of parts) {
 				const f = part.format;
 				key += `\x01${part.text}\x02${f.font}|${f.size}|${f.color}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.underline ? 1 : 0}|${f.strikeout ? 1 : 0}|${f.shadow ? 1 : 0}|${f.background || ""}|${this.faces.get(f.font)?.family || ""}`;
@@ -322,7 +329,7 @@ export class RichTextSession {
 		while (input.childNodes.length > lines.length) input.lastChild.remove();
 		if (autoWidth) input.style.width = getComputedStyle(input).width;
 		if (distributed.length) {
-			const width = input.offsetWidth;
+			const width = autoWidth ? input.offsetWidth : cachedInputWidth;
 			for (const entry of distributed) {
 				const cacheKey = `${entry.key}|${width}`;
 				const cached = this.distributeCache.get(cacheKey);
@@ -347,10 +354,11 @@ export class RichTextSession {
 		else if (this.distributeFrame) { cancelAnimationFrame(this.distributeFrame); this.distributeFrame = 0; }
 	}
 	scheduleDistribute() {
+		if (this.destroyed) return;
 		cancelAnimationFrame(this.distributeFrame);
 		this.distributeFrame = requestAnimationFrame(() => {
 			this.distributeFrame = 0;
-			if (this.editor.input !== this.editing || this.editing.composing || this.editing.saving) return;
+			if (this.destroyed || this.editor.input !== this.editing || this.editing.composing || this.editing.saving) return;
 			const input = this.editing.input;
 			const active = [...this.pendingDistribute.values()].filter(entry => entry.paragraph.parentNode === input);
 			this.pendingDistribute.clear();
@@ -382,6 +390,8 @@ export class RichTextSession {
 		});
 	}
 	destroy() {
+		this.destroyed = true;
+		this.previewSequence = (this.previewSequence || 0) + 1;
 		clearTimeout(this.previewTimer);
 		cancelAnimationFrame(this.distributeFrame);
 		this.distributeFrame = 0;
@@ -524,11 +534,16 @@ export class CanvasEditor {
 		this.options = options;
 		this.enabled = false;
 		this.selected = null;
+		this.selectedSet = new Set();
+		this.hovered = null;
+		this.hoverFrame = 0;
+		this.hoverEvent = null;
 		this.multiple = false;
 		this.nodes = new WeakMap();
 		this.pages = new WeakMap();
 		this.pageItemMap = new Map();
 		this.parentNodes = new Set();
+		this.parentItems = new Set();
 		this.tool = "";
 		this.clearSeq = 0;
 		this.inkQueue = [];
@@ -540,8 +555,17 @@ export class CanvasEditor {
 		this.pendingNudge = null;
 		viewer.addEventListener("pointerdown", (event) => this.start(event));
 		viewer.addEventListener("pointermove", (event) => this.move(event));
+		viewer.addEventListener("pointerleave", () => this.setHovered(null));
 		viewer.addEventListener("pointerup", (event) => this.end(event));
 		viewer.addEventListener("pointercancel", () => this.cancel());
+		viewer.addEventListener("focusin", (event) => {
+			const target = event.target;
+			if (!target?.classList?.contains("edit-object")) return;
+			const current = this.nodes.get(target);
+			if (!current) return;
+			if (this.input) this.selectAfterText(current);
+			else this.select(current);
+		});
 		viewer.addEventListener("contextmenu", event => {
 			if (!this.enabled || this.input || this.options.busy()) return;
 			const items = this.itemsAt(event);
@@ -578,12 +602,148 @@ export class CanvasEditor {
 		this.enabled = enabled;
 		this.viewer.classList.toggle("editing-select", enabled);
 		if (!enabled) {
+			this.setHovered(null);
 			this.setTool("");
 			this.clear();
 		}
 	}
 
+	releaseCapture(pointerID) {
+		if (pointerID != null && this.viewer.hasPointerCapture?.(pointerID)) {
+			this.viewer.releasePointerCapture(pointerID);
+		}
+	}
+
+	isSelectedItem(item) {
+		return Boolean(item && this.selectedSet.has(item));
+	}
+
+	shouldKeepContour(item) {
+		return Boolean(item && item.needContour && (item === this.hovered || this.isSelectedItem(item) && this.selectedSet.size <= VIRTUAL_EDIT_THRESHOLD || this.drag?.erased?.has(item)));
+	}
+
+	shouldKeepVirtualNode(item) {
+		return Boolean(item && (item.note || item === this.hovered || this.isSelectedItem(item) && this.selectedSet.size <= VIRTUAL_EDIT_THRESHOLD || this.drag?.erased?.has(item)
+			|| this.parentItems.has(item) || this.input?.item === item || this.crop?.item === item));
+	}
+
+	ensureNode(item) {
+		if (!item) return null;
+		if (item.node) {
+			if (item.layer && item.node.parentNode !== item.layer) item.layer.append(item.node);
+			return item.node;
+		}
+		if (!item.layer) return null;
+		const node = document.createElement("div");
+		node.className = "edit-object";
+		node.tabIndex = 0;
+		node.classList.toggle("read-only", !canEditObject(item, "move"));
+		const title = objectEditReason(item);
+		if (title) node.title = title;
+		if (item.note) {
+			const icon = document.createElement("span");
+			icon.className = "edit-note-icon";
+			icon.textContent = "\u24d8";
+			node.append(icon);
+		}
+		if (item.needContour) {
+			node.classList.add("edit-contour");
+			node.classList.toggle("edit-framed", Boolean(item.framed));
+		}
+		item.node = node;
+		this.nodes.set(node, item);
+		item.layer.append(node);
+		this.place(item);
+		return node;
+	}
+
+	ensureContour(item) {
+		if (!item?.needContour) return null;
+		const node = this.ensureNode(item);
+		if (!node) return null;
+		if (item.contour?.svg) {
+			if (item.contour.svg.parentNode !== node) node.append(item.contour.svg);
+			return item.contour;
+		}
+		const single = Boolean(item.shape || item.oriented || !item.contours?.length);
+		const shape = item.shape || item.oriented?.kind || "";
+		const tag = shape === "line" ? "line" : shape === "ellipse" ? "ellipse" : shape === "rectangle" ? "rect" : "path";
+		const svg = document.createElementNS(SVG_NAMESPACE, "svg");
+		svg.classList.add("edit-outline");
+		svg.setAttribute("preserveAspectRatio", "none");
+		let contour, frame;
+		if (single) {
+			contour = document.createElementNS(SVG_NAMESPACE, tag);
+			if (!shape && item.outline) contour.setAttribute("d", item.outline);
+			svg.append(contour);
+		} else {
+			for (const path of item.contours) {
+				const element = document.createElementNS(SVG_NAMESPACE, "path");
+				element.setAttribute("d", path.path);
+				svg.append(element);
+			}
+		}
+		if (item.framed) {
+			frame = document.createElementNS(SVG_NAMESPACE, "rect");
+			frame.classList.add("edit-frame");
+			svg.append(frame);
+		}
+		node.append(svg);
+		item.contour = { svg, path: contour, frame };
+		return item.contour;
+	}
+
+	syncItemDOM(item) {
+		if (!item) return;
+		if (item.contour?.svg?.parentNode && !this.shouldKeepContour(item)) {
+			item.contour.svg.remove();
+		}
+		if (item.virtual && item.node && !this.shouldKeepVirtualNode(item) && document.activeElement !== item.node) {
+			this.nodes.delete(item.node);
+			item.node.remove();
+			item.node = null;
+		}
+	}
+
+	setHovered(item) {
+		const next = item || null;
+		const prev = this.hovered;
+		if (prev === next) return;
+		this.hovered = next;
+		if (prev) this.syncItemDOM(prev);
+		if (next && this.enabled && !this.tool && !this.input && !this.crop) {
+			if (next.virtual) this.ensureNode(next);
+			if (next.needContour) {
+				this.ensureContour(next);
+				this.place(next);
+			}
+		}
+	}
+
+	scheduleHover(event) {
+		this.hoverEvent = { target: event.target, clientX: event.clientX, clientY: event.clientY };
+		if (this.hoverFrame) return;
+		this.hoverFrame = requestAnimationFrame(() => {
+			this.hoverFrame = 0;
+			const pending = this.hoverEvent;
+			this.hoverEvent = null;
+			if (!pending || this.drag || !this.enabled || this.tool || this.input || this.crop) {
+				this.setHovered(null);
+				return;
+			}
+			if (!pending.target?.isConnected) {
+				this.setHovered(null);
+				return;
+			}
+			const hit = this.targetAt(pending);
+			this.setHovered(hit && !hit.items ? hit : null);
+		});
+	}
+
 	clearPages(keepInk = false) {
+		if (this.hoverFrame) { cancelAnimationFrame(this.hoverFrame); this.hoverFrame = 0; }
+		this.hoverEvent = null;
+		this.hovered = null;
 		this.pageItemMap.clear();
 		if (!keepInk) this.clearInkQueue(true);
 	}
@@ -594,6 +754,7 @@ export class CanvasEditor {
 	}
 
 	detachPage(index, surface = null) {
+		if (this.hovered?.index === index) this.hovered = null;
 		if (this.nudge?.item.index === index) this.commitNudge();
 		if (this.pendingNudge?.index === index) this.pendingNudge = null;
 		const entry = this.pageItemMap.get(index);
@@ -624,6 +785,7 @@ export class CanvasEditor {
 
 	setTool(tool) {
 		this.cancel();
+		this.setHovered(null);
 		this.tool = tool;
 		this.viewer.classList.toggle("editing-draw", Boolean(tool));
 		if (tool) {
@@ -639,6 +801,8 @@ export class CanvasEditor {
 		const pending = this.pendingSelection?.index === index;
 		const prevSelectedIds = new Set(this.items().filter(item => item.index === index && typeof item.id === "string").map(item => item.id));
 		const selected = new Set(pending ? this.pendingSelection.ids || page.objects.slice(-1).map(item => item.id) : prevSelectedIds);
+		const prevHoveredId = this.hovered?.index === index ? this.hovered.id : null;
+		if (prevHoveredId != null) this.hovered = null;
 		const selection = [], items = [];
 		const existingLayer = surface.querySelector(":scope > .edit-layer:not(.edit-selection):not(.edit-crop)");
 		const existingEntry = this.pageItemMap.get(index);
@@ -649,113 +813,125 @@ export class CanvasEditor {
 			existingLayer?.remove();
 			layer.className = "edit-layer";
 		}
-		const artwork = new Map([...surface.querySelectorAll("[data-ofd-object], [data-ofd-child]")].map((node, order) => [node.getAttribute("data-ofd-object") || node.getAttribute("data-ofd-child"), { node, order }]));
-		const paintOrder = object => artwork.get(object.id)?.order ?? artwork.get(object.id.split("/")[0])?.order ?? 0;
-		const objects = [...page.objects].sort((a, b) => paintOrder(a) - paintOrder(b));
+		const artwork = new Map();
+		const artworkNodes = surface.querySelectorAll("[data-ofd-object], [data-ofd-child]");
+		for (let i = 0; i < artworkNodes.length; i++) {
+			const node = artworkNodes[i];
+			const key = node.getAttribute("data-ofd-object") || node.getAttribute("data-ofd-child");
+			if (key) artwork.set(key, { node, order: i });
+		}
+		const ranked = new Array(page.objects.length);
+		for (let i = 0; i < page.objects.length; i++) {
+			const object = page.objects[i];
+			let order = artwork.get(object.id)?.order;
+			if (order === undefined && typeof object.id === "string") {
+				const slash = object.id.indexOf("/");
+				if (slash >= 0) order = artwork.get(object.id.slice(0, slash))?.order;
+			}
+			ranked[i] = { object, order: order ?? 0, index: i };
+		}
+		ranked.sort((a, b) => a.order - b.order || a.index - b.index);
+		const virtual = ranked.length > VIRTUAL_EDIT_THRESHOLD;
+		layer.dataset.virtual = virtual ? "1" : "";
 		const seenIds = new Set();
-		for (const [order, object] of objects.entries()) {
+		const mountedNodes = [];
+		const byId = new Map();
+		const pageSize = { width: page.width, height: page.height };
+		for (let order = 0; order < ranked.length; order++) {
+			const object = ranked[order].object;
 			const oldItem = !seenIds.has(object.id) ? oldById?.get(object.id) : null;
 			seenIds.add(object.id);
-			let node = oldItem?.node;
-			if (!node) {
-				node = document.createElement("div");
-				node.className = "edit-object";
-				node.tabIndex = 0;
-				node.addEventListener("focus", () => {
-					const current = this.nodes.get(node);
-					if (!current) return;
-					if (this.input) this.selectAfterText(current);
-					else this.select(current);
-				});
-			}
-			node.classList.toggle("read-only", !canEditObject(object, "move"));
-			const title = objectEditReason(object);
-			if (node.title !== title) node.title = title;
-			const item = { ...object, order, index, page: { width: page.width, height: page.height }, node, surface };
-			item.artwork = artwork.get(object.id)?.node;
-			const oldNote = oldItem ? node.querySelector(":scope > .edit-note-icon") : null;
-			if (object.note) {
-				if (!oldNote) {
-					const icon = document.createElement("span");
-					icon.className = "edit-note-icon";
-					icon.textContent = "\u24d8";
-					node.append(icon);
-				}
-			} else if (oldNote) {
-				oldNote.remove();
-			}
 			const framed = Boolean(object.frame && !object.shape && !object.oriented);
 			const needContour = object.type === "PathObject" && Boolean(object.shape || object.oriented || framed || object.outline || object.contours?.length);
+			let contourKey = "";
 			if (needContour) {
-				node.classList.add("edit-contour");
-				node.classList.toggle("edit-framed", framed);
 				const single = Boolean(object.shape || object.oriented || !object.contours?.length);
 				const shape = object.shape || object.oriented?.kind || "";
 				const tag = shape === "line" ? "line" : shape === "ellipse" ? "ellipse" : shape === "rectangle" ? "rect" : "path";
-				const contourKey = `${framed ? "f:" : ""}${single ? `s:${tag}:${shape ? "" : object.outline || ""}` : `m:${object.contours.map(path => path.path).join("\0")}`}`;
-				if (oldItem?.contour && oldItem.contourKey === contourKey && oldItem.contour.svg.parentNode === node) {
-					item.contour = oldItem.contour;
-					item.contourKey = contourKey;
-				} else {
-					oldItem?.contour?.svg.remove();
-					const svg = document.createElementNS(SVG_NAMESPACE, "svg");
-					svg.classList.add("edit-outline");
-					svg.setAttribute("preserveAspectRatio", "none");
-					let contour, frame;
-					if (single) {
-						contour = document.createElementNS(SVG_NAMESPACE, tag);
-						if (!shape && object.outline) contour.setAttribute("d", object.outline);
-						svg.append(contour);
-					} else {
-						for (const path of object.contours) {
-							const element = document.createElementNS(SVG_NAMESPACE, "path");
-							element.setAttribute("d", path.path);
-							svg.append(element);
-						}
-					}
-					if (framed) {
-						frame = document.createElementNS(SVG_NAMESPACE, "rect");
-						frame.classList.add("edit-frame");
-						svg.append(frame);
-					}
-					node.append(svg);
-					item.contour = { svg, path: contour, frame };
-					item.contourKey = contourKey;
-				}
-				if (oldItem?.hitPaths && oldItem.contourKey === contourKey
-					&& oldItem.x === item.x && oldItem.y === item.y && oldItem.width === item.width && oldItem.height === item.height
-					&& oldItem.contours?.length === item.contours?.length
-					&& (!item.contours || item.contours.every((contour, i) => Boolean(contour.evenOdd) === Boolean(oldItem.contours[i]?.evenOdd)))) {
-					item.hitPaths = oldItem.hitPaths;
-				}
-			} else {
-				node.classList.remove("edit-contour", "edit-framed");
-				oldItem?.contour?.svg.remove();
+				contourKey = `${framed ? "f:" : ""}${single ? `s:${tag}:${shape ? "" : object.outline || ""}` : `m:${object.contours.map(path => path.path).join("\0")}`}`;
 			}
-			this.nodes.set(node, item);
-			items.push(item);
-			const unchanged = Boolean(oldItem && !oldItem.previewed && !prevSelectedIds.has(object.id) && !selected.has(object.id)
-				&& !node.style.transform && !item.artwork?.hasAttribute("transform")
+			const isSelected = selected.has(object.id);
+			const isHovered = prevHoveredId !== null && object.id === prevHoveredId;
+			const needNode = !virtual || isSelected && selected.size <= VIRTUAL_EDIT_THRESHOLD || isHovered || Boolean(object.note);
+			const item = { ...object, order, index, page: pageSize, node: null, surface, layer, virtual, framed, needContour, contourKey };
+			item.artwork = artwork.get(object.id)?.node;
+			if (needContour && oldItem?.hitPaths && oldItem.contourKey === contourKey
 				&& oldItem.x === item.x && oldItem.y === item.y && oldItem.width === item.width && oldItem.height === item.height
-				&& !item.oriented && !oldItem.oriented && !item.frame && !oldItem.frame && !item.shape && !oldItem.shape && !item.textFrame && !oldItem.textFrame
-				&& (!item.contour || oldItem.contourKey === item.contourKey));
-			if (!unchanged) this.place(item);
-			if (selected.has(object.id)) selection.push(item);
+				&& oldItem.contours?.length === item.contours?.length
+				&& (!item.contours || item.contours.every((contour, i) => Boolean(contour.evenOdd) === Boolean(oldItem.contours[i]?.evenOdd)))) {
+				item.hitPaths = oldItem.hitPaths;
+			}
+			if (needNode) {
+				let node = oldItem?.node;
+				if (!node) {
+					node = document.createElement("div");
+					node.className = "edit-object";
+					node.tabIndex = 0;
+				}
+				node.classList.toggle("read-only", !canEditObject(object, "move"));
+				const title = objectEditReason(object);
+				if (node.title !== title) node.title = title;
+				const oldNote = oldItem?.node ? node.querySelector(":scope > .edit-note-icon") : null;
+				if (object.note) {
+					if (!oldNote) {
+						const icon = document.createElement("span");
+						icon.className = "edit-note-icon";
+						icon.textContent = "\u24d8";
+						node.append(icon);
+					}
+				} else if (oldNote) {
+					oldNote.remove();
+				}
+				if (needContour) {
+					node.classList.add("edit-contour");
+					node.classList.toggle("edit-framed", framed);
+					if (oldItem?.contour && oldItem.contourKey === contourKey) {
+						item.contour = oldItem.contour;
+						if (!isSelected && !isHovered && item.contour.svg.parentNode === node) item.contour.svg.remove();
+					} else {
+						oldItem?.contour?.svg.remove();
+					}
+				} else {
+					node.classList.remove("edit-contour", "edit-framed");
+					oldItem?.contour?.svg.remove();
+				}
+				item.node = node;
+				this.nodes.set(node, item);
+				mountedNodes.push(node);
+				if (needContour && (isSelected && selected.size <= VIRTUAL_EDIT_THRESHOLD || isHovered)) {
+					this.ensureContour(item);
+				}
+				const unchanged = Boolean(oldItem?.node && !oldItem.previewed && !prevSelectedIds.has(object.id) && !isSelected && !isHovered
+					&& !node.style.transform && !item.artwork?.hasAttribute("transform")
+					&& oldItem.x === item.x && oldItem.y === item.y && oldItem.width === item.width && oldItem.height === item.height
+					&& !item.oriented && !oldItem.oriented && !item.frame && !oldItem.frame && !item.shape && !oldItem.shape && !item.textFrame && !oldItem.textFrame
+					&& (!item.contour || oldItem.contourKey === item.contourKey));
+				if (!unchanged) this.place(item);
+			} else if (oldItem?.node) {
+				this.nodes.delete(oldItem.node);
+				oldItem.node.remove();
+			}
+			items.push(item);
+			byId.set(item.id, item);
+			if (isSelected) selection.push(item);
+			if (isHovered) this.hovered = item;
 		}
 		if (reuse) {
-			for (const [id, oldItem] of oldById) {
-				if (!seenIds.has(id)) oldItem.node.remove();
+			const retained = new Set(mountedNodes);
+			for (let i = layer.childNodes.length - 1; i >= 0; i--) {
+				const child = layer.childNodes[i];
+				if (!retained.has(child)) child.remove();
 			}
-			for (let i = 0; i < items.length; i++) {
-				const node = items[i].node;
+			for (let i = 0; i < mountedNodes.length; i++) {
+				const node = mountedNodes[i];
 				if (layer.childNodes[i] !== node) layer.insertBefore(node, layer.childNodes[i] || null);
 			}
 		} else {
-			for (const item of items) layer.append(item.node);
+			if (mountedNodes.length) layer.append(...mountedNodes);
 			surface.append(layer);
 		}
-		this.pages.set(surface, { index, width: page.width, height: page.height, items, hitIndex: new ObjectIndex(items) });
-		this.pageItemMap.set(index, { layer, items, byId: new Map(items.map(item => [item.id, item])) });
+		this.pages.set(surface, { index, width: page.width, height: page.height, items, hitIndex: new ObjectIndex(items), virtual, layer });
+		this.pageItemMap.set(index, { layer, items, byId });
 		if (pending || selected.size) this.setSelection(selection, true);
 		if (pending) this.pendingSelection = null;
 		this.reconcileInkPreview(index, page, surface);
@@ -775,6 +951,7 @@ export class CanvasEditor {
 			const { x: cx, y: cy } = change.center || rotationCenter(item);
 			const cxPx = cx * PX_PER_MM, cyPx = cy * PX_PER_MM;
 			const rotateNode = (node, fallbackX, fallbackY) => {
+				if (!node) return;
 				const left = Number.parseFloat(node.style.left);
 				const top = Number.parseFloat(node.style.top);
 				const originX = cxPx - (Number.isFinite(left) ? left : fallbackX * PX_PER_MM);
@@ -785,14 +962,16 @@ export class CanvasEditor {
 			for (const member of item.items || [item]) {
 				member.previewed = true;
 				member.artwork?.setAttribute("transform", `rotate(${change.angle} ${cx} ${cy})`);
-				if (item.items) rotateNode(member.node, member.x, member.y);
+				if (item.items && member.node) rotateNode(member.node, member.x, member.y);
 			}
 			rotateNode(item.node, item.x, item.y);
 			return;
 		}
 		item.previewed = Boolean(change.x || change.y || change.scale !== 1);
-		item.node.style.transform = "";
-		item.node.style.transformOrigin = "";
+		if (item.node) {
+			item.node.style.transform = "";
+			item.node.style.transformOrigin = "";
+		}
 		if (item.items) {
 			for (const member of item.items) this.place(member, {
 				x: change.x + (member.x - item.x) * (change.scale - 1),
@@ -804,6 +983,7 @@ export class CanvasEditor {
 			if (x || y || scale !== 1) item.artwork.setAttribute("transform", `translate(${x} ${y}) scale(${scale})`);
 			else item.artwork.removeAttribute("transform");
 		}
+		if (!item.node) return;
 		if (item.oriented) {
 			this.placeOriented(item, item.oriented.box, change);
 			return;
@@ -822,27 +1002,29 @@ export class CanvasEditor {
 			left: `${(item.x + change.x) * PX_PER_MM}px`, top: `${(item.y + change.y) * PX_PER_MM}px`,
 			width: `${item.width * change.scale * PX_PER_MM}px`, height: `${item.height * change.scale * PX_PER_MM}px`,
 		});
-		if (item.contour) item.contour.svg.setAttribute("viewBox", `${item.x} ${item.y} ${item.width} ${item.height}`);
+		if (item.contour?.svg) item.contour.svg.setAttribute("viewBox", `${item.x} ${item.y} ${item.width} ${item.height}`);
 		if (item.textFrame) this.placeTextHandles(item, textFrameBox(item), item, change.scale);
 	}
 
 	restoreItem(item) {
 		if (!item) return;
+		const alive = member => this.pageItem(member.index, member.id) === member
+			&& (!member.node || member.node.isConnected && this.nodes.get(member.node) === member);
 		if (item.items) {
-			if (item.node?.isConnected && this.nodes.get(item.node) === item
-				&& item.items.every(member => member.node?.isConnected && this.nodes.get(member.node) === member)) {
+			if (item.node?.isConnected && this.nodes.get(item.node) === item && item.items.every(alive)) {
 				this.place(item);
 				return;
 			}
 			for (const member of item.items) {
-				if (member.node?.isConnected && this.nodes.get(member.node) === member) this.place(member);
+				if (alive(member)) this.place(member);
 			}
 			return;
 		}
-		if (item.node?.isConnected && this.nodes.get(item.node) === item) this.place(item);
+		if (alive(item)) this.place(item);
 	}
 
 	placeTextHandles(item, box, bounds, scale = 1) {
+		if (!item.node) return;
 		const [a, b, c, d, e, f] = item.textFrame.matrix;
 		for (const handle of item.node.children) {
 			if (handle.dataset.corner !== "w" && handle.dataset.corner !== "e") continue;
@@ -854,27 +1036,34 @@ export class CanvasEditor {
 	}
 
 	placeOriented(item, box, change = { x: 0, y: 0, scale: 1 }) {
+		if (!item.node) return;
 		const frame = item.oriented;
 		const bounds = this.placeFramedBox(item, frame.matrix, box, change);
-		const { svg, path } = item.contour;
-		svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
-		path.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
-		paintShape(path, frame.kind, box);
+		if (item.contour?.svg) {
+			const { svg, path } = item.contour;
+			svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
+			path.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
+			paintShape(path, frame.kind, box);
+		}
 	}
 
 	placeFrame(item, change = { x: 0, y: 0, scale: 1 }) {
+		if (!item.node) return;
 		const frame = item.frame, box = frame.box;
 		const bounds = this.placeFramedBox(item, frame.matrix, box, change);
-		const { svg, frame: rect } = item.contour;
-		svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
-		if (rect) {
-			rect.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
-			paintShape(rect, "rectangle", box);
+		if (item.contour?.svg) {
+			const { svg, frame: rect } = item.contour;
+			svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
+			if (rect) {
+				rect.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
+				paintShape(rect, "rectangle", box);
+			}
 		}
 	}
 
 	placeFramedBox(item, matrix, box, change = { x: 0, y: 0, scale: 1 }) {
 		const bounds = transformedBox(box, matrix), scale = change.scale;
+		if (!item.node) return bounds;
 		const [a, b, c, d, e, f] = matrix;
 		Object.assign(item.node.style, {
 			left: `${(item.x + change.x + (bounds.x - item.x) * scale) * PX_PER_MM}px`,
@@ -901,6 +1090,7 @@ export class CanvasEditor {
 	}
 
 	placeShape(item, box) {
+		if (!item.node) return;
 		const x = Math.min(box.x, box.x + box.width), y = Math.min(box.y, box.y + box.height);
 		Object.assign(item.node.style, {
 			left: `${x * PX_PER_MM}px`, top: `${y * PX_PER_MM}px`,
@@ -921,7 +1111,7 @@ export class CanvasEditor {
 				handle.style.top = `${(box.y + (end ? box.height : 0) - y) * PX_PER_MM}px`;
 			}
 		}
-		if (item.contour) {
+		if (item.contour?.svg) {
 			const { svg, path } = item.contour;
 			const width = Math.abs(box.width), height = Math.abs(box.height);
 			path.removeAttribute("transform");
@@ -964,14 +1154,20 @@ export class CanvasEditor {
 			}
 		}
 		const previous = this.selected;
+		const oldItems = this.items();
 		if (this.crop && (items.length !== 1 || items[0] !== this.crop.item)) this.closeCrop();
 		if (this.selected?.items && this.selected.node?.classList.contains("edit-selection")) this.selected.node.remove();
-		for (const item of this.items()) {
-			item.node.classList.remove("selected", "multi-selected");
-			item.node.setAttribute("data-pressed", "false");
-			for (const handle of [...item.node.children]) {
-				if (handle.dataset.corner) handle.remove();
+		this.selectedSet = new Set(items);
+		const mountMembers = items.length <= VIRTUAL_EDIT_THRESHOLD;
+		for (const item of oldItems) {
+			if (item.node) {
+				item.node.classList.remove("selected", "multi-selected");
+				item.node.setAttribute("data-pressed", "false");
+				for (const handle of [...item.node.children]) {
+					if (handle.dataset.corner) handle.remove();
+				}
 			}
+			if (!this.selectedSet.has(item) || !mountMembers) this.syncItemDOM(item);
 		}
 		this.selected = items.length < 2 ? items[0] || null : { ...selectionBounds(items), items,
 			id: items.map(item => item.id), index: items[0].index, page: items[0].page, surface: items[0].surface };
@@ -988,10 +1184,18 @@ export class CanvasEditor {
 			}
 			this.selected.node = node;
 			this.nodes.set(node, this.selected);
+			if (mountMembers) {
+				for (const item of items) {
+					this.ensureNode(item);
+					if (item.needContour) this.ensureContour(item);
+				}
+			}
 			this.place(this.selected);
 			this.selected.surface.append(node);
 		} else if (items.length === 1) {
 			const item = items[0];
+			this.ensureNode(item);
+			if (item.needContour) this.ensureContour(item);
 			const handles = !canEditObject(item, "transform") ? [] : lineShape(item.shape) ? ["start", "end"]
 				: item.shape || item.oriented || canEditObject(item, "stretch") ? ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
 					: item.type === "TextObject" && canEditObject(item, "reflow") && canEditObject(item, "layoutKnown") && isAxisAlignedMatrix(item.textFrame?.matrix)
@@ -1006,16 +1210,25 @@ export class CanvasEditor {
 			this.place(item);
 		}
 		for (const item of items) {
+			if (!item.node) continue;
 			item.node.classList.add("selected");
 			item.node.classList.toggle("multi-selected", items.length > 1);
 			item.node.setAttribute("data-pressed", "true");
 		}
+		const oldParents = [...this.parentItems];
 		for (const node of this.parentNodes) node.classList.remove("edit-parent");
 		this.parentNodes.clear();
+		this.parentItems.clear();
 		for (const item of items) {
 			if (!item.parent) continue;
-			const parent = this.pageItem(item.index, item.parent)?.node;
-			if (parent) { parent.classList.add("edit-parent"); this.parentNodes.add(parent); }
+			const parentItem = this.pageItem(item.index, item.parent);
+			if (!parentItem) continue;
+			this.parentItems.add(parentItem);
+			const parentNode = this.ensureNode(parentItem);
+			if (parentNode) { parentNode.classList.add("edit-parent"); this.parentNodes.add(parentNode); }
+		}
+		for (const oldParent of oldParents) {
+			if (!this.parentItems.has(oldParent)) this.syncItemDOM(oldParent);
 		}
 		this.options.onSelect(this.selected, previous, restoring);
 	}
@@ -1118,7 +1331,7 @@ export class CanvasEditor {
 			this.cycleSelection(event);
 			return;
 		}
-		const target = this.targetAt(event), node = target?.node;
+		const target = this.targetAt(event);
 		const page = this.pages.get(event.target.closest(".page-surface"));
 		if (page) this.options.onPage?.(page.index);
 		if (event.target.closest(".edit-object, .edit-selection") || target) event.preventDefault();
@@ -1133,6 +1346,7 @@ export class CanvasEditor {
 			return;
 		}
 		if (target !== this.selected && !this.items().includes(target)) this.select(target);
+		const node = target === this.selected ? target.node : this.selected?.node || target?.node;
 		if (!node || this.options.busy()) {
 			return;
 		}
@@ -1164,14 +1378,31 @@ export class CanvasEditor {
 		this.viewer.setPointerCapture(event.pointerId);
 	}
 
+	ensureHitPaths(item) {
+		if (!item.hitPaths && item.contours) {
+			item.hitPaths = item.contours.map(contour => ({
+				path: new Path2D(contour.path),
+				rule: contour.evenOdd ? "evenodd" : "nonzero",
+				bounds: svgPathBounds(contour.path),
+			}));
+		}
+		return item.hitPaths;
+	}
+
 	contains(item, point, tolerance = 0) {
 		if (point.x < item.x - tolerance || point.x > item.x + item.width + tolerance || point.y < item.y - tolerance || point.y > item.y + item.height + tolerance) return false;
 		if (!item.contours) return point.x >= item.x && point.x <= item.x + item.width && point.y >= item.y && point.y <= item.y + item.height;
 		this.hitContext ||= document.createElement("canvas").getContext("2d");
-		item.hitPaths ||= item.contours.map(contour => ({ path: new Path2D(contour.path), rule: contour.evenOdd ? "evenodd" : "nonzero" }));
+		const paths = this.ensureHitPaths(item);
 		this.hitContext.lineWidth = tolerance * 2;
-		return item.hitPaths.some(({ path, rule }) => this.hitContext.isPointInPath(path, point.x, point.y, rule)
-			|| tolerance > 0 && this.hitContext.isPointInStroke(path, point.x, point.y));
+		for (let i = 0; i < paths.length; i++) {
+			const entry = paths[i];
+			const b = entry.bounds;
+			if (b && (point.x < b.minX - tolerance || point.x > b.maxX + tolerance || point.y < b.minY - tolerance || point.y > b.maxY + tolerance)) continue;
+			if (this.hitContext.isPointInPath(entry.path, point.x, point.y, entry.rule)
+				|| tolerance > 0 && this.hitContext.isPointInStroke(entry.path, point.x, point.y)) return true;
+		}
+		return false;
 	}
 
 	targetAt(event) {
@@ -1180,8 +1411,15 @@ export class CanvasEditor {
 			if (!target || target === this.viewer) return;
 			event = { target, clientX: event.clientX, clientY: event.clientY };
 		}
-		const direct = this.nodes.get(event.target.closest(".edit-object, .edit-selection"));
-		return event.target.dataset.corner || direct && !direct.contours && (!direct.parent || this.items().some(selected => typeof selected.id === "string" && selected.id.startsWith(direct.parent + "/"))) ? direct : this.itemsAt(event)[0];
+		const hitNode = event.target.closest(".edit-object, .edit-selection");
+		const direct = this.nodes.get(hitNode);
+		if (event.target.dataset.corner) return direct;
+		if (direct && !direct.contours && (!direct.parent || this.items().some(selected => typeof selected.id === "string" && selected.id.startsWith(direct.parent + "/")))) {
+			if (direct.items || hitNode?.classList.contains("edit-selection")) return direct;
+			const surface = direct.surface || event.target.closest(".page-surface");
+			if (!direct.virtual && !this.pages.get(surface)?.virtual) return direct;
+		}
+		return this.itemsAt(event)[0];
 	}
 
 	itemsAt(event) {
@@ -1232,7 +1470,13 @@ export class CanvasEditor {
 
 	move(event) {
 		const drag = this.drag;
-		if (!drag || drag.pointerID !== event.pointerId) {
+		if (!drag) {
+			if (this.enabled && !this.tool && !this.input && !this.crop && event.pointerType !== "touch") {
+				this.scheduleHover(event);
+			}
+			return;
+		}
+		if (drag.pointerID !== event.pointerId) {
 			return;
 		}
 		event.preventDefault();
@@ -1243,8 +1487,16 @@ export class CanvasEditor {
 			return;
 		}
 		if (drag.erase === "erase-object" || drag.erase === "erase-path") {
-			this.moveErase(event, drag);
-			this.autoScroll(drag);
+			this.enqueueErase(event, drag);
+			if (event.type === "pointerup") {
+				if (drag.frame) {
+					cancelAnimationFrame(drag.frame);
+					drag.frame = 0;
+				}
+				this.flushErase(drag, true);
+				return;
+			}
+			this.scheduleErase(drag);
 			return;
 		}
 		if (event.type === "pointerup") {
@@ -1468,8 +1720,33 @@ export class CanvasEditor {
 		const { item, rect, rotation, change } = drag;
 		if (!bypass && !drag.alignment) {
 			const selected = this.items();
-			const targets = (this.pages.get(item.surface)?.items || [])
-				.filter(member => !selected.some(entry => entry === member || typeof entry.id === "string" && typeof member.id === "string" && (entry.id.startsWith(member.id + "/") || member.id.startsWith(entry.id + "/"))));
+			const selectedItems = new Set(selected);
+			const selectedIds = new Set();
+			const selectedAncestors = new Set();
+			for (let i = 0; i < selected.length; i++) {
+				const id = selected[i]?.id;
+				if (typeof id !== "string") continue;
+				selectedIds.add(id);
+				for (let slash = id.indexOf("/"); slash >= 0; slash = id.indexOf("/", slash + 1)) {
+					selectedAncestors.add(id.slice(0, slash));
+				}
+			}
+			const pageItems = this.pages.get(item.surface)?.items || [];
+			const targets = [];
+			for (let i = 0; i < pageItems.length; i++) {
+				const member = pageItems[i];
+				if (selectedItems.has(member)) continue;
+				const id = member.id;
+				if (typeof id === "string") {
+					if (selectedIds.has(id) || selectedAncestors.has(id)) continue;
+					let excluded = false;
+					for (let slash = id.indexOf("/"); slash >= 0; slash = id.indexOf("/", slash + 1)) {
+						if (selectedIds.has(id.slice(0, slash))) { excluded = true; break; }
+					}
+					if (excluded) continue;
+				}
+				targets.push(member);
+			}
 			targets.push({ x: 0, y: 0, ...item.page });
 			drag.alignment = new AlignmentIndex(targets);
 		}
@@ -1497,7 +1774,7 @@ export class CanvasEditor {
 		this.move(event);
 		if (drag.ink) {
 			this.drag = null;
-			if (this.viewer.hasPointerCapture(drag.pointerID)) this.viewer.releasePointerCapture(drag.pointerID);
+			this.releaseCapture(drag.pointerID);
 			this.finishInk(drag);
 			return;
 		}
@@ -1518,20 +1795,20 @@ export class CanvasEditor {
 		}
 		if (drag.crop) {
 			this.drag = null;
-			this.viewer.releasePointerCapture(drag.pointerID);
+			this.releaseCapture(drag.pointerID);
 			return;
 		}
 		if (drag.marquee) {
 			this.drag = null;
 			drag.preview.remove();
-			this.viewer.releasePointerCapture(drag.pointerID);
+			this.releaseCapture(drag.pointerID);
 			return;
 		}
 		if (drag.rotate) {
 			this.drag = null;
 			drag.tip?.remove();
 			drag.item.surface.classList.remove("edit-rotating");
-			this.viewer.releasePointerCapture(drag.pointerID);
+			this.releaseCapture(drag.pointerID);
 			if (Math.abs(drag.delta) > 1e-4 && this.options.onRotate) {
 				Promise.resolve(this.options.onRotate(drag.item, drag.delta)).then(
 					() => this.restoreItem(drag.item),
@@ -1542,7 +1819,7 @@ export class CanvasEditor {
 		}
 		if (drag.shape) {
 			this.drag = null;
-			this.viewer.releasePointerCapture(drag.pointerID);
+			this.releaseCapture(drag.pointerID);
 			if (drag.annotation) {
 				const point = drag.origin || pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
 				const box = drag.box || { ...point, width: drag.annotation === "watermark" ? 0 : drag.annotation === "note" ? 5 : 40, height: drag.annotation === "watermark" ? 0 : drag.annotation === "note" ? 5 : 12 };
@@ -1573,7 +1850,7 @@ export class CanvasEditor {
 		if (drag.corner && drag.box) {
 			this.drag = null;
 			drag.extent?.remove();
-			this.viewer.releasePointerCapture(drag.pointerID);
+			this.releaseCapture(drag.pointerID);
 			const frame = drag.item.textFrame;
 			const geometry = drag.item.oriented?.box || drag.item.geometry || (frame ? { x: drag.item.x, width: textFrameBox(drag.item).width } : drag.item);
 			const changed = Object.keys(drag.box).some((key) => drag.box[key] !== geometry[key]);
@@ -1598,7 +1875,7 @@ export class CanvasEditor {
 			this.drag = null;
 			drag.extent?.remove();
 			drag.guides?.preview.remove();
-			this.viewer.releasePointerCapture(drag.pointerID);
+			this.releaseCapture(drag.pointerID);
 			Promise.resolve(this.options.onTransform(drag.item, drag.change)).then(
 				() => this.restoreItem(drag.item),
 				() => this.restoreItem(drag.item)
@@ -1615,11 +1892,15 @@ export class CanvasEditor {
 				drag.frame = 0;
 			}
 			drag.pendingEvent = null;
+			if (drag.eraseQueue) drag.eraseQueue.length = 0;
 			drag.extent?.remove();
 			drag.tip?.remove();
 			drag.item?.surface?.classList.remove("edit-rotating");
 			if (drag.hiddenArtwork) drag.hiddenArtwork.style.visibility = drag.artworkVisibility;
-			for (const item of drag.erased || []) item.node.classList.remove("erasing");
+			for (const item of drag.erased || []) {
+				item.node?.classList.remove("erasing");
+				this.syncItemDOM(item);
+			}
 			if (drag.crop) {
 				this.crop.box = drag.box;
 				this.paintCrop();
@@ -1629,9 +1910,7 @@ export class CanvasEditor {
 			if (drag.ink) this.redrawInkSurface(drag.surface);
 			if (drag.marquee) this.setSelection(drag.before);
 			if (drag.item) this.restoreItem(drag.item);
-			if (this.viewer.hasPointerCapture(drag.pointerID)) {
-				this.viewer.releasePointerCapture(drag.pointerID);
-			}
+			this.releaseCapture(drag.pointerID);
 		}
 	}
 
@@ -1902,7 +2181,7 @@ export class CanvasEditor {
 		this.focus();
 		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
 		this.drag = { erase: this.tool, page, surface, items: page.items.filter(item => !item.parent),
-			erased: new Set(), shape: "rectangle", pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY,
+			erased: new Set(), eraseQueue: [], shape: "rectangle", pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY,
 			origin: pagePoint(event.clientX, event.clientY, rect, page, rotation), rect, rotation };
 		if (this.tool === "erase-region") Object.assign(this.drag, this.createPreview(surface, page, "rectangle",
 			{ fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 }));
@@ -1917,34 +2196,81 @@ export class CanvasEditor {
 			this.drag.node.setAttribute("fill-rule", "evenodd");
 		}
 		this.viewer.setPointerCapture(event.pointerId);
-		this.moveErase(event, this.drag);
+		if (this.tool === "erase-object" || this.tool === "erase-path") {
+			this.enqueueErase(event, this.drag);
+			this.flushErase(this.drag, false);
+		} else {
+			this.moveErase(event, this.drag);
+		}
 	}
 
-	moveErase(event, drag) {
-		if (drag.erase === "erase-region" || drag.erase === "erase-redact") { this.moveShape(event, drag); return; }
+	markErased(drag, item) {
+		drag.erased.add(item);
+		const node = this.ensureNode(item);
+		if (node) node.classList.add("erasing");
+		if (item.needContour) {
+			this.ensureContour(item);
+			this.place(item);
+		}
+	}
+
+	enqueueErase(event, drag) {
+		const coalesced = event.getCoalescedEvents?.() || [];
+		if (coalesced.length) {
+			for (let i = 0; i < coalesced.length; i++) {
+				drag.eraseQueue.push({ clientX: coalesced[i].clientX, clientY: coalesced[i].clientY });
+			}
+		} else {
+			drag.eraseQueue.push({ clientX: event.clientX, clientY: event.clientY });
+		}
+	}
+
+	scheduleErase(drag) {
+		if (drag.frame) return;
+		drag.frame = requestAnimationFrame(() => {
+			drag.frame = 0;
+			if (this.drag !== drag) return;
+			this.flushErase(drag, false);
+			this.autoScroll(drag);
+			if (this.drag === drag && drag.eraseQueue.length) this.scheduleErase(drag);
+		});
+	}
+
+	flushErase(drag, final = false) {
+		const queue = drag.eraseQueue;
+		if (!queue.length) return;
 		if (drag.points) {
-			const point = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
-			const last = drag.points.at(-1);
 			const minStep = 2 * drag.page.width / Math.max(1, drag.rotation % 180 ? drag.rect.height : drag.rect.width);
-			if (last && Math.hypot(point.x - last.x, point.y - last.y) < minStep) return;
-			drag.points.push(point);
-			const box = drag.box || { x: point.x, y: point.y, width: 0, height: 0 };
-			const right = Math.max(box.x + box.width, point.x), bottom = Math.max(box.y + box.height, point.y);
-			drag.box = { x: Math.min(box.x, point.x), y: Math.min(box.y, point.y) };
-			Object.assign(drag.box, { width: right - drag.box.x, height: bottom - drag.box.y });
-			drag.path += `${drag.path ? " L" : "M"}${point.x} ${point.y}`;
-			drag.node.setAttribute("d", `${drag.path} Z`);
+			let updated = false;
+			for (let i = 0; i < queue.length; i++) {
+				const sample = queue[i];
+				const point = pagePoint(sample.clientX, sample.clientY, drag.rect, drag.page, drag.rotation);
+				const last = drag.points.at(-1);
+				if (last && Math.hypot(point.x - last.x, point.y - last.y) < minStep) continue;
+				drag.points.push(point);
+				const box = drag.box || { x: point.x, y: point.y, width: 0, height: 0 };
+				const right = Math.max(box.x + box.width, point.x), bottom = Math.max(box.y + box.height, point.y);
+				drag.box = { x: Math.min(box.x, point.x), y: Math.min(box.y, point.y) };
+				Object.assign(drag.box, { width: right - drag.box.x, height: bottom - drag.box.y });
+				drag.path += `${drag.path ? " L" : "M"}${point.x} ${point.y}`;
+				updated = true;
+			}
+			queue.length = 0;
+			if (updated) drag.node.setAttribute("d", `${drag.path} Z`);
 			return;
 		}
 		const tolerance = 3 * drag.page.width / Math.max(1, drag.rotation % 180 ? drag.rect.height : drag.rect.width);
-		const coalesced = event.getCoalescedEvents?.() || [];
-		for (const sample of coalesced.length ? coalesced : [event]) {
+		const startTime = performance.now();
+		let processed = 0;
+		while (processed < queue.length) {
+			if (!final && processed > 0 && performance.now() - startTime >= 8) break;
+			const sample = queue[processed++];
 			const point = pagePoint(sample.clientX, sample.clientY, drag.rect, drag.page, drag.rotation);
 			const prev = drag.lastErasePoint;
 			drag.lastErasePoint = point;
 			if (!prev) {
 				const hit = drag.page.hitIndex.query(point, tolerance).find(item => !item.parent && !drag.erased.has(item) && this.contains(item, point, tolerance));
-				if (hit) { drag.erased.add(hit); hit.node.classList.add("erasing"); }
+				if (hit) this.markErased(drag, hit);
 				continue;
 			}
 			const minX = Math.min(prev.x, point.x) - tolerance, minY = Math.min(prev.y, point.y) - tolerance;
@@ -1953,32 +2279,45 @@ export class CanvasEditor {
 				.filter(item => !item.parent && !drag.erased.has(item));
 			if (!candidates.length) continue;
 			const contourCandidates = [];
-			for (const candidate of candidates) {
+			for (let c = 0; c < candidates.length; c++) {
+				const candidate = candidates[c];
 				if (!candidate.contours) {
-					if (segmentIntersectsBox(prev, point, candidate)) {
-						drag.erased.add(candidate);
-						candidate.node.classList.add("erasing");
-					}
+					if (segmentIntersectsBox(prev, point, candidate)) this.markErased(drag, candidate);
 				} else if (segmentIntersectsBox(prev, point, candidate, tolerance)) {
-					contourCandidates.push(candidate);
+					const hitPaths = this.ensureHitPaths(candidate);
+					let subHit = false;
+					for (let j = 0; j < hitPaths.length; j++) {
+						const b = hitPaths[j].bounds;
+						if (!b || segmentIntersectsBox(prev, point, { x: b.minX, y: b.minY, width: b.maxX - b.minX, height: b.maxY - b.minY }, tolerance)) {
+							subHit = true;
+							break;
+						}
+					}
+					if (subHit) contourCandidates.push(candidate);
 				}
 			}
 			if (!contourCandidates.length) continue;
 			const dx = point.x - prev.x, dy = point.y - prev.y, dist = Math.hypot(dx, dy);
 			const step = Math.max(tolerance * 0.45, 0.2);
-			const steps = Math.max(1, Math.min(256, Math.ceil(dist / step)));
+			const steps = Math.max(1, Math.min(64, Math.ceil(dist / step)));
 			for (let i = 1; i <= steps; i++) {
 				const t = i / steps;
 				const pt = { x: prev.x + dx * t, y: prev.y + dy * t };
-				for (const candidate of contourCandidates) {
+				for (let c = 0; c < contourCandidates.length; c++) {
+					const candidate = contourCandidates[c];
 					if (drag.erased.has(candidate)) continue;
-					if (this.contains(candidate, pt, tolerance)) {
-						drag.erased.add(candidate);
-						candidate.node.classList.add("erasing");
-					}
+					if (this.contains(candidate, pt, tolerance)) this.markErased(drag, candidate);
 				}
 			}
 		}
+		if (processed >= queue.length) queue.length = 0;
+		else queue.splice(0, processed);
+	}
+
+	moveErase(event, drag) {
+		if (drag.erase === "erase-region" || drag.erase === "erase-redact") { this.moveShape(event, drag); return; }
+		this.enqueueErase(event, drag);
+		this.flushErase(drag, true);
 	}
 
 	activeParent(index, items = this.items()) {
@@ -2333,21 +2672,25 @@ export class CanvasEditor {
 		const editing = this.input;
 		if (rich) editing.rich = new RichTextSession(this, rich.model, rich.faces, rich.fonts, rich.resources);
 		if (source) {
-			editing.selectionListener = () => this.paintSourceSelection();
+			editing.selectionListener = () => {
+				if (this.input !== editing) return;
+				this.paintSourceSelection();
+			};
 			document.addEventListener("selectionchange", editing.selectionListener);
 		}
 		if (source) editing.history = { entries: [{ value: item.text, face, fontChoice: item.fontChoice }], index: 0 };
+		this.ensureNode(item);
 		item.artwork?.classList.add("edit-text-source");
-		item.node.classList.add("edit-text-source");
+		item.node?.classList.add("edit-text-source");
 		for (const member of hiddenMembers) {
 			member.artwork?.classList.add("edit-text-source");
-			member.node.classList.add("edit-text-source");
+			member.node?.classList.add("edit-text-source");
 		}
 		item.surface.append(input);
 		this.fitTextInput();
 		if (source) this.paintSourceText(source);
 		input.addEventListener("input", () => {
-			if (editing.composing) return;
+			if (this.input !== editing || editing.composing) return;
 			if (editing.source) {
 				const selection = document.getSelection();
 				const anchor = selection?.anchorNode;
@@ -2360,12 +2703,14 @@ export class CanvasEditor {
 			this.previewSourceText();
 		});
 		input.addEventListener("compositionstart", () => {
+			if (this.input !== editing) return;
 			editing.rich?.remember();
 			if (editing.rich) editing.rich.beforeCaret = editing.rich.selection();
 			this.rememberSourceSelection();
 			editing.composing = true;
 		});
 		input.addEventListener("compositionend", () => {
+			if (this.input !== editing) return;
 			editing.composing = false;
 			editing.compositionEndedAt = performance.now();
 			if (editing.compositionWaitFinish) editing.compositionClearTimer?.();
@@ -2387,6 +2732,7 @@ export class CanvasEditor {
 			});
 		});
 		input.addEventListener("paste", event => {
+			if (this.input !== editing) return;
 			if (editing.rich) {
 				editing.rich.paste(event).catch(error => { if (this.input === editing) this.setTextError(error); });
 				return;
@@ -2405,6 +2751,7 @@ export class CanvasEditor {
 			document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
 		});
 		input.addEventListener("beforeinput", event => {
+			if (this.input !== editing) return;
 			if (editing.rich) {
 				if (event.inputType === "historyUndo" || event.inputType === "historyRedo") {
 					event.preventDefault(); editing.rich.undo(event.inputType === "historyUndo" ? -1 : 1); return;
@@ -2438,6 +2785,7 @@ export class CanvasEditor {
 			}
 		});
 		input.addEventListener("blur", (event) => {
+			if (this.input !== editing) return;
 			editing.rich?.remember();
 			const selection = document.getSelection();
 			if (selection?.rangeCount && input.contains(selection.anchorNode)) editing.range = selection.getRangeAt(0).cloneRange();
@@ -2446,6 +2794,7 @@ export class CanvasEditor {
 				&& !this.options.keepTextFocus?.() && !this.options.busy()) this.commitText();
 		});
 		input.addEventListener("focus", () => {
+			if (this.input !== editing) return;
 			if (editing.range) {
 				const selection = document.getSelection();
 				selection.removeAllRanges();
@@ -2454,6 +2803,7 @@ export class CanvasEditor {
 			}
 		});
 		input.addEventListener("keydown", (event) => {
+			if (this.input !== editing) return;
 			if (event.key === "F3" && !event.ctrlKey && !event.metaKey && !event.altKey) return;
 			if ((event.ctrlKey || event.metaKey) && !event.altKey && (["s", "w", "tab"].includes(event.key.toLowerCase())
 				|| !event.shiftKey && ["f", "o", "p"].includes(event.key.toLowerCase()))) return;
@@ -2485,8 +2835,8 @@ export class CanvasEditor {
 				this.commitText();
 			}
 		});
-		input.addEventListener("copy", event => this.copyText(event));
-		input.addEventListener("cut", event => this.copyText(event, true));
+		input.addEventListener("copy", event => { if (this.input !== editing) return; this.copyText(event); });
+		input.addEventListener("cut", event => { if (this.input !== editing) return; this.copyText(event, true); });
 		if (editing.rich) editing.rich.render();
 		input.focus({ preventScroll: true });
 		if (!item.draft) document.getSelection().selectAllChildren(input);
@@ -2972,14 +3322,18 @@ export class CanvasEditor {
 			for (const face of editing.faces?.values() || []) document.fonts.delete(face);
 			document.fonts.delete(editing.face);
 			if (editing.item.paragraphIDs && editing.item.sourceItem) {
-				if (this.nodes.get(editing.item.sourceItem.node) === editing.item.sourceItem) {
-					if (this.selected === editing.item) this.select(editing.item.sourceItem);
-					else this.place(editing.item.sourceItem);
+				const sourceItem = editing.item.sourceItem;
+				const alive = sourceItem.node && this.nodes.get(sourceItem.node) === sourceItem
+					|| this.pageItem(sourceItem.index, sourceItem.id) === sourceItem;
+				if (alive) {
+					if (this.selected === editing.item) this.select(sourceItem);
+					else this.place(sourceItem);
 				} else if (this.selected === editing.item) {
 					this.select(null);
 				}
 			} else if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
 			if (editing.item.draft && this.selected === editing.item) this.select(null);
+			this.syncItemDOM(editing.item);
 			this.options.onTextChange();
 		}
 	}
@@ -3610,17 +3964,116 @@ function textChange(before, after) {
 	return { start, before: sliceRuns(before, start, endBefore), after: sliceRuns(after, start, endAfter) };
 }
 
+function svgPathBounds(d) {
+	if (!d || typeof d !== "string") return null;
+	const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
+	if (!tokens || !tokens.length) return null;
+	let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+	let x = 0, y = 0, sx = 0, sy = 0, cmd = "";
+	const include = (px, py) => {
+		if (px < minX) minX = px;
+		if (px > maxX) maxX = px;
+		if (py < minY) minY = py;
+		if (py > maxY) maxY = py;
+	};
+	let i = 0;
+	while (i < tokens.length) {
+		const token = tokens[i];
+		if (/[a-zA-Z]/.test(token)) {
+			cmd = token;
+			i++;
+			if (cmd === "Z" || cmd === "z") { x = sx; y = sy; }
+			continue;
+		}
+		if (!cmd) return null;
+		const rel = cmd >= "a" && cmd <= "z";
+		const op = cmd.toUpperCase();
+		if (op === "A" || op === "S" || op === "T") return null;
+		if (op === "M" || op === "L") {
+			if (i + 1 >= tokens.length) break;
+			const nx = Number(tokens[i++]), ny = Number(tokens[i++]);
+			x = rel ? x + nx : nx;
+			y = rel ? y + ny : ny;
+			if (op === "M") { sx = x; sy = y; cmd = rel ? "l" : "L"; }
+			include(x, y);
+		} else if (op === "H") {
+			const nx = Number(tokens[i++]);
+			x = rel ? x + nx : nx;
+			include(x, y);
+		} else if (op === "V") {
+			const ny = Number(tokens[i++]);
+			y = rel ? y + ny : ny;
+			include(x, y);
+		} else if (op === "Q") {
+			if (i + 3 >= tokens.length) break;
+			const x1 = Number(tokens[i++]), y1 = Number(tokens[i++]);
+			const nx = Number(tokens[i++]), ny = Number(tokens[i++]);
+			include(rel ? x + x1 : x1, rel ? y + y1 : y1);
+			x = rel ? x + nx : nx;
+			y = rel ? y + ny : ny;
+			include(x, y);
+		} else if (op === "C") {
+			if (i + 5 >= tokens.length) break;
+			const x1 = Number(tokens[i++]), y1 = Number(tokens[i++]);
+			const x2 = Number(tokens[i++]), y2 = Number(tokens[i++]);
+			const nx = Number(tokens[i++]), ny = Number(tokens[i++]);
+			include(rel ? x + x1 : x1, rel ? y + y1 : y1);
+			include(rel ? x + x2 : x2, rel ? y + y2 : y2);
+			x = rel ? x + nx : nx;
+			y = rel ? y + ny : ny;
+			include(x, y);
+		} else {
+			return null;
+		}
+	}
+	return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+}
+
+function textOffsetInInput(input, targetNode, targetOffset) {
+	if (targetNode === input && targetOffset === 0) return 0;
+	let length = 0;
+	const prevByParent = new Map();
+	const stopChild = targetNode.nodeType === 1 ? targetNode.childNodes[targetOffset] || null : null;
+	let enteredTarget = targetNode === input;
+	const walker = document.createTreeWalker(input, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+	let node;
+	while ((node = walker.nextNode())) {
+		if (stopChild && node === stopChild) break;
+		if (enteredTarget && !targetNode.contains(node)) break;
+		if (node.nodeName === "BR" && node.dataset?.textWrap) continue;
+		const parent = node.parentNode;
+		const previous = prevByParent.get(parent);
+		const block = node.nodeName === "DIV" || node.nodeName === "P";
+		if (previous && (block || previous.nodeName === "DIV" || previous.nodeName === "P") && previous.nodeName !== "BR") {
+			length += 1;
+		}
+		prevByParent.set(parent, node);
+		if (node === targetNode) {
+			if (node.nodeType === 3) {
+				length += Math.min(targetOffset, node.nodeValue.length);
+				break;
+			}
+			if (targetOffset === 0) break;
+			enteredTarget = true;
+			continue;
+		}
+		if (node.nodeType === 3) {
+			length += node.nodeValue.length;
+		} else if (node.nodeName === "BR" && node.nextSibling && node.nextSibling !== stopChild) {
+			length += 1;
+		}
+	}
+	return length;
+}
+
 function editTextSelection(input, saved) {
 	const selection = document.getSelection();
 	const points = saved ? [[saved.startContainer, saved.startOffset], [saved.endContainer, saved.endOffset]]
 		: selection?.rangeCount ? [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]] : null;
 	if (!points || points.some(([node]) => !input.contains(node))) return null;
-	return points.map(([node, position]) => {
-		const range = document.createRange();
-		range.selectNodeContents(input);
-		range.setEnd(node, position);
-		return editTextValue(range.cloneContents()).length;
-	});
+	const first = textOffsetInInput(input, points[0][0], points[0][1]);
+	if (points[0][0] === points[1][0] && points[0][1] === points[1][1]) return [first, first];
+	return [first, textOffsetInInput(input, points[1][0], points[1][1])];
 }
 
 function restoreTextSelection(positions, caret, saved) {

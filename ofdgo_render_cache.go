@@ -20,6 +20,7 @@ import (
 	"errors"
 	"image"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +56,7 @@ type Runtime struct {
 	options          RuntimeOptions
 	snapshotDisabled bool
 	pool             *ConversionPool
+	activeRenders    atomic.Int32
 	mu               sync.Mutex
 	used             atomic.Int64
 	limit            atomic.Int64
@@ -62,17 +64,19 @@ type Runtime struct {
 	order            list.List
 }
 
-// cacheNode 保存共享缓存成本、唯一扣减标记与弱引用淘汰操作
+// cacheNode 保存共享缓存成本、唯一扣减标记、Clock访问位与弱引用淘汰操作
 type cacheNode struct {
-	cost    int64
-	removed atomic.Bool
-	element *list.Element
-	evict   func()
+	cost       int64
+	removed    atomic.Bool
+	referenced atomic.Bool
+	element    *list.Element
+	alive      func() bool
+	evict      func()
 }
 
 // renderCache 按估算字节数限制派生渲染数据，淘汰不修改源资源
 type renderCache[K comparable, V any] struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	runtime     *Runtime
 	limit, used int
 	entries     map[K]*list.Element
@@ -87,12 +91,13 @@ type renderCacheLoad[V any] struct {
 	err   error
 }
 
-// renderCacheEntry 保存缓存值及内存成本
+// renderCacheEntry 保存缓存值、Clock访问位及内存成本
 type renderCacheEntry[K comparable, V any] struct {
-	key   K
-	value V
-	cost  int
-	node  *cacheNode
+	key        K
+	value      V
+	cost       int
+	node       *cacheNode
+	referenced atomic.Bool
 }
 
 // imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
@@ -103,9 +108,9 @@ type gfxSurfaceCacheKey struct{}
 
 // gfxSurfaceCache 管理跨页复用的文档公共与模板图像Surface预算缓存及跨页复现探测
 type gfxSurfaceCache struct {
-	cache *renderCache[image.Image, *gfxgo.Surface]
-	mu    sync.Mutex
-	seen  map[image.Image]struct{}
+	cache    *renderCache[image.Image, *gfxgo.Surface]
+	mu       sync.Mutex
+	seenPath map[string]struct{}
 }
 
 // clearOnPathCaseChange 标记效果图像缓存受包路径大小写兼容模式影响
@@ -114,14 +119,14 @@ func (imageEffectCacheKey) clearOnPathCaseChange() {}
 // clearOnPathCaseChange 标记光栅图像Surface缓存受包路径大小写兼容模式影响
 func (gfxSurfaceCacheKey) clearOnPathCaseChange() {}
 
-// clear 释放共享Surface缓存及已见图像集合
+// clear 释放共享Surface缓存及已见资源路径集合
 func (c *gfxSurfaceCache) clear() {
 	if c == nil {
 		return
 	}
 	c.cache.clear()
 	c.mu.Lock()
-	c.seen = nil
+	c.seenPath = nil
 	c.mu.Unlock()
 }
 
@@ -134,25 +139,25 @@ func (c *gfxSurfaceCache) maxItemBytes() int {
 	return c.cache.limit / 2
 }
 
-// markAndCheckShared 记录文档公共图像指针并在第二次及以上跨页复现时返回true
-// 入参: key 图像指针键
+// markAndCheckShared 记录文档图像资源路径并在第二次及以上跨页复现时返回true
+// 入参: resPath 规范化图像资源路径
 // 返回: bool 是否已被跨页复用
-func (c *gfxSurfaceCache) markAndCheckShared(key image.Image) bool {
-	if c == nil || key == nil {
+func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
+	if c == nil || resPath == "" {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.seen == nil {
-		c.seen = make(map[image.Image]struct{})
+	if c.seenPath == nil {
+		c.seenPath = make(map[string]struct{})
 	}
-	if _, ok := c.seen[key]; ok {
+	if _, ok := c.seenPath[resPath]; ok {
 		return true
 	}
-	if len(c.seen) >= 4096 {
-		clear(c.seen)
+	if len(c.seenPath) >= 1024 {
+		clear(c.seenPath)
 	}
-	c.seen[key] = struct{}{}
+	c.seenPath[resPath] = struct{}{}
 	return false
 }
 
@@ -304,7 +309,7 @@ func (r *Runtime) Clear() {
 	if r == nil {
 		return
 	}
-	for r.evictOne() {
+	for r.evictOne(true) {
 	}
 }
 
@@ -315,6 +320,74 @@ func (r *Runtime) CacheUsage() int64 {
 		return 0
 	}
 	return r.used.Load()
+}
+
+// parallelism 返回运行时允许的最大并发计算核数
+// 返回: int 并发核数
+func (r *Runtime) parallelism() int {
+	if r != nil && r.pool != nil {
+		return r.pool.Parallelism()
+	}
+	if r != nil && r.options.Parallelism > 0 {
+		return r.options.Parallelism
+	}
+	return max(1, runtime.GOMAXPROCS(0))
+}
+
+// beginRender 递增活跃渲染计数并返回幂等释放闭包
+// 返回: func() 渲染结束释放函数
+func (r *Runtime) beginRender() func() {
+	if r == nil {
+		return func() {}
+	}
+	r.activeRenders.Add(1)
+	var done atomic.Bool
+	return func() {
+		if done.CompareAndSwap(false, true) {
+			r.activeRenders.Add(-1)
+		}
+	}
+}
+
+// renderWorkers 按显式配置或当前活跃渲染数动态分配单页光栅并行工作核数
+// 入参: explicit 调用方显式指定的工作核数
+// 返回: int 建议工作核数
+func (r *Runtime) renderWorkers(explicit int) int {
+	if explicit > 0 {
+		return explicit
+	}
+	if r == nil {
+		return 0
+	}
+	p := r.parallelism()
+	active := max(1, int(r.activeRenders.Load()))
+	return max(1, p/active)
+}
+
+// evictLocalVictim 在持有写锁时按Second-Chance Clock淘汰本地最冷条目并返回待摘除全局节点
+// 返回: *cacheNode 待从全局队列摘除的节点
+func (c *renderCache[K, V]) evictLocalVictim() *cacheNode {
+	n := c.order.Len()
+	if n == 0 {
+		return nil
+	}
+	limit := min(64, n)
+	for range limit {
+		item := c.order.Back()
+		if item == nil {
+			return nil
+		}
+		entry := item.Value.(*renderCacheEntry[K, V])
+		if entry.referenced.Swap(false) {
+			c.order.MoveToFront(item)
+			continue
+		}
+		return c.removeLocal(item)
+	}
+	if item := c.order.Back(); item != nil {
+		return c.removeLocal(item)
+	}
+	return nil
 }
 
 // putLocked 在持有本地缓存锁时替换本地条目并按本地预算淘汰
@@ -329,10 +402,10 @@ func (c *renderCache[K, V]) putLocked(key K, value V, cost int) {
 	if c.entries == nil {
 		c.entries = make(map[K]*list.Element)
 	}
-	for cost > c.limit-c.used {
-		c.removeLocal(c.order.Back())
+	for cost > c.limit-c.used && c.order.Len() > 0 {
+		c.evictLocalVictim()
 	}
-	entry := renderCacheEntry[K, V]{key: key, value: value, cost: cost}
+	entry := &renderCacheEntry[K, V]{key: key, value: value, cost: cost}
 	item := c.order.PushFront(entry)
 	c.entries[key] = item
 	c.used += cost
@@ -342,7 +415,7 @@ func (c *renderCache[K, V]) putLocked(key K, value V, cost int) {
 // 入参: item 缓存条目
 // 返回: *cacheNode 待从全局队列摘除的节点
 func (c *renderCache[K, V]) removeLocal(item *list.Element) *cacheNode {
-	entry := item.Value.(renderCacheEntry[K, V])
+	entry := item.Value.(*renderCacheEntry[K, V])
 	c.used -= entry.cost
 	c.order.Remove(item)
 	delete(c.entries, entry.key)
@@ -371,16 +444,24 @@ func (c *renderCache[K, V]) clear() {
 	}
 }
 
-// get 读取缓存并更新使用顺序
+// get 在共享读锁快路读取缓存并以无锁原子标位记录Clock访问热度
 // 入参: key 缓存键
 // 返回: V 缓存值, bool 是否命中
 func (c *renderCache[K, V]) get(key K) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
 	if item := c.entries[key]; item != nil {
-		c.order.MoveToFront(item)
-		return item.Value.(renderCacheEntry[K, V]).value, true
+		entry := item.Value.(*renderCacheEntry[K, V])
+		if !entry.referenced.Load() {
+			entry.referenced.Store(true)
+		}
+		if entry.node != nil && !entry.node.referenced.Load() {
+			entry.node.referenced.Store(true)
+		}
+		value := entry.value
+		c.mu.RUnlock()
+		return value, true
 	}
+	c.mu.RUnlock()
 	var zero V
 	return zero, false
 }
@@ -419,39 +500,44 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	if c.entries == nil {
 		c.entries = make(map[K]*list.Element)
 	}
-	for cost > c.limit-c.used {
-		if node := c.removeLocal(c.order.Back()); node != nil {
+	for cost > c.limit-c.used && c.order.Len() > 0 {
+		if node := c.evictLocalVictim(); node != nil {
 			detached = append(detached, node)
 		}
 	}
-	entry := renderCacheEntry[K, V]{key: key, value: value, cost: cost}
+	entry := &renderCacheEntry[K, V]{key: key, value: value, cost: cost}
 	item := c.order.PushFront(entry)
 	c.entries[key] = item
 	c.used += cost
 	if r != nil {
 		ref, entryRef := weak.Make(c), weak.Make(item)
 		var node *cacheNode
-		node = &cacheNode{cost: int64(cost), evict: func() {
-			cache := ref.Value()
-			if cache == nil {
-				return
-			}
-			cache.mu.Lock()
-			defer cache.mu.Unlock()
-			previous := entryRef.Value()
-			if previous == nil {
-				return
-			}
-			current := previous.Value.(renderCacheEntry[K, V])
-			if cache.entries[current.key] != previous || current.node != node {
-				return
-			}
-			cache.used -= current.cost
-			cache.order.Remove(previous)
-			delete(cache.entries, current.key)
-		}}
+		node = &cacheNode{
+			cost: int64(cost),
+			alive: func() bool {
+				return ref.Value() != nil && entryRef.Value() != nil
+			},
+			evict: func() {
+				cache := ref.Value()
+				if cache == nil {
+					return
+				}
+				cache.mu.Lock()
+				defer cache.mu.Unlock()
+				previous := entryRef.Value()
+				if previous == nil {
+					return
+				}
+				current := previous.Value.(*renderCacheEntry[K, V])
+				if cache.entries[current.key] != previous || current.node != node {
+					return
+				}
+				cache.used -= current.cost
+				cache.order.Remove(previous)
+				delete(cache.entries, current.key)
+			},
+		}
 		entry.node = node
-		item.Value = entry
 		r.used.Add(int64(cost))
 		added = node
 	}
@@ -476,7 +562,7 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	}
 }
 
-// load 复用缓存并合并并发请求，等待取消不影响正在读取的任务
+// load 复用缓存并合并并发请求，命中走读锁快路，等待取消不影响正在读取的任务
 // 入参: ctx 当前任务Context, key 缓存键, read 加载数据及其内存成本
 // 返回: V 缓存值, error 读取或取消错误
 func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int, error)) (V, error) {
@@ -488,10 +574,30 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
+		c.mu.RLock()
+		if item := c.entries[key]; item != nil {
+			entry := item.Value.(*renderCacheEntry[K, V])
+			if !entry.referenced.Load() {
+				entry.referenced.Store(true)
+			}
+			if entry.node != nil && !entry.node.referenced.Load() {
+				entry.node.referenced.Store(true)
+			}
+			value := entry.value
+			c.mu.RUnlock()
+			return value, nil
+		}
+		c.mu.RUnlock()
 		c.mu.Lock()
 		if item := c.entries[key]; item != nil {
-			c.order.MoveToFront(item)
-			value := item.Value.(renderCacheEntry[K, V]).value
+			entry := item.Value.(*renderCacheEntry[K, V])
+			if !entry.referenced.Load() {
+				entry.referenced.Store(true)
+			}
+			if entry.node != nil && !entry.node.referenced.Load() {
+				entry.node.referenced.Store(true)
+			}
+			value := entry.value
 			c.mu.Unlock()
 			return value, nil
 		}
@@ -582,7 +688,7 @@ func (r *Runtime) refresh() {
 func (r *Runtime) reserve(cost int64) {
 	limit := r.limit.Load()
 	for r.used.Load()+cost > limit {
-		if !r.evictOne() {
+		if !r.evictOne(false) {
 			return
 		}
 	}
@@ -592,7 +698,7 @@ func (r *Runtime) reserve(cost int64) {
 // 入参: limit 目标缓存上限
 func (r *Runtime) trim(limit int64) {
 	for r.used.Load() > limit {
-		if !r.evictOne() {
+		if !r.evictOne(false) {
 			return
 		}
 	}
@@ -614,22 +720,61 @@ func (r *Runtime) detachNodes(nodes []*cacheNode) {
 	r.mu.Unlock()
 }
 
-// evictOne 弹出最久未访问节点并在释放运行时锁后执行本地淘汰
+// evictOne 按Second-Chance Clock弹出最冷节点并顺带回收失效弱引用僵尸节点，释放运行时锁后执行本地淘汰
+// 入参: force 是否跳过热度标记强制弹出队尾节点
 // 返回: bool 是否成功弹出节点
-func (r *Runtime) evictOne() bool {
+func (r *Runtime) evictOne(force bool) bool {
 	r.mu.Lock()
-	item := r.order.Back()
-	if item == nil {
+	n := r.order.Len()
+	if n == 0 {
 		r.mu.Unlock()
 		return false
 	}
-	node := item.Value.(*cacheNode)
-	r.order.Remove(item)
-	node.element = nil
+	var victim *cacheNode
+	if !force {
+		limit := min(64, n)
+		for range limit {
+			item := r.order.Back()
+			if item == nil {
+				break
+			}
+			node := item.Value.(*cacheNode)
+			if node.removed.Load() || (node.alive != nil && !node.alive()) {
+				r.order.Remove(item)
+				node.element = nil
+				if node.removed.CompareAndSwap(false, true) {
+					r.used.Add(-node.cost)
+				}
+				r.mu.Unlock()
+				return true
+			}
+			if node.referenced.Swap(false) {
+				r.order.MoveToFront(item)
+				continue
+			}
+			r.order.Remove(item)
+			node.element = nil
+			victim = node
+			break
+		}
+	}
+	if victim == nil {
+		if item := r.order.Back(); item != nil {
+			node := item.Value.(*cacheNode)
+			r.order.Remove(item)
+			node.element = nil
+			victim = node
+		}
+	}
 	r.mu.Unlock()
-	if node.removed.CompareAndSwap(false, true) {
-		r.used.Add(-node.cost)
-		node.evict()
+	if victim == nil {
+		return false
+	}
+	if victim.removed.CompareAndSwap(false, true) {
+		r.used.Add(-victim.cost)
+		if victim.alive == nil || victim.alive() {
+			victim.evict()
+		}
 	}
 	return true
 }
@@ -676,10 +821,13 @@ func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
 // 入参: src 源渲染器, dst 目标子渲染器
 func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	dst.sharedBackendStates[svgResourceCacheKey{}] = src.svgImageResources()
+	dst.sharedBackendStates[svgImageIndexCacheKey{}] = src.svgImageIndex()
 	dst.sharedBackendStates[svgTemplateCacheKey{}] = src.svgTemplateFragments()
 	dst.sharedBackendStates[imageEffectCacheKey{}] = src.imageEffectCache()
 	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = src.gfxSurfaceCache()
+	dst.sharedBackendStates[gfxSharedPatternCacheKey{}] = src.gfxSharedPatterns()
 	if isDefaultStampBackends(src.backends) {
 		dst.sharedBackendStates[stampContentStateKey{}] = src.stampContentState()
+		dst.sharedBackendStates[svgStampCacheKey{}] = src.svgStampFragments()
 	}
 }

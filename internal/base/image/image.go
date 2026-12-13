@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -97,8 +98,15 @@ func DecodeContext(ctx context.Context, data []byte) (img image.Image, format st
 		return img, format, err
 	}
 	if IsJBIG2(data) {
-		img, err := DecodeJBIG2Context(ctx, data)
-		return img, "jbig2", err
+		packed, err := DecodeJBIG2PackedContext(ctx, data)
+		if err == nil {
+			return &packed, "jbig2", nil
+		}
+		if errors.Is(err, jbig2.ErrColorPage) {
+			img, err := DecodeJBIG2Context(ctx, data)
+			return img, "jbig2", err
+		}
+		return nil, "jbig2", err
 	}
 	img, format, err = image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	if err == nil {
@@ -709,6 +717,50 @@ func CopyRowToNRGBA(dst []byte, src image.Image, y int) {
 			di := x * 4
 			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
 		}
+	case *jbig2.PackedBitmap:
+		if s == nil {
+			clear(dst[:w*4])
+			return
+		}
+		rb := s.Row(sy)
+		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
+			for x := range w {
+				v := s.GrayAt(bounds.Min.X+x, sy).Y
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+			}
+			return
+		}
+		for x := range w {
+			sx := bounds.Min.X + x
+			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+			v := -bit
+			if s.Inverted {
+				v = bit - 1
+			}
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+		}
+	case jbig2.PackedBitmap:
+		rb := s.Row(sy)
+		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
+			for x := range w {
+				v := s.GrayAt(bounds.Min.X+x, sy).Y
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+			}
+			return
+		}
+		for x := range w {
+			sx := bounds.Min.X + x
+			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+			v := -bit
+			if s.Inverted {
+				v = bit - 1
+			}
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+		}
 	case *image.YCbCr:
 		yOff := s.YOffset(bounds.Min.X, sy)
 		yRow := s.Y[yOff : yOff+w]
@@ -780,7 +832,7 @@ func AlphaAt(img image.Image, x, y int) uint32 {
 	switch source := img.(type) {
 	case *maskedTIFFImage:
 		return source.alphaAt(x, y)
-	case *image.YCbCr, *image.CMYK, *image.Gray, *image.Gray16:
+	case *image.YCbCr, *image.CMYK, *image.Gray, *image.Gray16, jbig2.PackedBitmap, *jbig2.PackedBitmap:
 		return 65535
 	case *image.NYCbCrA:
 		if !image.Pt(x, y).In(source.Rect) {
@@ -870,6 +922,15 @@ func NRGBA64At(img image.Image, x, y int) color.NRGBA64 {
 		c := src.NRGBAAt(x, y)
 		return color.NRGBA64{R: uint16(c.R) * 257, G: uint16(c.G) * 257, B: uint16(c.B) * 257, A: uint16(c.A) * 257}
 	case *image.Gray:
+		v := uint16(src.GrayAt(x, y).Y) * 257
+		return color.NRGBA64{R: v, G: v, B: v, A: 0xffff}
+	case jbig2.PackedBitmap:
+		v := uint16(src.GrayAt(x, y).Y) * 257
+		return color.NRGBA64{R: v, G: v, B: v, A: 0xffff}
+	case *jbig2.PackedBitmap:
+		if src == nil {
+			return color.NRGBA64{A: 0xffff}
+		}
 		v := uint16(src.GrayAt(x, y).Y) * 257
 		return color.NRGBA64{R: v, G: v, B: v, A: 0xffff}
 	case *image.Gray16:

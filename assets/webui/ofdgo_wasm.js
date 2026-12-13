@@ -10,6 +10,35 @@ function zeroBuffer(value) {
 	if (ArrayBuffer.isView(value)) new Uint8Array(value.buffer, value.byteOffset, value.byteLength).fill(0);
 }
 
+function collectTransferables(data) {
+	if (!data || typeof data !== "object") return [];
+	const buffers = [];
+	const seen = new Set();
+	const wasmBuffer = engineMemory?.buffer || null;
+	const add = view => {
+		if (!view || !ArrayBuffer.isView(view) || !view.byteLength) return;
+		const buffer = view.buffer;
+		if (!(buffer instanceof ArrayBuffer) || buffer === wasmBuffer || seen.has(buffer)) return;
+		seen.add(buffer);
+		buffers.push(buffer);
+	};
+	add(data.bytes);
+	add(data.__svgBytes);
+	const packed = data.__json;
+	if (packed && typeof packed === "object") {
+		for (const key in packed) add(packed[key]);
+	}
+	const images = data.images;
+	if (Array.isArray(images)) {
+		for (let i = 0; i < images.length; i++) add(images[i]?.bytes);
+	}
+	const fonts = data.fonts;
+	if (Array.isArray(fonts)) {
+		for (let i = 0; i < fonts.length; i++) add(fonts[i]?.data);
+	}
+	return buffers;
+}
+
 function yieldDone(channel, signal, done, err, before) {
 	const deliver = (message, aborted) => {
 		try { done(message, aborted); } catch {}
@@ -357,7 +386,7 @@ async function handleMessage(engine, { id, name, args }) {
 			await output.abort();
 		}
 		output = null;
-		const transfer = [...new Set([result.data?.bytes, ...(result.data?.images || []).map(image => image.bytes), ...(result.data?.fonts || []).map(font => font.data)].filter(bytes => bytes?.byteLength).map(bytes => bytes.buffer))];
+		const transfer = collectTransferables(result.data);
 		postMessage({ id, ...result, memory: engineMemory.buffer.byteLength }, transfer);
 	} catch (err) {
 		await output?.abort().catch(() => {});

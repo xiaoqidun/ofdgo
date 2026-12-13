@@ -30,6 +30,11 @@ type wasmEngineRegistry struct {
 	slots   map[string]*wasmEngineSlot
 }
 
+// wasmQueuedRequest 保存单个排队或执行中WASM请求的唯一取消句柄
+type wasmQueuedRequest struct {
+	cancel context.CancelFunc
+}
+
 // wasmEngineSlot 为单个浏览器业务会话提供串行门控与安全关闭保护
 type wasmEngineSlot struct {
 	engine     *businessEngine
@@ -41,6 +46,8 @@ type wasmEngineSlot struct {
 	lifeCancel context.CancelFunc
 	cancelCtx  context.CancelFunc
 	closeErr   error
+	queuedMu   sync.Mutex
+	queued     map[string]*wasmQueuedRequest
 }
 
 // newWasmEngineRegistry 创建浏览器业务会话注册表
@@ -175,6 +182,60 @@ func (s *wasmEngineSlot) cancelActive() {
 	}
 }
 
+// registerRequest 为单个排队或执行中的请求创建可按请求标识取消的Context
+// 入参: requestID 请求标识
+// 返回: context.Context 请求Context, func() 释放清理回调
+func (s *wasmEngineSlot) registerRequest(requestID string) (context.Context, func()) {
+	parent := s.lifeCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if requestID == "" {
+		return ctx, cancel
+	}
+	entry := &wasmQueuedRequest{cancel: cancel}
+	s.queuedMu.Lock()
+	if s.queued == nil {
+		s.queued = make(map[string]*wasmQueuedRequest)
+	}
+	prev := s.queued[requestID]
+	s.queued[requestID] = entry
+	s.queuedMu.Unlock()
+	if prev != nil && prev.cancel != nil {
+		prev.cancel()
+	}
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			s.queuedMu.Lock()
+			if s.queued != nil && s.queued[requestID] == entry {
+				delete(s.queued, requestID)
+			}
+			s.queuedMu.Unlock()
+			cancel()
+		})
+	}
+}
+
+// cancelRequest 按请求标识立即取消排队中或执行中的业务请求
+// 入参: requestID 请求标识
+// 返回: bool 是否找到并取消对应请求
+func (s *wasmEngineSlot) cancelRequest(requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	s.queuedMu.Lock()
+	entry := s.queued[requestID]
+	delete(s.queued, requestID)
+	s.queuedMu.Unlock()
+	if entry != nil && entry.cancel != nil {
+		entry.cancel()
+		return true
+	}
+	return false
+}
+
 // finishClose 在持有串行门控时释放底层业务资源并置空会话引擎引用
 // 入参: engine 待清理的业务引擎
 // 返回: error 资源关闭错误
@@ -199,6 +260,14 @@ func (s *wasmEngineSlot) finishClose(engine *businessEngine) error {
 		engine.source = nil
 		engine.sourceWarnings = nil
 	}
+	s.queuedMu.Lock()
+	for key, entry := range s.queued {
+		if entry != nil && entry.cancel != nil {
+			entry.cancel()
+		}
+		delete(s.queued, key)
+	}
+	s.queuedMu.Unlock()
 	s.mu.Lock()
 	s.engine = nil
 	s.closeErr = err

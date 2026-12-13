@@ -127,6 +127,7 @@ type RasterCommand struct {
 	GroupAlpha       uint8
 	imageShared      bool
 	imagePagePrivate bool
+	imageResPath     string
 }
 
 // RasterPaint 预乘RGBA纯色或渐变，Gradient非空时忽略Color
@@ -409,8 +410,6 @@ func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageCo
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	prefetch := &pageImagePrefetch{}
-	ctx = context.WithValue(ctx, pageImagePrefetchKey{}, prefetch)
 	return (OFDCompiler{}).CompilePage(ctx, r, page)
 }
 
@@ -467,15 +466,22 @@ func (b DefaultBackend) renderTransientImage(ctx context.Context, page *RasterPa
 }
 
 // renderCompiledImage 将已预编译的gfxCompiledScene光栅化为独立RGBA图像并释放临时池化表面
-// 入参: ctx 取消Context, compiled 已编译场景
+// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景
 // 返回: image.Image 独立图像, error 绘制或取消错误
-func (b DefaultBackend) renderCompiledImage(ctx context.Context, compiled *gfxCompiledScene) (image.Image, error) {
+func (b DefaultBackend) renderCompiledImage(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene) (image.Image, error) {
 	defer compiled.release()
+	if rt != nil {
+		defer rt.beginRender()()
+	}
+	workers := renderTileWorkers(ctx)
+	if workers <= 0 && rt != nil {
+		workers = rt.renderWorkers(0)
+	}
 	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
 	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
 		ColorSpace: b.ColorSpace.gfxSpace(),
 		Background: compiled.background,
-		Workers:    renderTileWorkers(ctx),
+		Workers:    workers,
 		GlyphCache: gfxgo.DefaultGlyphCache(),
 	}); err != nil {
 		return nil, err
@@ -484,10 +490,17 @@ func (b DefaultBackend) renderCompiledImage(ctx context.Context, compiled *gfxCo
 }
 
 // renderCompiledPooled 将已预编译的gfxCompiledScene光栅化至调用方持久画布或池化Surface并返回精确不透明标记
-// 入参: ctx 取消Context, compiled 已编译场景, scratch 可选调用方独占持久画布指针
+// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景, scratch 可选调用方独占持久画布指针
 // 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
-func (b DefaultBackend) renderCompiledPooled(ctx context.Context, compiled *gfxCompiledScene, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
+func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
 	defer compiled.release()
+	if rt != nil {
+		defer rt.beginRender()()
+	}
+	workers := renderTileWorkers(ctx)
+	if workers <= 0 && rt != nil {
+		workers = rt.renderWorkers(0)
+	}
 	space := b.ColorSpace.gfxSpace()
 	bg := compiled.background
 	if bg == nil {
@@ -518,7 +531,7 @@ func (b DefaultBackend) renderCompiledPooled(ctx context.Context, compiled *gfxC
 		if err := gfxgo.Render(ctx, compiled.scene, &dstSurf, gfxgo.RenderOptions{
 			ColorSpace: space,
 			Background: bg,
-			Workers:    renderTileWorkers(ctx),
+			Workers:    workers,
 			GlyphCache: gfxgo.DefaultGlyphCache(),
 		}); err != nil {
 			return nil, false, nil, err
@@ -532,7 +545,7 @@ func (b DefaultBackend) renderCompiledPooled(ctx context.Context, compiled *gfxC
 	if err := gfxgo.Render(ctx, compiled.scene, dstSurf, gfxgo.RenderOptions{
 		ColorSpace: space,
 		Background: bg,
-		Workers:    renderTileWorkers(ctx),
+		Workers:    workers,
 		GlyphCache: gfxgo.DefaultGlyphCache(),
 	}); err != nil {
 		dstSurf.Release()
@@ -1090,8 +1103,6 @@ func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, 
 	if err := r.compatibility.Validate(); err != nil {
 		return nil, err
 	}
-	prefetch := &pageImagePrefetch{}
-	ctx = context.WithValue(ctx, pageImagePrefetchKey{}, prefetch)
 	prevCtx := r.pageContext
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
@@ -1156,13 +1167,13 @@ func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, 
 // 入参: ctx 取消Context, cmd 图像绘制指令, state 当前场景录制状态
 // 返回: *gfxgo.Surface 图像表面, image.Rectangle 图像边界, error 解码、转换或取消错误
 func acquireRasterImageSurface(ctx context.Context, cmd RasterCommand, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
-	return acquireImageSurface(ctx, cmd.Image, cmd.imageShared, cmd.imagePagePrivate, state)
+	return acquireImageSurface(ctx, cmd.Image, cmd.imageResPath, cmd.imageShared, cmd.imagePagePrivate, state)
 }
 
 // acquireImageSurface 按图像共享属性与尺寸分流获取只读或临时池化gfxgo.Surface
-// 入参: ctx 取消Context, img 源图像, shared 是否跨页共享, pagePrivate 是否页面私有资源, state 当前场景录制状态
+// 入参: ctx 取消Context, img 源图像, resPath 可选图像资源路径, shared 是否跨页共享, pagePrivate 是否页面私有资源, state 当前场景录制状态
 // 返回: *gfxgo.Surface 图像表面, image.Rectangle 图像边界, error 解码、转换或取消错误
-func acquireImageSurface(ctx context.Context, img image.Image, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
+func acquireImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
 	rawKey := unwrapEncodedImage(img)
 	ptrKey := isPointerImage(rawKey)
 	if ptrKey && state.pageSurfaces != nil {
@@ -1177,7 +1188,7 @@ func acquireImageSurface(ctx context.Context, img image.Image, shared, pagePriva
 	bounds := img.Bounds()
 	pxBytes := int64(bounds.Dx()) * int64(bounds.Dy()) * 4
 	canCache := state.surfaceCache != nil && ptrKey && !pagePrivate && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
-	useSharedCache := canCache && (shared || pxBytes < transientImageSurfaceThreshold || state.surfaceCache.markAndCheckShared(rawKey))
+	useSharedCache := canCache && (shared || pxBytes < transientImageSurfaceThreshold || state.surfaceCache.markAndCheckShared(resPath))
 	var surf *gfxgo.Surface
 	var err error
 	if useSharedCache {

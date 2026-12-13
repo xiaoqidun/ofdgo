@@ -27,6 +27,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
@@ -76,6 +77,16 @@ type declaredFontEntry struct {
 	key      string
 	fontPath string
 	font     Font
+}
+
+// declaredFontsStore 在只读阅读器及Fork间并发共享全书已声明字体与页面局部资源解析结果
+type declaredFontsStore struct {
+	mu         sync.Mutex
+	ready      bool
+	ignoreCase bool
+	entries    []declaredFontEntry
+	pageRes    []*parsedRes
+	loading    chan struct{}
 }
 
 // fontUsagePage 逐图元统计字体的页面解码器
@@ -456,7 +467,44 @@ func (r *Reader) localizedFontFaceAt(font Font, fontPath string, platform, langu
 	return &face, nil
 }
 
-// declaredFontsContext 按取消Context收集文档级与页面局部资源中声明的独立字体条目
+// isReady 判断共享字体表是否已完成完整扫描且路径大小写规则与当前一致
+// 入参: ignoreCase 是否忽略路径大小写
+// 返回: bool 是否可直接复用
+func (s *declaredFontsStore) isReady(ignoreCase bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	ok := s.ready && s.ignoreCase == ignoreCase
+	s.mu.Unlock()
+	return ok
+}
+
+// findFont 在共享扫描完成的页面局部资源表中查找指定字体定义
+// 入参: id 字体资源标识
+// 返回: *Font 字体定义
+func (s *declaredFontsStore) findFont(id string) *Font {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	ready := s.ready
+	pageRes := s.pageRes
+	s.mu.Unlock()
+	if !ready {
+		return nil
+	}
+	for _, parsed := range pageRes {
+		if parsed != nil {
+			if font, ok := parsed.fonts.get(id); ok && font != nil {
+				return font
+			}
+		}
+	}
+	return nil
+}
+
+// declaredFontsContext 按取消Context收集文档级与页面局部资源中声明的独立字体条目，支持跨Fork并发共享
 // 入参: ctx 取消Context，nil使用后台Context
 // 返回: []declaredFontEntry 绑定作用域键的字体列表, error 结构读取或取消错误
 func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry, error) {
@@ -470,7 +518,54 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 	if err != nil {
 		return nil, err
 	}
-	if !r.fontResourcesRead {
+	canShare := r.declaredFonts != nil && len(r.files) == 0 && len(r.memPages) == 0
+	var store *declaredFontsStore
+	var loadingCh chan struct{}
+	if canShare {
+		store = r.declaredFonts
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			store.mu.Lock()
+			if store.ready && store.ignoreCase == r.compatibility.IgnorePathCase {
+				cached := store.entries
+				store.mu.Unlock()
+				r.fontResourcesRead = true
+				return slices.Clone(cached), nil
+			}
+			if store.loading != nil {
+				ch := store.loading
+				store.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-ch:
+					continue
+				}
+			}
+			loadingCh = make(chan struct{})
+			store.loading = loadingCh
+			store.mu.Unlock()
+			break
+		}
+		defer func() {
+			if loadingCh != nil {
+				store.mu.Lock()
+				if store.loading == loadingCh {
+					store.loading = nil
+				}
+				store.mu.Unlock()
+				close(loadingCh)
+			}
+		}()
+	}
+	var scannedRes map[string]*parsedRes
+	scanned := false
+	if !r.fontResourcesRead || (canShare && r.forked) {
+		if err := r.preloadPageHeadersContext(ctx, doc.Pages.Page); err != nil {
+			return nil, err
+		}
 		for _, page := range doc.Pages.Page {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -482,8 +577,17 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 				}
 				continue
 			}
-			if _, err := r.collectPageResourcesContext(ctx, r.ResPath(page.BaseLoc), &header); err != nil && ctx.Err() != nil {
+			collected, resErr := r.collectPageResourcesContext(ctx, r.ResPath(page.BaseLoc), &header)
+			if resErr != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			for _, parsed := range collected {
+				if parsed != nil {
+					if scannedRes == nil {
+						scannedRes = make(map[string]*parsedRes)
+					}
+					scannedRes[cleanPackagePath(parsed.path)] = parsed
+				}
 			}
 		}
 		for _, template := range doc.CommonData.TemplatePage {
@@ -498,14 +602,34 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 				}
 				continue
 			}
-			if _, err := r.collectPageResourcesContext(ctx, r.ResPath(ref.BaseLoc), &header); err != nil && ctx.Err() != nil {
+			collected, resErr := r.collectPageResourcesContext(ctx, r.ResPath(ref.BaseLoc), &header)
+			if resErr != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			for _, parsed := range collected {
+				if parsed != nil {
+					if scannedRes == nil {
+						scannedRes = make(map[string]*parsedRes)
+					}
+					scannedRes[cleanPackagePath(parsed.path)] = parsed
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		r.fontResourcesRead = true
+		scanned = true
+		if !canShare && len(scannedRes) > 0 {
+			if r.resFileCache == nil {
+				r.resFileCache = make(map[string]*parsedRes, len(scannedRes))
+			}
+			for cleanName, parsed := range scannedRes {
+				if parsed != nil {
+					r.resFileCache[cleanName] = parsed
+				}
+			}
+		}
 	}
 	docResFiles := make(map[string]bool, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes)+len(r.resourcesRead))
 	for _, loc := range doc.CommonData.PublicRes {
@@ -517,6 +641,20 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 	for name, ok := range r.resourcesRead {
 		if ok {
 			docResFiles[cleanPackagePath(name)] = true
+		}
+	}
+	localResMap := make(map[string]*parsedRes, len(r.resFileCache)+len(scannedRes))
+	for name, parsed := range r.resFileCache {
+		if parsed != nil {
+			cleanName := cleanPackagePath(name)
+			if !docResFiles[cleanName] {
+				localResMap[cleanName] = parsed
+			}
+		}
+	}
+	for cleanName, parsed := range scannedRes {
+		if parsed != nil && !docResFiles[cleanName] {
+			localResMap[cleanName] = parsed
 		}
 	}
 	seen := make(map[string]bool, len(r.fontCache))
@@ -539,15 +677,11 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 	for _, id := range slices.Sorted(maps.Keys(r.fontCache)) {
 		addEntry("", r.fontCache[id])
 	}
-	for _, name := range slices.Sorted(maps.Keys(r.resFileCache)) {
-		cleanName := cleanPackagePath(name)
-		if docResFiles[cleanName] {
-			continue
-		}
-		parsed := r.resFileCache[name]
-		if parsed == nil {
-			continue
-		}
+	localNames := slices.Sorted(maps.Keys(localResMap))
+	localPageRes := make([]*parsedRes, 0, len(localNames))
+	for _, cleanName := range localNames {
+		parsed := localResMap[cleanName]
+		localPageRes = append(localPageRes, parsed)
 		for _, id := range slices.Sorted(maps.Keys(parsed.fonts.exact)) {
 			addEntry(cleanName, parsed.fonts.exact[id])
 		}
@@ -555,6 +689,14 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 	sort.SliceStable(entries, func(i, j int) bool {
 		return entries[i].font.ID < entries[j].font.ID
 	})
+	if canShare && ctx.Err() == nil && (scanned || !r.forked) {
+		store.mu.Lock()
+		store.entries = slices.Clone(entries)
+		store.pageRes = localPageRes
+		store.ignoreCase = r.compatibility.IgnorePathCase
+		store.ready = true
+		store.mu.Unlock()
+	}
 	return entries, nil
 }
 
@@ -634,7 +776,14 @@ func (r *Reader) embeddedFontDefinition(id string) (*Font, error) {
 				continue
 			}
 			seenRes[resFull] = true
-			if parsed := r.resFileCache[resFull]; parsed != nil {
+			parsed := r.resFileCache[resFull]
+			if parsed == nil && r.resFiles != nil {
+				parsed, _ = r.resFiles.get(resFull)
+			}
+			if parsed == nil {
+				parsed, _ = r.parseResFileContext(context.Background(), resFull)
+			}
+			if parsed != nil {
 				if f, ok := parsed.fonts.get(id); ok && consider(f) {
 					return fallback
 				}
@@ -709,6 +858,11 @@ func (r *Reader) fontDefinition(id string) *Font {
 	}
 	for _, name := range slices.Sorted(maps.Keys(r.resFileCache)) {
 		if font, ok := r.resFileCache[name].fonts.get(id); ok && font != nil {
+			return font
+		}
+	}
+	if r.declaredFonts != nil && len(r.files) == 0 && len(r.memPages) == 0 {
+		if font := r.declaredFonts.findFont(id); font != nil {
 			return font
 		}
 	}

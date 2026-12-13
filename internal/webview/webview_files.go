@@ -69,10 +69,10 @@ type fileEntry struct {
 	owned      bool
 	temporary  bool
 	readOnly   bool
-	pinned     bool
 	saveTarget ofdgo.Output
 	readers    int
 	reused     bool
+	removing   bool
 	retired    bool
 	dropHandle string
 }
@@ -369,6 +369,7 @@ func (s *fileStore) addDrop(name string) (map[string]any, error) {
 	id := handle["nativeHandle"].(string)
 	file, err := s.file(id)
 	var files []*os.File
+	var stops []func() bool
 	s.mu.Lock()
 	if err == nil && !s.closed {
 		if entry := s.entries[file["nativeFile"].(string)]; entry != nil && s.entries[id] != nil {
@@ -380,19 +381,30 @@ func (s *fileStore) addDrop(name string) (map[string]any, error) {
 		err = os.ErrNotExist
 	}
 	if drop := s.entries[id]; drop != nil {
-		if f, _ := s.retireEntry(drop); f != nil {
+		f, _, stop := s.retireEntry(drop)
+		if f != nil {
 			files = append(files, f)
+		}
+		if stop != nil {
+			stops = append(stops, stop)
 		}
 	}
 	if file != nil {
 		key := file["nativeFile"].(string)
 		if entry := s.entries[key]; entry != nil {
-			if f, _ := s.retireEntry(entry); f != nil {
+			f, _, stop := s.retireEntry(entry)
+			if f != nil {
 				files = append(files, f)
+			}
+			if stop != nil {
+				stops = append(stops, stop)
 			}
 		}
 	}
 	s.mu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
 	for _, f := range files {
 		_ = f.Close()
 	}
@@ -406,6 +418,7 @@ func (s *fileStore) addDrop(name string) (map[string]any, error) {
 // 入参: id 拖放读取快照标识
 func (s *fileStore) discardDrop(id string) {
 	var files []*os.File
+	var stops []func() bool
 	var path string
 	s.mu.Lock()
 	entry := s.entries[id]
@@ -414,16 +427,26 @@ func (s *fileStore) discardDrop(id string) {
 		return
 	}
 	if drop := s.entries[entry.dropHandle]; drop != nil {
-		if f, _ := s.retireEntry(drop); f != nil {
+		f, _, stop := s.retireEntry(drop)
+		if f != nil {
 			files = append(files, f)
 		}
+		if stop != nil {
+			stops = append(stops, stop)
+		}
 	}
-	var file *os.File
-	file, path = s.retireEntry(entry)
+	file, p, stop := s.retireEntry(entry)
+	path = p
 	if file != nil {
 		files = append(files, file)
 	}
+	if stop != nil {
+		stops = append(stops, stop)
+	}
 	s.mu.Unlock()
+	for _, sfn := range stops {
+		sfn()
+	}
 	for _, f := range files {
 		_ = f.Close()
 	}
@@ -463,39 +486,57 @@ func (s *fileStore) descriptor(id string) map[string]any {
 // 返回: map[string]any 资源描述, error 读取错误
 func (s *fileStore) file(id string) (map[string]any, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, os.ErrClosed
+	}
 	entry := s.entries[id]
-	if entry == nil || entry.directory || entry.retired {
+	if entry == nil || entry.directory || entry.retired || entry.removing {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("文件授权无效")
 	}
 	handle := s.descriptor(id)
-	size := int64(len(entry.data))
-	var modified int64
-	if entry.data == nil {
-		if entry.temporary && entry.file != nil {
-			info, err := entry.file.Stat()
-			if err != nil {
-				return nil, err
-			}
-			size = info.Size()
-			modified = info.ModTime().UnixMilli()
-		} else {
-			info, err := os.Stat(entry.path)
-			if err != nil {
-				return nil, err
-			}
-			if !info.Mode().IsRegular() {
-				return nil, fmt.Errorf("不支持的文件类型: %s", entry.name)
-			}
-			size = info.Size()
-			modified = info.ModTime().UnixMilli()
-			entry.size, entry.modTime = size, modified
-			id = rand.Text()
-			entry = &fileEntry{id: id, path: entry.path, name: entry.name, size: size, modTime: modified, readOnly: true}
-			s.registerEntry(entry, false)
-		}
+	name := entry.name
+	if entry.data != nil {
+		size := int64(len(entry.data))
+		s.mu.Unlock()
+		return map[string]any{"nativeFile": id, "name": name, "size": size, "lastModified": int64(0), "url": "/__native/data/" + id, "handle": handle}, nil
 	}
-	return map[string]any{"nativeFile": id, "name": entry.name, "size": size, "lastModified": modified, "url": "/__native/data/" + id, "handle": handle}, nil
+	if entry.temporary && entry.file != nil {
+		entry.readers++
+		tmpFile := entry.file
+		s.mu.Unlock()
+		info, err := tmpFile.Stat()
+		_ = s.releaseEntry(entry)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"nativeFile": id, "name": name, "size": info.Size(), "lastModified": info.ModTime().UnixMilli(), "url": "/__native/data/" + id, "handle": handle}, nil
+	}
+	path := entry.path
+	s.mu.Unlock()
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("不支持的文件类型: %s", name)
+	}
+	size := info.Size()
+	modified := info.ModTime().UnixMilli()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, os.ErrClosed
+	}
+	current := s.entries[id]
+	if current == nil || current != entry || current.directory || current.retired || current.removing {
+		return nil, fmt.Errorf("文件授权无效")
+	}
+	current.size, current.modTime = size, modified
+	fileID := rand.Text()
+	s.registerEntry(&fileEntry{id: fileID, path: path, name: name, size: size, modTime: modified, readOnly: true}, false)
+	return map[string]any{"nativeFile": fileID, "name": name, "size": size, "lastModified": modified, "url": "/__native/data/" + fileID, "handle": handle}, nil
 }
 
 // openHolder 登记独立业务会话的文件持有表
@@ -647,16 +688,35 @@ func (s *fileStore) resolveHolder(holder, id string) (io.ReaderAt, int64, error)
 		return nil, 0, os.ErrClosed
 	}
 	if entry := state.entries[id]; entry != nil && entry.file != nil {
-		info, err := entry.file.Stat()
+		entry.readers++
 		file := entry.file
 		s.mu.Unlock()
+		info, err := file.Stat()
+		s.mu.Lock()
+		entry.readers--
+		stillValid := !s.closed && s.holders[holder] == state && state.entries[id] == entry && entry.file == file && !entry.removing && (!entry.retired || entry.readers > 0)
+		var closeFile *os.File
+		var removePath string
+		if !stillValid {
+			closeFile, removePath = s.collectIdleEntry(entry)
+		}
+		s.mu.Unlock()
+		if closeFile != nil {
+			_ = closeFile.Close()
+		}
+		if removePath != "" {
+			_ = os.Remove(removePath)
+		}
 		if err != nil {
 			return nil, 0, err
+		}
+		if !stillValid {
+			return nil, 0, os.ErrClosed
 		}
 		return file, info.Size(), nil
 	}
 	raw := s.entries[id]
-	if raw == nil || raw.directory || raw.retired {
+	if raw == nil || raw.directory || raw.retired || raw.removing {
 		meta, fontOK := s.fontFiles[id]
 		s.mu.Unlock()
 		if !fontOK {
@@ -705,14 +765,27 @@ func (s *fileStore) resolveHolder(holder, id string) (io.ReaderAt, int64, error)
 		}
 		return packSlotReader{slot: pack, id: id}, info.Size(), nil
 	}
-	entry, size, err := s.openEntry(id)
+	s.mu.Unlock()
+	entry, file, data, size, err := s.openEntry(id)
 	if err != nil {
-		s.mu.Unlock()
 		return nil, 0, err
 	}
+	if data != nil {
+		return bytes.NewReader(data), size, nil
+	}
+	s.mu.Lock()
+	if s.closed || s.holders[holder] != state {
+		s.mu.Unlock()
+		_ = s.releaseEntry(entry)
+		return nil, 0, os.ErrClosed
+	}
+	if existing := state.entries[id]; existing != nil && existing.file != nil {
+		existingFile, existingSize := existing.file, existing.size
+		s.mu.Unlock()
+		_ = s.releaseEntry(entry)
+		return existingFile, existingSize, nil
+	}
 	state.entries[id] = entry
-	entry.readers++
-	file := entry.file
 	s.mu.Unlock()
 	return file, size, nil
 }
@@ -774,19 +847,14 @@ func (s *fileStore) acquire(id string) (io.ReaderAt, int64, func() error, error)
 			return file, info.Size(), file.Close, nil
 		}
 	}
-	entry, size, err := s.openEntry(id)
+	s.mu.Unlock()
+	entry, file, data, size, err := s.openEntry(id)
 	if err != nil {
-		s.mu.Unlock()
 		return nil, 0, nil, err
 	}
-	if entry.data != nil {
-		data := entry.data
-		s.mu.Unlock()
+	if data != nil {
 		return bytes.NewReader(data), size, func() error { return nil }, nil
 	}
-	entry.readers++
-	file := entry.file
-	s.mu.Unlock()
 	var once sync.Once
 	var closeErr error
 	return file, size, func() error {
@@ -795,41 +863,89 @@ func (s *fileStore) acquire(id string) (io.ReaderAt, int64, func() error, error)
 	}, nil
 }
 
-// openEntry 按授权标识准备可读文件或内存条目，调用方持有mu
+// openEntry 按授权标识在锁外执行磁盘打开与元信息校验，文件条目返回前已递增readers引用
 // 入参: id 授权标识
-// 返回: *fileEntry 文件条目, int64 数据大小, error 读取错误
-func (s *fileStore) openEntry(id string) (*fileEntry, int64, error) {
+// 返回: *fileEntry 文件条目, *os.File 打开的文件句柄, []byte 内存字节数据, int64 数据大小, error 读取错误
+func (s *fileStore) openEntry(id string) (*fileEntry, *os.File, []byte, int64, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, nil, nil, 0, os.ErrClosed
+	}
 	entry := s.entries[id]
-	if entry == nil || entry.directory || entry.retired {
-		return nil, 0, fmt.Errorf("文件授权无效")
+	if entry == nil || entry.directory || entry.retired || entry.removing {
+		s.mu.Unlock()
+		return nil, nil, nil, 0, fmt.Errorf("文件授权无效")
 	}
 	if entry.data != nil {
-		return entry, int64(len(entry.data)), nil
+		data := entry.data
+		s.mu.Unlock()
+		return entry, nil, data, int64(len(data)), nil
 	}
-	if entry.file == nil {
-		file, err := basefile.Open(entry.path)
-		if err != nil {
-			return nil, 0, err
-		}
+	if entry.file != nil {
+		entry.readers++
+		file := entry.file
+		s.mu.Unlock()
 		info, err := file.Stat()
 		if err != nil {
-			file.Close()
-			return nil, 0, err
+			_ = s.releaseEntry(entry)
+			return nil, nil, nil, 0, err
 		}
-		if !info.Mode().IsRegular() {
-			file.Close()
-			return nil, 0, fmt.Errorf("文件类型不匹配")
-		}
-		entry.file = file
-		entry.size = info.Size()
-		entry.modTime = info.ModTime().UnixMilli()
-		return entry, entry.size, nil
+		return entry, file, nil, info.Size(), nil
 	}
-	info, err := entry.file.Stat()
+	path := entry.path
+	s.mu.Unlock()
+	file, err := basefile.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, nil, 0, err
 	}
-	return entry, info.Size(), nil
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, nil, nil, 0, fmt.Errorf("文件类型不匹配")
+	}
+	size := info.Size()
+	modified := info.ModTime().UnixMilli()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = file.Close()
+		return nil, nil, nil, 0, os.ErrClosed
+	}
+	current := s.entries[id]
+	if current == nil || current != entry || current.directory || current.retired || current.removing {
+		s.mu.Unlock()
+		_ = file.Close()
+		return nil, nil, nil, 0, fmt.Errorf("文件授权无效")
+	}
+	if current.data != nil {
+		data := current.data
+		s.mu.Unlock()
+		_ = file.Close()
+		return current, nil, data, int64(len(data)), nil
+	}
+	if current.file != nil {
+		current.readers++
+		existing := current.file
+		s.mu.Unlock()
+		_ = file.Close()
+		curInfo, statErr := existing.Stat()
+		if statErr != nil {
+			_ = s.releaseEntry(current)
+			return nil, nil, nil, 0, statErr
+		}
+		return current, existing, nil, curInfo.Size(), nil
+	}
+	current.file = file
+	current.size = size
+	current.modTime = modified
+	current.readers++
+	s.mu.Unlock()
+	return current, file, nil, size, nil
 }
 
 // registerEntry 登记条目并按需写入路径索引及父子关系，调用方持有mu
@@ -896,34 +1012,54 @@ func (s *fileStore) collectIdleEntry(entry *fileEntry) (*os.File, string) {
 	return file, path
 }
 
-// retireEntry 标记条目退役并在无在途读取时交出待清理资源，调用方持有mu
+// retireEntry 标记条目退役、取出待停止清理回调并在无在途读取时交出待清理资源，调用方持有mu
 // 入参: entry 文件条目
-// 返回: *os.File 待关闭文件, string 待删除临时路径
-func (s *fileStore) retireEntry(entry *fileEntry) (*os.File, string) {
+// 返回: *os.File 待关闭文件, string 待删除临时路径, func() bool 待停止AfterFunc回调
+func (s *fileStore) retireEntry(entry *fileEntry) (*os.File, string, func() bool) {
+	stop := entry.stop
+	entry.stop = nil
 	if !entry.retired {
 		entry.retired = true
 		s.unregisterIndex(entry)
 	}
-	return s.collectIdleEntry(entry)
+	file, path := s.collectIdleEntry(entry)
+	return file, path, stop
 }
 
-// collectTreeFiles 收集目录条目及其子条目的闲置文件句柄，调用方持有mu
-// 入参: entry 根条目, files 待关闭文件句柄列表
-func (s *fileStore) collectTreeFiles(entry *fileEntry, files *[]*os.File) {
+// markRemovingTree 在持锁状态下为待删除条目及其子项置removing标记并收集闲置文件句柄
+// 入参: entry 根条目, recursive 是否递归子项, files 待关闭文件句柄列表
+func (s *fileStore) markRemovingTree(entry *fileEntry, recursive bool, files *[]*os.File) {
 	if entry == nil || entry.retired {
 		return
 	}
-	for childID := range s.children[entry.id] {
-		s.collectTreeFiles(s.entries[childID], files)
+	entry.removing = true
+	if recursive {
+		for childID := range s.children[entry.id] {
+			s.markRemovingTree(s.entries[childID], true, files)
+		}
 	}
 	if file, _ := s.collectIdleEntry(entry); file != nil {
 		*files = append(*files, file)
 	}
 }
 
-// retireTree 递归退役目录条目及其登记的子条目，调用方持有mu
-// 入参: entry 根条目, files 待关闭文件句柄列表
-func (s *fileStore) retireTree(entry *fileEntry, files *[]*os.File) {
+// unmarkRemovingTree 在磁盘删除失败后撤销未退役条目及其子项的removing标记，调用方持有mu
+// 入参: entry 根条目, recursive 是否递归子项
+func (s *fileStore) unmarkRemovingTree(entry *fileEntry, recursive bool) {
+	if entry == nil || entry.retired {
+		return
+	}
+	entry.removing = false
+	if recursive {
+		for childID := range s.children[entry.id] {
+			s.unmarkRemovingTree(s.entries[childID], true)
+		}
+	}
+}
+
+// retireTree 递归退役目录条目及其登记的子条目并收集全部待关闭句柄与清理回调，调用方持有mu
+// 入参: entry 根条目, files 待关闭文件句柄列表, stops 待停止AfterFunc回调列表
+func (s *fileStore) retireTree(entry *fileEntry, files *[]*os.File, stops *[]func() bool) {
 	if entry == nil {
 		return
 	}
@@ -934,18 +1070,22 @@ func (s *fileStore) retireTree(entry *fileEntry, files *[]*os.File) {
 		}
 		delete(s.children, entry.id)
 		for _, childID := range ids {
-			s.retireTree(s.entries[childID], files)
+			s.retireTree(s.entries[childID], files, stops)
 		}
 	}
-	if file, _ := s.retireEntry(entry); file != nil {
+	file, _, stop := s.retireEntry(entry)
+	if file != nil {
 		*files = append(*files, file)
+	}
+	if stop != nil {
+		*stops = append(*stops, stop)
 	}
 }
 
 // disownTree 递归剥离条目及子项的本次创建标记，调用方持有mu
 // 入参: entry 根条目
 func (s *fileStore) disownTree(entry *fileEntry) {
-	if entry == nil || entry.retired {
+	if entry == nil || entry.retired || entry.removing {
 		return
 	}
 	entry.owned = false
@@ -999,7 +1139,7 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 		return nil, 0, nil, os.ErrNotExist
 	}
 	entry := s.entries[id]
-	if entry == nil || entry.directory || entry.retired {
+	if entry == nil || entry.directory || entry.retired || entry.removing {
 		meta, ok := s.fontFiles[id]
 		s.mu.Unlock()
 		if !ok {
@@ -1017,14 +1157,14 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 		return bytes.NewReader(data), int64(len(data)), nil, nil
 	}
 	if entry.file != nil && !entry.temporary {
-		info, err := entry.file.Stat()
-		if err != nil {
-			s.mu.Unlock()
-			return nil, 0, nil, err
-		}
 		entry.readers++
 		file := entry.file
 		s.mu.Unlock()
+		info, err := file.Stat()
+		if err != nil {
+			_ = s.releaseEntry(entry)
+			return nil, 0, nil, err
+		}
 		var once sync.Once
 		var closeErr error
 		return file, info.Size(), func() error {
@@ -1046,30 +1186,32 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 	return file, info.Size(), file.Close, nil
 }
 
-// release 释放可读条目、句柄、非临时目录树、内存结果或临时文件，保留常驻条目、临时目录、在途读取及源文件
+// release 释放可读条目、句柄、非临时目录树、内存结果或临时文件，保留临时目录、在途读取及源文件
 // 入参: id 资源标识
 func (s *fileStore) release(id string) {
 	if id == "" {
 		return
 	}
 	var files []*os.File
+	var stops []func() bool
 	s.mu.Lock()
 	entry := s.entries[id]
-	if entry == nil || entry.retired || entry.pinned || entry.directory && entry.temporary {
+	if entry == nil || entry.retired || entry.directory && entry.temporary {
 		s.mu.Unlock()
 		return
 	}
 	if entry.directory {
-		s.retireTree(entry, &files)
+		s.retireTree(entry, &files, &stops)
 		s.mu.Unlock()
+		for _, stop := range stops {
+			stop()
+		}
 		for _, file := range files {
 			_ = file.Close()
 		}
 		return
 	}
-	stop := entry.stop
-	entry.stop = nil
-	file, path := s.retireEntry(entry)
+	file, path, stop := s.retireEntry(entry)
 	s.mu.Unlock()
 	if stop != nil {
 		stop()
@@ -1089,15 +1231,23 @@ func (s *fileStore) discardEntries(ids []string) {
 		return
 	}
 	var files []*os.File
+	var stops []func() bool
 	s.mu.Lock()
 	for _, id := range ids {
-		if entry := s.entries[id]; entry != nil && !entry.retired && !entry.pinned {
-			if file, _ := s.retireEntry(entry); file != nil {
+		if entry := s.entries[id]; entry != nil && !entry.retired {
+			file, _, stop := s.retireEntry(entry)
+			if file != nil {
 				files = append(files, file)
+			}
+			if stop != nil {
+				stops = append(stops, stop)
 			}
 		}
 	}
 	s.mu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
 	for _, file := range files {
 		_ = file.Close()
 	}
@@ -1154,6 +1304,7 @@ func (s *fileStore) removeTempDirectory(id string) error {
 		return fmt.Errorf("临时目录授权无效")
 	}
 	var files []*os.File
+	var stops []func() bool
 	var targetPath string
 	s.mu.Lock()
 	entry := s.entries[id]
@@ -1166,15 +1317,18 @@ func (s *fileStore) removeTempDirectory(id string) error {
 		return fmt.Errorf("临时目录授权无效")
 	}
 	targetPath = entry.path
-	s.retireTree(entry, &files)
+	s.retireTree(entry, &files, &stops)
 	s.mu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
 	for _, file := range files {
 		_ = file.Close()
 	}
 	return os.RemoveAll(targetPath)
 }
 
-// child 在已授权目录中查找或创建直接子项
+// child 在已授权目录中锁外查找或创建直接子项
 // 入参: id 目录授权标识, name 子项名称, directory 是否为目录, create 是否允许创建
 // 返回: map[string]any 句柄描述, bool 是否本次新登记条目, bool 是否本次新建磁盘项, error 访问错误
 func (s *fileStore) child(id, name string, directory, create bool) (map[string]any, bool, bool, error) {
@@ -1182,33 +1336,33 @@ func (s *fileStore) child(id, name string, directory, create bool) (map[string]a
 		return nil, false, false, fmt.Errorf("文件名无效")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, false, false, os.ErrClosed
+	}
 	parent := s.entries[id]
 	if parent == nil || !parent.directory || parent.retired {
+		s.mu.Unlock()
 		return nil, false, false, fmt.Errorf("目录授权无效")
 	}
-	path := filepath.Join(parent.path, name)
+	parentPath := parent.path
+	path := filepath.Join(parentPath, name)
 	norm := normalizePath(path)
-	root, err := os.OpenRoot(parent.path)
+	indexedKey := s.pathIndex[norm]
+	s.mu.Unlock()
+	root, err := os.OpenRoot(parentPath)
 	if err != nil {
 		return nil, false, false, err
 	}
 	defer root.Close()
-	if key, ok := s.pathIndex[norm]; ok {
-		if entry := s.entries[key]; entry != nil && !entry.retired && entry.directory == directory {
-			if info, statErr := root.Stat(name); statErr == nil && info.IsDir() == directory {
-				entry.reused = true
-				return s.descriptor(key), false, false, nil
-			} else if errors.Is(statErr, os.ErrNotExist) {
-				s.unregisterIndex(entry)
-			} else if statErr != nil {
-				return nil, false, false, statErr
-			} else {
-				return nil, false, false, fmt.Errorf("文件类型不匹配")
-			}
-		}
-	}
 	info, err := root.Stat(name)
+	if errors.Is(err, os.ErrNotExist) && indexedKey != "" {
+		s.mu.Lock()
+		if existing := s.entries[indexedKey]; existing != nil && !existing.retired && existing.pathKey == norm {
+			s.unregisterIndex(existing)
+		}
+		s.mu.Unlock()
+	}
 	created := false
 	if errors.Is(err, os.ErrNotExist) && create {
 		if directory {
@@ -1218,23 +1372,64 @@ func (s *fileStore) child(id, name string, directory, create bool) (map[string]a
 			file, err = root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0666)
 			if err == nil {
 				err = file.Close()
+				if err != nil {
+					_ = root.Remove(name)
+				}
 			}
 		}
 		if err != nil {
-			return nil, false, false, err
+			if errors.Is(err, os.ErrExist) {
+				info, err = root.Stat(name)
+			} else {
+				return nil, false, false, err
+			}
+		} else {
+			created = true
+			info, err = root.Stat(name)
 		}
-		created = true
-		info, err = root.Stat(name)
 	}
 	if err != nil {
+		if created {
+			_ = root.Remove(name)
+		}
 		return nil, false, false, err
 	}
 	if info.IsDir() != directory {
 		return nil, false, false, fmt.Errorf("文件类型不匹配")
 	}
+	size := info.Size()
+	modified := info.ModTime().UnixMilli()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		if created {
+			_ = root.Remove(name)
+		}
+		return nil, false, false, os.ErrClosed
+	}
+	currentParent := s.entries[id]
+	if currentParent == nil || !currentParent.directory || currentParent.retired {
+		s.mu.Unlock()
+		if created {
+			_ = root.Remove(name)
+		}
+		return nil, false, false, fmt.Errorf("目录授权无效")
+	}
+	if !created {
+		if key, ok := s.pathIndex[norm]; ok {
+			if existing := s.entries[key]; existing != nil && !existing.retired && existing.directory == directory {
+				existing.reused = true
+				desc := s.descriptor(key)
+				s.mu.Unlock()
+				return desc, false, false, nil
+			}
+		}
+	}
 	key := rand.Text()
-	s.registerEntry(&fileEntry{id: key, parentID: id, path: path, name: name, size: info.Size(), modTime: info.ModTime().UnixMilli(), directory: directory, owned: created}, true)
-	return s.descriptor(key), true, created, nil
+	s.registerEntry(&fileEntry{id: key, parentID: id, path: path, name: name, size: size, modTime: modified, directory: directory, owned: created}, true)
+	desc := s.descriptor(key)
+	s.mu.Unlock()
+	return desc, true, created, nil
 }
 
 // reserve 为批量输出独占创建入口并避开已有文件
@@ -1319,33 +1514,54 @@ func (s *fileStore) reserveWithLimit(id, base, extension string, directory bool,
 // 返回: *fileWriter 事务写入器, error 创建错误
 func (s *fileStore) begin(ctx context.Context, id string) (*fileWriter, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, os.ErrClosed
 	}
 	entry := s.entries[id]
-	if entry == nil || entry.directory || entry.retired || entry.path == "" {
+	if entry == nil || entry.directory || entry.retired || entry.removing || entry.path == "" {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("输出授权无效")
 	}
 	if entry.readOnly {
+		s.mu.Unlock()
 		return nil, &guigo.BridgeError{Name: "NotAllowedError", Message: "文件为只读，无法写入"}
 	}
-	if entry.saveTarget == nil {
-		if linfo, lerr := os.Lstat(entry.path); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+	path := entry.path
+	target := entry.saveTarget
+	s.mu.Unlock()
+	if target == nil {
+		if linfo, lerr := os.Lstat(path); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
 			return nil, &guigo.BridgeError{Name: "NotAllowedError", Message: "不支持直接覆盖符号链接，请另存为"}
 		}
 		var err error
-		entry.saveTarget, err = ofdgo.NewFileOutput(entry.path)
+		target, err = ofdgo.NewFileOutput(path)
 		if err != nil {
 			return nil, saveError(err)
 		}
 	}
-	output, err := entry.saveTarget.Begin(ctx)
+	output, err := target.Begin(ctx)
 	if err != nil {
 		return nil, saveError(err)
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = output.Abort()
+		return nil, os.ErrClosed
+	}
+	current := s.entries[id]
+	if current == nil || current != entry || current.directory || current.retired || current.removing || current.readOnly {
+		s.mu.Unlock()
+		_ = output.Abort()
+		return nil, fmt.Errorf("输出授权无效")
+	}
+	if current.saveTarget == nil {
+		current.saveTarget = target
+	}
 	writer := &fileWriter{id: rand.Text(), entryID: id, store: s, output: output}
 	s.writers[writer.id] = writer
+	s.mu.Unlock()
 	return writer, nil
 }
 
@@ -1354,15 +1570,18 @@ func (s *fileStore) begin(ctx context.Context, id string) (*fileWriter, error) {
 // 返回: map[string]any 原生只读文件描述, error 登记错误
 func (s *fileStore) committedFile(id string) (map[string]any, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, os.ErrClosed
 	}
 	entry := s.entries[id]
-	if entry == nil || entry.directory || entry.retired || entry.path == "" {
+	if entry == nil || entry.directory || entry.retired || entry.removing || entry.path == "" {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("文件授权无效")
 	}
-	info, err := os.Stat(entry.path)
+	path, name := entry.path, entry.name
+	s.mu.Unlock()
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1371,10 +1590,19 @@ func (s *fileStore) committedFile(id string) (map[string]any, error) {
 	}
 	size := info.Size()
 	modified := info.ModTime().UnixMilli()
-	entry.size, entry.modTime = size, modified
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, os.ErrClosed
+	}
+	current := s.entries[id]
+	if current == nil || current != entry || current.directory || current.retired || current.removing || current.path == "" {
+		return nil, fmt.Errorf("文件授权无效")
+	}
+	current.size, current.modTime = size, modified
 	fileID := rand.Text()
-	s.registerEntry(&fileEntry{id: fileID, parentID: id, path: entry.path, name: entry.name, size: size, modTime: modified, readOnly: true}, false)
-	return map[string]any{"nativeFile": fileID, "name": entry.name, "size": size, "lastModified": modified, "url": "/__native/data/" + fileID, "temporary": true}, nil
+	s.registerEntry(&fileEntry{id: fileID, parentID: id, path: path, name: name, size: size, modTime: modified, readOnly: true}, false)
+	return map[string]any{"nativeFile": fileID, "name": name, "size": size, "lastModified": modified, "url": "/__native/data/" + fileID, "temporary": true}, nil
 }
 
 // hasActiveHolder 判断授权标识是否仍被任一会话持有，调用方持有mu
@@ -1411,10 +1639,12 @@ func (s *fileStore) discardChild(childID string, created bool) {
 		return
 	}
 	var files []*os.File
-	var stop func() bool
+	var stops []func() bool
+	var removeParentPath, removeName string
+	var removeDir bool
 	s.mu.Lock()
 	entry := s.entries[childID]
-	if entry == nil || entry.retired || entry.pinned || entry.directory && entry.temporary || entry.reused {
+	if entry == nil || entry.retired || entry.removing || entry.directory && entry.temporary || entry.reused {
 		s.mu.Unlock()
 		return
 	}
@@ -1423,40 +1653,38 @@ func (s *fileStore) discardChild(childID string, created bool) {
 	if canRemove {
 		parent := s.entries[entry.parentID]
 		if parent != nil && parent.directory && !parent.retired && parent.path != "" && entry.name != "" {
-			if entry.directory {
-				s.collectTreeFiles(entry, &files)
-			} else if file, _ := s.collectIdleEntry(entry); file != nil {
-				files = append(files, file)
-			}
-			for _, file := range files {
-				_ = file.Close()
-			}
-			files = nil
-			if root, err := os.OpenRoot(parent.path); err == nil {
-				if entry.directory {
-					_ = root.RemoveAll(entry.name)
-				} else {
-					_ = root.Remove(entry.name)
-				}
-				_ = root.Close()
-			}
+			removeParentPath = parent.path
+			removeName = entry.name
+			removeDir = entry.directory
 		}
 	}
 	if entry.directory {
-		s.retireTree(entry, &files)
+		s.retireTree(entry, &files, &stops)
 	} else {
-		stop = entry.stop
-		entry.stop = nil
-		if file, _ := s.retireEntry(entry); file != nil {
+		file, _, stop := s.retireEntry(entry)
+		if file != nil {
 			files = append(files, file)
+		}
+		if stop != nil {
+			stops = append(stops, stop)
 		}
 	}
 	s.mu.Unlock()
-	if stop != nil {
+	for _, stop := range stops {
 		stop()
 	}
 	for _, file := range files {
 		_ = file.Close()
+	}
+	if removeParentPath != "" && removeName != "" {
+		if root, err := os.OpenRoot(removeParentPath); err == nil {
+			if removeDir {
+				_ = root.RemoveAll(removeName)
+			} else {
+				_ = root.Remove(removeName)
+			}
+			_ = root.Close()
+		}
 	}
 }
 
@@ -1484,18 +1712,21 @@ func (s *fileStore) remove(id, name string, recursive bool) error {
 		}
 		return fmt.Errorf("只能清理本次创建的输出")
 	}
-	var files []*os.File
-	if recursive {
-		s.collectTreeFiles(entry, &files)
-	} else if file, _ := s.collectIdleEntry(entry); file != nil {
-		files = append(files, file)
+	if entry.removing {
+		s.mu.Unlock()
+		return fmt.Errorf("文件正在清理中")
 	}
+	var files []*os.File
+	s.markRemovingTree(entry, recursive, &files)
 	s.mu.Unlock()
 	for _, file := range files {
 		_ = file.Close()
 	}
 	root, err := os.OpenRoot(parentPath)
 	if err != nil {
+		s.mu.Lock()
+		s.unmarkRemovingTree(entry, recursive)
+		s.mu.Unlock()
 		return err
 	}
 	defer root.Close()
@@ -1505,16 +1736,29 @@ func (s *fileStore) remove(id, name string, recursive bool) error {
 		err = root.Remove(name)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.mu.Lock()
+		s.unmarkRemovingTree(entry, recursive)
+		s.mu.Unlock()
 		return err
 	}
 	var retired []*os.File
+	var stops []func() bool
 	s.mu.Lock()
 	if recursive {
-		s.retireTree(entry, &retired)
-	} else if file, _ := s.retireEntry(entry); file != nil {
-		retired = append(retired, file)
+		s.retireTree(entry, &retired, &stops)
+	} else {
+		file, _, stop := s.retireEntry(entry)
+		if file != nil {
+			retired = append(retired, file)
+		}
+		if stop != nil {
+			stops = append(stops, stop)
+		}
 	}
 	s.mu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
 	for _, file := range retired {
 		_ = file.Close()
 	}

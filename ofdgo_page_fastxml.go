@@ -107,9 +107,6 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
 		return PageContent{}, false, nil
 	}
-	if bytes.Contains(data[pos:], []byte("<!DOCTYPE")) || bytes.Contains(data[pos:], []byte("<!ENTITY")) {
-		return PageContent{}, false, nil
-	}
 	s := fastXMLScannerPool.Get().(*fastXMLScanner)
 	s.ctx = ctx
 	s.data = data
@@ -1475,13 +1472,13 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			for _, a := range child.attrs {
 				switch string(a.local) {
 				case "X":
-					v, ok := s.decodeAttrIntern(a.val)
+					v, ok := decodeXMLAttrValue(a.val)
 					if !ok {
 						return false
 					}
 					code.X = v
 				case "Y":
-					v, ok := s.decodeAttrIntern(a.val)
+					v, ok := decodeXMLAttrValue(a.val)
 					if !ok {
 						return false
 					}

@@ -27,6 +27,11 @@ const STATUS = {
 	pageExporting: "正在导出单页",
 };
 const wasmRequests = new Map();
+const WASM_CALL_OPTIONS = Symbol("wasmCallOptions");
+const searchMarkedSurfaces = new Set();
+const activeRegionMarks = new Set();
+const locatedAnnotationNotes = new Set();
+let lastPageDigits = 0;
 const metaContents = new WeakMap();
 const pageIndexes = new WeakMap();
 const sparsePagesMeta = new WeakMap();
@@ -45,6 +50,7 @@ let compatibilitySettings = loadCompatibilitySettings();
 let compatibilitySyncQueue = Promise.resolve();
 const credentialWaiters = [];
 const el = {
+	app: document.querySelector(".app"),
 	appearanceButton: document.querySelector("#appearanceButton"),
 	appearancePanel: document.querySelector("#appearancePanel"),
 	appearanceProgress: document.querySelector("#appearanceProgress"),
@@ -775,12 +781,12 @@ const pageView = createPageView({
 	get wasmWorker() { return wasmWorker; },
 	get activeTab() { return workspace.active; },
 	get tabs() { return workspace.tabs; },
-	callRenderPage, callWASM, canvasEditor, clearRegionHighlights, commitPendingEdit, documentTab, el,
+	callPageText, callRenderPage, callWASM, canvasEditor, clearRegionHighlights, clearSurfaceOverlays, commitPendingEdit, documentTab, el,
 	enablePageDrag, formatSize, hasPendingCanvasEdit, isDocumentSelection, isForegroundDocument, mountAnnotationNotes,
 	mountEditorObjects, mountPageLinks, pageCan, pageIndexByID, pageStatus,
 	releaseMediaPlayers, renderSearchHighlights, loadEditorMembers, scheduleOpenActions, selectThumbnailPage,
 	setBusy, setPageOpenAction, setProgress, setStatus, showError, syncPageSelection, syncThumbnailTabIndex,
-	updateControls, updateEditorTools, wasmRequests,
+	updateControls, updateEditorTools, updatePageNavigationControls, wasmRequests,
 });
 
 let resourceManager = createResourceManager();
@@ -2881,6 +2887,7 @@ el.navigationContent.addEventListener("scroll", () => {
 	});
 });
 new ResizeObserver(() => {
+	pageView.invalidateViewportMetrics(state.thumbnailWindow);
 	if (!state.doc || el.pageList.hidden || !state.showPages || state.thumbnailFrame) return;
 	state.thumbnailFrame = requestAnimationFrame(() => {
 		state.thumbnailFrame = 0;
@@ -2888,15 +2895,6 @@ new ResizeObserver(() => {
 	});
 }).observe(el.navigationContent);
 for (const [viewport, current] of [[el.viewerPanel, () => state.pageWindow], [el.navigationContent, () => el.pageList.hidden ? null : state.thumbnailWindow]]) {
-	viewport.addEventListener("wheel", event => {
-		const view = current();
-		if (!view || view.total <= SCROLL_SEGMENT_SIZE || event.ctrlKey || event.shiftKey || !event.deltaY) return;
-		event.preventDefault();
-		view.relativeScroll = false;
-		const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1;
-		pageView.scrollPageWindowBy(view, event.deltaY * unit);
-		viewport.scrollLeft += event.deltaX * unit;
-	}, { passive: false });
 	viewport.addEventListener("pointerdown", event => {
 		const view = current();
 		if (!view) return;
@@ -2908,7 +2906,9 @@ for (const [viewport, current] of [[el.viewerPanel, () => state.pageWindow], [el
 		}
 		view.relativeScroll = event.pointerType === "touch" || state.editing && !!event.target.closest(".page-shell");
 	});
-	const resetRelative = () => pageView.resetRelativeScroll(current());
+	const resetRelative = event => {
+		pageView.releaseRelativeScrollPointer(current(), event);
+	};
 	window.addEventListener("pointerup", resetRelative);
 	window.addEventListener("pointercancel", resetRelative);
 	viewport.addEventListener("lostpointercapture", resetRelative);
@@ -4203,8 +4203,44 @@ async function closeApplicationWindow() {
 
 function createDocumentTab(value = createDocumentState()) {
 	return { id: ++workspace.nextID, state: value, resources: createResourceManager(), settings: createSettings(),
-		invoice: createInvoicePanel(), stamp: createStampDraft(), worker: null, promise: null, closed: false, localFonts: [], view: null, status: STATUS.ready,
+		invoice: createInvoicePanel(), stamp: createStampDraft(), worker: null, promise: null, closed: false, localFonts: [], fontDataCache: new Map(), fontDataBytes: 0, view: null, status: STATUS.ready,
 		busy: false, exportingSelection: false, lightEditTask: false, lightEditPromise: null, lightEditQueue: null, editPreparing: false, editSwitching: false, progress: null, opening: null, importLoadingSeq: 0, loadingSeq: 0, pendingAutoFonts: false, touched: Date.now() };
+}
+
+function clearTabPageCaches(targetState = state, options = null) {
+	pageView.clearPageCaches(targetState, options);
+}
+
+function readTabFontData(tab, font) {
+	let entry = tab.fontDataCache.get(font);
+	if (entry) {
+		tab.fontDataCache.delete(font);
+		tab.fontDataCache.set(font, entry);
+		return entry.promise;
+	}
+	const created = { promise: null, bytes: 0 };
+	created.promise = Promise.resolve(fontManager.read(font)).then(bytes => {
+		created.bytes = bytes?.byteLength || 0;
+		if (tab.fontDataCache.get(font) === created) {
+			tab.fontDataBytes += created.bytes;
+			while ((tab.fontDataCache.size > 32 || tab.fontDataBytes > 64 * 1024 * 1024) && tab.fontDataCache.size > 1) {
+				const oldestKey = tab.fontDataCache.keys().next().value;
+				if (oldestKey === font) break;
+				const oldest = tab.fontDataCache.get(oldestKey);
+				tab.fontDataCache.delete(oldestKey);
+				tab.fontDataBytes = Math.max(0, tab.fontDataBytes - (oldest?.bytes || 0));
+			}
+		}
+		return bytes;
+	}, err => {
+		if (tab.fontDataCache.get(font) === created) {
+			tab.fontDataCache.delete(font);
+			tab.fontDataBytes = Math.max(0, tab.fontDataBytes - created.bytes);
+		}
+		throw err;
+	});
+	tab.fontDataCache.set(font, created);
+	return created.promise;
 }
 
 function advanceDocumentSequence(keepSession = false) {
@@ -4405,6 +4441,15 @@ function attachDocumentTab(tab) {
 	if (state.annotationCreate) state.annotationCreate.openSeq = state.openSeq;
 	el.attachmentDialog.attachmentEdit = tab.attachmentEdit ? {...tab.attachmentEdit, openSeq: state.openSeq} : null;
 	el.pageFrame.style.visibility = "";
+	clearSearchHighlights();
+	clearRegionHighlights();
+	for (const shell of el.svgHost.children) {
+		const surface = shell._surface || shell.querySelector(":scope > .page-surface");
+		if (surface) {
+			clearSurfaceOverlays(surface, false);
+			surface._page = null;
+		}
+	}
 	el.svgHost.replaceChildren();
 	canvasEditor.clearPages();
 	pageView.resetViewState();
@@ -4521,10 +4566,7 @@ async function mountDocumentTab(tab) {
 				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
 				if (compatResult?.reloaded && compatResult.doc) state.doc = normalizeDocument(compatResult.doc);
 				configured = true;
-				state.pageCache.clear();
-				state.thumbCache.clear();
-				state.detachedPages.clear();
-				pageView.releasePageResources(state);
+				clearTabPageCaches(state);
 				if (tab.print?.context) tab.print.reload(state.doc ? { pageCount: state.doc.pageCount, permissions: state.doc.permissions } : null);
 			}
 			if (tab.configurePending && !state.wasmExited) {
@@ -4532,10 +4574,7 @@ async function mountDocumentTab(tab) {
 				state.doc = await callWASM("ofdgoConfigure", await fontManager.files(fontManager.records()), state.renderAnnotations);
 				tab.configurePending = false;
 				configured = true;
-				state.pageCache.clear();
-				state.thumbCache.clear();
-				state.detachedPages.clear();
-				pageView.releasePageResources(state);
+				clearTabPageCaches(state);
 			}
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			if (tab.refreshPending) {
@@ -4623,9 +4662,9 @@ async function releaseDocumentTab(tab) {
 	tab.state.svgImages.clear();
 	tab.state.svgFonts.clear();
 	tab.state.svgFontLoads.clear();
-	tab.state.pageCache.clear();
-	tab.state.thumbCache.clear();
-	tab.state.detachedPages.clear();
+	tab.fontDataCache?.clear();
+	tab.fontDataBytes = 0;
+	clearTabPageCaches(tab.state);
 	tab.state.pageInFlight.clear();
 	tab.state.editorViews.clear();
 	tab.state.signatureDetails?.clear();
@@ -4947,10 +4986,7 @@ async function switchReadingVersion(id) {
 		if (state.editorInfo) state.editorSyncPending = true;
 		state.doc = doc;
 		if (!isForegroundDocument(tab)) {
-			state.pageCache.clear();
-			state.thumbCache.clear();
-			state.detachedPages.clear();
-			pageView.releasePageResources(state);
+			clearTabPageCaches(state);
 			state.pageIndex = 0;
 			tab.view = null;
 			tab.pendingAutoFonts = true;
@@ -5197,10 +5233,7 @@ async function switchDocument(index) {
 		}
 		state.doc = doc;
 		if (!isForegroundDocument(tab)) {
-			state.pageCache.clear();
-			state.thumbCache.clear();
-			state.detachedPages.clear();
-			pageView.releasePageResources(state);
+			clearTabPageCaches(state);
 			state.pageIndex = 0;
 			tab.view = null;
 			tab.pendingAutoFonts = true;
@@ -5320,7 +5353,6 @@ async function toggleEditor() {
 						droppedCache = true;
 					}
 				}
-				if (droppedCache) pageView.releasePageResources(state);
 			}
 			renderDocumentFonts();
 			canvasEditor.clear();
@@ -5331,6 +5363,7 @@ async function toggleEditor() {
 				releaseMediaPlayers();
 				state.selectObjects = true;
 				pageView.setPan(false);
+				loadEditorFonts(false, tab);
 			}
 			updateControls();
 			renderOutlines(false);
@@ -5348,7 +5381,6 @@ async function toggleEditor() {
 			}
 			if (state.renderMode !== "svg") {
 				state.pageCache.clear();
-				pageView.releasePageResources(state);
 			}
 			if (state.renderMode !== "svg" || droppedCache) {
 				openSeq = advanceDocumentSequence();
@@ -5398,7 +5430,6 @@ async function toggleEditor() {
 					if (needRefresh) {
 						if (state.renderMode !== "svg") {
 							state.pageCache.clear();
-							pageView.releasePageResources(state);
 						}
 						openSeq = advanceDocumentSequence();
 						await refreshPageDisplay(anchor, openSeq).catch(() => {});
@@ -5468,10 +5499,7 @@ async function toggleEditor() {
 			if (isForegroundDocument(tab)) pageView.updatePanControl();
 			state.conversionWarnings = [];
 			state.objectClipboardToken = state.styleClipboard = null;
-			state.pageCache.clear();
-			state.thumbCache.clear();
-			state.detachedPages.clear();
-			pageView.releasePageResources(state);
+			clearTabPageCaches(state);
 			updateWorkspaceDirty();
 			const refreshing = refreshDocumentTab(tab);
 			if (isForegroundDocument(tab)) openSeq = state.openSeq;
@@ -5760,19 +5788,23 @@ function layoutCreateImagePreview(entry, row) {
 }
 
 async function loadCreateImagePreview(tab, queue, entry) {
-	if (!entry || entry.previewed || tab.closed || tab.state.createImageQueue !== queue || !queue.entries.includes(entry)) return;
+	if (!entry || entry.previewed || entry.loading || tab.closed || tab.state.createImageQueue !== queue || !queue.entries.includes(entry)) return;
+	entry.loading = true;
 	try {
 		const preview = await callTabWASM(tab, "ofdgoImagePreview", entry.file);
 		if (tab.closed || tab.state.createImageQueue !== queue || !queue.entries.includes(entry)) return;
 		entry.width = preview.width;
 		entry.height = preview.height;
+		if (entry.url) URL.revokeObjectURL(entry.url);
 		entry.url = URL.createObjectURL(new Blob([preview.bytes], {type:"image/png"}));
 		entry.previewed = true;
 		if (isForegroundDocument(tab)) {
 			const current = el.createImageList.querySelector(`[data-image-id="${entry.id}"]`);
 			if (current) showCreateImagePreview(entry, current);
 		}
-	} catch {}
+	} catch {} finally {
+		entry.loading = false;
+	}
 }
 
 function imagePageRequest() {
@@ -6136,7 +6168,7 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 			for (const font of data.fonts) {
 				faces.set(font.id, await new FontFace(`ofdgo-selection-${randomID()}`, font.bytes, fontFaceStyle(font.bytes)).load());
 			}
-			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || canvasEditor.selected !== item || !item.node.isConnected) return;
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || canvasEditor.selected !== item || !item.node?.isConnected) return;
 			const face = faces.get(data.item.font);
 			if (!face) throw new Error("字体不可用");
 			Object.assign(item, data.item, { type: "TextObject", selectionIDs: ids, id: ids });
@@ -6180,7 +6212,7 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 						resources.set(font.key, font.data);
 						faces.set(font.key, await new FontFace(`ofdgo-paragraph-${randomID()}`, font.data, fontFaceStyle(font.data)).load());
 					}
-					if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !item.node.isConnected) return;
+					if (!isForegroundDocument(tab) || openSeq !== state.openSeq || canvasEditor.pageItem(item.index, item.id) !== item || !item.surface?.isConnected) return;
 					const firstFont = detected.model.runs[0]?.format?.font || item.font;
 					const firstFace = faces.get(firstFont) || faces.values().next().value;
 					if (firstFace) {
@@ -6206,7 +6238,7 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 		const rich = await loadRichText(item, face, tab, data.bytes);
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 		const source = rich ? null : await callWASM("ofdgoPreviewText", item.index, item.id, item.text);
-		if (isForegroundDocument(tab) && openSeq === state.openSeq && item.node.isConnected) {
+		if (isForegroundDocument(tab) && openSeq === state.openSeq && canvasEditor.pageItem(item.index, item.id) === item && item.surface?.isConnected) {
 			canvasEditor.editText(item, face, source, rich);
 			canvasEditor.input.fontResource = data.bytes;
 		}
@@ -6723,11 +6755,14 @@ async function loadEditorFonts(requestPermission = true, tab = documentTab(), wa
 		const current = () => !tab.closed && !target.wasmExited && target.wasmSeq === wasmSeq;
 		target.fontFacesLoading = (async () => {
 			try {
-				await fontManager.loadFaces(data => callTabWASM(tab, "ofdgoFontFaces", data), current);
+				await fontManager.loadFaces((data, transferable) => {
+					const transfer = !nativeHost && transferable && ArrayBuffer.isView(data) && data.byteLength ? [data.buffer] : undefined;
+					return callTabWASM(tab, "ofdgoFontFaces", data, wasmCallOptions({ priority: 8, background: true, transfer }));
+				}, current);
 				refreshEditorFonts();
 			} finally {
 				target.fontFacesLoading = false;
-				if (!current() && state.ready) loadEditorFonts(false);
+				if (!current() && state.ready && state.editing) loadEditorFonts(false);
 			}
 		})();
 		tasks.push(target.fontFacesLoading);
@@ -7094,10 +7129,7 @@ async function insertObject(event) {
 			state.editorInfo = {revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
 				pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || []};
 			state.dirty = state.encryptionDirty || doc.revision !== state.savedRevision;
-			state.pageCache.clear();
-			state.thumbCache.clear();
-			state.detachedPages.clear();
-			pageView.releasePageResources(state);
+			clearTabPageCaches(state);
 			await refreshDocumentTab(tab);
 			return;
 		}
@@ -7562,10 +7594,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 				tab.state.editorInfo = {revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
 					pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || []};
 				tab.state.dirty = state.encryptionDirty || doc.revision !== state.savedRevision;
-				tab.state.pageCache.clear();
-				tab.state.thumbCache.clear();
-				tab.state.detachedPages.clear();
-				pageView.releasePageResources(tab.state);
+				clearTabPageCaches(tab.state);
 				await refreshDocumentTab(tab);
 				return true;
 			}
@@ -7813,10 +7842,7 @@ async function refreshFontBinding(doc, openSeq) {
 	resetSearch();
 	state.documentSelection = null;
 	pageView.resetPageLoading();
-	state.pageCache.clear();
-	state.thumbCache.clear();
-	state.detachedPages.clear();
-	pageView.releasePageResources(state);
+	clearTabPageCaches(state, { releaseResources: false });
 	canvasEditor.clear();
 	try {
 		try {
@@ -7903,7 +7929,12 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 				canvasEditor.clear();
 				const shell = pageView.pageShell(index);
 				if (shell) {
-					shell.querySelector(".page-surface")?.replaceChildren();
+					const surface = shell._surface || shell.querySelector(":scope > .page-surface");
+					if (surface) {
+						clearSurfaceOverlays(surface, false);
+						surface.replaceChildren();
+						surface._page = null;
+					}
 					shell.classList.remove("rendered");
 				}
 				pageView.markFlowPageError(index, err);
@@ -7982,7 +8013,9 @@ async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, 
 			const surface = shell.querySelector(".page-surface");
 			if (surface) {
 				releaseMediaPlayers(surface);
+				clearSurfaceOverlays(surface, false);
 				surface.replaceChildren();
+				surface._page = null;
 				delete surface.dataset.textHash;
 				delete surface.dataset.annotationsHash;
 				delete surface.dataset.linksHash;
@@ -8149,8 +8182,8 @@ function scheduleResizeViewer() {
 function resizeViewer() {
 	pageView.scrollbarWidth();
 	if (state.doc) {
-		pageView.invalidateWindowMetrics(state.pageWindow);
-		pageView.invalidateWindowMetrics(state.thumbnailWindow);
+		pageView.invalidateViewportMetrics(state.pageWindow);
+		pageView.invalidateViewportMetrics(state.thumbnailWindow);
 		pageView.syncThumbnailWindow();
 		const anchor = state.fitMode !== "height" ? pageView.scaleAnchor() : null;
 		pageView.applyFit(false);
@@ -8249,10 +8282,6 @@ function syncActiveCompatibility() {
 		}
 		if (canvasEditor.input || canvasEditor.crop) {
 			tabState.fontRenderPending = true;
-			tabState.pageCache.clear();
-			tabState.thumbCache.clear();
-			tabState.detachedPages.clear();
-			pageView.releasePageResources(tabState);
 			return;
 		}
 		if (tabState.pageWindow) pageView.syncCurrentPageFromScroll();
@@ -8387,7 +8416,6 @@ async function boot() {
 		updateControls();
 		updateLocalFontButton();
 		await fontManager.refreshPermission();
-		loadEditorFonts(false);
 		if (openSeq === state.openSeq) {
 			setStatus(fontsRestored ? STATUS.ready : "字体读取失败");
 			setBusy(false);
@@ -8768,20 +8796,21 @@ async function loadWASM(tab = documentTab()) {
 		worker.onmessageerror = () => fail(new Error("引擎通信失败"));
 		worker.onmessage = async ({ data }) => {
 			if (worker !== tab.worker || tab.closed) {
+				if (nativeHost && data?.data) nativeHost.release(data.data, { temporaryOnly: true }).catch(() => {});
 				return;
 			}
 			const visible = isForegroundDocument(tab);
 			if (data.type === "progress") tab.progress = {text: data.text, percent: data.percent};
 			if (data.type === "font") {
 				try {
-					const request = wasmRequests.get(data.id);
-					const font = request?.localFonts?.get(data.name);
-					if (!font || request.tab !== tab) throw new Error("系统字体不可用");
-					if (!request.fontData.has(font)) request.fontData.set(font, fontManager.read(font));
-					const bytes = await request.fontData.get(font);
-					if (worker === tab.worker) worker.postMessage({ type: "font", request: data.request, bytes });
+					const request = data.id != null ? wasmRequests.get(data.id) : null;
+					const localFonts = request?.tab === tab && request.localFonts ? request.localFonts : fontManager.localEntries();
+					const font = localFonts?.get(data.name);
+					if (!font) throw new Error("系统字体不可用");
+					const bytes = await readTabFontData(tab, font);
+					if (worker === tab.worker && !tab.closed) worker.postMessage({ type: "font", request: data.request, bytes });
 				} catch (err) {
-					if (worker === tab.worker) worker.postMessage({ type: "font", request: data.request, error: err.message });
+					if (worker === tab.worker && !tab.closed) worker.postMessage({ type: "font", request: data.request, error: err.message });
 				}
 				return;
 			}
@@ -8846,7 +8875,10 @@ async function loadWASM(tab = documentTab()) {
 				fail(new Error(data.error));
 			} else {
 				const request = wasmRequests.get(data.id);
-				if (!request || request.tab !== tab) return;
+				if (!request || request.tab !== tab) {
+					if (nativeHost && data.data) nativeHost.release(data.data, { temporaryOnly: true }).catch(() => {});
+					return;
+				}
 				if (data.code === "documentPending" && !request.canceled) { prepareOperation(data.id, request); return; }
 				wasmRequests.delete(data.id);
 				if (data.ok) {
@@ -9387,12 +9419,18 @@ async function syncUserFonts() {
 	}
 	state.fontSyncPending = false;
 	state.fontSyncing = true;
-	tab.fontTask = true;
-	setBusy(true, "正在同步字体", null, "", tab);
+	let busy = false;
 	try {
-		if (await fontManager.restore()) {
-			await applyFontChange(tab);
+		const changed = await fontManager.restore();
+		if (!changed) return;
+		if (tab.closed || !isForegroundDocument(tab) || tab.fontTask || document.body.hasAttribute("data-busy")) {
+			state.fontSyncPending = true;
+			return;
 		}
+		tab.fontTask = true;
+		busy = true;
+		setBusy(true, "正在同步字体", null, "", tab);
+		await applyFontChange(tab);
 		if (isForegroundDocument(tab) && !state.doc) {
 			setStatus(STATUS.ready);
 		}
@@ -9401,8 +9439,10 @@ async function syncUserFonts() {
 		if (isForegroundDocument(tab)) setStatus(tab.status);
 	} finally {
 		state.fontSyncing = false;
-		tab.fontTask = false;
-		setBusy(false, "", 0, "", tab);
+		if (busy) {
+			tab.fontTask = false;
+			setBusy(false, "", 0, "", tab);
+		}
 	}
 }
 
@@ -9440,16 +9480,100 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 	const state = tab.state;
 	state.fontRenderPending = false;
 	if (state.pageWindow) pageView.syncCurrentPageFromScroll();
-	await openDocument({
-		pageIndex: state.pageIndex,
-		fitMode: state.fitMode,
-		scale: state.scale,
-		skipAutoFonts: true,
-		reuseSession: true,
-		fontsChanged,
-		keepPreview: Boolean(state.editorInfo),
-		previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
-	});
+	const canRefreshInPlace = Boolean(!state.editing && state.doc && state.pageWindow && state.pageWindow.nodes.size > 0 && state.ready && !state.wasmExited);
+	if (!canRefreshInPlace) {
+		await openDocument({
+			pageIndex: state.pageIndex,
+			fitMode: state.fitMode,
+			scale: state.scale,
+			skipAutoFonts: true,
+			reuseSession: true,
+			fontsChanged,
+			keepPreview: Boolean(state.editorInfo),
+			previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
+		});
+		return;
+	}
+	const openSeq = advanceDocumentSequence(true);
+	const ownsLoading = tab.loadingSeq !== openSeq;
+	if (ownsLoading) tab.loadingSeq = openSeq;
+	const viewport = el.viewerPanel.getBoundingClientRect();
+	const visibleSet = new Set([state.pageIndex]);
+	for (const index of state.visiblePages) {
+		const bounds = pageView.pageShell(index)?.getBoundingClientRect();
+		if (bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom) visibleSet.add(index);
+	}
+	setBusy(true);
+	try {
+		const fonts = fontsChanged ? await fontManager.files(fontManager.records()) : null;
+		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+		if (fontsChanged) {
+			const doc = normalizeDocument(await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations));
+			if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+			const sameGeometry = samePagesGeometry(state.doc, doc);
+			state.doc = doc;
+			if (!sameGeometry) {
+				await openDocument({
+					doc,
+					openSeq,
+					pageIndex: Math.min(state.pageIndex, Math.max(0, doc.pageCount - 1)),
+					fitMode: state.fitMode,
+					scale: state.scale,
+					skipAutoFonts: true,
+					reuseSession: true,
+					keepPreview: Boolean(state.editorInfo),
+					previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
+				});
+				return;
+			}
+		}
+		const needsPageSource = !nativeHost && !state.editorInfo && !state.doc.encryption?.encrypted && Boolean(state.ofdBytes);
+		const pageFonts = needsPageSource ? (fonts ?? await fontManager.files(fontManager.records())) : null;
+		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+		tab.worker.configurePages?.(needsPageSource ? {
+			file: state.ofdBytes, fonts: pageFonts, external: Boolean(state.sourceFormat), fontNames: state.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: state.doc.documentIndex, version: state.doc.documentVersion, compatibility: compatibilityPayload()
+		} : null);
+		pageView.resetPageLoading();
+		clearTabPageCaches(state, { releaseResources: false });
+		for (const [idx, shell] of state.pageWindow.nodes) {
+			if (!visibleSet.has(idx) && shell.classList.contains("rendered")) pageView.unmountPage(idx);
+		}
+		if (state.thumbnailWindow) {
+			for (const button of state.thumbnailWindow.nodes.values()) {
+				const paper = button.querySelector(".thumb-paper");
+				if (paper) delete paper.dataset.renderKey;
+			}
+		}
+		let firstError = null;
+		await Promise.all([...visibleSet].map(async index => {
+			try {
+				const page = await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+				if (openSeq !== state.openSeq || !isForegroundDocument(tab) || !page) return;
+				pageView.mountPageSVG(index, page, openSeq);
+				if (state.thumbnailWindow?.nodes.has(index)) pageView.updateThumbnail(index, openSeq);
+			} catch (err) {
+				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+				pageView.unmountPage(index);
+				pageView.markFlowPageError(index, err);
+				firstError ||= err;
+			}
+		}));
+		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+		if (firstError) showError(firstError, false);
+		else setStatus(pageStatus(state.pageIndex, state.doc.pageCount));
+		pageView.releasePageResources();
+		renderMeta(true);
+		updateControls();
+		for (const shell of state.pageWindow.nodes.values()) pageView.observeFlowPage(shell);
+		if (state.thumbnailWindow) {
+			for (const [idx, button] of state.thumbnailWindow.nodes) pageView.observeThumbnail(button, idx, openSeq);
+		}
+		pageView.onViewerScrollSettled(openSeq);
+		loadDocumentDetails(openSeq);
+	} finally {
+		if (ownsLoading && tab.loadingSeq === openSeq) tab.loadingSeq = 0;
+		if (openSeq === state.openSeq && isForegroundDocument(tab)) setBusy(false);
+	}
 }
 
 async function refreshPendingFonts() {
@@ -9522,25 +9646,25 @@ async function changeDisplayMode(mode = state.renderMode) {
 	state.renderMode = mode;
 	updateDisplayControls();
 	if (!state.doc || state.editing || (previous.mode === mode && mode === "svg")) return;
+	const anchor = pageView.scaleAnchor(0);
+	const wasmSeq = state.wasmSeq;
 	try {
-		await refreshPageDisplay();
+		await refreshPageDisplay(anchor);
 	} catch (err) {
+		if (tab.closed || tab.state !== state || wasmSeq !== state.wasmSeq) return;
 		state.renderDPI = previous.dpi;
 		state.renderMode = previous.mode;
 		if (isForegroundDocument(tab)) {
 			el.imageDPI.value = String(previous.dpi);
-			pageView.resetPageLoading();
-			state.pageCache.clear();
-			state.thumbCache.clear();
-			state.detachedPages.clear();
-			pageView.releasePageResources(state);
 			updateDisplayControls();
-			showError(err, false);
+			await refreshPageDisplay(anchor).catch(() => {});
+			if (isForegroundDocument(tab)) {
+				updateDisplayControls();
+				showError(err, false);
+			}
 		} else {
-			state.pageCache.clear();
-			state.thumbCache.clear();
-			state.detachedPages.clear();
-			pageView.releasePageResources(state);
+			clearTabPageCaches(state);
+			tab.refreshPending = true;
 		}
 	}
 }
@@ -9569,7 +9693,7 @@ async function changeFont(font, changes) {
 
 function renderFontList() {
 	refreshEditorFonts();
-	if (state.ready) loadEditorFonts(false);
+	if (state.ready && state.editing) loadEditorFonts(false);
 	el.fontList.replaceChildren();
 	const fonts = fontManager.records();
 	if (!fonts.length) {
@@ -9983,9 +10107,7 @@ async function openDocument(options = {}) {
 		let previewErrors = null;
 		if (options.keepPreview) {
 			pageView.resetPageLoading();
-			state.pageCache.clear();
-			state.thumbCache.clear();
-			state.detachedPages.clear();
+			clearTabPageCaches(state, { releaseResources: false });
 			if (state.editing) {
 				const prepared = await callWASM("ofdgoDocumentInfo").catch(err => ({ detailsError: err.message }));
 				if (openSeq !== state.openSeq) return;
@@ -9998,22 +10120,19 @@ async function openDocument(options = {}) {
 					if (index >= 0) state.thumbCache.set(index, { ...preview, previewOnly: true });
 				}
 			}
-			pageView.releasePageResources(state);
-			const indices = new Set([pageIndex, ...previewIDs.map(id => pageIndexByID(doc.pages, id)).filter(index => index >= 0)]);
-			for (const index of indices) {
-				if (options.throwError) {
-					await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true, selection: options.selection });
-				} else {
-					try {
-						await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true, selection: options.selection });
-					} catch (err) {
+			const indices = [...new Set([pageIndex, ...previewIDs.map(id => pageIndexByID(doc.pages, id)).filter(index => index >= 0)])];
+			if (options.throwError) {
+				await Promise.all(indices.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true, selection: options.selection })));
+			} else {
+				await Promise.all(indices.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true, selection: options.selection }).catch(err => {
+					if (openSeq === state.openSeq) {
 						previewErrors ??= new Map();
 						previewErrors.set(index, err);
 					}
-				}
-				if (openSeq !== state.openSeq) {
-					return;
-				}
+				})));
+			}
+			if (openSeq !== state.openSeq) {
+				return;
 			}
 		}
 		if (!options.keepPreview) releaseMediaPlayers(null, tab);
@@ -10066,6 +10185,7 @@ async function openDocument(options = {}) {
 		} else {
 			pageView.scrollToPage(pageIndex);
 		}
+		if (!state.editing) pageView.hydratePendingTextLayers();
 		if (options.keepPreview && !previewErrors?.size) {
 			setStatus(pageStatus(pageIndex, pageCount));
 		}
@@ -12678,18 +12798,21 @@ async function previewManagedResource() {
 	if (!isForegroundDocument(tab) || !resourceElements.Panel.open || resourceManager.selected !== item || sequence !== resourceManager.sequence || openSeq !== state.openSeq) return;
 	releaseResourcePreview();
 	const previewSequence = resourceManager.sequence;
+	let requestID = 0;
 	let result;
 	try {
 		result = item.kind === "Font"
 			? await callWASM("ofdgoFontPreview", item.id)
-			: await callWASM("ofdgoExportResource", JSON.stringify([item.kind, item.id]), null);
+			: await callTabWASM(tab, "ofdgoExportResource", JSON.stringify([item.kind, item.id]), null, wasmCallOptions({ onId: id => { requestID = id; } }));
 	} catch (error) {
 		if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 		if (item.kind === "Font") throw new Error("字体无法预览", {cause: error});
 		throw error;
 	} finally {
-		state.exportRequestID = 0;
-		if (isForegroundDocument(tab)) el.cancelExportButton.hidden = !(state.saving || state.exporting);
+		if (requestID && state.exportRequestID === requestID) {
+			state.exportRequestID = 0;
+			if (isForegroundDocument(tab)) el.cancelExportButton.hidden = !(state.saving || state.exporting);
+		}
 	}
 	if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 	const format = item.kind === "Font" ? "svg" : item.format.toLowerCase();
@@ -13687,9 +13810,13 @@ function startBatchWorker() {
 					if (!font) throw new Error("系统字体不可用");
 					if (!batch.fontData.has(font)) batch.fontData.set(font, fontManager.read(font));
 					const bytes = await batch.fontData.get(font);
-					worker.postMessage({ type: "font", request: data.request, bytes });
+					if (!slot.error && !worker.closed) {
+						try { worker.postMessage({ type: "font", request: data.request, bytes }); } catch {}
+					}
 				} catch (err) {
-					worker.postMessage({ type: "font", request: data.request, error: err.message });
+					if (!slot.error && !worker.closed) {
+						try { worker.postMessage({ type: "font", request: data.request, error: err.message }); } catch {}
+					}
 				}
 				return;
 			}
@@ -13720,7 +13847,11 @@ function cancelBatch() {
 	if (batch.confirming && el.confirmPanel.open) el.confirmPanel.close("cancel");
 	notifyCredentialsAvailable();
 	for (const slot of batch.workers) slot.cancel?.();
-	for (const [id, request] of batch.requests) request.slot.worker.postMessage({ type: "cancel", id });
+	for (const [id, request] of batch.requests) {
+		const slot = request.slot;
+		if (!slot || slot.error || slot.worker?.closed) continue;
+		try { slot.worker.postMessage({ type: "cancel", id }); } catch {}
+	}
 }
 
 function warnBatch(event) {
@@ -15376,6 +15507,7 @@ function showNavigation(selected) {
 		tab.setAttribute("data-selected", String(active));
 		tab.tabIndex = active ? 0 : -1;
 	}
+	el.navigationContent.classList.toggle("is-full-panel", selected === el.searchTab || selected === el.annotationsTab);
 	el.pageSelectionTools.hidden = !state.editing || !state.pageMultiSelect || selected !== el.pagesTab;
 	el.navigationContent.scrollTop = state.navigationScroll.get(selected) || 0;
 	if (selected === el.pagesTab) {
@@ -15997,8 +16129,7 @@ async function selectSearchMatch(index) {
 		}
 		landed = true;
 		if (state.editing && shell) {
-			const node = [...shell.querySelectorAll(".edit-object")].find(node => canvasEditor.nodes.get(node)?.id === match.id);
-			const item = node && canvasEditor.nodes.get(node);
+			const item = canvasEditor.pageItem(match.page, match.id);
 			if (item?.type === "TextObject" && !match.parts?.length) {
 				state.selectObjects = true;
 				pageView.setPan(false);
@@ -16027,24 +16158,35 @@ async function selectSearchMatch(index) {
 }
 
 function clearSearchHighlights() {
-	for (const mark of el.svgHost.querySelectorAll(".search-highlight")) {
-		mark.remove();
+	if (!searchMarkedSurfaces.size) return;
+	for (const surface of searchMarkedSurfaces) {
+		for (const mark of surface.querySelectorAll(":scope > .search-highlight")) {
+			mark.remove();
+		}
+		delete surface.dataset.hasSearchMark;
 	}
+	searchMarkedSurfaces.clear();
 }
 
 function renderSearchHighlights(index) {
-	const surface = pageView.pageShell(index)?.querySelector(".page-surface");
+	const shell = pageView.pageShell(index);
+	const surface = shell?._surface || shell?.querySelector(":scope > .page-surface");
 	if (!surface) {
 		return;
 	}
-	for (const mark of surface.querySelectorAll(".search-highlight")) {
-		mark.remove();
-	}
 	const pageMatches = state.searchMatchMap?.get(index);
+	if (surface.dataset.hasSearchMark === "1") {
+		for (const mark of surface.querySelectorAll(":scope > .search-highlight")) {
+			mark.remove();
+		}
+		delete surface.dataset.hasSearchMark;
+		searchMarkedSurfaces.delete(surface);
+	}
 	if (!pageMatches?.length) {
 		return;
 	}
 	const current = state.searchMatches[state.searchIndex];
+	let added = false;
 	for (const match of pageMatches) {
 		const isCurrent = match === current;
 		for (const box of match.boxes || []) {
@@ -16055,7 +16197,12 @@ function renderSearchHighlights(index) {
 			mark.style.width = `${box.W * MM_TO_PX}px`;
 			mark.style.height = `${box.H * MM_TO_PX}px`;
 			surface.append(mark);
+			added = true;
 		}
+	}
+	if (added) {
+		surface.dataset.hasSearchMark = "1";
+		searchMarkedSurfaces.add(surface);
 	}
 }
 
@@ -16685,7 +16832,6 @@ el.pageList.addEventListener("focusin", event => {
 	const button = event.target?.closest?.(".page-list-item");
 	if (button && el.pageList.contains(button)) syncThumbnailTabIndex(Number(button.dataset.pageIndex));
 });
-new MutationObserver(() => syncThumbnailTabIndex()).observe(el.pageList, { childList: true });
 
 el.pageList.addEventListener("keydown", event => {
 	const button = event.target?.closest(".page-list-item");
@@ -17563,6 +17709,12 @@ async function focusPageRegion(region, label, alignment = "center") {
 		if (!isForegroundDocument(tab) || navigationState !== state || sessionSeq !== state.sessionSeq || openSeq !== state.openSeq || pageIndex !== state.pageIndex || state.pageNavigation !== navigation) {
 			return;
 		}
+		if (!state.editing && (label === "注解" || state.pageCache.get(pageIndex)?.textDeferred)) {
+			await pageView.hydratePageText(pageIndex, { immediate: true, sync: true });
+			if (!isForegroundDocument(tab) || navigationState !== state || sessionSeq !== state.sessionSeq || openSeq !== state.openSeq || pageIndex !== state.pageIndex || state.pageNavigation !== navigation) {
+				return;
+			}
+		}
 		await nextFrame();
 		if (!isForegroundDocument(tab) || navigationState !== state || sessionSeq !== state.sessionSeq || openSeq !== state.openSeq || pageIndex !== state.pageIndex || state.pageNavigation !== navigation) {
 			return;
@@ -17572,11 +17724,20 @@ async function focusPageRegion(region, label, alignment = "center") {
 		}
 		landed = true;
 		if (label === "注解") {
-			for (const note of pageView.pageShell(pageIndex)?.querySelectorAll(".annotation-note") || []) {
-				if (note.dataset.annotationId !== String(region.id)) continue;
-				window.clearTimeout(note.locateTimer);
-				note.classList.add("located");
-				note.locateTimer = window.setTimeout(() => note.classList.remove("located"), 1800);
+			const shell = pageView.pageShell(pageIndex);
+			const surface = shell?._surface || shell?.querySelector(":scope > .page-surface");
+			if (surface?.dataset.hasNotes === "1") {
+				for (const note of surface.querySelectorAll(":scope > .annotation-note")) {
+					if (note.dataset.annotationId !== String(region.id)) continue;
+					window.clearTimeout(note.locateTimer);
+					note.classList.add("located");
+					locatedAnnotationNotes.add(note);
+					note.locateTimer = window.setTimeout(() => {
+						note.locateTimer = 0;
+						note.classList.remove("located");
+						locatedAnnotationNotes.delete(note);
+					}, 1800);
+				}
 			}
 		}
 		setStatus(`已定位${label}（第${region.page}页）`);
@@ -17601,7 +17762,9 @@ function highlightPageRegion(region, alignment = "center") {
 	mark.style.top = `${region.y * MM_TO_PX}px`;
 	mark.style.width = `${region.width * MM_TO_PX}px`;
 	mark.style.height = `${region.height * MM_TO_PX}px`;
-	shell.querySelector(".page-surface").append(mark);
+	const surface = shell._surface || shell.querySelector(":scope > .page-surface");
+	surface.append(mark);
+	activeRegionMarks.add(mark);
 	const box = mark.getBoundingClientRect(), viewer = el.viewerPanel.getBoundingClientRect();
 	if (alignment === "center" || box.top < viewer.top || box.bottom > viewer.top + el.viewerPanel.clientHeight) {
 		pageView.scrollViewerBy(box.top + box.height / 2 - viewer.top - el.viewerPanel.clientHeight / 2);
@@ -17609,17 +17772,64 @@ function highlightPageRegion(region, alignment = "center") {
 	if (box.left < viewer.left || box.right > viewer.left + el.viewerPanel.clientWidth) {
 		el.viewerPanel.scrollLeft += box.left + box.width / 2 - viewer.left - el.viewerPanel.clientWidth / 2;
 	}
-	window.setTimeout(() => mark.remove(), 1800);
+	mark.removeTimer = window.setTimeout(() => {
+		mark.removeTimer = 0;
+		activeRegionMarks.delete(mark);
+		mark.remove();
+	}, 1800);
 	return true;
 }
 
-function clearRegionHighlights() {
-	for (const note of el.svgHost.querySelectorAll(".annotation-note.located")) {
-		window.clearTimeout(note.locateTimer);
-		note.classList.remove("located");
+function clearSurfaceOverlays(surface, removeDom = false) {
+	if (!surface) return;
+	if (surface._noteHoverFrame) {
+		cancelAnimationFrame(surface._noteHoverFrame);
+		surface._noteHoverFrame = 0;
 	}
-	for (const mark of el.svgHost.querySelectorAll(".region-highlight")) {
-		mark.remove();
+	surface.onpointerdown = surface.onpointermove = surface.onpointerleave = null;
+	surface._layoutNotes = null;
+	if (surface.dataset.hasNotes === "1" || locatedAnnotationNotes.size) {
+		for (const note of surface.querySelectorAll(":scope > .annotation-note")) {
+			window.clearTimeout(note.locateTimer);
+			note.locateTimer = 0;
+			locatedAnnotationNotes.delete(note);
+			if (removeDom) note.remove();
+		}
+		delete surface.dataset.hasNotes;
+	}
+	if (surface.dataset.hasSearchMark === "1" || searchMarkedSurfaces.has(surface)) {
+		if (removeDom) {
+			for (const mark of surface.querySelectorAll(":scope > .search-highlight")) mark.remove();
+		}
+		delete surface.dataset.hasSearchMark;
+		searchMarkedSurfaces.delete(surface);
+	}
+	if (activeRegionMarks.size) {
+		for (const mark of surface.querySelectorAll(":scope > .region-highlight")) {
+			window.clearTimeout(mark.removeTimer);
+			mark.removeTimer = 0;
+			activeRegionMarks.delete(mark);
+			if (removeDom) mark.remove();
+		}
+	}
+}
+
+function clearRegionHighlights() {
+	if (locatedAnnotationNotes.size) {
+		for (const note of locatedAnnotationNotes) {
+			window.clearTimeout(note.locateTimer);
+			note.locateTimer = 0;
+			note.classList.remove("located");
+		}
+		locatedAnnotationNotes.clear();
+	}
+	if (activeRegionMarks.size) {
+		for (const mark of activeRegionMarks) {
+			window.clearTimeout(mark.removeTimer);
+			mark.removeTimer = 0;
+			mark.remove();
+		}
+		activeRegionMarks.clear();
 	}
 }
 
@@ -17662,17 +17872,22 @@ function mountAnnotationNotes(index, surface, annotations) {
 		cancelAnimationFrame(surface._noteHoverFrame);
 		surface._noteHoverFrame = 0;
 	}
-	for (const note of surface.querySelectorAll(".annotation-note")) {
-		window.clearTimeout(note.locateTimer);
-		note.remove();
+	if (surface.dataset.hasNotes === "1") {
+		for (const note of surface.querySelectorAll(":scope > .annotation-note")) {
+			window.clearTimeout(note.locateTimer);
+			note.locateTimer = 0;
+			locatedAnnotationNotes.delete(note);
+			note.remove();
+		}
+		delete surface.dataset.hasNotes;
 	}
 	surface.onpointerdown = surface.onpointermove = surface.onpointerleave = null;
 	surface._layoutNotes = null;
-	if (!state.renderAnnotations) return;
+	if (!state.renderAnnotations || !annotations?.length) return;
 	const page = state.doc.pages[index];
 	const initialScale = pageView.pageScale(page);
 	const notes = [];
-	for (const annotation of annotations || []) {
+	for (const annotation of annotations) {
 		if (!annotation.visible || annotationKind(annotation) === "Link" || annotation.page !== index + 1 || !annotation.remark?.trim()) continue;
 		const bounds = annotation.bounds;
 		const region = !bounds ? annotation : bounds.W > 0 && bounds.H > 0
@@ -17693,6 +17908,7 @@ function mountAnnotationNotes(index, surface, annotations) {
 		notes.push(entry);
 	}
 	if (!notes.length) return;
+	surface.dataset.hasNotes = "1";
 	surface._layoutNotes = () => {
 		const scale = pageView.pageScale(page);
 		for (const entry of notes) layoutAnnotationNote(entry, page, scale, state.rotation);
@@ -18037,6 +18253,44 @@ function updateDocumentControls() {
 	updateVersionControls();
 }
 
+function updateEditorPageButtons() {
+	const pagesDisabled = !state.editing || !state.ready || state.exporting;
+	el.insertTextButton.disabled = el.insertImageButton.disabled = pagesDisabled || !pageCan("insert");
+	el.addPageButton.disabled = pagesDisabled;
+	const selectedPages = state.editing ? selectedPageIndexes() : [state.pageIndex];
+	const selectionDisabled = pagesDisabled || !selectedPages.length;
+	el.batchPagesButton.disabled = selectionDisabled;
+	el.copyPageButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("copy", index));
+	el.pageSettingsButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("resize", index));
+	el.deletePageButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("delete", index)) || selectedPages.length >= state.doc?.pageCount;
+	const moveDisabled = selectionDisabled || selectedPages.some(index => !pageCan("move", index));
+	el.movePagePrevButton.disabled = moveDisabled || selectedPages[0] === 0;
+	el.movePageNextButton.disabled = moveDisabled || selectedPages.at(-1) === state.doc?.pageCount - 1;
+}
+
+function updatePageNavigationControls(skipEditorPages = false) {
+	const hasDoc = Boolean(state.doc);
+	const pageCount = hasDoc ? state.doc.pageCount : 0;
+	const groupStart = hasDoc ? pageView.pageGroupStart() : 0;
+	el.prevButton.disabled = !hasDoc || groupStart === 0;
+	el.nextButton.disabled = !hasDoc || groupStart + state.pageLayout >= pageCount;
+	el.pageInput.disabled = !hasDoc;
+	const maxText = String(pageCount || 1);
+	if (el.pageInput.max !== maxText) el.pageInput.max = maxText;
+	const pageText = String(hasDoc ? state.pageIndex + 1 : 0);
+	if (el.pageInput.value !== pageText) el.pageInput.value = pageText;
+	const totalText = String(pageCount);
+	if (el.pageTotal.textContent !== totalText) el.pageTotal.textContent = totalText;
+	const digits = maxText.length;
+	if (digits !== lastPageDigits) {
+		lastPageDigits = digits;
+		el.pageControl.style.setProperty("--page-width", `${digits + 0.5}ch`);
+	}
+	if (state.editing && !skipEditorPages) {
+		updateEditorPageButtons();
+	}
+}
+
 function updateControls(options = {}) {
 	if (!options.light) {
 		renderSecurity();
@@ -18049,13 +18303,8 @@ function updateControls(options = {}) {
 	updateDocumentControls();
 	updateDisplayControls();
 	updateEditorTools();
+	updatePageNavigationControls(true);
 	const pageCount = state.doc ? state.doc.pageCount : 0;
-	el.prevButton.disabled = !hasDoc || pageView.pageGroupStart() === 0;
-	el.nextButton.disabled = !hasDoc || pageView.pageGroupStart() + state.pageLayout >= pageCount;
-	el.pageInput.disabled = !hasDoc;
-	el.pageInput.max = String(pageCount || 1);
-	el.pageInput.value = String(hasDoc ? state.pageIndex + 1 : 0);
-	el.pageControl.style.setProperty("--page-width", `${String(pageCount || 1).length + 0.5}ch`);
 	const activeScale = hasDoc ? pageView.pageScale(pageView.currentPageInfo()) : state.scale;
 	el.zoomOutButton.disabled = !hasDoc || activeScale <= 0.2 + 1e-6;
 	el.zoomInButton.disabled = !hasDoc || activeScale >= 4 - 1e-6;
@@ -18075,33 +18324,28 @@ function updateControls(options = {}) {
 	el.exportPageButton.disabled = !hasDoc || state.exporting || !state.exportFormats.length;
 	el.exportButton.disabled = !hasDoc || state.exporting || !state.exportFormats.length;
 	el.printButton.disabled = !hasDoc || !state.ready || state.exporting || document.body.hasAttribute("data-busy");
-	updateDPIControl();
 }
 
 function updateEditorTools() {
 	el.viewerPanel.classList.toggle("editing", state.editing);
+	el.app?.classList.toggle("is-editing", state.editing);
 	el.editButton.disabled = !state.doc || !state.ready || state.exporting || document.body.hasAttribute("data-busy");
 	el.editButton.setAttribute("data-pressed", String(state.editing));
 	el.editButton.title = state.editing ? "阅读" : "编辑";
-	el.editNotice.textContent = state.editorInfo?.editWarnings?.join(" · ") || "";
-	el.editNotice.hidden = !state.editing || !el.editNotice.textContent;
-	el.editorTools.hidden = !state.editing;
-	updateSearchReplaceControls();
-	const pagesDisabled = !state.editing || !state.ready || state.exporting;
-	el.insertTextButton.disabled = el.insertImageButton.disabled = pagesDisabled || !pageCan("insert");
 	el.saveButton.disabled = !state.doc || !state.ready || state.exporting || state.saving || (!state.editorInfo && !state.ofdBytes);
 	el.saveAsButton.disabled = el.saveButton.disabled;
-	el.addPageButton.disabled = pagesDisabled;
-	const selectedPages = state.editing ? selectedPageIndexes() : [state.pageIndex];
-	const selectionDisabled = pagesDisabled || !selectedPages.length;
-	el.batchPagesButton.disabled = selectionDisabled;
-	el.copyPageButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("copy", index));
-	el.pageSettingsButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("resize", index));
-	el.deletePageButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("delete", index)) || selectedPages.length >= state.doc?.pageCount;
-	const moveDisabled = selectionDisabled || selectedPages.some(index => !pageCan("move", index));
-	el.movePagePrevButton.disabled = moveDisabled || selectedPages[0] === 0;
-	el.movePageNextButton.disabled = moveDisabled || selectedPages.at(-1) === state.doc?.pageCount - 1;
-	const enabled = state.editing && state.selectObjects && !state.panMode && !sealPreview && !resourceManager.pick;
+	el.editorTools.hidden = !state.editing;
+	if (!state.editing) {
+		el.editNotice.hidden = true;
+		el.searchReplacePanel.hidden = true;
+		if (canvasEditor.enabled) canvasEditor.setEnabled(false);
+		return;
+	}
+	el.editNotice.textContent = state.editorInfo?.editWarnings?.join(" · ") || "";
+	el.editNotice.hidden = !el.editNotice.textContent;
+	updateSearchReplaceControls();
+	updateEditorPageButtons();
+	const enabled = state.selectObjects && !state.panMode && !sealPreview && !resourceManager.pick;
 	canvasEditor.setEnabled(enabled);
 	el.undoButton.disabled = !state.editorInfo?.canUndo || !state.ready || state.exporting;
 	el.redoButton.disabled = !state.editorInfo?.canRedo || !state.ready || state.exporting;
@@ -18254,12 +18498,25 @@ function updateAnnotationButton() {
 	el.annotationButton.setAttribute("data-pressed", String(state.renderAnnotations));
 }
 
+function wasmCallOptions(options) {
+	return { [WASM_CALL_OPTIONS]: true, ...options };
+}
+
 async function callWASM(name, ...args) {
 	return callTabWASM(documentTab(), name, ...args);
 }
 
 async function callRenderPage(args, task) {
-	return callTabWASM(documentTab(), "ofdgoRenderPage", ...args, { task });
+	return callTabWASM(documentTab(), "ofdgoRenderPage", ...args, wasmCallOptions({ task }));
+}
+
+async function callPageText(pageIndex, options = {}) {
+	return callTabWASM(options?.tab || documentTab(), "ofdgoPageText", pageIndex, wasmCallOptions({
+		priority: typeof options?.priority === "number" ? options.priority : 6,
+		signal: options?.signal,
+		background: Boolean(options?.background),
+		task: options?.task,
+	}));
 }
 
 function operationRequest(tab) {
@@ -18330,13 +18587,16 @@ async function prepareOperation(id, request) {
 }
 
 async function callTabWASM(tab, name, ...args) {
-	let renderTask = null;
-	if (name === "ofdgoRenderPage" && args.length > 0 && args.at(-1)?.task) {
-		renderTask = args.pop().task;
+	let callOptions = null;
+	if (args.length > 0 && args.at(-1)?.[WASM_CALL_OPTIONS]) {
+		callOptions = args.pop();
 	}
+	const renderTask = callOptions?.task || null;
+	const signal = callOptions?.signal || null;
 	const state = tab.state;
 	const doc = state.doc, editor = state.editorInfo;
 	const visible = isForegroundDocument(tab);
+	if (signal?.aborted) throw new DOMException("操作已取消", "AbortError");
 	if (tab.closed) throw new Error("文档已关闭");
 	if (state.wasmExited) {
 		if (workspace.active === tab) scheduleWASMRecovery();
@@ -18348,6 +18608,11 @@ async function callTabWASM(tab, name, ...args) {
 	return new Promise((resolve, reject) => {
 		const id = ++wasmRequestID;
 		if (renderTask) renderTask.requestID = id;
+		callOptions?.onId?.(id);
+		const onAbort = signal ? () => cancelOperation(id) : null;
+		const cleanupSignal = () => {
+			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+		};
 		if (name === "ofdgoPrepareSave" || name === "ofdgoSaveSnapshot") {
 			state.saveRequestID = id;
 			if (visible) {
@@ -18357,14 +18622,15 @@ async function callTabWASM(tab, name, ...args) {
 		}
 		if (name === "ofdgoResources" && workspace.active === tab && resourceElements.Panel.open) resourceManager.requestID = id;
 		const request = {name, openSeq:state.openSeq, tab, id, cancellable:name === "ofdgoEditDocument" || name === "ofdgoProcessFonts",
-			resolve:value => { finishOperation(request); resolve(mergeEditorSummary(tab, value, doc, editor)); }, reject:err => { finishOperation(request); reject(err); }};
+			resolve:value => { cleanupSignal(); finishOperation(request); resolve(mergeEditorSummary(tab, value, doc, editor)); }, reject:err => { cleanupSignal(); finishOperation(request); reject(err); }};
 		wasmRequests.set(id, request);
+		if (signal && onAbort) signal.addEventListener("abort", onAbort, { once: true });
 		if (request.cancellable && visible) { el.cancelExportButton.hidden = false; el.cancelExportButton.disabled = false; }
 		if (name === "ofdgoExportMedia") wasmRequests.get(id).mediaID = args[0];
-		if (name === "ofdgoOpenSource" || state.sourceFormat && !state.editorInfo) {
-			const request = wasmRequests.get(id);
+		if (nativeHost) {
+			if (name === "ofdgoOpenSource") args.push([]);
+		} else if (name === "ofdgoOpenSource" || state.sourceFormat && !state.editorInfo) {
 			request.localFonts = fontManager.localEntries();
-			request.fontData = new Map();
 			if (name === "ofdgoOpenSource") args.push([...request.localFonts.keys()]);
 		}
 		if (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenSource" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages") {
@@ -18375,22 +18641,29 @@ async function callTabWASM(tab, name, ...args) {
 			}
 		}
 		try {
-			const transfer = [];
+			const transfer = callOptions?.transfer ? [...callOptions.transfer] : [];
 			if (name === "ofdgoOpen" && !nativeHost && ArrayBuffer.isView(args[0])) {
 				args[0] = args[0].slice();
 				transfer.push(args[0].buffer);
 			}
 			if (name === "ofdgoLoadImport" && ArrayBuffer.isView(args[0]) && !nativeHost) transfer.push(args[0].buffer);
 			const message = {id, name, args};
-			if (name === "ofdgoLoadSource") message.background = true;
+			if (name === "ofdgoLoadSource") {
+				message.background = true;
+				message.priority = 9;
+			}
 			if (name === "ofdgoRenderPage") {
 				const priority = typeof args[7] === "number" ? args[7] : (args[6] ? 5 : 2);
 				message.priority = priority;
 				if (priority >= 6) message.preload = true;
 			}
+			if (typeof callOptions?.priority === "number") message.priority = callOptions.priority;
+			if (callOptions?.background) message.background = true;
+			if (callOptions?.preload) message.preload = true;
 			request.send = () => tab.worker.postMessage(message, transfer);
 			request.send();
 		} catch (err) {
+			cleanupSignal();
 			wasmRequests.delete(id);
 			request.reject(err);
 		}

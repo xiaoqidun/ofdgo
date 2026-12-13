@@ -25,8 +25,11 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
@@ -144,12 +147,19 @@ type stampSealCache struct {
 	cache *renderCache[stampSealSource, loadedStampMedia]
 }
 
-// parsedStampEntry 暂存已校验几何范围的单条签章注释
-type parsedStampEntry struct {
-	id     string
+// signatureIndexStore 在只读阅读器及Fork间并发共享已解析的签名外观索引
+type signatureIndexStore struct {
+	mu         sync.Mutex
+	loaded     bool
+	ignoreCase bool
+	pending    map[string][]Stamp
+	loading    chan struct{}
+}
+
+// parsedStampItem 保存单条解析后的签章页面归属及印章描述
+type parsedStampItem struct {
 	pageID string
-	box    Box
-	clip   *Box
+	stamp  Stamp
 }
 
 // normalizeSignType 规范化签名类型，空值按印章签名处理
@@ -477,31 +487,45 @@ func (src stampSealSource) load(ctx context.Context, r *Reader) (string, []byte,
 	return sealType, bytes.Clone(sealData), nil
 }
 
-// load 并发复用或按需提取同源印章媒体，返回只读媒体数据
+// load 并发去重复用或按需提取同源印章媒体，返回只读媒体数据
 // 入参: ctx 取消上下文, r 阅读器, src 印章数据源
 // 返回: loadedStampMedia 印章媒体, error 读取或取消错误
 func (c *stampSealCache) load(ctx context.Context, r *Reader, src stampSealSource) (loadedStampMedia, error) {
 	if err := ctx.Err(); err != nil {
 		return loadedStampMedia{}, err
 	}
-	if c.cache != nil {
-		if media, ok := c.cache.get(src); ok {
-			return media, nil
+	if c.cache == nil {
+		sealType, sealData, err := src.load(ctx, r)
+		if err != nil {
+			return loadedStampMedia{}, err
 		}
+		return loadedStampMedia{sealType: sealType, sealData: sealData}, nil
 	}
-	sealType, sealData, err := src.load(ctx, r)
-	if err != nil {
-		return loadedStampMedia{}, err
-	}
-	media := loadedStampMedia{sealType: sealType, sealData: sealData}
-	if c.cache != nil {
+	return c.cache.load(ctx, src, func() (loadedStampMedia, int, error) {
+		sealType, sealData, err := src.load(ctx, r)
+		if err != nil {
+			return loadedStampMedia{}, 0, err
+		}
+		media := loadedStampMedia{sealType: sealType, sealData: sealData}
 		cost := max(64, 64+len(src.sealPath)+len(src.signedValuePath)+len(sealType)+len(sealData))
-		c.cache.put(src, media, cost)
-	}
-	return media, nil
+		return media, cost, nil
+	})
 }
 
-// ensureSignatureIndexContext 按需读取签名描述索引，不加载印章二进制数据
+// isReady 判断共享签名索引是否已加载且路径大小写规则与当前一致
+// 入参: ignoreCase 是否忽略路径大小写
+// 返回: bool 是否可直接复用
+func (s *signatureIndexStore) isReady(ignoreCase bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	ok := s.loaded && s.ignoreCase == ignoreCase
+	s.mu.Unlock()
+	return ok
+}
+
+// ensureSignatureIndexContext 按需读取签名描述索引并跨Fork共享只读索引，不加载印章二进制数据
 // 入参: ctx 取消上下文
 // 返回: error 结构读取或取消错误
 func (r *Reader) ensureSignatureIndexContext(ctx context.Context) error {
@@ -516,6 +540,72 @@ func (r *Reader) ensureSignatureIndexContext(ctx context.Context) error {
 		return err
 	}
 	if r.sigIndexLoaded {
+		return nil
+	}
+	if r.sigIndex != nil && len(r.files) == 0 && len(r.memPages) == 0 && doc.Signatures != "" {
+		store := r.sigIndex
+		var ch chan struct{}
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			store.mu.Lock()
+			if store.loaded && store.ignoreCase == r.compatibility.IgnorePathCase {
+				cached := store.pending
+				store.mu.Unlock()
+				if len(cached) > 0 {
+					r.pendingStamps = maps.Clone(cached)
+				} else {
+					r.pendingStamps = nil
+				}
+				r.pendingStampKeys = nil
+				r.sigIndexLoaded = true
+				return nil
+			}
+			if store.loading != nil {
+				wait := store.loading
+				store.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-wait:
+					continue
+				}
+			}
+			ch = make(chan struct{})
+			store.loading = ch
+			store.mu.Unlock()
+			break
+		}
+		defer func() {
+			if ch != nil {
+				store.mu.Lock()
+				if store.loading == ch {
+					store.loading = nil
+				}
+				store.mu.Unlock()
+				close(ch)
+			}
+		}()
+		pending, parseErr := r.parseSignaturesPending(ctx, doc)
+		if parseErr != nil && !errors.Is(parseErr, os.ErrNotExist) {
+			return parseErr
+		}
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return cancelErr
+		}
+		store.mu.Lock()
+		store.pending = pending
+		store.ignoreCase = r.compatibility.IgnorePathCase
+		store.loaded = true
+		store.mu.Unlock()
+		if len(pending) > 0 {
+			r.pendingStamps = maps.Clone(pending)
+		} else {
+			r.pendingStamps = nil
+		}
+		r.pendingStampKeys = nil
+		r.sigIndexLoaded = true
 		return nil
 	}
 	if err := r.parseSignatures(ctx, doc); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -767,115 +857,198 @@ func (r *Reader) parseSignatures(ctx context.Context, doc *Document) error {
 	if doc.Signatures == "" {
 		return nil
 	}
-	sigListPath := r.ResPath(doc.Signatures)
-	f, err := r.openFile(sigListPath)
+	pending, err := r.parseSignaturesPending(ctx, doc)
 	if err != nil {
-		return err
-	}
-	defer f.Close()
-	var signatures Signatures
-	if err := xml.NewDecoder(imageInput{ReadCloser: f, ctx: ctx}).Decode(&signatures); err != nil {
-		return fmt.Errorf("parse signatures %s: %w", sigListPath, err)
-	}
-	entries, err := r.viewSignatureEntries(ctx, sigListPath, signatures)
-	if err != nil {
-		return err
-	}
-	pages := signaturePageNumbers(doc)
-	var pending map[string][]Stamp
-	for _, sigRef := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if normalizeSignType(sigRef.Type) != SignTypeSeal {
-			continue
-		}
-		if err := func(sigRef Signature) error {
-			sigPath := cleanPackagePath(resolveResourcePath(sigListPath, "", sigRef.BaseLoc))
-			if !validPackagePath(sigPath) {
-				return nil
-			}
-			sf, err := r.openFile(sigPath)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				return fmt.Errorf("open signature %s: %w", sigPath, err)
-			}
-			defer sf.Close()
-			var sigFile SignatureFile
-			if err := xml.NewDecoder(imageInput{ReadCloser: sf, ctx: ctx}).Decode(&sigFile); err != nil {
-				return fmt.Errorf("parse signature %s: %w", sigPath, err)
-			}
-			if len(sigFile.SignedInfo.StampAnnot) == 0 {
-				return nil
-			}
-			var src stampSealSource
-			if sigFile.SignedInfo.Seal.BaseLoc != "" {
-				if p := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc)); validPackagePath(p) {
-					src.sealPath = p
-				}
-			}
-			if sigFile.SignedValue != "" {
-				if p := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue)); validPackagePath(p) {
-					src.signedValuePath = p
-				}
-			}
-			if src == (stampSealSource{}) {
-				return nil
-			}
-			var entries []parsedStampEntry
-			for _, annot := range sigFile.SignedInfo.StampAnnot {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				page, ok := resourceValue(pages, annot.PageRef)
-				if !ok {
-					continue
-				}
-				bbox, err := parseSignatureStampBox(annot.Boundary)
-				if err != nil {
-					continue
-				}
-				var clipBox *Box
-				if annot.Clip != "" {
-					clip, err := parseSignatureStampBox(annot.Clip)
-					if err != nil {
-						continue
-					}
-					clipBox = &clip
-				}
-				entries = append(entries, parsedStampEntry{
-					id:     annot.ID,
-					pageID: doc.Pages.Page[page-1].ID,
-					box:    bbox,
-					clip:   clipBox,
-				})
-			}
-			if len(entries) == 0 {
-				return nil
-			}
-			if pending == nil {
-				pending = make(map[string][]Stamp)
-			}
-			for _, entry := range entries {
-				pending[entry.pageID] = append(pending[entry.pageID], Stamp{
-					ID:          entry.id,
-					SignatureID: sigRef.ID,
-					Box:         entry.box,
-					Clip:        entry.clip,
-					sealSource:  src,
-				})
-			}
-			return nil
-		}(sigRef); err != nil {
-			return err
-		}
-	}
-	if err := ctx.Err(); err != nil {
 		return err
 	}
 	r.pendingStamps = pending
 	r.pendingStampKeys = nil
 	return nil
+}
+
+// parseSignaturesPending 读取并解析文档全部Seal签名外观描述，签章数量达到阈值时并发解析并保持原序
+// 入参: ctx 取消Context, doc 文档结构
+// 返回: map[string][]Stamp 按页面归类的待加载印章表, error 读取或解析错误
+func (r *Reader) parseSignaturesPending(ctx context.Context, doc *Document) (map[string][]Stamp, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if doc.Signatures == "" {
+		return nil, nil
+	}
+	sigListPath := r.ResPath(doc.Signatures)
+	f, err := r.openFile(sigListPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var signatures Signatures
+	if err := xml.NewDecoder(imageInput{ReadCloser: f, ctx: ctx}).Decode(&signatures); err != nil {
+		return nil, fmt.Errorf("parse signatures %s: %w", sigListPath, err)
+	}
+	entries, err := r.viewSignatureEntries(ctx, sigListPath, signatures)
+	if err != nil {
+		return nil, err
+	}
+	pages := signaturePageNumbers(doc)
+	sealEntries := make([]Signature, 0, len(entries))
+	for _, sigRef := range entries {
+		if normalizeSignType(sigRef.Type) == SignTypeSeal {
+			sealEntries = append(sealEntries, sigRef)
+		}
+	}
+	if len(sealEntries) == 0 {
+		return nil, ctx.Err()
+	}
+	var pending map[string][]Stamp
+	appendItems := func(items []parsedStampItem) {
+		if len(items) == 0 {
+			return
+		}
+		if pending == nil {
+			pending = make(map[string][]Stamp)
+		}
+		for _, item := range items {
+			pending[item.pageID] = append(pending[item.pageID], item.stamp)
+		}
+	}
+	workers := 1
+	if len(sealEntries) >= 8 {
+		workers = min(runtime.GOMAXPROCS(0), 8, len(sealEntries))
+		if r.runtime != nil && r.runtime.options.Parallelism > 0 && r.runtime.options.Parallelism < workers {
+			workers = r.runtime.options.Parallelism
+		}
+	}
+	if workers <= 1 {
+		for _, sigRef := range sealEntries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			items, parseErr := r.parseSingleSignature(ctx, sigListPath, doc, pages, sigRef)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			appendItems(items)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return pending, nil
+	}
+	if r.compatibility.IgnorePathCase {
+		r.ensureArchiveLower()
+	}
+	parseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make([][]parsedStampItem, len(sealEntries))
+	errs := make([]error, len(sealEntries))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(sealEntries) || parseCtx.Err() != nil {
+					return
+				}
+				items, parseErr := r.parseSingleSignature(parseCtx, sigListPath, doc, pages, sealEntries[idx])
+				if parseErr != nil {
+					errs[idx] = parseErr
+					cancel()
+					return
+				}
+				results[idx] = items
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, parseErr := range errs {
+		if parseErr != nil {
+			return nil, parseErr
+		}
+	}
+	for _, items := range results {
+		appendItems(items)
+	}
+	return pending, nil
+}
+
+// parseSingleSignature 只读解析单个Seal签名描述文件并提取全部合法签章外观条目
+// 入参: ctx 取消Context, sigListPath 签名列表包路径, doc 文档结构, pages 页面编号映射, sigRef 签名条目引用
+// 返回: []parsedStampItem 解析出的签章列表, error 读取或解析错误
+func (r *Reader) parseSingleSignature(ctx context.Context, sigListPath string, doc *Document, pages map[string]int, sigRef Signature) ([]parsedStampItem, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sigPath := cleanPackagePath(resolveResourcePath(sigListPath, "", sigRef.BaseLoc))
+	if !validPackagePath(sigPath) {
+		return nil, nil
+	}
+	sf, err := r.openFile(sigPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open signature %s: %w", sigPath, err)
+	}
+	defer sf.Close()
+	var sigFile SignatureFile
+	if err := xml.NewDecoder(imageInput{ReadCloser: sf, ctx: ctx}).Decode(&sigFile); err != nil {
+		return nil, fmt.Errorf("parse signature %s: %w", sigPath, err)
+	}
+	if len(sigFile.SignedInfo.StampAnnot) == 0 {
+		return nil, nil
+	}
+	var src stampSealSource
+	if sigFile.SignedInfo.Seal.BaseLoc != "" {
+		if p := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc)); validPackagePath(p) {
+			src.sealPath = p
+		}
+	}
+	if sigFile.SignedValue != "" {
+		if p := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue)); validPackagePath(p) {
+			src.signedValuePath = p
+		}
+	}
+	if src == (stampSealSource{}) {
+		return nil, nil
+	}
+	items := make([]parsedStampItem, 0, len(sigFile.SignedInfo.StampAnnot))
+	for _, annot := range sigFile.SignedInfo.StampAnnot {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, ok := resourceValue(pages, annot.PageRef)
+		if !ok {
+			continue
+		}
+		bbox, err := parseSignatureStampBox(annot.Boundary)
+		if err != nil {
+			continue
+		}
+		var clipBox *Box
+		if annot.Clip != "" {
+			clip, err := parseSignatureStampBox(annot.Clip)
+			if err != nil {
+				continue
+			}
+			clipBox = &clip
+		}
+		items = append(items, parsedStampItem{
+			pageID: doc.Pages.Page[page-1].ID,
+			stamp: Stamp{
+				ID:          annot.ID,
+				SignatureID: sigRef.ID,
+				Box:         bbox,
+				Clip:        clipBox,
+				sealSource:  src,
+			},
+		})
+	}
+	return items, nil
 }

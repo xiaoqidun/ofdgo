@@ -24,7 +24,7 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// stampContentKey 区分印章内容、物理尺寸、裁剪、字体栅格化精度、色彩空间分支与非标准兼容选项，不含放置位置
+// stampContentKey 区分印章内容、物理尺寸、裁剪、字体栅格化精度、打印状态、色彩空间分支与非标准兼容选项，不含放置位置
 type stampContentKey struct {
 	data          [32]byte
 	kind          string
@@ -33,6 +33,8 @@ type stampContentKey struct {
 	clip          Box
 	clipped       bool
 	annotations   bool
+	printing      bool
+	printContents string
 	nonSRGB       bool
 	compat        CompatibilityOptions
 }
@@ -270,7 +272,7 @@ func (c *semanticCompiler) sharedStamp(stamp Stamp, compile func(*semanticCompil
 	if c.page != nil && c.page.DPI > 0 {
 		dpi = c.page.DPI
 	}
-	key := stampContentKey{data: sha256.Sum256(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: dpi, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, nonSRGB: c.gfxNonSRGB, compat: r.compatibility.normalized()}
+	key := stampContentKey{data: sha256.Sum256(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: dpi, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, printing: r.printing, printContents: r.printContents, nonSRGB: c.gfxNonSRGB, compat: r.compatibility.normalized()}
 	if stamp.Clip != nil {
 		key.clip = *stamp.Clip
 	}

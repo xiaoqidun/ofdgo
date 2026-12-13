@@ -28,6 +28,9 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
+// wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，超限时转为UTF-8字节数组传输
+const wasmInlineSVGMaxBytes = 128 << 10
+
 // 浏览器JS参数类型常量
 const (
 	platformTypeNumber   = js.TypeNumber
@@ -51,6 +54,7 @@ func RunWASM() {
 	engines := &wasmEngines{registry: newWasmEngineRegistry(runtime)}
 	registerCallback("ofdgoEngineOpen", engines.open)
 	registerAsyncCallback("ofdgoEngineCall", engines.prepareCall)
+	registerCallback("ofdgoEngineCancel", engines.cancel)
 	registerCallback("ofdgoEngineClose", engines.close)
 	select {}
 }
@@ -71,9 +75,9 @@ func awaitExport(fn js.Value, args ...any) error {
 			}
 		}()
 		var err error
-		if len(args) > 1 && args[1].Bool() {
+		if len(args) > 1 && args[1].Type() == js.TypeBoolean && args[1].Bool() {
 			err = context.Canceled
-		} else if len(args) > 0 {
+		} else if len(args) > 0 && args[0].Type() == js.TypeString {
 			if message := args[0].String(); message != "" {
 				err = fmt.Errorf("%s", message)
 			}
@@ -174,6 +178,217 @@ func successResult(data any) js.Value {
 	return result
 }
 
+// marshalWASMJSON 序列化WASM页面JSON字段，遇非有限浮点自动规整后重试
+// 入参: item 待序列化数据
+// 返回: []byte JSON字节, error 序列化错误
+func marshalWASMJSON(item any) ([]byte, error) {
+	encoded, err := json.Marshal(item)
+	if err == nil {
+		return encoded, nil
+	}
+	return json.Marshal(sanitizeJSONFloats(item))
+}
+
+// successPageResult 对页面渲染与文字提取结果执行批量JSON打包与大SVG字节零拷贝传输
+// 入参: data 页面结果映射
+// 返回: js.Value 打包后的浏览器响应对象
+func successPageResult(data map[string]any) js.Value {
+	outData := js.Global().Get("Object").New()
+	jsonBag := js.Global().Get("Object").New()
+	hasJSON := false
+	for key, item := range data {
+		switch key {
+		case "text", "annotations":
+			switch raw := item.(type) {
+			case string:
+				jsonBag.Set(key, bytesToJS([]byte(raw)))
+				hasJSON = true
+			case []byte:
+				jsonBag.Set(key, bytesToJS(raw))
+				hasJSON = true
+			default:
+				if encoded, err := marshalWASMJSON(item); err == nil {
+					jsonBag.Set(key, bytesToJS(encoded))
+					hasJSON = true
+				} else {
+					outData.Set(key, item)
+				}
+			}
+		case "objects", "links":
+			if item != nil {
+				if encoded, err := marshalWASMJSON(item); err == nil {
+					jsonBag.Set(key, bytesToJS(encoded))
+					hasJSON = true
+				} else {
+					outData.Set(key, item)
+				}
+			}
+		case "svg":
+			if svgStr, ok := item.(string); ok && len(svgStr) > wasmInlineSVGMaxBytes {
+				outData.Set("__svgBytes", bytesToJS([]byte(svgStr)))
+			} else {
+				outData.Set(key, item)
+			}
+		default:
+			outData.Set(key, item)
+		}
+	}
+	if hasJSON {
+		outData.Set("__json", jsonBag)
+	}
+	return successResult(outData)
+}
+
+// wasmCheckpointKey 提取可选的浏览器请求取消标识
+// 入参: checkpoint 检查点函数或轻量取消对象
+// 返回: string 请求标识，未提供时返回空字符串
+func wasmCheckpointKey(checkpoint js.Value) string {
+	if isNilValue(checkpoint) || checkpoint.Type() != js.TypeObject {
+		return ""
+	}
+	idVal := checkpoint.Get("id")
+	if isNilValue(idVal) {
+		return ""
+	}
+	switch idVal.Type() {
+	case js.TypeString:
+		return idVal.String()
+	case js.TypeNumber:
+		return fmt.Sprintf("%.0f", idVal.Float())
+	}
+	return ""
+}
+
+// newPlatformCheckpoint 为WASM构造共享Uint8Array零分配取消检查或单次复用的js.FuncOf检查器
+// 入参: checkpoint 浏览器取消检查回调、Uint8Array取消标记或含flag的对象
+// 返回: func() error 检查函数, func() 释放回调资源的清理函数
+func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
+	if isNilValue(checkpoint) {
+		return nil, nil
+	}
+	uint8Array := js.Global().Get("Uint8Array")
+	var flagVal js.Value
+	var fnVal js.Value
+	if checkpoint.Type() == js.TypeFunction {
+		fnVal = checkpoint
+	} else if checkpoint.Type() == js.TypeObject {
+		if checkpoint.InstanceOf(uint8Array) {
+			flagVal = checkpoint
+		} else {
+			if candidate := checkpoint.Get("flag"); !isNilValue(candidate) && candidate.InstanceOf(uint8Array) {
+				flagVal = candidate
+			}
+			if candidate := checkpoint.Get("yield"); !isNilValue(candidate) && candidate.Type() == js.TypeFunction {
+				fnVal = candidate
+			} else if candidate := checkpoint.Get("checkpoint"); !isNilValue(candidate) && candidate.Type() == js.TypeFunction {
+				fnVal = candidate
+			}
+		}
+	}
+	hasFlag := !isNilValue(flagVal)
+	hasFn := !isNilValue(fnVal)
+	if !hasFlag && !hasFn {
+		return nil, nil
+	}
+	checkFlag := func() error {
+		if !hasFlag {
+			return nil
+		}
+		var flagBuf [1]byte
+		if js.CopyBytesToGo(flagBuf[:], flagVal) > 0 && flagBuf[0] != 0 {
+			return context.Canceled
+		}
+		return nil
+	}
+	if !hasFn {
+		return checkFlag, nil
+	}
+	done := make(chan error, 1)
+	stopCh := make(chan struct{})
+	var callMu sync.Mutex
+	var stateMu sync.Mutex
+	var released bool
+	var inFlight bool
+	var cbReleased bool
+	var callback js.Func
+	releaseCallbackLocked := func() {
+		if !cbReleased && released && !inFlight {
+			cbReleased = true
+			callback.Release()
+		}
+	}
+	callback = js.FuncOf(func(this js.Value, args []js.Value) any {
+		var err error
+		defer func() {
+			if failure := recover(); failure != nil {
+				err = fmt.Errorf("%v", failure)
+			}
+			stateMu.Lock()
+			inFlight = false
+			releaseCallbackLocked()
+			stateMu.Unlock()
+			select {
+			case done <- err:
+			default:
+			}
+		}()
+		if len(args) > 1 && args[1].Type() == js.TypeBoolean && args[1].Bool() {
+			err = context.Canceled
+		} else if len(args) > 0 && args[0].Type() == js.TypeString {
+			if message := args[0].String(); message != "" {
+				err = fmt.Errorf("%s", message)
+			}
+		}
+		return nil
+	})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			stateMu.Lock()
+			released = true
+			close(stopCh)
+			releaseCallbackLocked()
+			stateMu.Unlock()
+		})
+	}
+	check := func() error {
+		if err := checkFlag(); err != nil {
+			return err
+		}
+		callMu.Lock()
+		defer callMu.Unlock()
+		if err := checkFlag(); err != nil {
+			return err
+		}
+		stateMu.Lock()
+		if released {
+			stateMu.Unlock()
+			return context.Canceled
+		}
+		select {
+		case <-done:
+		default:
+		}
+		inFlight = true
+		stateMu.Unlock()
+		_, invokeErr := invokePlatform(fnVal, callback)
+		if invokeErr != nil {
+			stateMu.Lock()
+			inFlight = false
+			releaseCallbackLocked()
+			stateMu.Unlock()
+			return invokeErr
+		}
+		select {
+		case err := <-done:
+			return err
+		case <-stopCh:
+			return context.Canceled
+		}
+	}
+	return check, release
+}
+
 // bytesToJS 将字节数据转换为Uint8Array
 // 入参: data 字节数据
 // 返回: js.Value Uint8Array对象
@@ -266,8 +481,8 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 	name := args[1].String()
 	checkpoint := args[2]
 	callArgs := append([]js.Value(nil), args[3:]...)
-	if name == "ofdgoRenderPage" && len(callArgs) > 10 {
-		callArgs = callArgs[:10]
+	if name == "ofdgoRenderPage" && len(callArgs) > 11 {
+		callArgs = callArgs[:11]
 	}
 	if name == "ofdgoSaveSnapshot" {
 		snapshot, runtime, lifeCtx, snapErr := slot.takeSaveSnapshot()
@@ -277,7 +492,7 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 		return func() (any, error) {
 			defer func() { _ = snapshot.Close() }()
 			output := &businessEngine{runtime: runtime, ctx: lifeCtx}
-			if checkpoint.Type() == js.TypeFunction {
+			if !isNilValue(checkpoint) {
 				operation := output.newOutputContext(checkpoint)
 				defer operation.cancel()
 				output.ctx = operation
@@ -291,11 +506,34 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 	if slot.isClosed() {
 		return nil, fmt.Errorf("engine is closed")
 	}
+	reqCtx, cleanupReq := slot.registerRequest(wasmCheckpointKey(checkpoint))
 	return func() (any, error) {
-		return slot.runSerial(context.Background(), func(runCtx context.Context, e *businessEngine) (any, error) {
+		defer cleanupReq()
+		return slot.runSerial(reqCtx, func(runCtx context.Context, e *businessEngine) (any, error) {
 			return w.executeCall(runCtx, e, name, checkpoint, callArgs)
 		})
 	}, nil
+}
+
+// cancel 按会话标识与请求标识取消正在排队或执行中的WASM调用
+// 入参: args 会话标识与请求标识
+// 返回: any 是否命中取消, error 参数或会话错误
+func (w *wasmEngines) cancel(args []js.Value) (any, error) {
+	if len(args) < 2 || args[0].Type() != js.TypeString || args[0].String() == "" {
+		return nil, fmt.Errorf("missing engine ID or request ID")
+	}
+	slot, err := w.registry.get(args[0].String())
+	if err != nil {
+		return false, nil
+	}
+	reqID := ""
+	switch args[1].Type() {
+	case js.TypeString:
+		reqID = args[1].String()
+	case js.TypeNumber:
+		reqID = fmt.Sprintf("%.0f", args[1].Float())
+	}
+	return slot.cancelRequest(reqID), nil
 }
 
 // executeCall 按会话分派业务命令并统一绑定本次调用的取消Context
@@ -310,7 +548,7 @@ func (w *wasmEngines) executeCall(runCtx context.Context, e *businessEngine, nam
 		return nil, err
 	}
 	e.ctx = runCtx
-	if checkpoint.Type() == js.TypeFunction {
+	if !isNilValue(checkpoint) {
 		operation := e.newOutputContext(checkpoint)
 		defer operation.cancel()
 		e.ctx = operation

@@ -57,6 +57,9 @@ const defaultRasterParallelBudget = 96 << 20
 // renderWorkerQuotaKey 标识传递瓦片光栅化与图像编码并发核数配额的Context键
 type renderWorkerQuotaKey struct{}
 
+// pngCompressionLevelKey 标识传递无损PNG压缩等级的Context键
+type pngCompressionLevelKey struct{}
+
 // renderWorkerQuota 定义单页渲染内部瓦片光栅化、PNG与JPEG条带编码的并发核数配额
 type renderWorkerQuota struct {
 	tileWorkers int
@@ -130,6 +133,30 @@ var (
 		},
 	}
 )
+
+// WithRenderWorkerQuota 将瓦片光栅化与图像条带编码并发核数配额绑定至Context
+// 入参: ctx 基础Context，nil使用后台Context, tileWorkers 瓦片光栅化核数，非正数表示自适应, encodeWorkers 图像编码核数，非正数表示自适应
+// 返回: context.Context 携带并发配额的子Context
+func WithRenderWorkerQuota(ctx context.Context, tileWorkers, encodeWorkers int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return withRenderWorkerQuota(ctx, renderWorkerQuota{
+		tileWorkers: tileWorkers,
+		pngWorkers:  encodeWorkers,
+		jpegWorkers: encodeWorkers,
+	})
+}
+
+// WithPNGCompressionLevel 将无损PNG压缩等级(1至9)绑定至Context，未设置或越界时默认5
+// 入参: ctx 基础Context，nil使用后台Context, level 无损压缩等级
+// 返回: context.Context 携带PNG压缩等级的子Context
+func WithPNGCompressionLevel(ctx context.Context, level int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, pngCompressionLevelKey{}, level)
+}
 
 // fillWhiteBackground 填充白色背景，复用当前导出图片的RGBA像素
 // 入参: img 图片对象
@@ -605,7 +632,7 @@ func (r *Renderer) RenderToImageContext(ctx context.Context, page *PageContent) 
 		if err != nil {
 			return nil, err
 		}
-		img, err := b.renderCompiledImage(ctx, compiled)
+		img, err := b.renderCompiledImage(ctx, r.runtime(), compiled)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			return nil, cancelErr
 		}
@@ -670,7 +697,7 @@ func (r *Renderer) renderToImagePooled(ctx context.Context, page *PageContent) (
 		if err != nil {
 			return nil, false, nil, err
 		}
-		img, opaque, release, err := b.renderCompiledPooled(ctx, compiled, &r.renderRGBA)
+		img, opaque, release, err := b.renderCompiledPooled(ctx, r.runtime(), compiled, &r.renderRGBA)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			if release != nil {
 				release()
@@ -754,6 +781,10 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	cw := convertWriter{ctx: ctx, writer: outWriter, count: &written}
 	if r.compression.Mode == CompressionUnchanged {
 		if b, ok := defaultRasterBackend(r.backends.Raster); ok {
+			rt := r.runtime()
+			if rt != nil {
+				defer rt.beginRender()()
+			}
 			compiled, err := r.compilePageGfxScene(ctx, page, b, r.gfxSurfaceCache(), true)
 			if err != nil {
 				if closeWriter != nil {
@@ -775,18 +806,19 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 			if bg == nil {
 				bg = &gfxgo.Transparent
 			}
-			pngWorkers := renderPNGWorkers(ctx)
-			if pngWorkers <= 0 {
-				pngWorkers = min(8, runtime.GOMAXPROCS(0))
+			tileWorkers := renderTileWorkers(ctx)
+			if tileWorkers <= 0 && rt != nil {
+				tileWorkers = rt.renderWorkers(0)
 			}
+			pngWorkers := resolveEncodeWorkers(rt, renderPNGWorkers(ctx))
 			renderOpts := gfxgo.RenderOptions{
 				ColorSpace: b.ColorSpace.gfxSpace(),
 				Background: bg,
-				Workers:    renderTileWorkers(ctx),
+				Workers:    tileWorkers,
 				GlyphCache: gfxgo.DefaultGlyphCache(),
 			}
 			pngOpts := gfxgo.PNGEncodeOptions{
-				CompressionLevel: 5,
+				CompressionLevel: pngCompressionLevel(ctx),
 				Workers:          pngWorkers,
 				TextChunks:       ofdPNGTextChunks,
 				Encoder:          r.pngEncoder,
@@ -821,13 +853,18 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	if r.pngEncoder == nil {
 		r.pngEncoder = gfxgo.NewPNGEncoder()
 	}
-	pngLevel := 5
+	rt := r.runtime()
+	if rt != nil {
+		defer rt.beginRender()()
+	}
+	pngLevel := pngCompressionLevel(ctx)
 	if r.compression.Mode == CompressionLossless {
 		pngLevel = 9
 	}
+	pngWorkers := resolveEncodeWorkers(rt, renderPNGWorkers(ctx))
 	pngOpts := gfxgo.PNGEncodeOptions{
 		CompressionLevel: pngLevel,
-		Workers:          renderPNGWorkers(ctx),
+		Workers:          pngWorkers,
 		TextChunks:       ofdPNGTextChunks,
 		Encoder:          r.pngEncoder,
 		KnownOpaque:      knownOpaque,
@@ -894,6 +931,10 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 	var written int64
 	cw := convertWriter{ctx: ctx, writer: outWriter, count: &written}
 	if b, ok := defaultRasterBackend(r.backends.Raster); ok {
+		rt := r.runtime()
+		if rt != nil {
+			defer rt.beginRender()()
+		}
 		compiled, err := r.compilePageGfxScene(ctx, page, b, r.gfxSurfaceCache(), true)
 		if err != nil {
 			if closeWriter != nil {
@@ -920,15 +961,20 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 				jpegBg = &white
 			}
 		}
+		tileWorkers := renderTileWorkers(ctx)
+		if tileWorkers <= 0 && rt != nil {
+			tileWorkers = rt.renderWorkers(0)
+		}
+		jpegWorkers := resolveEncodeWorkers(rt, renderJPEGWorkers(ctx))
 		renderOpts := gfxgo.RenderOptions{
 			ColorSpace: space,
 			Background: bg,
-			Workers:    renderTileWorkers(ctx),
+			Workers:    tileWorkers,
 			GlyphCache: gfxgo.DefaultGlyphCache(),
 		}
 		jpegOpts := gfxgo.JPEGEncodeOptions{
 			Quality:        quality,
-			Workers:        renderJPEGWorkers(ctx),
+			Workers:        jpegWorkers,
 			OptimizeCoding: r.compression.Mode != CompressionUnchanged,
 			ExtraSegments:  ofdJPEGExtraSegments,
 			Background:     jpegBg,
@@ -962,9 +1008,14 @@ func (r *Renderer) RenderToJPEGContext(ctx context.Context, page *PageContent, w
 	if !knownOpaque {
 		src = fillWhiteBackground(img)
 	}
+	rt := r.runtime()
+	if rt != nil {
+		defer rt.beginRender()()
+	}
+	jpegWorkers := resolveEncodeWorkers(rt, renderJPEGWorkers(ctx))
 	err = gfxgo.EncodeJPEGContext(ctx, cw, src, gfxgo.JPEGEncodeOptions{
 		Quality:        quality,
-		Workers:        renderJPEGWorkers(ctx),
+		Workers:        jpegWorkers,
 		OptimizeCoding: r.compression.Mode != CompressionUnchanged,
 		ExtraSegments:  ofdJPEGExtraSegments,
 	})
@@ -2439,6 +2490,31 @@ func buildJPEGXMPSegment() []byte {
 	binary.BigEndian.PutUint16(segment[2:], uint16(len(metadata)+2))
 	copy(segment[4:], metadata)
 	return segment
+}
+
+// resolveEncodeWorkers 按显式配额与运行时活跃渲染数解析PNG或JPEG条带编码核数
+// 入参: rt 运行时策略, explicit 显式核数配额
+// 返回: int 编码工作核数
+func resolveEncodeWorkers(rt *Runtime, explicit int) int {
+	if explicit > 0 {
+		return explicit
+	}
+	if rt != nil {
+		return rt.renderWorkers(0)
+	}
+	return min(8, runtime.GOMAXPROCS(0))
+}
+
+// pngCompressionLevel 读取当前Context的无损PNG压缩等级，有效范围1至9，默认5
+// 入参: ctx 当前Context
+// 返回: int 无损PNG压缩等级
+func pngCompressionLevel(ctx context.Context) int {
+	if ctx != nil {
+		if level, ok := ctx.Value(pngCompressionLevelKey{}).(int); ok && level >= 1 && level <= 9 {
+			return level
+		}
+	}
+	return 5
 }
 
 // withRenderWorkerQuota 将内部光栅与图像编码核数配额绑定至Context

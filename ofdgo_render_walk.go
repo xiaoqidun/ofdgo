@@ -20,10 +20,9 @@ import (
 	"fmt"
 	"image"
 	"reflect"
-	"runtime"
 	"strings"
-	"sync"
 
+	"github.com/xiaoqidun/jbig2"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -31,27 +30,6 @@ import (
 type transparentEdgeResult struct {
 	img image.Image
 	pad int
-}
-
-// pageImagePrefetchKey 标识页面编译期间并发预解码图像的Context键
-type pageImagePrefetchKey struct{}
-
-// pagePrefetchedImage 保存单张并发预解码完成的原始像素
-type pagePrefetchedImage struct {
-	raw image.Image
-}
-
-// pagePrefetchedAlphaKey 标识单页内复用的预解码图像透明变体键
-type pagePrefetchedAlphaKey struct {
-	path  string
-	alpha uint8
-}
-
-// pageImagePrefetch 保存当前页面并发预解码与复用的图像资源映射
-type pageImagePrefetch struct {
-	ready   bool
-	byPath  map[string]pagePrefetchedImage
-	byAlpha map[pagePrefetchedAlphaKey]image.Image
 }
 
 // pageWalkTemplateRenderer 允许后端访问器按需复用模板页编译或序列化缓存
@@ -234,9 +212,6 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 		defer func() { r.transparentEdges = nil }()
 	}
 	defer r.bindPageResources(page)()
-	if r.decodeImages && !r.textOnly {
-		prefetchPageEncodedImages(ctx, r, page)
-	}
 	var pageOrigin *Matrix
 	var offsetX, offsetY float64
 	if box, err := r.PageBoxContext(ctx, page); err == nil {
@@ -829,7 +804,7 @@ func isPointerImage(img image.Image) bool {
 	switch img.(type) {
 	case nil:
 		return false
-	case *image.RGBA, *image.NRGBA, *image.YCbCr, *image.Gray, *image.Paletted, *image.NRGBA64, *image.RGBA64, *image.CMYK, *image.Alpha, *EncodedImage:
+	case *image.RGBA, *image.NRGBA, *image.YCbCr, *image.Gray, *image.Paletted, *image.NRGBA64, *image.RGBA64, *image.CMYK, *image.Alpha, *EncodedImage, *jbig2.PackedBitmap:
 		return true
 	default:
 		return reflect.ValueOf(img).Kind() == reflect.Pointer
@@ -863,161 +838,4 @@ func cachedTransparentEdge(ctx context.Context, cache *map[image.Image]transpare
 		(*cache)[img] = transparentEdgeResult{img: padded, pad: pad}
 	}
 	return padded, pad, nil
-}
-
-// prefetchPageEncodedImages 在页面光栅编译前去重并并发预解码惰性编码图像及透明补边结果
-// 入参: ctx 取消Context, r 渲染器, page 页面内容
-func prefetchPageEncodedImages(ctx context.Context, r *Renderer, page *PageContent) {
-	if r == nil || r.reader == nil || page == nil || !r.decodeImages || r.textOnly {
-		return
-	}
-	pf, ok := ctx.Value(pageImagePrefetchKey{}).(*pageImagePrefetch)
-	if !ok || pf == nil || pf.ready {
-		return
-	}
-	pf.ready = true
-	type prefetchItem struct {
-		path   string
-		enc    *baseimage.EncodedImage
-		source image.Image
-		padded image.Image
-		pad    int
-		hasEdg bool
-	}
-	var pending []prefetchItem
-	pathCount := make(map[string]int)
-	hasReused := false
-	inStack := make(map[string]bool)
-	addResource := func(id string) {
-		if id == "" {
-			return
-		}
-		resolved, ok := r.reader.resolveResPathScoped(r.pageResources, id)
-		if !ok {
-			return
-		}
-		cleanPath := cleanPackagePath(r.reader.ResPath(resolved))
-		pathCount[cleanPath]++
-		if pathCount[cleanPath] > 1 {
-			hasReused = true
-			return
-		}
-		if len(pending) >= 64 {
-			return
-		}
-		img, err := r.ImageResource(id)
-		if err != nil {
-			return
-		}
-		if enc, ok := unwrapEncodedImage(img).(*baseimage.EncodedImage); ok {
-			pending = append(pending, prefetchItem{path: cleanPath, enc: enc})
-		}
-	}
-	var walkSeq func(seq func(func(GraphicObject) bool))
-	walkSeq = func(seq func(func(GraphicObject) bool)) {
-		for obj := range seq {
-			switch obj.Type {
-			case "ImageObject":
-				imgObj := obj.ImageObject
-				if imgObj.Visible != nil && !*imgObj.Visible || imgObj.ImageMask != "" {
-					continue
-				}
-				primary := imgObj.ResourceID
-				if imgObj.Substitution != "" && !sameResourceID(imgObj.Substitution, imgObj.ResourceID) && (r.printing || r.dpi >= 300) {
-					primary = imgObj.Substitution
-				}
-				addResource(primary)
-			case "CompositeObject":
-				id := obj.CompositeObject.ResourceID
-				if id == "" || inStack[id] {
-					continue
-				}
-				inStack[id] = true
-				if unit := r.compositeDefinition(id); unit != nil {
-					walkSeq(unit.objects())
-				}
-				delete(inStack, id)
-			}
-		}
-	}
-	for i := range page.Content.Layer {
-		walkSeq(func(yield func(GraphicObject) bool) {
-			for _, obj := range page.Content.Layer[i].Objects {
-				if !yield(obj) {
-					return
-				}
-			}
-		})
-	}
-	if r.reader.doc != nil {
-		for _, ref := range page.Template {
-			if tpl := r.loadTemplate(ref.TemplateID); tpl != nil {
-				restoreTpl := r.bindParsedResources(tpl.pageResources)
-				for i := range tpl.Content.Layer {
-					walkSeq(func(yield func(GraphicObject) bool) {
-						for _, obj := range tpl.Content.Layer[i].Objects {
-							if !yield(obj) {
-								return
-							}
-						}
-					})
-				}
-				restoreTpl()
-			}
-		}
-	}
-	if len(pending) == 0 || (len(pending) == 1 && !hasReused) {
-		return
-	}
-	decodeOne := func(idx int) {
-		if ctx.Err() != nil {
-			return
-		}
-		decoded, err := pending[idx].enc.ImageContext(ctx)
-		if err != nil || decoded == nil {
-			return
-		}
-		pending[idx].source = decoded
-		padded, pad, err := baseimage.WithTransparentEdge(ctx, decoded)
-		if err != nil {
-			return
-		}
-		pending[idx].hasEdg = true
-		if padded == decoded {
-			pending[idx].padded, pending[idx].pad = decoded, 0
-		} else {
-			pending[idx].padded, pending[idx].pad = wrapEncodedImage(padded), pad
-		}
-	}
-	workers := min(runtime.GOMAXPROCS(0), 8, len(pending))
-	if workers <= 1 {
-		for i := range pending {
-			decodeOne(i)
-		}
-	} else {
-		jobs := make(chan int, len(pending))
-		for i := range pending {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Go(func() {
-				for idx := range jobs {
-					decodeOne(idx)
-				}
-			})
-		}
-		wg.Wait()
-	}
-	pf.byPath = make(map[string]pagePrefetchedImage, len(pending))
-	for i := range pending {
-		item := pending[i]
-		if item.source != nil {
-			pf.byPath[item.path] = pagePrefetchedImage{raw: item.source}
-			if r.transparentEdges != nil && item.hasEdg && isPointerImage(item.source) {
-				r.transparentEdges[item.source] = transparentEdgeResult{img: item.padded, pad: item.pad}
-			}
-		}
-	}
 }

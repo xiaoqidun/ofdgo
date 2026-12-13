@@ -19,8 +19,10 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"regexp"
+	"regexp/syntax"
 	"runtime"
 	"slices"
 	"sort"
@@ -98,12 +100,13 @@ type SearchOptions struct {
 
 // compiledSearchQuery 保存预编译的搜索条件以复用在多页和多分组匹配中
 type compiledSearchQuery struct {
-	options SearchOptions
-	raw     string
-	target  string
-	compact string
-	re      *regexp.Regexp
-	prefix  string
+	options      SearchOptions
+	raw          string
+	target       string
+	compact      string
+	re           *regexp.Regexp
+	prefix       string
+	prefixFolded bool
 }
 
 // crossLineChar 记录跨行文本流中单个字符的原始文本对象与字符偏移
@@ -491,18 +494,18 @@ func (c *PageTextCache) Clear() {
 // Len 返回缓存页面数
 // 返回: int 已缓存页面数
 func (c *PageTextCache) Len() int {
-	c.cache.mu.Lock()
-	defer c.cache.mu.Unlock()
+	c.cache.mu.RLock()
+	defer c.cache.mu.RUnlock()
 	return len(c.cache.entries)
 }
 
-// Range 按访问时间从旧到新遍历，遍历期间不得访问当前缓存
+// Range 按缓存顺序遍历，遍历期间不得访问当前缓存
 // 入参: visit 访问函数，返回false停止遍历
 func (c *PageTextCache) Range(visit func(int, *PageText) bool) {
-	c.cache.mu.Lock()
-	defer c.cache.mu.Unlock()
+	c.cache.mu.RLock()
+	defer c.cache.mu.RUnlock()
 	for entry := c.cache.order.Back(); entry != nil; entry = entry.Prev() {
-		value := entry.Value.(renderCacheEntry[int, *pageTextEntry])
+		value := entry.Value.(*renderCacheEntry[int, *pageTextEntry])
 		if !visit(value.key, value.value.text) {
 			return
 		}
@@ -536,7 +539,7 @@ func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, qu
 		}
 		cost := entry.text.MemorySize() + search.searchSize() + 128
 		c.cache.mu.Lock()
-		if current := c.cache.entries[index]; current != nil && current.Value.(renderCacheEntry[int, *pageTextEntry]).value == entry && cost <= int64(c.cache.limit) {
+		if current := c.cache.entries[index]; current != nil && current.Value.(*renderCacheEntry[int, *pageTextEntry]).value == entry && cost <= int64(c.cache.limit) {
 			c.cache.putLocked(index, &pageTextEntry{text: entry.text, search: search}, int(cost))
 		}
 		c.cache.mu.Unlock()
@@ -797,7 +800,7 @@ func (d *textPageTokens) Token() (xml.Token, error) {
 	}
 }
 
-// forkTextReadOnly 创建轻量只读文本渲染器副本，共享底层字体与模板缓存并跳过无关渲染后端状态拷贝
+// forkTextReadOnly 创建轻量只读文本渲染器副本，共享底层字体、字形轮廓与模板缓存并跳过无关渲染后端状态拷贝
 // 入参: ctx 取消上下文
 // 返回: *Renderer 轻量只读文本渲染器, error 准备或取消错误
 func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
@@ -815,26 +818,17 @@ func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
 	if r.hasBaseScope {
 		composites = r.scopedComposites
 	}
-	for k, v := range composites {
-		reader.compositeGraphicUnitCache[k] = v
+	if len(composites) > 0 && !sameMapPointer(reader.compositeGraphicUnitCache, composites) {
+		merged := make(map[string]*CompositeGraphicUnit, len(reader.compositeGraphicUnitCache)+len(composites))
+		maps.Copy(merged, reader.compositeGraphicUnitCache)
+		maps.Copy(merged, composites)
+		reader.compositeGraphicUnitCache = merged
 	}
-	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithRenderCompatibility(r.compatibility), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
+	next := newForkedRenderer(r, reader, true)
 	next.ownsReader = true
 	next.rasterDisabled = true
-	next.decodeImages = false
 	next.textContentOnly = r.textContentOnly
-	next.templatePages = r.sharedTemplateCache()
-	for k, v := range r.templatePageCache {
-		next.templatePageCache[k] = v
-	}
-	next.fontPreparations = r.fontPreparations
-	next.fontMetrics = r.fontMetrics
-	if r.fontSourcesCache != nil && next.fontSourcesCache != nil {
-		next.fontSourcesCache.data = r.fontSourcesCache.data
-		next.fontSourcesCache.collections = r.fontSourcesCache.collections
-		next.fontSourcesCache.resolved = r.fontSourcesCache.resolved
-		next.fontSourcesCache.shared = r.fontSourcesCache.shared
-	}
+	next.glyphOutlines = r.glyphOutlines
 	return next, nil
 }
 
@@ -1144,6 +1138,73 @@ func (p *PageText) writeTo(writer io.Writer, separator bool) (int64, error) {
 	return written, nil
 }
 
+// extractRegexLiteralFilter 从正则语法树中提取必选出现的连续字面量用于页面纯文本预筛
+// 入参: pattern 完整正则模式, caseSensitive 是否区分大小写
+// 返回: string 去空白后的预筛字面量, bool 预筛时是否应对候选文本执行大小写折叠
+func extractRegexLiteralFilter(pattern string, caseSensitive bool) (string, bool) {
+	ast, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil || ast == nil {
+		return "", false
+	}
+	var best string
+	bestFolded := !caseSensitive
+	consider := func(raw string, folded bool) {
+		if folded {
+			raw = foldText(raw)
+		}
+		compact := compactSearchText(raw)
+		if len(compact) > len(best) {
+			best = compact
+			bestFolded = folded
+		}
+	}
+	var walk func(node *syntax.Regexp)
+	walk = func(node *syntax.Regexp) {
+		if node == nil {
+			return
+		}
+		switch node.Op {
+		case syntax.OpLiteral:
+			if len(node.Rune) > 0 {
+				consider(string(node.Rune), !caseSensitive || node.Flags&syntax.FoldCase != 0)
+			}
+		case syntax.OpCapture:
+			if len(node.Sub) == 1 {
+				walk(node.Sub[0])
+			}
+		case syntax.OpConcat:
+			var cur strings.Builder
+			curFolded := !caseSensitive
+			flush := func() {
+				if cur.Len() > 0 {
+					consider(cur.String(), curFolded)
+					cur.Reset()
+					curFolded = !caseSensitive
+				}
+			}
+			for _, sub := range node.Sub {
+				for sub != nil && sub.Op == syntax.OpCapture && len(sub.Sub) == 1 {
+					sub = sub.Sub[0]
+				}
+				if sub != nil && sub.Op == syntax.OpLiteral && len(sub.Rune) > 0 {
+					if sub.Flags&syntax.FoldCase != 0 {
+						curFolded = true
+					}
+					cur.WriteString(string(sub.Rune))
+					continue
+				}
+				flush()
+				if sub != nil && sub.Op == syntax.OpConcat {
+					walk(sub)
+				}
+			}
+			flush()
+		}
+	}
+	walk(ast)
+	return best, bestFolded
+}
+
 // compileSearchQuery 预编译搜索条件和正则表达式
 // 入参: query 原始搜索文本, options 搜索选项
 // 返回: *compiledSearchQuery 预编译查询条件, error 正则语法错误
@@ -1162,8 +1223,16 @@ func compileSearchQuery(query string, options SearchOptions) (*compiledSearchQue
 			return nil, fmt.Errorf("invalid search regex: %w", err)
 		}
 		compiled.re = re
-		if prefix, _ := re.LiteralPrefix(); prefix != "" && options.CaseSensitive {
-			compiled.prefix = compactSearchText(prefix)
+		if prefix, folded := extractRegexLiteralFilter(pattern, options.CaseSensitive); prefix != "" {
+			compiled.prefix = prefix
+			compiled.prefixFolded = folded
+		} else if prefix, _ := re.LiteralPrefix(); prefix != "" {
+			if options.CaseSensitive {
+				compiled.prefix = compactSearchText(prefix)
+			} else {
+				compiled.prefix = compactSearchText(foldText(prefix))
+				compiled.prefixFolded = true
+			}
 		}
 		return compiled, nil
 	}
@@ -1572,7 +1641,11 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 			}
 		} else if compiled.options.Regex && compiled.prefix != "" {
 			if plain, complete := r.extractFastPlainPageText(ctx, page); complete {
-				if !strings.Contains(compactSearchText(plain), compiled.prefix) {
+				candidate := plain
+				if compiled.prefixFolded {
+					candidate = foldText(candidate)
+				}
+				if !strings.Contains(compactSearchText(candidate), compiled.prefix) {
 					return nil, false, ctx.Err()
 				}
 			}

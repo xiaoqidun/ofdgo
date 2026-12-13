@@ -46,6 +46,18 @@ const maxZipEntryPrealloc = 8 << 20
 // maxZipPooledBuf 限制分档对象池复用的单条目解压缓冲上限
 const maxZipPooledBuf = 2 << 20
 
+// defaultPageContentCacheBytes 定义页面解析结果缓存的默认总预算
+const defaultPageContentCacheBytes = 32 << 20
+
+// defaultResFileCacheBytes 定义跨Fork共享页面资源表缓存的默认总预算
+const defaultResFileCacheBytes = 16 << 20
+
+// maxPageContentCacheXMLBytes 限制允许进入缓存的单页XML最大字节数
+const maxPageContentCacheXMLBytes = 4 << 20
+
+// errResFileNotExist 标记共享资源文件缓存加载时遇到包内缺失文件
+var errResFileNotExist = errors.New("resource file not exist")
+
 // ErrIncompleteDocument 表示渐进阅读快照尚未包含请求的页面或完整文档
 var ErrIncompleteDocument = errors.New("document content is incomplete")
 
@@ -86,9 +98,14 @@ type Reader struct {
 	resMap                    map[string]string
 	sourceFile                os.FileInfo
 	archiveID                 uint64
+	encArchiveID              uint64
+	encArchiveSrc             *encryptedPackageSource
 	runtime                   *Runtime
 	pdfDestinations           *pdfDestinations
 	resFileCache              map[string]*parsedRes
+	resFiles                  *renderCache[string, *parsedRes]
+	declaredFonts             *declaredFontsStore
+	sigIndex                  *signatureIndexStore
 	resourcesRead             map[string]bool
 	resourceFilesByKind       map[string]map[string]string
 	imageCatalog              []ImageInfo
@@ -145,17 +162,19 @@ type Reader struct {
 	stampCanon                map[string]string
 	stampCanonLen             int
 	uncompactedFonts          bool
+	forked                    bool
 	compatibility             CompatibilityOptions
 	archiveLower              map[string]string
 }
 
-// pageContentKey 按页面原文或只读归档路径及解析模式区分缓存，不包含文档资源和区域继承
+// pageContentKey 按只读归档路径、内存覆盖内容摘要及解析模式区分缓存，不包含文档资源和区域继承
 type pageContentKey struct {
-	archiveID uint64
-	path      string
-	digest    [32]byte
-	textOnly  bool
-	typed     bool
+	archiveID   uint64
+	memOverride bool
+	memDigest   [32]byte
+	path        string
+	textOnly    bool
+	typed       bool
 }
 
 // documentPageList 仅读取文档中的页面索引，统计页数时不构建其他结构
@@ -1003,10 +1022,44 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		return nil, err
 	}
 	if r.pageContents == nil {
-		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 	}
 	if r.pageHeaders == nil {
 		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
+	}
+	if len(r.pageHeaderCache) > 0 {
+		r.pageHeaders.mu.Lock()
+		if r.pageHeaders.items == nil {
+			r.pageHeaders.items = make(map[string]pageHeaderEntry, len(r.pageHeaderCache))
+		}
+		for name, content := range r.pageHeaderCache {
+			if _, exists := r.pageHeaders.items[name]; !exists {
+				var source []byte
+				resolved := r.resolvePackagePath(name)
+				if data, ok := r.files[resolved]; ok {
+					source = data
+				}
+				r.pageHeaders.items[name] = pageHeaderEntry{content: content, source: source}
+			}
+		}
+		r.pageHeaders.mu.Unlock()
+	}
+	if r.resFiles == nil {
+		r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
+	}
+	if len(r.resFileCache) > 0 {
+		for name, parsed := range r.resFileCache {
+			if parsed == nil {
+				continue
+			}
+			cleanName := cleanPackagePath(name)
+			resolved := r.resolvePackagePath(cleanName)
+			if _, inFiles := r.files[resolved]; !inFiles {
+				if _, hit := r.resFiles.get(cleanName); !hit {
+					r.resFiles.put(cleanName, parsed, estimateParsedResCost(parsed))
+				}
+			}
+		}
 	}
 	if r.stampSealCache == nil {
 		r.stampSealCache = newStampSealCache(r.runtime)
@@ -1014,6 +1067,13 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	if r.maxIDCache == nil {
 		r.maxIDCache = &archiveMaxIDCache{}
 	}
+	if r.declaredFonts == nil {
+		r.declaredFonts = &declaredFontsStore{}
+	}
+	if r.sigIndex == nil {
+		r.sigIndex = &signatureIndexStore{}
+	}
+	r.ensureEncArchiveID()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1024,7 +1084,8 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	next.docPageIDsDoc = next.doc
 	next.closer = nil
 	next.encHold = nil
-	r.cloneMutableState(&next)
+	next.forked = true
+	r.forkMutableState(&next)
 	next.bindEncryptionHold()
 	return &next, nil
 }
@@ -1859,6 +1920,49 @@ func (r *Reader) encryptedSource() *encryptedPackageSource {
 	return nil
 }
 
+// effectiveArchiveID 返回当前只读ZIP或加密归档的稳定标识，无有效不可变归档时返回0
+// 返回: uint64 归档标识
+func (r *Reader) effectiveArchiveID() uint64 {
+	if r == nil {
+		return 0
+	}
+	if r.archiveID != 0 {
+		return r.archiveID
+	}
+	if src := r.encryptedSource(); src != nil && r.encArchiveSrc == src && r.encArchiveID != 0 {
+		return r.encArchiveID
+	}
+	return 0
+}
+
+// ensureEncArchiveID 为当前加密包按需分配并绑定唯一只读归档标识
+// 返回: uint64 加密归档标识
+func (r *Reader) ensureEncArchiveID() uint64 {
+	if r == nil {
+		return 0
+	}
+	src := r.encryptedSource()
+	if src == nil {
+		return 0
+	}
+	if r.encArchiveSrc != src || r.encArchiveID == 0 {
+		r.encArchiveSrc = src
+		r.encArchiveID = nextReaderArchiveID.Add(1)
+	}
+	return r.encArchiveID
+}
+
+// estimateParsedResCost 估算单个已解析资源表在有界共享缓存中的内存成本
+// 入参: parsed 已解析资源表
+// 返回: int 估算字节数
+func estimateParsedResCost(parsed *parsedRes) int {
+	if parsed == nil {
+		return 128
+	}
+	count := len(parsed.colorSpaces.exact) + len(parsed.medias.exact) + len(parsed.fonts.exact) + len(parsed.drawParams.exact) + len(parsed.composites.exact)
+	return max(512, 256+count*256)
+}
+
 // deriveView 基于当前阅读器派生保留底层输入、加密源与共享缓存的轻量视图
 // 入参: files 替换的文件覆盖层，nil表示复用原覆盖层, docIndex 文档索引, selectedVersion 显式版本选择，nil表示不指定
 // 返回: *Reader 派生视图
@@ -1877,9 +1981,15 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 	sameVersion := (r.selectedVersion == nil && selectedVersion == nil) || (r.selectedVersion != nil && selectedVersion != nil && *r.selectedVersion == *selectedVersion)
 	pageReady := r.pageReady
 	memPages := r.memPages
+	resFiles := r.resFiles
+	declaredFonts := r.declaredFonts
+	sigIndex := r.sigIndex
 	if files != nil || docIndex != r.documentIndex || !sameVersion {
 		pageReady = nil
 		memPages = nil
+		resFiles = nil
+		declaredFonts = nil
+		sigIndex = nil
 	}
 	return &Reader{
 		path:             r.path,
@@ -1887,6 +1997,8 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		encrypted:        r.encryptedSource(),
 		sourceFile:       r.sourceFile,
 		archiveID:        r.archiveID,
+		encArchiveID:     r.encArchiveID,
+		encArchiveSrc:    r.encArchiveSrc,
 		files:            viewFiles,
 		encryption:       r.encryption,
 		documentIndex:    docIndex,
@@ -1895,6 +2007,9 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		memPages:         memPages,
 		pageContents:     r.pageContents,
 		pageHeaders:      r.pageHeaders,
+		resFiles:         resFiles,
+		declaredFonts:    declaredFonts,
+		sigIndex:         sigIndex,
 		stampSealCache:   stampCache,
 		maxIDCache:       r.maxIDCache,
 		runtime:          r.runtime,
@@ -1902,6 +2017,84 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		compatibility:    r.compatibility,
 		archiveLower:     r.archiveLower,
 	}
+}
+
+// forkMutableState 为只读Fork视图轻量隔离并发可能写入的字段，复享只读静态文档索引与线程安全共享存储
+// 入参: next 目标只读子阅读器
+func (r *Reader) forkMutableState(next *Reader) {
+	if r == nil || next == nil {
+		return
+	}
+	next.pageHeaderCache = nil
+	if len(r.files) > 0 && len(r.resFileCache) > 0 {
+		var overrides map[string]*parsedRes
+		for name, parsed := range r.resFileCache {
+			resolved := r.resolvePackagePath(name)
+			if _, inFiles := r.files[resolved]; inFiles {
+				if overrides == nil {
+					overrides = make(map[string]*parsedRes)
+				}
+				overrides[name] = parsed
+			}
+		}
+		next.resFileCache = overrides
+	} else {
+		next.resFileCache = nil
+	}
+	if len(r.files) > 0 || len(r.memPages) > 0 || r.declaredFonts == nil || !r.declaredFonts.isReady(r.compatibility.IgnorePathCase) {
+		next.fontResourcesRead = false
+	}
+	next.colorProfiles = maps.Clone(r.colorProfiles)
+	next.fontFaces = maps.Clone(r.fontFaces)
+	next.pdfDestinations = r.pdfDestinations.clone()
+	if r.annotIndexLoaded {
+		next.annotationFiles = r.annotationFiles
+		next.pageAnnotFiles = r.pageAnnotFiles
+		if r.doc != nil && r.doc.Annotations == "" && len(r.annots) > 0 {
+			next.annots = maps.Clone(r.annots)
+			next.pageAnnotsLoaded = maps.Clone(r.pageAnnotsLoaded)
+		} else {
+			next.annots = nil
+			next.pageAnnotsLoaded = nil
+		}
+	} else {
+		next.annotationFiles = nil
+		next.pageAnnotFiles = nil
+		next.pageAnnotsLoaded = nil
+		if len(r.annots) > 0 {
+			next.annots = maps.Clone(r.annots)
+		} else {
+			next.annots = nil
+		}
+	}
+	if r.sigIndexLoaded && r.doc != nil && r.doc.Signatures != "" && len(r.files) == 0 && len(r.memPages) == 0 && len(r.stamps) == 0 && r.sigIndex != nil && r.sigIndex.isReady(r.compatibility.IgnorePathCase) {
+		next.sigIndexLoaded = false
+		next.stamps = nil
+		next.pendingStamps = nil
+		next.pageStampsLoaded = nil
+	} else {
+		if len(r.stamps) > 0 {
+			next.stamps = maps.Clone(r.stamps)
+		} else {
+			next.stamps = nil
+		}
+		if len(r.pendingStamps) > 0 {
+			next.pendingStamps = maps.Clone(r.pendingStamps)
+		} else {
+			next.pendingStamps = nil
+		}
+		if len(r.pageStampsLoaded) > 0 {
+			next.pageStampsLoaded = maps.Clone(r.pageStampsLoaded)
+		} else {
+			next.pageStampsLoaded = nil
+		}
+	}
+	next.pageAnnotCanon = nil
+	next.annotCanon = nil
+	next.annotCanonLen = 0
+	next.pendingStampKeys = nil
+	next.stampCanon = nil
+	next.stampCanonLen = 0
 }
 
 // cloneMutableState 深拷贝阅读器上的全部可变资源缓存、索引、批注与印章状态到目标实例
@@ -2181,6 +2374,7 @@ func (r *Reader) reloadDocumentResourcesContext(ctx context.Context, doc *Docume
 	r.imageCatalog = nil
 	r.resourceInfoCache = nil
 	r.fontResourcesRead = false
+	r.declaredFonts = &declaredFontsStore{}
 	loadState := &resLoadState{}
 	for _, res := range doc.CommonData.PublicRes {
 		if err := r.loadResContext(ctx, res, loadState); err != nil {
@@ -2285,8 +2479,9 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	if r.zip != nil && r.archiveID == 0 {
 		r.archiveID = nextReaderArchiveID.Add(1)
 	}
+	r.ensureEncArchiveID()
 	if r.pageContents == nil {
-		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 	}
 	r.ofd = &ofd
 	r.doc, r.versionInfo = nil, nil
@@ -2298,6 +2493,9 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.stamps, r.pendingStamps, r.annots, r.annotationFiles = nil, nil, nil, nil
 	r.pageAnnotFiles, r.pageAnnotsLoaded, r.pageStampsLoaded = nil, nil, nil
 	r.resFileCache = make(map[string]*parsedRes)
+	r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
+	r.declaredFonts = &declaredFontsStore{}
+	r.sigIndex = &signatureIndexStore{}
 	r.resMap = make(map[string]string)
 	r.resourcesRead = make(map[string]bool)
 	r.mediaCache = make(map[string]MultiMedia)
@@ -3120,7 +3318,7 @@ func (r *Reader) applyParsedRes(parsed *parsedRes, state *resLoadState) {
 	r.resourcesRead[parsed.path] = true
 }
 
-// parseResFileContext 解析单个资源文件并独立缓存，不覆写文档级全局映射
+// parseResFileContext 解析单个资源文件并接入跨Fork共享有界缓存，不覆写文档级全局映射
 // 入参: ctx 取消Context, fullPath 规范化资源文件包内路径
 // 返回: *parsedRes 独立资源表, error 读取、解析或取消错误
 func (r *Reader) parseResFileContext(ctx context.Context, fullPath string) (*parsedRes, error) {
@@ -3136,25 +3334,71 @@ func (r *Reader) parseResFileContext(ctx context.Context, fullPath string) (*par
 			return cached, nil
 		}
 	}
+	resolvedPath := r.resolvePackagePath(fullPath)
+	_, inFiles := r.files[resolvedPath]
+	if !inFiles && r.resFiles != nil {
+		parsed, err := r.resFiles.load(ctx, fullPath, func() (*parsedRes, int, error) {
+			p, cost, decErr := r.decodeResFileContext(ctx, fullPath)
+			if decErr != nil {
+				return nil, 0, decErr
+			}
+			if p == nil {
+				return nil, 0, errResFileNotExist
+			}
+			return p, cost, nil
+		})
+		if errors.Is(err, errResFileNotExist) {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !r.forked && parsed != nil {
+			if r.resFileCache == nil {
+				r.resFileCache = make(map[string]*parsedRes)
+			}
+			r.resFileCache[fullPath] = parsed
+		}
+		return parsed, nil
+	}
+	parsed, _, err := r.decodeResFileContext(ctx, fullPath)
+	if err != nil {
+		return nil, err
+	}
+	if parsed == nil {
+		return nil, ctx.Err()
+	}
+	if r.resFileCache == nil {
+		r.resFileCache = make(map[string]*parsedRes)
+	}
+	r.resFileCache[fullPath] = parsed
+	return parsed, nil
+}
+
+// decodeResFileContext 读取并解码单个资源XML为parsedRes结构及其估算成本
+// 入参: ctx 取消Context, fullPath 规范化资源文件包内路径
+// 返回: *parsedRes 资源表, int 估算成本字节数, error 读取、解析或取消错误
+func (r *Reader) decodeResFileContext(ctx context.Context, fullPath string) (*parsedRes, int, error) {
 	data, release, err := r.readFileViewPooledContext(ctx, fullPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, ctx.Err()
+			return nil, 0, nil
 		}
-		return nil, fmt.Errorf("failed to read resource %s: %w", fullPath, err)
+		return nil, 0, fmt.Errorf("failed to read resource %s: %w", fullPath, err)
 	}
+	dataLen := len(data)
 	var res Res
 	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	err = decoder.Decode(&res)
 	release()
 	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal resource %s: %w", fullPath, err)
+		return nil, 0, fmt.Errorf("failed to unmarshal resource %s: %w", fullPath, err)
 	}
 	parsed := &parsedRes{path: fullPath}
 	baseLoc := res.BaseLoc
 	for i := range res.ColorSpaces.ColorSpace {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		cs := res.ColorSpaces.ColorSpace[i]
 		if cs.Profile != "" {
@@ -3164,7 +3408,7 @@ func (r *Reader) parseResFileContext(ctx context.Context, fullPath string) (*par
 	}
 	for _, mm := range res.MultiMedias.MultiMedia {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if mm.MediaFile != "" {
 			if finalPath := r.resourceLocation(fullPath, baseLoc, mm.MediaFile); finalPath != "" {
@@ -3176,7 +3420,7 @@ func (r *Reader) parseResFileContext(ctx context.Context, fullPath string) (*par
 	}
 	for i := range res.Fonts.Font {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		f := res.Fonts.Font[i]
 		if f.FontFile != "" {
@@ -3186,26 +3430,23 @@ func (r *Reader) parseResFileContext(ctx context.Context, fullPath string) (*par
 	}
 	for i := range res.DrawParams.DrawParam {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		dp := res.DrawParams.DrawParam[i]
 		parsed.drawParams.put(dp.ID, &dp)
 	}
 	for i := range res.CompositeGraphicUnits.CompositeGraphicUnit {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		cgu := res.CompositeGraphicUnits.CompositeGraphicUnit[i]
 		parsed.composites.put(cgu.ID, &cgu)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if r.resFileCache == nil {
-		r.resFileCache = make(map[string]*parsedRes)
-	}
-	r.resFileCache[fullPath] = parsed
-	return parsed, nil
+	cost := max(estimateParsedResCost(parsed), dataLen*2)
+	return parsed, cost, nil
 }
 
 // collectPageResourcesContext 收集当前页面或模板页自身的局部资源表
@@ -3389,11 +3630,12 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		}
 	}
 	fullPath := r.ResPath(page.BaseLoc)
-	cleanPath := r.resolvePackagePath(fullPath)
+	resolvedPath := r.resolvePackagePath(fullPath)
+	fileData, inFiles := r.files[resolvedPath]
 	var content PageContent
 	var err error
-	if !template && r.memPages != nil && r.files[cleanPath] == nil && r.memPages[cleanPath] != nil {
-		direct := r.memPages[cleanPath]
+	if !template && r.memPages != nil && !inFiles && r.memPages[resolvedPath] != nil {
+		direct := r.memPages[resolvedPath]
 		if clone {
 			content, err = clonePageContentWithTyped(ctx, *direct)
 			if err != nil {
@@ -3404,16 +3646,16 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		}
 	} else {
 		if r.pageContents == nil {
-			r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
+			r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 		}
-		maxCacheData := (r.pageContents.limit/4 - 4096) / 16
-		if r.zip != nil && r.archiveID != 0 && r.files[cleanPath] == nil {
-			zf, ok := r.packageFile(cleanPath)
+		maxCacheData := min(maxPageContentCacheXMLBytes, max(0, (r.pageContents.limit-4096)/4))
+		if r.zip != nil && r.archiveID != 0 && !inFiles {
+			zf, ok := r.packageFile(resolvedPath)
 			if !ok {
-				return nil, fmt.Errorf("file not found: %s: %w", cleanPath, os.ErrNotExist)
+				return nil, fmt.Errorf("file not found: %s: %w", resolvedPath, os.ErrNotExist)
 			}
-			if zf.UncompressedSize64 > uint64(max(0, maxCacheData)) {
-				data, release, readErr := r.readFileViewPooledContext(ctx, fullPath)
+			if zf.UncompressedSize64 > uint64(maxCacheData) {
+				data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
 				if readErr != nil {
 					return nil, readErr
 				}
@@ -3421,30 +3663,30 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				release()
 			} else {
 				var parsed PageContent
-				key := pageContentKey{archiveID: r.archiveID, path: cleanPath, textOnly: textOnly, typed: clone}
+				key := pageContentKey{archiveID: r.archiveID, path: resolvedPath, textOnly: textOnly, typed: clone}
 				if !clone {
-					if cached, ok := r.pageContents.get(pageContentKey{archiveID: r.archiveID, path: cleanPath, textOnly: textOnly, typed: true}); ok {
+					if cached, ok := r.pageContents.get(pageContentKey{archiveID: r.archiveID, path: resolvedPath, textOnly: textOnly, typed: true}); ok {
 						parsed = cached
 					} else {
 						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-							data, release, readErr := r.readFileViewPooledContext(ctx, fullPath)
+							data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
 							if readErr != nil {
 								return PageContent{}, 0, readErr
 							}
 							defer release()
 							decoded, decErr := decodePageContent(ctx, data, textOnly, false)
-							return decoded, len(data)*16 + 4096, decErr
+							return decoded, len(data)*4 + 4096, decErr
 						})
 					}
 				} else {
 					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-						data, release, readErr := r.readFileViewPooledContext(ctx, fullPath)
+						data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
 						if readErr != nil {
 							return PageContent{}, 0, readErr
 						}
 						defer release()
 						decoded, decErr := decodePageContent(ctx, data, textOnly, true)
-						return decoded, len(data)*16 + 4096, decErr
+						return decoded, len(data)*4 + 4096, decErr
 					})
 				}
 				if err == nil {
@@ -3456,38 +3698,47 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 					} else {
 						content = parsed
 					}
-				} else if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return nil, err
 				}
 			}
-		} else {
-			data, release, readErr := r.readFileViewPooledContext(ctx, fullPath)
-			if readErr != nil {
-				return nil, readErr
+		} else if !inFiles && r.encryptedSource() != nil {
+			eid := r.effectiveArchiveID()
+			if eid == 0 && !r.forked {
+				eid = r.ensureEncArchiveID()
 			}
-			if len(data) > maxCacheData {
+			if eid == 0 || maxCacheData <= 0 {
+				data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
+				if readErr != nil {
+					return nil, readErr
+				}
 				content, err = decodePageContent(ctx, data, textOnly, clone)
 				release()
 			} else {
 				var parsed PageContent
-				digest := sha256.Sum256(data)
-				key := pageContentKey{digest: digest, textOnly: textOnly, typed: clone}
+				key := pageContentKey{archiveID: eid, path: resolvedPath, textOnly: textOnly, typed: clone}
+				loadEnc := func(typed bool) (PageContent, int, error) {
+					data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
+					if readErr != nil {
+						return PageContent{}, 0, readErr
+					}
+					defer release()
+					decoded, decErr := decodePageContent(ctx, data, textOnly, typed)
+					if decErr != nil {
+						return PageContent{}, 0, decErr
+					}
+					if len(data) > maxCacheData {
+						return decoded, r.pageContents.limit + 1, nil
+					}
+					return decoded, len(data)*4 + 4096, nil
+				}
 				if !clone {
-					if cached, ok := r.pageContents.get(pageContentKey{digest: digest, textOnly: textOnly, typed: true}); ok {
+					if cached, ok := r.pageContents.get(pageContentKey{archiveID: eid, path: resolvedPath, textOnly: textOnly, typed: true}); ok {
 						parsed = cached
 					} else {
-						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-							decoded, decErr := decodePageContent(ctx, data, textOnly, false)
-							return decoded, len(data)*16 + 4096, decErr
-						})
+						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) { return loadEnc(false) })
 					}
 				} else {
-					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
-						decoded, decErr := decodePageContent(ctx, data, textOnly, true)
-						return decoded, len(data)*16 + 4096, decErr
-					})
+					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) { return loadEnc(true) })
 				}
-				release()
 				if err == nil {
 					if clone {
 						content, err = clonePageContentWithTyped(ctx, parsed)
@@ -3499,9 +3750,60 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 					}
 				}
 			}
+		} else if inFiles {
+			if len(fileData) > maxCacheData {
+				content, err = decodePageContent(ctx, fileData, textOnly, clone)
+			} else {
+				var parsed PageContent
+				key := pageContentKey{
+					archiveID:   r.effectiveArchiveID(),
+					memOverride: true,
+					memDigest:   sha256.Sum256(fileData),
+					path:        resolvedPath,
+					textOnly:    textOnly,
+					typed:       clone,
+				}
+				if !clone {
+					typedKey := key
+					typedKey.typed = true
+					if cached, ok := r.pageContents.get(typedKey); ok {
+						parsed = cached
+					} else {
+						parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+							decoded, decErr := decodePageContent(ctx, fileData, textOnly, false)
+							return decoded, len(fileData)*4 + 4096, decErr
+						})
+					}
+				} else {
+					parsed, err = r.pageContents.load(ctx, key, func() (PageContent, int, error) {
+						decoded, decErr := decodePageContent(ctx, fileData, textOnly, true)
+						return decoded, len(fileData)*4 + 4096, decErr
+					})
+				}
+				if err == nil {
+					if clone {
+						content, err = clonePageContentWithTyped(ctx, parsed)
+						if err != nil {
+							return nil, err
+						}
+					} else {
+						content = parsed
+					}
+				}
+			}
+		} else {
+			data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
+			if readErr != nil {
+				return nil, readErr
+			}
+			content, err = decodePageContent(ctx, data, textOnly, clone)
+			release()
 		}
 	}
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to unmarshal page content: %w", err)
 	}
 	content.ID = page.ID

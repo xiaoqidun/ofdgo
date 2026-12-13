@@ -18,6 +18,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/xml"
 	"fmt"
 	"image"
@@ -40,9 +42,11 @@ type EncodedImage struct {
 	inner *baseimage.EncodedImage
 }
 
-// imageEffectKey 按源阅读器、图片路径、蒙版路径、透明度与非标准兼容开关去重合成后的只读图像
+// imageEffectKey 按归档标识、覆盖内容摘要、图片路径、蒙版路径、透明度与非标准兼容开关去重合成后的只读图像
 type imageEffectKey struct {
-	reader           *Reader
+	archiveID        uint64
+	overrideDigest   [32]byte
+	hasOverride      bool
 	resPath          string
 	maskPath         string
 	alpha            uint8
@@ -137,6 +141,56 @@ func buildMaskRowReader(mask image.Image, maskBounds image.Rectangle, w int, rel
 				sx := minX + x
 				bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
 				dst[x] = bit - 1
+			}
+			return nil
+		}
+	case *jbig2.PackedBitmap:
+		if m == nil {
+			return func(y int, dst []uint8) error {
+				clear(dst[:w])
+				return nil
+			}
+		}
+		needBytes := (minX + w + 7) >> 3
+		return func(y int, dst []uint8) error {
+			sy := minY + y
+			rb := m.Row(sy)
+			if minX < 0 || len(rb) < needBytes {
+				for x := 0; x < w; x++ {
+					dst[x] = m.GrayAt(minX+x, sy).Y
+				}
+				return nil
+			}
+			for x := 0; x < w; x++ {
+				sx := minX + x
+				bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+				if m.Inverted {
+					dst[x] = bit - 1
+				} else {
+					dst[x] = -bit
+				}
+			}
+			return nil
+		}
+	case jbig2.PackedBitmap:
+		needBytes := (minX + w + 7) >> 3
+		return func(y int, dst []uint8) error {
+			sy := minY + y
+			rb := m.Row(sy)
+			if minX < 0 || len(rb) < needBytes {
+				for x := 0; x < w; x++ {
+					dst[x] = m.GrayAt(minX+x, sy).Y
+				}
+				return nil
+			}
+			for x := 0; x < w; x++ {
+				sx := minX + x
+				bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+				if m.Inverted {
+					dst[x] = bit - 1
+				} else {
+					dst[x] = -bit
+				}
 			}
 			return nil
 		}
@@ -346,6 +400,50 @@ func copySourceRowToNRGBA(source image.Image, bounds image.Rectangle, dstRow []b
 			i := x * 4
 			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
 		}
+	case *jbig2.PackedBitmap:
+		if src == nil {
+			clear(dstRow[:w*4])
+			return
+		}
+		rb := src.Row(sy)
+		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
+			for x := 0; x < w; x++ {
+				v := src.GrayAt(bounds.Min.X+x, sy).Y
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
+			}
+			return
+		}
+		for x := 0; x < w; x++ {
+			sx := bounds.Min.X + x
+			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+			v := -bit
+			if src.Inverted {
+				v = bit - 1
+			}
+			i := x * 4
+			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
+		}
+	case jbig2.PackedBitmap:
+		rb := src.Row(sy)
+		if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
+			for x := 0; x < w; x++ {
+				v := src.GrayAt(bounds.Min.X+x, sy).Y
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
+			}
+			return
+		}
+		for x := 0; x < w; x++ {
+			sx := bounds.Min.X + x
+			bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+			v := -bit
+			if src.Inverted {
+				v = bit - 1
+			}
+			i := x * 4
+			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = v, v, v, 255
+		}
 	default:
 		for x := 0; x < w; x++ {
 			c := baseimage.NRGBAAt(source, bounds.Min.X+x, sy)
@@ -548,7 +646,7 @@ func validateImageMaskCompat(ctx context.Context, mask image.Image, size image.P
 	}
 	hasCancel := ctx.Done() != nil
 	switch m := mask.(type) {
-	case *jbig2.Image:
+	case *jbig2.Image, *jbig2.PackedBitmap, jbig2.PackedBitmap:
 		return ctx.Err()
 	case *image.Gray:
 		for y := 0; y < h; y++ {
@@ -789,10 +887,8 @@ func (r *Renderer) imageObjectResourceWithPath(object ImageObject) (image.Image,
 			}
 		}
 		img, err := r.ImageResource(id)
-		if err == nil && r.decodeImages {
-			img, err = baseimage.PixelDataContext(r.pageContext, unwrapEncodedImage(img))
-		} else if err == nil && hasFallback {
-			_, err = baseimage.DecodeTransientContext(r.pageContext, unwrapEncodedImage(img))
+		if err == nil && hasFallback {
+			_, err = baseimage.PixelDataContext(r.pageContext, unwrapEncodedImage(img))
 		}
 		return img, cleanPath, err
 	}
@@ -834,23 +930,24 @@ func (r *Renderer) imageObjectWithEffects(object ImageObject, alpha *int) (image
 		}
 	}
 	if resPath != "" && (object.ImageMask == "" || maskPath != "") && r.reader != nil {
-		key := imageEffectKey{reader: r.reader, resPath: resPath, maskPath: maskPath, alpha: effAlpha, ignorePathCase: r.compatibility.IgnorePathCase, relaxMask: relaxMask && object.ImageMask != "", transparentStamp: transparentStamp}
-		cache := r.imageEffectCache()
-		result, loadErr := cache.load(r.pageContext, key, func() (image.Image, int, error) {
-			mask, maskErr := r.imageObjectMask(object, img)
-			if maskErr != nil {
-				return nil, 0, maskErr
+		if key, ok := r.buildImageEffectKey(img, resPath, maskPath, effAlpha, relaxMask && object.ImageMask != "", transparentStamp); ok {
+			cache := r.imageEffectCache()
+			result, loadErr := cache.load(r.pageContext, key, func() (image.Image, int, error) {
+				mask, maskErr := r.imageObjectMask(object, img)
+				if maskErr != nil {
+					return nil, 0, maskErr
+				}
+				applied, effectErr := imageWithEffectsCompat(r.pageContext, img, mask, alpha, relaxMask, transparentStamp)
+				if effectErr != nil {
+					return nil, 0, effectErr
+				}
+				return applied, baseimage.StorageCost(unwrapEncodedImage(applied), cache.limit), nil
+			})
+			if loadErr != nil {
+				return nil, imageEffectKey{}, false, loadErr
 			}
-			applied, effectErr := imageWithEffectsCompat(r.pageContext, img, mask, alpha, relaxMask, transparentStamp)
-			if effectErr != nil {
-				return nil, 0, effectErr
-			}
-			return applied, baseimage.StorageCost(unwrapEncodedImage(applied), cache.limit), nil
-		})
-		if loadErr != nil {
-			return nil, imageEffectKey{}, false, loadErr
+			return result, key, true, nil
 		}
-		return result, key, true, nil
 	}
 	mask, err := r.imageObjectMask(object, img)
 	if err != nil {
@@ -861,6 +958,74 @@ func (r *Renderer) imageObjectWithEffects(object ImageObject, alpha *int) (image
 		return nil, imageEffectKey{}, false, err
 	}
 	return applied, imageEffectKey{}, false, nil
+}
+
+// buildImageEffectKey 生成不持有Reader指针的跨Fork共享效果图像缓存键，覆盖资源按内容摘要隔离
+// 入参: img 原图, resPath 规范化图片路径, maskPath 规范化蒙版路径, alpha 透明度, relaxMask 是否放宽蒙版校验, transparentStamp 是否透明化印章白底
+// 返回: imageEffectKey 去重键, bool 是否具备稳定缓存键
+func (r *Renderer) buildImageEffectKey(img image.Image, resPath, maskPath string, alpha uint8, relaxMask, transparentStamp bool) (imageEffectKey, bool) {
+	actualRes := r.reader.resolvePackagePath(resPath)
+	actualMask := ""
+	if maskPath != "" {
+		actualMask = r.reader.resolvePackagePath(maskPath)
+	}
+	resData, resOver := r.reader.files[actualRes]
+	var maskData []byte
+	var maskOver bool
+	if actualMask != "" {
+		maskData, maskOver = r.reader.files[actualMask]
+	}
+	aid := r.reader.effectiveArchiveID()
+	key := imageEffectKey{
+		resPath:          actualRes,
+		maskPath:         actualMask,
+		alpha:            alpha,
+		ignorePathCase:   r.compatibility.IgnorePathCase,
+		relaxMask:        relaxMask,
+		transparentStamp: transparentStamp,
+	}
+	if !resOver && !maskOver {
+		if aid == 0 {
+			return imageEffectKey{}, false
+		}
+		key.archiveID = aid
+		return key, true
+	}
+	if (!resOver || (actualMask != "" && !maskOver)) && aid == 0 {
+		return imageEffectKey{}, false
+	}
+	if !resOver || (actualMask != "" && !maskOver) {
+		key.archiveID = aid
+	}
+	key.hasOverride = true
+	if resOver && !maskOver {
+		if enc, ok := img.(*EncodedImage); ok && enc != nil {
+			key.overrideDigest, _ = enc.ContentMeta()
+			return key, true
+		}
+		key.overrideDigest = sha256.Sum256(resData)
+		return key, true
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	if resOver {
+		h.Write([]byte{1})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(resData)))
+		h.Write(lenBuf[:])
+		h.Write(resData)
+	} else {
+		h.Write([]byte{0})
+	}
+	if maskOver {
+		h.Write([]byte{1})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(maskData)))
+		h.Write(lenBuf[:])
+		h.Write(maskData)
+	} else {
+		h.Write([]byte{0})
+	}
+	h.Sum(key.overrideDigest[:0])
+	return key, true
 }
 
 // imageObjectMask 校验原图蒙版，替换图分辨率不同或启用蒙版兼容时按像素中心进行最近邻采样

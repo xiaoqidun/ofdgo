@@ -1,6 +1,8 @@
 import { bindDropdownPointer, positionDropdown } from "./ofdgo_util.js";
 
 const DATABASE = "ofdgo";
+const BOLD_STYLE_RE = /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i;
+const ITALIC_STYLE_RE = /\b(?:italic|oblique)\b|斜体/i;
 const SHA256_K = [
 	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
 	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -230,6 +232,8 @@ export class FontManager {
 		this.catalog = [];
 		this.catalogLoaded = false;
 		this.catalogPromise = null;
+		this.catalogVersion = 0;
+		this._localEntriesCache = null;
 		this.permission = "prompt";
 		this.sequence = 0;
 		this.database = null;
@@ -338,6 +342,7 @@ export class FontManager {
 				this.catalog = this.host ? available : available.map(font => ({ family: font.family, fullName: font.fullName,
 					postscriptName: font.postscriptName, style: font.style, blob: () => font.blob() }));
 				this.catalogLoaded = true;
+				this.invalidateLocalEntries();
 				this.permission = "granted";
 				this.onPermissionChange();
 				return this.catalog;
@@ -386,25 +391,30 @@ export class FontManager {
 		}), ...this.catalog];
 	}
 
+	invalidateLocalEntries() {
+		this.catalogVersion += 1;
+		this._localEntriesCache = null;
+	}
+
 	async loadFaces(inspect, current = () => true) {
 		while (current()) {
 			const file = this.userFonts.find(font => font.enabled && !font.faces);
 			if (!file) break;
-			try { file.faces = await inspect(await this.read(file)); }
+			try { file.faces = await inspect(await this.read(file), false); }
 			catch { if (!current()) return; file.faces = []; }
 		}
 		const pending = this.catalog.filter(font => font.blob && !font.menuFamily && !font.metadataFailed);
-		await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
-			while (current() && pending.length) {
-				const font = pending.shift();
-				try {
-					const faces = await inspect(await this.read(font));
-					const face = faces.find(face => face.postscriptName === font.postscriptName);
-					if (face) Object.assign(font, { index: face.index, menuFamily: face.menuFamily, menuStyle: face.menuStyle, familyKey: face.familyKey, bold: face.bold, italic: face.italic, names: face.names });
-					else font.metadataFailed = true;
-				} catch { if (current()) font.metadataFailed = true; }
-			}
-		}));
+		for (let i = 0; i < pending.length && current(); i++) {
+			const font = pending[i];
+			try {
+				const faces = await inspect(await this.read(font), true);
+				const face = faces.find(face => face.postscriptName === font.postscriptName);
+				if (face) {
+					Object.assign(font, { index: face.index, menuFamily: face.menuFamily, menuStyle: face.menuStyle, familyKey: face.familyKey, bold: face.bold, italic: face.italic, names: face.names });
+					this.invalidateLocalEntries();
+				} else font.metadataFailed = true;
+			} catch { if (current()) font.metadataFailed = true; }
+		}
 	}
 
 	async defaultFont(order, inspect, current = () => true) {
@@ -451,9 +461,11 @@ export class FontManager {
 			await this.restore();
 		} else if (changes) {
 			Object.assign(font, changes);
+			this.invalidateLocalEntries();
 		} else {
 			this.localFonts = this.localFonts.filter((item) => item.id !== font.id);
 			this.userFonts = this.userFonts.filter((item) => item.id !== font.id);
+			this.invalidateLocalEntries();
 		}
 	}
 
@@ -498,20 +510,43 @@ export class FontManager {
 	}
 
 	localEntries(fonts = this.catalog) {
+		let disabledKey = "";
+		let disabled = null;
+		for (let i = 0; i < this.localFonts.length; i++) {
+			const font = this.localFonts[i];
+			if (!font.enabled) {
+				disabled ||= new Set();
+				disabled.add(font.name);
+				disabledKey += `\0${font.name}`;
+			}
+		}
+		const cached = this._localEntriesCache;
+		if (cached && cached.fonts === fonts && cached.version === this.catalogVersion && cached.disabledKey === disabledKey) {
+			return cached.entries;
+		}
 		const entries = new Map();
 		const byLower = new Map();
-		const disabled = new Set(this.localFonts.filter(font => !font.enabled).map(font => font.name));
-		for (const font of fonts) {
-			if (disabled.has(this.localName(font))) continue;
+		for (let i = 0; i < fonts.length; i++) {
+			const font = fonts[i];
+			const primaryName = this.localName(font);
+			if (disabled?.has(primaryName)) continue;
 			const style = font.style || "";
-			const bold = typeof font.bold === "boolean" ? font.bold : /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i.test(style);
-			const italic = typeof font.italic === "boolean" ? font.italic : /\b(?:italic|oblique)\b|斜体/i.test(style);
+			const bold = typeof font.bold === "boolean" ? font.bold : BOLD_STYLE_RE.test(style);
+			const italic = typeof font.italic === "boolean" ? font.italic : ITALIC_STYLE_RE.test(style);
 			const priority = !bold && !italic ? 4 : bold && !italic ? 3 : !bold ? 2 : 1;
-			const familyStyle = [font.family, font.style].filter(Boolean).join(" ").trim();
-			const names = [this.localName(font), font.family && `${font.family}.ttf`, font.postscriptName && `${font.postscriptName}.ttf`,
-				familyStyle && `${familyStyle}.ttf`, ...(font.names || []).map(name => name && `${name}.ttf`)];
-			for (const name of names) {
-				if (!name) continue;
+			const familyStyle = font.family && font.style ? `${font.family} ${font.style}`.trim() : (font.family || font.style || "").trim();
+			const names = [primaryName];
+			if (font.family) names.push(`${font.family}.ttf`);
+			if (font.postscriptName) names.push(`${font.postscriptName}.ttf`);
+			if (familyStyle) names.push(`${familyStyle}.ttf`);
+			if (font.names?.length) {
+				for (let j = 0; j < font.names.length; j++) {
+					const alias = font.names[j];
+					if (alias) names.push(`${alias}.ttf`);
+				}
+			}
+			for (let j = 0; j < names.length; j++) {
+				const name = names[j];
 				const key = name.toLowerCase();
 				const previous = byLower.get(key);
 				if (!previous || priority > previous.priority) {
@@ -521,6 +556,7 @@ export class FontManager {
 				}
 			}
 		}
+		this._localEntriesCache = { fonts, version: this.catalogVersion, disabledKey, entries };
 		return entries;
 	}
 
