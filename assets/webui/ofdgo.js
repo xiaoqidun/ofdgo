@@ -1720,10 +1720,15 @@ el.eraseMode.addEventListener("change", async () => {
 		canvasEditor.focus();
 	}
 });
-for (const input of [el.shapeFill, el.shapeStroke]) {
-	input.addEventListener("change", changeShapeStyle);
+for (const button of [el.shapeFill, el.shapeStroke]) {
+	button.addEventListener("click", () => {
+		if (button.disabled || !state.editing || state.exporting || document.body.hasAttribute("data-busy")) return;
+		setShapePaintState(button, String(!shapePaintPressed(button)));
+		changeShapeStyle({ target: button });
+	});
 }
 for (const input of [el.shapeFillColor, el.shapeStrokeColor, el.shapeWidth]) bindEditorInput(input, () => changeShapeStyle({ target: input }));
+for (const input of [el.textColor, textBackground, el.shapeFillColor, el.shapeStrokeColor]) syncColorIndicator(input);
 el.addPageButton.addEventListener("change", async () => {
 	const action = el.addPageButton.value;
 	el.addPageButton.value = "";
@@ -6522,6 +6527,7 @@ function bindEditorInput(input, change) {
 		if (input.type === "color") {
 			delete input.dataset.mixed;
 			input.classList.remove("mixed-color");
+			syncColorIndicator(input);
 		}
 		const control = editorInputs.get(input);
 		control.pending = { value: input.value, tab: documentTab(), content: documentContentKey(state), editing: canvasEditor.input, selected: canvasEditor.selected };
@@ -7332,9 +7338,28 @@ async function changeTextStyle(color) {
 	return saved;
 }
 
+function shapePaintPressed(button) {
+	return button.getAttribute("data-pressed") === "true";
+}
+
+function shapePaintMixed(button) {
+	return button.getAttribute("data-pressed") === "mixed";
+}
+
+function setShapePaintState(button, state) {
+	button.setAttribute("data-pressed", state);
+}
+
+function syncColorIndicator(input) {
+	if (input === el.textColor) el.textColor.parentElement.style.setProperty("--text-color", input.value);
+	else if (input === textBackground) document.querySelector("#textHighlight").style.setProperty("--highlight-color", input.value);
+	else if (input === el.shapeFillColor) el.shapeFill.style.setProperty("--paint-color", input.value);
+	else if (input === el.shapeStrokeColor) el.shapeStroke.style.setProperty("--paint-color", input.value);
+}
+
 function shapeStyle() {
-	return { fill: el.shapeFill.checked, fillColor: el.shapeFillColor.value,
-		stroke: el.shapeStroke.checked, strokeColor: el.shapeStrokeColor.value,
+	return { fill: shapePaintPressed(el.shapeFill), fillColor: el.shapeFillColor.value,
+		stroke: shapePaintPressed(el.shapeStroke), strokeColor: el.shapeStrokeColor.value,
 		lineWidth: Number(el.shapeWidth.value) * 25.4 / 72 };
 }
 
@@ -7351,6 +7376,7 @@ function selectedPath(item) {
 
 async function changeShapeStyle({ target }) {
 	const item = selectedPath(canvasEditor.selected), tab = documentTab();
+	const toggleValue = target === el.shapeFill || target === el.shapeStroke ? shapePaintPressed(target) : null;
 	if (!state.editing || state.exporting || document.body.hasAttribute("data-busy")) {
 		return false;
 	}
@@ -7370,14 +7396,18 @@ async function changeShapeStyle({ target }) {
 	if (item && (!currentItem || !canEditObject(currentItem, "paint"))) return false;
 	let saved = true;
 	if (currentItem) {
+		const enableFill = target === el.shapeFillColor && currentItem.fill !== true;
+		const enableStroke = target === el.shapeStrokeColor && currentItem.stroke !== true;
 		const values = [el.shapeFill, el.shapeFillColor, el.shapeStroke, el.shapeStrokeColor, el.shapeWidth].map(input => {
+			if (input === el.shapeFill && enableFill) return true;
+			if (input === el.shapeStroke && enableStroke) return true;
 			if (input !== target) return null;
-			if (input === el.shapeFill || input === el.shapeStroke) return input.checked;
+			if (input === el.shapeFill || input === el.shapeStroke) return toggleValue;
 			return input === el.shapeWidth ? inputMillimeters(input, currentItem.lineWidth) : input.value;
 		});
 		const propKey = target === el.shapeFill ? "fill" : target === el.shapeFillColor ? "fillColor" : target === el.shapeStroke ? "stroke" : target === el.shapeStrokeColor ? "strokeColor" : target === el.shapeWidth ? "lineWidth" : "";
 		const propValue = values[[el.shapeFill, el.shapeFillColor, el.shapeStroke, el.shapeStrokeColor, el.shapeWidth].indexOf(target)];
-		if (propKey && currentItem[propKey] !== undefined && propValue !== null && currentItem[propKey] === propValue) {
+		if (!enableFill && !enableStroke && propKey && currentItem[propKey] !== undefined && propValue !== null && currentItem[propKey] === propValue) {
 			if (isForegroundDocument(tab)) updateDrawingControls();
 			return true;
 		}
@@ -7385,6 +7415,8 @@ async function changeShapeStyle({ target }) {
 		if (!isForegroundDocument(tab)) return false;
 		updateObjectControls(canvasEditor.selected, true);
 	} else {
+		if (target === el.shapeFillColor) setShapePaintState(el.shapeFill, "true");
+		else if (target === el.shapeStrokeColor) setShapePaintState(el.shapeStroke, "true");
 		el.shapeWidth.value = String(Number(el.shapeWidth.value));
 	}
 	if (isForegroundDocument(tab)) updateDrawingControls();
@@ -7406,10 +7438,10 @@ function updateDrawingControls() {
 	el.insertTextButton.setAttribute("data-pressed", String(tool === "text"));
 	const line = lineShape(tool) || tool.startsWith("pen-") || !tool && lineShape(path?.shape);
 	if (line) {
-		el.shapeFill.checked = false;
-		el.shapeStroke.checked = true;
-	} else if (!path && !el.shapeFill.checked && !el.shapeStroke.checked) {
-		el.shapeStroke.checked = true;
+		setShapePaintState(el.shapeFill, "false");
+		setShapePaintState(el.shapeStroke, "true");
+	} else if (!path && !shapePaintPressed(el.shapeFill) && !shapePaintPressed(el.shapeStroke)) {
+		setShapePaintState(el.shapeStroke, "true");
 	}
 	const disabled = !state.editing || !state.ready || state.exporting;
 	el.arrowTool.disabled = disabled || !pageCan("insert");
@@ -7425,8 +7457,9 @@ function updateDrawingControls() {
 	el.selectObjectButton.setAttribute("data-pressed", String(canvasEditor.enabled && !tool));
 	const styleDisabled = disabled || (canvasEditor.selected ? !path || !canEditObject(path, "paint") : !pageCan("insert"));
 	el.shapeFill.disabled = el.shapeStroke.disabled = styleDisabled || line;
-	el.shapeFillColor.disabled = styleDisabled || line || !el.shapeFill.checked && !el.shapeFill.indeterminate;
-	el.shapeStrokeColor.disabled = el.shapeWidth.disabled = styleDisabled || !line && !el.shapeStroke.checked && !el.shapeStroke.indeterminate;
+	el.shapeFillColor.disabled = styleDisabled || line;
+	el.shapeStrokeColor.disabled = styleDisabled;
+	el.shapeWidth.disabled = styleDisabled || !line && !shapePaintPressed(el.shapeStroke) && !shapePaintMixed(el.shapeStroke);
 }
 
 const LIGHT_EDIT_OPERATIONS = new Set([
@@ -18420,7 +18453,7 @@ function updateObjectControls(item, reset = false) {
 	textBackground.dataset.mixed = bgMixed ? "1" : "";
 	if (text.background) textBackground.value = text.background;
 	else if (bgMixed && (reset || document.activeElement !== textBackground)) textBackground.value = "#010101";
-	document.querySelector("#textHighlight").style.setProperty("--highlight-color", textBackground.value);
+	syncColorIndicator(textBackground);
 	const richHistory = canvasEditor.input?.rich || canvasEditor.input?.history;
 	if (richHistory) {
 		el.undoButton.disabled = textDisabled || richHistory.index === 0;
@@ -18463,16 +18496,18 @@ function updateObjectControls(item, reset = false) {
 	if (reset || el.textColor.disabled || document.activeElement !== el.textColor) {
 		el.textColor.value = textColorMixed ? "#010101" : text.color || "#000000";
 	}
+	syncColorIndicator(el.textColor);
 	const path = selectedPath(item);
-	for (const [input, key] of [[el.shapeFill, "fill"], [el.shapeStroke, "stroke"]]) {
-		input.indeterminate = Boolean(path?.items && path[key] === undefined);
-		if (path) input.checked = Boolean(path[key]);
+	for (const [button, key] of [[el.shapeFill, "fill"], [el.shapeStroke, "stroke"]]) {
+		if (path?.items && path[key] === undefined) setShapePaintState(button, "mixed");
+		else if (path) setShapePaintState(button, String(Boolean(path[key])));
 	}
 	for (const [input, key] of [[el.shapeFillColor, "fillColor"], [el.shapeStrokeColor, "strokeColor"]]) {
 		const mixed = Boolean(path?.items && path[key] === undefined);
 		input.classList.toggle("mixed-color", mixed);
 		input.dataset.mixed = mixed ? "1" : "";
 		if (path && (reset || document.activeElement !== input)) input.value = mixed ? "#010101" : path[key] || "#000000";
+		syncColorIndicator(input);
 	}
 	el.shapeWidth.placeholder = path?.items && path.lineWidth === undefined ? "混合" : "";
 	if (path && canEditObject(path, "paint")) {
