@@ -7791,12 +7791,16 @@ function updateDrawingControls() {
 	const disabled = !state.editing || !state.ready || state.exporting;
 	el.arrowButton.disabled = el.arrowTool.disabled = disabled || !pageCan("insert");
 	el.arrowButton.setAttribute("data-pressed", String(tool === "arrow" || tool === "double-arrow"));
+	el.arrowTool.dataset.activeValue = !tool && lineShape(path?.shape) ? path.shape : arrowToolMode;
 	el.shapeButton.disabled = el.shapeTool.disabled = el.arrowTool.disabled;
 	el.shapeButton.setAttribute("data-pressed", String(tool === "rectangle" || tool === "ellipse"));
+	el.shapeTool.dataset.activeValue = shapeToolMode;
 	el.insertTableButton.disabled = el.arrowTool.disabled;
 	el.penButton.disabled = el.penTool.disabled = el.arrowTool.disabled;
 	el.penButton.setAttribute("data-pressed", String(tool.startsWith("pen-")));
+	el.penTool.dataset.activeValue = penToolMode;
 	el.annotationTool.disabled = disabled;
+	el.annotationTool.dataset.activeValue = tool.startsWith("annotation:") ? tool.slice("annotation:".length) : "";
 	el.drawLineButton.disabled = disabled || !pageCan("insert");
 	el.drawLineButton.setAttribute("data-pressed", String(tool === "line"));
 	el.eraseButton.disabled = el.eraseMode.disabled = disabled;

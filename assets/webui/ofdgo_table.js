@@ -900,6 +900,8 @@ export function createTableController(deps) {
 				ctx.anchor = null;
 				ctx.focus = null;
 			}
+			el.tableAlign.dataset.activeValue = "";
+			el.tableBorder.dataset.activeValue = "";
 			return false;
 		}
 		if (ctx.tableID !== item.id || ctx.pageIndex !== item.index) {
@@ -936,6 +938,8 @@ export function createTableController(deps) {
 		if (style?.borderStyle && ["solid", "dashed", "dotted"].includes(style.borderStyle)) {
 			ctx.borderStyle = style.borderStyle;
 		}
+		el.tableAlign.dataset.activeValue = style?.valign || "";
+		el.tableBorder.dataset.activeValue = style?.borderStyle && ["solid", "dashed", "dotted"].includes(style.borderStyle) ? style.borderStyle : ctx.borderStyle;
 		const hasFill = style?.cellBackground === undefined ? "mixed" : String(Boolean(style.cellBackground));
 		const strokeState = style?.borderVisible === undefined ? "mixed" : String(Boolean(style.borderVisible));
 		el.shapeFill.setAttribute("data-pressed", hasFill);

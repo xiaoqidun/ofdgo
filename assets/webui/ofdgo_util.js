@@ -475,7 +475,7 @@ export class DocumentDialogs {
 
 export class SelectPicker {
 	constructor(onOpen, beforeOpen = null) {
-		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, activeOption: null, selected: -1, query: "", queryTime: 0, touchClick: false, openSeq: 0, opening: null, resizeObserver: null, ancestorObserver: null });
+		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, activeOption: null, selected: -1, activeValue: "", query: "", queryTime: 0, touchClick: false, openSeq: 0, opening: null, resizeObserver: null, ancestorObserver: null });
 		this.handleScroll = event => {
 			if (this.select && !this.list.contains(event.target)) this.sync();
 		};
@@ -596,8 +596,13 @@ export class SelectPicker {
 	render() {
 		const select = this.select;
 		if (!select) return;
-		const previous = this.options[this.active]?.option, changed = this.selected !== select.selectedIndex;
+		const previous = this.options[this.active]?.option;
+		const currentOption = select.selectedOptions[0];
+		const hiddenPlaceholder = Boolean(currentOption?.hidden || currentOption?.parentElement?.hidden);
+		const activeValue = hiddenPlaceholder ? (select.dataset.activeValue || "") : "";
+		const changed = this.selected !== select.selectedIndex || this.activeValue !== activeValue;
 		this.selected = select.selectedIndex;
+		this.activeValue = activeValue;
 		this.options = [...select.options].filter(option => !option.hidden && !option.parentElement.hidden).map(option => ({
 			option, disabled: option.disabled || option.parentElement.tagName === "OPTGROUP" && option.parentElement.disabled, row: null,
 		}));
@@ -626,8 +631,14 @@ export class SelectPicker {
 			item.row = row;
 			this.list.append(row);
 		}
-		const selected = this.options.findIndex(({ option, disabled }) => !disabled && option === (changed ? select.selectedOptions[0] : previous));
-		this.activate(selected < 0 ? this.options.findIndex(({ disabled }) => !disabled) : selected);
+		const targetOption = changed
+			? (hiddenPlaceholder
+				? (activeValue ? this.options.find(({ option, disabled }) => !disabled && option.value === activeValue)?.option || null : null)
+				: currentOption)
+			: previous;
+		const selected = targetOption ? this.options.findIndex(({ option, disabled }) => !disabled && option === targetOption) : -1;
+		const fallback = hiddenPlaceholder ? -1 : this.options.findIndex(({ disabled }) => !disabled);
+		this.activate(selected < 0 ? fallback : selected);
 		if (this.list.matches(":popover-open")) this.position();
 	}
 
@@ -660,7 +671,7 @@ export class SelectPicker {
 		const changed = select.selectedIndex !== item.option.index;
 		select.selectedIndex = item.option.index;
 		this.close();
-		if (changed) {
+		if (changed || select.dataset.reselect === "true") {
 			select.dispatchEvent(new Event("input", { bubbles: true }));
 			select.dispatchEvent(new Event("change", { bubbles: true }));
 		}
@@ -686,6 +697,7 @@ export class SelectPicker {
 		this.select = null;
 		this.options = [];
 		this.active = this.selected = -1;
+		this.activeValue = "";
 		this.activeOption = null;
 		this.query = "";
 		this.queryTime = 0;
@@ -709,11 +721,14 @@ export class SelectPicker {
 			else this.show(select);
 		} else if (["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp"].includes(key)) {
 			if (!open) this.show(select);
-			if (this.select && (open || !["ArrowDown", "ArrowUp"].includes(key))) {
+			if (this.select && (open || this.active < 0 || !["ArrowDown", "ArrowUp"].includes(key))) {
 				const available = this.options.flatMap(({ disabled }, index) => disabled ? [] : [index]);
 				const at = available.indexOf(this.active), direction = ["ArrowUp", "PageUp"].includes(key) ? -1 : 1;
 				const step = key.startsWith("Page") ? Math.max(1, Math.floor(this.list.clientHeight / (this.activeOption?.offsetHeight || this.options[0]?.row?.offsetHeight || 32)) - 1) : 1;
-				const next = key === "Home" ? 0 : key === "End" ? available.length - 1 : Math.max(0, Math.min(available.length - 1, at + direction * step));
+				const next = key === "Home" ? 0
+					: key === "End" ? available.length - 1
+					: at < 0 ? (direction < 0 ? available.length - 1 : 0)
+					: Math.max(0, Math.min(available.length - 1, at + direction * step));
 				this.activate(available[next] ?? -1);
 			}
 		} else if (key.length === 1) {
