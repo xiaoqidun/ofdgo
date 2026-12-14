@@ -133,20 +133,21 @@ type packageScanSnapshot struct {
 
 // outputOptimization 保存单次写出的配置、图片路径及压缩进度，复用压缩器与单趟扫描快照
 type outputOptimization struct {
-	ctx             context.Context
-	options         CompressionOptions
-	images          map[string]bool
-	sizes           map[string]image.Point
-	protectionReady bool
-	protected       bool
-	protectedDocs   map[int]bool
-	protectedFiles  map[string]bool
-	completed       int
-	deflater        *flate.Writer
-	resources       *editorResourceSelection
-	references      *renderCache[editorScanKey, editorScanValue]
-	scan            *packageScanSnapshot
-	storeOnly       bool
+	ctx              context.Context
+	options          CompressionOptions
+	images           map[string]bool
+	sizes            map[string]image.Point
+	protectionReady  bool
+	protected        bool
+	protectedDocs    map[int]bool
+	protectedFiles   map[string]bool
+	completed        int
+	deflater         *flate.Writer
+	resources        *editorResourceSelection
+	references       *renderCache[editorScanKey, editorScanValue]
+	scan             *packageScanSnapshot
+	storeOnly        bool
+	noPlaintextSpill bool
 }
 
 // outputCompressionBuffer 限制候选ZIP编码，不能缩小时终止本次压缩
@@ -344,7 +345,7 @@ func estimateZipWriteScale(editor *Editor) (int, uint64, bool) {
 			}
 		}
 		for name, data := range reader.files {
-			if reader.zip == nil || reader.fileIndex[name] == nil {
+			if _, ok := reader.fileIndex[name]; reader.zip == nil || !ok {
 				entries++
 			}
 			total += uint64(len(data))
@@ -2677,7 +2678,7 @@ func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name strin
 			if gt < 0 {
 				return nil, false, false, nil
 			}
-			endName := bytes.TrimRight(data[endStart:endStart+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(data[endStart : endStart+gt])
 			top := stack[len(stack)-1]
 			if !bytes.Equal(endName, top.fullName) {
 				return nil, false, false, nil

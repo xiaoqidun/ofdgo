@@ -551,6 +551,7 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 		plainOut = outputOptimization{ctx: ctx, scan: &packageScanSnapshot{}}
 	}
 	plainOut.storeOnly = true
+	plainOut.noPlaintextSpill = true
 	plainEditor.output = &plainOut
 	defer plainOut.release()
 	defer plainOut.cleanupStaged()

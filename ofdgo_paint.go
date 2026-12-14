@@ -987,11 +987,15 @@ func (p *ShdPoint) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		{"X", &p.X}, {"Y", &p.Y},
 	} {
 		if value := strings.TrimSpace(attrValue(start, field.name)); value != "" {
-			number, err := strconv.ParseFloat(value, 64)
-			if err != nil {
-				return err
+			if number, ok := parseOFDFastFloat(value); ok {
+				*field.target = number
+			} else {
+				number, err := strconv.ParseFloat(value, 64)
+				if err != nil {
+					return err
+				}
+				*field.target = number
 			}
-			*field.target = number
 		}
 	}
 	if value := strings.TrimSpace(attrValue(start, "EdgeFlag")); value != "" {

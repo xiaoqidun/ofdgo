@@ -149,16 +149,13 @@ func pdfPatternCellCost(value reflect.Value, budget, depth int) int {
 // 入参: path 矩形路径
 // 返回: pdfgo.Rectangle 精确覆盖范围, bool 是否单矩形
 func pdfPatternRectangleBounds(path pdfgo.Path) (pdfgo.Rectangle, bool) {
-	if len(path.Text) != 0 || len(path.Segments) != 5 || path.Segments[4].Operator != "C" || len(path.Segments[4].Points) != 0 {
+	if len(path.Text) != 0 || len(path.Ops) != 5 || len(path.Points) != 4 || path.Ops[0] != pdfgo.PathMoveTo || path.Ops[1] != pdfgo.PathLineTo || path.Ops[2] != pdfgo.PathLineTo || path.Ops[3] != pdfgo.PathLineTo || path.Ops[4] != pdfgo.PathClose {
 		return pdfgo.Rectangle{}, false
 	}
 	var points [4]pdfgo.Point
 	box := pdfgo.Rectangle{XMin: math.Inf(1), YMin: math.Inf(1), XMax: math.Inf(-1), YMax: math.Inf(-1)}
-	for i, segment := range path.Segments[:4] {
-		if len(segment.Points) != 1 || i == 0 && segment.Operator != "M" || i != 0 && segment.Operator != "L" {
-			return pdfgo.Rectangle{}, false
-		}
-		point := segment.Points[0]
+	for i := range 4 {
+		point := path.Points[i]
 		if !finite(point.X) || !finite(point.Y) {
 			return pdfgo.Rectangle{}, false
 		}
@@ -191,7 +188,10 @@ func pdfPatternRectangleBounds(path pdfgo.Path) (pdfgo.Rectangle, bool) {
 // 入参: box 矩形范围
 // 返回: pdfgo.Path 闭合矩形
 func pdfPatternRectanglePath(box pdfgo.Rectangle) pdfgo.Path {
-	return pdfgo.Path{Segments: []pdfgo.Segment{{Operator: "M", Points: []pdfgo.Point{{X: box.XMin, Y: box.YMin}}}, {Operator: "L", Points: []pdfgo.Point{{X: box.XMax, Y: box.YMin}}}, {Operator: "L", Points: []pdfgo.Point{{X: box.XMax, Y: box.YMax}}}, {Operator: "L", Points: []pdfgo.Point{{X: box.XMin, Y: box.YMax}}}, {Operator: "C"}}}
+	return pdfgo.Path{
+		Ops:    []pdfgo.PathOp{pdfgo.PathMoveTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathClose},
+		Points: []pdfgo.Point{{X: box.XMin, Y: box.YMin}, {X: box.XMax, Y: box.YMin}, {X: box.XMax, Y: box.YMax}, {X: box.XMin, Y: box.YMax}},
+	}
 }
 
 // tilingPattern 有界复用矢量图案，返回可独立编辑的对象副本
@@ -258,9 +258,11 @@ func (p *pdfImporter) densePatternRectangle(source *pdfgo.TilingPattern, base pd
 	var mark pdfgo.PathMark
 	paths, other := 0, false
 	visitor := p.newBaseVisitor()
+	visitor.BorrowPaths = true
 	visitor.Path = func(value pdfgo.PathMark) error {
 		paths++
 		if paths == 1 {
+			value.Path = value.Path.Clone()
 			mark = value
 		}
 		return nil
@@ -277,10 +279,10 @@ func (p *pdfImporter) densePatternRectangle(source *pdfgo.TilingPattern, base pd
 		return nil, false, false, err
 	}
 	style, paint := mark.Style, mark.Style.Fill
-	if other || paths != 1 || !mark.Fill || mark.Stroke || paint.None || paint.Alpha != 1 || paint.Colorant != nil || paint.Process != nil || paint.Tiling != nil || paint.Shading != nil || paint.Axial != nil || paint.Radial != nil || paint.Mesh != nil || paint.Function != nil || style.SoftMask != nil || style.Transfer != nil || style.Halftone != nil || style.FillOverprint || style.AlphaIsShape || style.BlendMode != "" && style.BlendMode != "Normal" || len(style.Clips) != 1 {
+	if other || paths != 1 || !mark.Fill || mark.Stroke || paint.None || paint.Alpha != 1 || paint.Colorant != nil || paint.Process != nil || paint.Tiling != nil || paint.Shading != nil || paint.Axial != nil || paint.Radial != nil || paint.Mesh != nil || paint.Function != nil || style.SoftMask != nil || style.Transfer != nil || style.Halftone != nil || style.FillOverprint || style.AlphaIsShape || style.BlendMode != "" && style.BlendMode != "Normal" || style.Clips.Len() != 1 {
 		return nil, false, false, nil
 	}
-	clip, ok := pdfPatternRectangleBounds(style.Clips[0])
+	clip, ok := pdfPatternRectangleBounds(style.Clips.Path)
 	if !ok || clip != source.BBox {
 		return nil, false, false, nil
 	}
@@ -576,7 +578,7 @@ func (p *pdfImporter) buildTilingPattern(source *pdfgo.TilingPattern, base pdfgo
 		if continuousY {
 			bounds.YMin, bounds.YMax = box.YMin, box.YMax
 		}
-		dense.Path, dense.Style.Clips = pdfPatternRectanglePath(bounds), []pdfgo.Path{pdfPatternRectanglePath(box)}
+		dense.Path, dense.Style.Clips = pdfPatternRectanglePath(bounds), (*pdfgo.ClipNode)(nil).Append(pdfPatternRectanglePath(box))
 		width, height = box.XMax-box.XMin, box.YMax-box.YMin
 	}
 	localToPDF := pdfgo.Matrix{1 / unit, 0, 0, -1 / unit, box.XMin, box.YMax}

@@ -26,6 +26,10 @@ import (
 // 返回: []string 空列表
 func systemRegistryFiles() []string { return nil }
 
+// systemRegistryFonts 在非Windows平台上返回空的注册表路径与名称索引
+// 返回: []string 空列表, map[string][]registryFontCandidate 空索引
+func systemRegistryFonts() ([]string, map[string][]registryFontCandidate) { return nil, nil }
+
 // dirIdentity 返回通用平台下的规范目录去重键与目录路径
 // 入参: clean 清洗后的目录路径, info 文件信息
 // 返回: string 目录去重键, string 规范目录路径

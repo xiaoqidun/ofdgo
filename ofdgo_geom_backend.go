@@ -1169,7 +1169,7 @@ func gfxBoldGlyphPath(path GeometryPath, width float64) (GeometryPath, error) {
 	if err != nil || gp.Empty() {
 		return nil, err
 	}
-	tol := max(0.015, width*0.08)
+	tol := max(0.001, width*0.08)
 	outline, err := gfxgo.StrokePath(gp, gfxgo.StrokeStyle{
 		Width:      width,
 		Cap:        gfxgo.CapRound,

@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 )
 
@@ -111,9 +110,9 @@ func sameShapePath(a, b []string) bool {
 		if token == b[i] {
 			continue
 		}
-		x, errX := strconv.ParseFloat(token, 64)
-		y, errY := strconv.ParseFloat(b[i], 64)
-		if errX != nil || errY != nil || !finite(x) || !finite(y) || math.Abs(x-y) > 1e-10*math.Max(1, math.Max(math.Abs(x), math.Abs(y))) {
+		x, okX := parseOFDFloat(token)
+		y, okY := parseOFDFloat(b[i])
+		if !okX || !okY || math.Abs(x-y) > 1e-10*math.Max(1, math.Max(math.Abs(x), math.Abs(y))) {
 			return false
 		}
 	}
@@ -146,8 +145,8 @@ func (p PathObject) Shape() (ShapeKind, Box) {
 			commands += token
 			continue
 		}
-		value, err := strconv.ParseFloat(token, 64)
-		if err != nil || !finite(value) {
+		value, ok := parseOFDFloat(token)
+		if !ok {
 			return "", Box{}
 		}
 		values = append(values, value)

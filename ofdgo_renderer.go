@@ -80,7 +80,7 @@ type Renderer struct {
 	fontPreparations      *renderCache[preparedFontCacheKey, PreparedFont]
 	fontSourcesCache      *fontSourceCache
 	fontMetrics           *renderCache[[32]byte, FontMetrics]
-	glyphOutlines         *renderCache[glyphOutlineKey, GeometryPath]
+	glyphOutlines         *shardedGlyphOutlineCache
 	renderError           error
 	patternReferences     map[*Pattern]bool
 	patternPage           *Matrix
@@ -231,7 +231,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 	}
 	outlinesCache := src.glyphOutlines
 	if outlinesCache == nil {
-		outlinesCache = newRenderCache[glyphOutlineKey, GeometryPath](rt, 16<<20)
+		outlinesCache = newShardedGlyphOutlineCache(rt, 16<<20)
 	}
 	var sourcesCache *fontSourceCache
 	if src.fontSourcesCache != nil {
@@ -798,7 +798,7 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 		r.fontMetrics = newRenderCache[[32]byte, FontMetrics](reader.runtime, 64<<20)
 	}
 	if r.glyphOutlines == nil {
-		r.glyphOutlines = newRenderCache[glyphOutlineKey, GeometryPath](reader.runtime, 16<<20)
+		r.glyphOutlines = newShardedGlyphOutlineCache(reader.runtime, 16<<20)
 	}
 }
 

@@ -16,6 +16,7 @@ package pdf
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"math"
@@ -25,6 +26,35 @@ import (
 
 // compositeCancelInterval 保持像素合成的取消检查间隔
 const compositeCancelInterval = 256
+
+// BlendNormal32至BlendOther32定义单精度PDF混合模式枚举常量
+const (
+	BlendNormal32 BlendMode32 = iota
+	BlendMultiply32
+	BlendScreen32
+	BlendDarken32
+	BlendLighten32
+	BlendDifference32
+	BlendExclusion32
+	BlendColorDodge32
+	BlendColorBurn32
+	BlendHardLight32
+	BlendOverlay32
+	BlendSoftLight32
+	BlendOther32
+)
+
+// Inv255LUT32 预计算8位覆盖率到单精度[0,1]映射表
+var Inv255LUT32 = func() [256]float32 {
+	var lut [256]float32
+	for i := range lut {
+		lut[i] = float32(i) / 255
+	}
+	return lut
+}()
+
+// BlendMode32 预映射PDF混合模式枚举，避免逐像素内循环重复字符串比较
+type BlendMode32 uint8
 
 // CompositePixel 保存非预乘源空间分量及累计透明度
 type CompositePixel struct {
@@ -41,15 +71,6 @@ type CompositePixel32 struct {
 	Effect  float32
 	Shape   float32
 }
-
-// Inv255LUT32 预计算8位覆盖率到单精度[0,1]映射表
-var Inv255LUT32 = func() [256]float32 {
-	var lut [256]float32
-	for i := range lut {
-		lut[i] = float32(i) / 255
-	}
-	return lut
-}()
 
 // TransferCache 在页面内复用设备传递函数，零值可用
 // 缓存与所属阅读器同生命周期，不用于并发解析
@@ -183,8 +204,8 @@ func CompositeColor(paint pdfgo.Paint, point pdfgo.Point, space *pdfgo.ColorSpac
 		}
 	} else if paint.Space != nil {
 		values, source = paint.Values, paint.Space
-	} else if paint.CMYK != nil {
-		values, source = *paint.CMYK, &pdfgo.ColorSpace{Model: "DeviceCMYK"}
+	} else if paint.HasCMYK {
+		values, source = paint.CMYK, &pdfgo.ColorSpace{Model: "DeviceCMYK"}
 	} else if paint.SourceSpace == "DeviceGray" {
 		values[0], source = paint.RGB[0], &pdfgo.ColorSpace{Model: "DeviceGray"}
 	} else {
@@ -677,71 +698,91 @@ slow:
 	return nil
 }
 
-// blendSeparable32 按ISO 32000-1表136计算单精度可分离混合函数，非可分离模式返回false
-// 入参: mode 混合模式, b 背景分量, s 源分量
-// 返回: float32 混合分量, bool 是否命中可分离内联模式
-func blendSeparable32(mode pdfgo.Name, b, s float32) (float32, bool) {
+// ParseBlendMode32 将PDF混合模式名称预映射为紧凑整型枚举
+// 入参: mode PDF混合模式名
+// 返回: BlendMode32 混合模式枚举
+func ParseBlendMode32(mode pdfgo.Name) BlendMode32 {
 	switch mode {
+	case "", "Normal", "Compatible":
+		return BlendNormal32
 	case "Multiply":
-		return b * s, true
+		return BlendMultiply32
 	case "Screen":
-		return b + s - b*s, true
+		return BlendScreen32
 	case "Darken":
-		if b < s {
-			return b, true
-		}
-		return s, true
+		return BlendDarken32
 	case "Lighten":
-		if b > s {
-			return b, true
-		}
-		return s, true
+		return BlendLighten32
 	case "Difference":
-		if b > s {
-			return b - s, true
-		}
-		return s - b, true
+		return BlendDifference32
 	case "Exclusion":
-		return b + s - 2*b*s, true
+		return BlendExclusion32
 	case "ColorDodge":
+		return BlendColorDodge32
+	case "ColorBurn":
+		return BlendColorBurn32
+	case "HardLight":
+		return BlendHardLight32
+	case "Overlay":
+		return BlendOverlay32
+	case "SoftLight":
+		return BlendSoftLight32
+	default:
+		return BlendOther32
+	}
+}
+
+// blendSeparableCode32 按整型枚举执行ISO 32000-1表136单精度可分离混合函数
+// 入参: code 可分离混合枚举, b 背景分量, s 源分量
+// 返回: float32 混合分量
+func blendSeparableCode32(code BlendMode32, b, s float32) float32 {
+	switch code {
+	case BlendMultiply32:
+		return b * s
+	case BlendScreen32:
+		return b + s - b*s
+	case BlendDarken32:
+		return min(b, s)
+	case BlendLighten32:
+		return max(b, s)
+	case BlendDifference32:
+		if b > s {
+			return b - s
+		}
+		return s - b
+	case BlendExclusion32:
+		return b + s - 2*b*s
+	case BlendColorDodge32:
 		if b == 0 {
-			return 0, true
+			return 0
 		}
 		if s >= 1 {
-			return 1, true
+			return 1
 		}
-		v := b / (1 - s)
-		if v > 1 {
-			v = 1
-		}
-		return v, true
-	case "ColorBurn":
+		return min(b/(1-s), 1)
+	case BlendColorBurn32:
 		if b >= 1 {
-			return 1, true
+			return 1
 		}
 		if s == 0 {
-			return 0, true
+			return 0
 		}
-		v := 1 - (1-b)/s
-		if v < 0 {
-			v = 0
-		}
-		return v, true
-	case "HardLight":
+		return max(1-(1-b)/s, 0)
+	case BlendHardLight32:
 		if s <= 0.5 {
-			return b * (2 * s), true
+			return b * (2 * s)
 		}
 		s2 := 2*s - 1
-		return b + s2 - b*s2, true
-	case "Overlay":
+		return b + s2 - b*s2
+	case BlendOverlay32:
 		if b <= 0.5 {
-			return s * (2 * b), true
+			return s * (2 * b)
 		}
 		b2 := 2*b - 1
-		return s + b2 - s*b2, true
-	case "SoftLight":
+		return s + b2 - s*b2
+	case BlendSoftLight32:
 		if s <= 0.5 {
-			return b - (1-2*s)*b*(1-b), true
+			return b - (1-2*s)*b*(1-b)
 		}
 		var d float32
 		if b <= 0.25 {
@@ -749,29 +790,30 @@ func blendSeparable32(mode pdfgo.Name, b, s float32) (float32, bool) {
 		} else {
 			d = float32(math.Sqrt(float64(b)))
 		}
-		return b + (2*s-1)*(d-b), true
+		return b + (2*s-1)*(d-b)
 	default:
-		return 0, false
+		return s
 	}
 }
 
-// clamp01f32 将单精度分量截断至合法单位区间
+// clamp01f32 无分支将单精度分量截断至合法单位区间
 // 入参: v 输入分量
 // 返回: float32 截断结果
 func clamp01f32(v float32) float32 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
+	return min(max(v, 0), 1)
 }
 
 // CompositeOver32 在DeviceRGB、sRGB或DeviceGray空间内按单精度合成单像素
 // 入参: backdrop 背景及输出像素, sr 源红或灰分量, sg 源绿分量, sb 源蓝分量, alpha 源不透明度, space 混合空间, mode 混合模式
 // 返回: error 未支持的混合模式错误
 func CompositeOver32(backdrop *CompositePixel32, sr, sg, sb, alpha float32, space *pdfgo.ColorSpace, mode pdfgo.Name) error {
+	return CompositeOver32WithMode(backdrop, sr, sg, sb, alpha, space, mode, ParseBlendMode32(mode))
+}
+
+// CompositeOver32WithMode 使用预映射混合枚举合成单像素，省略Normal凸组合冗余钳位与字符串比较
+// 入参: backdrop 背景及输出像素, sr 源红或灰分量, sg 源绿分量, sb 源蓝分量, alpha 源不透明度, space 混合空间, mode 混合模式名, code 预映射混合枚举
+// 返回: error 未支持的混合模式错误
+func CompositeOver32WithMode(backdrop *CompositePixel32, sr, sg, sb, alpha float32, space *pdfgo.ColorSpace, mode pdfgo.Name, code BlendMode32) error {
 	if alpha <= 0 {
 		return nil
 	}
@@ -779,11 +821,11 @@ func CompositeOver32(backdrop *CompositePixel32, sr, sg, sb, alpha float32, spac
 		alpha = 1
 	}
 	ba := backdrop.Alpha
-	if NormalBlend(mode) {
+	if code == BlendNormal32 {
 		if ba <= 0 || alpha >= 1 {
 			backdrop.R, backdrop.G, backdrop.B = sr, sg, sb
 			backdrop.Alpha = alpha
-			backdrop.Effect = clamp01f32(alpha + backdrop.Effect*(1-alpha))
+			backdrop.Effect = alpha + backdrop.Effect*(1-alpha)
 			return nil
 		}
 		invA := 1 - alpha
@@ -791,22 +833,23 @@ func CompositeOver32(backdrop *CompositePixel32, sr, sg, sb, alpha float32, spac
 		invC := 1 / combined
 		wB := ba * invA * invC
 		wS := alpha * invC
-		backdrop.R = clamp01f32(backdrop.R*wB + sr*wS)
-		backdrop.G = clamp01f32(backdrop.G*wB + sg*wS)
-		backdrop.B = clamp01f32(backdrop.B*wB + sb*wS)
-		backdrop.Alpha = clamp01f32(combined)
-		backdrop.Effect = clamp01f32(alpha + backdrop.Effect*invA)
+		backdrop.R = backdrop.R*wB + sr*wS
+		backdrop.G = backdrop.G*wB + sg*wS
+		backdrop.B = backdrop.B*wB + sb*wS
+		backdrop.Alpha = combined
+		backdrop.Effect = alpha + backdrop.Effect*invA
 		return nil
 	}
 	if ba <= 0 {
 		backdrop.R, backdrop.G, backdrop.B = sr, sg, sb
 		backdrop.Alpha = alpha
-		backdrop.Effect = clamp01f32(alpha + backdrop.Effect*(1-alpha))
+		backdrop.Effect = alpha + backdrop.Effect*(1-alpha)
 		return nil
 	}
-	if br, ok := blendSeparable32(mode, backdrop.R, sr); ok {
-		bg, _ := blendSeparable32(mode, backdrop.G, sg)
-		bb, _ := blendSeparable32(mode, backdrop.B, sb)
+	if code < BlendOther32 {
+		br := blendSeparableCode32(code, backdrop.R, sr)
+		bg := blendSeparableCode32(code, backdrop.G, sg)
+		bb := blendSeparableCode32(code, backdrop.B, sb)
 		invA := 1 - alpha
 		invBa := 1 - ba
 		combined := alpha + ba*invA
@@ -817,8 +860,8 @@ func CompositeOver32(backdrop *CompositePixel32, sr, sg, sb, alpha float32, spac
 		backdrop.R = clamp01f32(wB*backdrop.R + wS*sr + wM*br)
 		backdrop.G = clamp01f32(wB*backdrop.G + wS*sg + wM*bg)
 		backdrop.B = clamp01f32(wB*backdrop.B + wS*sb + wM*bb)
-		backdrop.Alpha = clamp01f32(combined)
-		backdrop.Effect = clamp01f32(alpha + backdrop.Effect*invA)
+		backdrop.Alpha = combined
+		backdrop.Effect = alpha + backdrop.Effect*invA
 		return nil
 	}
 	comp := space.Components()
@@ -838,6 +881,194 @@ func CompositeOver32(backdrop *CompositePixel32, sr, sg, sb, alpha float32, spac
 	backdrop.Alpha = float32(combined)
 	backdrop.Effect = clamp01f32(alpha + backdrop.Effect*(1-alpha))
 	return nil
+}
+
+// CompositeOver32Span 在扫描线级别批量合成恒定颜色，外提覆盖、软蒙版、混合模式及AlphaIsShape分支
+// 入参: dst 目标扫描线切片, covRow 可选RGBA覆盖行（nil表示全行满覆盖1.0）, maskRow 可选单精度软蒙版行, sr 源红或灰分量, sg 源绿分量, sb 源蓝分量, paintAlpha 画刷不透明度, space 混合空间, mode 混合模式名, code 预映射混合枚举, alphaIsShape Alpha是否作为形状通道
+// 返回: bool 本行是否存在非零覆盖, error 未支持的混合模式错误
+func CompositeOver32Span(dst []CompositePixel32, covRow []byte, maskRow []float32, sr, sg, sb, paintAlpha float32, space *pdfgo.ColorSpace, mode pdfgo.Name, code BlendMode32, alphaIsShape bool) (bool, error) {
+	n := len(dst)
+	if n == 0 {
+		return false, nil
+	}
+	touched := false
+	if !alphaIsShape && code == BlendNormal32 {
+		if covRow == nil {
+			touched = true
+			if maskRow == nil {
+				if paintAlpha >= 1 {
+					solid := CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+					for i := range n {
+						dst[i] = solid
+					}
+					return true, nil
+				}
+				if paintAlpha <= 0 {
+					for i := range n {
+						dst[i].Shape = 1
+					}
+					return true, nil
+				}
+				invA := 1 - paintAlpha
+				for i := range n {
+					tp := &dst[i]
+					da := tp.Alpha
+					if da <= 0 {
+						tp.R, tp.G, tp.B = sr, sg, sb
+						tp.Alpha = paintAlpha
+					} else {
+						outA := paintAlpha + da*invA
+						invOut := 1 / outA
+						wB := da * invA * invOut
+						wS := paintAlpha * invOut
+						tp.R = tp.R*wB + sr*wS
+						tp.G = tp.G*wB + sg*wS
+						tp.B = tp.B*wB + sb*wS
+						tp.Alpha = outA
+					}
+					tp.Effect = paintAlpha + tp.Effect*invA
+					tp.Shape = 1
+				}
+				return true, nil
+			}
+			for i := range n {
+				sa := paintAlpha * maskRow[i]
+				tp := &dst[i]
+				if sa >= 1 {
+					*tp = CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+					continue
+				}
+				if sa > 0 {
+					da := tp.Alpha
+					if da <= 0 {
+						tp.R, tp.G, tp.B = sr, sg, sb
+						tp.Alpha = sa
+					} else {
+						invA := 1 - sa
+						outA := sa + da*invA
+						invOut := 1 / outA
+						wB := da * invA * invOut
+						wS := sa * invOut
+						tp.R = tp.R*wB + sr*wS
+						tp.G = tp.G*wB + sg*wS
+						tp.B = tp.B*wB + sb*wS
+						tp.Alpha = outA
+					}
+					tp.Effect = sa + tp.Effect*(1-sa)
+				}
+				tp.Shape = 1
+			}
+			return true, nil
+		}
+		if maskRow == nil {
+			for i := range n {
+				aByte := covRow[4*i+3]
+				if aByte == 0 {
+					continue
+				}
+				touched = true
+				tp := &dst[i]
+				if aByte == 255 && paintAlpha >= 1 {
+					*tp = CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+					continue
+				}
+				shape := Inv255LUT32[aByte]
+				sa := shape * paintAlpha
+				if sa > 0 {
+					da := tp.Alpha
+					if da <= 0 || sa >= 1 {
+						tp.R, tp.G, tp.B = sr, sg, sb
+						tp.Alpha = min(sa, 1)
+					} else {
+						invA := 1 - sa
+						outA := sa + da*invA
+						invOut := 1 / outA
+						wB := da * invA * invOut
+						wS := sa * invOut
+						tp.R = tp.R*wB + sr*wS
+						tp.G = tp.G*wB + sg*wS
+						tp.B = tp.B*wB + sb*wS
+						tp.Alpha = outA
+					}
+					tp.Effect = sa + tp.Effect*(1-sa)
+				}
+				tp.Shape = shape + tp.Shape*(1-shape)
+				if tp.Effect > tp.Shape {
+					tp.Effect = tp.Shape
+				}
+			}
+			return touched, nil
+		}
+		for i := range n {
+			aByte := covRow[4*i+3]
+			if aByte == 0 {
+				continue
+			}
+			touched = true
+			tp := &dst[i]
+			shape := Inv255LUT32[aByte]
+			sa := shape * paintAlpha * maskRow[i]
+			if aByte == 255 && sa >= 1 {
+				*tp = CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+				continue
+			}
+			if sa > 0 {
+				da := tp.Alpha
+				if da <= 0 || sa >= 1 {
+					tp.R, tp.G, tp.B = sr, sg, sb
+					tp.Alpha = min(sa, 1)
+				} else {
+					invA := 1 - sa
+					outA := sa + da*invA
+					invOut := 1 / outA
+					wB := da * invA * invOut
+					wS := sa * invOut
+					tp.R = tp.R*wB + sr*wS
+					tp.G = tp.G*wB + sg*wS
+					tp.B = tp.B*wB + sb*wS
+					tp.Alpha = outA
+				}
+				tp.Effect = sa + tp.Effect*(1-sa)
+			}
+			tp.Shape = shape + tp.Shape*(1-shape)
+			if tp.Effect > tp.Shape {
+				tp.Effect = tp.Shape
+			}
+		}
+		return touched, nil
+	}
+	for i := range n {
+		var shape float32
+		if covRow == nil {
+			shape = 1
+		} else {
+			aByte := covRow[4*i+3]
+			if aByte == 0 {
+				continue
+			}
+			shape = Inv255LUT32[aByte]
+		}
+		opacity := paintAlpha
+		if maskRow != nil {
+			opacity *= maskRow[i]
+		}
+		if alphaIsShape {
+			shape, opacity = shape*opacity, 1
+			if shape == 0 {
+				continue
+			}
+		}
+		touched = true
+		tp := &dst[i]
+		if err := CompositeOver32WithMode(tp, sr, sg, sb, shape*opacity, space, mode, code); err != nil {
+			return touched, err
+		}
+		tp.Shape = shape + tp.Shape*(1-shape)
+		if tp.Effect > tp.Shape {
+			tp.Effect = tp.Shape
+		}
+	}
+	return touched, nil
 }
 
 // CompositeInterpolate32 按形状覆盖率单精度插值预乘颜色及累计透明度
@@ -879,17 +1110,248 @@ func CompositeKnockout32(target *CompositePixel32, initial, source CompositePixe
 	target.Shape = clamp01f32(target.Shape*invF + f)
 }
 
-// CompositeGroupRegion32 在同空间单精度透明组覆盖区域执行背景移除、混合与形状累计
-// 入参: ctx 取消Context, pixels 父组输出, initial 初始背景，nil表示隔离透明底, result 组结果, stride 行跨度, region 覆盖区域, space 组混合空间, opacity 组不透明度, mask 可选软蒙版, mode 混合模式
+// CompositeGroupRegion32Full 在单精度透明组覆盖区域合并AlphaIsShape缩放、背景移除、混合与形状累计
+// 入参: ctx 取消Context, pixels 父组输出, initial 初始背景，nil表示隔离透明底, result 组结果, stride 行跨度, region 覆盖区域, space 组混合空间, opacity 组不透明度, mask 可选单精度软蒙版, mode 混合模式, alphaIsShape Alpha是否作为形状通道
 // 返回: error 混合或取消错误
-func CompositeGroupRegion32(ctx context.Context, pixels, initial, result []CompositePixel32, stride int, region image.Rectangle, space *pdfgo.ColorSpace, opacity float32, mask []float64, mode pdfgo.Name) error {
+func CompositeGroupRegion32Full(ctx context.Context, pixels, initial, result []CompositePixel32, stride int, region image.Rectangle, space *pdfgo.ColorSpace, opacity float32, mask []float32, mode pdfgo.Name, alphaIsShape bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if region.Empty() {
 		return nil
 	}
-	normal := NormalBlend(mode)
+	code := ParseBlendMode32(mode)
+	normal := code == BlendNormal32
+	if normal && initial == nil {
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			if y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			rowStart, rowEnd := y*stride+region.Min.X, y*stride+region.Max.X
+			if mask == nil {
+				for i := rowStart; i < rowEnd; i++ {
+					pixel := &result[i]
+					if pixel.Effect == 0 && pixel.Shape == 0 {
+						continue
+					}
+					pShape := pixel.Shape
+					if alphaIsShape {
+						pShape *= opacity
+					}
+					cur := &pixels[i]
+					effAlpha := pixel.Effect * opacity
+					if effAlpha <= 0 {
+						if pShape > 0 {
+							cur.Shape = cur.Shape + pShape*(1-cur.Shape)
+						}
+						continue
+					}
+					sr, sg, sb := pixel.R, pixel.G, pixel.B
+					if pixel.Alpha != pixel.Effect {
+						scale := pixel.Alpha / pixel.Effect
+						sr = clamp01f32(sr * scale)
+						sg = clamp01f32(sg * scale)
+						sb = clamp01f32(sb * scale)
+					}
+					if effAlpha >= 1 && pShape >= 1 {
+						*cur = CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+						continue
+					}
+					bounded := cur.Effect <= cur.Shape && pixel.Effect <= pShape
+					if cur.Alpha <= 0 || effAlpha >= 1 {
+						cur.R, cur.G, cur.B = sr, sg, sb
+						cur.Alpha = min(effAlpha, 1)
+					} else {
+						invA := 1 - effAlpha
+						combined := effAlpha + cur.Alpha*invA
+						invC := 1 / combined
+						wB := invA * cur.Alpha * invC
+						wS := effAlpha * invC
+						cur.R = wB*cur.R + wS*sr
+						cur.G = wB*cur.G + wS*sg
+						cur.B = wB*cur.B + wS*sb
+						cur.Alpha = combined
+					}
+					cur.Effect = effAlpha + cur.Effect*(1-effAlpha)
+					shp := pShape + cur.Shape*(1-pShape)
+					if bounded && cur.Effect > shp {
+						cur.Effect = shp
+					}
+					cur.Shape = shp
+				}
+				continue
+			}
+			for i := rowStart; i < rowEnd; i++ {
+				pixel := &result[i]
+				if pixel.Effect == 0 && pixel.Shape == 0 {
+					continue
+				}
+				alpha := opacity * mask[i]
+				pShape := pixel.Shape
+				if alphaIsShape {
+					pShape *= alpha
+				}
+				cur := &pixels[i]
+				effAlpha := pixel.Effect * alpha
+				if effAlpha <= 0 {
+					if pShape > 0 {
+						cur.Shape = cur.Shape + pShape*(1-cur.Shape)
+					}
+					continue
+				}
+				sr, sg, sb := pixel.R, pixel.G, pixel.B
+				if pixel.Alpha != pixel.Effect {
+					scale := pixel.Alpha / pixel.Effect
+					sr = clamp01f32(sr * scale)
+					sg = clamp01f32(sg * scale)
+					sb = clamp01f32(sb * scale)
+				}
+				bounded := cur.Effect <= cur.Shape && pixel.Effect <= pShape
+				if cur.Alpha <= 0 || effAlpha >= 1 {
+					cur.R, cur.G, cur.B = sr, sg, sb
+					cur.Alpha = min(effAlpha, 1)
+				} else {
+					invA := 1 - effAlpha
+					combined := effAlpha + cur.Alpha*invA
+					invC := 1 / combined
+					wB := invA * cur.Alpha * invC
+					wS := effAlpha * invC
+					cur.R = wB*cur.R + wS*sr
+					cur.G = wB*cur.G + wS*sg
+					cur.B = wB*cur.B + wS*sb
+					cur.Alpha = combined
+				}
+				cur.Effect = effAlpha + cur.Effect*(1-effAlpha)
+				shp := pShape + cur.Shape*(1-pShape)
+				if bounded && cur.Effect > shp {
+					cur.Effect = shp
+				}
+				cur.Shape = shp
+			}
+		}
+		return nil
+	}
+	if normal && initial != nil {
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			if y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			rowStart, rowEnd := y*stride+region.Min.X, y*stride+region.Max.X
+			if mask == nil {
+				for i := rowStart; i < rowEnd; i++ {
+					pixel := &result[i]
+					if pixel.Effect == 0 && pixel.Shape == 0 {
+						continue
+					}
+					pShape := pixel.Shape
+					if alphaIsShape {
+						pShape *= opacity
+					}
+					cur := &pixels[i]
+					effAlpha := pixel.Effect * opacity
+					if effAlpha <= 0 {
+						if pShape > 0 {
+							cur.Shape = cur.Shape + pShape*(1-cur.Shape)
+						}
+						continue
+					}
+					init := &initial[i]
+					var sr, sg, sb float32
+					if (init.Alpha == 0 || pixel.Effect >= 1) && pixel.Alpha == pixel.Effect {
+						sr, sg, sb = pixel.R, pixel.G, pixel.B
+					} else {
+						invEff := 1 - pixel.Effect
+						invE := 1 / pixel.Effect
+						sr = clamp01f32((pixel.R*pixel.Alpha - init.R*init.Alpha*invEff) * invE)
+						sg = clamp01f32((pixel.G*pixel.Alpha - init.G*init.Alpha*invEff) * invE)
+						sb = clamp01f32((pixel.B*pixel.Alpha - init.B*init.Alpha*invEff) * invE)
+					}
+					if effAlpha >= 1 && pShape >= 1 {
+						*cur = CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+						continue
+					}
+					bounded := cur.Effect <= cur.Shape && pixel.Effect <= pShape
+					if cur.Alpha <= 0 || effAlpha >= 1 {
+						cur.R, cur.G, cur.B = sr, sg, sb
+						cur.Alpha = min(effAlpha, 1)
+					} else {
+						invA := 1 - effAlpha
+						combined := effAlpha + cur.Alpha*invA
+						invC := 1 / combined
+						wB := invA * cur.Alpha * invC
+						wS := effAlpha * invC
+						cur.R = wB*cur.R + wS*sr
+						cur.G = wB*cur.G + wS*sg
+						cur.B = wB*cur.B + wS*sb
+						cur.Alpha = combined
+					}
+					cur.Effect = effAlpha + cur.Effect*(1-effAlpha)
+					shp := pShape + cur.Shape*(1-pShape)
+					if bounded && cur.Effect > shp {
+						cur.Effect = shp
+					}
+					cur.Shape = shp
+				}
+				continue
+			}
+			for i := rowStart; i < rowEnd; i++ {
+				pixel := &result[i]
+				if pixel.Effect == 0 && pixel.Shape == 0 {
+					continue
+				}
+				alpha := opacity * mask[i]
+				pShape := pixel.Shape
+				if alphaIsShape {
+					pShape *= alpha
+				}
+				cur := &pixels[i]
+				effAlpha := pixel.Effect * alpha
+				if effAlpha <= 0 {
+					if pShape > 0 {
+						cur.Shape = cur.Shape + pShape*(1-cur.Shape)
+					}
+					continue
+				}
+				init := &initial[i]
+				var sr, sg, sb float32
+				if (init.Alpha == 0 || pixel.Effect >= 1) && pixel.Alpha == pixel.Effect {
+					sr, sg, sb = pixel.R, pixel.G, pixel.B
+				} else {
+					invEff := 1 - pixel.Effect
+					invE := 1 / pixel.Effect
+					sr = clamp01f32((pixel.R*pixel.Alpha - init.R*init.Alpha*invEff) * invE)
+					sg = clamp01f32((pixel.G*pixel.Alpha - init.G*init.Alpha*invEff) * invE)
+					sb = clamp01f32((pixel.B*pixel.Alpha - init.B*init.Alpha*invEff) * invE)
+				}
+				bounded := cur.Effect <= cur.Shape && pixel.Effect <= pShape
+				if cur.Alpha <= 0 || effAlpha >= 1 {
+					cur.R, cur.G, cur.B = sr, sg, sb
+					cur.Alpha = min(effAlpha, 1)
+				} else {
+					invA := 1 - effAlpha
+					combined := effAlpha + cur.Alpha*invA
+					invC := 1 / combined
+					wB := invA * cur.Alpha * invC
+					wS := effAlpha * invC
+					cur.R = wB*cur.R + wS*sr
+					cur.G = wB*cur.G + wS*sg
+					cur.B = wB*cur.B + wS*sb
+					cur.Alpha = combined
+				}
+				cur.Effect = effAlpha + cur.Effect*(1-effAlpha)
+				shp := pShape + cur.Shape*(1-pShape)
+				if bounded && cur.Effect > shp {
+					cur.Effect = shp
+				}
+				cur.Shape = shp
+			}
+		}
+		return nil
+	}
 	var zero CompositePixel32
 	for y := region.Min.Y; y < region.Max.Y; y++ {
 		if y&15 == 0 {
@@ -899,26 +1361,32 @@ func CompositeGroupRegion32(ctx context.Context, pixels, initial, result []Compo
 		}
 		rowStart, rowEnd := y*stride+region.Min.X, y*stride+region.Max.X
 		for i := rowStart; i < rowEnd; i++ {
+			pixel := &result[i]
+			if pixel.Effect == 0 && pixel.Shape == 0 {
+				continue
+			}
 			alpha := opacity
 			if mask != nil {
-				alpha *= float32(mask[i])
+				alpha *= mask[i]
 			}
-			pixel := &result[i]
+			pShape := pixel.Shape
+			if alphaIsShape {
+				pShape *= alpha
+			}
 			cur := &pixels[i]
+			effAlpha := pixel.Effect * alpha
+			if effAlpha <= 0 {
+				if pShape > 0 {
+					cur.Shape = cur.Shape + pShape*(1-cur.Shape)
+				}
+				continue
+			}
 			init := &zero
 			if initial != nil {
 				init = &initial[i]
 			}
-			if pixel.Effect == 0 && pixel.Shape == 0 && pixel.Alpha == 0 && init.Alpha == 0 {
-				continue
-			}
-			effAlpha := pixel.Effect * alpha
-			if effAlpha <= 0 {
-				cur.Shape = clamp01f32(cur.Shape + pixel.Shape*(1-cur.Shape))
-				continue
-			}
 			var sr, sg, sb float32
-			if init.Alpha == 0 && pixel.Alpha == pixel.Effect {
+			if (init.Alpha == 0 || pixel.Effect >= 1) && pixel.Alpha == pixel.Effect {
 				sr, sg, sb = pixel.R, pixel.G, pixel.B
 			} else {
 				invEff := 1 - pixel.Effect
@@ -927,29 +1395,11 @@ func CompositeGroupRegion32(ctx context.Context, pixels, initial, result []Compo
 				sg = clamp01f32((pixel.G*pixel.Alpha - init.G*init.Alpha*invEff) * invE)
 				sb = clamp01f32((pixel.B*pixel.Alpha - init.B*init.Alpha*invEff) * invE)
 			}
-			bounded := cur.Effect <= cur.Shape && pixel.Effect <= pixel.Shape
-			if normal {
-				if cur.Alpha <= 0 || effAlpha >= 1 {
-					cur.R, cur.G, cur.B = sr, sg, sb
-					cur.Alpha = clamp01f32(effAlpha)
-				} else {
-					invA := 1 - effAlpha
-					combined := effAlpha + cur.Alpha*invA
-					invC := 1 / combined
-					wB := invA * cur.Alpha * invC
-					wS := effAlpha * invC
-					cur.R = clamp01f32(wB*cur.R + wS*sr)
-					cur.G = clamp01f32(wB*cur.G + wS*sg)
-					cur.B = clamp01f32(wB*cur.B + wS*sb)
-					cur.Alpha = clamp01f32(combined)
-				}
-				cur.Effect = clamp01f32(effAlpha + cur.Effect*(1-effAlpha))
-			} else {
-				if err := CompositeOver32(cur, sr, sg, sb, effAlpha, space, mode); err != nil {
-					return err
-				}
+			bounded := cur.Effect <= cur.Shape && pixel.Effect <= pShape
+			if err := CompositeOver32WithMode(cur, sr, sg, sb, effAlpha, space, mode, code); err != nil {
+				return err
 			}
-			shp := clamp01f32(pixel.Shape + cur.Shape*(1-pixel.Shape))
+			shp := pShape + cur.Shape*(1-pShape)
 			if bounded && cur.Effect > shp {
 				cur.Effect = shp
 			}
@@ -962,31 +1412,72 @@ func CompositeGroupRegion32(ctx context.Context, pixels, initial, result []Compo
 // CompositeWriteTileOutput32 将单精度sRGB或DeviceGray合成块直接量化写入NRGBA输出图像
 // 入参: pixels 单精度块像素, output 目标NRGBA图像, x 块左偏移, y 块上偏移, width 块宽, height 块高, gray 是否单通道灰度, flatten 是否平铺白底
 func CompositeWriteTileOutput32(pixels []CompositePixel32, output *image.NRGBA, x, y, width, height int, gray, flatten bool) {
+	if width <= 0 || height <= 0 {
+		return
+	}
+	if !gray && !flatten {
+		for ry := range height {
+			srcRow := pixels[ry*width : (ry+1)*width]
+			pixRow := output.Pix[(y+ry)*output.Stride+x*4 : (y+ry)*output.Stride+(x+width)*4]
+			for rx := range width {
+				p := &srcRow[rx]
+				if p.Effect == 0 {
+					continue
+				}
+				r := uint32(min(max(p.R, 0), 1)*255 + 0.5)
+				g := uint32(min(max(p.G, 0), 1)*255 + 0.5)
+				b := uint32(min(max(p.B, 0), 1)*255 + 0.5)
+				a := uint32(min(max(p.Alpha, 0), 1)*255 + 0.5)
+				binary.LittleEndian.PutUint32(pixRow[rx*4:], r|g<<8|b<<16|a<<24)
+			}
+		}
+		return
+	}
+	if !gray && flatten {
+		for ry := range height {
+			srcRow := pixels[ry*width : (ry+1)*width]
+			pixRow := output.Pix[(y+ry)*output.Stride+x*4 : (y+ry)*output.Stride+(x+width)*4]
+			for rx := range width {
+				p := &srcRow[rx]
+				if p.Effect == 0 {
+					continue
+				}
+				a := p.Alpha
+				var r, g, b uint32
+				if a >= 1 {
+					r = uint32(min(max(p.R, 0), 1)*255 + 0.5)
+					g = uint32(min(max(p.G, 0), 1)*255 + 0.5)
+					b = uint32(min(max(p.B, 0), 1)*255 + 0.5)
+				} else {
+					invA := 1 - a
+					r = uint32(min(max(a*p.R+invA, 0), 1)*255 + 0.5)
+					g = uint32(min(max(a*p.G+invA, 0), 1)*255 + 0.5)
+					b = uint32(min(max(a*p.B+invA, 0), 1)*255 + 0.5)
+				}
+				binary.LittleEndian.PutUint32(pixRow[rx*4:], r|g<<8|b<<16|0xff000000)
+			}
+		}
+		return
+	}
 	for ry := range height {
-		rowStart := ry * width
-		pixRow := output.Pix[(y+ry)*output.Stride+x*4:]
+		srcRow := pixels[ry*width : (ry+1)*width]
+		pixRow := output.Pix[(y+ry)*output.Stride+x*4 : (y+ry)*output.Stride+(x+width)*4]
 		for rx := range width {
-			p := pixels[rowStart+rx]
+			p := &srcRow[rx]
 			if p.Effect == 0 {
 				continue
 			}
-			r, g, b := p.R, p.G, p.B
-			if gray {
-				g, b = r, r
-			}
+			v := p.R
 			a := p.Alpha
 			if flatten {
-				invA := 1 - a
-				r = a*r + invA
-				g = a*g + invA
-				b = a*b + invA
+				if a < 1 {
+					v = a*v + (1 - a)
+				}
 				a = 1
 			}
-			off := rx * 4
-			pixRow[off] = uint8(clamp01f32(r)*255 + 0.5)
-			pixRow[off+1] = uint8(clamp01f32(g)*255 + 0.5)
-			pixRow[off+2] = uint8(clamp01f32(b)*255 + 0.5)
-			pixRow[off+3] = uint8(clamp01f32(a)*255 + 0.5)
+			g := uint32(min(max(v, 0), 1)*255 + 0.5)
+			aa := uint32(min(max(a, 0), 1)*255 + 0.5)
+			binary.LittleEndian.PutUint32(pixRow[rx*4:], g|g<<8|g<<16|aa<<24)
 		}
 	}
 }
@@ -1011,7 +1502,7 @@ func PaintChannels(values [4]float64, compatible bool, marked *[4]bool) [4]bool 
 // 入参: paint PDF颜色与不透明度
 // 返回: bool 是否为不透明全黑CMYK颜色
 func OpaqueBlack(paint pdfgo.Paint) bool {
-	return paint.Alpha == 1 && paint.CMYK != nil && paint.CMYK[3] == 1
+	return paint.Alpha == 1 && paint.HasCMYK && paint.CMYK[3] == 1
 }
 
 // OverprintNeedsSeparation 判断彩色CMYK套印是否依赖分色输出
@@ -1019,7 +1510,7 @@ func OpaqueBlack(paint pdfgo.Paint) bool {
 // 返回: bool 是否需要保留分色语义
 func OverprintNeedsSeparation(paint pdfgo.Paint) bool {
 	_, process := paint.Process.CMYKMask()
-	return (paint.CMYK != nil || process) && !OpaqueBlack(paint)
+	return (paint.HasCMYK || process) && !OpaqueBlack(paint)
 }
 
 // Resolve 在页面内复用输出设备的有效函数，不修改原始图形状态

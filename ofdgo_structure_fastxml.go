@@ -1639,7 +1639,7 @@ func (s *structureXMLScanner) consumeEndTag(expected []byte) bool {
 		s.err = fmt.Errorf("XML syntax error: unclosed end tag")
 		return false
 	}
-	raw := bytes.TrimRight(d[p:p+gt], " \t\r\n")
+	raw := trimRightASCIIWhitespace(d[p : p+gt])
 	if !bytes.Equal(raw, expected) {
 		s.err = fmt.Errorf("XML syntax error: end tag </%s> does not match <%s>", raw, expected)
 		return false

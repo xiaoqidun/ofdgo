@@ -676,7 +676,7 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 					case paint.Mesh != nil:
 						source = paint.Mesh.Space
 					}
-					if source != nil && source.Model == "DeviceRGB" && source.Device() || source == nil && paint.CMYK == nil && paint.SourceSpace != "DeviceGray" {
+					if source != nil && source.Model == "DeviceRGB" && source.Device() || source == nil && !paint.HasCMYK && paint.SourceSpace != "DeviceGray" {
 						return false, nil
 					}
 				}
@@ -696,7 +696,7 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 		if srgbOpaque, srgbErr := p.opaque(node, srgb); srgbErr != nil {
 			return false, srgbErr
 		} else if srgbOpaque {
-			if hasOP, opErr := p.processOverprint([]pdfCompositeNode{node}); opErr != nil {
+			if hasOP, opErr := p.processOverprintNode(&node); opErr != nil {
 				return false, opErr
 			} else if !hasOP {
 				opaque = true
@@ -725,12 +725,22 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 	if node.image != nil && !node.image.Image.ImageMask {
 		return true, nil
 	}
-	style, fill, stroke := node.style()
-	for i, paint := range []pdfgo.Paint{style.Fill, style.Stroke} {
-		if i == 0 && !fill || i == 1 && !stroke || paint.Tiling == nil {
-			continue
+	style, fill, stroke := node.stylePtr()
+	if fill && style.Fill.Tiling != nil {
+		pattern, err := p.compositePattern(style.Fill)
+		if err != nil {
+			return false, err
 		}
-		pattern, err := p.compositePattern(paint)
+		for _, child := range pattern.nodes {
+			direct, err := pattern.local.directCompositeNode(child, space)
+			p.mergeReferences(&pattern.local)
+			if err != nil || !direct {
+				return direct, err
+			}
+		}
+	}
+	if stroke && style.Stroke.Tiling != nil {
+		pattern, err := p.compositePattern(style.Stroke)
 		if err != nil {
 			return false, err
 		}
@@ -749,58 +759,71 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 // 入参: nodes 原始图元
 // 返回: bool 是否需要四色混合, error 图像或图案解析错误
 func (p *pdfImporter) processOverprint(nodes []pdfCompositeNode) (bool, error) {
-	for _, node := range nodes {
-		if node.group != nil {
-			if found, err := p.processOverprint(node.children); err != nil || found {
+	for i := range nodes {
+		if found, err := p.processOverprintNode(&nodes[i]); err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
+}
+
+// processOverprintNode 按指针递归检查单个图元或透明组是否需要设备四色套印，避免Style值拷贝
+// 入参: node 原始图元指针
+// 返回: bool 是否需要四色混合, error 图像或图案解析错误
+func (p *pdfImporter) processOverprintNode(node *pdfCompositeNode) (bool, error) {
+	if node.group != nil {
+		return p.processOverprint(node.children)
+	}
+	style, fill, stroke := node.stylePtr()
+	if node.image != nil && style.FillOverprint {
+		if _, found, err := codecpdf.ImageProcessColorants(node.image.Image); err != nil || found {
+			return found, err
+		}
+	}
+	if node.image != nil && !node.image.Image.ImageMask {
+		return false, nil
+	}
+	if fill && style.FillOverprint && codecpdf.OverprintNeedsSeparation(style.Fill) || stroke && style.StrokeOverprint && codecpdf.OverprintNeedsSeparation(style.Stroke) {
+		return true, nil
+	}
+	if style.Transfer != nil || style.Halftone != nil {
+		if fill && style.FillOverprint && style.Fill.HasCMYK || stroke && style.StrokeOverprint && style.Stroke.HasCMYK {
+			transfer, err := p.resolveTransfer(*style, "DeviceCMYK")
+			if err != nil || transfer != nil {
+				return transfer != nil, err
+			}
+		}
+	}
+	for i := range 2 {
+		var paint pdfgo.Paint
+		var active, overprint bool
+		if i == 0 {
+			paint, active, overprint = style.Fill, fill, style.FillOverprint
+		} else {
+			paint, active, overprint = style.Stroke, stroke, style.StrokeOverprint
+		}
+		if active && overprint {
+			if native := codecpdf.PrepareShadingColorants(paint, &pdfgo.ColorSpace{Model: "DeviceCMYK"}, false); native != nil {
+				return true, nil
+			}
+			native, _, err := codecpdf.NativePaint(paint, &pdfgo.ColorSpace{Model: "DeviceCMYK"}, style.RenderingIntent)
+			if err != nil {
+				return false, err
+			}
+			if native != nil && (!codecpdf.OpaqueBlack(*native) || !codecpdf.OpaqueBlack(paint)) {
+				return true, nil
+			}
+		}
+		if paint.Shading != nil && active {
+			subNodes, err := p.compositeShadingPattern(paint.Shading)
+			if err != nil {
+				return false, err
+			}
+			if found, err := p.processOverprint(subNodes); err != nil || found {
 				return found, err
 			}
-			continue
 		}
-		style, fill, stroke := node.style()
-		if node.image != nil && style.FillOverprint {
-			if _, found, err := codecpdf.ImageProcessColorants(node.image.Image); err != nil || found {
-				return found, err
-			}
-		}
-		if node.image != nil && !node.image.Image.ImageMask {
-			continue
-		}
-		if fill && style.FillOverprint && codecpdf.OverprintNeedsSeparation(style.Fill) || stroke && style.StrokeOverprint && codecpdf.OverprintNeedsSeparation(style.Stroke) {
-			return true, nil
-		}
-		if style.Transfer != nil || style.Halftone != nil {
-			if fill && style.FillOverprint && style.Fill.CMYK != nil || stroke && style.StrokeOverprint && style.Stroke.CMYK != nil {
-				transfer, err := p.resolveTransfer(style, "DeviceCMYK")
-				if err != nil || transfer != nil {
-					return transfer != nil, err
-				}
-			}
-		}
-		for i, paint := range []pdfgo.Paint{style.Fill, style.Stroke} {
-			if i == 0 && fill && style.FillOverprint || i == 1 && stroke && style.StrokeOverprint {
-				if native := codecpdf.PrepareShadingColorants(paint, &pdfgo.ColorSpace{Model: "DeviceCMYK"}, false); native != nil {
-					return true, nil
-				}
-				native, _, err := codecpdf.NativePaint(paint, &pdfgo.ColorSpace{Model: "DeviceCMYK"}, style.RenderingIntent)
-				if err != nil {
-					return false, err
-				}
-				if native != nil && (!codecpdf.OpaqueBlack(*native) || !codecpdf.OpaqueBlack(paint)) {
-					return true, nil
-				}
-			}
-			if paint.Shading != nil && (i == 0 && fill || i == 1 && stroke) {
-				nodes, err := p.compositeShadingPattern(paint.Shading)
-				if err != nil {
-					return false, err
-				}
-				if found, err := p.processOverprint(nodes); err != nil || found {
-					return found, err
-				}
-			}
-			if i == 0 && !fill || i == 1 && !stroke || paint.Tiling == nil {
-				continue
-			}
+		if paint.Tiling != nil && active {
 			pattern, err := p.compositePattern(paint)
 			if err != nil {
 				return false, err
@@ -829,18 +852,28 @@ func (p *pdfImporter) resolveTransfer(style pdfgo.Style, model pdfgo.Name) (*pdf
 // 入参: nodes 原始图元及透明组, model 原生设备颜色空间
 // 返回: bool 是否存在非恒等函数, error 网屏函数错误
 func (p *pdfImporter) compositeHasTransfer(nodes []pdfCompositeNode, model pdfgo.Name) (bool, error) {
-	for _, node := range nodes {
-		if node.group != nil {
-			if found, err := p.compositeHasTransfer(node.children, model); err != nil || found {
-				return found, err
-			}
-		} else {
-			style, _, _ := node.style()
-			transfer, err := p.resolveTransfer(style, model)
-			if err != nil || transfer != nil {
-				return transfer != nil, err
-			}
+	for i := range nodes {
+		if found, err := p.compositeHasTransferNode(&nodes[i], model); err != nil || found {
+			return found, err
 		}
+	}
+	return false, nil
+}
+
+// compositeHasTransferNode 按指针递归检查单个节点是否存在非恒等设备传递函数，避免切片分配与Style值拷贝
+// 入参: node 原始图元或透明组指针, model 原生设备颜色空间
+// 返回: bool 是否存在非恒等函数, error 网屏函数错误
+func (p *pdfImporter) compositeHasTransferNode(node *pdfCompositeNode, model pdfgo.Name) (bool, error) {
+	if node.group != nil {
+		return p.compositeHasTransfer(node.children, model)
+	}
+	style, _, _ := node.stylePtr()
+	if style.Halftone == nil && style.Transfer == nil {
+		return false, nil
+	}
+	transfer, err := p.resolveTransfer(*style, model)
+	if err != nil || transfer != nil {
+		return transfer != nil, err
 	}
 	return false, nil
 }
@@ -1123,7 +1156,7 @@ func (p *pdfImporter) shadingSources(pattern *pdfgo.ShadingPattern, node pdfComp
 		style := child.path.Style
 		style.LineWidth, style.Cap, style.Join, style.MiterLimit = outer.LineWidth, outer.Cap, outer.Join, outer.MiterLimit
 		style.Dash, style.DashPhase, style.StrokeAdjust = outer.Dash, outer.DashPhase, outer.StrokeAdjust
-		style.Clips = append(append([]pdfgo.Path(nil), outer.Clips...), style.Clips...)
+		style.Clips = pdfAppendClipChain(outer.Clips, style.Clips)
 		style.Stroke, style.StrokeOverprint = style.Fill, style.FillOverprint
 		source := node
 		if node.path != nil {

@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -90,16 +91,18 @@ type fileHolder struct {
 
 // fileStore 管理窗口范围内的文件授权和临时数据
 type fileStore struct {
-	mu        sync.Mutex
-	entries   map[string]*fileEntry
-	fontFiles map[string]fontFileMeta
-	pathIndex map[string]string
-	children  map[string]map[string]struct{}
-	holders   map[string]*fileHolder
-	writers   map[string]*fileWriter
-	temporary string
-	lockFile  *os.File
-	closed    bool
+	mu            sync.Mutex
+	entries       map[string]*fileEntry
+	fontFiles     map[string]fontFileMeta
+	pathIndex     map[string]string
+	children      map[string]map[string]struct{}
+	holders       map[string]*fileHolder
+	writers       map[string]*fileWriter
+	temporary     string
+	lockFile      *os.File
+	cleanupCancel context.CancelFunc
+	cleanupDone   chan struct{}
+	closed        bool
 }
 
 // fileWriter 在同目录临时文件中保存输出
@@ -137,16 +140,31 @@ func newFileStore() (*fileStore, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	cleanupStaleTempDirs(filepath.Dir(dir), dir, time.Now(), staleTempDirAge)
-	return &fileStore{entries: make(map[string]*fileEntry), fontFiles: make(map[string]fontFileMeta), pathIndex: make(map[string]string), children: make(map[string]map[string]struct{}), holders: make(map[string]*fileHolder), writers: make(map[string]*fileWriter), temporary: dir, lockFile: lock}, nil
+	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		cleanupStaleTempDirsContext(cleanupCtx, filepath.Dir(dir), dir, time.Now(), staleTempDirAge)
+	}()
+	return &fileStore{entries: make(map[string]*fileEntry), fontFiles: make(map[string]fontFileMeta), pathIndex: make(map[string]string), children: make(map[string]map[string]struct{}), holders: make(map[string]*fileHolder), writers: make(map[string]*fileWriter), temporary: dir, lockFile: lock, cleanupCancel: cleanupCancel, cleanupDone: cleanupDone}, nil
 }
 
 // dirLatestModTime 递归统计目录自身及全部子项的最新修改时间
 // 入参: root 目标目录路径
 // 返回: time.Time 最新修改时间, error 遍历或读取元信息错误
 func dirLatestModTime(root string) (time.Time, error) {
+	return dirLatestModTimeContext(context.Background(), root)
+}
+
+// dirLatestModTimeContext 递归统计目录自身及全部子项的最新修改时间并响应Context取消
+// 入参: ctx 取消Context, root 目标目录路径
+// 返回: time.Time 最新修改时间, error 遍历或取消错误
+func dirLatestModTimeContext(ctx context.Context, root string) (time.Time, error) {
 	var latest time.Time
 	err := filepath.WalkDir(root, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -165,12 +183,24 @@ func dirLatestModTime(root string) (time.Time, error) {
 // cleanupStaleTempDirs 清理临时根目录下超过保留期且无存活进程占用的旧ofdgo-webview临时目录
 // 入参: root 临时根目录, currentDir 当前进程临时目录, now 当前时间, maxAge 过期时长阈值
 func cleanupStaleTempDirs(root, currentDir string, now time.Time, maxAge time.Duration) {
+	cleanupStaleTempDirsContext(context.Background(), root, currentDir, now, maxAge)
+}
+
+// cleanupStaleTempDirsContext 清理临时根目录下超过保留期且无存活进程占用的旧ofdgo-webview临时目录并响应取消
+// 入参: ctx 取消Context, root 临时根目录, currentDir 当前进程临时目录, now 当前时间, maxAge 过期时长阈值
+func cleanupStaleTempDirsContext(ctx context.Context, root, currentDir string, now time.Time, maxAge time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
 	}
 	currentKey := normalizePath(currentDir)
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		if !entry.IsDir() {
 			continue
 		}
@@ -182,9 +212,12 @@ func cleanupStaleTempDirs(root, currentDir string, now time.Time, maxAge time.Du
 		if normalizePath(fullPath) == currentKey {
 			continue
 		}
-		latest, err := dirLatestModTime(fullPath)
+		latest, err := dirLatestModTimeContext(ctx, fullPath)
 		if err != nil || latest.IsZero() || now.Sub(latest) < maxAge {
 			continue
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		lock, err := lockTempDir(fullPath)
 		if err != nil {
@@ -1776,7 +1809,7 @@ func (s *fileStore) remove(id, name string, recursive bool) error {
 	return err
 }
 
-// serve 提供窗口内资源，不建立网络监听器
+// serve 提供窗口内资源，无范围请求时通过guigo.ServeStream零拷贝免落盘直通，不建立网络监听器
 // 入参: w 响应写入器, r 资源请求
 func (s *fileStore) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -1799,9 +1832,23 @@ func (s *fileStore) serve(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	defer release()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeContent(w, r, name, time.Time{}, io.NewSectionReader(reader, 0, size))
+	w.Header().Set("Accept-Ranges", "bytes")
+	if r.Header.Get("Range") != "" || hasConditionalHeaders(r) {
+		defer release()
+		http.ServeContent(w, r, name, time.Time{}, io.NewSectionReader(reader, 0, size))
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if r.Method == http.MethodHead {
+		release()
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_ = guigo.ServeStream(w, http.StatusOK, newCallbackReadSeekCloser(io.NewSectionReader(reader, 0, size), func() error {
+		release()
+		return nil
+	}))
 }
 
 // close 强制释放全部残留只读句柄、授权文件、打包槽位与未提交输出并清理临时目录
@@ -1866,8 +1913,18 @@ func (s *fileStore) close() error {
 	}
 	tempDir := s.temporary
 	lockFile := s.lockFile
+	cleanupCancel := s.cleanupCancel
+	cleanupDone := s.cleanupDone
 	s.lockFile = nil
+	s.cleanupCancel = nil
+	s.cleanupDone = nil
 	s.mu.Unlock()
+	if cleanupCancel != nil {
+		cleanupCancel()
+	}
+	if cleanupDone != nil {
+		<-cleanupDone
+	}
 	var err error
 	for _, writer := range writers {
 		err = errors.Join(err, writer.Abort())

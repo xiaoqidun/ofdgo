@@ -38,8 +38,12 @@ const (
 	maxExportImageBuffer       uint64 = 256 << 20
 )
 
-// pdfImageZlibPools 按zlib压缩级别复用预测器流式压缩写入器
-var pdfImageZlibPools [12]sync.Pool
+// pdfImageZlibPools与pdfPNGZlibReaderPool复用图像压缩与PNG RGBA流式解压器
+var (
+	pdfImageZlibPools    [12]sync.Pool
+	pdfPNGZlibReaderPool sync.Pool
+	pdfEmptyZlibStream   = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+)
 
 // EncodedImageStream 保存已编码待流式写出的PDF图像及可选软蒙版数据
 type EncodedImageStream struct {
@@ -71,6 +75,13 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 	bpc := raw.BitsPerComponent
 	colorSpace := raw.ColorSpace
 	filter := raw.Filter
+	if filter == "PNGRGBA" {
+		level := zlib.DefaultCompression
+		if compression.Mode != pdfgo.CompressionUnchanged {
+			level = zlib.BestCompression
+		}
+		return encodeRawRGBAPNGStreaming(ctx, data, width, height, level, raw.Interpolate)
+	}
 	if filter == "DCTDecode" && compression.Mode != pdfgo.CompressionUnchanged {
 		if compression.Mode == pdfgo.CompressionLossless {
 			if optimized, err := pdfgo.OptimizeJPEG(ctx, data); err == nil && len(optimized) < len(data) {
@@ -1577,6 +1588,220 @@ func releaseImageZlibWriter(zw *zlib.Writer, slot int) {
 	}
 	zw.Reset(io.Discard)
 	pdfImageZlibPools[slot].Put(zw)
+}
+
+// acquirePNGStreamZlibReader 借用并重置用于PNG RGBA流式分流的zlib解压器
+// 入参: src 源读取器
+// 返回: io.ReadCloser 解压器, error 流头错误
+func acquirePNGStreamZlibReader(src io.Reader) (io.ReadCloser, error) {
+	if v := pdfPNGZlibReaderPool.Get(); v != nil {
+		zr := v.(io.ReadCloser)
+		if err := zr.(zlib.Resetter).Reset(src, nil); err != nil {
+			_ = zr.(zlib.Resetter).Reset(bytes.NewReader(pdfEmptyZlibStream), nil)
+			pdfPNGZlibReaderPool.Put(zr)
+			return nil, err
+		}
+		return zr, nil
+	}
+	return zlib.NewReader(src)
+}
+
+// releasePNGStreamZlibReader 解除源引用并将zlib解压器归还对象池
+// 入参: zr 解压器
+func releasePNGStreamZlibReader(zr io.ReadCloser) {
+	if zr == nil {
+		return
+	}
+	if zr.(zlib.Resetter).Reset(bytes.NewReader(pdfEmptyZlibStream), nil) == nil {
+		pdfPNGZlibReaderPool.Put(zr)
+	}
+}
+
+// pngStreamPaeth 按RFC 2083计算Paeth滤波预测字节
+// 入参: a 左邻, b 上邻, c 左上邻
+// 返回: byte 预测字节
+func pngStreamPaeth(a, b, c byte) byte {
+	pa := int(b) - int(c)
+	pb := int(a) - int(c)
+	pc := pa + pb
+	if pa < 0 {
+		pa = -pa
+	}
+	if pb < 0 {
+		pb = -pb
+	}
+	if pc < 0 {
+		pc = -pc
+	}
+	if pa <= pb && pa <= pc {
+		return a
+	}
+	if pb <= pc {
+		return b
+	}
+	return c
+}
+
+// encodeRawRGBAPNGStreaming 单遍解压8位RGBA PNG的IDAT载荷并直接行级分流压缩为PDF RGB流与可选8位SMask，零整图NRGBA分配
+// 入参: ctx 取消Context, idat 合并IDAT载荷, w 图像宽, h 图像高, level zlib级别, interpolate 可选插值开关
+// 返回: EncodedImageStream 编码结果, error 解码、压缩或取消错误
+func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int, interpolate *bool) (EncodedImageStream, error) {
+	if _, err := checkedSampleBytes(w, h, 4); err != nil {
+		return EncodedImageStream{}, err
+	}
+	zr, err := acquirePNGStreamZlibReader(bytes.NewReader(idat))
+	if err != nil {
+		return EncodedImageStream{}, err
+	}
+	defer releasePNGStreamZlibReader(zr)
+	n := w * h
+	rgbUseUp := h > 1 && n*3 >= 64
+	alphaUseUp := h > 1 && n >= 64
+	var rgbBuf, alphaBuf bytes.Buffer
+	rgbBuf.Grow(min(max(256, len(idat)), 4<<20))
+	alphaBuf.Grow(min(max(256, len(idat)/3), 2<<20))
+	rgbZW, rgbSlot, err := acquireImageZlibWriter(&rgbBuf, level)
+	if err != nil {
+		return EncodedImageStream{}, err
+	}
+	defer func() {
+		if rgbZW != nil {
+			_ = rgbZW.Close()
+		}
+	}()
+	alphaZW, alphaSlot, err := acquireImageZlibWriter(&alphaBuf, level)
+	if err != nil {
+		return EncodedImageStream{}, err
+	}
+	defer func() {
+		if alphaZW != nil {
+			_ = alphaZW.Close()
+		}
+	}()
+	rowBytes := w * 4
+	rawRow := make([]byte, 1+rowBytes)
+	curRGBA := make([]byte, rowBytes)
+	prevRGBA := make([]byte, rowBytes)
+	rgbCur := make([]byte, w*3)
+	aCur := make([]byte, w)
+	var rgbPrev, rgbEnc, aPrev, aEnc []byte
+	if rgbUseUp {
+		rgbPrev = make([]byte, w*3)
+		rgbEnc = make([]byte, w*3+1)
+	}
+	if alphaUseUp {
+		aPrev = make([]byte, w)
+		aEnc = make([]byte, w+1)
+	}
+	hasAlpha := false
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
+			}
+		}
+		if _, err := io.ReadFull(zr, rawRow); err != nil {
+			return EncodedImageStream{}, err
+		}
+		filter := rawRow[0]
+		src := rawRow[1:]
+		switch filter {
+		case 0:
+			copy(curRGBA, src)
+		case 1:
+			for i := 0; i < 4 && i < rowBytes; i++ {
+				curRGBA[i] = src[i]
+			}
+			for i := 4; i < rowBytes; i++ {
+				curRGBA[i] = src[i] + curRGBA[i-4]
+			}
+		case 2:
+			for i := range rowBytes {
+				curRGBA[i] = src[i] + prevRGBA[i]
+			}
+		case 3:
+			for i := 0; i < 4 && i < rowBytes; i++ {
+				curRGBA[i] = src[i] + (prevRGBA[i] >> 1)
+			}
+			for i := 4; i < rowBytes; i++ {
+				curRGBA[i] = src[i] + byte((int(curRGBA[i-4])+int(prevRGBA[i]))>>1)
+			}
+		case 4:
+			for i := 0; i < 4 && i < rowBytes; i++ {
+				curRGBA[i] = src[i] + pngStreamPaeth(0, prevRGBA[i], 0)
+			}
+			for i := 4; i < rowBytes; i++ {
+				curRGBA[i] = src[i] + pngStreamPaeth(curRGBA[i-4], prevRGBA[i], prevRGBA[i-4])
+			}
+		default:
+			return EncodedImageStream{}, fmt.Errorf("unsupported PNG filter type %d", filter)
+		}
+		for x := range w {
+			si, ri := x*4, x*3
+			a := curRGBA[si+3]
+			aCur[x] = a
+			if a != 255 {
+				hasAlpha = true
+			}
+			if a != 0 {
+				rgbCur[ri], rgbCur[ri+1], rgbCur[ri+2] = curRGBA[si], curRGBA[si+1], curRGBA[si+2]
+			} else {
+				rgbCur[ri], rgbCur[ri+1], rgbCur[ri+2] = 0, 0, 0
+			}
+		}
+		var rPrev, alPrev []byte
+		if y > 0 {
+			rPrev = rgbPrev
+			alPrev = aPrev
+		}
+		if err := writeStreamRow(rgbZW, rgbCur, rPrev, rgbEnc, rgbUseUp); err != nil {
+			return EncodedImageStream{}, err
+		}
+		if err := writeStreamRow(alphaZW, aCur, alPrev, aEnc, alphaUseUp); err != nil {
+			return EncodedImageStream{}, err
+		}
+		prevRGBA, curRGBA = curRGBA, prevRGBA
+		if rgbUseUp {
+			rgbPrev, rgbCur = rgbCur, rgbPrev
+		}
+		if alphaUseUp {
+			aPrev, aCur = aCur, aPrev
+		}
+	}
+	var extra [1]byte
+	if nr, err := zr.Read(extra[:]); nr != 0 || err != io.EOF {
+		return EncodedImageStream{}, fmt.Errorf("trailing PNG IDAT data")
+	}
+	if err := zr.Close(); err != nil {
+		return EncodedImageStream{}, err
+	}
+	if err := rgbZW.Close(); err != nil {
+		return EncodedImageStream{}, err
+	}
+	releaseImageZlibWriter(rgbZW, rgbSlot)
+	rgbZW = nil
+	if err := alphaZW.Close(); err != nil {
+		return EncodedImageStream{}, err
+	}
+	releaseImageZlibWriter(alphaZW, alphaSlot)
+	alphaZW = nil
+	var rgbParms pdfgo.Dictionary
+	if rgbUseUp {
+		rgbParms = makeUpDecodeParms(w, 3, 8)
+	}
+	res := EncodedImageStream{
+		Dict: makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", rgbParms, interpolate),
+		Data: rgbBuf.Bytes(),
+	}
+	if hasAlpha {
+		var aParms pdfgo.Dictionary
+		if alphaUseUp {
+			aParms = makeUpDecodeParms(w, 1, 8)
+		}
+		res.SMaskDict = makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", aParms, interpolate)
+		res.SMaskData = alphaBuf.Bytes()
+	}
+	return res, nil
 }
 
 // extractRGBA8Row 将*image.NRGBA或*image.RGBA单行像素分离为非预乘RGB与Alpha行缓冲

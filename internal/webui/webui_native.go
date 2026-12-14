@@ -85,6 +85,11 @@ type NativeCommittedOutput interface {
 	CommittedFile() (map[string]any, error)
 }
 
+// PureJSON 包装不含二进制字节与平台句柄的强类型纯JSON值，供宿主跳过深度反射与递归编码
+type PureJSON struct {
+	Value any
+}
+
 // NativeEngine 保存独立会话，页面渲染可并行，修改等待已开始的只读任务完成
 // Runtime、RenderParallelism及各回调应在首次Call前配置，回调不可重入Call或Close
 // Resolve返回的资源需保持有效直到相应会话关闭，RenderParallelism为零时使用可用处理器数
@@ -220,10 +225,26 @@ type nativeField struct {
 // nativeFields 缓存可直接展开的JSON字段，空值使用标准编码
 var nativeFields sync.Map
 
+// pureJSONTypes 缓存已验证不含二进制字节与平台包装的强类型纯JSON反射类型
+var pureJSONTypes sync.Map
+
 // NewNativeEngine 创建独立业务会话，resolver不接收未经授权的文件路径
 // 入参: resolve 宿主资源解析回调
 // 返回: *NativeEngine 独立原生业务引擎
 func NewNativeEngine(resolve NativeResolver) *NativeEngine { return &NativeEngine{Resolve: resolve} }
+
+// MarshalJSON 直接序列化内部强类型值，遇非有限浮点时自动回退规整副本
+// 返回: []byte JSON字节, error 编码错误
+func (p PureJSON) MarshalJSON() ([]byte, error) {
+	if p.Value == nil {
+		return []byte("null"), nil
+	}
+	data, err := json.Marshal(p.Value)
+	if err == nil {
+		return data, nil
+	}
+	return json.Marshal(sanitizeJSONFloats(p.Value))
+}
 
 // SetFontDirs 设置原生引擎的系统字体扫描目录并同步到当前会话与编辑器
 // 入参: dirs 系统字体目录列表
@@ -279,7 +300,21 @@ func (e *NativeEngine) SetFontDirs(dirs ...string) {
 // 输出目标为nil时导出返回data.blob，批量返回data.files中的name、mime及file字节
 // 批量输出到非nil目标时必须同时提供ReserveOutput和CleanupOutput，避免误清理既有文件
 // 取消为协作式检查，不能抢占宿主阻塞的ReadAt、字体读取或加密库内部计算
-func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit func(any)) (result map[string]any) {
+func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
+	return e.call(ctx, name, args, emit, false)
+}
+
+// CallDirect 执行业务命令并对不含二进制字节的强类型结果以PureJSON直通返回，消除热路径反射装箱
+// 入参: ctx 调用Context, name 命令名, args 参数列表, emit 进度事件回调
+// 返回: map[string]any 命令执行结果
+func (e *NativeEngine) CallDirect(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
+	return e.call(ctx, name, args, emit, true)
+}
+
+// call 执行业务命令并按direct开关选择强类型PureJSON直通或兼容map/slice展开
+// 入参: ctx 调用Context, name 命令名, args 参数列表, emit 进度事件回调, direct 是否启用零反射直通
+// 返回: map[string]any 命令执行结果
+func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit func(any), direct bool) (result map[string]any) {
 	defer scrubNativeCallSecrets(name, args)
 	e.init()
 	if ctx == nil {
@@ -303,7 +338,7 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		if err != nil {
 			return nativeFailure(err)
 		}
-		return map[string]any{"ok": true, "data": nativePlain(pages)}
+		return map[string]any{"ok": true, "data": nativeEncodeValue(pages, direct)}
 	}
 	if name == "ofdgoSVGFontData" {
 		if err := ctx.Err(); err != nil {
@@ -332,10 +367,10 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		return map[string]any{"ok": true, "data": map[string]any{"bytes": data}}
 	}
 	if nativeDetachedCall(name) {
-		return e.runDetachedCall(ctx, name, args, emit)
+		return e.runDetachedCall(ctx, name, args, emit, direct)
 	}
 	if name == "ofdgoSaveSnapshot" {
-		return e.runSaveSnapshot(ctx, args, emit)
+		return e.runSaveSnapshot(ctx, args, emit, direct)
 	}
 	if name == "ofdgoRenderPage" {
 		return e.runConcurrentRender(ctx, args, emit)
@@ -344,23 +379,23 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		return e.runConcurrentPageText(ctx, args, emit)
 	}
 	if name == "ofdgoDocumentInfo" {
-		return e.runDocumentInfo(ctx, args)
+		return e.runDocumentInfo(ctx, args, direct)
 	}
 	if name == "ofdgoLoadSource" {
-		return e.runLoadSource(ctx, emit)
+		return e.runLoadSource(ctx, emit, direct)
 	}
 	if name == "ofdgoMatchFontFiles" {
-		if handled, out := e.tryDispatchMatchFontFiles(ctx, args); handled {
+		if handled, out := e.tryDispatchMatchFontFiles(ctx, args, direct); handled {
 			return out
 		}
 	}
 	if nativeConcurrentPrint(name) {
-		return e.dispatchConcurrentPrint(ctx, name, args, emit)
+		return e.dispatchConcurrentPrint(ctx, name, args, emit, direct)
 	}
 	if nativeConcurrentExport(name) {
-		return e.dispatchConcurrentExport(ctx, name, args, emit)
+		return e.dispatchConcurrentExport(ctx, name, args, emit, direct)
 	}
-	if handled, out := e.tryDispatchConcurrentRead(ctx, name, args, emit); handled {
+	if handled, out := e.tryDispatchConcurrentRead(ctx, name, args, emit, direct); handled {
 		return out
 	}
 	select {
@@ -422,7 +457,7 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 		}
 	}
 	if nativeReadOnly(name) && e.source == nil {
-		return e.runSerialReadOnly(ctx, name, args, emit)
+		return e.runSerialReadOnly(ctx, name, args, emit, direct)
 	}
 	if err := e.enterMutation(ctx, nativeReplacesDocument(name, args)); err != nil {
 		return nativeFailure(err)
@@ -498,11 +533,7 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 	if err := ctx.Err(); err != nil {
 		return nativeFailure(err)
 	}
-	if wrapped, ok := data.(platformValue); ok {
-		result = nativePlain(wrapped).(map[string]any)
-	} else {
-		result = map[string]any{"ok": true, "data": nativePlain(data)}
-	}
+	result = nativeWrapResult(data, direct && !call.exporting && !call.batch)
 	if err := call.finish(name, result); err != nil {
 		return nativeFailure(err)
 	}
@@ -603,7 +634,7 @@ func nativeReadOnly(name string) bool {
 		"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 		"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
 		"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-		"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+		"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
 		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 		"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 		"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
@@ -654,7 +685,7 @@ func nativeConcurrentExport(name string) bool {
 // 返回: bool 是否允许不排空渲染池并发执行
 func nativeConcurrentRead(name string, editing bool) bool {
 	switch name {
-	case "ofdgoPagesText", "ofdgoSearchPage", "ofdgoSearchPages",
+	case "ofdgoPagesText", "ofdgoPageInfos", "ofdgoSearchPage", "ofdgoSearchPages",
 		"ofdgoOutlineLinks", "ofdgoDestinationView",
 		"ofdgoAnnotationInfos", "ofdgoDocumentNavigation",
 		"ofdgoStructureTargets", "ofdgoStructureXML", "ofdgoResources", "ofdgoResourceReferences",
@@ -709,6 +740,368 @@ func closeDetachedSource(pending *pendingSource) {
 	pending.mu.Unlock()
 }
 
+// nativeEncodeValue 按direct开关返回PureJSON直通值或兼容展开结构
+// 入参: value 业务返回值, direct 是否启用零反射直通
+// 返回: any 编码后的原生值
+func nativeEncodeValue(value any, direct bool) any {
+	if direct {
+		return nativeDirect(value)
+	}
+	return nativePlain(value)
+}
+
+// nativeWrapResult 封装业务层返回的顶层结果，避免对已封装响应执行无谓反射拷贝
+// 入参: data 业务层原始返回值, direct 是否启用零反射直通
+// 返回: map[string]any 顶层响应映射
+func nativeWrapResult(data any, direct bool) map[string]any {
+	if wrapped, ok := data.(platformValue); ok {
+		if direct {
+			if m, isMap := nativeDirect(wrapped.value).(map[string]any); isMap {
+				return m
+			}
+		}
+		return nativePlain(wrapped).(map[string]any)
+	}
+	return map[string]any{"ok": true, "data": nativeEncodeValue(data, direct)}
+}
+
+// nativeDirect 对不含二进制字节与平台包装的强类型结构直接以PureJSON零反射透传
+// 入参: value 待转换值
+// 返回: any 直通或兼容原生值
+func nativeDirect(value any) any {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
+		return v
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0.0
+		}
+		return v
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return float32(0)
+		}
+		return v
+	case []byte, PureJSON, json.RawMessage:
+		return v
+	case platformValue:
+		return nativeDirect(v.value)
+	case documentInfo:
+		return PureJSON{Value: normalizeDocumentInfoDirect(v)}
+	case *documentInfo:
+		if v == nil {
+			return nil
+		}
+		return PureJSON{Value: normalizeDocumentInfoDirect(*v)}
+	case editorInfo:
+		return PureJSON{Value: normalizeEditorInfoDirect(v)}
+	case *editorInfo:
+		if v == nil {
+			return nil
+		}
+		return PureJSON{Value: normalizeEditorInfoDirect(*v)}
+	case documentDetails:
+		return PureJSON{Value: normalizeDocumentDetailsDirect(v)}
+	case *documentDetails:
+		if v == nil {
+			return nil
+		}
+		return PureJSON{Value: normalizeDocumentDetailsDirect(*v)}
+	case []ofdgo.FontInfo:
+		if v == nil {
+			return PureJSON{Value: []ofdgo.FontInfo{}}
+		}
+		return PureJSON{Value: v}
+	case []ofdgo.OutlineInfo:
+		if v == nil {
+			return PureJSON{Value: []ofdgo.OutlineInfo{}}
+		}
+		return PureJSON{Value: v}
+	case []ofdgo.Structure:
+		if v == nil {
+			return PureJSON{Value: []ofdgo.Structure{}}
+		}
+		return PureJSON{Value: v}
+	case []ofdgo.AnnotationInfo:
+		if v == nil {
+			return PureJSON{Value: []ofdgo.AnnotationInfo{}}
+		}
+		return PureJSON{Value: v}
+	case []pageInfo:
+		if v == nil {
+			return PureJSON{Value: []pageInfo{}}
+		}
+		return PureJSON{Value: v}
+	case []annotationPreview:
+		if v == nil {
+			return PureJSON{Value: []annotationPreview{}}
+		}
+		return PureJSON{Value: v}
+	case []versionEntry:
+		if v == nil {
+			return PureJSON{Value: []versionEntry{}}
+		}
+		return PureJSON{Value: v}
+	case []documentEntry:
+		if v == nil {
+			return PureJSON{Value: []documentEntry{}}
+		}
+		return PureJSON{Value: v}
+	case []attachmentInfo:
+		if v == nil {
+			return PureJSON{Value: []attachmentInfo{}}
+		}
+		return PureJSON{Value: v}
+	case []signatureInfo:
+		if v == nil {
+			return PureJSON{Value: []signatureInfo{}}
+		}
+		return PureJSON{Value: v}
+	case []int:
+		if v == nil {
+			return PureJSON{Value: []int{}}
+		}
+		return PureJSON{Value: v}
+	case []string:
+		if v == nil {
+			return PureJSON{Value: []string{}}
+		}
+		return PureJSON{Value: v}
+	case []float64:
+		if v == nil {
+			return PureJSON{Value: []float64{}}
+		}
+		return PureJSON{Value: v}
+	case []bool:
+		if v == nil {
+			return PureJSON{Value: []bool{}}
+		}
+		return PureJSON{Value: v}
+	case map[string]bool:
+		if v == nil {
+			return nil
+		}
+		return PureJSON{Value: v}
+	case map[string]string:
+		if v == nil {
+			return nil
+		}
+		return PureJSON{Value: v}
+	case map[string]int:
+		if v == nil {
+			return nil
+		}
+		return PureJSON{Value: v}
+	case map[string]any:
+		var out map[string]any
+		for k, item := range v {
+			converted := nativeDirect(item)
+			if out == nil && !sameNativeDirect(item, converted) {
+				out = make(map[string]any, len(v))
+				for ck, cv := range v {
+					out[ck] = cv
+				}
+			}
+			if out != nil {
+				out[k] = converted
+			}
+		}
+		if out != nil {
+			return out
+		}
+		return v
+	case []any:
+		var out []any
+		for i, item := range v {
+			converted := nativeDirect(item)
+			if out == nil && !sameNativeDirect(item, converted) {
+				out = make([]any, len(v))
+				copy(out, v)
+			}
+			if out != nil {
+				out[i] = converted
+			}
+		}
+		if out != nil {
+			return out
+		}
+		return v
+	}
+	rv := reflect.ValueOf(value)
+	rt := rv.Type()
+	if isPureJSONType(rt) {
+		if rv.Kind() == reflect.Pointer && rv.IsNil() {
+			return nil
+		}
+		if rv.Kind() == reflect.Slice && rv.IsNil() {
+			return PureJSON{Value: []any{}}
+		}
+		return PureJSON{Value: value}
+	}
+	return nativePlain(value)
+}
+
+// sameNativeDirect 判断direct转换前后是否为同一无需替换的值，避免触发写时拷贝
+// 入参: before 转换前值, after 转换后值
+// 返回: bool 是否无需写回
+func sameNativeDirect(before, after any) bool {
+	if before == nil && after == nil {
+		return true
+	}
+	if before == nil || after == nil {
+		return false
+	}
+	t1, t2 := reflect.TypeOf(before), reflect.TypeOf(after)
+	if t1 != t2 {
+		return false
+	}
+	switch t1.Kind() {
+	case reflect.Map, reflect.Slice:
+		return reflect.ValueOf(before).Pointer() == reflect.ValueOf(after).Pointer()
+	case reflect.Float64:
+		b, a := before.(float64), after.(float64)
+		return !math.IsNaN(b) && b == a
+	case reflect.Float32:
+		b, a := before.(float32), after.(float32)
+		return !math.IsNaN(float64(b)) && b == a
+	}
+	if t1.Comparable() {
+		return before == after
+	}
+	return false
+}
+
+// isPureJSONType 按类型缓存判定强类型结构是否完全不含[]byte、platformValue与任意接口字段
+// 入参: t 待检反射类型
+// 返回: bool 是否可安全直通PureJSON
+func isPureJSONType(t reflect.Type) bool {
+	if cached, ok := pureJSONTypes.Load(t); ok {
+		return cached.(bool)
+	}
+	ok := checkPureJSONType(t, make(map[reflect.Type]bool))
+	stored, _ := pureJSONTypes.LoadOrStore(t, ok)
+	return stored.(bool)
+}
+
+// checkPureJSONType 递归核查类型树是否仅由纯JSON基础类型、结构体、切片及字符串键映射组成
+// 入参: t 待检反射类型, visiting 递归环防重集合
+// 返回: bool 是否为纯JSON强类型
+func checkPureJSONType(t reflect.Type, visiting map[reflect.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	if t == reflect.TypeFor[platformValue]() {
+		return false
+	}
+	if t == reflect.TypeFor[json.RawMessage]() || t == reflect.TypeFor[PureJSON]() {
+		return true
+	}
+	if visiting[t] {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.String:
+		return true
+	case reflect.Pointer:
+		visiting[t] = true
+		defer delete(visiting, t)
+		return checkPureJSONType(t.Elem(), visiting)
+	case reflect.Array:
+		visiting[t] = true
+		defer delete(visiting, t)
+		return checkPureJSONType(t.Elem(), visiting)
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return false
+		}
+		visiting[t] = true
+		defer delete(visiting, t)
+		return checkPureJSONType(t.Elem(), visiting)
+	case reflect.Map:
+		if t.Key().Kind() != reflect.String {
+			return false
+		}
+		visiting[t] = true
+		defer delete(visiting, t)
+		return checkPureJSONType(t.Elem(), visiting)
+	case reflect.Struct:
+		visiting[t] = true
+		defer delete(visiting, t)
+		for i := range t.NumField() {
+			field := t.Field(i)
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if name == "-" {
+				continue
+			}
+			if !field.IsExported() {
+				if !field.Anonymous {
+					continue
+				}
+				ft := field.Type
+				if ft.Kind() == reflect.Pointer {
+					ft = ft.Elem()
+				}
+				if ft.Kind() != reflect.Struct {
+					continue
+				}
+				if !checkPureJSONType(ft, visiting) {
+					return false
+				}
+				continue
+			}
+			if !checkPureJSONType(field.Type, visiting) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// normalizeDocumentInfoDirect 规整documentInfo中不带omitempty的空切片字段，保持直通与反射编码语义一致
+// 入参: info 文档摘要副本
+// 返回: documentInfo 规整后的文档摘要
+func normalizeDocumentInfoDirect(info documentInfo) documentInfo {
+	if info.Fonts == nil {
+		info.Fonts = []ofdgo.FontInfo{}
+	}
+	if info.Signatures == nil {
+		info.Signatures = []signatureInfo{}
+	}
+	if info.Pages == nil {
+		info.Pages = []pageInfo{}
+	}
+	return info
+}
+
+// normalizeEditorInfoDirect 规整editorInfo中不带omitempty的空切片字段，保持直通与反射编码语义一致
+// 入参: info 编辑摘要副本
+// 返回: editorInfo 规整后的编辑摘要
+func normalizeEditorInfoDirect(info editorInfo) editorInfo {
+	info.documentInfo = normalizeDocumentInfoDirect(info.documentInfo)
+	if info.PageCapabilities == nil {
+		info.PageCapabilities = []uint{}
+	}
+	return info
+}
+
+// normalizeDocumentDetailsDirect 规整documentDetails中不带omitempty的空切片字段，保持直通与反射编码语义一致
+// 入参: info 文档详情副本
+// 返回: documentDetails 规整后的文档详情
+func normalizeDocumentDetailsDirect(info documentDetails) documentDetails {
+	if info.Fonts == nil {
+		info.Fonts = []ofdgo.FontInfo{}
+	}
+	if info.Signatures == nil {
+		info.Signatures = []signatureInfo{}
+	}
+	return info
+}
+
 // nativePlain 保留字节并转换JSON结构，支持匿名嵌入结构展开并安全处理NaN与Inf
 // 入参: value 待转换值
 // 返回: any 标准原生结构
@@ -730,6 +1123,8 @@ func nativePlain(value any) any {
 		return v
 	case platformValue:
 		return nativePlain(v.value)
+	case PureJSON:
+		return nativePlain(v.Value)
 	case []byte:
 		return v
 	case map[string]any:
@@ -745,6 +1140,28 @@ func nativePlain(value any) any {
 		}
 		return result
 	case []string:
+		result := make([]any, len(v))
+		for i, item := range v {
+			result[i] = item
+		}
+		return result
+	case []int:
+		result := make([]any, len(v))
+		for i, item := range v {
+			result[i] = item
+		}
+		return result
+	case []float64:
+		result := make([]any, len(v))
+		for i, item := range v {
+			if math.IsNaN(item) || math.IsInf(item, 0) {
+				result[i] = 0.0
+			} else {
+				result[i] = item
+			}
+		}
+		return result
+	case []bool:
 		result := make([]any, len(v))
 		for i, item := range v {
 			result[i] = item
@@ -1034,11 +1451,27 @@ func nativePlainType(value reflect.Type, visiting map[reflect.Type]bool) bool {
 	return false
 }
 
-// nativeFailure 转换结构化业务错误
+// nativeFailure 零反射转换结构化业务错误
 // 入参: err 业务错误
 // 返回: map[string]any 错误描述映射
 func nativeFailure(err error) map[string]any {
-	result := nativePlain(failureResult(err)).(map[string]any)
+	res := failureResult(err)
+	result := map[string]any{"ok": res.OK}
+	if res.Code != "" {
+		result["code"] = res.Code
+	}
+	if res.Error != "" {
+		result["error"] = res.Error
+	}
+	if res.Data != nil {
+		result["data"] = nativePlain(res.Data)
+	}
+	if res.MissingGlyphs != nil {
+		result["missingGlyphs"] = nativePlain(res.MissingGlyphs)
+	}
+	if res.ReasonCode != "" {
+		result["reasonCode"] = res.ReasonCode
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		result["canceled"] = true
 	}
@@ -2192,20 +2625,28 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 		return result
 	}
 	page := result["data"].(map[string]any)
-	known := make(map[string]bool)
-	if len(args) > 4 {
-		for i := 0; i < values[4].Length(); i++ {
-			known[values[4].Index(i).String()] = true
-		}
-	}
-	for _, value := range page["fonts"].([]any) {
-		font := value.(map[string]any)
-		if name := font["name"].(string); !known[name] {
-			fontData := worker.svgFontLookup(name)
-			if len(fontData) == 0 && current != nil {
-				fontData = current.svgFontLookup(name)
+	if fontsList, ok := page["fonts"].([]any); ok && len(fontsList) > 0 {
+		if len(args) <= 4 {
+			for _, value := range fontsList {
+				font := value.(map[string]any)
+				name := font["name"].(string)
+				fontData := worker.svgFontLookup(name)
+				if len(fontData) == 0 && current != nil {
+					fontData = current.svgFontLookup(name)
+				}
+				font["data"] = fontData
 			}
-			font["data"] = fontData
+		} else if current != nil {
+			for _, value := range fontsList {
+				font := value.(map[string]any)
+				existing, exists := font["data"]
+				if !exists {
+					continue
+				}
+				if raw, isBytes := existing.([]byte); !isBytes || len(raw) == 0 {
+					font["data"] = current.svgFontLookup(font["name"].(string))
+				}
+			}
 		}
 	}
 	if editor != nil && current.editing && !(len(values) > 6 && values[6].Type() == platformTypeBoolean && values[6].Bool()) {
@@ -2315,9 +2756,9 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 }
 
 // runLoadSource 在不阻塞并行渲染池的前提下分片转换渐进外部文档并在全部完成后切换完整会话
-// 入参: ctx 取消Context, emit 进度回调
+// 入参: ctx 取消Context, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 加载状态与文档摘要
-func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (result map[string]any) {
+func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct bool) (result map[string]any) {
 	defer func() {
 		if failure := recover(); failure != nil {
 			result = nativeFailure(fmt.Errorf("%v", failure))
@@ -2354,7 +2795,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 		if sumErr != nil {
 			return nativeFailure(sumErr)
 		}
-		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativePlain(summary), "warnings": warnings}}
+		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativeEncodeValue(summary, direct), "warnings": warnings}}
 	}
 	e.stateMu.RUnlock()
 	if pending.foregroundWaiters.Load() > 0 {
@@ -2383,7 +2824,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 		if sumErr != nil {
 			return nativeFailure(sumErr)
 		}
-		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativePlain(summary), "warnings": doneWarnings}}
+		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativeEncodeValue(summary, direct), "warnings": doneWarnings}}
 	}
 	if pending.closed.Load() {
 		return nativeFailure(context.Canceled)
@@ -2566,13 +3007,13 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any)) (resul
 		_ = pending.importer.Close()
 		pending.importer = nil
 	}
-	return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativePlain(summary), "warnings": string(encodedWarnings)}}
+	return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativeEncodeValue(summary, direct), "warnings": string(encodedWarnings)}}
 }
 
 // runDocumentInfo 在不抢占全局写门控也不排空并行渲染池的前提下执行文档详情验签或分批字体扫描
-// 入参: ctx 取消Context, args 调用参数
+// 入参: ctx 取消Context, args 调用参数, direct 是否启用零反射直通
 // 返回: map[string]any 文档信息结果
-func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result map[string]any) {
+func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct bool) (result map[string]any) {
 	defer func() {
 		if failure := recover(); failure != nil {
 			result = nativeFailure(fmt.Errorf("%v", failure))
@@ -2616,7 +3057,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 		e.renderMu.Unlock()
 		if fontsRead {
 			e.stateMu.RUnlock()
-			return map[string]any{"ok": true, "data": map[string]any{"fonts": nativePlain(cachedFonts), "fontCount": len(cachedFonts), "detailsPending": false}}
+			return map[string]any{"ok": true, "data": map[string]any{"fonts": nativeEncodeValue(cachedFonts, direct), "fontCount": len(cachedFonts), "detailsPending": false}}
 		}
 		if fontScanMu == nil {
 			e.renderMu.Lock()
@@ -2650,7 +3091,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 		if sess.fontsRead {
 			cached := sess.fontInfos
 			e.renderMu.Unlock()
-			return map[string]any{"ok": true, "data": map[string]any{"fonts": nativePlain(cached), "fontCount": len(cached), "detailsPending": false}}
+			return map[string]any{"ok": true, "data": map[string]any{"fonts": nativeEncodeValue(cached, direct), "fontCount": len(cached), "detailsPending": false}}
 		}
 		fontWorker := sess.fontScanWorker
 		baseScan := sess.fontScan
@@ -2670,7 +3111,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 				cached := sess.fontInfos
 				e.renderMu.Unlock()
 				_ = worker.close()
-				return map[string]any{"ok": true, "data": map[string]any{"fonts": nativePlain(cached), "fontCount": len(cached), "detailsPending": false}}
+				return map[string]any{"ok": true, "data": map[string]any{"fonts": nativeEncodeValue(cached, direct), "fontCount": len(cached), "detailsPending": false}}
 			}
 			if sess.fontScanWorker == nil {
 				sess.fontScanWorker = worker
@@ -2741,7 +3182,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 		}
 		_ = ownedWorker.close()
 		ownedWorker = nil
-		return map[string]any{"ok": true, "data": map[string]any{"fonts": nativePlain(fonts), "fontCount": len(fonts), "detailsPending": false}}
+		return map[string]any{"ok": true, "data": map[string]any{"fonts": nativeEncodeValue(fonts, direct), "fontCount": len(fonts), "detailsPending": false}}
 	}
 	reused := e.popIdleWorker(sess)
 	syncGen := sess.sourceSyncGen
@@ -2749,6 +3190,8 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 	sigRead := sess.signaturesRead
 	sigs := sess.signatures
 	sigErr := sess.signatureError
+	ofdProtRead := sess.ofdProtectedRead
+	ofdProt := sess.ofdProtected
 	e.renderMu.Unlock()
 	taskID, bgErr := e.beginBgTask(ctx, sess)
 	if bgErr != nil {
@@ -2768,6 +3211,8 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 			worker.signaturesRead = false
 			worker.signatures = nil
 			worker.signatureError = nil
+			worker.ofdProtectedRead = false
+			worker.ofdProtected = false
 		}
 		e.endBgTask(taskID, sess, worker, retain, true)
 	}()
@@ -2779,21 +3224,29 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any) (result 
 	worker.signaturesRead = sigRead
 	worker.signatures = sigs
 	worker.signatureError = sigErr
+	worker.ofdProtectedRead = ofdProtRead
+	worker.ofdProtected = ofdProt
 	details, err := worker.detailsContext(workerCtx)
 	if err != nil {
 		return nativeFailure(err)
 	}
-	if worker.signaturesRead && ctx.Err() == nil {
+	if (worker.signaturesRead || worker.ofdProtectedRead) && ctx.Err() == nil {
 		e.renderMu.Lock()
-		if e.activeSession == sess && !sess.signaturesRead {
-			sess.signaturesRead = true
-			sess.signatures = worker.signatures
-			sess.signatureError = worker.signatureError
+		if e.activeSession == sess {
+			if worker.signaturesRead && !sess.signaturesRead {
+				sess.signaturesRead = true
+				sess.signatures = worker.signatures
+				sess.signatureError = worker.signatureError
+			}
+			if worker.ofdProtectedRead && !sess.ofdProtectedRead {
+				sess.ofdProtectedRead = true
+				sess.ofdProtected = worker.ofdProtected
+			}
 		}
 		e.renderMu.Unlock()
 	}
 	retain = true
-	return map[string]any{"ok": true, "data": nativePlain(details)}
+	return map[string]any{"ok": true, "data": nativeEncodeValue(details, direct)}
 }
 
 // summaryWithContext 在排空前台读并绑定取消Context后读取当前会话文档摘要与外部警告
@@ -2835,9 +3288,9 @@ func (e *NativeEngine) summaryWithContext(ctx context.Context) (documentInfo, st
 }
 
 // runSaveSnapshot 绕开全局写门控和状态排空，直接原子取出已准备保存快照并异步写出
-// 入参: ctx 取消Context, args 保存参数, emit 进度回调
+// 入参: ctx 取消Context, args 保存参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 保存结果
-func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit func(any)) map[string]any {
+func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit func(any), direct bool) map[string]any {
 	if err := ctx.Err(); err != nil {
 		return nativeFailure(err)
 	}
@@ -2870,13 +3323,13 @@ func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit fun
 	output.compatibility = compat
 	output.currentEditor = snapshot
 	defer output.Close()
-	return output.Call(ctx, "ofdgoSaveDocument", args, emit)
+	return output.call(ctx, "ofdgoSaveDocument", args, emit, direct)
 }
 
 // runSerialReadOnly 在持有引擎门控时派生独立只读工作会话执行串行只读命令，绝不无锁访问或覆写主会话字段
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 查询结果
-func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
+func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
 	if e.currentEditor != nil {
 		e.editorReadMu.Lock()
 		defer e.editorReadMu.Unlock()
@@ -2910,6 +3363,8 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.baseRevision = 0
 		worker.pageCapCache = nil
 		worker.ctx = nil
+		worker.ofdProtectedRead = false
+		worker.ofdProtected = false
 		e.renderMu.Lock()
 		discard := e.returnIdleWorkerLocked(current, worker, retain && reflect.DeepEqual(worker.Renderer.Backends(), baseBackends))
 		e.renderMu.Unlock()
@@ -2958,15 +3413,23 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 	if err := operation.checkDocument(name); err != nil {
 		return nativeFailure(err)
 	}
-	result, ok := e.execConcurrentOp(workerCtx, operation, name, fn, args, emit, true)
+	result, ok := e.execConcurrentOp(workerCtx, operation, name, fn, args, emit, true, direct)
+	if ok && name == "ofdgoOFDEntrySignatureProtected" && current != nil && worker != nil && worker.ofdProtectedRead && workerCtx.Err() == nil {
+		e.renderMu.Lock()
+		if e.activeSession == current && !current.ofdProtectedRead {
+			current.ofdProtectedRead = true
+			current.ofdProtected = worker.ofdProtected
+		}
+		e.renderMu.Unlock()
+	}
 	retain = ok
 	return result
 }
 
 // tryDispatchMatchFontFiles 在非渐进文档阶段无写门控阻塞地分派字体文件匹配，渐进阶段回退串行门控
-// 入参: ctx 取消Context, args 调用参数
+// 入参: ctx 取消Context, args 调用参数, direct 是否启用零反射直通
 // 返回: bool 是否已处理, map[string]any 匹配结果
-func (e *NativeEngine) tryDispatchMatchFontFiles(ctx context.Context, args []any) (bool, map[string]any) {
+func (e *NativeEngine) tryDispatchMatchFontFiles(ctx context.Context, args []any, direct bool) (bool, map[string]any) {
 	if err := e.acquireStateRLock(ctx); err != nil {
 		return true, nativeFailure(err)
 	}
@@ -3005,13 +3468,13 @@ func (e *NativeEngine) tryDispatchMatchFontFiles(ctx context.Context, args []any
 		return true, nativeFailure(bgErr)
 	}
 	e.stateMu.RUnlock()
-	return true, e.runMatchFontFiles(ctx, args[0], fontInfos, current, reused, syncGen, taskID)
+	return true, e.runMatchFontFiles(ctx, args[0], fontInfos, current, reused, syncGen, taskID, direct)
 }
 
 // dispatchConcurrentPrint 在无全局写门控阻塞下分派并发打印操作
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 打印结果
-func (e *NativeEngine) dispatchConcurrentPrint(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
+func (e *NativeEngine) dispatchConcurrentPrint(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
 	if err := e.acquireStateRLock(ctx); err != nil {
 		return nativeFailure(err)
 	}
@@ -3034,7 +3497,7 @@ func (e *NativeEngine) dispatchConcurrentPrint(ctx context.Context, name string,
 		return nativeFailure(bgErr)
 	}
 	e.stateMu.RUnlock()
-	return e.runConcurrentPrintOp(ctx, name, args, emit, doc, taskID)
+	return e.runConcurrentPrintOp(ctx, name, args, emit, doc, taskID, direct)
 }
 
 // snapshotVersionReader 在状态锁之外读取文档版本目标并从当前编辑器创建独立只读快照
@@ -3085,9 +3548,9 @@ func (e *NativeEngine) snapshotVersionReader(ctx context.Context, current *sessi
 }
 
 // dispatchConcurrentExport 在无全局写门控阻塞下分派并发只读导出任务
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 导出结果
-func (e *NativeEngine) dispatchConcurrentExport(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
+func (e *NativeEngine) dispatchConcurrentExport(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
 	if err := e.acquireStateRLock(ctx); err != nil {
 		return nativeFailure(err)
 	}
@@ -3141,13 +3604,13 @@ func (e *NativeEngine) dispatchConcurrentExport(ctx context.Context, name string
 		}
 		versionWorker = &session{Reader: reader, ctx: ctx}
 	}
-	return e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat)
+	return e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat, direct)
 }
 
 // tryDispatchConcurrentRead 尝试在无全局写门控下分派只读并发查询，不满足条件时交回串行路径
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: bool 是否已处理, map[string]any 处理结果
-func (e *NativeEngine) tryDispatchConcurrentRead(ctx context.Context, name string, args []any, emit func(any)) (bool, map[string]any) {
+func (e *NativeEngine) tryDispatchConcurrentRead(ctx context.Context, name string, args []any, emit func(any), direct bool) (bool, map[string]any) {
 	if !nativeConcurrentRead(name, false) {
 		return false, nil
 	}
@@ -3171,13 +3634,13 @@ func (e *NativeEngine) tryDispatchConcurrentRead(ctx context.Context, name strin
 	reused := e.popIdleWorker(current)
 	taskID := e.beginReadTask(ctx)
 	e.stateMu.RUnlock()
-	return true, e.runConcurrentRead(ctx, name, args, emit, current, reused, syncGen, taskID)
+	return true, e.runConcurrentRead(ctx, name, args, emit, current, reused, syncGen, taskID, direct)
 }
 
 // execConcurrentOp 在指定隔离业务引擎上执行原生命令并统一处理参数准备、异常捕获与输出事务
-// 入参: ctx 取消Context, operation 隔离业务引擎, name 操作名称, fn 业务命令回调，nil时按name查表, args 调用参数, emit 进度回调, withOutput 是否启用输出提交与清理
+// 入参: ctx 取消Context, operation 隔离业务引擎, name 操作名称, fn 业务命令回调，nil时按name查表, args 调用参数, emit 进度回调, withOutput 是否启用输出提交与清理, direct 是否启用零反射直通
 // 返回: map[string]any 执行结果, bool 是否成功完成
-func (e *NativeEngine) execConcurrentOp(ctx context.Context, operation *businessEngine, name string, fn func([]platformValue) (any, error), args []any, emit func(any), withOutput bool) (result map[string]any, ok bool) {
+func (e *NativeEngine) execConcurrentOp(ctx context.Context, operation *businessEngine, name string, fn func([]platformValue) (any, error), args []any, emit func(any), withOutput, direct bool) (result map[string]any, ok bool) {
 	defer func() {
 		if failure := recover(); failure != nil {
 			ok = false
@@ -3222,11 +3685,7 @@ func (e *NativeEngine) execConcurrentOp(ctx context.Context, operation *business
 	if err := ctx.Err(); err != nil {
 		return nativeFailure(err), false
 	}
-	if wrapped, isVal := data.(platformValue); isVal {
-		result = nativePlain(wrapped).(map[string]any)
-	} else {
-		result = map[string]any{"ok": true, "data": nativePlain(data)}
-	}
+	result = nativeWrapResult(data, direct && !withOutput && !call.exporting && !call.batch)
 	if withOutput {
 		if err := call.finish(name, result); err != nil {
 			return nativeFailure(err), false
@@ -3236,16 +3695,31 @@ func (e *NativeEngine) execConcurrentOp(ctx context.Context, operation *business
 }
 
 // runConcurrentRead 在已登记的独立只读工作会话上并发执行查询，不排空并行渲染池
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 查询结果
-func (e *NativeEngine) runConcurrentRead(ctx context.Context, name string, args []any, emit func(any), current, reused *session, syncGen, taskID uint64) map[string]any {
+func (e *NativeEngine) runConcurrentRead(ctx context.Context, name string, args []any, emit func(any), current, reused *session, syncGen, taskID uint64, direct bool) map[string]any {
 	var worker *session
 	retain := false
 	workerCtx, workerCancel := context.WithCancel(ctx)
 	defer func() {
 		workerCancel()
+		if worker != nil {
+			worker.ofdProtectedRead = false
+			worker.ofdProtected = false
+		}
 		e.endReadTask(taskID, current, worker, retain)
 	}()
+	if name == "ofdgoOFDEntrySignatureProtected" && current != nil {
+		e.renderMu.Lock()
+		cachedRead := current.ofdProtectedRead
+		cachedProt := current.ofdProtected
+		e.renderMu.Unlock()
+		if cachedRead {
+			worker = reused
+			retain = reused != nil
+			return map[string]any{"ok": true, "data": map[string]any{"protected": cachedProt}}
+		}
+	}
 	var err error
 	worker, err = e.prepareWorker(workerCtx, current, reused, syncGen)
 	if err != nil {
@@ -3259,7 +3733,15 @@ func (e *NativeEngine) runConcurrentRead(ctx context.Context, name string, args 
 		conversionPool: e.conversionPool,
 	}
 	var result map[string]any
-	result, retain = e.execConcurrentOp(workerCtx, operation, name, nil, args, emit, false)
+	result, retain = e.execConcurrentOp(workerCtx, operation, name, nil, args, emit, false, direct)
+	if retain && name == "ofdgoOFDEntrySignatureProtected" && current != nil && worker.ofdProtectedRead && workerCtx.Err() == nil {
+		e.renderMu.Lock()
+		if e.activeSession == current && !current.ofdProtectedRead {
+			current.ofdProtectedRead = true
+			current.ofdProtected = worker.ofdProtected
+		}
+		e.renderMu.Unlock()
+	}
 	return result
 }
 
@@ -3282,9 +3764,9 @@ func (e *NativeEngine) syncSessionState() {
 }
 
 // runDetachedCall 绕开会话门控并发执行与当前文档会话无关的转换、打包、字体、图像和格式探测操作
-// 入参: ctx 取消Context, name 命令名, args 调用参数, emit 进度回调
+// 入参: ctx 取消Context, name 命令名, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 执行结果
-func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
+func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
 	if err := ctx.Err(); err != nil {
 		return nativeFailure(err)
 	}
@@ -3328,14 +3810,14 @@ func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []
 		}
 	}()
 	withOutput := name == "ofdgoConvertFile" || name == "ofdgoPackFiles"
-	result, _ := e.execConcurrentOp(ctx, operation, name, nil, args, emit, withOutput)
+	result, _ := e.execConcurrentOp(ctx, operation, name, nil, args, emit, withOutput, direct)
 	return result
 }
 
 // runMatchFontFiles 在独立只读工作会话上并发匹配文档所需字体文件
-// 入参: ctx 取消Context, filesArg 文件列表参数, fontInfos 字体诊断快照, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号
+// 入参: ctx 取消Context, filesArg 文件列表参数, fontInfos 字体诊断快照, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 匹配结果
-func (e *NativeEngine) runMatchFontFiles(ctx context.Context, filesArg any, fontInfos []ofdgo.FontInfo, current, reused *session, syncGen, taskID uint64) (result map[string]any) {
+func (e *NativeEngine) runMatchFontFiles(ctx context.Context, filesArg any, fontInfos []ofdgo.FontInfo, current, reused *session, syncGen, taskID uint64, direct bool) (result map[string]any) {
 	defer func() {
 		if failure := recover(); failure != nil {
 			if err, ok := failure.(error); ok {
@@ -3366,13 +3848,13 @@ func (e *NativeEngine) runMatchFontFiles(ctx context.Context, filesArg any, font
 		return nativeFailure(err)
 	}
 	retain = true
-	return map[string]any{"ok": true, "data": nativePlain(matched)}
+	return map[string]any{"ok": true, "data": nativeEncodeValue(matched, direct)}
 }
 
 // runConcurrentPrintOp 在引擎门控外并发访问已准备的打印文档快照，避免打印导出与纸面渲染互相锁死引擎
-// 入参: ctx 取消Context, name 打印操作名, args 调用参数, emit 进度回调, doc 打印文档快照, taskID 任务编号
+// 入参: ctx 取消Context, name 打印操作名, args 调用参数, emit 进度回调, doc 打印文档快照, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 打印结果
-func (e *NativeEngine) runConcurrentPrintOp(ctx context.Context, name string, args []any, emit func(any), doc *ofdgo.PrintDocument, taskID uint64) map[string]any {
+func (e *NativeEngine) runConcurrentPrintOp(ctx context.Context, name string, args []any, emit func(any), doc *ofdgo.PrintDocument, taskID uint64, direct bool) map[string]any {
 	defer e.endBgTask(taskID, nil, nil, false, false)
 	operation := &businessEngine{printDocument: doc, ctx: ctx}
 	var fn func([]platformValue) (any, error)
@@ -3391,14 +3873,14 @@ func (e *NativeEngine) runConcurrentPrintOp(ctx context.Context, name string, ar
 	default:
 		return nativeFailure(fmt.Errorf("unknown operation: %s", name))
 	}
-	result, _ := e.execConcurrentOp(ctx, operation, name, fn, args, emit, withOutput)
+	result, _ := e.execConcurrentOp(ctx, operation, name, fn, args, emit, withOutput, direct)
 	return result
 }
 
 // runConcurrentExport 在已登记的独立只读工作会话上并发执行导出，避免长耗时导出阻塞翻页
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, versionWorker 版本导出独立会话, syncGen 同步代数, taskID 任务编号, canRetain 结束后是否可归还空闲池, compat 兼容选项
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, versionWorker 版本导出独立会话, syncGen 同步代数, taskID 任务编号, canRetain 结束后是否可归还空闲池, compat 兼容选项, direct 是否启用零反射直通
 // 返回: map[string]any 导出结果
-func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, args []any, emit func(any), current, reused, versionWorker *session, syncGen, taskID uint64, canRetain bool, compat ofdgo.CompatibilityOptions) map[string]any {
+func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, args []any, emit func(any), current, reused, versionWorker *session, syncGen, taskID uint64, canRetain bool, compat ofdgo.CompatibilityOptions, direct bool) map[string]any {
 	var worker *session
 	retain := false
 	workerCtx, workerCancel := context.WithCancel(ctx)
@@ -3433,7 +3915,7 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 		compatibility:  compat,
 	}
 	var result map[string]any
-	result, retain = e.execConcurrentOp(workerCtx, operation, name, nil, args, emit, true)
+	result, retain = e.execConcurrentOp(workerCtx, operation, name, nil, args, emit, true, direct)
 	return result
 }
 

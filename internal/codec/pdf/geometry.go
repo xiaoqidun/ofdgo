@@ -106,21 +106,32 @@ func PathBounds(ctx context.Context, path pdfgo.Path, matrix pdfgo.Matrix) (floa
 	}
 	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
 	found := false
-	for _, segment := range path.Segments {
-		if err := ctx.Err(); err != nil {
-			return 0, 0, 0, 0, err
-		}
-		for index, point := range segment.Points {
-			if index&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return 0, 0, 0, 0, err
-				}
+	ptOff := 0
+	for i, op := range path.Ops {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, 0, 0, err
 			}
-			point = matrix.Apply(point)
+		}
+		var count int
+		switch op {
+		case pdfgo.PathMoveTo, pdfgo.PathLineTo:
+			count = 1
+		case pdfgo.PathCurveTo:
+			count = 3
+		default:
+			continue
+		}
+		if ptOff+count > len(path.Points) {
+			break
+		}
+		for j := range count {
+			point := matrix.Apply(path.Points[ptOff+j])
 			minX, minY = math.Min(minX, point.X), math.Min(minY, point.Y)
 			maxX, maxY = math.Max(maxX, point.X), math.Max(maxY, point.Y)
 			found = true
 		}
+		ptOff += count
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, 0, 0, 0, err
@@ -138,26 +149,42 @@ func PathData(ctx context.Context, path pdfgo.Path, matrix pdfgo.Matrix, originX
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	pointCount := 0
-	for _, segment := range path.Segments {
-		pointCount += len(segment.Points)
-	}
-	data := make([]byte, 0, len(path.Segments)*2+pointCount*22)
-	for index, segment := range path.Segments {
-		if err := ctx.Err(); err != nil {
-			return "", err
+	data := make([]byte, 0, len(path.Ops)*2+len(path.Points)*22)
+	ptOff := 0
+	for index, op := range path.Ops {
+		if index&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 		}
 		if index != 0 {
 			data = append(data, ' ')
 		}
-		data = append(data, segment.Operator...)
-		for _, point := range segment.Points {
-			point = matrix.Apply(point)
+		var count int
+		switch op {
+		case pdfgo.PathMoveTo:
+			data = append(data, 'M')
+			count = 1
+		case pdfgo.PathLineTo:
+			data = append(data, 'L')
+			count = 1
+		case pdfgo.PathCurveTo:
+			data = append(data, 'B')
+			count = 3
+		case pdfgo.PathClose:
+			data = append(data, 'C')
+		}
+		if ptOff+count > len(path.Points) {
+			break
+		}
+		for j := range count {
+			point := matrix.Apply(path.Points[ptOff+j])
 			data = append(data, ' ')
 			data = AppendMM(data, point.X-originX)
 			data = append(data, ' ')
 			data = AppendMM(data, point.Y-originY)
 		}
+		ptOff += count
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err

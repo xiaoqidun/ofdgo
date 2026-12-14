@@ -26,11 +26,11 @@ import (
 // 进程级只读SFNT解析缓存与OTF序列化字节缓存的条目数、总字节数与单条目字节上限
 const (
 	sfntCacheMaxEntries   = 128
-	sfntCacheMaxBytes     = 64 << 20
-	sfntCacheMaxItemBytes = 16 << 20
+	sfntCacheMaxBytes     = 96 << 20
+	sfntCacheMaxItemBytes = 32 << 20
 	otfCacheMaxEntries    = 128
-	otfCacheMaxBytes      = 64 << 20
-	otfCacheMaxItemBytes  = 16 << 20
+	otfCacheMaxBytes      = 96 << 20
+	otfCacheMaxItemBytes  = 32 << 20
 )
 
 // globalSFNTCache与globalOTFCache保存进程级有界只读字体解析和序列化缓存
@@ -91,8 +91,26 @@ func ParseSFNTCached(data []byte) (*SFNT, error) {
 // 入参: digest 可选的data内容SHA-256摘要, data 独立SFNT字体字节
 // 返回: *SFNT 只读字体快照, error 格式错误
 func ParseSFNTCachedByDigest(digest [32]byte, data []byte) (*SFNT, error) {
+	return parseSFNTCachedByDigest(digest, data, true)
+}
+
+// ParseSFNTCachedImmutableByDigest 复用不可变只读字体字节与可选摘要查询或填充进程级SFNT缓存，免除大字体克隆
+// 入参: digest 可选的data内容SHA-256摘要, data 调用方保证只读不可变的SFNT字节
+// 返回: *SFNT 只读字体快照, error 格式错误
+func ParseSFNTCachedImmutableByDigest(digest [32]byte, data []byte) (*SFNT, error) {
+	return parseSFNTCachedByDigest(digest, data, false)
+}
+
+// parseSFNTCachedByDigest 按摘要查询或填充进程级SFNT缓存，按需决定是否克隆底层字节
+// 入参: digest 可选内容SHA-256摘要, data 字体字节, cloneBytes 是否克隆底层字节
+// 返回: *SFNT 只读字体快照, error 格式错误
+func parseSFNTCachedByDigest(digest [32]byte, data []byte, cloneBytes bool) (*SFNT, error) {
 	if len(data) < 12 || len(data) > sfntCacheMaxItemBytes {
-		return ParseSFNT(data)
+		src := data
+		if cloneBytes {
+			src = bytes.Clone(data)
+		}
+		return ParseSFNT(src)
 	}
 	if digest == ([32]byte{}) {
 		digest = sha256.Sum256(data)
@@ -101,12 +119,15 @@ func ParseSFNTCachedByDigest(digest [32]byte, data []byte) (*SFNT, error) {
 	if cached := globalSFNTCache.get(key); cached != nil {
 		return cached, nil
 	}
-	cloned := bytes.Clone(data)
-	parsed, err := ParseSFNT(cloned)
+	src := data
+	if cloneBytes {
+		src = bytes.Clone(data)
+	}
+	parsed, err := ParseSFNT(src)
 	if err != nil {
 		return nil, err
 	}
-	return globalSFNTCache.put(key, parsed, len(cloned)), nil
+	return globalSFNTCache.put(key, parsed, len(src)), nil
 }
 
 // SerializeOTFCached 按各字体表内容SHA-256摘要查询或填充进程级只读OTF字节缓存，调用方不得修改返回切片

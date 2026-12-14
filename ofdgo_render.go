@@ -130,6 +130,26 @@ func (r *Renderer) PageLinks(page *PageContent) ([]PageLink, error) {
 	return r.PageLinksContext(context.Background(), page)
 }
 
+// PageLinksByIndexContext 按零起始页索引以零拷贝只读路径获取页面、模板和可见注释中图元的点击动作
+// 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引
+// 返回: []PageLink 页面链接, error 索引、读取或取消错误
+func (r *Renderer) PageLinksByIndexContext(ctx context.Context, pageIndex int) ([]PageLink, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	page, err := r.reader.readPageContentByIndexReadOnly(ctx, pageIndex, false)
+	if err != nil {
+		return nil, err
+	}
+	return r.PageLinksContext(ctx, page)
+}
+
 // PageLinksContext 按取消上下文获取页面、模板和可见注释中图元的点击动作
 // 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
 // 返回: []PageLink 页面链接, error 读取或取消错误
@@ -206,6 +226,26 @@ func (r *Renderer) DocumentOpenLinksContext(ctx context.Context) ([]PageLink, er
 // 返回: []PageLink 动作目标, error 目标解析错误
 func (r *Renderer) PageOpenLinks(page *PageContent) ([]PageLink, error) {
 	return r.PageOpenLinksContext(context.Background(), page)
+}
+
+// PageOpenLinksByIndexContext 按零起始页索引以零拷贝只读路径获取页面及模板打开动作的有序目标
+// 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引
+// 返回: []PageLink 动作目标, error 索引、目标解析或取消错误
+func (r *Renderer) PageOpenLinksByIndexContext(ctx context.Context, pageIndex int) ([]PageLink, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	page, err := r.reader.readPageContentByIndexReadOnly(ctx, pageIndex, false)
+	if err != nil {
+		return nil, err
+	}
+	return r.PageOpenLinksContext(ctx, page)
 }
 
 // PageOpenLinksContext 按取消上下文获取页面及模板打开动作的有序目标
@@ -286,7 +326,13 @@ func (r *Renderer) RenderPageByIndexContext(ctx context.Context, index int) (*Ra
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	page, err := r.reader.readPageContentByIndexReadOnly(ctx, index, false)
+	var page *PageContent
+	var err error
+	if r.OnPageText != nil {
+		page, err = r.reader.PageContentByIndexContext(ctx, index)
+	} else {
+		page, err = r.reader.readPageContentByIndexReadOnly(ctx, index, false)
+	}
 	if err != nil {
 		return nil, err
 	}

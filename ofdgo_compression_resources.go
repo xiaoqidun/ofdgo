@@ -763,7 +763,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 		reserved[cleanPackagePath(name)] = true
 	}
 	if reader != nil {
-		for name := range reader.fileNames {
+		for name := range reader.ensureFileNames() {
 			reserved[cleanPackagePath(name)] = true
 		}
 	}
@@ -956,7 +956,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 					}
 					if candidate != nil && generated != nil && len(data) >= editorStagedFileThreshold && isPrecompressedOutputData(locations[key], data) {
 						targetName := locations[key]
-						if staged, stageErr := newEditorStagedFile(data, zip.Store); stageErr == nil {
+						if staged, stageErr := newEditorStagedFile(data, zip.Store, e.disallowPlaintextSpill()); stageErr == nil {
 							if e.output != nil && e.output.scan != nil {
 								e.output.scan.trackStagedFile(staged.filePath)
 							}
@@ -1724,7 +1724,7 @@ func scanResourceRefsFast(ctx context.Context, data []byte, name string, dst *ed
 			if gt < 0 {
 				return false, false, false, false
 			}
-			endName := bytes.TrimRight(data[endStart:endStart+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(data[endStart : endStart+gt])
 			top := sc.stack[len(sc.stack)-1]
 			if !bytes.Equal(endName, top.fullName) {
 				return false, false, false, false
@@ -2204,7 +2204,7 @@ func scanResFontAndMediaFast(ctx context.Context, data []byte) (fastResSummary, 
 			if gt < 0 {
 				return fastResSummary{}, false, nil
 			}
-			endName := bytes.TrimRight(data[endStart:endStart+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(data[endStart : endStart+gt])
 			top := sc.stack[len(sc.stack)-1]
 			if !bytes.Equal(endName, top.fullName) {
 				return fastResSummary{}, false, nil

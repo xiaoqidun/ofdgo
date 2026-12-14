@@ -24,7 +24,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
 	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 	"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
@@ -60,26 +60,49 @@ function operationPriority(data) {
 	return 2;
 }
 
+function preloadEngineModule() {
+	engineModule ||= WebAssembly.compileStreaming(fetch("./ofdgo.wasm")).catch(error => {
+		engineModule = null;
+		throw error;
+	});
+	return engineModule;
+}
+
 function unpackWASMMessage(message) {
-	const data = message?.data;
-	if (!data || typeof data !== "object") return;
-	if (ArrayBuffer.isView(data.__svgBytes)) {
-		data.svg = utf8Decoder.decode(data.__svgBytes);
-		delete data.__svgBytes;
-	}
-	const packed = data.__json;
-	if (packed && typeof packed === "object") {
-		for (const key in packed) {
-			if (!Object.prototype.hasOwnProperty.call(packed, key)) continue;
-			const raw = packed[key];
-			const text = ArrayBuffer.isView(raw) ? utf8Decoder.decode(raw) : typeof raw === "string" ? raw : "";
-			if (key === "text" || key === "annotations") {
-				data[key] = text;
-			} else {
-				data[key] = text ? JSON.parse(text) : (key === "objects" || key === "links" ? [] : null);
-			}
+	if (!message || typeof message !== "object") return;
+	try {
+		if (ArrayBuffer.isView(message.__rawResultBytes)) {
+			const rawBytes = message.__rawResultBytes;
+			delete message.__rawResultBytes;
+			const parsed = JSON.parse(utf8Decoder.decode(rawBytes));
+			if (parsed && typeof parsed === "object") Object.assign(message, parsed);
 		}
-		delete data.__json;
+		if (!message.ok) return;
+		const data = message.data;
+		if (!data || typeof data !== "object") return;
+		if (ArrayBuffer.isView(data.__svgBytes)) {
+			data.svg = utf8Decoder.decode(data.__svgBytes);
+			delete data.__svgBytes;
+		}
+		const packed = data.__json;
+		if (packed && typeof packed === "object") {
+			for (const key in packed) {
+				if (!Object.prototype.hasOwnProperty.call(packed, key)) continue;
+				const raw = packed[key];
+				const text = ArrayBuffer.isView(raw) ? utf8Decoder.decode(raw) : typeof raw === "string" ? raw : "";
+				if (key === "text" || key === "annotations") {
+					data[key] = text;
+				} else {
+					data[key] = text ? JSON.parse(text) : (key === "objects" || key === "links" ? [] : null);
+				}
+			}
+			delete data.__json;
+		}
+	} catch (err) {
+		delete message.__rawResultBytes;
+		delete message.data;
+		message.ok = false;
+		message.error = err?.message || "解析返回数据失败";
 	}
 }
 
@@ -369,11 +392,12 @@ class BrowserWorker {
 		this.reservation = 0;
 		this.closed = false;
 		this.url = String(options.url || "./ofdgo_wasm.js");
+		preloadEngineModule();
 		this.worker = new Worker(this.url);
 		engineScheduler.workers.add(this);
 		this.worker.onmessage = event => {
 			if (this.closed || event.data.type === "module") return;
-			if (!event.data.type && event.data.ok) unpackWASMMessage(event.data);
+			if (!event.data.type) unpackWASMMessage(event.data);
 			engineScheduler.complete(this, event.data);
 			if (event.data.type === "exit" && (!this.shared || !event.data.engineID)) this.terminate();
 			try { this.receive(event); }
@@ -384,8 +408,7 @@ class BrowserWorker {
 		this.worker.addEventListener("message", event => {
 			if (event.data.type !== "module") return;
 			event.stopImmediatePropagation();
-			engineModule ||= WebAssembly.compileStreaming(fetch("./ofdgo.wasm")).catch(error => { engineModule = null; throw error; });
-			engineModule.then(module => { if (!this.closed) this.worker.postMessage({ type:"module", module }); }, error => { if (!this.closed) this.worker.postMessage({ type:"module", error:error.message }); });
+			preloadEngineModule().then(module => { if (!this.closed) this.worker.postMessage({ type:"module", module }); }, error => { if (!this.closed) this.worker.postMessage({ type:"module", error:error.message }); });
 		});
 		if (!this.shared) this.worker.postMessage({type:"open", engineID:this.engineID});
 	}
@@ -916,8 +939,35 @@ class NativeHost {
 		}) : null;
 	}
 
-	call(name, value, signal) {
-		return this.bridge.call(`ofdgo.host.${name}`, value, {signal});
+	async unpackNativePayload(value, signal) {
+		if (!value || typeof value !== "object" || typeof value.__nativePayloadUrl !== "string" || !value.__nativePayloadUrl) return value;
+		const url = value.__nativePayloadUrl;
+		let consumed = false;
+		let unpacked = null;
+		try {
+			signal?.throwIfAborted();
+			const response = await fetch(url, { signal });
+			if (!response.ok) throw new Error("读取数据失败");
+			consumed = true;
+			unpacked = await response.json();
+			if (signal?.aborted) {
+				const stale = unpacked;
+				unpacked = null;
+				await this.release(stale, { temporaryOnly: true }).catch(() => {});
+				signal.throwIfAborted();
+			}
+			return unpacked;
+		} catch (error) {
+			if (!consumed) this.bridge.call("ofdgo.host.release", { payloadUrl: url }).catch(() => {});
+			else if (unpacked) this.release(unpacked, { temporaryOnly: true }).catch(() => {});
+			throw error;
+		}
+	}
+
+	async call(name, value, signal) {
+		const result = await this.bridge.call(`ofdgo.host.${name}`, value, { signal });
+		if (name === "release") return result;
+		return this.unpackNativePayload(result, signal);
 	}
 
 	async readResource(file, signal, priority = 3) {
@@ -986,9 +1036,45 @@ class NativeHost {
 		}
 	}
 
-	async decode(value, signal, priority = 3) {
+	async loadDeferredPayloads(target, fields = ["textUrl", "annotationsUrl"], signal = null) {
+		if (!target || typeof target !== "object") return false;
+		const wanted = new Set(fields);
+		const reads = [];
+		for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
+			const spec = PAYLOAD_URL_FIELDS[i];
+			if (!wanted.has(spec[0])) continue;
+			const url = target[spec[0]];
+			if (typeof url === "string" && url.startsWith("/__native/payload/")) {
+				reads.push(this.readPayload(target, spec[0], spec[1], spec[2], signal));
+			}
+		}
+		if (!reads.length) return false;
+		const results = await Promise.allSettled(reads);
+		const failed = results.find(result => result.status === "rejected");
+		if (failed) throw failed.reason;
+		return true;
+	}
+
+	async decode(value, signal, priority = 3, options = null) {
+		value = await this.unpackNativePayload(value, signal);
 		if (!value || typeof value !== "object" || value instanceof Blob || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value;
+		if (value.data && typeof value.data === "object" && typeof value.data.__nativePayloadUrl === "string") {
+			value.data = await this.unpackNativePayload(value.data, signal);
+		}
+		const deferPayloads = Boolean(options?.deferPayloads);
+		const markDeferredPayloads = target => {
+			if (!target || typeof target !== "object") return;
+			if (typeof target.textUrl === "string" && target.textUrl.startsWith("/__native/payload/")
+				|| typeof target.annotationsUrl === "string" && target.annotationsUrl.startsWith("/__native/payload/")) {
+				target.textDeferred = true;
+			}
+		};
 		if (value.hasNativeFile === false) {
+			if (deferPayloads) {
+				markDeferredPayloads(value);
+				if (value.data && typeof value.data === "object") markDeferredPayloads(value.data);
+				return value;
+			}
 			let reads = null;
 			const scanPayloads = target => {
 				for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
@@ -1034,11 +1120,15 @@ class NativeHost {
 				}
 				return;
 			}
-			for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
-				const spec = PAYLOAD_URL_FIELDS[i];
-				const url = item[spec[0]];
-				if (typeof url === "string" && url.startsWith("/__native/payload/")) {
-					(reads ||= []).push(this.readPayload(item, spec[0], spec[1], spec[2], signal));
+			if (deferPayloads) {
+				markDeferredPayloads(item);
+			} else {
+				for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
+					const spec = PAYLOAD_URL_FIELDS[i];
+					const url = item[spec[0]];
+					if (typeof url === "string" && url.startsWith("/__native/payload/")) {
+						(reads ||= []).push(this.readPayload(item, spec[0], spec[1], spec[2], signal));
+					}
 				}
 			}
 			for (const child in item) {
@@ -1061,6 +1151,12 @@ class NativeHost {
 		const temporaryOnly = !!options.temporaryOnly;
 		const includeHandle = options.includeHandle !== false;
 		const exclude = options.exclude;
+		if (typeof value.__nativePayloadUrl === "string" && value.__nativePayloadUrl) {
+			const url = value.__nativePayloadUrl;
+			delete value.__nativePayloadUrl;
+			if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+			else await this.call("release", {payloadUrl:url}).catch(() => {});
+		}
 		if (typeof value.svgUrl === "string" && value.svgUrl) {
 			if (value.svgUrl.startsWith("blob:")) URL.revokeObjectURL(value.svgUrl);
 			else await this.call("release", {svgUrl:value.svgUrl}).catch(() => {});
@@ -1275,7 +1371,8 @@ class NativeHost {
 						let decoded;
 						try {
 							controller.signal.throwIfAborted();
-							decoded = await host.decode(result, controller.signal, priority);
+							const deferPayloads = Boolean(data.name === "ofdgoRenderPage" && (data.deferPayloads || data.args?.[10] === true || data.args?.[6] === true));
+							decoded = await host.decode(result, controller.signal, priority, deferPayloads ? { deferPayloads: true } : null);
 							controller.signal.throwIfAborted();
 						}
 						catch (error) { await host.release(result, {temporaryOnly:true}); throw error; }
@@ -1425,5 +1522,5 @@ export function directoryPicker() {
 }
 
 function requestKey(worker, data) {
-	return worker.shared ? JSON.stringify([data.engineID, data.id]) : data.id;
+	return worker.shared ? `${data.engineID}:${data.id}` : data.id;
 }

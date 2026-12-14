@@ -48,38 +48,42 @@ func pdfGeometryPath(ctx context.Context, source pdfgo.Path, matrix pdfgo.Matrix
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path := make(GeometryPath, len(source.Segments))
-	for i, segment := range source.Segments {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	path := make(GeometryPath, len(source.Ops))
+	ptOff := 0
+	for i, op := range source.Ops {
+		if i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		var count int
-		switch segment.Operator {
-		case "M":
+		switch op {
+		case pdfgo.PathMoveTo:
 			path[i].Verb, count = GeometryMove, 1
-		case "L":
+		case pdfgo.PathLineTo:
 			path[i].Verb, count = GeometryLine, 1
-		case "B":
+		case pdfgo.PathCurveTo:
 			path[i].Verb, count = GeometryCubic, 3
-		case "C":
+		case pdfgo.PathClose:
 			path[i].Verb = GeometryClose
 		default:
-			return nil, fmt.Errorf("invalid PDF path operator %q", segment.Operator)
+			return nil, fmt.Errorf("invalid PDF path operator %d", op)
 		}
-		if len(segment.Points) != count {
-			return nil, fmt.Errorf("invalid PDF path operands for %s", segment.Operator)
+		if ptOff+count > len(source.Points) {
+			return nil, fmt.Errorf("invalid PDF path operands for %d", op)
 		}
-		var points [3]Point
-		for j, point := range segment.Points {
-			point = matrix.Apply(point)
-			points[j] = Point{X: point.X, Y: point.Y}
+		if count == 1 {
+			pt := matrix.Apply(source.Points[ptOff])
+			path[i].End = Point{X: pt.X, Y: pt.Y}
+		} else if count == 3 {
+			c1 := matrix.Apply(source.Points[ptOff])
+			c2 := matrix.Apply(source.Points[ptOff+1])
+			end := matrix.Apply(source.Points[ptOff+2])
+			path[i].Control1 = Point{X: c1.X, Y: c1.Y}
+			path[i].Control2 = Point{X: c2.X, Y: c2.Y}
+			path[i].End = Point{X: end.X, Y: end.Y}
 		}
-		if count != 0 {
-			path[i].End = points[count-1]
-		}
-		if count == 3 {
-			path[i].Control1, path[i].Control2 = points[0], points[1]
-		}
+		ptOff += count
 	}
 	if err := path.validate(); err != nil {
 		return nil, err
@@ -91,24 +95,28 @@ func pdfGeometryPath(ctx context.Context, source pdfgo.Path, matrix pdfgo.Matrix
 // 入参: outline 字形轮廓, matrix 字形到页面的变换
 // 返回: pdfgo.Path 页面路径, error 非字体轮廓指令
 func pdfGlyphPath(outline GeometryPath, matrix pdfgo.Matrix) (pdfgo.Path, error) {
-	path := pdfgo.Path{Segments: make([]pdfgo.Segment, 0, len(outline))}
+	path := pdfgo.Path{Ops: make([]pdfgo.PathOp, 0, len(outline)), Points: make([]pdfgo.Point, 0, len(outline)*2)}
 	var current, start Point
 	point := func(p Point) pdfgo.Point { return matrix.Apply(pdfgo.Point{X: p.X, Y: p.Y}) }
 	for _, segment := range outline {
 		switch segment.Verb {
 		case GeometryMove:
 			start = segment.End
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "M", Points: []pdfgo.Point{point(segment.End)}})
+			path.Ops = append(path.Ops, pdfgo.PathMoveTo)
+			path.Points = append(path.Points, point(segment.End))
 		case GeometryLine:
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "L", Points: []pdfgo.Point{point(segment.End)}})
+			path.Ops = append(path.Ops, pdfgo.PathLineTo)
+			path.Points = append(path.Points, point(segment.End))
 		case GeometryQuad:
 			c1 := Point{X: current.X + (segment.Control1.X-current.X)*2/3, Y: current.Y + (segment.Control1.Y-current.Y)*2/3}
 			c2 := Point{X: segment.End.X + (segment.Control1.X-segment.End.X)*2/3, Y: segment.End.Y + (segment.Control1.Y-segment.End.Y)*2/3}
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "B", Points: []pdfgo.Point{point(c1), point(c2), point(segment.End)}})
+			path.Ops = append(path.Ops, pdfgo.PathCurveTo)
+			path.Points = append(path.Points, point(c1), point(c2), point(segment.End))
 		case GeometryCubic:
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "B", Points: []pdfgo.Point{point(segment.Control1), point(segment.Control2), point(segment.End)}})
+			path.Ops = append(path.Ops, pdfgo.PathCurveTo)
+			path.Points = append(path.Points, point(segment.Control1), point(segment.Control2), point(segment.End))
 		case GeometryClose:
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "C"})
+			path.Ops = append(path.Ops, pdfgo.PathClose)
 			current = start
 			continue
 		default:
@@ -203,8 +211,11 @@ func pdfBounds(points []pdfgo.Point) Box {
 // 入参: path PDF路径
 // 返回: bool 是否没有坐标
 func pdfPaintedPathEmpty(path pdfgo.Path) bool {
-	for _, segment := range path.Segments {
-		if segment.Operator != "C" || len(segment.Points) != 0 {
+	if len(path.Points) != 0 {
+		return false
+	}
+	for _, op := range path.Ops {
+		if op != pdfgo.PathClose {
 			return false
 		}
 	}
@@ -477,7 +488,7 @@ func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCo
 		return fallback()
 	}
 	if !stroke && node.path != nil && node.path.Fill && !node.path.Stroke && node.path.StrokeMatrix == (pdfgo.Matrix{}) {
-		if _, hairlines := pdfSplitDegenerateFillPath(node.path.Path, p.matrix); len(hairlines.Segments) != 0 {
+		if _, hairlines := pdfSplitDegenerateFillPath(node.path.Path, p.matrix); len(hairlines.Ops) != 0 {
 			return fallback()
 		}
 	}
@@ -490,8 +501,8 @@ func (p *pdfImporter) compileCoverage(node pdfCompositeNode, stroke bool) (pdfCo
 		return fallback()
 	}
 	style, _, _ := node.style()
-	for _, clip := range style.Clips {
-		if len(clip.Text) != 0 {
+	for cur := style.Clips; cur != nil; cur = cur.Parent {
+		if len(cur.Path.Text) != 0 {
 			return fallback()
 		}
 	}
@@ -693,38 +704,38 @@ func pdfGeometryPathBounds(path GeometryPath) Box {
 // 入参: path PDF裁剪路径, matrix 页面变换
 // 返回: Box 页面矩形, bool 是否为轴对齐矩形
 func pdfClipAxisBox(path pdfgo.Path, matrix pdfgo.Matrix) (Box, bool) {
-	if len(path.Text) != 0 || len(path.Segments) < 4 || len(path.Segments) > 6 {
+	if len(path.Text) != 0 || len(path.Ops) < 4 || len(path.Ops) > 6 || len(path.Points) < 4 {
 		return Box{}, false
 	}
 	var points [4]pdfgo.Point
 	for index := range 4 {
-		segment := path.Segments[index]
-		operator := "L"
+		operator := pdfgo.PathLineTo
 		if index == 0 {
-			operator = "M"
+			operator = pdfgo.PathMoveTo
 		}
-		if segment.Operator != operator || len(segment.Points) != 1 {
+		if path.Ops[index] != operator {
 			return Box{}, false
 		}
-		points[index] = matrix.Apply(segment.Points[0])
+		points[index] = matrix.Apply(path.Points[index])
 		if !finite(points[index].X) || !finite(points[index].Y) {
 			return Box{}, false
 		}
 	}
-	end := 4
-	if end < len(path.Segments) && path.Segments[end].Operator == "L" {
-		if len(path.Segments[end].Points) != 1 || matrix.Apply(path.Segments[end].Points[0]) != points[0] {
+	end, ptIdx := 4, 4
+	if end < len(path.Ops) && path.Ops[end] == pdfgo.PathLineTo {
+		if ptIdx >= len(path.Points) || matrix.Apply(path.Points[ptIdx]) != points[0] {
+			return Box{}, false
+		}
+		end++
+		ptIdx++
+	}
+	if end < len(path.Ops) {
+		if path.Ops[end] != pdfgo.PathClose {
 			return Box{}, false
 		}
 		end++
 	}
-	if end < len(path.Segments) {
-		if path.Segments[end].Operator != "C" || len(path.Segments[end].Points) != 0 {
-			return Box{}, false
-		}
-		end++
-	}
-	if end != len(path.Segments) {
+	if end != len(path.Ops) || ptIdx != len(path.Points) {
 		return Box{}, false
 	}
 	a, b, c, d := points[0], points[1], points[2], points[3]
@@ -801,34 +812,33 @@ func pdfClipPolygonEdge(poly []pdfgo.Point, axis int, edge float64) []pdfgo.Poin
 // pdfClipExtremeLinearPath 对坐标绝对值极端越界的纯直线闭合填充路径按生效矩形裁剪框预先裁剪
 // 入参: path PDF路径, matrix 页面变换, clips 当前裁剪链, pageWidth 页面宽, pageHeight 页面高
 // 返回: pdfgo.Path 裁剪后路径, bool 是否执行了裁剪, bool 裁剪后是否为空
-func pdfClipExtremeLinearPath(path pdfgo.Path, matrix pdfgo.Matrix, clips []pdfgo.Path, pageWidth, pageHeight float64) (pdfgo.Path, bool, bool) {
-	if pageWidth <= 0 || pageHeight <= 0 || len(path.Segments) < 3 {
+func pdfClipExtremeLinearPath(path pdfgo.Path, matrix pdfgo.Matrix, clips *pdfgo.ClipNode, pageWidth, pageHeight float64) (pdfgo.Path, bool, bool) {
+	if pageWidth <= 0 || pageHeight <= 0 || len(path.Ops) < 3 {
 		return path, false, false
 	}
 	const extremeLimit = 1e6
 	extreme := false
-	for _, seg := range path.Segments {
-		switch seg.Operator {
-		case "M", "L":
-			if len(seg.Points) != 1 {
+	ptOff := 0
+	for _, op := range path.Ops {
+		switch op {
+		case pdfgo.PathMoveTo, pdfgo.PathLineTo:
+			if ptOff >= len(path.Points) {
 				return path, false, false
 			}
-			pt := matrix.Apply(seg.Points[0])
+			pt := matrix.Apply(path.Points[ptOff])
+			ptOff++
 			if !finite(pt.X) || !finite(pt.Y) {
 				return path, false, false
 			}
 			if math.Abs(pt.X) > extremeLimit || math.Abs(pt.Y) > extremeLimit {
 				extreme = true
 			}
-		case "C":
-			if len(seg.Points) != 0 {
-				return path, false, false
-			}
+		case pdfgo.PathClose:
 		default:
 			return path, false, false
 		}
 	}
-	if !extreme {
+	if ptOff != len(path.Points) || !extreme {
 		return path, false, false
 	}
 	inverse, ok := matrix.Inverse()
@@ -836,8 +846,8 @@ func pdfClipExtremeLinearPath(path pdfgo.Path, matrix pdfgo.Matrix, clips []pdfg
 		return path, false, false
 	}
 	x0, y0, x1, y1 := 0.0, 0.0, pageWidth, pageHeight
-	for _, clip := range clips {
-		if rect, isRect := pdfClipAxisBox(clip, matrix); isRect {
+	for cur := clips; cur != nil; cur = cur.Parent {
+		if rect, isRect := pdfClipAxisBox(cur.Path, matrix); isRect {
 			x0, y0 = math.Max(x0, rect.X), math.Max(y0, rect.Y)
 			x1, y1 = math.Min(x1, rect.X+rect.W), math.Min(y1, rect.Y+rect.H)
 		}
@@ -845,7 +855,8 @@ func pdfClipExtremeLinearPath(path pdfgo.Path, matrix pdfgo.Matrix, clips []pdfg
 	if x1 <= x0 || y1 <= y0 {
 		return pdfgo.Path{EvenOdd: path.EvenOdd}, true, true
 	}
-	var result []pdfgo.Segment
+	var resOps []pdfgo.PathOp
+	var resPts []pdfgo.Point
 	var poly []pdfgo.Point
 	flush := func() {
 		if len(poly) < 3 {
@@ -858,82 +869,84 @@ func pdfClipExtremeLinearPath(path pdfgo.Path, matrix pdfgo.Matrix, clips []pdfg
 		clipped = pdfClipPolygonEdge(clipped, 3, y1)
 		if len(clipped) >= 3 {
 			for i, pt := range clipped {
-				op := "L"
+				op := pdfgo.PathLineTo
 				if i == 0 {
-					op = "M"
+					op = pdfgo.PathMoveTo
 				}
-				result = append(result, pdfgo.Segment{Operator: op, Points: []pdfgo.Point{inverse.Apply(pt)}})
+				resOps = append(resOps, op)
+				resPts = append(resPts, inverse.Apply(pt))
 			}
-			result = append(result, pdfgo.Segment{Operator: "C"})
+			resOps = append(resOps, pdfgo.PathClose)
 		}
 		poly = poly[:0]
 	}
-	for _, seg := range path.Segments {
-		switch seg.Operator {
-		case "M":
+	ptOff = 0
+	for _, op := range path.Ops {
+		switch op {
+		case pdfgo.PathMoveTo:
 			flush()
-			poly = append(poly, matrix.Apply(seg.Points[0]))
-		case "L":
-			poly = append(poly, matrix.Apply(seg.Points[0]))
-		case "C":
+			poly = append(poly, matrix.Apply(path.Points[ptOff]))
+			ptOff++
+		case pdfgo.PathLineTo:
+			poly = append(poly, matrix.Apply(path.Points[ptOff]))
+			ptOff++
+		case pdfgo.PathClose:
 			flush()
 		}
 	}
 	flush()
-	return pdfgo.Path{EvenOdd: path.EvenOdd, Segments: result}, true, len(result) == 0
+	return pdfgo.Path{EvenOdd: path.EvenOdd, Ops: resOps, Points: resPts}, true, len(resOps) == 0
 }
 
 // pdfDegenerateFillSubpath 零分配判定单个填充子路径是否为共线零面积退化细线
-// 入参: sub 单个子路径指令切片, matrix 页面变换矩阵
+// 入参: ops 子路径操作切片, pts 子路径点切片, matrix 页面变换矩阵
 // 返回: pdfgo.Point 投影最小端点原始坐标, pdfgo.Point 投影最大端点原始坐标, bool 是否为共线细线
-func pdfDegenerateFillSubpath(sub []pdfgo.Segment, matrix pdfgo.Matrix) (pdfgo.Point, pdfgo.Point, bool) {
+func pdfDegenerateFillSubpath(ops []pdfgo.PathOp, pts []pdfgo.Point, matrix pdfgo.Matrix) (pdfgo.Point, pdfgo.Point, bool) {
 	var p0, farthestPt pdfgo.Point
 	var p0Raw pdfgo.Point
 	ptCount := 0
 	maxDist := 0.0
-	for _, seg := range sub {
-		switch seg.Operator {
-		case "M", "L":
-			if len(seg.Points) != 1 {
+	for _, op := range ops {
+		switch op {
+		case pdfgo.PathMoveTo, pdfgo.PathLineTo:
+			if ptCount >= len(pts) {
 				return pdfgo.Point{}, pdfgo.Point{}, false
 			}
-			pt := matrix.Apply(seg.Points[0])
+			raw := pts[ptCount]
+			pt := matrix.Apply(raw)
 			if !finite(pt.X) || !finite(pt.Y) {
 				return pdfgo.Point{}, pdfgo.Point{}, false
 			}
 			if ptCount == 0 {
-				p0, p0Raw = pt, seg.Points[0]
+				p0, p0Raw = pt, raw
 			} else if d := math.Hypot(pt.X-p0.X, pt.Y-p0.Y); d > maxDist {
 				maxDist = d
 				farthestPt = pt
 			}
 			ptCount++
-		case "C":
+		case pdfgo.PathClose:
 		default:
 			return pdfgo.Point{}, pdfgo.Point{}, false
 		}
 	}
-	if ptCount < 2 || maxDist <= 1e-6 {
+	if ptCount < 2 || ptCount != len(pts) || maxDist <= 1e-6 {
 		return pdfgo.Point{}, pdfgo.Point{}, false
 	}
 	dx, dy := farthestPt.X-p0.X, farthestPt.Y-p0.Y
 	minProj, maxProj := 0.0, 0.0
 	minRaw, maxRaw := p0Raw, p0Raw
-	for _, seg := range sub {
-		if seg.Operator != "M" && seg.Operator != "L" {
-			continue
-		}
-		pt := matrix.Apply(seg.Points[0])
+	for _, raw := range pts {
+		pt := matrix.Apply(raw)
 		perp := math.Abs((pt.X-p0.X)*dy-(pt.Y-p0.Y)*dx) / maxDist
 		if perp > 1e-6 {
 			return pdfgo.Point{}, pdfgo.Point{}, false
 		}
 		proj := ((pt.X-p0.X)*dx + (pt.Y-p0.Y)*dy) / maxDist
 		if proj < minProj {
-			minProj, minRaw = proj, seg.Points[0]
+			minProj, minRaw = proj, raw
 		}
 		if proj > maxProj {
-			maxProj, maxRaw = proj, seg.Points[0]
+			maxProj, maxRaw = proj, raw
 		}
 	}
 	if maxProj-minProj <= 1e-6 {
@@ -946,49 +959,58 @@ func pdfDegenerateFillSubpath(sub []pdfgo.Segment, matrix pdfgo.Matrix) (pdfgo.P
 // 入参: path PDF路径, matrix 页面变换矩阵
 // 返回: pdfgo.Path 保留原填充的子路径, pdfgo.Path 需按极细描边绘制的退化线段
 func pdfSplitDegenerateFillPath(path pdfgo.Path, matrix pdfgo.Matrix) (pdfgo.Path, pdfgo.Path) {
-	segs := path.Segments
-	if len(segs) < 2 {
+	ops, pts := path.Ops, path.Points
+	if len(ops) < 2 {
 		return path, pdfgo.Path{}
 	}
-	var remaining, hairlines []pdfgo.Segment
+	var remOps, hairOps []pdfgo.PathOp
+	var remPts, hairPts []pdfgo.Point
 	hasHairline := false
-	subStart := 0
-	process := func(start, end int) {
-		if end <= start {
+	subOpStart, subPtStart := 0, 0
+	process := func(opStart, opEnd, ptStart, ptEnd int) {
+		if opEnd <= opStart || ptEnd > len(pts) {
 			return
 		}
-		if minRaw, maxRaw, ok := pdfDegenerateFillSubpath(segs[start:end], matrix); ok {
+		if minRaw, maxRaw, ok := pdfDegenerateFillSubpath(ops[opStart:opEnd], pts[ptStart:ptEnd], matrix); ok {
 			if !hasHairline {
 				hasHairline = true
-				remaining = make([]pdfgo.Segment, 0, len(segs)-(end-start))
-				remaining = append(remaining, segs[:start]...)
-				hairlines = make([]pdfgo.Segment, 0, 4)
+				remOps = make([]pdfgo.PathOp, 0, len(ops)-(opEnd-opStart))
+				remOps = append(remOps, ops[:opStart]...)
+				remPts = make([]pdfgo.Point, 0, len(pts)-(ptEnd-ptStart))
+				remPts = append(remPts, pts[:ptStart]...)
+				hairOps = make([]pdfgo.PathOp, 0, 4)
+				hairPts = make([]pdfgo.Point, 0, 4)
 			}
-			hairlines = append(hairlines,
-				pdfgo.Segment{Operator: "M", Points: []pdfgo.Point{minRaw}},
-				pdfgo.Segment{Operator: "L", Points: []pdfgo.Point{maxRaw}},
-			)
+			hairOps = append(hairOps, pdfgo.PathMoveTo, pdfgo.PathLineTo)
+			hairPts = append(hairPts, minRaw, maxRaw)
 			return
 		}
 		if hasHairline {
-			remaining = append(remaining, segs[start:end]...)
+			remOps = append(remOps, ops[opStart:opEnd]...)
+			remPts = append(remPts, pts[ptStart:ptEnd]...)
 		}
 	}
-	for i, seg := range segs {
-		if seg.Operator == "M" && i > subStart {
-			process(subStart, i)
-			subStart = i
+	ptOff := 0
+	for i, op := range ops {
+		if op == pdfgo.PathMoveTo && i > subOpStart {
+			process(subOpStart, i, subPtStart, ptOff)
+			subOpStart, subPtStart = i, ptOff
 		}
-		if seg.Operator == "C" {
-			process(subStart, i+1)
-			subStart = i + 1
+		switch op {
+		case pdfgo.PathMoveTo, pdfgo.PathLineTo:
+			ptOff++
+		case pdfgo.PathCurveTo:
+			ptOff += 3
+		case pdfgo.PathClose:
+			process(subOpStart, i+1, subPtStart, ptOff)
+			subOpStart, subPtStart = i+1, ptOff
 		}
 	}
-	process(subStart, len(segs))
+	process(subOpStart, len(ops), subPtStart, ptOff)
 	if !hasHairline {
 		return path, pdfgo.Path{}
 	}
-	return pdfgo.Path{EvenOdd: path.EvenOdd, Segments: remaining}, pdfgo.Path{Segments: hairlines}
+	return pdfgo.Path{EvenOdd: path.EvenOdd, Ops: remOps, Points: remPts}, pdfgo.Path{Ops: hairOps, Points: hairPts}
 }
 
 // newPDFCompositeClip 封装规范化裁剪轮廓及其外接框与矩形判定
@@ -1007,22 +1029,24 @@ func newPDFCompositeClip(key [32]byte, path GeometryPath) *pdfCompositeClip {
 // coverageClip 按完整路径、变换和页面范围复用只读裁剪，前缀增量缓存并跳过冗余矩形裁剪
 // 入参: paths 无文字裁剪的路径集合, geometry 几何后端
 // 返回: *pdfCompositeClip 共享只读轮廓与外接框, error 几何或取消错误
-func (p *pdfImporter) coverageClip(paths []pdfgo.Path, geometry GeometryBackend) (*pdfCompositeClip, error) {
+func (p *pdfImporter) coverageClip(paths *pdfgo.ClipNode, geometry GeometryBackend) (*pdfCompositeClip, error) {
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
 	}
 	pageBox := Box{W: p.pageWidth, H: p.pageHeight}
 	clip := &pdfCompositeClip{path: geometryRectangle(pageBox), box: pageBox, rect: pageBox, isRect: true}
-	if len(paths) == 0 {
+	if paths == nil {
 		return clip, nil
 	}
-	effective := make([]pdfgo.Path, 0, len(paths))
-	for _, path := range paths {
+	var effStack [16]pdfgo.Path
+	effective := effStack[:0]
+	paths.ForEach(func(path pdfgo.Path) bool {
 		if pageBox.W > 0 && pageBox.H > 0 && codecpdf.ClipContainsBoundary(path, p.matrix, pageBox.X, pageBox.Y, pageBox.W, pageBox.H) {
-			continue
+			return true
 		}
 		effective = append(effective, path)
-	}
+		return true
+	})
 	if len(effective) == 0 {
 		return clip, nil
 	}
@@ -1037,8 +1061,12 @@ func (p *pdfImporter) coverageClip(paths []pdfgo.Path, geometry GeometryBackend)
 		var stepKey [32]byte
 		cachedStep := false
 		var refKey pdfClipPathRefKey
-		if len(path.Segments) > 0 && len(path.Text) == 0 {
-			refKey = pdfClipPathRefKey{segments: &path.Segments[0], length: len(path.Segments), evenOdd: path.EvenOdd, matrix: p.matrix}
+		if len(path.Ops) > 0 && len(path.Text) == 0 {
+			var ptsPtr *pdfgo.Point
+			if len(path.Points) > 0 {
+				ptsPtr = &path.Points[0]
+			}
+			refKey = pdfClipPathRefKey{ops: &path.Ops[0], opsLen: len(path.Ops), points: ptsPtr, ptsLen: len(path.Points), evenOdd: path.EvenOdd, matrix: p.matrix}
 			if compositeCache.clipPathKeys != nil {
 				stepKey, cachedStep = compositeCache.clipPathKeys[refKey]
 			}
@@ -1049,7 +1077,7 @@ func (p *pdfImporter) coverageClip(paths []pdfgo.Path, geometry GeometryBackend)
 			if err != nil {
 				return nil, err
 			}
-			if refKey.segments != nil {
+			if refKey.ops != nil {
 				if compositeCache.clipPathKeys == nil {
 					compositeCache.clipPathKeys = make(map[pdfClipPathRefKey][32]byte)
 				}
@@ -1155,6 +1183,7 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 		if p.rasterMaskAllowed(err) {
 			mask := mark.Style.SoftMask
 			copied := mark
+			copied.Path = mark.Path.Clone()
 			copied.Style.SoftMask = nil
 			return p.rasterGroup(pdfgo.GroupMark{Alpha: 1, SoftMask: mask}, func(v pdfgo.Visitor) error { return v.Path(copied) })
 		}
@@ -1178,7 +1207,7 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 			mark.Path = clippedPath
 		}
 		remaining, hairlines := pdfSplitDegenerateFillPath(mark.Path, p.matrix)
-		if len(hairlines.Segments) != 0 {
+		if len(hairlines.Ops) != 0 {
 			hairlineStyle := mark.Style
 			hairlineStyle.Stroke = mark.Style.Fill
 			hairlineStyle.StrokeOverprint = mark.Style.FillOverprint
@@ -1189,7 +1218,7 @@ func (p *pdfImporter) appendPath(mark pdfgo.PathMark) error {
 			hairlineStyle.Dash = nil
 			hairlineStyle.DashPhase = 0
 			hairlineMark := pdfgo.PathMark{Sequence: mark.Sequence, Path: hairlines, Style: hairlineStyle, Fill: false, Stroke: true}
-			if len(remaining.Segments) == 0 {
+			if len(remaining.Ops) == 0 {
 				mark = hairlineMark
 			} else {
 				mark.Path = remaining
@@ -1412,23 +1441,26 @@ func (p *pdfImporter) sharedClipObjects(objects []GraphicObject) ([]GraphicObjec
 // clips 省略覆盖对象边界的矩形裁剪，复用其余几何并保留位移及路径交集
 // 入参: paths 裁剪路径, origin 对象边界
 // 返回: *Clips OFD裁剪区域，无裁剪时为空, error 未解析的裁剪字形
-func (p *pdfImporter) clips(paths []pdfgo.Path, origin Box) (*Clips, error) {
-	if len(paths) == 0 {
+func (p *pdfImporter) clips(paths *pdfgo.ClipNode, origin Box) (*Clips, error) {
+	n := paths.Len()
+	if n == 0 {
 		return nil, nil
 	}
 	var clips *Clips
 	var areas []ClipArea
 	translation := ""
-	for _, path := range paths {
+	var clipErr error
+	paths.ForEach(func(path pdfgo.Path) bool {
 		if err := p.ctx.Err(); err != nil {
-			return nil, err
+			clipErr = err
+			return false
 		}
 		if codecpdf.ClipContainsBoundary(path, p.matrix, origin.X, origin.Y, origin.W, origin.H) {
-			continue
+			return true
 		}
 		if clips == nil {
-			clips = &Clips{Clip: make([]Clip, 0, len(paths))}
-			areas = make([]ClipArea, len(paths))
+			clips = &Clips{Clip: make([]Clip, 0, n)}
+			areas = make([]ClipArea, n)
 			if origin.X != 0 || origin.Y != 0 {
 				translation = pdfNumbers(1, 0, 0, 1, -origin.X, -origin.Y)
 			}
@@ -1436,10 +1468,11 @@ func (p *pdfImporter) clips(paths []pdfgo.Path, origin Box) (*Clips, error) {
 		index := len(clips.Clip)
 		area := &areas[index]
 		area.CTM = translation
-		if len(path.Segments) != 0 {
+		if len(path.Ops) != 0 {
 			encoded, err := p.clipPath(path)
 			if err != nil {
-				return nil, err
+				clipErr = err
+				return false
 			}
 			area.Path = encoded.path[:1:1]
 		}
@@ -1449,7 +1482,8 @@ func (p *pdfImporter) clips(paths []pdfgo.Path, origin Box) (*Clips, error) {
 				count := p.objects.len()
 				textCount := p.report.TextObjects
 				if err := p.text(pdfgo.TextMark{Font: mark.Font, Glyphs: mark.Glyphs, Positions: mark.Positions, Matrix: mark.Matrix, Size: mark.Size, HorizontalScale: mark.HorizontalScale, Mode: 7, Clip: mark, Style: pdfgo.Style{Fill: pdfgo.Paint{Alpha: 1}}}); err != nil {
-					return nil, err
+					clipErr = err
+					return false
 				}
 				p.objects.truncate(count)
 				p.report.TextObjects = textCount
@@ -1467,6 +1501,10 @@ func (p *pdfImporter) clips(paths []pdfgo.Path, origin Box) (*Clips, error) {
 			area.Path = []PathObject{{Boundary: "0 0 1 1", AbbreviatedData: "M 0 0 C", Fill: &fill, Stroke: &stroke}}
 		}
 		clips.Clip = append(clips.Clip, Clip{Area: areas[index : index+1 : index+1]})
+		return true
+	})
+	if clipErr != nil {
+		return nil, clipErr
 	}
 	return clips, nil
 }

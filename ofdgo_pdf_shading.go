@@ -429,13 +429,15 @@ func pdfAxialBackground(shading *AxialShd, box Box) (string, error) {
 // 入参: node 原图元, box 定义域矩形, matrix 定义域到页面的变换
 // 返回: pdfCompositeNode 带独立裁剪的图元
 func pdfShadingClippedNode(node pdfCompositeNode, box pdfgo.Rectangle, matrix pdfgo.Matrix) pdfCompositeNode {
-	clip := pdfgo.Path{Segments: []pdfgo.Segment{
-		{Operator: "M", Points: []pdfgo.Point{matrix.Apply(pdfgo.Point{X: box.XMin, Y: box.YMin})}},
-		{Operator: "L", Points: []pdfgo.Point{matrix.Apply(pdfgo.Point{X: box.XMax, Y: box.YMin})}},
-		{Operator: "L", Points: []pdfgo.Point{matrix.Apply(pdfgo.Point{X: box.XMax, Y: box.YMax})}},
-		{Operator: "L", Points: []pdfgo.Point{matrix.Apply(pdfgo.Point{X: box.XMin, Y: box.YMax})}},
-		{Operator: "C"},
-	}}
+	clip := pdfgo.Path{
+		Ops: []pdfgo.PathOp{pdfgo.PathMoveTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathClose},
+		Points: []pdfgo.Point{
+			matrix.Apply(pdfgo.Point{X: box.XMin, Y: box.YMin}),
+			matrix.Apply(pdfgo.Point{X: box.XMax, Y: box.YMin}),
+			matrix.Apply(pdfgo.Point{X: box.XMax, Y: box.YMax}),
+			matrix.Apply(pdfgo.Point{X: box.XMin, Y: box.YMax}),
+		},
+	}
 	var style *pdfgo.Style
 	if node.path != nil {
 		mark := *node.path
@@ -450,7 +452,7 @@ func pdfShadingClippedNode(node pdfCompositeNode, box pdfgo.Rectangle, matrix pd
 		node.image = &mark
 		style = &mark.Style
 	}
-	style.Clips = append(append([]pdfgo.Path(nil), style.Clips...), clip)
+	style.Clips = style.Clips.Append(clip)
 	return node
 }
 
@@ -529,7 +531,8 @@ func (p *pdfImporter) gradientSegments(stops []pdfgo.GradientStop, space *pdfgo.
 		}
 		paint := pdfgo.Paint{RGB: stop.RGB, Alpha: 1}
 		if cmyk {
-			paint.CMYK = &stop.Values
+			paint.CMYK = stop.Values
+			paint.HasCMYK = true
 		}
 		color, err := p.color(paint, intent)
 		if err != nil {
@@ -896,7 +899,7 @@ func (p *pdfImporter) gradientPath(mark pdfgo.PathMark) error {
 		case paint.Mesh != nil:
 			space = paint.Mesh.Space
 		}
-		if space != nil && space.Calibrated() || paint.CMYK == nil && (space == nil || space.Model != "DeviceCMYK") {
+		if space != nil && space.Calibrated() || !paint.HasCMYK && (space == nil || space.Model != "DeviceCMYK") {
 			cmyk = false
 			break
 		}
@@ -1574,11 +1577,15 @@ func (p *pdfImporter) color(paint pdfgo.Paint, intent pdfgo.Name) (*FillColor, e
 		}
 		return &FillColor{ColorSpace: id, Value: value, Alpha: &alpha}, nil
 	}
-	cmyk := paint.CMYK
-	if cmyk == nil && paint.Space != nil && paint.Space.Model == "DeviceCMYK" && !paint.Space.Calibrated() {
-		cmyk = &paint.Values
+	var cmykVals [4]float64
+	hasCMYK := paint.HasCMYK
+	if hasCMYK {
+		cmykVals = paint.CMYK
+	} else if paint.Space != nil && paint.Space.Model == "DeviceCMYK" && !paint.Space.Calibrated() {
+		cmykVals = paint.Values
+		hasCMYK = true
 	}
-	if cmyk != nil && (paint.Space == nil || !paint.Space.Calibrated()) {
+	if hasCMYK && (paint.Space == nil || !paint.Space.Calibrated()) {
 		if p.cmykSpace == "" {
 			cmykID, err := p.editor.nextID()
 			if err != nil {
@@ -1587,7 +1594,7 @@ func (p *pdfImporter) color(paint pdfgo.Paint, intent pdfgo.Name) (*FillColor, e
 			p.cmykSpace = cmykID
 			p.editor.resources = append(p.editor.resources, editorResource{space: &ColorSpace{ID: p.cmykSpace, Type: "CMYK", BitsPerComponent: 16}})
 		}
-		v := cmyk
+		v := cmykVals
 		return &FillColor{ColorSpace: p.cmykSpace, Value: pdfNumbers(math.Round(v[0]*65535), math.Round(v[1]*65535), math.Round(v[2]*65535), math.Round(v[3]*65535)), Alpha: &alpha}, nil
 	}
 	if paint.Space.Calibrated() {
@@ -1842,7 +1849,7 @@ func (p *pdfImporter) meshColor(paint pdfgo.Paint, box Box) (*FillColor, error) 
 				if nativeCMYK {
 					var cmykVals [4]float64
 					copy(cmykVals[:], values)
-					color = pdfgo.Paint{CMYK: &cmykVals, Alpha: 1}
+					color = pdfgo.Paint{CMYK: cmykVals, HasCMYK: true, Alpha: 1}
 				} else {
 					rgb, err := mesh.Space.SRGB(values[:comp], mesh.Intent)
 					if err != nil {
@@ -1902,7 +1909,11 @@ func (c *pdfCompositor) mesh(mesh *pdfgo.MeshGradient, space *pdfgo.ColorSpace, 
 		}
 		c.cache.meshes[mesh] = prepared
 	}
-	options := codecpdf.MeshRasterOptions{Matrix: c.importer.matrix, Origin: pdfgo.Point{X: c.box.X, Y: c.box.Y}, DPI: c.importer.rasterDPI, Width: c.width, Height: c.height, Workers: conversionWorkers(c.importer.ctx), SoftMask: c.softMask}
+	workers := conversionWorkers(c.importer.ctx)
+	if c.parallel {
+		workers = 1
+	}
+	options := codecpdf.MeshRasterOptions{Matrix: c.importer.matrix, Origin: pdfgo.Point{X: c.box.X, Y: c.box.Y}, DPI: c.importer.rasterDPI, Width: c.width, Height: c.height, Workers: workers, SoftMask: c.softMask}
 	pixels, err := codecpdf.MeshRasterPrepared(c.importer.ctx, mesh, prepared, space, converter, options)
 	if err != nil {
 		return nil, err

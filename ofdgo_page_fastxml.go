@@ -25,6 +25,12 @@ import (
 	"unicode/utf8"
 )
 
+// fastPow10Table 预计算0至15次幂10的精确IEEE-754双精度值，供无分配十进制浮点解析查表
+var fastPow10Table = [16]float64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+}
+
 // fastXMLScannerPool 复用页面快速XML扫描器的解析期临时缓冲切片
 var fastXMLScannerPool = sync.Pool{
 	New: func() any {
@@ -398,7 +404,7 @@ func (s *fastXMLScanner) nextChildOrEndSkip(parentFullName []byte, skipPathImage
 				s.failed = true
 				return fastXMLTag{}, false
 			}
-			endName := bytes.TrimRight(d[endStart:endStart+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(d[endStart : endStart+gt])
 			if !bytes.Equal(endName, parentFullName) {
 				s.failed = true
 				return fastXMLTag{}, false
@@ -706,7 +712,7 @@ func (s *fastXMLScanner) skipElement(tag fastXMLTag) bool {
 			}
 			depth--
 			if depth == 0 {
-				endName := bytes.TrimRight(d[s.pos+2:s.pos+2+gt], " \t\r\n")
+				endName := trimRightASCIIWhitespace(d[s.pos+2 : s.pos+2+gt])
 				if !bytes.Equal(endName, tag.fullName) {
 					s.failed = true
 					return false
@@ -797,7 +803,7 @@ func (s *fastXMLScanner) readCharData(tag fastXMLTag) (string, bool) {
 		endPos := start + lt
 		gt := bytes.IndexByte(d[endPos+2:], '>')
 		if gt >= 0 {
-			endName := bytes.TrimRight(d[endPos+2:endPos+2+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(d[endPos+2 : endPos+2+gt])
 			if bytes.Equal(endName, tag.fullName) {
 				s.pos = endPos + 2 + gt + 1
 				s.popNS(tag.nsMark)
@@ -832,7 +838,7 @@ func (s *fastXMLScanner) readCharData(tag fastXMLTag) (string, bool) {
 				s.failed = true
 				return "", false
 			}
-			endName := bytes.TrimRight(d[s.pos+2:s.pos+2+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(d[s.pos+2 : s.pos+2+gt])
 			if !bytes.Equal(endName, tag.fullName) {
 				s.failed = true
 				return "", false
@@ -1000,9 +1006,7 @@ func (s *fastXMLScanner) decodePageChildren(parent fastXMLTag, page *PageContent
 				}
 				continue
 			}
-			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
-				return decodeOFDActions(d, st, &page.Actions)
-			}) {
+			if !s.decodeActions(child, &page.Actions) {
 				return false
 			}
 		default:
@@ -1552,9 +1556,7 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 				}
 				continue
 			}
-			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
-				return decodeOFDActions(d, st, &value.Actions)
-			}) {
+			if !s.decodeActions(child, &value.Actions) {
 				return false
 			}
 		default:
@@ -1843,9 +1845,7 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 			}
 			p.Clips = clips
 		case "Actions":
-			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
-				return decodeOFDActions(d, st, &p.Actions)
-			}) {
+			if !s.decodeActions(child, &p.Actions) {
 				return false
 			}
 		default:
@@ -1994,9 +1994,7 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			}
 			img.Clips = clips
 		case "Actions":
-			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
-				return decodeOFDActions(d, st, &img.Actions)
-			}) {
+			if !s.decodeActions(child, &img.Actions) {
 				return false
 			}
 		default:
@@ -2164,9 +2162,7 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 				}
 				continue
 			}
-			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
-				return decodeOFDActions(d, st, &c.Actions)
-			}) {
+			if !s.decodeActions(child, &c.Actions) {
 				return false
 			}
 		default:
@@ -2177,30 +2173,10 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 	}
 }
 
-// decodeFillColor 快速解析纯色FillColor或StrokeColor，遇到包含渐变或底纹子节点时无缝转交标准库
+// decodeFillColor 零反射解析纯色、轴向渐变与径向渐变FillColor或StrokeColor，网格和底纹子元素局部回退标准库
 // 入参: tag 颜色起始标签
 // 返回: *FillColor 颜色指针, bool 是否成功
 func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
-	if !tag.selfEnd {
-		savedPos := s.pos
-		s.skipWS()
-		if !(s.pos+2 < len(s.data) && s.data[s.pos] == '<' && s.data[s.pos+1] == '/') {
-			s.pos = savedPos
-			var out *FillColor
-			if !s.decodeSubtreeViaStd(tag, func(d *xml.Decoder, st xml.StartElement) error {
-				return d.DecodeElement(&out, &st)
-			}) {
-				return nil, false
-			}
-			return out, true
-		}
-		gt := bytes.IndexByte(s.data[s.pos+2:], '>')
-		if gt < 0 || !bytes.Equal(bytes.TrimRight(s.data[s.pos+2:s.pos+2+gt], " \t\r\n"), tag.fullName) {
-			s.failed = true
-			return nil, false
-		}
-		s.pos += 2 + gt + 1
-	}
 	fc := s.arena.allocFillColor()
 	for _, a := range tag.attrs {
 		switch string(a.local) {
@@ -2218,7 +2194,7 @@ func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
 			fc.ColorSpace = v
 		case "Index":
 			v := 0
-			if len(bytes.TrimSpace(a.val)) != 0 {
+			if len(trimASCIIWhitespace(a.val)) != 0 {
 				var ok bool
 				v, ok = parseFastXMLInt(a.val)
 				if !ok {
@@ -2228,7 +2204,7 @@ func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
 			fc.Index = s.arena.allocInt(v)
 		case "Alpha":
 			v := 0
-			if len(bytes.TrimSpace(a.val)) != 0 {
+			if len(trimASCIIWhitespace(a.val)) != 0 {
 				var ok bool
 				v, ok = parseFastXMLInt(a.val)
 				if !ok {
@@ -2238,8 +2214,847 @@ func (s *fastXMLScanner) decodeFillColor(tag fastXMLTag) (*FillColor, bool) {
 			fc.Alpha = s.arena.allocInt(v)
 		}
 	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return fc, true
+	}
+	savedPos := s.pos
+	s.skipWS()
+	if s.pos+2 < len(s.data) && s.data[s.pos] == '<' && s.data[s.pos+1] == '/' {
+		gt := bytes.IndexByte(s.data[s.pos+2:], '>')
+		if gt < 0 || !bytes.Equal(trimRightASCIIWhitespace(s.data[s.pos+2:s.pos+2+gt]), tag.fullName) {
+			s.failed = true
+			return nil, false
+		}
+		s.pos += 2 + gt + 1
+		s.popNS(tag.nsMark)
+		return fc, true
+	}
+	s.pos = savedPos
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	var schemaMesh *LaGouraudShd
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			if s.failed {
+				return nil, false
+			}
+			break
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "AxialShd":
+			shd, ok := s.decodeAxialShd(child)
+			if !ok {
+				return nil, false
+			}
+			fc.AxialShd = shd
+		case "RadialShd":
+			shd, ok := s.decodeRadialShd(child)
+			if !ok {
+				return nil, false
+			}
+			fc.RadialShd = shd
+		case "Pattern":
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return d.DecodeElement(&fc.Pattern, &st)
+			}) {
+				return nil, false
+			}
+		case "GouraudShd":
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return d.DecodeElement(&fc.GouraudShd, &st)
+			}) {
+				return nil, false
+			}
+		case "LaGouraudShd":
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return d.DecodeElement(&fc.LaGouraudShd, &st)
+			}) {
+				return nil, false
+			}
+		case "LaGourandShd":
+			if !s.decodeSubtreeViaStd(child, func(d *xml.Decoder, st xml.StartElement) error {
+				return d.DecodeElement(&schemaMesh, &st)
+			}) {
+				return nil, false
+			}
+		default:
+			fc.unsupported = true
+			if !s.skipElement(child) {
+				return nil, false
+			}
+		}
+	}
+	if fc.LaGouraudShd == nil {
+		fc.LaGouraudShd = schemaMesh
+	}
 	s.popNS(tag.nsMark)
 	return fc, true
+}
+
+// decodeAxialShd 零反射解析轴向渐变参数及其Segment分段列表
+// 入参: tag AxialShd起始标签
+// 返回: *AxialShd 轴向渐变, bool 是否成功
+func (s *fastXMLScanner) decodeAxialShd(tag fastXMLTag) (*AxialShd, bool) {
+	shd := &AxialShd{}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "MapType":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.MapType = v
+		case "Extend":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.Extend = v
+		case "StartPoint":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.StartPoint = v
+		case "EndPoint":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.EndPoint = v
+		case "MapUnit":
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return nil, false
+				}
+				shd.MapUnit = v
+			}
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return shd, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return shd, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Segment" {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		seg, ok := s.decodeShdSegment(child)
+		if !ok {
+			return nil, false
+		}
+		shd.Segment = append(shd.Segment, seg)
+	}
+}
+
+// decodeRadialShd 零反射解析径向渐变参数及其Segment分段列表
+// 入参: tag RadialShd起始标签
+// 返回: *RadialShd 径向渐变, bool 是否成功
+func (s *fastXMLScanner) decodeRadialShd(tag fastXMLTag) (*RadialShd, bool) {
+	shd := &RadialShd{}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "MapType":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.MapType = v
+		case "Extend":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.Extend = v
+		case "StartPoint":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.StartPoint = v
+		case "EndPoint":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			shd.EndPoint = v
+		case "MapUnit":
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return nil, false
+				}
+				shd.MapUnit = v
+			}
+		case "Eccentricity":
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return nil, false
+				}
+				shd.Eccentricity = v
+			}
+		case "Angle":
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return nil, false
+				}
+				shd.Angle = v
+			}
+		case "StartRadius":
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return nil, false
+				}
+				shd.StartRadius = v
+			}
+		case "EndRadius":
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				v, ok := parseFastXMLFloat(a.val)
+				if !ok {
+					return nil, false
+				}
+				shd.EndRadius = v
+			}
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return shd, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return shd, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Segment" {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		seg, ok := s.decodeShdSegment(child)
+		if !ok {
+			return nil, false
+		}
+		shd.Segment = append(shd.Segment, seg)
+	}
+}
+
+// decodeShdSegment 零反射解析渐变分段及其Color子元素，保留Position缺省标记
+// 入参: tag Segment起始标签
+// 返回: ShdSegment 渐变分段, bool 是否成功
+func (s *fastXMLScanner) decodeShdSegment(tag fastXMLTag) (ShdSegment, bool) {
+	seg := ShdSegment{positionMissing: true}
+	for _, a := range tag.attrs {
+		if string(a.local) == "Position" {
+			raw, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return ShdSegment{}, false
+			}
+			if raw != "" {
+				seg.positionMissing = false
+				if strings.TrimSpace(raw) != "" {
+					v, ok := parseFastXMLFloat(a.val)
+					if !ok {
+						return ShdSegment{}, false
+					}
+					seg.Position = v
+				}
+			}
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return seg, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return seg, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Color" {
+			if !s.skipElement(child) {
+				return ShdSegment{}, false
+			}
+			continue
+		}
+		color, ok := s.decodeShdColor(child)
+		if !ok {
+			return ShdSegment{}, false
+		}
+		seg.Color = color
+	}
+}
+
+// decodeShdColor 零反射解析渐变基本颜色属性并跳过扩展子节点
+// 入参: tag Color起始标签
+// 返回: ShdColor 渐变颜色, bool 是否成功
+func (s *fastXMLScanner) decodeShdColor(tag fastXMLTag) (ShdColor, bool) {
+	var color ShdColor
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "Value":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return ShdColor{}, false
+			}
+			color.Value = v
+		case "ColorSpace":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return ShdColor{}, false
+			}
+			color.ColorSpace = v
+		case "Index":
+			v := 0
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				var ok bool
+				v, ok = parseFastXMLInt(a.val)
+				if !ok {
+					return ShdColor{}, false
+				}
+			}
+			color.Index = s.arena.allocInt(v)
+		case "Alpha":
+			v := 0
+			if len(trimASCIIWhitespace(a.val)) != 0 {
+				var ok bool
+				v, ok = parseFastXMLInt(a.val)
+				if !ok {
+					return ShdColor{}, false
+				}
+			}
+			color.Alpha = s.arena.allocInt(v)
+		}
+	}
+	if !s.skipElement(tag) {
+		return ShdColor{}, false
+	}
+	return color, true
+}
+
+// decodeActions 零反射解析标准OFD Actions容器及其Action子节点
+// 入参: tag Actions起始标签, actions 动作接收切片指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeActions(tag fastXMLTag, actions *[]Action) bool {
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Action" {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		act, ok := s.decodeAction(child)
+		if !ok {
+			return false
+		}
+		*actions = append(*actions, act)
+	}
+}
+
+// decodeAction 零反射解析单个Action元素及其Region/Goto/URI/GotoA/Sound/Movie子节点
+// 入参: tag Action起始标签
+// 返回: Action 动作结构, bool 是否成功
+func (s *fastXMLScanner) decodeAction(tag fastXMLTag) (Action, bool) {
+	var act Action
+	for _, a := range tag.attrs {
+		if string(a.local) == "Event" {
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return Action{}, false
+			}
+			act.Event = v
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return act, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return act, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return Action{}, false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "Region":
+			region, ok := s.decodeActionRegion(child)
+			if !ok {
+				return Action{}, false
+			}
+			act.Region = region
+		case "Goto":
+			g, ok := s.decodeActionGoto(child)
+			if !ok {
+				return Action{}, false
+			}
+			act.Goto = g
+		case "URI":
+			u, ok := s.decodeActionURI(child)
+			if !ok {
+				return Action{}, false
+			}
+			act.URI = u
+		case "GotoA":
+			ga, ok := s.decodeActionGotoA(child)
+			if !ok {
+				return Action{}, false
+			}
+			act.GotoA = ga
+		case "Sound":
+			snd, ok := s.decodeActionSound(child)
+			if !ok {
+				return Action{}, false
+			}
+			act.Sound = snd
+		case "Movie":
+			mov, ok := s.decodeActionMovie(child)
+			if !ok {
+				return Action{}, false
+			}
+			act.Movie = mov
+		default:
+			if !s.skipElement(child) {
+				return Action{}, false
+			}
+		}
+	}
+}
+
+// decodeActionRegion 零反射解析Action中的Region及其Area路径指令序列
+// 入参: tag Region起始标签
+// 返回: *Region 动作区域, bool 是否成功
+func (s *fastXMLScanner) decodeActionRegion(tag fastXMLTag) (*Region, bool) {
+	region := &Region{}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return region, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return region, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Area" {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		var area RegionArea
+		for _, a := range child.attrs {
+			if string(a.local) == "Start" {
+				v, ok := decodeXMLAttrValue(a.val)
+				if !ok {
+					return nil, false
+				}
+				area.Start = v
+			}
+		}
+		if !child.selfEnd {
+			areaName := xml.Name{Space: child.space, Local: string(child.local)}
+			for {
+				cmdTag, ok := s.nextChildOrEnd(child.fullName)
+				if !ok {
+					if s.failed {
+						return nil, false
+					}
+					break
+				}
+				cmdType := string(cmdTag.local)
+				if !ofdXMLChild(areaName, xml.Name{Space: cmdTag.space, Local: cmdType}) || !validRegionCommandType(cmdType) {
+					if !s.skipElement(cmdTag) {
+						return nil, false
+					}
+					continue
+				}
+				cmd := RegionCommand{Type: cmdType}
+				for _, a := range cmdTag.attrs {
+					switch string(a.local) {
+					case "Point1":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.Point1 = v
+					case "Point2":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.Point2 = v
+					case "Point3":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.Point3 = v
+					case "EllipseSize":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.EllipseSize = v
+					case "RotationAngle":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.RotationAngle = v
+					case "LargeArc":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.LargeArc = v
+					case "SweepDirection":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.SweepDirection = v
+					case "EndPoint":
+						v, ok := decodeXMLAttrValue(a.val)
+						if !ok {
+							return nil, false
+						}
+						cmd.EndPoint = v
+					}
+				}
+				if !s.skipElement(cmdTag) {
+					return nil, false
+				}
+				area.Command = append(area.Command, cmd)
+			}
+		}
+		s.popNS(child.nsMark)
+		region.Area = append(region.Area, area)
+	}
+}
+
+// decodeActionGoto 零反射解析Action中的Goto跳转目标与书签节点
+// 入参: tag Goto起始标签
+// 返回: *Goto 跳转动作, bool 是否成功
+func (s *fastXMLScanner) decodeActionGoto(tag fastXMLTag) (*Goto, bool) {
+	g := &Goto{}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return g, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return g, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "Dest":
+			d, ok := s.decodeActionDest(child)
+			if !ok {
+				return nil, false
+			}
+			g.Dest = d
+		case "Bookmark":
+			bm := &GotoBookmark{}
+			for _, a := range child.attrs {
+				if string(a.local) == "Name" {
+					v, ok := decodeXMLAttrValue(a.val)
+					if !ok {
+						return nil, false
+					}
+					bm.Name = v
+				}
+			}
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			g.Bookmark = bm
+		default:
+			if !s.skipElement(child) {
+				return nil, false
+			}
+		}
+	}
+}
+
+// decodeActionDest 零反射解析Goto目标坐标属性及可选子元素覆盖，遇非有限浮点时失败回退
+// 入参: tag Dest起始标签
+// 返回: *Dest 跳转目标, bool 是否成功
+func (s *fastXMLScanner) decodeActionDest(tag fastXMLTag) (*Dest, bool) {
+	dest := &Dest{}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "Type":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return nil, false
+			}
+			dest.Type = v
+		case "PageID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			dest.PageID = v
+		case "Left":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok || !finite(v) {
+				s.failed = true
+				return nil, false
+			}
+			dest.Left = s.arena.allocFloat64(v)
+		case "Right":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok || !finite(v) {
+				s.failed = true
+				return nil, false
+			}
+			dest.Right = s.arena.allocFloat64(v)
+		case "Top":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok || !finite(v) {
+				s.failed = true
+				return nil, false
+			}
+			dest.Top = s.arena.allocFloat64(v)
+		case "Bottom":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok || !finite(v) {
+				s.failed = true
+				return nil, false
+			}
+			dest.Bottom = s.arena.allocFloat64(v)
+		case "Zoom":
+			v, ok := parseFastXMLFloat(a.val)
+			if !ok || !finite(v) {
+				s.failed = true
+				return nil, false
+			}
+			dest.Zoom = s.arena.allocFloat64(v)
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return dest, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return dest, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		var target **float64
+		switch string(child.local) {
+		case "Left":
+			target = &dest.Left
+		case "Right":
+			target = &dest.Right
+		case "Top":
+			target = &dest.Top
+		case "Bottom":
+			target = &dest.Bottom
+		case "Zoom":
+			target = &dest.Zoom
+		default:
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		text, ok := s.readCharData(child)
+		if !ok {
+			return nil, false
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+		if err != nil || !finite(v) {
+			s.failed = true
+			return nil, false
+		}
+		*target = s.arena.allocFloat64(v)
+	}
+}
+
+// decodeActionURI 零反射解析URI动作属性
+// 入参: tag URI起始标签
+// 返回: *URI 动作结构, bool 是否成功
+func (s *fastXMLScanner) decodeActionURI(tag fastXMLTag) (*URI, bool) {
+	u := &URI{}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "URI":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			u.URI = v
+		case "Base":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			u.Base = v
+		case "Target":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return nil, false
+			}
+			u.Target = v
+		}
+	}
+	if !s.skipElement(tag) {
+		return nil, false
+	}
+	return u, true
+}
+
+// decodeActionGotoA 零反射解析GotoA附件动作属性
+// 入参: tag GotoA起始标签
+// 返回: *GotoA 动作结构, bool 是否成功
+func (s *fastXMLScanner) decodeActionGotoA(tag fastXMLTag) (*GotoA, bool) {
+	ga := &GotoA{}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "AttachID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			ga.AttachID = v
+		case "NewWindow":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return nil, false
+			}
+			ga.NewWindow = s.arena.allocBool(v)
+		}
+	}
+	if !s.skipElement(tag) {
+		return nil, false
+	}
+	return ga, true
+}
+
+// decodeActionSound 零反射解析Sound音频动作属性
+// 入参: tag Sound起始标签
+// 返回: *Sound 音频动作, bool 是否成功
+func (s *fastXMLScanner) decodeActionSound(tag fastXMLTag) (*Sound, bool) {
+	snd := &Sound{}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "ResourceID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			snd.ResourceID = v
+		case "Volume":
+			v, ok := parseFastXMLInt(a.val)
+			if !ok {
+				return nil, false
+			}
+			snd.Volume = s.arena.allocInt(v)
+		case "Repeat":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return nil, false
+			}
+			snd.Repeat = v
+		case "Synchronous":
+			v, ok := parseFastXMLBool(a.val)
+			if !ok {
+				return nil, false
+			}
+			snd.Synchronous = v
+		}
+	}
+	if !s.skipElement(tag) {
+		return nil, false
+	}
+	return snd, true
+}
+
+// decodeActionMovie 零反射解析Movie视频动作属性并应用默认Play操作
+// 入参: tag Movie起始标签
+// 返回: *Movie 视频动作, bool 是否成功
+func (s *fastXMLScanner) decodeActionMovie(tag fastXMLTag) (*Movie, bool) {
+	mov := &Movie{Operator: "Play"}
+	for _, a := range tag.attrs {
+		switch string(a.local) {
+		case "ResourceID":
+			v, ok := decodeXMLAttrValue(a.val)
+			if !ok {
+				return nil, false
+			}
+			mov.ResourceID = v
+		case "Operator":
+			v, ok := s.decodeAttrIntern(a.val)
+			if !ok {
+				return nil, false
+			}
+			mov.Operator = v
+		}
+	}
+	if !s.skipElement(tag) {
+		return nil, false
+	}
+	return mov, true
 }
 
 // decodeClips 原地解析Clips、Clip、Area及其中的Path与Text裁剪对象，保留旧命名空间TransFlag兼容语义
@@ -2524,7 +3339,138 @@ func decodeXMLEntity(raw []byte) (rune, int, bool) {
 	}
 }
 
-// parseFastXMLFloat 零分配解析常见XML浮点属性字节，含实体或非法格式时回退解码
+// trimRightASCIIWhitespace 内联裁剪尾部ASCII空白字符，替代bytes.TrimRight热路径开销
+// 入参: b 字节切片
+// 返回: []byte 裁剪后的切片视图
+func trimRightASCIIWhitespace(b []byte) []byte {
+	for len(b) > 0 {
+		switch b[len(b)-1] {
+		case ' ', '\t', '\r', '\n':
+			b = b[:len(b)-1]
+		default:
+			return b
+		}
+	}
+	return b
+}
+
+// trimASCIIWhitespace 内联裁剪首尾ASCII空白字符
+// 入参: b 字节切片
+// 返回: []byte 裁剪后的切片视图
+func trimASCIIWhitespace(b []byte) []byte {
+	for len(b) > 0 {
+		switch b[0] {
+		case ' ', '\t', '\r', '\n':
+			b = b[1:]
+		default:
+			return trimRightASCIIWhitespace(b)
+		}
+	}
+	return b
+}
+
+// parseFastASCIIFloat 无分配解析常规十进制浮点字节，在15位有效数字内与strconv.ParseFloat逐位等价
+// 入参: b 已裁剪首尾空白的字节切片
+// 返回: float64 浮点值, bool 是否命中快速路径
+func parseFastASCIIFloat(b []byte) (float64, bool) {
+	n := len(b)
+	if n == 0 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	switch b[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i >= n {
+		return 0, false
+	}
+	var mant uint64
+	digits := 0
+	sigDigits := 0
+	fracDigits := 0
+	seenDot := false
+	for ; i < n; i++ {
+		c := b[i]
+		if c >= '0' && c <= '9' {
+			d := uint64(c - '0')
+			digits++
+			if seenDot {
+				fracDigits++
+				if fracDigits >= len(fastPow10Table) {
+					return 0, false
+				}
+			}
+			if mant != 0 || d != 0 {
+				sigDigits++
+				if sigDigits > 15 {
+					return 0, false
+				}
+				mant = mant*10 + d
+			}
+			continue
+		}
+		if c == '.' && !seenDot {
+			seenDot = true
+			continue
+		}
+		return 0, false
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	v := float64(mant)
+	if fracDigits > 0 && mant != 0 {
+		v /= fastPow10Table[fracDigits]
+	}
+	if neg {
+		v = -v
+	}
+	return v, true
+}
+
+// parseFastASCIIInt 无分配解析常规十进制整数字节
+// 入参: b 已裁剪首尾空白的字节切片
+// 返回: int 整数值, bool 是否命中快速路径
+func parseFastASCIIInt(b []byte) (int, bool) {
+	n := len(b)
+	if n == 0 || n > 18 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	switch b[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i >= n {
+		return 0, false
+	}
+	var v int64
+	for ; i < n; i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(c-'0')
+	}
+	if neg {
+		v = -v
+	}
+	if strconv.IntSize == 32 && (v < -1<<31 || v > 1<<31-1) {
+		return 0, false
+	}
+	return int(v), true
+}
+
+// parseFastXMLFloat 零分配解析常见XML浮点属性字节，含实体或超长科学计数法时回退标准库
 // 入参: raw 属性值字节
 // 返回: float64 浮点值, bool 是否解析成功
 func parseFastXMLFloat(raw []byte) (float64, bool) {
@@ -2536,9 +3482,12 @@ func parseFastXMLFloat(raw []byte) (float64, bool) {
 		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 		return v, err == nil
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := trimASCIIWhitespace(raw)
 	if len(trimmed) == 0 {
 		return 0, false
+	}
+	if v, ok := parseFastASCIIFloat(trimmed); ok {
+		return v, true
 	}
 	v, err := strconv.ParseFloat(string(trimmed), 64)
 	return v, err == nil
@@ -2556,9 +3505,12 @@ func parseFastXMLInt(raw []byte) (int, bool) {
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 0)
 		return int(v), err == nil
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := trimASCIIWhitespace(raw)
 	if len(trimmed) == 0 {
 		return 0, false
+	}
+	if v, ok := parseFastASCIIInt(trimmed); ok {
+		return v, true
 	}
 	v, err := strconv.ParseInt(string(trimmed), 10, 0)
 	return int(v), err == nil
@@ -2576,7 +3528,7 @@ func parseFastXMLBool(raw []byte) (bool, bool) {
 		v, err := strconv.ParseBool(strings.TrimSpace(s))
 		return v, err == nil
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := trimASCIIWhitespace(raw)
 	if len(trimmed) == 4 && string(trimmed) == "true" {
 		return true, true
 	}
@@ -2619,4 +3571,279 @@ func countASCIIFields(s string) int {
 		}
 	}
 	return count
+}
+
+// decodePageAnnotFast 在标准UTF-8分页注释XML上执行零反射流式解码，遇非常规语法返回false以回退标准库
+// 入参: ctx 取消Context, data 分页注释XML字节
+// 返回: PageAnnot 分页注释模型, bool 是否完成快速解码, error 取消错误
+func decodePageAnnotFast(ctx context.Context, data []byte) (PageAnnot, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return PageAnnot{}, false, err
+	}
+	if len(data) < 11 {
+		return PageAnnot{}, false, nil
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return PageAnnot{}, false, nil
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.arena = graphicObjectArena{}
+	s.internLen = 0
+	s.scratchCodes = s.scratchCodes[:0]
+	s.scratchPending = s.scratchPending[:0]
+	s.scratchCG = s.scratchCG[:0]
+	s.scratchOffsets = s.scratchOffsets[:0]
+	s.scratchLengths = s.scratchLengths[:0]
+	s.steps = 0
+	s.clipDepth = 0
+	s.failed = false
+	s.err = nil
+	defer func() {
+		s.ctx = nil
+		s.data = nil
+		s.arena = graphicObjectArena{}
+		clear(s.ns[:cap(s.ns)])
+		s.ns = s.ns[:0]
+		clear(s.attrPool[:cap(s.attrPool)])
+		s.attrPool = s.attrPool[:0]
+		clear(s.intern[:s.internLen])
+		s.internLen = 0
+		clear(s.scratchCodes[:cap(s.scratchCodes)])
+		s.scratchCodes = s.scratchCodes[:0]
+		clear(s.scratchPending[:cap(s.scratchPending)])
+		s.scratchPending = s.scratchPending[:0]
+		clear(s.scratchCG[:cap(s.scratchCG)])
+		s.scratchCG = s.scratchCG[:0]
+		s.scratchOffsets = s.scratchOffsets[:0]
+		s.scratchLengths = s.scratchLengths[:0]
+		s.err = nil
+		fastXMLScannerPool.Put(s)
+	}()
+	root, ok := s.nextStartTag()
+	if !ok {
+		return PageAnnot{}, false, s.err
+	}
+	if string(root.local) != "PageAnnot" {
+		return PageAnnot{}, false, nil
+	}
+	pageAnnot := PageAnnot{XMLName: xml.Name{Space: root.space, Local: string(root.local)}}
+	if !root.selfEnd {
+		parentName := pageAnnot.XMLName
+		for {
+			child, childOK := s.nextChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					return PageAnnot{}, false, s.err
+				}
+				break
+			}
+			if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Annot" {
+				if !s.skipElement(child) {
+					return PageAnnot{}, false, s.err
+				}
+				continue
+			}
+			annot, aOK := s.decodeAnnotation(child)
+			if !aOK {
+				return PageAnnot{}, false, s.err
+			}
+			pageAnnot.Annot = append(pageAnnot.Annot, annot)
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		return PageAnnot{}, false, s.err
+	}
+	return pageAnnot, true, nil
+}
+
+// decodeAnnotation 零反射解析单个Annot元素及其Remark、Parameters与Appearance子节点
+// 入参: tag Annot起始标签
+// 返回: Annotation 批注模型, bool 是否成功
+func (s *fastXMLScanner) decodeAnnotation(tag fastXMLTag) (Annotation, bool) {
+	var a Annotation
+	for _, attr := range tag.attrs {
+		switch string(attr.local) {
+		case "ID":
+			v, ok := s.decodeAttrIntern(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.ID = v
+		case "Type":
+			v, ok := s.decodeAttrIntern(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Type = v
+		case "Subtype":
+			v, ok := s.decodeAttrIntern(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Subtype = v
+		case "Creator":
+			v, ok := s.decodeAttrIntern(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Creator = v
+		case "LastModDate":
+			v, ok := s.decodeAttrIntern(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.LastModDate = v
+		case "Visible":
+			v, ok := parseFastXMLBool(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Visible = s.arena.allocBool(v)
+		case "Print":
+			v, ok := parseFastXMLBool(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Print = s.arena.allocBool(v)
+		case "NoZoom":
+			v, ok := parseFastXMLBool(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.NoZoom = v
+		case "NoRotate":
+			v, ok := parseFastXMLBool(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.NoRotate = v
+		case "ReadOnly":
+			v, ok := parseFastXMLBool(attr.val)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.ReadOnly = s.arena.allocBool(v)
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return a, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return a, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return Annotation{}, false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "Remark":
+			text, ok := s.readCharData(child)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Remark = text
+		case "Parameters":
+			params, ok := s.decodeAnnotationParameters(child)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Parameters = params
+		case "Appearance":
+			app, ok := s.decodeAppearance(child)
+			if !ok {
+				return Annotation{}, false
+			}
+			a.Appearance = app
+		default:
+			if !s.skipElement(child) {
+				return Annotation{}, false
+			}
+		}
+	}
+}
+
+// decodeAnnotationParameters 零反射解析Annotation的Parameters容器及其Parameter子节点
+// 入参: tag Parameters起始标签
+// 返回: *AnnotationParameters 参数集合, bool 是否成功
+func (s *fastXMLScanner) decodeAnnotationParameters(tag fastXMLTag) (*AnnotationParameters, bool) {
+	params := &AnnotationParameters{}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return params, true
+	}
+	parentName := xml.Name{Space: tag.space, Local: string(tag.local)}
+	for {
+		child, ok := s.nextChildOrEnd(tag.fullName)
+		if !ok {
+			s.popNS(tag.nsMark)
+			return params, !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Parameter" {
+			if !s.skipElement(child) {
+				return nil, false
+			}
+			continue
+		}
+		var name string
+		for _, attr := range child.attrs {
+			if string(attr.local) == "Name" {
+				v, vOK := s.decodeAttrIntern(attr.val)
+				if !vOK {
+					return nil, false
+				}
+				name = v
+			}
+		}
+		val, vOK := s.readCharData(child)
+		if !vOK {
+			return nil, false
+		}
+		params.Parameter = append(params.Parameter, AnnotationParameter{Name: name, Value: val})
+	}
+}
+
+// decodeAppearance 零反射解析注释外观Appearance及其图元与PageBlock子节点
+// 入参: tag Appearance起始标签
+// 返回: *Appearance 注释外观, bool 是否成功
+func (s *fastXMLScanner) decodeAppearance(tag fastXMLTag) (*Appearance, bool) {
+	app := &Appearance{}
+	for _, attr := range tag.attrs {
+		if string(attr.local) == "Boundary" {
+			v, ok := s.decodeAttrIntern(attr.val)
+			if !ok {
+				s.popNS(tag.nsMark)
+				return nil, false
+			}
+			app.Boundary = v
+		}
+	}
+	if tag.selfEnd {
+		s.popNS(tag.nsMark)
+		return app, true
+	}
+	if !s.decodeLayerChildren(tag, &app.Objects, &app.PageBlock, nil, false, true) {
+		s.popNS(tag.nsMark)
+		return nil, false
+	}
+	s.popNS(tag.nsMark)
+	if len(app.Objects) > 0 {
+		fillTypedObjects(app.Objects, &app.TextObject, &app.PathObject, &app.ImageObject, &app.CompositeObject)
+	}
+	return app, true
 }

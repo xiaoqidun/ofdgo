@@ -15,10 +15,12 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"maps"
 	"os"
@@ -606,18 +608,21 @@ func (r *Reader) pageAnnotationsContext(ctx context.Context, pageID string) ([]A
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		af, err := r.openFile(annotPath)
+		raw, err := r.readFileViewContext(ctx, annotPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return nil, fmt.Errorf("open page annotation %s: %w", annotPath, err)
 		}
-		var pageAnnot PageAnnot
-		err = xml.NewDecoder(imageInput{ReadCloser: af, ctx: ctx}).Decode(&pageAnnot)
-		_ = af.Close()
-		if err != nil {
-			return nil, fmt.Errorf("parse page annotation %s: %w", annotPath, err)
+		pageAnnot, fastOK, fastErr := decodePageAnnotFast(ctx, raw)
+		if fastErr != nil {
+			return nil, fastErr
+		}
+		if !fastOK {
+			if err := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(raw)), ctx: ctx}).Decode(&pageAnnot); err != nil {
+				return nil, fmt.Errorf("parse page annotation %s: %w", annotPath, err)
+			}
 		}
 		loaded = append(loaded, pageAnnot.Annot...)
 	}
@@ -648,6 +653,41 @@ func (r *Reader) pageAnnotationsContext(ctx context.Context, pageID string) ([]A
 	r.pageAnnotsLoaded[resolvedID] = true
 	r.pageAnnotsLoaded[pageID] = true
 	return r.annots[resolvedID], nil
+}
+
+// seedPageAnnotations 在只读渲染工作协程中注入已预解析的页面批注，避免跨工作协程重复解码同一PageAnnot文件
+// 入参: pageID 页面标识, loaded 已解析的只读批注列表
+func (r *Reader) seedPageAnnotations(pageID string, loaded []Annotation) {
+	if r == nil || pageID == "" {
+		return
+	}
+	resolvedID := r.resolveAnnotPageID(pageID)
+	if r.pageAnnotsLoaded != nil && (r.pageAnnotsLoaded[resolvedID] || r.pageAnnotsLoaded[pageID]) {
+		return
+	}
+	if r.annots == nil {
+		r.annots = make(map[string][]Annotation)
+	}
+	if len(loaded) > 0 {
+		if existing := r.annots[resolvedID]; len(existing) == 0 {
+			r.annots[resolvedID] = loaded
+		} else {
+			r.annots[resolvedID] = slices.Concat(existing, loaded)
+		}
+		if r.annotCanon != nil {
+			if canon := editorResourceID(resolvedID); canon != "" {
+				if prev, exists := r.annotCanon[canon]; !exists || resolvedID < prev {
+					r.annotCanon[canon] = resolvedID
+				}
+			}
+			r.annotCanonLen = len(r.annots)
+		}
+	}
+	if r.pageAnnotsLoaded == nil {
+		r.pageAnnotsLoaded = make(map[string]bool)
+	}
+	r.pageAnnotsLoaded[resolvedID] = true
+	r.pageAnnotsLoaded[pageID] = true
 }
 
 // ensureAllAnnotationsContext 补齐当前文档全部尚未加载的分页注释

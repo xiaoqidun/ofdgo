@@ -202,7 +202,7 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 	err := e.editDocumentsWithIdentity(ctx, false, false, func(reader *Reader, data []byte, root *editorXML) (int, error) {
 		occupied := make(map[string]bool)
 		ignoreCase := reader.compatibility.IgnorePathCase
-		for name := range reader.fileNames {
+		for name := range reader.ensureFileNames() {
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
@@ -593,7 +593,7 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				}
 			}
 			if !sharedDir {
-				for name := range reader.fileNames {
+				for name := range reader.ensureFileNames() {
 					if err := ctx.Err(); err != nil {
 						return 0, err
 					}
@@ -1074,7 +1074,7 @@ func documentImportTopDirs(reader *Reader, occupied map[string][]byte) map[strin
 	for name := range occupied {
 		record(name)
 	}
-	for name := range reader.fileNames {
+	for name := range reader.ensureFileNames() {
 		record(name)
 	}
 	for name := range reader.files {

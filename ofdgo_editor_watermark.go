@@ -295,9 +295,7 @@ func (e *Editor) watermarkMeasureReader(ctx context.Context, baseObject GraphicO
 		if r.files == nil {
 			r.files = make(map[string][]byte, len(e.resources))
 		}
-		if r.fileNames == nil {
-			r.fileNames = make(map[string]bool, len(e.resources))
-		}
+		fileNames := r.ensureFileNames()
 		for _, res := range e.resources {
 			name := cleanPackagePath(res.name)
 			if name == "." {
@@ -305,7 +303,7 @@ func (e *Editor) watermarkMeasureReader(ctx context.Context, baseObject GraphicO
 			}
 			if name != "" && len(res.data) != 0 {
 				r.files[name] = res.data
-				r.fileNames[name] = true
+				fileNames[name] = true
 			}
 			if res.font != nil {
 				f := *res.font

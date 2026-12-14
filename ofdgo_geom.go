@@ -100,8 +100,8 @@ func ParseBox(s string) (Box, error) {
 		if i == len(values) {
 			return Box{}, fmt.Errorf("invalid box: %s", s)
 		}
-		value, err := strconv.ParseFloat(part, 64)
-		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		value, ok := parseOFDFloat(part)
+		if !ok {
 			return Box{}, fmt.Errorf("invalid box: %s", s)
 		}
 		values[i] = value
@@ -142,7 +142,7 @@ func NewMatrix(s string) Matrix {
 			break
 		}
 		pos = next
-		if v, err := strconv.ParseFloat(part, 64); err == nil && finite(v) {
+		if v, ok := parseOFDFloat(part); ok {
 			if count == len(values) {
 				return IdentityMatrix()
 			}
@@ -391,7 +391,7 @@ func parseFloats(s string) []float64 {
 			break
 		}
 		pos = next
-		if v, err := strconv.ParseFloat(p, 64); err == nil && finite(v) {
+		if v, ok := parseOFDFloat(p); ok {
 			if result == nil {
 				result = make([]float64, 0, min(max(len(s)/6, 4), 64))
 			}
@@ -432,7 +432,7 @@ func parseFloatsWithG(s string) []float64 {
 			continue
 		}
 		if gCount > 0 {
-			if v, err := strconv.ParseFloat(p, 64); err == nil && finite(v) {
+			if v, ok := parseOFDFloat(p); ok {
 				count := min(gCount, maxCompressedFloats-len(result))
 				result = slices.Grow(result, count)
 				for j := 0; j < count; j++ {
@@ -441,7 +441,7 @@ func parseFloatsWithG(s string) []float64 {
 			}
 			gCount = 0
 		} else {
-			if v, err := strconv.ParseFloat(p, 64); err == nil && finite(v) {
+			if v, ok := parseOFDFloat(p); ok {
 				result = append(result, v)
 			}
 		}
@@ -1119,9 +1119,13 @@ func geometryPathSegment(command string, args []string) (GeometrySegment, error)
 			}
 			continue
 		}
-		value, err := strconv.ParseFloat(token, 64)
-		if err != nil || !finite(value) || strings.ContainsAny(token, "xX_") {
-			return GeometrySegment{}, fmt.Errorf("invalid number %q", token)
+		value, ok := parseOFDFastFloat(token)
+		if !ok {
+			var err error
+			value, err = strconv.ParseFloat(token, 64)
+			if err != nil || !finite(value) || strings.ContainsAny(token, "xX_") {
+				return GeometrySegment{}, fmt.Errorf("invalid number %q", token)
+			}
 		}
 		values[i] = value
 	}

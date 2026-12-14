@@ -145,7 +145,7 @@ type Reader struct {
 	pageAnnotFiles            map[string][]string
 	pageAnnotsLoaded          map[string]bool
 	pageStampsLoaded          map[string]bool
-	fileIndex                 map[string]*zip.File
+	fileIndex                 map[string]uint32
 	files                     map[string][]byte
 	fileNames                 map[string]bool
 	encryption                *encryptionState
@@ -1283,7 +1283,7 @@ func (r *Reader) PageContent(page Page) (*PageContent, error) {
 // 入参: ctx 取消Context, page 页面对象
 // 返回: *PageContent 页面内容, error 读取、解析或取消错误
 func (r *Reader) PageContentContext(ctx context.Context, page Page) (*PageContent, error) {
-	return r.readPageContentInternal(ctx, page, false, false, true)
+	return r.readPageContentInternal(ctx, page, false, false, true, false)
 }
 
 // PageCount 获取当前文档总页数，不加载注解或签名
@@ -2055,7 +2055,7 @@ func (r *Reader) forkMutableState(next *Reader) {
 			next.pageAnnotsLoaded = nil
 		} else {
 			if len(r.annots) > 0 {
-				next.annots = cloneEditorMap(r.annots)
+				next.annots = maps.Clone(r.annots)
 			} else {
 				next.annots = nil
 			}
@@ -2070,7 +2070,7 @@ func (r *Reader) forkMutableState(next *Reader) {
 		next.pageAnnotFiles = nil
 		next.pageAnnotsLoaded = nil
 		if len(r.annots) > 0 {
-			next.annots = cloneEditorMap(r.annots)
+			next.annots = maps.Clone(r.annots)
 		} else {
 			next.annots = nil
 		}
@@ -2128,7 +2128,23 @@ func (r *Reader) cloneMutableState(next *Reader) {
 	next.colorProfiles = maps.Clone(r.colorProfiles)
 	next.fontCache = cloneResourceMapPtr(r.fontCache, fonts, cloneFontPtr)
 	next.docFonts = cloneResourceIndexPtr(r.docFonts, fonts, cloneFontPtr)
-	next.fontFaces = cloneEditorMap(r.fontFaces)
+	if r.fontFaces != nil {
+		next.fontFaces = make(map[string][]*FontFace, len(r.fontFaces))
+		for k, faces := range r.fontFaces {
+			if faces != nil {
+				copied := make([]*FontFace, len(faces))
+				for i, f := range faces {
+					if f != nil {
+						cf := *f
+						copied[i] = &cf
+					}
+				}
+				next.fontFaces[k] = copied
+			}
+		}
+	} else {
+		next.fontFaces = nil
+	}
 	next.fontResourcesRead = r.fontResourcesRead
 	next.drawParamCache = cloneResourceMapPtr(r.drawParamCache, drawParams, cloneDrawParamPtr)
 	next.docDrawParams = cloneResourceIndexPtr(r.docDrawParams, drawParams, cloneDrawParamPtr)
@@ -2139,7 +2155,14 @@ func (r *Reader) cloneMutableState(next *Reader) {
 	next.mediaCache = maps.Clone(r.mediaCache)
 	next.docMedias = r.docMedias.clone()
 	next.resourcesRead = maps.Clone(r.resourcesRead)
-	next.resourceFilesByKind = cloneEditorMap(r.resourceFilesByKind)
+	if r.resourceFilesByKind != nil {
+		next.resourceFilesByKind = make(map[string]map[string]string, len(r.resourceFilesByKind))
+		for k, inner := range r.resourceFilesByKind {
+			next.resourceFilesByKind[k] = maps.Clone(inner)
+		}
+	} else {
+		next.resourceFilesByKind = nil
+	}
 	next.imageCatalog = slices.Clone(r.imageCatalog)
 	if r.resourceInfoCache != nil {
 		next.resourceInfoCache = slices.Clone(r.resourceInfoCache)
@@ -2150,15 +2173,29 @@ func (r *Reader) cloneMutableState(next *Reader) {
 		next.resourceInfoCache = nil
 	}
 	next.pdfDestinations = r.pdfDestinations.clone()
-	next.pageHeaderCache = cloneEditorMap(r.pageHeaderCache)
+	if r.pageHeaderCache != nil {
+		next.pageHeaderCache = make(map[string]PageContent, len(r.pageHeaderCache))
+		for k, v := range r.pageHeaderCache {
+			next.pageHeaderCache[k] = copyEditorPageContent(v)
+		}
+	} else {
+		next.pageHeaderCache = nil
+	}
 	next.pageHeaders = r.pageHeaders
 	next.stampSealCache = r.stampSealCache
 	next.maxIDCache = r.maxIDCache
-	next.annots = cloneEditorMap(r.annots)
+	if r.annots != nil {
+		next.annots = make(map[string][]Annotation, len(r.annots))
+		for k, v := range r.annots {
+			next.annots[k] = copyEditorAnnotations(v)
+		}
+	} else {
+		next.annots = nil
+	}
 	next.stamps = cloneEditorMap(r.stamps)
 	next.pendingStamps = cloneEditorMap(r.pendingStamps)
-	next.annotationFiles = cloneEditorMap(r.annotationFiles)
-	next.pageAnnotFiles = cloneEditorMap(r.pageAnnotFiles)
+	next.annotationFiles = cloneStringSliceMap(r.annotationFiles)
+	next.pageAnnotFiles = cloneStringSliceMap(r.pageAnnotFiles)
 	next.pageAnnotsLoaded = maps.Clone(r.pageAnnotsLoaded)
 	next.pageStampsLoaded = maps.Clone(r.pageStampsLoaded)
 	next.pageAnnotCanon = nil
@@ -2538,7 +2575,7 @@ func (r *Reader) indexPackage() error {
 	return r.indexPackageContext(context.Background())
 }
 
-// indexPackageContext 建立大小写敏感的包索引，取消或路径校验失败时保留原索引
+// indexPackageContext 建立大小写敏感的包索引，纯只读ZIP跳过冗余fileNames映射并以无指针下标表存zip.File索引
 // 入参: ctx 取消上下文
 // 返回: error 路径或取消错误
 func (r *Reader) indexPackageContext(ctx context.Context) error {
@@ -2549,8 +2586,13 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 	if r.zip != nil {
 		count = len(r.zip.File)
 	}
-	index := make(map[string]*zip.File, count)
-	names := make(map[string]bool, count+len(r.files))
+	src := r.encryptedSource()
+	needNames := len(r.files) > 0 || src != nil
+	index := make(map[string]uint32, count)
+	var names map[string]bool
+	if needNames {
+		names = make(map[string]bool, count+len(r.files))
+	}
 	var lower map[string]string
 	if r.compatibility.IgnorePathCase {
 		lower = make(map[string]string, count)
@@ -2572,11 +2614,13 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 					return fmt.Errorf("invalid package path: %q", f.Name)
 				}
 			}
-			if previous, ok := index[name]; ok {
-				return fmt.Errorf("ambiguous package paths: %q and %q", previous.Name, f.Name)
+			if prevIdx, ok := index[name]; ok {
+				return fmt.Errorf("ambiguous package paths: %q and %q", r.zip.File[prevIdx].Name, f.Name)
 			}
-			index[name] = f
-			names[name] = true
+			index[name] = uint32(i)
+			if names != nil {
+				names[name] = true
+			}
 			if lower != nil {
 				recordLowerPath(lower, name)
 			}
@@ -2597,7 +2641,7 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 		}
 		names[name] = true
 	}
-	if src := r.encryptedSource(); src != nil {
+	if src != nil {
 		for _, name := range src.names() {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -2613,6 +2657,47 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 	}
 	r.fileIndex, r.fileNames, r.archiveLower = index, names, lower
 	return nil
+}
+
+// ensureFileNames 在需要可写或枚举全包文件名集合时按需惰性物化r.fileNames
+// 返回: map[string]bool 包内规范化路径集合
+func (r *Reader) ensureFileNames() map[string]bool {
+	if r == nil {
+		return nil
+	}
+	if r.fileNames != nil {
+		return r.fileNames
+	}
+	src := r.encryptedSource()
+	n := len(r.fileIndex) + len(r.files)
+	names := make(map[string]bool, n)
+	for name := range r.fileIndex {
+		names[name] = true
+	}
+	for name := range r.files {
+		names[name] = true
+	}
+	if src != nil {
+		for _, name := range src.names() {
+			names[name] = true
+		}
+	}
+	r.fileNames = names
+	return names
+}
+
+// zipFileByClean 按规范化路径从无指针下标索引查回对应*zip.File条目
+// 入参: clean 规范化包路径
+// 返回: *zip.File 压缩条目, bool 是否命中
+func (r *Reader) zipFileByClean(clean string) (*zip.File, bool) {
+	if r == nil || r.zip == nil {
+		return nil, false
+	}
+	idx, ok := r.fileIndex[clean]
+	if !ok || int(idx) >= len(r.zip.File) {
+		return nil, false
+	}
+	return r.zip.File[idx], true
 }
 
 // recordLowerPath 登记归档条目的小写路径映射，同小写键出现不同路径时标记歧义
@@ -3190,8 +3275,7 @@ func (r *Reader) openFile(name string) (io.ReadCloser, error) {
 // 入参: name 文件路径
 // 返回: *zip.File 压缩包文件, bool 是否存在
 func (r *Reader) packageFile(name string) (*zip.File, bool) {
-	f, ok := r.fileIndex[r.resolvePackagePath(name)]
-	return f, ok
+	return r.zipFileByClean(r.resolvePackagePath(name))
 }
 
 // hasPackageFile 判断规范化包内路径对应的物理文件是否存在于当前包中
@@ -3597,7 +3681,14 @@ func (r *Reader) readPageContent(ctx context.Context, page Page, textOnly, templ
 // 入参: ctx 取消Context, page 页面对象, textOnly 是否仅用于文字提取, template 是否按模板页读取
 // 返回: *PageContent 只读页面内容, error 错误信息
 func (r *Reader) readPageContentReadOnly(ctx context.Context, page Page, textOnly, template bool) (*PageContent, error) {
-	return r.readPageContentInternal(ctx, page, textOnly, template, false)
+	return r.readPageContentInternal(ctx, page, textOnly, template, false, false)
+}
+
+// readPageContentUncached 无缓存直读只读页面内容，命中已有缓存时复用，未命中时不写入pageContents预算缓存
+// 入参: ctx 取消Context, page 页面对象, textOnly 是否仅用于文字提取
+// 返回: *PageContent 只读页面内容, error 读取或取消错误
+func (r *Reader) readPageContentUncached(ctx context.Context, page Page, textOnly bool) (*PageContent, error) {
+	return r.readPageContentInternal(ctx, page, textOnly, false, false, true)
 }
 
 // readPageContentByIndexReadOnly 按页面索引读取只读页面内容，避免构造冗余分类切片与深克隆
@@ -3625,10 +3716,10 @@ func (r *Reader) injectMemoryPage(pagePath string, content *PageContent) {
 	r.memPages = next
 }
 
-// readPageContentInternal 读取页面内容并按需克隆以隔离外部修改
-// 入参: ctx 取消Context, page 页面对象, textOnly 是否仅用于文字提取, template 是否按模板页读取, clone 是否深拷贝缓存对象
+// readPageContentInternal 读取页面内容并按需克隆或绕过缓存写入
+// 入参: ctx 取消Context, page 页面对象, textOnly 是否仅用于文字提取, template 是否按模板页读取, clone 是否深拷贝缓存对象, noCache 未命中时是否跳过写入pageContents缓存
 // 返回: *PageContent 页面内容, error 错误信息
-func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnly, template, clone bool) (*PageContent, error) {
+func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnly, template, clone, noCache bool) (*PageContent, error) {
 	if !template && r.pageReady != nil && !r.pageReady[page.ID] {
 		return nil, ErrIncompleteDocument
 	}
@@ -3651,6 +3742,33 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 			}
 		} else {
 			content = *direct
+		}
+	} else if noCache {
+		hit := false
+		if r.pageContents != nil && !inFiles {
+			if aid := r.effectiveArchiveID(); aid != 0 {
+				key := pageContentKey{archiveID: aid, path: resolvedPath, textOnly: textOnly}
+				if cached, ok := r.pageContents.get(key); ok {
+					content, hit = cached, true
+				} else {
+					key.typed = true
+					if cached, ok := r.pageContents.get(key); ok {
+						content, hit = cached, true
+					}
+				}
+			}
+		}
+		if !hit {
+			if inFiles {
+				content, err = decodePageContent(ctx, fileData, textOnly, clone)
+			} else {
+				data, release, readErr := r.readFileViewPooledContext(ctx, resolvedPath)
+				if readErr != nil {
+					return nil, readErr
+				}
+				content, err = decodePageContent(ctx, data, textOnly, clone)
+				release()
+			}
 		}
 	} else {
 		if r.pageContents == nil {
@@ -4393,7 +4511,7 @@ func (s *fastDocScanner) nextChildOrEnd(parentFullName []byte, extractPage bool)
 			if gt < 0 {
 				return 0, fastDocTag{}, false, false
 			}
-			endName := bytes.TrimRight(d[endStart:endStart+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(d[endStart : endStart+gt])
 			if !bytes.Equal(endName, parentFullName) {
 				return 0, fastDocTag{}, false, false
 			}
@@ -4542,22 +4660,21 @@ func (s *fastDocScanner) parseStartTag(startPos int, extractPage bool) (fastDocT
 		quote := d[p]
 		p++
 		vStart := p
+		end := bytes.IndexByte(d[vStart:], quote)
+		if end < 0 {
+			return fastDocTag{}, false
+		}
+		val := d[vStart : vStart+end]
+		p = vStart + end + 1
 		hasAmp := false
-		for p < n && d[p] != quote {
-			b := d[p]
+		for _, b := range val {
 			if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
 				return fastDocTag{}, false
 			}
 			if b == '&' {
 				hasAmp = true
 			}
-			p++
 		}
-		if p >= n {
-			return fastDocTag{}, false
-		}
-		val := d[vStart:p]
-		p++
 		needSpace = true
 		fullAttr := d[aStart:aEnd]
 		if seenCount >= len(seenAttrs) {
@@ -4684,7 +4801,7 @@ func (s *fastDocScanner) skipElement(fullName []byte) bool {
 			if gt < 0 {
 				return false
 			}
-			endName := bytes.TrimRight(d[endStart:endStart+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(d[endStart : endStart+gt])
 			top := stack[len(stack)-1]
 			if !bytes.Equal(endName, top.name) {
 				return false
@@ -4797,9 +4914,9 @@ func (s *fastDocScanner) scanPages(pagesTag fastDocTag, countOnly bool) (Pages, 
 	var arena strings.Builder
 	if !countOnly {
 		rem := len(s.data) - s.pos
-		if rem > 256 {
-			est := min(max(8, rem/56), 1<<20)
-			spans = make([]fastPageSpan, 0, est)
+		est := min(max(4, rem/52), 1<<20)
+		spans = make([]fastPageSpan, 0, est)
+		if rem > 64 {
 			arena.Grow(min(rem/2+64, 32<<20))
 		}
 	}

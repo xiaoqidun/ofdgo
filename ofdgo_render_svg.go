@@ -34,8 +34,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
+	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -333,6 +335,9 @@ type svgPageVisitor struct {
 	defBuf               []byte
 	pathData             []byte
 	qOps                 []svgQuantOp
+	emPaths              []GeometryPath
+	glyphScratch         []GeometrySegment
+	textDepth            int
 	b64Buf               *[]byte
 	pendingPath          []byte
 	pendingFill          color.RGBA
@@ -410,13 +415,13 @@ func acquireSVGBytesBuf() *bytes.Buffer {
 	return buf
 }
 
-// releaseSVGBytesBuf 归还字节缓冲区至对象池，超大缓冲不滞留内存
+// releaseSVGBytesBuf 归还字节缓冲区至对象池，超过2MiB的大缓冲不滞留内存
 // 入参: buf 待归还缓冲区
 func releaseSVGBytesBuf(buf *bytes.Buffer) {
 	if buf == nil {
 		return
 	}
-	if buf.Cap() > 256<<10 {
+	if buf.Cap() > 2<<20 {
 		return
 	}
 	buf.Reset()
@@ -571,6 +576,17 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	} else {
 		v.qOps = v.qOps[:0]
 	}
+	clear(v.emPaths)
+	if cap(v.emPaths) > 1024 {
+		v.emPaths = nil
+	} else {
+		v.emPaths = v.emPaths[:0]
+	}
+	if cap(v.glyphScratch) > 4096 {
+		v.glyphScratch = nil
+	} else {
+		v.glyphScratch = v.glyphScratch[:0]
+	}
 	clear(v.images)
 	v.images = nil
 	clear(v.exportObjects)
@@ -688,6 +704,97 @@ func RenderStampToSVG(ctx context.Context, stamp Stamp, writer io.Writer, option
 	opts := append(slices.Clone(options), WithTransparentBackground(true))
 	renderer := NewRenderer(reader, opts...)
 	return renderer.RenderToSVGContext(ctx, page, writer)
+}
+
+// RenderPageToSVGContext 按零起始页索引以零拷贝只读路径渲染单页为SVG，避免可编辑页面深拷贝
+// 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引, writer 输出流
+// 返回: error 索引、渲染、写入或取消错误
+func (r *Renderer) RenderPageToSVGContext(ctx context.Context, pageIndex int, writer io.Writer) error {
+	if r == nil || r.reader == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var page *PageContent
+	var err error
+	if r.OnPageText != nil {
+		page, err = r.reader.PageContentByIndexContext(ctx, pageIndex)
+	} else {
+		page, err = r.reader.readPageContentByIndexReadOnly(ctx, pageIndex, false)
+	}
+	if err != nil {
+		return err
+	}
+	return r.RenderToSVGContext(ctx, page, writer)
+}
+
+// RenderPageToSVGWithResourcesContext 按零起始页索引以零拷贝只读路径渲染单页为SVG并分离外部资源
+// 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引, writer 输出流
+// 返回: *SVGResources 可跨页面复用的资源, error 索引、渲染、写入或取消错误
+func (r *Renderer) RenderPageToSVGWithResourcesContext(ctx context.Context, pageIndex int, writer io.Writer) (*SVGResources, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return nil, fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var page *PageContent
+	var err error
+	if r.OnPageText != nil {
+		page, err = r.reader.PageContentByIndexContext(ctx, pageIndex)
+	} else {
+		page, err = r.reader.readPageContentByIndexReadOnly(ctx, pageIndex, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	resources, err := r.RenderToSVGWithResourcesContext(ctx, page, writer)
+	if err != nil {
+		return nil, err
+	}
+	return &resources, nil
+}
+
+// RenderPagePreviewContext 按零起始页索引以零拷贝只读路径生成统一SVG预览容器及分离资源
+// 入参: ctx 取消上下文，nil使用后台上下文, pageIndex 零起始页面索引, writer 输出流, options 显示方式
+// 返回: SVGResources 需由调用方映射地址的资源, error 索引、渲染、写入或取消错误
+func (r *Renderer) RenderPagePreviewContext(ctx context.Context, pageIndex int, writer io.Writer, options PreviewOptions) (SVGResources, error) {
+	if r == nil || r.reader == nil {
+		return SVGResources{}, fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return SVGResources{}, fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SVGResources{}, err
+	}
+	var page *PageContent
+	var err error
+	if r.OnPageText != nil {
+		page, err = r.reader.PageContentByIndexContext(ctx, pageIndex)
+	} else {
+		page, err = r.reader.readPageContentByIndexReadOnly(ctx, pageIndex, false)
+	}
+	if err != nil {
+		return SVGResources{}, err
+	}
+	return r.RenderPreviewContext(ctx, page, writer, options)
 }
 
 // RenderToSVGWithFonts 渲染为SVG并返回页面引用的字体资源，不在SVG中嵌入字体
@@ -1023,9 +1130,8 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	if objects {
 		v.initObjectIndex(page)
 	}
-	hdrBuf := acquireSVGBytesBuf()
-	defer releaseSVGBytesBuf(hdrBuf)
-	hdr := append(v.scratch[:0], `<svg xmlns="`+svgNamespace+`" xmlns:xlink="`+XLinkNamespace+`" width="`...)
+	var hdrStack [512]byte
+	hdr := append(hdrStack[:0], `<svg xmlns="`+svgNamespace+`" xmlns:xlink="`+XLinkNamespace+`" width="`...)
 	hdr = appendOFDNumber(hdr, box.W)
 	hdr = append(hdr, `mm" height="`...)
 	hdr = appendOFDNumber(hdr, box.H)
@@ -1034,15 +1140,32 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	hdr = append(hdr, ' ')
 	hdr = appendOFDNumber(hdr, box.H)
 	hdr = append(hdr, `">`+svgCreatorMetadata...)
-	v.scratch = hdr
-	hdrBuf.Write(hdr)
 	spilled := false
-	flushHeaderAndBody := func() error {
+	growTarget := func(total int) {
+		target := writer
+		if cw, ok := target.(convertWriter); ok {
+			target = cw.writer
+		}
+		if dst, ok := target.(*bytes.Buffer); ok && total > 0 {
+			dst.Grow(total)
+		}
+	}
+	flushHeaderAndBody := func(final bool) error {
 		if spilled {
 			return nil
 		}
 		spilled = true
-		if _, err := buffered.Write(hdrBuf.Bytes()); err != nil {
+		if final {
+			total := len(hdr) + bodyBuf.Len() + len(`<g style="image-orientation:none"></g></svg>`)
+			if defsBuf.Len() > 0 {
+				total += defsBuf.Len() + len(`<defs></defs>`)
+			}
+			for _, item := range v.deferredInlineImages {
+				total += base64.StdEncoding.EncodedLen(len(item.data))
+			}
+			growTarget(total)
+		}
+		if _, err := buffered.Write(hdr); err != nil {
 			return err
 		}
 		if defsBuf.Len() > 0 {
@@ -1098,7 +1221,7 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	}
 	v.spill = func() error {
 		if bodyBuf.Len()+defsBuf.Len() > svgBodySpillLimit {
-			return flushHeaderAndBody()
+			return flushHeaderAndBody(false)
 		}
 		return nil
 	}
@@ -1117,7 +1240,7 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	if err := ctx.Err(); err != nil {
 		return SVGResources{}, err
 	}
-	if err := flushHeaderAndBody(); err != nil {
+	if err := flushHeaderAndBody(true); err != nil {
 		return SVGResources{}, err
 	}
 	if r.OnPageText != nil {
@@ -2111,6 +2234,13 @@ func (v *svgPageVisitor) drawTextObject(object TextObject, state RenderState) er
 	if !shouldFill && !shouldStroke && !needText {
 		return nil
 	}
+	switch v.geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		handled, err := v.drawTextObjectDirect(object, state, shouldFill, shouldStroke, needText)
+		if err != nil || handled {
+			return err
+		}
+	}
 	mode := textPosGlyphsOnly
 	if needText {
 		mode = textPosFull
@@ -2242,6 +2372,491 @@ func (v *svgPageVisitor) drawTextObject(object TextObject, state RenderState) er
 		}
 	}
 	return nil
+}
+
+// drawTextObjectDirect 在默认几何后端下读取EM空间共享字形轮廓并就地变换量化写入SVG，免除segArena整段堆分配
+// 入参: object 文字对象, state 继承状态, shouldFill 是否填充, shouldStroke 是否描边, needText 是否同步采集页面文本
+// 返回: bool 是否已由直写路径处理, error 渲染或写入错误
+func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderState, shouldFill, shouldStroke, needText bool) (bool, error) {
+	if state.Clip != nil && len(*state.Clip) == 0 {
+		return true, nil
+	}
+	size := object.Size
+	if !finite(size) || size <= 0 {
+		size = 3.5
+	}
+	local := NewMatrix(object.CTM)
+	matrix, linear := renderObjectMatrix(object.Boundary, local, state)
+	clip, err := v.renderer.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	if err != nil {
+		return true, err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return true, nil
+	}
+	horizontal := object.HScale
+	if !finite(horizontal) || horizontal <= 0 {
+		horizontal = 1
+	}
+	id := object.Font
+	prepared, err := v.renderer.prepareFontNative(id)
+	if err != nil {
+		return true, err
+	}
+	if len(prepared.Data) == 0 {
+		if needText {
+			return false, nil
+		}
+		return true, nil
+	}
+	metrics, err := v.renderer.preparedMetrics(prepared)
+	if err != nil {
+		return true, err
+	}
+	weight := object.Weight
+	italic := object.Italic
+	bold := weight >= 700
+	if definition := v.renderer.fontDefinition(id); definition != nil {
+		if bold && basefont.NoSyntheticBold(definition.FontName, definition.FamilyName) {
+			bold = false
+		}
+		if definition.Bold {
+			bold = true
+		}
+		if definition.Italic {
+			italic = true
+		}
+	}
+	if bold && preparedFontBold(prepared, metrics) {
+		bold = false
+	}
+	if italic && preparedFontItalic(prepared, metrics) {
+		italic = false
+	}
+	if needText && (bold || italic) {
+		return false, nil
+	}
+	ascent, descent, _ := metrics.VerticalMetrics()
+	unit := size / float64(metrics.UnitsPerEm())
+	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
+	effectiveObj := object
+	effectiveObj.Size = size
+	transforms := v.renderer.textObjectGlyphTransforms(id, object)
+	var textRun TextRun
+	var runeRemap []int
+	var lines textLineScanner
+	if needText {
+		rawText := effectiveObj.Text()
+		filteredText, remap, _ := filterPlaceholderRunes(rawText, effectiveObj, transforms, metrics)
+		runeRemap = remap
+		if filteredText != "" {
+			textRun = TextRun{ID: object.ID, Text: filteredText, Boxes: make([]Box, utf8.RuneCountInString(filteredText))}
+		}
+		lines = newTextLineScanner(effectiveObj)
+	}
+	objAlpha := fillAlphaByte(object.Alpha)
+	drawVisible := (shouldFill || shouldStroke) && objAlpha > 0
+	var style semanticStyle
+	var shading Matrix
+	var fill, stroke Paint
+	useGroup := false
+	nonUniform := false
+	var invLinear Matrix
+	if drawVisible {
+		useGroup = shouldFill && shouldStroke && objAlpha < 255
+		styleObj := object.pathStyle()
+		if useGroup {
+			styleObj.Alpha = nil
+		}
+		compiler := semanticCompiler{renderer: v.renderer, geometry: v.geometry}
+		style = compiler.objectStyle(styleObj, state.Defaults, linear)
+		shading, _ = renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+		fill = Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
+		if style.fill != nil {
+			fill, err = v.renderer.ResolvePaint(style.fill)
+			if err != nil {
+				return true, err
+			}
+		}
+		if shouldStroke {
+			stroke, err = v.renderer.ResolvePaint(style.stroke)
+			if err != nil {
+				return true, err
+			}
+		}
+		if useGroup && (!paintVisible(fill) || !paintVisible(stroke)) {
+			useGroup = false
+			style = compiler.objectStyle(object.pathStyle(), state.Defaults, linear)
+			fill = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+			if style.fill != nil {
+				fill, err = v.renderer.ResolvePaint(style.fill)
+				if err != nil {
+					return true, err
+				}
+			}
+			if shouldStroke {
+				stroke, err = v.renderer.ResolvePaint(style.stroke)
+				if err != nil {
+					return true, err
+				}
+			}
+		}
+		nonUniform = shouldStroke && !matrixIsSimilarity(linear)
+		if nonUniform {
+			var ok bool
+			invLinear, ok = linear.Invert()
+			if !ok {
+				nonUniform = false
+			}
+		}
+		if (!shouldFill || !paintVisible(fill)) && (!shouldStroke || !paintVisible(stroke)) {
+			drawVisible = false
+		}
+	}
+	angle := float64(object.CharDirection) * math.Pi / 180
+	rotate := Matrix{a: math.Cos(angle), b: math.Sin(angle), c: -math.Sin(angle), d: math.Cos(angle)}
+	glyphMat := Matrix{a: linear.a, b: linear.b, c: linear.c, d: linear.d}.Multiply(rotate).Multiply(Matrix{a: horizontal, d: 1})
+	if italic {
+		glyphMat = glyphMat.Multiply(Matrix{a: 1, c: -0.3, d: 1})
+	}
+	emLinear := glyphMat.Multiply(Matrix{a: size, d: size})
+	var clipRect Box
+	clipIsRect := false
+	if clip != nil && len(*clip) > 0 {
+		clipRect, clipIsRect = geometryRectangleBounds(*clip)
+	}
+	var glyphBoundsProvider FontGlyphBounds
+	if needText {
+		glyphBoundsProvider, _ = metrics.(FontGlyphBounds)
+	}
+	fastSolidFill := drawVisible && shouldFill && !shouldStroke && paintVisible(fill) && fill.Kind == PaintSolid
+	useGlyphReuse := fastSolidFill && !v.collectClips
+	var baseGlyphKey svgGlyphDefKey
+	if useGlyphReuse {
+		var fontPtr *PreparedFont
+		if prepared.digest == ([32]byte{}) {
+			fontPtr = prepared
+		}
+		var glyphFlags uint8
+		if bold {
+			glyphFlags |= 1
+		}
+		baseGlyphKey = svgGlyphDefKey{
+			fontID: v.glyphFontKeyID(prepared.digest, fontPtr),
+			flags:  glyphFlags,
+			size:   normFloatBits(size),
+			a:      normFloatBits(glyphMat.a),
+			b:      normFloatBits(glyphMat.b),
+			c:      normFloatBits(glyphMat.c),
+			d:      normFloatBits(glyphMat.d),
+		}
+	}
+	_, scale := svgPrecisionScale(v.precision)
+	fscale := float64(scale)
+	reentrant := v.textDepth > 0 || (shouldFill && fill.Kind == PaintPattern) || (shouldStroke && stroke.Kind == PaintPattern)
+	var localGlyphScratch []GeometrySegment
+	v.textDepth++
+	groupOpen := false
+	defer func() {
+		v.textDepth--
+		if groupOpen {
+			v.EndTransparencyGroup()
+		}
+	}()
+	codeOffset, textOffset := 0, 0
+	for _, code := range object.TextCode {
+		if needText && lines.next(code) {
+			textOffset++
+		}
+		runes := textCodeRunes(code.Value)
+		var idBuf [64]uint16
+		var ids []uint16
+		var spans [][2]int
+		if code.Index == "" && len(transforms) == 0 {
+			if len(runes) <= len(idBuf) {
+				ids = idBuf[:len(runes)]
+			} else {
+				ids = make([]uint16, len(runes))
+			}
+			for i, r := range runes {
+				ids[i] = metrics.GlyphIndex(r)
+			}
+			if needText {
+				spans = textGlyphSpans(runes, nil, codeOffset)
+			}
+		} else {
+			var glyphs []textGlyph
+			if code.Index != "" {
+				glyphs = v.renderer.parseIndexGlyphs(code.Index, id)
+				if needText {
+					spans = indexGlyphSpans(len(glyphs))
+				}
+			} else {
+				glyphs = textCodeGlyphs(runes, transforms, codeOffset)
+				if needText {
+					spans = textGlyphSpans(runes, transforms, codeOffset)
+				}
+			}
+			if len(glyphs) <= len(idBuf) {
+				ids = idBuf[:len(glyphs)]
+			} else {
+				ids = make([]uint16, len(glyphs))
+			}
+			for i, glyph := range glyphs {
+				if glyph.GlyphID > math.MaxUint16 || glyph.GlyphID < 0 && glyph.Text == "" {
+					return true, fmt.Errorf("invalid glyph index %d", glyph.GlyphID)
+				}
+				gid := uint16(glyph.GlyphID)
+				if glyph.GlyphID < 0 {
+					characters := []rune(glyph.Text)
+					gid = metrics.GlyphIndex(characters[0])
+				}
+				ids[i] = gid
+			}
+		}
+		var emPaths []GeometryPath
+		if drawVisible || (needText && glyphBoundsProvider == nil) {
+			if reentrant {
+				emPaths, err = v.renderer.preparedOutlinesEM(prepared, metrics, ids, nil)
+			} else {
+				emPaths, err = v.renderer.preparedOutlinesEM(prepared, metrics, ids, v.emPaths)
+				if err == nil {
+					v.emPaths = emPaths
+				}
+			}
+			if err != nil {
+				return true, err
+			}
+		}
+		positioner := NewTextPositioner(code, object.ReadDirection)
+		for i, gid := range ids {
+			if i&63 == 0 && v.ctx != nil {
+				if err := v.ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			origin := positioner.Next()
+			x, y := matrix.Transform(origin.X, origin.Y)
+			var emPath GeometryPath
+			if len(emPaths) > i {
+				emPath = emPaths[i]
+			}
+			if bold && len(emPath) > 0 {
+				emPath, err = v.renderer.preparedBoldOutlineEM(prepared, gid, emPath)
+				if err != nil {
+					return true, err
+				}
+			}
+			if needText {
+				transform := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d, e: x, f: y}
+				width := float64(metrics.GlyphAdvance(gid)) * unit
+				bounds := Box{Y: -float64(ascent) * unit, W: width, H: (float64(ascent) + float64(descent)) * unit}
+				var shape Box
+				hasShape := false
+				if glyphBoundsProvider != nil {
+					shape, err = glyphBoundsProvider.GlyphBounds(gid, size)
+					if err != nil {
+						return true, err
+					}
+					hasShape = shape != (Box{})
+				} else if len(emPath) > 0 {
+					shape, err = v.geometry.Bounds(emPath)
+					if err != nil {
+						return true, err
+					}
+					shape = Box{X: shape.X * size, Y: shape.Y * size, W: shape.W * size, H: shape.H * size}
+					hasShape = shape != (Box{})
+				}
+				if hasShape {
+					bounds = unionTextBox(bounds, shape)
+				}
+				var box Box
+				if hasShape {
+					scratchPtr := &v.glyphScratch
+					if reentrant {
+						scratchPtr = &localGlyphScratch
+					}
+					box, err = v.renderer.resolveClippedGlyphBox(v.geometry, prepared, metrics, gid, size, emPath, shape, transform, clip, clipIsRect, clipRect, scratchPtr)
+					if err != nil {
+						return true, err
+					}
+				}
+				span := spans[i]
+				startIdx, endIdx := textOffset+span[0], textOffset+span[1]
+				if runeRemap != nil {
+					maxPos := len(runeRemap) - 1
+					startIdx = runeRemap[min(startIdx, maxPos)]
+					endIdx = runeRemap[min(endIdx, maxPos)]
+				}
+				if startIdx < endIdx {
+					for j := startIdx; j < endIdx && j < len(textRun.Boxes); j++ {
+						textRun.Boxes[j] = unionTextBox(textRun.Boxes[j], box)
+					}
+					if err := textRun.addGeometrySpan(v.geometry, startIdx, endIdx, bounds, transform, clip); err != nil {
+						return true, err
+					}
+				}
+			}
+			if !drawVisible || len(emPath) == 0 {
+				continue
+			}
+			if useGroup && !groupOpen {
+				if v.BeginTransparencyGroup(objAlpha) {
+					groupOpen = true
+				}
+			}
+			emTransform := Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d, e: x, f: y}
+			if fastSolidFill {
+				if useGlyphReuse && gid != 0 && len(emPath) >= 10 {
+					key := baseGlyphKey
+					key.glyphID = gid
+					handled, err := v.writeReusableGlyphEM(key, emPath, emLinear, x, y, fill.Color, clip, clipIsRect, clipRect)
+					if err != nil {
+						return true, err
+					}
+					if handled {
+						continue
+					}
+				}
+				var qOpsBuf []svgQuantOp
+				if !reentrant {
+					qOpsBuf = v.qOps
+				}
+				qOps, box, fbox, ops, compactOK := svgInspectTransformedGeomPath(emPath, emTransform, fscale, qOpsBuf)
+				if !reentrant {
+					v.qOps = qOps
+				}
+				effClip := clip
+				if compactOK && clipIsRect && fbox.X >= clipRect.X-1e-6 && fbox.Y >= clipRect.Y-1e-6 && fbox.X+fbox.W <= clipRect.X+clipRect.W+1e-6 && fbox.Y+fbox.H <= clipRect.Y+clipRect.H+1e-6 {
+					effClip = nil
+				}
+				if err := v.writeSolidQuantPath(emPath, emTransform, true, qOps, box, ops, compactOK, fill.Color, false, effClip, false); err != nil {
+					return true, err
+				}
+				continue
+			}
+			var placed GeometryPath
+			var ok bool
+			if reentrant {
+				placed, ok = transformGlyphInto(make([]GeometrySegment, len(emPath)), emPath, emTransform)
+			} else {
+				if cap(v.glyphScratch) < len(emPath) {
+					v.glyphScratch = make([]GeometrySegment, len(emPath))
+				}
+				placed, ok = transformGlyphInto(v.glyphScratch[:len(emPath)], emPath, emTransform)
+			}
+			if !ok {
+				placed, err = v.geometry.Transform(emPath, emTransform)
+				if err != nil {
+					return true, err
+				}
+			}
+			if shouldFill && paintVisible(fill) {
+				if err := v.fillGeometryOpts(placed, fill, false, clip, shading, shading, false); err != nil {
+					return true, err
+				}
+			}
+			if shouldStroke && paintVisible(stroke) {
+				if nonUniform {
+					localGlyph, err := v.geometry.Transform(placed, invLinear)
+					if err != nil {
+						return true, err
+					}
+					outline, err := v.geometry.Stroke(localGlyph, style.localOptions)
+					if err != nil {
+						return true, err
+					}
+					outline, err = v.geometry.Transform(outline, linear)
+					if err != nil {
+						return true, err
+					}
+					if err := v.fillGeometry(outline, stroke, false, clip, shading, shading); err != nil {
+						return true, err
+					}
+					continue
+				}
+				if err := v.strokeGeometry(placed, stroke, style.options, clip, shading, shading); err != nil {
+					return true, err
+				}
+			}
+		}
+		codeOffset += len(runes)
+		if needText {
+			if code.Index == "" {
+				textOffset += len(runes)
+			} else {
+				textOffset++
+			}
+		}
+	}
+	if needText && textRun.Text != "" {
+		v.text.Runs = append(v.text.Runs, textRun)
+	}
+	return true, nil
+}
+
+// writeReusableGlyphEM 基于单位EM空间轮廓免segArena输出页内高频复现字形的<defs><path>与<use>
+// 入参: key 预构字形去重键, emPath 单位EM字形轮廓, emLinear 含字号线性变换矩阵, x/y 基线页面坐标, c 填充颜色, clip 可选裁剪路径, clipIsRect 裁剪是否为矩形, clipRect 矩形裁剪框
+// 返回: bool 是否已由去重路径输出, error 渲染或写入错误
+func (v *svgPageVisitor) writeReusableGlyphEM(key svgGlyphDefKey, emPath GeometryPath, emLinear Matrix, x, y float64, c color.RGBA, clip *GeometryPath, clipIsRect bool, clipRect Box) (bool, error) {
+	prec, scale := svgPrecisionScale(v.precision)
+	fscale := float64(scale)
+	simplifyEMClip := func() *GeometryPath {
+		if clip == nil || !clipIsRect {
+			return clip
+		}
+		m := Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d, e: x, f: y}
+		if svgPathTransformedInsideRect(emPath, m, clipRect) {
+			return nil
+		}
+		return clip
+	}
+	if defID, ok := v.glyphDefs[key]; ok {
+		qx, qy, okXY := svgQuantizeXY(x, y, fscale)
+		if !okXY {
+			return false, nil
+		}
+		return true, v.writeGlyphUse(defID, qx, qy, prec, scale, c, simplifyEMClip())
+	}
+	count := v.glyphSeen[key]
+	if count < 2 {
+		if v.glyphSeen == nil {
+			v.glyphSeen = make(map[svgGlyphDefKey]uint8)
+		}
+		v.glyphSeen[key] = count + 1
+		return false, nil
+	}
+	qx, qy, okXY := svgQuantizeXY(x, y, fscale)
+	if !okXY {
+		return false, nil
+	}
+	qOps, _, _, _, compactOK := svgInspectTransformedGeomPath(emPath, Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d}, fscale, v.qOps)
+	v.qOps = qOps
+	if !compactOK {
+		return false, nil
+	}
+	var cursor svgPathCursor
+	dBuf := appendCompactSVGGeomOps(v.pathData[:0], qOps, prec, scale, &cursor)
+	v.pathData = dBuf
+	if len(dBuf) < 56 {
+		return false, nil
+	}
+	v.hasSVGDefs = true
+	defID := v.nextDefID('g')
+	dbuf := append(v.defBuf[:0], `<path id="`...)
+	dbuf = append(dbuf, defID...)
+	dbuf = append(dbuf, `" d="`...)
+	dbuf = append(dbuf, dBuf...)
+	dbuf = append(dbuf, `"/>`...)
+	v.defBuf = dbuf
+	if err := v.writeDefElement(dbuf); err != nil {
+		return true, err
+	}
+	if v.glyphDefs == nil {
+		v.glyphDefs = make(map[svgGlyphDefKey]string)
+	}
+	v.glyphDefs[key] = defID
+	return true, v.writeGlyphUse(defID, qx, qy, prec, scale, c, simplifyEMClip())
 }
 
 // normFloatBits 将浮点值归一化为无负零差异的64位比特表示
@@ -2660,6 +3275,19 @@ func (v *svgPageVisitor) writeSolidPathOpts(path GeometryPath, c color.RGBA, eve
 	if v.err != nil || len(path) == 0 || c.A == 0 {
 		return v.err
 	}
+	_, scale := svgPrecisionScale(v.precision)
+	qOps, box, ops, compactOK := svgInspectGeomPath(path, float64(scale), v.qOps)
+	v.qOps = qOps
+	return v.writeSolidQuantPath(path, Matrix{}, false, qOps, box, ops, compactOK, c, evenOdd, clip, allowShapeReuse)
+}
+
+// writeSolidQuantPath 消费已量化路径指令并按合并策略输出纯色SVG填充路径，仅在非紧凑坐标回退时按需物化变换路径
+// 入参: srcPath 原始路径, srcMatrix 可选仿射矩阵, hasMatrix 是否需在回退路径应用srcMatrix, qOps 量化指令切片, box 量化包围盒, ops 指令数, compactOK 是否支持紧凑序列化, c 预乘颜色, evenOdd 是否奇偶填充, clip 可选裁剪, allowShapeReuse 是否允许通用形状去重
+// 返回: error 写入错误
+func (v *svgPageVisitor) writeSolidQuantPath(srcPath GeometryPath, srcMatrix Matrix, hasMatrix bool, qOps []svgQuantOp, box svgIntBox, ops int, compactOK bool, c color.RGBA, evenOdd bool, clip *GeometryPath, allowShapeReuse bool) error {
+	if v.err != nil || len(srcPath) == 0 || c.A == 0 {
+		return v.err
+	}
 	v.pathCount++
 	if v.pathCount&127 == 0 && v.ctx != nil {
 		if err := v.ctx.Err(); err != nil {
@@ -2668,8 +3296,6 @@ func (v *svgPageVisitor) writeSolidPathOpts(path GeometryPath, c color.RGBA, eve
 		}
 	}
 	prec, scale := svgPrecisionScale(v.precision)
-	qOps, box, ops, compactOK := svgInspectGeomPath(path, float64(scale), v.qOps)
-	v.qOps = qOps
 	if allowShapeReuse && !v.collectClips && compactOK && ops >= 20 {
 		if handled, err := v.tryWriteReusableShape(qOps, box, prec, scale, c, evenOdd, clip); handled || err != nil {
 			return err
@@ -2760,6 +3386,15 @@ func (v *svgPageVisitor) writeSolidPathOpts(path GeometryPath, c color.RGBA, eve
 		var cursor svgPathCursor
 		output = appendCompactSVGGeomOps(output, qOps, prec, scale, &cursor)
 	} else {
+		path := srcPath
+		if hasMatrix {
+			var err error
+			path, err = v.geometry.Transform(geometryClose(srcPath), srcMatrix)
+			if err != nil {
+				v.err = err
+				return err
+			}
+		}
 		var err error
 		output, err = appendGeometryPathSVG(output, path)
 		if err != nil {
@@ -4527,6 +5162,128 @@ func svgQuantizeXY(x, y, scale float64) (int64, int64, bool) {
 		return 0, 0, false
 	}
 	return int64(math.Round(x * scale)), int64(math.Round(y * scale)), true
+}
+
+// svgInspectTransformedGeomPath 单遍完成开放子路径闭合、仿射变换、定点量化与包围盒计算，零中间切片分配
+// 入参: path 单位EM空间字形路径, m 仿射变换矩阵, scale 定点缩放倍率, dst 可复用量化指令缓冲
+// 返回: []svgQuantOp 量化指令切片, svgIntBox 量化包围盒, Box 浮点控制点包络框, int 指令数, bool 是否支持紧凑序列化
+func svgInspectTransformedGeomPath(path GeometryPath, m Matrix, scale float64, dst []svgQuantOp) ([]svgQuantOp, svgIntBox, Box, int, bool) {
+	dst = dst[:0]
+	if cap(dst) < len(path)+1 {
+		dst = make([]svgQuantOp, 0, len(path)+1)
+	}
+	var box svgIntBox
+	var fMinX, fMinY, fMaxX, fMaxY float64
+	hasPoint := false
+	include := func(fx, fy float64, qx, qy int64) {
+		if !hasPoint {
+			box = svgIntBox{minX: qx, minY: qy, maxX: qx, maxY: qy}
+			fMinX, fMinY, fMaxX, fMaxY = fx, fy, fx, fy
+			hasPoint = true
+		} else {
+			box.minX = min(box.minX, qx)
+			box.minY = min(box.minY, qy)
+			box.maxX = max(box.maxX, qx)
+			box.maxY = max(box.maxY, qy)
+			if fx < fMinX {
+				fMinX = fx
+			}
+			if fx > fMaxX {
+				fMaxX = fx
+			}
+			if fy < fMinY {
+				fMinY = fy
+			}
+			if fy > fMaxY {
+				fMaxY = fy
+			}
+		}
+	}
+	open := false
+	for _, seg := range path {
+		if seg.Verb == GeometryMove && open {
+			dst = append(dst, svgQuantOp{verb: GeometryClose})
+		}
+		switch seg.Verb {
+		case GeometryMove, GeometryLine:
+			ex, ey := m.Transform(seg.End.X, seg.End.Y)
+			qx, qy, ok := svgQuantizeXY(ex, ey, scale)
+			if !ok {
+				return dst[:0], svgIntBox{}, Box{}, 0, false
+			}
+			include(ex, ey, qx, qy)
+			dst = append(dst, svgQuantOp{verb: seg.Verb, x: qx, y: qy})
+			open = true
+		case GeometryQuad:
+			c1x, c1y := m.Transform(seg.Control1.X, seg.Control1.Y)
+			ex, ey := m.Transform(seg.End.X, seg.End.Y)
+			qc1x, qc1y, ok1 := svgQuantizeXY(c1x, c1y, scale)
+			qx, qy, ok2 := svgQuantizeXY(ex, ey, scale)
+			if !ok1 || !ok2 {
+				return dst[:0], svgIntBox{}, Box{}, 0, false
+			}
+			include(c1x, c1y, qc1x, qc1y)
+			include(ex, ey, qx, qy)
+			dst = append(dst, svgQuantOp{verb: GeometryQuad, c1x: qc1x, c1y: qc1y, x: qx, y: qy})
+			open = true
+		case GeometryCubic:
+			c1x, c1y := m.Transform(seg.Control1.X, seg.Control1.Y)
+			c2x, c2y := m.Transform(seg.Control2.X, seg.Control2.Y)
+			ex, ey := m.Transform(seg.End.X, seg.End.Y)
+			qc1x, qc1y, ok1 := svgQuantizeXY(c1x, c1y, scale)
+			qc2x, qc2y, ok2 := svgQuantizeXY(c2x, c2y, scale)
+			qx, qy, ok3 := svgQuantizeXY(ex, ey, scale)
+			if !ok1 || !ok2 || !ok3 {
+				return dst[:0], svgIntBox{}, Box{}, 0, false
+			}
+			include(c1x, c1y, qc1x, qc1y)
+			include(c2x, c2y, qc2x, qc2y)
+			include(ex, ey, qx, qy)
+			dst = append(dst, svgQuantOp{verb: GeometryCubic, c1x: qc1x, c1y: qc1y, c2x: qc2x, c2y: qc2y, x: qx, y: qy})
+			open = true
+		case GeometryClose:
+			dst = append(dst, svgQuantOp{verb: GeometryClose})
+			open = false
+		default:
+			return dst[:0], svgIntBox{}, Box{}, 0, false
+		}
+	}
+	if open {
+		dst = append(dst, svgQuantOp{verb: GeometryClose})
+	}
+	fbox := Box{X: fMinX, Y: fMinY, W: fMaxX - fMinX, H: fMaxY - fMinY}
+	return dst, box, fbox, len(dst), hasPoint
+}
+
+// svgPathTransformedInsideRect 无分配检查变换后的无弧路径控制点包络是否完全位于裁剪矩形内部
+// 入参: path 局部路径, m 仿射变换矩阵, rect 裁剪矩形
+// 返回: bool 是否完全包含于矩形内部
+func svgPathTransformedInsideRect(path GeometryPath, m Matrix, rect Box) bool {
+	minX, minY, maxX, maxY := rect.X-1e-6, rect.Y-1e-6, rect.X+rect.W+1e-6, rect.Y+rect.H+1e-6
+	check := func(px, py float64) bool {
+		x, y := m.Transform(px, py)
+		return x >= minX && y >= minY && x <= maxX && y <= maxY
+	}
+	for _, seg := range path {
+		switch seg.Verb {
+		case GeometryMove, GeometryLine:
+			if !check(seg.End.X, seg.End.Y) {
+				return false
+			}
+		case GeometryQuad:
+			if !check(seg.Control1.X, seg.Control1.Y) || !check(seg.End.X, seg.End.Y) {
+				return false
+			}
+		case GeometryCubic:
+			if !check(seg.Control1.X, seg.Control1.Y) || !check(seg.Control2.X, seg.Control2.Y) || !check(seg.End.X, seg.End.Y) {
+				return false
+			}
+		case GeometryClose:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // svgInspectGeomPath 单遍校验无弧路径并同步计算量化包围盒与量化指令切片

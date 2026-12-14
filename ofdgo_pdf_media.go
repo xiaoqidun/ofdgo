@@ -1329,13 +1329,7 @@ func (p *pdfImporter) threeDPainter(ctx context.Context, page *pdfgo.Page, sourc
 	}
 	if source.Background.EntireAnnotation {
 		r := annotation.Rect
-		path := pdfgo.Path{Segments: []pdfgo.Segment{
-			{Operator: "M", Points: []pdfgo.Point{{X: r.XMin, Y: r.YMin}}},
-			{Operator: "L", Points: []pdfgo.Point{{X: r.XMax, Y: r.YMin}}},
-			{Operator: "L", Points: []pdfgo.Point{{X: r.XMax, Y: r.YMax}}},
-			{Operator: "L", Points: []pdfgo.Point{{X: r.XMin, Y: r.YMax}}},
-			{Operator: "C"},
-		}}
+		path := pdfPatternRectanglePath(r)
 		nodes = append(nodes, pdfCompositeNode{path: &pdfgo.PathMark{Path: path, Fill: true, Style: pdfgo.Style{Fill: pdfgo.Paint{RGB: *source.Background.RGB, Alpha: 1}}}})
 	}
 	if width > 0 && height > 0 {

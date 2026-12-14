@@ -107,6 +107,7 @@ type Editor struct {
 	encryption          *encryptionState
 	encHold             *encryptionHold
 	output              *outputOptimization
+	writeGlyphRemaps    map[string]map[uint16]uint16
 	saveTarget          Output
 	snapshotArchive     *editorSnapshotArchive
 	previewPages        map[string][]byte

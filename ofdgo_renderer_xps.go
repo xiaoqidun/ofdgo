@@ -95,12 +95,30 @@ type xpsCompiledPage struct {
 	err      error
 }
 
-// xpsGlyphBoundsKey 按字体、字形与毫米字号缓存XPS字形包围盒
+// xpsGlyphBoundsKey 按字体与字形缓存归一化EM空间XPS字形包围盒
 type xpsGlyphBoundsKey struct {
 	digest [32]byte
 	font   *PreparedFont
 	gid    uint16
-	size   float64
+}
+
+// xpsPageScratch 保存单个XPS页面编译工作线程跨页复用的几何构建器与临时切片缓冲
+type xpsPageScratch struct {
+	pathGB           *xpsgo.GeometryBuilder
+	clipGB           *xpsgo.GeometryBuilder
+	glyphBounds      map[xpsGlyphBoundsKey]Box
+	pendingBuf       xpsPendingGlyphRun
+	scratchTexts     []string
+	scratchLocalXs   []float64
+	scratchClusters  []xpsgo.GlyphBuildCluster
+	scratchItems     []xpsgo.GlyphBuildItem
+	scratchStops     []xpsgo.GradientStop
+	scratchStopComps []float64
+	scratchDashes    []float64
+	scratchAllGlyphs []xpsPositionedGlyph
+	scratchRun       []xpsPositionedCluster
+	scratchRunSpans  [][2]int
+	scratchOutlines  []GeometryPath
 }
 
 // xpsPageAnchor 记录目标页面需注入的命名坐标锚点
@@ -125,11 +143,23 @@ type xpsExportImage struct {
 	viewboxH float64
 }
 
-// xpsPreloadedPage 保存在链接预扫阶段已读取的页面原始XML、只读解析内容与延迟链接标记，供渲染阶段复用以消除重复解压
+// xpsPreloadedPage 保存在链接预扫阶段已读取的页面原始XML、批注、只读解析内容与延迟链接标记，供渲染阶段复用以消除重复解压
 type xpsPreloadedPage struct {
 	raw              []byte
 	content          *PageContent
+	annots           []Annotation
+	annotsLoaded     bool
 	needCompileLinks bool
+}
+
+// newXPSPageScratch 创建单个XPS工作线程跨页复用的临时缓冲集合
+// 返回: *xpsPageScratch 初始化后的复用缓冲
+func newXPSPageScratch() *xpsPageScratch {
+	return &xpsPageScratch{
+		pathGB:      xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero),
+		clipGB:      xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero),
+		glyphBounds: make(map[xpsGlyphBoundsKey]Box, 128),
+	}
 }
 
 // RenderXPS 按指定方言流式输出多页XPS 1.0或OpenXPS文档，保留文字、矢量、图像、书签、链接与元数据
@@ -297,7 +327,7 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 	if slash := strings.LastIndexByte(docPart, '/'); slash >= 0 {
 		docBase = docPart[:slash+1]
 	}
-	compilePage := func(pageCtx context.Context, pageRenderer *Renderer, pageGeom GeometryBackend, glyphBounds map[xpsGlyphBoundsKey]Box, idx int) xpsCompiledPage {
+	compilePage := func(pageCtx context.Context, pageRenderer *Renderer, pageGeom GeometryBackend, scratch *xpsPageScratch, idx int) xpsCompiledPage {
 		if err := pageCtx.Err(); err != nil {
 			return xpsCompiledPage{err: err}
 		}
@@ -305,6 +335,9 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		var content *PageContent
 		var err error
 		if idx < len(preloaded) {
+			if preloaded[idx].annotsLoaded && pageRenderer.reader != nil && pageCopy.Source.ID != "" {
+				pageRenderer.reader.seedPageAnnotations(pageCopy.Source.ID, preloaded[idx].annots)
+			}
 			if preloaded[idx].content != nil {
 				content = preloaded[idx].content
 			} else if len(preloaded[idx].raw) > 0 && pageRenderer.reader != nil {
@@ -316,7 +349,7 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			if pageCopy.Content != nil {
 				content = pageCopy.Content
 			} else if pageRenderer.reader != nil && pageCopy.Source.BaseLoc != "" {
-				content, err = pageRenderer.reader.readPageContentReadOnly(pageCtx, pageCopy.Source, false, false)
+				content, err = pageRenderer.reader.readPageContentUncached(pageCtx, pageCopy.Source, false)
 			} else {
 				content, err = pageCopy.ReadContent(pageCtx, pageRenderer.reader)
 			}
@@ -326,22 +359,29 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 		wXPS := pageCopy.Box.W * codecxps.UnitPerMM
 		hXPS := pageCopy.Box.H * codecxps.UnitPerMM
-		xpsPage := xpsgo.NewPage(wXPS, hXPS, "zh-CN")
+		pagePart := fmt.Sprintf("/Documents/%d/Pages/%d.fpage", docIdx+1, idx+1)
 		if docBase != "" {
-			xpsPage.Part = fmt.Sprintf("%sPages/%d.fpage", docBase, idx+1)
+			pagePart = fmt.Sprintf("%sPages/%d.fpage", docBase, idx+1)
 		}
 		anchorName := fmt.Sprintf("page_%d_%d", docIdx+1, idx+1)
-		xpsPage.Name = anchorName
-		xpsPage.LinkTargets = append(xpsPage.LinkTargets, anchorName)
+		builder, err := s.writer.NewDirectPageBuilder(pagePart, wXPS, hXPS, "zh-CN", &xpsgo.DirectPageOptions{
+			Name:        anchorName,
+			LinkTargets: []string{anchorName},
+		})
+		if err != nil {
+			return xpsCompiledPage{err: fmt.Errorf("failed to create XPS page %d: %w", idx+1, err)}
+		}
+		defer builder.Close()
 		pr := &xpsPageRenderer{
 			ctx:         pageCtx,
 			session:     s,
 			renderer:    pageRenderer,
 			geometry:    pageGeom,
-			page:        xpsPage,
+			builder:     builder,
+			scratch:     scratch,
 			widthMM:     pageCopy.Box.W,
 			heightMM:    pageCopy.Box.H,
-			glyphBounds: glyphBounds,
+			glyphBounds: scratch.glyphBounds,
 		}
 		if err := pr.renderPage(content, !pageRenderer.transparentBackground); err != nil {
 			return xpsCompiledPage{err: fmt.Errorf("failed to render XPS page %d: %w", idx+1, err)}
@@ -367,10 +407,14 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 					}
 				}
 			}
-			s.appendPageAnchors(xpsPage, idx)
-			s.appendPageLinks(links, xpsPage, docIdx, docPart, pages, pageIDToIndex)
+			if err := s.appendPageAnchorsDirect(builder, scratch.pathGB, idx); err != nil {
+				return xpsCompiledPage{err: fmt.Errorf("failed to write XPS page %d anchors: %w", idx+1, err)}
+			}
+			if err := s.appendPageLinksDirect(links, builder, scratch.pathGB, docIdx, docPart, pages, pageIDToIndex); err != nil {
+				return xpsCompiledPage{err: fmt.Errorf("failed to write XPS page %d links: %w", idx+1, err)}
+			}
 		}
-		prepared, err := s.writer.PreparePage(pageCtx, xpsPage)
+		prepared, err := builder.FinishPreparedPage(pageCtx)
 		if err != nil {
 			return xpsCompiledPage{err: fmt.Errorf("failed to write XPS page %d: %w", idx+1, err)}
 		}
@@ -395,9 +439,9 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		return nil
 	}
 	if workers == 1 {
-		glyphBounds := make(map[xpsGlyphBoundsKey]Box)
+		scratch := newXPSPageScratch()
 		for i := range pages {
-			res := compilePage(ctx, r, geometry, glyphBounds, i)
+			res := compilePage(ctx, r, geometry, scratch, i)
 			if res.err != nil {
 				return res.err
 			}
@@ -419,13 +463,13 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			go func(workerRenderer *Renderer) {
 				defer wg.Done()
 				workerGeom, gErr := workerRenderer.Geometry()
-				glyphBounds := make(map[xpsGlyphBoundsKey]Box)
+				scratch := newXPSPageScratch()
 				for idx := range jobs {
 					if gErr != nil {
 						slots[idx%window] <- xpsCompiledPage{err: gErr}
 						continue
 					}
-					slots[idx%window] <- compilePage(workerCtx, workerRenderer, workerGeom, glyphBounds, idx)
+					slots[idx%window] <- compilePage(workerCtx, workerRenderer, workerGeom, scratch, idx)
 				}
 			}(forked)
 		}
@@ -644,40 +688,198 @@ func xpsDecodePageFromRaw(ctx context.Context, r *Reader, page Page, raw []byte)
 	return &content, nil
 }
 
-// xpsProbePageLinks 判定未预加载页面是否含动作或页内Goto跳转，同时返回已读取原始XML字节及内存源标记
+// xpsAnnotationsGotoDests 轻量扫描页面批注外观图元中的CLICK事件Goto跳转目标，不含复合图元时避免整页反序列化
+// 入参: annots 页面批注切片, bookmarks 文档命名书签映射
+// 返回: []Dest 批注内Goto跳转目标, bool 批注是否含动作, bool 批注是否含复合图元需要完整回退
+func xpsAnnotationsGotoDests(annots []Annotation, bookmarks map[string]Dest) ([]Dest, bool, bool) {
+	var dests []Dest
+	hasActions := false
+	collectActs := func(acts []Action) {
+		if len(acts) == 0 {
+			return
+		}
+		hasActions = true
+		for _, act := range acts {
+			if act.Event == "CLICK" && act.Goto != nil {
+				if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
+					dests = append(dests, *dest)
+				}
+			}
+		}
+	}
+	for i := range annots {
+		a := &annots[i]
+		if a.Visible != nil && !*a.Visible || a.Appearance == nil {
+			continue
+		}
+		for obj := range a.Appearance.objects() {
+			switch obj.Type {
+			case "TextObject":
+				if obj.TextObject != nil {
+					collectActs(obj.TextObject.Actions)
+				}
+			case "PathObject":
+				if obj.PathObject != nil {
+					collectActs(obj.PathObject.Actions)
+				}
+			case "ImageObject":
+				if obj.ImageObject != nil {
+					collectActs(obj.ImageObject.Actions)
+				}
+			case "CompositeObject":
+				return nil, true, true
+			}
+		}
+	}
+	return dests, hasActions, false
+}
+
+// xpsProbePageLinks 判定未预加载页面是否含动作或页内Goto跳转，同时返回已读取原始XML字节、批注及内存源标记
 // 入参: ctx 取消Context, r 渲染器, source 页面描述, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
-// 返回: bool 是否可能含动作, bool 是否可能含Goto跳转, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, error 注释读取或取消错误
-func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool, []byte, bool, error) {
+// 返回: bool 是否可能含动作, bool 是否可能含Goto跳转, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, []Annotation 已加载批注, bool 是否已加载批注, error 注释读取或取消错误
+func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool, []byte, bool, []Annotation, bool, error) {
 	if r.reader == nil || source.BaseLoc == "" || source.ID == "" {
-		return true, true, nil, false, nil
+		return true, true, nil, false, nil, false, nil
 	}
 	if r.reader.pageReady != nil && !r.reader.pageReady[source.ID] {
-		return true, true, nil, false, nil
+		return true, true, nil, false, nil, false, nil
 	}
 	fullPath := r.reader.ResPath(source.BaseLoc)
 	cleanPath := r.reader.resolvePackagePath(fullPath)
 	_, inMem := r.reader.files[cleanPath]
 	if r.reader.memPages != nil && !inMem && r.reader.memPages[cleanPath] != nil {
-		return true, true, nil, false, nil
+		return true, true, nil, false, nil, false, nil
 	}
+	var loadedAnnots []Annotation
+	annotsLoaded := false
 	if r.renderAnnotations && readerMayHavePageAnnotations(r.reader, source.ID) {
 		annots, err := r.reader.pageAnnotationsContext(ctx, source.ID)
 		if err != nil {
-			return false, false, nil, false, err
+			return false, false, nil, false, nil, false, err
 		}
-		if len(annots) > 0 {
-			return true, true, nil, false, nil
-		}
+		loadedAnnots = annots
+		annotsLoaded = true
 	}
 	raw, err := r.reader.readFileViewContext(ctx, fullPath)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, false, nil, false, ctx.Err()
+			return false, false, nil, false, nil, false, ctx.Err()
 		}
-		return true, true, nil, false, nil
+		return true, true, nil, false, loadedAnnots, annotsLoaded, nil
 	}
 	hasActions, hasGoto := xpsRawXMLActionFlags(raw, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto)
-	return hasActions, hasGoto, raw, inMem, nil
+	return hasActions, hasGoto, raw, inMem, loadedAnnots, annotsLoaded, nil
+}
+
+// xpsScanRawGotoDests 轻量跳扫原始页面XML中的Actions块并提取CLICK事件Goto目标，免整页反序列化图元
+// 入参: raw 页面原始XML字节, bookmarks 文档命名书签映射
+// 返回: []Dest 页面内Goto跳转目标列表, bool 是否安全命中轻量扫描路径
+func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
+	if len(raw) < 7 || bytes.IndexByte(raw, 0) >= 0 {
+		return nil, false
+	}
+	pos := 0
+	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		pos = 3
+	} else if raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE {
+		return nil, false
+	}
+	if bytes.Contains(raw, []byte("<!--")) || bytes.Contains(raw, []byte("<![CDATA[")) || bytes.Contains(raw, []byte("<!ENTITY")) {
+		return nil, false
+	}
+	if bytes.Contains(raw, []byte("CompositeObject")) || bytes.Contains(raw, []byte("Template")) || bytes.Contains(raw, []byte("PageRes")) || bytes.Contains(raw, []byte("Visible")) {
+		return nil, false
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = context.Background()
+	s.data = raw
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.internLen = 0
+	s.steps = 0
+	s.clipDepth = 0
+	s.failed = false
+	s.err = nil
+	defer func() {
+		s.ctx = nil
+		s.data = nil
+		clear(s.ns[:cap(s.ns)])
+		s.ns = s.ns[:0]
+		clear(s.attrPool[:cap(s.attrPool)])
+		s.attrPool = s.attrPool[:0]
+		clear(s.intern[:s.internLen])
+		s.internLen = 0
+		s.err = nil
+		fastXMLScannerPool.Put(s)
+	}()
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Page" {
+		return nil, false
+	}
+	if root.selfEnd {
+		return nil, true
+	}
+	if bytes.Contains(raw[s.pos:], []byte("xmlns")) {
+		return nil, false
+	}
+	var dests []Dest
+	var actions []Action
+	needle := []byte("Actions")
+	for cur := s.pos; cur < len(raw); {
+		rel := bytes.Index(raw[cur:], needle)
+		if rel < 0 {
+			break
+		}
+		idx := cur + rel
+		after := idx + len(needle)
+		if idx == 0 || (raw[idx-1] != '<' && raw[idx-1] != ':') {
+			cur = after
+			continue
+		}
+		if after >= len(raw) {
+			return nil, false
+		}
+		c := raw[after]
+		if c != '>' && c != '/' && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			cur = after
+			continue
+		}
+		lt := idx - 1
+		for lt >= cur && raw[lt] != '<' {
+			if raw[lt] == '>' || raw[lt] == '/' || raw[lt] == ' ' || raw[lt] == '\t' || raw[lt] == '\r' || raw[lt] == '\n' {
+				lt = -1
+				break
+			}
+			lt--
+		}
+		if lt < cur || lt+1 >= len(raw) || raw[lt+1] == '/' {
+			cur = after
+			continue
+		}
+		s.pos = lt + 1
+		tag, tagOK := s.parseStartTag(lt)
+		if !tagOK || s.failed {
+			return nil, false
+		}
+		if string(tag.local) != "Actions" {
+			cur = s.pos
+			continue
+		}
+		actions = actions[:0]
+		if !s.decodeActions(tag, &actions) || s.failed {
+			return nil, false
+		}
+		for _, act := range actions {
+			if act.Event == "CLICK" && act.Goto != nil {
+				if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
+					dests = append(dests, *dest)
+				}
+			}
+		}
+		cur = s.pos
+	}
+	return dests, true
 }
 
 // collectNavigationAnchors 在逐页写出前按需并多核预扫大纲与页内Goto跳转，收集目标页锚点并复用已读页面消除二次解压
@@ -685,6 +887,7 @@ func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAc
 // 返回: map[int][]PageLink 每页链接缓存, []xpsPreloadedPage 有界预加载页面缓存, error 读取或取消错误
 func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Renderer, docIdx int, pages []RenderDocumentPage, pageIDToIndex map[string]int, forkedRenderers []*Renderer) (map[int][]PageLink, []xpsPreloadedPage, error) {
 	var doc *Document
+	var docBookmarks map[string]Dest
 	if r.reader != nil {
 		var err error
 		doc, err = r.reader.docContext(ctx)
@@ -692,25 +895,30 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			}
-		} else if doc != nil && len(doc.Outlines.OutlineElem) > 0 {
-			bookmarks := xpsDocumentBookmarks(doc)
-			var walkOutlines func(nodes []OutlineElem)
-			walkOutlines = func(nodes []OutlineElem) {
-				for _, node := range nodes {
-					for _, act := range node.Actions {
-						if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
-							if targetIdx, ok := resourceValue(pageIDToIndex, dest.PageID); ok {
-								s.registerDestAnchor(docIdx, targetIdx, pages, dest)
-								break
+		} else if doc != nil {
+			docBookmarks = xpsDocumentBookmarks(doc)
+			if len(doc.Outlines.OutlineElem) > 0 {
+				var walkOutlines func(nodes []OutlineElem)
+				walkOutlines = func(nodes []OutlineElem) {
+					for _, node := range nodes {
+						for _, act := range node.Actions {
+							if act.Goto == nil {
+								continue
+							}
+							if dest := gotoDest(act.Goto, docBookmarks); dest != nil && dest.PageID != "" {
+								if targetIdx, ok := resourceValue(pageIDToIndex, dest.PageID); ok {
+									s.registerDestAnchor(docIdx, targetIdx, pages, dest)
+									break
+								}
 							}
 						}
-					}
-					if len(node.OutlineElem) > 0 {
-						walkOutlines(node.OutlineElem)
+						if len(node.OutlineElem) > 0 {
+							walkOutlines(node.OutlineElem)
+						}
 					}
 				}
+				walkOutlines(doc.Outlines.OutlineElem)
 			}
-			walkOutlines(doc.Outlines.OutlineElem)
 		}
 	}
 	if len(pages) <= 1 {
@@ -758,6 +966,7 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 	const preloadBudget int64 = 64 << 20
 	preloaded := make([]xpsPreloadedPage, len(pages))
 	perPageLinks := make([][]PageLink, len(pages))
+	perPageDests := make([][]Dest, len(pages))
 	var preloadUsed atomic.Int64
 	tryReserve := func(size int64) bool {
 		if size <= 0 {
@@ -776,20 +985,53 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 		var raw []byte
 		inMem := false
 		if pages[i].Content == nil && scanRenderer.reader != nil {
-			hasActions, hasGoto, rawBytes, rawInMem, probeErr := xpsProbePageLinks(scanCtx, scanRenderer, pages[i].Source, anyTplAct, anyTplGoto, anyCompAct, anyCompGoto)
+			hasActions, hasGoto, rawBytes, rawInMem, loadedAnnots, annotsLoaded, probeErr := xpsProbePageLinks(scanCtx, scanRenderer, pages[i].Source, anyTplAct, anyTplGoto, anyCompAct, anyCompGoto)
 			if probeErr != nil {
 				return probeErr
 			}
 			raw = rawBytes
 			inMem = rawInMem
-			if !hasGoto {
-				if !inMem && len(raw) > 0 && tryReserve(int64(len(raw))) {
-					preloaded[i].raw = raw
+			if annotsLoaded {
+				preloaded[i].annots = loadedAnnots
+				preloaded[i].annotsLoaded = true
+			}
+			var annotDests []Dest
+			annotComp := false
+			if len(loadedAnnots) > 0 {
+				var annotAct bool
+				annotDests, annotAct, annotComp = xpsAnnotationsGotoDests(loadedAnnots, docBookmarks)
+				if annotAct {
+					hasActions = true
 				}
-				if hasActions {
-					preloaded[i].needCompileLinks = true
+			}
+			if !annotComp {
+				if !hasGoto {
+					if len(annotDests) > 0 {
+						perPageDests[i] = annotDests
+					}
+					if !inMem && len(raw) > 0 && tryReserve(int64(len(raw))) {
+						preloaded[i].raw = raw
+					}
+					if hasActions {
+						preloaded[i].needCompileLinks = true
+					}
+					return nil
 				}
-				return nil
+				if !anyTplGoto && !anyCompGoto && len(raw) > 0 {
+					if dests, ok := xpsScanRawGotoDests(raw, docBookmarks); ok {
+						if len(annotDests) > 0 {
+							dests = append(dests, annotDests...)
+						}
+						if len(dests) > 0 {
+							perPageDests[i] = dests
+						}
+						if !inMem && tryReserve(int64(len(raw))) {
+							preloaded[i].raw = raw
+						}
+						preloaded[i].needCompileLinks = true
+						return nil
+					}
+				}
 			}
 		}
 		var content *PageContent
@@ -799,7 +1041,7 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 		} else if len(raw) > 0 && scanRenderer.reader != nil {
 			content, err = xpsDecodePageFromRaw(scanCtx, scanRenderer.reader, pages[i].Source, raw)
 		} else if scanRenderer.reader != nil && pages[i].Source.BaseLoc != "" {
-			content, err = scanRenderer.reader.readPageContentReadOnly(scanCtx, pages[i].Source, false, false)
+			content, err = scanRenderer.reader.readPageContentUncached(scanCtx, pages[i].Source, false)
 		} else {
 			pageCopy := pages[i]
 			content, err = pageCopy.ReadContent(scanCtx, scanRenderer.reader)
@@ -865,6 +1107,13 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 			}
 		}
 	}
+	for _, dests := range perPageDests {
+		for j := range dests {
+			if targetIdx, ok := resourceValue(pageIDToIndex, dests[j].PageID); ok {
+				s.registerDestAnchor(docIdx, targetIdx, pages, &dests[j])
+			}
+		}
+	}
 	var pageLinks map[int][]PageLink
 	for i, links := range perPageLinks {
 		if len(links) == 0 {
@@ -885,36 +1134,44 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 	return pageLinks, preloaded, nil
 }
 
-// appendPageAnchors 向目标XPS页追加透明无画刷命名路径元素并登记至LinkTargets以支持页内精确跳转
-// 入参: xpsPage 目标XPS页, pageIdx 当前导出零基页序
-func (s *xpsStreamSession) appendPageAnchors(xpsPage *xpsgo.Page, pageIdx int) {
+// appendPageAnchorsDirect 向流式直写页面追加透明无画刷命名路径元素并登记至LinkTargets以支持页内精确跳转
+// 入参: builder 流式直写页面构建器, pathGB 复用的路径几何构建器, pageIdx 当前导出零基页序
+// 返回: error 写出或锚点登记错误
+func (s *xpsStreamSession) appendPageAnchorsDirect(builder *xpsgo.DirectPageBuilder, pathGB *xpsgo.GeometryBuilder, pageIdx int) error {
 	anchors := s.pageAnchors[pageIdx]
 	for _, anchor := range anchors {
-		geo, err := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
+		geo, err := pathGB.Reset(xpsgo.GeometryNonZero).
 			MoveTo(xpsgo.Point{X: anchor.x, Y: anchor.y}).
 			LineTo(xpsgo.Point{X: anchor.x + 0.01, Y: anchor.y}).
 			LineTo(xpsgo.Point{X: anchor.x + 0.01, Y: anchor.y + 0.01}).
 			Close().
-			Build()
+			View()
 		if err != nil {
 			continue
 		}
-		marker := xpsgo.NewPath(geo)
-		marker.Name = anchor.name
-		xpsPage.Elements = append(xpsPage.Elements, marker)
-		xpsPage.LinkTargets = append(xpsPage.LinkTargets, anchor.name)
+		if err := builder.WritePathDirect(geo, &xpsgo.DirectPathOptions{Name: anchor.name}); err != nil {
+			return err
+		}
+		if err := builder.AddLinkTarget(anchor.name); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// gfxPathToXPSGeometry 将OFD页面左上角原点毫米坐标系的gfxgo路径转换为XPS Geometry
-// 入参: path 源路径, rule 填充规则
+// fillXPSGeometryBuilder 复用GeometryBuilder将OFD页面左上角原点毫米坐标系路径转换为XPS几何视图或独立副本
+// 入参: gb 可复用几何构建器, path 源路径, rule 填充规则, filled 子路径是否参与填充, viewOnly 是否返回零拷贝只读视图
 // 返回: *xpsgo.Geometry XPS路径几何, error 构建错误
-func gfxPathToXPSGeometry(path gfxgo.Path, rule xpsgo.GeometryFillRule) (*xpsgo.Geometry, error) {
+func fillXPSGeometryBuilder(gb *xpsgo.GeometryBuilder, path gfxgo.Path, rule xpsgo.GeometryFillRule, filled, viewOnly bool) (*xpsgo.Geometry, error) {
 	if path.Empty() {
 		return nil, nil
 	}
 	curves := path.ToCurves(0.01)
-	gb := xpsgo.NewGeometryBuilder(rule)
+	if gb == nil {
+		gb = xpsgo.NewGeometryBuilder(rule)
+	} else {
+		gb.Reset(rule)
+	}
 	mapPt := func(pt gfxgo.Point) xpsgo.Point {
 		return xpsgo.Point{X: pt.X * codecxps.UnitPerMM, Y: pt.Y * codecxps.UnitPerMM}
 	}
@@ -925,6 +1182,9 @@ func gfxPathToXPSGeometry(path gfxgo.Path, rule xpsgo.GeometryFillRule) (*xpsgo.
 	commitMove := func() bool {
 		if pendingMove {
 			gb.MoveTo(movePt)
+			if !filled {
+				gb.SetFilled(false)
+			}
 			pendingMove = false
 			hasFigure = true
 			hasSeg = false
@@ -964,29 +1224,18 @@ func gfxPathToXPSGeometry(path gfxgo.Path, rule xpsgo.GeometryFillRule) (*xpsgo.
 	if !hasFigure {
 		return nil, nil
 	}
+	if viewOnly {
+		return gb.View()
+	}
 	return gb.Build()
 }
 
-// svgLinkPathToXPSGeometry 将OFD页面左上角原点毫米坐标系的SVG热区路径转换为XPS Geometry
-// 入参: svgPath SVG路径字符串
-// 返回: *xpsgo.Geometry XPS路径几何
-func svgLinkPathToXPSGeometry(svgPath string) *xpsgo.Geometry {
-	parsed, err := gfxgo.ParseSVGPath(svgPath)
-	if err != nil || parsed.Empty() {
-		return nil
-	}
-	geo, err := gfxPathToXPSGeometry(parsed, xpsgo.GeometryNonZero)
-	if err != nil || geo == nil || len(geo.Figures) == 0 {
-		return nil
-	}
-	return geo
-}
-
-// appendPageLinks 将OFD页面中的跳转与外链动作映射为XPS透明热区NavigateURI元素
-// 入参: links 预扫描缓存的页面链接, xpsPage 目标XPS页, docIdx 当前文档索引, docPart 文档部件URI, pages 待导出页面列表, pageIDToIndex 页ID到索引映射
-func (s *xpsStreamSession) appendPageLinks(links []PageLink, xpsPage *xpsgo.Page, docIdx int, docPart string, pages []RenderDocumentPage, pageIDToIndex map[string]int) {
+// appendPageLinksDirect 将OFD页面中的跳转与外链动作流式直写为XPS透明热区NavigateURI元素
+// 入参: links 页面链接列表, builder 流式直写页面构建器, pathGB 复用的路径几何构建器, docIdx 当前文档索引, docPart 文档部件URI, pages 待导出页面列表, pageIDToIndex 页ID到索引映射
+// 返回: error 写出错误
+func (s *xpsStreamSession) appendPageLinksDirect(links []PageLink, builder *xpsgo.DirectPageBuilder, pathGB *xpsgo.GeometryBuilder, docIdx int, docPart string, pages []RenderDocumentPage, pageIDToIndex map[string]int) error {
 	if docPart == "" || len(links) == 0 {
-		return
+		return nil
 	}
 	for _, link := range links {
 		uri := ""
@@ -1007,35 +1256,39 @@ func (s *xpsStreamSession) appendPageLinks(links []PageLink, xpsPage *xpsgo.Page
 		}
 		var geo *xpsgo.Geometry
 		if link.Path != "" {
-			geo = svgLinkPathToXPSGeometry(link.Path)
+			if parsed, err := gfxgo.ParseSVGPath(link.Path); err == nil && !parsed.Empty() {
+				if built, gErr := fillXPSGeometryBuilder(pathGB, parsed, xpsgo.GeometryNonZero, true, true); gErr == nil && built != nil && len(built.Figures) > 0 {
+					geo = built
+				}
+			}
 		}
 		if geo == nil {
 			lb := link.Box
 			if lb.W <= 0 || lb.H <= 0 {
 				continue
 			}
-			x0 := lb.X * codecxps.UnitPerMM
-			y0 := lb.Y * codecxps.UnitPerMM
-			x1 := (lb.X + lb.W) * codecxps.UnitPerMM
-			y1 := (lb.Y + lb.H) * codecxps.UnitPerMM
 			var err error
-			geo, err = xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
-				MoveTo(xpsgo.Point{X: x0, Y: y0}).
-				LineTo(xpsgo.Point{X: x1, Y: y0}).
-				LineTo(xpsgo.Point{X: x1, Y: y1}).
-				LineTo(xpsgo.Point{X: x0, Y: y1}).
-				Close().
-				Build()
+			geo, err = pathGB.Reset(xpsgo.GeometryNonZero).
+				Rect(xpsgo.Rect{
+					X:      lb.X * codecxps.UnitPerMM,
+					Y:      lb.Y * codecxps.UnitPerMM,
+					Width:  lb.W * codecxps.UnitPerMM,
+					Height: lb.H * codecxps.UnitPerMM,
+				}).
+				View()
 			if err != nil {
 				continue
 			}
 		}
-		hotspot := xpsgo.NewPath(geo)
-		hotspot.Fill = xpsgo.SolidBrush(nil)
 		u := uri
-		hotspot.NavigateURI = &u
-		xpsPage.Elements = append(xpsPage.Elements, hotspot)
+		if err := builder.WritePathDirect(geo, &xpsgo.DirectPathOptions{
+			Fill:        xpsgo.TransparentDirectBrush(),
+			NavigateURI: &u,
+		}); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // xpsDocumentBookmarks 提取文档命名书签映射，供大纲与跳转目标解析
@@ -1059,6 +1312,9 @@ func xpsDocumentBookmarks(doc *Document) map[string]Dest {
 // 返回: int 导出页索引，未命中返回-1, *Dest 对应跳转目标
 func resolveOutlineNodeTarget(node OutlineElem, pageIDToIndex map[string]int, bookmarks map[string]Dest) (int, *Dest) {
 	for _, act := range node.Actions {
+		if act.Goto == nil {
+			continue
+		}
 		if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
 			if idx, ok := resourceValue(pageIDToIndex, dest.PageID); ok {
 				return idx, dest
@@ -1246,7 +1502,7 @@ func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *Geomet
 			if gErr != nil {
 				return gErr
 			}
-			clipGeo, err = gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
+			clipGeo, err = fillXPSGeometryBuilder(r.ensureScratch().clipGB, gp, xpsgo.GeometryNonZero, true, true)
 			if err != nil {
 				return err
 			}
@@ -1268,30 +1524,35 @@ func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *Geomet
 		E: placed.e * u,
 		F: placed.f * u,
 	}
-	rectGeo, err := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
-		MoveTo(xpsgo.Point{X: 0, Y: 0}).
-		LineTo(xpsgo.Point{X: fw, Y: 0}).
-		LineTo(xpsgo.Point{X: fw, Y: fh}).
-		LineTo(xpsgo.Point{X: 0, Y: fh}).
-		Close().
-		Build()
-	if err != nil {
-		return err
-	}
 	vb := xpsgo.Rect{Width: info.viewboxW, Height: info.viewboxH}
 	vp := xpsgo.Rect{Width: fw, Height: fh}
-	brush := xpsgo.ImageBrush(info.uri, vb, vp)
-	pathObj := xpsgo.NewPath(rectGeo)
-	pathObj.Fill = brush
-	pathObj.RenderTransform = &xpsMat
+	r.flushPendingGlyphs()
 	if clipGeo != nil {
-		holder := xpsgo.NewCanvas()
-		holder.Clip = clipGeo
-		holder.Elements = append(holder.Elements, pathObj)
-		r.appendElement(holder)
-		return nil
+		if err := r.builder.PushCanvas(&xpsgo.DirectCanvasOptions{Clip: clipGeo}); err != nil {
+			return err
+		}
 	}
-	r.appendElement(pathObj)
+	rectGeo, err := r.ensureScratch().pathGB.Reset(xpsgo.GeometryNonZero).
+		Rect(xpsgo.Rect{Width: fw, Height: fh}).
+		View()
+	if err != nil {
+		if clipGeo != nil {
+			_ = r.builder.PopCanvas()
+		}
+		return err
+	}
+	if err := r.builder.WritePathDirect(rectGeo, &xpsgo.DirectPathOptions{
+		Fill:            xpsgo.ImageDirectBrush(info.uri, vb, vp),
+		RenderTransform: &xpsMat,
+	}); err != nil {
+		if clipGeo != nil {
+			_ = r.builder.PopCanvas()
+		}
+		return err
+	}
+	if clipGeo != nil {
+		return r.builder.PopCanvas()
+	}
 	return nil
 }
 

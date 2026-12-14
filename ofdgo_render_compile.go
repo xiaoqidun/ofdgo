@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -974,11 +975,21 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 		object.Clips = nil
 		state.Clip = nil
 	}
-	if c.gfxRec != nil && !c.measure && !c.textOnly && shouldFill && !shouldStroke {
-		if objAlpha := fillAlphaByte(object.Alpha); objAlpha > 0 {
+	if c.gfxRec != nil && !c.measure && !c.textOnly {
+		objAlpha := fillAlphaByte(object.Alpha)
+		if objAlpha == 0 && !needText {
+			return nil
+		}
+		if objAlpha > 0 {
 			_, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
-			style := c.objectStyle(object.pathStyle(), state.Defaults, linear)
-			fill := Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+			useGroup := shouldFill && shouldStroke && objAlpha < 255
+			styleObj := object.pathStyle()
+			if useGroup {
+				styleObj.Alpha = nil
+			}
+			style := c.objectStyle(styleObj, state.Defaults, linear)
+			shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
+			fill := Paint{Kind: PaintSolid, Color: color.RGBA{A: fillAlphaByte(styleObj.Alpha)}}
 			if style.fill != nil {
 				var err error
 				fill, err = c.renderer.ResolvePaint(style.fill)
@@ -986,7 +997,40 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 					return err
 				}
 			}
-			if fill.Kind == PaintSolid && fill.Color.A > 0 {
+			var stroke Paint
+			if shouldStroke {
+				var err error
+				stroke, err = c.renderer.ResolvePaint(style.stroke)
+				if err != nil {
+					return err
+				}
+			}
+			if useGroup && (!paintVisible(fill) || !paintVisible(stroke)) {
+				useGroup = false
+				style = c.objectStyle(object.pathStyle(), state.Defaults, linear)
+				fill = Paint{Kind: PaintSolid, Color: color.RGBA{A: objAlpha}}
+				if style.fill != nil {
+					var err error
+					fill, err = c.renderer.ResolvePaint(style.fill)
+					if err != nil {
+						return err
+					}
+				}
+				if shouldStroke {
+					var err error
+					stroke, err = c.renderer.ResolvePaint(style.stroke)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			fillVis := shouldFill && paintVisible(fill)
+			strokeVis := shouldStroke && paintVisible(stroke)
+			nonUniform := strokeVis && !matrixIsSimilarity(linear)
+			if !fillVis && !strokeVis && !needText {
+				return nil
+			}
+			if (!fillVis || fill.Kind != PaintPattern) && (!strokeVis || (stroke.Kind != PaintPattern && !nonUniform)) {
 				directRun, ok, err := c.renderer.prepareDirectGlyphRun(object, state, needText)
 				if err != nil {
 					return err
@@ -995,8 +1039,24 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 					if needText && directRun.textRun.Text != "" {
 						c.text.Runs = append(c.text.Runs, directRun.textRun)
 					}
-					if len(directRun.run.Glyphs) == 0 {
+					if len(directRun.run.Glyphs) == 0 || (!fillVis && !strokeVis) {
 						return nil
+					}
+					var fillGfxPaint, strokeGfxPaint gfxgo.Paint
+					if fillVis {
+						fillGfxPaint, err = semanticPaintToGfx(fill, shading)
+						if err != nil {
+							return err
+						}
+					}
+					if strokeVis {
+						if err := validateStrokeOptions(style.options); err != nil {
+							return err
+						}
+						strokeGfxPaint, err = semanticPaintToGfx(stroke, shading)
+						if err != nil {
+							return err
+						}
 					}
 					var clipPath gfxgo.Path
 					if !useNativeClip && directRun.clip != nil && len(*directRun.clip) > 0 {
@@ -1008,11 +1068,31 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 							return nil
 						}
 					}
+					if useGroup {
+						c.BeginTransparencyGroup(objAlpha)
+						defer c.EndTransparencyGroup()
+					}
 					c.gfxRec.SetMatrix(c.gfxPxScale)
 					if !clipPath.Empty() {
 						c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
 					}
-					c.gfxRec.DrawGlyphRun(directRun.run, gfxgo.Solid(gfxgo.FromPremulRGBA(fill.Color)))
+					if fillVis {
+						c.gfxRec.DrawGlyphRun(directRun.run, fillGfxPaint)
+					}
+					if strokeVis {
+						st := gfxStrokeStyleFromOptions(style.options)
+						if st.Tolerance <= 0 {
+							st.Tolerance = max(0.002, 0.25/c.gfxScale)
+						}
+						for _, g := range directRun.run.Glyphs {
+							emPath, okOutline := directRun.run.Outline(g.GID)
+							if !okOutline || emPath.Empty() {
+								continue
+							}
+							gm := gfxgo.Translate(g.X, g.Y).Mul(directRun.run.FontMatrix)
+							c.gfxRec.Stroke(emPath.Transform(gm), st, strokeGfxPaint)
+						}
+					}
 					if !clipPath.Empty() {
 						c.gfxRec.PopClip()
 					}
@@ -1661,6 +1741,50 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 			return err
 		}
 	} else if !gfxClipEmpty {
+		if c.gfxRec != nil && c.gfxState != nil && c.gfxState.surfaceCache != nil && c.renderer.reader != nil {
+			if directResPath := c.renderer.resolveImageObjectPath(object); directResPath != "" {
+				actualRes := c.renderer.reader.resolvePackagePath(directResPath)
+				_, resOver := c.renderer.reader.files[actualRes]
+				if !resOver {
+					effAlpha := uint8(255)
+					if imgAlpha != nil {
+						effAlpha = uint8(clampColor(*imgAlpha))
+					}
+					transparentStamp := c.renderer.renderingStamp && c.renderer.compatibility.TransparentStampBackground
+					relaxMask := c.renderer.compatibility.RelaxImageMask && object.ImageMask != ""
+					maskPath := ""
+					maskOK := true
+					if object.ImageMask != "" {
+						if resolved, ok := c.renderer.reader.resolveResPathScoped(c.renderer.pageResources, object.ImageMask); ok {
+							maskPath = c.renderer.reader.resolvePackagePath(cleanPackagePath(c.renderer.reader.ResPath(resolved)))
+							_, maskOver := c.renderer.reader.files[maskPath]
+							if maskOver {
+								maskOK = false
+							}
+						} else {
+							maskOK = false
+						}
+					}
+					if maskOK {
+						lookupKey := actualRes
+						if maskPath != "" || effAlpha != 255 || transparentStamp {
+							lookupKey = actualRes + "\x00" + maskPath + "\x00" + strconv.Itoa(int(effAlpha))
+							if transparentStamp {
+								lookupKey += "\x00s"
+							}
+							if relaxMask {
+								lookupKey += "\x00r"
+							}
+						}
+						if cachedSurf, hit := c.gfxState.surfaceCache.getByPath(lookupKey); hit && cachedSurf.Width > 0 && cachedSurf.Height > 0 {
+							placed := matrix.Multiply(Matrix{a: 1 / float64(cachedSurf.Width), d: 1 / float64(cachedSurf.Height)})
+							c.drawGfxSurfaceWithClips(cachedSurf, image.Rect(0, 0, cachedSurf.Width, cachedSurf.Height), placed, gfxClips, object.interpolate)
+							goto imageBorder
+						}
+					}
+				}
+			}
+		}
 		img, effectKey, hasEffectKey, err := c.renderer.imageObjectWithEffects(object, imgAlpha)
 		if err != nil {
 			return err
@@ -1673,14 +1797,20 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 				if effectKey.transparentStamp {
 					resPath += "\x00s"
 				}
+				if effectKey.relaxMask {
+					resPath += "\x00r"
+				}
 			}
 		} else {
-			resPath = c.renderer.resolveImageObjectPath(object)
+			if resolvedPath := c.renderer.resolveImageObjectPath(object); resolvedPath != "" && c.renderer.reader != nil {
+				resPath = c.renderer.reader.resolvePackagePath(resolvedPath)
+			}
 		}
 		bounds := img.Bounds()
 		placed := matrix.Multiply(Matrix{a: 1 / float64(bounds.Dx()), d: 1 / float64(bounds.Dy())}).Multiply(TranslationMatrix(-float64(bounds.Min.X), -float64(bounds.Min.Y)))
 		pagePrivate := c.renderer.isPageLocalImageObject(object)
-		shared := c.renderer.renderingTemplate || (!pagePrivate && int64(bounds.Dx())*int64(bounds.Dy())*4 < sharedSmallImageThreshold)
+		batchExport := c.gfxState != nil && c.gfxState.batchExport
+		shared := c.renderer.renderingTemplate || (!batchExport && !pagePrivate && int64(bounds.Dx())*int64(bounds.Dy())*4 < sharedSmallImageThreshold)
 		if c.gfxRec != nil {
 			if err := c.addGfxImageWithClips(img, resPath, placed, gfxClips, object.interpolate, shared, pagePrivate); err != nil {
 				return err
@@ -1689,6 +1819,7 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 			return err
 		}
 	}
+imageBorder:
 	if hasBorder {
 		borderClip, err := c.renderer.imageBorderClip(object.Clips, object.Boundary, local, state)
 		if err != nil {
@@ -2170,6 +2301,57 @@ func (c *semanticCompiler) stampImage(img image.Image, stamp Stamp) error {
 	return c.addImageWithLocality(img, "", matrix, clip, nil, true, false)
 }
 
+// semanticPaintToGfx 将非底纹OFD语义画刷直接映射为gfxgo.Paint，供直录文字与描边复用
+// 入参: paint 语义画刷, shadingMatrix 渐变与网格变换矩阵
+// 返回: gfxgo.Paint 引擎画刷, error 渐变矩阵错误
+func semanticPaintToGfx(paint Paint, shadingMatrix Matrix) (gfxgo.Paint, error) {
+	switch paint.Kind {
+	case PaintSolid:
+		return gfxgo.Solid(gfxgo.FromPremulRGBA(paint.Color)), nil
+	case PaintLinear, PaintRadial:
+		grad, view := semanticGradient(paint, shadingMatrix)
+		if _, ok := view.Invert(); !ok {
+			return gfxgo.Paint{}, fmt.Errorf("invalid shading transform")
+		}
+		return rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: grad}, gfxgo.Affine(view.a, view.b, view.c, view.d, view.e, view.f))
+	case PaintMesh:
+		if _, ok := shadingMatrix.Invert(); !ok {
+			return gfxgo.Paint{}, fmt.Errorf("invalid mesh shading transform")
+		}
+		return rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: &RasterGradient{Kind: RasterMesh, Mesh: paint.Mesh}}, gfxgo.Affine(shadingMatrix.a, shadingMatrix.b, shadingMatrix.c, shadingMatrix.d, shadingMatrix.e, shadingMatrix.f))
+	default:
+		return gfxgo.Paint{}, fmt.Errorf("unsupported direct glyph paint kind")
+	}
+}
+
+// drawGfxSurfaceWithClips 将已缓存gfxgo.Surface连同原生裁剪栈直接写入录制器
+// 入参: surf 只读表面, bounds 像素边界, matrix 像素到页面矩阵, layers 原生裁剪层, interpolate 可选插值开关
+func (c *semanticCompiler) drawGfxSurfaceWithClips(surf *gfxgo.Surface, bounds image.Rectangle, matrix Matrix, layers []gfxClipLayer, interpolate *bool) {
+	visible := matrix.TransformBox(Box{X: float64(bounds.Min.X), Y: float64(bounds.Min.Y), W: float64(bounds.Dx()), H: float64(bounds.Dy())})
+	for _, layer := range layers {
+		if layer.isRect && (visible.X+visible.W <= layer.rect.X || layer.rect.X+layer.rect.W <= visible.X || visible.Y+visible.H <= layer.rect.Y || layer.rect.Y+layer.rect.H <= visible.Y) {
+			return
+		}
+	}
+	pm := RasterMatrix(matrix.Values())
+	for i := range pm {
+		pm[i] *= c.gfxScale
+	}
+	pm[5] += float64(c.gfxPixelH) - c.gfxPageH*c.gfxScale
+	filter := gfxgo.FilterAuto
+	if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), interpolate) {
+		filter = gfxgo.FilterNearest
+	}
+	m := c.gfxPxScale.Mul(gfxgo.Affine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f))
+	if bounds.Min.X != 0 || bounds.Min.Y != 0 {
+		m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
+	}
+	pushed := c.pushGfxClipStack(layers, &visible)
+	c.gfxRec.SetMatrix(m)
+	c.gfxRec.DrawImage(surf, gfxgo.RectXYWH(0, 0, float64(bounds.Dx()), float64(bounds.Dy())), filter, 1)
+	c.popGfxClipStack(pushed)
+}
+
 // addGfxImageWithClips 直接借助gfxgo原生嵌套裁剪栈绘制图像，避免几何裁剪预求交并在完全被裁时跳过像素解码
 // 入参: img 图像, resPath 可选图像资源路径, matrix 像素到页面矩阵, layers 原生裁剪层列表, interpolate 可选插值开关, shared 是否明确跨页共享, pagePrivate 是否页面私有资源
 // 返回: error 解码或绘制错误
@@ -2189,33 +2371,19 @@ func (c *semanticCompiler) addGfxImageWithClips(img image.Image, resPath string,
 	if err != nil {
 		return err
 	}
-	pm := RasterMatrix(matrix.Values())
-	for i := range pm {
-		pm[i] *= c.gfxScale
-	}
-	pm[5] += float64(c.gfxPixelH) - c.gfxPageH*c.gfxScale
-	filter := gfxgo.FilterAuto
-	if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), interpolate) {
-		filter = gfxgo.FilterNearest
-	}
-	m := c.gfxPxScale.Mul(gfxgo.Affine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f))
-	if bounds.Min.X != 0 || bounds.Min.Y != 0 {
-		m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
-	}
-	pushed := c.pushGfxClipStack(layers, &visible)
-	c.gfxRec.SetMatrix(m)
-	c.gfxRec.DrawImage(surf, gfxgo.RectXYWH(0, 0, float64(bounds.Dx()), float64(bounds.Dy())), filter, 1)
-	c.popGfxClipStack(pushed)
+	c.drawGfxSurfaceWithClips(surf, bounds, matrix, layers, interpolate)
 	return nil
 }
 
-// acquireCompiledImageSurface 为直录gfxgo场景获取图像表面，对无色彩空间转换的原始JPEG直接解码为Surface并在临时单页渲染中池化回收
+// acquireCompiledImageSurface 为直录gfxgo场景获取图像表面，对无色彩空间转换的原始JPEG与PNG直接解码为Surface并在单页与批导出中池化回收
 // 入参: ctx 取消Context, img 图像, resPath 可选图像资源路径, shared 是否明确跨页共享, pagePrivate 是否页面私有资源, state 录制状态
 // 返回: *gfxgo.Surface 预乘表面, image.Rectangle 像素边界, error 解码或取消错误
 func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
 	rawKey := unwrapEncodedImage(img)
 	encoded, ok := rawKey.(*baseimage.EncodedImage)
-	if !ok || encoded.MIME() != "image/jpeg" || encoded.NeedsColorTransform() {
+	isJPEG := ok && encoded.MIME() == "image/jpeg" && !encoded.NeedsColorTransform()
+	isPNG := ok && encoded.MIME() == "image/png" && !encoded.NeedsColorTransform()
+	if !isJPEG && !isPNG {
 		return acquireImageSurface(ctx, img, resPath, shared, pagePrivate, state)
 	}
 	if state.pageSurfaces != nil {
@@ -2229,28 +2397,51 @@ func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath s
 	}
 	bounds := img.Bounds()
 	pxBytes := int64(bounds.Dx()) * int64(bounds.Dy()) * 4
-	canCache := state.surfaceCache != nil && !pagePrivate && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
-	useSharedCache := canCache && (shared || pxBytes < sharedSmallImageThreshold || state.surfaceCache.markAndCheckShared(resPath))
+	canCache := state.surfaceCache != nil && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
+	var useSharedCache bool
+	if state.batchExport {
+		useSharedCache = canCache && (shared || state.surfaceCache.markAndCheckShared(resPath))
+	} else {
+		useSharedCache = canCache && (shared || (!pagePrivate && pxBytes < sharedSmallImageThreshold) || state.surfaceCache.markAndCheckShared(resPath))
+	}
 	opts := gfxgo.JPEGDecodeOptions{Workers: renderJPEGWorkers(ctx)}
+	decodeDirect := func(pooled bool) (*gfxgo.Surface, error) {
+		if isJPEG {
+			if pooled {
+				return gfxgo.DecodeJPEGToSurfacePooledContext(ctx, encoded.Bytes(), opts)
+			}
+			return gfxgo.DecodeJPEGToSurfaceContext(ctx, encoded.Bytes(), opts)
+		}
+		if pooled {
+			return decodePNGToSurfacePooledContext(ctx, encoded.Bytes())
+		}
+		return decodePNGToSurfaceContext(ctx, encoded.Bytes())
+	}
 	var surf *gfxgo.Surface
 	var err error
 	if useSharedCache {
 		surf, err = state.surfaceCache.cache.load(ctx, rawKey, func() (*gfxgo.Surface, int, error) {
-			s, decErr := gfxgo.DecodeJPEGToSurfaceContext(ctx, encoded.Bytes(), opts)
+			s, decErr := decodeDirect(false)
 			if decErr != nil {
 				return nil, 0, decErr
 			}
 			return s, s.Stride * s.Height, nil
 		})
+		if err == nil && resPath != "" {
+			state.surfaceCache.putByPath(resPath, surf)
+		}
 	} else if state.transient {
-		surf, err = gfxgo.DecodeJPEGToSurfacePooledContext(ctx, encoded.Bytes(), opts)
+		surf, err = decodeDirect(true)
 		if err == nil {
 			state.pooledSurfaces = append(state.pooledSurfaces, surf)
 		}
 	} else {
-		surf, err = gfxgo.DecodeJPEGToSurfaceContext(ctx, encoded.Bytes(), opts)
+		surf, err = decodeDirect(false)
 	}
 	if err != nil {
+		if isPNG && errors.Is(err, errPNGFastPathUnsupported) {
+			return acquireImageSurface(ctx, img, resPath, shared, pagePrivate, state)
+		}
 		return nil, image.Rectangle{}, err
 	}
 	if bounds.Dx() != surf.Width || bounds.Dy() != surf.Height {

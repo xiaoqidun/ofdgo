@@ -50,7 +50,7 @@ type editorResFileBackup struct {
 // 入参: base 原包, parts 待写入条目
 // 返回: bool 是否允许走增量提交快路径
 func canCommitIncrementalParts(base *editorSource, parts map[string][]byte) bool {
-	if base == nil || base.reader == nil || base.reader.ofd == nil || base.document == nil || base.reader.fileNames == nil || len(parts) == 0 {
+	if base == nil || base.reader == nil || base.reader.ofd == nil || base.document == nil || len(parts) == 0 {
 		return false
 	}
 	reader := base.reader
@@ -996,7 +996,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		if files == nil {
 			files = make(map[string][]byte, len(updates))
 		}
-		fileNames := maps.Clone(base.reader.fileNames)
+		fileNames := maps.Clone(base.reader.ensureFileNames())
 		if fileNames == nil {
 			fileNames = make(map[string]bool, len(updates))
 		}
@@ -1025,12 +1025,13 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		if reader.files == nil {
 			reader.files = make(map[string][]byte, len(updates))
 		}
+		fileNames := reader.ensureFileNames()
 		for name, data := range updates {
 			oldData, existed := reader.files[name]
 			_, inIndex := reader.fileIndex[name]
 			backups[name] = editorFileBackup{data: oldData, existed: existed, inIndex: inIndex || reader.encryptedSource().has(name) || reader.memPages[name] != nil}
 			reader.files[name] = data
-			reader.fileNames[name] = true
+			fileNames[name] = true
 		}
 		if len(dirtyPageHeaders) != 0 {
 			pageHeaderBackups = make(map[string]editorPageHeaderBackup, len(dirtyPageHeaders))
@@ -1061,7 +1062,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 			} else {
 				delete(reader.files, name)
 				if !backup.inIndex {
-					delete(reader.fileNames, name)
+					delete(reader.ensureFileNames(), name)
 				}
 			}
 		}
@@ -1318,7 +1319,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 			change.redo = func(e *Editor) {
 				for name, data := range updates {
 					reader.files[name] = data
-					reader.fileNames[name] = true
+					reader.ensureFileNames()[name] = true
 				}
 				for name := range pageHeaderBackups {
 					delete(reader.pageHeaderCache, name)

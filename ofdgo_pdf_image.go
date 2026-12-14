@@ -587,7 +587,8 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 		fill := mark.Style.Fill.RGB
 		if space := mark.Style.Fill.Space; space != nil {
 			fill, err = space.SRGB(mark.Style.Fill.Values[:space.Components()], mark.Style.RenderingIntent)
-		} else if values := mark.Style.Fill.CMYK; values != nil {
+		} else if mark.Style.Fill.HasCMYK {
+			values := mark.Style.Fill.CMYK
 			space := &pdfgo.ColorSpace{Model: "DeviceCMYK"}
 			fill, err = space.SRGB(values[:], mark.Style.RenderingIntent)
 		}

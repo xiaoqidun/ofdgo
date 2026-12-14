@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -881,24 +882,11 @@ func pdfBoolPtrEqual(a, b *bool) bool {
 	return a != nil && b != nil && *a == *b
 }
 
-// pdfCMYKPtrEqual 比较两个CMYK数组指针值是否语义相等
-// 入参: a 左值指针, b 右值指针
-// 返回: bool 是否相等
-func pdfCMYKPtrEqual(a, b *[4]float64) bool {
-	if a == b {
-		return true
-	}
-	return a != nil && b != nil && *a == *b
-}
-
 // pdfPaintEqual 零反射比较两个纯色PDF画刷，含复杂渐变或专色结构时回退深度比较
 // 入参: a 左画刷, b 右画刷
 // 返回: bool 是否完全等价
 func pdfPaintEqual(a, b pdfgo.Paint) bool {
-	if a.RGB != b.RGB || a.Values != b.Values || a.Alpha != b.Alpha || a.None != b.None || a.SourceSpace != b.SourceSpace {
-		return false
-	}
-	if !pdfCMYKPtrEqual(a.CMYK, b.CMYK) {
+	if a.RGB != b.RGB || a.Values != b.Values || a.Alpha != b.Alpha || a.None != b.None || a.SourceSpace != b.SourceSpace || a.HasCMYK != b.HasCMYK || a.HasCMYK && a.CMYK != b.CMYK {
 		return false
 	}
 	if a.Axial != b.Axial || a.Radial != b.Radial || a.Function != b.Function || a.Mesh != b.Mesh || a.Tiling != b.Tiling || a.Shading != b.Shading {
@@ -922,34 +910,35 @@ func pdfPaintEqual(a, b pdfgo.Paint) bool {
 	return true
 }
 
-// pdfClipPathsEqual 比较两个PDF裁剪路径切片是否逐段一致
-// 入参: a 左裁剪切片, b 右裁剪切片
+// pdfClipNodesEqual 比较两条PDF裁剪链表是否逐段一致
+// 入参: a 左裁剪链表, b 右裁剪链表
 // 返回: bool 是否一致
-func pdfClipPathsEqual(a, b []pdfgo.Path) bool {
-	if len(a) != len(b) {
+func pdfClipNodesEqual(a, b *pdfgo.ClipNode) bool {
+	if a == b {
+		return true
+	}
+	if a.Len() != b.Len() {
 		return false
 	}
-	if len(a) == 0 {
-		return (a == nil) == (b == nil)
-	}
-	for i := range a {
-		pa, pb := &a[i], &b[i]
-		if pa.EvenOdd != pb.EvenOdd || len(pa.Segments) != len(pb.Segments) || (pa.Segments == nil) != (pb.Segments == nil) || len(pa.Text) != len(pb.Text) || (pa.Text == nil) != (pb.Text == nil) {
+	for a != nil && b != nil {
+		if a == b {
+			return true
+		}
+		pa, pb := &a.Path, &b.Path
+		if pa.EvenOdd != pb.EvenOdd || len(pa.Ops) != len(pb.Ops) || len(pa.Points) != len(pb.Points) || len(pa.Text) != len(pb.Text) {
 			return false
 		}
-		for j := range pa.Segments {
-			sa, sb := &pa.Segments[j], &pb.Segments[j]
-			if sa.Operator != sb.Operator || (sa.Points == nil) != (sb.Points == nil) || !slices.Equal(sa.Points, sb.Points) {
-				return false
-			}
+		if !slices.Equal(pa.Ops, pb.Ops) || !slices.Equal(pa.Points, pb.Points) {
+			return false
 		}
 		for j := range pa.Text {
 			if pa.Text[j] != pb.Text[j] && !reflect.DeepEqual(pa.Text[j], pb.Text[j]) {
 				return false
 			}
 		}
+		a, b = a.Parent, b.Parent
 	}
-	return true
+	return a == b
 }
 
 // pdfStyleEqual 零反射快速比较两个文字图形样式是否与reflect.DeepEqual等价
@@ -974,7 +963,7 @@ func pdfStyleEqual(a, b pdfgo.Style) bool {
 	if !pdfPaintEqual(a.Fill, b.Fill) || !pdfPaintEqual(a.Stroke, b.Stroke) {
 		return false
 	}
-	return pdfClipPathsEqual(a.Clips, b.Clips)
+	return pdfClipNodesEqual(a.Clips, b.Clips)
 }
 
 // pdfCanMergeEmptyLigature 检查两个连续文字图元是否同组同样式且可无损合并连字字形
@@ -1371,11 +1360,14 @@ func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfS
 	if err != nil || len(resolved.Data) == 0 {
 		return finish(nil, nil, [32]byte{}, nil, true)
 	}
-	metrics, err := p.editor.backends.Fonts.OpenFont(resolved.Data)
+	digest := resolved.digest
+	if digest == ([32]byte{}) {
+		digest = sha256.Sum256(resolved.Data)
+	}
+	metrics, err := openFontWithDigest(p.editor.backends.Fonts, resolved.Data, digest, true)
 	if err != nil {
 		return finish(nil, nil, [32]byte{}, nil, true)
 	}
-	digest := sha256.Sum256(resolved.Data)
 	var vertData []byte
 	var gidToRune map[uint16]rune
 	if exact {
@@ -1614,39 +1606,38 @@ func pdfSimpleFontWidthScales(font *pdfgo.Font, glyphs []pdfgo.Glyph, metrics Fo
 // pdfClipsIntersectionBox 计算所有几何裁剪路径在OFD页面坐标下的保守外接框交集
 // 入参: clips PDF裁剪路径序列, matrix PDF到OFD毫米的页面矩阵
 // 返回: Box 保守裁剪交集矩形, bool 是否存在有效几何裁剪, bool 裁剪交集是否为空
-func pdfClipsIntersectionBox(clips []pdfgo.Path, matrix pdfgo.Matrix) (Box, bool, bool) {
+func pdfClipsIntersectionBox(clips *pdfgo.ClipNode, matrix pdfgo.Matrix) (Box, bool, bool) {
 	hasClip := false
 	var interMinX, interMinY, interMaxX, interMaxY float64
-	for _, clip := range clips {
+	for cur := clips; cur != nil; cur = cur.Parent {
+		clip := cur.Path
 		if len(clip.Text) != 0 {
 			continue
 		}
-		if len(clip.Segments) == 0 {
+		if len(clip.Ops) == 0 {
 			return Box{}, true, true
 		}
 		minX, minY := math.Inf(1), math.Inf(1)
 		maxX, maxY := math.Inf(-1), math.Inf(-1)
 		hasPts := false
-		for _, seg := range clip.Segments {
-			for _, pt := range seg.Points {
-				mp := matrix.Apply(pt)
-				if !finite(mp.X) || !finite(mp.Y) {
-					return Box{}, false, false
-				}
-				if mp.X < minX {
-					minX = mp.X
-				}
-				if mp.X > maxX {
-					maxX = mp.X
-				}
-				if mp.Y < minY {
-					minY = mp.Y
-				}
-				if mp.Y > maxY {
-					maxY = mp.Y
-				}
-				hasPts = true
+		for _, pt := range clip.Points {
+			mp := matrix.Apply(pt)
+			if !finite(mp.X) || !finite(mp.Y) {
+				return Box{}, false, false
 			}
+			if mp.X < minX {
+				minX = mp.X
+			}
+			if mp.X > maxX {
+				maxX = mp.X
+			}
+			if mp.Y < minY {
+				minY = mp.Y
+			}
+			if mp.Y > maxY {
+				maxY = mp.Y
+			}
+			hasPts = true
 		}
 		if !hasPts || maxX <= minX || maxY <= minY {
 			return Box{}, true, true
@@ -2174,7 +2165,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	}
 	var clipBounds Box
 	hasClipBounds, emptyClip := false, false
-	if mark.Clip == nil && len(mark.Style.Clips) > 0 {
+	if mark.Clip == nil && mark.Style.Clips != nil {
 		clipBounds, hasClipBounds, emptyClip = pdfClipsIntersectionBox(mark.Style.Clips, p.matrix)
 		if emptyClip {
 			return nil
@@ -2509,7 +2500,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		var entry pdfClipTextEntry
 		if outlineDraw {
 			for _, path := range glyphPaths {
-				if len(path.Segments) == 0 {
+				if len(path.Ops) == 0 {
 					continue
 				}
 				encoded, clipErr := p.clipPath(path)
@@ -2542,17 +2533,19 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		canMergeStroke := outlineStroke && !fill && !forceOutlineFill && !verticalFallbackOutline && mark.Clip == nil && len(glyphPaths) > 1 &&
 			strokePaint.Alpha >= 1 && strokePaint.Axial == nil && strokePaint.Radial == nil && strokePaint.Function == nil && strokePaint.Mesh == nil && strokePaint.Tiling == nil && strokePaint.Shading == nil
 		if canMergeStroke {
-			totalSegs := 0
+			totalOps, totalPts := 0, 0
 			for _, path := range glyphPaths {
-				totalSegs += len(path.Segments)
+				totalOps += len(path.Ops)
+				totalPts += len(path.Points)
 			}
-			if totalSegs > 0 {
+			if totalOps > 0 {
 				if err := p.ctx.Err(); err != nil {
 					return err
 				}
-				merged := pdfgo.Path{Segments: make([]pdfgo.Segment, 0, totalSegs)}
+				merged := pdfgo.Path{Ops: make([]pdfgo.PathOp, 0, totalOps), Points: make([]pdfgo.Point, 0, totalPts)}
 				for _, path := range glyphPaths {
-					merged.Segments = append(merged.Segments, path.Segments...)
+					merged.Ops = append(merged.Ops, path.Ops...)
+					merged.Points = append(merged.Points, path.Points...)
 				}
 				if err := p.appendPath(pdfgo.PathMark{Sequence: mark.Sequence, Path: merged, Style: mark.Style, Fill: fill, Stroke: outlineStroke, StrokeMatrix: matrix}); err != nil {
 					return err
@@ -2560,7 +2553,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			}
 		} else {
 			for _, path := range glyphPaths {
-				if len(path.Segments) == 0 {
+				if len(path.Ops) == 0 {
 					continue
 				}
 				if err := p.ctx.Err(); err != nil {
@@ -2832,7 +2825,7 @@ func (p *pdfImporter) disjointText(node pdfCompositeNode) (bool, error) {
 		fast := false
 		if defaultGeom && defaultComp && child.group == nil && child.text != nil {
 			style, fill, stroke := child.style()
-			if fill && !stroke && len(style.Clips) == 0 {
+			if fill && !stroke && style.Clips == nil {
 				outlines, transforms, handled, err := p.resolveDirectTextOutlines(*child.text, false)
 				if err != nil {
 					return false, err
@@ -3230,7 +3223,8 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		finishShared(nil, false, false, err)
 		return nil, err
 	}
-	key := pdfFontProgramKey{checksum: sha256.Sum256(program), name: source.Name}
+	programSum := sha256.Sum256(program)
+	key := pdfFontProgramKey{checksum: programSum, name: source.Name}
 	if cached := p.fontPrograms[key]; cached != nil {
 		result.resource, result.metrics, result.checksum = cached.resource, cached.metrics, cached.checksum
 	} else {
@@ -3240,7 +3234,12 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			finishShared(nil, false, false, err)
 			return nil, err
 		}
-		result.metrics, err = p.editor.backends.Fonts.OpenFont(result.resource.Data)
+		if bytes.Equal(result.resource.Data, program) {
+			result.checksum = programSum
+		} else {
+			result.checksum = sha256.Sum256(result.resource.Data)
+		}
+		result.metrics, err = openFontWithDigest(p.editor.backends.Fonts, result.resource.Data, result.checksum, true)
 		if err != nil {
 			err = fmt.Errorf("PDF font %s metrics: %w", source.Name, err)
 			finishShared(nil, false, false, err)
@@ -3251,7 +3250,6 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			finishShared(nil, false, false, err)
 			return nil, err
 		}
-		result.checksum = sha256.Sum256(result.resource.Data)
 	}
 	result.repairLimit = repair.MetricsLimit
 	finishShared(result, programRecovered, repair.Locations, nil)
@@ -3340,7 +3338,8 @@ func (p *pdfImporter) symbolFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 	if err != nil {
 		return nil, err
 	}
-	metrics, err := p.editor.backends.Fonts.OpenFont(resource.Data)
+	checksum := sha256.Sum256(resource.Data)
+	metrics, err := openFontWithDigest(p.editor.backends.Fonts, resource.Data, checksum, true)
 	if err != nil {
 		return nil, err
 	}
@@ -3348,7 +3347,7 @@ func (p *pdfImporter) symbolFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 		p.symbolFonts[source] = nil
 		return nil, nil
 	}
-	result := &pdfImportedFont{resource: resource, checksum: sha256.Sum256(resource.Data), metrics: metrics, type1Glyphs: names}
+	result := &pdfImportedFont{resource: resource, checksum: checksum, metrics: metrics, type1Glyphs: names}
 	p.symbolFonts[source] = result
 	return result, nil
 }

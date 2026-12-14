@@ -170,7 +170,7 @@ type pdfStreamSession struct {
 	compressLevel   int
 	fonts           *codecpdf.FontRegistry
 	graphics        *codecpdf.GraphicResourceRegistry
-	fontMu          sync.Mutex
+	fontMu          sync.RWMutex
 	fontSources     map[pdfFontSourceKey]*codecpdf.FontSource
 	rawMu           sync.Mutex
 	rawCache        map[pdfRawCacheKey]*pdfRawImage
@@ -205,6 +205,7 @@ type pdfRenderer struct {
 	sizeStack         [][2]float64
 	groupAlphas       []uint8
 	glyphUnicode      map[*codecpdf.FontSource]map[uint16]rune
+	localFontSources  map[pdfFontSourceKey]*codecpdf.FontSource
 	imageScale        float64
 	imageError        error
 	pattern           bool
@@ -415,6 +416,28 @@ func (s *pdfStreamSession) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pd
 	return s.graphics.ShadingPattern(paint, m)
 }
 
+// fontSourceCached 优先命中工作Goroutine私有无锁字体来源缓存，未命中再查询会话级共享表
+// 入参: prepared 已准备字体, metrics 字体度量, def 字体声明
+// 返回: *codecpdf.FontSource 字体来源, error 解析错误
+func (p *pdfRenderer) fontSourceCached(prepared *PreparedFont, metrics FontMetrics, def *Font) (*codecpdf.FontSource, error) {
+	if p.localFontSources != nil && prepared != nil && prepared.digest != ([32]byte{}) {
+		bold, italic := false, false
+		if def != nil {
+			bold, italic = def.Bold, def.Italic
+		}
+		key := pdfFontSourceKey{digest: prepared.digest, bold: bold, italic: italic}
+		if cached, ok := p.localFontSources[key]; ok {
+			return cached, nil
+		}
+		src, err := p.session.fontSource(prepared, metrics, def)
+		if err == nil && src != nil {
+			p.localFontSources[key] = src
+		}
+		return src, err
+	}
+	return p.session.fontSource(prepared, metrics, def)
+}
+
 // fontSource 按字节摘要与声明样式并发安全地解析并缓存PDF输出字体来源，复用已有只读SFNT与摘要
 // 入参: prepared 已准备字体, metrics 可选字体度量, def 可选字体定义
 // 返回: *codecpdf.FontSource 字体来源, error 解析错误
@@ -436,12 +459,12 @@ func (s *pdfStreamSession) fontSource(prepared *PreparedFont, metrics FontMetric
 		digest = sha256.Sum256(prepared.Data)
 	}
 	key := pdfFontSourceKey{digest: digest, bold: bold, italic: italic}
-	s.fontMu.Lock()
+	s.fontMu.RLock()
 	if cached, ok := s.fontSources[key]; ok {
-		s.fontMu.Unlock()
+		s.fontMu.RUnlock()
 		return cached, nil
 	}
-	s.fontMu.Unlock()
+	s.fontMu.RUnlock()
 	var src *codecpdf.FontSource
 	var err error
 	if typed, ok := metrics.(*sfntFontMetrics); ok && typed != nil && typed.SFNT != nil {
@@ -535,6 +558,10 @@ func (s *pdfStreamSession) registerImage(ctx context.Context, img image.Image, r
 		if len(rawCopy.Data) > 0 {
 			rawCopy.Interpolate = interpolate
 			encoded, err = codecpdf.EncodeRawImageStream(ctx, &rawCopy, s.compression.pdfOptions(), target)
+			if err != nil && rawCopy.Filter == "PNGRGBA" && ctx.Err() == nil {
+				entry.rawSource = nil
+				encoded, err = codecpdf.EncodePDFImageStreamInterpolate(ctx, unwrapped, s.compression.pdfOptions(), target, s.compressLevel, interpolate)
+			}
 		} else {
 			entry.rawSource = nil
 			encoded, err = codecpdf.EncodePDFImageStreamInterpolate(ctx, unwrapped, s.compression.pdfOptions(), target, s.compressLevel, interpolate)
@@ -1830,10 +1857,14 @@ func (p *pdfRenderer) drawImageObject(object ImageObject, state RenderState) err
 	if clip == nil || len(*clip) > 0 {
 		var img image.Image
 		var effectKey any
+		drawAlpha := uint8(255)
 		transparentStamp := p.renderer.renderingStamp && p.renderer.compatibility.TransparentStampBackground
-		if !transparentStamp && (imgAlpha == nil || clampColor(*imgAlpha) == 255) {
+		if !transparentStamp {
 			if raw := p.rawImageResource(p.renderer, object); raw != nil {
 				img = raw
+				if imgAlpha != nil {
+					drawAlpha = uint8(clampColor(*imgAlpha))
+				}
 			}
 		}
 		if img == nil {
@@ -1850,7 +1881,7 @@ func (p *pdfRenderer) drawImageObject(object ImageObject, state RenderState) err
 		bounds := img.Bounds()
 		if !bounds.Empty() {
 			placed := matrix.Multiply(Matrix{a: 1 / float64(bounds.Dx()), d: 1 / float64(bounds.Dy())})
-			if err := p.emitImage(img, placed, clip, object.interpolate, effectKey); err != nil {
+			if err := p.emitImageAlpha(img, placed, clip, object.interpolate, effectKey, drawAlpha); err != nil {
 				return err
 			}
 		}
@@ -1867,10 +1898,17 @@ func (p *pdfRenderer) drawImageObject(object ImageObject, state RenderState) err
 	return nil
 }
 
-// emitImage 登记去重PDF图像XObject并在PDF内容流中绘制图像与独立裁剪
+// emitImage 登记去重PDF图像XObject并在PDF内容流中绘制不透明图像与独立裁剪
 // 入参: img 图像, placed 像素到OFD页面毫米矩阵, clip 可选裁剪路径, interpolate 可选插值开关, imageKey 去重键
 // 返回: error 编码错误
 func (p *pdfRenderer) emitImage(img image.Image, placed Matrix, clip *GeometryPath, interpolate *bool, imageKey any) error {
+	return p.emitImageAlpha(img, placed, clip, interpolate, imageKey, 255)
+}
+
+// emitImageAlpha 登记去重PDF图像XObject并在PDF内容流中按常量透明度与独立裁剪绘制图像
+// 入参: img 图像, placed 像素到OFD页面毫米矩阵, clip 可选裁剪路径, interpolate 可选插值开关, imageKey 去重键, alpha 常量不透明度
+// 返回: error 编码错误
+func (p *pdfRenderer) emitImageAlpha(img image.Image, placed Matrix, clip *GeometryPath, interpolate *bool, imageKey any, alpha uint8) error {
 	var rawPass *codecpdf.RawImage
 	if rawImg, ok := img.(*pdfRawImage); ok && rawImg != nil && rawImg.raw != nil {
 		rawPass = rawImg.raw
@@ -1952,7 +1990,7 @@ func (p *pdfRenderer) emitImage(img image.Image, placed Matrix, clip *GeometryPa
 		p.imageError = err
 		return err
 	}
-	p.content.DrawImage(name, ref, w, h, pdfMat, pdfClip)
+	p.content.DrawImageAlpha(name, ref, w, h, pdfMat, pdfClip, alpha)
 	return nil
 }
 
@@ -2039,7 +2077,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 			return err
 		}
 		def := p.renderer.fontDefinition(object.Font)
-		fontSrc, _ = p.session.fontSource(prepared, metrics, def)
+		fontSrc, _ = p.fontSourceCached(prepared, metrics, def)
 		bold := object.Weight >= 700
 		italic := object.Italic
 		if def != nil {
@@ -2198,7 +2236,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 	return p.emitPDFInvisibleText(effectiveObj, object.Font, fontSrc, transforms, sizeMM, hScale, matrix, glyphLinear, fauxItalic, clip)
 }
 
-// emitNativePDFText 将OFD文字直接以原生PDF字体与批量TJ字形写入内容流并按需包裹ActualText、描边样式与裁剪
+// emitNativePDFText 将OFD文字直接以原生PDF字体与批量TJ字形顺序写入内容流，消除insertBytes内存搬移
 // 入参: obj 文字对象, fontID 字体标识, fontSrc PDF字体来源, transforms 字形映射, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, glyphLinear 字形线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillPaint 填充画刷, strokePaint 描边画刷, shouldFill 是否填充, shouldStroke 是否描边, pdfFauxBold 是否伪粗体描边, textStyle 文本渲染模式样式, clip 可选页面裁剪
 // 返回: error 裁剪或编码错误
 func (p *pdfRenderer) emitNativePDFText(obj TextObject, fontID string, fontSrc *codecpdf.FontSource, transforms map[int]textGlyphTransform, sizeMM, hScale float64, matrix, glyphLinear Matrix, fauxBold, fauxItalic float64, fillPaint, strokePaint Paint, shouldFill, shouldStroke, pdfFauxBold bool, textStyle *codecpdf.TextStrokeStyle, clip *GeometryPath) error {
@@ -2208,10 +2246,19 @@ func (p *pdfRenderer) emitNativePDFText(obj TextObject, fontID string, fontSrc *
 	}
 	mmPerEm := sizeMM / upem
 	needsActual := p.checkPDFTextNeedsActualText(obj, fontID, fontSrc, transforms)
-	needsClip := clip != nil && len(*clip) > 0
-	if needsActual || needsClip || textStyle != nil {
-		p.content.IsolateNextText()
+	var actualText string
+	if needsActual {
+		actualText = p.pdfActualText(obj, fontID, fontSrc)
 	}
+	var pdfClip gfxgo.Path
+	if clip != nil && len(*clip) > 0 {
+		var clipErr error
+		pdfClip, clipErr = pdfGeometryClipPath(clip, p.height)
+		if clipErr != nil {
+			return clipErr
+		}
+	}
+	scopeMark := p.content.BeginNativeTextScope(pdfClip, actualText, textStyle)
 	inlineFauxBold := 0.0
 	if pdfFauxBold && textStyle == nil {
 		boldScale := math.Sqrt(math.Abs(glyphLinear.a*glyphLinear.d - glyphLinear.b*glyphLinear.c))
@@ -2310,25 +2357,7 @@ func (p *pdfRenderer) emitNativePDFText(obj TextObject, fontID string, fontSrc *
 		flushBatch()
 		codePos += len(runes)
 	}
-	if p.content.SpanCount() > firstBT {
-		if textStyle != nil {
-			p.content.WrapTextStyle(firstBT, *textStyle)
-		}
-		if needsActual {
-			p.content.WrapActualText(firstBT, p.pdfActualText(obj, fontID, fontSrc))
-		}
-		if needsClip {
-			pdfClip, err := pdfGeometryClipPath(clip, p.height)
-			if err != nil {
-				p.content.ClearTextIsolation()
-				return err
-			}
-			if !pdfClip.Empty() {
-				p.content.WrapClip(firstBT, pdfClip)
-			}
-		}
-	}
-	p.content.ClearTextIsolation()
+	p.content.EndNativeTextScope(scopeMark, p.content.SpanCount() > firstBT)
 	return nil
 }
 
@@ -2954,6 +2983,135 @@ func probePDFRawPNG(ctx context.Context, data []byte, checkColor bool) *codecpdf
 	return raw
 }
 
+// probePDFRawRGBAPNG 校验非交错8位RGBA PNG结构与zlib头并返回流式RGB+SMask分流描述，免整图NRGBA分配
+// 入参: ctx 取消Context, data PNG原始字节, checkColor 是否对色彩辅助块校验非sRGB变换
+// 返回: *codecpdf.RawImage 流式RGBA描述，不满足条件时返回nil
+func probePDFRawRGBAPNG(ctx context.Context, data []byte, checkColor bool) *codecpdf.RawImage {
+	if len(data) < 33 || !baseimage.IsPNG(data) {
+		return nil
+	}
+	if binary.BigEndian.Uint32(data[8:12]) != 13 || string(data[12:16]) != "IHDR" {
+		return nil
+	}
+	if crc32.ChecksumIEEE(data[12:29]) != binary.BigEndian.Uint32(data[29:33]) {
+		return nil
+	}
+	ihdr := data[16:29]
+	wU32 := binary.BigEndian.Uint32(ihdr[0:4])
+	hU32 := binary.BigEndian.Uint32(ihdr[4:8])
+	if wU32 == 0 || hU32 == 0 || wU32 > 0x7FFFFFFF || hU32 > 0x7FFFFFFF {
+		return nil
+	}
+	w, h := int(wU32), int(hU32)
+	if uint64(w) > (128<<20)/uint64(h) {
+		return nil
+	}
+	bitDepth, colorType, compression, filter, interlace := ihdr[8], ihdr[9], ihdr[10], ihdr[11], ihdr[12]
+	if bitDepth != 8 || colorType != 6 || compression != 0 || filter != 0 || interlace != 0 {
+		return nil
+	}
+	seenIDAT := false
+	idatClosed := false
+	seenIEND := false
+	hasColorChunk := false
+	idatCount := 0
+	var firstIDAT []byte
+	var idatBuf []byte
+	offset := 33
+	for offset < len(data) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if offset+12 > len(data) {
+			return nil
+		}
+		chunkLen := binary.BigEndian.Uint32(data[offset : offset+4])
+		if chunkLen > 0x7FFFFFFF || uint64(offset)+12+uint64(chunkLen) > uint64(len(data)) {
+			return nil
+		}
+		n := int(chunkLen)
+		typeBytes := data[offset+4 : offset+8]
+		payload := data[offset+8 : offset+8+n]
+		crc := binary.BigEndian.Uint32(data[offset+8+n : offset+12+n])
+		if crc32.ChecksumIEEE(data[offset+4:offset+8+n]) != crc {
+			return nil
+		}
+		offset += 12 + n
+		kind := string(typeBytes)
+		switch kind {
+		case "IHDR", "tRNS", "cICP", "mDCV", "cLLI", "sBIT", "acTL", "fcTL", "fdAT":
+			return nil
+		case "IDAT":
+			if idatClosed {
+				return nil
+			}
+			seenIDAT = true
+			if n > 0 {
+				if idatCount == 0 {
+					firstIDAT = payload
+				} else if idatCount == 1 {
+					idatBuf = make([]byte, 0, len(firstIDAT)+n)
+					idatBuf = append(idatBuf, firstIDAT...)
+					idatBuf = append(idatBuf, payload...)
+				} else {
+					idatBuf = append(idatBuf, payload...)
+				}
+				idatCount++
+			}
+		case "IEND":
+			if n != 0 || offset != len(data) {
+				return nil
+			}
+			seenIEND = true
+		default:
+			if seenIDAT {
+				idatClosed = true
+			}
+			if typeBytes[0]&0x20 == 0 {
+				return nil
+			}
+			if kind == "iCCP" || kind == "gAMA" || kind == "cHRM" {
+				hasColorChunk = true
+			}
+		}
+		if seenIEND {
+			break
+		}
+	}
+	if !seenIEND || !seenIDAT {
+		return nil
+	}
+	idat := firstIDAT
+	if idatCount > 1 {
+		idat = idatBuf
+	}
+	if len(idat) < 6 {
+		return nil
+	}
+	cmf, flg := idat[0], idat[1]
+	if cmf&0x0F != 8 || (cmf>>4) > 7 || (uint16(cmf)<<8|uint16(flg))%31 != 0 || flg&0x20 != 0 {
+		return nil
+	}
+	if hasColorChunk && checkColor {
+		enc, _, err := baseimage.DecodeContext(ctx, data)
+		if err != nil {
+			return nil
+		}
+		encoded, ok := wrapEncodedImage(enc).(*EncodedImage)
+		if !ok || encoded.inner == nil || encoded.inner.NeedsColorTransform() {
+			return nil
+		}
+	}
+	return &codecpdf.RawImage{
+		Filter:           "PNGRGBA",
+		Width:            w,
+		Height:           h,
+		BitsPerComponent: 8,
+		ColorSpace:       "DeviceRGB",
+		Data:             idat,
+	}
+}
+
 // acquirePNGIDATZlibReader 从对象池借用并重置zlib解压器
 // 入参: src 源字节读取器
 // 返回: io.ReadCloser zlib解压器, error 流头错误
@@ -3107,6 +3265,13 @@ func verifyPNGIDATStream(ctx context.Context, idat []byte, w, h, colors, plteCou
 // 入参: ctx 取消Context, data 原始图像字节
 // 返回: *pdfRawImage 可直通图像，不满足条件时为nil
 func tryPDFRawImage(ctx context.Context, data []byte) *pdfRawImage {
+	return tryPDFRawImageMode(ctx, data, false)
+}
+
+// tryPDFRawImageMode 检测JPEG、非交错8位PNG、JP2/JPX与JBIG2原始流并按需启用8位RGBA PNG流式分流
+// 入参: ctx 取消Context, data 原始图像字节, allowRGBAPNG 是否允许8位RGBA PNG走单遍流式分流
+// 返回: *pdfRawImage 可直通图像，不满足条件时为nil
+func tryPDFRawImageMode(ctx context.Context, data []byte, allowRGBAPNG bool) *pdfRawImage {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -3122,6 +3287,11 @@ func tryPDFRawImage(ctx context.Context, data []byte) *pdfRawImage {
 	if baseimage.IsPNG(data) {
 		if raw := probePDFRawPNG(ctx, data, true); raw != nil {
 			return &pdfRawImage{raw: raw}
+		}
+		if allowRGBAPNG {
+			if raw := probePDFRawRGBAPNG(ctx, data, true); raw != nil {
+				return &pdfRawImage{raw: raw}
+			}
 		}
 		return nil
 	}
@@ -3281,14 +3451,11 @@ func extractEmbeddedJBIG2(data []byte) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
-// rawImageResource 在无蒙版且不透明时读取并按路径与内容摘要去重缓存JPEG、JPX或JBIG2原始流直通对象
+// rawImageResource 在无蒙版时读取并按路径与内容摘要去重缓存JPEG、PNG、JPX或JBIG2原始流直通对象
 // 入参: renderer 渲染器, obj 图像对象
 // 返回: *pdfRawImage 可直通图像，不满足条件时为nil
 func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdfRawImage {
 	if renderer == nil || renderer.reader == nil || obj.ImageMask != "" {
-		return nil
-	}
-	if obj.Alpha != nil && clampColor(*obj.Alpha) < 255 {
 		return nil
 	}
 	primary := obj.ResourceID
@@ -3340,7 +3507,8 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 		return cached
 	}
 	p.session.rawMu.Unlock()
-	raw := tryPDFRawImage(ctx, data)
+	allowRGBAPNG := p.session.compression.Mode != CompressionLossy && p.session.compression.ImageDPI() == 0
+	raw := tryPDFRawImageMode(ctx, data, allowRGBAPNG)
 	if raw == nil && ctx.Err() != nil {
 		return nil
 	}
@@ -3353,7 +3521,7 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 			if rerr != nil {
 				return nil, rerr
 			}
-			next := tryPDFRawImage(rctx, reloaded)
+			next := tryPDFRawImageMode(rctx, reloaded, allowRGBAPNG)
 			if next == nil || next.raw == nil {
 				return nil, nil
 			}
@@ -3423,6 +3591,9 @@ func (p *pdfRenderer) rawPNGFromEncoded(encoded *EncodedImage) *pdfRawImage {
 	}
 	p.session.rawMu.Unlock()
 	rawInfo := probePDFRawPNG(p.ctx, data, false)
+	if rawInfo == nil && p.session.compression.Mode != CompressionLossy && p.session.compression.ImageDPI() == 0 {
+		rawInfo = probePDFRawRGBAPNG(p.ctx, data, false)
+	}
 	if rawInfo == nil || encoded.Bounds() != image.Rect(0, 0, rawInfo.Width, rawInfo.Height) {
 		return nil
 	}

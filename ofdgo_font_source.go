@@ -223,17 +223,25 @@ func (e fontFaceResolveError) Error() string { return e.err.Error() }
 // 返回: error 底层错误
 func (e fontFaceResolveError) Unwrap() error { return e.err }
 
-// lightMetricsDigest 计算轻量垂直度量的隔离缓存摘要，避免与实体字体SHA-256键冲突
-// 入参: units 每em设计单位, asc 上升高度, desc 下降高度, gap 行间隙
+// lightMetricsDigest 计算轻量垂直度量与标准14字体的隔离缓存摘要，避免不同字体或度量类型键冲突
+// 入参: kind 度量类型标签, id 字体唯一标识, units 每em设计单位, asc 上升高度, desc 下降高度, gap 行间隙
 // 返回: [32]byte 隔离缓存摘要
-func lightMetricsDigest(units, asc, desc, gap uint16) [32]byte {
-	var buf [24]byte
-	copy(buf[:16], "ofdgo-vmetrics0:")
-	binary.BigEndian.PutUint16(buf[16:18], units)
-	binary.BigEndian.PutUint16(buf[18:20], asc)
-	binary.BigEndian.PutUint16(buf[20:22], desc)
-	binary.BigEndian.PutUint16(buf[22:24], gap)
-	return sha256.Sum256(buf[:])
+func lightMetricsDigest(kind, id string, units, asc, desc, gap uint16) [32]byte {
+	h := sha256.New()
+	var header [24]byte
+	copy(header[:8], "ofdgo-lm")
+	binary.BigEndian.PutUint16(header[8:10], units)
+	binary.BigEndian.PutUint16(header[10:12], asc)
+	binary.BigEndian.PutUint16(header[12:14], desc)
+	binary.BigEndian.PutUint16(header[14:16], gap)
+	binary.BigEndian.PutUint32(header[16:20], uint32(len(kind)))
+	binary.BigEndian.PutUint32(header[20:24], uint32(len(id)))
+	_, _ = h.Write(header[:])
+	_, _ = io.WriteString(h, kind)
+	_, _ = io.WriteString(h, id)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 // probeFontSourceLightMetrics 在纯文本提取模式下仅读约90字节head与hhea表探测垂直行度量
@@ -257,7 +265,7 @@ func (r *Renderer) probeFontSourceLightMetrics(source fontSource) (ResolvedFont,
 	if err != nil {
 		return ResolvedFont{}, false
 	}
-	digest := lightMetricsDigest(units, asc, desc, gap)
+	digest := lightMetricsDigest("vmetrics", "", units, asc, desc, gap)
 	r.fontMetrics.put(digest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
 	return ResolvedFont{Data: lightMetricsSentinel, Source: source.name, Exact: source.exact, digest: digest}, true
 }
@@ -566,15 +574,31 @@ func (r *Renderer) readFontSourceKeyWithDigest(key fontSourceKey) ([]byte, [32]b
 		var data []byte
 		var readErr error
 		if key.face > 0 || isFontCollectionPath(key.name) {
-			fileKey := key
-			fileKey.face = 0
-			data, readErr = r.fontSourcesCache.collections.load(ctx, fileKey, func() ([]byte, int, error) {
-				raw, rawErr := r.readRawFontSource(key)
-				if rawErr != nil {
-					return nil, 0, rawErr
+			if key.kind == fontSourceFile {
+				data, readErr = basefont.ExtractFaceFile(key.name, key.face)
+			} else if key.kind == fontSourceFS {
+				extracted := false
+				if file, openErr := r.fontFS[key.index].Open(key.name); openErr == nil {
+					if ra, ok := file.(io.ReaderAt); ok {
+						if info, statErr := file.Stat(); statErr == nil && info.Size() >= 12 {
+							data, readErr = basefont.ExtractFaceAt(ra, info.Size(), key.face)
+							extracted = true
+						}
+					}
+					_ = file.Close()
 				}
-				return raw, len(raw) + 256, nil
-			})
+				if !extracted {
+					fileKey := key
+					fileKey.face = 0
+					data, readErr = r.fontSourcesCache.collections.load(ctx, fileKey, func() ([]byte, int, error) {
+						raw, rawErr := r.readRawFontSource(key)
+						if rawErr != nil {
+							return nil, 0, rawErr
+						}
+						return raw, len(raw) + 256, nil
+					})
+				}
+			}
 		} else {
 			data, readErr = r.readRawFontSource(key)
 			if readErr == nil && bytes.HasPrefix(data, []byte("ttcf")) {
@@ -691,7 +715,6 @@ func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Fo
 // 入参: backend 字体后端, fontID 字体ID, definition 字体定义, exact 是否禁止无关回退
 // 返回: fontSource 字体来源, FontMetrics 独立字体度量
 func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definition *Font, exact bool) (fontSource, FontMetrics) {
-	_, isSFNT := backend.(SFNTBackend)
 	for _, source := range r.fontSources(fontID, definition) {
 		if exact && !source.exact {
 			continue
@@ -704,12 +727,7 @@ func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definitio
 		if err != nil {
 			continue
 		}
-		var metrics FontMetrics
-		if isSFNT {
-			metrics, err = openSFNTFont(data, digest)
-		} else {
-			metrics, err = backend.OpenFont(data)
-		}
+		metrics, err := openFontWithDigest(backend, data, digest, true)
 		if err == nil {
 			return source, metrics
 		}
@@ -742,7 +760,7 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 		}
 		if r.textContentOnly && r.fontMetrics != nil {
 			if units, asc, desc, gap, probeErr := basefont.ReadFontVerticalMetricsAt(bytes.NewReader(data), int64(len(data)), 0); probeErr == nil {
-				lightDigest := lightMetricsDigest(units, asc, desc, gap)
+				lightDigest := lightMetricsDigest("vmetrics", "", units, asc, desc, gap)
 				r.fontMetrics.put(lightDigest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
 				return ResolvedFont{Data: lightMetricsSentinel, Source: path.Base(definition.FontFile), Exact: true, digest: lightDigest}, nil
 			}
@@ -752,12 +770,12 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 	if r.textContentOnly && !exact && r.fontMetrics != nil {
 		if std, ok := basefont.LookupStandard14([]string{definition.FontName, definition.FamilyName}, definition.Bold, definition.Italic); ok {
 			asc, desc, gap := std.VerticalMetrics()
-			digest := lightMetricsDigest(std.UnitsPerEm(), asc, desc, gap)
+			digest := lightMetricsDigest("std14", std.Name(), std.UnitsPerEm(), asc, desc, gap)
 			r.fontMetrics.put(digest, standard14FontMetrics{Standard14Metrics: std}, 128)
 			return ResolvedFont{Data: lightMetricsSentinel, Source: std.Name(), Exact: false, digest: digest}, nil
 		}
 	}
-	if _, ok := backend.(SFNTBackend); ok {
+	if isBuiltinSFNTBackend(backend) {
 		for _, source := range r.fontSources(id, definition) {
 			if exact && !source.exact {
 				continue
@@ -776,7 +794,7 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 				if err != nil {
 					return fontSourceResolved{}, 0, err
 				}
-				metrics, err := openSFNTFont(data, digest)
+				metrics, err := openSFNTFont(data, digest, true)
 				if err != nil {
 					return fontSourceResolved{}, 0, err
 				}
@@ -832,7 +850,6 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 	if !r.fontSourcesCache.fallbackRead {
 		r.fontSourcesCache.fallbackRead = true
 		if basefont.CanLoadSystemFonts() {
-			_, isSFNT := backend.(SFNTBackend)
 			for _, name := range basefont.DefaultSystemNames() {
 				key, ok := fontSourceCacheKey(fontSource{kind: fontSourceSystem, name: name}, &Font{})
 				if !ok {
@@ -842,12 +859,7 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 				if err != nil {
 					continue
 				}
-				var metrics FontMetrics
-				if isSFNT {
-					metrics, err = openSFNTFont(data, digest)
-				} else {
-					metrics, err = backend.OpenFont(data)
-				}
+				metrics, err := openFontWithDigest(backend, data, digest, true)
 				if err == nil {
 					var written []byte
 					var digest [32]byte

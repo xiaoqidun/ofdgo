@@ -299,12 +299,11 @@ func cloneFontPtr(f *Font) *Font {
 	return &cloned
 }
 
-// cloneDrawParamPtr 深拷贝绘制参数定义及嵌套颜色结构
+// cloneDrawParamPtr 零反射深拷贝绘制参数定义及嵌套颜色结构
 // 入参: dp 原绘制参数
 // 返回: *DrawParam 独立绘制参数副本
 func cloneDrawParamPtr(dp *DrawParam) *DrawParam {
-	cloned := cloneEditorData(*dp)
-	return &cloned
+	return copyEditorDrawParamPtr(dp)
 }
 
 // cloneCompositeUnitPtr 深拷贝复合图元定义及成员切片

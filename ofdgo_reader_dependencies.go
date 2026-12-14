@@ -662,7 +662,7 @@ func scanDocumentFileReferencesFast(ctx context.Context, data []byte, name strin
 			if gt < 0 {
 				return nil, false, nil
 			}
-			endName := bytes.TrimRight(d[endStart:endStart+gt], " \t\r\n")
+			endName := trimRightASCIIWhitespace(d[endStart : endStart+gt])
 			top := stack[len(stack)-1]
 			if !bytes.Equal(endName, top.fullName) {
 				return nil, false, nil

@@ -1,5 +1,11 @@
 importScripts("./wasm_exec.js");
 
+const YIELD_SLICE_MS = 10;
+const RAW_TRANSFER_MIN_BYTES = 32 * 1024;
+const WORKER_INSPECTED_OPERATIONS = new Set([
+	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLoadSource", "ofdgoRenderPage",
+]);
+const utf8Encoder = new TextEncoder();
 const engines = new Map();
 const runtime = {};
 const runtimeReady = new Promise((resolve, reject) => { runtime.resolve = resolve; runtime.reject = reject; });
@@ -39,14 +45,15 @@ function collectTransferables(data) {
 	return buffers;
 }
 
-function createYielder(signal) {
+function createYielder(signal, cancelFlag = null) {
 	const channel = new MessageChannel();
 	const queue = [];
 	let closed = false;
+	let lastYield = performance.now();
 	const runItem = (item, forceAborted) => {
 		if (!item || item.settled) return;
 		item.settled = true;
-		const aborted = forceAborted || !!signal?.aborted;
+		const aborted = forceAborted || !!cancelFlag?.[0] || !!signal?.aborted;
 		try {
 			if (!forceAborted) item.before?.();
 			item.done(item.err?.message || "", aborted);
@@ -57,19 +64,28 @@ function createYielder(signal) {
 	const flush = forceAborted => {
 		while (queue.length) runItem(queue.shift(), forceAborted);
 	};
-	const onAbort = () => flush(true);
+	const onAbort = () => {
+		if (cancelFlag) cancelFlag[0] = 1;
+		flush(true);
+	};
 	signal?.addEventListener("abort", onAbort, { once: true });
 	channel.port1.onmessage = () => {
+		lastYield = performance.now();
 		if (queue.length) runItem(queue.shift(), false);
 	};
 	return {
 		yield(done, err, before) {
 			if (typeof done !== "function") return;
-			const item = { done, err, before, settled: false };
-			if (closed) {
-				runItem(item, true);
+			const aborted = closed || !!cancelFlag?.[0] || !!signal?.aborted;
+			if (aborted) {
+				try { done(err?.message || "", true); } catch {}
 				return;
 			}
+			if (!err && !before && !queue.length && performance.now() - lastYield < YIELD_SLICE_MS) {
+				try { done("", false); } catch {}
+				return;
+			}
+			const item = { done, err, before, settled: false };
 			queue.push(item);
 			try {
 				channel.port2.postMessage(null);
@@ -77,7 +93,7 @@ function createYielder(signal) {
 				const idx = queue.indexOf(item);
 				if (idx >= 0) queue.splice(idx, 1);
 				item.err = postErr || err;
-				runItem(item, !!signal?.aborted);
+				runItem(item, !!cancelFlag?.[0] || !!signal?.aborted);
 			}
 		},
 		close() {
@@ -90,6 +106,25 @@ function createYielder(signal) {
 			channel.port2.close();
 		}
 	};
+}
+
+function createCheckpoint(id, cancelFlag, ensureYielder) {
+	return {
+		id,
+		flag: cancelFlag,
+		yield: done => ensureYielder().yield(done),
+	};
+}
+
+function cancelEngineOperation(engine, id) {
+	const entry = engine.operations.get(id);
+	if (entry) {
+		entry.flag[0] = 1;
+		entry.controller.abort();
+	}
+	if (typeof globalThis.ofdgoEngineCancel === "function") {
+		try { globalThis.ofdgoEngineCancel(engine.id, id); } catch {}
+	}
 }
 
 function requestFont(engine, id, signal, name, done) {
@@ -136,8 +171,11 @@ async function availableOutput(directory, base, format) {
 async function handleBatchMessage(engine, { id, name, args }) {
 	const operations = engine.operations;
 	const postMessage = (data, transfer) => self.postMessage({ ...data, engineID: engine.id }, transfer);
-	const signal = operations.get(id).signal;
-	const yielder = createYielder(signal);
+	const operationEntry = operations.get(id);
+	const signal = operationEntry.controller.signal;
+	const cancelFlag = operationEntry.flag;
+	const yielder = createYielder(signal, cancelFlag);
+	const checkpoint = createCheckpoint(id, cancelFlag, () => yielder);
 	const finish = (done, err) => yielder.yield(done, err);
 	const reader = new FileReaderSync();
 	const read = file => (offset, size) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + size)));
@@ -203,23 +241,23 @@ async function handleBatchMessage(engine, { id, name, args }) {
 					chunks = [];
 				}
 			};
-			payload = await globalThis.ofdgoEngineCall(engine.id, "ofdgoConvertFile", done => finish(done), read(file), file.size, options, write,
+			payload = await globalThis.ofdgoEngineCall(engine.id, "ofdgoConvertFile", checkpoint, read(file), file.size, options, write,
 				(phase, completed, total, done) => {
 					try { postMessage({ id, type: "conversion", phase, completed, total, memory: engineMemory.buffer.byteLength }); } catch {}
 					finish(done);
 				},
 				(action, pageName, done) => Promise.resolve().then(() => boundary(action, pageName)).then(() => finish(done), err => finish(done, err)),
-				done => finish(done), fonts, (name, done) => requestFont(engine, id, signal, name, done));
+				checkpoint, fonts, (name, done) => requestFont(engine, id, signal, name, done));
 		} else {
 			const [entries, handle, compression] = args;
 			if (handle) output = await handle.createWritable();
-			payload = await globalThis.ofdgoEngineCall(engine.id, "ofdgoPackFiles", done => finish(done), entries.map(entry => ({ name: entry.name, size: entry.file.size })),
+			payload = await globalThis.ofdgoEngineCall(engine.id, "ofdgoPackFiles", checkpoint, entries.map(entry => ({ name: entry.name, size: entry.file.size })),
 				index => read(entries[index].file), write,
 				(completed, total, done) => {
 					try { postMessage({ id, type: "conversion", phase: "pack", completed, total, memory: engineMemory.buffer.byteLength }); } catch {}
 					finish(done);
 				},
-				done => finish(done), compression);
+				checkpoint, compression);
 		}
 		signal.throwIfAborted();
 		const result = typeof payload === "string" ? JSON.parse(payload) : payload;
@@ -261,8 +299,11 @@ async function handleMessage(engine, { id, name, args }) {
 	let saveFile;
 	let saveStamp;
 	let yielder;
-	const ensureYielder = () => (yielder ||= createYielder(signal));
-	const signal = operations.get(id)?.signal;
+	const operationEntry = operations.get(id);
+	const signal = operationEntry?.controller.signal;
+	const cancelFlag = operationEntry?.flag || new Uint8Array(1);
+	const ensureYielder = () => (yielder ||= createYielder(signal, cancelFlag));
+	const checkpoint = createCheckpoint(id, cancelFlag, ensureYielder);
 	if (signal?.aborted) {
 		operations.delete(id);
 		postMessage({ id, ok: false, error: "操作已取消", canceled: true });
@@ -388,10 +429,14 @@ async function handleMessage(engine, { id, name, args }) {
 			engine.convertingSource = JSON.parse(context).data === true;
 		}
 		const started = name === "ofdgoOpen" || name === "ofdgoRenderPage" ? performance.now() : null;
-		const payload = await globalThis.ofdgoEngineCall(engine.id, name, done => {
-			ensureYielder().yield(done);
-		}, ...args);
+		const payload = await globalThis.ofdgoEngineCall(engine.id, name, checkpoint, ...args);
 		signal?.throwIfAborted();
+		if (typeof payload === "string" && payload.length > RAW_TRANSFER_MIN_BYTES && !cancellable && !WORKER_INSPECTED_OPERATIONS.has(name)) {
+			const rawBytes = utf8Encoder.encode(payload);
+			const message = { id, __rawResultBytes: rawBytes, memory: engineMemory.buffer.byteLength };
+			postMessage(message, [rawBytes.buffer]);
+			return;
+		}
 		const result = typeof payload === "string" ? JSON.parse(payload) : payload;
 		if (result.ok && name === "ofdgoOpenSource") engine.convertingSource = engine.hasSource = true;
 		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.convertingSource = engine.hasSource = false;
@@ -495,7 +540,7 @@ self.onmessage = ({ data }) => {
 	}
 	if (data.type === "close") {
 		engine.closed = true;
-		for (const operation of engine.operations.values()) operation.abort();
+		for (const opId of [...engine.operations.keys()]) cancelEngineOperation(engine, opId);
 		for (const resolve of [...engine.fontRequests.values()]) resolve({ bytes: null, error: "", aborted: true });
 		engine.fontRequests.clear();
 		engine.pending.catch(() => {}).then(async () => {
@@ -518,10 +563,10 @@ self.onmessage = ({ data }) => {
 		return;
 	}
 	if (data.type === "cancel") {
-		engine.operations.get(data.id)?.abort();
+		cancelEngineOperation(engine, data.id);
 		return;
 	}
-	engine.operations.set(data.id, new AbortController());
+	engine.operations.set(data.id, { controller: new AbortController(), flag: new Uint8Array(1) });
 	engine.pending = engine.pending.then(() => {
 		const operation = (data.name === "ofdgoConvertFile" || data.name === "ofdgoPackFiles" ? handleBatchMessage(engine, data) : handleMessage(engine, data)).catch(error => {
 			engine.operations.delete(data.id);

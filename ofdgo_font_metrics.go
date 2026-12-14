@@ -164,6 +164,12 @@ type FontBackend interface {
 	OpenFont(data []byte) (FontMetrics, error)
 }
 
+// FontDigestBackend 可选提供复用SHA-256内容摘要打开字体的能力，避免重复计算哈希
+type FontDigestBackend interface {
+	FontBackend
+	OpenFontByDigest(data []byte, digest [32]byte) (FontMetrics, error)
+}
+
 // resolvedFontKey 区分只读资源的字体标识与精确匹配要求
 type resolvedFontKey struct {
 	id         string
@@ -488,7 +494,7 @@ func (r *Renderer) resetFontBackendCache() {
 		r.fontSourcesCache.fallbackRead = false
 	}
 	r.fontMetrics = newRenderCache[[32]byte, FontMetrics](runtime, 64<<20)
-	r.glyphOutlines = newRenderCache[glyphOutlineKey, GeometryPath](runtime, 16<<20)
+	r.glyphOutlines = newShardedGlyphOutlineCache(runtime, 16<<20)
 	for _, state := range r.backendStates {
 		if fonts, ok := state.(interface{ resetFonts() }); ok {
 			fonts.resetFonts()
@@ -520,7 +526,18 @@ func (b SFNTBackend) ResolveFont(r *Renderer, id string, exact bool) (ResolvedFo
 // 入参: data 字体数据
 // 返回: FontMetrics 字体度量, error 解析错误
 func (SFNTBackend) OpenFont(data []byte) (FontMetrics, error) {
-	return openSFNTFont(data, [32]byte{})
+	return openSFNTFont(data, [32]byte{}, false)
+}
+
+// OpenFontByDigest 校验并按真实SHA-256摘要解析独立SFNT数据，防止未校验外部摘要污染共享缓存
+// 入参: data 字体数据, digest 可选内容SHA-256摘要
+// 返回: FontMetrics 字体度量, error 解析错误
+func (SFNTBackend) OpenFontByDigest(data []byte, digest [32]byte) (FontMetrics, error) {
+	var verified [32]byte
+	if len(data) > 0 {
+		verified = sha256.Sum256(data)
+	}
+	return openSFNTFont(data, verified, false)
 }
 
 // Name 返回资源后端标识
@@ -777,18 +794,49 @@ func (f sfntResourceMetrics) Write() []byte {
 	return slices.Clone(data)
 }
 
-// openSFNTFont 按可选摘要复用进程级只读SFNT缓存构建字体度量
-// 入参: data 字体字节, digest 可选SHA-256摘要
+// isBuiltinSFNTBackend 判断字体后端是否使用内置SFNT实现
+// 入参: backend 字体后端
+// 返回: bool 是否为内置SFNT后端
+func isBuiltinSFNTBackend(backend FontBackend) bool {
+	switch backend.(type) {
+	case SFNTBackend, *SFNTBackend, DefaultBackend, *DefaultBackend:
+		return true
+	default:
+		return false
+	}
+}
+
+// openFontWithDigest 优先透传已知SHA-256摘要打开字体，对内置只读字节免除大字体克隆
+// 入参: backend 字体后端, data 字体字节, digest 可选SHA-256摘要, immutable 调用方是否保证data只读不可变
 // 返回: FontMetrics 字体度量, error 解析错误
-func openSFNTFont(data []byte, digest [32]byte) (FontMetrics, error) {
+func openFontWithDigest(backend FontBackend, data []byte, digest [32]byte, immutable bool) (FontMetrics, error) {
+	if isBuiltinSFNTBackend(backend) {
+		return openSFNTFont(data, digest, immutable)
+	}
+	if digestBackend, ok := backend.(FontDigestBackend); ok {
+		return digestBackend.OpenFontByDigest(data, digest)
+	}
+	return backend.OpenFont(data)
+}
+
+// openSFNTFont 按可选摘要复用进程级只读SFNT缓存构建字体度量
+// 入参: data 字体字节, digest 可选SHA-256摘要, immutable 调用方是否保证data只读不可变
+// 返回: FontMetrics 字体度量, error 解析错误
+func openSFNTFont(data []byte, digest [32]byte, immutable bool) (FontMetrics, error) {
 	converted, err := basefont.DefaultCFF2Font(data)
 	if err != nil {
 		return nil, err
 	}
+	convertedImmutable := immutable
 	if len(converted) != len(data) || (len(data) > 0 && &converted[0] != &data[0]) {
 		digest = [32]byte{}
+		convertedImmutable = true
 	}
-	sfnt, err := basefont.ParseSFNTCachedByDigest(digest, converted)
+	if !convertedImmutable {
+		converted = bytes.Clone(converted)
+		convertedImmutable = true
+	}
+	sfnt, err := basefont.ParseSFNTCachedImmutableByDigest(digest, converted)
 	if err != nil {
 		return nil, err
 	}

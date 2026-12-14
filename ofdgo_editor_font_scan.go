@@ -706,7 +706,7 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 	if e.backends.FontResources == nil {
 		return nil
 	}
-	names := maps.Clone(view.fileNames)
+	names := maps.Clone(view.ensureFileNames())
 	for name := range removed {
 		delete(names, name)
 	}

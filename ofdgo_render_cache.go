@@ -21,6 +21,7 @@ import (
 	"image"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,9 @@ const defaultCacheBytes = 256 << 20
 
 // defaultMaxEntryBytes 定义包内单条目默认最大解压字节数
 const defaultMaxEntryBytes = 512 << 20
+
+// glyphOutlineShardCount 定义字形轮廓缓存的分片数量
+const glyphOutlineShardCount = 64
 
 // RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
 // Parallelism为0时使用GOMAXPROCS，MemoryLimit为0时不指定计算预算
@@ -62,6 +66,51 @@ type Runtime struct {
 	limit            atomic.Int64
 	checked          atomic.Int64
 	order            list.List
+	sharded          []shardedCacheHook
+}
+
+// shardedCacheHook 保存分片缓存的弱存活检查、单步淘汰与全量清理回调
+type shardedCacheHook struct {
+	alive func() bool
+	evict func(force bool) bool
+	clear func()
+}
+
+// glyphOutlineEntry 保存单位EM空间字形轮廓、惰性gfxgo路径与Second-Chance访问位
+type glyphOutlineEntry struct {
+	key        glyphOutlineKey
+	path       GeometryPath
+	gfxPath    atomic.Pointer[gfxgo.Path]
+	gfxEmpty   atomic.Bool
+	cost       int
+	referenced atomic.Bool
+	prev       *glyphOutlineEntry
+	next       *glyphOutlineEntry
+}
+
+// glyphOutlineShard 保存字形轮廓缓存单个分片的独立锁、哈希表与侵入式双向链表
+type glyphOutlineShard struct {
+	mu      sync.RWMutex
+	entries map[glyphOutlineKey]*glyphOutlineEntry
+	head    *glyphOutlineEntry
+	tail    *glyphOutlineEntry
+	used    int
+}
+
+// shardedGlyphOutlineCache 使用64独立分片与原子全局记账缓存单位EM空间字形轮廓
+type shardedGlyphOutlineCache struct {
+	runtime    *Runtime
+	limit      int
+	shardLimit int
+	evictClock atomic.Uint32
+	shards     [glyphOutlineShardCount]glyphOutlineShard
+}
+
+// glyphOutlineBatchItem 保存批量写入分片字形轮廓缓存的单条数据
+type glyphOutlineBatchItem struct {
+	key  glyphOutlineKey
+	path GeometryPath
+	cost int
 }
 
 // cacheNode 保存共享缓存成本、唯一扣减标记、Clock访问位与弱引用淘汰操作
@@ -111,6 +160,7 @@ type gfxSurfaceCache struct {
 	cache    *renderCache[image.Image, *gfxgo.Surface]
 	mu       sync.Mutex
 	seenPath map[string]struct{}
+	byPath   map[string]weak.Pointer[gfxgo.Surface]
 }
 
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
@@ -278,6 +328,68 @@ func (r *Runtime) Clear() {
 	}
 	for r.evictOne(true) {
 	}
+	r.mu.Lock()
+	hooks := make([]shardedCacheHook, 0, len(r.sharded))
+	kept := r.sharded[:0]
+	for _, h := range r.sharded {
+		if h.alive != nil && !h.alive() {
+			continue
+		}
+		kept = append(kept, h)
+		hooks = append(hooks, h)
+	}
+	r.sharded = kept
+	r.mu.Unlock()
+	for _, h := range hooks {
+		if h.clear != nil {
+			h.clear()
+		}
+	}
+}
+
+// registerShardedCache 向Runtime登记弱引用分片缓存回调以参与全局预算回收与Clear清理
+// 入参: hook 分片缓存回调集合
+func (r *Runtime) registerShardedCache(hook shardedCacheHook) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	kept := r.sharded[:0]
+	for _, h := range r.sharded {
+		if h.alive == nil || h.alive() {
+			kept = append(kept, h)
+		}
+	}
+	r.sharded = append(kept, hook)
+	r.mu.Unlock()
+}
+
+// evictShardedOne 从已登记的存活分片缓存中淘汰一条冷条目
+// 入参: force 是否跳过热度标记强制淘汰
+// 返回: bool 是否成功淘汰条目
+func (r *Runtime) evictShardedOne(force bool) bool {
+	r.mu.Lock()
+	if len(r.sharded) == 0 {
+		r.mu.Unlock()
+		return false
+	}
+	hooks := make([]shardedCacheHook, 0, len(r.sharded))
+	kept := r.sharded[:0]
+	for _, h := range r.sharded {
+		if h.alive != nil && !h.alive() {
+			continue
+		}
+		kept = append(kept, h)
+		hooks = append(hooks, h)
+	}
+	r.sharded = kept
+	r.mu.Unlock()
+	for _, h := range hooks {
+		if h.evict != nil && h.evict(force) {
+			return true
+		}
+	}
+	return false
 }
 
 // CacheUsage 返回当前登记的派生缓存估算字节数，不含任务临时内存
@@ -422,7 +534,7 @@ func (r *Runtime) evictOne(force bool) bool {
 	n := r.order.Len()
 	if n == 0 {
 		r.mu.Unlock()
-		return false
+		return r.evictShardedOne(force)
 	}
 	var victim *cacheNode
 	if !force {
@@ -533,6 +645,23 @@ func (c *renderCache[K, V]) removeLocal(item *list.Element) *cacheNode {
 		return entry.node
 	}
 	return nil
+}
+
+// delete 从本地缓存删除指定键并归还全局字节预算
+// 入参: key 缓存键
+func (c *renderCache[K, V]) delete(key K) {
+	if c == nil {
+		return
+	}
+	var detached *cacheNode
+	c.mu.Lock()
+	if item := c.entries[key]; item != nil {
+		detached = c.removeLocal(item)
+	}
+	c.mu.Unlock()
+	if c.runtime != nil && detached != nil {
+		c.runtime.detachNodes([]*cacheNode{detached})
+	}
 }
 
 // clear 释放已有缓存条目并归还共享预算，不取消正在加载的任务
@@ -760,6 +889,47 @@ func (c *gfxSurfaceCache) clear() {
 	c.cache.clear()
 	c.mu.Lock()
 	c.seenPath = nil
+	c.byPath = nil
+	c.mu.Unlock()
+}
+
+// getByPath 按规范资源路径查询仍在共享Surface缓存中存活的只读Surface
+// 入参: resPath 规范化图像资源路径
+// 返回: *gfxgo.Surface 共享表面, bool 是否命中
+func (c *gfxSurfaceCache) getByPath(resPath string) (*gfxgo.Surface, bool) {
+	if c == nil || resPath == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	ptr, ok := c.byPath[resPath]
+	if !ok {
+		c.mu.Unlock()
+		return nil, false
+	}
+	surf := ptr.Value()
+	if surf == nil {
+		delete(c.byPath, resPath)
+		c.mu.Unlock()
+		return nil, false
+	}
+	c.mu.Unlock()
+	return surf, true
+}
+
+// putByPath 将已进入共享Surface缓存的表面按资源路径建立弱引用索引，不阻止预算淘汰且免除imageCache双份驻留
+// 入参: resPath 规范化图像资源路径, surf 共享只读表面
+func (c *gfxSurfaceCache) putByPath(resPath string, surf *gfxgo.Surface) {
+	if c == nil || resPath == "" || surf == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.byPath == nil {
+		c.byPath = make(map[string]weak.Pointer[gfxgo.Surface], 16)
+	}
+	if len(c.byPath) >= 1024 {
+		clear(c.byPath)
+	}
+	c.byPath[resPath] = weak.Make(surf)
 	c.mu.Unlock()
 }
 
@@ -770,6 +940,19 @@ func (c *gfxSurfaceCache) maxItemBytes() int {
 		return 0
 	}
 	return c.cache.limit / 2
+}
+
+// isSeen 判断文档图像资源路径是否已被记录过，用于在批导出模式下识别跨页复用图
+// 入参: resPath 规范化图像资源路径
+// 返回: bool 是否曾被访问
+func (c *gfxSurfaceCache) isSeen(resPath string) bool {
+	if c == nil || resPath == "" {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.seenPath[resPath]
+	c.mu.Unlock()
+	return ok
 }
 
 // markAndCheckShared 记录文档图像资源路径并在第二次及以上跨页复现时返回true
@@ -791,7 +974,362 @@ func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
 		clear(c.seenPath)
 	}
 	c.seenPath[resPath] = struct{}{}
+	if cut := strings.IndexByte(resPath, '\x00'); cut > 0 {
+		basePath := resPath[:cut]
+		if _, exists := c.seenPath[basePath]; !exists && len(c.seenPath) < 1024 {
+			c.seenPath[basePath] = struct{}{}
+		}
+	}
 	return false
+}
+
+// newShardedGlyphOutlineCache 按共享运行时预算创建64分片单位EM空间字形轮廓缓存
+// 入参: runtime 共享运行时策略, baseline 类别基准预算
+// 返回: *shardedGlyphOutlineCache 分片字形轮廓缓存
+func newShardedGlyphOutlineCache(runtime *Runtime, baseline int) *shardedGlyphOutlineCache {
+	limit := baseline
+	if runtime != nil {
+		lim := min(runtime.options.CacheBytes, int64(int(^uint(0)>>1)-1))
+		if baseline > 0 && lim > int64(baseline) {
+			share := int64(baseline)
+			if lim > defaultCacheBytes {
+				scaled := float64(baseline) * (float64(lim) / defaultCacheBytes)
+				share = lim
+				if scaled < float64(lim) {
+					share = int64(scaled)
+				}
+			}
+			lim = min(lim, share)
+		}
+		limit = int(lim)
+	}
+	shardLimit := 0
+	if limit > 0 {
+		shardLimit = max(1, (limit+glyphOutlineShardCount-1)/glyphOutlineShardCount)
+	}
+	cache := &shardedGlyphOutlineCache{
+		runtime:    runtime,
+		limit:      limit,
+		shardLimit: shardLimit,
+	}
+	if runtime != nil {
+		ref := weak.Make(cache)
+		runtime.registerShardedCache(shardedCacheHook{
+			alive: func() bool { return ref.Value() != nil },
+			evict: func(force bool) bool {
+				c := ref.Value()
+				if c == nil {
+					return false
+				}
+				return c.evictOne(force)
+			},
+			clear: func() {
+				if c := ref.Value(); c != nil {
+					c.clear()
+				}
+			},
+		})
+	}
+	return cache
+}
+
+// glyphOutlineShardIndex 将字形轮廓键散列到64个独立分片之一
+// 入参: key 字形轮廓缓存键
+// 返回: uint32 分片下标
+func glyphOutlineShardIndex(key glyphOutlineKey) uint32 {
+	h := uint32(key.glyph)*2654435761 ^ uint32(key.digest[0])<<3 ^ uint32(key.digest[1])<<7
+	if key.bold {
+		h ^= 0x9e3779b9
+	}
+	return (h ^ (h >> 16)) & (glyphOutlineShardCount - 1)
+}
+
+// pushFront 将条目插入侵入式双向链表头部
+// 入参: e 待插入条目
+func (s *glyphOutlineShard) pushFront(e *glyphOutlineEntry) {
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+// moveToFront 将已有条目移至侵入式双向链表头部
+// 入参: e 待移动条目
+func (s *glyphOutlineShard) moveToFront(e *glyphOutlineEntry) {
+	if s.head == e {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+// remove 从分片哈希表与侵入式链表移除条目并扣减分片占用字节
+// 入参: e 待移除条目
+// 返回: int 释放的字节数
+func (s *glyphOutlineShard) remove(e *glyphOutlineEntry) int {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		s.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+	delete(s.entries, e.key)
+	s.used -= e.cost
+	return e.cost
+}
+
+// evictVictimLocked 在持有分片写锁时按Second-Chance Clock淘汰最冷条目
+// 入参: force 是否跳过热度标记强制淘汰
+// 返回: int 释放的字节数，无条目返回0
+func (s *glyphOutlineShard) evictVictimLocked(force bool) int {
+	if s.tail == nil {
+		return 0
+	}
+	if !force {
+		limit := min(64, len(s.entries))
+		for range limit {
+			e := s.tail
+			if e == nil {
+				return 0
+			}
+			if e.referenced.Swap(false) {
+				s.moveToFront(e)
+				continue
+			}
+			return s.remove(e)
+		}
+	}
+	if s.tail != nil {
+		return s.remove(s.tail)
+	}
+	return 0
+}
+
+// gfxOutline 惰性转换并原子缓存单位EM空间闭合gfxgo.Path供光栅路径零拷贝复用
+// 返回: gfxgo.Path 闭合EM路径, bool 是否非空有效
+func (e *glyphOutlineEntry) gfxOutline() (gfxgo.Path, bool) {
+	if e == nil || len(e.path) == 0 {
+		return gfxgo.Path{}, false
+	}
+	if p := e.gfxPath.Load(); p != nil {
+		return *p, !p.Empty()
+	}
+	if e.gfxEmpty.Load() {
+		return gfxgo.Path{}, false
+	}
+	p, err := geometryPathToGfxPath(nil, geometryClose(e.path))
+	if err != nil || p.Empty() {
+		e.gfxEmpty.Store(true)
+		return gfxgo.Path{}, false
+	}
+	stored := new(gfxgo.Path)
+	*stored = p
+	if e.gfxPath.CompareAndSwap(nil, stored) {
+		return *stored, true
+	}
+	if existing := e.gfxPath.Load(); existing != nil {
+		return *existing, !existing.Empty()
+	}
+	return *stored, true
+}
+
+// get 在对应分片读锁下查询单位EM空间字形轮廓并无锁标记热度
+// 入参: key 字形轮廓缓存键
+// 返回: GeometryPath 只读EM轮廓, bool 是否命中
+func (c *shardedGlyphOutlineCache) get(key glyphOutlineKey) (GeometryPath, bool) {
+	if c == nil || c.limit <= 0 {
+		return nil, false
+	}
+	s := &c.shards[glyphOutlineShardIndex(key)]
+	s.mu.RLock()
+	e := s.entries[key]
+	if e != nil {
+		if !e.referenced.Load() {
+			e.referenced.Store(true)
+		}
+		path := e.path
+		s.mu.RUnlock()
+		return path, true
+	}
+	s.mu.RUnlock()
+	return nil, false
+}
+
+// getEntry 在对应分片读锁下查询完整字形轮廓缓存条目并无锁标记热度
+// 入参: key 字形轮廓缓存键
+// 返回: *glyphOutlineEntry 缓存条目指针, bool 是否命中
+func (c *shardedGlyphOutlineCache) getEntry(key glyphOutlineKey) (*glyphOutlineEntry, bool) {
+	if c == nil || c.limit <= 0 {
+		return nil, false
+	}
+	s := &c.shards[glyphOutlineShardIndex(key)]
+	s.mu.RLock()
+	e := s.entries[key]
+	if e != nil {
+		if !e.referenced.Load() {
+			e.referenced.Store(true)
+		}
+		s.mu.RUnlock()
+		return e, true
+	}
+	s.mu.RUnlock()
+	return nil, false
+}
+
+// put 写入单条EM字形轮廓并原子计入Runtime字节使用量，仅超全局预算时触发回收
+// 入参: key 字形轮廓键, path 只读EM轮廓, cost 估算字节数
+// 返回: *glyphOutlineEntry 生效条目指针
+func (c *shardedGlyphOutlineCache) put(key glyphOutlineKey, path GeometryPath, cost int) *glyphOutlineEntry {
+	if c == nil {
+		return &glyphOutlineEntry{key: key, path: path, cost: cost}
+	}
+	r := c.runtime
+	if r != nil {
+		r.refresh()
+	}
+	if cost <= 0 || c.limit <= 0 || cost > c.shardLimit || r != nil && int64(cost) > r.limit.Load() {
+		return &glyphOutlineEntry{key: key, path: path, cost: cost}
+	}
+	s := &c.shards[glyphOutlineShardIndex(key)]
+	var delta int64
+	s.mu.Lock()
+	if existing := s.entries[key]; existing != nil {
+		existing.referenced.Store(true)
+		s.mu.Unlock()
+		return existing
+	}
+	if s.entries == nil {
+		s.entries = make(map[glyphOutlineKey]*glyphOutlineEntry, 16)
+	}
+	for cost > c.shardLimit-s.used && s.tail != nil {
+		delta -= int64(s.evictVictimLocked(false))
+	}
+	entry := &glyphOutlineEntry{key: key, path: path, cost: cost}
+	s.pushFront(entry)
+	s.entries[key] = entry
+	s.used += cost
+	delta += int64(cost)
+	s.mu.Unlock()
+	if r != nil && delta != 0 {
+		total := r.used.Add(delta)
+		if limit := r.limit.Load(); total > limit {
+			r.trim(limit)
+		}
+	}
+	return entry
+}
+
+// putBatch 批量写入未命中的EM字形轮廓，降低全局预算刷新与原子计数争用
+// 入参: items 待写入条目切片
+func (c *shardedGlyphOutlineCache) putBatch(items []glyphOutlineBatchItem) {
+	if c == nil || c.limit <= 0 || len(items) == 0 {
+		return
+	}
+	r := c.runtime
+	var rtLimit int64
+	if r != nil {
+		r.refresh()
+		rtLimit = r.limit.Load()
+	}
+	var totalDelta int64
+	for _, item := range items {
+		if item.cost <= 0 || item.cost > c.shardLimit || (r != nil && int64(item.cost) > rtLimit) {
+			continue
+		}
+		s := &c.shards[glyphOutlineShardIndex(item.key)]
+		s.mu.Lock()
+		if existing := s.entries[item.key]; existing != nil {
+			existing.referenced.Store(true)
+			s.mu.Unlock()
+			continue
+		}
+		if s.entries == nil {
+			s.entries = make(map[glyphOutlineKey]*glyphOutlineEntry, 16)
+		}
+		for item.cost > c.shardLimit-s.used && s.tail != nil {
+			totalDelta -= int64(s.evictVictimLocked(false))
+		}
+		entry := &glyphOutlineEntry{key: item.key, path: item.path, cost: item.cost}
+		s.pushFront(entry)
+		s.entries[item.key] = entry
+		s.used += item.cost
+		totalDelta += int64(item.cost)
+		s.mu.Unlock()
+	}
+	if r != nil && totalDelta != 0 {
+		total := r.used.Add(totalDelta)
+		if limit := r.limit.Load(); total > limit {
+			r.trim(limit)
+		}
+	}
+}
+
+// evictOne 轮询64分片淘汰一条最冷字形轮廓条目并原子归还Runtime字节使用量
+// 入参: force 是否强制淘汰
+// 返回: bool 是否成功淘汰
+func (c *shardedGlyphOutlineCache) evictOne(force bool) bool {
+	if c == nil {
+		return false
+	}
+	start := c.evictClock.Add(1) - 1
+	for i := range uint32(glyphOutlineShardCount) {
+		s := &c.shards[(start+i)&(glyphOutlineShardCount-1)]
+		s.mu.Lock()
+		freed := s.evictVictimLocked(force)
+		s.mu.Unlock()
+		if freed > 0 {
+			if c.runtime != nil {
+				c.runtime.used.Add(-int64(freed))
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// clear 释放所有分片条目并原子归还Runtime字节计数
+func (c *shardedGlyphOutlineCache) clear() {
+	if c == nil {
+		return
+	}
+	var freed int64
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		freed += int64(s.used)
+		s.entries = nil
+		s.head = nil
+		s.tail = nil
+		s.used = 0
+		s.mu.Unlock()
+	}
+	if c.runtime != nil && freed > 0 {
+		c.runtime.used.Add(-freed)
+	}
 }
 
 // imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存

@@ -409,19 +409,19 @@ func pdfClippedVisitor(visitor pdfgo.Visitor, clip pdfgo.Path) pdfgo.Visitor {
 	result := visitor
 	if visitor.Path != nil {
 		result.Path = func(mark pdfgo.PathMark) error {
-			mark.Style.Clips = append(append([]pdfgo.Path(nil), mark.Style.Clips...), clip)
+			mark.Style.Clips = mark.Style.Clips.Append(clip)
 			return visitor.Path(mark)
 		}
 	}
 	if visitor.Text != nil {
 		result.Text = func(mark pdfgo.TextMark) error {
-			mark.Style.Clips = append(append([]pdfgo.Path(nil), mark.Style.Clips...), clip)
+			mark.Style.Clips = mark.Style.Clips.Append(clip)
 			return visitor.Text(mark)
 		}
 	}
 	if visitor.Image != nil {
 		result.Image = func(mark pdfgo.ImageMark) error {
-			mark.Style.Clips = append(append([]pdfgo.Path(nil), mark.Style.Clips...), clip)
+			mark.Style.Clips = mark.Style.Clips.Append(clip)
 			return visitor.Image(mark)
 		}
 	}
@@ -488,10 +488,8 @@ func pdfSameGroupPaint(a, b pdfgo.Paint) bool {
 	if a.RGB != b.RGB || a.Alpha != b.Alpha || a.Values != b.Values || a.None != b.None || a.SourceSpace != b.SourceSpace || a.Process != b.Process || !pdfSameColorSpace(a.Space, b.Space) {
 		return false
 	}
-	if a.CMYK != b.CMYK {
-		if a.CMYK == nil || b.CMYK == nil || *a.CMYK != *b.CMYK {
-			return false
-		}
+	if a.HasCMYK != b.HasCMYK || a.HasCMYK && a.CMYK != b.CMYK {
+		return false
 	}
 	if a.Colorant != b.Colorant {
 		if a.Colorant == nil || b.Colorant == nil || !reflect.DeepEqual(a.Colorant, b.Colorant) {
@@ -830,7 +828,7 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 	var paint *pdfgo.Paint
 	var intent pdfgo.Name
 	var origin pdfObjectOrigin
-	var clips []pdfgo.Path
+	var clips *pdfgo.ClipNode
 	opaque := true
 	scale := math.Hypot(p.matrix[0], p.matrix[1])
 	var pendingEvents []func() error
@@ -838,6 +836,7 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 		Reference:       visitor.Reference,
 		OptionalContent: visitor.OptionalContent,
 		Halftones:       visitor.Halftones,
+		BorrowPaths:     true,
 		Text:            func(pdfgo.TextMark) error { return errPDFGroupRaster },
 		Image:           func(pdfgo.ImageMark) error { return errPDFGroupRaster },
 		Group:           func(pdfgo.GroupMark, func(pdfgo.Visitor) error) error { return errPDFGroupRaster },
@@ -887,7 +886,7 @@ func (p *pdfImporter) groupPaths(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) 
 				paint, clips = &c, path.Style.Clips
 				intent = path.Style.RenderingIntent
 				origin = pdfObjectOrigin{sequence: path.Sequence}
-			} else if !sameClipPrefix(clips, path.Style.Clips) {
+			} else if !sameClipChain(clips, path.Style.Clips) {
 				return fmt.Errorf("%w: independently clipped group content", errPDFGroupRaster)
 			} else if color.Alpha != 1 || !pdfSameGroupPaint(*paint, color) || intent != path.Style.RenderingIntent {
 				if len(combined) != 0 {
@@ -1136,6 +1135,7 @@ func (p *pdfImporter) rasterGroup(mark pdfgo.GroupMark, walk func(pdfgo.Visitor)
 // 返回: pdfgo.Visitor 页面访问器
 func (p *pdfImporter) visitor() pdfgo.Visitor {
 	v := p.newBaseVisitor()
+	v.BorrowPaths = true
 	v.Path, v.Text, v.Image = p.path, p.text, p.image
 	v.Group = func(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error) error { return p.group(mark, walk, v) }
 	return v
@@ -1782,6 +1782,7 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 	visitor.Image = func(pdfgo.ImageMark) error {
 		return &pdfgo.UnsupportedError{Feature: "image mask graphic"}
 	}
+	visitor.BorrowPaths = true
 	visitor.Group = func(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error) error {
 		if mark.Alpha != 1 || mark.SoftMask != nil || !codecpdf.NormalBlend(mark.BlendMode) || mark.ColorSpace != nil && !mark.ColorSpace.Equal(mask.ColorSpace) {
 			return &pdfgo.UnsupportedError{Feature: "transparent mask group"}
@@ -1793,7 +1794,7 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 			return err
 		}
 		paint := mark.Style.Fill
-		if !mark.Fill || mark.Stroke || paint.Alpha != 1 || paint.CMYK != nil || paint.Axial != nil || paint.Radial != nil || paint.Function != nil || paint.Mesh != nil || paint.Tiling != nil || paint.Shading != nil || paint.Space != nil && paint.Space.Calibrated() || paint.RGB[0] != paint.RGB[1] || paint.RGB[1] != paint.RGB[2] || mark.Style.SoftMask != nil || !codecpdf.NormalBlend(mark.Style.BlendMode) {
+		if !mark.Fill || mark.Stroke || paint.Alpha != 1 || paint.HasCMYK || paint.Axial != nil || paint.Radial != nil || paint.Function != nil || paint.Mesh != nil || paint.Tiling != nil || paint.Shading != nil || paint.Space != nil && paint.Space.Calibrated() || paint.RGB[0] != paint.RGB[1] || paint.RGB[1] != paint.RGB[2] || mark.Style.SoftMask != nil || !codecpdf.NormalBlend(mark.Style.BlendMode) {
 			return &pdfgo.UnsupportedError{Feature: "nonbinary mask graphic"}
 		}
 		visible, err := opacity(paint.RGB[0])
@@ -1815,29 +1816,39 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 		if len(shape) == 0 {
 			return nil
 		}
-		for _, clip := range mark.Style.Clips {
+		var clipErr error
+		mark.Style.Clips.ForEach(func(clip pdfgo.Path) bool {
 			if len(clip.Text) != 0 {
-				return &pdfgo.UnsupportedError{Feature: "text-clipped binary mask"}
+				clipErr = &pdfgo.UnsupportedError{Feature: "text-clipped binary mask"}
+				return false
 			}
 			data, err := codecpdf.PathData(p.ctx, clip, identity.matrix, 0, 0)
 			if err != nil {
-				return err
+				clipErr = err
+				return false
 			}
 			c, err := ParseGeometryPath(data)
 			if err != nil {
-				return err
+				clipErr = err
+				return false
 			}
 			c, err = geometry.Normalize(c, clip.EvenOdd)
 			if err != nil {
-				return err
+				clipErr = err
+				return false
 			}
 			shape, err = geometry.Combine(shape, c, GeometryIntersect)
 			if err != nil {
-				return err
+				clipErr = err
+				return false
 			}
-			if len(shape) == 0 {
-				return nil
-			}
+			return len(shape) != 0
+		})
+		if clipErr != nil {
+			return clipErr
+		}
+		if len(shape) == 0 {
+			return nil
 		}
 		if len(region) == 0 {
 			if visible {
@@ -1855,21 +1866,23 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 	if err := mask.Walk(p.ctx, visitor); err != nil {
 		return pdfgo.Path{}, err
 	}
-	path := pdfgo.Path{}
+	path := pdfgo.Path{Ops: make([]pdfgo.PathOp, 0, len(region)), Points: make([]pdfgo.Point, 0, len(region))}
 	for _, segment := range region {
 		if err := p.ctx.Err(); err != nil {
 			return pdfgo.Path{}, err
 		}
-		point := func(p Point) pdfgo.Point { return pdfgo.Point{X: p.X, Y: p.Y} }
 		switch segment.Verb {
 		case GeometryMove:
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "M", Points: []pdfgo.Point{point(segment.End)}})
+			path.Ops = append(path.Ops, pdfgo.PathMoveTo)
+			path.Points = append(path.Points, pdfgo.Point{X: segment.End.X, Y: segment.End.Y})
 		case GeometryLine:
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "L", Points: []pdfgo.Point{point(segment.End)}})
+			path.Ops = append(path.Ops, pdfgo.PathLineTo)
+			path.Points = append(path.Points, pdfgo.Point{X: segment.End.X, Y: segment.End.Y})
 		case GeometryCubic:
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "B", Points: []pdfgo.Point{point(segment.Control1), point(segment.Control2), point(segment.End)}})
+			path.Ops = append(path.Ops, pdfgo.PathCurveTo)
+			path.Points = append(path.Points, pdfgo.Point{X: segment.Control1.X, Y: segment.Control1.Y}, pdfgo.Point{X: segment.Control2.X, Y: segment.Control2.Y}, pdfgo.Point{X: segment.End.X, Y: segment.End.Y})
 		case GeometryClose:
-			path.Segments = append(path.Segments, pdfgo.Segment{Operator: "C"})
+			path.Ops = append(path.Ops, pdfgo.PathClose)
 		default:
 			return pdfgo.Path{}, fmt.Errorf("unsupported mask geometry verb %d", segment.Verb)
 		}
@@ -1892,7 +1905,7 @@ func (p *pdfImporter) maskStyle(style pdfgo.Style) (pdfgo.Style, error) {
 	if err != nil {
 		return style, err
 	}
-	style.Clips = append(append([]pdfgo.Path(nil), style.Clips...), clip)
+	style.Clips = style.Clips.Append(clip)
 	style.SoftMask = nil
 	return style, nil
 }

@@ -391,7 +391,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCache(), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache()}
-	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx)}
+	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
 			warning.Page = importer.page + 1
@@ -1809,7 +1809,7 @@ func (l *pdfLiveReader) sync(ctx context.Context, editor *Editor, index int) err
 			}
 		}
 		if nextNames == nil {
-			nextNames = maps.Clone(target.fileNames)
+			nextNames = maps.Clone(target.ensureFileNames())
 			if nextNames == nil {
 				nextNames = make(map[string]bool)
 			}
@@ -2130,7 +2130,7 @@ func (l *pdfLiveReader) snapshot(index int) *Reader {
 	next.encHold = nil
 	base.cloneMutableState(&next)
 	next.files = maps.Clone(base.files)
-	next.fileNames = maps.Clone(base.fileNames)
+	next.fileNames = maps.Clone(base.ensureFileNames())
 	next.pageReady = make(map[string]bool)
 	if index >= 0 {
 		next.pageReady[next.doc.Pages.Page[index].ID] = true
@@ -3038,12 +3038,13 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 	window := min(len(leaders), workers*2)
 	jobs := make(chan int, window)
 	results := make(chan pdfPageWorkResult, window)
+	imgWorkers := max(1, conversionWorkers(workCtx)/max(1, workers))
 	var wg sync.WaitGroup
 	for slot := range workers {
 		wg.Add(1)
 		go func(workerSlot int) {
 			defer wg.Done()
-			p.runPageWorker(workCtx, workerSlot, jobs, results, sharedImages, sharedFonts, sharedThreeD, pageMarked)
+			p.runPageWorker(workCtx, workerSlot, imgWorkers, jobs, results, sharedImages, sharedFonts, sharedThreeD, pageMarked)
 		}(slot)
 	}
 	workerIDMaps := make([]map[string]string, workers)
@@ -3170,8 +3171,8 @@ func (p *pdfImporter) canParallelAnnotations(ctx context.Context, annotations []
 }
 
 // runPageWorker 在独立阅读器与编辑器上下文中并发执行单页PDF正文图元与独立外观注解转换
-// 入参: ctx 工作上下文, slot 工作Goroutine编号, jobs 页码任务Channel, results 结果Channel, sharedImages 共享图像编码缓存, sharedFonts 共享字体解析缓存, sharedThreeD 共享三维模型缓存, pageMarked 结构树标记索引
-func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, sharedThreeD *pdfSharedThreeDCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
+// 入参: ctx 工作上下文, slot 工作Goroutine编号, imgWorkers 单页图像编码工作数, jobs 页码任务Channel, results 结果Channel, sharedImages 共享图像编码缓存, sharedFonts 共享字体解析缓存, sharedThreeD 共享三维模型缓存, pageMarked 结构树标记索引
+func (p *pdfImport) runPageWorker(ctx context.Context, slot, imgWorkers int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, sharedThreeD *pdfSharedThreeDCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
 	mainImporter := p.importer
 	workerRenderer := NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
 	workerRenderer.dpi = mainImporter.renderer.dpi
@@ -3200,7 +3201,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 		sourcePages:          mainImporter.sourcePages,
 		workerImageChecksums: make(map[string][32]byte),
 		compression:          mainImporter.compression,
-		imageWorkers:         1,
+		imageWorkers:         max(1, imgWorkers),
 		sharedImages:         sharedImages,
 		sharedFonts:          sharedFonts,
 		sharedThreeD:         sharedThreeD,

@@ -144,7 +144,7 @@ func editorBookmarkIsolate(reader *Reader, changes map[string][]byte) (map[strin
 		delete(parts, source)
 	}
 	if reader.versionInfo != nil {
-		if err := reader.versionManifest(ctx, parts, paths, graph.used, reader.fileNames, nil); err != nil {
+		if err := reader.versionManifest(ctx, parts, paths, graph.used, reader.ensureFileNames(), nil); err != nil {
 			return nil, err
 		}
 	} else if target := paths[entry]; target != "" {

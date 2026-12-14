@@ -673,6 +673,12 @@ let arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#0000
 const editorInputs = new Map();
 const annotationFields = Object.fromEntries(["CreateForm", "CreateCancel", "Content", "Old", "Font", "Text", "TextRow", "Color", "Image", "ImageRow", "Author", "LinkKind", "Address", "AddressRow", "Target", "TargetRow", "X", "Y", "Width", "Height", "Angle", "Opacity", "Tile", "Gap", "GapRow", "Placement", "PlacementLabel", "Pick", "Scope", "Pages"].map(key => [key, document.querySelector(`#annotation${key}`)]));
 const annotationList = new VirtualList(el.annotationsList, createAnnotationRow);
+const outlineVirtualHost = document.createElement("div");
+outlineVirtualHost.className = "outline-virtual";
+const outlineList = new VirtualList(outlineVirtualHost, createOutlineRow);
+outlineList.rowHeight = 32;
+outlineVirtualHost.addEventListener("click", handleOutlineClick);
+outlineVirtualHost.addEventListener("keydown", handleOutlineKeyDown);
 
 const canvasEditor = new CanvasEditor(el.viewerPanel, {
 	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontList, el.textSize, el.textSizeToggle, el.textSizeList, el.textColorButton, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, el.textReflow],
@@ -793,7 +799,7 @@ const pageView = createPageView({
 	enablePageDrag, formatSize, hasPendingCanvasEdit, isDocumentSelection, isForegroundDocument, mountAnnotationNotes,
 	mountEditorObjects, mountPageLinks, pageCan, pageIndexByID, pageStatus,
 	releaseMediaPlayers, renderSearchHighlights, loadEditorMembers, scheduleOpenActions, selectThumbnailPage,
-	setBusy, setPageOpenAction, setProgress, setStatus, showError, syncPageSelection, syncThumbnailTabIndex,
+	setBusy, setPageOpenAction, setProgress, setStatus, showError, syncPageID, syncPageSelection, syncThumbnailTabIndex,
 	updateControls, updateEditorTools, updatePageNavigationControls, wasmRequests,
 });
 
@@ -913,6 +919,7 @@ function createDocumentState() {
 		searchIndex: -1,
 		searchResultPage: 0,
 		searchRunning: false,
+		searchController: null,
 		searchStartPage: 0,
 		searchScanned: 0,
 		searchCompleted: false,
@@ -921,6 +928,7 @@ function createDocumentState() {
 		imagePastePage: "",
 		imagePasteStep: 0,
 		outlinesDirty: false,
+		outlineView: null,
 		importFile: null,
 		exportCancel: null,
 		navigationScroll: new Map(),
@@ -2814,8 +2822,15 @@ el.imageDPI.addEventListener("change", () => changeDisplayMode());
 el.renderVectorButton.addEventListener("click", () => changeDisplayMode("svg"));
 el.renderRasterButton.addEventListener("click", () => changeDisplayMode("raster"));
 el.nextButton.addEventListener("click", () => runViewAction(() => pageView.renderPage(pageView.pageGroupStart() + state.pageLayout)));
-el.zoomOutButton.addEventListener("click", () => runViewAction(() => pageView.setScale(pageView.pageScale(pageView.currentPageInfo()) - 0.1)));
-el.zoomInButton.addEventListener("click", () => runViewAction(() => pageView.setScale(pageView.pageScale(pageView.currentPageInfo()) + 0.1)));
+el.zoomOutButton.addEventListener("click", () => runViewAction(() => pageView.stepScale(-0.1)));
+el.zoomInButton.addEventListener("click", () => runViewAction(() => pageView.stepScale(0.1)));
+el.viewerPanel.addEventListener("wheel", event => {
+	if (!event.ctrlKey && !event.metaKey) return;
+	if (!state.doc || document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen() || canvasEditor.input) return;
+	event.preventDefault();
+	const step = Math.abs(event.deltaY) < 40 ? -event.deltaY * 0.005 : (event.deltaY < 0 ? 0.1 : -0.1);
+	if (step) pageView.stepScale(step);
+}, { passive: false });
 el.fitButton.addEventListener("click", () => runViewAction(() => pageView.fitWidth()));
 el.fitHeightButton.addEventListener("click", () => runViewAction(() => pageView.fitHeight()));
 el.rotateButton.addEventListener("click", () => runViewAction(() => pageView.rotatePages()));
@@ -2898,6 +2913,7 @@ el.documentTabs.addEventListener("scroll", updateTitleBarIcons);
 window.addEventListener("blur", () => pageView.endPan());
 COMPACT_LAYOUT.addEventListener("change", syncLayoutMode);
 el.viewerPanel.addEventListener("scroll", () => {
+	pageView.flushScalePreview();
 	pageView.schedulePageSync();
 });
 el.navigationContent.addEventListener("scroll", () => {
@@ -3834,10 +3850,21 @@ function outlineChildren(outlines, path) {
 	return outlines;
 }
 
+function outlinePathKey(path) {
+	return path?.length ? path.join(".") : "";
+}
+
+function sameOutlinePath(a, b) {
+	if (a === b) return true;
+	if (!a || !b || a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+
 function updateOutlinePosition() {
 	if (state.outlineAction !== "move") return;
 	const parent = JSON.parse(el.outlineParent.value);
-	const same = JSON.stringify(parent) === JSON.stringify(state.outlineSelection.slice(0, -1));
+	const same = sameOutlinePath(parent, state.outlineSelection.slice(0, -1));
 	const count = outlineChildren(state.doc.outlines, parent).length + (same ? 0 : 1);
 	el.outlinePosition.max = String(count);
 	el.outlinePosition.value = String(same ? state.outlineSelection.at(-1) + 1 : count);
@@ -3847,7 +3874,7 @@ function remapOutlineExpansion(name, args, next) {
 	const roots = state.doc.outlines || [], expanded = new Map();
 	const walk = (items, visit, path = []) => items.forEach((item, index) => {
 		const current = [...path, index];
-		visit(item, JSON.stringify(current));
+		visit(item, outlinePathKey(current));
 		walk(item.children || [], visit, current);
 	});
 	walk(roots, (item, key) => expanded.set(item, state.outlineExpanded.get(key) ?? item.expanded));
@@ -4390,6 +4417,8 @@ function detachDocumentView() {
 		searchOptions: { ...(state.searchOptions || {}) } };
 	tab.view.searchStatus = state.searchRunning ? "搜索已暂停" : el.searchStatus.textContent;
 	if (state.searchRunning) {
+		state.searchController?.abort();
+		state.searchController = null;
 		cancelSearchRequests(tab);
 		state.searchPaused = true;
 		state.searchSeq++;
@@ -4478,6 +4507,7 @@ function attachDocumentTab(tab) {
 	canvasEditor.clearPages();
 	pageView.resetViewState();
 	el.pageList.replaceChildren();
+	outlineList.set(null);
 	el.outlineList.replaceChildren();
 	annotationList.set(null);
 	el.annotationsStatus.textContent = "";
@@ -8152,7 +8182,7 @@ async function openOFDFile() {
 		try {
 			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"]}}]});
 			if (fontManager.canReadLocal() && fontManager.permission === "granted" && !fontManager.catalogLoaded) {
-				await fontManager.queryLocal().catch(() => {});
+				fontManager.queryLocal().catch(() => {});
 			}
 			const files = await Promise.all(handles.map(handle => handle.getFile()));
 			for (let index = 0; index < files.length; index++) {
@@ -8182,8 +8212,8 @@ async function openOFDFromDrop(event) {
 	if (workspace.closing || document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen()) return;
 	const files = Array.from(event.dataTransfer.files);
 	const handles = Array.from(event.dataTransfer.items).map(item => item.getAsFileSystemHandle?.().catch(() => null));
-	if (files.some(isDocumentFile)) {
-		await requestLocalFontsBeforeOpen();
+	if (files.some(isDocumentFile) && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted")) {
+		fontManager.queryLocal().catch(() => {});
 	}
 	const resolvedHandles = await Promise.all(handles);
 	for (let index = 0; index < files.length; index++) {
@@ -8259,6 +8289,7 @@ let resizeViewerTimer = 0;
 let resizeViewerFrame = 0;
 
 function scheduleResizeViewer() {
+	pageView.flushScalePreview();
 	if (resizeViewerTimer) window.clearTimeout(resizeViewerTimer);
 	resizeViewerTimer = window.setTimeout(() => {
 		resizeViewerTimer = 0;
@@ -8271,6 +8302,7 @@ function scheduleResizeViewer() {
 }
 
 function resizeViewer() {
+	pageView.flushScalePreview();
 	pageView.scrollbarWidth();
 	if (state.doc) {
 		pageView.invalidateViewportMetrics(state.pageWindow);
@@ -8414,10 +8446,6 @@ async function boot() {
 	window.ofdgoTheme.connect(nativeHost, error => reportAppearanceError(error, "theme"));
 	if (nativeHost) {
 		el.printerCategory.hidden = false;
-		try {
-			const stored = await nativeHost.call("config.query", {});
-			applyCompatibilitySettings(stored?.compatibility, false);
-		} catch {}
 	}
 	syncCompatibilityControls();
 	el.appearanceButton.addEventListener("click", () => {
@@ -8484,33 +8512,58 @@ async function boot() {
 		targets: () => [...document.body.children].filter(node => node !== el.documentTitleBar),
 		onOpen: () => closeFloatingMediaPlayers()});
 	for (const panel of document.querySelectorAll("dialog.form-dialog")) if (panel !== el.printPanel) documentDialogs.register(panel, {persistent: panel === batchElements.Panel, backdropClose: panel === el.exportPanel});
-	documentDialogs.setOwner(documentTab());
-	const openSeq = state.openSeq;
-	setBusy(true, "正在准备引擎", 8, STATUS.engine);
+	const bootTab = documentTab();
+	documentDialogs.setOwner(bootTab);
+	const openSeq = bootTab.state.openSeq;
+	setBusy(true, "正在准备引擎", 8, STATUS.engine, bootTab);
 	try {
-		if (!await prepareOffline()) {
+		if (nativeHost) {
+			nativeHost.bridge.on("ofdgo.window", applyTitleBarInfo);
+			nativeHost.bridge.on("ofdgo.closing", () => closeWorkspace().catch(err => showError(err, false)));
+			nativeHost.bridge.on("ofdgo.closing.aborted", restoreCloseProtection);
+			new ResizeObserver(updateTitleBarRegions).observe(el.documentTitleBar);
+			const configTask = nativeHost.call("config.query", {}).then(stored => applyCompatibilitySettings(stored?.compatibility, false)).catch(() => {});
+			const windowInfoTask = nativeHost.call("window.info", {}).then(applyTitleBarInfo).catch(() => {});
+			const wasmTask = ensureTabEngine(bootTab);
+			const fontsTask = fontManager.restore().then(() => true, () => false);
+			const permTask = fontManager.refreshPermission().catch(() => {});
+			const [, fontsRestored] = await Promise.all([wasmTask, fontsTask, configTask]);
+			updateFontSummary();
+			renderFontList();
+			updateControls();
+			updateLocalFontButton();
+			if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq && !bootTab.state.doc && !bootTab.opening) {
+				setEmpty("选择 OFD、PDF、XPS 文件");
+				setStatus(fontsRestored ? STATUS.ready : "字体读取失败");
+				setBusy(false, "", 0, "", bootTab);
+			}
+			void loadExportFormats(bootTab).catch(() => {});
+			void permTask;
+			void windowInfoTask;
+			await nativeHost.start(openNativeFiles, error => showError(error, !state.doc));
+			watchApplicationUpdates();
 			return;
 		}
-		if (openSeq === state.openSeq) setProgress("正在准备引擎", 8, STATUS.engine);
-		await ensureWASM();
-		let fontsRestored = true;
-		try {
-			await fontManager.restore();
-		} catch {
-			fontsRestored = false;
+		const offlineTask = prepareOffline();
+		const wasmTask = ensureTabEngine(bootTab);
+		const fontsTask = fontManager.restore().then(() => true, () => false);
+		const permTask = fontManager.refreshPermission().catch(() => {});
+		if (!await offlineTask) {
+			return;
 		}
-		if (openSeq === state.openSeq) setProgress("引擎准备完成", 70);
-		await loadExportFormats();
-		if (openSeq === state.openSeq) setEmpty("选择 OFD、PDF、XPS 文件");
+		if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq) setProgress("正在准备引擎", 8, STATUS.engine);
+		const [, fontsRestored] = await Promise.all([wasmTask, fontsTask]);
 		updateFontSummary();
 		renderFontList();
 		updateControls();
 		updateLocalFontButton();
-		await fontManager.refreshPermission();
-		if (openSeq === state.openSeq) {
+		if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq && !bootTab.state.doc && !bootTab.opening) {
+			setEmpty("选择 OFD、PDF、XPS 文件");
 			setStatus(fontsRestored ? STATUS.ready : "字体读取失败");
-			setBusy(false);
+			setBusy(false, "", 0, "", bootTab);
 		}
+		void loadExportFormats(bootTab).catch(() => {});
+		void permTask;
 		if ("launchQueue" in window) {
 			let opening = Promise.resolve();
 			window.launchQueue.setConsumer(({ files }) => {
@@ -8522,28 +8575,17 @@ async function boot() {
 				}).catch((err) => showError(err, !state.doc));
 			});
 		}
-		if (nativeHost) {
-			nativeHost.bridge.on("ofdgo.window", applyTitleBarInfo);
-			nativeHost.bridge.on("ofdgo.closing", () => closeWorkspace().catch(err => showError(err, false)));
-			nativeHost.bridge.on("ofdgo.closing.aborted", restoreCloseProtection);
-			applyTitleBarInfo(await nativeHost.call("window.info", {}));
-			new ResizeObserver(updateTitleBarRegions).observe(el.documentTitleBar);
-			await nativeHost.start(openNativeFiles, error => showError(error, !state.doc));
-			watchApplicationUpdates();
-		}
-		if (!nativeHost) {
-			try {
-				const remote = remoteDocumentOptions(window.location.hash);
-				if (remote && openSeq === state.openSeq) await openOFD({ name: remote.name }, remote);
-			} catch (err) {
-				if (openSeq === state.openSeq) showError(err, !state.doc);
-			}
+		try {
+			const remote = remoteDocumentOptions(window.location.hash);
+			if (remote && isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq) await openOFD({ name: remote.name }, remote);
+		} catch (err) {
+			if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq) showError(err, !state.doc);
 		}
 	} catch (err) {
-		if (openSeq === state.openSeq) {
+		if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq) {
 			setStatus("引擎加载失败");
 			setEmpty(String(err.message || err));
-			setBusy(false);
+			setBusy(false, "", 0, "", bootTab);
 		}
 		return;
 	}
@@ -8825,11 +8867,18 @@ async function refreshApplication() {
 	}
 }
 
-async function loadExportFormats() {
-	batch.formats = await callWASM("ofdgoOutputFormats");
+async function loadExportFormats(targetTab = null) {
+	const tab = targetTab && !targetTab.closed && targetTab.state.ready && !targetTab.state.wasmExited ? targetTab : documentTab();
+	if (!tab || tab.closed || !tab.state.ready || tab.state.wasmExited) return;
+	const [outputFormats, exportFormats] = await Promise.all([
+		callTabWASM(tab, "ofdgoOutputFormats"),
+		callTabWASM(tab, "ofdgoExportFormats"),
+	]);
+	batch.formats = outputFormats || [];
 	batchElements.Format.replaceChildren(...batch.formats.map(format => new Option(format.label, format.value)));
 	updateBatchControls();
-	const formats = await callWASM("ofdgoExportFormats") || [];
+	const formats = exportFormats || [];
+	for (const entry of workspace.tabs) entry.state.exportFormats = formats;
 	state.exportFormats = formats;
 	el.exportFormat.replaceChildren();
 	for (const format of formats) {
@@ -8842,6 +8891,7 @@ async function loadExportFormats() {
 		el.exportFormat.value = formats[0].value;
 	}
 	updateDPIControl();
+	updateControls();
 }
 
 async function ensureWASM() {
@@ -10087,7 +10137,6 @@ async function openDocument(options = {}) {
 	try {
 		if (!options.keepPreview) {
 			setProgress("正在解析文档", 52);
-			await nextFrame();
 		}
 		if (openSeq !== state.openSeq) {
 			return;
@@ -10167,25 +10216,38 @@ async function openDocument(options = {}) {
 		} else {
 			state.fitMode = options.fitMode;
 		}
-		if (!options.skipAutoFonts && await autoLoadDocumentLocalFonts(openSeq, tab, Boolean(options.keepLocalFonts))) {
-			if (openSeq !== state.openSeq) {
-				return;
+		const needsAutoFonts = !options.skipAutoFonts
+			&& state.doc?.fonts?.some(font => !font.embedded)
+			&& fontManager.canReadLocal()
+			&& fontManager.permission !== "denied";
+		if (needsAutoFonts) {
+			if (fontManager.catalogLoaded) {
+				if (await autoLoadDocumentLocalFonts(openSeq, tab, Boolean(options.keepLocalFonts))) {
+					if (openSeq !== state.openSeq) {
+						return;
+					}
+					await openDocument({
+						pageIndex,
+						fitMode: state.fitMode,
+						scale: state.scale,
+						resetScroll: options.resetScroll,
+						keepSearch: options.keepSearch,
+						restoreTab: options.restoreTab,
+						skipAutoFonts: true,
+						openSeq,
+						reuseSession: true,
+						fontsChanged: true,
+						activateActions: options.activateActions,
+						preferredNavTab,
+					});
+					return;
+				}
+			} else {
+				tab.pendingAutoFonts = true;
+				if (nativeHost || fontManager.permission === "granted") {
+					fontManager.queryLocal().catch(() => {});
+				}
 			}
-			await openDocument({
-				pageIndex,
-				fitMode: state.fitMode,
-				scale: state.scale,
-				resetScroll: options.resetScroll,
-				keepSearch: options.keepSearch,
-				restoreTab: options.restoreTab,
-				skipAutoFonts: true,
-				openSeq,
-				reuseSession: true,
-				fontsChanged: true,
-				activateActions: options.activateActions,
-				preferredNavTab,
-			});
-			return;
 		}
 		if (openSeq !== state.openSeq) {
 			return;
@@ -10233,6 +10295,15 @@ async function openDocument(options = {}) {
 		canvasEditor.clearPages(options.resetEditor === false);
 		if (options.selection) canvasEditor.pendingSelection = options.selection;
 		pageView.resetPageFlow(options.keepPreview || options.keepCache);
+		if (!options.keepPreview && pageCount > 0) {
+			pageView.loadPageData(pageIndex, { openSeq, priority: 0, view: true }).catch(() => {});
+			if (state.pageLayout > 1) {
+				const pairIdx = pageView.pairPageIndex(pageIndex);
+				if (pairIdx >= 0 && pairIdx !== pageIndex && pairIdx < pageCount) {
+					pageView.loadPageData(pairIdx, { openSeq, priority: 0, view: true }).catch(() => {});
+				}
+			}
+		}
 		if (!options.keepPreview) {
 			const placeholder = document.createElement("div");
 			placeholder.className = "page-list-placeholder";
@@ -10249,19 +10320,8 @@ async function openDocument(options = {}) {
 		}
 		const hideForOpenAction = initialActions && doc.hasOpenAction === true;
 		updateEditorTools();
-		pageView.renderPageFlow();
+		pageView.renderPageFlow({ skipSync: true });
 		el.pageFrame.style.visibility = hideForOpenAction ? "hidden" : "";
-		if (options.keepPreview) {
-			for (const [index, page] of state.pageCache) {
-				if (!page.previewOnly) pageView.mountPageSVG(index, page, openSeq);
-			}
-			if (previewErrors?.size) {
-				for (const [index, err] of previewErrors) pageView.markFlowPageError(index, err);
-				showError(previewErrors.values().next().value, false);
-			}
-			pageView.releasePageResources();
-		}
-		pageView.applyFit(false);
 		if (options.previewAnchor) {
 			pageView.restoreScaleAnchor(options.previewAnchor);
 		} else if (options.previewScroll) {
@@ -10278,7 +10338,17 @@ async function openDocument(options = {}) {
 		} else {
 			pageView.scrollToPage(pageIndex);
 		}
-		if (!state.editing) pageView.hydratePendingTextLayers();
+		if (options.keepPreview) {
+			for (const [index, cachedPage] of state.pageCache) {
+				if (!cachedPage.previewOnly) pageView.mountPageSVG(index, cachedPage, openSeq);
+			}
+			if (previewErrors?.size) {
+				for (const [index, err] of previewErrors) pageView.markFlowPageError(index, err);
+				showError(previewErrors.values().next().value, false);
+			}
+			pageView.releasePageResources();
+		}
+		updateControls();
 		if (options.keepPreview && !previewErrors?.size) {
 			setStatus(pageStatus(pageIndex, pageCount));
 		}
@@ -10289,15 +10359,6 @@ async function openDocument(options = {}) {
 			: await pageView.renderPage(pageIndex, { keepBusy: true, scroll: false, openSeq, fit: false, deferNearby: true, waitPair: state.pageLayout > 1 });
 		if (openSeq !== state.openSeq) {
 			return;
-		}
-		pageView.renderPageList();
-		if (options.keepPreview || options.resetScroll || el.outlineList.childElementCount === 0) {
-			renderOutlines(!options.keepPreview && !options.restoreTab);
-		}
-		if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
-		renderMeta(options.keepPreview);
-		if (page && options.resetScroll) {
-			canvasEditor.focus();
 		}
 		if (page && options.activateActions) {
 			const hasDocOpenAction = doc.hasOpenAction !== false;
@@ -10311,8 +10372,33 @@ async function openDocument(options = {}) {
 			else if (state.openActionDocument || hasPageOpenAction) scheduleOpenActions();
 		}
 		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
-		pageView.queueNearbyPages(state.pageIndex, openSeq);
-		loadDocumentDetails(openSeq, details);
+		if (page && options.resetScroll) {
+			canvasEditor.focus();
+		}
+		if (options.keepPreview) {
+			pageView.renderPageList();
+			renderOutlines(false);
+			if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
+			renderMeta(true);
+			pageView.queueNearbyPages(state.pageIndex, openSeq);
+			loadDocumentDetails(openSeq, details);
+		} else {
+			if (ownsLoading && tab.loadingSeq === openSeq) tab.loadingSeq = 0;
+			el.pageFrame.style.visibility = "";
+			setBusy(false, "", 0, "", tab);
+			updateControls();
+			requestAnimationFrame(() => {
+				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+				pageView.renderPageList();
+				if (options.resetScroll || el.outlineList.childElementCount === 0) {
+					renderOutlines(!options.restoreTab);
+				}
+				if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
+				renderMeta(false);
+				pageView.queueNearbyPages(state.pageIndex, openSeq);
+				loadDocumentDetails(openSeq, details);
+			});
+		}
 	} catch (err) {
 		if (openSeq !== state.openSeq) {
 			return;
@@ -15587,24 +15673,34 @@ async function focusSearch(direction = 0) {
 
 function showNavigation(selected) {
 	if (selected !== el.annotationsTab) cancelAnnotationSummary(documentTab());
-	const scrollTop = el.navigationContent.scrollTop;
 	for (const [tab, panel] of [[el.pagesTab, el.pageList], [el.outlinesTab, el.outlineList], [el.annotationsTab, el.annotationsPanel], [el.searchTab, el.searchPanel]]) {
-		if (tab.getAttribute("data-selected") === "true") {
-			state.navigationScroll.set(tab, scrollTop);
+		if (tab.getAttribute("data-selected") === "true" && tab !== selected) {
+			const currentTop = tab === el.outlinesTab ? outlineVirtualHost.scrollTop : el.navigationContent.scrollTop;
+			state.navigationScroll.set(tab, currentTop);
+			if (tab === el.outlinesTab && state.outlineView) state.outlineView.top = currentTop;
 		}
 		const active = tab === selected;
 		panel.hidden = !active;
 		tab.setAttribute("data-selected", String(active));
 		tab.tabIndex = active ? 0 : -1;
 	}
-	el.navigationContent.classList.toggle("is-full-panel", selected === el.searchTab || selected === el.annotationsTab);
+	el.navigationContent.classList.toggle("is-full-panel", selected === el.outlinesTab || selected === el.searchTab || selected === el.annotationsTab);
 	el.pageSelectionTools.hidden = !state.editing || !state.pageMultiSelect || selected !== el.pagesTab;
-	el.navigationContent.scrollTop = state.navigationScroll.get(selected) || 0;
+	el.navigationContent.scrollTop = selected === el.outlinesTab ? 0 : (state.navigationScroll.get(selected) || 0);
 	if (selected === el.pagesTab) {
 		pageView.syncThumbnailWindow();
 		if (state.doc) pageView.revealThumbnail(state.pageIndex);
 	}
-	if (selected === el.outlinesTab && state.outlinesDirty) mountOutlines();
+	if (selected === el.outlinesTab) {
+		const savedTop = state.navigationScroll.get(el.outlinesTab) ?? state.outlineView?.top ?? 0;
+		if (state.outlineView) state.outlineView.top = savedTop;
+		if (state.outlinesDirty) {
+			mountOutlines();
+		} else {
+			outlineVirtualHost.scrollTop = savedTop;
+			outlineList.measure();
+		}
+	}
 	if (selected === el.annotationsTab) loadAnnotationSummary();
 }
 
@@ -15737,6 +15833,12 @@ function countOutlineNodes(outlines, limit = 200) {
 function mountOutlines() {
 	state.outlinesDirty = false;
 	const outlines = state.doc?.outlines || [];
+	const savedTop = el.outlineList.hidden
+		? (state.navigationScroll.get(el.outlinesTab) ?? state.outlineView?.top ?? 0)
+		: (outlineVirtualHost.scrollTop || state.navigationScroll.get(el.outlinesTab) || state.outlineView?.top || 0);
+	outlineList.set(null);
+	if (state.outlineView) state.outlineView.top = savedTop;
+	state.navigationScroll.set(el.outlinesTab, savedTop);
 	el.outlineList.replaceChildren();
 	if (state.editing) {
 		const tools = document.createElement("div");
@@ -15756,26 +15858,37 @@ function mountOutlines() {
 	if (outlines.length > 0) {
 		const collapseDeep = countOutlineNodes(outlines, 200) > 200;
 		el.outlineList.append(createOutlineList(outlines, [], collapseDeep));
+		outlineVirtualHost.scrollTop = savedTop;
+		outlineList.measure();
+	} else {
+		state.outlineView = null;
 	}
 }
 
 function renderOutlines(reset = true) {
 	const selected = !reset && [el.pagesTab, el.outlinesTab, el.annotationsTab, el.searchTab].find(tab => tab.getAttribute("data-selected") === "true");
-	const scrollTop = reset ? 0 : el.navigationContent.scrollTop;
+	const scrollTop = reset ? 0 : (selected === el.outlinesTab ? outlineVirtualHost.scrollTop : el.navigationContent.scrollTop);
 	if (reset) {
 		state.navigationScroll.clear();
 		state.outlineExpanded.clear();
 		state.outlineSelection = null;
+		state.outlineView = null;
+	} else if (selected) {
+		state.navigationScroll.set(selected, scrollTop);
+		if (selected === el.outlinesTab && state.outlineView) state.outlineView.top = scrollTop;
 	}
+	const savedOutlineTop = reset ? 0 : (state.navigationScroll.get(el.outlinesTab) ?? state.outlineView?.top ?? 0);
 	const outlines = state.doc?.outlines || [];
 	el.pageListTitle.hidden = Boolean(state.doc);
 	el.navigationTabs.hidden = !state.doc;
 	el.outlinesTab.hidden = outlines.length === 0 && !state.editing;
+	outlineList.set(null);
+	if (!reset && state.outlineView) state.outlineView.top = savedOutlineTop;
 	el.outlineList.replaceChildren();
 	state.outlinesDirty = true;
 	const target = selected && !selected.hidden ? selected : el.pagesTab;
 	if (target === el.outlinesTab) mountOutlines();
-	el.navigationContent.scrollTop = scrollTop;
+	if (target !== el.outlinesTab) el.navigationContent.scrollTop = scrollTop;
 	showNavigation(target);
 }
 
@@ -15827,6 +15940,8 @@ function updateSearchActionButton() {
 
 function stopSearch() {
 	if (!state.searchRunning) return;
+	state.searchController?.abort();
+	state.searchController = null;
 	cancelSearchRequests();
 	state.searchSeq += 1;
 	state.searchRunning = false;
@@ -15837,6 +15952,8 @@ function stopSearch() {
 }
 
 function resetSearch(clearInput = true) {
+	state.searchController?.abort();
+	state.searchController = null;
 	cancelSearchRequests();
 	state.searchTruncated = false;
 	state.searchRunning = false;
@@ -16062,39 +16179,112 @@ async function searchDocument() {
 	target.searchRunning = true;
 	target.searchPaused = false;
 	target.searchCompleted = false;
+	const controller = new AbortController();
+	target.searchController?.abort();
+	target.searchController = controller;
 	updateSearchActionButton();
 	updateSearchReplaceControls();
 	let autoSelected = false;
-	try {
-		while (target.searchScanned < pageCount) {
-			const start = (target.searchStartPage + target.searchScanned) % pageCount;
-			const remaining = pageCount - target.searchScanned;
-			const count = Math.min(32, remaining, pageCount - start);
-			const matches = await callWASM("ofdgoSearchPages", start, count, query, SEARCH_MATCH_LIMIT - target.searchMatches.length + 1, opts);
-			if (target !== state || seq !== target.searchSeq || openSeq !== target.openSeq) {
-				return;
+	const batchSize = nativeHost ? (pageCount >= 2000 ? 256 : pageCount >= 500 ? 128 : 64) : 64;
+	const concurrency = nativeHost ? Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 4) / 2), nativeHost.parallelism || 4)) : 1;
+	const active = () => target === state && seq === target.searchSeq && openSeq === target.openSeq && !controller.signal.aborted;
+	let nextOffset = target.searchScanned;
+	let nextBatchNo = 0;
+	let commitBatchNo = 0;
+	const completed = new Map();
+	let pendingDirtyPages = new Set();
+	let lastFlushTime = 0;
+	let flushTimer = 0;
+	let fatalError = null;
+	const flushUI = (force = false) => {
+		if (target !== state || seq !== target.searchSeq || openSeq !== target.openSeq) return;
+		const now = performance.now();
+		if (!force && now - lastFlushTime < 60) {
+			if (!flushTimer) {
+				flushTimer = window.setTimeout(() => {
+					flushTimer = 0;
+					flushUI(true);
+				}, 60 - (now - lastFlushTime));
 			}
-			target.searchScanned += count;
-			el.searchStatus.textContent = `正在搜索文字 · ${target.searchScanned} / ${pageCount} 页`;
-			if (!matches?.length) {
-				continue;
-			}
-			const dirtyPages = new Set();
-			for (const match of matches) {
-				if (target.searchMatches.length === SEARCH_MATCH_LIMIT) { target.searchTruncated = true; break; }
-				appendSearchMatch(target, match);
-				dirtyPages.add(match.page);
-			}
+			return;
+		}
+		if (flushTimer) {
+			window.clearTimeout(flushTimer);
+			flushTimer = 0;
+		}
+		lastFlushTime = now;
+		el.searchStatus.textContent = `正在搜索文字 · ${target.searchScanned} / ${pageCount} 页`;
+		if (pendingDirtyPages.size) {
 			renderSearchResults();
-			for (const pageIdx of dirtyPages) {
+			for (const pageIdx of pendingDirtyPages) {
 				if (pageView.pageShell(pageIdx)) renderSearchHighlights(pageIdx);
 			}
-			if (!autoSelected && target.searchIndex < 0 && target.searchMatches.length && !el.searchPanel.hidden && target.showPages) {
-				autoSelected = true;
-				selectSearchMatch(0).catch(() => {});
-			}
-			if (target.searchTruncated) break;
+			pendingDirtyPages = new Set();
 		}
+		if (!autoSelected && target.searchIndex < 0 && target.searchMatches.length && !el.searchPanel.hidden && target.showPages) {
+			autoSelected = true;
+			selectSearchMatch(0).catch(() => {});
+		}
+	};
+	const commitReady = () => {
+		let added = false;
+		while (completed.has(commitBatchNo)) {
+			const entry = completed.get(commitBatchNo);
+			completed.delete(commitBatchNo);
+			commitBatchNo += 1;
+			target.searchScanned += entry.count;
+			if (entry.matches?.length) {
+				for (const match of entry.matches) {
+					if (target.searchMatches.length === SEARCH_MATCH_LIMIT) {
+						target.searchTruncated = true;
+						break;
+					}
+					appendSearchMatch(target, match);
+					pendingDirtyPages.add(match.page);
+					added = true;
+				}
+			}
+			if (target.searchTruncated) {
+				controller.abort();
+				break;
+			}
+		}
+		flushUI(added && !autoSelected || target.searchTruncated);
+	};
+	const runWorker = async () => {
+		while (active() && !target.searchTruncated && !fatalError && nextOffset < pageCount) {
+			const start = (target.searchStartPage + nextOffset) % pageCount;
+			const remaining = pageCount - nextOffset;
+			const count = Math.min(batchSize, remaining, pageCount - start);
+			const batchNo = nextBatchNo++;
+			nextOffset += count;
+			const limit = Math.max(1, SEARCH_MATCH_LIMIT - target.searchMatches.length + 1);
+			try {
+				const matches = await callTabWASM(tab, "ofdgoSearchPages", start, count, query, limit, opts, wasmCallOptions({ signal: controller.signal, priority: 7, background: true }));
+				if (!active() && !target.searchTruncated) return;
+				if (target !== state || seq !== target.searchSeq || openSeq !== target.openSeq) return;
+				if (target.searchTruncated) return;
+				completed.set(batchNo, { count, matches });
+				commitReady();
+			} catch (err) {
+				if (err?.name === "AbortError" || controller.signal.aborted || target.searchTruncated) return;
+				fatalError = err;
+				controller.abort();
+				return;
+			}
+		}
+	};
+	try {
+		await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+		if (flushTimer) {
+			window.clearTimeout(flushTimer);
+			flushTimer = 0;
+		}
+		if (fatalError) throw fatalError;
+		if (target !== state || seq !== target.searchSeq || openSeq !== target.openSeq) {
+			return;
+		}
+		flushUI(true);
 		target.searchCompleted = !target.searchTruncated && target.searchScanned >= pageCount;
 		el.searchStatus.textContent = target.searchTruncated ? "已达结果上限" : state.searchMatches.length ? "搜索完成" : "暂无结果";
 		for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
@@ -16107,6 +16297,11 @@ async function searchDocument() {
 			showError(err, false);
 		}
 	} finally {
+		if (flushTimer) {
+			window.clearTimeout(flushTimer);
+			flushTimer = 0;
+		}
+		if (target.searchController === controller) target.searchController = null;
 		if (target.searchSeq === seq) {
 			target.searchRunning = false;
 			if (target === state) {
@@ -16398,124 +16593,149 @@ async function activateOutline(path) {
 }
 
 function createOutlineList(outlines, path = [], collapseDeep = false) {
-	const list = document.createElement("ul");
-	list.className = "outline-list";
-	for (const [index, outline] of outlines.entries()) {
-		const current = [...path, index];
-		const item = document.createElement("li");
-		const hasChildren = outline.children?.length > 0;
-		const row = document.createElement(hasChildren ? "summary" : "div");
-		if (!hasChildren) {
-			row.className = "outline-leaf";
+	const items = [];
+	const walk = (nodes, prefix, depth) => {
+		const siblingCount = nodes.length;
+		for (let index = 0; index < siblingCount; index++) {
+			const outline = nodes[index];
+			const current = prefix.length ? [...prefix, index] : [index];
+			const key = outlinePathKey(current);
+			const hasChildren = Boolean(outline.children?.length);
+			const expanded = hasChildren ? (state.outlineExpanded.get(key) ?? (collapseDeep ? false : Boolean(outline.expanded))) : false;
+			items.push({ outline, path: current, key, depth, index, siblingCount, hasChildren, expanded });
+			if (expanded) walk(outline.children, current, depth + 1);
 		}
-		const link = document.createElement(outline.actionCount || outline.page || state.editing ? "button" : "span");
-		link.className = "outline-link";
-		link.classList.toggle("selected", state.editing && JSON.stringify(current) === JSON.stringify(state.outlineSelection));
-		const title = document.createElement("span");
-		title.textContent = outline.title;
-		link.append(title);
-		if (outline.page) {
-			link.type = "button";
-			const page = document.createElement("span");
-			page.className = "outline-page";
-			page.textContent = String(outline.page);
-			link.append(page);
-		}
-		if (outline.actionCount || outline.page || state.editing) {
-			link.type = "button";
-			link.addEventListener("keydown", async event => {
-				if (!state.editing || event.defaultPrevented || event.isComposing || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
-					|| !["ArrowUp", "ArrowDown"].includes(event.key)) return;
-				event.preventDefault();
-				const target = index + (event.key === "ArrowUp" ? -1 : 1);
-				if (event.repeat || document.body.hasAttribute("data-busy") || target < 0 || target >= outlines.length) return;
-				const owner = documentTab();
-				if (hasPendingCanvasEdit() && !await commitPendingEdit(owner, { requireEditing: true })) return;
-				if (!isForegroundDocument(owner) || !owner.state.editing || document.body.hasAttribute("data-busy")) return;
-				if (await changeDocument("ofdgoMoveOutline", null, current, path, target) && isForegroundDocument(owner)) {
-					const selected = el.outlineList.querySelector(".outline-link.selected");
-					selected?.focus({ preventScroll: true });
-					selected?.scrollIntoView({ block: "nearest" });
-				}
-			});
-			link.addEventListener("click", async (event) => {
-				event.preventDefault();
-				const tab = documentTab();
-				if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
-				if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy")) return;
-				if (state.editing) {
-					state.outlineSelection = current;
-					for (const node of el.outlineList.querySelectorAll(".outline-link")) node.classList.toggle("selected", node === link);
-					for (const button of el.outlineList.querySelectorAll("[data-outline-action]")) button.disabled = false;
-					if (outline.page) pageView.renderPage(outline.page - 1);
-					return;
-				}
-				activateOutline(current);
-			});
-		}
-		row.append(link);
-		if (hasChildren) {
-			const details = document.createElement("details");
-			const key = JSON.stringify(current);
-			details.open = state.outlineExpanded.get(key) ?? (collapseDeep ? false : Boolean(outline.expanded));
-			details.addEventListener("toggle", () => {
-				if (!details.isConnected) return;
-				state.outlineExpanded.set(key, details.open);
-				if (details.open && details.childElementCount === 1) details.append(createOutlineList(outline.children, current, collapseDeep));
-			});
-			details.append(row);
-			if (details.open) details.append(createOutlineList(outline.children, current, collapseDeep));
-			item.append(details);
-		} else {
-			item.append(row);
-		}
-		list.append(item);
-	}
-	return list;
+	};
+	walk(outlines || [], path, path.length);
+	const top = state.outlineView?.top ?? state.navigationScroll.get(el.outlinesTab) ?? 0;
+	const view = { items, collapseDeep, editing: state.editing, top };
+	state.outlineView = view;
+	outlineList.set(view);
+	return outlineVirtualHost;
 }
 
-function normalizeDocument(doc) {
-	if (!doc || typeof doc !== "object") return doc;
-	const count = doc.pageCount || 0;
-	if (!doc.defaultPageSize || count <= 0 || doc.pages?.length >= count) return doc;
-	const baseWidth = doc.defaultPageSize.width || 210;
-	const baseHeight = doc.defaultPageSize.height || 297;
-	const pageIds = Array.isArray(doc.pageIds) ? doc.pageIds : null;
-	const overrides = new Map();
-	const idToIndex = new Map();
-	const rawOverrides = doc.pageOverrides;
-	if (Array.isArray(rawOverrides)) {
-		for (const item of rawOverrides) {
-			if (typeof item?.index === "number" && item.index >= 0 && item.index < count) {
-				overrides.set(item.index, item);
-				if (item.id !== undefined) idToIndex.set(referenceIDKey(item.id), item.index);
-			}
-		}
-	} else if (rawOverrides && typeof rawOverrides === "object") {
-		for (const [key, item] of Object.entries(rawOverrides)) {
-			const idx = Number(key);
-			if (Number.isInteger(idx) && idx >= 0 && idx < count && item && typeof item === "object") {
-				overrides.set(idx, item);
-				if (item.id !== undefined) idToIndex.set(referenceIDKey(item.id), idx);
-			}
-		}
+function createOutlineRow(entry) {
+	const { outline, path, depth, hasChildren, expanded } = entry;
+	const row = document.createElement("div");
+	row.className = "outline-row";
+	row.style.setProperty("--outline-depth", String(depth));
+	if (hasChildren) {
+		const toggle = document.createElement("button");
+		toggle.type = "button";
+		toggle.className = "outline-toggle";
+		toggle.dataset.expanded = String(expanded);
+		row.append(toggle);
+	} else {
+		const spacer = document.createElement("span");
+		spacer.className = "outline-toggle-spacer";
+		row.append(spacer);
 	}
+	const interactive = Boolean(outline.actionCount || outline.page || state.editing);
+	const link = document.createElement(interactive ? "button" : "span");
+	link.className = "outline-link";
+	if (interactive) link.type = "button";
+	link.classList.toggle("selected", state.editing && sameOutlinePath(path, state.outlineSelection));
+	const title = document.createElement("span");
+	title.textContent = outline.title;
+	link.append(title);
+	if (outline.page) {
+		const page = document.createElement("span");
+		page.className = "outline-page";
+		page.textContent = String(outline.page);
+		link.append(page);
+	}
+	row.append(link);
+	return row;
+}
+
+function revealOutlineSelection(focus = false) {
+	const view = outlineList.view;
+	if (!view || !state.outlineSelection?.length) return;
+	const idx = view.items.findIndex(entry => sameOutlinePath(entry.path, state.outlineSelection));
+	if (idx < 0) return;
+	const top = outlineList.offsets[idx] ?? 0;
+	const bottom = outlineList.offsets[idx + 1] ?? (top + outlineList.rowHeight);
+	const scrollTop = outlineVirtualHost.scrollTop;
+	const height = outlineVirtualHost.clientHeight;
+	if (top < scrollTop) outlineVirtualHost.scrollTop = top;
+	else if (height > 0 && bottom > scrollTop + height) outlineVirtualHost.scrollTop = bottom - height;
+	outlineList.update(idx);
+	if (focus) outlineList.rows.get(idx)?.querySelector(".outline-link")?.focus({ preventScroll: true });
+}
+
+async function handleOutlineClick(event) {
+	const row = event.target.closest("[data-list-index]");
+	const view = outlineList.view;
+	if (!row || !view) return;
+	const entry = view.items[Number(row.dataset.listIndex)];
+	if (!entry) return;
+	const toggle = event.target.closest(".outline-toggle");
+	if (toggle) {
+		event.preventDefault();
+		const next = !entry.expanded;
+		state.outlineExpanded.set(entry.key, next);
+		const currentTop = outlineVirtualHost.scrollTop;
+		state.navigationScroll.set(el.outlinesTab, currentTop);
+		if (state.outlineView) state.outlineView.top = currentTop;
+		createOutlineList(state.doc?.outlines || [], [], view.collapseDeep);
+		outlineList.measure();
+		return;
+	}
+	const link = event.target.closest("button.outline-link");
+	if (!link) return;
+	event.preventDefault();
+	const tab = documentTab();
+	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
+	if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy")) return;
+	if (state.editing) {
+		state.outlineSelection = entry.path;
+		for (const node of outlineVirtualHost.querySelectorAll(".outline-link")) node.classList.toggle("selected", node === link);
+		for (const button of el.outlineList.querySelectorAll("[data-outline-action]")) button.disabled = false;
+		if (entry.outline.page) pageView.renderPage(entry.outline.page - 1);
+		return;
+	}
+	activateOutline(entry.path);
+}
+
+async function handleOutlineKeyDown(event) {
+	if (!state.editing || event.defaultPrevented || event.isComposing || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+		|| !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+	const link = event.target.closest("button.outline-link");
+	const row = link?.closest("[data-list-index]");
+	const view = outlineList.view;
+	if (!row || !view) return;
+	const entry = view.items[Number(row.dataset.listIndex)];
+	if (!entry) return;
+	event.preventDefault();
+	const target = entry.index + (event.key === "ArrowUp" ? -1 : 1);
+	if (event.repeat || document.body.hasAttribute("data-busy") || target < 0 || target >= entry.siblingCount) return;
+	const owner = documentTab();
+	if (hasPendingCanvasEdit() && !await commitPendingEdit(owner, { requireEditing: true })) return;
+	if (!isForegroundDocument(owner) || !owner.state.editing || document.body.hasAttribute("data-busy")) return;
+	const current = entry.path, path = current.slice(0, -1);
+	if (await changeDocument("ofdgoMoveOutline", null, current, path, target) && isForegroundDocument(owner)) {
+		revealOutlineSelection(true);
+	}
+}
+
+function createSparsePages(count, baseWidth, baseHeight, pageIds, pageIdRange, overrides, idToIndex) {
+	const rangeStart = typeof pageIdRange?.start === "number" && Number.isFinite(pageIdRange.start) ? pageIdRange.start : null;
+	const rangeStep = typeof pageIdRange?.step === "number" && Number.isFinite(pageIdRange.step) ? pageIdRange.step : null;
+	const defaultPageID = (index) => {
+		if (pageIds && index < pageIds.length) return pageIds[index];
+		if (rangeStart !== null && rangeStep !== null) return String(rangeStart + index * rangeStep);
+		return String(index + 1);
+	};
 	const makePage = (index) => {
 		const ov = overrides.get(index);
 		return {
 			index,
-			id: ov?.id !== undefined ? ov.id : pageIds && index < pageIds.length ? pageIds[index] : String(index + 1),
+			id: ov?.id !== undefined ? ov.id : defaultPageID(index),
 			width: ov?.width ?? baseWidth,
 			height: ov?.height ?? baseHeight,
 			hasOpenAction: ov?.hasOpenAction ?? false,
 		};
 	};
-	if (count <= 4096) {
-		const pages = new Array(count);
-		for (let i = 0; i < count; i++) pages[i] = makePage(i);
-		doc.pages = pages;
-		return doc;
-	}
 	const cache = new Map();
 	const getPage = (index) => {
 		let page = cache.get(index);
@@ -16584,7 +16804,7 @@ function normalizeDocument(doc) {
 				const idx = Number(prop);
 				if (Number.isInteger(idx) && idx >= 0 && idx < count && String(idx) === prop) {
 					const previous = overrides.get(idx);
-					const oldID = previous?.id ?? (pageIds && idx < pageIds.length ? pageIds[idx] : String(idx + 1));
+					const oldID = previous?.id ?? defaultPageID(idx);
 					const oldKey = referenceIDKey(oldID);
 					if (idToIndex.get(oldKey) === idx) idToIndex.delete(oldKey);
 					overrides.set(idx, value);
@@ -16620,9 +16840,117 @@ function normalizeDocument(doc) {
 			return Reflect.getOwnPropertyDescriptor(target, prop);
 		},
 	});
-	sparsePagesMeta.set(pages, { count, overrides, idToIndex, pageIds, idIndexBuilt: false, cache, makePage });
-	doc.pages = pages;
+	sparsePagesMeta.set(pages, { count, baseWidth, baseHeight, overrides, idToIndex, pageIds, pageIdRange: rangeStart !== null && rangeStep !== null ? { start: rangeStart, step: rangeStep } : null, defaultPageID, idIndexBuilt: false, cache, makePage, pendingInfo: new Map() });
+	return pages;
+}
+
+function normalizeDocument(doc) {
+	if (!doc || typeof doc !== "object") return doc;
+	const count = doc.pageCount || 0;
+	if (!doc.defaultPageSize || count <= 0 || doc.pages?.length >= count) return doc;
+	const baseWidth = doc.defaultPageSize.width || 210;
+	const baseHeight = doc.defaultPageSize.height || 297;
+	const pageIds = Array.isArray(doc.pageIds) && doc.pageIds.length > 0 ? doc.pageIds : null;
+	const pageIdRange = doc.pageIdRange && typeof doc.pageIdRange.start === "number" && typeof doc.pageIdRange.step === "number" ? doc.pageIdRange : null;
+	const overrides = new Map();
+	const idToIndex = new Map();
+	const rawOverrides = doc.pageOverrides;
+	if (Array.isArray(rawOverrides)) {
+		for (const item of rawOverrides) {
+			if (typeof item?.index === "number" && item.index >= 0 && item.index < count) {
+				overrides.set(item.index, item);
+				if (item.id !== undefined) idToIndex.set(referenceIDKey(item.id), item.index);
+			}
+		}
+	} else if (rawOverrides && typeof rawOverrides === "object") {
+		for (const [key, item] of Object.entries(rawOverrides)) {
+			const idx = Number(key);
+			if (Number.isInteger(idx) && idx >= 0 && idx < count && item && typeof item === "object") {
+				overrides.set(idx, item);
+				if (item.id !== undefined) idToIndex.set(referenceIDKey(item.id), idx);
+			}
+		}
+	}
+	if (count <= 4096) {
+		const pages = new Array(count);
+		for (let i = 0; i < count; i++) {
+			const ov = overrides.get(i);
+			pages[i] = {
+				index: i,
+				id: ov?.id !== undefined ? ov.id : pageIds && i < pageIds.length ? pageIds[i] : pageIdRange ? String(pageIdRange.start + i * pageIdRange.step) : String(i + 1),
+				width: ov?.width ?? baseWidth,
+				height: ov?.height ?? baseHeight,
+				hasOpenAction: ov?.hasOpenAction ?? false,
+			};
+		}
+		doc.pages = pages;
+		return doc;
+	}
+	doc.pages = createSparsePages(count, baseWidth, baseHeight, pageIds, pageIdRange, overrides, idToIndex);
 	return doc;
+}
+
+function syncPageID(index, id, targetState = state) {
+	const doc = targetState?.doc;
+	if (!doc || index < 0 || index >= (doc.pageCount || 0) || id === undefined || id === null || id === "") return;
+	const sparse = sparsePagesMeta.get(doc.pages);
+	if (!sparse) return;
+	const ov = sparse.overrides.get(index);
+	const currentID = ov?.id ?? sparse.defaultPageID(index);
+	if (currentID === id) return;
+	const oldKey = referenceIDKey(currentID);
+	if (sparse.idToIndex.get(oldKey) === index) sparse.idToIndex.delete(oldKey);
+	const next = ov ? { ...ov, id } : { ...sparse.makePage(index), id };
+	sparse.overrides.set(index, next);
+	const cached = sparse.cache.get(index);
+	if (cached) cached.id = id;
+	sparse.idToIndex.set(referenceIDKey(id), index);
+}
+
+async function ensurePageInfos(indices, tab = documentTab()) {
+	const targetState = tab?.state;
+	const doc = targetState?.doc;
+	if (!doc || !targetState.ready || targetState.wasmExited) return;
+	const sparse = sparsePagesMeta.get(doc.pages);
+	if (!sparse) return;
+	const missing = [];
+	const seen = new Set();
+	for (const raw of indices || []) {
+		const idx = Number(raw);
+		if (!Number.isInteger(idx) || idx < 0 || idx >= sparse.count || seen.has(idx)) continue;
+		seen.add(idx);
+		if (sparse.overrides.has(idx) || sparse.pendingInfo.has(idx)) continue;
+		if (sparse.pageIds && idx < sparse.pageIds.length && sparse.pageIds[idx]) continue;
+		missing.push(idx);
+	}
+	if (!missing.length) return;
+	missing.sort((a, b) => a - b);
+	const openSeq = targetState.openSeq;
+	for (let offset = 0; offset < missing.length; offset += 128) {
+		const batch = missing.slice(offset, offset + 128);
+		const promise = callTabWASM(tab, "ofdgoPageInfos", batch, wasmCallOptions({ priority: 4, background: true }))
+			.then(list => {
+				if (tab.closed || targetState.openSeq !== openSeq || targetState.doc !== doc) return;
+				for (const item of list || []) {
+					if (typeof item?.index !== "number" || item.index < 0 || item.index >= sparse.count) continue;
+					const previous = sparse.overrides.get(item.index);
+					const oldID = previous?.id ?? sparse.defaultPageID(item.index);
+					const oldKey = referenceIDKey(oldID);
+					if (sparse.idToIndex.get(oldKey) === item.index) sparse.idToIndex.delete(oldKey);
+					sparse.overrides.set(item.index, item);
+					sparse.cache.set(item.index, item);
+					if (item.id !== undefined) sparse.idToIndex.set(referenceIDKey(item.id), item.index);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				for (const idx of batch) {
+					if (sparse.pendingInfo.get(idx) === promise) sparse.pendingInfo.delete(idx);
+				}
+			});
+		for (const idx of batch) sparse.pendingInfo.set(idx, promise);
+		await promise;
+	}
 }
 
 function pageIDAt(doc, index) {
@@ -16631,8 +16959,7 @@ function pageIDAt(doc, index) {
 	if (sparse) {
 		const ov = sparse.overrides.get(index);
 		if (ov?.id !== undefined) return ov.id;
-		if (sparse.pageIds && index < sparse.pageIds.length) return sparse.pageIds[index];
-		return String(index + 1);
+		return sparse.defaultPageID(index);
 	}
 	return doc.pages?.[index]?.id ?? String(index + 1);
 }
@@ -16644,7 +16971,7 @@ function allPageIDSet(doc = state.doc) {
 	const sparse = sparsePagesMeta.get(doc.pages);
 	if (sparse) {
 		for (let i = 0; i < count; i++) {
-			const id = sparse.overrides.get(i)?.id ?? (sparse.pageIds && i < sparse.pageIds.length ? sparse.pageIds[i] : String(i + 1));
+			const id = sparse.overrides.get(i)?.id ?? sparse.defaultPageID(i);
 			ids.add(id);
 		}
 		return ids;
@@ -16755,11 +17082,24 @@ function pageIndexByID(pages, id) {
 			return sparse.idToIndex.has(key) ? sparse.idToIndex.get(key) : -1;
 		}
 		if (sparse.idToIndex.has(key)) return sparse.idToIndex.get(key);
-		const num = Number(key);
-		if (Number.isInteger(num) && num >= 1 && num <= sparse.count) {
-			const candidate = num - 1;
-			const ov = sparse.overrides.get(candidate);
-			if (!ov || ov.id === undefined || referenceIDKey(ov.id) === key) return candidate;
+		if (/^(?:0|[1-9]\d*)$/.test(key)) {
+			const num = Number(key);
+			if (Number.isSafeInteger(num)) {
+				let candidate = -1;
+				if (sparse.pageIdRange) {
+					const { start, step } = sparse.pageIdRange;
+					if (step !== 0) {
+						const diff = num - start;
+						if (diff % step === 0) candidate = diff / step;
+					}
+				} else if (num >= 1 && num <= sparse.count) {
+					candidate = num - 1;
+				}
+				if (candidate >= 0 && candidate < sparse.count) {
+					const ov = sparse.overrides.get(candidate);
+					if (!ov || ov.id === undefined || referenceIDKey(ov.id) === key) return candidate;
+				}
+			}
 		}
 		return -1;
 	}
@@ -16825,6 +17165,11 @@ async function selectThumbnailPage(event, index) {
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab) || !state.doc || index < 0 || index >= state.doc.pageCount || document.body.hasAttribute("data-busy")) return;
 	if (state.editing) {
+		const sparse = sparsePagesMeta.get(state.doc.pages);
+		if (sparse && !sparse.overrides.has(index) && sparse.pageIds && (index >= sparse.pageIds.length || !sparse.pageIds[index])) {
+			await ensurePageInfos([index], tab);
+			if (!isForegroundDocument(tab) || !state.doc || !state.editing || document.body.hasAttribute("data-busy")) return;
+		}
 		const page = state.doc.pages[index], additive = event.ctrlKey || event.metaKey || state.pageMultiSelect;
 		if (!additive) state.pageSelection.clear();
 		if (event.shiftKey) {
@@ -18772,12 +19117,41 @@ async function mergeEditorSummary(tab, value, document, editor) {
 	}
 	if (!value?.incremental) return value;
 	if ((value.baseRevision || 0) !== editor?.revision) return {...value, ...await callTabWASM(tab, "ofdgoEditorInfo"), incremental:false, detailsUnchanged:false, resynchronized:true, changes:{all:true}};
-	const pages = document.pages.slice(), capabilities = editor.pageCapabilities.slice();
-	for (const [position, page] of value.pages.entries()) {
-		pages[page.index] = page;
-		capabilities[page.index] = value.pageCapabilities[position];
+	const capabilities = editor.pageCapabilities.slice();
+	const oldSparse = sparsePagesMeta.get(document?.pages);
+	let pages;
+	let result;
+	if (oldSparse) {
+		const overrides = new Map(oldSparse.overrides);
+		const idToIndex = new Map(oldSparse.idToIndex);
+		for (const [position, page] of value.pages.entries()) {
+			const idx = page.index;
+			const previous = overrides.get(idx);
+			const oldID = previous?.id ?? oldSparse.defaultPageID(idx);
+			const oldKey = referenceIDKey(oldID);
+			if (idToIndex.get(oldKey) === idx) idToIndex.delete(oldKey);
+			overrides.set(idx, page);
+			if (page.id !== undefined) idToIndex.set(referenceIDKey(page.id), idx);
+			capabilities[idx] = value.pageCapabilities[position];
+		}
+		pages = createSparsePages(oldSparse.count, oldSparse.baseWidth, oldSparse.baseHeight, oldSparse.pageIds, oldSparse.pageIdRange, overrides, idToIndex);
+		result = {
+			...value,
+			pages,
+			defaultPageSize: document.defaultPageSize,
+			pageOverrides: [...overrides.values()],
+			pageIds: document.pageIds,
+			pageIdRange: document.pageIdRange,
+			pageCapabilities: capabilities,
+		};
+	} else {
+		pages = document.pages.slice();
+		for (const [position, page] of value.pages.entries()) {
+			pages[page.index] = page;
+			capabilities[page.index] = value.pageCapabilities[position];
+		}
+		result = {...value, pages, pageCapabilities:capabilities};
 	}
-	const result = {...value, pages, pageCapabilities:capabilities};
 	if (value.detailsUnchanged && !document.detailsPending && !document.detailsError) {
 		for (const key of ["structures", "structureError", "fontCount", "signatureCount", "ofdSignatureProtected", "signatureError", "attachmentError", "attachments", "fonts", "signatures", "detailsPending", "detailsError"]) result[key] = document[key];
 	}

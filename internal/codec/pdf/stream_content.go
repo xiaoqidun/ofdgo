@@ -79,18 +79,33 @@ type ContentResources struct {
 	Patterns   map[pdfgo.Name]pdfgo.Reference
 }
 
+// TextScopeMark 保存顺序构建原生文字外层作用域的回滚与闭合状态
+type TextScopeMark struct {
+	active         bool
+	savedBufLen    int
+	savedSpans     int
+	savedState     contentGState
+	hasClip        bool
+	hasActualText  bool
+	hasStyle       bool
+	prevForcedMode bool
+	prevMode       int
+	prevOverrideGS bool
+	addedGS        pdfgo.Name
+}
+
 // ContentBuilder 单遍构建PDF页面或Form内容流，直接完成文字合并、伪粗体、ActualText与矢量裁剪
 type ContentBuilder struct {
-	sink           ContentResourceSink
-	buf            []byte
-	resources      ContentResources
-	state          contentGState
-	inText         bool
-	isolateNext    bool
-	hasSavedState  bool
-	savedState     contentGState
-	spanStarts     []int
-	localGlyphMaps map[*FontEntry]map[uint16]uint16
+	sink             ContentResourceSink
+	buf              []byte
+	resources        ContentResources
+	state            contentGState
+	inText           bool
+	spanCount        int
+	localGlyphMaps   map[*FontEntry]map[uint16]uint16
+	forcedTextMode   bool
+	forcedRenderMode int
+	forcedTextGS     bool
 }
 
 // contentGState 保存当前内容流的PDF图形状态缓存
@@ -172,19 +187,48 @@ func NewFormContentBuilder(sink ContentResourceSink) *ContentBuilder {
 	return newContentBuilder(sink, unknownGState())
 }
 
+// appendCoord 按数值量级紧凑格式化PDF坐标或尺寸，常规毫米坐标保留3位小数，小于1毫米保留4位小数
+// 入参: dst 目标字节切片, v 数值
+// 返回: []byte 追加后的字节切片
+func appendCoord(dst []byte, v float64) []byte {
+	prec := 3
+	if math.Abs(v) < 1 {
+		prec = 4
+	}
+	return pdfgo.AppendNumber(dst, v, prec)
+}
+
+// appendColorChannel 紧凑格式化8位归一化颜色通道，3位小数可逐bit无损还原256级灰阶与RGB
+// 入参: dst 目标字节切片, v 归一化颜色通道
+// 返回: []byte 追加后的字节切片
+func appendColorChannel(dst []byte, v float64) []byte {
+	return pdfgo.AppendNumber(dst, v, 3)
+}
+
+// appendMatrixLinear 按量级紧凑格式化PDF仿射矩阵线性分量，兼顾旋转精度与内容流体积
+// 入参: dst 目标字节切片, v 矩阵分量
+// 返回: []byte 追加后的字节切片
+func appendMatrixLinear(dst []byte, v float64) []byte {
+	prec := 6
+	if math.Abs(v) >= 1 {
+		prec = 5
+	}
+	return pdfgo.AppendNumber(dst, v, prec)
+}
+
 // appendClipPathOps 将PDF页面坐标系裁剪路径转为紧凑PDF裁剪指令并追加W n
 // 入参: dst 目标缓冲, clip 裁剪路径
 // 返回: []byte 追加后的缓冲
 func appendClipPathOps(dst []byte, clip gfxgo.Path) []byte {
 	if rect, ok := transformedAxisRect(clip, gfxgo.Identity(), false); ok {
 		dst = append(dst, ' ')
-		dst = pdfgo.AppendNumber(dst, rect.Min.X, 4)
+		dst = appendCoord(dst, rect.Min.X)
 		dst = append(dst, ' ')
-		dst = pdfgo.AppendNumber(dst, rect.Min.Y, 4)
+		dst = appendCoord(dst, rect.Min.Y)
 		dst = append(dst, ' ')
-		dst = pdfgo.AppendNumber(dst, rect.Width(), 4)
+		dst = appendCoord(dst, rect.Width())
 		dst = append(dst, ' ')
-		dst = pdfgo.AppendNumber(dst, rect.Height(), 4)
+		dst = appendCoord(dst, rect.Height())
 		return append(dst, " re W n"...)
 	}
 	dst, _ = appendTransformedPathPDF(dst, clip, gfxgo.Identity(), false)
@@ -264,17 +308,17 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 		case gfxgo.VerbMove:
 			p := m.TransformPoint(seg.P0)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, p.X, 4)
+			dst = appendCoord(dst, p.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, p.Y, 4)
+			dst = appendCoord(dst, p.Y)
 			dst = append(dst, " m"...)
 			prev, start = p, p
 		case gfxgo.VerbLine:
 			p := m.TransformPoint(seg.P0)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, p.X, 4)
+			dst = appendCoord(dst, p.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, p.Y, 4)
+			dst = appendCoord(dst, p.Y)
 			dst = append(dst, " l"...)
 			prev = p
 		case gfxgo.VerbQuad:
@@ -283,17 +327,17 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 			c1 := gfxgo.Pt(prev.X+2*(cp.X-prev.X)/3, prev.Y+2*(cp.Y-prev.Y)/3)
 			c2 := gfxgo.Pt(end.X+2*(cp.X-end.X)/3, end.Y+2*(cp.Y-end.Y)/3)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c1.X, 4)
+			dst = appendCoord(dst, c1.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c1.Y, 4)
+			dst = appendCoord(dst, c1.Y)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c2.X, 4)
+			dst = appendCoord(dst, c2.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c2.Y, 4)
+			dst = appendCoord(dst, c2.Y)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, end.X, 4)
+			dst = appendCoord(dst, end.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, end.Y, 4)
+			dst = appendCoord(dst, end.Y)
 			dst = append(dst, " c"...)
 			prev = end
 		case gfxgo.VerbCubic:
@@ -301,17 +345,17 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 			c2 := m.TransformPoint(seg.P1)
 			end := m.TransformPoint(seg.P2)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c1.X, 4)
+			dst = appendCoord(dst, c1.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c1.Y, 4)
+			dst = appendCoord(dst, c1.Y)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c2.X, 4)
+			dst = appendCoord(dst, c2.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, c2.Y, 4)
+			dst = appendCoord(dst, c2.Y)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, end.X, 4)
+			dst = appendCoord(dst, end.X)
 			dst = append(dst, ' ')
-			dst = pdfgo.AppendNumber(dst, end.Y, 4)
+			dst = appendCoord(dst, end.Y)
 			dst = append(dst, " c"...)
 			prev = end
 		case gfxgo.VerbClose:
@@ -326,18 +370,6 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 		return dst, true
 	}
 	return dst, lastClosed
-}
-
-// isPDFDelimiterOrSpace 判断字节是否为PDF词法空白或分隔符
-// 入参: c 字节值
-// 返回: bool 是否为空白或分隔符
-func isPDFDelimiterOrSpace(c byte) bool {
-	switch c {
-	case 0x00, '\t', '\n', '\f', '\r', ' ', '(', ')', '<', '>', '[', ']', '{', '}', '/', '%':
-		return true
-	default:
-		return false
-	}
 }
 
 // Dictionary 将资源集合转换为标准PDF Resources字典
@@ -419,19 +451,7 @@ func (b *ContentBuilder) Bytes() []byte {
 // SpanCount 返回当前已记录的文字span计数
 // 返回: int span数量
 func (b *ContentBuilder) SpanCount() int {
-	return len(b.spanStarts)
-}
-
-// IsolateNextText 断开与前驱文字对象的BT合并，并在首个隔离文字span处记录图形状态快照
-func (b *ContentBuilder) IsolateNextText() {
-	b.EndText()
-	b.isolateNext = true
-}
-
-// ClearTextIsolation 清除当前文字对象隔离快照
-func (b *ContentBuilder) ClearTextIsolation() {
-	b.isolateNext = false
-	b.hasSavedState = false
+	return b.spanCount
 }
 
 // EndText 闭合当前活跃的PDF文字对象并在非零渲染模式时复位0 Tr
@@ -575,14 +595,7 @@ func (b *ContentBuilder) RenderGlyphs(font *FontSource, size float64, vertical b
 	if len(glyphs) == 0 || font == nil {
 		return
 	}
-	if b.isolateNext {
-		b.EndText()
-		b.isolateNext = false
-		b.savedState = b.cloneState()
-		b.hasSavedState = true
-	}
-	spanStart := len(b.buf)
-	b.spanStarts = append(b.spanStarts, spanStart)
+	b.spanCount++
 	if !b.inText {
 		b.buf = append(b.buf, " BT"...)
 		b.state.textPos = gfxgo.Identity()
@@ -596,7 +609,9 @@ func (b *ContentBuilder) RenderGlyphs(font *FontSource, size float64, vertical b
 		posMat = posMat.Mul(gfxgo.Skew(fauxItalic, 0))
 	}
 	b.setTextPosition(posMat)
-	if fauxBold > 0 {
+	if b.forcedTextMode {
+		b.setTextRenderMode(b.forcedRenderMode)
+	} else if fauxBold > 0 {
 		b.setTextRenderMode(2)
 		b.setStroke(fill, m)
 		b.setLineWidth(fauxBold * size * 2)
@@ -609,115 +624,171 @@ func (b *ContentBuilder) RenderGlyphs(font *FontSource, size float64, vertical b
 	b.writeGlyphs(vertical, glyphs)
 }
 
-// WrapFauxBold 为指定起始span之后的文字区间原地注入Tr=2填充并细描边状态
-// 入参: firstSpan 起始span序号, lineWidth 描边线宽(毫米), fillColor 填充颜色
-func (b *ContentBuilder) WrapFauxBold(firstSpan int, lineWidth float64, fillColor color.RGBA) {
-	if lineWidth <= 0 {
+// BeginNativeTextScope 按从外到内顺序追加裁剪、ActualText与文本描边样式前缀，零memmove替代事后insertBytes
+// 入参: clip 页面坐标系裁剪路径, actualText 可选ActualText原文, style 可选文本渲染与描边样式
+// 返回: TextScopeMark 用于闭合或无字形时截断回滚的作用域标记
+func (b *ContentBuilder) BeginNativeTextScope(clip gfxgo.Path, actualText string, style *TextStrokeStyle) TextScopeMark {
+	hasClip := !clip.Empty()
+	var encodedActual pdfgo.String
+	hasActual := false
+	if actualText != "" {
+		if enc, err := pdfgo.EncodeTextString(actualText); err == nil {
+			encodedActual = enc
+			hasActual = true
+		}
+	}
+	hasStyle := style != nil && style.RenderMode >= 0 && style.RenderMode <= 7
+	if !hasClip && !hasActual && !hasStyle {
+		return TextScopeMark{}
+	}
+	b.EndText()
+	mark := TextScopeMark{
+		active:         true,
+		savedBufLen:    len(b.buf),
+		savedSpans:     b.spanCount,
+		savedState:     b.cloneState(),
+		hasClip:        hasClip,
+		hasActualText:  hasActual,
+		hasStyle:       hasStyle,
+		prevForcedMode: b.forcedTextMode,
+		prevMode:       b.forcedRenderMode,
+		prevOverrideGS: b.forcedTextGS,
+	}
+	if hasClip {
+		b.buf = append(b.buf, " q"...)
+		b.buf = appendClipPathOps(b.buf, clip)
+	}
+	if hasActual {
+		b.buf = append(b.buf, " /Span<</ActualText"...)
+		b.buf = pdfgo.AppendString(b.buf, []byte(encodedActual))
+		b.buf = append(b.buf, ">>BDC"...)
+	}
+	if hasStyle {
+		b.buf = append(b.buf, " q"...)
+		if style.RenderMode == 1 || style.RenderMode == 2 {
+			b.buf = appendTextStrokeStylePrefix(b.buf, *style)
+			c := style.StrokeColor
+			if style.RenderMode == 2 && style.HasFill {
+				if style.FillAlpha != c.A || c.A != 255 {
+					gsName, gsRef := b.sink.OpacityPairGS(style.FillAlpha, c.A)
+					if b.resources.ExtGStates == nil || b.resources.ExtGStates[gsName] == (pdfgo.Reference{}) {
+						mark.addedGS = gsName
+					}
+					b.addExtGState(gsName, gsRef)
+					b.buf = append(b.buf, " /"...)
+					b.buf = append(b.buf, gsName...)
+					b.buf = append(b.buf, " gs"...)
+					if style.FillAlpha != c.A {
+						b.forcedTextGS = true
+					} else {
+						b.state.alpha = c.A
+						b.state.alphaValid = true
+					}
+				}
+			} else if style.RenderMode == 1 && (c.A != 255 || !b.state.alphaValid || b.state.alpha != c.A) {
+				gsName, gsRef := b.sink.OpacityGS(c.A)
+				if b.resources.ExtGStates == nil || b.resources.ExtGStates[gsName] == (pdfgo.Reference{}) {
+					mark.addedGS = gsName
+				}
+				b.addExtGState(gsName, gsRef)
+				b.buf = append(b.buf, " /"...)
+				b.buf = append(b.buf, gsName...)
+				b.buf = append(b.buf, " gs"...)
+				b.forcedTextGS = true
+			}
+		}
+		b.forcedTextMode = true
+		b.forcedRenderMode = style.RenderMode
+	}
+	return mark
+}
+
+// EndNativeTextScope 闭合顺序文字作用域，若作用域内未输出任何可见字形则直接截断回滚缓冲与状态
+// 入参: mark 作用域标记, hasGlyphs 是否实际输出了字形
+func (b *ContentBuilder) EndNativeTextScope(mark TextScopeMark, hasGlyphs bool) {
+	if !mark.active {
 		return
 	}
-	b.WrapTextStyle(firstSpan, TextStrokeStyle{
-		RenderMode:  2,
-		FillAlpha:   fillColor.A,
-		HasFill:     true,
-		StrokeColor: fillColor,
-		LineWidth:   lineWidth,
-		LineCap:     gfxgo.CapRound,
-		LineJoin:    gfxgo.JoinRound,
-	})
-}
-
-// WrapRenderMode 为指定起始span之后的文字区间原地注入指定PDF文本渲染模式并安全恢复0 Tr
-// 入参: firstSpan 起始span序号, mode 文本渲染模式编号
-func (b *ContentBuilder) WrapRenderMode(firstSpan int, mode int) {
-	b.WrapTextStyle(firstSpan, TextStrokeStyle{RenderMode: mode})
-}
-
-// WrapTextStyle 为指定起始span之后的文字区间原地包裹文本渲染模式与描边图形状态并安全恢复0 Tr
-// 入参: firstSpan 起始span序号, style 文本渲染模式与描边样式
-func (b *ContentBuilder) WrapTextStyle(firstSpan int, style TextStrokeStyle) {
-	if firstSpan < 0 || firstSpan >= len(b.spanStarts) || style.RenderMode < 0 || style.RenderMode > 7 {
+	b.forcedTextMode = mark.prevForcedMode
+	b.forcedRenderMode = mark.prevMode
+	b.forcedTextGS = mark.prevOverrideGS
+	if !hasGlyphs {
+		b.inText = false
+		b.buf = b.buf[:mark.savedBufLen]
+		b.spanCount = mark.savedSpans
+		b.state = mark.savedState
+		if mark.addedGS != "" && b.resources.ExtGStates != nil {
+			delete(b.resources.ExtGStates, mark.addedGS)
+		}
 		return
 	}
 	b.EndText()
-	start := b.spanStarts[firstSpan]
-	if start < 0 || start >= len(b.buf) {
-		return
+	if mark.hasStyle {
+		b.buf = append(b.buf, " Q"...)
 	}
-	var prefix []byte
-	prefix = append(prefix, " q"...)
-	var overrideGS []byte
-	if style.RenderMode == 1 || style.RenderMode == 2 {
-		prefix = append(prefix, ' ')
-		prefix = pdfgo.AppendNumber(prefix, style.LineWidth, 4)
-		prefix = append(prefix, " w"...)
-		lineCap := 0
-		switch style.LineCap {
-		case gfxgo.CapRound:
-			lineCap = 1
-		case gfxgo.CapSquare:
-			lineCap = 2
-		}
-		prefix = append(prefix, ' ', byte('0'+lineCap), ' ', 'J')
-		lineJoin := 0
-		miterLimit := 10.0
-		switch style.LineJoin {
-		case gfxgo.JoinRound:
-			lineJoin = 1
-		case gfxgo.JoinBevel:
-			lineJoin = 2
-		default:
-			if style.MiterLimit > 0 && finite(style.MiterLimit) {
-				miterLimit = style.MiterLimit
-			}
-		}
-		prefix = append(prefix, ' ', byte('0'+lineJoin), ' ', 'j')
-		if lineJoin == 0 {
-			prefix = append(prefix, ' ')
-			prefix = pdfgo.AppendNumber(prefix, miterLimit, 4)
-			prefix = append(prefix, " M"...)
-		}
-		dashPhase, arr := normalizePDFDash(style.DashOffset, style.Dashes)
-		prefix = appendPDFDash(prefix, dashPhase, arr)
-		c := style.StrokeColor
-		if c.A == 0 {
-			prefix = append(prefix, " 0 G"...)
-		} else if c.R == c.G && c.G == c.B {
-			prefix = append(prefix, ' ')
-			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.R, c.A), 4)
-			prefix = append(prefix, " G"...)
-		} else {
-			prefix = append(prefix, ' ')
-			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.R, c.A), 4)
-			prefix = append(prefix, ' ')
-			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.G, c.A), 4)
-			prefix = append(prefix, ' ')
-			prefix = pdfgo.AppendNumber(prefix, unpremultiplyChannel(c.B, c.A), 4)
-			prefix = append(prefix, " RG"...)
-		}
-		if style.RenderMode == 2 && style.HasFill {
-			if style.FillAlpha != c.A || c.A != 255 {
-				gsName, gsRef := b.sink.OpacityPairGS(style.FillAlpha, c.A)
-				b.addExtGState(gsName, gsRef)
-				prefix = append(prefix, " /"...)
-				prefix = append(prefix, gsName...)
-				prefix = append(prefix, " gs"...)
-				if style.FillAlpha != c.A {
-					overrideGS = append(append([]byte{'/'}, gsName...), " gs"...)
-				}
-			}
-		} else if style.RenderMode == 1 && (c.A != 255 || !b.state.alphaValid || b.state.alpha != c.A || (b.hasSavedState && (!b.savedState.alphaValid || b.savedState.alpha != c.A))) {
-			gsName, gsRef := b.sink.OpacityGS(c.A)
-			b.addExtGState(gsName, gsRef)
-			prefix = append(prefix, " /"...)
-			prefix = append(prefix, gsName...)
-			prefix = append(prefix, " gs"...)
-			overrideGS = append(append([]byte{'/'}, gsName...), " gs"...)
+	if mark.hasActualText {
+		b.buf = append(b.buf, " EMC"...)
+	}
+	if mark.hasClip {
+		b.buf = append(b.buf, " Q"...)
+	}
+	if mark.hasStyle || mark.hasClip {
+		b.state = mark.savedState
+	}
+}
+
+// appendTextStrokeStylePrefix 追加文本描边线宽、线端、线接、虚线与描边色PDF指令
+// 入参: dst 目标字节切片, style 文本描边样式
+// 返回: []byte 追加后的字节切片
+func appendTextStrokeStylePrefix(dst []byte, style TextStrokeStyle) []byte {
+	dst = append(dst, ' ')
+	dst = appendCoord(dst, style.LineWidth)
+	dst = append(dst, " w"...)
+	lineCap := 0
+	switch style.LineCap {
+	case gfxgo.CapRound:
+		lineCap = 1
+	case gfxgo.CapSquare:
+		lineCap = 2
+	}
+	dst = append(dst, ' ', byte('0'+lineCap), ' ', 'J')
+	lineJoin := 0
+	miterLimit := 10.0
+	switch style.LineJoin {
+	case gfxgo.JoinRound:
+		lineJoin = 1
+	case gfxgo.JoinBevel:
+		lineJoin = 2
+	default:
+		if style.MiterLimit > 0 && finite(style.MiterLimit) {
+			miterLimit = style.MiterLimit
 		}
 	}
-	b.injectTextRenderMode(start, style.RenderMode, overrideGS)
-	b.insertBytes(start, prefix)
-	b.buf = append(b.buf, " 0 Tr Q"...)
-	b.restoreAfterQ()
+	dst = append(dst, ' ', byte('0'+lineJoin), ' ', 'j')
+	if lineJoin == 0 {
+		dst = append(dst, ' ')
+		dst = appendCoord(dst, miterLimit)
+		dst = append(dst, " M"...)
+	}
+	dashPhase, arr := normalizePDFDash(style.DashOffset, style.Dashes)
+	dst = appendPDFDash(dst, dashPhase, arr)
+	c := style.StrokeColor
+	if c.A == 0 {
+		dst = append(dst, " 0 G"...)
+	} else if c.R == c.G && c.G == c.B {
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.R, c.A))
+		dst = append(dst, " G"...)
+	} else {
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.R, c.A))
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.G, c.A))
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.B, c.A))
+		dst = append(dst, " RG"...)
+	}
+	return dst
 }
 
 // WriteInvisibleActualText 使用内置标准Type1字体在指定位置写出3 Tr不可见ActualText占位层
@@ -751,51 +822,15 @@ func (b *ContentBuilder) WriteInvisibleActualText(m gfxgo.Matrix, fontSize float
 	b.buf = append(b.buf, " (x)Tj 0 Tr ET EMC Q"...)
 }
 
-// WrapActualText 为指定起始span之后的文字区间原地包裹Marked Content ActualText标记
-// 入参: firstSpan 起始span序号, text 原文内容
-func (b *ContentBuilder) WrapActualText(firstSpan int, text string) {
-	if firstSpan < 0 || firstSpan >= len(b.spanStarts) {
-		return
-	}
-	b.EndText()
-	start := b.spanStarts[firstSpan]
-	if start < 0 || start >= len(b.buf) {
-		return
-	}
-	encoded, err := pdfgo.EncodeTextString(text)
-	if err != nil {
-		return
-	}
-	prefix := make([]byte, 0, len(encoded)+26)
-	prefix = append(prefix, " /Span<</ActualText"...)
-	prefix = pdfgo.AppendString(prefix, []byte(encoded))
-	prefix = append(prefix, ">>BDC"...)
-	b.insertBytes(start, prefix)
-	b.buf = append(b.buf, " EMC"...)
-}
-
-// WrapClip 为指定起始span之后的文字区间原地包裹PDF原生矢量裁剪路径
-// 入参: firstSpan 起始span序号, clip 页面坐标系裁剪路径
-func (b *ContentBuilder) WrapClip(firstSpan int, clip gfxgo.Path) {
-	if clip.Empty() || firstSpan < 0 || firstSpan >= len(b.spanStarts) {
-		return
-	}
-	b.EndText()
-	start := b.spanStarts[firstSpan]
-	if start < 0 || start >= len(b.buf) {
-		return
-	}
-	var prefix []byte
-	prefix = append(prefix, " q"...)
-	prefix = appendClipPathOps(prefix, clip)
-	b.insertBytes(start, prefix)
-	b.buf = append(b.buf, " Q"...)
-	b.restoreAfterQ()
-}
-
 // DrawImage 绘制PDF图像XObject并按需施加原生矢量裁剪，隔离图形状态
 // 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径
 func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path) {
+	b.DrawImageAlpha(name, ref, imgW, imgH, m, clip, 255)
+}
+
+// DrawImageAlpha 绘制带常量透明度ExtGState与可选矢量裁剪的PDF图像XObject，支持半透明原始JPEG或PNG零解码直通
+// 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径, alpha 常量不透明度
+func (b *ContentBuilder) DrawImageAlpha(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path, alpha uint8) {
 	b.EndText()
 	b.addXObject(name, ref)
 	b.buf = append(b.buf, " q"...)
@@ -810,26 +845,26 @@ func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, i
 			tl := m.TransformPoint(gfxgo.Pt(0, h))
 			tr := m.TransformPoint(gfxgo.Pt(w, h))
 			b.buf = append(b.buf, ' ')
-			b.buf = pdfgo.AppendNumber(b.buf, bl.X, 4)
+			b.buf = appendCoord(b.buf, bl.X)
 			b.buf = append(b.buf, ' ')
-			b.buf = pdfgo.AppendNumber(b.buf, bl.Y, 4)
+			b.buf = appendCoord(b.buf, bl.Y)
 			b.buf = append(b.buf, " m "...)
-			b.buf = pdfgo.AppendNumber(b.buf, tl.X, 4)
+			b.buf = appendCoord(b.buf, tl.X)
 			b.buf = append(b.buf, ' ')
-			b.buf = pdfgo.AppendNumber(b.buf, tl.Y, 4)
+			b.buf = appendCoord(b.buf, tl.Y)
 			b.buf = append(b.buf, " l "...)
-			b.buf = pdfgo.AppendNumber(b.buf, tr.X, 4)
+			b.buf = appendCoord(b.buf, tr.X)
 			b.buf = append(b.buf, ' ')
-			b.buf = pdfgo.AppendNumber(b.buf, tr.Y, 4)
+			b.buf = appendCoord(b.buf, tr.Y)
 			b.buf = append(b.buf, " l "...)
-			b.buf = pdfgo.AppendNumber(b.buf, br.X, 4)
+			b.buf = appendCoord(b.buf, br.X)
 			b.buf = append(b.buf, ' ')
-			b.buf = pdfgo.AppendNumber(b.buf, br.Y, 4)
+			b.buf = appendCoord(b.buf, br.Y)
 			b.buf = append(b.buf, " l h W n"...)
 		}
 	}
-	if !b.state.alphaValid || b.state.alpha != 255 {
-		gsName, gsRef := b.sink.OpacityGS(255)
+	if !b.state.alphaValid || b.state.alpha != alpha {
+		gsName, gsRef := b.sink.OpacityGS(alpha)
 		b.addExtGState(gsName, gsRef)
 		b.buf = append(b.buf, " /"...)
 		b.buf = append(b.buf, gsName...)
@@ -866,128 +901,6 @@ func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m gfxgo.
 	b.buf = append(b.buf, " Do Q"...)
 }
 
-// insertBytes 在内容流指定位置原地插入字节片段并平移后续span偏移
-// 入参: pos 插入偏移, data 待插入字节
-func (b *ContentBuilder) insertBytes(pos int, data []byte) {
-	n := len(data)
-	if n == 0 {
-		return
-	}
-	oldLen := len(b.buf)
-	b.buf = append(b.buf, data...)
-	copy(b.buf[pos+n:], b.buf[pos:oldLen])
-	copy(b.buf[pos:pos+n], data)
-	for i := range b.spanStarts {
-		if b.spanStarts[i] > pos {
-			b.spanStarts[i] += n
-		}
-	}
-}
-
-// injectTextRenderMode 在指定区间内将顶层0 Tr替换为目标渲染模式并在顶层BT后注入，按需同步gs状态
-// 入参: start 区间起始偏移, mode 目标文本渲染模式编号, overrideGS 可选替换BT内ExtGState指令
-func (b *ContentBuilder) injectTextRenderMode(start int, mode int, overrideGS []byte) {
-	type bufEdit struct {
-		relStart int
-		relEnd   int
-		repl     []byte
-	}
-	segment := b.buf[start:]
-	var edits []bufEdit
-	trOp := []byte{' ', byte('0' + mode), ' ', 'T', 'r'}
-	parenDepth := 0
-	for i := 0; i < len(segment); i++ {
-		c := segment[i]
-		if parenDepth > 0 {
-			if c == '\\' {
-				i++
-			} else if c == '(' {
-				parenDepth++
-			} else if c == ')' {
-				parenDepth--
-			}
-			continue
-		}
-		if c == '(' {
-			parenDepth = 1
-			continue
-		}
-		if c == '0' && i+3 < len(segment) && segment[i+1] == ' ' && segment[i+2] == 'T' && segment[i+3] == 'r' {
-			prevOK := i == 0 || isPDFDelimiterOrSpace(segment[i-1])
-			nextOK := i+4 == len(segment) || isPDFDelimiterOrSpace(segment[i+4])
-			if prevOK && nextOK {
-				segment[i] = byte('0' + mode)
-				i += 3
-				continue
-			}
-		}
-		if c == 'B' && i+1 < len(segment) && segment[i+1] == 'T' {
-			prevOK := i == 0 || isPDFDelimiterOrSpace(segment[i-1])
-			nextOK := i+2 == len(segment) || isPDFDelimiterOrSpace(segment[i+2])
-			if prevOK && nextOK {
-				edits = append(edits, bufEdit{relStart: i + 2, relEnd: i + 2, repl: trOp})
-				i++
-				continue
-			}
-		}
-		if len(overrideGS) > 0 && c == '/' && i+6 < len(segment) && segment[i+1] == 'G' && segment[i+2] == 'S' {
-			prevOK := i == 0 || isPDFDelimiterOrSpace(segment[i-1])
-			if prevOK {
-				j := i + 3
-				for j < len(segment) && segment[j] >= '0' && segment[j] <= '9' {
-					j++
-				}
-				if j > i+3 && j < len(segment) && segment[j] == '_' {
-					u := j + 1
-					for u < len(segment) && segment[u] >= '0' && segment[u] <= '9' {
-						u++
-					}
-					if u > j+1 {
-						j = u
-					}
-				}
-				if j > i+3 && j+3 <= len(segment) && segment[j] == ' ' && segment[j+1] == 'g' && segment[j+2] == 's' {
-					end := j + 3
-					if end == len(segment) || isPDFDelimiterOrSpace(segment[end]) {
-						edits = append(edits, bufEdit{relStart: i, relEnd: end, repl: overrideGS})
-						i = end - 1
-					}
-				}
-			}
-		}
-	}
-	if len(edits) == 0 {
-		return
-	}
-	deltaTotal := 0
-	for _, e := range edits {
-		deltaTotal += len(e.repl) - (e.relEnd - e.relStart)
-	}
-	rebuilt := make([]byte, 0, len(segment)+deltaTotal)
-	pos := 0
-	for _, e := range edits {
-		rebuilt = append(rebuilt, segment[pos:e.relStart]...)
-		rebuilt = append(rebuilt, e.repl...)
-		pos = e.relEnd
-	}
-	rebuilt = append(rebuilt, segment[pos:]...)
-	b.buf = append(b.buf[:start], rebuilt...)
-	for i, off := range b.spanStarts {
-		if off <= start {
-			continue
-		}
-		shift := 0
-		for _, e := range edits {
-			if start+e.relStart <= off {
-				shift += len(e.repl) - (e.relEnd - e.relStart)
-			}
-		}
-		if shift != 0 {
-			b.spanStarts[i] = off + shift
-		}
-	}
-}
-
 // cloneState 复制当前图形状态快照
 // 返回: contentGState 状态副本
 func (b *ContentBuilder) cloneState() contentGState {
@@ -996,18 +909,6 @@ func (b *ContentBuilder) cloneState() contentGState {
 		st.dashes = slices.Clone(st.dashes)
 	}
 	return st
-}
-
-// restoreAfterQ 在q...Q隔离块闭合后恢复状态缓存，避免状态追踪漂移
-func (b *ContentBuilder) restoreAfterQ() {
-	if b.hasSavedState {
-		b.state = b.savedState
-		if len(b.state.dashes) > 0 {
-			b.state.dashes = slices.Clone(b.state.dashes)
-		}
-		return
-	}
-	b.state = unknownGState()
 }
 
 // addFont 登记内容流引用的字体资源
@@ -1049,6 +950,9 @@ func (b *ContentBuilder) addPattern(name pdfgo.Name, ref pdfgo.Reference) {
 // setAlpha 同步当前非描边与描边透明度图形状态
 // 入参: alpha 八位透明度值
 func (b *ContentBuilder) setAlpha(alpha uint8) {
+	if b.forcedTextGS {
+		return
+	}
 	if b.state.alphaValid && alpha == b.state.alpha {
 		return
 	}
@@ -1098,15 +1002,15 @@ func (b *ContentBuilder) setFill(fill gfxgo.Paint, m gfxgo.Matrix) {
 		b.buf = append(b.buf, " 0 g"...)
 	} else if c.R == c.G && c.R == c.B {
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.R, c.A))
 		b.buf = append(b.buf, " g"...)
 	} else {
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.R, c.A))
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.G, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.G, c.A))
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.B, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.B, c.A))
 		b.buf = append(b.buf, " rg"...)
 	}
 	b.setAlpha(c.A)
@@ -1138,15 +1042,15 @@ func (b *ContentBuilder) setStroke(stroke gfxgo.Paint, m gfxgo.Matrix) {
 		b.buf = append(b.buf, " 0 G"...)
 	} else if c.R == c.G && c.R == c.B {
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.R, c.A))
 		b.buf = append(b.buf, " G"...)
 	} else {
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.R, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.R, c.A))
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.G, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.G, c.A))
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, unpremultiplyChannel(c.B, c.A), 4)
+		b.buf = appendColorChannel(b.buf, unpremultiplyChannel(c.B, c.A))
 		b.buf = append(b.buf, " RG"...)
 	}
 	b.setAlpha(c.A)
@@ -1174,7 +1078,7 @@ func (b *ContentBuilder) setLineWidth(lineWidth float64) {
 		return
 	}
 	b.buf = append(b.buf, ' ')
-	b.buf = pdfgo.AppendNumber(b.buf, lineWidth, 4)
+	b.buf = appendCoord(b.buf, lineWidth)
 	b.buf = append(b.buf, " w"...)
 	b.state.lineWidth = lineWidth
 }
@@ -1345,9 +1249,9 @@ func (b *ContentBuilder) setTextPosition(m gfxgo.Matrix) {
 	if inv, ok := b.state.textPos.Invert(); ok && sameLinear {
 		d := inv.TransformPoint(gfxgo.Pt(ap[4], ap[5]))
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, d.X, 4)
+		b.buf = appendCoord(b.buf, d.X)
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, d.Y, 4)
+		b.buf = appendCoord(b.buf, d.Y)
 		b.buf = append(b.buf, " Td"...)
 	} else {
 		b.appendMatrixOp(m, " Tm")
@@ -1501,17 +1405,17 @@ func (b *ContentBuilder) appendEscapedByte(c byte) {
 func (b *ContentBuilder) appendMatrixOp(m gfxgo.Matrix, op string) {
 	p := m.AffineParams()
 	b.buf = append(b.buf, ' ')
-	b.buf = pdfgo.AppendNumber(b.buf, p[0], 6)
+	b.buf = appendMatrixLinear(b.buf, p[0])
 	b.buf = append(b.buf, ' ')
-	b.buf = pdfgo.AppendNumber(b.buf, p[1], 6)
+	b.buf = appendMatrixLinear(b.buf, p[1])
 	b.buf = append(b.buf, ' ')
-	b.buf = pdfgo.AppendNumber(b.buf, p[2], 6)
+	b.buf = appendMatrixLinear(b.buf, p[2])
 	b.buf = append(b.buf, ' ')
-	b.buf = pdfgo.AppendNumber(b.buf, p[3], 6)
+	b.buf = appendMatrixLinear(b.buf, p[3])
 	b.buf = append(b.buf, ' ')
-	b.buf = pdfgo.AppendNumber(b.buf, p[4], 4)
+	b.buf = appendCoord(b.buf, p[4])
 	b.buf = append(b.buf, ' ')
-	b.buf = pdfgo.AppendNumber(b.buf, p[5], 4)
+	b.buf = appendCoord(b.buf, p[5])
 	b.buf = append(b.buf, op...)
 }
 
@@ -1532,13 +1436,13 @@ func (b *ContentBuilder) appendPathAndFill(path gfxgo.Path, m gfxgo.Matrix, even
 func (b *ContentBuilder) appendPath(path gfxgo.Path, m gfxgo.Matrix, stripTrailingClose, requireClosed bool) bool {
 	if rect, ok := transformedAxisRect(path, m, requireClosed); ok {
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, rect.Min.X, 4)
+		b.buf = appendCoord(b.buf, rect.Min.X)
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, rect.Min.Y, 4)
+		b.buf = appendCoord(b.buf, rect.Min.Y)
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, rect.Width(), 4)
+		b.buf = appendCoord(b.buf, rect.Width())
 		b.buf = append(b.buf, ' ')
-		b.buf = pdfgo.AppendNumber(b.buf, rect.Height(), 4)
+		b.buf = appendCoord(b.buf, rect.Height())
 		b.buf = append(b.buf, " re"...)
 		return false
 	}

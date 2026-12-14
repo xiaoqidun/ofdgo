@@ -371,7 +371,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	files := make(map[string]bool)
 	versions := make(map[string][]versionEditLink)
 	names := slices.Sorted(maps.Keys(structures))
-	for _, name := range slices.Sorted(maps.Keys(reader.fileNames)) {
+	for _, name := range slices.Sorted(maps.Keys(reader.ensureFileNames())) {
 		if !structures[name] && strings.HasSuffix(strings.ToLower(name), ".xml") {
 			names = append(names, name)
 		}
@@ -691,7 +691,7 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 		}
 	}
 	read := func(name string) ([]byte, error) { return reader.readFileViewContext(ctx, name) }
-	refs, resources, references, safe, err := scanEditorResourceFiles(ctx, reader, reader.files, nil, maps.Clone(reader.fileNames), retired, editorProgress(nil), true, nil)
+	refs, resources, references, safe, err := scanEditorResourceFiles(ctx, reader, reader.files, nil, maps.Clone(reader.ensureFileNames()), retired, editorProgress(nil), true, nil)
 	if err != nil {
 		return nil, false, err
 	}

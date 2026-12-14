@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/cipher"
 	"encoding/xml"
 	"fmt"
 	"hash/crc32"
@@ -28,6 +29,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // editorStagedFileThreshold 定义大图重压结果直写临时暂存文件以释放堆内存的字节门槛
@@ -37,6 +40,9 @@ const editorStagedFileThreshold = 1 << 20
 type editorStagedPage struct {
 	data     []byte
 	filePath string
+	key      []byte
+	nonce    [8]byte
+	block    cipher.Block
 	method   uint16
 	size     uint64
 	compSize uint64
@@ -56,9 +62,17 @@ type editorPageEncoding struct {
 	checksum uint32
 }
 
-// stagedFlateFileReader 包装落盘压缩文件的流式解压读取器并在关闭时释放文件描述符
-type stagedFlateFileReader struct {
+// stagedCTRFileReader 对SM4-CTR加密落盘的暂存文件提供流式解密读取并在关闭时释放文件描述符
+type stagedCTRFileReader struct {
 	file   *os.File
+	block  cipher.Block
+	nonce  [8]byte
+	offset int64
+}
+
+// stagedFlateFileReader 包装落盘压缩文件的流式解压读取器并在关闭时释放底层流
+type stagedFlateFileReader struct {
+	base   io.Closer
 	reader io.ReadCloser
 }
 
@@ -80,38 +94,40 @@ func (r *errReadCloser) Close() error {
 	return nil
 }
 
-// newEditorStagedFile 将重压后的大媒体资源直写临时暂存文件以释放堆内存
-// 入参: data 已编码资源字节, method ZIP存储方式
-// 返回: *editorStagedPage 暂存文件句柄, error 创建或写入错误
-func newEditorStagedFile(data []byte, method uint16) (*editorStagedPage, error) {
-	f, err := os.CreateTemp("", "ofdgo-stage-*.tmp")
-	if err != nil {
-		return nil, err
+// disallowPlaintextSpill 判断当前编辑会话或写出任务是否禁止任何明文临时文件落盘
+// 返回: bool 是否必须加密落盘
+func (e *Editor) disallowPlaintextSpill() bool {
+	if e == nil {
+		return false
 	}
-	name := f.Name()
-	checksum := crc32.ChecksumIEEE(data)
-	_, writeErr := f.Write(data)
-	closeErr := f.Close()
-	if writeErr != nil {
-		_ = os.Remove(name)
-		return nil, writeErr
+	if e.encryption != nil {
+		return true
 	}
-	if closeErr != nil {
-		_ = os.Remove(name)
-		return nil, closeErr
+	if e.output != nil && e.output.noPlaintextSpill {
+		return true
 	}
-	return &editorStagedPage{
-		filePath: name,
-		method:   method,
-		size:     uint64(len(data)),
-		compSize: uint64(len(data)),
-		checksum: checksum,
-	}, nil
+	return e.source != nil && e.source.reader != nil && e.source.reader.encryption != nil
 }
 
-// cleanup 释放落盘暂存的临时文件，可安全重复调用
+// newEditorStagedFile 将重压后的大媒体资源直写临时暂存文件以释放堆内存，敏感模式下以SM4-CTR密流落盘
+// 入参: data 已编码资源字节, method ZIP存储方式, encrypt 是否加密落盘
+// 返回: *editorStagedPage 暂存文件句柄, error 创建或写入错误
+func newEditorStagedFile(data []byte, method uint16, encrypt bool) (*editorStagedPage, error) {
+	return spillStagedBytes(data, method, uint64(len(data)), crc32.ChecksumIEEE(data), encrypt)
+}
+
+// cleanup 释放落盘暂存的临时文件并清零一次性密流密钥，可安全重复调用
 func (p *editorStagedPage) cleanup() {
-	if p == nil || p.filePath == "" {
+	if p == nil {
+		return
+	}
+	if len(p.key) > 0 {
+		clear(p.key)
+		p.key = nil
+	}
+	clear(p.nonce[:])
+	p.block = nil
+	if p.filePath == "" {
 		return
 	}
 	_ = os.Remove(p.filePath)
@@ -128,20 +144,54 @@ func cleanupStagedFiles(generated map[string]editorGeneratedReferences) {
 	}
 }
 
+// openRaw 按存储顺序打开落盘暂存文件的原始流，若为加密落盘则透明包装流式SM4-CTR解密读取器
+// 返回: io.ReadCloser 原始字节流, error 打开错误
+func (p *editorStagedPage) openRaw() (io.ReadCloser, error) {
+	f, err := os.Open(p.filePath)
+	if err != nil {
+		return nil, err
+	}
+	if p.block != nil {
+		return &stagedCTRFileReader{file: f, block: p.block, nonce: p.nonce}, nil
+	}
+	return f, nil
+}
+
 // open 流式读取暂存页面或落盘暂存文件，仅用于无法完整收集编码引用的分支
 // 返回: io.ReadCloser 原始字节流
 func (p *editorStagedPage) open() io.ReadCloser {
 	if p.filePath != "" {
-		f, err := os.Open(p.filePath)
+		raw, err := p.openRaw()
 		if err != nil {
 			return &errReadCloser{err: err}
 		}
 		if p.method == zip.Deflate {
-			return &stagedFlateFileReader{file: f, reader: flate.NewReader(f)}
+			return &stagedFlateFileReader{base: raw, reader: flate.NewReader(raw)}
 		}
-		return f
+		return raw
+	}
+	if p.method != zip.Deflate {
+		return io.NopCloser(bytes.NewReader(p.data))
 	}
 	return flate.NewReader(bytes.NewReader(p.data))
+}
+
+// Read 从加密落盘暂存文件按偏移流式解密读取字节
+// 入参: dst 目标缓冲
+// 返回: int 读取字节数, error 读取错误
+func (r *stagedCTRFileReader) Read(dst []byte) (int, error) {
+	n, err := r.file.Read(dst)
+	if n > 0 && r.block != nil {
+		xorSnapshotCTR(r.block, r.nonce, r.offset, dst[:n], dst[:n])
+		r.offset += int64(n)
+	}
+	return n, err
+}
+
+// Close 关闭底层暂存文件描述符
+// 返回: error 关闭错误
+func (r *stagedCTRFileReader) Close() error {
+	return r.file.Close()
 }
 
 // Read 从压缩文件流中读取解压数据
@@ -155,7 +205,7 @@ func (r *stagedFlateFileReader) Read(p []byte) (int, error) {
 // 返回: error 首个关闭错误
 func (r *stagedFlateFileReader) Close() error {
 	err1 := r.reader.Close()
-	err2 := r.file.Close()
+	err2 := r.base.Close()
 	if err1 != nil {
 		return err1
 	}
@@ -169,31 +219,36 @@ func (s *editorPageStager) release() {
 	}
 	if s.pooled {
 		releaseOutputDeflater(s.compressor)
+	} else {
+		releaseDefaultDeflater(s.compressor)
 	}
 	s.compressor = nil
 	s.pooled = false
 }
 
-// encode 边编码边压缩自产页面，同步收集引用及用字
+// encode 边编码边按写出模式压缩或直接存储自产页面，同步收集引用及用字
 // 入参: editor 保存快照, page 页面内容, references 本次引用扫描
-// 返回: *editorStagedPage 压缩页面, error 编码或取消错误
+// 返回: *editorStagedPage 暂存页面, error 编码或取消错误
 func (s *editorPageStager) encode(editor *Editor, page PageContent, references *editorReferenceScan) (*editorStagedPage, error) {
 	var data bytes.Buffer
-	if s.compressor == nil {
-		if editor.output != nil && editor.output.options.Mode != CompressionUnchanged {
-			s.compressor = acquireOutputDeflater(&data)
-			s.pooled = true
-		} else {
-			var err error
-			s.compressor, err = flate.NewWriter(&data, flate.DefaultCompression)
-			if err != nil {
-				return nil, err
-			}
-		}
+	storeOnly := editor.output != nil && editor.output.storeOnly
+	var target io.Writer
+	if storeOnly {
+		target = &data
 	} else {
-		s.compressor.Reset(&data)
+		if s.compressor == nil {
+			if editor.output != nil && editor.output.options.Mode != CompressionUnchanged {
+				s.compressor = acquireOutputDeflater(&data)
+				s.pooled = true
+			} else {
+				s.compressor = acquireDefaultDeflater(&data)
+			}
+		} else {
+			s.compressor.Reset(&data)
+		}
+		target = s.compressor
 	}
-	output := editorPageEncoding{writer: s.compressor}
+	output := editorPageEncoding{writer: target}
 	x := acquireOFDXML(&output, false)
 	defer releaseOFDXML(x)
 	x.references = references
@@ -204,13 +259,19 @@ func (s *editorPageStager) encode(editor *Editor, page PageContent, references *
 	if err := x.finish(); err != nil {
 		return nil, err
 	}
-	if err := s.compressor.Close(); err != nil {
-		return nil, err
+	if !storeOnly {
+		if err := s.compressor.Close(); err != nil {
+			return nil, err
+		}
 	}
 	if !x.checkContext() {
 		return nil, x.err
 	}
-	return &editorStagedPage{data: data.Bytes(), size: output.size, checksum: output.checksum}, nil
+	method := uint16(zip.Deflate)
+	if storeOnly {
+		method = zip.Store
+	}
+	return &editorStagedPage{data: data.Bytes(), method: method, size: output.size, compSize: uint64(data.Len()), checksum: output.checksum}, nil
 }
 
 // Write 写入页面字节并统计实际接收的部分
@@ -250,8 +311,88 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 	pageRefs := make([]Page, len(e.pages))
 	keptSource := make(map[string]bool, len(e.pages))
 	originalCount := 0
+	var preStaged []*editorStagedPage
+	var preScans []*editorReferenceScan
+	if stage && generated != nil && conversionWorkers(ctx) > 1 {
+		var batchIdx []int
+		var batchNames []string
+		var batchBounds []bool
+		for i, page := range e.pages {
+			if source.pages[page.ID] == nil && !e.sourcePagePreserved(page) {
+				batchIdx = append(batchIdx, i)
+				batchNames = append(batchNames, e.packageName(packagePagePath("", page.ID)))
+				batchBounds = append(batchBounds, len(source.structureObjects[editorResourceID(page.ID)]) != 0)
+			}
+		}
+		if len(batchIdx) >= ofdParallelPageMinCount {
+			preStaged = make([]*editorStagedPage, len(e.pages))
+			preScans = make([]*editorReferenceScan, len(e.pages))
+			workers := min(conversionWorkers(ctx), ofdParallelPageMaxWorkers, len(batchIdx))
+			storeOnly := e.output != nil && e.output.storeOnly
+			optimize := e.output != nil && e.output.options.Mode != CompressionUnchanged
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			jobs := make(chan int, workers*2)
+			var stagedBytes atomic.Int64
+			var errMu sync.Mutex
+			var firstErr error
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var deflater *flate.Writer
+					if !storeOnly {
+						if optimize {
+							deflater = acquireOutputDeflater(io.Discard)
+							defer releaseOutputDeflater(deflater)
+						} else {
+							deflater = acquireDefaultDeflater(io.Discard)
+							defer releaseDefaultDeflater(deflater)
+						}
+					}
+					var xmlBuf, compBuf bytes.Buffer
+					for pos := range jobs {
+						if runCtx.Err() != nil {
+							continue
+						}
+						pageIdx := batchIdx[pos]
+						data, scan, encErr := encodeParallelPage(runCtx, e, e.pages[pageIdx], batchNames[pos], false, true, batchBounds[pos], storeOnly, deflater, &xmlBuf, &compBuf, &stagedBytes)
+						if encErr != nil {
+							errMu.Lock()
+							if firstErr == nil {
+								firstErr = encErr
+								cancel()
+							}
+							errMu.Unlock()
+							continue
+						}
+						preStaged[pageIdx] = data
+						preScans[pageIdx] = scan
+					}
+				}()
+			}
+			for pos := range batchIdx {
+				if runCtx.Err() != nil {
+					break
+				}
+				jobs <- pos
+			}
+			close(jobs)
+			wg.Wait()
+			if firstErr != nil {
+				for _, staged := range preStaged {
+					staged.cleanup()
+				}
+				return nil, nil, nil, firstErr
+			}
+		}
+	}
 	for i, page := range e.pages {
 		if err := progress.report("pages", i, len(e.pages)); err != nil {
+			for j := i; j < len(preStaged); j++ {
+				preStaged[j].cleanup()
+			}
 			return nil, nil, nil, err
 		}
 		original := source.pages[page.ID]
@@ -264,6 +405,9 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 			}
 			data, err := e.sourcePageXML(i, original)
 			if err != nil {
+				for j := i; j < len(preStaged); j++ {
+					preStaged[j].cleanup()
+				}
 				return nil, nil, nil, err
 			}
 			if original.repaired || !bytes.Equal(data, original.data) {
@@ -274,15 +418,29 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 			bound := len(source.structureObjects[editorResourceID(page.ID)]) != 0
 			var scan *editorReferenceScan
 			if generated != nil {
-				scan = &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, name: name, safe: true}
-				if bound {
-					scan.graphicIDs = make(map[string]bool)
+				if preScans != nil && preScans[i] != nil {
+					scan = preScans[i]
+				} else {
+					scan = &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, name: name, safe: true}
+					if bound {
+						scan.graphicIDs = make(map[string]bool)
+					}
 				}
 			}
 			if stage && generated != nil && !e.sourcePagePreserved(page) {
-				data, err := stager.encode(e, page, scan)
-				if err != nil {
-					return nil, nil, nil, err
+				var data *editorStagedPage
+				var err error
+				if preStaged != nil && preStaged[i] != nil {
+					data = preStaged[i]
+					preStaged[i] = nil
+				} else {
+					data, err = stager.encode(e, page, scan)
+					if err != nil {
+						for j := i; j < len(preStaged); j++ {
+							preStaged[j].cleanup()
+						}
+						return nil, nil, nil, err
+					}
 				}
 				parts[name] = nil
 				known := editorGeneratedReferences{staged: data}
@@ -295,7 +453,11 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 					input := imageInput{ReadCloser: data.open(), ctx: ctx}
 					parts[name], err = io.ReadAll(input)
 					input.Close()
+					data.cleanup()
 					if err != nil {
+						for j := i + 1; j < len(preStaged); j++ {
+							preStaged[j].cleanup()
+						}
 						return nil, nil, nil, err
 					}
 					generated[name] = editorGeneratedReferences{data: parts[name], refs: known.refs, objects: known.objects}
@@ -303,6 +465,9 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 			} else {
 				data, err := e.sourcePageData(page, scan)
 				if err != nil {
+					for j := i; j < len(preStaged); j++ {
+						preStaged[j].cleanup()
+					}
 					return nil, nil, nil, err
 				}
 				parts[name] = data
@@ -336,9 +501,10 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 	resourceFiles := slices.Sorted(maps.Keys(usedFiles))
 	var pendingFonts []editorResource
 	hasContentChanges := e.hasPageOrContentChanges()
+	readerFileNames := reader.ensureFileNames()
 	isProtectedUpgrade := readerProtectedChecker(ctx, reader)
 	for _, resource := range fonts {
-		if resource.name == "" || !reader.fileNames[resource.name] {
+		if resource.name == "" || !readerFileNames[resource.name] {
 			pendingFonts = append(pendingFonts, resource)
 		} else if !resource.upgradedSource && len(resource.data) != 0 && resource.drawSource == editorSessionNewFontMark {
 			parts[resource.name] = resource.data
@@ -346,7 +512,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 	}
 	if hasContentChanges {
 		for _, resource := range e.resources {
-			if !resource.upgradedSource || resource.font == nil || resource.font.FontFile == "" || len(resource.data) == 0 || !reader.fileNames[resource.name] || parts[resource.name] != nil {
+			if !resource.upgradedSource || resource.font == nil || resource.font.FontFile == "" || len(resource.data) == 0 || !readerFileNames[resource.name] || parts[resource.name] != nil {
 				continue
 			}
 			isProtected, protErr := isProtectedUpgrade(resource.name)
@@ -1631,6 +1797,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	if _, err := reader.docContext(ctx); err != nil {
 		return nil, nil, err
 	}
+	reader.ensureFileNames()
 	for name, header := range e.source.reader.pageHeaderCache {
 		if _, changed := parts[name]; !changed {
 			reader.pageHeaderCache[name] = header
@@ -1649,9 +1816,6 @@ func (e *Editor) writeStagedPage(archive *zip.Writer, header zip.FileHeader, pag
 		}
 	}
 	method := page.method
-	if method == 0 && page.filePath == "" {
-		method = zip.Deflate
-	}
 	compSize := page.compSize
 	if compSize == 0 {
 		compSize = uint64(len(page.data))
@@ -1662,7 +1826,7 @@ func (e *Editor) writeStagedPage(archive *zip.Writer, header zip.FileHeader, pag
 		return err
 	}
 	if page.filePath != "" {
-		f, openErr := os.Open(page.filePath)
+		raw, openErr := page.openRaw()
 		if openErr != nil {
 			return openErr
 		}
@@ -1671,8 +1835,8 @@ func (e *Editor) writeStagedPage(archive *zip.Writer, header zip.FileHeader, pag
 			ctx = e.output.ctx
 		}
 		buf := make([]byte, 64<<10)
-		_, copyErr := io.CopyBuffer(entry, imageInput{ReadCloser: f, ctx: ctx}, buf)
-		closeErr := f.Close()
+		_, copyErr := io.CopyBuffer(entry, imageInput{ReadCloser: raw, ctx: ctx}, buf)
+		closeErr := raw.Close()
 		if copyErr != nil {
 			return copyErr
 		}

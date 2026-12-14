@@ -186,7 +186,7 @@ func cloneEditorReader(reader *Reader) *Reader {
 	next.doc = &doc
 	next.files = maps.Clone(reader.files)
 	next.pageReady = maps.Clone(reader.pageReady)
-	next.fileNames = maps.Clone(reader.fileNames)
+	next.fileNames = maps.Clone(reader.ensureFileNames())
 	return &next
 }
 
@@ -1418,7 +1418,7 @@ func (e *Editor) repairSourceObjectIDs(ctx context.Context, data []byte, root *e
 // 返回: error 引用歧义或读取错误
 func (e *Editor) checkDuplicateObjectReferences(ctx context.Context, duplicates map[string]bool) error {
 	reader := e.source.reader
-	for name := range reader.fileNames {
+	for name := range reader.ensureFileNames() {
 		if !strings.EqualFold(path.Ext(name), ".xml") {
 			continue
 		}

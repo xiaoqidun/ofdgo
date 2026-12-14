@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/pdfgo"
@@ -61,12 +62,13 @@ type FontEntry struct {
 	Vertical     bool
 	StandardName string
 	mu           sync.Mutex
+	fastMap      [256]atomic.Uint32
 	subset       *glyphSubsetter
 }
 
 // FontRegistry 管理文档级PDF字体对象去重、并发字形收集与并行子集写出
 type FontRegistry struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	allocRef func() pdfgo.Reference
 	entries  map[fontRegistryKey]*FontEntry
 	order    []*FontEntry
@@ -948,9 +950,18 @@ func standardPDFFontName(src *FontSource) string {
 // 入参: gid 源字体字形编号
 // 返回: uint16 子集字形编号
 func (e *FontEntry) MapGlyph(gid uint16) uint16 {
+	if gid < 256 {
+		if v := e.fastMap[gid].Load(); v != 0 {
+			return uint16(v - 1)
+		}
+	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.subset.get(gid)
+	cid := e.subset.get(gid)
+	e.mu.Unlock()
+	if gid < 256 {
+		e.fastMap[gid].Store(uint32(cid) + 1)
+	}
+	return cid
 }
 
 // Register 线程安全地获取或注册字体对应的PDF资源名、间接引用与字形映射项
@@ -962,6 +973,12 @@ func (r *FontRegistry) Register(font *FontSource, vertical bool) (pdfgo.Name, pd
 	if font != nil && std == "" {
 		key.digest = font.Digest
 	}
+	r.mu.RLock()
+	if entry, ok := r.entries[key]; ok {
+		r.mu.RUnlock()
+		return entry.Name, entry.Ref, entry
+	}
+	r.mu.RUnlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if entry, ok := r.entries[key]; ok {

@@ -59,12 +59,11 @@ type PositionedText struct {
 	Matrix Matrix
 }
 
-// glyphOutlineKey 区分字体、字形、毫米字号与伪粗体状态
+// glyphOutlineKey 按字体、字形编号与伪粗体状态区分单位EM空间字形轮廓
 type glyphOutlineKey struct {
 	digest [32]byte
 	font   *PreparedFont
 	glyph  uint16
-	size   float64
 	bold   bool
 }
 
@@ -132,21 +131,14 @@ func asSFNTFontMetrics(metrics FontMetrics) (sfntFontMetrics, bool) {
 	return sfntFontMetrics{}, false
 }
 
-// directGlyphFontID 根据字体SHA-256摘要、字号与伪粗体状态生成稳定的非零字形缓存字体编号
-// 入参: digest 字体数据SHA-256摘要, size 毫米字号, bold 是否伪粗体
+// directGlyphFontID 根据字体SHA-256摘要与伪粗体状态生成稳定的非零字形缓存字体编号
+// 入参: digest 字体数据SHA-256摘要, bold 是否伪粗体
 // 返回: uint64 字体缓存编号, uint32 字形标志位
-func directGlyphFontID(digest [32]byte, size float64, bold bool) (uint64, uint32) {
+func directGlyphFontID(digest [32]byte, bold bool) (uint64, uint32) {
 	id := binary.LittleEndian.Uint64(digest[0:8]) ^ binary.LittleEndian.Uint64(digest[8:16]) ^ binary.LittleEndian.Uint64(digest[16:24]) ^ binary.LittleEndian.Uint64(digest[24:32])
 	var flags uint32
 	if bold {
 		flags = 1
-		bits := math.Float64bits(size)
-		bits ^= bits >> 30
-		bits *= 0xbf58476d1ce4e5b9
-		bits ^= bits >> 27
-		bits *= 0x94d049bb133111eb
-		bits ^= bits >> 31
-		id ^= bits
 	}
 	if id == 0 {
 		id = 1
@@ -188,29 +180,25 @@ func preparedFontItalic(prepared *PreparedFont, metrics FontMetrics) bool {
 	return sfntTablesItalic(tables)
 }
 
-// directGlyphOutlineFunc 构造不捕获Renderer的线程安全字形局部轮廓回调供gfxgo字形缓存按需调用
-// 入参: sfnt 内置SFNT字体度量, digest 字体摘要, outlineSize 提取字号, bold 是否伪粗体, outlines 共享字形轮廓缓存
-// 返回: gfxgo.GlyphOutlineFunc 局部轮廓回调
-func directGlyphOutlineFunc(sfnt sfntFontMetrics, digest [32]byte, outlineSize float64, bold bool, outlines *renderCache[glyphOutlineKey, GeometryPath]) gfxgo.GlyphOutlineFunc {
+// directGlyphOutlineFunc 构造不捕获Renderer的线程安全EM空间字形轮廓回调供gfxgo字形缓存零拷贝复用
+// 入参: sfnt 内置SFNT字体度量, digest 字体摘要, bold 是否伪粗体, outlines 共享分片字形轮廓缓存
+// 返回: gfxgo.GlyphOutlineFunc 局部EM轮廓回调
+func directGlyphOutlineFunc(sfnt sfntFontMetrics, digest [32]byte, bold bool, outlines *shardedGlyphOutlineCache) gfxgo.GlyphOutlineFunc {
 	return func(gid uint32) (gfxgo.Path, bool) {
 		if gid > math.MaxUint16 {
 			return gfxgo.Path{}, false
 		}
 		g16 := uint16(gid)
-		key := glyphOutlineKey{digest: digest, glyph: g16, size: outlineSize, bold: bold}
+		key := glyphOutlineKey{digest: digest, glyph: g16, bold: bold}
 		if outlines != nil {
-			if cached, ok := outlines.get(key); ok {
-				if len(cached) == 0 {
-					return gfxgo.Path{}, false
-				}
-				p, err := geometryPathToGfxPath(nil, geometryClose(cached))
-				return p, err == nil && !p.Empty()
+			if entry, ok := outlines.getEntry(key); ok {
+				return entry.gfxOutline()
 			}
 		}
 		var path GeometryPath
 		var err error
 		if bold {
-			baseKey := glyphOutlineKey{digest: digest, glyph: g16, size: outlineSize}
+			baseKey := glyphOutlineKey{digest: digest, glyph: g16}
 			hasBase := false
 			if outlines != nil {
 				if base, ok := outlines.get(baseKey); ok {
@@ -219,7 +207,7 @@ func directGlyphOutlineFunc(sfnt sfntFontMetrics, digest [32]byte, outlineSize f
 				}
 			}
 			if !hasBase {
-				path, err = sfnt.GlyphOutline(g16, outlineSize)
+				path, err = sfnt.GlyphOutline(g16, 1.0)
 				if err != nil {
 					return gfxgo.Path{}, false
 				}
@@ -228,19 +216,20 @@ func directGlyphOutlineFunc(sfnt sfntFontMetrics, digest [32]byte, outlineSize f
 				}
 			}
 			if len(path) > 0 {
-				path, err = gfxBoldGlyphPath(path, outlineSize*0.04)
+				path, err = gfxBoldGlyphPath(path, 0.04)
 				if err != nil {
 					return gfxgo.Path{}, false
 				}
 			}
 		} else {
-			path, err = sfnt.GlyphOutline(g16, outlineSize)
+			path, err = sfnt.GlyphOutline(g16, 1.0)
 			if err != nil {
 				return gfxgo.Path{}, false
 			}
 		}
 		if outlines != nil {
-			outlines.put(key, path, len(path)*96+128)
+			entry := outlines.put(key, path, len(path)*96+128)
+			return entry.gfxOutline()
 		}
 		if len(path) == 0 {
 			return gfxgo.Path{}, false
@@ -357,12 +346,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	if italic {
 		glyphMat = glyphMat.Multiply(Matrix{a: 1, c: -0.3, d: 1})
 	}
-	outlineSize := 1.0
 	fontMat := gfxgo.Affine(glyphMat.a*size, glyphMat.b*size, glyphMat.c*size, glyphMat.d*size, 0, 0)
-	if bold {
-		outlineSize = size
-		fontMat = gfxgo.Affine(glyphMat.a, glyphMat.b, glyphMat.c, glyphMat.d, 0, 0)
-	}
 	if !finite(fontMat[0]) || !finite(fontMat[1]) || !finite(fontMat[3]) || !finite(fontMat[4]) {
 		return directGlyphRun{}, false, nil
 	}
@@ -544,7 +528,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 		W: size * 3.5,
 		H: (asc + desc) * 1.5,
 	})
-	fontID, flags := directGlyphFontID(prepared.digest, size, bold)
+	fontID, flags := directGlyphFontID(prepared.digest, bold)
 	bounds := gfxgo.Rect{
 		Min: gfxgo.Pt(minX+padBox.X, minY+padBox.Y),
 		Max: gfxgo.Pt(maxX+padBox.X+padBox.W, maxY+padBox.Y+padBox.H),
@@ -563,7 +547,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 			Rule:       gfxgo.FillNonZero,
 			Flags:      flags,
 			Bounds:     bounds,
-			Outline:    directGlyphOutlineFunc(sfnt, prepared.digest, outlineSize, bold, r.glyphOutlines),
+			Outline:    directGlyphOutlineFunc(sfnt, prepared.digest, bold, r.glyphOutlines),
 		},
 		clip:    resultClip,
 		textRun: textRun,
@@ -1064,7 +1048,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		}
 		var paths []GeometryPath
 		if !lazyOutlines {
-			paths, err = r.preparedOutlines(prepared, metrics, ids, size)
+			paths, err = r.preparedOutlinesEM(prepared, metrics, ids, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -1083,6 +1067,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				}
 			}
 		}
+		emLinear := glyphMat.Multiply(Matrix{a: size, d: size})
 		positioner := NewTextPositioner(code, object.ReadDirection)
 		for i, gid := range ids {
 			if i%64 == 0 && r.pageContext != nil {
@@ -1130,30 +1115,27 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				continue
 			}
 			path := paths[i]
+			pathScaled := false
 			if bold && len(path) > 0 {
 				if isDefaultGeom {
-					boldKey := glyphOutlineKey{digest: prepared.digest, glyph: gid, size: size, bold: true}
-					if boldKey.digest == ([32]byte{}) {
-						boldKey.font = prepared
-					}
-					if cached, ok := r.glyphOutlines.get(boldKey); ok {
-						path = cached
-					} else {
-						path, err = gfxBoldGlyphPath(path, size*0.04)
-						if err != nil {
-							return nil, err
-						}
-						r.glyphOutlines.put(boldKey, path, len(path)*96+128)
+					path, err = r.preparedBoldOutlineEM(prepared, gid, path)
+					if err != nil {
+						return nil, err
 					}
 				} else {
-					outline, err := geometry.Stroke(path, StrokeOptions{Width: size * 0.04, Join: "Round", Cap: "Round"})
+					sizedPath, err := geometry.Transform(path, Matrix{a: size, d: size})
 					if err != nil {
 						return nil, err
 					}
-					path, err = geometry.Combine(path, outline, GeometryUnion)
+					outline, err := geometry.Stroke(sizedPath, StrokeOptions{Width: size * 0.04, Join: "Round", Cap: "Round"})
 					if err != nil {
 						return nil, err
 					}
+					path, err = geometry.Combine(sizedPath, outline, GeometryUnion)
+					if err != nil {
+						return nil, err
+					}
+					pathScaled = true
 				}
 			}
 			if italic && !inlineItalic {
@@ -1162,17 +1144,21 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 					return nil, err
 				}
 			}
+			placeTransform := Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d, e: x, f: y}
+			if pathScaled {
+				placeTransform = transform
+			}
 			if !needMetrics {
 				var placed GeometryPath
 				if segArena != nil && segOff+len(path) <= len(segArena) {
 					var ok bool
-					if placed, ok = transformGlyphInto(segArena[segOff:segOff+len(path)], path, transform); ok {
+					if placed, ok = transformGlyphInto(segArena[segOff:segOff+len(path)], path, placeTransform); ok {
 						segOff += len(path)
 					} else {
-						placed, err = geometry.Transform(path, transform)
+						placed, err = geometry.Transform(path, placeTransform)
 					}
 				} else {
-					placed, err = geometry.Transform(path, transform)
+					placed, err = geometry.Transform(path, placeTransform)
 				}
 				if err != nil {
 					return nil, err
@@ -1209,6 +1195,9 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 					shape, err = glyphBoundsProvider.GlyphBounds(gid, size)
 				} else {
 					shape, err = geometry.Bounds(path)
+					if err == nil && !pathScaled {
+						shape = Box{X: shape.X * size, Y: shape.Y * size, W: shape.W * size, H: shape.H * size}
+					}
 				}
 				if err != nil {
 					return nil, err
@@ -1225,7 +1214,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 							return nil, err
 						}
 					} else {
-						placed, err = geometry.Transform(path, transform)
+						placed, err = geometry.Transform(path, placeTransform)
 						if err != nil {
 							return nil, err
 						}
@@ -1238,13 +1227,13 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 			} else {
 				if segArena != nil && segOff+len(path) <= len(segArena) {
 					var ok bool
-					if placed, ok = transformGlyphInto(segArena[segOff:segOff+len(path)], path, transform); ok {
+					if placed, ok = transformGlyphInto(segArena[segOff:segOff+len(path)], path, placeTransform); ok {
 						segOff += len(path)
 					} else {
-						placed, err = geometry.Transform(path, transform)
+						placed, err = geometry.Transform(path, placeTransform)
 					}
 				} else {
-					placed, err = geometry.Transform(path, transform)
+					placed, err = geometry.Transform(path, placeTransform)
 				}
 				if err != nil {
 					return nil, err
@@ -1317,16 +1306,16 @@ func (r *Renderer) preparedMetrics(prepared *PreparedFont) (FontMetrics, error) 
 	}
 	key := prepared.digest
 	return r.fontMetrics.load(r.pageContext, key, func() (FontMetrics, int, error) {
-		metrics, err := r.backends.Fonts.OpenFont(prepared.Data)
+		metrics, err := openFontWithDigest(r.backends.Fonts, prepared.Data, key, true)
 		return metrics, len(prepared.Data) + 512, err
 	})
 }
 
-// preparedOutlineSingle 按单字形编号查缓存并按需懒加载轮廓，供纯度量模式在非轴对齐或跨边裁剪时使用
-// 入参: prepared 字体, metrics 度量, gid 字形编号, size 毫米字号
-// 返回: GeometryPath 只读轮廓, error 能力或解析错误
-func (r *Renderer) preparedOutlineSingle(prepared *PreparedFont, metrics FontMetrics, gid uint16, size float64) (GeometryPath, error) {
-	key := glyphOutlineKey{digest: prepared.digest, glyph: gid, size: size}
+// preparedOutlineEMSingle 按单字形编号查分片缓存并按需懒加载单位EM空间轮廓
+// 入参: prepared 字体, metrics 度量, gid 字形编号
+// 返回: GeometryPath 只读EM轮廓, error 能力或解析错误
+func (r *Renderer) preparedOutlineEMSingle(prepared *PreparedFont, metrics FontMetrics, gid uint16) (GeometryPath, error) {
+	key := glyphOutlineKey{digest: prepared.digest, glyph: gid}
 	if key.digest == ([32]byte{}) {
 		key.font = prepared
 	}
@@ -1336,10 +1325,10 @@ func (r *Renderer) preparedOutlineSingle(prepared *PreparedFont, metrics FontMet
 	var path GeometryPath
 	var err error
 	if provider, ok := metrics.(FontOutlines); ok {
-		path, err = provider.GlyphOutline(gid, size)
+		path, err = provider.GlyphOutline(gid, 1.0)
 	} else if batch, ok := metrics.(FontOutlineBatch); ok {
 		var paths []GeometryPath
-		paths, err = batch.GlyphOutlines([]uint16{gid}, size)
+		paths, err = batch.GlyphOutlines([]uint16{gid}, 1.0)
 		if err == nil && len(paths) != 1 {
 			return nil, fmt.Errorf("font outline batch returned %d paths for 1 glyph", len(paths))
 		}
@@ -1354,6 +1343,28 @@ func (r *Renderer) preparedOutlineSingle(prepared *PreparedFont, metrics FontMet
 	}
 	r.glyphOutlines.put(key, path, len(path)*96+128)
 	return path, nil
+}
+
+// preparedBoldOutlineEM 从64分片缓存获取或按EM单位生成伪粗体字形轮廓
+// 入参: prepared 字体, gid 字形编号, emPath 常规单位EM轮廓
+// 返回: GeometryPath 伪粗体单位EM轮廓, error 几何错误
+func (r *Renderer) preparedBoldOutlineEM(prepared *PreparedFont, gid uint16, emPath GeometryPath) (GeometryPath, error) {
+	if len(emPath) == 0 {
+		return nil, nil
+	}
+	boldKey := glyphOutlineKey{digest: prepared.digest, glyph: gid, bold: true}
+	if boldKey.digest == ([32]byte{}) {
+		boldKey.font = prepared
+	}
+	if cached, ok := r.glyphOutlines.get(boldKey); ok {
+		return cached, nil
+	}
+	boldPath, err := gfxBoldGlyphPath(emPath, 0.04)
+	if err != nil {
+		return nil, err
+	}
+	r.glyphOutlines.put(boldKey, boldPath, len(boldPath)*96+128)
+	return boldPath, nil
 }
 
 // transformAndMeasureGlyphBox 复用暂存切片变换字形轮廓并按需计算裁剪后的精确边界
@@ -1377,10 +1388,10 @@ func transformAndMeasureGlyphBox(geometry GeometryBackend, path GeometryPath, tr
 	return placed.Bounds()
 }
 
-// resolveClippedGlyphBox 计算字形在裁剪与仿射变换下的精确边界，轴对齐且全在矩形裁剪内时跳过轮廓并在需要时惰性加载
-// 入参: geometry 几何后端, prepared 已准备字体, metrics 字体度量, gid 字形编号, size 毫米字号, path 已有轮廓或nil触发惰性加载, shape 未变换字形边界, transform 目标变换矩阵, clip 可选裁剪路径, clipIsRect 裁剪是否为矩形, clipRect 矩形裁剪框, scratch 复用段切片指针
+// resolveClippedGlyphBox 计算字形在裁剪与仿射变换下的精确边界，轴对齐且全在矩形裁剪内时跳过轮廓并在需要时惰性加载EM轮廓
+// 入参: geometry 几何后端, prepared 已准备字体, metrics 字体度量, gid 字形编号, size 毫米字号, emPath 已有EM轮廓或nil触发惰性加载, shape 未变换字形边界, transform 目标变换矩阵, clip 可选裁剪路径, clipIsRect 裁剪是否为矩形, clipRect 矩形裁剪框, scratch 复用段切片指针
 // 返回: Box 最终字形边界, error 轮廓加载、变换或裁剪错误
-func (r *Renderer) resolveClippedGlyphBox(geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, gid uint16, size float64, path GeometryPath, shape Box, transform Matrix, clip *GeometryPath, clipIsRect bool, clipRect Box, scratch *[]GeometrySegment) (Box, error) {
+func (r *Renderer) resolveClippedGlyphBox(geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, gid uint16, size float64, emPath GeometryPath, shape Box, transform Matrix, clip *GeometryPath, clipIsRect bool, clipRect Box, scratch *[]GeometrySegment) (Box, error) {
 	tbox := transform.TransformBox(shape)
 	if clipIsRect && (tbox.X+tbox.W <= clipRect.X || tbox.X >= clipRect.X+clipRect.W || tbox.Y+tbox.H <= clipRect.Y || tbox.Y >= clipRect.Y+clipRect.H) {
 		return Box{}, nil
@@ -1389,28 +1400,74 @@ func (r *Renderer) resolveClippedGlyphBox(geometry GeometryBackend, prepared *Pr
 	if insideClip && transform.b == 0 && transform.c == 0 {
 		return tbox, nil
 	}
-	if path == nil {
+	if emPath == nil {
 		var err error
-		path, err = r.preparedOutlineSingle(prepared, metrics, gid, size)
+		emPath, err = r.preparedOutlineEMSingle(prepared, metrics, gid)
 		if err != nil {
 			return Box{}, err
 		}
 	}
-	if len(path) == 0 {
+	if len(emPath) == 0 {
 		return Box{}, nil
 	}
-	return transformAndMeasureGlyphBox(geometry, path, transform, clip, !insideClip, scratch)
+	return transformAndMeasureGlyphBox(geometry, emPath, transform.Multiply(Matrix{a: size, d: size}), clip, !insideClip, scratch)
 }
 
-// preparedOutlines 批量提取缓存未命中的字形，保留原始编号顺序，不触发塑形
+// preparedOutlines 按毫米字号提取字形轮廓，内部复用EM空间分片缓存并按字号缩放
 // 入参: prepared 字体, metrics 度量, glyphs 字形编号, size 毫米字号
 // 返回: []GeometryPath 同序只读轮廓, error 能力或解析错误
 func (r *Renderer) preparedOutlines(prepared *PreparedFont, metrics FontMetrics, glyphs []uint16, size float64) ([]GeometryPath, error) {
-	key := glyphOutlineKey{digest: prepared.digest, size: size}
+	emPaths, err := r.preparedOutlinesEM(prepared, metrics, glyphs, nil)
+	if err != nil {
+		return nil, err
+	}
+	if size == 1.0 {
+		return emPaths, nil
+	}
+	scaleMat := Matrix{a: size, d: size}
+	scaled := make([]GeometryPath, len(emPaths))
+	cache := make(map[uint16]GeometryPath, len(emPaths))
+	for i, gid := range glyphs {
+		if len(emPaths[i]) == 0 {
+			continue
+		}
+		if p, ok := cache[gid]; ok {
+			scaled[i] = p
+			continue
+		}
+		dst := make([]GeometrySegment, len(emPaths[i]))
+		p, ok := transformGlyphInto(dst, emPaths[i], scaleMat)
+		if !ok {
+			geometry, gErr := r.Geometry()
+			if gErr != nil {
+				return nil, gErr
+			}
+			p, gErr = geometry.Transform(emPaths[i], scaleMat)
+			if gErr != nil {
+				return nil, gErr
+			}
+		}
+		cache[gid] = p
+		scaled[i] = p
+	}
+	return scaled, nil
+}
+
+// preparedOutlinesEM 批量查询分片缓存并按需提取未命中的单位EM空间字形轮廓，支持复用输出切片
+// 入参: prepared 字体, metrics 度量, glyphs 字形编号, dst 可选复用结果切片
+// 返回: []GeometryPath 同序只读EM轮廓, error 能力或解析错误
+func (r *Renderer) preparedOutlinesEM(prepared *PreparedFont, metrics FontMetrics, glyphs []uint16, dst []GeometryPath) ([]GeometryPath, error) {
+	key := glyphOutlineKey{digest: prepared.digest}
 	if key.digest == ([32]byte{}) {
 		key.font = prepared
 	}
-	result := make([]GeometryPath, len(glyphs))
+	var result []GeometryPath
+	if cap(dst) >= len(glyphs) {
+		result = dst[:len(glyphs)]
+		clear(result)
+	} else {
+		result = make([]GeometryPath, len(glyphs))
+	}
 	var indices []int
 	var missing []uint16
 	var unique map[uint16]int
@@ -1446,7 +1503,7 @@ func (r *Renderer) preparedOutlines(prepared *PreparedFont, metrics FontMetrics,
 	var paths []GeometryPath
 	if batch, ok := metrics.(FontOutlineBatch); ok {
 		var err error
-		paths, err = batch.GlyphOutlines(missing, size)
+		paths, err = batch.GlyphOutlines(missing, 1.0)
 		if err != nil {
 			return nil, err
 		}
@@ -1466,7 +1523,7 @@ func (r *Renderer) preparedOutlines(prepared *PreparedFont, metrics FontMetrics,
 				}
 			}
 			var err error
-			paths[i], err = provider.GlyphOutline(glyph, size)
+			paths[i], err = provider.GlyphOutline(glyph, 1.0)
 			if err != nil {
 				return nil, err
 			}
@@ -1477,10 +1534,16 @@ func (r *Renderer) preparedOutlines(prepared *PreparedFont, metrics FontMetrics,
 			return nil, err
 		}
 	}
+	var batchBuf [16]glyphOutlineBatchItem
+	batchItems := batchBuf[:0]
+	if len(paths) > len(batchBuf) {
+		batchItems = make([]glyphOutlineBatchItem, 0, len(paths))
+	}
 	for i, path := range paths {
 		key.glyph = missing[i]
-		r.glyphOutlines.put(key, path, len(path)*96+128)
+		batchItems = append(batchItems, glyphOutlineBatchItem{key: key, path: path, cost: len(path)*96 + 128})
 	}
+	r.glyphOutlines.putBatch(batchItems)
 	for i, index := range indices {
 		if index >= 0 {
 			result[i] = paths[index]

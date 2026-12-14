@@ -16,8 +16,10 @@ const THUMB_CACHE_BYTES = 16 * 1024 * 1024;
 const DETACHED_DOM_LIMIT = 8;
 const DETACHED_DOM_TWO_PAGE_LIMIT = 16;
 const DETACHED_DOM_MAX_BYTES = 24 * 1024 * 1024;
+const DETACHED_DOM_MAX_NODES = 80000;
 const DETACHED_THUMB_LIMIT = 24;
 const FONT_RETAIN_BUFFER_LIMIT = 32;
+const MAX_CONCURRENT_FONTS = 6;
 const TEXT_WIDTH_CACHE_LIMIT = 4096;
 const RASTER_UPGRADE_DELAY = 160;
 const SLOW_PAGE_DELAY = 300;
@@ -27,6 +29,8 @@ const THUMB_SETTLE_DELAY = 80;
 const THUMB_AFTER_VIEWER_SETTLE_DELAY = 30;
 const REVEAL_THUMB_DEBOUNCE = 100;
 const RELATIVE_SCROLL_SETTLE_DELAY = 150;
+const IMAGE_DECODE_TIMEOUT = 120;
+const SCALE_COMMIT_DELAY = 100;
 const TEXT_HYDRATE_FRAME_BUDGET = 4;
 const THUMB_PRESENT_FRAME_BUDGET = 2.5;
 const PAGE_LAYOUT_GAP = 16;
@@ -45,7 +49,18 @@ const SVG_SAFE_GEOM_ATTRS = new Set([
 	"rx", "ry", "cx", "cy", "r", "x1", "y1", "x2", "y2", "points",
 	"vector-effect", "paint-order", "shape-rendering", "data-ofd-object", "data-ofd-child",
 ]);
-const SVG_DANGEROUS_STYLE = /javascript\s*:|vbscript\s*:|expression\s*\(|behavior\s*:|-moz-binding|@import|url\s*\(\s*['"]?\s*(?!#)/i;
+const SVG_DANGEROUS_STYLE = /\\|javascript\s*:|vbscript\s*:|expression\s*\(|behavior\s*:|-moz-binding|@import|url\s*\(\s*['"]?\s*(?!#)/i;
+const SVG_FAST_BLOCK_RE = /<(?:[a-z0-9_-]+:)?(?:script|style|foreignobject|iframe|object|embed|applet|frame|frameset|meta|link|base|animate|set|animatemotion|animatetransform|handler|listener|title|desc)(?=[\s\/>]|$)|(?:^|[^a-z0-9_-])on[a-z0-9_-]*\s*=|(?:^|[^a-z0-9_-])(?:[a-z0-9_-]+:)?(?:src|action|formaction|poster|data|codebase)\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|expression\s*\(|behavior\s*:|-moz-binding|@import|<!|<\?/i;
+const SVG_HREF_TEST_RE = /href\s*=/i;
+const SVG_HREF_COUNT_RE = /href\s*=/gi;
+const SVG_HREF_ATTR_RE = /\s(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const SVG_STYLE_TEST_RE = /(?:^|[^a-z0-9_-])style\s*=/i;
+const SVG_STYLE_COUNT_RE = /(?:^|[^a-z0-9_-])style\s*=/gi;
+const SVG_STYLE_ATTR_RE = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const SVG_URL_TEST_RE = /url\s*\(/i;
+const SVG_URL_FUNC_RE = /url\s*\(/gi;
+const SVG_SAFE_LOCAL_URL_FUNC_RE = /url\s*\(\s*(?:"#[a-zA-Z0-9_.:-]+"|'#[a-zA-Z0-9_.:-]+'|#[a-zA-Z0-9_.:-]+)\s*\)/iy;
+const SVG_TEXT_OR_FONT_RE = /<text(?=[\s>])|@font-face/i;
 const svgFontBytes = new WeakMap();
 const fontLoadControllers = new WeakMap();
 const docSparseSizes = new WeakMap();
@@ -118,6 +133,9 @@ function getRuntimeState(state) {
 			fontUnrefGen: new Map(),
 			textHydrateQueue: new Map(),
 			textHydrateFrame: 0,
+			textIdleTimer: 0,
+			textIdleCallback: 0,
+			textIdlePages: new Set(),
 			textInFlight: new Map(),
 			thumbPresentQueue: new Map(),
 			thumbPresentFrame: 0,
@@ -125,10 +143,45 @@ function getRuntimeState(state) {
 			sizeRelayoutFrame: 0,
 			sizeRelayoutPending: false,
 			scrollbarDrag: false,
+			trimTimer: 0,
+			trimIdle: 0,
+			zoomSession: null,
+			pendingScale: null,
+			lastHoverX: -1,
+			lastHoverY: -1,
+			computedFitGap: null,
 		};
 		stateRuntime.set(state, rt);
 	}
 	return rt;
+}
+
+function revokeThumbNode(node) {
+	if (node?._blobUrl) {
+		URL.revokeObjectURL(node._blobUrl);
+		node._blobUrl = "";
+	}
+}
+
+function deleteDetachedThumb(detached, index) {
+	const entry = detached?.get(index);
+	if (!entry) return;
+	detached.delete(index);
+	revokeThumbNode(entry.svg);
+}
+
+function clearDetachedThumbs(state) {
+	const detached = stateDetachedThumbs.get(state);
+	if (!detached) return;
+	for (const entry of detached.values()) revokeThumbNode(entry.svg);
+	detached.clear();
+}
+
+function releaseDeferredPagePayloads(page) {
+	if (!nativeHost || !page) return;
+	if (page.textUrl || page.annotationsUrl || page.objectsUrl) {
+		nativeHost.release(page, { temporaryOnly: true }).catch(() => {});
+	}
 }
 
 function touchRetainedFont(rt, name) {
@@ -212,6 +265,70 @@ function rewriteSVGPrefix(markup, fromPrefix, toPrefix) {
 	return cursor === 0 ? markup : out + markup.slice(cursor);
 }
 
+function isSVGMarkupSafeFast(markup) {
+	if (!markup || typeof markup !== "string") return false;
+	if (SVG_FAST_BLOCK_RE.test(markup)) return false;
+	if (SVG_URL_TEST_RE.test(markup)) {
+		SVG_URL_FUNC_RE.lastIndex = 0;
+		let match;
+		let urlCount = 0;
+		while ((match = SVG_URL_FUNC_RE.exec(markup)) !== null) {
+			urlCount++;
+			SVG_SAFE_LOCAL_URL_FUNC_RE.lastIndex = match.index;
+			if (!SVG_SAFE_LOCAL_URL_FUNC_RE.test(markup)) return false;
+		}
+		if (urlCount === 0) return false;
+	}
+	if (SVG_HREF_TEST_RE.test(markup)) {
+		SVG_HREF_COUNT_RE.lastIndex = 0;
+		let expectedCount = 0;
+		while (SVG_HREF_COUNT_RE.exec(markup) !== null) expectedCount++;
+		SVG_HREF_ATTR_RE.lastIndex = 0;
+		let matchedCount = 0;
+		let match;
+		while ((match = SVG_HREF_ATTR_RE.exec(markup)) !== null) {
+			matchedCount++;
+			const value = match[1] ?? match[2] ?? "";
+			if (value.includes("&") || value.includes("\\") || !safeSVGURL(value)) return false;
+		}
+		if (matchedCount === 0 || matchedCount !== expectedCount) return false;
+	}
+	if (SVG_STYLE_TEST_RE.test(markup)) {
+		SVG_STYLE_COUNT_RE.lastIndex = 0;
+		let expectedCount = 0;
+		while (SVG_STYLE_COUNT_RE.exec(markup) !== null) expectedCount++;
+		SVG_STYLE_ATTR_RE.lastIndex = 0;
+		let matchedCount = 0;
+		let match;
+		while ((match = SVG_STYLE_ATTR_RE.exec(markup)) !== null) {
+			matchedCount++;
+			const value = match[1] ?? match[2] ?? "";
+			if (value.includes("&") || value.includes("\\") || SVG_DANGEROUS_STYLE.test(value)) return false;
+		}
+		if (matchedCount === 0 || matchedCount !== expectedCount) return false;
+	}
+	return true;
+}
+
+function canRenderThumbAsBlob(svgText, page) {
+	if (!svgText || page?.fonts?.length || page?.imageNames?.length) return false;
+	if (svgText.includes("ofdgo-image-") || svgText.includes("ofdgo-font-") || svgText.includes("/__native/") || svgText.includes("blob:")) return false;
+	if (SVG_TEXT_OR_FONT_RE.test(svgText)) return false;
+	return isSVGMarkupSafeFast(svgText);
+}
+
+function ensureStandaloneSVGMarkup(svgText) {
+	const start = svgText.search(/<svg(?=[\s>])/i);
+	if (start < 0) return svgText;
+	const end = svgText.indexOf(">", start);
+	if (end < 0) return svgText;
+	const head = svgText.slice(start, end);
+	let inject = "";
+	if (!/\bxmlns\s*=/i.test(head)) inject += ' xmlns="http://www.w3.org/2000/svg"';
+	if (svgText.includes("xlink:href") && !/\bxmlns:xlink\s*=/i.test(head)) inject += ' xmlns:xlink="http://www.w3.org/1999/xlink"';
+	return inject ? svgText.slice(0, end) + inject + svgText.slice(end) : svgText;
+}
+
 function safeSVGURL(value) {
 	const cleaned = String(value || "").replace(/[\u0000-\u0020\u007f]+/g, "");
 	if (!cleaned) return false;
@@ -234,6 +351,10 @@ function sanitizeSVGAttr(node, attr) {
 	}
 	if (name === "style" && SVG_DANGEROUS_STYLE.test(attr.value)) {
 		node.removeAttributeNode(attr);
+		return;
+	}
+	if (SVG_URL_TEST_RE.test(attr.value) && SVG_DANGEROUS_STYLE.test(attr.value)) {
+		node.removeAttributeNode(attr);
 	}
 }
 
@@ -248,7 +369,7 @@ function sanitizeSVGGeomAttributes(node) {
 	const attrs = node.attributes;
 	for (let i = attrs.length - 1; i >= 0; i--) {
 		const attr = attrs[i];
-		if (SVG_SAFE_GEOM_ATTRS.has(attr.name)) continue;
+		if (SVG_SAFE_GEOM_ATTRS.has(attr.name) && !attr.value.includes("(")) continue;
 		sanitizeSVGAttr(node, attr);
 	}
 }
@@ -291,6 +412,28 @@ function pageSizeAt(doc, index) {
 	return doc.pages?.[index] || null;
 }
 
+function findRunByRow(runs, rowIdx) {
+	let low = 0, high = runs.length - 1;
+	while (low <= high) {
+		const mid = (low + high) >>> 1;
+		const run = runs[mid];
+		if (rowIdx < run.startRow) high = mid - 1;
+		else if (rowIdx > run.endRow) low = mid + 1;
+		else return run;
+	}
+	return runs[runs.length - 1] || null;
+}
+
+function findRunByTop(runs, top) {
+	let low = 0, high = runs.length - 1;
+	while (low < high) {
+		const mid = (low + high + 1) >>> 1;
+		if (runs[mid].top <= top) low = mid;
+		else high = mid - 1;
+	}
+	return runs[low] || null;
+}
+
 function rowMetrics(view, rowIdx) {
 	if (!view || rowIdx < 0 || rowIdx >= view.rowCount) return null;
 	const stride = view.columns > 1 ? view.columns : 1;
@@ -300,6 +443,13 @@ function rowMetrics(view, rowIdx) {
 	if (u) {
 		const width = stride > 1 && end === start ? u.singleWidth : u.rowWidth;
 		return { row: rowIdx, start, end, top: rowIdx * u.step, height: u.rowHeight, width };
+	}
+	if (view.runs) {
+		const run = findRunByRow(view.runs, rowIdx);
+		if (!run) return null;
+		const top = run.top + (rowIdx - run.startRow) * run.step;
+		const width = stride > 1 && end === start && run.uniform ? run.singleWidth : run.rowWidth;
+		return { row: rowIdx, start, end, top, height: run.rowHeight, width };
 	}
 	return { row: rowIdx, start, end, top: view.rowOffsets[rowIdx], height: view.rowHeights[rowIdx], width: view.rowWidths ? view.rowWidths[rowIdx] : view.width };
 }
@@ -311,16 +461,37 @@ function itemOffset(view, index) {
 		const stride = view.columns > 1 ? view.columns : 1;
 		return Math.floor(index / stride) * u.step;
 	}
+	if (view.runs) {
+		if (index >= view.pageCount) return view.total + view.gap;
+		const stride = view.columns > 1 ? view.columns : 1;
+		const rowIdx = Math.floor(index / stride);
+		const run = findRunByRow(view.runs, rowIdx);
+		return run ? run.top + (rowIdx - run.startRow) * run.step : 0;
+	}
 	return view.offsets[index];
 }
 
 function itemHeight(view, index) {
 	if (view.uniform) return view.uniform.itemHeight;
+	if (view.runs) {
+		const stride = view.columns > 1 ? view.columns : 1;
+		const run = findRunByRow(view.runs, Math.floor(index / stride));
+		if (!run) return 0;
+		if (run.uniform) return run.itemHeight;
+		return stride > 1 && index % 2 === 1 ? run.h1 : run.h0;
+	}
 	return view.heights ? view.heights[index] : view.offsets[index + 1] - view.offsets[index] - view.gap;
 }
 
 function itemWidth(view, index) {
 	if (view.uniform) return view.uniform.itemWidth;
+	if (view.runs) {
+		const stride = view.columns > 1 ? view.columns : 1;
+		const run = findRunByRow(view.runs, Math.floor(index / stride));
+		if (!run) return 0;
+		if (run.uniform) return run.itemWidth;
+		return stride > 1 && index % 2 === 1 ? run.w1 : run.w0;
+	}
 	return view.widths ? view.widths[index] : 0;
 }
 
@@ -331,11 +502,28 @@ function itemLeft(view, index) {
 		if (index % 2 === 0) return index + 1 >= view.pageCount ? u.lastLeft : u.left0;
 		return u.left1;
 	}
+	if (view.runs) {
+		if (view.columns <= 1) return 0;
+		const run = findRunByRow(view.runs, index >> 1);
+		if (!run) return 0;
+		if (run.uniform) {
+			if (index % 2 === 0) return index + 1 >= view.pageCount ? run.lastLeft : run.left0;
+			return run.left1;
+		}
+		return index % 2 === 0 ? run.left0 : run.left1;
+	}
 	return view.lefts ? view.lefts[index] : 0;
 }
 
 function itemScale(view, index) {
 	if (view.uniform) return view.uniform.scale;
+	if (view.runs) {
+		const stride = view.columns > 1 ? view.columns : 1;
+		const run = findRunByRow(view.runs, Math.floor(index / stride));
+		if (!run) return 1;
+		if (run.uniform) return run.scale;
+		return stride > 1 && index % 2 === 1 ? run.scale1 : run.scale0;
+	}
 	return view.scales ? view.scales[index] : 1;
 }
 
@@ -655,6 +843,12 @@ export function createPageView(context) {
 			view.viewport?.removeEventListener("wheel", view.virtualWheelHandler, { passive: false });
 			view.virtualWheelHandler = null;
 		}
+		if (view.host === context.el.pageList && view.nodes?.size) {
+			for (const button of view.nodes.values()) {
+				const node = thumbPaper(button)?.querySelector(":scope > .thumb-svg");
+				if (node) revokeThumbNode(node);
+			}
+		}
 	};
 	const captureViewportMetrics = view => {
 		if (!view?.viewport) return;
@@ -681,6 +875,67 @@ export function createPageView(context) {
 			cancelAnimationFrame(rt.textHydrateFrame);
 			rt.textHydrateFrame = 0;
 		}
+		if (rt.textIdleTimer) {
+			clearTimeout(rt.textIdleTimer);
+			rt.textIdleTimer = 0;
+		}
+		if (rt.textIdleCallback && typeof cancelIdleCallback === "function") {
+			cancelIdleCallback(rt.textIdleCallback);
+			rt.textIdleCallback = 0;
+		}
+		rt.textIdlePages?.clear();
+	};
+	const scheduleIdleTextHydrate = index => {
+		const state = context.state;
+		if (!state?.doc || state.editing || state.viewerFastScroll) return;
+		const rt = getRuntimeState(state);
+		if (typeof index === "number") rt.textIdlePages.add(index);
+		if (rt.textIdleTimer || rt.textIdleCallback) return;
+		const openSeq = state.openSeq, loadSeq = state.pageLoadSeq;
+		const flush = () => {
+			rt.textIdleTimer = 0;
+			rt.textIdleCallback = 0;
+			if (context.state !== state || openSeq !== state.openSeq || loadSeq !== state.pageLoadSeq) {
+				rt.textIdlePages.clear();
+				return;
+			}
+			if (state.editing || state.viewerFastScroll || state.viewerScrollTimer) return;
+			const targets = [...rt.textIdlePages];
+			rt.textIdlePages.clear();
+			for (let i = 0; i < targets.length; i++) {
+				const idx = targets[i];
+				if (idx === state.pageIndex || idx === pageView.pairPageIndex() || pageView.isPageInViewport(idx)) {
+					pageView.enqueueTextHydrate(idx, idx === state.pageIndex ? { immediate: true } : undefined);
+				}
+			}
+		};
+		if (typeof requestIdleCallback === "function") {
+			rt.textIdleCallback = requestIdleCallback(flush, { timeout: 120 });
+		} else {
+			rt.textIdleTimer = setTimeout(flush, 16);
+		}
+	};
+	const cancelTrimSchedule = rt => {
+		if (!rt) return;
+		if (rt.trimTimer) {
+			clearTimeout(rt.trimTimer);
+			rt.trimTimer = 0;
+		}
+		if (rt.trimIdle && typeof cancelIdleCallback === "function") {
+			cancelIdleCallback(rt.trimIdle);
+			rt.trimIdle = 0;
+		}
+	};
+	const clearZoomPreview = (targetState = context.state) => {
+		const rt = targetState ? stateRuntime.get(targetState) : null;
+		if (rt) rt.pendingScale = null;
+		const session = rt?.zoomSession;
+		if (!session) return;
+		if (session.frame) cancelAnimationFrame(session.frame);
+		if (session.timer) clearTimeout(session.timer);
+		rt.zoomSession = null;
+		context.el.svgHost.style.transform = "";
+		context.el.svgHost.style.transformOrigin = "";
 	};
 	const cancelThumbPresentation = rt => {
 		if (!rt) return;
@@ -702,6 +957,7 @@ export function createPageView(context) {
 	if (context.el?.viewerPanel) {
 		const viewerPanel = context.el.viewerPanel;
 		viewerPanel.addEventListener("pointerdown", event => {
+			if (context.state?.doc) pageView.flushScalePreview();
 			const rt = getRuntimeState(context.state);
 			if (event.target === viewerPanel) {
 				const rect = viewerPanel.getBoundingClientRect();
@@ -731,11 +987,25 @@ export function createPageView(context) {
 		}
 		const entry = { tab, action };
 		pendingEdit = entry;
+		const resetPendingScale = () => {
+			const rt = tab?.state ? stateRuntime.get(tab.state) : null;
+			if (!rt || rt.pendingScale === null) return;
+			rt.pendingScale = null;
+			if (context.isForegroundDocument(tab) && tab.state?.doc) {
+				const displayScale = pageView.pageScale(pageView.currentPageInfo());
+				context.el.zoomLabel.textContent = `${Math.round(displayScale * 100)}%`;
+			}
+		};
 		commitPendingEdit(tab).then(ok => {
 			if (pendingEdit === entry) pendingEdit = null;
-			if (ok && context.isForegroundDocument(tab)) entry.action();
+			if (ok && context.isForegroundDocument(tab)) {
+				entry.action();
+			} else {
+				resetPendingScale();
+			}
 		}, () => {
 			if (pendingEdit === entry) pendingEdit = null;
+			resetPendingScale();
 		});
 	};
 	const pageView = {
@@ -892,6 +1162,16 @@ export function createPageView(context) {
 				const step = view.uniform.step;
 				return step > 0 ? Math.max(0, Math.min(view.rowCount - 1, Math.floor(top / step))) : 0;
 			}
+			if (view.runs) {
+				if (!view.runs.length) return 0;
+				const clamped = Math.max(0, top);
+				const run = findRunByTop(view.runs, clamped);
+				if (!run) return 0;
+				if (run.uniform && run.step > 0) {
+					return Math.max(run.startRow, Math.min(run.endRow, run.startRow + Math.floor((clamped - run.top) / run.step)));
+				}
+				return run.startRow;
+			}
 			const rowOffsets = view.rowOffsets;
 			if (!rowOffsets || rowOffsets.length < 2) return 0;
 			let low = 0, high = rowOffsets.length - 1;
@@ -914,7 +1194,7 @@ export function createPageView(context) {
 			const view = {
 				host, viewport, overscan, create, release, observe,
 				nodes: new Map(), nodeStyles: new Map(),
-				pageCount: 0, rowCount: 0, uniform: null,
+				pageCount: 0, rowCount: 0, uniform: null, runs: null,
 				offsets: new Float64Array(1), rows: null, rowOffsets: new Float64Array(1),
 				rowHeights: new Float64Array(0), rowWidths: new Float64Array(0),
 				heights: null, widths: null, lefts: null, scales: null,
@@ -1229,6 +1509,7 @@ export function createPageView(context) {
 		},
 
 		resetViewState() {
+			clearZoomPreview(context.state);
 			heightFitWidthLimit = 0;
 			appliedHeightFitWidthLimit = 0;
 			widthFitTarget = 0;
@@ -1238,9 +1519,12 @@ export function createPageView(context) {
 			context.el.pageFrame.style.removeProperty("--fit-gap");
 			context.el.svgHost.style.width = "";
 			context.el.svgHost.style.height = "";
+			context.el.svgHost.style.transform = "";
+			context.el.svgHost.style.transformOrigin = "";
 		},
 
-		renderPageFlow() {
+		renderPageFlow(options = null) {
+			clearZoomPreview(context.state);
 			if (context.state.pageWindow) {
 				for (const shell of context.state.pageWindow.nodes.values()) {
 					const surface = shellSurface(shell);
@@ -1278,6 +1562,8 @@ export function createPageView(context) {
 				pageView.updateFitSpace();
 				const displayScale = pageView.pageScale(page);
 				context.el.zoomLabel.textContent = `${Math.round(displayScale * 100)}%`;
+			} else {
+				pageView.updateFitSpace();
 			}
 			context.state.pageWindow = pageView.createPageWindow(
 				context.el.svgHost,
@@ -1287,7 +1573,7 @@ export function createPageView(context) {
 				pageView.releaseFlowShell,
 				pageView.observeFlowPage
 			);
-			pageView.layoutPages();
+			pageView.layoutPages(options?.skipSync ? { skipSync: true } : options?.scrollToCurrent ? { scrollToCurrent: true } : null);
 		},
 
 		detachWindows(targetState = context.state) {
@@ -1320,13 +1606,15 @@ export function createPageView(context) {
 				pageView.clearPageCaches(context.state);
 			} else {
 				context.state.detachedPages.clear();
-				getDetachedThumbs(context.state).clear();
+				clearDetachedThumbs(context.state);
 			}
 		},
 
 		clearPageCaches(targetState = context.state, options = null) {
 			if (!targetState) return;
 			const rt = getRuntimeState(targetState);
+			cancelTrimSchedule(rt);
+			clearZoomPreview(targetState);
 			cancelTextHydration(rt);
 			rt.textHydrateQueue.clear();
 			for (const entry of rt.textInFlight.values()) entry.controller?.abort();
@@ -1341,9 +1629,16 @@ export function createPageView(context) {
 			}
 			rt.fontRetainOrder.clear();
 			rt.fontUnrefGen.clear();
-			targetState.pageCache?.clear();
-			targetState.thumbCache?.clear();
+			if (targetState.pageCache) {
+				for (const page of targetState.pageCache.values()) releaseDeferredPagePayloads(page);
+				targetState.pageCache.clear();
+			}
+			if (targetState.thumbCache) {
+				for (const page of targetState.thumbCache.values()) releaseDeferredPagePayloads(page);
+				targetState.thumbCache.clear();
+			}
 			targetState.detachedPages?.clear();
+			clearDetachedThumbs(targetState);
 			stateDetachedThumbs.delete(targetState);
 			if (options?.releaseResources !== false) pageView.releasePageResources(targetState, true);
 		},
@@ -1413,7 +1708,8 @@ export function createPageView(context) {
 				if (task.index === index) pageView.cancelPageTask(task);
 			}
 			state.detachedPages.delete(index);
-			getDetachedThumbs(state).delete(index);
+			deleteDetachedThumb(getDetachedThumbs(state), index);
+			releaseDeferredPagePayloads(state.thumbCache.get(index));
 			state.thumbCache.delete(index);
 			const thumb = thumbPaper(state.thumbnailWindow?.nodes.get(index))
 				|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
@@ -1424,6 +1720,8 @@ export function createPageView(context) {
 			const state = context.state;
 			const rt = getRuntimeState(state);
 			state.pageLoadSeq++;
+			cancelTrimSchedule(rt);
+			clearZoomPreview(state);
 			clearThumbRefreshTimers();
 			clearRasterUpgradeTimer();
 			cancelTextHydration(rt);
@@ -1516,7 +1814,7 @@ export function createPageView(context) {
 						}
 					}
 					pageView.prunePageRenderQueue();
-					pageView.trimPageCache();
+					pageView.scheduleTrimPageCache();
 				}, {
 					root: context.el.viewerPanel,
 					rootMargin: `${margin}px 0px`,
@@ -1569,23 +1867,36 @@ export function createPageView(context) {
 			if (!state.editing && !hasMedia && shell.classList.contains("rendered") && cachedPage && !cachedPage.previewOnly) {
 				const svg = surface.querySelector(":scope > .ofd-svg");
 				if (svg) {
-					const fragment = document.createDocumentFragment();
-					while (surface.firstChild) {
-						const child = surface.firstChild;
-						if (child.classList?.contains("search-highlight") || child.classList?.contains("region-highlight")) child.remove();
-						else fragment.append(child);
-					}
-					const detached = state.detachedPages;
-					detached.delete(index);
-					detached.set(index, { openSeq: state.openSeq, page: cachedPage, fragment, textPending: shell.dataset.textPending === "1" });
-					const maxDetached = state.pageLayout > 1 ? DETACHED_DOM_TWO_PAGE_LIMIT : DETACHED_DOM_LIMIT;
-					const minDetached = state.pageLayout > 1 ? 4 : 2;
-					let detachedBytes = 0;
-					for (const entry of detached.values()) detachedBytes += entry.page?.cacheBytes || 0;
-					while (detached.size > maxDetached || (detached.size > minDetached && detachedBytes > DETACHED_DOM_MAX_BYTES)) {
-						const oldestKey = detached.keys().next().value;
-						detachedBytes -= detached.get(oldestKey)?.page?.cacheBytes || 0;
-						detached.delete(oldestKey);
+					const nodeCount = cachedPage.domNodes || (cachedPage.domNodes = svg.getElementsByTagName("*").length + 1);
+					if (nodeCount > DETACHED_DOM_MAX_NODES) {
+						surface.replaceChildren();
+					} else {
+						const fragment = document.createDocumentFragment();
+						while (surface.firstChild) {
+							const child = surface.firstChild;
+							if (child.classList?.contains("search-highlight") || child.classList?.contains("region-highlight")) child.remove();
+							else fragment.append(child);
+						}
+						const detached = state.detachedPages;
+						detached.delete(index);
+						detached.set(index, { openSeq: state.openSeq, page: cachedPage, fragment, nodeCount, textPending: shell.dataset.textPending === "1" });
+						const maxDetached = state.pageLayout > 1 ? DETACHED_DOM_TWO_PAGE_LIMIT : DETACHED_DOM_LIMIT;
+						const minDetached = state.pageLayout > 1 ? 4 : 2;
+						let detachedBytes = 0;
+						let detachedNodes = 0;
+						for (const entry of detached.values()) {
+							detachedBytes += entry.page?.cacheBytes || 0;
+							detachedNodes += entry.nodeCount || 0;
+						}
+						while (detached.size > maxDetached
+							|| (detached.size > 1 && detachedNodes > DETACHED_DOM_MAX_NODES)
+							|| (detached.size > minDetached && detachedBytes > DETACHED_DOM_MAX_BYTES)) {
+							const oldestKey = detached.keys().next().value;
+							const oldest = detached.get(oldestKey);
+							detachedBytes -= oldest?.page?.cacheBytes || 0;
+							detachedNodes -= oldest?.nodeCount || 0;
+							detached.delete(oldestKey);
+						}
 					}
 				} else {
 					surface.replaceChildren();
@@ -1623,7 +1934,7 @@ export function createPageView(context) {
 					}
 				}
 				if (!current()) return null;
-				pageView.trimPageCache();
+				pageView.scheduleTrimPageCache();
 				return page;
 			} catch (err) {
 				if (err?.name === "AbortError") return null;
@@ -1975,43 +2286,75 @@ export function createPageView(context) {
 						}
 						page.imageNames = images.map((image) => image.name);
 						delete page.images;
-						if (task.upgrade || task.refresh && state.editing) {
-							await Promise.all(page.imageNames.map(name => {
+						if (!task.preview && page.imageNames.length > 0) {
+							const pendingDecode = [];
+							for (let i = 0; i < page.imageNames.length; i++) {
+								const name = page.imageNames[i];
 								const entry = state.svgImages.get(name);
-								if (!entry || entry.decoded) return Promise.resolve();
+								if (!entry || entry.decoded) continue;
 								const image = new Image();
+								image.decoding = "async";
 								image.src = entry.url;
-								return image.decode().then(() => {
+								pendingDecode.push(image.decode().then(() => {
 									if (state.svgImages.get(name) === entry) entry.decoded = true;
-								}).catch(() => {});
-							}));
+								}).catch(() => {}));
+							}
+							if (pendingDecode.length) {
+								const waitAll = Promise.all(pendingDecode);
+								if (task.upgrade || task.refresh && state.editing) {
+									await waitAll;
+								} else {
+									let decodeTimer = 0;
+									await Promise.race([
+										waitAll,
+										new Promise(resolve => { decodeTimer = setTimeout(resolve, IMAGE_DECODE_TIMEOUT); }),
+									]);
+									if (decodeTimer) clearTimeout(decodeTimer);
+								}
+							}
 						}
 						if (staleTask()) {
+							releaseDeferredPagePayloads(page);
 							task.resolve(null);
 							continue;
 						}
-						page.textDeferred = Boolean(page.textDeferred && !task.preview);
+						page.serverTextDeferred = Boolean(page.textDeferred && !task.preview);
+						page.textDeferred = Boolean((page.serverTextDeferred || page.textUrl) && !task.preview);
+						page.annotationsDeferred = Boolean(page.annotationsUrl && !task.preview);
 						let rawTextLen = 0, rawAnnLen = 0;
 						if (page.textDeferred) {
 							page.text = { runs: [] };
-							page.annotations = Array.isArray(page.annotations) ? page.annotations : [];
 							page.textHash = "";
-							page.annotationsHash = "";
 						} else {
 							const rawText = typeof page.text === "string" ? page.text : "";
-							const rawAnn = typeof page.annotations === "string" ? page.annotations : "";
 							if (typeof page.text === "string") page.text = page.text ? JSON.parse(page.text) : { runs: [] };
 							else if (!page.text) page.text = { runs: [] };
-							if (typeof page.annotations === "string") page.annotations = page.annotations ? JSON.parse(page.annotations) : [];
-							else if (!page.annotations) page.annotations = [];
-							const textStr = rawText || JSON.stringify(page.text);
-							const annStr = rawAnn || JSON.stringify(page.annotations);
-							rawTextLen = textStr.length;
-							rawAnnLen = annStr.length;
-							page.textHash = fastHash(textStr);
-							page.annotationsHash = fastHash(annStr);
+							rawTextLen = rawText.length;
+							if (state.editing) {
+								const textStr = rawText || JSON.stringify(page.text);
+								rawTextLen = textStr.length;
+								page.textHash = fastHash(textStr);
+							} else {
+								page.textHash = "";
+							}
 						}
-						page.linksHash = fastHash(JSON.stringify(page.links || []));
+						if (page.annotationsDeferred) {
+							page.annotations = [];
+							page.annotationsHash = "";
+						} else {
+							const rawAnn = typeof page.annotations === "string" ? page.annotations : "";
+							if (typeof page.annotations === "string") page.annotations = page.annotations ? JSON.parse(page.annotations) : [];
+							else if (!Array.isArray(page.annotations)) page.annotations = [];
+							rawAnnLen = rawAnn.length;
+							if (state.editing) {
+								const annStr = rawAnn || JSON.stringify(page.annotations);
+								rawAnnLen = annStr.length;
+								page.annotationsHash = fastHash(annStr);
+							} else {
+								page.annotationsHash = "";
+							}
+						}
+						page.linksHash = state.editing ? fastHash(JSON.stringify(page.links || [])) : "";
 						page.raster = raster;
 						page.renderDPI = renderDPI;
 						let decodedBytes = 0;
@@ -2024,6 +2367,7 @@ export function createPageView(context) {
 							+ (rawTextLen ? 0 : (page.text.runs?.length || 0) * 128)
 							+ (rawAnnLen ? 0 : page.annotations.length * 128)
 							+ decodedBytes;
+						if (page.id !== undefined) context.syncPageID?.(task.index, page.id, state);
 						if (page.width > 0 && page.height > 0 && Number.isFinite(page.width) && Number.isFinite(page.height)) {
 							pageView.syncRenderedPageSize(task.index, page.width, page.height, state);
 						}
@@ -2032,23 +2376,26 @@ export function createPageView(context) {
 						}
 						page.revision = task.revision;
 						if (task.preview) {
-							getDetachedThumbs(state).delete(task.index);
+							deleteDetachedThumb(getDetachedThumbs(state), task.index);
 							page.previewOnly = true;
+							releaseDeferredPagePayloads(state.thumbCache.get(task.index));
 							state.thumbCache.delete(task.index);
 							state.thumbCache.set(task.index, page);
 						} else {
 							const previous = state.pageCache.get(task.index);
+							if (previous && previous !== page) releaseDeferredPagePayloads(previous);
 							page.previewOnly = false;
 							page.hasEditorObjects = Boolean(state.editing && state.editorInfo && Array.isArray(page.objects));
 							if (task.refresh && state.editing) {
+								releaseDeferredPagePayloads(state.thumbCache.get(task.index));
 								state.thumbCache.delete(task.index);
-								getDetachedThumbs(state).delete(task.index);
+								deleteDetachedThumb(getDetachedThumbs(state), task.index);
 							}
 							state.detachedPages.delete(task.index);
 							state.pageCache.delete(task.index);
 							state.pageCache.set(task.index, page);
 							if (!state.thumbCache.has(task.index) && previous && (previous.raster || previous.imageNames?.length || previous.fonts?.length) && previous.svg !== page.svg) {
-								getDetachedThumbs(state).delete(task.index);
+								deleteDetachedThumb(getDetachedThumbs(state), task.index);
 								const thumb = thumbPaper(state.thumbnailWindow?.nodes.get(task.index))
 									|| context.el.pageList.querySelector(`[data-page-index="${task.index}"] .thumb-paper`);
 								if (thumb) {
@@ -2079,9 +2426,39 @@ export function createPageView(context) {
 			}
 		},
 
+		scheduleTrimPageCache() {
+			const state = context.state;
+			if (!state?.doc) return;
+			const rasterMode = pageView.displayMode() === "raster";
+			const budget = pageCacheBudget(rasterMode);
+			const totalBytes = mapTotalBytes(state.pageCache) + mapTotalBytes(state.thumbCache)
+				+ mapTotalBytes(state.svgImages) + mapTotalBytes(state.svgFonts);
+			if (totalBytes > budget * 1.35 || state.pageCache.size > PAGE_CACHE_LIMIT * 2 || state.thumbCache.size > THUMB_CACHE_LIMIT * 2) {
+				pageView.trimPageCache();
+				return;
+			}
+			const rt = getRuntimeState(state);
+			if (rt.trimTimer || rt.trimIdle) return;
+			const openSeq = state.openSeq;
+			const run = () => {
+				rt.trimTimer = 0;
+				rt.trimIdle = 0;
+				if (context.state !== state || state.openSeq !== openSeq || !state.doc) return;
+				pageView.trimPageCache();
+			};
+			const delay = state.viewerFastScroll || state.thumbFastScroll || state.viewerScrollTimer || state.thumbScrollTimer ? 160 : 40;
+			rt.trimTimer = setTimeout(() => {
+				rt.trimTimer = 0;
+				if (context.state !== state || state.openSeq !== openSeq || !state.doc) return;
+				if (typeof requestIdleCallback === "function") rt.trimIdle = requestIdleCallback(run, { timeout: 250 });
+				else run();
+			}, delay);
+		},
+
 		trimPageCache() {
 			const state = context.state;
 			const rt = getRuntimeState(state);
+			cancelTrimSchedule(rt);
 			const protectedPages = new Set([state.pageIndex, ...state.visiblePages, ...state.selectedPages]);
 			for (const [index, task] of state.pagePresentQueue) {
 				if (task.shell) protectedPages.add(index);
@@ -2169,12 +2546,13 @@ export function createPageView(context) {
 			const thumbBudget = Math.max(THUMB_CACHE_BYTES, Math.min(48 << 20, Math.floor(budget / 4)));
 			const thumbLimit = showThumbs ? THUMB_CACHE_LIMIT : 0;
 			const detachedThumbs = getDetachedThumbs(state);
-			if (!showThumbs) detachedThumbs.clear();
+			if (!showThumbs) clearDetachedThumbs(state);
 			for (const [index, page] of state.thumbCache) {
 				if (state.thumbCache.size <= thumbLimit && thumbBytes + thumbExclusiveImageBytes <= thumbBudget) break;
 				if (protectedThumbs.has(index)) continue;
 				state.thumbCache.delete(index);
-				detachedThumbs.delete(index);
+				releaseDeferredPagePayloads(page);
+				deleteDetachedThumb(detachedThumbs, index);
 				if (!state.pageCache.has(index)) {
 					const thumb = thumbPaper(state.thumbnailWindow?.nodes.get(index));
 					if (thumb?.dataset.renderKey) pageView.setThumbnailContent(thumb, "", index, state.openSeq);
@@ -2191,9 +2569,10 @@ export function createPageView(context) {
 				if (state.pageCache.size <= pageLimit && (state.pageCache.size <= minKeepPages || pageBytes + pageSharedImageBytes + fontBytes <= budget)) break;
 				if (protectedPages.has(index)) continue;
 				state.pageCache.delete(index);
+				releaseDeferredPagePayloads(page);
 				state.detachedPages.delete(index);
 				if (!state.thumbCache.has(index)) {
-					detachedThumbs.delete(index);
+					deleteDetachedThumb(detachedThumbs, index);
 					if (!showThumbs || page.imageNames?.length || page.fonts?.length) {
 						const thumb = thumbPaper(state.thumbnailWindow?.nodes.get(index));
 						if (thumb?.dataset.renderKey) {
@@ -2222,50 +2601,52 @@ export function createPageView(context) {
 				state.svgFonts.set(entry.name, entry.face);
 				touchRetainedFont(rt, entry.name);
 			};
-			for (let offset = 0; offset < fonts.length && current(); offset += 4) {
-				const batchAdded = [];
-				const ownedKeys = [];
-				const results = await Promise.allSettled(fonts.slice(offset, offset + 4).map(async font => {
-					if (!current()) return;
-					if (state.svgFonts.has(font.name)) {
-						touchRetainedFont(rt, font.name);
-						return;
-					}
-					const key = `${openSeq}:${loadSeq}:${font.name}`;
-					while (current() && !state.svgFonts.has(font.name) && !state.svgFontLoads.has(key) && state.svgFontLoads.size >= 4) {
-						const waiters = [...state.svgFontLoads.values()].map(loading => loading.catch(() => {}));
-						if (signal) {
-							let onAbort;
-							const aborted = new Promise(resolve => {
-								if (signal.aborted) { resolve(); return; }
-								onAbort = () => resolve();
-								signal.addEventListener("abort", onAbort, { once: true });
-							});
-							try {
-								await Promise.race([...waiters, aborted]);
-							} finally {
-								if (onAbort) signal.removeEventListener("abort", onAbort);
-							}
-						} else {
-							await Promise.race(waiters);
-						}
-					}
-					if (!current()) return;
-					if (state.svgFonts.has(font.name)) {
-						touchRetainedFont(rt, font.name);
-						return;
-					}
-					let loading = state.svgFontLoads.get(key);
-					if (!loading) {
-						const controller = new AbortController();
-						loading = pageView.loadSVGFont(font, openSeq, loadSeq, tab, state, controller.signal, true).finally(() => {
-							fontLoadControllers.delete(loading);
+			const poolLimit = Math.min(MAX_CONCURRENT_FONTS, Math.max(4, nativeHost?.parallelism || 4));
+			let cursor = 0;
+			let firstError = null;
+			const runOne = async font => {
+				if (!current()) return;
+				if (state.svgFonts.has(font.name)) {
+					touchRetainedFont(rt, font.name);
+					return;
+				}
+				const key = `${openSeq}:${loadSeq}:${font.name}`;
+				while (current() && !state.svgFonts.has(font.name) && !state.svgFontLoads.has(key) && state.svgFontLoads.size >= poolLimit) {
+					const waiters = [...state.svgFontLoads.values()].map(loading => loading.catch(() => {}));
+					if (signal) {
+						let onAbort;
+						const aborted = new Promise(resolve => {
+							if (signal.aborted) { resolve(); return; }
+							onAbort = () => resolve();
+							signal.addEventListener("abort", onAbort, { once: true });
 						});
-						fontLoadControllers.set(loading, controller);
-						state.svgFontLoads.set(key, loading);
-						ownedKeys.push([key, loading]);
+						try {
+							await Promise.race([...waiters, aborted]);
+						} finally {
+							if (onAbort) signal.removeEventListener("abort", onAbort);
+						}
+					} else {
+						await Promise.race(waiters);
 					}
-					let ready;
+				}
+				if (!current()) return;
+				if (state.svgFonts.has(font.name)) {
+					touchRetainedFont(rt, font.name);
+					return;
+				}
+				let loading = state.svgFontLoads.get(key);
+				let owned = false;
+				if (!loading) {
+					const controller = new AbortController();
+					loading = pageView.loadSVGFont(font, openSeq, loadSeq, tab, state, controller.signal, true).finally(() => {
+						fontLoadControllers.delete(loading);
+					});
+					fontLoadControllers.set(loading, controller);
+					state.svgFontLoads.set(key, loading);
+					owned = true;
+				}
+				let ready;
+				try {
 					if (signal) {
 						ready = await new Promise((resolve, reject) => {
 							if (signal.aborted) { resolve(null); return; }
@@ -2279,56 +2660,52 @@ export function createPageView(context) {
 					} else {
 						ready = await loading;
 					}
-					if (ready && activeSession() && !state.svgFonts.has(ready.name)) {
-						batchAdded.push(ready);
-					}
-				}));
-				for (const entry of batchAdded) registerFont(entry);
-				for (const [key, loading] of ownedKeys) {
-					if (!signal?.aborted) {
-						if (state.svgFontLoads.get(key) === loading) state.svgFontLoads.delete(key);
-					} else {
-						loading.then(
-							ready => { registerFont(ready); },
-							() => {}
-						).finally(() => {
+					if (ready) registerFont(ready);
+				} finally {
+					if (owned) {
+						if (!signal?.aborted) {
 							if (state.svgFontLoads.get(key) === loading) state.svgFontLoads.delete(key);
-						});
+						} else {
+							loading.then(val => { registerFont(val); }, () => {}).finally(() => {
+								if (state.svgFontLoads.get(key) === loading) state.svgFontLoads.delete(key);
+							});
+						}
 					}
 				}
-				if (!current()) return;
-				const failed = results.find(result => result.status === "rejected" && result.reason?.name !== "AbortError");
-				if (failed) throw failed.reason;
-			}
+			};
+			const workerCount = Math.min(poolLimit, fonts.length);
+			await Promise.all(Array.from({ length: workerCount }, async () => {
+				while (current() && !firstError) {
+					const idx = cursor++;
+					if (idx >= fonts.length) break;
+					try {
+						await runOne(fonts[idx]);
+					} catch (err) {
+						if (err?.name !== "AbortError" && !firstError) firstError = err;
+					}
+				}
+			}));
+			if (firstError && current()) throw firstError;
 		},
 
 		async loadSVGFont(font, openSeq, loadSeq = context.state.pageLoadSeq, tab = context.activeTab, state = tab?.state || context.state, signal = null, deferAdd = false) {
 			const current = () => !signal?.aborted && tab === context.activeTab && state === context.state && openSeq === state.openSeq && loadSeq === state.pageLoadSeq;
 			if (!current()) return null;
-			const buildFace = async (sourceUrl, sourceBytes, fallbackSize) => {
+			const buildFace = (sourceUrl, sourceBytes, fallbackSize) => {
 				if (sourceUrl) {
-					if (signal && (sourceUrl.startsWith("blob:") || sourceUrl.startsWith("/__native/"))) {
-						const response = await fetch(sourceUrl, { signal });
-						if (!current()) return null;
-						if (response.ok) {
-							const buf = await response.arrayBuffer();
-							if (!current()) return null;
-							return { face: new FontFace(font.name, buf, { weight: String(font.weight), style: font.style }), byteSize: buf.byteLength || fallbackSize };
-						}
-					}
 					return { face: new FontFace(font.name, `url("${sourceUrl}")`, { weight: String(font.weight), style: font.style }), byteSize: fallbackSize };
 				}
 				return { face: new FontFace(font.name, sourceBytes, { weight: String(font.weight), style: font.style }), byteSize: sourceBytes?.byteLength || fallbackSize };
 			};
 			let built;
 			if (font.url) {
-				built = await buildFace(font.url, null, font.size || 0);
+				built = buildFace(font.url, null, font.size || 0);
 			} else {
 				const data = font.data ? { bytes: font.data } : await context.callWASM("ofdgoSVGFontData", font.name);
 				if (!current()) return null;
 				built = data?.url
-					? await buildFace(data.url, null, data.size || 0)
-					: await buildFace("", data?.bytes, data?.bytes?.byteLength || 0);
+					? buildFace(data.url, null, data.size || 0)
+					: buildFace("", data?.bytes, data?.bytes?.byteLength || 0);
 			}
 			if (!built || !current()) return null;
 			await built.face.load();
@@ -2538,7 +2915,7 @@ export function createPageView(context) {
 				} else {
 					delete shell.dataset.textPending;
 				}
-				if (!page.textDeferred && page.annotations?.length) {
+				if (!page.annotationsDeferred && page.annotations?.length) {
 					context.mountAnnotationNotes(index, surface, page.annotations);
 					if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
 				}
@@ -2546,10 +2923,13 @@ export function createPageView(context) {
 				shell.classList.add("rendered");
 				pageView.syncPageSearchHighlights(index, surface);
 				const info = pageView.pageInfo(index);
-				if (info) pageView.layoutPageShell(shell, info);
+				if (info && shell._layoutKey !== pageView.shellLayoutKey(info)) pageView.layoutPageShell(shell, info);
 				if (shell.dataset.textPending === "1" && !state.viewerFastScroll) {
-					if (index === state.pageIndex) pageView.enqueueTextHydrate(index, { immediate: true });
-					else if (!state.viewerScrollTimer && pageView.isPageInViewport(index)) pageView.enqueueTextHydrate(index);
+					if (state.searchMatchMap?.get(index)?.length) {
+						pageView.enqueueTextHydrate(index);
+					} else if (!state.viewerScrollTimer && (index === state.pageIndex || index === pageView.pairPageIndex() || pageView.isPageInViewport(index))) {
+						scheduleIdleTextHydrate(index);
+					}
 				}
 				return;
 			}
@@ -2594,7 +2974,7 @@ export function createPageView(context) {
 				if (state.editorInfo && pageView.displayMode() === "svg") {
 					context.mountEditorObjects(index, page, surface);
 				}
-				if (!page.textDeferred && (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash)) {
+				if (!page.annotationsDeferred && (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash)) {
 					context.mountAnnotationNotes(index, surface, page.annotations);
 					if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
 				}
@@ -2605,7 +2985,7 @@ export function createPageView(context) {
 				}
 				pageView.syncPageSearchHighlights(index, surface);
 				const info = pageView.pageInfo(index);
-				if (info) pageView.layoutPageShell(shell, info);
+				if (info && shell._layoutKey !== pageView.shellLayoutKey(info)) pageView.layoutPageShell(shell, info);
 				return;
 			}
 			const preservedInk = state.editing && context.canvasEditor.hasPageInk(index)
@@ -2626,7 +3006,7 @@ export function createPageView(context) {
 			if (state.editing && state.editorInfo && pageView.displayMode() === "svg") {
 				context.mountEditorObjects(index, page, surface);
 			}
-			if (!page.textDeferred && page.annotations?.length) {
+			if (!page.annotationsDeferred && page.annotations?.length) {
 				context.mountAnnotationNotes(index, surface, page.annotations);
 				if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
 				else delete surface.dataset.annotationsHash;
@@ -2642,12 +3022,15 @@ export function createPageView(context) {
 			shell.classList.add("rendered");
 			pageView.syncPageSearchHighlights(index, surface);
 			const info = pageView.pageInfo(index);
-			if (info) {
+			if (info && shell._layoutKey !== pageView.shellLayoutKey(info)) {
 				pageView.layoutPageShell(shell, info);
 			}
 			if (!state.editing && shell.dataset.textPending === "1" && !state.viewerFastScroll) {
-				if (index === state.pageIndex) pageView.enqueueTextHydrate(index, { immediate: true });
-				else if (!state.viewerScrollTimer && pageView.isPageInViewport(index)) pageView.enqueueTextHydrate(index);
+				if (state.searchMatchMap?.get(index)?.length) {
+					pageView.enqueueTextHydrate(index);
+				} else if (!state.viewerScrollTimer && (index === state.pageIndex || index === pageView.pairPageIndex() || pageView.isPageInViewport(index))) {
+					scheduleIdleTextHydrate(index);
+				}
 			}
 		},
 
@@ -2664,14 +3047,18 @@ export function createPageView(context) {
 			const parsedAnn = typeof data.annotations === "string"
 				? (data.annotations ? JSON.parse(data.annotations) : [])
 				: (Array.isArray(data.annotations) ? data.annotations : []);
+			const hadAnnotationsDeferred = Boolean(page.annotationsDeferred);
+			const hadAnnotations = Array.isArray(page.annotations) && page.annotations.length > 0;
 			page.text = parsedText;
 			page.annotations = parsedAnn;
-			page.textHash = rawText ? fastHash(rawText) : fastHash(JSON.stringify(parsedText));
-			page.annotationsHash = rawAnn ? fastHash(rawAnn) : fastHash(JSON.stringify(parsedAnn));
+			page.textHash = state.editing ? (rawText ? fastHash(rawText) : fastHash(JSON.stringify(parsedText))) : "";
+			page.annotationsHash = state.editing ? (rawAnn ? fastHash(rawAnn) : fastHash(JSON.stringify(parsedAnn))) : "";
+			page.serverTextDeferred = false;
 			page.textDeferred = false;
-			const addedBytes = (rawText.length + rawAnn.length) * 2
+			page.annotationsDeferred = false;
+			const addedBytes = (rawText.length + (hadAnnotations ? 0 : rawAnn.length)) * 2
 				+ (rawText.length ? 0 : (parsedText.runs?.length || 0) * 128)
-				+ (rawAnn.length ? 0 : parsedAnn.length * 128);
+				+ (hadAnnotations || rawAnn.length ? 0 : parsedAnn.length * 128);
 			if (addedBytes > 0) {
 				state.pageCache.delete(index);
 				page.cacheBytes = (page.cacheBytes || 0) + addedBytes;
@@ -2680,7 +3067,7 @@ export function createPageView(context) {
 			const shell = pageView.pageShell(index);
 			if (shell?.classList.contains("rendered") && !state.editing) {
 				const surface = shellSurface(shell);
-				if (surface && parsedAnn.length && surface.dataset.annotationsHash !== page.annotationsHash) {
+				if (surface && parsedAnn.length && (hadAnnotationsDeferred || !hadAnnotations || (page.annotationsHash && surface.dataset.annotationsHash !== page.annotationsHash))) {
 					context.mountAnnotationNotes(index, surface, parsedAnn);
 					if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
 				}
@@ -2693,7 +3080,7 @@ export function createPageView(context) {
 			const openSeq = state.openSeq, loadSeq = state.pageLoadSeq;
 			const page = state.pageCache.get(index);
 			if (!page) return Promise.resolve(null);
-			if (!page.textDeferred) return Promise.resolve(page);
+			if (!page.textDeferred && !page.annotationsDeferred) return Promise.resolve(page);
 			const priority = options.immediate ? 1 : 6;
 			const existing = rt.textInFlight.get(index);
 			let previousResolve = null;
@@ -2712,8 +3099,21 @@ export function createPageView(context) {
 			const promise = new Promise(done => { resolve = done; });
 			const entry = { openSeq, loadSeq, priority, controller, resolve, promise, superseded: false };
 			rt.textInFlight.set(index, entry);
+			const load = () => {
+				if (!page.serverTextDeferred && nativeHost && (page.textUrl || page.annotationsUrl)) {
+					return nativeHost.loadDeferredPayloads(page, ["textUrl", "annotationsUrl"], controller.signal)
+						.then(() => ({ text: page.text, annotations: page.annotations }));
+				}
+				if (page.annotationsUrl) {
+					const staleUrl = page.annotationsUrl;
+					delete page.annotationsUrl;
+					if (staleUrl.startsWith("blob:")) URL.revokeObjectURL(staleUrl);
+					else nativeHost?.call("release", { payloadUrl: staleUrl }).catch(() => {});
+				}
+				return context.callPageText(index, { signal: controller.signal, priority });
+			};
 			Promise.resolve()
-				.then(() => context.callPageText(index, { signal: controller.signal, priority }))
+				.then(load)
 				.then(data => {
 					if (rt.textInFlight.get(index) === entry) rt.textInFlight.delete(index);
 					if (entry.superseded) return;
@@ -2874,7 +3274,10 @@ export function createPageView(context) {
 			if (shell?.dataset.textPending !== "1") return;
 			const index = Number(shell.dataset.pageIndex);
 			if (event.type === "pointermove" && !(event.buttons & 1)) {
-				if (state.pageCache.get(index)?.textDeferred) pageView.enqueueTextHydrate(index, { immediate: true });
+				if (event.clientX === rt.lastHoverX && event.clientY === rt.lastHoverY) return;
+				rt.lastHoverX = event.clientX;
+				rt.lastHoverY = event.clientY;
+				pageView.enqueueTextHydrate(index, { immediate: true });
 				return;
 			}
 			pageView.hydratePageTextLayer(index, shell);
@@ -3020,9 +3423,10 @@ export function createPageView(context) {
 					}
 				}
 			}
-			pageView.hydratePendingTextLayers();
 			pageView.queueNearbyPages(state.pageIndex, openSeq);
 			pageView.prunePageRenderQueue();
+			pageView.scheduleTrimPageCache();
+			if (!state.editing) pageView.hydratePendingTextLayers();
 			if (pageView.displayMode() === "raster") pageView.scheduleRasterClarityCheck();
 			const rt = getRuntimeState(state);
 			if (rt.sizeRelayoutPending && !rt.scrollbarDrag && !state.pageWindow?.relativeScroll) {
@@ -3270,14 +3674,21 @@ export function createPageView(context) {
 			}
 			pageView.updatePageListCurrent();
 			context.updatePageNavigationControls();
-			if (!context.state.editing && !context.state.viewerFastScroll) {
-				const shell = pageView.pageShell(index);
-				if (shell?.classList.contains("rendered") && shell.dataset.textPending === "1") {
-					pageView.enqueueTextHydrate(index, { immediate: true });
-				}
-			}
 			if (context.state.doc && !context.state.exporting) {
 				context.setStatus(context.pageStatus(index, context.state.doc.pageCount));
+			}
+			if (!context.state.editing && !context.state.viewerFastScroll && !context.state.viewerScrollTimer) {
+				const curShell = pageView.pageShell(index);
+				if (curShell?.classList.contains("rendered") && curShell.dataset.textPending === "1") {
+					scheduleIdleTextHydrate(index);
+				}
+				const pair = pageView.pairPageIndex(index);
+				if (pair >= 0) {
+					const pairShell = pageView.pageShell(pair);
+					if (pairShell?.classList.contains("rendered") && pairShell.dataset.textPending === "1") {
+						scheduleIdleTextHydrate(pair);
+					}
+				}
 			}
 		},
 
@@ -3448,6 +3859,7 @@ export function createPageView(context) {
 						itemWidth: Math.max(1, rawW), itemHeight: Math.max(1, rawH),
 						left0, left1: left0 + rawW + spacing, lastLeft: (maxWidth - singleWidth) / 2, scale: 1,
 					};
+					view.runs = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.widths = null;
@@ -3457,6 +3869,89 @@ export function createPageView(context) {
 					view.rowWidths = null;
 					view.gap = gap;
 					view.total = Math.max(0, rowCount * step - gap);
+					view.hostWidth = maxWidth;
+				} else if (sparse) {
+					const baseSize = pageView.pageViewSize(sparse.base);
+					const baseW = baseSize.width * factor;
+					const baseH = baseSize.height * factor;
+					const basePairW = baseW * 2 + spacing;
+					const baseStep = baseH + gap;
+					const specialSet = new Set();
+					for (const idx of sparse.overrides.keys()) {
+						if (idx >= 0 && idx < count) specialSet.add(idx >> 1);
+					}
+					if (count % 2 === 1 && rowCount > 0) specialSet.add(rowCount - 1);
+					const specialRows = [...specialSet].sort((a, b) => a - b);
+					const runs = [];
+					let cursor = 0, top = 0, maxWidth = 1;
+					const hasDefaultPair = rowCount > specialRows.length;
+					if (hasDefaultPair) maxWidth = Math.max(maxWidth, basePairW);
+					for (let s = 0; s < specialRows.length; s++) {
+						const rowIdx = specialRows[s];
+						if (rowIdx > cursor) {
+							runs.push({
+								startRow: cursor, endRow: rowIdx - 1, top, step: baseStep,
+								rowHeight: baseH, rowWidth: basePairW, singleWidth: baseW,
+								itemWidth: Math.max(1, baseW), itemHeight: Math.max(1, baseH),
+								left0: 0, left1: 0, lastLeft: 0, scale: 1, uniform: true,
+							});
+							top += (rowIdx - cursor) * baseStep;
+						}
+						const start = rowIdx * 2;
+						const end = Math.min(count - 1, start + 1);
+						const p0 = pageView.pageViewSize(sparse.overrides.get(start) || sparse.base);
+						const w0 = p0.width * factor, h0 = p0.height * factor;
+						let groupWidth = w0, rowHeight = h0, w1 = 0, h1 = 0;
+						if (end > start) {
+							const p1 = pageView.pageViewSize(sparse.overrides.get(end) || sparse.base);
+							w1 = p1.width * factor;
+							h1 = p1.height * factor;
+							groupWidth = w0 + w1 + spacing;
+							rowHeight = Math.max(h0, h1);
+						}
+						maxWidth = Math.max(maxWidth, groupWidth);
+						runs.push({
+							startRow: rowIdx, endRow: rowIdx, top, step: rowHeight + gap,
+							rowHeight, rowWidth: groupWidth, singleWidth: w0,
+							w0: Math.max(1, w0), h0: Math.max(1, h0),
+							w1: Math.max(1, w1), h1: Math.max(1, h1),
+							rawW0: w0, left0: 0, left1: 0, scale0: 1, scale1: 1, uniform: false,
+						});
+						top += rowHeight + gap;
+						cursor = rowIdx + 1;
+					}
+					if (cursor < rowCount) {
+						runs.push({
+							startRow: cursor, endRow: rowCount - 1, top, step: baseStep,
+							rowHeight: baseH, rowWidth: basePairW, singleWidth: baseW,
+							itemWidth: Math.max(1, baseW), itemHeight: Math.max(1, baseH),
+							left0: 0, left1: 0, lastLeft: 0, scale: 1, uniform: true,
+						});
+						top += (rowCount - cursor) * baseStep;
+					}
+					for (let r = 0; r < runs.length; r++) {
+						const run = runs[r];
+						if (run.uniform) {
+							run.left0 = (maxWidth - basePairW) / 2;
+							run.left1 = run.left0 + baseW + spacing;
+							run.lastLeft = (maxWidth - baseW) / 2;
+						} else {
+							const rowLeft = (maxWidth - run.rowWidth) / 2;
+							run.left0 = rowLeft;
+							run.left1 = rowLeft + run.rawW0 + spacing;
+						}
+					}
+					view.uniform = null;
+					view.runs = runs;
+					view.offsets = makeUniformOffsets(view);
+					view.heights = null;
+					view.widths = null;
+					view.lefts = null;
+					view.rowOffsets = null;
+					view.rowHeights = null;
+					view.rowWidths = null;
+					view.gap = gap;
+					view.total = Math.max(0, top - gap);
 					view.hostWidth = maxWidth;
 				} else {
 					const offsets = new Float64Array(count + 1);
@@ -3470,7 +3965,7 @@ export function createPageView(context) {
 					for (let rowIdx = 0; rowIdx < rowCount; rowIdx++) {
 						const start = rowIdx * 2;
 						const end = Math.min(count - 1, start + 1);
-						const p0 = pageView.pageViewSize(sparse ? (sparse.overrides.get(start) || sparse.base) : pageView.pageInfo(start));
+						const p0 = pageView.pageViewSize(pageView.pageInfo(start));
 						const w0 = p0.width * factor;
 						const h0 = p0.height * factor;
 						let groupWidth = w0, rowHeight = h0;
@@ -3478,7 +3973,7 @@ export function createPageView(context) {
 						heights[start] = Math.max(1, h0);
 						widths[start] = Math.max(1, w0);
 						if (end > start) {
-							const p1 = pageView.pageViewSize(sparse ? (sparse.overrides.get(end) || sparse.base) : pageView.pageInfo(end));
+							const p1 = pageView.pageViewSize(pageView.pageInfo(end));
 							const w1 = p1.width * factor;
 							const h1 = p1.height * factor;
 							groupWidth = w0 + w1 + spacing;
@@ -3504,6 +3999,7 @@ export function createPageView(context) {
 					offsets[count] = top;
 					rowOffsets[rowCount] = top;
 					view.uniform = null;
+					view.runs = null;
 					view.offsets = offsets;
 					view.heights = heights;
 					view.widths = widths;
@@ -3529,6 +4025,7 @@ export function createPageView(context) {
 					const w = Math.max(1, size.width * MM_TO_PX) * scale;
 					const step = h + gap;
 					view.uniform = { step, rowHeight: h, rowWidth: w, singleWidth: w, itemWidth: w, itemHeight: h, left0: 0, left1: 0, lastLeft: 0, scale: 1 };
+					view.runs = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.widths = null;
@@ -3538,13 +4035,72 @@ export function createPageView(context) {
 					view.gap = gap;
 					view.total = Math.max(0, count * step - gap);
 					view.hostWidth = Math.max(1, w);
+				} else if (sparse) {
+					const baseSize = pageView.pageViewSize(sparse.base);
+					const baseScale = pageView.pageScale(sparse.base, context.state.scale, context.state.fitMode, maxWidth);
+					const baseH = Math.max(1, baseSize.height * MM_TO_PX) * baseScale;
+					const baseW = Math.max(1, baseSize.width * MM_TO_PX) * baseScale;
+					const baseStep = baseH + gap;
+					const specialRows = [];
+					for (const idx of sparse.overrides.keys()) {
+						if (idx >= 0 && idx < count) specialRows.push(idx);
+					}
+					specialRows.sort((a, b) => a - b);
+					const runs = [];
+					let cursor = 0, top = 0, width = 1;
+					if (count > specialRows.length) width = Math.max(width, baseW);
+					for (let s = 0; s < specialRows.length; s++) {
+						const rowIdx = specialRows[s];
+						if (rowIdx > cursor) {
+							runs.push({
+								startRow: cursor, endRow: rowIdx - 1, top, step: baseStep,
+								rowHeight: baseH, rowWidth: baseW, singleWidth: baseW,
+								itemWidth: baseW, itemHeight: baseH,
+								left0: 0, left1: 0, lastLeft: 0, scale: 1, uniform: true,
+							});
+							top += (rowIdx - cursor) * baseStep;
+						}
+						const page = sparse.overrides.get(rowIdx) || sparse.base;
+						const size = pageView.pageViewSize(page);
+						const scale = pageView.pageScale(page, context.state.scale, context.state.fitMode, maxWidth);
+						const h = Math.max(1, size.height * MM_TO_PX) * scale;
+						const w = Math.max(1, size.width * MM_TO_PX) * scale;
+						width = Math.max(width, w);
+						runs.push({
+							startRow: rowIdx, endRow: rowIdx, top, step: h + gap,
+							rowHeight: h, rowWidth: w, singleWidth: w,
+							w0: w, h0: h, w1: 0, h1: 0, left0: 0, left1: 0, scale0: 1, scale1: 1, uniform: false,
+						});
+						top += h + gap;
+						cursor = rowIdx + 1;
+					}
+					if (cursor < count) {
+						runs.push({
+							startRow: cursor, endRow: count - 1, top, step: baseStep,
+							rowHeight: baseH, rowWidth: baseW, singleWidth: baseW,
+							itemWidth: baseW, itemHeight: baseH,
+							left0: 0, left1: 0, lastLeft: 0, scale: 1, uniform: true,
+						});
+						top += (count - cursor) * baseStep;
+					}
+					view.uniform = null;
+					view.runs = runs;
+					view.offsets = makeUniformOffsets(view);
+					view.heights = null;
+					view.widths = null;
+					view.rowOffsets = null;
+					view.rowHeights = null;
+					view.rowWidths = null;
+					view.gap = gap;
+					view.total = Math.max(0, top - gap);
+					view.hostWidth = width;
 				} else {
 					const offsets = new Float64Array(count + 1);
 					const heights = new Float64Array(count);
 					const widths = new Float64Array(count);
 					let width = 1, top = 0;
 					for (let index = 0; index < count; index++) {
-						const page = sparse ? (sparse.overrides.get(index) || sparse.base) : pageView.pageInfo(index);
+						const page = pageView.pageInfo(index);
 						const size = pageView.pageViewSize(page);
 						const scale = pageView.pageScale(page, context.state.scale, context.state.fitMode, maxWidth);
 						const h = Math.max(1, size.height * MM_TO_PX) * scale;
@@ -3557,6 +4113,7 @@ export function createPageView(context) {
 					}
 					offsets[count] = top;
 					view.uniform = null;
+					view.runs = null;
 					view.offsets = offsets;
 					view.heights = heights;
 					view.widths = widths;
@@ -3592,6 +4149,13 @@ export function createPageView(context) {
 			pageView.resetScrollTracker(view);
 		},
 
+		shellLayoutKey(page) {
+			if (!page) return "";
+			const scale = pageView.pageScale(page);
+			const pair = context.state.pageLayout > 1 && page.index % 2 === 0 && page.index + 1 < (context.state.doc?.pageCount || 0) ? 1 : 0;
+			return `${page.width}:${page.height}:${scale}:${context.state.rotation}:${pair}`;
+		},
+
 		layoutPageShell(shell, page) {
 			if (!page) return;
 			const width = Math.max(1, page.width * MM_TO_PX);
@@ -3604,8 +4168,10 @@ export function createPageView(context) {
 			shell.style.height = `${viewHeight * scale}px`;
 			shell.dataset.spreadCol = String(page.index % 2);
 			const pageCount = context.state.doc?.pageCount || 0;
-			if (context.state.pageLayout > 1 && page.index % 2 === 0 && page.index + 1 < pageCount) shell.dataset.spreadPair = "1";
+			const pair = context.state.pageLayout > 1 && page.index % 2 === 0 && page.index + 1 < pageCount ? 1 : 0;
+			if (pair) shell.dataset.spreadPair = "1";
 			else delete shell.dataset.spreadPair;
+			shell._layoutKey = `${page.width}:${page.height}:${scale}:${context.state.rotation}:${pair}`;
 			const surface = shellSurface(shell);
 			if (surface) {
 				surface.style.width = `${width}px`;
@@ -3705,11 +4271,15 @@ export function createPageView(context) {
 			const svg = renderKey ? container.querySelector(":scope > .thumb-svg") : null;
 			if (svg && pageView.thumbnailsVisible() && (state.pageCache.has(index) || state.thumbCache.has(index))) {
 				const detached = getDetachedThumbs(state);
-				detached.delete(index);
+				deleteDetachedThumb(detached, index);
 				detached.set(index, { renderKey, svg, page: container._page || null });
 				while (detached.size > DETACHED_THUMB_LIMIT) {
-					detached.delete(detached.keys().next().value);
+					deleteDetachedThumb(detached, detached.keys().next().value);
 				}
+				svg.remove();
+				container._page = null;
+			} else if (svg) {
+				revokeThumbNode(svg);
 				svg.remove();
 				container._page = null;
 			}
@@ -3721,13 +4291,18 @@ export function createPageView(context) {
 			if (!view || !doc) return;
 			const visible = pageView.thumbnailsVisible();
 			pageView.invalidateWindowMetrics(view);
-			const inset = visible ? pageView.windowInset(view) : Number.parseFloat(getComputedStyle(view.viewport).paddingTop) || 0;
+			const viewportStyle = getComputedStyle(view.viewport);
+			const inset = visible ? pageView.windowInset(view) : Number.parseFloat(viewportStyle.paddingTop) || 0;
+			const padBottom = Number.parseFloat(viewportStyle.paddingBottom) || 0;
 			const anchor = visible && view.rowCount > 0 ? pageView.pageWindowAnchor(view) : view.anchor || { index: context.state.pageIndex, offset: -inset };
+			const gap = Number.parseFloat(getComputedStyle(view.host).columnGap) || 0;
+			const viewportHeight = visible ? view.viewport.clientHeight : 0;
+			const hadScrollbar = visible ? view.viewport.scrollHeight > viewportHeight + 0.5 : false;
+			const scrollbarW = visible ? pageView.scrollbarWidth() : 0;
+			const initialWidth = pageView.thumbnailHostWidth() || view.width || 180;
 			view.rotation = context.state.rotation;
 			view.layout = context.state.pageLayout;
 			view.nodeStyles.clear();
-			view.host.classList.toggle("grouped-pages", context.state.pageLayout > 1);
-			const gap = Number.parseFloat(getComputedStyle(view.host).columnGap) || 0;
 			const count = doc.pageCount || 0;
 			const layout = context.state.pageLayout;
 			const rowCount = Math.ceil(count / layout);
@@ -3757,6 +4332,7 @@ export function createPageView(context) {
 						itemWidth: view.itemWidth, itemHeight: h,
 						left0: 0, left1: view.itemWidth + gap, lastLeft: 0, scale: pageScale,
 					};
+					view.runs = null;
 					view.offsets = makeUniformOffsets(view);
 					view.heights = null;
 					view.lefts = null;
@@ -3766,7 +4342,91 @@ export function createPageView(context) {
 					view.rowWidths = null;
 					view.gap = gap;
 					view.total = Math.ceil(Math.max(0, rowCount * step - gap));
-					view.host.style.height = `${Math.min(SCROLL_SEGMENT_SIZE, view.total)}px`;
+					return;
+				}
+				if (sparse) {
+					const baseSize = pageView.pageViewSize(sparse.base);
+					const baseValid = baseSize && baseSize.width > 0 && baseSize.height > 0 && Number.isFinite(baseSize.width) && Number.isFinite(baseSize.height);
+					const innerWidth = Math.max(1, view.itemWidth - 20);
+					const baseScale = layout === 1 ? 1 : (baseValid ? innerWidth / baseSize.width : 1);
+					const baseH = layout === 1
+						? Math.max(1, width - 20) * (baseValid ? baseSize.height / baseSize.width : 1 / 0.707) + 66
+						: (baseValid ? Math.max(1, baseSize.height) * baseScale : innerWidth / 0.707) + 66;
+					const baseStep = baseH + gap;
+					const specialSet = new Set();
+					for (const idx of sparse.overrides.keys()) {
+						if (idx >= 0 && idx < count) specialSet.add(Math.floor(idx / layout));
+					}
+					const specialRows = [...specialSet].sort((a, b) => a - b);
+					const runs = [];
+					let cursor = 0, top = 0;
+					for (let s = 0; s < specialRows.length; s++) {
+						const rowIdx = specialRows[s];
+						if (rowIdx > cursor) {
+							runs.push({
+								startRow: cursor, endRow: rowIdx - 1, top, step: baseStep,
+								rowHeight: baseH, rowWidth: width, singleWidth: width,
+								itemWidth: view.itemWidth, itemHeight: baseH,
+								left0: 0, left1: view.itemWidth + gap, lastLeft: 0, scale: baseScale, uniform: true,
+							});
+							top += (rowIdx - cursor) * baseStep;
+						}
+						const start = rowIdx * layout;
+						const end = Math.min(count - 1, start + layout - 1);
+						if (layout === 1) {
+							const size = pageView.pageViewSize(sparse.overrides.get(start) || sparse.base);
+							const ratio = size.width > 0 && size.height > 0 ? size.height / size.width : 1 / 0.707;
+							const h = Math.max(1, width - 20) * ratio + 66;
+							runs.push({
+								startRow: rowIdx, endRow: rowIdx, top, step: h + gap,
+								rowHeight: h, rowWidth: width, singleWidth: width,
+								w0: view.itemWidth, h0: h, w1: 0, h1: 0,
+								left0: 0, left1: 0, scale0: 1, scale1: 1, uniform: false,
+							});
+							top += h + gap;
+						} else {
+							const s0 = pageView.pageViewSize(sparse.overrides.get(start) || sparse.base);
+							const v0 = s0 && s0.width > 0 && s0.height > 0 && Number.isFinite(s0.width) && Number.isFinite(s0.height);
+							const scale0 = v0 ? innerWidth / s0.width : 1;
+							let rowPaperHeight = v0 ? Math.max(1, s0.height) * scale0 : innerWidth / 0.707;
+							let scale1 = 1;
+							if (end > start) {
+								const s1 = pageView.pageViewSize(sparse.overrides.get(end) || sparse.base);
+								const v1 = s1 && s1.width > 0 && s1.height > 0 && Number.isFinite(s1.width) && Number.isFinite(s1.height);
+								scale1 = v1 ? innerWidth / s1.width : 1;
+								rowPaperHeight = Math.max(rowPaperHeight, v1 ? Math.max(1, s1.height) * scale1 : innerWidth / 0.707);
+							}
+							const h = rowPaperHeight + 66;
+							runs.push({
+								startRow: rowIdx, endRow: rowIdx, top, step: h + gap,
+								rowHeight: h, rowWidth: width, singleWidth: width,
+								w0: view.itemWidth, h0: h, w1: view.itemWidth, h1: h,
+								left0: 0, left1: view.itemWidth + gap, scale0, scale1, uniform: false,
+							});
+							top += h + gap;
+						}
+						cursor = rowIdx + 1;
+					}
+					if (cursor < rowCount) {
+						runs.push({
+							startRow: cursor, endRow: rowCount - 1, top, step: baseStep,
+							rowHeight: baseH, rowWidth: width, singleWidth: width,
+							itemWidth: view.itemWidth, itemHeight: baseH,
+							left0: 0, left1: view.itemWidth + gap, lastLeft: 0, scale: baseScale, uniform: true,
+						});
+						top += (rowCount - cursor) * baseStep;
+					}
+					view.uniform = null;
+					view.runs = runs;
+					view.offsets = makeUniformOffsets(view);
+					view.heights = null;
+					view.lefts = null;
+					view.scales = null;
+					view.rowOffsets = null;
+					view.rowHeights = null;
+					view.rowWidths = null;
+					view.gap = gap;
+					view.total = Math.ceil(Math.max(0, top - gap));
 					return;
 				}
 				const offsets = new Float64Array(count + 1);
@@ -3780,7 +4440,7 @@ export function createPageView(context) {
 					const start = rowIdx * layout;
 					const end = Math.min(count - 1, start + layout - 1);
 					if (layout === 1) {
-						const size = pageView.pageViewSize(sparse ? (sparse.overrides.get(start) || sparse.base) : pageView.pageInfo(start));
+						const size = pageView.pageViewSize(pageView.pageInfo(start));
 						const ratio = size.width > 0 && size.height > 0 ? size.height / size.width : 1 / 0.707;
 						const h = Math.max(1, width - 20) * ratio + 66;
 						heights[start] = h;
@@ -3791,7 +4451,7 @@ export function createPageView(context) {
 					const innerWidth = Math.max(1, view.itemWidth - 20);
 					let rowPaperHeight = 0;
 					for (let index = start; index <= end; index++) {
-						const size = pageView.pageViewSize(sparse ? (sparse.overrides.get(index) || sparse.base) : pageView.pageInfo(index));
+						const size = pageView.pageViewSize(pageView.pageInfo(index));
 						const valid = size && size.width > 0 && size.height > 0 && Number.isFinite(size.width) && Number.isFinite(size.height);
 						const pageScale = valid ? innerWidth / size.width : 1;
 						scales[index] = pageScale;
@@ -3811,6 +4471,7 @@ export function createPageView(context) {
 				offsets[count] = top;
 				rowOffsets[rowCount] = top;
 				view.uniform = null;
+				view.runs = null;
 				view.offsets = offsets;
 				view.heights = heights;
 				view.lefts = lefts;
@@ -3820,18 +4481,21 @@ export function createPageView(context) {
 				view.rowWidths = null;
 				view.gap = gap;
 				view.total = Math.ceil(Math.max(0, top - gap));
-				view.host.style.height = `${Math.min(SCROLL_SEGMENT_SIZE, view.total)}px`;
 			};
-			if (visible && !uniform && rowCount > 0 && view.viewport.scrollHeight <= view.viewport.clientHeight && rowCount * 106 > view.viewport.clientHeight) {
-				view.host.style.height = `${Math.min(SCROLL_SEGMENT_SIZE, Math.max(view.viewport.clientHeight + 1, rowCount * 120))}px`;
-			}
-			let width = pageView.thumbnailHostWidth() || view.width || 180;
+			let width = initialWidth;
 			measure(width);
-			const nextWidth = pageView.thumbnailHostWidth();
-			if (nextWidth && Math.abs(nextWidth - width) >= 1) {
-				measure(nextWidth);
-				view.width = nextWidth;
+			if (visible && scrollbarW > 0 && viewportHeight > 0) {
+				const willHaveScrollbar = view.total + inset + padBottom > viewportHeight + 0.5;
+				if (willHaveScrollbar !== hadScrollbar) {
+					const predictedWidth = Math.max(1, width + (willHaveScrollbar ? -scrollbarW : scrollbarW));
+					if (Math.abs(predictedWidth - width) >= 1) {
+						width = predictedWidth;
+						measure(width);
+					}
+				}
 			}
+			view.host.classList.toggle("grouped-pages", context.state.pageLayout > 1);
+			view.host.style.height = `${Math.min(SCROLL_SEGMENT_SIZE, view.total)}px`;
 			pageView.syncVirtualWheel(view);
 			for (const [index, button] of view.nodes) {
 				pageView.layoutThumbnail(button, pageView.pageInfo(index));
@@ -3969,7 +4633,7 @@ export function createPageView(context) {
 		resetThumbnails() {
 			clearThumbRefreshTimers();
 			context.state.visibleThumbnails.clear();
-			getDetachedThumbs(context.state).clear();
+			clearDetachedThumbs(context.state);
 			if (context.state.thumbnailObserver) {
 				context.state.thumbnailObserver.disconnect();
 				context.state.thumbnailObserver = null;
@@ -4028,6 +4692,8 @@ export function createPageView(context) {
 			if (svgText && container.dataset.renderKey === renderKey) {
 				return;
 			}
+			const prevNode = container.querySelector(":scope > .thumb-svg");
+			if (prevNode) revokeThumbNode(prevNode);
 			delete container.dataset.renderKey;
 			container.replaceChildren();
 			if (!svgText) {
@@ -4047,13 +4713,60 @@ export function createPageView(context) {
 				container._page = cached.page || page || pageView.getThumbnailPage(index);
 				return;
 			}
+			const resolvedPage = page || pageView.getThumbnailPage(index);
 			try {
+				if (resolvedPage?.raster && resolvedPage.imageNames?.length === 1) {
+					const imageEntry = context.state.svgImages.get(resolvedPage.imageNames[0]);
+					if (imageEntry?.url) {
+						const img = document.createElement("img");
+						img.className = "thumb-svg";
+						img.decoding = "async";
+						img.draggable = false;
+						img.alt = "";
+						img.src = imageEntry.url;
+						container.classList.remove("pending", "error");
+						container.append(img);
+						container.dataset.renderKey = renderKey;
+						container._page = resolvedPage;
+						return;
+					}
+				}
+				if (canRenderThumbAsBlob(svgText, resolvedPage)) {
+					const blob = new Blob([ensureStandaloneSVGMarkup(svgText)], { type: "image/svg+xml" });
+					const blobUrl = URL.createObjectURL(blob);
+					const img = document.createElement("img");
+					img.className = "thumb-svg";
+					img.decoding = "async";
+					img.draggable = false;
+					img.alt = "";
+					img._blobUrl = blobUrl;
+					img.addEventListener("error", () => {
+						revokeThumbNode(img);
+						if (img.parentNode !== container || openSeq !== context.state.openSeq) return;
+						try {
+							const fallback = pageView.parseSVG(svgText, `t${openSeq}-${index}`);
+							fallback.classList.add("thumb-svg");
+							img.replaceWith(fallback);
+						} catch {
+							container._page = null;
+							delete container.dataset.renderKey;
+							container.classList.add("error");
+							container.textContent = String(index + 1);
+						}
+					}, { once: true });
+					img.src = blobUrl;
+					container.classList.remove("pending", "error");
+					container.append(img);
+					container.dataset.renderKey = renderKey;
+					container._page = resolvedPage;
+					return;
+				}
 				const svg = pageView.parseSVG(svgText, `t${openSeq}-${index}`);
 				svg.classList.add("thumb-svg");
 				container.classList.remove("pending", "error");
 				container.append(svg);
 				container.dataset.renderKey = renderKey;
-				container._page = page || pageView.getThumbnailPage(index);
+				container._page = resolvedPage;
 			} catch {
 				container._page = null;
 				container.classList.add("error");
@@ -4100,7 +4813,7 @@ export function createPageView(context) {
 						if (!context.state.viewerFastScroll && pageView.thumbnailsVisible()) pageView.renderThumbnail(index, openSeq);
 					}
 					pageView.prunePageRenderQueue();
-					pageView.trimPageCache();
+					pageView.scheduleTrimPageCache();
 				}, {
 					root: context.el.navigationContent,
 					rootMargin: "180px 0px",
@@ -4129,7 +4842,7 @@ export function createPageView(context) {
 				}
 				await pageView.queueThumbPresentation(index, openSeq);
 				if (!current()) return;
-				pageView.trimPageCache();
+				pageView.scheduleTrimPageCache();
 			} catch (err) {
 				if (err?.name === "AbortError" || !current()) return;
 				pageView.markThumbnailError(index);
@@ -4150,7 +4863,7 @@ export function createPageView(context) {
 
 		scheduleThumbnailRefresh(index, openSeq = context.state.openSeq) {
 			const state = context.state;
-			getDetachedThumbs(state).delete(index);
+			deleteDetachedThumb(getDetachedThumbs(state), index);
 			const existing = thumbRefreshTimers.get(index);
 			if (existing) {
 				clearTimeout(existing.timer);
@@ -4183,6 +4896,8 @@ export function createPageView(context) {
 			const thumb = thumbPaper(context.state.thumbnailWindow?.nodes.get(index))
 				|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
 			if (thumb) {
+				const prevNode = thumb.querySelector(":scope > .thumb-svg");
+				if (prevNode) revokeThumbNode(prevNode);
 				thumb._page = null;
 				delete thumb.dataset.renderKey;
 				thumb.classList.add("error");
@@ -4463,7 +5178,85 @@ export function createPageView(context) {
 			}
 		},
 
+		flushScalePreview() {
+			const rt = getRuntimeState(context.state);
+			const session = rt.zoomSession;
+			if (!session) return false;
+			const { targetScale, anchor } = session;
+			clearZoomPreview(context.state);
+			pageView.setScale(targetScale, true, "free", { anchor });
+			return true;
+		},
+
+		previewScale(nextScale, options = null) {
+			if (!context.state.doc) return;
+			const state = context.state;
+			const rt = getRuntimeState(state);
+			const clamped = Math.min(4, Math.max(0.2, nextScale));
+			if (hasPendingEdit()) {
+				rt.pendingScale = clamped;
+				context.el.zoomLabel.textContent = `${Math.round(clamped * 100)}%`;
+				deferAfterPendingEdit(context.documentTab(), () => {
+					const target = rt.pendingScale;
+					rt.pendingScale = null;
+					if (target !== null && state === context.state && state.doc) {
+						pageView.setScale(target, true, "free");
+					}
+				});
+				return;
+			}
+			rt.pendingScale = null;
+			const currentBase = rt.zoomSession ? rt.zoomSession.baseScale : pageView.pageScale(pageView.currentPageInfo());
+			if (!rt.zoomSession) {
+				const anchor = pageView.scaleAnchor();
+				const host = context.el.svgHost;
+				const viewer = context.el.viewerPanel;
+				const hostRect = host.getBoundingClientRect();
+				const viewerRect = viewer.getBoundingClientRect();
+				const originX = (viewerRect.left + viewer.clientLeft + viewer.clientWidth / 2) - hostRect.left;
+				const originY = (viewerRect.top + viewer.clientTop + viewer.clientHeight * 0.45) - hostRect.top;
+				rt.zoomSession = {
+					baseScale: Math.max(0.05, currentBase),
+					targetScale: clamped,
+					anchor,
+					originX,
+					originY,
+					frame: 0,
+					timer: 0,
+					openSeq: state.openSeq,
+				};
+			} else {
+				rt.zoomSession.targetScale = clamped;
+			}
+			const session = rt.zoomSession;
+			context.el.zoomLabel.textContent = `${Math.round(clamped * 100)}%`;
+			if (!session.frame) {
+				session.frame = requestAnimationFrame(() => {
+					session.frame = 0;
+					if (rt.zoomSession !== session || state !== context.state || session.openSeq !== state.openSeq) return;
+					const ratio = session.targetScale / session.baseScale;
+					const host = context.el.svgHost;
+					host.style.transformOrigin = `${session.originX}px ${session.originY}px`;
+					host.style.transform = `scale(${ratio})`;
+				});
+			}
+			if (session.timer) clearTimeout(session.timer);
+			session.timer = setTimeout(() => {
+				session.timer = 0;
+				if (rt.zoomSession !== session || state !== context.state || session.openSeq !== state.openSeq) return;
+				pageView.flushScalePreview();
+			}, options?.delay ?? SCALE_COMMIT_DELAY);
+		},
+
+		stepScale(delta) {
+			if (!context.state.doc) return;
+			const rt = getRuntimeState(context.state);
+			const current = rt.pendingScale ?? (rt.zoomSession ? rt.zoomSession.targetScale : pageView.pageScale(pageView.currentPageInfo()));
+			pageView.previewScale(current + delta);
+		},
+
 		setScale(nextScale, updateStatus = true, fitMode = "free", options = null) {
+			clearZoomPreview(context.state);
 			if (updateStatus !== false && hasPendingEdit()) {
 				deferAfterPendingEdit(context.documentTab(), () => pageView.setScale(nextScale, true, fitMode, options));
 				return;
@@ -4481,16 +5274,26 @@ export function createPageView(context) {
 			appliedWidthFitTarget = widthFitTarget;
 			context.state.fitMode = fitMode;
 			context.state.scale = scale;
-			const prevClientHeight = context.el.viewerPanel.clientHeight;
+			const viewer = context.el.viewerPanel;
+			const prevClientHeight = viewer.clientHeight;
+			const prevScrollW = viewer.scrollWidth;
+			const prevClientW = viewer.clientWidth;
 			pageView.updateFitSpace();
-			const readGap = () => context.state.continuous ? 0
-				: Math.max(context.state.pageLayout > 1 ? PAGE_LAYOUT_GAP : 0, Number.parseFloat(getComputedStyle(context.el.svgHost).rowGap) || 0);
+			const rt = getRuntimeState(context.state);
+			const readGap = () => {
+				if (context.state.continuous) return 0;
+				if (rt.computedFitGap !== null) return Math.max(context.state.pageLayout > 1 ? PAGE_LAYOUT_GAP : 0, rt.computedFitGap);
+				return Math.max(context.state.pageLayout > 1 ? PAGE_LAYOUT_GAP : 0, Number.parseFloat(getComputedStyle(context.el.svgHost).rowGap) || 0);
+			};
 			let positioned = false;
 			if (layoutChanged || context.state.pageWindow && context.state.pageWindow.gap !== readGap()) {
 				if (layoutChanged) context.clearRegionHighlights();
 				pageView.layoutPages({ anchor, scrollToCurrent });
 				positioned = true;
-				if (context.el.viewerPanel.clientHeight !== prevClientHeight) {
+				const nextHostW = context.state.pageWindow?.hostWidth || 0;
+				const hadHScroll = prevScrollW > prevClientW + 0.5;
+				const mayHaveHScroll = nextHostW + pageView.pageSpace() * 2 > prevClientW + 0.5;
+				if (hadHScroll !== mayHaveHScroll && viewer.clientHeight !== prevClientHeight) {
 					pageView.updateFitSpace();
 					if (context.state.pageWindow && context.state.pageWindow.gap !== readGap()) {
 						pageView.layoutPages({ anchor, scrollToCurrent });
@@ -4617,8 +5420,10 @@ export function createPageView(context) {
 		},
 
 		updateFitSpace() {
+			const rt = getRuntimeState(context.state);
 			const page = pageView.currentPageInfo();
 			if (!page || context.state.fitMode === "free") {
+				rt.computedFitGap = null;
 				context.el.viewerPanel.classList.remove("single-page-fits-height");
 				context.el.pageFrame.style.removeProperty("--fit-space");
 				context.el.pageFrame.style.removeProperty("--fit-gap");
@@ -4632,6 +5437,7 @@ export function createPageView(context) {
 			context.el.viewerPanel.classList.toggle("single-page-fits-height", context.state.doc.pageCount === 1 && height <= context.el.viewerPanel.clientHeight - base * 2 + 1);
 			const space = context.state.continuous ? 0 : Math.max(base, (context.el.viewerPanel.clientHeight - height) / 2);
 			const gap = context.state.continuous ? 0 : space + 2;
+			rt.computedFitGap = gap;
 			const nextSpace = `${space}px`, nextGap = `${gap}px`;
 			const changed = context.el.pageFrame.style.getPropertyValue("--fit-space").trim() !== nextSpace
 				|| context.el.pageFrame.style.getPropertyValue("--fit-gap").trim() !== nextGap;
@@ -4734,10 +5540,11 @@ export function createPageView(context) {
 			}
 		},
 
-		sanitizeSVG(root) {
+		sanitizeSVG(root, trusted = false) {
 			if (!root || root.localName?.toLowerCase() !== "svg") {
 				return document.createElementNS("http://www.w3.org/2000/svg", "svg");
 			}
+			if (trusted) return root;
 			sanitizeSVGAttributes(root);
 			const toRemove = [];
 			const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
@@ -4788,9 +5595,10 @@ export function createPageView(context) {
 					}
 				}
 			}
+			const safeFast = isSVGMarkupSafeFast(markup);
 			const template = document.createElement("template");
 			template.innerHTML = markup;
-			const cleaned = pageView.sanitizeSVG(template.content.firstElementChild);
+			const cleaned = pageView.sanitizeSVG(template.content.firstElementChild, safeFast);
 			const svg = document.adoptNode(cleaned);
 			if (needsPrefixWalk) pageView.prefixSVGIds(svg, prefix);
 			return svg;
@@ -4852,19 +5660,52 @@ export function createPageView(context) {
 			layer.className = "text-layer";
 			const measure = textMeasure ||= document.createElement("canvas").getContext("2d");
 			measure.font = "100px sans-serif";
+			const countNewlines = (str, from, to) => {
+				let n = 0;
+				let pos = str.indexOf("\n", from);
+				while (pos !== -1 && pos < to) {
+					n++;
+					pos = str.indexOf("\n", pos + 1);
+				}
+				return n;
+			};
 			let count = 0, started = performance.now();
 			for (const run of text.runs || []) {
 				const line = document.createElement("span");
 				line.className = "text-run";
-				const chars = Array.from(run.text);
+				const str = run.text || "";
+				let hasSurrogate = false;
+				for (let i = 0; i < str.length; i++) {
+					if ((str.charCodeAt(i) & 0xF800) === 0xD800) {
+						hasSurrogate = true;
+						break;
+					}
+				}
+				let runePos = 0, utf16Pos = 0;
+				const advanceToRune = target => {
+					if (!hasSurrogate) return Math.min(target, str.length);
+					if (target < runePos) {
+						runePos = 0;
+						utf16Pos = 0;
+					}
+					while (runePos < target && utf16Pos < str.length) {
+						const code = str.charCodeAt(utf16Pos);
+						utf16Pos += (code >= 0xD800 && code <= 0xDBFF && utf16Pos + 1 < str.length) ? 2 : 1;
+						runePos++;
+					}
+					return utf16Pos;
+				};
 				let end = 0;
 				for (const item of run.spans || []) {
-					const breaks = chars.slice(end, item.start).filter((char) => char === "\n").join("");
-					if (breaks) {
-						line.append(document.createTextNode(breaks));
+					const uEnd = advanceToRune(end);
+					const uStart = advanceToRune(item.start);
+					const breakCount = uStart > uEnd ? countNewlines(str, uEnd, uStart) : 0;
+					if (breakCount) {
+						line.append(document.createTextNode("\n".repeat(breakCount)));
 					}
+					const uItemEnd = advanceToRune(item.end);
 					const span = document.createElement("span");
-					const textValue = chars.slice(item.start, item.end).join("");
+					const textValue = str.slice(uStart, uItemEnd);
 					span.textContent = textValue;
 					let metrics = textWidthCache.get(textValue);
 					if (metrics === undefined) {
@@ -4892,9 +5733,10 @@ export function createPageView(context) {
 						started = performance.now();
 					}
 				}
-				const breaks = chars.slice(end).filter((char) => char === "\n").join("");
-				if (breaks) {
-					line.append(document.createTextNode(breaks));
+				const tailStart = advanceToRune(end);
+				const tailBreaks = tailStart < str.length ? countNewlines(str, tailStart, str.length) : 0;
+				if (tailBreaks) {
+					line.append(document.createTextNode("\n".repeat(tailBreaks)));
 				}
 				layer.append(line);
 			}

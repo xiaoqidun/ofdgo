@@ -685,7 +685,7 @@ func readerEntryPlainSize(r *Reader, name string) (int64, bool) {
 	if raw, ok := r.files[clean]; ok {
 		return int64(len(raw)), true
 	}
-	if f, ok := r.fileIndex[clean]; ok && f != nil && f.UncompressedSize64 <= math.MaxInt64 {
+	if f, ok := r.zipFileByClean(clean); ok && f.UncompressedSize64 <= math.MaxInt64 {
 		return int64(f.UncompressedSize64), true
 	}
 	if r.encrypted != nil {
@@ -710,11 +710,12 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err := validateEncryptionOptions(options); err != nil {
 		return 0, err
 	}
-	if len(r.fileNames) == 0 {
+	if len(r.fileIndex) == 0 && len(r.files) == 0 && len(r.fileNames) == 0 && r.encryptedSource() == nil {
 		if err := r.indexPackageContext(ctx); err != nil {
 			return 0, err
 		}
 	}
+	fileNames := r.ensureFileNames()
 	provider := options.Provider
 	if provider == nil {
 		provider = GMCryptoProvider{}
@@ -783,7 +784,7 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 			seed.Users = append(seed.Users, encryptionUser{Name: recipient.UserName, Role: recipient.UserType, Certificate: base64.StdEncoding.EncodeToString(certificate), Key: base64.StdEncoding.EncodeToString(wrapped), IV: base64.StdEncoding.EncodeToString(mapIV)})
 		}
 	}
-	names := slices.Sorted(maps.Keys(r.fileNames))
+	names := slices.Sorted(maps.Keys(fileNames))
 	entries := encryptionEntries{XMLName: xml.Name{Space: ofdNamespace2016, Local: "EncryptEntries"}, ID: id, Entries: make([]encryptionEntry, 0, len(names))}
 	entryIVs := make([][]byte, len(names))
 	defer func() {
@@ -1718,8 +1719,8 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	}
 	limit := r.entryLimit()
 	nodes := make(map[string]decryptNode, len(r.fileIndex)+len(r.files))
-	for name, f := range r.fileIndex {
-		nodes[name] = decryptNode{file: f}
+	for name, idx := range r.fileIndex {
+		nodes[name] = decryptNode{file: r.zip.File[idx]}
 	}
 	for name, raw := range r.files {
 		nodes[name] = decryptNode{raw: raw}

@@ -230,6 +230,7 @@ type gfxRecordState struct {
 	surfaceCache   *gfxSurfaceCache
 	pooledSurfaces []*gfxgo.Surface
 	transient      bool
+	batchExport    bool
 }
 
 // gfxRasterScene 持有预编译gfxgo不可变场景，支持并发无锁重复渲染与原子更新
@@ -388,6 +389,13 @@ func (DefaultBackend) Name() string { return "default" }
 // 返回: FontMetrics 字体度量, error 解析错误
 func (DefaultBackend) OpenFont(data []byte) (FontMetrics, error) {
 	return (SFNTBackend{}).OpenFont(data)
+}
+
+// OpenFontByDigest 使用独立字体后端按可选摘要读取字体度量
+// 入参: data 字体数据, digest 可选内容SHA-256摘要
+// 返回: FontMetrics 字体度量, error 解析错误
+func (DefaultBackend) OpenFontByDigest(data []byte, digest [32]byte) (FontMetrics, error) {
+	return (SFNTBackend{}).OpenFontByDigest(data, digest)
 }
 
 // ResolveFont 使用独立字体后端解析字体来源
@@ -1049,7 +1057,11 @@ func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *Ra
 	pxScale := gfxgo.Scale(scale, scale)
 	bg, commands := extractSceneBackground(page, w, h, scale)
 	rec := gfxgo.NewRecorder()
-	state := &gfxRecordState{surfaceCache: surfaceCache, transient: transient}
+	state := &gfxRecordState{
+		surfaceCache: surfaceCache,
+		transient:    transient,
+		batchExport:  batchRasterExportFromContext(ctx),
+	}
 	ok := false
 	defer func() {
 		if !ok {
@@ -1122,7 +1134,11 @@ func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, 
 	scale := r.dpi / 25.4
 	pxScale := gfxgo.Scale(scale, scale)
 	rec := gfxgo.NewRecorder()
-	state := &gfxRecordState{surfaceCache: surfaceCache, transient: transient}
+	state := &gfxRecordState{
+		surfaceCache: surfaceCache,
+		transient:    transient,
+		batchExport:  batchRasterExportFromContext(ctx),
+	}
 	ok := false
 	defer func() {
 		if !ok {
@@ -1187,8 +1203,13 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 	}
 	bounds := img.Bounds()
 	pxBytes := int64(bounds.Dx()) * int64(bounds.Dy()) * 4
-	canCache := state.surfaceCache != nil && ptrKey && !pagePrivate && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
-	useSharedCache := canCache && (shared || pxBytes < transientImageSurfaceThreshold || state.surfaceCache.markAndCheckShared(resPath))
+	canCache := state.surfaceCache != nil && ptrKey && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
+	var useSharedCache bool
+	if state.batchExport {
+		useSharedCache = canCache && (shared || state.surfaceCache.markAndCheckShared(resPath))
+	} else {
+		useSharedCache = canCache && (shared || (!pagePrivate && pxBytes < transientImageSurfaceThreshold) || state.surfaceCache.markAndCheckShared(resPath))
+	}
 	var surf *gfxgo.Surface
 	var err error
 	if useSharedCache {
@@ -1207,6 +1228,9 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 		if err != nil {
 			return nil, image.Rectangle{}, err
 		}
+		if resPath != "" {
+			state.surfaceCache.putByPath(resPath, surf)
+		}
 		if bounds.Dx() != surf.Width || bounds.Dy() != surf.Height {
 			bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+surf.Width, bounds.Min.Y+surf.Height)
 		}
@@ -1216,7 +1240,7 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 			return nil, image.Rectangle{}, decErr
 		}
 		bounds = source.Bounds()
-		if state.transient && (pagePrivate || pxBytes >= transientImageSurfaceThreshold || !canCache) {
+		if state.transient && (state.batchExport || pagePrivate || pxBytes >= transientImageSurfaceThreshold || !canCache) {
 			surf, err = gfxgo.SurfaceFromImagePooledContext(ctx, source, gfxgo.SRGB())
 			source = nil
 			if err != nil {

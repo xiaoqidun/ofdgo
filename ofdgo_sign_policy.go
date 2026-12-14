@@ -578,8 +578,8 @@ func (r *Reader) applySignatureCoverage(ctx context.Context, report *SignatureVe
 					required[clean] = true
 				}
 			}
-			for item, fileInfo := range r.fileIndex {
-				if !fileInfo.FileInfo().IsDir() {
+			for item, idx := range r.fileIndex {
+				if !r.zip.File[idx].FileInfo().IsDir() {
 					include(item)
 				}
 			}

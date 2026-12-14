@@ -4,6 +4,33 @@ const ASSETS = ["./", "ofdgo.css", "ofdgo.ico", "ofdgo.js", "ofdgo.json", "ofdgo
 	.map((path) => new URL(path, self.registration.scope).href);
 const CLIENT_PREFIX = new URL("__client/", self.registration.scope).href;
 let metaCachePromise = null;
+let activeBundle = null;
+const clientBundles = new Map();
+const openedCaches = new Map();
+
+function hydrateBundle(bundle) {
+	if (!bundle) return null;
+	if (!bundle.assetSet) bundle.assetSet = new Set(bundle.assets);
+	return bundle;
+}
+
+function openBundleCache(name) {
+	let pending = openedCaches.get(name);
+	if (!pending) {
+		pending = caches.open(name).catch((err) => {
+			if (openedCaches.get(name) === pending) openedCaches.delete(name);
+			throw err;
+		});
+		openedCaches.set(name, pending);
+	}
+	return pending;
+}
+
+function invalidateBundleCache() {
+	clientBundles.clear();
+	activeBundle = null;
+	openedCaches.clear();
+}
 
 function openMetaCache() {
 	if (!metaCachePromise) {
@@ -16,7 +43,12 @@ function openMetaCache() {
 }
 
 self.addEventListener("install", (event) => {
+	invalidateBundleCache();
 	event.waitUntil(openMetaCache());
+});
+
+self.addEventListener("activate", () => {
+	invalidateBundleCache();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -26,6 +58,21 @@ self.addEventListener("fetch", (event) => {
 		return;
 	}
 	event.respondWith((async () => {
+		if (!navigation && !event.resultingClientId) {
+			const cachedBundle = event.clientId ? clientBundles.get(event.clientId) : activeBundle;
+			if (cachedBundle) {
+				if (!cachedBundle.assetSet.has(url)) return fetch(event.request);
+				try {
+					const cache = await openBundleCache(cachedBundle.name);
+					const response = await cache.match(url);
+					if (response) return response;
+				} catch {}
+				if (event.clientId) clientBundles.delete(event.clientId);
+				if (activeBundle === cachedBundle) activeBundle = null;
+				openedCaches.delete(cachedBundle.name);
+			}
+			return readResource(event, false);
+		}
 		if (navigation) {
 			try {
 				await currentBundle(await openMetaCache());
@@ -115,21 +162,24 @@ async function currentBundle(meta) {
 
 async function readResource(event, navigation) {
 	const meta = await openMetaCache();
-	let bundle = await readBundle(meta, navigation ? self.registration.scope : CLIENT_PREFIX + event.clientId);
+	const url = resourceURL(event.request.url);
+	let bundle = hydrateBundle(await readBundle(meta, navigation ? self.registration.scope : CLIENT_PREFIX + event.clientId));
 	if (!bundle || !await caches.has(bundle.name)) {
-		const fallback = navigation ? null : await readBundle(meta, self.registration.scope);
+		const fallback = navigation ? null : hydrateBundle(await readBundle(meta, self.registration.scope));
 		if (!await isBundleComplete(fallback)) return fetch(event.request);
 		bundle = fallback;
-		if (event.clientId) await meta.put(CLIENT_PREFIX + event.clientId, Response.json(bundle));
+		if (event.clientId) await meta.put(CLIENT_PREFIX + event.clientId, Response.json({ name: bundle.name, assets: bundle.assets }));
 	}
+	if (navigation) activeBundle = bundle;
+	if (event.clientId) clientBundles.set(event.clientId, bundle);
 	if (event.resultingClientId) {
-		await meta.put(CLIENT_PREFIX + event.resultingClientId, Response.json(bundle));
+		clientBundles.set(event.resultingClientId, bundle);
+		await meta.put(CLIENT_PREFIX + event.resultingClientId, Response.json({ name: bundle.name, assets: bundle.assets }));
 	}
-	const url = resourceURL(event.request.url);
-	if (!bundle.assets.includes(url)) {
+	if (!bundle.assetSet.has(url)) {
 		return fetch(event.request);
 	}
-	const cache = await caches.open(bundle.name);
+	const cache = await openBundleCache(bundle.name);
 	return await cache.match(url) || fetch(event.request);
 }
 
@@ -166,7 +216,11 @@ async function updateBundle(meta) {
 			await cleanBundles(meta, bundle.name);
 			await meta.put(self.registration.scope, Response.json(bundle));
 		});
+		const hydrated = hydrateBundle(bundle);
+		activeBundle = hydrated;
+		openedCaches.set(bundle.name, Promise.resolve(cache));
 	} catch (err) {
+		openedCaches.delete(bundle.name);
 		await caches.delete(bundle.name);
 		throw err;
 	}
@@ -180,21 +234,29 @@ async function cleanBundles(meta, pending) {
 		if (!key.url.startsWith(CLIENT_PREFIX)) {
 			continue;
 		}
-		const client = await self.clients.get(key.url.slice(CLIENT_PREFIX.length));
+		const clientId = key.url.slice(CLIENT_PREFIX.length);
+		const client = await self.clients.get(clientId);
 		if (client) {
 			const bundle = await readBundle(meta, key);
 			if (bundle?.name) {
 				keep.add(bundle.name);
 			} else {
+				clientBundles.delete(clientId);
 				await meta.delete(key);
 			}
 		} else {
+			clientBundles.delete(clientId);
 			await meta.delete(key);
 		}
 	}
 	for (const name of await caches.keys()) {
 		if (name.startsWith(CACHE_PREFIX) && !keep.has(name)) {
+			openedCaches.delete(name);
 			await caches.delete(name);
 		}
 	}
+	for (const name of [...openedCaches.keys()]) {
+		if (!keep.has(name)) openedCaches.delete(name);
+	}
+	if (activeBundle && !keep.has(activeBundle.name)) activeBundle = null;
 }

@@ -3586,6 +3586,7 @@ body[data-hide-meta] .meta-panel {
 }
 
 .navigation-content.is-full-panel,
+#outlineList:not([hidden]),
 #searchPanel:not([hidden]),
 #annotationsPanel:not([hidden]) {
 	display: flex;
@@ -3610,11 +3611,73 @@ body[data-hide-meta] .meta-panel {
 	margin: 8px 12px 0;
 }
 
+#outlineList,
 #searchPanel,
 #annotationsPanel {
 	flex: 1;
 }
 
+#outlineList > .outline-tools {
+	margin: 12px 12px 0;
+	flex-shrink: 0;
+}
+
+.outline-virtual {
+	min-height: 0;
+	padding: 8px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
+	scrollbar-gutter: stable;
+	overflow-x: hidden;
+	overflow-y: auto;
+	flex: 1;
+}
+
+.outline-row {
+	display: flex;
+	align-items: flex-start;
+	padding-left: calc(var(--outline-depth, 0) * 14px);
+}
+
+.outline-toggle {
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 30px;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: var(--text-muted);
+	cursor: pointer;
+}
+
+.outline-toggle::before {
+	content: "";
+	width: 0;
+	height: 0;
+	border-top: 4px solid transparent;
+	border-bottom: 4px solid transparent;
+	border-left: 5px solid currentColor;
+	transition: transform 0.12s ease;
+}
+
+.outline-toggle[data-expanded="true"]::before {
+	transform: rotate(90deg);
+}
+
+.outline-toggle-spacer {
+	flex-shrink: 0;
+	width: 18px;
+	height: 30px;
+}
+
+.outline-row > .outline-link {
+	flex: 1;
+	min-width: 0;
+	width: auto;
+}
+
+#outlineList :focus-visible,
 #searchPanel :focus-visible,
 #annotationsPanel :focus-visible {
 	outline-offset: -2px;
@@ -3838,6 +3901,7 @@ button.outline-link:hover {
 .svg-host.virtual-pages > .page-shell {
 	top: 0;
 	left: 0;
+	contain: strict;
 }
 
 .page-list.virtual-pages > .page-list-item {
@@ -3980,6 +4044,9 @@ button.outline-link:hover {
 	top: 50%;
 	width: var(--thumb-width, 100%);
 	height: var(--thumb-height, 100%);
+	object-fit: fill;
+	pointer-events: none;
+	user-select: none;
 	transform: translate(-50%, -50%) rotate(var(--thumb-rotation, 0deg));
 }
 
@@ -4105,6 +4172,8 @@ button.outline-link:hover {
 	border: 2px solid var(--line);
 	border-top-color: var(--accent);
 	border-radius: 50%;
+	will-change: transform;
+	contain: strict;
 	animation: spin 0.8s linear infinite;
 }
 
@@ -4192,14 +4261,26 @@ button.outline-link:hover {
 .page-frame.continuous .page-shell::after {
 	content: "";
 	position: absolute;
-	inset: 0;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	top: auto;
+	height: 1px;
 	z-index: 3;
 	pointer-events: none;
-	box-shadow: inset 0 -1px 0 rgba(170, 183, 193, 0.48);
+	background: rgba(170, 183, 193, 0.48);
 }
 
-.page-frame.continuous .svg-host.two-page > .page-shell[data-spread-col="0"][data-spread-pair="1"]::after {
-	box-shadow: inset -1px 0 0 rgba(170, 183, 193, 0.55), inset 0 -1px 0 rgba(170, 183, 193, 0.48);
+.page-frame.continuous .svg-host.two-page > .page-shell[data-spread-col="0"][data-spread-pair="1"]::before {
+	content: "";
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	right: 0;
+	width: 1px;
+	z-index: 3;
+	pointer-events: none;
+	background: rgba(170, 183, 193, 0.55);
 }
 
 .page-shell.error,
@@ -4304,6 +4385,7 @@ button.outline-link:hover {
 	overflow: visible;
 }
 
+.editing .svg-host.virtual-pages > .page-shell,
 .editing .page-shell {
 	contain: layout style;
 }

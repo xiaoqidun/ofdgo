@@ -662,7 +662,11 @@ func (a *graphicObjectArena) allocFloat64(v float64) *float64 {
 // 入参: raw 属性原文
 // 返回: float64 浮点值, error 语法错误
 func parseXMLFloat(raw string) (float64, error) {
-	return strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	trimmed := strings.TrimSpace(raw)
+	if v, ok := parseOFDFastFloat(trimmed); ok {
+		return v, nil
+	}
+	return strconv.ParseFloat(trimmed, 64)
 }
 
 // parseXMLInt 解析XML整数属性，语义与标准库encoding/xml保持一致

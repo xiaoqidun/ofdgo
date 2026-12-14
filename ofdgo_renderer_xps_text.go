@@ -33,16 +33,17 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
-// xpsPageRenderer 实现PageVisitor并直接向xpsgo.Page追加矢量图元、文字与隔离透明组
+// xpsPageRenderer 实现PageVisitor并向xpsgo.DirectPageBuilder流式输出矢量图元、文字与隔离透明组
 type xpsPageRenderer struct {
 	ctx               context.Context
 	session           *xpsStreamSession
 	renderer          *Renderer
 	geometry          GeometryBackend
-	page              *xpsgo.Page
+	builder           *xpsgo.DirectPageBuilder
+	scratch           *xpsPageScratch
 	widthMM           float64
 	heightMM          float64
-	groupStack        []*xpsgo.Canvas
+	canvasDepth       int
 	pattern           bool
 	patternPage       *Matrix
 	patternReferences map[*Pattern]bool
@@ -81,7 +82,21 @@ type xpsPositionedCluster struct {
 	end   int
 }
 
-// renderPage 遍历单页OFD语义并生成原生XPS页面元素树
+// ensureScratch 返回当前渲染器可复用的临时缓冲集合，缺省时按需惰性创建
+// 返回: *xpsPageScratch 复用缓冲集合
+func (r *xpsPageRenderer) ensureScratch() *xpsPageScratch {
+	if r.scratch == nil {
+		r.scratch = newXPSPageScratch()
+		if r.glyphBounds != nil {
+			r.scratch.glyphBounds = r.glyphBounds
+		} else {
+			r.glyphBounds = r.scratch.glyphBounds
+		}
+	}
+	return r.scratch
+}
+
+// renderPage 遍历单页OFD语义并流式输出原生XPS页面内容
 // 入参: page 页面内容, fillWhite 是否绘制不透明白色页面背景
 // 返回: error 渲染或编码错误
 func (r *xpsPageRenderer) renderPage(page *PageContent, fillWhite bool) error {
@@ -95,19 +110,17 @@ func (r *xpsPageRenderer) renderPage(page *PageContent, fillWhite bool) error {
 	if fillWhite {
 		w := r.widthMM * codecxps.UnitPerMM
 		h := r.heightMM * codecxps.UnitPerMM
-		geo, err := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
-			MoveTo(xpsgo.Point{X: 0, Y: 0}).
-			LineTo(xpsgo.Point{X: w, Y: 0}).
-			LineTo(xpsgo.Point{X: w, Y: h}).
-			LineTo(xpsgo.Point{X: 0, Y: h}).
-			Close().
-			Build()
+		geo, err := r.ensureScratch().pathGB.Reset(xpsgo.GeometryNonZero).
+			Rect(xpsgo.Rect{Width: w, Height: h}).
+			View()
 		if err != nil {
 			return err
 		}
-		bg := xpsgo.NewPath(geo)
-		bg.Fill = xpsgo.SolidBrush(color.NRGBA{R: 255, G: 255, B: 255, A: 255})
-		r.appendElement(bg)
+		if err := r.builder.WritePathDirect(geo, &xpsgo.DirectPathOptions{
+			Fill: xpsgo.SolidDirectBrush(color.NRGBA{R: 255, G: 255, B: 255, A: 255}),
+		}); err != nil {
+			return err
+		}
 	}
 	prevCtx := r.renderer.pageContext
 	r.renderer.pageContext = r.ctx
@@ -122,24 +135,6 @@ func (r *xpsPageRenderer) renderPage(page *PageContent, fillWhite bool) error {
 	return nil
 }
 
-// appendElementRaw 直接向当前隔离组或页面根节点追加元素，不触发待合批字形刷新
-// 入参: elem 待追加的视觉元素
-func (r *xpsPageRenderer) appendElementRaw(elem xpsgo.Element) {
-	if len(r.groupStack) > 0 {
-		top := r.groupStack[len(r.groupStack)-1]
-		top.Elements = append(top.Elements, elem)
-		return
-	}
-	r.page.Elements = append(r.page.Elements, elem)
-}
-
-// appendElement 先刷新待合批字形再向当前隔离组或页面根节点追加元素，保证严格绘制顺序
-// 入参: elem 待追加的视觉元素
-func (r *xpsPageRenderer) appendElement(elem xpsgo.Element) {
-	r.flushPendingGlyphs()
-	r.appendElementRaw(elem)
-}
-
 // BeginTransparencyGroup 在XPS页面上压入带Opacity的隔离Canvas组，实现PageTransparencyGroups
 // 入参: alpha 0-255整体透明度
 // 返回: bool 是否成功开启
@@ -148,28 +143,34 @@ func (r *xpsPageRenderer) BeginTransparencyGroup(alpha uint8) bool {
 		return false
 	}
 	r.flushPendingGlyphs()
-	group := xpsgo.NewCanvas()
+	var opts xpsgo.DirectCanvasOptions
 	if alpha < 255 {
-		group.Opacity = float64(alpha) / 255.0
+		op := float64(alpha) / 255.0
+		opts.Opacity = &op
 	}
-	r.appendElementRaw(group)
-	r.groupStack = append(r.groupStack, group)
+	if err := r.builder.PushCanvas(&opts); err != nil {
+		r.session.recordErr(err)
+		return false
+	}
+	r.canvasDepth++
 	return true
 }
 
 // EndTransparencyGroup 弹出当前透明隔离组，实现PageTransparencyGroups
 func (r *xpsPageRenderer) EndTransparencyGroup() {
 	r.flushPendingGlyphs()
-	if len(r.groupStack) > 0 {
-		r.groupStack = r.groupStack[:len(r.groupStack)-1]
+	if r.canvasDepth > 0 {
+		r.canvasDepth--
+		if err := r.builder.PopCanvas(); err != nil {
+			r.session.recordErr(err)
+		}
 	}
 }
 
-// buildXPSTextGlyphsElement 将单段同行已定位字形簇构建为标准XPS Glyphs元素
-// 入参: ctx 取消Context, font 已注册字体, emSizeXPS DIP字号, fill 非预乘填充色, fauxBold 是否伪粗体, hasLin 是否有线性变换, xpsLin 线性矩阵, invLin 逆线性矩阵, allGlyphs 字形切片, run 字形簇切片
-// 返回: *xpsgo.Glyphs 构建完成的Glyphs元素, bool 是否成功构建, error 构建错误
-func buildXPSTextGlyphsElement(
-	ctx context.Context,
+// writeXPSTextGlyphsDirect 复用页级scratch切片直接向DirectPageBuilder流式写出标准XPS Glyphs元素
+// 入参: font 已注册字体, emSizeXPS DIP字号, fill 非预乘填充色, fauxBold 是否伪粗体, hasLin 是否有线性变换, xpsLin 线性矩阵, invLin 逆线性矩阵, allGlyphs 字形切片, run 字形簇切片
+// 返回: bool 是否满足推进约束并完成写出, error 流式写出错误
+func (r *xpsPageRenderer) writeXPSTextGlyphsDirect(
 	font *xpsExportFont,
 	emSizeXPS float64,
 	fill color.NRGBA,
@@ -178,13 +179,19 @@ func buildXPSTextGlyphsElement(
 	xpsLin, invLin xpsgo.Matrix,
 	allGlyphs []xpsPositionedGlyph,
 	run []xpsPositionedCluster,
-) (*xpsgo.Glyphs, bool, error) {
+) (bool, error) {
 	if len(run) == 0 {
-		return nil, true, nil
+		return true, nil
 	}
+	scratch := r.ensureScratch()
 	totalGlyphs := 0
 	hasAnyText := false
-	textsBuf := make([]string, len(run))
+	if cap(scratch.scratchTexts) < len(run) {
+		scratch.scratchTexts = make([]string, len(run))
+	} else {
+		scratch.scratchTexts = scratch.scratchTexts[:len(run)]
+	}
+	textsBuf := scratch.scratchTexts
 	for i, cl := range run {
 		totalGlyphs += cl.end - cl.start
 		textsBuf[i] = cleanGlyphText(cl.text)
@@ -193,11 +200,14 @@ func buildXPSTextGlyphsElement(
 		}
 	}
 	if totalGlyphs == 0 {
-		return nil, true, nil
+		return true, nil
 	}
 	first := allGlyphs[run[0].start]
 	origin := xpsgo.Point{X: first.xpsX, Y: first.xpsY}
-	localXsBuf := make([]float64, 0, totalGlyphs)
+	localXsBuf := scratch.scratchLocalXs[:0]
+	if cap(localXsBuf) < totalGlyphs {
+		localXsBuf = make([]float64, 0, totalGlyphs)
+	}
 	for _, cl := range run {
 		for _, g := range allGlyphs[cl.start:cl.end] {
 			dx, dy := g.xpsX-origin.X, g.xpsY-origin.Y
@@ -207,8 +217,19 @@ func buildXPSTextGlyphsElement(
 			localXsBuf = append(localXsBuf, dx)
 		}
 	}
-	clustersBuf := make([]xpsgo.GlyphBuildCluster, len(run))
-	itemsBuf := make([]xpsgo.GlyphBuildItem, totalGlyphs)
+	scratch.scratchLocalXs = localXsBuf
+	if cap(scratch.scratchClusters) < len(run) {
+		scratch.scratchClusters = make([]xpsgo.GlyphBuildCluster, len(run))
+	} else {
+		scratch.scratchClusters = scratch.scratchClusters[:len(run)]
+	}
+	clustersBuf := scratch.scratchClusters
+	if cap(scratch.scratchItems) < totalGlyphs {
+		scratch.scratchItems = make([]xpsgo.GlyphBuildItem, totalGlyphs)
+	} else {
+		scratch.scratchItems = scratch.scratchItems[:totalGlyphs]
+	}
+	itemsBuf := scratch.scratchItems
 	gIdx := 0
 	for ci, cl := range run {
 		txt := textsBuf[ci]
@@ -221,7 +242,7 @@ func buildXPSTextGlyphsElement(
 			if gIdx+1 < totalGlyphs {
 				adv := (localXsBuf[gIdx+1] - localXsBuf[gIdx]) * 100.0 / emSizeXPS
 				if !finite(adv) || adv < -1e-4 {
-					return nil, false, nil
+					return false, nil
 				}
 				if adv < 0 {
 					adv = 0
@@ -234,25 +255,24 @@ func buildXPSTextGlyphsElement(
 		}
 		clustersBuf[ci] = xpsgo.GlyphBuildCluster{Text: txt, Glyphs: itemsBuf[itemStart:gIdx]}
 	}
-	opts := &xpsgo.GlyphsBuildOptions{
-		Fill:                    xpsgo.SolidBrush(fill),
+	opts := xpsgo.DirectGlyphsOptions{
+		Fill:                    xpsgo.SolidDirectBrush(fill),
 		OmitDefaultAdvanceWidth: true,
 	}
 	if fauxBold {
 		opts.StyleSimulations = xpsgo.StyleSimulationBold
 	}
 	emitOrigin := origin
+	var mat xpsgo.Matrix
 	if hasLin {
 		emitOrigin = xpsgo.Point{}
-		mat := xpsgo.Matrix{A: xpsLin.A, B: xpsLin.B, C: xpsLin.C, D: xpsLin.D, E: origin.X, F: origin.Y}
+		mat = xpsgo.Matrix{A: xpsLin.A, B: xpsLin.B, C: xpsLin.C, D: xpsLin.D, E: origin.X, F: origin.Y}
 		opts.RenderTransform = &mat
 	}
-	gb := xpsgo.NewGlyphsBuilder(font.uri, font.resource, emSizeXPS)
-	glyphsElem, err := gb.BuildClusters(ctx, clustersBuf, emitOrigin, opts)
-	if err != nil || glyphsElem == nil {
-		return nil, false, err
+	if err := r.builder.WriteGlyphsDirect(font.uri, font.resource, emSizeXPS, emitOrigin, clustersBuf, &opts); err != nil {
+		return false, err
 	}
-	return glyphsElem, true, nil
+	return true, nil
 }
 
 // flushPendingGlyphs 将暂存的合批文本行提交为单个XPS Glyphs元素并清空暂存状态
@@ -263,8 +283,7 @@ func (r *xpsPageRenderer) flushPendingGlyphs() {
 		return
 	}
 	r.pendingGlyphs = nil
-	elem, ok, err := buildXPSTextGlyphsElement(
-		r.ctx,
+	ok, err := r.writeXPSTextGlyphsDirect(
 		pending.font,
 		pending.emSizeXPS,
 		pending.fill,
@@ -283,10 +302,6 @@ func (r *xpsPageRenderer) flushPendingGlyphs() {
 		} else {
 			r.session.recordErr(fmt.Errorf("failed to build XPS glyphs element"))
 		}
-		return
-	}
-	if elem != nil {
-		r.appendElementRaw(elem)
 	}
 }
 
@@ -485,16 +500,6 @@ func (r *xpsPageRenderer) drawOFDStamp(s Stamp) error {
 		clipBox = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 	}
 	u := codecxps.UnitPerMM
-	clipGeo, err := xpsgo.NewGeometryBuilder(xpsgo.GeometryNonZero).
-		MoveTo(xpsgo.Point{X: clipBox.X * u, Y: clipBox.Y * u}).
-		LineTo(xpsgo.Point{X: (clipBox.X + clipBox.W) * u, Y: clipBox.Y * u}).
-		LineTo(xpsgo.Point{X: (clipBox.X + clipBox.W) * u, Y: (clipBox.Y + clipBox.H) * u}).
-		LineTo(xpsgo.Point{X: clipBox.X * u, Y: (clipBox.Y + clipBox.H) * u}).
-		Close().
-		Build()
-	if err != nil {
-		return err
-	}
 	child := r.renderer.syncChildRenderer(reader)
 	child.transparentBackground = true
 	child.compatibility = CompatibilityOptions{
@@ -504,52 +509,77 @@ func (r *xpsPageRenderer) drawOFDStamp(s Stamp) error {
 	}
 	child.renderingStamp = true
 	alpha := r.renderer.compatibility.stampAlphaByte()
-	holder := xpsgo.NewCanvas()
-	holder.Clip = clipGeo
-	if alpha < 255 {
-		holder.Opacity = float64(alpha) / 255.0
-	}
+	r.flushPendingGlyphs()
+	pushedOuter := false
 	for _, ref := range doc.Pages.Page {
-		content, err := reader.readPageContentReadOnly(r.ctx, ref, false, false)
+		content, err := reader.readPageContentUncached(r.ctx, ref, false)
 		if err != nil {
+			if pushedOuter {
+				_ = r.builder.PopCanvas()
+			}
 			return err
 		}
 		sealBox, err := child.PageBoxContext(r.ctx, content)
 		if err != nil {
+			if pushedOuter {
+				_ = r.builder.PopCanvas()
+			}
 			return err
 		}
 		if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
 			continue
 		}
-		subPage := xpsgo.NewPage(sealBox.W*u, sealBox.H*u, "zh-CN")
-		subPR := &xpsPageRenderer{
-			ctx:      r.ctx,
-			session:  r.session,
-			renderer: child,
-			geometry: r.geometry,
-			page:     subPage,
-			widthMM:  sealBox.W,
-			heightMM: sealBox.H,
+		if !pushedOuter {
+			clipGeo, err := r.ensureScratch().clipGB.Reset(xpsgo.GeometryNonZero).
+				Rect(xpsgo.Rect{X: clipBox.X * u, Y: clipBox.Y * u, Width: clipBox.W * u, Height: clipBox.H * u}).
+				View()
+			if err != nil {
+				return err
+			}
+			outerOpts := xpsgo.DirectCanvasOptions{Clip: clipGeo}
+			if alpha < 255 {
+				op := float64(alpha) / 255.0
+				outerOpts.Opacity = &op
+			}
+			if err := r.builder.PushCanvas(&outerOpts); err != nil {
+				return err
+			}
+			pushedOuter = true
 		}
-		if err := subPR.renderPage(content, false); err != nil {
-			return err
-		}
-		if len(subPage.Elements) == 0 {
-			continue
-		}
-		inner := xpsgo.NewCanvas()
 		mat := xpsgo.Matrix{
 			A: s.Box.W / sealBox.W,
 			D: s.Box.H / sealBox.H,
 			E: s.Box.X * u,
 			F: s.Box.Y * u,
 		}
-		inner.RenderTransform = &mat
-		inner.Elements = subPage.Elements
-		holder.Elements = append(holder.Elements, inner)
+		if err := r.builder.PushCanvas(&xpsgo.DirectCanvasOptions{RenderTransform: &mat}); err != nil {
+			_ = r.builder.PopCanvas()
+			return err
+		}
+		subPR := &xpsPageRenderer{
+			ctx:         r.ctx,
+			session:     r.session,
+			renderer:    child,
+			geometry:    r.geometry,
+			builder:     r.builder,
+			scratch:     r.scratch,
+			widthMM:     sealBox.W,
+			heightMM:    sealBox.H,
+			glyphBounds: r.glyphBounds,
+		}
+		renderErr := subPR.renderPage(content, false)
+		popErr := r.builder.PopCanvas()
+		if renderErr != nil {
+			_ = r.builder.PopCanvas()
+			return renderErr
+		}
+		if popErr != nil {
+			_ = r.builder.PopCanvas()
+			return popErr
+		}
 	}
-	if len(holder.Elements) > 0 {
-		r.appendElement(holder)
+	if pushedOuter {
+		return r.builder.PopCanvas()
 	}
 	return nil
 }
@@ -681,7 +711,7 @@ func (r *xpsPageRenderer) buildClipGeometry(clip *GeometryPath, targetBounds Box
 	if err != nil {
 		return nil, false, err
 	}
-	geo, err := gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
+	geo, err := fillXPSGeometryBuilder(r.ensureScratch().clipGB, gp, xpsgo.GeometryNonZero, true, true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -729,7 +759,7 @@ func (r *xpsPageRenderer) emitSolidFill(path GeometryPath, col color.RGBA, evenO
 	if evenOdd {
 		rule = xpsgo.GeometryEvenOdd
 	}
-	geo, err := gfxPathToXPSGeometry(gp, rule)
+	geo, err := fillXPSGeometryBuilder(r.ensureScratch().pathGB, gp, rule, true, true)
 	if err != nil || geo == nil || len(geo.Figures) == 0 {
 		return err
 	}
@@ -742,13 +772,11 @@ func (r *xpsPageRenderer) emitSolidFill(path GeometryPath, col color.RGBA, evenO
 			return err
 		}
 	}
-	p := xpsgo.NewPath(geo)
-	p.Fill = xpsgo.SolidBrush(unpremultiplyRGBA(col))
-	if clipGeo != nil {
-		p.Clip = clipGeo
-	}
-	r.appendElement(p)
-	return nil
+	r.flushPendingGlyphs()
+	return r.builder.WritePathDirect(geo, &xpsgo.DirectPathOptions{
+		Fill: xpsgo.SolidDirectBrush(unpremultiplyRGBA(col)),
+		Clip: clipGeo,
+	})
 }
 
 // strokeGeometry 向XPS页面写入描边路径，常规纯色描边直出原生XPS描边，其余展开为填充轮廓
@@ -769,12 +797,14 @@ func (r *xpsPageRenderer) strokeGeometry(path GeometryPath, paint Paint, options
 		if err != nil || gp.Empty() {
 			return err
 		}
-		geo, err := gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
+		thickness := options.Width * codecxps.UnitPerMM
+		if thickness <= 0 {
+			return nil
+		}
+		scratch := r.ensureScratch()
+		geo, err := fillXPSGeometryBuilder(scratch.pathGB, gp, xpsgo.GeometryNonZero, false, true)
 		if err != nil || geo == nil || len(geo.Figures) == 0 {
 			return err
-		}
-		for i := range geo.Figures {
-			geo.Figures[i].IsFilled = false
 		}
 		var clipGeo *xpsgo.Geometry
 		if clip != nil {
@@ -789,42 +819,38 @@ func (r *xpsPageRenderer) strokeGeometry(path GeometryPath, paint Paint, options
 				return err
 			}
 		}
-		thickness := options.Width * codecxps.UnitPerMM
-		if thickness <= 0 {
-			return nil
-		}
-		p := xpsgo.NewPath(geo)
-		p.Stroke = xpsgo.SolidBrush(unpremultiplyRGBA(paint.Color))
-		p.StrokeThickness = thickness
 		capStyle := xpsCapFromString(options.Cap)
-		p.StrokeStartLineCap = capStyle
-		p.StrokeEndLineCap = capStyle
-		p.StrokeDashCap = capStyle
 		joinStyle, miter := xpsJoinFromOptions(options.Join, options.MiterLimit)
-		p.StrokeLineJoin = joinStyle
+		opts := xpsgo.DirectPathOptions{
+			Stroke:             xpsgo.SolidDirectBrush(unpremultiplyRGBA(paint.Color)),
+			StrokeThickness:    thickness,
+			StrokeStartLineCap: capStyle,
+			StrokeEndLineCap:   capStyle,
+			StrokeDashCap:      capStyle,
+			StrokeLineJoin:     joinStyle,
+			Clip:               clipGeo,
+		}
 		if miter >= 1 {
-			p.StrokeMiterLimit = miter
+			opts.StrokeMiterLimit = miter
 		}
 		if len(options.Dashes) > 0 {
 			if offset, dashes := normalizeDashPattern(options.DashOffset, options.Dashes); len(dashes) > 0 {
-				scaled := make([]float64, len(dashes))
-				for i, v := range dashes {
-					scaled[i] = v / options.Width
+				scaled := scratch.scratchDashes[:0]
+				for _, v := range dashes {
+					scaled = append(scaled, v/options.Width)
 				}
 				if len(scaled)%2 == 1 {
 					scaled = append(scaled, scaled...)
 				}
-				p.StrokeDashArray = scaled
+				scratch.scratchDashes = scaled
+				opts.StrokeDashArray = scaled
 				if offset != 0 {
-					p.StrokeDashOffset = offset / options.Width
+					opts.StrokeDashOffset = offset / options.Width
 				}
 			}
 		}
-		if clipGeo != nil {
-			p.Clip = clipGeo
-		}
-		r.appendElement(p)
-		return nil
+		r.flushPendingGlyphs()
+		return r.builder.WritePathDirect(geo, &opts)
 	}
 	outline, err := r.geometry.Stroke(path, options)
 	if err != nil {
@@ -894,15 +920,35 @@ func (r *xpsPageRenderer) fillGradient(path GeometryPath, paint Paint, evenOdd b
 	if !canNative {
 		return r.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
 	}
-	stops := make([]xpsgo.GradientStop, 0, len(s.Stops))
-	for _, st := range s.Stops {
+	scratch := r.ensureScratch()
+	needComps := len(s.Stops) * 3
+	if cap(scratch.scratchStopComps) < needComps {
+		scratch.scratchStopComps = make([]float64, needComps)
+	} else {
+		scratch.scratchStopComps = scratch.scratchStopComps[:needComps]
+	}
+	stops := scratch.scratchStops[:0]
+	for i, st := range s.Stops {
+		c := unpremultiplyRGBA(st.Color)
+		comp := scratch.scratchStopComps[i*3 : i*3+3]
+		var alpha float64
+		if c.A == 0 {
+			comp[0], comp[1], comp[2] = 0, 0, 0
+		} else {
+			alpha = float64(c.A) / 255
+			comp[0] = float64(c.R) / 255
+			comp[1] = float64(c.G) / 255
+			comp[2] = float64(c.B) / 255
+		}
 		stops = append(stops, xpsgo.GradientStop{
 			Offset: clampUnit(st.Offset),
-			Color:  xpsgo.SolidBrush(unpremultiplyRGBA(st.Color)).Color,
+			Color:  xpsgo.Color{Space: xpsgo.ColorSRGB, Alpha: alpha, Components: comp},
 		})
 	}
-	brush := buildNativeXPSGradientBrush(paint.Kind, effStart, effEnd, s.StartRadius, s.EndRadius, stops, spread, effMat)
-	if brush == nil {
+	scratch.scratchStops = stops
+	var xpsMat xpsgo.Matrix
+	directBrush, ok := buildNativeXPSDirectGradientBrush(paint.Kind, effStart, effEnd, s.StartRadius, s.EndRadius, stops, spread, effMat, &xpsMat)
+	if !ok {
 		return r.fillRasterizedShading(path, paint, evenOdd, clip, shdMatrix)
 	}
 	gp, err := geometryToGfxPath(path)
@@ -913,7 +959,7 @@ func (r *xpsPageRenderer) fillGradient(path GeometryPath, paint Paint, evenOdd b
 	if evenOdd {
 		rule = xpsgo.GeometryEvenOdd
 	}
-	geo, err := gfxPathToXPSGeometry(gp, rule)
+	geo, err := fillXPSGeometryBuilder(scratch.pathGB, gp, rule, true, true)
 	if err != nil || geo == nil || len(geo.Figures) == 0 {
 		return err
 	}
@@ -926,41 +972,39 @@ func (r *xpsPageRenderer) fillGradient(path GeometryPath, paint Paint, evenOdd b
 			return err
 		}
 	}
-	p := xpsgo.NewPath(geo)
-	p.Fill = brush
-	if clipGeo != nil {
-		p.Clip = clipGeo
-	}
-	r.appendElement(p)
-	return nil
+	r.flushPendingGlyphs()
+	return r.builder.WritePathDirect(geo, &xpsgo.DirectPathOptions{
+		Fill: directBrush,
+		Clip: clipGeo,
+	})
 }
 
-// buildNativeXPSGradientBrush 按OFD渐变几何与矩阵构造XPS原生线性或同心径向渐变画刷
-// 入参: kind 渐变类型, start 起点或起始圆心, end 终点或结束圆心, r0 起始半径, r1 结束半径, stops XPS色标, spread 延展模式, m 局部到页面毫米变换矩阵
-// 返回: *xpsgo.Brush XPS渐变画刷
-func buildNativeXPSGradientBrush(kind PaintKind, start, end Point, r0, r1 float64, stops []xpsgo.GradientStop, spread xpsgo.SpreadMethod, m Matrix) *xpsgo.Brush {
+// buildNativeXPSDirectGradientBrush 按OFD渐变几何与矩阵构造值类型XPS原生流式渐变画刷，避免*xpsgo.Brush堆分配
+// 入参: kind 渐变类型, start 起点或起始圆心, end 终点或结束圆心, r0 起始半径, r1 结束半径, stops XPS色标, spread 延展模式, m 局部到页面毫米变换矩阵, matStorage 调用方栈上矩阵存储指针
+// 返回: xpsgo.DirectBrush XPS流式画刷值, bool 是否可原生表示
+func buildNativeXPSDirectGradientBrush(kind PaintKind, start, end Point, r0, r1 float64, stops []xpsgo.GradientStop, spread xpsgo.SpreadMethod, m Matrix, matStorage *xpsgo.Matrix) (xpsgo.DirectBrush, bool) {
 	if len(stops) == 0 {
-		return nil
+		return xpsgo.DirectBrush{}, false
 	}
 	if len(stops) == 1 {
-		return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: 1, Color: stops[0].Color}
+		return xpsgo.ColorDirectBrush(stops[0].Color), true
 	}
 	u := codecxps.UnitPerMM
 	toXPS := func(pt Point) xpsgo.Point {
 		tx, ty := m.Transform(pt.X, pt.Y)
 		return xpsgo.Point{X: tx * u, Y: ty * u}
 	}
-	xpsMat := xpsgo.Matrix{A: m.a * u, B: m.b * u, C: m.c * u, D: m.d * u, E: m.e * u, F: m.f * u}
+	*matStorage = xpsgo.Matrix{A: m.a * u, B: m.b * u, C: m.c * u, D: m.d * u, E: m.e * u, F: m.f * u}
 	if kind == PaintLinear {
-		var b *xpsgo.Brush
+		var b xpsgo.DirectBrush
 		if matrixIsSimilarity(m) {
-			b = xpsgo.LinearGradientBrush(toXPS(start), toXPS(end), stops)
+			b = xpsgo.LinearGradientDirectBrush(toXPS(start), toXPS(end), stops)
 		} else {
-			b = xpsgo.LinearGradientBrush(xpsgo.Point{X: start.X, Y: start.Y}, xpsgo.Point{X: end.X, Y: end.Y}, stops)
-			b.Transform = &xpsMat
+			b = xpsgo.LinearGradientDirectBrush(xpsgo.Point{X: start.X, Y: start.Y}, xpsgo.Point{X: end.X, Y: end.Y}, stops)
+			b.Transform = matStorage
 		}
 		b.SpreadMethod = spread
-		return b
+		return b, true
 	}
 	c0, c1 := start, end
 	if r0 > r1 {
@@ -973,11 +1017,11 @@ func buildNativeXPSGradientBrush(kind PaintKind, start, end Point, r0, r1 float6
 		stops = rev
 	}
 	if r1 <= 1e-6 {
-		return &xpsgo.Brush{Kind: xpsgo.BrushSolidColor, Opacity: 1, Color: stops[len(stops)-1].Color}
+		return xpsgo.ColorDirectBrush(stops[len(stops)-1].Color), true
 	}
 	if r0 > 1e-6 {
 		if math.Hypot(c1.X-c0.X, c1.Y-c0.Y) > 1e-6 {
-			return nil
+			return xpsgo.DirectBrush{}, false
 		}
 		r0Ratio := clampUnit(r0 / r1)
 		remapped := make([]xpsgo.GradientStop, 0, len(stops)+1)
@@ -991,18 +1035,18 @@ func buildNativeXPSGradientBrush(kind PaintKind, start, end Point, r0, r1 float6
 		stops = remapped
 	}
 	axisAligned := math.Abs(m.b) <= 1e-9 && math.Abs(m.c) <= 1e-9 && m.a > 0 && m.d > 0
-	var b *xpsgo.Brush
+	var b xpsgo.DirectBrush
 	if axisAligned {
 		sx := math.Hypot(m.a, m.b) * u
 		sy := math.Hypot(m.c, m.d) * u
-		b = xpsgo.RadialGradientBrush(toXPS(c1), toXPS(c0), max(1e-6, r1*sx), max(1e-6, r1*sy), stops)
+		b = xpsgo.RadialGradientDirectBrush(toXPS(c1), toXPS(c0), max(1e-6, r1*sx), max(1e-6, r1*sy), stops)
 	} else {
 		rad := max(1e-6, r1)
-		b = xpsgo.RadialGradientBrush(xpsgo.Point{X: c1.X, Y: c1.Y}, xpsgo.Point{X: c0.X, Y: c0.Y}, rad, rad, stops)
-		b.Transform = &xpsMat
+		b = xpsgo.RadialGradientDirectBrush(xpsgo.Point{X: c1.X, Y: c1.Y}, xpsgo.Point{X: c0.X, Y: c0.Y}, rad, rad, stops)
+		b.Transform = matStorage
 	}
 	b.SpreadMethod = spread
-	return b
+	return b, true
 }
 
 // fillRasterizedShading 使用光栅后端局部采样复杂渐变或网格为XPS图像画刷
@@ -1133,6 +1177,7 @@ func (r *xpsPageRenderer) fillPattern(path GeometryPath, evenOdd bool, clip *Geo
 	if r.patternReferences == nil {
 		r.patternReferences = make(map[*Pattern]bool)
 	}
+	r.flushPendingGlyphs()
 	r.patternReferences[pattern.Pattern] = true
 	prevPattern := r.pattern
 	r.pattern = true
@@ -1464,9 +1509,9 @@ func (f *xpsExportFont) reverseCmapTable(metrics FontMetrics, data []byte) map[u
 }
 
 // xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
-// 入参: boundsCache 单工作Goroutine字形包围盒缓存, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
+// 入参: boundsCache 单工作Goroutine归一化EM字形包围盒缓存, scratch 可选页级复用缓冲, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
 // 返回: bool 是否需要输出裁剪容器
-func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
+func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScratch, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
 	if clip == nil {
 		return false
 	}
@@ -1490,7 +1535,7 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geomet
 		isDefaultGeom = true
 	}
 	if boundsCache != nil && isDefaultGeom {
-		key := xpsGlyphBoundsKey{digest: prepared.digest, size: sizeMM}
+		key := xpsGlyphBoundsKey{digest: prepared.digest}
 		if key.digest == ([32]byte{}) {
 			key.font = prepared
 		}
@@ -1510,7 +1555,14 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geomet
 			}
 		}
 		if len(missing) > 0 {
-			outlines, err := r.preparedOutlines(prepared, metrics, missing, sizeMM)
+			var dst []GeometryPath
+			if scratch != nil {
+				dst = scratch.scratchOutlines[:0]
+			}
+			outlines, err := r.preparedOutlinesEM(prepared, metrics, missing, dst)
+			if scratch != nil {
+				scratch.scratchOutlines = outlines
+			}
 			if err != nil {
 				return true
 			}
@@ -1528,10 +1580,11 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, r *Renderer, geomet
 		}
 		for _, g := range glyphs {
 			key.gid = g.gid
-			lb := boundsCache[key]
-			if lb == (Box{}) {
+			emBox := boundsCache[key]
+			if emBox == (Box{}) {
 				continue
 			}
+			lb := Box{X: emBox.X * sizeMM, Y: emBox.Y * sizeMM, W: emBox.W * sizeMM, H: emBox.H * sizeMM}
 			if boldPad > 0 {
 				lb.X -= boldPad
 				lb.Y -= boldPad
@@ -1655,9 +1708,11 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			return false
 		}
 	}
-	var allGlyphs []xpsPositionedGlyph
-	var runs [][]xpsPositionedCluster
-	var run []xpsPositionedCluster
+	scratch := pr.ensureScratch()
+	allGlyphs := scratch.scratchAllGlyphs[:0]
+	allClusters := scratch.scratchRun[:0]
+	runSpans := scratch.scratchRunSpans[:0]
+	runStart := 0
 	var lastGlyph xpsPositionedGlyph
 	hasLast := false
 	sameRun := func(prev, cur xpsPositionedGlyph) bool {
@@ -1668,11 +1723,11 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		return math.Abs(dy) <= 1e-2 && dx >= 0
 	}
 	commitRun := func() {
-		if len(run) == 0 {
+		if len(allClusters) <= runStart {
 			return
 		}
-		runs = append(runs, slices.Clone(run))
-		run = run[:0]
+		runSpans = append(runSpans, [2]int{runStart, len(allClusters)})
+		runStart = len(allClusters)
 		hasLast = false
 	}
 	resolveGlyph := func(glyph textGlyph, pos Point) (int, bool) {
@@ -1706,10 +1761,10 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			return
 		}
 		firstGlyph := allGlyphs[seg.start]
-		if hasLast && (!sameRun(lastGlyph, firstGlyph) || !sameRun(allGlyphs[run[0].start], firstGlyph)) {
+		if hasLast && (!sameRun(lastGlyph, firstGlyph) || !sameRun(allGlyphs[allClusters[runStart].start], firstGlyph)) {
 			commitRun()
 		}
-		run = append(run, seg)
+		allClusters = append(allClusters, seg)
 		lastGlyph = allGlyphs[seg.end-1]
 		hasLast = true
 	}
@@ -1743,6 +1798,9 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			for i, glyph := range glyphs {
 				idx, ok := resolveGlyph(glyph, positioner.Next())
 				if !ok {
+					scratch.scratchAllGlyphs = allGlyphs
+					scratch.scratchRun = allClusters
+					scratch.scratchRunSpans = runSpans
 					return false
 				}
 				txt := ""
@@ -1763,6 +1821,9 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 						for k, g := range tr.Glyphs {
 							idx, resolved := resolveGlyph(g, positioner.Next())
 							if !resolved {
+								scratch.scratchAllGlyphs = allGlyphs
+								scratch.scratchRun = allClusters
+								scratch.scratchRunSpans = runSpans
 								return false
 							}
 							pushCluster(string(chunk[k]), idx, idx+1)
@@ -1771,6 +1832,9 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 						startIdx := len(allGlyphs)
 						for _, g := range tr.Glyphs {
 							if _, resolved := resolveGlyph(g, positioner.Next()); !resolved {
+								scratch.scratchAllGlyphs = allGlyphs
+								scratch.scratchRun = allClusters
+								scratch.scratchRunSpans = runSpans
 								return false
 							}
 						}
@@ -1782,6 +1846,9 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 				g := textGlyph{Text: string(runes[i]), GlyphID: -1}
 				idx, resolved := resolveGlyph(g, positioner.Next())
 				if !resolved {
+					scratch.scratchAllGlyphs = allGlyphs
+					scratch.scratchRun = allClusters
+					scratch.scratchRunSpans = runSpans
 					return false
 				}
 				pushCluster(string(runes[i]), idx, idx+1)
@@ -1791,49 +1858,72 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		codePos += len(runes)
 	}
 	commitRun()
-	if len(runs) == 0 {
+	scratch.scratchAllGlyphs = allGlyphs
+	scratch.scratchRun = allClusters
+	scratch.scratchRunSpans = runSpans
+	if len(runSpans) == 0 {
 		return true
 	}
 	if pr.glyphBounds == nil {
-		pr.glyphBounds = make(map[xpsGlyphBoundsKey]Box)
+		pr.glyphBounds = scratch.glyphBounds
 	}
 	fillNRGBA := unpremultiplyRGBA(fillRGBA)
 	isFauxBold := fauxBold > 0
-	if xpsTextNeedsClip(pr.glyphBounds, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
-		elements := make([]xpsgo.Element, 0, len(runs))
-		for _, r := range runs {
-			elem, ok, _ := buildXPSTextGlyphsElement(pr.ctx, exportedFont, emSizeXPS, fillNRGBA, isFauxBold, hasLin, xpsLin, invLin, allGlyphs, r)
-			if !ok {
-				if pr.ctx.Err() != nil {
-					pr.session.recordErr(pr.ctx.Err())
-				}
+	if xpsTextNeedsClip(pr.glyphBounds, scratch, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
+		hasGlyphRun := false
+		for _, sp := range runSpans {
+			r := allClusters[sp[0]:sp[1]]
+			if len(r) == 0 {
+				continue
+			}
+			if !xpsRunCanBuildGlyphs(emSizeXPS, hasLin, invLin, allGlyphs, r) {
 				return false
 			}
-			if elem != nil {
-				elements = append(elements, elem)
-			}
+			hasGlyphRun = true
 		}
-		if len(elements) == 0 {
+		if !hasGlyphRun {
 			return true
 		}
 		gp, err := geometryToGfxPath(*clip)
 		if err != nil {
 			return false
 		}
-		clipGeo, err := gfxPathToXPSGeometry(gp, xpsgo.GeometryNonZero)
+		clipGeo, err := fillXPSGeometryBuilder(scratch.clipGB, gp, xpsgo.GeometryNonZero, true, true)
 		if err != nil {
 			return false
 		}
 		if clipGeo == nil || len(clipGeo.Figures) == 0 {
 			return true
 		}
-		wrapper := xpsgo.NewCanvas()
-		wrapper.Clip = clipGeo
-		wrapper.Elements = elements
-		pr.appendElement(wrapper)
+		pr.flushPendingGlyphs()
+		if err := pr.builder.PushCanvas(&xpsgo.DirectCanvasOptions{Clip: clipGeo}); err != nil {
+			pr.session.recordErr(err)
+			return true
+		}
+		for _, sp := range runSpans {
+			r := allClusters[sp[0]:sp[1]]
+			if len(r) == 0 {
+				continue
+			}
+			if ok, wErr := pr.writeXPSTextGlyphsDirect(exportedFont, emSizeXPS, fillNRGBA, isFauxBold, hasLin, xpsLin, invLin, allGlyphs, r); !ok {
+				if wErr != nil {
+					pr.session.recordErr(wErr)
+				} else if pr.ctx.Err() != nil {
+					pr.session.recordErr(pr.ctx.Err())
+				} else {
+					pr.session.recordErr(fmt.Errorf("failed to write clipped XPS glyphs"))
+				}
+				_ = pr.builder.PopCanvas()
+				return true
+			}
+		}
+		if err := pr.builder.PopCanvas(); err != nil {
+			pr.session.recordErr(err)
+		}
 		return true
 	}
-	for _, r := range runs {
+	for _, sp := range runSpans {
+		r := allClusters[sp[0]:sp[1]]
 		if len(r) == 0 {
 			continue
 		}
@@ -1841,7 +1931,8 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			return false
 		}
 	}
-	for _, r := range runs {
+	for _, sp := range runSpans {
+		r := allClusters[sp[0]:sp[1]]
 		if len(r) == 0 {
 			continue
 		}
@@ -1869,18 +1960,17 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			continue
 		}
 		pr.flushPendingGlyphs()
-		next := &xpsPendingGlyphRun{
-			font:      exportedFont,
-			emSizeXPS: emSizeXPS,
-			fill:      fillNRGBA,
-			fauxBold:  isFauxBold,
-			hasLin:    hasLin,
-			hasText:   runHasText,
-			xpsLin:    xpsLin,
-			invLin:    invLin,
-			glyphs:    make([]xpsPositionedGlyph, 0, totalGlyphs),
-			clusters:  make([]xpsPositionedCluster, 0, len(r)),
-		}
+		next := &scratch.pendingBuf
+		next.font = exportedFont
+		next.emSizeXPS = emSizeXPS
+		next.fill = fillNRGBA
+		next.fauxBold = isFauxBold
+		next.hasLin = hasLin
+		next.hasText = runHasText
+		next.xpsLin = xpsLin
+		next.invLin = invLin
+		next.glyphs = next.glyphs[:0]
+		next.clusters = next.clusters[:0]
 		for _, cl := range r {
 			base := len(next.glyphs)
 			next.glyphs = append(next.glyphs, allGlyphs[cl.start:cl.end]...)

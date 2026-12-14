@@ -1099,17 +1099,17 @@ func (v *textPositionValues) read() (float64, bool) {
 			pending = false
 			continue
 		}
-		value, err := strconv.ParseFloat(field, 64)
+		value, ok := parseOFDFloat(field)
 		if count > 0 {
 			repeat := count
 			count = 0
-			if err == nil && finite(value) {
+			if ok {
 				v.value, v.repeat, v.present = value, repeat-1, true
 				return value, true
 			}
 			continue
 		}
-		if err == nil && finite(value) {
+		if ok {
 			v.value, v.present = value, true
 			return value, true
 		}

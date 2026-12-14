@@ -297,7 +297,7 @@ func (p RenderDocumentPage) ReadContent(ctx context.Context, reader *Reader) (*P
 	if reader == nil || p.Source.BaseLoc == "" {
 		return nil, fmt.Errorf("missing document page source")
 	}
-	return reader.readPageContentReadOnly(ctx, p.Source, false, false)
+	return reader.readPageContentUncached(ctx, p.Source, false)
 }
 
 // Info 返回配置中各能力的提供者，不依赖WebUI推断

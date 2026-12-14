@@ -58,18 +58,102 @@ var (
 			System:        "SimHei",
 		},
 		{
-			Keys:          []string{"楷体", "kai", "kaiti", "simkai", "stkaiti", "方正楷体", "fzkt", "fzkai"},
-			Names:         []string{"楷体", "KaiTi", "SimKai", "STKaiti", "方正楷体简体", "FZKai-Z03", "FZKai-Z03S"},
+			Keys:          []string{"楷体_GB2312", "KaiTi_GB2312", "kaitigb2312", "楷体gb2312"},
+			Names:         []string{"楷体_GB2312", "KaiTi_GB2312"},
+			Files:         []string{"simkai_gb2312*.ttf", "kaiti_gb2312*.ttf", "kaitigb2312*.ttf", "楷体_GB2312*.ttf", "楷体_GB2312*.otf"},
+			FallbackFiles: []string{"simkai.ttf", "simkai*.ttf", "kaiti*.ttf", "STKAITI.TTF", "ARPLUKai*.ttc", "NotoSerifCJK*.ttc"},
+			System:        "KaiTi_GB2312",
+		},
+		{
+			Keys:          []string{"楷体", "kai", "kaiti", "simkai", "stkaiti", "华文楷体", "方正楷体", "fzkt", "fzkai"},
+			Names:         []string{"楷体", "KaiTi", "SimKai", "STKaiti", "华文楷体", "方正楷体简体", "FZKai-Z03", "FZKai-Z03S"},
 			Files:         []string{"simkai.ttf", "simkai*.ttf", "kaiti.ttf", "kaiti*.ttf", "STKAITI.TTF", "FZKTJ.TTF", "FZKTJW.TTF", "fzkai*.ttf", "fzkai*.otf", "fzkt*.ttf", "fzkt*.otf"},
 			FallbackFiles: []string{"ARPLUKai*.ttc", "ukai*.ttc", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "wqy-zenhei*.ttc"},
 			System:        "KaiTi",
 		},
 		{
-			Keys:          []string{"仿宋", "fang", "fangsong", "simfang", "stfangsong", "方正仿宋", "fzfs", "fzfangsong"},
-			Names:         []string{"仿宋", "FangSong", "SimFang", "STFangsong", "方正仿宋简体", "FZFangSong-Z02", "FZFangSong-Z02S"},
+			Keys:          []string{"仿宋_GB2312", "FangSong_GB2312", "fangsonggb2312", "仿宋gb2312"},
+			Names:         []string{"仿宋_GB2312", "FangSong_GB2312"},
+			Files:         []string{"simfang_gb2312*.ttf", "fangsong_gb2312*.ttf", "fangsonggb2312*.ttf", "仿宋_GB2312*.ttf", "仿宋_GB2312*.otf"},
+			FallbackFiles: []string{"simfang.ttf", "simfang*.ttf", "fangsong*.ttf", "STFANGSO.TTF", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
+			System:        "FangSong_GB2312",
+		},
+		{
+			Keys:          []string{"仿宋", "fang", "fangsong", "simfang", "stfangsong", "华文仿宋", "方正仿宋", "fzfs", "fzfangsong"},
+			Names:         []string{"仿宋", "FangSong", "SimFang", "STFangsong", "华文仿宋", "方正仿宋简体", "FZFangSong-Z02", "FZFangSong-Z02S"},
 			Files:         []string{"simfang.ttf", "simfang*.ttf", "fangsong.ttf", "fangsong*.ttf", "STFANGSO.TTF", "FZFSJ.TTF", "FZFSJW.TTF", "fzfs*.ttf", "fzfs*.otf"},
 			FallbackFiles: []string{"NotoSerifCJK*.ttc", "NotoSerifCJK*.otf", "SourceHanSerif*.otf", "wqy-zenhei*.ttc"},
 			System:        "FangSong",
+		},
+		{
+			Keys:          []string{"华文中宋", "stzhongsong", "zhongsong"},
+			Names:         []string{"华文中宋", "STZhongsong"},
+			Files:         []string{"STZHONGS.TTF", "stzhongsong*.ttf", "stzhongsong*.otf"},
+			FallbackFiles: []string{"simsun.ttc", "simsun*.ttc", "STSONG.TTF", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
+			System:        "STZhongsong",
+		},
+		{
+			Keys:          []string{"华文宋体", "stsong"},
+			Names:         []string{"华文宋体", "STSong"},
+			Files:         []string{"STSONG.TTF", "stsong*.ttf", "stsong*.otf"},
+			FallbackFiles: []string{"simsun.ttc", "simsun*.ttc", "NotoSerifCJK*.ttc", "NotoSerifCJK*.otf"},
+			System:        "STSong",
+		},
+		{
+			Keys:          []string{"华文细黑", "stxihei"},
+			Names:         []string{"华文细黑", "STXihei"},
+			Files:         []string{"STXIHEI.TTF", "stxihei*.ttf", "stxihei*.otf"},
+			FallbackFiles: []string{"simhei.ttf", "msyh.ttc", "NotoSansCJK*.ttc", "NotoSansCJK*.otf"},
+			System:        "STXihei",
+		},
+		{
+			Keys:          []string{"华文行楷", "stxingkai"},
+			Names:         []string{"华文行楷", "STXingkai"},
+			Files:         []string{"STXINGKA.TTF", "stxingkai*.ttf", "stxingkai*.otf"},
+			FallbackFiles: []string{"simkai.ttf", "STKAITI.TTF", "NotoSerifCJK*.ttc"},
+			System:        "STXingkai",
+		},
+		{
+			Keys:          []string{"华文新魏", "stxinwei"},
+			Names:         []string{"华文新魏", "STXinwei"},
+			Files:         []string{"STXINWEI.TTF", "stxinwei*.ttf", "stxinwei*.otf"},
+			FallbackFiles: []string{"STZHONGS.TTF", "simsun.ttc", "NotoSerifCJK*.ttc"},
+			System:        "STXinwei",
+		},
+		{
+			Keys:          []string{"华文隶书", "stliti", "隶书", "lisu", "simli"},
+			Names:         []string{"华文隶书", "STLiti", "隶书", "LiSu", "SimLi"},
+			Files:         []string{"STLITI.TTF", "SIMLI.TTF", "stliti*.ttf", "simli*.ttf", "lisu*.ttf"},
+			FallbackFiles: []string{"simkai.ttf", "NotoSerifCJK*.ttc"},
+			System:        "LiSu",
+		},
+		{
+			Keys:          []string{"华文彩云", "stcaiyun"},
+			Names:         []string{"华文彩云", "STCaiyun"},
+			Files:         []string{"STCAIYUN.TTF", "stcaiyun*.ttf", "stcaiyun*.otf"},
+			FallbackFiles: []string{"simhei.ttf", "NotoSansCJK*.ttc"},
+			System:        "STCaiyun",
+		},
+		{
+			Keys:          []string{"华文琥珀", "sthupo"},
+			Names:         []string{"华文琥珀", "STHupo"},
+			Files:         []string{"STHUPO.TTF", "sthupo*.ttf", "sthupo*.otf"},
+			FallbackFiles: []string{"simhei.ttf", "NotoSansCJK*.ttc"},
+			System:        "STHupo",
+		},
+		{
+			Keys:          []string{"幼圆", "youyuan", "simyou"},
+			Names:         []string{"幼圆", "YouYuan", "SimYou"},
+			Files:         []string{"SIMYOU.TTF", "simyou*.ttf", "youyuan*.ttf"},
+			FallbackFiles: []string{"msyh.ttc", "simhei.ttf", "NotoSansCJK*.ttc"},
+			System:        "YouYuan",
+		},
+		{
+			Keys:          []string{"等线", "dengxian", "deng"},
+			Names:         []string{"等线", "DengXian", "等线 Light", "DengXian Light"},
+			Files:         []string{"Deng.ttf", "Dengb.ttf", "Dengl.ttf", "deng*.ttf", "dengxian*.ttf"},
+			FallbackFiles: []string{"msyh.ttc", "msyh*.ttc", "NotoSansCJK*.ttc", "NotoSansCJK*.otf", "simhei.ttf"},
+			System:        "DengXian",
 		},
 		{
 			Keys:          []string{"微软雅黑", "microsoftyahei", "yahei", "msyh"},
@@ -77,6 +161,55 @@ var (
 			Files:         []string{"msyh.ttc", "msyh.ttf", "msyh*.ttc", "msyh*.ttf"},
 			FallbackFiles: []string{"NotoSansCJK*.ttc", "NotoSansCJK*.otf", "SourceHanSans*.otf", "wqy-zenhei*.ttc", "wqy-microhei*.ttc"},
 			System:        "Microsoft YaHei",
+		},
+		{
+			Keys:          []string{"calibri"},
+			Names:         []string{"Calibri", "Calibri Light"},
+			Files:         []string{"calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf", "calibril.ttf", "calibrili.ttf", "calibri*.ttf"},
+			FallbackFiles: []string{"Carlito*.ttf", "LiberationSans*.ttf", "DejaVuSans*.ttf", "arial*.ttf"},
+			System:        "Calibri",
+		},
+		{
+			Keys:          []string{"cambria"},
+			Names:         []string{"Cambria", "Cambria Math"},
+			Files:         []string{"cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf", "cambria*.ttc", "cambria*.ttf"},
+			FallbackFiles: []string{"Caladea*.ttf", "LiberationSerif*.ttf", "DejaVuSerif*.ttf", "times*.ttf"},
+			System:        "Cambria",
+		},
+		{
+			Keys:          []string{"consolas"},
+			Names:         []string{"Consolas"},
+			Files:         []string{"consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf", "consola*.ttf"},
+			FallbackFiles: []string{"LiberationMono*.ttf", "DejaVuSansMono*.ttf", "cour*.ttf"},
+			System:        "Consolas",
+		},
+		{
+			Keys:          []string{"tahoma"},
+			Names:         []string{"Tahoma"},
+			Files:         []string{"tahoma.ttf", "tahomabd.ttf", "tahoma*.ttf"},
+			FallbackFiles: []string{"LiberationSans*.ttf", "DejaVuSans*.ttf", "arial*.ttf"},
+			System:        "Tahoma",
+		},
+		{
+			Keys:          []string{"verdana"},
+			Names:         []string{"Verdana"},
+			Files:         []string{"verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf", "verdana*.ttf"},
+			FallbackFiles: []string{"DejaVuSans*.ttf", "LiberationSans*.ttf", "arial*.ttf"},
+			System:        "Verdana",
+		},
+		{
+			Keys:          []string{"georgia"},
+			Names:         []string{"Georgia"},
+			Files:         []string{"georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf", "georgia*.ttf"},
+			FallbackFiles: []string{"LiberationSerif*.ttf", "DejaVuSerif*.ttf", "times*.ttf"},
+			System:        "Georgia",
+		},
+		{
+			Keys:          []string{"trebuchetms", "trebuchet"},
+			Names:         []string{"Trebuchet MS", "TrebuchetMS"},
+			Files:         []string{"trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf", "trebuc*.ttf"},
+			FallbackFiles: []string{"LiberationSans*.ttf", "DejaVuSans*.ttf", "arial*.ttf"},
+			System:        "Trebuchet MS",
 		},
 		{
 			Keys:          []string{"notosanscjk", "notosanscjksc", "notosanscjktc", "notosanscjkjp", "notosanscjkkr", "sourcehansans", "sourcehansanssc", "sourcehansanscn", "思源黑体"},
@@ -1240,8 +1373,10 @@ func appendFileMatch(matches *[]FileMatch, seen map[fileKey]int, matcher *patter
 		return
 	}
 	suffix := matcher.styleSuffixNormalized(candName)
-	if rank == MatchFuzzy {
-		suffix = matcher.styleSuffixNormalized(file.filename)
+	if rank == MatchFuzzy || suffix == "" {
+		if fileSuffix := matcher.styleSuffixNormalized(file.filename); fileSuffix != "" {
+			suffix = fileSuffix
+		}
 	}
 	next := FileMatch{
 		Name:      file.Name,

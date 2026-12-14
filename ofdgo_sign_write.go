@@ -319,7 +319,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	if err != nil {
 		return err
 	}
-	digestCache := make(map[[2]string][]byte, len(r.fileNames)+8)
+	digestCache := make(map[[2]string][]byte, len(r.fileIndex)+len(r.files)+8)
 	sigFileCache := make(map[string]*SignatureFile, 8)
 	var parsedExisting signatureVerifyOptions
 	for _, opt := range options.ExistingVerifyOptions {
@@ -890,7 +890,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		directory = cleanPackagePath(path.Join(path.Dir(listPath), "Sign_"+strconv.Itoa(n)))
 		prefix := directory + "/"
 		occupied := false
-		for name := range r.fileNames {
+		for name := range r.ensureFileNames() {
 			if name == directory || strings.HasPrefix(name, prefix) || ignoreCase && (strings.EqualFold(name, directory) || len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)) {
 				occupied = true
 				break
@@ -1478,9 +1478,10 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		return nil, err
 	}
 	docRoot = scoped.resolvePackagePath(docRoot)
+	scopedNames := scoped.ensureFileNames()
 	if len(scoped.ofd.DocBody) == 1 && scoped.versionInfo == nil {
-		names := make([]string, 0, len(scoped.fileNames))
-		for name := range scoped.fileNames {
+		names := make([]string, 0, len(scopedNames))
+		for name := range scopedNames {
 			if name == sigPath || name == valuePath || name == listPath && !lock {
 				continue
 			}
@@ -1526,7 +1527,7 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 			return nil, err
 		}
 		docDir := path.Dir(docRoot)
-		for name := range scoped.fileNames {
+		for name := range scopedNames {
 			inDocDir := docDir == "." || strings.HasPrefix(name, docDir+"/")
 			if !inDocDir && scoped.compatibility.IgnorePathCase && len(name) > len(docDir) && strings.EqualFold(name[:len(docDir)], docDir) && name[len(docDir)] == '/' {
 				inDocDir = true
@@ -1576,7 +1577,7 @@ func signatureTargetFiles(ctx context.Context, scoped *Reader, index int, listPa
 		}
 	}
 	names := make([]string, 0, len(allowed))
-	for name := range scoped.fileNames {
+	for name := range scopedNames {
 		if allowed[name] {
 			names = append(names, name)
 		}
@@ -3556,7 +3557,9 @@ func (e *Editor) SignToContext(ctx context.Context, writer io.Writer, options Si
 		return 0, err
 	}
 	defer snapshot.output.release()
-	plain := editorSnapshotBuffer{spillLimit: e.runtime.snapshotSpillLimit(), encryptSpill: e.encryption != nil || options.Encryption != nil}
+	encryptSpill := e.encryption != nil || options.Encryption != nil
+	snapshot.output.noPlaintextSpill = encryptSpill
+	plain := editorSnapshotBuffer{spillLimit: e.runtime.snapshotSpillLimit(), encryptSpill: encryptSpill}
 	defer func() { _ = plain.Close() }()
 	if _, err := snapshot.writePlaintext(&plain); err != nil {
 		return 0, err

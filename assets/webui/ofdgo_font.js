@@ -1,6 +1,8 @@
 import { bindDropdownPointer, positionDropdown } from "./ofdgo_util.js";
 
 const DATABASE = "ofdgo";
+const FONT_READ_CACHE_LIMIT = 8;
+const FONT_READ_CACHE_BYTES = 32 * 1024 * 1024;
 const BOLD_STYLE_RE = /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i;
 const ITALIC_STYLE_RE = /\b(?:italic|oblique)\b|斜体/i;
 const SHA256_K = [
@@ -510,6 +512,8 @@ export class FontManager {
 		this.permission = "prompt";
 		this.sequence = 0;
 		this.database = null;
+		this._readCache = new Map();
+		this._readCacheBytes = 0;
 		this.onPermissionChange = onPermissionChange;
 		this.channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(DATABASE) : null;
 		if (this.channel) {
@@ -644,6 +648,33 @@ export class FontManager {
 		return result;
 	}
 
+	_touchReadCache(key, bytes) {
+		if (!bytes || !bytes.byteLength || bytes.byteLength > FONT_READ_CACHE_BYTES) return;
+		const existing = this._readCache.get(key);
+		if (existing) {
+			this._readCacheBytes -= existing.byteLength;
+			this._readCache.delete(key);
+		}
+		this._readCache.set(key, bytes);
+		this._readCacheBytes += bytes.byteLength;
+		while (this._readCache.size > FONT_READ_CACHE_LIMIT || this._readCacheBytes > FONT_READ_CACHE_BYTES) {
+			const oldestKey = this._readCache.keys().next().value;
+			const oldest = this._readCache.get(oldestKey);
+			this._readCache.delete(oldestKey);
+			this._readCacheBytes -= oldest?.byteLength || 0;
+		}
+	}
+
+	_evictReadCache(font) {
+		if (!font || !this._readCache.size) return;
+		for (const key of [font.checksum, font.id, font]) {
+			if (key && this._readCache.has(key)) {
+				this._readCacheBytes -= this._readCache.get(key)?.byteLength || 0;
+				this._readCache.delete(key);
+			}
+		}
+	}
+
 	async read(font) {
 		if (font.nativeFile) return font.nativeFile;
 		if (font.blob) {
@@ -651,7 +682,16 @@ export class FontManager {
 			return new Uint8Array(await blob.arrayBuffer());
 		}
 		if (font.data instanceof Blob) {
-			font.data = new Uint8Array(await font.data.arrayBuffer());
+			const key = font.checksum || font.id || font;
+			const cached = this._readCache.get(key);
+			if (cached) {
+				this._readCache.delete(key);
+				this._readCache.set(key, cached);
+				return cached;
+			}
+			const bytes = new Uint8Array(await font.data.arrayBuffer());
+			this._touchReadCache(key, bytes);
+			return bytes;
 		}
 		return font.data;
 	}
@@ -725,6 +765,7 @@ export class FontManager {
 	}
 
 	async change(font, changes) {
+		if (!changes) this._evictReadCache(font);
 		if (font.source === "stored") {
 			if (changes) {
 				await this.updateStored(font.id, changes);

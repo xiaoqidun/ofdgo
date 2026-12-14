@@ -22,6 +22,13 @@ import (
 	"strings"
 )
 
+// registryFontCandidate 保存平台注册表字体条目路径及名称中解析的样式标记
+type registryFontCandidate struct {
+	path   string
+	bold   bool
+	italic bool
+}
+
 // SystemFiles 获取当前系统可访问的字体文件，支持有环检测的目录符号链接跟随与平台注册表补全
 // 返回: []string 去重后的字体路径，不支持系统字体的环境返回空列表
 func SystemFiles() []string {
@@ -29,6 +36,16 @@ func SystemFiles() []string {
 		return nil
 	}
 	return collectFontFiles(systemDirs(), systemRegistryFiles())
+}
+
+// systemFilesWithRegistry 同时收集系统字体目录与已读取的注册表字体路径
+// 入参: regFiles 已读取的注册表字体路径列表
+// 返回: []string 去重后的系统字体文件路径列表
+func systemFilesWithRegistry(regFiles []string) []string {
+	if !CanLoadSystemFonts() {
+		return nil
+	}
+	return collectFontFiles(systemDirs(), regFiles)
 }
 
 // SystemNameLanguage 获取当前操作系统区域设置对应的OpenType名称表平台与语言标识
@@ -126,7 +143,17 @@ func collectFontFiles(dirs, extraFiles []string) []string {
 			continue
 		}
 		clean := filepath.Clean(extra)
+		if runtime.GOOS == "windows" {
+			if seenFiles[strings.ToLower(clean)] {
+				continue
+			}
+		} else if seenFiles[clean] {
+			continue
+		}
 		if realDir, ok := scannedDirs[dirCacheKey(filepath.Dir(clean))]; ok {
+			if runtime.GOOS == "windows" && seenFiles[strings.ToLower(filepath.Join(realDir, filepath.Base(clean)))] {
+				continue
+			}
 			linfo, lerr := os.Lstat(clean)
 			if lerr != nil {
 				continue

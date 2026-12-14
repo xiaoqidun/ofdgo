@@ -243,6 +243,48 @@ func SubsetSourceSFNTParsed(sfnt *SFNT, usage *Usage, size int) []byte {
 	return subsetSourceSFNTTables(sfnt, sfnt.Tables, usage, size)
 }
 
+// SubsetSFNTCompactWithRemap 按紧凑字形编号裁剪静态TrueType或非CID CFF字体，并返回原GID到新GID的重映射表
+// 入参: sfnt 已解析字体, glyphs 已排序的保留字形编号
+// 返回: []byte 紧凑字体子集, map[uint16]uint16 原GID到新GID映射, error 裁剪或格式错误
+func SubsetSFNTCompactWithRemap(sfnt *SFNT, glyphs []uint16) ([]byte, map[uint16]uint16, error) {
+	if sfnt == nil {
+		return nil, nil, fmt.Errorf("nil SFNT font")
+	}
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.Tables["fvar"] != nil || hasColorTables(sfnt.Tables) || sfnt.hasCmapVariations {
+		return nil, nil, fmt.Errorf("font does not support compact remap subsetting")
+	}
+	if sfnt.IsCFF {
+		if len(sfnt.CFFCIDToGID()) > 0 {
+			return nil, nil, fmt.Errorf("CID CFF font does not support direct GID remap subsetting")
+		}
+		keep := make(map[uint16]bool, len(glyphs)+1)
+		keep[0] = true
+		for _, gid := range glyphs {
+			if gid >= sfnt.NumGlyphs() {
+				return nil, nil, fmt.Errorf("CFF glyph index out of range")
+			}
+			keep[gid] = true
+		}
+		compact, ids, err := compactCFFDirect(sfnt.Tables["CFF "], int(sfnt.NumGlyphs()), keep)
+		if err != nil {
+			return nil, nil, err
+		}
+		result, err := compactCFFTables(sfnt, compact, ids, nil, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		remap := make(map[uint16]uint16, len(ids))
+		for newID, oldID := range ids {
+			remap[oldID] = uint16(newID)
+		}
+		return result, remap, nil
+	}
+	if !sfnt.IsTrueType || hasBitmapTables(sfnt.Tables) {
+		return nil, nil, fmt.Errorf("unsupported SFNT outline format")
+	}
+	return subsetCompactSFNTFontWithRemap(sfnt, glyphs, nil, nil)
+}
+
 // SubsetSFNTForPDFParsed 按PDF子集CID顺序裁剪静态TrueType或CFF字体，保持前len(glyphs)项字形编号恒等映射
 // 入参: sfnt 已解析字体, glyphs 按子集CID排列的源字形编号，首项为0
 // 返回: []byte 紧凑字体子集, error 格式或裁剪错误
@@ -797,11 +839,19 @@ func buildCompactCmap(sfnt *SFNT, ids []uint16, remap map[uint16]uint16, sourceM
 // 入参: sfnt 字体, glyphs 使用字形, sourceMapping 指定字符映射(nil时按原映射反查), variations 格式14变体子表
 // 返回: []byte 紧凑字体子集, error 字形数据错误
 func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]uint16, variations []byte) ([]byte, error) {
+	data, _, err := subsetCompactSFNTFontWithRemap(sfnt, glyphs, sourceMapping, variations)
+	return data, err
+}
+
+// subsetCompactSFNTFontWithRemap 重排静态TrueType字形并返回原GID到新GID映射
+// 入参: sfnt 字体, glyphs 使用字形, sourceMapping 指定字符映射(nil时按原映射反查), variations 格式14变体子表
+// 返回: []byte 紧凑字体子集, map[uint16]uint16 原GID到新GID映射, error 字形数据错误
+func subsetCompactSFNTFontWithRemap(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]uint16, variations []byte) ([]byte, map[uint16]uint16, error) {
 	ids := []uint16{0}
 	remap := map[uint16]uint16{0: 0}
 	for _, id := range glyphs {
 		if id >= sfnt.NumGlyphs() {
-			return nil, fmt.Errorf("font glyph index out of range")
+			return nil, nil, fmt.Errorf("font glyph index out of range")
 		}
 		if _, ok := remap[id]; !ok {
 			remap[id] = uint16(len(ids))
@@ -810,7 +860,7 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 	}
 	dependencies, err := sfnt.glyphDependencies(ids...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, id := range dependencies {
 		if _, ok := remap[id]; !ok {
@@ -828,7 +878,7 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 	for _, id := range ids {
 		data, err := trueTypeGlyphData(sfnt.Tables, id)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		glyfSize += (len(data) + 3) &^ 3
 	}
@@ -844,7 +894,7 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 		offsets[idx] = start
 		data, err := trueTypeGlyphData(sfnt.Tables, id)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		glyf = append(glyf, data...)
 		if len(data) >= 10 && int16(binary.BigEndian.Uint16(data)) < 0 {
@@ -882,11 +932,11 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 	}
 	offsets[len(ids)] = len(glyf)
 	if len(glyf) == 0 && hasBitmapTables(sfnt.Tables) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	cmap, err := buildCompactCmap(sfnt, ids, remap, sourceMapping, variations)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	locaFormat := uint16(1)
 	if len(glyf) <= 0x1fffe {
@@ -913,5 +963,9 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 		binary.BigEndian.PutUint16(table["vhea"][34:], uint16(len(ids)))
 	}
 	normalizeSubsetTables(table, false)
-	return SerializeOTF(table)
+	out, err := SerializeOTF(table)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, remap, nil
 }

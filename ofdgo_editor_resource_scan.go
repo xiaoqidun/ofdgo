@@ -609,6 +609,9 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 			return nil, err
 		}
 	}
+	if len(names) == 0 && reader != nil {
+		names = reader.ensureFileNames()
+	}
 	ordered := slices.Sorted(maps.Keys(names))
 	removed := maps.Clone(retired)
 	if removed == nil {
@@ -1457,6 +1460,9 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 	var references map[string]*editorResourceRefs
 	if collect {
 		references = make(map[string]*editorResourceRefs)
+	}
+	if len(names) == 0 && reader != nil {
+		names = reader.ensureFileNames()
 	}
 	ordered := slices.Sorted(maps.Keys(names))
 	actual, lower, ok := buildOutputPathIndex(names, reader != nil && reader.compatibility.IgnorePathCase)

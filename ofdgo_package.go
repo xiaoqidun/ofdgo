@@ -71,7 +71,7 @@ func appendRawXMLBeforeClosing(data []byte, openPrefix, closeTag string, additio
 	if !bytes.HasPrefix(body, []byte(openPrefix)) {
 		return nil, false
 	}
-	trimmed := bytes.TrimRight(data, " \t\r\n")
+	trimmed := trimRightASCIIWhitespace(data)
 	if !bytes.HasSuffix(trimmed, []byte(closeTag)) {
 		return nil, false
 	}

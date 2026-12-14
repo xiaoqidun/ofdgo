@@ -39,6 +39,13 @@ var procGetUserDefaultUILanguage = windows.NewLazySystemDLL("kernel32.dll").NewP
 // systemRegistryFiles 读取Windows系统与用户字体注册表中登记的字体文件路径
 // 返回: []string 规范化后的字体文件路径列表
 func systemRegistryFiles() []string {
+	files, _ := systemRegistryFonts()
+	return files
+}
+
+// systemRegistryFonts 读取Windows系统与用户字体注册表中的字体路径与规范化名称索引
+// 返回: []string 字体文件路径列表, map[string][]registryFontCandidate 规范化字体名到候选路径的索引
+func systemRegistryFonts() ([]string, map[string][]registryFontCandidate) {
 	winDir := os.Getenv("WINDIR")
 	if winDir == "" {
 		winDir = `C:\Windows`
@@ -48,14 +55,16 @@ func systemRegistryFiles() []string {
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {
 		userDir = filepath.Join(local, "Microsoft", "Windows", "Fonts")
 	}
-	files := readWindowsRegistryFonts(registry.LOCAL_MACHINE, sysDir, userDir, false)
-	return append(files, readWindowsRegistryFonts(registry.CURRENT_USER, sysDir, userDir, true)...)
+	index := make(map[string][]registryFontCandidate, 512)
+	files := readWindowsRegistryFonts(registry.LOCAL_MACHINE, sysDir, userDir, false, index)
+	files = append(files, readWindowsRegistryFonts(registry.CURRENT_USER, sysDir, userDir, true, index)...)
+	return files, index
 }
 
-// readWindowsRegistryFonts 枚举指定注册表根键下的字体条目并解析为磁盘文件路径
-// 入参: root 注册表根键, sysDir 系统字体目录, userDir 用户字体目录, isUser 是否为用户级字体键
+// readWindowsRegistryFonts 枚举指定注册表根键下的字体条目并解析为磁盘文件路径与名称索引
+// 入参: root 注册表根键, sysDir 系统字体目录, userDir 用户字体目录, isUser 是否为用户级字体键, index 可选规范化字体名索引
 // 返回: []string 有效字体文件路径列表
-func readWindowsRegistryFonts(root registry.Key, sysDir, userDir string, isUser bool) []string {
+func readWindowsRegistryFonts(root registry.Key, sysDir, userDir string, isUser bool, index map[string][]registryFontCandidate) []string {
 	key, err := registry.OpenKey(root, windowsFontsRegistryPath, registry.QUERY_VALUE)
 	if err != nil {
 		return nil
@@ -79,9 +88,105 @@ func readWindowsRegistryFonts(root registry.Key, sysDir, userDir string, isUser 
 		resolved := resolveWindowsRegistryFontPath(val, sysDir, userDir, isUser)
 		if resolved != "" && IsFontFileName(resolved) {
 			files = append(files, resolved)
+			if index != nil {
+				indexWindowsRegistryFontName(index, name, resolved)
+			}
 		}
 	}
 	return files
+}
+
+// indexWindowsRegistryFontName 剥离注册表字体类型标记并按&拆分多面名登记到Tier-0索引
+// 入参: index 规范化名称索引, rawName 注册表值名, path 规范化字体路径
+func indexWindowsRegistryFontName(index map[string][]registryFontCandidate, rawName, path string) {
+	parts := parseWindowsRegistryFontNames(rawName)
+	for _, part := range parts {
+		base, bold, italic := SplitNameStyle(part)
+		cand := registryFontCandidate{path: path, bold: bold, italic: italic}
+		if norm := NormalizeName(part); norm != "" {
+			appendRegistryCandidate(index, norm, cand)
+		}
+		if baseNorm := NormalizeName(base); baseNorm != "" {
+			appendRegistryCandidate(index, baseNorm, cand)
+		}
+	}
+}
+
+// parseWindowsRegistryFontNames 剥离尾部格式括号标签并拆分&连接的多面字体名称
+// 入参: raw 注册表字体值名称
+// 返回: []string 清洗后的字体面名称列表
+func parseWindowsRegistryFontNames(raw string) []string {
+	s := strings.TrimSpace(raw)
+	for {
+		trimmed := trimWindowsRegistryFormatSuffix(s)
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, "&")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// trimWindowsRegistryFormatSuffix 剥离Windows注册表字体名末尾的(TrueType)/(OpenType)等类型括号后缀
+// 入参: s 原始名称
+// 返回: string 剥离后的名称
+func trimWindowsRegistryFormatSuffix(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return s
+	}
+	var openIdx int
+	if strings.HasSuffix(s, ")") {
+		openIdx = strings.LastIndexByte(s, '(')
+	} else if strings.HasSuffix(s, "）") {
+		openIdx = strings.LastIndex(s, "（")
+	} else {
+		return s
+	}
+	if openIdx <= 0 {
+		return s
+	}
+	var inner string
+	if strings.HasSuffix(s, "）") {
+		inner = strings.ToLower(strings.TrimSpace(s[openIdx+len("（") : len(s)-len("）")]))
+	} else {
+		inner = strings.ToLower(strings.TrimSpace(s[openIdx+1 : len(s)-1]))
+	}
+	switch inner {
+	case "truetype", "opentype", "all res", "vga res", "8514a res", "ega res", "cga res", "plotter", "type 1":
+		return strings.TrimSpace(s[:openIdx])
+	}
+	if strings.HasPrefix(inner, "truetype") || strings.HasPrefix(inner, "opentype") {
+		return strings.TrimSpace(s[:openIdx])
+	}
+	return s
+}
+
+// appendRegistryCandidate 按规范化名称键登记去重后的注册表字体候选
+// 入参: index 名称索引, key 规范化名称键, cand 候选条目
+func appendRegistryCandidate(index map[string][]registryFontCandidate, key string, cand registryFontCandidate) {
+	list := index[key]
+	lowerPath := strings.ToLower(cand.path)
+	for i := range list {
+		if strings.ToLower(list[i].path) == lowerPath {
+			if (cand.bold || cand.italic) && !list[i].bold && !list[i].italic {
+				list[i] = cand
+			}
+			return
+		}
+	}
+	index[key] = append(list, cand)
 }
 
 // resolveWindowsRegistryFontPath 将Windows注册表字体值解析为绝对文件路径

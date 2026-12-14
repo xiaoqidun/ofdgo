@@ -40,18 +40,21 @@ const editorSessionNewFontMark = "SessionNewFont"
 
 // editorFontUsage 汇总原文档字体的字符、显式字形及无法确定的引用
 type editorFontUsage struct {
-	chars  map[rune]bool
-	glyphs map[uint16]bool
-	unsafe bool
+	chars    map[rune]bool
+	glyphs   map[uint16]bool
+	hasIndex bool
+	unsafe   bool
 }
 
 // editorFontSubset 保存单个新增字体及其快照最近一次裁剪结果，不保留历史字形集合
 type editorFontSubset struct {
-	source [32]byte
-	chars  [32]byte
-	glyphs []uint16
-	data   []byte
-	mapped bool
+	source     [32]byte
+	chars      [32]byte
+	glyphs     []uint16
+	data       []byte
+	remap      map[uint16]uint16
+	mapped     bool
+	allowRemap bool
 }
 
 // editorFontRegistration 记录最近一次成功注册的输入与标识，不保留原始文件
@@ -131,10 +134,10 @@ func buildEditorSourceFontKey(data []byte, usage *editorFontUsage) (editorSource
 	return editorSourceFontKey{source: sha256.Sum256(data), usage: sha256.Sum256(encoded)}, characters, glyphs
 }
 
-// computeEditorFontSubset 无副作用计算字体子集结果，直接复用已解析字体与缓存摘要
-// 入参: ctx 取消Context, backend 字体资源后端, data 字体原始字节, parsed 已解析字体资源, usage 用字记录, preserve 是否保留原字形编号, cached 既有缓存
+// computeEditorFontSubset 无副作用计算字体子集结果，直接复用已解析字体与缓存摘要，安全时启用CGTransform紧凑GID重映射
+// 入参: ctx 取消Context, backend 字体资源后端, data 字体原始字节, parsed 已解析字体资源, usage 用字记录, preserve 是否存在显式字形引用, allowRemap 是否允许同步重映射CGTransform字形编号, cached 既有缓存
 // 返回: *editorFontSubset 新子集缓存, bool 是否需要替换既有缓存, error 裁剪或取消错误
-func computeEditorFontSubset(ctx context.Context, backend FontResourceBackend, data []byte, parsed *FontResource, usage *editorFontUsage, preserve bool, cached *editorFontSubset) (*editorFontSubset, bool, error) {
+func computeEditorFontSubset(ctx context.Context, backend FontResourceBackend, data []byte, parsed *FontResource, usage *editorFontUsage, preserve, allowRemap bool, cached *editorFontSubset) (*editorFontSubset, bool, error) {
 	sfnt := fontResourceSFNT(parsed)
 	glyphs, ok := expandEditorFontGlyphs(sfnt, data, usage.glyphs, parsed.NumGlyphs())
 	if !ok {
@@ -159,8 +162,22 @@ func computeEditorFontSubset(ctx context.Context, backend FontResourceBackend, d
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if cached != nil && cached.source == checksum && cached.chars == charsDigest && cached.mapped == preserve && slices.Equal(cached.glyphs, ids) {
+	if cached != nil && cached.source == checksum && cached.chars == charsDigest && cached.mapped == preserve && cached.allowRemap == allowRemap && slices.Equal(cached.glyphs, ids) {
 		return cached, false, nil
+	}
+	if allowRemap && preserve && sfnt != nil && isDefaultFontResourceBackend(backend) && !hasUnicodeVariationSelectors(chars) && len(ids) < int(sfnt.NumGlyphs()) {
+		if compact, remap, err := basefont.SubsetSFNTCompactWithRemap(sfnt, ids); err == nil && len(compact) > 0 && len(compact) < len(data) {
+			allMapped := true
+			for gid := range usage.glyphs {
+				if _, found := remap[gid]; !found {
+					allMapped = false
+					break
+				}
+			}
+			if allMapped {
+				return &editorFontSubset{source: checksum, chars: charsDigest, glyphs: ids, data: compact, remap: remap, mapped: preserve, allowRemap: true}, true, nil
+			}
+		}
 	}
 	subset, err := subsetEditorFontData(ctx, backend, sfnt, data, chars, explicit, ids, preserve)
 	if err != nil {
@@ -172,7 +189,7 @@ func computeEditorFontSubset(ctx context.Context, backend FontResourceBackend, d
 	if len(subset) >= len(data) {
 		subset = nil
 	}
-	return &editorFontSubset{source: checksum, chars: charsDigest, glyphs: ids, data: subset, mapped: preserve}, true, nil
+	return &editorFontSubset{source: checksum, chars: charsDigest, glyphs: ids, data: subset, mapped: preserve, allowRemap: allowRemap}, true, nil
 }
 
 // editorObjectFontScan 判断对象是否需要扫描嵌套文字或复合资源
@@ -1035,7 +1052,7 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 			continue
 		}
 		cleanLoc := reader.resolvePackagePath(decl.location)
-		if idx.locCount[cleanLoc] > 1 || !reader.fileNames[cleanLoc] || idx.protectedFiles[cleanLoc] || idx.protectedFiles[cleanPackagePath(decl.location)] || idx.versionProtected[cleanLoc] || idx.versionProtected[cleanPackagePath(decl.location)] || idx.otherDocFiles[cleanLoc] || idx.otherDocFiles[cleanPackagePath(decl.location)] {
+		if idx.locCount[cleanLoc] > 1 || !reader.ensureFileNames()[cleanLoc] || idx.protectedFiles[cleanLoc] || idx.protectedFiles[cleanPackagePath(decl.location)] || idx.versionProtected[cleanLoc] || idx.versionProtected[cleanPackagePath(decl.location)] || idx.otherDocFiles[cleanLoc] || idx.otherDocFiles[cleanPackagePath(decl.location)] {
 			continue
 		}
 		if !strings.EqualFold(path.Ext(cleanLoc), parsed.Extension) {
@@ -1298,13 +1315,18 @@ func (e *Editor) retainMaterializedFonts(ctx context.Context, source *Editor) (b
 		return false, ctx.Err()
 	}
 	reader := e.source.reader
+	readerFileNames := reader.ensureFileNames()
+	var sourceFileNames map[string]bool
+	if source.source != nil && source.source.reader != nil {
+		sourceFileNames = source.source.reader.ensureFileNames()
+	}
 	checkProtected := readerProtectedChecker(ctx, reader)
 	hasMaterialized := false
 	for _, resource := range source.resources {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if resource.font == nil || resource.font.FontFile == "" || !reader.fileNames[resource.name] {
+		if resource.font == nil || resource.font.FontFile == "" || !readerFileNames[resource.name] {
 			continue
 		}
 		resID := editorResourceID(resource.font.ID)
@@ -1345,7 +1367,7 @@ func (e *Editor) retainMaterializedFonts(ctx context.Context, source *Editor) (b
 			}
 			stillOriginal := false
 			unchanged := bytes.Equal(curData, resource.data) || resource.subset != nil && len(resource.subset.data) != 0 && bytes.Equal(curData, resource.subset.data)
-			if !unchanged && source.source != nil && source.source.reader != nil && source.source.reader.fileNames[resource.name] {
+			if !unchanged && sourceFileNames[resource.name] {
 				if origData, origErr := source.source.reader.readFileViewContext(ctx, resource.name); origErr == nil && bytes.Equal(curData, origData) {
 					unchanged = true
 					stillOriginal = true
@@ -1372,7 +1394,7 @@ func (e *Editor) retainMaterializedFonts(ctx context.Context, source *Editor) (b
 			hasMaterialized = true
 		}
 		cloned := editorResource{name: resource.name, data: data, font: cloneEditorData(resource.font), subset: resource.subset, upgradedSource: upgraded}
-		if source.source == nil || !source.source.reader.fileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
+		if source.source == nil || !sourceFileNames[resource.name] || resource.drawSource == editorSessionNewFontMark {
 			cloned.drawSource = editorSessionNewFontMark
 		}
 		e.resources = append(e.resources, cloned)
@@ -1470,12 +1492,13 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 		return nil, ctx.Err()
 	}
 	hasContentChanges := e.hasPageOrContentChanges()
+	sourceFileNames := e.source.reader.ensureFileNames()
 	candidates := make(map[string]int)
 	for i, resource := range e.resources {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if resource.font != nil && resource.font.FontFile != "" && e.source.reader.fileNames[resource.name] {
+		if resource.font != nil && resource.font.FontFile != "" && sourceFileNames[resource.name] {
 			if resource.upgradedSource && !hasContentChanges {
 				continue
 			}
@@ -1514,7 +1537,7 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 		maps.Copy(retired, viewRetired)
 	}
 	read := func(name string) ([]byte, error) { return view.readFileViewContext(ctx, name) }
-	refs, resources, references, safe, err := scanEditorResourceFiles(ctx, view, view.files, nil, maps.Clone(view.fileNames), retired, progress, true, nil)
+	refs, resources, references, safe, err := scanEditorResourceFiles(ctx, view, view.files, nil, maps.Clone(view.ensureFileNames()), retired, progress, true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1623,7 +1646,7 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 			if !task.parsed.CanSubset {
 				return nil
 			}
-			next, changed, subsetErr := computeEditorFontSubset(taskCtx, e.backends.FontResources, task.data, task.parsed, task.usage, task.preserve, task.prev)
+			next, changed, subsetErr := computeEditorFontSubset(taskCtx, e.backends.FontResources, task.data, task.parsed, task.usage, task.preserve, false, task.prev)
 			if subsetErr != nil {
 				task.subsetErr = subsetErr
 				return subsetErr
@@ -1808,8 +1831,12 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 	if err := progress.report("fonts", 0, 0); err != nil {
 		return nil, err
 	}
+	var sourceFileNames map[string]bool
+	if e.source != nil && e.source.reader != nil {
+		sourceFileNames = e.source.reader.ensureFileNames()
+	}
 	if !slices.ContainsFunc(e.resources, func(resource editorResource) bool {
-		return resource.font != nil && resource.font.FontFile != "" && resource.name != "" && len(resource.data) > 0 && (e.source == nil || !e.source.reader.fileNames[resource.name])
+		return resource.font != nil && resource.font.FontFile != "" && resource.name != "" && len(resource.data) > 0 && !sourceFileNames[resource.name]
 	}) {
 		return nil, nil
 	}
@@ -1820,11 +1847,12 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 	total := len(fonts) + len(e.pages) + 2*len(e.resources)
 	used := make(map[string]*editorFontUsage)
 	mapped := make(map[string]bool)
+	e.writeGlyphRemaps = nil
 	for i, resource := range fonts {
 		if err := progress.report("fonts", i, total); err != nil {
 			return nil, err
 		}
-		if resource.font.FontFile == "" || resource.name == "" || len(resource.data) == 0 || e.source != nil && e.source.reader.fileNames[resource.name] {
+		if resource.font.FontFile == "" || resource.name == "" || len(resource.data) == 0 || sourceFileNames[resource.name] {
 			continue
 		}
 		if resource.font.Charset != "" && !strings.EqualFold(resource.font.Charset, "unicode") {
@@ -1854,7 +1882,7 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 	}
 	if len(used) == 0 {
 		for i := range e.resources {
-			if e.source != nil && e.source.reader.fileNames[e.resources[i].name] {
+			if sourceFileNames[e.resources[i].name] {
 				continue
 			}
 			e.resources[i].subset = nil
@@ -1953,23 +1981,26 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 		}
 	}
 	type newFontTask struct {
-		resIndex int
-		data     []byte
-		parsed   *FontResource
-		usage    *editorFontUsage
-		preserve bool
-		prev     *editorFontSubset
-		next     *editorFontSubset
-		changed  bool
-		err      error
+		resIndex   int
+		data       []byte
+		parsed     *FontResource
+		usage      *editorFontUsage
+		preserve   bool
+		allowRemap bool
+		prev       *editorFontSubset
+		next       *editorFontSubset
+		changed    bool
+		err        error
 	}
+	_, ownedTemplateFiles := e.usedOwnedTemplates()
+	canRemapDoc := e.source == nil && len(e.origins) == 0 && !nested && len(ownedTemplateFiles) == 0
 	tasks := make([]newFontTask, 0, len(used))
 	for i := range e.resources {
 		if err := progress.report("fonts", len(fonts)+len(e.pages)+len(e.resources)+i, total); err != nil {
 			return nil, err
 		}
 		resource := &e.resources[i]
-		if resource.font == nil || resource.name == "" || len(resource.data) == 0 || e.source != nil && e.source.reader.fileNames[resource.name] {
+		if resource.font == nil || resource.name == "" || len(resource.data) == 0 || sourceFileNames[resource.name] {
 			continue
 		}
 		usage := used[resource.font.ID]
@@ -1977,19 +2008,21 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 			resource.subset = nil
 			continue
 		}
+		allowRemap := canRemapDoc && mapped[resource.font.ID] && !usage.hasIndex
 		tasks = append(tasks, newFontTask{
-			resIndex: i,
-			data:     resource.data,
-			parsed:   e.fonts[resource.font.ID],
-			usage:    usage,
-			preserve: mapped[resource.font.ID],
-			prev:     resource.subset,
+			resIndex:   i,
+			data:       resource.data,
+			parsed:     e.fonts[resource.font.ID],
+			usage:      usage,
+			preserve:   mapped[resource.font.ID],
+			allowRemap: allowRemap,
+			prev:       resource.subset,
 		})
 	}
 	if len(tasks) > 0 {
 		err := runFontSubsetTasks(ctx, len(tasks), func(taskCtx context.Context, index int) error {
 			task := &tasks[index]
-			next, changed, subsetErr := computeEditorFontSubset(taskCtx, e.backends.FontResources, task.data, task.parsed, task.usage, task.preserve, task.prev)
+			next, changed, subsetErr := computeEditorFontSubset(taskCtx, e.backends.FontResources, task.data, task.parsed, task.usage, task.preserve, task.allowRemap, task.prev)
 			if subsetErr != nil {
 				task.err = subsetErr
 				return subsetErr
@@ -2018,6 +2051,12 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 		}
 		if resource.subset != nil && len(resource.subset.data) > 0 {
 			result[resource.name] = resource.subset.data
+			if len(resource.subset.remap) > 0 {
+				if e.writeGlyphRemaps == nil {
+					e.writeGlyphRemaps = make(map[string]map[uint16]uint16)
+				}
+				e.writeGlyphRemaps[editorResourceID(resource.font.ID)] = resource.subset.remap
+			}
 		}
 	}
 	if err := progress.report("fonts", total, total); err != nil {
@@ -2158,6 +2197,7 @@ func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used 
 	for _, code := range obj.TextCode {
 		if code.Index != "" {
 			mapped[fontID] = true
+			usage.hasIndex = true
 			if err := usage.index(ctx, code.Index); err != nil {
 				return err
 			}
@@ -2181,4 +2221,36 @@ func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used 
 		}
 	}
 	return nil
+}
+
+// remapCGTransformGlyphs 按紧凑子集GID重映射表替换CGTransform.Glyphs中的字形编号，保持数量与顺序不变
+// 入参: raw 原始字形编号列表, remap 原GID到新GID映射表
+// 返回: string 重映射后的空格分隔字形编号序列
+func remapCGTransformGlyphs(raw string, remap map[uint16]uint16) string {
+	if raw == "" || len(remap) == 0 {
+		return raw
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	first := true
+	for tok := range strings.FieldsFuncSeq(raw, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		v, err := strconv.ParseUint(tok, 10, 16)
+		if err != nil {
+			return raw
+		}
+		mapped, ok := remap[uint16(v)]
+		if !ok {
+			return raw
+		}
+		if !first {
+			out.WriteByte(' ')
+		}
+		first = false
+		var numBuf [8]byte
+		out.Write(strconv.AppendUint(numBuf[:0], uint64(mapped), 10))
+	}
+	if first {
+		return raw
+	}
+	return out.String()
 }
