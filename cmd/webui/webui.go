@@ -91,39 +91,6 @@ func main() {
 	}
 }
 
-// newAssetServer 创建WebUI资产服务
-// 返回: *assetServer 资产服务实例
-func newAssetServer() *assetServer {
-	server := &assetServer{}
-	go server.precompress()
-	return server
-}
-
-// parseAcceptEncoding 解析br与gzip支持
-// 入参: header Accept-Encoding头
-// 返回: br 支持br, gz 支持gzip
-func parseAcceptEncoding(header string) (br, gz bool) {
-	for part := range strings.SplitSeq(header, ",") {
-		token, params, _ := strings.Cut(part, ";")
-		token = strings.ToLower(strings.TrimSpace(token))
-		if token != "br" && token != "gzip" {
-			continue
-		}
-		if _, val, ok := strings.Cut(strings.ToLower(params), "q="); ok {
-			val, _, _ = strings.Cut(val, ";")
-			if q, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err != nil || q <= 0 {
-				continue
-			}
-		}
-		if token == "br" {
-			br = true
-		} else {
-			gz = true
-		}
-	}
-	return br, gz
-}
-
 // ServeHTTP 处理静态资产请求
 // 入参: w 响应写入器, r HTTP请求
 func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +166,39 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write(payload)
+}
+
+// newAssetServer 创建WebUI资产服务
+// 返回: *assetServer 资产服务实例
+func newAssetServer() *assetServer {
+	server := &assetServer{}
+	go server.precompress()
+	return server
+}
+
+// parseAcceptEncoding 解析br与gzip支持
+// 入参: header Accept-Encoding头
+// 返回: br 支持br, gz 支持gzip
+func parseAcceptEncoding(header string) (br, gz bool) {
+	for part := range strings.SplitSeq(header, ",") {
+		token, params, _ := strings.Cut(part, ";")
+		token = strings.ToLower(strings.TrimSpace(token))
+		if token != "br" && token != "gzip" {
+			continue
+		}
+		if _, val, ok := strings.Cut(strings.ToLower(params), "q="); ok {
+			val, _, _ = strings.Cut(val, ";")
+			if q, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err != nil || q <= 0 {
+				continue
+			}
+		}
+		if token == "br" {
+			br = true
+		} else {
+			gz = true
+		}
+	}
+	return br, gz
 }
 
 // load 初始化资产索引与校验值

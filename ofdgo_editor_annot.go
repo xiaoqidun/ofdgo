@@ -648,7 +648,7 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 	deletedAnnots := make(map[string]bool)
 	deletedRawAnnots := make(map[string]bool)
 	deletedRichIDs := make(map[string]bool)
-	hasRichIndex := len(e.richTextMetadataIndex().entries) > 0
+	hasRichIndex := len(e.richTextMetadataIndex().entries) > 0 || len(e.tableMetadataIndex().entries) > 0
 	pageEmptied := false
 	remaining := 0
 	pageID := editorResourceID(e.pages[index].ID)

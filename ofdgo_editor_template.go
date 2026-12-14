@@ -1597,22 +1597,9 @@ func (e *Editor) cleanupCompositeRichTextMetadata(page int, path ObjectPath, ids
 			continue
 		}
 		parts := make(map[string][]byte)
-		for i, other := range tags {
-			if i != tagIdx && e.source.reader.ResPath(other.FileLoc) == name {
-				indexName, indexData, _, idxEntries, idxErr := editorStructureIndexContext(ctx, e.source, nil)
-				if idxErr != nil {
-					return idxErr
-				}
-				name = packageAvailableName(e.source.reader, parts, e.packageName("Tags/RichText.xml"))
-				loc := idxEntries[tagIdx].child("FileLoc")
-				if loc == nil {
-					return fmt.Errorf("custom tag requires FileLoc")
-				}
-				var value bytes.Buffer
-				_ = xml.EscapeText(&value, []byte("/"+name))
-				parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-				break
-			}
+		name, err = e.isolateSharedTagFile(ctx, tags, tagIdx, name, "Tags/RichText.xml", parts)
+		if err != nil {
+			return err
 		}
 		parts[name] = updated
 		if err := e.commitAnnotationPartsContext(ctx, e.source, parts); err != nil {

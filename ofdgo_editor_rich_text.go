@@ -972,6 +972,9 @@ func (e *Editor) prepareRichText(box Box, value RichText) (GraphicObject, richTe
 // 入参: page 页面索引, id 组合标识
 // 返回: richTextEntry 标引, error 缺失或损坏错误
 func (e *Editor) richTextEntry(page int, id string) (richTextEntry, error) {
+	if page < 0 || page >= len(e.pages) {
+		return richTextEntry{}, ErrNotRichText
+	}
 	index := e.richTextMetadataIndex()
 	if index.err != nil {
 		return richTextEntry{}, index.err
@@ -1118,22 +1121,26 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 		}
 	}
 	for page, remaps := range e.structureRemaps {
-		for _, ids := range remaps {
+		for step, ids := range remaps {
 			for from, to := range ids {
 				if _, exists := index.entries[page+"/"+to]; !exists {
 					if entry, ok := index.entries[page+"/"+from]; ok {
-						index.entries[page+"/"+to] = entry
+						if step >= e.source.structureStarts[entry.index][page] {
+							index.entries[page+"/"+to] = entry
+						}
 					}
 				}
 				if _, exists := index.layouts[page+"/"+to]; !exists {
 					if entry, ok := index.layouts[page+"/"+from]; ok {
-						index.layouts[page+"/"+to] = entry
-						if !index.ambiguousObjs[to] {
-							if prev, has := index.objectLayouts[to]; has && prev.metadata != entry.metadata {
-								delete(index.objectLayouts, to)
-								index.ambiguousObjs[to] = true
-							} else {
-								index.objectLayouts[to] = entry
+						if step >= e.source.structureStarts[entry.index][page] {
+							index.layouts[page+"/"+to] = entry
+							if !index.ambiguousObjs[to] {
+								if prev, has := index.objectLayouts[to]; has && prev.metadata != entry.metadata {
+									delete(index.objectLayouts, to)
+									index.ambiguousObjs[to] = true
+								} else {
+									index.objectLayouts[to] = entry
+								}
 							}
 						}
 					}
@@ -1311,7 +1318,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 		return err
 	}
 	if found {
-		existing, err := base.reader.readFileViewContext(ctx, tagPath)
+		existing, err := e.readStructureTagMaterialized(ctx, base, tagIndex, tagPath)
 		if err != nil {
 			return err
 		}
@@ -1327,7 +1334,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 				updated = editorPatchXML(existing, []editorXMLPatch{{root.close, root.close, fragment}})
 			}
 		}
-		if err := e.commitStructurePartsContext(ctx, base, map[string][]byte{tagPath: updated}, objects, tagIndex); err != nil {
+		if err := e.commitStructurePartsContext(ctx, base, map[string][]byte{tagPath: updated}, objects, tagIndex, true); err != nil {
 			return err
 		}
 		e.updateRichTextTagCache(ctx, tagPath, tagIndex)
@@ -1355,7 +1362,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
 					idx := base.customTagCount
 					parts := map[string][]byte{filePath: tagData, indexName: patched}
-					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx); err != nil {
+					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx, false); err != nil {
 						return err
 					}
 					e.invalidateCustomTagsCache()
@@ -1398,7 +1405,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 		}
 	}
 	idx := len(entries)
-	if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx); err != nil {
+	if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx, false); err != nil {
 		return err
 	}
 	e.invalidateCustomTagsCache()
@@ -1424,7 +1431,7 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 	}
 	tag := tags[index]
 	name := e.source.reader.ResPath(tag.FileLoc)
-	raw, err := e.source.reader.readFileViewContext(ctx, name)
+	raw, err := e.readStructureTagMaterialized(ctx, e.source, index, name)
 	if err != nil {
 		return false, err
 	}
@@ -1498,26 +1505,13 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 	}
 	updated := editorPatchXML(raw, patches)
 	parts := make(map[string][]byte)
-	for i, other := range tags {
-		if i != index && e.source.reader.ResPath(other.FileLoc) == name {
-			indexName, indexData, _, entries, idxErr := editorStructureIndexContext(ctx, e.source, nil)
-			if idxErr != nil {
-				return true, idxErr
-			}
-			name = packageAvailableName(e.source.reader, parts, e.packageName("Tags/RichText.xml"))
-			loc := entries[index].child("FileLoc")
-			if loc == nil {
-				return true, fmt.Errorf("custom tag requires FileLoc")
-			}
-			var value bytes.Buffer
-			_ = xml.EscapeText(&value, []byte("/"+name))
-			parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-			break
-		}
+	name, err = e.isolateSharedTagFile(ctx, tags, index, name, "Tags/RichText.xml", parts)
+	if err != nil {
+		return true, err
 	}
 	parts[name] = updated
 	objects := map[string]map[string]bool{targetPage: {targetObj: true}}
-	if err := e.commitStructurePartsContext(ctx, e.source, parts, objects, index); err != nil {
+	if err := e.commitStructurePartsContext(ctx, e.source, parts, objects, index, true); err != nil {
 		return true, err
 	}
 	e.updateRichTextTagCache(ctx, name, index)
@@ -1573,7 +1567,7 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 	}
 	tag := tags[entry.index]
 	name := e.source.reader.ResPath(tag.FileLoc)
-	raw, err := e.source.reader.readFileViewContext(ctx, name)
+	raw, err := e.readStructureTagMaterialized(ctx, e.source, entry.index, name)
 	if err != nil {
 		return err
 	}
@@ -1637,25 +1631,12 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 	}
 	updated := editorPatchXML(raw, patches)
 	parts := make(map[string][]byte)
-	for i, other := range tags {
-		if i != entry.index && e.source.reader.ResPath(other.FileLoc) == name {
-			indexName, indexData, _, entries, idxErr := editorStructureIndexContext(ctx, e.source, nil)
-			if idxErr != nil {
-				return idxErr
-			}
-			name = packageAvailableName(e.source.reader, parts, e.packageName("Tags/RichText.xml"))
-			loc := entries[entry.index].child("FileLoc")
-			if loc == nil {
-				return fmt.Errorf("custom tag requires FileLoc")
-			}
-			var value bytes.Buffer
-			_ = xml.EscapeText(&value, []byte("/"+name))
-			parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-			break
-		}
+	name, err = e.isolateSharedTagFile(ctx, tags, entry.index, name, "Tags/RichText.xml", parts)
+	if err != nil {
+		return err
 	}
 	parts[name] = updated
-	if err := e.commitStructurePartsContext(ctx, e.source, parts, nil, entry.index); err != nil {
+	if err := e.commitStructurePartsContext(ctx, e.source, parts, nil, entry.index, true); err != nil {
 		return err
 	}
 	e.updateRichTextTagCache(ctx, name, entry.index)
@@ -2851,7 +2832,7 @@ func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, inc
 		if includeTable && tableEntries > 0 {
 			entry, err := e.tableEntry(page, editorObjectID(object))
 			if err == nil {
-				if _, err := e.tableObject(page, object); err != nil {
+				if _, _, err := e.verifyTableObject(object, entry); err != nil {
 					return nil, err
 				}
 				meta := cloneTableMetadata(entry.metadata)
@@ -2951,7 +2932,7 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 }
 
 // putRichTextSnapshotInto 递归写入富文本标引并将表格标引收集到批处理切片
-// 入参: page 目标页, object 复制后的对象, snapshot 来源不可变语义, tableItems 表格待写批次，nil表示立即单条写入
+// 入参: page 目标页, object 复制后的对象, snapshot 来源不可变语义, tableItems 表格待写批次
 // 返回: error 结构或标引错误
 func (e *Editor) putRichTextSnapshotInto(page int, object GraphicObject, snapshot *richTextSnapshot, tableItems *[]tableMetadataItem) error {
 	if snapshot.metadata != nil {
@@ -2964,21 +2945,12 @@ func (e *Editor) putRichTextSnapshotInto(page int, object GraphicObject, snapsho
 		return e.putCompositeRichTextMetadata(page, object, *snapshot.metadata, index)
 	}
 	if snapshot.table != nil {
-		if tableItems != nil {
-			item, err := e.prepareTableMetadataItem(object, *snapshot.table)
-			if err != nil {
-				return err
-			}
-			*tableItems = append(*tableItems, item)
-			return nil
-		}
-		index := -1
-		if entry, err := e.tableEntry(page, editorObjectID(object)); err == nil {
-			index = entry.index
-		} else if !errors.Is(err, ErrNotTable) {
+		item, err := e.prepareTableMetadataItem(object, *snapshot.table)
+		if err != nil {
 			return err
 		}
-		return e.putCompositeTableMetadata(page, object, *snapshot.table, index)
+		*tableItems = append(*tableItems, item)
+		return nil
 	}
 	if object.Type != "CompositeObject" || object.CompositeObject == nil {
 		if len(snapshot.children) != 0 {

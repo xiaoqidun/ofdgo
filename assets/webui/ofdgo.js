@@ -721,7 +721,7 @@ outlineVirtualHost.addEventListener("keydown", handleOutlineKeyDown);
 const canvasEditor = new CanvasEditor(el.viewerPanel, {
 	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontList, el.textSize, el.textSizeToggle, el.textSizeList, el.textColorButton, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, el.textReflow],
 	keepTextFocus: () => el.appearancePanel.open || fontPicker.open || sizePicker.open || el.confirmPanel.open || el.closePanel.open || el.paragraphPanel.open || canvasEditor.input?.fontDialog,
-	prepareTextCommit: flushEditorInputs,
+	prepareTextCommit: () => flushEditorInputs(null, true),
 	onTextFormat: changeRangeFormat,
 	onRichInput: ensureRichInput,
 	textClipboardScope: () => `${documentTab().id}:${documentContentKey(state)}:${state.editorInfo?.revision ?? ""}`,
@@ -1859,23 +1859,10 @@ for (const [button, tool] of [[el.drawLineButton, "line"]]) {
 	editorClick(button, () => toggleDrawingTool(tool));
 }
 editorClick(el.shapeButton, () => toggleDrawingTool(shapeToolMode));
-el.shapeTool.addEventListener("change", async () => {
-	const tab = documentTab(), content = documentContentKey(state);
-	const current = () => isForegroundDocument(tab) && state.editing && content === documentContentKey(state) && !document.body.hasAttribute("data-busy");
-	const tool = el.shapeTool.value;
-	el.shapeTool.value = "";
-	if (!current() || !tool) return;
-	await waitLightEdit(tab);
-	if (!current()) return;
-	if (!await canvasEditor.flushInk() || !current()) return;
-	if ((canvasEditor.nudge || canvasEditor.nudgeCommit) && (!await canvasEditor.commitNudge() || !current())) return;
-	if (await canvasEditor.commitText() && current() && await canvasEditor.commitCrop() && current()) {
-		await waitLightEdit(tab);
-		if (!current()) return;
-		shapeToolMode = tool;
-		activateDrawingTool(tool);
-		updateControls();
-	}
+editorSelect(el.shapeTool, tool => {
+	shapeToolMode = tool;
+	activateDrawingTool(tool);
+	updateControls();
 });
 editorClick(el.arrowButton, () => toggleDrawingTool(arrowToolMode));
 editorClick(el.penButton, () => {
@@ -3308,7 +3295,7 @@ function handleKeyDown(event) {
 function formDialogOpen() {
 	if (documentTab().print?.context) return true;
 	return el.confirmPanel.open || el.appearancePanel.open || Boolean(sealPreview || resourceManager.pick) || el.aboutPanel.open || el.closePanel.open || el.attachmentDialog.open || settingsElements.Panel.open || fontBindingElements.Panel.open || el.signPanel.open || el.verifyPanel.open || el.credentialsPanel.open || el.encryptionPanel.open || batchElements.Panel.open || el.exportPanel.open || el.createPanel.open || el.insertPanel.open || el.pagePanel.open || el.paragraphPanel.open || el.importPanel.open || el.infoPanel.open || el.documentPanel.open
-		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open || el.tablePanel.open || tableController.isDialogOpen();
+		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open || tableController.isDialogOpen();
 }
 
 async function openAboutPanel() {
@@ -4558,6 +4545,7 @@ async function commitDocumentView() {
 
 function detachDocumentView() {
 	const tab = documentTab();
+	tableController.cancelDrag?.();
 	if (sealPreview) finishSealPosition(true);
 	suspendStampLibrary(tab);
 	if (resourceElements.Panel.open) rememberResourceView();
@@ -4662,6 +4650,7 @@ function attachDocumentTab(tab) {
 	pageView.syncDetachedPagesOpenSeq(state, state.openSeq);
 	if (state.annotationCreate) state.annotationCreate.openSeq = state.openSeq;
 	el.attachmentDialog.attachmentEdit = tab.attachmentEdit ? {...tab.attachmentEdit, openSeq: state.openSeq} : null;
+	tableController.syncTabOpenSeq?.(tab);
 	el.pageFrame.style.visibility = "";
 	clearSearchHighlights();
 	clearRegionHighlights();
@@ -6788,8 +6777,23 @@ function flushEditorInput(control) {
 			const pending = control.pending;
 			control.pending = null;
 			control.handled = true;
+			const tableCell = pending.editing?.item?.tableCell;
+			const tableStyleInput = control.input === el.shapeFillColor || control.input === el.shapeStrokeColor || control.input === el.shapeWidth;
+			if (tableCell && tableStyleInput && canvasEditor.input === pending.editing && pending.editing.commitPromise) {
+				await pending.editing.commitPromise.catch(() => {});
+				await waitLightEdit(pending.tab);
+			}
+			const sameTable = Boolean(
+				tableCell
+				&& tableStyleInput
+				&& !canvasEditor.input
+				&& canvasEditor.selected?.type === "TableObject"
+				&& !canvasEditor.selected.items
+				&& canvasEditor.selected.id === tableCell.item.id
+				&& canvasEditor.selected.index === tableCell.item.index
+			);
 			if (!isForegroundDocument(pending.tab) || pending.content !== documentContentKey(state)
-				|| pending.editing !== canvasEditor.input || pending.selected !== canvasEditor.selected) continue;
+				|| !sameTable && (pending.editing !== canvasEditor.input || pending.selected !== canvasEditor.selected)) continue;
 			control.input.value = pending.value;
 			if (await control.change(pending.value) === false) ok = false;
 		}
@@ -6798,8 +6802,10 @@ function flushEditorInput(control) {
 	return control.task;
 }
 
-function flushEditorInputs(event) {
-	const tasks = [...editorInputs.values()].filter(control => !event || !control.input.contains(event.target))
+function flushEditorInputs(event, textOnly = false) {
+	const skipTableStyle = Boolean(textOnly && canvasEditor.input?.item?.tableCell);
+	const tasks = [...editorInputs.values()].filter(control => (!event || !control.input.contains(event.target))
+		&& (!skipTableStyle || control.input !== el.shapeFillColor && control.input !== el.shapeStrokeColor && control.input !== el.shapeWidth))
 		.map(flushEditorInput).concat(fontPicker.prepareCommit(event), sizePicker.prepareCommit(event), canvasEditor.input?.fontTask).filter(Boolean);
 	return tasks.length ? Promise.all(tasks).then(results => results.every(result => result !== false)) : null;
 }
@@ -7687,10 +7693,16 @@ function setShapePaintState(button, state) {
 }
 
 function syncColorIndicator(input) {
+	const tableContext = Boolean(canvasEditor.input?.item?.tableCell || canvasEditor.selected && !canvasEditor.selected.items && canvasEditor.selected.type === "TableObject" && canvasEditor.selected.table);
 	if (input === el.textColor) el.textColorButton.style.setProperty("--text-color", textColorChoice);
 	else if (input === textBackground) el.textHighlight.style.setProperty("--highlight-color", input.dataset.mixed ? textBackgroundChoice : input.value);
-	else if (input === el.shapeFillColor) el.shapeFill.style.setProperty("--paint-color", input.dataset.mixed ? shapeFillColorChoice : input.value);
-	else if (input === el.shapeStrokeColor) el.shapeStroke.style.setProperty("--paint-color", input.dataset.mixed ? shapeStrokeColorChoice : input.value);
+	else if (input === el.shapeFillColor) {
+		if (tableContext && input.dataset.mixed) el.shapeFill.style.removeProperty("--paint-color");
+		else el.shapeFill.style.setProperty("--paint-color", input.dataset.mixed ? shapeFillColorChoice : input.value);
+	} else if (input === el.shapeStrokeColor) {
+		if (tableContext && input.dataset.mixed) el.shapeStroke.style.removeProperty("--paint-color");
+		else el.shapeStroke.style.setProperty("--paint-color", input.dataset.mixed ? shapeStrokeColorChoice : input.value);
+	}
 }
 
 function shapeStyle() {
@@ -7728,7 +7740,7 @@ async function changeShapeStyle({ target }) {
 	const toggleValue = target === el.shapeFill || target === el.shapeStroke ? !shapePaintPressed(target) : null;
 	if (canvasEditor.selected && (!item || !canEditObject(item, "paint"))) return false;
 	if (target === el.shapeWidth && (!el.shapeWidth.checkValidity() || Number(el.shapeWidth.value) <= 0)) {
-		el.shapeWidth.value = item ? item.lineWidth === undefined ? "" : String(displayPoints(item.lineWidth)) : "1";
+		el.shapeWidth.value = item ? item.lineWidth === undefined ? "" : String(displayPoints(item.lineWidth)) : shapeWidthDefault;
 		return false;
 	}
 	const propSeq = target ? target._propSeq = (target._propSeq || 0) + 1 : 0;
@@ -7768,7 +7780,9 @@ async function changeShapeStyle({ target }) {
 		if (!shapeFillDefault && !shapeStrokeDefault) shapeStrokeDefault = true;
 		setShapePaintState(el.shapeFill, String(shapeFillDefault));
 		setShapePaintState(el.shapeStroke, String(shapeStrokeDefault));
-		shapeWidthDefault = String(Number(el.shapeWidth.value));
+		if (target === el.shapeWidth && el.shapeWidth.value !== "" && el.shapeWidth.checkValidity() && Number(el.shapeWidth.value) > 0) {
+			shapeWidthDefault = String(Number(el.shapeWidth.value));
+		}
 		el.shapeWidth.value = shapeWidthDefault;
 	}
 	if (isForegroundDocument(tab)) updateDrawingControls();
@@ -19222,6 +19236,7 @@ function updateEditorTools() {
 	el.saveAsButton.disabled = el.saveButton.disabled;
 	el.editorTools.hidden = !state.editing;
 	if (!state.editing) {
+		tableController.cancelDrag?.();
 		tableController.closeGridPopover();
 		el.editNotice.hidden = true;
 		el.searchReplacePanel.hidden = true;
@@ -19266,7 +19281,7 @@ function updateObjectDistribution(item, disabled) {
 }
 
 function updateObjectControls(item, reset = false) {
-	if (item?.isTable) item = canvasEditor.selected;
+	if (item && !item.type && !item.items && !item.draft) item = canvasEditor.selected;
 	const members = item?.items || (item ? [item] : []);
 	const disabled = !item || Boolean(item.draft) || !state.ready || state.exporting;
 	el.deleteObjectButton.disabled = disabled || !canEditObject(item, "delete");

@@ -62,6 +62,7 @@ type tableIndex struct {
 
 // tableMetadataItem 表示待批量写入表格标引的单条对象记录
 type tableMetadataItem struct {
+	page    int
 	id      string
 	payload []byte
 }
@@ -128,10 +129,42 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 				scaled.Columns[i].Width = max(defaultTableMinColWidth, scaled.Columns[i].Width*ratio)
 			}
 		}
-		unbindStart := e.bindPageIndex(startPage)
-		full, err := e.layoutTable(scaled)
-		unbindStart()
-		if err != nil {
+		var full tableLayoutResult
+		if err := func() error {
+			defer e.bindPageIndex(startPage)()
+			if e.source != nil && len(e.pageScope) > 0 {
+				if err := e.prepareSourceIDs(); err != nil {
+					return err
+				}
+				promoted := make(map[string]string)
+				for r := range scaled.Cells {
+					for c := range scaled.Cells[r] {
+						if scaled.Cells[r][c].Covered {
+							continue
+						}
+						for i := range scaled.Cells[r][c].Content.Runs {
+							fontID := scaled.Cells[r][c].Content.Runs[i].Format.Font
+							if fontID == "" {
+								continue
+							}
+							mapped, cached := promoted[fontID]
+							if !cached {
+								var err error
+								mapped, _, err = e.promoteScopedResource(fontID, "Font", e.pageScope, nil, true, make(map[string]bool))
+								if err != nil {
+									return err
+								}
+								promoted[fontID] = mapped
+							}
+							scaled.Cells[r][c].Content.Runs[i].Format.Font = mapped
+						}
+					}
+				}
+			}
+			var err error
+			full, err = e.layoutTable(scaled)
+			return err
+		}(); err != nil {
 			return err
 		}
 		var headerRows []int
@@ -144,9 +177,11 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 		if err != nil {
 			return err
 		}
-		rows := len(scaled.Rows)
+		rows, cols := len(scaled.Rows), len(scaled.Columns)
+		owners := buildTableOwnerGrid(scaled)
 		cursor := 0
 		pageIdx := startPage
+		var metaItems []tableMetadataItem
 		for cursor < rows {
 			var repeatedHeaderH float64
 			for _, hr := range headerRows {
@@ -154,22 +189,21 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 					repeatedHeaderH += full.layout.RowHeights[hr]
 				}
 			}
+			var pageHeaders []int
 			avail := box.H
 			if repeatedHeaderH > 0 && repeatedHeaderH < box.H {
 				avail -= repeatedHeaderH
+				pageHeaders = headerRows
 			}
-			end := cursor
-			var used float64
+			end := cursor + 1
+			used := full.layout.RowHeights[cursor]
 			for end < rows {
 				h := full.layout.RowHeights[end]
-				if end > cursor && used+h > avail+0.01 {
+				if used+h > avail+0.01 {
 					break
 				}
 				used += h
 				end++
-			}
-			if end == cursor {
-				end = cursor + 1
 			}
 			allHeader := true
 			for r := cursor; r < end; r++ {
@@ -186,6 +220,33 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 					end++
 				}
 			}
+			if end < rows {
+				candidate := end
+				for candidate > cursor {
+					minOwner := candidate
+					for c := range cols {
+						if or, _, ok := owners.at(candidate, c); ok && or < minOwner {
+							minOwner = or
+						}
+					}
+					if minOwner == candidate {
+						break
+					}
+					candidate = minOwner
+				}
+				if candidate > cursor {
+					hasData := false
+					for r := cursor; r < candidate; r++ {
+						if !scaled.Rows[r].Header {
+							hasData = true
+							break
+						}
+					}
+					if hasData {
+						end = candidate
+					}
+				}
+			}
 			if pageIdx >= len(e.pages) {
 				added, err := e.AddPage(pageBox.W, pageBox.H)
 				if err != nil {
@@ -193,7 +254,7 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 				}
 				pageIdx = added
 			}
-			slice := tableSliceRows(scaled, headerRows, cursor, end-1)
+			slice := tableSliceRows(scaled, pageHeaders, cursor, end-1, full.layout.RowHeights)
 			unbind := e.bindPageIndex(pageIdx)
 			object, meta, err := e.prepareTable(Point{X: box.X, Y: box.Y}, slice)
 			if err != nil {
@@ -201,15 +262,15 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 				return err
 			}
 			id, err := e.AddObject(pageIdx, object)
-			if err != nil {
-				unbind()
-				return err
-			}
-			err = e.putTableMetadata(pageIdx, id, meta, -1)
 			unbind()
 			if err != nil {
 				return err
 			}
+			payload, err := json.Marshal(meta)
+			if err != nil {
+				return err
+			}
+			metaItems = append(metaItems, tableMetadataItem{page: pageIdx, id: id, payload: payload})
 			placements = append(placements, TablePlacement{
 				Page:     pageIdx,
 				ID:       id,
@@ -220,7 +281,7 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 			cursor = end
 			pageIdx++
 		}
-		return nil
+		return e.appendTableAggregateMetadataBatch(context.Background(), -1, metaItems)
 	})
 	if err != nil {
 		return nil, err
@@ -271,7 +332,14 @@ func (e *Editor) TableFrame(page int, id string) (Box, Matrix, TableLayout, erro
 // 入参: page 零基页面索引, id 对象标识, table 更新后的完整表格
 // 返回: error 识别、排版或提交错误
 func (e *Editor) UpdateTable(page int, id string, table Table) error {
-	return e.updateTableWithAnchor(page, id, table, false, false, 0, 0)
+	return e.Transaction(func(e *Editor) error {
+		defer e.bindPageIndex(page)()
+		old, entry, _, err := e.loadTableObject(page, id)
+		if err != nil {
+			return err
+		}
+		return e.commitLoadedTable(page, id, old, entry, table, false, false, 0, 0)
+	})
 }
 
 // DeleteTable 原子删除表格及其内部标引，不删除其他实例共享的资源
@@ -375,22 +443,28 @@ func (e *Editor) ResizeTableColumn(page int, id string, col int, width float64, 
 // 入参: page 零基页面索引, id 表格标识, row 行索引, height 目标高度（毫米）
 // 返回: error 操作错误
 func (e *Editor) ResizeTableRow(page int, id string, row int, height float64) error {
+	if !finite(height) || height < defaultTableMinRowHeight {
+		return fmt.Errorf("invalid table row resize")
+	}
 	return e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
 		old, entry, table, err := e.loadTableObject(page, id)
 		if err != nil {
 			return err
 		}
-		oldLayout, err := e.LayoutTable(table)
-		if err != nil {
-			return err
+		if row < 0 || row >= len(table.Rows) {
+			return fmt.Errorf("invalid table row resize")
 		}
-		if err := table.ResizeRow(row, height); err != nil {
-			return err
+		if table.Rows[row].AutoHeight {
+			oldLayout, err := e.LayoutTable(table)
+			if err != nil {
+				return err
+			}
+			if height < oldLayout.RowHeights[row] {
+				table.Rows[row].AutoHeight = false
+			}
 		}
-		if height < oldLayout.RowHeights[row] {
-			table.Rows[row].AutoHeight = false
-		}
+		table.Rows[row].Height = height
 		return e.commitLoadedTable(page, id, old, entry, table, false, false, 0, 0)
 	})
 }
@@ -415,28 +489,33 @@ func (e *Editor) ResizeTableFrame(page int, id string, local Box) error {
 		if err != nil {
 			return err
 		}
-		oldLayout, err := e.LayoutTable(table)
-		if err != nil {
-			return err
+		oldWidth, oldHeight := table.TotalWidth(), entry.metadata.Frame.H
+		var oldRowHeights []float64
+		if local.H > 0 {
+			oldLayout, err := e.LayoutTable(table)
+			if err != nil {
+				return err
+			}
+			oldWidth, oldHeight, oldRowHeights = oldLayout.Width, oldLayout.Height, oldLayout.RowHeights
 		}
-		if local.W > 0 && oldLayout.Width > 0 {
-			ratio := local.W / oldLayout.Width
+		if local.W > 0 && oldWidth > 0 {
+			ratio := local.W / oldWidth
 			for i := range table.Columns {
 				table.Columns[i].Width = max(defaultTableMinColWidth, table.Columns[i].Width*ratio)
 			}
 		}
-		if local.H > 0 && oldLayout.Height > 0 {
-			ratio := local.H / oldLayout.Height
-			compress := local.H < oldLayout.Height
+		if local.H > 0 && oldHeight > 0 {
+			ratio := local.H / oldHeight
+			compress := local.H < oldHeight
 			for i := range table.Rows {
-				nextH := max(defaultTableMinRowHeight, oldLayout.RowHeights[i]*ratio)
-				if compress && nextH < oldLayout.RowHeights[i] {
+				nextH := max(defaultTableMinRowHeight, oldRowHeights[i]*ratio)
+				if compress && nextH < oldRowHeights[i] {
 					table.Rows[i].AutoHeight = false
 				}
 				table.Rows[i].Height = nextH
 			}
 		}
-		return e.commitLoadedTable(page, id, old, entry, table, local.X != 0, local.Y != 0, oldLayout.Width, oldLayout.Height)
+		return e.commitLoadedTable(page, id, old, entry, table, local.X != 0, local.Y != 0, oldWidth, oldHeight)
 	})
 }
 
@@ -573,54 +652,6 @@ func parseTableMetadata(text string, meta *tableMetadata) error {
 	return nil
 }
 
-// structureIDMatchesTarget 判断标引中记录的原始对象标识经重映射链是否可达目标标识
-// 入参: rawKey 原始对象规范化标识, targetKey 目标对象规范化标识, links 编号重映射邻接表
-// 返回: bool 是否可达目标标识
-func structureIDMatchesTarget(rawKey, targetKey string, links map[string][]string) bool {
-	if rawKey == "" || targetKey == "" {
-		return false
-	}
-	if rawKey == targetKey {
-		return true
-	}
-	if len(links[rawKey]) == 0 {
-		return false
-	}
-	seen := make(map[string]bool)
-	stack := []string{rawKey}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if seen[cur] {
-			continue
-		}
-		seen[cur] = true
-		for _, next := range links[cur] {
-			if next == targetKey {
-				return true
-			}
-			if !seen[next] {
-				stack = append(stack, next)
-			}
-		}
-	}
-	return false
-}
-
-// updateTableWithAnchor 原子替换表格并按需将局部右边界或底边界锚定到原尺寸
-// 入参: page 零基页面索引, id 对象标识, table 更新后的完整表格, anchorRight 是否锚定右边界, anchorBottom 是否锚定底边界, oldWidth 原逻辑宽, oldHeight 原逻辑高
-// 返回: error 识别、排版或提交错误
-func (e *Editor) updateTableWithAnchor(page int, id string, table Table, anchorRight, anchorBottom bool, oldWidth, oldHeight float64) error {
-	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
-		old, entry, _, err := e.loadTableObject(page, id)
-		if err != nil {
-			return err
-		}
-		return e.commitLoadedTable(page, id, old, entry, table, anchorRight, anchorBottom, oldWidth, oldHeight)
-	})
-}
-
 // commitLoadedTable 在事务和页面资源作用域内提交已校验表格的图形替换与标引更新
 // 入参: page 零基页面索引, id 对象标识, old 原表格复合对象, entry 原标引入口, table 新表格模型, anchorRight 是否锚定右边界, anchorBottom 是否锚定底边界, oldWidth 原逻辑宽, oldHeight 原逻辑高
 // 返回: error 校验、排版或提交错误
@@ -679,6 +710,43 @@ func (e *Editor) loadTableObject(page int, id string) (GraphicObject, tableEntry
 	return object, entry, table, nil
 }
 
+// verifyTableObject 校验表格复合资源摘要与主单元格字体锚点，不克隆表格模型
+// 入参: object 目标复合对象, entry 表格标引入口
+// 返回: []GraphicObject 复合单元子对象列表, []tableMasterCoord 主单元格坐标列表, error 校验错误
+func (e *Editor) verifyTableObject(object GraphicObject, entry tableEntry) ([]GraphicObject, []tableMasterCoord, error) {
+	if object.Type != "CompositeObject" || object.CompositeObject == nil {
+		return nil, nil, ErrNotTable
+	}
+	unit, err := e.compositeDefinition(object.CompositeObject.ResourceID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("table resource: %w", err)
+	}
+	if unit == nil || unit.unit == nil {
+		return nil, nil, fmt.Errorf("table resource %q is empty", object.CompositeObject.ResourceID)
+	}
+	objects := unit.unit.Objects
+	if richTextDigest(objects) != entry.metadata.Digest {
+		return nil, nil, fmt.Errorf("table content no longer matches its editing metadata")
+	}
+	masters := tableMasterCoords(entry.metadata.Value)
+	if len(masters) == 0 || len(entry.metadata.Anchors) != len(masters) {
+		return nil, nil, fmt.Errorf("invalid table font anchors")
+	}
+	for i, coord := range masters {
+		runs := entry.metadata.Value.Cells[coord.row][coord.col].Content.Runs
+		cellAnchors := entry.metadata.Anchors[i]
+		if len(cellAnchors) != len(runs) {
+			return nil, nil, fmt.Errorf("invalid table cell (%d,%d) font anchors", coord.row, coord.col)
+		}
+		for k, anchor := range cellAnchors {
+			if anchor < 0 || anchor >= len(objects) || objects[anchor].Type != "TextObject" {
+				return nil, nil, fmt.Errorf("invalid table font anchor %d:%d", i, k)
+			}
+		}
+	}
+	return objects, masters, nil
+}
+
 // decodeTableObject 从复合对象恢复表格标引入口与独立模型，并校验摘要与字体锚点
 // 入参: page 零基页面索引, object 目标复合对象
 // 返回: tableEntry 标引入口, Table 独立表格模型, error 识别或校验错误
@@ -690,32 +758,15 @@ func (e *Editor) decodeTableObject(page int, object GraphicObject) (tableEntry, 
 	if err != nil {
 		return tableEntry{}, Table{}, err
 	}
-	unit, err := e.compositeDefinition(object.CompositeObject.ResourceID)
+	objects, masters, err := e.verifyTableObject(object, entry)
 	if err != nil {
-		return tableEntry{}, Table{}, fmt.Errorf("table resource: %w", err)
-	}
-	if unit == nil || unit.unit == nil {
-		return tableEntry{}, Table{}, fmt.Errorf("table resource %q is empty", object.CompositeObject.ResourceID)
-	}
-	objects := unit.unit.Objects
-	if richTextDigest(objects) != entry.metadata.Digest {
-		return tableEntry{}, Table{}, fmt.Errorf("table content no longer matches its editing metadata")
+		return tableEntry{}, Table{}, err
 	}
 	value := entry.metadata.Value.Clone()
-	masters := tableMasterCoords(value)
-	if len(masters) == 0 || len(entry.metadata.Anchors) != len(masters) {
-		return tableEntry{}, Table{}, fmt.Errorf("invalid table font anchors")
-	}
 	for i, coord := range masters {
 		runs := value.Cells[coord.row][coord.col].Content.Runs
 		cellAnchors := entry.metadata.Anchors[i]
-		if len(cellAnchors) != len(runs) {
-			return tableEntry{}, Table{}, fmt.Errorf("invalid table cell (%d,%d) font anchors", coord.row, coord.col)
-		}
 		for k, anchor := range cellAnchors {
-			if anchor < 0 || anchor >= len(objects) || objects[anchor].Type != "TextObject" {
-				return tableEntry{}, Table{}, fmt.Errorf("invalid table font anchor %d:%d", i, k)
-			}
 			runs[k].Format.Font = objects[anchor].TextObject.Font
 		}
 	}
@@ -826,26 +877,13 @@ func (e *Editor) prepareTableMetadataItem(object GraphicObject, meta tableMetada
 	return tableMetadataItem{id: editorObjectID(object), payload: payload}, nil
 }
 
-// putCompositeTableMetadata 按目标容器复合资源更新表格摘要并提交标引
-// 入参: page 零基页面索引, object 目标复合对象, meta 表格元数据, index 原标引入口或-1
-// 返回: error 资源或提交错误
-func (e *Editor) putCompositeTableMetadata(page int, object GraphicObject, meta tableMetadata, index int) error {
-	item, err := e.prepareTableMetadataItem(object, meta)
-	if err != nil {
-		return err
-	}
-	if index >= 0 {
-		if handled, err := e.updateTableAggregateMetadata(page, item.id, item.payload, index); err != nil || handled {
-			return err
-		}
-	}
-	return e.appendTableAggregateMetadataBatch(context.Background(), page, []tableMetadataItem{item})
-}
-
 // tableEntry 从当前文档表格标引缓存定位对象
 // 入参: page 零基页面索引, id 对象标识
 // 返回: tableEntry 标引入口, error 缺失或损坏错误
 func (e *Editor) tableEntry(page int, id string) (tableEntry, error) {
+	if page < 0 || page >= len(e.pages) {
+		return tableEntry{}, ErrNotTable
+	}
 	index := e.tableMetadataIndex()
 	if index.err != nil {
 		return tableEntry{}, index.err
@@ -976,7 +1014,7 @@ func (e *Editor) putTableMetadata(page int, id string, meta tableMetadata, index
 	return e.appendTableAggregateMetadataBatch(context.Background(), page, []tableMetadataItem{{id: id, payload: data}})
 }
 
-// putTableMetadataBatch 批量提交多条表格标引，已有条目先单条更新，新建条目单次合并写入
+// putTableMetadataBatch 批量提交多条表格标引，已有条目先移除旧记录，全部条目再单次合并追加写入
 // 入参: ctx 取消Context, page 目标零基页面索引, items 待写入条目列表
 // 返回: error 取消、读取或提交错误
 func (e *Editor) putTableMetadataBatch(ctx context.Context, page int, items []tableMetadataItem) error {
@@ -1101,7 +1139,7 @@ func (e *Editor) finalizeNewTableTagCache(ctx context.Context, filePath string, 
 }
 
 // appendTableAggregateMetadataBatch 将多条表格语义单次合并追加到统一内部表格标引文件
-// 入参: ctx 取消Context, page 零基页面索引, items 待追加条目列表
+// 入参: ctx 取消Context, page 零基页面索引，小于0时按各条目自身page字段归属, items 待追加条目列表
 // 返回: error 编码、读取或提交错误
 func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int, items []tableMetadataItem) error {
 	if len(items) == 0 {
@@ -1118,20 +1156,40 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 			return err
 		}
 	}
-	pageID := e.pages[page].ID
-	pageKey := editorResourceID(pageID)
-	objects := map[string]map[string]bool{pageKey: make(map[string]bool, len(items))}
+	objects := make(map[string]map[string]bool)
 	var fragBuf bytes.Buffer
+	scopePage := page
+	multiPage := false
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		itemPage := page
+		if itemPage < 0 {
+			itemPage = item.page
+		}
+		if itemPage < 0 || itemPage >= len(e.pages) {
+			return fmt.Errorf("page index %d out of range", itemPage)
+		}
+		if !multiPage {
+			if scopePage < 0 {
+				scopePage = itemPage
+			} else if scopePage != itemPage {
+				scopePage = -1
+				multiPage = true
+			}
+		}
+		pageID := e.pages[itemPage].ID
+		pageKey := editorResourceID(pageID)
 		fragment, err := encodeRichTextEntryFragment(pageID, item.id, item.payload)
 		if err != nil {
 			return err
 		}
 		fragBuf.Write(fragment)
 		if objKey := editorResourceID(item.id); objKey != "" {
+			if objects[pageKey] == nil {
+				objects[pageKey] = make(map[string]bool)
+			}
 			objects[pageKey][objKey] = true
 		}
 	}
@@ -1141,7 +1199,7 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 		return err
 	}
 	if found {
-		existing, err := base.reader.readFileViewContext(ctx, tagPath)
+		existing, err := e.readStructureTagMaterialized(ctx, base, tagIndex, tagPath)
 		if err != nil {
 			return err
 		}
@@ -1157,7 +1215,7 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 				updated = editorPatchXML(existing, []editorXMLPatch{{root.close, root.close, fragments}})
 			}
 		}
-		if err := e.commitStructurePartsPageContext(ctx, base, map[string][]byte{tagPath: updated}, objects, tagIndex, page); err != nil {
+		if err := e.commitStructurePartsPageContext(ctx, base, map[string][]byte{tagPath: updated}, objects, tagIndex, scopePage, true); err != nil {
 			return err
 		}
 		e.updateTableTagCache(ctx, tagPath, tagIndex)
@@ -1185,7 +1243,7 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
 					idx := base.customTagCount
 					parts := map[string][]byte{filePath: tagData, indexName: patched}
-					if err := e.commitStructurePartsPageContext(ctx, base, parts, objects, idx, page); err != nil {
+					if err := e.commitStructurePartsPageContext(ctx, base, parts, objects, idx, scopePage, false); err != nil {
 						return err
 					}
 					e.finalizeNewTableTagCache(ctx, filePath, idx)
@@ -1223,45 +1281,18 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 		}
 	}
 	idx := len(entries)
-	if err := e.commitStructurePartsPageContext(ctx, base, parts, objects, idx, page); err != nil {
+	if err := e.commitStructurePartsPageContext(ctx, base, parts, objects, idx, scopePage, false); err != nil {
 		return err
 	}
 	e.finalizeNewTableTagCache(ctx, filePath, idx)
 	return nil
 }
 
-// isolateSharedTagFile 在标引文件被多个入口共享时执行写时复制并重定向当前入口FileLoc
-// 入参: ctx 取消Context, tags 当前标引入口列表, index 目标标引序号, name 当前文件路径, defaultFile 默认新文件名, parts 待提交文件映射
-// 返回: string 隔离后的目标文件路径, error 索引读取或重定向错误
-func (e *Editor) isolateSharedTagFile(ctx context.Context, tags []CustomTag, index int, name, defaultFile string, parts map[string][]byte) (string, error) {
-	for i, other := range tags {
-		if i != index && e.source.reader.ResPath(other.FileLoc) == name {
-			indexName, indexData, _, entries, err := editorStructureIndexContext(ctx, e.source, nil)
-			if err != nil {
-				return "", err
-			}
-			if index < 0 || index >= len(entries) {
-				return "", fmt.Errorf("custom tag structure not found: %d", index)
-			}
-			isolated := packageAvailableName(e.source.reader, parts, e.packageName(defaultFile))
-			loc := entries[index].child("FileLoc")
-			if loc == nil {
-				return "", fmt.Errorf("custom tag requires FileLoc")
-			}
-			var value bytes.Buffer
-			_ = xml.EscapeText(&value, []byte("/"+isolated))
-			parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-			return isolated, nil
-		}
-	}
-	return name, nil
-}
-
-// mutateTableAggregateMetadata 在聚合表格标引文件中更新或删除目标条目，支持共享文件隔离与重映射追踪
+// mutateTableAggregateMetadata 在聚合表格标引文件中更新或删除目标条目，支持共享文件隔离与重映射物化
 // 入参: ctx 取消Context, page 零基页面索引, id 对象标识, index 标引入口序号, fragment 新Entry片段，nil表示删除
 // 返回: bool 是否命中并完成处理, error 读取、隔离或提交错误
 func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id string, index int, fragment []byte) (bool, error) {
-	if e.source == nil {
+	if e.source == nil || page < 0 || page >= len(e.pages) {
 		return false, nil
 	}
 	tags, err := e.source.reader.CustomTagsContext(ctx)
@@ -1270,7 +1301,7 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id 
 	}
 	tag := tags[index]
 	name := e.source.reader.ResPath(tag.FileLoc)
-	raw, err := e.source.reader.readFileViewContext(ctx, name)
+	raw, err := e.readStructureTagMaterialized(ctx, e.source, index, name)
 	if err != nil {
 		return false, err
 	}
@@ -1280,18 +1311,6 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id 
 	}
 	pageID := e.pages[page].ID
 	targetPage, targetObj := editorResourceID(pageID), editorResourceID(id)
-	var remaps []map[string]string
-	if pageRemaps := e.structureRemaps[targetPage]; len(pageRemaps) > 0 {
-		start := e.source.structureStarts[index][targetPage]
-		if start < len(pageRemaps) {
-			remaps = pageRemaps[start:]
-		}
-	}
-	links, err := structureRemapLinks(ctx, remaps)
-	if err != nil {
-		return fragment != nil, err
-	}
-	targetSet := map[string]bool{targetObj: true}
 	var patches []editorXMLPatch
 	matched := false
 	separated := false
@@ -1311,14 +1330,9 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id 
 			var kept []string
 			changed := false
 			for _, objID := range ids {
-				objKey := editorResourceID(objID)
-				if refPage == targetPage && (objKey == targetObj || richTextObjectRemoved(objKey, links, targetSet)) {
+				if refPage == targetPage && editorResourceID(objID) == targetObj {
 					hasTarget = true
 					changed = true
-				} else if fragment != nil && refPage == targetPage && structureIDMatchesTarget(objKey, targetObj, links) {
-					hasTarget = true
-					hasOther = true
-					kept = append(kept, objID)
 				} else {
 					hasOther = true
 					kept = append(kept, objID)
@@ -1382,7 +1396,7 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id 
 	if fragment != nil {
 		objects = map[string]map[string]bool{targetPage: {targetObj: true}}
 	}
-	if err := e.commitStructurePartsPageContext(ctx, e.source, parts, objects, index, page); err != nil {
+	if err := e.commitStructurePartsPageContext(ctx, e.source, parts, objects, index, page, true); err != nil {
 		return true, err
 	}
 	e.updateTableTagCache(ctx, name, index)
@@ -1414,7 +1428,7 @@ func (e *Editor) deleteTableMetadata(page int, id string, entry tableEntry) erro
 // collectTablePathAncestorIDs 收集被修改复合路径链上命中表格标引的祖先复合对象规范化标识
 // 入参: page 零基页面索引, path 父复合路径, dst 结果标识集合
 func (e *Editor) collectTablePathAncestorIDs(page int, path ObjectPath, dst map[string]bool) {
-	if e.source == nil || dst == nil {
+	if e.source == nil || dst == nil || page < 0 || page >= len(e.pages) {
 		return
 	}
 	index := e.tableMetadataIndex()
@@ -1670,7 +1684,7 @@ func (e *Editor) captureTableSnapshot(page int, object GraphicObject) (*richText
 		}
 		entry, err := e.tableEntry(page, editorObjectID(cur))
 		if err == nil {
-			if _, err := e.tableObject(page, cur); err != nil {
+			if _, _, err := e.verifyTableObject(cur, entry); err != nil {
 				return nil, err
 			}
 			meta := cloneTableMetadata(entry.metadata)

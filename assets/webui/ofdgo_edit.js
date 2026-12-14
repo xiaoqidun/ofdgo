@@ -894,6 +894,7 @@ export class CanvasEditor {
 			const frame = document.createElement("div");
 			frame.className = "edit-table-frame";
 			node.append(frame);
+			item._tableFrame = frame;
 		}
 		item.node = node;
 		this.nodes.set(node, item);
@@ -1139,15 +1140,20 @@ export class CanvasEditor {
 				}
 				const isTable = object.type === "TableObject";
 				node.classList.toggle("edit-table", isTable);
-				const oldTableFrame = node.querySelector(":scope > .edit-table-frame");
+				const oldTableFrame = oldItem?._tableFrame?.parentNode === node ? oldItem._tableFrame : node.querySelector(":scope > .edit-table-frame");
+				const oldTableOverlay = oldItem?._tableOverlay?.parentNode === node ? oldItem._tableOverlay : node.querySelector(":scope > .edit-table-overlay");
 				if (isTable) {
-					if (!oldTableFrame) {
-						const frame = document.createElement("div");
+					let frame = oldTableFrame;
+					if (!frame) {
+						frame = document.createElement("div");
 						frame.className = "edit-table-frame";
 						node.append(frame);
 					}
-				} else if (oldTableFrame) {
-					oldTableFrame.remove();
+					item._tableFrame = frame;
+					if (oldTableOverlay) item._tableOverlay = oldTableOverlay;
+				} else {
+					oldTableFrame?.remove();
+					oldTableOverlay?.remove();
 				}
 				item.node = node;
 				this.nodes.set(node, item);
@@ -1433,12 +1439,18 @@ export class CanvasEditor {
 		const tableScale = scale * ((Math.hypot(a, b) + Math.hypot(c, d)) / 2 || 1);
 		const transform = `matrix(${a * scale},${b * scale},${c * scale},${d * scale},${tx},${ty})`;
 		const width = `${box.width * PX_PER_MM}px`, height = `${box.height * PX_PER_MM}px`;
-		const frame = item.node.querySelector(":scope > .edit-table-frame");
+		let frame = item._tableFrame;
+		if (!frame || frame.parentNode !== item.node) {
+			frame = item._tableFrame = item.node.querySelector(":scope > .edit-table-frame");
+		}
 		if (frame) {
 			Object.assign(frame.style, { width, height, transform });
 			frame.style.setProperty("--table-scale", String(tableScale));
 		}
-		const overlay = item.node.querySelector(":scope > .edit-table-overlay");
+		let overlay = item._tableOverlay;
+		if (!overlay || overlay.parentNode !== item.node) {
+			overlay = item._tableOverlay = item.node.querySelector(":scope > .edit-table-overlay");
+		}
 		if (overlay) {
 			Object.assign(overlay.style, { width, height, transform });
 			overlay.style.setProperty("--table-scale", String(tableScale));
@@ -3145,7 +3157,8 @@ export class CanvasEditor {
 		if (item.tableCell) {
 			item.tableCell.item.node?.classList.add("edit-table-editing");
 			input.style.background = item.tableCell.background || "#ffffff";
-			input.style.minHeight = `${Math.max(item.height, 4) * PX_PER_MM}px`;
+			const valign = item.tableCell.valign || "middle";
+			input.style.justifyContent = valign === "top" ? "flex-start" : valign === "bottom" ? "flex-end" : "center";
 			if (typeof item.surface?._scale === "number" && Number.isFinite(item.surface._scale)) {
 				input.style.setProperty("--surface-scale", String(item.surface._scale));
 			}
@@ -3351,8 +3364,10 @@ export class CanvasEditor {
 		if (!editing || editing.source) return;
 		const { input, frame, item, rich } = editing;
 		const layout = rich?.model.layout || item;
-		const width = Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM + 4;
-		const minHeight = item.tableCell ? `${Math.max(item.height, 4) * PX_PER_MM}px` : "0px";
+		const width = item.tableCell
+			? Math.max(0, frame.width) * PX_PER_MM
+			: Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM + 4;
+		const minHeight = item.tableCell ? `${Math.max(frame.height, 0) * PX_PER_MM}px` : "0px";
 		Object.assign(input.style, { width: rich?.model.autoWidth && !layout.wrap ? "max-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
 	}
 

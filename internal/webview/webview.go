@@ -1681,7 +1681,7 @@ func nativeAssetContentType(name string, data []byte) string {
 // 入参: rawPath 请求URL路径
 // 返回: bool 是否应拦截返回404
 func isBlockedStaticPath(rawPath string) bool {
-	base := path.Base(rawPath)
+	base := strings.ToLower(path.Base(rawPath))
 	switch base {
 	case "ofdgo_wasm.js", "ofdgo_work.js", "wasm_exec.js":
 		return true

@@ -228,6 +228,13 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			sources[id] = nil
 		}
 	}
+	for id := range e.structureRemaps {
+		if pages[id] {
+			if _, ok := sources[id]; !ok {
+				sources[id] = nil
+			}
+		}
+	}
 	for key, source := range sources {
 		if !pages[key] {
 			removedPages[key] = true
@@ -239,7 +246,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			_, changed = parts[e.source.reader.ResPath(source.ref.BaseLoc)]
 			changed = changed && source.original != nil
 		}
-		if !changed && len(known) == 0 {
+		if !changed && len(known) == 0 && len(e.structureRemaps[key]) == 0 {
 			continue
 		}
 		if snapshot == nil {
@@ -382,7 +389,14 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		if starts := e.source.structureStarts[index]; len(starts) != 0 {
 			remaps = maps.Clone(pageRemaps)
 			for page, start := range starts {
-				links, err := structureRemapLinks(ctx, e.structureRemaps[page][start:])
+				if _, tracked := remainingObjects[page]; !tracked {
+					continue
+				}
+				var pending []map[string]string
+				if start < len(e.structureRemaps[page]) {
+					pending = e.structureRemaps[page][start:]
+				}
+				links, err := structureRemapLinks(ctx, pending)
 				if err != nil {
 					return err
 				}
@@ -971,7 +985,7 @@ func (e *Editor) addStructureXML(ctx context.Context, tag CustomTag, data []byte
 				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
 					idx := base.customTagCount
 					parts := map[string][]byte{strings.TrimPrefix(tag.FileLoc, "/"): data, indexName: patched}
-					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx); err != nil {
+					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx, false); err != nil {
 						return 0, err
 					}
 					if e.source != nil {
@@ -1020,7 +1034,7 @@ func (e *Editor) addStructureXML(ctx context.Context, tag CustomTag, data []byte
 			return 0, err
 		}
 	}
-	if err := e.commitStructurePartsContext(ctx, base, parts, objects, len(entries)); err != nil {
+	if err := e.commitStructurePartsContext(ctx, base, parts, objects, len(entries), false); err != nil {
 		return 0, err
 	}
 	if e.source != nil {
@@ -1102,45 +1116,36 @@ func (e *Editor) editStructureContext(ctx context.Context, index int, edit func(
 		return err
 	}
 	parts := make(map[string][]byte)
-	for i, other := range tags {
-		if i != index && e.source.reader.ResPath(other.FileLoc) == name {
-			indexName, indexData, _, entries, err := editorStructureIndexContext(ctx, e.source, nil)
-			if err != nil {
-				return err
-			}
-			name = e.packageName("Tags/Tag.xml")
-			loc := entries[index].child("FileLoc")
-			if loc == nil {
-				return fmt.Errorf("custom tag requires FileLoc")
-			}
-			var value bytes.Buffer
-			_ = xml.EscapeText(&value, []byte("/"+name))
-			parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-			break
-		}
+	name, err = e.isolateSharedTagFile(ctx, tags, index, name, "Tags/Tag.xml", parts)
+	if err != nil {
+		return err
 	}
 	parts[name] = updated
-	return e.commitStructurePartsContext(ctx, e.source, parts, objects, index)
+	return e.commitStructurePartsContext(ctx, e.source, parts, objects, index, true)
 }
 
 // commitStructurePartsContext 准备标引引用记录并原子提交，取消时保留原编辑状态
-// 入参: ctx 取消Context, base 原包, parts 修改条目, objects 有效图元, index 标引入口序号
+// 入参: ctx 取消Context, base 原包, parts 修改条目, objects 有效图元, index 标引入口序号, existing 是否修改既有标引入口
 // 返回: error 提交或取消错误
-func (e *Editor) commitStructurePartsContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index int) error {
-	return e.commitStructurePartsPageContext(ctx, base, parts, objects, index, -1)
+func (e *Editor) commitStructurePartsContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index int, existing bool) error {
+	return e.commitStructurePartsPageContext(ctx, base, parts, objects, index, -1, existing)
 }
 
 // commitStructurePartsPageContext 提交内部标引更新，page>=0时保持单页脏页范围避免多页整文档刷新
-// 入参: ctx 取消Context, base 当前包快照, parts 变更文件, objects 涉及页图元引用, index 标引序号, page 单页索引
+// 入参: ctx 取消Context, base 当前包快照, parts 变更文件, objects 涉及页图元引用, index 标引序号, page 单页索引, existing 是否修改既有标引入口
 // 返回: error 提交或取消错误
-func (e *Editor) commitStructurePartsPageContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index, page int) error {
+func (e *Editor) commitStructurePartsPageContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index, page int, existing bool) error {
 	next := *base
 	if len(e.structureRemaps) != 0 {
 		next.structureStarts = maps.Clone(base.structureStarts)
 		if next.structureStarts == nil {
 			next.structureStarts = make(map[int]map[string]int)
 		}
-		next.structureStarts[index] = e.structureRemapStarts()
+		if existing {
+			next.structureStarts[index] = e.structureRemapStartsForPages(base.structureStarts[index])
+		} else {
+			next.structureStarts[index] = e.structureRemapStarts()
+		}
 	}
 	next.structureObjects = maps.Clone(base.structureObjects)
 	if len(objects) != 0 && next.structureObjects == nil {
@@ -1156,6 +1161,97 @@ func (e *Editor) commitStructurePartsPageContext(ctx context.Context, base *edit
 		next.structureObjects[pageID] = known
 	}
 	return e.commitAnnotationPartsModeScopedContext(ctx, &next, parts, false, page)
+}
+
+// structureRemapStartsForPages 推进已物化普通页的重映射水位，并保留未物化非普通页作用域的原水位
+// 入参: prev 标引入口原有水位映射
+// 返回: map[string]int 更新后的水位映射
+func (e *Editor) structureRemapStartsForPages(prev map[string]int) map[string]int {
+	starts := maps.Clone(prev)
+	if starts == nil {
+		starts = make(map[string]int, len(e.structureRemaps))
+	}
+	for i := range e.pages {
+		if key := editorResourceID(e.pages[i].ID); key != "" {
+			if n := len(e.structureRemaps[key]); n != 0 {
+				starts[key] = n
+			}
+		}
+	}
+	return starts
+}
+
+// hasPendingStructureRemaps 判断指定标引入口是否存在尚未物化到文件的普通页编号重映射
+// 入参: base 当前包快照, index 标引入口序号
+// 返回: bool 是否存在待物化的重映射
+func (e *Editor) hasPendingStructureRemaps(base *editorSource, index int) bool {
+	if len(e.structureRemaps) == 0 {
+		return false
+	}
+	var starts map[string]int
+	if base != nil {
+		starts = base.structureStarts[index]
+	}
+	for i := range e.pages {
+		key := editorResourceID(e.pages[i].ID)
+		if key != "" && len(e.structureRemaps[key]) > starts[key] {
+			return true
+		}
+	}
+	return false
+}
+
+// readStructureTagMaterialized 读取标引文件字节，存在未物化重映射时经快照将旧编号更新为当前有效编号
+// 入参: ctx 取消Context, base 当前包快照, index 标引入口序号, name 标引包内路径
+// 返回: []byte 标引XML字节, error 读取、快照或取消错误
+func (e *Editor) readStructureTagMaterialized(ctx context.Context, base *editorSource, index int, name string) ([]byte, error) {
+	if !e.hasPendingStructureRemaps(base, index) {
+		return base.reader.readFileViewContext(ctx, name)
+	}
+	snapshot, err := e.Reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	current, err := snapshot.CustomTagsContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(current) {
+		return nil, fmt.Errorf("custom tag structure not found: %d", index)
+	}
+	data, err := snapshot.readFileViewContext(ctx, snapshot.ResPath(current[index].FileLoc))
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(data), nil
+}
+
+// isolateSharedTagFile 在标引文件被多个入口共享时执行写时复制并重定向当前入口FileLoc
+// 入参: ctx 取消Context, tags 当前标引入口列表, index 目标标引序号, name 当前文件路径, defaultFile 默认新文件名, parts 待提交文件映射
+// 返回: string 隔离后的目标文件路径, error 索引读取或重定向错误
+func (e *Editor) isolateSharedTagFile(ctx context.Context, tags []CustomTag, index int, name, defaultFile string, parts map[string][]byte) (string, error) {
+	for i, other := range tags {
+		if i != index && e.source.reader.ResPath(other.FileLoc) == name {
+			indexName, indexData, _, entries, err := editorStructureIndexContext(ctx, e.source, nil)
+			if err != nil {
+				return "", err
+			}
+			if index < 0 || index >= len(entries) {
+				return "", fmt.Errorf("custom tag structure not found: %d", index)
+			}
+			isolated := packageAvailableName(e.source.reader, parts, e.packageName(defaultFile))
+			loc := entries[index].child("FileLoc")
+			if loc == nil {
+				return "", fmt.Errorf("custom tag requires FileLoc")
+			}
+			var value bytes.Buffer
+			_ = xml.EscapeText(&value, []byte("/"+isolated))
+			parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
+			return isolated, nil
+		}
+	}
+	return name, nil
 }
 
 // validateStructureReferencesContext 校验当前文档及版本的引用，遍历及快照读取期间响应取消

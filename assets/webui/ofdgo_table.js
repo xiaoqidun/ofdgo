@@ -1,6 +1,11 @@
-import { orientedCursor, pagePoint, PX_PER_MM } from "./ofdgo_edit.js";
+import { orientedCursor, pagePoint, PX_PER_MM, SVG_NAMESPACE } from "./ofdgo_edit.js";
 
-const SVG_NS = "http://www.w3.org/2000/svg";
+const CELL_BLOCK_TAGS = new Set([
+	"ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DIV", "DL", "DT", "FIELDSET",
+	"FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6",
+	"HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "TABLE", "TR", "UL",
+]);
+const BORDER_STYLE_RANK = { solid: 3, dashed: 2, dotted: 1, none: 0 };
 
 function invertMatrix(m) {
 	const [a, b, c, d, e, f] = m;
@@ -26,6 +31,40 @@ function applyPoint(m, x, y) {
 	return { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] };
 }
 
+function isCellBreakNode(node) {
+	return !node || (node.nodeType === 1 && (node.tagName === "BR" || CELL_BLOCK_TAGS.has(node.tagName)));
+}
+
+function extractCellText(root) {
+	let out = "";
+	const walk = (node, inPre) => {
+		if (node.nodeType === 3) {
+			const text = node.nodeValue || "";
+			if (!inPre && /^[\t \r\n]*\r?\n[\t \r\n]*$/.test(text)) {
+				if (isCellBreakNode(node.previousSibling) || isCellBreakNode(node.nextSibling)) return;
+				out += " ";
+				return;
+			}
+			out += text;
+			return;
+		}
+		if (node.nodeType !== 1) return;
+		const tag = node.tagName;
+		if (tag === "STYLE" || tag === "SCRIPT") return;
+		if (tag === "BR") {
+			out += "\n";
+			return;
+		}
+		const isBlock = node !== root && CELL_BLOCK_TAGS.has(tag);
+		if (isBlock && out.length && !out.endsWith("\n")) out += "\n";
+		const nextPre = inPre || tag === "PRE";
+		for (const child of node.childNodes) walk(child, nextPre);
+		if (isBlock && out.length && !out.endsWith("\n")) out += "\n";
+	};
+	walk(root, false);
+	return out.replace(/\r\n?/g, "\n").trim();
+}
+
 function parseClipboardGrid(data) {
 	const html = typeof data?.getData === "function" ? data.getData("text/html") : (data?.html || "");
 	if (html && /<table[\s>]/i.test(html)) {
@@ -46,7 +85,7 @@ function parseClipboardGrid(data) {
 			if (trs.length) {
 				const rows = trs.map(tr => [...tr.children]
 					.filter(cell => cell.tagName === "TH" || cell.tagName === "TD")
-					.map(td => (td.innerText || td.textContent || "").replace(/\r\n?/g, "\n").trim()));
+					.map(extractCellText));
 				if (rows.some(r => r.length > 0)) return rows;
 			}
 		}
@@ -81,6 +120,20 @@ function sameValue(values, equal = (a, b) => a === b) {
 	return values.every(v => v !== undefined && equal(v, first)) ? first : undefined;
 }
 
+function preferPreviewBorder(prev, next) {
+	if (!prev) return next;
+	const pw = prev.width || 0, nw = next.width || 0;
+	if (Math.abs(nw - pw) > 1e-4) return nw > pw ? next : prev;
+	return (BORDER_STYLE_RANK[next.style] || 0) > (BORDER_STYLE_RANK[prev.style] || 0) ? next : prev;
+}
+
+function samePreviewBorder(a, b) {
+	if (!a || !b) return false;
+	return a.style === b.style
+		&& Math.abs(a.width - b.width) < 1e-4
+		&& String(a.color).toLowerCase() === String(b.color).toLowerCase();
+}
+
 export function createTableController(deps) {
 	const {
 		el, getState, getCanvasEditor, getDocumentTab, isForegroundDocument,
@@ -91,19 +144,94 @@ export function createTableController(deps) {
 		setBusy, showError, getDocumentDialogs,
 	} = deps;
 
-	const ctx = {
-		tableID: "",
-		pageIndex: -1,
-		mode: "whole",
-		sel: null,
-		anchor: null,
-		focus: null,
-		borderStyle: "solid",
-		panelMode: "settings",
-		initialPreset: "grid",
-		initialHeader: true,
-		borderDraft: null,
-	};
+	const tabStates = new WeakMap();
+	let activeDragTab = null;
+	let lastToolbarTab = null;
+
+	function createTabState() {
+		return {
+			tableID: "",
+			pageIndex: -1,
+			mode: "whole",
+			sel: null,
+			anchor: null,
+			focus: null,
+			borderStyle: "solid",
+			panelMode: "settings",
+			initialPreset: "grid",
+			initialHeader: true,
+			borderDraft: null,
+			tableTarget: null,
+			borderTarget: null,
+			submitting: false,
+			inserting: false,
+			activeDragCleanup: null,
+		};
+	}
+
+	function tabState(tab = getDocumentTab()) {
+		if (!tab) return createTabState();
+		let st = tabStates.get(tab);
+		if (!st) {
+			st = createTabState();
+			tabStates.set(tab, st);
+		}
+		return st;
+	}
+
+	function clearBorderDialogState(tab = getDocumentTab()) {
+		if (!tab) return;
+		const st = tabStates.get(tab);
+		if (!st) return;
+		st.borderDraft = null;
+		st.borderTarget = null;
+	}
+
+	function clearTableDialogState(tab = getDocumentTab()) {
+		if (!tab) return;
+		const st = tabStates.get(tab);
+		if (!st) return;
+		st.tableTarget = null;
+	}
+
+	function cancelDrag(tab = null) {
+		if (tab) {
+			const cleanup = tabStates.get(tab)?.activeDragCleanup;
+			if (cleanup) cleanup(false);
+			if (activeDragTab === tab) activeDragTab = null;
+			return;
+		}
+		if (activeDragTab) {
+			const targetTab = activeDragTab;
+			activeDragTab = null;
+			const cleanup = tabStates.get(targetTab)?.activeDragCleanup;
+			if (cleanup) cleanup(false);
+		}
+		const currentTab = getDocumentTab();
+		const cleanup = currentTab ? tabStates.get(currentTab)?.activeDragCleanup : null;
+		if (cleanup) cleanup(false);
+	}
+
+	function syncTabOpenSeq(tab = getDocumentTab()) {
+		if (!tab) return;
+		const st = tabStates.get(tab);
+		if (!st) return;
+		const stack = getDocumentDialogs()?.current(tab)?.stack;
+		if (st.tableTarget && stack?.includes(el.tablePanel)) {
+			st.tableTarget.openSeq = tab.state.openSeq;
+		}
+		if (st.borderTarget && stack?.includes(el.tableBorderPanel)) {
+			st.borderTarget.openSeq = tab.state.openSeq;
+		}
+	}
+
+	function isTableInteractionBlocked(overlay = null) {
+		const tab = getDocumentTab();
+		return !getState().editing
+			|| document.body.hasAttribute("data-busy")
+			|| Boolean(tab?.lightEditTask || tab?.lightEditQueue || hasPendingCanvasEdit())
+			|| Boolean(overlay?.classList.contains("is-resizing"));
+	}
 
 	function activeItem() {
 		const selected = getCanvasEditor().selected;
@@ -111,7 +239,8 @@ export function createTableController(deps) {
 	}
 
 	function isCellMode(item) {
-		return Boolean(item && ctx.tableID === item.id && ctx.pageIndex === item.index && ctx.mode === "cells" && ctx.sel);
+		const st = tabState();
+		return Boolean(item && st.tableID === item.id && st.pageIndex === item.index && st.mode === "cells" && st.sel);
 	}
 
 	function clampCoord(table, coord) {
@@ -148,7 +277,7 @@ export function createTableController(deps) {
 	function currentRange(item) {
 		if (!item?.table) return null;
 		if (isCellMode(item)) {
-			return expandRange(item.table, ctx.sel);
+			return expandRange(item.table, tabState().sel);
 		}
 		return { startRow: 0, startCol: 0, endRow: item.table.rows - 1, endCol: item.table.cols - 1 };
 	}
@@ -190,34 +319,39 @@ export function createTableController(deps) {
 	}
 
 	function setCellSelection(item, range, mode = "cells", anchor = undefined, focus = undefined) {
+		const st = tabState();
 		if (!item?.table) {
-			ctx.tableID = "";
-			ctx.pageIndex = -1;
-			ctx.mode = "whole";
-			ctx.sel = null;
-			ctx.anchor = null;
-			ctx.focus = null;
+			st.tableID = "";
+			st.pageIndex = -1;
+			st.mode = "whole";
+			st.sel = null;
+			st.anchor = null;
+			st.focus = null;
 			return;
 		}
-		ctx.tableID = item.id;
-		ctx.pageIndex = item.index;
-		ctx.mode = mode;
+		st.tableID = item.id;
+		st.pageIndex = item.index;
+		st.mode = mode;
 		if (mode === "cells" && range) {
 			const expanded = expandRange(item.table, range);
-			ctx.sel = expanded;
-			ctx.anchor = clampCoord(item.table, anchor) || { row: expanded.startRow, col: expanded.startCol };
-			ctx.focus = clampCoord(item.table, focus) || { row: expanded.endRow, col: expanded.endCol };
+			st.sel = expanded;
+			st.anchor = clampCoord(item.table, anchor) || { row: expanded.startRow, col: expanded.startCol };
+			st.focus = clampCoord(item.table, focus) || { row: expanded.endRow, col: expanded.endCol };
 		} else {
-			ctx.sel = null;
-			ctx.anchor = null;
-			ctx.focus = null;
+			st.sel = null;
+			st.anchor = null;
+			st.focus = null;
 		}
 		syncOverlay(item);
 		updateObjectControls(item, true);
 	}
 
 	function clearOverlay(item) {
-		item?.node?.querySelector(":scope > .edit-table-overlay")?.remove();
+		const existing = item?._tableOverlay?.parentNode === item?.node
+			? item._tableOverlay
+			: item?.node?.querySelector(":scope > .edit-table-overlay");
+		existing?.remove();
+		if (item) item._tableOverlay = null;
 	}
 
 	function borderDashArray(style, width) {
@@ -268,6 +402,7 @@ export function createTableController(deps) {
 	}
 
 	function syncOverlaySelection(overlay, item, geom = null) {
+		const st = tabState();
 		const table = item.table;
 		const anchorBtn = overlay._anchor;
 		if (anchorBtn) anchorBtn.classList.toggle("is-whole", !isCellMode(item));
@@ -277,8 +412,8 @@ export function createTableController(deps) {
 			selLayer.replaceChildren();
 			return;
 		}
-		const norm = expandRange(table, ctx.sel);
-		const primaryCoord = ctx.anchor || { row: norm.startRow, col: norm.startCol };
+		const norm = expandRange(table, st.sel);
+		const primaryCoord = st.anchor || { row: norm.startRow, col: norm.startCol };
 		const primaryCell = cellAt(item, primaryCoord.row, primaryCoord.col);
 		const totalW = geom ? geom.width : table.width;
 		const totalH = geom ? geom.height : table.height;
@@ -317,12 +452,17 @@ export function createTableController(deps) {
 		}
 		const table = item.table;
 		const rotation = getState().rotation;
-		const existing = item.node.querySelector(":scope > .edit-table-overlay");
+		const existing = item._tableOverlay?.parentNode === item.node
+			? item._tableOverlay
+			: item.node.querySelector(":scope > .edit-table-overlay");
 		if (existing && existing._table === table && existing._rotation === rotation) {
+			item._tableOverlay = existing;
 			syncOverlaySelection(existing, item);
 			return;
 		}
+		if (existing?.classList.contains("is-resizing")) cancelDrag();
 		existing?.remove();
+		item._tableOverlay = null;
 		const overlay = document.createElement("div");
 		overlay.className = "edit-table-overlay";
 		const [a, b, c, d, e, f] = table.matrix;
@@ -387,7 +527,7 @@ export function createTableController(deps) {
 			guide.style.height = "var(--table-h)";
 			zone.append(pin, guide);
 			zone.addEventListener("pointerdown", event => {
-				if (event.button !== 0 || !getState().editing || document.body.hasAttribute("data-busy")) return;
+				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 				event.preventDefault();
 				event.stopPropagation();
 				runAction(item, "insertCol", { col: c + 1, width: 0 }, { startRow: 0, startCol: c + 1, endRow: table.rows - 1, endCol: c + 1 });
@@ -436,7 +576,7 @@ export function createTableController(deps) {
 			guide.style.width = "var(--table-w)";
 			zone.append(pin, guide);
 			zone.addEventListener("pointerdown", event => {
-				if (event.button !== 0 || !getState().editing || document.body.hasAttribute("data-busy")) return;
+				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 				event.preventDefault();
 				event.stopPropagation();
 				runAction(item, "insertRow", { row: r + 1 }, { startRow: r + 1, startCol: 0, endRow: r + 1, endCol: table.cols - 1 });
@@ -462,39 +602,83 @@ export function createTableController(deps) {
 		layoutOverlayControls(overlay, table.colOffsets, table.colWidths, table.rowOffsets, table.rowHeights, table.width, table.height);
 		syncOverlaySelection(overlay, item);
 		item.node.append(overlay);
+		item._tableOverlay = overlay;
 	}
 
-	function startPointerDrag(event, item, { onMove, onEnd, captureTarget = null }) {
+	function startPointerDrag(event, item, { onMove, onEnd, captureTarget = null, overlay = null, initialRect = null }) {
+		cancelDrag();
 		const pointerId = event.pointerId;
 		const tab = getDocumentTab();
+		const st = tabState(tab);
 		const openSeq = tab.state.openSeq;
 		let active = true;
+		let rafId = 0;
+		let pendingEvent = null;
+		let cachedRect = initialRect || item.surface?.getBoundingClientRect() || null;
+		const isAlive = () => isForegroundDocument(tab)
+			&& tab.state.openSeq === openSeq
+			&& Boolean(item.surface?.isConnected)
+			&& (!overlay || overlay.isConnected)
+			&& getCanvasEditor().pageItem(item.index, item.id) === item;
+		const invalidateRect = () => { cachedRect = null; };
+		const flushMove = () => {
+			rafId = 0;
+			const ev = pendingEvent;
+			pendingEvent = null;
+			if (!active || !ev) return;
+			if (!isAlive()) {
+				cleanup(false);
+				return;
+			}
+			if (!cachedRect) cachedRect = item.surface.getBoundingClientRect();
+			onMove?.(ev, cachedRect);
+		};
 		try {
 			captureTarget?.setPointerCapture?.(pointerId);
 		} catch {}
 		const cleanup = (commit, ev = null) => {
 			if (!active) return;
+			if (rafId) {
+				cancelAnimationFrame(rafId);
+				rafId = 0;
+			}
+			if (commit && pendingEvent && isAlive()) {
+				const lastEv = pendingEvent;
+				pendingEvent = null;
+				if (!cachedRect) cachedRect = item.surface.getBoundingClientRect();
+				onMove?.(lastEv, cachedRect);
+			} else {
+				pendingEvent = null;
+			}
 			active = false;
+			if (st.activeDragCleanup === cleanup) st.activeDragCleanup = null;
+			if (activeDragTab === tab) activeDragTab = null;
 			window.removeEventListener("pointermove", handleMove);
 			window.removeEventListener("pointerup", handleUp, true);
 			window.removeEventListener("pointercancel", handleCancel, true);
 			window.removeEventListener("blur", handleCancel);
 			window.removeEventListener("resize", handleCancel);
+			window.removeEventListener("scroll", invalidateRect, true);
 			window.removeEventListener("keydown", handleKeyDown, true);
 			captureTarget?.removeEventListener("lostpointercapture", handleCancel);
 			try {
 				if (captureTarget?.hasPointerCapture?.(pointerId)) captureTarget.releasePointerCapture(pointerId);
 			} catch {}
-			const alive = Boolean(commit && isForegroundDocument(tab) && tab.state.openSeq === openSeq && item.surface?.isConnected);
+			const alive = Boolean(commit && isAlive());
 			onEnd?.(alive, ev);
 		};
 		const handleMove = ev => {
 			if (!active || ev.pointerId !== pointerId) return;
-			if (!isForegroundDocument(tab) || tab.state.openSeq !== openSeq || !item.surface?.isConnected) {
+			if (ev.pointerType !== "touch" && (ev.buttons & 1) === 0) {
+				cleanup(true, ev);
+				return;
+			}
+			if (!isAlive()) {
 				cleanup(false);
 				return;
 			}
-			onMove?.(ev, item.surface.getBoundingClientRect());
+			pendingEvent = ev;
+			if (!rafId) rafId = requestAnimationFrame(flushMove);
 		};
 		const handleUp = ev => {
 			if (!active || ev.pointerId !== pointerId) return;
@@ -510,11 +694,14 @@ export function createTableController(deps) {
 			ev.stopPropagation();
 			cleanup(false, ev);
 		};
+		st.activeDragCleanup = cleanup;
+		activeDragTab = tab;
 		window.addEventListener("pointermove", handleMove);
 		window.addEventListener("pointerup", handleUp, true);
 		window.addEventListener("pointercancel", handleCancel, true);
 		window.addEventListener("blur", handleCancel);
 		window.addEventListener("resize", handleCancel);
+		window.addEventListener("scroll", invalidateRect, true);
 		window.addEventListener("keydown", handleKeyDown, true);
 		captureTarget?.addEventListener("lostpointercapture", handleCancel);
 	}
@@ -526,6 +713,7 @@ export function createTableController(deps) {
 		let resizedFrame = false;
 		let prevArtworkVisibility = "";
 		let svg = null;
+		let activeSvg = null;
 		let maskRect = null;
 		let activeLine = null;
 		let textLayer = null;
@@ -541,11 +729,11 @@ export function createTableController(deps) {
 				prevArtworkVisibility = item.artwork.style.visibility;
 				item.artwork.style.visibility = "hidden";
 			}
-			svg = document.createElementNS(SVG_NS, "svg");
+			svg = document.createElementNS(SVG_NAMESPACE, "svg");
 			svg.setAttribute("class", "edit-table-resize-preview");
 			svg.setAttribute("preserveAspectRatio", "none");
 			if (!item.artwork) {
-				maskRect = document.createElementNS(SVG_NS, "rect");
+				maskRect = document.createElementNS(SVG_NAMESPACE, "rect");
 				maskRect.setAttribute("fill", "#ffffff");
 				svg.append(maskRect);
 			}
@@ -554,26 +742,48 @@ export function createTableController(deps) {
 				textLayer = document.createElement("div");
 				textLayer.className = "edit-table-preview-texts";
 			}
+			const hGrid = Array.from({ length: table.rows + 1 }, () => new Array(table.cols).fill(null));
+			const vGrid = Array.from({ length: table.rows }, () => new Array(table.cols + 1).fill(null));
+			const normalizeSide = side => side?.visible
+				? {
+					style: side.style || "solid",
+					width: side.width || fallbackBorder.width || 0.352778,
+					color: side.color || fallbackBorder.color || "#8b9aa2",
+				}
+				: null;
 			for (const cell of table.cells) {
 				if (cell.background) {
-					const rect = document.createElementNS(SVG_NS, "rect");
+					const rect = document.createElementNS(SVG_NAMESPACE, "rect");
 					rect.setAttribute("fill", cell.background);
 					svg.append(rect);
 					fillEntries.push({ cell, node: rect });
 				}
 				const sides = cellBorderSides(cell, fallbackBorder);
-				for (const edge of ["top", "right", "bottom", "left"]) {
-					const side = sides[edge];
-					if (!side?.visible) continue;
-					const line = document.createElementNS(SVG_NS, "line");
-					const width = side.width || fallbackBorder.width || 0.352778;
-					line.setAttribute("stroke", side.color || fallbackBorder.color || "#8b9aa2");
-					line.setAttribute("stroke-width", String(width));
-					line.setAttribute("stroke-linecap", "square");
-					const dash = borderDashArray(side.style, width);
-					if (dash) line.setAttribute("stroke-dasharray", dash);
-					svg.append(line);
-					borderEntries.push({ cell, edge, node: line });
+				const top = normalizeSide(sides.top);
+				const bottom = normalizeSide(sides.bottom);
+				const left = normalizeSide(sides.left);
+				const right = normalizeSide(sides.right);
+				if (top) {
+					for (let c = cell.col; c < cell.col + cell.colSpan; c++) {
+						hGrid[cell.row][c] = preferPreviewBorder(hGrid[cell.row][c], top);
+					}
+				}
+				if (bottom) {
+					const br = cell.row + cell.rowSpan;
+					for (let c = cell.col; c < cell.col + cell.colSpan; c++) {
+						hGrid[br][c] = preferPreviewBorder(hGrid[br][c], bottom);
+					}
+				}
+				if (left) {
+					for (let r = cell.row; r < cell.row + cell.rowSpan; r++) {
+						vGrid[r][cell.col] = preferPreviewBorder(vGrid[r][cell.col], left);
+					}
+				}
+				if (right) {
+					const rc = cell.col + cell.colSpan;
+					for (let r = cell.row; r < cell.row + cell.rowSpan; r++) {
+						vGrid[r][rc] = preferPreviewBorder(vGrid[r][rc], right);
+					}
 				}
 				if (textLayer && cell.text) {
 					const box = document.createElement("div");
@@ -609,12 +819,52 @@ export function createTableController(deps) {
 					textEntries.push({ cell, node: box });
 				}
 			}
-			activeLine = document.createElementNS(SVG_NS, "line");
+			const addBorderLine = side => {
+				const line = document.createElementNS(SVG_NAMESPACE, "line");
+				line.setAttribute("stroke", side.color);
+				line.setAttribute("stroke-width", String(side.width));
+				line.setAttribute("stroke-linecap", "square");
+				const dash = borderDashArray(side.style, side.width);
+				if (dash) line.setAttribute("stroke-dasharray", dash);
+				svg.append(line);
+				return line;
+			};
+			for (let r = 0; r <= table.rows; r++) {
+				let c = 0;
+				while (c < table.cols) {
+					const side = hGrid[r][c];
+					if (!side) { c++; continue; }
+					let c2 = c + 1;
+					while (c2 < table.cols && samePreviewBorder(side, hGrid[r][c2])) c2++;
+					borderEntries.push({ axis: "h", row: r, c1: c, c2, node: addBorderLine(side) });
+					c = c2;
+				}
+			}
+			for (let c = 0; c <= table.cols; c++) {
+				let r = 0;
+				while (r < table.rows) {
+					const side = vGrid[r][c];
+					if (!side) { r++; continue; }
+					let r2 = r + 1;
+					while (r2 < table.rows && samePreviewBorder(side, vGrid[r2][c])) r2++;
+					borderEntries.push({ axis: "v", col: c, r1: r, r2, node: addBorderLine(side) });
+					r = r2;
+				}
+			}
+			activeSvg = document.createElementNS(SVG_NAMESPACE, "svg");
+			activeSvg.setAttribute("class", "edit-table-active-guide");
+			activeSvg.setAttribute("preserveAspectRatio", "none");
+			activeLine = document.createElementNS(SVG_NAMESPACE, "line");
 			activeLine.setAttribute("class", "edit-table-active-line");
 			activeLine.setAttribute("vector-effect", "non-scaling-stroke");
-			svg.append(activeLine);
+			activeSvg.append(activeLine);
 			overlay.prepend(svg);
-			if (textLayer) svg.after(textLayer);
+			if (textLayer) {
+				svg.after(textLayer);
+				textLayer.after(activeSvg);
+			} else {
+				svg.after(activeSvg);
+			}
 		};
 
 		return {
@@ -628,11 +878,13 @@ export function createTableController(deps) {
 				for (let i = 0; i < rowHeights.length; i++) rowOffsets[i + 1] = rowOffsets[i] + rowHeights[i];
 				const totalW = colOffsets[colWidths.length];
 				const totalH = rowOffsets[rowHeights.length];
-				if (Math.abs(totalW - table.width) > 1e-6 || Math.abs(totalH - table.height) > 1e-6) {
-					resizedFrame = true;
+				if (resizedFrame || Math.abs(totalW - table.width) > 1e-6 || Math.abs(totalH - table.height) > 1e-6) {
+					resizedFrame = Math.abs(totalW - table.width) > 1e-6 || Math.abs(totalH - table.height) > 1e-6;
 					getCanvasEditor().placeTable(item, { x: 0, y: 0, width: totalW, height: totalH });
 				}
-				svg.setAttribute("viewBox", `0 0 ${totalW} ${totalH}`);
+				const viewBox = `0 0 ${totalW} ${totalH}`;
+				svg.setAttribute("viewBox", viewBox);
+				activeSvg.setAttribute("viewBox", viewBox);
 				if (maskRect) {
 					maskRect.setAttribute("x", "-1");
 					maskRect.setAttribute("y", "-1");
@@ -648,21 +900,20 @@ export function createTableController(deps) {
 					node.setAttribute("height", String(rowOffsets[cell.row + cell.rowSpan] - y));
 				}
 				for (let i = 0; i < borderEntries.length; i++) {
-					const { cell, edge, node } = borderEntries[i];
-					const x1 = colOffsets[cell.col], x2 = colOffsets[cell.col + cell.colSpan];
-					const y1 = rowOffsets[cell.row], y2 = rowOffsets[cell.row + cell.rowSpan];
-					if (edge === "top") {
-						node.setAttribute("x1", String(x1)); node.setAttribute("y1", String(y1));
-						node.setAttribute("x2", String(x2)); node.setAttribute("y2", String(y1));
-					} else if (edge === "bottom") {
-						node.setAttribute("x1", String(x1)); node.setAttribute("y1", String(y2));
-						node.setAttribute("x2", String(x2)); node.setAttribute("y2", String(y2));
-					} else if (edge === "left") {
-						node.setAttribute("x1", String(x1)); node.setAttribute("y1", String(y1));
-						node.setAttribute("x2", String(x1)); node.setAttribute("y2", String(y2));
+					const entry = borderEntries[i];
+					const { node } = entry;
+					if (entry.axis === "h") {
+						const y = rowOffsets[entry.row];
+						node.setAttribute("x1", String(colOffsets[entry.c1]));
+						node.setAttribute("y1", String(y));
+						node.setAttribute("x2", String(colOffsets[entry.c2]));
+						node.setAttribute("y2", String(y));
 					} else {
-						node.setAttribute("x1", String(x2)); node.setAttribute("y1", String(y1));
-						node.setAttribute("x2", String(x2)); node.setAttribute("y2", String(y2));
+						const x = colOffsets[entry.col];
+						node.setAttribute("x1", String(x));
+						node.setAttribute("y1", String(rowOffsets[entry.r1]));
+						node.setAttribute("x2", String(x));
+						node.setAttribute("y2", String(rowOffsets[entry.r2]));
 					}
 				}
 				for (let i = 0; i < textEntries.length; i++) {
@@ -696,12 +947,24 @@ export function createTableController(deps) {
 			hideActiveLine() {
 				if (activeLine) activeLine.style.display = "none";
 			},
+			cleanupDetached() {
+				if (!mounted) return;
+				mounted = false;
+				overlay.classList.remove("is-resizing");
+				svg?.remove();
+				textLayer?.remove();
+				activeSvg?.remove();
+				if (item.artwork?.isConnected && item.artwork.style.visibility === "hidden") {
+					item.artwork.style.visibility = prevArtworkVisibility;
+				}
+			},
 			restore() {
 				if (!mounted) return;
 				mounted = false;
 				overlay.classList.remove("is-resizing");
 				svg?.remove();
 				textLayer?.remove();
+				activeSvg?.remove();
 				if (item.artwork) item.artwork.style.visibility = prevArtworkVisibility;
 				if (resizedFrame) {
 					resizedFrame = false;
@@ -714,7 +977,7 @@ export function createTableController(deps) {
 	}
 
 	function startColResize(event, item, col, overlay) {
-		if (event.button !== 0 || !getState().editing || document.body.hasAttribute("data-busy")) return;
+		if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 		event.preventDefault();
 		event.stopPropagation();
 		const table = item.table;
@@ -726,10 +989,12 @@ export function createTableController(deps) {
 		const colWidths = table.colWidths.slice();
 		const rowHeights = table.rowHeights.slice();
 		let targetW = table.colWidths[col];
-		const minW = 6;
 		const pair = table.colWidths[col] + table.colWidths[col + 1];
+		const minW = Math.min(6, pair / 2);
 		startPointerDrag(event, item, {
 			captureTarget: event.currentTarget,
+			overlay,
+			initialRect: startRect,
 			onMove(ev, rect) {
 				const vp = pagePoint(ev.clientX, ev.clientY, rect, item.page, getState().rotation);
 				const lp = applyPoint(inv, vp.x, vp.y);
@@ -744,6 +1009,7 @@ export function createTableController(deps) {
 					preview.hideActiveLine();
 					Promise.resolve(runAction(item, "resizeCol", { col, width: targetW, keepTotalWidth: true })).finally(() => {
 						if (getCanvasEditor().pageItem(item.index, item.id) === item) preview.restore();
+						else preview.cleanupDetached();
 					});
 				} else {
 					preview.restore();
@@ -753,7 +1019,7 @@ export function createTableController(deps) {
 	}
 
 	function startRowResize(event, item, row, overlay) {
-		if (event.button !== 0 || !getState().editing || document.body.hasAttribute("data-busy")) return;
+		if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 		event.preventDefault();
 		event.stopPropagation();
 		const table = item.table;
@@ -767,6 +1033,8 @@ export function createTableController(deps) {
 		let targetH = table.rowHeights[row];
 		startPointerDrag(event, item, {
 			captureTarget: event.currentTarget,
+			overlay,
+			initialRect: startRect,
 			onMove(ev, rect) {
 				const vp = pagePoint(ev.clientX, ev.clientY, rect, item.page, getState().rotation);
 				const lp = applyPoint(inv, vp.x, vp.y);
@@ -779,6 +1047,7 @@ export function createTableController(deps) {
 					preview.hideActiveLine();
 					Promise.resolve(runAction(item, "resizeRow", { row, height: targetH })).finally(() => {
 						if (getCanvasEditor().pageItem(item.index, item.id) === item) preview.restore();
+						else preview.cleanupDetached();
 					});
 				} else {
 					preview.restore();
@@ -799,6 +1068,7 @@ export function createTableController(deps) {
 
 	async function runAction(item, action, payload = {}, nextRange = undefined) {
 		const tab = getDocumentTab();
+		const st = tabState(tab);
 		const saved = await changeDocument("ofdgoTableAction", item, action, JSON.stringify(payload));
 		if (!saved || !isForegroundDocument(tab)) return false;
 		if (action === "deleteTable") {
@@ -809,15 +1079,15 @@ export function createTableController(deps) {
 		if (updated?.type === "TableObject") {
 			if (nextRange === null) setCellSelection(updated, null, "whole");
 			else if (nextRange) setCellSelection(updated, nextRange, "cells");
-			else if (ctx.mode === "cells" && ctx.sel) setCellSelection(updated, ctx.sel, "cells", ctx.anchor, ctx.focus);
+			else if (st.mode === "cells" && st.sel) setCellSelection(updated, st.sel, "cells", st.anchor, st.focus);
 		}
 		return true;
 	}
 
-	async function styleCells(item, style) {
-		const range = currentRange(item);
-		if (!range) return false;
-		const saved = await changeDocument("ofdgoStyleTableCells", item, JSON.stringify(range), JSON.stringify(style));
+	async function styleCells(item, style, range = currentRange(item)) {
+		const norm = range && item?.table ? expandRange(item.table, range) : null;
+		if (!norm) return false;
+		const saved = await changeDocument("ofdgoStyleTableCells", item, JSON.stringify(norm), JSON.stringify(style));
 		return Boolean(saved);
 	}
 
@@ -846,16 +1116,9 @@ export function createTableController(deps) {
 			if (!current?.table || !current.surface?.isConnected) return false;
 			const freshCell = cellAt(current, cell.row, cell.col);
 			if (!freshCell) return false;
-			const offsetY = (() => {
-				const innerH = freshCell.contentHeight;
-				const textH = freshCell.textHeight || 0;
-				const va = freshCell.valign || current.table.style.valign || "middle";
-				if (va === "middle" && innerH > textH) return (innerH - textH) / 2;
-				if (va === "bottom" && innerH > textH) return innerH - textH;
-				return 0;
-			})();
-			const frameMatrix = mulMatrix(current.table.matrix, [1, 0, 0, 1, freshCell.contentX, freshCell.contentY + offsetY]);
-			const frame = { width: freshCell.contentWidth, height: Math.max(freshCell.contentHeight, freshCell.textHeight || 4), matrix: frameMatrix };
+			const valign = freshCell.valign || current.table.style.valign || "middle";
+			const frameMatrix = mulMatrix(current.table.matrix, [1, 0, 0, 1, freshCell.contentX, freshCell.contentY]);
+			const frame = { width: freshCell.contentWidth, height: freshCell.contentHeight, matrix: frameMatrix };
 			const cellItem = {
 				...current,
 				type: "TextObject",
@@ -885,6 +1148,7 @@ export function createTableController(deps) {
 					row: freshCell.row,
 					col: freshCell.col,
 					background: freshCell.background || "#ffffff",
+					valign,
 				},
 				capabilities: { ...current.capabilities, textContent: true, reflow: true, layoutKnown: true, replaceFont: true, paint: true },
 			};
@@ -937,27 +1201,35 @@ export function createTableController(deps) {
 	function handlePointerDown(item, event) {
 		if (!item?.table) return false;
 		if (event.target.closest(".edit-table-control") || event.target.dataset.corner) return false;
-		const cell = hitCell(item, event);
+		const st = tabState();
+		const startRect = item.surface?.getBoundingClientRect();
+		const cell = hitCell(item, event, startRect);
 		if (!cell) return false;
 		if (event.shiftKey && isCellMode(item)) {
-			const anchor = ctx.anchor || { row: ctx.sel.startRow, col: ctx.sel.startCol };
+			const anchor = st.anchor || { row: st.sel.startRow, col: st.sel.startCol };
 			const focus = { row: cell.row, col: cell.col };
 			setCellSelection(item, { startRow: anchor.row, startCol: anchor.col, endRow: focus.row, endCol: focus.col }, "cells", anchor, focus);
 			return true;
 		}
 		const anchor = { row: cell.row, col: cell.col };
 		setCellSelection(item, { startRow: cell.row, startCol: cell.col, endRow: cell.row + cell.rowSpan - 1, endCol: cell.col + cell.colSpan - 1 }, "cells", anchor, anchor);
+		const overlay = item._tableOverlay?.parentNode === item.node
+			? item._tableOverlay
+			: item.node?.querySelector(":scope > .edit-table-overlay") || null;
 		startPointerDrag(event, item, {
+			captureTarget: item.surface,
+			overlay,
+			initialRect: startRect,
 			onMove(ev, rect) {
 				const hover = hitCell(item, ev, rect);
 				if (!hover) return;
 				const focus = { row: hover.row, col: hover.col };
 				const expanded = expandRange(item.table, { startRow: anchor.row, startCol: anchor.col, endRow: focus.row, endCol: focus.col });
-				if (!ctx.sel || expanded.startRow !== ctx.sel.startRow || expanded.startCol !== ctx.sel.startCol || expanded.endRow !== ctx.sel.endRow || expanded.endCol !== ctx.sel.endCol
-					|| ctx.focus?.row !== focus.row || ctx.focus?.col !== focus.col) {
-					ctx.sel = expanded;
-					ctx.anchor = anchor;
-					ctx.focus = focus;
+				if (!st.sel || expanded.startRow !== st.sel.startRow || expanded.startCol !== st.sel.startCol || expanded.endRow !== st.sel.endRow || expanded.endCol !== st.sel.endCol
+					|| st.focus?.row !== focus.row || st.focus?.col !== focus.col) {
+					st.sel = expanded;
+					st.anchor = anchor;
+					st.focus = focus;
 					syncOverlay(item);
 					updateObjectControls(item, true);
 				}
@@ -969,8 +1241,9 @@ export function createTableController(deps) {
 	function handleKeyDown(event) {
 		const item = activeItem();
 		if (!item || getCanvasEditor().input || !isCellMode(item)) return false;
+		const st = tabState();
 		const table = item.table;
-		const norm = expandRange(table, ctx.sel);
+		const norm = expandRange(table, st.sel);
 		if (event.key === "Escape") {
 			event.preventDefault();
 			event.stopPropagation();
@@ -988,7 +1261,7 @@ export function createTableController(deps) {
 		if (event.key === "Enter" || event.key === "F2") {
 			event.preventDefault();
 			event.stopPropagation();
-			const targetCoord = ctx.anchor || { row: norm.startRow, col: norm.startCol };
+			const targetCoord = st.anchor || { row: norm.startRow, col: norm.startCol };
 			editCell(item, targetCoord.row, targetCoord.col);
 			return true;
 		}
@@ -996,9 +1269,9 @@ export function createTableController(deps) {
 			event.preventDefault();
 			event.stopPropagation();
 			const masters = table.cells;
-			const primary = ctx.anchor || { row: norm.startRow, col: norm.startCol };
+			const primary = st.anchor || { row: norm.startRow, col: norm.startCol };
 			const primaryCell = cellAt(item, primary.row, primary.col);
-			const idx = masters.findIndex(c => c === primaryCell || (c.row === norm.startRow && c.col === norm.startCol));
+			const idx = primaryCell ? masters.indexOf(primaryCell) : masters.findIndex(c => c.row === norm.startRow && c.col === norm.startCol);
 			const nextIdx = ((idx < 0 ? 0 : idx) + (event.shiftKey ? -1 : 1) + masters.length) % masters.length;
 			const target = masters[nextIdx];
 			setCellSelection(item, { startRow: target.row, startCol: target.col, endRow: target.row + target.rowSpan - 1, endCol: target.col + target.colSpan - 1 }, "cells", { row: target.row, col: target.col }, { row: target.row, col: target.col });
@@ -1008,8 +1281,8 @@ export function createTableController(deps) {
 		if (delta) {
 			event.preventDefault();
 			event.stopPropagation();
-			const anchor = ctx.anchor || { row: norm.startRow, col: norm.startCol };
-			const curFocus = ctx.focus || { row: norm.endRow, col: norm.endCol };
+			const anchor = st.anchor || { row: norm.startRow, col: norm.startCol };
+			const curFocus = st.focus || { row: norm.endRow, col: norm.endCol };
 			const fc = cellAt(item, curFocus.row, curFocus.col);
 			const baseRow = delta[0] > 0 && fc ? fc.row + fc.rowSpan - 1 : delta[0] < 0 && fc ? fc.row : curFocus.row;
 			const baseCol = delta[1] > 0 && fc ? fc.col + fc.colSpan - 1 : delta[1] < 0 && fc ? fc.col : curFocus.col;
@@ -1036,7 +1309,7 @@ export function createTableController(deps) {
 	function handleCopy(event) {
 		const item = activeItem();
 		if (!item || getCanvasEditor().input || !isCellMode(item)) return false;
-		const norm = expandRange(item.table, ctx.sel);
+		const norm = expandRange(item.table, tabState().sel);
 		const rows = [];
 		const htmlRows = [];
 		for (let r = norm.startRow; r <= norm.endRow; r++) {
@@ -1064,7 +1337,7 @@ export function createTableController(deps) {
 		const grid = parseClipboardGrid(data);
 		if (!grid || !grid.length) return false;
 		event?.preventDefault?.();
-		const norm = expandRange(item.table, ctx.sel);
+		const norm = expandRange(item.table, tabState().sel);
 		const endRow = norm.startRow + grid.length - 1;
 		const maxCols = Math.max(...grid.map(row => row.length));
 		const endCol = norm.startCol + Math.max(1, maxCols) - 1;
@@ -1130,9 +1403,13 @@ export function createTableController(deps) {
 		const font = sameRun("font");
 		const fontName = font !== undefined ? (cells.find(c => c.font === font)?.fontName || "") : undefined;
 		const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
-		const borders = cells.map(c => cellBorder(c, fallbackBorder));
-		const borderVisible = sameValue(borders.map(b => Boolean(b.visible)));
-		const visibleBorders = borders.filter(b => b.visible);
+		const borderSides = [];
+		for (const cell of cells) {
+			const sides = cellBorderSides(cell, fallbackBorder);
+			borderSides.push(sides.top, sides.right, sides.bottom, sides.left);
+		}
+		const borderVisible = sameValue(borderSides.map(b => Boolean(b?.visible)));
+		const visibleBorders = borderSides.filter(b => b?.visible);
 		let borderStyle, borderWidth, borderColor;
 		if (visibleBorders.length) {
 			borderStyle = sameValue(visibleBorders.map(b => b.style || undefined));
@@ -1158,6 +1435,7 @@ export function createTableController(deps) {
 			paragraphHeight: samePara("lineHeight"),
 			letterSpacing: samePara("letterSpacing"),
 			cellBackground: sameValue(cells.map(c => c.background || "")),
+			cellHasBackground: sameValue(cells.map(c => Boolean(c.background))),
 			valign: sameValue(cells.map(c => c.valign || item.table.style.valign || "middle")),
 			borderVisible,
 			borderStyle,
@@ -1169,6 +1447,10 @@ export function createTableController(deps) {
 	}
 
 	function syncToolbar(item, reset = false) {
+		const tab = getDocumentTab();
+		if (lastToolbarTab && lastToolbarTab !== tab) cancelDrag(lastToolbarTab);
+		lastToolbarTab = tab;
+		const st = tabState(tab);
 		const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
 		el.editorImageGroup.hidden = isTable;
 		el.editorTableGroup.hidden = !isTable;
@@ -1176,34 +1458,35 @@ export function createTableController(deps) {
 		el.shapeStrokeLabel.textContent = isTable ? "边框" : "描边";
 		el.shapeGroupTitle.textContent = isTable ? "样式" : "图形";
 		if (!isTable) {
-			if (ctx.tableID && !getCanvasEditor().input?.item?.tableCell) {
-				ctx.tableID = "";
-				ctx.pageIndex = -1;
-				ctx.mode = "whole";
-				ctx.sel = null;
-				ctx.anchor = null;
-				ctx.focus = null;
+			if (st.activeDragCleanup) cancelDrag(tab);
+			if (st.tableID && !getCanvasEditor().input?.item?.tableCell) {
+				st.tableID = "";
+				st.pageIndex = -1;
+				st.mode = "whole";
+				st.sel = null;
+				st.anchor = null;
+				st.focus = null;
 			}
 			el.tableAlign.dataset.activeValue = "";
 			el.tableBorder.dataset.activeValue = "";
 			return false;
 		}
-		if (ctx.tableID !== item.id || ctx.pageIndex !== item.index) {
-			ctx.tableID = item.id;
-			ctx.pageIndex = item.index;
-			ctx.mode = "whole";
-			ctx.sel = null;
-			ctx.anchor = null;
-			ctx.focus = null;
+		if (st.tableID !== item.id || st.pageIndex !== item.index) {
+			st.tableID = item.id;
+			st.pageIndex = item.index;
+			st.mode = "whole";
+			st.sel = null;
+			st.anchor = null;
+			st.focus = null;
 		}
 		syncOverlay(item);
 		const state = getState();
 		const disabled = !state.ready || state.exporting || document.body.hasAttribute("data-busy");
 		const cells = selectedCells(item);
 		const range = currentRange(item);
-		const canMerge = ctx.mode === "cells" && cells.length > 1;
+		const canMerge = st.mode === "cells" && cells.length > 1;
 		const single = cells.length === 1 ? cells[0] : null;
-		const canSplit = ctx.mode === "cells" && Boolean(single && (single.rowSpan > 1 || single.colSpan > 1));
+		const canSplit = st.mode === "cells" && Boolean(single && (single.rowSpan > 1 || single.colSpan > 1));
 		const canDeleteRows = Boolean(range && (range.endRow - range.startRow + 1) < item.table.rows);
 		const canDeleteCols = Boolean(range && (range.endCol - range.startCol + 1) < item.table.cols);
 		el.tableRowCol.disabled = disabled;
@@ -1220,11 +1503,15 @@ export function createTableController(deps) {
 		const style = currentCellStyle(item);
 		const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
 		if (style?.borderStyle && ["solid", "dashed", "dotted"].includes(style.borderStyle)) {
-			ctx.borderStyle = style.borderStyle;
+			st.borderStyle = style.borderStyle;
 		}
 		el.tableAlign.dataset.activeValue = style?.valign || "";
-		el.tableBorder.dataset.activeValue = style?.borderStyle && ["solid", "dashed", "dotted"].includes(style.borderStyle) ? style.borderStyle : ctx.borderStyle;
-		const hasFill = style?.cellBackground === undefined ? "mixed" : String(Boolean(style.cellBackground));
+		el.tableBorder.dataset.activeValue = style?.borderVisible === false
+			? "none"
+			: style?.borderVisible === true && ["solid", "dashed", "dotted"].includes(style.borderStyle)
+				? style.borderStyle
+				: "";
+		const hasFill = style?.cellHasBackground === undefined ? "mixed" : String(Boolean(style.cellHasBackground));
 		const strokeState = style?.borderVisible === undefined ? "mixed" : String(Boolean(style.borderVisible));
 		el.shapeFill.setAttribute("data-pressed", hasFill);
 		el.shapeStroke.setAttribute("data-pressed", strokeState);
@@ -1255,33 +1542,48 @@ export function createTableController(deps) {
 
 	async function insertNewTable(rows, cols, options = {}) {
 		const tab = getDocumentTab(), state = tab.state;
-		if (!state.editing || !pageCan("insert") || document.body.hasAttribute("data-busy")) return false;
-		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab, { requireEditing: true })) return false;
-		if (!isForegroundDocument(tab) || !tab.state.editing || !pageCan("insert") || document.body.hasAttribute("data-busy")) return false;
-		if (!state.textFonts.length) await requestLocalFontsBeforeOpen();
-		const fontInfo = await resolveTableInsertFont(tab);
-		if (!fontInfo || !isForegroundDocument(tab)) return false;
-		const pageIndex = state.pageIndex;
-		const page = state.doc.pages[pageIndex];
-		const vis = visiblePageBounds(pageIndex);
-		const width = Math.max(40, Math.min(page.width - 24, vis.width * 0.82));
-		const x = Math.max(12, Math.min(page.width - width - 12, vis.x + (vis.width - width) / 2));
-		const y = Math.max(16, Math.min(page.height - 40, vis.y + Math.min(28, vis.height * 0.14)));
-		const preset = options.preset || "grid";
-		const header = options.header !== undefined ? options.header : true;
-		const heightMode = options.heightMode || "auto";
-		const padV = options.padV ?? 1.8;
-		const padH = options.padH ?? 2.4;
-		const size = state.textDefaults.size || 3.704;
-		const color = state.textDefaults.color || "#000000";
-		const saved = await changeDocument("ofdgoInsertTable", null, pageIndex, x, y, width, rows, cols, preset, header, heightMode, padV, padH, fontInfo.id || "", fontInfo.data || null, size, color);
-		if (saved && isForegroundDocument(tab)) {
-			const selected = getCanvasEditor().selected;
-			if (selected?.type === "TableObject") {
-				setCellSelection(selected, { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }, "cells", { row: 0, col: 0 }, { row: 0, col: 0 });
+		const st = tabState(tab);
+		const openSeq = state.openSeq;
+		const canInsert = () => isForegroundDocument(tab) && openSeq === state.openSeq && state.editing && state.doc && pageCan("insert") && !document.body.hasAttribute("data-busy");
+		if (st.inserting || !canInsert()) return false;
+		st.inserting = true;
+		try {
+			if (hasPendingCanvasEdit() && !await commitPendingEdit(tab, { requireEditing: true })) return false;
+			if (!canInsert()) return false;
+			if (!state.textFonts.length) {
+				await requestLocalFontsBeforeOpen();
+				if (!canInsert()) return false;
 			}
+			const fontInfo = await resolveTableInsertFont(tab);
+			if (!fontInfo || !canInsert()) return false;
+			const pageIndex = state.pageIndex;
+			const page = state.doc.pages[pageIndex];
+			if (!page) return false;
+			const vis = visiblePageBounds(pageIndex);
+			const width = Math.max(40, Math.min(page.width - 24, vis.width * 0.82));
+			const x = Math.max(12, Math.min(page.width - width - 12, vis.x + (vis.width - width) / 2));
+			const y = Math.max(16, Math.min(page.height - 40, vis.y + Math.min(28, vis.height * 0.14)));
+			const preset = options.preset || "grid";
+			const header = options.header !== undefined ? options.header : true;
+			const heightMode = options.heightMode || "auto";
+			const padV = options.padV ?? 1.8;
+			const padH = options.padH ?? 2.4;
+			const size = state.textDefaults.size || 3.704;
+			const color = state.textDefaults.color || "#000000";
+			const saved = await changeDocument("ofdgoInsertTable", null, pageIndex, x, y, width, rows, cols, preset, header, heightMode, padV, padH, fontInfo.id || "", fontInfo.data || null, size, color);
+			if (saved && isForegroundDocument(tab) && openSeq === state.openSeq) {
+				const selected = getCanvasEditor().selected;
+				if (selected?.type === "TableObject") {
+					setCellSelection(selected, { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }, "cells", { row: 0, col: 0 }, { row: 0, col: 0 });
+				}
+			}
+			return Boolean(saved);
+		} catch (err) {
+			if (isForegroundDocument(tab) && openSeq === state.openSeq) showError(err, false);
+			return false;
+		} finally {
+			st.inserting = false;
 		}
-		return Boolean(saved);
 	}
 
 	const BORDER_SIDE_KEYS = ["top", "bottom", "left", "right", "innerH", "innerV"];
@@ -1298,7 +1600,7 @@ export function createTableController(deps) {
 		if (!a || !b) return false;
 		if (a.style === "none" && b.style === "none") return true;
 		return a.style === b.style
-			&& Math.abs((a.width || 0) - (b.width || 0)) < 0.02
+			&& Math.abs((a.width || 0) - (b.width || 0)) < 1e-3
 			&& String(a.color || "").toLowerCase() === String(b.color || "").toLowerCase();
 	}
 
@@ -1348,7 +1650,7 @@ export function createTableController(deps) {
 			el.tableBorderWidth.reportValidity();
 			return null;
 		}
-		const width = Math.max(0.1, pointsMillimeters(Number(el.tableBorderWidth.value), 0.352778));
+		const width = Math.max(0.035, pointsMillimeters(Number(el.tableBorderWidth.value), 0.352778));
 		return { style, width, color: el.tableBorderColor.value || "#8b9aa2" };
 	}
 
@@ -1358,8 +1660,8 @@ export function createTableController(deps) {
 		el.tableBorderColor.disabled = isNone;
 	}
 
-	function renderBorderDialog() {
-		const draft = ctx.borderDraft;
+	function renderBorderDialog(tab = getDocumentTab()) {
+		const draft = tabState(tab).borderDraft;
 		if (!draft) return;
 		const svg = el.tableBorderPreview;
 		svg.replaceChildren();
@@ -1371,7 +1673,7 @@ export function createTableController(deps) {
 		];
 		if (draft.available.innerH) cornerMarks.push("M 11 60 H 16", "M 104 60 H 109");
 		if (draft.available.innerV) cornerMarks.push("M 60 11 V 16", "M 60 104 V 109");
-		const marks = document.createElementNS(SVG_NS, "path");
+		const marks = document.createElementNS(SVG_NAMESPACE, "path");
 		marks.setAttribute("class", "table-border-marks");
 		marks.setAttribute("d", cornerMarks.join(" "));
 		svg.append(marks);
@@ -1380,7 +1682,7 @@ export function createTableController(deps) {
 		const glyphW = draft.available.innerV ? 22 : 60;
 		for (const rx of cols) {
 			for (const ry of rows) {
-				const bar = document.createElementNS(SVG_NS, "rect");
+				const bar = document.createElementNS(SVG_NAMESPACE, "rect");
 				bar.setAttribute("class", "table-border-placeholder");
 				bar.setAttribute("x", String(rx));
 				bar.setAttribute("y", String(ry));
@@ -1388,7 +1690,7 @@ export function createTableController(deps) {
 				bar.setAttribute("height", "4");
 				bar.setAttribute("rx", "2");
 				svg.append(bar);
-				const bar2 = document.createElementNS(SVG_NS, "rect");
+				const bar2 = document.createElementNS(SVG_NAMESPACE, "rect");
 				bar2.setAttribute("class", "table-border-placeholder");
 				bar2.setAttribute("x", String(rx));
 				bar2.setAttribute("y", String(ry + 10));
@@ -1402,16 +1704,16 @@ export function createTableController(deps) {
 			if (!draft.available[side]) continue;
 			const spec = draft.sides[side];
 			const [x1, y1, x2, y2] = BORDER_EDGE_COORDS[side];
-			const group = document.createElementNS(SVG_NS, "g");
+			const group = document.createElementNS(SVG_NAMESPACE, "g");
 			group.setAttribute("class", "table-border-edge");
 			group.dataset.side = side;
-			const guide = document.createElementNS(SVG_NS, "line");
+			const guide = document.createElementNS(SVG_NAMESPACE, "line");
 			guide.setAttribute("class", "table-border-hover");
 			guide.setAttribute("x1", String(x1));
 			guide.setAttribute("y1", String(y1));
 			guide.setAttribute("x2", String(x2));
 			guide.setAttribute("y2", String(y2));
-			const line = document.createElementNS(SVG_NS, "line");
+			const line = document.createElementNS(SVG_NAMESPACE, "line");
 			line.setAttribute("class", "table-border-line");
 			line.setAttribute("x1", String(x1));
 			line.setAttribute("y1", String(y1));
@@ -1429,14 +1731,13 @@ export function createTableController(deps) {
 				if (spec.style === "dashed") line.setAttribute("stroke-dasharray", `${Math.max(4, sw * 2.8)} ${Math.max(3, sw * 1.8)}`);
 				else if (spec.style === "dotted") line.setAttribute("stroke-dasharray", `${Math.max(1.5, sw)} ${Math.max(2.5, sw * 1.6)}`);
 			}
-			const hit = document.createElementNS(SVG_NS, "line");
+			const hit = document.createElementNS(SVG_NAMESPACE, "line");
 			hit.setAttribute("class", "table-border-hit");
 			hit.setAttribute("x1", String(x1));
 			hit.setAttribute("y1", String(y1));
 			hit.setAttribute("x2", String(x2));
 			hit.setAttribute("y2", String(y2));
 			group.append(guide, line, hit);
-			group.addEventListener("click", () => toggleBorderSide(side));
 			svg.append(group);
 		}
 		for (const button of el.tableBorderForm.querySelectorAll("[data-border-side]")) {
@@ -1451,7 +1752,8 @@ export function createTableController(deps) {
 	}
 
 	function toggleBorderSide(side) {
-		const draft = ctx.borderDraft;
+		const tab = getDocumentTab();
+		const draft = tabState(tab).borderDraft;
 		if (!draft || !draft.available[side]) return;
 		const pen = currentBorderPen();
 		if (!pen) return;
@@ -1462,11 +1764,12 @@ export function createTableController(deps) {
 			draft.sides[side] = { mixed: false, ...pen };
 		}
 		draft.dirty[side] = true;
-		renderBorderDialog();
+		renderBorderDialog(tab);
 	}
 
 	function applyBorderPresetInDialog(preset) {
-		const draft = ctx.borderDraft;
+		const tab = getDocumentTab();
+		const draft = tabState(tab).borderDraft;
 		if (!draft) return;
 		const targets = preset === "outer"
 			? ["top", "bottom", "left", "right"]
@@ -1480,10 +1783,12 @@ export function createTableController(deps) {
 			draft.sides[side] = { mixed: false, ...pen };
 			draft.dirty[side] = true;
 		}
-		renderBorderDialog();
+		renderBorderDialog(tab);
 	}
 
 	function openBorderDialog() {
+		const tab = getDocumentTab();
+		const st = tabState(tab);
 		const item = activeItem();
 		if (!item?.table) return;
 		el.tableBorderStatus.textContent = "";
@@ -1491,24 +1796,35 @@ export function createTableController(deps) {
 		const fallback = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
 		const style = currentCellStyle(item);
 		const firstVisible = BORDER_SIDE_KEYS.map(key => inspected.sides[key]).find(spec => !spec.mixed && spec.style !== "none");
-		const initStyle = firstVisible?.style || (style?.borderStyle && style.borderStyle !== "none" ? style.borderStyle : ctx.borderStyle || "solid");
+		const initStyle = firstVisible?.style || (style?.borderStyle && style.borderStyle !== "none" ? style.borderStyle : st.borderStyle || "solid");
 		const initWidth = firstVisible?.width || style?.borderWidth || fallback.width || 0.352778;
 		const initColor = firstVisible?.color || style?.borderColor || fallback.color || "#8b9aa2";
+		const initPt = displayPoints(initWidth);
 		el.tableBorderStyle.value = ["solid", "dashed", "dotted"].includes(initStyle) ? initStyle : "solid";
-		el.tableBorderWidth.value = String(displayPoints(initWidth));
+		el.tableBorderWidth.max = String(Math.max(12, Math.ceil(initPt)));
+		el.tableBorderWidth.value = String(initPt);
 		el.tableBorderColor.value = initColor;
 		syncBorderPenControls();
-		ctx.borderDraft = {
+		st.borderDraft = {
 			available: inspected.available,
 			sides: inspected.sides,
 			dirty: {},
 		};
-		renderBorderDialog();
+		st.borderTarget = {
+			tab,
+			openSeq: tab.state.openSeq,
+			tableID: item.id,
+			pageIndex: item.index,
+			range: currentRange(item),
+		};
+		renderBorderDialog(tab);
 		el.tableBorderPanel.showModal();
 	}
 
 	function openTableDialog(mode) {
-		ctx.panelMode = mode;
+		const tab = getDocumentTab();
+		const st = tabState(tab);
+		st.panelMode = mode;
 		const item = activeItem();
 		el.tableStatus.textContent = "";
 		if (mode === "insert" || !item?.table) {
@@ -1523,8 +1839,15 @@ export function createTableController(deps) {
 			el.tablePadH.value = "2.4";
 			el.tableHeaderCheck.checked = true;
 			el.tablePresetSelect.value = "grid";
-			ctx.initialPreset = "grid";
-			ctx.initialHeader = true;
+			st.initialPreset = "grid";
+			st.initialHeader = true;
+			st.tableTarget = {
+				tab,
+				openSeq: tab.state.openSeq,
+				tableID: "",
+				pageIndex: -1,
+				range: null,
+			};
 		} else {
 			const t = item.table;
 			el.tablePanelTitle.textContent = "表格设置";
@@ -1536,10 +1859,17 @@ export function createTableController(deps) {
 			el.tableHeightMode.value = t.autoHeights.every(Boolean) ? "auto" : "fixed";
 			el.tablePadV.value = String(Math.round((t.style.padding.top ?? 1.8) * 100) / 100);
 			el.tablePadH.value = String(Math.round((t.style.padding.left ?? 2.4) * 100) / 100);
-			ctx.initialHeader = Boolean(t.headers[0]);
-			ctx.initialPreset = t.style.preset || "grid";
-			el.tableHeaderCheck.checked = ctx.initialHeader;
-			el.tablePresetSelect.value = ctx.initialPreset;
+			st.initialHeader = Boolean(t.headers[0]);
+			st.initialPreset = t.style.preset || "grid";
+			el.tableHeaderCheck.checked = st.initialHeader;
+			el.tablePresetSelect.value = st.initialPreset;
+			st.tableTarget = {
+				tab,
+				openSeq: tab.state.openSeq,
+				tableID: item.id,
+				pageIndex: item.index,
+				range: currentRange(item),
+			};
 		}
 		el.tablePanel.showModal();
 		el.tableRowsInput.select();
@@ -1601,8 +1931,11 @@ export function createTableController(deps) {
 		});
 		document.addEventListener("pointerdown", event => {
 			if (!el.tableGridPopover.matches(":popover-open")) return;
-			if (!el.tableGridPopover.contains(event.target) && event.target !== el.insertTableButton) closeGridPopover();
-		});
+			if (!el.tableGridPopover.contains(event.target) && !el.insertTableButton.contains(event.target)) closeGridPopover();
+		}, true);
+		window.addEventListener("resize", closeGridPopover);
+		window.addEventListener("blur", closeGridPopover);
+		el.editorTools?.addEventListener("scroll", closeGridPopover);
 		document.addEventListener("keydown", event => {
 			if (event.key === "Escape" && el.tableGridPopover.matches(":popover-open")) {
 				event.preventDefault();
@@ -1663,6 +1996,7 @@ export function createTableController(deps) {
 				openBorderDialog();
 				return;
 			}
+			const st = tabState(ready.tab);
 			const item = ready.item;
 			const style = currentCellStyle(item);
 			const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
@@ -1674,30 +2008,47 @@ export function createTableController(deps) {
 				? (style?.borderColor || fallbackBorder.color || "#8b9aa2")
 				: (el.shapeStrokeColor.value || fallbackBorder.color || "#8b9aa2");
 			if (["solid", "dashed", "dotted"].includes(value)) {
-				ctx.borderStyle = value;
-				styleCells(item, { borderScope: "all", borderStyle: value, borderWidth: Math.max(0.1, width), borderColor: color });
+				st.borderStyle = value;
+				styleCells(item, { borderScope: "all", borderStyle: value, borderWidth: Math.max(0.035, width), borderColor: color });
 			} else if (value === "none") {
 				styleCells(item, { borderScope: "none", borderStyle: "none" });
 			} else {
-				styleCells(item, { borderScope: value, borderStyle: ctx.borderStyle || "solid", borderWidth: Math.max(0.1, width), borderColor: color });
+				styleCells(item, { borderScope: value, borderStyle: st.borderStyle || "solid", borderWidth: Math.max(0.035, width), borderColor: color });
 			}
 		});
 		el.tableBorderStyle.addEventListener("change", syncBorderPenControls);
+		el.tableBorderPreview.addEventListener("click", event => {
+			const edge = event.target.closest?.(".table-border-edge");
+			if (edge?.dataset.side) toggleBorderSide(edge.dataset.side);
+		});
 		for (const button of el.tableBorderForm.querySelectorAll("[data-border-side]")) {
 			button.addEventListener("click", () => toggleBorderSide(button.dataset.borderSide));
 		}
 		for (const button of el.tableBorderForm.querySelectorAll("[data-border-preset]")) {
 			button.addEventListener("click", () => applyBorderPresetInDialog(button.dataset.borderPreset));
 		}
-		el.tableBorderCancel.addEventListener("click", () => el.tableBorderPanel.close());
-		el.tableBorderPanel.addEventListener("close", () => { ctx.borderDraft = null; });
+		el.tableBorderCancel.addEventListener("click", () => {
+			if (!tabState().submitting) el.tableBorderPanel.close();
+		});
+		el.tableBorderPanel.addEventListener("cancel", event => {
+			if (tabState().submitting) event.preventDefault();
+		});
+		el.tableBorderPanel.addEventListener("close", () => clearBorderDialogState(getDocumentTab()));
 		el.tableBorderForm.addEventListener("submit", async event => {
 			event.preventDefault();
-			if (!getState().editing || document.body.hasAttribute("data-busy")) return;
 			const owner = getDocumentTab();
-			const item = activeItem();
-			const draft = ctx.borderDraft;
-			if (!item || !draft) {
+			const st = tabState(owner);
+			if (st.submitting || !owner.state.editing || document.body.hasAttribute("data-busy")) return;
+			const draft = st.borderDraft;
+			const target = st.borderTarget;
+			if (!draft || !target || target.tab !== owner || target.openSeq !== owner.state.openSeq) {
+				clearBorderDialogState(owner);
+				getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
+				return;
+			}
+			const item = getCanvasEditor().pageItem(target.pageIndex, target.tableID);
+			if (!item?.table || item.id !== target.tableID || item.index !== target.pageIndex) {
+				clearBorderDialogState(owner);
 				getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
 				return;
 			}
@@ -1707,13 +2058,22 @@ export function createTableController(deps) {
 				const spec = draft.sides[side];
 				borders[side] = spec.style === "none"
 					? { style: "none" }
-					: { style: spec.style, width: Math.max(0.1, spec.width), color: spec.color };
+					: { style: spec.style, width: Math.max(0.035, spec.width), color: spec.color };
 			}
 			if (!Object.keys(borders).length) {
+				clearBorderDialogState(owner);
 				getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
 				return;
 			}
-			if (await styleCells(item, { borders })) getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
+			st.submitting = true;
+			try {
+				if (await styleCells(item, { borders }, target.range)) {
+					clearBorderDialogState(owner);
+					getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
+				}
+			} finally {
+				st.submitting = false;
+			}
 		});
 		el.tableAlign.addEventListener("change", async () => {
 			const valign = el.tableAlign.value;
@@ -1727,11 +2087,24 @@ export function createTableController(deps) {
 			const ready = await prepareTableCommand(true);
 			if (ready) openTableDialog("settings");
 		});
-		el.tableCancel.addEventListener("click", () => el.tablePanel.close());
+		el.tableCancel.addEventListener("click", () => {
+			if (!tabState().submitting) el.tablePanel.close();
+		});
+		el.tablePanel.addEventListener("cancel", event => {
+			if (tabState().submitting) event.preventDefault();
+		});
+		el.tablePanel.addEventListener("close", () => clearTableDialogState(getDocumentTab()));
 		el.tableForm.addEventListener("submit", async event => {
 			event.preventDefault();
-			if (!getState().editing || document.body.hasAttribute("data-busy") || !el.tableForm.reportValidity()) return;
 			const owner = getDocumentTab();
+			const st = tabState(owner);
+			if (st.submitting || !owner.state.editing || document.body.hasAttribute("data-busy") || !el.tableForm.reportValidity()) return;
+			const target = st.tableTarget;
+			if (!target || target.tab !== owner || target.openSeq !== owner.state.openSeq) {
+				clearTableDialogState(owner);
+				getDocumentDialogs().closeFor(owner, el.tablePanel);
+				return;
+			}
 			const rows = Number(el.tableRowsInput.value);
 			const cols = Number(el.tableColsInput.value);
 			const heightMode = el.tableHeightMode.value;
@@ -1739,40 +2112,55 @@ export function createTableController(deps) {
 			const padH = Number(el.tablePadH.value);
 			const header = el.tableHeaderCheck.checked;
 			const preset = el.tablePresetSelect.value;
-			let ok = false;
-			if (ctx.panelMode === "insert") {
-				ok = await insertNewTable(rows, cols, { preset, header, heightMode, padV, padH });
-			} else {
-				const item = activeItem();
-				if (item) {
+			const panelMode = st.panelMode;
+			const initialPreset = st.initialPreset;
+			const initialHeader = st.initialHeader;
+			st.submitting = true;
+			try {
+				let ok = false;
+				if (panelMode === "insert") {
+					ok = await insertNewTable(rows, cols, { preset, header, heightMode, padV, padH });
+				} else {
+					const item = getCanvasEditor().pageItem(target.pageIndex, target.tableID);
+					if (!item?.table || item.id !== target.tableID || item.index !== target.pageIndex) {
+						clearTableDialogState(owner);
+						getDocumentDialogs().closeFor(owner, el.tablePanel);
+						return;
+					}
 					const payload = {
 						rows,
 						cols,
 						autoHeight: heightMode === "auto",
 						padV,
 						padH,
-						preset: preset !== ctx.initialPreset ? preset : "",
+						preset: preset !== initialPreset ? preset : "",
 					};
-					if (preset !== ctx.initialPreset || header !== ctx.initialHeader) payload.header = header;
+					if (preset !== initialPreset || header !== initialHeader) payload.header = header;
 					ok = await runAction(item, "settings", payload);
 				}
+				if (ok) {
+					clearTableDialogState(owner);
+					getDocumentDialogs().closeFor(owner, el.tablePanel);
+				}
+			} finally {
+				st.submitting = false;
 			}
-			if (ok) getDocumentDialogs().closeFor(owner, el.tablePanel);
 		});
 	}
 
 	function handleShapeStyle(target, overrideValue = undefined) {
 		const item = activeItem();
 		if (!item) return null;
+		const st = tabState();
 		const style = currentCellStyle(item);
 		const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
 		const fallbackWidth = style?.borderWidth || fallbackBorder.width || 0.352778;
-		const activeStyle = style?.borderStyle && style.borderStyle !== "none" ? style.borderStyle : ctx.borderStyle || "solid";
+		const activeStyle = style?.borderStyle && style.borderStyle !== "none" ? style.borderStyle : st.borderStyle || "solid";
 		const strokeColor = el.shapeStrokeColor.dataset.mixed
 			? (style?.borderColor || fallbackBorder.color || "#8b9aa2")
 			: (el.shapeStrokeColor.value || fallbackBorder.color || "#8b9aa2");
 		if (target === el.shapeFill) {
-			const next = style?.cellBackground ? "" : (el.shapeFillColor.dataset.mixed ? "#dfefeb" : el.shapeFillColor.value || "#dfefeb");
+			const next = style?.cellHasBackground === true ? "" : (el.shapeFillColor.dataset.mixed ? "#dfefeb" : el.shapeFillColor.value || "#dfefeb");
 			return styleCells(item, { background: next });
 		}
 		if (target === el.shapeFillColor) {
@@ -1784,7 +2172,7 @@ export function createTableController(deps) {
 				? inputMillimeters(el.shapeWidth, fallbackWidth)
 				: fallbackWidth;
 			return styleCells(item, on
-				? { borderScope: "all", borderStyle: activeStyle, borderWidth: Math.max(0.1, width), borderColor: strokeColor }
+				? { borderScope: "all", borderStyle: activeStyle, borderWidth: Math.max(0.035, width), borderColor: strokeColor }
 				: { borderScope: "none", borderStyle: "none" });
 		}
 		if (target === el.shapeWidth) {
@@ -1794,13 +2182,13 @@ export function createTableController(deps) {
 				return Promise.resolve(false);
 			}
 			const width = inputMillimeters(el.shapeWidth, fallbackWidth);
-			return styleCells(item, { borderScope: "all", borderStyle: activeStyle, borderWidth: Math.max(0.1, width), borderColor: strokeColor });
+			return styleCells(item, { borderScope: "all", borderStyle: activeStyle, borderWidth: Math.max(0.035, width), borderColor: strokeColor });
 		}
 		if (target === el.shapeStrokeColor) {
 			const width = el.shapeWidth.value !== "" && el.shapeWidth.checkValidity() && Number(el.shapeWidth.value) > 0
 				? inputMillimeters(el.shapeWidth, fallbackWidth)
 				: fallbackWidth;
-			return styleCells(item, { borderScope: "all", borderStyle: activeStyle, borderWidth: Math.max(0.1, width), borderColor: overrideValue ?? el.shapeStrokeColor.value });
+			return styleCells(item, { borderScope: "all", borderStyle: activeStyle, borderWidth: Math.max(0.035, width), borderColor: overrideValue ?? el.shapeStrokeColor.value });
 		}
 		return null;
 	}
@@ -1830,6 +2218,8 @@ export function createTableController(deps) {
 		syncToolbar,
 		syncOverlay,
 		closeGridPopover,
+		cancelDrag,
+		syncTabOpenSeq,
 		selectCellAtPoint,
 		editCellAtPoint,
 		runAction,

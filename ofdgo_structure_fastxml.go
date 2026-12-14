@@ -1147,7 +1147,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 		}
 		isObjRef := official && local == "ObjectRef"
 		invObjRef := checkInvoice && local == "ObjectRef" && (space == rootNS || space == ofdNamespace2016)
-		capture := isObjRef || invObjRef || mode == structureVerifyTextTag && depth == 0 || mode == structureVerifyRichTextTag && (depth == 0 || depth == 1 && local == "Entry") || mode == structureVerifyTableTag && (depth == 0 || depth == 1 && local == "Entry")
+		capture := isObjRef || invObjRef || mode == structureVerifyTextTag && depth == 0 || mode == structureVerifyRichTextTag && (depth == 0 || depth == 1 && local == "Entry") || mode == structureVerifyTableTag && depth == 1 && local == "Entry"
 		frame := &stack[depth]
 		frame.fullName = fullName
 		frame.local = local
@@ -1469,7 +1469,7 @@ func (s *structureXMLScanner) appendVerifyText(frame *structureVerifyFrame, dept
 		}
 		return true
 	}
-	if depth == 1 && (mode == structureVerifyTextTag || mode == structureVerifyRichTextTag || mode == structureVerifyTableTag) {
+	if depth == 1 && (mode == structureVerifyTextTag || mode == structureVerifyRichTextTag) {
 		if !hasSpecial && !s.hasRootText && !s.useRootBuf {
 			s.rootTextFrom, s.rootTextTo, s.hasRootText = start, end, true
 			if nonWS {

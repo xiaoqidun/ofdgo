@@ -9844,11 +9844,13 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 							}
 							e.editorRichText(entry.item, entry.object, value, index, local, matrix)
 						}
-					} else if table, local, matrix, layout, tableErr := e.currentEditor.TableSnapshot(index, entry.id); tableErr == nil {
-						if hasOffset {
-							matrix = shift.Multiply(matrix)
+					} else if entry.object.CompositeObject != nil && entry.object.CompositeObject.Clips == nil {
+						if table, local, matrix, layout, tableErr := e.currentEditor.TableSnapshot(index, entry.id); tableErr == nil {
+							if hasOffset {
+								matrix = shift.Multiply(matrix)
+							}
+							e.editorTable(entry.item, entry.object, table, index, local, matrix, layout)
 						}
-						e.editorTable(entry.item, entry.object, table, index, local, matrix, layout)
 					}
 				}
 			}
