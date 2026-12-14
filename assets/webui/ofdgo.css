@@ -763,14 +763,15 @@ a:focus-visible {
 
 .editor-group:has(#textFont) [data-pressed="mixed"]:not(:disabled),
 #textWrap[data-pressed="mixed"]:not(:disabled) {
-	background: var(--accent-soft);
+	border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+	background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
 	color: var(--accent-strong);
-	box-shadow: inset 0 -2px var(--accent);
 }
 
 .editor-group:has(#textFont) [data-pressed="mixed"]:not(:disabled):hover,
 #textWrap[data-pressed="mixed"]:not(:disabled):hover {
-	background-color: color-mix(in srgb, var(--accent) 11%, var(--accent-soft));
+	border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+	background-color: var(--accent-soft);
 }
 
 .text-highlight,
@@ -821,6 +822,7 @@ a:focus-visible {
 .editor-toolbar :is(.text-highlight, .shape-paint, .tool-split) .button[data-pressed="true"],
 .editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="mixed"],
 .editor-group:has(#textFont) .text-highlight .button[data-pressed="mixed"]:not(:disabled) {
+	border-color: transparent;
 	background: transparent;
 	box-shadow: none;
 }
@@ -842,6 +844,7 @@ a:focus-visible {
 .editor-toolbar :is(.text-highlight, .shape-paint, .tool-split) .button[data-pressed="true"]:not(:disabled):hover,
 .editor-toolbar :is(.text-highlight, .shape-paint) .button[data-pressed="mixed"]:not(:disabled):hover,
 .editor-group:has(#textFont) .text-highlight .button[data-pressed="mixed"]:not(:disabled):hover {
+	border-color: transparent;
 	background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
@@ -6727,9 +6730,9 @@ select:not([multiple]):not([size])::picker-icon {
 }
 
 .table-border-sides .button[data-pressed="mixed"]:not(:disabled) {
-	background: var(--accent-soft);
+	border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+	background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
 	color: var(--accent-strong);
-	box-shadow: inset 0 -2px var(--accent);
 }
 
 .edit-object.edit-table,
