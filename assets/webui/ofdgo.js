@@ -2773,6 +2773,9 @@ document.addEventListener("selectstart", event => {
 	const style = target && getComputedStyle(target);
 	if (!style || (style.userSelect || style.webkitUserSelect) !== "text") event.preventDefault();
 }, true);
+document.addEventListener("contextmenu", event => {
+	if (!event.defaultPrevented && !allowNativeContextMenu(event.target)) event.preventDefault();
+});
 document.addEventListener("keydown", handleKeyDown);
 document.addEventListener("keydown", event => {
 	if (event.key === "Tab") el.viewerPanel.classList.add("keyboard-focus");
@@ -2996,6 +2999,21 @@ el.documentNewTab.addEventListener("click", openEmptyDocumentTab);
 updateSidebarState();
 boot();
 
+function editableTextControl(target) {
+	const element = target instanceof Element ? target : target?.parentElement;
+	const field = element?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])');
+	return !!field && !field.matches('input:is([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="range"], [type="file"])');
+}
+
+function allowNativeContextMenu(target) {
+	if (editableTextControl(target)) return true;
+	const element = target instanceof Element ? target : target?.parentElement;
+	if (!element) return false;
+	const selection = document.getSelection();
+	if (!selection || selection.isCollapsed) return false;
+	return !state.editing && !!element.closest(".page-surface") || !!element.closest(".meta-list, .panel-detail, .annotation-detail, .structure-xml");
+}
+
 function editorShortcutTarget(target) {
 	const field = target.closest?.("input, textarea, select, [contenteditable]");
 	return !field || el.editorTools.contains(field) && field.matches('select, input[type="checkbox"], input[type="radio"], input[type="color"], input[type="range"]');
@@ -3033,8 +3051,7 @@ function handleKeyDown(event) {
 		return;
 	}
 	if ((event.ctrlKey || event.metaKey) && !event.shiftKey && key.toLowerCase() === "a") {
-		const field = target.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])');
-		if (field && !field.matches('input:is([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="range"], [type="file"])')) return;
+		if (editableTextControl(target)) return;
 		event.preventDefault();
 		if (state.doc && !document.body.hasAttribute("data-busy") && !formDialogOpen()) {
 			if (state.editing) canvasEditor.selectAll(state.pageIndex);
@@ -17242,10 +17259,6 @@ el.pageList.addEventListener("pointerdown", event => {
 	el.pageList.addEventListener("pointerup", finish);
 	el.pageList.addEventListener("pointercancel", finish);
 	el.pageList.addEventListener("lostpointercapture", finish);
-});
-
-el.pageList.addEventListener("contextmenu", event => {
-	if (state.pageMultiSelect) event.preventDefault();
 });
 
 function syncThumbnailTabIndex(preferredIndex = null) {
