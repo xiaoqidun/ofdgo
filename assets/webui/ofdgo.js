@@ -698,7 +698,7 @@ const selectPicker = new SelectPicker(
 const textFormatButtons = [...document.querySelectorAll("[data-text-format]")];
 const textAlignButtons = [...document.querySelectorAll("[data-text-align]")];
 const textBackground = document.querySelector("#textBackground");
-let shapeToolMode = "rectangle", arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#000000", textBackgroundChoice = "#facc15", shapeFillColorChoice = "#dcefeb", shapeStrokeColorChoice = "#000000";
+let shapeToolMode = "rectangle", arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#000000", textBackgroundChoice = "#facc15", shapeFillColorChoice = "#dcefeb", shapeStrokeColorChoice = "#000000", shapeFillDefault = false, shapeStrokeDefault = true, shapeWidthDefault = "1";
 const editorInputs = new Map();
 const annotationFields = Object.fromEntries(["CreateForm", "CreateCancel", "Content", "Old", "Font", "Text", "TextRow", "Color", "Image", "ImageRow", "Author", "LinkKind", "Address", "AddressRow", "Target", "TargetRow", "X", "Y", "Width", "Height", "Angle", "Opacity", "Tile", "Gap", "GapRow", "Placement", "PlacementLabel", "Pick", "Scope", "Pages"].map(key => [key, document.querySelector(`#annotation${key}`)]));
 const annotationList = new VirtualList(el.annotationsList, createAnnotationRow);
@@ -1766,7 +1766,7 @@ for (const input of [el.shapeWidth, el.textLineHeight, el.textSpacing]) {
 				control.pending = null;
 				control.handled = true;
 				updateObjectControls(canvasEditor.selected, true);
-				if (input === el.shapeWidth && canvasEditor.selected?.type !== "PathObject") {
+				if (input === el.shapeWidth && canvasEditor.selected?.type !== "PathObject" && canvasEditor.selected?.type !== "TableObject") {
 					input.value = input.defaultValue;
 				}
 				input.blur();
@@ -6747,10 +6747,11 @@ function bindEditorInput(input, change) {
 		if (input.type === "color") {
 			delete input.dataset.mixed;
 			input.classList.remove("mixed-color");
+			const tableContext = Boolean(canvasEditor.input?.item?.tableCell || canvasEditor.selected?.type === "TableObject" && !canvasEditor.selected.items);
 			if (input === el.textColor) textColorChoice = input.value;
 			else if (input === textBackground) textBackgroundChoice = input.value;
-			else if (input === el.shapeFillColor) shapeFillColorChoice = input.value;
-			else if (input === el.shapeStrokeColor) shapeStrokeColorChoice = input.value;
+			else if (input === el.shapeFillColor && !tableContext) shapeFillColorChoice = input.value;
+			else if (input === el.shapeStrokeColor && !tableContext) shapeStrokeColorChoice = input.value;
 			syncColorIndicator(input);
 		}
 		const control = editorInputs.get(input);
@@ -7751,10 +7752,15 @@ async function changeShapeStyle({ target }) {
 		if (!isForegroundDocument(tab)) return false;
 		updateObjectControls(canvasEditor.selected, true);
 	} else {
-		if (target === el.shapeFill || target === el.shapeStroke) setShapePaintState(target, String(toggleValue));
-		else if (target === el.shapeFillColor) setShapePaintState(el.shapeFill, "true");
-		else if (target === el.shapeStrokeColor) setShapePaintState(el.shapeStroke, "true");
-		el.shapeWidth.value = String(Number(el.shapeWidth.value));
+		if (target === el.shapeFill) shapeFillDefault = toggleValue;
+		else if (target === el.shapeStroke) shapeStrokeDefault = toggleValue;
+		else if (target === el.shapeFillColor) shapeFillDefault = true;
+		else if (target === el.shapeStrokeColor) shapeStrokeDefault = true;
+		if (!shapeFillDefault && !shapeStrokeDefault) shapeStrokeDefault = true;
+		setShapePaintState(el.shapeFill, String(shapeFillDefault));
+		setShapePaintState(el.shapeStroke, String(shapeStrokeDefault));
+		shapeWidthDefault = String(Number(el.shapeWidth.value));
+		el.shapeWidth.value = shapeWidthDefault;
 	}
 	if (isForegroundDocument(tab)) updateDrawingControls();
 	return saved;
@@ -19341,9 +19347,10 @@ function updateObjectControls(item, reset = false) {
 	syncColorIndicator(el.textColor);
 	if (!tableController.syncToolbar(item, reset)) {
 		const path = selectedPath(item);
-		for (const [button, key] of [[el.shapeFill, "fill"], [el.shapeStroke, "stroke"]]) {
+		for (const [button, key, fallback] of [[el.shapeFill, "fill", shapeFillDefault], [el.shapeStroke, "stroke", shapeStrokeDefault]]) {
 			if (path?.items && path[key] === undefined) setShapePaintState(button, "mixed");
 			else if (path) setShapePaintState(button, String(Boolean(path[key])));
+			else setShapePaintState(button, String(fallback));
 		}
 		for (const [input, key, choice] of [[el.shapeFillColor, "fillColor", shapeFillColorChoice], [el.shapeStrokeColor, "strokeColor", shapeStrokeColorChoice]]) {
 			const mixed = Boolean(path?.items && path[key] === undefined);
@@ -19359,8 +19366,8 @@ function updateObjectControls(item, reset = false) {
 			if (reset || document.activeElement !== el.shapeWidth) {
 				el.shapeWidth.value = path.lineWidth === undefined ? "" : displayPoints(path.lineWidth);
 			}
-		} else if (!item && !el.shapeWidth.value) {
-			el.shapeWidth.value = "1";
+		} else if (reset || document.activeElement !== el.shapeWidth) {
+			el.shapeWidth.value = shapeWidthDefault;
 		}
 	}
 	updateDrawingControls();

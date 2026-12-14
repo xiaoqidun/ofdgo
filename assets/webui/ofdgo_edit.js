@@ -1442,6 +1442,8 @@ export class CanvasEditor {
 		if (overlay) {
 			Object.assign(overlay.style, { width, height, transform });
 			overlay.style.setProperty("--table-scale", String(tableScale));
+			overlay.style.setProperty("--table-w", width);
+			overlay.style.setProperty("--table-h", height);
 		}
 	}
 
@@ -2030,7 +2032,17 @@ export class CanvasEditor {
 			drag.item.previewed = true;
 			const table = drag.item.table;
 			const frame = { box: { x: 0, y: 0, width: table.width, height: table.height }, matrix: table.matrix };
-			drag.box = reshapeFrame(frame, to.x - from.x, to.y - from.y, drag.corner, false);
+			const box = reshapeFrame(frame, to.x - from.x, to.y - from.y, drag.corner, false);
+			const minW = Math.min(table.width, table.cols * 6), minH = Math.min(table.height, table.rows * 4);
+			if (box.width < minW) {
+				if (drag.corner === "w") box.x = table.width - minW;
+				box.width = minW;
+			}
+			if (box.height < minH) {
+				if (drag.corner === "n") box.y = table.height - minH;
+				box.height = minH;
+			}
+			drag.box = box;
 			this.placeTable(drag.item, drag.box);
 			if (table.width > 1e-6 && table.height > 1e-6) {
 				const matrix = new DOMMatrix(table.matrix), sx = drag.box.width / table.width, sy = drag.box.height / table.height;

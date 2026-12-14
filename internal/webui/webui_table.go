@@ -55,35 +55,50 @@ func tableSelectionResult(result any, err error, id string) (any, error) {
 	return editorSelectionInfo{editorInfo: info, SelectedIDs: []string{id}}, nil
 }
 
-// effectiveCellBorderSummary 汇总单元格四边生效边框中的首条可见边框
+// resolveCellBorderSide 解析单元格单边生效边框样式、线宽与十六进制色值
+// 入参: side 单边覆盖定义, def 表格默认边框, colorHex RGB分量转十六进制颜色回调
+// 返回: map[string]any 单边生效边框摘要
+func resolveCellBorderSide(side *ofdgo.TableBorder, def ofdgo.TableBorder, colorHex func(string) string) map[string]any {
+	b := def
+	if side != nil {
+		b = *side
+	}
+	if b.Style == "" || b.Style == ofdgo.TableBorderNone {
+		return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
+	}
+	w := b.Width
+	if w <= 0 {
+		w = def.Width
+	}
+	if w <= 0 {
+		w = 0.352778
+	}
+	c := b.Color
+	if c == "" {
+		c = def.Color
+	}
+	hexColor := "#8b9aa2"
+	if c != "" {
+		hexColor = colorHex(c)
+	}
+	return map[string]any{"visible": true, "style": string(b.Style), "width": w, "color": hexColor}
+}
+
+// effectiveCellBorders 返回单元格四边各自生效的边框定义与首条可见边框摘要
 // 入参: cell 表格单元格, def 表格默认边框, colorHex RGB分量转十六进制颜色回调
-// 返回: map[string]any 单元格边框可见性与样式摘要
-func effectiveCellBorderSummary(cell ofdgo.TableCell, def ofdgo.TableBorder, colorHex func(string) string) map[string]any {
-	for _, side := range []*ofdgo.TableBorder{cell.Borders.Top, cell.Borders.Right, cell.Borders.Bottom, cell.Borders.Left} {
-		b := def
-		if side != nil {
-			b = *side
-		}
-		if b.Style != "" && b.Style != ofdgo.TableBorderNone {
-			w := b.Width
-			if w <= 0 {
-				w = def.Width
-			}
-			if w <= 0 {
-				w = 0.352778
-			}
-			c := b.Color
-			if c == "" {
-				c = def.Color
-			}
-			hexColor := "#8b9aa2"
-			if c != "" {
-				hexColor = colorHex(c)
-			}
-			return map[string]any{"visible": true, "style": string(b.Style), "width": w, "color": hexColor}
+// 返回: map[string]any 首条可见边框摘要, map[string]any 四边完整边框映射
+func effectiveCellBorders(cell ofdgo.TableCell, def ofdgo.TableBorder, colorHex func(string) string) (map[string]any, map[string]any) {
+	top := resolveCellBorderSide(cell.Borders.Top, def, colorHex)
+	right := resolveCellBorderSide(cell.Borders.Right, def, colorHex)
+	bottom := resolveCellBorderSide(cell.Borders.Bottom, def, colorHex)
+	left := resolveCellBorderSide(cell.Borders.Left, def, colorHex)
+	borders := map[string]any{"top": top, "right": right, "bottom": bottom, "left": left}
+	for _, side := range []map[string]any{top, right, bottom, left} {
+		if side["visible"] == true {
+			return side, borders
 		}
 	}
-	return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
+	return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}, borders
 }
 
 // editorTable 将表格复合图元升格为浏览器可交互的表格对象描述
@@ -130,6 +145,7 @@ func (e *businessEngine) editorTable(item map[string]any, object ofdgo.GraphicOb
 		if format.Background != "" {
 			textBG = e.richTextColorHex(format.Background)
 		}
+		borderSummary, borderSides := effectiveCellBorders(cell, defBorder, e.richTextColorHex)
 		cells = append(cells, map[string]any{
 			"row":           cl.Row,
 			"col":           cl.Col,
@@ -146,7 +162,8 @@ func (e *businessEngine) editorTable(item map[string]any, object ofdgo.GraphicOb
 			"textHeight":    cl.ContentHeight,
 			"background":    bg,
 			"valign":        string(cell.VAlign),
-			"border":        effectiveCellBorderSummary(cell, defBorder, e.richTextColorHex),
+			"border":        borderSummary,
+			"borders":       borderSides,
 			"text":          cell.Content.Text(),
 			"richText":      e.browserRichText(cell.Content),
 			"font":          format.Font,

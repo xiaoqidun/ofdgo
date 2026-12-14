@@ -371,12 +371,27 @@ func (e *Editor) ResizeTableColumn(page int, id string, col int, width float64, 
 	})
 }
 
-// ResizeTableRow 调整表格指定行高
+// ResizeTableRow 调整表格指定行高，目标低于当前排版高度时自动关闭该行自动行高
 // 入参: page 零基页面索引, id 表格标识, row 行索引, height 目标高度（毫米）
 // 返回: error 操作错误
 func (e *Editor) ResizeTableRow(page int, id string, row int, height float64) error {
-	return e.MutateTable(page, id, func(t *Table) error {
-		return t.ResizeRow(row, height)
+	return e.Transaction(func(e *Editor) error {
+		defer e.bindPageIndex(page)()
+		old, entry, table, err := e.loadTableObject(page, id)
+		if err != nil {
+			return err
+		}
+		oldLayout, err := e.LayoutTable(table)
+		if err != nil {
+			return err
+		}
+		if err := table.ResizeRow(row, height); err != nil {
+			return err
+		}
+		if height < oldLayout.RowHeights[row] {
+			table.Rows[row].AutoHeight = false
+		}
+		return e.commitLoadedTable(page, id, old, entry, table, false, false, 0, 0)
 	})
 }
 

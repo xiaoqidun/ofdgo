@@ -799,7 +799,6 @@ a:focus-visible {
 .text-highlight:has([data-pressed="mixed"]:not(:disabled)),
 .shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)) {
 	background: var(--accent-soft);
-	box-shadow: inset 0 -2px var(--accent);
 }
 
 .text-highlight .button,
@@ -6685,6 +6684,7 @@ select:not([multiple]):not([size])::picker-icon {
 	position: absolute;
 	inset: 0;
 	pointer-events: none;
+	z-index: 1;
 }
 
 .edit-table-cell-sel {
@@ -6834,24 +6834,48 @@ select:not([multiple]):not([size])::picker-icon {
 	cursor: row-resize;
 }
 
-.edit-table-guide-v {
-	position: absolute;
-	top: 0;
-	bottom: 0;
-	width: 0;
-	border-left: calc(1.5px / var(--table-ui-scale)) dashed var(--accent);
+.edit-table-overlay.is-resizing .edit-table-col-sel,
+.edit-table-overlay.is-resizing .edit-table-row-sel,
+.edit-table-overlay.is-resizing .edit-table-plus-zone {
 	pointer-events: none;
-	z-index: 8;
+	opacity: 0;
 }
 
-.edit-table-guide-h {
+.edit-table-resize-preview {
 	position: absolute;
-	left: 0;
-	right: 0;
-	height: 0;
-	border-top: calc(1.5px / var(--table-ui-scale)) dashed var(--accent);
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	overflow: visible;
 	pointer-events: none;
-	z-index: 8;
+	z-index: 0;
+}
+
+.edit-table-active-line {
+	stroke: var(--accent);
+	stroke-width: 1.5px;
+}
+
+.edit-table-preview-texts {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	z-index: 0;
+}
+
+.edit-table-preview-cell {
+	position: absolute;
+	box-sizing: border-box;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	pointer-events: none;
+}
+
+.edit-table-preview-cell > span {
+	width: 100%;
+	white-space: pre-wrap;
+	word-break: break-word;
 }
 
 .edit-text.edit-table-cell-input {
