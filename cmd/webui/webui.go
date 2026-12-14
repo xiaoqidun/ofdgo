@@ -38,21 +38,6 @@ import (
 	"github.com/xiaoqidun/ofdgo/internal/build"
 )
 
-// staticTypes 定义静态资产扩展名对应的媒体类型与压缩标志
-var staticTypes = map[string]struct {
-	contentType  string
-	compressible bool
-}{
-	".wasm": {"application/wasm", true},
-	".js":   {"text/javascript; charset=utf-8", true},
-	".css":  {"text/css; charset=utf-8", true},
-	".html": {"text/html; charset=utf-8", true},
-	".json": {"application/json; charset=utf-8", true},
-	".svg":  {"image/svg+xml", true},
-	".ico":  {"image/x-icon", false},
-	".png":  {"image/png", false},
-}
-
 // assetServer 管理WebUI静态资产索引与HTTP服务
 type assetServer struct {
 	once     sync.Once
@@ -70,6 +55,21 @@ type staticAsset struct {
 	brData       []byte
 	gzOnce       sync.Once
 	gzData       []byte
+}
+
+// staticTypes 定义静态资产扩展名对应的媒体类型与压缩标志
+var staticTypes = map[string]struct {
+	contentType  string
+	compressible bool
+}{
+	".wasm": {"application/wasm", true},
+	".js":   {"text/javascript; charset=utf-8", true},
+	".css":  {"text/css; charset=utf-8", true},
+	".html": {"text/html; charset=utf-8", true},
+	".json": {"application/json; charset=utf-8", true},
+	".svg":  {"image/svg+xml", true},
+	".ico":  {"image/x-icon", false},
+	".png":  {"image/png", false},
 }
 
 func main() {
