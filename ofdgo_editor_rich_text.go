@@ -2736,6 +2736,8 @@ func (e *Editor) richTextColors(object *GraphicObject) error {
 // 返回: map[int]*richTextSnapshot 需要复制的语义, error 损坏诊断
 func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richTextSnapshot, error) {
 	result := make(map[int]*richTextSnapshot)
+	var richIndex *richTextIndex
+	var tableIndex *tableIndex
 	for i, object := range objects {
 		if object.Type != "CompositeObject" {
 			continue
@@ -2747,13 +2749,15 @@ func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richT
 			result[i] = object.richText
 			continue
 		}
-		richIndex := e.richTextMetadataIndex()
-		if richIndex.err != nil {
-			return nil, richIndex.err
-		}
-		tableIndex := e.tableMetadataIndex()
-		if tableIndex.err != nil {
-			return nil, tableIndex.err
+		if richIndex == nil {
+			richIndex = e.richTextMetadataIndex()
+			if richIndex.err != nil {
+				return nil, richIndex.err
+			}
+			tableIndex = e.tableMetadataIndex()
+			if tableIndex.err != nil {
+				return nil, tableIndex.err
+			}
 		}
 		if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 {
 			continue

@@ -739,7 +739,7 @@ func (e *Editor) verifyTableObject(object GraphicObject, entry tableEntry) ([]Gr
 			return nil, nil, fmt.Errorf("invalid table cell (%d,%d) font anchors", coord.row, coord.col)
 		}
 		for k, anchor := range cellAnchors {
-			if anchor < 0 || anchor >= len(objects) || objects[anchor].Type != "TextObject" {
+			if anchor < 0 || anchor >= len(objects) || objects[anchor].Type != "TextObject" || objects[anchor].TextObject == nil {
 				return nil, nil, fmt.Errorf("invalid table font anchor %d:%d", i, k)
 			}
 		}
@@ -776,14 +776,6 @@ func (e *Editor) decodeTableObject(page int, object GraphicObject) (tableEntry, 
 	return entry, value, nil
 }
 
-// tableObject 从复合对象恢复表格编辑模型并校验内容摘要与字体锚点
-// 入参: page 零基页面索引, object 目标复合对象
-// 返回: Table 独立表格模型, error 识别或校验错误
-func (e *Editor) tableObject(page int, object GraphicObject) (Table, error) {
-	_, value, err := e.decodeTableObject(page, object)
-	return value, err
-}
-
 // prepareTable 构造表格的标准复合矢量资源及不含字体编号的内部标引
 // 入参: pos 表格左上角坐标（毫米）, table 表格模型
 // 返回: GraphicObject 标准复合对象, tableMetadata 内部标引, error 排版或资源错误
@@ -801,6 +793,10 @@ func (e *Editor) prepareTable(pos Point, table Table) (GraphicObject, tableMetad
 	if err := e.prepareSourceIDs(); err != nil {
 		return GraphicObject{}, tableMetadata{}, err
 	}
+	var promotedFonts map[string]string
+	if e.source != nil && len(e.pageScope) > 0 {
+		promotedFonts = make(map[string]string)
+	}
 	for i := range result.objects {
 		if padX != 0 || padY != 0 {
 			result.objects[i] = transformEditorMatrix(result.objects[i], TranslationMatrix(padX, padY))
@@ -808,12 +804,18 @@ func (e *Editor) prepareTable(pos Point, table Table) (GraphicObject, tableMetad
 		if err := e.richTextColors(&result.objects[i]); err != nil {
 			return GraphicObject{}, tableMetadata{}, err
 		}
-		if result.objects[i].Type == "TextObject" && e.source != nil && len(e.pageScope) > 0 {
-			mapped, _, err := e.promoteScopedResource(result.objects[i].TextObject.Font, "Font", e.pageScope, nil, true, make(map[string]bool))
-			if err != nil {
-				return GraphicObject{}, tableMetadata{}, err
+		if promotedFonts != nil && result.objects[i].Type == "TextObject" && result.objects[i].TextObject != nil {
+			fontID := result.objects[i].TextObject.Font
+			if mapped, ok := promotedFonts[fontID]; ok {
+				result.objects[i].TextObject.Font = mapped
+			} else {
+				mapped, _, err := e.promoteScopedResource(fontID, "Font", e.pageScope, nil, true, make(map[string]bool))
+				if err != nil {
+					return GraphicObject{}, tableMetadata{}, err
+				}
+				promotedFonts[fontID] = mapped
+				result.objects[i].TextObject.Font = mapped
 			}
-			result.objects[i].TextObject.Font = mapped
 		}
 	}
 	resource, err := e.addOwnedVector(context.Background(), result.objects, extent.W, extent.H)
@@ -1014,7 +1016,7 @@ func (e *Editor) putTableMetadata(page int, id string, meta tableMetadata, index
 	return e.appendTableAggregateMetadataBatch(context.Background(), page, []tableMetadataItem{{id: id, payload: data}})
 }
 
-// putTableMetadataBatch 批量提交多条表格标引，已有条目先移除旧记录，全部条目再单次合并追加写入
+// putTableMetadataBatch 批量提交多条表格标引，按原标引文件分组一次性移除旧记录后单次合并追加写入
 // 入参: ctx 取消Context, page 目标零基页面索引, items 待写入条目列表
 // 返回: error 取消、读取或提交错误
 func (e *Editor) putTableMetadataBatch(ctx context.Context, page int, items []tableMetadataItem) error {
@@ -1024,21 +1026,34 @@ func (e *Editor) putTableMetadataBatch(ctx context.Context, page int, items []ta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var pending []tableMetadataItem
+	var removeByIndex map[int]map[string]bool
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if entry, err := e.tableEntry(page, item.id); err == nil {
-			if _, updErr := e.mutateTableAggregateMetadata(ctx, page, item.id, entry.index, nil); updErr != nil {
-				return updErr
+			if removeByIndex == nil {
+				removeByIndex = make(map[int]map[string]bool)
 			}
+			if removeByIndex[entry.index] == nil {
+				removeByIndex[entry.index] = make(map[string]bool)
+			}
+			removeByIndex[entry.index][editorResourceID(item.id)] = true
 		} else if !errors.Is(err, ErrNotTable) {
 			return err
 		}
-		pending = append(pending, item)
 	}
-	return e.appendTableAggregateMetadataBatch(ctx, page, pending)
+	if len(removeByIndex) > 0 {
+		for _, tagIdx := range slices.Backward(slices.Sorted(maps.Keys(removeByIndex))) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, updErr := e.mutateTableAggregateMetadata(ctx, page, removeByIndex[tagIdx], tagIdx, nil); updErr != nil {
+				return updErr
+			}
+		}
+	}
+	return e.appendTableAggregateMetadataBatch(ctx, page, items)
 }
 
 // findTableAggregateTag 查找并缓存当前文档统一表格聚合标引文件
@@ -1288,11 +1303,11 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 	return nil
 }
 
-// mutateTableAggregateMetadata 在聚合表格标引文件中更新或删除目标条目，支持共享文件隔离与重映射物化
-// 入参: ctx 取消Context, page 零基页面索引, id 对象标识, index 标引入口序号, fragment 新Entry片段，nil表示删除
+// mutateTableAggregateMetadata 在聚合表格标引文件中更新或批量删除目标条目，支持共享文件隔离与重映射物化
+// 入参: ctx 取消Context, page 零基页面索引, targets 规范化对象标识集合, index 标引入口序号, fragment 新Entry片段，nil表示删除
 // 返回: bool 是否命中并完成处理, error 读取、隔离或提交错误
-func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id string, index int, fragment []byte) (bool, error) {
-	if e.source == nil || page < 0 || page >= len(e.pages) {
+func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, targets map[string]bool, index int, fragment []byte) (bool, error) {
+	if e.source == nil || page < 0 || page >= len(e.pages) || len(targets) == 0 {
 		return false, nil
 	}
 	tags, err := e.source.reader.CustomTagsContext(ctx)
@@ -1309,8 +1324,7 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id 
 	if err != nil {
 		return false, err
 	}
-	pageID := e.pages[page].ID
-	targetPage, targetObj := editorResourceID(pageID), editorResourceID(id)
+	targetPage := editorResourceID(e.pages[page].ID)
 	var patches []editorXMLPatch
 	matched := false
 	separated := false
@@ -1330,7 +1344,7 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id 
 			var kept []string
 			changed := false
 			for _, objID := range ids {
-				if refPage == targetPage && editorResourceID(objID) == targetObj {
+				if refPage == targetPage && targets[editorResourceID(objID)] {
 					hasTarget = true
 					changed = true
 				} else {
@@ -1394,7 +1408,7 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, id 
 	parts[name] = updated
 	var objects map[string]map[string]bool
 	if fragment != nil {
-		objects = map[string]map[string]bool{targetPage: {targetObj: true}}
+		objects = map[string]map[string]bool{targetPage: targets}
 	}
 	if err := e.commitStructurePartsPageContext(ctx, e.source, parts, objects, index, page, true); err != nil {
 		return true, err
@@ -1414,14 +1428,14 @@ func (e *Editor) updateTableAggregateMetadata(page int, id string, payload []byt
 	if err != nil {
 		return true, err
 	}
-	return e.mutateTableAggregateMetadata(context.Background(), page, id, index, fragment)
+	return e.mutateTableAggregateMetadata(context.Background(), page, map[string]bool{editorResourceID(id): true}, index, fragment)
 }
 
 // deleteTableMetadata 从聚合表格标引中移除指定表格条目，无剩余条目时清理标引文件
 // 入参: page 零基页面索引, id 对象标识, entry 目标标引入口
 // 返回: error 删除或提交错误
 func (e *Editor) deleteTableMetadata(page int, id string, entry tableEntry) error {
-	_, err := e.mutateTableAggregateMetadata(context.Background(), page, id, entry.index, nil)
+	_, err := e.mutateTableAggregateMetadata(context.Background(), page, map[string]bool{editorResourceID(id): true}, entry.index, nil)
 	return err
 }
 
@@ -1590,7 +1604,6 @@ func (e *Editor) cleanupCompositeTableMetadata(page int, path ObjectPath, ids []
 			return err
 		}
 		e.updateTableTagCache(ctx, name, tagIdx)
-		e.invalidateCustomTagsCache()
 	}
 	return nil
 }
@@ -1764,68 +1777,97 @@ func (e *Editor) copyTableMetadata(ctx context.Context, source *Editor, sourcePa
 	if metadata.err != nil || len(metadata.entries) == 0 {
 		return metadata.err
 	}
-	var items []tableMetadataItem
-	unbindSrc := source.bindPageIndex(sourcePage)
-	unbindDst := e.bindPageIndex(page)
-	defer func() {
-		unbindDst()
-		unbindSrc()
-	}()
-	for i, id := range ids {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if i >= len(copied) {
-			continue
-		}
-		srcLayer, srcIdx, err := source.findObject(sourcePage, id)
+	type capturedTarget struct {
+		dstID    string
+		snapshot *richTextSnapshot
+	}
+	var capturedObjects []capturedTarget
+	var capturedAnnotations []capturedTarget
+	captureErr := func() error {
+		unbindSrc, err := source.bindPageIndexContext(ctx, sourcePage)
 		if err != nil {
 			return err
 		}
-		snapshot, err := source.captureTableSnapshot(sourcePage, srcLayer.Objects[srcIdx])
-		if err != nil || snapshot == nil {
+		defer unbindSrc()
+		for i, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if i >= len(copied) {
+				continue
+			}
+			srcLayer, srcIdx, err := source.findObject(sourcePage, id)
 			if err != nil {
 				return err
 			}
-			continue
+			snapshot, err := source.captureTableSnapshot(sourcePage, srcLayer.Objects[srcIdx])
+			if err != nil {
+				return err
+			}
+			if snapshot != nil {
+				capturedObjects = append(capturedObjects, capturedTarget{dstID: copied[i], snapshot: snapshot})
+			}
 		}
-		dstLayer, dstIdx, err := e.findObject(page, copied[i])
+		for i, id := range annotations {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if i >= len(copiedNotes) {
+				continue
+			}
+			before, err := source.Annotation(sourcePage, id)
+			if err != nil {
+				return err
+			}
+			if before.Appearance == nil {
+				continue
+			}
+			snapshot, err := source.captureTableSnapshotObjects(sourcePage, before.Appearance.Objects)
+			if err != nil {
+				return err
+			}
+			if snapshot != nil {
+				capturedAnnotations = append(capturedAnnotations, capturedTarget{dstID: copiedNotes[i], snapshot: snapshot})
+			}
+		}
+		return nil
+	}()
+	if captureErr != nil {
+		return captureErr
+	}
+	if len(capturedObjects) == 0 && len(capturedAnnotations) == 0 {
+		return nil
+	}
+	unbindDst, err := e.bindPageIndexContext(ctx, page)
+	if err != nil {
+		return err
+	}
+	defer unbindDst()
+	var items []tableMetadataItem
+	for _, entry := range capturedObjects {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dstLayer, dstIdx, err := e.findObject(page, entry.dstID)
 		if err != nil {
 			return err
 		}
-		if err := e.collectTableSnapshotItems(dstLayer.Objects[dstIdx], snapshot, &items); err != nil {
+		if err := e.collectTableSnapshotItems(dstLayer.Objects[dstIdx], entry.snapshot, &items); err != nil {
 			return err
 		}
 	}
-	for i, id := range annotations {
+	for _, entry := range capturedAnnotations {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if i >= len(copiedNotes) {
-			continue
-		}
-		before, err := source.Annotation(sourcePage, id)
-		if err != nil {
-			return err
-		}
-		if before.Appearance == nil {
-			continue
-		}
-		snapshot, err := source.captureTableSnapshotObjects(sourcePage, before.Appearance.Objects)
-		if err != nil || snapshot == nil {
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		after, err := e.Annotation(page, copiedNotes[i])
+		after, err := e.Annotation(page, entry.dstID)
 		if err != nil {
 			return err
 		}
 		if after.Appearance == nil {
 			return fmt.Errorf("copied annotation structure differs")
 		}
-		if err := e.collectTableSnapshotItemsObjects(after.Appearance.Objects, snapshot, &items); err != nil {
+		if err := e.collectTableSnapshotItemsObjects(after.Appearance.Objects, entry.snapshot, &items); err != nil {
 			return err
 		}
 	}

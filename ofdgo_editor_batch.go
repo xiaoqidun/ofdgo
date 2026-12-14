@@ -1457,8 +1457,9 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 			e.updateTableTagCache(ctx, name, tagIdx)
 		} else if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace {
 			e.updateRichTextTagCache(ctx, name, tagIdx)
+		} else {
+			e.invalidateCustomTagsCache()
 		}
-		e.invalidateCustomTagsCache()
 	}
 	return nil
 }

@@ -33,14 +33,17 @@ const (
 	defaultTableBorderHex = "#8b9aa2"
 )
 
-// tableBorderNoneMap 表示不可见单元格边框的统一只读摘要
-var tableBorderNoneMap = map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
-
 // rawTableBorderSide 表示浏览器传入的单边边框配置
 type rawTableBorderSide struct {
 	Style ofdgo.TableBorderStyle `json:"style"`
 	Width float64                `json:"width"`
 	Color string                 `json:"color"`
+}
+
+// newTableBorderNoneMap 创建不可见单元格边框的独立摘要映射
+// 返回: map[string]any 不可见边框摘要
+func newTableBorderNoneMap() map[string]any {
+	return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
 }
 
 // parseBrowserRGB 将浏览器十六进制色值转换为OFD RGB分量字符串
@@ -101,7 +104,7 @@ func resolveCellBorderSide(side *ofdgo.TableBorder, def ofdgo.TableBorder, defHe
 	}
 	b := *side
 	if b.Style == ofdgo.TableBorderNone {
-		return tableBorderNoneMap
+		return newTableBorderNoneMap()
 	}
 	if b.Style == "" {
 		b.Style = ofdgo.TableBorderSolid
@@ -134,15 +137,12 @@ func effectiveCellBorders(cell ofdgo.TableCell, def ofdgo.TableBorder, defHex st
 			return side, borders
 		}
 	}
-	return tableBorderNoneMap, borders
+	return newTableBorderNoneMap(), borders
 }
 
 // editorTable 将表格复合图元升格为浏览器可交互的表格对象描述
 // 入参: item 浏览器对象, object 标准复合图元, table 表格模型, index 页面索引, frame 局部逻辑框, matrix 视口变换矩阵, layout 排版几何
 func (e *businessEngine) editorTable(item map[string]any, object ofdgo.GraphicObject, table ofdgo.Table, index int, frame ofdgo.Box, matrix ofdgo.Matrix, layout ofdgo.TableLayout) {
-	if object.CompositeObject == nil || object.CompositeObject.Clips != nil {
-		return
-	}
 	defBorder := table.Style.Border
 	if defBorder.Style == "" {
 		defBorder.Style = ofdgo.TableBorderSolid
@@ -159,7 +159,7 @@ func (e *businessEngine) editorTable(item map[string]any, object ofdgo.GraphicOb
 	if defBorder.Color != "" && defBorder.Color != defaultTableBorderRGB {
 		defHex = e.richTextColorHex(defBorder.Color)
 	}
-	defSide := tableBorderNoneMap
+	defSide := newTableBorderNoneMap()
 	if defBorder.Style != ofdgo.TableBorderNone {
 		defSide = map[string]any{"visible": true, "style": string(defBorder.Style), "width": defBorder.Width, "color": defHex}
 	}
@@ -301,6 +301,9 @@ func (e *businessEngine) insertTable(args []platformValue) (any, error) {
 	page := args[0].Int()
 	x, y, width := args[1].Float(), args[2].Float(), args[3].Float()
 	rows, cols := args[4].Int(), args[5].Int()
+	if rows < 1 || cols < 1 {
+		return nil, fmt.Errorf("table dimensions must be positive: %dx%d", rows, cols)
+	}
 	preset := ofdgo.TablePreset(optionalString(args[6]))
 	if preset == "" {
 		preset = ofdgo.TablePresetGrid
@@ -327,6 +330,9 @@ func (e *businessEngine) insertTable(args []platformValue) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if fontID == "" && len(fontData) == 0 {
+		return nil, fmt.Errorf("table requires a font")
 	}
 	var size float64
 	if len(args) > 13 && args[13].Type() == platformTypeNumber {
@@ -355,9 +361,6 @@ func (e *businessEngine) insertTable(args []platformValue) (any, error) {
 			if err != nil {
 				return err
 			}
-		}
-		if fontID == "" {
-			return fmt.Errorf("table requires a font")
 		}
 		table := ofdgo.NewTable(rows, cols, box.W, ofdgo.TextFormat{Font: fontID, Size: size, Color: color})
 		for i := range table.Rows {
@@ -423,14 +426,63 @@ func (e *businessEngine) tableAction(args []platformValue) (any, error) {
 		return nil, err
 	}
 	if action == "pasteCells" {
+		if payload.StartRow < 0 || payload.StartCol < 0 {
+			return nil, fmt.Errorf("table paste start (%d,%d) out of range", payload.StartRow, payload.StartCol)
+		}
 		hasPasteCell := false
-		for _, line := range payload.Grid {
-			if len(line) > 0 {
-				hasPasteCell = true
-				break
+		maxRowOffset, maxColOffset := -1, -1
+		for dr, line := range payload.Grid {
+			if len(line) == 0 {
+				continue
+			}
+			hasPasteCell = true
+			maxRowOffset = dr
+			if len(line)-1 > maxColOffset {
+				maxColOffset = len(line) - 1
 			}
 		}
 		if !hasPasteCell {
+			return e.tableNoopResult(page, id)
+		}
+		if err := e.requireActiveEditor(); err != nil {
+			return nil, err
+		}
+		cur, err := e.currentEditor.Table(page, id)
+		if err != nil {
+			return nil, err
+		}
+		if payload.StartRow >= cur.RowCount() || payload.StartCol >= cur.ColCount() {
+			return nil, fmt.Errorf("table paste start (%d,%d) out of range", payload.StartRow, payload.StartCol)
+		}
+		targetRows := max(cur.RowCount(), payload.StartRow+maxRowOffset+1)
+		targetCols := max(cur.ColCount(), payload.StartCol+maxColOffset+1)
+		if targetRows == cur.RowCount() && targetCols == cur.ColCount() {
+			hasWritable := false
+			for dr, line := range payload.Grid {
+				if len(line) == 0 {
+					continue
+				}
+				tr := payload.StartRow + dr
+				for dc := range line {
+					if !cur.Cells[tr][payload.StartCol+dc].Covered {
+						hasWritable = true
+						break
+					}
+				}
+				if hasWritable {
+					break
+				}
+			}
+			if !hasWritable {
+				return e.tableNoopResult(page, id)
+			}
+		}
+	}
+	if action == "settings" {
+		if payload.Rows < 0 || payload.Cols < 0 {
+			return nil, fmt.Errorf("invalid table dimensions: rows=%d cols=%d", payload.Rows, payload.Cols)
+		}
+		if payload.Rows == 0 && payload.Cols == 0 && payload.AutoHeight == nil && payload.PadV == nil && payload.PadH == nil && payload.Preset == "" && payload.Header == nil {
 			return e.tableNoopResult(page, id)
 		}
 	}
@@ -654,7 +706,11 @@ func (e *businessEngine) styleTableCells(args []platformValue) (any, error) {
 		}
 		update.Background = &bg
 	}
-	if raw.BorderStyle != "" || raw.BorderWidth != 0 || raw.BorderColor != "" {
+	if raw.BorderStyle == ofdgo.TableBorderNone || raw.BorderScope == ofdgo.TableBorderScopeNone {
+		if raw.BorderStyle == ofdgo.TableBorderNone {
+			update.Border = &ofdgo.TableBorder{Style: ofdgo.TableBorderNone}
+		}
+	} else if raw.BorderStyle != "" || raw.BorderWidth != 0 || raw.BorderColor != "" {
 		bc, err := parseBrowserRGB(raw.BorderColor)
 		if err != nil {
 			return nil, err
@@ -739,7 +795,7 @@ func (e *businessEngine) formatTableCells(args []platformValue) (any, error) {
 	if raw.Size != nil && *raw.Size <= 0 {
 		return nil, fmt.Errorf("invalid table font size")
 	}
-	if raw.Font != nil && strings.TrimSpace(*raw.Font) == "" {
+	if len(fontData) == 0 && raw.Font != nil && strings.TrimSpace(*raw.Font) == "" {
 		return nil, fmt.Errorf("invalid table font")
 	}
 	if raw.Color != nil && *raw.Color == "" {

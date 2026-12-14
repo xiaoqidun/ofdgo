@@ -513,24 +513,14 @@ a:focus-visible {
 	border-right: 1px solid var(--line);
 }
 
-.editor-image {
+.editor-image,
+.editor-table {
 	grid-template-columns: repeat(2, var(--editor-control-width));
 }
 
 .editor-image[hidden],
 .editor-table[hidden] {
 	display: none;
-}
-
-.editor-table {
-	grid-template-columns: repeat(2, var(--editor-control-width));
-	background: color-mix(in srgb, var(--selected-fill) 42%, transparent);
-	border-right-color: color-mix(in srgb, var(--accent) 26%, var(--line));
-}
-
-.editor-table .editor-group-action {
-	color: var(--accent-strong);
-	font-weight: 600;
 }
 
 .editor-actions {
@@ -799,7 +789,15 @@ a:focus-visible {
 
 .text-highlight:has([data-pressed="mixed"]:not(:disabled)),
 .shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)) {
+	background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+	outline: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+	outline-offset: -1px;
+}
+
+.text-highlight:has([data-pressed="mixed"]:not(:disabled)):hover,
+.shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)):hover {
 	background: var(--accent-soft);
+	outline-color: color-mix(in srgb, var(--accent) 72%, transparent);
 }
 
 .text-highlight .button,
@@ -824,7 +822,6 @@ a:focus-visible {
 .editor-group:has(#textFont) .text-highlight .button[data-pressed="mixed"]:not(:disabled) {
 	border-color: transparent;
 	background: transparent;
-	box-shadow: none;
 }
 
 .shape-paint .button[data-pressed="mixed"]:not(:disabled) {
@@ -3609,12 +3606,6 @@ body[data-hide-meta] .meta-panel {
 	color: var(--accent-strong);
 }
 
-.outline-list {
-	margin: 0;
-	padding: 0;
-	list-style: none;
-}
-
 .navigation-content.is-full-panel,
 #outlineList:not([hidden]),
 #searchPanel:not([hidden]),
@@ -3859,21 +3850,6 @@ body[data-hide-meta] .meta-panel {
 .search-highlight.current {
 	background: rgba(15, 123, 104, 0.34);
 	outline: 1px solid var(--accent);
-}
-
-.outline-list .outline-list {
-	padding-left: 14px;
-}
-
-.outline-list summary {
-	margin-left: 14px;
-	color: var(--text-muted);
-	cursor: pointer;
-	list-style-position: outside;
-}
-
-.outline-list:has(> li > details) .outline-leaf {
-	padding-left: 14px;
 }
 
 .outline-link {
@@ -6723,16 +6699,15 @@ select:not([multiple]):not([size])::picker-icon {
 	gap: 6px;
 }
 
-.table-border-sides .button[data-pressed="true"]:not(:disabled) {
-	border-color: transparent;
-	background: var(--selected-fill);
-	color: var(--accent-strong);
-}
-
 .table-border-sides .button[data-pressed="mixed"]:not(:disabled) {
 	border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
 	background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
 	color: var(--accent-strong);
+}
+
+.table-border-sides .button[data-pressed="mixed"]:not(:disabled):hover {
+	border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+	background: var(--accent-soft);
 }
 
 .edit-object.edit-table,
@@ -6862,15 +6837,10 @@ select:not([multiple]):not([size])::picker-icon {
 	background: color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
-:root[data-theme="dark"] .edit-table-col-sel,
-:root[data-theme="dark"] .edit-table-row-sel {
-	color: #095c4e;
-}
-
 :root[data-theme="dark"] .edit-table-col-sel:hover,
 :root[data-theme="dark"] .edit-table-row-sel:hover {
-	background: rgba(223, 239, 235, 0.92);
-	box-shadow: 0 0 0 calc(1px / var(--table-ui-scale)) rgba(8, 127, 109, 0.4);
+	background: color-mix(in srgb, var(--popup-fill) 92%, var(--accent));
+	box-shadow: 0 0 0 calc(1px / var(--table-ui-scale)) color-mix(in srgb, var(--accent) 45%, var(--line));
 }
 
 .edit-table-plus-zone {

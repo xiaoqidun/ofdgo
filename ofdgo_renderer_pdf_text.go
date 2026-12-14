@@ -45,6 +45,12 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pngIDATZlibReaderPool与emptyZlibStream复用PNG IDAT完整性校验所需的zlib解压器与复位空流
+var (
+	pngIDATZlibReaderPool sync.Pool
+	emptyZlibStream       = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+)
+
 // pdfRendererCtxKey 用于在页面渲染Context中传递当前PDF渲染器
 type pdfRendererCtxKey struct{}
 
@@ -220,12 +226,6 @@ type pdfRawImage struct {
 	raw    *codecpdf.RawImage
 	reload func(context.Context) ([]byte, error)
 }
-
-// pngIDATZlibReaderPool与emptyZlibStream复用PNG IDAT完整性校验所需的zlib解压器与复位空流
-var (
-	pngIDATZlibReaderPool sync.Pool
-	emptyZlibStream       = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
-)
 
 // acquireData 线程安全获取直通原始字节，若已释放则按需从轻量来源重载
 // 入参: ctx 取消Context

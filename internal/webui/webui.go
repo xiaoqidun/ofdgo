@@ -2432,6 +2432,89 @@ func estimateEditorObjectsBytes(objects []any) int64 {
 				}
 			}
 		}
+		if rt, ok := item["richText"]; ok {
+			total += estimateEditorRichTextBytes(rt)
+		}
+		if tb, ok := item["table"]; ok {
+			total += estimateEditorTableBytes(tb)
+		}
+	}
+	return total
+}
+
+// estimateEditorRichTextBytes 估算编辑态富文本映射占用的内存字节数
+// 入参: raw 富文本映射对象
+// 返回: int64 估算字节数
+func estimateEditorRichTextBytes(raw any) int64 {
+	rt, ok := raw.(map[string]any)
+	if !ok {
+		return 0
+	}
+	var total int64 = 512
+	if runs, ok := rt["runs"].([]any); ok {
+		for _, runRaw := range runs {
+			total += 384
+			if run, ok := runRaw.(map[string]any); ok {
+				if text, ok := run["text"].(string); ok {
+					total += int64(len(text))
+				}
+			}
+		}
+	}
+	if paragraphs, ok := rt["paragraphs"].([]any); ok {
+		total += int64(len(paragraphs)) * 128
+	}
+	return total
+}
+
+// estimateEditorTableBytes 估算编辑态表格映射占用的内存字节数
+// 入参: raw 表格映射对象
+// 返回: int64 估算字节数
+func estimateEditorTableBytes(raw any) int64 {
+	tb, ok := raw.(map[string]any)
+	if !ok {
+		return 0
+	}
+	var total int64 = 1024
+	for _, key := range [4]string{"colOffsets", "colWidths", "rowOffsets", "rowHeights"} {
+		if vals, ok := tb[key].([]float64); ok {
+			total += int64(len(vals)) * 8
+		}
+	}
+	for _, key := range [2]string{"autoHeights", "headers"} {
+		if vals, ok := tb[key].([]bool); ok {
+			total += int64(len(vals))
+		}
+	}
+	if cells, ok := tb["cells"].([]any); ok {
+		for _, rawCell := range cells {
+			cell, ok := rawCell.(map[string]any)
+			if !ok {
+				total += 64
+				continue
+			}
+			total += 512 + int64(len(cell))*48
+			if text, ok := cell["text"].(string); ok {
+				total += int64(len(text))
+			}
+			if rt, ok := cell["richText"]; ok {
+				total += estimateEditorRichTextBytes(rt)
+			}
+			if _, ok := cell["border"].(map[string]any); ok {
+				total += 192
+			}
+			if borders, ok := cell["borders"].(map[string]any); ok {
+				total += 192
+				for _, sideRaw := range borders {
+					if side, ok := sideRaw.(map[string]any); ok {
+						total += 192
+						if color, ok := side["color"].(string); ok {
+							total += int64(len(color))
+						}
+					}
+				}
+			}
+		}
 	}
 	return total
 }
@@ -2454,6 +2537,10 @@ func cloneEditorValue(value any) any {
 		}
 		return out
 	case []string:
+		return slices.Clone(v)
+	case []float64:
+		return slices.Clone(v)
+	case []bool:
 		return slices.Clone(v)
 	default:
 		return value
@@ -9583,6 +9670,49 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 			textBoxes[run.ID] = ofdgo.Box{X: x, Y: y, W: math.Max(prev.X+prev.W, box.X+box.W) - x, H: math.Max(prev.Y+prev.H, box.Y+box.H) - y}
 		}
 	}
+	type pendingTableSnapshot struct {
+		table  ofdgo.Table
+		frame  ofdgo.Box
+		matrix ofdgo.Matrix
+		layout ofdgo.TableLayout
+	}
+	var tableCandidates []string
+	for _, layer := range page.Content.Layer {
+		for _, object := range layer.Objects {
+			if object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.Clips == nil {
+				if id, ok := graphicObjectID(object); ok {
+					tableCandidates = append(tableCandidates, id)
+				}
+			}
+		}
+	}
+	var tableSnapshots map[string]pendingTableSnapshot
+	if len(tableCandidates) > 0 {
+		var tableSnapErr error
+		e.withEditor(func() {
+			for i, cid := range tableCandidates {
+				if i&63 == 0 {
+					if tableSnapErr = ctx.Err(); tableSnapErr != nil {
+						return
+					}
+				}
+				if table, local, matrix, layout, tableErr := e.currentEditor.TableSnapshot(index, cid); tableErr == nil {
+					if _, richErr := e.currentEditor.RichText(index, cid); richErr != nil {
+						if hasOffset {
+							matrix = shift.Multiply(matrix)
+						}
+						if tableSnapshots == nil {
+							tableSnapshots = make(map[string]pendingTableSnapshot)
+						}
+						tableSnapshots[cid] = pendingTableSnapshot{table: table, frame: local, matrix: matrix, layout: layout}
+					}
+				}
+			}
+		})
+		if tableSnapErr != nil {
+			return nil, tableSnapErr
+		}
+	}
 	type pendingEditorItem struct {
 		item   map[string]any
 		object ofdgo.GraphicObject
@@ -9609,20 +9739,23 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 			var objClips *ofdgo.Clips
 			cacheable := false
 			needDocRes := false
-			switch object.Type {
-			case "PathObject":
-				objDrawParam = object.PathObject.DrawParam
-				objClips = object.PathObject.Clips
-				cacheable = true
-			case "ImageObject":
-				objDrawParam = object.ImageObject.DrawParam
-				objClips = object.ImageObject.Clips
-				cacheable = true
-			case "CompositeObject":
-				objDrawParam = object.CompositeObject.DrawParam
-				objClips = object.CompositeObject.Clips
-				cacheable = true
-				needDocRes = true
+			tableSnap, isTable := tableSnapshots[id]
+			if !isTable {
+				switch object.Type {
+				case "PathObject":
+					objDrawParam = object.PathObject.DrawParam
+					objClips = object.PathObject.Clips
+					cacheable = true
+				case "ImageObject":
+					objDrawParam = object.ImageObject.DrawParam
+					objClips = object.ImageObject.Clips
+					cacheable = true
+				case "CompositeObject":
+					objDrawParam = object.CompositeObject.DrawParam
+					objClips = object.CompositeObject.Clips
+					cacheable = true
+					needDocRes = true
+				}
 			}
 			var drawDigest [32]byte
 			var curDocRes [32]byte
@@ -9648,26 +9781,31 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 					cachedEntry, cacheHit = entry, true
 				}
 			}
-			switch object.Type {
-			case "TextObject":
-				box = textBoxes[id]
-			default:
-				if cacheHit {
-					box, contours, err = cachedEntry.box, cachedEntry.contours, nil
-				} else {
-					box, contours, err = e.currentSession.Renderer.ObjectGeometryContext(ctx, object, layer.DrawParam)
-					if err == nil && hasOffset {
-						if box.W > 0 && box.H > 0 {
-							box.X += offsetX
-							box.Y += offsetY
+			var geomErr error
+			if isTable {
+				box = tableSnap.matrix.TransformBox(tableSnap.frame)
+			} else {
+				switch object.Type {
+				case "TextObject":
+					box = textBoxes[id]
+				default:
+					if cacheHit {
+						box, contours = cachedEntry.box, cachedEntry.contours
+					} else {
+						box, contours, geomErr = e.currentSession.Renderer.ObjectGeometryContext(ctx, object, layer.DrawParam)
+						if geomErr == nil && hasOffset {
+							if box.W > 0 && box.H > 0 {
+								box.X += offsetX
+								box.Y += offsetY
+							}
+							contours = translateContours(contours, offsetX, offsetY)
 						}
-						contours = translateContours(contours, offsetX, offsetY)
 					}
 				}
 			}
-			if err != nil {
-				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return nil, err
+			if geomErr != nil {
+				if ctx.Err() != nil || errors.Is(geomErr, context.Canceled) || errors.Is(geomErr, context.DeadlineExceeded) {
+					return nil, geomErr
 				}
 				continue
 			}
@@ -9733,7 +9871,7 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				if cacheable {
 					nextCache.entries[id] = editorCachedGeometry{object: object, layerDrawParam: layer.DrawParam, drawDigest: drawDigest, hasDocRes: needDocRes, docResDigest: curDocRes, box: box, contours: contours, outline: outlineCached, hasOutline: hasOutlineCached, frameBox: frameBoxCached, frameMatrix: frameMatrixCached, hasFrame: hasFrameCached, frameCached: frameChecked}
 				}
-				if object.Type == "PathObject" || object.Type == "ImageObject" || object.Type == "CompositeObject" {
+				if !isTable && (object.Type == "PathObject" || object.Type == "ImageObject" || object.Type == "CompositeObject") {
 					paths := make([]any, len(contours))
 					for i, contour := range contours {
 						paths[i] = map[string]any{"path": contour.Path, "evenOdd": contour.EvenOdd}
@@ -9837,19 +9975,14 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				}
 				e.editorAppearance(entry.item, entry.object, entry.paint, entry.scale)
 				if entry.object.Type == "CompositeObject" {
-					if value, richErr := e.currentEditor.RichText(index, entry.id); richErr == nil {
+					if tableSnap, isTable := tableSnapshots[entry.id]; isTable {
+						e.editorTable(entry.item, entry.object, tableSnap.table, index, tableSnap.frame, tableSnap.matrix, tableSnap.layout)
+					} else if value, richErr := e.currentEditor.RichText(index, entry.id); richErr == nil {
 						if local, matrix, frameErr := e.currentEditor.RichTextFrame(index, entry.id); frameErr == nil {
 							if hasOffset {
 								matrix = shift.Multiply(matrix)
 							}
 							e.editorRichText(entry.item, entry.object, value, index, local, matrix)
-						}
-					} else if entry.object.CompositeObject != nil && entry.object.CompositeObject.Clips == nil {
-						if table, local, matrix, layout, tableErr := e.currentEditor.TableSnapshot(index, entry.id); tableErr == nil {
-							if hasOffset {
-								matrix = shift.Multiply(matrix)
-							}
-							e.editorTable(entry.item, entry.object, table, index, local, matrix, layout)
 						}
 					}
 				}

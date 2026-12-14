@@ -508,13 +508,13 @@
 			<form id="tableForm">
 				<h2 id="tablePanelTitle" class="form-title">表格设置</h2>
 				<div class="form-pair">
-					<div class="form-row"><label for="tableRowsInput">行数</label><input id="tableRowsInput" type="number" min="1" max="50" step="1" value="3" required autofocus></div>
-					<div class="form-row"><label for="tableColsInput">列数</label><input id="tableColsInput" type="number" min="1" max="20" step="1" value="4" required></div>
+					<div class="form-row"><label for="tableRowsInput">行数</label><input id="tableRowsInput" type="number" min="1" step="1" value="3" required autofocus></div>
+					<div class="form-row"><label for="tableColsInput">列数</label><input id="tableColsInput" type="number" min="1" step="1" value="4" required></div>
 				</div>
 				<div class="form-row"><label for="tableHeightMode">行高</label><select id="tableHeightMode"><option value="auto">自动</option><option value="fixed">固定</option></select></div>
 				<div class="form-pair">
-					<div class="form-row"><label for="tablePadV">纵距</label><div class="form-unit"><input id="tablePadV" type="number" min="0" max="20" step="any" value="1.8" required><span>mm</span></div></div>
-					<div class="form-row"><label for="tablePadH">横距</label><div class="form-unit"><input id="tablePadH" type="number" min="0" max="20" step="any" value="2.4" required><span>mm</span></div></div>
+					<div class="form-row"><label for="tablePadV">纵距</label><div class="form-unit"><input id="tablePadV" type="number" min="0" step="any" value="1.8" required><span>mm</span></div></div>
+					<div class="form-row"><label for="tablePadH">横距</label><div class="form-unit"><input id="tablePadH" type="number" min="0" step="any" value="2.4" required><span>mm</span></div></div>
 				</div>
 				<div class="form-row"><span>表头</span><label class="form-check"><input id="tableHeaderCheck" type="checkbox" checked>首行</label></div>
 				<div class="form-row"><label for="tablePresetSelect">样式</label><select id="tablePresetSelect"><option value="grid">网格</option><option value="three-line">三线</option><option value="zebra">斑马</option><option value="plain">无框</option></select></div>
@@ -526,7 +526,7 @@
 				<h2 class="form-title">边框设置</h2>
 				<div class="form-row"><label for="tableBorderStyle">线型</label><select id="tableBorderStyle"><option value="solid">实线</option><option value="dashed">虚线</option><option value="dotted">点线</option><option value="none">无框</option></select></div>
 				<div class="form-pair">
-					<div class="form-row"><label for="tableBorderWidth">线宽</label><div class="form-unit"><input id="tableBorderWidth" type="number" min="0.1" max="12" step="any" value="1" required><span>pt</span></div></div>
+					<div class="form-row"><label for="tableBorderWidth">线宽</label><div class="form-unit"><input id="tableBorderWidth" type="number" min="0.1" step="any" value="1" required><span>pt</span></div></div>
 					<div class="form-row"><label for="tableBorderColor">颜色</label><input id="tableBorderColor" class="color-input" type="color" value="#8b9aa2"></div>
 				</div>
 				<div class="form-row"><span>快捷</span><div class="table-border-presets"><button class="button" type="button" data-border-preset="all">全部</button><button class="button" type="button" data-border-preset="outer">外框</button><button class="button" type="button" data-border-preset="inner">内框</button><button class="button" type="button" data-border-preset="none">无框</button></div></div>

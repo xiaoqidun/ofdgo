@@ -6,6 +6,7 @@ const CELL_BLOCK_TAGS = new Set([
 	"HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "TABLE", "TR", "UL",
 ]);
 const BORDER_STYLE_RANK = { solid: 3, dashed: 2, dotted: 1, none: 0 };
+const MIXED_VALUE = Symbol();
 
 function invertMatrix(m) {
 	const [a, b, c, d, e, f] = m;
@@ -113,13 +114,6 @@ function cellBorder(cell, fallback) {
 	};
 }
 
-function sameValue(values, equal = (a, b) => a === b) {
-	if (!values.length) return undefined;
-	const first = values[0];
-	if (first === undefined) return undefined;
-	return values.every(v => v !== undefined && equal(v, first)) ? first : undefined;
-}
-
 function preferPreviewBorder(prev, next) {
 	if (!prev) return next;
 	const pw = prev.width || 0, nw = next.width || 0;
@@ -141,7 +135,7 @@ export function createTableController(deps) {
 		pageCan, visiblePageBounds, updateObjectControls,
 		syncColorIndicator, displayPoints, pointsMillimeters, inputMillimeters,
 		requestLocalFontsBeforeOpen, resolveTableInsertFont, loadCellRichFonts,
-		setBusy, showError, getDocumentDialogs,
+		setBusy, showError, getDocumentDialogs, formDialogOpen, closePopovers,
 	} = deps;
 
 	const tabStates = new WeakMap();
@@ -157,6 +151,7 @@ export function createTableController(deps) {
 			anchor: null,
 			focus: null,
 			borderStyle: "solid",
+			tableFillColor: "",
 			panelMode: "settings",
 			initialPreset: "grid",
 			initialHeader: true,
@@ -165,6 +160,7 @@ export function createTableController(deps) {
 			borderTarget: null,
 			submitting: false,
 			inserting: false,
+			tabbing: false,
 			activeDragCleanup: null,
 		};
 	}
@@ -342,7 +338,6 @@ export function createTableController(deps) {
 			st.anchor = null;
 			st.focus = null;
 		}
-		syncOverlay(item);
 		updateObjectControls(item, true);
 	}
 
@@ -487,10 +482,11 @@ export function createTableController(deps) {
 
 		const anchor = document.createElement("button");
 		anchor.type = "button";
+		anchor.tabIndex = -1;
 		anchor.className = "edit-table-anchor edit-table-control";
 		anchor.textContent = "✥";
 		anchor.addEventListener("pointerdown", event => {
-			if (event.button !== 0) return;
+			if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 			setCellSelection(item, null, "whole");
 		});
 		overlay.append(anchor);
@@ -501,10 +497,11 @@ export function createTableController(deps) {
 			colSel.className = "edit-table-col-sel edit-table-control";
 			colSel.textContent = "↓";
 			colSel.addEventListener("pointerdown", event => {
-				if (event.button !== 0) return;
+				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 				event.preventDefault();
 				event.stopPropagation();
 				setCellSelection(item, { startRow: 0, startCol: c, endRow: table.rows - 1, endCol: c }, "cells", { row: 0, col: c }, { row: table.rows - 1, col: c });
+				getCanvasEditor().focus();
 			});
 			controls.colSels[c] = colSel;
 			overlay.append(colSel);
@@ -550,10 +547,11 @@ export function createTableController(deps) {
 			rowSel.className = "edit-table-row-sel edit-table-control";
 			rowSel.textContent = "→";
 			rowSel.addEventListener("pointerdown", event => {
-				if (event.button !== 0) return;
+				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 				event.preventDefault();
 				event.stopPropagation();
 				setCellSelection(item, { startRow: r, startCol: 0, endRow: r, endCol: table.cols - 1 }, "cells", { row: r, col: 0 }, { row: r, col: table.cols - 1 });
+				getCanvasEditor().focus();
 			});
 			controls.rowSels[r] = rowSel;
 			overlay.append(rowSel);
@@ -1057,10 +1055,11 @@ export function createTableController(deps) {
 	}
 
 	async function prepareTableCommand(needItem = true) {
-		const tab = getDocumentTab(), state = tab.state;
+		const tab = getDocumentTab(), state = tab.state, openSeq = state.openSeq;
 		if (!state.editing || document.body.hasAttribute("data-busy")) return null;
 		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab, { requireEditing: true })) return null;
-		if (!isForegroundDocument(tab) || !tab.state.editing || document.body.hasAttribute("data-busy")) return null;
+		await waitLightEdit(tab);
+		if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || !tab.state.editing || document.body.hasAttribute("data-busy")) return null;
 		if (!needItem) return { tab, item: null };
 		const item = activeItem();
 		return item ? { tab, item } : null;
@@ -1101,18 +1100,24 @@ export function createTableController(deps) {
 	async function editCell(item, row, col) {
 		const canvas = getCanvasEditor();
 		const tab = getDocumentTab(), state = tab.state;
-		if (!item?.table || canvas.input || document.body.hasAttribute("data-busy")) return false;
-		const cell = cellAt(item, row, col);
-		if (!cell) return false;
-		setCellSelection(item, { startRow: cell.row, startCol: cell.col, endRow: cell.row + cell.rowSpan - 1, endCol: cell.col + cell.colSpan - 1 }, "cells", { row: cell.row, col: cell.col }, { row: cell.row, col: cell.col });
+		if (!item?.table || !state.editing || canvas.input || document.body.hasAttribute("data-busy") || tab.editTask) return false;
 		const openSeq = state.openSeq;
+		const itemIndex = item.index, itemID = item.id;
+		await waitLightEdit(tab);
+		if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !state.editing || canvas.input || document.body.hasAttribute("data-busy") || tab.editTask) return false;
+		const latest = canvas.pageItem(itemIndex, itemID);
+		if (!latest?.table || !latest.surface?.isConnected) return false;
+		const coord = clampCoord(latest.table, { row, col });
+		const cell = coord ? cellAt(latest, coord.row, coord.col) : null;
+		if (!cell) return false;
+		setCellSelection(latest, { startRow: cell.row, startCol: cell.col, endRow: cell.row + cell.rowSpan - 1, endCol: cell.col + cell.colSpan - 1 }, "cells", { row: cell.row, col: cell.col }, { row: cell.row, col: cell.col });
 		tab.editTask = true;
 		setBusy(true, "", 0, "", tab);
 		try {
 			const model = structuredClone(cell.richText);
-			const loaded = await loadCellRichFonts(item, model, tab);
-			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return false;
-			const current = canvas.pageItem(item.index, item.id);
+			const loaded = await loadCellRichFonts(latest, model, tab);
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || canvas.input) return false;
+			const current = canvas.pageItem(itemIndex, itemID);
 			if (!current?.table || !current.surface?.isConnected) return false;
 			const freshCell = cellAt(current, cell.row, cell.col);
 			if (!freshCell) return false;
@@ -1169,33 +1174,47 @@ export function createTableController(deps) {
 		const canvas = getCanvasEditor();
 		const tableItem = tc.item;
 		const tab = getDocumentTab();
+		const st = tabState(tab);
+		if (st.tabbing || canvas.input !== editing) return true;
+		const mastersBefore = tableItem.table?.cells || [];
+		const idxBefore = mastersBefore.findIndex(c => c.row === tc.row && c.col === tc.col);
+		if (shift && idxBefore === 0) return true;
 		const openSeq = tab.state.openSeq;
-		const committed = await canvas.commitText();
-		if (!committed || !isForegroundDocument(tab) || openSeq !== tab.state.openSeq) return true;
-		await waitLightEdit(tab);
-		if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq) return true;
-		const fresh = canvas.pageItem(tableItem.index, tableItem.id);
-		if (!fresh?.table) return true;
-		const masters = fresh.table.cells;
-		const idx = masters.findIndex(c => c.row === tc.row && c.col === tc.col);
-		if (idx < 0) return true;
-		const nextIdx = idx + (shift ? -1 : 1);
-		if (nextIdx >= masters.length) {
-			const newRow = fresh.table.rows;
-			if (await runAction(fresh, "insertRow", { row: newRow }, { startRow: newRow, startCol: 0, endRow: newRow, endCol: 0 })) {
-				if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq) return true;
-				const grown = canvas.pageItem(tableItem.index, tableItem.id);
-				if (grown?.table) await editCell(grown, newRow, 0);
+		const isStillTarget = () => {
+			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || !tab.state.editing || canvas.input || formDialogOpen()) return false;
+			const sel = activeItem();
+			if (!sel || sel.id !== tableItem.id || sel.index !== tableItem.index) return false;
+			const activeEl = document.activeElement;
+			return !activeEl || activeEl === document.body || activeEl === document.documentElement || el.viewerPanel.contains(activeEl);
+		};
+		st.tabbing = true;
+		try {
+			const committed = await canvas.commitText();
+			if (!committed || !isStillTarget()) return true;
+			await waitLightEdit(tab);
+			if (!isStillTarget()) return true;
+			const fresh = canvas.pageItem(tableItem.index, tableItem.id);
+			if (!fresh?.table) return true;
+			const masters = fresh.table.cells;
+			const idx = masters.findIndex(c => c.row === tc.row && c.col === tc.col);
+			if (idx < 0) return true;
+			const nextIdx = idx + (shift ? -1 : 1);
+			if (nextIdx < 0) return true;
+			if (nextIdx >= masters.length) {
+				const newRow = fresh.table.rows;
+				if (await runAction(fresh, "insertRow", { row: newRow }, { startRow: newRow, startCol: 0, endRow: newRow, endCol: 0 })) {
+					if (!isStillTarget()) return true;
+					const grown = canvas.pageItem(tableItem.index, tableItem.id);
+					if (grown?.table) await editCell(grown, newRow, 0);
+				}
+				return true;
 			}
+			const target = masters[nextIdx];
+			await editCell(fresh, target.row, target.col);
 			return true;
+		} finally {
+			st.tabbing = false;
 		}
-		if (nextIdx < 0) {
-			await editCell(fresh, masters[0].row, masters[0].col);
-			return true;
-		}
-		const target = masters[nextIdx];
-		await editCell(fresh, target.row, target.col);
-		return true;
 	}
 
 	function handlePointerDown(item, event) {
@@ -1230,7 +1249,6 @@ export function createTableController(deps) {
 					st.sel = expanded;
 					st.anchor = anchor;
 					st.focus = focus;
-					syncOverlay(item);
 					updateObjectControls(item, true);
 				}
 			},
@@ -1261,7 +1279,7 @@ export function createTableController(deps) {
 		if (event.key === "Enter" || event.key === "F2") {
 			event.preventDefault();
 			event.stopPropagation();
-			const targetCoord = st.anchor || { row: norm.startRow, col: norm.startCol };
+			const targetCoord = clampCoord(table, st.anchor) || { row: norm.startRow, col: norm.startCol };
 			editCell(item, targetCoord.row, targetCoord.col);
 			return true;
 		}
@@ -1269,7 +1287,7 @@ export function createTableController(deps) {
 			event.preventDefault();
 			event.stopPropagation();
 			const masters = table.cells;
-			const primary = st.anchor || { row: norm.startRow, col: norm.startCol };
+			const primary = clampCoord(table, st.anchor) || { row: norm.startRow, col: norm.startCol };
 			const primaryCell = cellAt(item, primary.row, primary.col);
 			const idx = primaryCell ? masters.indexOf(primaryCell) : masters.findIndex(c => c.row === norm.startRow && c.col === norm.startCol);
 			const nextIdx = ((idx < 0 ? 0 : idx) + (event.shiftKey ? -1 : 1) + masters.length) % masters.length;
@@ -1281,8 +1299,8 @@ export function createTableController(deps) {
 		if (delta) {
 			event.preventDefault();
 			event.stopPropagation();
-			const anchor = st.anchor || { row: norm.startRow, col: norm.startCol };
-			const curFocus = st.focus || { row: norm.endRow, col: norm.endCol };
+			const anchor = clampCoord(table, st.anchor) || { row: norm.startRow, col: norm.startCol };
+			const curFocus = clampCoord(table, st.focus) || { row: norm.endRow, col: norm.endCol };
 			const fc = cellAt(item, curFocus.row, curFocus.col);
 			const baseRow = delta[0] > 0 && fc ? fc.row + fc.rowSpan - 1 : delta[0] < 0 && fc ? fc.row : curFocus.row;
 			const baseCol = delta[1] > 0 && fc ? fc.col + fc.colSpan - 1 : delta[1] < 0 && fc ? fc.col : curFocus.col;
@@ -1348,105 +1366,134 @@ export function createTableController(deps) {
 	function currentCellStyle(item) {
 		const cells = selectedCells(item);
 		if (!cells.length) return null;
-		const runFormats = [];
-		const paragraphs = [];
-		for (const cell of cells) {
+		const merge = (cur, val) => cur === MIXED_VALUE ? MIXED_VALUE : val === undefined ? MIXED_VALUE : cur === undefined ? val : cur === val ? cur : MIXED_VALUE;
+		const mergeNum = (cur, val) => cur === MIXED_VALUE ? MIXED_VALUE : val === undefined ? MIXED_VALUE : cur === undefined ? val : Math.abs(cur - val) < 1e-4 ? cur : MIXED_VALUE;
+		const finish = cur => cur === MIXED_VALUE ? undefined : cur;
+		let font, size, color, bold, italic, underline, strikeout, shadow, background;
+		let align, lineHeight, letterSpacing;
+		let cellBackground, cellHasBackground, valign;
+		let borderVisible, borderStyle, borderWidth, borderColor;
+		let visibleBorders = 0;
+		let firstFont, hasFontName = false, matchedFontName = "";
+		const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
+		const defaultValign = item.table.style.valign || "middle";
+		const pushRun = (f, sz, col, b, it, u, st, sh, bg) => {
+			if (firstFont === undefined) firstFont = f;
+			font = merge(font, f);
+			size = merge(size, sz);
+			color = merge(color, col);
+			bold = merge(bold, b);
+			italic = merge(italic, it);
+			underline = merge(underline, u);
+			strikeout = merge(strikeout, st);
+			shadow = merge(shadow, sh);
+			background = merge(background, bg);
+		};
+		const pushPara = (al, lh, ls) => {
+			align = merge(align, al);
+			lineHeight = merge(lineHeight, lh);
+			letterSpacing = merge(letterSpacing, ls);
+		};
+		const pushBorder = side => {
+			const vis = Boolean(side?.visible);
+			borderVisible = merge(borderVisible, vis);
+			if (vis) {
+				visibleBorders++;
+				borderStyle = merge(borderStyle, side.style || undefined);
+				borderWidth = mergeNum(borderWidth, side.width > 0 ? side.width : undefined);
+				borderColor = merge(borderColor, side.color || undefined);
+			}
+		};
+		for (let i = 0; i < cells.length; i++) {
+			const cell = cells[i];
 			const runs = cell.richText?.runs;
 			if (runs?.length) {
-				for (const run of runs) {
-					const fmt = run.format || {};
-					runFormats.push({
-						font: fmt.font || "",
-						size: fmt.size,
-						color: fmt.color || "",
-						bold: Boolean(fmt.bold),
-						italic: Boolean(fmt.italic),
-						underline: Boolean(fmt.underline),
-						strikeout: Boolean(fmt.strikeout),
-						shadow: Boolean(fmt.shadow),
-						background: fmt.background || "",
-					});
+				for (let j = 0; j < runs.length; j++) {
+					const fmt = runs[j].format || {};
+					pushRun(
+						fmt.font || "",
+						fmt.size,
+						fmt.color || "",
+						Boolean(fmt.bold),
+						Boolean(fmt.italic),
+						Boolean(fmt.underline),
+						Boolean(fmt.strikeout),
+						Boolean(fmt.shadow),
+						fmt.background || "",
+					);
 				}
 			} else {
-				runFormats.push({
-					font: cell.font || "",
-					size: cell.size,
-					color: cell.color || "",
-					bold: Boolean(cell.bold),
-					italic: Boolean(cell.italic),
-					underline: Boolean(cell.underline),
-					strikeout: Boolean(cell.strikeout),
-					shadow: Boolean(cell.shadow),
-					background: cell.textBg || "",
-				});
+				pushRun(
+					cell.font || "",
+					cell.size,
+					cell.color || "",
+					Boolean(cell.bold),
+					Boolean(cell.italic),
+					Boolean(cell.underline),
+					Boolean(cell.strikeout),
+					Boolean(cell.shadow),
+					cell.textBg || "",
+				);
+			}
+			if (!hasFontName && firstFont !== undefined && cell.font === firstFont) {
+				hasFontName = true;
+				matchedFontName = cell.fontName || "";
 			}
 			const layout = cell.richText?.layout;
 			const paras = cell.richText?.paragraphs;
 			if (paras?.length) {
-				for (const p of paras) {
-					paragraphs.push({
-						align: p?.align || layout?.align || cell.align || "left",
-						lineHeight: p?.lineHeight ?? layout?.lineHeight ?? cell.lineHeight ?? 0,
-						letterSpacing: p?.letterSpacing ?? layout?.letterSpacing ?? cell.letterSpacing ?? 0,
-					});
+				for (let j = 0; j < paras.length; j++) {
+					const p = paras[j];
+					pushPara(
+						p?.align || layout?.align || cell.align || "left",
+						p?.lineHeight ?? layout?.lineHeight ?? cell.lineHeight ?? 0,
+						p?.letterSpacing ?? layout?.letterSpacing ?? cell.letterSpacing ?? 0,
+					);
 				}
 			} else {
-				paragraphs.push({
-					align: layout?.align || cell.align || "left",
-					lineHeight: layout?.lineHeight ?? cell.lineHeight ?? 0,
-					letterSpacing: layout?.letterSpacing ?? cell.letterSpacing ?? 0,
-				});
+				pushPara(
+					layout?.align || cell.align || "left",
+					layout?.lineHeight ?? cell.lineHeight ?? 0,
+					layout?.letterSpacing ?? cell.letterSpacing ?? 0,
+				);
 			}
-		}
-		const sameRun = key => sameValue(runFormats.map(f => f[key]));
-		const samePara = key => sameValue(paragraphs.map(p => p[key]));
-		const font = sameRun("font");
-		const fontName = font !== undefined ? (cells.find(c => c.font === font)?.fontName || "") : undefined;
-		const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
-		const borderSides = [];
-		for (const cell of cells) {
+			cellBackground = merge(cellBackground, cell.background || "");
+			cellHasBackground = merge(cellHasBackground, Boolean(cell.background));
+			valign = merge(valign, cell.valign || defaultValign);
 			const sides = cellBorderSides(cell, fallbackBorder);
-			borderSides.push(sides.top, sides.right, sides.bottom, sides.left);
+			pushBorder(sides.top);
+			pushBorder(sides.right);
+			pushBorder(sides.bottom);
+			pushBorder(sides.left);
 		}
-		const borderVisible = sameValue(borderSides.map(b => Boolean(b?.visible)));
-		const visibleBorders = borderSides.filter(b => b?.visible);
-		let borderStyle, borderWidth, borderColor;
-		if (visibleBorders.length) {
-			borderStyle = sameValue(visibleBorders.map(b => b.style || undefined));
-			borderWidth = sameValue(visibleBorders.map(b => b.width > 0 ? b.width : undefined), (a, b) => Math.abs(a - b) < 1e-4);
-			borderColor = sameValue(visibleBorders.map(b => b.color || undefined));
-		} else {
-			borderStyle = "none";
-			borderWidth = fallbackBorder.width || 0.352778;
-			borderColor = fallbackBorder.color || "#8b9aa2";
-		}
+		const resolvedFont = finish(font);
 		return {
-			font,
-			fontName,
-			size: sameRun("size"),
-			color: sameRun("color"),
-			bold: sameRun("bold"),
-			italic: sameRun("italic"),
-			underline: sameRun("underline"),
-			strikeout: sameRun("strikeout"),
-			shadow: sameRun("shadow"),
-			background: sameRun("background"),
-			align: samePara("align"),
-			paragraphHeight: samePara("lineHeight"),
-			letterSpacing: samePara("letterSpacing"),
-			cellBackground: sameValue(cells.map(c => c.background || "")),
-			cellHasBackground: sameValue(cells.map(c => Boolean(c.background))),
-			valign: sameValue(cells.map(c => c.valign || item.table.style.valign || "middle")),
-			borderVisible,
-			borderStyle,
-			borderWidth,
-			borderColor,
+			font: resolvedFont,
+			fontName: resolvedFont !== undefined ? matchedFontName : undefined,
+			size: finish(size),
+			color: finish(color),
+			bold: finish(bold),
+			italic: finish(italic),
+			underline: finish(underline),
+			strikeout: finish(strikeout),
+			shadow: finish(shadow),
+			background: finish(background),
+			align: finish(align),
+			paragraphHeight: finish(lineHeight),
+			letterSpacing: finish(letterSpacing),
+			cellBackground: finish(cellBackground),
+			cellHasBackground: finish(cellHasBackground),
+			valign: finish(valign),
+			borderVisible: finish(borderVisible),
+			borderStyle: visibleBorders ? finish(borderStyle) : "none",
+			borderWidth: visibleBorders ? finish(borderWidth) : (fallbackBorder.width || 0.352778),
+			borderColor: visibleBorders ? finish(borderColor) : (fallbackBorder.color || "#8b9aa2"),
 			wrap: true,
 			isTable: true,
 		};
 	}
 
-	function syncToolbar(item, reset = false) {
+	function syncToolbar(item, reset = false, cellStyle = null) {
 		const tab = getDocumentTab();
 		if (lastToolbarTab && lastToolbarTab !== tab) cancelDrag(lastToolbarTab);
 		lastToolbarTab = tab;
@@ -1478,6 +1525,17 @@ export function createTableController(deps) {
 			st.sel = null;
 			st.anchor = null;
 			st.focus = null;
+		} else if (st.mode === "cells" && st.sel) {
+			const norm = expandRange(item.table, st.sel);
+			st.sel = norm;
+			const anchor = clampCoord(item.table, st.anchor);
+			const focus = clampCoord(item.table, st.focus);
+			st.anchor = anchor && anchor.row >= norm.startRow && anchor.row <= norm.endRow && anchor.col >= norm.startCol && anchor.col <= norm.endCol
+				? anchor
+				: { row: norm.startRow, col: norm.startCol };
+			st.focus = focus && focus.row >= norm.startRow && focus.row <= norm.endRow && focus.col >= norm.startCol && focus.col <= norm.endCol
+				? focus
+				: { row: norm.endRow, col: norm.endCol };
 		}
 		syncOverlay(item);
 		const state = getState();
@@ -1500,11 +1558,12 @@ export function createTableController(deps) {
 		el.tableMergeButton.textContent = canSplit ? "拆分" : "合并";
 		el.tableMergeButton.dataset.mode = canSplit ? "split" : "merge";
 		el.tableMergeButton.disabled = disabled || (!canMerge && !canSplit);
-		const style = currentCellStyle(item);
+		const style = cellStyle || currentCellStyle(item);
 		const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
 		if (style?.borderStyle && ["solid", "dashed", "dotted"].includes(style.borderStyle)) {
 			st.borderStyle = style.borderStyle;
 		}
+		if (style?.cellBackground) st.tableFillColor = style.cellBackground;
 		el.tableAlign.dataset.activeValue = style?.valign || "";
 		el.tableBorder.dataset.activeValue = style?.borderVisible === false
 			? "none"
@@ -1520,7 +1579,7 @@ export function createTableController(deps) {
 		el.shapeWidth.disabled = disabled;
 		const fillMixed = style?.cellBackground === undefined;
 		if (reset || document.activeElement !== el.shapeFillColor) {
-			el.shapeFillColor.value = fillMixed ? "#010101" : style?.cellBackground || "#dfefeb";
+			el.shapeFillColor.value = fillMixed ? "#010101" : style?.cellBackground || st.tableFillColor || "#dfefeb";
 			el.shapeFillColor.dataset.mixed = fillMixed ? "1" : "";
 			el.shapeFillColor.classList.toggle("mixed-color", fillMixed);
 		}
@@ -1544,7 +1603,8 @@ export function createTableController(deps) {
 		const tab = getDocumentTab(), state = tab.state;
 		const st = tabState(tab);
 		const openSeq = state.openSeq;
-		const canInsert = () => isForegroundDocument(tab) && openSeq === state.openSeq && state.editing && state.doc && pageCan("insert") && !document.body.hasAttribute("data-busy");
+		const fromDialog = Boolean(options.fromDialog);
+		const canInsert = () => isForegroundDocument(tab) && openSeq === state.openSeq && state.editing && state.doc && pageCan("insert") && !document.body.hasAttribute("data-busy") && (fromDialog ? el.tablePanel.open : !formDialogOpen());
 		if (st.inserting || !canInsert()) return false;
 		st.inserting = true;
 		try {
@@ -1555,7 +1615,13 @@ export function createTableController(deps) {
 				if (!canInsert()) return false;
 			}
 			const fontInfo = await resolveTableInsertFont(tab);
-			if (!fontInfo || !canInsert()) return false;
+			if (!fontInfo) {
+				if (isForegroundDocument(tab) && openSeq === state.openSeq && el.tablePanel.open) {
+					el.tableStatus.textContent = "尚未添加字体";
+				}
+				return false;
+			}
+			if (!canInsert()) return false;
 			const pageIndex = state.pageIndex;
 			const page = state.doc.pages[pageIndex];
 			if (!page) return false;
@@ -1801,7 +1867,6 @@ export function createTableController(deps) {
 		const initColor = firstVisible?.color || style?.borderColor || fallback.color || "#8b9aa2";
 		const initPt = displayPoints(initWidth);
 		el.tableBorderStyle.value = ["solid", "dashed", "dotted"].includes(initStyle) ? initStyle : "solid";
-		el.tableBorderWidth.max = String(Math.max(12, Math.ceil(initPt)));
 		el.tableBorderWidth.value = String(initPt);
 		el.tableBorderColor.value = initColor;
 		syncBorderPenControls();
@@ -1830,8 +1895,6 @@ export function createTableController(deps) {
 		if (mode === "insert" || !item?.table) {
 			el.tablePanelTitle.textContent = "插入表格";
 			el.tableSubmit.textContent = "插入";
-			el.tableRowsInput.max = "50";
-			el.tableColsInput.max = "20";
 			el.tableRowsInput.value = "3";
 			el.tableColsInput.value = "4";
 			el.tableHeightMode.value = "auto";
@@ -1852,8 +1915,6 @@ export function createTableController(deps) {
 			const t = item.table;
 			el.tablePanelTitle.textContent = "表格设置";
 			el.tableSubmit.textContent = "确定";
-			el.tableRowsInput.max = String(Math.max(50, t.rows));
-			el.tableColsInput.max = String(Math.max(20, t.cols));
 			el.tableRowsInput.value = String(t.rows);
 			el.tableColsInput.value = String(t.cols);
 			el.tableHeightMode.value = t.autoHeights.every(Boolean) ? "auto" : "fixed";
@@ -1887,13 +1948,20 @@ export function createTableController(deps) {
 			closeGridPopover();
 			return;
 		}
+		closePopovers?.();
 		resetGridHighlight?.();
 		const rect = el.insertTableButton.getBoundingClientRect();
 		el.tableGridPopover.showPopover();
 		const popW = el.tableGridPopover.offsetWidth || 184;
+		const popH = el.tableGridPopover.offsetHeight || 196;
 		const left = Math.max(8, Math.min(window.innerWidth - popW - 8, rect.left));
+		const spaceBelow = window.innerHeight - rect.bottom - 8;
+		const spaceAbove = rect.top - 8;
+		const top = spaceBelow >= popH + 4 || spaceBelow >= spaceAbove
+			? Math.max(8, Math.min(window.innerHeight - popH - 8, rect.bottom + 4))
+			: Math.max(8, Math.min(window.innerHeight - popH - 8, rect.top - popH - 4));
 		el.tableGridPopover.style.left = `${left}px`;
-		el.tableGridPopover.style.top = `${rect.bottom + 4}px`;
+		el.tableGridPopover.style.top = `${top}px`;
 		el.insertTableButton.setAttribute("data-pressed", "true");
 	}
 
@@ -2018,7 +2086,7 @@ export function createTableController(deps) {
 		});
 		el.tableBorderStyle.addEventListener("change", syncBorderPenControls);
 		el.tableBorderPreview.addEventListener("click", event => {
-			const edge = event.target.closest?.(".table-border-edge");
+			const edge = event.target.closest(".table-border-edge");
 			if (edge?.dataset.side) toggleBorderSide(edge.dataset.side);
 		});
 		for (const button of el.tableBorderForm.querySelectorAll("[data-border-side]")) {
@@ -2047,7 +2115,7 @@ export function createTableController(deps) {
 				return;
 			}
 			const item = getCanvasEditor().pageItem(target.pageIndex, target.tableID);
-			if (!item?.table || item.id !== target.tableID || item.index !== target.pageIndex) {
+			if (!item?.table) {
 				clearBorderDialogState(owner);
 				getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
 				return;
@@ -2063,6 +2131,7 @@ export function createTableController(deps) {
 			if (!Object.keys(borders).length) {
 				clearBorderDialogState(owner);
 				getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
+				if (isForegroundDocument(owner) && !getCanvasEditor().input && !formDialogOpen()) getCanvasEditor().focus();
 				return;
 			}
 			st.submitting = true;
@@ -2120,10 +2189,10 @@ export function createTableController(deps) {
 			try {
 				let ok = false;
 				if (panelMode === "insert") {
-					ok = await insertNewTable(rows, cols, { preset, header, heightMode, padV, padH });
+					ok = await insertNewTable(rows, cols, { preset, header, heightMode, padV, padH, fromDialog: true });
 				} else {
 					const item = getCanvasEditor().pageItem(target.pageIndex, target.tableID);
-					if (!item?.table || item.id !== target.tableID || item.index !== target.pageIndex) {
+					if (!item?.table) {
 						clearTableDialogState(owner);
 						getDocumentDialogs().closeFor(owner, el.tablePanel);
 						return;
@@ -2162,11 +2231,15 @@ export function createTableController(deps) {
 			? (style?.borderColor || fallbackBorder.color || "#8b9aa2")
 			: (el.shapeStrokeColor.value || fallbackBorder.color || "#8b9aa2");
 		if (target === el.shapeFill) {
-			const next = style?.cellHasBackground === true ? "" : (el.shapeFillColor.dataset.mixed ? "#dfefeb" : el.shapeFillColor.value || "#dfefeb");
+			if (style?.cellBackground) st.tableFillColor = style.cellBackground;
+			const fallbackFill = st.tableFillColor || "#dfefeb";
+			const next = style?.cellHasBackground === true ? "" : (el.shapeFillColor.dataset.mixed ? fallbackFill : el.shapeFillColor.value || fallbackFill);
 			return styleCells(item, { background: next });
 		}
 		if (target === el.shapeFillColor) {
-			return styleCells(item, { background: overrideValue ?? el.shapeFillColor.value });
+			const fillColor = overrideValue ?? el.shapeFillColor.value;
+			if (fillColor) st.tableFillColor = fillColor;
+			return styleCells(item, { background: fillColor });
 		}
 		if (target === el.shapeStroke) {
 			const on = style?.borderVisible !== true;

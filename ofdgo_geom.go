@@ -1247,58 +1247,56 @@ func strokePathConservativeBounds(path GeometryPath, options StrokeOptions) (Box
 	half := options.Width / 2
 	if len(path)%2 == 0 {
 		segmentsOnly := true
+		var minX, minY, maxX, maxY float64
+		endPad := 0.0
+		if options.Cap == "Round" || options.Cap == "Square" {
+			endPad = half
+		}
 		for i := 0; i < len(path); i += 2 {
 			if path[i].Verb != GeometryMove || path[i+1].Verb != GeometryLine {
 				segmentsOnly = false
 				break
 			}
-		}
-		if segmentsOnly {
-			var minX, minY, maxX, maxY float64
-			endPad := 0.0
-			if options.Cap == "Round" || options.Cap == "Square" {
-				endPad = half
+			p0, p1 := path[i].End, path[i+1].End
+			if !finite(p0.X) || !finite(p0.Y) || !finite(p1.X) || !finite(p1.Y) {
+				return Box{}, false
 			}
-			for i := 0; i < len(path); i += 2 {
-				p0, p1 := path[i].End, path[i+1].End
-				if !finite(p0.X) || !finite(p0.Y) || !finite(p1.X) || !finite(p1.Y) {
+			dx, dy := p1.X-p0.X, p1.Y-p0.Y
+			var sx0, sy0, sx1, sy1 float64
+			switch {
+			case dx == 0 && dy == 0:
+				sx0, sy0, sx1, sy1 = p0.X-endPad, p0.Y-endPad, p0.X+endPad, p0.Y+endPad
+			case dy == 0:
+				sx0, sx1 = min(p0.X, p1.X)-endPad, max(p0.X, p1.X)+endPad
+				sy0, sy1 = p0.Y-half, p0.Y+half
+			case dx == 0:
+				sx0, sx1 = p0.X-half, p0.X+half
+				sy0, sy1 = min(p0.Y, p1.Y)-endPad, max(p0.Y, p1.Y)+endPad
+			default:
+				length := math.Hypot(dx, dy)
+				if !finite(length) || length == 0 {
 					return Box{}, false
 				}
-				dx, dy := p1.X-p0.X, p1.Y-p0.Y
-				var sx0, sy0, sx1, sy1 float64
-				switch {
-				case dx == 0 && dy == 0:
-					sx0, sy0, sx1, sy1 = p0.X-endPad, p0.Y-endPad, p0.X+endPad, p0.Y+endPad
-				case dy == 0:
-					sx0, sx1 = min(p0.X, p1.X)-endPad, max(p0.X, p1.X)+endPad
-					sy0, sy1 = p0.Y-half, p0.Y+half
-				case dx == 0:
-					sx0, sx1 = p0.X-half, p0.X+half
-					sy0, sy1 = min(p0.Y, p1.Y)-endPad, max(p0.Y, p1.Y)+endPad
-				default:
-					length := math.Hypot(dx, dy)
-					if !finite(length) || length == 0 {
-						return Box{}, false
-					}
-					tx, ty := dx/length, dy/length
-					radX, radY := math.Abs(ty)*half, math.Abs(tx)*half
-					switch options.Cap {
-					case "Round":
-						radX, radY = half, half
-					case "Square":
-						radX += math.Abs(tx) * half
-						radY += math.Abs(ty) * half
-					}
-					sx0, sx1 = min(p0.X, p1.X)-radX, max(p0.X, p1.X)+radX
-					sy0, sy1 = min(p0.Y, p1.Y)-radY, max(p0.Y, p1.Y)+radY
+				tx, ty := dx/length, dy/length
+				radX, radY := math.Abs(ty)*half, math.Abs(tx)*half
+				switch options.Cap {
+				case "Round":
+					radX, radY = half, half
+				case "Square":
+					radX += math.Abs(tx) * half
+					radY += math.Abs(ty) * half
 				}
-				if i == 0 {
-					minX, minY, maxX, maxY = sx0, sy0, sx1, sy1
-				} else {
-					minX, minY = min(minX, sx0), min(minY, sy0)
-					maxX, maxY = max(maxX, sx1), max(maxY, sy1)
-				}
+				sx0, sx1 = min(p0.X, p1.X)-radX, max(p0.X, p1.X)+radX
+				sy0, sy1 = min(p0.Y, p1.Y)-radY, max(p0.Y, p1.Y)+radY
 			}
+			if i == 0 {
+				minX, minY, maxX, maxY = sx0, sy0, sx1, sy1
+			} else {
+				minX, minY = min(minX, sx0), min(minY, sy0)
+				maxX, maxY = max(maxX, sx1), max(maxY, sy1)
+			}
+		}
+		if segmentsOnly {
 			w, h := maxX-minX, maxY-minY
 			if !finite(minX) || !finite(minY) || !finite(w) || !finite(h) {
 				return Box{}, false
@@ -1325,6 +1323,10 @@ func strokePathConservativeBounds(path GeometryPath, options StrokeOptions) (Box
 		ml := options.MiterLimit
 		if ml <= 0 && !options.MiterLimitSet {
 			ml = defaultMiterLimit
+		} else if !finite(ml) {
+			return Box{}, false
+		} else if ml < 1 {
+			ml = max(defaultMiterLimit, 10.0)
 		}
 		if ml > factor {
 			factor = ml

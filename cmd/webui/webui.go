@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -188,7 +189,7 @@ func parseAcceptEncoding(header string) (br, gz bool) {
 		}
 		if _, val, ok := strings.Cut(strings.ToLower(params), "q="); ok {
 			val, _, _ = strings.Cut(val, ";")
-			if q, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err != nil || q <= 0 {
+			if q, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err != nil || math.IsNaN(q) || q <= 0 {
 				continue
 			}
 		}
