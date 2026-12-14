@@ -24,6 +24,13 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
+// rawTableBorderSide 表示浏览器传入的单边边框配置
+type rawTableBorderSide struct {
+	Style ofdgo.TableBorderStyle `json:"style"`
+	Width float64                `json:"width"`
+	Color string                 `json:"color"`
+}
+
 // parseBrowserRGB 将浏览器十六进制色值转换为OFD RGB分量字符串
 // 入参: value 浏览器十六进制颜色
 // 返回: string OFD RGB分量字符串, error 颜色格式错误
@@ -39,6 +46,24 @@ func parseBrowserRGB(value string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2]), nil
+}
+
+// parseRawTableBorderSide 将浏览器单边边框参数转换为核心引擎结构
+// 入参: raw 浏览器单边边框配置
+// 返回: *ofdgo.TableBorder 核心边框配置, error 颜色或参数错误
+func parseRawTableBorderSide(raw *rawTableBorderSide) (*ofdgo.TableBorder, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if raw.Style == ofdgo.TableBorderNone {
+		none := ofdgo.TableBorder{Style: ofdgo.TableBorderNone}
+		return &none, nil
+	}
+	bc, err := parseBrowserRGB(raw.Color)
+	if err != nil {
+		return nil, err
+	}
+	return &ofdgo.TableBorder{Style: raw.Style, Width: raw.Width, Color: bc}, nil
 }
 
 // tableSelectionResult 将表格编辑结果包装为选中当前表格的响应对象
@@ -550,7 +575,15 @@ func (e *businessEngine) styleTableCells(args []platformValue) (any, error) {
 		BorderStyle ofdgo.TableBorderStyle    `json:"borderStyle"`
 		BorderWidth float64                   `json:"borderWidth"`
 		BorderColor string                    `json:"borderColor"`
-		Padding     *ofdgo.TablePadding       `json:"padding"`
+		Borders     *struct {
+			Top    *rawTableBorderSide `json:"top"`
+			Right  *rawTableBorderSide `json:"right"`
+			Bottom *rawTableBorderSide `json:"bottom"`
+			Left   *rawTableBorderSide `json:"left"`
+			InnerH *rawTableBorderSide `json:"innerH"`
+			InnerV *rawTableBorderSide `json:"innerV"`
+		} `json:"borders"`
+		Padding *ofdgo.TablePadding `json:"padding"`
 	}
 	if err := json.Unmarshal([]byte(args[3].String()), &raw); err != nil {
 		return nil, err
@@ -577,6 +610,29 @@ func (e *businessEngine) styleTableCells(args []platformValue) (any, error) {
 			Width: raw.BorderWidth,
 			Color: bc,
 		}
+	}
+	if raw.Borders != nil {
+		var sides ofdgo.TableBorderSides
+		var err error
+		if sides.Top, err = parseRawTableBorderSide(raw.Borders.Top); err != nil {
+			return nil, err
+		}
+		if sides.Right, err = parseRawTableBorderSide(raw.Borders.Right); err != nil {
+			return nil, err
+		}
+		if sides.Bottom, err = parseRawTableBorderSide(raw.Borders.Bottom); err != nil {
+			return nil, err
+		}
+		if sides.Left, err = parseRawTableBorderSide(raw.Borders.Left); err != nil {
+			return nil, err
+		}
+		if sides.InnerH, err = parseRawTableBorderSide(raw.Borders.InnerH); err != nil {
+			return nil, err
+		}
+		if sides.InnerV, err = parseRawTableBorderSide(raw.Borders.InnerV); err != nil {
+			return nil, err
+		}
+		update.Borders = &sides
 	}
 	result, err := e.changeObjects(func() error {
 		return e.currentEditor.StyleTableCells(page, id, cellRange, update)

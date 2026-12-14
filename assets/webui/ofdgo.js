@@ -314,6 +314,15 @@ const el = {
 	tableStatus: document.querySelector("#tableStatus"),
 	tableCancel: document.querySelector("#tableCancel"),
 	tableSubmit: document.querySelector("#tableSubmit"),
+	tableBorderPanel: document.querySelector("#tableBorderPanel"),
+	tableBorderForm: document.querySelector("#tableBorderForm"),
+	tableBorderStyle: document.querySelector("#tableBorderStyle"),
+	tableBorderWidth: document.querySelector("#tableBorderWidth"),
+	tableBorderColor: document.querySelector("#tableBorderColor"),
+	tableBorderPreview: document.querySelector("#tableBorderPreview"),
+	tableBorderStatus: document.querySelector("#tableBorderStatus"),
+	tableBorderCancel: document.querySelector("#tableBorderCancel"),
+	tableBorderSubmit: document.querySelector("#tableBorderSubmit"),
 	eraseButton: document.querySelector("#eraseButton"),
 	eraseMode: document.querySelector("#eraseMode"),
 	shapeFill: document.querySelector("#shapeFill"),
@@ -8179,6 +8188,8 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 				el.paragraphStatus.textContent = err.message;
 			} else if (el.tablePanel.open) {
 				el.tableStatus.textContent = err.message;
+			} else if (el.tableBorderPanel.open) {
+				el.tableBorderStatus.textContent = err.message;
 			} else if (el.createPanel.open) {
 				el.createStatus.textContent = err.message;
 			} else if (el.importPanel.open) {

@@ -6629,6 +6629,108 @@ select:not([multiple]):not([size])::picker-icon {
 	background: var(--hover-fill);
 }
 
+.table-border-dialog {
+	width: min(352px, calc(100vw - 32px));
+}
+
+.table-border-presets {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 6px;
+}
+
+.table-border-row {
+	align-items: start;
+}
+
+.table-border-row > span {
+	padding-top: 6px;
+}
+
+.table-border-editor {
+	display: grid;
+	grid-template-columns: 112px minmax(0, 1fr);
+	gap: 10px;
+	align-items: center;
+}
+
+.table-border-preview {
+	width: 112px;
+	height: 112px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-control);
+	background: var(--control-fill);
+	display: block;
+}
+
+.table-border-marks {
+	fill: none;
+	stroke: var(--line-strong);
+	stroke-width: 1;
+}
+
+.table-border-placeholder {
+	fill: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.table-border-edge {
+	cursor: pointer;
+}
+
+.table-border-hover {
+	stroke: var(--accent);
+	stroke-width: 4;
+	stroke-linecap: round;
+	opacity: 0;
+	transition: opacity 0.14s ease;
+}
+
+.table-border-edge:hover .table-border-hover {
+	opacity: 0.24;
+}
+
+.table-border-line.is-mixed {
+	stroke: var(--line-strong);
+	stroke-width: 1.5;
+	stroke-dasharray: 4 3;
+	opacity: 0.85;
+}
+
+.table-border-line.is-none {
+	stroke: transparent;
+	stroke-width: 1.5;
+}
+
+.table-border-edge:hover .table-border-line.is-none {
+	stroke: var(--accent);
+	stroke-dasharray: 3 3;
+	opacity: 0.55;
+}
+
+.table-border-hit {
+	stroke: transparent;
+	stroke-width: 14;
+	stroke-linecap: butt;
+}
+
+.table-border-sides {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 6px;
+}
+
+.table-border-sides .button[data-pressed="true"]:not(:disabled) {
+	border-color: transparent;
+	background: var(--selected-fill);
+	color: var(--accent-strong);
+}
+
+.table-border-sides .button[data-pressed="mixed"]:not(:disabled) {
+	background: var(--accent-soft);
+	color: var(--accent-strong);
+	box-shadow: inset 0 -2px var(--accent);
+}
+
 .edit-object.edit-table,
 .edit-object.edit-table:hover,
 .edit-object.edit-table.selected,

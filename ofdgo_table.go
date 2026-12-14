@@ -165,6 +165,16 @@ type TableCellRange struct {
 	EndCol   int `json:"endCol"`
 }
 
+// TableBorderSides 选区各方位独立边框配置，nil表示保持该边不变
+type TableBorderSides struct {
+	Top    *TableBorder `json:"top,omitempty"`
+	Right  *TableBorder `json:"right,omitempty"`
+	Bottom *TableBorder `json:"bottom,omitempty"`
+	Left   *TableBorder `json:"left,omitempty"`
+	InnerH *TableBorder `json:"innerH,omitempty"`
+	InnerV *TableBorder `json:"innerV,omitempty"`
+}
+
 // TableCellStyleUpdate 单元格批量样式更新项，非nil字段生效
 type TableCellStyleUpdate struct {
 	Background  *string             `json:"background,omitempty"`
@@ -172,6 +182,7 @@ type TableCellStyleUpdate struct {
 	Padding     *TablePadding       `json:"padding,omitempty"`
 	Border      *TableBorder        `json:"border,omitempty"`
 	BorderScope TableBorderScope    `json:"borderScope,omitempty"`
+	Borders     *TableBorderSides   `json:"borders,omitempty"`
 }
 
 // TablePlacement 跨页续表在单页中的落地位置及覆盖行范围
@@ -950,6 +961,15 @@ func (t *Table) ApplyCellStyle(r TableCellRange, update TableCellStyleUpdate) er
 			return err
 		}
 	}
+	if update.Borders != nil {
+		for _, side := range []*TableBorder{update.Borders.Top, update.Borders.Right, update.Borders.Bottom, update.Borders.Left, update.Borders.InnerH, update.Borders.InnerV} {
+			if side != nil {
+				if err := validateTableBorder(*side); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	for rr := norm.StartRow; rr <= norm.EndRow; rr++ {
 		for cc := norm.StartCol; cc <= norm.EndCol; cc++ {
 			cell := &t.Cells[rr][cc]
@@ -986,6 +1006,9 @@ func (t *Table) ApplyCellStyle(r TableCellRange, update TableCellStyleUpdate) er
 				t.Style.Border = border
 			}
 		}
+	}
+	if update.Borders != nil {
+		t.applyBorderSides(norm, *update.Borders)
 	}
 	return nil
 }
@@ -1797,7 +1820,7 @@ func (t *Table) applyBorderScope(norm TableCellRange, scope TableBorderScope, bo
 				}
 			}
 		}
-		t.clearOuterAdjacentBorders(norm, true, true, true, true, none)
+		t.syncOuterAdjacentBorders(norm, &heavy, &heavy, &none, &none)
 		return
 	}
 	if scope == TableBorderScopeNone {
@@ -1865,60 +1888,133 @@ func (t *Table) applyBorderScope(norm TableCellRange, scope TableBorderScope, bo
 			}
 		}
 	}
-	if border.Style == TableBorderNone {
-		t.clearOuterAdjacentBorders(
-			norm,
-			scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeTop,
-			scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeBottom,
-			scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeLeft,
-			scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeRight,
-			none,
-		)
+	var adjTop, adjBottom, adjLeft, adjRight *TableBorder
+	if scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeTop {
+		adjTop = &border
 	}
+	if scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeBottom {
+		adjBottom = &border
+	}
+	if scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeLeft {
+		adjLeft = &border
+	}
+	if scope == TableBorderScopeNone || scope == TableBorderScopeAll || scope == TableBorderScopeOuter || scope == TableBorderScopeRight {
+		adjRight = &border
+	}
+	t.syncOuterAdjacentBorders(norm, adjTop, adjBottom, adjLeft, adjRight)
 }
 
-// clearOuterAdjacentBorders 清除完全落入选区范围的相邻单元格对侧共享边，避免误伤跨出边界的合并格
-// 入参: norm 规范化闭合选区, top/bottom/left/right 是否清除对应外侧, none 无边框值
-func (t *Table) clearOuterAdjacentBorders(norm TableCellRange, top, bottom, left, right bool, none TableBorder) {
-	if top && norm.StartRow > 0 {
+// applyBorderSides 按方位独立应用选区四边与内部分隔线边框，并同步相邻格对侧共享边
+// 入参: norm 规范化闭合选区, sides 各方位独立边框配置
+func (t *Table) applyBorderSides(norm TableCellRange, sides TableBorderSides) {
+	base := t.effectiveDefaultBorder()
+	resolve := func(side *TableBorder) *TableBorder {
+		if side == nil {
+			return nil
+		}
+		if side.Style == TableBorderNone {
+			none := TableBorder{Style: TableBorderNone}
+			return &none
+		}
+		merged := mergeTableBorder(base, *side)
+		if merged.Style == "" || merged.Style == TableBorderNone {
+			merged.Style = TableBorderSolid
+		}
+		if merged.Width <= 0 {
+			merged.Width = defaultTableBorderWidth
+		}
+		if merged.Color == "" {
+			merged.Color = defaultTableBorderColor
+		}
+		return &merged
+	}
+	top := resolve(sides.Top)
+	right := resolve(sides.Right)
+	bottom := resolve(sides.Bottom)
+	left := resolve(sides.Left)
+	innerH := resolve(sides.InnerH)
+	innerV := resolve(sides.InnerV)
+	setBorder := func(dst **TableBorder, b *TableBorder) {
+		if b == nil {
+			return
+		}
+		copied := *b
+		*dst = &copied
+	}
+	for r := norm.StartRow; r <= norm.EndRow; r++ {
+		for c := norm.StartCol; c <= norm.EndCol; c++ {
+			cell := &t.Cells[r][c]
+			if cell.Covered {
+				continue
+			}
+			rs, cs := cellSpan(*cell)
+			if r == norm.StartRow {
+				setBorder(&cell.Borders.Top, top)
+			} else {
+				setBorder(&cell.Borders.Top, innerH)
+			}
+			if r+rs-1 == norm.EndRow {
+				setBorder(&cell.Borders.Bottom, bottom)
+			} else {
+				setBorder(&cell.Borders.Bottom, innerH)
+			}
+			if c == norm.StartCol {
+				setBorder(&cell.Borders.Left, left)
+			} else {
+				setBorder(&cell.Borders.Left, innerV)
+			}
+			if c+cs-1 == norm.EndCol {
+				setBorder(&cell.Borders.Right, right)
+			} else {
+				setBorder(&cell.Borders.Right, innerV)
+			}
+		}
+	}
+	t.syncOuterAdjacentBorders(norm, top, bottom, left, right)
+}
+
+// syncOuterAdjacentBorders 将选区外缘显式边框同步覆盖至完全落入范围内的邻格对侧共享边
+// 入参: norm 规范化闭合选区, top/bottom/left/right 对应外侧需同步的边框值
+func (t *Table) syncOuterAdjacentBorders(norm TableCellRange, top, bottom, left, right *TableBorder) {
+	if top != nil && norm.StartRow > 0 {
 		for c := norm.StartCol; c <= norm.EndCol; c++ {
 			if or, oc, ok := t.Owner(norm.StartRow-1, c); ok {
 				_, cs := cellSpan(t.Cells[or][oc])
 				if oc >= norm.StartCol && oc+cs-1 <= norm.EndCol {
-					b := none
+					b := *top
 					t.Cells[or][oc].Borders.Bottom = &b
 				}
 			}
 		}
 	}
-	if bottom && norm.EndRow+1 < len(t.Rows) {
+	if bottom != nil && norm.EndRow+1 < len(t.Rows) {
 		for c := norm.StartCol; c <= norm.EndCol; c++ {
 			if or, oc, ok := t.Owner(norm.EndRow+1, c); ok {
 				_, cs := cellSpan(t.Cells[or][oc])
 				if oc >= norm.StartCol && oc+cs-1 <= norm.EndCol {
-					b := none
+					b := *bottom
 					t.Cells[or][oc].Borders.Top = &b
 				}
 			}
 		}
 	}
-	if left && norm.StartCol > 0 {
+	if left != nil && norm.StartCol > 0 {
 		for r := norm.StartRow; r <= norm.EndRow; r++ {
 			if or, oc, ok := t.Owner(r, norm.StartCol-1); ok {
 				rs, _ := cellSpan(t.Cells[or][oc])
 				if or >= norm.StartRow && or+rs-1 <= norm.EndRow {
-					b := none
+					b := *left
 					t.Cells[or][oc].Borders.Right = &b
 				}
 			}
 		}
 	}
-	if right && norm.EndCol+1 < len(t.Columns) {
+	if right != nil && norm.EndCol+1 < len(t.Columns) {
 		for r := norm.StartRow; r <= norm.EndRow; r++ {
 			if or, oc, ok := t.Owner(r, norm.EndCol+1); ok {
 				rs, _ := cellSpan(t.Cells[or][oc])
 				if or >= norm.StartRow && or+rs-1 <= norm.EndRow {
-					b := none
+					b := *right
 					t.Cells[or][oc].Borders.Left = &b
 				}
 			}

@@ -221,6 +221,9 @@
 						<option value="dotted">点线</option>
 						<option value="three-line">三线</option>
 					</optgroup>
+					<optgroup label="设置">
+						<option value="custom">自定</option>
+					</optgroup>
 				</select>
 				<select id="tableAlign">
 					<option value="" hidden>对齐</option>
@@ -516,6 +519,19 @@
 				<div class="form-row"><span>表头</span><label class="form-check"><input id="tableHeaderCheck" type="checkbox" checked>首行</label></div>
 				<div class="form-row"><label for="tablePresetSelect">样式</label><select id="tablePresetSelect"><option value="grid">网格</option><option value="three-line">三线</option><option value="zebra">斑马</option><option value="plain">无框</option></select></div>
 				<div class="form-actions"><div id="tableStatus" class="form-status"></div><button id="tableCancel" class="button" type="button">取消</button><button id="tableSubmit" class="button" type="submit">确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="tableBorderPanel" class="form-dialog table-border-dialog">
+			<form id="tableBorderForm" novalidate>
+				<h2 class="form-title">边框设置</h2>
+				<div class="form-row"><label for="tableBorderStyle">线型</label><select id="tableBorderStyle"><option value="solid">实线</option><option value="dashed">虚线</option><option value="dotted">点线</option><option value="none">无框</option></select></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="tableBorderWidth">线宽</label><div class="form-unit"><input id="tableBorderWidth" type="number" min="0.1" max="12" step="any" value="1" required><span>pt</span></div></div>
+					<div class="form-row"><label for="tableBorderColor">颜色</label><input id="tableBorderColor" class="color-input" type="color" value="#8b9aa2"></div>
+				</div>
+				<div class="form-row"><span>快捷</span><div class="table-border-presets"><button class="button" type="button" data-border-preset="all">全部</button><button class="button" type="button" data-border-preset="outer">外框</button><button class="button" type="button" data-border-preset="inner">内框</button><button class="button" type="button" data-border-preset="none">无框</button></div></div>
+				<div class="form-row table-border-row"><span>应用</span><div class="table-border-editor"><svg id="tableBorderPreview" class="table-border-preview" viewBox="0 0 120 120"></svg><div class="table-border-sides"><button class="button" type="button" data-border-side="top">上框</button><button class="button" type="button" data-border-side="bottom">下框</button><button class="button" type="button" data-border-side="left">左框</button><button class="button" type="button" data-border-side="right">右框</button><button class="button" type="button" data-border-side="innerH">内横</button><button class="button" type="button" data-border-side="innerV">内竖</button></div></div></div>
+				<div class="form-actions"><div id="tableBorderStatus" class="form-status"></div><button id="tableBorderCancel" class="button" type="button">取消</button><button id="tableBorderSubmit" class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
 		<dialog id="resourcePanel" class="form-dialog resource-dialog">

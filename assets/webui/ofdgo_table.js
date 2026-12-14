@@ -102,6 +102,7 @@ export function createTableController(deps) {
 		panelMode: "settings",
 		initialPreset: "grid",
 		initialHeader: true,
+		borderDraft: null,
 	};
 
 	function activeItem() {
@@ -1283,6 +1284,229 @@ export function createTableController(deps) {
 		return Boolean(saved);
 	}
 
+	const BORDER_SIDE_KEYS = ["top", "bottom", "left", "right", "innerH", "innerV"];
+	const BORDER_EDGE_COORDS = {
+		top: [18, 18, 102, 18],
+		bottom: [18, 102, 102, 102],
+		left: [18, 18, 18, 102],
+		right: [102, 18, 102, 102],
+		innerH: [18, 60, 102, 60],
+		innerV: [60, 18, 60, 102],
+	};
+
+	function sameBorderSpec(a, b) {
+		if (!a || !b) return false;
+		if (a.style === "none" && b.style === "none") return true;
+		return a.style === b.style
+			&& Math.abs((a.width || 0) - (b.width || 0)) < 0.02
+			&& String(a.color || "").toLowerCase() === String(b.color || "").toLowerCase();
+	}
+
+	function summarizeBorderList(list) {
+		if (!list.length) return { mixed: false, style: "none", width: 0, color: "" };
+		const first = list[0];
+		if (list.every(item => sameBorderSpec(item, first))) return { mixed: false, ...first };
+		return { mixed: true, style: "none", width: 0, color: "" };
+	}
+
+	function inspectRangeBorders(item) {
+		const norm = currentRange(item);
+		const cells = selectedCells(item);
+		const fallback = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
+		const buckets = { top: [], bottom: [], left: [], right: [], innerH: [], innerV: [] };
+		const normalizeSide = side => side?.visible
+			? { style: side.style || "solid", width: side.width || fallback.width || 0.352778, color: side.color || fallback.color || "#8b9aa2" }
+			: { style: "none", width: 0, color: "" };
+		for (const cell of cells) {
+			const sides = cellBorderSides(cell, fallback);
+			if (cell.row === norm.startRow) buckets.top.push(normalizeSide(sides.top));
+			else buckets.innerH.push(normalizeSide(sides.top));
+			if (cell.row + cell.rowSpan - 1 === norm.endRow) buckets.bottom.push(normalizeSide(sides.bottom));
+			else buckets.innerH.push(normalizeSide(sides.bottom));
+			if (cell.col === norm.startCol) buckets.left.push(normalizeSide(sides.left));
+			else buckets.innerV.push(normalizeSide(sides.left));
+			if (cell.col + cell.colSpan - 1 === norm.endCol) buckets.right.push(normalizeSide(sides.right));
+			else buckets.innerV.push(normalizeSide(sides.right));
+		}
+		const available = {
+			top: true,
+			bottom: true,
+			left: true,
+			right: true,
+			innerH: buckets.innerH.length > 0,
+			innerV: buckets.innerV.length > 0,
+		};
+		const sides = {};
+		for (const key of BORDER_SIDE_KEYS) sides[key] = summarizeBorderList(buckets[key]);
+		return { available, sides };
+	}
+
+	function currentBorderPen() {
+		const style = el.tableBorderStyle.value;
+		if (style === "none") return { style: "none", width: 0, color: "" };
+		if (!el.tableBorderWidth.checkValidity() || Number(el.tableBorderWidth.value) <= 0) {
+			el.tableBorderWidth.reportValidity();
+			return null;
+		}
+		const width = Math.max(0.1, pointsMillimeters(Number(el.tableBorderWidth.value), 0.352778));
+		return { style, width, color: el.tableBorderColor.value || "#8b9aa2" };
+	}
+
+	function syncBorderPenControls() {
+		const isNone = el.tableBorderStyle.value === "none";
+		el.tableBorderWidth.disabled = isNone;
+		el.tableBorderColor.disabled = isNone;
+	}
+
+	function renderBorderDialog() {
+		const draft = ctx.borderDraft;
+		if (!draft) return;
+		const svg = el.tableBorderPreview;
+		svg.replaceChildren();
+		const cornerMarks = [
+			"M 10 18 H 18 V 10",
+			"M 110 18 H 102 V 10",
+			"M 10 102 H 18 V 110",
+			"M 110 102 H 102 V 110",
+		];
+		if (draft.available.innerH) cornerMarks.push("M 11 60 H 16", "M 104 60 H 109");
+		if (draft.available.innerV) cornerMarks.push("M 60 11 V 16", "M 60 104 V 109");
+		const marks = document.createElementNS(SVG_NS, "path");
+		marks.setAttribute("class", "table-border-marks");
+		marks.setAttribute("d", cornerMarks.join(" "));
+		svg.append(marks);
+		const cols = draft.available.innerV ? [28, 70] : [30];
+		const rows = draft.available.innerH ? [35, 77] : [52];
+		const glyphW = draft.available.innerV ? 22 : 60;
+		for (const rx of cols) {
+			for (const ry of rows) {
+				const bar = document.createElementNS(SVG_NS, "rect");
+				bar.setAttribute("class", "table-border-placeholder");
+				bar.setAttribute("x", String(rx));
+				bar.setAttribute("y", String(ry));
+				bar.setAttribute("width", String(glyphW));
+				bar.setAttribute("height", "4");
+				bar.setAttribute("rx", "2");
+				svg.append(bar);
+				const bar2 = document.createElementNS(SVG_NS, "rect");
+				bar2.setAttribute("class", "table-border-placeholder");
+				bar2.setAttribute("x", String(rx));
+				bar2.setAttribute("y", String(ry + 10));
+				bar2.setAttribute("width", String(Math.round(glyphW * 0.68)));
+				bar2.setAttribute("height", "4");
+				bar2.setAttribute("rx", "2");
+				svg.append(bar2);
+			}
+		}
+		for (const side of BORDER_SIDE_KEYS) {
+			if (!draft.available[side]) continue;
+			const spec = draft.sides[side];
+			const [x1, y1, x2, y2] = BORDER_EDGE_COORDS[side];
+			const group = document.createElementNS(SVG_NS, "g");
+			group.setAttribute("class", "table-border-edge");
+			group.dataset.side = side;
+			const guide = document.createElementNS(SVG_NS, "line");
+			guide.setAttribute("class", "table-border-hover");
+			guide.setAttribute("x1", String(x1));
+			guide.setAttribute("y1", String(y1));
+			guide.setAttribute("x2", String(x2));
+			guide.setAttribute("y2", String(y2));
+			const line = document.createElementNS(SVG_NS, "line");
+			line.setAttribute("class", "table-border-line");
+			line.setAttribute("x1", String(x1));
+			line.setAttribute("y1", String(y1));
+			line.setAttribute("x2", String(x2));
+			line.setAttribute("y2", String(y2));
+			line.setAttribute("stroke-linecap", "square");
+			if (spec.mixed) {
+				line.classList.add("is-mixed");
+			} else if (spec.style === "none") {
+				line.classList.add("is-none");
+			} else {
+				const sw = Math.max(1.2, Math.min(7, (spec.width || 0.352778) * 3.6));
+				line.setAttribute("stroke", spec.color || "#8b9aa2");
+				line.setAttribute("stroke-width", String(sw));
+				if (spec.style === "dashed") line.setAttribute("stroke-dasharray", `${Math.max(4, sw * 2.8)} ${Math.max(3, sw * 1.8)}`);
+				else if (spec.style === "dotted") line.setAttribute("stroke-dasharray", `${Math.max(1.5, sw)} ${Math.max(2.5, sw * 1.6)}`);
+			}
+			const hit = document.createElementNS(SVG_NS, "line");
+			hit.setAttribute("class", "table-border-hit");
+			hit.setAttribute("x1", String(x1));
+			hit.setAttribute("y1", String(y1));
+			hit.setAttribute("x2", String(x2));
+			hit.setAttribute("y2", String(y2));
+			group.append(guide, line, hit);
+			group.addEventListener("click", () => toggleBorderSide(side));
+			svg.append(group);
+		}
+		for (const button of el.tableBorderForm.querySelectorAll("[data-border-side]")) {
+			const side = button.dataset.borderSide;
+			const avail = draft.available[side];
+			const spec = draft.sides[side];
+			button.disabled = !avail;
+			button.setAttribute("data-pressed", !avail ? "false" : spec.mixed ? "mixed" : spec.style !== "none" ? "true" : "false");
+		}
+		const innerPreset = el.tableBorderForm.querySelector('[data-border-preset="inner"]');
+		if (innerPreset) innerPreset.disabled = !draft.available.innerH && !draft.available.innerV;
+	}
+
+	function toggleBorderSide(side) {
+		const draft = ctx.borderDraft;
+		if (!draft || !draft.available[side]) return;
+		const pen = currentBorderPen();
+		if (!pen) return;
+		const cur = draft.sides[side];
+		if (pen.style === "none" || (!cur.mixed && sameBorderSpec(cur, pen))) {
+			draft.sides[side] = { mixed: false, style: "none", width: 0, color: "" };
+		} else {
+			draft.sides[side] = { mixed: false, ...pen };
+		}
+		draft.dirty[side] = true;
+		renderBorderDialog();
+	}
+
+	function applyBorderPresetInDialog(preset) {
+		const draft = ctx.borderDraft;
+		if (!draft) return;
+		const targets = preset === "outer"
+			? ["top", "bottom", "left", "right"]
+			: preset === "inner"
+				? ["innerH", "innerV"].filter(side => draft.available[side])
+				: BORDER_SIDE_KEYS.filter(side => draft.available[side]);
+		if (!targets.length) return;
+		const pen = preset === "none" ? { style: "none", width: 0, color: "" } : currentBorderPen();
+		if (!pen) return;
+		for (const side of targets) {
+			draft.sides[side] = { mixed: false, ...pen };
+			draft.dirty[side] = true;
+		}
+		renderBorderDialog();
+	}
+
+	function openBorderDialog() {
+		const item = activeItem();
+		if (!item?.table) return;
+		el.tableBorderStatus.textContent = "";
+		const inspected = inspectRangeBorders(item);
+		const fallback = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
+		const style = currentCellStyle(item);
+		const firstVisible = BORDER_SIDE_KEYS.map(key => inspected.sides[key]).find(spec => !spec.mixed && spec.style !== "none");
+		const initStyle = firstVisible?.style || (style?.borderStyle && style.borderStyle !== "none" ? style.borderStyle : ctx.borderStyle || "solid");
+		const initWidth = firstVisible?.width || style?.borderWidth || fallback.width || 0.352778;
+		const initColor = firstVisible?.color || style?.borderColor || fallback.color || "#8b9aa2";
+		el.tableBorderStyle.value = ["solid", "dashed", "dotted"].includes(initStyle) ? initStyle : "solid";
+		el.tableBorderWidth.value = String(displayPoints(initWidth));
+		el.tableBorderColor.value = initColor;
+		syncBorderPenControls();
+		ctx.borderDraft = {
+			available: inspected.available,
+			sides: inspected.sides,
+			dirty: {},
+		};
+		renderBorderDialog();
+		el.tableBorderPanel.showModal();
+	}
+
 	function openTableDialog(mode) {
 		ctx.panelMode = mode;
 		const item = activeItem();
@@ -1435,6 +1659,10 @@ export function createTableController(deps) {
 			if (!value) return;
 			const ready = await prepareTableCommand(true);
 			if (!ready) return;
+			if (value === "custom") {
+				openBorderDialog();
+				return;
+			}
 			const item = ready.item;
 			const style = currentCellStyle(item);
 			const fallbackBorder = item.table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
@@ -1453,6 +1681,39 @@ export function createTableController(deps) {
 			} else {
 				styleCells(item, { borderScope: value, borderStyle: ctx.borderStyle || "solid", borderWidth: Math.max(0.1, width), borderColor: color });
 			}
+		});
+		el.tableBorderStyle.addEventListener("change", syncBorderPenControls);
+		for (const button of el.tableBorderForm.querySelectorAll("[data-border-side]")) {
+			button.addEventListener("click", () => toggleBorderSide(button.dataset.borderSide));
+		}
+		for (const button of el.tableBorderForm.querySelectorAll("[data-border-preset]")) {
+			button.addEventListener("click", () => applyBorderPresetInDialog(button.dataset.borderPreset));
+		}
+		el.tableBorderCancel.addEventListener("click", () => el.tableBorderPanel.close());
+		el.tableBorderPanel.addEventListener("close", () => { ctx.borderDraft = null; });
+		el.tableBorderForm.addEventListener("submit", async event => {
+			event.preventDefault();
+			if (!getState().editing || document.body.hasAttribute("data-busy")) return;
+			const owner = getDocumentTab();
+			const item = activeItem();
+			const draft = ctx.borderDraft;
+			if (!item || !draft) {
+				getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
+				return;
+			}
+			const borders = {};
+			for (const side of BORDER_SIDE_KEYS) {
+				if (!draft.dirty[side] || !draft.available[side]) continue;
+				const spec = draft.sides[side];
+				borders[side] = spec.style === "none"
+					? { style: "none" }
+					: { style: spec.style, width: Math.max(0.1, spec.width), color: spec.color };
+			}
+			if (!Object.keys(borders).length) {
+				getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
+				return;
+			}
+			if (await styleCells(item, { borders })) getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
 		});
 		el.tableAlign.addEventListener("change", async () => {
 			const valign = el.tableAlign.value;
@@ -1579,6 +1840,6 @@ export function createTableController(deps) {
 		handleCopy,
 		handlePaste,
 		handleShapeStyle,
-		isDialogOpen: () => el.tablePanel.open || el.tableGridPopover.matches(":popover-open"),
+		isDialogOpen: () => el.tablePanel.open || el.tableBorderPanel.open || el.tableGridPopover.matches(":popover-open"),
 	};
 }
