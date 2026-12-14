@@ -2269,6 +2269,9 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	next.richTextTagKnown = false
 	next.richTextTagPath = ""
 	next.richTextTagIndex = -1
+	next.tableTagKnown = false
+	next.tableTagPath = ""
+	next.tableTagIndex = -1
 	for id, page := range next.pages {
 		if page.original == nil {
 			next.pages[id] = &editorSourcePage{ref: page.ref}

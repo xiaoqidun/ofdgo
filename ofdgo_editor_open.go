@@ -109,6 +109,9 @@ type editorSource struct {
 	richTextTagPath     string
 	richTextTagIndex    int
 	richTextTagKnown    bool
+	tableTagPath        string
+	tableTagIndex       int
+	tableTagKnown       bool
 	customTagCount      int
 	customTagCountReady bool
 	scanCache           *renderCache[editorSourceScanKey, editorScanValue]

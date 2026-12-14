@@ -38,17 +38,24 @@ func transformLineBox(box Box, matrix Matrix) Box {
 	return Box{X: x, Y: y, W: w, H: h}
 }
 
-// DeleteCompositeObjects 删除内部成员，保留容器、未选对象及其他实例，同步清理嵌套富文本标引，一次撤销恢复全部
+// DeleteCompositeObjects 删除内部成员，保留容器、未选对象及其他实例，同步清理嵌套富文本与表格标引，一次撤销恢复全部
 // 入参: page 页面索引, path 父复合路径, indexes 成员序号
 // 返回: error 错误信息
 func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int) error {
 	hasRich := e.source != nil && len(e.richTextMetadataIndex().entries) > 0
+	hasTable := e.source != nil && len(e.tableMetadataIndex().entries) > 0
+	hasMeta := hasRich || hasTable
 	var removed map[string]bool
+	var ancestorTables map[string]bool
+	if hasTable {
+		ancestorTables = make(map[string]bool)
+		e.collectTablePathAncestorIDs(page, path, ancestorTables)
+	}
 	apply := func(ed *Editor) error {
 		return ed.editCompositeObjects(page, path, indexes, func(_ *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
 			var skipRes map[string]bool
 			var visiting map[string]bool
-			if hasRich {
+			if hasMeta {
 				removed = make(map[string]bool)
 				visiting = make(map[string]bool)
 				skipRes = ed.pageActiveCompositeResources(page, map[string]bool{editorResourceID(path.ID): true})
@@ -68,16 +75,22 @@ func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int
 				}
 			}
 			for _, node := range nodes {
-				if hasRich {
+				if hasMeta {
 					ed.collectCompositeXMLIDs(node.node, removed, visiting, skipRes)
 				}
 				removeCompositeStates(node.owner.states, node.node)
 				node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
 			}
+			if len(nodes) > 0 && len(ancestorTables) > 0 {
+				if removed == nil {
+					removed = make(map[string]bool, len(ancestorTables))
+				}
+				maps.Copy(removed, ancestorTables)
+			}
 			return nil
 		})
 	}
-	if !hasRich {
+	if !hasMeta {
 		return apply(e)
 	}
 	return e.Transaction(func(e *Editor) error {
@@ -87,7 +100,11 @@ func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int
 		if len(removed) == 0 {
 			return nil
 		}
-		return e.cleanupCompositeRichTextMetadata(page, path, slices.Collect(maps.Keys(removed)))
+		ids := slices.Collect(maps.Keys(removed))
+		if err := e.cleanupCompositeRichTextMetadata(page, path, ids); err != nil {
+			return err
+		}
+		return e.cleanupCompositeTableMetadata(page, path, ids)
 	})
 }
 

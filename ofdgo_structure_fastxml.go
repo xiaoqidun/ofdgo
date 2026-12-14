@@ -33,6 +33,7 @@ const (
 	structureVerifyKnownResource structureVerifyMode = iota
 	structureVerifyTextTag
 	structureVerifyRichTextTag
+	structureVerifyTableTag
 	structureVerifyCanBind
 	structureVerifyRootMatch
 )
@@ -867,6 +868,21 @@ func verifyStructureFallback(ctx context.Context, data []byte, tag CustomTag, mo
 			}
 		}
 		return true, nil
+	case structureVerifyTableTag:
+		if root.Name != "Table" || root.Namespace != tableNamespace || len(root.Attributes) != 0 || strings.TrimSpace(root.Text) != "" {
+			return false, nil
+		}
+		for _, item := range root.Children {
+			if item.Name != "Entry" || item.Namespace != tableNamespace || len(item.Attributes) != 0 || !tableMetadataFontSafe(item.Text) {
+				return false, nil
+			}
+			for _, child := range item.Children {
+				if child.Name != "ObjectRef" || child.Namespace != tableNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
 	case structureVerifyCanBind:
 		return structureOfficial(tag, root.Namespace) || structureInvoiceReferences(root), nil
 	case structureVerifyRootMatch:
@@ -875,6 +891,9 @@ func verifyStructureFallback(ctx context.Context, data []byte, tag CustomTag, mo
 		}
 		if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace {
 			return root.Name == "RichText" && root.Namespace == richTextNamespace, nil
+		}
+		if tag.TypeID == tableTagType && tag.NameSpace == tableNamespace {
+			return root.Name == "Table" && root.Namespace == tableNamespace, nil
 		}
 		return false, nil
 	default:
@@ -1039,6 +1058,10 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 				if rootName != "RichText" || rootNS != richTextNamespace || rootAttrCount != 0 {
 					safe = false
 				}
+			case structureVerifyTableTag:
+				if rootName != "Table" || rootNS != tableNamespace || rootAttrCount != 0 {
+					safe = false
+				}
 			case structureVerifyCanBind:
 				if !official {
 					if rootNS == ofdNamespace2016 && rootName == "root" {
@@ -1053,6 +1076,8 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 					safe = rootName == "Text" && rootNS == textNamespace
 				} else if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace {
 					safe = rootName == "RichText" && rootNS == richTextNamespace
+				} else if tag.TypeID == tableTagType && tag.NameSpace == tableNamespace {
+					safe = rootName == "Table" && rootNS == tableNamespace
 				} else {
 					safe = false
 				}
@@ -1106,11 +1131,23 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 				} else {
 					safe = false
 				}
+			case structureVerifyTableTag:
+				if depth == 1 {
+					if local != "Entry" || space != tableNamespace || attrCount != 0 {
+						safe = false
+					}
+				} else if depth == 2 {
+					if stack[1].local != "Entry" || local != "ObjectRef" || space != tableNamespace || attrCount != 1 || !hasPageRef {
+						safe = false
+					}
+				} else {
+					safe = false
+				}
 			}
 		}
 		isObjRef := official && local == "ObjectRef"
 		invObjRef := checkInvoice && local == "ObjectRef" && (space == rootNS || space == ofdNamespace2016)
-		capture := isObjRef || invObjRef || mode == structureVerifyTextTag && depth == 0 || mode == structureVerifyRichTextTag && (depth == 0 || depth == 1 && local == "Entry")
+		capture := isObjRef || invObjRef || mode == structureVerifyTextTag && depth == 0 || mode == structureVerifyRichTextTag && (depth == 0 || depth == 1 && local == "Entry") || mode == structureVerifyTableTag && (depth == 0 || depth == 1 && local == "Entry")
 		frame := &stack[depth]
 		frame.fullName = fullName
 		frame.local = local
@@ -1130,7 +1167,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 		frame.useTextBuf = false
 		frame.invoiceObjRef = invObjRef
 		if capture {
-			if mode == structureVerifyRichTextTag && depth == 1 && local == "Entry" {
+			if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag) && depth == 1 && local == "Entry" {
 				s.entryBuf.Reset()
 			} else if isObjRef || invObjRef {
 				s.streamBuf.Reset()
@@ -1167,6 +1204,11 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 			return !rootNonWS, true, nil
 		}
 		return richTextMetadataFontSafe(s.rootTextString()), true, nil
+	case structureVerifyTableTag:
+		if !safe || rootNonWS {
+			return false, true, nil
+		}
+		return true, true, nil
 	case structureVerifyCanBind:
 		return structureOfficial(tag, rootNS) || checkInvoice && invoiceKnown && invoiceValid && invoiceRefs > 0, true, nil
 	case structureVerifyRootMatch:
@@ -1307,14 +1349,14 @@ func (s *structureXMLScanner) finishVerifyFrame(frame *structureVerifyFrame, dep
 			*invoiceValid = false
 		}
 	}
-	if mode == structureVerifyRichTextTag && depth == 2 && frame.local == "Entry" && *safe {
+	if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag) && depth == 2 && frame.local == "Entry" && *safe {
 		var entryText string
 		if frame.useTextBuf {
 			entryText = s.entryBuf.String()
 		} else if frame.hasText {
 			entryText = string(s.data[frame.textStart:frame.textEnd])
 		}
-		if !richTextMetadataFontSafe(entryText) {
+		if mode == structureVerifyRichTextTag && !richTextMetadataFontSafe(entryText) || mode == structureVerifyTableTag && !tableMetadataFontSafe(entryText) {
 			*safe = false
 		}
 	}
@@ -1427,7 +1469,7 @@ func (s *structureXMLScanner) appendVerifyText(frame *structureVerifyFrame, dept
 		}
 		return true
 	}
-	if depth == 1 && (mode == structureVerifyTextTag || mode == structureVerifyRichTextTag) {
+	if depth == 1 && (mode == structureVerifyTextTag || mode == structureVerifyRichTextTag || mode == structureVerifyTableTag) {
 		if !hasSpecial && !s.hasRootText && !s.useRootBuf {
 			s.rootTextFrom, s.rootTextTo, s.hasRootText = start, end, true
 			if nonWS {
@@ -1459,7 +1501,7 @@ func (s *structureXMLScanner) appendVerifyText(frame *structureVerifyFrame, dept
 		return true
 	}
 	target := &s.streamBuf
-	if mode == structureVerifyRichTextTag && depth == 2 && frame.local == "Entry" {
+	if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag) && depth == 2 && frame.local == "Entry" {
 		target = &s.entryBuf
 	}
 	if !frame.useTextBuf {

@@ -167,7 +167,7 @@ func (e *Editor) editorEraseRegion(points []Point) (GeometryPath, error) {
 	return geometry.Normalize(region, true)
 }
 
-// eraseCompositeObjects 按页面区域裁剪内部成员，全部成功后提交一次历史
+// eraseCompositeObjects 按页面区域裁剪内部成员，全部成功后提交一次历史并同步清理被删成员或受损表格标引
 // 入参: page 页面索引, path 父路径, indexes 成员序号, region 擦除区域
 // 返回: error 错误信息
 func (e *Editor) eraseCompositeObjects(page int, path ObjectPath, indexes []int, region GeometryPath) error {
@@ -175,50 +175,110 @@ func (e *Editor) eraseCompositeObjects(page int, path ObjectPath, indexes []int,
 	if err != nil {
 		return err
 	}
-	return e.editCompositeObjects(page, path, indexes, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
-		for i, node := range nodes {
-			box := members[i].Bounds
-			if box.W <= 0 || box.H <= 0 {
-				continue
+	hasRich := e.source != nil && len(e.richTextMetadataIndex().entries) > 0
+	hasTable := e.source != nil && len(e.tableMetadataIndex().entries) > 0
+	hasMeta := hasRich || hasTable
+	var removed map[string]bool
+	var ancestorTables map[string]bool
+	if hasTable {
+		ancestorTables = make(map[string]bool)
+		e.collectTablePathAncestorIDs(page, path, ancestorTables)
+	}
+	apply := func(ed *Editor) error {
+		return ed.editCompositeObjects(page, path, indexes, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
+			var deleted []*editorCompositeNode
+			modified := false
+			for i, node := range nodes {
+				box := members[i].Bounds
+				if box.W <= 0 || box.H <= 0 {
+					continue
+				}
+				bounds := geometryRectangle(box)
+				intersection, err := geometry.Combine(bounds, region, GeometryIntersect)
+				if err != nil {
+					return err
+				}
+				if len(intersection) == 0 {
+					continue
+				}
+				remainder, err := geometry.Combine(bounds, region, GeometrySubtract)
+				if err != nil {
+					return err
+				}
+				if len(remainder) == 0 {
+					deleted = append(deleted, node)
+					modified = true
+					node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
+					continue
+				}
+				if !members[i].Capabilities.Arrange {
+					return fmt.Errorf("composite member cannot be erased")
+				}
+				clips := *editorObjectClips(&node.object)
+				inverse, ok := node.matrix(clips.usesObjectMatrix()).Invert()
+				if !ok {
+					return fmt.Errorf("composite clip transform is not invertible")
+				}
+				outer := geometryRectangle(Box{X: box.X - 1, Y: box.Y - 1, W: box.W + 2, H: box.H + 2})
+				remainder, err = geometry.Combine(outer, region, GeometrySubtract)
+				if err != nil {
+					return err
+				}
+				shape, err := geometryClipPath(remainder)
+				if err != nil {
+					return err
+				}
+				if err := appendCompositeClip(node, shape, inverse, false); err != nil {
+					return err
+				}
+				modified = true
 			}
-			bounds := geometryRectangle(box)
-			intersection, err := geometry.Combine(bounds, region, GeometryIntersect)
-			if err != nil {
-				return err
+			if hasMeta && len(deleted) > 0 {
+				removed = make(map[string]bool)
+				visiting := make(map[string]bool)
+				skipRes := ed.pageActiveCompositeResources(page, map[string]bool{editorResourceID(path.ID): true})
+				if skipRes == nil {
+					skipRes = make(map[string]bool)
+				}
+				selected := make(map[*editorCompositeNode]bool, len(deleted))
+				for _, node := range deleted {
+					selected[node] = true
+				}
+				if deleted[0].owner != nil {
+					for _, sibling := range deleted[0].owner.children {
+						if !selected[sibling] {
+							ed.collectActiveCompositeResourcesFromXML(sibling.node, skipRes, make(map[string]bool))
+						}
+					}
+				}
+				for _, node := range deleted {
+					ed.collectCompositeXMLIDs(node.node, removed, visiting, skipRes)
+				}
 			}
-			if len(intersection) == 0 {
-				continue
+			if modified && len(ancestorTables) > 0 {
+				if removed == nil {
+					removed = make(map[string]bool, len(ancestorTables))
+				}
+				maps.Copy(removed, ancestorTables)
 			}
-			remainder, err := geometry.Combine(bounds, region, GeometrySubtract)
-			if err != nil {
-				return err
-			}
-			if len(remainder) == 0 {
-				node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
-				continue
-			}
-			if !members[i].Capabilities.Arrange {
-				return fmt.Errorf("composite member cannot be erased")
-			}
-			clips := *editorObjectClips(&node.object)
-			inverse, ok := node.matrix(clips.usesObjectMatrix()).Invert()
-			if !ok {
-				return fmt.Errorf("composite clip transform is not invertible")
-			}
-			outer := geometryRectangle(Box{X: box.X - 1, Y: box.Y - 1, W: box.W + 2, H: box.H + 2})
-			remainder, err = geometry.Combine(outer, region, GeometrySubtract)
-			if err != nil {
-				return err
-			}
-			shape, err := geometryClipPath(remainder)
-			if err != nil {
-				return err
-			}
-			if err := appendCompositeClip(node, shape, inverse, false); err != nil {
-				return err
-			}
+			return nil
+		})
+	}
+	if !hasMeta {
+		return apply(e)
+	}
+	return e.Transaction(func(e *Editor) error {
+		if err := apply(e); err != nil {
+			return err
 		}
-		return nil
+		if len(removed) == 0 {
+			return nil
+		}
+		ids := slices.Collect(maps.Keys(removed))
+		if err := e.cleanupCompositeRichTextMetadata(page, path, ids); err != nil {
+			return err
+		}
+		return e.cleanupCompositeTableMetadata(page, path, ids)
 	})
 }
 
@@ -1663,7 +1723,7 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, selfID string, b
 		if len(path.Children) == 0 {
 			return true, true, e.DeleteObject(page, path.ID)
 		}
-		if e.source != nil && len(e.richTextMetadataIndex().entries) > 0 {
+		if e.source != nil && (len(e.richTextMetadataIndex().entries) > 0 || len(e.tableMetadataIndex().entries) > 0) {
 			removed := make(map[string]bool)
 			if key := editorResourceID(selfID); key != "" {
 				removed[key] = true

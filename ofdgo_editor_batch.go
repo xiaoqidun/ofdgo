@@ -285,19 +285,24 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 		if err != nil {
 			return err
 		}
+		defer e.bindPageIndex(page)()
+		var tableItems []tableMetadataItem
 		for i := range objects {
 			if meta, ok := metadata[i]; ok {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				object, err := e.Object(page, ids[i])
+				layer, idx, err := e.findObject(page, ids[i])
 				if err != nil {
 					return err
 				}
-				if err := e.putRichTextSnapshot(page, object, meta); err != nil {
+				if err := e.putRichTextSnapshotInto(page, layer.Objects[idx], meta, &tableItems); err != nil {
 					return err
 				}
 			}
+		}
+		if err := e.putTableMetadataBatch(ctx, page, tableItems); err != nil {
+			return err
 		}
 		return ctx.Err()
 	})
@@ -1233,8 +1238,9 @@ func (e *Editor) expandRichTextObjectIDs(page int, ids []string) []string {
 	if e.source == nil || len(ids) == 0 {
 		return nil
 	}
-	index := e.richTextMetadataIndex()
-	if len(index.entries) == 0 {
+	richIndex := e.richTextMetadataIndex()
+	tableIndex := e.tableMetadataIndex()
+	if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 {
 		return nil
 	}
 	defer e.bindPageIndex(page)()
@@ -1311,9 +1317,9 @@ func (e *Editor) expandRichTextObjectIDs(page int, ids []string) []string {
 	return slices.Collect(maps.Keys(collected))
 }
 
-// hasRichTextMetadata 判断指定页面的图元列表及其嵌套复合对象是否关联富文本标引
+// hasRichTextMetadata 判断指定页面的图元列表及其嵌套复合对象是否关联富文本或表格标引
 // 入参: page 页面索引, ids 图元标识列表
-// 返回: bool 是否存在富文本标引
+// 返回: bool 是否存在富文本或表格标引
 func (e *Editor) hasRichTextMetadata(page int, ids []string) bool {
 	if e.source == nil {
 		return false
@@ -1323,16 +1329,21 @@ func (e *Editor) hasRichTextMetadata(page int, ids []string) bool {
 		return false
 	}
 	pageKey := editorResourceID(e.pages[page].ID)
-	index := e.richTextMetadataIndex()
+	richIndex := e.richTextMetadataIndex()
+	tableIndex := e.tableMetadataIndex()
 	for _, key := range expanded {
-		if _, ok := index.entries[pageKey+"/"+key]; ok {
+		refKey := pageKey + "/" + key
+		if _, ok := richIndex.entries[refKey]; ok {
+			return true
+		}
+		if _, ok := tableIndex.entries[refKey]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-// cleanupRichTextMetadata 级联清理被销毁、脱敏或解组图元及其嵌套子对象关联的富文本标引
+// cleanupRichTextMetadata 级联清理被销毁、脱敏或解组图元及其嵌套子对象关联的富文本与表格标引
 // 入参: page 页面索引, ids 受影响的图元标识列表
 // 返回: error 标引编辑或删除错误
 func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
@@ -1344,12 +1355,17 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 		return nil
 	}
 	pageKey := editorResourceID(e.pages[page].ID)
-	index := e.richTextMetadataIndex()
-	removed := make(map[string]bool, len(expanded))
+	richIndex := e.richTextMetadataIndex()
+	tableIndex := e.tableMetadataIndex()
+	baseRemoved := make(map[string]bool, len(expanded))
 	entries := make(map[int]bool)
 	for _, objKey := range expanded {
-		removed[objKey] = true
-		if entry, ok := index.entries[pageKey+"/"+objKey]; ok {
+		baseRemoved[objKey] = true
+		refKey := pageKey + "/" + objKey
+		if entry, ok := richIndex.entries[refKey]; ok {
+			entries[entry.index] = true
+		}
+		if entry, ok := tableIndex.entries[refKey]; ok {
 			entries[entry.index] = true
 		}
 	}
@@ -1357,21 +1373,6 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 		return nil
 	}
 	ctx := context.Background()
-	links, err := structureRemapLinks(ctx, e.structureRemaps[pageKey])
-	if err != nil {
-		return err
-	}
-	queue := slices.Collect(maps.Keys(removed))
-	for len(queue) != 0 {
-		cur := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		for _, target := range links[cur] {
-			if !removed[target] {
-				removed[target] = true
-				queue = append(queue, target)
-			}
-		}
-	}
 	order := slices.Sorted(maps.Keys(entries))
 	for _, tagIdx := range slices.Backward(order) {
 		tags, tagErr := e.source.reader.CustomTagsContext(ctx)
@@ -1380,6 +1381,29 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 		}
 		if tagIdx < 0 || tagIdx >= len(tags) {
 			continue
+		}
+		var remaps []map[string]string
+		if pageRemaps := e.structureRemaps[pageKey]; len(pageRemaps) > 0 {
+			start := e.source.structureStarts[tagIdx][pageKey]
+			if start < len(pageRemaps) {
+				remaps = pageRemaps[start:]
+			}
+		}
+		links, err := structureRemapLinks(ctx, remaps)
+		if err != nil {
+			return err
+		}
+		removed := maps.Clone(baseRemoved)
+		queue := slices.Collect(maps.Keys(removed))
+		for len(queue) != 0 {
+			cur := queue[len(queue)-1]
+			queue = queue[:len(queue)-1]
+			for _, target := range links[cur] {
+				if !removed[target] {
+					removed[target] = true
+					queue = append(queue, target)
+				}
+			}
 		}
 		tag := tags[tagIdx]
 		name := e.source.reader.ResPath(tag.FileLoc)
@@ -1415,27 +1439,24 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 		if bytes.Equal(data, updated) {
 			continue
 		}
+		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
+		defaultFile := "Tags/RichText.xml"
+		if isTable {
+			defaultFile = "Tags/Table.xml"
+		}
 		parts := make(map[string][]byte)
-		for i, other := range tags {
-			if i != tagIdx && e.source.reader.ResPath(other.FileLoc) == name {
-				indexName, indexData, _, idxEntries, idxErr := editorStructureIndexContext(ctx, e.source, nil)
-				if idxErr != nil {
-					return idxErr
-				}
-				name = packageAvailableName(e.source.reader, parts, e.packageName("Tags/RichText.xml"))
-				loc := idxEntries[tagIdx].child("FileLoc")
-				if loc == nil {
-					return fmt.Errorf("custom tag requires FileLoc")
-				}
-				var value bytes.Buffer
-				_ = xml.EscapeText(&value, []byte("/"+name))
-				parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-				break
-			}
+		name, err = e.isolateSharedTagFile(ctx, tags, tagIdx, name, defaultFile, parts)
+		if err != nil {
+			return err
 		}
 		parts[name] = updated
 		if err := e.commitAnnotationPartsContext(ctx, e.source, parts); err != nil {
 			return err
+		}
+		if isTable {
+			e.updateTableTagCache(ctx, name, tagIdx)
+		} else if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace {
+			e.updateRichTextTagCache(ctx, name, tagIdx)
 		}
 		e.invalidateCustomTagsCache()
 	}

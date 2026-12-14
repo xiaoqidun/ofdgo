@@ -2120,7 +2120,7 @@ func (x *ofdXML) referenceStart(localName string, attrs ofdAttrs) {
 		x.references = nil
 		return
 	}
-	if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text") {
+	if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table") {
 		s.safe = false
 		x.references = nil
 		return
@@ -2160,7 +2160,7 @@ func (x *ofdXML) referenceStart(localName string, attrs ofdAttrs) {
 			}
 		}
 		tag := CustomTag{TypeID: kind, NameSpace: namespace}
-		internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace
+		internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace
 		if !internalFontSafe && !isKnownResourceSafeTagMeta(tag) {
 			s.safe = false
 			x.references = nil

@@ -118,6 +118,7 @@ type Editor struct {
 	pendingFonts        map[string]bool
 	objectIndices       map[string]*editorObjectIndex
 	richIndex           *richTextIndex
+	tableIndex          *tableIndex
 	pageScope           []*parsedRes
 	nameCache           *editorNameCache
 	ownedReader         *Reader
@@ -553,6 +554,7 @@ func (e *Editor) Close() error {
 	e.validatedPaths = nil
 	e.nameCache = nil
 	e.richIndex = nil
+	e.tableIndex = nil
 	e.history = nil
 	e.historyIndex = 0
 	e.source = nil

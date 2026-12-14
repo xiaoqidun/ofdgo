@@ -5,19 +5,20 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<meta name="theme-color" content="#fafbfc">
 	<title>OFDGo WebUI - OFD编辑器</title>
-	<link rel="manifest" href="./ofdgo.json">
 	<link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48 64x64 128x128 256x256" href="./ofdgo.ico">
 	<link rel="icon" type="image/svg+xml" href="./ofdgo.svg">
+	<link rel="manifest" href="./ofdgo.json">
 	<script src="./ofdgo_theme.js"></script>
 	<link rel="stylesheet" href="./ofdgo.css">
-	<link rel="preload" href="./ofdgo.wasm" as="fetch" crossorigin>
 	<link rel="modulepreload" href="./ofdgo.js">
 	<link rel="modulepreload" href="./ofdgo_edit.js">
 	<link rel="modulepreload" href="./ofdgo_font.js">
 	<link rel="modulepreload" href="./ofdgo_host.js">
 	<link rel="modulepreload" href="./ofdgo_print.js">
+	<link rel="modulepreload" href="./ofdgo_table.js">
 	<link rel="modulepreload" href="./ofdgo_util.js">
 	<link rel="modulepreload" href="./ofdgo_view.js">
+	<link rel="preload" href="./ofdgo.wasm" as="fetch" crossorigin>
 </head>
 <body>
 	<div class="app">
@@ -122,14 +123,19 @@
 			</div>
 			<div class="editor-group">
 				<button id="insertTextButton" class="button" type="button" data-pressed="false">文字</button>
+				<button id="insertTableButton" class="button" type="button" data-pressed="false">表格</button>
 				<button id="insertImageButton" class="button" type="button">图片</button>
+				<div class="tool-split"><button id="shapeButton" class="button" type="button" data-pressed="false">形状</button><select id="shapeTool"><option value="" hidden>形状</option><option value="rectangle">矩形</option><option value="ellipse">椭圆</option></select></div>
 				<button id="drawLineButton" class="button" type="button" data-pressed="false">直线</button>
-				<button id="drawRectangleButton" class="button" type="button" data-pressed="false">矩形</button>
-				<button id="drawEllipseButton" class="button" type="button" data-pressed="false">椭圆</button>
 				<div class="tool-split"><button id="arrowButton" class="button" type="button" data-pressed="false">箭头</button><select id="arrowTool"><option value="" hidden>箭头</option><option value="arrow">单向</option><option value="double-arrow">双向</option><option value="line">直线</option></select></div>
 				<div class="tool-split"><button id="penButton" class="button" type="button" data-pressed="false">画笔</button><select id="penTool"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select></div>
 				<select id="annotationTool"><option value="" hidden>注解</option><optgroup label="新增"><option value="note">批注</option><option value="highlight">高亮</option><option value="stamp">印章</option><option value="seal">制章</option><option value="watermark">水印</option><option value="link">链接</option></optgroup><optgroup label="操作"><option value="objects">选取</option><option value="details">说明</option><option value="replace">替换</option></optgroup></select>
 				<span>插入</span>
+			</div>
+			<div id="tableGridPopover" class="table-grid-popover" popover="manual">
+				<div class="table-grid-header"><span>表格</span><strong id="tableGridSize"></strong></div>
+				<div id="tableGridMatrix" class="table-grid-matrix"></div>
+				<div class="table-grid-footer"><button id="tableGridCustom" class="button" type="button">自定</button></div>
 			</div>
 			<div class="editor-group">
 				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" tabindex="-1" disabled></button></div><div class="size-picker"><input id="textSize" type="text" autocomplete="off" spellcheck="false" disabled><button id="textSizeToggle" type="button" tabindex="-1" disabled></button></div></div>
@@ -161,12 +167,12 @@
 				<button id="paragraphButton" class="editor-group-action" type="button" disabled>段落</button>
 			</div>
 			<div class="editor-group">
-				<div class="shape-paint"><button id="shapeFill" class="button" type="button" data-pressed="false"><span>填充</span></button><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb"></div>
-				<div class="shape-paint"><button id="shapeStroke" class="button" type="button" data-pressed="true"><span>描边</span></button><input id="shapeStrokeColor" class="color-input" type="color" value="#000000"></div>
+				<div class="shape-paint"><button id="shapeFill" class="button" type="button" data-pressed="false"><span id="shapeFillLabel">填充</span></button><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb"></div>
+				<div class="shape-paint"><button id="shapeStroke" class="button" type="button" data-pressed="true"><span id="shapeStrokeLabel">描边</span></button><input id="shapeStrokeColor" class="color-input" type="color" value="#000000"></div>
 				<label class="editor-field"><span>线宽</span><span class="editor-number"><input id="shapeWidth" type="number" value="1" min="0" step="any" required><span>pt</span></span></label>
-				<span>图形</span>
+				<span id="shapeGroupTitle">图形</span>
 			</div>
-			<div class="editor-group editor-image">
+			<div id="editorImageGroup" class="editor-group editor-image">
 				<select id="imageFit" disabled>
 					<option value="" hidden>缩放</option>
 					<option value="contain">适应</option>
@@ -176,6 +182,53 @@
 				<button id="cropImageButton" class="button" type="button" data-pressed="false" disabled>裁剪</button>
 				<button id="resetCropButton" class="button" type="button" disabled>还原</button>
 				<span>图片</span>
+			</div>
+			<div id="editorTableGroup" class="editor-group editor-table" hidden>
+				<select id="tableRowCol">
+					<option value="" hidden>行列</option>
+					<optgroup label="插入">
+						<option value="row-above">上行</option>
+						<option value="row-below">下行</option>
+						<option value="col-left">左列</option>
+						<option value="col-right">右列</option>
+					</optgroup>
+					<optgroup label="删除">
+						<option value="del-row">删行</option>
+						<option value="del-col">删列</option>
+						<option value="del-table">删表</option>
+					</optgroup>
+					<optgroup label="均分">
+						<option value="dist-rows">行高</option>
+						<option value="dist-cols">列宽</option>
+					</optgroup>
+				</select>
+				<button id="tableMergeButton" class="button" type="button" disabled>合并</button>
+				<select id="tableBorder">
+					<option value="" hidden>边框</option>
+					<optgroup label="范围">
+						<option value="all">全部</option>
+						<option value="outer">外框</option>
+						<option value="inner">内框</option>
+						<option value="top">上框</option>
+						<option value="bottom">下框</option>
+						<option value="left">左框</option>
+						<option value="right">右框</option>
+						<option value="none">无框</option>
+					</optgroup>
+					<optgroup label="线型">
+						<option value="solid">实线</option>
+						<option value="dashed">虚线</option>
+						<option value="dotted">点线</option>
+						<option value="three-line">三线</option>
+					</optgroup>
+				</select>
+				<select id="tableAlign">
+					<option value="" hidden>对齐</option>
+					<option value="top">顶齐</option>
+					<option value="middle">居中</option>
+					<option value="bottom">底齐</option>
+				</select>
+				<button id="tableSettingsButton" class="editor-group-action" type="button">表格</button>
 			</div>
 			<div class="editor-group editor-transform">
 				<select id="objectRotate" class="order-select" disabled>
@@ -446,6 +499,23 @@
 					<div class="form-row"><label for="rightIndent">右侧</label><div class="form-unit"><input id="rightIndent" type="number" step="any" required><span>mm</span></div></div>
 				</div>
 				<div class="form-actions"><div id="paragraphStatus" class="form-status"></div><button id="paragraphCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="tablePanel" class="form-dialog">
+			<form id="tableForm">
+				<h2 id="tablePanelTitle" class="form-title">表格设置</h2>
+				<div class="form-pair">
+					<div class="form-row"><label for="tableRowsInput">行数</label><input id="tableRowsInput" type="number" min="1" max="50" step="1" value="3" required autofocus></div>
+					<div class="form-row"><label for="tableColsInput">列数</label><input id="tableColsInput" type="number" min="1" max="20" step="1" value="4" required></div>
+				</div>
+				<div class="form-row"><label for="tableHeightMode">行高</label><select id="tableHeightMode"><option value="auto">自动</option><option value="fixed">固定</option></select></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="tablePadV">纵距</label><div class="form-unit"><input id="tablePadV" type="number" min="0" max="20" step="any" value="1.8" required><span>mm</span></div></div>
+					<div class="form-row"><label for="tablePadH">横距</label><div class="form-unit"><input id="tablePadH" type="number" min="0" max="20" step="any" value="2.4" required><span>mm</span></div></div>
+				</div>
+				<div class="form-row"><span>表头</span><label class="form-check"><input id="tableHeaderCheck" type="checkbox" checked>首行</label></div>
+				<div class="form-row"><label for="tablePresetSelect">样式</label><select id="tablePresetSelect"><option value="grid">网格</option><option value="three-line">三线</option><option value="zebra">斑马</option><option value="plain">无框</option></select></div>
+				<div class="form-actions"><div id="tableStatus" class="form-status"></div><button id="tableCancel" class="button" type="button">取消</button><button id="tableSubmit" class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
 		<dialog id="resourcePanel" class="form-dialog resource-dialog">

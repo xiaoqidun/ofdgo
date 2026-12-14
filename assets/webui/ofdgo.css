@@ -242,7 +242,7 @@
 	--control-fill: color-mix(in srgb, var(--input) 75%, transparent);
 }
 
-:root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .progress-panel) {
+:root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .progress-panel) {
 	backdrop-filter: blur(16px);
 }
 
@@ -515,6 +515,22 @@ a:focus-visible {
 
 .editor-image {
 	grid-template-columns: repeat(2, var(--editor-control-width));
+}
+
+.editor-image[hidden],
+.editor-table[hidden] {
+	display: none;
+}
+
+.editor-table {
+	grid-template-columns: repeat(2, var(--editor-control-width));
+	background: color-mix(in srgb, var(--selected-fill) 42%, transparent);
+	border-right-color: color-mix(in srgb, var(--accent) 26%, var(--line));
+}
+
+.editor-table .editor-group-action {
+	color: var(--accent-strong);
+	font-weight: 600;
 }
 
 .editor-actions {
@@ -4229,7 +4245,11 @@ button.outline-link:hover {
 		animation: none;
 	}
 
-	.progress-bar {
+	.progress-bar,
+	.edit-table-col-sel,
+	.edit-table-row-sel,
+	.edit-table-plus-pin,
+	.edit-table-plus-guide {
 		transition: none;
 	}
 }
@@ -6543,4 +6563,303 @@ select:not([multiple]):not([size])::picker-icon {
 
 .stamp-footer button[type="submit"]:not(:disabled):active {
 	background-image: linear-gradient(var(--pressed-overlay), var(--pressed-overlay));
+}
+
+.table-grid-popover {
+	position: fixed;
+	inset: auto;
+	margin: 0;
+	padding: 8px;
+	border: 1px solid var(--popup-line);
+	border-radius: 6px;
+	background: var(--popup-fill);
+	color: var(--text);
+	box-shadow: var(--shadow-flyout);
+	font-size: 12.5px;
+}
+
+.table-grid-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	margin: 0 2px 6px;
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+
+.table-grid-header strong {
+	color: var(--accent-strong);
+	font-weight: 600;
+}
+
+.table-grid-matrix {
+	display: grid;
+	grid-template-columns: repeat(8, 18px);
+	grid-template-rows: repeat(6, 18px);
+	gap: 3px;
+}
+
+.table-grid-cell {
+	width: 18px;
+	height: 18px;
+	border: 1px solid var(--line-strong);
+	border-radius: 2px;
+	background: var(--control-fill);
+	cursor: pointer;
+}
+
+.table-grid-cell.is-active {
+	border-color: var(--accent);
+	background: var(--selected-fill);
+}
+
+.table-grid-footer {
+	margin-top: 6px;
+	padding-top: 6px;
+	border-top: 1px solid var(--line);
+}
+
+.table-grid-footer .button {
+	width: 100%;
+	height: 26px;
+	border-color: transparent;
+	background: transparent;
+}
+
+.table-grid-footer .button:hover {
+	background: var(--hover-fill);
+}
+
+.edit-object.edit-table,
+.edit-object.edit-table:hover,
+.edit-object.edit-table.selected,
+.edit-object.edit-table.erasing {
+	outline: none;
+	background: transparent;
+}
+
+.edit-table-frame {
+	position: absolute;
+	left: 0;
+	top: 0;
+	transform-origin: 0 0;
+	pointer-events: none;
+	display: none;
+}
+
+.edit-object.edit-table:hover > .edit-table-frame {
+	display: block;
+	outline: calc(1px / (var(--surface-scale) * var(--table-scale, 1))) dashed var(--accent);
+}
+
+.edit-object.edit-table.selected > .edit-table-frame {
+	display: block;
+	outline: calc(1px / (var(--surface-scale) * var(--table-scale, 1))) solid var(--accent);
+}
+
+.edit-object.edit-table.erasing > .edit-table-frame {
+	display: block;
+	outline: calc(1px / (var(--surface-scale) * var(--table-scale, 1))) dashed var(--accent);
+	background: var(--accent-soft);
+}
+
+.edit-object.edit-table > .edit-handle {
+	z-index: 7;
+}
+
+.edit-object.edit-table.edit-table-editing > .edit-table-overlay {
+	display: none;
+}
+
+.edit-table-overlay {
+	--table-ui-scale: calc(var(--surface-scale) * var(--table-scale, 1));
+	position: absolute;
+	left: 0;
+	top: 0;
+	transform-origin: 0 0;
+	pointer-events: none;
+	z-index: 4;
+}
+
+.edit-table-sel-layer {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+}
+
+.edit-table-cell-sel {
+	position: absolute;
+	background: color-mix(in srgb, var(--accent) 13%, transparent);
+	pointer-events: none;
+}
+
+.edit-table-cell-sel.is-primary {
+	outline: calc(1.5px / var(--table-ui-scale)) solid var(--accent);
+	outline-offset: calc(-1px / var(--table-ui-scale));
+}
+
+.edit-table-anchor {
+	position: absolute;
+	left: calc(-20px / var(--table-ui-scale));
+	top: calc(-20px / var(--table-ui-scale));
+	width: calc(18px / var(--table-ui-scale));
+	height: calc(18px / var(--table-ui-scale));
+	border: calc(1px / var(--table-ui-scale)) solid color-mix(in srgb, var(--accent) 45%, var(--line));
+	border-radius: calc(4px / var(--table-ui-scale));
+	background: var(--popup-fill);
+	color: var(--accent-strong);
+	display: grid;
+	place-items: center;
+	font-size: calc(11px / var(--table-ui-scale));
+	line-height: 1;
+	padding: 0;
+	cursor: move;
+	pointer-events: auto;
+	box-shadow: 0 calc(1px / var(--table-ui-scale)) calc(4px / var(--table-ui-scale)) rgba(0, 0, 0, 0.14);
+}
+
+.edit-table-anchor.is-whole,
+.edit-table-anchor:hover {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: var(--on-accent);
+}
+
+.edit-table-col-sel,
+.edit-table-row-sel {
+	position: absolute;
+	display: grid;
+	place-items: center;
+	color: var(--accent-strong);
+	font-size: calc(10px / var(--table-ui-scale));
+	line-height: 1;
+	border-radius: calc(3px / var(--table-ui-scale));
+	opacity: 0;
+	cursor: pointer;
+	pointer-events: auto;
+	transition: opacity 120ms ease, background 120ms ease;
+}
+
+.edit-table-col-sel {
+	top: calc(-18px / var(--table-ui-scale));
+	height: calc(14px / var(--table-ui-scale));
+}
+
+.edit-table-row-sel {
+	left: calc(-18px / var(--table-ui-scale));
+	width: calc(14px / var(--table-ui-scale));
+}
+
+.edit-table-col-sel:hover,
+.edit-table-row-sel:hover {
+	opacity: 1;
+	background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+:root[data-theme="dark"] .edit-table-col-sel,
+:root[data-theme="dark"] .edit-table-row-sel {
+	color: #095c4e;
+}
+
+:root[data-theme="dark"] .edit-table-col-sel:hover,
+:root[data-theme="dark"] .edit-table-row-sel:hover {
+	background: rgba(223, 239, 235, 0.92);
+	box-shadow: 0 0 0 calc(1px / var(--table-ui-scale)) rgba(8, 127, 109, 0.4);
+}
+
+.edit-table-plus-zone {
+	position: absolute;
+	pointer-events: auto;
+	cursor: pointer;
+	z-index: 6;
+}
+
+.edit-table-plus-pin {
+	position: absolute;
+	width: calc(15px / var(--table-ui-scale));
+	height: calc(15px / var(--table-ui-scale));
+	border-radius: 50%;
+	border: calc(1px / var(--table-ui-scale)) solid var(--accent);
+	background: var(--popup-fill);
+	color: var(--accent-strong);
+	font-size: calc(11px / var(--table-ui-scale));
+	line-height: 1;
+	display: grid;
+	place-items: center;
+	opacity: 0;
+	transition: opacity 120ms ease, background 120ms ease;
+}
+
+.edit-table-plus-guide {
+	position: absolute;
+	background: var(--accent);
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity 120ms ease;
+}
+
+.edit-table-plus-zone:hover .edit-table-plus-pin {
+	opacity: 1;
+}
+
+.edit-table-plus-zone:hover .edit-table-plus-guide {
+	opacity: 0.7;
+}
+
+.edit-table-plus-pin:hover {
+	background: var(--accent);
+	color: var(--on-accent);
+}
+
+.edit-table-resizer-v,
+.edit-table-resizer-h {
+	position: absolute;
+	pointer-events: auto;
+	z-index: 5;
+}
+
+.edit-table-resizer-v {
+	top: 0;
+	bottom: 0;
+	width: calc(7px / var(--table-ui-scale));
+	margin-left: calc(-3.5px / var(--table-ui-scale));
+	cursor: col-resize;
+}
+
+.edit-table-resizer-h {
+	left: 0;
+	right: 0;
+	height: calc(7px / var(--table-ui-scale));
+	margin-top: calc(-3.5px / var(--table-ui-scale));
+	cursor: row-resize;
+}
+
+.edit-table-guide-v {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	width: 0;
+	border-left: calc(1.5px / var(--table-ui-scale)) dashed var(--accent);
+	pointer-events: none;
+	z-index: 8;
+}
+
+.edit-table-guide-h {
+	position: absolute;
+	left: 0;
+	right: 0;
+	height: 0;
+	border-top: calc(1.5px / var(--table-ui-scale)) dashed var(--accent);
+	pointer-events: none;
+	z-index: 8;
+}
+
+.edit-text.edit-table-cell-input {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: 0;
+	outline: calc(1.5px / var(--surface-scale)) solid var(--accent);
+	outline-offset: calc(-1px / var(--surface-scale));
+	z-index: 9;
 }

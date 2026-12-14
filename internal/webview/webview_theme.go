@@ -71,7 +71,45 @@ func windowMaterial(value string) guigo.WindowMaterial {
 	return material
 }
 
-// themeIndex 在页面首次绘制前注入当前外观主题、材质属性与宿主深浅色初始标记
+// stripWASMPreload 从桌面端HTML中移除浏览器WASM预加载标签，兼容LF、CRLF与缩进差异
+// 入参: data 原始HTML字节内容
+// 返回: []byte 移除WASM预加载标签后的HTML字节
+func stripWASMPreload(data []byte) []byte {
+	target := []byte(`<link rel="preload" href="./ofdgo.wasm" as="fetch" crossorigin>`)
+	idx := bytes.Index(data, target)
+	if idx < 0 {
+		return data
+	}
+	start := idx
+	for start > 0 && (data[start-1] == ' ' || data[start-1] == '\t') {
+		start--
+	}
+	end := idx + len(target)
+	for end < len(data) && (data[end] == ' ' || data[end] == '\t') {
+		end++
+	}
+	atLineStart := start == 0 || data[start-1] == '\n'
+	atLineEnd := end == len(data) || data[end] == '\n' || (data[end] == '\r' && end+1 < len(data) && data[end+1] == '\n')
+	if atLineStart && atLineEnd {
+		if end < len(data) && data[end] == '\r' && end+1 < len(data) && data[end+1] == '\n' {
+			end += 2
+		} else if end < len(data) && data[end] == '\n' {
+			end++
+		} else if start >= 2 && data[start-2] == '\r' && data[start-1] == '\n' {
+			start -= 2
+		} else if start >= 1 && data[start-1] == '\n' {
+			start--
+		}
+	} else {
+		start, end = idx, idx+len(target)
+	}
+	out := make([]byte, 0, len(data)-(end-start))
+	out = append(out, data[:start]...)
+	out = append(out, data[end:]...)
+	return out
+}
+
+// themeIndex 在页面首次绘制前移除浏览器WASM预加载并注入当前外观主题、材质属性与宿主深浅色初始标记
 // 返回: []byte 页面内容, error 资源读取错误
 func (h *host) themeIndex() ([]byte, error) {
 	data, err := webuiassets.NativeFS.ReadFile("index.html")
@@ -121,6 +159,7 @@ func (h *host) themeIndex() ([]byte, error) {
 		background = " data-window-material"
 	}
 	data = bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme="`+effectiveTheme+`" data-theme-mode="`+theme+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+`>`), 1)
+	data = stripWASMPreload(data)
 	themeScript := []byte(`<script src="./ofdgo_theme.js"></script>`)
 	inject := []byte(`<script>window.__OFDGO_HOST_DARK__=` + strconv.FormatBool(hostDark) + `;</script>` + "\n\t" + `<script src="./ofdgo_theme.js"></script>`)
 	return bytes.Replace(data, themeScript, inject, 1), nil

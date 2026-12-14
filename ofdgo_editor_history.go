@@ -584,6 +584,7 @@ func (e *Editor) transactionState() Editor {
 	next.objectIndices = nil
 	next.nameCache = nil
 	next.richIndex = nil
+	next.tableIndex = nil
 	next.xmlRefCache = nil
 	next.source = cloneEditorSourceFields(e.source, true)
 	return next
@@ -617,6 +618,7 @@ func (e *Editor) transactionStateSharedSource() Editor {
 	next.objectIndices = nil
 	next.nameCache = nil
 	next.richIndex = nil
+	next.tableIndex = nil
 	next.source = cloneEditorSourceFields(e.source, false)
 	return next
 }

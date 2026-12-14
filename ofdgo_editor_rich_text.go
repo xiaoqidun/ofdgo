@@ -52,6 +52,7 @@ type richTextMetadata struct {
 // richTextSnapshot 保存对象及嵌套成员的不可变编辑语义，成员按绘制顺序定位
 type richTextSnapshot struct {
 	metadata *richTextMetadata
+	table    *tableMetadata
 	children map[int]*richTextSnapshot
 }
 
@@ -265,6 +266,23 @@ func richTextTagsFontSafeTracked(ctx context.Context, reader *Reader, index int)
 				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
 			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyRichTextTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			if !safe {
+				return false, tagFiles, nil
+			}
+			continue
+		}
+		if tag.TypeID == tableTagType && tag.NameSpace == tableNamespace {
+			if tag.SchemaLoc != "" {
+				return false, tagFiles, nil
+			}
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyTableTag)
 			if err != nil {
 				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
@@ -866,7 +884,7 @@ func (e *Editor) putCompositeRichTextMetadata(page int, object GraphicObject, me
 	return e.putRichTextMetadata(page, editorObjectID(object), meta, index)
 }
 
-// putCompositeRichTextCopies 一次读取复制后的选区，按对象顺序恢复富文本标引
+// putCompositeRichTextCopies 一次读取复制后的选区，按对象顺序恢复富文本与表格标引
 // 入参: page 页面索引, path 父路径, indexes 新成员序号, metadata 选区位置对应的编辑语义
 // 返回: error 读取或提交错误
 func (e *Editor) putCompositeRichTextCopies(page int, path ObjectPath, indexes []int, metadata map[int]*richTextSnapshot) error {
@@ -885,12 +903,13 @@ func (e *Editor) putCompositeRichTextCopies(page int, path ObjectPath, indexes [
 	if err != nil {
 		return err
 	}
+	var tableItems []tableMetadataItem
 	for i, member := range members {
-		if err := e.putRichTextSnapshot(page, member.Object, values[i]); err != nil {
+		if err := e.putRichTextSnapshotInto(page, member.Object, values[i], &tableItems); err != nil {
 			return err
 		}
 	}
-	return nil
+	return e.putTableMetadataBatch(context.Background(), page, tableItems)
 }
 
 // prepareRichText 构造独立组合资源和不含字体编号的编辑标引，高度随排版内容自适应
@@ -2640,6 +2659,9 @@ func (e *Editor) copyRichTextMetadata(ctx context.Context, source *Editor, sourc
 	if err := e.copyImportedTextLayouts(ctx, source, sourcePage, ids, annotations, page, copied, copiedNotes); err != nil {
 		return err
 	}
+	if err := e.copyTableMetadata(ctx, source, sourcePage, ids, annotations, page, copied, copiedNotes); err != nil {
+		return err
+	}
 	metadata := source.richTextMetadataIndex()
 	if metadata.err != nil || len(metadata.entries) == 0 {
 		return metadata.err
@@ -2648,7 +2670,7 @@ func (e *Editor) copyRichTextMetadata(ctx context.Context, source *Editor, sourc
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		snapshot, err := source.captureRichTextSnapshot(sourcePage, before)
+		snapshot, err := source.captureRichTextSnapshotMode(sourcePage, before, false)
 		if err != nil || snapshot == nil {
 			return err
 		}
@@ -2685,7 +2707,7 @@ func (e *Editor) copyRichTextMetadata(ctx context.Context, source *Editor, sourc
 		if before.Appearance == nil || after.Appearance == nil {
 			continue
 		}
-		snapshot, err := source.captureRichTextSnapshotObjects(sourcePage, before.Appearance.Objects)
+		snapshot, err := source.captureRichTextSnapshotObjectsMode(sourcePage, before.Appearance.Objects, false)
 		if err != nil {
 			return err
 		}
@@ -2728,7 +2750,7 @@ func (e *Editor) richTextColors(object *GraphicObject) error {
 	return nil
 }
 
-// copiedRichTextMetadata 检查当前文档对象快照的标引，不将外部同号对象误认成本地对象
+// copiedRichTextMetadata 检查当前文档对象快照的富文本与表格标引，不将外部同号对象误认成本地对象
 // 入参: objects 待复制快照
 // 返回: map[int]*richTextSnapshot 需要复制的语义, error 损坏诊断
 func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richTextSnapshot, error) {
@@ -2744,11 +2766,15 @@ func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richT
 			result[i] = object.richText
 			continue
 		}
-		index := e.richTextMetadataIndex()
-		if index.err != nil {
-			return nil, index.err
+		richIndex := e.richTextMetadataIndex()
+		if richIndex.err != nil {
+			return nil, richIndex.err
 		}
-		if len(index.entries) == 0 {
+		tableIndex := e.tableMetadataIndex()
+		if tableIndex.err != nil {
+			return nil, tableIndex.err
+		}
+		if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 {
 			continue
 		}
 		for page := range e.pages {
@@ -2774,33 +2800,66 @@ func (e *Editor) attachRichTextSnapshot(page int, object *GraphicObject) error {
 	return err
 }
 
-// captureRichTextSnapshot 捕获组合树内的富文本标引，不复制共享二进制资源
+// captureRichTextSnapshot 捕获组合树内的富文本与表格标引，不复制共享二进制资源
 // 入参: page 页面索引, object 根对象
 // 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
 func (e *Editor) captureRichTextSnapshot(page int, object GraphicObject) (*richTextSnapshot, error) {
-	if object.Type != "CompositeObject" {
+	return e.captureRichTextSnapshotMode(page, object, true)
+}
+
+// captureRichTextSnapshotMode 按需捕获组合树内的富文本与表格标引，不复制共享二进制资源
+// 入参: page 页面索引, object 根对象, includeTable 是否包含表格标引
+// 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
+func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, includeTable bool) (*richTextSnapshot, error) {
+	if object.Type != "CompositeObject" || object.CompositeObject == nil {
 		return nil, nil
 	}
-	index := e.richTextMetadataIndex()
-	if index.err != nil || len(index.entries) == 0 {
-		return nil, index.err
+	richIndex := e.richTextMetadataIndex()
+	if richIndex.err != nil {
+		return nil, richIndex.err
+	}
+	var tableEntries int
+	if includeTable {
+		tableIndex := e.tableMetadataIndex()
+		if tableIndex.err != nil {
+			return nil, tableIndex.err
+		}
+		tableEntries = len(tableIndex.entries)
+	}
+	if len(richIndex.entries) == 0 && tableEntries == 0 {
+		return nil, nil
 	}
 	active := make(map[string]bool)
 	var capture func(GraphicObject) (*richTextSnapshot, error)
 	capture = func(object GraphicObject) (*richTextSnapshot, error) {
-		if object.Type != "CompositeObject" {
+		if object.Type != "CompositeObject" || object.CompositeObject == nil {
 			return nil, nil
 		}
-		entry, err := e.richTextEntry(page, editorObjectID(object))
-		if err == nil {
-			if _, err := e.richTextObject(page, object); err != nil {
+		if len(richIndex.entries) > 0 {
+			entry, err := e.richTextEntry(page, editorObjectID(object))
+			if err == nil {
+				if _, err := e.richTextObject(page, object); err != nil {
+					return nil, err
+				}
+				meta := cloneEditorData(entry.metadata)
+				return &richTextSnapshot{metadata: &meta}, nil
+			}
+			if !errors.Is(err, ErrNotRichText) {
 				return nil, err
 			}
-			meta := cloneEditorData(entry.metadata)
-			return &richTextSnapshot{metadata: &meta}, nil
 		}
-		if !errors.Is(err, ErrNotRichText) {
-			return nil, err
+		if includeTable && tableEntries > 0 {
+			entry, err := e.tableEntry(page, editorObjectID(object))
+			if err == nil {
+				if _, err := e.tableObject(page, object); err != nil {
+					return nil, err
+				}
+				meta := cloneTableMetadata(entry.metadata)
+				return &richTextSnapshot{table: &meta}, nil
+			}
+			if !errors.Is(err, ErrNotTable) {
+				return nil, err
+			}
 		}
 		resID := object.CompositeObject.ResourceID
 		if resID == "" {
@@ -2815,7 +2874,7 @@ func (e *Editor) captureRichTextSnapshot(page int, object GraphicObject) (*richT
 		if err != nil {
 			return nil, err
 		}
-		if definition.unit == nil {
+		if definition == nil || definition.unit == nil {
 			return nil, nil
 		}
 		var snapshot *richTextSnapshot
@@ -2838,17 +2897,35 @@ func (e *Editor) captureRichTextSnapshot(page int, object GraphicObject) (*richT
 	return capture(object)
 }
 
-// captureRichTextSnapshotObjects 捕获对象列表内的富文本标引快照
+// captureRichTextSnapshotObjects 捕获对象列表内的富文本与表格标引快照
 // 入参: page 页面索引, objects 图形对象列表
 // 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
 func (e *Editor) captureRichTextSnapshotObjects(page int, objects []GraphicObject) (*richTextSnapshot, error) {
-	index := e.richTextMetadataIndex()
-	if index.err != nil || len(index.entries) == 0 {
-		return nil, index.err
+	return e.captureRichTextSnapshotObjectsMode(page, objects, true)
+}
+
+// captureRichTextSnapshotObjectsMode 按需捕获对象列表内的富文本与表格标引快照
+// 入参: page 页面索引, objects 图形对象列表, includeTable 是否包含表格标引
+// 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
+func (e *Editor) captureRichTextSnapshotObjectsMode(page int, objects []GraphicObject, includeTable bool) (*richTextSnapshot, error) {
+	richIndex := e.richTextMetadataIndex()
+	if richIndex.err != nil {
+		return nil, richIndex.err
+	}
+	var tableEntries int
+	if includeTable {
+		tableIndex := e.tableMetadataIndex()
+		if tableIndex.err != nil {
+			return nil, tableIndex.err
+		}
+		tableEntries = len(tableIndex.entries)
+	}
+	if len(richIndex.entries) == 0 && tableEntries == 0 {
+		return nil, nil
 	}
 	var snapshot *richTextSnapshot
 	for i, child := range objects {
-		value, err := e.captureRichTextSnapshot(page, child)
+		value, err := e.captureRichTextSnapshotMode(page, child, includeTable)
 		if err != nil {
 			return nil, err
 		}
@@ -2862,10 +2939,21 @@ func (e *Editor) captureRichTextSnapshotObjects(page int, objects []GraphicObjec
 	return snapshot, nil
 }
 
-// putRichTextSnapshot 恢复复制后的嵌套标引，按目标标准内容更新摘要和字体映射
+// putRichTextSnapshot 恢复复制后的嵌套富文本与表格标引，按目标标准内容更新摘要和字体映射
 // 入参: page 目标页, object 复制后的对象, snapshot 来源不可变语义
 // 返回: error 结构或标引错误
 func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *richTextSnapshot) error {
+	var tableItems []tableMetadataItem
+	if err := e.putRichTextSnapshotInto(page, object, snapshot, &tableItems); err != nil {
+		return err
+	}
+	return e.putTableMetadataBatch(context.Background(), page, tableItems)
+}
+
+// putRichTextSnapshotInto 递归写入富文本标引并将表格标引收集到批处理切片
+// 入参: page 目标页, object 复制后的对象, snapshot 来源不可变语义, tableItems 表格待写批次，nil表示立即单条写入
+// 返回: error 结构或标引错误
+func (e *Editor) putRichTextSnapshotInto(page int, object GraphicObject, snapshot *richTextSnapshot, tableItems *[]tableMetadataItem) error {
 	if snapshot.metadata != nil {
 		index := -1
 		if entry, err := e.richTextEntry(page, editorObjectID(object)); err == nil {
@@ -2874,6 +2962,29 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 			return err
 		}
 		return e.putCompositeRichTextMetadata(page, object, *snapshot.metadata, index)
+	}
+	if snapshot.table != nil {
+		if tableItems != nil {
+			item, err := e.prepareTableMetadataItem(object, *snapshot.table)
+			if err != nil {
+				return err
+			}
+			*tableItems = append(*tableItems, item)
+			return nil
+		}
+		index := -1
+		if entry, err := e.tableEntry(page, editorObjectID(object)); err == nil {
+			index = entry.index
+		} else if !errors.Is(err, ErrNotTable) {
+			return err
+		}
+		return e.putCompositeTableMetadata(page, object, *snapshot.table, index)
+	}
+	if object.Type != "CompositeObject" || object.CompositeObject == nil {
+		if len(snapshot.children) != 0 {
+			return fmt.Errorf("copied composite structure differs")
+		}
+		return nil
 	}
 	resID := object.CompositeObject.ResourceID
 	if resID == "" {
@@ -2886,7 +2997,7 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 	if err != nil {
 		return err
 	}
-	if definition.unit == nil {
+	if definition == nil || definition.unit == nil {
 		if len(snapshot.children) != 0 {
 			return fmt.Errorf("copied composite structure differs")
 		}
@@ -2895,7 +3006,7 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 	i, count := 0, 0
 	for child := range definition.unit.objects() {
 		if value := snapshot.children[i]; value != nil {
-			if err := e.putRichTextSnapshot(page, child, value); err != nil {
+			if err := e.putRichTextSnapshotInto(page, child, value, tableItems); err != nil {
 				return err
 			}
 			count++
@@ -2908,14 +3019,15 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 	return nil
 }
 
-// putRichTextSnapshotObjects 恢复对象列表中的嵌套富文本标引
+// putRichTextSnapshotObjects 恢复对象列表中的嵌套富文本与表格标引
 // 入参: page 目标页, objects 目标图形对象列表, snapshot 来源不可变语义
 // 返回: error 结构或标引错误
 func (e *Editor) putRichTextSnapshotObjects(page int, objects []GraphicObject, snapshot *richTextSnapshot) error {
+	var tableItems []tableMetadataItem
 	count := 0
 	for i, child := range objects {
 		if value := snapshot.children[i]; value != nil {
-			if err := e.putRichTextSnapshot(page, child, value); err != nil {
+			if err := e.putRichTextSnapshotInto(page, child, value, &tableItems); err != nil {
 				return err
 			}
 			count++
@@ -2924,7 +3036,7 @@ func (e *Editor) putRichTextSnapshotObjects(page int, objects []GraphicObject, s
 	if count != len(snapshot.children) {
 		return fmt.Errorf("copied composite structure differs")
 	}
-	return nil
+	return e.putTableMetadataBatch(context.Background(), page, tableItems)
 }
 
 // formatCompositeText 修改内部富文本格式，普通文字安全提升后保留原实例变换

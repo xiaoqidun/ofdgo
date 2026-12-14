@@ -642,7 +642,7 @@ func (e *Editor) appendAnnotations(index int, annotations []byte, generated bool
 }
 
 // appendPageAnnotations 向多个页面批量追加注解原文，单次解析与提交包快照
-// 入参: ctx 取消上下文, indexes 页面索引列表, annotations 按页对应的注解XML片段, generated 是否为自产内容
+// 入参: ctx 取消Context, indexes 页面索引列表, annotations 按页对应的注解XML片段, generated 是否为自产内容
 // 返回: error 错误信息
 func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annotations [][]byte, generated bool) error {
 	if err := ctx.Err(); err != nil {
@@ -893,16 +893,23 @@ func (e *Editor) commitAnnotationParts(base *editorSource, parts map[string][]by
 }
 
 // commitAnnotationPartsContext 准备并增量提交包快照，避免每次写入全量复制与重建索引
-// 入参: ctx 取消上下文, base 原包, parts 修改的文件
+// 入参: ctx 取消Context, base 原包, parts 修改的文件
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsContext(ctx context.Context, base *editorSource, parts map[string][]byte) error {
-	return e.commitAnnotationPartsModeContext(ctx, base, parts, false)
+	return e.commitAnnotationPartsModeScopedContext(ctx, base, parts, false, -1)
 }
 
 // commitAnnotationPartsModeContext 按追加或常规修改语义增量提交包快照并精准失效受影响缓存
-// 入参: ctx 取消上下文, base 原包, parts 修改的文件, appendOnly 是否为不缩减原包引用的纯追加写入
+// 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否为不缩减原包引用的纯追加写入
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *editorSource, parts map[string][]byte, appendOnly bool) error {
+	return e.commitAnnotationPartsModeScopedContext(ctx, base, parts, appendOnly, -1)
+}
+
+// commitAnnotationPartsModeScopedContext 执行增量包快照提交并在scopedPage>=0时收敛脏页范围
+// 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPage 单页索引
+// 返回: error 结构、读取或取消错误
+func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, base *editorSource, parts map[string][]byte, appendOnly bool, scopedPage int) error {
 	parts, err := base.reader.versionChanges(ctx, parts)
 	if err != nil {
 		return err
@@ -1232,6 +1239,9 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		after.richTextTagKnown = false
 		after.richTextTagPath = ""
 		after.richTextTagIndex = -1
+		after.tableTagKnown = false
+		after.tableTagPath = ""
+		after.tableTagIndex = -1
 	}
 	fontsChanged := annotationPartsAffectFonts(ctx, base, prevDoc, doc, reader, inPlace, docChanged, versionChanged, docResDirty, dirtyResFiles, dirtyPageHeaders, backups, pageHeaderBackups, updates)
 	fontCacheDirty := fontsChanged || nonXMLDirty
@@ -1264,7 +1274,11 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 			*e.transactionConsumed = append(*e.transactionConsumed, consumed...)
 		}
 	}
-	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
+	scope := EditorChanges{All: true, FontsChanged: fontsChanged}
+	if scopedPage >= 0 && scopedPage < len(e.pages) && !docChanged && !versionChanged && !fontsChanged && !docResDirty && !annChanged && !attChanged && !extChanged && len(dirtyResFiles) == 0 && len(dirtyPageHeaders) == 0 && !nonXMLDirty {
+		scope = EditorChanges{Pages: []int{scopedPage}}
+	}
+	if change := e.recordChangeScope(scope); change != nil {
 		if len(consumed) != 0 {
 			change.consumedFonts = append(change.consumedFonts, consumed...)
 		}
@@ -1418,7 +1432,7 @@ func (e *Editor) alignSourceRuntime() {
 }
 
 // commitAnnotationPartsFullContext 完整重建包快照与索引，用于根入口或资源索引变更时的回退路径
-// 入参: ctx 取消上下文, base 原包, parts 修改的文件
+// 入参: ctx 取消Context, base 原包, parts 修改的文件
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *editorSource, parts map[string][]byte) error {
 	files := maps.Clone(base.reader.files)
@@ -1459,6 +1473,9 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	after.richTextTagKnown = false
 	after.richTextTagPath = ""
 	after.richTextTagIndex = -1
+	after.tableTagKnown = false
+	after.tableTagPath = ""
+	after.tableTagIndex = -1
 	after.mayShrinkResources = true
 	beforeResources := e.resources
 	resources := beforeResources

@@ -118,7 +118,7 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 		}
 	}
 	var patches []editorXMLPatch
-	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace
+	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace || tag.TypeID == tableTagType && root.name.Space == tableNamespace
 	var walk func(*editorXML, int) (int, int, error)
 	walk = func(node *editorXML, depth int) (int, int, error) {
 		if err := ctx.Err(); err != nil {
@@ -1127,6 +1127,13 @@ func (e *Editor) editStructureContext(ctx context.Context, index int, edit func(
 // 入参: ctx 取消Context, base 原包, parts 修改条目, objects 有效图元, index 标引入口序号
 // 返回: error 提交或取消错误
 func (e *Editor) commitStructurePartsContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index int) error {
+	return e.commitStructurePartsPageContext(ctx, base, parts, objects, index, -1)
+}
+
+// commitStructurePartsPageContext 提交内部标引更新，page>=0时保持单页脏页范围避免多页整文档刷新
+// 入参: ctx 取消Context, base 当前包快照, parts 变更文件, objects 涉及页图元引用, index 标引序号, page 单页索引
+// 返回: error 提交或取消错误
+func (e *Editor) commitStructurePartsPageContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index, page int) error {
 	next := *base
 	if len(e.structureRemaps) != 0 {
 		next.structureStarts = maps.Clone(base.structureStarts)
@@ -1139,16 +1146,16 @@ func (e *Editor) commitStructurePartsContext(ctx context.Context, base *editorSo
 	if len(objects) != 0 && next.structureObjects == nil {
 		next.structureObjects = make(map[string]map[string]bool)
 	}
-	for page, ids := range objects {
+	for pageID, ids := range objects {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		known := make(map[string]bool, len(next.structureObjects[page])+len(ids))
-		maps.Copy(known, next.structureObjects[page])
+		known := make(map[string]bool, len(next.structureObjects[pageID])+len(ids))
+		maps.Copy(known, next.structureObjects[pageID])
 		maps.Copy(known, ids)
-		next.structureObjects[page] = known
+		next.structureObjects[pageID] = known
 	}
-	return e.commitAnnotationPartsContext(ctx, &next, parts)
+	return e.commitAnnotationPartsModeScopedContext(ctx, &next, parts, false, page)
 }
 
 // validateStructureReferencesContext 校验当前文档及版本的引用，遍历及快照读取期间响应取消

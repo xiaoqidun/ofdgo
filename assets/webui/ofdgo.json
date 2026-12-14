@@ -21,15 +21,15 @@
 	],
 	"icons": [
 		{
-			"src": "./ofdgo.svg",
-			"sizes": "any",
-			"type": "image/svg+xml"
-		},
-		{
 			"src": "./ofdgo.png",
 			"sizes": "512x512",
 			"type": "image/png",
 			"purpose": "any"
+		},
+		{
+			"src": "./ofdgo.svg",
+			"sizes": "any",
+			"type": "image/svg+xml"
 		}
 	]
 }

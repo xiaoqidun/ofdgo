@@ -95,6 +95,8 @@ const (
 	webuiRichTextNamespace = "https://ofdgo.aite.me/ns/rich-text/1"
 	webuiTextTagType       = "OFDGo.Text"
 	webuiTextNamespace     = "https://ofdgo.aite.me/ns/text/1"
+	webuiTableTagType      = "OFDGo.Table"
+	webuiTableNamespace    = "https://ofdgo.aite.me/ns/table/1"
 )
 
 // pageCapabilityValidBit 标记页面能力缓存条目已精确计算
@@ -1784,7 +1786,7 @@ func sameExternalCustomTags(ctx context.Context, previous, current *ofdgo.Reader
 	return slices.Equal(externalCustomTags(prevTags), externalCustomTags(currTags))
 }
 
-// externalCustomTags 过滤掉编辑器内部普通文字与富文本排版标引
+// externalCustomTags 过滤掉编辑器内部普通文字、富文本与表格排版标引
 // 入参: tags 完整自定义标引列表
 // 返回: []ofdgo.CustomTag 外部自定义标引列表
 func externalCustomTags(tags []ofdgo.CustomTag) []ofdgo.CustomTag {
@@ -1794,6 +1796,9 @@ func externalCustomTags(tags []ofdgo.CustomTag) []ofdgo.CustomTag {
 			continue
 		}
 		if tag.TypeID == webuiTextTagType && tag.NameSpace == webuiTextNamespace {
+			continue
+		}
+		if tag.TypeID == webuiTableTagType && tag.NameSpace == webuiTableNamespace {
 			continue
 		}
 		result = append(result, tag)
@@ -9839,6 +9844,11 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 							}
 							e.editorRichText(entry.item, entry.object, value, index, local, matrix)
 						}
+					} else if table, local, matrix, layout, tableErr := e.currentEditor.TableSnapshot(index, entry.id); tableErr == nil {
+						if hasOffset {
+							matrix = shift.Multiply(matrix)
+						}
+						e.editorTable(entry.item, entry.object, table, index, local, matrix, layout)
 					}
 				}
 			}
@@ -12354,17 +12364,11 @@ func (e *businessEngine) readRichText(value platformValue) (ofdgo.RichText, erro
 	for i := range text.Runs {
 		format := &text.Runs[i].Format
 		for _, field := range []*string{&format.Color, &format.Background} {
-			if *field == "" {
-				continue
-			}
-			if len(*field) != 7 || (*field)[0] != '#' {
-				return text, fmt.Errorf("invalid RGB color %q", *field)
-			}
-			rgb, err := hex.DecodeString((*field)[1:])
+			parsed, err := parseBrowserRGB(*field)
 			if err != nil {
 				return text, err
 			}
-			*field = fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2])
+			*field = parsed
 		}
 	}
 	return text, nil
@@ -17327,6 +17331,11 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoRichTextFonts":              e.richTextFonts,
 		"ofdgoSaveRichText":               e.saveRichText,
 		"ofdgoPreviewRichText":            e.previewRichText,
+		"ofdgoInsertTable":                e.insertTable,
+		"ofdgoTableAction":                e.tableAction,
+		"ofdgoTableCellRichText":          e.tableCellRichText,
+		"ofdgoStyleTableCells":            e.styleTableCells,
+		"ofdgoFormatTableCells":           e.formatTableCells,
 		"ofdgoCheckTextFont":              e.checkTextFont,
 		"ofdgoFontPreferenceOrder":        e.fontPreferenceOrder,
 		"ofdgoInsertImage":                e.insertImage,

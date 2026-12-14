@@ -1,0 +1,717 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package webui
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/xiaoqidun/ofdgo"
+)
+
+// parseBrowserRGB 将浏览器十六进制色值转换为OFD RGB分量字符串
+// 入参: value 浏览器十六进制颜色
+// 返回: string OFD RGB分量字符串, error 颜色格式错误
+func parseBrowserRGB(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	if len(value) != 7 || value[0] != '#' {
+		return "", fmt.Errorf("invalid RGB color %q", value)
+	}
+	rgb, err := hex.DecodeString(value[1:])
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2]), nil
+}
+
+// tableSelectionResult 将表格编辑结果包装为选中当前表格的响应对象
+// 入参: result 编辑结果, err 编辑错误, id 表格对象标识
+// 返回: any 带表格选区的文档信息, error 错误信息
+func tableSelectionResult(result any, err error, id string) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	info, ok := result.(editorInfo)
+	if !ok {
+		return result, nil
+	}
+	return editorSelectionInfo{editorInfo: info, SelectedIDs: []string{id}}, nil
+}
+
+// effectiveCellBorderSummary 汇总单元格四边生效边框中的首条可见边框
+// 入参: cell 表格单元格, def 表格默认边框, colorHex RGB分量转十六进制颜色回调
+// 返回: map[string]any 单元格边框可见性与样式摘要
+func effectiveCellBorderSummary(cell ofdgo.TableCell, def ofdgo.TableBorder, colorHex func(string) string) map[string]any {
+	for _, side := range []*ofdgo.TableBorder{cell.Borders.Top, cell.Borders.Right, cell.Borders.Bottom, cell.Borders.Left} {
+		b := def
+		if side != nil {
+			b = *side
+		}
+		if b.Style != "" && b.Style != ofdgo.TableBorderNone {
+			w := b.Width
+			if w <= 0 {
+				w = def.Width
+			}
+			if w <= 0 {
+				w = 0.352778
+			}
+			c := b.Color
+			if c == "" {
+				c = def.Color
+			}
+			hexColor := "#8b9aa2"
+			if c != "" {
+				hexColor = colorHex(c)
+			}
+			return map[string]any{"visible": true, "style": string(b.Style), "width": w, "color": hexColor}
+		}
+	}
+	return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
+}
+
+// editorTable 将表格复合图元升格为浏览器可交互的表格对象描述
+// 入参: item 浏览器对象, object 标准复合图元, table 表格模型, index 页面索引, frame 局部逻辑框, matrix 视口变换矩阵, layout 排版几何
+func (e *businessEngine) editorTable(item map[string]any, object ofdgo.GraphicObject, table ofdgo.Table, index int, frame ofdgo.Box, matrix ofdgo.Matrix, layout ofdgo.TableLayout) {
+	if object.CompositeObject == nil || object.CompositeObject.Clips != nil {
+		return
+	}
+	defBorder := table.Style.Border
+	if defBorder.Style == "" {
+		defBorder.Style = ofdgo.TableBorderSolid
+	}
+	if defBorder.Style != ofdgo.TableBorderNone {
+		if defBorder.Width <= 0 {
+			defBorder.Width = 0.352778
+		}
+		if defBorder.Color == "" {
+			defBorder.Color = "139 154 162"
+		}
+	}
+	borderColor := "#8b9aa2"
+	if defBorder.Color != "" {
+		borderColor = e.richTextColorHex(defBorder.Color)
+	}
+	bounds := matrix.TransformBox(frame)
+	cells := make([]any, 0, len(layout.Cells))
+	fontNames := make(map[string]string)
+	for _, cl := range layout.Cells {
+		cell := table.Cells[cl.Row][cl.Col]
+		var format ofdgo.TextFormat
+		if len(cell.Content.Runs) > 0 {
+			format = cell.Content.Runs[0].Format
+		}
+		fontName, ok := fontNames[format.Font]
+		if !ok {
+			fontName = e.pageFontName(index, format.Font)
+			fontNames[format.Font] = fontName
+		}
+		bg := ""
+		if cell.Background != "" {
+			bg = e.richTextColorHex(cell.Background)
+		}
+		textBG := ""
+		if format.Background != "" {
+			textBG = e.richTextColorHex(format.Background)
+		}
+		cells = append(cells, map[string]any{
+			"row":           cl.Row,
+			"col":           cl.Col,
+			"rowSpan":       cl.RowSpan,
+			"colSpan":       cl.ColSpan,
+			"x":             cl.Box.X,
+			"y":             cl.Box.Y,
+			"width":         cl.Box.W,
+			"height":        cl.Box.H,
+			"contentX":      cl.ContentBox.X,
+			"contentY":      cl.ContentBox.Y,
+			"contentWidth":  cl.ContentBox.W,
+			"contentHeight": cl.ContentBox.H,
+			"textHeight":    cl.ContentHeight,
+			"background":    bg,
+			"valign":        string(cell.VAlign),
+			"border":        effectiveCellBorderSummary(cell, defBorder, e.richTextColorHex),
+			"text":          cell.Content.Text(),
+			"richText":      e.browserRichText(cell.Content),
+			"font":          format.Font,
+			"fontName":      fontName,
+			"size":          format.Size,
+			"color":         e.richTextColorHex(format.Color),
+			"bold":          format.Bold,
+			"italic":        format.Italic,
+			"underline":     format.Underline,
+			"strikeout":     format.Strikeout,
+			"shadow":        format.Shadow,
+			"textBg":        textBG,
+			"align":         cell.Content.Layout.Align,
+			"lineHeight":    cell.Content.Layout.LineHeight,
+			"letterSpacing": cell.Content.Layout.LetterSpacing,
+		})
+	}
+	autoHeights := make([]bool, len(table.Rows))
+	headers := make([]bool, len(table.Rows))
+	for i, row := range table.Rows {
+		autoHeights[i] = row.AutoHeight
+		headers[i] = row.Header
+	}
+	pad := table.Style.Padding
+	valign := string(table.Style.VAlign)
+	if valign == "" {
+		valign = string(ofdgo.TableVAlignMiddle)
+	}
+	preset := string(table.Style.Preset)
+	if preset == "" {
+		preset = string(ofdgo.TablePresetGrid)
+	}
+	delete(item, "contours")
+	item["actualType"], item["type"] = object.Type, "TableObject"
+	item["x"], item["y"], item["width"], item["height"] = bounds.X, bounds.Y, bounds.W, bounds.H
+	item["bounds"] = e.editorBox(bounds)
+	item["table"] = map[string]any{
+		"rows":        len(table.Rows),
+		"cols":        len(table.Columns),
+		"width":       layout.Width,
+		"height":      layout.Height,
+		"colOffsets":  layout.ColOffsets,
+		"colWidths":   layout.ColWidths,
+		"rowOffsets":  layout.RowOffsets,
+		"rowHeights":  layout.RowHeights,
+		"autoHeights": autoHeights,
+		"headers":     headers,
+		"matrix":      e.editorMatrix(matrix),
+		"style": map[string]any{
+			"border": map[string]any{
+				"style": string(defBorder.Style),
+				"width": defBorder.Width,
+				"color": borderColor,
+			},
+			"padding": map[string]any{
+				"top":    pad.Top,
+				"right":  pad.Right,
+				"bottom": pad.Bottom,
+				"left":   pad.Left,
+			},
+			"valign": valign,
+			"preset": preset,
+		},
+		"cells": cells,
+	}
+	capabilities := item["capabilities"].(map[string]any)
+	capabilities["children"], capabilities["ungroup"] = false, false
+	capabilities["table"], capabilities["stretch"], capabilities["paint"] = true, true, true
+	if capabilities["reasonCode"] == string(ofdgo.EditUnsupportedObject) && capabilities["transform"] == true && capabilities["copy"] == true {
+		delete(capabilities, "reason")
+		delete(capabilities, "reasonCode")
+	}
+}
+
+// insertTable 创建结构化表格并返回选中对象信息
+// 入参: args 页码、横坐标、纵坐标、宽度、行数、列数、预设样式、表头开关、行高模式、纵距、横距、字体标识、字体数据、字号、字色
+// 返回: any 文档信息及新表格选中标识, error 错误信息
+func (e *businessEngine) insertTable(args []platformValue) (any, error) {
+	page := args[0].Int()
+	x, y, width := args[1].Float(), args[2].Float(), args[3].Float()
+	rows, cols := args[4].Int(), args[5].Int()
+	preset := ofdgo.TablePreset(optionalString(args[6]))
+	if preset == "" {
+		preset = ofdgo.TablePresetGrid
+	}
+	header := optionalBool(args[7])
+	autoHeight := optionalString(args[8]) != "fixed"
+	var padV, padH float64
+	hasPadV := args[9].Type() == platformTypeNumber && !math.IsNaN(args[9].Float()) && !math.IsInf(args[9].Float(), 0) && args[9].Float() >= 0
+	if hasPadV {
+		padV = args[9].Float()
+	}
+	hasPadH := args[10].Type() == platformTypeNumber && !math.IsNaN(args[10].Float()) && !math.IsInf(args[10].Float(), 0) && args[10].Float() >= 0
+	if hasPadH {
+		padH = args[10].Float()
+	}
+	fontID := optionalString(args[11])
+	var fontData []byte
+	if len(args) > 12 && !isNilValue(args[12]) {
+		var err error
+		fontData, err = e.bytesFromJS(args[12])
+		if err != nil {
+			return nil, err
+		}
+	}
+	var size float64
+	if len(args) > 13 && args[13].Type() == platformTypeNumber && args[13].Float() > 0 {
+		size = args[13].Float()
+	}
+	var color string
+	if len(args) > 14 {
+		if hexColor := optionalString(args[14]); hexColor != "" {
+			parsed, err := parseBrowserRGB(hexColor)
+			if err != nil {
+				return nil, err
+			}
+			color = parsed
+		}
+	}
+	var id string
+	result, err := e.changeObjects(func() error {
+		box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: x, Y: y, W: width, H: 10})
+		if err != nil {
+			return err
+		}
+		if len(fontData) > 0 {
+			fontID, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if err != nil {
+				return err
+			}
+		}
+		if fontID == "" {
+			return fmt.Errorf("table requires a font")
+		}
+		table := ofdgo.NewTable(rows, cols, box.W, ofdgo.TextFormat{Font: fontID, Size: size, Color: color})
+		for i := range table.Rows {
+			table.Rows[i].AutoHeight = autoHeight
+		}
+		if hasPadV {
+			table.Style.Padding.Top, table.Style.Padding.Bottom = padV, padV
+		}
+		if hasPadH {
+			table.Style.Padding.Left, table.Style.Padding.Right = padH, padH
+		}
+		if err := table.ApplyPreset(preset, header); err != nil {
+			return err
+		}
+		id, err = e.currentEditor.AddTable(page, ofdgo.Point{X: box.X, Y: box.Y}, table)
+		return err
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// tableAction 执行表格结构、尺寸、清空、粘贴与设置操作
+// 入参: args 页码、表格标识、动作名、负载JSON
+// 返回: any 文档信息及选中对象, error 错误信息
+func (e *businessEngine) tableAction(args []platformValue) (any, error) {
+	page, id, action := args[0].Int(), args[1].String(), args[2].String()
+	if action == "deleteTable" {
+		return e.changeObjects(func() error {
+			return e.currentEditor.DeleteTable(page, id)
+		})
+	}
+	raw := "{}"
+	if len(args) > 3 {
+		if value := optionalString(args[3]); value != "" {
+			raw = value
+		}
+	}
+	var payload struct {
+		Row            int                  `json:"row"`
+		Col            int                  `json:"col"`
+		StartRow       int                  `json:"startRow"`
+		StartCol       int                  `json:"startCol"`
+		EndRow         int                  `json:"endRow"`
+		EndCol         int                  `json:"endCol"`
+		X              float64              `json:"x"`
+		Y              float64              `json:"y"`
+		Width          float64              `json:"width"`
+		Height         float64              `json:"height"`
+		KeepTotalWidth bool                 `json:"keepTotalWidth"`
+		Rows           int                  `json:"rows"`
+		Cols           int                  `json:"cols"`
+		AutoHeight     *bool                `json:"autoHeight"`
+		PadV           *float64             `json:"padV"`
+		PadH           *float64             `json:"padH"`
+		Header         *bool                `json:"header"`
+		Preset         ofdgo.TablePreset    `json:"preset"`
+		Grid           [][]string           `json:"grid"`
+		Range          ofdgo.TableCellRange `json:"range"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return nil, err
+	}
+	if action == "pasteCells" && len(payload.Grid) == 0 {
+		if err := e.requireActiveEditor(); err != nil {
+			return nil, err
+		}
+		return tableSelectionResult(e.editorSummary(), nil, id)
+	}
+	result, err := e.changeObjects(func() error {
+		switch action {
+		case "insertRow":
+			return e.currentEditor.InsertTableRow(page, id, payload.Row)
+		case "deleteRows":
+			return e.currentEditor.DeleteTableRows(page, id, payload.StartRow, payload.EndRow)
+		case "insertCol":
+			return e.currentEditor.InsertTableColumn(page, id, payload.Col, payload.Width)
+		case "deleteCols":
+			return e.currentEditor.DeleteTableColumns(page, id, payload.StartCol, payload.EndCol)
+		case "merge":
+			return e.currentEditor.MergeTableCells(page, id, payload.Range)
+		case "split":
+			return e.currentEditor.SplitTableCell(page, id, payload.Row, payload.Col)
+		case "resizeCol":
+			return e.currentEditor.ResizeTableColumn(page, id, payload.Col, payload.Width, payload.KeepTotalWidth)
+		case "resizeRow":
+			return e.currentEditor.ResizeTableRow(page, id, payload.Row, payload.Height)
+		case "resizeTable":
+			return e.currentEditor.ResizeTableFrame(page, id, ofdgo.Box{X: payload.X, Y: payload.Y, W: payload.Width, H: payload.Height})
+		case "distributeCols":
+			return e.currentEditor.DistributeTableColumns(page, id)
+		case "distributeRows":
+			return e.currentEditor.DistributeTableRows(page, id)
+		case "preset":
+			header := payload.Header != nil && *payload.Header
+			return e.currentEditor.ApplyTablePreset(page, id, payload.Preset, header)
+		case "clearCells":
+			return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+				norm, err := t.ExpandRange(payload.Range)
+				if err != nil {
+					return err
+				}
+				for r := norm.StartRow; r <= norm.EndRow; r++ {
+					for c := norm.StartCol; c <= norm.EndCol; c++ {
+						if !t.Cells[r][c].Covered {
+							if err := t.SetCellText(r, c, "", ofdgo.TextFormat{}); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				return nil
+			})
+		case "pasteCells":
+			return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+				if payload.StartRow < 0 || payload.StartRow >= t.RowCount() || payload.StartCol < 0 || payload.StartCol >= t.ColCount() {
+					return fmt.Errorf("table paste start (%d,%d) out of range", payload.StartRow, payload.StartCol)
+				}
+				for dr, line := range payload.Grid {
+					tr := payload.StartRow + dr
+					for tr >= t.RowCount() {
+						if err := t.InsertRow(t.RowCount(), -1); err != nil {
+							return err
+						}
+					}
+					for dc, text := range line {
+						tc := payload.StartCol + dc
+						for tc >= t.ColCount() {
+							if err := t.InsertColumn(t.ColCount(), 0); err != nil {
+								return err
+							}
+						}
+						if t.Cells[tr][tc].Covered {
+							continue
+						}
+						if err := t.SetCellText(tr, tc, text, ofdgo.TextFormat{}); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+		case "settings":
+			return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+				if payload.Rows > 0 {
+					for t.RowCount() < payload.Rows {
+						if err := t.InsertRow(t.RowCount(), -1); err != nil {
+							return err
+						}
+					}
+					if t.RowCount() > payload.Rows {
+						if err := t.DeleteRows(payload.Rows, t.RowCount()-1); err != nil {
+							return err
+						}
+					}
+				}
+				if payload.Cols > 0 {
+					for t.ColCount() < payload.Cols {
+						if err := t.InsertColumn(t.ColCount(), 0); err != nil {
+							return err
+						}
+					}
+					if t.ColCount() > payload.Cols {
+						if err := t.DeleteColumns(payload.Cols, t.ColCount()-1); err != nil {
+							return err
+						}
+					}
+				}
+				if payload.AutoHeight != nil {
+					for i := range t.Rows {
+						t.Rows[i].AutoHeight = *payload.AutoHeight
+					}
+				}
+				if payload.PadV != nil || payload.PadH != nil {
+					if payload.PadV != nil {
+						t.Style.Padding.Top, t.Style.Padding.Bottom = *payload.PadV, *payload.PadV
+					}
+					if payload.PadH != nil {
+						t.Style.Padding.Left, t.Style.Padding.Right = *payload.PadH, *payload.PadH
+					}
+					for r := range t.Cells {
+						for c := range t.Cells[r] {
+							t.Cells[r][c].Padding = nil
+						}
+					}
+				}
+				if payload.Preset != "" {
+					header := len(t.Rows) > 0 && t.Rows[0].Header
+					if payload.Header != nil {
+						header = *payload.Header
+					}
+					if err := t.ApplyPreset(payload.Preset, header); err != nil {
+						return err
+					}
+				} else if payload.Header != nil && len(t.Rows) > 0 {
+					header := *payload.Header
+					t.Rows[0].Header = header
+					for c := range t.Cells[0] {
+						cell := &t.Cells[0][c]
+						if cell.Covered {
+							continue
+						}
+						for i := range cell.Content.Runs {
+							cell.Content.Runs[i].Format.Bold = header
+						}
+						if err := t.SetCellRichText(0, c, cell.Content); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+		default:
+			return fmt.Errorf("unsupported table action %q", action)
+		}
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// tableCellRichText 更新单个表格单元格的富文本内容，支持导入新增字体
+// 入参: args 页码、表格标识、行索引、列索引、富文本JSON、可选字体集合
+// 返回: any 文档信息及表格选区, error 错误信息
+func (e *businessEngine) tableCellRichText(args []platformValue) (any, error) {
+	value, err := e.readRichText(args[4])
+	if err != nil {
+		return nil, err
+	}
+	page, id, row, col := args[0].Int(), args[1].String(), args[2].Int(), args[3].Int()
+	result, err := e.changeObjects(func() error {
+		if len(args) > 5 {
+			if err := e.importRichTextFonts(&value, args[5]); err != nil {
+				return err
+			}
+		}
+		return e.currentEditor.SetTableCellRichText(page, id, row, col, value)
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// styleTableCells 批量修改表格选区单元格的底纹、边框、内边距与垂直对齐
+// 入参: args 页码、表格标识、选区JSON、样式JSON
+// 返回: any 文档信息及表格选区, error 错误信息
+func (e *businessEngine) styleTableCells(args []platformValue) (any, error) {
+	page, id := args[0].Int(), args[1].String()
+	var cellRange ofdgo.TableCellRange
+	if err := json.Unmarshal([]byte(args[2].String()), &cellRange); err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Background  *string                   `json:"background"`
+		VAlign      *ofdgo.TableVerticalAlign `json:"valign"`
+		BorderScope ofdgo.TableBorderScope    `json:"borderScope"`
+		BorderStyle ofdgo.TableBorderStyle    `json:"borderStyle"`
+		BorderWidth float64                   `json:"borderWidth"`
+		BorderColor string                    `json:"borderColor"`
+		Padding     *ofdgo.TablePadding       `json:"padding"`
+	}
+	if err := json.Unmarshal([]byte(args[3].String()), &raw); err != nil {
+		return nil, err
+	}
+	update := ofdgo.TableCellStyleUpdate{
+		VAlign:      raw.VAlign,
+		Padding:     raw.Padding,
+		BorderScope: raw.BorderScope,
+	}
+	if raw.Background != nil {
+		bg, err := parseBrowserRGB(*raw.Background)
+		if err != nil {
+			return nil, err
+		}
+		update.Background = &bg
+	}
+	if raw.BorderStyle != "" || raw.BorderWidth > 0 || raw.BorderColor != "" {
+		bc, err := parseBrowserRGB(raw.BorderColor)
+		if err != nil {
+			return nil, err
+		}
+		update.Border = &ofdgo.TableBorder{
+			Style: raw.BorderStyle,
+			Width: raw.BorderWidth,
+			Color: bc,
+		}
+	}
+	result, err := e.changeObjects(func() error {
+		return e.currentEditor.StyleTableCells(page, id, cellRange, update)
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// formatTableCells 批量修改表格选区单元格的文字和段落格式
+// 入参: args 页码、表格标识、选区JSON、格式JSON、可选字体字节
+// 返回: any 文档信息及表格选区, error 错误信息
+func (e *businessEngine) formatTableCells(args []platformValue) (any, error) {
+	page, id := args[0].Int(), args[1].String()
+	var cellRange ofdgo.TableCellRange
+	if err := json.Unmarshal([]byte(args[2].String()), &cellRange); err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Font          *string  `json:"font"`
+		Size          *float64 `json:"size"`
+		Color         *string  `json:"color"`
+		Bold          *bool    `json:"bold"`
+		Italic        *bool    `json:"italic"`
+		Underline     *bool    `json:"underline"`
+		Strikeout     *bool    `json:"strikeout"`
+		Shadow        *bool    `json:"shadow"`
+		Background    *string  `json:"background"`
+		Align         *string  `json:"align"`
+		LineHeight    *float64 `json:"lineHeight"`
+		LetterSpacing *float64 `json:"letterSpacing"`
+	}
+	if err := json.Unmarshal([]byte(args[3].String()), &raw); err != nil {
+		return nil, err
+	}
+	var fontData []byte
+	if len(args) > 4 && !isNilValue(args[4]) {
+		var err error
+		fontData, err = e.bytesFromJS(args[4])
+		if err != nil {
+			return nil, err
+		}
+	}
+	if raw.Size != nil && (math.IsNaN(*raw.Size) || math.IsInf(*raw.Size, 0) || *raw.Size <= 0) {
+		return nil, fmt.Errorf("invalid table font size")
+	}
+	if raw.Font != nil && strings.TrimSpace(*raw.Font) == "" {
+		return nil, fmt.Errorf("invalid table font")
+	}
+	if raw.Color != nil && *raw.Color == "" {
+		return nil, fmt.Errorf("invalid table text color")
+	}
+	hasChange := len(fontData) > 0 || raw.Font != nil || raw.Size != nil || raw.Color != nil || raw.Bold != nil || raw.Italic != nil || raw.Underline != nil || raw.Strikeout != nil || raw.Shadow != nil || raw.Background != nil || raw.Align != nil || raw.LineHeight != nil || raw.LetterSpacing != nil
+	if !hasChange {
+		if err := e.requireActiveEditor(); err != nil {
+			return nil, err
+		}
+		return tableSelectionResult(e.editorSummary(), nil, id)
+	}
+	var fontID string
+	hasFont := false
+	if raw.Font != nil {
+		fontID, hasFont = strings.TrimSpace(*raw.Font), true
+	}
+	var colorValue string
+	if raw.Color != nil {
+		parsed, err := parseBrowserRGB(*raw.Color)
+		if err != nil {
+			return nil, err
+		}
+		colorValue = parsed
+	}
+	var bgValue string
+	if raw.Background != nil {
+		parsed, err := parseBrowserRGB(*raw.Background)
+		if err != nil {
+			return nil, err
+		}
+		bgValue = parsed
+	}
+	result, err := e.changeObjects(func() error {
+		if len(fontData) > 0 {
+			added, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if err != nil {
+				return err
+			}
+			fontID, hasFont = added, true
+		}
+		return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+			norm, err := t.ExpandRange(cellRange)
+			if err != nil {
+				return err
+			}
+			for r := norm.StartRow; r <= norm.EndRow; r++ {
+				for c := norm.StartCol; c <= norm.EndCol; c++ {
+					cell := &t.Cells[r][c]
+					if cell.Covered {
+						continue
+					}
+					for i := range cell.Content.Runs {
+						f := &cell.Content.Runs[i].Format
+						if hasFont {
+							f.Font = fontID
+						}
+						if raw.Size != nil {
+							f.Size = *raw.Size
+						}
+						if raw.Color != nil {
+							f.Color = colorValue
+						}
+						if raw.Bold != nil {
+							f.Bold = *raw.Bold
+						}
+						if raw.Italic != nil {
+							f.Italic = *raw.Italic
+						}
+						if raw.Underline != nil {
+							f.Underline = *raw.Underline
+						}
+						if raw.Strikeout != nil {
+							f.Strikeout = *raw.Strikeout
+						}
+						if raw.Shadow != nil {
+							f.Shadow = *raw.Shadow
+						}
+						if raw.Background != nil {
+							f.Background = bgValue
+						}
+					}
+					if raw.Align != nil {
+						cell.Content.Layout.Align = strings.TrimSpace(*raw.Align)
+						for i := range cell.Content.Paragraphs {
+							cell.Content.Paragraphs[i].Align = ""
+						}
+					}
+					if raw.LineHeight != nil {
+						cell.Content.Layout.LineHeight = *raw.LineHeight
+						for i := range cell.Content.Paragraphs {
+							cell.Content.Paragraphs[i].LineHeight = nil
+						}
+					}
+					if raw.LetterSpacing != nil {
+						cell.Content.Layout.LetterSpacing = *raw.LetterSpacing
+						for i := range cell.Content.Paragraphs {
+							cell.Content.Paragraphs[i].LetterSpacing = nil
+						}
+					}
+					if err := t.SetCellRichText(r, c, cell.Content); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+	})
+	return tableSelectionResult(result, err, id)
+}

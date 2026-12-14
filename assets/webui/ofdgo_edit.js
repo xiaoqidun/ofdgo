@@ -2,7 +2,7 @@ import { randomID } from "./ofdgo_util.js";
 
 export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
-const PX_PER_MM = 96 / 25.4;
+export const PX_PER_MM = 96 / 25.4;
 const FORMAT_KEYS = ["font", "size", "color", "bold", "italic", "underline", "strikeout", "shadow", "background"];
 const RICH_CLIPBOARD = "application/x-ofdgo-rich-text";
 const VIRTUAL_EDIT_THRESHOLD = 200;
@@ -822,9 +822,9 @@ export class CanvasEditor {
 			const item = this.selected;
 			const target = event.target === viewer ? document.elementFromPoint?.(event.clientX, event.clientY) : event.target;
 			if (!event.altKey && this.enabled && item && !item.items && !this.input && !this.options.busy()
-				&& target && (!target.dataset.corner || item.type === "TextObject")
+				&& target && !target.closest(".edit-table-control") && (!target.dataset.corner || item.type === "TextObject")
 				&& this.targetAt({ target, clientX: event.clientX, clientY: event.clientY }) === item) {
-				this.options.onEdit(item, canEditObject(item, "children") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
+				this.options.onEdit(item, (canEditObject(item, "children") || item.type === "TableObject") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
 			}
 		});
 		viewer.addEventListener("scroll", () => this.scroll());
@@ -888,6 +888,12 @@ export class CanvasEditor {
 		if (item.needContour) {
 			node.classList.add("edit-contour");
 			node.classList.toggle("edit-framed", Boolean(item.framed));
+		}
+		if (item.type === "TableObject") {
+			node.classList.add("edit-table");
+			const frame = document.createElement("div");
+			frame.className = "edit-table-frame";
+			node.append(frame);
 		}
 		item.node = node;
 		this.nodes.set(node, item);
@@ -1131,6 +1137,18 @@ export class CanvasEditor {
 					node.classList.remove("edit-contour", "edit-framed");
 					oldItem?.contour?.svg.remove();
 				}
+				const isTable = object.type === "TableObject";
+				node.classList.toggle("edit-table", isTable);
+				const oldTableFrame = node.querySelector(":scope > .edit-table-frame");
+				if (isTable) {
+					if (!oldTableFrame) {
+						const frame = document.createElement("div");
+						frame.className = "edit-table-frame";
+						node.append(frame);
+					}
+				} else if (oldTableFrame) {
+					oldTableFrame.remove();
+				}
 				item.node = node;
 				this.nodes.set(node, item);
 				mountedNodes.push(node);
@@ -1141,6 +1159,7 @@ export class CanvasEditor {
 					&& !node.style.transform && !item.artwork?.hasAttribute("transform")
 					&& oldItem.x === item.x && oldItem.y === item.y && oldItem.width === item.width && oldItem.height === item.height
 					&& !item.oriented && !oldItem.oriented && !item.frame && !oldItem.frame && !item.shape && !oldItem.shape && !item.textFrame && !oldItem.textFrame
+					&& !item.table && !oldItem.table
 					&& (!item.contour || sameContour));
 				if (!unchanged) this.place(item);
 			} else if (oldItem?.node) {
@@ -1329,6 +1348,10 @@ export class CanvasEditor {
 			this.placeFrame(item, change);
 			return;
 		}
+		if (item.type === "TableObject" && item.table?.matrix) {
+			this.placeTable(item, { x: 0, y: 0, width: item.table.width, height: item.table.height }, change);
+			return;
+		}
 		if (item.shape) {
 			this.placeShape(item, { x: item.geometry.x + change.x + (item.geometry.x - item.x) * (change.scale - 1),
 				y: item.geometry.y + change.y + (item.geometry.y - item.y) * (change.scale - 1),
@@ -1396,6 +1419,29 @@ export class CanvasEditor {
 				rect.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
 				paintShape(rect, "rectangle", box);
 			}
+		}
+	}
+
+	placeTable(item, box, change = { x: 0, y: 0, scale: 1 }) {
+		if (!item.node || !item.table?.matrix) return;
+		const matrix = item.table.matrix;
+		const bounds = this.placeFramedBox(item, matrix, box, change);
+		const [a, b, c, d, e, f] = matrix;
+		const scale = change.scale;
+		const tx = (a * box.x + c * box.y + e - bounds.x) * scale * PX_PER_MM;
+		const ty = (b * box.x + d * box.y + f - bounds.y) * scale * PX_PER_MM;
+		const tableScale = scale * ((Math.hypot(a, b) + Math.hypot(c, d)) / 2 || 1);
+		const transform = `matrix(${a * scale},${b * scale},${c * scale},${d * scale},${tx},${ty})`;
+		const width = `${box.width * PX_PER_MM}px`, height = `${box.height * PX_PER_MM}px`;
+		const frame = item.node.querySelector(":scope > .edit-table-frame");
+		if (frame) {
+			Object.assign(frame.style, { width, height, transform });
+			frame.style.setProperty("--table-scale", String(tableScale));
+		}
+		const overlay = item.node.querySelector(":scope > .edit-table-overlay");
+		if (overlay) {
+			Object.assign(overlay.style, { width, height, transform });
+			overlay.style.setProperty("--table-scale", String(tableScale));
 		}
 	}
 
@@ -1512,6 +1558,7 @@ export class CanvasEditor {
 			if (item.node) {
 				item.node.classList.remove("selected", "multi-selected");
 				item.node.setAttribute("data-pressed", "false");
+				item.node.querySelector(".edit-table-overlay")?.remove();
 				for (const handle of [...item.node.children]) {
 					if (handle.dataset.corner) handle.remove();
 				}
@@ -1635,15 +1682,18 @@ export class CanvasEditor {
 		}
 		if (this.input) {
 			if (event.button === 0 && !this.input.input.contains(event.target)) {
+				const target = this.targetAt(event);
+				const surface = event.target.closest(".page-surface");
+				const page = this.pages.get(surface);
+				const point = target?.type === "TableObject" && target.surface
+					? pagePoint(event.clientX, event.clientY, target.surface.getBoundingClientRect(), target.page, this.options.rotation())
+					: null;
 				if (this.input.composing) {
-					this.input.pendingSelectTarget = {
-						target: this.targetAt(event),
-						index: this.pages.get(event.target.closest(".page-surface"))?.index,
-					};
+					this.input.pendingSelectTarget = { target, index: page?.index, point };
 					this.commitText();
 				} else {
 					event.preventDefault();
-					this.selectAfterText(this.targetAt(event), this.pages.get(event.target.closest(".page-surface"))?.index);
+					this.selectAfterText(target, page?.index, point);
 				}
 			}
 			return;
@@ -1680,7 +1730,9 @@ export class CanvasEditor {
 			this.cycleSelection(event);
 			return;
 		}
-		const target = this.targetAt(event);
+		if (event.target.closest(".edit-table-control:not(.edit-table-anchor)")) return;
+		const anchorHit = Boolean(event.target.closest(".edit-table-anchor"));
+		const target = anchorHit ? this.selected : this.targetAt(event);
 		const page = this.pages.get(event.target.closest(".page-surface"));
 		if (page) this.options.onPage?.(page.index);
 		if (event.target.closest(".edit-object, .edit-selection") || target) event.preventDefault();
@@ -1690,17 +1742,21 @@ export class CanvasEditor {
 			this.startMarquee(event, additive);
 			return;
 		}
-		if (additive && !event.target.dataset.corner) {
+		const wasSelected = target === this.selected;
+		if (additive && !event.target.dataset.corner && !(target.type === "TableObject" && event.shiftKey && !event.ctrlKey && !event.metaKey && !this.multiple && wasSelected)) {
 			this.select(target, true);
 			return;
 		}
-		if (target !== this.selected && !this.items().includes(target)) this.select(target);
+		if (!wasSelected && !this.items().includes(target)) this.select(target);
 		const node = target === this.selected ? target.node : this.selected?.node || target?.node;
 		if (!node || this.options.busy()) {
 			return;
 		}
 		const item = this.selected;
 		const corner = !item.items || target === item ? resizeCorner(node, event) : "";
+		if (wasSelected && !item.items && item.type === "TableObject" && !corner && !anchorHit) {
+			if (this.options.isTableCellMode?.(item) && this.options.onTablePointerDown?.(item, event)) return;
+		}
 		if (corner === "rotate") {
 			if (!canRotateObject(item)) return;
 			const rect = item.surface.getBoundingClientRect(), rotation = this.options.rotation();
@@ -1723,6 +1779,7 @@ export class CanvasEditor {
 			item, pointerID: event.pointerId, corner,
 			rect: item.surface.getBoundingClientRect(), rotation: this.options.rotation(),
 			clientX: event.clientX, clientY: event.clientY,
+			tableClickSelect: Boolean(wasSelected && !item.items && item.type === "TableObject" && !corner && !anchorHit),
 		};
 		this.viewer.setPointerCapture(event.pointerId);
 	}
@@ -1740,6 +1797,18 @@ export class CanvasEditor {
 
 	contains(item, point, tolerance = 0) {
 		if (point.x < item.x - tolerance || point.x > item.x + item.width + tolerance || point.y < item.y - tolerance || point.y > item.y + item.height + tolerance) return false;
+		if (item.type === "TableObject" && item.table?.matrix) {
+			const [a, b, c, d, e, f] = item.table.matrix;
+			const det = a * d - b * c;
+			if (Number.isFinite(det) && Math.abs(det) > 1e-9) {
+				const lx = (d * (point.x - e) - c * (point.y - f)) / det;
+				const ly = (-b * (point.x - e) + a * (point.y - f)) / det;
+				const tolX = tolerance / (Math.hypot(a, b) || 1);
+				const tolY = tolerance / (Math.hypot(c, d) || 1);
+				return lx >= -tolX && lx <= item.table.width + tolX && ly >= -tolY && ly <= item.table.height + tolY;
+			}
+			return true;
+		}
 		if (!item.contours) return point.x >= item.x && point.x <= item.x + item.width && point.y >= item.y && point.y <= item.y + item.height;
 		this.hitContext ||= document.createElement("canvas").getContext("2d");
 		const paths = this.ensureHitPaths(item);
@@ -1765,8 +1834,10 @@ export class CanvasEditor {
 		if (event.target.dataset.corner) return direct;
 		if (direct && !direct.contours && (!direct.parent || this.selectedParentPrefixes.has(direct.parent))) {
 			if (direct.items || hitNode?.classList.contains("edit-selection")) return direct;
+			const rotatedTable = direct.type === "TableObject" && direct.table?.matrix
+				&& (Math.abs(direct.table.matrix[1]) > 1e-6 || Math.abs(direct.table.matrix[2]) > 1e-6);
 			const surface = direct.surface || event.target.closest(".page-surface");
-			if (!direct.virtual && !this.pages.get(surface)?.virtual) return direct;
+			if (!rotatedTable && !direct.virtual && !this.pages.get(surface)?.virtual) return direct;
 		}
 		return this.itemsAt(event)[0];
 	}
@@ -1784,13 +1855,16 @@ export class CanvasEditor {
 			: this.contains(item, point, tolerance));
 	}
 
-	async selectAfterText(target, index) {
+	async selectAfterText(target, index, point = null) {
 		const clearSeq = this.clearSeq;
 		if (!await this.commitText() || this.clearSeq !== clearSeq || this.input || !this.enabled || this.options.busy() || this.tool) return;
 		if (index !== undefined) this.options.onPage?.(index);
 		if (target) {
 			const item = this.pageItem(target.index, target.id);
-			if (item) this.select(item);
+			if (item) {
+				this.select(item);
+				if (item.type === "TableObject" && point) this.options.onTableSelectPoint?.(item, point);
+			}
 		} else if (index !== undefined) this.select(null);
 		this.focus();
 	}
@@ -1952,6 +2026,19 @@ export class CanvasEditor {
 			Object.assign(drag.item.node.style, { left: `${drag.box.x * PX_PER_MM}px`, width: `${drag.box.width * PX_PER_MM}px` });
 			return;
 		}
+		if (drag.item.type === "TableObject" && drag.item.table?.matrix && drag.corner.length === 1) {
+			drag.item.previewed = true;
+			const table = drag.item.table;
+			const frame = { box: { x: 0, y: 0, width: table.width, height: table.height }, matrix: table.matrix };
+			drag.box = reshapeFrame(frame, to.x - from.x, to.y - from.y, drag.corner, false);
+			this.placeTable(drag.item, drag.box);
+			if (table.width > 1e-6 && table.height > 1e-6) {
+				const matrix = new DOMMatrix(table.matrix), sx = drag.box.width / table.width, sy = drag.box.height / table.height;
+				const transform = matrix.translate(drag.box.x, drag.box.y).scale(sx, sy).multiply(matrix.inverse());
+				drag.item.artwork?.setAttribute("transform", `matrix(${[transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ")})`);
+			}
+			return;
+		}
 		if (canEditObject(drag.item, "stretch") && drag.corner.length === 1) {
 			drag.item.previewed = true;
 			drag.box = reshapeBox({ geometry: drag.item }, to.x - from.x, to.y - from.y, drag.corner, false);
@@ -2013,7 +2100,8 @@ export class CanvasEditor {
 			}
 			return;
 		}
-		const transform = drag.item.type === "TextObject" ? textTransform : drag.item.frame && drag.corner ? frameTransform : objectTransform;
+		const transform = drag.item.type === "TextObject" ? textTransform
+			: (drag.item.frame || drag.item.type === "TableObject" && drag.item.table?.matrix) && drag.corner ? frameTransform : objectTransform;
 		drag.change = transform(drag.item, to.x - from.x, to.y - from.y, drag.corner);
 		if (!drag.corner) {
 			drag.axis = event.shiftKey ? Math.abs(drag.change.x) >= Math.abs(drag.change.y) ? "x" : "y" : "";
@@ -2212,7 +2300,9 @@ export class CanvasEditor {
 			drag.extent?.remove();
 			this.releaseCapture(drag.pointerID);
 			const frame = drag.item.textFrame;
-			const geometry = drag.item.oriented?.box || drag.item.geometry || (frame ? { x: drag.item.x, width: textFrameBox(drag.item).width } : drag.item);
+			const geometry = drag.item.type === "TableObject" && drag.item.table
+				? { x: 0, y: 0, width: drag.item.table.width, height: drag.item.table.height }
+				: drag.item.oriented?.box || drag.item.geometry || (frame ? { x: drag.item.x, width: textFrameBox(drag.item).width } : drag.item);
 			const changed = Object.keys(drag.box).some((key) => drag.box[key] !== geometry[key]);
 			const apply = drag.item.shape || drag.item.oriented ? this.options.onReshape : canEditObject(drag.item, "stretch") ? this.options.onResize : this.options.onTextWidth;
 			const cleanupPreview = () => {
@@ -2240,7 +2330,13 @@ export class CanvasEditor {
 				() => this.restoreItem(drag.item),
 				() => this.restoreItem(drag.item)
 			);
-		} else this.cancel();
+		} else {
+			const clickTable = Boolean(drag.tableClickSelect && !drag.change && !drag.box && drag.item === this.selected);
+			const clickPoint = clickTable ? (drag.origin || pagePoint(drag.clientX, drag.clientY, drag.rect, drag.item.page, drag.rotation)) : null;
+			const clickItem = drag.item;
+			this.cancel();
+			if (clickTable && clickPoint) this.options.onTableSelectPoint?.(clickItem, clickPoint);
+		}
 	}
 
 	cancel() {
@@ -2940,6 +3036,7 @@ export class CanvasEditor {
 		if (this.input || !this.enabled || !this.selected || this.options.busy() || this.nudgeCommit || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
 			return;
 		}
+		if (!this.drag && !this.nudge && this.options.onTableKeyDown?.(event)) return;
 		if (event.key === "Tab" && !this.drag && !this.nudge) {
 			const selectedItems = this.items();
 			const scopeParent = (event.shiftKey ? selectedItems[0] : selectedItems.at(-1))?.parent || "";
@@ -2991,11 +3088,11 @@ export class CanvasEditor {
 	editText(item, face, source = null, rich = null, faces = null) {
 		this.cancel();
 		this.closeText();
-		if (!item.selectionIDs || item.paragraphIDs) this.select(item);
+		if (!item.tableCell && (!item.selectionIDs || item.paragraphIDs)) this.select(item);
 		for (const face of faces?.values() || []) document.fonts.add(face);
 		document.fonts.add(face);
 		const input = document.createElement("div");
-		input.className = "edit-text";
+		input.className = item.tableCell ? "edit-text edit-table-cell-input" : "edit-text";
 		input.setAttribute("dir", "auto");
 		input.contentEditable = "true";
 		input.spellcheck = false;
@@ -3033,12 +3130,21 @@ export class CanvasEditor {
 			document.addEventListener("selectionchange", editing.selectionListener);
 		}
 		if (source) editing.history = { entries: [{ value: item.text, face, fontChoice: item.fontChoice }], index: 0 };
-		this.ensureNode(item);
-		item.artwork?.classList.add("edit-text-source");
-		item.node?.classList.add("edit-text-source");
-		for (const member of hiddenMembers) {
-			member.artwork?.classList.add("edit-text-source");
-			member.node?.classList.add("edit-text-source");
+		if (item.tableCell) {
+			item.tableCell.item.node?.classList.add("edit-table-editing");
+			input.style.background = item.tableCell.background || "#ffffff";
+			input.style.minHeight = `${Math.max(item.height, 4) * PX_PER_MM}px`;
+			if (typeof item.surface?._scale === "number" && Number.isFinite(item.surface._scale)) {
+				input.style.setProperty("--surface-scale", String(item.surface._scale));
+			}
+		} else {
+			this.ensureNode(item);
+			item.artwork?.classList.add("edit-text-source");
+			item.node?.classList.add("edit-text-source");
+			for (const member of hiddenMembers) {
+				member.artwork?.classList.add("edit-text-source");
+				member.node?.classList.add("edit-text-source");
+			}
 		}
 		item.surface.append(input);
 		this.fitTextInput();
@@ -3078,7 +3184,7 @@ export class CanvasEditor {
 				} else if (editing.commitAfterComposition) {
 					const pending = editing.pendingSelectTarget;
 					editing.pendingSelectTarget = null;
-					if (pending) this.selectAfterText(pending.target, pending.index);
+					if (pending) this.selectAfterText(pending.target, pending.index, pending.point);
 					else this.commitText();
 				} else {
 					this.previewSourceText();
@@ -3175,6 +3281,10 @@ export class CanvasEditor {
 				this.textUndo(event.key.toLowerCase() === "y" || event.shiftKey ? 1 : -1);
 			} else if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
 				event.preventDefault();
+				if (editing.item.tableCell && this.options.onTextTab) {
+					this.options.onTextTab(editing, event.shiftKey);
+					return;
+				}
 				if (!event.shiftKey) {
 					if (editing.rich) editing.rich.replace([{ text: "    ", format: { ...editing.rich.typing } }]);
 					else document.execCommand("insertText", false, "    ");
@@ -3230,7 +3340,8 @@ export class CanvasEditor {
 		const { input, frame, item, rich } = editing;
 		const layout = rich?.model.layout || item;
 		const width = Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM + 4;
-		Object.assign(input.style, { width: rich?.model.autoWidth && !layout.wrap ? "max-content" : `${width}px`, minWidth: "4px", minHeight: "0px", height: "auto" });
+		const minHeight = item.tableCell ? `${Math.max(item.height, 4) * PX_PER_MM}px` : "0px";
+		Object.assign(input.style, { width: rich?.model.autoWidth && !layout.wrap ? "max-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
 	}
 
 	setTextError(error) {
@@ -3588,7 +3699,7 @@ export class CanvasEditor {
 			wait.then(saved => {
 				const pending = editing.pendingSelectTarget;
 				editing.pendingSelectTarget = null;
-				if (saved && pending && this.clearSeq === clearSeq) this.selectAfterText(pending.target, pending.index);
+				if (saved && pending && this.clearSeq === clearSeq) this.selectAfterText(pending.target, pending.index, pending.point);
 			});
 			return wait;
 		}
@@ -3610,7 +3721,7 @@ export class CanvasEditor {
 			editing.input.contentEditable = "false";
 			let saved = false;
 			try {
-				saved = value === "" && !editing.item.draft && (!editing.item.selectionIDs || editing.item.paragraphIDs)
+				saved = value === "" && !editing.item.draft && !editing.item.tableCell && (!editing.item.selectionIDs || editing.item.paragraphIDs)
 					? await this.options.onDelete(editing.item.paragraphIDs ? { ...editing.item, id: editing.item.paragraphIDs, items: editing.item.items } : editing.item)
 					: editing.rich ? await this.options.onCommitRichText(editing.item, editing.rich.model, editing.rich.fonts)
 					: await this.options.onCommitText(editing.style ? { ...editing.item, ...editing.style } : editing.item, value, editing.fontData, editing.style?.color ?? null, !!editing.reflow);
@@ -3625,7 +3736,7 @@ export class CanvasEditor {
 			} else {
 				editing.saving = false;
 				const keepHidden = target => {
-					if (!target) return;
+					if (!target || target.tableCell) return;
 					if (!target.artwork?.isConnected && target.surface?.isConnected && target.id) {
 						const selector = target.parent ? `[data-ofd-child="${CSS.escape(target.id)}"]` : `[data-ofd-object="${CSS.escape(target.id)}"]`;
 						target.artwork = target.surface.querySelector(selector) || target.artwork;
@@ -3659,6 +3770,11 @@ export class CanvasEditor {
 			if (editing.selectionListener) document.removeEventListener("selectionchange", editing.selectionListener);
 			editing.rich?.destroy();
 			editing.input.remove();
+			if (editing.item.tableCell) {
+				editing.item.tableCell.item.node?.classList.remove("edit-table-editing");
+				const currentTable = this.pageItem(editing.item.tableCell.item.index, editing.item.tableCell.item.id);
+				currentTable?.node?.classList.remove("edit-table-editing");
+			}
 			const clearSource = node => {
 				if (!node) return;
 				node.classList.remove("edit-text-source");
@@ -3863,7 +3979,8 @@ export function objectTransform(box, dx, dy, corner = "") {
 export function frameTransform(item, dx, dy, corner = "") {
 	if (!corner) return { x: dx, y: dy, scale: 1 };
 	if (!(item.width > 1e-6 && item.height > 1e-6)) return { x: 0, y: 0, scale: 1 };
-	const { box, matrix } = item.frame, [a, b, c, d, e, f] = matrix;
+	const { box, matrix } = item.frame || { box: { x: 0, y: 0, width: item.table.width, height: item.table.height }, matrix: item.table.matrix };
+	const [a, b, c, d, e, f] = matrix;
 	const lx = corner.includes("w") ? box.x : box.x + box.width;
 	const ly = corner.includes("n") ? box.y : box.y + box.height;
 	const fx = corner.includes("w") ? box.x + box.width : box.x;
@@ -4027,7 +4144,7 @@ function measureContext() {
 	return textMeasureContext ||= document.createElement("canvas").getContext("2d");
 }
 
-function orientedCursor(corner, matrix, rotation) {
+export function orientedCursor(corner, matrix, rotation) {
 	const [a, b, c, d] = matrix;
 	const lx = corner.includes("e") ? 1 : corner.includes("w") ? -1 : 0;
 	const ly = corner.includes("s") ? 1 : corner.includes("n") ? -1 : 0;

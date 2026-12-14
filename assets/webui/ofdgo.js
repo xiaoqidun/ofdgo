@@ -2,6 +2,7 @@ import { SVG_NAMESPACE, CanvasEditor, canEditObject, editTextValue, richTextMode
 import { FontManager, FontPicker, SizePicker, parseTextSizePoints } from "./ofdgo_font.js";
 import { nativeHost, createEngineWorker, engineLimits, documentBytes, saveFilePicker, directoryPicker } from "./ofdgo_host.js";
 import { PrintDialog } from "./ofdgo_print.js";
+import { createTableController } from "./ofdgo_table.js";
 import { DocumentDialogs, SelectPicker, VirtualList, randomID, setInputFiles } from "./ofdgo_util.js";
 import { MM_TO_PX, SCROLL_SEGMENT_SIZE, createPageView, createCacheMaps } from "./ofdgo_view.js";
 
@@ -286,15 +287,43 @@ const el = {
 	drawLineButton: document.querySelector("#drawLineButton"),
 	arrowButton: document.querySelector("#arrowButton"),
 	arrowTool: document.querySelector("#arrowTool"),
-	drawRectangleButton: document.querySelector("#drawRectangleButton"),
-	drawEllipseButton: document.querySelector("#drawEllipseButton"),
+	shapeButton: document.querySelector("#shapeButton"),
+	shapeTool: document.querySelector("#shapeTool"),
+	insertTableButton: document.querySelector("#insertTableButton"),
+	tableGridPopover: document.querySelector("#tableGridPopover"),
+	tableGridSize: document.querySelector("#tableGridSize"),
+	tableGridMatrix: document.querySelector("#tableGridMatrix"),
+	tableGridCustom: document.querySelector("#tableGridCustom"),
+	editorImageGroup: document.querySelector("#editorImageGroup"),
+	editorTableGroup: document.querySelector("#editorTableGroup"),
+	tableRowCol: document.querySelector("#tableRowCol"),
+	tableMergeButton: document.querySelector("#tableMergeButton"),
+	tableBorder: document.querySelector("#tableBorder"),
+	tableAlign: document.querySelector("#tableAlign"),
+	tableSettingsButton: document.querySelector("#tableSettingsButton"),
+	tablePanel: document.querySelector("#tablePanel"),
+	tableForm: document.querySelector("#tableForm"),
+	tablePanelTitle: document.querySelector("#tablePanelTitle"),
+	tableRowsInput: document.querySelector("#tableRowsInput"),
+	tableColsInput: document.querySelector("#tableColsInput"),
+	tableHeightMode: document.querySelector("#tableHeightMode"),
+	tablePadV: document.querySelector("#tablePadV"),
+	tablePadH: document.querySelector("#tablePadH"),
+	tableHeaderCheck: document.querySelector("#tableHeaderCheck"),
+	tablePresetSelect: document.querySelector("#tablePresetSelect"),
+	tableStatus: document.querySelector("#tableStatus"),
+	tableCancel: document.querySelector("#tableCancel"),
+	tableSubmit: document.querySelector("#tableSubmit"),
 	eraseButton: document.querySelector("#eraseButton"),
 	eraseMode: document.querySelector("#eraseMode"),
 	shapeFill: document.querySelector("#shapeFill"),
+	shapeFillLabel: document.querySelector("#shapeFillLabel"),
 	shapeFillColor: document.querySelector("#shapeFillColor"),
 	shapeStroke: document.querySelector("#shapeStroke"),
+	shapeStrokeLabel: document.querySelector("#shapeStrokeLabel"),
 	shapeStrokeColor: document.querySelector("#shapeStrokeColor"),
 	shapeWidth: document.querySelector("#shapeWidth"),
+	shapeGroupTitle: document.querySelector("#shapeGroupTitle"),
 	undoButton: document.querySelector("#undoButton"),
 	redoButton: document.querySelector("#redoButton"),
 	insertTextButton: document.querySelector("#insertTextButton"),
@@ -669,7 +698,7 @@ const selectPicker = new SelectPicker(
 const textFormatButtons = [...document.querySelectorAll("[data-text-format]")];
 const textAlignButtons = [...document.querySelectorAll("[data-text-align]")];
 const textBackground = document.querySelector("#textBackground");
-let arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#000000", textBackgroundChoice = "#facc15", shapeFillColorChoice = "#dcefeb", shapeStrokeColorChoice = "#000000";
+let shapeToolMode = "rectangle", arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#000000", textBackgroundChoice = "#facc15", shapeFillColorChoice = "#dcefeb", shapeStrokeColorChoice = "#000000";
 const editorInputs = new Map();
 const annotationFields = Object.fromEntries(["CreateForm", "CreateCancel", "Content", "Old", "Font", "Text", "TextRow", "Color", "Image", "ImageRow", "Author", "LinkKind", "Address", "AddressRow", "Target", "TargetRow", "X", "Y", "Width", "Height", "Angle", "Opacity", "Tile", "Gap", "GapRow", "Placement", "PlacementLabel", "Pick", "Scope", "Pages"].map(key => [key, document.querySelector(`#annotation${key}`)]));
 const annotationList = new VirtualList(el.annotationsList, createAnnotationRow);
@@ -715,7 +744,14 @@ const canvasEditor = new CanvasEditor(el.viewerPanel, {
 		el.undoButton.disabled = !state.ready || state.exporting || !state.editorInfo?.canUndo && !canvasEditor.nudgeChanged();
 	},
 	onReshape: (item, box) => changeDocument("ofdgoReshapeObject", item, box.x, box.y, box.width, box.height, Boolean(item.oriented)),
-	onResize: (item, box) => changeDocument("ofdgoResizeObjects", { ...item, id: [item.id] }, box.x, box.y, box.width, box.height),
+	onResize: (item, box) => item.type === "TableObject"
+		? tableController.runAction(item, "resizeTable", { x: box.x, y: box.y, width: box.width, height: box.height })
+		: changeDocument("ofdgoResizeObjects", { ...item, id: [item.id] }, box.x, box.y, box.width, box.height),
+	isTableCellMode: item => tableController.isCellMode(item),
+	onTablePointerDown: (item, event) => tableController.handlePointerDown(item, event),
+	onTableSelectPoint: (item, point) => tableController.selectCellAtPoint(item, point),
+	onTableKeyDown: event => tableController.handleKeyDown(event),
+	onTextTab: (editing, shift) => tableController.handleTextTab(editing, shift),
 	onTextWidth: (item, box) => item.richText
 		? saveRichText(item, { ...item.richText, layout: { ...item.richText.layout, wrap: true } }, [], { ...item, frameWidth: box.width, frameOffset: box.x - item.x })
 		: changeDocument("ofdgoLayoutText", item, box.x - item.x, box.width, true, item.align || "", item.paragraphHeight || 0, item.letterSpacing || 0, ...textIndents(item)),
@@ -780,6 +816,7 @@ const canvasEditor = new CanvasEditor(el.viewerPanel, {
 		: changeDocument("ofdgoUpdateText", item, value, fontData || null, item.size, color, reflow),
 	onTextChange: () => {
 		const editing = canvasEditor.input;
+		if (editing?.item?.tableCell && editing.item.surface) pageView.syncSurfaceOverlayScale(editing.item.surface);
 		updatePendingChanges();
 		if (editing?.rich || editing?.source) updateObjectControls(canvasEditor.selected);
 		if (editing?.source) updateTextFonts(canvasEditor.selected, true);
@@ -799,7 +836,7 @@ const pageView = createPageView({
 	get tabs() { return workspace.tabs; },
 	callPageText, callRenderPage, callWASM, cancelOperation, canvasEditor, clearRegionHighlights, clearSurfaceOverlays, commitPendingEdit, documentTab, el,
 	enablePageDrag, formatSize, hasPendingCanvasEdit, isDocumentSelection, isForegroundDocument, mountAnnotationNotes,
-	mountEditorObjects, mountPageLinks, pageCan, pageIndexByID, pageStatus,
+	mountEditorObjects, mountPageLinks, onRotate: () => tableController.syncOverlay(tableController.activeItem()), pageCan, pageIndexByID, pageStatus,
 	releaseMediaPlayers, renderSearchHighlights, loadEditorMembers, scheduleOpenActions, selectThumbnailPage,
 	setBusy, setPageOpenAction, setProgress, setStatus, showError, syncPageID, syncPageSelection, syncThumbnailTabIndex,
 	updateControls, updateEditorTools, updatePageNavigationControls, updateZoomControls, wasmRequests,
@@ -809,6 +846,81 @@ let resourceManager = createResourceManager();
 let settings = createSettings();
 let invoicePanel = createInvoicePanel();
 let state = createDocumentState();
+
+async function resolveTableInsertFont(tab) {
+	const target = tab.state;
+	let font = target.textDefaults.fontChoice || target.textFonts[Number(fontPicker.value)];
+	if (!font || font.disabled) {
+		const embedded = target.doc?.fonts?.find(item => item.embedded);
+		if (embedded) return { id: embedded.id, data: null };
+		font = fontManager.editorFonts().find(item => !item.disabled);
+	}
+	if (!font || font.disabled) {
+		setStatus("尚未添加字体");
+		el.textFont.focus();
+		return null;
+	}
+	const key = font.embedded ? font.id.slice(9) : "";
+	if (key && target.doc?.fonts?.some(item => item.id === key && item.embedded)) {
+		return { id: key, data: null };
+	}
+	const data = await readTextFont(font, tab);
+	return { id: "", data };
+}
+
+async function loadCellRichFonts(item, model, tab = documentTab()) {
+	const wasmSeq = tab.state.wasmSeq;
+	const callWASM = (name, ...args) => {
+		if (tab.closed || wasmSeq !== tab.state.wasmSeq) throw new Error("文档已更改");
+		return callTabWASM(tab, name, ...args);
+	};
+	const nonEmpty = model.runs.some(run => run.text);
+	const fontData = nonEmpty ? await callWASM("ofdgoRichTextFonts", JSON.stringify(model)) : [];
+	const resources = new Map(fontData.map(font => [font.key, font.data]));
+	const faces = new Map(), pending = [...new Set(model.runs.map(run => run.format.font).filter(Boolean))];
+	await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
+		while (pending.length) {
+			const id = pending.shift();
+			let data = resources.get(id);
+			if (!data) {
+				const loaded = await callWASM("ofdgoEditorFont", id, false, item.index, item.id);
+				data = loaded?.bytes;
+				if (data) resources.set(id, data);
+			}
+			if (!data) throw new Error("字体不可用");
+			const face = await new FontFace(`ofdgo-table-${randomID()}`, data, fontFaceStyle(data)).load();
+			if (tab.closed || wasmSeq !== tab.state.wasmSeq) throw new Error("文档已更改");
+			faces.set(id, face);
+		}
+	}));
+	const firstID = model.runs[0]?.format?.font;
+	return { firstFace: faces.get(firstID) || faces.values().next().value, faces, resources };
+}
+
+const tableController = createTableController({
+	el,
+	getState: () => state,
+	getCanvasEditor: () => canvasEditor,
+	getDocumentTab: documentTab,
+	isForegroundDocument,
+	changeDocument,
+	waitLightEdit,
+	commitPendingEdit,
+	hasPendingCanvasEdit,
+	pageCan,
+	visiblePageBounds,
+	updateObjectControls,
+	syncColorIndicator,
+	displayPoints,
+	pointsMillimeters,
+	inputMillimeters,
+	requestLocalFontsBeforeOpen,
+	resolveTableInsertFont,
+	loadCellRichFonts,
+	setBusy,
+	showError,
+	getDocumentDialogs: () => documentDialogs,
+});
 let remoteDownload = null;
 let wasmWorker = null;
 let wasmRequestID = 0;
@@ -1734,9 +1846,28 @@ for (const [button, direction, command] of [[el.undoButton, -1, "ofdgoUndo"], [e
 		await changeDocument(command);
 	});
 }
-for (const [button, tool] of [[el.drawLineButton, "line"], [el.drawRectangleButton, "rectangle"], [el.drawEllipseButton, "ellipse"]]) {
+for (const [button, tool] of [[el.drawLineButton, "line"]]) {
 	editorClick(button, () => toggleDrawingTool(tool));
 }
+editorClick(el.shapeButton, () => toggleDrawingTool(shapeToolMode));
+el.shapeTool.addEventListener("change", async () => {
+	const tab = documentTab(), content = documentContentKey(state);
+	const current = () => isForegroundDocument(tab) && state.editing && content === documentContentKey(state) && !document.body.hasAttribute("data-busy");
+	const tool = el.shapeTool.value;
+	el.shapeTool.value = "";
+	if (!current() || !tool) return;
+	await waitLightEdit(tab);
+	if (!current()) return;
+	if (!await canvasEditor.flushInk() || !current()) return;
+	if ((canvasEditor.nudge || canvasEditor.nudgeCommit) && (!await canvasEditor.commitNudge() || !current())) return;
+	if (await canvasEditor.commitText() && current() && await canvasEditor.commitCrop() && current()) {
+		await waitLightEdit(tab);
+		if (!current()) return;
+		shapeToolMode = tool;
+		activateDrawingTool(tool);
+		updateControls();
+	}
+});
 editorClick(el.arrowButton, () => toggleDrawingTool(arrowToolMode));
 editorClick(el.penButton, () => {
 	canvasEditor.select(null);
@@ -3168,7 +3299,7 @@ function handleKeyDown(event) {
 function formDialogOpen() {
 	if (documentTab().print?.context) return true;
 	return el.confirmPanel.open || el.appearancePanel.open || Boolean(sealPreview || resourceManager.pick) || el.aboutPanel.open || el.closePanel.open || el.attachmentDialog.open || settingsElements.Panel.open || fontBindingElements.Panel.open || el.signPanel.open || el.verifyPanel.open || el.credentialsPanel.open || el.encryptionPanel.open || batchElements.Panel.open || el.exportPanel.open || el.createPanel.open || el.insertPanel.open || el.pagePanel.open || el.paragraphPanel.open || el.importPanel.open || el.infoPanel.open || el.documentPanel.open
-		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open;
+		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open || el.tablePanel.open || tableController.isDialogOpen();
 }
 
 async function openAboutPanel() {
@@ -4485,6 +4616,7 @@ function detachDocumentView() {
 	resourceManager.sequence++;
 	settings.sequence++;
 	fontBinding.sequence++;
+	tableController.closeGridPopover();
 	selectPicker.close();
 	fontPicker.close();
 	fontPicker.changing = null;
@@ -6265,6 +6397,10 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 		}
 		return;
 	}
+	if (item.type === "TableObject" && item.table) {
+		await tableController.editCellAtPoint(item, point);
+		return;
+	}
 	if (!item.richText && canEditObject(item, "children")) return selectCompositeContent(item, point);
 	if (item.type === "Annotation") {
 		editAnnotationDetails(item);
@@ -6482,6 +6618,10 @@ function openInsertPanel(item = null) {
 }
 
 function currentTextStyle() {
+	if (!canvasEditor.input && canvasEditor.selected?.type === "TableObject" && !canvasEditor.selected.items) {
+		const cellStyle = tableController.currentCellStyle(canvasEditor.selected);
+		if (cellStyle) return cellStyle;
+	}
 	const text = selectedText(canvasEditor.selected) || state.textDefaults;
 	if (canvasEditor.input?.rich) {
 		const rich = canvasEditor.input.rich, layout = richTextLayout(rich.model, ...rich.selection());
@@ -6664,6 +6804,11 @@ async function changeRangeFormat(key, value) {
 			updateObjectControls(null); return true;
 		}
 		const item = canvasEditor.selected;
+		if (!canvasEditor.input && item?.type === "TableObject" && !item.items) {
+			const current = currentTextStyle()[key];
+			const patch = { [key]: value ?? (key === "background" ? current ? "" : textBackgroundChoice : current !== true) };
+			return tableController.formatCells(item, patch);
+		}
 		if (!canvasEditor.input && item) {
 			const reflow = !canEditObject(item, "layoutKnown");
 			if (reflow && !await confirmTextReflow(item)) return false;
@@ -6732,6 +6877,11 @@ async function validateRichText(item, model, width, fonts = []) {
 }
 
 function saveRichText(item, model, fonts = [], box = item) {
+	if (item.tableCell) {
+		const width = box.frameWidth ?? item.textFrame?.width ?? box.width;
+		return changeDocument("ofdgoTableCellRichText", item.tableCell.item, item.tableCell.row, item.tableCell.col, JSON.stringify(model),
+			() => validateRichText(item, model, width, fonts));
+	}
 	if (item.paragraphIDs) {
 		const width = box.frameWidth ?? item.textFrame?.width ?? box.width;
 		const boundary = { x: box.x, y: box.y, width, height: box.height };
@@ -6898,6 +7048,20 @@ async function readTextFont(font, tab = documentTab()) {
 }
 
 function updateTextFonts(item, refresh = false, preserve = false) {
+	if (!canvasEditor.input && item && !item.items && item.type === "TableObject" && item.table) {
+		const style = tableController.currentCellStyle(item);
+		const id = style?.font || null;
+		const key = `table:${item.id}:${id || "mixed"}`;
+		if (refresh || state.textFontID !== key) {
+			state.textFontID = key;
+			state.textFonts = editorFonts(id ? { font: id, fontName: style.fontName || id } : null);
+			const mixed = !id;
+			fontPicker.setFonts(state.textFonts, mixed ? null : state.textFonts[0], preserve);
+			const placeholder = mixed ? "混合" : "";
+			if (el.textFont.placeholder !== placeholder) el.textFont.placeholder = placeholder;
+		}
+		return;
+	}
 	item = selectedText(item);
 	const rich = canvasEditor.input?.rich;
 	if (rich) {
@@ -7030,6 +7194,43 @@ async function changeTextFace(font, key, value) {
 	if (!state.ready || document.body.hasAttribute("data-busy")) return false;
 	const editing = canvasEditor.input;
 	const current = () => isForegroundDocument(tab) && openSeq === state.openSeq && canvasEditor.input === editing;
+	if (!editing && canvasEditor.selected?.type === "TableObject" && !canvasEditor.selected.items) {
+		const targetTable = canvasEditor.selected;
+		if (key === "bold" || key === "italic") {
+			const saved = await tableController.formatCells(targetTable, { [key]: Boolean(value) });
+			if (!saved && isForegroundDocument(tab)) updateTextFonts(canvasEditor.selected, true);
+			return saved;
+		}
+		if (!font || font.disabled) return false;
+		const embeddedID = font.embedded ? font.id.slice(9) : "";
+		if (embeddedID && state.doc?.fonts?.some(f => f.id === embeddedID && f.embedded)) {
+			const saved = await tableController.formatCells(targetTable, { font: embeddedID });
+			if (!saved && isForegroundDocument(tab)) updateTextFonts(canvasEditor.selected, true);
+			return saved;
+		}
+		const busy = {};
+		tab.editTask = busy;
+		setBusy(true, "", 0, "", tab);
+		let data = null;
+		try {
+			data = await readTextFont(font, tab);
+		} catch (error) {
+			if (current()) {
+				updateTextFonts(canvasEditor.selected, true);
+				showError(error, false);
+			}
+			return false;
+		} finally {
+			if (tab.editTask === busy) { tab.editTask = false; setBusy(false, "", 0, "", tab); }
+		}
+		if (!current() || canvasEditor.selected !== targetTable) {
+			if (isForegroundDocument(tab)) updateTextFonts(canvasEditor.selected, true);
+			return false;
+		}
+		const saved = await tableController.formatCells(targetTable, {}, data);
+		if (!saved && isForegroundDocument(tab)) updateTextFonts(canvasEditor.selected, true);
+		return saved;
+	}
 	if (!editing && !item) {
 		const source = font || state.textDefaults.fontChoice;
 		const bold = key === "bold" ? value : Boolean(state.textDefaults.bold), italic = key === "italic" ? value : Boolean(state.textDefaults.italic);
@@ -7295,6 +7496,8 @@ async function changeTextAlignment(align) {
 			if (!editing.rich && !editing.item.draft && !await confirmTextReflow(editing.item)) return;
 			if (!await ensureRichInput(!canEditObject(editing.item, "layoutKnown")) || !isForegroundDocument(tab) || canvasEditor.input !== editing || editing.alignSequence !== sequence) return;
 			editing.rich.align(align);
+		} else if (!editing && canvasEditor.selected?.type === "TableObject" && !canvasEditor.selected.items) {
+			await tableController.formatCells(canvasEditor.selected, { align });
 		} else await saveTextParagraphs(currentTextStyle(), { align });
 	} catch (error) {
 		if (isForegroundDocument(tab) && canvasEditor.input === editing && (!editing || editing.alignSequence === sequence)) showError(error, false);
@@ -7320,7 +7523,7 @@ async function changeParagraph(wrap, changed) {
 		const patch = wrap !== undefined ? { wrap: Boolean(wrap) } : {};
 		for (const [input, key, original] of [[el.textLineHeight, "lineHeight", item.paragraphHeight], [el.textSpacing, "letterSpacing", item.letterSpacing]]) {
 			if (key !== changed) continue;
-			if (!input.checkValidity()) { updateObjectControls(canvasEditor.selected, true); return false; }
+			if (!input.checkValidity()) { updateObjectControls(item, true); return false; }
 			if (input.value !== "" || original !== undefined) patch[key] = inputMillimeters(input, original || 0);
 		}
 		return changeInputParagraph(patch);
@@ -7337,6 +7540,8 @@ async function changeParagraph(wrap, changed) {
 		if (patch.lineHeight !== undefined) item.paragraphHeight = patch.lineHeight;
 		if (patch.letterSpacing !== undefined) item.letterSpacing = patch.letterSpacing;
 		if (patch.wrap !== undefined) item.wrap = patch.wrap;
+	} else if (item.isTable && canvasEditor.selected?.type === "TableObject") {
+		saved = Boolean(await tableController.formatCells(canvasEditor.selected, patch));
 	} else saved = Boolean(await saveTextParagraphs(item, patch));
 	if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
 	return saved;
@@ -7397,6 +7602,15 @@ async function changeTextStyle(color) {
 		canvasEditor.setTextStyle(color ? { color: selectedColor } : { size });
 		updateObjectControls(canvasEditor.selected, true);
 		return true;
+	}
+	if (!canvasEditor.input && item.isTable && canvasEditor.selected?.type === "TableObject") {
+		if (!color && (sizePoints === null || size === item.size)) {
+			updateObjectControls(canvasEditor.selected, true);
+			return true;
+		}
+		const saved = Boolean(await tableController.formatCells(canvasEditor.selected, color ? { color: selectedColor } : { size }));
+		if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
+		return saved;
 	}
 	if (item.richText) {
 		if (!color && (sizePoints === null || size === item.size)) {
@@ -7488,10 +7702,20 @@ function selectedPath(item) {
 
 async function changeShapeStyle({ target }) {
 	const item = selectedPath(canvasEditor.selected), tab = documentTab();
-	const toggleValue = target === el.shapeFill || target === el.shapeStroke ? !shapePaintPressed(target) : null;
 	if (!state.editing || state.exporting || document.body.hasAttribute("data-busy")) {
 		return false;
 	}
+	const tableEditing = Boolean(canvasEditor.input?.item?.tableCell);
+	const isTableSelected = Boolean(canvasEditor.selected?.type === "TableObject" && !canvasEditor.selected.items);
+	if (tableEditing || isTableSelected) {
+		const isInputTarget = target === el.shapeFillColor || target === el.shapeStrokeColor || target === el.shapeWidth;
+		const snapshotValue = isInputTarget ? target.value : undefined;
+		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab, { requireEditing: true })) return false;
+		if (!isForegroundDocument(tab) || !state.editing || state.exporting || document.body.hasAttribute("data-busy")) return false;
+		const res = tableController.handleShapeStyle(target, snapshotValue);
+		return res !== null ? Boolean(await res) : false;
+	}
+	const toggleValue = target === el.shapeFill || target === el.shapeStroke ? !shapePaintPressed(target) : null;
 	if (canvasEditor.selected && (!item || !canEditObject(item, "paint"))) return false;
 	if (target === el.shapeWidth && (!el.shapeWidth.checkValidity() || Number(el.shapeWidth.value) <= 0)) {
 		el.shapeWidth.value = item ? item.lineWidth === undefined ? "" : String(displayPoints(item.lineWidth)) : "1";
@@ -7551,29 +7775,35 @@ function toggleDrawingTool(tool) {
 
 function updateDrawingControls() {
 	const tool = canvasEditor.tool;
-	const path = selectedPath(canvasEditor.selected);
+	const selected = canvasEditor.selected;
+	const isTable = Boolean(selected && !selected.items && selected.type === "TableObject" && selected.table);
+	const path = isTable ? null : selectedPath(selected);
 	el.insertTextButton.setAttribute("data-pressed", String(tool === "text"));
 	const line = lineShape(tool) || tool.startsWith("pen-") || !tool && lineShape(path?.shape);
-	if (line) {
-		setShapePaintState(el.shapeFill, "false");
-		setShapePaintState(el.shapeStroke, "true");
-	} else if (!path && !shapePaintPressed(el.shapeFill) && !shapePaintPressed(el.shapeStroke)) {
-		setShapePaintState(el.shapeStroke, "true");
+	if (!isTable) {
+		if (line) {
+			setShapePaintState(el.shapeFill, "false");
+			setShapePaintState(el.shapeStroke, "true");
+		} else if (!path && !shapePaintPressed(el.shapeFill) && !shapePaintPressed(el.shapeStroke)) {
+			setShapePaintState(el.shapeStroke, "true");
+		}
 	}
 	const disabled = !state.editing || !state.ready || state.exporting;
 	el.arrowButton.disabled = el.arrowTool.disabled = disabled || !pageCan("insert");
 	el.arrowButton.setAttribute("data-pressed", String(tool === "arrow" || tool === "double-arrow"));
+	el.shapeButton.disabled = el.shapeTool.disabled = el.arrowTool.disabled;
+	el.shapeButton.setAttribute("data-pressed", String(tool === "rectangle" || tool === "ellipse"));
+	el.insertTableButton.disabled = el.arrowTool.disabled;
 	el.penButton.disabled = el.penTool.disabled = el.arrowTool.disabled;
 	el.penButton.setAttribute("data-pressed", String(tool.startsWith("pen-")));
 	el.annotationTool.disabled = disabled;
-	for (const [button, name] of [[el.drawLineButton, "line"], [el.drawRectangleButton, "rectangle"], [el.drawEllipseButton, "ellipse"]]) {
-		button.disabled = disabled || !pageCan("insert");
-		button.setAttribute("data-pressed", String(tool === name));
-	}
+	el.drawLineButton.disabled = disabled || !pageCan("insert");
+	el.drawLineButton.setAttribute("data-pressed", String(tool === "line"));
 	el.eraseButton.disabled = el.eraseMode.disabled = disabled;
 	el.eraseButton.setAttribute("data-pressed", String(tool.startsWith("erase-")));
 	el.selectObjectButton.setAttribute("data-pressed", String(canvasEditor.enabled && !tool));
-	const styleDisabled = disabled || (canvasEditor.selected ? !path || !canEditObject(path, "paint") : !pageCan("insert"));
+	if (isTable) return;
+	const styleDisabled = disabled || (selected ? !path || !canEditObject(path, "paint") : !pageCan("insert"));
 	el.shapeFill.disabled = el.shapeStroke.disabled = styleDisabled || line;
 	el.shapeFillColor.disabled = styleDisabled || line;
 	el.shapeStrokeColor.disabled = styleDisabled;
@@ -7587,7 +7817,7 @@ const LIGHT_EDIT_OPERATIONS = new Set([
 	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoReplaceTextMatch", "ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop",
 	"ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine", "ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle",
 	"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects",
-	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertInk", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
+	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
 	"ofdgoUndo", "ofdgoRedo",
 ]);
 
@@ -7719,7 +7949,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		const scoped = members.some(member => member.scoped);
 		const ids = item ? Array.isArray(item.id) && !item.items ? item.id : members.map(member => member.id) : [];
 		const annotated = !scoped && ids.some(id => typeof id === "string" && (id.startsWith("annotation:") || id.startsWith("signature:")));
-		const inserting = ["ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertInk"].includes(name) || name === "ofdgoSaveRichText" && !item;
+		const inserting = ["ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertInk", "ofdgoInsertTable"].includes(name) || name === "ofdgoSaveRichText" && !item;
 		const editingAnnotation = name === "ofdgoWriteAnnotation" && Boolean(state.annotationCreate?.item);
 		const scopedRichText = scoped && name === "ofdgoSaveRichText";
 		if (scopedRichText) args.push(scope);
@@ -7755,10 +7985,11 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		if (name === "ofdgoProcessFonts") state.fontProcessResult = doc.fontChanges || [];
 		if (name === "ofdgoReplaceText") state.lastReplaceResult = doc.replaceResult || null;
 		if (name === "ofdgoRedactRegions" || name === "ofdgoRedactSearch") state.lastRedactReport = doc.report || null;
-		if (doc.revision === state.editorInfo?.revision && !((name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph") && canvasEditor.input?.refreshPending)) {
+		const isRichTextCommit = name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText";
+		if (doc.revision === state.editorInfo?.revision && !(isRichTextCommit && canvasEditor.input?.refreshPending)) {
 			return true;
 		}
-		const richEditing = (name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph") && canvasEditor.input?.rich && canvasEditor.input;
+		const richEditing = isRichTextCommit && canvasEditor.input?.rich && canvasEditor.input;
 		if (richEditing?.saving) {
 			richEditing.rich.markSaved();
 			richEditing.refreshPending = true;
@@ -7908,7 +8139,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		if (changingFont) err.message = fontBindingError(err.message);
 		if (name === "ofdgoChangeInvoice") err.message = invoiceIssues([err.message]);
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) {
-			if ((name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph") && canvasEditor.input?.saving) {
+			if ((name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText") && canvasEditor.input?.saving) {
 				canvasEditor.setTextError(err);
 			} else if (settingsElements.Panel.open) {
 				settingsElements.Status.textContent = err.message;
@@ -7936,6 +8167,8 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 				el.pageStatus.textContent = err.message;
 			} else if (el.paragraphPanel.open) {
 				el.paragraphStatus.textContent = err.message;
+			} else if (el.tablePanel.open) {
+				el.tableStatus.textContent = err.message;
 			} else if (el.createPanel.open) {
 				el.createStatus.textContent = err.message;
 			} else if (el.importPanel.open) {
@@ -15338,6 +15571,7 @@ function copyEditorSelection(event) {
 		|| !el.viewerPanel.contains(event.target) && !el.editorTools.contains(event.target)
 		|| canvasEditor.input || canvasEditor.crop || canvasEditor.drag || document.body.hasAttribute("data-busy") || formDialogOpen()) return false;
 	const items = canvasEditor.items().slice().sort((a, b) => a.order - b.order);
+	if (tableController.handleCopy(event)) return true;
 	const cut = event.type === "cut";
 	if (!canEditObject(canvasEditor.selected, "copy") || cut && !canEditObject(canvasEditor.selected, "delete")) {
 		event.preventDefault();
@@ -15416,9 +15650,12 @@ async function pasteEditorContent(event) {
 	event.preventDefault();
 	const token = event.clipboardData.getData(OBJECT_CLIPBOARD_TYPE);
 	const files = Array.from(event.clipboardData.files);
-	const value = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+	const html = event.clipboardData.getData("text/html");
+	const plain = event.clipboardData.getData("text/plain");
+	const value = plain.replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
 	if ((canvasEditor.nudge || canvasEditor.nudgeCommit) && !await canvasEditor.commitNudge()) return;
 	if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop || canvasEditor.drag) return;
+	if (!token && !files.length && tableController.handlePaste({ html, plain }, event)) return;
 	const index = state.pageIndex, page = state.doc.pages[index];
 	if (token) {
 		const clipboard = workspace.objectClipboard;
@@ -18964,6 +19201,7 @@ function updateEditorTools() {
 	el.saveAsButton.disabled = el.saveButton.disabled;
 	el.editorTools.hidden = !state.editing;
 	if (!state.editing) {
+		tableController.closeGridPopover();
 		el.editNotice.hidden = true;
 		el.searchReplacePanel.hidden = true;
 		fontPicker.setDisabled(true);
@@ -19007,6 +19245,7 @@ function updateObjectDistribution(item, disabled) {
 }
 
 function updateObjectControls(item, reset = false) {
+	if (item?.isTable) item = canvasEditor.selected;
 	const members = item?.items || (item ? [item] : []);
 	const disabled = !item || Boolean(item.draft) || !state.ready || state.exporting;
 	el.deleteObjectButton.disabled = disabled || !canEditObject(item, "delete");
@@ -19025,19 +19264,21 @@ function updateObjectControls(item, reset = false) {
 	el.resetCropButton.disabled = canEditObject(item, "resetCrop") ? disabled : el.cropImageButton.disabled || !cropping && (item.scoped ? !item.cropped : !item.imageBounds || ["x", "y", "width", "height"].every(key => Math.abs(item[key] - item.imageBounds[key]) < 1e-9));
 	updateObjectDistribution(item, el.objectAlign.disabled);
 	el.editObjectButton.disabled = disabled || (item.items ? !item.items.every(member => member.type === "TextObject" && !member.richText)
+		: item.type === "TableObject" ? !canEditObject(item, "table")
 		: !canEditObject(item, "children") && (item.type === "PathObject"
 		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : item.type === "ImageObject" ? "replaceImage" : "update")));
 	el.editObjectButton.textContent = item?.type === "ImageObject" ? "替换" : "修改";
 	el.multiSelectButton.disabled = !state.editing || !canvasEditor.enabled || !state.ready || state.exporting;
-	const selection = selectedText(item);
+	const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
+	const selection = isTable ? currentTextStyle() : selectedText(item);
 	const text = selection ? currentTextStyle() : state.textDefaults;
 	const selectionEditing = Boolean(canvasEditor.input?.item.selectionIDs);
 	const textDisabled = !state.editing || !state.ready || state.exporting || Boolean(item?.items && !selection) || Boolean(canvasEditor.input?.composing || canvasEditor.input?.saving);
-	fontPicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !canEditObject(item, "replaceFont"));
-	sizePicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && (!canEditObject(item, "reflow") || Boolean(item?.items && !item.selectionIDs && !item.paragraphIDs) && !canEditObject(item, "layoutKnown")));
-	el.textColorButton.disabled = el.textColor.disabled = textDisabled || text !== state.textDefaults && !item.draft && !item.richText && !canEditObject(item, "paint");
-	const formatsDisabled = textDisabled || selectionEditing || Boolean(item && !item.draft && (!selection || !canEditObject(item, "textContent")));
-	const mixedFormat = !formatsDisabled && Boolean(canvasEditor.input?.rich || item?.richText || selection?.items);
+	fontPicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !isTable && !canEditObject(item, "replaceFont"));
+	sizePicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !isTable && (!canEditObject(item, "reflow") || Boolean(item?.items && !item.selectionIDs && !item.paragraphIDs) && !canEditObject(item, "layoutKnown")));
+	el.textColorButton.disabled = el.textColor.disabled = textDisabled || text !== state.textDefaults && !item.draft && !item.richText && !isTable && !canEditObject(item, "paint");
+	const formatsDisabled = textDisabled || selectionEditing || Boolean(item && !item.draft && !isTable && (!selection || !canEditObject(item, "textContent")));
+	const mixedFormat = !formatsDisabled && Boolean(canvasEditor.input?.rich || item?.richText || selection?.items || isTable);
 	for (const button of textFormatButtons) {
 		button.disabled = formatsDisabled;
 		const key = button.dataset.textFormat;
@@ -19059,23 +19300,24 @@ function updateObjectControls(item, reset = false) {
 		el.undoButton.disabled = !state.editorInfo?.canUndo || !state.ready || state.exporting;
 		el.redoButton.disabled = !state.editorInfo?.canRedo || !state.ready || state.exporting;
 	}
+	const tableCellEditing = Boolean(canvasEditor.input?.item?.tableCell);
 	el.textLineHeight.disabled = el.textSpacing.disabled = el.textSize.disabled || selectionEditing;
-	el.textWrap.disabled = el.textLineHeight.disabled || text === state.textDefaults;
+	el.textWrap.disabled = el.textLineHeight.disabled || text === state.textDefaults || isTable || tableCellEditing;
 	const reflow = el.textReflow, positioned = canvasEditor.input?.source && (item?.selectionIDs || !canEditObject(item, "layoutKnown"));
 	reflow.hidden = !positioned;
 	el.textWrap.hidden = !!positioned;
 	reflow.disabled = textDisabled || !canEditObject(item, "reflow") || !!canvasEditor.input?.reflow;
-	el.paragraphButton.disabled = el.textLineHeight.disabled;
+	el.paragraphButton.disabled = el.textLineHeight.disabled || isTable || tableCellEditing;
 	const alignDisabled = el.textSize.disabled || selectionEditing || Boolean(item?.selectionIDs);
-	const layoutKnown = text === state.textDefaults || Boolean(item?.draft) || canEditObject(item, "layoutKnown");
+	const layoutKnown = text === state.textDefaults || Boolean(item?.draft) || isTable || canEditObject(item, "layoutKnown");
 	const rich = canvasEditor.input?.rich;
-	const alignment = item?.items && !item.paragraphIDs ? text.align ?? "" : rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : layoutKnown ? text.align || "left" : "";
+	const alignment = isTable ? text.align ?? "" : item?.items && !item.paragraphIDs ? text.align ?? "" : rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : layoutKnown ? text.align || "left" : "";
 	for (const button of textAlignButtons) {
 		button.disabled = alignDisabled;
 		button.setAttribute("data-pressed", String(!alignDisabled && alignment === button.dataset.textAlign));
 	}
-	el.textLineHeight.placeholder = (rich || item?.richText || item?.items) && text.paragraphHeight === undefined ? "混合" : layoutKnown ? "自动" : "原文";
-	el.textSpacing.placeholder = (rich || item?.richText || item?.items) && text.letterSpacing === undefined ? "混合" : layoutKnown ? "0" : "原文";
+	el.textLineHeight.placeholder = (rich || item?.richText || item?.items || isTable) && text.paragraphHeight === undefined ? "混合" : layoutKnown ? "自动" : "原文";
+	el.textSpacing.placeholder = (rich || item?.richText || item?.items || isTable) && text.letterSpacing === undefined ? "混合" : layoutKnown ? "0" : "原文";
 	el.textWrap.setAttribute("data-pressed", !el.textWrap.disabled && selection?.items && text.wrap === undefined ? "mixed" : String(!el.textWrap.disabled && Boolean(text.wrap)));
 	if (reset || document.activeElement !== el.textLineHeight) {
 		el.textLineHeight.value = text.paragraphHeight ? String(displayPoints(text.paragraphHeight)) : "";
@@ -19093,27 +19335,29 @@ function updateObjectControls(item, reset = false) {
 		el.textColor.value = textColorMixed ? "#010101" : text.color || textColorChoice;
 	}
 	syncColorIndicator(el.textColor);
-	const path = selectedPath(item);
-	for (const [button, key] of [[el.shapeFill, "fill"], [el.shapeStroke, "stroke"]]) {
-		if (path?.items && path[key] === undefined) setShapePaintState(button, "mixed");
-		else if (path) setShapePaintState(button, String(Boolean(path[key])));
-	}
-	for (const [input, key, choice] of [[el.shapeFillColor, "fillColor", shapeFillColorChoice], [el.shapeStrokeColor, "strokeColor", shapeStrokeColorChoice]]) {
-		const mixed = Boolean(path?.items && path[key] === undefined);
-		input.classList.toggle("mixed-color", mixed);
-		input.dataset.mixed = mixed ? "1" : "";
-		if (reset || input.disabled || document.activeElement !== input) {
-			input.value = mixed ? "#010101" : path?.[key] || choice;
+	if (!tableController.syncToolbar(item, reset)) {
+		const path = selectedPath(item);
+		for (const [button, key] of [[el.shapeFill, "fill"], [el.shapeStroke, "stroke"]]) {
+			if (path?.items && path[key] === undefined) setShapePaintState(button, "mixed");
+			else if (path) setShapePaintState(button, String(Boolean(path[key])));
 		}
-		syncColorIndicator(input);
-	}
-	el.shapeWidth.placeholder = path?.items && path.lineWidth === undefined ? "混合" : "";
-	if (path && canEditObject(path, "paint")) {
-		if (reset || document.activeElement !== el.shapeWidth) {
-			el.shapeWidth.value = path.lineWidth === undefined ? "" : displayPoints(path.lineWidth);
+		for (const [input, key, choice] of [[el.shapeFillColor, "fillColor", shapeFillColorChoice], [el.shapeStrokeColor, "strokeColor", shapeStrokeColorChoice]]) {
+			const mixed = Boolean(path?.items && path[key] === undefined);
+			input.classList.toggle("mixed-color", mixed);
+			input.dataset.mixed = mixed ? "1" : "";
+			if (reset || input.disabled || document.activeElement !== input) {
+				input.value = mixed ? "#010101" : path?.[key] || choice;
+			}
+			syncColorIndicator(input);
 		}
-	} else if (!item && !el.shapeWidth.value) {
-		el.shapeWidth.value = "1";
+		el.shapeWidth.placeholder = path?.items && path.lineWidth === undefined ? "混合" : "";
+		if (path && canEditObject(path, "paint")) {
+			if (reset || document.activeElement !== el.shapeWidth) {
+				el.shapeWidth.value = path.lineWidth === undefined ? "" : displayPoints(path.lineWidth);
+			}
+		} else if (!item && !el.shapeWidth.value) {
+			el.shapeWidth.value = "1";
+		}
 	}
 	updateDrawingControls();
 	const orders = members.map(member => member.position).sort((a, b) => a - b);
