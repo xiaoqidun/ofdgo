@@ -233,7 +233,7 @@ func (r *Reader) PDFDestination(dest Dest) (PDFDestinationTarget, bool) {
 	if r == nil {
 		return PDFDestinationTarget{}, false
 	}
-	if d := r.pdfDestinations; d != nil && d.root == r.documentRoot {
+	if d := r.currentPDFDestinations(); d != nil && d.root == r.documentRoot {
 		target, ok := d.targets[pdfDestinationKey(dest)]
 		return target, ok
 	}

@@ -1,16 +1,148 @@
 importScripts("./wasm_exec.js");
 
-const YIELD_SLICE_MS = 10;
 const RAW_TRANSFER_MIN_BYTES = 32 * 1024;
 const WORKER_INSPECTED_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLoadSource", "ofdgoRenderPage",
 ]);
+const SVG_DANGEROUS_STYLE = /\\|javascript\s*:|vbscript\s*:|expression\s*\(|behavior\s*:|-moz-binding|@import|url\s*\(\s*['"]?\s*(?!#)/i;
+const SVG_FAST_BLOCK_RE = /<(?:[a-z0-9_-]+:)?(?:script|style|foreignobject|iframe|object|embed|applet|frame|frameset|meta|link|base|animate|set|animatemotion|animatetransform|handler|listener|title|desc)(?=[\s\/>]|$)|(?:^|[^a-z0-9_-])on[a-z0-9_-]*\s*=|(?:^|[^a-z0-9_-])(?:[a-z0-9_-]+:)?(?:src|action|formaction|poster|data|codebase)\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|expression\s*\(|behavior\s*:|-moz-binding|@import|<!|<\?/i;
+const SVG_HREF_TEST_RE = /href\s*=/i;
+const SVG_HREF_COUNT_RE = /href\s*=/gi;
+const SVG_HREF_ATTR_RE = /\s(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const SVG_STYLE_TEST_RE = /(?:^|[^a-z0-9_-])style\s*=/i;
+const SVG_STYLE_COUNT_RE = /(?:^|[^a-z0-9_-])style\s*=/gi;
+const SVG_STYLE_ATTR_RE = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const SVG_URL_TEST_RE = /url\s*\(/i;
+const SVG_URL_FUNC_RE = /url\s*\(/gi;
+const SVG_SAFE_LOCAL_URL_FUNC_RE = /url\s*\(\s*(?:"#[a-zA-Z0-9_.:-]+"|'#[a-zA-Z0-9_.:-]+'|#[a-zA-Z0-9_.:-]+)\s*\)/iy;
 const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 const engines = new Map();
 const runtime = {};
 const runtimeReady = new Promise((resolve, reject) => { runtime.resolve = resolve; runtime.reject = reject; });
 let fontSequence = 0;
 let engineMemory = null;
+let sharedCancelBuffer = null;
+
+function memoryMetrics() {
+	const linearMemory = engineMemory?.buffer?.byteLength || 0;
+	let heapInuse = 0;
+	if (typeof globalThis.ofdgoEngineMemory === "function") {
+		try {
+			const stats = globalThis.ofdgoEngineMemory();
+			if (stats && typeof stats.heapInuse === "number" && stats.heapInuse > 0) heapInuse = stats.heapInuse;
+		} catch {}
+	}
+	return { memory: heapInuse || linearMemory, linearMemory };
+}
+
+function isAtomicFlag(flag) {
+	return flag instanceof Int32Array && typeof Atomics === "object";
+}
+
+function readCancelFlag(flag) {
+	if (!flag) return false;
+	return isAtomicFlag(flag) ? Atomics.load(flag, 0) !== 0 : !!flag[0];
+}
+
+function writeCancelFlag(flag) {
+	if (!flag) return;
+	if (isAtomicFlag(flag)) Atomics.store(flag, 0, 1);
+	else flag[0] = 1;
+}
+
+function createCancelFlag(data) {
+	if (typeof SharedArrayBuffer === "function" && sharedCancelBuffer && typeof data.cancelSlot === "number" && data.cancelSlot >= 0) {
+		const offset = data.cancelSlot * 4;
+		if (offset + 4 <= sharedCancelBuffer.byteLength) return new Int32Array(sharedCancelBuffer, offset, 1);
+	}
+	return new Uint8Array(1);
+}
+
+function decodeWASMPayload(payload) {
+	if (typeof payload === "string") return JSON.parse(payload);
+	if (payload && typeof payload === "object" && ArrayBuffer.isView(payload.__rawResultBytes)) {
+		return JSON.parse(utf8Decoder.decode(payload.__rawResultBytes));
+	}
+	return payload;
+}
+
+function safeSVGURL(value) {
+	const cleaned = String(value || "").replace(/[\u0000-\u0020\u007f]+/g, "");
+	if (!cleaned) return false;
+	if (cleaned.startsWith("#") || cleaned.startsWith("/__native/resource/")) return true;
+	if (/^ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+)$/.test(cleaned)) return true;
+	const lower = cleaned.toLowerCase();
+	if (lower.startsWith("blob:")) return true;
+	return /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);/i.test(cleaned);
+}
+
+function isSVGMarkupSafeFast(markup) {
+	if (!markup || typeof markup !== "string") return false;
+	if (SVG_FAST_BLOCK_RE.test(markup)) return false;
+	if (SVG_URL_TEST_RE.test(markup)) {
+		SVG_URL_FUNC_RE.lastIndex = 0;
+		let match;
+		let urlCount = 0;
+		while ((match = SVG_URL_FUNC_RE.exec(markup)) !== null) {
+			urlCount++;
+			SVG_SAFE_LOCAL_URL_FUNC_RE.lastIndex = match.index;
+			if (!SVG_SAFE_LOCAL_URL_FUNC_RE.test(markup)) return false;
+		}
+		if (urlCount === 0) return false;
+	}
+	if (SVG_HREF_TEST_RE.test(markup)) {
+		SVG_HREF_COUNT_RE.lastIndex = 0;
+		let expectedCount = 0;
+		while (SVG_HREF_COUNT_RE.exec(markup) !== null) expectedCount++;
+		SVG_HREF_ATTR_RE.lastIndex = 0;
+		let matchedCount = 0;
+		let match;
+		while ((match = SVG_HREF_ATTR_RE.exec(markup)) !== null) {
+			matchedCount++;
+			const value = match[1] ?? match[2] ?? "";
+			if (value.includes("&") || value.includes("\\") || !safeSVGURL(value)) return false;
+		}
+		if (matchedCount === 0 || matchedCount !== expectedCount) return false;
+	}
+	if (SVG_STYLE_TEST_RE.test(markup)) {
+		SVG_STYLE_COUNT_RE.lastIndex = 0;
+		let expectedCount = 0;
+		while (SVG_STYLE_COUNT_RE.exec(markup) !== null) expectedCount++;
+		SVG_STYLE_ATTR_RE.lastIndex = 0;
+		let matchedCount = 0;
+		let match;
+		while ((match = SVG_STYLE_ATTR_RE.exec(markup)) !== null) {
+			matchedCount++;
+			const value = match[1] ?? match[2] ?? "";
+			if (value.includes("&") || value.includes("\\") || SVG_DANGEROUS_STYLE.test(value)) return false;
+		}
+		if (matchedCount === 0 || matchedCount !== expectedCount) return false;
+	}
+	return true;
+}
+
+function prepareRenderPageResult(engine, data) {
+	if (!data || typeof data !== "object") return;
+	const images = data.images;
+	if (Array.isArray(images)) {
+		const canCreateURL = !engine.transient && typeof URL?.createObjectURL === "function";
+		for (let i = 0; i < images.length; i++) {
+			const img = images[i];
+			if (!img || img.url || !ArrayBuffer.isView(img.bytes) || !img.bytes.byteLength) continue;
+			const blob = new Blob([img.bytes], { type: img.mime || "application/octet-stream" });
+			if (canCreateURL) img.url = URL.createObjectURL(blob);
+			else img.blob = blob;
+			img.size = blob.size;
+			delete img.bytes;
+		}
+	}
+	if (typeof data.svg === "string" && data.svg) {
+		if (isSVGMarkupSafeFast(data.svg)) data.svgSafe = true;
+	} else if (ArrayBuffer.isView(data.__svgBytes) && data.__svgBytes.byteLength) {
+		if (isSVGMarkupSafeFast(utf8Decoder.decode(data.__svgBytes))) data.svgSafe = true;
+	}
+}
 
 function zeroBuffer(value) {
 	if (ArrayBuffer.isView(value)) new Uint8Array(value.buffer, value.byteOffset, value.byteLength).fill(0);
@@ -49,11 +181,10 @@ function createYielder(signal, cancelFlag = null) {
 	const channel = new MessageChannel();
 	const queue = [];
 	let closed = false;
-	let lastYield = performance.now();
 	const runItem = (item, forceAborted) => {
 		if (!item || item.settled) return;
 		item.settled = true;
-		const aborted = forceAborted || !!cancelFlag?.[0] || !!signal?.aborted;
+		const aborted = forceAborted || readCancelFlag(cancelFlag) || !!signal?.aborted;
 		try {
 			if (!forceAborted) item.before?.();
 			item.done(item.err?.message || "", aborted);
@@ -65,24 +196,19 @@ function createYielder(signal, cancelFlag = null) {
 		while (queue.length) runItem(queue.shift(), forceAborted);
 	};
 	const onAbort = () => {
-		if (cancelFlag) cancelFlag[0] = 1;
+		writeCancelFlag(cancelFlag);
 		flush(true);
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
 	channel.port1.onmessage = () => {
-		lastYield = performance.now();
 		if (queue.length) runItem(queue.shift(), false);
 	};
 	return {
 		yield(done, err, before) {
 			if (typeof done !== "function") return;
-			const aborted = closed || !!cancelFlag?.[0] || !!signal?.aborted;
+			const aborted = closed || readCancelFlag(cancelFlag) || !!signal?.aborted;
 			if (aborted) {
 				try { done(err?.message || "", true); } catch {}
-				return;
-			}
-			if (!err && !before && !queue.length && performance.now() - lastYield < YIELD_SLICE_MS) {
-				try { done("", false); } catch {}
 				return;
 			}
 			const item = { done, err, before, settled: false };
@@ -93,7 +219,7 @@ function createYielder(signal, cancelFlag = null) {
 				const idx = queue.indexOf(item);
 				if (idx >= 0) queue.splice(idx, 1);
 				item.err = postErr || err;
-				runItem(item, !!cancelFlag?.[0] || !!signal?.aborted);
+				runItem(item, readCancelFlag(cancelFlag) || !!signal?.aborted);
 			}
 		},
 		close() {
@@ -119,7 +245,7 @@ function createCheckpoint(id, cancelFlag, ensureYielder) {
 function cancelEngineOperation(engine, id) {
 	const entry = engine.operations.get(id);
 	if (entry) {
-		entry.flag[0] = 1;
+		writeCancelFlag(entry.flag);
 		entry.controller.abort();
 	}
 	if (typeof globalThis.ofdgoEngineCancel === "function") {
@@ -174,6 +300,10 @@ async function handleBatchMessage(engine, { id, name, args }) {
 	const operationEntry = operations.get(id);
 	const signal = operationEntry.controller.signal;
 	const cancelFlag = operationEntry.flag;
+	const isAborted = () => Boolean(signal.aborted || readCancelFlag(cancelFlag));
+	const throwIfAborted = () => {
+		if (isAborted()) throw new DOMException("转换已取消", "AbortError");
+	};
 	const yielder = createYielder(signal, cancelFlag);
 	const checkpoint = createCheckpoint(id, cancelFlag, () => yielder);
 	const finish = (done, err) => yielder.yield(done, err);
@@ -190,7 +320,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 	let credentials = null;
 	const write = (bytes, done) => {
 		try {
-			if (signal.aborted) return finish(done);
+			if (isAborted()) return finish(done);
 			size += bytes.byteLength;
 			if (output) Promise.resolve().then(() => output.write(bytes)).then(() => finish(done), err => finish(done, err));
 			else { chunks.push(new Blob([bytes])); finish(done); }
@@ -199,18 +329,18 @@ async function handleBatchMessage(engine, { id, name, args }) {
 		}
 	};
 	try {
-		signal.throwIfAborted();
+		throwIfAborted();
 		let payload;
 		if (name === "ofdgoConvertFile") {
 			const [file, options, fonts, destination] = args;
 			credentials = options.credentials;
-			engine.outputFormats ||= JSON.parse(await globalThis.ofdgoEngineCall(engine.id, "ofdgoOutputFormats", null)).data;
+			engine.outputFormats ||= decodeWASMPayload(await globalThis.ofdgoEngineCall(engine.id, "ofdgoOutputFormats", null)).data;
 			const format = engine.outputFormats.find(item => item.value === options.format);
 			if (!format) throw new Error("不支持此格式");
 			root = destination;
 			const base = options.base.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/g, "") || "document";
 			const target = root ? await navigator.locks.request("ofdgo-convert-output", { signal }, async () => {
-				signal.throwIfAborted();
+				throwIfAborted();
 				const target = await availableOutput(root, base, format);
 				if (format.paged) directory = await root.getDirectoryHandle(target.name, { create: true });
 				else { await root.getFileHandle(target.name, { create: true }); directory = root; }
@@ -219,7 +349,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 				return target;
 			}) : { stem: base, name: format.paged ? base : `${base}.${format.extension}` };
 			const boundary = async (action, pageName) => {
-				signal.throwIfAborted();
+				throwIfAborted();
 				if (action === "open") {
 					const fileName = format.paged ? pageName : target.name;
 					current = { name: format.paged ? `${target.stem}/${pageName}` : fileName, mime: format.mime };
@@ -243,7 +373,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 			};
 			payload = await globalThis.ofdgoEngineCall(engine.id, "ofdgoConvertFile", checkpoint, read(file), file.size, options, write,
 				(phase, completed, total, done) => {
-					try { postMessage({ id, type: "conversion", phase, completed, total, memory: engineMemory.buffer.byteLength }); } catch {}
+					try { postMessage({ id, type: "conversion", phase, completed, total, ...memoryMetrics() }); } catch {}
 					finish(done);
 				},
 				(action, pageName, done) => Promise.resolve().then(() => boundary(action, pageName)).then(() => finish(done), err => finish(done, err)),
@@ -254,13 +384,13 @@ async function handleBatchMessage(engine, { id, name, args }) {
 			payload = await globalThis.ofdgoEngineCall(engine.id, "ofdgoPackFiles", checkpoint, entries.map(entry => ({ name: entry.name, size: entry.file.size })),
 				index => read(entries[index].file), write,
 				(completed, total, done) => {
-					try { postMessage({ id, type: "conversion", phase: "pack", completed, total, memory: engineMemory.buffer.byteLength }); } catch {}
+					try { postMessage({ id, type: "conversion", phase: "pack", completed, total, ...memoryMetrics() }); } catch {}
 					finish(done);
 				},
 				checkpoint, compression);
 		}
-		signal.throwIfAborted();
-		const result = typeof payload === "string" ? JSON.parse(payload) : payload;
+		throwIfAborted();
+		const result = decodeWASMPayload(payload);
 		if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code });
 		if (name === "ofdgoPackFiles") {
 			if (output) { await output.close(); output = null; }
@@ -275,15 +405,16 @@ async function handleBatchMessage(engine, { id, name, args }) {
 		}
 		result.data.size = size;
 		operations.delete(id);
-		postMessage({ id, ...result, memory: engineMemory.buffer.byteLength });
+		postMessage({ id, ...result, ...memoryMetrics() });
 	} catch (err) {
 		await output?.abort().catch(() => {});
-		let message = signal.aborted ? "转换已取消" : err.message;
+		const aborted = isAborted();
+		let message = aborted ? "转换已取消" : err.message;
 		if (root && created) {
 			try { await root.removeEntry(created, { recursive: true }); }
 			catch (cleanupError) { message += `；清理失败：${cleanupError.message}`; }
 		}
-		postMessage({ id, ok: false, error: message, code: err.code, canceled: signal.aborted, memory: engineMemory.buffer.byteLength });
+		postMessage({ id, ok: false, error: message, code: err.code, canceled: aborted, ...memoryMetrics() });
 	} finally {
 		zeroBuffer(credentials?.password);
 		zeroBuffer(credentials?.key);
@@ -302,11 +433,15 @@ async function handleMessage(engine, { id, name, args }) {
 	const operationEntry = operations.get(id);
 	const signal = operationEntry?.controller.signal;
 	const cancelFlag = operationEntry?.flag || new Uint8Array(1);
+	const isAborted = () => Boolean(signal?.aborted || readCancelFlag(cancelFlag));
+	const throwIfAborted = () => {
+		if (isAborted()) throw new DOMException("操作已取消", "AbortError");
+	};
 	const ensureYielder = () => (yielder ||= createYielder(signal, cancelFlag));
 	const checkpoint = createCheckpoint(id, cancelFlag, ensureYielder);
-	if (signal?.aborted) {
+	if (isAborted()) {
 		operations.delete(id);
-		postMessage({ id, ok: false, error: "操作已取消", canceled: true });
+		postMessage({ id, ok: false, error: "操作已取消", canceled: true, ...memoryMetrics() });
 		return;
 	}
 	const cancellable = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave", "ofdgoSaveSnapshot", "ofdgoImportDocuments", "ofdgoImportImages", "ofdgoExportImages", "ofdgoOpenSource", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoImportPages", "ofdgoProcessFonts"].includes(name);
@@ -317,14 +452,14 @@ async function handleMessage(engine, { id, name, args }) {
 	const resources = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave"].includes(name);
 	const searching = name === "ofdgoSearchPage" || name === "ofdgoSearchPages";
 	if (engine.convertingSource) {
-		const checked = JSON.parse(await globalThis.ofdgoEngineCall(engine.id, "ofdgoCheckDocument", null, name));
-		if (!checked.ok) { postMessage({id, ...checked}); operations.delete(id); return; }
+		const checked = decodeWASMPayload(await globalThis.ofdgoEngineCall(engine.id, "ofdgoCheckDocument", null, name));
+		if (!checked.ok) { postMessage({id, ...checked, ...memoryMetrics()}); operations.delete(id); return; }
 	}
 	const key = name === "ofdgoOpen" ? args[3]?.key : name === "ofdgoSaveSigned" || name === "ofdgoLoadImport" ? args[1]?.key : null;
 	const keyPassword = name === "ofdgoOpen" ? args[3]?.keyPassword : name === "ofdgoSaveSigned" || name === "ofdgoLoadImport" ? args[1]?.keyPassword : null;
 	const password = converting ? args[2] : name === "ofdgoSetEncryption" ? args[0]?.password : name === "ofdgoOpen" ? args[3]?.password : name === "ofdgoLoadImport" ? args[1]?.password : name === "ofdgoSaveSigned" ? args[1]?.encryption?.password : null;
 	try {
-		signal?.throwIfAborted();
+		throwIfAborted();
 		if (["ofdgoOpen", "ofdgoOpenSource", "ofdgoLoadImport"].includes(name) && args[0] instanceof Blob) {
 			const source = { file: args[0] }, reader = new FileReaderSync();
 			if (name !== "ofdgoLoadImport") engine.source = source;
@@ -357,7 +492,7 @@ async function handleMessage(engine, { id, name, args }) {
 		let size = 0;
 		if (cancellable) {
 			const finish = (done, err, commit = false) => ensureYielder().yield(done, err, () => {
-				if (commit && !signal?.aborted && !err) operations.delete(id);
+				if (commit && !isAborted() && !err) operations.delete(id);
 			});
 			if (resources) {
 				args.push(done => finish(done));
@@ -380,10 +515,10 @@ async function handleMessage(engine, { id, name, args }) {
 				const compression = (saving && name !== "ofdgoSaveSigned" || name === "ofdgoExportVersion") && args.at(-1)?.mode !== undefined ? args.pop() : null;
 				const indices = saving ? args.shift() : null;
 				if (file) output = await file.createWritable();
-				signal.throwIfAborted();
+				throwIfAborted();
 				args.push((bytes, done) => {
 					try {
-						if (signal.aborted) {
+						if (isAborted()) {
 							finish(done);
 							return;
 						}
@@ -426,22 +561,31 @@ async function handleMessage(engine, { id, name, args }) {
 				try { postMessage({id, type: "conversion", phase, completed, total}); } catch {}
 				ensureYielder().yield(done);
 			}, (name, done) => requestFont(engine, id, signal, name, done));
-			engine.convertingSource = JSON.parse(context).data === true;
+			engine.convertingSource = decodeWASMPayload(context).data === true;
 		}
 		const started = name === "ofdgoOpen" || name === "ofdgoRenderPage" ? performance.now() : null;
 		const payload = await globalThis.ofdgoEngineCall(engine.id, name, checkpoint, ...args);
-		signal?.throwIfAborted();
-		if (typeof payload === "string" && payload.length > RAW_TRANSFER_MIN_BYTES && !cancellable && !WORKER_INSPECTED_OPERATIONS.has(name)) {
-			const rawBytes = utf8Encoder.encode(payload);
-			const message = { id, __rawResultBytes: rawBytes, memory: engineMemory.buffer.byteLength };
-			postMessage(message, [rawBytes.buffer]);
-			return;
+		throwIfAborted();
+		if (!cancellable && !WORKER_INSPECTED_OPERATIONS.has(name)) {
+			if (payload && typeof payload === "object" && ArrayBuffer.isView(payload.__rawResultBytes)) {
+				const rawBytes = payload.__rawResultBytes;
+				const wasmBuffer = engineMemory?.buffer || null;
+				const transfer = rawBytes.byteLength && rawBytes.buffer instanceof ArrayBuffer && rawBytes.buffer !== wasmBuffer ? [rawBytes.buffer] : [];
+				postMessage({ id, __rawResultBytes: rawBytes, ...memoryMetrics() }, transfer);
+				return;
+			}
+			if (typeof payload === "string" && payload.length > RAW_TRANSFER_MIN_BYTES) {
+				const rawBytes = utf8Encoder.encode(payload);
+				postMessage({ id, __rawResultBytes: rawBytes, ...memoryMetrics() }, [rawBytes.buffer]);
+				return;
+			}
 		}
-		const result = typeof payload === "string" ? JSON.parse(payload) : payload;
+		const result = decodeWASMPayload(payload);
 		if (result.ok && name === "ofdgoOpenSource") engine.convertingSource = engine.hasSource = true;
 		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.convertingSource = engine.hasSource = false;
 		if (result.ok && (name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.source = null;
 		if (result.ok && name === "ofdgoLoadSource" && result.data.done) engine.convertingSource = false;
+		if (result.ok && name === "ofdgoRenderPage") prepareRenderPageResult(engine, result.data);
 		if (started !== null && result.ok) result.elapsed = performance.now() - started;
 		if (cancellable && !importing && !converting && !processingFonts && !resources && result.ok) {
 			result.data.size = size;
@@ -451,7 +595,7 @@ async function handleMessage(engine, { id, name, args }) {
 					const current = await saveFile.getFile();
 					if (current.size !== saveStamp.size || current.lastModified !== saveStamp.modified) throw new Error("文件已被修改，请另存");
 				}
-				signal.throwIfAborted();
+				throwIfAborted();
 				operations.delete(id);
 				await output.close();
 			} else {
@@ -462,11 +606,11 @@ async function handleMessage(engine, { id, name, args }) {
 		}
 		output = null;
 		const transfer = collectTransferables(result.data);
-		postMessage({ id, ...result, memory: engineMemory.buffer.byteLength }, transfer);
+		postMessage({ id, ...result, ...memoryMetrics() }, transfer);
 	} catch (err) {
 		await output?.abort().catch(() => {});
-		const result = { id, ok: false, error: err.message, errorName: err.name };
-		if (signal?.aborted) {
+		const result = { id, ok: false, error: err.message, errorName: err.name, ...memoryMetrics() };
+		if (isAborted()) {
 			result.error = resources || searching ? "查询已取消" : importing ? "导入已取消" : converting ? "转换已取消" : processingFonts ? "处理已取消" : cancellable ? "导出已取消" : "操作已取消";
 			result.canceled = true;
 		}
@@ -504,6 +648,12 @@ self.onmessage = ({ data }) => {
 		else loadWASM(data.module).catch(exitWASM);
 		return;
 	}
+	if (data.type === "cancel-buffer") {
+		if (typeof SharedArrayBuffer === "function" && data.buffer instanceof SharedArrayBuffer) {
+			sharedCancelBuffer = data.buffer;
+		}
+		return;
+	}
 	const engineID = data.engineID;
 	if (typeof engineID !== "string" || !engineID) {
 		self.postMessage({ engineID, id: data.id, ok: false, error: "missing engine ID" });
@@ -514,15 +664,15 @@ self.onmessage = ({ data }) => {
 			self.postMessage({ engineID, type: "exit", error: "engine already exists" });
 			return;
 		}
-		const engine = { id: engineID, operations: new Map(), fontRequests: new Map(), active: new Set(), closed: false, outputFormats: null };
+		const engine = { id: engineID, transient: !!data.transient, operations: new Map(), fontRequests: new Map(), active: new Set(), closed: false, outputFormats: null };
 		engines.set(engineID, engine);
 		engine.pending = runtimeReady.then(async () => {
 			if (engine.closed) return;
-			const opened = JSON.parse(globalThis.ofdgoEngineOpen(engineID));
+			const opened = decodeWASMPayload(globalThis.ofdgoEngineOpen(engineID));
 			if (!opened.ok) throw new Error(opened.error);
-			const backends = JSON.parse(await globalThis.ofdgoEngineCall(engineID, "ofdgoRenderBackends", null));
+			const backends = decodeWASMPayload(await globalThis.ofdgoEngineCall(engineID, "ofdgoRenderBackends", null));
 			if (!backends.ok) throw new Error(backends.error);
-			if (!engine.closed) self.postMessage({ engineID, type: "ready", backends: backends.data, memory: engineMemory.buffer.byteLength });
+			if (!engine.closed) self.postMessage({ engineID, type: "ready", backends: backends.data, ...memoryMetrics() });
 		}).catch(error => {
 			engine.closed = true;
 			self.postMessage({ engineID, type: "exit", error: error.message });
@@ -566,11 +716,11 @@ self.onmessage = ({ data }) => {
 		cancelEngineOperation(engine, data.id);
 		return;
 	}
-	engine.operations.set(data.id, { controller: new AbortController(), flag: new Uint8Array(1) });
+	engine.operations.set(data.id, { controller: new AbortController(), flag: createCancelFlag(data) });
 	engine.pending = engine.pending.then(() => {
 		const operation = (data.name === "ofdgoConvertFile" || data.name === "ofdgoPackFiles" ? handleBatchMessage(engine, data) : handleMessage(engine, data)).catch(error => {
 			engine.operations.delete(data.id);
-			self.postMessage({ engineID, id: data.id, ok: false, error: error.message });
+			self.postMessage({ engineID, id: data.id, ok: false, error: error.message, ...memoryMetrics() });
 		});
 		engine.active.add(operation);
 		operation.finally(() => engine.active.delete(operation));

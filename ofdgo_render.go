@@ -78,6 +78,26 @@ type sceneCommandKind uint8
 // sceneRecorder 收集公共遍历事件，不解释绘制外观
 type sceneRecorder PageScene
 
+// closeSceneGroups 在访问器失败时配对结束已建立的分组
+// 入参: groups 分组访问器, stack 分组状态
+func closeSceneGroups(groups PageGroups, stack []bool) {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i] {
+			groups.EndObject()
+		}
+	}
+}
+
+// closeSceneTransparencyGroups 在访问器失败时配对结束已建立的透明组
+// 入参: groups 透明组访问器, stack 透明组状态
+func closeSceneTransparencyGroups(groups PageTransparencyGroups, stack []sceneTransparencyState) {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].active {
+			groups.EndTransparencyGroup()
+		}
+	}
+}
+
 // RenderPage 编译页面为与绘图库无关的只读绘制数据
 // 入参: page 页面内容
 // 返回: *RasterPage 绘制页面, error 错误信息
@@ -469,29 +489,6 @@ func (r *Renderer) MeasureObjectContext(ctx context.Context, object GraphicObjec
 	return result, err
 }
 
-// DrawObject 使用对象实际继承状态度量注解内容，保留外观边界裁剪
-// 入参: object 图形对象, state 绘制状态
-// 返回: error 度量错误
-func (m *annotationMeasurement) DrawObject(object *GraphicObject, state RenderState) error {
-	if state.Hidden {
-		return nil
-	}
-	result, err := m.renderer.MeasureObjectContext(m.renderer.pageContext, *object, MeasureOptions{Defaults: state.Defaults, Parent: state.Parent, BoundaryInCTM: state.BoundaryInCTM, Clip: state.Clip, Contours: true})
-	if err != nil {
-		return err
-	}
-	m.result.Bounds = unionTextBox(m.result.Bounds, result.Bounds)
-	m.result.Contours = append(m.result.Contours, result.Contours...)
-	return nil
-}
-
-// DrawStamp 满足页面访问接口，注解外观遍历不包含数字签章
-// 入参: stamp 数字签章
-// 返回: error 始终为空
-func (m *annotationMeasurement) DrawStamp(stamp Stamp) error {
-	return nil
-}
-
 // translateActionSources 在页面物理区域原点非零时将动作区域平移至输出视口坐标
 // 入参: page 页面内容, sources 原始动作来源
 // 返回: []actionSource 平移后的动作来源
@@ -602,24 +599,61 @@ func (r *Renderer) sourceLinks(sources []actionSource, event string) ([]PageLink
 	return links, nil
 }
 
-// closeSceneGroups 在访问器失败时配对结束已建立的分组
-// 入参: groups 分组访问器, stack 分组状态
-func closeSceneGroups(groups PageGroups, stack []bool) {
-	for i := len(stack) - 1; i >= 0; i-- {
-		if stack[i] {
-			groups.EndObject()
-		}
-	}
+// CompileScene 展开页面结构，保留原文、字形索引、动作和对象标识
+// 不提前绘制文字或图片，裁剪轮廓按几何后端需求解析
+// 入参: page 源页面
+// 返回: *PageScene 只读语义场景, error 遍历或几何错误
+func (r *Renderer) CompileScene(page *PageContent) (*PageScene, error) {
+	return r.CompileSceneContext(context.Background(), page)
 }
 
-// closeSceneTransparencyGroups 在访问器失败时配对结束已建立的透明组
-// 入参: groups 透明组访问器, stack 透明组状态
-func closeSceneTransparencyGroups(groups PageTransparencyGroups, stack []sceneTransparencyState) {
-	for i := len(stack) - 1; i >= 0; i-- {
-		if stack[i].active {
-			groups.EndTransparencyGroup()
-		}
+// CompileSceneContext 按取消上下文展开页面结构，保留原文、字形索引、动作和对象标识
+// 入参: ctx 取消上下文，nil使用后台上下文, page 源页面
+// 返回: *PageScene 只读语义场景, error 遍历、几何或取消错误
+func (r *Renderer) CompileSceneContext(ctx context.Context, page *PageContent) (*PageScene, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	box, err := r.PageBoxContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	patternPage := r.patternPage
+	if patternPage == nil && (box.X != 0 || box.Y != 0) {
+		shift := TranslationMatrix(-box.X, -box.Y)
+		patternPage = &shift
+	}
+	scene := &PageScene{Source: page, Box: box, renderer: r, patternPage: patternPage}
+	if err := r.WalkPageContext(ctx, page, (*sceneRecorder)(scene)); err != nil {
+		return nil, err
+	}
+	return scene, nil
+}
+
+// DrawObject 使用对象实际继承状态度量注解内容，保留外观边界裁剪
+// 入参: object 图形对象, state 绘制状态
+// 返回: error 度量错误
+func (m *annotationMeasurement) DrawObject(object *GraphicObject, state RenderState) error {
+	if state.Hidden {
+		return nil
+	}
+	result, err := m.renderer.MeasureObjectContext(m.renderer.pageContext, *object, MeasureOptions{Defaults: state.Defaults, Parent: state.Parent, BoundaryInCTM: state.BoundaryInCTM, Clip: state.Clip, Contours: true})
+	if err != nil {
+		return err
+	}
+	m.result.Bounds = unionTextBox(m.result.Bounds, result.Bounds)
+	m.result.Contours = append(m.result.Contours, result.Contours...)
+	return nil
+}
+
+// DrawStamp 满足页面访问接口，注解外观遍历不包含数字签章
+// 入参: stamp 数字签章
+// 返回: error 始终为空
+func (m *annotationMeasurement) DrawStamp(stamp Stamp) error {
+	return nil
 }
 
 // Walk 重放语义场景，访问器仍可自行处理文字和原始图片
@@ -645,7 +679,14 @@ func (s *PageScene) Walk(visitor PageVisitor) error {
 	tgroups, hasTGroup := visitor.(PageTransparencyGroups)
 	var stack []bool
 	var tgStack []sceneTransparencyState
-	for _, command := range s.commands {
+	for i, command := range s.commands {
+		if i&63 == 0 && s.renderer != nil && s.renderer.pageContext != nil {
+			if err := s.renderer.pageContext.Err(); err != nil {
+				closeSceneTransparencyGroups(tgroups, tgStack)
+				closeSceneGroups(groups, stack)
+				return err
+			}
+		}
 		if s.renderer != nil && !slices.Equal(activeResources, command.pageResources) {
 			s.renderer.bindParsedResources(command.pageResources)
 			activeResources = command.pageResources
@@ -712,40 +753,6 @@ func (s *PageScene) Walk(visitor PageVisitor) error {
 		}
 	}
 	return nil
-}
-
-// CompileScene 展开页面结构，保留原文、字形索引、动作和对象标识
-// 不提前绘制文字或图片，裁剪轮廓按几何后端需求解析
-// 入参: page 源页面
-// 返回: *PageScene 只读语义场景, error 遍历或几何错误
-func (r *Renderer) CompileScene(page *PageContent) (*PageScene, error) {
-	return r.CompileSceneContext(context.Background(), page)
-}
-
-// CompileSceneContext 按取消上下文展开页面结构，保留原文、字形索引、动作和对象标识
-// 入参: ctx 取消上下文，nil使用后台上下文, page 源页面
-// 返回: *PageScene 只读语义场景, error 遍历、几何或取消错误
-func (r *Renderer) CompileSceneContext(ctx context.Context, page *PageContent) (*PageScene, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	box, err := r.PageBoxContext(ctx, page)
-	if err != nil {
-		return nil, err
-	}
-	patternPage := r.patternPage
-	if patternPage == nil && (box.X != 0 || box.Y != 0) {
-		shift := TranslationMatrix(-box.X, -box.Y)
-		patternPage = &shift
-	}
-	scene := &PageScene{Source: page, Box: box, renderer: r, patternPage: patternPage}
-	if err := r.WalkPageContext(ctx, page, (*sceneRecorder)(scene)); err != nil {
-		return nil, err
-	}
-	return scene, nil
 }
 
 // DrawObject 保留源对象及继承状态

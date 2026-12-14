@@ -129,6 +129,8 @@ type Reader struct {
 	stampSealCache            *stampSealCache
 	pageReady                 map[string]bool
 	memPages                  map[string]*PageContent
+	liveState                 *readerLiveStore
+	liveSelf                  *Reader
 	pageContents              *renderCache[pageContentKey, PageContent]
 	doc                       *Document
 	relatedPending            bool
@@ -217,6 +219,35 @@ type pageHeaderEntry struct {
 type pageHeaderStore struct {
 	mu    sync.RWMutex
 	items map[string]pageHeaderEntry
+}
+
+// readerLiveSnapshot 保存渐进增量阅读器的不可变写时复制快照，替换指针后对所有并发Fork视图原子可见
+type readerLiveSnapshot struct {
+	memPages            map[string]*PageContent
+	files               map[string][]byte
+	fileNames           map[string]bool
+	pageReady           map[string]bool
+	docFonts            *resourceIndex[*Font]
+	fontCache           map[string]*Font
+	docMedias           *resourceIndex[MultiMedia]
+	mediaCache          map[string]MultiMedia
+	docResPaths         *resourceIndex[string]
+	resMap              map[string]string
+	docColorSpaces      *resourceIndex[*ColorSpace]
+	colorSpaceCache     map[string]*ColorSpace
+	docDrawParams       *resourceIndex[*DrawParam]
+	drawParamCache      map[string]*DrawParam
+	docComposites       *resourceIndex[*CompositeGraphicUnit]
+	compositeUnitCache  map[string]*CompositeGraphicUnit
+	resourceFilesByKind map[string]map[string]string
+	resourcesRead       map[string]bool
+	templates           []TemplatePage
+	pdfDestinations     *pdfDestinations
+}
+
+// readerLiveStore 通过原子指针管理不可变增量快照，支持写时复制更新与无锁并发读取
+type readerLiveStore struct {
+	curr atomic.Pointer[readerLiveSnapshot]
 }
 
 // pageHeaderScanner 复用单工作协程的解压器与缓冲区以快速解析页面头部
@@ -958,6 +989,546 @@ func cloneDocument(doc *Document) *Document {
 	return &copied
 }
 
+// estimateParsedResCost 估算单个已解析资源表在有界共享缓存中的内存成本
+// 入参: parsed 已解析资源表
+// 返回: int 估算字节数
+func estimateParsedResCost(parsed *parsedRes) int {
+	if parsed == nil {
+		return 128
+	}
+	count := len(parsed.colorSpaces.exact) + len(parsed.medias.exact) + len(parsed.fonts.exact) + len(parsed.drawParams.exact) + len(parsed.composites.exact)
+	return max(512, 256+count*256)
+}
+
+// recordLowerPath 登记归档条目的小写路径映射，同小写键出现不同路径时标记歧义
+// 入参: lower 小写路径映射表, name 规范化条目路径
+func recordLowerPath(lower map[string]string, name string) {
+	key := strings.ToLower(name)
+	if existing, ok := lower[key]; !ok {
+		lower[key] = name
+	} else if existing != name {
+		lower[key] = ambiguousLowerPath
+	}
+}
+
+// acquireZipFlateReader 从对象池获取并重置DEFLATE解压器
+// 入参: raw 原始压缩流
+// 返回: *pooledZipFlateReader 已重置的池化解压器
+func acquireZipFlateReader(raw io.Reader) *pooledZipFlateReader {
+	p := zipFlateReaderPool.Get().(*pooledZipFlateReader)
+	p.br.Reset(raw)
+	_ = p.fr.(flate.Resetter).Reset(p.br, nil)
+	return p
+}
+
+// releaseZipFlateReader 清除底层流引用并将解压器归还对象池
+// 入参: p 待归还的池化解压器
+func releaseZipFlateReader(p *pooledZipFlateReader) {
+	p.br.Reset(zipFlateEOF)
+	_ = p.fr.(flate.Resetter).Reset(zipFlateEOF, nil)
+	zipFlateReaderPool.Put(p)
+}
+
+// zipReadBufTier 返回可容纳指定字节数的最小缓冲池档位，超出2MiB上限时返回-1
+// 入参: need 所需字节数
+// 返回: int 档位索引，超限时为-1
+func zipReadBufTier(need int) int {
+	for i, capSize := range zipReadBufTiers {
+		if need <= capSize {
+			return i
+		}
+	}
+	return -1
+}
+
+// acquireZipReadBuf 从分档对象池借用解压缓冲句柄，超限时返回nil
+// 入参: need 所需最小容量
+// 返回: *zipReadBufHandle 池化缓冲句柄
+func acquireZipReadBuf(need int) *zipReadBufHandle {
+	tier := zipReadBufTier(need)
+	if tier < 0 {
+		return nil
+	}
+	if v := zipReadBufPools[tier].Get(); v != nil {
+		h := v.(*zipReadBufHandle)
+		h.inUse = true
+		return h
+	}
+	h := &zipReadBufHandle{buf: make([]byte, zipReadBufTiers[tier]), tier: tier, inUse: true}
+	h.release = h.put
+	return h
+}
+
+// readZipFileContext 复用池化解压器与有界预分配读取ZIP条目，严格校验CRC32、长度与entryLimit
+// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限
+// 返回: []byte 解压后的完整字节, error 读取、校验、超限或取消错误
+func readZipFileContext(ctx context.Context, zf *zip.File, name string, limit int64) ([]byte, error) {
+	data, _, err := readZipFileInternal(ctx, zf, name, limit, false)
+	return data, err
+}
+
+// readZipFilePooledContext 复用池化解压器与分档缓冲读取只读ZIP条目，调用方须在解析后调用release
+// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限
+// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验、超限或取消错误
+func readZipFilePooledContext(ctx context.Context, zf *zip.File, name string, limit int64) ([]byte, func(), error) {
+	return readZipFileInternal(ctx, zf, name, limit, true)
+}
+
+// readZipFileInternal 统一执行Store与Deflate条目读取，按需使用分档池化缓冲以零GC压力复用内存
+// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
+// 返回: []byte 解压字节, func() 归还回调, error 读取、校验、超限或取消错误
+func readZipFileInternal(ctx context.Context, zf *zip.File, name string, limit int64, pooled bool) ([]byte, func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nopZipRelease, err
+		}
+	}
+	raw, err := zf.OpenRaw()
+	if err != nil {
+		return nil, nopZipRelease, err
+	}
+	if zf.Method == zip.Store {
+		if zf.CompressedSize64 == zf.UncompressedSize64 && zf.UncompressedSize64 <= maxZipEntryPrealloc && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+			size := int(zf.UncompressedSize64)
+			var handle *zipReadBufHandle
+			var out []byte
+			if pooled && size > 0 && size <= maxZipPooledBuf {
+				handle = acquireZipReadBuf(size)
+				out = handle.buf[:size]
+			} else {
+				out = make([]byte, size)
+			}
+			if size <= 256<<10 {
+				if size > 0 {
+					if _, err := io.ReadFull(raw, out); err != nil {
+						if handle != nil {
+							handle.put()
+						}
+						return nil, nopZipRelease, err
+					}
+				}
+			} else {
+				for off := 0; off < size; {
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							if handle != nil {
+								handle.put()
+							}
+							return nil, nopZipRelease, err
+						}
+					}
+					end := min(off+256<<10, size)
+					if _, err := io.ReadFull(raw, out[off:end]); err != nil {
+						if handle != nil {
+							handle.put()
+						}
+						return nil, nopZipRelease, err
+					}
+					off = end
+				}
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					if handle != nil {
+						handle.put()
+					}
+					return nil, nopZipRelease, err
+				}
+			}
+			if crc32.ChecksumIEEE(out) != zf.CRC32 {
+				if handle != nil {
+					handle.put()
+				}
+				return nil, nopZipRelease, zip.ErrChecksum
+			}
+			if handle != nil {
+				return out, handle.release, nil
+			}
+			return out, nopZipRelease, nil
+		}
+		return readZipStreamBoundedInternal(ctx, raw, zf, name, limit, pooled)
+	}
+	p := acquireZipFlateReader(raw)
+	defer releaseZipFlateReader(p)
+	return readZipStreamBoundedInternal(ctx, p.fr, zf, name, limit, pooled)
+}
+
+// readZipStreamBoundedInternal 按有界精确预分配或分档池化缓冲流式读取条目，读满声明长度时以栈探测EOF避免无谓翻倍扩容
+// 入参: ctx 取消Context, src 数据流, zf ZIP条目, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
+// 返回: []byte 完整条目字节, func() 归还回调, error 读取、校验、超限或取消错误
+func readZipStreamBoundedInternal(ctx context.Context, src io.Reader, zf *zip.File, name string, limit int64, pooled bool) ([]byte, func(), error) {
+	prealloc := 512
+	if zf.UncompressedSize64 > 0 {
+		est := zf.UncompressedSize64
+		if limit > 0 && est > uint64(limit) {
+			est = uint64(limit)
+		}
+		if est > maxZipEntryPrealloc {
+			est = maxZipEntryPrealloc
+		}
+		prealloc = int(est)
+	}
+	var handle *zipReadBufHandle
+	var out []byte
+	if pooled && prealloc <= maxZipPooledBuf {
+		handle = acquireZipReadBuf(prealloc)
+		out = handle.buf[:0]
+	} else {
+		out = make([]byte, 0, prealloc)
+	}
+	var sum uint32
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				if handle != nil {
+					handle.put()
+				}
+				return nil, nopZipRelease, err
+			}
+		}
+		if len(out) == cap(out) {
+			if zf.UncompressedSize64 > 0 && uint64(len(out)) == zf.UncompressedSize64 {
+				var probe [1]byte
+				pn, perr := src.Read(probe[:])
+				if pn == 0 && perr == io.EOF {
+					break
+				}
+				if pn > 0 {
+					if limit > 0 && int64(len(out))+int64(pn) > limit {
+						if handle != nil {
+							handle.put()
+						}
+						return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
+					}
+					if handle != nil {
+						handle.put()
+					}
+					return nil, nopZipRelease, zip.ErrChecksum
+				}
+				if perr != nil {
+					if handle != nil {
+						handle.put()
+					}
+					return nil, nopZipRelease, perr
+				}
+				continue
+			}
+			nextCap := cap(out) * 2
+			if nextCap < 4096 {
+				nextCap = 4096
+			}
+			if limit > 0 && int64(nextCap)-1 > limit {
+				nextCap = int(limit) + 1
+			}
+			var nextHandle *zipReadBufHandle
+			var grown []byte
+			if pooled && nextCap <= maxZipPooledBuf {
+				nextHandle = acquireZipReadBuf(nextCap)
+				grown = nextHandle.buf[:len(out)]
+			} else {
+				grown = make([]byte, len(out), nextCap)
+			}
+			copy(grown, out)
+			if handle != nil {
+				handle.put()
+			}
+			handle = nextHandle
+			out = grown
+		}
+		readEnd := cap(out)
+		if readEnd-len(out) > 256<<10 {
+			readEnd = len(out) + 256<<10
+		}
+		if limit > 0 {
+			if rem := limit - int64(len(out)); rem < int64(readEnd-len(out)) {
+				readEnd = len(out) + int(rem) + 1
+			}
+		}
+		n, readErr := src.Read(out[len(out):readEnd])
+		if n > 0 {
+			chunk := out[len(out) : len(out)+n]
+			sum = crc32.Update(sum, crc32.IEEETable, chunk)
+			out = out[:len(out)+n]
+			if limit > 0 && int64(len(out)) > limit {
+				if handle != nil {
+					handle.put()
+				}
+				return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			if handle != nil {
+				handle.put()
+			}
+			return nil, nopZipRelease, readErr
+		}
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			if handle != nil {
+				handle.put()
+			}
+			return nil, nopZipRelease, err
+		}
+	}
+	if uint64(len(out)) != zf.UncompressedSize64 || sum != zf.CRC32 {
+		if handle != nil {
+			handle.put()
+		}
+		return nil, nopZipRelease, zip.ErrChecksum
+	}
+	if handle != nil {
+		return out, handle.release, nil
+	}
+	return out, nopZipRelease, nil
+}
+
+// mergePageArea 按字段补全页面区域中未声明的矩形框
+// 入参: dst 当前页面区域, src 父级页面区域
+// 返回: PageArea 合并后的页面区域
+func mergePageArea(dst, src PageArea) PageArea {
+	if strings.TrimSpace(dst.PhysicalBox) == "" {
+		dst.PhysicalBox = src.PhysicalBox
+	}
+	if strings.TrimSpace(dst.ApplicationBox) == "" {
+		dst.ApplicationBox = src.ApplicationBox
+	}
+	if strings.TrimSpace(dst.ContentBox) == "" {
+		dst.ContentBox = src.ContentBox
+	}
+	if strings.TrimSpace(dst.BleedBox) == "" {
+		dst.BleedBox = src.BleedBox
+	}
+	return dst
+}
+
+// decodeDocumentXMLContext 解析Document.xml，优先启用零反射Pages快速扫描，遇特殊编码或异常语法回退标准库
+// 入参: ctx 取消Context, data Document.xml原始字节
+// 返回: Document 文档结构, error 解析或取消错误
+func decodeDocumentXMLContext(ctx context.Context, data []byte) (Document, error) {
+	if doc, ok, err := decodeDocumentFast(ctx, data); ok || err != nil {
+		return doc, err
+	}
+	var doc Document
+	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
+	if err := decoder.Decode(&doc); err != nil {
+		return Document{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Document{}, err
+	}
+	return doc, nil
+}
+
+// decodeDocumentFast 对标准UTF-8 Document.xml执行Pages零反射快速扫描，其余文档骨架交由标准库解码保证100%语义等价
+// 入参: ctx 取消Context, data Document.xml原始字节
+// 返回: Document 文档结构, bool 是否完成快速解码, error 取消错误
+func decodeDocumentFast(ctx context.Context, data []byte) (Document, bool, error) {
+	doc, _, ok, err := decodeDocumentFastCore(ctx, data, false)
+	return doc, ok, err
+}
+
+// decodeDocumentPageCountFast 零分配扫描标准UTF-8 Document.xml并统计页数，异常语法回退标准库
+// 入参: ctx 取消Context, data Document.xml原始字节
+// 返回: int 页数, bool 是否完成快速扫描, error 取消错误
+func decodeDocumentPageCountFast(ctx context.Context, data []byte) (int, bool, error) {
+	_, count, ok, err := decodeDocumentFastCore(ctx, data, true)
+	return count, ok, err
+}
+
+// decodeDocumentFastCore 统一执行Document.xml的快速Pages解析或页数统计，任何不确定或异常语法返回ok=false回退标准库
+// 入参: ctx 取消Context, data Document.xml原始字节, countOnly 是否仅统计页数
+// 返回: Document 文档结构, int 页数, bool 是否由快速路径处理, error 取消或标准骨架解码错误
+func decodeDocumentFastCore(ctx context.Context, data []byte, countOnly bool) (Document, int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Document{}, 0, false, err
+	}
+	if len(data) < 10 {
+		return Document{}, 0, false, nil
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return Document{}, 0, false, nil
+	}
+	s := fastDocScanner{ctx: ctx, data: data, pos: pos, ns: make([]fastXMLNSBinding, 0, 8)}
+	rootTag, ok := s.nextStartTag(false)
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return Document{}, 0, false, err
+		}
+		return Document{}, 0, false, nil
+	}
+	if string(rootTag.local) != "Document" {
+		return Document{}, 0, false, nil
+	}
+	rootName := xml.Name{Space: rootTag.space, Local: "Document"}
+	if rootTag.selfEnd {
+		s.popNS(rootTag.nsMark)
+		if !s.skipTrailingMisc() {
+			if err := ctx.Err(); err != nil {
+				return Document{}, 0, false, err
+			}
+			return Document{}, 0, false, nil
+		}
+		return Document{XMLName: rootName, Permissions: DefaultPermissions()}, 0, true, nil
+	}
+	var pages Pages
+	pageCount := 0
+	hasPages := false
+	pagesStart, pagesEnd := 0, 0
+	for {
+		childStart, childTag, isChild, ok := s.nextChildOrEnd(rootTag.fullName, false)
+		if !ok {
+			if err := ctx.Err(); err != nil {
+				return Document{}, 0, false, err
+			}
+			return Document{}, 0, false, nil
+		}
+		if !isChild {
+			break
+		}
+		if len(childTag.local) == 5 && string(childTag.local) == "Pages" && ofdXMLChild(rootName, xml.Name{Space: childTag.space, Local: "Pages"}) {
+			if hasPages {
+				return Document{}, 0, false, nil
+			}
+			parsedPages, count, scanOK := s.scanPages(childTag, countOnly)
+			if !scanOK {
+				if err := ctx.Err(); err != nil {
+					return Document{}, 0, false, err
+				}
+				return Document{}, 0, false, nil
+			}
+			hasPages = true
+			pages = parsedPages
+			pageCount = count
+			pagesStart = childStart
+			pagesEnd = s.pos
+			s.popNS(childTag.nsMark)
+			continue
+		}
+		if !childTag.selfEnd && !s.skipElement(childTag.fullName) {
+			if err := ctx.Err(); err != nil {
+				return Document{}, 0, false, err
+			}
+			return Document{}, 0, false, nil
+		}
+		s.popNS(childTag.nsMark)
+	}
+	s.popNS(rootTag.nsMark)
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return Document{}, 0, false, err
+		}
+		return Document{}, 0, false, nil
+	}
+	if countOnly {
+		return Document{}, pageCount, true, nil
+	}
+	if !hasPages {
+		return Document{}, 0, false, nil
+	}
+	skeleton := make([]byte, 0, pagesStart+len(data)-pagesEnd)
+	skeleton = append(skeleton, data[:pagesStart]...)
+	skeleton = append(skeleton, data[pagesEnd:]...)
+	var doc Document
+	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(skeleton)), ctx: ctx})
+	if err := decoder.Decode(&doc); err != nil {
+		return Document{}, 0, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return Document{}, 0, false, err
+	}
+	doc.Pages = pages
+	return doc, len(pages.Page), true, nil
+}
+
+// validFastXMLNameStart 判断字节是否可作为XML标签名或属性名首字节
+// 入参: b 首字节
+// 返回: bool 是否合法
+func validFastXMLNameStart(b byte) bool {
+	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' || b >= 0x80
+}
+
+// validFastXMLCharData 校验非捕获字符数据不含非法实体、非法结束序列或非法控制字节
+// 入参: raw 字符数据字节切片
+// 返回: bool 是否可直接跳过
+func validFastXMLCharData(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '&' {
+			_, adv, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				return false
+			}
+			i += adv
+			continue
+		}
+		if b == ']' && i+2 < len(raw) && raw[i+1] == ']' && raw[i+2] == '>' {
+			return false
+		}
+		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+// appendXMLAttrToBuilder 零临时分配地将XML属性值按encoding/xml语义解码并追加至打包字符串构建器
+// 入参: b 目标构建器, raw 原始属性字节
+// 返回: uint32 写入起始偏移, uint32 写入字节长度, bool 是否合法UTF-8且解码成功
+func appendXMLAttrToBuilder(b *strings.Builder, raw []byte) (uint32, uint32, bool) {
+	if len(raw) == 0 {
+		return 0, 0, true
+	}
+	start := uint32(b.Len())
+	hasSpecial := false
+	hasHigh := false
+	for _, c := range raw {
+		if c == '&' || c == '\r' {
+			hasSpecial = true
+		} else if c >= 0x80 {
+			hasHigh = true
+		}
+	}
+	if hasHigh && !utf8.Valid(raw) {
+		return 0, 0, false
+	}
+	if !hasSpecial {
+		_, _ = b.Write(raw)
+		return start, uint32(len(raw)), true
+	}
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c == '\r' {
+			_ = b.WriteByte('\n')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if c == '&' {
+			r, adv, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				return 0, 0, false
+			}
+			_, _ = b.WriteRune(r)
+			i += adv
+			continue
+		}
+		_ = b.WriteByte(c)
+		i++
+	}
+	return start, uint32(b.Len()) - start, true
+}
+
 // OFD 返回包入口OFD.xml的只读深拷贝副本，避免篡改内部状态
 // 返回: OFD 入口结构副本
 func (r *Reader) OFD() OFD {
@@ -1027,6 +1598,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	if r.pageHeaders == nil {
 		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
 	}
+	files := r.currentFiles()
 	if len(r.pageHeaderCache) > 0 {
 		r.pageHeaders.mu.Lock()
 		if r.pageHeaders.items == nil {
@@ -1036,7 +1608,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 			if _, exists := r.pageHeaders.items[name]; !exists {
 				var source []byte
 				resolved := r.resolvePackagePath(name)
-				if data, ok := r.files[resolved]; ok {
+				if data, ok := files[resolved]; ok {
 					source = data
 				}
 				r.pageHeaders.items[name] = pageHeaderEntry{content: content, source: source}
@@ -1054,7 +1626,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 			}
 			cleanName := cleanPackagePath(name)
 			resolved := r.resolvePackagePath(cleanName)
-			if _, inFiles := r.files[resolved]; !inFiles {
+			if _, inFiles := files[resolved]; !inFiles {
 				if _, hit := r.resFiles.get(cleanName); !hit {
 					r.resFiles.put(cleanName, parsed, estimateParsedResCost(parsed))
 				}
@@ -1078,6 +1650,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		return nil, err
 	}
 	r.ensureDocPageIDs()
+	r.ensureLiveStore()
 	next := *r
 	doc := *r.doc
 	next.doc = &doc
@@ -1085,6 +1658,7 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	next.closer = nil
 	next.encHold = nil
 	next.forked = true
+	next.liveSelf = nil
 	r.forkMutableState(&next)
 	next.bindEncryptionHold()
 	return &next, nil
@@ -1317,6 +1891,22 @@ func (r *Reader) PageContentByIndexContext(ctx context.Context, index int) (*Pag
 	return r.PageContentContext(ctx, doc.Pages.Page[index])
 }
 
+// ReadPageContentReadOnlyContext 按零基页面索引读取只读页面内容，跳过深拷贝与分类切片复制，返回值不得修改
+// 入参: ctx 取消Context, index 页面索引，从0开始
+// 返回: *PageContent 只读页面内容, error 索引、读取或取消错误
+func (r *Reader) ReadPageContentReadOnlyContext(ctx context.Context, index int) (*PageContent, error) {
+	if r == nil {
+		return nil, fmt.Errorf("reader is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.readPageContentByIndexReadOnly(ctx, index, false)
+}
+
 // PageArea 读取页面区域，不解析页面图元
 // 入参: page 页面对象
 // 返回: PageArea 页面区域, error 错误信息
@@ -1376,18 +1966,19 @@ func (r *Reader) PageAreasContext(ctx context.Context, pages []Page) ([]PageArea
 		return nil, err
 	}
 	defaultArea := doc.CommonData.PageArea
-	hasTemplates := len(doc.CommonData.TemplatePage) > 0
+	hasTemplates := len(r.currentTemplates()) > 0
 	areas := make([]PageArea, len(pages))
 	store := r.pageHeaders
 	if store != nil {
 		store.mu.RLock()
 	}
+	files := r.currentFiles()
 	for i, name := range names {
 		var content PageContent
 		var ok bool
 		if content, ok = r.pageHeaderCache[name]; !ok && store != nil {
 			if entry, exists := store.items[name]; exists {
-				fileData, inFiles := r.files[name]
+				fileData, inFiles := files[name]
 				if !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData) {
 					content, ok = entry.content, true
 				}
@@ -1744,167 +2335,6 @@ func (r *Reader) ExtensionsContext(ctx context.Context) ([]Extension, error) {
 	return cloneExtensions(doc.Extensions.Extension), nil
 }
 
-// UnmarshalXML 按文档命名空间读取页面列表，跳过其他文档结构和扩展
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解析错误
-func (list *documentPageList) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	if start.Name.Local != "Document" {
-		return fmt.Errorf("expected Document root, got %s", start.Name.Local)
-	}
-	*list = documentPageList{}
-	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		if node.Name.Local == "Pages" {
-			return d.DecodeElement(&list.Pages, &node)
-		}
-		return d.Skip()
-	})
-}
-
-// Read 读取数据并累计单条目解压字节数
-// 入参: data 目标缓冲
-// 返回: int 读取字节数, error 读取或超限错误
-func (l *limitedEntryReader) Read(data []byte) (int, error) {
-	if int64(len(data)) > l.remaining+1 {
-		data = data[:l.remaining+1]
-	}
-	n, err := l.ReadCloser.Read(data)
-	l.remaining -= int64(n)
-	if l.remaining < 0 {
-		return n, fmt.Errorf("package entry %s (%d bytes): %w", l.name, l.limit, ErrEntryTooLarge)
-	}
-	return n, err
-}
-
-// get 按路径与内存覆盖状态查询页面头部缓存
-// 入参: name 规范化包内路径, fileData 内存文件字节, inFiles 是否存在内存覆盖
-// 返回: PageContent 页面头部, bool 是否命中
-func (s *pageHeaderStore) get(name string, fileData []byte, inFiles bool) (PageContent, bool) {
-	if s == nil {
-		return PageContent{}, false
-	}
-	s.mu.RLock()
-	entry, ok := s.items[name]
-	s.mu.RUnlock()
-	if !ok {
-		return PageContent{}, false
-	}
-	if !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData) {
-		return entry.content, true
-	}
-	return PageContent{}, false
-}
-
-// put 写入单个页面头部缓存条目
-// 入参: name 规范化包内路径, content 页面头部, source 内存覆盖字节切片
-func (s *pageHeaderStore) put(name string, content PageContent, source []byte) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	if s.items == nil {
-		s.items = make(map[string]pageHeaderEntry)
-	}
-	s.items[name] = pageHeaderEntry{content: content, source: source}
-	s.mu.Unlock()
-}
-
-// putBatch 批量写入预读完成的页面头部缓存条目
-// 入参: names 路径列表, contents 页面头部列表, valid 有效标记列表, files 内存覆盖映射
-func (s *pageHeaderStore) putBatch(names []string, contents []PageContent, valid []bool, files map[string][]byte) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	if len(s.items) == 0 {
-		s.items = make(map[string]pageHeaderEntry, len(names))
-	}
-	for i, name := range names {
-		if valid[i] {
-			var source []byte
-			if data, ok := files[name]; ok {
-				source = data
-			}
-			s.items[name] = pageHeaderEntry{content: contents[i], source: source}
-		}
-	}
-	s.mu.Unlock()
-}
-
-// parse 解析单个页面头部，优先复用解压器进行前导扫描，复杂结构回退流式XML解析
-// 入参: ctx 取消Context, r 阅读器, name 规范化包内路径
-// 返回: PageContent 页面头部, error 读取、解析或取消错误
-func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string) (PageContent, error) {
-	if err := ctx.Err(); err != nil {
-		return PageContent{}, err
-	}
-	actual := r.resolvePackagePath(name)
-	if _, inFiles := r.files[actual]; !inFiles {
-		if zf, ok := r.packageFile(actual); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
-			if len(s.buf) == 0 {
-				s.buf = make([]byte, 4096)
-			}
-			if raw, openErr := zf.OpenRaw(); openErr == nil {
-				var reader io.Reader = raw
-				if zf.Method == zip.Deflate {
-					if s.flate == nil {
-						s.flate = flate.NewReader(raw)
-					} else {
-						_ = s.flate.(flate.Resetter).Reset(raw, nil)
-					}
-					reader = s.flate
-				}
-				n, readErr := readHeaderPrefix(reader, s.buf)
-				if readErr == nil || readErr == io.EOF {
-					head := s.buf[:n]
-					if complete, empty := scanFastPageHeader(head); complete {
-						if empty {
-							return PageContent{}, ctx.Err()
-						}
-						return parsePageHeaderReaderContext(ctx, bytes.NewReader(head))
-					}
-				}
-			}
-		}
-	}
-	return r.parsePageHeaderStreamContext(ctx, name)
-}
-
-// close 释放复用的解压器资源
-func (s *pageHeaderScanner) close() {
-	if s.flate != nil {
-		_ = s.flate.Close()
-		s.flate = nil
-	}
-}
-
-// get 查询与当前不可变归档匹配的最大标识缓存
-// 入参: archiveID 压缩归档标识, encrypted 加密源指针
-// 返回: uint64 最大标识, bool 是否命中
-func (c *archiveMaxIDCache) get(archiveID uint64, encrypted *encryptedPackageSource) (uint64, bool) {
-	if c == nil || (archiveID == 0 && encrypted == nil) {
-		return 0, false
-	}
-	c.mu.RLock()
-	ok := c.ready && c.archiveID == archiveID && c.encrypted == encrypted
-	value := c.maxID
-	c.mu.RUnlock()
-	return value, ok
-}
-
-// put 缓存当前不可变归档扫描完成的最大标识
-// 入参: archiveID 压缩归档标识, encrypted 加密源指针, value 最大标识
-func (c *archiveMaxIDCache) put(archiveID uint64, encrypted *encryptedPackageSource, value uint64) {
-	if c == nil || (archiveID == 0 && encrypted == nil) {
-		return
-	}
-	c.mu.Lock()
-	c.archiveID = archiveID
-	c.encrypted = encrypted
-	c.maxID = value
-	c.ready = true
-	c.mu.Unlock()
-}
-
 // encryptedSource 返回当前阅读器关联的按需解密源，优先使用直接挂载的实例
 // 返回: *encryptedPackageSource 加密源，非加密包时为nil
 func (r *Reader) encryptedSource() *encryptedPackageSource {
@@ -1952,22 +2382,11 @@ func (r *Reader) ensureEncArchiveID() uint64 {
 	return r.encArchiveID
 }
 
-// estimateParsedResCost 估算单个已解析资源表在有界共享缓存中的内存成本
-// 入参: parsed 已解析资源表
-// 返回: int 估算字节数
-func estimateParsedResCost(parsed *parsedRes) int {
-	if parsed == nil {
-		return 128
-	}
-	count := len(parsed.colorSpaces.exact) + len(parsed.medias.exact) + len(parsed.fonts.exact) + len(parsed.drawParams.exact) + len(parsed.composites.exact)
-	return max(512, 256+count*256)
-}
-
 // deriveView 基于当前阅读器派生保留底层输入、加密源与共享缓存的轻量视图
 // 入参: files 替换的文件覆盖层，nil表示复用原覆盖层, docIndex 文档索引, selectedVersion 显式版本选择，nil表示不指定
 // 返回: *Reader 派生视图
 func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersion *string) *Reader {
-	viewFiles := r.files
+	viewFiles := r.currentFiles()
 	stampCache := r.stampSealCache
 	if files != nil {
 		viewFiles = files
@@ -1979,8 +2398,8 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		ver = &id
 	}
 	sameVersion := (r.selectedVersion == nil && selectedVersion == nil) || (r.selectedVersion != nil && selectedVersion != nil && *r.selectedVersion == *selectedVersion)
-	pageReady := r.pageReady
-	memPages := r.memPages
+	pageReady := r.currentPageReady()
+	memPages := r.currentMemPages()
 	resFiles := r.resFiles
 	declaredFonts := r.declaredFonts
 	sigIndex := r.sigIndex
@@ -2025,12 +2444,14 @@ func (r *Reader) forkMutableState(next *Reader) {
 	if r == nil || next == nil {
 		return
 	}
+	files := r.currentFiles()
+	memPages := r.currentMemPages()
 	next.pageHeaderCache = nil
-	if len(r.files) > 0 && len(r.resFileCache) > 0 {
+	if len(files) > 0 && len(r.resFileCache) > 0 {
 		var overrides map[string]*parsedRes
 		for name, parsed := range r.resFileCache {
 			resolved := r.resolvePackagePath(name)
-			if _, inFiles := r.files[resolved]; inFiles {
+			if _, inFiles := files[resolved]; inFiles {
 				if overrides == nil {
 					overrides = make(map[string]*parsedRes)
 				}
@@ -2041,16 +2462,16 @@ func (r *Reader) forkMutableState(next *Reader) {
 	} else {
 		next.resFileCache = nil
 	}
-	if len(r.files) > 0 || len(r.memPages) > 0 || r.declaredFonts == nil || !r.declaredFonts.isReady(r.compatibility.IgnorePathCase) {
+	if len(files) > 0 || len(memPages) > 0 || r.declaredFonts == nil || !r.declaredFonts.isReady(r.compatibility.IgnorePathCase) {
 		next.fontResourcesRead = false
 	}
 	next.colorProfiles = maps.Clone(r.colorProfiles)
 	next.fontFaces = maps.Clone(r.fontFaces)
-	next.pdfDestinations = r.pdfDestinations.clone()
+	next.pdfDestinations = r.currentPDFDestinations().clone()
 	if r.annotIndexLoaded {
 		next.annotationFiles = r.annotationFiles
 		next.pageAnnotFiles = r.pageAnnotFiles
-		if r.doc != nil && r.doc.Annotations != "" && len(r.files) == 0 && len(r.memPages) == 0 && len(r.annots) == 0 {
+		if r.doc != nil && r.doc.Annotations != "" && len(files) == 0 && len(memPages) == 0 && len(r.annots) == 0 {
 			next.annots = nil
 			next.pageAnnotsLoaded = nil
 		} else {
@@ -2075,7 +2496,7 @@ func (r *Reader) forkMutableState(next *Reader) {
 			next.annots = nil
 		}
 	}
-	if r.sigIndexLoaded && r.doc != nil && r.doc.Signatures != "" && len(r.files) == 0 && len(r.memPages) == 0 && len(r.stamps) == 0 && r.sigIndex != nil && r.sigIndex.isReady(r.compatibility.IgnorePathCase) {
+	if r.sigIndexLoaded && r.doc != nil && r.doc.Signatures != "" && len(files) == 0 && len(memPages) == 0 && len(r.stamps) == 0 && r.sigIndex != nil && r.sigIndex.isReady(r.compatibility.IgnorePathCase) {
 		next.sigIndexLoaded = false
 		next.stamps = nil
 		next.pendingStamps = nil
@@ -2665,16 +3086,20 @@ func (r *Reader) ensureFileNames() map[string]bool {
 	if r == nil {
 		return nil
 	}
+	if snap := r.activeLiveSnapshot(); snap != nil && snap.fileNames != nil {
+		return snap.fileNames
+	}
 	if r.fileNames != nil {
 		return r.fileNames
 	}
+	files := r.currentFiles()
 	src := r.encryptedSource()
-	n := len(r.fileIndex) + len(r.files)
+	n := len(r.fileIndex) + len(files)
 	names := make(map[string]bool, n)
 	for name := range r.fileIndex {
 		names[name] = true
 	}
-	for name := range r.files {
+	for name := range files {
 		names[name] = true
 	}
 	if src != nil {
@@ -2698,17 +3123,6 @@ func (r *Reader) zipFileByClean(clean string) (*zip.File, bool) {
 		return nil, false
 	}
 	return r.zip.File[idx], true
-}
-
-// recordLowerPath 登记归档条目的小写路径映射，同小写键出现不同路径时标记歧义
-// 入参: lower 小写路径映射表, name 规范化条目路径
-func recordLowerPath(lower map[string]string, name string) {
-	key := strings.ToLower(name)
-	if existing, ok := lower[key]; !ok {
-		lower[key] = name
-	} else if existing != name {
-		lower[key] = ambiguousLowerPath
-	}
 }
 
 // ensureArchiveLower 为已加载的只读归档与加密源按需构建小写路径索引
@@ -2740,10 +3154,11 @@ func (r *Reader) resolvePackagePath(name string) string {
 	if !validPackagePath(clean) {
 		return clean
 	}
-	if _, ok := r.files[clean]; ok {
+	files, memPages, fileNames := r.currentOverlayMaps()
+	if _, ok := files[clean]; ok {
 		return clean
 	}
-	if r.memPages[clean] != nil {
+	if memPages[clean] != nil {
 		return clean
 	}
 	if _, ok := r.fileIndex[clean]; ok {
@@ -2753,7 +3168,7 @@ func (r *Reader) resolvePackagePath(name string) string {
 	if src != nil && src.has(clean) {
 		return clean
 	}
-	if r.fileNames[clean] {
+	if fileNames[clean] {
 		return clean
 	}
 	if !r.compatibility.IgnorePathCase {
@@ -2797,7 +3212,7 @@ func (r *Reader) resolvePackagePath(name string) string {
 	if count > 1 {
 		return clean
 	}
-	for candidate := range r.files {
+	for candidate := range files {
 		if strings.ToLower(candidate) == lower {
 			record(candidate)
 			if count > 1 {
@@ -2805,7 +3220,7 @@ func (r *Reader) resolvePackagePath(name string) string {
 			}
 		}
 	}
-	for candidate, page := range r.memPages {
+	for candidate, page := range memPages {
 		if page != nil && strings.ToLower(candidate) == lower {
 			record(candidate)
 			if count > 1 {
@@ -2838,290 +3253,6 @@ func (r *Reader) readFileView(name string) ([]byte, error) {
 	return data, err
 }
 
-// acquireZipFlateReader 从对象池获取并重置DEFLATE解压器
-// 入参: raw 原始压缩流
-// 返回: *pooledZipFlateReader 已重置的池化解压器
-func acquireZipFlateReader(raw io.Reader) *pooledZipFlateReader {
-	p := zipFlateReaderPool.Get().(*pooledZipFlateReader)
-	p.br.Reset(raw)
-	_ = p.fr.(flate.Resetter).Reset(p.br, nil)
-	return p
-}
-
-// releaseZipFlateReader 清除底层流引用并将解压器归还对象池
-// 入参: p 待归还的池化解压器
-func releaseZipFlateReader(p *pooledZipFlateReader) {
-	p.br.Reset(zipFlateEOF)
-	_ = p.fr.(flate.Resetter).Reset(zipFlateEOF, nil)
-	zipFlateReaderPool.Put(p)
-}
-
-// zipReadBufTier 返回可容纳指定字节数的最小缓冲池档位，超出2MiB上限时返回-1
-// 入参: need 所需字节数
-// 返回: int 档位索引，超限时为-1
-func zipReadBufTier(need int) int {
-	for i, capSize := range zipReadBufTiers {
-		if need <= capSize {
-			return i
-		}
-	}
-	return -1
-}
-
-// acquireZipReadBuf 从分档对象池借用解压缓冲句柄，超限时返回nil
-// 入参: need 所需最小容量
-// 返回: *zipReadBufHandle 池化缓冲句柄
-func acquireZipReadBuf(need int) *zipReadBufHandle {
-	tier := zipReadBufTier(need)
-	if tier < 0 {
-		return nil
-	}
-	if v := zipReadBufPools[tier].Get(); v != nil {
-		h := v.(*zipReadBufHandle)
-		h.inUse = true
-		return h
-	}
-	h := &zipReadBufHandle{buf: make([]byte, zipReadBufTiers[tier]), tier: tier, inUse: true}
-	h.release = h.put
-	return h
-}
-
-// put 将解压缓冲句柄归还对应档位对象池，防止重复归还
-func (h *zipReadBufHandle) put() {
-	if !h.inUse {
-		return
-	}
-	h.inUse = false
-	zipReadBufPools[h.tier].Put(h)
-}
-
-// readZipFileContext 复用池化解压器与有界预分配读取ZIP条目，严格校验CRC32、长度与entryLimit
-// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限
-// 返回: []byte 解压后的完整字节, error 读取、校验、超限或取消错误
-func readZipFileContext(ctx context.Context, zf *zip.File, name string, limit int64) ([]byte, error) {
-	data, _, err := readZipFileInternal(ctx, zf, name, limit, false)
-	return data, err
-}
-
-// readZipFilePooledContext 复用池化解压器与分档缓冲读取只读ZIP条目，调用方须在解析后调用release
-// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限
-// 返回: []byte 只读解压字节, func() 缓冲归还回调, error 读取、校验、超限或取消错误
-func readZipFilePooledContext(ctx context.Context, zf *zip.File, name string, limit int64) ([]byte, func(), error) {
-	return readZipFileInternal(ctx, zf, name, limit, true)
-}
-
-// readZipFileInternal 统一执行Store与Deflate条目读取，按需使用分档池化缓冲以零GC压力复用内存
-// 入参: ctx 取消Context, zf ZIP条目, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
-// 返回: []byte 解压字节, func() 归还回调, error 读取、校验、超限或取消错误
-func readZipFileInternal(ctx context.Context, zf *zip.File, name string, limit int64, pooled bool) ([]byte, func(), error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, nopZipRelease, err
-		}
-	}
-	raw, err := zf.OpenRaw()
-	if err != nil {
-		return nil, nopZipRelease, err
-	}
-	if zf.Method == zip.Store {
-		if zf.CompressedSize64 == zf.UncompressedSize64 && zf.UncompressedSize64 <= maxZipEntryPrealloc && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
-			size := int(zf.UncompressedSize64)
-			var handle *zipReadBufHandle
-			var out []byte
-			if pooled && size > 0 && size <= maxZipPooledBuf {
-				handle = acquireZipReadBuf(size)
-				out = handle.buf[:size]
-			} else {
-				out = make([]byte, size)
-			}
-			if size <= 256<<10 {
-				if size > 0 {
-					if _, err := io.ReadFull(raw, out); err != nil {
-						if handle != nil {
-							handle.put()
-						}
-						return nil, nopZipRelease, err
-					}
-				}
-			} else {
-				for off := 0; off < size; {
-					if ctx != nil {
-						if err := ctx.Err(); err != nil {
-							if handle != nil {
-								handle.put()
-							}
-							return nil, nopZipRelease, err
-						}
-					}
-					end := min(off+256<<10, size)
-					if _, err := io.ReadFull(raw, out[off:end]); err != nil {
-						if handle != nil {
-							handle.put()
-						}
-						return nil, nopZipRelease, err
-					}
-					off = end
-				}
-			}
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					if handle != nil {
-						handle.put()
-					}
-					return nil, nopZipRelease, err
-				}
-			}
-			if crc32.ChecksumIEEE(out) != zf.CRC32 {
-				if handle != nil {
-					handle.put()
-				}
-				return nil, nopZipRelease, zip.ErrChecksum
-			}
-			if handle != nil {
-				return out, handle.release, nil
-			}
-			return out, nopZipRelease, nil
-		}
-		return readZipStreamBoundedInternal(ctx, raw, zf, name, limit, pooled)
-	}
-	p := acquireZipFlateReader(raw)
-	defer releaseZipFlateReader(p)
-	return readZipStreamBoundedInternal(ctx, p.fr, zf, name, limit, pooled)
-}
-
-// readZipStreamBoundedInternal 按有界精确预分配或分档池化缓冲流式读取条目，读满声明长度时以栈探测EOF避免无谓翻倍扩容
-// 入参: ctx 取消Context, src 数据流, zf ZIP条目, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
-// 返回: []byte 完整条目字节, func() 归还回调, error 读取、校验、超限或取消错误
-func readZipStreamBoundedInternal(ctx context.Context, src io.Reader, zf *zip.File, name string, limit int64, pooled bool) ([]byte, func(), error) {
-	prealloc := 512
-	if zf.UncompressedSize64 > 0 {
-		est := zf.UncompressedSize64
-		if limit > 0 && est > uint64(limit) {
-			est = uint64(limit)
-		}
-		if est > maxZipEntryPrealloc {
-			est = maxZipEntryPrealloc
-		}
-		prealloc = int(est)
-	}
-	var handle *zipReadBufHandle
-	var out []byte
-	if pooled && prealloc <= maxZipPooledBuf {
-		handle = acquireZipReadBuf(prealloc)
-		out = handle.buf[:0]
-	} else {
-		out = make([]byte, 0, prealloc)
-	}
-	var sum uint32
-	for {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				if handle != nil {
-					handle.put()
-				}
-				return nil, nopZipRelease, err
-			}
-		}
-		if len(out) == cap(out) {
-			if zf.UncompressedSize64 > 0 && uint64(len(out)) == zf.UncompressedSize64 {
-				var probe [1]byte
-				pn, perr := src.Read(probe[:])
-				if pn == 0 && perr == io.EOF {
-					break
-				}
-				if pn > 0 {
-					if limit > 0 && int64(len(out))+int64(pn) > limit {
-						if handle != nil {
-							handle.put()
-						}
-						return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-					}
-					if handle != nil {
-						handle.put()
-					}
-					return nil, nopZipRelease, zip.ErrChecksum
-				}
-				if perr != nil {
-					if handle != nil {
-						handle.put()
-					}
-					return nil, nopZipRelease, perr
-				}
-				continue
-			}
-			nextCap := cap(out) * 2
-			if nextCap < 4096 {
-				nextCap = 4096
-			}
-			if limit > 0 && int64(nextCap)-1 > limit {
-				nextCap = int(limit) + 1
-			}
-			var nextHandle *zipReadBufHandle
-			var grown []byte
-			if pooled && nextCap <= maxZipPooledBuf {
-				nextHandle = acquireZipReadBuf(nextCap)
-				grown = nextHandle.buf[:len(out)]
-			} else {
-				grown = make([]byte, len(out), nextCap)
-			}
-			copy(grown, out)
-			if handle != nil {
-				handle.put()
-			}
-			handle = nextHandle
-			out = grown
-		}
-		readEnd := cap(out)
-		if readEnd-len(out) > 256<<10 {
-			readEnd = len(out) + 256<<10
-		}
-		if limit > 0 {
-			if rem := limit - int64(len(out)); rem < int64(readEnd-len(out)) {
-				readEnd = len(out) + int(rem) + 1
-			}
-		}
-		n, readErr := src.Read(out[len(out):readEnd])
-		if n > 0 {
-			chunk := out[len(out) : len(out)+n]
-			sum = crc32.Update(sum, crc32.IEEETable, chunk)
-			out = out[:len(out)+n]
-			if limit > 0 && int64(len(out)) > limit {
-				if handle != nil {
-					handle.put()
-				}
-				return nil, nopZipRelease, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			if handle != nil {
-				handle.put()
-			}
-			return nil, nopZipRelease, readErr
-		}
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			if handle != nil {
-				handle.put()
-			}
-			return nil, nopZipRelease, err
-		}
-	}
-	if uint64(len(out)) != zf.UncompressedSize64 || sum != zf.CRC32 {
-		if handle != nil {
-			handle.put()
-		}
-		return nil, nopZipRelease, zip.ErrChecksum
-	}
-	if handle != nil {
-		return out, handle.release, nil
-	}
-	return out, nopZipRelease, nil
-}
-
 // readFileViewPooledContext 读取只读包内文件并复用分档解压缓冲，调用方在解析完成后须调用release归还缓冲
 // 入参: ctx 取消Context, name 文件名
 // 返回: []byte 只读文件内容, func() 缓冲归还回调, error 读取或取消错误
@@ -3130,10 +3261,11 @@ func (r *Reader) readFileViewPooledContext(ctx context.Context, name string) (da
 		return nil, nopZipRelease, err
 	}
 	clean := r.resolvePackagePath(name)
-	if data, ok := r.files[clean]; ok {
+	files, memPages, _ := r.currentOverlayMaps()
+	if data, ok := files[clean]; ok {
 		return data, nopZipRelease, nil
 	}
-	if page := r.memPages[clean]; page != nil {
+	if page := memPages[clean]; page != nil {
 		data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
 		return data, nopZipRelease, err
 	}
@@ -3163,10 +3295,11 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 		return nil, err
 	}
 	clean := r.resolvePackagePath(name)
-	if data, ok := r.files[clean]; ok {
+	files, memPages, _ := r.currentOverlayMaps()
+	if data, ok := files[clean]; ok {
 		return data, nil
 	}
-	if page := r.memPages[clean]; page != nil {
+	if page := memPages[clean]; page != nil {
 		return encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
 	}
 	if zf, ok := r.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
@@ -3201,10 +3334,11 @@ func (r *Reader) entryLimit() int64 {
 // 返回: []byte 文件内容, bool 是否借用缓存, error 错误信息
 func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 	name = r.resolvePackagePath(name)
-	if data, ok := r.files[name]; ok {
+	files, memPages, _ := r.currentOverlayMaps()
+	if data, ok := files[name]; ok {
 		return data, true, nil
 	}
-	if page := r.memPages[name]; page != nil {
+	if page := memPages[name]; page != nil {
 		data, err := encodeOFDXMLContext(context.Background(), func(x *ofdXML) { x.page(*page) })
 		return data, false, err
 	}
@@ -3238,10 +3372,11 @@ func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 // 返回: io.ReadCloser 文件流, error 错误信息
 func (r *Reader) openFile(name string) (io.ReadCloser, error) {
 	name = r.resolvePackagePath(name)
-	if data, ok := r.files[name]; ok {
+	files, memPages, _ := r.currentOverlayMaps()
+	if data, ok := files[name]; ok {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
-	if page := r.memPages[name]; page != nil {
+	if page := memPages[name]; page != nil {
 		data, err := encodeOFDXMLContext(context.Background(), func(x *ofdXML) { x.page(*page) })
 		if err != nil {
 			return nil, err
@@ -3286,10 +3421,11 @@ func (r *Reader) hasPackageFile(name string) bool {
 	if clean == "" || clean == "." {
 		return false
 	}
-	if _, ok := r.files[clean]; ok {
+	files, memPages, _ := r.currentOverlayMaps()
+	if _, ok := files[clean]; ok {
 		return true
 	}
-	if r.memPages[clean] != nil {
+	if memPages[clean] != nil {
 		return true
 	}
 	if _, ok := r.fileIndex[clean]; ok {
@@ -3305,18 +3441,22 @@ func (r *Reader) hasPackageFile(name string) bool {
 // 入参: kind 资源类别，空字符串按标准类别依次匹配, id 资源标识
 // 返回: string 资源XML路径, bool 是否命中
 func (r *Reader) resourceFileByKind(kind, id string) (string, bool) {
+	byKind := r.resourceFilesByKind
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		byKind = snap.resourceFilesByKind
+	}
 	switch kind {
 	case "Image", "Audio", "Video":
 		kind = "MultiMedia"
 	case "":
 		for _, k := range []string{"Font", "MultiMedia", "ColorSpace", "DrawParam", "CompositeGraphicUnit"} {
-			if name, ok := resourceValue(r.resourceFilesByKind[k], id); ok && name != "" {
+			if name, ok := resourceValue(byKind[k], id); ok && name != "" {
 				return name, true
 			}
 		}
 		return "", false
 	}
-	return resourceValue(r.resourceFilesByKind[kind], id)
+	return resourceValue(byKind[kind], id)
 }
 
 // loadResContext 加载文档级资源索引并借助批量索引状态以常数时间覆写旧条目
@@ -3427,7 +3567,7 @@ func (r *Reader) parseResFileContext(ctx context.Context, fullPath string) (*par
 		}
 	}
 	resolvedPath := r.resolvePackagePath(fullPath)
-	_, inFiles := r.files[resolvedPath]
+	_, inFiles := r.currentFiles()[resolvedPath]
 	if !inFiles && r.resFiles != nil {
 		parsed, err := r.resFiles.load(ctx, fullPath, func() (*parsedRes, int, error) {
 			p, cost, decErr := r.decodeResFileContext(ctx, fullPath)
@@ -3570,10 +3710,14 @@ func (r *Reader) resolveColorSpaceScoped(pageResources []*parsedRes, id string) 
 	if r == nil {
 		return nil, false
 	}
-	if cs, ok := r.docColorSpaces.get(id); ok && cs != nil {
+	docColorSpaces, colorSpaceCache := r.docColorSpaces, r.colorSpaceCache
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		docColorSpaces, colorSpaceCache = snap.docColorSpaces, snap.colorSpaceCache
+	}
+	if cs, ok := docColorSpaces.get(id); ok && cs != nil {
 		return cs, true
 	}
-	cs, ok := resourceValue(r.colorSpaceCache, id)
+	cs, ok := resourceValue(colorSpaceCache, id)
 	return cs, ok && cs != nil
 }
 
@@ -3589,10 +3733,14 @@ func (r *Reader) resolveResPathScoped(pageResources []*parsedRes, id string) (st
 	if r == nil {
 		return "", false
 	}
-	if p, ok := r.docResPaths.get(id); ok && p != "" {
+	docResPaths, resMap := r.docResPaths, r.resMap
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		docResPaths, resMap = snap.docResPaths, snap.resMap
+	}
+	if p, ok := docResPaths.get(id); ok && p != "" {
 		return p, true
 	}
-	p, ok := resourceValue(r.resMap, id)
+	p, ok := resourceValue(resMap, id)
 	return p, ok && p != ""
 }
 
@@ -3608,10 +3756,14 @@ func (r *Reader) resolveFontScoped(pageResources []*parsedRes, id string) (*Font
 	if r == nil {
 		return nil, false
 	}
-	if f, ok := r.docFonts.get(id); ok && f != nil {
+	docFonts, fontCache := r.docFonts, r.fontCache
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		docFonts, fontCache = snap.docFonts, snap.fontCache
+	}
+	if f, ok := docFonts.get(id); ok && f != nil {
 		return f, true
 	}
-	f, ok := resourceValue(r.fontCache, id)
+	f, ok := resourceValue(fontCache, id)
 	return f, ok && f != nil
 }
 
@@ -3627,10 +3779,11 @@ func (r *Reader) resolveCompositeScoped(pageResources []*parsedRes, id string) (
 	if r == nil {
 		return nil, false
 	}
-	if unit, ok := r.docComposites.get(id); ok && unit != nil {
+	docComposites, compositeCache := r.currentComposites()
+	if unit, ok := docComposites.get(id); ok && unit != nil {
 		return unit, true
 	}
-	unit, ok := resourceValue(r.compositeGraphicUnitCache, id)
+	unit, ok := resourceValue(compositeCache, id)
 	return unit, ok && unit != nil
 }
 
@@ -3646,10 +3799,14 @@ func (r *Reader) resolveMediaScoped(pageResources []*parsedRes, id string) (Mult
 	if r == nil {
 		return MultiMedia{}, false
 	}
-	if m, ok := r.docMedias.get(id); ok {
+	docMedias, mediaCache := r.docMedias, r.mediaCache
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		docMedias, mediaCache = snap.docMedias, snap.mediaCache
+	}
+	if m, ok := docMedias.get(id); ok {
 		return m, true
 	}
-	return resourceValue(r.mediaCache, id)
+	return resourceValue(mediaCache, id)
 }
 
 // resourceLocation 按资源XML所在位置解析文件，文档目录外的共享文件保留绝对路径
@@ -3705,22 +3862,222 @@ func (r *Reader) readPageContentByIndexReadOnly(ctx context.Context, index int, 
 	return r.readPageContentReadOnly(ctx, doc.Pages.Page[index], textOnly, false)
 }
 
-// injectMemoryPage 以写时复制方式向阅读器注入单页已构建内容，供渐进同步零XML往返复用
+// activeLiveSnapshot 返回当前阅读器绑定的最新不可变增量快照，已分叉覆写文件层的临时视图返回nil
+// 返回: *readerLiveSnapshot 不可变增量快照
+func (r *Reader) activeLiveSnapshot() *readerLiveSnapshot {
+	if r == nil || r.liveState == nil {
+		return nil
+	}
+	if !r.forked && r.liveSelf != r {
+		return nil
+	}
+	return r.liveState.curr.Load()
+}
+
+// captureLiveSnapshot 捕获阅读器当前字段构成不可变增量快照基线
+// 返回: readerLiveSnapshot 当前状态快照
+func (r *Reader) captureLiveSnapshot() readerLiveSnapshot {
+	var templates []TemplatePage
+	if r.doc != nil {
+		templates = r.doc.CommonData.TemplatePage
+	}
+	return readerLiveSnapshot{
+		memPages:            r.memPages,
+		files:               r.files,
+		fileNames:           r.fileNames,
+		pageReady:           r.pageReady,
+		docFonts:            r.docFonts,
+		fontCache:           r.fontCache,
+		docMedias:           r.docMedias,
+		mediaCache:          r.mediaCache,
+		docResPaths:         r.docResPaths,
+		resMap:              r.resMap,
+		docColorSpaces:      r.docColorSpaces,
+		colorSpaceCache:     r.colorSpaceCache,
+		docDrawParams:       r.docDrawParams,
+		drawParamCache:      r.drawParamCache,
+		docComposites:       r.docComposites,
+		compositeUnitCache:  r.compositeGraphicUnitCache,
+		resourceFilesByKind: r.resourceFilesByKind,
+		resourcesRead:       r.resourcesRead,
+		templates:           templates,
+		pdfDestinations:     r.pdfDestinations,
+	}
+}
+
+// ensureLiveStore 初始化并返回原子不可变快照存储，供Fork视图共享最新增量状态
+// 返回: *readerLiveStore 原子快照存储
+func (r *Reader) ensureLiveStore() *readerLiveStore {
+	if r == nil {
+		return nil
+	}
+	if r.liveState != nil && (r.forked || r.liveSelf == r) {
+		return r.liveState
+	}
+	store := &readerLiveStore{}
+	snap := r.captureLiveSnapshot()
+	store.curr.Store(&snap)
+	r.liveState = store
+	r.liveSelf = r
+	return store
+}
+
+// publishLiveSnapshot 原子替换增量快照并同步主阅读器字段，无需排空并发Fork读者
+// 入参: snap 新不可变增量快照
+func (r *Reader) publishLiveSnapshot(snap *readerLiveSnapshot) {
+	if r == nil || snap == nil {
+		return
+	}
+	store := r.ensureLiveStore()
+	store.curr.Store(snap)
+	r.memPages = snap.memPages
+	r.files = snap.files
+	r.fileNames = snap.fileNames
+	r.pageReady = snap.pageReady
+	r.docFonts = snap.docFonts
+	r.fontCache = snap.fontCache
+	r.docMedias = snap.docMedias
+	r.mediaCache = snap.mediaCache
+	r.docResPaths = snap.docResPaths
+	r.resMap = snap.resMap
+	r.docColorSpaces = snap.docColorSpaces
+	r.colorSpaceCache = snap.colorSpaceCache
+	r.docDrawParams = snap.docDrawParams
+	r.drawParamCache = snap.drawParamCache
+	r.docComposites = snap.docComposites
+	r.compositeGraphicUnitCache = snap.compositeUnitCache
+	r.resourceFilesByKind = snap.resourceFilesByKind
+	r.resourcesRead = snap.resourcesRead
+	r.pdfDestinations = snap.pdfDestinations
+}
+
+// currentOverlayMaps 单次原子加载获取一致的内存文件、内存页面与文件名映射
+// 返回: map[string][]byte 内存文件, map[string]*PageContent 内存页面, map[string]bool 文件名集合
+func (r *Reader) currentOverlayMaps() (map[string][]byte, map[string]*PageContent, map[string]bool) {
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		fileNames := snap.fileNames
+		if fileNames == nil {
+			fileNames = r.fileNames
+		}
+		return snap.files, snap.memPages, fileNames
+	}
+	return r.files, r.memPages, r.fileNames
+}
+
+// currentFiles 无锁获取最新内存覆盖文件表
+// 返回: map[string][]byte 内存文件表
+func (r *Reader) currentFiles() map[string][]byte {
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.files
+	}
+	return r.files
+}
+
+// currentMemPages 无锁获取最新内存直挂页面表
+// 返回: map[string]*PageContent 内存页面表
+func (r *Reader) currentMemPages() map[string]*PageContent {
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.memPages
+	}
+	return r.memPages
+}
+
+// currentPageReady 无锁获取最新页面就绪状态表
+// 返回: map[string]bool 页面就绪状态表
+func (r *Reader) currentPageReady() map[string]bool {
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.pageReady
+	}
+	return r.pageReady
+}
+
+// currentPDFDestinations 无锁获取最新PDF目标语义映射
+// 返回: *pdfDestinations 目标映射
+func (r *Reader) currentPDFDestinations() *pdfDestinations {
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.pdfDestinations
+	}
+	return r.pdfDestinations
+}
+
+// currentDrawParams 无锁获取最新文档级绘制参数索引与缓存表
+// 返回: *resourceIndex[*DrawParam] 绘制参数索引, map[string]*DrawParam 绘制参数缓存表
+func (r *Reader) currentDrawParams() (*resourceIndex[*DrawParam], map[string]*DrawParam) {
+	if r == nil {
+		return nil, nil
+	}
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.docDrawParams, snap.drawParamCache
+	}
+	return r.docDrawParams, r.drawParamCache
+}
+
+// currentComposites 无锁获取最新文档级复合图元索引与缓存表
+// 返回: *resourceIndex[*CompositeGraphicUnit] 复合图元索引, map[string]*CompositeGraphicUnit 复合图元缓存表
+func (r *Reader) currentComposites() (*resourceIndex[*CompositeGraphicUnit], map[string]*CompositeGraphicUnit) {
+	if r == nil {
+		return nil, nil
+	}
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.docComposites, snap.compositeUnitCache
+	}
+	return r.docComposites, r.compositeGraphicUnitCache
+}
+
+// currentTemplates 无锁获取最新文档级模板页声明列表
+// 返回: []TemplatePage 模板页声明列表
+func (r *Reader) currentTemplates() []TemplatePage {
+	if r == nil {
+		return nil
+	}
+	if snap := r.activeLiveSnapshot(); snap != nil && len(snap.templates) > 0 {
+		return snap.templates
+	}
+	if r.doc != nil {
+		return r.doc.CommonData.TemplatePage
+	}
+	return nil
+}
+
+// injectMemoryPage 以原子写时复制快照向阅读器注入单页已构建内容，供渐进同步及并发Fork零XML往返复用
 // 入参: pagePath 规范化页面路径, content 独立页面内容副本
 func (r *Reader) injectMemoryPage(pagePath string, content *PageContent) {
-	next := maps.Clone(r.memPages)
-	if next == nil {
-		next = make(map[string]*PageContent, 1)
+	prevSnap := r.activeLiveSnapshot()
+	baseMem := r.memPages
+	if prevSnap != nil {
+		baseMem = prevSnap.memPages
 	}
-	next[pagePath] = content
-	r.memPages = next
+	nextMem := maps.Clone(baseMem)
+	if nextMem == nil {
+		nextMem = make(map[string]*PageContent, 1)
+	}
+	nextMem[pagePath] = content
+	var nextSnap readerLiveSnapshot
+	if prevSnap != nil {
+		nextSnap = *prevSnap
+	} else {
+		nextSnap = r.captureLiveSnapshot()
+	}
+	nextSnap.memPages = nextMem
+	store := r.ensureLiveStore()
+	store.curr.Store(&nextSnap)
+	r.memPages = nextMem
 }
 
 // readPageContentInternal 读取页面内容并按需克隆或绕过缓存写入
 // 入参: ctx 取消Context, page 页面对象, textOnly 是否仅用于文字提取, template 是否按模板页读取, clone 是否深拷贝缓存对象, noCache 未命中时是否跳过写入pageContents缓存
 // 返回: *PageContent 页面内容, error 错误信息
 func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnly, template, clone, noCache bool) (*PageContent, error) {
-	if !template && r.pageReady != nil && !r.pageReady[page.ID] {
+	snap := r.activeLiveSnapshot()
+	pageReady := r.pageReady
+	files := r.files
+	memPages := r.memPages
+	if snap != nil {
+		pageReady = snap.pageReady
+		files = snap.files
+		memPages = snap.memPages
+	}
+	if !template && pageReady != nil && !pageReady[page.ID] {
 		return nil, ErrIncompleteDocument
 	}
 	if r.doc == nil && r.ofd != nil {
@@ -3730,11 +4087,11 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 	}
 	fullPath := r.ResPath(page.BaseLoc)
 	resolvedPath := r.resolvePackagePath(fullPath)
-	fileData, inFiles := r.files[resolvedPath]
+	fileData, inFiles := files[resolvedPath]
 	var content PageContent
 	var err error
-	if !template && r.memPages != nil && !inFiles && r.memPages[resolvedPath] != nil {
-		direct := r.memPages[resolvedPath]
+	if !template && memPages != nil && !inFiles && memPages[resolvedPath] != nil {
+		direct := memPages[resolvedPath]
 		if clone {
 			content, err = clonePageContentWithTyped(ctx, *direct)
 			if err != nil {
@@ -3931,7 +4288,7 @@ func (r *Reader) readPageHeaderContext(ctx context.Context, page Page) (PageCont
 	if content, ok := r.pageHeaderCache[name]; ok {
 		return content, nil
 	}
-	fileData, inFiles := r.files[name]
+	fileData, inFiles := r.currentFiles()[name]
 	if content, ok := r.pageHeaders.get(name, fileData, inFiles); ok {
 		return content, nil
 	}
@@ -3985,6 +4342,7 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 	if store != nil {
 		store.mu.RLock()
 	}
+	files := r.currentFiles()
 	for _, name := range pageNames {
 		name = r.resolvePackagePath(name)
 		if name == "" || seen[name] {
@@ -3995,7 +4353,7 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 		}
 		if store != nil {
 			if entry, cached := store.items[name]; cached {
-				fileData, inFiles := r.files[name]
+				fileData, inFiles := files[name]
 				if !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData) {
 					continue
 				}
@@ -4062,7 +4420,7 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.pageHeaders.putBatch(names, contents, valid, r.files)
+	r.pageHeaders.putBatch(names, contents, valid, files)
 	return nil
 }
 
@@ -4088,25 +4446,6 @@ func (r *Reader) resolvePageArea(area PageArea, templates []Template) (PageArea,
 	return r.resolvePageAreaContext(context.Background(), area, templates)
 }
 
-// mergePageArea 按字段补全页面区域中未声明的矩形框
-// 入参: dst 当前页面区域, src 父级页面区域
-// 返回: PageArea 合并后的页面区域
-func mergePageArea(dst, src PageArea) PageArea {
-	if strings.TrimSpace(dst.PhysicalBox) == "" {
-		dst.PhysicalBox = src.PhysicalBox
-	}
-	if strings.TrimSpace(dst.ApplicationBox) == "" {
-		dst.ApplicationBox = src.ApplicationBox
-	}
-	if strings.TrimSpace(dst.ContentBox) == "" {
-		dst.ContentBox = src.ContentBox
-	}
-	if strings.TrimSpace(dst.BleedBox) == "" {
-		dst.BleedBox = src.BleedBox
-	}
-	return dst
-}
-
 // resolvePageAreaContext 按页面、模板页和文档公共数据顺序解析页面区域继承，读取过程中响应取消
 // 入参: ctx 取消Context, area 页面区域, templates 模板引用
 // 返回: PageArea 页面区域, error 读取或取消错误
@@ -4117,8 +4456,9 @@ func (r *Reader) resolvePageAreaContext(ctx context.Context, area PageArea, temp
 	if strings.TrimSpace(area.PhysicalBox) != "" || r.doc == nil {
 		return area, nil
 	}
+	templatesList := r.currentTemplates()
 	for _, ref := range templates {
-		for _, template := range r.doc.CommonData.TemplatePage {
+		for _, template := range templatesList {
 			if err := ctx.Err(); err != nil {
 				return PageArea{}, err
 			}
@@ -4160,146 +4500,174 @@ func (r *Reader) readDocumentPartContext(ctx context.Context, loc string, value 
 	return fullPath, nil
 }
 
-// decodeDocumentXMLContext 解析Document.xml，优先启用零反射Pages快速扫描，遇特殊编码或异常语法回退标准库
-// 入参: ctx 取消Context, data Document.xml原始字节
-// 返回: Document 文档结构, error 解析或取消错误
-func decodeDocumentXMLContext(ctx context.Context, data []byte) (Document, error) {
-	if doc, ok, err := decodeDocumentFast(ctx, data); ok || err != nil {
-		return doc, err
+// UnmarshalXML 按文档命名空间读取页面列表，跳过其他文档结构和扩展
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解析错误
+func (list *documentPageList) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if start.Name.Local != "Document" {
+		return fmt.Errorf("expected Document root, got %s", start.Name.Local)
 	}
-	var doc Document
-	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
-	if err := decoder.Decode(&doc); err != nil {
-		return Document{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return Document{}, err
-	}
-	return doc, nil
+	*list = documentPageList{}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "Pages" {
+			return d.DecodeElement(&list.Pages, &node)
+		}
+		return d.Skip()
+	})
 }
 
-// decodeDocumentFast 对标准UTF-8 Document.xml执行Pages零反射快速扫描，其余文档骨架交由标准库解码保证100%语义等价
-// 入参: ctx 取消Context, data Document.xml原始字节
-// 返回: Document 文档结构, bool 是否完成快速解码, error 取消错误
-func decodeDocumentFast(ctx context.Context, data []byte) (Document, bool, error) {
-	doc, _, ok, err := decodeDocumentFastCore(ctx, data, false)
-	return doc, ok, err
+// Read 读取数据并累计单条目解压字节数
+// 入参: data 目标缓冲
+// 返回: int 读取字节数, error 读取或超限错误
+func (l *limitedEntryReader) Read(data []byte) (int, error) {
+	if int64(len(data)) > l.remaining+1 {
+		data = data[:l.remaining+1]
+	}
+	n, err := l.ReadCloser.Read(data)
+	l.remaining -= int64(n)
+	if l.remaining < 0 {
+		return n, fmt.Errorf("package entry %s (%d bytes): %w", l.name, l.limit, ErrEntryTooLarge)
+	}
+	return n, err
 }
 
-// decodeDocumentPageCountFast 零分配扫描标准UTF-8 Document.xml并统计页数，异常语法回退标准库
-// 入参: ctx 取消Context, data Document.xml原始字节
-// 返回: int 页数, bool 是否完成快速扫描, error 取消错误
-func decodeDocumentPageCountFast(ctx context.Context, data []byte) (int, bool, error) {
-	_, count, ok, err := decodeDocumentFastCore(ctx, data, true)
-	return count, ok, err
-}
-
-// decodeDocumentFastCore 统一执行Document.xml的快速Pages解析或页数统计，任何不确定或异常语法返回ok=false回退标准库
-// 入参: ctx 取消Context, data Document.xml原始字节, countOnly 是否仅统计页数
-// 返回: Document 文档结构, int 页数, bool 是否由快速路径处理, error 取消或标准骨架解码错误
-func decodeDocumentFastCore(ctx context.Context, data []byte, countOnly bool) (Document, int, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return Document{}, 0, false, err
+// get 按路径与内存覆盖状态查询页面头部缓存
+// 入参: name 规范化包内路径, fileData 内存文件字节, inFiles 是否存在内存覆盖
+// 返回: PageContent 页面头部, bool 是否命中
+func (s *pageHeaderStore) get(name string, fileData []byte, inFiles bool) (PageContent, bool) {
+	if s == nil {
+		return PageContent{}, false
 	}
-	if len(data) < 10 {
-		return Document{}, 0, false, nil
-	}
-	pos := 0
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		pos = 3
-	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
-		return Document{}, 0, false, nil
-	}
-	s := fastDocScanner{ctx: ctx, data: data, pos: pos, ns: make([]fastXMLNSBinding, 0, 8)}
-	rootTag, ok := s.nextStartTag(false)
+	s.mu.RLock()
+	entry, ok := s.items[name]
+	s.mu.RUnlock()
 	if !ok {
-		if err := ctx.Err(); err != nil {
-			return Document{}, 0, false, err
-		}
-		return Document{}, 0, false, nil
+		return PageContent{}, false
 	}
-	if string(rootTag.local) != "Document" {
-		return Document{}, 0, false, nil
+	if !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData) {
+		return entry.content, true
 	}
-	rootName := xml.Name{Space: rootTag.space, Local: "Document"}
-	if rootTag.selfEnd {
-		s.popNS(rootTag.nsMark)
-		if !s.skipTrailingMisc() {
-			if err := ctx.Err(); err != nil {
-				return Document{}, 0, false, err
+	return PageContent{}, false
+}
+
+// put 写入单个页面头部缓存条目
+// 入参: name 规范化包内路径, content 页面头部, source 内存覆盖字节切片
+func (s *pageHeaderStore) put(name string, content PageContent, source []byte) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.items == nil {
+		s.items = make(map[string]pageHeaderEntry)
+	}
+	s.items[name] = pageHeaderEntry{content: content, source: source}
+	s.mu.Unlock()
+}
+
+// putBatch 批量写入预读完成的页面头部缓存条目
+// 入参: names 路径列表, contents 页面头部列表, valid 有效标记列表, files 内存覆盖映射
+func (s *pageHeaderStore) putBatch(names []string, contents []PageContent, valid []bool, files map[string][]byte) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if len(s.items) == 0 {
+		s.items = make(map[string]pageHeaderEntry, len(names))
+	}
+	for i, name := range names {
+		if valid[i] {
+			var source []byte
+			if data, ok := files[name]; ok {
+				source = data
 			}
-			return Document{}, 0, false, nil
+			s.items[name] = pageHeaderEntry{content: contents[i], source: source}
 		}
-		return Document{XMLName: rootName, Permissions: DefaultPermissions()}, 0, true, nil
 	}
-	var pages Pages
-	pageCount := 0
-	hasPages := false
-	pagesStart, pagesEnd := 0, 0
-	for {
-		childStart, childTag, isChild, ok := s.nextChildOrEnd(rootTag.fullName, false)
-		if !ok {
-			if err := ctx.Err(); err != nil {
-				return Document{}, 0, false, err
-			}
-			return Document{}, 0, false, nil
-		}
-		if !isChild {
-			break
-		}
-		if len(childTag.local) == 5 && string(childTag.local) == "Pages" && ofdXMLChild(rootName, xml.Name{Space: childTag.space, Local: "Pages"}) {
-			if hasPages {
-				return Document{}, 0, false, nil
-			}
-			parsedPages, count, scanOK := s.scanPages(childTag, countOnly)
-			if !scanOK {
-				if err := ctx.Err(); err != nil {
-					return Document{}, 0, false, err
-				}
-				return Document{}, 0, false, nil
-			}
-			hasPages = true
-			pages = parsedPages
-			pageCount = count
-			pagesStart = childStart
-			pagesEnd = s.pos
-			s.popNS(childTag.nsMark)
-			continue
-		}
-		if !childTag.selfEnd && !s.skipElement(childTag.fullName) {
-			if err := ctx.Err(); err != nil {
-				return Document{}, 0, false, err
-			}
-			return Document{}, 0, false, nil
-		}
-		s.popNS(childTag.nsMark)
-	}
-	s.popNS(rootTag.nsMark)
-	if !s.skipTrailingMisc() {
-		if err := ctx.Err(); err != nil {
-			return Document{}, 0, false, err
-		}
-		return Document{}, 0, false, nil
-	}
-	if countOnly {
-		return Document{}, pageCount, true, nil
-	}
-	if !hasPages {
-		return Document{}, 0, false, nil
-	}
-	skeleton := make([]byte, 0, pagesStart+len(data)-pagesEnd)
-	skeleton = append(skeleton, data[:pagesStart]...)
-	skeleton = append(skeleton, data[pagesEnd:]...)
-	var doc Document
-	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(skeleton)), ctx: ctx})
-	if err := decoder.Decode(&doc); err != nil {
-		return Document{}, 0, false, nil
-	}
+	s.mu.Unlock()
+}
+
+// parse 解析单个页面头部，优先复用解压器进行前导扫描，复杂结构回退流式XML解析
+// 入参: ctx 取消Context, r 阅读器, name 规范化包内路径
+// 返回: PageContent 页面头部, error 读取、解析或取消错误
+func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string) (PageContent, error) {
 	if err := ctx.Err(); err != nil {
-		return Document{}, 0, false, err
+		return PageContent{}, err
 	}
-	doc.Pages = pages
-	return doc, len(pages.Page), true, nil
+	actual := r.resolvePackagePath(name)
+	if _, inFiles := r.currentFiles()[actual]; !inFiles {
+		if zf, ok := r.packageFile(actual); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
+			if len(s.buf) == 0 {
+				s.buf = make([]byte, 4096)
+			}
+			if raw, openErr := zf.OpenRaw(); openErr == nil {
+				var reader io.Reader = raw
+				if zf.Method == zip.Deflate {
+					if s.flate == nil {
+						s.flate = flate.NewReader(raw)
+					} else {
+						_ = s.flate.(flate.Resetter).Reset(raw, nil)
+					}
+					reader = s.flate
+				}
+				n, readErr := readHeaderPrefix(reader, s.buf)
+				if readErr == nil || readErr == io.EOF {
+					head := s.buf[:n]
+					if complete, empty := scanFastPageHeader(head); complete {
+						if empty {
+							return PageContent{}, ctx.Err()
+						}
+						return parsePageHeaderReaderContext(ctx, bytes.NewReader(head))
+					}
+				}
+			}
+		}
+	}
+	return r.parsePageHeaderStreamContext(ctx, name)
+}
+
+// close 释放复用的解压器资源
+func (s *pageHeaderScanner) close() {
+	if s.flate != nil {
+		_ = s.flate.Close()
+		s.flate = nil
+	}
+}
+
+// get 查询与当前不可变归档匹配的最大标识缓存
+// 入参: archiveID 压缩归档标识, encrypted 加密源指针
+// 返回: uint64 最大标识, bool 是否命中
+func (c *archiveMaxIDCache) get(archiveID uint64, encrypted *encryptedPackageSource) (uint64, bool) {
+	if c == nil || (archiveID == 0 && encrypted == nil) {
+		return 0, false
+	}
+	c.mu.RLock()
+	ok := c.ready && c.archiveID == archiveID && c.encrypted == encrypted
+	value := c.maxID
+	c.mu.RUnlock()
+	return value, ok
+}
+
+// put 缓存当前不可变归档扫描完成的最大标识
+// 入参: archiveID 压缩归档标识, encrypted 加密源指针, value 最大标识
+func (c *archiveMaxIDCache) put(archiveID uint64, encrypted *encryptedPackageSource, value uint64) {
+	if c == nil || (archiveID == 0 && encrypted == nil) {
+		return
+	}
+	c.mu.Lock()
+	c.archiveID = archiveID
+	c.encrypted = encrypted
+	c.maxID = value
+	c.ready = true
+	c.mu.Unlock()
+}
+
+// put 将解压缓冲句柄归还对应档位对象池，防止重复归还
+func (h *zipReadBufHandle) put() {
+	if !h.inUse {
+		return
+	}
+	h.inUse = false
+	zipReadBufPools[h.tier].Put(h)
 }
 
 // lookupNS 按命名空间栈自顶向下解析前缀对应的URI，未绑定前缀返回空值与false
@@ -4416,38 +4784,6 @@ func (s *fastDocScanner) skipTrailingMisc() bool {
 		}
 		return false
 	}
-}
-
-// validFastXMLNameStart 判断字节是否可作为XML标签名或属性名首字节
-// 入参: b 首字节
-// 返回: bool 是否合法
-func validFastXMLNameStart(b byte) bool {
-	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' || b >= 0x80
-}
-
-// validFastXMLCharData 校验非捕获字符数据不含非法实体、非法结束序列或非法控制字节
-// 入参: raw 字符数据字节切片
-// 返回: bool 是否可直接跳过
-func validFastXMLCharData(raw []byte) bool {
-	for i := 0; i < len(raw); {
-		b := raw[i]
-		if b == '&' {
-			_, adv, ok := decodeXMLEntity(raw[i:])
-			if !ok {
-				return false
-			}
-			i += adv
-			continue
-		}
-		if b == ']' && i+2 < len(raw) && raw[i+1] == ']' && raw[i+2] == '>' {
-			return false
-		}
-		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
-			return false
-		}
-		i++
-	}
-	return true
 }
 
 // nextStartTag 跳过前导空白、注释与处理指令并解析下一个起始标签
@@ -4850,56 +5186,6 @@ func (s *fastDocScanner) skipElement(fullName []byte) bool {
 		}
 	}
 	return true
-}
-
-// appendXMLAttrToBuilder 零临时分配地将XML属性值按encoding/xml语义解码并追加至打包字符串构建器
-// 入参: b 目标构建器, raw 原始属性字节
-// 返回: uint32 写入起始偏移, uint32 写入字节长度, bool 是否合法UTF-8且解码成功
-func appendXMLAttrToBuilder(b *strings.Builder, raw []byte) (uint32, uint32, bool) {
-	if len(raw) == 0 {
-		return 0, 0, true
-	}
-	start := uint32(b.Len())
-	hasSpecial := false
-	hasHigh := false
-	for _, c := range raw {
-		if c == '&' || c == '\r' {
-			hasSpecial = true
-		} else if c >= 0x80 {
-			hasHigh = true
-		}
-	}
-	if hasHigh && !utf8.Valid(raw) {
-		return 0, 0, false
-	}
-	if !hasSpecial {
-		_, _ = b.Write(raw)
-		return start, uint32(len(raw)), true
-	}
-	for i := 0; i < len(raw); {
-		c := raw[i]
-		if c == '\r' {
-			_ = b.WriteByte('\n')
-			if i+1 < len(raw) && raw[i+1] == '\n' {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if c == '&' {
-			r, adv, ok := decodeXMLEntity(raw[i:])
-			if !ok {
-				return 0, 0, false
-			}
-			_, _ = b.WriteRune(r)
-			i += adv
-			continue
-		}
-		_ = b.WriteByte(c)
-		i++
-	}
-	return start, uint32(b.Len()) - start, true
 }
 
 // scanPages 零反射高速扫描Pages节点下的全部Page条目，按容量预估与单块字符串Arena消除十万页扩容与零散堆分配

@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -38,38 +39,41 @@ import (
 	"github.com/xiaoqidun/ofdgo/internal/build"
 )
 
-// assetServer 管理WebUI静态资产索引与HTTP服务
-type assetServer struct {
-	once     sync.Once
-	checksum string
-	etagBase string
-	assets   map[string]*staticAsset
+// largeAssetSize 大资产阈值
+const largeAssetSize = 1 << 20
+
+// assetTypes 扩展名媒体类型与压缩标志
+var assetTypes = map[string]struct {
+	contentType  string
+	compressible bool
+}{
+	".wasm": {"application/wasm", true},
+	".html": {"text/html; charset=utf-8", true},
+	".css":  {"text/css; charset=utf-8", true},
+	".js":   {"text/javascript; charset=utf-8", true},
+	".json": {"application/json; charset=utf-8", true},
+	".svg":  {"image/svg+xml", true},
+	".png":  {"image/png", false},
+	".ico":  {"image/x-icon", false},
 }
 
-// staticAsset 保存单个静态资产内容与压缩缓存
+// assetServer WebUI静态资产服务
+type assetServer struct {
+	loadOnce   sync.Once
+	checksum   string
+	etagPrefix string
+	assets     map[string]*staticAsset
+}
+
+// staticAsset 静态资产与压缩缓存
 type staticAsset struct {
 	contentType  string
 	raw          []byte
 	compressible bool
 	brOnce       sync.Once
-	brData       []byte
+	brData       atomic.Pointer[[]byte]
 	gzOnce       sync.Once
 	gzData       []byte
-}
-
-// staticTypes 定义静态资产扩展名对应的媒体类型与压缩标志
-var staticTypes = map[string]struct {
-	contentType  string
-	compressible bool
-}{
-	".wasm": {"application/wasm", true},
-	".js":   {"text/javascript; charset=utf-8", true},
-	".css":  {"text/css; charset=utf-8", true},
-	".html": {"text/html; charset=utf-8", true},
-	".json": {"application/json; charset=utf-8", true},
-	".svg":  {"image/svg+xml", true},
-	".ico":  {"image/x-icon", false},
-	".png":  {"image/png", false},
 }
 
 func main() {
@@ -77,7 +81,7 @@ func main() {
 	flag.Parse()
 	server := &http.Server{
 		Addr:              *listen,
-		Handler:           serveWebUI(),
+		Handler:           newAssetServer(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -87,17 +91,42 @@ func main() {
 	}
 }
 
-// serveWebUI 创建WebUI静态文件处理器
-// 返回: http.Handler HTTP处理器
-func serveWebUI() http.Handler {
+// newAssetServer 创建WebUI资产服务
+// 返回: *assetServer 资产服务实例
+func newAssetServer() *assetServer {
 	server := &assetServer{}
-	go server.ready()
-	return http.HandlerFunc(server.serveHTTP)
+	go server.precompress()
+	return server
 }
 
-// serveHTTP 处理WebUI静态资产请求
+// parseAcceptEncoding 解析br与gzip支持
+// 入参: header Accept-Encoding头
+// 返回: br 支持br, gz 支持gzip
+func parseAcceptEncoding(header string) (br, gz bool) {
+	for part := range strings.SplitSeq(header, ",") {
+		token, params, _ := strings.Cut(part, ";")
+		token = strings.ToLower(strings.TrimSpace(token))
+		if token != "br" && token != "gzip" {
+			continue
+		}
+		if _, val, ok := strings.Cut(strings.ToLower(params), "q="); ok {
+			val, _, _ = strings.Cut(val, ";")
+			if q, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err != nil || q <= 0 {
+				continue
+			}
+		}
+		if token == "br" {
+			br = true
+		} else {
+			gz = true
+		}
+	}
+	return br, gz
+}
+
+// ServeHTTP 处理静态资产请求
 // 入参: w 响应写入器, r HTTP请求
-func (s *assetServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
@@ -111,19 +140,31 @@ func (s *assetServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "index.html"
 	}
-	s.ready()
+	s.load()
 	asset := s.assets[name]
 	if asset == nil {
 		http.NotFound(w, r)
 		return
 	}
-	encoding := ""
+	var encoding string
+	var streaming bool
 	if asset.compressible {
-		encoding = selectEncoding(r.Header.Get("Accept-Encoding"))
+		br, gz := parseAcceptEncoding(r.Header.Get("Accept-Encoding"))
+		if len(asset.raw) >= largeAssetSize {
+			if br && asset.brData.Load() != nil {
+				encoding = "br"
+			} else if gz && r.Method != http.MethodHead {
+				encoding, streaming = "gzip", true
+			}
+		} else if br {
+			encoding = "br"
+		} else if gz {
+			encoding = "gzip"
+		}
 	}
-	etag := `"` + s.etagBase + `"`
+	etag := `"` + s.etagPrefix + `"`
 	if encoding != "" {
-		etag = `"` + s.etagBase + `-` + encoding + `"`
+		etag = `"` + s.etagPrefix + `-` + encoding + `"`
 	}
 	header := w.Header()
 	header.Set("Cache-Control", "no-cache")
@@ -141,10 +182,17 @@ func (s *assetServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	payload := asset.encode(encoding)
 	if encoding != "" {
 		header.Set("Content-Encoding", encoding)
 	}
+	if streaming {
+		w.WriteHeader(http.StatusOK)
+		writer, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		_, _ = writer.Write(asset.raw)
+		_ = writer.Close()
+		return
+	}
+	payload := asset.compress(encoding)
 	header.Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
@@ -153,9 +201,9 @@ func (s *assetServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
-// ready 初始化嵌入静态资产索引与SHA-256校验值
-func (s *assetServer) ready() {
-	s.once.Do(func() {
+// load 初始化资产索引与校验值
+func (s *assetServer) load() {
+	s.loadOnce.Do(func() {
 		total := sha256.New()
 		assets := make(map[string]*staticAsset, 24)
 		for _, resources := range []embed.FS{webuiassets.FS, wasmassets.FS} {
@@ -164,7 +212,7 @@ func (s *assetServer) ready() {
 				name := entry.Name()
 				data, _ := resources.ReadFile(name)
 				_, _ = total.Write(data)
-				meta := staticTypes[strings.ToLower(path.Ext(name))]
+				meta := assetTypes[strings.ToLower(path.Ext(name))]
 				assets[name] = &staticAsset{
 					contentType:  meta.contentType,
 					raw:          data,
@@ -173,7 +221,7 @@ func (s *assetServer) ready() {
 			}
 		}
 		s.checksum = hex.EncodeToString(total.Sum(nil))
-		s.etagBase = s.checksum[:32]
+		s.etagPrefix = s.checksum[:32]
 		if sw := assets["ofdgo_work.js"]; sw != nil {
 			sw.raw = append([]byte("const BUNDLE_CHECKSUM = "+strconv.Quote(s.checksum)+";\n"), sw.raw...)
 		}
@@ -181,27 +229,49 @@ func (s *assetServer) ready() {
 	})
 }
 
-// encode 按协商编码生成并缓存压缩数据
-// 入参: encoding 协商编码
+// precompress 后台预压缩Brotli缓存
+func (s *assetServer) precompress() {
+	s.load()
+	var large []*staticAsset
+	for _, asset := range s.assets {
+		if !asset.compressible {
+			continue
+		}
+		if len(asset.raw) >= largeAssetSize {
+			large = append(large, asset)
+			continue
+		}
+		asset.compress("br")
+	}
+	for _, asset := range large {
+		asset.compress("br")
+	}
+}
+
+// compress 生成并缓存压缩数据
+// 入参: encoding 压缩编码
 // 返回: []byte 响应字节
-func (a *staticAsset) encode(encoding string) []byte {
+func (a *staticAsset) compress(encoding string) []byte {
 	switch encoding {
 	case "br":
 		a.brOnce.Do(func() {
 			level := 6
-			if len(a.raw) >= 4<<20 {
+			if len(a.raw) >= largeAssetSize {
 				level = 4
 			}
 			var buf bytes.Buffer
+			buf.Grow(len(a.raw) / 3)
 			writer := brotli.NewWriterLevel(&buf, level)
 			_, _ = writer.Write(a.raw)
 			_ = writer.Close()
-			a.brData = buf.Bytes()
+			data := buf.Bytes()
+			a.brData.Store(&data)
 		})
-		return a.brData
+		return *a.brData.Load()
 	case "gzip":
 		a.gzOnce.Do(func() {
 			var buf bytes.Buffer
+			buf.Grow(len(a.raw) / 3)
 			writer, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 			_, _ = writer.Write(a.raw)
 			_ = writer.Close()
@@ -211,36 +281,4 @@ func (a *staticAsset) encode(encoding string) []byte {
 	default:
 		return a.raw
 	}
-}
-
-// selectEncoding 根据Accept-Encoding选择最优压缩编码
-// 入参: header Accept-Encoding请求头
-// 返回: string 压缩编码名称
-func selectEncoding(header string) string {
-	var hasBr, hasGz bool
-	for part := range strings.SplitSeq(header, ",") {
-		token, params, _ := strings.Cut(part, ";")
-		token = strings.ToLower(strings.TrimSpace(token))
-		if token != "br" && token != "gzip" {
-			continue
-		}
-		if _, val, ok := strings.Cut(strings.ToLower(params), "q="); ok {
-			val, _, _ = strings.Cut(val, ";")
-			if q, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err != nil || q <= 0 {
-				continue
-			}
-		}
-		if token == "br" {
-			hasBr = true
-		} else {
-			hasGz = true
-		}
-	}
-	if hasBr {
-		return "br"
-	}
-	if hasGz {
-		return "gzip"
-	}
-	return ""
 }

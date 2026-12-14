@@ -1,10 +1,31 @@
 import { bindDropdownPointer, positionDropdown } from "./ofdgo_util.js";
 
 const DATABASE = "ofdgo";
+const DATABASE_VERSION = 2;
+const FACE_META_STORE = "faceMeta";
 const FONT_READ_CACHE_LIMIT = 8;
 const FONT_READ_CACHE_BYTES = 32 * 1024 * 1024;
+const FONT_BLOB_CACHE_LIMIT = 64;
+const FONT_BLOB_CACHE_BYTES = 128 * 1024 * 1024;
+const SFNT_HEAD_PREFETCH = 8192;
+const SFNT_MAX_FACES = 4096;
+const SFNT_MAX_TABLES = 4096;
+const SFNT_MAX_TABLE_BYTES = 4 * 1024 * 1024;
+const FACE_BATCH_INVALIDATE = 24;
 const BOLD_STYLE_RE = /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i;
 const ITALIC_STYLE_RE = /\b(?:italic|oblique)\b|斜体/i;
+const utf8Encoder = new TextEncoder();
+const utf16beDecoder = new TextDecoder("utf-16be");
+const MAC_ROMAN_HIGH = [
+	0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+	0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+	0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+	0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+	0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, 0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+	0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+	0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+	0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, 0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+];
 const SHA256_K = [
 	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
 	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -503,17 +524,23 @@ export class FontManager {
 	constructor({ onChange, onPermissionChange, host = null }) {
 		this.host = host;
 		this.userFonts = [];
-		this.localFonts = [];
+		this._localFonts = [];
 		this.catalog = [];
 		this.catalogLoaded = false;
 		this.catalogPromise = null;
 		this.catalogVersion = 0;
+		this.disabledVersion = 0;
 		this._localEntriesCache = null;
 		this.permission = "prompt";
 		this.sequence = 0;
 		this.database = null;
 		this._readCache = new Map();
 		this._readCacheBytes = 0;
+		this._readPending = new Map();
+		this._blobCache = new Map();
+		this._blobCacheBytes = 0;
+		this._blobPending = new Map();
+		this._faceMetaCache = null;
 		this.onPermissionChange = onPermissionChange;
 		this.channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(DATABASE) : null;
 		if (this.channel) {
@@ -521,13 +548,30 @@ export class FontManager {
 		}
 	}
 
+	get localFonts() {
+		return this._localFonts;
+	}
+
+	set localFonts(value) {
+		if (this._localFonts !== value) {
+			this._localFonts = value;
+			this.disabledVersion = this.disabledVersion + 1;
+		}
+	}
+
 	openDatabase() {
 		if (!this.database) {
 			this.database = new Promise((resolve, reject) => {
-				const request = indexedDB.open(DATABASE, 1);
+				const request = indexedDB.open(DATABASE, DATABASE_VERSION);
 				request.onupgradeneeded = () => {
-					const store = request.result.createObjectStore("fonts", { keyPath: "id", autoIncrement: true });
-					store.createIndex("checksum", "checksum", { unique: true });
+					const db = request.result;
+					if (!db.objectStoreNames.contains("fonts")) {
+						const store = db.createObjectStore("fonts", { keyPath: "id", autoIncrement: true });
+						store.createIndex("checksum", "checksum", { unique: true });
+					}
+					if (!db.objectStoreNames.contains(FACE_META_STORE)) {
+						db.createObjectStore(FACE_META_STORE, { keyPath: "key" });
+					}
 				};
 				request.onsuccess = () => {
 					const db = request.result;
@@ -544,6 +588,43 @@ export class FontManager {
 			});
 		}
 		return this.database;
+	}
+
+	async loadFaceMetaCache() {
+		if (this._faceMetaCache) return this._faceMetaCache;
+		const map = new Map();
+		try {
+			const db = await this.openDatabase();
+			if (db.objectStoreNames.contains(FACE_META_STORE)) {
+				const records = await new Promise((resolve, reject) => {
+					const tx = db.transaction(FACE_META_STORE, "readonly");
+					const req = tx.objectStore(FACE_META_STORE).getAll();
+					req.onsuccess = () => resolve(req.result || []);
+					req.onerror = () => reject(req.error);
+				});
+				for (let i = 0; i < records.length; i++) {
+					const rec = records[i];
+					if (rec?.key) map.set(rec.key, rec);
+				}
+			}
+		} catch {}
+		this._faceMetaCache = map;
+		return map;
+	}
+
+	async saveFaceMetaEntries(entries) {
+		if (!entries.length) return;
+		try {
+			const db = await this.openDatabase();
+			if (!db.objectStoreNames.contains(FACE_META_STORE)) return;
+			await new Promise((resolve, reject) => {
+				const tx = db.transaction(FACE_META_STORE, "readwrite");
+				const store = tx.objectStore(FACE_META_STORE);
+				for (let i = 0; i < entries.length; i++) store.put(entries[i]);
+				tx.oncomplete = () => resolve();
+				tx.onabort = () => reject(tx.error);
+			});
+		} catch {}
 	}
 
 	async transaction(mode, action) {
@@ -643,13 +724,23 @@ export class FontManager {
 			if (!font.enabled) {
 				continue;
 			}
-			result.push({ name: font.name, data: await this.read(font) });
+			const data = await this.read(font);
+			const item = { name: font.name, data };
+			if (font.checksum) item.checksum = font.checksum;
+			if (data?.byteLength !== undefined) item.size = data.byteLength;
+			else if (data?.size !== undefined) item.size = data.size;
+			result.push(item);
 		}
 		return result;
 	}
 
+	_cacheKey(item) {
+		if (!item) return null;
+		return item.checksum || item.id || (item.postscriptName ? `local:${item.postscriptName}\0${item.style || ""}` : item);
+	}
+
 	_touchReadCache(key, bytes) {
-		if (!bytes || !bytes.byteLength || bytes.byteLength > FONT_READ_CACHE_BYTES) return;
+		if (!key || !bytes || !bytes.byteLength || bytes.byteLength > FONT_READ_CACHE_BYTES) return;
 		const existing = this._readCache.get(key);
 		if (existing) {
 			this._readCacheBytes -= existing.byteLength;
@@ -665,33 +756,101 @@ export class FontManager {
 		}
 	}
 
+	_touchBlobCache(key, blob) {
+		if (!key || !(blob instanceof Blob) || blob.size > FONT_BLOB_CACHE_BYTES) return;
+		const existing = this._blobCache.get(key);
+		if (existing) {
+			this._blobCacheBytes -= existing.size;
+			this._blobCache.delete(key);
+		}
+		this._blobCache.set(key, blob);
+		this._blobCacheBytes += blob.size;
+		while (this._blobCache.size > FONT_BLOB_CACHE_LIMIT || this._blobCacheBytes > FONT_BLOB_CACHE_BYTES) {
+			const oldestKey = this._blobCache.keys().next().value;
+			const oldest = this._blobCache.get(oldestKey);
+			this._blobCache.delete(oldestKey);
+			this._blobCacheBytes -= oldest?.size || 0;
+		}
+	}
+
 	_evictReadCache(font) {
-		if (!font || !this._readCache.size) return;
-		for (const key of [font.checksum, font.id, font]) {
-			if (key && this._readCache.has(key)) {
+		if (!font) return;
+		const keys = [font.checksum, font.id, this._cacheKey(font), font];
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i];
+			if (!key) continue;
+			if (this._readCache.has(key)) {
 				this._readCacheBytes -= this._readCache.get(key)?.byteLength || 0;
 				this._readCache.delete(key);
+			}
+			if (this._blobCache.has(key)) {
+				this._blobCacheBytes -= this._blobCache.get(key)?.size || 0;
+				this._blobCache.delete(key);
 			}
 		}
 	}
 
+	async readBlob(item) {
+		if (!item) return null;
+		if (item.nativeFile) return item.nativeFile;
+		if (item.data instanceof Blob) return item.data;
+		const key = this._cacheKey(item);
+		if (item.blob) {
+			const cached = this._blobCache.get(key);
+			if (cached) {
+				this._blobCache.delete(key);
+				this._blobCache.set(key, cached);
+				return cached;
+			}
+			let pending = this._blobPending.get(key);
+			if (!pending) {
+				pending = Promise.resolve(item.blob()).then(blob => {
+					if (blob instanceof Blob) this._touchBlobCache(key, blob);
+					return blob;
+				}).finally(() => {
+					if (this._blobPending.get(key) === pending) this._blobPending.delete(key);
+				});
+				this._blobPending.set(key, pending);
+			}
+			return pending;
+		}
+		if (ArrayBuffer.isView(item.data) || item.data instanceof ArrayBuffer) {
+			const cached = this._blobCache.get(key);
+			if (cached) {
+				this._blobCache.delete(key);
+				this._blobCache.set(key, cached);
+				return cached;
+			}
+			const blob = new Blob([item.data]);
+			this._touchBlobCache(key, blob);
+			return blob;
+		}
+		return null;
+	}
+
 	async read(font) {
 		if (font.nativeFile) return font.nativeFile;
-		if (font.blob) {
-			const blob = await font.blob();
-			return new Uint8Array(await blob.arrayBuffer());
-		}
-		if (font.data instanceof Blob) {
-			const key = font.checksum || font.id || font;
+		if (font.blob || font.data instanceof Blob) {
+			const key = this._cacheKey(font);
 			const cached = this._readCache.get(key);
 			if (cached) {
 				this._readCache.delete(key);
 				this._readCache.set(key, cached);
 				return cached;
 			}
-			const bytes = new Uint8Array(await font.data.arrayBuffer());
-			this._touchReadCache(key, bytes);
-			return bytes;
+			let pending = this._readPending.get(key);
+			if (!pending) {
+				pending = (async () => {
+					const blob = font.blob ? await this.readBlob(font) : font.data;
+					const bytes = new Uint8Array(await blob.arrayBuffer());
+					this._touchReadCache(key, bytes);
+					return bytes;
+				})().finally(() => {
+					if (this._readPending.get(key) === pending) this._readPending.delete(key);
+				});
+				this._readPending.set(key, pending);
+			}
+			return pending;
 		}
 		return font.data;
 	}
@@ -713,20 +872,79 @@ export class FontManager {
 		while (current()) {
 			const file = this.userFonts.find(font => font.enabled && !font.faces);
 			if (!file) break;
-			try { file.faces = await inspect(await this.read(file), false); }
-			catch { if (!current()) return; file.faces = []; }
+			try {
+				let faces = null;
+				if (file.data instanceof Blob) faces = await probeSFNTFacesFromBlob(file.data);
+				if (!faces) faces = await inspect(await this.read(file), false);
+				file.faces = faces;
+			} catch {
+				if (!current()) return;
+				file.faces = [];
+			}
 		}
 		const pending = this.catalog.filter(font => font.blob && !font.menuFamily && !font.metadataFailed);
-		for (let i = 0; i < pending.length && current(); i++) {
-			const font = pending[i];
-			try {
-				const faces = await inspect(await this.read(font), true);
-				const face = faces.find(face => face.postscriptName === font.postscriptName);
-				if (face) {
-					Object.assign(font, { index: face.index, menuFamily: face.menuFamily, menuStyle: face.menuStyle, familyKey: face.familyKey, bold: face.bold, italic: face.italic, names: face.names });
-					this.invalidateLocalEntries();
-				} else font.metadataFailed = true;
-			} catch { if (current()) font.metadataFailed = true; }
+		if (!pending.length || !current()) return;
+		const metaCache = await this.loadFaceMetaCache();
+		if (!current()) return;
+		const newMeta = [];
+		let dirtyCount = 0;
+		try {
+			for (let i = 0; i < pending.length && current(); i++) {
+				const font = pending[i];
+				try {
+					const blob = await this.readBlob(font);
+					if (!current()) break;
+					const metaKey = font.postscriptName && blob instanceof Blob ? faceMetaKey(font, blob.size) : "";
+					const cached = metaKey ? metaCache.get(metaKey) : null;
+					if (cached) {
+						Object.assign(font, {
+							index: cached.index,
+							menuFamily: cached.menuFamily,
+							menuStyle: cached.menuStyle,
+							familyKey: cached.familyKey,
+							bold: cached.bold,
+							italic: cached.italic,
+							names: cached.names,
+						});
+						dirtyCount++;
+					} else {
+						let faces = blob instanceof Blob ? await probeSFNTFacesFromBlob(blob) : null;
+						if (!current()) break;
+						if (!faces) faces = await inspect(await this.read(font), false);
+						if (!current()) break;
+						const face = faces.find(item => item.postscriptName === font.postscriptName);
+						if (face) {
+							const info = {
+								index: face.index,
+								menuFamily: face.menuFamily,
+								menuStyle: face.menuStyle,
+								familyKey: face.familyKey,
+								bold: face.bold,
+								italic: face.italic,
+								names: face.names,
+							};
+							Object.assign(font, info);
+							if (metaKey) {
+								const record = { key: metaKey, ...info };
+								metaCache.set(metaKey, record);
+								newMeta.push(record);
+							}
+							dirtyCount++;
+						} else {
+							font.metadataFailed = true;
+						}
+					}
+					if (dirtyCount >= FACE_BATCH_INVALIDATE) {
+						this.invalidateLocalEntries();
+						dirtyCount = 0;
+					}
+				} catch {
+					if (current()) font.metadataFailed = true;
+				}
+			}
+		} finally {
+			if (dirtyCount > 0) this.invalidateLocalEntries();
+			if (newMeta.length) this.saveFaceMetaEntries(newMeta);
 		}
 	}
 
@@ -775,6 +993,7 @@ export class FontManager {
 			await this.restore();
 		} else if (changes) {
 			Object.assign(font, changes);
+			if (this.localFonts.includes(font)) this.disabledVersion += 1;
 			this.invalidateLocalEntries();
 		} else {
 			this.localFonts = this.localFonts.filter((item) => item.id !== font.id);
@@ -824,19 +1043,18 @@ export class FontManager {
 	}
 
 	localEntries(fonts = this.catalog) {
-		let disabledKey = "";
+		const cached = this._localEntriesCache;
+		if (cached && cached.fonts === fonts && cached.localFonts === this.localFonts && cached.version === this.catalogVersion && cached.disabledVersion === this.disabledVersion && (cached.entries.size > 0 || !fonts.length)) {
+			return cached.entries;
+		}
 		let disabled = null;
-		for (let i = 0; i < this.localFonts.length; i++) {
-			const font = this.localFonts[i];
+		const localFonts = this.localFonts;
+		for (let i = 0; i < localFonts.length; i++) {
+			const font = localFonts[i];
 			if (!font.enabled) {
 				disabled ||= new Set();
 				disabled.add(font.name);
-				disabledKey += `\0${font.name}`;
 			}
-		}
-		const cached = this._localEntriesCache;
-		if (cached && cached.fonts === fonts && cached.version === this.catalogVersion && cached.disabledKey === disabledKey) {
-			return cached.entries;
 		}
 		const entries = new Map();
 		const byLower = new Map();
@@ -870,7 +1088,7 @@ export class FontManager {
 				}
 			}
 		}
-		this._localEntriesCache = { fonts, version: this.catalogVersion, disabledKey, entries };
+		this._localEntriesCache = { fonts, localFonts, version: this.catalogVersion, disabledVersion: this.disabledVersion, entries };
 		return entries;
 	}
 
@@ -942,4 +1160,249 @@ async function sha256Hex(data) {
 		return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 	}
 	return sha256JS(bytes);
+}
+
+function faceMetaKey(font, size) {
+	return `${font.postscriptName || ""}\0${font.style || ""}\0${size}`;
+}
+
+function decodeMacRoman(bytes) {
+	let out = "";
+	for (let i = 0; i < bytes.length; i++) {
+		const b = bytes[i];
+		out += String.fromCharCode(b < 0x80 ? b : MAC_ROMAN_HIGH[b - 0x80]);
+	}
+	return out;
+}
+
+function normalizeAliasKey(name) {
+	let cleaned = name.replace(/\\/g, "/");
+	const slash = cleaned.lastIndexOf("/");
+	if (slash >= 0) cleaned = cleaned.slice(slash + 1);
+	cleaned = cleaned.trim().replace(/\.(?:ttf|otf|ttc|otc|woff2?|pfb|pfa)$/i, "");
+	return cleaned.toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+function parseNameTable(bytes) {
+	if (!bytes || bytes.byteLength < 6) return null;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const format = view.getUint16(0, false);
+	if (format > 1) return null;
+	const count = view.getUint16(2, false);
+	const storage = view.getUint16(4, false);
+	if (6 + count * 12 > storage || storage > bytes.byteLength) return null;
+	const records = [];
+	const values = new Map();
+	for (let i = 0; i < count; i++) {
+		const off = 6 + i * 12;
+		const platform = view.getUint16(off, false);
+		const encoding = view.getUint16(off + 2, false);
+		const language = view.getUint16(off + 4, false);
+		const nameID = view.getUint16(off + 6, false);
+		const length = view.getUint16(off + 8, false);
+		const strOffset = view.getUint16(off + 10, false);
+		records.push({ platform, encoding, language, nameID });
+		if (nameID !== 1 && nameID !== 2 && nameID !== 4 && nameID !== 5 && nameID !== 6 && nameID !== 8 && nameID !== 16 && nameID !== 17) {
+			continue;
+		}
+		const start = storage + strOffset;
+		const end = start + length;
+		if (end > bytes.byteLength) continue;
+		let decoded = "";
+		if (platform === 0 || platform === 3 && (encoding === 0 || encoding === 1 || encoding === 10)) {
+			if (length % 2 !== 0) continue;
+			decoded = utf16beDecoder.decode(bytes.subarray(start, end));
+		} else if (platform === 1 && encoding === 0) {
+			decoded = decodeMacRoman(bytes.subarray(start, end));
+		} else {
+			continue;
+		}
+		values.set(`${platform}:${encoding}:${language}:${nameID}`, decoded);
+	}
+	return { records, values };
+}
+
+function isValidSFNTVersion(tag) {
+	return tag === 0x00010000 || tag === 0x4f54544f || tag === 0x74727565;
+}
+
+async function buildTableFaceInfo(tables, index, platform = 3, language = 0x0804) {
+	const parsed = parseNameTable(tables.name);
+	if (!parsed) return null;
+	const { records, values } = parsed;
+	const lookup = (p, e, l, id) => values.get(`${p}:${e}:${l}:${id}`) || "";
+	const findName = (...ids) => {
+		for (let i = 0; i < ids.length; i++) {
+			const id = ids[i];
+			for (let j = 0; j < records.length; j++) {
+				const rec = records[j];
+				if (rec.nameID === id) {
+					const val = lookup(rec.platform, rec.encoding, rec.language, id).trim();
+					if (val) return val;
+				}
+			}
+		}
+		return "";
+	};
+	const findLocalized = (...ids) => {
+		for (let i = 0; i < ids.length; i++) {
+			const id = ids[i];
+			for (let j = 0; j < records.length; j++) {
+				const rec = records[j];
+				if (rec.platform === platform && rec.language === language && rec.nameID === id) {
+					const val = lookup(rec.platform, rec.encoding, rec.language, id).trim();
+					if (val) return val;
+				}
+			}
+		}
+		return findName(...ids);
+	};
+	const names = [];
+	const seen = new Set();
+	for (let i = 0; i < records.length; i++) {
+		const rec = records[i];
+		let text = lookup(rec.platform, rec.encoding, rec.language, rec.nameID);
+		if (rec.nameID === 1 || rec.nameID === 16) {
+			const styleText = lookup(rec.platform, rec.encoding, rec.language, rec.nameID + 1);
+			if (styleText && text) text = `${text} ${styleText}`;
+		} else if (rec.nameID !== 4 && rec.nameID !== 6) {
+			continue;
+		}
+		const trimmed = text.trim();
+		if (!trimmed) continue;
+		const norm = normalizeAliasKey(trimmed);
+		if (!norm || seen.has(norm)) continue;
+		seen.add(norm);
+		names.push(trimmed);
+	}
+	let bold = false;
+	let italic = false;
+	let keyParts = null;
+	const family1 = findName(1);
+	const version5 = findName(5);
+	if (family1 && version5) {
+		const baseHex = await sha256Hex(utf8Encoder.encode(`${family1}\0${version5}\0${findName(8)}`));
+		keyParts = [utf8Encoder.encode(baseHex)];
+	}
+	const head = tables.head;
+	if (head && head.byteLength >= 46) {
+		if (keyParts) keyParts.push(head.subarray(4, 8));
+		const macStyle = new DataView(head.buffer, head.byteOffset, head.byteLength).getUint16(44, false);
+		bold = (macStyle & 1) !== 0;
+		italic = (macStyle & 2) !== 0;
+	}
+	const os2 = tables["OS/2"];
+	if (os2 && os2.byteLength >= 64) {
+		if (keyParts) keyParts.push(os2.subarray(58, 62));
+		const fsSelection = new DataView(os2.buffer, os2.byteOffset, os2.byteLength).getUint16(62, false);
+		bold = (fsSelection & 32) !== 0;
+		italic = (fsSelection & 1) !== 0 || (fsSelection & 512) !== 0;
+	}
+	let familyKey = "";
+	if (keyParts) {
+		let total = 0;
+		for (let i = 0; i < keyParts.length; i++) total += keyParts[i].byteLength;
+		const combined = new Uint8Array(total);
+		let offset = 0;
+		for (let i = 0; i < keyParts.length; i++) {
+			combined.set(keyParts[i], offset);
+			offset += keyParts[i].byteLength;
+		}
+		familyKey = await sha256Hex(combined);
+	}
+	const menuFamily = findLocalized(1) || findLocalized(16, 4, 6);
+	const menuStyle = findLocalized(2) || findLocalized(17);
+	const fullName = findLocalized(4, 6, 16, 1);
+	if (!fullName) return null;
+	return {
+		index,
+		fullName,
+		family: findLocalized(16, 1),
+		style: findLocalized(17, 2),
+		postscriptName: findName(6),
+		names,
+		menuFamily,
+		menuStyle,
+		familyKey,
+		bold,
+		italic,
+	};
+}
+
+async function probeSFNTFacesFromBlob(blob) {
+	if (!(blob instanceof Blob) || blob.size < 12) return null;
+	try {
+		const fileSize = blob.size;
+		const headBytes = new Uint8Array(await blob.slice(0, Math.min(fileSize, SFNT_HEAD_PREFETCH)).arrayBuffer());
+		if (headBytes.byteLength < 12) return null;
+		const readRange = async (offset, length) => {
+			if (offset < 0 || length < 0 || offset + length > fileSize) return null;
+			if (offset + length <= headBytes.byteLength) return headBytes.subarray(offset, offset + length);
+			const buf = await blob.slice(offset, offset + length).arrayBuffer();
+			return buf.byteLength === length ? new Uint8Array(buf) : null;
+		};
+		const headView = new DataView(headBytes.buffer, headBytes.byteOffset, headBytes.byteLength);
+		const sig = headView.getUint32(0, false);
+		let offsets;
+		if (isValidSFNTVersion(sig)) {
+			offsets = [0];
+		} else if (sig === 0x74746366) {
+			const version = headView.getUint32(4, false);
+			const count = headView.getUint32(8, false);
+			if (version !== 0x00010000 && version !== 0x00020000) return null;
+			if (count === 0 || count > SFNT_MAX_FACES || count > Math.floor((fileSize - 12) / 4)) return null;
+			const rawOffsets = await readRange(12, count * 4);
+			if (!rawOffsets) return null;
+			const offView = new DataView(rawOffsets.buffer, rawOffsets.byteOffset, rawOffsets.byteLength);
+			offsets = new Array(count);
+			for (let i = 0; i < count; i++) {
+				const off = offView.getUint32(i * 4, false);
+				if (off > fileSize - 12) return null;
+				offsets[i] = off;
+			}
+		} else {
+			return null;
+		}
+		const faces = [];
+		const tableCache = new Map();
+		for (let index = 0; index < offsets.length; index++) {
+			const faceOffset = offsets[index];
+			const sfntHeader = faceOffset === 0 ? headBytes.subarray(0, 12) : await readRange(faceOffset, 12);
+			if (!sfntHeader) return null;
+			const sfntView = new DataView(sfntHeader.buffer, sfntHeader.byteOffset, sfntHeader.byteLength);
+			if (!isValidSFNTVersion(sfntView.getUint32(0, false))) return null;
+			const tableCount = sfntView.getUint16(4, false);
+			const dirOffset = faceOffset + 12;
+			if (tableCount === 0 || tableCount > SFNT_MAX_TABLES || tableCount > Math.floor((fileSize - dirOffset) / 16)) return null;
+			const directory = await readRange(dirOffset, tableCount * 16);
+			if (!directory) return null;
+			const dirView = new DataView(directory.buffer, directory.byteOffset, directory.byteLength);
+			const seenTags = new Set();
+			const tables = {};
+			for (let i = 0; i < tableCount; i++) {
+				const base = i * 16;
+				const tag = String.fromCharCode(directory[base], directory[base + 1], directory[base + 2], directory[base + 3]);
+				const start = dirView.getUint32(base + 8, false);
+				const length = dirView.getUint32(base + 12, false);
+				if (start > fileSize || length > fileSize - start || seenTags.has(tag)) return null;
+				seenTags.add(tag);
+				if (tag !== "name" && tag !== "head" && tag !== "OS/2") continue;
+				if (length > SFNT_MAX_TABLE_BYTES) return null;
+				const cacheKey = `${start}:${length}`;
+				let data = tableCache.get(cacheKey);
+				if (!data) {
+					data = length > 0 ? await readRange(start, length) : new Uint8Array(0);
+					if (!data) return null;
+					tableCache.set(cacheKey, data);
+				}
+				tables[tag] = data;
+			}
+			const face = await buildTableFaceInfo(tables, index);
+			if (!face) return null;
+			faces.push(face);
+		}
+		return faces.length ? faces : null;
+	} catch {
+		return null;
+	}
 }

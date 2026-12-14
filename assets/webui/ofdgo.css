@@ -1,3 +1,15 @@
+@property --surface-scale {
+	syntax: "<number>";
+	inherits: false;
+	initial-value: 1;
+}
+
+@property --surface-rotation {
+	syntax: "<angle>";
+	inherits: false;
+	initial-value: 0deg;
+}
+
 :root {
 	color-scheme: light;
 	font-family: "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
@@ -195,8 +207,6 @@
 
 * {
 	box-sizing: border-box;
-	-webkit-user-select: none;
-	user-select: none;
 }
 
 .document-titlebar {
@@ -403,6 +413,8 @@ body {
 	min-height: 100dvh;
 	overflow: hidden;
 	background: var(--base);
+	-webkit-user-select: none;
+	user-select: none;
 }
 
 :where(input:not(:disabled, [type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="range"], [type="file"]), textarea:not(:disabled), [contenteditable]:not([contenteditable="false"]), .text-layer, .settings-readonly, .meta-list dd, .info-value, .panel-detail, .confirm-message, .form-status, .about-row > :last-child, .progress-label),
@@ -413,7 +425,7 @@ body {
 
 button,
 select,
-button * {
+button:not(.page-list-item) * {
 	-webkit-user-select: none;
 	user-select: none;
 }
@@ -3902,6 +3914,7 @@ button.outline-link:hover {
 	top: 0;
 	left: 0;
 	contain: strict;
+	content-visibility: auto;
 }
 
 .page-list.virtual-pages > .page-list-item {
@@ -3992,7 +4005,7 @@ button.outline-link:hover {
 .page-list-item.active:not(:disabled):hover {
 	border-color: var(--accent);
 	color: var(--accent-strong);
-	font-weight: 700;
+	box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .page-list:not([data-page-selection]) .page-list-item[data-current],
@@ -4021,6 +4034,8 @@ button.outline-link:hover {
 	aspect-ratio: var(--thumb-ratio, 0.707 / 1);
 	overflow: hidden;
 	contain: strict;
+	isolation: isolate;
+	transform: translateZ(0);
 	border: 1px solid var(--line);
 	background: #ffffff;
 	color: #9aa6b1;
@@ -4159,7 +4174,6 @@ button.outline-link:hover {
 	background: var(--popup-fill);
 	box-shadow: var(--shadow-flyout);
 	transform: translateX(-50%);
-	backdrop-filter: blur(8px);
 }
 
 .progress-panel:has(> button:not([hidden])) {
@@ -4303,6 +4317,13 @@ button.outline-link:hover {
 	pointer-events: none;
 }
 
+.edit-layer,
+.edit-layer *,
+.edit-layer *::before,
+.edit-layer *::after {
+	--surface-scale: var(--edit-scale, 1);
+}
+
 .edit-object.edit-parent {
 	outline: calc(1px / var(--surface-scale, 1)) dashed var(--line);
 }
@@ -4387,6 +4408,11 @@ button.outline-link:hover {
 
 .editing .svg-host.virtual-pages > .page-shell,
 .editing .page-shell {
+	contain: layout style;
+	content-visibility: visible;
+}
+
+.editing .page-surface > .ofd-svg {
 	contain: layout style;
 }
 
@@ -4743,6 +4769,7 @@ button.outline-link:hover {
 	inset: 0;
 	z-index: 1;
 	overflow: hidden;
+	contain: strict;
 	color: transparent;
 	pointer-events: auto;
 	-webkit-user-select: text;
@@ -4987,7 +5014,13 @@ audio.page-media {
 .ofd-svg {
 	display: block;
 	max-width: none;
+	contain: layout style paint;
 	transform-origin: 0 0;
+}
+
+.ofd-svg image,
+.thumb-svg image {
+	image-orientation: none;
 }
 
 .meta-list {

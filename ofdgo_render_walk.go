@@ -177,6 +177,102 @@ func readerMayHavePageStamps(reader *Reader, pageID string) bool {
 	return false
 }
 
+// readerPageAnnotationsMayHaveText 快速字节探针判定页面注释是否可能包含文本或复合图元，免去纯链接注释XML解码
+// 入参: ctx 取消Context, r 文档阅读器, pageID 页面标识
+// 返回: bool 是否需要解码注释XML以提取文本
+func readerPageAnnotationsMayHaveText(ctx context.Context, r *Reader, pageID string) bool {
+	if r == nil {
+		return false
+	}
+	resolvedID := r.resolveAnnotPageID(pageID)
+	if r.doc == nil && r.ofd == nil && r.pageAnnotFiles == nil {
+		return len(r.annots[resolvedID]) > 0
+	}
+	if r.pageAnnotsLoaded != nil && (r.pageAnnotsLoaded[resolvedID] || r.pageAnnotsLoaded[pageID]) {
+		return len(r.annots[resolvedID]) > 0
+	}
+	paths := r.pageAnnotFiles[resolvedID]
+	if len(paths) == 0 {
+		return len(r.annots[resolvedID]) > 0
+	}
+	for _, annotPath := range paths {
+		raw, err := r.readFileViewContext(ctx, annotPath)
+		if err != nil {
+			return true
+		}
+		if len(raw) >= 2 && (raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0 || raw[1] == 0) {
+			return true
+		}
+		if bytes.Contains(raw, []byte("<!ENTITY")) || bytes.Contains(raw, []byte("TextObject")) || bytes.Contains(raw, []byte("CompositeObject")) {
+			return true
+		}
+	}
+	return len(r.annots[resolvedID]) > 0
+}
+
+// pageBlockObjectCount 递归统计页块列表中的图形对象总数
+// 入参: blocks 页块列表
+// 返回: int 图形对象总数
+func pageBlockObjectCount(blocks []PageBlock) int {
+	count := 0
+	for _, block := range blocks {
+		if len(block.Objects) != 0 {
+			count += len(block.Objects)
+			continue
+		}
+		count += len(block.TextObject) + len(block.PathObject) + len(block.ImageObject) + len(block.CompositeObject) + pageBlockObjectCount(block.PageBlock)
+	}
+	return count
+}
+
+// isPointerImage 判断图像实现是否为可安全按身份比较的指针类型
+// 入参: img 图像对象
+// 返回: bool 是否为指针图像
+func isPointerImage(img image.Image) bool {
+	switch img.(type) {
+	case nil:
+		return false
+	case *image.RGBA, *image.NRGBA, *image.YCbCr, *image.Gray, *image.Paletted, *image.NRGBA64, *image.RGBA64, *image.CMYK, *image.Alpha, *EncodedImage, *jbig2.PackedBitmap:
+		return true
+	default:
+		return reflect.ValueOf(img).Kind() == reflect.Pointer
+	}
+}
+
+// cachedTransparentEdge 按源图像指针在单页内缓存透明补边结果，避免重复全图扫描
+// 入参: ctx 取消Context, cache 页内补边缓存指针, img 源图像
+// 返回: image.Image 补边后图像, int 补边像素数, error 解码或取消错误
+func cachedTransparentEdge(ctx context.Context, cache *map[image.Image]transparentEdgeResult, img image.Image) (image.Image, int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+	cacheable := cache != nil && isPointerImage(img)
+	if cacheable && *cache != nil {
+		if entry, ok := (*cache)[img]; ok {
+			return entry.img, entry.pad, nil
+		}
+	}
+	unwrapped := unwrapEncodedImage(img)
+	padded, pad, err := baseimage.WithTransparentEdge(ctx, unwrapped)
+	if err != nil {
+		return nil, 0, err
+	}
+	if padded == unwrapped {
+		padded = img
+	} else {
+		padded = wrapEncodedImage(padded)
+	}
+	if cacheable {
+		if *cache == nil {
+			*cache = make(map[image.Image]transparentEdgeResult)
+		}
+		(*cache)[img] = transparentEdgeResult{img: padded, pad: pad}
+	}
+	return padded, pad, nil
+}
+
 // WalkPage 按模板、图层、注解和印章顺序访问页面，不依赖任何绘图库
 // 页面背景由调用方处理，文字裁剪可通过几何后端加载字体，图片由访问器按需加载
 // 注释与印章按当前页惰性加载，不触发整份文档全量解析
@@ -376,39 +472,6 @@ func (r *Renderer) walkTemplatePage(templateID string, template *PageContent, of
 	return nil
 }
 
-// readerPageAnnotationsMayHaveText 快速字节探针判定页面注释是否可能包含文本或复合图元，免去纯链接注释XML解码
-// 入参: ctx 取消Context, r 文档阅读器, pageID 页面标识
-// 返回: bool 是否需要解码注释XML以提取文本
-func readerPageAnnotationsMayHaveText(ctx context.Context, r *Reader, pageID string) bool {
-	if r == nil {
-		return false
-	}
-	resolvedID := r.resolveAnnotPageID(pageID)
-	if r.doc == nil && r.ofd == nil && r.pageAnnotFiles == nil {
-		return len(r.annots[resolvedID]) > 0
-	}
-	if r.pageAnnotsLoaded != nil && (r.pageAnnotsLoaded[resolvedID] || r.pageAnnotsLoaded[pageID]) {
-		return len(r.annots[resolvedID]) > 0
-	}
-	paths := r.pageAnnotFiles[resolvedID]
-	if len(paths) == 0 {
-		return len(r.annots[resolvedID]) > 0
-	}
-	for _, annotPath := range paths {
-		raw, err := r.readFileViewContext(ctx, annotPath)
-		if err != nil {
-			return true
-		}
-		if len(raw) >= 2 && (raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0 || raw[1] == 0) {
-			return true
-		}
-		if bytes.Contains(raw, []byte("<!ENTITY")) || bytes.Contains(raw, []byte("TextObject")) || bytes.Contains(raw, []byte("CompositeObject")) {
-			return true
-		}
-	}
-	return len(r.annots[resolvedID]) > 0
-}
-
 // walkAnnotation 访问独立注解外观并保持分组、定位与外观边界裁剪
 // 入参: annotation 注解, visitor 页面访问器
 // 返回: error 遍历或访问器错误
@@ -450,6 +513,11 @@ func (r *Renderer) walkPageAnnotation(annotation Annotation, offsetX, offsetY fl
 // 返回: error 遍历或访问器错误
 func (r *Renderer) walkLayers(layers []Layer, order int, pageOrigin *Matrix, visitor PageVisitor) error {
 	for _, layer := range layers {
+		if r.pageContext != nil {
+			if err := r.pageContext.Err(); err != nil {
+				return err
+			}
+		}
 		if layerOrder(layer.Type) != order {
 			continue
 		}
@@ -494,21 +562,6 @@ func (r *Renderer) walkLayers(layers []Layer, order int, pageOrigin *Matrix, vis
 		}
 	}
 	return nil
-}
-
-// pageBlockObjectCount 递归统计页块列表中的图形对象总数
-// 入参: blocks 页块列表
-// 返回: int 图形对象总数
-func pageBlockObjectCount(blocks []PageBlock) int {
-	count := 0
-	for _, block := range blocks {
-		if len(block.Objects) != 0 {
-			count += len(block.Objects)
-			continue
-		}
-		count += len(block.TextObject) + len(block.PathObject) + len(block.ImageObject) + len(block.CompositeObject) + pageBlockObjectCount(block.PageBlock)
-	}
-	return count
 }
 
 // walkObject 访问对象并传递当前资源引用链
@@ -795,47 +848,4 @@ func (r *Renderer) geometryExtentClip(width, height float64, matrix Matrix, pare
 		}
 	}
 	return &clip, nil
-}
-
-// isPointerImage 判断图像实现是否为可安全按身份比较的指针类型
-// 入参: img 图像对象
-// 返回: bool 是否为指针图像
-func isPointerImage(img image.Image) bool {
-	switch img.(type) {
-	case nil:
-		return false
-	case *image.RGBA, *image.NRGBA, *image.YCbCr, *image.Gray, *image.Paletted, *image.NRGBA64, *image.RGBA64, *image.CMYK, *image.Alpha, *EncodedImage, *jbig2.PackedBitmap:
-		return true
-	default:
-		return reflect.ValueOf(img).Kind() == reflect.Pointer
-	}
-}
-
-// cachedTransparentEdge 按源图像指针在单页内缓存透明补边结果，避免重复全图扫描
-// 入参: ctx 取消Context, cache 页内补边缓存指针, img 源图像
-// 返回: image.Image 补边后图像, int 补边像素数, error 解码或取消错误
-func cachedTransparentEdge(ctx context.Context, cache *map[image.Image]transparentEdgeResult, img image.Image) (image.Image, int, error) {
-	cacheable := cache != nil && isPointerImage(img)
-	if cacheable && *cache != nil {
-		if entry, ok := (*cache)[img]; ok {
-			return entry.img, entry.pad, nil
-		}
-	}
-	unwrapped := unwrapEncodedImage(img)
-	padded, pad, err := baseimage.WithTransparentEdge(ctx, unwrapped)
-	if err != nil {
-		return nil, 0, err
-	}
-	if padded == unwrapped {
-		padded = img
-	} else {
-		padded = wrapEncodedImage(padded)
-	}
-	if cacheable {
-		if *cache == nil {
-			*cache = make(map[image.Image]transparentEdgeResult)
-		}
-		(*cache)[img] = transparentEdgeResult{img: padded, pad: pad}
-	}
-	return padded, pad, nil
 }

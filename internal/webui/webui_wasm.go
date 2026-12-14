@@ -29,8 +29,8 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
-// wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，超限时转为UTF-8字节数组传输
-const wasmInlineSVGMaxBytes = 128 << 10
+// wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，达到或超限时转为UTF-8字节数组零拷贝传输
+const wasmInlineSVGMaxBytes = 16 << 10
 
 // wasmCallbackReleaseGrace 定义取消后等待浏览器异步兜底回调的最大宽限时间
 const wasmCallbackReleaseGrace = 5 * time.Second
@@ -63,6 +63,7 @@ func RunWASM() {
 	registerAsyncCallback("ofdgoEngineCall", engines.prepareCall)
 	registerCallback("ofdgoEngineCancel", engines.cancel)
 	registerCallback("ofdgoEngineClose", engines.close)
+	registerMemoryCallback("ofdgoEngineMemory")
 	select {}
 }
 
@@ -175,14 +176,46 @@ func rejectedPromise(failure any) js.Value {
 	return js.Global().Get("Promise").Call("reject", js.Global().Get("Error").New(message))
 }
 
+// encodeWASMResult 编码WASM接口返回结果，超过32KiB时直接返回Uint8Array包装对象避免字符串与UTF-8二次拷贝
+// 入参: result 返回结果
+// 返回: any JSON字符串或携带__rawResultBytes的JS对象
+func encodeWASMResult(result apiResult) any {
+	data := encodeResultBytes(result)
+	if len(data) > wasmRawResultMinBytes {
+		out := js.Global().Get("Object").New()
+		out.Set("__rawResultBytes", bytesToJS(data))
+		return out
+	}
+	return string(data)
+}
+
+// registerMemoryCallback 注册同步内存统计回调，返回真实HeapInuse等运行时堆活跃指标
+// 入参: name 全局回调名称
+func registerMemoryCallback(name string) {
+	cb := js.FuncOf(func(this js.Value, args []js.Value) (result any) {
+		defer func() {
+			if recover() != nil {
+				result = js.Null()
+			}
+		}()
+		stats := readMemoryStats()
+		out := js.Global().Get("Object").New()
+		out.Set("heapInuse", float64(stats.HeapInuse))
+		out.Set("heapAlloc", float64(stats.HeapAlloc))
+		out.Set("heapSys", float64(stats.HeapSys))
+		out.Set("sys", float64(stats.Sys))
+		return out
+	})
+	js.Global().Set(name, cb)
+}
+
 // registerCallback 注册浏览器回调函数
 // 入参: name 回调名称, fn 回调函数
 func registerCallback(name string, fn func([]js.Value) (any, error)) {
 	cb := js.FuncOf(func(this js.Value, args []js.Value) (result any) {
 		defer func() {
 			if failure := recover(); failure != nil {
-				message, _ := json.Marshal(failureResult(fmt.Errorf("%v", failure)))
-				result = string(message)
+				result = encodeWASMResult(failureResult(fmt.Errorf("%v", failure)))
 			}
 		}()
 		return callbackResult(fn, args)
@@ -208,7 +241,7 @@ func registerAsyncCallback(name string, prepare func([]js.Value) (func() (any, e
 				}
 			}()
 			if err != nil {
-				resolve.Invoke((&businessEngine{}).encodeResult(failureResult(err)))
+				resolve.Invoke(encodeWASMResult(failureResult(err)))
 				return nil
 			}
 			go func() {
@@ -234,12 +267,12 @@ func callbackResult(fn func([]js.Value) (any, error), args []js.Value) any {
 	data, err := (&businessEngine{}).safeCall(fn, args)
 	if err != nil {
 		result := failureResult(err)
-		return (&businessEngine{}).encodeResult(result)
+		return encodeWASMResult(result)
 	}
 	if result, ok := data.(js.Value); ok {
 		return result
 	}
-	return (&businessEngine{}).encodeResult(apiResult{OK: true, Data: data})
+	return encodeWASMResult(apiResult{OK: true, Data: data})
 }
 
 // successResult 创建成功接口结果
@@ -302,9 +335,20 @@ func successPageResult(data map[string]any) js.Value {
 				hasJSON = true
 			}
 		case "svg":
-			if svgStr, ok := item.(string); ok && len(svgStr) > wasmInlineSVGMaxBytes {
-				outData.Set("__svgBytes", bytesToJS([]byte(svgStr)))
-			} else {
+			switch raw := item.(type) {
+			case []byte:
+				if len(raw) >= wasmInlineSVGMaxBytes {
+					outData.Set("__svgBytes", bytesToJS(raw))
+				} else {
+					outData.Set(key, string(raw))
+				}
+			case string:
+				if len(raw) >= wasmInlineSVGMaxBytes {
+					outData.Set("__svgBytes", bytesToJS([]byte(raw)))
+				} else {
+					outData.Set(key, raw)
+				}
+			default:
 				outData.Set(key, item)
 			}
 		default:
@@ -337,25 +381,63 @@ func wasmCheckpointKey(checkpoint js.Value) string {
 	return ""
 }
 
-// newPlatformCheckpoint 为WASM构造共享Uint8Array零分配取消检查或单次复用的js.FuncOf检查器
-// 入参: checkpoint 浏览器取消检查回调、Uint8Array取消标记或含flag的对象
+// newPlatformCheckpoint 为WASM构造Uint8Array/Int32Array/SharedArrayBuffer零分配取消检查或单次复用的js.FuncOf检查器
+// 入参: checkpoint 浏览器取消检查回调、取消标记视图或含flag的对象
 // 返回: func() error 检查函数, func() 释放回调资源的清理函数
 func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	if isNilValue(checkpoint) {
 		return nil, nil
 	}
 	uint8Array := js.Global().Get("Uint8Array")
+	int32Array := js.Global().Get("Int32Array")
+	sabCtor := js.Global().Get("SharedArrayBuffer")
+	atomics := js.Global().Get("Atomics")
+	hasSAB := !isNilValue(sabCtor) && sabCtor.Type() == js.TypeFunction
+	hasAtomics := !isNilValue(atomics) && atomics.Type() == js.TypeObject
 	var flagVal js.Value
+	var flagIsInt32 bool
+	var flagUseAtomics bool
 	var fnVal js.Value
+	bindFlag := func(candidate js.Value) bool {
+		if isNilValue(candidate) || candidate.Type() != js.TypeObject {
+			return false
+		}
+		if hasSAB && candidate.InstanceOf(sabCtor) {
+			if candidate.Get("byteLength").Int() >= 4 {
+				flagVal = int32Array.New(candidate)
+				flagIsInt32 = true
+			} else {
+				flagVal = uint8Array.New(candidate)
+			}
+			flagUseAtomics = hasAtomics
+			return true
+		}
+		if !isNilValue(int32Array) && candidate.InstanceOf(int32Array) {
+			flagVal = candidate
+			flagIsInt32 = true
+			if hasSAB && hasAtomics {
+				if buf := candidate.Get("buffer"); !isNilValue(buf) && buf.InstanceOf(sabCtor) {
+					flagUseAtomics = true
+				}
+			}
+			return true
+		}
+		if candidate.InstanceOf(uint8Array) {
+			flagVal = candidate
+			if hasSAB && hasAtomics {
+				if buf := candidate.Get("buffer"); !isNilValue(buf) && buf.InstanceOf(sabCtor) {
+					flagUseAtomics = true
+				}
+			}
+			return true
+		}
+		return false
+	}
 	if checkpoint.Type() == js.TypeFunction {
 		fnVal = checkpoint
 	} else if checkpoint.Type() == js.TypeObject {
-		if checkpoint.InstanceOf(uint8Array) {
-			flagVal = checkpoint
-		} else {
-			if candidate := checkpoint.Get("flag"); !isNilValue(candidate) && candidate.InstanceOf(uint8Array) {
-				flagVal = candidate
-			}
+		if !bindFlag(checkpoint) {
+			bindFlag(checkpoint.Get("flag"))
 			if candidate := checkpoint.Get("yield"); !isNilValue(candidate) && candidate.Type() == js.TypeFunction {
 				fnVal = candidate
 			} else if candidate := checkpoint.Get("checkpoint"); !isNilValue(candidate) && candidate.Type() == js.TypeFunction {
@@ -370,6 +452,18 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	}
 	checkFlag := func() error {
 		if !hasFlag {
+			return nil
+		}
+		if flagUseAtomics {
+			if flagVal.Length() > 0 && atomics.Call("load", flagVal, 0).Int() != 0 {
+				return context.Canceled
+			}
+			return nil
+		}
+		if flagIsInt32 {
+			if flagVal.Length() > 0 && flagVal.Index(0).Int() != 0 {
+				return context.Canceled
+			}
 			return nil
 		}
 		var flagBuf [1]byte

@@ -65,6 +65,9 @@ const renderRGBAPoolLimit = 64 << 20
 // transientImageSurfaceThreshold 定义启用临时解码与池化Surface的单张图像解码像素字节阈值
 const transientImageSurfaceThreshold = 8 << 20
 
+// renderRGBAPool 跨单页PNG与JPEG导出并发安全复用临时RGBA画布
+var renderRGBAPool = sync.Pool{}
+
 // rasterColorSpaceKind 表示光栅输出的色彩空间类型
 type rasterColorSpaceKind uint8
 
@@ -240,28 +243,11 @@ type gfxRasterScene struct {
 	current atomic.Pointer[gfxCompiledScene]
 }
 
-// renderRGBAPool 跨单页PNG与JPEG导出并发安全复用临时RGBA画布
-var renderRGBAPool = sync.Pool{}
-
 // init 注册默认渲染后端组合
 func init() {
 	if err := RegisterRenderBackend("default", defaultRenderBackends); err != nil {
 		panic(err)
 	}
-}
-
-// release 归还一次性渲染期间借用的全部池化图像表面，幂等且nil安全
-func (s *gfxCompiledScene) release() {
-	if s == nil || len(s.pooledSurfaces) == 0 {
-		return
-	}
-	for i, surf := range s.pooledSurfaces {
-		if surf != nil {
-			surf.Release()
-			s.pooledSurfaces[i] = nil
-		}
-	}
-	s.pooledSurfaces = nil
 }
 
 // defaultRasterBackend 判断光栅后端是否为内置DefaultBackend并返回其值副本
@@ -277,41 +263,6 @@ func defaultRasterBackend(backend RasterBackend) (DefaultBackend, bool) {
 		}
 	}
 	return DefaultBackend{}, false
-}
-
-// canDirectGfxCompile 判断渲染器是否全部使用内置默认编译、几何与光栅后端，允许一步直录gfxgo.Scene
-// 返回: DefaultBackend 默认光栅后端, bool 是否支持直录
-func (r *Renderer) canDirectGfxCompile() (DefaultBackend, bool) {
-	if r == nil {
-		return DefaultBackend{}, false
-	}
-	b, ok := defaultRasterBackend(r.backends.Raster)
-	if !ok {
-		return DefaultBackend{}, false
-	}
-	switch c := r.backends.Compiler.(type) {
-	case DefaultBackend, OFDCompiler:
-	case *DefaultBackend:
-		if c == nil {
-			return DefaultBackend{}, false
-		}
-	case *OFDCompiler:
-		if c == nil {
-			return DefaultBackend{}, false
-		}
-	default:
-		return DefaultBackend{}, false
-	}
-	switch g := r.backends.Geometry.(type) {
-	case DefaultBackend:
-	case *DefaultBackend:
-		if g == nil {
-			return DefaultBackend{}, false
-		}
-	default:
-		return DefaultBackend{}, false
-	}
-	return b, true
 }
 
 // acquireRenderRGBA 从画布池获取指定尺寸的紧密RGBA缓冲并返回归还回调
@@ -380,611 +331,8 @@ func PrepareRasterScene(backend RasterBackend, page *RasterPage) (RasterScene, e
 	return &rasterScene{backend: backend, page: cloneRasterPage(page)}, nil
 }
 
-// Name 返回默认后端标识
-// 返回: string 后端标识
-func (DefaultBackend) Name() string { return "default" }
-
-// OpenFont 使用独立字体后端读取字体度量
-// 入参: data 字体数据
-// 返回: FontMetrics 字体度量, error 解析错误
-func (DefaultBackend) OpenFont(data []byte) (FontMetrics, error) {
-	return (SFNTBackend{}).OpenFont(data)
-}
-
-// OpenFontByDigest 使用独立字体后端按可选摘要读取字体度量
-// 入参: data 字体数据, digest 可选内容SHA-256摘要
-// 返回: FontMetrics 字体度量, error 解析错误
-func (DefaultBackend) OpenFontByDigest(data []byte, digest [32]byte) (FontMetrics, error) {
-	return (SFNTBackend{}).OpenFontByDigest(data, digest)
-}
-
-// ResolveFont 使用独立字体后端解析字体来源
-// 入参: r 渲染器, id 字体标识, exact 是否禁止无关回退
-// 返回: ResolvedFont 字体与来源, error 解析错误
-func (DefaultBackend) ResolveFont(r *Renderer, id string, exact bool) (ResolvedFont, error) {
-	return (SFNTBackend{}).ResolveFont(r, id, exact)
-}
-
-// CompilePage 使用公共OFD语义编译器编译页面
-// 入参: ctx 取消Context, r 渲染器, page 页面内容
-// 返回: *RasterPage 绘制页面, error 编译或取消错误
-func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageContent) (*RasterPage, error) {
-	if r == nil {
-		return nil, fmt.Errorf("renderer is nil")
-	}
-	if page == nil {
-		return nil, fmt.Errorf("page is nil")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return (OFDCompiler{}).CompilePage(ctx, r, page)
-}
-
-// PageText 使用公共OFD语义编译器提取页面原文与坐标
-// 入参: ctx 取消Context, r 渲染器, page 页面内容
-// 返回: *PageText 页面文字, error 提取或取消错误
-func (DefaultBackend) PageText(ctx context.Context, r *Renderer, page *PageContent) (*PageText, error) {
-	return (OFDCompiler{}).PageText(ctx, r, page)
-}
-
-// MeasureObject 使用公共OFD语义编译器计算对象精确范围与可选轮廓
-// 入参: ctx 取消Context, r 渲染器, object 对象, options 度量选项
-// 返回: ObjectMeasurement 对象度量, error 度量或取消错误
-func (DefaultBackend) MeasureObject(ctx context.Context, r *Renderer, object GraphicObject, options MeasureOptions) (ObjectMeasurement, error) {
-	return (OFDCompiler{}).MeasureObject(ctx, r, object, options)
-}
-
-// Prepare 预编译只读光栅页面为不可变矢量场景，重复渲染时免去指令录制开销
-// 入参: page 只读页面
-// 返回: RasterScene 可重复绘制场景, error 准备错误
-func (b DefaultBackend) Prepare(page *RasterPage) (RasterScene, error) {
-	return b.prepareContext(context.Background(), page)
-}
-
-// Render 按取消Context绘制已编译页面，不修改输入数据
-// 入参: ctx 取消Context, page 只读页面
-// 返回: image.Image 图像, error 绘制或取消错误
-func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Image, error) {
-	return b.renderTransientImage(ctx, page, nil)
-}
-
-// renderTransientImage 一次性编译并光栅化页面为独立RGBA图像，渲染完毕立即归还临时池化图像表面
-// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存
-// 返回: image.Image 独立图像, error 绘制或取消错误
-func (b DefaultBackend) renderTransientImage(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache) (image.Image, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	compiled, err := b.compileGfxSceneWithOptions(ctx, page, surfaceCache, true)
-	if err != nil {
-		return nil, err
-	}
-	defer compiled.release()
-	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
-	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
-		ColorSpace: b.ColorSpace.gfxSpace(),
-		Background: compiled.background,
-		Workers:    renderTileWorkers(ctx),
-		GlyphCache: gfxgo.DefaultGlyphCache(),
-	}); err != nil {
-		return nil, err
-	}
-	return img, nil
-}
-
-// renderCompiledImage 将已预编译的gfxCompiledScene光栅化为独立RGBA图像并释放临时池化表面
-// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景
-// 返回: image.Image 独立图像, error 绘制或取消错误
-func (b DefaultBackend) renderCompiledImage(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene) (image.Image, error) {
-	defer compiled.release()
-	if rt != nil {
-		defer rt.beginRender()()
-	}
-	workers := renderTileWorkers(ctx)
-	if workers <= 0 && rt != nil {
-		workers = rt.renderWorkers(0)
-	}
-	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
-	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
-		ColorSpace: b.ColorSpace.gfxSpace(),
-		Background: compiled.background,
-		Workers:    workers,
-		GlyphCache: gfxgo.DefaultGlyphCache(),
-	}); err != nil {
-		return nil, err
-	}
-	return img, nil
-}
-
-// renderCompiledPooled 将已预编译的gfxCompiledScene光栅化至调用方持久画布或池化Surface并返回精确不透明标记
-// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景, scratch 可选调用方独占持久画布指针
-// 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
-func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
-	defer compiled.release()
-	if rt != nil {
-		defer rt.beginRender()()
-	}
-	workers := renderTileWorkers(ctx)
-	if workers <= 0 && rt != nil {
-		workers = rt.renderWorkers(0)
-	}
-	space := b.ColorSpace.gfxSpace()
-	bg := compiled.background
-	if bg == nil {
-		bg = &gfxgo.Transparent
-	}
-	if scratch != nil {
-		need := 4 * compiled.w * compiled.h
-		buf := *scratch
-		if buf == nil || cap(buf.Pix) < need {
-			buf = image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
-			if cap(buf.Pix) <= renderRGBAPoolLimit {
-				*scratch = buf
-			}
-		} else {
-			buf.Pix = buf.Pix[:need]
-			buf.Stride = 4 * compiled.w
-			buf.Rect = image.Rect(0, 0, compiled.w, compiled.h)
-		}
-		dstSurf := gfxgo.Surface{
-			Width:    compiled.w,
-			Height:   compiled.h,
-			Stride:   buf.Stride,
-			Channels: 4,
-			Format:   gfxgo.PixelRGBA8Premul,
-			Space:    space,
-			Data:     buf.Pix,
-		}
-		if err := gfxgo.Render(ctx, compiled.scene, &dstSurf, gfxgo.RenderOptions{
-			ColorSpace: space,
-			Background: bg,
-			Workers:    workers,
-			GlyphCache: gfxgo.DefaultGlyphCache(),
-		}); err != nil {
-			return nil, false, nil, err
-		}
-		return buf, dstSurf.Opaque, noopRenderRelease, nil
-	}
-	dstSurf, err := gfxgo.AcquireSurface(compiled.w, compiled.h, gfxgo.PixelRGBA8Premul, space)
-	if err != nil {
-		return nil, false, nil, err
-	}
-	if err := gfxgo.Render(ctx, compiled.scene, dstSurf, gfxgo.RenderOptions{
-		ColorSpace: space,
-		Background: bg,
-		Workers:    workers,
-		GlyphCache: gfxgo.DefaultGlyphCache(),
-	}); err != nil {
-		dstSurf.Release()
-		return nil, false, nil, err
-	}
-	return dstSurf.AsRGBA(), dstSurf.Opaque, dstSurf.Release, nil
-}
-
-// RenderInto 按取消Context在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
-// 入参: ctx 取消Context, page 只读页面, target 原点为零且尺寸匹配的目标缓冲
-// 返回: error 参数、取消或绘制错误
-func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target *image.RGBA) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	w, h, err := page.PixelSize()
-	if err != nil {
-		return err
-	}
-	if target == nil || target.Rect != image.Rect(0, 0, w, h) || target.Stride != 4*w || len(target.Pix) < 4*w*h {
-		return fmt.Errorf("invalid raster target buffer")
-	}
-	compiled, err := b.compileGfxSceneWithOptions(ctx, page, nil, true)
-	if err != nil {
-		return err
-	}
-	defer compiled.release()
-	bg := compiled.background
-	if bg == nil {
-		bg = &gfxgo.Transparent
-	}
-	return gfxgo.RenderInto(ctx, compiled.scene, target, gfxgo.RenderOptions{
-		ColorSpace: b.ColorSpace.gfxSpace(),
-		Background: bg,
-		Workers:    renderTileWorkers(ctx),
-		GlyphCache: gfxgo.DefaultGlyphCache(),
-	})
-}
-
-// PixelSize 检查页面尺寸并计算目标像素大小，合法正尺寸至少保留一个像素
-// 返回: int 宽度, int 高度, error 无效尺寸
-func (p *RasterPage) PixelSize() (int, int, error) {
-	if p == nil || !rasterPositive(p.Width) || !rasterPositive(p.Height) || !rasterPositive(p.DPI) {
-		return 0, 0, fmt.Errorf("invalid raster page size or DPI")
-	}
-	scale := p.DPI / 25.4
-	if !rasterPositive(scale) {
-		return 0, 0, fmt.Errorf("invalid raster page size or DPI")
-	}
-	w, h := math.Max(1, math.Floor(p.Width*scale+0.5)), math.Max(1, math.Floor(p.Height*scale+0.5))
-	const maxRasterPagePixels = 256 << 20
-	if !rasterPositive(w) || !rasterPositive(h) || w > 1<<20 || h > 1<<20 || !finite(w*h) || w*h > maxRasterPagePixels {
-		return 0, 0, fmt.Errorf("invalid raster pixel dimensions: %g x %g", w, h)
-	}
-	return int(w), int(h), nil
-}
-
-// Bounds 度量已编译指令的页面坐标范围，不重新定位文字或读取图片像素
-// 包含描边、指令裁剪与透明组裁剪，跳过零透明度或空裁剪透明组，不应用页面边界，不排除图片透明像素或渐变透明区域
-// 入参: geometry 几何后端
-// 返回: Box 毫米坐标范围, error 几何或指令错误
-func (p *RasterPage) Bounds(geometry GeometryBackend) (Box, error) {
-	return p.BoundsContext(context.Background(), geometry)
-}
-
-// BoundsContext 按Context度量只读绘制指令，取消或失败时不返回部分范围
-// 入参: ctx 取消Context, geometry 几何后端
-// 返回: Box 毫米坐标范围, error 取消、几何或指令错误
-func (p *RasterPage) BoundsContext(ctx context.Context, geometry GeometryBackend) (Box, error) {
-	if err := ctx.Err(); err != nil {
-		return Box{}, err
-	}
-	if p == nil {
-		return Box{}, fmt.Errorf("invalid raster page")
-	}
-	if geometry == nil {
-		return Box{}, fmt.Errorf("raster bounds: %w", ErrBackendUnavailable)
-	}
-	var box Box
-	var groupClips []GeometryPath
-	activeGroupClips := 0
-	for index := 0; index < len(p.Commands); index++ {
-		if err := ctx.Err(); err != nil {
-			return Box{}, err
-		}
-		command := p.Commands[index]
-		if command.Group == RasterGroupBegin {
-			for _, segment := range command.Clip {
-				if segment.Verb > RasterClose {
-					return Box{}, fmt.Errorf("raster command %d bounds: unsupported raster clip verb %d", index, segment.Verb)
-				}
-			}
-			if command.GroupAlpha == 0 || command.Clip != nil && len(command.Clip) == 0 {
-				index = findRasterGroupEnd(p.Commands, index)
-				continue
-			}
-			var clip GeometryPath
-			if len(command.Clip) > 0 {
-				clip = geometryFromRaster(command.Clip)
-				activeGroupClips++
-			}
-			groupClips = append(groupClips, clip)
-			continue
-		}
-		if command.Group == RasterGroupEnd {
-			if n := len(groupClips); n > 0 {
-				if len(groupClips[n-1]) > 0 {
-					activeGroupClips--
-				}
-				groupClips = groupClips[:n-1]
-			}
-			continue
-		}
-		path, err := rasterCommandGeometry(geometry, command)
-		if err == nil && len(path) > 0 && activeGroupClips > 0 {
-			if command.Image == nil && command.Stroke == nil && command.EvenOdd && command.Clip == nil {
-				path, err = geometry.Normalize(path, true)
-			}
-			for _, clip := range groupClips {
-				if err != nil || len(path) == 0 {
-					break
-				}
-				if len(clip) == 0 {
-					continue
-				}
-				path, err = clipGeometry(geometry, path, &clip)
-			}
-		}
-		if err == nil {
-			var bounds Box
-			bounds, err = geometry.Bounds(path)
-			box = unionTextBox(box, bounds)
-		}
-		if err != nil {
-			return Box{}, fmt.Errorf("raster command %d bounds: %w", index, err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return Box{}, err
-	}
-	return box, nil
-}
-
-// PixelTransform 将页面毫米变换转换为像素变换，保留尺寸取整后的原点位置
-// 入参: m 局部到页面变换, height 目标像素高度
-// 返回: RasterMatrix 局部到像素变换
-func (p *RasterPage) PixelTransform(m RasterMatrix, height int) RasterMatrix {
-	scale := p.DPI / 25.4
-	for i := range m {
-		m[i] *= scale
-	}
-	m[5] += float64(height) - p.Height*scale
-	return m
-}
-
-// Apply 将局部点映射到目标坐标
-// 入参: p 局部点
-// 返回: RasterPoint 目标点
-func (m RasterMatrix) Apply(p RasterPoint) RasterPoint {
-	return RasterPoint{m[0]*p.X + m[2]*p.Y + m[4], m[1]*p.X + m[3]*p.Y + m[5]}
-}
-
-// Inverse 求有限逆矩阵，复用几何变换的溢出、下溢及相消处理
-// 返回: RasterMatrix 逆矩阵, error 无效矩阵
-func (m RasterMatrix) Inverse() (RasterMatrix, error) {
-	inverse, ok := MatrixFromValues([6]float64(m)).Invert()
-	if !ok {
-		return RasterMatrix{}, fmt.Errorf("invalid raster transform")
-	}
-	return RasterMatrix(inverse.Values()), nil
-}
-
-// At 采样局部坐标下的渐变，使用预乘颜色插值
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.RGBA 采样颜色
-func (g *RasterGradient) At(x, y float64) color.RGBA {
-	if g.Kind == RasterMesh {
-		return g.Mesh.At(x, y)
-	}
-	dx, dy := g.End.X-g.Start.X, g.End.Y-g.Start.Y
-	px, py := x-g.Start.X, y-g.Start.Y
-	t := 0.0
-	if g.Kind == RasterRadial {
-		dr := g.R1 - g.R0
-		a, b, c := dx*dx+dy*dy-dr*dr, -2*(px*dx+py*dy+g.R0*dr), px*px+py*py-g.R0*g.R0
-		if g.Spread == nil {
-			t = rasterRadialPosition(a, b, c, g.R0, dr)
-		} else if math.Hypot(dx, dy) < math.Abs(dr) {
-			d := b*b - 4*a*c
-			if a == 0 || !(d >= 0) {
-				return color.RGBA{}
-			}
-			t = (-b - math.Copysign(math.Sqrt(d), dr)) / (2 * a)
-		} else {
-			var ok bool
-			t, ok = rasterRadialDomain(a, b, c, g.R0, dr, g.Spread.Extend)
-			if !ok {
-				return color.RGBA{}
-			}
-		}
-	} else if length := dx*dx + dy*dy; length > 0 {
-		t = (px*dx + py*dy) / length
-	}
-	if spread := g.Spread; spread != nil {
-		if math.IsNaN(t) || math.IsInf(t, 0) {
-			return color.RGBA{}
-		}
-		if t < 0 && spread.Extend&1 == 0 || t > 1 && spread.Extend&2 == 0 {
-			return color.RGBA{}
-		}
-		period := spread.Period
-		if period <= 0 {
-			period = 1
-		}
-		switch spread.MapType {
-		case "Repeat":
-			t = math.Mod(t, period)
-			if t < 0 {
-				t += period
-			}
-			t /= period
-		case "Reflect":
-			t = reflectShdPosition(math.Mod(t, 2*period) / period)
-		}
-	}
-	return g.colorAt(t)
-}
-
-// PreparePage 编译并准备当前配置的独立页面快照，按后端能力复用未修改指令
-// 每次重新解释源页面，按内容使模板、签章、字体及样式派生数据失效
-// 入参: page 源页面
-// 返回: RasterScene 可重复绘制场景, error 编译或准备错误
-func (r *Renderer) PreparePage(page *PageContent) (RasterScene, error) {
-	return r.PreparePageContext(context.Background(), page)
-}
-
-// PreparePageContext 按取消Context编译并准备当前配置的独立页面快照
-// 入参: ctx 取消Context，nil使用后台Context, page 源页面
-// 返回: RasterScene 可重复绘制场景, error 编译、准备或取消错误
-func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (RasterScene, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r.backends.Raster == nil {
-		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
-	}
-	if b, ok := r.canDirectGfxCompile(); ok {
-		compiled, err := b.compileDirectGfxScene(ctx, r, page, r.gfxSurfaceCache(), false)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			compiled.release()
-			return nil, err
-		}
-		scene := &gfxRasterScene{backend: b, space: b.ColorSpace.gfxSpace()}
-		scene.current.Store(compiled)
-		return scene, nil
-	}
-	compiled, err := r.CompilePageContext(ctx, page)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if backend, ok := r.backends.Raster.(RasterSceneReuseBackend); ok {
-		state, _ := r.backendStates[rasterPreparationKey{}].(rasterPreparationState)
-		var previous RasterScene
-		if sameBackend(state.backend, r.backends.Raster) {
-			previous = state.scene
-		}
-		scene, err := backend.PrepareReuse(compiled, previous)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		r.backendStates[rasterPreparationKey{}] = rasterPreparationState{backend: r.backends.Raster, scene: scene}
-		return scene, nil
-	}
-	if preparer, ok := r.backends.Raster.(rasterContextPreparer); ok {
-		scene, err := preparer.prepareContext(ctx, compiled)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return scene, nil
-	}
-	scene, err := PrepareRasterScene(r.backends.Raster, compiled)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return scene, nil
-}
-
-// Render 绘制固定快照
-// 返回: image.Image 独立图像, error 绘制错误
-func (s *rasterScene) Render() (image.Image, error) {
-	return s.backend.Render(context.Background(), s.page)
-}
-
-// Render 绘制预编译矢量场景，返回独立图像
-// 返回: image.Image 独立图像, error 绘制错误
-func (s *gfxRasterScene) Render() (image.Image, error) {
-	return s.renderContext(context.Background())
-}
-
-// Update 按新页面重新编译矢量场景，失败时保留原场景不变
-// 入参: page 新的只读页面
-// 返回: error 编译错误
-func (s *gfxRasterScene) Update(page *RasterPage) error {
-	compiled, err := s.backend.compileGfxScene(context.Background(), page)
-	if err != nil {
-		return err
-	}
-	s.current.Store(compiled)
-	return nil
-}
-
-// renderContext 按取消Context将预编译矢量场景光栅化为独立RGBA图像
-// 入参: ctx 取消Context
-// 返回: image.Image 独立图像, error 绘制或取消错误
-func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cur := s.current.Load()
-	img := image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
-	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
-		ColorSpace: s.space,
-		Background: cur.background,
-		Workers:    renderTileWorkers(ctx),
-		GlyphCache: gfxgo.DefaultGlyphCache(),
-	}); err != nil {
-		return nil, err
-	}
-	return img, nil
-}
-
 // noopRenderRelease 提供复用调用方独占画布时的零分配空归还回调
 func noopRenderRelease() {}
-
-// renderPooledContext 按取消Context将预编译矢量场景光栅化至调用方持久化或池化RGBA画布，供编码后即时归还
-// 入参: ctx 取消Context, scratch 可选调用方独占持久画布指针
-// 返回: *image.RGBA 临时画布, func() 归还回调, error 绘制或取消错误
-func (s *gfxRasterScene) renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	cur := s.current.Load()
-	var img *image.RGBA
-	var release func()
-	if scratch != nil {
-		need := 4 * cur.w * cur.h
-		buf := *scratch
-		if buf == nil || cap(buf.Pix) < need {
-			buf = image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
-			if cap(buf.Pix) <= renderRGBAPoolLimit {
-				*scratch = buf
-			}
-		} else {
-			buf.Pix = buf.Pix[:need]
-			buf.Stride = 4 * cur.w
-			buf.Rect = image.Rect(0, 0, cur.w, cur.h)
-		}
-		img = buf
-		release = noopRenderRelease
-	} else {
-		img, release = acquireRenderRGBA(cur.w, cur.h)
-	}
-	bg := cur.background
-	if bg == nil {
-		bg = &gfxgo.Transparent
-	}
-	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
-		ColorSpace: s.space,
-		Background: bg,
-		Workers:    renderTileWorkers(ctx),
-		GlyphCache: gfxgo.DefaultGlyphCache(),
-	}); err != nil {
-		release()
-		return nil, nil, err
-	}
-	return img, release, nil
-}
-
-// gfxSpace 转换为gfxgo光栅色彩空间：默认与Linear对应编码值直接混合（gfxgo.SRGB），SRGB对应线性光混合（gfxgo.LinearSRGB）
-// 返回: gfxgo.ColorSpace 目标色彩空间
-func (s RasterColorSpace) gfxSpace() gfxgo.ColorSpace {
-	switch s.kind {
-	case rasterColorSpaceSRGB:
-		return gfxgo.LinearSRGB()
-	case rasterColorSpaceGamma:
-		if finite(s.gamma) && s.gamma > 0 {
-			return gfxgo.GammaColorSpace(s.gamma)
-		}
-	}
-	return gfxgo.SRGB()
-}
-
-// prepareContext 按取消Context预编译只读页面为不可变gfxRasterScene
-// 入参: ctx 取消Context, page 只读页面
-// 返回: RasterScene 预编译场景, error 编译或取消错误
-func (b DefaultBackend) prepareContext(ctx context.Context, page *RasterPage) (RasterScene, error) {
-	compiled, err := b.compileGfxScene(ctx, page)
-	if err != nil {
-		return nil, err
-	}
-	scene := &gfxRasterScene{backend: b, space: b.ColorSpace.gfxSpace()}
-	scene.current.Store(compiled)
-	return scene, nil
-}
 
 // extractSceneBackground 探测首条覆盖整页的无裁剪不透明纯色轴对齐矩形并提升为渲染背景色
 // 入参: page 只读页面, w 目标像素宽, h 目标像素高, scale 像素每毫米比例
@@ -1035,150 +383,6 @@ func extractSceneBackground(page *RasterPage, w, h int, scale float64) (*gfxgo.C
 	return &bg, page.Commands[1:]
 }
 
-// compileGfxScene 将只读RasterPage录制成不可变gfxgo.Scene
-// 入参: ctx 取消Context, page 只读页面
-// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
-func (b DefaultBackend) compileGfxScene(ctx context.Context, page *RasterPage) (*gfxCompiledScene, error) {
-	return b.compileGfxSceneWithOptions(ctx, page, nil, false)
-}
-
-// compileGfxSceneWithOptions 将只读RasterPage录制成不可变gfxgo.Scene并按需启用跨页Surface缓存与临时池化
-// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
-// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
-func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	w, h, err := page.PixelSize()
-	if err != nil {
-		return nil, err
-	}
-	scale := page.DPI / 25.4
-	pxScale := gfxgo.Scale(scale, scale)
-	bg, commands := extractSceneBackground(page, w, h, scale)
-	rec := gfxgo.NewRecorder()
-	state := &gfxRecordState{
-		surfaceCache: surfaceCache,
-		transient:    transient,
-		batchExport:  batchRasterExportFromContext(ctx),
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			for _, surf := range state.pooledSurfaces {
-				if surf != nil {
-					surf.Release()
-				}
-			}
-		}
-	}()
-	if err := b.recordRasterCommands(ctx, rec, page, commands, scale, pxScale, h, state); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	ok = true
-	return &gfxCompiledScene{scene: rec.Finish(), background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
-}
-
-// compilePageGfxScene 编译页面为不可变gfxgo场景，全默认后端走一步直录，自定义编译或几何后端自动走CompilePage回退
-// 入参: ctx 取消Context, page 页面内容, b 默认光栅后端, surfaceCache 跨页图像表面缓存, transient 是否允许单次池化大Surface
-// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 编译或取消错误
-func (r *Renderer) compilePageGfxScene(ctx context.Context, page *PageContent, b DefaultBackend, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
-	if direct, ok := r.canDirectGfxCompile(); ok {
-		return direct.compileDirectGfxScene(ctx, r, page, surfaceCache, transient)
-	}
-	compiled, err := r.CompilePageContext(ctx, page)
-	if err != nil {
-		return nil, err
-	}
-	return b.compileGfxSceneWithOptions(ctx, compiled, surfaceCache, transient)
-}
-
-// compileDirectGfxScene 一步将OFD页面语义直接录制为不可变gfxgo.Scene，免除中间RasterCommand切片与二次转译
-// 入参: ctx 取消Context, r 渲染器, page 页面内容, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
-// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 编译、录制或取消错误
-func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, page *PageContent, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
-	if r == nil {
-		return nil, fmt.Errorf("renderer is nil")
-	}
-	if page == nil {
-		return nil, fmt.Errorf("page is nil")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := r.compatibility.Validate(); err != nil {
-		return nil, err
-	}
-	prevCtx := r.pageContext
-	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
-	defer r.bindPageResources(page)()
-	box, err := r.PageBoxContext(ctx, page)
-	if err != nil {
-		return nil, err
-	}
-	w, h, err := (&RasterPage{Width: box.W, Height: box.H, DPI: r.dpi}).PixelSize()
-	if err != nil {
-		return nil, err
-	}
-	c, err := newSemanticCompiler(r)
-	if err != nil {
-		return nil, err
-	}
-	scale := r.dpi / 25.4
-	pxScale := gfxgo.Scale(scale, scale)
-	rec := gfxgo.NewRecorder()
-	state := &gfxRecordState{
-		surfaceCache: surfaceCache,
-		transient:    transient,
-		batchExport:  batchRasterExportFromContext(ctx),
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			for _, surf := range state.pooledSurfaces {
-				if surf != nil {
-					surf.Release()
-				}
-			}
-		}
-	}()
-	c.gfxRec = rec
-	c.gfxScale = scale
-	c.gfxPxScale = pxScale
-	c.gfxPageW = box.W
-	c.gfxPageH = box.H
-	c.gfxPixelH = h
-	c.gfxState = state
-	c.gfxNonSRGB = !b.ColorSpace.gfxSpace().IsSRGB()
-	if box.X != 0 || box.Y != 0 {
-		shift := TranslationMatrix(-box.X, -box.Y)
-		c.patternPage = &shift
-	}
-	var bg *gfxgo.Color
-	if !r.transparentBackground {
-		white := gfxgo.White
-		bg = &white
-	}
-	if err := r.WalkPageContext(ctx, page, c); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r.OnPageText != nil {
-		r.OnPageText(page, &c.text)
-	}
-	ok = true
-	return &gfxCompiledScene{scene: rec.Finish(), background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
-}
-
 // acquireRasterImageSurface 按图像共享属性与尺寸分流获取只读或临时池化gfxgo.Surface
 // 入参: ctx 取消Context, cmd 图像绘制指令, state 当前场景录制状态
 // 返回: *gfxgo.Surface 图像表面, image.Rectangle 图像边界, error 解码、转换或取消错误
@@ -1190,6 +394,11 @@ func acquireRasterImageSurface(ctx context.Context, cmd RasterCommand, state *gf
 // 入参: ctx 取消Context, img 源图像, resPath 可选图像资源路径, shared 是否跨页共享, pagePrivate 是否页面私有资源, state 当前场景录制状态
 // 返回: *gfxgo.Surface 图像表面, image.Rectangle 图像边界, error 解码、转换或取消错误
 func acquireImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, image.Rectangle{}, err
+		}
+	}
 	rawKey := unwrapEncodedImage(img)
 	ptrKey := isPointerImage(rawKey)
 	if ptrKey && state.pageSurfaces != nil {
@@ -1218,6 +427,11 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 			if decErr != nil {
 				return nil, 0, decErr
 			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+			}
 			s, convErr := gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
 			source = nil
 			if convErr != nil {
@@ -1238,6 +452,11 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 		source, decErr := baseimage.PixelDataTransientContext(ctx, rawKey)
 		if decErr != nil {
 			return nil, image.Rectangle{}, decErr
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, image.Rectangle{}, err
+			}
 		}
 		bounds = source.Bounds()
 		if state.transient && (state.batchExport || pagePrivate || pxBytes >= transientImageSurfaceThreshold || !canCache) {
@@ -1262,197 +481,6 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 		state.pageSurfaces[rawKey] = surf
 	}
 	return surf, bounds, nil
-}
-
-// recordRasterCommands 将RasterCommand序列录制为gfxgo场景指令并支持嵌套透明组与裁剪
-// 入参: ctx 取消Context, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, state 录制状态
-// 返回: error 录制或取消错误
-func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Recorder, page *RasterPage, commands []RasterCommand, scale float64, pxScale gfxgo.Matrix, pageH int, state *gfxRecordState) error {
-	for i := 0; i < len(commands); i++ {
-		if i&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		cmd := commands[i]
-		if cmd.Group == RasterGroupBegin {
-			end := findRasterGroupEnd(commands, i)
-			if cmd.GroupAlpha == 0 || end <= i+1 || (cmd.Clip != nil && len(cmd.Clip) == 0) {
-				i = end
-				continue
-			}
-			var clipPath gfxgo.Path
-			if len(cmd.Clip) > 0 {
-				var err error
-				clipPath, err = rasterSegmentsToGfxPath(cmd.Clip)
-				if err != nil {
-					return err
-				}
-			}
-			if cmd.GroupAlpha == 255 {
-				if !clipPath.Empty() {
-					rec.SetMatrix(pxScale)
-					rec.PushClip(clipPath, gfxgo.FillNonZero)
-					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
-						return err
-					}
-					rec.PopClip()
-				} else {
-					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
-						return err
-					}
-				}
-				i = end
-				continue
-			}
-			spec := gfxgo.LayerSpec{
-				Opacity:  new(float32(cmd.GroupAlpha) / 255.0),
-				Isolated: true,
-				Clip:     clipPath,
-				ClipRule: gfxgo.FillNonZero,
-			}
-			rec.SetMatrix(pxScale)
-			rec.PushLayer(spec)
-			if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
-				return err
-			}
-			rec.PopLayer()
-			i = end
-			continue
-		}
-		if cmd.Group == RasterGroupEnd {
-			continue
-		}
-		if cmd.Clip != nil && len(cmd.Clip) == 0 {
-			continue
-		}
-		hasClip := len(cmd.Clip) > 0
-		if hasClip {
-			clipPath, err := rasterSegmentsToGfxPath(cmd.Clip)
-			if err != nil {
-				return err
-			}
-			rec.SetMatrix(pxScale)
-			rec.PushClip(clipPath, gfxgo.FillNonZero)
-		}
-		if cmd.Image != nil {
-			surf, bounds, err := acquireRasterImageSurface(ctx, cmd, state)
-			if err != nil {
-				return fmt.Errorf("raster image %d: %w", i, err)
-			}
-			pm := page.PixelTransform(cmd.Transform, pageH)
-			filter := gfxgo.FilterAuto
-			if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), cmd.Interpolate) {
-				filter = gfxgo.FilterNearest
-			}
-			m := pxScale.Mul(rasterMatrixToGfx(cmd.Transform))
-			if bounds.Min.X != 0 || bounds.Min.Y != 0 {
-				m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
-			}
-			rec.SetMatrix(m)
-			rec.DrawImage(surf, gfxgo.RectXYWH(0, 0, float64(bounds.Dx()), float64(bounds.Dy())), filter, 1)
-			if hasClip {
-				rec.PopClip()
-			}
-			continue
-		}
-		if len(cmd.Path) == 0 || (cmd.Paint.Gradient == nil && cmd.Paint.Color.A == 0) {
-			if hasClip {
-				rec.PopClip()
-			}
-			continue
-		}
-		if cmd.Stroke != nil {
-			options := *cmd.Stroke
-			if err := validateStrokeOptions(options); err != nil {
-				return err
-			}
-			localGfxMat := rasterMatrixToGfx(cmd.Transform)
-			paintMat := gfxgo.Identity()
-			if cmd.Paint.Gradient != nil {
-				paintMat = localGfxMat
-			}
-			paint, err := rasterPaintToGfx(cmd.Paint, paintMat)
-			if err != nil {
-				return fmt.Errorf("raster command %d: %w", i, err)
-			}
-			rawPath, err := rasterSegmentsToGfxPath(cmd.Path)
-			if err != nil {
-				return fmt.Errorf("raster command %d: %w", i, err)
-			}
-			pagePath := rawPath
-			if !localGfxMat.IsIdentity() {
-				pagePath = rawPath.Transform(localGfxMat)
-			}
-			style := gfxStrokeStyleFromOptions(options)
-			if style.Tolerance <= 0 {
-				style.Tolerance = max(0.002, 0.25/scale)
-			}
-			rec.SetMatrix(pxScale)
-			rec.Stroke(pagePath, style, paint)
-			if hasClip {
-				rec.PopClip()
-			}
-			continue
-		}
-		p, err := rasterSegmentsToGfxPath(cmd.Path)
-		if err != nil {
-			return fmt.Errorf("raster command %d: %w", i, err)
-		}
-		paint, err := rasterPaintToGfx(cmd.Paint, gfxgo.Identity())
-		if err != nil {
-			return fmt.Errorf("raster command %d: %w", i, err)
-		}
-		rule := gfxgo.FillNonZero
-		if cmd.EvenOdd {
-			rule = gfxgo.FillEvenOdd
-		}
-		rec.SetMatrix(pxScale.Mul(rasterMatrixToGfx(cmd.Transform)))
-		rec.Fill(p, rule, paint)
-		if hasClip {
-			rec.PopClip()
-		}
-	}
-	return nil
-}
-
-// colorAt 插值有序颜色节点
-// 入参: t 渐变位置
-// 返回: color.RGBA 预乘颜色
-func (g *RasterGradient) colorAt(t float64) color.RGBA {
-	if math.IsNaN(t) {
-		return color.RGBA{}
-	}
-	if g.Sample != nil {
-		return g.Sample(t)
-	}
-	if len(g.Stops) == 0 {
-		return color.RGBA{}
-	}
-	if t <= g.Stops[0].Offset {
-		return g.Stops[0].Color
-	}
-	for i := 1; i < len(g.Stops); i++ {
-		before, after := g.Stops[i-1], g.Stops[i]
-		if t < after.Offset {
-			u := uint32((t-before.Offset)/(after.Offset-before.Offset)*65535 + 0.5)
-			blend := func(a, b uint8) uint8 { return uint8(((65535-u)*uint32(a)*257 + u*uint32(b)*257) >> 24) }
-			return color.RGBA{blend(before.Color.R, after.Color.R), blend(before.Color.G, after.Color.G), blend(before.Color.B, after.Color.B), blend(before.Color.A, after.Color.A)}
-		}
-	}
-	return g.Stops[len(g.Stops)-1].Color
-}
-
-// internalRasterBackend 获取矢量导出内部局部采样可用的光栅后端
-// 返回: RasterBackend 光栅后端，未配置且非仅禁用图像输出时为nil
-func (r *Renderer) internalRasterBackend() RasterBackend {
-	if r.backends.Raster != nil {
-		return r.backends.Raster
-	}
-	if r.rasterDisabled {
-		return DefaultBackend{}
-	}
-	return nil
 }
 
 // defaultRenderBackends 创建默认后端组合，调用方可按职责替换任意后端
@@ -2107,4 +1135,991 @@ func findRasterGroupEnd(commands []RasterCommand, begin int) int {
 		}
 	}
 	return len(commands)
+}
+
+// release 归还一次性渲染期间借用的全部池化图像表面，幂等且nil安全
+func (s *gfxCompiledScene) release() {
+	if s == nil || len(s.pooledSurfaces) == 0 {
+		return
+	}
+	for i, surf := range s.pooledSurfaces {
+		if surf != nil {
+			surf.Release()
+			s.pooledSurfaces[i] = nil
+		}
+	}
+	s.pooledSurfaces = nil
+}
+
+// canDirectGfxCompile 判断渲染器是否全部使用内置默认编译、几何与光栅后端，允许一步直录gfxgo.Scene
+// 返回: DefaultBackend 默认光栅后端, bool 是否支持直录
+func (r *Renderer) canDirectGfxCompile() (DefaultBackend, bool) {
+	if r == nil {
+		return DefaultBackend{}, false
+	}
+	b, ok := defaultRasterBackend(r.backends.Raster)
+	if !ok {
+		return DefaultBackend{}, false
+	}
+	switch c := r.backends.Compiler.(type) {
+	case DefaultBackend, OFDCompiler:
+	case *DefaultBackend:
+		if c == nil {
+			return DefaultBackend{}, false
+		}
+	case *OFDCompiler:
+		if c == nil {
+			return DefaultBackend{}, false
+		}
+	default:
+		return DefaultBackend{}, false
+	}
+	switch g := r.backends.Geometry.(type) {
+	case DefaultBackend:
+	case *DefaultBackend:
+		if g == nil {
+			return DefaultBackend{}, false
+		}
+	default:
+		return DefaultBackend{}, false
+	}
+	return b, true
+}
+
+// PreparePage 编译并准备当前配置的独立页面快照，按后端能力复用未修改指令
+// 每次重新解释源页面，按内容使模板、签章、字体及样式派生数据失效
+// 入参: page 源页面
+// 返回: RasterScene 可重复绘制场景, error 编译或准备错误
+func (r *Renderer) PreparePage(page *PageContent) (RasterScene, error) {
+	return r.PreparePageContext(context.Background(), page)
+}
+
+// PreparePageContext 按取消Context编译并准备当前配置的独立页面快照
+// 入参: ctx 取消Context，nil使用后台Context, page 源页面
+// 返回: RasterScene 可重复绘制场景, error 编译、准备或取消错误
+func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (RasterScene, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.backends.Raster == nil {
+		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
+	}
+	if b, ok := r.canDirectGfxCompile(); ok {
+		compiled, err := b.compileDirectGfxScene(ctx, r, page, r.gfxSurfaceCache(), false)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			compiled.release()
+			return nil, err
+		}
+		scene := &gfxRasterScene{backend: b, space: b.ColorSpace.gfxSpace()}
+		scene.current.Store(compiled)
+		return scene, nil
+	}
+	compiled, err := r.CompilePageContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if backend, ok := r.backends.Raster.(RasterSceneReuseBackend); ok {
+		state, _ := r.backendStates[rasterPreparationKey{}].(rasterPreparationState)
+		var previous RasterScene
+		if sameBackend(state.backend, r.backends.Raster) {
+			previous = state.scene
+		}
+		scene, err := backend.PrepareReuse(compiled, previous)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		r.backendStates[rasterPreparationKey{}] = rasterPreparationState{backend: r.backends.Raster, scene: scene}
+		return scene, nil
+	}
+	if preparer, ok := r.backends.Raster.(rasterContextPreparer); ok {
+		scene, err := preparer.prepareContext(ctx, compiled)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return scene, nil
+	}
+	scene, err := PrepareRasterScene(r.backends.Raster, compiled)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return scene, nil
+}
+
+// compilePageGfxScene 编译页面为不可变gfxgo场景，全默认后端走一步直录，自定义编译或几何后端自动走CompilePage回退
+// 入参: ctx 取消Context, page 页面内容, b 默认光栅后端, surfaceCache 跨页图像表面缓存, transient 是否允许单次池化大Surface
+// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 编译或取消错误
+func (r *Renderer) compilePageGfxScene(ctx context.Context, page *PageContent, b DefaultBackend, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
+	if direct, ok := r.canDirectGfxCompile(); ok {
+		return direct.compileDirectGfxScene(ctx, r, page, surfaceCache, transient)
+	}
+	compiled, err := r.CompilePageContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	return b.compileGfxSceneWithOptions(ctx, compiled, surfaceCache, transient)
+}
+
+// internalRasterBackend 获取矢量导出内部局部采样可用的光栅后端
+// 返回: RasterBackend 光栅后端，未配置且非仅禁用图像输出时为nil
+func (r *Renderer) internalRasterBackend() RasterBackend {
+	if r.backends.Raster != nil {
+		return r.backends.Raster
+	}
+	if r.rasterDisabled {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// Name 返回默认后端标识
+// 返回: string 后端标识
+func (DefaultBackend) Name() string { return "default" }
+
+// OpenFont 使用独立字体后端读取字体度量
+// 入参: data 字体数据
+// 返回: FontMetrics 字体度量, error 解析错误
+func (DefaultBackend) OpenFont(data []byte) (FontMetrics, error) {
+	return (SFNTBackend{}).OpenFont(data)
+}
+
+// OpenFontByDigest 使用独立字体后端按可选摘要读取字体度量
+// 入参: data 字体数据, digest 可选内容SHA-256摘要
+// 返回: FontMetrics 字体度量, error 解析错误
+func (DefaultBackend) OpenFontByDigest(data []byte, digest [32]byte) (FontMetrics, error) {
+	return (SFNTBackend{}).OpenFontByDigest(data, digest)
+}
+
+// ResolveFont 使用独立字体后端解析字体来源
+// 入参: r 渲染器, id 字体标识, exact 是否禁止无关回退
+// 返回: ResolvedFont 字体与来源, error 解析错误
+func (DefaultBackend) ResolveFont(r *Renderer, id string, exact bool) (ResolvedFont, error) {
+	return (SFNTBackend{}).ResolveFont(r, id, exact)
+}
+
+// CompilePage 使用公共OFD语义编译器编译页面
+// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 返回: *RasterPage 绘制页面, error 编译或取消错误
+func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageContent) (*RasterPage, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return (OFDCompiler{}).CompilePage(ctx, r, page)
+}
+
+// PageText 使用公共OFD语义编译器提取页面原文与坐标
+// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 返回: *PageText 页面文字, error 提取或取消错误
+func (DefaultBackend) PageText(ctx context.Context, r *Renderer, page *PageContent) (*PageText, error) {
+	return (OFDCompiler{}).PageText(ctx, r, page)
+}
+
+// MeasureObject 使用公共OFD语义编译器计算对象精确范围与可选轮廓
+// 入参: ctx 取消Context, r 渲染器, object 对象, options 度量选项
+// 返回: ObjectMeasurement 对象度量, error 度量或取消错误
+func (DefaultBackend) MeasureObject(ctx context.Context, r *Renderer, object GraphicObject, options MeasureOptions) (ObjectMeasurement, error) {
+	return (OFDCompiler{}).MeasureObject(ctx, r, object, options)
+}
+
+// Prepare 预编译只读光栅页面为不可变矢量场景，重复渲染时免去指令录制开销
+// 入参: page 只读页面
+// 返回: RasterScene 可重复绘制场景, error 准备错误
+func (b DefaultBackend) Prepare(page *RasterPage) (RasterScene, error) {
+	return b.prepareContext(context.Background(), page)
+}
+
+// Render 按取消Context绘制已编译页面，不修改输入数据
+// 入参: ctx 取消Context, page 只读页面
+// 返回: image.Image 图像, error 绘制或取消错误
+func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Image, error) {
+	return b.renderTransientImage(ctx, page, nil)
+}
+
+// renderTransientImage 一次性编译并光栅化页面为独立RGBA图像，渲染完毕立即归还临时池化图像表面
+// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存
+// 返回: image.Image 独立图像, error 绘制或取消错误
+func (b DefaultBackend) renderTransientImage(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	compiled, err := b.compileGfxSceneWithOptions(ctx, page, surfaceCache, true)
+	if err != nil {
+		return nil, err
+	}
+	defer compiled.release()
+	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
+	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
+		ColorSpace: b.ColorSpace.gfxSpace(),
+		Background: compiled.background,
+		Workers:    renderTileWorkers(ctx),
+		GlyphCache: gfxgo.DefaultGlyphCache(),
+	}); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// renderCompiledImage 将已预编译的gfxCompiledScene光栅化为独立RGBA图像并释放临时池化表面
+// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景
+// 返回: image.Image 独立图像, error 绘制或取消错误
+func (b DefaultBackend) renderCompiledImage(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene) (image.Image, error) {
+	defer compiled.release()
+	if rt != nil {
+		defer rt.beginRender()()
+	}
+	workers := renderTileWorkers(ctx)
+	if workers <= 0 && rt != nil {
+		workers = rt.renderWorkers(0)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
+	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
+		ColorSpace: b.ColorSpace.gfxSpace(),
+		Background: compiled.background,
+		Workers:    workers,
+		GlyphCache: gfxgo.DefaultGlyphCache(),
+	}); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// renderCompiledPooled 将已预编译的gfxCompiledScene光栅化至调用方持久画布或池化Surface并返回精确不透明标记
+// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景, scratch 可选调用方独占持久画布指针
+// 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
+func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
+	defer compiled.release()
+	if rt != nil {
+		defer rt.beginRender()()
+	}
+	workers := renderTileWorkers(ctx)
+	if workers <= 0 && rt != nil {
+		workers = rt.renderWorkers(0)
+	}
+	space := b.ColorSpace.gfxSpace()
+	bg := compiled.background
+	if bg == nil {
+		bg = &gfxgo.Transparent
+	}
+	if scratch != nil {
+		need := 4 * compiled.w * compiled.h
+		buf := *scratch
+		if buf == nil || cap(buf.Pix) < need {
+			buf = image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
+			if cap(buf.Pix) <= renderRGBAPoolLimit {
+				*scratch = buf
+			}
+		} else {
+			buf.Pix = buf.Pix[:need]
+			buf.Stride = 4 * compiled.w
+			buf.Rect = image.Rect(0, 0, compiled.w, compiled.h)
+		}
+		dstSurf := gfxgo.Surface{
+			Width:    compiled.w,
+			Height:   compiled.h,
+			Stride:   buf.Stride,
+			Channels: 4,
+			Format:   gfxgo.PixelRGBA8Premul,
+			Space:    space,
+			Data:     buf.Pix,
+		}
+		if err := gfxgo.Render(ctx, compiled.scene, &dstSurf, gfxgo.RenderOptions{
+			ColorSpace: space,
+			Background: bg,
+			Workers:    workers,
+			GlyphCache: gfxgo.DefaultGlyphCache(),
+		}); err != nil {
+			return nil, false, nil, err
+		}
+		return buf, dstSurf.Opaque, noopRenderRelease, nil
+	}
+	dstSurf, err := gfxgo.AcquireSurface(compiled.w, compiled.h, gfxgo.PixelRGBA8Premul, space)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if err := gfxgo.Render(ctx, compiled.scene, dstSurf, gfxgo.RenderOptions{
+		ColorSpace: space,
+		Background: bg,
+		Workers:    workers,
+		GlyphCache: gfxgo.DefaultGlyphCache(),
+	}); err != nil {
+		dstSurf.Release()
+		return nil, false, nil, err
+	}
+	return dstSurf.AsRGBA(), dstSurf.Opaque, dstSurf.Release, nil
+}
+
+// RenderInto 按取消Context在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
+// 入参: ctx 取消Context, page 只读页面, target 原点为零且尺寸匹配的目标缓冲
+// 返回: error 参数、取消或绘制错误
+func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target *image.RGBA) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w, h, err := page.PixelSize()
+	if err != nil {
+		return err
+	}
+	if target == nil || target.Rect != image.Rect(0, 0, w, h) || target.Stride != 4*w || len(target.Pix) < 4*w*h {
+		return fmt.Errorf("invalid raster target buffer")
+	}
+	compiled, err := b.compileGfxSceneWithOptions(ctx, page, nil, true)
+	if err != nil {
+		return err
+	}
+	defer compiled.release()
+	bg := compiled.background
+	if bg == nil {
+		bg = &gfxgo.Transparent
+	}
+	return gfxgo.RenderInto(ctx, compiled.scene, target, gfxgo.RenderOptions{
+		ColorSpace: b.ColorSpace.gfxSpace(),
+		Background: bg,
+		Workers:    renderTileWorkers(ctx),
+		GlyphCache: gfxgo.DefaultGlyphCache(),
+	})
+}
+
+// prepareContext 按取消Context预编译只读页面为不可变gfxRasterScene
+// 入参: ctx 取消Context, page 只读页面
+// 返回: RasterScene 预编译场景, error 编译或取消错误
+func (b DefaultBackend) prepareContext(ctx context.Context, page *RasterPage) (RasterScene, error) {
+	compiled, err := b.compileGfxScene(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	scene := &gfxRasterScene{backend: b, space: b.ColorSpace.gfxSpace()}
+	scene.current.Store(compiled)
+	return scene, nil
+}
+
+// compileGfxScene 将只读RasterPage录制成不可变gfxgo.Scene
+// 入参: ctx 取消Context, page 只读页面
+// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
+func (b DefaultBackend) compileGfxScene(ctx context.Context, page *RasterPage) (*gfxCompiledScene, error) {
+	return b.compileGfxSceneWithOptions(ctx, page, nil, false)
+}
+
+// compileGfxSceneWithOptions 将只读RasterPage录制成不可变gfxgo.Scene并按需启用跨页Surface缓存与临时池化
+// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
+// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
+func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w, h, err := page.PixelSize()
+	if err != nil {
+		return nil, err
+	}
+	scale := page.DPI / 25.4
+	pxScale := gfxgo.Scale(scale, scale)
+	bg, commands := extractSceneBackground(page, w, h, scale)
+	rec := gfxgo.NewRecorder()
+	state := &gfxRecordState{
+		surfaceCache: surfaceCache,
+		transient:    transient,
+		batchExport:  batchRasterExportFromContext(ctx),
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			for _, surf := range state.pooledSurfaces {
+				if surf != nil {
+					surf.Release()
+				}
+			}
+		}
+	}()
+	if err := b.recordRasterCommands(ctx, rec, page, commands, scale, pxScale, h, state); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ok = true
+	return &gfxCompiledScene{scene: rec.Finish(), background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
+}
+
+// compileDirectGfxScene 一步将OFD页面语义直接录制为不可变gfxgo.Scene，免除中间RasterCommand切片与二次转译
+// 入参: ctx 取消Context, r 渲染器, page 页面内容, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
+// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 编译、录制或取消错误
+func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, page *PageContent, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.compatibility.Validate(); err != nil {
+		return nil, err
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	defer r.bindPageResources(page)()
+	box, err := r.PageBoxContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	w, h, err := (&RasterPage{Width: box.W, Height: box.H, DPI: r.dpi}).PixelSize()
+	if err != nil {
+		return nil, err
+	}
+	c, err := newSemanticCompiler(r)
+	if err != nil {
+		return nil, err
+	}
+	scale := r.dpi / 25.4
+	pxScale := gfxgo.Scale(scale, scale)
+	rec := gfxgo.NewRecorder()
+	state := &gfxRecordState{
+		surfaceCache: surfaceCache,
+		transient:    transient,
+		batchExport:  batchRasterExportFromContext(ctx),
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			for _, surf := range state.pooledSurfaces {
+				if surf != nil {
+					surf.Release()
+				}
+			}
+		}
+	}()
+	c.gfxRec = rec
+	c.gfxScale = scale
+	c.gfxPxScale = pxScale
+	c.gfxPageW = box.W
+	c.gfxPageH = box.H
+	c.gfxPixelH = h
+	c.gfxState = state
+	c.gfxNonSRGB = !b.ColorSpace.gfxSpace().IsSRGB()
+	if box.X != 0 || box.Y != 0 {
+		shift := TranslationMatrix(-box.X, -box.Y)
+		c.patternPage = &shift
+	}
+	var bg *gfxgo.Color
+	if !r.transparentBackground {
+		white := gfxgo.White
+		bg = &white
+	}
+	if err := r.WalkPageContext(ctx, page, c); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.OnPageText != nil {
+		r.OnPageText(page, &c.text)
+	}
+	ok = true
+	return &gfxCompiledScene{scene: rec.Finish(), background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
+}
+
+// recordRasterCommands 将RasterCommand序列录制为gfxgo场景指令并支持嵌套透明组与裁剪
+// 入参: ctx 取消Context, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, state 录制状态
+// 返回: error 录制或取消错误
+func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Recorder, page *RasterPage, commands []RasterCommand, scale float64, pxScale gfxgo.Matrix, pageH int, state *gfxRecordState) error {
+	for i := 0; i < len(commands); i++ {
+		if i&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		cmd := commands[i]
+		if cmd.Group == RasterGroupBegin {
+			end := findRasterGroupEnd(commands, i)
+			if cmd.GroupAlpha == 0 || end <= i+1 || (cmd.Clip != nil && len(cmd.Clip) == 0) {
+				i = end
+				continue
+			}
+			var clipPath gfxgo.Path
+			if len(cmd.Clip) > 0 {
+				var err error
+				clipPath, err = rasterSegmentsToGfxPath(cmd.Clip)
+				if err != nil {
+					return err
+				}
+			}
+			if cmd.GroupAlpha == 255 {
+				if !clipPath.Empty() {
+					rec.SetMatrix(pxScale)
+					rec.PushClip(clipPath, gfxgo.FillNonZero)
+					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
+						return err
+					}
+					rec.PopClip()
+				} else {
+					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
+						return err
+					}
+				}
+				i = end
+				continue
+			}
+			spec := gfxgo.LayerSpec{
+				Opacity:  new(float32(cmd.GroupAlpha) / 255.0),
+				Isolated: true,
+				Clip:     clipPath,
+				ClipRule: gfxgo.FillNonZero,
+			}
+			rec.SetMatrix(pxScale)
+			rec.PushLayer(spec)
+			if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, state); err != nil {
+				return err
+			}
+			rec.PopLayer()
+			i = end
+			continue
+		}
+		if cmd.Group == RasterGroupEnd {
+			continue
+		}
+		if cmd.Clip != nil && len(cmd.Clip) == 0 {
+			continue
+		}
+		hasClip := len(cmd.Clip) > 0
+		if hasClip {
+			clipPath, err := rasterSegmentsToGfxPath(cmd.Clip)
+			if err != nil {
+				return err
+			}
+			rec.SetMatrix(pxScale)
+			rec.PushClip(clipPath, gfxgo.FillNonZero)
+		}
+		if cmd.Image != nil {
+			surf, bounds, err := acquireRasterImageSurface(ctx, cmd, state)
+			if err != nil {
+				return fmt.Errorf("raster image %d: %w", i, err)
+			}
+			pm := page.PixelTransform(cmd.Transform, pageH)
+			filter := gfxgo.FilterAuto
+			if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), cmd.Interpolate) {
+				filter = gfxgo.FilterNearest
+			}
+			m := pxScale.Mul(rasterMatrixToGfx(cmd.Transform))
+			if bounds.Min.X != 0 || bounds.Min.Y != 0 {
+				m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
+			}
+			rec.SetMatrix(m)
+			rec.DrawImage(surf, gfxgo.RectXYWH(0, 0, float64(bounds.Dx()), float64(bounds.Dy())), filter, 1)
+			if hasClip {
+				rec.PopClip()
+			}
+			continue
+		}
+		if len(cmd.Path) == 0 || (cmd.Paint.Gradient == nil && cmd.Paint.Color.A == 0) {
+			if hasClip {
+				rec.PopClip()
+			}
+			continue
+		}
+		if cmd.Stroke != nil {
+			options := *cmd.Stroke
+			if err := validateStrokeOptions(options); err != nil {
+				return err
+			}
+			localGfxMat := rasterMatrixToGfx(cmd.Transform)
+			paintMat := gfxgo.Identity()
+			if cmd.Paint.Gradient != nil {
+				paintMat = localGfxMat
+			}
+			paint, err := rasterPaintToGfx(cmd.Paint, paintMat)
+			if err != nil {
+				return fmt.Errorf("raster command %d: %w", i, err)
+			}
+			rawPath, err := rasterSegmentsToGfxPath(cmd.Path)
+			if err != nil {
+				return fmt.Errorf("raster command %d: %w", i, err)
+			}
+			pagePath := rawPath
+			if !localGfxMat.IsIdentity() {
+				pagePath = rawPath.Transform(localGfxMat)
+			}
+			style := gfxStrokeStyleFromOptions(options)
+			if style.Tolerance <= 0 {
+				style.Tolerance = max(0.002, 0.25/scale)
+			}
+			rec.SetMatrix(pxScale)
+			rec.Stroke(pagePath, style, paint)
+			if hasClip {
+				rec.PopClip()
+			}
+			continue
+		}
+		p, err := rasterSegmentsToGfxPath(cmd.Path)
+		if err != nil {
+			return fmt.Errorf("raster command %d: %w", i, err)
+		}
+		paint, err := rasterPaintToGfx(cmd.Paint, gfxgo.Identity())
+		if err != nil {
+			return fmt.Errorf("raster command %d: %w", i, err)
+		}
+		rule := gfxgo.FillNonZero
+		if cmd.EvenOdd {
+			rule = gfxgo.FillEvenOdd
+		}
+		rec.SetMatrix(pxScale.Mul(rasterMatrixToGfx(cmd.Transform)))
+		rec.Fill(p, rule, paint)
+		if hasClip {
+			rec.PopClip()
+		}
+	}
+	return nil
+}
+
+// PixelSize 检查页面尺寸并计算目标像素大小，合法正尺寸至少保留一个像素
+// 返回: int 宽度, int 高度, error 无效尺寸
+func (p *RasterPage) PixelSize() (int, int, error) {
+	if p == nil || !rasterPositive(p.Width) || !rasterPositive(p.Height) || !rasterPositive(p.DPI) {
+		return 0, 0, fmt.Errorf("invalid raster page size or DPI")
+	}
+	scale := p.DPI / 25.4
+	if !rasterPositive(scale) {
+		return 0, 0, fmt.Errorf("invalid raster page size or DPI")
+	}
+	w, h := math.Max(1, math.Floor(p.Width*scale+0.5)), math.Max(1, math.Floor(p.Height*scale+0.5))
+	const maxRasterPagePixels = 256 << 20
+	if !rasterPositive(w) || !rasterPositive(h) || w > 1<<20 || h > 1<<20 || !finite(w*h) || w*h > maxRasterPagePixels {
+		return 0, 0, fmt.Errorf("invalid raster pixel dimensions: %g x %g", w, h)
+	}
+	return int(w), int(h), nil
+}
+
+// Bounds 度量已编译指令的页面坐标范围，不重新定位文字或读取图片像素
+// 包含描边、指令裁剪与透明组裁剪，跳过零透明度或空裁剪透明组，不应用页面边界，不排除图片透明像素或渐变透明区域
+// 入参: geometry 几何后端
+// 返回: Box 毫米坐标范围, error 几何或指令错误
+func (p *RasterPage) Bounds(geometry GeometryBackend) (Box, error) {
+	return p.BoundsContext(context.Background(), geometry)
+}
+
+// BoundsContext 按Context度量只读绘制指令，取消或失败时不返回部分范围
+// 入参: ctx 取消Context, geometry 几何后端
+// 返回: Box 毫米坐标范围, error 取消、几何或指令错误
+func (p *RasterPage) BoundsContext(ctx context.Context, geometry GeometryBackend) (Box, error) {
+	if err := ctx.Err(); err != nil {
+		return Box{}, err
+	}
+	if p == nil {
+		return Box{}, fmt.Errorf("invalid raster page")
+	}
+	if geometry == nil {
+		return Box{}, fmt.Errorf("raster bounds: %w", ErrBackendUnavailable)
+	}
+	var box Box
+	var groupClips []GeometryPath
+	activeGroupClips := 0
+	for index := 0; index < len(p.Commands); index++ {
+		if err := ctx.Err(); err != nil {
+			return Box{}, err
+		}
+		command := p.Commands[index]
+		if command.Group == RasterGroupBegin {
+			for _, segment := range command.Clip {
+				if segment.Verb > RasterClose {
+					return Box{}, fmt.Errorf("raster command %d bounds: unsupported raster clip verb %d", index, segment.Verb)
+				}
+			}
+			if command.GroupAlpha == 0 || command.Clip != nil && len(command.Clip) == 0 {
+				index = findRasterGroupEnd(p.Commands, index)
+				continue
+			}
+			var clip GeometryPath
+			if len(command.Clip) > 0 {
+				clip = geometryFromRaster(command.Clip)
+				activeGroupClips++
+			}
+			groupClips = append(groupClips, clip)
+			continue
+		}
+		if command.Group == RasterGroupEnd {
+			if n := len(groupClips); n > 0 {
+				if len(groupClips[n-1]) > 0 {
+					activeGroupClips--
+				}
+				groupClips = groupClips[:n-1]
+			}
+			continue
+		}
+		path, err := rasterCommandGeometry(geometry, command)
+		if err == nil && len(path) > 0 && activeGroupClips > 0 {
+			if command.Image == nil && command.Stroke == nil && command.EvenOdd && command.Clip == nil {
+				path, err = geometry.Normalize(path, true)
+			}
+			for _, clip := range groupClips {
+				if err != nil || len(path) == 0 {
+					break
+				}
+				if len(clip) == 0 {
+					continue
+				}
+				path, err = clipGeometry(geometry, path, &clip)
+			}
+		}
+		if err == nil {
+			var bounds Box
+			bounds, err = geometry.Bounds(path)
+			box = unionTextBox(box, bounds)
+		}
+		if err != nil {
+			return Box{}, fmt.Errorf("raster command %d bounds: %w", index, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Box{}, err
+	}
+	return box, nil
+}
+
+// PixelTransform 将页面毫米变换转换为像素变换，保留尺寸取整后的原点位置
+// 入参: m 局部到页面变换, height 目标像素高度
+// 返回: RasterMatrix 局部到像素变换
+func (p *RasterPage) PixelTransform(m RasterMatrix, height int) RasterMatrix {
+	scale := p.DPI / 25.4
+	for i := range m {
+		m[i] *= scale
+	}
+	m[5] += float64(height) - p.Height*scale
+	return m
+}
+
+// Apply 将局部点映射到目标坐标
+// 入参: p 局部点
+// 返回: RasterPoint 目标点
+func (m RasterMatrix) Apply(p RasterPoint) RasterPoint {
+	return RasterPoint{m[0]*p.X + m[2]*p.Y + m[4], m[1]*p.X + m[3]*p.Y + m[5]}
+}
+
+// Inverse 求有限逆矩阵，复用几何变换的溢出、下溢及相消处理
+// 返回: RasterMatrix 逆矩阵, error 无效矩阵
+func (m RasterMatrix) Inverse() (RasterMatrix, error) {
+	inverse, ok := MatrixFromValues([6]float64(m)).Invert()
+	if !ok {
+		return RasterMatrix{}, fmt.Errorf("invalid raster transform")
+	}
+	return RasterMatrix(inverse.Values()), nil
+}
+
+// At 采样局部坐标下的渐变，使用预乘颜色插值
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA 采样颜色
+func (g *RasterGradient) At(x, y float64) color.RGBA {
+	if g.Kind == RasterMesh {
+		return g.Mesh.At(x, y)
+	}
+	dx, dy := g.End.X-g.Start.X, g.End.Y-g.Start.Y
+	px, py := x-g.Start.X, y-g.Start.Y
+	t := 0.0
+	if g.Kind == RasterRadial {
+		dr := g.R1 - g.R0
+		a, b, c := dx*dx+dy*dy-dr*dr, -2*(px*dx+py*dy+g.R0*dr), px*px+py*py-g.R0*g.R0
+		if g.Spread == nil {
+			t = rasterRadialPosition(a, b, c, g.R0, dr)
+		} else if math.Hypot(dx, dy) < math.Abs(dr) {
+			d := b*b - 4*a*c
+			if a == 0 || !(d >= 0) {
+				return color.RGBA{}
+			}
+			t = (-b - math.Copysign(math.Sqrt(d), dr)) / (2 * a)
+		} else {
+			var ok bool
+			t, ok = rasterRadialDomain(a, b, c, g.R0, dr, g.Spread.Extend)
+			if !ok {
+				return color.RGBA{}
+			}
+		}
+	} else if length := dx*dx + dy*dy; length > 0 {
+		t = (px*dx + py*dy) / length
+	}
+	if spread := g.Spread; spread != nil {
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return color.RGBA{}
+		}
+		if t < 0 && spread.Extend&1 == 0 || t > 1 && spread.Extend&2 == 0 {
+			return color.RGBA{}
+		}
+		period := spread.Period
+		if period <= 0 {
+			period = 1
+		}
+		switch spread.MapType {
+		case "Repeat":
+			t = math.Mod(t, period)
+			if t < 0 {
+				t += period
+			}
+			t /= period
+		case "Reflect":
+			t = reflectShdPosition(math.Mod(t, 2*period) / period)
+		}
+	}
+	return g.colorAt(t)
+}
+
+// colorAt 插值有序颜色节点
+// 入参: t 渐变位置
+// 返回: color.RGBA 预乘颜色
+func (g *RasterGradient) colorAt(t float64) color.RGBA {
+	if math.IsNaN(t) {
+		return color.RGBA{}
+	}
+	if g.Sample != nil {
+		return g.Sample(t)
+	}
+	if len(g.Stops) == 0 {
+		return color.RGBA{}
+	}
+	if t <= g.Stops[0].Offset {
+		return g.Stops[0].Color
+	}
+	for i := 1; i < len(g.Stops); i++ {
+		before, after := g.Stops[i-1], g.Stops[i]
+		if t < after.Offset {
+			u := uint32((t-before.Offset)/(after.Offset-before.Offset)*65535 + 0.5)
+			blend := func(a, b uint8) uint8 { return uint8(((65535-u)*uint32(a)*257 + u*uint32(b)*257) >> 24) }
+			return color.RGBA{blend(before.Color.R, after.Color.R), blend(before.Color.G, after.Color.G), blend(before.Color.B, after.Color.B), blend(before.Color.A, after.Color.A)}
+		}
+	}
+	return g.Stops[len(g.Stops)-1].Color
+}
+
+// Render 绘制固定快照
+// 返回: image.Image 独立图像, error 绘制错误
+func (s *rasterScene) Render() (image.Image, error) {
+	return s.backend.Render(context.Background(), s.page)
+}
+
+// Render 绘制预编译矢量场景，返回独立图像
+// 返回: image.Image 独立图像, error 绘制错误
+func (s *gfxRasterScene) Render() (image.Image, error) {
+	return s.renderContext(context.Background())
+}
+
+// Update 按新页面重新编译矢量场景，失败时保留原场景不变
+// 入参: page 新的只读页面
+// 返回: error 编译错误
+func (s *gfxRasterScene) Update(page *RasterPage) error {
+	compiled, err := s.backend.compileGfxScene(context.Background(), page)
+	if err != nil {
+		return err
+	}
+	s.current.Store(compiled)
+	return nil
+}
+
+// renderContext 按取消Context将预编译矢量场景光栅化为独立RGBA图像
+// 入参: ctx 取消Context
+// 返回: image.Image 独立图像, error 绘制或取消错误
+func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cur := s.current.Load()
+	img := image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
+	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
+		ColorSpace: s.space,
+		Background: cur.background,
+		Workers:    renderTileWorkers(ctx),
+		GlyphCache: gfxgo.DefaultGlyphCache(),
+	}); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// renderPooledContext 按取消Context将预编译矢量场景光栅化至调用方持久化或池化RGBA画布，供编码后即时归还
+// 入参: ctx 取消Context, scratch 可选调用方独占持久画布指针
+// 返回: *image.RGBA 临时画布, func() 归还回调, error 绘制或取消错误
+func (s *gfxRasterScene) renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	cur := s.current.Load()
+	var img *image.RGBA
+	var release func()
+	if scratch != nil {
+		need := 4 * cur.w * cur.h
+		buf := *scratch
+		if buf == nil || cap(buf.Pix) < need {
+			buf = image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
+			if cap(buf.Pix) <= renderRGBAPoolLimit {
+				*scratch = buf
+			}
+		} else {
+			buf.Pix = buf.Pix[:need]
+			buf.Stride = 4 * cur.w
+			buf.Rect = image.Rect(0, 0, cur.w, cur.h)
+		}
+		img = buf
+		release = noopRenderRelease
+	} else {
+		img, release = acquireRenderRGBA(cur.w, cur.h)
+	}
+	bg := cur.background
+	if bg == nil {
+		bg = &gfxgo.Transparent
+	}
+	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
+		ColorSpace: s.space,
+		Background: bg,
+		Workers:    renderTileWorkers(ctx),
+		GlyphCache: gfxgo.DefaultGlyphCache(),
+	}); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return img, release, nil
+}
+
+// gfxSpace 转换为gfxgo光栅色彩空间：默认与Linear对应编码值直接混合（gfxgo.SRGB），SRGB对应线性光混合（gfxgo.LinearSRGB）
+// 返回: gfxgo.ColorSpace 目标色彩空间
+func (s RasterColorSpace) gfxSpace() gfxgo.ColorSpace {
+	switch s.kind {
+	case rasterColorSpaceSRGB:
+		return gfxgo.LinearSRGB()
+	case rasterColorSpaceGamma:
+		if finite(s.gamma) && s.gamma > 0 {
+			return gfxgo.GammaColorSpace(s.gamma)
+		}
+	}
+	return gfxgo.SRGB()
 }

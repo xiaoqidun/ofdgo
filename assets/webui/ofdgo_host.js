@@ -1,6 +1,12 @@
 import { setInputFiles } from "./ofdgo_util.js";
 
 const WRITE_CHUNK_BYTES = 4 * 1024 * 1024;
+const CANCEL_SLOT_COUNT = 256;
+const CANCELED_ID_TTL_MS = 60000;
+const SLOT_IDLE_TTL_MS = 45000;
+const SLOT_LINEAR_HARD_LIMIT = 1536 * 1024 * 1024;
+const TOTAL_LINEAR_HARD_LIMIT = 3072 * 1024 * 1024;
+const HEAP_EXCEED_STREAK_LIMIT = 3;
 const engineRuntimes = new Map();
 const utf8Decoder = new TextDecoder();
 const PAYLOAD_URL_FIELDS = [["textUrl", "text", false], ["annotationsUrl", "annotations", false], ["objectsUrl", "objects", true]];
@@ -15,6 +21,30 @@ const LOW_READ_OPERATIONS = new Set([
 	"ofdgoStructureObjects", "ofdgoStructureTargets", "ofdgoStructureXML",
 	"ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoPackageDocuments",
 	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoMatchFontFiles",
+]);
+const SLOT_AUX_READ_OPERATIONS = new Set(["ofdgoPageText", "ofdgoSearchPages"]);
+const SLOT_SYNC_OPERATIONS = new Set(["ofdgoConfigure", "ofdgoSetCompatibility"]);
+const RAW_CALL_OPERATIONS = new Set([
+	"ofdgoRenderPage", "ofdgoPageText", "ofdgoPagesText",
+	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoDocumentInfo", "ofdgoPageInfos",
+	"ofdgoResources", "ofdgoAnnotationInfos", "ofdgoOutlineLinks",
+	"ofdgoDocumentNavigation", "ofdgoStructureObjects", "ofdgoStructureXML",
+]);
+const PURE_JSON_OPERATIONS = new Set([
+	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDestinationView",
+	"ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoExportFormats",
+	"ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoInvoice", "ofdgoInvoices",
+	"ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks",
+	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageSettings",
+	"ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoRenderBackends",
+	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources",
+	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoStructureObjects", "ofdgoStructureTargets",
+	"ofdgoStructureXML",
+]);
+const HEAVY_READ_OPERATIONS = new Set([
+	"ofdgoRenderPage", "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages",
+	"ofdgoExportAttachment", "ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportVersion",
+	"ofdgoPrintPDF", "ofdgoPrintHTML", "ofdgoPrintSide", "ofdgoPrintSideImage",
 ]);
 const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDestinationView",
@@ -106,11 +136,74 @@ function unpackWASMMessage(message) {
 	}
 }
 
+function revokeResponseBlobImages(data) {
+	const images = data?.images;
+	if (!Array.isArray(images)) return;
+	for (let i = 0; i < images.length; i++) {
+		const url = images[i]?.url;
+		if (typeof url === "string" && url.startsWith("blob:")) {
+			try { URL.revokeObjectURL(url); } catch {}
+		}
+	}
+}
+
+function materializeSlotBlobImages(data) {
+	const images = data?.images;
+	if (!Array.isArray(images) || typeof URL?.createObjectURL !== "function") return;
+	for (let i = 0; i < images.length; i++) {
+		const img = images[i];
+		if (!img || img.url || !(img.blob instanceof Blob)) continue;
+		img.url = URL.createObjectURL(img.blob);
+		img.size = img.blob.size;
+		delete img.blob;
+	}
+}
+
+function fontIdentity(font) {
+	if (!font || typeof font !== "object") return { name: "", size: 0, checksum: "" };
+	const data = font.data;
+	const size = typeof font.size === "number" ? font.size : (data?.byteLength ?? data?.size ?? 0);
+	return {
+		name: String(font.name || ""),
+		size,
+		checksum: String(font.checksum || ""),
+	};
+}
+
+function sameFontList(a, b) {
+	if (!a || !b || a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] === b[i]) continue;
+		const fa = fontIdentity(a[i]), fb = fontIdentity(b[i]);
+		if (fa.name !== fb.name || fa.size !== fb.size || fa.checksum !== fb.checksum) return false;
+		if (!fa.checksum && a[i]?.data !== b[i]?.data) {
+			const da = a[i]?.data, db = b[i]?.data;
+			if (!da || !db) return false;
+			const sa = da.byteLength ?? da.size ?? -1, sb = db.byteLength ?? db.size ?? -1;
+			if (sa !== sb) return false;
+		}
+	}
+	return true;
+}
+
+function encodeKnownResourceArg(value, fallbackSet) {
+	if (typeof value === "string") return value;
+	if (Array.isArray(value)) return value.length ? value.join("\n") : "";
+	if (value == null && fallbackSet?.size) return [...fallbackSet].join("\n");
+	return "";
+}
+
 class BrowserScheduler {
 	constructor() {
-		this.budget = Math.max(256, Math.min(2048, (navigator.deviceMemory || 2) * 256)) * 1024 * 1024;
-		this.capacity = Math.max(1, Math.min((navigator.hardwareConcurrency || 2) - 1, Math.floor(this.budget / (128 << 20))));
-		this.limit = Math.min(this.capacity, Math.max(1, Math.floor(this.budget / (512 << 20))));
+		const cores = Math.max(1, navigator.hardwareConcurrency || 2);
+		const deviceGB = typeof navigator.deviceMemory === "number" && navigator.deviceMemory > 0
+			? navigator.deviceMemory
+			: (cores >= 4 ? 4 : 2);
+		this.budget = Math.max(256, Math.min(2048, deviceGB * 256)) * 1024 * 1024;
+		this.linearHardLimit = Math.min(TOTAL_LINEAR_HARD_LIMIT, Math.max(SLOT_LINEAR_HARD_LIMIT, deviceGB * 512 * 1024 * 1024));
+		this.capacity = Math.max(1, Math.min(Math.max(1, cores - 1), Math.floor(this.budget / (128 << 20))));
+		this.limit = Math.min(this.capacity, Math.max(1, Math.min(4, Math.floor(this.budget / (256 << 20)))));
+		this.heapOverCount = 0;
 		this.workers = new Set();
 		this.queue = [];
 		this.sequence = 0;
@@ -120,8 +213,12 @@ class BrowserScheduler {
 		return [...this.workers].reduce((total, worker) => total + Math.max(worker.memory, worker.reservation), 0);
 	}
 
-	active() {
-		return [...this.workers].reduce((total, worker) => total + new Set([...worker.operations.values()].map(data => data.engineID)).size, 0);
+	get linearMemory() {
+		return [...this.workers].reduce((total, worker) => total + (worker.linearMemory || 0), 0);
+	}
+
+	nearLinearHardLimit(extra = 0) {
+		return this.linearMemory + extra >= this.linearHardLimit;
 	}
 
 	owner(worker, data) {
@@ -144,14 +241,18 @@ class BrowserScheduler {
 
 	send(task) {
 		const {worker, data, transfer} = task;
-		worker.requests.set(requestKey(worker, data), performance.now());
-		worker.operations.set(requestKey(worker, data), data);
+		const key = requestKey(worker, data);
+		const cancelSlot = worker.allocateCancelSlot(key);
+		const payload = cancelSlot >= 0 ? {...data, cancelSlot} : data;
+		worker.requests.set(key, performance.now());
+		worker.operations.set(key, data);
 		try {
-			worker.worker.postMessage(data, transfer);
+			worker.worker.postMessage(payload, transfer);
 			return true;
 		} catch (error) {
-			worker.requests.delete(requestKey(worker, data));
-			worker.operations.delete(requestKey(worker, data));
+			worker.releaseCancelSlot(key);
+			worker.requests.delete(key);
+			worker.operations.delete(key);
 			worker.receive({data:{engineID:data.engineID, id:data.id, ok:false, error:error.message}});
 			return false;
 		}
@@ -159,6 +260,7 @@ class BrowserScheduler {
 
 	complete(worker, data) {
 		if (data.memory) worker.memory = data.memory;
+		if (data.linearMemory) worker.linearMemory = data.linearMemory;
 		if (data.id == null || data.type) return;
 		const key = requestKey(worker, data);
 		const started = worker.requests.get(key);
@@ -173,16 +275,25 @@ class BrowserScheduler {
 		}
 		worker.requests.delete(key);
 		worker.operations.delete(key);
-		if (this.memory > this.budget) this.limit = Math.max(1, this.limit - 1);
-		else if (started !== undefined && data.ok && elapsed > 100 && this.memory + Math.max(128 << 20, worker.memory) < this.budget) this.limit = Math.min(this.capacity, this.limit + 1);
+		const overHeap = this.memory > this.budget;
+		const overLinear = this.nearLinearHardLimit();
+		if (overHeap) this.heapOverCount++;
+		else this.heapOverCount = 0;
+		if (overLinear || this.heapOverCount >= HEAP_EXCEED_STREAK_LIMIT) {
+			this.limit = Math.max(1, this.limit - 1);
+			if (this.heapOverCount >= HEAP_EXCEED_STREAK_LIMIT) this.heapOverCount = HEAP_EXCEED_STREAK_LIMIT;
+		} else if (started !== undefined && data.ok && elapsed > 60 && this.memory + Math.max(64 << 20, worker.memory) < this.budget && !this.nearLinearHardLimit(128 << 20)) {
+			this.limit = Math.min(this.capacity, this.limit + 1);
+		}
 	}
 
 	drain() {
 		if (this.draining) return;
 		this.draining = true;
 		try {
-			if (this.queue.length) for (const worker of [...this.workers].sort((a,b) => b.memory-a.memory)) {
-				if (this.memory + (64 << 20) <= this.budget) break;
+			const shouldReclaim = this.queue.length && (this.nearLinearHardLimit(128 << 20) || this.heapOverCount >= HEAP_EXCEED_STREAK_LIMIT && this.memory + (64 << 20) > this.budget);
+			if (shouldReclaim) for (const worker of [...this.workers].sort((a,b) => b.memory-a.memory)) {
+				if (this.memory + (64 << 20) <= this.budget && !this.nearLinearHardLimit(128 << 20)) break;
 				if (!worker.requests.size) worker.reclaim?.();
 			}
 			const pending = [];
@@ -287,7 +398,7 @@ class BrowserScheduler {
 				group.hasUnblockedHighFg = groupHasUnblockedHighFg(group);
 				if (group.hasUnblockedHighFg) unblockedHighFgCount++;
 			}
-			const memoryBudgetExceeded = this.memory + (64 << 20) > this.budget;
+			const memoryBudgetExceeded = this.nearLinearHardLimit(128 << 20) || this.heapOverCount >= HEAP_EXCEED_STREAK_LIMIT && this.memory + (64 << 20) > this.budget;
 			const remaining = [];
 			this.queue = [];
 			try {
@@ -362,7 +473,10 @@ class BrowserScheduler {
 			for (const task of queued) worker.receive({data:{engineID, id:task.data.id, ok:false, canceled:true, error:"操作已取消"}});
 		}
 		for (const data of worker.operations.values()) {
-			if (data.engineID === engineID && data.name === "ofdgoLoadSource") worker.worker.postMessage({type:"cancel", engineID, id:data.id});
+			if (data.engineID === engineID && data.name === "ofdgoLoadSource") {
+				worker.markCanceled(requestKey(worker, data));
+				worker.worker.postMessage({type:"cancel", engineID, id:data.id});
+			}
 		}
 	}
 
@@ -386,20 +500,66 @@ class BrowserWorker {
 		this.batch = !options.primary && !options.page;
 		this.requests = new Map();
 		this.operations = new Map();
+		this.canceledIDs = new Map();
+		this.activeCancelSlots = new Map();
+		this.cancelBuffer = null;
+		this.cancelView = null;
+		this.freeCancelSlots = null;
 		this.foreground = !this.batch;
 		this.pagesPaused = false;
-		this.memory = 64 << 20;
+		this.memory = 32 << 20;
+		this.linearMemory = 64 << 20;
 		this.reservation = 0;
 		this.closed = false;
 		this.url = String(options.url || "./ofdgo_wasm.js");
 		preloadEngineModule();
 		this.worker = new Worker(this.url);
 		engineScheduler.workers.add(this);
+		if (globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function" && typeof Atomics === "object") {
+			try {
+				this.cancelBuffer = new SharedArrayBuffer(CANCEL_SLOT_COUNT * 4);
+				this.cancelView = new Int32Array(this.cancelBuffer);
+				this.freeCancelSlots = [];
+				for (let i = CANCEL_SLOT_COUNT - 1; i >= 0; i--) this.freeCancelSlots.push(i);
+				this.worker.postMessage({ type: "cancel-buffer", buffer: this.cancelBuffer });
+			} catch {
+				this.cancelBuffer = null;
+				this.cancelView = null;
+				this.freeCancelSlots = null;
+			}
+		}
 		this.worker.onmessage = event => {
-			if (this.closed || event.data.type === "module") return;
-			if (!event.data.type) unpackWASMMessage(event.data);
-			engineScheduler.complete(this, event.data);
-			if (event.data.type === "exit" && (!this.shared || !event.data.engineID)) this.terminate();
+			const msg = event.data;
+			if (this.closed || msg.type === "module") return;
+			if (!msg.type && msg.id != null) {
+				const key = requestKey(this, msg);
+				this.releaseCancelSlot(key);
+				if (this.canceledIDs.delete(key)) {
+					revokeResponseBlobImages(msg.data);
+					const dropped = {
+						engineID: msg.engineID,
+						id: msg.id,
+						ok: false,
+						canceled: true,
+						error: "操作已取消",
+						memory: msg.memory,
+						linearMemory: msg.linearMemory,
+					};
+					engineScheduler.complete(this, dropped);
+					try { this.receive({ data: dropped }); }
+					finally { engineScheduler.drain(); }
+					return;
+				}
+				unpackWASMMessage(msg);
+			} else if (msg.type === "font" && msg.id != null) {
+				const key = requestKey(this, msg);
+				if (this.canceledIDs.has(key)) {
+					try { this.worker.postMessage({ type: "font", engineID: msg.engineID, request: msg.request, aborted: true }); } catch {}
+					return;
+				}
+			}
+			engineScheduler.complete(this, msg);
+			if (msg.type === "exit" && (!this.shared || !msg.engineID)) this.terminate();
 			try { this.receive(event); }
 			finally { engineScheduler.drain(); }
 		};
@@ -410,7 +570,38 @@ class BrowserWorker {
 			event.stopImmediatePropagation();
 			preloadEngineModule().then(module => { if (!this.closed) this.worker.postMessage({ type:"module", module }); }, error => { if (!this.closed) this.worker.postMessage({ type:"module", error:error.message }); });
 		});
-		if (!this.shared) this.worker.postMessage({type:"open", engineID:this.engineID});
+		if (!this.shared) this.worker.postMessage({type:"open", engineID:this.engineID, transient:!!options.page});
+	}
+
+	allocateCancelSlot(key) {
+		if (!this.freeCancelSlots?.length) return -1;
+		const slot = this.freeCancelSlots.pop();
+		Atomics.store(this.cancelView, slot, 0);
+		this.activeCancelSlots.set(key, slot);
+		return slot;
+	}
+
+	signalCancelSlot(key) {
+		const slot = this.activeCancelSlots.get(key);
+		if (slot !== undefined && this.cancelView) Atomics.store(this.cancelView, slot, 1);
+	}
+
+	releaseCancelSlot(key) {
+		const slot = this.activeCancelSlots.get(key);
+		if (slot === undefined) return;
+		this.activeCancelSlots.delete(key);
+		this.freeCancelSlots?.push(slot);
+	}
+
+	markCanceled(key) {
+		const now = performance.now();
+		if (this.canceledIDs.size > 64) {
+			for (const [entryKey, ts] of this.canceledIDs) {
+				if (now - ts > CANCELED_ID_TTL_MS) this.canceledIDs.delete(entryKey);
+			}
+		}
+		this.canceledIDs.set(key, now);
+		this.signalCancelSlot(key);
 	}
 
 	receive(event) {
@@ -422,9 +613,18 @@ class BrowserWorker {
 		}
 		if (event.data.type === "closed") {
 			if (!this.closingSessions.delete(event.data.engineID)) return;
+			const prefix = `${event.data.engineID}:`;
 			for (const [key, data] of this.operations) if (data.engineID === event.data.engineID) {
+				this.releaseCancelSlot(key);
+				this.canceledIDs.delete(key);
 				this.requests.delete(key);
 				this.operations.delete(key);
+			}
+			for (const key of [...this.activeCancelSlots.keys()]) {
+				if (typeof key === "string" && key.startsWith(prefix)) this.releaseCancelSlot(key);
+			}
+			for (const key of [...this.canceledIDs.keys()]) {
+				if (typeof key === "string" && key.startsWith(prefix)) this.canceledIDs.delete(key);
 			}
 			if (!this.sessions.size && !this.closingSessions.size) this.terminate();
 			return;
@@ -445,7 +645,10 @@ class BrowserWorker {
 		if (this.closed) throw new DOMException("引擎已关闭", "AbortError");
 		if (!this.shared) data = {...data, engineID:this.engineID};
 		if (data.type) {
-			if (data.type === "cancel" && engineScheduler.cancel(this, data)) return;
+			if (data.type === "cancel") {
+				if (engineScheduler.cancel(this, data)) return;
+				this.markCanceled(requestKey(this, data));
+			}
 			this.worker.postMessage(data, transfer);
 		} else engineScheduler.submit(this, data, transfer);
 	}
@@ -466,6 +669,8 @@ class BrowserWorker {
 		this.closed = true;
 		if (engineRuntimes.get(this.url) === this) engineRuntimes.delete(this.url);
 		this.closingSessions.clear();
+		this.canceledIDs.clear();
+		this.activeCancelSlots.clear();
 		this.worker.terminate();
 		engineScheduler.remove(this);
 	}
@@ -536,9 +741,17 @@ class BrowserEngine {
 			const data = event.data;
 			if (data.memory) this.memory = data.memory;
 			if (this.source) this.parallelism = engineScheduler.limit;
-			const rendered = data.id != null && !data.type && this.requests.delete(data.id);
+			if (data.ok && data.data && typeof data.data === "object") {
+				if (typeof data.data.pageCount === "number" && data.data.pageCount > 0) {
+					this.docPageCount = data.data.pageCount;
+					if (this.source) this.scheduleWarmupSlot();
+				}
+				this.recordDeliveredResources(data.data);
+			}
+			const finished = data.id != null && !data.type;
+			if (finished) this.requests.delete(data.id);
 			this.onmessage?.(event);
-			if (rendered && data.ok) this.dispatchPages();
+			if (finished) this.dispatchPages();
 		};
 		this.primary.onerror = event => this.onerror?.(event);
 		this.primary.onmessageerror = event => this.onmessageerror?.(event);
@@ -546,11 +759,16 @@ class BrowserEngine {
 		this.fontRequests = new Map();
 		this.primaryPages = new Set();
 		this.slots = new Set();
+		this.sessionKnownFonts = new Set();
+		this.sessionKnownImages = new Set();
 		this.sequence = 0;
 		this.revision = 0;
 		this.memory = 0;
-		this.parallelism = 1;
+		this.parallelism = engineScheduler.limit;
 		this.budget = engineScheduler.budget;
+		this.docPageCount = 0;
+		this.warmupHandle = null;
+		this.warmupIsIdle = false;
 		this.closed = false;
 		this.source = null;
 		this.pageSource = null;
@@ -558,18 +776,167 @@ class BrowserEngine {
 		this.pagesPaused = false;
 	}
 
+	recordDeliveredResources(data) {
+		if (!data || typeof data !== "object") return;
+		const fonts = data.fonts;
+		if (Array.isArray(fonts)) {
+			for (let i = 0; i < fonts.length; i++) {
+				const name = fonts[i]?.name;
+				if (name) this.sessionKnownFonts.add(name);
+			}
+		}
+		const images = data.images;
+		if (Array.isArray(images)) {
+			for (let i = 0; i < images.length; i++) {
+				const name = images[i]?.name;
+				if (name) this.sessionKnownImages.add(name);
+			}
+		}
+	}
+
+	evictResources(names) {
+		if (!names) return;
+		if (typeof names === "string") {
+			this.sessionKnownFonts.delete(names);
+			this.sessionKnownImages.delete(names);
+			return;
+		}
+		if (typeof names[Symbol.iterator] === "function") {
+			for (const name of names) {
+				this.sessionKnownFonts.delete(name);
+				this.sessionKnownImages.delete(name);
+			}
+			return;
+		}
+		if (Array.isArray(names.fonts)) {
+			for (let i = 0; i < names.fonts.length; i++) this.sessionKnownFonts.delete(names.fonts[i]);
+		}
+		if (Array.isArray(names.images)) {
+			for (let i = 0; i < names.images.length; i++) this.sessionKnownImages.delete(names.images[i]);
+		}
+	}
+
+	packRenderData(data) {
+		if (data.name !== "ofdgoRenderPage" || !Array.isArray(data.args)) return data;
+		const nextArgs = data.args.slice();
+		if (nextArgs.length > 4) nextArgs[4] = encodeKnownResourceArg(nextArgs[4], this.sessionKnownFonts);
+		if (nextArgs.length > 5) nextArgs[5] = encodeKnownResourceArg(nextArgs[5], this.sessionKnownImages);
+		return {...data, args: nextArgs};
+	}
+
+	cancelWarmupSlot() {
+		if (this.warmupHandle == null) return;
+		if (this.warmupIsIdle && typeof cancelIdleCallback === "function") cancelIdleCallback(this.warmupHandle);
+		else clearTimeout(this.warmupHandle);
+		this.warmupHandle = null;
+		this.warmupIsIdle = false;
+	}
+
+	scheduleWarmupSlot() {
+		if (this.closed || !this.source || !this.foreground || this.pagesPaused) return;
+		if (this.docPageCount < 4 || this.slots.size > 0 || this.parallelism <= 1 || this.warmupHandle != null) return;
+		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return;
+		const run = () => {
+			this.warmupHandle = null;
+			this.warmupIsIdle = false;
+			if (this.closed || !this.source || !this.foreground || this.pagesPaused || this.slots.size > 0 || this.parallelism <= 1) return;
+			if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return;
+			this.createSlot(this.source);
+		};
+		if (typeof requestIdleCallback === "function") {
+			this.warmupIsIdle = true;
+			this.warmupHandle = requestIdleCallback(run, { timeout: 300 });
+		} else {
+			this.warmupIsIdle = false;
+			this.warmupHandle = setTimeout(run, 120);
+		}
+	}
+
+	clearSlotIdle(slot) {
+		if (!slot?.idleTimer) return;
+		clearTimeout(slot.idleTimer);
+		slot.idleTimer = 0;
+	}
+
+	scheduleSlotIdle(slot) {
+		if (!slot || slot.busy || !this.slots.has(slot)) return;
+		this.clearSlotIdle(slot);
+		slot.idleTimer = setTimeout(() => {
+			slot.idleTimer = 0;
+			if (!slot.busy && this.slots.has(slot)) this.closeSlot(slot);
+		}, SLOT_IDLE_TTL_MS);
+	}
+
+	broadcastSlotConfig(name, args) {
+		this.revision++;
+		this.primaryPages.clear();
+		this.sessionKnownFonts.clear();
+		this.sessionKnownImages.clear();
+		if (this.pageSource) {
+			if (name === "ofdgoSetCompatibility") {
+				const compat = args?.[0] ? {...args[0]} : null;
+				this.pageSource.compatibility = compat;
+				if (this.source) this.source.compatibility = compat;
+			} else if (name === "ofdgoConfigure") {
+				const fonts = (args?.[0] || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data, size:font.size ?? font.data?.byteLength ?? font.data?.size ?? 0, checksum:font.checksum || ""} : font);
+				this.pageSource.fonts = fonts;
+				this.pageSource.annotations = args?.[1];
+				if (this.source) {
+					this.source.fonts = fonts;
+					this.source.annotations = args?.[1];
+				}
+			}
+		}
+		for (const slot of [...this.slots]) {
+			if (slot.active) this.cancelSlot(slot, slot.active.requestID);
+			this.clearSlotIdle(slot);
+			slot.pages.clear();
+			slot.readyDone = false;
+			const previous = slot.ready;
+			slot.ready = previous.catch(() => {}).then(async () => {
+				if (!this.slots.has(slot)) return;
+				await this.callSlot(slot, name, args);
+				if (this.slots.has(slot)) {
+					slot.readyDone = true;
+					if (!slot.busy) this.scheduleSlotIdle(slot);
+					this.dispatchPages();
+				}
+			}).catch(error => {
+				if (this.slots.has(slot)) this.closeSlot(slot, error);
+				throw error;
+			});
+			slot.ready.catch(() => {});
+		}
+	}
+
 	configurePages(source) {
 		const current = this.pageSource;
-		const fonts = (source?.fonts || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data} : font);
+		const fonts = (source?.fonts || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data, size:font.size ?? font.data?.byteLength ?? font.data?.size ?? 0, checksum:font.checksum || ""} : font);
 		const sameNames = JSON.stringify(source?.fontNames || []) === JSON.stringify(current?.fontNames || []);
 		const sameCompatibility = JSON.stringify(source?.compatibility || null) === JSON.stringify(current?.compatibility || null);
-		const sameFonts = current && fonts.length === current.fonts.length && fonts.every((font, index) => font === current.fonts[index] || font?.data !== undefined && font.name === current.fonts[index]?.name && font.data === current.fonts[index]?.data);
-		if (source && current && source.file === current.file && !!source.external === !!current.external && (source.document || 0) === current.document && (source.version || "") === current.version && source.annotations === current.annotations && source.revision === current.revision && sameFonts && sameNames && sameCompatibility) return;
+		const sameFonts = current ? sameFontList(fonts, current.fonts) : false;
+		const sameBase = Boolean(source && current && source.file === current.file && !!source.external === !!current.external && (source.document || 0) === current.document && (source.version || "") === current.version && source.revision === current.revision && sameNames);
+		if (sameBase && source.annotations === current.annotations && sameFonts && sameCompatibility) {
+			if (typeof source.pageCount === "number" && source.pageCount > 0) this.docPageCount = source.pageCount;
+			this.scheduleWarmupSlot();
+			return;
+		}
+		if (sameBase && this.slots.size > 0 && !this.closed) {
+			if (typeof source.pageCount === "number" && source.pageCount > 0) this.docPageCount = source.pageCount;
+			if (!sameCompatibility) this.broadcastSlotConfig("ofdgoSetCompatibility", [source.compatibility ? {...source.compatibility} : null]);
+			if (!sameFonts || source.annotations !== current.annotations) this.broadcastSlotConfig("ofdgoConfigure", [fonts, source.annotations]);
+			this.pageSource = {...source, fonts, document:source.document || 0, version:source.version || "", compatibility:source.compatibility ? {...source.compatibility} : null};
+			this.source = {...this.pageSource, file: source.file instanceof Blob ? source.file : new Blob([source.file])};
+			this.parallelism = engineScheduler.limit;
+			return;
+		}
 		this.invalidatePages();
 		if (!source || this.closed) return;
+		if (typeof source.pageCount === "number" && source.pageCount > 0) this.docPageCount = source.pageCount;
 		this.pageSource = {...source, fonts, document:source.document || 0, version:source.version || "", compatibility:source.compatibility ? {...source.compatibility} : null};
-		this.source = {...source, file: source.file instanceof Blob ? source.file : new Blob([source.file])};
+		this.source = {...this.pageSource, file: source.file instanceof Blob ? source.file : new Blob([source.file])};
 		this.parallelism = engineScheduler.limit;
+		this.scheduleWarmupSlot();
 	}
 
 	setSource(file) {
@@ -585,6 +952,7 @@ class BrowserEngine {
 		this.primary.setForeground(this.foreground);
 		for (const slot of this.slots) slot.worker.setForeground(this.foreground);
 		this.pausePages(!this.foreground);
+		if (this.foreground) this.scheduleWarmupSlot();
 	}
 
 	pausePages(paused = true) {
@@ -594,19 +962,23 @@ class BrowserEngine {
 	}
 
 	invalidatePages() {
+		this.cancelWarmupSlot();
 		this.revision++;
 		this.primaryPages.clear();
+		this.sessionKnownFonts.clear();
+		this.sessionKnownImages.clear();
 		this.source = null;
 		this.pageSource = null;
-		this.parallelism = 1;
+		this.parallelism = engineScheduler.limit;
 		this.startupTime = 0;
 		this.primary.pageTime = 0;
 		this.primary.pageCount = 0;
-		for (const slot of this.slots) this.closeSlot(slot);
+		for (const slot of [...this.slots]) this.closeSlot(slot);
 	}
 
 	closeSlot(slot, error = new DOMException("页面加载已取消", "AbortError")) {
 		if (!this.slots.delete(slot)) return;
+		this.clearSlotIdle(slot);
 		if (slot.active) {
 			clearTimeout(slot.active.timer);
 			slot.active.timer = 0;
@@ -640,7 +1012,7 @@ class BrowserEngine {
 		const worker = createEngineWorker({page:true, url:this.workerURL});
 		worker.setForeground(this.foreground);
 		worker.pausePages(this.pagesPaused);
-		const slot = {worker, pending: new Map(), busy: false, active: null, memory: Math.max(128 << 20, this.memory), pages:new Set(), lastPage:0};
+		const slot = {worker, pending: new Map(), busy: false, readyDone: false, idleTimer: 0, active: null, memory: Math.max(64 << 20, this.memory), pages:new Set(), lastPage:0};
 		worker.reservation = slot.memory;
 		worker.reclaim = () => { if (!slot.busy) this.closeSlot(slot); };
 		const ready = new Promise((resolve, reject) => {
@@ -681,7 +1053,16 @@ class BrowserEngine {
 			}
 			if ((source.document || 0) !== (opened.data.documentIndex || 0)) opened = await this.callSlot(slot, "ofdgoSelectDocument", [source.document]);
 			if ((source.version || "") !== (opened.data.documentVersion || "")) await this.callSlot(slot, "ofdgoSelectVersion", [source.version || ""]);
-			if (this.slots.has(slot)) this.startupTime = performance.now() - started;
+			if (this.slots.has(slot)) {
+				this.startupTime = performance.now() - started;
+				slot.worker.reservation = 0;
+				slot.readyDone = true;
+				if (!slot.busy) this.scheduleSlotIdle(slot);
+				this.dispatchPages();
+			}
+		}).catch(error => {
+			if (this.slots.has(slot)) this.closeSlot(slot, error);
+			throw error;
 		});
 		slot.ready.catch(() => {});
 		return slot;
@@ -698,21 +1079,62 @@ class BrowserEngine {
 		});
 	}
 
-	pageSlot(data) {
-		if (this.primaryPages.has(data.args[0])) return null;
-		const preferred = [...this.slots].find(slot => !slot.busy && slot.pages.has(data.args[0]));
-		const pending = [...this.requests.values()].filter(slot => slot === null).length - Number(this.requests.has(data.id));
-		if (!preferred && pending <= 0) return null;
-		let slot = preferred || [...this.slots].filter(slot => !slot.busy).sort((a,b) => Math.abs(a.lastPage-data.args[0])-Math.abs(b.lastPage-data.args[0]))[0];
+	primaryBusyCount(excludeId = null) {
+		let count = 0;
+		const runtime = this.primary.runtime;
+		if (runtime) {
+			for (const op of runtime.operations.values()) {
+				if (op.engineID === this.engineID && op.id === excludeId) continue;
+				count++;
+			}
+			for (let i = 0; i < engineScheduler.queue.length; i++) {
+				const task = engineScheduler.queue[i];
+				if (task.worker !== runtime) continue;
+				if (task.data.engineID === this.engineID && task.data.id === excludeId) continue;
+				count++;
+			}
+		}
+		return count;
+	}
+
+	findReadySlot(pageIndex = null) {
+		if (pageIndex != null) {
+			const preferred = [...this.slots].find(slot => slot.readyDone && !slot.busy && slot.pages.has(pageIndex));
+			if (preferred) return preferred;
+			return [...this.slots]
+				.filter(slot => slot.readyDone && !slot.busy)
+				.sort((a, b) => Math.abs(a.lastPage - pageIndex) - Math.abs(b.lastPage - pageIndex))[0] || null;
+		}
+		return [...this.slots].find(slot => slot.readyDone && !slot.busy) || null;
+	}
+
+	shouldSpawnSlot(data, busyCount) {
+		if (!this.source || !this.foreground || this.pagesPaused) return false;
+		if (this.slots.size >= Math.max(0, this.parallelism - 1)) return false;
+		for (const slot of this.slots) {
+			if (!slot.readyDone) return false;
+		}
+		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return false;
 		const avgPageTime = this.primary.pageTime || 0;
 		const threshold = this.startupTime ? Math.min(350, Math.max(60, this.startupTime * 0.5)) : Math.min(240, Math.max(40, (this.primary.openTime || 120) * 0.25));
 		const prio = operationPriority(data);
-		const worthwhile = avgPageTime * Math.max(pending, 1) >= threshold
-			|| prio <= 3 && pending >= 1 && (avgPageTime >= 25 || (this.primary.pageCount || 0) >= 2 && avgPageTime >= 15)
-			|| pending >= 2 && avgPageTime >= 15;
-		if (!slot && worthwhile && this.foreground && !this.pagesPaused && this.slots.size < this.parallelism - 1
-			&& engineScheduler.memory + Math.max(128 << 20, this.memory) <= this.budget) slot = this.createSlot(this.source);
-		return slot;
+		return busyCount >= 1 && (
+			avgPageTime * Math.max(busyCount, 1) >= threshold
+			|| prio <= 3 && (avgPageTime >= 20 || (this.primary.pageCount || 0) >= 2 && avgPageTime >= 12 || busyCount >= 2)
+			|| busyCount >= 2 && (avgPageTime >= 12 || this.docPageCount >= 4)
+		);
+	}
+
+	pageSlot(data) {
+		if (this.primaryPages.has(data.args[0])) return null;
+		const busyCount = this.primaryBusyCount(data.id);
+		const preferred = [...this.slots].find(slot => slot.readyDone && !slot.busy && slot.pages.has(data.args[0]));
+		if (preferred) return preferred;
+		if (busyCount <= 0) return null;
+		const readySlot = this.findReadySlot(data.args[0]);
+		if (readySlot) return readySlot;
+		if (this.shouldSpawnSlot(data, busyCount)) this.createSlot(this.source);
+		return null;
 	}
 
 	dispatchPages() {
@@ -723,13 +1145,15 @@ class BrowserEngine {
 			const queued = engineScheduler.queue
 				.filter(task => task.worker === this.primary.runtime && task.data.engineID === this.engineID)
 				.sort((a, b) => a.order - b.order);
-			const candidates = [];
+			const renderCandidates = [];
+			const auxCandidates = [];
 			for (const task of queued) {
 				if (!READ_ONLY_OPERATIONS.has(task.data.name)) break;
-				if (task.data.name === "ofdgoRenderPage") candidates.push(task);
+				if (task.data.name === "ofdgoRenderPage") renderCandidates.push(task);
+				else if (SLOT_AUX_READ_OPERATIONS.has(task.data.name)) auxCandidates.push(task);
 			}
-			candidates.sort((a, b) => engineScheduler.priority(a) - engineScheduler.priority(b) || a.order - b.order);
-			for (const task of candidates) {
+			renderCandidates.sort((a, b) => engineScheduler.priority(a) - engineScheduler.priority(b) || a.order - b.order);
+			for (const task of renderCandidates) {
 				if (this.requests.get(task.data.id) !== null) continue;
 				if (this.primaryPages.has(task.data.args[0])) continue;
 				let slot;
@@ -739,6 +1163,20 @@ class BrowserEngine {
 				if (index >= 0) engineScheduler.queue.splice(index, 1);
 				this.primary.requests.delete(task.data.id);
 				this.renderSlot(slot, task.data, task.transfer);
+			}
+			const remainingRender = renderCandidates.some(task => engineScheduler.queue.includes(task));
+			if (!remainingRender && auxCandidates.length) {
+				auxCandidates.sort((a, b) => engineScheduler.priority(a) - engineScheduler.priority(b) || a.order - b.order);
+				for (const task of auxCandidates) {
+					if (this.requests.get(task.data.id) !== null) continue;
+					if (this.primaryBusyCount(task.data.id) <= 0) break;
+					const slot = this.findReadySlot(task.data.name === "ofdgoPageText" ? task.data.args?.[0] : null);
+					if (!slot) break;
+					const index = engineScheduler.queue.indexOf(task);
+					if (index >= 0) engineScheduler.queue.splice(index, 1);
+					this.primary.requests.delete(task.data.id);
+					this.renderSlot(slot, task.data, task.transfer);
+				}
 			}
 		} finally { engineScheduler.draining = draining; }
 	}
@@ -764,25 +1202,52 @@ class BrowserEngine {
 			return;
 		}
 		if (!data.type && !READ_ONLY_OPERATIONS.has(data.name)) {
-			if (replacesSourceSession(data.name, data.args)) engineScheduler.cancelSource(this.primary.runtime, this.engineID);
-			this.invalidatePages();
+			if (replacesSourceSession(data.name, data.args)) {
+				engineScheduler.cancelSource(this.primary.runtime, this.engineID);
+				this.docPageCount = 0;
+			}
+			if (SLOT_SYNC_OPERATIONS.has(data.name) && this.slots.size > 0) {
+				this.broadcastSlotConfig(data.name, data.args);
+			} else {
+				this.invalidatePages();
+			}
 		}
-		const slot = data.name === "ofdgoRenderPage" && this.source ? this.pageSlot(data) : null;
-		if (!slot) {
-			if (data.name === "ofdgoRenderPage") this.requests.set(data.id, null);
-			this.primary.postMessage(data, transfer);
+		const outbound = data.name === "ofdgoRenderPage" ? this.packRenderData(data) : data;
+		if (outbound.name === "ofdgoRenderPage" && this.source) {
+			const slot = this.pageSlot(outbound);
+			if (slot) {
+				this.renderSlot(slot, outbound, transfer);
+				return;
+			}
+			this.requests.set(outbound.id, null);
+			this.primary.postMessage(outbound, transfer);
 			return;
 		}
-		this.renderSlot(slot, data, transfer);
+		if (SLOT_AUX_READ_OPERATIONS.has(outbound.name) && this.source) {
+			const hasPendingRender = engineScheduler.queue.some(task => task.worker === this.primary.runtime && task.data.engineID === this.engineID && task.data.name === "ofdgoRenderPage");
+			if (!hasPendingRender && this.primaryBusyCount(outbound.id) > 0) {
+				const slot = this.findReadySlot(outbound.name === "ofdgoPageText" ? outbound.args?.[0] : null);
+				if (slot) {
+					this.renderSlot(slot, outbound, transfer);
+					return;
+				}
+			}
+			this.requests.set(outbound.id, null);
+			this.primary.postMessage(outbound, transfer);
+			return;
+		}
+		this.primary.postMessage(outbound, transfer);
 	}
 
 	renderSlot(slot, data, transfer) {
+		this.clearSlotIdle(slot);
 		slot.busy = true;
 		slot.requestID = data.id;
 		const active = {requestID:data.id, callID:null, canceled:false, timer:0, rejectReady:null};
 		slot.active = active;
 		this.requests.set(data.id, slot);
 		const revision = this.revision;
+		const isRender = data.name === "ofdgoRenderPage";
 		let fallback = false;
 		const ready = new Promise((resolve, reject) => {
 			active.rejectReady = reject;
@@ -795,19 +1260,27 @@ class BrowserEngine {
 				active.callID = id;
 			});
 		}).then(result => {
-			if (active.canceled || revision !== this.revision) throw new DOMException("页面加载已取消", "AbortError");
-			const annotations = typeof result.data.annotations === "string" ? (JSON.parse(result.data.annotations || "null") || []) : (result.data.annotations || []);
-			if (this.source.external && (annotations.length || result.data.links?.length)) {
-				this.primaryPages.add(data.args[0]);
-				this.requests.set(data.id, this.primary);
-				fallback = true;
-				this.primary.postMessage(data, transfer);
-				return;
+			if (active.canceled || revision !== this.revision) {
+				revokeResponseBlobImages(result?.data);
+				throw new DOMException("页面加载已取消", "AbortError");
 			}
-			slot.lastPage = data.args[0];
-			slot.pages.delete(slot.lastPage);
-			slot.pages.add(slot.lastPage);
-			if (slot.pages.size > 16) slot.pages.delete(slot.pages.values().next().value);
+			if (isRender) {
+				const annotations = typeof result.data.annotations === "string" ? (JSON.parse(result.data.annotations || "null") || []) : (result.data.annotations || []);
+				if (this.source?.external && (annotations.length || result.data.links?.length)) {
+					revokeResponseBlobImages(result?.data);
+					this.primaryPages.add(data.args[0]);
+					this.requests.set(data.id, this.primary);
+					fallback = true;
+					this.primary.postMessage(data, transfer);
+					return;
+				}
+				materializeSlotBlobImages(result.data);
+				this.recordDeliveredResources(result.data);
+				slot.lastPage = data.args[0];
+				slot.pages.delete(slot.lastPage);
+				slot.pages.add(slot.lastPage);
+				if (slot.pages.size > 16) slot.pages.delete(slot.pages.values().next().value);
+			}
 			if (!this.closed) this.onmessage?.({data: {...result, engineID:this.engineID, id: data.id}});
 		}).catch(error => {
 			if (!this.closed && revision === this.revision && !active.canceled && error.name !== "AbortError") {
@@ -828,8 +1301,12 @@ class BrowserEngine {
 			}
 			if (!fallback) this.requests.delete(data.id);
 			slot.worker.reservation = 0;
-			const memory = engineScheduler.memory;
-			if (memory > this.budget) { this.closeSlot(slot); this.parallelism = Math.max(1, this.slots.size + 1); }
+			if (engineScheduler.nearLinearHardLimit() || engineScheduler.heapOverCount >= HEAP_EXCEED_STREAK_LIMIT && engineScheduler.memory > this.budget) {
+				this.closeSlot(slot);
+				this.parallelism = Math.max(1, this.slots.size + 1);
+			} else if (this.slots.has(slot) && !slot.busy) {
+				this.scheduleSlotIdle(slot);
+			}
 			this.dispatchPages();
 			engineScheduler.drain();
 		});
@@ -933,6 +1410,7 @@ class NativeHost {
 		this.reading = 0;
 		this.readSeq = 0;
 		this.readQueue = [];
+		this.rawCallUnsupported = false;
 		this.launching = Promise.resolve();
 		this.resources = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(entry => {
 			this.call("release", entry).catch(() => {});
@@ -968,6 +1446,50 @@ class NativeHost {
 		const result = await this.bridge.call(`ofdgo.host.${name}`, value, { signal });
 		if (name === "release") return result;
 		return this.unpackNativePayload(result, signal);
+	}
+
+	async callRaw(name, value, signal) {
+		const response = await this.bridge.callRaw(`ofdgo.host.${name}`, value, { signal });
+		const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
+		if (contentType.includes("application/octet-stream")) {
+			const buf = await response.arrayBuffer();
+			if (buf.byteLength < 4) {
+				signal?.throwIfAborted();
+				throw new Error("响应帧格式无效");
+			}
+			const metaLen = new DataView(buf).getUint32(0, true);
+			if (4 + metaLen > buf.byteLength) {
+				signal?.throwIfAborted();
+				throw new Error("响应帧长度越界");
+			}
+			const meta = JSON.parse(utf8Decoder.decode(new Uint8Array(buf, 4, metaLen)));
+			if (signal?.aborted) {
+				await this.release(meta, { temporaryOnly: true }).catch(() => {});
+				signal.throwIfAborted();
+			}
+			if (meta?.ok && meta.data && typeof meta.data === "object") {
+				meta.data.svg = utf8Decoder.decode(new Uint8Array(buf, 4 + metaLen));
+			}
+			return meta;
+		}
+		if (contentType.includes("application/json")) {
+			const parsed = await response.json();
+			if (signal?.aborted) {
+				await this.release(parsed, { temporaryOnly: true }).catch(() => {});
+				signal.throwIfAborted();
+			}
+			return parsed;
+		}
+		const text = await response.text();
+		if (signal?.aborted) {
+			if (text) {
+				try {
+					await this.release(JSON.parse(text), { temporaryOnly: true }).catch(() => {});
+				} catch {}
+			}
+			signal.throwIfAborted();
+		}
+		return text ? JSON.parse(text) : null;
 	}
 
 	async readResource(file, signal, priority = 3) {
@@ -1028,9 +1550,9 @@ class NativeHost {
 			target[valueField] = parseJSON ? (text ? JSON.parse(text) : []) : text;
 			delete target[urlField];
 		} catch (error) {
-			if (!consumed && target[urlField] === url) {
+			if (target[urlField] === url) {
 				delete target[urlField];
-				this.call("release", {payloadUrl:url}).catch(() => {});
+				if (!consumed) this.call("release", {payloadUrl:url}).catch(() => {});
 			}
 			throw error;
 		}
@@ -1069,7 +1591,7 @@ class NativeHost {
 				target.textDeferred = true;
 			}
 		};
-		if (value.hasNativeFile === false) {
+		if (value.hasNativeFile === false || options?.pureJSON && value.hasNativeFile !== true) {
 			if (deferPayloads) {
 				markDeferredPayloads(value);
 				if (value.data && typeof value.data === "object") markDeferredPayloads(value.data);
@@ -1254,6 +1776,12 @@ class NativeHost {
 			if (closed) return Promise.reject(new DOMException("会话已关闭", "AbortError"));
 			if (data.preload && worker.pagesPaused) return Promise.reject(new DOMException("预加载已暂停", "AbortError"));
 			if (controller.signal.aborted) return Promise.reject(controller.signal.reason || new DOMException("操作已取消", "AbortError"));
+			const baseLimit = Math.max(2, host.parallelism + 2);
+			const limit = priority <= 2 || epoch < writeEpoch ? baseLimit + 2 : baseLimit;
+			if (!readQueue.length && activeReads < limit) {
+				activeReads++;
+				return Promise.resolve();
+			}
 			return new Promise((resolve, reject) => {
 				const entry = {
 					id: data.id,
@@ -1304,6 +1832,7 @@ class NativeHost {
 			onerror:null,
 			get closed() { return closed; },
 			configurePages() {},
+			evictResources() {},
 			setForeground(foreground) {
 				worker.foreground = !!foreground;
 				worker.pausePages(!worker.foreground);
@@ -1338,12 +1867,13 @@ class NativeHost {
 				const priority = operationPriority(data);
 				const preload = Boolean(data.preload || data.name === "ofdgoRenderPage" && priority >= 6);
 				const epoch = writeEpoch;
+				const needsReadSlot = parallel && (HEAVY_READ_OPERATIONS.has(data.name) || preload);
 				requests.set(data.id, {controller, name:data.name, preload, priority});
 				const barrier = parallel ? pending : Promise.all([pending, ...readers]);
 				const operation = barrier.then(async () => {
 					let slotHeld = false;
 					try {
-						if (parallel) {
+						if (needsReadSlot) {
 							await acquireReadSlot({...data, preload}, controller, priority, epoch);
 							slotHeld = true;
 						}
@@ -1366,13 +1896,28 @@ class NativeHost {
 								controller.signal.removeEventListener("abort", cancel);
 								completions.delete(data.id);
 							}
+						} else if (typeof host.bridge.callRaw === "function" && !host.rawCallUnsupported && RAW_CALL_OPERATIONS.has(data.name)) {
+							try {
+								result = await host.callRaw("engine.callRaw", args, controller.signal);
+							} catch (err) {
+								if (!controller.signal.aborted && /unknown method/i.test(String(err?.message || ""))) {
+									host.rawCallUnsupported = true;
+									result = await host.call("engine.call", args, controller.signal);
+								} else {
+									throw err;
+								}
+							}
 						} else result = await host.call("engine.call", args, controller.signal);
 						if (closed) { await host.release(result, {temporaryOnly:true}); return; }
 						let decoded;
 						try {
 							controller.signal.throwIfAborted();
-							const deferPayloads = Boolean(data.name === "ofdgoRenderPage" && (data.deferPayloads || data.args?.[10] === true || data.args?.[6] === true));
-							decoded = await host.decode(result, controller.signal, priority, deferPayloads ? { deferPayloads: true } : null);
+							const isRenderPage = data.name === "ofdgoRenderPage";
+							const deferPayloads = Boolean(isRenderPage && (data.deferPayloads || data.args?.[10] === true || data.args?.[6] === true));
+							const decodeOptions = isRenderPage
+								? { deferPayloads }
+								: PURE_JSON_OPERATIONS.has(data.name) ? { pureJSON: true } : null;
+							decoded = await host.decode(result, controller.signal, priority, decodeOptions);
 							controller.signal.throwIfAborted();
 						}
 						catch (error) { await host.release(result, {temporaryOnly:true}); throw error; }

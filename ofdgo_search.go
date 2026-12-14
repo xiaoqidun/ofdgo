@@ -450,505 +450,6 @@ func compactSearchText(s string) string {
 	}, s)
 }
 
-// Get 获取文字索引并更新最近访问顺序
-// 入参: index 页面索引
-// 返回: *PageText 文字索引，未命中时为nil
-func (c *PageTextCache) Get(index int) *PageText {
-	entry, _ := c.cache.get(index)
-	if entry == nil {
-		return nil
-	}
-	return entry.text
-}
-
-// Put 缓存完整文字索引，超出预算的单页不驱逐其他页面
-// 入参: index 页面索引, text 文字索引，nil删除已有条目
-func (c *PageTextCache) Put(index int, text *PageText) {
-	if text == nil {
-		c.Delete(index)
-		return
-	}
-	size := text.MemorySize() + 128
-	if size > int64(c.cache.limit) {
-		c.Delete(index)
-		return
-	}
-	c.cache.put(index, &pageTextEntry{text: text}, int(size))
-}
-
-// Delete 删除页面索引并释放预算
-// 入参: index 页面索引
-func (c *PageTextCache) Delete(index int) {
-	c.cache.mu.Lock()
-	defer c.cache.mu.Unlock()
-	if entry := c.cache.entries[index]; entry != nil {
-		c.cache.removeLocal(entry)
-	}
-}
-
-// Clear 清空缓存和计费状态
-func (c *PageTextCache) Clear() {
-	c.cache.clear()
-}
-
-// Len 返回缓存页面数
-// 返回: int 已缓存页面数
-func (c *PageTextCache) Len() int {
-	c.cache.mu.RLock()
-	defer c.cache.mu.RUnlock()
-	return len(c.cache.entries)
-}
-
-// Range 按缓存顺序遍历，遍历期间不得访问当前缓存
-// 入参: visit 访问函数，返回false停止遍历
-func (c *PageTextCache) Range(visit func(int, *PageText) bool) {
-	c.cache.mu.RLock()
-	defer c.cache.mu.RUnlock()
-	for entry := c.cache.order.Back(); entry != nil; entry = entry.Prev() {
-		value := entry.Value.(*renderCacheEntry[int, *pageTextEntry])
-		if !visit(value.key, value.value.text) {
-			return
-		}
-	}
-}
-
-// SearchEach 在已缓存页面上搜索，派生索引与原文共用预算及失效范围
-// 入参: ctx 取消上下文, index 页面索引, query 搜索文字, visit 匹配访问函数
-// 返回: bool 是否命中页面缓存, error 取消或访问错误
-func (c *PageTextCache) SearchEach(ctx context.Context, index int, query string, visit func(TextMatch) error) (bool, error) {
-	return c.SearchEachWithOptions(ctx, index, query, SearchOptions{}, visit)
-}
-
-// SearchEachWithOptions 在已缓存页面上按指定选项搜索，派生索引与原文共用预算及失效范围
-// 入参: ctx 取消上下文, index 页面索引, query 搜索文字, options 搜索选项, visit 匹配访问函数
-// 返回: bool 是否命中页面缓存, error 取消、正则或访问错误
-func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, query string, options SearchOptions, visit func(TextMatch) error) (bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	entry, ok := c.cache.get(index)
-	if !ok {
-		return false, ctx.Err()
-	}
-	search := entry.search
-	if search == nil {
-		var err error
-		search, err = entry.text.searchIndex(ctx)
-		if err != nil {
-			return true, err
-		}
-		cost := entry.text.MemorySize() + search.searchSize() + 128
-		c.cache.mu.Lock()
-		if current := c.cache.entries[index]; current != nil && current.Value.(*renderCacheEntry[int, *pageTextEntry]).value == entry && cost <= int64(c.cache.limit) {
-			c.cache.putLocked(index, &pageTextEntry{text: entry.text, search: search}, int(cost))
-		}
-		c.cache.mu.Unlock()
-	}
-	return true, search.SearchEachWithOptions(ctx, query, options, visit)
-}
-
-// SearchEach 在不可变索引中逐项搜索，回调返回错误时立即停止
-// 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数
-// 返回: error 取消或访问错误
-func (p *TextSearchIndex) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
-	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
-}
-
-// SearchEachWithOptions 在不可变索引中按指定选项逐项搜索，回调返回错误时立即停止
-// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数
-// 返回: error 取消、正则或访问错误
-func (p *TextSearchIndex) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	compiled, err := compileSearchQuery(query, options)
-	if err != nil || compiled == nil {
-		return err
-	}
-	return p.searchCompiled(ctx, compiled, visit)
-}
-
-// MemorySize 估算独立搜索快照的总内存占用
-// 返回: int64 估算字节数
-func (p *TextSearchIndex) MemorySize() int64 {
-	return (&PageText{Runs: p.runs}).MemorySize() + p.searchSize()
-}
-
-// MemorySize 估算文字索引占用，包含切片容量和字符串内容
-// 返回: int64 估算字节数，共享字符串按各次引用计费
-func (p *PageText) MemorySize() int64 {
-	size := int64(unsafe.Sizeof(*p)) + int64(cap(p.Runs))*int64(unsafe.Sizeof(TextRun{}))
-	for _, run := range p.Runs {
-		size += int64(len(run.ID)) + int64(len(run.Text))
-		size += int64(cap(run.Boxes))*int64(unsafe.Sizeof(Box{})) + int64(cap(run.Spans))*int64(unsafe.Sizeof(TextSpan{}))
-	}
-	return size
-}
-
-// String 按文本对象顺序合并原文，以换行分隔非空对象
-// 返回: string 页面原文
-func (p *PageText) String() string {
-	var text strings.Builder
-	_, _ = p.WriteTo(&text)
-	return text.String()
-}
-
-// WriteTo 按文本对象顺序输出UTF-8原文，以换行分隔非空对象，不拼接整页字符串
-// 入参: writer 输出流
-// 返回: int64 已写字节数, error 写入错误，出错时可能已有部分输出
-func (p *PageText) WriteTo(writer io.Writer) (int64, error) {
-	return p.writeTo(writer, false)
-}
-
-// Search 按原文进行忽略大小写的字面匹配，拼接同一行紧邻的文本对象，不识别图像
-// 入参: query 搜索文字
-// 返回: []TextMatch 匹配结果及上下文
-func (p *PageText) Search(query string) []TextMatch {
-	return p.SearchWithOptions(query, SearchOptions{})
-}
-
-// SearchWithOptions 按指定选项搜索原文，支持大小写敏感、全词匹配、正则与跨行搜索
-// 入参: query 搜索文字, options 搜索选项
-// 返回: []TextMatch 匹配结果及上下文
-func (p *PageText) SearchWithOptions(query string, options SearchOptions) []TextMatch {
-	var matches []TextMatch
-	_ = p.SearchEachWithOptions(context.Background(), query, options, func(match TextMatch) error {
-		matches = append(matches, match)
-		return nil
-	})
-	return matches
-}
-
-// SearchEach 逐项返回忽略大小写的字面匹配，拼接同一行紧邻对象，在索引构建及匹配之间检查取消
-// 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数，可返回错误停止
-// 返回: error 取消或访问错误
-func (p *PageText) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
-	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
-}
-
-// SearchEachWithOptions 按指定选项逐项返回匹配，在索引构建及匹配之间检查取消
-// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数，可返回错误停止
-// 返回: error 取消、正则或访问错误
-func (p *PageText) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	compiled, err := compileSearchQuery(query, options)
-	if err != nil || compiled == nil {
-		return err
-	}
-	return p.searchCompiled(ctx, compiled, visit)
-}
-
-// PageText 提取页面及启用注释的原文，复用当前编译器的字体和几何语义
-// 入参: page 页面内容
-// 返回: *PageText 页面文字, error 错误信息
-func (r *Renderer) PageText(page *PageContent) (*PageText, error) {
-	return r.PageTextContext(context.Background(), page)
-}
-
-// PageTextContext 提取页面原文及字形位置，取消时不返回部分结果
-// 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
-// 返回: *PageText 页面文字, error 提取或取消错误
-func (r *Renderer) PageTextContext(ctx context.Context, page *PageContent) (*PageText, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r.backends.Compiler == nil {
-		return nil, fmt.Errorf("%w: page text", ErrBackendUnavailable)
-	}
-	prevCtx := r.pageContext
-	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
-	text, err := r.backends.Compiler.PageText(ctx, r, page)
-	if canceled := ctx.Err(); canceled != nil {
-		return nil, canceled
-	}
-	return text, err
-}
-
-// PageTextByIndex 按页面索引提取文字，避免解析独立路径和图片图元
-// 入参: index 页面索引，从0开始
-// 返回: *PageText 页面文字, error 错误信息
-func (r *Renderer) PageTextByIndex(index int) (*PageText, error) {
-	return r.PageTextByIndexContext(context.Background(), index)
-}
-
-// PageTextByIndexContext 按索引读取页面并提取文字，读取和页内计算均响应取消
-// 入参: ctx 取消上下文，nil使用后台上下文, index 页面索引，从0开始
-// 返回: *PageText 页面文字, error 读取、提取或取消错误
-func (r *Renderer) PageTextByIndexContext(ctx context.Context, index int) (*PageText, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	doc, err := r.reader.docStructureContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if index < 0 || index >= len(doc.Pages.Page) {
-		return nil, fmt.Errorf("page index %d out of range", index)
-	}
-	page, err := r.reader.readPageContent(ctx, doc.Pages.Page[index], true, false)
-	if err != nil {
-		return nil, err
-	}
-	return r.PageTextContext(ctx, page)
-}
-
-// SearchText 逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
-// 入参: ctx 取消上下文，页面读取、文字提取及匹配时检查, query 搜索文字, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
-// 返回: error 页面提取、取消或访问错误
-func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int, TextMatch) error, indices ...int) error {
-	return r.SearchTextWithOptions(ctx, query, SearchOptions{}, visit, indices...)
-}
-
-// SearchTextWithOptions 按指定选项逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
-// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
-// 返回: error 正则、页面提取、取消或访问错误
-func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, options SearchOptions, visit func(int, TextMatch) error, indices ...int) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	compiled, err := compileSearchQuery(query, options)
-	if err != nil || compiled == nil {
-		return err
-	}
-	doc, err := r.reader.docStructureContext(ctx)
-	if err != nil {
-		return err
-	}
-	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
-	if err != nil {
-		return err
-	}
-	if len(indices) >= 4 {
-		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
-		if workers < 2 && len(indices) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
-			workers = 2
-		}
-		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
-			workers = shared.options.Parallelism
-		}
-		if workers > 1 {
-			return r.searchTextParallel(ctx, doc.Pages.Page, indices, compiled, workers, visit)
-		}
-	}
-	for _, index := range indices {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		text, matched, err := r.searchPageTextByIndexContext(ctx, doc.Pages.Page[index], compiled)
-		if err != nil {
-			return fmt.Errorf("failed to search page %d: %w", index+1, err)
-		}
-		if !matched || text == nil {
-			continue
-		}
-		if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-// Token 读取文字页面所需的XML节点，跳过独立路径、图片、裁剪与纯绘制属性
-// 返回: xml.Token XML节点, error 错误信息
-func (d *textPageTokens) Token() (xml.Token, error) {
-	for {
-		token, err := d.Decoder.Token()
-		if err != nil {
-			return nil, err
-		}
-		switch node := token.(type) {
-		case xml.StartElement:
-			if len(d.parents) > 0 {
-				parent := d.parents[len(d.parents)-1]
-				skip := false
-				switch node.Name.Local {
-				case "PathObject", "ImageObject":
-					switch parent {
-					case "Layer", "PageBlock", "CompositeGraphicUnit", "CompositeObject":
-						skip = true
-					}
-				case "Clips", "FillColor", "StrokeColor", "Actions", "Border":
-					switch parent {
-					case "TextObject", "CompositeObject", "Layer", "PageBlock", "CompositeGraphicUnit", "Page":
-						skip = true
-					}
-				}
-				if skip {
-					if err := d.Decoder.Skip(); err != nil {
-						return nil, err
-					}
-					continue
-				}
-			}
-			d.parents = append(d.parents, node.Name.Local)
-		case xml.EndElement:
-			d.parents = d.parents[:len(d.parents)-1]
-		}
-		return token, nil
-	}
-}
-
-// forkTextReadOnly 创建轻量只读文本渲染器副本，共享底层字体、字形轮廓与模板缓存并跳过无关渲染后端状态拷贝
-// 入参: ctx 取消上下文
-// 返回: *Renderer 轻量只读文本渲染器, error 准备或取消错误
-func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
-	if r == nil || r.reader == nil {
-		return nil, fmt.Errorf("renderer is nil")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	reader, err := r.reader.Fork(ctx)
-	if err != nil {
-		return nil, err
-	}
-	composites := r.compositeGraphicUnits
-	if r.hasBaseScope {
-		composites = r.scopedComposites
-	}
-	if len(composites) > 0 && !sameMapPointer(reader.compositeGraphicUnitCache, composites) {
-		merged := make(map[string]*CompositeGraphicUnit, len(reader.compositeGraphicUnitCache)+len(composites))
-		maps.Copy(merged, reader.compositeGraphicUnitCache)
-		maps.Copy(merged, composites)
-		reader.compositeGraphicUnitCache = merged
-	}
-	next := newForkedRenderer(r, reader, true)
-	next.ownsReader = true
-	next.rasterDisabled = true
-	next.textContentOnly = r.textContentOnly
-	next.glyphOutlines = r.glyphOutlines
-	return next, nil
-}
-
-// searchTextParallel 使用有限工作协程并发预筛和提取多页文字，严格按页序回调并响应取消
-// 入参: ctx 取消上下文, pages 页面列表, indices 待搜页码, compiled 预编译查询条件, workers 工作协程数, visit 匹配访问函数
-// 返回: error 提取、取消或访问错误
-func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices []int, compiled *compiledSearchQuery, workers int, visit func(int, TextMatch) error) error {
-	searchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	clones := make([]*Renderer, 0, workers)
-	defer func() {
-		for _, clone := range clones {
-			if clone != nil && clone.reader != nil {
-				_ = clone.reader.Close()
-			}
-		}
-	}()
-	for range workers {
-		forked, err := r.forkTextReadOnly(searchCtx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			for _, index := range indices {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				text, matched, err := r.searchPageTextByIndexContext(ctx, pages[index], compiled)
-				if err != nil {
-					return fmt.Errorf("failed to search page %d: %w", index+1, err)
-				}
-				if !matched || text == nil {
-					continue
-				}
-				if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
-					return err
-				}
-			}
-			return ctx.Err()
-		}
-		clones = append(clones, forked)
-	}
-	window := min(len(indices), workers*2)
-	jobs := make(chan searchPageJob, window)
-	ordered := make(chan (<-chan searchPageResult), window)
-	var wg sync.WaitGroup
-	for _, worker := range clones {
-		wg.Add(1)
-		go func(renderer *Renderer) {
-			defer wg.Done()
-			for job := range jobs {
-				if err := searchCtx.Err(); err != nil {
-					job.done <- searchPageResult{index: job.index, err: err}
-					continue
-				}
-				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], compiled)
-				job.done <- searchPageResult{index: job.index, text: text, matched: matched, err: err}
-			}
-		}(worker)
-	}
-	var dispatchWG sync.WaitGroup
-	dispatchWG.Add(1)
-	go func() {
-		defer dispatchWG.Done()
-		defer close(jobs)
-		defer close(ordered)
-		for _, index := range indices {
-			done := make(chan searchPageResult, 1)
-			select {
-			case <-searchCtx.Done():
-				return
-			case ordered <- done:
-			}
-			select {
-			case <-searchCtx.Done():
-				return
-			case jobs <- searchPageJob{index: index, done: done}:
-			}
-		}
-	}()
-	var firstErr error
-	for slot := range ordered {
-		if firstErr != nil {
-			break
-		}
-		if err := searchCtx.Err(); err != nil {
-			firstErr = err
-			break
-		}
-		var res searchPageResult
-		select {
-		case <-searchCtx.Done():
-			firstErr = searchCtx.Err()
-		case res = <-slot:
-			if res.err != nil {
-				if ctx.Err() != nil {
-					firstErr = ctx.Err()
-				} else {
-					firstErr = fmt.Errorf("failed to search page %d: %w", res.index+1, res.err)
-				}
-			} else if res.matched && res.text != nil {
-				if err := res.text.searchCompiled(searchCtx, compiled, func(match TextMatch) error { return visit(res.index, match) }); err != nil {
-					firstErr = err
-				}
-			}
-		}
-		if firstErr != nil {
-			cancel()
-			break
-		}
-	}
-	cancel()
-	dispatchWG.Wait()
-	wg.Wait()
-	if firstErr != nil {
-		return firstErr
-	}
-	return ctx.Err()
-}
-
 // isCJKTextRune 判断字符是否属于中日韩文字或全角标点
 // 入参: r 字符
 // 返回: bool 是否为中日韩或全角字符
@@ -1092,52 +593,6 @@ func textRunSeparator(prevText string, prev textRunGeometry, currText string, cu
 	return ""
 }
 
-// writeTo 按空间定位智能重组同行相邻文本对象，无定位信息时回退逐对象换行
-// 入参: writer 输出流, separator 是否需要前导换行
-// 返回: int64 已写字节数, error 写入错误
-func (p *PageText) writeTo(writer io.Writer, separator bool) (int64, error) {
-	var written int64
-	var prevText string
-	var prevGeom textRunGeometry
-	hasPrev := false
-	for _, run := range p.Runs {
-		if run.Text == "" {
-			continue
-		}
-		currGeom := extractTextRunGeometry(run)
-		sep := ""
-		if !hasPrev {
-			if separator {
-				sep = "\n"
-			}
-		} else {
-			sep = textRunSeparator(prevText, prevGeom, run.Text, currGeom)
-		}
-		if sep != "" {
-			n, err := io.WriteString(writer, sep)
-			written += int64(n)
-			if err != nil {
-				return written, err
-			}
-			if n != len(sep) {
-				return written, io.ErrShortWrite
-			}
-		}
-		n, err := io.WriteString(writer, run.Text)
-		written += int64(n)
-		if err != nil {
-			return written, err
-		}
-		if n != len(run.Text) {
-			return written, io.ErrShortWrite
-		}
-		prevText = run.Text
-		prevGeom = currGeom
-		hasPrev = true
-	}
-	return written, nil
-}
-
 // extractRegexLiteralFilter 从正则语法树中提取必选出现的连续字面量用于页面纯文本预筛
 // 入参: pattern 完整正则模式, caseSensitive 是否区分大小写
 // 返回: string 去空白后的预筛字面量, bool 预筛时是否应对候选文本执行大小写折叠
@@ -1275,62 +730,170 @@ func isWholeWordMatch(runes []rune, start, end int) bool {
 	return true
 }
 
-// searchCompiled 使用预编译查询条件执行页面搜索
-// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
-// 返回: error 取消或访问错误
-func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
-	if compiled == nil {
-		return ctx.Err()
+// regexHasStartAnchor 判断正则表达式在字符类外部是否包含行首或文本首锚点
+// 入参: pattern 原始正则表达式
+// 返回: bool 是否含行首或文本首锚点
+func regexHasStartAnchor(pattern string) bool {
+	inClass := false
+	escaped := false
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if escaped {
+			if !inClass && ch == 'A' {
+				return true
+			}
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if inClass {
+			if ch == ']' {
+				inClass = false
+			}
+			continue
+		}
+		if ch == '[' {
+			inClass = true
+			if i+1 < len(pattern) && pattern[i+1] == '^' {
+				i++
+			}
+			if i+1 < len(pattern) && pattern[i+1] == ']' {
+				i++
+			}
+			continue
+		}
+		if ch == '^' {
+			return true
+		}
 	}
-	index, err := p.searchIndex(ctx)
-	if err != nil {
-		return err
-	}
-	return index.searchCompiled(ctx, compiled, visit)
+	return false
 }
 
-// searchIndex 为只读文字构建同行分组、字符偏移和大小写折叠
-// 入参: ctx 取消上下文
-// 返回: *TextSearchIndex 搜索索引, error 取消错误
-func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
-	result := &TextSearchIndex{runs: p.Runs}
-	for first := 0; first < len(p.Runs); {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		last := first + 1
-		for last < len(p.Runs) && adjacentTextRuns(p.Runs[last-1], p.Runs[last]) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			last++
-		}
-		var source strings.Builder
-		offsets := make([]int, last-first+1)
-		for index := first; index < last; index++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			source.WriteString(p.Runs[index].Text)
-			offsets[index-first+1] = offsets[index-first] + utf8.RuneCountInString(p.Runs[index].Text)
-		}
-		raw := source.String()
-		var folded strings.Builder
-		folded.Grow(len(raw))
-		polled := 0
-		for _, char := range raw {
-			if polled%256 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			polled++
-			folded.WriteRune(foldRune(char))
-		}
-		result.groups = append(result.groups, textSearchGroup{first: first, last: last, offsets: offsets, runes: []rune(raw), raw: raw, folded: folded.String()})
-		first = last
+// Get 获取文字索引并更新最近访问顺序
+// 入参: index 页面索引
+// 返回: *PageText 文字索引，未命中时为nil
+func (c *PageTextCache) Get(index int) *PageText {
+	entry, _ := c.cache.get(index)
+	if entry == nil {
+		return nil
 	}
-	return result, ctx.Err()
+	return entry.text
+}
+
+// Put 缓存完整文字索引，超出预算的单页不驱逐其他页面
+// 入参: index 页面索引, text 文字索引，nil删除已有条目
+func (c *PageTextCache) Put(index int, text *PageText) {
+	if text == nil {
+		c.Delete(index)
+		return
+	}
+	size := text.MemorySize() + 128
+	if size > int64(c.cache.limit) {
+		c.Delete(index)
+		return
+	}
+	c.cache.put(index, &pageTextEntry{text: text}, int(size))
+}
+
+// Delete 删除页面索引并释放预算
+// 入参: index 页面索引
+func (c *PageTextCache) Delete(index int) {
+	c.cache.mu.Lock()
+	defer c.cache.mu.Unlock()
+	if entry := c.cache.entries[index]; entry != nil {
+		c.cache.removeLocal(entry)
+	}
+}
+
+// Clear 清空缓存和计费状态
+func (c *PageTextCache) Clear() {
+	c.cache.clear()
+}
+
+// Len 返回缓存页面数
+// 返回: int 已缓存页面数
+func (c *PageTextCache) Len() int {
+	c.cache.mu.RLock()
+	defer c.cache.mu.RUnlock()
+	return len(c.cache.entries)
+}
+
+// Range 按缓存顺序遍历，遍历期间不得访问当前缓存
+// 入参: visit 访问函数，返回false停止遍历
+func (c *PageTextCache) Range(visit func(int, *PageText) bool) {
+	c.cache.mu.RLock()
+	defer c.cache.mu.RUnlock()
+	for entry := c.cache.order.Back(); entry != nil; entry = entry.Prev() {
+		value := entry.Value.(*renderCacheEntry[int, *pageTextEntry])
+		if !visit(value.key, value.value.text) {
+			return
+		}
+	}
+}
+
+// SearchEach 在已缓存页面上搜索，派生索引与原文共用预算及失效范围
+// 入参: ctx 取消上下文, index 页面索引, query 搜索文字, visit 匹配访问函数
+// 返回: bool 是否命中页面缓存, error 取消或访问错误
+func (c *PageTextCache) SearchEach(ctx context.Context, index int, query string, visit func(TextMatch) error) (bool, error) {
+	return c.SearchEachWithOptions(ctx, index, query, SearchOptions{}, visit)
+}
+
+// SearchEachWithOptions 在已缓存页面上按指定选项搜索，派生索引与原文共用预算及失效范围
+// 入参: ctx 取消上下文, index 页面索引, query 搜索文字, options 搜索选项, visit 匹配访问函数
+// 返回: bool 是否命中页面缓存, error 取消、正则或访问错误
+func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, query string, options SearchOptions, visit func(TextMatch) error) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	entry, ok := c.cache.get(index)
+	if !ok {
+		return false, ctx.Err()
+	}
+	search := entry.search
+	if search == nil {
+		var err error
+		search, err = entry.text.searchIndex(ctx)
+		if err != nil {
+			return true, err
+		}
+		cost := entry.text.MemorySize() + search.searchSize() + 128
+		c.cache.mu.Lock()
+		if current := c.cache.entries[index]; current != nil && current.Value.(*renderCacheEntry[int, *pageTextEntry]).value == entry && cost <= int64(c.cache.limit) {
+			c.cache.putLocked(index, &pageTextEntry{text: entry.text, search: search}, int(cost))
+		}
+		c.cache.mu.Unlock()
+	}
+	return true, search.SearchEachWithOptions(ctx, query, options, visit)
+}
+
+// SearchEach 在不可变索引中逐项搜索，回调返回错误时立即停止
+// 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数
+// 返回: error 取消或访问错误
+func (p *TextSearchIndex) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
+	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
+}
+
+// SearchEachWithOptions 在不可变索引中按指定选项逐项搜索，回调返回错误时立即停止
+// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数
+// 返回: error 取消、正则或访问错误
+func (p *TextSearchIndex) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	compiled, err := compileSearchQuery(query, options)
+	if err != nil || compiled == nil {
+		return err
+	}
+	return p.searchCompiled(ctx, compiled, visit)
+}
+
+// MemorySize 估算独立搜索快照的总内存占用
+// 返回: int64 估算字节数
+func (p *TextSearchIndex) MemorySize() int64 {
+	return (&PageText{Runs: p.runs}).MemorySize() + p.searchSize()
 }
 
 // buildCrossLineStream 按阅读顺序与几何分行语义拼接页面文本构建跨行匹配流
@@ -1620,6 +1183,446 @@ func (p *TextSearchIndex) searchSize() int64 {
 	return size
 }
 
+// MemorySize 估算文字索引占用，包含切片容量和字符串内容
+// 返回: int64 估算字节数，共享字符串按各次引用计费
+func (p *PageText) MemorySize() int64 {
+	size := int64(unsafe.Sizeof(*p)) + int64(cap(p.Runs))*int64(unsafe.Sizeof(TextRun{}))
+	for _, run := range p.Runs {
+		size += int64(len(run.ID)) + int64(len(run.Text))
+		size += int64(cap(run.Boxes))*int64(unsafe.Sizeof(Box{})) + int64(cap(run.Spans))*int64(unsafe.Sizeof(TextSpan{}))
+	}
+	return size
+}
+
+// String 按文本对象顺序合并原文，以换行分隔非空对象
+// 返回: string 页面原文
+func (p *PageText) String() string {
+	var text strings.Builder
+	_, _ = p.WriteTo(&text)
+	return text.String()
+}
+
+// WriteTo 按文本对象顺序输出UTF-8原文，以换行分隔非空对象，不拼接整页字符串
+// 入参: writer 输出流
+// 返回: int64 已写字节数, error 写入错误，出错时可能已有部分输出
+func (p *PageText) WriteTo(writer io.Writer) (int64, error) {
+	return p.writeTo(writer, false)
+}
+
+// Search 按原文进行忽略大小写的字面匹配，拼接同一行紧邻的文本对象，不识别图像
+// 入参: query 搜索文字
+// 返回: []TextMatch 匹配结果及上下文
+func (p *PageText) Search(query string) []TextMatch {
+	return p.SearchWithOptions(query, SearchOptions{})
+}
+
+// SearchWithOptions 按指定选项搜索原文，支持大小写敏感、全词匹配、正则与跨行搜索
+// 入参: query 搜索文字, options 搜索选项
+// 返回: []TextMatch 匹配结果及上下文
+func (p *PageText) SearchWithOptions(query string, options SearchOptions) []TextMatch {
+	var matches []TextMatch
+	_ = p.SearchEachWithOptions(context.Background(), query, options, func(match TextMatch) error {
+		matches = append(matches, match)
+		return nil
+	})
+	return matches
+}
+
+// SearchEach 逐项返回忽略大小写的字面匹配，拼接同一行紧邻对象，在索引构建及匹配之间检查取消
+// 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数，可返回错误停止
+// 返回: error 取消或访问错误
+func (p *PageText) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
+	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
+}
+
+// SearchEachWithOptions 按指定选项逐项返回匹配，在索引构建及匹配之间检查取消
+// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数，可返回错误停止
+// 返回: error 取消、正则或访问错误
+func (p *PageText) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	compiled, err := compileSearchQuery(query, options)
+	if err != nil || compiled == nil {
+		return err
+	}
+	return p.searchCompiled(ctx, compiled, visit)
+}
+
+// writeTo 按空间定位智能重组同行相邻文本对象，无定位信息时回退逐对象换行
+// 入参: writer 输出流, separator 是否需要前导换行
+// 返回: int64 已写字节数, error 写入错误
+func (p *PageText) writeTo(writer io.Writer, separator bool) (int64, error) {
+	var written int64
+	var prevText string
+	var prevGeom textRunGeometry
+	hasPrev := false
+	for _, run := range p.Runs {
+		if run.Text == "" {
+			continue
+		}
+		currGeom := extractTextRunGeometry(run)
+		sep := ""
+		if !hasPrev {
+			if separator {
+				sep = "\n"
+			}
+		} else {
+			sep = textRunSeparator(prevText, prevGeom, run.Text, currGeom)
+		}
+		if sep != "" {
+			n, err := io.WriteString(writer, sep)
+			written += int64(n)
+			if err != nil {
+				return written, err
+			}
+			if n != len(sep) {
+				return written, io.ErrShortWrite
+			}
+		}
+		n, err := io.WriteString(writer, run.Text)
+		written += int64(n)
+		if err != nil {
+			return written, err
+		}
+		if n != len(run.Text) {
+			return written, io.ErrShortWrite
+		}
+		prevText = run.Text
+		prevGeom = currGeom
+		hasPrev = true
+	}
+	return written, nil
+}
+
+// searchCompiled 使用预编译查询条件执行页面搜索
+// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
+// 返回: error 取消或访问错误
+func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
+	if compiled == nil {
+		return ctx.Err()
+	}
+	index, err := p.searchIndex(ctx)
+	if err != nil {
+		return err
+	}
+	return index.searchCompiled(ctx, compiled, visit)
+}
+
+// searchIndex 为只读文字构建同行分组、字符偏移和大小写折叠
+// 入参: ctx 取消上下文
+// 返回: *TextSearchIndex 搜索索引, error 取消错误
+func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
+	result := &TextSearchIndex{runs: p.Runs}
+	for first := 0; first < len(p.Runs); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		last := first + 1
+		for last < len(p.Runs) && adjacentTextRuns(p.Runs[last-1], p.Runs[last]) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			last++
+		}
+		var source strings.Builder
+		offsets := make([]int, last-first+1)
+		for index := first; index < last; index++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			source.WriteString(p.Runs[index].Text)
+			offsets[index-first+1] = offsets[index-first] + utf8.RuneCountInString(p.Runs[index].Text)
+		}
+		raw := source.String()
+		var folded strings.Builder
+		folded.Grow(len(raw))
+		polled := 0
+		for _, char := range raw {
+			if polled%256 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			polled++
+			folded.WriteRune(foldRune(char))
+		}
+		result.groups = append(result.groups, textSearchGroup{first: first, last: last, offsets: offsets, runes: []rune(raw), raw: raw, folded: folded.String()})
+		first = last
+	}
+	return result, ctx.Err()
+}
+
+// PageText 提取页面及启用注释的原文，复用当前编译器的字体和几何语义
+// 入参: page 页面内容
+// 返回: *PageText 页面文字, error 错误信息
+func (r *Renderer) PageText(page *PageContent) (*PageText, error) {
+	return r.PageTextContext(context.Background(), page)
+}
+
+// PageTextContext 提取页面原文及字形位置，取消时不返回部分结果
+// 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
+// 返回: *PageText 页面文字, error 提取或取消错误
+func (r *Renderer) PageTextContext(ctx context.Context, page *PageContent) (*PageText, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.backends.Compiler == nil {
+		return nil, fmt.Errorf("%w: page text", ErrBackendUnavailable)
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	text, err := r.backends.Compiler.PageText(ctx, r, page)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	return text, err
+}
+
+// PageTextByIndex 按页面索引提取文字，避免解析独立路径和图片图元
+// 入参: index 页面索引，从0开始
+// 返回: *PageText 页面文字, error 错误信息
+func (r *Renderer) PageTextByIndex(index int) (*PageText, error) {
+	return r.PageTextByIndexContext(context.Background(), index)
+}
+
+// PageTextByIndexContext 按索引读取页面并提取文字，读取和页内计算均响应取消
+// 入参: ctx 取消上下文，nil使用后台上下文, index 页面索引，从0开始
+// 返回: *PageText 页面文字, error 读取、提取或取消错误
+func (r *Renderer) PageTextByIndexContext(ctx context.Context, index int) (*PageText, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	doc, err := r.reader.docStructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(doc.Pages.Page) {
+		return nil, fmt.Errorf("page index %d out of range", index)
+	}
+	page, err := r.reader.readPageContent(ctx, doc.Pages.Page[index], true, false)
+	if err != nil {
+		return nil, err
+	}
+	return r.PageTextContext(ctx, page)
+}
+
+// SearchText 逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
+// 入参: ctx 取消上下文，页面读取、文字提取及匹配时检查, query 搜索文字, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
+// 返回: error 页面提取、取消或访问错误
+func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int, TextMatch) error, indices ...int) error {
+	return r.SearchTextWithOptions(ctx, query, SearchOptions{}, visit, indices...)
+}
+
+// SearchTextWithOptions 按指定选项逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
+// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
+// 返回: error 正则、页面提取、取消或访问错误
+func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, options SearchOptions, visit func(int, TextMatch) error, indices ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	compiled, err := compileSearchQuery(query, options)
+	if err != nil || compiled == nil {
+		return err
+	}
+	doc, err := r.reader.docStructureContext(ctx)
+	if err != nil {
+		return err
+	}
+	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
+	if err != nil {
+		return err
+	}
+	if len(indices) >= 4 {
+		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
+		if workers < 2 && len(indices) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
+			workers = 2
+		}
+		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
+			workers = shared.options.Parallelism
+		}
+		if workers > 1 {
+			return r.searchTextParallel(ctx, doc.Pages.Page, indices, compiled, workers, visit)
+		}
+	}
+	for _, index := range indices {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		text, matched, err := r.searchPageTextByIndexContext(ctx, doc.Pages.Page[index], compiled)
+		if err != nil {
+			return fmt.Errorf("failed to search page %d: %w", index+1, err)
+		}
+		if !matched || text == nil {
+			continue
+		}
+		if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// forkTextReadOnly 创建轻量只读文本渲染器副本，共享底层字体、字形轮廓与模板缓存并跳过无关渲染后端状态拷贝
+// 入参: ctx 取消上下文
+// 返回: *Renderer 轻量只读文本渲染器, error 准备或取消错误
+func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reader, err := r.reader.Fork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	next := newForkedRenderer(r, reader, true)
+	composites := r.compositeGraphicUnits
+	if r.hasBaseScope {
+		composites = r.scopedComposites
+	}
+	if len(composites) > 0 && !sameMapPointer(next.compositeGraphicUnits, composites) {
+		merged := make(map[string]*CompositeGraphicUnit, len(next.compositeGraphicUnits)+len(composites))
+		maps.Copy(merged, next.compositeGraphicUnits)
+		maps.Copy(merged, composites)
+		next.compositeGraphicUnits = merged
+		reader.compositeGraphicUnitCache = merged
+	}
+	next.ownsReader = true
+	next.rasterDisabled = true
+	next.textContentOnly = r.textContentOnly
+	next.glyphOutlines = r.glyphOutlines
+	return next, nil
+}
+
+// searchTextParallel 使用有限工作协程并发预筛和提取多页文字，严格按页序回调并响应取消
+// 入参: ctx 取消上下文, pages 页面列表, indices 待搜页码, compiled 预编译查询条件, workers 工作协程数, visit 匹配访问函数
+// 返回: error 提取、取消或访问错误
+func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices []int, compiled *compiledSearchQuery, workers int, visit func(int, TextMatch) error) error {
+	searchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	clones := make([]*Renderer, 0, workers)
+	defer func() {
+		for _, clone := range clones {
+			if clone != nil && clone.reader != nil {
+				_ = clone.reader.Close()
+			}
+		}
+	}()
+	for range workers {
+		forked, err := r.forkTextReadOnly(searchCtx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			for _, index := range indices {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				text, matched, err := r.searchPageTextByIndexContext(ctx, pages[index], compiled)
+				if err != nil {
+					return fmt.Errorf("failed to search page %d: %w", index+1, err)
+				}
+				if !matched || text == nil {
+					continue
+				}
+				if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		}
+		clones = append(clones, forked)
+	}
+	window := min(len(indices), workers*2)
+	jobs := make(chan searchPageJob, window)
+	ordered := make(chan (<-chan searchPageResult), window)
+	var wg sync.WaitGroup
+	for _, worker := range clones {
+		wg.Add(1)
+		go func(renderer *Renderer) {
+			defer wg.Done()
+			for job := range jobs {
+				if err := searchCtx.Err(); err != nil {
+					job.done <- searchPageResult{index: job.index, err: err}
+					continue
+				}
+				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], compiled)
+				job.done <- searchPageResult{index: job.index, text: text, matched: matched, err: err}
+			}
+		}(worker)
+	}
+	var dispatchWG sync.WaitGroup
+	dispatchWG.Add(1)
+	go func() {
+		defer dispatchWG.Done()
+		defer close(jobs)
+		defer close(ordered)
+		for _, index := range indices {
+			done := make(chan searchPageResult, 1)
+			select {
+			case <-searchCtx.Done():
+				return
+			case ordered <- done:
+			}
+			select {
+			case <-searchCtx.Done():
+				return
+			case jobs <- searchPageJob{index: index, done: done}:
+			}
+		}
+	}()
+	var firstErr error
+	for slot := range ordered {
+		if firstErr != nil {
+			break
+		}
+		if err := searchCtx.Err(); err != nil {
+			firstErr = err
+			break
+		}
+		var res searchPageResult
+		select {
+		case <-searchCtx.Done():
+			firstErr = searchCtx.Err()
+		case res = <-slot:
+			if res.err != nil {
+				if ctx.Err() != nil {
+					firstErr = ctx.Err()
+				} else {
+					firstErr = fmt.Errorf("failed to search page %d: %w", res.index+1, res.err)
+				}
+			} else if res.matched && res.text != nil {
+				if err := res.text.searchCompiled(searchCtx, compiled, func(match TextMatch) error { return visit(res.index, match) }); err != nil {
+					firstErr = err
+				}
+			}
+		}
+		if firstErr != nil {
+			cancel()
+			break
+		}
+	}
+	cancel()
+	dispatchWG.Wait()
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
 // searchPageTextByIndexContext 先通过零字体纯文本预筛未命中页，仅对候选页计算几何包围盒
 // 入参: ctx 取消上下文, pageRef 页面引用, compiled 预编译查询条件
 // 返回: *PageText 页面文本, bool 是否可能命中, error 读取或计算错误
@@ -1798,44 +1801,42 @@ func (r *Renderer) extractFastPlainPageText(ctx context.Context, page *PageConte
 	return sb.String(), true
 }
 
-// regexHasStartAnchor 判断正则表达式在字符类外部是否包含行首或文本首锚点
-// 入参: pattern 原始正则表达式
-// 返回: bool 是否含行首或文本首锚点
-func regexHasStartAnchor(pattern string) bool {
-	inClass := false
-	escaped := false
-	for i := 0; i < len(pattern); i++ {
-		ch := pattern[i]
-		if escaped {
-			if !inClass && ch == 'A' {
-				return true
+// Token 读取文字页面所需的XML节点，跳过独立路径、图片、裁剪与纯绘制属性
+// 返回: xml.Token XML节点, error 错误信息
+func (d *textPageTokens) Token() (xml.Token, error) {
+	for {
+		token, err := d.Decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch node := token.(type) {
+		case xml.StartElement:
+			if len(d.parents) > 0 {
+				parent := d.parents[len(d.parents)-1]
+				skip := false
+				switch node.Name.Local {
+				case "PathObject", "ImageObject":
+					switch parent {
+					case "Layer", "PageBlock", "CompositeGraphicUnit", "CompositeObject":
+						skip = true
+					}
+				case "Clips", "FillColor", "StrokeColor", "Actions", "Border":
+					switch parent {
+					case "TextObject", "CompositeObject", "Layer", "PageBlock", "CompositeGraphicUnit", "Page":
+						skip = true
+					}
+				}
+				if skip {
+					if err := d.Decoder.Skip(); err != nil {
+						return nil, err
+					}
+					continue
+				}
 			}
-			escaped = false
-			continue
+			d.parents = append(d.parents, node.Name.Local)
+		case xml.EndElement:
+			d.parents = d.parents[:len(d.parents)-1]
 		}
-		if ch == '\\' {
-			escaped = true
-			continue
-		}
-		if inClass {
-			if ch == ']' {
-				inClass = false
-			}
-			continue
-		}
-		if ch == '[' {
-			inClass = true
-			if i+1 < len(pattern) && pattern[i+1] == '^' {
-				i++
-			}
-			if i+1 < len(pattern) && pattern[i+1] == ']' {
-				i++
-			}
-			continue
-		}
-		if ch == '^' {
-			return true
-		}
+		return token, nil
 	}
-	return false
 }

@@ -33,6 +33,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
@@ -41,6 +42,12 @@ import (
 const (
 	processFontCacheLimit   = 96 << 20
 	processFontCacheMaxItem = 48 << 20
+)
+
+// processFontDirCacheMaxEntries与processFontDirRacyWindow限制进程级字体目录索引缓存上限与同秒修改探测窗口
+const (
+	processFontDirCacheMaxEntries = 256
+	processFontDirRacyWindow      = int64(2 * time.Second)
 )
 
 // 字体来源：文件、文件系统和系统字体
@@ -59,6 +66,14 @@ var (
 	processFontBytes int
 	processFontMap   = make(map[processFontKey]*list.Element)
 	processFontOrder = list.New()
+)
+
+// processFontDirMu、processFontDirMap与processFontDirCalls维护进程级字体目录索引缓存与并发去重，indexFontFilesFunc为可替换索引函数
+var (
+	processFontDirMu    sync.Mutex
+	processFontDirMap   = make(map[string]*processFontDirEntry)
+	processFontDirCalls = make(map[string]*processFontDirCall)
+	indexFontFilesFunc  = indexFontFiles
 )
 
 // lightVerticalMetrics 保存纯文本提取所需的最小垂直行度量，避免整字体解析与读盘
@@ -87,6 +102,23 @@ type processFontEntry struct {
 	key    processFontKey
 	data   []byte
 	digest [32]byte
+}
+
+// processFontDirEntry 保存进程级目录字体倒排索引及目录修改时间与文件名集合指纹
+type processFontDirEntry struct {
+	modTime   int64
+	fileCount int
+	namesHash uint64
+	index     *basefont.FileIndex
+}
+
+// processFontDirCall 合并同一字体目录并发扫描请求，避免多文档与双页首屏重复读盘
+type processFontDirCall struct {
+	done      chan struct{}
+	modTime   int64
+	fileCount int
+	namesHash uint64
+	index     *basefont.FileIndex
 }
 
 // fontSourceKind 字体来源类型
@@ -138,11 +170,10 @@ type fontFaceResolveError struct {
 	err error
 }
 
-// sharedFontSourceIndex 为派生渲染器提供并发安全的目录、文件系统与字体候选共享索引
+// sharedFontSourceIndex 为派生渲染器提供并发安全的文件系统与字体候选共享索引
 type sharedFontSourceIndex struct {
 	mu          sync.RWMutex
 	candidates  map[fontCandidateKey][]fontSource
-	directories map[string]*basefont.FileIndex
 	filesystems map[int]*basefont.FileIndex
 	names       map[int][]string
 }
@@ -183,46 +214,6 @@ func Standard14FontMetrics(names []string, bold, italic bool) (FontMetrics, bool
 	return standard14FontMetrics{Standard14Metrics: m}, true
 }
 
-// UnitsPerEm 返回字体设计单位
-// 返回: uint16 每em单位数
-func (m lightVerticalMetrics) UnitsPerEm() uint16 { return m.units }
-
-// NumGlyphs 返回占位字形数
-// 返回: uint16 字形数
-func (m lightVerticalMetrics) NumGlyphs() uint16 { return 0 }
-
-// GlyphIndex 轻量垂直度量不提供字形映射，返回0
-// 入参: rune 字符
-// 返回: uint16 固定为0
-func (m lightVerticalMetrics) GlyphIndex(rune) uint16 { return 0 }
-
-// GlyphAdvance 轻量垂直度量不提供水平字宽，返回0
-// 入参: uint16 字形编号
-// 返回: uint16 固定为0
-func (m lightVerticalMetrics) GlyphAdvance(uint16) uint16 { return 0 }
-
-// VerticalMetrics 返回上升高度、下降高度和行间隙
-// 返回: uint16 上升高度, uint16 下降高度, uint16 行间隙
-func (m lightVerticalMetrics) VerticalMetrics() (uint16, uint16, uint16) {
-	return m.ascender, m.desc, m.gap
-}
-
-// Write 轻量垂直度量不含完整字体字节，返回nil
-// 返回: []byte 空切片
-func (m lightVerticalMetrics) Write() []byte { return nil }
-
-// Write 标准14内置度量不含实体字体字节，返回nil
-// 返回: []byte 空切片
-func (standard14FontMetrics) Write() []byte { return nil }
-
-// Error 返回字面解析错误描述
-// 返回: string 错误信息
-func (e fontFaceResolveError) Error() string { return e.err.Error() }
-
-// Unwrap 返回底层字面解析错误
-// 返回: error 底层错误
-func (e fontFaceResolveError) Unwrap() error { return e.err }
-
 // lightMetricsDigest 计算轻量垂直度量与标准14字体的隔离缓存摘要，避免不同字体或度量类型键冲突
 // 入参: kind 度量类型标签, id 字体唯一标识, units 每em设计单位, asc 上升高度, desc 下降高度, gap 行间隙
 // 返回: [32]byte 隔离缓存摘要
@@ -242,32 +233,6 @@ func lightMetricsDigest(kind, id string, units, asc, desc, gap uint16) [32]byte 
 	var sum [32]byte
 	h.Sum(sum[:0])
 	return sum
-}
-
-// probeFontSourceLightMetrics 在纯文本提取模式下仅读约90字节head与hhea表探测垂直行度量
-// 入参: source 字体来源
-// 返回: ResolvedFont 携带隔离摘要与占位数据的结果, bool 是否成功探测
-func (r *Renderer) probeFontSourceLightMetrics(source fontSource) (ResolvedFont, bool) {
-	if source.kind != fontSourceFile || r.fontMetrics == nil {
-		return ResolvedFont{}, false
-	}
-	file, err := os.Open(source.name)
-	if err != nil {
-		return ResolvedFont{}, false
-	}
-	info, statErr := file.Stat()
-	if statErr != nil || info.IsDir() {
-		_ = file.Close()
-		return ResolvedFont{}, false
-	}
-	units, asc, desc, gap, err := basefont.ReadFontVerticalMetricsAt(file, info.Size(), source.face)
-	_ = file.Close()
-	if err != nil {
-		return ResolvedFont{}, false
-	}
-	digest := lightMetricsDigest("vmetrics", "", units, asc, desc, gap)
-	r.fontMetrics.put(digest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
-	return ResolvedFont{Data: lightMetricsSentinel, Source: source.name, Exact: source.exact, digest: digest}, true
 }
 
 // getProcessFontCache 读取进程级只读磁盘字体LRU缓存并更新访问热度
@@ -328,7 +293,7 @@ func extractCollectionFontCached(data []byte, index int) ([]byte, error) {
 // newSharedFontSourceIndex 创建并发安全的共享字体来源索引
 // 返回: *sharedFontSourceIndex 共享字体来源索引
 func newSharedFontSourceIndex() *sharedFontSourceIndex {
-	return &sharedFontSourceIndex{candidates: make(map[fontCandidateKey][]fontSource), directories: make(map[string]*basefont.FileIndex), filesystems: make(map[int]*basefont.FileIndex), names: make(map[int][]string)}
+	return &sharedFontSourceIndex{candidates: make(map[fontCandidateKey][]fontSource), filesystems: make(map[int]*basefont.FileIndex), names: make(map[int][]string)}
 }
 
 // newFontSourceCache 创建独立字体来源缓存
@@ -418,82 +383,147 @@ func indexFontFiles(files []string) *basefont.FileIndex {
 	return basefont.BuildFileIndex(candidates)
 }
 
-// getCandidates 读取共享字体候选列表
-// 入参: key 字体候选键
-// 返回: []fontSource 候选来源, bool 是否命中
-func (s *sharedFontSourceIndex) getCandidates(key fontCandidateKey) ([]fontSource, bool) {
-	s.mu.RLock()
-	sources, ok := s.candidates[key]
-	s.mu.RUnlock()
-	return sources, ok
+// hashFontFileName 计算单个文件名的FNV-1a64位摘要
+// 入参: name 文件名
+// 返回: uint64 摘要值
+func hashFontFileName(name string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := range len(name) {
+		h ^= uint64(name[i])
+		h *= prime64
+	}
+	return h
 }
 
-// setCandidates 写入共享字体候选列表
-// 入参: key 字体候选键, sources 候选来源
-func (s *sharedFontSourceIndex) setCandidates(key fontCandidateKey, sources []fontSource) {
-	s.mu.Lock()
-	s.candidates[key] = sources
-	s.mu.Unlock()
+// listFontDirFiles 枚举目录内非隐藏字体文件路径并生成顺序无关的条目数与文件名指纹
+// 入参: cleanDir 清洗后的目录路径
+// 返回: []string 字体文件路径列表, int 字体文件数量, uint64 顺序无关指纹
+func listFontDirFiles(cleanDir string) ([]string, int, uint64) {
+	dir, err := os.Open(cleanDir)
+	if err != nil {
+		return nil, 0, 0
+	}
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
+	if err != nil {
+		return nil, 0, 0
+	}
+	files := make([]string, 0, len(names))
+	var xorHash, sumHash uint64
+	for _, name := range names {
+		if strings.HasPrefix(name, ".") || !basefont.IsFontFileName(name) {
+			continue
+		}
+		h := hashFontFileName(name)
+		xorHash ^= h
+		sumHash += h
+		files = append(files, filepath.Join(cleanDir, name))
+	}
+	return files, len(files), xorHash ^ (sumHash * 0x9e3779b97f4a7c15)
 }
 
-// getDirectory 读取共享目录字体索引
-// 入参: dir 字体目录
-// 返回: *basefont.FileIndex 倒排索引, bool 是否命中
-func (s *sharedFontSourceIndex) getDirectory(dir string) (*basefont.FileIndex, bool) {
-	s.mu.RLock()
-	index, ok := s.directories[dir]
-	s.mu.RUnlock()
-	return index, ok
+// loadProcessFontDirIndex 按清洗后目录路径与修改时间查询进程级字体索引，并发去重执行目录扫描
+// 入参: dir 字体目录路径
+// 返回: *basefont.FileIndex 字体文件倒排索引
+func loadProcessFontDirIndex(dir string) *basefont.FileIndex {
+	cleanDir := filepath.Clean(dir)
+	for range 2 {
+		info, err := os.Stat(cleanDir)
+		if err != nil || !info.IsDir() {
+			processFontDirMu.Lock()
+			delete(processFontDirMap, cleanDir)
+			processFontDirMu.Unlock()
+			return basefont.BuildFileIndex(nil)
+		}
+		modTime := info.ModTime().UnixNano()
+		delta := time.Now().UnixNano() - modTime
+		racy := delta < processFontDirRacyWindow && delta > -processFontDirRacyWindow
+		var curFiles []string
+		var curCount int
+		var curHash uint64
+		hasSnapshot := false
+		ensureSnapshot := func() {
+			if hasSnapshot {
+				return
+			}
+			curFiles, curCount, curHash = listFontDirFiles(cleanDir)
+			hasSnapshot = true
+		}
+		processFontDirMu.Lock()
+		entry := processFontDirMap[cleanDir]
+		if entry != nil && entry.modTime == modTime {
+			if !racy {
+				processFontDirMu.Unlock()
+				return entry.index
+			}
+			processFontDirMu.Unlock()
+			ensureSnapshot()
+			if curCount == entry.fileCount && curHash == entry.namesHash {
+				return entry.index
+			}
+			processFontDirMu.Lock()
+			entry = processFontDirMap[cleanDir]
+			if entry != nil && entry.modTime == modTime && entry.fileCount == curCount && entry.namesHash == curHash {
+				processFontDirMu.Unlock()
+				return entry.index
+			}
+		}
+		if call := processFontDirCalls[cleanDir]; call != nil {
+			processFontDirMu.Unlock()
+			<-call.done
+			if call.index != nil && call.modTime == modTime && (!hasSnapshot || (call.fileCount == curCount && call.namesHash == curHash)) {
+				return call.index
+			}
+			continue
+		}
+		call := &processFontDirCall{done: make(chan struct{}), modTime: modTime}
+		processFontDirCalls[cleanDir] = call
+		processFontDirMu.Unlock()
+		idx := scanProcessFontDir(cleanDir, call, modTime, hasSnapshot, curFiles, curCount, curHash)
+		return idx
+	}
+	files, _, _ := listFontDirFiles(cleanDir)
+	sort.Strings(files)
+	return indexFontFilesFunc(files)
 }
 
-// setDirectory 写入共享目录字体索引
-// 入参: dir 字体目录, index 倒排索引
-func (s *sharedFontSourceIndex) setDirectory(dir string, index *basefont.FileIndex) {
-	s.mu.Lock()
-	s.directories[dir] = index
-	s.mu.Unlock()
-}
-
-// getFilesystem 读取共享文件系统字体索引
-// 入参: index 文件系统索引
-// 返回: *basefont.FileIndex 倒排索引, bool 是否命中
-func (s *sharedFontSourceIndex) getFilesystem(index int) (*basefont.FileIndex, bool) {
-	s.mu.RLock()
-	idx, ok := s.filesystems[index]
-	s.mu.RUnlock()
-	return idx, ok
-}
-
-// setFilesystem 写入共享文件系统字体索引
-// 入参: index 文件系统索引, idx 倒排索引
-func (s *sharedFontSourceIndex) setFilesystem(index int, idx *basefont.FileIndex) {
-	s.mu.Lock()
-	s.filesystems[index] = idx
-	s.mu.Unlock()
-}
-
-// getNames 读取共享文件系统目录条目
-// 入参: index 文件系统索引
-// 返回: []string 文件名列表, bool 是否命中
-func (s *sharedFontSourceIndex) getNames(index int) ([]string, bool) {
-	s.mu.RLock()
-	names, ok := s.names[index]
-	s.mu.RUnlock()
-	return names, ok
-}
-
-// setNames 写入共享文件系统目录条目
-// 入参: index 文件系统索引, names 文件名列表
-func (s *sharedFontSourceIndex) setNames(index int, names []string) {
-	s.mu.Lock()
-	s.names[index] = names
-	s.mu.Unlock()
-}
-
-// child 复用相同来源的文件索引、候选与数据，回退状态保持独立
-// 返回: *fontSourceCache 独立文档缓存
-func (c *fontSourceCache) child() *fontSourceCache {
-	return &fontSourceCache{shared: c.shared, data: c.data, collections: c.collections, resolved: c.resolved, embedded: c.embedded}
+// scanProcessFontDir 执行目录字体表头并发扫描并发布结果到进程级缓存，确保退出时唤醒等待者
+// 入参: cleanDir 清洗后目录路径, call 当前去重句柄, modTime 目录修改时间, hasSnapshot 是否已有文件名快照, files 已有文件列表, count 文件数, hash 文件名指纹
+// 返回: *basefont.FileIndex 字体文件倒排索引
+func scanProcessFontDir(cleanDir string, call *processFontDirCall, modTime int64, hasSnapshot bool, files []string, count int, hash uint64) *basefont.FileIndex {
+	var idx *basefont.FileIndex
+	defer func() {
+		processFontDirMu.Lock()
+		if idx != nil {
+			call.fileCount = count
+			call.namesHash = hash
+			call.index = idx
+			if len(processFontDirMap) >= processFontDirCacheMaxEntries {
+				clear(processFontDirMap)
+			}
+			processFontDirMap[cleanDir] = &processFontDirEntry{
+				modTime:   modTime,
+				fileCount: count,
+				namesHash: hash,
+				index:     idx,
+			}
+		}
+		if processFontDirCalls[cleanDir] == call {
+			delete(processFontDirCalls, cleanDir)
+		}
+		processFontDirMu.Unlock()
+		close(call.done)
+	}()
+	if !hasSnapshot {
+		files, count, hash = listFontDirFiles(cleanDir)
+	}
+	sort.Strings(files)
+	idx = indexFontFilesFunc(files)
+	return idx
 }
 
 // isFontCollectionPath 判断字体文件名是否带有集合字体扩展名
@@ -502,16 +532,6 @@ func (c *fontSourceCache) child() *fontSourceCache {
 func isFontCollectionPath(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	return ext == ".ttc" || ext == ".otc"
-}
-
-// readRawFontSource 按字体来源键直接读取原始字体字节
-// 入参: key 规范字体缓存键
-// 返回: []byte 原始字节, error 读取错误
-func (r *Renderer) readRawFontSource(key fontSourceKey) ([]byte, error) {
-	if key.kind == fontSourceFS {
-		return fs.ReadFile(r.fontFS[key.index], key.name)
-	}
-	return os.ReadFile(key.name)
 }
 
 // fontSourceCacheKey 计算外部字体来源的规范缓存键
@@ -527,6 +547,97 @@ func fontSourceCacheKey(source fontSource, definition *Font) (fontSourceKey, boo
 		key = fontSourceKey{kind: fontSourceFile, name: matches[0].Name, face: matches[0].Face}
 	}
 	return key, true
+}
+
+// standardSymbolFallbackNames 返回标准符号字体缺失同名字体时的跨平台Unicode符号字体回退候选
+// 入参: names 请求字体名称列表
+// 返回: []string 符号字体回退名称列表
+func standardSymbolFallbackNames(names ...string) []string {
+	for _, name := range names {
+		switch basefont.NormalizeName(name) {
+		case "zapfdingbats", "zapfdingbatsregular", "itczapfdingbats", "zapfdingbatsitc", "dingbats", "d050000l":
+			return []string{"Segoe UI Symbol", "DejaVu Sans", "FreeSerif", "Noto Sans Symbols 2", "Noto Sans Symbols", "Apple Symbols", "Symbola", "Cambria Math", "Segoe UI Emoji"}
+		case "symbol", "symbolmt", "symbolregular", "standardsymbolsps", "standardsymbolsl":
+			return []string{"Segoe UI Symbol", "Cambria Math", "DejaVu Sans", "FreeSerif", "Noto Sans Symbols", "Apple Symbols", "Symbola", "Times New Roman"}
+		}
+	}
+	return nil
+}
+
+// UnitsPerEm 返回字体设计单位
+// 返回: uint16 每em单位数
+func (m lightVerticalMetrics) UnitsPerEm() uint16 { return m.units }
+
+// NumGlyphs 返回占位字形数
+// 返回: uint16 字形数
+func (m lightVerticalMetrics) NumGlyphs() uint16 { return 0 }
+
+// GlyphIndex 轻量垂直度量不提供字形映射，返回0
+// 入参: rune 字符
+// 返回: uint16 固定为0
+func (m lightVerticalMetrics) GlyphIndex(rune) uint16 { return 0 }
+
+// GlyphAdvance 轻量垂直度量不提供水平字宽，返回0
+// 入参: uint16 字形编号
+// 返回: uint16 固定为0
+func (m lightVerticalMetrics) GlyphAdvance(uint16) uint16 { return 0 }
+
+// VerticalMetrics 返回上升高度、下降高度和行间隙
+// 返回: uint16 上升高度, uint16 下降高度, uint16 行间隙
+func (m lightVerticalMetrics) VerticalMetrics() (uint16, uint16, uint16) {
+	return m.ascender, m.desc, m.gap
+}
+
+// Write 轻量垂直度量不含完整字体字节，返回nil
+// 返回: []byte 空切片
+func (m lightVerticalMetrics) Write() []byte { return nil }
+
+// Write 标准14内置度量不含实体字体字节，返回nil
+// 返回: []byte 空切片
+func (standard14FontMetrics) Write() []byte { return nil }
+
+// Error 返回字面解析错误描述
+// 返回: string 错误信息
+func (e fontFaceResolveError) Error() string { return e.err.Error() }
+
+// Unwrap 返回底层字面解析错误
+// 返回: error 底层错误
+func (e fontFaceResolveError) Unwrap() error { return e.err }
+
+// probeFontSourceLightMetrics 在纯文本提取模式下仅读约90字节head与hhea表探测垂直行度量
+// 入参: source 字体来源
+// 返回: ResolvedFont 携带隔离摘要与占位数据的结果, bool 是否成功探测
+func (r *Renderer) probeFontSourceLightMetrics(source fontSource) (ResolvedFont, bool) {
+	if source.kind != fontSourceFile || r.fontMetrics == nil {
+		return ResolvedFont{}, false
+	}
+	file, err := os.Open(source.name)
+	if err != nil {
+		return ResolvedFont{}, false
+	}
+	info, statErr := file.Stat()
+	if statErr != nil || info.IsDir() {
+		_ = file.Close()
+		return ResolvedFont{}, false
+	}
+	units, asc, desc, gap, err := basefont.ReadFontVerticalMetricsAt(file, info.Size(), source.face)
+	_ = file.Close()
+	if err != nil {
+		return ResolvedFont{}, false
+	}
+	digest := lightMetricsDigest("vmetrics", "", units, asc, desc, gap)
+	r.fontMetrics.put(digest, lightVerticalMetrics{units: units, ascender: asc, desc: desc, gap: gap}, 128)
+	return ResolvedFont{Data: lightMetricsSentinel, Source: source.name, Exact: source.exact, digest: digest}, true
+}
+
+// readRawFontSource 按字体来源键直接读取原始字体字节
+// 入参: key 规范字体缓存键
+// 返回: []byte 原始字节, error 读取错误
+func (r *Renderer) readRawFontSource(key fontSourceKey) ([]byte, error) {
+	if key.kind == fontSourceFS {
+		return fs.ReadFile(r.fontFS[key.index], key.name)
+	}
+	return os.ReadFile(key.name)
 }
 
 // readFontSource 读取独立字体并规范符号映射，保留集合中的名称和样式选择
@@ -637,7 +748,7 @@ func (r *Renderer) readFontSourceKeyWithDigest(key fontSourceKey) ([]byte, [32]b
 func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Font) ([]byte, [32]byte, *FontFace, error) {
 	actualPath := r.reader.resolvePackagePath(r.reader.ResPath(definition.FontFile))
 	archiveID := r.reader.effectiveArchiveID()
-	_, inFiles := r.reader.files[actualPath]
+	_, inFiles := r.reader.currentFiles()[actualPath]
 	if !inFiles && archiveID != 0 && r.fontSourcesCache != nil && r.fontSourcesCache.embedded != nil {
 		entry, err := r.fontSourcesCache.embedded.load(ctx, embeddedFontKey{archiveID: archiveID, path: actualPath}, func() (embeddedFontData, int, error) {
 			raw, readErr := r.reader.readFileViewContext(ctx, actualPath)
@@ -880,21 +991,6 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 	return r.fontSourcesCache.fallback, nil
 }
 
-// standardSymbolFallbackNames 返回标准符号字体缺失同名字体时的跨平台Unicode符号字体回退候选
-// 入参: names 请求字体名称列表
-// 返回: []string 符号字体回退名称列表
-func standardSymbolFallbackNames(names ...string) []string {
-	for _, name := range names {
-		switch basefont.NormalizeName(name) {
-		case "zapfdingbats", "zapfdingbatsregular", "itczapfdingbats", "zapfdingbatsitc", "dingbats", "d050000l":
-			return []string{"Segoe UI Symbol", "DejaVu Sans", "FreeSerif", "Noto Sans Symbols 2", "Noto Sans Symbols", "Apple Symbols", "Symbola", "Cambria Math", "Segoe UI Emoji"}
-		case "symbol", "symbolmt", "symbolregular", "standardsymbolsps", "standardsymbolsl":
-			return []string{"Segoe UI Symbol", "Cambria Math", "DejaVu Sans", "FreeSerif", "Noto Sans Symbols", "Apple Symbols", "Symbola", "Times New Roman"}
-		}
-	}
-	return nil
-}
-
 // fontSources 获取字体来源列表
 // 入参: fontID 字体ID, font OFD字体定义
 // 返回: []fontSource 字体来源列表
@@ -962,17 +1058,11 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 	return sources
 }
 
-// matchFontFiles 查找字体文件，首次访问目录时并发扫描并建立倒排索引
+// matchFontFiles 查找字体文件，复用按目录修改时间校验的进程级倒排索引并并发去重扫描
 // 入参: dir 字体目录, names 字体名称, bold 是否粗体, italic 是否斜体
 // 返回: []basefont.FileMatch 字体匹配列表
 func (r *Renderer) matchFontFiles(dir string, names []string, bold, italic bool) []basefont.FileMatch {
-	index, ok := r.fontSourcesCache.shared.getDirectory(dir)
-	if !ok {
-		files, _ := filepath.Glob(filepath.Join(dir, "*"))
-		index = indexFontFiles(files)
-		r.fontSourcesCache.shared.setDirectory(dir, index)
-	}
-	return index.Matches(names, bold, italic)
+	return loadProcessFontDirIndex(dir).Matches(names, bold, italic)
 }
 
 // matchFontFS 匹配字体文件系统中的字体名称
@@ -1034,4 +1124,64 @@ func (r *Renderer) fontFSNames(index int) ([]string, error) {
 		r.fontSourcesCache.shared.setNames(index, names)
 	}
 	return names, err
+}
+
+// getCandidates 读取共享字体候选列表
+// 入参: key 字体候选键
+// 返回: []fontSource 候选来源, bool 是否命中
+func (s *sharedFontSourceIndex) getCandidates(key fontCandidateKey) ([]fontSource, bool) {
+	s.mu.RLock()
+	sources, ok := s.candidates[key]
+	s.mu.RUnlock()
+	return sources, ok
+}
+
+// setCandidates 写入共享字体候选列表
+// 入参: key 字体候选键, sources 候选来源
+func (s *sharedFontSourceIndex) setCandidates(key fontCandidateKey, sources []fontSource) {
+	s.mu.Lock()
+	s.candidates[key] = sources
+	s.mu.Unlock()
+}
+
+// getFilesystem 读取共享文件系统字体索引
+// 入参: index 文件系统索引
+// 返回: *basefont.FileIndex 倒排索引, bool 是否命中
+func (s *sharedFontSourceIndex) getFilesystem(index int) (*basefont.FileIndex, bool) {
+	s.mu.RLock()
+	idx, ok := s.filesystems[index]
+	s.mu.RUnlock()
+	return idx, ok
+}
+
+// setFilesystem 写入共享文件系统字体索引
+// 入参: index 文件系统索引, idx 倒排索引
+func (s *sharedFontSourceIndex) setFilesystem(index int, idx *basefont.FileIndex) {
+	s.mu.Lock()
+	s.filesystems[index] = idx
+	s.mu.Unlock()
+}
+
+// getNames 读取共享文件系统目录条目
+// 入参: index 文件系统索引
+// 返回: []string 文件名列表, bool 是否命中
+func (s *sharedFontSourceIndex) getNames(index int) ([]string, bool) {
+	s.mu.RLock()
+	names, ok := s.names[index]
+	s.mu.RUnlock()
+	return names, ok
+}
+
+// setNames 写入共享文件系统目录条目
+// 入参: index 文件系统索引, names 文件名列表
+func (s *sharedFontSourceIndex) setNames(index int, names []string) {
+	s.mu.Lock()
+	s.names[index] = names
+	s.mu.Unlock()
+}
+
+// child 复用相同来源的文件索引、候选与数据，回退状态保持独立
+// 返回: *fontSourceCache 独立文档缓存
+func (c *fontSourceCache) child() *fontSourceCache {
+	return &fontSourceCache{shared: c.shared, data: c.data, collections: c.collections, resolved: c.resolved, embedded: c.embedded}
 }

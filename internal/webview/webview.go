@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -53,23 +54,40 @@ import (
 
 // 应用版本检查、发布下载根地址、字体、原生内存资源缓存上限及关闭兜底窗口
 const (
-	applicationVersionURL   = "https://ofdgo.aite.me/"
-	applicationDownloadURL  = "https://ofdgo.aite.me/releases/"
-	fontCacheMaxEntries     = 16
-	fontCacheMaxBytes       = 64 << 20
-	docResourceMaxBytes     = 256 << 20
-	inlineSVGMaxBytes       = 128 << 10
-	inlinePayloadMaxBytes   = 64 << 10
-	svgStreamMaxBytes       = 256 << 20
-	payloadStreamMaxBytes   = 128 << 20
-	printStreamMaxBytes     = 256 << 20
-	svgStreamTTL            = 60 * time.Second
-	engineCacheMaxBytes     = 192 << 20
-	closingForceMinInterval = 1500 * time.Millisecond
-	staticAssetCacheControl = "no-cache"
-	indexAssetCacheControl  = "no-cache"
-	nativePayloadURLKey     = "__nativePayloadUrl"
-	fontIndexCacheVersion   = 1
+	applicationVersionURL       = "https://ofdgo.aite.me/"
+	applicationDownloadURL      = "https://ofdgo.aite.me/releases/"
+	fontCacheMaxEntries         = 16
+	fontCacheMaxBytes           = 64 << 20
+	docResourceMaxBytes         = 256 << 20
+	inlineSVGMaxBytes           = 128 << 10
+	inlinePayloadMaxBytes       = 64 << 10
+	svgStreamMaxBytes           = 256 << 20
+	payloadStreamMaxBytes       = 128 << 20
+	printStreamMaxBytes         = 256 << 20
+	svgStreamTTL                = 60 * time.Second
+	engineCacheMaxBytes         = 192 << 20
+	closingForceMinInterval     = 1500 * time.Millisecond
+	staticAssetCacheControl     = "no-cache"
+	indexAssetCacheControl      = "no-cache"
+	nativePayloadURLKey         = "__nativePayloadUrl"
+	fontIndexCacheVersion       = 1
+	fastResourceMaxBytes        = 16 << 20
+	maxPooledNoEscapeJSONBuffer = 4 << 20
+)
+
+// nativeStaticMetaCache 按文件名缓存嵌入静态资产的只读字节、强ETag与Content-Type，emptyResourceBytes用于零分配空内存响应，noEscapeJSONPool复用无HTML转义编码缓冲
+var (
+	nativeStaticMetaCache sync.Map
+	emptyResourceBytes    = []byte{}
+	noEscapeJSONPool      = sync.Pool{
+		New: func() any {
+			jb := &noEscapeJSONBuffer{}
+			jb.buf.Grow(4096)
+			jb.enc = json.NewEncoder(&jb.buf)
+			jb.enc.SetEscapeHTML(false)
+			return jb
+		},
+	}
 )
 
 // host 连接桌面系统能力和共用文档业务
@@ -297,10 +315,17 @@ type callbackReadSeekCloser struct {
 	closeFn func() error
 }
 
-// staticAssetMeta 保存嵌入静态文件的强ETag与媒体类型缓存
+// staticAssetMeta 保存嵌入静态文件的只读字节、强ETag与媒体类型缓存
 type staticAssetMeta struct {
+	data        []byte
 	etag        string
 	contentType string
+}
+
+// noEscapeJSONBuffer 绑定池化字节缓冲与关闭HTML转义的JSON编码器
+type noEscapeJSONBuffer struct {
+	buf bytes.Buffer
+	enc *json.Encoder
 }
 
 // fontIndexEntry 缓存单个系统字体文件大小、修改时间与解析后的字面列表
@@ -317,9 +342,6 @@ type fontIndexCache struct {
 	Language uint16                    `json:"language"`
 	Entries  map[string]fontIndexEntry `json:"entries"`
 }
-
-// nativeStaticMetaCache 按文件名缓存嵌入静态资产的强ETag与Content-Type
-var nativeStaticMetaCache sync.Map
 
 // Run 启动共用WebUI的原生入口
 // 入参: ctx 运行Context, paths 初始文件路径, dataDir 浏览器数据目录
@@ -379,10 +401,11 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
 	bindings := make(map[string]guigo.HandlerFunc)
-	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
+	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
 	}
 	winOptions.Handler = h.httpHandler()
+	winOptions.FastResourceHandler = h.fastResource
 	winOptions.ResourceHandler = h.resource
 	winOptions.Bindings = bindings
 	winOptions.OnDrop = h.openPaths
@@ -531,6 +554,11 @@ func filterKnownResources(store *docResourceStore, engineID, docToken string, va
 			return value
 		}
 		return store.filterExistingStrings(engineID, docToken, list)
+	case string:
+		if list == "" {
+			return value
+		}
+		return store.filterExistingStrings(engineID, docToken, strings.Split(list, "\n"))
 	default:
 		return value
 	}
@@ -1202,10 +1230,11 @@ func copyFileContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size i
 	return ctx.Err()
 }
 
-// hostDirectCalls 返回跳过guigo重型并发槽直通执行的轻量控制、取消与释放类绑定名
+// hostDirectCalls 返回跳过guigo重型并发槽直通执行的轻量控制、原始流渲染、取消与释放类绑定名
 // 返回: []string 完整绑定方法名列表
 func hostDirectCalls() []string {
 	return []string{
+		"ofdgo.host.engine.callRaw",
 		"ofdgo.host.engine.cancel",
 		"ofdgo.host.engine.finish",
 		"ofdgo.host.engine.close",
@@ -1268,6 +1297,453 @@ func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) 
 		DirectCalls:        hostDirectCalls(),
 	}
 	return appOptions, winOptions, nil
+}
+
+// isContentAddressedImageKey 判断资源名是否为内容寻址的不可变SHA-256图像键
+// 入参: name 资源名称
+// 返回: bool 是否为不可变内容寻址图像键
+func isContentAddressedImageKey(name string) bool {
+	return strings.HasPrefix(name, "ofdgo-image-") && !strings.HasPrefix(name, "ofdgo-image-r")
+}
+
+// extractFastURLPath 快速提取请求URL中的原始路径段，去除协议主机、查询串与片段
+// 入参: rawURL 完整URL或站内路径
+// 返回: string 路径部分, bool 是否成功提取
+func extractFastURLPath(rawURL string) (string, bool) {
+	if rawURL == "" {
+		return "", false
+	}
+	s := rawURL
+	if s[0] != '/' {
+		idx := strings.Index(s, "://")
+		if idx < 0 {
+			return "", false
+		}
+		s = s[idx+3:]
+		slash := strings.IndexByte(s, '/')
+		if slash < 0 {
+			return "/", true
+		}
+		s = s[slash:]
+	}
+	if end := strings.IndexAny(s, "?#"); end >= 0 {
+		s = s[:end]
+	}
+	if s == "" {
+		return "/", true
+	}
+	return s, true
+}
+
+// buildMemoryResource 将只读内存字节按请求方法与范围头组装为guigo纯内存响应，范围非法时返回nil触发标准回退
+// 入参: method 请求方法, data 只读字节切片, contentType 媒体类型, cacheControl 缓存策略, etag 可选强ETag, rangeHeader Range请求头
+// 返回: *guigo.Resource 纯内存资源响应
+func buildMemoryResource(method string, data []byte, contentType, cacheControl, etag, rangeHeader string) *guigo.Resource {
+	size := int64(len(data))
+	headers := http.Header{
+		"Content-Type":          {contentType},
+		"Content-Length":        {strconv.FormatInt(size, 10)},
+		"Cache-Control":         {cacheControl},
+		"Accept-Ranges":         {"bytes"},
+		"X-OFDGo-Build-Version": {build.Version},
+	}
+	if etag != "" {
+		headers.Set("ETag", etag)
+	}
+	status := http.StatusOK
+	body := data
+	if rangeHeader != "" && method == http.MethodGet {
+		start, length, ok := parseByteRange(rangeHeader, size)
+		if !ok {
+			return nil
+		}
+		status = http.StatusPartialContent
+		body = data[start : start+length]
+		headers.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
+		headers.Set("Content-Length", strconv.FormatInt(length, 10))
+	}
+	if method == http.MethodHead || len(body) == 0 {
+		body = emptyResourceBytes
+	}
+	return &guigo.Resource{StatusCode: status, Header: headers, Bytes: body}
+}
+
+// rawPayloadMessage 将页面文本、注解或对象字段归一化为可零拷贝内嵌的JSON原始字节
+// 入参: value 原始字段值, fallback 空值回退JSON
+// 返回: json.RawMessage 合法JSON原始字节
+func rawPayloadMessage(value any, fallback string) json.RawMessage {
+	rawBytes, rawText, _ := extractPayloadField(value, fallback)
+	if len(rawBytes) > 0 {
+		return json.RawMessage(rawBytes)
+	}
+	return json.RawMessage(rawText)
+}
+
+// putNoEscapeJSONBuffer 将未超过容量上限的无转义JSON编码缓冲重置并归还至对象池
+// 入参: jb 待归还的编码缓冲
+func putNoEscapeJSONBuffer(jb *noEscapeJSONBuffer) {
+	if jb.buf.Cap() <= maxPooledNoEscapeJSONBuffer {
+		jb.buf.Reset()
+		noEscapeJSONPool.Put(jb)
+	}
+}
+
+// marshalNoEscape 以不转义HTML字符的方式将值序列化为紧凑JSON字节切片
+// 入参: value 待编码值
+// 返回: []byte JSON字节切片, error 编码错误
+func marshalNoEscape(value any) ([]byte, error) {
+	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
+	defer putNoEscapeJSONBuffer(jb)
+	jb.buf.Reset()
+	if err := jb.enc.Encode(value); err != nil {
+		return nil, err
+	}
+	raw := jb.buf.Bytes()
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	return out, nil
+}
+
+// marshalNoEscapeFrame 以关闭HTML转义方式编码元数据并拼装4字节小端长度前缀加尾部原始字节的二进制帧
+// 入参: meta 元数据值, tail 尾部原始字节切片
+// 返回: []byte 完整二进制帧, error 编码错误
+func marshalNoEscapeFrame(meta any, tail []byte) ([]byte, error) {
+	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
+	defer putNoEscapeJSONBuffer(jb)
+	jb.buf.Reset()
+	if err := jb.enc.Encode(meta); err != nil {
+		return nil, err
+	}
+	raw := jb.buf.Bytes()
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	if len(raw) > math.MaxUint32 {
+		return nil, fmt.Errorf("元数据体积超出帧上限")
+	}
+	frame := make([]byte, 4+len(raw)+len(tail))
+	binary.LittleEndian.PutUint32(frame[:4], uint32(len(raw)))
+	copy(frame[4:], raw)
+	copy(frame[4+len(raw):], tail)
+	return frame, nil
+}
+
+// marshalCallRawJSON 将响应值以无HTML转义方式封装为application/json直出Result
+// 入参: value 响应值
+// 返回: guigo.Result JSON原始直出结果, error 编码错误
+func marshalCallRawJSON(value any) (guigo.Result, error) {
+	raw, err := marshalNoEscape(value)
+	if err != nil {
+		return guigo.Result{}, err
+	}
+	return guigo.Result{RawBytes: raw, ContentType: "application/json"}, nil
+}
+
+// mayExceedInlinePayload 零假阴性快速判断结果序列化后是否有可能超过内联阈值
+// 入参: value 已编码结果, limit 内联字节阈值
+// 返回: bool 若可能超限需精确序列化则返回true
+func mayExceedInlinePayload(value any, limit int) bool {
+	rem := limit
+	return estimateJSONUpperBound(value, &rem)
+}
+
+// estimateJSONUpperBound 保守扣减JSON序列化字节预算，预算耗尽或遇未展开结构体时返回true
+// 入参: value 节点值, rem 剩余预算指针
+// 返回: bool 是否可能超限
+func estimateJSONUpperBound(value any, rem *int) bool {
+	if *rem < 0 {
+		return true
+	}
+	switch v := value.(type) {
+	case nil:
+		*rem -= 4
+	case bool:
+		*rem -= 5
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		*rem -= 24
+	case json.Number:
+		*rem -= len(v) + 2
+	case json.RawMessage:
+		*rem -= len(v)
+	case string:
+		*rem -= len(v)*6 + 2
+	case []byte:
+		*rem -= len(v)*2 + 2
+	case webui.PureJSON:
+		return estimateJSONUpperBound(v.Value, rem)
+	case *webui.PureJSON:
+		if v == nil {
+			*rem -= 4
+		} else {
+			return estimateJSONUpperBound(v.Value, rem)
+		}
+	case []string:
+		*rem -= 2 + len(v)
+		if *rem < 0 {
+			return true
+		}
+		for _, item := range v {
+			*rem -= len(item)*6 + 2
+			if *rem < 0 {
+				return true
+			}
+		}
+	case []int:
+		*rem -= 2 + len(v)*25
+	case []float64:
+		*rem -= 2 + len(v)*25
+	case []bool:
+		*rem -= 2 + len(v)*6
+	case map[string]string:
+		*rem -= 2 + len(v)*4
+		if *rem < 0 {
+			return true
+		}
+		for k, item := range v {
+			*rem -= (len(k)+len(item))*6 + 6
+			if *rem < 0 {
+				return true
+			}
+		}
+	case map[string]int:
+		*rem -= 2 + len(v)*4
+		if *rem < 0 {
+			return true
+		}
+		for k := range v {
+			*rem -= len(k)*6 + 28
+			if *rem < 0 {
+				return true
+			}
+		}
+	case map[string]bool:
+		*rem -= 2 + len(v)*4
+		if *rem < 0 {
+			return true
+		}
+		for k := range v {
+			*rem -= len(k)*6 + 10
+			if *rem < 0 {
+				return true
+			}
+		}
+	case map[string]any:
+		*rem -= 2 + len(v)*4
+		if *rem < 0 {
+			return true
+		}
+		for k, item := range v {
+			*rem -= len(k)*6 + 4
+			if estimateJSONUpperBound(item, rem) {
+				return true
+			}
+		}
+	case []any:
+		*rem -= 2 + len(v)
+		if *rem < 0 {
+			return true
+		}
+		for _, item := range v {
+			if estimateJSONUpperBound(item, rem) {
+				return true
+			}
+		}
+	default:
+		return true
+	}
+	return *rem < 0
+}
+
+// defaultFontIndexCachePath 返回系统标准用户缓存目录下的字体元数据索引文件路径
+// 返回: string 缓存文件路径，系统缓存目录不可用时返回空串
+func defaultFontIndexCachePath() string {
+	dir, err := os.UserCacheDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "ofdgo", "font_index.json")
+}
+
+// loadFontIndexCache 从磁盘读取并校验版本、平台与语言匹配的系统字体元数据缓存
+// 入参: cachePath 缓存文件路径, platform 平台标识, language 语言标识
+// 返回: map[string]fontIndexEntry 规范路径到元数据的映射, bool 是否成功命中有效缓存
+func loadFontIndexCache(cachePath string, platform, language uint16) (map[string]fontIndexEntry, bool) {
+	data, err := os.ReadFile(cachePath)
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	var cache fontIndexCache
+	if err := json.Unmarshal(data, &cache); err != nil {
+		return nil, false
+	}
+	if cache.Version != fontIndexCacheVersion || cache.Platform != platform || cache.Language != language || cache.Entries == nil {
+		return nil, false
+	}
+	return cache.Entries, true
+}
+
+// saveFontIndexCache 以同目录临时文件原子重命名的方式持久化系统字体元数据索引
+// 入参: cachePath 缓存文件路径, cache 字体索引缓存内容
+func saveFontIndexCache(cachePath string, cache fontIndexCache) {
+	dir := filepath.Dir(cachePath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return
+	}
+	data, err := json.Marshal(cache)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "font_index_*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, cachePath); err != nil {
+		_ = os.Remove(tmpName)
+	}
+}
+
+// newCallbackReadSeekCloser 创建带关闭回调的只读定位流包装器
+// 入参: rs 底层只读定位流, closeFn 关闭时执行的释放回调
+// 返回: *callbackReadSeekCloser 可关闭只读流
+func newCallbackReadSeekCloser(rs io.ReadSeeker, closeFn func() error) *callbackReadSeekCloser {
+	return &callbackReadSeekCloser{ReadSeeker: rs, closeFn: closeFn}
+}
+
+// isDevelopBuild 判断当前构建版本是否处于开发态
+// 返回: bool 开发态返回true
+func isDevelopBuild() bool {
+	return build.DisplayVersion() == "develop"
+}
+
+// normalizeNativeStaticPath 归一化原生静态资产请求路径并拦截禁用资源与无效目录路径
+// 入参: rawPath URL路径
+// 返回: string 归一化资产相对名, bool 是否有效可访问
+func normalizeNativeStaticPath(rawPath string) (string, bool) {
+	if strings.Contains(rawPath, "\\") {
+		return "", false
+	}
+	cleaned := path.Clean("/" + rawPath)
+	if cleaned != "/" && strings.HasSuffix(rawPath, "/") {
+		return "", false
+	}
+	if isBlockedStaticPath(cleaned) {
+		return "", false
+	}
+	name := strings.TrimPrefix(cleaned, "/")
+	if name == "" {
+		return "index.html", true
+	}
+	if !fs.ValidPath(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// nativeAssetContentType 按标准扩展名推断静态资产媒体类型，避免受宿主机注册表污染
+// 入参: name 资产文件名, data 文件原始字节
+// 返回: string 媒体类型
+func nativeAssetContentType(name string, data []byte) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".wasm":
+		return "application/wasm"
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".ico":
+		return "image/x-icon"
+	case ".png":
+		return "image/png"
+	}
+	if ctype := mime.TypeByExtension(filepath.Ext(name)); ctype != "" {
+		return ctype
+	}
+	return http.DetectContentType(data[:min(len(data), 512)])
+}
+
+// isBlockedStaticPath 判断桌面端静态资源路径是否属于应屏蔽的浏览器WASM文件
+// 入参: rawPath 请求URL路径
+// 返回: bool 是否应拦截返回404
+func isBlockedStaticPath(rawPath string) bool {
+	return strings.HasSuffix(rawPath, ".wasm") || strings.HasSuffix(rawPath, "wasm_exec.js") || strings.HasSuffix(rawPath, "ofdgo_work.js")
+}
+
+// contentETag 计算字节内容的前16字节SHA-256强ETag
+// 入参: data 响应字节内容
+// 返回: string 带引号的强ETag值
+func contentETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+// nativeStaticAssetMeta 获取并缓存嵌入静态文件的强ETag与媒体类型
+// 入参: name 嵌入静态文件相对路径
+// 返回: staticAssetMeta 元信息, bool 是否存在
+func nativeStaticAssetMeta(name string) (staticAssetMeta, bool) {
+	if cached, ok := nativeStaticMetaCache.Load(name); ok {
+		return cached.(staticAssetMeta), true
+	}
+	data, err := webuiassets.NativeFS.ReadFile(name)
+	if err != nil {
+		return staticAssetMeta{}, false
+	}
+	meta := staticAssetMeta{data: data, etag: contentETag(data), contentType: nativeAssetContentType(name, data)}
+	actual, _ := nativeStaticMetaCache.LoadOrStore(name, meta)
+	return actual.(staticAssetMeta), true
+}
+
+// matchETag 按RFC9110校验If-None-Match请求头是否命中目标强ETag
+// 入参: header If-None-Match请求头值, target 目标强ETag
+// 返回: bool 是否命中
+func matchETag(header, target string) bool {
+	if header == "" || target == "" {
+		return false
+	}
+	header = strings.TrimSpace(header)
+	if header == "*" {
+		return true
+	}
+	for item := range strings.SplitSeq(header, ",") {
+		candidate := strings.TrimSpace(item)
+		candidate = strings.TrimPrefix(candidate, "W/")
+		if candidate == target {
+			return true
+		}
+	}
+	return false
+}
+
+// hasConditionalHeaders 判断请求是否包含任意HTTP条件请求头
+// 入参: r HTTP请求
+// 返回: bool 是否含条件头
+func hasConditionalHeaders(r *http.Request) bool {
+	return r.Header.Get("If-None-Match") != "" || hasOtherConditionalHeaders(r)
+}
+
+// hasOtherConditionalHeaders 判断请求是否包含除If-None-Match外的其他HTTP条件头
+// 入参: r HTTP请求
+// 返回: bool 是否含其他条件头
+func hasOtherConditionalHeaders(r *http.Request) bool {
+	return r.Header.Get("If-Match") != "" ||
+		r.Header.Get("If-Modified-Since") != "" ||
+		r.Header.Get("If-Unmodified-Since") != "" ||
+		r.Header.Get("If-Range") != ""
 }
 
 // get 查询缓存并在命中时刷新最近使用顺序
@@ -1387,6 +1863,35 @@ func (s *docResourceStore) rotate(engineID string) string {
 	return token
 }
 
+// has 在短读锁下高效判断指定会话与令牌桶中是否已缓存目标只读资源并置Clock访问位
+// 入参: engineID 会话标识, token 文档令牌，空串时查询当前活跃令牌, name 资源名称
+// 返回: bool 是否存在有效缓存
+func (s *docResourceStore) has(engineID, token, name string) bool {
+	if name == "" {
+		return false
+	}
+	s.mu.RLock()
+	if token == "" {
+		token = s.engineTokens[engineID]
+	}
+	if token == "" || s.engineTokens[engineID] != token {
+		s.mu.RUnlock()
+		return false
+	}
+	bucket := s.buckets[token]
+	if bucket == nil {
+		s.mu.RUnlock()
+		return false
+	}
+	entry := bucket.items[name]
+	hit := entry != nil && len(entry.item.data) > 0
+	if hit {
+		entry.accessed.Store(true)
+	}
+	s.mu.RUnlock()
+	return hit
+}
+
 // put 将只读资源写入指定令牌桶并返回原生零拷贝直读路径及令牌是否已过期
 // 入参: engineID 会话标识, token 文档令牌, name 资源名称, mimeType 媒体类型, data 只读字节
 // 返回: string 原生资源路径, bool 令牌是否已过期
@@ -1409,7 +1914,8 @@ func (s *docResourceStore) put(engineID, token, name, mimeType string, data []by
 	}
 	var nextVersion uint64
 	if existing := bucket.items[name]; existing != nil && len(existing.item.data) > 0 {
-		if bytes.Equal(existing.item.data, data) {
+		same := isContentAddressedImageKey(name) || (len(existing.item.data) == len(data) && bytes.Equal(existing.item.data, data))
+		if same {
 			if existing.item.mime == "" && mimeType != "" {
 				existing.item.mime = mimeType
 			}
@@ -1953,6 +2459,70 @@ func (s *svgStreamStore) acquireReader(id string, track, wantPayload bool) (io.R
 	return ra, rs, size, ct, func(remove bool) {
 		once.Do(func() { s.releaseItem(id, item, false, remove) })
 	}, true, false
+}
+
+// takeBytes 在单次加锁内按方法与范围头取出上限以内的只读字节切片，一次性流读至末尾时立即释放配额
+// 入参: id 流标识, wantPayload 是否为JSON载荷流, isGet 是否为GET请求, rangeHeader Range请求头, maxBytes 允许直出的字节上限
+// 返回: []byte 响应字节切片, int64 完整流字节数, int64 范围起始偏移, int64 范围长度, string 媒体类型, bool 是否打印流, bool 是否命中
+func (s *svgStreamStore) takeBytes(id string, wantPayload, isGet bool, rangeHeader string, maxBytes int64) ([]byte, int64, int64, int64, string, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var item *svgStreamItem
+	var items map[string]*svgStreamItem
+	var order *[]string
+	var total *int64
+	var defaultCT string
+	isPrint := false
+	if wantPayload {
+		item = s.payloadItems[id]
+		items, order, total = s.payloadItems, &s.payloadOrder, &s.payloadBytes
+		defaultCT = "application/json; charset=utf-8"
+	} else if p := s.printItems[id]; p != nil {
+		item = p
+		isPrint = true
+		defaultCT = "image/svg+xml; charset=utf-8"
+	} else {
+		item = s.items[id]
+		items, order, total = s.items, &s.order, &s.totalBytes
+		defaultCT = "image/svg+xml; charset=utf-8"
+	}
+	if item == nil {
+		return nil, 0, 0, 0, "", false, false
+	}
+	size := item.size
+	start, length := int64(0), size
+	if isGet && rangeHeader != "" {
+		var ok bool
+		start, length, ok = parseByteRange(rangeHeader, size)
+		if !ok {
+			return nil, 0, 0, 0, "", false, false
+		}
+	}
+	if isGet && maxBytes > 0 && length > maxBytes {
+		return nil, 0, 0, 0, "", false, false
+	}
+	ct := item.contentType
+	if ct == "" {
+		ct = defaultCT
+	}
+	var slice []byte
+	if !isGet || length == 0 {
+		slice = emptyResourceBytes
+	} else if len(item.data) > 0 {
+		raw := item.data
+		slice = raw[start : start+length]
+	} else {
+		slice = []byte(item.text[start : start+length])
+	}
+	if !isPrint && isGet && start+length >= size {
+		if item.readers == 0 {
+			s.deleteFromLocked(id, items, order, total)
+			s.ensureTimerLocked(time.Now())
+		} else {
+			item.removePending = true
+		}
+	}
+	return slice, size, start, length, ct, isPrint, true
 }
 
 // releaseItem 对称减少一次性阅读或载荷流读取计数并在读完或超时后回收条目
@@ -2628,6 +3198,147 @@ func (h *host) engineGateLocked(id string) *engineDocGate {
 	return gate
 }
 
+// fastStreamResource 以16MiB上限同步提取SVG或JSON载荷内存流直出响应
+// 入参: method 请求方法, id 流标识, wantPayload 是否为JSON载荷流, rangeHeader Range请求头
+// 返回: *guigo.Resource 纯内存资源响应, bool 是否命中
+func (h *host) fastStreamResource(method, id string, wantPayload bool, rangeHeader string) (*guigo.Resource, bool) {
+	if h.svgStreams == nil {
+		return nil, false
+	}
+	isGet := method == http.MethodGet
+	slice, size, start, length, contentType, isPrint, ok := h.svgStreams.takeBytes(id, wantPayload, isGet, rangeHeader, fastResourceMaxBytes)
+	if !ok {
+		return nil, false
+	}
+	cacheControl := "no-store"
+	if isPrint {
+		cacheControl = "private, max-age=3600"
+	}
+	headers := http.Header{
+		"Content-Type":          {contentType},
+		"Content-Length":        {strconv.FormatInt(size, 10)},
+		"Cache-Control":         {cacheControl},
+		"Accept-Ranges":         {"bytes"},
+		"X-OFDGo-Build-Version": {build.Version},
+	}
+	status := http.StatusOK
+	if isGet && rangeHeader != "" {
+		status = http.StatusPartialContent
+		headers.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
+		headers.Set("Content-Length", strconv.FormatInt(length, 10))
+	}
+	if slice == nil {
+		slice = emptyResourceBytes
+	}
+	return &guigo.Resource{StatusCode: status, Header: headers, Bytes: slice}, true
+}
+
+// fastResource 在WebView原生线程同步直出纯内存文档资源、静态资产及16MiB以内内存流，免后台调度与管道拷贝
+// 入参: method 请求方法, rawURL 完整请求地址或站内路径, rangeHeader Range请求头, ifNoneMatch If-None-Match请求头
+// 返回: *guigo.Resource 纯内存资源响应, bool 是否同步命中
+func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*guigo.Resource, bool) {
+	if method != http.MethodGet && method != http.MethodHead {
+		return nil, false
+	}
+	urlPath, ok := extractFastURLPath(rawURL)
+	if !ok || strings.Contains(urlPath, "..") {
+		return nil, false
+	}
+	if strings.HasPrefix(urlPath, "/__native/resource/") {
+		rest := strings.TrimPrefix(urlPath, "/__native/resource/")
+		token, rawName, found := strings.Cut(rest, "/")
+		if !found || token == "" || rawName == "" || h.docResources == nil {
+			return nil, false
+		}
+		name, err := url.PathUnescape(rawName)
+		if err != nil || name == "" {
+			return nil, false
+		}
+		item, hit := h.docResources.get(token, name)
+		if !hit || (method == http.MethodGet && len(item.data) > fastResourceMaxBytes) {
+			return nil, false
+		}
+		res := buildMemoryResource(method, item.data, safeResourceMIME(item.mime, item.data), "private, max-age=31536000, immutable", "", rangeHeader)
+		return res, res != nil
+	}
+	if strings.HasPrefix(urlPath, "/__native/svg/") {
+		if ifNoneMatch != "" || h.svgStreams == nil {
+			return nil, false
+		}
+		id := strings.TrimPrefix(urlPath, "/__native/svg/")
+		if id == "" || strings.Contains(id, "/") {
+			return nil, false
+		}
+		return h.fastStreamResource(method, id, false, rangeHeader)
+	}
+	if strings.HasPrefix(urlPath, "/__native/payload/") {
+		if ifNoneMatch != "" || h.svgStreams == nil {
+			return nil, false
+		}
+		id := strings.TrimPrefix(urlPath, "/__native/payload/")
+		if id == "" || strings.Contains(id, "/") {
+			return nil, false
+		}
+		return h.fastStreamResource(method, id, true, rangeHeader)
+	}
+	if strings.HasPrefix(urlPath, "/__native/") {
+		return nil, false
+	}
+	if strings.IndexByte(urlPath, '%') >= 0 {
+		unescaped, err := url.PathUnescape(urlPath)
+		if err != nil {
+			return nil, false
+		}
+		urlPath = unescaped
+	}
+	name, valid := normalizeNativeStaticPath(urlPath)
+	if !valid {
+		return nil, false
+	}
+	var data []byte
+	var contentType, etag string
+	cacheControl := "no-store"
+	if name == "index.html" {
+		var err error
+		data, err = h.themeIndex()
+		if err != nil {
+			return nil, false
+		}
+		contentType = "text/html; charset=utf-8"
+		if !isDevelopBuild() {
+			cacheControl = indexAssetCacheControl
+			etag = contentETag(data)
+		}
+	} else {
+		meta, found := nativeStaticAssetMeta(name)
+		if !found {
+			return nil, false
+		}
+		data = meta.data
+		contentType = meta.contentType
+		if !isDevelopBuild() {
+			cacheControl = staticAssetCacheControl
+			etag = meta.etag
+		}
+	}
+	if etag != "" && matchETag(ifNoneMatch, etag) {
+		return &guigo.Resource{
+			StatusCode: http.StatusNotModified,
+			Header: http.Header{
+				"Content-Type":          {contentType},
+				"Cache-Control":         {cacheControl},
+				"ETag":                  {etag},
+				"X-OFDGo-Build-Version": {build.Version},
+			},
+		}, true
+	}
+	if method == http.MethodGet && len(data) > fastResourceMaxBytes {
+		return nil, false
+	}
+	res := buildMemoryResource(method, data, contentType, cacheControl, etag, rangeHeader)
+	return res, res != nil
+}
+
 // resource 将静态资源、只读内存文档资源、大SVG流、大JSON载荷流及文件直接交给宿主资源流
 // 入参: r 资源请求
 // 返回: *guigo.Resource 资源响应, error 读取错误
@@ -2645,6 +3356,7 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 			return nil, nil
 		}
 	}
+	rangeHeader := r.Header.Get("Range")
 	var reader io.ReaderAt
 	var size int64
 	var close func() error
@@ -2677,13 +3389,15 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		if !ok {
 			return nil, nil
 		}
-		reader, size = bytes.NewReader(item.data), int64(len(item.data))
-		contentType = safeResourceMIME(item.mime, item.data)
-		cacheControl = "private, max-age=31536000, immutable"
+		res := buildMemoryResource(r.Method, item.data, safeResourceMIME(item.mime, item.data), "private, max-age=31536000, immutable", "", rangeHeader)
+		return res, nil
 	} else if strings.HasPrefix(r.URL.Path, "/__native/svg/") {
 		id := strings.TrimPrefix(r.URL.Path, "/__native/svg/")
 		if id == "" || strings.Contains(id, "/") || h.svgStreams == nil {
 			return nil, nil
+		}
+		if res, hit := h.fastStreamResource(r.Method, id, false, rangeHeader); hit {
+			return res, nil
 		}
 		ra, _, streamSize, streamCT, releaseSVG, ok, isPrint := h.svgStreams.acquireReader(id, r.Method == http.MethodGet, false)
 		if !ok {
@@ -2701,6 +3415,9 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		if id == "" || strings.Contains(id, "/") || h.svgStreams == nil {
 			return nil, nil
 		}
+		if res, hit := h.fastStreamResource(r.Method, id, true, rangeHeader); hit {
+			return res, nil
+		}
 		ra, _, streamSize, streamCT, releasePayload, ok, _ := h.svgStreams.acquireReader(id, r.Method == http.MethodGet, true)
 		if !ok {
 			return nil, nil
@@ -2712,8 +3429,12 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		if h.files == nil {
 			return nil, nil
 		}
+		dataID := strings.TrimPrefix(r.URL.Path, "/__native/data/")
+		if data, memOK := h.files.resourceBytes(dataID); memOK {
+			return buildMemoryResource(r.Method, data, "application/octet-stream", "no-store", "", rangeHeader), nil
+		}
 		var err error
-		reader, size, close, err = h.files.resource(strings.TrimPrefix(r.URL.Path, "/__native/data/"))
+		reader, size, close, err = h.files.resource(dataID)
 		if err != nil {
 			return nil, nil
 		}
@@ -2736,14 +3457,11 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 				etag = contentETag(data)
 			}
 		} else {
-			data, err = webuiassets.NativeFS.ReadFile(name)
-			if err != nil {
-				return nil, nil
-			}
 			meta, ok := nativeStaticAssetMeta(name)
 			if !ok {
 				return nil, nil
 			}
+			data = meta.data
 			contentType = meta.contentType
 			if !isDevelopBuild() {
 				cacheControl = staticAssetCacheControl
@@ -2759,7 +3477,7 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 			}
 			return &guigo.Resource{StatusCode: http.StatusNotModified, Header: notModHeaders}, nil
 		}
-		reader, size = bytes.NewReader(data), int64(len(data))
+		return buildMemoryResource(r.Method, data, contentType, cacheControl, etag, rangeHeader), nil
 	}
 	if contentType == "" {
 		contentType = mime.TypeByExtension(filepath.Ext(r.URL.Path))
@@ -2778,8 +3496,8 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 	}
 	headers.Set("X-OFDGo-Build-Version", build.Version)
 	start, length, status := int64(0), size, http.StatusOK
-	if value := r.Header.Get("Range"); value != "" && r.Method == http.MethodGet {
-		rangeStart, rangeLength, ok := parseByteRange(value, size)
+	if rangeHeader != "" && r.Method == http.MethodGet {
+		rangeStart, rangeLength, ok := parseByteRange(rangeHeader, size)
 		if !ok {
 			return nil, nil
 		}
@@ -3206,7 +3924,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		engine.ReserveOutput = h.reserveOutput
 		engine.CleanupOutput = h.cleanupOutput
 		engine.LoadFont = h.loadFont
-		engine.SetFontDirs(systemFontDirs()...)
+		engine.ReadOnlyResources = true
 		h.tokenMu.Lock()
 		docToken := ""
 		if h.docResources != nil {
@@ -3216,6 +3934,12 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			h.svgStreams.openEngine(id, docToken)
 		}
 		h.tokenMu.Unlock()
+		if h.docResources != nil && docToken != "" {
+			engine.ImageURLPrefix = "/__native/resource/" + docToken + "/"
+			engine.KnownResource = func(name string) bool {
+				return h.docResources.has(id, "", name)
+			}
+		}
 		h.mu.Lock()
 		h.engines[id] = engine
 		if h.engineStops == nil {
@@ -3301,9 +4025,11 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			finishCall(succeeded)
 			encoded, hasManaged := h.encode(page, result)
 			delivered, wasStreamed := h.maybeStreamPayload(id, "", encoded)
+			_, isRawJSON := delivered.(json.RawMessage)
+			needEncodedDiscard := hasManaged && (wasStreamed || isRawJSON)
 			discardBatch := func() {
 				h.discard(delivered)
-				if hasManaged && wasStreamed {
+				if needEncodedDiscard {
 					h.discard(encoded)
 				}
 			}
@@ -3335,7 +4061,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 				h.batchResults = make(map[string]batchPendingResult)
 			}
 			pending := batchPendingResult{delivered: delivered}
-			if hasManaged && wasStreamed {
+			if needEncodedDiscard {
 				pending.encoded = encoded
 			}
 			h.batchResults[key] = pending
@@ -3359,116 +4085,9 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}()
 		return guigo.Result{Value: true, Discard: cancel}, nil
 	case "engine.call":
-		id := text("engine")
-		key := id + "/" + fmt.Sprint(args["id"])
-		operation, cancel := context.WithCancel(ctx)
-		defer cancel()
-		h.mu.Lock()
-		engine := h.engines[id]
-		if _, exists := h.cancels[key]; exists {
-			h.mu.Unlock()
-			return nil, fmt.Errorf("请求重复")
-		}
-		h.cancels[key] = cancel
-		var gate *engineDocGate
-		if engine != nil {
-			gate = h.engineGateLocked(id)
-		}
-		h.mu.Unlock()
-		defer func() { h.mu.Lock(); delete(h.cancels, key); h.mu.Unlock() }()
-		if engine == nil {
-			return nil, fmt.Errorf("会话已关闭")
-		}
-		callName := text("name")
-		values, _ := args["args"].([]any)
-		rotates := rotatesDocResources(callName, values)
-		clearsPrint := clearsPrintStreams(callName)
-		if rotates || clearsPrint {
-			if err := gate.lock(operation); err != nil {
-				return map[string]any{"ok": false, "error": err.Error(), "hasNativeFile": false}, nil
-			}
-			defer gate.unlock()
-		} else if callName == "ofdgoRenderPage" || callName == "ofdgoPageText" || callName == "ofdgoSVGFontData" || callName == "ofdgoPrintSide" {
-			if err := gate.rlock(operation); err != nil {
-				return map[string]any{"ok": false, "error": err.Error(), "hasNativeFile": false}, nil
-			}
-			defer gate.runlock()
-		}
-		docToken := ""
-		if h.docResources != nil {
-			docToken = h.docResources.currentToken(id)
-			if callName == "ofdgoSVGFontData" && len(values) > 0 {
-				if fontName, ok := values[0].(string); ok && fontName != "" {
-					if resURL, size, hit := h.docResources.lookup(id, docToken, fontName); hit {
-						return map[string]any{"ok": true, "hasNativeFile": false, "data": map[string]any{"url": resURL, "size": size}}, nil
-					}
-				}
-			}
-			if callName == "ofdgoRenderPage" && len(values) > 4 {
-				values = append([]any(nil), values...)
-				values[4] = filterKnownResources(h.docResources, id, docToken, values[4])
-				if len(values) > 5 {
-					values[5] = filterKnownResources(h.docResources, id, docToken, values[5])
-				}
-			}
-		}
-		var printToken uint64
-		if h.svgStreams != nil && callName == "ofdgoPrintSide" {
-			printToken = h.svgStreams.currentPrintToken(id)
-		}
-		finishCall := h.files.beginHolderCall(id, callName, values)
-		defer finishCall(false)
-		result := engine.CallDirect(operation, callName, values, func(event any) {
-			if value, ok := event.(map[string]any); ok {
-				value["id"] = args["id"]
-				h.emit("ofdgo.engine."+id, value)
-			}
-		})
-		succeeded := result != nil && result["ok"] == true
-		finishCall(succeeded)
-		if succeeded && rotates {
-			h.tokenMu.Lock()
-			if h.docResources != nil {
-				newToken := h.docResources.rotate(id)
-				docToken = newToken
-				if h.svgStreams != nil {
-					h.svgStreams.rotateDocToken(id, newToken)
-				}
-			} else if h.svgStreams != nil {
-				h.svgStreams.clearEngine(id)
-			}
-			h.tokenMu.Unlock()
-		} else if succeeded && clearsPrint && h.svgStreams != nil {
-			h.tokenMu.Lock()
-			h.svgStreams.clearEnginePrint(id)
-			h.tokenMu.Unlock()
-		}
-		pageCtx := guigo.PageContext(ctx)
-		var encoded any
-		var hasManaged bool
-		if succeeded && callName == "ofdgoRenderPage" {
-			encoded, hasManaged = h.encodeRenderPage(pageCtx, id, docToken, result)
-		} else if succeeded && callName == "ofdgoPageText" {
-			encoded, hasManaged = h.encodePageText(pageCtx, id, docToken, result)
-		} else if succeeded && callName == "ofdgoPrintSide" {
-			encoded, hasManaged = h.encodePrintSide(pageCtx, id, printToken, result)
-		} else if succeeded && callName == "ofdgoSVGFontData" {
-			encoded, hasManaged = h.encodeSVGFontData(pageCtx, id, docToken, values, result)
-		} else {
-			encoded, hasManaged = h.encode(pageCtx, result)
-		}
-		if streamed, wasStreamed := h.maybeStreamPayload(id, docToken, encoded); wasStreamed {
-			return guigo.Result{Value: streamed, Discard: func() {
-				h.discard(streamed)
-				if hasManaged {
-					h.discard(encoded)
-				}
-			}}, nil
-		}
-		if hasManaged {
-			return guigo.Result{Value: encoded, Discard: func() { h.discard(encoded) }}, nil
-		}
-		return encoded, nil
+		return h.callEngine(ctx, args, false)
+	case "engine.callRaw":
+		return h.callEngine(ctx, args, true)
 	case "open", "save", "directory":
 		window := h.waitWindow()
 		if window == nil {
@@ -3676,10 +4295,11 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if err := h.waitFonts(ctx); err != nil {
 			return nil, err
 		}
-		if streamed, wasStreamed := h.maybeStreamPayload("", "", h.fonts); wasStreamed {
-			return guigo.Result{Value: streamed, Discard: func() { h.discard(streamed) }}, nil
+		delivered, wasStreamed := h.maybeStreamPayload("", "", h.fonts)
+		if wasStreamed {
+			return guigo.Result{Value: delivered, Discard: func() { h.discard(delivered) }}, nil
 		}
-		return h.fonts, nil
+		return delivered, nil
 	case "title":
 		window := h.waitWindow()
 		h.mu.Lock()
@@ -3788,6 +4408,319 @@ func (h *host) requestWindowClose(closeFn func() error) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// callEngine 执行原生引擎业务调用，按rawMode选择单次原始流直出或传统桥接载荷返回
+// 入参: ctx 调用Context, args 请求参数映射, rawMode 是否启用callRaw单次原始流直出
+// 返回: any 调用结果或guigo.Result, error 执行错误
+func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool) (any, error) {
+	id, _ := args["engine"].(string)
+	key := id + "/" + fmt.Sprint(args["id"])
+	operation, cancel := context.WithCancel(ctx)
+	defer cancel()
+	h.mu.Lock()
+	engine := h.engines[id]
+	if _, exists := h.cancels[key]; exists {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("请求重复")
+	}
+	h.cancels[key] = cancel
+	var gate *engineDocGate
+	if engine != nil {
+		gate = h.engineGateLocked(id)
+	}
+	h.mu.Unlock()
+	defer func() { h.mu.Lock(); delete(h.cancels, key); h.mu.Unlock() }()
+	if engine == nil {
+		return nil, fmt.Errorf("会话已关闭")
+	}
+	callName, _ := args["name"].(string)
+	values, _ := args["args"].([]any)
+	rotates := rotatesDocResources(callName, values)
+	clearsPrint := clearsPrintStreams(callName)
+	if rotates || clearsPrint {
+		if err := gate.lock(operation); err != nil {
+			errMap := map[string]any{"ok": false, "error": err.Error(), "hasNativeFile": false}
+			if rawMode {
+				return marshalCallRawJSON(errMap)
+			}
+			return errMap, nil
+		}
+		defer gate.unlock()
+	} else {
+		if err := gate.rlock(operation); err != nil {
+			errMap := map[string]any{"ok": false, "error": err.Error(), "hasNativeFile": false}
+			if rawMode {
+				return marshalCallRawJSON(errMap)
+			}
+			return errMap, nil
+		}
+		defer gate.runlock()
+	}
+	docToken := ""
+	if h.docResources != nil {
+		docToken = h.docResources.currentToken(id)
+		if callName == "ofdgoSVGFontData" && len(values) > 0 {
+			if fontName, ok := values[0].(string); ok && fontName != "" {
+				if resURL, size, hit := h.docResources.lookup(id, docToken, fontName); hit {
+					hitMap := map[string]any{"ok": true, "hasNativeFile": false, "data": map[string]any{"url": resURL, "size": size}}
+					if rawMode {
+						return marshalCallRawJSON(hitMap)
+					}
+					return hitMap, nil
+				}
+			}
+		}
+		if callName == "ofdgoRenderPage" && len(values) > 4 {
+			values = append([]any(nil), values...)
+			values[4] = filterKnownResources(h.docResources, id, docToken, values[4])
+			if len(values) > 5 {
+				values[5] = filterKnownResources(h.docResources, id, docToken, values[5])
+			}
+		}
+	}
+	var printToken uint64
+	if h.svgStreams != nil && callName == "ofdgoPrintSide" {
+		printToken = h.svgStreams.currentPrintToken(id)
+	}
+	finishCall := h.files.beginHolderCall(id, callName, values)
+	defer finishCall(false)
+	var emitFn func(any)
+	if !rawMode {
+		emitFn = func(event any) {
+			if value, ok := event.(map[string]any); ok {
+				value["id"] = args["id"]
+				h.emit("ofdgo.engine."+id, value)
+			}
+		}
+	}
+	result := engine.CallDirect(operation, callName, values, emitFn)
+	succeeded := result != nil && result["ok"] == true
+	finishCall(succeeded)
+	if succeeded && rotates {
+		h.tokenMu.Lock()
+		if h.docResources != nil {
+			newToken := h.docResources.rotate(id)
+			docToken = newToken
+			if newToken != "" {
+				engine.ImageURLPrefix = "/__native/resource/" + newToken + "/"
+			} else {
+				engine.ImageURLPrefix = ""
+			}
+			if h.svgStreams != nil {
+				h.svgStreams.rotateDocToken(id, newToken)
+			}
+		} else if h.svgStreams != nil {
+			h.svgStreams.clearEngine(id)
+		}
+		h.tokenMu.Unlock()
+	} else if succeeded && clearsPrint && h.svgStreams != nil {
+		h.tokenMu.Lock()
+		h.svgStreams.clearEnginePrint(id)
+		h.tokenMu.Unlock()
+	}
+	pageCtx := guigo.PageContext(ctx)
+	if rawMode {
+		return h.encodeCallRaw(pageCtx, id, docToken, printToken, callName, values, result)
+	}
+	var encoded any
+	var hasManaged bool
+	if succeeded && callName == "ofdgoRenderPage" {
+		encoded, hasManaged = h.encodeRenderPage(pageCtx, id, docToken, result)
+	} else if succeeded && callName == "ofdgoPageText" {
+		encoded, hasManaged = h.encodePageText(pageCtx, id, docToken, result)
+	} else if succeeded && callName == "ofdgoPrintSide" {
+		encoded, hasManaged = h.encodePrintSide(pageCtx, id, printToken, result)
+	} else if succeeded && callName == "ofdgoSVGFontData" {
+		encoded, hasManaged = h.encodeSVGFontData(pageCtx, id, docToken, values, result)
+	} else {
+		encoded, hasManaged = h.encode(pageCtx, result)
+	}
+	delivered, wasStreamed := h.maybeStreamPayload(id, docToken, encoded)
+	if wasStreamed {
+		return guigo.Result{Value: delivered, Discard: func() {
+			h.discard(delivered)
+			if hasManaged {
+				h.discard(encoded)
+			}
+		}}, nil
+	}
+	if hasManaged {
+		return guigo.Result{Value: delivered, Discard: func() { h.discard(encoded) }}, nil
+	}
+	return delivered, nil
+}
+
+// encodeCallRaw 将引擎调用结果编码为callRaw单次原始字节帧或无转义JSON直出响应
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, printToken 打印流令牌, callName 业务方法名, args 请求参数, result 原生调用结果
+// 返回: guigo.Result 原始流响应, error 编码错误
+func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, printToken uint64, callName string, args []any, result map[string]any) (guigo.Result, error) {
+	succeeded := result != nil && result["ok"] == true
+	if succeeded && callName == "ofdgoRenderPage" {
+		if data, ok := result["data"].(map[string]any); ok {
+			out := make(map[string]any, len(data)+2)
+			var svgBytes []byte
+			hasNative := false
+			hasManaged := false
+			imagesFallback := false
+			for key, item := range data {
+				switch key {
+				case "svg":
+					switch svgVal := item.(type) {
+					case []byte:
+						svgBytes = svgVal
+					case string:
+						svgBytes = []byte(svgVal)
+					}
+				case "images":
+					val, itemNative := h.encodeRenderImagesTracked(ctx, engineID, docToken, item)
+					out[key] = val
+					if itemNative {
+						hasNative = true
+						hasManaged = true
+						imagesFallback = true
+					}
+				case "fonts":
+					val, itemNative := h.encodeRenderFontsTracked(ctx, engineID, docToken, item)
+					out[key] = val
+					if itemNative {
+						hasNative = true
+						hasManaged = true
+					}
+				case "text":
+					out[key] = rawPayloadMessage(item, "{}")
+				case "annotations":
+					out[key] = rawPayloadMessage(item, "[]")
+				case "objects":
+					if item == nil {
+						continue
+					}
+					switch item.(type) {
+					case []byte, string, json.RawMessage:
+						out[key] = rawPayloadMessage(item, "[]")
+					default:
+						out[key] = item
+					}
+				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "links", "trustedSvg":
+					out[key] = item
+				default:
+					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
+					out[key] = val
+					if itemNative {
+						hasNative = true
+					}
+					if itemManaged {
+						hasManaged = true
+					}
+				}
+			}
+			out["svg"] = ""
+			if imagesFallback {
+				out["trustedSvg"] = false
+			}
+			meta := make(map[string]any, len(result)+1)
+			for key, item := range result {
+				if key == "data" {
+					meta[key] = out
+				} else {
+					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
+					meta[key] = val
+					if itemNative {
+						hasNative = true
+					}
+					if itemManaged {
+						hasManaged = true
+					}
+				}
+			}
+			meta["hasNativeFile"] = hasNative
+			frame, err := marshalNoEscapeFrame(meta, svgBytes)
+			if err != nil {
+				if hasManaged {
+					h.discard(meta)
+				}
+				return guigo.Result{}, err
+			}
+			return guigo.Result{RawBytes: frame, ContentType: "application/octet-stream"}, nil
+		}
+	}
+	if succeeded && callName == "ofdgoPageText" {
+		if data, ok := result["data"].(map[string]any); ok {
+			out := make(map[string]any, len(data))
+			hasNative := false
+			hasManaged := false
+			for key, item := range data {
+				switch key {
+				case "text":
+					out[key] = rawPayloadMessage(item, "{}")
+				case "annotations":
+					out[key] = rawPayloadMessage(item, "[]")
+				case "objects":
+					if item == nil {
+						continue
+					}
+					switch item.(type) {
+					case []byte, string, json.RawMessage:
+						out[key] = rawPayloadMessage(item, "[]")
+					default:
+						out[key] = item
+					}
+				case "index":
+					out[key] = item
+				default:
+					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
+					out[key] = val
+					if itemNative {
+						hasNative = true
+					}
+					if itemManaged {
+						hasManaged = true
+					}
+				}
+			}
+			payload := make(map[string]any, len(result)+1)
+			for key, item := range result {
+				if key == "data" {
+					payload[key] = out
+				} else {
+					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
+					payload[key] = val
+					if itemNative {
+						hasNative = true
+					}
+					if itemManaged {
+						hasManaged = true
+					}
+				}
+			}
+			payload["hasNativeFile"] = hasNative
+			res, err := marshalCallRawJSON(payload)
+			if err != nil {
+				if hasManaged {
+					h.discard(payload)
+				}
+				return guigo.Result{}, err
+			}
+			return res, nil
+		}
+	}
+	var encoded any
+	var hasManaged bool
+	if succeeded && callName == "ofdgoSVGFontData" {
+		encoded, hasManaged = h.encodeSVGFontData(ctx, engineID, docToken, args, result)
+	} else if succeeded && callName == "ofdgoPrintSide" {
+		encoded, hasManaged = h.encodePrintSide(ctx, engineID, printToken, result)
+	} else {
+		encoded, hasManaged = h.encode(ctx, result)
+	}
+	res, err := marshalCallRawJSON(encoded)
+	if err != nil {
+		if hasManaged {
+			h.discard(encoded)
+		}
+		return guigo.Result{}, err
+	}
+	return res, nil
 }
 
 // encodePayloadFields 对大体积text、annotations与objects载荷按64KiB阈值分流至一次性内存流
@@ -3907,6 +4840,7 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 	out := make(map[string]any, len(data)+4)
 	hasNative := h.encodePayloadFields(engineID, docToken, data, out)
 	hasManaged := hasNative
+	imagesFallback := false
 	for key, item := range data {
 		switch key {
 		case "text", "annotations", "objects":
@@ -3917,6 +4851,7 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 			if itemNative {
 				hasNative = true
 				hasManaged = true
+				imagesFallback = true
 			}
 		case "fonts":
 			val, itemNative := h.encodeRenderFontsTracked(ctx, engineID, docToken, item)
@@ -3926,27 +4861,53 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 				hasManaged = true
 			}
 		case "svg":
-			if svgStr, isStr := item.(string); isStr && len(svgStr) > inlineSVGMaxBytes && h.svgStreams != nil {
-				var svgURL string
-				var expired bool
-				if h.docResources != nil {
-					svgURL, expired = h.svgStreams.putSVGForDoc(engineID, docToken, svgStr)
+			switch svgVal := item.(type) {
+			case []byte:
+				if len(svgVal) > inlineSVGMaxBytes && h.svgStreams != nil {
+					var svgURL string
+					var expired bool
+					if h.docResources != nil {
+						svgURL, expired = h.svgStreams.putStream(engineID, docToken, true, svgVal, "", "/__native/svg/", "image/svg+xml; charset=utf-8", false)
+					} else {
+						svgURL, expired = h.svgStreams.putStream(engineID, "", false, svgVal, "", "/__native/svg/", "image/svg+xml; charset=utf-8", false)
+					}
+					if svgURL != "" {
+						out["svgUrl"] = svgURL
+						out["svgBytes"] = len(svgVal)
+						hasManaged = true
+					} else if expired {
+						out[key] = ""
+					} else {
+						out[key] = string(svgVal)
+					}
 				} else {
-					svgURL, expired = h.svgStreams.putStream(engineID, "", false, nil, svgStr, "/__native/svg/", "image/svg+xml; charset=utf-8", false)
+					out[key] = string(svgVal)
 				}
-				if svgURL != "" {
-					out["svgUrl"] = svgURL
-					out["svgBytes"] = len(svgStr)
-					hasManaged = true
-				} else if expired {
-					out[key] = ""
+			case string:
+				if len(svgVal) > inlineSVGMaxBytes && h.svgStreams != nil {
+					var svgURL string
+					var expired bool
+					if h.docResources != nil {
+						svgURL, expired = h.svgStreams.putSVGForDoc(engineID, docToken, svgVal)
+					} else {
+						svgURL, expired = h.svgStreams.putStream(engineID, "", false, nil, svgVal, "/__native/svg/", "image/svg+xml; charset=utf-8", false)
+					}
+					if svgURL != "" {
+						out["svgUrl"] = svgURL
+						out["svgBytes"] = len(svgVal)
+						hasManaged = true
+					} else if expired {
+						out[key] = ""
+					} else {
+						out[key] = svgVal
+					}
 				} else {
-					out[key] = item
+					out[key] = svgVal
 				}
-			} else {
+			default:
 				out[key] = item
 			}
-		case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "links":
+		case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "links", "trustedSvg":
 			out[key] = item
 		default:
 			val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -3958,6 +4919,9 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 				hasManaged = true
 			}
 		}
+	}
+	if imagesFallback {
+		out["trustedSvg"] = false
 	}
 	encoded := make(map[string]any, len(result)+1)
 	for key, item := range result {
@@ -4038,15 +5002,30 @@ func (h *host) encodePrintSide(ctx context.Context, engineID string, printToken 
 	hasManaged := false
 	for key, item := range data {
 		if key == "svg" {
-			if svgStr, isStr := item.(string); isStr && len(svgStr) > inlineSVGMaxBytes && h.svgStreams != nil {
-				if svgURL := h.svgStreams.putPrintText(engineID, printToken, svgStr); svgURL != "" {
-					out["svgUrl"] = svgURL
-					out["svgBytes"] = len(svgStr)
-					hasManaged = true
-					continue
+			switch svgVal := item.(type) {
+			case []byte:
+				if len(svgVal) > inlineSVGMaxBytes && h.svgStreams != nil {
+					if svgURL := h.svgStreams.putPrint(engineID, printToken, svgVal); svgURL != "" {
+						out["svgUrl"] = svgURL
+						out["svgBytes"] = len(svgVal)
+						hasManaged = true
+						continue
+					}
 				}
+				out[key] = string(svgVal)
+			case string:
+				if len(svgVal) > inlineSVGMaxBytes && h.svgStreams != nil {
+					if svgURL := h.svgStreams.putPrintText(engineID, printToken, svgVal); svgURL != "" {
+						out["svgUrl"] = svgURL
+						out["svgBytes"] = len(svgVal)
+						hasManaged = true
+						continue
+					}
+				}
+				out[key] = svgVal
+			default:
+				out[key] = item
 			}
-			out[key] = item
 			continue
 		}
 		val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -4328,16 +5307,19 @@ func (h *host) encodeValueTracked(ctx context.Context, value any) (any, bool, bo
 	}
 }
 
-// maybeStreamPayload 当任意调用JSON序列化结果超过64KiB阈值时统一分流至一次性/__native/payload/内存流
+// maybeStreamPayload 当任意调用JSON序列化结果超过64KiB阈值时统一分流至一次性/__native/payload/内存流，未超阈值直接返回已序列化RawMessage
 // 入参: engineID 会话标识, docToken 当前文档资源令牌, encoded 已编码调用结果
-// 返回: any 替换后的载荷描述符或原结果, bool 是否已分流至一次性载荷流
+// 返回: any 替换后的载荷描述符或已序列化RawMessage, bool 是否已分流至一次性载荷流
 func (h *host) maybeStreamPayload(engineID, docToken string, encoded any) (any, bool) {
 	if h.svgStreams == nil || encoded == nil || !mayExceedInlinePayload(encoded, inlinePayloadMaxBytes) {
 		return encoded, false
 	}
-	raw, err := json.Marshal(encoded)
-	if err != nil || len(raw) <= inlinePayloadMaxBytes {
+	raw, err := marshalNoEscape(encoded)
+	if err != nil {
 		return encoded, false
+	}
+	if len(raw) <= inlinePayloadMaxBytes {
+		return json.RawMessage(raw), false
 	}
 	var payloadURL string
 	if h.docResources != nil && docToken != "" {
@@ -4346,124 +5328,9 @@ func (h *host) maybeStreamPayload(engineID, docToken string, encoded any) (any, 
 		payloadURL, _ = h.svgStreams.putStream(engineID, "", false, raw, "", "/__native/payload/", "application/json; charset=utf-8", true)
 	}
 	if payloadURL == "" {
-		return encoded, false
+		return json.RawMessage(raw), false
 	}
 	return map[string]any{nativePayloadURLKey: payloadURL}, true
-}
-
-// mayExceedInlinePayload 零假阴性快速判断结果序列化后是否有可能超过内联阈值
-// 入参: value 已编码结果, limit 内联字节阈值
-// 返回: bool 若可能超限需精确序列化则返回true
-func mayExceedInlinePayload(value any, limit int) bool {
-	rem := limit
-	return estimateJSONUpperBound(value, &rem)
-}
-
-// estimateJSONUpperBound 保守扣减JSON序列化字节预算，预算耗尽或遇未展开结构体时返回true
-// 入参: value 节点值, rem 剩余预算指针
-// 返回: bool 是否可能超限
-func estimateJSONUpperBound(value any, rem *int) bool {
-	if *rem < 0 {
-		return true
-	}
-	switch v := value.(type) {
-	case nil:
-		*rem -= 4
-	case bool:
-		*rem -= 5
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
-		*rem -= 24
-	case json.Number:
-		*rem -= len(v) + 2
-	case json.RawMessage:
-		*rem -= len(v)
-	case string:
-		*rem -= len(v)*6 + 2
-	case []byte:
-		*rem -= len(v)*2 + 2
-	case webui.PureJSON:
-		return estimateJSONUpperBound(v.Value, rem)
-	case *webui.PureJSON:
-		if v == nil {
-			*rem -= 4
-		} else {
-			return estimateJSONUpperBound(v.Value, rem)
-		}
-	case []string:
-		*rem -= 2 + len(v)
-		if *rem < 0 {
-			return true
-		}
-		for _, item := range v {
-			*rem -= len(item)*6 + 2
-			if *rem < 0 {
-				return true
-			}
-		}
-	case []int:
-		*rem -= 2 + len(v)*25
-	case []float64:
-		*rem -= 2 + len(v)*25
-	case []bool:
-		*rem -= 2 + len(v)*6
-	case map[string]string:
-		*rem -= 2 + len(v)*4
-		if *rem < 0 {
-			return true
-		}
-		for k, item := range v {
-			*rem -= (len(k)+len(item))*6 + 6
-			if *rem < 0 {
-				return true
-			}
-		}
-	case map[string]int:
-		*rem -= 2 + len(v)*4
-		if *rem < 0 {
-			return true
-		}
-		for k := range v {
-			*rem -= len(k)*6 + 28
-			if *rem < 0 {
-				return true
-			}
-		}
-	case map[string]bool:
-		*rem -= 2 + len(v)*4
-		if *rem < 0 {
-			return true
-		}
-		for k := range v {
-			*rem -= len(k)*6 + 10
-			if *rem < 0 {
-				return true
-			}
-		}
-	case map[string]any:
-		*rem -= 2 + len(v)*4
-		if *rem < 0 {
-			return true
-		}
-		for k, item := range v {
-			*rem -= len(k)*6 + 4
-			if estimateJSONUpperBound(item, rem) {
-				return true
-			}
-		}
-	case []any:
-		*rem -= 2 + len(v)
-		if *rem < 0 {
-			return true
-		}
-		for _, item := range v {
-			if estimateJSONUpperBound(item, rem) {
-				return true
-			}
-		}
-	default:
-		return true
-	}
-	return *rem < 0
 }
 
 // discard 释放页面未接收的临时结果、大SVG流及JSON大载荷流
@@ -4770,213 +5637,6 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 	return nil
 }
 
-// defaultFontIndexCachePath 返回系统标准用户缓存目录下的字体元数据索引文件路径
-// 返回: string 缓存文件路径，系统缓存目录不可用时返回空串
-func defaultFontIndexCachePath() string {
-	dir, err := os.UserCacheDir()
-	if err != nil || dir == "" {
-		return ""
-	}
-	return filepath.Join(dir, "ofdgo", "font_index_v1.json")
-}
-
-// loadFontIndexCache 从磁盘读取并校验版本、平台与语言匹配的系统字体元数据缓存
-// 入参: cachePath 缓存文件路径, platform 平台标识, language 语言标识
-// 返回: map[string]fontIndexEntry 规范路径到元数据的映射, bool 是否成功命中有效缓存
-func loadFontIndexCache(cachePath string, platform, language uint16) (map[string]fontIndexEntry, bool) {
-	data, err := os.ReadFile(cachePath)
-	if err != nil || len(data) == 0 {
-		return nil, false
-	}
-	var cache fontIndexCache
-	if err := json.Unmarshal(data, &cache); err != nil {
-		return nil, false
-	}
-	if cache.Version != fontIndexCacheVersion || cache.Platform != platform || cache.Language != language || cache.Entries == nil {
-		return nil, false
-	}
-	return cache.Entries, true
-}
-
-// saveFontIndexCache 以同目录临时文件原子重命名的方式持久化系统字体元数据索引
-// 入参: cachePath 缓存文件路径, cache 字体索引缓存内容
-func saveFontIndexCache(cachePath string, cache fontIndexCache) {
-	dir := filepath.Dir(cachePath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return
-	}
-	data, err := json.Marshal(cache)
-	if err != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(dir, "font_index_*.tmp")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	_, writeErr := tmp.Write(data)
-	closeErr := tmp.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(tmpName)
-		return
-	}
-	if err := os.Rename(tmpName, cachePath); err != nil {
-		_ = os.Remove(tmpName)
-	}
-}
-
-// Close 满足io.Closer接口且不执行额外操作
-// 返回: error 恒为nil
-func (nopCloseReadSeeker) Close() error {
-	return nil
-}
-
-// newCallbackReadSeekCloser 创建带关闭回调的只读定位流包装器
-// 入参: rs 底层只读定位流, closeFn 关闭时执行的释放回调
-// 返回: *callbackReadSeekCloser 可关闭只读流
-func newCallbackReadSeekCloser(rs io.ReadSeeker, closeFn func() error) *callbackReadSeekCloser {
-	return &callbackReadSeekCloser{ReadSeeker: rs, closeFn: closeFn}
-}
-
-// Close 幂等触发底层资源释放回调
-// 返回: error 关闭错误
-func (r *callbackReadSeekCloser) Close() error {
-	var err error
-	r.once.Do(func() {
-		if r.closeFn != nil {
-			err = r.closeFn()
-		}
-	})
-	return err
-}
-
-// isDevelopBuild 判断当前构建版本是否处于开发态
-// 返回: bool 开发态返回true
-func isDevelopBuild() bool {
-	return build.DisplayVersion() == "develop"
-}
-
-// normalizeNativeStaticPath 归一化原生静态资产请求路径并拦截禁用资源与无效目录路径
-// 入参: rawPath URL路径
-// 返回: string 归一化资产相对名, bool 是否有效可访问
-func normalizeNativeStaticPath(rawPath string) (string, bool) {
-	if strings.Contains(rawPath, "\\") {
-		return "", false
-	}
-	cleaned := path.Clean("/" + rawPath)
-	if cleaned != "/" && strings.HasSuffix(rawPath, "/") {
-		return "", false
-	}
-	if isBlockedStaticPath(cleaned) {
-		return "", false
-	}
-	name := strings.TrimPrefix(cleaned, "/")
-	if name == "" {
-		return "index.html", true
-	}
-	if !fs.ValidPath(name) {
-		return "", false
-	}
-	return name, true
-}
-
-// nativeAssetContentType 按标准扩展名推断静态资产媒体类型，避免受宿主机注册表污染
-// 入参: name 资产文件名, data 文件原始字节
-// 返回: string 媒体类型
-func nativeAssetContentType(name string, data []byte) string {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".wasm":
-		return "application/wasm"
-	case ".js", ".mjs":
-		return "text/javascript; charset=utf-8"
-	case ".css":
-		return "text/css; charset=utf-8"
-	case ".html", ".htm":
-		return "text/html; charset=utf-8"
-	case ".json":
-		return "application/json; charset=utf-8"
-	case ".svg":
-		return "image/svg+xml"
-	case ".ico":
-		return "image/x-icon"
-	case ".png":
-		return "image/png"
-	}
-	if ctype := mime.TypeByExtension(filepath.Ext(name)); ctype != "" {
-		return ctype
-	}
-	return http.DetectContentType(data[:min(len(data), 512)])
-}
-
-// isBlockedStaticPath 判断桌面端静态资源路径是否属于应屏蔽的浏览器WASM文件
-// 入参: rawPath 请求URL路径
-// 返回: bool 是否应拦截返回404
-func isBlockedStaticPath(rawPath string) bool {
-	return strings.HasSuffix(rawPath, ".wasm") || strings.HasSuffix(rawPath, "wasm_exec.js") || strings.HasSuffix(rawPath, "ofdgo_work.js")
-}
-
-// contentETag 计算字节内容的前16字节SHA-256强ETag
-// 入参: data 响应字节内容
-// 返回: string 带引号的强ETag值
-func contentETag(data []byte) string {
-	sum := sha256.Sum256(data)
-	return `"` + hex.EncodeToString(sum[:16]) + `"`
-}
-
-// nativeStaticAssetMeta 获取并缓存嵌入静态文件的强ETag与媒体类型
-// 入参: name 嵌入静态文件相对路径
-// 返回: staticAssetMeta 元信息, bool 是否存在
-func nativeStaticAssetMeta(name string) (staticAssetMeta, bool) {
-	if cached, ok := nativeStaticMetaCache.Load(name); ok {
-		return cached.(staticAssetMeta), true
-	}
-	data, err := webuiassets.NativeFS.ReadFile(name)
-	if err != nil {
-		return staticAssetMeta{}, false
-	}
-	meta := staticAssetMeta{etag: contentETag(data), contentType: nativeAssetContentType(name, data)}
-	actual, _ := nativeStaticMetaCache.LoadOrStore(name, meta)
-	return actual.(staticAssetMeta), true
-}
-
-// matchETag 按RFC9110校验If-None-Match请求头是否命中目标强ETag
-// 入参: header If-None-Match请求头值, target 目标强ETag
-// 返回: bool 是否命中
-func matchETag(header, target string) bool {
-	if header == "" || target == "" {
-		return false
-	}
-	header = strings.TrimSpace(header)
-	if header == "*" {
-		return true
-	}
-	for item := range strings.SplitSeq(header, ",") {
-		candidate := strings.TrimSpace(item)
-		candidate = strings.TrimPrefix(candidate, "W/")
-		if candidate == target {
-			return true
-		}
-	}
-	return false
-}
-
-// hasConditionalHeaders 判断请求是否包含任意HTTP条件请求头
-// 入参: r HTTP请求
-// 返回: bool 是否含条件头
-func hasConditionalHeaders(r *http.Request) bool {
-	return r.Header.Get("If-None-Match") != "" || hasOtherConditionalHeaders(r)
-}
-
-// hasOtherConditionalHeaders 判断请求是否包含除If-None-Match外的其他HTTP条件头
-// 入参: r HTTP请求
-// 返回: bool 是否含其他条件头
-func hasOtherConditionalHeaders(r *http.Request) bool {
-	return r.Header.Get("If-Match") != "" ||
-		r.Header.Get("If-Modified-Since") != "" ||
-		r.Header.Get("If-Unmodified-Since") != "" ||
-		r.Header.Get("If-Range") != ""
-}
-
 // readFontFile 读取单个系统字体文件字节
 // 入参: path 字体文件路径
 // 返回: []byte 字体文件数据, error 读取错误
@@ -5193,4 +5853,22 @@ func (h *host) close() {
 		h.runtime.Clear()
 	}
 	_ = h.files.close()
+}
+
+// Close 满足io.Closer接口且不执行额外操作
+// 返回: error 恒为nil
+func (nopCloseReadSeeker) Close() error {
+	return nil
+}
+
+// Close 幂等触发底层资源释放回调
+// 返回: error 关闭错误
+func (r *callbackReadSeekCloser) Close() error {
+	var err error
+	r.once.Do(func() {
+		if r.closeFn != nil {
+			err = r.closeFn()
+		}
+	})
+	return err
 }

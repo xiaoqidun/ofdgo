@@ -205,13 +205,6 @@ func fillWhiteBackground(img image.Image) image.Image {
 	return dst
 }
 
-// RenderTo 按格式渲染单页，JPEG使用95画质
-// 入参: page 页面内容, writer 输出流, format svg、pdf、xps、oxps、openxps、png、jpg、jpeg或txt
-// 返回: error 错误信息
-func (r *Renderer) RenderTo(page *PageContent, writer io.Writer, format string) error {
-	return r.RenderToContext(context.Background(), page, writer, format)
-}
-
 // rendererUsesDefaultBackends 判断渲染器全部非空后端是否均为内置线程安全默认实现
 // 入参: b 后端组合
 // 返回: bool 是否可安全用于Fork多核并行渲染
@@ -225,6 +218,422 @@ func rendererUsesDefaultBackends(b RenderBackends) bool {
 		(b.SVG == nil || sameBackend(b.SVG, def.SVG)) &&
 		(b.PDF == nil || sameBackend(b.PDF, def.PDF)) &&
 		(b.XPS == nil || sameBackend(b.XPS, def.XPS))
+}
+
+// planRasterParallelWorkers 根据内存预算规划多页光栅并发数与单页内部编码核数
+// 入参: ctx 取消Context, r 渲染器, doc 文档定义, indices 导出页索引, totalWorkers 可用总核数, pool 共享转换调度器
+// 返回: int 页面并发数, int 单页内部并发核数
+func planRasterParallelWorkers(ctx context.Context, r *Renderer, doc *Document, indices []int, totalWorkers int, pool *ConversionPool) (int, int) {
+	return planRasterParallelWorkersMode(ctx, r, doc, indices, totalWorkers, pool, false)
+}
+
+// planRasterParallelWorkersMode 根据内存预算与是否条带流式PNG规划多页光栅并发数与单页内部编码核数
+// 入参: ctx 取消Context, r 渲染器, doc 文档定义, indices 导出页索引, totalWorkers 可用总核数, pool 共享转换调度器, streamingPNG 是否走无整页画布条带流式PNG编码
+// 返回: int 页面并发数, int 单页内部并发核数
+func planRasterParallelWorkersMode(ctx context.Context, r *Renderer, doc *Document, indices []int, totalWorkers int, pool *ConversionPool, streamingPNG bool) (int, int) {
+	maxPages := min(len(indices), max(1, totalWorkers))
+	memBudget := int64(defaultRasterParallelBudget)
+	if pool != nil {
+		if lim := pool.memoryLimit(); lim > 0 {
+			memBudget = lim
+		}
+	} else if rt := r.runtime(); rt != nil && rt.pool != nil {
+		if lim := rt.pool.memoryLimit(); lim > 0 {
+			memBudget = lim
+		}
+	}
+	var canvasBytes int64
+	if len(indices) > 0 && doc != nil && indices[0] >= 0 && indices[0] < len(doc.Pages.Page) {
+		if hdr, err := r.reader.readPageHeaderContext(ctx, doc.Pages.Page[indices[0]]); err == nil {
+			canvasBytes = estimateRasterPageBytes(r, &hdr)
+		}
+	}
+	var pageEst int64
+	if streamingPNG {
+		pageEst = max(canvasBytes/4, int64(8<<20))
+	} else {
+		pageEst = max(canvasBytes, int64(16<<20))
+	}
+	pageWorkers := max(1, min(int(memBudget/pageEst), maxPages))
+	if totalWorkers >= 8 && pageWorkers > totalWorkers/4 {
+		pageWorkers = max(2, totalWorkers/4)
+	}
+	innerWorkers := max(1, totalWorkers/pageWorkers)
+	return pageWorkers, innerWorkers
+}
+
+// formatPDFDate 将OFD或ISO日期文本规范化为PDF标准日期字符串
+// 入参: raw 原始日期文本
+// 返回: string PDF日期字符串, bool 是否解析成功
+func formatPDFDate(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(s, "D:") {
+		if _, err := pdfgo.ParseDate(s); err == nil {
+			return s, true
+		}
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return "D:" + t.Format("20060102"), true
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z07:00", "2006-01-02 15:04:05Z07:00"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return pdfgo.FormatDate(t), true
+		}
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "20060102150405"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return "D:" + t.Format("20060102150405"), true
+		}
+	}
+	if t, err := time.Parse("20060102", s); err == nil {
+		return "D:" + t.Format("20060102"), true
+	}
+	if t, err := pdfgo.ParseDate(s); err == nil && t.Year() > 0 && t.Year() <= 9999 {
+		return pdfgo.FormatDate(t), true
+	}
+	return "", false
+}
+
+// buildPDFInfoDict 构造符合PDF标准的文档信息字典
+// 入参: r 渲染器
+// 返回: pdfgo.Dictionary 文档信息字典, error 文本编码错误
+func buildPDFInfoDict(r *Renderer) (pdfgo.Dictionary, error) {
+	var info DocInfo
+	if r.reader != nil {
+		if docInfo, err := r.reader.DocInfo(); err == nil && docInfo != nil {
+			info = *docInfo
+		}
+	}
+	creator := info.Creator
+	if creator == "" {
+		creator = ofdCreator
+	}
+	var kwParts []string
+	for _, kw := range info.Keywords {
+		if trimmed := strings.TrimSpace(kw); trimmed != "" {
+			kwParts = append(kwParts, trimmed)
+		}
+	}
+	keywords := strings.Join(kwParts, ", ")
+	dict := make(pdfgo.Dictionary)
+	for _, field := range []struct {
+		key   pdfgo.Name
+		value string
+	}{{"Title", info.Title}, {"Subject", info.Subject}, {"Author", info.Author}, {"Keywords", keywords}, {"Creator", creator}} {
+		if field.value == "" {
+			continue
+		}
+		encoded, err := pdfgo.EncodeTextString(field.value)
+		if err != nil {
+			return nil, err
+		}
+		dict[field.key] = encoded
+	}
+	dict["Producer"] = pdfgo.String(ofdCreator)
+	if created, ok := formatPDFDate(info.CreationDate); ok {
+		dict["CreationDate"] = pdfgo.String(created)
+	} else {
+		dict["CreationDate"] = pdfgo.String(pdfgo.FormatDate(time.Now().UTC()))
+	}
+	if modified, ok := formatPDFDate(info.ModDate); ok {
+		dict["ModDate"] = pdfgo.String(modified)
+	}
+	return dict, nil
+}
+
+// compilePDFPage 在独立Goroutine或主Goroutine中完成单页内容读取、单遍内容流生成与零锁私有Flate预压缩
+// 入参: ctx 取消Context, r 当前工作渲染器, session 共享PDF会话, page 页面描述, checkNav 是否检查页面导航, zw 工作Goroutine私有压缩器指针, zbuf 复用压缩缓冲, localFonts 工作Goroutine私有字体来源缓存
+// 返回: pdfCompiledPage 编译结果, int 原始未压缩字节数
+func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession, page RenderDocumentPage, checkNav bool, zw **zlib.Writer, zbuf *bytes.Buffer, localFonts map[pdfFontSourceKey]*codecpdf.FontSource) (pdfCompiledPage, int) {
+	content, err := page.ReadContent(ctx, r.reader)
+	if err != nil {
+		return pdfCompiledPage{err: fmt.Errorf("failed to read page: %w", err)}, 0
+	}
+	pdfOut := newPDFPageRenderer(session, ctx, r, page.Box.W, page.Box.H)
+	pdfOut.localFontSources = localFonts
+	renderErr := pdfOut.renderPage(content, false)
+	if renderErr != nil {
+		return pdfCompiledPage{err: renderErr}, 0
+	}
+	if pdfOut.imageError != nil {
+		return pdfCompiledPage{err: pdfOut.imageError}, 0
+	}
+	raw := pdfOut.content.Bytes()
+	digest := sha256.Sum256(raw)
+	compressed, nextZW, err := pdfgo.CompressFlate(*zw, zbuf, session.compressLevel, raw)
+	*zw = nextZW
+	if err != nil {
+		return pdfCompiledPage{err: err}, 0
+	}
+	var navContent *PageContent
+	if checkNav && pageNeedsPDFNavigation(r, content) {
+		navContent = content
+	}
+	res := pdfOut.content.Resources()
+	usesTransparency := res != nil && (len(res.ExtGStates) > 0 || len(res.XObjects) > 0 || len(res.Patterns) > 0)
+	return pdfCompiledPage{
+		digest:           digest,
+		compressed:       compressed,
+		resources:        res,
+		usesTransparency: usesTransparency,
+		contentForNav:    navContent,
+	}, len(raw)
+}
+
+// commitCompiledPDFPage 按内容摘要与资源签名去重并流式写出单页内容流与资源字典
+// 入参: sw 流式PDF写出器, session 共享PDF会话, res 已编译页面数据
+// 返回: pdfgo.Reference 内容流引用, pdfgo.Reference 资源字典引用, error 写入错误
+func commitCompiledPDFPage(sw *pdfgo.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
+	contentRef, exists := session.contentRefs[res.digest]
+	if !exists {
+		contentRef = sw.AllocRef()
+		if err := sw.WritePreencodedStream(contentRef, pdfgo.Dictionary{"Filter": pdfgo.Name("FlateDecode")}, res.compressed); err != nil {
+			return pdfgo.Reference{}, pdfgo.Reference{}, err
+		}
+		session.contentRefs[res.digest] = contentRef
+	}
+	resRef, err := session.graphics.ResourceDictRef(sw, res.resources)
+	if err != nil {
+		return pdfgo.Reference{}, pdfgo.Reference{}, err
+	}
+	return contentRef, resRef, nil
+}
+
+// pageNeedsPDFNavigation 快速判断页面是否存在动作、带动作模板或页面注释，避免无导航页滞留内存
+// 入参: r 渲染器, page 页面内容
+// 返回: bool 是否需要执行导航收集
+func pageNeedsPDFNavigation(r *Renderer, page *PageContent) bool {
+	if page == nil {
+		return false
+	}
+	if len(page.Actions) > 0 {
+		return true
+	}
+	if len(r.pageActionSources(page)) > 0 {
+		return true
+	}
+	if len(r.pageOpenActionSources(page)) > 0 {
+		return true
+	}
+	if r.renderAnnotations && r.reader != nil {
+		ctx := r.pageContext
+		if ctx == nil {
+			ctx = r.outputContext()
+		}
+		if r.reader.doc != nil || r.reader.ofd != nil {
+			if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+				return true
+			}
+		}
+		if readerMayHavePageAnnotations(r.reader, page.ID) {
+			if annots, err := r.reader.pageAnnotationsContext(ctx, page.ID); err == nil && len(annots) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canReusePDFBaseLoc 判断页面是否不含专属注解与签章，允许按BaseLoc直接跳过读取与渲染
+// 入参: r 渲染器, page 页面描述
+// 返回: bool 是否允许BaseLoc快速复用
+func canReusePDFBaseLoc(r *Renderer, page RenderDocumentPage) bool {
+	if r.OnPageText != nil || page.Source.BaseLoc == "" || page.Content != nil || r.reader == nil {
+		return false
+	}
+	ctx := r.pageContext
+	if ctx == nil {
+		ctx = r.outputContext()
+	}
+	pageID := page.Source.ID
+	if r.renderAnnotations {
+		if r.reader.doc != nil || r.reader.ofd != nil {
+			if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+				return false
+			}
+		}
+		if readerMayHavePageAnnotations(r.reader, pageID) {
+			if annots, err := r.reader.pageAnnotationsContext(ctx, pageID); err != nil || len(annots) > 0 {
+				return false
+			}
+		}
+	}
+	if err := r.reader.ensureSignatureIndexContext(ctx); err != nil {
+		return false
+	}
+	if readerMayHavePageStamps(r.reader, pageID) {
+		if err := r.reader.ensurePageStampsContext(ctx, pageID); err != nil {
+			return false
+		}
+		return len(r.reader.stamps[r.reader.resolveStampPageID(pageID)]) == 0
+	}
+	return true
+}
+
+// acquireBufferedWriter 为裸io.Writer包裹64KB池化缓冲写入器，已有缓冲或内存缓冲时零开销直通
+// 回调入参true先刷盘再归还，false丢弃未刷数据直接归还，直通时回调为nil
+// 入参: w 目标输出流
+// 返回: io.Writer 输出写入器, func(bool) error
+func acquireBufferedWriter(w io.Writer) (io.Writer, func(bool) error) {
+	switch w.(type) {
+	case *bytes.Buffer, *bufio.Writer:
+		return w, nil
+	}
+	bw := exportBufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	return bw, func(flush bool) error {
+		var err error
+		if flush {
+			err = bw.Flush()
+		}
+		bw.Reset(nil)
+		exportBufioWriterPool.Put(bw)
+		return err
+	}
+}
+
+// buildPNGSoftwareTextChunk 预计算包含软件标识的只读PNG tEXt元数据块
+// 返回: []byte 完整tEXt数据块字节
+func buildPNGSoftwareTextChunk() []byte {
+	text := []byte("Software\x00" + ofdCreator)
+	chunk := make([]byte, len(text)+12)
+	binary.BigEndian.PutUint32(chunk, uint32(len(text)))
+	copy(chunk[4:], "tEXt")
+	copy(chunk[8:], text)
+	binary.BigEndian.PutUint32(chunk[len(chunk)-4:], crc32.ChecksumIEEE(chunk[4:len(chunk)-4]))
+	return chunk
+}
+
+// buildJPEGXMPSegment 预计算包含软件标识的只读JPEG APP1 XMP元数据段
+// 返回: []byte 完整APP1段字节
+func buildJPEGXMPSegment() []byte {
+	metadata := []byte(xmpNamespace + "\x00" + creatorXMP)
+	segment := make([]byte, len(metadata)+4)
+	segment[0], segment[1] = 0xff, 0xe1
+	binary.BigEndian.PutUint16(segment[2:], uint16(len(metadata)+2))
+	copy(segment[4:], metadata)
+	return segment
+}
+
+// resolveEncodeWorkers 按显式配额与运行时活跃渲染数解析PNG或JPEG条带编码核数
+// 入参: rt 运行时策略, explicit 显式核数配额
+// 返回: int 编码工作核数
+func resolveEncodeWorkers(rt *Runtime, explicit int) int {
+	if explicit > 0 {
+		return explicit
+	}
+	if rt != nil {
+		return rt.renderWorkers(0)
+	}
+	return min(8, runtime.GOMAXPROCS(0))
+}
+
+// pngCompressionLevel 读取当前Context的无损PNG压缩等级，有效范围1至9，默认5
+// 入参: ctx 当前Context
+// 返回: int 无损PNG压缩等级
+func pngCompressionLevel(ctx context.Context) int {
+	if ctx != nil {
+		if level, ok := ctx.Value(pngCompressionLevelKey{}).(int); ok && level >= 1 && level <= 9 {
+			return level
+		}
+	}
+	return 5
+}
+
+// withRenderWorkerQuota 将内部光栅与图像编码核数配额绑定至Context
+// 入参: ctx 基础Context, quota 并发核数配额
+// 返回: context.Context 携带配额的子Context
+func withRenderWorkerQuota(ctx context.Context, quota renderWorkerQuota) context.Context {
+	return context.WithValue(ctx, renderWorkerQuotaKey{}, quota)
+}
+
+// renderTileWorkers 读取当前Context的瓦片光栅化核数配额，未设置时返回0允许单页满核并行
+// 入参: ctx 当前Context
+// 返回: int 瓦片工作核数
+func renderTileWorkers(ctx context.Context) int {
+	if ctx != nil {
+		if q, ok := ctx.Value(renderWorkerQuotaKey{}).(renderWorkerQuota); ok && q.tileWorkers > 0 {
+			return q.tileWorkers
+		}
+	}
+	return 0
+}
+
+// renderPNGWorkers 读取当前Context的PNG条带编码核数配额，未设置时返回0允许单页满核并行
+// 入参: ctx 当前Context
+// 返回: int PNG编码工作核数
+func renderPNGWorkers(ctx context.Context) int {
+	if ctx != nil {
+		if q, ok := ctx.Value(renderWorkerQuotaKey{}).(renderWorkerQuota); ok && q.pngWorkers > 0 {
+			return q.pngWorkers
+		}
+	}
+	return 0
+}
+
+// renderJPEGWorkers 读取当前Context的JPEG条带编码核数配额，未设置时返回0允许单页满核并行
+// 入参: ctx 当前Context
+// 返回: int JPEG编码工作核数
+func renderJPEGWorkers(ctx context.Context) int {
+	if ctx != nil {
+		if q, ok := ctx.Value(renderWorkerQuotaKey{}).(renderWorkerQuota); ok && q.jpegWorkers > 0 {
+			return q.jpegWorkers
+		}
+	}
+	return 0
+}
+
+// collectPDFSharedTemplates 预统计导出页面集合中被引用至少2次的模板页并预加载其共享指针，单次引用模板留待页面直接内联
+// 入参: ctx 取消Context, r 渲染器, doc 文档定义, pages 待导出页面切片
+// 返回: map[*PageContent]bool 允许编译为共享PDF Form XObject的模板页集合
+func collectPDFSharedTemplates(ctx context.Context, r *Renderer, doc *Document, pages []RenderDocumentPage) map[*PageContent]bool {
+	if r == nil || r.OnPageText != nil || r.reader == nil || doc == nil {
+		return nil
+	}
+	templates := r.reader.currentTemplates()
+	if len(templates) == 0 {
+		return nil
+	}
+	counts := make(map[string]int, len(templates))
+	for _, page := range pages {
+		var refs []Template
+		if page.Content != nil {
+			refs = page.Content.Template
+		} else if page.Source.BaseLoc != "" {
+			hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
+			if err != nil {
+				return nil
+			}
+			refs = hdr.Template
+		}
+		for _, ref := range refs {
+			key := editorResourceID(ref.TemplateID)
+			if key == "" {
+				key = ref.TemplateID
+			}
+			counts[key]++
+		}
+	}
+	shared := make(map[*PageContent]bool)
+	for tplID, count := range counts {
+		if count < 2 {
+			continue
+		}
+		if tpl := r.loadTemplate(tplID); tpl != nil {
+			shared[tpl] = true
+		}
+	}
+	return shared
+}
+
+// RenderTo 按格式渲染单页，JPEG使用95画质
+// 入参: page 页面内容, writer 输出流, format svg、pdf、xps、oxps、openxps、png、jpg、jpeg或txt
+// 返回: error 错误信息
+func (r *Renderer) RenderTo(page *PageContent, writer io.Writer, format string) error {
+	return r.RenderToContext(context.Background(), page, writer, format)
 }
 
 // RenderToContext 按取消Context与格式渲染单页，JPEG使用95画质
@@ -1199,85 +1608,6 @@ func (r *Renderer) RenderPagesToPDFContext(ctx context.Context, contents []*Page
 	return r.renderPDFPagesContext(ctx, pages, writer, r.OnExportProgress)
 }
 
-// Write 交付图像数据并在头部边界写入元数据
-// 入参: data 编码后的图像片段
-// 返回: int 已处理字节数, error 写入错误
-func (w *imageMetadataWriter) Write(data []byte) (int, error) {
-	n := 0
-	if w.skip > 0 {
-		size := min(w.skip, len(data))
-		written, err := w.writer.Write(data[:size])
-		n, w.skip = written, w.skip-written
-		data = data[written:]
-		if err != nil {
-			return n, err
-		}
-		if written != size {
-			return n, io.ErrShortWrite
-		}
-	}
-	if w.skip == 0 && w.data != nil {
-		written, err := w.writer.Write(w.data)
-		if err != nil {
-			return n, err
-		}
-		if written != len(w.data) {
-			return n, io.ErrShortWrite
-		}
-		w.data = nil
-	}
-	if len(data) == 0 {
-		return n, nil
-	}
-	written, err := w.writer.Write(data)
-	if err == nil && written != len(data) {
-		err = io.ErrShortWrite
-	}
-	return n + written, err
-}
-
-// planRasterParallelWorkers 根据内存预算规划多页光栅并发数与单页内部编码核数
-// 入参: ctx 取消Context, r 渲染器, doc 文档定义, indices 导出页索引, totalWorkers 可用总核数, pool 共享转换调度器
-// 返回: int 页面并发数, int 单页内部并发核数
-func planRasterParallelWorkers(ctx context.Context, r *Renderer, doc *Document, indices []int, totalWorkers int, pool *ConversionPool) (int, int) {
-	return planRasterParallelWorkersMode(ctx, r, doc, indices, totalWorkers, pool, false)
-}
-
-// planRasterParallelWorkersMode 根据内存预算与是否条带流式PNG规划多页光栅并发数与单页内部编码核数
-// 入参: ctx 取消Context, r 渲染器, doc 文档定义, indices 导出页索引, totalWorkers 可用总核数, pool 共享转换调度器, streamingPNG 是否走无整页画布条带流式PNG编码
-// 返回: int 页面并发数, int 单页内部并发核数
-func planRasterParallelWorkersMode(ctx context.Context, r *Renderer, doc *Document, indices []int, totalWorkers int, pool *ConversionPool, streamingPNG bool) (int, int) {
-	maxPages := min(len(indices), max(1, totalWorkers))
-	memBudget := int64(defaultRasterParallelBudget)
-	if pool != nil {
-		if lim := pool.memoryLimit(); lim > 0 {
-			memBudget = lim
-		}
-	} else if rt := r.runtime(); rt != nil && rt.pool != nil {
-		if lim := rt.pool.memoryLimit(); lim > 0 {
-			memBudget = lim
-		}
-	}
-	var canvasBytes int64
-	if len(indices) > 0 && doc != nil && indices[0] >= 0 && indices[0] < len(doc.Pages.Page) {
-		if hdr, err := r.reader.readPageHeaderContext(ctx, doc.Pages.Page[indices[0]]); err == nil {
-			canvasBytes = estimateRasterPageBytes(r, &hdr)
-		}
-	}
-	var pageEst int64
-	if streamingPNG {
-		pageEst = max(canvasBytes/4, int64(8<<20))
-	} else {
-		pageEst = max(canvasBytes, int64(16<<20))
-	}
-	pageWorkers := max(1, min(int(memBudget/pageEst), maxPages))
-	if totalWorkers >= 8 && pageWorkers > totalWorkers/4 {
-		pageWorkers = max(2, totalWorkers/4)
-	}
-	innerWorkers := max(1, totalWorkers/pageWorkers)
-	return pageWorkers, innerWorkers
-}
-
 // renderPagesParallel 使用有界多核Renderer.Fork流水线并行渲染页面并按页序交由回调消费
 // 入参: ctx 取消Context, indices 零基页索引, format 输出格式, textOnly 是否仅读文本图元, raster 是否参与图像内存调度, workers 总可用并发核数, onPage 按页序结果回调
 // 返回: error 渲染、消费或取消错误
@@ -1687,7 +2017,7 @@ func (r *Renderer) collectExportPages(ctx context.Context, indices []int) ([]Ren
 	}
 	defaultBox, defaultBoxErr := parsePageAreaBox(doc.CommonData.PageArea)
 	hasDefaultBox := defaultBoxErr == nil
-	hasDocTemplates := len(doc.CommonData.TemplatePage) > 0
+	hasDocTemplates := len(r.reader.currentTemplates()) > 0
 	var boxByLoc map[string]Box
 	if len(indices) > 1 {
 		boxByLoc = make(map[string]Box, min(len(indices), 1024))
@@ -1815,215 +2145,41 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 	return ctx.Err()
 }
 
-// formatPDFDate 将OFD或ISO日期文本规范化为PDF标准日期字符串
-// 入参: raw 原始日期文本
-// 返回: string PDF日期字符串, bool 是否解析成功
-func formatPDFDate(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "", false
-	}
-	if strings.HasPrefix(s, "D:") {
-		if _, err := pdfgo.ParseDate(s); err == nil {
-			return s, true
-		}
-	}
-	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return "D:" + t.Format("20060102"), true
-	}
-	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z07:00", "2006-01-02 15:04:05Z07:00"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return pdfgo.FormatDate(t), true
-		}
-	}
-	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "20060102150405"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return "D:" + t.Format("20060102150405"), true
-		}
-	}
-	if t, err := time.Parse("20060102", s); err == nil {
-		return "D:" + t.Format("20060102"), true
-	}
-	if t, err := pdfgo.ParseDate(s); err == nil && t.Year() > 0 && t.Year() <= 9999 {
-		return pdfgo.FormatDate(t), true
-	}
-	return "", false
-}
-
-// buildPDFInfoDict 构造符合PDF标准的文档信息字典
-// 入参: r 渲染器
-// 返回: pdfgo.Dictionary 文档信息字典, error 文本编码错误
-func buildPDFInfoDict(r *Renderer) (pdfgo.Dictionary, error) {
-	var info DocInfo
-	if r.reader != nil {
-		if docInfo, err := r.reader.DocInfo(); err == nil && docInfo != nil {
-			info = *docInfo
-		}
-	}
-	creator := info.Creator
-	if creator == "" {
-		creator = ofdCreator
-	}
-	var kwParts []string
-	for _, kw := range info.Keywords {
-		if trimmed := strings.TrimSpace(kw); trimmed != "" {
-			kwParts = append(kwParts, trimmed)
-		}
-	}
-	keywords := strings.Join(kwParts, ", ")
-	dict := make(pdfgo.Dictionary)
-	for _, field := range []struct {
-		key   pdfgo.Name
-		value string
-	}{{"Title", info.Title}, {"Subject", info.Subject}, {"Author", info.Author}, {"Keywords", keywords}, {"Creator", creator}} {
-		if field.value == "" {
-			continue
-		}
-		encoded, err := pdfgo.EncodeTextString(field.value)
+// Write 交付图像数据并在头部边界写入元数据
+// 入参: data 编码后的图像片段
+// 返回: int 已处理字节数, error 写入错误
+func (w *imageMetadataWriter) Write(data []byte) (int, error) {
+	n := 0
+	if w.skip > 0 {
+		size := min(w.skip, len(data))
+		written, err := w.writer.Write(data[:size])
+		n, w.skip = written, w.skip-written
+		data = data[written:]
 		if err != nil {
-			return nil, err
+			return n, err
 		}
-		dict[field.key] = encoded
-	}
-	dict["Producer"] = pdfgo.String(ofdCreator)
-	if created, ok := formatPDFDate(info.CreationDate); ok {
-		dict["CreationDate"] = pdfgo.String(created)
-	} else {
-		dict["CreationDate"] = pdfgo.String(pdfgo.FormatDate(time.Now().UTC()))
-	}
-	if modified, ok := formatPDFDate(info.ModDate); ok {
-		dict["ModDate"] = pdfgo.String(modified)
-	}
-	return dict, nil
-}
-
-// compilePDFPage 在独立Goroutine或主Goroutine中完成单页内容读取、单遍内容流生成与零锁私有Flate预压缩
-// 入参: ctx 取消Context, r 当前工作渲染器, session 共享PDF会话, page 页面描述, checkNav 是否检查页面导航, zw 工作Goroutine私有压缩器指针, zbuf 复用压缩缓冲, localFonts 工作Goroutine私有字体来源缓存
-// 返回: pdfCompiledPage 编译结果, int 原始未压缩字节数
-func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession, page RenderDocumentPage, checkNav bool, zw **zlib.Writer, zbuf *bytes.Buffer, localFonts map[pdfFontSourceKey]*codecpdf.FontSource) (pdfCompiledPage, int) {
-	content, err := page.ReadContent(ctx, r.reader)
-	if err != nil {
-		return pdfCompiledPage{err: fmt.Errorf("failed to read page: %w", err)}, 0
-	}
-	pdfOut := newPDFPageRenderer(session, ctx, r, page.Box.W, page.Box.H)
-	pdfOut.localFontSources = localFonts
-	renderErr := pdfOut.renderPage(content, false)
-	if renderErr != nil {
-		return pdfCompiledPage{err: renderErr}, 0
-	}
-	if pdfOut.imageError != nil {
-		return pdfCompiledPage{err: pdfOut.imageError}, 0
-	}
-	raw := pdfOut.content.Bytes()
-	digest := sha256.Sum256(raw)
-	compressed, nextZW, err := pdfgo.CompressFlate(*zw, zbuf, session.compressLevel, raw)
-	*zw = nextZW
-	if err != nil {
-		return pdfCompiledPage{err: err}, 0
-	}
-	var navContent *PageContent
-	if checkNav && pageNeedsPDFNavigation(r, content) {
-		navContent = content
-	}
-	res := pdfOut.content.Resources()
-	usesTransparency := res != nil && (len(res.ExtGStates) > 0 || len(res.XObjects) > 0 || len(res.Patterns) > 0)
-	return pdfCompiledPage{
-		digest:           digest,
-		compressed:       compressed,
-		resources:        res,
-		usesTransparency: usesTransparency,
-		contentForNav:    navContent,
-	}, len(raw)
-}
-
-// commitCompiledPDFPage 按内容摘要与资源签名去重并流式写出单页内容流与资源字典
-// 入参: sw 流式PDF写出器, session 共享PDF会话, res 已编译页面数据
-// 返回: pdfgo.Reference 内容流引用, pdfgo.Reference 资源字典引用, error 写入错误
-func commitCompiledPDFPage(sw *pdfgo.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
-	contentRef, exists := session.contentRefs[res.digest]
-	if !exists {
-		contentRef = sw.AllocRef()
-		if err := sw.WritePreencodedStream(contentRef, pdfgo.Dictionary{"Filter": pdfgo.Name("FlateDecode")}, res.compressed); err != nil {
-			return pdfgo.Reference{}, pdfgo.Reference{}, err
-		}
-		session.contentRefs[res.digest] = contentRef
-	}
-	resRef, err := session.graphics.ResourceDictRef(sw, res.resources)
-	if err != nil {
-		return pdfgo.Reference{}, pdfgo.Reference{}, err
-	}
-	return contentRef, resRef, nil
-}
-
-// pageNeedsPDFNavigation 快速判断页面是否存在动作、带动作模板或页面注释，避免无导航页滞留内存
-// 入参: r 渲染器, page 页面内容
-// 返回: bool 是否需要执行导航收集
-func pageNeedsPDFNavigation(r *Renderer, page *PageContent) bool {
-	if page == nil {
-		return false
-	}
-	if len(page.Actions) > 0 {
-		return true
-	}
-	if len(r.pageActionSources(page)) > 0 {
-		return true
-	}
-	if len(r.pageOpenActionSources(page)) > 0 {
-		return true
-	}
-	if r.renderAnnotations && r.reader != nil {
-		ctx := r.pageContext
-		if ctx == nil {
-			ctx = r.outputContext()
-		}
-		if r.reader.doc != nil || r.reader.ofd != nil {
-			if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
-				return true
-			}
-		}
-		if readerMayHavePageAnnotations(r.reader, page.ID) {
-			if annots, err := r.reader.pageAnnotationsContext(ctx, page.ID); err == nil && len(annots) > 0 {
-				return true
-			}
+		if written != size {
+			return n, io.ErrShortWrite
 		}
 	}
-	return false
-}
-
-// canReusePDFBaseLoc 判断页面是否不含专属注解与签章，允许按BaseLoc直接跳过读取与渲染
-// 入参: r 渲染器, page 页面描述
-// 返回: bool 是否允许BaseLoc快速复用
-func canReusePDFBaseLoc(r *Renderer, page RenderDocumentPage) bool {
-	if r.OnPageText != nil || page.Source.BaseLoc == "" || page.Content != nil || r.reader == nil {
-		return false
-	}
-	ctx := r.pageContext
-	if ctx == nil {
-		ctx = r.outputContext()
-	}
-	pageID := page.Source.ID
-	if r.renderAnnotations {
-		if r.reader.doc != nil || r.reader.ofd != nil {
-			if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
-				return false
-			}
+	if w.skip == 0 && w.data != nil {
+		written, err := w.writer.Write(w.data)
+		if err != nil {
+			return n, err
 		}
-		if readerMayHavePageAnnotations(r.reader, pageID) {
-			if annots, err := r.reader.pageAnnotationsContext(ctx, pageID); err != nil || len(annots) > 0 {
-				return false
-			}
+		if written != len(w.data) {
+			return n, io.ErrShortWrite
 		}
+		w.data = nil
 	}
-	if err := r.reader.ensureSignatureIndexContext(ctx); err != nil {
-		return false
+	if len(data) == 0 {
+		return n, nil
 	}
-	if readerMayHavePageStamps(r.reader, pageID) {
-		if err := r.reader.ensurePageStampsContext(ctx, pageID); err != nil {
-			return false
-		}
-		return len(r.reader.stamps[r.reader.resolveStampPageID(pageID)]) == 0
+	written, err := w.writer.Write(data)
+	if err == nil && written != len(data) {
+		err = io.ErrShortWrite
 	}
-	return true
+	return n + written, err
 }
 
 // RenderPDF 使用原生流式PDF写出器单遍多核并发导出PDF，支持Form复用、内容流去重与恒定内存写出
@@ -2569,156 +2725,4 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		}
 	}
 	return sw.Finish(catalog, info)
-}
-
-// acquireBufferedWriter 为裸io.Writer包裹64KB池化缓冲写入器，已有缓冲或内存缓冲时零开销直通
-// 回调入参true先刷盘再归还，false丢弃未刷数据直接归还，直通时回调为nil
-// 入参: w 目标输出流
-// 返回: io.Writer 输出写入器, func(bool) error
-func acquireBufferedWriter(w io.Writer) (io.Writer, func(bool) error) {
-	switch w.(type) {
-	case *bytes.Buffer, *bufio.Writer:
-		return w, nil
-	}
-	bw := exportBufioWriterPool.Get().(*bufio.Writer)
-	bw.Reset(w)
-	return bw, func(flush bool) error {
-		var err error
-		if flush {
-			err = bw.Flush()
-		}
-		bw.Reset(nil)
-		exportBufioWriterPool.Put(bw)
-		return err
-	}
-}
-
-// buildPNGSoftwareTextChunk 预计算包含软件标识的只读PNG tEXt元数据块
-// 返回: []byte 完整tEXt数据块字节
-func buildPNGSoftwareTextChunk() []byte {
-	text := []byte("Software\x00" + ofdCreator)
-	chunk := make([]byte, len(text)+12)
-	binary.BigEndian.PutUint32(chunk, uint32(len(text)))
-	copy(chunk[4:], "tEXt")
-	copy(chunk[8:], text)
-	binary.BigEndian.PutUint32(chunk[len(chunk)-4:], crc32.ChecksumIEEE(chunk[4:len(chunk)-4]))
-	return chunk
-}
-
-// buildJPEGXMPSegment 预计算包含软件标识的只读JPEG APP1 XMP元数据段
-// 返回: []byte 完整APP1段字节
-func buildJPEGXMPSegment() []byte {
-	metadata := []byte(xmpNamespace + "\x00" + creatorXMP)
-	segment := make([]byte, len(metadata)+4)
-	segment[0], segment[1] = 0xff, 0xe1
-	binary.BigEndian.PutUint16(segment[2:], uint16(len(metadata)+2))
-	copy(segment[4:], metadata)
-	return segment
-}
-
-// resolveEncodeWorkers 按显式配额与运行时活跃渲染数解析PNG或JPEG条带编码核数
-// 入参: rt 运行时策略, explicit 显式核数配额
-// 返回: int 编码工作核数
-func resolveEncodeWorkers(rt *Runtime, explicit int) int {
-	if explicit > 0 {
-		return explicit
-	}
-	if rt != nil {
-		return rt.renderWorkers(0)
-	}
-	return min(8, runtime.GOMAXPROCS(0))
-}
-
-// pngCompressionLevel 读取当前Context的无损PNG压缩等级，有效范围1至9，默认5
-// 入参: ctx 当前Context
-// 返回: int 无损PNG压缩等级
-func pngCompressionLevel(ctx context.Context) int {
-	if ctx != nil {
-		if level, ok := ctx.Value(pngCompressionLevelKey{}).(int); ok && level >= 1 && level <= 9 {
-			return level
-		}
-	}
-	return 5
-}
-
-// withRenderWorkerQuota 将内部光栅与图像编码核数配额绑定至Context
-// 入参: ctx 基础Context, quota 并发核数配额
-// 返回: context.Context 携带配额的子Context
-func withRenderWorkerQuota(ctx context.Context, quota renderWorkerQuota) context.Context {
-	return context.WithValue(ctx, renderWorkerQuotaKey{}, quota)
-}
-
-// renderTileWorkers 读取当前Context的瓦片光栅化核数配额，未设置时返回0允许单页满核并行
-// 入参: ctx 当前Context
-// 返回: int 瓦片工作核数
-func renderTileWorkers(ctx context.Context) int {
-	if ctx != nil {
-		if q, ok := ctx.Value(renderWorkerQuotaKey{}).(renderWorkerQuota); ok && q.tileWorkers > 0 {
-			return q.tileWorkers
-		}
-	}
-	return 0
-}
-
-// renderPNGWorkers 读取当前Context的PNG条带编码核数配额，未设置时返回0允许单页满核并行
-// 入参: ctx 当前Context
-// 返回: int PNG编码工作核数
-func renderPNGWorkers(ctx context.Context) int {
-	if ctx != nil {
-		if q, ok := ctx.Value(renderWorkerQuotaKey{}).(renderWorkerQuota); ok && q.pngWorkers > 0 {
-			return q.pngWorkers
-		}
-	}
-	return 0
-}
-
-// renderJPEGWorkers 读取当前Context的JPEG条带编码核数配额，未设置时返回0允许单页满核并行
-// 入参: ctx 当前Context
-// 返回: int JPEG编码工作核数
-func renderJPEGWorkers(ctx context.Context) int {
-	if ctx != nil {
-		if q, ok := ctx.Value(renderWorkerQuotaKey{}).(renderWorkerQuota); ok && q.jpegWorkers > 0 {
-			return q.jpegWorkers
-		}
-	}
-	return 0
-}
-
-// collectPDFSharedTemplates 预统计导出页面集合中被引用至少2次的模板页并预加载其共享指针，单次引用模板留待页面直接内联
-// 入参: ctx 取消Context, r 渲染器, doc 文档定义, pages 待导出页面切片
-// 返回: map[*PageContent]bool 允许编译为共享PDF Form XObject的模板页集合
-func collectPDFSharedTemplates(ctx context.Context, r *Renderer, doc *Document, pages []RenderDocumentPage) map[*PageContent]bool {
-	if r == nil || r.OnPageText != nil || r.reader == nil || doc == nil || len(doc.CommonData.TemplatePage) == 0 {
-		return nil
-	}
-	counts := make(map[string]int, len(doc.CommonData.TemplatePage))
-	for _, page := range pages {
-		var refs []Template
-		if page.Content != nil {
-			refs = page.Content.Template
-		} else if page.Source.BaseLoc != "" {
-			hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
-			if err != nil {
-				return nil
-			}
-			refs = hdr.Template
-		}
-		for _, ref := range refs {
-			key := editorResourceID(ref.TemplateID)
-			if key == "" {
-				key = ref.TemplateID
-			}
-			counts[key]++
-		}
-	}
-	shared := make(map[*PageContent]bool)
-	for tplID, count := range counts {
-		if count < 2 {
-			continue
-		}
-		if tpl := r.loadTemplate(tplID); tpl != nil {
-			shared[tpl] = true
-		}
-	}
-	return shared
 }

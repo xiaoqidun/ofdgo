@@ -30,11 +30,12 @@ type Diagnostic struct {
 	Message  string `json:"message"`
 }
 
-// ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、运行时预算、渲染后端、严格模式、局部光栅精度、压缩与进度回调
+// ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、运行时预算、渲染后端、严格模式、局部光栅精度、压缩、延后导航与进度回调
 // InputFormat为空时自动识别输入格式（pdf、xps或oxps）；DocumentIndex与ExtractDocument用于多文档包的目标文档选择
 // Password与PasswordUTF8用于受保护PDF解密；ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
 // Strict为true时严格遵循标准并禁用非无损回退；为false时执行可恢复兼容并记录诊断警告
 // FallbackRasterDPI指定局部合成或复杂画刷回退精度，0沿用渲染器DPI默认300dpi
+// LazyNavigation为true时PDF打开阶段跳过大纲、附件与文档打开动作解析，于EnsureNavigation、Step或Finish时补齐
 type ImportOptions struct {
 	Runtime           *Runtime
 	InputFormat       string
@@ -45,6 +46,7 @@ type ImportOptions struct {
 	RendererOptions   []RendererOption
 	OnProgress        func(stage string, completed, total int) error
 	Strict            bool
+	LazyNavigation    bool
 	FallbackRasterDPI float64
 	Compression       CompressionOptions
 	ResolveFile       PDFFileResolver
@@ -70,6 +72,8 @@ type importSession interface {
 	PageCount() int
 	Ready(index int) bool
 	ConvertPage(ctx context.Context, index int) error
+	convertPages(ctx context.Context, pages []int) error
+	needsReset() bool
 	Reader(ctx context.Context, index int) (*Reader, error)
 	SyncReader(ctx context.Context, target *Reader, index int) error
 	PageSynced(target *Reader, index int) bool
@@ -88,6 +92,11 @@ type pdfDestinationSession interface {
 // steppableImportSession 定义支持按步分片推进渐进导入的内部会话扩展
 type steppableImportSession interface {
 	Step(ctx context.Context) (bool, error)
+}
+
+// navigationImportSession 定义支持延后补齐大纲、附件与文档打开动作的内部会话扩展
+type navigationImportSession interface {
+	ensureNavigation(ctx context.Context) error
 }
 
 // Importer 统一按页渐进导入PDF、XPS或OpenXPS文档，实例需串行使用，输入源由调用方持有至Close
@@ -205,6 +214,47 @@ func (m *Importer) ConvertPage(ctx context.Context, index int) error {
 		ctx = context.Background()
 	}
 	return m.session.ConvertPage(ctx, index)
+}
+
+// ConvertPages 批量转换指定零基页码列表，多页未就绪时自动多核并行，遇取消回滚未提交页并保留已完成页
+// 入参: ctx 取消Context, pages 目标零基页码列表
+// 返回: error 转换或取消错误
+func (m *Importer) ConvertPages(ctx context.Context, pages []int) error {
+	if m == nil || m.session == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(pages) == 0 {
+		return ctx.Err()
+	}
+	return m.session.convertPages(ctx, pages)
+}
+
+// NeedsReset 判断导入会话是否因不可恢复错误而需要Reset重建，正常取消回滚后返回false
+// 返回: bool 是否需要重置会话
+func (m *Importer) NeedsReset() bool {
+	if m == nil || m.session == nil {
+		return false
+	}
+	return m.session.needsReset()
+}
+
+// EnsureNavigation 补齐启用LazyNavigation时延后解析的大纲、附件与文档打开动作，已加载或非延后会话直接返回nil
+// 入参: ctx 取消Context
+// 返回: error 解析或取消错误
+func (m *Importer) EnsureNavigation(ctx context.Context) error {
+	if m == nil || m.session == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if nav, ok := m.session.(navigationImportSession); ok {
+		return nav.ensureNavigation(ctx)
+	}
+	return ctx.Err()
 }
 
 // Reader 准备指定页面并返回独立可读的增量快照，index小于0时仅返回索引骨架

@@ -250,13 +250,15 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 	} else {
 		sharedStates = src.sharedBackendStates
 	}
+	_, drawParams := reader.currentDrawParams()
+	_, composites := reader.currentComposites()
 	next := &Renderer{
 		reader:                reader,
 		dpi:                   src.dpi,
 		compression:           src.compression,
 		renderAnnotations:     src.renderAnnotations,
-		drawParams:            reader.drawParamCache,
-		compositeGraphicUnits: reader.compositeGraphicUnitCache,
+		drawParams:            drawParams,
+		compositeGraphicUnits: composites,
 		templatePageCache:     tplCache,
 		imageCache:            imgCache,
 		fontDirs:              slices.Clone(src.fontDirs),
@@ -580,25 +582,27 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	if err != nil {
 		return nil, err
 	}
+	next := newForkedRenderer(r, reader, true)
 	drawParams := r.drawParams
 	composites := r.compositeGraphicUnits
 	if r.hasBaseScope {
 		drawParams = r.scopedDrawParams
 		composites = r.scopedComposites
 	}
-	if len(drawParams) > 0 && !sameMapPointer(reader.drawParamCache, drawParams) {
-		merged := make(map[string]*DrawParam, len(reader.drawParamCache)+len(drawParams))
-		maps.Copy(merged, reader.drawParamCache)
+	if len(drawParams) > 0 && !sameMapPointer(next.drawParams, drawParams) {
+		merged := make(map[string]*DrawParam, len(next.drawParams)+len(drawParams))
+		maps.Copy(merged, next.drawParams)
 		maps.Copy(merged, drawParams)
+		next.drawParams = merged
 		reader.drawParamCache = merged
 	}
-	if len(composites) > 0 && !sameMapPointer(reader.compositeGraphicUnitCache, composites) {
-		merged := make(map[string]*CompositeGraphicUnit, len(reader.compositeGraphicUnitCache)+len(composites))
-		maps.Copy(merged, reader.compositeGraphicUnitCache)
+	if len(composites) > 0 && !sameMapPointer(next.compositeGraphicUnits, composites) {
+		merged := make(map[string]*CompositeGraphicUnit, len(next.compositeGraphicUnits)+len(composites))
+		maps.Copy(merged, next.compositeGraphicUnits)
 		maps.Copy(merged, composites)
+		next.compositeGraphicUnits = merged
 		reader.compositeGraphicUnitCache = merged
 	}
-	next := newForkedRenderer(r, reader, true)
 	next.ownsReader = true
 	var seenForkers []any
 	for _, candidate := range []any{r.backends.FontResources, r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.XPS} {
@@ -726,8 +730,8 @@ func (r *Renderer) RebindReader(reader *Reader) {
 		reader.runtime, _ = NewRuntime(RuntimeOptions{})
 	}
 	r.reader = reader
-	r.drawParams = reader.drawParamCache
-	r.compositeGraphicUnits = reader.compositeGraphicUnitCache
+	_, r.drawParams = reader.currentDrawParams()
+	_, r.compositeGraphicUnits = reader.currentComposites()
 	r.hasBaseScope = false
 	r.scopedDrawParams = nil
 	r.scopedComposites = nil
@@ -768,8 +772,8 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 		r.ownsReader = false
 	}
 	r.reader = reader
-	r.drawParams = reader.drawParamCache
-	r.compositeGraphicUnits = reader.compositeGraphicUnitCache
+	_, r.drawParams = reader.currentDrawParams()
+	_, r.compositeGraphicUnits = reader.currentComposites()
 	r.hasBaseScope = false
 	r.scopedDrawParams = nil
 	r.scopedComposites = nil
@@ -781,7 +785,7 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
 	r.preparedFonts = make(map[string]*PreparedFont)
 	r.preparedNativeFonts = make(map[string]*PreparedFont)
-	hasOverrides := len(prev.files) > 0 || len(reader.files) > 0
+	hasOverrides := len(prev.currentFiles()) > 0 || len(reader.currentFiles()) > 0
 	if r.imageCache == nil || hasOverrides {
 		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
 	}
@@ -828,14 +832,15 @@ func (r *Renderer) ResolvedDrawParam(id string) (*DrawParam, bool) {
 			}
 			_, _ = r.reader.docStructureContext(ctx)
 		}
-		if r.reader.drawParamCache != nil {
+		_, dpCache := r.reader.currentDrawParams()
+		if dpCache != nil {
 			if r.hasBaseScope {
-				if r.scopedDrawParams == nil || len(r.scopedDrawParams) == 0 && len(r.reader.drawParamCache) != 0 {
-					r.scopedDrawParams = r.reader.drawParamCache
+				if r.scopedDrawParams == nil || len(r.scopedDrawParams) == 0 && len(dpCache) != 0 {
+					r.scopedDrawParams = dpCache
 					r.drawParams = r.mergeScopedDrawParams(r.scopedDrawParams, r.pageResources)
 				}
-			} else if r.drawParams == nil || len(r.drawParams) == 0 && len(r.reader.drawParamCache) != 0 {
-				r.drawParams = r.reader.drawParamCache
+			} else if r.drawParams == nil || len(r.drawParams) == 0 && len(dpCache) != 0 {
+				r.drawParams = dpCache
 			}
 		}
 	}
@@ -844,7 +849,7 @@ func (r *Renderer) ResolvedDrawParam(id string) (*DrawParam, bool) {
 		return nil, false
 	}
 	cloned := cloneDrawParamPtr(dp)
-	if raw, ok := resourceValue(r.drawParams, id); ok && raw != nil && raw.ID != "" {
+	if raw := r.rawDrawParam(id); raw != nil && raw.ID != "" {
 		cloned.ID = raw.ID
 	} else {
 		cloned.ID = id
@@ -932,8 +937,7 @@ func (r *Renderer) mergeScopedDrawParams(base map[string]*DrawParam, res []*pars
 	var docIndex *resourceIndex[*DrawParam]
 	var docFallback map[string]*DrawParam
 	if r.reader != nil {
-		docIndex = r.reader.docDrawParams
-		docFallback = r.reader.drawParamCache
+		docIndex, docFallback = r.reader.currentDrawParams()
 	}
 	return mergeScopedResources(base, docIndex, docFallback, r.reader != nil, locals)
 }
@@ -954,8 +958,7 @@ func (r *Renderer) mergeScopedComposites(base map[string]*CompositeGraphicUnit, 
 	var docIndex *resourceIndex[*CompositeGraphicUnit]
 	var docFallback map[string]*CompositeGraphicUnit
 	if r.reader != nil {
-		docIndex = r.reader.docComposites
-		docFallback = r.reader.compositeGraphicUnitCache
+		docIndex, docFallback = r.reader.currentComposites()
 	}
 	return mergeScopedResources(base, docIndex, docFallback, r.reader != nil, locals)
 }
@@ -972,10 +975,10 @@ func (r *Renderer) hasCompositeOverride(base map[string]*CompositeGraphicUnit, i
 		return true
 	}
 	var docVal *CompositeGraphicUnit
-	if r.reader.docComposites != nil {
-		docVal, _ = r.reader.docComposites.get(id)
+	if docComposites, compositeCache := r.reader.currentComposites(); docComposites != nil {
+		docVal, _ = docComposites.get(id)
 	} else {
-		docVal, _ = resourceValue(r.reader.compositeGraphicUnitCache, id)
+		docVal, _ = resourceValue(compositeCache, id)
 	}
 	return existing != docVal
 }
@@ -1089,18 +1092,24 @@ func (r *Renderer) loadTemplate(templateID string) *PageContent {
 	if page := r.templatePageCache[templateID]; page != nil {
 		return page
 	}
-	page, err := r.sharedTemplateCache().load(ctx, templateID, func() (*PageContent, int, error) {
-		for _, tpl := range r.reader.doc.CommonData.TemplatePage {
-			if !sameResourceID(tpl.ID, templateID) {
-				continue
-			}
-			loaded, readErr := r.reader.readPageContent(ctx, Page{BaseLoc: tpl.BaseLoc}, false, true)
-			if readErr != nil {
-				return nil, 0, readErr
-			}
-			return loaded, 4096 + len(loaded.Content.Layer)*512, nil
+	var targetLoc string
+	found := false
+	for _, tpl := range r.reader.currentTemplates() {
+		if sameResourceID(tpl.ID, templateID) {
+			targetLoc = tpl.BaseLoc
+			found = true
+			break
 		}
-		return nil, 0, nil
+	}
+	if !found {
+		return nil
+	}
+	page, err := r.sharedTemplateCache().load(ctx, templateID, func() (*PageContent, int, error) {
+		loaded, readErr := r.reader.readPageContent(ctx, Page{BaseLoc: targetLoc}, false, true)
+		if readErr != nil {
+			return nil, 0, readErr
+		}
+		return loaded, 4096 + len(loaded.Content.Layer)*512, nil
 	})
 	if err != nil || page == nil {
 		return nil
@@ -1117,8 +1126,8 @@ func (r *Renderer) loadTemplate(templateID string) *PageContent {
 // 返回: int 绘制顺序
 func (r *Renderer) templateOrder(ref Template) int {
 	kind := ref.ZOrder
-	if kind == "" && r.reader.doc != nil {
-		for _, tpl := range r.reader.doc.CommonData.TemplatePage {
+	if kind == "" && r.reader != nil {
+		for _, tpl := range r.reader.currentTemplates() {
 			if sameResourceID(tpl.ID, ref.TemplateID) {
 				kind = tpl.ZOrder
 				break
@@ -1171,11 +1180,30 @@ func (r *Renderer) compositeObjectDefaults(object CompositeObject, defaults *Dra
 	return mergeDrawParam(base, override)
 }
 
+// rawDrawParam 按当前作用域映射与最新文档快照顺序查找绘制参数原始定义
+// 入参: id 参数标识
+// 返回: *DrawParam 绘制参数定义
+func (r *Renderer) rawDrawParam(id string) *DrawParam {
+	if dp, ok := resourceValue(r.drawParams, id); ok && dp != nil {
+		return dp
+	}
+	if r.reader != nil {
+		docIndex, docCache := r.reader.currentDrawParams()
+		if dp, ok := docIndex.get(id); ok && dp != nil {
+			return dp
+		}
+		if dp, ok := resourceValue(docCache, id); ok && dp != nil {
+			return dp
+		}
+	}
+	return nil
+}
+
 // getDrawParam 解析绘制参数继承链，按实际资源识别循环引用
 // 入参: id 参数标识, visited 已访问资源
 // 返回: *DrawParam 绘制参数
 func (r *Renderer) getDrawParam(id string, visited map[*DrawParam]bool) *DrawParam {
-	dp, _ := resourceValue(r.drawParams, id)
+	dp := r.rawDrawParam(id)
 	if dp == nil || visited[dp] {
 		return nil
 	}

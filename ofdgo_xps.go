@@ -142,36 +142,6 @@ type xpsOutlineNode struct {
 	children   []*xpsOutlineNode
 }
 
-// setContext 更新底层随机读取所使用的取消Context
-// 入参: ctx 新取消Context
-func (r *xpsImportInput) setContext(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	r.mu.Lock()
-	r.ctx = ctx
-	r.mu.Unlock()
-}
-
-// ReadAt 使用当前活动Context从输入源随机读取指定偏移字节
-// 入参: p 目标缓冲区, off 起始字节偏移
-// 返回: int 实际读取字节数, error 读取或取消错误
-func (r *xpsImportInput) ReadAt(p []byte, off int64) (int, error) {
-	r.mu.RLock()
-	ctx := r.ctx
-	r.mu.RUnlock()
-	return convertReader{ctx: ctx, input: r.input}.ReadAt(p, off)
-}
-
-// setContext 同步更新导入器及底层输入读取器的活动Context
-// 入参: ctx 活动取消Context
-func (p *xpsImporter) setContext(ctx context.Context) {
-	p.ctx = ctx
-	if p.inputReader != nil {
-		p.inputReader.setContext(ctx)
-	}
-}
-
 // xpsFormatString 将xpsgo方言枚举映射为ofdgo标准格式标识
 // 入参: format xpsgo方言
 // 返回: string 格式标识xps或oxps
@@ -184,26 +154,6 @@ func xpsFormatString(format xpsgo.Format) string {
 	default:
 		return ""
 	}
-}
-
-// globalPageIndex 返回局部页序号对应的源XPS包全局零基页索引
-// 入参: localPage 编辑器内零基页序号
-// 返回: int 源XPS全局零基页序号
-func (p *xpsImporter) globalPageIndex(localPage int) int {
-	if p.sourcePages != nil && localPage >= 0 && localPage < len(p.sourcePages) {
-		return p.sourcePages[localPage]
-	}
-	return p.pageOffset + localPage
-}
-
-// pageDocIndex 返回局部页序号对应的源XPS文档零基索引
-// 入参: localPage 编辑器内零基页序号
-// 返回: int 源XPS文档零基索引
-func (p *xpsImporter) pageDocIndex(localPage int) int {
-	if p.sourceDocs != nil && localPage >= 0 && localPage < len(p.sourceDocs) {
-		return p.sourceDocs[localPage]
-	}
-	return p.docIndex
 }
 
 // newXPSImport 建立XPS或OpenXPS页面索引与文档元数据，不立即转换页面绘制图元
@@ -760,424 +710,6 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 	return imp, nil
 }
 
-// Format 返回源文档方言标识xps或oxps
-// 返回: string 文档方言
-func (x *xpsImport) Format() string {
-	if x.importer == nil {
-		return ""
-	}
-	return x.importer.format
-}
-
-// DocumentCount 返回源包包含的固定文档数量
-// 返回: int 文档数量
-func (x *xpsImport) DocumentCount() int {
-	if x.importer == nil || x.importer.reader == nil {
-		return 0
-	}
-	return x.importer.reader.DocumentCount()
-}
-
-// PageCount 返回当前会话文档的页面总数
-// 返回: int 页面总数
-func (x *xpsImport) PageCount() int {
-	return len(x.ready)
-}
-
-// Ready 返回指定页是否已转换完成
-// 入参: index 零基页索引
-// 返回: bool 页面是否就绪
-func (x *xpsImport) Ready(index int) bool {
-	return index >= 0 && index < len(x.ready) && x.ready[index]
-}
-
-// progressTotal 返回转换阶段进度报告的总页数，多文档全包模式下使用源包总页数避免阶段跳变
-// 返回: int 总页数
-func (x *xpsImport) progressTotal() int {
-	total := len(x.ready)
-	if x.importer != nil && x.importer.allDocuments && x.importer.reader != nil && x.importer.reader.PageCount() > total {
-		total = x.importer.reader.PageCount()
-	}
-	return total
-}
-
-// SetEncryption 设置输出OFD文档的加密配置
-// 入参: options 加密配置，nil取消加密
-// 返回: error 配置错误
-func (x *xpsImport) SetEncryption(options *EncryptionOptions) error {
-	if x.importer == nil {
-		return fmt.Errorf("XPS import is closed")
-	}
-	if x.finished || x.importer.editor == nil {
-		return fmt.Errorf("XPS import is finished")
-	}
-	if err := x.importer.editor.SetEncryption(options); err != nil {
-		return err
-	}
-	if x.encryptionOptions != nil {
-		clear(x.encryptionOptions.Password)
-	}
-	x.encryptionOptions = cloneEncryptionOptions(options)
-	return nil
-}
-
-// ConvertPage 转换指定索引的页面，已就绪页面不重复转换
-// 入参: ctx 取消Context, index 零基页索引
-// 返回: error 转换或取消错误
-func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
-	if x.importer == nil {
-		return fmt.Errorf("XPS import is closed")
-	}
-	if x.finished || x.importer.editor == nil {
-		return fmt.Errorf("XPS import is finished")
-	}
-	if x.err != nil {
-		return x.err
-	}
-	if index < 0 || index >= len(x.ready) {
-		return fmt.Errorf("invalid page index: %d", index)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if x.ready[index] {
-		return nil
-	}
-	imp := x.importer
-	savedPage := cloneEditorData(imp.editor.pages[index])
-	imp.warningMu.Lock()
-	savedReport := imp.report
-	savedReport.Warnings = slices.Clone(imp.report.Warnings)
-	savedWarnings := maps.Clone(imp.warningSeen)
-	imp.warningMu.Unlock()
-	defer func() {
-		if err == nil {
-			return
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			imp.editor.pages[index] = savedPage
-			imp.editor.previewPages = nil
-			imp.warningMu.Lock()
-			imp.report = savedReport
-			imp.warningSeen = savedWarnings
-			imp.warningMu.Unlock()
-			x.ready[index] = false
-			return
-		}
-		x.err = err
-	}()
-	ctx = imp.runtime.context(ctx)
-	imp.setContext(ctx)
-	if err := imp.convertReaderPage(ctx, index); err != nil {
-		return fmt.Errorf("import XPS page %d: %w", index+1, err)
-	}
-	imp.report.Pages++
-	if err := editorProgress(x.options.OnProgress).withContext(ctx).report("convert", imp.report.Pages, x.progressTotal()); err != nil {
-		return err
-	}
-	x.ready[index] = true
-	return nil
-}
-
-// Reader 创建包含指定页的独立阅读快照，index小于0时仅返回文档骨架
-// 入参: ctx 取消Context, index 零基页索引或负值
-// 返回: *Reader 阅读器快照, error 转换或构建错误
-func (x *xpsImport) Reader(ctx context.Context, index int) (*Reader, error) {
-	if x.importer == nil {
-		return nil, fmt.Errorf("XPS import is closed")
-	}
-	if x.finished || x.importer.editor == nil {
-		return nil, fmt.Errorf("XPS import is finished")
-	}
-	if x.err != nil {
-		return nil, x.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if index >= 0 {
-		if err := x.ConvertPage(ctx, index); err != nil {
-			return nil, err
-		}
-	}
-	if x.live == nil {
-		skeleton, err := x.importer.editor.skeletonReader(ctx)
-		if err != nil {
-			return nil, err
-		}
-		next := &pdfLiveReader{}
-		next.bind(skeleton)
-		x.syncMu.Lock()
-		x.live = next
-		x.syncMu.Unlock()
-	}
-	if err := x.live.sync(ctx, x.importer.editor, index); err != nil {
-		return nil, err
-	}
-	return x.live.snapshot(index), nil
-}
-
-// SyncReader 按页增量同步已转换页面与新增资源到常驻阅读器
-// 入参: ctx 取消Context, target 常驻阅读器, index 零基页索引或负值
-// 返回: error 转换或同步错误
-func (x *xpsImport) SyncReader(ctx context.Context, target *Reader, index int) error {
-	if x.importer == nil {
-		return fmt.Errorf("XPS import is closed")
-	}
-	if x.finished || x.importer.editor == nil {
-		return fmt.Errorf("XPS import is finished")
-	}
-	if x.err != nil {
-		return x.err
-	}
-	if target == nil || target.doc == nil {
-		return fmt.Errorf("target reader is not initialized")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if index >= 0 {
-		if index >= len(target.doc.Pages.Page) {
-			return fmt.Errorf("invalid page index: %d", index)
-		}
-		if err := x.ConvertPage(ctx, index); err != nil {
-			return err
-		}
-	}
-	if x.targetSync == nil || x.targetSync.reader != target {
-		next := &pdfLiveReader{}
-		next.bind(target)
-		x.syncMu.Lock()
-		x.targetSync = next
-		x.syncMu.Unlock()
-	}
-	return x.targetSync.sync(ctx, x.importer.editor, index)
-}
-
-// PageSynced 返回指定页是否已增量同步至目标常驻阅读器
-// 入参: target 常驻阅读器, index 零基页索引
-// 返回: bool 是否已同步
-func (x *xpsImport) PageSynced(target *Reader, index int) bool {
-	if target == nil || target.doc == nil || index < 0 || index >= len(target.doc.Pages.Page) {
-		return false
-	}
-	x.syncMu.RLock()
-	targetSync := x.targetSync
-	x.syncMu.RUnlock()
-	if targetSync != nil {
-		if matched, synced := targetSync.pageSynced(target, index); matched {
-			return synced
-		}
-	}
-	return target.pageReady != nil && target.pageReady[target.doc.Pages.Page[index].ID]
-}
-
-// PageText 转换指定页面并提取页面文字
-// 入参: ctx 取消Context, index 零基页索引, renderer 渲染器，nil时沿用导入配置
-// 返回: *PageText 页面文字, error 转换或提取错误
-func (x *xpsImport) PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error) {
-	if x.importer == nil {
-		return nil, fmt.Errorf("XPS import is closed")
-	}
-	if x.finished || x.importer.editor == nil {
-		return nil, fmt.Errorf("XPS import is finished")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := x.ConvertPage(ctx, index); err != nil {
-		return nil, err
-	}
-	if x.live == nil {
-		skeleton, err := x.importer.editor.skeletonReader(ctx)
-		if err != nil {
-			return nil, err
-		}
-		next := &pdfLiveReader{}
-		next.bind(skeleton)
-		x.syncMu.Lock()
-		x.live = next
-		x.syncMu.Unlock()
-	}
-	if err := x.live.sync(ctx, x.importer.editor, index); err != nil {
-		return nil, err
-	}
-	if renderer == nil {
-		renderer = x.importer.renderer
-	}
-	targetRenderer := renderer.childRenderer(x.live.reader)
-	return targetRenderer.PageTextContext(ctx, &x.importer.editor.pages[index])
-}
-
-// Step 渐进推进单步XPS转换：优先完成第0文档剩余页，随后按子文档单页及合并分片推进第2..N个文档
-// 入参: ctx 取消Context
-// 返回: bool 全部页面及多文档子文档是否均已就绪, error 转换或取消错误
-func (x *xpsImport) Step(ctx context.Context) (bool, error) {
-	if x.importer == nil {
-		return false, fmt.Errorf("XPS import is closed")
-	}
-	if x.finished || x.importer.editor == nil {
-		return false, fmt.Errorf("XPS import is finished")
-	}
-	if x.err != nil {
-		return false, x.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	for i := range x.ready {
-		if !x.ready[i] {
-			if err := x.ConvertPage(ctx, i); err != nil {
-				return false, err
-			}
-			for j := i + 1; j < len(x.ready); j++ {
-				if !x.ready[j] {
-					return false, nil
-				}
-			}
-			return !x.hasRemainingDocuments(), nil
-		}
-	}
-	if !x.hasRemainingDocuments() {
-		return true, nil
-	}
-	return x.stepRemainingDocuments(ctx)
-}
-
-// Finish 转换全部剩余页面并在多文档模式下合并全部固定文档，返回独立编辑文档与报告
-// 入参: ctx 取消Context
-// 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 转换错误
-func (x *xpsImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
-	if x.importer == nil {
-		return nil, ImportReport{}, fmt.Errorf("XPS import is closed")
-	}
-	if x.finished || x.importer.editor == nil {
-		return nil, ImportReport{}, fmt.Errorf("XPS import is finished")
-	}
-	if x.err != nil {
-		return nil, ImportReport{}, x.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, ImportReport{}, err
-	}
-	var pending []int
-	for i := range x.ready {
-		if !x.ready[i] {
-			pending = append(pending, i)
-		}
-	}
-	if len(pending) > 0 {
-		imp := x.importer
-		runCtx := imp.runtime.context(ctx)
-		imp.setContext(runCtx)
-		if len(pending) >= 2 && conversionWorkers(runCtx) > 1 {
-			progress := editorProgress(x.options.OnProgress).withContext(runCtx)
-			total := x.progressTotal()
-			err := imp.convertPagesParallel(runCtx, pending, func(localPage int) error {
-				imp.report.Pages++
-				x.ready[localPage] = true
-				return progress.report("convert", imp.report.Pages, total)
-			})
-			if err != nil {
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					x.err = err
-				}
-				return nil, ImportReport{}, err
-			}
-		} else {
-			for _, i := range pending {
-				if err := x.ConvertPage(ctx, i); err != nil {
-					return nil, ImportReport{}, err
-				}
-			}
-		}
-	}
-	if x.importer.allDocuments && x.importer.reader.DocumentCount() > 1 {
-		if err := x.appendRemainingDocuments(ctx); err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				x.err = err
-			}
-			return nil, ImportReport{}, err
-		}
-	}
-	editor := x.importer.editor
-	x.docID = editor.Info.DocID
-	x.finished = true
-	x.importer.editor = nil
-	return editor, x.importer.report, nil
-}
-
-// Reset 放弃已转换内容并重建导入会话，保留文档标识与加密配置
-// 入参: ctx 取消Context
-// 返回: error 重建错误
-func (x *xpsImport) Reset(ctx context.Context) error {
-	if x.importer == nil {
-		return fmt.Errorf("XPS import is closed")
-	}
-	next, err := newXPSImport(ctx, x.input, x.options)
-	if err != nil {
-		return err
-	}
-	next.docID = x.docID
-	next.importer.editor.Info.DocID = x.docID
-	if x.encryptionOptions != nil {
-		if err := next.SetEncryption(x.encryptionOptions); err != nil {
-			_ = next.Close()
-			return err
-		}
-	}
-	_ = x.Close()
-	*x = *next
-	return nil
-}
-
-// Close 释放XPS阅读器、增量快照及未交付的编辑器资源，不关闭调用方的输入源
-// 返回: error 关闭错误
-func (x *xpsImport) Close() error {
-	if x == nil || x.importer == nil {
-		return nil
-	}
-	x.syncMu.Lock()
-	live := x.live
-	x.live = nil
-	x.targetSync = nil
-	x.syncMu.Unlock()
-	if live != nil && live.reader != nil {
-		_ = live.reader.Close()
-	}
-	if x.activeSubDoc != nil && x.activeSubDoc.editor != nil {
-		_ = x.activeSubDoc.editor.Close()
-		x.activeSubDoc = nil
-		x.activeSubPageIdx = 0
-	}
-	if !x.finished && x.importer.editor != nil {
-		_ = x.importer.editor.Close()
-	}
-	var err error
-	if x.importer.reader != nil {
-		err = x.importer.reader.Close()
-	}
-	x.importer = nil
-	x.input = nil
-	if x.encryptionOptions != nil {
-		clear(x.encryptionOptions.Password)
-		x.encryptionOptions = nil
-	}
-	clear(x.options.Password)
-	x.options = ImportOptions{}
-	x.ready = nil
-	return err
-}
-
 // xpsContextError 判断错误或Context状态是否属于取消或超时
 // 入参: ctx 取消Context, err 返回错误
 // 返回: bool 是否为取消或超时错误
@@ -1185,216 +717,170 @@ func xpsContextError(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil)
 }
 
-// closeActiveSubDocument 释放并清空当前活动子文档导入器状态
-func (x *xpsImport) closeActiveSubDocument() {
-	if x.activeSubDoc != nil && x.activeSubDoc.editor != nil {
-		_ = x.activeSubDoc.editor.Close()
-	}
-	x.activeSubDoc = nil
-	x.activeSubPageIdx = 0
-}
-
-// startActiveSubDocument 为指定子文档索引初始化活动子文档导入器
-// 入参: runCtx 取消Context, docIdx 零基固定文档索引
-// 返回: error 初始化错误
-func (x *xpsImport) startActiveSubDocument(runCtx context.Context, docIdx int) error {
-	imp := x.importer
-	subOpts := x.options
-	subOpts.DocumentIndex = docIdx
-	subOpts.ExtractDocument = true
-	subImp, err := newXPSDocumentImporter(runCtx, imp.reader, imp.source, docIdx, false, subOpts, imp.renderer, imp.rasterDPI, editorProgress(nil))
-	if err != nil {
-		return err
-	}
-	x.activeSubDoc = subImp
-	x.activeSubDocIdx = docIdx
-	x.activeSubPageIdx = 0
-	return nil
-}
-
 // rollbackActiveSubPage 在取消或超时时恢复子文档单页转换前的页面、报告与告警状态
-// 入参: subImp 子文档导入器, pageIdx 零基页码, savedPage 原页面快照, savedReport 原报告快照, savedWarnings 原告警去重集合
-func rollbackActiveSubPage(subImp *xpsImporter, pageIdx int, savedPage PageContent, savedReport ImportReport, savedWarnings map[Diagnostic]bool) {
+// 入参: subImp 子文档导入器, pageIdx 零基页码, savedPage 原页面快照, savedHeaderDone 原页头完成标志, savedReport 原报告快照, savedWarnings 原告警去重集合
+func rollbackActiveSubPage(subImp *xpsImporter, pageIdx int, savedPage PageContent, savedHeaderDone bool, savedReport ImportReport, savedWarnings map[Diagnostic]bool) {
 	subImp.editor.pages[pageIdx] = savedPage
 	subImp.editor.previewPages = nil
+	if pageIdx < len(subImp.pageHeadersDone) {
+		subImp.pageHeadersDone[pageIdx] = savedHeaderDone
+	}
 	subImp.warningMu.Lock()
 	subImp.report = savedReport
 	subImp.warningSeen = savedWarnings
 	subImp.warningMu.Unlock()
 }
 
-// hasRemainingDocuments 判断多文档XPS是否尚有未并入主编辑器的第2..N个固定文档
-// 返回: bool 是否还有待转换或待合并的固定文档
-func (x *xpsImport) hasRemainingDocuments() bool {
-	if x.importer == nil || !x.importer.allDocuments || x.importer.reader == nil {
-		return false
+// xpsRectToBox 根据对象边界生成标准化Box，过滤非法或退化值
+// 入参: r 毫米矩形
+// 返回: Box 标准化外接框
+func xpsRectToBox(r xpsgo.Rect) Box {
+	w, h := r.Width, r.Height
+	if w < 1e-6 {
+		w = 1e-6
 	}
-	totalDocs := x.importer.reader.DocumentCount()
-	return totalDocs > 1 && (x.activeSubDoc != nil || max(1, x.nextDocIndex) < totalDocs)
+	if h < 1e-6 {
+		h = 1e-6
+	}
+	return Box{X: r.X, Y: r.Y, W: w, H: h}
 }
 
-// stepRemainingDocuments 以子文档单页和独立文档合并为粒度分片推进多文档XPS转换，避免长时间持锁阻塞
-// 入参: ctx 取消Context
-// 返回: bool 全部剩余固定文档是否已完成合并, error 转换或合并错误
-func (x *xpsImport) stepRemainingDocuments(ctx context.Context) (bool, error) {
-	imp := x.importer
-	runCtx := imp.runtime.context(ctx)
-	imp.setContext(runCtx)
-	totalDocs := imp.reader.DocumentCount()
-	totalPages := imp.reader.PageCount()
-	progress := editorProgress(x.options.OnProgress).withContext(runCtx)
-	if x.activeSubDoc == nil {
-		docIdx := max(1, x.nextDocIndex)
-		if docIdx >= totalDocs {
-			return true, nil
-		}
-		if err := runCtx.Err(); err != nil {
-			return false, err
-		}
-		if err := x.startActiveSubDocument(runCtx, docIdx); err != nil {
-			if !xpsContextError(ctx, err) {
-				x.err = err
+// applyXPSCoreProperties 将CoreProperties字段映射到OFD DocInfo，日期与PDF导入一致仅保留日精度，缺失时清空
+// 入参: info 目标文档信息, props 源核心属性，nil表示无核心属性
+func applyXPSCoreProperties(info *DocInfo, props *xpsgo.CoreProperties) {
+	if props == nil {
+		props = &xpsgo.CoreProperties{}
+	}
+	if props.Title != nil && *props.Title != "" {
+		info.Title = *props.Title
+	}
+	if props.Creator != nil && *props.Creator != "" {
+		info.Author = *props.Creator
+	}
+	if props.Subject != nil && *props.Subject != "" {
+		info.Subject = *props.Subject
+	}
+	if props.Description != nil && *props.Description != "" {
+		info.Abstract = *props.Description
+	}
+	if props.Category != nil && *props.Category != "" {
+		info.DocUsage = *props.Category
+	}
+	info.CreationDate, info.ModDate = "", ""
+	if props.Created != nil {
+		info.CreationDate = xpsCoreDate(*props.Created)
+	}
+	if props.Modified != nil {
+		info.ModDate = xpsCoreDate(*props.Modified)
+	}
+	var keywords []string
+	if len(props.KeywordValues) > 0 {
+		for _, kw := range props.KeywordValues {
+			if v := strings.TrimSpace(kw.Value); v != "" {
+				keywords = append(keywords, v)
 			}
-			return false, err
+		}
+	} else if props.Keywords != nil && *props.Keywords != "" {
+		for _, part := range strings.FieldsFunc(*props.Keywords, func(r rune) bool { return r == ',' || r == ';' || r == '；' || r == '，' }) {
+			if v := strings.TrimSpace(part); v != "" {
+				keywords = append(keywords, v)
+			}
 		}
 	}
-	subImp := x.activeSubDoc
-	subImp.setContext(runCtx)
-	if x.activeSubPageIdx < subImp.pageCount {
-		pageIdx := x.activeSubPageIdx
-		savedPage := cloneEditorData(subImp.editor.pages[pageIdx])
-		subImp.warningMu.Lock()
-		savedReport := subImp.report
-		savedReport.Warnings = slices.Clone(subImp.report.Warnings)
-		savedWarnings := maps.Clone(subImp.warningSeen)
-		subImp.warningMu.Unlock()
-		if err := subImp.convertReaderPage(runCtx, pageIdx); err != nil {
-			if xpsContextError(ctx, err) {
-				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedReport, savedWarnings)
-				return false, err
-			}
-			docNum := x.activeSubDocIdx + 1
-			x.closeActiveSubDocument()
-			wrapped := fmt.Errorf("import XPS document %d: %w", docNum, err)
-			x.err = wrapped
-			return false, wrapped
-		}
-		subImp.report.Pages++
-		if err := progress.report("convert", imp.report.Pages+subImp.report.Pages, totalPages); err != nil {
-			if xpsContextError(ctx, err) {
-				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedReport, savedWarnings)
-				return false, err
-			}
-			x.closeActiveSubDocument()
-			x.err = err
-			return false, err
-		}
-		x.activeSubPageIdx++
-		return false, nil
+	if len(keywords) > 0 {
+		info.Keywords = keywords
 	}
-	if err := x.mergeActiveSubDocument(runCtx); err != nil {
-		if !xpsContextError(ctx, err) {
-			x.err = err
-		}
-		return false, err
-	}
-	return !x.hasRemainingDocuments(), nil
 }
 
-// mergeActiveSubDocument 将已完成页面转换的当前活动子文档合并至主编辑器并恢复第0文档选中态
-// 入参: ctx 取消Context
-// 返回: error 导出或合并错误
-func (x *xpsImport) mergeActiveSubDocument(ctx context.Context) error {
-	imp := x.importer
-	subImp := x.activeSubDoc
-	docIdx := x.activeSubDocIdx
-	if subImp == nil {
-		return nil
+// xpsCoreDate 将W3CDTF日期时间按声明时区转换为OFD日期，缺少日精度或格式无效时返回空
+// 入参: value W3CDTF日期时间
+// 返回: string OFD日期
+func xpsCoreDate(value string) string {
+	text := strings.TrimSpace(value)
+	if text == "" || strings.Contains(text, ",") {
+		return ""
 	}
-	defer func() {
-		if imp.editor != nil && imp.editor.DocumentIndex() != 0 {
-			_ = imp.editor.SelectDocumentContext(context.Background(), 0)
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04Z07:00", "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02"} {
+		date, err := time.Parse(layout, text)
+		if err != nil {
+			continue
 		}
-	}()
-	subReader, err := subImp.editor.Reader(ctx)
-	if err != nil {
-		if !xpsContextError(ctx, err) {
-			x.closeActiveSubDocument()
+		if strings.Contains(layout, "Z07:00") && !strings.HasSuffix(text, "Z") && !strings.HasSuffix(text, "z") {
+			zone := text[len(text)-6:]
+			if zone[1:3] > "23" || zone[4:] > "59" {
+				return ""
+			}
 		}
-		return err
-	}
-	_, importErr := imp.editor.ImportDocumentsContext(ctx, subReader, []int{0}, imp.editor.DocumentCount(), DocumentImportOptions{})
-	_ = subReader.Close()
-	if importErr != nil {
-		if !xpsContextError(ctx, importErr) {
-			x.closeActiveSubDocument()
+		if len(text) < 10 || date.Year() <= 0 {
+			return ""
 		}
-		return importErr
+		return date.Format("2006-01-02")
 	}
-	x.closeActiveSubDocument()
-	imp.report.Documents++
-	imp.report.Pages += subImp.report.Pages
-	imp.report.TextObjects += subImp.report.TextObjects
-	imp.report.PathObjects += subImp.report.PathObjects
-	imp.report.ImageObjects += subImp.report.ImageObjects
-	imp.report.Links += subImp.report.Links
-	for _, w := range subImp.report.Warnings {
-		imp.addWarning(w)
-	}
-	x.nextDocIndex = docIdx + 1
-	if imp.editor.DocumentIndex() != 0 {
-		_ = imp.editor.SelectDocumentContext(context.Background(), 0)
-	}
-	return nil
+	return ""
 }
 
-// appendRemainingDocuments 将多文档XPS中第2至末尾固定文档合并为目标编辑器的多个OFD文档节点
-// 入参: ctx 取消Context
-// 返回: error 转换或合并错误
-func (x *xpsImport) appendRemainingDocuments(ctx context.Context) error {
-	imp := x.importer
-	runCtx := imp.runtime.context(ctx)
-	imp.setContext(runCtx)
-	totalDocs := imp.reader.DocumentCount()
-	totalPages := imp.reader.PageCount()
-	progress := editorProgress(x.options.OnProgress).withContext(runCtx)
-	for x.activeSubDoc != nil || max(1, x.nextDocIndex) < totalDocs {
-		if x.activeSubDoc == nil {
-			if err := runCtx.Err(); err != nil {
-				return err
-			}
-			if err := x.startActiveSubDocument(runCtx, max(1, x.nextDocIndex)); err != nil {
-				return err
-			}
-		}
-		subImp := x.activeSubDoc
-		subImp.setContext(runCtx)
-		if x.activeSubPageIdx < subImp.pageCount {
-			subPending := make([]int, 0, subImp.pageCount-x.activeSubPageIdx)
-			for i := x.activeSubPageIdx; i < subImp.pageCount; i++ {
-				subPending = append(subPending, i)
-			}
-			if err := subImp.convertPagesParallel(runCtx, subPending, func(localPage int) error {
-				subImp.report.Pages++
-				x.activeSubPageIdx = localPage + 1
-				return progress.report("convert", imp.report.Pages+subImp.report.Pages, totalPages)
-			}); err != nil {
-				if xpsContextError(ctx, err) {
-					return err
-				}
-				docNum := x.activeSubDocIdx + 1
-				x.closeActiveSubDocument()
-				return fmt.Errorf("import XPS document %d: %w", docNum, err)
-			}
-		}
-		if err := x.mergeActiveSubDocument(runCtx); err != nil {
-			return err
+// pruneXPSOutlineNodes 自底向上剪枝指向未选页且无有效子节点的XPS目录条目
+// 入参: nodes 同级目录节点切片
+// 返回: []*xpsOutlineNode 过滤后的节点切片
+func pruneXPSOutlineNodes(nodes []*xpsOutlineNode) []*xpsOutlineNode {
+	kept := nodes[:0]
+	for _, node := range nodes {
+		node.children = pruneXPSOutlineNodes(node.children)
+		if len(node.actions) > 0 || !node.hadTarget || len(node.children) > 0 {
+			kept = append(kept, node)
 		}
 	}
-	if imp.editor.DocumentIndex() != 0 {
-		_ = imp.editor.SelectDocumentContext(context.Background(), 0)
+	return kept
+}
+
+// setContext 更新底层随机读取所使用的取消Context
+// 入参: ctx 新取消Context
+func (r *xpsImportInput) setContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return nil
+	r.mu.Lock()
+	r.ctx = ctx
+	r.mu.Unlock()
+}
+
+// ReadAt 使用当前活动Context从输入源随机读取指定偏移字节
+// 入参: p 目标缓冲区, off 起始字节偏移
+// 返回: int 实际读取字节数, error 读取或取消错误
+func (r *xpsImportInput) ReadAt(p []byte, off int64) (int, error) {
+	r.mu.RLock()
+	ctx := r.ctx
+	r.mu.RUnlock()
+	return convertReader{ctx: ctx, input: r.input}.ReadAt(p, off)
+}
+
+// setContext 同步更新导入器及底层输入读取器的活动Context
+// 入参: ctx 活动取消Context
+func (p *xpsImporter) setContext(ctx context.Context) {
+	p.ctx = ctx
+	if p.inputReader != nil {
+		p.inputReader.setContext(ctx)
+	}
+}
+
+// globalPageIndex 返回局部页序号对应的源XPS包全局零基页索引
+// 入参: localPage 编辑器内零基页序号
+// 返回: int 源XPS全局零基页序号
+func (p *xpsImporter) globalPageIndex(localPage int) int {
+	if p.sourcePages != nil && localPage >= 0 && localPage < len(p.sourcePages) {
+		return p.sourcePages[localPage]
+	}
+	return p.pageOffset + localPage
+}
+
+// pageDocIndex 返回局部页序号对应的源XPS文档零基索引
+// 入参: localPage 编辑器内零基页序号
+// 返回: int 源XPS文档零基索引
+func (p *xpsImporter) pageDocIndex(localPage int) int {
+	if p.sourceDocs != nil && localPage >= 0 && localPage < len(p.sourceDocs) {
+		return p.sourceDocs[localPage]
+	}
+	return p.docIndex
 }
 
 // addWarning 去重记录XPS导入诊断告警
@@ -1489,20 +975,6 @@ func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) erro
 	return conv.commit()
 }
 
-// xpsRectToBox 根据对象边界生成标准化Box，过滤非法或退化值
-// 入参: r 毫米矩形
-// 返回: Box 标准化外接框
-func xpsRectToBox(r xpsgo.Rect) Box {
-	w, h := r.Width, r.Height
-	if w < 1e-6 {
-		w = 1e-6
-	}
-	if h < 1e-6 {
-		h = 1e-6
-	}
-	return Box{X: r.X, Y: r.Y, W: w, H: h}
-}
-
 // importMetadata 将XPS核心属性元数据映射并写入OFD DocInfo
 // 入参: ctx 取消Context
 // 返回: error 读取错误
@@ -1524,80 +996,6 @@ func (p *xpsImporter) importMetadata(ctx context.Context) error {
 	}
 	applyXPSCoreProperties(&p.editor.Info, props)
 	return nil
-}
-
-// applyXPSCoreProperties 将CoreProperties字段映射到OFD DocInfo，日期与PDF导入一致仅保留日精度，缺失时清空
-// 入参: info 目标文档信息, props 源核心属性，nil表示无核心属性
-func applyXPSCoreProperties(info *DocInfo, props *xpsgo.CoreProperties) {
-	if props == nil {
-		props = &xpsgo.CoreProperties{}
-	}
-	if props.Title != nil && *props.Title != "" {
-		info.Title = *props.Title
-	}
-	if props.Creator != nil && *props.Creator != "" {
-		info.Author = *props.Creator
-	}
-	if props.Subject != nil && *props.Subject != "" {
-		info.Subject = *props.Subject
-	}
-	if props.Description != nil && *props.Description != "" {
-		info.Abstract = *props.Description
-	}
-	if props.Category != nil && *props.Category != "" {
-		info.DocUsage = *props.Category
-	}
-	info.CreationDate, info.ModDate = "", ""
-	if props.Created != nil {
-		info.CreationDate = xpsCoreDate(*props.Created)
-	}
-	if props.Modified != nil {
-		info.ModDate = xpsCoreDate(*props.Modified)
-	}
-	var keywords []string
-	if len(props.KeywordValues) > 0 {
-		for _, kw := range props.KeywordValues {
-			if v := strings.TrimSpace(kw.Value); v != "" {
-				keywords = append(keywords, v)
-			}
-		}
-	} else if props.Keywords != nil && *props.Keywords != "" {
-		for _, part := range strings.FieldsFunc(*props.Keywords, func(r rune) bool { return r == ',' || r == ';' || r == '；' || r == '，' }) {
-			if v := strings.TrimSpace(part); v != "" {
-				keywords = append(keywords, v)
-			}
-		}
-	}
-	if len(keywords) > 0 {
-		info.Keywords = keywords
-	}
-}
-
-// xpsCoreDate 将W3CDTF日期时间按声明时区转换为OFD日期，缺少日精度或格式无效时返回空
-// 入参: value W3CDTF日期时间
-// 返回: string OFD日期
-func xpsCoreDate(value string) string {
-	text := strings.TrimSpace(value)
-	if text == "" || strings.Contains(text, ",") {
-		return ""
-	}
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04Z07:00", "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02"} {
-		date, err := time.Parse(layout, text)
-		if err != nil {
-			continue
-		}
-		if strings.Contains(layout, "Z07:00") && !strings.HasSuffix(text, "Z") && !strings.HasSuffix(text, "z") {
-			zone := text[len(text)-6:]
-			if zone[1:3] > "23" || zone[4:] > "59" {
-				return ""
-			}
-		}
-		if len(text) < 10 || date.Year() <= 0 {
-			return ""
-		}
-		return date.Format("2006-01-02")
-	}
-	return ""
 }
 
 // importOutlines 将XPS DocumentStructure目录大纲树转换为OFD多级书签
@@ -1631,20 +1029,6 @@ func (p *xpsImporter) importOutlines(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-// pruneXPSOutlineNodes 自底向上剪枝指向未选页且无有效子节点的XPS目录条目
-// 入参: nodes 同级目录节点切片
-// 返回: []*xpsOutlineNode 过滤后的节点切片
-func pruneXPSOutlineNodes(nodes []*xpsOutlineNode) []*xpsOutlineNode {
-	kept := nodes[:0]
-	for _, node := range nodes {
-		node.children = pruneXPSOutlineNodes(node.children)
-		if len(node.actions) > 0 || !node.hadTarget || len(node.children) > 0 {
-			kept = append(kept, node)
-		}
-	}
-	return kept
 }
 
 // applyDocumentOutline 按Level层级将DocumentOutline条目写入编辑器大纲树
@@ -1905,6 +1289,722 @@ func (p *xpsImporter) resolveStreamLinkAction(basePart, uri string) []Action {
 	}
 	if targetPageIdx >= 0 && targetPageIdx < len(p.pageIDs) {
 		return []Action{{Event: "CLICK", Goto: &Goto{Dest: &Dest{Type: "Fit", PageID: p.pageIDs[targetPageIdx]}}}}
+	}
+	return nil
+}
+
+// Format 返回源文档方言标识xps或oxps
+// 返回: string 文档方言
+func (x *xpsImport) Format() string {
+	if x.importer == nil {
+		return ""
+	}
+	return x.importer.format
+}
+
+// DocumentCount 返回源包包含的固定文档数量
+// 返回: int 文档数量
+func (x *xpsImport) DocumentCount() int {
+	if x.importer == nil || x.importer.reader == nil {
+		return 0
+	}
+	return x.importer.reader.DocumentCount()
+}
+
+// PageCount 返回当前会话文档的页面总数
+// 返回: int 页面总数
+func (x *xpsImport) PageCount() int {
+	return len(x.ready)
+}
+
+// Ready 返回指定页是否已转换完成
+// 入参: index 零基页索引
+// 返回: bool 页面是否就绪
+func (x *xpsImport) Ready(index int) bool {
+	return index >= 0 && index < len(x.ready) && x.ready[index]
+}
+
+// needsReset 判断XPS导入会话是否因不可恢复错误而需要Reset重建
+// 返回: bool 是否需要重置会话
+func (x *xpsImport) needsReset() bool {
+	return x != nil && x.err != nil
+}
+
+// convertPages 批量转换指定零基页码列表，多页未就绪时自动多核并行，遇取消回滚未提交页并保留已完成页
+// 入参: ctx 取消Context, pages 目标零基页码列表
+// 返回: error 转换或取消错误
+func (x *xpsImport) convertPages(ctx context.Context, pages []int) error {
+	if x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return x.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	seen := make(map[int]bool, len(pages))
+	pending := make([]int, 0, len(pages))
+	for _, index := range pages {
+		if index < 0 || index >= len(x.ready) {
+			return fmt.Errorf("invalid page index: %d", index)
+		}
+		if seen[index] || x.ready[index] {
+			continue
+		}
+		seen[index] = true
+		pending = append(pending, index)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return x.convertPendingPages(ctx, pending)
+}
+
+// convertPendingPages 转换一组已校验的未就绪页面，多页时启用多核并行并对未提交页执行取消事务回滚
+// 入参: ctx 取消Context, pending 去重后的未就绪零基页码列表
+// 返回: error 转换或取消错误
+func (x *xpsImport) convertPendingPages(ctx context.Context, pending []int) error {
+	if len(pending) == 0 {
+		return ctx.Err()
+	}
+	if len(pending) == 1 {
+		return x.ConvertPage(ctx, pending[0])
+	}
+	imp := x.importer
+	runCtx := imp.runtime.context(ctx)
+	imp.setContext(runCtx)
+	if conversionWorkers(runCtx) <= 1 {
+		for _, i := range pending {
+			if err := x.ConvertPage(ctx, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	savedPages := make(map[int]PageContent, len(pending))
+	savedHeaders := make(map[int]bool, len(pending))
+	for _, idx := range pending {
+		savedPages[idx] = cloneEditorData(imp.editor.pages[idx])
+		if idx < len(imp.pageHeadersDone) {
+			savedHeaders[idx] = imp.pageHeadersDone[idx]
+		}
+	}
+	imp.warningMu.Lock()
+	committedReport := imp.report
+	committedReport.Warnings = slices.Clone(imp.report.Warnings)
+	committedWarnings := maps.Clone(imp.warningSeen)
+	imp.warningMu.Unlock()
+	progress := editorProgress(x.options.OnProgress).withContext(runCtx)
+	total := x.progressTotal()
+	err := imp.convertPagesParallel(runCtx, pending, func(localPage int) error {
+		imp.report.Pages++
+		x.ready[localPage] = true
+		imp.warningMu.Lock()
+		committedReport = imp.report
+		committedReport.Warnings = slices.Clone(imp.report.Warnings)
+		committedWarnings = maps.Clone(imp.warningSeen)
+		imp.warningMu.Unlock()
+		return progress.report("convert", imp.report.Pages, total)
+	})
+	if err != nil {
+		if xpsContextError(ctx, err) {
+			for _, idx := range pending {
+				if !x.ready[idx] {
+					imp.editor.pages[idx] = savedPages[idx]
+					if idx < len(imp.pageHeadersDone) {
+						imp.pageHeadersDone[idx] = savedHeaders[idx]
+					}
+				}
+			}
+			imp.editor.previewPages = nil
+			imp.warningMu.Lock()
+			imp.report = committedReport
+			imp.warningSeen = committedWarnings
+			imp.warningMu.Unlock()
+		} else {
+			x.err = err
+		}
+		return err
+	}
+	return nil
+}
+
+// progressTotal 返回转换阶段进度报告的总页数，多文档全包模式下使用源包总页数避免阶段跳变
+// 返回: int 总页数
+func (x *xpsImport) progressTotal() int {
+	total := len(x.ready)
+	if x.importer != nil && x.importer.allDocuments && x.importer.reader != nil && x.importer.reader.PageCount() > total {
+		total = x.importer.reader.PageCount()
+	}
+	return total
+}
+
+// SetEncryption 设置输出OFD文档的加密配置
+// 入参: options 加密配置，nil取消加密
+// 返回: error 配置错误
+func (x *xpsImport) SetEncryption(options *EncryptionOptions) error {
+	if x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
+	}
+	if err := x.importer.editor.SetEncryption(options); err != nil {
+		return err
+	}
+	if x.encryptionOptions != nil {
+		clear(x.encryptionOptions.Password)
+	}
+	x.encryptionOptions = cloneEncryptionOptions(options)
+	return nil
+}
+
+// ConvertPage 转换指定索引的页面，已就绪页面不重复转换
+// 入参: ctx 取消Context, index 零基页索引
+// 返回: error 转换或取消错误
+func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
+	if x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return x.err
+	}
+	if index < 0 || index >= len(x.ready) {
+		return fmt.Errorf("invalid page index: %d", index)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if x.ready[index] {
+		return nil
+	}
+	imp := x.importer
+	savedPage := cloneEditorData(imp.editor.pages[index])
+	savedHeaderDone := index < len(imp.pageHeadersDone) && imp.pageHeadersDone[index]
+	imp.warningMu.Lock()
+	savedReport := imp.report
+	savedReport.Warnings = slices.Clone(imp.report.Warnings)
+	savedWarnings := maps.Clone(imp.warningSeen)
+	imp.warningMu.Unlock()
+	defer func() {
+		if err == nil {
+			return
+		}
+		if xpsContextError(ctx, err) {
+			imp.editor.pages[index] = savedPage
+			imp.editor.previewPages = nil
+			if index < len(imp.pageHeadersDone) {
+				imp.pageHeadersDone[index] = savedHeaderDone
+			}
+			imp.warningMu.Lock()
+			imp.report = savedReport
+			imp.warningSeen = savedWarnings
+			imp.warningMu.Unlock()
+			x.ready[index] = false
+			return
+		}
+		x.err = err
+	}()
+	ctx = imp.runtime.context(ctx)
+	imp.setContext(ctx)
+	if err := imp.convertReaderPage(ctx, index); err != nil {
+		return fmt.Errorf("import XPS page %d: %w", index+1, err)
+	}
+	imp.report.Pages++
+	if err := editorProgress(x.options.OnProgress).withContext(ctx).report("convert", imp.report.Pages, x.progressTotal()); err != nil {
+		return err
+	}
+	x.ready[index] = true
+	return nil
+}
+
+// Reader 创建包含指定页的独立阅读快照，index小于0时仅返回文档骨架
+// 入参: ctx 取消Context, index 零基页索引或负值
+// 返回: *Reader 阅读器快照, error 转换或构建错误
+func (x *xpsImport) Reader(ctx context.Context, index int) (*Reader, error) {
+	if x.importer == nil {
+		return nil, fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return nil, fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return nil, x.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if index >= 0 {
+		if err := x.ConvertPage(ctx, index); err != nil {
+			return nil, err
+		}
+	}
+	if x.live == nil {
+		skeleton, err := x.importer.editor.skeletonReader(ctx)
+		if err != nil {
+			return nil, err
+		}
+		next := &pdfLiveReader{}
+		next.bind(skeleton)
+		x.syncMu.Lock()
+		x.live = next
+		x.syncMu.Unlock()
+	}
+	if err := x.live.sync(ctx, x.importer.editor, index); err != nil {
+		return nil, err
+	}
+	return x.live.snapshot(index), nil
+}
+
+// SyncReader 按页增量同步已转换页面与新增资源到常驻阅读器
+// 入参: ctx 取消Context, target 常驻阅读器, index 零基页索引或负值
+// 返回: error 转换或同步错误
+func (x *xpsImport) SyncReader(ctx context.Context, target *Reader, index int) error {
+	if x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return x.err
+	}
+	if target == nil || target.doc == nil {
+		return fmt.Errorf("target reader is not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if index >= 0 {
+		if index >= len(target.doc.Pages.Page) {
+			return fmt.Errorf("invalid page index: %d", index)
+		}
+		if err := x.ConvertPage(ctx, index); err != nil {
+			return err
+		}
+	}
+	if x.targetSync == nil || x.targetSync.reader != target {
+		next := &pdfLiveReader{}
+		next.bind(target)
+		x.syncMu.Lock()
+		x.targetSync = next
+		x.syncMu.Unlock()
+	}
+	return x.targetSync.sync(ctx, x.importer.editor, index)
+}
+
+// PageSynced 返回指定页是否已增量同步至目标常驻阅读器
+// 入参: target 常驻阅读器, index 零基页索引
+// 返回: bool 是否已同步
+func (x *xpsImport) PageSynced(target *Reader, index int) bool {
+	if target == nil || target.doc == nil || index < 0 || index >= len(target.doc.Pages.Page) {
+		return false
+	}
+	x.syncMu.RLock()
+	targetSync := x.targetSync
+	x.syncMu.RUnlock()
+	if targetSync != nil {
+		if matched, synced := targetSync.pageSynced(target, index); matched {
+			return synced
+		}
+	}
+	ready := target.currentPageReady()
+	return ready != nil && ready[target.doc.Pages.Page[index].ID]
+}
+
+// PageText 转换指定页面并提取页面文字
+// 入参: ctx 取消Context, index 零基页索引, renderer 渲染器，nil时沿用导入配置
+// 返回: *PageText 页面文字, error 转换或提取错误
+func (x *xpsImport) PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error) {
+	if x.importer == nil {
+		return nil, fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return nil, fmt.Errorf("XPS import is finished")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := x.ConvertPage(ctx, index); err != nil {
+		return nil, err
+	}
+	if x.live == nil {
+		skeleton, err := x.importer.editor.skeletonReader(ctx)
+		if err != nil {
+			return nil, err
+		}
+		next := &pdfLiveReader{}
+		next.bind(skeleton)
+		x.syncMu.Lock()
+		x.live = next
+		x.syncMu.Unlock()
+	}
+	if err := x.live.sync(ctx, x.importer.editor, index); err != nil {
+		return nil, err
+	}
+	if renderer == nil {
+		renderer = x.importer.renderer
+	}
+	targetRenderer := renderer.childRenderer(x.live.reader)
+	return targetRenderer.PageTextContext(ctx, &x.importer.editor.pages[index])
+}
+
+// Step 渐进推进单步XPS转换：优先完成第0文档剩余页，随后按子文档单页及合并分片推进第2..N个文档
+// 入参: ctx 取消Context
+// 返回: bool 全部页面及多文档子文档是否均已就绪, error 转换或取消错误
+func (x *xpsImport) Step(ctx context.Context) (bool, error) {
+	if x.importer == nil {
+		return false, fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return false, fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return false, x.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	for i := range x.ready {
+		if !x.ready[i] {
+			if err := x.ConvertPage(ctx, i); err != nil {
+				return false, err
+			}
+			for j := i + 1; j < len(x.ready); j++ {
+				if !x.ready[j] {
+					return false, nil
+				}
+			}
+			return !x.hasRemainingDocuments(), nil
+		}
+	}
+	if !x.hasRemainingDocuments() {
+		return true, nil
+	}
+	return x.stepRemainingDocuments(ctx)
+}
+
+// Finish 转换全部剩余页面并在多文档模式下合并全部固定文档，返回独立编辑文档与报告
+// 入参: ctx 取消Context
+// 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 转换错误
+func (x *xpsImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
+	if x.importer == nil {
+		return nil, ImportReport{}, fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return nil, ImportReport{}, fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return nil, ImportReport{}, x.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, ImportReport{}, err
+	}
+	var pending []int
+	for i := range x.ready {
+		if !x.ready[i] {
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) > 0 {
+		if err := x.convertPendingPages(ctx, pending); err != nil {
+			return nil, ImportReport{}, err
+		}
+	}
+	if x.importer.allDocuments && x.importer.reader.DocumentCount() > 1 {
+		if err := x.appendRemainingDocuments(ctx); err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				x.err = err
+			}
+			return nil, ImportReport{}, err
+		}
+	}
+	editor := x.importer.editor
+	x.docID = editor.Info.DocID
+	x.finished = true
+	x.importer.editor = nil
+	return editor, x.importer.report, nil
+}
+
+// Reset 放弃已转换内容并重建导入会话，保留文档标识与加密配置
+// 入参: ctx 取消Context
+// 返回: error 重建错误
+func (x *xpsImport) Reset(ctx context.Context) error {
+	if x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	next, err := newXPSImport(ctx, x.input, x.options)
+	if err != nil {
+		return err
+	}
+	next.docID = x.docID
+	next.importer.editor.Info.DocID = x.docID
+	if x.encryptionOptions != nil {
+		if err := next.SetEncryption(x.encryptionOptions); err != nil {
+			_ = next.Close()
+			return err
+		}
+	}
+	_ = x.Close()
+	*x = *next
+	return nil
+}
+
+// Close 释放XPS阅读器、增量快照及未交付的编辑器资源，不关闭调用方的输入源
+// 返回: error 关闭错误
+func (x *xpsImport) Close() error {
+	if x == nil || x.importer == nil {
+		return nil
+	}
+	x.syncMu.Lock()
+	live := x.live
+	x.live = nil
+	x.targetSync = nil
+	x.syncMu.Unlock()
+	if live != nil && live.reader != nil {
+		_ = live.reader.Close()
+	}
+	if x.activeSubDoc != nil && x.activeSubDoc.editor != nil {
+		_ = x.activeSubDoc.editor.Close()
+		x.activeSubDoc = nil
+		x.activeSubPageIdx = 0
+	}
+	if !x.finished && x.importer.editor != nil {
+		_ = x.importer.editor.Close()
+	}
+	var err error
+	if x.importer.reader != nil {
+		err = x.importer.reader.Close()
+	}
+	x.importer = nil
+	x.input = nil
+	if x.encryptionOptions != nil {
+		clear(x.encryptionOptions.Password)
+		x.encryptionOptions = nil
+	}
+	clear(x.options.Password)
+	x.options = ImportOptions{}
+	x.ready = nil
+	return err
+}
+
+// closeActiveSubDocument 释放并清空当前活动子文档导入器状态
+func (x *xpsImport) closeActiveSubDocument() {
+	if x.activeSubDoc != nil && x.activeSubDoc.editor != nil {
+		_ = x.activeSubDoc.editor.Close()
+	}
+	x.activeSubDoc = nil
+	x.activeSubPageIdx = 0
+}
+
+// startActiveSubDocument 为指定子文档索引初始化活动子文档导入器
+// 入参: runCtx 取消Context, docIdx 零基固定文档索引
+// 返回: error 初始化错误
+func (x *xpsImport) startActiveSubDocument(runCtx context.Context, docIdx int) error {
+	imp := x.importer
+	subOpts := x.options
+	subOpts.DocumentIndex = docIdx
+	subOpts.ExtractDocument = true
+	subImp, err := newXPSDocumentImporter(runCtx, imp.reader, imp.source, docIdx, false, subOpts, imp.renderer, imp.rasterDPI, editorProgress(nil))
+	if err != nil {
+		return err
+	}
+	x.activeSubDoc = subImp
+	x.activeSubDocIdx = docIdx
+	x.activeSubPageIdx = 0
+	return nil
+}
+
+// hasRemainingDocuments 判断多文档XPS是否尚有未并入主编辑器的第2..N个固定文档
+// 返回: bool 是否还有待转换或待合并的固定文档
+func (x *xpsImport) hasRemainingDocuments() bool {
+	if x.importer == nil || !x.importer.allDocuments || x.importer.reader == nil {
+		return false
+	}
+	totalDocs := x.importer.reader.DocumentCount()
+	return totalDocs > 1 && (x.activeSubDoc != nil || max(1, x.nextDocIndex) < totalDocs)
+}
+
+// stepRemainingDocuments 以子文档单页和独立文档合并为粒度分片推进多文档XPS转换，避免长时间持锁阻塞
+// 入参: ctx 取消Context
+// 返回: bool 全部剩余固定文档是否已完成合并, error 转换或合并错误
+func (x *xpsImport) stepRemainingDocuments(ctx context.Context) (bool, error) {
+	imp := x.importer
+	runCtx := imp.runtime.context(ctx)
+	imp.setContext(runCtx)
+	totalDocs := imp.reader.DocumentCount()
+	totalPages := imp.reader.PageCount()
+	progress := editorProgress(x.options.OnProgress).withContext(runCtx)
+	if x.activeSubDoc == nil {
+		docIdx := max(1, x.nextDocIndex)
+		if docIdx >= totalDocs {
+			return true, nil
+		}
+		if err := runCtx.Err(); err != nil {
+			return false, err
+		}
+		if err := x.startActiveSubDocument(runCtx, docIdx); err != nil {
+			if !xpsContextError(ctx, err) {
+				x.err = err
+			}
+			return false, err
+		}
+	}
+	subImp := x.activeSubDoc
+	subImp.setContext(runCtx)
+	if x.activeSubPageIdx < subImp.pageCount {
+		pageIdx := x.activeSubPageIdx
+		savedPage := cloneEditorData(subImp.editor.pages[pageIdx])
+		savedHeaderDone := pageIdx < len(subImp.pageHeadersDone) && subImp.pageHeadersDone[pageIdx]
+		subImp.warningMu.Lock()
+		savedReport := subImp.report
+		savedReport.Warnings = slices.Clone(subImp.report.Warnings)
+		savedWarnings := maps.Clone(subImp.warningSeen)
+		subImp.warningMu.Unlock()
+		if err := subImp.convertReaderPage(runCtx, pageIdx); err != nil {
+			if xpsContextError(ctx, err) {
+				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedHeaderDone, savedReport, savedWarnings)
+				return false, err
+			}
+			docNum := x.activeSubDocIdx + 1
+			x.closeActiveSubDocument()
+			wrapped := fmt.Errorf("import XPS document %d: %w", docNum, err)
+			x.err = wrapped
+			return false, wrapped
+		}
+		subImp.report.Pages++
+		if err := progress.report("convert", imp.report.Pages+subImp.report.Pages, totalPages); err != nil {
+			if xpsContextError(ctx, err) {
+				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedHeaderDone, savedReport, savedWarnings)
+				return false, err
+			}
+			x.closeActiveSubDocument()
+			x.err = err
+			return false, err
+		}
+		x.activeSubPageIdx++
+		return false, nil
+	}
+	if err := x.mergeActiveSubDocument(runCtx); err != nil {
+		if !xpsContextError(ctx, err) {
+			x.err = err
+		}
+		return false, err
+	}
+	return !x.hasRemainingDocuments(), nil
+}
+
+// mergeActiveSubDocument 将已完成页面转换的当前活动子文档合并至主编辑器并恢复第0文档选中态
+// 入参: ctx 取消Context
+// 返回: error 导出或合并错误
+func (x *xpsImport) mergeActiveSubDocument(ctx context.Context) error {
+	imp := x.importer
+	subImp := x.activeSubDoc
+	docIdx := x.activeSubDocIdx
+	if subImp == nil {
+		return nil
+	}
+	defer func() {
+		if imp.editor != nil && imp.editor.DocumentIndex() != 0 {
+			_ = imp.editor.SelectDocumentContext(context.Background(), 0)
+		}
+	}()
+	subReader, err := subImp.editor.Reader(ctx)
+	if err != nil {
+		if !xpsContextError(ctx, err) {
+			x.closeActiveSubDocument()
+		}
+		return err
+	}
+	_, importErr := imp.editor.ImportDocumentsContext(ctx, subReader, []int{0}, imp.editor.DocumentCount(), DocumentImportOptions{})
+	_ = subReader.Close()
+	if importErr != nil {
+		if !xpsContextError(ctx, importErr) {
+			x.closeActiveSubDocument()
+		}
+		return importErr
+	}
+	x.closeActiveSubDocument()
+	imp.report.Documents++
+	imp.report.Pages += subImp.report.Pages
+	imp.report.TextObjects += subImp.report.TextObjects
+	imp.report.PathObjects += subImp.report.PathObjects
+	imp.report.ImageObjects += subImp.report.ImageObjects
+	imp.report.Links += subImp.report.Links
+	for _, w := range subImp.report.Warnings {
+		imp.addWarning(w)
+	}
+	x.nextDocIndex = docIdx + 1
+	if imp.editor.DocumentIndex() != 0 {
+		_ = imp.editor.SelectDocumentContext(context.Background(), 0)
+	}
+	return nil
+}
+
+// appendRemainingDocuments 将多文档XPS中第2至末尾固定文档合并为目标编辑器的多个OFD文档节点
+// 入参: ctx 取消Context
+// 返回: error 转换或合并错误
+func (x *xpsImport) appendRemainingDocuments(ctx context.Context) error {
+	imp := x.importer
+	runCtx := imp.runtime.context(ctx)
+	imp.setContext(runCtx)
+	totalDocs := imp.reader.DocumentCount()
+	totalPages := imp.reader.PageCount()
+	progress := editorProgress(x.options.OnProgress).withContext(runCtx)
+	for x.activeSubDoc != nil || max(1, x.nextDocIndex) < totalDocs {
+		if x.activeSubDoc == nil {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			if err := x.startActiveSubDocument(runCtx, max(1, x.nextDocIndex)); err != nil {
+				return err
+			}
+		}
+		subImp := x.activeSubDoc
+		subImp.setContext(runCtx)
+		if x.activeSubPageIdx < subImp.pageCount {
+			subPending := make([]int, 0, subImp.pageCount-x.activeSubPageIdx)
+			for i := x.activeSubPageIdx; i < subImp.pageCount; i++ {
+				subPending = append(subPending, i)
+			}
+			if err := subImp.convertPagesParallel(runCtx, subPending, func(localPage int) error {
+				subImp.report.Pages++
+				x.activeSubPageIdx = localPage + 1
+				return progress.report("convert", imp.report.Pages+subImp.report.Pages, totalPages)
+			}); err != nil {
+				if xpsContextError(ctx, err) {
+					return err
+				}
+				docNum := x.activeSubDocIdx + 1
+				x.closeActiveSubDocument()
+				return fmt.Errorf("import XPS document %d: %w", docNum, err)
+			}
+		}
+		if err := x.mergeActiveSubDocument(runCtx); err != nil {
+			return err
+		}
+	}
+	if imp.editor.DocumentIndex() != 0 {
+		_ = imp.editor.SelectDocumentContext(context.Background(), 0)
 	}
 	return nil
 }

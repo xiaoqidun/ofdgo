@@ -194,24 +194,43 @@ function randomID() {
 }
 
 async function updateBundle(meta) {
-	const signal = AbortSignal.timeout(120000);
-	const resources = await Promise.all(ASSETS.map(async (url) => {
-		const response = await fetch(new Request(url, { cache: "no-store", signal }));
-		if (!response.ok || response.redirected) {
-			throw new Error("资源下载失败");
-		}
-		return { url, response };
-	}));
 	const expected = typeof BUNDLE_CHECKSUM === "string" ? BUNDLE_CHECKSUM : "";
-	if (!expected || resources.some(({ response }) => response.headers.get("X-OFDGo-Checksum") !== expected)) {
+	if (!expected) {
 		throw new Error("资源校验失败");
 	}
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(new DOMException("资源下载超时", "TimeoutError")), 120000);
 	const bundle = { name: CACHE_PREFIX + randomID(), assets: ASSETS };
 	try {
 		const cache = await caches.open(bundle.name);
-		for (const { url, response } of resources) {
+		const fetchAndStore = async (url) => {
+			let response = await fetch(new Request(url, { cache: "default", signal: controller.signal }));
+			if (!response.ok || response.redirected) {
+				response.body?.cancel?.().catch(() => {});
+				throw new Error("资源下载失败");
+			}
+			if (response.headers.get("X-OFDGo-Checksum") !== expected) {
+				response.body?.cancel?.().catch(() => {});
+				response = await fetch(new Request(url, { cache: "reload", signal: controller.signal }));
+				if (!response.ok || response.redirected) {
+					response.body?.cancel?.().catch(() => {});
+					throw new Error("资源下载失败");
+				}
+				if (response.headers.get("X-OFDGo-Checksum") !== expected) {
+					response.body?.cancel?.().catch(() => {});
+					throw new Error("资源校验失败");
+				}
+			}
 			await cache.put(url, response);
-		}
+		};
+		let cursor = 0;
+		const worker = async () => {
+			while (cursor < ASSETS.length) {
+				const index = cursor++;
+				await fetchAndStore(ASSETS[index]);
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(3, ASSETS.length) }, worker));
 		await navigator.locks.request(CACHE_PREFIX, async () => {
 			await cleanBundles(meta, bundle.name);
 			await meta.put(self.registration.scope, Response.json(bundle));
@@ -220,9 +239,12 @@ async function updateBundle(meta) {
 		activeBundle = hydrated;
 		openedCaches.set(bundle.name, Promise.resolve(cache));
 	} catch (err) {
+		controller.abort(err);
 		openedCaches.delete(bundle.name);
 		await caches.delete(bundle.name);
 		throw err;
+	} finally {
+		clearTimeout(timer);
 	}
 	return bundle;
 }

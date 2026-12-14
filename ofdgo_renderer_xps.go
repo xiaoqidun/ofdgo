@@ -162,6 +162,756 @@ func newXPSPageScratch() *xpsPageScratch {
 	}
 }
 
+// xpsStreamWriteOptions 根据OFD压缩策略与流式交错参数构造xpsgo.StreamWriteOptions
+// 入参: compression OFD压缩选项, earlyContentTypes 是否前置写入内容类型表
+// 返回: xpsgo.StreamWriteOptions 流式写出选项
+func xpsStreamWriteOptions(compression CompressionOptions, earlyContentTypes bool) xpsgo.StreamWriteOptions {
+	swOpts := xpsgo.DefaultStreamWriteOptions()
+	swOpts.AutoDiscard = true
+	swOpts.Compact = true
+	swOpts.EarlyContentTypes = earlyContentTypes
+	swOpts.MaxImagePixels = xpsMaxImagePixels
+	switch compression.Mode {
+	case CompressionLossless, CompressionLossy:
+		swOpts.Compression = xpsgo.CompressionOptimize
+	default:
+		swOpts.Compression = xpsgo.CompressionDeflate
+	}
+	return swOpts
+}
+
+// unpremultiplyRGBA 将预乘color.RGBA还原为非预乘color.NRGBA
+// 入参: c 预乘RGBA颜色
+// 返回: color.NRGBA 非预乘颜色
+func unpremultiplyRGBA(c color.RGBA) color.NRGBA {
+	if c.A == 0 {
+		return color.NRGBA{}
+	}
+	if c.A == 255 {
+		return color.NRGBA{R: c.R, G: c.G, B: c.B, A: 255}
+	}
+	a := uint32(c.A)
+	return color.NRGBA{
+		R: uint8(min(255, (uint32(c.R)*255+a/2)/a)),
+		G: uint8(min(255, (uint32(c.G)*255+a/2)/a)),
+		B: uint8(min(255, (uint32(c.B)*255+a/2)/a)),
+		A: c.A,
+	}
+}
+
+// xpsDestAnchorName 按OFD跳转目标计算只读XPS锚点名称与精确坐标，不修改会话状态
+// 入参: docIdx 当前文档序号, targetIdx 目标零基页序, pages 待导出页面列表, dest 跳转目标
+// 返回: string XPS命名锚点名称, float64 X坐标, float64 Y坐标, bool 是否为页内精确坐标锚点
+func xpsDestAnchorName(docIdx, targetIdx int, pages []RenderDocumentPage, dest *Dest) (string, float64, float64, bool) {
+	pageAnchor := fmt.Sprintf("page_%d_%d", docIdx+1, targetIdx+1)
+	if dest == nil || targetIdx < 0 || targetIdx >= len(pages) {
+		return pageAnchor, 0, 0, false
+	}
+	if dest.Left == nil && dest.Top == nil && (dest.Type == "" || dest.Type == "Fit" || dest.Type == "FitB") {
+		return pageAnchor, 0, 0, false
+	}
+	pageBox := pages[targetIdx].Box
+	leftMM, topMM := 0.0, 0.0
+	if dest.Left != nil && finite(*dest.Left) {
+		leftMM = *dest.Left - pageBox.X
+	}
+	if dest.Top != nil && finite(*dest.Top) {
+		topMM = *dest.Top - pageBox.Y
+	}
+	maxW := max(0.0, pageBox.W-0.01)
+	maxH := max(0.0, pageBox.H-0.01)
+	leftMM = min(max(0.0, leftMM), maxW)
+	topMM = min(max(0.0, topMM), maxH)
+	xXPS := leftMM * codecxps.UnitPerMM
+	yXPS := topMM * codecxps.UnitPerMM
+	qx := int64(math.Round(xXPS * 100))
+	qy := int64(math.Round(yXPS * 100))
+	return fmt.Sprintf("dest_%d_%d_%d_%d", docIdx+1, targetIdx+1, qx, qy), xXPS, yXPS, true
+}
+
+// xpsRawXMLActionFlags 检测原始XML字节是否可能包含动作以及页内Goto跳转，以区分纯外链页与跨页锚点页
+// 入参: raw 原始XML字节, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
+// 返回: bool 是否可能含动作, bool 是否可能含页内Goto跳转
+func xpsRawXMLActionFlags(raw []byte, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool) {
+	if len(raw) == 0 {
+		return false, false
+	}
+	if len(raw) >= 2 && (raw[0] == 0xff && raw[1] == 0xfe || raw[0] == 0xfe && raw[1] == 0xff) {
+		return true, true
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return true, true
+	}
+	hasActions, hasGoto := false, false
+	if bytes.Contains(raw, []byte("Actions")) {
+		hasActions = true
+		if bytes.Contains(raw, []byte("Goto")) {
+			hasGoto = true
+		}
+	}
+	if bytes.Contains(raw, []byte("CompositeObject")) {
+		hasPageRes := bytes.Contains(raw, []byte("PageRes"))
+		if checkCompAct || hasPageRes {
+			hasActions = true
+		}
+		if checkCompGoto || hasPageRes {
+			hasGoto = true
+		}
+	}
+	if (checkTplAct || checkTplGoto) && bytes.Contains(raw, []byte("Template")) {
+		if checkTplAct {
+			hasActions = true
+		}
+		if checkTplGoto {
+			hasGoto = true
+		}
+	}
+	return hasActions, hasGoto
+}
+
+// xpsRawXMLMayHaveActions 检测原始XML字节是否可能包含动作、组合图元或模板引用
+// 入参: raw 原始XML字节, checkTemplate 是否检查模板引用, checkComposite 是否检查文档级复合图元引用
+// 返回: bool 可能存在动作时为真
+func xpsRawXMLMayHaveActions(raw []byte, checkTemplate, checkComposite bool) bool {
+	hasActions, _ := xpsRawXMLActionFlags(raw, checkTemplate, checkTemplate, checkComposite, checkComposite)
+	return hasActions
+}
+
+// newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
+// 入参: ctx 取消Context, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
+// 返回: *xpsStreamSession 初始化后的写出会话
+func newXPSStreamSession(ctx context.Context, writer *xpsgo.StreamWriter, renderer *Renderer, compression CompressionOptions) *xpsStreamSession {
+	return &xpsStreamSession{
+		ctx:         ctx,
+		writer:      writer,
+		renderer:    renderer,
+		compression: compression,
+		pngEncoder:  gfxgo.NewPNGEncoder(),
+	}
+}
+
+// xpsDecodePageFromRaw 使用已读取的页面原始XML字节直接构建只读PageContent，免去二次ZIP解压
+// 入参: ctx 取消Context, r 阅读器, page 页面索引描述, raw 已解压页面XML字节
+// 返回: *PageContent 只读页面内容, error 解析或资源加载错误
+func xpsDecodePageFromRaw(ctx context.Context, r *Reader, page Page, raw []byte) (*PageContent, error) {
+	if r.pageReady != nil && !r.pageReady[page.ID] {
+		return nil, ErrIncompleteDocument
+	}
+	if r.doc == nil && r.ofd != nil {
+		if _, err := r.docStructureContext(ctx); err != nil {
+			return nil, err
+		}
+	}
+	content, err := decodePageContent(ctx, raw, false, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal page content: %w", err)
+	}
+	content.ID = page.ID
+	fullPath := r.ResPath(page.BaseLoc)
+	content.pageResources, err = r.collectPageResourcesContext(ctx, fullPath, &content)
+	if err != nil {
+		return nil, err
+	}
+	content.Area, err = r.resolvePageAreaContext(ctx, content.Area, content.Template)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.pageAnnotationsContext(ctx, page.ID); err != nil {
+		return nil, err
+	}
+	if err := r.ensurePageStampsContext(ctx, page.ID); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &content, nil
+}
+
+// xpsAnnotationsGotoDests 轻量扫描页面批注外观图元中的CLICK事件Goto跳转目标，不含复合图元时避免整页反序列化
+// 入参: annots 页面批注切片, bookmarks 文档命名书签映射
+// 返回: []Dest 批注内Goto跳转目标, bool 批注是否含动作, bool 批注是否含复合图元需要完整回退
+func xpsAnnotationsGotoDests(annots []Annotation, bookmarks map[string]Dest) ([]Dest, bool, bool) {
+	var dests []Dest
+	hasActions := false
+	collectActs := func(acts []Action) {
+		if len(acts) == 0 {
+			return
+		}
+		hasActions = true
+		for _, act := range acts {
+			if act.Event == "CLICK" && act.Goto != nil {
+				if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
+					dests = append(dests, *dest)
+				}
+			}
+		}
+	}
+	for i := range annots {
+		a := &annots[i]
+		if a.Visible != nil && !*a.Visible || a.Appearance == nil {
+			continue
+		}
+		for obj := range a.Appearance.objects() {
+			switch obj.Type {
+			case "TextObject":
+				if obj.TextObject != nil {
+					collectActs(obj.TextObject.Actions)
+				}
+			case "PathObject":
+				if obj.PathObject != nil {
+					collectActs(obj.PathObject.Actions)
+				}
+			case "ImageObject":
+				if obj.ImageObject != nil {
+					collectActs(obj.ImageObject.Actions)
+				}
+			case "CompositeObject":
+				return nil, true, true
+			}
+		}
+	}
+	return dests, hasActions, false
+}
+
+// xpsProbePageLinks 判定未预加载页面是否含动作或页内Goto跳转，同时返回已读取原始XML字节、批注及内存源标记
+// 入参: ctx 取消Context, r 渲染器, source 页面描述, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
+// 返回: bool 是否可能含动作, bool 是否可能含Goto跳转, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, []Annotation 已加载批注, bool 是否已加载批注, error 注释读取或取消错误
+func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool, []byte, bool, []Annotation, bool, error) {
+	if r.reader == nil || source.BaseLoc == "" || source.ID == "" {
+		return true, true, nil, false, nil, false, nil
+	}
+	if r.reader.pageReady != nil && !r.reader.pageReady[source.ID] {
+		return true, true, nil, false, nil, false, nil
+	}
+	fullPath := r.reader.ResPath(source.BaseLoc)
+	cleanPath := r.reader.resolvePackagePath(fullPath)
+	_, inMem := r.reader.files[cleanPath]
+	if r.reader.memPages != nil && !inMem && r.reader.memPages[cleanPath] != nil {
+		return true, true, nil, false, nil, false, nil
+	}
+	var loadedAnnots []Annotation
+	annotsLoaded := false
+	if r.renderAnnotations && readerMayHavePageAnnotations(r.reader, source.ID) {
+		annots, err := r.reader.pageAnnotationsContext(ctx, source.ID)
+		if err != nil {
+			return false, false, nil, false, nil, false, err
+		}
+		loadedAnnots = annots
+		annotsLoaded = true
+	}
+	raw, err := r.reader.readFileViewContext(ctx, fullPath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, false, nil, false, nil, false, ctx.Err()
+		}
+		return true, true, nil, false, loadedAnnots, annotsLoaded, nil
+	}
+	hasActions, hasGoto := xpsRawXMLActionFlags(raw, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto)
+	return hasActions, hasGoto, raw, inMem, loadedAnnots, annotsLoaded, nil
+}
+
+// xpsScanRawGotoDests 轻量跳扫原始页面XML中的Actions块并提取CLICK事件Goto目标，免整页反序列化图元
+// 入参: raw 页面原始XML字节, bookmarks 文档命名书签映射
+// 返回: []Dest 页面内Goto跳转目标列表, bool 是否安全命中轻量扫描路径
+func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
+	if len(raw) < 7 || bytes.IndexByte(raw, 0) >= 0 {
+		return nil, false
+	}
+	pos := 0
+	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		pos = 3
+	} else if raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE {
+		return nil, false
+	}
+	if bytes.Contains(raw, []byte("<!--")) || bytes.Contains(raw, []byte("<![CDATA[")) || bytes.Contains(raw, []byte("<!ENTITY")) {
+		return nil, false
+	}
+	if bytes.Contains(raw, []byte("CompositeObject")) || bytes.Contains(raw, []byte("Template")) || bytes.Contains(raw, []byte("PageRes")) || bytes.Contains(raw, []byte("Visible")) {
+		return nil, false
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = context.Background()
+	s.data = raw
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.internLen = 0
+	s.steps = 0
+	s.clipDepth = 0
+	s.failed = false
+	s.err = nil
+	defer func() {
+		s.ctx = nil
+		s.data = nil
+		clear(s.ns[:cap(s.ns)])
+		s.ns = s.ns[:0]
+		clear(s.attrPool[:cap(s.attrPool)])
+		s.attrPool = s.attrPool[:0]
+		clear(s.intern[:s.internLen])
+		s.internLen = 0
+		s.err = nil
+		fastXMLScannerPool.Put(s)
+	}()
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Page" {
+		return nil, false
+	}
+	if root.selfEnd {
+		return nil, true
+	}
+	if bytes.Contains(raw[s.pos:], []byte("xmlns")) {
+		return nil, false
+	}
+	var dests []Dest
+	var actions []Action
+	needle := []byte("Actions")
+	for cur := s.pos; cur < len(raw); {
+		rel := bytes.Index(raw[cur:], needle)
+		if rel < 0 {
+			break
+		}
+		idx := cur + rel
+		after := idx + len(needle)
+		if idx == 0 || (raw[idx-1] != '<' && raw[idx-1] != ':') {
+			cur = after
+			continue
+		}
+		if after >= len(raw) {
+			return nil, false
+		}
+		c := raw[after]
+		if c != '>' && c != '/' && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			cur = after
+			continue
+		}
+		lt := idx - 1
+		for lt >= cur && raw[lt] != '<' {
+			if raw[lt] == '>' || raw[lt] == '/' || raw[lt] == ' ' || raw[lt] == '\t' || raw[lt] == '\r' || raw[lt] == '\n' {
+				lt = -1
+				break
+			}
+			lt--
+		}
+		if lt < cur || lt+1 >= len(raw) || raw[lt+1] == '/' {
+			cur = after
+			continue
+		}
+		s.pos = lt + 1
+		tag, tagOK := s.parseStartTag(lt)
+		if !tagOK || s.failed {
+			return nil, false
+		}
+		if string(tag.local) != "Actions" {
+			cur = s.pos
+			continue
+		}
+		actions = actions[:0]
+		if !s.decodeActions(tag, &actions) || s.failed {
+			return nil, false
+		}
+		for _, act := range actions {
+			if act.Event == "CLICK" && act.Goto != nil {
+				if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
+					dests = append(dests, *dest)
+				}
+			}
+		}
+		cur = s.pos
+	}
+	return dests, true
+}
+
+// fillXPSGeometryBuilder 复用GeometryBuilder将OFD页面左上角原点毫米坐标系路径转换为XPS几何视图或独立副本
+// 入参: gb 可复用几何构建器, path 源路径, rule 填充规则, filled 子路径是否参与填充, viewOnly 是否返回零拷贝只读视图
+// 返回: *xpsgo.Geometry XPS路径几何, error 构建错误
+func fillXPSGeometryBuilder(gb *xpsgo.GeometryBuilder, path gfxgo.Path, rule xpsgo.GeometryFillRule, filled, viewOnly bool) (*xpsgo.Geometry, error) {
+	if path.Empty() {
+		return nil, nil
+	}
+	curves := path.ToCurves(0.01)
+	if gb == nil {
+		gb = xpsgo.NewGeometryBuilder(rule)
+	} else {
+		gb.Reset(rule)
+	}
+	mapPt := func(pt gfxgo.Point) xpsgo.Point {
+		return xpsgo.Point{X: pt.X * codecxps.UnitPerMM, Y: pt.Y * codecxps.UnitPerMM}
+	}
+	var movePt xpsgo.Point
+	pendingMove := false
+	hasFigure := false
+	hasSeg := false
+	commitMove := func() bool {
+		if pendingMove {
+			gb.MoveTo(movePt)
+			if !filled {
+				gb.SetFilled(false)
+			}
+			pendingMove = false
+			hasFigure = true
+			hasSeg = false
+			return true
+		}
+		return hasFigure
+	}
+	for seg := range curves.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			movePt = mapPt(seg.P0)
+			pendingMove = true
+			hasSeg = false
+		case gfxgo.VerbLine:
+			if commitMove() {
+				gb.LineTo(mapPt(seg.P0))
+				hasSeg = true
+			}
+		case gfxgo.VerbQuad:
+			if commitMove() {
+				gb.QuadTo(mapPt(seg.P0), mapPt(seg.P1))
+				hasSeg = true
+			}
+		case gfxgo.VerbCubic:
+			if commitMove() {
+				gb.CubicTo(mapPt(seg.P0), mapPt(seg.P1), mapPt(seg.P2))
+				hasSeg = true
+			}
+		case gfxgo.VerbClose:
+			if hasSeg {
+				gb.Close()
+				hasSeg = false
+				pendingMove = true
+			}
+		}
+	}
+	if !hasFigure {
+		return nil, nil
+	}
+	if viewOnly {
+		return gb.View()
+	}
+	return gb.Build()
+}
+
+// xpsDocumentBookmarks 提取文档命名书签映射，供大纲与跳转目标解析
+// 入参: doc OFD文档模型
+// 返回: map[string]Dest 书签名到跳转目标映射
+func xpsDocumentBookmarks(doc *Document) map[string]Dest {
+	if doc == nil || len(doc.Bookmarks.Bookmark) == 0 {
+		return nil
+	}
+	bookmarks := make(map[string]Dest, len(doc.Bookmarks.Bookmark))
+	for _, item := range doc.Bookmarks.Bookmark {
+		if item.Name != "" {
+			bookmarks[item.Name] = item.Dest
+		}
+	}
+	return bookmarks
+}
+
+// resolveOutlineNodeTarget 查找大纲节点自身或子孙中首个位于导出页集内的有效跳转目标
+// 入参: node 大纲节点, pageIDToIndex 页ID到索引映射, bookmarks 文档命名书签映射
+// 返回: int 导出页索引，未命中返回-1, *Dest 对应跳转目标
+func resolveOutlineNodeTarget(node OutlineElem, pageIDToIndex map[string]int, bookmarks map[string]Dest) (int, *Dest) {
+	for _, act := range node.Actions {
+		if act.Goto == nil {
+			continue
+		}
+		if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
+			if idx, ok := resourceValue(pageIDToIndex, dest.PageID); ok {
+				return idx, dest
+			}
+		}
+	}
+	for _, child := range node.OutlineElem {
+		if idx, dest := resolveOutlineNodeTarget(child, pageIDToIndex, bookmarks); idx >= 0 {
+			return idx, dest
+		}
+	}
+	return -1, nil
+}
+
+// formatXPSCoreDate 将OFD日期文本格式化为OPC核心属性可接受的完整UTC W3CDTF时间戳
+// 入参: value 源日期文本
+// 返回: string 格式化后的UTC时间戳，非法或缺少日精度时返回空
+func formatXPSCoreDate(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := time.Parse("2006-01-02", trimmed); err == nil {
+		return parsed.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if date, day, _, err := codecpdf.MetadataDate(trimmed, true); err == nil && day {
+		return date.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05", "20060102150405", "20060102"} {
+		if parsed, err := time.Parse(layout, trimmed); err == nil {
+			return parsed.UTC().Format("2006-01-02T15:04:05Z")
+		}
+	}
+	if strings.HasPrefix(trimmed, "D:") {
+		if date, day, _, err := codecpdf.MetadataDate(trimmed, false); err == nil && day {
+			return date.UTC().Format("2006-01-02T15:04:05Z")
+		}
+	}
+	return ""
+}
+
+// sanitizeXMLString 清除非法UTF-8序列与XML 1.0禁止的控制字符
+// 入参: s 源文本
+// 返回: string 净化后的XML安全文本
+func sanitizeXMLString(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if r == 0x09 || r == 0x0A || r == 0x0D || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF) {
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// xpsRawImageViewbox 计算原生PNG或JPEG字节在XPS 96DPI坐标系下的精确ImageBrush Viewbox宽高
+// 入参: raw 原始图像字节, w 像素宽度, h 像素高度
+// 返回: float64 Viewbox宽(DIP), float64 Viewbox高(DIP), bool 是否允许零重编码直通
+func xpsRawImageViewbox(raw []byte, w, h int) (float64, float64, bool) {
+	if len(raw) == 0 || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	dpiX, dpiY := 96.0, 96.0
+	switch {
+	case baseimage.IsPNG(raw):
+		px, py, ok := xpsPNGEffectiveDPI(raw)
+		if !ok {
+			return 0, 0, false
+		}
+		dpiX, dpiY = px, py
+	case baseimage.IsJPEG(raw):
+		jx, jy, ok := xpsJPEGEffectiveDPI(raw)
+		if !ok {
+			return 0, 0, false
+		}
+		dpiX, dpiY = jx, jy
+	default:
+		return 0, 0, false
+	}
+	vbW := float64(w) * 96.0 / dpiX
+	vbH := float64(h) * 96.0 / dpiY
+	if !finite(vbW) || !finite(vbH) || vbW <= 0 || vbH <= 0 {
+		return 0, 0, false
+	}
+	return vbW, vbH, true
+}
+
+// xpsPNGEffectiveDPI 按XPS与WPF规则提取PNG的96DPI有效物理分辨率
+// 入参: data PNG原始字节
+// 返回: float64 横向DPI, float64 纵向DPI, bool 是否可安全直通
+func xpsPNGEffectiveDPI(data []byte) (float64, float64, bool) {
+	dpiX, dpiY := 96.0, 96.0
+	for offset := 8; offset+12 <= len(data); {
+		n := uint64(binary.BigEndian.Uint32(data[offset:]))
+		if n > uint64(len(data)-offset-12) {
+			return 0, 0, false
+		}
+		kind := string(data[offset+4 : offset+8])
+		if kind == "acTL" {
+			return 0, 0, false
+		}
+		payload := data[offset+8 : offset+8+int(n)]
+		if kind == "pHYs" {
+			if len(payload) != 9 {
+				return 0, 0, false
+			}
+			x := binary.BigEndian.Uint32(payload[0:4])
+			y := binary.BigEndian.Uint32(payload[4:8])
+			unit := payload[8]
+			switch unit {
+			case 0:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY = 96.0, 96.0
+			case 1:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY = float64(x)*0.0254, float64(y)*0.0254
+			default:
+				return 0, 0, false
+			}
+		}
+		offset += 12 + int(n)
+		if kind == "IEND" {
+			break
+		}
+	}
+	return dpiX, dpiY, true
+}
+
+// xpsJPEGEffectiveDPI 按XPS与WPF规则提取JPEG的JFIF与EXIF有效物理分辨率
+// 入参: data JPEG原始字节
+// 返回: float64 横向DPI, float64 纵向DPI, bool 是否可安全直通
+func xpsJPEGEffectiveDPI(data []byte) (float64, float64, bool) {
+	dpiX, dpiY := 96.0, 96.0
+	jfifAbs := false
+	hasExif, exifAbs := false, false
+	exifX, exifY := 96.0, 96.0
+	for offset := 2; offset < len(data); {
+		if data[offset] != 0xff {
+			return 0, 0, false
+		}
+		for offset < len(data) && data[offset] == 0xff {
+			offset++
+		}
+		if offset >= len(data) {
+			break
+		}
+		marker := data[offset]
+		offset++
+		if marker == 0xda || marker == 0xd9 {
+			break
+		}
+		if marker == 0x01 || marker >= 0xd0 && marker <= 0xd7 {
+			continue
+		}
+		if offset+2 > len(data) {
+			return 0, 0, false
+		}
+		n := int(binary.BigEndian.Uint16(data[offset:]))
+		if n < 2 || offset+n > len(data) {
+			return 0, 0, false
+		}
+		payload := data[offset+2 : offset+n]
+		if marker == 0xe0 && len(payload) >= 14 && bytes.Equal(payload[:5], []byte("JFIF\x00")) {
+			unit := payload[7]
+			x := binary.BigEndian.Uint16(payload[8:10])
+			y := binary.BigEndian.Uint16(payload[10:12])
+			switch unit {
+			case 0:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY, jfifAbs = 96.0, 96.0, false
+			case 1:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY, jfifAbs = float64(x), float64(y), true
+			case 2:
+				if x == 0 || y == 0 {
+					return 0, 0, false
+				}
+				dpiX, dpiY, jfifAbs = float64(x)*2.54, float64(y)*2.54, true
+			default:
+				return 0, 0, false
+			}
+		} else if marker == 0xe1 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
+			ex, ey, present, abs, ok := xpsTIFFIFDDPI(payload[6:])
+			if !ok {
+				return 0, 0, false
+			}
+			if present {
+				exifX, exifY, hasExif, exifAbs = ex, ey, true, abs
+			}
+		}
+		offset += n
+	}
+	if hasExif && (exifAbs || !jfifAbs) {
+		dpiX, dpiY = exifX, exifY
+	}
+	return dpiX, dpiY, true
+}
+
+// xpsTIFFIFDDPI 从EXIF主目录中提取XResolution、YResolution、ResolutionUnit有效DPI并拦截非正向Orientation
+// 入参: data EXIF数据
+// 返回: float64 横向DPI, float64 纵向DPI, bool 是否存在分辨率标签, bool 是否绝对分辨率, bool 校验是否通过
+func xpsTIFFIFDDPI(data []byte) (float64, float64, bool, bool, bool) {
+	if len(data) < 8 {
+		return 0, 0, false, false, false
+	}
+	var order binary.ByteOrder
+	switch string(data[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return 0, 0, false, false, false
+	}
+	if order.Uint16(data[2:4]) != 42 {
+		return 0, 0, false, false, false
+	}
+	offset := uint64(order.Uint32(data[4:8]))
+	if offset < 8 || offset+2 > uint64(len(data)) {
+		return 0, 0, false, false, false
+	}
+	count := uint64(order.Uint16(data[offset : offset+2]))
+	if offset+2+count*12 > uint64(len(data)) {
+		return 0, 0, false, false, false
+	}
+	unit := uint16(2)
+	hasX, hasY := false, false
+	var rx, ry float64
+	for i := range count {
+		entry := data[offset+2+i*12 : offset+14+i*12]
+		tag := order.Uint16(entry[0:2])
+		kind := order.Uint16(entry[2:4])
+		num := order.Uint32(entry[4:8])
+		switch tag {
+		case 0x112:
+			if kind != 3 || num != 1 || order.Uint16(entry[8:10]) != 1 {
+				return 0, 0, false, false, false
+			}
+		case 0x128:
+			if kind != 3 || num != 1 {
+				return 0, 0, false, false, false
+			}
+			unit = order.Uint16(entry[8:10])
+		case 0x11a, 0x11b:
+			if kind != 5 || num != 1 {
+				return 0, 0, false, false, false
+			}
+			at := uint64(order.Uint32(entry[8:12]))
+			if at+8 > uint64(len(data)) {
+				return 0, 0, false, false, false
+			}
+			nVal := order.Uint32(data[at : at+4])
+			dVal := order.Uint32(data[at+4 : at+8])
+			if nVal == 0 || dVal == 0 {
+				return 0, 0, false, false, false
+			}
+			v := float64(nVal) / float64(dVal)
+			if tag == 0x11a {
+				rx, hasX = v, true
+			} else {
+				ry, hasY = v, true
+			}
+		}
+	}
+	if !hasX && !hasY {
+		return 96.0, 96.0, false, false, true
+	}
+	if hasX != hasY {
+		return 0, 0, false, false, false
+	}
+	switch unit {
+	case 1:
+		return 96.0, 96.0, true, false, true
+	case 2:
+		return rx, ry, true, true, true
+	case 3:
+		return rx * 2.54, ry * 2.54, true, true, true
+	default:
+		return 0, 0, false, false, false
+	}
+}
+
 // RenderXPS 按指定方言流式输出多页XPS 1.0或OpenXPS文档，保留文字、矢量、图像、书签、链接与元数据
 // 入参: ctx 取消Context, r 渲染器, format 格式标识xps或oxps, pages 待输出页面列表, writer 输出流, progress 进度回调
 // 返回: error 导出或取消错误
@@ -202,24 +952,6 @@ func (DefaultBackend) RenderXPS(ctx context.Context, r *Renderer, format string,
 		}
 	}
 	return sw.Close(ctx)
-}
-
-// xpsStreamWriteOptions 根据OFD压缩策略与流式交错参数构造xpsgo.StreamWriteOptions
-// 入参: compression OFD压缩选项, earlyContentTypes 是否前置写入内容类型表
-// 返回: xpsgo.StreamWriteOptions 流式写出选项
-func xpsStreamWriteOptions(compression CompressionOptions, earlyContentTypes bool) xpsgo.StreamWriteOptions {
-	swOpts := xpsgo.DefaultStreamWriteOptions()
-	swOpts.AutoDiscard = true
-	swOpts.Compact = true
-	swOpts.EarlyContentTypes = earlyContentTypes
-	swOpts.MaxImagePixels = xpsMaxImagePixels
-	switch compression.Mode {
-	case CompressionLossless, CompressionLossy:
-		swOpts.Compression = xpsgo.CompressionOptimize
-	default:
-		swOpts.Compression = xpsgo.CompressionDeflate
-	}
-	return swOpts
 }
 
 // recordErr 记录首个会话级错误，后续错误不覆盖首个原因
@@ -525,55 +1257,6 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 	return s.writer.EndDocument(ctx)
 }
 
-// unpremultiplyRGBA 将预乘color.RGBA还原为非预乘color.NRGBA
-// 入参: c 预乘RGBA颜色
-// 返回: color.NRGBA 非预乘颜色
-func unpremultiplyRGBA(c color.RGBA) color.NRGBA {
-	if c.A == 0 {
-		return color.NRGBA{}
-	}
-	if c.A == 255 {
-		return color.NRGBA{R: c.R, G: c.G, B: c.B, A: 255}
-	}
-	a := uint32(c.A)
-	return color.NRGBA{
-		R: uint8(min(255, (uint32(c.R)*255+a/2)/a)),
-		G: uint8(min(255, (uint32(c.G)*255+a/2)/a)),
-		B: uint8(min(255, (uint32(c.B)*255+a/2)/a)),
-		A: c.A,
-	}
-}
-
-// xpsDestAnchorName 按OFD跳转目标计算只读XPS锚点名称与精确坐标，不修改会话状态
-// 入参: docIdx 当前文档序号, targetIdx 目标零基页序, pages 待导出页面列表, dest 跳转目标
-// 返回: string XPS命名锚点名称, float64 X坐标, float64 Y坐标, bool 是否为页内精确坐标锚点
-func xpsDestAnchorName(docIdx, targetIdx int, pages []RenderDocumentPage, dest *Dest) (string, float64, float64, bool) {
-	pageAnchor := fmt.Sprintf("page_%d_%d", docIdx+1, targetIdx+1)
-	if dest == nil || targetIdx < 0 || targetIdx >= len(pages) {
-		return pageAnchor, 0, 0, false
-	}
-	if dest.Left == nil && dest.Top == nil && (dest.Type == "" || dest.Type == "Fit" || dest.Type == "FitB") {
-		return pageAnchor, 0, 0, false
-	}
-	pageBox := pages[targetIdx].Box
-	leftMM, topMM := 0.0, 0.0
-	if dest.Left != nil && finite(*dest.Left) {
-		leftMM = *dest.Left - pageBox.X
-	}
-	if dest.Top != nil && finite(*dest.Top) {
-		topMM = *dest.Top - pageBox.Y
-	}
-	maxW := max(0.0, pageBox.W-0.01)
-	maxH := max(0.0, pageBox.H-0.01)
-	leftMM = min(max(0.0, leftMM), maxW)
-	topMM = min(max(0.0, topMM), maxH)
-	xXPS := leftMM * codecxps.UnitPerMM
-	yXPS := topMM * codecxps.UnitPerMM
-	qx := int64(math.Round(xXPS * 100))
-	qy := int64(math.Round(yXPS * 100))
-	return fmt.Sprintf("dest_%d_%d_%d_%d", docIdx+1, targetIdx+1, qx, qy), xXPS, yXPS, true
-}
-
 // registerDestAnchor 为OFD跳转目标分配或复用XPS整页或页内精确坐标锚点名称
 // 入参: docIdx 当前文档序号, targetIdx 目标零基页序, pages 待导出页面列表, dest 跳转目标
 // 返回: string XPS命名锚点名称
@@ -587,299 +1270,6 @@ func (s *xpsStreamSession) registerDestAnchor(docIdx, targetIdx int, pages []Ren
 		s.pageAnchors[targetIdx] = append(s.pageAnchors[targetIdx], xpsPageAnchor{name: name, x: xXPS, y: yXPS})
 	}
 	return name
-}
-
-// xpsRawXMLActionFlags 检测原始XML字节是否可能包含动作以及页内Goto跳转，以区分纯外链页与跨页锚点页
-// 入参: raw 原始XML字节, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
-// 返回: bool 是否可能含动作, bool 是否可能含页内Goto跳转
-func xpsRawXMLActionFlags(raw []byte, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool) {
-	if len(raw) == 0 {
-		return false, false
-	}
-	if len(raw) >= 2 && (raw[0] == 0xff && raw[1] == 0xfe || raw[0] == 0xfe && raw[1] == 0xff) {
-		return true, true
-	}
-	if bytes.IndexByte(raw, 0) >= 0 {
-		return true, true
-	}
-	hasActions, hasGoto := false, false
-	if bytes.Contains(raw, []byte("Actions")) {
-		hasActions = true
-		if bytes.Contains(raw, []byte("Goto")) {
-			hasGoto = true
-		}
-	}
-	if bytes.Contains(raw, []byte("CompositeObject")) {
-		hasPageRes := bytes.Contains(raw, []byte("PageRes"))
-		if checkCompAct || hasPageRes {
-			hasActions = true
-		}
-		if checkCompGoto || hasPageRes {
-			hasGoto = true
-		}
-	}
-	if (checkTplAct || checkTplGoto) && bytes.Contains(raw, []byte("Template")) {
-		if checkTplAct {
-			hasActions = true
-		}
-		if checkTplGoto {
-			hasGoto = true
-		}
-	}
-	return hasActions, hasGoto
-}
-
-// xpsRawXMLMayHaveActions 检测原始XML字节是否可能包含动作、组合图元或模板引用
-// 入参: raw 原始XML字节, checkTemplate 是否检查模板引用, checkComposite 是否检查文档级复合图元引用
-// 返回: bool 可能存在动作时为真
-func xpsRawXMLMayHaveActions(raw []byte, checkTemplate, checkComposite bool) bool {
-	hasActions, _ := xpsRawXMLActionFlags(raw, checkTemplate, checkTemplate, checkComposite, checkComposite)
-	return hasActions
-}
-
-// newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
-// 入参: ctx 取消Context, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
-// 返回: *xpsStreamSession 初始化后的写出会话
-func newXPSStreamSession(ctx context.Context, writer *xpsgo.StreamWriter, renderer *Renderer, compression CompressionOptions) *xpsStreamSession {
-	return &xpsStreamSession{
-		ctx:         ctx,
-		writer:      writer,
-		renderer:    renderer,
-		compression: compression,
-		pngEncoder:  gfxgo.NewPNGEncoder(),
-	}
-}
-
-// xpsDecodePageFromRaw 使用已读取的页面原始XML字节直接构建只读PageContent，免去二次ZIP解压
-// 入参: ctx 取消Context, r 阅读器, page 页面索引描述, raw 已解压页面XML字节
-// 返回: *PageContent 只读页面内容, error 解析或资源加载错误
-func xpsDecodePageFromRaw(ctx context.Context, r *Reader, page Page, raw []byte) (*PageContent, error) {
-	if r.pageReady != nil && !r.pageReady[page.ID] {
-		return nil, ErrIncompleteDocument
-	}
-	if r.doc == nil && r.ofd != nil {
-		if _, err := r.docStructureContext(ctx); err != nil {
-			return nil, err
-		}
-	}
-	content, err := decodePageContent(ctx, raw, false, false)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal page content: %w", err)
-	}
-	content.ID = page.ID
-	fullPath := r.ResPath(page.BaseLoc)
-	content.pageResources, err = r.collectPageResourcesContext(ctx, fullPath, &content)
-	if err != nil {
-		return nil, err
-	}
-	content.Area, err = r.resolvePageAreaContext(ctx, content.Area, content.Template)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := r.pageAnnotationsContext(ctx, page.ID); err != nil {
-		return nil, err
-	}
-	if err := r.ensurePageStampsContext(ctx, page.ID); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return &content, nil
-}
-
-// xpsAnnotationsGotoDests 轻量扫描页面批注外观图元中的CLICK事件Goto跳转目标，不含复合图元时避免整页反序列化
-// 入参: annots 页面批注切片, bookmarks 文档命名书签映射
-// 返回: []Dest 批注内Goto跳转目标, bool 批注是否含动作, bool 批注是否含复合图元需要完整回退
-func xpsAnnotationsGotoDests(annots []Annotation, bookmarks map[string]Dest) ([]Dest, bool, bool) {
-	var dests []Dest
-	hasActions := false
-	collectActs := func(acts []Action) {
-		if len(acts) == 0 {
-			return
-		}
-		hasActions = true
-		for _, act := range acts {
-			if act.Event == "CLICK" && act.Goto != nil {
-				if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
-					dests = append(dests, *dest)
-				}
-			}
-		}
-	}
-	for i := range annots {
-		a := &annots[i]
-		if a.Visible != nil && !*a.Visible || a.Appearance == nil {
-			continue
-		}
-		for obj := range a.Appearance.objects() {
-			switch obj.Type {
-			case "TextObject":
-				if obj.TextObject != nil {
-					collectActs(obj.TextObject.Actions)
-				}
-			case "PathObject":
-				if obj.PathObject != nil {
-					collectActs(obj.PathObject.Actions)
-				}
-			case "ImageObject":
-				if obj.ImageObject != nil {
-					collectActs(obj.ImageObject.Actions)
-				}
-			case "CompositeObject":
-				return nil, true, true
-			}
-		}
-	}
-	return dests, hasActions, false
-}
-
-// xpsProbePageLinks 判定未预加载页面是否含动作或页内Goto跳转，同时返回已读取原始XML字节、批注及内存源标记
-// 入参: ctx 取消Context, r 渲染器, source 页面描述, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
-// 返回: bool 是否可能含动作, bool 是否可能含Goto跳转, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, []Annotation 已加载批注, bool 是否已加载批注, error 注释读取或取消错误
-func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool, []byte, bool, []Annotation, bool, error) {
-	if r.reader == nil || source.BaseLoc == "" || source.ID == "" {
-		return true, true, nil, false, nil, false, nil
-	}
-	if r.reader.pageReady != nil && !r.reader.pageReady[source.ID] {
-		return true, true, nil, false, nil, false, nil
-	}
-	fullPath := r.reader.ResPath(source.BaseLoc)
-	cleanPath := r.reader.resolvePackagePath(fullPath)
-	_, inMem := r.reader.files[cleanPath]
-	if r.reader.memPages != nil && !inMem && r.reader.memPages[cleanPath] != nil {
-		return true, true, nil, false, nil, false, nil
-	}
-	var loadedAnnots []Annotation
-	annotsLoaded := false
-	if r.renderAnnotations && readerMayHavePageAnnotations(r.reader, source.ID) {
-		annots, err := r.reader.pageAnnotationsContext(ctx, source.ID)
-		if err != nil {
-			return false, false, nil, false, nil, false, err
-		}
-		loadedAnnots = annots
-		annotsLoaded = true
-	}
-	raw, err := r.reader.readFileViewContext(ctx, fullPath)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, false, nil, false, nil, false, ctx.Err()
-		}
-		return true, true, nil, false, loadedAnnots, annotsLoaded, nil
-	}
-	hasActions, hasGoto := xpsRawXMLActionFlags(raw, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto)
-	return hasActions, hasGoto, raw, inMem, loadedAnnots, annotsLoaded, nil
-}
-
-// xpsScanRawGotoDests 轻量跳扫原始页面XML中的Actions块并提取CLICK事件Goto目标，免整页反序列化图元
-// 入参: raw 页面原始XML字节, bookmarks 文档命名书签映射
-// 返回: []Dest 页面内Goto跳转目标列表, bool 是否安全命中轻量扫描路径
-func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
-	if len(raw) < 7 || bytes.IndexByte(raw, 0) >= 0 {
-		return nil, false
-	}
-	pos := 0
-	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
-		pos = 3
-	} else if raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE {
-		return nil, false
-	}
-	if bytes.Contains(raw, []byte("<!--")) || bytes.Contains(raw, []byte("<![CDATA[")) || bytes.Contains(raw, []byte("<!ENTITY")) {
-		return nil, false
-	}
-	if bytes.Contains(raw, []byte("CompositeObject")) || bytes.Contains(raw, []byte("Template")) || bytes.Contains(raw, []byte("PageRes")) || bytes.Contains(raw, []byte("Visible")) {
-		return nil, false
-	}
-	s := fastXMLScannerPool.Get().(*fastXMLScanner)
-	s.ctx = context.Background()
-	s.data = raw
-	s.pos = pos
-	s.ns = s.ns[:0]
-	s.attrPool = s.attrPool[:0]
-	s.internLen = 0
-	s.steps = 0
-	s.clipDepth = 0
-	s.failed = false
-	s.err = nil
-	defer func() {
-		s.ctx = nil
-		s.data = nil
-		clear(s.ns[:cap(s.ns)])
-		s.ns = s.ns[:0]
-		clear(s.attrPool[:cap(s.attrPool)])
-		s.attrPool = s.attrPool[:0]
-		clear(s.intern[:s.internLen])
-		s.internLen = 0
-		s.err = nil
-		fastXMLScannerPool.Put(s)
-	}()
-	root, ok := s.nextStartTag()
-	if !ok || s.failed || string(root.local) != "Page" {
-		return nil, false
-	}
-	if root.selfEnd {
-		return nil, true
-	}
-	if bytes.Contains(raw[s.pos:], []byte("xmlns")) {
-		return nil, false
-	}
-	var dests []Dest
-	var actions []Action
-	needle := []byte("Actions")
-	for cur := s.pos; cur < len(raw); {
-		rel := bytes.Index(raw[cur:], needle)
-		if rel < 0 {
-			break
-		}
-		idx := cur + rel
-		after := idx + len(needle)
-		if idx == 0 || (raw[idx-1] != '<' && raw[idx-1] != ':') {
-			cur = after
-			continue
-		}
-		if after >= len(raw) {
-			return nil, false
-		}
-		c := raw[after]
-		if c != '>' && c != '/' && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-			cur = after
-			continue
-		}
-		lt := idx - 1
-		for lt >= cur && raw[lt] != '<' {
-			if raw[lt] == '>' || raw[lt] == '/' || raw[lt] == ' ' || raw[lt] == '\t' || raw[lt] == '\r' || raw[lt] == '\n' {
-				lt = -1
-				break
-			}
-			lt--
-		}
-		if lt < cur || lt+1 >= len(raw) || raw[lt+1] == '/' {
-			cur = after
-			continue
-		}
-		s.pos = lt + 1
-		tag, tagOK := s.parseStartTag(lt)
-		if !tagOK || s.failed {
-			return nil, false
-		}
-		if string(tag.local) != "Actions" {
-			cur = s.pos
-			continue
-		}
-		actions = actions[:0]
-		if !s.decodeActions(tag, &actions) || s.failed {
-			return nil, false
-		}
-		for _, act := range actions {
-			if act.Event == "CLICK" && act.Goto != nil {
-				if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
-					dests = append(dests, *dest)
-				}
-			}
-		}
-		cur = s.pos
-	}
-	return dests, true
 }
 
 // collectNavigationAnchors 在逐页写出前按需并多核预扫大纲与页内Goto跳转，收集目标页锚点并复用已读页面消除二次解压
@@ -948,8 +1338,8 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 		anyCompGoto = g1 || g2
 	}
 	anyTplAct, anyTplGoto := false, false
-	if r.reader != nil && doc != nil && len(doc.CommonData.TemplatePage) > 0 {
-		for _, tpl := range doc.CommonData.TemplatePage {
+	if r.reader != nil && doc != nil {
+		for _, tpl := range r.reader.currentTemplates() {
 			raw, rErr := r.reader.readFileViewContext(ctx, r.reader.ResPath(tpl.BaseLoc))
 			if rErr != nil {
 				anyTplAct, anyTplGoto = true, true
@@ -1159,77 +1549,6 @@ func (s *xpsStreamSession) appendPageAnchorsDirect(builder *xpsgo.DirectPageBuil
 	return nil
 }
 
-// fillXPSGeometryBuilder 复用GeometryBuilder将OFD页面左上角原点毫米坐标系路径转换为XPS几何视图或独立副本
-// 入参: gb 可复用几何构建器, path 源路径, rule 填充规则, filled 子路径是否参与填充, viewOnly 是否返回零拷贝只读视图
-// 返回: *xpsgo.Geometry XPS路径几何, error 构建错误
-func fillXPSGeometryBuilder(gb *xpsgo.GeometryBuilder, path gfxgo.Path, rule xpsgo.GeometryFillRule, filled, viewOnly bool) (*xpsgo.Geometry, error) {
-	if path.Empty() {
-		return nil, nil
-	}
-	curves := path.ToCurves(0.01)
-	if gb == nil {
-		gb = xpsgo.NewGeometryBuilder(rule)
-	} else {
-		gb.Reset(rule)
-	}
-	mapPt := func(pt gfxgo.Point) xpsgo.Point {
-		return xpsgo.Point{X: pt.X * codecxps.UnitPerMM, Y: pt.Y * codecxps.UnitPerMM}
-	}
-	var movePt xpsgo.Point
-	pendingMove := false
-	hasFigure := false
-	hasSeg := false
-	commitMove := func() bool {
-		if pendingMove {
-			gb.MoveTo(movePt)
-			if !filled {
-				gb.SetFilled(false)
-			}
-			pendingMove = false
-			hasFigure = true
-			hasSeg = false
-			return true
-		}
-		return hasFigure
-	}
-	for seg := range curves.Segments() {
-		switch seg.Verb {
-		case gfxgo.VerbMove:
-			movePt = mapPt(seg.P0)
-			pendingMove = true
-			hasSeg = false
-		case gfxgo.VerbLine:
-			if commitMove() {
-				gb.LineTo(mapPt(seg.P0))
-				hasSeg = true
-			}
-		case gfxgo.VerbQuad:
-			if commitMove() {
-				gb.QuadTo(mapPt(seg.P0), mapPt(seg.P1))
-				hasSeg = true
-			}
-		case gfxgo.VerbCubic:
-			if commitMove() {
-				gb.CubicTo(mapPt(seg.P0), mapPt(seg.P1), mapPt(seg.P2))
-				hasSeg = true
-			}
-		case gfxgo.VerbClose:
-			if hasSeg {
-				gb.Close()
-				hasSeg = false
-				pendingMove = true
-			}
-		}
-	}
-	if !hasFigure {
-		return nil, nil
-	}
-	if viewOnly {
-		return gb.View()
-	}
-	return gb.Build()
-}
-
 // appendPageLinksDirect 将OFD页面中的跳转与外链动作流式直写为XPS透明热区NavigateURI元素
 // 入参: links 页面链接列表, builder 流式直写页面构建器, pathGB 复用的路径几何构建器, docIdx 当前文档索引, docPart 文档部件URI, pages 待导出页面列表, pageIDToIndex 页ID到索引映射
 // 返回: error 写出错误
@@ -1291,44 +1610,6 @@ func (s *xpsStreamSession) appendPageLinksDirect(links []PageLink, builder *xpsg
 	return nil
 }
 
-// xpsDocumentBookmarks 提取文档命名书签映射，供大纲与跳转目标解析
-// 入参: doc OFD文档模型
-// 返回: map[string]Dest 书签名到跳转目标映射
-func xpsDocumentBookmarks(doc *Document) map[string]Dest {
-	if doc == nil || len(doc.Bookmarks.Bookmark) == 0 {
-		return nil
-	}
-	bookmarks := make(map[string]Dest, len(doc.Bookmarks.Bookmark))
-	for _, item := range doc.Bookmarks.Bookmark {
-		if item.Name != "" {
-			bookmarks[item.Name] = item.Dest
-		}
-	}
-	return bookmarks
-}
-
-// resolveOutlineNodeTarget 查找大纲节点自身或子孙中首个位于导出页集内的有效跳转目标
-// 入参: node 大纲节点, pageIDToIndex 页ID到索引映射, bookmarks 文档命名书签映射
-// 返回: int 导出页索引，未命中返回-1, *Dest 对应跳转目标
-func resolveOutlineNodeTarget(node OutlineElem, pageIDToIndex map[string]int, bookmarks map[string]Dest) (int, *Dest) {
-	for _, act := range node.Actions {
-		if act.Goto == nil {
-			continue
-		}
-		if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
-			if idx, ok := resourceValue(pageIDToIndex, dest.PageID); ok {
-				return idx, dest
-			}
-		}
-	}
-	for _, child := range node.OutlineElem {
-		if idx, dest := resolveOutlineNodeTarget(child, pageIDToIndex, bookmarks); idx >= 0 {
-			return idx, dest
-		}
-	}
-	return -1, nil
-}
-
 // writeOutlines 将OFD文档目录大纲树映射为XPS DocumentStructure并写入流式写出器
 // 入参: ctx 取消Context, r 渲染器, docIdx 文档序号, docPart 文档部件URI, pages 待导出页面列表, pageParts 已写出页部件列表, pageIDToIndex 页ID映射
 // 返回: error 写入错误
@@ -1384,52 +1665,6 @@ func (s *xpsStreamSession) writeOutlines(ctx context.Context, r *Renderer, docId
 	return s.writer.SetDocumentStructure(ctx, docIdx, structure)
 }
 
-// formatXPSCoreDate 将OFD日期文本格式化为OPC核心属性可接受的完整UTC W3CDTF时间戳
-// 入参: value 源日期文本
-// 返回: string 格式化后的UTC时间戳，非法或缺少日精度时返回空
-func formatXPSCoreDate(value string) string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return ""
-	}
-	if parsed, err := time.Parse("2006-01-02", trimmed); err == nil {
-		return parsed.UTC().Format("2006-01-02T15:04:05Z")
-	}
-	if date, day, _, err := codecpdf.MetadataDate(trimmed, true); err == nil && day {
-		return date.UTC().Format("2006-01-02T15:04:05Z")
-	}
-	for _, layout := range []string{"2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05", "20060102150405", "20060102"} {
-		if parsed, err := time.Parse(layout, trimmed); err == nil {
-			return parsed.UTC().Format("2006-01-02T15:04:05Z")
-		}
-	}
-	if strings.HasPrefix(trimmed, "D:") {
-		if date, day, _, err := codecpdf.MetadataDate(trimmed, false); err == nil && day {
-			return date.UTC().Format("2006-01-02T15:04:05Z")
-		}
-	}
-	return ""
-}
-
-// sanitizeXMLString 清除非法UTF-8序列与XML 1.0禁止的控制字符
-// 入参: s 源文本
-// 返回: string 净化后的XML安全文本
-func sanitizeXMLString(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			i++
-			continue
-		}
-		if r == 0x09 || r == 0x0A || r == 0x0D || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF) {
-			b.WriteRune(r)
-		}
-		i += size
-	}
-	return b.String()
-}
-
 // writeMetadata 将OFD DocInfo映射为OPC CoreProperties写入流式写出器
 // 入参: ctx 取消Context, r 渲染器
 // 返回: error 写入错误
@@ -1468,94 +1703,6 @@ func (s *xpsStreamSession) writeMetadata(ctx context.Context, r *Renderer) error
 	return s.writer.SetCoreProperties(ctx, props)
 }
 
-// emitImage 将图片输出为精确定位的XPS ImageBrush Path元素，保留原图直通与独立几何裁剪
-// 入参: img 图像对象, placed 像素到OFD页面毫米矩阵, clip 可选页面裁剪路径
-// 返回: error 编码或构建错误
-func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *GeometryPath) error {
-	if img == nil {
-		return nil
-	}
-	bounds := img.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
-	if w <= 0 || h <= 0 {
-		return nil
-	}
-	fw, fh := float64(w), float64(h)
-	var clipGeo *xpsgo.Geometry
-	if clip != nil {
-		if len(*clip) == 0 {
-			return nil
-		}
-		outline, err := geometryRectangle(Box{W: fw, H: fh}).Transform(placed)
-		contained := false
-		if err == nil {
-			if rect, ok := geometryRectangleBounds(*clip); ok {
-				if ob, bErr := outline.Bounds(); bErr == nil {
-					contained = ob.X >= rect.X-1e-6 && ob.Y >= rect.Y-1e-6 && ob.X+ob.W <= rect.X+rect.W+1e-6 && ob.Y+ob.H <= rect.Y+rect.H+1e-6
-				}
-			} else {
-				contained = geometryConvexContains(*clip, outline)
-			}
-		}
-		if !contained {
-			gp, gErr := geometryToGfxPath(*clip)
-			if gErr != nil {
-				return gErr
-			}
-			clipGeo, err = fillXPSGeometryBuilder(r.ensureScratch().clipGB, gp, xpsgo.GeometryNonZero, true, true)
-			if err != nil {
-				return err
-			}
-			if clipGeo == nil || len(clipGeo.Figures) == 0 {
-				return nil
-			}
-		}
-	}
-	info, err := r.session.addImage(r.ctx, img, placed)
-	if err != nil {
-		return err
-	}
-	u := codecxps.UnitPerMM
-	xpsMat := xpsgo.Matrix{
-		A: placed.a * u,
-		B: placed.b * u,
-		C: placed.c * u,
-		D: placed.d * u,
-		E: placed.e * u,
-		F: placed.f * u,
-	}
-	vb := xpsgo.Rect{Width: info.viewboxW, Height: info.viewboxH}
-	vp := xpsgo.Rect{Width: fw, Height: fh}
-	r.flushPendingGlyphs()
-	if clipGeo != nil {
-		if err := r.builder.PushCanvas(&xpsgo.DirectCanvasOptions{Clip: clipGeo}); err != nil {
-			return err
-		}
-	}
-	rectGeo, err := r.ensureScratch().pathGB.Reset(xpsgo.GeometryNonZero).
-		Rect(xpsgo.Rect{Width: fw, Height: fh}).
-		View()
-	if err != nil {
-		if clipGeo != nil {
-			_ = r.builder.PopCanvas()
-		}
-		return err
-	}
-	if err := r.builder.WritePathDirect(rectGeo, &xpsgo.DirectPathOptions{
-		Fill:            xpsgo.ImageDirectBrush(info.uri, vb, vp),
-		RenderTransform: &xpsMat,
-	}); err != nil {
-		if clipGeo != nil {
-			_ = r.builder.PopCanvas()
-		}
-		return err
-	}
-	if clipGeo != nil {
-		return r.builder.PopCanvas()
-	}
-	return nil
-}
-
 // addImage 优先对符合规范且无色彩空间或方向转换的原生PNG/JPEG原字节直通写入流式写出器，否则解码并按压缩配置编码去重写入
 // 入参: ctx 取消Context, img 源图像, placed 像素到OFD页面毫米矩阵
 // 返回: xpsExportImage 已写入图像信息, error 编码或写入错误
@@ -1591,241 +1738,6 @@ func (s *xpsStreamSession) addImage(ctx context.Context, img image.Image, placed
 		}
 	}
 	return s.addGoImage(ctx, pixels)
-}
-
-// xpsRawImageViewbox 计算原生PNG或JPEG字节在XPS 96DPI坐标系下的精确ImageBrush Viewbox宽高
-// 入参: raw 原始图像字节, w 像素宽度, h 像素高度
-// 返回: float64 Viewbox宽(DIP), float64 Viewbox高(DIP), bool 是否允许零重编码直通
-func xpsRawImageViewbox(raw []byte, w, h int) (float64, float64, bool) {
-	if len(raw) == 0 || w <= 0 || h <= 0 {
-		return 0, 0, false
-	}
-	dpiX, dpiY := 96.0, 96.0
-	switch {
-	case baseimage.IsPNG(raw):
-		px, py, ok := xpsPNGEffectiveDPI(raw)
-		if !ok {
-			return 0, 0, false
-		}
-		dpiX, dpiY = px, py
-	case baseimage.IsJPEG(raw):
-		jx, jy, ok := xpsJPEGEffectiveDPI(raw)
-		if !ok {
-			return 0, 0, false
-		}
-		dpiX, dpiY = jx, jy
-	default:
-		return 0, 0, false
-	}
-	vbW := float64(w) * 96.0 / dpiX
-	vbH := float64(h) * 96.0 / dpiY
-	if !finite(vbW) || !finite(vbH) || vbW <= 0 || vbH <= 0 {
-		return 0, 0, false
-	}
-	return vbW, vbH, true
-}
-
-// xpsPNGEffectiveDPI 按XPS与WPF规则提取PNG的96DPI有效物理分辨率
-// 入参: data PNG原始字节
-// 返回: float64 横向DPI, float64 纵向DPI, bool 是否可安全直通
-func xpsPNGEffectiveDPI(data []byte) (float64, float64, bool) {
-	dpiX, dpiY := 96.0, 96.0
-	for offset := 8; offset+12 <= len(data); {
-		n := uint64(binary.BigEndian.Uint32(data[offset:]))
-		if n > uint64(len(data)-offset-12) {
-			return 0, 0, false
-		}
-		kind := string(data[offset+4 : offset+8])
-		if kind == "acTL" {
-			return 0, 0, false
-		}
-		payload := data[offset+8 : offset+8+int(n)]
-		if kind == "pHYs" {
-			if len(payload) != 9 {
-				return 0, 0, false
-			}
-			x := binary.BigEndian.Uint32(payload[0:4])
-			y := binary.BigEndian.Uint32(payload[4:8])
-			unit := payload[8]
-			switch unit {
-			case 0:
-				if x == 0 || y == 0 {
-					return 0, 0, false
-				}
-				dpiX, dpiY = 96.0, 96.0
-			case 1:
-				if x == 0 || y == 0 {
-					return 0, 0, false
-				}
-				dpiX, dpiY = float64(x)*0.0254, float64(y)*0.0254
-			default:
-				return 0, 0, false
-			}
-		}
-		offset += 12 + int(n)
-		if kind == "IEND" {
-			break
-		}
-	}
-	return dpiX, dpiY, true
-}
-
-// xpsJPEGEffectiveDPI 按XPS与WPF规则提取JPEG的JFIF与EXIF有效物理分辨率
-// 入参: data JPEG原始字节
-// 返回: float64 横向DPI, float64 纵向DPI, bool 是否可安全直通
-func xpsJPEGEffectiveDPI(data []byte) (float64, float64, bool) {
-	dpiX, dpiY := 96.0, 96.0
-	jfifAbs := false
-	hasExif, exifAbs := false, false
-	exifX, exifY := 96.0, 96.0
-	for offset := 2; offset < len(data); {
-		if data[offset] != 0xff {
-			return 0, 0, false
-		}
-		for offset < len(data) && data[offset] == 0xff {
-			offset++
-		}
-		if offset >= len(data) {
-			break
-		}
-		marker := data[offset]
-		offset++
-		if marker == 0xda || marker == 0xd9 {
-			break
-		}
-		if marker == 0x01 || marker >= 0xd0 && marker <= 0xd7 {
-			continue
-		}
-		if offset+2 > len(data) {
-			return 0, 0, false
-		}
-		n := int(binary.BigEndian.Uint16(data[offset:]))
-		if n < 2 || offset+n > len(data) {
-			return 0, 0, false
-		}
-		payload := data[offset+2 : offset+n]
-		if marker == 0xe0 && len(payload) >= 14 && bytes.Equal(payload[:5], []byte("JFIF\x00")) {
-			unit := payload[7]
-			x := binary.BigEndian.Uint16(payload[8:10])
-			y := binary.BigEndian.Uint16(payload[10:12])
-			switch unit {
-			case 0:
-				if x == 0 || y == 0 {
-					return 0, 0, false
-				}
-				dpiX, dpiY, jfifAbs = 96.0, 96.0, false
-			case 1:
-				if x == 0 || y == 0 {
-					return 0, 0, false
-				}
-				dpiX, dpiY, jfifAbs = float64(x), float64(y), true
-			case 2:
-				if x == 0 || y == 0 {
-					return 0, 0, false
-				}
-				dpiX, dpiY, jfifAbs = float64(x)*2.54, float64(y)*2.54, true
-			default:
-				return 0, 0, false
-			}
-		} else if marker == 0xe1 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
-			ex, ey, present, abs, ok := xpsTIFFIFDDPI(payload[6:])
-			if !ok {
-				return 0, 0, false
-			}
-			if present {
-				exifX, exifY, hasExif, exifAbs = ex, ey, true, abs
-			}
-		}
-		offset += n
-	}
-	if hasExif && (exifAbs || !jfifAbs) {
-		dpiX, dpiY = exifX, exifY
-	}
-	return dpiX, dpiY, true
-}
-
-// xpsTIFFIFDDPI 从EXIF主目录中提取XResolution、YResolution、ResolutionUnit有效DPI并拦截非正向Orientation
-// 入参: data EXIF数据
-// 返回: float64 横向DPI, float64 纵向DPI, bool 是否存在分辨率标签, bool 是否绝对分辨率, bool 校验是否通过
-func xpsTIFFIFDDPI(data []byte) (float64, float64, bool, bool, bool) {
-	if len(data) < 8 {
-		return 0, 0, false, false, false
-	}
-	var order binary.ByteOrder
-	switch string(data[:2]) {
-	case "II":
-		order = binary.LittleEndian
-	case "MM":
-		order = binary.BigEndian
-	default:
-		return 0, 0, false, false, false
-	}
-	if order.Uint16(data[2:4]) != 42 {
-		return 0, 0, false, false, false
-	}
-	offset := uint64(order.Uint32(data[4:8]))
-	if offset < 8 || offset+2 > uint64(len(data)) {
-		return 0, 0, false, false, false
-	}
-	count := uint64(order.Uint16(data[offset : offset+2]))
-	if offset+2+count*12 > uint64(len(data)) {
-		return 0, 0, false, false, false
-	}
-	unit := uint16(2)
-	hasX, hasY := false, false
-	var rx, ry float64
-	for i := range count {
-		entry := data[offset+2+i*12 : offset+14+i*12]
-		tag := order.Uint16(entry[0:2])
-		kind := order.Uint16(entry[2:4])
-		num := order.Uint32(entry[4:8])
-		switch tag {
-		case 0x112:
-			if kind != 3 || num != 1 || order.Uint16(entry[8:10]) != 1 {
-				return 0, 0, false, false, false
-			}
-		case 0x128:
-			if kind != 3 || num != 1 {
-				return 0, 0, false, false, false
-			}
-			unit = order.Uint16(entry[8:10])
-		case 0x11a, 0x11b:
-			if kind != 5 || num != 1 {
-				return 0, 0, false, false, false
-			}
-			at := uint64(order.Uint32(entry[8:12]))
-			if at+8 > uint64(len(data)) {
-				return 0, 0, false, false, false
-			}
-			nVal := order.Uint32(data[at : at+4])
-			dVal := order.Uint32(data[at+4 : at+8])
-			if nVal == 0 || dVal == 0 {
-				return 0, 0, false, false, false
-			}
-			v := float64(nVal) / float64(dVal)
-			if tag == 0x11a {
-				rx, hasX = v, true
-			} else {
-				ry, hasY = v, true
-			}
-		}
-	}
-	if !hasX && !hasY {
-		return 96.0, 96.0, false, false, true
-	}
-	if hasX != hasY {
-		return 0, 0, false, false, false
-	}
-	switch unit {
-	case 1:
-		return 96.0, 96.0, true, false, true
-	case 2:
-		return rx, ry, true, true, true
-	case 3:
-		return rx * 2.54, ry * 2.54, true, true, true
-	default:
-		return 0, 0, false, false, false
-	}
 }
 
 // addRawImage 按摘要去重写入原始PNG或JPEG字节流
@@ -1927,4 +1839,92 @@ func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xps
 		return xpsExportImage{}, err
 	}
 	return s.addRawImage(ctx, buf.Bytes(), fw, fh)
+}
+
+// emitImage 将图片输出为精确定位的XPS ImageBrush Path元素，保留原图直通与独立几何裁剪
+// 入参: img 图像对象, placed 像素到OFD页面毫米矩阵, clip 可选页面裁剪路径
+// 返回: error 编码或构建错误
+func (r *xpsPageRenderer) emitImage(img image.Image, placed Matrix, clip *GeometryPath) error {
+	if img == nil {
+		return nil
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	fw, fh := float64(w), float64(h)
+	var clipGeo *xpsgo.Geometry
+	if clip != nil {
+		if len(*clip) == 0 {
+			return nil
+		}
+		outline, err := geometryRectangle(Box{W: fw, H: fh}).Transform(placed)
+		contained := false
+		if err == nil {
+			if rect, ok := geometryRectangleBounds(*clip); ok {
+				if ob, bErr := outline.Bounds(); bErr == nil {
+					contained = ob.X >= rect.X-1e-6 && ob.Y >= rect.Y-1e-6 && ob.X+ob.W <= rect.X+rect.W+1e-6 && ob.Y+ob.H <= rect.Y+rect.H+1e-6
+				}
+			} else {
+				contained = geometryConvexContains(*clip, outline)
+			}
+		}
+		if !contained {
+			gp, gErr := geometryToGfxPath(*clip)
+			if gErr != nil {
+				return gErr
+			}
+			clipGeo, err = fillXPSGeometryBuilder(r.ensureScratch().clipGB, gp, xpsgo.GeometryNonZero, true, true)
+			if err != nil {
+				return err
+			}
+			if clipGeo == nil || len(clipGeo.Figures) == 0 {
+				return nil
+			}
+		}
+	}
+	info, err := r.session.addImage(r.ctx, img, placed)
+	if err != nil {
+		return err
+	}
+	u := codecxps.UnitPerMM
+	xpsMat := xpsgo.Matrix{
+		A: placed.a * u,
+		B: placed.b * u,
+		C: placed.c * u,
+		D: placed.d * u,
+		E: placed.e * u,
+		F: placed.f * u,
+	}
+	vb := xpsgo.Rect{Width: info.viewboxW, Height: info.viewboxH}
+	vp := xpsgo.Rect{Width: fw, Height: fh}
+	r.flushPendingGlyphs()
+	if clipGeo != nil {
+		if err := r.builder.PushCanvas(&xpsgo.DirectCanvasOptions{Clip: clipGeo}); err != nil {
+			return err
+		}
+	}
+	rectGeo, err := r.ensureScratch().pathGB.Reset(xpsgo.GeometryNonZero).
+		Rect(xpsgo.Rect{Width: fw, Height: fh}).
+		View()
+	if err != nil {
+		if clipGeo != nil {
+			_ = r.builder.PopCanvas()
+		}
+		return err
+	}
+	if err := r.builder.WritePathDirect(rectGeo, &xpsgo.DirectPathOptions{
+		Fill:            xpsgo.ImageDirectBrush(info.uri, vb, vp),
+		RenderTransform: &xpsMat,
+	}); err != nil {
+		if clipGeo != nil {
+			_ = r.builder.PopCanvas()
+		}
+		return err
+	}
+	if clipGeo != nil {
+		return r.builder.PopCanvas()
+	}
+	return nil
 }

@@ -721,6 +721,11 @@ func (s *fileStore) resolveHolder(holder, id string) (io.ReaderAt, int64, error)
 		return nil, 0, os.ErrClosed
 	}
 	if entry := state.entries[id]; entry != nil && entry.file != nil {
+		if entry.readOnly && !entry.removing && (!entry.retired || entry.readers > 0) {
+			file, size := entry.file, entry.size
+			s.mu.Unlock()
+			return file, size, nil
+		}
 		entry.readers++
 		file := entry.file
 		s.mu.Unlock()
@@ -918,6 +923,11 @@ func (s *fileStore) openEntry(id string) (*fileEntry, *os.File, []byte, int64, e
 	if entry.file != nil {
 		entry.readers++
 		file := entry.file
+		if entry.readOnly {
+			size := entry.size
+			s.mu.Unlock()
+			return entry, file, nil, size, nil
+		}
 		s.mu.Unlock()
 		info, err := file.Stat()
 		if err != nil {
@@ -964,6 +974,12 @@ func (s *fileStore) openEntry(id string) (*fileEntry, *os.File, []byte, int64, e
 	if current.file != nil {
 		current.readers++
 		existing := current.file
+		if current.readOnly {
+			existingSize := current.size
+			s.mu.Unlock()
+			_ = file.Close()
+			return current, existing, nil, existingSize, nil
+		}
 		s.mu.Unlock()
 		_ = file.Close()
 		curInfo, statErr := existing.Stat()
@@ -1162,6 +1178,25 @@ func (s *fileStore) bytes(ctx context.Context, data []byte) map[string]any {
 	return map[string]any{"nativeFile": id, "size": len(data), "name": "data", "url": "/__native/data/" + id, "temporary": true}
 }
 
+// resourceBytes 获取内存数据条目的只读字节切片，非内存条目返回false
+// 入参: id 文件标识
+// 返回: []byte 只读字节切片, bool 是否命中内存数据条目
+func (s *fileStore) resourceBytes(id string) ([]byte, bool) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, false
+	}
+	entry := s.entries[id]
+	if entry == nil || entry.directory || entry.retired || entry.removing || entry.data == nil {
+		s.mu.Unlock()
+		return nil, false
+	}
+	data := entry.data
+	s.mu.Unlock()
+	return data, true
+}
+
 // resource 创建独立资源读取句柄
 // 入参: id 文件标识
 // 返回: io.ReaderAt 随机读取器, int64 文件大小, func() error 关闭函数, error 读取错误
@@ -1192,6 +1227,16 @@ func (s *fileStore) resource(id string) (io.ReaderAt, int64, func() error, error
 	if entry.file != nil && !entry.temporary {
 		entry.readers++
 		file := entry.file
+		if entry.readOnly {
+			size := entry.size
+			s.mu.Unlock()
+			var once sync.Once
+			var closeErr error
+			return file, size, func() error {
+				once.Do(func() { closeErr = s.releaseEntry(entry) })
+				return closeErr
+			}, nil
+		}
 		s.mu.Unlock()
 		info, err := file.Stat()
 		if err != nil {
