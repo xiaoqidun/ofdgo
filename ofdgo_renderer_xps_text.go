@@ -808,13 +808,12 @@ func (r *xpsPageRenderer) strokeGeometry(path GeometryPath, paint Paint, options
 		}
 		var clipGeo *xpsgo.Geometry
 		if clip != nil {
-			b := gp.Bounds()
-			margin := options.Width / 2 * max(math.Sqrt2, max(1.0, options.MiterLimit))
-			if !finite(margin) {
-				margin = options.Width
+			sb, ok := strokePathConservativeBounds(path, options)
+			if !ok {
+				sb = Box{W: -1, H: -1}
 			}
 			var empty bool
-			clipGeo, empty, err = r.buildClipGeometry(clip, Box{X: b.Min.X - margin, Y: b.Min.Y - margin, W: b.Width() + 2*margin, H: b.Height() + 2*margin})
+			clipGeo, empty, err = r.buildClipGeometry(clip, sb)
 			if err != nil || empty {
 				return err
 			}

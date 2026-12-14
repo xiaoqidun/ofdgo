@@ -612,7 +612,7 @@ func (t *Table) SplitCell(row, col int) error {
 	valign := master.VAlign
 	pad := master.Padding
 	origBorders := master.Borders
-	layout := master.Content.Layout
+	layout := cellDefaultLayout(*master)
 	master.RowSpan, master.ColSpan = 1, 1
 	if cs > 1 {
 		master.Borders.Right = nil
@@ -648,7 +648,7 @@ func (t *Table) SplitCell(row, col int) error {
 	return nil
 }
 
-// InsertRow 在指定位置插入新行，跨该插入边界的合并格自动增高并维护三线表边框
+// InsertRow 在指定位置插入新行，跨该插入边界的合并格自动增高并继承邻行样式与边框拓扑
 // 入参: index 插入行位置（0至行数）, templateRow 参考样式行索引，小于0自动就近取样
 // 返回: error 空表或位置越界错误
 func (t *Table) InsertRow(index int, templateRow int) error {
@@ -660,23 +660,32 @@ func (t *Table) InsertRow(index int, templateRow int) error {
 		return fmt.Errorf("table row index %d out of range", index)
 	}
 	if templateRow < 0 || templateRow >= rows {
-		if index > 0 {
-			templateRow = index - 1
-		} else {
-			templateRow = 0
-		}
+		templateRow = t.pickInsertTemplateRow(index)
 	}
 	var heavy, thin TableBorder
 	isThreeLine := t.Style.Preset == TablePresetThreeLine
 	if isThreeLine {
 		heavy, thin = t.threeLineBorders()
 	}
+	owners := buildTableOwnerGrid(*t)
 	rowDef := TableRow{Height: t.Rows[templateRow].Height, AutoHeight: t.Rows[templateRow].AutoHeight}
 	newRow := make([]TableCell, cols)
 	var expandOwners []tableMasterCoord
+	type borderPatch struct {
+		row, col int
+		top      bool
+		border   *TableBorder
+	}
+	var patches []borderPatch
+	borderRow := index - 1
+	if index == 0 {
+		borderRow = 0
+	} else if index < rows && t.Rows[index-1].Header && !t.Rows[index].Header {
+		borderRow = index
+	}
 	for c := range cols {
 		if index > 0 && index < rows && t.Cells[index][c].Covered {
-			or, oc, ok := t.Owner(index, c)
+			or, oc, ok := owners.at(index, c)
 			if ok && or < index {
 				if c == oc {
 					expandOwners = append(expandOwners, tableMasterCoord{row: or, col: oc})
@@ -687,16 +696,59 @@ func (t *Table) InsertRow(index int, templateRow int) error {
 		}
 		ref := t.sampleCell(templateRow, c)
 		fmtRef := cellDefaultFormat(ref)
-		if t.Rows[templateRow].Header && index > 0 {
+		if t.Rows[templateRow].Header {
 			fmtRef.Bold = false
 		}
 		cell := newEmptyTableCell(fmtRef)
+		cell.Content.Layout = cellDefaultLayout(ref)
 		cell.VAlign = ref.VAlign
 		cell.Padding = cloneTablePadding(ref.Padding)
-		if !t.Rows[templateRow].Header || index == 0 {
+		if !t.Rows[templateRow].Header {
 			cell.Background = ref.Background
 		}
+		if !isThreeLine {
+			cell.Borders.Left = t.sampleColumnSideBorder(owners, borderRow, c, false)
+			cell.Borders.Right = t.sampleColumnSideBorder(owners, borderRow, c, true)
+			innerH := t.sampleInsertRowInnerH(owners, index, c)
+			switch index {
+			case 0:
+				if or, oc, ok := owners.at(0, c); ok {
+					cell.Borders.Top = cloneTableBorder(t.Cells[or][oc].Borders.Top)
+					if or == 0 {
+						patches = append(patches, borderPatch{row: or, col: oc, top: true, border: innerH})
+					}
+				}
+				cell.Borders.Bottom = cloneTableBorder(innerH)
+			case rows:
+				if or, oc, ok := owners.at(rows-1, c); ok {
+					cell.Borders.Bottom = cloneTableBorder(t.Cells[or][oc].Borders.Bottom)
+					rs, _ := cellSpan(t.Cells[or][oc])
+					if or+rs-1 == rows-1 && (!t.Rows[rows-1].Header || rows == 1) {
+						patches = append(patches, borderPatch{row: or, col: oc, top: false, border: innerH})
+					}
+				}
+				cell.Borders.Top = cloneTableBorder(innerH)
+			default:
+				seamH := t.sampleRowHorizontalBorder(owners, index-1, index, c)
+				cell.Borders.Top = cloneTableBorder(seamH)
+				if t.Rows[index-1].Header && index+1 < rows {
+					cell.Borders.Bottom = cloneTableBorder(innerH)
+					if or, oc, ok := owners.at(index, c); ok && or == index {
+						patches = append(patches, borderPatch{row: or, col: oc, top: true, border: innerH})
+					}
+				} else {
+					cell.Borders.Bottom = cloneTableBorder(seamH)
+				}
+			}
+		}
 		newRow[c] = cell
+	}
+	for _, p := range patches {
+		if p.top {
+			t.Cells[p.row][p.col].Borders.Top = cloneTableBorder(p.border)
+		} else {
+			t.Cells[p.row][p.col].Borders.Bottom = cloneTableBorder(p.border)
+		}
 	}
 	for _, coord := range expandOwners {
 		t.Cells[coord.row][coord.col].RowSpan = max(1, t.Cells[coord.row][coord.col].RowSpan) + 1
@@ -706,10 +758,13 @@ func (t *Table) InsertRow(index int, templateRow int) error {
 	if isThreeLine {
 		t.syncThreeLineRowBorders(index, rows, heavy, thin)
 	}
+	if t.Style.Preset == TablePresetZebra {
+		t.syncZebraRowFills()
+	}
 	return nil
 }
 
-// DeleteRows 删除指定闭区间行，禁止删空整表并妥善收口跨界合并格及三线表边框
+// DeleteRows 删除指定闭区间行，禁止删空整表并妥善收口跨界合并格及预设边框底纹
 // 入参: start 起始行, end 结束行
 // 返回: error 越界或删空错误
 func (t *Table) DeleteRows(start, end int) error {
@@ -753,10 +808,13 @@ func (t *Table) DeleteRows(start, end int) error {
 	if isThreeLine {
 		t.syncThreeLineAfterDelete(heavy, thin)
 	}
+	if t.Style.Preset == TablePresetZebra {
+		t.syncZebraRowFills()
+	}
 	return nil
 }
 
-// InsertColumn 在指定位置插入新列，width<=0时按可压缩余量缩减既有列并保持总宽不变
+// InsertColumn 在指定位置插入新列，width<=0时按可压缩余量缩减既有列并继承邻列样式与边框拓扑
 // 入参: index 插入列位置（0至列数）, width 新列宽度（毫米）
 // 返回: error 空表或位置越界错误
 func (t *Table) InsertColumn(index int, width float64) error {
@@ -778,12 +836,19 @@ func (t *Table) InsertColumn(index int, width float64) error {
 		heavy, thin = t.threeLineBorders()
 		headerEnd = t.threeLineHeaderEnd()
 	}
+	owners := buildTableOwnerGrid(*t)
 	newCol := make([]TableCell, rows)
 	var expandOwners []tableMasterCoord
+	type colBorderPatch struct {
+		row, col int
+		left     bool
+		border   *TableBorder
+	}
+	var patches []colBorderPatch
 	none := TableBorder{Style: TableBorderNone}
 	for r := range rows {
 		if index > 0 && index < cols && t.Cells[r][index].Covered {
-			or, oc, ok := t.Owner(r, index)
+			or, oc, ok := owners.at(r, index)
 			if ok && oc < index {
 				if r == or {
 					expandOwners = append(expandOwners, tableMasterCoord{row: or, col: oc})
@@ -792,8 +857,9 @@ func (t *Table) InsertColumn(index int, width float64) error {
 				continue
 			}
 		}
-		ref := t.sampleCell(r, refCol)
+		ref := t.sampleColCell(owners, r, index, refCol)
 		cell := newEmptyTableCell(cellDefaultFormat(ref))
+		cell.Content.Layout = cellDefaultLayout(ref)
 		cell.VAlign = ref.VAlign
 		cell.Background = ref.Background
 		cell.Padding = cloneTablePadding(ref.Padding)
@@ -812,8 +878,41 @@ func (t *Table) InsertColumn(index int, width float64) error {
 			} else {
 				cell.Borders.Bottom = cloneTableBorder(&none)
 			}
+		} else {
+			cell.Borders.Top = t.sampleRowEdgeBorder(owners, r, refCol, false)
+			cell.Borders.Bottom = t.sampleRowEdgeBorder(owners, r, refCol, true)
+			innerV := t.sampleInsertColInnerV(owners, r, index)
+			switch index {
+			case 0:
+				if or, oc, ok := owners.at(r, 0); ok {
+					cell.Borders.Left = cloneTableBorder(t.Cells[or][oc].Borders.Left)
+					if oc == 0 {
+						patches = append(patches, colBorderPatch{row: or, col: oc, left: true, border: innerV})
+					}
+				}
+				cell.Borders.Right = cloneTableBorder(innerV)
+			case cols:
+				if or, oc, ok := owners.at(r, cols-1); ok {
+					cell.Borders.Right = cloneTableBorder(t.Cells[or][oc].Borders.Right)
+					_, cs := cellSpan(t.Cells[or][oc])
+					if oc+cs-1 == cols-1 {
+						patches = append(patches, colBorderPatch{row: or, col: oc, left: false, border: innerV})
+					}
+				}
+				cell.Borders.Left = cloneTableBorder(innerV)
+			default:
+				cell.Borders.Left = cloneTableBorder(innerV)
+				cell.Borders.Right = cloneTableBorder(innerV)
+			}
 		}
 		newCol[r] = cell
+	}
+	for _, p := range patches {
+		if p.left {
+			t.Cells[p.row][p.col].Borders.Left = cloneTableBorder(p.border)
+		} else {
+			t.Cells[p.row][p.col].Borders.Right = cloneTableBorder(p.border)
+		}
 	}
 	if !finite(width) || width <= 0 {
 		total := t.TotalWidth()
@@ -1007,6 +1106,7 @@ func (t *Table) ApplyCellStyle(r TableCellRange, update TableCellStyleUpdate) er
 			}
 		}
 	}
+	fullTable := norm.StartRow == 0 && norm.StartCol == 0 && norm.EndRow == len(t.Rows)-1 && norm.EndCol == len(t.Columns)-1
 	if update.BorderScope != "" || update.Border != nil {
 		scope := update.BorderScope
 		if scope == "" {
@@ -1026,17 +1126,43 @@ func (t *Table) ApplyCellStyle(r TableCellRange, update TableCellStyleUpdate) er
 			border = resolveVisibleTableBorder(border)
 		}
 		t.applyBorderScope(norm, scope, border)
-		fullTable := norm.StartRow == 0 && norm.StartCol == 0 && norm.EndRow == len(t.Rows)-1 && norm.EndCol == len(t.Columns)-1
 		if fullTable {
-			if scope == TableBorderScopeNone {
+			switch scope {
+			case TableBorderScopeThreeLine:
+				t.Style.Preset = TablePresetThreeLine
 				t.Style.Border = TableBorder{Style: TableBorderNone}
-			} else if scope == TableBorderScopeAll {
+			case TableBorderScopeNone:
+				t.Style.Border = TableBorder{Style: TableBorderNone}
+				if t.Style.Preset == TablePresetThreeLine {
+					t.Style.Preset = TablePresetPlain
+				}
+			case TableBorderScopeAll:
 				t.Style.Border = border
+				if t.Style.Preset == TablePresetThreeLine || t.Style.Preset == TablePresetPlain {
+					t.Style.Preset = TablePresetGrid
+				}
+			default:
+				if t.Style.Preset == TablePresetThreeLine && border.Style != TableBorderNone {
+					if scope == TableBorderScopeOuter || scope == TableBorderScopeInner || scope == TableBorderScopeLeft || scope == TableBorderScopeRight {
+						t.Style.Preset = TablePresetGrid
+					}
+				}
 			}
 		}
 	}
 	if update.Borders != nil {
 		t.applyBorderSides(norm, *update.Borders)
+		if t.Style.Preset == TablePresetThreeLine {
+			sideVisible := func(b *TableBorder) bool {
+				return b != nil && b.Style != TableBorderNone
+			}
+			sideCleared := func(b *TableBorder) bool {
+				return b != nil && b.Style == TableBorderNone
+			}
+			if sideVisible(update.Borders.Left) || sideVisible(update.Borders.Right) || sideVisible(update.Borders.InnerV) || sideVisible(update.Borders.InnerH) || (fullTable && (sideCleared(update.Borders.Top) || sideCleared(update.Borders.Bottom))) {
+				t.Style.Preset = TablePresetGrid
+			}
+		}
 	}
 	return nil
 }
@@ -1145,6 +1271,39 @@ func cellDefaultFormat(cell TableCell) TextFormat {
 		return cell.Content.Runs[0].Format
 	}
 	return TextFormat{Size: 3.704, Color: "0 0 0"}
+}
+
+// cellDefaultLayout 返回单元格生效段落排版作为新单元格继承基线
+// 入参: cell 目标单元格
+// 返回: TextLayout 段落排版配置
+func cellDefaultLayout(cell TableCell) TextLayout {
+	layout := cell.Content.Layout
+	if len(cell.Content.Paragraphs) > 0 {
+		p := cell.Content.Paragraphs[0]
+		if p.Align != "" {
+			layout.Align = p.Align
+		}
+		if p.LineHeight != nil {
+			layout.LineHeight = *p.LineHeight
+		}
+		if p.LetterSpacing != nil {
+			layout.LetterSpacing = *p.LetterSpacing
+		}
+		if p.LeftIndent != nil {
+			layout.LeftIndent = *p.LeftIndent
+		}
+		if p.RightIndent != nil {
+			layout.RightIndent = *p.RightIndent
+		}
+		if p.FirstLineIndent != nil {
+			layout.FirstLineIndent = *p.FirstLineIndent
+		}
+	}
+	layout.Wrap = true
+	if layout.Align == "" {
+		layout.Align = "left"
+	}
+	return layout
 }
 
 // sanitizeTableText 清洗不兼容表格排版控制字符
@@ -1987,6 +2146,296 @@ func (t Table) sampleCell(row, col int) TableCell {
 		}
 	}
 	return newEmptyTableCell(TextFormat{Size: 3.704, Color: "0 0 0"})
+}
+
+// pickInsertTemplateRow 为未指定模板的新增行选择样式参考行，优先避开表头行改取就近数据行
+// 入参: index 插入行位置
+// 返回: int 参考行索引
+func (t Table) pickInsertTemplateRow(index int) int {
+	rows := len(t.Rows)
+	templateRow := 0
+	if index > 0 {
+		templateRow = index - 1
+	}
+	if !t.Rows[templateRow].Header {
+		return templateRow
+	}
+	for r := index; r < rows; r++ {
+		if !t.Rows[r].Header {
+			return r
+		}
+	}
+	for r := index - 1; r >= 0; r-- {
+		if !t.Rows[r].Header {
+			return r
+		}
+	}
+	return templateRow
+}
+
+// sampleColCell 为新列当前行选择参考单元格，邻格纵向跨行时优先回退至对侧单行邻格
+// 入参: owners 归属网格, row 当前行索引, index 插入列位置, refCol 主参考列索引
+// 返回: TableCell 参考单元格
+func (t Table) sampleColCell(owners tableOwnerGrid, row, index, refCol int) TableCell {
+	cols := len(t.Columns)
+	if or, oc, ok := owners.at(row, refCol); ok {
+		cell := t.Cells[or][oc]
+		rs, _ := cellSpan(cell)
+		if rs == 1 {
+			return cell
+		}
+		if index > 0 && index < cols {
+			if or2, oc2, ok2 := owners.at(row, index); ok2 {
+				alt := t.Cells[or2][oc2]
+				rs2, _ := cellSpan(alt)
+				if rs2 == 1 {
+					return alt
+				}
+			}
+		}
+		for c := range cols {
+			if or2, oc2, ok2 := owners.at(row, c); ok2 {
+				alt := t.Cells[or2][oc2]
+				rs2, _ := cellSpan(alt)
+				if rs2 == 1 {
+					return alt
+				}
+			}
+		}
+		return cell
+	}
+	return t.sampleCell(row, refCol)
+}
+
+// explicitSharedBorder 裁决相邻两侧显式覆写边框，双方均未覆写时返回nil沿用表格默认边框
+// 入参: a 首侧显式边框, hasA 首侧存在标记, b 次侧显式边框, hasB 次侧存在标记
+// 返回: *TableBorder 裁决后的显式边框副本
+func explicitSharedBorder(a *TableBorder, hasA bool, b *TableBorder, hasB bool) *TableBorder {
+	if a == nil && b == nil {
+		return nil
+	}
+	if a != nil && b == nil {
+		return cloneTableBorder(a)
+	}
+	if b != nil && a == nil {
+		return cloneTableBorder(b)
+	}
+	picked := pickSharedBorder(*a, true, hasA, *b, true, hasB)
+	return &picked
+}
+
+// sampleRowHorizontalBorder 提取相邻两行在指定列处的显式共享水平边框
+// 入参: owners 归属网格, upperRow 上行索引, lowerRow 下行索引, col 列索引
+// 返回: *TableBorder 共享水平边框副本
+func (t Table) sampleRowHorizontalBorder(owners tableOwnerGrid, upperRow, lowerRow, col int) *TableBorder {
+	uRow, uCol, okU := owners.at(upperRow, col)
+	lRow, lCol, okL := owners.at(lowerRow, col)
+	if okU && okL && uRow == lRow && uCol == lCol {
+		return nil
+	}
+	var a, b *TableBorder
+	if okU {
+		rs, _ := cellSpan(t.Cells[uRow][uCol])
+		if uRow+rs-1 == upperRow {
+			a = t.Cells[uRow][uCol].Borders.Bottom
+		}
+	}
+	if okL && lRow == lowerRow {
+		b = t.Cells[lRow][lCol].Borders.Top
+	}
+	return explicitSharedBorder(a, okU, b, okL)
+}
+
+// sampleColVerticalBorder 提取相邻两列在指定行处的显式共享垂直边框
+// 入参: owners 归属网格, row 行索引, leftCol 左列索引, rightCol 右列索引
+// 返回: *TableBorder 共享垂直边框副本
+func (t Table) sampleColVerticalBorder(owners tableOwnerGrid, row, leftCol, rightCol int) *TableBorder {
+	lRow, lCol, okL := owners.at(row, leftCol)
+	rRow, rCol, okR := owners.at(row, rightCol)
+	if okL && okR && lRow == rRow && lCol == rCol {
+		return nil
+	}
+	var a, b *TableBorder
+	if okL {
+		_, cs := cellSpan(t.Cells[lRow][lCol])
+		if lCol+cs-1 == leftCol {
+			a = t.Cells[lRow][lCol].Borders.Right
+		}
+	}
+	if okR && rCol == rightCol {
+		b = t.Cells[rRow][rCol].Borders.Left
+	}
+	return explicitSharedBorder(a, okL, b, okR)
+}
+
+// sampleColumnSideBorder 采样指定列左或右边缘的显式竖边框，避开横向跨该边界的合并格
+// 入参: owners 归属网格, borderRow 首选参考行索引, col 目标列索引, rightSide true取右边false取左边
+// 返回: *TableBorder 竖边框副本
+func (t Table) sampleColumnSideBorder(owners tableOwnerGrid, borderRow, col int, rightSide bool) *TableBorder {
+	rows := len(t.Rows)
+	check := func(r int) (*TableBorder, bool) {
+		or, oc, ok := owners.at(r, col)
+		if !ok {
+			return nil, false
+		}
+		_, cs := cellSpan(t.Cells[or][oc])
+		if rightSide {
+			if oc+cs-1 == col {
+				return cloneTableBorder(t.Cells[or][oc].Borders.Right), true
+			}
+			return nil, false
+		}
+		if oc == col {
+			return cloneTableBorder(t.Cells[or][oc].Borders.Left), true
+		}
+		return nil, false
+	}
+	if b, ok := check(borderRow); ok {
+		return b
+	}
+	for r := range rows {
+		if b, ok := check(r); ok {
+			return b
+		}
+	}
+	return nil
+}
+
+// sampleRowEdgeBorder 采样指定行上或下边缘的显式横边框，避开纵向跨该边界的合并格
+// 入参: owners 归属网格, row 目标行索引, refCol 首选参考列索引, bottomSide true取底边false取顶边
+// 返回: *TableBorder 横边框副本
+func (t Table) sampleRowEdgeBorder(owners tableOwnerGrid, row, refCol int, bottomSide bool) *TableBorder {
+	cols := len(t.Columns)
+	check := func(c int) (*TableBorder, bool) {
+		or, oc, ok := owners.at(row, c)
+		if !ok {
+			return nil, false
+		}
+		rs, _ := cellSpan(t.Cells[or][oc])
+		if bottomSide {
+			if or+rs-1 == row {
+				return cloneTableBorder(t.Cells[or][oc].Borders.Bottom), true
+			}
+			return nil, false
+		}
+		if or == row {
+			return cloneTableBorder(t.Cells[or][oc].Borders.Top), true
+		}
+		return nil, false
+	}
+	if b, ok := check(refCol); ok {
+		return b
+	}
+	for c := range cols {
+		if b, ok := check(c); ok {
+			return b
+		}
+	}
+	return nil
+}
+
+// sampleInsertRowInnerH 采样新插入行在指定列处应使用的内部水平分隔线样式
+// 入参: owners 归属网格, index 插入行位置, col 列索引
+// 返回: *TableBorder 内部水平边框副本
+func (t Table) sampleInsertRowInnerH(owners tableOwnerGrid, index, col int) *TableBorder {
+	rows, cols := len(t.Rows), len(t.Columns)
+	if rows == 1 {
+		or, oc, ok := owners.at(0, col)
+		if !ok {
+			return nil
+		}
+		cell := t.Cells[or][oc]
+		if cell.Borders.Top != nil && cell.Borders.Bottom != nil && *cell.Borders.Top == *cell.Borders.Bottom {
+			if cols == 1 {
+				return cloneTableBorder(cell.Borders.Top)
+			}
+			if col+1 < cols {
+				if v := t.sampleColVerticalBorder(owners, 0, col, col+1); v != nil && *v == *cell.Borders.Top {
+					return cloneTableBorder(cell.Borders.Top)
+				}
+			}
+			if col > 0 {
+				if v := t.sampleColVerticalBorder(owners, 0, col-1, col); v != nil && *v == *cell.Borders.Top {
+					return cloneTableBorder(cell.Borders.Top)
+				}
+			}
+		}
+		return nil
+	}
+	switch {
+	case index == 0:
+		if t.Rows[0].Header && rows >= 3 {
+			return t.sampleRowHorizontalBorder(owners, 1, 2, col)
+		}
+		return t.sampleRowHorizontalBorder(owners, 0, 1, col)
+	case index == rows:
+		return t.sampleRowHorizontalBorder(owners, rows-2, rows-1, col)
+	default:
+		if t.Rows[index-1].Header && index+1 < rows {
+			return t.sampleRowHorizontalBorder(owners, index, index+1, col)
+		}
+		return t.sampleRowHorizontalBorder(owners, index-1, index, col)
+	}
+}
+
+// sampleInsertColInnerV 采样新插入列在指定行处应使用的内部垂直分隔线样式
+// 入参: owners 归属网格, row 行索引, index 插入列位置
+// 返回: *TableBorder 内部垂直边框副本
+func (t Table) sampleInsertColInnerV(owners tableOwnerGrid, row, index int) *TableBorder {
+	rows, cols := len(t.Rows), len(t.Columns)
+	if cols == 1 {
+		or, oc, ok := owners.at(row, 0)
+		if !ok {
+			return nil
+		}
+		cell := t.Cells[or][oc]
+		if cell.Borders.Left != nil && cell.Borders.Right != nil && *cell.Borders.Left == *cell.Borders.Right {
+			if rows == 1 {
+				return cloneTableBorder(cell.Borders.Left)
+			}
+			if row+1 < rows {
+				if h := t.sampleRowHorizontalBorder(owners, row, row+1, 0); h != nil && *h == *cell.Borders.Left {
+					return cloneTableBorder(cell.Borders.Left)
+				}
+			}
+			if row > 0 {
+				if h := t.sampleRowHorizontalBorder(owners, row-1, row, 0); h != nil && *h == *cell.Borders.Left {
+					return cloneTableBorder(cell.Borders.Left)
+				}
+			}
+		}
+		return nil
+	}
+	switch {
+	case index == 0:
+		return t.sampleColVerticalBorder(owners, row, 0, 1)
+	case index == cols:
+		return t.sampleColVerticalBorder(owners, row, cols-2, cols-1)
+	default:
+		return t.sampleColVerticalBorder(owners, row, index-1, index)
+	}
+}
+
+// syncZebraRowFills 维护斑马纹表格数据行的奇偶隔行底纹，保留用户手工设置的自定义底纹
+func (t *Table) syncZebraRowFills() {
+	for r, row := range t.Rows {
+		if row.Header {
+			continue
+		}
+		want := ""
+		if r%2 == 1 {
+			want = defaultTableZebraFill
+		}
+		for c := range t.Cells[r] {
+			cell := &t.Cells[r][c]
+			if cell.Covered {
+				continue
+			}
+			if cell.Background == "" || cell.Background == defaultTableZebraFill {
+				cell.Background = want
+			}
+		}
+	}
 }
 
 // effectiveDefaultBorder 返回生效的表格默认边框

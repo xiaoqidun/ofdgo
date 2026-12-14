@@ -4397,7 +4397,7 @@ func (v *svgPageVisitor) strokeGeometry(path GeometryPath, paint Paint, options 
 	}
 	if paint.Kind == PaintSolid && !slices.Contains(options.Dashes, 0) {
 		if options.Cap != "Round" || !hasPointSubpath(path) {
-			return v.writeNativeStrokePath(path, paint.Color, options, clip)
+			return v.writeNativeStrokePath(path, paint.Color, options, simplifyStrokeGeometryClip(path, options, clip, 1e-6))
 		}
 	}
 	outline, err := v.geometry.Stroke(path, options)

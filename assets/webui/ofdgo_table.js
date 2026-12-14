@@ -1574,7 +1574,7 @@ export function createTableController(deps) {
 			if (saved && isForegroundDocument(tab) && openSeq === state.openSeq) {
 				const selected = getCanvasEditor().selected;
 				if (selected?.type === "TableObject") {
-					setCellSelection(selected, { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }, "cells", { row: 0, col: 0 }, { row: 0, col: 0 });
+					setCellSelection(selected, null, "whole");
 				}
 			}
 			return Boolean(saved);
@@ -2070,6 +2070,7 @@ export function createTableController(deps) {
 				if (await styleCells(item, { borders }, target.range)) {
 					clearBorderDialogState(owner);
 					getDocumentDialogs().closeFor(owner, el.tableBorderPanel);
+					if (isForegroundDocument(owner) && !getCanvasEditor().input) getCanvasEditor().focus();
 				}
 			} finally {
 				st.submitting = false;
@@ -2141,6 +2142,7 @@ export function createTableController(deps) {
 				if (ok) {
 					clearTableDialogState(owner);
 					getDocumentDialogs().closeFor(owner, el.tablePanel);
+					if (isForegroundDocument(owner) && !getCanvasEditor().input) getCanvasEditor().focus();
 				}
 			} finally {
 				st.submitting = false;

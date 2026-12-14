@@ -1230,6 +1230,134 @@ func geometryRectangleBounds(path GeometryPath) (Box, bool) {
 	return Box{X: min(a.X, c.X), Y: min(a.Y, c.Y), W: width, H: height}, true
 }
 
+// strokePathConservativeBounds 计算路径描边后的精确保守外接矩形，用于裁剪冗余判定
+// 入参: path 公开几何路径, options 描边样式
+// 返回: Box 描边保守外接矩形, bool 是否成功计算有限范围
+func strokePathConservativeBounds(path GeometryPath, options StrokeOptions) (Box, bool) {
+	if len(path) == 0 || !finite(options.Width) || options.Width < 0 {
+		return Box{}, false
+	}
+	if options.Width == 0 {
+		pb, err := path.Bounds()
+		if err != nil {
+			return Box{}, false
+		}
+		return pb, true
+	}
+	half := options.Width / 2
+	if len(path)%2 == 0 {
+		segmentsOnly := true
+		for i := 0; i < len(path); i += 2 {
+			if path[i].Verb != GeometryMove || path[i+1].Verb != GeometryLine {
+				segmentsOnly = false
+				break
+			}
+		}
+		if segmentsOnly {
+			var minX, minY, maxX, maxY float64
+			endPad := 0.0
+			if options.Cap == "Round" || options.Cap == "Square" {
+				endPad = half
+			}
+			for i := 0; i < len(path); i += 2 {
+				p0, p1 := path[i].End, path[i+1].End
+				if !finite(p0.X) || !finite(p0.Y) || !finite(p1.X) || !finite(p1.Y) {
+					return Box{}, false
+				}
+				dx, dy := p1.X-p0.X, p1.Y-p0.Y
+				var sx0, sy0, sx1, sy1 float64
+				switch {
+				case dx == 0 && dy == 0:
+					sx0, sy0, sx1, sy1 = p0.X-endPad, p0.Y-endPad, p0.X+endPad, p0.Y+endPad
+				case dy == 0:
+					sx0, sx1 = min(p0.X, p1.X)-endPad, max(p0.X, p1.X)+endPad
+					sy0, sy1 = p0.Y-half, p0.Y+half
+				case dx == 0:
+					sx0, sx1 = p0.X-half, p0.X+half
+					sy0, sy1 = min(p0.Y, p1.Y)-endPad, max(p0.Y, p1.Y)+endPad
+				default:
+					length := math.Hypot(dx, dy)
+					if !finite(length) || length == 0 {
+						return Box{}, false
+					}
+					tx, ty := dx/length, dy/length
+					radX, radY := math.Abs(ty)*half, math.Abs(tx)*half
+					switch options.Cap {
+					case "Round":
+						radX, radY = half, half
+					case "Square":
+						radX += math.Abs(tx) * half
+						radY += math.Abs(ty) * half
+					}
+					sx0, sx1 = min(p0.X, p1.X)-radX, max(p0.X, p1.X)+radX
+					sy0, sy1 = min(p0.Y, p1.Y)-radY, max(p0.Y, p1.Y)+radY
+				}
+				if i == 0 {
+					minX, minY, maxX, maxY = sx0, sy0, sx1, sy1
+				} else {
+					minX, minY = min(minX, sx0), min(minY, sy0)
+					maxX, maxY = max(maxX, sx1), max(maxY, sy1)
+				}
+			}
+			w, h := maxX-minX, maxY-minY
+			if !finite(minX) || !finite(minY) || !finite(w) || !finite(h) {
+				return Box{}, false
+			}
+			return Box{X: minX, Y: minY, W: w, H: h}, true
+		}
+	}
+	if rect, ok := geometryRectangleBounds(path); ok {
+		out := Box{X: rect.X - half, Y: rect.Y - half, W: rect.W + options.Width, H: rect.H + options.Width}
+		if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+			return Box{}, false
+		}
+		return out, true
+	}
+	pb, err := path.Bounds()
+	if err != nil {
+		return Box{}, false
+	}
+	factor := 1.0
+	if options.Cap == "Square" {
+		factor = math.Sqrt2
+	}
+	if options.Join != "Round" && options.Join != "Bevel" {
+		ml := options.MiterLimit
+		if ml <= 0 && !options.MiterLimitSet {
+			ml = defaultMiterLimit
+		}
+		if ml > factor {
+			factor = ml
+		}
+	}
+	margin := half * factor
+	if !finite(margin) {
+		return Box{}, false
+	}
+	out := Box{X: pb.X - margin, Y: pb.Y - margin, W: pb.W + 2*margin, H: pb.H + 2*margin}
+	if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+		return Box{}, false
+	}
+	return out, true
+}
+
+// simplifyStrokeGeometryClip 在矩形裁剪完整包含描边保守外接矩形时返回nil以省略冗余裁剪
+// 入参: path 页面几何路径, options 描边样式, clip 可选裁剪路径, eps 边界容差
+// 返回: *GeometryPath 化简后的裁剪路径
+func simplifyStrokeGeometryClip(path GeometryPath, options StrokeOptions, clip *GeometryPath, eps float64) *GeometryPath {
+	if clip == nil || len(*clip) == 0 {
+		return clip
+	}
+	if rect, ok := geometryRectangleBounds(*clip); ok {
+		if sb, ok := strokePathConservativeBounds(path, options); ok {
+			if sb.X >= rect.X-eps && sb.Y >= rect.Y-eps && sb.X+sb.W <= rect.X+rect.W+eps && sb.Y+sb.H <= rect.Y+rect.H+eps {
+				return nil
+			}
+		}
+	}
+	return clip
+}
+
 // geometryClose 确保所有开放子路径闭合，不改变源路径
 // 入参: path 公开几何路径
 // 返回: GeometryPath 闭合后的几何路径

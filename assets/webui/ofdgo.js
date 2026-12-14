@@ -1714,6 +1714,8 @@ annotationFields.CreateForm.addEventListener("submit", async event => {
 			if (!foreground) {
 				releaseNative(imageFiles);
 				owner.state.annotationCreate = null;
+			} else if (!canvasEditor.input) {
+				canvasEditor.focus();
 			}
 		}
 	} catch (error) { if (isForegroundDocument(owner) && openSeq === owner.state.openSeq) el.annotationCreateStatus.textContent = error.message; }
@@ -1757,6 +1759,7 @@ el.paragraphForm.addEventListener("submit", async event => {
 		}
 		if (!isForegroundDocument(tab)) tab.state.paragraphTarget = null;
 		documentDialogs.closeFor(tab, el.paragraphPanel);
+		if (isForegroundDocument(tab) && !canvasEditor.input) canvasEditor.focus();
 	} catch (error) {
 		if (isForegroundDocument(tab) && el.paragraphPanel.open) el.paragraphStatus.textContent = error.message;
 	}
@@ -2068,6 +2071,7 @@ el.pasteStyleButton.addEventListener("click", async () => {
 	if (await changeDocument("ofdgoPasteStyle", { ...resolved.item, id: resolved.items.map(member => member.id) })) {
 		if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
 		documentDialogs.closeFor(owner, el.objectStylePanel);
+		if (isForegroundDocument(owner) && !canvasEditor.input) canvasEditor.focus();
 	}
 });
 el.exportSelectionButton.addEventListener("click", async () => {
@@ -2116,6 +2120,7 @@ el.pasteIntoButton.addEventListener("click", async () => {
 	if (await changeDocument("ofdgoPasteObjects", null, ...args)) {
 		if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
 		documentDialogs.closeFor(owner, el.objectStylePanel);
+		if (isForegroundDocument(owner) && !canvasEditor.input) canvasEditor.focus();
 	}
 });
 el.objectBoundsCancel.addEventListener("click", () => el.objectBoundsPanel.close());
@@ -2240,6 +2245,7 @@ el.objectBoundsForm.addEventListener("submit", async event => {
 	if (saved) {
 		if (!isForegroundDocument(owner)) owner.state.boundsTarget = null;
 		documentDialogs.closeFor(owner, el.objectBoundsPanel);
+		if (isForegroundDocument(owner) && !canvasEditor.input) canvasEditor.focus();
 	}
 });
 el.objectStyleCancel.addEventListener("click", () => { if (!el.objectStyleForm.inert) el.objectStylePanel.close(); });
@@ -2301,6 +2307,7 @@ el.objectStyleForm.addEventListener("submit", async event => {
 	if (await changeDocument("ofdgoStyleObjects", { ...resolved.item, id: resolved.items.map(member => member.id) }, style)) {
 		if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
 		documentDialogs.closeFor(owner, el.objectStylePanel);
+		if (isForegroundDocument(owner) && !canvasEditor.input) canvasEditor.focus();
 	}
 });
 el.outlineCancel.addEventListener("click", () => el.outlinePanel.close());
@@ -7933,7 +7940,12 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 	}
 	let openSeq = state.openSeq;
 	const active = document.activeElement;
-	const toolbarFocus = el.editorTools.contains(active) ? active : null;
+	const focusCanvas = ["ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertInk", "ofdgoInsertTable",
+		"ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoImportObjects", "ofdgoGroupObjects",
+		"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoEraseObjects", "ofdgoEraseObjectsPath"].includes(name)
+		|| name === "ofdgoSaveRichText" && !item
+		|| name === "ofdgoWriteAnnotation" && !state.annotationCreate?.item;
+	const toolbarFocus = !focusCanvas && el.editorTools.contains(active) && active.matches('input:not([type="color"]), textarea') ? active : null;
 	const previous = pageView.currentPageInfo() || state.doc.pages[Math.min(state.pageIndex, state.doc.pages.length - 1)] || {};
 	const originalDocument = state.doc;
 	const before = editorLocation(), revision = state.editorInfo.revision, wasmSeq = state.wasmSeq;
@@ -8163,7 +8175,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 			if (isForegroundDocument(tab)) {
 				if (!restoring) rememberEditorView(before, revision);
 				if (el.annotationsTab.getAttribute("data-selected") === "true") await loadAnnotationSummary();
-				if (!toolbarFocus && !changingFont && isForegroundDocument(tab)) canvasEditor.focus();
+				if (!toolbarFocus && !changingFont && !canvasEditor.input && !formDialogOpen() && isForegroundDocument(tab)) canvasEditor.focus();
 			} else if (!tab.closed) await refreshDocumentTab(tab);
 			return true;
 		}
@@ -8249,7 +8261,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		}
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) {
 			if (refreshManagement) await refreshDocumentManagement();
-			if (toolbarFocus?.isConnected && !toolbarFocus.disabled) toolbarFocus.focus({ preventScroll: true });
+			if (toolbarFocus?.isConnected && !toolbarFocus.disabled && !canvasEditor.input && !formDialogOpen()) toolbarFocus.focus({ preventScroll: true });
 		}
 	}
 }
@@ -20133,7 +20145,10 @@ async function insertStampBytesToPage(owner, bytes, widthMM = 42, heightMM = wid
 	if (ok) {
 		documentDialogs.closeFor(owner, el.stampLibraryPanel);
 		if (!isForegroundDocument(owner)) releaseStampDraft(owner);
-		else setStatus(`已插入${label}`);
+		else {
+			setStatus(`已插入${label}`);
+			if (!canvasEditor.input) canvasEditor.focus();
+		}
 	}
 }
 

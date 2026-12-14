@@ -1455,7 +1455,7 @@ func (p *pdfRenderer) drawPathObject(object PathObject, state RenderState) error
 			HasStroke: true,
 			FillRule:  rule,
 			Style:     gfxStrokeStyleFromOptions(style.options),
-		}, pdfFlipY(p.height), clip)
+		}, pdfFlipY(p.height), simplifyStrokeGeometryClip(path, style.options, clip, 1e-6))
 	}
 	if shouldFill && paintVisible(fillPaint) {
 		if err := p.fillGeometry(path, fillPaint, object.Rule == "Even-Odd", clip, shading, shading); err != nil {
@@ -1548,7 +1548,7 @@ func (p *pdfRenderer) strokeGeometry(path GeometryPath, paint Paint, options Str
 			Stroke:    gfxgo.Solid(gfxgo.FromPremulRGBA(paint.Color)),
 			HasStroke: true,
 			Style:     style,
-		}, pdfFlipY(p.height), clip)
+		}, pdfFlipY(p.height), simplifyStrokeGeometryClip(path, options, clip, 1e-6))
 	}
 	outline, err := p.geometry.Stroke(path, options)
 	if err != nil {
@@ -1568,13 +1568,15 @@ func (p *pdfRenderer) emitPathWithClip(path gfxgo.Path, style codecpdf.PathStyle
 	if len(*clip) == 0 {
 		return nil
 	}
-	if rect, ok := geometryRectangleBounds(*clip); ok {
-		if b := path.Transform(m).Bounds(); !b.Empty() {
-			pdfMinX, pdfMinY := rect.X, p.height-(rect.Y+rect.H)
-			pdfMaxX, pdfMaxY := rect.X+rect.W, p.height-rect.Y
-			if b.Min.X >= pdfMinX-1e-6 && b.Min.Y >= pdfMinY-1e-6 && b.Max.X <= pdfMaxX+1e-6 && b.Max.Y <= pdfMaxY+1e-6 {
-				p.content.RenderPath(path, style, m)
-				return nil
+	if !style.HasStroke {
+		if rect, ok := geometryRectangleBounds(*clip); ok {
+			if b := path.Transform(m).Bounds(); !b.Empty() {
+				pdfMinX, pdfMinY := rect.X, p.height-(rect.Y+rect.H)
+				pdfMaxX, pdfMaxY := rect.X+rect.W, p.height-rect.Y
+				if b.Min.X >= pdfMinX-1e-6 && b.Min.Y >= pdfMinY-1e-6 && b.Max.X <= pdfMaxX+1e-6 && b.Max.Y <= pdfMaxY+1e-6 {
+					p.content.RenderPath(path, style, m)
+					return nil
+				}
 			}
 		}
 	}

@@ -842,6 +842,7 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 	}
 	var clip *GeometryPath
 	var patternClip *GeometryPath
+	var gfxLayers []gfxClipLayer
 	if c.gfxRec != nil && !c.measure {
 		layers, clipBounds, hasClipBounds, clippedOut, clipErr := c.resolveGfxClipStack(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
 		if clipErr != nil {
@@ -850,13 +851,10 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 		if clippedOut {
 			return nil
 		}
-		if len(layers) > 0 {
-			pushed := c.pushGfxClipStack(layers, nil)
-			defer c.popGfxClipStack(pushed)
-			if hasClipBounds {
-				rect := geometryRectangle(clipBounds)
-				patternClip = &rect
-			}
+		gfxLayers = layers
+		if len(layers) > 0 && hasClipBounds {
+			rect := geometryRectangle(clipBounds)
+			patternClip = &rect
 		}
 	} else {
 		clip, err = c.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
@@ -906,6 +904,38 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 				}
 			}
 		}
+	}
+	if len(gfxLayers) > 0 {
+		var targetBounds *Box
+		var bounds Box
+		hasBounds, boundsOK := false, true
+		if shouldFill && paintVisible(fillPaint) {
+			if pb, bErr := path.Bounds(); bErr == nil {
+				bounds, hasBounds = pb, true
+			} else {
+				boundsOK = false
+			}
+		}
+		if boundsOK && shouldStroke && paintVisible(strokePaint) && len(localPath) > 0 {
+			if matrixIsSimilarity(linear) {
+				if sb, ok := strokePathConservativeBounds(path, style.options); ok {
+					if hasBounds {
+						bounds = richUnion(bounds, sb)
+					} else {
+						bounds, hasBounds = sb, true
+					}
+				} else {
+					boundsOK = false
+				}
+			} else {
+				boundsOK = false
+			}
+		}
+		if boundsOK && hasBounds {
+			targetBounds = &bounds
+		}
+		pushed := c.pushGfxClipStack(gfxLayers, targetBounds)
+		defer c.popGfxClipStack(pushed)
 	}
 	if useGroup {
 		c.BeginTransparencyGroup(objAlpha)
