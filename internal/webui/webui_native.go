@@ -1358,6 +1358,33 @@ func nativeReplacesDocument(name string, args []any) bool {
 	return false
 }
 
+// nativePreservesSessionState 判断完全不修改当前会话字段与共享缓存的辅助操作
+// 入参: name 操作名称
+// 返回: bool 是否不修改当前会话状态
+func nativePreservesSessionState(name string) bool {
+	switch name {
+	case "ofdgoDiscardSave", "ofdgoDiscardObjects", "ofdgoClearImport", "ofdgoLoadImport",
+		"ofdgoSetBatchFonts", "ofdgoCopyObjects", "ofdgoCaptureObjects", "ofdgoCaptureStyle",
+		"ofdgoExportObjects", "ofdgoSourceContext":
+		return true
+	}
+	return false
+}
+
+// nativePreservesSessionReader 判断不改动当前会话阅读器快照的只读或辅助操作，避免冗余递增sourceSyncGen触发worker重绑
+// 入参: name 操作名称
+// 返回: bool 是否保持当前会话阅读器快照不变
+func nativePreservesSessionReader(name string) bool {
+	if nativeReadOnly(name) || nativePreservesSessionState(name) {
+		return true
+	}
+	switch name {
+	case "ofdgoEditDocument", "ofdgoSetEditing", "ofdgoPrepareSave", "ofdgoSaveDocument", "ofdgoSaveSigned":
+		return true
+	}
+	return false
+}
+
 // invokePlatform 调用宿主函数并返回错误
 // 入参: fn 宿主函数值, args 调用参数
 // 返回: platformValue 回调返回值, error 调用错误
@@ -1450,6 +1477,20 @@ func syncSourceMetaChanged(doc *ofdgo.Document, prevAnnots, prevAttach, prevTags
 		len(doc.CommonData.TemplatePage) != prevTemplates
 }
 
+// directRenderFailure 将错误包装为强类型页面渲染失败结果
+// 入参: err 错误对象
+// 返回: DirectRenderPageResult 强类型失败结果
+func directRenderFailure(err error) DirectRenderPageResult {
+	res := failureResult(err)
+	return DirectRenderPageResult{
+		OK:         false,
+		Error:      res.Error,
+		Code:       res.Code,
+		ReasonCode: string(res.ReasonCode),
+		Canceled:   errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded),
+	}
+}
+
 // MarshalJSON 直接序列化内部强类型值，遇非有限浮点时自动回退规整副本
 // 返回: []byte JSON字节, error 编码错误
 func (p PureJSON) MarshalJSON() ([]byte, error) {
@@ -1526,6 +1567,17 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 // 返回: map[string]any 命令执行结果
 func (e *NativeEngine) CallDirect(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
 	return e.call(ctx, name, args, emit, true)
+}
+
+// RenderPageDirect 以强类型零装箱方式在并发渲染池中直接渲染页面，跳过中间map[string]any装箱与反射解包
+// 入参: ctx 调用Context, args 渲染参数列表, emit 进度事件回调
+// 返回: DirectRenderPageResult 强类型页面渲染结果
+func (e *NativeEngine) RenderPageDirect(ctx context.Context, args []any, emit func(any)) DirectRenderPageResult {
+	e.init()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return e.runConcurrentRenderDirect(ctx, args, emit)
 }
 
 // call 执行业务命令并按direct开关选择强类型PureJSON直通或兼容map/slice展开
@@ -1679,12 +1731,21 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 	if nativeReadOnly(name) && e.source == nil {
 		return e.runSerialReadOnly(ctx, name, args, emit, direct)
 	}
-	if err := e.enterMutation(ctx, nativeReplacesDocument(name, args)); err != nil {
+	replacesDoc := nativeReplacesDocument(name, args)
+	if err := e.enterMutation(ctx, replacesDoc || !nativePreservesSessionState(name)); err != nil {
 		return nativeFailure(err)
 	}
 	mutating = true
 	prevSession := e.currentSession
-	e.keepRenderIdle = name == "ofdgoEditDocument" || name == "ofdgoSetEditing"
+	var prevSyncGen uint64
+	var prevRevision uint64
+	var prevRenderEpoch uint64
+	if prevSession != nil {
+		prevSyncGen = prevSession.sourceSyncGen.Load()
+		prevRevision = prevSession.revision
+		prevRenderEpoch = prevSession.renderEpoch
+	}
+	e.keepRenderIdle = !replacesDoc
 	defer func() {
 		keep := e.keepRenderIdle && e.currentSession != nil && e.currentSession == prevSession
 		e.keepRenderIdle = false
@@ -1692,11 +1753,18 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 			e.clearRenderIdle()
 			return
 		}
+		if !nativePreservesSessionReader(name) && e.currentSession.sourceSyncGen.Load() == prevSyncGen {
+			if e.currentSession.revision != prevRevision || e.currentSession.renderEpoch != prevRenderEpoch || (result != nil && result["ok"] == true) {
+				e.currentSession.sourceSyncGen.Add(1)
+			}
+		}
 		e.renderMu.Lock()
 		for _, worker := range e.renderIdle {
 			if worker != nil && worker.source == e.currentSession {
 				worker.editing = e.currentSession.editing
 				worker.editor = e.currentSession.editor
+				worker.revision = e.currentSession.revision
+				worker.renderEpoch = e.currentSession.renderEpoch
 			}
 		}
 		e.renderMu.Unlock()
@@ -2175,19 +2243,48 @@ func (e *NativeEngine) popIdleWorker(source *session) *session {
 // 返回: *session 就绪工作会话, error 派生或重绑错误
 func (e *NativeEngine) prepareWorker(ctx context.Context, source, reused *session, syncGen uint64) (*session, error) {
 	if reused != nil {
-		if reused.sourceSyncGen.Load() != syncGen {
-			e.forkMu.Lock()
-			reader, err := source.Reader.Fork(ctx)
-			e.forkMu.Unlock()
+		needSync := reused.sourceSyncGen.Load() != syncGen
+		var reader *ofdgo.Reader
+		var sourceDoc *ofdgo.Document
+		var sourcePageMetaMu *sync.RWMutex
+		var sourceBoxCache []pageBoxInfo
+		var sourceOpenActionCache []int8
+		var sourcePageCache *sharedPageCache
+		var sourceTextCache *ofdgo.PageTextCache
+		var sourceEditorObjCache *editorObjectCache
+		var err error
+		e.forkMu.Lock()
+		if needSync {
+			reader, err = source.Reader.Fork(ctx)
+			sourceDoc = source.doc
+			sourcePageMetaMu = source.pageMetaMu
+			sourceBoxCache = source.boxCache
+			sourceOpenActionCache = source.openActionCache
+			sourcePageCache = source.pageCache
+			sourceTextCache = source.textCache
+			sourceEditorObjCache = source.editorObjCache
+		}
+		sourceEditing := source.editing
+		sourceEditor := source.editor
+		sourceFontFS := source.fontFS
+		sourceSourceFontFS := source.sourceFontFS
+		sourceFontGen := source.fontGen
+		sourceRevision := source.revision
+		sourceRenderEpoch := source.renderEpoch
+		e.forkMu.Unlock()
+		if needSync {
 			if err != nil {
 				_ = reused.close()
 				return nil, err
 			}
-			doc, err := reader.DocStructureContext(ctx)
-			if err != nil {
-				_ = reader.Close()
-				_ = reused.close()
-				return nil, err
+			doc := sourceDoc
+			if doc == nil {
+				doc, err = reader.DocStructureContext(ctx)
+				if err != nil {
+					_ = reader.Close()
+					_ = reused.close()
+					return nil, err
+				}
 			}
 			oldReader := reused.Reader
 			reused.Reader = reader
@@ -2197,25 +2294,40 @@ func (e *NativeEngine) prepareWorker(ctx context.Context, source, reused *sessio
 				_ = oldReader.Close()
 			}
 			reused.doc = doc
-			if source.pageMetaMu != nil && len(source.boxCache) == len(doc.Pages.Page) && len(source.openActionCache) == len(doc.Pages.Page) {
-				reused.pageMetaMu = source.pageMetaMu
-				reused.boxCache = source.boxCache
-				reused.openActionCache = source.openActionCache
+			if sourcePageMetaMu != nil && len(sourceBoxCache) == len(doc.Pages.Page) && len(sourceOpenActionCache) == len(doc.Pages.Page) {
+				reused.pageMetaMu = sourcePageMetaMu
+				reused.boxCache = sourceBoxCache
+				reused.openActionCache = sourceOpenActionCache
 			} else {
 				reused.pageMetaMu = &sync.RWMutex{}
 				reused.boxCache = make([]pageBoxInfo, len(doc.Pages.Page))
 				reused.openActionCache = make([]int8, len(doc.Pages.Page))
 			}
+			if sourcePageCache != nil {
+				reused.pageCache = sourcePageCache
+			}
+			if sourceTextCache != nil {
+				reused.textCache = sourceTextCache
+			}
+			if sourceEditorObjCache != nil {
+				reused.editorObjCache = sourceEditorObjCache
+			}
 			reused.openTemplatesLoaded = false
 			reused.openTemplates = nil
 			reused.sourceSyncGen.Store(syncGen)
 		}
-		reused.editing = source.editing
-		reused.editor = source.editor
-		reused.fontFS = source.fontFS
-		reused.sourceFontFS = source.sourceFontFS
-		reused.revision = source.revision
-		reused.renderEpoch = source.renderEpoch
+		reused.editing = sourceEditing
+		reused.editor = sourceEditor
+		if reused.fontFS != sourceFontFS || reused.sourceFontFS != sourceSourceFontFS || reused.fontGen != sourceFontGen {
+			reused.fontFS = sourceFontFS
+			reused.sourceFontFS = sourceSourceFontFS
+			reused.fontGen = sourceFontGen
+			reused.Renderer.SetFontFS(reused.fontSources()...)
+			reused.clearBackendRenderers()
+			reused.clearSVGFonts()
+		}
+		reused.revision = sourceRevision
+		reused.renderEpoch = sourceRenderEpoch
 		reused.imageURLPrefix = e.ImageURLPrefix
 		reused.knownResource = e.KnownResource
 		reused.readOnlyResources = e.ReadOnlyResources
@@ -2237,10 +2349,13 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 		return nil, err
 	}
 	reader := renderer.Reader()
-	doc, err := reader.DocStructureContext(ctx)
-	if err != nil {
-		_ = reader.Close()
-		return nil, err
+	doc := source.doc
+	if doc == nil {
+		doc, err = reader.DocStructureContext(ctx)
+		if err != nil {
+			_ = reader.Close()
+			return nil, err
+		}
 	}
 	textCache := source.textCache
 	if textCache == nil {
@@ -2266,6 +2381,7 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 		doc:               doc,
 		fontFS:            source.fontFS,
 		sourceFontFS:      source.sourceFontFS,
+		fontGen:           source.fontGen,
 		backend:           source.backend,
 		pageCache:         pageCache,
 		pageMetaMu:        metaMu,
@@ -2917,17 +3033,21 @@ func (e *NativeEngine) ensurePageSyncedBeforeSlot(ctx context.Context, pageIndex
 	}
 }
 
-// runConcurrentRender 在并行渲染池中无全局写门控阻塞地渲染普通或渐进外部文档页面，未同步页先合并转换再占槽
-// 入参: ctx 取消Context, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
-// 返回: map[string]any 渲染结果
-func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit func(any), direct bool) (result map[string]any) {
+// runConcurrentRenderDirect 在并行渲染池中强类型直通渲染页面，零map[string]any装箱与反射开销
+// 入参: ctx 取消Context, args 调用参数, emit 进度回调
+// 返回: DirectRenderPageResult 强类型渲染结果
+func (e *NativeEngine) runConcurrentRenderDirect(ctx context.Context, args []any, emit func(any)) (result DirectRenderPageResult) {
 	defer func() {
 		if failure := recover(); failure != nil {
-			result = nativeFailure(fmt.Errorf("%v", failure))
+			if err, ok := failure.(error); ok {
+				result = directRenderFailure(err)
+			} else {
+				result = directRenderFailure(fmt.Errorf("%v", failure))
+			}
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return nativeFailure(err)
+		return directRenderFailure(err)
 	}
 	priority, preview := renderPriority(args)
 	values := make([]platformValue, len(args))
@@ -2935,11 +3055,11 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 		values[i] = platformValueOf(arg)
 	}
 	if len(values) == 0 || values[0].Type() != platformTypeNumber {
-		return nativeFailure(fmt.Errorf("missing page index"))
+		return directRenderFailure(fmt.Errorf("missing page index"))
 	}
 	pageIndex := values[0].Int()
 	if err := e.ensurePageSyncedBeforeSlot(ctx, pageIndex, emit); err != nil {
-		return nativeFailure(err)
+		return directRenderFailure(err)
 	}
 	var current, reused *session
 	var editor *ofdgo.Editor
@@ -2960,7 +3080,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 			var err error
 			releaseSlot, err = e.renderSlots.acquire(ctx, priority)
 			if err != nil {
-				return nativeFailure(err)
+				return directRenderFailure(err)
 			}
 		}
 		if releaseBudget == nil {
@@ -2968,28 +3088,28 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 			var err error
 			releaseBudget, err = e.renderBudget.acquire(ctx, priority, quota)
 			if err != nil {
-				return nativeFailure(err)
+				return directRenderFailure(err)
 			}
 		}
 		if err := e.acquireStateRLock(ctx); err != nil {
-			return nativeFailure(err)
+			return directRenderFailure(err)
 		}
 		if err := ctx.Err(); err != nil {
 			e.stateMu.RUnlock()
-			return nativeFailure(err)
+			return directRenderFailure(err)
 		}
 		if e.closedFlag.Load() {
 			e.stateMu.RUnlock()
-			return nativeFailure(fmt.Errorf("native engine is closed"))
+			return directRenderFailure(fmt.Errorf("native engine is closed"))
 		}
 		if e.currentSession == nil {
 			e.stateMu.RUnlock()
-			return nativeFailure(fmt.Errorf("ofd document is not opened"))
+			return directRenderFailure(fmt.Errorf("ofd document is not opened"))
 		}
 		if e.source != nil {
 			if pageIndex < 0 || pageIndex >= e.source.importer.PageCount() {
 				e.stateMu.RUnlock()
-				return nativeFailure(fmt.Errorf("page index %d out of range", pageIndex))
+				return directRenderFailure(fmt.Errorf("page index %d out of range", pageIndex))
 			}
 			if e.source.retry.Load() || !e.source.importer.PageSynced(e.currentSession.Reader, pageIndex) {
 				pending := e.source
@@ -3000,7 +3120,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 				releaseSlot()
 				releaseSlot = nil
 				if err := e.prepareSourcePairSingleflight(ctx, pending, targetSession, pageIndex, emit); err != nil {
-					return nativeFailure(err)
+					return directRenderFailure(err)
 				}
 				continue
 			}
@@ -3018,7 +3138,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 				releaseSlot()
 				releaseSlot = nil
 				if err := e.syncEditorPreviewPage(ctx, sess, ed, pageIndex, syncTaskID); err != nil {
-					return nativeFailure(err)
+					return directRenderFailure(err)
 				}
 				continue
 			}
@@ -3027,7 +3147,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 			if backend := values[1].String(); backend != "" && backend != e.currentSession.backend {
 				e.stateMu.RUnlock()
 				if err := e.switchRenderBackend(ctx, backend); err != nil {
-					return nativeFailure(err)
+					return directRenderFailure(err)
 				}
 				continue
 			}
@@ -3056,13 +3176,13 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 	var err error
 	worker, err = e.prepareWorker(renderCtx, current, reused, syncGen)
 	if err != nil {
-		return nativeFailure(err)
+		return directRenderFailure(err)
 	}
 	baseBackends := worker.Renderer.Backends()
 	if editor != nil && current.editing {
 		prepOp := &businessEngine{currentSession: worker, currentEditor: editor, ctx: renderCtx}
 		if pageErr := e.prepareRender(prepOp, pageIndex); pageErr != nil {
-			return nativeFailure(pageErr)
+			return directRenderFailure(pageErr)
 		}
 	}
 	operation := &businessEngine{
@@ -3072,35 +3192,26 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 		knownResource:     e.KnownResource,
 		readOnlyResources: e.ReadOnlyResources,
 	}
-	data, err := operation.safeCall(operation.renderPage, values)
+	typed, err := operation.renderPageTyped(values)
 	if err != nil {
-		return nativeFailure(err)
+		return directRenderFailure(err)
 	}
-	result = unwrapRenderPageResult(data, direct)
-	if result["ok"] != true {
-		return result
-	}
-	page := result["data"].(map[string]any)
-	if fontsList, ok := page["fonts"].([]any); ok && len(fontsList) > 0 {
+	if len(typed.Fonts) > 0 {
 		if len(args) <= 4 {
-			for _, value := range fontsList {
-				font := value.(map[string]any)
-				name := font["name"].(string)
-				fontData := worker.svgFontLookup(name)
-				if len(fontData) == 0 && current != nil {
-					fontData = current.svgFontLookup(name)
+			for i := range typed.Fonts {
+				if len(typed.Fonts[i].Data) == 0 {
+					fontData := worker.svgFontLookup(typed.Fonts[i].Name)
+					if len(fontData) == 0 && current != nil {
+						fontData = current.svgFontLookup(typed.Fonts[i].Name)
+					}
+					typed.Fonts[i].Data = fontData
 				}
-				font["data"] = fontData
+				typed.Fonts[i].HasData = true
 			}
 		} else if current != nil {
-			for _, value := range fontsList {
-				font := value.(map[string]any)
-				existing, exists := font["data"]
-				if !exists {
-					continue
-				}
-				if raw, isBytes := existing.([]byte); !isBytes || len(raw) == 0 {
-					font["data"] = current.svgFontLookup(font["name"].(string))
+			for i := range typed.Fonts {
+				if typed.Fonts[i].HasData && len(typed.Fonts[i].Data) == 0 {
+					typed.Fonts[i].Data = current.svgFontLookup(typed.Fonts[i].Name)
 				}
 			}
 		}
@@ -3109,26 +3220,97 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 		skipText := len(values) > 10 && values[10].Type() == platformTypeBoolean && values[10].Bool()
 		switch parseRenderObjectsMode(values, skipText) {
 		case "none":
-			page["objectsDeferred"] = true
+			typed.ObjectsDeferred = true
 		case "lite":
 			objects, objErr := e.renderObjectsLite(operation, editor, pageIndex)
 			if objErr != nil {
-				return nativeFailure(objErr)
+				return directRenderFailure(objErr)
 			}
-			page["objects"] = objects
+			typed.Objects = objects
 		default:
 			objects, textErr := e.renderObjects(operation, editor, pageIndex)
 			if textErr != nil {
-				return nativeFailure(textErr)
+				return directRenderFailure(textErr)
 			}
-			page["objects"] = objects
+			typed.Objects = objects
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nativeFailure(err)
+		return directRenderFailure(err)
 	}
 	retain = reflect.DeepEqual(worker.Renderer.Backends(), baseBackends)
-	return result
+	return typed
+}
+
+// runConcurrentRender 在并行渲染池中无全局写门控阻塞地渲染普通或渐进外部文档页面，未同步页先合并转换再占槽
+// 入参: ctx 取消Context, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
+// 返回: map[string]any 渲染结果
+func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit func(any), direct bool) (result map[string]any) {
+	typed := e.runConcurrentRenderDirect(ctx, args, emit)
+	if !typed.OK {
+		out := map[string]any{"ok": false}
+		if typed.Code != "" {
+			out["code"] = typed.Code
+		}
+		if typed.Error != "" {
+			out["error"] = typed.Error
+		}
+		if typed.ReasonCode != "" {
+			out["reasonCode"] = typed.ReasonCode
+		}
+		if typed.Canceled {
+			out["canceled"] = true
+		}
+		return out
+	}
+	fonts := make([]any, len(typed.Fonts))
+	for i, font := range typed.Fonts {
+		entry := map[string]any{"name": font.Name, "weight": font.Weight, "style": font.Style}
+		if font.HasData {
+			entry["data"] = font.Data
+		}
+		fonts[i] = entry
+	}
+	images := make([]any, len(typed.Images))
+	for i, image := range typed.Images {
+		images[i] = map[string]any{"name": image.Name, "mime": image.MIME, "bytes": image.Bytes}
+	}
+	page := map[string]any{
+		"previewOnly": typed.PreviewOnly,
+		"index":       typed.Index,
+		"number":      typed.Number,
+		"id":          typed.ID,
+		"width":       typed.Width,
+		"height":      typed.Height,
+		"links":       typed.Links,
+		"fonts":       fonts,
+		"images":      images,
+	}
+	if direct {
+		page["svg"] = typed.SVGBytes
+		page["text"] = typed.TextJSON
+		page["annotations"] = typed.AnnotationsJSON
+	} else {
+		page["svg"] = string(typed.SVGBytes)
+		page["text"] = string(typed.TextJSON)
+		page["annotations"] = string(typed.AnnotationsJSON)
+	}
+	if typed.TrustedSVG {
+		page["trustedSvg"] = true
+	}
+	if typed.TextDeferred {
+		page["textDeferred"] = true
+	}
+	if typed.ObjectsDeferred {
+		page["objectsDeferred"] = true
+	}
+	if typed.Objects != nil {
+		page["objects"] = typed.Objects
+	}
+	if typed.HasOpenAction != nil {
+		page["hasOpenAction"] = *typed.HasOpenAction
+	}
+	return map[string]any{"ok": true, "data": page}
 }
 
 // runConcurrentPageText 在无全局写门控阻塞下并发提取单页文字与注解预览几何，未同步页先转换再占槽
@@ -3436,21 +3618,14 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 					e.leaveMutation()
 				}
 			}()
-			if err := e.enterMutation(ctx, false); err != nil {
+			if err := e.enterMutation(ctx, true); err != nil {
 				return nativeFailure(err)
 			}
 			mutating = true
+			if e.closedFlag.Load() || e.currentSession == nil || e.currentEditor == nil {
+				return nativeFailure(context.Canceled)
+			}
 			if !e.syncCompletedEditorSourceFast(ctx) {
-				e.syncSessionState()
-				e.leaveMutation()
-				mutating = false
-				if err := e.enterMutation(ctx, true); err != nil {
-					return nativeFailure(err)
-				}
-				mutating = true
-				if e.closedFlag.Load() || e.currentSession == nil || e.currentEditor == nil {
-					return nativeFailure(context.Canceled)
-				}
 				prevSession := e.currentSession
 				if syncErr := e.syncCompletedEditorSourceReplace(ctx); syncErr != nil {
 					return nativeFailure(syncErr)
@@ -4070,7 +4245,7 @@ func (e *NativeEngine) summaryWithContext(ctx context.Context) (documentInfo, st
 	if err := ctx.Err(); err != nil {
 		return documentInfo{}, "", err
 	}
-	if err := e.enterMutation(ctx, false); err != nil {
+	if err := e.enterMutation(ctx, true); err != nil {
 		return documentInfo{}, "", err
 	}
 	defer e.leaveMutation()
@@ -4716,9 +4891,11 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 		if err != nil {
 			return nativeFailure(err)
 		}
+		e.forkMu.Lock()
 		worker.sourceInput = current.sourceInput
 		worker.sourceFormat = current.sourceFormat
 		worker.editor = current.editor
+		e.forkMu.Unlock()
 	}
 	operation := &businessEngine{
 		runtime:        e.runtime,

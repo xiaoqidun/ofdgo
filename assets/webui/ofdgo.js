@@ -5122,9 +5122,56 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 	}
 }
 
+function normalizePageCapabilities(raw, pageCount = 0) {
+	if (raw && raw.sparseCaps === true) return raw;
+	if (!Array.isArray(raw)) {
+		return { sparseCaps: true, length: pageCount || 0, defaultMask: 0, overrides: new Map() };
+	}
+	const len = raw.length;
+	let defaultMask = len ? (raw[0] | 0) : 0;
+	if (len > 4) {
+		const counts = new Map();
+		const step = Math.max(1, Math.floor(len / 16));
+		let bestCount = 0;
+		for (let i = 0; i < len; i += step) {
+			const mask = raw[i] | 0;
+			const next = (counts.get(mask) || 0) + 1;
+			counts.set(mask, next);
+			if (next > bestCount) {
+				bestCount = next;
+				defaultMask = mask;
+			}
+		}
+	}
+	const overrides = new Map();
+	for (let i = 0; i < len; i++) {
+		const mask = raw[i] | 0;
+		if (mask !== defaultMask) overrides.set(i, mask);
+	}
+	return { sparseCaps: true, length: pageCount || len, defaultMask, overrides };
+}
+
+function getPageCapability(caps, index) {
+	if (!caps) return 0;
+	if (caps.sparseCaps === true) {
+		if (index < 0 || index >= caps.length) return 0;
+		return caps.overrides.has(index) ? caps.overrides.get(index) : caps.defaultMask;
+	}
+	return caps[index] || 0;
+}
+
+function buildEditorInfo(doc) {
+	return {
+		revision: doc.revision,
+		canUndo: doc.canUndo,
+		canRedo: doc.canRedo,
+		pageCapabilities: normalizePageCapabilities(doc.pageCapabilities, doc.pageCount),
+		editWarnings: doc.editWarnings || [],
+	};
+}
+
 function setEditorInfo(doc) {
-	state.editorInfo = { revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
-		pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || [] };
+	state.editorInfo = buildEditorInfo(doc);
 	setDirty(state.encryptionDirty || doc.revision !== state.savedRevision);
 }
 
@@ -5540,8 +5587,7 @@ async function switchDocument(index) {
 					state.savedRevision = doc.revision;
 					state.editorViews.set(doc.revision, { reading: true });
 				}
-				state.editorInfo = {revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
-					pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || []};
+				state.editorInfo = buildEditorInfo(doc);
 				state.dirty = state.encryptionDirty || doc.revision !== state.savedRevision;
 				updateWorkspaceDirty();
 			} else {
@@ -5596,7 +5642,7 @@ function rememberEditorView(before, revision) {
 
 function pageCan(capability, index = state.pageIndex) {
 	const bit = { insert: 1, copy: 2, delete: 4, move: 8, resize: 16 }[capability];
-	return Boolean(state.editorInfo?.pageCapabilities?.[index] & bit);
+	return Boolean(getPageCapability(state.editorInfo?.pageCapabilities, index) & bit);
 }
 
 function cancelEditorEntryPendingReads(tab) {
@@ -5881,21 +5927,17 @@ async function mountVisibleEditObjectsInPlace(tab, openSeq) {
 	}
 	targets.sort((a, b) => Number(b.inViewport) - Number(a.inViewport) || Math.abs(a.pageIdx - targetState.pageIndex) - Math.abs(b.pageIdx - targetState.pageIndex));
 	let needFallback = false;
+	const viewportFetches = [];
 	for (let i = 0; i < targets.length; i++) {
 		if (!isForegroundDocument(tab) || openSeq !== targetState.openSeq || !targetState.editing) return false;
-		const { pageIdx, surface, page, inViewport } = targets[i];
+		const entry = targets[i];
+		const { pageIdx, surface, page, inViewport } = entry;
 		if (Array.isArray(page.objects) && page.hasEditorObjects && page.revision === revision) {
 			mountEditorObjects(pageIdx, page, surface);
 			continue;
 		}
 		if (inViewport) {
-			const ok = await loadPageObjects(tab, page, pageIdx, { priority: pageIdx === targetState.pageIndex ? 0 : 1 });
-			if (!isForegroundDocument(tab) || openSeq !== targetState.openSeq || !targetState.editing) return false;
-			if (ok && surface.isConnected) {
-				mountEditorObjects(pageIdx, page, surface);
-			} else if (!ok) {
-				needFallback = true;
-			}
+			viewportFetches.push(entry);
 		} else if (page.hasObjectIDs) {
 			void loadPageObjects(tab, page, pageIdx, { priority: 3 }).then(ok => {
 				if (ok && isForegroundDocument(tab) && openSeq === targetState.openSeq && targetState.editing && surface.isConnected) {
@@ -5903,6 +5945,19 @@ async function mountVisibleEditObjectsInPlace(tab, openSeq) {
 				}
 			});
 		}
+	}
+	if (viewportFetches.length) {
+		const results = await Promise.all(viewportFetches.map(async ({ pageIdx, surface, page }) => {
+			const ok = await loadPageObjects(tab, page, pageIdx, { priority: pageIdx === targetState.pageIndex ? 0 : 1 });
+			if (!isForegroundDocument(tab) || openSeq !== targetState.openSeq || !targetState.editing) return "aborted";
+			if (ok && surface.isConnected) {
+				mountEditorObjects(pageIdx, page, surface);
+				return "ok";
+			}
+			return ok ? "ok" : "failed";
+		}));
+		if (results.includes("aborted") || !isForegroundDocument(tab) || openSeq !== targetState.openSeq || !targetState.editing) return false;
+		if (results.includes("failed")) needFallback = true;
 	}
 	return !needFallback;
 }
@@ -5913,12 +5968,6 @@ function upgradeVisibleEditPagesInPlace(tab, openSeq) {
 	const viewportSet = new Set([targetState.pageIndex, ...pageView.inViewportPages(targetState)]);
 	const pairIdx = pageView.pairPageIndex(targetState.pageIndex);
 	if (pairIdx >= 0) viewportSet.add(pairIdx);
-	for (const [pageIdx, page] of [...targetState.pageCache]) {
-		if (!page.hasObjectIDs && !viewportSet.has(pageIdx)) {
-			targetState.pageCache.delete(pageIdx);
-			if (targetState.pageWindow?.nodes.has(pageIdx)) pageView.unmountPage(pageIdx);
-		}
-	}
 	const upgradeList = [...viewportSet].sort((a, b) => Number(b === targetState.pageIndex) - Number(a === targetState.pageIndex) || Math.abs(a - targetState.pageIndex) - Math.abs(b - targetState.pageIndex));
 	for (const pageIdx of upgradeList) {
 		const page = targetState.pageCache.get(pageIdx);
@@ -6129,8 +6178,7 @@ async function toggleEditor() {
 		else if (prevRevision !== undefined && prevRevision !== doc.revision && state.savedRevision === doc.revision) state.editorViews.set(doc.revision, { reading: true });
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
 			state.doc = doc;
-			state.editorInfo = {revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
-				pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || []};
+			state.editorInfo = buildEditorInfo(doc);
 			state.dirty = state.encryptionDirty || doc.revision !== state.savedRevision;
 			state.editing = true;
 			if (keepPendingSource) {
@@ -6590,8 +6638,7 @@ async function createDocument(event) {
 			return;
 		}
 		tab.state.editing = true;
-		tab.state.editorInfo = {revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
-			pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || []};
+		tab.state.editorInfo = buildEditorInfo(doc);
 		tab.state.dirty = true;
 		tab.state.doc = doc;
 		tab.opening = null;
@@ -7189,10 +7236,82 @@ function textFontIdentity(font) {
 	return `${textFontSource(font)}:${font.embedded ? font.richKey || font.id?.slice(9) : font.id ?? font.postscriptName}`;
 }
 
-async function groupTextFonts(fonts, tab = documentTab()) {
-	if (!fonts.some(font => font.familyKey)) return fonts.map((_, index) => [index]);
-	const { groups } = await callTabWASM(tab, "ofdgoFontMenu", JSON.stringify({ faces: fonts.map(font => ({ familyKey: font.familyKey, bold: font.bold, italic: font.italic })), sources: fonts.map(textFontSource) }));
+let systemFontGroupCache = { version: -1, catalog: null, groups: null };
+
+function groupFontRangeLocally(fonts, start, end, offset = 0) {
+	const count = end - start;
+	const groups = [];
+	const keys = new Array(count);
+	const styles = new Map();
+	const ambiguous = new Set();
+	for (let i = 0; i < count; i++) {
+		const font = fonts[start + i];
+		const familyKey = font?.familyKey || "";
+		const key = `${familyKey}\0${textFontSource(font)}`;
+		keys[i] = key;
+		if (!familyKey) continue;
+		const styleBit = (font.bold ? 1 : 0) | (font.italic ? 2 : 0);
+		const prevMask = styles.get(key) || 0;
+		if (prevMask & (1 << styleBit)) ambiguous.add(key);
+		styles.set(key, prevMask | (1 << styleBit));
+	}
+	const indexes = new Map();
+	for (let i = 0; i < count; i++) {
+		const font = fonts[start + i];
+		const key = keys[i];
+		const index = offset + i;
+		if (!font?.familyKey || ambiguous.has(key)) {
+			groups.push([index]);
+			continue;
+		}
+		let groupIdx = indexes.get(key);
+		if (groupIdx === undefined) {
+			groupIdx = groups.length;
+			indexes.set(key, groupIdx);
+			groups.push([index]);
+		} else {
+			groups[groupIdx].push(index);
+		}
+	}
 	return groups;
+}
+
+function getCachedSystemFontGroups() {
+	const catalog = fontManager.catalog;
+	const version = fontManager.catalogVersion;
+	if (systemFontGroupCache.version === version && systemFontGroupCache.catalog === catalog && systemFontGroupCache.groups) {
+		return systemFontGroupCache.groups;
+	}
+	const groups = catalog.length ? groupFontRangeLocally(catalog, 0, catalog.length, 0) : [];
+	systemFontGroupCache = { version, catalog, groups };
+	return groups;
+}
+
+async function groupTextFonts(fonts) {
+	if (!fonts.some(font => font.familyKey)) return fonts.map((_, index) => [index]);
+	const catalog = fontManager.catalog;
+	const sysLen = catalog.length;
+	const sysStart = fonts.length - sysLen;
+	if (sysLen > 0 && sysStart >= 0 && fonts[sysStart] === catalog[0] && fonts[fonts.length - 1] === catalog[sysLen - 1]) {
+		let matchesTail = true;
+		for (let i = 0; i < sysStart; i++) {
+			if (textFontSource(fonts[i]) === "system") { matchesTail = false; break; }
+		}
+		if (matchesTail) {
+			const headGroups = sysStart > 0 ? groupFontRangeLocally(fonts, 0, sysStart, 0) : [];
+			const sysGroups = getCachedSystemFontGroups();
+			const combined = new Array(headGroups.length + sysGroups.length);
+			for (let i = 0; i < headGroups.length; i++) combined[i] = headGroups[i];
+			for (let i = 0; i < sysGroups.length; i++) {
+				const src = sysGroups[i];
+				const dst = new Array(src.length);
+				for (let j = 0; j < src.length; j++) dst[j] = src[j] + sysStart;
+				combined[headGroups.length + i] = dst;
+			}
+			return combined;
+		}
+	}
+	return groupFontRangeLocally(fonts, 0, fonts.length, 0);
 }
 
 function sharedTextFont(formats) {
@@ -7926,7 +8045,7 @@ async function prepareTextFaces(tab, runs, font, key, value, rich) {
 			if (!current() || !font || textFontIdentity(choice) === textFontIdentity(font)) throw error;
 		}
 	}
-	const groups = await groupTextFonts(candidates, tab), changes = new Map(), prepared = new Map();
+	const groups = await groupTextFonts(candidates), changes = new Map(), prepared = new Map();
 	for (const run of runs) {
 		const from = { font: run.format.font || "", bold: Boolean(run.format.bold), italic: Boolean(run.format.italic) };
 		const original = choices.get(textFontIdentity(originals.get(from.font) || {}));
@@ -8022,7 +8141,7 @@ async function changeTextFace(font, key, value) {
 			try {
 				const available = source.embedded ? (state.doc?.fonts || []).filter(font => font.embedded || font.status === "matched").map(font => documentFontChoice(font.id)) : fontManager.editorFonts();
 				const fonts = [source, ...available.filter(font => textFontIdentity(font) !== textFontIdentity(source))].filter(font => font.familyKey === source.familyKey && textFontSource(font) === textFontSource(source));
-				const groups = await groupTextFonts(fonts, tab);
+				const groups = await groupTextFonts(fonts);
 				if (!current()) return false;
 				const index = fonts.findIndex(choice => textFontIdentity(choice) === textFontIdentity(source));
 				const faces = (groups.find(group => group.includes(index)) || []).map(index => fonts[index]);
@@ -8221,8 +8340,7 @@ async function insertObject(event) {
 				releaseNative(file);
 			}
 			state.doc = doc;
-			state.editorInfo = {revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
-				pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || []};
+			state.editorInfo = buildEditorInfo(doc);
 			state.dirty = state.encryptionDirty || doc.revision !== state.savedRevision;
 			clearTabPageCaches(state);
 			await refreshDocumentTab(tab);
@@ -8828,8 +8946,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
 			if (!tab.closed && doc.pages) {
 				tab.state.doc = doc;
-				tab.state.editorInfo = {revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
-					pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || []};
+				tab.state.editorInfo = buildEditorInfo(doc);
 				tab.state.dirty = state.encryptionDirty || doc.revision !== state.savedRevision;
 				clearTabPageCaches(tab.state);
 				await refreshDocumentTab(tab);
@@ -14589,8 +14706,7 @@ async function applyEncryption(event) {
 		if (!state.editorInfo || prevRevision === state.savedRevision) state.savedRevision = doc.revision;
 		if (prevRevision !== undefined && prevRevision !== doc.revision && state.savedRevision === doc.revision) state.editorViews.set(doc.revision, { reading: true });
 		state.encryptionDirty = state.savedEncrypted || Boolean(doc.encryption?.encrypted);
-		state.editorInfo = { revision: doc.revision, canUndo: doc.canUndo, canRedo: doc.canRedo,
-			pageCapabilities: doc.pageCapabilities, editWarnings: doc.editWarnings || [] };
+		state.editorInfo = buildEditorInfo(doc);
 		if (!state.editing) state.editorSyncPending = true;
 		state.dirty = state.encryptionDirty || doc.revision !== state.savedRevision;
 		state.doc.encryption = doc.encryption;
@@ -18296,17 +18412,15 @@ function createSparsePages(count, baseWidth, baseHeight, pageIds, pageIdRange, o
 function normalizeDocument(doc) {
 	if (!doc || typeof doc !== "object") return doc;
 	const count = doc.pageCount || 0;
-	if (!doc.defaultPageSize || count <= 0 || doc.pages?.length >= count) return doc;
-	const baseWidth = doc.defaultPageSize.width || 210;
-	const baseHeight = doc.defaultPageSize.height || 297;
-	const pageIds = Array.isArray(doc.pageIds) && doc.pageIds.length > 0 ? doc.pageIds : null;
-	const pageIdRange = doc.pageIdRange && typeof doc.pageIdRange.start === "number" && typeof doc.pageIdRange.step === "number" ? doc.pageIdRange : null;
+	if (Array.isArray(doc.pageCapabilities)) {
+		doc.pageCapabilities = normalizePageCapabilities(doc.pageCapabilities, count);
+	}
 	const overrides = new Map();
 	const idToIndex = new Map();
 	const rawOverrides = doc.pageOverrides;
 	if (Array.isArray(rawOverrides)) {
 		for (const item of rawOverrides) {
-			if (typeof item?.index === "number" && item.index >= 0 && item.index < count) {
+			if (typeof item?.index === "number" && item.index >= 0 && (count <= 0 || item.index < count)) {
 				overrides.set(item.index, item);
 				if (item.id !== undefined) idToIndex.set(referenceIDKey(item.id), item.index);
 			}
@@ -18314,12 +18428,18 @@ function normalizeDocument(doc) {
 	} else if (rawOverrides && typeof rawOverrides === "object") {
 		for (const [key, item] of Object.entries(rawOverrides)) {
 			const idx = Number(key);
-			if (Number.isInteger(idx) && idx >= 0 && idx < count && item && typeof item === "object") {
+			if (Number.isInteger(idx) && idx >= 0 && (count <= 0 || idx < count) && item && typeof item === "object") {
 				overrides.set(idx, item);
 				if (item.id !== undefined) idToIndex.set(referenceIDKey(item.id), idx);
 			}
 		}
 	}
+	doc._pageOverrideMap = overrides;
+	if (!doc.defaultPageSize || count <= 0 || doc.pages?.length >= count) return doc;
+	const baseWidth = doc.defaultPageSize.width || 210;
+	const baseHeight = doc.defaultPageSize.height || 297;
+	const pageIds = Array.isArray(doc.pageIds) && doc.pageIds.length > 0 ? doc.pageIds : null;
+	const pageIdRange = doc.pageIdRange && typeof doc.pageIdRange.start === "number" && typeof doc.pageIdRange.step === "number" ? doc.pageIdRange : null;
 	if (count <= 4096) {
 		const pages = new Array(count);
 		for (let i = 0; i < count; i++) {
@@ -20638,12 +20758,25 @@ async function callTabWASM(tab, name, ...args) {
 
 async function mergeEditorSummary(tab, value, document, editor) {
 	if (value && typeof value === "object") {
-		if (value.defaultPageSize && value.pageCount) normalizeDocument(value);
-		if (value.doc && typeof value.doc === "object" && value.doc.defaultPageSize && value.doc.pageCount) normalizeDocument(value.doc);
+		if (!value.incremental) {
+			if (value.defaultPageSize && value.pageCount) normalizeDocument(value);
+			else if (Array.isArray(value.pageCapabilities)) value.pageCapabilities = normalizePageCapabilities(value.pageCapabilities, value.pageCount);
+		}
+		if (value.doc && typeof value.doc === "object") {
+			if (value.doc.defaultPageSize && value.doc.pageCount) normalizeDocument(value.doc);
+			else if (Array.isArray(value.doc.pageCapabilities)) value.doc.pageCapabilities = normalizePageCapabilities(value.doc.pageCapabilities, value.doc.pageCount);
+		}
 	}
 	if (!value?.incremental) return value;
 	if ((value.baseRevision || 0) !== editor?.revision) return {...value, ...await callTabWASM(tab, "ofdgoEditorInfo"), incremental:false, detailsUnchanged:false, resynchronized:true, changes:{all:true}};
-	const capabilities = editor.pageCapabilities.slice();
+	const baseCaps = normalizePageCapabilities(editor.pageCapabilities, document?.pageCount || 0);
+	const capOverrides = new Map(baseCaps.overrides);
+	const setCap = (idx, mask) => {
+		const normalized = mask | 0;
+		if (normalized === baseCaps.defaultMask) capOverrides.delete(idx);
+		else capOverrides.set(idx, normalized);
+	};
+	const capabilities = { sparseCaps: true, length: baseCaps.length, defaultMask: baseCaps.defaultMask, overrides: capOverrides };
 	const oldSparse = sparsePagesMeta.get(document?.pages);
 	let pages;
 	let result;
@@ -20658,7 +20791,7 @@ async function mergeEditorSummary(tab, value, document, editor) {
 			if (idToIndex.get(oldKey) === idx) idToIndex.delete(oldKey);
 			overrides.set(idx, page);
 			if (page.id !== undefined) idToIndex.set(referenceIDKey(page.id), idx);
-			capabilities[idx] = value.pageCapabilities[position];
+			setCap(idx, value.pageCapabilities[position]);
 		}
 		pages = createSparsePages(oldSparse.count, oldSparse.baseWidth, oldSparse.baseHeight, oldSparse.pageIds, oldSparse.pageIdRange, overrides, idToIndex);
 		result = {
@@ -20666,6 +20799,7 @@ async function mergeEditorSummary(tab, value, document, editor) {
 			pages,
 			defaultPageSize: document.defaultPageSize,
 			pageOverrides: [...overrides.values()],
+			_pageOverrideMap: overrides,
 			pageIds: document.pageIds,
 			pageIdRange: document.pageIdRange,
 			pageCapabilities: capabilities,
@@ -20674,7 +20808,7 @@ async function mergeEditorSummary(tab, value, document, editor) {
 		pages = document.pages.slice();
 		for (const [position, page] of value.pages.entries()) {
 			pages[page.index] = page;
-			capabilities[page.index] = value.pageCapabilities[position];
+			setCap(page.index, value.pageCapabilities[position]);
 		}
 		result = {...value, pages, pageCapabilities:capabilities};
 	}

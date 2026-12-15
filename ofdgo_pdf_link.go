@@ -330,11 +330,13 @@ func (p *pdfImporter) annotations(ctx context.Context, page *pdfgo.Page, strict 
 	}
 	for i, annotation := range annotations {
 		if err := ctx.Err(); err != nil {
+			p.currentAnnotIndex = -1
 			return err
 		}
 		if attached[i] {
 			continue
 		}
+		p.currentAnnotIndex = i
 		var markup *pdfgo.ThreeDMarkup
 		if len(markups) != 0 {
 			markup = markups[i]
@@ -349,10 +351,12 @@ func (p *pdfImporter) annotations(ctx context.Context, page *pdfgo.Page, strict 
 			p.preparedAnnotations = p.preparedAnnotations[:savedPreparedLen]
 			p.report.TextObjects, p.report.PathObjects, p.report.ImageObjects, p.report.Links = savedText, savedPath, savedImage, savedLinks
 			if err := p.recoverAnnotationObject(ctx, "Annotation", annotation.Dictionary, err); err != nil {
+				p.currentAnnotIndex = -1
 				return err
 			}
 		}
 	}
+	p.currentAnnotIndex = -1
 	return nil
 }
 

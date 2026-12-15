@@ -157,12 +157,15 @@ type ConversionPool struct {
 	memory  int64
 }
 
-// convertPageTask 保存单页并发渲染结果与同步信号
+// convertPageTask 保存单页并发渲染结果与可选预压缩输出
 type convertPageTask struct {
-	index int
-	buf   bytes.Buffer
-	err   error
-	done  chan struct{}
+	pos     int
+	index   int
+	buf     bytes.Buffer
+	compBuf bytes.Buffer
+	rawSize uint64
+	crc     uint32
+	err     error
 }
 
 // convertReader 将取消Context传递到随机读取

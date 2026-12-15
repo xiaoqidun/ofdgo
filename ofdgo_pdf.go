@@ -162,18 +162,27 @@ type pdfPageUndoLog struct {
 
 // pdfPageCommitTx 保存单页提交前的轻量回滚快照与增量回滚日志
 type pdfPageCommitTx struct {
-	savedPage        PageContent
-	savedSource      *editorSource
-	savedOwnedReader *Reader
-	savedOwnedOwner  *Editor
-	savedOwnedTx     *EditorChanges
-	savedOrigins     map[string]*editorObjectOrigin
-	savedUsedRefs    bool
-	savedReport      ImportReport
-	savedWarnings    pdfWarningState
-	hadBodyCounts    bool
-	savedStructure   pdfStructureSnapshot
-	undo             pdfPageUndoLog
+	savedPage          PageContent
+	savedSource        *editorSource
+	savedOwnedReader   *Reader
+	savedOwnedOwner    *Editor
+	savedOwnedTx       *EditorChanges
+	savedOrigins       map[string]*editorObjectOrigin
+	savedUsedRefs      bool
+	savedReport        ImportReport
+	savedWarnings      pdfWarningState
+	hadBodyCounts      bool
+	savedStructure     pdfStructureSnapshot
+	savedPendingAnnots int
+	savedPendingAux    int
+	undo               pdfPageUndoLog
+}
+
+// pdfPendingPageAnnotation 暂存批量转换期间单页已准备好的注解XML与逻辑结构绑定
+type pdfPendingPageAnnotation struct {
+	editorIdx int
+	data      []byte
+	bindings  []pdfStructureObjectBinding
 }
 
 // pdfImportConfig 配置PDF内部按需选页下推与一次性导入行为
@@ -262,6 +271,13 @@ type pdfImporter struct {
 	movieBounds             map[*Movie]Box
 	renditions              *pdfRenditionImport
 	maskClips               map[*pdfgo.SoftMask]pdfgo.Path
+	maskClipFailed          map[*pdfgo.SoftMask]error
+	compositePool           *pdfCompositePool
+	localBuf                *pdfCompositeLocalBuf
+	nodeArena               *pdfNodeArena
+	inParallelTiles         *atomic.Int32
+	activePageWorkers       *atomic.Int32
+	textItemsScratch        []pdfTextGlyphItem
 	pageBox                 pdfgo.Rectangle
 	pageWidth               float64
 	pageHeight              float64
@@ -285,6 +301,13 @@ type pdfImporter struct {
 	annotationData          []byte
 	collectAnnotations      bool
 	preparedAnnotations     []pdfPreparedAnnotation
+	preRenderedWidgets      map[int]pdfPreRenderedWidget
+	preRenderChainValid     bool
+	currentAnnotIndex       int
+	batchAnnotations        bool
+	pendingAnnotations      []pdfPendingPageAnnotation
+	pendingAuxiliary        *[][]byte
+	committedAnnotObjects   map[string]map[string]bool
 	resolveFile             pdfgo.FileResolver
 	resolveReference        codecpdf.ReferenceSourceResolver
 	references              *codecpdf.ReferenceCache
@@ -373,6 +396,7 @@ type pdfPageWorkResult struct {
 	report              ImportReport
 	annotationsHandled  bool
 	preparedAnnotations []pdfPreparedAnnotation
+	preRenderedWidgets  map[int]pdfPreRenderedWidget
 	warnings            []pdfWarningEntry
 	needsSerial         bool
 	err                 error
@@ -456,7 +480,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
-	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache()}
+	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache(), compositePool: &pdfCompositePool{}, localBuf: &pdfCompositeLocalBuf{}, nodeArena: acquirePDFNodeArena(), inParallelTiles: &atomic.Int32{}}
 	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
@@ -1282,6 +1306,7 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.pageHeight = height
 	p.objects = nil
 	p.maskClips = make(map[*pdfgo.SoftMask]pdfgo.Path)
+	p.maskClipFailed = nil
 	p.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
 	p.compositeCache = nil
 	p.compositeNodes = nil
@@ -1303,6 +1328,9 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.annotationBindings = nil
 	p.collectAnnotations = false
 	p.preparedAnnotations = nil
+	p.preRenderedWidgets = nil
+	p.preRenderChainValid = false
+	p.currentAnnotIndex = -1
 	p.movieBounds = nil
 }
 
@@ -1315,6 +1343,9 @@ func (p *pdfImporter) clearPageState() {
 	p.annotationBindings = nil
 	p.collectAnnotations = false
 	p.preparedAnnotations = nil
+	p.preRenderedWidgets = nil
+	p.preRenderChainValid = false
+	p.currentAnnotIndex = -1
 	p.compositeCache = nil
 	p.compositeNodes = nil
 	p.compositeSpace = nil
@@ -1324,6 +1355,7 @@ func (p *pdfImporter) clearPageState() {
 	p.transferModel = ""
 	p.transferBackdrop = false
 	p.maskClips = nil
+	p.maskClipFailed = nil
 	p.patternCells = nil
 	p.patternOrigins = nil
 	p.clipTexts = nil
@@ -1333,6 +1365,9 @@ func (p *pdfImporter) clearPageState() {
 	p.neighborFormRefs = nil
 	p.pageSeenForms = nil
 	p.imageScaleBoost = 0
+	if p.nodeArena != nil {
+		p.nodeArena.reset()
+	}
 }
 
 // hasReferenceDocuments 判断当前导入器是否可能存在来自非主文档的引用对象
@@ -1898,7 +1933,10 @@ func (p *pdfImporter) canParallelAnnotations(ctx context.Context, annotations []
 		default:
 			return false
 		}
-		if annot.Dictionary["AA"] != nil || annot.Dictionary["A"] != nil || annot.Dictionary["OC"] != nil {
+		if annot.Dictionary["AA"] != nil || annot.Dictionary["OC"] != nil {
+			return false
+		}
+		if annot.Subtype != "Widget" && annot.Dictionary["A"] != nil {
 			return false
 		}
 		if annot.Subtype == "Widget" {
@@ -1906,7 +1944,7 @@ func (p *pdfImporter) canParallelAnnotations(ctx context.Context, annotations []
 				return false
 			}
 			field, err := p.reader.ReadField(annot)
-			if err != nil || field["AA"] != nil || field["A"] != nil || field["OC"] != nil {
+			if err != nil || field["AA"] != nil || field["OC"] != nil {
 				return false
 			}
 		}
@@ -2145,6 +2183,15 @@ func (p *pdfImport) convertPages(ctx context.Context, pages []int) error {
 	importer := p.importer
 	runCtx := importer.runtime.context(ctx)
 	importer.ctx = runCtx
+	prevBatch := importer.batchAnnotations
+	importer.batchAnnotations = true
+	if importer.pendingAuxiliary == nil {
+		var aux [][]byte
+		importer.pendingAuxiliary = &aux
+	}
+	defer func() {
+		importer.batchAnnotations = prevBatch
+	}()
 	workers := 1
 	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil {
 		workers = min(len(pending), conversionWorkers(runCtx))
@@ -2155,7 +2202,7 @@ func (p *pdfImport) convertPages(ctx context.Context, pages []int) error {
 				return err
 			}
 		}
-		return nil
+		return importer.flushPendingAnnotations(runCtx)
 	}
 	if err := p.finishPagesParallel(runCtx, pending, pending, nil, workers); err != nil {
 		if !isPDFImportCanceled(ctx, err) {
@@ -2163,7 +2210,7 @@ func (p *pdfImport) convertPages(ctx context.Context, pages []int) error {
 		}
 		return err
 	}
-	return nil
+	return importer.flushPendingAnnotations(runCtx)
 }
 
 // SetEncryption 设置转换文档的输出加密方式，不改变PDF读取凭据
@@ -2239,7 +2286,7 @@ func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
 	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
 	}
-	if err := importer.commitAnnotations(); err != nil {
+	if err := importer.stageOrCommitAnnotations(); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
 	}
 	beforeCommitText := importer.report.TextObjects
@@ -2283,6 +2330,9 @@ func (p *pdfImport) Reader(ctx context.Context, index int) (*Reader, error) {
 			return nil, err
 		}
 	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return nil, err
+	}
 	if p.live == nil {
 		skeleton, err := p.importer.editor.skeletonReader(ctx)
 		if err != nil {
@@ -2323,6 +2373,9 @@ func (p *pdfImport) SyncReader(ctx context.Context, target *Reader, index int) e
 		if err := p.ConvertPage(ctx, index); err != nil {
 			return err
 		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return err
 	}
 	if p.targetSync == nil || p.targetSync.reader != target {
 		next := &pdfLiveReader{}
@@ -2372,6 +2425,9 @@ func (p *pdfImport) SyncReaderPages(ctx context.Context, target *Reader, pages [
 		if err := p.convertPages(ctx, valid); err != nil {
 			return err
 		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return err
 	}
 	if p.targetSync == nil || p.targetSync.reader != target {
 		next := &pdfLiveReader{}
@@ -2499,6 +2555,12 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 		}
 		return nil, ImportReport{}, err
 	}
+	if err := p.importer.flushPendingAnnotations(p.importer.ctx); err != nil {
+		if !isPDFImportCanceled(ctx, err) {
+			p.err = err
+		}
+		return nil, ImportReport{}, err
+	}
 	importer := p.importer
 	editor := importer.editor
 	if p.oneShot {
@@ -2517,6 +2579,14 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 		}
 		p.docID = editor.Info.DocID
 		p.finished = true
+		importer.compositePool.reset()
+		importer.compositePool = nil
+		importer.localBuf.release()
+		importer.localBuf = nil
+		releasePDFNodeArena(importer.nodeArena)
+		importer.nodeArena = nil
+		importer.inParallelTiles = nil
+		importer.textItemsScratch = nil
 		importer.editor = nil
 		return editor, importer.report, nil
 	}
@@ -2611,6 +2681,8 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	if importer.sharedImages != nil {
 		importer.sharedImages.clear()
 	}
+	importer.compositePool.reset()
+	importer.compositePool = nil
 	importer.editor = nil
 	return editor, importer.report, nil
 }
@@ -2660,6 +2732,14 @@ func (p *pdfImport) Close() error {
 	if p.importer.sharedImages != nil {
 		p.importer.sharedImages.clear()
 	}
+	p.importer.compositePool.reset()
+	p.importer.compositePool = nil
+	p.importer.localBuf.release()
+	p.importer.localBuf = nil
+	releasePDFNodeArena(p.importer.nodeArena)
+	p.importer.nodeArena = nil
+	p.importer.inParallelTiles = nil
+	p.importer.textItemsScratch = nil
 	if !p.finished && !p.transferred && p.importer.editor != nil {
 		_ = p.importer.editor.Close()
 	}
@@ -2700,6 +2780,15 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 	importer := p.importer
 	importer.ctx = importer.runtime.context(ctx)
 	ctx = importer.ctx
+	prevBatch := importer.batchAnnotations
+	importer.batchAnnotations = true
+	if importer.pendingAuxiliary == nil {
+		var aux [][]byte
+		importer.pendingAuxiliary = &aux
+	}
+	defer func() {
+		importer.batchAnnotations = prevBatch
+	}()
 	if len(pending) >= 2 && importer.formRefCounts == nil {
 		formCounts, imageCounts := importer.scanResourceRefCounts(ctx)
 		if err := ctx.Err(); err != nil {
@@ -2772,7 +2861,7 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 			return err
 		}
 	}
-	return nil
+	return importer.flushPendingAnnotations(ctx)
 }
 
 // finishPagesParallel 启动有界工作Goroutine池并发执行代表页主体转换，主Goroutine按页序确定性归并资源与注释
@@ -2822,6 +2911,15 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 	}
 	imgWorkers := max(1, conversionWorkers(workCtx)/max(1, workers))
 	poolWorkers := p.workerPool.acquire(p, workCtx, workers, imgWorkers, sharedImages, sharedFonts, sharedThreeD)
+	var activePages atomic.Int32
+	for _, w := range poolWorkers {
+		w.importer.activePageWorkers = &activePages
+	}
+	defer func() {
+		for _, w := range poolWorkers {
+			w.importer.activePageWorkers = nil
+		}
+	}()
 	window := min(len(leaders), workers*2)
 	jobs := make(chan int, window)
 	results := make(chan pdfPageWorkResult, window)
@@ -2831,7 +2929,7 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 		wg.Add(1)
 		go func(w *pdfPageWorker) {
 			defer wg.Done()
-			p.runPageWorker(workCtx, w, jobs, results, structurePrepared, lazyTree, pageMarked)
+			p.runPageWorker(workCtx, w, jobs, results, &activePages, structurePrepared, lazyTree, pageMarked)
 		}(worker)
 	}
 	readyResults := make(map[int]pdfPageWorkResult)
@@ -2935,260 +3033,283 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 }
 
 // runPageWorker 在可复用的独立阅读器与编辑器上下文中并发执行单页PDF正文图元与独立外观注解转换
-// 入参: ctx 工作上下文, worker 复用的工作协程状态, jobs 页码任务Channel, results 结果Channel, structurePrepared 结构树是否已完成全树预检, lazyTree 惰性结构树根, pageMarked 结构树标记索引
-func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jobs <-chan int, results chan<- pdfPageWorkResult, structurePrepared bool, lazyTree *pdfgo.StructureTree, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
-	mainImporter := p.importer
+// 入参: ctx 工作上下文, worker 复用的工作协程状态, jobs 页码任务Channel, results 结果Channel, activePages 在途并发页计数, structurePrepared 结构树是否已完成全树预检, lazyTree 惰性结构树根, pageMarked 结构树标记索引
+func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jobs <-chan int, results chan<- pdfPageWorkResult, activePages *atomic.Int32, structurePrepared bool, lazyTree *pdfgo.StructureTree, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
 	workerReader := worker.reader
 	workerEditor := worker.editor
 	workerImporter := worker.importer
 	slot := worker.slot
 	for pageIndex := range jobs {
-		res := pdfPageWorkResult{pageIndex: pageIndex, workerSlot: slot}
-		if err := ctx.Err(); err != nil {
-			res.err = err
-			results <- res
-			continue
-		}
-		if workerEditor.source != nil || worker.serialOnly {
-			res.needsSerial = true
-			results <- res
-			continue
-		}
-		mainPage := mainImporter.pageOrder[pageIndex]
-		page := workerReader.BindPage(mainPage)
-		workerImporter.beginPage(ctx, pageIndex, page)
-		workerImporter.report = ImportReport{}
-		workerImporter.resetWarnings()
-		workerImporter.halftoneWarnings = make(map[*pdfgo.Halftone]bool)
-		workerImporter.halftoneWarningMessages = make(map[string]bool)
-		if mainImporter.structureBindings != nil {
-			var wb *pdfStructureBindings
-			if structurePrepared {
-				wb = &pdfStructureBindings{prepared: map[*pdfgo.Reader]bool{workerReader: true}}
-				if list := pageMarked[mainPage.Reference]; len(list) != 0 {
-					wb.marked = make(map[pdfStructureContent]bool, len(list))
-					for _, key := range list {
-						key.reader = workerReader
-						wb.marked[key] = true
-					}
-				}
-			} else {
-				wb = &pdfStructureBindings{
-					lazyChecked: map[*pdfgo.Reader]bool{workerReader: true},
-					lazyTrees:   map[*pdfgo.Reader]*pdfgo.StructureTree{workerReader: lazyTree},
+		activePages.Add(1)
+		res := p.runSinglePageWorkerJob(ctx, worker, workerReader, workerEditor, workerImporter, slot, pageIndex, structurePrepared, lazyTree, pageMarked)
+		activePages.Add(-1)
+		results <- res
+	}
+}
+
+// runSinglePageWorkerJob 在独立工作上下文执行单页PDF正文与注解预处理并返回结果
+// 入参: ctx 工作上下文, worker 工作槽, workerReader 独立PDF阅读器, workerEditor 独立编辑器, workerImporter 独立导入器, slot 槽位号, pageIndex 页索引, structurePrepared 结构树是否全树预检, lazyTree 惰性结构树根, pageMarked 结构树标记索引
+// 返回: pdfPageWorkResult 单页转换产出
+func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageWorker, workerReader *pdfgo.Reader, workerEditor *Editor, workerImporter *pdfImporter, slot, pageIndex int, structurePrepared bool, lazyTree *pdfgo.StructureTree, pageMarked map[pdfgo.Reference][]pdfStructureContent) pdfPageWorkResult {
+	mainImporter := p.importer
+	res := pdfPageWorkResult{pageIndex: pageIndex, workerSlot: slot}
+	if err := ctx.Err(); err != nil {
+		res.err = err
+		return res
+	}
+	if workerEditor.source != nil || worker.serialOnly {
+		res.needsSerial = true
+		return res
+	}
+	mainPage := mainImporter.pageOrder[pageIndex]
+	page := workerReader.BindPage(mainPage)
+	workerImporter.beginPage(ctx, pageIndex, page)
+	workerImporter.report = ImportReport{}
+	workerImporter.resetWarnings()
+	workerImporter.halftoneWarnings = make(map[*pdfgo.Halftone]bool)
+	workerImporter.halftoneWarningMessages = make(map[string]bool)
+	if mainImporter.structureBindings != nil {
+		var wb *pdfStructureBindings
+		if structurePrepared {
+			wb = &pdfStructureBindings{prepared: map[*pdfgo.Reader]bool{workerReader: true}}
+			if list := pageMarked[mainPage.Reference]; len(list) != 0 {
+				wb.marked = make(map[pdfStructureContent]bool, len(list))
+				for _, key := range list {
+					key.reader = workerReader
+					wb.marked[key] = true
 				}
 			}
-			workerImporter.structureBindings = wb
 		} else {
-			workerImporter.structureBindings = nil
+			wb = &pdfStructureBindings{
+				lazyChecked: map[*pdfgo.Reader]bool{workerReader: true},
+				lazyTrees:   map[*pdfgo.Reader]*pdfgo.StructureTree{workerReader: lazyTree},
+			}
 		}
-		resStart := len(workerEditor.resources)
-		if err := workerImporter.compositePage(nil, func(visitor pdfgo.Visitor) error {
-			return workerReader.WalkPage(ctx, page, visitor)
-		}); err != nil {
-			if len(workerEditor.resources) > resStart || workerEditor.source != nil {
+		workerImporter.structureBindings = wb
+	} else {
+		workerImporter.structureBindings = nil
+	}
+	resStart := len(workerEditor.resources)
+	if err := workerImporter.compositePage(nil, func(visitor pdfgo.Visitor) error {
+		return workerReader.WalkPage(ctx, page, visitor)
+	}); err != nil {
+		if len(workerEditor.resources) > resStart || workerEditor.source != nil {
+			worker.dirty.Store(true)
+		}
+		workerImporter.clearPageState()
+		res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+		return res
+	}
+	if workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
+		if workerImporter.references != nil {
+			workerImporter.references.Close()
+			workerImporter.references = nil
+		}
+		workerImporter.usedReferences = false
+		if workerEditor.source != nil || len(workerEditor.resources) > resStart {
+			worker.serialOnly = true
+			worker.dirty.Store(true)
+		}
+		workerImporter.clearPageState()
+		res.needsSerial = true
+		return res
+	}
+	var objects []GraphicObject
+	var bindings []pdfStructureBinding
+	if workerImporter.objects.len() != 0 {
+		var err error
+		objects, err = workerImporter.objects.data(ctx)
+		if err != nil {
+			if len(workerEditor.resources) > resStart {
 				worker.dirty.Store(true)
 			}
 			workerImporter.clearPageState()
 			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-			results <- res
-			continue
+			return res
 		}
-		if workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
-			if workerImporter.references != nil {
-				workerImporter.references.Close()
-				workerImporter.references = nil
-			}
-			workerImporter.usedReferences = false
-			if workerEditor.source != nil || len(workerEditor.resources) > resStart {
-				worker.serialOnly = true
+		var mergedText int
+		objects, mergedText, err = workerImporter.mergeAdjacentTextObjects(objects)
+		if err != nil {
+			if len(workerEditor.resources) > resStart {
 				worker.dirty.Store(true)
 			}
 			workerImporter.clearPageState()
-			res.needsSerial = true
-			results <- res
-			continue
+			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+			return res
 		}
-		var objects []GraphicObject
-		var bindings []pdfStructureBinding
-		if workerImporter.objects.len() != 0 {
-			var err error
-			objects, err = workerImporter.objects.data(ctx)
-			if err != nil {
-				if len(workerEditor.resources) > resStart {
-					worker.dirty.Store(true)
-				}
-				workerImporter.clearPageState()
-				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-				results <- res
-				continue
+		workerImporter.report.TextObjects -= mergedText
+		objects, err = workerImporter.sharedClipObjects(objects)
+		if err != nil {
+			if len(workerEditor.resources) > resStart {
+				worker.dirty.Store(true)
 			}
-			var mergedText int
-			objects, mergedText, err = workerImporter.mergeAdjacentTextObjects(objects)
-			if err != nil {
-				if len(workerEditor.resources) > resStart {
-					worker.dirty.Store(true)
-				}
-				workerImporter.clearPageState()
-				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-				results <- res
-				continue
-			}
-			workerImporter.report.TextObjects -= mergedText
-			objects, err = workerImporter.sharedClipObjects(objects)
-			if err != nil {
-				if len(workerEditor.resources) > resStart {
-					worker.dirty.Store(true)
-				}
-				workerImporter.clearPageState()
-				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-				results <- res
-				continue
-			}
-			if workerImporter.structureBindings != nil {
-				bindings, err = workerImporter.objects.structureBindings(ctx)
-				if err != nil {
-					if len(workerEditor.resources) > resStart {
-						worker.dirty.Store(true)
-					}
-					workerImporter.clearPageState()
-					res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-					results <- res
-					continue
-				}
-			}
-		}
-		bodyReport := workerImporter.report
-		bodyTransferBackdrop := workerImporter.transferBackdrop
-		annotationsHandled := false
-		var preparedAnnots []pdfPreparedAnnotation
-		annots, annotListErr := workerImporter.pageAnnotations(ctx, page)
-		if annotListErr == nil && workerEditor.source == nil {
-			if len(annots) == 0 {
-				annotationsHandled = true
-			} else if workerImporter.canParallelAnnotations(ctx, annots, p.options.Strict) {
-				workerImporter.compositeBackdropLoaded = true
-				workerImporter.collectAnnotations = true
-				workerImporter.preparedAnnotations = nil
-				annotErr := workerImporter.annotations(ctx, page, p.options.Strict)
-				workerImporter.collectAnnotations = false
-				if annotErr != nil || workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
-					if workerImporter.references != nil {
-						workerImporter.references.Close()
-						workerImporter.references = nil
-					}
-					workerImporter.usedReferences = false
-					workerImporter.preparedAnnotations = nil
-					if workerEditor.source != nil || len(workerEditor.resources) > resStart {
-						worker.serialOnly = true
-						worker.dirty.Store(true)
-					}
-					workerImporter.clearPageState()
-					if annotErr != nil && ctx.Err() != nil {
-						res.err = annotErr
-						results <- res
-						continue
-					}
-					res.needsSerial = true
-					results <- res
-					continue
-				}
-				annotationsHandled = true
-				preparedAnnots = workerImporter.preparedAnnotations
-				workerImporter.preparedAnnotations = nil
-			}
-		} else if workerEditor.source != nil {
-			worker.serialOnly = true
-			worker.dirty.Store(true)
 			workerImporter.clearPageState()
-			res.needsSerial = true
-			results <- res
-			continue
+			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+			return res
 		}
-		var observed []*pdfgo.ContentSequence
 		if workerImporter.structureBindings != nil {
-			observed = workerImporter.structureBindings.contents
-			rebindSequences(observed, workerReader, mainImporter.reader, page, mainPage)
-			for _, binding := range bindings {
+			bindings, err = workerImporter.objects.structureBindings(ctx)
+			if err != nil {
+				if len(workerEditor.resources) > resStart {
+					worker.dirty.Store(true)
+				}
+				workerImporter.clearPageState()
+				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+				return res
+			}
+		}
+	}
+	bodyReport := workerImporter.report
+	bodyTransferBackdrop := workerImporter.transferBackdrop
+	annotationsHandled := false
+	var preparedAnnots []pdfPreparedAnnotation
+	var preRenderedWidgets map[int]pdfPreRenderedWidget
+	annots, annotListErr := workerImporter.pageAnnotations(ctx, page)
+	if annotListErr == nil && workerEditor.source == nil {
+		if len(annots) == 0 {
+			annotationsHandled = true
+		} else if workerImporter.canParallelAnnotations(ctx, annots, p.options.Strict) {
+			workerImporter.compositeBackdropLoaded = true
+			workerImporter.collectAnnotations = true
+			workerImporter.preparedAnnotations = nil
+			annotErr := workerImporter.annotations(ctx, page, p.options.Strict)
+			workerImporter.collectAnnotations = false
+			if annotErr != nil || workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
+				if workerImporter.references != nil {
+					workerImporter.references.Close()
+					workerImporter.references = nil
+				}
+				workerImporter.usedReferences = false
+				workerImporter.preparedAnnotations = nil
+				if workerEditor.source != nil || len(workerEditor.resources) > resStart {
+					worker.serialOnly = true
+					worker.dirty.Store(true)
+				}
+				workerImporter.clearPageState()
+				if annotErr != nil && ctx.Err() != nil {
+					res.err = annotErr
+					return res
+				}
+				res.needsSerial = true
+				return res
+			}
+			annotationsHandled = true
+			preparedAnnots = workerImporter.preparedAnnotations
+			workerImporter.preparedAnnotations = nil
+		} else if !p.options.Strict {
+			var tainted bool
+			preRenderedWidgets, tainted = workerImporter.preRenderPageWidgets(ctx, page, annots)
+			if tainted || workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
+				if workerImporter.references != nil {
+					workerImporter.references.Close()
+					workerImporter.references = nil
+				}
+				workerImporter.usedReferences = false
+				if workerEditor.source != nil || len(workerEditor.resources) > resStart {
+					worker.serialOnly = true
+					worker.dirty.Store(true)
+				}
+				workerImporter.clearPageState()
+				res.needsSerial = true
+				return res
+			}
+		}
+	} else if workerEditor.source != nil {
+		worker.serialOnly = true
+		worker.dirty.Store(true)
+		workerImporter.clearPageState()
+		res.needsSerial = true
+		return res
+	}
+	var observed []*pdfgo.ContentSequence
+	if workerImporter.structureBindings != nil {
+		observed = workerImporter.structureBindings.contents
+		rebindSequences(observed, workerReader, mainImporter.reader, page, mainPage)
+		for _, binding := range bindings {
+			rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
+		}
+		for i := range preparedAnnots {
+			for _, binding := range preparedAnnots[i].contentBindings {
 				rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
 			}
-			for i := range preparedAnnots {
-				for _, binding := range preparedAnnots[i].contentBindings {
-					rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
-				}
+		}
+		for _, pw := range preRenderedWidgets {
+			for _, binding := range pw.contentBindings {
+				rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
 			}
 		}
-		if len(workerEditor.resources) > resStart {
-			added := slices.Clone(workerEditor.resources[resStart:])
-			res.addedResources = added
-			for i := range added {
-				item := added[i]
-				if item.font != nil {
-					if parsed := workerEditor.fonts[item.font.ID]; parsed != nil {
-						if res.addedFonts == nil {
-							res.addedFonts = make(map[string]*FontResource)
-						}
-						res.addedFonts[item.font.ID] = parsed
-					}
-					if metrics, ok := workerEditor.fontMetrics[item.font.ID]; ok {
-						if res.addedMetrics == nil {
-							res.addedMetrics = make(map[string]FontMetrics)
-						}
-						res.addedMetrics[item.font.ID] = metrics
-					}
-					if item.font.FontFile != "" && len(item.data) != 0 {
-						if res.addedFontHashes == nil {
-							res.addedFontHashes = make(map[string][32]byte)
-						}
-						res.addedFontHashes[item.font.ID] = sha256.Sum256(item.data)
-					}
-				}
-				if item.image != nil {
-					checksum, ok := workerImporter.workerImageChecksums[item.image.ID]
-					if !ok {
-						checksum = sha256.Sum256(item.data)
-					}
-					if res.addedImages == nil {
-						res.addedImages = make(map[string]pdfPreparedImageMeta)
-					}
-					res.addedImages[item.image.ID] = pdfPreparedImageMeta{
-						size:     workerEditor.images[item.image.ID],
-						format:   strings.ToLower(item.image.Format),
-						checksum: checksum,
-					}
-					if len(workerEditor.optimizedImages) != 0 {
-						if opt, ok := workerEditor.optimizedImages[checksum]; ok {
-							if res.optimizedImages == nil {
-								res.optimizedImages = make(map[[32]byte]CompressionOptions)
-							}
-							res.optimizedImages[checksum] = opt
-						}
-					}
-				}
-				if item.composite != "" && workerImporter.formRecords != nil {
-					if rec, ok := workerImporter.formRecords[item.composite]; ok {
-						if res.addedForms == nil {
-							res.addedForms = make(map[string]pdfFormRecord)
-						}
-						res.addedForms[item.composite] = rec
-					}
-				}
-			}
-		}
-		res.objects = objects
-		res.bindings = bindings
-		res.observed = observed
-		res.compositeSpace = workerImporter.compositeSpace
-		res.transferModel = workerImporter.transferModel
-		res.transferBackdrop = bodyTransferBackdrop
-		res.bodyReport = bodyReport
-		res.report = workerImporter.report
-		res.annotationsHandled = annotationsHandled
-		res.preparedAnnotations = preparedAnnots
-		res.warnings = workerImporter.warningEntries()
-		workerImporter.clearPageState()
-		results <- res
 	}
+	if len(workerEditor.resources) > resStart {
+		added := slices.Clone(workerEditor.resources[resStart:])
+		res.addedResources = added
+		for i := range added {
+			item := added[i]
+			if item.font != nil {
+				if parsed := workerEditor.fonts[item.font.ID]; parsed != nil {
+					if res.addedFonts == nil {
+						res.addedFonts = make(map[string]*FontResource)
+					}
+					res.addedFonts[item.font.ID] = parsed
+				}
+				if metrics, ok := workerEditor.fontMetrics[item.font.ID]; ok {
+					if res.addedMetrics == nil {
+						res.addedMetrics = make(map[string]FontMetrics)
+					}
+					res.addedMetrics[item.font.ID] = metrics
+				}
+				if item.font.FontFile != "" && len(item.data) != 0 {
+					if res.addedFontHashes == nil {
+						res.addedFontHashes = make(map[string][32]byte)
+					}
+					res.addedFontHashes[item.font.ID] = sha256.Sum256(item.data)
+				}
+			}
+			if item.image != nil {
+				checksum, ok := workerImporter.workerImageChecksums[item.image.ID]
+				if !ok {
+					checksum = sha256.Sum256(item.data)
+				}
+				if res.addedImages == nil {
+					res.addedImages = make(map[string]pdfPreparedImageMeta)
+				}
+				res.addedImages[item.image.ID] = pdfPreparedImageMeta{
+					size:     workerEditor.images[item.image.ID],
+					format:   strings.ToLower(item.image.Format),
+					checksum: checksum,
+				}
+				if len(workerEditor.optimizedImages) != 0 {
+					if opt, ok := workerEditor.optimizedImages[checksum]; ok {
+						if res.optimizedImages == nil {
+							res.optimizedImages = make(map[[32]byte]CompressionOptions)
+						}
+						res.optimizedImages[checksum] = opt
+					}
+				}
+			}
+			if item.composite != "" && workerImporter.formRecords != nil {
+				if rec, ok := workerImporter.formRecords[item.composite]; ok {
+					if res.addedForms == nil {
+						res.addedForms = make(map[string]pdfFormRecord)
+					}
+					res.addedForms[item.composite] = rec
+				}
+			}
+		}
+	}
+	res.objects = objects
+	res.bindings = bindings
+	res.observed = observed
+	res.compositeSpace = workerImporter.compositeSpace
+	res.transferModel = workerImporter.transferModel
+	res.transferBackdrop = bodyTransferBackdrop
+	res.bodyReport = bodyReport
+	res.report = workerImporter.report
+	res.annotationsHandled = annotationsHandled
+	res.preparedAnnotations = preparedAnnots
+	res.preRenderedWidgets = preRenderedWidgets
+	res.warnings = workerImporter.warningEntries()
+	workerImporter.clearPageState()
+	return res
 }
 
 // commitParallelPageResult 在主Goroutine按页序确定性注册增量资源、重映射对象标识并提交页面与注解
@@ -3332,11 +3453,26 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			importer.annotationData = append(importer.annotationData, bytes.TrimPrefix(data, []byte(xml.Header))...)
 		}
 	} else {
-		if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
+		if len(res.preRenderedWidgets) != 0 {
+			for idx, pw := range res.preRenderedWidgets {
+				if len(pw.objects) != 0 {
+					remapGraphicObjects(pw.objects, idMap)
+					res.preRenderedWidgets[idx] = pw
+				}
+			}
+			importer.preRenderedWidgets = res.preRenderedWidgets
+			importer.preRenderChainValid = true
+			importer.currentAnnotIndex = -1
+		}
+		err := importer.annotations(ctx, page, p.options.Strict)
+		importer.preRenderedWidgets = nil
+		importer.preRenderChainValid = false
+		importer.currentAnnotIndex = -1
+		if err != nil {
 			return fmt.Errorf("import PDF page %d: %w", index+1, err)
 		}
 	}
-	if err := importer.commitAnnotations(); err != nil {
+	if err := importer.stageOrCommitAnnotations(); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
 	}
 	if importer.pageBodyCounts == nil {
@@ -3460,7 +3596,7 @@ func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int)
 	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
 	}
-	if err := importer.commitAnnotations(); err != nil {
+	if err := importer.stageOrCommitAnnotations(); err != nil {
 		return fmt.Errorf("import PDF page %d: %w", index+1, err)
 	}
 	if counts, ok := importer.pageBodyCounts[leader]; ok {
@@ -4387,9 +4523,19 @@ func (w *pdfPageWorker) close() {
 	if w == nil {
 		return
 	}
-	if w.importer != nil && w.importer.references != nil {
-		w.importer.references.Close()
-		w.importer.references = nil
+	if w.importer != nil {
+		if w.importer.references != nil {
+			w.importer.references.Close()
+			w.importer.references = nil
+		}
+		w.importer.compositePool = nil
+		w.importer.localBuf.release()
+		w.importer.localBuf = nil
+		releasePDFNodeArena(w.importer.nodeArena)
+		w.importer.nodeArena = nil
+		w.importer.inParallelTiles = nil
+		w.importer.activePageWorkers = nil
+		w.importer.textItemsScratch = nil
 	}
 	if w.reader != nil {
 		_ = w.reader.Close()
@@ -4440,6 +4586,10 @@ func (pool *pdfPageWorkerPool) newWorker(p *pdfImport, ctx context.Context, slot
 		sharedImages:         sharedImages,
 		sharedFonts:          sharedFonts,
 		sharedThreeD:         sharedThreeD,
+		compositePool:        mainImporter.ensureCompositePool(),
+		localBuf:             &pdfCompositeLocalBuf{},
+		nodeArena:            acquirePDFNodeArena(),
+		inParallelTiles:      &atomic.Int32{},
 		formRefCounts:        mainImporter.formRefCounts,
 		recordForms:          true,
 		formRecords:          make(map[string]pdfFormRecord),
@@ -4519,15 +4669,17 @@ func (p *pdfImport) beginPageCommit(index int, trackBodyCounts bool) *pdfPageCom
 		savedPage = cloneEditorData(importer.editor.pages[editorIdx])
 	}
 	tx := &pdfPageCommitTx{
-		savedPage:        savedPage,
-		savedSource:      importer.editor.source,
-		savedOwnedReader: importer.editor.ownedReader,
-		savedOwnedOwner:  importer.editor.ownedOwner,
-		savedOwnedTx:     importer.editor.ownedTx,
-		savedUsedRefs:    importer.usedReferences,
-		savedReport:      importer.report,
-		savedWarnings:    importer.saveWarningState(),
-		savedStructure:   importer.structureBindings.snapshot(),
+		savedPage:          savedPage,
+		savedSource:        importer.editor.source,
+		savedOwnedReader:   importer.editor.ownedReader,
+		savedOwnedOwner:    importer.editor.ownedOwner,
+		savedOwnedTx:       importer.editor.ownedTx,
+		savedUsedRefs:      importer.usedReferences,
+		savedReport:        importer.report,
+		savedWarnings:      importer.saveWarningState(),
+		savedStructure:     importer.structureBindings.snapshot(),
+		savedPendingAnnots: len(importer.pendingAnnotations),
+		savedPendingAux:    importer.pendingAuxiliaryLen(),
 		undo: pdfPageUndoLog{
 			destHad:       importer.editor.pdfDestinations != nil,
 			renditionsHad: importer.renditions != nil,
@@ -4573,6 +4725,14 @@ func (p *pdfImport) finishPageCommit(ctx context.Context, index int, tx *pdfPage
 		importer.editor.ownedTx = tx.savedOwnedTx
 		importer.editor.previewPages = nil
 		importer.rollbackPageUndo(&tx.undo)
+		if tx.savedPendingAnnots <= len(importer.pendingAnnotations) {
+			clear(importer.pendingAnnotations[tx.savedPendingAnnots:])
+			importer.pendingAnnotations = importer.pendingAnnotations[:tx.savedPendingAnnots]
+		}
+		if importer.pendingAuxiliary != nil && tx.savedPendingAux <= len(*importer.pendingAuxiliary) {
+			clear((*importer.pendingAuxiliary)[tx.savedPendingAux:])
+			*importer.pendingAuxiliary = (*importer.pendingAuxiliary)[:tx.savedPendingAux]
+		}
 		importer.usedReferences = tx.savedUsedRefs
 		importer.clearPageState()
 		importer.report = tx.savedReport
@@ -4611,6 +4771,9 @@ func (p *pdfImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, 
 		if err := p.convertPages(ctx, readyPages); err != nil {
 			return nil, err
 		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return nil, err
 	}
 	editor := p.importer.editor
 	sourceByID := make(map[string]int, len(p.importer.pageOrder))
@@ -4777,6 +4940,9 @@ func (p *pdfImport) completePending(ctx context.Context, mutated bool) error {
 			return err
 		}
 	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return err
+	}
 	if !mutated {
 		p.importer.ctx = p.importer.runtime.context(ctx)
 		if err := p.importer.documentStructures(p.importer.ctx); err != nil {
@@ -4923,4 +5089,132 @@ func (p *pdfImporter) recordUndoRenditionMedia(screen pdfgo.Reference) {
 	if p.undoLog != nil {
 		p.undoLog.renditionMedia = append(p.undoLog.renditionMedia, screen)
 	}
+}
+
+// stageOrCommitAnnotations 在批量转换期间暂存单页注解数据，单页即时转换则立即提交
+// 返回: error 注解提交或取消错误
+func (p *pdfImporter) stageOrCommitAnnotations() error {
+	if !p.batchAnnotations {
+		return p.commitAnnotations()
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if len(p.annotationData) == 0 {
+		return nil
+	}
+	targetIdx := p.targetEditorPage()
+	if targetIdx < 0 {
+		p.annotationData, p.annotationBindings = nil, nil
+		return nil
+	}
+	p.pendingAnnotations = append(p.pendingAnnotations, pdfPendingPageAnnotation{
+		editorIdx: targetIdx,
+		data:      bytes.Clone(p.annotationData),
+		bindings:  slices.Clone(p.annotationBindings),
+	})
+	p.annotationData, p.annotationBindings = nil, nil
+	return nil
+}
+
+// pendingAuxiliaryLen 返回当前批量暂存的PDF辅助标引数量
+// 返回: int 暂存条目数
+func (p *pdfImporter) pendingAuxiliaryLen() int {
+	if p == nil || p.pendingAuxiliary == nil {
+		return 0
+	}
+	return len(*p.pendingAuxiliary)
+}
+
+// recordCommittedAnnotObjects 登记已成功提交到编辑器的页级注解图元标识，供逻辑结构快速校验
+// 入参: pageID OFD页面标识, ids 注解图元标识列表
+func (p *pdfImporter) recordCommittedAnnotObjects(pageID string, ids []string) {
+	if p == nil || len(ids) == 0 {
+		return
+	}
+	pageKey := editorResourceID(pageID)
+	if pageKey == "" {
+		return
+	}
+	if p.committedAnnotObjects == nil {
+		p.committedAnnotObjects = make(map[string]map[string]bool)
+	}
+	set := p.committedAnnotObjects[pageKey]
+	if set == nil {
+		set = make(map[string]bool, len(ids))
+		p.committedAnnotObjects[pageKey] = set
+	}
+	for _, id := range ids {
+		if objKey := editorResourceID(id); objKey != "" {
+			set[objKey] = true
+		}
+	}
+}
+
+// flushPendingAnnotations 将批量暂存的辅助标引及各页注解数据一次性提交至编辑器并登记全部结构绑定
+// 入参: ctx 取消Context
+// 返回: error 注解提交或取消错误
+func (p *pdfImporter) flushPendingAnnotations(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	if p.pendingAuxiliary != nil && len(*p.pendingAuxiliary) != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		items := *p.pendingAuxiliary
+		if err := p.editor.addAuxiliaryStructureXMLBatch(ctx, CustomTag{TypeID: pdfAuxiliaryTagType, NameSpace: pdfStructureNamespace}, items); err != nil {
+			return err
+		}
+		clear(items)
+		*p.pendingAuxiliary = nil
+	}
+	if len(p.pendingAnnotations) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	indexes := make([]int, 0, len(p.pendingAnnotations))
+	datas := make([][]byte, 0, len(p.pendingAnnotations))
+	posByPage := make(map[int]int, len(p.pendingAnnotations))
+	for _, item := range p.pendingAnnotations {
+		if item.editorIdx < 0 || item.editorIdx >= len(p.editor.pages) || len(item.data) == 0 {
+			continue
+		}
+		if pos, ok := posByPage[item.editorIdx]; ok {
+			datas[pos] = append(datas[pos], item.data...)
+			continue
+		}
+		posByPage[item.editorIdx] = len(indexes)
+		indexes = append(indexes, item.editorIdx)
+		datas = append(datas, item.data)
+	}
+	if len(indexes) > 0 {
+		if err := p.editor.appendPageAnnotations(ctx, indexes, datas, true); err != nil {
+			return err
+		}
+	}
+	for _, item := range p.pendingAnnotations {
+		if item.editorIdx < 0 || item.editorIdx >= len(p.editor.pages) {
+			continue
+		}
+		pageID := p.editor.pages[item.editorIdx].ID
+		for _, binding := range item.bindings {
+			p.recordCommittedAnnotObjects(pageID, binding.ids)
+			if binding.source.object != (pdfgo.Reference{}) {
+				if p.structureBindings.objects == nil {
+					p.structureBindings.objects = make(map[pdfStructureObject][]StructureReference)
+				}
+				p.structureBindings.objects[binding.source] = append(p.structureBindings.objects[binding.source], StructureReference{PageID: pageID, ObjectIDs: binding.ids})
+			}
+			for _, content := range binding.content {
+				ref := p.structureBindings.reference(pageID, content.sequence)
+				ref.ObjectIDs = append(ref.ObjectIDs, binding.ids[content.start:content.end]...)
+			}
+		}
+	}
+	clear(p.pendingAnnotations)
+	p.pendingAnnotations = nil
+	return nil
 }

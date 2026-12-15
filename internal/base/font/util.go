@@ -16,6 +16,7 @@ package font
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -123,57 +124,67 @@ func ExtractCollectionFontAt(reader io.ReaderAt, size int64, index int) ([]byte,
 // 入参: reader 随机读取流, size 文件总字节数, index 零起始字体索引
 // 返回: []sfntTableRecord 表目录记录列表, bool 是否包含CFF轮廓表, error 读取、格式或索引错误
 func readFaceDirectoryAt(reader io.ReaderAt, size int64, index int) ([]sfntTableRecord, bool, error) {
+	records, _, hasCFF, err := readFaceDirectoryRawAt(reader, size, index)
+	return records, hasCFF, err
+}
+
+// readFaceDirectoryRawAt 通过io.ReaderAt解析单字体或TTC集合指定字面的表目录记录及原始头与目录字节
+// 入参: reader 随机读取流, size 文件总字节数, index 零起始字体索引
+// 返回: []sfntTableRecord 表目录记录列表, []byte 原始SFNT头与表目录字节, bool 是否包含CFF轮廓表, error 读取、格式或索引错误
+func readFaceDirectoryRawAt(reader io.ReaderAt, size int64, index int) ([]sfntTableRecord, []byte, bool, error) {
 	if reader == nil || size < 12 {
-		return nil, false, fmt.Errorf("invalid font header")
+		return nil, nil, false, fmt.Errorf("invalid font header")
 	}
 	fileSize := uint64(size)
 	var header [12]byte
 	if err := readAtFull(reader, header[:], 0); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	var faceOffset uint64
 	switch string(header[:4]) {
 	case "\x00\x01\x00\x00", "OTTO", "true":
 		if index != 0 {
-			return nil, false, fmt.Errorf("invalid font index %d", index)
+			return nil, nil, false, fmt.Errorf("invalid font index %d", index)
 		}
 	case "ttcf":
 		version := binary.BigEndian.Uint32(header[4:])
 		count := uint64(binary.BigEndian.Uint32(header[8:]))
 		if (version != 0x00010000 && version != 0x00020000) || count == 0 || count > (fileSize-12)/4 || count > maxFaceCount {
-			return nil, false, fmt.Errorf("invalid font collection header")
+			return nil, nil, false, fmt.Errorf("invalid font collection header")
 		}
 		if index < 0 || uint64(index) >= count {
-			return nil, false, fmt.Errorf("invalid font index %d", index)
+			return nil, nil, false, fmt.Errorf("invalid font index %d", index)
 		}
 		var offBuf [4]byte
 		if err := readAtFull(reader, offBuf[:], 12+int64(index)*4); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		faceOffset = uint64(binary.BigEndian.Uint32(offBuf[:]))
 		if faceOffset > fileSize-12 {
-			return nil, false, fmt.Errorf("invalid font offset")
+			return nil, nil, false, fmt.Errorf("invalid font offset")
 		}
 	default:
-		return nil, false, fmt.Errorf("invalid OpenType header")
+		return nil, nil, false, fmt.Errorf("invalid OpenType header")
 	}
 	sfntHeader := header
 	if faceOffset != 0 {
 		if err := readAtFull(reader, sfntHeader[:], int64(faceOffset)); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 	}
 	if string(sfntHeader[:4]) != "\x00\x01\x00\x00" && string(sfntHeader[:4]) != "OTTO" && string(sfntHeader[:4]) != "true" {
-		return nil, false, fmt.Errorf("invalid OpenType header")
+		return nil, nil, false, fmt.Errorf("invalid OpenType header")
 	}
 	tableCount := uint64(binary.BigEndian.Uint16(sfntHeader[4:]))
 	dirOffset := faceOffset + 12
 	if tableCount == 0 || tableCount > (fileSize-dirOffset)/16 || tableCount > math.MaxUint16/16 {
-		return nil, false, fmt.Errorf("invalid font table directory")
+		return nil, nil, false, fmt.Errorf("invalid font table directory")
 	}
-	directory := make([]byte, tableCount*16)
+	rawDir := make([]byte, 12+tableCount*16)
+	copy(rawDir[:12], sfntHeader[:])
+	directory := rawDir[12:]
 	if err := readAtFull(reader, directory, int64(dirOffset)); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	records := make([]sfntTableRecord, 0, tableCount)
 	seen := make(map[string]bool, tableCount)
@@ -184,10 +195,10 @@ func readFaceDirectoryAt(reader io.ReaderAt, size int64, index int) ([]sfntTable
 		start := uint64(binary.BigEndian.Uint32(entry[8:]))
 		length := uint64(binary.BigEndian.Uint32(entry[12:]))
 		if start > fileSize || length > fileSize-start {
-			return nil, false, fmt.Errorf("invalid %s font table range", tag)
+			return nil, nil, false, fmt.Errorf("invalid %s font table range", tag)
 		}
 		if seen[tag] {
-			return nil, false, fmt.Errorf("duplicate %s font table", tag)
+			return nil, nil, false, fmt.Errorf("duplicate %s font table", tag)
 		}
 		seen[tag] = true
 		if tag == "CFF " || tag == "CFF2" {
@@ -195,7 +206,29 @@ func readFaceDirectoryAt(reader io.ReaderAt, size int64, index int) ([]sfntTable
 		}
 		records = append(records, sfntTableRecord{tag: tag, start: start, length: length})
 	}
-	return records, hasCFF, nil
+	return records, rawDir, hasCFF, nil
+}
+
+// faceDirectoryFingerprint 计算基于规范路径、文件大小、修改时间、字面索引与原始表目录字节的域分离SHA-256指纹
+// 入参: cleanPath 规范文件路径, size 文件大小, modTimeNano 修改时间纳秒, faceIndex 集合字面索引, rawDir 原始表目录字节
+// 返回: [32]byte 域分离指纹摘要
+func faceDirectoryFingerprint(cleanPath string, size, modTimeNano int64, faceIndex int, rawDir []byte) [32]byte {
+	h := sha256.New()
+	var meta [40]byte
+	copy(meta[:16], "ofdgo-sfntdirv1\x00")
+	binary.BigEndian.PutUint64(meta[16:24], uint64(size))
+	binary.BigEndian.PutUint64(meta[24:32], uint64(modTimeNano))
+	binary.BigEndian.PutUint32(meta[32:36], uint32(faceIndex))
+	binary.BigEndian.PutUint32(meta[36:40], uint32(len(cleanPath)))
+	_, _ = h.Write(meta[:])
+	_, _ = io.WriteString(h, cleanPath)
+	var dirLen [4]byte
+	binary.BigEndian.PutUint32(dirLen[:], uint32(len(rawDir)))
+	_, _ = h.Write(dirLen[:])
+	_, _ = h.Write(rawDir)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 // FileTables 读取单字体或集合指定项的表目录，不复制表数据

@@ -126,14 +126,24 @@ func (c *textGlyphTransformCursor) lookup(pos int) (textGlyphTransformEntry, boo
 	return textGlyphTransformEntry{}, false
 }
 
-// glyphs 使用线性游标将文本字符与CGTransform展开为绘制字形列表
-// 入参: runes 文本字符, codeOffset 文本编码偏移
+// glyphsInto 复用目标缓冲切片使用线性游标将文本字符与CGTransform展开为绘制字形列表
+// 入参: dst 复用目标切片, runes 文本字符, codeOffset 文本编码偏移
 // 返回: []textGlyph 绘制字形列表
-func (c *textGlyphTransformCursor) glyphs(runes []rune, codeOffset int) []textGlyph {
+func (c *textGlyphTransformCursor) glyphsInto(dst []textGlyph, runes []rune, codeOffset int) []textGlyph {
 	if c == nil || len(c.entries) == 0 {
-		return textRuneGlyphs(runes)
+		if cap(dst) < len(runes) {
+			return textRuneGlyphs(runes)
+		}
+		dst = dst[:len(runes)]
+		for i, r := range runes {
+			dst[i] = textGlyph{Text: string(r), GlyphID: -1}
+		}
+		return dst
 	}
-	glyphs := make([]textGlyph, 0, len(runes))
+	glyphs := dst[:0]
+	if cap(glyphs) < len(runes) {
+		glyphs = make([]textGlyph, 0, len(runes))
+	}
 	for i := 0; i < len(runes); {
 		if entry, ok := c.lookup(codeOffset + i); ok && i+entry.CodeCount <= len(runes) {
 			glyphs = append(glyphs, entry.Glyphs...)
@@ -144,6 +154,37 @@ func (c *textGlyphTransformCursor) glyphs(runes []rune, codeOffset int) []textGl
 		i++
 	}
 	return glyphs
+}
+
+// spans 使用线性游标将绘制字形映射到原文字符区间，零map查找
+// 入参: runes 原文字符, codeOffset 文本编码偏移
+// 返回: [][2]int 每个字形对应的字符起止位置
+func (c *textGlyphTransformCursor) spans(runes []rune, codeOffset int) [][2]int {
+	spans := make([][2]int, 0, len(runes))
+	if c == nil || len(c.entries) == 0 {
+		for i := range runes {
+			spans = append(spans, [2]int{i, i + 1})
+		}
+		return spans
+	}
+	for i := 0; i < len(runes); {
+		if entry, ok := c.lookup(codeOffset + i); ok && i+entry.CodeCount <= len(runes) {
+			if entry.CodeCount == len(entry.Glyphs) {
+				for k := range entry.Glyphs {
+					spans = append(spans, [2]int{i + k, i + k + 1})
+				}
+			} else {
+				for range entry.Glyphs {
+					spans = append(spans, [2]int{i, i + entry.CodeCount})
+				}
+			}
+			i += entry.CodeCount
+			continue
+		}
+		spans = append(spans, [2]int{i, i + 1})
+		i++
+	}
+	return spans
 }
 
 // parseHex4Code 解析4位十六进制ASCII字符为uint16
@@ -750,12 +791,26 @@ func appendParsedTextGlyphs(dst []textGlyph, prepared *PreparedFont, glyphs stri
 // 入参: fontID 字体ID, text 文本对象
 // 返回: textGlyphTransformCursor 线性游标
 func (r *Renderer) textObjectGlyphTransformCursor(fontID string, text TextObject) textGlyphTransformCursor {
+	cursor, _, _ := r.textObjectGlyphTransformCursorInto(fontID, text, nil, nil)
+	return cursor
+}
+
+// textObjectGlyphTransformCursorInto 复用调用方缓冲构建基于线性游标的有序字形变换表，零map分配
+// 入参: fontID 字体ID, text 文本对象, entriesBuf 复用变换项缓冲, poolBuf 复用字形缓冲
+// 返回: textGlyphTransformCursor 线性游标, []textGlyphTransformEntry 复用变换项切片, []textGlyph 复用字形切片
+func (r *Renderer) textObjectGlyphTransformCursorInto(fontID string, text TextObject, entriesBuf []textGlyphTransformEntry, poolBuf []textGlyph) (textGlyphTransformCursor, []textGlyphTransformEntry, []textGlyph) {
 	if fontID == "" || len(text.CGTransform) == 0 {
-		return textGlyphTransformCursor{}
+		return textGlyphTransformCursor{}, entriesBuf[:0], poolBuf[:0]
 	}
 	prepared := r.preparedFontForID(fontID)
-	entries := make([]textGlyphTransformEntry, 0, len(text.CGTransform))
-	pool := make([]textGlyph, 0, len(text.CGTransform)*2)
+	entries := entriesBuf[:0]
+	if cap(entries) < len(text.CGTransform) {
+		entries = make([]textGlyphTransformEntry, 0, len(text.CGTransform))
+	}
+	pool := poolBuf[:0]
+	if cap(pool) < len(text.CGTransform)*2 {
+		pool = make([]textGlyph, 0, len(text.CGTransform)*2)
+	}
 	sorted := true
 	hasDup := false
 	for _, transform := range text.CGTransform {
@@ -784,7 +839,7 @@ func (r *Renderer) textObjectGlyphTransformCursor(fontID string, text TextObject
 		})
 	}
 	if len(entries) == 0 {
-		return textGlyphTransformCursor{}
+		return textGlyphTransformCursor{}, entries[:0], pool[:0]
 	}
 	if !sorted {
 		slices.SortStableFunc(entries, func(a, b textGlyphTransformEntry) int {
@@ -803,7 +858,7 @@ func (r *Renderer) textObjectGlyphTransformCursor(fontID string, text TextObject
 		}
 		entries = out
 	}
-	return textGlyphTransformCursor{entries: entries}
+	return textGlyphTransformCursor{entries: entries}, entries, pool
 }
 
 // textObjectGlyphTransforms 获取文本对象的字形变换

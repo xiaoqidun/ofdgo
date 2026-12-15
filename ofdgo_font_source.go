@@ -165,6 +165,13 @@ type fontSourceResolved struct {
 	face   FontFace
 }
 
+// fontSourceLazyResolved 保存默认后端表级懒加载解析后的外部字体度量、指纹与字面信息
+type fontSourceLazyResolved struct {
+	metrics *sfntFontMetrics
+	digest  [32]byte
+	face    FontFace
+}
+
 // fontFaceResolveError 标记已打开字体在解析字面信息时的错误，用于区分候选回退与直接失败
 type fontFaceResolveError struct {
 	err error
@@ -194,13 +201,17 @@ type embeddedFontData struct {
 
 // fontSourceCache 保存字体候选及独立字体数据，按字节预算淘汰，不包含绘图库对象
 type fontSourceCache struct {
-	shared       *sharedFontSourceIndex
-	data         *renderCache[fontSourceKey, fontSourceData]
-	collections  *renderCache[fontSourceKey, []byte]
-	resolved     *renderCache[fontSourceKey, fontSourceResolved]
-	embedded     *renderCache[embeddedFontKey, embeddedFontData]
-	fallback     ResolvedFont
-	fallbackRead bool
+	shared           *sharedFontSourceIndex
+	data             *renderCache[fontSourceKey, fontSourceData]
+	collections      *renderCache[fontSourceKey, []byte]
+	resolved         *renderCache[fontSourceKey, fontSourceResolved]
+	lazyResolved     *renderCache[fontSourceKey, fontSourceLazyResolved]
+	embedded         *renderCache[embeddedFontKey, embeddedFontData]
+	fallback         ResolvedFont
+	fallbackRead     bool
+	lazyFallback     ResolvedFont
+	lazyFallbackRead bool
+	preparedLazy     map[string]*PreparedFont
 }
 
 // Standard14FontMetrics 按字体名称与款式返回PDF标准14字体的轻量内置度量，免触盘查询字宽与行高
@@ -301,11 +312,12 @@ func newSharedFontSourceIndex() *sharedFontSourceIndex {
 // 返回: *fontSourceCache 字体来源缓存
 func newFontSourceCache(runtime *Runtime) *fontSourceCache {
 	return &fontSourceCache{
-		shared:      newSharedFontSourceIndex(),
-		data:        newRenderCache[fontSourceKey, fontSourceData](runtime, 64<<20),
-		collections: newRenderCache[fontSourceKey, []byte](runtime, 64<<20),
-		resolved:    newRenderCache[fontSourceKey, fontSourceResolved](runtime, 64<<20),
-		embedded:    newRenderCache[embeddedFontKey, embeddedFontData](runtime, 64<<20),
+		shared:       newSharedFontSourceIndex(),
+		data:         newRenderCache[fontSourceKey, fontSourceData](runtime, 64<<20),
+		collections:  newRenderCache[fontSourceKey, []byte](runtime, 64<<20),
+		resolved:     newRenderCache[fontSourceKey, fontSourceResolved](runtime, 64<<20),
+		lazyResolved: newRenderCache[fontSourceKey, fontSourceLazyResolved](runtime, 64<<20),
+		embedded:     newRenderCache[embeddedFontKey, embeddedFontData](runtime, 64<<20),
 	}
 }
 
@@ -672,9 +684,19 @@ func (r *Renderer) readFontSourceKeyWithDigest(key fontSourceKey) ([]byte, [32]b
 	}
 	loaded, err := r.fontSourcesCache.data.load(ctx, key, func() (fontSourceData, int, error) {
 		var procKey processFontKey
+		var dirDigest [32]byte
 		useProcCache := false
+		hasDirDigest := false
 		if key.kind == fontSourceFile {
-			if info, statErr := os.Stat(key.name); statErr == nil && info.Mode().IsRegular() {
+			if fp, fileSize, modTime, fpErr := basefont.FileFaceFingerprint(key.name, key.face); fpErr == nil {
+				procKey = processFontKey{path: filepath.Clean(key.name), size: fileSize, modTime: modTime, face: key.face}
+				dirDigest = fp
+				useProcCache = true
+				hasDirDigest = true
+				if cached, digest, ok := getProcessFontCache(procKey); ok {
+					return fontSourceData{data: cached, digest: digest}, len(cached) + 256, nil
+				}
+			} else if info, statErr := os.Stat(key.name); statErr == nil && info.Mode().IsRegular() {
 				procKey = processFontKey{path: filepath.Clean(key.name), size: info.Size(), modTime: info.ModTime().UnixNano(), face: key.face}
 				useProcCache = true
 				if cached, digest, ok := getProcessFontCache(procKey); ok {
@@ -721,15 +743,24 @@ func (r *Renderer) readFontSourceKeyWithDigest(key fontSourceKey) ([]byte, [32]b
 		if readErr == nil && bytes.HasPrefix(data, []byte("ttcf")) {
 			data, readErr = extractCollectionFontCached(data, key.face)
 		}
+		symbolChanged := false
 		if readErr == nil {
+			orig := data
 			data, _, readErr = basefont.SymbolProgram(ctx, data, "")
+			if readErr == nil && (len(data) != len(orig) || (len(orig) > 0 && &data[0] != &orig[0])) {
+				symbolChanged = true
+			}
 		}
 		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
 			return fontSourceData{}, 0, readErr
 		}
 		var digest [32]byte
 		if readErr == nil && len(data) > 0 {
-			digest = sha256.Sum256(data)
+			if hasDirDigest && !symbolChanged {
+				digest = dirDigest
+			} else {
+				digest = sha256.Sum256(data)
+			}
 			if useProcCache {
 				putProcessFontCache(procKey, data, digest)
 			}
@@ -850,6 +881,13 @@ func (r *Renderer) fontSourceMatch(backend FontBackend, fontID string, definitio
 // 入参: backend 字体后端, id 字体ID, exact 是否禁止无关回退
 // 返回: ResolvedFont 字体及来源, error 解析错误
 func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool) (ResolvedFont, error) {
+	return r.resolveFontSourceMode(backend, id, exact, false)
+}
+
+// resolveFontSourceMode 按公共匹配规则读取字体，lazy启用时磁盘系统字体走表级按需读取且不物化整字体字节
+// 入参: backend 字体后端, id 字体ID, exact 是否禁止无关回退, lazy 是否启用磁盘系统字体表级懒加载
+// 返回: ResolvedFont 字体及来源, error 解析错误
+func (r *Renderer) resolveFontSourceMode(backend FontBackend, id string, exact, lazy bool) (ResolvedFont, error) {
 	ctx := r.pageContext
 	if ctx == nil {
 		ctx = r.outputContext()
@@ -899,6 +937,37 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 			key, ok := fontSourceCacheKey(source, definition)
 			if !ok {
 				continue
+			}
+			if lazy && key.kind == fontSourceFile && r.fontSourcesCache != nil && r.fontSourcesCache.lazyResolved != nil {
+				lazyEntry, err := r.fontSourcesCache.lazyResolved.load(ctx, key, func() (fontSourceLazyResolved, int, error) {
+					sfnt, digest, openErr := basefont.OpenSFNTFileLazy(ctx, key.name, key.face)
+					if openErr != nil {
+						return fontSourceLazyResolved{}, 0, openErr
+					}
+					metrics := newLazySFNTFontMetrics(sfnt, digest)
+					face, faceErr := metrics.resolvedFace()
+					if faceErr != nil {
+						return fontSourceLazyResolved{}, 0, fontFaceResolveError{err: faceErr}
+					}
+					cost := sfnt.MemoryCost() + 512
+					if r.fontMetrics != nil {
+						r.fontMetrics.put(digest, metrics, cost)
+					}
+					return fontSourceLazyResolved{metrics: metrics, digest: digest, face: face}, cost, nil
+				})
+				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return ResolvedFont{}, err
+					}
+					var faceErr fontFaceResolveError
+					if errors.As(err, &faceErr) {
+						return ResolvedFont{}, faceErr.err
+					}
+					continue
+				}
+				face := lazyEntry.face
+				face.Index = source.face
+				return ResolvedFont{Source: source.name, Face: &face, Exact: source.exact, digest: lazyEntry.digest, lazyMetrics: lazyEntry.metrics}, nil
 			}
 			resolved, err := r.fontSourcesCache.resolved.load(ctx, key, func() (fontSourceResolved, int, error) {
 				data, digest, err := r.readFontSourceKeyWithDigest(key)
@@ -958,6 +1027,47 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 	if exact {
 		return ResolvedFont{}, fmt.Errorf("font %q is unavailable", id)
 	}
+	if lazy && isBuiltinSFNTBackend(backend) {
+		if !r.fontSourcesCache.lazyFallbackRead {
+			if err := ctx.Err(); err != nil {
+				return ResolvedFont{}, err
+			}
+			var loaded ResolvedFont
+			if basefont.CanLoadSystemFonts() {
+				for _, name := range basefont.DefaultSystemNames() {
+					if err := ctx.Err(); err != nil {
+						return ResolvedFont{}, err
+					}
+					key, ok := fontSourceCacheKey(fontSource{kind: fontSourceSystem, name: name}, &Font{})
+					if !ok || key.kind != fontSourceFile {
+						continue
+					}
+					sfnt, digest, openErr := basefont.OpenSFNTFileLazy(ctx, key.name, key.face)
+					if openErr != nil {
+						if errors.Is(openErr, context.Canceled) || errors.Is(openErr, context.DeadlineExceeded) {
+							return ResolvedFont{}, openErr
+						}
+						if err := ctx.Err(); err != nil {
+							return ResolvedFont{}, err
+						}
+						continue
+					}
+					metrics := newLazySFNTFontMetrics(sfnt, digest)
+					if r.fontMetrics != nil {
+						r.fontMetrics.put(digest, metrics, sfnt.MemoryCost()+512)
+					}
+					loaded = ResolvedFont{digest: digest, lazyMetrics: metrics}
+					break
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return ResolvedFont{}, err
+			}
+			r.fontSourcesCache.lazyFallback = loaded
+			r.fontSourcesCache.lazyFallbackRead = true
+		}
+		return r.fontSourcesCache.lazyFallback, nil
+	}
 	if !r.fontSourcesCache.fallbackRead {
 		r.fontSourcesCache.fallbackRead = true
 		if basefont.CanLoadSystemFonts() {
@@ -1016,18 +1126,24 @@ func (r *Renderer) fontSources(fontID string, font *Font) []fontSource {
 	sortFontSources(sources)
 	systemStart := len(sources)
 	if basefont.CanLoadSystemFonts() {
+		hasExactSystem := false
 		for _, match := range basefont.MatchSystemFonts(names, bold, italic) {
+			if match.Rank == basefont.MatchExact {
+				hasExactSystem = true
+			}
 			sources = appendFontSource(sources, seen, fontSource{kind: fontSourceFile, name: match.Name, face: match.Face, exact: match.Rank == basefont.MatchExact, priority: min(match.Priority, 0)})
 		}
-		for _, name := range basefont.SystemNames(names...) {
-			source := fontSource{kind: fontSourceSystem, name: name, exact: true}
-			for i, requested := range names {
-				if basefont.NormalizeName(name) == basefont.NormalizeName(requested) {
-					source.priority = (i - len(names)) * 2
-					break
+		if !hasExactSystem {
+			for _, name := range basefont.SystemNames(names...) {
+				source := fontSource{kind: fontSourceSystem, name: name, exact: true}
+				for i, requested := range names {
+					if basefont.NormalizeName(name) == basefont.NormalizeName(requested) {
+						source.priority = (i - len(names)) * 2
+						break
+					}
 				}
+				sources = appendFontSource(sources, seen, source)
 			}
-			sources = appendFontSource(sources, seen, source)
 		}
 	}
 	sortFontSources(sources[systemStart:])
@@ -1183,5 +1299,5 @@ func (s *sharedFontSourceIndex) setNames(index int, names []string) {
 // child 复用相同来源的文件索引、候选与数据，回退状态保持独立
 // 返回: *fontSourceCache 独立文档缓存
 func (c *fontSourceCache) child() *fontSourceCache {
-	return &fontSourceCache{shared: c.shared, data: c.data, collections: c.collections, resolved: c.resolved, embedded: c.embedded}
+	return &fontSourceCache{shared: c.shared, data: c.data, collections: c.collections, resolved: c.resolved, lazyResolved: c.lazyResolved, embedded: c.embedded}
 }

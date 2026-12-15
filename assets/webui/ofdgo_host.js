@@ -29,11 +29,13 @@ const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoDocumentInfo", "ofdgoPageInfos",
 	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoAnnotationInfos", "ofdgoOutlineLinks",
 	"ofdgoDocumentNavigation", "ofdgoStructureObjects", "ofdgoStructureXML",
+	"ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoGetRichText", "ofdgoRichTextFonts",
+	"ofdgoFontFaces", "ofdgoFontFace", "ofdgoEditorFont", "ofdgoSVGFontData", "ofdgoPrintSide",
 ]);
 const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDeclaredResources", "ofdgoDestinationView",
 	"ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoExportFormats",
-	"ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoInvoice", "ofdgoInvoices",
+	"ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoGetRichText", "ofdgoInvoice", "ofdgoInvoices",
 	"ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
 	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings",
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoRenderBackends",
@@ -67,6 +69,7 @@ const SOURCE_REPLACE_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument",
 ]);
 let engineModule = null;
+let compiledEngineModule = null;
 let engineScheduler = null;
 let engineSequence = 0;
 
@@ -92,7 +95,26 @@ function operationPriority(data) {
 }
 
 function preloadEngineModule() {
-	engineModule ||= WebAssembly.compileStreaming(fetch("./ofdgo.wasm")).catch(error => {
+	if (compiledEngineModule) return Promise.resolve(compiledEngineModule);
+	engineModule ||= (async () => {
+		const res = await fetch("./ofdgo.wasm");
+		if (!res.ok) throw new Error(`加载引擎失败 (${res.status})`);
+		const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+		let compiled = null;
+		if (typeof WebAssembly.compileStreaming === "function" && (!ct || ct.includes("application/wasm"))) {
+			try {
+				compiled = await WebAssembly.compileStreaming(res);
+			} catch {
+				const retry = await fetch("./ofdgo.wasm");
+				if (!retry.ok) throw new Error(`加载引擎失败 (${retry.status})`);
+				compiled = await WebAssembly.compile(await retry.arrayBuffer());
+			}
+		} else {
+			compiled = await WebAssembly.compile(await res.arrayBuffer());
+		}
+		compiledEngineModule = compiled;
+		return compiled;
+	})().catch(error => {
 		engineModule = null;
 		throw error;
 	});
@@ -107,11 +129,11 @@ function unpackRenderFrame(message) {
 	delete message.__frameMeta;
 	delete message.__frameSvgSafe;
 	const frame = new Uint8Array(rawFrame.buffer, rawFrame.byteOffset, rawFrame.byteLength);
+	if (frame.byteLength < 4) throw new Error("响应帧格式无效");
+	const metaLen = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(0, false);
+	if (4 + metaLen > frame.byteLength) throw new Error("响应帧长度越界");
 	let meta = preMeta;
 	if (!meta) {
-		if (frame.byteLength < 4) throw new Error("响应帧格式无效");
-		const metaLen = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(0, false);
-		if (4 + metaLen > frame.byteLength) throw new Error("响应帧长度越界");
 		meta = JSON.parse(utf8Decoder.decode(frame.subarray(4, 4 + metaLen)));
 	}
 	if (meta && typeof meta === "object" && typeof meta.ok === "boolean") {
@@ -123,10 +145,13 @@ function unpackRenderFrame(message) {
 	}
 	const data = message.data;
 	if (!data || typeof data !== "object") return;
+	const dataBase = data.relativeOffsets ? 4 + metaLen : 0;
+	delete data.relativeOffsets;
 	if (frameSvgSafe) data.svgSafe = true;
 	if (typeof data.svgOffset === "number" && typeof data.svgLength === "number") {
-		if (data.svgLength > 0 && data.svgOffset >= 0 && data.svgOffset + data.svgLength <= frame.byteLength) {
-			data.svg = utf8Decoder.decode(frame.subarray(data.svgOffset, data.svgOffset + data.svgLength));
+		const svgStart = dataBase + data.svgOffset;
+		if (data.svgLength > 0 && svgStart >= dataBase && svgStart + data.svgLength <= frame.byteLength) {
+			data.svg = utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength));
 		} else if (typeof data.svg !== "string") {
 			data.svg = "";
 		}
@@ -138,8 +163,9 @@ function unpackRenderFrame(message) {
 		for (let i = 0; i < fonts.length; i++) {
 			const font = fonts[i];
 			if (!font || typeof font.offset !== "number" || typeof font.length !== "number") continue;
-			if (font.length > 0 && font.offset >= 0 && font.offset + font.length <= frame.byteLength) {
-				font.data = frame.slice(font.offset, font.offset + font.length);
+			const start = dataBase + font.offset;
+			if (font.length > 0 && start >= dataBase && start + font.length <= frame.byteLength) {
+				font.data = frame.slice(start, start + font.length);
 			}
 			delete font.offset;
 			delete font.length;
@@ -152,10 +178,10 @@ function unpackRenderFrame(message) {
 		["linksOffset", "linksLength", "links", true],
 	]) {
 		if (typeof data[offsetKey] === "number" && typeof data[lenKey] === "number") {
-			const off = data[offsetKey], len = data[lenKey];
+			const off = dataBase + data[offsetKey], len = data[lenKey];
 			delete data[offsetKey];
 			delete data[lenKey];
-			if (len > 0 && off >= 0 && off + len <= frame.byteLength) {
+			if (len > 0 && off >= dataBase && off + len <= frame.byteLength) {
 				const text = utf8Decoder.decode(frame.subarray(off, off + len));
 				data[field] = parseJSON ? (text ? JSON.parse(text) : []) : text;
 			} else if (data[field] === undefined) {
@@ -169,8 +195,9 @@ function unpackRenderFrame(message) {
 		for (let i = 0; i < images.length; i++) {
 			const img = images[i];
 			if (!img || typeof img.offset !== "number" || typeof img.length !== "number") continue;
-			if (!img.url && img.length > 0 && img.offset >= 0 && img.offset + img.length <= frame.byteLength) {
-				const blob = new Blob([frame.subarray(img.offset, img.offset + img.length)], { type: img.mime || "application/octet-stream" });
+			const start = dataBase + img.offset;
+			if (!img.url && img.length > 0 && start >= dataBase && start + img.length <= frame.byteLength) {
+				const blob = new Blob([frame.subarray(start, start + img.length)], { type: img.mime || "application/octet-stream" });
 				if (canCreateURL) img.url = URL.createObjectURL(blob);
 				else img.blob = blob;
 				img.size = blob.size;
@@ -675,11 +702,22 @@ class BrowserWorker {
 		};
 		this.worker.onerror = event => { this.terminate(); this.fail("onerror", event); };
 		this.worker.onmessageerror = event => { this.terminate(); this.fail("onmessageerror", event); };
+		this.moduleSent = false;
+		const sendModule = () => {
+			if (this.closed || this.moduleSent) return;
+			this.moduleSent = true;
+			if (compiledEngineModule) {
+				this.worker.postMessage({ type: "module", module: compiledEngineModule });
+				return;
+			}
+			preloadEngineModule().then(module => { if (!this.closed) this.worker.postMessage({ type: "module", module }); }, error => { if (!this.closed) this.worker.postMessage({ type: "module", error: error.message }); });
+		};
 		this.worker.addEventListener("message", event => {
 			if (event.data.type !== "module") return;
 			event.stopImmediatePropagation();
-			preloadEngineModule().then(module => { if (!this.closed) this.worker.postMessage({ type:"module", module }); }, error => { if (!this.closed) this.worker.postMessage({ type:"module", error:error.message }); });
+			sendModule();
 		});
+		if (compiledEngineModule) sendModule();
 		if (!this.shared) this.worker.postMessage({type:"open", engineID:this.engineID, transient:!!options.page});
 	}
 
@@ -1597,8 +1635,28 @@ class NativeHost {
 				await this.release(meta, { temporaryOnly: true }).catch(() => {});
 				signal.throwIfAborted();
 			}
+			const dataBase = 4 + metaLen;
+			const binKind = meta?.__bin;
+			if (binKind) delete meta.__bin;
 			if (meta?.ok && meta.data && typeof meta.data === "object") {
-				meta.data.svg = utf8Decoder.decode(new Uint8Array(buf, 4 + metaLen));
+				if (binKind === "bytes") {
+					meta.data.bytes = new Uint8Array(buf, dataBase);
+				} else if (binKind === "richTextFonts" && Array.isArray(meta.data)) {
+					for (let i = 0; i < meta.data.length; i++) {
+						const entry = meta.data[i];
+						if (!entry || typeof entry.offset !== "number" || typeof entry.length !== "number") continue;
+						const start = dataBase + entry.offset;
+						if (entry.length > 0 && start >= dataBase && start + entry.length <= buf.byteLength) {
+							entry.data = new Uint8Array(buf, start, entry.length);
+						} else {
+							entry.data = new Uint8Array(0);
+						}
+						delete entry.offset;
+						delete entry.length;
+					}
+				} else {
+					meta.data.svg = utf8Decoder.decode(new Uint8Array(buf, dataBase));
+				}
 			}
 			return meta;
 		}
@@ -2102,6 +2160,11 @@ class NativeHost {
 
 	async fonts() {
 		return (await this.call("fonts", {})).map(({file, ...font}) => ({...font, nativeFile:new NativeFile(file)}));
+	}
+
+	async defaultFont(families, text) {
+		const res = await this.call("fonts.default", { families, text });
+		return typeof res?.index === "number" ? res.index : -1;
 	}
 
 	async start(onFiles, onError) {

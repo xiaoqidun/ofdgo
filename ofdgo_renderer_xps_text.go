@@ -612,11 +612,11 @@ func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) e
 	if err != nil {
 		return err
 	}
-	clip, err := r.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+	rc, err := r.renderer.resolveObjectClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
 	if err != nil {
 		return err
 	}
-	if clip != nil && len(*clip) == 0 {
+	if rc.empty {
 		return nil
 	}
 	useGroup := shouldFill && shouldStroke && objAlpha < 255
@@ -668,8 +668,17 @@ func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) e
 			defer r.EndTransparencyGroup()
 		}
 	}
+	var pathBox Box
+	hasPathBox := false
+	if rc.hasRect {
+		pathBox, hasPathBox = pathControlBoundsFast(path)
+	}
 	if shouldFill && paintVisible(fillPaint) {
-		if err := r.fillGeometry(path, fillPaint, object.Rule == "Even-Odd", clip, shading, shading); err != nil {
+		var fillClip *GeometryPath
+		if !rc.none() && !(rc.hasRect && hasPathBox && boxContainsBoxTol(rc.rect, pathBox, 1e-5)) {
+			fillClip = rc.materialize()
+		}
+		if err := r.fillGeometry(path, fillPaint, object.Rule == "Even-Odd", fillClip, shading, shading); err != nil {
 			return err
 		}
 	}
@@ -683,9 +692,28 @@ func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) e
 			if err != nil {
 				return err
 			}
-			return r.fillGeometry(outline, strokePaint, false, clip, shading, shading)
+			var outlineClip *GeometryPath
+			if !rc.none() {
+				if outBox, ok := pathControlBoundsFast(outline); !(rc.hasRect && ok && boxContainsBoxTol(rc.rect, outBox, 1e-5)) {
+					outlineClip = rc.materialize()
+				}
+			}
+			return r.fillGeometry(outline, strokePaint, false, outlineClip, shading, shading)
 		}
-		return r.strokeGeometry(path, strokePaint, style.options, clip, shading, shading)
+		var strokeClip *GeometryPath
+		if !rc.none() {
+			skipStrokeClip := false
+			if rc.hasRect && hasPathBox {
+				miter := max(style.options.MiterLimit, 2.0)
+				pad := style.options.Width*miter*0.5 + 1e-4
+				expanded := Box{X: pathBox.X - pad, Y: pathBox.Y - pad, W: pathBox.W + 2*pad, H: pathBox.H + 2*pad}
+				skipStrokeClip = boxContainsBoxTol(rc.rect, expanded, 0)
+			}
+			if !skipStrokeClip {
+				strokeClip = rc.materialize()
+			}
+		}
+		return r.strokeGeometry(path, strokePaint, style.options, strokeClip, shading, shading)
 	}
 	return nil
 }
@@ -1232,7 +1260,7 @@ func (r *xpsPageRenderer) drawImageObject(object ImageObject, state RenderState)
 		local = Matrix{a: box.W, d: box.H}
 	}
 	matrix, _ := renderObjectMatrix(object.Boundary, local, state)
-	clip, err := r.renderer.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	rc, err := r.renderer.resolveObjectClip(object.Clips, object.Boundary, local, state)
 	if err != nil {
 		return err
 	}
@@ -1253,7 +1281,14 @@ func (r *xpsPageRenderer) drawImageObject(object ImageObject, state RenderState)
 			border.Alpha = nil
 		}
 	}
-	if clip == nil || len(*clip) > 0 {
+	if !rc.empty {
+		var clip *GeometryPath
+		if !rc.none() {
+			imgBox := matrix.TransformBox(Box{W: 1, H: 1})
+			if !(rc.hasRect && boxContainsBoxTol(rc.rect, imgBox, 1e-5)) {
+				clip = rc.materialize()
+			}
+		}
 		img, _, _, err := r.renderer.imageObjectWithEffects(object, imgAlpha)
 		if err != nil {
 			return err
@@ -1307,11 +1342,11 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 	effectiveObj.HScale = hScale
 	localCTM := NewMatrix(object.CTM)
 	matrix, linear := renderObjectMatrix(object.Boundary, localCTM, state)
-	clip, err := r.renderer.objectGeometryClip(object.Clips, object.Boundary, localCTM, state)
+	rc, err := r.renderer.resolveObjectClip(object.Clips, object.Boundary, localCTM, state)
 	if err != nil {
 		return err
 	}
-	if clip != nil && len(*clip) == 0 {
+	if rc.empty {
 		return nil
 	}
 	useGroup := shouldFill && shouldStroke && objAlpha < 255
@@ -1359,8 +1394,8 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 	}
 	var metrics FontMetrics
 	var fauxBold, fauxItalic float64
-	if len(prepared.Data) > 0 {
-		metrics, err = r.renderer.preparedMetrics(prepared)
+	if prepared.available() {
+		metrics, err = r.renderer.preparedMetricsLazy(prepared)
 		if err != nil {
 			return err
 		}
@@ -1398,9 +1433,11 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 			defer r.EndTransparencyGroup()
 		}
 	}
-	if shouldFill && !shouldStroke && fillPaint.Kind == PaintSolid && fillPaint.Color.A > 0 && object.CharDirection == 0 && len(prepared.Data) > 0 && metrics != nil {
-		transforms := r.renderer.textObjectGlyphTransforms(object.Font, effectiveObj)
-		if r.emitNativeXPSText(effectiveObj, object.Font, prepared, metrics, transforms, sizeMM, hScale, matrix, linear, fauxBold, fauxItalic, fillPaint.Color, clip) {
+	if shouldFill && !shouldStroke && fillPaint.Kind == PaintSolid && fillPaint.Color.A > 0 && object.CharDirection == 0 && prepared.available() && metrics != nil {
+		var trEntryBuf [8]textGlyphTransformEntry
+		var trGlyphBuf [16]textGlyph
+		trCursor, _, _ := r.renderer.textObjectGlyphTransformCursorInto(object.Font, effectiveObj, trEntryBuf[:0], trGlyphBuf[:0])
+		if r.emitNativeXPSText(effectiveObj, object.Font, prepared, metrics, trCursor, sizeMM, hScale, matrix, linear, fauxBold, fauxItalic, fillPaint.Color, &rc) {
 			return r.session.sessionErr()
 		}
 		if err := r.session.sessionErr(); err != nil {
@@ -1508,16 +1545,16 @@ func (f *xpsExportFont) reverseCmapTable(metrics FontMetrics, data []byte) map[u
 }
 
 // xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
-// 入参: boundsCache 单工作Goroutine归一化EM字形包围盒缓存, scratch 可选页级复用缓冲, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, clip 页面裁剪路径
+// 入参: boundsCache 单工作Goroutine归一化EM字形包围盒缓存, scratch 可选页级复用缓冲, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, rc 已解析页面裁剪
 // 返回: bool 是否需要输出裁剪容器
-func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScratch, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, clip *GeometryPath) bool {
-	if clip == nil {
+func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScratch, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, rc *resolvedClip) bool {
+	if rc == nil || rc.none() {
 		return false
 	}
-	rect, ok := geometryRectangleBounds(*clip)
-	if !ok {
+	if !rc.hasRect {
 		return true
 	}
+	rect := rc.rect
 	if prepared == nil || metrics == nil || len(glyphs) == 0 {
 		return true
 	}
@@ -1655,19 +1692,19 @@ func xpsResolveGlyphID(metrics FontMetrics, numGlyphs int, glyph textGlyph) (uin
 }
 
 // emitNativeXPSText 将OFD横排纯色文本直接编码为原生可搜索可复制的XPS Glyphs元素，不支持时返回false回退矢量路径
-// 入参: obj 文字对象, fontID 字体标识, prepared 已准备字体, metrics 字体度量, transforms 字形映射, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, linear 线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillRGBA 填充色, clip 页面裁剪路径
+// 入参: obj 文字对象, fontID 字体标识, prepared 已准备字体, metrics 字体度量, trCursor 有序字形映射游标, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, linear 线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillRGBA 填充色, rc 已解析页面裁剪
 // 返回: bool 是否已以原生Glyphs完成输出
 func (pr *xpsPageRenderer) emitNativeXPSText(
 	obj TextObject,
 	fontID string,
 	prepared *PreparedFont,
 	metrics FontMetrics,
-	transforms map[int]textGlyphTransform,
+	trCursor textGlyphTransformCursor,
 	sizeMM, hScale float64,
 	matrix, linear Matrix,
 	fauxBold, fauxItalic float64,
 	fillRGBA color.RGBA,
-	clip *GeometryPath,
+	rc *resolvedClip,
 ) bool {
 	if pr.session.sessionErr() != nil {
 		return true
@@ -1676,10 +1713,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	if !finite(emSizeXPS) || emSizeXPS <= 1e-4 {
 		return false
 	}
-	if prepared.digest == ([32]byte{}) {
-		prepared.digest = pr.renderer.fontDigest(prepared.Data)
-	}
-	exportedFont, ok := pr.session.registerSFNTData(pr.ctx, prepared.Data, prepared.digest)
+	exportedFont, ok := pr.session.registerPreparedFont(pr.ctx, pr.renderer, prepared)
 	if pr.session.sessionErr() != nil {
 		return true
 	}
@@ -1750,7 +1784,17 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		if gid == 0 {
 			return ""
 		}
-		if ch, ok := exportedFont.reverseCmapTable(metrics, prepared.Data)[gid]; ok && !isPackedGlyphRune(ch) {
+		if sfnt, ok := asSFNTFontMetrics(metrics); ok && sfnt.SFNT != nil {
+			if ch, found := sfnt.SFNT.LookupGlyphUnicode(gid); found && !isPackedGlyphRune(ch) {
+				return string(ch)
+			}
+			return ""
+		}
+		fontData, err := prepared.materializeData()
+		if err != nil || len(fontData) == 0 {
+			return ""
+		}
+		if ch, ok := exportedFont.reverseCmapTable(metrics, fontData)[gid]; ok && !isPackedGlyphRune(ch) {
 			return string(ch)
 		}
 		return ""
@@ -1814,7 +1858,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 			}
 		} else {
 			for i := 0; i < len(runes); {
-				if tr, ok := transforms[codePos+i]; ok && i+tr.CodeCount <= len(runes) {
+				if tr, ok := trCursor.lookup(codePos + i); ok && i+tr.CodeCount <= len(runes) {
 					chunk := runes[i : i+tr.CodeCount]
 					if len(chunk) == len(tr.Glyphs) {
 						for k, g := range tr.Glyphs {
@@ -1868,7 +1912,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	}
 	fillNRGBA := unpremultiplyRGBA(fillRGBA)
 	isFauxBold := fauxBold > 0
-	if xpsTextNeedsClip(pr.glyphBounds, scratch, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, clip) {
+	if xpsTextNeedsClip(pr.glyphBounds, scratch, pr.renderer, pr.geometry, prepared, metrics, sizeMM, allGlyphs, gm, fauxBold, rc) {
 		hasGlyphRun := false
 		for _, sp := range runSpans {
 			r := allClusters[sp[0]:sp[1]]
@@ -1883,6 +1927,7 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		if !hasGlyphRun {
 			return true
 		}
+		clip := rc.materialize()
 		gp, err := geometryToGfxPath(*clip)
 		if err != nil {
 			return false
@@ -1982,6 +2027,34 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		pr.pendingGlyphs = next
 	}
 	return true
+}
+
+// registerPreparedFont 优先按已备字体摘要零物化命中已注册字体，未命中时按需物化整字体并注册
+// 入参: ctx 取消Context, r 渲染器, prepared 已准备字体
+// 返回: *xpsExportFont 已注册字体, bool 是否成功
+func (s *xpsStreamSession) registerPreparedFont(ctx context.Context, r *Renderer, prepared *PreparedFont) (*xpsExportFont, bool) {
+	if !prepared.available() {
+		return nil, false
+	}
+	if prepared.digest != ([32]byte{}) {
+		shard := &s.fontShards[prepared.digest[0]&(xpsStreamShardCount-1)]
+		shard.mu.Lock()
+		existing, hit := shard.entries[prepared.digest]
+		shard.mu.Unlock()
+		if hit {
+			return existing, existing != nil
+		}
+	}
+	data, err := prepared.materializeData()
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	key := prepared.digest
+	if key == ([32]byte{}) {
+		key = r.fontDigest(data)
+		prepared.digest = key
+	}
+	return s.registerSFNTData(ctx, data, key)
 }
 
 // registerSFNTData 按内容哈希分片singleflight去重注册原始SFNT字体数据为延迟子集化混淆字体

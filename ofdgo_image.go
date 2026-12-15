@@ -1306,12 +1306,16 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 			zr = nil
 		}
 	}
+	format := gfxgo.PixelRGBA8Premul
+	if colorType == 0 && !hasTRNS {
+		format = gfxgo.PixelGray8
+	}
 	var surf *gfxgo.Surface
 	var sErr error
 	if pooled {
-		surf, sErr = gfxgo.AcquireSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+		surf, sErr = gfxgo.AcquireSurface(w, h, format, gfxgo.SRGB())
 	} else {
-		surf, sErr = gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+		surf, sErr = gfxgo.NewSurface(w, h, format, gfxgo.SRGB())
 	}
 	if sErr != nil {
 		_ = zr.Close()
@@ -1366,6 +1370,11 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 			surf.Release()
 			_ = zr.Close()
 			return nil, fmt.Errorf("invalid png filter %d", ft)
+		}
+		if format == gfxgo.PixelGray8 {
+			copy(surf.Data[y*surf.Stride:y*surf.Stride+w], row)
+			cur, prev = prev, cur
+			continue
 		}
 		dst := surf.Data[y*surf.Stride : y*surf.Stride+w*4]
 		switch colorType {

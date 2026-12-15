@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // DocumentVersionInfo 文档版本信息，Location、DocRoot及Files中的路径均相对于包根目录
@@ -64,6 +65,24 @@ type versionSignatureScope struct {
 	sharesMainRoot      bool
 }
 
+// versionScopeCacheKey 按文档索引、版本标识、签名列表路径与全部签名条目路径唯一区分只读归档版本作用域
+type versionScopeCacheKey struct {
+	docIndex   int
+	versionID  string
+	versionLoc string
+	listPath   string
+	sigCount   int
+	sigLocs    string
+}
+
+// versionScopeStore 为只读归档并发安全缓存多版本签章作用域与版本页面ID集合
+type versionScopeStore struct {
+	mu             sync.RWMutex
+	ignoreCase     bool
+	scopes         map[versionScopeCacheKey]*versionSignatureScope
+	pagesByDocRoot map[string]map[string]bool
+}
+
 // versionEditFile 保存结构文件及引用位置，仅在改写时读取尚未加载的原文
 type versionEditFile struct {
 	reader *Reader
@@ -83,6 +102,60 @@ type versionEditLink struct {
 type versionEditGraph struct {
 	files map[string]*versionEditFile
 	used  map[string]bool
+}
+
+// lookupScope 查询已缓存的只读版本签章归属作用域
+// 入参: key 作用域缓存键
+// 返回: *versionSignatureScope 命中作用域, bool 是否命中
+func (s *versionScopeStore) lookupScope(key versionScopeCacheKey) (*versionSignatureScope, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	v, ok := s.scopes[key]
+	s.mu.RUnlock()
+	return v, ok
+}
+
+// storeScope 写入只读版本签章归属作用域缓存
+// 入参: key 作用域缓存键, scope 已构造的只读作用域
+func (s *versionScopeStore) storeScope(key versionScopeCacheKey, scope *versionSignatureScope) {
+	if s == nil || scope == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.scopes == nil {
+		s.scopes = make(map[versionScopeCacheKey]*versionSignatureScope, 8)
+	}
+	s.scopes[key] = scope
+	s.mu.Unlock()
+}
+
+// lookupPages 查询指定版本文档根路径已解析的页面ID集合
+// 入参: docRoot 规范化文档根路径
+// 返回: map[string]bool 页面ID集合, bool 是否命中
+func (s *versionScopeStore) lookupPages(docRoot string) (map[string]bool, bool) {
+	if s == nil || docRoot == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	v, ok := s.pagesByDocRoot[docRoot]
+	s.mu.RUnlock()
+	return v, ok
+}
+
+// storePages 写入指定版本文档根路径的只读页面ID集合缓存
+// 入参: docRoot 规范化文档根路径, pages 页面ID集合
+func (s *versionScopeStore) storePages(docRoot string, pages map[string]bool) {
+	if s == nil || docRoot == "" || pages == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.pagesByDocRoot == nil {
+		s.pagesByDocRoot = make(map[string]map[string]bool, 4)
+	}
+	s.pagesByDocRoot[docRoot] = pages
+	s.mu.Unlock()
 }
 
 // parseVersionEntries 校验一个文档的版本列表，复用已解析的主入口节点
@@ -718,6 +791,32 @@ func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version Doc
 	return best.path
 }
 
+// versionScopeSigLocsKey 将签名列表全部BaseLoc无碰撞编码为缓存键字段
+// 入参: list 签名列表条目
+// 返回: string 唯一编码键
+func versionScopeSigLocsKey(list []Signature) string {
+	switch len(list) {
+	case 0:
+		return ""
+	case 1:
+		return list[0].BaseLoc
+	}
+	total := 0
+	for _, item := range list {
+		total += len(item.BaseLoc) + 6
+	}
+	var b strings.Builder
+	b.Grow(total)
+	var numBuf [20]byte
+	for _, item := range list {
+		b.Write(strconv.AppendInt(numBuf[:0], int64(len(item.BaseLoc)), 10))
+		b.WriteByte(':')
+		b.WriteString(item.BaseLoc)
+		b.WriteByte('|')
+	}
+	return b.String()
+}
+
 // buildVersionSignatureScope 构建当前版本的签章归属判定上下文
 // 入参: ctx 取消上下文, listPath 规范化签名列表路径, list 签名列表
 // 返回: *versionSignatureScope 归属上下文, error 读取或取消错误
@@ -728,12 +827,27 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 	cleanList := r.resolvePackagePath(listPath)
 	versionLoc := r.resolvePackagePath(r.versionInfo.Location)
 	versionDocRoot := r.resolvePackagePath(r.versionInfo.DocRoot)
+	files, memPages, _ := r.currentOverlayMaps()
+	canCache := len(files) == 0 && len(memPages) == 0 && r.versionScopeCache != nil && r.versionScopeCache.ignoreCase == r.compatibility.IgnorePathCase
+	var cacheKey versionScopeCacheKey
+	if canCache {
+		cacheKey = versionScopeCacheKey{
+			docIndex:   r.documentIndex,
+			versionID:  r.versionInfo.ID,
+			versionLoc: versionLoc,
+			listPath:   cleanList,
+			sigCount:   len(list.List),
+			sigLocs:    versionScopeSigLocsKey(list.List),
+		}
+		if cached, ok := r.versionScopeCache.lookupScope(cacheKey); ok {
+			return cached, nil
+		}
+	}
 	scope := &versionSignatureScope{
 		listPath:          cleanList,
 		versionLoc:        versionLoc,
 		versionDocRoot:    versionDocRoot,
 		versionFiles:      make(map[string]bool, len(r.versionInfo.Files)+2),
-		versionPages:      make(map[string]bool),
 		otherVersionRoots: make(map[string]bool),
 		otherVersionFiles: make(map[string]bool),
 		explicitSigs:      make(map[string]bool),
@@ -768,6 +882,9 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 			}
 			data, err := r.readFileViewContext(ctx, sigPath)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				continue
 			}
 			sigFile, err := parseSignatureFile(data)
@@ -785,25 +902,76 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 			}
 		}
 	}
-	if r.doc != nil && r.resolvePackagePath(r.documentRoot) == versionDocRoot {
-		for _, page := range r.doc.Pages.Page {
-			if id := editorResourceID(page.ID); id != "" {
-				scope.versionPages[id] = true
-			}
+	pagesReady := !validPackagePath(versionDocRoot)
+	if canCache && validPackagePath(versionDocRoot) {
+		if cachedPages, ok := r.versionScopeCache.lookupPages(versionDocRoot); ok {
+			scope.versionPages = cachedPages
+			pagesReady = true
 		}
-	} else if validPackagePath(versionDocRoot) {
-		if data, err := r.readFileViewContext(ctx, versionDocRoot); err == nil {
-			var doc documentPageList
-			if xml.Unmarshal(data, &doc) == nil {
-				for _, page := range doc.Pages.Page {
-					if id := editorResourceID(page.ID); id != "" {
-						scope.versionPages[id] = true
+	}
+	if scope.versionPages == nil {
+		pagesParsed := false
+		if r.doc != nil && r.resolvePackagePath(r.documentRoot) == versionDocRoot {
+			pages := make(map[string]bool, len(r.doc.Pages.Page))
+			for _, page := range r.doc.Pages.Page {
+				if id := editorResourceID(page.ID); id != "" {
+					pages[id] = true
+				}
+			}
+			scope.versionPages = pages
+			pagesParsed = true
+		} else if validPackagePath(versionDocRoot) {
+			data, release, err := r.readFileViewPooledContext(ctx, versionDocRoot)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			} else {
+				var parsedPages []Page
+				fastDoc, _, fastOK, fastErr := decodeDocumentFastCore(ctx, data, false)
+				if fastErr != nil {
+					release()
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
 					}
+				} else if fastOK {
+					release()
+					parsedPages = fastDoc.Pages.Page
+					pagesParsed = true
+				} else {
+					var doc documentPageList
+					uErr := xml.Unmarshal(data, &doc)
+					release()
+					if uErr == nil {
+						parsedPages = doc.Pages.Page
+						pagesParsed = true
+					}
+				}
+				if pagesParsed {
+					pages := make(map[string]bool, len(parsedPages))
+					for _, page := range parsedPages {
+						if id := editorResourceID(page.ID); id != "" {
+							pages[id] = true
+						}
+					}
+					scope.versionPages = pages
 				}
 			}
 		}
+		if scope.versionPages == nil {
+			scope.versionPages = make(map[string]bool)
+		}
+		pagesReady = pagesParsed
+		if canCache && pagesParsed && ctx.Err() == nil && validPackagePath(versionDocRoot) {
+			r.versionScopeCache.storePages(versionDocRoot, scope.versionPages)
+		}
 	}
-	if versions, err := r.DocumentVersionsContext(ctx); err == nil {
+	versions, err := r.DocumentVersionsContext(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	} else {
 		for _, v := range versions {
 			if v.ID == r.versionInfo.ID {
 				continue
@@ -859,7 +1027,13 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 			}
 		}
 	}
-	return scope, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if canCache && pagesReady {
+		r.versionScopeCache.storeScope(cacheKey, scope)
+	}
+	return scope, nil
 }
 
 // versionSignatureMatches 判断单条签名是否归属当前选中版本

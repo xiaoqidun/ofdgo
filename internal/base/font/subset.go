@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"maps"
+	"os"
 	"slices"
 
 	"github.com/go-text/typesetting/font/opentype/tables"
@@ -28,11 +30,11 @@ import (
 // 入参: sfnt 已解析字体
 // 返回: bool 是否支持裁剪
 func Subsettable(sfnt *SFNT) bool {
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || hasColorTables(sfnt.Tables) {
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasColorTables() {
 		return false
 	}
 	if sfnt.IsCFF {
-		if sfnt.Tables["fvar"] != nil {
+		if sfnt.hasTable("fvar") {
 			return false
 		}
 		font, err := readType2Font(sfnt.Tables["CFF "])
@@ -42,7 +44,7 @@ func Subsettable(sfnt *SFNT) bool {
 		cid, err := readCIDSubsetFont(sfnt.Tables["CFF "])
 		return err == nil && len(cid.fonts[0].chars) == int(sfnt.NumGlyphs())
 	}
-	return sfnt.IsTrueType && (sfnt.Tables["fvar"] == nil || variableSFNTSubsettable(sfnt))
+	return sfnt.IsTrueType && (!sfnt.hasTable("fvar") || variableSFNTSubsettable(sfnt))
 }
 
 // ValidateEmbedding 校验字体是否允许作为可编辑轮廓字体嵌入
@@ -100,7 +102,7 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 	if sfnt == nil {
 		return nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || hasColorTables(sfnt.Tables) {
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasColorTables() {
 		if data != nil {
 			return bytes.Clone(data), nil
 		}
@@ -142,13 +144,13 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 		}
 		return subsetCFFFont(sfnt, glyphs, mapped)
 	}
-	if sfnt.Tables["fvar"] != nil {
+	if sfnt.hasTable("fvar") {
 		return subsetVariableSFNTFont(sfnt, glyphs)
 	}
-	if hasBitmapTables(sfnt.Tables) {
+	if sfnt.hasBitmapTables() {
 		hasOutline := false
 		for _, id := range append([]uint16{0}, glyphs...) {
-			if outline, err := trueTypeGlyphData(sfnt.Tables, id); err == nil && len(outline) > 0 {
+			if outline, err := sfnt.trueTypeGlyphData(id); err == nil && len(outline) > 0 {
 				hasOutline = true
 				break
 			}
@@ -250,7 +252,7 @@ func SubsetSFNTCompactWithRemap(sfnt *SFNT, glyphs []uint16) ([]byte, map[uint16
 	if sfnt == nil {
 		return nil, nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.Tables["fvar"] != nil || hasColorTables(sfnt.Tables) || sfnt.hasCmapVariations {
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasTable("fvar") || sfnt.hasColorTables() || sfnt.hasCmapVariations {
 		return nil, nil, fmt.Errorf("font does not support compact remap subsetting")
 	}
 	if sfnt.IsCFF {
@@ -279,20 +281,21 @@ func SubsetSFNTCompactWithRemap(sfnt *SFNT, glyphs []uint16) ([]byte, map[uint16
 		}
 		return result, remap, nil
 	}
-	if !sfnt.IsTrueType || hasBitmapTables(sfnt.Tables) {
+	if !sfnt.IsTrueType || sfnt.hasBitmapTables() {
 		return nil, nil, fmt.Errorf("unsupported SFNT outline format")
 	}
 	return subsetCompactSFNTFontWithRemap(sfnt, glyphs, nil, nil)
 }
 
 // SubsetSFNTForPDFParsed 按PDF子集CID顺序裁剪静态TrueType或CFF字体，保持前len(glyphs)项字形编号恒等映射
+// 对CIDFontType2依据ISO 32000-1 §9.9 Table 126剥离冗余多语言name与cmap表，免除全量reverseCmap反建并按需懒读字形
 // 入参: sfnt 已解析字体, glyphs 按子集CID排列的源字形编号，首项为0
 // 返回: []byte 紧凑字体子集, error 格式或裁剪错误
 func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 	if sfnt == nil {
 		return nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.Tables["fvar"] != nil || hasColorTables(sfnt.Tables) {
+	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasTable("fvar") || sfnt.hasColorTables() {
 		return nil, fmt.Errorf("font does not support PDF subsetting")
 	}
 	if sfnt.IsCFF {
@@ -305,7 +308,7 @@ func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 	if !sfnt.IsTrueType {
 		return nil, fmt.Errorf("unsupported SFNT outline format")
 	}
-	result, err := subsetCompactSFNTFont(sfnt, glyphs, nil, nil)
+	result, err := subsetCompactSFNTForPDF(sfnt, glyphs)
 	if err != nil || len(result) == 0 {
 		if err == nil {
 			err = fmt.Errorf("empty TrueType subset")
@@ -376,6 +379,12 @@ func hasValidNameRecords(data []byte) bool {
 // normalizeSubsetTables 按OpenType与OTS规范规整子集表集合，剔除零长度可选表并补齐必需表长度
 // 入参: tables 待序列化的字体表映射, isCFF 是否为CFF轮廓字体
 func normalizeSubsetTables(tables map[string][]byte, isCFF bool) {
+	normalizeSubsetTablesMode(tables, isCFF, true)
+}
+
+// normalizeSubsetTablesMode 规整子集表集合并按需决定是否强制补齐name表
+// 入参: tables 待序列化的字体表映射, isCFF 是否为CFF轮廓字体, requireName 是否要求包含合法name表
+func normalizeSubsetTablesMode(tables map[string][]byte, isCFF, requireName bool) {
 	if !isCFF {
 		if glyf, ok := tables["glyf"]; ok && len(glyf) == 0 {
 			tables["glyf"] = []byte{0, 0}
@@ -410,7 +419,7 @@ func normalizeSubsetTables(tables map[string][]byte, isCFF bool) {
 		}
 		tables["OS/2"] = os2
 	}
-	if !hasValidNameRecords(tables["name"]) {
+	if requireName && !hasValidNameRecords(tables["name"]) {
 		tables["name"] = buildNameTable()
 	}
 	if post := tables["post"]; len(post) < 32 {
@@ -843,6 +852,134 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 	return data, err
 }
 
+// subsetCompactSFNTForPDF 依据ISO 32000-1 §9.9 Table 126生成CIDFontType2嵌入子集，剥离name与cmap并按需懒读字形
+// 入参: sfnt 已解析静态TrueType字体, glyphs 按子集CID顺序排列的源字形编号
+// 返回: []byte 紧凑TrueType子集, error 格式或读取错误
+func subsetCompactSFNTForPDF(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
+	ids := make([]uint16, 1, len(glyphs)+1)
+	remap := make(map[uint16]uint16, len(glyphs)+1)
+	remap[0] = 0
+	for _, id := range glyphs {
+		if id >= sfnt.NumGlyphs() {
+			return nil, fmt.Errorf("font glyph index out of range")
+		}
+		if _, ok := remap[id]; !ok {
+			remap[id] = uint16(len(ids))
+			ids = append(ids, id)
+		}
+	}
+	var override io.ReaderAt
+	if sfnt.Tables["glyf"] == nil && sfnt.lazy != nil && sfnt.lazy.diskPath != "" {
+		file, err := os.Open(sfnt.lazy.diskPath)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		override = file
+	}
+	dependencies, err := sfnt.glyphDependenciesWithReader(override, ids...)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range dependencies {
+		if _, ok := remap[id]; !ok {
+			remap[id] = uint16(len(ids))
+			ids = append(ids, id)
+		}
+	}
+	table := make(map[string][]byte, 14)
+	for _, tag := range []string{"head", "hhea", "maxp", "OS/2", "post", "cvt ", "fpgm", "prep", "gasp", "vhea"} {
+		if data := sfnt.Tables[tag]; data != nil {
+			table[tag] = bytes.Clone(data)
+		}
+	}
+	bodies := make([][]byte, len(ids))
+	glyfSize := 0
+	for idx, id := range ids {
+		data, err := sfnt.trueTypeGlyphDataWithReader(id, override)
+		if err != nil {
+			return nil, err
+		}
+		bodies[idx] = data
+		glyfSize += (len(data) + 3) &^ 3
+	}
+	if glyfSize == 0 && sfnt.hasBitmapTables() {
+		return nil, nil
+	}
+	glyf := make([]byte, 0, glyfSize)
+	hmtx := make([]byte, 0, len(ids)*4)
+	var vmtx []byte
+	if sfnt.vertical != 0 {
+		vmtx = make([]byte, 0, len(ids)*4)
+	}
+	offsets := make([]int, len(ids)+1)
+	for idx, id := range ids {
+		start := len(glyf)
+		offsets[idx] = start
+		data := bodies[idx]
+		glyf = append(glyf, data...)
+		if len(data) >= 10 && int16(binary.BigEndian.Uint16(data)) < 0 {
+			written := glyf[start:]
+			for pos := 10; ; {
+				flags := binary.BigEndian.Uint16(written[pos:])
+				child := binary.BigEndian.Uint16(written[pos+2:])
+				binary.BigEndian.PutUint16(written[pos+2:], remap[child])
+				pos += 6
+				if flags&1 != 0 {
+					pos += 2
+				}
+				switch flags & 0xc8 {
+				case 8:
+					pos += 2
+				case 0x40:
+					pos += 4
+				case 0x80:
+					pos += 8
+				}
+				if flags&0x20 == 0 {
+					break
+				}
+			}
+		}
+		for len(glyf)%4 != 0 {
+			glyf = append(glyf, 0)
+		}
+		hmtx = binary.BigEndian.AppendUint16(hmtx, sfnt.GlyphAdvance(id))
+		hmtx = binary.BigEndian.AppendUint16(hmtx, uint16(sfnt.sideBearing(id, false)))
+		if sfnt.vertical != 0 {
+			vmtx = binary.BigEndian.AppendUint16(vmtx, sfnt.GlyphVerticalAdvance(id))
+			vmtx = binary.BigEndian.AppendUint16(vmtx, uint16(sfnt.sideBearing(id, true)))
+		}
+	}
+	offsets[len(ids)] = len(glyf)
+	locaFormat := uint16(1)
+	if len(glyf) <= 0x1fffe {
+		locaFormat = 0
+	}
+	loca := make([]byte, 0, len(offsets)*(2+2*int(locaFormat)))
+	for _, off := range offsets {
+		if locaFormat == 0 {
+			loca = binary.BigEndian.AppendUint16(loca, uint16(off/2))
+		} else {
+			loca = binary.BigEndian.AppendUint32(loca, uint32(off))
+		}
+	}
+	table["glyf"], table["loca"], table["hmtx"] = glyf, loca, hmtx
+	binary.BigEndian.PutUint16(table["head"][50:], locaFormat)
+	binary.BigEndian.PutUint16(table["hhea"][34:], uint16(len(ids)))
+	binary.BigEndian.PutUint16(table["maxp"][4:], uint16(len(ids)))
+	if len(table["post"]) >= 32 {
+		table["post"] = table["post"][:32]
+		binary.BigEndian.PutUint32(table["post"], 0x30000)
+	}
+	if sfnt.vertical != 0 {
+		table["vmtx"] = vmtx
+		binary.BigEndian.PutUint16(table["vhea"][34:], uint16(len(ids)))
+	}
+	normalizeSubsetTablesMode(table, false, false)
+	return SerializeOTF(table)
+}
+
 // subsetCompactSFNTFontWithRemap 重排静态TrueType字形并返回原GID到新GID映射
 // 入参: sfnt 字体, glyphs 使用字形, sourceMapping 指定字符映射(nil时按原映射反查), variations 格式14变体子表
 // 返回: []byte 紧凑字体子集, map[uint16]uint16 原GID到新GID映射, error 字形数据错误
@@ -876,7 +1013,7 @@ func subsetCompactSFNTFontWithRemap(sfnt *SFNT, glyphs []uint16, sourceMapping m
 	}
 	glyfSize := 0
 	for _, id := range ids {
-		data, err := trueTypeGlyphData(sfnt.Tables, id)
+		data, err := sfnt.trueTypeGlyphData(id)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -892,7 +1029,7 @@ func subsetCompactSFNTFontWithRemap(sfnt *SFNT, glyphs []uint16, sourceMapping m
 	for idx, id := range ids {
 		start := len(glyf)
 		offsets[idx] = start
-		data, err := trueTypeGlyphData(sfnt.Tables, id)
+		data, err := sfnt.trueTypeGlyphData(id)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -931,7 +1068,7 @@ func subsetCompactSFNTFontWithRemap(sfnt *SFNT, glyphs []uint16, sourceMapping m
 		}
 	}
 	offsets[len(ids)] = len(glyf)
-	if len(glyf) == 0 && hasBitmapTables(sfnt.Tables) {
+	if len(glyf) == 0 && sfnt.hasBitmapTables() {
 		return nil, nil, nil
 	}
 	cmap, err := buildCompactCmap(sfnt, ids, remap, sourceMapping, variations)

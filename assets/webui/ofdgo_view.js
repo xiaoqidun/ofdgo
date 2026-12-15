@@ -27,9 +27,12 @@ const PRESENT_FRAME_BUDGET_MS = 8;
 const PRESENT_MAX_NODES_PER_FRAME = 3000;
 const CHUNKED_SVG_NODE_THRESHOLD = 4000;
 const CHUNKED_SVG_BATCH_NODES = 1500;
-const CHUNKED_SVG_FRAME_BUDGET_MS = 5;
+const CHUNKED_SVG_FRAME_BUDGET_MS = 4;
 const THUMB_INLINE_IMAGE_MAX_BYTES = 128 * 1024;
 const THUMB_INLINE_TOTAL_MAX_BYTES = 256 * 1024;
+const THUMB_NATIVE_RES_RE = /\/__native\/resource\/[^/"]+\/([^"]+)/g;
+const THUMB_HREF_IMAGE_RE = /(\b(?:xlink:)?href)="(?:\/__native\/resource\/[^/"]+\/([^"]+)|(ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+)))"/g;
+const SVG_DEF_TAGS = new Set(["defs", "clippath", "mask", "lineargradient", "radialgradient", "pattern", "filter", "symbol"]);
 const RECENT_OFFSCREEN_PROTECT_MS = 3000;
 const TRIM_BATCH_BUDGET_MS = 4;
 const HOVER_HYDRATE_THROTTLE = 100;
@@ -211,6 +214,8 @@ function getRuntimeState(state) {
 			imageDecodeLRU: new Map(),
 			fontSlotsActive: 0,
 			fontSlotWaiters: [],
+			pendingFontAdds: [],
+			fontAddScheduled: false,
 			imageEntrySeq: 0,
 			svgMountTasks: new Map(),
 			cachedThumbHostWidth: 0,
@@ -399,9 +404,55 @@ function pageImageSignature(page, images) {
 	return sig;
 }
 
-function canInlineThumbImages(page, images) {
-	const names = page?.imageNames;
-	if (!names?.length) return { ready: true, needed: [] };
+function decodeThumbResourceName(raw) {
+	if (!raw) return "";
+	if (!raw.includes("%")) return raw;
+	try { return decodeURIComponent(raw); }
+	catch { return raw; }
+}
+
+function extractThumbImageNames(svgText, page) {
+	if (!svgText) return page?.imageNames ? [...page.imageNames] : [];
+	const hasNative = svgText.includes("/__native/");
+	const hasToken = svgText.includes("ofdgo-image-");
+	if (!hasNative && !hasToken) {
+		return page?.imageNames?.length ? null : [];
+	}
+	const names = new Set();
+	if (hasNative) {
+		let pos = svgText.indexOf("/__native/");
+		while (pos !== -1) {
+			if (!svgText.startsWith("/__native/resource/", pos)) return null;
+			pos = svgText.indexOf("/__native/", pos + 10);
+		}
+		THUMB_NATIVE_RES_RE.lastIndex = 0;
+		let match;
+		while ((match = THUMB_NATIVE_RES_RE.exec(svgText)) !== null) {
+			const name = decodeThumbResourceName(match[1]);
+			if (!name) return null;
+			names.add(name);
+		}
+		if (!names.size) return null;
+	}
+	if (hasToken) {
+		if (page?.imageNames?.length) {
+			for (let i = 0; i < page.imageNames.length; i++) names.add(page.imageNames[i]);
+		} else {
+			THUMB_HREF_IMAGE_RE.lastIndex = 0;
+			let match;
+			while ((match = THUMB_HREF_IMAGE_RE.exec(svgText)) !== null) {
+				if (match[3]) names.add(match[3]);
+			}
+		}
+		if (!names.size) return null;
+	}
+	return [...names];
+}
+
+function canInlineThumbImages(page, images, svgText = "") {
+	const names = svgText ? extractThumbImageNames(svgText, page) : (page?.imageNames || []);
+	if (!names) return null;
+	if (!names.length) return { ready: true, needed: [] };
 	let total = 0;
 	const needed = [];
 	for (let i = 0; i < names.length; i++) {
@@ -418,14 +469,12 @@ function canInlineThumbImages(page, images) {
 function canRenderThumbAsBlob(svgText, page, images = null) {
 	if (!svgText || page?.fonts?.length) return false;
 	if (svgText.includes("ofdgo-font-") || SVG_FONT_FACE_RE.test(svgText)) return false;
-	if (svgText.includes("/__native/") || svgText.includes("blob:")) return false;
-	const hasImageToken = svgText.includes("ofdgo-image-");
-	if (hasImageToken) {
-		if (!images || !page?.imageNames?.length) return false;
-		const info = canInlineThumbImages(page, images);
+	if (svgText.includes("blob:")) return false;
+	const hasImageRef = svgText.includes("ofdgo-image-") || svgText.includes("/__native/");
+	if (hasImageRef || page?.imageNames?.length) {
+		if (!images) return false;
+		const info = canInlineThumbImages(page, images, svgText);
 		if (!info) return false;
-	} else if (page?.imageNames?.length) {
-		return false;
 	}
 	if (page?.trustedSvg === true || page?.svgSafe === true || page?._safeChecked === true) return true;
 	const safe = isSVGMarkupSafeFast(svgText);
@@ -435,9 +484,11 @@ function canRenderThumbAsBlob(svgText, page, images = null) {
 
 function resolveThumbBlobMarkup(svgText, page, images) {
 	let markup = svgText;
-	if (markup.includes("ofdgo-image-")) {
+	if (markup.includes("ofdgo-image-") || markup.includes("/__native/resource/")) {
 		let missing = false;
-		markup = markup.replace(/(\b(?:xlink:)?href)="(ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+))"/g, (match, attr, name) => {
+		THUMB_HREF_IMAGE_RE.lastIndex = 0;
+		markup = markup.replace(THUMB_HREF_IMAGE_RE, (match, attr, nativeName, tokenName) => {
+			const name = nativeName ? decodeThumbResourceName(nativeName) : tokenName;
 			const dataUrl = images?.get(name)?.dataUrl;
 			if (!dataUrl) {
 				missing = true;
@@ -447,7 +498,179 @@ function resolveThumbBlobMarkup(svgText, page, images) {
 		});
 		if (missing) return "";
 	}
+	if (markup.includes("/__native/") || markup.includes("ofdgo-image-")) return "";
 	return ensureStandaloneSVGMarkup(markup);
+}
+
+function createIsolatedThumbNode(svg) {
+	const host = document.createElement("div");
+	host.className = "thumb-svg thumb-shadow-host";
+	host.style.cssText = "contain:strict;overflow:hidden;";
+	if (typeof host.attachShadow === "function") {
+		const shadow = host.attachShadow({ mode: "open" });
+		const style = document.createElement("style");
+		style.textContent = ":host{contain:strict;overflow:hidden}svg{display:block;width:100%;height:100%;max-width:100%;max-height:100%;pointer-events:none;user-select:none}image{image-orientation:none}";
+		shadow.append(style, svg);
+		return host;
+	}
+	svg.style.cssText = "display:block;width:100%;height:100%;max-width:100%;max-height:100%;pointer-events:none;user-select:none;";
+	host.append(svg);
+	return host;
+}
+
+function splitComplexSVGMarkup(markup) {
+	if (!markup || typeof markup !== "string") return null;
+	const openStart = markup.search(/<svg(?=[\s>])/i);
+	if (openStart < 0) return null;
+	const len = markup.length;
+	let openEnd = openStart + 4;
+	let quote = 0;
+	while (openEnd < len) {
+		const code = markup.charCodeAt(openEnd);
+		if (quote) {
+			if (code === quote) quote = 0;
+		} else if (code === 34 || code === 39) {
+			quote = code;
+		} else if (code === 62) {
+			break;
+		}
+		openEnd++;
+	}
+	if (openEnd >= len || markup.charCodeAt(openEnd - 1) === 47) return null;
+	let closeStart = -1;
+	for (let pos = markup.lastIndexOf("</"); pos > openEnd; pos = markup.lastIndexOf("</", pos - 1)) {
+		if (pos + 5 >= len) continue;
+		const c2 = markup.charCodeAt(pos + 2) | 32;
+		const c3 = markup.charCodeAt(pos + 3) | 32;
+		const c4 = markup.charCodeAt(pos + 4) | 32;
+		if (c2 !== 115 || c3 !== 118 || c4 !== 103) continue;
+		let end = pos + 5;
+		while (end < len && markup.charCodeAt(end) <= 32) end++;
+		if (end < len && markup.charCodeAt(end) === 62) {
+			closeStart = pos;
+			break;
+		}
+	}
+	if (closeStart <= openEnd) return null;
+	const openTag = markup.slice(openStart, openEnd + 1);
+	const defs = [];
+	const body = [];
+	let i = openEnd + 1;
+	let depth = 0;
+	let chunkStart = -1;
+	let chunkTag = "";
+	while (i < closeStart) {
+		const lt = markup.indexOf("<", i);
+		if (lt < 0 || lt >= closeStart) break;
+		const next = markup.charCodeAt(lt + 1);
+		if (next === 33) {
+			if (markup.startsWith("<!--", lt)) {
+				const end = markup.indexOf("-->", lt + 4);
+				if (end < 0 || end >= closeStart) return null;
+				i = end + 3;
+				continue;
+			}
+			if (markup.startsWith("<![CDATA[", lt)) {
+				const end = markup.indexOf("]]>", lt + 9);
+				if (end < 0 || end >= closeStart) return null;
+				i = end + 3;
+				continue;
+			}
+			return null;
+		}
+		if (next === 63) {
+			const end = markup.indexOf("?>", lt + 2);
+			if (end < 0 || end >= closeStart) return null;
+			i = end + 2;
+			continue;
+		}
+		let gt = lt + 1;
+		quote = 0;
+		while (gt < closeStart) {
+			const c = markup.charCodeAt(gt);
+			if (quote) {
+				if (c === quote) quote = 0;
+			} else if (c === 34 || c === 39) {
+				quote = c;
+			} else if (c === 62) {
+				break;
+			}
+			gt++;
+		}
+		if (gt >= closeStart) return null;
+		if (next === 47) {
+			depth--;
+			if (depth < 0) return null;
+			if (depth === 0 && chunkStart >= 0) {
+				const rawChunk = markup.slice(chunkStart, gt + 1);
+				if (SVG_DEF_TAGS.has(chunkTag)) defs.push(rawChunk);
+				else body.push(rawChunk);
+				chunkStart = -1;
+				chunkTag = "";
+			}
+		} else {
+			let selfClosing = false;
+			let back = gt - 1;
+			while (back > lt && markup.charCodeAt(back) <= 32) back--;
+			if (markup.charCodeAt(back) === 47) selfClosing = true;
+			if (depth === 0) {
+				let nameEnd = lt + 1;
+				while (nameEnd < gt) {
+					const c = markup.charCodeAt(nameEnd);
+					if (c <= 32 || c === 47) break;
+					nameEnd++;
+				}
+				const tag = markup.slice(lt + 1, nameEnd).toLowerCase();
+				if (selfClosing) {
+					const rawChunk = markup.slice(lt, gt + 1);
+					if (SVG_DEF_TAGS.has(tag)) defs.push(rawChunk);
+					else body.push(rawChunk);
+				} else {
+					chunkStart = lt;
+					chunkTag = tag;
+					depth = 1;
+				}
+			} else if (!selfClosing) {
+				depth++;
+			}
+		}
+		i = gt + 1;
+	}
+	if (depth !== 0 || body.length < 2) return null;
+	let firstNodes = 0;
+	let splitIdx = 0;
+	for (let idx = 0; idx < body.length; idx++) {
+		const est = estimateSVGNodes(body[idx]);
+		if (splitIdx === 0 || firstNodes + est <= CHUNKED_SVG_BATCH_NODES) {
+			firstNodes += est;
+			splitIdx = idx + 1;
+		} else {
+			break;
+		}
+	}
+	if (splitIdx >= body.length) return null;
+	const firstMarkup = `${openTag}${defs.join("")}${body.slice(0, splitIdx).join("")}</svg>`;
+	return { firstMarkup, restChunks: body.slice(splitIdx) };
+}
+
+function getDocOverrideMap(doc) {
+	if (!doc || typeof doc !== "object") return null;
+	if (doc._pageOverrideMap instanceof Map) return doc._pageOverrideMap;
+	const map = new Map();
+	const raw = doc.pageOverrides;
+	if (Array.isArray(raw)) {
+		for (let i = 0; i < raw.length; i++) {
+			const item = raw[i];
+			if (typeof item?.index === "number") map.set(item.index, item);
+		}
+	} else if (raw && typeof raw === "object") {
+		for (const [key, item] of Object.entries(raw)) {
+			const idx = Number(key);
+			if (Number.isInteger(idx) && item && typeof item === "object") map.set(idx, item);
+		}
+	}
+	doc._pageOverrideMap = map;
+	return map;
 }
 
 function loadImageDataURL(entry) {
@@ -485,7 +708,11 @@ function ensureStandaloneSVGMarkup(svgText) {
 	let inject = "";
 	if (!/\bxmlns\s*=/i.test(head)) inject += ' xmlns="http://www.w3.org/2000/svg"';
 	if (svgText.includes("xlink:href") && !/\bxmlns:xlink\s*=/i.test(head)) inject += ' xmlns:xlink="http://www.w3.org/1999/xlink"';
-	return inject ? svgText.slice(0, end) + inject + svgText.slice(end) : svgText;
+	const selfClosing = svgText.charCodeAt(end - 1) === 47;
+	const styleInject = !selfClosing && !svgText.includes("image-orientation:none") ? "<style>image{image-orientation:none}</style>" : "";
+	if (!inject && !styleInject) return svgText;
+	const insertAt = selfClosing ? end - 1 : end;
+	return svgText.slice(0, insertAt) + inject + (selfClosing ? "/>" : ">" + styleInject) + svgText.slice(end + 1);
 }
 
 function safeSVGURL(value) {
@@ -883,6 +1110,7 @@ function patchSVGInPlace(oldSvg, newSvg, preserveHidden = null) {
 			if (preserveHidden.has(svgNodeKey(node))) node.classList.add("edit-text-source");
 		}
 	}
+	oldSvg._artworkMap = null;
 }
 
 export function resolveDefaultView({ viewportWidth = window.innerWidth, pageCount = 0, pageLayout = 1, page = null, rotation = 0 } = {}) {
@@ -1231,6 +1459,21 @@ export function createPageView(context) {
 		}
 		rt.svgMountTasks.clear();
 	};
+	const appendSVGMarkupBatch = (svg, batchMarkup) => {
+		const template = document.createElement("template");
+		template.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">${batchMarkup}</svg>`;
+		const tempRoot = template.content.firstElementChild;
+		if (!tempRoot) return;
+		if (batchMarkup.includes("<image")) {
+			const imgNodes = tempRoot.querySelectorAll("image");
+			for (let i = 0; i < imgNodes.length; i++) {
+				if (!imgNodes[i].hasAttribute("decoding")) imgNodes[i].setAttribute("decoding", "async");
+			}
+		}
+		const frag = document.createDocumentFragment();
+		while (tempRoot.firstChild) frag.append(document.adoptNode(tempRoot.firstChild));
+		svg.append(frag);
+	};
 	const flushChunkedSVGMount = (state, index = null) => {
 		const rt = state ? stateRuntime.get(state) : null;
 		if (!rt?.svgMountTasks?.size) return;
@@ -1241,6 +1484,14 @@ export function createPageView(context) {
 			}
 			rt.svgMountTasks.delete(idx);
 			if (task.openSeq !== state.openSeq || task.loadSeq !== state.pageLoadSeq || !task.svg.isConnected || task.surface._page !== task.page) return;
+			if (task.isMarkup) {
+				if (task.cursor < task.queue.length) {
+					const rest = task.queue.slice(task.cursor).join("");
+					task.cursor = task.queue.length;
+					if (rest) appendSVGMarkupBatch(task.svg, rest);
+				}
+				return;
+			}
 			if (task.cursor < task.queue.length) {
 				const frag = document.createDocumentFragment();
 				while (task.cursor < task.queue.length) frag.append(task.queue[task.cursor++]);
@@ -1254,11 +1505,11 @@ export function createPageView(context) {
 		}
 		for (const [idx, task] of [...rt.svgMountTasks]) finish(idx, task);
 	};
-	const scheduleChunkedSVGMount = (state, index, svg, shell, surface, page, queue) => {
+	const scheduleChunkedSVGMount = (state, index, svg, shell, surface, page, queue, isMarkup = false) => {
 		const rt = getRuntimeState(state);
 		cancelChunkedSVGMount(state, index);
 		const openSeq = state.openSeq, loadSeq = state.pageLoadSeq, editing = Boolean(state.editing);
-		const task = { openSeq, loadSeq, editing, svg, shell, surface, page, queue, cursor: 0, frame: 0 };
+		const task = { openSeq, loadSeq, editing, svg, shell, surface, page, queue, cursor: 0, frame: 0, isMarkup };
 		rt.svgMountTasks.set(index, task);
 		const step = () => {
 			task.frame = 0;
@@ -1268,15 +1519,27 @@ export function createPageView(context) {
 				return;
 			}
 			const started = performance.now();
-			const frag = document.createDocumentFragment();
-			let batchNodes = 0;
-			while (task.cursor < task.queue.length) {
-				const node = task.queue[task.cursor++];
-				frag.append(node);
-				batchNodes += node.childElementCount + 1;
-				if (batchNodes >= CHUNKED_SVG_BATCH_NODES || performance.now() - started >= CHUNKED_SVG_FRAME_BUDGET_MS) break;
+			if (task.isMarkup) {
+				let batchNodes = 0;
+				const parts = [];
+				while (task.cursor < task.queue.length) {
+					const chunk = task.queue[task.cursor++];
+					parts.push(chunk);
+					batchNodes += estimateSVGNodes(chunk);
+					if (batchNodes >= CHUNKED_SVG_BATCH_NODES || performance.now() - started >= CHUNKED_SVG_FRAME_BUDGET_MS) break;
+				}
+				if (parts.length) appendSVGMarkupBatch(svg, parts.join(""));
+			} else {
+				const frag = document.createDocumentFragment();
+				let batchNodes = 0;
+				while (task.cursor < task.queue.length) {
+					const node = task.queue[task.cursor++];
+					frag.append(node);
+					batchNodes += node.childElementCount + 1;
+					if (batchNodes >= CHUNKED_SVG_BATCH_NODES || performance.now() - started >= CHUNKED_SVG_FRAME_BUDGET_MS) break;
+				}
+				svg.append(frag);
 			}
-			svg.append(frag);
 			if (task.cursor < task.queue.length) {
 				task.frame = requestAnimationFrame(step);
 			} else {
@@ -1773,15 +2036,16 @@ export function createPageView(context) {
 			const extent = Math.min(SCROLL_SEGMENT_SIZE, view.total);
 			const heightText = `${extent}px`;
 			const metricsReady = Boolean(options?.metricsReady);
-			const rawScrollTop = options?.scrollTop ?? (metricsReady ? (view.scrollTop || 0) : viewport.scrollTop);
-			if (host.style.height !== heightText) {
-				host.style.height = heightText;
-				if (!metricsReady) {
-					pageView.invalidateWindowMetrics(view);
-					captureViewportMetrics(view);
-				}
+			const heightChanged = host.style.height !== heightText;
+			if (!metricsReady && (!view.metricsValid || !(view.viewportHeight > 0))) {
+				captureViewportMetrics(view);
 			}
+			const rawScrollTop = options?.scrollTop ?? (metricsReady ? (view.scrollTop || 0) : viewport.scrollTop);
 			const inset = pageView.windowInset(view);
+			if (heightChanged && !metricsReady) {
+				const padBottom = pageView.windowPadBottom(view);
+				view.scrollHeight = Math.max(view.viewportHeight || 0, extent + inset + padBottom);
+			}
 			const metrics = pageView.virtualScrollMetrics(view, inset);
 			const { height, maxTop, bottomInset, contentLogicalMax } = metrics;
 			const logicalMax = view.total > SCROLL_SEGMENT_SIZE ? contentLogicalMax + bottomInset : maxTop - inset;
@@ -1795,10 +2059,15 @@ export function createPageView(context) {
 				|| rawOrigin > view.total - extent + 1
 			);
 			const shouldWriteScroll = target !== null || (view.relativeScroll && atVirtualEdge && Math.abs(rawScrollTop - nextTop) >= 1);
+			const selection = host === context.el.svgHost && context.state.documentSelection ? document.getSelection() : null;
+			const selected = selection?.rangeCount && context.isDocumentSelection(selection.getRangeAt(0));
+			if (heightChanged) {
+				host.style.height = heightText;
+			}
 			if (shouldWriteScroll) {
 				viewport.scrollTop = nextTop;
 			}
-			const currentScrollTop = shouldWriteScroll ? (metricsReady ? Math.max(0, Math.min(maxTop, nextTop)) : viewport.scrollTop) : rawScrollTop;
+			const currentScrollTop = shouldWriteScroll ? Math.max(0, Math.min(maxTop, nextTop)) : rawScrollTop;
 			const activeLogical = view.total <= SCROLL_SEGMENT_SIZE && height > 0 ? currentScrollTop - inset : logical;
 			view.scrollTop = currentScrollTop;
 			view.logicalTop = activeLogical;
@@ -1807,8 +2076,6 @@ export function createPageView(context) {
 			const lastRow = pageView.virtualRowIndex(view, Math.min(view.origin + extent, activeLogical + height + view.overscan));
 			const first = rowMetrics(view, firstRow).start;
 			const last = rowMetrics(view, lastRow).end;
-			const selection = host === context.el.svgHost && context.state.documentSelection ? document.getSelection() : null;
-			const selected = selection?.rangeCount && context.isDocumentSelection(selection.getRangeAt(0));
 			let changed = false;
 			for (const [index, node] of nodes) {
 				if ((index < first || index > last) && view.release(node, index)) {
@@ -2440,6 +2707,13 @@ export function createPageView(context) {
 				return null;
 			}
 			try {
+				if (context.state.editing && pageView.displayMode() === "svg") {
+					const cached = context.state.pageCache.get(index);
+					const preShell = pageView.pageShell(index);
+					if (cached && !cached.previewOnly && !cached.hasObjectIDs && preShell && !preShell.classList.contains("rendered")) {
+						void pageView.queuePagePresentation(index, cached, openSeq, true);
+					}
+				}
 				const page = await pageView.loadPageData(index, { openSeq, priority: options.priority ?? 2, view: true,
 					refresh: context.state.editing && context.state.pageCache.get(index)?.previewOnly });
 				if (!current()) {
@@ -3312,19 +3586,43 @@ export function createPageView(context) {
 			if (deferredMore) pageView.scheduleTrimPageCache();
 		},
 
+		flushPendingFontAdds(tab = context.activeTab, state = tab?.state || context.state) {
+			const rt = state ? stateRuntime.get(state) : null;
+			if (!rt || !rt.pendingFontAdds.length) return;
+			const batch = rt.pendingFontAdds.splice(0);
+			if (tab !== context.activeTab || state !== context.state) return;
+			for (let i = 0; i < batch.length; i++) {
+				const item = batch[i];
+				if (!item || item.openSeq !== state.openSeq || item.loadSeq !== state.pageLoadSeq) continue;
+				const entry = item.entry;
+				if (!entry || state.svgFonts.has(entry.name)) continue;
+				document.fonts.add(entry.face);
+				svgFontBytes.set(entry.face, entry.byteSize);
+				state.svgFonts.set(entry.name, entry.face);
+				touchRetainedFont(rt, entry.name);
+			}
+		},
+
+		enqueuePendingFontAdd(entry, openSeq, loadSeq, tab = context.activeTab, state = tab?.state || context.state) {
+			if (!entry || tab !== context.activeTab || state !== context.state || openSeq !== state.openSeq || loadSeq !== state.pageLoadSeq) return;
+			if (state.svgFonts.has(entry.name)) return;
+			const rt = getRuntimeState(state);
+			rt.pendingFontAdds.push({ openSeq, loadSeq, entry });
+			if (!rt.fontAddScheduled) {
+				rt.fontAddScheduled = true;
+				queueMicrotask(() => {
+					rt.fontAddScheduled = false;
+					pageView.flushPendingFontAdds(tab, state);
+				});
+			}
+		},
+
 		async loadSVGFonts(fonts, openSeq, tab = context.activeTab, state = tab?.state || context.state, signal = null) {
 			const loadSeq = state.pageLoadSeq;
 			const rt = getRuntimeState(state);
 			const activeSession = () => tab === context.activeTab && state === context.state && openSeq === state.openSeq && loadSeq === state.pageLoadSeq;
 			const current = () => !signal?.aborted && activeSession();
 			if (!current() || !fonts.length) return;
-			const registerFont = entry => {
-				if (!entry || !activeSession() || state.svgFonts.has(entry.name)) return;
-				document.fonts.add(entry.face);
-				svgFontBytes.set(entry.face, entry.byteSize);
-				state.svgFonts.set(entry.name, entry.face);
-				touchRetainedFont(rt, entry.name);
-			};
 			const pendingRegister = [];
 			const ownedLoads = [];
 			const releaseOwnedLoads = () => {
@@ -3335,14 +3633,13 @@ export function createPageView(context) {
 				ownedLoads.length = 0;
 			};
 			const flushBatch = () => {
-				if (!pendingRegister.length || !activeSession()) {
-					pendingRegister.length = 0;
-					return;
-				}
-				for (let i = 0; i < pendingRegister.length; i++) {
-					registerFont(pendingRegister[i]);
+				if (pendingRegister.length && activeSession()) {
+					for (let i = 0; i < pendingRegister.length; i++) {
+						rt.pendingFontAdds.push({ openSeq, loadSeq, entry: pendingRegister[i] });
+					}
 				}
 				pendingRegister.length = 0;
+				pageView.flushPendingFontAdds(tab, state);
 			};
 			const poolLimit = Math.min(MAX_CONCURRENT_FONTS, Math.max(4, nativeHost?.parallelism || 4));
 			let cursor = 0;
@@ -3405,7 +3702,7 @@ export function createPageView(context) {
 							if (ready) ownedLoads.push({ key, loading });
 							else if (state.svgFontLoads.get(key) === loading) state.svgFontLoads.delete(key);
 						} else {
-							loading.then(val => { registerFont(val); }, () => {}).finally(() => {
+							loading.then(val => { pageView.enqueuePendingFontAdd(val, openSeq, loadSeq, tab, state); }, () => {}).finally(() => {
 								if (state.svgFontLoads.get(key) === loading) state.svgFontLoads.delete(key);
 							});
 						}
@@ -3435,41 +3732,57 @@ export function createPageView(context) {
 		async loadSVGFont(font, openSeq, loadSeq = context.state.pageLoadSeq, tab = context.activeTab, state = tab?.state || context.state, signal = null, deferAdd = false) {
 			const current = () => !signal?.aborted && tab === context.activeTab && state === context.state && openSeq === state.openSeq && loadSeq === state.pageLoadSeq;
 			if (!current()) return null;
-			const buildFace = async (sourceUrl, sourceBytes, fallbackSize) => {
+			const descriptors = { weight: String(font.weight), style: font.style };
+			const loadFaceFromSource = async (sourceUrl, sourceBytes, fallbackSize) => {
 				if (sourceUrl) {
+					if (sourceUrl.startsWith("/__native/resource/")) {
+						try {
+							const face = new FontFace(font.name, `url("${sourceUrl}")`, descriptors);
+							await face.load();
+							if (!current()) return null;
+							return { face, byteSize: fallbackSize };
+						} catch (err) {
+							if (err?.name === "AbortError" || !current()) return null;
+						}
+					}
 					try {
 						const response = await fetch(sourceUrl, { signal, priority: "high" });
 						if (response.ok) {
 							const buf = await response.arrayBuffer();
 							if (!current()) return null;
-							return { face: new FontFace(font.name, buf, { weight: String(font.weight), style: font.style }), byteSize: buf.byteLength || fallbackSize };
+							const face = new FontFace(font.name, buf, descriptors);
+							await face.load();
+							if (!current()) return null;
+							return { face, byteSize: buf.byteLength || fallbackSize };
 						}
 					} catch (err) {
 						if (err?.name === "AbortError" || !current()) return null;
 					}
-					return { face: new FontFace(font.name, `url("${sourceUrl}")`, { weight: String(font.weight), style: font.style }), byteSize: fallbackSize };
+					const face = new FontFace(font.name, `url("${sourceUrl}")`, descriptors);
+					await face.load();
+					if (!current()) return null;
+					return { face, byteSize: fallbackSize };
 				}
-				return { face: new FontFace(font.name, sourceBytes, { weight: String(font.weight), style: font.style }), byteSize: sourceBytes?.byteLength || fallbackSize };
+				const face = new FontFace(font.name, sourceBytes, descriptors);
+				await face.load();
+				if (!current()) return null;
+				return { face, byteSize: sourceBytes?.byteLength || fallbackSize };
 			};
-			let built;
+			let loaded;
 			if (font.url) {
-				built = await buildFace(font.url, null, font.size || 0);
+				loaded = await loadFaceFromSource(font.url, null, font.size || 0);
 			} else {
 				const data = font.data ? { bytes: font.data } : await context.callWASM("ofdgoSVGFontData", font.name);
 				if (!current()) return null;
-				built = data?.url
-					? await buildFace(data.url, null, data.size || 0)
-					: await buildFace("", data?.bytes, data?.bytes?.byteLength || 0);
+				loaded = data?.url
+					? await loadFaceFromSource(data.url, null, data.size || 0)
+					: await loadFaceFromSource("", data?.bytes, data?.bytes?.byteLength || 0);
 			}
-			if (!built || !current()) return null;
-			await built.face.load();
-			if (!current()) return null;
-			if (deferAdd) return { name: font.name, face: built.face, byteSize: built.byteSize };
-			document.fonts.add(built.face);
-			svgFontBytes.set(built.face, built.byteSize);
-			state.svgFonts.set(font.name, built.face);
-			touchRetainedFont(getRuntimeState(state), font.name);
-			return { name: font.name, face: built.face, byteSize: built.byteSize };
+			if (!loaded || !current()) return null;
+			const entry = { name: font.name, face: loaded.face, byteSize: loaded.byteSize };
+			if (deferAdd) return entry;
+			pageView.enqueuePendingFontAdd(entry, openSeq, loadSeq, tab, state);
+			return entry;
 		},
 
 		comparePageRenderTask(a, b) {
@@ -3621,23 +3934,37 @@ export function createPageView(context) {
 				if (context.activeTab !== tab || openSeq !== state.openSeq || loadSeq !== state.pageLoadSeq) return;
 				const rt = getRuntimeState(state);
 				const started = performance.now();
+				const twoPage = state.pageLayout > 1;
 				let newParsedMounted = 0;
 				let frameNodes = 0;
 				let mountedAny = 0;
+				let pairedRow = -1;
 				do {
 					const sorted = [...state.pagePresentQueue.values()].sort(pageView.comparePageRenderTask);
 					let picked = null;
-					for (let i = 0; i < sorted.length; i++) {
-						const candidate = sorted[i];
+					const evaluate = candidate => {
 						const detachedEntry = !state.editing ? state.detachedPages.get(candidate.index) : null;
 						const detachedHit = Boolean(detachedEntry && detachedEntry.page === candidate.page && detachedEntry.openSeq === candidate.openSeq);
 						const estNodes = detachedHit
 							? (detachedEntry.nodeCount || candidate.page.domNodes || (candidate.page.domNodes = estimateSVGNodes(candidate.page.svg)))
 							: (candidate.page.domNodes || (candidate.page.domNodes = estimateSVGNodes(candidate.page.svg)));
-						if (!detachedHit && newParsedMounted >= 1) continue;
-						if (mountedAny > 0 && frameNodes + estNodes > PRESENT_MAX_NODES_PER_FRAME) continue;
-						picked = { task: candidate, detachedHit, estNodes };
-						break;
+						const isPairedMate = twoPage && pairedRow >= 0 && Math.floor(candidate.index / 2) === pairedRow;
+						if (!detachedHit && newParsedMounted >= (isPairedMate ? 2 : 1)) return null;
+						if (mountedAny > 0 && frameNodes + estNodes > PRESENT_MAX_NODES_PER_FRAME) return null;
+						return { task: candidate, detachedHit, estNodes };
+					};
+					if (twoPage && pairedRow >= 0) {
+						for (let i = 0; i < sorted.length; i++) {
+							if (Math.floor(sorted[i].index / 2) !== pairedRow) continue;
+							const hit = evaluate(sorted[i]);
+							if (hit) { picked = hit; break; }
+						}
+					}
+					if (!picked) {
+						for (let i = 0; i < sorted.length; i++) {
+							const hit = evaluate(sorted[i]);
+							if (hit) { picked = hit; break; }
+						}
 					}
 					if (!picked) break;
 					const { task, detachedHit, estNodes } = picked;
@@ -3650,6 +3977,7 @@ export function createPageView(context) {
 							mountedAny++;
 							frameNodes += estNodes;
 							if (!detachedHit) newParsedMounted++;
+							if (twoPage && pairedRow < 0) pairedRow = Math.floor(task.index / 2);
 						}
 						task.resolve(null);
 					} catch (err) { task.reject(err); }
@@ -3730,7 +4058,22 @@ export function createPageView(context) {
 				}
 				return;
 			}
-			const svg = pageView.parseSVG(page.svg, `p${openSeq}-${index}`, state.svgImages, page);
+			const estNodes = page.domNodes || (page.domNodes = estimateSVGNodes(page.svg));
+			let svg = null;
+			let deferredMarkup = null;
+			if (!state.editing && !options.upgrade && !options.patch && estNodes > CHUNKED_SVG_NODE_THRESHOLD && page?.trustedSvg === true && !page?.previewOnly) {
+				const preparedMarkup = pageView.prepareSVGMarkup(page.svg, state.svgImages, page);
+				if (allSVGIdsHavePrefix(preparedMarkup, `p${index}-`)) {
+					const split = splitComplexSVGMarkup(preparedMarkup);
+					if (split) {
+						svg = pageView.parseSVG(split.firstMarkup, `p${openSeq}-${index}`, state.svgImages, page, { prepared: true });
+						deferredMarkup = split.restChunks;
+					}
+				}
+			}
+			if (!svg) {
+				svg = pageView.parseSVG(page.svg, `p${openSeq}-${index}`, state.svgImages, page);
+			}
 			svg.classList.add("ofd-svg");
 			if (options.upgrade && shell.classList.contains("rendered") && pageView.displayMode() === "raster") {
 				const existingRaster = surface.querySelector(":scope > .ofd-svg");
@@ -3819,21 +4162,21 @@ export function createPageView(context) {
 				? surface.querySelector(":scope > .edit-ink-preview") : null;
 			context.clearSurfaceOverlays(surface, false);
 			let deferredGroups = null;
-			const estNodes = page.domNodes || (page.domNodes = estimateSVGNodes(page.svg));
-			if (!state.editing && !options.upgrade && !options.patch && estNodes > CHUNKED_SVG_NODE_THRESHOLD && svg.childElementCount >= 3) {
+			if (!deferredMarkup && !state.editing && !options.upgrade && !options.patch && estNodes > CHUNKED_SVG_NODE_THRESHOLD && svg.childElementCount >= 3) {
 				const topChildren = [...svg.children];
-				let topGroups = 0;
+				let topContent = 0;
 				for (let i = 0; i < topChildren.length; i++) {
-					if ((topChildren[i].localName || topChildren[i].tagName || "").toLowerCase() === "g") topGroups++;
+					const tag = (topChildren[i].localName || topChildren[i].tagName || "").toLowerCase();
+					if (!SVG_DEF_TAGS.has(tag)) topContent++;
 				}
-				if (topGroups >= 2) {
+				if (topContent >= 2) {
 					const pending = [];
 					let keptNodes = 0;
 					let keptAnyContent = false;
 					for (let i = 0; i < topChildren.length; i++) {
 						const child = topChildren[i];
 						const tag = (child.localName || child.tagName || "").toLowerCase();
-						if (tag === "defs") continue;
+						if (SVG_DEF_TAGS.has(tag)) continue;
 						const childWeight = child.childElementCount + 1;
 						if (!keptAnyContent || keptNodes + childWeight <= CHUNKED_SVG_BATCH_NODES) {
 							keptNodes += childWeight;
@@ -3848,7 +4191,8 @@ export function createPageView(context) {
 			}
 			surface.replaceChildren(svg);
 			surface._page = page;
-			if (deferredGroups) scheduleChunkedSVGMount(state, index, svg, shell, surface, page, deferredGroups);
+			if (deferredMarkup) scheduleChunkedSVGMount(state, index, svg, shell, surface, page, deferredMarkup, true);
+			else if (deferredGroups) scheduleChunkedSVGMount(state, index, svg, shell, surface, page, deferredGroups, false);
 			if (preservedInk) surface.append(preservedInk);
 			if (textLayer instanceof Node && !state.editing && !page.textDeferred) {
 				delete shell.dataset.textPending;
@@ -4685,18 +5029,23 @@ export function createPageView(context) {
 					doc.pages[index] = existing;
 				}
 			}
+			const overrideMap = getDocOverrideMap(doc);
 			if (Array.isArray(doc.pageOverrides)) {
-				const item = doc.pageOverrides.find(entry => entry?.index === index);
+				const item = overrideMap?.get(index);
 				if (item) {
 					item.width = width;
 					item.height = height;
 				} else {
 					const info = doc.pages?.[index];
-					doc.pageOverrides.push({ index, id: info?.id ?? String(index + 1), width, height, hasOpenAction: Boolean(info?.hasOpenAction) });
+					const entry = { index, id: info?.id ?? String(index + 1), width, height, hasOpenAction: Boolean(info?.hasOpenAction) };
+					doc.pageOverrides.push(entry);
+					overrideMap?.set(index, entry);
 				}
 			} else if (doc.pageOverrides && typeof doc.pageOverrides === "object") {
-				const prev = doc.pageOverrides[index];
-				doc.pageOverrides[index] = prev && typeof prev === "object" ? { ...prev, width, height } : { index, width, height };
+				const prev = overrideMap?.get(index) || doc.pageOverrides[index];
+				const next = prev && typeof prev === "object" ? { ...prev, width, height } : { index, width, height };
+				doc.pageOverrides[index] = next;
+				overrideMap?.set(index, next);
 			}
 			const thumbButton = targetState.thumbnailWindow?.nodes.get(index);
 			if (thumbButton) {
@@ -5832,8 +6181,7 @@ export function createPageView(context) {
 							revokeThumbNode(img);
 							if (img.parentNode !== container || openSeq !== context.state.openSeq) return;
 							try {
-								const fallback = pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage);
-								fallback.classList.add("thumb-svg");
+								const fallback = createIsolatedThumbNode(pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage, { isolated: true }));
 								img.replaceWith(fallback);
 								container._svgNode = fallback;
 							} catch {
@@ -5853,7 +6201,7 @@ export function createPageView(context) {
 						container.dataset.renderKey = renderKey;
 						container._page = resolvedPage;
 					};
-					const inlineInfo = canInlineThumbImages(resolvedPage, context.state.svgImages);
+					const inlineInfo = canInlineThumbImages(resolvedPage, context.state.svgImages, svgText);
 					if (inlineInfo?.ready) {
 						const standalone = resolveThumbBlobMarkup(svgText, resolvedPage, context.state.svgImages);
 						if (standalone) {
@@ -5873,11 +6221,10 @@ export function createPageView(context) {
 								if (standalone) {
 									mountBlobImg(standalone);
 								} else {
-									const svg = pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage);
-									svg.classList.add("thumb-svg");
+									const isolated = createIsolatedThumbNode(pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage, { isolated: true }));
 									container.classList.remove("pending", "error");
-									container.replaceChildren(svg);
-									container._svgNode = svg;
+									container.replaceChildren(isolated);
+									container._svgNode = isolated;
 									delete container.dataset.pendingRenderKey;
 									container.dataset.renderKey = renderKey;
 									container._page = resolvedPage;
@@ -5895,11 +6242,10 @@ export function createPageView(context) {
 						return;
 					}
 				}
-				const svg = pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage);
-				svg.classList.add("thumb-svg");
+				const isolated = createIsolatedThumbNode(pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage, { isolated: true }));
 				container.classList.remove("pending", "error");
-				container.append(svg);
-				container._svgNode = svg;
+				container.append(isolated);
+				container._svgNode = isolated;
 				container.dataset.renderKey = renderKey;
 				container._page = resolvedPage;
 			} catch {
@@ -6974,26 +7320,29 @@ export function createPageView(context) {
 			return root;
 		},
 
-		parseSVG(svgText, prefix = "", images = context.state.svgImages, page = null) {
-			const trusted = page?.trustedSvg === true;
-			const hasPlaceholderImage = svgText.includes('="ofdgo-image-');
-			const imgSig = hasPlaceholderImage ? pageImageSignature(page, images) : "";
-			let markup = svgText;
-			if (hasPlaceholderImage) {
-				if (page && page._resolvedSvg !== undefined && page._resolvedImageSig === imgSig) {
-					markup = page._resolvedSvg;
-				} else {
-					markup = svgText.replace(/(\b(?:xlink:)?href)="(ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+))"/g, (match, attr, name) => {
-						const entry = images.get(name);
-						return entry ? `${attr}="${entry.url}"` : "";
-					});
-					if (page) {
-						page._resolvedSvg = markup;
-						page._resolvedImageSig = imgSig;
-					}
-				}
+		prepareSVGMarkup(svgText, images = context.state.svgImages, page = null) {
+			if (!svgText.includes('="ofdgo-image-')) return svgText;
+			const imgSig = pageImageSignature(page, images);
+			if (page && page._resolvedSvg !== undefined && page._resolvedImageSig === imgSig) return page._resolvedSvg;
+			const markup = svgText.replace(/(\b(?:xlink:)?href)="(ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+))"/g, (match, attr, name) => {
+				const entry = images.get(name);
+				return entry ? `${attr}="${entry.url}"` : "";
+			});
+			if (page) {
+				page._resolvedSvg = markup;
+				page._resolvedImageSig = imgSig;
 			}
-			const hasLocalID = !!prefix && (markup.includes('id="') || markup.includes("id='"));
+			return markup;
+		},
+
+		parseSVG(svgText, prefix = "", images = context.state.svgImages, page = null, options = null) {
+			const trusted = page?.trustedSvg === true;
+			const prepared = Boolean(options?.prepared);
+			const isolated = Boolean(options?.isolated);
+			const hasPlaceholderImage = !prepared && svgText.includes('="ofdgo-image-');
+			const imgSig = hasPlaceholderImage ? pageImageSignature(page, images) : "";
+			let markup = hasPlaceholderImage ? pageView.prepareSVGMarkup(svgText, images, page) : svgText;
+			const hasLocalID = !isolated && !!prefix && (markup.includes('id="') || markup.includes("id='"));
 			let needsPrefixWalk = hasLocalID;
 			if (hasLocalID) {
 				const scopeMatch = /^([pt])\d+-(\d+)$/.exec(prefix);

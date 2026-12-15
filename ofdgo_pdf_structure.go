@@ -1684,8 +1684,102 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 	if err != nil {
 		return err
 	}
+	if objects, ok := p.validateProjectedStructureObjects(ctx, &root); ok {
+		_, err = p.editor.addValidatedStructureXML(ctx, CustomTag{TypeID: pdfStructureTagType, NameSpace: pdfStructureNamespace}, data, objects)
+		return err
+	}
 	_, err = p.editor.addStructureXML(ctx, CustomTag{TypeID: pdfStructureTagType, NameSpace: pdfStructureNamespace}, data)
 	return err
+}
+
+// validateProjectedStructureObjects 在内存直接核对自产逻辑结构全部ObjectRef引用，命中时免去整包快照重建
+// 入参: ctx 取消Context, root 已完成裁剪的逻辑结构树根
+// 返回: map[string]map[string]bool 已验证的页级图元引用集合, bool 是否全部在内存完成快速校验
+func (p *pdfImporter) validateProjectedStructureObjects(ctx context.Context, root *StructureNode) (map[string]map[string]bool, bool) {
+	if p == nil || p.editor == nil || root == nil {
+		return nil, false
+	}
+	e := p.editor
+	pageMap := make(map[string]int, len(e.pages))
+	for i := range e.pages {
+		if id := editorResourceID(e.pages[i].ID); id != "" {
+			pageMap[id] = i
+		}
+	}
+	pagePositions := make(map[int]map[string]editorObjectPosition)
+	result := make(map[string]map[string]bool)
+	var walk func(node *StructureNode) bool
+	walk = func(node *StructureNode) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if node.Namespace == pdfStructureNamespace && node.Name == "ObjectRef" {
+			pageRef := ""
+			for _, attr := range node.Attributes {
+				if attr.Name == "PageRef" {
+					pageRef = attr.Value
+					break
+				}
+			}
+			pageKey := editorResourceID(pageRef)
+			pageIdx, exists := pageMap[pageKey]
+			if !exists {
+				return false
+			}
+			content := &e.pages[pageIdx]
+			if e.source != nil && e.source.pages[content.ID] != nil && e.source.pages[content.ID].original == nil {
+				return false
+			}
+			positions := pagePositions[pageIdx]
+			if positions == nil {
+				positions = e.objectPositions(content)
+				pagePositions[pageIdx] = positions
+			}
+			annotOK := e.source != nil && e.source.annotationPages[content.ID]
+			var annotObjs map[string]bool
+			if annotOK && p.committedAnnotObjects != nil {
+				annotObjs = p.committedAnnotObjects[pageKey]
+			}
+			text := node.Text
+			for len(text) > 0 {
+				part := text
+				if comma := strings.IndexByte(text, ','); comma >= 0 {
+					part = text[:comma]
+					text = text[comma+1:]
+				} else {
+					text = ""
+				}
+				objKey := editorResourceID(part)
+				if objKey == "" {
+					return false
+				}
+				_, found := positions[part]
+				if !found && objKey != part {
+					_, found = positions[objKey]
+				}
+				if !found && annotObjs != nil {
+					found = annotObjs[objKey]
+				}
+				if !found {
+					return false
+				}
+				if result[pageKey] == nil {
+					result[pageKey] = make(map[string]bool)
+				}
+				result[pageKey][objKey] = true
+			}
+		}
+		for i := range node.Children {
+			if !walk(&node.Children[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if !walk(root) {
+		return nil, false
+	}
+	return result, true
 }
 
 // prunePDFStructureNodes 递归剪枝选页后不含任何选中页图元引用的空结构子树
@@ -1973,6 +2067,10 @@ func (p *pdfImporter) preservePDFObject(ctx context.Context, name string, object
 	data, err := values.encodeAuxiliaryXML(name, object)
 	if err != nil {
 		return err
+	}
+	if p.batchAnnotations && p.pendingAuxiliary != nil && p.editor != nil {
+		*p.pendingAuxiliary = append(*p.pendingAuxiliary, data)
+		return ctx.Err()
 	}
 	_, err = p.editor.addStructureXML(ctx, CustomTag{TypeID: pdfAuxiliaryTagType, NameSpace: pdfStructureNamespace}, data)
 	return err

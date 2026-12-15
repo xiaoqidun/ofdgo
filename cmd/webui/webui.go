@@ -74,7 +74,7 @@ type staticAsset struct {
 	brOnce       sync.Once
 	brData       atomic.Pointer[[]byte]
 	gzOnce       sync.Once
-	gzData       []byte
+	gzData       atomic.Pointer[[]byte]
 }
 
 func main() {
@@ -90,83 +90,6 @@ func main() {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-// ServeHTTP 处理静态资产请求
-// 入参: w 响应写入器, r HTTP请求
-func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-		return
-	}
-	cleaned := path.Clean("/" + r.URL.Path)
-	if cleaned != "/" && strings.HasSuffix(r.URL.Path, "/") {
-		http.NotFound(w, r)
-		return
-	}
-	name := strings.TrimPrefix(cleaned, "/")
-	if name == "" {
-		name = "index.html"
-	}
-	s.load()
-	asset := s.assets[name]
-	if asset == nil {
-		http.NotFound(w, r)
-		return
-	}
-	var encoding string
-	var streaming bool
-	if asset.compressible {
-		br, gz := parseAcceptEncoding(r.Header.Get("Accept-Encoding"))
-		if len(asset.raw) >= largeAssetSize {
-			if br && asset.brData.Load() != nil {
-				encoding = "br"
-			} else if gz && r.Method != http.MethodHead {
-				encoding, streaming = "gzip", true
-			}
-		} else if br {
-			encoding = "br"
-		} else if gz {
-			encoding = "gzip"
-		}
-	}
-	etag := `"` + s.etagPrefix + `"`
-	if encoding != "" {
-		etag = `"` + s.etagPrefix + `-` + encoding + `"`
-	}
-	header := w.Header()
-	header.Set("Cache-Control", "no-cache")
-	header.Set("ETag", etag)
-	header.Set("X-OFDGo-Checksum", s.checksum)
-	header.Set("X-OFDGo-Build-Version", build.Version)
-	header.Set("Content-Type", asset.contentType)
-	if asset.compressible {
-		header.Set("Vary", "Accept-Encoding")
-	}
-	for item := range strings.SplitSeq(r.Header.Get("If-None-Match"), ",") {
-		item = strings.TrimSpace(item)
-		if item == "*" || strings.TrimPrefix(item, "W/") == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	if encoding != "" {
-		header.Set("Content-Encoding", encoding)
-	}
-	if streaming {
-		w.WriteHeader(http.StatusOK)
-		writer, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
-		_, _ = writer.Write(asset.raw)
-		_ = writer.Close()
-		return
-	}
-	payload := asset.compress(encoding)
-	header.Set("Content-Length", strconv.Itoa(len(payload)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	_, _ = w.Write(payload)
 }
 
 // newAssetServer 创建WebUI资产服务
@@ -200,6 +123,78 @@ func parseAcceptEncoding(header string) (br, gz bool) {
 		}
 	}
 	return br, gz
+}
+
+// ServeHTTP 处理静态资产请求
+// 入参: w 响应写入器, r HTTP请求
+func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+	cleaned := path.Clean("/" + r.URL.Path)
+	if cleaned != "/" && strings.HasSuffix(r.URL.Path, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	name := strings.TrimPrefix(cleaned, "/")
+	if name == "" {
+		name = "index.html"
+	}
+	s.load()
+	asset := s.assets[name]
+	if asset == nil {
+		http.NotFound(w, r)
+		return
+	}
+	var encoding string
+	if asset.compressible {
+		br, gz := parseAcceptEncoding(r.Header.Get("Accept-Encoding"))
+		if len(asset.raw) >= largeAssetSize {
+			if br && asset.brData.Load() != nil {
+				encoding = "br"
+			} else if gz && (asset.gzData.Load() != nil || r.Method != http.MethodHead) {
+				encoding = "gzip"
+			}
+		} else if br {
+			encoding = "br"
+		} else if gz {
+			encoding = "gzip"
+		}
+	}
+	etag := `"` + s.etagPrefix + `"`
+	if encoding != "" {
+		etag = `"` + s.etagPrefix + `-` + encoding + `"`
+	}
+	header := w.Header()
+	header.Set("Cache-Control", "no-cache")
+	header.Set("ETag", etag)
+	header.Set("X-OFDGo-Checksum", s.checksum)
+	header.Set("X-OFDGo-Build-Version", build.Version)
+	header.Set("Content-Type", asset.contentType)
+	header.Set("Cross-Origin-Opener-Policy", "same-origin")
+	header.Set("Cross-Origin-Embedder-Policy", "require-corp")
+	header.Set("Cross-Origin-Resource-Policy", "same-origin")
+	if asset.compressible {
+		header.Set("Vary", "Accept-Encoding")
+	}
+	for item := range strings.SplitSeq(r.Header.Get("If-None-Match"), ",") {
+		item = strings.TrimSpace(item)
+		if item == "*" || strings.TrimPrefix(item, "W/") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	if encoding != "" {
+		header.Set("Content-Encoding", encoding)
+	}
+	payload := asset.compress(encoding)
+	header.Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(payload)
 }
 
 // load 初始化资产索引与校验值
@@ -276,9 +271,10 @@ func (a *staticAsset) compress(encoding string) []byte {
 			writer, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 			_, _ = writer.Write(a.raw)
 			_ = writer.Close()
-			a.gzData = buf.Bytes()
+			data := buf.Bytes()
+			a.gzData.Store(&data)
 		})
-		return a.gzData
+		return *a.gzData.Load()
 	default:
 		return a.raw
 	}

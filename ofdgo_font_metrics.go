@@ -130,11 +130,12 @@ type ShapedGlyph struct {
 
 // ResolvedFont 保存字体来源和只读字体数据，不将外部字体写入文档
 type ResolvedFont struct {
-	Data   []byte
-	Source string
-	Face   *FontFace
-	Exact  bool
-	digest [32]byte
+	Data        []byte
+	Source      string
+	Face        *FontFace
+	Exact       bool
+	digest      [32]byte
+	lazyMetrics *sfntFontMetrics
 }
 
 // PreparedFont 保存绘制用字体及GID、CID到包装字符的映射，所有数据只读
@@ -258,6 +259,27 @@ type fontShaper struct {
 // shapingFace 固定双向排版的字体来源，不隐式替换字体
 type shapingFace struct{ face *typefont.Face }
 
+// available 判断已准备字体是否具备可用字库数据或表级按需度量实例
+// 返回: bool 是否可用
+func (p *PreparedFont) available() bool {
+	return p != nil && (len(p.Data) > 0 || p.lazyMetrics != nil)
+}
+
+// materializeData 按需物化已准备字体的完整只读独立SFNT字节，已物化时零拷贝返回
+// 返回: []byte 只读完整字体字节, error 不可用或读盘错误
+func (p *PreparedFont) materializeData() ([]byte, error) {
+	if p == nil {
+		return nil, fmt.Errorf("empty font data")
+	}
+	if len(p.Data) > 0 && !(len(p.Data) == len(lightMetricsSentinel) && p.Data[0] == lightMetricsSentinel[0]) {
+		return p.Data, nil
+	}
+	if p.lazyMetrics != nil {
+		return p.lazyMetrics.materializeData()
+	}
+	return nil, fmt.Errorf("empty font data")
+}
+
 // ResolveFont 使用配置的字体后端解析资源，保留精确匹配与回退的区别
 // 页面取消及后端取消、超时结果不缓存，后续调用可重试
 // 入参: id 字体资源标识, exact 是否要求精确匹配
@@ -309,10 +331,72 @@ func (r *Renderer) PrepareFont(id string) (*PreparedFont, error) {
 func (r *Renderer) prepareFontNative(id string) (*PreparedFont, error) {
 	switch r.backends.Fonts.(type) {
 	case SFNTBackend, *SFNTBackend:
-		return r.prepareFont(id, false)
+		return r.prepareFontLazy(id)
 	default:
 		return r.prepareFont(id, true)
 	}
+}
+
+// prepareFontLazy 为支持表级懒加载的原生渲染与导出路径准备字体，外部磁盘字体零整文件物化
+// 入参: id 字体资源标识
+// 返回: *PreparedFont 绘制字体, error 字体解析错误
+func (r *Renderer) prepareFontLazy(id string) (*PreparedFont, error) {
+	if r.pageContext != nil {
+		if err := r.pageContext.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !isBuiltinSFNTBackend(r.backends.Fonts) {
+		return r.prepareFont(id, true)
+	}
+	origID := id
+	definition := r.fontDefinition(id)
+	if definition != nil && definition.ID != "" {
+		id = definition.ID
+	}
+	if definition != nil && definition.FontFile != "" {
+		return r.prepareFont(id, false)
+	}
+	if r.fontSourcesCache != nil && r.fontSourcesCache.preparedLazy != nil {
+		if cached := r.fontSourcesCache.preparedLazy[id]; cached != nil && cached.definition == definition {
+			if origID != id {
+				r.fontSourcesCache.preparedLazy[origID] = cached
+			}
+			return cached, nil
+		}
+	}
+	resolved, err := r.resolveFontSourceMode(r.backends.Fonts, id, false, true)
+	if err != nil {
+		return nil, err
+	}
+	definition = r.fontDefinition(id)
+	if definition != nil && definition.ID != "" {
+		id = definition.ID
+	}
+	if definition != nil && definition.FontFile != "" {
+		return r.prepareFont(id, false)
+	}
+	prepared := &PreparedFont{ResolvedFont: resolved, definition: definition}
+	if r.fontSourcesCache != nil {
+		if r.fontSourcesCache.preparedLazy == nil {
+			r.fontSourcesCache.preparedLazy = make(map[string]*PreparedFont)
+		}
+		r.fontSourcesCache.preparedLazy[id] = prepared
+		if origID != id {
+			r.fontSourcesCache.preparedLazy[origID] = prepared
+		}
+	}
+	return prepared, nil
+}
+
+// preparedMetricsLazy 优先零锁返回表级懒加载度量，否则回退标准度量缓存
+// 入参: prepared 已准备字体
+// 返回: FontMetrics 字体度量, error 解析错误
+func (r *Renderer) preparedMetricsLazy(prepared *PreparedFont) (FontMetrics, error) {
+	if prepared != nil && prepared.lazyMetrics != nil {
+		return prepared.lazyMetrics, nil
+	}
+	return r.preparedMetrics(prepared)
 }
 
 // prepareFont 按是否构建私用区映射准备并缓存字体，健康SFNT在原生路径零拷贝直通
@@ -494,6 +578,9 @@ func (r *Renderer) resetFontBackendCache() {
 	if r.fontSourcesCache != nil {
 		r.fontSourcesCache.fallback = ResolvedFont{}
 		r.fontSourcesCache.fallbackRead = false
+		r.fontSourcesCache.lazyFallback = ResolvedFont{}
+		r.fontSourcesCache.lazyFallbackRead = false
+		r.fontSourcesCache.preparedLazy = nil
 	}
 	r.fontMetrics = newRenderCache[[32]byte, FontMetrics](runtime, 64<<20)
 	r.glyphOutlines = newShardedGlyphOutlineCache(runtime, 16<<20)
@@ -531,10 +618,15 @@ func (SFNTBackend) OpenFont(data []byte) (FontMetrics, error) {
 	return openSFNTFont(data, [32]byte{}, false)
 }
 
-// OpenFontByDigest 校验并按真实SHA-256摘要解析独立SFNT数据，防止未校验外部摘要污染共享缓存
+// OpenFontByDigest 校验缓存命中字节一致以避免重复SHA-256，未命中或外部伪造摘要时按真实摘要解析
 // 入参: data 字体数据, digest 可选内容SHA-256摘要
 // 返回: FontMetrics 字体度量, error 解析错误
 func (SFNTBackend) OpenFontByDigest(data []byte, digest [32]byte) (FontMetrics, error) {
+	if digest != ([32]byte{}) && len(data) > 0 {
+		if sfnt, raw, ok := basefont.LookupSFNTCachedVerified(digest, data); ok {
+			return newSFNTFontMetricsFromCached(sfnt, raw, digest), nil
+		}
+	}
 	var verified [32]byte
 	if len(data) > 0 {
 		verified = sha256.Sum256(data)
@@ -599,18 +691,29 @@ func (SFNTBackend) SubsetSourceFont(data []byte, usage FontUsage) ([]byte, error
 	return basefont.SubsetSourceSFNT(data, u), nil
 }
 
-// cachedWrite 返回只读缓存的字体字节与摘要，未修改表时零拷贝复用原独立字体切片
-// 返回: []byte 只读字体数据, [32]byte 内容摘要
+// cachedWrite 返回只读缓存的字体字节与摘要，未修改表时零拷贝复用原独立字体切片，懒字体按需物化
+// 返回: []byte 只读字体数据, [32]byte 内容或表目录摘要
 func (f sfntFontMetrics) cachedWrite() ([]byte, [32]byte) {
 	f.bounds.writeOnce.Do(func() {
 		if len(f.raw) > 0 {
 			f.bounds.written = f.raw
-		} else if data, err := f.SFNT.SerializedOTF(); err == nil {
+		} else if data, err := f.SFNT.MaterializeOTF(); err == nil {
 			f.bounds.written = data
 		}
-		f.bounds.digest = sha256.Sum256(f.bounds.written)
+		if f.bounds.digest == ([32]byte{}) {
+			f.bounds.digest = sha256.Sum256(f.bounds.written)
+		}
 	})
 	return f.bounds.written, f.bounds.digest
+}
+
+// materializeData 按需物化只读完整单字体字节，懒加载字体仅在显式需要整字体字节时读盘
+// 返回: []byte 只读独立SFNT字节, error 读取或序列化错误
+func (f sfntFontMetrics) materializeData() ([]byte, error) {
+	if len(f.raw) > 0 {
+		return f.raw, nil
+	}
+	return f.SFNT.MaterializeOTF()
 }
 
 // Write 返回字体数据，不修改字体元信息
@@ -620,10 +723,9 @@ func (f sfntFontMetrics) Write() []byte {
 	return slices.Clone(data)
 }
 
-// resolvedWrite 复用只读写出数据、摘要与首个字面信息，避免重复解析SFNT表
-// 返回: []byte 字体字节, [32]byte 内容摘要, FontFace 字面信息, error 解析错误
-func (f sfntFontMetrics) resolvedWrite() ([]byte, [32]byte, FontFace, error) {
-	data, digest := f.cachedWrite()
+// resolvedFace 仅读取已加载name、head与OS/2小表获取字面信息，不触发懒字体整文件物化
+// 返回: FontFace 字面信息, error 名称表错误
+func (f sfntFontMetrics) resolvedFace() (FontFace, error) {
 	f.bounds.faceOnce.Do(func() {
 		face := basefont.TableFaceInfo(f.Tables, 0, 0xffff, 0xffff)
 		if face.FullName == "" {
@@ -633,9 +735,20 @@ func (f sfntFontMetrics) resolvedWrite() ([]byte, [32]byte, FontFace, error) {
 		f.bounds.face = FontFace(face)
 	})
 	if f.bounds.faceErr != nil {
-		return nil, [32]byte{}, FontFace{}, f.bounds.faceErr
+		return FontFace{}, f.bounds.faceErr
 	}
-	return data, digest, f.bounds.face, nil
+	return f.bounds.face, nil
+}
+
+// resolvedWrite 复用只读写出数据、摘要与首个字面信息，避免重复解析SFNT表
+// 返回: []byte 字体字节, [32]byte 内容摘要, FontFace 字面信息, error 解析错误
+func (f sfntFontMetrics) resolvedWrite() ([]byte, [32]byte, FontFace, error) {
+	data, digest := f.cachedWrite()
+	face, err := f.resolvedFace()
+	if err != nil {
+		return nil, [32]byte{}, FontFace{}, err
+	}
+	return data, digest, face, nil
 }
 
 // GlyphOutline 返回基线原点、纵轴向下的字形轮廓
@@ -821,6 +934,33 @@ func openFontWithDigest(backend FontBackend, data []byte, digest [32]byte, immut
 	return backend.OpenFont(data)
 }
 
+// newSFNTFontMetricsFromCached 基于已缓存的只读SFNT与完整只读字节构造字体度量实例
+// 入参: sfnt 只读SFNT实例, raw 完整只读独立字体字节, digest 内容摘要
+// 返回: *sfntFontMetrics 字体度量实例
+func newSFNTFontMetricsFromCached(sfnt *basefont.SFNT, raw []byte, digest [32]byte) *sfntFontMetrics {
+	var singleRaw []byte
+	if len(raw) >= 12 && !bytes.HasPrefix(raw, []byte("ttcf")) {
+		singleRaw = raw
+	}
+	metrics := &sfntFontMetrics{SFNT: sfnt, raw: singleRaw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
+	if digest != ([32]byte{}) && len(singleRaw) > 0 {
+		metrics.bounds.written = singleRaw
+		metrics.bounds.digest = digest
+		metrics.bounds.writeOnce.Do(func() {})
+	}
+	metrics.fontShaper = &fontShaper{metrics: metrics}
+	return metrics
+}
+
+// newLazySFNTFontMetrics 基于表级按需SFNT与元数据表目录指纹构造零整文件读盘的字体度量实例
+// 入参: sfnt 表级按需SFNT实例, digest 元数据表目录指纹
+// 返回: *sfntFontMetrics 懒加载字体度量实例
+func newLazySFNTFontMetrics(sfnt *basefont.SFNT, digest [32]byte) *sfntFontMetrics {
+	metrics := &sfntFontMetrics{SFNT: sfnt, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{digest: digest}}
+	metrics.fontShaper = &fontShaper{metrics: metrics}
+	return metrics
+}
+
 // openSFNTFont 按可选摘要复用进程级只读SFNT缓存构建字体度量
 // 入参: data 字体字节, digest 可选SHA-256摘要, immutable 调用方是否保证data只读不可变
 // 返回: FontMetrics 字体度量, error 解析错误
@@ -842,18 +982,7 @@ func openSFNTFont(data []byte, digest [32]byte, immutable bool) (FontMetrics, er
 	if err != nil {
 		return nil, err
 	}
-	var raw []byte
-	if len(converted) >= 12 && !bytes.HasPrefix(converted, []byte("ttcf")) {
-		raw = converted
-	}
-	metrics := &sfntFontMetrics{SFNT: sfnt, raw: raw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
-	if digest != ([32]byte{}) && len(raw) > 0 {
-		metrics.bounds.written = raw
-		metrics.bounds.digest = digest
-		metrics.bounds.writeOnce.Do(func() {})
-	}
-	metrics.fontShaper = &fontShaper{metrics: metrics}
-	return metrics, nil
+	return newSFNTFontMetricsFromCached(sfnt, converted, digest), nil
 }
 
 // canonicalLanguageTag 按BCP47语法校验并规范化语言标签，不引入外部语言包

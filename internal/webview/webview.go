@@ -137,6 +137,7 @@ type host struct {
 	fontCtx             context.Context
 	fontCancel          context.CancelFunc
 	fonts               []map[string]any
+	fontEntries         []nativeFontEntry
 	fontFiles           map[string]string
 	fontCache           fontDataCache
 	fontFlightMu        sync.Mutex
@@ -355,6 +356,70 @@ type fontIndexCache struct {
 	Entries  map[string]fontIndexEntry `json:"entries"`
 }
 
+// nativeFontEntry 保存宿主系统字体的强类型元数据及本地文件路径，供原生侧轻量选定默认字体
+type nativeFontEntry struct {
+	face basefont.Face
+	path string
+}
+
+// directRawFont 描述强类型callRaw页面响应中的单个字体元数据
+type directRawFont struct {
+	Name   string `json:"name"`
+	Weight int    `json:"weight"`
+	Style  string `json:"style"`
+	URL    string `json:"url,omitempty"`
+	Size   int    `json:"size,omitempty"`
+	Data   any    `json:"data,omitempty"`
+}
+
+// directRawImage 描述强类型callRaw页面响应中的单个图像元数据
+type directRawImage struct {
+	Name  string `json:"name"`
+	MIME  string `json:"mime"`
+	URL   string `json:"url,omitempty"`
+	Size  int    `json:"size,omitempty"`
+	Bytes any    `json:"bytes,omitempty"`
+}
+
+// directRawPageData 描述强类型callRaw页面响应的业务数据段
+type directRawPageData struct {
+	Index           int              `json:"index"`
+	Number          int              `json:"number"`
+	ID              string           `json:"id"`
+	Width           float64          `json:"width"`
+	Height          float64          `json:"height"`
+	PreviewOnly     bool             `json:"previewOnly"`
+	SVG             string           `json:"svg"`
+	TrustedSVG      bool             `json:"trustedSvg,omitempty"`
+	TextDeferred    bool             `json:"textDeferred,omitempty"`
+	ObjectsDeferred bool             `json:"objectsDeferred,omitempty"`
+	HasOpenAction   *bool            `json:"hasOpenAction,omitempty"`
+	Text            json.RawMessage  `json:"text"`
+	Annotations     json.RawMessage  `json:"annotations"`
+	Links           []any            `json:"links"`
+	Objects         *[]any           `json:"objects,omitempty"`
+	Fonts           []directRawFont  `json:"fonts"`
+	Images          []directRawImage `json:"images"`
+}
+
+// directRawPageEnvelope 描述强类型callRaw页面响应的顶层帧元数据信封
+type directRawPageEnvelope struct {
+	OK            bool               `json:"ok"`
+	Error         string             `json:"error,omitempty"`
+	Code          string             `json:"code,omitempty"`
+	ReasonCode    string             `json:"reasonCode,omitempty"`
+	Canceled      bool               `json:"canceled,omitempty"`
+	HasNativeFile bool               `json:"hasNativeFile"`
+	Data          *directRawPageData `json:"data,omitempty"`
+}
+
+// richTextFontFrameEntry 描述富文本多字体二进制帧中单个字体块的相对偏移与长度
+type richTextFontFrameEntry struct {
+	Key    string `json:"key"`
+	Offset int    `json:"offset"`
+	Length int    `json:"length"`
+}
+
 // Run 启动共用WebUI的原生入口
 // 入参: ctx 运行Context, paths 初始文件路径, dataDir 浏览器数据目录
 // 返回: error 启动或运行错误
@@ -378,6 +443,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	}
 	winOptions.TitleBarColors = themeColors(h.themeDark)
 	winOptions.WindowMaterial = windowMaterial(h.config.Appearance.Material)
+	winOptions.BackgroundColor = themeBackgroundColor(h.themeDark)
 	data, err := json.Marshal(paths)
 	if err != nil {
 		return err
@@ -413,7 +479,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
 	bindings := make(map[string]guigo.HandlerFunc)
-	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
+	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "fonts.default", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
 	}
 	winOptions.Handler = h.httpHandler()
@@ -1302,6 +1368,7 @@ func hostDirectCalls() []string {
 		"ofdgo.host.window.waitPrint",
 		"ofdgo.host.closing.ack",
 		"ofdgo.host.config.query",
+		"ofdgo.host.fonts.default",
 	}
 }
 
@@ -1339,6 +1406,7 @@ func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) 
 		Title:              "OFDGo - OFD编辑器",
 		TitleBar:           guigo.TitleBarContent,
 		WindowMaterial:     guigo.WindowSolid,
+		BackgroundColor:    themeBackgroundColor(false),
 		Width:              1440,
 		Height:             900,
 		MinWidth:           360,
@@ -1467,6 +1535,16 @@ func marshalNoEscape(value any) ([]byte, error) {
 // 入参: meta 元数据值, tail 尾部原始字节切片
 // 返回: [][]byte 多段帧切片, func() 写完后归还缓冲池的释放回调, error 编码错误
 func marshalNoEscapeFrameParts(meta any, tail []byte) ([][]byte, func(), error) {
+	if len(tail) > 0 {
+		return marshalNoEscapeFrameMultiParts(meta, [][]byte{tail})
+	}
+	return marshalNoEscapeFrameMultiParts(meta, nil)
+}
+
+// marshalNoEscapeFrameMultiParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与多块尾部原始字节，遇非有限浮点自动规整后重试
+// 入参: meta 元数据值, tails 尾部多块原始字节切片列表
+// 返回: [][]byte 多段帧切片, func() 写完后归还缓冲池的释放回调, error 编码错误
+func marshalNoEscapeFrameMultiParts(meta any, tails [][]byte) ([][]byte, func(), error) {
 	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
 	jb.buf.Reset()
 	jb.buf.Write([]byte{0, 0, 0, 0})
@@ -1490,9 +1568,12 @@ func marshalNoEscapeFrameParts(meta any, tail []byte) ([][]byte, func(), error) 
 		return nil, nil, fmt.Errorf("元数据体积超出帧上限")
 	}
 	binary.LittleEndian.PutUint32(raw[:4], uint32(metaLen))
-	parts := [][]byte{raw}
-	if len(tail) > 0 {
-		parts = append(parts, tail)
+	parts := make([][]byte, 1, 1+len(tails))
+	parts[0] = raw
+	for _, tail := range tails {
+		if len(tail) > 0 {
+			parts = append(parts, tail)
+		}
 	}
 	var releaseOnce sync.Once
 	discard := func() {
@@ -4585,6 +4666,31 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return guigo.Result{Value: delivered, Discard: func() { h.discard(delivered) }}, nil
 		}
 		return delivered, nil
+	case "fonts.default":
+		var families [][]string
+		if rawFamilies, ok := args["families"].([]any); ok {
+			families = make([][]string, 0, len(rawFamilies))
+			for _, group := range rawFamilies {
+				items, ok := group.([]any)
+				if !ok {
+					continue
+				}
+				names := make([]string, 0, len(items))
+				for _, item := range items {
+					if s, ok := item.(string); ok && s != "" {
+						names = append(names, s)
+					}
+				}
+				if len(names) > 0 {
+					families = append(families, names)
+				}
+			}
+		}
+		idx, err := h.selectDefaultFont(ctx, families, text("text"))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"index": idx}, nil
 	case "title":
 		return nil, h.applyWindowTitle(text("title"))
 	case "window.info", "window.drag", "window.close", "window.waitPrint":
@@ -4763,6 +4869,15 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 			}
 		}
 	}
+	if rawMode && callName == "ofdgoRenderPage" {
+		directRes := engine.RenderPageDirect(operation, values, emitFn)
+		finishCall(directRes.OK)
+		pageCtx := guigo.PageContext(ctx)
+		if err := operation.Err(); err != nil {
+			return guigo.Result{}, err
+		}
+		return h.encodeRenderPageDirectRaw(pageCtx, id, docToken, directRes)
+	}
 	result := engine.CallDirect(operation, callName, values, emitFn)
 	succeeded := result != nil && result["ok"] == true
 	finishCall(succeeded)
@@ -4821,6 +4936,160 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 		return guigo.Result{Value: delivered, Discard: func() { h.discard(encoded) }}, nil
 	}
 	return delivered, nil
+}
+
+// encodeRenderPageDirectRaw 直接从强类型DirectRenderPageResult编码callRaw二进制帧，跳过中间两层map[string]any装箱与反射遍历
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, res 强类型页面渲染结果
+// 返回: guigo.Result 原始流或安全托管响应, error 编码错误
+func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken string, res webui.DirectRenderPageResult) (guigo.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return guigo.Result{}, err
+	}
+	if !res.OK {
+		envelope := directRawPageEnvelope{
+			OK:            false,
+			Error:         res.Error,
+			Code:          res.Code,
+			ReasonCode:    res.ReasonCode,
+			Canceled:      res.Canceled,
+			HasNativeFile: false,
+		}
+		return marshalCallRawJSON(envelope)
+	}
+	hasNative := false
+	imagesFallback := false
+	var managedFiles []string
+	images := make([]directRawImage, len(res.Images))
+	for i, img := range res.Images {
+		entry := directRawImage{Name: img.Name, MIME: img.MIME}
+		if len(img.Bytes) > 0 {
+			if h.docResources != nil {
+				resURL, expired := h.docResources.put(engineID, docToken, img.Name, img.MIME, img.Bytes)
+				if resURL != "" {
+					entry.URL = resURL
+					entry.Size = len(img.Bytes)
+					images[i] = entry
+					continue
+				}
+				if expired {
+					images[i] = entry
+					continue
+				}
+			}
+			desc := h.files.bytes(ctx, img.Bytes)
+			entry.Bytes = desc
+			if fid, ok := desc["nativeFile"].(string); ok && fid != "" {
+				managedFiles = append(managedFiles, fid)
+			}
+			hasNative = true
+			imagesFallback = true
+		} else if h.docResources != nil {
+			if resURL, size, hit := h.docResources.lookup(engineID, docToken, img.Name); hit {
+				entry.URL = resURL
+				entry.Size = size
+			}
+		}
+		images[i] = entry
+	}
+	fonts := make([]directRawFont, len(res.Fonts))
+	for i, font := range res.Fonts {
+		entry := directRawFont{Name: font.Name, Weight: font.Weight, Style: font.Style}
+		if len(font.Data) > 0 {
+			if h.docResources != nil {
+				resURL, expired := h.docResources.put(engineID, docToken, font.Name, fontMIME(font.Data), font.Data)
+				if resURL != "" {
+					entry.URL = resURL
+					entry.Size = len(font.Data)
+					fonts[i] = entry
+					continue
+				}
+				if expired {
+					fonts[i] = entry
+					continue
+				}
+			}
+			desc := h.files.bytes(ctx, font.Data)
+			entry.Data = desc
+			if fid, ok := desc["nativeFile"].(string); ok && fid != "" {
+				managedFiles = append(managedFiles, fid)
+			}
+			hasNative = true
+		} else if h.docResources != nil {
+			if resURL, size, hit := h.docResources.lookup(engineID, docToken, font.Name); hit {
+				entry.URL = resURL
+				entry.Size = size
+			}
+		}
+		fonts[i] = entry
+	}
+	releaseManaged := func() {
+		for _, fid := range managedFiles {
+			h.files.release(fid)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		releaseManaged()
+		return guigo.Result{}, err
+	}
+	textRaw := json.RawMessage(res.TextJSON)
+	if len(textRaw) == 0 {
+		textRaw = json.RawMessage("{}")
+	}
+	annRaw := json.RawMessage(res.AnnotationsJSON)
+	if len(annRaw) == 0 {
+		annRaw = json.RawMessage("[]")
+	}
+	links := res.Links
+	if links == nil {
+		links = []any{}
+	}
+	var objectsPtr *[]any
+	if res.Objects != nil {
+		objects := res.Objects
+		objectsPtr = &objects
+	}
+	trustedSVG := res.TrustedSVG && !imagesFallback
+	pageData := &directRawPageData{
+		Index:           res.Index,
+		Number:          res.Number,
+		ID:              res.ID,
+		Width:           res.Width,
+		Height:          res.Height,
+		PreviewOnly:     res.PreviewOnly,
+		TrustedSVG:      trustedSVG,
+		TextDeferred:    res.TextDeferred,
+		ObjectsDeferred: res.ObjectsDeferred,
+		HasOpenAction:   res.HasOpenAction,
+		Text:            textRaw,
+		Annotations:     annRaw,
+		Links:           links,
+		Objects:         objectsPtr,
+		Fonts:           fonts,
+		Images:          images,
+	}
+	envelope := directRawPageEnvelope{
+		OK:            true,
+		HasNativeFile: hasNative,
+		Data:          pageData,
+	}
+	if len(managedFiles) > 0 {
+		pageData.SVG = string(res.SVGBytes)
+		raw, err := marshalNoEscape(envelope)
+		if err != nil {
+			releaseManaged()
+			return guigo.Result{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			releaseManaged()
+			return guigo.Result{}, err
+		}
+		return guigo.Result{Value: json.RawMessage(raw), Discard: releaseManaged}, nil
+	}
+	parts, discard, err := marshalNoEscapeFrameParts(envelope, res.SVGBytes)
+	if err != nil {
+		return guigo.Result{}, err
+	}
+	return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
 }
 
 // encodeCallRaw 将引擎调用结果编码为callRaw单次原始字节帧或无转义JSON直出响应，含托管临时资源时回退支持失败释放的安全响应路径
@@ -5006,15 +5275,184 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 			return marshalCallRawJSON(payload)
 		}
 	}
-	var encoded any
-	var hasManaged bool
-	if succeeded && callName == "ofdgoSVGFontData" {
-		encoded, hasManaged = h.encodeSVGFontData(ctx, engineID, docToken, args, result)
-	} else if succeeded && callName == "ofdgoPrintSide" {
-		encoded, hasManaged = h.encodePrintSide(ctx, engineID, printToken, result)
-	} else {
-		encoded, hasManaged = h.encode(ctx, result)
+	if succeeded && (callName == "ofdgoFontFace" || callName == "ofdgoEditorFont") {
+		if data, ok := result["data"].(map[string]any); ok {
+			if raw, ok := data["bytes"].([]byte); ok {
+				meta := map[string]any{"ok": true, "hasNativeFile": false, "__bin": "bytes", "data": map[string]any{}}
+				parts, discard, err := marshalNoEscapeFrameParts(meta, raw)
+				if err != nil {
+					return guigo.Result{}, err
+				}
+				return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
+			}
+		}
 	}
+	if succeeded && callName == "ofdgoSVGFontData" {
+		if data, ok := result["data"].(map[string]any); ok {
+			if raw, ok := data["bytes"].([]byte); ok {
+				if h.docResources != nil && len(args) > 0 && len(raw) > 0 {
+					if fontName, ok := args[0].(string); ok && fontName != "" {
+						resURL, expired := h.docResources.put(engineID, docToken, fontName, fontMIME(raw), raw)
+						if expired {
+							return marshalCallRawJSON(map[string]any{"ok": true, "hasNativeFile": false, "data": map[string]any{}})
+						}
+						if resURL != "" {
+							return marshalCallRawJSON(map[string]any{"ok": true, "hasNativeFile": false, "data": map[string]any{"url": resURL, "size": len(raw)}})
+						}
+					}
+				}
+				meta := map[string]any{"ok": true, "hasNativeFile": false, "__bin": "bytes", "data": map[string]any{}}
+				parts, discard, err := marshalNoEscapeFrameParts(meta, raw)
+				if err != nil {
+					return guigo.Result{}, err
+				}
+				return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
+			}
+		}
+	}
+	if succeeded && callName == "ofdgoRichTextFonts" {
+		if items, ok := result["data"].([]any); ok {
+			entries := make([]richTextFontFrameEntry, 0, len(items))
+			tails := make([][]byte, 0, len(items))
+			offset := 0
+			valid := true
+			for _, item := range items {
+				fontMap, ok := item.(map[string]any)
+				if !ok {
+					valid = false
+					break
+				}
+				key, _ := fontMap["key"].(string)
+				raw, _ := fontMap["data"].([]byte)
+				entries = append(entries, richTextFontFrameEntry{Key: key, Offset: offset, Length: len(raw)})
+				offset += len(raw)
+				if len(raw) > 0 {
+					tails = append(tails, raw)
+				}
+			}
+			if valid {
+				meta := map[string]any{"ok": true, "hasNativeFile": false, "__bin": "richTextFonts", "data": entries}
+				parts, discard, err := marshalNoEscapeFrameMultiParts(meta, tails)
+				if err != nil {
+					return guigo.Result{}, err
+				}
+				return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
+			}
+		}
+	}
+	if succeeded && callName == "ofdgoPrintSide" {
+		if data, ok := result["data"].(map[string]any); ok {
+			out := make(map[string]any, len(data)+2)
+			hasNative := false
+			hasManaged := false
+			var tailSVG []byte
+			useStream := false
+			for key, item := range data {
+				if key == "svg" {
+					var svgBytes []byte
+					var svgText string
+					var hasSVG bool
+					switch svgVal := item.(type) {
+					case []byte:
+						svgBytes = svgVal
+						hasSVG = true
+					case string:
+						svgText = svgVal
+						hasSVG = true
+					}
+					if hasSVG {
+						svgLen := len(svgBytes)
+						if svgLen == 0 {
+							svgLen = len(svgText)
+						}
+						if h.svgStreams != nil && svgLen > inlineSVGMaxBytes {
+							var svgURL string
+							if len(svgBytes) > 0 {
+								svgURL = h.svgStreams.putPrint(engineID, printToken, svgBytes)
+							} else {
+								svgURL = h.svgStreams.putPrintText(engineID, printToken, svgText)
+							}
+							if svgURL != "" {
+								out["svgUrl"] = svgURL
+								out["svgBytes"] = svgLen
+								hasManaged = true
+								useStream = true
+								continue
+							}
+						}
+						if svgLen > inlineSVGMaxBytes {
+							if len(svgBytes) == 0 && len(svgText) > 0 {
+								svgBytes = []byte(svgText)
+							}
+							tailSVG = svgBytes
+							out["svg"] = ""
+							continue
+						}
+						if len(svgText) > 0 {
+							out["svg"] = svgText
+						} else {
+							out["svg"] = string(svgBytes)
+						}
+						continue
+					}
+				}
+				val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
+				out[key] = val
+				if itemNative {
+					hasNative = true
+				}
+				if itemManaged {
+					hasManaged = true
+				}
+			}
+			encoded := make(map[string]any, len(result)+1)
+			for key, item := range result {
+				if key == "data" {
+					encoded[key] = out
+				} else {
+					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
+					encoded[key] = val
+					if itemNative {
+						hasNative = true
+					}
+					if itemManaged {
+						hasManaged = true
+					}
+				}
+			}
+			encoded["hasNativeFile"] = hasNative
+			if err := ctx.Err(); err != nil {
+				if hasManaged {
+					h.discard(encoded)
+				}
+				return guigo.Result{}, err
+			}
+			if hasManaged {
+				if !useStream && len(tailSVG) > 0 {
+					out["svg"] = string(tailSVG)
+				}
+				raw, err := marshalNoEscape(encoded)
+				if err != nil {
+					h.discard(encoded)
+					return guigo.Result{}, err
+				}
+				if err := ctx.Err(); err != nil {
+					h.discard(encoded)
+					return guigo.Result{}, err
+				}
+				return guigo.Result{Value: json.RawMessage(raw), Discard: func() { h.discard(encoded) }}, nil
+			}
+			if len(tailSVG) > 0 {
+				parts, discard, err := marshalNoEscapeFrameParts(encoded, tailSVG)
+				if err != nil {
+					return guigo.Result{}, err
+				}
+				return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
+			}
+			return marshalCallRawJSON(encoded)
+		}
+	}
+	encoded, hasManaged := h.encode(ctx, result)
 	if err := ctx.Err(); err != nil {
 		if hasManaged {
 			h.discard(encoded)
@@ -5891,6 +6329,7 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 		wg.Wait()
 	}
 	fonts := make([]map[string]any, 0, len(scanned))
+	fontEntries := make([]nativeFontEntry, 0, len(scanned))
 	fontFiles := make(map[string]string, len(scanned)*2)
 	priorities := make(map[string]int, len(scanned)*2)
 	var nextEntries map[string]fontIndexEntry
@@ -5913,6 +6352,7 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 		}
 		for _, face := range item.faces {
 			fonts = append(fonts, map[string]any{"index": face.Index, "postscriptName": face.PostScriptName, "fullName": face.FullName, "family": face.Family, "style": face.Style, "names": face.Names, "menuFamily": face.MenuFamily, "menuStyle": face.MenuStyle, "familyKey": face.FamilyKey, "bold": face.Bold, "italic": face.Italic, "file": file})
+			fontEntries = append(fontEntries, nativeFontEntry{face: face, path: item.path})
 			priority := 1
 			if !face.Bold && !face.Italic {
 				priority = 3
@@ -5935,6 +6375,7 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 		return nil
 	}
 	h.fonts = fonts
+	h.fontEntries = fontEntries
 	h.fontFiles = fontFiles
 	if cachePath != "" && (dirty.Load() || len(nextEntries) != len(cachedEntries)) {
 		snapshot := fontIndexCache{
@@ -5958,6 +6399,69 @@ func (h *host) readFontFile(path string) ([]byte, error) {
 		return h.fontReader(path)
 	}
 	return os.ReadFile(path)
+}
+
+// selectDefaultFont 在原生宿主侧按偏好顺序与字形覆盖度选定默认编辑字体索引，避免大体积字体跨IPC往返传输
+// 入参: ctx 调用Context, families 偏好字体族别名组, text 需完整覆盖的样本文字
+// 返回: int 命中字体在h.fonts中的零基索引，无可用时返回-1, error 取消或字体加载错误
+func (h *host) selectDefaultFont(ctx context.Context, families [][]string, text string) (int, error) {
+	if err := h.waitFonts(ctx); err != nil {
+		return -1, err
+	}
+	entries := h.fontEntries
+	if len(entries) == 0 {
+		return -1, nil
+	}
+	faces := make([]basefont.Face, len(entries))
+	for i, entry := range entries {
+		faces[i] = entry.face
+	}
+	order := basefont.PreferenceOrder(faces, families)
+	fallback := -1
+	fileCache := make(map[string][]byte, 8)
+	for _, idx := range order {
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
+		entry := entries[idx]
+		raw, loaded := fileCache[entry.path]
+		if !loaded {
+			cacheKey := entry.path + "\x00" + strconv.Itoa(entry.face.Index)
+			if cached, hit := h.fontCache.get(cacheKey); hit && len(cached) > 0 {
+				missing, err := (ofdgo.FontFile{Data: cached}).MissingGlyphs(0, text)
+				if err == nil {
+					if missing == "" {
+						return idx, nil
+					}
+					if fallback < 0 || idx < fallback {
+						fallback = idx
+					}
+				}
+				continue
+			}
+			var err error
+			raw, err = h.readFontFile(entry.path)
+			if err != nil {
+				fileCache[entry.path] = nil
+				continue
+			}
+			fileCache[entry.path] = raw
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		missing, err := (ofdgo.FontFile{Data: raw}).MissingGlyphs(entry.face.Index, text)
+		if err != nil {
+			continue
+		}
+		if missing == "" {
+			return idx, nil
+		}
+		if fallback < 0 || idx < fallback {
+			fallback = idx
+		}
+	}
+	return fallback, nil
 }
 
 // loadFont 按转换请求并发去重读取并缓存单个系统字体，支持单个等待者Context取消提前返回

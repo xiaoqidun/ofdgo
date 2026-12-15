@@ -54,8 +54,13 @@ type pageWalkCompositeFormRenderer interface {
 	renderCompositeForm(ref *CompositeGraphicUnit, object CompositeObject, matrix Matrix, clip *GeometryPath, references map[*CompositeGraphicUnit]bool) (bool, error)
 }
 
+// pageWalkClipRectConsumer 标记访问器直接支持消费RenderState.ClipRect轴对齐矩形裁剪值快轨
+type pageWalkClipRectConsumer interface {
+	supportsClipRect() bool
+}
+
 // RenderState 保存对象继承的样式、父变换和页面坐标裁剪，所有引用只读
-// Clip为nil表示未提供裁剪，空路径表示完全裁去，单位为毫米
+// Clip为nil且HasClipRect为false表示未提供裁剪，空路径或非正ClipRect表示完全裁去，单位为毫米
 // Hidden表示当前对象或其上层容器不可见，不改变源对象的Visible属性
 type RenderState struct {
 	Defaults      *DrawParam
@@ -63,6 +68,8 @@ type RenderState struct {
 	BoundaryInCTM bool
 	Hidden        bool
 	Clip          *GeometryPath
+	ClipRect      Box
+	HasClipRect   bool
 }
 
 // PageVisitor 消费按标准图层顺序展开的对象与印章，源对象和状态只读
@@ -99,6 +106,153 @@ type PageAnalysis interface {
 type PageTransparencyGroups interface {
 	BeginTransparencyGroup(alpha uint8) bool
 	EndTransparencyGroup()
+}
+
+// clipEmpty 判断当前渲染状态是否已被完全裁剪为空
+// 返回: bool 是否空裁剪
+func (s RenderState) clipEmpty() bool {
+	if s.Clip != nil {
+		return len(*s.Clip) == 0
+	}
+	return s.HasClipRect && (s.ClipRect.W <= 0 || s.ClipRect.H <= 0)
+}
+
+// hasAnyClip 判断当前渲染状态是否携带路径裁剪或轴对齐矩形裁剪
+// 返回: bool 是否存在裁剪
+func (s RenderState) hasAnyClip() bool {
+	return s.Clip != nil || s.HasClipRect
+}
+
+// materializeClip 按需将轴对齐矩形裁剪物化为路径指针，已有路径裁剪时零分配直通返回
+// 返回: *GeometryPath 页面坐标裁剪路径
+func (s RenderState) materializeClip() *GeometryPath {
+	if s.Clip != nil {
+		return s.Clip
+	}
+	if !s.HasClipRect {
+		return nil
+	}
+	if s.ClipRect.W <= 0 || s.ClipRect.H <= 0 {
+		return new(GeometryPath)
+	}
+	rect := geometryRectangle(s.ClipRect)
+	return &rect
+}
+
+// visitorSupportsClipRect 判断页面访问器是否直接消费RenderState.ClipRect零分配矩形裁剪快轨
+// 入参: visitor 页面访问器
+// 返回: bool 是否支持ClipRect值快轨
+func visitorSupportsClipRect(visitor PageVisitor) bool {
+	switch visitor.(type) {
+	case *svgPageVisitor, *xpsPageRenderer, *pdfRenderer:
+		return true
+	}
+	consumer, ok := visitor.(pageWalkClipRectConsumer)
+	return ok && consumer.supportsClipRect()
+}
+
+// axisAlignedExtentBox 计算零旋转轴对齐矩阵变换后的矩形范围
+// 入参: width 局部宽度, height 局部高度, matrix 轴对齐仿射矩阵(b==0且c==0)
+// 返回: Box 页面坐标轴对齐矩形
+func axisAlignedExtentBox(width, height float64, matrix Matrix) Box {
+	x0, x1 := matrix.e, matrix.e+matrix.a*width
+	if x1 < x0 {
+		x0, x1 = x1, x0
+	}
+	y0, y1 := matrix.f, matrix.f+matrix.d*height
+	if y1 < y0 {
+		y0, y1 = y1, y0
+	}
+	return Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+}
+
+// intersectBox 求两个轴对齐矩形的交集，无正面积交集时返回false
+// 入参: a 第一个矩形, b 第二个矩形
+// 返回: Box 交集矩形, bool 是否存在正面积交集
+func intersectBox(a, b Box) (Box, bool) {
+	x0 := max(a.X, b.X)
+	y0 := max(a.Y, b.Y)
+	x1 := min(a.X+a.W, b.X+b.W)
+	y1 := min(a.Y+a.H, b.Y+b.H)
+	if x1 <= x0 || y1 <= y0 {
+		return Box{}, false
+	}
+	return Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}, true
+}
+
+// boxContainsBoxTol 判断外矩形在给定容差内是否完整包含内矩形
+// 入参: outer 外矩形, inner 内矩形, tol 浮点容差
+// 返回: bool 是否完整包含
+func boxContainsBoxTol(outer, inner Box, tol float64) bool {
+	return inner.X >= outer.X-tol &&
+		inner.Y >= outer.Y-tol &&
+		inner.X+inner.W <= outer.X+outer.W+tol &&
+		inner.Y+inner.H <= outer.Y+outer.H+tol
+}
+
+// pathControlBoundsFast 零分配计算路径控制点保守包围盒，遇椭圆弧返回false避免跳过必要裁剪
+// 入参: path 几何路径
+// 返回: Box 保守轴对齐包围盒, bool 是否成功计算
+func pathControlBoundsFast(path GeometryPath) (Box, bool) {
+	if len(path) == 0 {
+		return Box{}, true
+	}
+	hasPoint := false
+	minX, minY, maxX, maxY := 0.0, 0.0, 0.0, 0.0
+	add := func(pt Point) {
+		if !hasPoint {
+			minX, maxX = pt.X, pt.X
+			minY, maxY = pt.Y, pt.Y
+			hasPoint = true
+			return
+		}
+		if pt.X < minX {
+			minX = pt.X
+		}
+		if pt.X > maxX {
+			maxX = pt.X
+		}
+		if pt.Y < minY {
+			minY = pt.Y
+		}
+		if pt.Y > maxY {
+			maxY = pt.Y
+		}
+	}
+	for _, seg := range path {
+		switch seg.Verb {
+		case GeometryMove, GeometryLine:
+			add(seg.End)
+		case GeometryQuad:
+			add(seg.Control1)
+			add(seg.End)
+		case GeometryCubic:
+			add(seg.Control1)
+			add(seg.Control2)
+			add(seg.End)
+		case GeometryClose:
+		default:
+			return Box{}, false
+		}
+	}
+	if !hasPoint {
+		return Box{}, true
+	}
+	return Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}, true
+}
+
+// isDefaultGeometry 判断渲染器当前是否使用内置默认几何后端
+// 返回: bool 是否为内置默认几何后端
+func (r *Renderer) isDefaultGeometry() bool {
+	if r == nil {
+		return false
+	}
+	switch r.backends.Geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		return true
+	default:
+		return false
+	}
 }
 
 // pageIncludesHidden 查询访问器是否需要分析隐藏内容，不改变渲染器配置
@@ -196,14 +350,14 @@ func readerPageAnnotationsMayHaveText(ctx context.Context, r *Reader, pageID str
 		return len(r.annots[resolvedID]) > 0
 	}
 	for _, annotPath := range paths {
-		raw, err := r.readFileViewContext(ctx, annotPath)
+		raw, release, err := r.readFileViewPooledContext(ctx, annotPath)
 		if err != nil {
 			return true
 		}
-		if len(raw) >= 2 && (raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0 || raw[1] == 0) {
-			return true
-		}
-		if bytes.Contains(raw, []byte("<!ENTITY")) || bytes.Contains(raw, []byte("TextObject")) || bytes.Contains(raw, []byte("CompositeObject")) {
+		hasText := len(raw) >= 2 && (raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0 || raw[1] == 0) ||
+			bytes.Contains(raw, []byte("<!ENTITY")) || bytes.Contains(raw, []byte("TextObject")) || bytes.Contains(raw, []byte("CompositeObject"))
+		release()
+		if hasText {
 			return true
 		}
 	}
@@ -491,15 +645,19 @@ func (r *Renderer) walkPageAnnotation(annotation Annotation, offsetX, offsetY fl
 	}
 	box, boxErr := ParseBox(annotation.Appearance.Boundary)
 	matrix := TranslationMatrix(box.X+offsetX, box.Y+offsetY)
-	var clip *GeometryPath
+	state := RenderState{Parent: &matrix, BoundaryInCTM: true, Hidden: annotation.Visible != nil && !*annotation.Visible}
 	if !pageSkipsClips(visitor) && strings.TrimSpace(annotation.Appearance.Boundary) != "" && boxErr == nil && box.W > 0 && box.H > 0 {
-		var err error
-		clip, err = r.geometryExtentClip(box.W, box.H, matrix, nil)
-		if err != nil {
-			return err
+		if visitorSupportsClipRect(visitor) && r.isDefaultGeometry() {
+			state.ClipRect = axisAlignedExtentBox(box.W, box.H, matrix)
+			state.HasClipRect = true
+		} else {
+			var err error
+			state.Clip, err = r.geometryExtentClip(box.W, box.H, matrix, nil)
+			if err != nil {
+				return err
+			}
 		}
 	}
-	state := RenderState{Parent: &matrix, BoundaryInCTM: true, Hidden: annotation.Visible != nil && !*annotation.Visible, Clip: clip}
 	for object := range annotation.Appearance.objects() {
 		if err := r.walkObject(object, state, visitor, nil); err != nil {
 			return err
@@ -575,6 +733,8 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 	}
 	if pageSkipsClips(visitor) {
 		state.Clip = nil
+		state.ClipRect = Box{}
+		state.HasClipRect = false
 	}
 	switch object.Type {
 	case "TextObject":
@@ -613,7 +773,7 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 // 入参: obj 路径对象, state 继承状态
 // 返回: bool 是否应跳过该白色背景矩形
 func (r *Renderer) isStampWhiteBackgroundRect(obj PathObject, state RenderState) bool {
-	if !rasterPositive(r.stampBox.W) || !rasterPositive(r.stampBox.H) || obj.Clips != nil || state.Clip != nil {
+	if !rasterPositive(r.stampBox.W) || !rasterPositive(r.stampBox.H) || obj.Clips != nil || state.hasAnyClip() {
 		return false
 	}
 	shouldFill := obj.Fill != nil && *obj.Fill
@@ -694,13 +854,15 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 		boundary = state.Parent.Multiply(boundary)
 	}
 	matrix := boundary.Multiply(NewMatrix(object.CTM))
+	useClipRect := visitorSupportsClipRect(visitor) && r.isDefaultGeometry()
 	if pageSkipsClips(visitor) {
 		state.Clip = nil
+		state.ClipRect = Box{}
+		state.HasClipRect = false
 	} else {
 		var err error
 		if object.Boundary != "" {
-			state.Clip, err = r.geometryExtentClip(box.W, box.H, boundary, state.Clip)
-			if err != nil {
+			if err = r.intersectExtentClipState(&state, box.W, box.H, boundary, useClipRect); err != nil {
 				return err
 			}
 		}
@@ -713,7 +875,10 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 			if err != nil {
 				return err
 			}
-			state.Clip, err = geometry.Clip(r, clips, clipMatrix, state.Clip)
+			parentClip := state.materializeClip()
+			state.ClipRect = Box{}
+			state.HasClipRect = false
+			state.Clip, err = geometry.Clip(r, clips, clipMatrix, parentClip)
 			if err != nil {
 				return err
 			}
@@ -722,7 +887,13 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 	state.Defaults = r.compositeObjectDefaults(object, state.Defaults)
 	state.Parent = &matrix
 	if composites, ok := visitor.(PageComposites); ok {
-		if err := composites.VisitComposite(&object, state); err != nil {
+		visitState := state
+		if visitState.HasClipRect && !useClipRect {
+			visitState.Clip = visitState.materializeClip()
+			visitState.HasClipRect = false
+			visitState.ClipRect = Box{}
+		}
+		if err := composites.VisitComposite(&object, visitState); err != nil {
 			return err
 		}
 	}
@@ -739,17 +910,17 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 	}
 	if r.pageText == nil && !r.textOnly && !state.Hidden && state.Defaults == nil {
 		if hook, ok := visitor.(pageWalkCompositeFormRenderer); ok && ref.Width > 0 && ref.Height > 0 {
-			handled, err := hook.renderCompositeForm(ref, object, matrix, state.Clip, references)
+			handled, err := hook.renderCompositeForm(ref, object, matrix, state.materializeClip(), references)
 			if handled || err != nil {
 				return err
 			}
 		}
 	}
 	if !pageSkipsClips(visitor) {
-		var err error
-		state.Clip, err = r.compositeExtentClip(*ref, matrix, state.Clip)
-		if err != nil {
-			return err
+		if ref.extentSet || ref.Width != 0 || ref.Height != 0 {
+			if err := r.intersectExtentClipState(&state, ref.Width, ref.Height, matrix, useClipRect); err != nil {
+				return err
+			}
 		}
 	}
 	useGroup := false
@@ -823,6 +994,44 @@ func (r *Renderer) compositeExtentClip(object CompositeGraphicUnit, matrix Matri
 	return r.geometryExtentClip(object.Width, object.Height, matrix, parent)
 }
 
+// intersectExtentClipState 在支持ClipRect且轴对齐无复杂父裁剪时直接4浮点求交，否则回退路径裁剪
+// 入参: state 渲染状态指针, width 宽度, height 高度, matrix 到页面矩阵, useClipRect 是否启用值矩形快轨
+// 返回: error 尺寸或几何错误
+func (r *Renderer) intersectExtentClipState(state *RenderState, width, height float64, matrix Matrix, useClipRect bool) error {
+	if !finite(width) || !finite(height) || width < 0 || height < 0 {
+		return fmt.Errorf("invalid clipping dimensions")
+	}
+	if useClipRect && state.Clip == nil && matrix.b == 0 && matrix.c == 0 && finite(matrix.a) && finite(matrix.d) && finite(matrix.e) && finite(matrix.f) {
+		if width == 0 || height == 0 || matrix.a == 0 || matrix.d == 0 {
+			state.ClipRect = Box{}
+			state.HasClipRect = true
+			return nil
+		}
+		rect := axisAlignedExtentBox(width, height, matrix)
+		if state.HasClipRect {
+			inter, ok := intersectBox(state.ClipRect, rect)
+			if !ok {
+				state.ClipRect = Box{}
+				return nil
+			}
+			state.ClipRect = inter
+			return nil
+		}
+		state.ClipRect = rect
+		state.HasClipRect = true
+		return nil
+	}
+	parent := state.materializeClip()
+	state.ClipRect = Box{}
+	state.HasClipRect = false
+	clip, err := r.geometryExtentClip(width, height, matrix, parent)
+	if err != nil {
+		return err
+	}
+	state.Clip = clip
+	return nil
+}
+
 // geometryExtentClip 按给定坐标系限制宽高并与父裁剪求交
 // 入参: width 宽度, height 高度, matrix 到页面矩阵, parent 父裁剪
 // 返回: *GeometryPath 页面裁剪, error 尺寸或几何错误
@@ -832,6 +1041,36 @@ func (r *Renderer) geometryExtentClip(width, height float64, matrix Matrix, pare
 	}
 	if width == 0 || height == 0 {
 		return new(GeometryPath), nil
+	}
+	if r.isDefaultGeometry() && matrix.b == 0 && matrix.c == 0 && finite(matrix.a) && finite(matrix.d) && finite(matrix.e) && finite(matrix.f) {
+		if matrix.a == 0 || matrix.d == 0 {
+			return new(GeometryPath), nil
+		}
+		rect := axisAlignedExtentBox(width, height, matrix)
+		if parent == nil {
+			clip := geometryRectangle(rect)
+			return &clip, nil
+		}
+		if len(*parent) == 0 {
+			return new(GeometryPath), nil
+		}
+		if parentRect, ok := geometryRectangleBounds(*parent); ok {
+			inter, hit := intersectBox(parentRect, rect)
+			if !hit {
+				return new(GeometryPath), nil
+			}
+			clip := geometryRectangle(inter)
+			return &clip, nil
+		}
+		geometry, err := r.Geometry()
+		if err != nil {
+			return nil, err
+		}
+		clip, err := clipGeometry(geometry, geometryRectangle(rect), parent)
+		if err != nil {
+			return nil, err
+		}
+		return &clip, nil
 	}
 	geometry, err := r.Geometry()
 	if err != nil {

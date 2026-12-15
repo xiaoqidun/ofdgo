@@ -607,8 +607,29 @@ func pdfApplyReplacement(object *TextObject, text string, positions []pdfgo.Poin
 		dx[i-1] = (positions[i].X - positions[i-1].X) * unit
 		dy[i-1] = -(positions[i].Y - positions[i-1].Y) * unit
 	}
-	object.TextCode = []TextCode{{X: pdfNumbers(positions[0].X * unit), Y: pdfNumbers(-positions[0].Y * unit), DeltaX: pdfNumbers(dx...), DeltaY: pdfNumbers(dy...), Value: escapeOFDText(text)}}
+	object.TextCode = []TextCode{{X: pdfNumbers(positions[0].X * unit), Y: pdfNumbers(-positions[0].Y * unit), DeltaX: pdfNumbers(dx...), DeltaY: pdfNumbers(dy...), Value: pdfEscapeOFDText(text)}}
 	object.CGTransform = []CGTransform{{CodeCount: utf8.RuneCountInString(text), GlyphCount: len(glyphs), Glyphs: strings.Join(glyphs, " ")}}
+}
+
+// pdfEscapeOFDText 快速检测并转义OFD文本控制字符，无需转义时零分配原样返回
+// 入参: value 原始文本
+// 返回: string OFD转义后文本
+func pdfEscapeOFDText(value string) string {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b < ' ' || b == '\\' {
+			return escapeOFDText(value)
+		}
+		if b >= 0x80 {
+			for _, ch := range value[i:] {
+				if ch < ' ' || ch == '\\' || ch == '\ufffe' || ch == '\uffff' {
+					return escapeOFDText(value)
+				}
+			}
+			return value
+		}
+	}
+	return value
 }
 
 // pdfCompactTextRuns 将同基线连续字形合并为单条TextCode与DeltaX，并输出多字形连字CGTransform
@@ -618,9 +639,12 @@ func pdfCompactTextRuns(object *TextObject, items []pdfTextGlyphItem) {
 		return
 	}
 	object.TextCode = make([]TextCode, 0, 1)
-	var textBuf strings.Builder
-	var glyphBuf strings.Builder
-	var deltas []float64
+	var textArr [128]byte
+	var glyphArr [128]byte
+	var deltasArr [32]float64
+	textBuf := textArr[:0]
+	glyphBuf := glyphArr[:0]
+	deltas := deltasArr[:0]
 	pos := 0
 	for start := 0; start < len(items); {
 		first := items[start]
@@ -643,22 +667,22 @@ func pdfCompactTextRuns(object *TextObject, items []pdfTextGlyphItem) {
 				end++
 			}
 		}
-		textBuf.Reset()
+		textBuf = textBuf[:0]
 		deltas = deltas[:0]
 		curX := first.x
 		runStart, runCount := -1, 0
-		glyphBuf.Reset()
+		glyphBuf = glyphBuf[:0]
 		flushTransform := func() {
 			if runCount == 0 {
 				return
 			}
-			object.CGTransform = append(object.CGTransform, CGTransform{CodePosition: runStart, CodeCount: runCount, GlyphCount: runCount, Glyphs: glyphBuf.String()})
+			object.CGTransform = append(object.CGTransform, CGTransform{CodePosition: runStart, CodeCount: runCount, GlyphCount: runCount, Glyphs: string(glyphBuf)})
 			runStart, runCount = -1, 0
-			glyphBuf.Reset()
+			glyphBuf = glyphBuf[:0]
 		}
 		for i := start; i < end; i++ {
 			item := items[i]
-			textBuf.WriteString(item.text)
+			textBuf = append(textBuf, item.text...)
 			if len(item.gids) > 1 {
 				for k, gx := range item.xs {
 					if i > start || k > 0 {
@@ -681,9 +705,9 @@ func pdfCompactTextRuns(object *TextObject, items []pdfTextGlyphItem) {
 					if runCount == 0 {
 						runStart = pos
 					} else {
-						glyphBuf.WriteByte(' ')
+						glyphBuf = append(glyphBuf, ' ')
 					}
-					glyphBuf.WriteString(strconv.Itoa(int(item.gid)))
+					glyphBuf = strconv.AppendInt(glyphBuf, int64(item.gid), 10)
 					runCount++
 				} else {
 					flushTransform()
@@ -693,7 +717,11 @@ func pdfCompactTextRuns(object *TextObject, items []pdfTextGlyphItem) {
 			pos += item.runes
 		}
 		flushTransform()
-		code := TextCode{X: pdfNumbers(first.x), Y: pdfNumbers(first.y), Value: textBuf.String()}
+		val := first.text
+		if end-start > 1 {
+			val = string(textBuf)
+		}
+		code := TextCode{X: pdfNumbers(first.x), Y: pdfNumbers(first.y), Value: val}
 		if len(deltas) > 0 {
 			code.DeltaX = pdfNumbers(deltas...)
 		}
@@ -2157,7 +2185,10 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		}
 		mergeEmptyCluster = hasEmpty && hasText
 	}
-	items := make([]pdfTextGlyphItem, 0, len(mark.Glyphs))
+	if cap(p.textItemsScratch) < len(mark.Glyphs) {
+		p.textItemsScratch = make([]pdfTextGlyphItem, 0, max(16, len(mark.Glyphs)))
+	}
+	items := p.textItemsScratch[:0]
 	var pendingEmpty []pdfEmptyLigatureGlyph
 	if mark.Replacement != nil {
 		object.TextCode = make([]TextCode, 0, len(mark.Glyphs))
@@ -2256,7 +2287,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				pendingEmpty = append(pendingEmpty, pdfEmptyLigatureGlyph{x: itemX, y: itemY, gid: gid})
 			}
 		} else {
-			escaped := escapeOFDText(glyph.Text)
+			escaped := pdfEscapeOFDText(glyph.Text)
 			count := utf8.RuneCountInString(glyph.Text)
 			hasTransform := undefined || count != 1 || (embedded && gid == 0)
 			if !hasTransform && embedded {
@@ -2402,6 +2433,10 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 		pdfApplyReplacement(&object, mark.Replacement.Text, mark.Positions)
 	} else {
 		pdfCompactTextRuns(&object, items)
+	}
+	if len(items) != 0 {
+		clear(items)
+		p.textItemsScratch = items[:0]
 	}
 	box := extent.box()
 	strokeMargin := 0.0
@@ -2791,7 +2826,8 @@ func (p *pdfImporter) resolveDirectTextOutlines(mark pdfgo.TextMark, stroke bool
 // 返回: bool 是否互不相交, error 轮廓编译错误
 func (p *pdfImporter) disjointText(node pdfCompositeNode) (bool, error) {
 	cache := p.compositingCache()
-	if result, found := cache.textDisjoint[node.group]; found {
+	key := node.groupCacheKey()
+	if result, found := cache.textDisjoint[key]; found {
 		return result, nil
 	}
 	geometry, err := p.renderer.Geometry()
@@ -2946,18 +2982,18 @@ func (p *pdfImporter) disjointText(node pdfCompositeNode) (bool, error) {
 		for _, previous := range boxes {
 			if box.X < previous.X+previous.W && previous.X < box.X+box.W && box.Y < previous.Y+previous.H && previous.Y < box.Y+box.H {
 				if cache.textDisjoint == nil {
-					cache.textDisjoint = make(map[*pdfgo.GroupMark]bool)
+					cache.textDisjoint = make(map[pdfGroupCacheKey]bool)
 				}
-				cache.textDisjoint[node.group] = false
+				cache.textDisjoint[key] = false
 				return false, nil
 			}
 		}
 		boxes = append(boxes, box)
 	}
 	if cache.textDisjoint == nil {
-		cache.textDisjoint = make(map[*pdfgo.GroupMark]bool)
+		cache.textDisjoint = make(map[pdfGroupCacheKey]bool)
 	}
-	cache.textDisjoint[node.group] = true
+	cache.textDisjoint[key] = true
 	return true, nil
 }
 
@@ -3423,14 +3459,13 @@ func pdfSameSolidOFDColor(a, b *FillColor) bool {
 	return a.ColorSpace == b.ColorSpace && a.Value == b.Value
 }
 
-// pdfParseTextDeltas 解析OFD文本步进属性（支持g计数压缩格式与空格分隔浮点列表）
-// 入参: raw DeltaX或DeltaY属性字符串
+// pdfParseTextDeltasInto 将OFD文本步进属性解析追加至指定切片缓冲，避免反复扩容分配
+// 入参: out 复用的目标浮点切片, raw DeltaX或DeltaY属性字符串
 // 返回: []float64 展开后的步进切片, bool 解析是否成功
-func pdfParseTextDeltas(raw string) ([]float64, bool) {
+func pdfParseTextDeltasInto(out []float64, raw string) ([]float64, bool) {
 	if raw == "" {
-		return nil, true
+		return out, true
 	}
-	var out []float64
 	pos := 0
 	for {
 		tok, next := nextField(raw, pos, false)
@@ -3466,6 +3501,16 @@ func pdfParseTextDeltas(raw string) ([]float64, bool) {
 		out = append(out, val)
 	}
 	return out, true
+}
+
+// pdfParseTextDeltas 解析OFD文本步进属性（支持g计数压缩格式与空格分隔浮点列表）
+// 入参: raw DeltaX或DeltaY属性字符串
+// 返回: []float64 展开后的步进切片, bool 解析是否成功
+func pdfParseTextDeltas(raw string) ([]float64, bool) {
+	if raw == "" {
+		return nil, true
+	}
+	return pdfParseTextDeltasInto(make([]float64, 0, 8), raw)
 }
 
 // pdfTextCodeGlyphCount 计算单条TextCode对应的字形数与字符数，若CGTransform跨边界返回-1
@@ -3622,9 +3667,13 @@ func pdfInitMergedTextState(to *TextObject) (pdfMergedTextState, bool) {
 	if glyphCount <= 0 {
 		return pdfMergedTextState{}, false
 	}
-	deltas, ok := pdfParseTextDeltas(lastTC.DeltaX)
-	if !ok {
-		return pdfMergedTextState{}, false
+	var deltas []float64
+	if lastTC.DeltaX != "" {
+		var ok bool
+		deltas, ok = pdfParseTextDeltasInto(make([]float64, 0, max(1, glyphCount-1)), lastTC.DeltaX)
+		if !ok {
+			return pdfMergedTextState{}, false
+		}
 	}
 	if len(deltas) == 0 && glyphCount > 1 && lastTC.DeltaX == "" {
 		deltas = make([]float64, glyphCount-1)
@@ -3679,19 +3728,6 @@ func pdfTryAppendTextObject(state *pdfMergedTextState, src *TextObject) bool {
 	if err1 != nil || err2 != nil || !finite(xB) || !finite(yB) {
 		return false
 	}
-	gB, runesB := pdfTextCodeGlyphCount(tcB, 0, src.CGTransform)
-	if gB <= 0 {
-		return false
-	}
-	deltasB, ok := pdfParseTextDeltas(tcB.DeltaX)
-	if !ok {
-		return false
-	}
-	if len(deltasB) == 0 && gB > 1 && tcB.DeltaX == "" {
-		deltasB = make([]float64, gB-1)
-	} else if len(deltasB) != gB-1 {
-		return false
-	}
 	pageLastXA := state.pageOriginX + state.ctm.a*state.lastX
 	pageLastYA := state.pageOriginY + state.ctm.d*state.lastY
 	pageFirstXB := boxB.X + ctmB.a*xB + ctmB.e
@@ -3712,6 +3748,25 @@ func pdfTryAppendTextObject(state *pdfMergedTextState, src *TextObject) bool {
 	xBInA := (pageFirstXB - state.pageOriginX) / state.ctm.a
 	bridgeDX := xBInA - state.lastX
 	if !finite(bridgeDX) {
+		return false
+	}
+	gB, runesB := pdfTextCodeGlyphCount(tcB, 0, src.CGTransform)
+	if gB <= 0 {
+		return false
+	}
+	var deltasBArr [32]float64
+	deltasB, ok := pdfParseTextDeltasInto(deltasBArr[:0], tcB.DeltaX)
+	if !ok {
+		return false
+	}
+	if len(deltasB) == 0 && gB > 1 && tcB.DeltaX == "" {
+		if gB-1 <= len(deltasBArr) {
+			deltasB = deltasBArr[:gB-1]
+			clear(deltasB)
+		} else {
+			deltasB = make([]float64, gB-1)
+		}
+	} else if len(deltasB) != gB-1 {
 		return false
 	}
 	if !state.dirty {

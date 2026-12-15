@@ -253,6 +253,53 @@ func trueTypeGlyphSize(data []byte, count int) (int, []uint16, error) {
 	return pos, refs, nil
 }
 
+// trueTypePointCount 按完整轮廓计算虚拟点编号，支持按需读取单字形且不执行字形指令
+// 入参: id 字形编号, counts 本次计数缓存, active 递归访问集合, depth 当前嵌套深度
+// 返回: int 不含虚拟点的轮廓点数, error 结构或循环引用错误
+func (f *SFNT) trueTypePointCount(id uint16, counts map[uint16]int, active map[uint16]bool, depth int) (int, error) {
+	if depth > maxTTCompositeDepth {
+		return 0, fmt.Errorf("TrueType composite depth limit exceeded")
+	}
+	if count, ok := counts[id]; ok {
+		return count, nil
+	}
+	if f == nil || id >= f.count || active[id] {
+		return 0, fmt.Errorf("invalid TrueType component reference %d", id)
+	}
+	active[id] = true
+	defer delete(active, id)
+	data, err := f.trueTypeGlyphData(id)
+	if err != nil {
+		return 0, err
+	}
+	if len(data) == 0 {
+		counts[id] = 0
+		return 0, nil
+	}
+	_, refs, err := trueTypeGlyphSize(data, int(f.count))
+	if err != nil {
+		return 0, err
+	}
+	contours := int(int16(binary.BigEndian.Uint16(data)))
+	count := 0
+	if contours > 0 {
+		count = int(binary.BigEndian.Uint16(data[10+2*(contours-1):])) + 1
+	} else {
+		for _, ref := range refs {
+			points, err := f.trueTypePointCount(ref, counts, active, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			count += points
+			if count > 65536 {
+				return 0, fmt.Errorf("excessive TrueType component points")
+			}
+		}
+	}
+	counts[id] = count
+	return count, nil
+}
+
 // trueTypePointCount 按完整轮廓计算虚拟点编号，局部复用分量计数，不执行字形指令
 // 入参: tables 字体表, id 字形编号, counts 本次计数缓存, active 递归访问集合, depth 当前嵌套深度
 // 返回: int 不含虚拟点的轮廓点数, error 结构或循环引用错误

@@ -36,16 +36,74 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
+// xpsFontFastMetrics 缓存字体预计算度量、TrueType字形头表切片与ASCII直查表，消除重复解析与轮廓展开
+type xpsFontFastMetrics struct {
+	sfnt         *basefont.SFNT
+	loca         []byte
+	glyf         []byte
+	locaFormat   uint16
+	numGlyphs    uint16
+	upem         float64
+	ascentRatio  float64
+	descentRatio float64
+	isTrueType   bool
+	hasASCII     bool
+	asciiGID     [128]uint16
+	glyphBounds  FontGlyphBounds
+}
+
+// xpsClipCacheKey 以裁剪几何指针与累计仿射矩阵标识单次遍历内的共享裁剪路径
+type xpsClipCacheKey struct {
+	geo *xpsgo.Geometry
+	mat xpsgo.Matrix
+}
+
+// xpsClipCacheEntry 缓存单个裁剪路径的轴对齐判定、毫米外接框与序列化路径指令
+type xpsClipCacheEntry struct {
+	empty     bool
+	isRect    bool
+	rect      xpsgo.Rect
+	clipBox   Box
+	abbr      string
+	sizeStr   string
+	abbrReady bool
+	evenOdd   bool
+}
+
+// xpsClipArena 按递增固定块批量分配裁剪结构节点，消除逐图元小切片堆分配
+type xpsClipArena struct {
+	clips     []Clips
+	clipItems []Clip
+	clipAreas []ClipArea
+	clipPaths []PathObject
+}
+
+// xpsImportGlyphBoundsKey 以只读字体快速度量指针与字形编号标识字形无量纲边界缓存项
+type xpsImportGlyphBoundsKey struct {
+	fast *xpsFontFastMetrics
+	gid  uint16
+}
+
+// xpsUnitBox 保存字体设计单位（每em坐标、Y轴向下）下的字形外接框
+type xpsUnitBox struct {
+	x0    float64
+	y0    float64
+	x1    float64
+	y1    float64
+	valid bool
+}
+
 // xpsTextScratch 保存XPS文字转换期间跨对象复用的临时切片与字符串构建缓冲
 type xpsTextScratch struct {
-	locs        []xpsgo.Point
 	dxVals      []float64
 	dyVals      []float64
 	units       []uint16
 	runes       []rune
+	cgs         []CGTransform
 	textBuilder strings.Builder
 	gidBuilder  strings.Builder
 	numBuf      []byte
+	deltaBuf    []byte
 }
 
 // xpsSceneConverter 驱动单页或拼版纸面的统一场景遍历，生成OFD图形对象序列
@@ -55,20 +113,341 @@ type xpsSceneConverter struct {
 	pageIndex        int
 	objects          []GraphicObject
 	arena            graphicObjectArena
+	clipArena        xpsClipArena
 	scratch          *xpsTextScratch
+	clipCache        map[xpsClipCacheKey]xpsClipCacheEntry
+	glyphBounds      map[xpsImportGlyphBoundsKey]xpsUnitBox
+	fontUsage        map[string]*editorPageFontUsage
 	hasPageState     bool
-	pageState        xpsgo.WalkState
+	pageWidth        float64
+	pageHeight       float64
+	pageContentBox   xpsgo.Rect
+	pageBleedBox     xpsgo.Rect
 	lastImageLinkGeo *xpsgo.Geometry
 	lastImageLinkURI string
 	lastImageLinkMat xpsgo.Matrix
 }
 
-// capturePageState 在首次场景事件到达时记录页面宽高、内容框与出血框，避免冗余PageHeader解压
+// newXPSFontFastMetrics 预提取字体垂直比例、TrueType字形头表与ASCII字形编号直查表
+// 入参: metrics 字体度量接口
+// 返回: *xpsFontFastMetrics 只读快速度量缓存
+func newXPSFontFastMetrics(metrics FontMetrics) *xpsFontFastMetrics {
+	if metrics == nil {
+		return nil
+	}
+	fm := &xpsFontFastMetrics{
+		numGlyphs:    metrics.NumGlyphs(),
+		upem:         float64(metrics.UnitsPerEm()),
+		ascentRatio:  0.9,
+		descentRatio: 0.25,
+	}
+	if fm.upem > 0 {
+		asc, desc, _ := metrics.VerticalMetrics()
+		if asc > 0 || desc > 0 {
+			fm.ascentRatio = float64(asc) / fm.upem
+			fm.descentRatio = float64(desc) / fm.upem
+		}
+	}
+	if fm.ascentRatio < 0.5 {
+		fm.ascentRatio = 0.85
+	}
+	if fm.descentRatio < 0.1 {
+		fm.descentRatio = 0.2
+	}
+	for ch := range 128 {
+		fm.asciiGID[ch] = metrics.GlyphIndex(rune(ch))
+	}
+	fm.hasASCII = true
+	fm.glyphBounds, _ = metrics.(FontGlyphBounds)
+	switch m := metrics.(type) {
+	case sfntFontMetrics:
+		fm.sfnt = m.SFNT
+	case *sfntFontMetrics:
+		if m != nil {
+			fm.sfnt = m.SFNT
+		}
+	case sfntResourceMetrics:
+		fm.sfnt = m.SFNT
+	case *sfntResourceMetrics:
+		if m != nil {
+			fm.sfnt = m.SFNT
+		}
+	}
+	if fm.sfnt != nil && fm.sfnt.IsTrueType {
+		head, loca, glyf := fm.sfnt.Tables["head"], fm.sfnt.Tables["loca"], fm.sfnt.Tables["glyf"]
+		if len(head) >= 52 && len(loca) > 0 && len(glyf) > 0 {
+			locaFormat := binary.BigEndian.Uint16(head[50:52])
+			if locaFormat <= 1 {
+				fm.isTrueType = true
+				fm.loca = loca
+				fm.glyf = glyf
+				fm.locaFormat = locaFormat
+			}
+		}
+	}
+	return fm
+}
+
+// trueTypeUnitBounds 直接读取TrueType glyf表前10字节头获取设计单位外接框，免轮廓解析与贝塞尔展开
+// 入参: gid 字形编号
+// 返回: x0/y0/x1/y1 Y轴向下设计单位包围盒, ok 是否成功读取, empty 是否空字形
+func (fm *xpsFontFastMetrics) trueTypeUnitBounds(gid uint16) (float64, float64, float64, float64, bool, bool) {
+	var start, end uint64
+	if fm.locaFormat == 0 {
+		off := int(gid) * 2
+		if off+4 > len(fm.loca) {
+			return 0, 0, 0, 0, false, false
+		}
+		start = uint64(binary.BigEndian.Uint16(fm.loca[off:off+2])) * 2
+		end = uint64(binary.BigEndian.Uint16(fm.loca[off+2:off+4])) * 2
+	} else {
+		off := int(gid) * 4
+		if off+8 > len(fm.loca) {
+			return 0, 0, 0, 0, false, false
+		}
+		start = uint64(binary.BigEndian.Uint32(fm.loca[off : off+4]))
+		end = uint64(binary.BigEndian.Uint32(fm.loca[off+4 : off+8]))
+	}
+	if start > end || end > uint64(len(fm.glyf)) {
+		return 0, 0, 0, 0, false, false
+	}
+	if start == end {
+		return 0, 0, 0, 0, true, true
+	}
+	if end-start < 10 {
+		return 0, 0, 0, 0, false, false
+	}
+	g := fm.glyf[start : start+10]
+	if int16(binary.BigEndian.Uint16(g[0:2])) == 0 {
+		return 0, 0, 0, 0, true, true
+	}
+	xMin := int16(binary.BigEndian.Uint16(g[2:4]))
+	yMin := int16(binary.BigEndian.Uint16(g[4:6]))
+	xMax := int16(binary.BigEndian.Uint16(g[6:8]))
+	yMax := int16(binary.BigEndian.Uint16(g[8:10]))
+	if xMax <= xMin || yMax <= yMin {
+		return 0, 0, 0, 0, false, false
+	}
+	return float64(xMin), -float64(yMax), float64(xMax), -float64(yMin), true, false
+}
+
+// glyphIndex 优先走ASCII直查表返回字符对应的字形编号
+// 入参: r Unicode字符
+// 返回: uint16 字形编号
+func (f *xpsImportedFont) glyphIndex(r rune) uint16 {
+	if f.fast != nil && f.fast.hasASCII && uint32(r) < 128 {
+		return f.fast.asciiGID[r]
+	}
+	return f.metrics.GlyphIndex(r)
+}
+
+// allocClips 从块分配器一次分配单个Clips及其n层独立容量受限的Clip、ClipArea与PathObject切片
+// 入参: n 裁剪层数
+// 返回: *Clips 裁剪集合, []Clip 裁剪层切片, []ClipArea 裁剪区域切片, []PathObject 裁剪路径切片
+func (a *xpsClipArena) allocClips(n int) (*Clips, []Clip, []ClipArea, []PathObject) {
+	if len(a.clips) == cap(a.clips) {
+		size := 16
+		if cap(a.clips) > 0 {
+			size = min(cap(a.clips)*2, 256)
+		}
+		a.clips = make([]Clips, 0, size)
+	}
+	ci := len(a.clips)
+	a.clips = a.clips[:ci+1]
+	if cap(a.clipItems)-len(a.clipItems) < n {
+		size := 32
+		if cap(a.clipItems) > 0 {
+			size = min(cap(a.clipItems)*2, 512)
+		}
+		if size < n {
+			size = n
+		}
+		a.clipItems = make([]Clip, 0, size)
+	}
+	ii := len(a.clipItems)
+	a.clipItems = a.clipItems[:ii+n]
+	if cap(a.clipAreas)-len(a.clipAreas) < n {
+		size := 32
+		if cap(a.clipAreas) > 0 {
+			size = min(cap(a.clipAreas)*2, 512)
+		}
+		if size < n {
+			size = n
+		}
+		a.clipAreas = make([]ClipArea, 0, size)
+	}
+	ai := len(a.clipAreas)
+	a.clipAreas = a.clipAreas[:ai+n]
+	if cap(a.clipPaths)-len(a.clipPaths) < n {
+		size := 32
+		if cap(a.clipPaths) > 0 {
+			size = min(cap(a.clipPaths)*2, 512)
+		}
+		if size < n {
+			size = n
+		}
+		a.clipPaths = make([]PathObject, 0, size)
+	}
+	pi := len(a.clipPaths)
+	a.clipPaths = a.clipPaths[:pi+n]
+	return &a.clips[ci], a.clipItems[ii : ii+n : ii+n], a.clipAreas[ai : ai+n : ai+n], a.clipPaths[pi : pi+n : pi+n]
+}
+
+// xpsBoxFinite 判断外接矩形坐标与端点是否全部有限且尺寸为正
+// 入参: b 毫米外接框
+// 返回: bool 是否合法有限
+func xpsBoxFinite(b Box) bool {
+	return finite(b.X) && finite(b.Y) && finite(b.W) && finite(b.H) && finite(b.X+b.W) && finite(b.Y+b.H) && b.W > 0 && b.H > 0
+}
+
+// formatCompactBox 使用1纳米精度紧凑格式化OFD四参数Boundary字符串
+// 入参: b 毫米外接框
+// 返回: string Boundary文本
+func formatCompactBox(b Box) string {
+	var buf [96]byte
+	out := appendCompactNumber(buf[:0], b.X)
+	out = append(out, ' ')
+	out = appendCompactNumber(out, b.Y)
+	out = append(out, ' ')
+	out = appendCompactNumber(out, b.W)
+	out = append(out, ' ')
+	out = appendCompactNumber(out, b.H)
+	return string(out)
+}
+
+// formatClipBoundary 复用已缓存宽高文本快速拼接裁剪相对Boundary
+// 入参: dx 相对横坐标, dy 相对纵坐标, sizeStr 已格式化的宽高文本
+// 返回: string 裁剪Boundary文本
+func formatClipBoundary(dx, dy float64, sizeStr string) string {
+	var buf [96]byte
+	out := appendCompactNumber(buf[:0], dx)
+	out = append(out, ' ')
+	out = appendCompactNumber(out, dy)
+	out = append(out, ' ')
+	out = append(out, sizeStr...)
+	return string(out)
+}
+
+// formatRepeatedZeroDelta 按GB/T 33190-2016标准格式化全零偏移数组
+// 入参: count 偏移数量
+// 返回: string 紧凑零偏移数组
+func formatRepeatedZeroDelta(count int) string {
+	if count <= 0 {
+		return ""
+	}
+	if count == 1 {
+		return "0"
+	}
+	if count == 2 {
+		return "0 0"
+	}
+	var buf [24]byte
+	out := append(buf[:0], 'g', ' ')
+	out = strconv.AppendInt(out, int64(count), 10)
+	out = append(out, ' ', '0')
+	return string(out)
+}
+
+// formatCompactDeltas 按1纳米精度量化位移数组并启用GB/T 33190-2016标准g N V游程压缩
+// 入参: vals 位移浮点切片, dst 可复用字节缓冲
+// 返回: string 紧凑位移数组文本, []byte 复用后的字节缓冲
+func formatCompactDeltas(vals []float64, dst []byte) (string, []byte) {
+	dst = dst[:0]
+	var runBuf [32]byte
+	var runSlice []byte
+	var curBuf [32]byte
+	var nBuf [20]byte
+	runCount := 0
+	first := true
+	for _, v := range vals {
+		cur := appendCompactNumber(curBuf[:0], v)
+		if runCount > 0 && bytes.Equal(runSlice, cur) {
+			runCount++
+			continue
+		}
+		if runCount > 0 {
+			if !first {
+				dst = append(dst, ' ')
+			}
+			first = false
+			if runCount >= 3 {
+				nBytes := strconv.AppendInt(nBuf[:0], int64(runCount), 10)
+				if 3+len(nBytes)+len(runSlice) < runCount*(len(runSlice)+1)-1 {
+					dst = append(dst, 'g', ' ')
+					dst = append(dst, nBytes...)
+					dst = append(dst, ' ')
+					dst = append(dst, runSlice...)
+					runCount = 0
+				}
+			}
+			for k := range runCount {
+				if k > 0 {
+					dst = append(dst, ' ')
+				}
+				dst = append(dst, runSlice...)
+			}
+		}
+		runSlice = append(runBuf[:0], cur...)
+		runCount = 1
+	}
+	if runCount > 0 {
+		if !first {
+			dst = append(dst, ' ')
+		}
+		if runCount >= 3 {
+			nBytes := strconv.AppendInt(nBuf[:0], int64(runCount), 10)
+			if 3+len(nBytes)+len(runSlice) < runCount*(len(runSlice)+1)-1 {
+				dst = append(dst, 'g', ' ')
+				dst = append(dst, nBytes...)
+				dst = append(dst, ' ')
+				dst = append(dst, runSlice...)
+				runCount = 0
+			}
+		}
+		for k := range runCount {
+			if k > 0 {
+				dst = append(dst, ' ')
+			}
+			dst = append(dst, runSlice...)
+		}
+	}
+	return string(dst), dst
+}
+
+// isUnicodeVariationSelector 判断单个字符是否为Unicode变体选择符
+// 入参: r Unicode字符
+// 返回: bool 是否为变体选择符
+func isUnicodeVariationSelector(r rune) bool {
+	return r >= 0x180B && r <= 0x180D || r == 0x180F || r >= 0xFE00 && r <= 0xFE0F || r >= 0xE0100 && r <= 0xE01EF
+}
+
+// fontUsageRecord 按字体标识惰性获取当前页字体用字记录
+// 入参: fontID 字体标识或占位标识
+// 返回: *editorPageFontUsage 页级字体用字记录
+func (c *xpsSceneConverter) fontUsageRecord(fontID string) *editorPageFontUsage {
+	if fontID == "" {
+		return nil
+	}
+	if c.fontUsage == nil {
+		c.fontUsage = make(map[string]*editorPageFontUsage, 4)
+	}
+	rec := c.fontUsage[fontID]
+	if rec == nil {
+		rec = &editorPageFontUsage{}
+		c.fontUsage[fontID] = rec
+	}
+	return rec
+}
+
+// capturePageState 在首次场景事件到达时记录页面纯值宽高、内容框与出血框，不持有WalkState指针切片引用
 // 入参: state 场景遍历图形状态
 func (c *xpsSceneConverter) capturePageState(state xpsgo.WalkState) {
 	if !c.hasPageState && state.PageWidth > 0 && state.PageHeight > 0 {
 		c.hasPageState = true
-		c.pageState = state
+		c.pageWidth = state.PageWidth
+		c.pageHeight = state.PageHeight
+		c.pageContentBox = state.PageContentBox
+		c.pageBleedBox = state.PageBleedBox
 	}
 }
 
@@ -78,18 +457,17 @@ func (c *xpsSceneConverter) capturedPageHeader() *xpsgo.PageHeader {
 	if !c.hasPageState {
 		return nil
 	}
-	s := c.pageState
 	header := &xpsgo.PageHeader{
-		Width:  s.PageWidth,
-		Height: s.PageHeight,
+		Width:  c.pageWidth,
+		Height: c.pageHeight,
 	}
-	if s.PageContentBox.Width > 0 && s.PageContentBox.Height > 0 && (s.PageContentBox.X != 0 || s.PageContentBox.Y != 0 || s.PageContentBox.Width != s.PageWidth || s.PageContentBox.Height != s.PageHeight) {
+	if c.pageContentBox.Width > 0 && c.pageContentBox.Height > 0 && (c.pageContentBox.X != 0 || c.pageContentBox.Y != 0 || c.pageContentBox.Width != c.pageWidth || c.pageContentBox.Height != c.pageHeight) {
 		header.HasContentBox = true
-		header.ContentBox = s.PageContentBox
+		header.ContentBox = c.pageContentBox
 	}
-	if s.PageBleedBox.Width > 0 && s.PageBleedBox.Height > 0 && (s.PageBleedBox.X != 0 || s.PageBleedBox.Y != 0 || s.PageBleedBox.Width != s.PageWidth || s.PageBleedBox.Height != s.PageHeight) {
+	if c.pageBleedBox.Width > 0 && c.pageBleedBox.Height > 0 && (c.pageBleedBox.X != 0 || c.pageBleedBox.Y != 0 || c.pageBleedBox.Width != c.pageWidth || c.pageBleedBox.Height != c.pageHeight) {
 		header.HasBleedBox = true
-		header.BleedBox = s.PageBleedBox
+		header.BleedBox = c.pageBleedBox
 	}
 	return header
 }
@@ -176,6 +554,9 @@ func (c *xpsSceneConverter) visitor() *xpsgo.SceneVisitor {
 // 返回: error 严格模式错误
 func (c *xpsSceneConverter) onEnterPlacement(ev xpsgo.WalkPlacementEvent) error {
 	c.clearPendingImageLink()
+	if c.clipCache != nil {
+		clear(c.clipCache)
+	}
 	if ev.FallbackReasons&xpsgo.FallbackMissingWatermarkFont != 0 {
 		if c.importer.strict {
 			return fmt.Errorf("XPS print watermark requires watermark font in strict mode")
@@ -191,22 +572,28 @@ func (c *xpsSceneConverter) onEnterPlacement(ev xpsgo.WalkPlacementEvent) error 
 	return nil
 }
 
-// commit 将本页收集的全部图形对象原子追加至目标OFD页面
+// commit 将本页收集的全部图形对象经受信任快速路径原子追加至目标OFD页面
 // 返回: error 提交错误
 func (c *xpsSceneConverter) commit() error {
+	if c.clipCache != nil {
+		clear(c.clipCache)
+	}
+	c.clearPendingImageLink()
 	if len(c.objects) == 0 {
 		return nil
 	}
 	targetIdx := c.importer.editorPageIndex(c.pageIndex)
 	if targetIdx < 0 {
 		c.objects = nil
+		c.fontUsage = nil
 		return nil
 	}
 	val := &editorValidation{Editor: c.importer.editor}
-	if err := val.appendOwnedObjects(c.ctx, targetIdx, c.objects); err != nil {
+	if err := val.appendValidatedObjects(c.ctx, targetIdx, c.objects, c.importer.trackFontUsage, c.fontUsage); err != nil {
 		return err
 	}
 	c.objects = nil
+	c.fontUsage = nil
 	return nil
 }
 
@@ -341,7 +728,7 @@ func (c *xpsSceneConverter) onPath(ctx context.Context, ev xpsgo.WalkPathEvent) 
 										c.deferStreamLinkIfNeeded(strokeEv.State, nil, box, clips)
 									} else if abbr, valid := codecxps.GeometryToAbbreviatedData(strokeEv.Data, pageMatrix, box.X, box.Y, false); valid {
 										hotspot := c.arena.allocPath()
-										hotspot.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+										hotspot.Boundary = formatCompactBox(box)
 										hotspot.Fill = c.arena.allocBool(false)
 										hotspot.Stroke = c.arena.allocBool(false)
 										hotspot.AbbreviatedData = abbr
@@ -378,6 +765,9 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 		return false, nil
 	}
 	box := xpsRectToBox(bounds)
+	if !xpsBoxFinite(box) {
+		return false, nil
+	}
 	abbr, valid := codecxps.GeometryToAbbreviatedData(geo, pageMatrix, box.X, box.Y, true)
 	if !valid {
 		return false, nil
@@ -405,7 +795,7 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 			return false, nil
 		}
 		hotspot := c.arena.allocPath()
-		hotspot.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+		hotspot.Boundary = formatCompactBox(box)
 		hotspot.Fill = c.arena.allocBool(false)
 		hotspot.Stroke = c.arena.allocBool(false)
 		hotspot.AbbreviatedData = abbr
@@ -422,7 +812,7 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 		return false, nil
 	}
 	pathObj := c.arena.allocPath()
-	pathObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	pathObj.Boundary = formatCompactBox(box)
 	pathObj.Fill = c.arena.allocBool(true)
 	pathObj.Stroke = c.arena.allocBool(false)
 	pathObj.FillColor = fillColor
@@ -459,6 +849,9 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 	bounds.Width += pad * 2
 	bounds.Height += pad * 2
 	box := xpsRectToBox(bounds)
+	if !xpsBoxFinite(box) {
+		return nil
+	}
 	abbr, valid := codecxps.GeometryToAbbreviatedData(ev.Data, pageMatrix, box.X, box.Y, false)
 	if !valid {
 		return nil
@@ -491,7 +884,7 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 			return nil
 		}
 		hotspot := c.arena.allocPath()
-		hotspot.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+		hotspot.Boundary = formatCompactBox(box)
 		hotspot.Fill = c.arena.allocBool(false)
 		hotspot.Stroke = c.arena.allocBool(false)
 		hotspot.AbbreviatedData = abbr
@@ -509,7 +902,7 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 	}
 	strokeColor := (*StrokeColor)(fillColor)
 	pathObj := c.arena.allocPath()
-	pathObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	pathObj.Boundary = formatCompactBox(box)
 	pathObj.Fill = c.arena.allocBool(false)
 	pathObj.Stroke = c.arena.allocBool(true)
 	pathObj.StrokeColor = strokeColor
@@ -546,54 +939,172 @@ func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPa
 	return nil
 }
 
+// resolveClipEntry 查询或构建单层裁剪路径的缓存条目，命中后避免重复几何变换与路径序列化
+// 入参: entry 裁剪路径项, toMM 单位到毫米缩放矩阵
+// 返回: xpsClipCacheKey 缓存键, xpsClipCacheEntry 缓存条目
+func (c *xpsSceneConverter) resolveClipEntry(entry xpsgo.WalkClip, toMM xpsgo.Matrix) (xpsClipCacheKey, xpsClipCacheEntry) {
+	key := xpsClipCacheKey{geo: entry.Geometry, mat: entry.Matrix}
+	if c.clipCache != nil {
+		if cached, ok := c.clipCache[key]; ok {
+			return key, cached
+		}
+	} else {
+		c.clipCache = make(map[xpsClipCacheKey]xpsClipCacheEntry, 8)
+	}
+	mat := codecxps.Multiply(toMM, entry.Matrix)
+	var cached xpsClipCacheEntry
+	if rect, isRect := codecxps.AxisAlignedRect(entry.Geometry, mat); isRect {
+		if rect.Width <= 0 || rect.Height <= 0 {
+			cached.empty = true
+		} else {
+			cached.isRect = true
+			cached.rect = rect
+		}
+		c.clipCache[key] = cached
+		return key, cached
+	}
+	clipBounds, hasBounds := codecxps.GeometryBounds(entry.Geometry, mat)
+	if !hasBounds || clipBounds.Width <= 0 || clipBounds.Height <= 0 {
+		cached.empty = true
+		c.clipCache[key] = cached
+		return key, cached
+	}
+	clipBox := xpsRectToBox(clipBounds)
+	if !xpsBoxFinite(clipBox) {
+		cached.empty = true
+		c.clipCache[key] = cached
+		return key, cached
+	}
+	abbr, ok := codecxps.GeometryToAbbreviatedData(entry.Geometry, mat, clipBox.X, clipBox.Y, true)
+	if !ok {
+		cached.empty = true
+		c.clipCache[key] = cached
+		return key, cached
+	}
+	var sizeBuf [48]byte
+	sOut := appendCompactNumber(sizeBuf[:0], clipBox.W)
+	sOut = append(sOut, ' ')
+	sOut = appendCompactNumber(sOut, clipBox.H)
+	cached.clipBox = clipBox
+	cached.abbr = abbr
+	cached.sizeStr = string(sOut)
+	cached.abbrReady = true
+	cached.evenOdd = entry.Geometry.FillRule == xpsgo.GeometryEvenOdd
+	c.clipCache[key] = cached
+	return key, cached
+}
+
+// ensureClipEntrySerialized 对需实际输出的矩形裁剪惰性序列化路径数据并写回缓存
+// 入参: key 缓存键, entry 裁剪路径项, cached 缓存条目, toMM 单位到毫米缩放矩阵
+// 返回: xpsClipCacheEntry 已就绪缓存条目
+func (c *xpsSceneConverter) ensureClipEntrySerialized(key xpsClipCacheKey, entry xpsgo.WalkClip, cached xpsClipCacheEntry, toMM xpsgo.Matrix) xpsClipCacheEntry {
+	if cached.abbrReady || cached.empty {
+		return cached
+	}
+	mat := codecxps.Multiply(toMM, entry.Matrix)
+	clipBounds, hasBounds := codecxps.GeometryBounds(entry.Geometry, mat)
+	if !hasBounds || clipBounds.Width <= 0 || clipBounds.Height <= 0 {
+		cached.empty = true
+		c.clipCache[key] = cached
+		return cached
+	}
+	clipBox := xpsRectToBox(clipBounds)
+	if !xpsBoxFinite(clipBox) {
+		cached.empty = true
+		c.clipCache[key] = cached
+		return cached
+	}
+	abbr, ok := codecxps.GeometryToAbbreviatedData(entry.Geometry, mat, clipBox.X, clipBox.Y, true)
+	if !ok {
+		cached.empty = true
+		c.clipCache[key] = cached
+		return cached
+	}
+	var sizeBuf [48]byte
+	sOut := appendCompactNumber(sizeBuf[:0], clipBox.W)
+	sOut = append(sOut, ' ')
+	sOut = appendCompactNumber(sOut, clipBox.H)
+	cached.clipBox = clipBox
+	cached.abbr = abbr
+	cached.sizeStr = string(sOut)
+	cached.abbrReady = true
+	cached.evenOdd = entry.Geometry.FillRule == xpsgo.GeometryEvenOdd
+	c.clipCache[key] = cached
+	return cached
+}
+
 // buildClips 将XPS多层裁剪路径栈转换为OFD图元Clips节点，空裁剪返回empty为true
 // 入参: stack 裁剪路径栈, objBox 宿主对象毫米外接框
 // 返回: *Clips OFD裁剪集合, bool 是否裁剪为空
 func (c *xpsSceneConverter) buildClips(stack []xpsgo.WalkClip, objBox Box) (*Clips, bool) {
-	if len(stack) == 0 {
+	return c.buildClipsWithExtra(stack, nil, objBox)
+}
+
+// buildClipsWithExtra 合并基础裁剪栈与可选附加裁剪路径并按缓存与块分配生成OFD Clips节点
+// 入参: stack 基础裁剪栈, extra 可选末尾附加裁剪, objBox 宿主对象毫米外接框
+// 返回: *Clips OFD裁剪集合, bool 是否裁剪为空
+func (c *xpsSceneConverter) buildClipsWithExtra(stack []xpsgo.WalkClip, extra *xpsgo.WalkClip, objBox Box) (*Clips, bool) {
+	total := len(stack)
+	if extra != nil {
+		total++
+	}
+	if total == 0 {
 		return nil, false
 	}
 	const tol = 1e-4
 	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
-	var clips []Clip
-	for _, entry := range stack {
+	var pendingBuf [4]xpsClipCacheEntry
+	pending := pendingBuf[:0]
+	for idx := range total {
+		var entry xpsgo.WalkClip
+		if idx < len(stack) {
+			entry = stack[idx]
+		} else {
+			entry = *extra
+		}
 		if entry.Geometry == nil {
 			continue
 		}
 		if len(entry.Geometry.Figures) == 0 {
 			return nil, true
 		}
-		mat := codecxps.Multiply(toMM, entry.Matrix)
-		if rect, isRect := codecxps.AxisAlignedRect(entry.Geometry, mat); isRect {
+		key, cached := c.resolveClipEntry(entry, toMM)
+		if cached.empty {
+			return nil, true
+		}
+		if cached.isRect {
+			rect := cached.rect
 			if rect.Width <= 0 || rect.Height <= 0 || rect.X+rect.Width <= objBox.X-tol || rect.Y+rect.Height <= objBox.Y-tol || rect.X >= objBox.X+objBox.W+tol || rect.Y >= objBox.Y+objBox.H+tol {
 				return nil, true
 			}
 			if rect.X <= objBox.X+tol && rect.Y <= objBox.Y+tol && rect.X+rect.Width >= objBox.X+objBox.W-tol && rect.Y+rect.Height >= objBox.Y+objBox.H-tol {
 				continue
 			}
+			cached = c.ensureClipEntrySerialized(key, entry, cached, toMM)
+			if cached.empty {
+				return nil, true
+			}
 		}
-		clipBounds, hasBounds := codecxps.GeometryBounds(entry.Geometry, mat)
-		if !hasBounds || clipBounds.Width <= 0 || clipBounds.Height <= 0 {
-			return nil, true
-		}
-		clipBox := xpsRectToBox(clipBounds)
-		abbr, ok := codecxps.GeometryToAbbreviatedData(entry.Geometry, mat, clipBox.X, clipBox.Y, true)
-		if !ok {
-			return nil, true
-		}
-		clipPath := PathObject{
-			Boundary:        codecxps.FormatNumbers(clipBox.X-objBox.X, clipBox.Y-objBox.Y, clipBox.W, clipBox.H),
-			AbbreviatedData: abbr,
-		}
-		if entry.Geometry.FillRule == xpsgo.GeometryEvenOdd {
-			clipPath.Rule = "Even-Odd"
-		}
-		clips = append(clips, Clip{Area: []ClipArea{{Path: []PathObject{clipPath}}}})
+		pending = append(pending, cached)
 	}
-	if len(clips) == 0 {
+	if len(pending) == 0 {
 		return nil, false
 	}
-	return &Clips{Clip: clips}, false
+	clipsNode, clipItems, clipAreas, clipPaths := c.clipArena.allocClips(len(pending))
+	for i := range pending {
+		item := pending[i]
+		clipPaths[i] = PathObject{
+			Boundary:        formatClipBoundary(item.clipBox.X-objBox.X, item.clipBox.Y-objBox.Y, item.sizeStr),
+			AbbreviatedData: item.abbr,
+		}
+		if item.evenOdd {
+			clipPaths[i].Rule = "Even-Odd"
+		}
+		clipAreas[i] = ClipArea{Path: clipPaths[i : i+1 : i+1]}
+		clipItems[i] = Clip{Area: clipAreas[i : i+1 : i+1]}
+	}
+	clipsNode.Clip = clipItems
+	return clipsNode, false
 }
 
 // rasterizeElement 通过SceneSource.RenderElementMapped将复杂元素隔离光栅化为定位精确的OFD图像对象
@@ -800,31 +1311,49 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 	return c.emitTextWithExactPositions(ctx, ev, importedFont)
 }
 
-// xpsGlyphsBoundsMM 按字体真实度量、字形包围盒与可选轮廓经linearMat精确计算OFD TextObject毫米外接框
+// xpsGlyphsBoundsMM 按字体真实度量、TrueType字形头边界或缓存字形包围盒经linearMat精确计算OFD TextObject毫米外接框
 // 入参: ev 字形绘制事件, font 已注册字体, sizeMM 毫米字号, linearMat 字形线性变换矩阵, boldSim 是否粗体模拟
 // 返回: Box 毫米外接框
 func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM float64, linearMat xpsgo.Matrix, boldSim bool) Box {
+	return glyphsBoundsMMCached(nil, ev, font, sizeMM, linearMat, boldSim, !codecxps.IsIdentity(linearMat))
+}
+
+// glyphsBoundsMMCached 计算OFD TextObject毫米外接框，TrueType直读glyf头10字节，其余复用无量纲字形边界缓存
+// 入参: boundsCache 可选字体字形边界缓存, ev 字形绘制事件, font 已注册字体, sizeMM 毫米字号, linearMat 线性矩阵, boldSim 是否粗体模拟, useCTM 是否非单位矩阵
+// 返回: Box 毫米外接框
+func glyphsBoundsMMCached(boundsCache map[xpsImportGlyphBoundsKey]xpsUnitBox, ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM float64, linearMat xpsgo.Matrix, boldSim, useCTM bool) Box {
 	ascentMM, descentMM := sizeMM*0.9, sizeMM*0.25
 	var upem float64
-	if font != nil && font.metrics != nil {
-		upem = float64(font.metrics.UnitsPerEm())
-		if upem > 0 {
-			asc, desc, _ := font.metrics.VerticalMetrics()
-			if asc > 0 || desc > 0 {
-				ascentMM = float64(asc) * sizeMM / upem
-				descentMM = float64(desc) * sizeMM / upem
+	var fm *xpsFontFastMetrics
+	var glyphBounds FontGlyphBounds
+	if font != nil {
+		fm = font.fast
+		if fm != nil {
+			upem = fm.upem
+			ascentMM = sizeMM * fm.ascentRatio
+			descentMM = sizeMM * fm.descentRatio
+			glyphBounds = fm.glyphBounds
+		} else if font.metrics != nil {
+			upem = float64(font.metrics.UnitsPerEm())
+			if upem > 0 {
+				asc, desc, _ := font.metrics.VerticalMetrics()
+				if asc > 0 || desc > 0 {
+					ascentMM = float64(asc) * sizeMM / upem
+					descentMM = float64(desc) * sizeMM / upem
+				}
 			}
+			if ascentMM < sizeMM*0.5 {
+				ascentMM = sizeMM * 0.85
+			}
+			if descentMM < sizeMM*0.1 {
+				descentMM = sizeMM * 0.2
+			}
+			glyphBounds, _ = font.metrics.(FontGlyphBounds)
 		}
 	}
-	if ascentMM < sizeMM*0.5 {
-		ascentMM = sizeMM * 0.85
-	}
-	if descentMM < sizeMM*0.1 {
-		descentMM = sizeMM * 0.2
-	}
-	var glyphBounds FontGlyphBounds
-	if font != nil && font.metrics != nil {
-		glyphBounds, _ = font.metrics.(FontGlyphBounds)
+	scaleUnit := 0.0
+	if upem > 0 {
+		scaleUnit = sizeMM / upem
 	}
 	boldPad := 0.0
 	if boldSim {
@@ -832,29 +1361,51 @@ func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM f
 	}
 	var minX, minY, maxX, maxY float64
 	found := false
-	addPoint := func(x, y float64) {
-		if !finite(x) || !finite(y) {
-			return
-		}
-		if !found {
-			minX, maxX, minY, maxY, found = x, x, y, y, true
-			return
-		}
-		minX, maxX = min(minX, x), max(maxX, x)
-		minY, maxY = min(minY, y), max(maxY, y)
+	isTT := fm != nil && fm.isTrueType && scaleUnit > 0
+	var metrics FontMetrics
+	if font != nil {
+		metrics = font.metrics
 	}
-	for _, g := range ev.Glyphs {
+	for i := range ev.Glyphs {
+		g := &ev.Glyphs[i]
 		gx := g.Transform.E * codecxps.MMPerUnit
 		gy := g.Transform.F * codecxps.MMPerUnit
 		advMM := sizeMM * 0.5
-		if font != nil && font.metrics != nil && upem > 0 {
-			if adv := font.metrics.GlyphAdvance(g.Index); adv > 0 {
-				advMM = float64(adv) * sizeMM / upem
+		if metrics != nil && scaleUnit > 0 {
+			if adv := metrics.GlyphAdvance(g.Index); adv > 0 {
+				advMM = float64(adv) * scaleUnit
 			}
 		}
 		lx0, ly0, lx1, ly1 := 0.0, -ascentMM, advMM, descentMM
-		if glyphBounds != nil {
-			if gb, err := glyphBounds.GlyphBounds(g.Index, sizeMM); err == nil && gb.W > 0 && gb.H > 0 {
+		handled := false
+		if isTT {
+			if x0, y0, x1, y1, ok, empty := fm.trueTypeUnitBounds(g.Index); ok {
+				handled = true
+				if !empty {
+					lx0 = min(lx0, x0*scaleUnit)
+					ly0 = min(ly0, y0*scaleUnit)
+					lx1 = max(lx1, x1*scaleUnit)
+					ly1 = max(ly1, y1*scaleUnit)
+				}
+			}
+		}
+		if !handled && glyphBounds != nil {
+			if fm != nil && boundsCache != nil && scaleUnit > 0 {
+				key := xpsImportGlyphBoundsKey{fast: fm, gid: g.Index}
+				ub, hit := boundsCache[key]
+				if !hit {
+					if gb, err := glyphBounds.GlyphBounds(g.Index, upem); err == nil && gb.W > 0 && gb.H > 0 {
+						ub = xpsUnitBox{x0: gb.X, y0: gb.Y, x1: gb.X + gb.W, y1: gb.Y + gb.H, valid: true}
+					}
+					boundsCache[key] = ub
+				}
+				if ub.valid {
+					lx0 = min(lx0, ub.x0*scaleUnit)
+					ly0 = min(ly0, ub.y0*scaleUnit)
+					lx1 = max(lx1, ub.x1*scaleUnit)
+					ly1 = max(ly1, ub.y1*scaleUnit)
+				}
+			} else if gb, err := glyphBounds.GlyphBounds(g.Index, sizeMM); err == nil && gb.W > 0 && gb.H > 0 {
 				lx0 = min(lx0, gb.X)
 				ly0 = min(ly0, gb.Y)
 				lx1 = max(lx1, gb.X+gb.W)
@@ -865,15 +1416,36 @@ func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM f
 		ly0 -= boldPad
 		lx1 += boldPad
 		ly1 += boldPad
+		if !useCTM {
+			x0, y0, x1, y1 := gx+lx0, gy+ly0, gx+lx1, gy+ly1
+			if finite(x0) && finite(y0) && finite(x1) && finite(y1) {
+				if !found {
+					minX, maxX, minY, maxY, found = x0, x1, y0, y1, true
+				} else {
+					minX, maxX = min(minX, x0), max(maxX, x1)
+					minY, maxY = min(minY, y0), max(maxY, y1)
+				}
+			}
+			continue
+		}
 		corners := [4]xpsgo.Point{
 			{X: lx0, Y: ly0},
 			{X: lx1, Y: ly0},
 			{X: lx1, Y: ly1},
 			{X: lx0, Y: ly1},
 		}
-		for _, c := range corners {
-			p := codecxps.ApplyPoint(linearMat, c)
-			addPoint(gx+p.X, gy+p.Y)
+		for _, pt := range corners {
+			p := codecxps.ApplyPoint(linearMat, pt)
+			x, y := gx+p.X, gy+p.Y
+			if !finite(x) || !finite(y) {
+				continue
+			}
+			if !found {
+				minX, maxX, minY, maxY, found = x, x, y, y, true
+			} else {
+				minX, maxX = min(minX, x), max(maxX, x)
+				minY, maxY = min(minY, y), max(maxY, y)
+			}
 		}
 	}
 	if !found {
@@ -883,7 +1455,10 @@ func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM f
 		minX, maxX = px-sizeMM*0.5, px+sizeMM*0.5
 		minY, maxY = py-sizeMM, py+sizeMM*0.3
 	}
-	scale := max(1.0, max(math.Hypot(linearMat.A, linearMat.B), math.Hypot(linearMat.C, linearMat.D)))
+	scale := 1.0
+	if useCTM {
+		scale = max(1.0, max(math.Hypot(linearMat.A, linearMat.B), math.Hypot(linearMat.C, linearMat.D)))
+	}
 	margin := max(0.05, sizeMM*scale*0.03)
 	minX -= margin
 	minY -= margin
@@ -892,12 +1467,12 @@ func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM f
 	return xpsRectToBox(xpsgo.Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY})
 }
 
-// emitTextWithExactPositions 构建带精确定位、字体模拟与CGTransform映射的OFD TextObject
+// emitTextWithExactPositions 构建带精确定位、字体模拟与最小必要CGTransform映射的OFD TextObject
 // 入参: ctx 取消Context, ev 字形绘制事件, font 已注册字体
 // 返回: error 转换错误
 func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont) error {
 	sizeMM := ev.FontSize * codecxps.MMPerUnit
-	if sizeMM <= 1e-6 {
+	if !finite(sizeMM) || sizeMM <= 1e-6 {
 		return nil
 	}
 	boldSim := ev.StyleSimulations == xpsgo.StyleSimulationBold || ev.StyleSimulations == xpsgo.StyleSimulationBoldItalic
@@ -911,7 +1486,14 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 	} else if italicSim {
 		linearMat = codecxps.Multiply(linearMat, xpsgo.Matrix{A: 1, B: 0, C: -shear, D: 1})
 	}
-	box := xpsGlyphsBoundsMM(ev, font, sizeMM, linearMat, boldSim)
+	useCTM := !codecxps.IsIdentity(linearMat)
+	if c.glyphBounds == nil && font != nil && font.fast != nil && !font.fast.isTrueType && font.fast.glyphBounds != nil {
+		c.glyphBounds = make(map[xpsImportGlyphBoundsKey]xpsUnitBox, 64)
+	}
+	box := glyphsBoundsMMCached(c.glyphBounds, ev, font, sizeMM, linearMat, boldSim, useCTM)
+	if !xpsBoxFinite(box) {
+		return nil
+	}
 	fillColor, fallback, err := c.importer.buildBrush(ctx, ev.Fill, ev.State, ev.State.Opacity, box)
 	if err != nil {
 		return err
@@ -925,7 +1507,10 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 		}
 		return nil
 	}
-	useCTM := !codecxps.IsIdentity(linearMat)
+	clips, emptyClip := c.buildClips(ev.State.Clip, box)
+	if emptyClip {
+		return nil
+	}
 	invLin := codecxps.Identity()
 	if useCTM {
 		var ok bool
@@ -944,20 +1529,27 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 	if c.scratch == nil {
 		c.scratch = &xpsTextScratch{}
 	}
-	textStr, cgs, startX, startY, deltaX, deltaY := buildOFDTextPayload(ev, font, box, invLin, useCTM, c.scratch)
+	var usageRec *editorPageFontUsage
+	if c.importer != nil && c.importer.trackFontUsage && font != nil {
+		usageRec = c.fontUsageRecord(font.id)
+	}
+	textStr, cgs, startX, startY, deltaX, deltaY, err := buildOFDTextPayloadWithUsage(ev, font, box, invLin, useCTM, c.scratch, &c.arena, usageRec)
+	if err != nil {
+		return err
+	}
 	if textStr == "" {
 		return nil
 	}
 	tc := TextCode{
-		X:      codecxps.FormatNumbers(startX),
-		Y:      codecxps.FormatNumbers(startY),
+		X:      ofdCompactNumber(startX),
+		Y:      ofdCompactNumber(startY),
 		DeltaX: deltaX,
 		DeltaY: deltaY,
 		Value:  textStr,
 	}
 	actions := c.resolveActions(ctx, ev.State)
 	textObj := c.arena.allocText()
-	textObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	textObj.Boundary = formatCompactBox(box)
 	textObj.Font = font.id
 	textObj.Size = sizeMM
 	textObj.Fill = c.arena.allocBool(fillColor != nil)
@@ -979,10 +1571,6 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 			textObj.LineWidthSet = true
 		}
 	}
-	clips, emptyClip := c.buildClips(ev.State.Clip, box)
-	if emptyClip {
-		return nil
-	}
 	if clips != nil {
 		textObj.Clips = clips
 	}
@@ -992,32 +1580,28 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 	return nil
 }
 
-// buildOFDTextPayload 根据XPS字形页面锚点、局部逆变换与簇映射构造OFD TextCode坐标与CGTransform，复用临时切片与字符串缓冲
-// 入参: ev 字形绘制事件, font 已注册字体, box 对象毫米外接框, invLin 线性逆矩阵, useCTM 是否启用对象CTM, scratch 可复用缓冲
-// 返回: string 文本内容, []CGTransform 字形映射, float64 起始X, float64 起始Y, string 横向步进, string 纵向步进
-func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Box, invLin xpsgo.Matrix, useCTM bool, scratch *xpsTextScratch) (string, []CGTransform, float64, float64, string, string) {
+// buildOFDTextPayloadWithUsage 构造OFD TextCode与最小必要CGTransform，按GB/T 33190-2016省略一对一冗余映射并启用g游程压缩，同步记录用字
+// 入参: ev 字形绘制事件, font 已注册字体, box 对象毫米外接框, invLin 线性逆矩阵, useCTM 是否启用对象CTM, scratch 可复用缓冲, arena 可选块分配器, usageRec 可选页级字体用字记录
+// 返回: string 文本内容, []CGTransform 字形映射, float64 起始X, float64 起始Y, string 横向步进, string 纵向步进, error 越界字形或非有限坐标错误
+func buildOFDTextPayloadWithUsage(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Box, invLin xpsgo.Matrix, useCTM bool, scratch *xpsTextScratch, arena *graphicObjectArena, usageRec *editorPageFontUsage) (string, []CGTransform, float64, float64, string, string, error) {
 	n := len(ev.Glyphs)
 	if n == 0 {
-		return "", nil, 0, 0, "", ""
+		return "", nil, 0, 0, "", "", nil
 	}
 	if scratch == nil {
 		scratch = &xpsTextScratch{}
 	}
-	if cap(scratch.locs) < n {
-		scratch.locs = make([]xpsgo.Point, n)
+	firstRel := xpsgo.Point{
+		X: ev.Glyphs[0].Transform.E*codecxps.MMPerUnit - box.X,
+		Y: ev.Glyphs[0].Transform.F*codecxps.MMPerUnit - box.Y,
 	}
-	locs := scratch.locs[:n]
-	for i, g := range ev.Glyphs {
-		rel := xpsgo.Point{
-			X: g.Transform.E*codecxps.MMPerUnit - box.X,
-			Y: g.Transform.F*codecxps.MMPerUnit - box.Y,
-		}
-		if useCTM {
-			locs[i] = codecxps.ApplyPoint(invLin, rel)
-		} else {
-			locs[i] = rel
-		}
+	if useCTM {
+		firstRel = codecxps.ApplyPoint(invLin, firstRel)
 	}
+	if !finite(firstRel.X) || !finite(firstRel.Y) {
+		return "", nil, 0, 0, "", "", fmt.Errorf("invalid text origin")
+	}
+	startX, startY := firstRel.X, firstRel.Y
 	dxStr, dyStr := "", ""
 	if n > 1 {
 		m := n - 1
@@ -1030,23 +1614,38 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 		dxVals := scratch.dxVals[:m]
 		dyVals := scratch.dyVals[:m]
 		hasDX, hasDY := false, false
+		prevX, prevY := startX, startY
 		for i := 1; i < n; i++ {
-			dx := locs[i].X - locs[i-1].X
-			dy := locs[i].Y - locs[i-1].Y
-			if math.Abs(dx) > 1e-6 {
+			rel := xpsgo.Point{
+				X: ev.Glyphs[i].Transform.E*codecxps.MMPerUnit - box.X,
+				Y: ev.Glyphs[i].Transform.F*codecxps.MMPerUnit - box.Y,
+			}
+			if useCTM {
+				rel = codecxps.ApplyPoint(invLin, rel)
+			}
+			dx := rel.X - prevX
+			dy := rel.Y - prevY
+			if !finite(dx) || !finite(dy) {
+				return "", nil, 0, 0, "", "", fmt.Errorf("invalid text delta")
+			}
+			if math.Abs(dx) >= 5e-7 {
 				hasDX = true
 			}
-			if math.Abs(dy) > 1e-6 {
+			if math.Abs(dy) >= 5e-7 {
 				hasDY = true
 			}
 			dxVals[i-1] = dx
 			dyVals[i-1] = dy
+			prevX, prevY = rel.X, rel.Y
 		}
 		if hasDX {
-			dxStr = codecxps.FormatNumbers(dxVals...)
+			dxStr, scratch.deltaBuf = formatCompactDeltas(dxVals, scratch.deltaBuf)
 		}
 		if hasDY {
-			dyStr = codecxps.FormatNumbers(dyVals...)
+			dyStr, scratch.deltaBuf = formatCompactDeltas(dyVals, scratch.deltaBuf)
+		}
+		if dxStr == "" && dyStr == "" {
+			dxStr = formatRepeatedZeroDelta(m)
 		}
 	}
 	units := scratch.units[:0]
@@ -1061,7 +1660,17 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 	scratch.units = units
 	scratch.textBuilder.Reset()
 	scratch.textBuilder.Grow(len(ev.Text))
-	var cgs []CGTransform
+	scratch.cgs = scratch.cgs[:0]
+	numGlyphs := uint32(1 << 16)
+	hasMetrics := font != nil && font.metrics != nil
+	if hasMetrics {
+		if font.fast != nil {
+			numGlyphs = uint32(font.fast.numGlyphs)
+		} else {
+			numGlyphs = uint32(font.metrics.NumGlyphs())
+		}
+	}
+	bidiRTL := ev.BidiLevel&1 == 1
 	codePos := 0
 	for i := 0; i < n; {
 		clusterID := ev.Glyphs[i].Cluster
@@ -1092,7 +1701,8 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 				}
 			}
 		}
-		if len(runes) == 0 {
+		hadText := len(runes) > 0
+		if !hadText {
 			runes = append(runes, ' ')
 		}
 		scratch.runes = runes
@@ -1104,30 +1714,46 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 			} else {
 				scratch.textBuilder.WriteRune(char)
 			}
+			if usageRec != nil {
+				if uint32(char) < 128 {
+					usageRec.ascii[uint32(char)>>6] |= 1 << (uint32(char) & 63)
+				} else {
+					if usageRec.chars == nil {
+						usageRec.chars = make(map[rune]bool, 32)
+					}
+					usageRec.chars[char] = true
+				}
+			}
 		}
-		needCG := codeCount != glyphCount || ev.BidiLevel&1 == 1
+		needCG := codeCount != 1 || glyphCount != 1 || bidiRTL || !hadText || !hasMetrics
 		if !needCG {
-			for k, r := range runes {
-				if ev.Glyphs[i+k].ExplicitIndex || font == nil || font.metrics == nil {
-					needCG = true
-					break
-				}
-				if gid := font.metrics.GlyphIndex(r); gid == 0 || gid != ev.Glyphs[i+k].Index {
-					needCG = true
-					break
-				}
+			r := runes[0]
+			gid := ev.Glyphs[i].Index
+			if gid == 0 || r < ' ' || r == '\ufffe' || r == '\uffff' || r == utf8.RuneError || isUnicodeVariationSelector(r) || font.glyphIndex(r) != gid {
+				needCG = true
 			}
 		}
 		if needCG {
 			scratch.gidBuilder.Reset()
 			for k := i; k < j; k++ {
+				gid := ev.Glyphs[k].Index
+				if hasMetrics && uint32(gid) >= numGlyphs {
+					return "", nil, 0, 0, "", "", fmt.Errorf("invalid glyph index %q", strconv.FormatUint(uint64(gid), 10))
+				}
+				if usageRec != nil {
+					if usageRec.glyphs == nil {
+						usageRec.glyphs = make(map[uint16]bool, 16)
+					}
+					usageRec.glyphs[gid] = true
+					usageRec.mapped = true
+				}
 				if k > i {
 					scratch.gidBuilder.WriteByte(' ')
 				}
-				scratch.numBuf = strconv.AppendUint(scratch.numBuf[:0], uint64(ev.Glyphs[k].Index), 10)
+				scratch.numBuf = strconv.AppendUint(scratch.numBuf[:0], uint64(gid), 10)
 				scratch.gidBuilder.Write(scratch.numBuf)
 			}
-			cgs = append(cgs, CGTransform{
+			scratch.cgs = append(scratch.cgs, CGTransform{
 				CodePosition: codePos,
 				CodeCount:    codeCount,
 				GlyphCount:   glyphCount,
@@ -1137,7 +1763,15 @@ func buildOFDTextPayload(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, box Bo
 		codePos += codeCount
 		i = j
 	}
-	return scratch.textBuilder.String(), cgs, locs[0].X, locs[0].Y, dxStr, dyStr
+	var cgs []CGTransform
+	if len(scratch.cgs) > 0 {
+		if arena != nil {
+			cgs = arena.allocCGTransforms(scratch.cgs)
+		} else {
+			cgs = append([]CGTransform(nil), scratch.cgs...)
+		}
+	}
+	return scratch.textBuilder.String(), cgs, startX, startY, dxStr, dyStr, nil
 }
 
 // emitGlyphOutlines 将字形矢量轮廓直接输出为OFD PathObject集合
@@ -1234,17 +1868,25 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 		if err != nil {
 			return nil, fmt.Errorf("open XPS font metrics %s: %w", fontURI, err)
 		}
-		return &xpsCachedFont{hash: sha256.Sum256(parsed.Data), parsed: parsed, metrics: metrics}, nil
+		return &xpsCachedFont{hash: sha256.Sum256(parsed.Data), parsed: parsed, metrics: metrics, fast: newXPSFontFastMetrics(metrics)}, nil
 	}
 	var loaded *xpsCachedFont
 	var err error
-	if p.shared != nil {
-		loaded, err = p.shared.loadFont(ctx, cacheKey, readFont)
-	} else {
-		loaded, err = readFont()
+	if p.workerFonts != nil {
+		loaded = p.workerFonts[cacheKey]
 	}
-	if err != nil {
-		return nil, err
+	if loaded == nil {
+		if p.shared != nil {
+			loaded, err = p.shared.loadFont(ctx, cacheKey, readFont)
+		} else {
+			loaded, err = readFont()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if p.workerFonts != nil {
+			p.workerFonts[cacheKey] = loaded
+		}
 	}
 	if existing, ok := p.fontByHash[loaded.hash]; ok {
 		p.fonts[cacheKey] = existing
@@ -1263,6 +1905,7 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 	imported := &xpsImportedFont{
 		id:         id,
 		metrics:    loaded.metrics,
+		fast:       loaded.fast,
 		fontName:   loaded.parsed.Font.FontName,
 		familyName: loaded.parsed.Font.FamilyName,
 		bold:       loaded.parsed.Font.Bold,
@@ -1350,6 +1993,9 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 			box = xpsRectToBox(clipBounds)
 		}
 	}
+	if !xpsBoxFinite(box) {
+		return nil
+	}
 	ctm := xpsgo.Matrix{
 		A: imgToPageMM.A,
 		B: imgToPageMM.B,
@@ -1358,20 +2004,21 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 		E: imgToPageMM.E - box.X,
 		F: imgToPageMM.F - box.Y,
 	}
-	clipStack := ev.State.Clip
-	if ev.ClipPath != nil {
-		extra := make([]xpsgo.WalkClip, len(clipStack)+1)
-		copy(extra, clipStack)
-		extra[len(clipStack)] = xpsgo.WalkClip{Geometry: ev.ClipPath, Matrix: ev.State.Matrix}
-		clipStack = extra
+	if !finite(ctm.A) || !finite(ctm.B) || !finite(ctm.C) || !finite(ctm.D) || !finite(ctm.E) || !finite(ctm.F) {
+		return nil
 	}
-	clips, emptyClip := c.buildClips(clipStack, box)
+	var extraClip *xpsgo.WalkClip
+	if ev.ClipPath != nil {
+		extra := xpsgo.WalkClip{Geometry: ev.ClipPath, Matrix: ev.State.Matrix}
+		extraClip = &extra
+	}
+	clips, emptyClip := c.buildClipsWithExtra(ev.State.Clip, extraClip, box)
 	if emptyClip {
 		return nil
 	}
 	actions := c.resolveActions(ctx, ev.State)
 	imgObj := c.arena.allocImage()
-	imgObj.Boundary = codecxps.FormatNumbers(box.X, box.Y, box.W, box.H)
+	imgObj.Boundary = formatCompactBox(box)
 	imgObj.CTM = codecxps.FormatMatrix(ctm)
 	imgObj.ResourceID = resID
 	imgObj.Actions = actions

@@ -1,6 +1,11 @@
 importScripts("./wasm_exec.js");
 
 const RAW_TRANSFER_MIN_BYTES = 32 * 1024;
+const MEMORY_METRICS_TTL_MS = 1000;
+const MEMORY_FLUSH_OPERATIONS = new Set([
+	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages",
+	"ofdgoSaveDocument", "ofdgoSaveSnapshot", "ofdgoSaveSigned", "ofdgoExportDocument",
+]);
 const WORKER_INSPECTED_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLoadSource", "ofdgoRenderPage",
 ]);
@@ -23,9 +28,16 @@ const runtimeReady = new Promise((resolve, reject) => { runtime.resolve = resolv
 let fontSequence = 0;
 let engineMemory = null;
 let sharedCancelBuffer = null;
+let cachedMemoryMetrics = null;
+let cachedMemoryAt = 0;
+let wasmModuleStarted = false;
 
-function memoryMetrics() {
+function memoryMetrics(force = false) {
+	const now = performance.now();
 	const linearMemory = engineMemory?.buffer?.byteLength || 0;
+	if (!force && cachedMemoryMetrics && now - cachedMemoryAt < MEMORY_METRICS_TTL_MS && linearMemory === cachedMemoryMetrics.linearMemory) {
+		return cachedMemoryMetrics;
+	}
 	let heapInuse = 0;
 	if (typeof globalThis.ofdgoEngineMemory === "function") {
 		try {
@@ -33,7 +45,9 @@ function memoryMetrics() {
 			if (stats && typeof stats.heapInuse === "number" && stats.heapInuse > 0) heapInuse = stats.heapInuse;
 		} catch {}
 	}
-	return { memory: heapInuse || linearMemory, linearMemory };
+	cachedMemoryMetrics = { memory: heapInuse || linearMemory, linearMemory };
+	cachedMemoryAt = now;
+	return cachedMemoryMetrics;
 }
 
 function isAtomicFlag(flag) {
@@ -164,10 +178,14 @@ function prepareRenderFramePayload(rawFrame) {
 	const meta = JSON.parse(utf8Decoder.decode(frame.subarray(4, 4 + metaLen)));
 	if (meta && typeof meta === "object" && meta.ok === false) return null;
 	const data = typeof meta?.ok === "boolean" && meta.data && typeof meta.data === "object" ? meta.data : meta;
+	const dataBase = data?.relativeOffsets ? 4 + metaLen : 0;
 	let svgSafe = Boolean(data?.svgSafe || data?.trustedSvg);
-	if (!svgSafe && data && typeof data.svgOffset === "number" && typeof data.svgLength === "number" && data.svgLength > 0 && data.svgOffset + data.svgLength <= frame.byteLength) {
-		if (isSVGMarkupSafeFast(utf8Decoder.decode(frame.subarray(data.svgOffset, data.svgOffset + data.svgLength)))) {
-			svgSafe = true;
+	if (!svgSafe && data && typeof data.svgOffset === "number" && typeof data.svgLength === "number" && data.svgLength > 0) {
+		const svgStart = dataBase + data.svgOffset;
+		if (svgStart >= dataBase && svgStart + data.svgLength <= frame.byteLength) {
+			if (isSVGMarkupSafeFast(utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength)))) {
+				svgSafe = true;
+			}
 		}
 	}
 	const transfer = frame.byteLength && frame.buffer instanceof ArrayBuffer && frame.buffer !== wasmBuffer ? [frame.buffer] : [];
@@ -438,7 +456,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 		}
 		result.data.size = size;
 		operations.delete(id);
-		postMessage({ id, ...result, ...memoryMetrics() });
+		postMessage({ id, ...result, ...memoryMetrics(true) });
 	} catch (err) {
 		await output?.abort().catch(() => {});
 		const aborted = isAborted();
@@ -447,7 +465,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 			try { await root.removeEntry(created, { recursive: true }); }
 			catch (cleanupError) { message += `；清理失败：${cleanupError.message}`; }
 		}
-		postMessage({ id, ok: false, error: message, code: err.code, canceled: aborted, ...memoryMetrics() });
+		postMessage({ id, ok: false, error: message, code: err.code, canceled: aborted, ...memoryMetrics(true) });
 	} finally {
 		zeroBuffer(credentials?.password);
 		zeroBuffer(credentials?.key);
@@ -658,10 +676,11 @@ async function handleMessage(engine, { id, name, args }) {
 		}
 		output = null;
 		const transfer = collectTransferables(result.data);
-		postMessage({ id, ...result, ...memoryMetrics() }, transfer);
+		const flushMetrics = MEMORY_FLUSH_OPERATIONS.has(name) || !result.ok;
+		postMessage({ id, ...result, ...memoryMetrics(flushMetrics) }, transfer);
 	} catch (err) {
 		await output?.abort().catch(() => {});
-		const result = { id, ok: false, error: err.message, errorName: err.name, ...memoryMetrics() };
+		const result = { id, ok: false, error: err.message, errorName: err.name, ...memoryMetrics(true) };
 		if (isAborted()) {
 			result.error = resources || searching ? "查询已取消" : importing ? "导入已取消" : converting ? "转换已取消" : processingFonts ? "处理已取消" : cancellable ? "导出已取消" : "操作已取消";
 			result.canceled = true;
@@ -697,6 +716,8 @@ async function loadWASM(module) {
 runtimeReady.catch(() => {});
 self.onmessage = ({ data }) => {
 	if (data.type === "module") {
+		if (wasmModuleStarted) return;
+		wasmModuleStarted = true;
 		if (data.error) exitWASM(new Error(data.error));
 		else loadWASM(data.module).catch(exitWASM);
 		return;
@@ -725,7 +746,7 @@ self.onmessage = ({ data }) => {
 			if (!opened.ok) throw new Error(opened.error);
 			const backends = decodeWASMPayload(await globalThis.ofdgoEngineCall(engineID, "ofdgoRenderBackends", null));
 			if (!backends.ok) throw new Error(backends.error);
-			if (!engine.closed) self.postMessage({ engineID, type: "ready", backends: backends.data, ...memoryMetrics() });
+			if (!engine.closed) self.postMessage({ engineID, type: "ready", backends: backends.data, ...memoryMetrics(true) });
 		}).catch(error => {
 			engine.closed = true;
 			self.postMessage({ engineID, type: "exit", error: error.message });

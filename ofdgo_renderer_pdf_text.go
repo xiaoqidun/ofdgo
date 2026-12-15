@@ -212,6 +212,8 @@ type pdfRenderer struct {
 	groupAlphas       []uint8
 	glyphUnicode      map[*codecpdf.FontSource]map[uint16]rune
 	localFontSources  map[pdfFontSourceKey]*codecpdf.FontSource
+	localFontEntries  map[*codecpdf.FontSource]*codecpdf.FontEntry
+	localBoundUnicode map[*codecpdf.FontEntry]map[uint16]rune
 	imageScale        float64
 	imageError        error
 	pattern           bool
@@ -420,14 +422,18 @@ func (s *pdfStreamSession) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pd
 // 入参: prepared 已准备字体, metrics 字体度量, def 字体声明
 // 返回: *codecpdf.FontSource 字体来源, error 解析错误
 func (p *pdfRenderer) fontSourceCached(prepared *PreparedFont, metrics FontMetrics, def *Font) (*codecpdf.FontSource, error) {
-	if p.localFontSources != nil && prepared != nil && prepared.digest != ([32]byte{}) {
+	if prepared != nil && prepared.digest != ([32]byte{}) {
 		bold, italic := false, false
 		if def != nil {
 			bold, italic = def.Bold, def.Italic
 		}
 		key := pdfFontSourceKey{digest: prepared.digest, bold: bold, italic: italic}
-		if cached, ok := p.localFontSources[key]; ok {
-			return cached, nil
+		if p.localFontSources != nil {
+			if cached, ok := p.localFontSources[key]; ok {
+				return cached, nil
+			}
+		} else {
+			p.localFontSources = make(map[pdfFontSourceKey]*codecpdf.FontSource, 8)
 		}
 		src, err := p.session.fontSource(prepared, metrics, def)
 		if err == nil && src != nil {
@@ -438,11 +444,11 @@ func (p *pdfRenderer) fontSourceCached(prepared *PreparedFont, metrics FontMetri
 	return p.session.fontSource(prepared, metrics, def)
 }
 
-// fontSource 按字节摘要与声明样式并发安全地解析并缓存PDF输出字体来源，复用已有只读SFNT与摘要
+// fontSource 按字节摘要与声明样式并发安全地解析并缓存PDF输出字体来源，复用已有只读SFNT与摘要，懒字体零整文件物化
 // 入参: prepared 已准备字体, metrics 可选字体度量, def 可选字体定义
 // 返回: *codecpdf.FontSource 字体来源, error 解析错误
 func (s *pdfStreamSession) fontSource(prepared *PreparedFont, metrics FontMetrics, def *Font) (*codecpdf.FontSource, error) {
-	if prepared == nil || len(prepared.Data) == 0 {
+	if !prepared.available() {
 		return nil, fmt.Errorf("empty font data")
 	}
 	bold, italic := false, false
@@ -455,7 +461,7 @@ func (s *pdfStreamSession) fontSource(prepared *PreparedFont, metrics FontMetric
 		}
 	}
 	digest := prepared.digest
-	if digest == ([32]byte{}) {
+	if digest == ([32]byte{}) && len(prepared.Data) > 0 {
 		digest = sha256.Sum256(prepared.Data)
 	}
 	key := pdfFontSourceKey{digest: digest, bold: bold, italic: italic}
@@ -470,7 +476,15 @@ func (s *pdfStreamSession) fontSource(prepared *PreparedFont, metrics FontMetric
 	if typed, ok := metrics.(*sfntFontMetrics); ok && typed != nil && typed.SFNT != nil {
 		src, err = codecpdf.NewFontSourceFromSFNT(name, prepared.Data, typed.SFNT, digest, bold, italic)
 	} else {
-		src, err = codecpdf.NewFontSource(name, prepared.Data, bold, italic)
+		rawData, matErr := prepared.materializeData()
+		if matErr != nil {
+			return nil, matErr
+		}
+		if digest == ([32]byte{}) {
+			digest = sha256.Sum256(rawData)
+			key.digest = digest
+		}
+		src, err = codecpdf.NewFontSource(name, rawData, bold, italic)
 		if err == nil {
 			src.Digest = digest
 		}
@@ -2066,15 +2080,15 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 			}
 		}
 	}
-	prepared, err := p.renderer.prepareFontNative(object.Font)
+	prepared, err := p.renderer.prepareFontLazy(object.Font)
 	if err != nil {
 		return err
 	}
 	var fontSrc *codecpdf.FontSource
 	var metrics FontMetrics
 	var fauxBold, fauxItalic float64
-	if len(prepared.Data) > 0 {
-		metrics, err = p.renderer.preparedMetrics(prepared)
+	if prepared.available() {
+		metrics, err = p.renderer.preparedMetricsLazy(prepared)
 		if err != nil {
 			return err
 		}
@@ -2242,12 +2256,23 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 // 入参: obj 文字对象, fontID 字体标识, fontSrc PDF字体来源, transforms 字形映射, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, glyphLinear 字形线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillPaint 填充画刷, strokePaint 描边画刷, shouldFill 是否填充, shouldStroke 是否描边, pdfFauxBold 是否伪粗体描边, textStyle 文本渲染模式样式, clip 可选页面裁剪
 // 返回: error 裁剪或编码错误
 func (p *pdfRenderer) emitNativePDFText(obj TextObject, fontID string, fontSrc *codecpdf.FontSource, transforms map[int]textGlyphTransform, sizeMM, hScale float64, matrix, glyphLinear Matrix, fauxBold, fauxItalic float64, fillPaint, strokePaint Paint, shouldFill, shouldStroke, pdfFauxBold bool, textStyle *codecpdf.TextStrokeStyle, clip *GeometryPath) error {
+	hasContent := false
+	for _, tc := range obj.TextCode {
+		if tc.Value != "" || tc.Index != "" {
+			hasContent = true
+			break
+		}
+	}
+	if !hasContent {
+		return nil
+	}
 	upem := float64(fontSrc.SFNT.UnitsPerEm())
 	if upem <= 0 {
 		upem = 1000
 	}
 	mmPerEm := sizeMM / upem
-	needsActual := p.checkPDFTextNeedsActualText(obj, fontID, fontSrc, transforms)
+	entry := p.fontEntryCached(fontSrc)
+	needsActual := p.checkPDFTextNeedsActualText(obj, fontID, fontSrc, entry, transforms)
 	var actualText string
 	if needsActual {
 		actualText = p.pdfActualText(obj, fontID, fontSrc)
@@ -2327,6 +2352,11 @@ func (p *pdfRenderer) emitNativePDFText(obj TextObject, fontID string, fontSrc *
 			if !ok {
 				flushBatch()
 				continue
+			}
+			if needsActual && entry != nil && glyph.Text != "" {
+				if ch, sz := utf8.DecodeRuneInString(glyph.Text); sz == len(glyph.Text) && ch != utf8.RuneError && ch != '\uFFFD' {
+					p.bindGlyphUnicode(entry, gid, ch)
+				}
 			}
 			if obj.CharDirection == 0 && mmPerEm > 0 && hScale != 0 {
 				canJoin := len(batch) == 0
@@ -2507,10 +2537,53 @@ func (p *pdfRenderer) pdfFontGlyphsSupported(object TextObject, fontID string, f
 	return true
 }
 
-// glyphToUnicodeRune 缓存字体字形编号在PDF ToUnicode表中的首字符映射
+// fontEntryCached 优先从工作Goroutine本地无锁缓存获取PDF字体登记项
+// 入参: fontSrc PDF字体来源
+// 返回: *codecpdf.FontEntry 字体登记项
+func (p *pdfRenderer) fontEntryCached(fontSrc *codecpdf.FontSource) *codecpdf.FontEntry {
+	if fontSrc == nil || p.session == nil {
+		return nil
+	}
+	if p.localFontEntries != nil {
+		if cached, ok := p.localFontEntries[fontSrc]; ok {
+			return cached
+		}
+	} else {
+		p.localFontEntries = make(map[*codecpdf.FontSource]*codecpdf.FontEntry, 8)
+	}
+	_, _, entry := p.session.FontResource(fontSrc, false)
+	p.localFontEntries[fontSrc] = entry
+	return entry
+}
+
+// bindGlyphUnicode 优先通过工作Goroutine本地无锁缓存查询或无锁原子绑定源GID对应的Unicode码点
+// 入参: entry PDF字体登记项, gid 源字形编号, ch 待绑定Unicode码点
+// 返回: rune 最终生效的Unicode码点
+func (p *pdfRenderer) bindGlyphUnicode(entry *codecpdf.FontEntry, gid uint16, ch rune) rune {
+	if entry == nil || gid == 0 || ch < 0 || ch > 0x10FFFF {
+		return -1
+	}
+	table := p.localBoundUnicode[entry]
+	if table != nil {
+		if mapped, ok := table[gid]; ok {
+			return mapped
+		}
+	} else {
+		if p.localBoundUnicode == nil {
+			p.localBoundUnicode = make(map[*codecpdf.FontEntry]map[uint16]rune, 8)
+		}
+		table = make(map[uint16]rune, 64)
+		p.localBoundUnicode[entry] = table
+	}
+	mapped := entry.BindUnicode(gid, ch)
+	table[gid] = mapped
+	return mapped
+}
+
+// lookupSingleGlyphUnicode 按需单字形反查并缓存字体cmap中的首Unicode码点，不构建整张reverseCmap
 // 入参: fontSrc 字体来源, gid 字形编号
 // 返回: rune 映射码点, bool 是否存在有效映射
-func (p *pdfRenderer) glyphToUnicodeRune(fontSrc *codecpdf.FontSource, gid uint16) (rune, bool) {
+func (p *pdfRenderer) lookupSingleGlyphUnicode(fontSrc *codecpdf.FontSource, gid uint16) (rune, bool) {
 	if fontSrc == nil || fontSrc.SFNT == nil {
 		return 0, false
 	}
@@ -2526,18 +2599,18 @@ func (p *pdfRenderer) glyphToUnicodeRune(fontSrc *codecpdf.FontSource, gid uint1
 		table = make(map[uint16]rune)
 		p.glyphUnicode[fontSrc] = table
 	}
-	if rs := fontSrc.SFNT.GlyphToUnicode(gid); len(rs) == 1 {
-		table[gid] = rs[0]
-		return rs[0], true
+	if ch, ok := fontSrc.SFNT.LookupGlyphUnicode(gid); ok {
+		table[gid] = ch
+		return ch, true
 	}
 	table[gid] = -1
 	return 0, false
 }
 
-// checkPDFTextNeedsActualText 逐字检查字体ToUnicode映射能否无损还原OFD原文
-// 入参: object 文字对象, fontID 字体标识, fontSrc 字体来源, transforms 字形映射
+// checkPDFTextNeedsActualText 逐字绑定原始Unicode到FontEntry并检查ToUnicode能否无损还原OFD原文
+// 入参: object 文字对象, fontID 字体标识, fontSrc 字体来源, entry PDF字体登记项, transforms 字形映射
 // 返回: bool 是否需要注入ActualText
-func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID string, fontSrc *codecpdf.FontSource, transforms map[int]textGlyphTransform) bool {
+func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID string, fontSrc *codecpdf.FontSource, entry *codecpdf.FontEntry, transforms map[int]textGlyphTransform) bool {
 	if object.ReadDirection != 0 || object.CharDirection != 0 {
 		return true
 	}
@@ -2558,21 +2631,39 @@ func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID stri
 				if !ok {
 					return true
 				}
-				mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
-				if !has || mapped > 0xFFFF {
-					return true
-				}
 				if len(runes) == len(glyphs) {
-					if mapped != runes[i] {
+					if runes[i] > 0xFFFF {
+						return true
+					}
+					if entry != nil {
+						if p.bindGlyphUnicode(entry, gid, runes[i]) != runes[i] {
+							return true
+						}
+					} else if mapped, has := p.lookupSingleGlyphUnicode(fontSrc, gid); !has || mapped != runes[i] {
 						return true
 					}
 					continue
 				}
 				if glyph.Text != "" {
 					ch, size := utf8.DecodeRuneInString(glyph.Text)
-					if size != len(glyph.Text) || ch != mapped {
+					if size != len(glyph.Text) || ch > 0xFFFF || ch == utf8.RuneError {
 						return true
 					}
+					if entry != nil {
+						if p.bindGlyphUnicode(entry, gid, ch) != ch {
+							return true
+						}
+					} else if mapped, has := p.lookupSingleGlyphUnicode(fontSrc, gid); !has || mapped != ch {
+						return true
+					}
+					continue
+				}
+				mapped, has := p.lookupSingleGlyphUnicode(fontSrc, gid)
+				if !has || mapped > 0xFFFF {
+					return true
+				}
+				if entry != nil && p.bindGlyphUnicode(entry, gid, mapped) != mapped {
+					return true
 				}
 			}
 			codePos += len(runes)
@@ -2587,8 +2678,11 @@ func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID stri
 				if gid == 0 {
 					return true
 				}
-				mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
-				if !has || mapped != ch {
+				if entry != nil {
+					if p.bindGlyphUnicode(entry, gid, ch) != ch {
+						return true
+					}
+				} else if mapped, has := p.lookupSingleGlyphUnicode(fontSrc, gid); !has || mapped != ch {
 					return true
 				}
 			}
@@ -2607,8 +2701,11 @@ func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID stri
 			if !ok {
 				return true
 			}
-			mapped, has := p.glyphToUnicodeRune(fontSrc, gid)
-			if !has || mapped != runes[i] {
+			if entry != nil {
+				if p.bindGlyphUnicode(entry, gid, runes[i]) != runes[i] {
+					return true
+				}
+			} else if mapped, has := p.lookupSingleGlyphUnicode(fontSrc, gid); !has || mapped != runes[i] {
 				return true
 			}
 		}
@@ -2617,7 +2714,7 @@ func (p *pdfRenderer) checkPDFTextNeedsActualText(object TextObject, fontID stri
 	return false
 }
 
-// pdfActualText 提取PDF可复制原文，对TextCode.Index优先保留显式文本或通过cmap反查Unicode
+// pdfActualText 提取PDF可复制原文，对TextCode.Index优先保留显式文本或按需单字形反查Unicode
 // 入参: object 文字对象, fontID 字体标识, fontSrc 字体来源
 // 返回: string PDF ActualText原文
 func (p *pdfRenderer) pdfActualText(object TextObject, fontID string, fontSrc *codecpdf.FontSource) string {
@@ -2631,7 +2728,6 @@ func (p *pdfRenderer) pdfActualText(object TextObject, fontID string, fontSrc *c
 	if !hasIndex {
 		return object.Text()
 	}
-	var reverse map[uint16]rune
 	lines := newTextLineScanner(object)
 	var text strings.Builder
 	for _, code := range object.TextCode {
@@ -2646,9 +2742,6 @@ func (p *pdfRenderer) pdfActualText(object TextObject, fontID string, fontSrc *c
 			text.WriteString(string(runes))
 			continue
 		}
-		if reverse == nil && fontSrc != nil {
-			reverse = fontSrc.ReverseCmap()
-		}
 		glyphs := p.renderer.parseIndexGlyphs(code.Index, fontID)
 		mapped := false
 		var segment strings.Builder
@@ -2657,7 +2750,7 @@ func (p *pdfRenderer) pdfActualText(object TextObject, fontID string, fontSrc *c
 				segment.WriteString(glyph.Text)
 				mapped = true
 			} else if glyph.GlyphID > 0 && glyph.GlyphID <= 0xFFFF {
-				if ch, ok := reverse[uint16(glyph.GlyphID)]; ok {
+				if ch, ok := p.lookupSingleGlyphUnicode(fontSrc, uint16(glyph.GlyphID)); ok {
 					segment.WriteRune(ch)
 					mapped = true
 				}

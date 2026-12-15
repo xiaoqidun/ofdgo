@@ -17,7 +17,6 @@ package pdf
 import (
 	"bytes"
 	"cmp"
-	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -29,12 +28,19 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/pdfgo"
 )
 
 // cmapChunkLimit 为ISO 32000-1规定的ToUnicode CMap单段最大映射条数
 const cmapChunkLimit = 100
+
+// glyphCIDBlock 保存256个连续源GID到子集CID+1的无锁原子映射槽
+type glyphCIDBlock [256]atomic.Uint32
+
+// glyphUnicodeBlock 保存256个连续源GID到Unicode码点+1的无锁原子绑定槽
+type glyphUnicodeBlock [256]atomic.Uint32
 
 // FontSource 描述独立于绘图库的PDF输出字体来源与只读SFNT解析结构
 type FontSource struct {
@@ -54,16 +60,17 @@ type glyphSubsetter struct {
 	list  []uint16
 }
 
-// FontEntry 保存单个PDF输出字体的对象引用、资源名及并发安全字形子集表
+// FontEntry 保存单个PDF输出字体的对象引用、资源名及并发安全无锁字形子集表
 type FontEntry struct {
-	Ref          pdfgo.Reference
-	Name         pdfgo.Name
-	Font         *FontSource
-	Vertical     bool
-	StandardName string
-	mu           sync.Mutex
-	fastMap      [256]atomic.Uint32
-	subset       *glyphSubsetter
+	Ref           pdfgo.Reference
+	Name          pdfgo.Name
+	Font          *FontSource
+	Vertical      bool
+	StandardName  string
+	mu            sync.Mutex
+	cidBlocks     [256]atomic.Pointer[glyphCIDBlock]
+	unicodeBlocks [256]atomic.Pointer[glyphUnicodeBlock]
+	subset        *glyphSubsetter
 }
 
 // FontRegistry 管理文档级PDF字体对象去重、并发字形收集与并行子集写出
@@ -187,10 +194,49 @@ func NewFontRegistry(allocRef func() pdfgo.Reference, subset, compress bool, lev
 	}
 }
 
+// fontCompressLevel 将外部传入的zlib压缩级别规整到gfxgo池化压缩器的有效范围，默认使用级别6
+// 入参: level 原始压缩级别
+// 返回: int 有效压缩级别
+func fontCompressLevel(level int) int {
+	if level < 0 || level > 9 {
+		return 6
+	}
+	return level
+}
+
+// compressFontFlate 复用gfxgo池化ZlibWriter与目标缓冲执行RFC 1950无损Flate压缩
+// 入参: zw 可选复用ZlibWriter, zbuf 可选复用缓冲, level 压缩级别, raw 原始字节
+// 返回: []byte 独立压缩字节, error 压缩错误
+func compressFontFlate(zw *gfxgo.ZlibWriter, zbuf *bytes.Buffer, level int, raw []byte) ([]byte, error) {
+	if zbuf == nil {
+		zbuf = new(bytes.Buffer)
+	}
+	zbuf.Reset()
+	owned := false
+	if zw == nil {
+		zw = gfxgo.AcquireZlibWriter(zbuf, fontCompressLevel(level))
+		owned = true
+	} else {
+		zw.Reset(zbuf)
+	}
+	_, werr := zw.Write(raw)
+	cerr := zw.Close()
+	if owned {
+		gfxgo.ReleaseZlibWriter(zw)
+	}
+	if werr != nil {
+		return nil, werr
+	}
+	if cerr != nil {
+		return nil, cerr
+	}
+	return bytes.Clone(zbuf.Bytes()), nil
+}
+
 // compileFontEntry 将单个字体登记项编译为Type1或Type0+CIDFont字典及压缩字体流
 // 入参: entry 字体登记项, doSubset 是否子集化, compress 是否Flate压缩, level zlib级别, zw 复用压缩器, zbuf 复用缓冲
-// 返回: compiledFont 编译结果, *zlib.Writer 复用后的压缩器
-func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *zlib.Writer, zbuf *bytes.Buffer) (compiledFont, *zlib.Writer) {
+// 返回: compiledFont 编译结果, *gfxgo.ZlibWriter 复用后的压缩器
+func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *gfxgo.ZlibWriter, zbuf *bytes.Buffer) (compiledFont, *gfxgo.ZlibWriter) {
 	if entry.StandardName != "" {
 		dict := pdfgo.Dictionary{
 			"Type":     pdfgo.Name("Font"),
@@ -208,10 +254,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	}
 	parsed := src.SFNT
 	glyphIDs := entry.subset.glyphs()
-	fontProgram := src.Data
-	if len(fontProgram) == 0 {
-		fontProgram = parsed.Write()
-	}
+	var fontProgram []byte
 	subsetOK := false
 	if doSubset {
 		if subsetData, err := basefont.SubsetSFNTForPDFParsed(parsed, glyphIDs); err == nil {
@@ -219,15 +262,18 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			subsetOK = true
 		}
 	}
+	if !subsetOK {
+		fontProgram = src.Data
+		if len(fontProgram) == 0 {
+			fontProgram = parsed.Write()
+		}
+	}
 	f := 1000.0 / float64(parsed.UnitsPerEm())
 	widths := make([]int, len(glyphIDs))
 	for subsetGID, gid := range glyphIDs {
 		widths[subsetGID] = int(f*float64(parsed.GlyphAdvance(gid)) + 0.5)
 	}
-	dw := 1000
-	if len(widths) > 0 {
-		dw = widths[0]
-	}
+	dw := defaultFontWidth(widths)
 	customCMap := !subsetOK && !parsed.IsTrueType
 	registry, ordering, supplement := "Adobe", "Identity", 0
 	var targetCIDs []uint16
@@ -251,11 +297,11 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	} else {
 		wArr = buildFontWidthsArray(widths, dw)
 	}
-	toUnicodeRaw := buildToUnicodeCMap(parsed, glyphIDs)
+	toUnicodeRaw := buildToUnicodeCMapForEntry(parsed, glyphIDs, entry)
 	toUnicodeData := toUnicodeRaw
 	var err error
 	if compress {
-		toUnicodeData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, toUnicodeRaw)
+		toUnicodeData, err = compressFontFlate(zw, zbuf, level, toUnicodeRaw)
 		if err != nil {
 			return compiledFont{entry: entry, err: err}, zw
 		}
@@ -263,7 +309,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	fontFileData := fontProgram
 	fontFileDict := pdfgo.Dictionary{}
 	if compress {
-		fontFileData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, fontProgram)
+		fontFileData, err = compressFontFlate(zw, zbuf, level, fontProgram)
 		if err != nil {
 			return compiledFont{entry: entry, err: err}, zw
 		}
@@ -306,7 +352,6 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 		"Subtype":  cidSubtype,
 		"BaseFont": pdfgo.Name(baseFont),
 		"DW":       pdfgo.Integer(dw),
-		"W":        wArr,
 		"CIDSystemInfo": pdfgo.Dictionary{
 			"Registry":   pdfgo.String(registry),
 			"Ordering":   pdfgo.String(ordering),
@@ -323,6 +368,9 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			"CapHeight":   pdfgo.Integer(capHeight),
 			"StemV":       pdfgo.Integer(80),
 		},
+	}
+	if len(wArr) > 0 {
+		cidDict["W"] = wArr
 	}
 	if entry.Vertical {
 		dw2, w2 := buildFontVerticalMetrics(parsed, glyphIDs, targetCIDs, widths, f)
@@ -345,7 +393,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			}
 			cidMapData = rawMap
 			if compress {
-				cidMapData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, rawMap)
+				cidMapData, err = compressFontFlate(zw, zbuf, level, rawMap)
 				if err != nil {
 					return compiledFont{entry: entry, err: err}, zw
 				}
@@ -370,7 +418,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			"WMode": pdfgo.Integer(wMode),
 		}
 		if compress {
-			encodingCMapData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, cmapRaw)
+			encodingCMapData, err = compressFontFlate(zw, zbuf, level, cmapRaw)
 			if err != nil {
 				return compiledFont{entry: entry, err: err}, zw
 			}
@@ -456,36 +504,63 @@ func sfntHeadBBox(parsed *basefont.SFNT, f float64) (int, int, int, int) {
 		int(f * float64(int16(binary.BigEndian.Uint16(head[42:44]))))
 }
 
-// buildFontWidthsArray 按连续相同宽度压缩构造CIDFont的W宽度数组
+// defaultFontWidth 从有效字形widths[1:]中选取众数宽度作为CIDFont的DW缺省宽度
+// 入参: widths 按子集CID排列的字宽切片，索引0为.notdef
+// 返回: int 缺省字宽
+func defaultFontWidth(widths []int) int {
+	if len(widths) == 0 {
+		return 1000
+	}
+	if len(widths) == 1 {
+		return widths[0]
+	}
+	freq := make(map[int]int, min(len(widths)-1, 64))
+	bestW := widths[1]
+	bestCount := 0
+	for _, w := range widths[1:] {
+		c := freq[w] + 1
+		freq[w] = c
+		if c > bestCount || (c == bestCount && w < bestW) {
+			bestCount = c
+			bestW = w
+		}
+	}
+	return bestW
+}
+
+// buildFontWidthsArray 省略全部等于DW的宽度并按[c1 c2 w]与[c1 [w1 w2 ...]]紧凑压缩构造CIDFont的W宽度数组
 // 入参: widths 按子集CID排列的字宽切片, dw 缺省宽度
 // 返回: pdfgo.Array PDF宽度数组
 func buildFontWidthsArray(widths []int, dw int) pdfgo.Array {
 	var w pdfgo.Array
-	i, j := 1, 1
-	for k, width := range widths {
-		if k != 0 && width != widths[j] {
-			if k-j > 4 {
-				if i < j {
-					arr := make(pdfgo.Array, 0, j-i)
-					for _, v := range widths[i:j] {
-						arr = append(arr, pdfgo.Integer(v))
-					}
-					w = append(w, pdfgo.Integer(i), arr)
-				}
-				if widths[j] != dw {
-					w = append(w, pdfgo.Integer(j), pdfgo.Integer(k-1), pdfgo.Integer(widths[j]))
-				}
-				i = k
-			}
-			j = k
+	n := len(widths)
+	for i := 0; i < n; {
+		if widths[i] == dw {
+			i++
+			continue
 		}
-	}
-	if i < len(widths) {
-		arr := make(pdfgo.Array, 0, len(widths)-i)
-		for _, v := range widths[i:] {
+		j := i + 1
+		for j < n && widths[j] == widths[i] {
+			j++
+		}
+		if j-i >= 3 {
+			w = append(w, pdfgo.Integer(i), pdfgo.Integer(j-1), pdfgo.Integer(widths[i]))
+			i = j
+			continue
+		}
+		end := i + 1
+		for end < n && widths[end] != dw {
+			if end+2 < n && widths[end+1] == widths[end] && widths[end+2] == widths[end] {
+				break
+			}
+			end++
+		}
+		arr := make(pdfgo.Array, 0, end-i)
+		for _, v := range widths[i:end] {
 			arr = append(arr, pdfgo.Integer(v))
 		}
 		w = append(w, pdfgo.Integer(i), arr)
+		i = end
 	}
 	return w
 }
@@ -506,10 +581,10 @@ func appendHex8(dst []byte, v uint32) []byte {
 	return append(dst, '<', digits[(v>>28)&0xF], digits[(v>>24)&0xF], digits[(v>>20)&0xF], digits[(v>>16)&0xF], digits[(v>>12)&0xF], digits[(v>>8)&0xF], digits[(v>>4)&0xF], digits[v&0xF], '>')
 }
 
-// buildToUnicodeCMap 生成遵循ISO 32000-1每百条分块限制的ToUnicode CMap字节流
-// 入参: parsed 已解析标准SFNT字体, glyphIDs 子集字形列表
+// buildToUnicodeCMapForEntry 优先使用渲染阶段传入的(gid->rune)映射并按需单字形反查构建ToUnicode CMap
+// 入参: parsed 已解析标准SFNT字体, glyphIDs 子集字形列表, entry 可选字体登记项
 // 返回: []byte ToUnicode CMap流
-func buildToUnicodeCMap(parsed *basefont.SFNT, glyphIDs []uint16) []byte {
+func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry *FontEntry) []byte {
 	type bfRangeItem struct {
 		start, end uint16
 		unicode    uint32
@@ -532,11 +607,18 @@ func buildToUnicodeCMap(parsed *basefont.SFNT, glyphIDs []uint16) []byte {
 	}
 	if len(glyphIDs) > 1 {
 		for subsetIdx, gid := range glyphIDs[1:] {
-			rs := parsed.GlyphToUnicode(gid)
-			if len(rs) == 0 {
+			var r rune
+			ok := false
+			if entry != nil {
+				r, ok = entry.RecordedUnicode(gid)
+			}
+			if !ok {
+				r, ok = parsed.LookupGlyphUnicode(gid)
+			}
+			if !ok {
 				continue
 			}
-			uni := uint32(rs[0])
+			uni := uint32(r)
 			if uni >= 0x10000 && uni <= 0x10FFFF {
 				uni -= 0x10000
 				uni = (0xD800+(uni>>10)&0x3FF)<<16 + 0xDC00 + uni&0x3FF
@@ -946,22 +1028,72 @@ func standardPDFFontName(src *FontSource) string {
 	return ""
 }
 
-// MapGlyph 线程安全地登记源字形编号并返回子集内连续CID编号
+// MapGlyph 通过覆盖全65536字形的两级无锁原子表登记源字形编号并返回子集连续CID编号
 // 入参: gid 源字体字形编号
 // 返回: uint16 子集字形编号
 func (e *FontEntry) MapGlyph(gid uint16) uint16 {
-	if gid < 256 {
-		if v := e.fastMap[gid].Load(); v != 0 {
+	bi, si := gid>>8, gid&0xFF
+	if block := e.cidBlocks[bi].Load(); block != nil {
+		if v := block[si].Load(); v != 0 {
 			return uint16(v - 1)
 		}
 	}
 	e.mu.Lock()
 	cid := e.subset.get(gid)
-	e.mu.Unlock()
-	if gid < 256 {
-		e.fastMap[gid].Store(uint32(cid) + 1)
+	block := e.cidBlocks[bi].Load()
+	if block == nil {
+		block = new(glyphCIDBlock)
+		e.cidBlocks[bi].Store(block)
 	}
+	block[si].Store(uint32(cid) + 1)
+	e.mu.Unlock()
 	return cid
+}
+
+// BindUnicode 无锁记录源字形编号对应的原始Unicode码点，先到者生效并返回最终绑定的码点
+// 入参: gid 源字体字形编号, r 待绑定Unicode码点
+// 返回: rune 生效的Unicode码点
+func (e *FontEntry) BindUnicode(gid uint16, r rune) rune {
+	if e == nil || r < 0 || r > 0x10FFFF {
+		return -1
+	}
+	bi, si := gid>>8, gid&0xFF
+	block := e.unicodeBlocks[bi].Load()
+	if block != nil {
+		if v := block[si].Load(); v != 0 {
+			return rune(v - 1)
+		}
+	} else {
+		created := new(glyphUnicodeBlock)
+		if e.unicodeBlocks[bi].CompareAndSwap(nil, created) {
+			block = created
+		} else {
+			block = e.unicodeBlocks[bi].Load()
+		}
+	}
+	encoded := uint32(r) + 1
+	if block[si].CompareAndSwap(0, encoded) {
+		return r
+	}
+	return rune(block[si].Load() - 1)
+}
+
+// RecordedUnicode 无锁读取已记录的源字形编号对应Unicode码点
+// 入参: gid 源字体字形编号
+// 返回: rune 对应Unicode码点, bool 是否已记录
+func (e *FontEntry) RecordedUnicode(gid uint16) (rune, bool) {
+	if e == nil {
+		return 0, false
+	}
+	block := e.unicodeBlocks[gid>>8].Load()
+	if block == nil {
+		return 0, false
+	}
+	v := block[gid&0xFF].Load()
+	if v == 0 {
+		return 0, false
+	}
+	return rune(v - 1), true
 }
 
 // Register 线程安全地获取或注册字体对应的PDF资源名、间接引用与字形映射项
@@ -1020,8 +1152,12 @@ func (r *FontRegistry) WriteAll(ctx context.Context, writer *pdfgo.StreamWriter,
 		workers = len(list)
 	}
 	if workers == 1 {
-		var zw *zlib.Writer
+		var zw *gfxgo.ZlibWriter
 		var zbuf bytes.Buffer
+		if r.compress {
+			zw = gfxgo.AcquireZlibWriter(&zbuf, fontCompressLevel(r.level))
+			defer gfxgo.ReleaseZlibWriter(zw)
+		}
 		for i, entry := range list {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1042,8 +1178,12 @@ func (r *FontRegistry) WriteAll(ctx context.Context, writer *pdfgo.StreamWriter,
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				var zw *zlib.Writer
+				var zw *gfxgo.ZlibWriter
 				var zbuf bytes.Buffer
+				if r.compress {
+					zw = gfxgo.AcquireZlibWriter(&zbuf, fontCompressLevel(r.level))
+					defer gfxgo.ReleaseZlibWriter(zw)
+				}
 				for i := range jobs {
 					if ctx.Err() != nil {
 						return

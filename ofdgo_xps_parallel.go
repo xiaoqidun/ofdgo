@@ -29,11 +29,20 @@ import (
 // xpsSharedImageCacheLimit 限制多核并发导入期间常驻的图像解码像素LRU缓存字节上限
 const xpsSharedImageCacheLimit = 128 << 20
 
-// xpsCachedFont 保存并发共享解析后的单面字体资源、度量与摘要
+// xpsFontPlaceholders 预分配高频字体占位符，避免并发页级暂存反复拼接字符串
+var xpsFontPlaceholders = [16]string{
+	"__xps_font_0", "__xps_font_1", "__xps_font_2", "__xps_font_3",
+	"__xps_font_4", "__xps_font_5", "__xps_font_6", "__xps_font_7",
+	"__xps_font_8", "__xps_font_9", "__xps_font_10", "__xps_font_11",
+	"__xps_font_12", "__xps_font_13", "__xps_font_14", "__xps_font_15",
+}
+
+// xpsCachedFont 保存并发共享解析后的单面字体资源、度量、快速边界元数据与摘要
 type xpsCachedFont struct {
 	hash    [32]byte
 	parsed  *FontResource
 	metrics FontMetrics
+	fast    *xpsFontFastMetrics
 }
 
 // xpsCachedImage 保存并发共享读取或转码后的图像字节、可选像素与摘要
@@ -113,6 +122,7 @@ type xpsPageTask struct {
 	hasHeader bool
 	objects   []GraphicObject
 	stage     *xpsPageStage
+	fontUsage map[string]*editorPageFontUsage
 	report    ImportReport
 	err       error
 	done      chan struct{}
@@ -243,7 +253,13 @@ func (c *xpsSharedParseCache) releaseImagePayload(key string) {
 // 入参: cacheKey 字体缓存键, cached 已解析字体
 // 返回: string 占位字体标识
 func (s *xpsPageStage) addFont(cacheKey string, cached *xpsCachedFont) string {
-	placeholder := "__xps_font_" + strconv.Itoa(len(s.fonts))
+	idx := len(s.fonts)
+	var placeholder string
+	if idx < len(xpsFontPlaceholders) {
+		placeholder = xpsFontPlaceholders[idx]
+	} else {
+		placeholder = "__xps_font_" + strconv.Itoa(idx)
+	}
 	s.fonts = append(s.fonts, xpsStagedFont{placeholder: placeholder, cacheKey: cacheKey, cached: cached})
 	return placeholder
 }
@@ -271,33 +287,50 @@ func (s *xpsPageStage) addColorSpace(key [32]byte, model string, icc []byte) str
 // 返回: *xpsImporter 隔离工作副本
 func (p *xpsImporter) forkForWorker(shared *xpsSharedParseCache) *xpsImporter {
 	return &xpsImporter{
-		runtime:       p.runtime,
-		reader:        p.reader,
-		source:        p.source,
-		fontResources: p.fontResources,
-		fontBackend:   p.fontBackend,
-		format:        p.format,
-		docIndex:      p.docIndex,
-		pageOffset:    p.pageOffset,
-		pageCount:     p.pageCount,
-		sourcePages:   p.sourcePages,
-		sourceDocs:    p.sourceDocs,
-		globalToLocal: p.globalToLocal,
-		selectedOnly:  p.selectedOnly,
-		pagePartIndex: p.pagePartIndex,
-		pageIDs:       p.pageIDs,
-		rasterDPI:     p.rasterDPI,
-		strict:        p.strict,
-		compression:   p.compression,
-		fonts:         make(map[string]*xpsImportedFont),
-		fontByHash:    make(map[[32]byte]*xpsImportedFont),
-		images:        make(map[string]string),
-		imageByHash:   make(map[[32]byte]string),
-		colorSpaces:   make(map[[32]byte]string),
-		warningSeen:   make(map[Diagnostic]bool),
-		stage:         &xpsPageStage{},
-		shared:        shared,
+		runtime:        p.runtime,
+		reader:         p.reader,
+		source:         p.source,
+		fontResources:  p.fontResources,
+		fontBackend:    p.fontBackend,
+		format:         p.format,
+		docIndex:       p.docIndex,
+		pageOffset:     p.pageOffset,
+		pageCount:      p.pageCount,
+		sourcePages:    p.sourcePages,
+		sourceDocs:     p.sourceDocs,
+		globalToLocal:  p.globalToLocal,
+		selectedOnly:   p.selectedOnly,
+		pagePartIndex:  p.pagePartIndex,
+		pagePartLower:  p.pagePartLower,
+		pageIDs:        p.pageIDs,
+		rasterDPI:      p.rasterDPI,
+		strict:         p.strict,
+		compression:    p.compression,
+		fonts:          make(map[string]*xpsImportedFont, 8),
+		fontByHash:     make(map[[32]byte]*xpsImportedFont, 8),
+		images:         make(map[string]string, 4),
+		imageByHash:    make(map[[32]byte]string, 4),
+		colorSpaces:    make(map[[32]byte]string, 2),
+		warningSeen:    make(map[Diagnostic]bool, 4),
+		workerFonts:    make(map[string]*xpsCachedFont, 8),
+		trackFontUsage: p.trackFontUsage,
+		stage:          &xpsPageStage{},
+		shared:         shared,
 	}
+}
+
+// resetForPage 清空工作Goroutine的页级映射并重置暂存区，跨页复用map容量与无锁只读字体缓存
+// 入参: ctx 取消Context
+func (p *xpsImporter) resetForPage(ctx context.Context) {
+	clear(p.fonts)
+	clear(p.fontByHash)
+	clear(p.images)
+	clear(p.imageByHash)
+	clear(p.colorSpaces)
+	clear(p.warningSeen)
+	p.stage = &xpsPageStage{}
+	p.report = ImportReport{}
+	p.ctx = ctx
 }
 
 // registerEncodedImage 按内容摘要去重注册已编码PNG或JPEG图像，并发模式下写入页级暂存区
@@ -368,6 +401,9 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 		go func() {
 			defer workerWG.Done()
 			var workerScratch xpsTextScratch
+			workerClipCache := make(map[xpsClipCacheKey]xpsClipCacheEntry, 16)
+			workerGlyphBounds := make(map[xpsImportGlyphBoundsKey]xpsUnitBox, 64)
+			workerImp := p.forkForWorker(shared)
 			for task := range jobs {
 				if err := runCtx.Err(); err != nil {
 					task.err = err
@@ -375,18 +411,23 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 					continue
 				}
 				globalPage := p.globalPageIndex(task.localPage)
-				workerImp := p.forkForWorker(shared)
-				workerImp.ctx = runCtx
+				workerImp.resetForPage(runCtx)
+				clear(workerClipCache)
 				conv := &xpsSceneConverter{
-					importer:  workerImp,
-					ctx:       runCtx,
-					pageIndex: task.localPage,
-					objects:   make([]GraphicObject, 0, 128),
-					scratch:   &workerScratch,
+					importer:    workerImp,
+					ctx:         runCtx,
+					pageIndex:   task.localPage,
+					objects:     make([]GraphicObject, 0, 128),
+					scratch:     &workerScratch,
+					clipCache:   workerClipCache,
+					glyphBounds: workerGlyphBounds,
 				}
 				localWalk := walkOpts
-				if err := workerImp.reader.Walk(runCtx, globalPage, conv.visitor(), &localWalk); err != nil {
-					task.err = err
+				walkErr := workerImp.reader.Walk(runCtx, globalPage, conv.visitor(), &localWalk)
+				clear(workerClipCache)
+				conv.clearPendingImageLink()
+				if walkErr != nil {
+					task.err = walkErr
 				} else {
 					if task.localPage >= 0 && task.localPage < len(p.pageHeadersDone) && !p.pageHeadersDone[task.localPage] {
 						task.header = conv.capturedPageHeader()
@@ -397,6 +438,7 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 					}
 					task.objects = conv.objects
 					task.stage = workerImp.stage
+					task.fontUsage = conv.fontUsage
 					task.report = workerImp.report
 				}
 				close(task.done)
@@ -452,12 +494,13 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 				return fmt.Errorf("import XPS page %d: %w", task.localPage+1, err)
 			}
 		}
-		if err := p.commitStagedPage(ctx, task.localPage, task.objects, task.stage, task.report, shared); err != nil {
+		if err := p.commitStagedPage(ctx, task.localPage, task.objects, task.stage, task.fontUsage, task.report, shared); err != nil {
 			finish()
 			return fmt.Errorf("import XPS page %d: %w", task.localPage+1, err)
 		}
 		task.objects = nil
 		task.stage = nil
+		task.fontUsage = nil
 		if onPageCommitted != nil {
 			if err := onPageCommitted(task.localPage); err != nil {
 				finish()
@@ -469,16 +512,216 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 	return ctx.Err()
 }
 
+// remapXPSColor 零分配重映射XPS填充或描边色中的颜色空间及图案单元格资源标识
+// 入参: color 颜色指针, idMap 占位标识到真实标识映射表
+func remapXPSColor(color *FillColor, idMap map[string]string) {
+	if color == nil {
+		return
+	}
+	if color.ColorSpace != "" {
+		if next, ok := idMap[color.ColorSpace]; ok {
+			color.ColorSpace = next
+		}
+	}
+	if color.AxialShd != nil {
+		for i := range color.AxialShd.Segment {
+			cs := color.AxialShd.Segment[i].Color.ColorSpace
+			if cs != "" {
+				if next, ok := idMap[cs]; ok {
+					color.AxialShd.Segment[i].Color.ColorSpace = next
+				}
+			}
+		}
+	}
+	if color.RadialShd != nil {
+		for i := range color.RadialShd.Segment {
+			cs := color.RadialShd.Segment[i].Color.ColorSpace
+			if cs != "" {
+				if next, ok := idMap[cs]; ok {
+					color.RadialShd.Segment[i].Color.ColorSpace = next
+				}
+			}
+		}
+	}
+	if color.Pattern != nil {
+		cell := &color.Pattern.CellContent
+		if cell.Thumbnail != "" {
+			if next, ok := idMap[cell.Thumbnail]; ok {
+				cell.Thumbnail = next
+			}
+		}
+		remapXPSGraphicObjects(cell.Objects, idMap, true)
+	}
+}
+
+// remapXPSClips 零分配重映射XPS裁剪集合内的嵌套对象资源标识
+// 入参: clips 裁剪集合, idMap 占位标识到真实标识映射表
+func remapXPSClips(clips *Clips, idMap map[string]string) {
+	if clips == nil {
+		return
+	}
+	for i := range clips.Clip {
+		areas := clips.Clip[i].Area
+		for j := range areas {
+			area := &areas[j]
+			for k := range area.Path {
+				p := &area.Path[k]
+				if p.FillColor != nil {
+					remapXPSColor(p.FillColor, idMap)
+				}
+				if p.StrokeColor != nil {
+					remapXPSColor((*FillColor)(p.StrokeColor), idMap)
+				}
+			}
+			for k := range area.Text {
+				t := &area.Text[k]
+				if next, ok := idMap[t.Font]; ok {
+					t.Font = next
+				}
+				if t.FillColor != nil {
+					remapXPSColor(t.FillColor, idMap)
+				}
+				if t.StrokeColor != nil {
+					remapXPSColor((*FillColor)(t.StrokeColor), idMap)
+				}
+			}
+		}
+	}
+}
+
+// remapXPSGraphicObjects 零分配原地重映射XPS单页暂存图元的资源占位标识，避免seen接口装箱与闭包分配
+// 入参: objects 待重映射对象切片, idMap 占位标识到真实标识映射表, hasNonFont 是否存在图像或颜色空间重映射
+func remapXPSGraphicObjects(objects []GraphicObject, idMap map[string]string, hasNonFont bool) {
+	if len(idMap) == 0 || len(objects) == 0 {
+		return
+	}
+	for i := range objects {
+		obj := &objects[i]
+		switch obj.Type {
+		case "TextObject":
+			t := obj.TextObject
+			if t == nil {
+				continue
+			}
+			if next, ok := idMap[t.Font]; ok {
+				t.Font = next
+			}
+			if hasNonFont {
+				if t.FillColor != nil {
+					remapXPSColor(t.FillColor, idMap)
+				}
+				if t.StrokeColor != nil {
+					remapXPSColor((*FillColor)(t.StrokeColor), idMap)
+				}
+				if t.Clips != nil {
+					remapXPSClips(t.Clips, idMap)
+				}
+			}
+		case "PathObject":
+			if !hasNonFont {
+				continue
+			}
+			p := obj.PathObject
+			if p == nil {
+				continue
+			}
+			if p.FillColor != nil {
+				remapXPSColor(p.FillColor, idMap)
+			}
+			if p.StrokeColor != nil {
+				remapXPSColor((*FillColor)(p.StrokeColor), idMap)
+			}
+			if p.Clips != nil {
+				remapXPSClips(p.Clips, idMap)
+			}
+		case "ImageObject":
+			if !hasNonFont {
+				continue
+			}
+			im := obj.ImageObject
+			if im == nil {
+				continue
+			}
+			if next, ok := idMap[im.ResourceID]; ok {
+				im.ResourceID = next
+			}
+			if im.Clips != nil {
+				remapXPSClips(im.Clips, idMap)
+			}
+		case "CompositeObject":
+			if !hasNonFont {
+				continue
+			}
+			cp := obj.CompositeObject
+			if cp == nil {
+				continue
+			}
+			if next, ok := idMap[cp.ResourceID]; ok {
+				cp.ResourceID = next
+			}
+			if cp.Clips != nil {
+				remapXPSClips(cp.Clips, idMap)
+			}
+		}
+	}
+}
+
+// remapXPSFontUsage 将页级字体用字表中的占位字体标识重映射为真实编辑器字体标识，合并同源去重项
+// 入参: usage 页级用字表, idMap 占位标识到真实标识映射表
+// 返回: map[string]*editorPageFontUsage 真实标识用字表
+func remapXPSFontUsage(usage map[string]*editorPageFontUsage, idMap map[string]string) map[string]*editorPageFontUsage {
+	if len(usage) == 0 || len(idMap) == 0 {
+		return usage
+	}
+	out := make(map[string]*editorPageFontUsage, len(usage))
+	for placeholder, rec := range usage {
+		if rec == nil {
+			continue
+		}
+		realID := placeholder
+		if mapped, ok := idMap[placeholder]; ok {
+			realID = mapped
+		}
+		existing := out[realID]
+		if existing == nil {
+			out[realID] = rec
+			continue
+		}
+		existing.ascii[0] |= rec.ascii[0]
+		existing.ascii[1] |= rec.ascii[1]
+		if len(rec.chars) > 0 {
+			if existing.chars == nil {
+				existing.chars = make(map[rune]bool, len(rec.chars))
+			}
+			for r := range rec.chars {
+				existing.chars[r] = true
+			}
+		}
+		if len(rec.glyphs) > 0 {
+			if existing.glyphs == nil {
+				existing.glyphs = make(map[uint16]bool, len(rec.glyphs))
+			}
+			for gid := range rec.glyphs {
+				existing.glyphs[gid] = true
+			}
+		}
+		existing.mapped = existing.mapped || rec.mapped
+	}
+	return out
+}
+
 // commitStagedPage 在主Goroutine按页序确定性注册暂存资源、回填真实标识、累加统计并提交页面对象
-// 入参: ctx 取消Context, localPage 文档内零基页序号, objects 页面对象列表, stage 暂存资源集, pageReport 单页统计与告警, shared 共享解析缓存
+// 入参: ctx 取消Context, localPage 文档内零基页序号, objects 页面对象列表, stage 暂存资源集, fontUsage 页级预收集字体用字, pageReport 单页统计与告警, shared 共享解析缓存
 // 返回: error 注册或提交错误
-func (p *xpsImporter) commitStagedPage(ctx context.Context, localPage int, objects []GraphicObject, stage *xpsPageStage, pageReport ImportReport, shared *xpsSharedParseCache) error {
+func (p *xpsImporter) commitStagedPage(ctx context.Context, localPage int, objects []GraphicObject, stage *xpsPageStage, fontUsage map[string]*editorPageFontUsage, pageReport ImportReport, shared *xpsSharedParseCache) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var idMap map[string]string
+	hasNonFont := false
 	if stage != nil {
 		total := len(stage.fonts) + len(stage.images) + len(stage.colorSpaces)
+		hasNonFont = len(stage.images) > 0 || len(stage.colorSpaces) > 0
 		if total > 0 {
 			idMap = make(map[string]string, total)
 		}
@@ -500,6 +743,7 @@ func (p *xpsImporter) commitStagedPage(ctx context.Context, localPage int, objec
 			imported := &xpsImportedFont{
 				id:         id,
 				metrics:    item.cached.metrics,
+				fast:       item.cached.fast,
 				fontName:   item.cached.parsed.Font.FontName,
 				familyName: item.cached.parsed.Font.FamilyName,
 				bold:       item.cached.parsed.Font.Bold,
@@ -559,12 +803,13 @@ func (p *xpsImporter) commitStagedPage(ctx context.Context, localPage int, objec
 		}
 	}
 	if len(idMap) > 0 {
-		remapGraphicObjects(objects, idMap)
+		remapXPSGraphicObjects(objects, idMap, hasNonFont)
+		fontUsage = remapXPSFontUsage(fontUsage, idMap)
 	}
 	if len(objects) > 0 {
 		if targetIdx := p.editorPageIndex(localPage); targetIdx >= 0 {
 			val := &editorValidation{Editor: p.editor}
-			if err := val.appendOwnedObjects(ctx, targetIdx, objects); err != nil {
+			if err := val.appendValidatedObjects(ctx, targetIdx, objects, p.trackFontUsage, fontUsage); err != nil {
 				return err
 			}
 		}

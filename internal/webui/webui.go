@@ -39,6 +39,7 @@ import (
 	"path"
 	"reflect"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -138,6 +139,7 @@ type session struct {
 	sourceFontNames     []string
 	fontFS              *ofdgo.FontFS
 	sourceFontFS        *ofdgo.FontFS
+	fontGen             uint64
 	backend             string
 	doc                 *ofdgo.Document
 	pageCache           *sharedPageCache
@@ -395,6 +397,48 @@ type pageSVG struct {
 	Fonts         []ofdgo.SVGFont     `json:"-"`
 	Images        []ofdgo.SVGImage    `json:"-"`
 	Annotations   []annotationPreview `json:"annotations,omitempty"`
+}
+
+// DirectRenderFont 描述强类型直通页面渲染结果中的字体资源
+type DirectRenderFont struct {
+	Name    string
+	Weight  int
+	Style   string
+	Data    []byte
+	HasData bool
+}
+
+// DirectRenderImage 描述强类型直通页面渲染结果中的图像资源
+type DirectRenderImage struct {
+	Name  string
+	MIME  string
+	Bytes []byte
+}
+
+// DirectRenderPageResult 描述NativeEngine.RenderPageDirect返回的强类型页面渲染结果
+type DirectRenderPageResult struct {
+	OK              bool
+	Error           string
+	Code            string
+	ReasonCode      string
+	Canceled        bool
+	Index           int
+	Number          int
+	ID              string
+	Width           float64
+	Height          float64
+	PreviewOnly     bool
+	TrustedSVG      bool
+	TextDeferred    bool
+	ObjectsDeferred bool
+	HasOpenAction   *bool
+	SVGBytes        []byte
+	TextJSON        []byte
+	AnnotationsJSON []byte
+	Links           []any
+	Objects         []any
+	Fonts           []DirectRenderFont
+	Images          []DirectRenderImage
 }
 
 // renderPreviewHooks 封装原生直通的资源前缀、权威判存与只读零克隆选项
@@ -2746,16 +2790,33 @@ func readSearchOptions(args []platformValue, index int) ofdgo.SearchOptions {
 	}
 }
 
-// readMemoryStats 读取当前Go运行时堆活跃及系统内存统计，供WASM按真实堆活跃量调度并发
+// readMemoryStats 通过无STW的runtime/metrics原子指标读取当前Go运行时堆活跃及系统内存统计，供WASM按真实堆活跃量调度并发
 // 返回: memoryStats 内存统计指标
 func readMemoryStats() memoryStats {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	samples := [...]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples[:])
+	readU64 := func(idx int) uint64 {
+		if samples[idx].Value.Kind() == metrics.KindUint64 {
+			return samples[idx].Value.Uint64()
+		}
+		return 0
+	}
+	heapObjects := readU64(0)
+	heapUnused := readU64(1)
+	heapFree := readU64(2)
+	heapReleased := readU64(3)
+	heapInuse := heapObjects + heapUnused
 	return memoryStats{
-		HeapInuse: ms.HeapInuse,
-		HeapAlloc: ms.HeapAlloc,
-		HeapSys:   ms.HeapSys,
-		Sys:       ms.Sys,
+		HeapInuse: heapInuse,
+		HeapAlloc: heapObjects,
+		HeapSys:   heapInuse + heapFree + heapReleased,
+		Sys:       readU64(4),
 	}
 }
 
@@ -3207,6 +3268,18 @@ func previewPagesAnnotationsMatch(ctx context.Context, editor *ofdgo.Editor, ses
 	return true
 }
 
+// hasExternalRefs 判断会话是否存在尚未归还的外部只读快照引用
+// 返回: bool 是否存在外部只读引用
+func (s *session) hasExternalRefs() bool {
+	if s == nil {
+		return false
+	}
+	s.closeMu.Lock()
+	refs := s.extraRefs
+	s.closeMu.Unlock()
+	return refs > 0
+}
+
 // retain 增加会话外部只读快照引用计数，防止后台长任务读取期间会话被提前关闭
 // 返回: bool 是否成功获取有效引用
 func (s *session) retain() bool {
@@ -3513,6 +3586,7 @@ func (s *session) setFonts(fonts []ofdgo.FontFile, extra ...fs.FS) error {
 			sources = append(sources, fsys)
 		}
 	}
+	s.fontGen++
 	s.Renderer.SetFontFS(sources...)
 	s.clearBackendRenderers()
 	s.editorObjCache = newEditorObjectCache()
@@ -4412,7 +4486,9 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		if len(font.Data) > 0 {
 			fonts[font.Name] = font.Data
 		}
-		resources.Fonts[i].Data = nil
+		if known[font.Name] || (hooks.knownResource != nil && hooks.knownResource(font.Name)) {
+			resources.Fonts[i].Data = nil
+		}
 	}
 	s.retainPageSVGFonts(fonts, keep)
 	trustedSVG := resources.TrustedSVG || (hooks.imageURLPrefix != "" && len(resources.Fonts) == 0)
@@ -6791,13 +6867,24 @@ func (e *businessEngine) retainSourceFonts(pending *pendingSource) {
 			retained = fsys
 		}
 	}
+	if e.forkLock != nil {
+		e.forkLock.Lock()
+	}
 	e.currentSession.sourceFontFS = retained
+	e.currentSession.fontGen++
 	if sources := e.currentSession.fontSources(); len(sources) > 0 {
 		e.currentSession.Renderer.SetFontFS(sources...)
 	} else {
 		e.currentSession.Renderer.SetFontFS()
 	}
 	e.currentSession.clearBackendRenderers()
+	if retained == nil {
+		e.currentSession.clearSVGFonts()
+	}
+	if e.forkLock != nil {
+		e.forkLock.Unlock()
+	}
+	e.currentSession.sourceSyncGen.Add(1)
 }
 
 // sourceError 仅在底层导入器明确需要重建时标记重试状态，避免正常取消触发整书Reset雪崩
@@ -6826,14 +6913,23 @@ func (e *businessEngine) ensureSourceNavigation() error {
 		return e.sourceError(err)
 	}
 	syncCtx := sourceSyncContext(opCtx)
-	if err := e.source.importer.SyncReader(syncCtx, e.currentSession.Reader, -1); err != nil {
+	if e.forkLock != nil {
+		e.forkLock.Lock()
+	}
+	err := e.source.importer.SyncReader(syncCtx, e.currentSession.Reader, -1)
+	if err == nil {
+		if nextDoc, docErr := e.currentSession.Reader.DocStructureContext(syncCtx); docErr == nil && nextDoc != nil {
+			e.currentSession.doc = nextDoc
+		}
+		e.currentSession.Renderer.RebindReaderIncremental(e.currentSession.Reader)
+		e.currentSession.clearBackendRenderers()
+	}
+	if e.forkLock != nil {
+		e.forkLock.Unlock()
+	}
+	if err != nil {
 		return e.sourceError(err)
 	}
-	if nextDoc, docErr := e.currentSession.Reader.DocStructureContext(syncCtx); docErr == nil && nextDoc != nil {
-		e.currentSession.doc = nextDoc
-	}
-	e.currentSession.Renderer.RebindReaderIncremental(e.currentSession.Reader)
-	e.currentSession.clearBackendRenderers()
 	e.source.syncGen++
 	e.currentSession.sourceSyncGen.Store(e.source.syncGen)
 	e.source.navLoaded.Store(true)
@@ -6974,7 +7070,7 @@ func (e *businessEngine) syncCompletedEditorSourceFast(ctx context.Context) bool
 	sess.editorSyncedMu.Lock()
 	synced := sess.editorSyncedPages
 	sess.editorSyncedMu.Unlock()
-	if sess.Reader == nil || sess.doc == nil || len(sess.doc.Pages.Page) != pageCount {
+	if sess.hasExternalRefs() || sess.Reader == nil || sess.doc == nil || len(sess.doc.Pages.Page) != pageCount {
 		return false
 	}
 	var dirty []int
@@ -8796,19 +8892,19 @@ func (e *businessEngine) ensureEditorPreviewPage(ctx context.Context, index int)
 	return syncErr
 }
 
-// renderPage 渲染OFD页面
+// renderPageTyped 以强类型零装箱方式渲染OFD页面，供renderPage与NativeEngine.RenderPageDirect复用
 // 入参: args 页面索引、后端组合、DPI、光栅开关、已持有字体和图片、仅预览开关、可选调度优先级、可选光栅格式、JPEG质量、延迟文本开关及对象模式
-// 返回: any 页面SVG结果, error 错误信息
-func (e *businessEngine) renderPage(args []platformValue) (any, error) {
+// 返回: DirectRenderPageResult 强类型页面渲染结果, error 错误信息
+func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPageResult, error) {
 	if e.currentSession == nil {
-		return nil, fmt.Errorf("ofd document is not opened")
+		return DirectRenderPageResult{}, fmt.Errorf("ofd document is not opened")
 	}
 	if len(args) == 0 || args[0].Type() != platformTypeNumber {
-		return nil, fmt.Errorf("missing page index")
+		return DirectRenderPageResult{}, fmt.Errorf("missing page index")
 	}
 	ctx := e.operationContext()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return DirectRenderPageResult{}, err
 	}
 	pageIndex := args[0].Int()
 	backend, dpi := "default", 150.0
@@ -8836,30 +8932,30 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 		parseKnownResourceArg(args[i], known)
 	}
 	if _, err := e.currentSession.setBackend(backend); err != nil {
-		return nil, err
+		return DirectRenderPageResult{}, err
 	}
 	if e.currentEditor != nil && e.currentSession.editing {
 		if err := e.ensureEditorPreviewPage(ctx, pageIndex); err != nil {
-			return nil, err
+			return DirectRenderPageResult{}, err
 		}
 		page, err := e.currentEditor.PageContext(ctx, pageIndex)
 		if err != nil {
-			return nil, err
+			return DirectRenderPageResult{}, err
 		}
 		if err := e.syncEditorPageIDs(pageIndex, page); err != nil {
-			return nil, err
+			return DirectRenderPageResult{}, err
 		}
 	}
 	hooks := e.previewHooks()
 	page, err := e.currentSession.renderPageWithHooks(pageIndex, backend, dpi, raster, preview, textDeferred, known, rasterFormat, jpegQuality, hooks)
 	if err != nil {
-		return nil, err
+		return DirectRenderPageResult{}, err
 	}
 	if e.currentEditor != nil {
 		e.syncEditorBackends(e.currentEditor, e.currentSession.Renderer.Backends())
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return DirectRenderPageResult{}, err
 	}
 	var textData []byte
 	var annotations []byte
@@ -8870,14 +8966,14 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 	} else {
 		text, textErr := e.currentSession.pageText(pageIndex)
 		if textErr != nil {
-			return nil, textErr
+			return DirectRenderPageResult{}, textErr
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return DirectRenderPageResult{}, err
 		}
 		textData, err = marshalPageTextPayload(text)
 		if err != nil {
-			return nil, err
+			return DirectRenderPageResult{}, err
 		}
 		if e.currentEditor != nil && e.currentSession.editing {
 			switch objectsMode {
@@ -8889,7 +8985,7 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 				objects, err = e.editorObjects(pageIndex, text)
 			}
 			if err != nil {
-				return nil, err
+				return DirectRenderPageResult{}, err
 			}
 		}
 	}
@@ -8900,79 +8996,129 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 		case "lite":
 			objects, err = e.editorObjectsLite(pageIndex)
 			if err != nil {
-				return nil, err
+				return DirectRenderPageResult{}, err
 			}
 		default:
 			text, textErr := e.currentSession.pageText(pageIndex)
 			if textErr != nil {
-				return nil, textErr
+				return DirectRenderPageResult{}, textErr
 			}
 			objects, err = e.editorObjects(pageIndex, text)
 			if err != nil {
-				return nil, err
+				return DirectRenderPageResult{}, err
 			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return DirectRenderPageResult{}, err
 	}
 	if page.Annotations == nil {
 		annotations = []byte("[]")
 	} else {
 		annotations, err = json.Marshal(page.Annotations)
 		if err != nil {
-			return nil, err
+			return DirectRenderPageResult{}, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return DirectRenderPageResult{}, err
 	}
 	links, err := e.linkResults(page.Links)
 	if err != nil {
-		return nil, err
+		return DirectRenderPageResult{}, err
 	}
 	if err := ctx.Err(); err != nil {
+		return DirectRenderPageResult{}, err
+	}
+	fonts := make([]DirectRenderFont, len(page.Fonts))
+	for i, font := range page.Fonts {
+		entry := DirectRenderFont{Name: font.Name, Weight: font.Weight, Style: font.Style}
+		if len(args) > 4 && !known[font.Name] && (hooks.knownResource == nil || !hooks.knownResource(font.Name)) {
+			entry.HasData = true
+			if len(font.Data) > 0 {
+				entry.Data = font.Data
+			} else {
+				entry.Data = e.currentSession.svgFontLookup(font.Name)
+			}
+		} else if len(args) <= 4 && len(font.Data) > 0 {
+			entry.Data = font.Data
+		}
+		fonts[i] = entry
+	}
+	images := make([]DirectRenderImage, len(page.Images))
+	for i, image := range page.Images {
+		images[i] = DirectRenderImage{Name: image.Name, MIME: image.MIME, Bytes: image.Data}
+	}
+	return DirectRenderPageResult{
+		OK:              true,
+		Index:           page.Index,
+		Number:          page.Number,
+		ID:              page.ID,
+		Width:           page.Width,
+		Height:          page.Height,
+		PreviewOnly:     preview,
+		TrustedSVG:      page.TrustedSVG,
+		TextDeferred:    textDeferred,
+		ObjectsDeferred: objectsDeferred,
+		HasOpenAction:   page.HasOpenAction,
+		SVGBytes:        page.SVGBytes,
+		TextJSON:        textData,
+		AnnotationsJSON: annotations,
+		Links:           links,
+		Objects:         objects,
+		Fonts:           fonts,
+		Images:          images,
+	}, nil
+}
+
+// renderPage 渲染OFD页面
+// 入参: args 页面索引、后端组合、DPI、光栅开关、已持有字体和图片、仅预览开关、可选调度优先级、可选光栅格式、JPEG质量、延迟文本开关及对象模式
+// 返回: any 页面SVG结果, error 错误信息
+func (e *businessEngine) renderPage(args []platformValue) (any, error) {
+	typed, err := e.renderPageTyped(args)
+	if err != nil {
 		return nil, err
 	}
-	fonts := make([]any, len(page.Fonts))
-	for i, font := range page.Fonts {
-		fonts[i] = map[string]any{"name": font.Name, "weight": font.Weight, "style": font.Style}
-		if len(args) > 4 && !known[font.Name] && (hooks.knownResource == nil || !hooks.knownResource(font.Name)) {
-			fonts[i].(map[string]any)["data"] = e.currentSession.svgFontLookup(font.Name)
+	fonts := make([]any, len(typed.Fonts))
+	for i, font := range typed.Fonts {
+		entry := map[string]any{"name": font.Name, "weight": font.Weight, "style": font.Style}
+		if font.HasData {
+			entry["data"] = font.Data
 		}
+		fonts[i] = entry
 	}
-	images := make([]any, len(page.Images))
-	for i, image := range page.Images {
-		images[i] = map[string]any{"name": image.Name, "mime": image.MIME, "bytes": image.Data}
+	images := make([]any, len(typed.Images))
+	for i, image := range typed.Images {
+		images[i] = map[string]any{"name": image.Name, "mime": image.MIME, "bytes": image.Bytes}
 	}
 	result := map[string]any{
-		"previewOnly": preview,
-		"annotations": annotations,
-		"index":       page.Index,
-		"number":      page.Number,
-		"id":          page.ID,
-		"width":       page.Width,
-		"height":      page.Height,
-		"svg":         page.SVGBytes,
-		"links":       links,
+		"previewOnly": typed.PreviewOnly,
+		"annotations": typed.AnnotationsJSON,
+		"index":       typed.Index,
+		"number":      typed.Number,
+		"id":          typed.ID,
+		"width":       typed.Width,
+		"height":      typed.Height,
+		"svg":         typed.SVGBytes,
+		"links":       typed.Links,
 		"fonts":       fonts,
 		"images":      images,
-		"text":        textData,
+		"text":        typed.TextJSON,
 	}
-	if page.TrustedSVG {
+	if typed.TrustedSVG {
 		result["trustedSvg"] = true
 	}
-	if textDeferred {
+	if typed.TextDeferred {
 		result["textDeferred"] = true
 	}
-	if objectsDeferred {
+	if typed.ObjectsDeferred {
 		result["objectsDeferred"] = true
 	}
-	if objects != nil {
-		result["objects"] = objects
+	if typed.Objects != nil {
+		result["objects"] = typed.Objects
 	}
-	if page.HasOpenAction != nil {
-		result["hasOpenAction"] = *page.HasOpenAction
+	if typed.HasOpenAction != nil {
+		result["hasOpenAction"] = *typed.HasOpenAction
 	}
 	return successPageResult(result), nil
 }
@@ -16379,19 +16525,22 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		e.syncEditorFontFS(editor, e.currentSession.fontFS, e.currentSession.sourceFontFS)
 		e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
 		editor.InheritRendererCache(e.currentSession.Renderer)
-		if e.forkLock != nil {
-			e.forkLock.Lock()
-		}
-		syncErr := editor.SyncPreviewReader(handoffCtx, e.currentSession.Reader, filteredReady)
-		if syncErr == nil {
-			e.currentSession.Renderer.RebindReaderIncremental(e.currentSession.Reader)
-			e.currentSession.clearBackendRenderers()
-			if nextDoc, docErr := e.currentSession.Reader.DocStructureContext(handoffCtx); docErr == nil && nextDoc != nil {
-				e.currentSession.doc = nextDoc
+		syncErr := fmt.Errorf("session has active external refs")
+		if !e.currentSession.hasExternalRefs() {
+			if e.forkLock != nil {
+				e.forkLock.Lock()
 			}
-		}
-		if e.forkLock != nil {
-			e.forkLock.Unlock()
+			syncErr = editor.SyncPreviewReader(handoffCtx, e.currentSession.Reader, filteredReady)
+			if syncErr == nil {
+				e.currentSession.Renderer.RebindReaderIncremental(e.currentSession.Reader)
+				e.currentSession.clearBackendRenderers()
+				if nextDoc, docErr := e.currentSession.Reader.DocStructureContext(handoffCtx); docErr == nil && nextDoc != nil {
+					e.currentSession.doc = nextDoc
+				}
+			}
+			if e.forkLock != nil {
+				e.forkLock.Unlock()
+			}
 		}
 		if syncErr == nil {
 			syncedMap := make(map[int]bool, len(filteredReady))
@@ -16666,7 +16815,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 	ctx := e.operationContext()
 	if e.currentSession != nil && editor == e.currentEditor && e.currentSession.Reader != nil && e.currentSession.doc != nil && e.currentSession.Renderer.RenderAnnotations() == annotations {
 		changes := editor.Changes()
-		if !changes.All && len(changes.Pages) > 0 && !changes.FontsChanged && editor.Revision() != e.currentSession.revision && previewPagesAnnotationsMatch(ctx, editor, e.currentSession, changes.Pages) {
+		if !changes.All && len(changes.Pages) > 0 && !changes.FontsChanged && editor.Revision() != e.currentSession.revision && !e.currentSession.hasExternalRefs() && previewPagesAnnotationsMatch(ctx, editor, e.currentSession, changes.Pages) {
 			sess := e.currentSession
 			if e.forkLock != nil {
 				e.forkLock.Lock()
@@ -16897,7 +17046,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 				}
 				e.currentSession.runlockPageMeta()
 			}
-			if e.currentSession.editorObjCache != nil {
+			if e.currentSession.editorObjCache != nil && !e.currentSession.hasExternalRefs() {
 				nextSession.editorObjCache = e.currentSession.editorObjCache
 				for _, pageIdx := range changes.Pages {
 					if content, pageErr := editor.PageContext(ctx, pageIdx); pageErr == nil && content != nil {

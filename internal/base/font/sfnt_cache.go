@@ -17,8 +17,12 @@ package font
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 )
@@ -48,13 +52,14 @@ var (
 // sfntCacheKey 按内容SHA-256摘要和字节数标识只读字体缓存条目
 type sfntCacheKey struct {
 	sum  [32]byte
-	size int
+	size int64
 }
 
-// sfntCacheEntry 保存有界LRU缓存中的只读SFNT实例及估算字节占用
+// sfntCacheEntry 保存有界LRU缓存中的只读SFNT实例、可选完整只读字节及估算字节占用
 type sfntCacheEntry struct {
 	key  sfntCacheKey
 	sfnt *SFNT
+	raw  []byte
 	cost int
 }
 
@@ -101,6 +106,70 @@ func ParseSFNTCachedImmutableByDigest(digest [32]byte, data []byte) (*SFNT, erro
 	return parseSFNTCachedByDigest(digest, data, false)
 }
 
+// LookupSFNTCachedVerified 按摘要查询进程级缓存并验证与缓存完整字节逐字节一致，防止外部伪造摘要
+// 入参: digest 内容SHA-256摘要, data 待验证字体字节
+// 返回: *SFNT 命中只读字体快照, []byte 缓存内部只读完整字节, bool 是否命中且字节一致
+func LookupSFNTCachedVerified(digest [32]byte, data []byte) (*SFNT, []byte, bool) {
+	if digest == ([32]byte{}) || len(data) < 12 || len(data) > sfntCacheMaxItemBytes {
+		return nil, nil, false
+	}
+	sfnt, raw := globalSFNTCache.getWithRaw(sfntCacheKey{sum: digest, size: int64(len(data))})
+	if sfnt == nil || len(raw) != len(data) || !bytes.Equal(raw, data) {
+		return nil, nil, false
+	}
+	return sfnt, raw, true
+}
+
+// OpenSFNTFileLazy 按表级懒加载打开磁盘字体文件，以表目录域分离指纹命中进程缓存并即时关闭文件句柄
+// 入参: ctx 取消Context, path 磁盘字体路径, faceIndex 集合字面索引
+// 返回: *SFNT 支持按需读取单字形的只读字体快照, [32]byte 元数据表目录指纹, error 打开或格式错误
+func OpenSFNTFileLazy(ctx context.Context, path string, faceIndex int) (*SFNT, [32]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, [32]byte{}, err
+		}
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, [32]byte{}, fmt.Errorf("non-regular font file")
+	}
+	size := info.Size()
+	records, rawDir, hasCFF, err := readFaceDirectoryRawAt(file, size, faceIndex)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	cleanPath := filepath.Clean(path)
+	digest := faceDirectoryFingerprint(cleanPath, size, info.ModTime().UnixNano(), faceIndex, rawDir)
+	key := sfntCacheKey{sum: digest, size: size}
+	if cached := globalSFNTCache.get(key); cached != nil {
+		return cached, digest, nil
+	}
+	parsed, err := parseSFNTFromDirectoryAt(file, size, faceIndex, records, hasCFF)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	if _, err := applySymbolCmapToSFNT(ctx, parsed); err != nil {
+		return nil, [32]byte{}, err
+	}
+	if parsed.IsLazy() {
+		parsed.lazy.diskPath = cleanPath
+		parsed.lazy.reader = &diskLazyReaderAt{path: cleanPath, size: size}
+	}
+	cost := parsed.MemoryCost()
+	if cost <= sfntCacheMaxItemBytes {
+		parsed = globalSFNTCache.put(key, parsed, nil, cost)
+	}
+	return parsed, digest, nil
+}
+
 // parseSFNTCachedByDigest 按摘要查询或填充进程级SFNT缓存，按需决定是否克隆底层字节
 // 入参: digest 可选内容SHA-256摘要, data 字体字节, cloneBytes 是否克隆底层字节
 // 返回: *SFNT 只读字体快照, error 格式错误
@@ -115,7 +184,7 @@ func parseSFNTCachedByDigest(digest [32]byte, data []byte, cloneBytes bool) (*SF
 	if digest == ([32]byte{}) {
 		digest = sha256.Sum256(data)
 	}
-	key := sfntCacheKey{sum: digest, size: len(data)}
+	key := sfntCacheKey{sum: digest, size: int64(len(data))}
 	if cached := globalSFNTCache.get(key); cached != nil {
 		return cached, nil
 	}
@@ -127,7 +196,7 @@ func parseSFNTCachedByDigest(digest [32]byte, data []byte, cloneBytes bool) (*SF
 	if err != nil {
 		return nil, err
 	}
-	return globalSFNTCache.put(key, parsed, len(src)), nil
+	return globalSFNTCache.put(key, parsed, src, len(src)), nil
 }
 
 // SerializeOTFCached 按各字体表内容SHA-256摘要查询或填充进程级只读OTF字节缓存，调用方不得修改返回切片
@@ -141,7 +210,7 @@ func SerializeOTFCached(tables map[string][]byte) ([]byte, error) {
 	if totalSize > otfCacheMaxItemBytes {
 		return SerializeOTF(tables)
 	}
-	key := sfntCacheKey{sum: digestFontTables(tables), size: totalSize}
+	key := sfntCacheKey{sum: digestFontTables(tables), size: int64(totalSize)}
 	if cached := globalOTFCache.get(key); cached != nil {
 		return cached, nil
 	}
@@ -155,6 +224,9 @@ func SerializeOTFCached(tables map[string][]byte) ([]byte, error) {
 // SerializedOTF 返回只读序列化OTF字节快照并在字体实例与进程缓存中复用，调用方不得修改返回切片
 // 返回: []byte 只读OTF字节快照, error 序列化错误
 func (f *SFNT) SerializedOTF() ([]byte, error) {
+	if f.IsLazy() {
+		return f.MaterializeOTF()
+	}
 	f.serializedOnce.Do(func() {
 		f.serializedData, f.serializedErr = SerializeOTFCached(f.Tables)
 	})
@@ -174,15 +246,33 @@ func (c *sfntLRUCache) get(key sfntCacheKey) *SFNT {
 	return nil
 }
 
-// put 写入只读SFNT条目并在超过条目或字节预算时按LRU淘汰旧项
-// 入参: key 缓存键, sfnt 只读字体快照, cost 字节占用估算
-// 返回: *SFNT 生效的缓存快照
-func (c *sfntLRUCache) put(key sfntCacheKey, sfnt *SFNT, cost int) *SFNT {
+// getWithRaw 查询并将命中条目移至LRU队首，同时返回关联的只读完整字节
+// 入参: key 缓存键
+// 返回: *SFNT 命中的只读字体快照, []byte 只读完整字节
+func (c *sfntLRUCache) getWithRaw(key sfntCacheKey) (*SFNT, []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.entries[key]; ok {
 		c.order.MoveToFront(elem)
-		return elem.Value.(*sfntCacheEntry).sfnt
+		entry := elem.Value.(*sfntCacheEntry)
+		return entry.sfnt, entry.raw
+	}
+	return nil, nil
+}
+
+// put 写入只读SFNT条目并在超过条目或字节预算时按LRU淘汰旧项
+// 入参: key 缓存键, sfnt 只读字体快照, raw 可选完整只读字节, cost 字节占用估算
+// 返回: *SFNT 生效的缓存快照
+func (c *sfntLRUCache) put(key sfntCacheKey, sfnt *SFNT, raw []byte, cost int) *SFNT {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		entry := elem.Value.(*sfntCacheEntry)
+		if len(entry.raw) == 0 && len(raw) > 0 {
+			entry.raw = raw
+		}
+		return entry.sfnt
 	}
 	for c.order.Len() >= sfntCacheMaxEntries || (c.order.Len() > 0 && c.bytes+cost > sfntCacheMaxBytes) {
 		tail := c.order.Back()
@@ -191,7 +281,7 @@ func (c *sfntLRUCache) put(key sfntCacheKey, sfnt *SFNT, cost int) *SFNT {
 		delete(c.entries, evicted.key)
 		c.bytes -= evicted.cost
 	}
-	elem := c.order.PushFront(&sfntCacheEntry{key: key, sfnt: sfnt, cost: cost})
+	elem := c.order.PushFront(&sfntCacheEntry{key: key, sfnt: sfnt, raw: raw, cost: cost})
 	c.entries[key] = elem
 	c.bytes += cost
 	return sfnt

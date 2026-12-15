@@ -1,5 +1,7 @@
 const BROWSER_PRINT_DESTROYED_TIMEOUT_MS = 60000;
 const BROWSER_PRINT_FALLBACK_DELAY_MS = 800;
+const PRINT_PREVIEW_LRU_LIMIT = 8;
+const PRINT_MOUNT_BATCH_SIZE = 12;
 let printQueue = Promise.resolve();
 let printInstanceSequence = 0;
 
@@ -17,7 +19,10 @@ export class PrintDialog {
 		this.urls = [];
 		this.previewURL = null;
 		this.previewOwned = false;
-		this.previewCache = null;
+		this.previewLRU = new Map();
+		this.previewLRULayout = null;
+		this.pendingPreviewCleanup = false;
+		this.pendingDiscardContexts = [];
 		this.nativePrintSubmitted = false;
 		this.nativePrintWait = null;
 		this.aborting = false;
@@ -125,7 +130,7 @@ export class PrintDialog {
 		this.restoring = true;
 		this.prepared = false;
 		this.layout = null;
-		this.previewCache = null;
+		this.clearPreviewCache();
 		this.job = this.profile = null;
 		this.side = 0;
 		this.sequence++;
@@ -186,9 +191,62 @@ export class PrintDialog {
 		else if (!url.startsWith("blob:")) this.nativeHost?.call("release", {svgUrl:url}).catch(() => {});
 	}
 
+	isPreviewURLCached(url) {
+		if (!url || !this.previewLRU.size) return false;
+		for (const entry of this.previewLRU.values()) {
+			if (entry.url === url) return true;
+		}
+		return false;
+	}
+
+	clearPreviewCache() {
+		if (this.previewLRU.size) {
+			for (const entry of this.previewLRU.values()) {
+				if (entry.url && entry.url !== this.previewURL) {
+					this.releaseSideURL(entry.url, entry.owned);
+				}
+			}
+			this.previewLRU.clear();
+		}
+		this.previewLRULayout = null;
+	}
+
+	getPreviewLRU(index) {
+		if (this.previewLRULayout !== this.layout) return null;
+		const entry = this.previewLRU.get(index);
+		if (!entry) return null;
+		this.previewLRU.delete(index);
+		this.previewLRU.set(index, entry);
+		return entry;
+	}
+
+	putPreviewLRU(layout, index, entry) {
+		if (!layout || !entry?.url) return;
+		if (this.previewLRULayout !== layout) {
+			this.clearPreviewCache();
+			this.previewLRULayout = layout;
+		}
+		const prev = this.previewLRU.get(index);
+		if (prev && prev.url !== entry.url && prev.url !== this.previewURL) {
+			this.releaseSideURL(prev.url, prev.owned);
+		}
+		this.previewLRU.delete(index);
+		this.previewLRU.set(index, entry);
+		if (this.previewLRU.size > PRINT_PREVIEW_LRU_LIMIT) {
+			for (const [oldSide, oldEntry] of this.previewLRU) {
+				if (this.previewLRU.size <= PRINT_PREVIEW_LRU_LIMIT) break;
+				if (oldSide === index || oldEntry.url === this.previewURL) continue;
+				this.previewLRU.delete(oldSide);
+				this.releaseSideURL(oldEntry.url, oldEntry.owned);
+			}
+		}
+	}
+
 	clearPreviewURL() {
 		if (!this.previewURL) return;
-		this.releaseSideURL(this.previewURL, this.previewOwned);
+		if (!this.isPreviewURLCached(this.previewURL)) {
+			this.releaseSideURL(this.previewURL, this.previewOwned);
+		}
 		this.previewURL = null;
 		this.previewOwned = false;
 	}
@@ -441,7 +499,7 @@ export class PrintDialog {
 		el.DPI.disabled = !el.Raster.checked && !el.Grayscale.checked;
 		const sequence = ++this.sequence;
 		this.layout = null;
-		this.previewCache = null;
+		this.clearPreviewCache();
 		this.job = null;
 		this.status();
 		this.controls();
@@ -456,7 +514,7 @@ export class PrintDialog {
 		if (updates) Object.assign(this.context, updates);
 		this.prepared = false;
 		this.layout = null;
-		this.previewCache = null;
+		this.clearPreviewCache();
 		this.job = null;
 		this.previewSequence = (this.previewSequence || 0) + 1;
 		this.schedule();
@@ -506,27 +564,44 @@ export class PrintDialog {
 		if (!this.layout || this.running) return;
 		if (!Number.isInteger(index) || index < 0 || index >= this.layout.sides.length) { this.controls(); return; }
 		const sequence = this.sequence, preview = this.previewSequence = (this.previewSequence || 0) + 1;
+		const layout = this.layout;
 		this.side = index;
 		this.controls();
 		try {
-			const result = await this.context.call("ofdgoPrintSide", index);
-			const external = typeof result?.svgUrl === "string" && result.svgUrl.length > 0;
-			if (!this.current(sequence) || preview !== this.previewSequence) {
-				if (external) this.releaseSideURL(result.svgUrl, false);
-				return;
+			const cached = this.getPreviewLRU(index);
+			let url, owned, blob, bytes, external, fromCache = false;
+			if (cached) {
+				({ url, owned, blob, bytes, external } = cached);
+				fromCache = true;
+			} else {
+				const result = await this.context.call("ofdgoPrintSide", index);
+				external = typeof result?.svgUrl === "string" && result.svgUrl.length > 0;
+				if (!this.current(sequence) || preview !== this.previewSequence) {
+					if (external) this.releaseSideURL(result.svgUrl, false);
+					return;
+				}
+				blob = external ? null : new Blob([result?.svg || ""], {type:"image/svg+xml"});
+				url = external ? result.svgUrl : URL.createObjectURL(blob);
+				owned = !external;
+				bytes = external ? (Number(result.svgBytes) || 0) : blob.size;
 			}
-			const blob = external ? null : new Blob([result?.svg || ""], {type:"image/svg+xml"});
-			const url = external ? result.svgUrl : URL.createObjectURL(blob);
-			const owned = !external;
 			const img = new Image();
 			img.src = url;
-			try { await img.decode(); } catch (error) { this.releaseSideURL(url, owned); throw error; }
-			if (!this.current(sequence) || preview !== this.previewSequence) { this.releaseSideURL(url, owned); return; }
+			try { await img.decode(); }
+			catch (error) {
+				if (fromCache) this.previewLRU.delete(index);
+				if (url !== this.previewURL) this.releaseSideURL(url, owned);
+				throw error;
+			}
+			if (!this.current(sequence) || preview !== this.previewSequence) {
+				if (!fromCache) this.releaseSideURL(url, owned);
+				return;
+			}
 			const previousURL = this.previewURL;
 			const previousOwned = this.previewOwned;
 			this.previewURL = url;
 			this.previewOwned = owned;
-			this.previewCache = blob ? {layout:this.layout, side:index, blob, bytes:blob.size} : null;
+			this.putPreviewLRU(layout, index, { url, owned, blob, bytes, external });
 			const frame = document.createElement("div");
 			frame.style.position = "relative";
 			frame.append(img);
@@ -538,9 +613,11 @@ export class PrintDialog {
 				frame.append(box);
 			}
 			this.el.Preview.replaceChildren(frame);
-			if (previousURL) this.releaseSideURL(previousURL, previousOwned);
+			if (previousURL && previousURL !== url && !this.isPreviewURLCached(previousURL)) {
+				this.releaseSideURL(previousURL, previousOwned);
+			}
 			this.resize();
-		} catch (error) { if (this.current(sequence) && preview === this.previewSequence) { this.status(error.message); this.layout = null; this.previewCache = null; this.controls(); } }
+		} catch (error) { if (this.current(sequence) && preview === this.previewSequence) { this.status(error.message); this.layout = null; this.clearPreviewCache(); this.controls(); } }
 	}
 
 	resize() {
@@ -672,49 +749,72 @@ export class PrintDialog {
 			this.root.append(style);
 			const raster = this.el.Raster.checked || this.el.Grayscale.checked;
 			const sides = this.layout.sides;
-			const cached = this.previewCache?.layout === this.layout ? this.previewCache : null;
-			const concurrency = Math.min(sides.length, raster ? 2 : 3);
-			const pending = new Map();
-			let nextFetch = 0;
-			const enqueue = () => {
-				while (nextFetch < sides.length && pending.size < concurrency) {
-					const index = nextFetch++;
-					const task = cached && cached.side === index && cached.blob
-						? Promise.resolve({blob:cached.blob, bytes:cached.bytes})
-						: context.call("ofdgoPrintSide", index);
-					task.catch(() => {});
-					pending.set(index, task);
+			const layout = this.layout;
+			const concurrency = Math.min(sides.length, raster ? 4 : 6);
+			const sections = new Array(sides.length);
+			let nextIndex = 0;
+			let nextMount = 0;
+			let completed = 0;
+			let totalBytes = 0;
+			let firstError = null;
+			let pendingFrag = document.createDocumentFragment();
+			let pendingBatch = 0;
+			const flushBatch = (force = false) => {
+				while (nextMount < sides.length && sections[nextMount]) {
+					pendingFrag.append(sections[nextMount]);
+					sections[nextMount] = null;
+					nextMount++;
+					pendingBatch++;
+					if (pendingBatch >= PRINT_MOUNT_BATCH_SIZE) {
+						this.root.append(pendingFrag);
+						pendingFrag = document.createDocumentFragment();
+						pendingBatch = 0;
+					}
+				}
+				if (force && pendingBatch > 0) {
+					this.root.append(pendingFrag);
+					pendingFrag = document.createDocumentFragment();
+					pendingBatch = 0;
 				}
 			};
-			let totalBytes = 0;
 			this.status("正在准备纸面", true, 0, sides.length);
-			try {
-				enqueue();
-				for (let i = 0; i < sides.length; i++) {
+			const runWorker = async () => {
+				while (!firstError) {
 					if (!this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
-					enqueue();
-					const result = await pending.get(i);
-					pending.delete(i);
-					const external = typeof result?.svgUrl === "string" && result.svgUrl.length > 0;
-					if (!this.current(sequence)) {
-						if (external) this.releaseSideURL(result.svgUrl, false);
-						throw new DOMException("打印已取消", "AbortError");
-					}
-					enqueue();
+					const i = nextIndex++;
+					if (i >= sides.length) break;
+					const lru = this.previewLRULayout === layout ? this.previewLRU.get(i) : null;
 					let url, owned, bytes;
-					if (result?.blob) {
-						url = URL.createObjectURL(result.blob);
+					if (lru?.blob) {
+						url = URL.createObjectURL(lru.blob);
 						owned = true;
-						bytes = result.bytes || result.blob.size;
-					} else if (external) {
-						url = result.svgUrl;
+						bytes = lru.bytes || lru.blob.size;
+					} else if (lru?.external && lru.url) {
+						this.previewLRU.delete(i);
+						if (this.previewURL === lru.url) {
+							this.previewURL = null;
+							this.previewOwned = false;
+						}
+						url = lru.url;
 						owned = false;
-						bytes = Number(result.svgBytes) || 0;
+						bytes = lru.bytes || 0;
 					} else {
-						const blob = new Blob([result?.svg || ""], {type:"image/svg+xml"});
-						url = URL.createObjectURL(blob);
-						owned = true;
-						bytes = blob.size;
+						const result = await context.call("ofdgoPrintSide", i);
+						const external = typeof result?.svgUrl === "string" && result.svgUrl.length > 0;
+						if (firstError || !this.current(sequence)) {
+							if (external) this.releaseSideURL(result.svgUrl, false);
+							throw new DOMException("打印已取消", "AbortError");
+						}
+						if (external) {
+							url = result.svgUrl;
+							owned = false;
+							bytes = Number(result.svgBytes) || 0;
+						} else {
+							const blob = new Blob([result?.svg || ""], {type:"image/svg+xml"});
+							url = URL.createObjectURL(blob);
+							owned = true;
+							bytes = blob.size;
+						}
 					}
 					this.urls.push({url, owned});
 					totalBytes += bytes;
@@ -728,23 +828,23 @@ export class PrintDialog {
 					img.src = url;
 					section.append(img);
 					section.style.cssText = `page:ofdgoPrint${i};width:${side.width}mm;height:${side.height}mm`;
-					this.root.append(section);
 					if (deferDecode) {
 						if (!img.complete) await loaded;
-						if ((i + 1) % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
 					} else {
 						await img.decode();
 					}
-					if (this.current(sequence)) this.status("正在准备纸面", true, i + 1, sides.length);
+					if (firstError || !this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
+					sections[i] = section;
+					completed++;
+					flushBatch(false);
+					if (this.current(sequence)) this.status("正在准备纸面", true, completed, sides.length);
 				}
-			} finally {
-				for (const task of pending.values()) {
-					task.then(result => {
-						if (typeof result?.svgUrl === "string" && result.svgUrl) this.releaseSideURL(result.svgUrl, false);
-					}, () => {});
-				}
-				pending.clear();
-			}
+			};
+			await Promise.all(Array.from({ length: Math.max(1, concurrency) }, () => runWorker().catch(err => {
+				if (!firstError) firstError = err;
+			})));
+			if (firstError) throw firstError;
+			flushBatch(true);
 			await document.fonts.ready;
 			if (!this.current(sequence)) throw new DOMException("打印已取消", "AbortError");
 			if (this.el.Panel.open) {
@@ -832,6 +932,17 @@ export class PrintDialog {
 		this.releasePrint?.();
 		this.releasePrint = null;
 		this.waiting = this.running = false;
+		if (this.pendingPreviewCleanup) {
+			this.pendingPreviewCleanup = false;
+			this.clearPreviewCache();
+			this.clearPreviewURL();
+		}
+		if (this.pendingDiscardContexts.length) {
+			const contexts = this.pendingDiscardContexts.splice(0);
+			for (const context of contexts) {
+				this.queue = this.queue.catch(() => {}).then(() => context.call("ofdgoDiscardPrint").catch(() => {}));
+			}
+		}
 		if (this.destroyed) {
 			window.removeEventListener("afterprint", this.afterPrint);
 			return;
@@ -879,12 +990,17 @@ export class PrintDialog {
 		this.sequence++;
 		clearTimeout(this.timer);
 		if (context) this.cancel(context.tab);
-		if (!this.waiting) this.finishPrint();
 		this.el.Preview.replaceChildren();
-		this.clearPreviewURL();
-		this.previewCache = null;
 		this.context = null;
-		this.queue = this.queue.catch(() => {}).then(() => context?.call("ofdgoDiscardPrint").catch(() => {}));
+		if (this.waiting) {
+			this.pendingPreviewCleanup = true;
+			if (context) this.pendingDiscardContexts.push(context);
+			return;
+		}
+		this.finishPrint();
+		this.clearPreviewCache();
+		this.clearPreviewURL();
+		if (context) this.queue = this.queue.catch(() => {}).then(() => context.call("ofdgoDiscardPrint").catch(() => {}));
 	}
 
 	destroy() {

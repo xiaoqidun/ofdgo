@@ -37,6 +37,13 @@ const (
 // pdfInv65535F32 预计算16位样本到单精度单位区间倒数
 const pdfInv65535F32 float32 = 1.0 / 65535.0
 
+// 轴对齐图像扫描线32.32定点数步进精度常量
+const (
+	pdfImgFracBits   = 32
+	pdfImgFracScale  = float64(int64(1) << pdfImgFracBits)
+	pdfImgInvFracF32 = float32(1.0 / float64(int64(1)<<pdfImgFracBits))
+)
+
 // pdfInv255LUT64 预计算8位样本到双精度单位区间映射表
 var pdfInv255LUT64 = func() [256]float64 {
 	var lut [256]float64
@@ -68,7 +75,7 @@ type pdfCompositeImageSampler struct {
 	maskVisible bool
 	sameSpace   bool
 	hasGrayLUT  bool
-	grayLUT     [256][3]float32
+	grayLUT     *[256][3]float32
 	srcComps    int
 	converter   pdfgo.ColorConverter
 	cacheColor  *pdfCompositeImageColor
@@ -295,11 +302,14 @@ func (c *pdfCompositor) drawPaint(node pdfCompositeNode, outline bool, paint pdf
 	selectChannels := (c.channels != nil || transfer != nil && c.transferModel == "DeviceCMYK") && (compatible || marked != nil || patternChannels != nil)
 	uniformReady := false
 	var sampler *pdfCompositeColorSampler
+	var samplerVal pdfCompositeColorSampler
 	if g := paint.Axial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
-		sampler = &pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, colorants: colorants}
+		samplerVal = pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, colorants: colorants, scratch: c.scratch}
+		sampler = &samplerVal
 	}
 	if g := paint.Radial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
-		sampler = &pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, colorants: colorants}
+		samplerVal = pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, colorants: colorants, scratch: c.scratch}
+		sampler = &samplerVal
 	}
 	region := covRect
 	if sampler != nil && node.image == nil && !region.Empty() && c.inverse[1] == 0 && c.inverse[2] == 0 {
@@ -683,9 +693,27 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 		components := parent.Components()
 		if !sameSpace && parent.Model != "Lab" && converter.SourceComponents() > 0 && converter.DestinationComponents() > 0 {
 			srcC, dstC := converter.SourceComponents(), converter.DestinationComponents()
-			batchSrc := make([]float64, 0, min(len(pixels), 1024)*srcC)
-			batchDst := make([]float64, 0, min(len(pixels), 1024)*dstC)
-			batchIdx := make([]int, 0, min(len(pixels), 1024))
+			batchCap := min(len(pixels), 1024)
+			var batchSrc, batchDst []float64
+			var batchIdx []int
+			if c.scratch != nil {
+				if cap(c.scratch.batchSrc) < batchCap*srcC {
+					c.scratch.batchSrc = make([]float64, 0, batchCap*srcC)
+				}
+				if cap(c.scratch.batchDst) < batchCap*dstC {
+					c.scratch.batchDst = make([]float64, 0, batchCap*dstC)
+				}
+				if cap(c.scratch.batchIdx) < batchCap {
+					c.scratch.batchIdx = make([]int, 0, batchCap)
+				}
+				batchSrc = c.scratch.batchSrc[:0]
+				batchDst = c.scratch.batchDst[:0]
+				batchIdx = c.scratch.batchIdx[:0]
+			} else {
+				batchSrc = make([]float64, 0, batchCap*srcC)
+				batchDst = make([]float64, 0, batchCap*dstC)
+				batchIdx = make([]int, 0, batchCap)
+			}
 			flushBg := func() error {
 				if len(batchIdx) == 0 {
 					return nil
@@ -726,7 +754,7 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 				return err
 			}
 		} else {
-			var prevIn, prevOut [4]float64
+			var prevIn, prevOut, convIn [4]float64
 			prevReady := false
 			for i := range pixels {
 				if i%pdfCompositeTileSize == 0 {
@@ -744,7 +772,8 @@ func (c *pdfCompositor) drawGroupRegion(node pdfCompositeNode, pixels []pdfCompo
 					if prevReady && values == prevIn {
 						values = prevOut
 					} else {
-						converted, err := converter.Convert(values[:components])
+						convIn = values
+						converted, err := converter.Convert(convIn[:components])
 						if err != nil {
 							return err
 						}
@@ -1242,65 +1271,59 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 	return result, nil
 }
 
-// mask32 在单精度路径下计算软蒙版并优先复用父级同尺寸或子区域只读缓存
-// 入参: mask 蒙版或空值, inherited 未指定蒙版空间时继承的空间
-// 返回: []float32 单精度蒙版透明度或空值, error 蒙版错误
-func (c *pdfCompositor) mask32(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) ([]float32, error) {
-	if err := c.importer.ctx.Err(); err != nil {
-		return nil, err
-	}
-	if mask == nil {
-		return nil, nil
-	}
-	if cached, ok := c.masks32[mask]; ok {
-		return cached, nil
-	}
-	count := c.width * c.height
-	if parentMask, ok := c.parentMasks32[mask]; ok {
-		if c.parentMaskOffset == (image.Point{}) && c.parentMaskStride == c.width && len(parentMask) == count {
-			return parentMask, nil
+// mask32OutsideVal 计算软蒙版在当前块全外部覆盖时的精确常量透明度
+// 入参: mask 软蒙版, space 蒙版混合空间
+// 返回: float32 常量蒙版值, error 亮度或传递函数错误
+func mask32OutsideVal(mask *pdfgo.SoftMask, space *pdfgo.ColorSpace) (float32, error) {
+	if mask.Subtype == "Luminosity" {
+		comp := 3
+		if space != nil {
+			comp = space.Components()
 		}
-		if c.parentMaskOffset.X >= 0 && c.parentMaskOffset.Y >= 0 && c.parentMaskOffset.X+c.width <= c.parentMaskStride && (c.parentMaskOffset.Y+c.height)*c.parentMaskStride <= len(parentMask) {
-			result := c.acquireMasks32(count)
-			for y := range c.height {
-				srcOff := (c.parentMaskOffset.Y+y)*c.parentMaskStride + c.parentMaskOffset.X
-				dstOff := y * c.width
-				copy(result[dstOff:dstOff+c.width], parentMask[srcOff:srcOff+c.width])
-			}
-			if c.masks32 == nil {
-				c.masks32 = map[*pdfgo.SoftMask][]float32{}
-			}
-			c.masks32[mask] = result
-			return result, nil
-		}
-	}
-	nodes, ok := c.cache.masks[mask]
-	var err error
-	if !ok {
-		nodes, err = c.importer.collectCompositeNodes(func(v pdfgo.Visitor) error { return mask.Walk(c.importer.ctx, v) }, false)
+		var bg [4]float64
+		copy(bg[:comp], mask.Backdrop)
+		lum, err := space.Luminosity(bg[:comp], "RelativeColorimetric")
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
-		c.cache.masks[mask] = nodes
+		v, err := mask.Transfer(lum)
+		if err != nil {
+			return 0, err
+		}
+		return float32(v), nil
 	}
-	space := mask.ColorSpace
-	if space == nil {
-		space = inherited
+	v, err := mask.Transfer(0)
+	if err != nil {
+		return 0, err
 	}
-	allOutside := false
-	if mask.Subtype == "Alpha" {
-		if len(nodes) == 0 {
-			allOutside = true
-		} else if len(nodes) == 1 && nodes[0].group != nil && nodes[0].group.Matrix != (pdfgo.Matrix{}) {
-			g := nodes[0].group
+	return float32(v), nil
+}
+
+// mask32AllOutside 判断软蒙版节点列表是否与当前合成块完全不相交，同时支持Alpha与Luminosity软蒙版
+// 入参: nodes 软蒙版节点列表
+// 返回: bool 是否完全位于当前块外部
+func (c *pdfCompositor) mask32AllOutside(nodes []pdfCompositeNode) bool {
+	if len(nodes) == 0 {
+		return true
+	}
+	if c.box.W <= 0 || c.box.H <= 0 {
+		return false
+	}
+	step := 0.0
+	if c.importer != nil && c.importer.rasterDPI > 0 {
+		step = 25.4 / c.importer.rasterDPI
+	}
+	if len(nodes) == 1 && nodes[0].group != nil {
+		g := nodes[0].group
+		if g.Matrix != (pdfgo.Matrix{}) {
 			if gInv, invOK := g.Matrix.Inverse(); invOK {
 				maskBounds := g.Bounds
 				toForm := gInv.Mul(c.inverse)
 				corners := [4]pdfgo.Point{
-					toForm.Apply(pdfgo.Point{X: c.box.X, Y: c.box.Y}),
-					toForm.Apply(pdfgo.Point{X: c.box.X + c.box.W, Y: c.box.Y}),
-					toForm.Apply(pdfgo.Point{X: c.box.X + c.box.W, Y: c.box.Y + c.box.H}),
-					toForm.Apply(pdfgo.Point{X: c.box.X, Y: c.box.Y + c.box.H}),
+					toForm.Apply(pdfgo.Point{X: c.box.X - step, Y: c.box.Y - step}),
+					toForm.Apply(pdfgo.Point{X: c.box.X + c.box.W + step, Y: c.box.Y - step}),
+					toForm.Apply(pdfgo.Point{X: c.box.X + c.box.W + step, Y: c.box.Y + c.box.H + step}),
+					toForm.Apply(pdfgo.Point{X: c.box.X - step, Y: c.box.Y + c.box.H + step}),
 				}
 				minX, minY := corners[0].X, corners[0].Y
 				maxX, maxY := corners[0].X, corners[0].Y
@@ -1309,70 +1332,222 @@ func (c *pdfCompositor) mask32(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace
 					maxX, maxY = math.Max(maxX, pt.X), math.Max(maxY, pt.Y)
 				}
 				if maxX < maskBounds.XMin || minX > maskBounds.XMax || maxY < maskBounds.YMin || minY > maskBounds.YMax {
-					allOutside = true
+					return true
 				}
 			}
 		}
-	}
-	if allOutside {
-		oob, tErr := mask.Transfer(0)
-		if tErr != nil {
-			return nil, tErr
-		}
-		result := c.acquireMasks32(count)
-		if oob == 0 {
-			clear(result)
-		} else {
-			v := float32(oob)
-			for i := range result {
-				result[i] = v
+		if c.cache != nil {
+			if b, found := c.cache.groups[nodes[0].groupCacheKey()]; found {
+				return b.W <= 0 || b.H <= 0 || b.X >= c.box.X+c.box.W+step || b.Y >= c.box.Y+c.box.H+step || b.X+b.W <= c.box.X-step || b.Y+b.H <= c.box.Y-step
+			}
+			if !c.parallel {
+				if b, err := c.groupBounds(nodes[0]); err == nil {
+					return b.W <= 0 || b.H <= 0 || b.X >= c.box.X+c.box.W+step || b.Y >= c.box.Y+c.box.H+step || b.X+b.W <= c.box.X-step || b.Y+b.H <= c.box.Y-step
+				}
 			}
 		}
-		if c.masks32 == nil {
-			c.masks32 = map[*pdfgo.SoftMask][]float32{}
+		return false
+	}
+	if !c.parallel && c.cache != nil && len(nodes) <= 8 {
+		for i := range nodes {
+			var b Box
+			var err error
+			if nodes[i].group != nil {
+				b, err = c.groupBounds(nodes[i])
+			} else {
+				b, err = c.markBounds(nodes[i])
+			}
+			if err != nil {
+				return false
+			}
+			if b.W > 0 && b.H > 0 && b.X < c.box.X+c.box.W+step && b.Y < c.box.Y+c.box.H+step && b.X+b.W > c.box.X-step && b.Y+b.H > c.box.Y-step {
+				return false
+			}
 		}
-		c.masks32[mask] = result
-		return result, nil
+		return true
+	}
+	return false
+}
+
+// storeMask32Const 缓存并返回当前合成器的常量单精度软蒙版结果
+// 入参: mask 软蒙版指针, val 常量值
+// 返回: []float32 nil, float32 常量值, bool true, error nil
+func (c *pdfCompositor) storeMask32Const(mask *pdfgo.SoftMask, val float32) ([]float32, float32, bool, error) {
+	if c.masks32State == nil {
+		c.masks32State = map[*pdfgo.SoftMask]pdfMask32Entry{}
+	}
+	c.masks32State[mask] = pdfMask32Entry{constVal: val, isConst: true}
+	return nil, val, true, nil
+}
+
+// storeMask32Data 校验蒙版切片是否退化为常量并缓存至当前合成器，常量时立即释放切片
+// 入参: mask 软蒙版指针, result 单精度蒙版切片
+// 返回: []float32 蒙版切片或nil, float32 常量值, bool 是否常量, error nil
+func (c *pdfCompositor) storeMask32Data(mask *pdfgo.SoftMask, result []float32) ([]float32, float32, bool, error) {
+	if len(result) == 0 {
+		return c.storeMask32Const(mask, 0)
+	}
+	first := result[0]
+	allSame := true
+	for i := 1; i < len(result); i++ {
+		if result[i] != first {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		c.releaseMasks32(result)
+		return c.storeMask32Const(mask, first)
+	}
+	if c.masks32State == nil {
+		c.masks32State = map[*pdfgo.SoftMask]pdfMask32Entry{}
+	}
+	c.masks32State[mask] = pdfMask32Entry{data: result}
+	return result, 0, false, nil
+}
+
+// fillMask32Outside 将蒙版结果中位于dirty矩形之外的像素批量填充为常量oobVal
+// 入参: result 蒙版切片, width 行宽, height 行高, dirty 脏矩形, oobVal 外部常量值
+func fillMask32Outside(result []float32, width, height int, dirty image.Rectangle, oobVal float32) {
+	fillSpan := func(dst []float32) {
+		if oobVal == 0 {
+			clear(dst)
+			return
+		}
+		for i := range dst {
+			dst[i] = oobVal
+		}
+	}
+	if dirty.Min.Y > 0 {
+		fillSpan(result[:dirty.Min.Y*width])
+	}
+	if dirty.Max.Y < height {
+		fillSpan(result[dirty.Max.Y*width:])
+	}
+	if dirty.Min.X > 0 || dirty.Max.X < width {
+		for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+			row := result[y*width : (y+1)*width]
+			if dirty.Min.X > 0 {
+				fillSpan(row[:dirty.Min.X])
+			}
+			if dirty.Max.X < width {
+				fillSpan(row[dirty.Max.X:])
+			}
+		}
+	}
+}
+
+// mask32Tri 计算三态单精度软蒙版，支持Alpha与Luminosity全外部跳过、16B预乘绘制、Dirty矩形裁剪与常量折叠
+// 入参: mask 蒙版或空值, inherited 未指定蒙版空间时继承的空间
+// 返回: []float32 单精度蒙版切片或nil, float32 常量蒙版值, bool 是否常量, error 蒙版错误
+func (c *pdfCompositor) mask32Tri(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) ([]float32, float32, bool, error) {
+	if err := c.importer.ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	if mask == nil {
+		return nil, 1, true, nil
+	}
+	if cached, ok := c.masks32State[mask]; ok {
+		return cached.data, cached.constVal, cached.isConst, nil
+	}
+	count := c.width * c.height
+	if parentEntry, ok := c.parentMasks32State[mask]; ok {
+		if parentEntry.isConst {
+			return nil, parentEntry.constVal, true, nil
+		}
+		parentMask := parentEntry.data
+		if c.parentMaskOffset == (image.Point{}) && c.parentMaskStride == c.width && len(parentMask) == count {
+			return parentMask, 0, false, nil
+		}
+		if c.parentMaskOffset.X >= 0 && c.parentMaskOffset.Y >= 0 && c.parentMaskOffset.X+c.width <= c.parentMaskStride && (c.parentMaskOffset.Y+c.height)*c.parentMaskStride <= len(parentMask) {
+			result := c.acquireMasks32(count)
+			first := parentMask[c.parentMaskOffset.Y*c.parentMaskStride+c.parentMaskOffset.X]
+			allSame := true
+			for y := range c.height {
+				srcRow := parentMask[(c.parentMaskOffset.Y+y)*c.parentMaskStride+c.parentMaskOffset.X : (c.parentMaskOffset.Y+y)*c.parentMaskStride+c.parentMaskOffset.X+c.width]
+				dstRow := result[y*c.width : (y+1)*c.width]
+				copy(dstRow, srcRow)
+				if allSame {
+					for _, v := range srcRow {
+						if v != first {
+							allSame = false
+							break
+						}
+					}
+				}
+			}
+			if allSame {
+				c.releaseMasks32(result)
+				return c.storeMask32Const(mask, first)
+			}
+			if c.masks32State == nil {
+				c.masks32State = map[*pdfgo.SoftMask]pdfMask32Entry{}
+			}
+			c.masks32State[mask] = pdfMask32Entry{data: result}
+			return result, 0, false, nil
+		}
+	}
+	nodes, ok := c.cache.masks[mask]
+	var err error
+	if !ok {
+		nodes, err = c.importer.collectCompositeNodes(func(v pdfgo.Visitor) error { return mask.Walk(c.importer.ctx, v) }, false)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		c.cache.masks[mask] = nodes
+	}
+	space := mask.ColorSpace
+	if space == nil {
+		space = inherited
+	}
+	if c.mask32AllOutside(nodes) {
+		oob, oErr := mask32OutsideVal(mask, space)
+		if oErr != nil {
+			return nil, 0, false, oErr
+		}
+		return c.storeMask32Const(mask, oob)
 	}
 	if !compositeNodesSupportFast32(nodes, space) {
 		m64, mErr := c.mask(mask, inherited)
 		if mErr != nil {
-			return nil, mErr
+			return nil, 0, false, mErr
+		}
+		if len(m64) == 0 {
+			return c.storeMask32Const(mask, 0)
+		}
+		first := float32(m64[0])
+		allSame := true
+		for i := 1; i < len(m64); i++ {
+			if float32(m64[i]) != first {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			return c.storeMask32Const(mask, first)
 		}
 		result := c.acquireMasks32(len(m64))
 		for i, v := range m64 {
 			result[i] = float32(v)
 		}
-		if c.masks32 == nil {
-			c.masks32 = map[*pdfgo.SoftMask][]float32{}
+		if c.masks32State == nil {
+			c.masks32State = map[*pdfgo.SoftMask]pdfMask32Entry{}
 		}
-		c.masks32[mask] = result
-		return result, nil
+		c.masks32State[mask] = pdfMask32Entry{data: result}
+		return result, 0, false, nil
 	}
-	pixels := c.acquirePixels32(count)
-	defer c.releasePixels32(pixels)
-	var backdropPixel codecpdf.CompositePixel32
+	oobVal, oErr := mask32OutsideVal(mask, space)
+	if oErr != nil {
+		return nil, 0, false, oErr
+	}
+	var bgR, bgG, bgB float32
 	if mask.Subtype == "Luminosity" {
-		backdropPixel.Alpha = 1
 		if len(mask.Backdrop) >= 3 {
-			backdropPixel.R = float32(mask.Backdrop[0])
-			backdropPixel.G = float32(mask.Backdrop[1])
-			backdropPixel.B = float32(mask.Backdrop[2])
+			bgR, bgG, bgB = float32(mask.Backdrop[0]), float32(mask.Backdrop[1]), float32(mask.Backdrop[2])
 		} else if len(mask.Backdrop) >= 1 {
 			v := float32(mask.Backdrop[0])
-			backdropPixel.R, backdropPixel.G, backdropPixel.B = v, v, v
+			bgR, bgG, bgB = v, v, v
 		}
-		for start := 0; start < len(pixels); start += pdfCompositeTileSize {
-			if err := c.importer.ctx.Err(); err != nil {
-				return nil, err
-			}
-			end := min(start+pdfCompositeTileSize, len(pixels))
-			for i := start; i < end; i++ {
-				pixels[i] = backdropPixel
-			}
-		}
-	} else {
-		clear(pixels)
 	}
 	local := *c
 	local.transfers = nil
@@ -1381,218 +1556,455 @@ func (c *pdfCompositor) mask32(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace
 	local.masks = nil
 	local.masks32 = nil
 	local.parentMasks32 = nil
+	local.masks32State = nil
+	local.parentMasks32State = nil
 	local.parentMaskStride = 0
 	local.parentMaskOffset = image.Point{}
-	err = local.draw32(nodes, pixels, space)
+	local.dirty = image.Rectangle{}
+	local.inKnockout = false
+	use16 := compositeNodesSupportRGBA32F(nodes, space)
+	var pix16 []codecpdf.RGBA32F
+	var pix24 []codecpdf.CompositePixel32P
+	if use16 {
+		pix16 = c.acquireRGBA32F(count)
+		defer c.releaseRGBA32F(pix16)
+		if mask.Subtype == "Luminosity" {
+			bg := codecpdf.RGBA32F{R: bgR, G: bgG, B: bgB, A: 1}
+			if count > 0 {
+				pix16[0] = bg
+				for filled := 1; filled < count; filled *= 2 {
+					copy(pix16[filled:], pix16[:filled])
+				}
+			}
+		} else {
+			clear(pix16)
+		}
+		err = local.drawRGBA32F(nodes, pix16, space)
+	} else {
+		pix24 = c.acquirePixels32P(count)
+		defer c.releasePixels32P(pix24)
+		if mask.Subtype == "Luminosity" {
+			bg := codecpdf.CompositePixel32P{R: bgR, G: bgG, B: bgB, Alpha: 1}
+			if count > 0 {
+				pix24[0] = bg
+				for filled := 1; filled < count; filled *= 2 {
+					copy(pix24[filled:], pix24[:filled])
+				}
+			}
+		} else {
+			clear(pix24)
+		}
+		err = local.draw32P(nodes, pix24, space)
+	}
 	c.clipMasks = local.clipMasks
 	local.releaseSoftMasks()
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
-	result := c.acquireMasks32(len(pixels))
+	dirty := local.dirty.Intersect(image.Rect(0, 0, c.width, c.height))
+	if dirty.Empty() {
+		return c.storeMask32Const(mask, oobVal)
+	}
+	result := c.acquireMasks32(count)
 	complete := false
 	defer func() {
 		if !complete {
 			c.releaseMasks32(result)
 		}
 	}()
+	fullDirty := dirty.Min.X == 0 && dirty.Min.Y == 0 && dirty.Max.X == c.width && dirty.Max.Y == c.height
+	constVal := oobVal
+	constSet := !fullDirty
+	allSame := true
+	finishMask := func() ([]float32, float32, bool, error) {
+		if allSame {
+			return c.storeMask32Const(mask, constVal)
+		}
+		if !fullDirty {
+			fillMask32Outside(result, c.width, c.height, dirty, oobVal)
+		}
+		complete = true
+		if c.masks32State == nil {
+			c.masks32State = map[*pdfgo.SoftMask]pdfMask32Entry{}
+		}
+		c.masks32State[mask] = pdfMask32Entry{data: result}
+		return result, 0, false, nil
+	}
 	if !mask.HasTransfer() {
 		if mask.Subtype == "Alpha" {
-			for i := range pixels {
-				if i%pdfCompositeTileSize == 0 {
-					if err := c.importer.ctx.Err(); err != nil {
-						return nil, err
+			if use16 {
+				for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+					if y&15 == 0 {
+						if err := c.importer.ctx.Err(); err != nil {
+							return nil, 0, false, err
+						}
+					}
+					rowOff := y * c.width
+					for x := dirty.Min.X; x < dirty.Max.X; x++ {
+						a := pix16[rowOff+x].A
+						if a < 0 || a > 1 {
+							v, tErr := mask.Transfer(float64(a))
+							if tErr != nil {
+								return nil, 0, false, tErr
+							}
+							a = float32(v)
+						}
+						result[rowOff+x] = a
+						if !constSet {
+							constVal, constSet = a, true
+						} else if allSame && a != constVal {
+							allSame = false
+						}
 					}
 				}
-				a := pixels[i].Alpha
-				if a >= 0 && a <= 1 {
-					result[i] = a
-					continue
+			} else {
+				for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+					if y&15 == 0 {
+						if err := c.importer.ctx.Err(); err != nil {
+							return nil, 0, false, err
+						}
+					}
+					rowOff := y * c.width
+					for x := dirty.Min.X; x < dirty.Max.X; x++ {
+						a := pix24[rowOff+x].Alpha
+						if a < 0 || a > 1 {
+							v, tErr := mask.Transfer(float64(a))
+							if tErr != nil {
+								return nil, 0, false, tErr
+							}
+							a = float32(v)
+						}
+						result[rowOff+x] = a
+						if !constSet {
+							constVal, constSet = a, true
+						} else if allSame && a != constVal {
+							allSame = false
+						}
+					}
 				}
-				v, tErr := mask.Transfer(float64(a))
-				if tErr != nil {
-					return nil, tErr
-				}
-				result[i] = float32(v)
 			}
-			complete = true
-			if c.masks32 == nil {
-				c.masks32 = map[*pdfgo.SoftMask][]float32{}
-			}
-			c.masks32[mask] = result
-			return result, nil
+			return finishMask()
 		}
-		if mask.Subtype == "Luminosity" && space != nil {
-			if space.Model == "DeviceGray" && !space.Calibrated() {
-				for i := range pixels {
-					if i%pdfCompositeTileSize == 0 {
+		if mask.Subtype == "Luminosity" && space != nil && !space.Calibrated() {
+			if space.Model == "DeviceGray" {
+				for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+					if y&15 == 0 {
 						if err := c.importer.ctx.Err(); err != nil {
-							return nil, err
+							return nil, 0, false, err
 						}
 					}
-					v0 := pixels[i].R
-					if v0 >= 0 && v0 <= 1 {
-						result[i] = v0
-						continue
+					rowOff := y * c.width
+					for x := dirty.Min.X; x < dirty.Max.X; x++ {
+						var v0 float32
+						if use16 {
+							v0 = pix16[rowOff+x].R
+						} else {
+							p := &pix24[rowOff+x]
+							v0 = p.R
+							if p.Alpha > 0 && p.Alpha < 1 {
+								v0 /= p.Alpha
+							}
+						}
+						if v0 < 0 || v0 > 1 {
+							v, lErr := space.Luminosity([]float64{float64(v0)}, "RelativeColorimetric")
+							if lErr != nil {
+								return nil, 0, false, lErr
+							}
+							t, tErr := mask.Transfer(v)
+							if tErr != nil {
+								return nil, 0, false, tErr
+							}
+							v0 = float32(t)
+						}
+						result[rowOff+x] = v0
+						if !constSet {
+							constVal, constSet = v0, true
+						} else if allSame && v0 != constVal {
+							allSame = false
+						}
 					}
-					v, lErr := space.Luminosity([]float64{float64(v0)}, "RelativeColorimetric")
-					if lErr != nil {
-						return nil, lErr
-					}
-					t, tErr := mask.Transfer(v)
-					if tErr != nil {
-						return nil, tErr
-					}
-					result[i] = float32(t)
 				}
-				complete = true
-				if c.masks32 == nil {
-					c.masks32 = map[*pdfgo.SoftMask][]float32{}
-				}
-				c.masks32[mask] = result
-				return result, nil
+				return finishMask()
 			}
-			if space.Model == "DeviceRGB" && !space.Calibrated() {
-				for i := range pixels {
-					if i%pdfCompositeTileSize == 0 {
+			if space.Model == "DeviceRGB" {
+				for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+					if y&15 == 0 {
 						if err := c.importer.ctx.Err(); err != nil {
-							return nil, err
+							return nil, 0, false, err
 						}
 					}
-					p := &pixels[i]
-					if p.R >= 0 && p.R <= 1 && p.G >= 0 && p.G <= 1 && p.B >= 0 && p.B <= 1 {
-						result[i] = min(max(float32(.3)*p.R+float32(.59)*p.G+float32(.11)*p.B, 0), 1)
-						continue
+					rowOff := y * c.width
+					for x := dirty.Min.X; x < dirty.Max.X; x++ {
+						var r, g, b float32
+						if use16 {
+							p := pix16[rowOff+x]
+							r, g, b = p.R, p.G, p.B
+						} else {
+							p := &pix24[rowOff+x]
+							r, g, b = p.R, p.G, p.B
+							if p.Alpha > 0 && p.Alpha < 1 {
+								invA := 1 / p.Alpha
+								r, g, b = r*invA, g*invA, b*invA
+							}
+						}
+						var v float32
+						if r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1 {
+							v = float32(.3)*r + float32(.59)*g + float32(.11)*b
+							if v < 0 {
+								v = 0
+							} else if v > 1 {
+								v = 1
+							}
+						} else {
+							lv, lErr := space.Luminosity([]float64{float64(r), float64(g), float64(b)}, "RelativeColorimetric")
+							if lErr != nil {
+								return nil, 0, false, lErr
+							}
+							t, tErr := mask.Transfer(lv)
+							if tErr != nil {
+								return nil, 0, false, tErr
+							}
+							v = float32(t)
+						}
+						result[rowOff+x] = v
+						if !constSet {
+							constVal, constSet = v, true
+						} else if allSame && v != constVal {
+							allSame = false
+						}
 					}
-					v, lErr := space.Luminosity([]float64{float64(p.R), float64(p.G), float64(p.B)}, "RelativeColorimetric")
-					if lErr != nil {
-						return nil, lErr
-					}
-					t, tErr := mask.Transfer(v)
-					if tErr != nil {
-						return nil, tErr
-					}
-					result[i] = float32(t)
 				}
-				complete = true
-				if c.masks32 == nil {
-					c.masks32 = map[*pdfgo.SoftMask][]float32{}
-				}
-				c.masks32[mask] = result
-				return result, nil
+				return finishMask()
 			}
 		}
 	}
 	if mask.Subtype == "Luminosity" {
 		components := space.Components()
-		bgKey := [3]float32{backdropPixel.R, backdropPixel.G, backdropPixel.B}
 		var lumBuf [3]float64
-		lumBuf[0], lumBuf[1], lumBuf[2] = float64(bgKey[0]), float64(bgKey[1]), float64(bgKey[2])
-		bgLum, bgErr := space.Luminosity(lumBuf[:components], "RelativeColorimetric")
-		if bgErr != nil {
-			return nil, bgErr
-		}
-		bgTrans, bgErr := mask.Transfer(bgLum)
-		if bgErr != nil {
-			return nil, bgErr
-		}
-		bgVal := float32(bgTrans)
-		var values map[[3]float32]float32
-		previous, opacity, prevValid := bgKey, bgVal, true
-		for start := 0; start < len(pixels); start += pdfCompositeTileSize {
-			if err := c.importer.ctx.Err(); err != nil {
-				return nil, err
+		var table *[1024]pdfMaskLumEntry
+		var gen uint32
+		if c.scratch != nil {
+			c.scratch.maskLumGen++
+			if c.scratch.maskLumGen == 0 {
+				clear(c.scratch.maskLumTable[:])
+				c.scratch.maskLumGen = 1
 			}
-			end := min(start+pdfCompositeTileSize, len(pixels))
-			for i := start; i < end; i++ {
-				pixel := &pixels[i]
-				if pixel.R == bgKey[0] && pixel.G == bgKey[1] && pixel.B == bgKey[2] {
-					result[i] = bgVal
-					continue
-				}
-				key := [3]float32{pixel.R, pixel.G, pixel.B}
-				if prevValid && key == previous {
-					result[i] = opacity
-					continue
-				}
-				if values != nil {
-					if cached, ok := values[key]; ok {
-						previous, opacity, prevValid, result[i] = key, cached, true, cached
-						continue
+			table = &c.scratch.maskLumTable
+			gen = c.scratch.maskLumGen
+		}
+		prevR, prevG, prevB, opacity := bgR, bgG, bgB, oobVal
+		if use16 {
+			for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+				if y&15 == 0 {
+					if err := c.importer.ctx.Err(); err != nil {
+						return nil, 0, false, err
 					}
 				}
-				lumBuf[0], lumBuf[1], lumBuf[2] = float64(pixel.R), float64(pixel.G), float64(pixel.B)
-				v, lErr := space.Luminosity(lumBuf[:components], "RelativeColorimetric")
-				if lErr != nil {
-					return nil, lErr
-				}
-				t, tErr := mask.Transfer(v)
-				if tErr != nil {
-					return nil, tErr
-				}
-				opacity = float32(t)
-				result[i] = opacity
-				previous, prevValid = key, true
-				if len(values) < 2*pdfCompositeTileSize {
-					if values == nil {
-						values = make(map[[3]float32]float32, 64)
+				rowOff := y * c.width
+				srcRow := pix16[rowOff+dirty.Min.X : rowOff+dirty.Max.X]
+				dstRow := result[rowOff+dirty.Min.X : rowOff+dirty.Max.X]
+				for x, p := range srcRow {
+					r, g, b := p.R, p.G, p.B
+					var out float32
+					if r == prevR && g == prevG && b == prevB {
+						out = opacity
+					} else if r == bgR && g == bgG && b == bgB {
+						out = oobVal
+						prevR, prevG, prevB, opacity = bgR, bgG, bgB, oobVal
+					} else {
+						var k0, k1, k2 uint32
+						if r != 0 {
+							k0 = math.Float32bits(r)
+						}
+						if g != 0 {
+							k1 = math.Float32bits(g)
+						}
+						if b != 0 {
+							k2 = math.Float32bits(b)
+						}
+						hit := false
+						var slot uint32
+						if table != nil {
+							slot = (k0*2654435761 ^ k1*2246822519 ^ k2*3266489917) >> 22
+							e := &table[slot]
+							if e.gen == gen && e.k0 == k0 && e.k1 == k1 && e.k2 == k2 {
+								out = e.val
+								prevR, prevG, prevB, opacity = r, g, b, out
+								hit = true
+							}
+						}
+						if !hit {
+							lumBuf[0], lumBuf[1], lumBuf[2] = float64(r), float64(g), float64(b)
+							v, lErr := space.Luminosity(lumBuf[:components], "RelativeColorimetric")
+							if lErr != nil {
+								return nil, 0, false, lErr
+							}
+							t, tErr := mask.Transfer(v)
+							if tErr != nil {
+								return nil, 0, false, tErr
+							}
+							out = float32(t)
+							prevR, prevG, prevB, opacity = r, g, b, out
+							if table != nil && r == r && g == g && b == b {
+								table[slot] = pdfMaskLumEntry{k0: k0, k1: k1, k2: k2, val: out, gen: gen}
+							}
+						}
 					}
-					values[key] = opacity
+					dstRow[x] = out
+					if allSame {
+						if !constSet {
+							constVal, constSet = out, true
+						} else if out != constVal {
+							allSame = false
+						}
+					}
+				}
+			}
+		} else {
+			for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+				if y&15 == 0 {
+					if err := c.importer.ctx.Err(); err != nil {
+						return nil, 0, false, err
+					}
+				}
+				rowOff := y * c.width
+				srcRow := pix24[rowOff+dirty.Min.X : rowOff+dirty.Max.X]
+				dstRow := result[rowOff+dirty.Min.X : rowOff+dirty.Max.X]
+				for x := range srcRow {
+					p := &srcRow[x]
+					r, g, b := p.R, p.G, p.B
+					if p.Alpha > 0 && p.Alpha < 1 {
+						invA := 1 / p.Alpha
+						r, g, b = r*invA, g*invA, b*invA
+					}
+					var out float32
+					if r == prevR && g == prevG && b == prevB {
+						out = opacity
+					} else if r == bgR && g == bgG && b == bgB {
+						out = oobVal
+						prevR, prevG, prevB, opacity = bgR, bgG, bgB, oobVal
+					} else {
+						var k0, k1, k2 uint32
+						if r != 0 {
+							k0 = math.Float32bits(r)
+						}
+						if g != 0 {
+							k1 = math.Float32bits(g)
+						}
+						if b != 0 {
+							k2 = math.Float32bits(b)
+						}
+						hit := false
+						var slot uint32
+						if table != nil {
+							slot = (k0*2654435761 ^ k1*2246822519 ^ k2*3266489917) >> 22
+							e := &table[slot]
+							if e.gen == gen && e.k0 == k0 && e.k1 == k1 && e.k2 == k2 {
+								out = e.val
+								prevR, prevG, prevB, opacity = r, g, b, out
+								hit = true
+							}
+						}
+						if !hit {
+							lumBuf[0], lumBuf[1], lumBuf[2] = float64(r), float64(g), float64(b)
+							v, lErr := space.Luminosity(lumBuf[:components], "RelativeColorimetric")
+							if lErr != nil {
+								return nil, 0, false, lErr
+							}
+							t, tErr := mask.Transfer(v)
+							if tErr != nil {
+								return nil, 0, false, tErr
+							}
+							out = float32(t)
+							prevR, prevG, prevB, opacity = r, g, b, out
+							if table != nil && r == r && g == g && b == b {
+								table[slot] = pdfMaskLumEntry{k0: k0, k1: k1, k2: k2, val: out, gen: gen}
+							}
+						}
+					}
+					dstRow[x] = out
+					if allSame {
+						if !constSet {
+							constVal, constSet = out, true
+						} else if out != constVal {
+							allSame = false
+						}
+					}
 				}
 			}
 		}
 	} else {
-		v0, tErr := mask.Transfer(0)
-		if tErr != nil {
-			return nil, tErr
+		var table *[256]pdfMaskAlphaEntry
+		var gen uint32
+		if c.scratch != nil {
+			c.scratch.maskAlphaGen++
+			if c.scratch.maskAlphaGen == 0 {
+				clear(c.scratch.maskAlphaTable[:])
+				c.scratch.maskAlphaGen = 1
+			}
+			table = &c.scratch.maskAlphaTable
+			gen = c.scratch.maskAlphaGen
 		}
-		alphaZeroVal := float32(v0)
-		var values map[float32]float32
 		var previous, opacity float32
 		prevValid := false
-		for start := 0; start < len(pixels); start += pdfCompositeTileSize {
-			if err := c.importer.ctx.Err(); err != nil {
-				return nil, err
+		for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+			if y&15 == 0 {
+				if err := c.importer.ctx.Err(); err != nil {
+					return nil, 0, false, err
+				}
 			}
-			end := min(start+pdfCompositeTileSize, len(pixels))
-			for i := start; i < end; i++ {
-				a := pixels[i].Alpha
+			rowOff := y * c.width
+			dstRow := result[rowOff:]
+			for x := dirty.Min.X; x < dirty.Max.X; x++ {
+				var a float32
+				if use16 {
+					a = pix16[rowOff+x].A
+				} else {
+					a = pix24[rowOff+x].Alpha
+				}
+				var out float32
 				if a == 0 {
-					result[i] = alphaZeroVal
-					continue
-				}
-				if prevValid && a == previous {
-					result[i] = opacity
-					continue
-				}
-				if values != nil {
-					if cached, ok := values[a]; ok {
-						previous, opacity, prevValid, result[i] = a, cached, true, cached
-						continue
+					out = oobVal
+				} else if prevValid && a == previous {
+					out = opacity
+				} else {
+					var key uint32
+					if a != 0 {
+						key = math.Float32bits(a)
+					}
+					hit := false
+					var slot uint32
+					if table != nil {
+						slot = (key * 2654435761) >> 24
+						e := &table[slot]
+						if e.gen == gen && e.key == key {
+							out = e.val
+							previous, opacity, prevValid = a, out, true
+							hit = true
+						}
+					}
+					if !hit {
+						t, tErr := mask.Transfer(float64(a))
+						if tErr != nil {
+							return nil, 0, false, tErr
+						}
+						out = float32(t)
+						previous, opacity, prevValid = a, out, true
+						if table != nil && a == a {
+							table[slot] = pdfMaskAlphaEntry{key: key, val: out, gen: gen}
+						}
 					}
 				}
-				t, tErr := mask.Transfer(float64(a))
-				if tErr != nil {
-					return nil, tErr
-				}
-				opacity = float32(t)
-				result[i] = opacity
-				previous, prevValid = a, true
-				if len(values) < 2*pdfCompositeTileSize {
-					if values == nil {
-						values = make(map[float32]float32, 64)
-					}
-					values[a] = opacity
+				dstRow[x] = out
+				if !constSet {
+					constVal, constSet = out, true
+				} else if allSame && out != constVal {
+					allSame = false
 				}
 			}
 		}
 	}
-	complete = true
-	if c.masks32 == nil {
-		c.masks32 = map[*pdfgo.SoftMask][]float32{}
-	}
-	c.masks32[mask] = result
-	return result, nil
+	return finishMask()
 }
 
 // prepareImageSampler 在进入像素循环前一次性准备图像采样器，消除热循环内映射查找与闭包分配
@@ -1627,19 +2039,38 @@ func (c *pdfCompositor) prepareImageSampler(mark *pdfgo.ImageMark, space *pdfgo.
 	if process == nil {
 		bounds = source.Rect
 	}
-	s := &pdfCompositeImageSampler{
-		mark:        mark,
-		space:       space,
-		inverse:     inverse,
-		process:     process,
-		source:      source,
-		bounds:      bounds,
-		dx:          bounds.Dx(),
-		dy:          bounds.Dy(),
-		fdx:         float64(bounds.Dx()),
-		fdy:         float64(bounds.Dy()),
-		interpolate: mark.Image.Interpolate,
-		imageMask:   mark.Image.ImageMask,
+	var s *pdfCompositeImageSampler
+	if c.scratch != nil {
+		s = &c.scratch.imgSampler
+		*s = pdfCompositeImageSampler{
+			mark:        mark,
+			space:       space,
+			inverse:     inverse,
+			process:     process,
+			source:      source,
+			bounds:      bounds,
+			dx:          bounds.Dx(),
+			dy:          bounds.Dy(),
+			fdx:         float64(bounds.Dx()),
+			fdy:         float64(bounds.Dy()),
+			interpolate: mark.Image.Interpolate,
+			imageMask:   mark.Image.ImageMask,
+		}
+	} else {
+		s = &pdfCompositeImageSampler{
+			mark:        mark,
+			space:       space,
+			inverse:     inverse,
+			process:     process,
+			source:      source,
+			bounds:      bounds,
+			dx:          bounds.Dx(),
+			dy:          bounds.Dy(),
+			fdx:         float64(bounds.Dx()),
+			fdy:         float64(bounds.Dy()),
+			interpolate: mark.Image.Interpolate,
+			imageMask:   mark.Image.ImageMask,
+		}
 	}
 	if process == nil && source != nil {
 		if pix, stride, ok := source.RGBA8Bytes(); ok {
@@ -1700,18 +2131,36 @@ func (c *pdfCompositor) prepareImageSampler(mark *pdfgo.ImageMark, space *pdfgo.
 		s.cacheColor = color
 	}
 	if s.fastKind == pdfImageSampleGray8 && !s.interpolate && space != nil && space.Components() == 3 {
+		lutKey := pdfImageGrayLUTKey{source: source.Space, target: space, intent: mark.Style.RenderingIntent, conversion: mark.Style.ColorConversion}
+		if entry, ok := c.cache.imageGrayLUTs[lutKey]; ok {
+			if entry.ok {
+				s.grayLUT = &entry.lut
+				s.hasGrayLUT = true
+			}
+			return s, nil
+		}
+		entry := &pdfImageGrayLUTEntry{}
 		var in [1]float64
-		lutOK := true
+		entry.ok = true
 		for i := range 256 {
 			in[0] = pdfInv255LUT64[i]
 			out, convErr := s.converter.Convert(in[:])
 			if convErr != nil {
-				lutOK = false
+				entry.ok = false
 				break
 			}
-			s.grayLUT[i] = [3]float32{float32(out[0]), float32(out[1]), float32(out[2])}
+			entry.lut[i] = [3]float32{float32(out[0]), float32(out[1]), float32(out[2])}
 		}
-		s.hasGrayLUT = lutOK
+		if !c.parallel {
+			if c.cache.imageGrayLUTs == nil {
+				c.cache.imageGrayLUTs = make(map[pdfImageGrayLUTKey]*pdfImageGrayLUTEntry)
+			}
+			c.cache.imageGrayLUTs[lutKey] = entry
+		}
+		if entry.ok {
+			s.grayLUT = &entry.lut
+			s.hasGrayLUT = true
+		}
 	}
 	return s, nil
 }
@@ -1870,28 +2319,57 @@ func (s *pdfCompositeColorSampler) color(point pdfgo.Point) ([4]float64, bool, e
 		if err != nil {
 			return [4]float64{}, false, err
 		}
+		if s.scratch != nil && g != nil {
+			s.scratch.colorGen++
+			if s.scratch.colorGen == 0 {
+				clear(s.scratch.colorTable[:])
+				s.scratch.colorGen = 1
+			}
+			s.cacheGen = s.scratch.colorGen
+		}
 		s.prepared = true
 	}
 	position, visible := s.position.PositionAt(point)
 	if !visible {
 		return [4]float64{}, false, nil
 	}
-	key := position
 	var colors []pdfgo.GradientStop
 	if g != nil {
 		colors = g.Stops
 	} else {
 		colors = r.Stops
 	}
-	if len(colors) == 0 || colors[0].Position >= 0 && colors[len(colors)-1].Position <= 1 {
+	clampEnd := len(colors) == 0 || colors[0].Position >= 0 && colors[len(colors)-1].Position <= 1
+	endKind := 0
+	if clampEnd {
 		if position < 0 {
-			key = math.Inf(-1)
+			if s.hasNeg {
+				return s.negVal, true, nil
+			}
+			endKind = -1
 		} else if position > 1 {
-			key = math.Inf(1)
+			if s.hasPos {
+				return s.posVal, true, nil
+			}
+			endKind = 1
 		}
 	}
-	if values, ok := s.values[key]; ok {
-		return values, true, nil
+	if endKind == 0 && s.hasLast && position == s.lastKey {
+		return s.lastVal, true, nil
+	}
+	var bits uint64
+	var slot uint64
+	useTable := endKind == 0 && g != nil && s.scratch != nil && s.cacheGen != 0 && position == position
+	if useTable {
+		if position != 0 {
+			bits = math.Float64bits(position)
+		}
+		slot = ((bits ^ (bits >> 32)) * 11400714819323198485) >> 55
+		e := &s.scratch.colorTable[slot]
+		if e.gen == s.cacheGen && e.key == bits {
+			s.lastKey, s.lastVal, s.hasLast = position, e.val, true
+			return e.val, true, nil
+		}
 	}
 	var values [4]float64
 	var source *pdfgo.ColorSpace
@@ -1916,82 +2394,19 @@ func (s *pdfCompositeColorSampler) color(point pdfgo.Point) ([4]float64, bool, e
 			values, err = s.converter.Convert(s.convertBuf[:source.Components()])
 		}
 	}
-	if err == nil && (g != nil || key != position) && len(s.values) < 2*pdfCompositeTileSize {
-		if s.values == nil {
-			s.values = make(map[float64][4]float64)
+	if err == nil {
+		if endKind < 0 {
+			s.negVal, s.hasNeg = values, true
+		} else if endKind > 0 {
+			s.posVal, s.hasPos = values, true
+		} else {
+			s.lastKey, s.lastVal, s.hasLast = position, values, true
+			if useTable {
+				s.scratch.colorTable[slot] = pdfColorSamplerEntry{key: bits, val: values, gen: s.cacheGen}
+			}
 		}
-		s.values[key] = values
 	}
 	return values, visible, err
-}
-
-// draw32 在常规sRGB或Gray空间使用24字节单精度缓冲顺序绘制图元及透明组
-// 入参: nodes 图元列表, pixels 单精度像素缓冲, space 混合空间
-// 返回: error 几何或颜色错误
-func (c *pdfCompositor) draw32(nodes []pdfCompositeNode, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
-	if err := c.importer.ctx.Err(); err != nil {
-		return err
-	}
-	for _, node := range nodes {
-		if err := c.importer.ctx.Err(); err != nil {
-			return err
-		}
-		if node.group != nil {
-			if err := c.drawGroup32(node, pixels, space); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := c.drawMark32(node, pixels, space); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// drawMark32 在单精度路径下绘制单个图元的填充与描边并保留挖空语义
-// 入参: node 图元, pixels 单精度像素缓冲, space 混合空间
-// 返回: error 几何或颜色错误
-func (c *pdfCompositor) drawMark32(node pdfCompositeNode, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
-	box, err := c.markBounds(node)
-	if err != nil {
-		return err
-	}
-	region := c.pixelBounds(box)
-	if region.Empty() {
-		return nil
-	}
-	style, fill, stroke := node.stylePtr()
-	mask, err := c.mask32(style.SoftMask, space)
-	if err != nil {
-		return err
-	}
-	var initial []codecpdf.CompositePixel32
-	if fill && stroke {
-		initial = c.acquirePixels32(len(pixels))
-		defer c.releasePixels32(initial)
-		for y := region.Min.Y; y < region.Max.Y; y++ {
-			start, end := y*c.width+region.Min.X, y*c.width+region.Max.X
-			copy(initial[start:end], pixels[start:end])
-		}
-	}
-	for _, outline := range []bool{false, true} {
-		if outline && !stroke || !outline && !fill {
-			continue
-		}
-		paint := style.Fill
-		if outline {
-			paint = style.Stroke
-		}
-		var knockout []codecpdf.CompositePixel32
-		if outline {
-			knockout = initial
-		}
-		if err := c.drawPaint32(node, outline, paint, style.BlendMode, mask, knockout, pixels, space); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // pdfClampLinearSpan 求解线性步进坐标v0+i*dv落入闭区间[lo,hi]的合法索引区间[start,end)
@@ -2047,13 +2462,568 @@ func pdfClampLinearSpan(n int, v0, dv, lo, hi float64) (int, int) {
 	return s, e
 }
 
-// drawImageFast32 使用预合成仿射步进与零边界分支内圈完成单精度图像采样与混合
-// 入参: imgSampler 就绪图像采样器, coverage 可选RGBA覆盖图像, covRect 覆盖像素范围, fullCov 是否全区域满覆盖, step 像素毫米步长, pa 画刷不透明度, mask 可选单精度软蒙版, pixels 目标缓冲, space 混合空间, mode 混合模式名, modeCode 预映射混合枚举, graySpace 是否灰度空间, useImageShape 是否图像形状语义, recordOrigin 来源记录回调
+// compositeNodesDirectOver 检查节点列表是否满足ISO 32000-1第11.4.3节Normal源覆盖结合律，允许孤立透明组原地直通合成
+// 入参: nodes 透明组子节点列表
+// 返回: bool 是否允许在父缓冲直接按序绘制
+func compositeNodesDirectOver(nodes []pdfCompositeNode) bool {
+	for i := range nodes {
+		n := &nodes[i]
+		if g := n.group; g != nil {
+			if !codecpdf.NormalBlend(g.BlendMode) || g.AlphaIsShape {
+				return false
+			}
+			if g.Isolated {
+				continue
+			}
+			if g.Knockout || g.Alpha != 1 || g.SoftMask != nil || !compositeNodesDirectOver(n.children) {
+				return false
+			}
+			continue
+		}
+		s, fill, stroke := n.stylePtr()
+		if !codecpdf.NormalBlend(s.BlendMode) || s.AlphaIsShape || fill && stroke {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfFixedSpanSafe 检验指定扫描线区间是否可安全使用32.32定点数无越界步进
+// 入参: start 起点浮点坐标, step 横向浮点步长, span 像素个数, maxIdx 允许的最大整数索引
+// 返回: int64 起点定点数, int64 步长定点数, bool 是否可安全启用定点步进
+func pdfFixedSpanSafe(start, step float64, span, maxIdx int) (int64, int64, bool) {
+	if span <= 0 || maxIdx < 0 || maxIdx > 1<<24 || !finite(start) || !finite(step) || math.Abs(step) >= 1<<24 {
+		return 0, 0, false
+	}
+	if start < 0 || start > float64(maxIdx+1) {
+		return 0, 0, false
+	}
+	fx := int64(start * pdfImgFracScale)
+	dfx := int64(math.Round(step * pdfImgFracScale))
+	lastFX := fx + int64(span-1)*dfx
+	if fx < 0 || lastFX < 0 || int(fx>>pdfImgFracBits) > maxIdx || int(lastFX>>pdfImgFracBits) > maxIdx {
+		return 0, 0, false
+	}
+	return fx, dfx, true
+}
+
+// recordNodeOrigin 向合成器来源集合登记当前图元的逻辑结构序列
+// 入参: node 图元节点
+func (c *pdfCompositor) recordNodeOrigin(node pdfCompositeNode) {
+	if c.origins == nil {
+		return
+	}
+	switch {
+	case node.path != nil:
+		c.origins.add(node.path.Sequence)
+	case node.text != nil:
+		origin := c.importer.textOrigin(*node.text)
+		c.origins.add(origin.sequence)
+		for _, sequence := range origin.related {
+			c.origins.add(sequence)
+		}
+	case node.image != nil:
+		c.origins.add(node.image.Sequence)
+	}
+}
+
+// initSubCompositor 为透明组紧致子区域派生子合成器，透传只读父级三态软蒙版缓存
+// 入参: region 子组在父合成器中的像素矩形, fullTile 是否与父合成器尺寸完全一致
+// 返回: pdfCompositor 子合成器
+func (c *pdfCompositor) initSubCompositor(region image.Rectangle, fullTile bool) pdfCompositor {
+	sub := *c
+	sub.dirty = image.Rectangle{}
+	sub.masks = nil
+	sub.masks32 = nil
+	sub.masks32State = nil
+	if fullTile {
+		if len(c.masks32State) > 0 {
+			sub.parentMasks32State = c.masks32State
+			sub.parentMaskStride = c.width
+			sub.parentMaskOffset = image.Point{}
+		}
+		return sub
+	}
+	subW, subH := region.Dx(), region.Dy()
+	step := 25.4 / c.importer.rasterDPI
+	sub.box = Box{X: c.box.X + float64(region.Min.X)*step, Y: c.box.Y + float64(region.Min.Y)*step, W: float64(subW) * step, H: float64(subH) * step}
+	sub.width, sub.height = subW, subH
+	if len(c.masks32State) > 0 {
+		sub.parentMasks32State = c.masks32State
+		sub.parentMaskStride = c.width
+		sub.parentMaskOffset = region.Min
+	} else if len(c.parentMasks32State) > 0 {
+		sub.parentMasks32State = c.parentMasks32State
+		sub.parentMaskStride = c.parentMaskStride
+		sub.parentMaskOffset = c.parentMaskOffset.Add(region.Min)
+	} else {
+		sub.parentMasks32State = nil
+		sub.parentMaskStride = 0
+		sub.parentMaskOffset = image.Point{}
+	}
+	sub.parentMasks32 = nil
+	sub.clipMasks = nil
+	sub.gradients, sub.meshes = nil, nil
+	return sub
+}
+
+// resolveGroupMask32 为透明组解析三态单精度软蒙版，命中父级缓存时零拷贝传偏移，未命中时仅按子组紧致尺寸求值
+// 入参: sm 组软蒙版, parent 父混合空间, sub 子合成器指针, region 子组在父画布的像素范围, fullTile 是否满块
+// 返回: []float32 蒙版数据, int 蒙版行跨度, image.Point 蒙版偏移, float32 常量值, bool 是否常量, error 错误
+func (c *pdfCompositor) resolveGroupMask32(sm *pdfgo.SoftMask, parent *pdfgo.ColorSpace, sub *pdfCompositor, region image.Rectangle, fullTile bool) ([]float32, int, image.Point, float32, bool, error) {
+	if sm == nil {
+		return nil, 0, image.Point{}, 1, true, nil
+	}
+	if entry, ok := c.masks32State[sm]; ok {
+		if entry.isConst {
+			return nil, 0, image.Point{}, entry.constVal, true, nil
+		}
+		return entry.data, c.width, region.Min, 0, false, nil
+	}
+	if entry, ok := c.parentMasks32State[sm]; ok {
+		if entry.isConst {
+			return nil, 0, image.Point{}, entry.constVal, true, nil
+		}
+		off := c.parentMaskOffset.Add(region.Min)
+		if off.X >= 0 && off.Y >= 0 && off.X+region.Dx() <= c.parentMaskStride && (off.Y+region.Dy())*c.parentMaskStride <= len(entry.data) {
+			return entry.data, c.parentMaskStride, off, 0, false, nil
+		}
+	}
+	if fullTile {
+		data, constVal, isConst, err := c.mask32Tri(sm, parent)
+		if err != nil || isConst {
+			return nil, 0, image.Point{}, constVal, isConst, err
+		}
+		return data, c.width, image.Point{}, 0, false, nil
+	}
+	data, constVal, isConst, err := sub.mask32Tri(sm, parent)
+	if err != nil || isConst {
+		return nil, 0, image.Point{}, constVal, isConst, err
+	}
+	return data, sub.width, image.Point{}, 0, false, nil
+}
+
+// drawRGBA32F 在16字节紧致预乘单精度缓冲上顺序绘制图元及隔离透明组
+// 入参: nodes 图元列表, pixels 预乘像素缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) drawRGBA32F(nodes []pdfCompositeNode, pixels []codecpdf.RGBA32F, space *pdfgo.ColorSpace) error {
+	if err := c.importer.ctx.Err(); err != nil {
+		return err
+	}
+	for _, node := range nodes {
+		if err := c.importer.ctx.Err(); err != nil {
+			return err
+		}
+		if node.group != nil {
+			if err := c.drawGroupRGBA32F(node, pixels, space); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := c.drawMarkRGBA32F(node, pixels, space); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drawMarkRGBA32F 在16字节预乘路径下结合三态常量软蒙版跳过机制绘制单图元
+// 入参: node 图元, pixels 预乘像素缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) drawMarkRGBA32F(node pdfCompositeNode, pixels []codecpdf.RGBA32F, space *pdfgo.ColorSpace) error {
+	box, err := c.markBounds(node)
+	if err != nil {
+		return err
+	}
+	region := c.pixelBounds(box)
+	if region.Empty() {
+		return nil
+	}
+	style, fill, stroke := node.stylePtr()
+	var paint pdfgo.Paint
+	outline := false
+	if fill {
+		paint = style.Fill
+	} else if stroke {
+		paint, outline = style.Stroke, true
+	} else {
+		return nil
+	}
+	if paint.Alpha <= 0 {
+		return nil
+	}
+	var mask []float32
+	if style.SoftMask != nil {
+		mData, constVal, isConst, mErr := c.mask32Tri(style.SoftMask, space)
+		if mErr != nil {
+			return mErr
+		}
+		if isConst {
+			if constVal <= 0 {
+				return nil
+			}
+			if constVal < 1 {
+				paint.Alpha *= float64(constVal)
+			}
+		} else {
+			mask = mData
+		}
+	}
+	return c.drawPaintRGBA32F(node, outline, paint, style.BlendMode, mask, pixels, space)
+}
+
+// drawPaintRGBA32F 在16字节预乘缓冲上结合纯色展开、轴对齐图像定点采样与渐变采样完成无分支合成
+// 入参: node 图元, outline 描边标志, paint 画刷, mode 混合模式, mask 可选单精度软蒙版, pixels 输出预乘缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) drawPaintRGBA32F(node pdfCompositeNode, outline bool, paint pdfgo.Paint, mode pdfgo.Name, mask []float32, pixels []codecpdf.RGBA32F, space *pdfgo.ColorSpace) error {
+	var coverage image.Image
+	var covRect image.Rectangle
+	var err error
+	fullRect, fullCov := c.axisAlignedFullCoverage(node, outline)
+	if fullCov {
+		if fullRect.Empty() {
+			return nil
+		}
+		covRect = fullRect
+	} else {
+		coverage, covRect, err = c.coverageRect(node, outline)
+		if err != nil || coverage == nil {
+			return err
+		}
+		defer c.releaseCoverage(coverage)
+	}
+	style, _, _ := node.stylePtr()
+	step := 25.4 / c.importer.rasterDPI
+	solid := paint.Axial == nil && paint.Radial == nil && paint.Function == nil && paint.Tiling == nil && paint.Mesh == nil && paint.Shading == nil
+	uniform := node.image == nil && solid
+	var shading []pdfShadingPixel
+	if paint.Mesh != nil && (node.image == nil || node.image.Image.ImageMask) {
+		shading, err = c.mesh(paint.Mesh, space, style.ColorConversion)
+		if err != nil {
+			return err
+		}
+	} else if (paint.Axial != nil || paint.Radial != nil || paint.Function != nil) && (node.image == nil || node.image.Image.ImageMask) {
+		shading, err = c.gradient(paint, space, &node, outline)
+		if err != nil {
+			return err
+		}
+	}
+	var sampler *pdfCompositeColorSampler
+	var samplerVal pdfCompositeColorSampler
+	if g := paint.Axial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
+		samplerVal = pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, scratch: c.scratch}
+		sampler = &samplerVal
+	}
+	if g := paint.Radial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
+		samplerVal = pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, scratch: c.scratch}
+		sampler = &samplerVal
+	}
+	region := covRect
+	var uniformPoint pdfgo.Point
+	if sampler != nil && node.image == nil && !region.Empty() && c.inverse[1] == 0 && c.inverse[2] == 0 {
+		first := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(region.Min.Y)+.5)*step})
+		last := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Max.X)-.5)*step, Y: c.box.Y + (float64(region.Max.Y)-.5)*step})
+		if sampler.constant(first, last) {
+			uniform, uniformPoint = true, first
+		}
+	}
+	c.expandDirty(region)
+	graySpace := space.Model == "DeviceGray" && !space.Calibrated()
+	modeCode := codecpdf.ParseBlendMode32(mode)
+	covW := covRect.Dx()
+	if uniform {
+		var uVals [4]float64
+		if sampler != nil {
+			uVals, _, err = sampler.color(uniformPoint)
+		} else {
+			uVals, _, err = codecpdf.CompositeColor(paint, pdfgo.Point{}, space, style.RenderingIntent, style.ColorConversion)
+		}
+		if err != nil {
+			return err
+		}
+		sr, sg, sb := float32(uVals[0]), float32(uVals[1]), float32(uVals[2])
+		if graySpace {
+			sg, sb = sr, sr
+		}
+		pa := float32(paint.Alpha)
+		originRecorded := c.origins == nil
+		spanLen := region.Dx()
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			if y&15 == 0 {
+				if err := c.importer.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			rowStart := y*c.width + region.Min.X
+			var maskRow []float32
+			if mask != nil {
+				maskRow = mask[rowStart : rowStart+spanLen]
+			}
+			var covRow []byte
+			if !fullCov {
+				covRow = codecpdf.CoverageRow(coverage, y-covRect.Min.Y, 0, covW)
+			}
+			if fullCov || covRow != nil {
+				touched, spanErr := codecpdf.CompositeOverRGBA32FSpan(pixels[rowStart:rowStart+spanLen], covRow, maskRow, sr, sg, sb, pa, space, mode, modeCode)
+				if spanErr != nil {
+					return spanErr
+				}
+				if touched && !originRecorded {
+					c.recordNodeOrigin(node)
+					originRecorded = true
+				}
+				continue
+			}
+			cy := y - covRect.Min.Y
+			rowBase := y * c.width
+			for x := region.Min.X; x < region.Max.X; x++ {
+				a := baseimage.AlphaAt(coverage, x-covRect.Min.X, cy)
+				if a == 0 {
+					continue
+				}
+				sa := float32(a) / 65535 * pa
+				if mask != nil {
+					sa *= mask[rowBase+x]
+				}
+				if !originRecorded {
+					c.recordNodeOrigin(node)
+					originRecorded = true
+				}
+				if err := codecpdf.CompositeOverRGBA32F(&pixels[rowBase+x], sr, sg, sb, sa, space, mode, modeCode); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	var imgSampler *pdfCompositeImageSampler
+	if node.image != nil && !region.Empty() {
+		imgSampler, err = c.prepareImageSampler(node.image, space)
+		if err != nil {
+			return err
+		}
+		_, isRGBACov := coverage.(*image.RGBA)
+		if (fullCov || isRGBACov) && shading == nil && sampler == nil && !imgSampler.imageMask && (imgSampler.sameSpace || imgSampler.hasGrayLUT) && modeCode < codecpdf.BlendOther32 {
+			switch imgSampler.fastKind {
+			case pdfImageSampleRGBA8, pdfImageSampleGray8:
+				return c.drawImageFastRGBA32F(imgSampler, coverage, covRect, fullCov, step, float32(paint.Alpha), mask, pixels, space, mode, modeCode, graySpace, node)
+			case pdfImageSampleRGBA16, pdfImageSampleGray16:
+				return c.drawImage16FastRGBA32F(imgSampler, coverage, covRect, fullCov, step, float32(paint.Alpha), mask, pixels, space, mode, modeCode, graySpace, node)
+			}
+		}
+	}
+	var uniformValues [4]float64
+	uniformReady := false
+	originRecorded := c.origins == nil
+	pageDx, pageDy := c.inverse[0]*step, c.inverse[1]*step
+	for y := region.Min.Y; y < region.Max.Y; y++ {
+		if y&15 == 0 {
+			if err := c.importer.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		var row []byte
+		cy := y - covRect.Min.Y
+		if !fullCov {
+			row = codecpdf.CoverageRow(coverage, cy, 0, covW)
+		}
+		rowBase := y * c.width
+		pagePt := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
+		for x := region.Min.X; x < region.Max.X; x++ {
+			curPt := pagePt
+			pagePt.X += pageDx
+			pagePt.Y += pageDy
+			var shape float32
+			if fullCov {
+				shape = 1
+			} else if row != nil {
+				aByte := row[4*(x-covRect.Min.X)+3]
+				if aByte == 0 {
+					continue
+				}
+				shape = codecpdf.Inv255LUT32[aByte]
+			} else {
+				a := baseimage.AlphaAt(coverage, x-covRect.Min.X, cy)
+				if a == 0 {
+					continue
+				}
+				shape = float32(a) / 65535
+			}
+			index := rowBase + x
+			opacity := float32(paint.Alpha)
+			if mask != nil {
+				opacity *= mask[index]
+			}
+			var sr, sg, sb float32
+			if shading != nil {
+				sv := shading[index]
+				sr, sg, sb = float32(sv.Values[0]), float32(sv.Values[1]), float32(sv.Values[2])
+				if paint.Mesh == nil {
+					shape = float32(sv.Shape)
+				} else {
+					shape *= float32(sv.Shape)
+				}
+				if node.image != nil && paint.Mesh != nil {
+					_, alpha, imgErr := imgSampler.color(curPt)
+					if imgErr != nil {
+						return imgErr
+					}
+					opacity *= float32(alpha)
+				}
+			} else if uniform {
+				if !uniformReady {
+					if sampler != nil {
+						uniformValues, _, err = sampler.color(uniformPoint)
+					} else {
+						uniformValues, _, err = codecpdf.CompositeColor(paint, pdfgo.Point{}, space, style.RenderingIntent, style.ColorConversion)
+					}
+					if err != nil {
+						return err
+					}
+					uniformReady = true
+				}
+				sr, sg, sb = float32(uniformValues[0]), float32(uniformValues[1]), float32(uniformValues[2])
+			} else if node.image != nil {
+				vals, alpha, imgErr := imgSampler.color(curPt)
+				if imgErr != nil {
+					return imgErr
+				}
+				if sampler != nil {
+					var visible bool
+					vals, visible, err = sampler.color(curPt)
+					if err != nil {
+						return err
+					}
+					if !visible {
+						alpha = 0
+					}
+				}
+				sr, sg, sb = float32(vals[0]), float32(vals[1]), float32(vals[2])
+				opacity *= float32(alpha)
+			} else {
+				var vals [4]float64
+				var visible bool
+				if sampler != nil {
+					vals, visible, err = sampler.color(curPt)
+				} else {
+					vals, visible, err = codecpdf.CompositeColor(paint, curPt, space, style.RenderingIntent, style.ColorConversion)
+				}
+				if err != nil {
+					return err
+				}
+				if !visible {
+					shape = 0
+				}
+				sr, sg, sb = float32(vals[0]), float32(vals[1]), float32(vals[2])
+			}
+			if graySpace {
+				sg, sb = sr, sr
+			}
+			if !originRecorded && shape != 0 {
+				c.recordNodeOrigin(node)
+				originRecorded = true
+			}
+			if sa := shape * opacity; sa > 0 {
+				if err := codecpdf.CompositeOverRGBA32F(&pixels[index], sr, sg, sb, sa, space, mode, modeCode); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// drawGroupRGBA32F 在16字节预乘缓冲上零拷贝直接合成紧致隔离透明组，彻底消除subPixels与双拷贝
+// 入参: node 透明组节点, pixels 父预乘像素, parent 父混合空间
+// 返回: error 颜色或合成错误
+func (c *pdfCompositor) drawGroupRGBA32F(node pdfCompositeNode, pixels []codecpdf.RGBA32F, parent *pdfgo.ColorSpace) error {
+	g := node.group
+	b, err := c.groupBounds(node)
+	if err != nil {
+		return err
+	}
+	if b.W <= 0 || b.H <= 0 || b.X >= c.box.X+c.box.W || b.Y >= c.box.Y+c.box.H || b.X+b.W <= c.box.X || b.Y+b.H <= c.box.Y {
+		return nil
+	}
+	region := c.pixelBounds(b)
+	if region.Empty() {
+		return nil
+	}
+	space := g.ColorSpace
+	if space == nil {
+		space = parent
+	}
+	if g.Alpha == 1 && g.SoftMask == nil && codecpdf.NormalBlend(g.BlendMode) && (!g.Isolated || compositeNodesDirectOver(node.children)) {
+		return c.drawRGBA32F(node.children, pixels, space)
+	}
+	groupOpacity := float32(g.Alpha)
+	if groupOpacity <= 0 {
+		return nil
+	}
+	subW, subH := region.Dx(), region.Dy()
+	fullTile := subW == c.width && subH == c.height
+	sub := c.initSubCompositor(region, fullTile)
+	maskData, maskStride, maskOff, constVal, isConst, mErr := c.resolveGroupMask32(g.SoftMask, parent, &sub, region, fullTile)
+	if mErr != nil {
+		if fullTile {
+			c.clipMasks = sub.clipMasks
+			sub.releaseSoftMasks()
+		} else {
+			sub.releaseMasks()
+		}
+		return mErr
+	}
+	if isConst {
+		if constVal <= 0 {
+			if fullTile {
+				c.clipMasks = sub.clipMasks
+				sub.releaseSoftMasks()
+			} else {
+				sub.releaseMasks()
+			}
+			return nil
+		}
+		if constVal < 1 {
+			groupOpacity *= constVal
+		}
+		maskData = nil
+	}
+	result := c.acquireRGBA32F(subW * subH)
+	defer c.releaseRGBA32F(result)
+	clear(result)
+	err = sub.drawRGBA32F(node.children, result, space)
+	if fullTile {
+		c.clipMasks = sub.clipMasks
+	}
+	if err != nil {
+		if fullTile {
+			sub.releaseSoftMasks()
+		} else {
+			sub.releaseMasks()
+		}
+		return err
+	}
+	if !sub.dirty.Empty() {
+		err = codecpdf.CompositeGroupRegionRGBA32F(c.importer.ctx, pixels, c.width, region.Min, result, subW, sub.dirty, space, groupOpacity, maskData, maskStride, maskOff, g.BlendMode)
+		if err == nil {
+			c.expandDirty(sub.dirty.Add(region.Min))
+		}
+	}
+	if fullTile {
+		sub.releaseSoftMasks()
+	} else {
+		sub.releaseMasks()
+	}
+	return err
+}
+
+// drawImageFastRGBA32F 在16字节预乘缓冲上以轴对齐行外提与32.32定点步进完成8位图像零除法合成
+// 入参: imgSampler 就绪图像采样器, coverage 可选覆盖图像, covRect 覆盖范围, fullCov 是否满覆盖, step 像素毫米步长, pa 画刷不透明度, mask 可选单精度软蒙版, pixels 目标预乘缓冲, space 混合空间, mode 混合模式名, modeCode 预映射枚举, graySpace 是否灰度空间, node 所属图像节点
 // 返回: error 混合或取消错误
-func (c *pdfCompositor) drawImageFast32(imgSampler *pdfCompositeImageSampler, coverage image.Image, covRect image.Rectangle, fullCov bool, step float64, pa float32, mask []float32, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace, mode pdfgo.Name, modeCode codecpdf.BlendMode32, graySpace, useImageShape bool, recordOrigin func()) error {
+func (c *pdfCompositor) drawImageFastRGBA32F(imgSampler *pdfCompositeImageSampler, coverage image.Image, covRect image.Rectangle, fullCov bool, step float64, pa float32, mask []float32, pixels []codecpdf.RGBA32F, space *pdfgo.ColorSpace, mode pdfgo.Name, modeCode codecpdf.BlendMode32, graySpace bool, node pdfCompositeNode) error {
 	region := covRect
 	n := region.Dx()
-	if n <= 0 || region.Dy() <= 0 {
+	if n <= 0 || region.Dy() <= 0 || pa <= 0 {
 		return nil
 	}
 	dx, dy := imgSampler.dx, imgSampler.dy
@@ -2073,6 +3043,7 @@ func (c *pdfCompositor) drawImageFast32(imgSampler *pdfCompositeImageSampler, co
 	interp := imgSampler.interpolate
 	normal := modeCode == codecpdf.BlendNormal32
 	hasMask := mask != nil
+	axisAligned := dpy == 0
 	marginX := max(1e-9, fdx*1e-12)
 	marginY := max(1e-9, fdy*1e-12)
 	var loX, hiX, loY, hiY float64
@@ -2085,42 +3056,23 @@ func (c *pdfCompositor) drawImageFast32(imgSampler *pdfCompositeImageSampler, co
 		loX, hiX = marginX, fdx-marginX
 		loY, hiY = marginY, fdy-marginY
 	}
-	blendPixel := func(tp *codecpdf.CompositePixel32, sr, sg, sb, shape, opacity float32, opaqueFull bool) {
-		if opaqueFull && normal {
-			*tp = codecpdf.CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+	blend16 := func(tp *codecpdf.RGBA32F, sr, sg, sb, sa float32) {
+		if sa <= 0 {
 			return
 		}
-		sa := shape * opacity
 		if normal {
-			if sa > 0 {
-				da := tp.Alpha
-				if da <= 0 || sa >= 1 {
-					tp.R, tp.G, tp.B = sr, sg, sb
-					tp.Alpha = min(sa, 1)
-				} else {
-					invA := 1 - sa
-					outA := sa + da*invA
-					invOut := 1 / outA
-					wB := da * invA * invOut
-					wS := sa * invOut
-					tp.R = tp.R*wB + sr*wS
-					tp.G = tp.G*wB + sg*wS
-					tp.B = tp.B*wB + sb*wS
-					tp.Alpha = outA
-				}
-				tp.Effect = sa + tp.Effect*(1-sa)
+			if sa >= 1 {
+				*tp = codecpdf.RGBA32F{R: sr, G: sg, B: sb, A: 1}
+				return
 			}
-			tp.Shape = shape + tp.Shape*(1-shape)
-			if tp.Effect > tp.Shape {
-				tp.Effect = tp.Shape
-			}
+			invA := 1 - sa
+			tp.R = sr*sa + tp.R*invA
+			tp.G = sg*sa + tp.G*invA
+			tp.B = sb*sa + tp.B*invA
+			tp.A = sa + tp.A*invA
 			return
 		}
-		_ = codecpdf.CompositeOver32WithMode(tp, sr, sg, sb, sa, space, mode, modeCode)
-		tp.Shape = shape + tp.Shape*(1-shape)
-		if tp.Effect > tp.Shape {
-			tp.Effect = tp.Shape
-		}
+		_ = codecpdf.CompositeOverRGBA32F(tp, sr, sg, sb, sa, space, mode, modeCode)
 	}
 	sampleClamp := func(px, py float64) (float32, float32, float32, bool) {
 		if px < 0 || px > fdx || py < 0 || py > fdy {
@@ -2196,295 +3148,460 @@ func (c *pdfCompositor) drawImageFast32(imgSampler *pdfCompositeImageSampler, co
 		}
 		runClamp := func(start, end int) {
 			for i := start; i < end; i++ {
-				curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
 				var shape float32
-				var fullA bool
 				if fullCov {
-					shape, fullA = 1, true
+					shape = 1
 				} else {
 					aByte := covRow[4*i+3]
 					if aByte == 0 {
 						continue
 					}
 					shape = codecpdf.Inv255LUT32[aByte]
-					fullA = aByte == 255
 				}
-				sr, sg, sb, inBounds := sampleClamp(curX, curY)
+				sr, sg, sb, inBounds := sampleClamp(px0+float64(i)*dpx, py0+float64(i)*dpy)
 				if !inBounds {
-					if useImageShape {
-						continue
-					}
-					if !originRecorded {
-						recordOrigin()
-						originRecorded = true
-					}
-					tp := &dstRow[i]
-					tp.Shape = shape + tp.Shape*(1-shape)
-					if tp.Effect > tp.Shape {
-						tp.Effect = tp.Shape
-					}
 					continue
 				}
 				if !originRecorded {
-					recordOrigin()
+					c.recordNodeOrigin(node)
 					originRecorded = true
 				}
-				op := pa
+				sa := shape * pa
 				if hasMask {
-					op *= maskRow[i]
+					sa *= maskRow[i]
 				}
-				blendPixel(&dstRow[i], sr, sg, sb, shape, op, fullA && op >= 1)
+				blend16(&dstRow[i], sr, sg, sb, sa)
 			}
 		}
 		if innerL > 0 {
 			runClamp(0, innerL)
 		}
 		if innerL < innerR {
-			if !interp {
-				if isRGBA {
-					if fullCov && !hasMask && pa >= 1 && normal {
-						if !originRecorded {
-							recordOrigin()
-							originRecorded = true
-						}
-						if graySpace {
-							for i := innerL; i < innerR; i++ {
-								curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-								off := int(curY)*fastStride + int(curX)*4
-								sr := codecpdf.Inv255LUT32[fastPix[off]]
-								dstRow[i] = codecpdf.CompositePixel32{R: sr, G: sr, B: sr, Alpha: 1, Effect: 1, Shape: 1}
+			span := innerR - innerL
+			if axisAligned {
+				if !interp {
+					sy := int(py0)
+					rowPix := fastPix[sy*fastStride:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx, dpx, span, dx-1)
+					if isRGBA {
+						if fullCov && !hasMask && normal {
+							if !originRecorded {
+								c.recordNodeOrigin(node)
+								originRecorded = true
+							}
+							if pa >= 1 {
+								if useFixed && !graySpace {
+									for i := innerL; i < innerR; i++ {
+										off := int(fx>>pdfImgFracBits) * 4
+										fx += dfx
+										dstRow[i] = codecpdf.RGBA32F{R: codecpdf.Inv255LUT32[rowPix[off]], G: codecpdf.Inv255LUT32[rowPix[off+1]], B: codecpdf.Inv255LUT32[rowPix[off+2]], A: 1}
+									}
+								} else if useFixed {
+									for i := innerL; i < innerR; i++ {
+										sr := codecpdf.Inv255LUT32[rowPix[int(fx>>pdfImgFracBits)*4]]
+										fx += dfx
+										dstRow[i] = codecpdf.RGBA32F{R: sr, G: sr, B: sr, A: 1}
+									}
+								} else {
+									curX := px0 + float64(innerL)*dpx
+									for i := innerL; i < innerR; i++ {
+										off := int(curX) * 4
+										curX += dpx
+										sr := codecpdf.Inv255LUT32[rowPix[off]]
+										sg, sb := sr, sr
+										if !graySpace {
+											sg, sb = codecpdf.Inv255LUT32[rowPix[off+1]], codecpdf.Inv255LUT32[rowPix[off+2]]
+										}
+										dstRow[i] = codecpdf.RGBA32F{R: sr, G: sg, B: sb, A: 1}
+									}
+								}
+							} else {
+								invPa := 1 - pa
+								if useFixed && !graySpace {
+									for i := innerL; i < innerR; i++ {
+										off := int(fx>>pdfImgFracBits) * 4
+										fx += dfx
+										d := &dstRow[i]
+										d.R = codecpdf.Inv255LUT32[rowPix[off]]*pa + d.R*invPa
+										d.G = codecpdf.Inv255LUT32[rowPix[off+1]]*pa + d.G*invPa
+										d.B = codecpdf.Inv255LUT32[rowPix[off+2]]*pa + d.B*invPa
+										d.A = pa + d.A*invPa
+									}
+								} else {
+									curX := px0 + float64(innerL)*dpx
+									for i := innerL; i < innerR; i++ {
+										off := int(curX) * 4
+										curX += dpx
+										sr := codecpdf.Inv255LUT32[rowPix[off]]
+										sg, sb := sr, sr
+										if !graySpace {
+											sg, sb = codecpdf.Inv255LUT32[rowPix[off+1]], codecpdf.Inv255LUT32[rowPix[off+2]]
+										}
+										d := &dstRow[i]
+										d.R, d.G, d.B, d.A = sr*pa+d.R*invPa, sg*pa+d.G*invPa, sb*pa+d.B*invPa, pa+d.A*invPa
+									}
+								}
 							}
 						} else {
+							curX := px0 + float64(innerL)*dpx
 							for i := innerL; i < innerR; i++ {
-								curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-								off := int(curY)*fastStride + int(curX)*4
-								dstRow[i] = codecpdf.CompositePixel32{R: codecpdf.Inv255LUT32[fastPix[off]], G: codecpdf.Inv255LUT32[fastPix[off+1]], B: codecpdf.Inv255LUT32[fastPix[off+2]], Alpha: 1, Effect: 1, Shape: 1}
+								var off int
+								if useFixed {
+									off = int(fx>>pdfImgFracBits) * 4
+									fx += dfx
+								} else {
+									off = int(curX) * 4
+									curX += dpx
+								}
+								var shape float32
+								if fullCov {
+									shape = 1
+								} else {
+									aByte := covRow[4*i+3]
+									if aByte == 0 {
+										continue
+									}
+									shape = codecpdf.Inv255LUT32[aByte]
+								}
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								sr := codecpdf.Inv255LUT32[rowPix[off]]
+								sg, sb := sr, sr
+								if !graySpace {
+									sg, sb = codecpdf.Inv255LUT32[rowPix[off+1]], codecpdf.Inv255LUT32[rowPix[off+2]]
+								}
+								sa := shape * pa
+								if hasMask {
+									sa *= maskRow[i]
+								}
+								blend16(&dstRow[i], sr, sg, sb, sa)
+							}
+						}
+					} else if imgSampler.hasGrayLUT {
+						lut := imgSampler.grayLUT
+						if fullCov && !hasMask && pa >= 1 && normal {
+							if !originRecorded {
+								c.recordNodeOrigin(node)
+								originRecorded = true
+							}
+							if useFixed {
+								for i := innerL; i < innerR; i++ {
+									c3 := lut[rowPix[int(fx>>pdfImgFracBits)]]
+									fx += dfx
+									dstRow[i] = codecpdf.RGBA32F{R: c3[0], G: c3[1], B: c3[2], A: 1}
+								}
+							} else {
+								curX := px0 + float64(innerL)*dpx
+								for i := innerL; i < innerR; i++ {
+									c3 := lut[rowPix[int(curX)]]
+									curX += dpx
+									dstRow[i] = codecpdf.RGBA32F{R: c3[0], G: c3[1], B: c3[2], A: 1}
+								}
+							}
+						} else {
+							curX := px0 + float64(innerL)*dpx
+							for i := innerL; i < innerR; i++ {
+								var sx int
+								if useFixed {
+									sx = int(fx >> pdfImgFracBits)
+									fx += dfx
+								} else {
+									sx = int(curX)
+									curX += dpx
+								}
+								var shape float32
+								if fullCov {
+									shape = 1
+								} else {
+									aByte := covRow[4*i+3]
+									if aByte == 0 {
+										continue
+									}
+									shape = codecpdf.Inv255LUT32[aByte]
+								}
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								c3 := lut[rowPix[sx]]
+								sa := shape * pa
+								if hasMask {
+									sa *= maskRow[i]
+								}
+								blend16(&dstRow[i], c3[0], c3[1], c3[2], sa)
 							}
 						}
 					} else {
-						for i := innerL; i < innerR; i++ {
-							curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-							var shape float32
-							var fullA bool
-							if fullCov {
-								shape, fullA = 1, true
-							} else {
-								aByte := covRow[4*i+3]
-								if aByte == 0 {
-									continue
-								}
-								shape = codecpdf.Inv255LUT32[aByte]
-								fullA = aByte == 255
-							}
+						if fullCov && !hasMask && pa >= 1 && normal {
 							if !originRecorded {
-								recordOrigin()
+								c.recordNodeOrigin(node)
 								originRecorded = true
 							}
-							off := int(curY)*fastStride + int(curX)*4
-							sr := codecpdf.Inv255LUT32[fastPix[off]]
-							sg := codecpdf.Inv255LUT32[fastPix[off+1]]
-							sb := codecpdf.Inv255LUT32[fastPix[off+2]]
-							if graySpace {
-								sg, sb = sr, sr
-							}
-							op := pa
-							if hasMask {
-								op *= maskRow[i]
-							}
-							blendPixel(&dstRow[i], sr, sg, sb, shape, op, fullA && op >= 1)
-						}
-					}
-				} else if imgSampler.hasGrayLUT {
-					lut := &imgSampler.grayLUT
-					if fullCov && !hasMask && pa >= 1 && normal {
-						if !originRecorded {
-							recordOrigin()
-							originRecorded = true
-						}
-						for i := innerL; i < innerR; i++ {
-							curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-							c3 := lut[fastPix[int(curY)*fastStride+int(curX)]]
-							dstRow[i] = codecpdf.CompositePixel32{R: c3[0], G: c3[1], B: c3[2], Alpha: 1, Effect: 1, Shape: 1}
-						}
-					} else {
-						for i := innerL; i < innerR; i++ {
-							curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-							var shape float32
-							var fullA bool
-							if fullCov {
-								shape, fullA = 1, true
-							} else {
-								aByte := covRow[4*i+3]
-								if aByte == 0 {
-									continue
+							if useFixed {
+								for i := innerL; i < innerR; i++ {
+									sr := codecpdf.Inv255LUT32[rowPix[int(fx>>pdfImgFracBits)]]
+									fx += dfx
+									dstRow[i] = codecpdf.RGBA32F{R: sr, G: sr, B: sr, A: 1}
 								}
-								shape = codecpdf.Inv255LUT32[aByte]
-								fullA = aByte == 255
+							} else {
+								curX := px0 + float64(innerL)*dpx
+								for i := innerL; i < innerR; i++ {
+									sr := codecpdf.Inv255LUT32[rowPix[int(curX)]]
+									curX += dpx
+									dstRow[i] = codecpdf.RGBA32F{R: sr, G: sr, B: sr, A: 1}
+								}
 							}
-							if !originRecorded {
-								recordOrigin()
-								originRecorded = true
+						} else {
+							curX := px0 + float64(innerL)*dpx
+							for i := innerL; i < innerR; i++ {
+								var sx int
+								if useFixed {
+									sx = int(fx >> pdfImgFracBits)
+									fx += dfx
+								} else {
+									sx = int(curX)
+									curX += dpx
+								}
+								var shape float32
+								if fullCov {
+									shape = 1
+								} else {
+									aByte := covRow[4*i+3]
+									if aByte == 0 {
+										continue
+									}
+									shape = codecpdf.Inv255LUT32[aByte]
+								}
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								sr := codecpdf.Inv255LUT32[rowPix[sx]]
+								sa := shape * pa
+								if hasMask {
+									sa *= maskRow[i]
+								}
+								blend16(&dstRow[i], sr, sr, sr, sa)
 							}
-							c3 := lut[fastPix[int(curY)*fastStride+int(curX)]]
-							op := pa
-							if hasMask {
-								op *= maskRow[i]
-							}
-							blendPixel(&dstRow[i], c3[0], c3[1], c3[2], shape, op, fullA && op >= 1)
 						}
 					}
 				} else {
-					if fullCov && !hasMask && pa >= 1 && normal {
-						if !originRecorded {
-							recordOrigin()
-							originRecorded = true
-						}
-						for i := innerL; i < innerR; i++ {
-							curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-							sr := codecpdf.Inv255LUT32[fastPix[int(curY)*fastStride+int(curX)]]
-							dstRow[i] = codecpdf.CompositePixel32{R: sr, G: sr, B: sr, Alpha: 1, Effect: 1, Shape: 1}
+					ty := py0 - 0.5
+					iy := int(ty)
+					wy := float32(ty - float64(iy))
+					omy := 1 - wy
+					row0 := fastPix[iy*fastStride:]
+					row1 := fastPix[(iy+1)*fastStride:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx-0.5, dpx, span, dx-2)
+					if isRGBA {
+						if fullCov && !hasMask && pa >= 1 && normal {
+							if !originRecorded {
+								c.recordNodeOrigin(node)
+								originRecorded = true
+							}
+							if useFixed && !graySpace {
+								for i := innerL; i < innerR; i++ {
+									o := int(fx>>pdfImgFracBits) * 4
+									wx := float32(uint32(fx)) * pdfImgInvFracF32
+									fx += dfx
+									omx := 1 - wx
+									w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+									sr := codecpdf.Inv255LUT32[row0[o]]*w00 + codecpdf.Inv255LUT32[row0[o+4]]*w10 + codecpdf.Inv255LUT32[row1[o]]*w01 + codecpdf.Inv255LUT32[row1[o+4]]*w11
+									sg := codecpdf.Inv255LUT32[row0[o+1]]*w00 + codecpdf.Inv255LUT32[row0[o+5]]*w10 + codecpdf.Inv255LUT32[row1[o+1]]*w01 + codecpdf.Inv255LUT32[row1[o+5]]*w11
+									sb := codecpdf.Inv255LUT32[row0[o+2]]*w00 + codecpdf.Inv255LUT32[row0[o+6]]*w10 + codecpdf.Inv255LUT32[row1[o+2]]*w01 + codecpdf.Inv255LUT32[row1[o+6]]*w11
+									dstRow[i] = codecpdf.RGBA32F{R: sr, G: sg, B: sb, A: 1}
+								}
+							} else {
+								curTX := px0 + float64(innerL)*dpx - 0.5
+								for i := innerL; i < innerR; i++ {
+									ix := int(curTX)
+									wx := float32(curTX - float64(ix))
+									curTX += dpx
+									omx := 1 - wx
+									w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+									o := ix * 4
+									sr := codecpdf.Inv255LUT32[row0[o]]*w00 + codecpdf.Inv255LUT32[row0[o+4]]*w10 + codecpdf.Inv255LUT32[row1[o]]*w01 + codecpdf.Inv255LUT32[row1[o+4]]*w11
+									sg, sb := sr, sr
+									if !graySpace {
+										sg = codecpdf.Inv255LUT32[row0[o+1]]*w00 + codecpdf.Inv255LUT32[row0[o+5]]*w10 + codecpdf.Inv255LUT32[row1[o+1]]*w01 + codecpdf.Inv255LUT32[row1[o+5]]*w11
+										sb = codecpdf.Inv255LUT32[row0[o+2]]*w00 + codecpdf.Inv255LUT32[row0[o+6]]*w10 + codecpdf.Inv255LUT32[row1[o+2]]*w01 + codecpdf.Inv255LUT32[row1[o+6]]*w11
+									}
+									dstRow[i] = codecpdf.RGBA32F{R: sr, G: sg, B: sb, A: 1}
+								}
+							}
+						} else {
+							curTX := px0 + float64(innerL)*dpx - 0.5
+							for i := innerL; i < innerR; i++ {
+								var o int
+								var wx float32
+								if useFixed {
+									o = int(fx>>pdfImgFracBits) * 4
+									wx = float32(uint32(fx)) * pdfImgInvFracF32
+									fx += dfx
+								} else {
+									ix := int(curTX)
+									wx = float32(curTX - float64(ix))
+									curTX += dpx
+									o = ix * 4
+								}
+								var shape float32
+								if fullCov {
+									shape = 1
+								} else {
+									aByte := covRow[4*i+3]
+									if aByte == 0 {
+										continue
+									}
+									shape = codecpdf.Inv255LUT32[aByte]
+								}
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								omx := 1 - wx
+								w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+								sr := codecpdf.Inv255LUT32[row0[o]]*w00 + codecpdf.Inv255LUT32[row0[o+4]]*w10 + codecpdf.Inv255LUT32[row1[o]]*w01 + codecpdf.Inv255LUT32[row1[o+4]]*w11
+								sg, sb := sr, sr
+								if !graySpace {
+									sg = codecpdf.Inv255LUT32[row0[o+1]]*w00 + codecpdf.Inv255LUT32[row0[o+5]]*w10 + codecpdf.Inv255LUT32[row1[o+1]]*w01 + codecpdf.Inv255LUT32[row1[o+5]]*w11
+									sb = codecpdf.Inv255LUT32[row0[o+2]]*w00 + codecpdf.Inv255LUT32[row0[o+6]]*w10 + codecpdf.Inv255LUT32[row1[o+2]]*w01 + codecpdf.Inv255LUT32[row1[o+6]]*w11
+								}
+								sa := shape * pa
+								if hasMask {
+									sa *= maskRow[i]
+								}
+								blend16(&dstRow[i], sr, sg, sb, sa)
+							}
 						}
 					} else {
+						curTX := px0 + float64(innerL)*dpx - 0.5
 						for i := innerL; i < innerR; i++ {
-							curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
+							var ix int
+							var wx float32
+							if useFixed {
+								ix = int(fx >> pdfImgFracBits)
+								wx = float32(uint32(fx)) * pdfImgInvFracF32
+								fx += dfx
+							} else {
+								ix = int(curTX)
+								wx = float32(curTX - float64(ix))
+								curTX += dpx
+							}
 							var shape float32
-							var fullA bool
 							if fullCov {
-								shape, fullA = 1, true
+								shape = 1
 							} else {
 								aByte := covRow[4*i+3]
 								if aByte == 0 {
 									continue
 								}
 								shape = codecpdf.Inv255LUT32[aByte]
-								fullA = aByte == 255
 							}
 							if !originRecorded {
-								recordOrigin()
+								c.recordNodeOrigin(node)
 								originRecorded = true
 							}
-							sr := codecpdf.Inv255LUT32[fastPix[int(curY)*fastStride+int(curX)]]
-							op := pa
+							omx := 1 - wx
+							w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+							sr := codecpdf.Inv255LUT32[row0[ix]]*w00 + codecpdf.Inv255LUT32[row0[ix+1]]*w10 + codecpdf.Inv255LUT32[row1[ix]]*w01 + codecpdf.Inv255LUT32[row1[ix+1]]*w11
+							sa := shape * pa
 							if hasMask {
-								op *= maskRow[i]
+								sa *= maskRow[i]
 							}
-							blendPixel(&dstRow[i], sr, sr, sr, shape, op, fullA && op >= 1)
+							blend16(&dstRow[i], sr, sr, sr, sa)
 						}
 					}
 				}
-			} else if isRGBA {
-				if fullCov && !hasMask && pa >= 1 && normal {
+			} else if !interp {
+				curX, curY := px0+float64(innerL)*dpx, py0+float64(innerL)*dpy
+				for i := innerL; i < innerR; i++ {
+					sx, sy := int(curX), int(curY)
+					curX += dpx
+					curY += dpy
+					var shape float32
+					if fullCov {
+						shape = 1
+					} else {
+						aByte := covRow[4*i+3]
+						if aByte == 0 {
+							continue
+						}
+						shape = codecpdf.Inv255LUT32[aByte]
+					}
 					if !originRecorded {
-						recordOrigin()
+						c.recordNodeOrigin(node)
 						originRecorded = true
 					}
-					for i := innerL; i < innerR; i++ {
-						curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-						tx, ty := curX-0.5, curY-0.5
-						ix, iy := int(tx), int(ty)
-						wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
-						omx, omy := 1-wx, 1-wy
-						w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
-						o0 := iy*fastStride + ix*4
-						o1 := o0 + fastStride
-						sr := codecpdf.Inv255LUT32[fastPix[o0]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+4]]*w10 + codecpdf.Inv255LUT32[fastPix[o1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+4]]*w11
-						sg := codecpdf.Inv255LUT32[fastPix[o0+1]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+5]]*w10 + codecpdf.Inv255LUT32[fastPix[o1+1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+5]]*w11
-						sb := codecpdf.Inv255LUT32[fastPix[o0+2]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+6]]*w10 + codecpdf.Inv255LUT32[fastPix[o1+2]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+6]]*w11
+					var sr, sg, sb float32
+					if isRGBA {
+						off := sy*fastStride + sx*4
+						sr = codecpdf.Inv255LUT32[fastPix[off]]
 						if graySpace {
 							sg, sb = sr, sr
-						}
-						dstRow[i] = codecpdf.CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
-					}
-				} else {
-					for i := innerL; i < innerR; i++ {
-						curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-						var shape float32
-						var fullA bool
-						if fullCov {
-							shape, fullA = 1, true
 						} else {
-							aByte := covRow[4*i+3]
-							if aByte == 0 {
-								continue
-							}
-							shape = codecpdf.Inv255LUT32[aByte]
-							fullA = aByte == 255
+							sg, sb = codecpdf.Inv255LUT32[fastPix[off+1]], codecpdf.Inv255LUT32[fastPix[off+2]]
 						}
-						if !originRecorded {
-							recordOrigin()
-							originRecorded = true
-						}
-						tx, ty := curX-0.5, curY-0.5
-						ix, iy := int(tx), int(ty)
-						wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
-						omx, omy := 1-wx, 1-wy
-						w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
-						o0 := iy*fastStride + ix*4
-						o1 := o0 + fastStride
-						sr := codecpdf.Inv255LUT32[fastPix[o0]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+4]]*w10 + codecpdf.Inv255LUT32[fastPix[o1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+4]]*w11
-						sg := codecpdf.Inv255LUT32[fastPix[o0+1]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+5]]*w10 + codecpdf.Inv255LUT32[fastPix[o1+1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+5]]*w11
-						sb := codecpdf.Inv255LUT32[fastPix[o0+2]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+6]]*w10 + codecpdf.Inv255LUT32[fastPix[o1+2]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+6]]*w11
-						if graySpace {
-							sg, sb = sr, sr
-						}
-						op := pa
-						if hasMask {
-							op *= maskRow[i]
-						}
-						blendPixel(&dstRow[i], sr, sg, sb, shape, op, fullA && op >= 1)
+					} else if imgSampler.hasGrayLUT {
+						c3 := imgSampler.grayLUT[fastPix[sy*fastStride+sx]]
+						sr, sg, sb = c3[0], c3[1], c3[2]
+					} else {
+						sr = codecpdf.Inv255LUT32[fastPix[sy*fastStride+sx]]
+						sg, sb = sr, sr
 					}
+					sa := shape * pa
+					if hasMask {
+						sa *= maskRow[i]
+					}
+					blend16(&dstRow[i], sr, sg, sb, sa)
 				}
 			} else {
-				if fullCov && !hasMask && pa >= 1 && normal {
+				curX, curY := px0+float64(innerL)*dpx, py0+float64(innerL)*dpy
+				for i := innerL; i < innerR; i++ {
+					tx, ty := curX-0.5, curY-0.5
+					curX += dpx
+					curY += dpy
+					var shape float32
+					if fullCov {
+						shape = 1
+					} else {
+						aByte := covRow[4*i+3]
+						if aByte == 0 {
+							continue
+						}
+						shape = codecpdf.Inv255LUT32[aByte]
+					}
 					if !originRecorded {
-						recordOrigin()
+						c.recordNodeOrigin(node)
 						originRecorded = true
 					}
-					for i := innerL; i < innerR; i++ {
-						curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-						tx, ty := curX-0.5, curY-0.5
-						ix, iy := int(tx), int(ty)
-						wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
-						omx, omy := 1-wx, 1-wy
-						w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
-						o0 := iy*fastStride + ix
+					ix, iy := int(tx), int(ty)
+					wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
+					omx, omy := 1-wx, 1-wy
+					w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+					var sr, sg, sb float32
+					if isRGBA {
+						o0 := iy*fastStride + ix*4
 						o1 := o0 + fastStride
-						sr := codecpdf.Inv255LUT32[fastPix[o0]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+1]]*w10 + codecpdf.Inv255LUT32[fastPix[o1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+1]]*w11
-						dstRow[i] = codecpdf.CompositePixel32{R: sr, G: sr, B: sr, Alpha: 1, Effect: 1, Shape: 1}
-					}
-				} else {
-					for i := innerL; i < innerR; i++ {
-						curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-						var shape float32
-						var fullA bool
-						if fullCov {
-							shape, fullA = 1, true
+						sr = codecpdf.Inv255LUT32[fastPix[o0]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+4]]*w10 + codecpdf.Inv255LUT32[fastPix[o1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+4]]*w11
+						if graySpace {
+							sg, sb = sr, sr
 						} else {
-							aByte := covRow[4*i+3]
-							if aByte == 0 {
-								continue
-							}
-							shape = codecpdf.Inv255LUT32[aByte]
-							fullA = aByte == 255
+							sg = codecpdf.Inv255LUT32[fastPix[o0+1]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+5]]*w10 + codecpdf.Inv255LUT32[fastPix[o1+1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+5]]*w11
+							sb = codecpdf.Inv255LUT32[fastPix[o0+2]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+6]]*w10 + codecpdf.Inv255LUT32[fastPix[o1+2]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+6]]*w11
 						}
-						if !originRecorded {
-							recordOrigin()
-							originRecorded = true
-						}
-						tx, ty := curX-0.5, curY-0.5
-						ix, iy := int(tx), int(ty)
-						wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
-						omx, omy := 1-wx, 1-wy
-						w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+					} else {
 						o0 := iy*fastStride + ix
 						o1 := o0 + fastStride
-						sr := codecpdf.Inv255LUT32[fastPix[o0]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+1]]*w10 + codecpdf.Inv255LUT32[fastPix[o1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+1]]*w11
-						op := pa
-						if hasMask {
-							op *= maskRow[i]
-						}
-						blendPixel(&dstRow[i], sr, sr, sr, shape, op, fullA && op >= 1)
+						sr = codecpdf.Inv255LUT32[fastPix[o0]]*w00 + codecpdf.Inv255LUT32[fastPix[o0+1]]*w10 + codecpdf.Inv255LUT32[fastPix[o1]]*w01 + codecpdf.Inv255LUT32[fastPix[o1+1]]*w11
+						sg, sb = sr, sr
 					}
+					sa := shape * pa
+					if hasMask {
+						sa *= maskRow[i]
+					}
+					blend16(&dstRow[i], sr, sg, sb, sa)
 				}
 			}
 		}
@@ -2495,13 +3612,13 @@ func (c *pdfCompositor) drawImageFast32(imgSampler *pdfCompositeImageSampler, co
 	return nil
 }
 
-// drawImage16Fast32 使用扫描线仿射步进与零边界分支内圈直接索引16位带透明通道ImageComponents.Pix完成单精度混合
-// 入参: imgSampler 就绪16位图像采样器, coverage 可选RGBA覆盖图像, covRect 覆盖像素范围, fullCov 是否全区域满覆盖, step 像素毫米步长, pa 画刷不透明度, mask 可选单精度软蒙版, pixels 目标缓冲, space 混合空间, mode 混合模式名, modeCode 预映射混合枚举, graySpace 是否灰度空间, useImageShape 是否图像形状语义, recordOrigin 来源记录回调
+// drawImage16FastRGBA32F 在16字节预乘缓冲上以轴对齐外提与零除法预乘插值完成16位带透明通道图像合成
+// 入参: imgSampler 就绪16位图像采样器, coverage 可选覆盖图像, covRect 覆盖范围, fullCov 是否满覆盖, step 像素毫米步长, pa 画刷不透明度, mask 可选单精度软蒙版, pixels 目标预乘缓冲, space 混合空间, mode 混合模式名, modeCode 预映射枚举, graySpace 是否灰度空间, node 所属图像节点
 // 返回: error 混合或取消错误
-func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, coverage image.Image, covRect image.Rectangle, fullCov bool, step float64, pa float32, mask []float32, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace, mode pdfgo.Name, modeCode codecpdf.BlendMode32, graySpace, useImageShape bool, recordOrigin func()) error {
+func (c *pdfCompositor) drawImage16FastRGBA32F(imgSampler *pdfCompositeImageSampler, coverage image.Image, covRect image.Rectangle, fullCov bool, step float64, pa float32, mask []float32, pixels []codecpdf.RGBA32F, space *pdfgo.ColorSpace, mode pdfgo.Name, modeCode codecpdf.BlendMode32, graySpace bool, node pdfCompositeNode) error {
 	region := covRect
 	n := region.Dx()
-	if n <= 0 || region.Dy() <= 0 {
+	if n <= 0 || region.Dy() <= 0 || pa <= 0 {
 		return nil
 	}
 	dx, dy := imgSampler.dx, imgSampler.dy
@@ -2521,6 +3638,7 @@ func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, 
 	interp := imgSampler.interpolate
 	normal := modeCode == codecpdf.BlendNormal32
 	hasMask := mask != nil
+	axisAligned := dpy == 0
 	marginX := max(1e-9, fdx*1e-12)
 	marginY := max(1e-9, fdy*1e-12)
 	var loX, hiX, loY, hiY float64
@@ -2533,68 +3651,50 @@ func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, 
 		loX, hiX = marginX, fdx-marginX
 		loY, hiY = marginY, fdy-marginY
 	}
-	blendPixel16 := func(tp *codecpdf.CompositePixel32, sr, sg, sb, imgAlpha, shape, opacity float32, fullA bool) {
-		if imgAlpha <= 0 {
-			if useImageShape {
-				return
-			}
-			if !originRecorded {
-				recordOrigin()
-				originRecorded = true
-			}
-			tp.Shape = shape + tp.Shape*(1-shape)
-			if tp.Effect > tp.Shape {
-				tp.Effect = tp.Shape
-			}
+	blendPremul16 := func(tp *codecpdf.RGBA32F, pr, pg, pb, imgAlpha, k float32) {
+		if imgAlpha <= 0 || k <= 0 {
 			return
-		}
-		if useImageShape {
-			shape *= imgAlpha
-			if shape == 0 {
-				return
-			}
-		} else {
-			opacity *= imgAlpha
 		}
 		if !originRecorded {
-			recordOrigin()
+			c.recordNodeOrigin(node)
 			originRecorded = true
 		}
-		if fullA && imgAlpha >= 1 && opacity >= 1 && normal {
-			*tp = codecpdf.CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
-			return
-		}
-		sa := shape * opacity
+		sa := imgAlpha * k
 		if normal {
-			if sa > 0 {
-				da := tp.Alpha
-				if da <= 0 || sa >= 1 {
-					tp.R, tp.G, tp.B = sr, sg, sb
-					tp.Alpha = min(sa, 1)
-				} else {
-					invA := 1 - sa
-					outA := sa + da*invA
-					invOut := 1 / outA
-					wB := da * invA * invOut
-					wS := sa * invOut
-					tp.R = tp.R*wB + sr*wS
-					tp.G = tp.G*wB + sg*wS
-					tp.B = tp.B*wB + sb*wS
-					tp.Alpha = outA
+			if sa >= 1 {
+				invA := 1 / imgAlpha
+				sr, sg, sb := pr*invA, pg*invA, pb*invA
+				if sr > 1 {
+					sr = 1
 				}
-				tp.Effect = sa + tp.Effect*(1-sa)
+				if sg > 1 {
+					sg = 1
+				}
+				if sb > 1 {
+					sb = 1
+				}
+				*tp = codecpdf.RGBA32F{R: sr, G: sg, B: sb, A: 1}
+				return
 			}
-			tp.Shape = shape + tp.Shape*(1-shape)
-			if tp.Effect > tp.Shape {
-				tp.Effect = tp.Shape
-			}
+			invA := 1 - sa
+			tp.R = pr*k + tp.R*invA
+			tp.G = pg*k + tp.G*invA
+			tp.B = pb*k + tp.B*invA
+			tp.A = sa + tp.A*invA
 			return
 		}
-		_ = codecpdf.CompositeOver32WithMode(tp, sr, sg, sb, sa, space, mode, modeCode)
-		tp.Shape = shape + tp.Shape*(1-shape)
-		if tp.Effect > tp.Shape {
-			tp.Effect = tp.Shape
+		invA := 1 / imgAlpha
+		sr, sg, sb := pr*invA, pg*invA, pb*invA
+		if sr > 1 {
+			sr = 1
 		}
+		if sg > 1 {
+			sg = 1
+		}
+		if sb > 1 {
+			sb = 1
+		}
+		_ = codecpdf.CompositeOverRGBA32F(tp, sr, sg, sb, sa, space, mode, modeCode)
 	}
 	sampleClamp := func(px, py float64) (float32, float32, float32, float32, bool) {
 		if px < 0 || px > fdx || py < 0 || py > fdy {
@@ -2616,17 +3716,25 @@ func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, 
 				aw01 := float32(pix16[o01+3]) * pdfInv65535F32 * w01
 				aw11 := float32(pix16[o11+3]) * pdfInv65535F32 * w11
 				alpha := aw00 + aw10 + aw01 + aw11
-				if alpha == 0 {
+				if alpha <= 0 {
 					return 0, 0, 0, 0, true
 				}
-				scale := pdfInv65535F32 / alpha
-				sr := min(max((float32(pix16[o00])*aw00+float32(pix16[o10])*aw10+float32(pix16[o01])*aw01+float32(pix16[o11])*aw11)*scale, 0), 1)
-				if graySpace {
-					return sr, sr, sr, alpha, true
+				pr := (float32(pix16[o00])*aw00 + float32(pix16[o10])*aw10 + float32(pix16[o01])*aw01 + float32(pix16[o11])*aw11) * pdfInv65535F32
+				if pr > alpha {
+					pr = alpha
 				}
-				sg := min(max((float32(pix16[o00+1])*aw00+float32(pix16[o10+1])*aw10+float32(pix16[o01+1])*aw01+float32(pix16[o11+1])*aw11)*scale, 0), 1)
-				sb := min(max((float32(pix16[o00+2])*aw00+float32(pix16[o10+2])*aw10+float32(pix16[o01+2])*aw01+float32(pix16[o11+2])*aw11)*scale, 0), 1)
-				return sr, sg, sb, alpha, true
+				if graySpace {
+					return pr, pr, pr, alpha, true
+				}
+				pg := (float32(pix16[o00+1])*aw00 + float32(pix16[o10+1])*aw10 + float32(pix16[o01+1])*aw01 + float32(pix16[o11+1])*aw11) * pdfInv65535F32
+				pb := (float32(pix16[o00+2])*aw00 + float32(pix16[o10+2])*aw10 + float32(pix16[o01+2])*aw01 + float32(pix16[o11+2])*aw11) * pdfInv65535F32
+				if pg > alpha {
+					pg = alpha
+				}
+				if pb > alpha {
+					pb = alpha
+				}
+				return pr, pg, pb, alpha, true
 			}
 			o00, o10 := (y0*dx+x0)*2, (y0*dx+x1)*2
 			o01, o11 := (y1*dx+x0)*2, (y1*dx+x1)*2
@@ -2635,11 +3743,14 @@ func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, 
 			aw01 := float32(pix16[o01+1]) * pdfInv65535F32 * w01
 			aw11 := float32(pix16[o11+1]) * pdfInv65535F32 * w11
 			alpha := aw00 + aw10 + aw01 + aw11
-			if alpha == 0 {
+			if alpha <= 0 {
 				return 0, 0, 0, 0, true
 			}
-			sr := min(max((float32(pix16[o00])*aw00+float32(pix16[o10])*aw10+float32(pix16[o01])*aw01+float32(pix16[o11])*aw11)*(pdfInv65535F32/alpha), 0), 1)
-			return sr, sr, sr, alpha, true
+			pr := (float32(pix16[o00])*aw00 + float32(pix16[o10])*aw10 + float32(pix16[o01])*aw01 + float32(pix16[o11])*aw11) * pdfInv65535F32
+			if pr > alpha {
+				pr = alpha
+			}
+			return pr, pr, pr, alpha, true
 		}
 		sx := max(0, min(dx-1, int(math.Floor(px))))
 		sy := max(0, min(dy-1, int(math.Floor(py))))
@@ -2649,21 +3760,25 @@ func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, 
 			if a16 == 0 {
 				return 0, 0, 0, 0, true
 			}
-			sr := float32(pix16[off]) * pdfInv65535F32
+			alpha := float32(a16) * pdfInv65535F32
+			scale := alpha * pdfInv65535F32
+			pr := float32(pix16[off]) * scale
 			if graySpace {
-				return sr, sr, sr, float32(a16) * pdfInv65535F32, true
+				return pr, pr, pr, alpha, true
 			}
-			return sr, float32(pix16[off+1]) * pdfInv65535F32, float32(pix16[off+2]) * pdfInv65535F32, float32(a16) * pdfInv65535F32, true
+			return pr, float32(pix16[off+1]) * scale, float32(pix16[off+2]) * scale, alpha, true
 		}
 		off := (sy*dx + sx) * 2
 		a16 := pix16[off+1]
 		if a16 == 0 {
 			return 0, 0, 0, 0, true
 		}
-		sr := float32(pix16[off]) * pdfInv65535F32
-		return sr, sr, sr, float32(a16) * pdfInv65535F32, true
+		alpha := float32(a16) * pdfInv65535F32
+		pr := float32(pix16[off]) * (alpha * pdfInv65535F32)
+		return pr, pr, pr, alpha, true
 	}
 	covW := covRect.Dx()
+	rowWords := dx * elemWords
 	for y := region.Min.Y; y < region.Max.Y; y++ {
 		if y&15 == 0 {
 			if err := c.importer.ctx.Err(); err != nil {
@@ -2692,233 +3807,182 @@ func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, 
 		}
 		runClamp := func(start, end int) {
 			for i := start; i < end; i++ {
-				curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
 				var shape float32
-				var fullA bool
 				if fullCov {
-					shape, fullA = 1, true
+					shape = 1
 				} else {
 					aByte := covRow[4*i+3]
 					if aByte == 0 {
 						continue
 					}
 					shape = codecpdf.Inv255LUT32[aByte]
-					fullA = aByte == 255
 				}
-				sr, sg, sb, imgAlpha, inBounds := sampleClamp(curX, curY)
-				if !inBounds {
-					if useImageShape {
-						continue
-					}
-					if !originRecorded {
-						recordOrigin()
-						originRecorded = true
-					}
-					tp := &dstRow[i]
-					tp.Shape = shape + tp.Shape*(1-shape)
-					if tp.Effect > tp.Shape {
-						tp.Effect = tp.Shape
-					}
+				pr, pg, pb, imgAlpha, inBounds := sampleClamp(px0+float64(i)*dpx, py0+float64(i)*dpy)
+				if !inBounds || imgAlpha <= 0 {
 					continue
 				}
-				op := pa
+				k := shape * pa
 				if hasMask {
-					op *= maskRow[i]
+					k *= maskRow[i]
 				}
-				blendPixel16(&dstRow[i], sr, sg, sb, imgAlpha, shape, op, fullA)
+				blendPremul16(&dstRow[i], pr, pg, pb, imgAlpha, k)
 			}
 		}
 		if innerL > 0 {
 			runClamp(0, innerL)
 		}
 		if innerL < innerR {
-			if !interp {
-				if isRGBA {
+			span := innerR - innerL
+			if axisAligned {
+				if !interp {
+					sy := int(py0)
+					row16 := pix16[sy*rowWords:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx, dpx, span, dx-1)
+					curX := px0 + float64(innerL)*dpx
 					for i := innerL; i < innerR; i++ {
-						curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
+						var sx int
+						if useFixed {
+							sx = int(fx >> pdfImgFracBits)
+							fx += dfx
+						} else {
+							sx = int(curX)
+							curX += dpx
+						}
 						var shape float32
-						var fullA bool
 						if fullCov {
-							shape, fullA = 1, true
+							shape = 1
 						} else {
 							aByte := covRow[4*i+3]
 							if aByte == 0 {
 								continue
 							}
 							shape = codecpdf.Inv255LUT32[aByte]
-							fullA = aByte == 255
 						}
-						off := (int(curY)*dx + int(curX)) * 4
-						a16 := pix16[off+3]
-						if a16 == 0 {
-							if useImageShape {
+						k := shape * pa
+						if hasMask {
+							k *= maskRow[i]
+						}
+						if isRGBA {
+							off := sx * 4
+							a16 := row16[off+3]
+							if a16 == 0 {
 								continue
 							}
-							if !originRecorded {
-								recordOrigin()
-								originRecorded = true
+							alpha := float32(a16) * pdfInv65535F32
+							if a16 == 65535 && k >= 1 && normal {
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								sr := float32(row16[off]) * pdfInv65535F32
+								sg, sb := sr, sr
+								if !graySpace {
+									sg, sb = float32(row16[off+1])*pdfInv65535F32, float32(row16[off+2])*pdfInv65535F32
+								}
+								dstRow[i] = codecpdf.RGBA32F{R: sr, G: sg, B: sb, A: 1}
+								continue
 							}
-							tp := &dstRow[i]
-							tp.Shape = shape + tp.Shape*(1-shape)
-							if tp.Effect > tp.Shape {
-								tp.Effect = tp.Shape
+							scale := alpha * pdfInv65535F32
+							pr := float32(row16[off]) * scale
+							pg, pb := pr, pr
+							if !graySpace {
+								pg, pb = float32(row16[off+1])*scale, float32(row16[off+2])*scale
 							}
-							continue
-						}
-						sr := float32(pix16[off]) * pdfInv65535F32
-						var sg, sb float32
-						if graySpace {
-							sg, sb = sr, sr
+							blendPremul16(&dstRow[i], pr, pg, pb, alpha, k)
 						} else {
-							sg = float32(pix16[off+1]) * pdfInv65535F32
-							sb = float32(pix16[off+2]) * pdfInv65535F32
-						}
-						if a16 == 65535 && fullA && !hasMask && pa >= 1 && normal {
-							if !originRecorded {
-								recordOrigin()
-								originRecorded = true
+							off := sx * 2
+							a16 := row16[off+1]
+							if a16 == 0 {
+								continue
 							}
-							dstRow[i] = codecpdf.CompositePixel32{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
-							continue
+							alpha := float32(a16) * pdfInv65535F32
+							pr := float32(row16[off]) * (alpha * pdfInv65535F32)
+							blendPremul16(&dstRow[i], pr, pr, pr, alpha, k)
 						}
-						op := pa
-						if hasMask {
-							op *= maskRow[i]
-						}
-						blendPixel16(&dstRow[i], sr, sg, sb, float32(a16)*pdfInv65535F32, shape, op, fullA)
 					}
 				} else {
+					ty := py0 - 0.5
+					iy := int(ty)
+					wy := float32(ty - float64(iy))
+					omy := 1 - wy
+					row0 := pix16[iy*rowWords:]
+					row1 := pix16[(iy+1)*rowWords:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx-0.5, dpx, span, dx-2)
+					curTX := px0 + float64(innerL)*dpx - 0.5
 					for i := innerL; i < innerR; i++ {
-						curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
+						var ix int
+						var wx float32
+						if useFixed {
+							ix = int(fx >> pdfImgFracBits)
+							wx = float32(uint32(fx)) * pdfImgInvFracF32
+							fx += dfx
+						} else {
+							ix = int(curTX)
+							wx = float32(curTX - float64(ix))
+							curTX += dpx
+						}
 						var shape float32
-						var fullA bool
 						if fullCov {
-							shape, fullA = 1, true
+							shape = 1
 						} else {
 							aByte := covRow[4*i+3]
 							if aByte == 0 {
 								continue
 							}
 							shape = codecpdf.Inv255LUT32[aByte]
-							fullA = aByte == 255
 						}
-						off := (int(curY)*dx + int(curX)) * 2
-						a16 := pix16[off+1]
-						if a16 == 0 {
-							if useImageShape {
+						omx := 1 - wx
+						w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+						k := shape * pa
+						if hasMask {
+							k *= maskRow[i]
+						}
+						if isRGBA {
+							o := ix * 4
+							aw00 := float32(row0[o+3]) * pdfInv65535F32 * w00
+							aw10 := float32(row0[o+7]) * pdfInv65535F32 * w10
+							aw01 := float32(row1[o+3]) * pdfInv65535F32 * w01
+							aw11 := float32(row1[o+7]) * pdfInv65535F32 * w11
+							alpha := aw00 + aw10 + aw01 + aw11
+							if alpha <= 0 {
 								continue
 							}
-							if !originRecorded {
-								recordOrigin()
-								originRecorded = true
+							pr := (float32(row0[o])*aw00 + float32(row0[o+4])*aw10 + float32(row1[o])*aw01 + float32(row1[o+4])*aw11) * pdfInv65535F32
+							if pr > alpha {
+								pr = alpha
 							}
-							tp := &dstRow[i]
-							tp.Shape = shape + tp.Shape*(1-shape)
-							if tp.Effect > tp.Shape {
-								tp.Effect = tp.Shape
+							pg, pb := pr, pr
+							if !graySpace {
+								pg = (float32(row0[o+1])*aw00 + float32(row0[o+5])*aw10 + float32(row1[o+1])*aw01 + float32(row1[o+5])*aw11) * pdfInv65535F32
+								pb = (float32(row0[o+2])*aw00 + float32(row0[o+6])*aw10 + float32(row1[o+2])*aw01 + float32(row1[o+6])*aw11) * pdfInv65535F32
+								if pg > alpha {
+									pg = alpha
+								}
+								if pb > alpha {
+									pb = alpha
+								}
 							}
-							continue
-						}
-						sr := float32(pix16[off]) * pdfInv65535F32
-						if a16 == 65535 && fullA && !hasMask && pa >= 1 && normal {
-							if !originRecorded {
-								recordOrigin()
-								originRecorded = true
+							blendPremul16(&dstRow[i], pr, pg, pb, alpha, k)
+						} else {
+							o := ix * 2
+							aw00 := float32(row0[o+1]) * pdfInv65535F32 * w00
+							aw10 := float32(row0[o+3]) * pdfInv65535F32 * w10
+							aw01 := float32(row1[o+1]) * pdfInv65535F32 * w01
+							aw11 := float32(row1[o+3]) * pdfInv65535F32 * w11
+							alpha := aw00 + aw10 + aw01 + aw11
+							if alpha <= 0 {
+								continue
 							}
-							dstRow[i] = codecpdf.CompositePixel32{R: sr, G: sr, B: sr, Alpha: 1, Effect: 1, Shape: 1}
-							continue
+							pr := (float32(row0[o])*aw00 + float32(row0[o+2])*aw10 + float32(row1[o])*aw01 + float32(row1[o+2])*aw11) * pdfInv65535F32
+							if pr > alpha {
+								pr = alpha
+							}
+							blendPremul16(&dstRow[i], pr, pr, pr, alpha, k)
 						}
-						op := pa
-						if hasMask {
-							op *= maskRow[i]
-						}
-						blendPixel16(&dstRow[i], sr, sr, sr, float32(a16)*pdfInv65535F32, shape, op, fullA)
 					}
-				}
-			} else if isRGBA {
-				for i := innerL; i < innerR; i++ {
-					curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-					var shape float32
-					var fullA bool
-					if fullCov {
-						shape, fullA = 1, true
-					} else {
-						aByte := covRow[4*i+3]
-						if aByte == 0 {
-							continue
-						}
-						shape = codecpdf.Inv255LUT32[aByte]
-						fullA = aByte == 255
-					}
-					tx, ty := curX-0.5, curY-0.5
-					ix, iy := int(tx), int(ty)
-					wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
-					omx, omy := 1-wx, 1-wy
-					w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
-					o0 := (iy*dx + ix) * 4
-					o1 := o0 + dx*4
-					aw00 := float32(pix16[o0+3]) * pdfInv65535F32 * w00
-					aw10 := float32(pix16[o0+7]) * pdfInv65535F32 * w10
-					aw01 := float32(pix16[o1+3]) * pdfInv65535F32 * w01
-					aw11 := float32(pix16[o1+7]) * pdfInv65535F32 * w11
-					alpha := aw00 + aw10 + aw01 + aw11
-					op := pa
-					if hasMask {
-						op *= maskRow[i]
-					}
-					if alpha == 0 {
-						blendPixel16(&dstRow[i], 0, 0, 0, 0, shape, op, fullA)
-						continue
-					}
-					scale := pdfInv65535F32 / alpha
-					sr := min(max((float32(pix16[o0])*aw00+float32(pix16[o0+4])*aw10+float32(pix16[o1])*aw01+float32(pix16[o1+4])*aw11)*scale, 0), 1)
-					var sg, sb float32
-					if graySpace {
-						sg, sb = sr, sr
-					} else {
-						sg = min(max((float32(pix16[o0+1])*aw00+float32(pix16[o0+5])*aw10+float32(pix16[o1+1])*aw01+float32(pix16[o1+5])*aw11)*scale, 0), 1)
-						sb = min(max((float32(pix16[o0+2])*aw00+float32(pix16[o0+6])*aw10+float32(pix16[o1+2])*aw01+float32(pix16[o1+6])*aw11)*scale, 0), 1)
-					}
-					blendPixel16(&dstRow[i], sr, sg, sb, alpha, shape, op, fullA)
 				}
 			} else {
-				for i := innerL; i < innerR; i++ {
-					curX, curY := px0+float64(i)*dpx, py0+float64(i)*dpy
-					var shape float32
-					var fullA bool
-					if fullCov {
-						shape, fullA = 1, true
-					} else {
-						aByte := covRow[4*i+3]
-						if aByte == 0 {
-							continue
-						}
-						shape = codecpdf.Inv255LUT32[aByte]
-						fullA = aByte == 255
-					}
-					tx, ty := curX-0.5, curY-0.5
-					ix, iy := int(tx), int(ty)
-					wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
-					omx, omy := 1-wx, 1-wy
-					w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
-					o0 := (iy*dx + ix) * 2
-					o1 := o0 + dx*2
-					aw00 := float32(pix16[o0+1]) * pdfInv65535F32 * w00
-					aw10 := float32(pix16[o0+3]) * pdfInv65535F32 * w10
-					aw01 := float32(pix16[o1+1]) * pdfInv65535F32 * w01
-					aw11 := float32(pix16[o1+3]) * pdfInv65535F32 * w11
-					alpha := aw00 + aw10 + aw01 + aw11
-					op := pa
-					if hasMask {
-						op *= maskRow[i]
-					}
-					if alpha == 0 {
-						blendPixel16(&dstRow[i], 0, 0, 0, 0, shape, op, fullA)
-						continue
-					}
-					sr := min(max((float32(pix16[o0])*aw00+float32(pix16[o0+2])*aw10+float32(pix16[o1])*aw01+float32(pix16[o1+2])*aw11)*(pdfInv65535F32/alpha), 0), 1)
-					blendPixel16(&dstRow[i], sr, sr, sr, alpha, shape, op, fullA)
-				}
+				runClamp(innerL, innerR)
 			}
 		}
 		if innerR < n {
@@ -2928,10 +3992,94 @@ func (c *pdfCompositor) drawImage16Fast32(imgSampler *pdfCompositeImageSampler, 
 	return nil
 }
 
-// drawPaint32 在单精度路径下结合几何覆盖、纯色扫描线、图像仿射步进与渐变采样完成混合
-// 入参: node 图元, outline 描边标志, paint 画刷, mode 混合模式, mask 可选单精度软蒙版, initial 挖空初始背景, pixels 输出缓冲, space 混合空间
+// draw32P 在24字节预乘单精度缓冲上顺序绘制图元及透明组，完整保留Alpha/Effect/Shape语义
+// 入参: nodes 图元列表, pixels 预乘像素缓冲, space 混合空间
 // 返回: error 几何或颜色错误
-func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint pdfgo.Paint, mode pdfgo.Name, mask []float32, initial []codecpdf.CompositePixel32, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
+func (c *pdfCompositor) draw32P(nodes []pdfCompositeNode, pixels []codecpdf.CompositePixel32P, space *pdfgo.ColorSpace) error {
+	if err := c.importer.ctx.Err(); err != nil {
+		return err
+	}
+	for _, node := range nodes {
+		if err := c.importer.ctx.Err(); err != nil {
+			return err
+		}
+		if node.group != nil {
+			if err := c.drawGroup32P(node, pixels, space); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := c.drawMark32P(node, pixels, space); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drawMark32P 在24字节预乘路径下结合三态软蒙版跳过机制绘制单图元的填充与描边并保留挖空语义
+// 入参: node 图元, pixels 预乘像素缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) drawMark32P(node pdfCompositeNode, pixels []codecpdf.CompositePixel32P, space *pdfgo.ColorSpace) error {
+	box, err := c.markBounds(node)
+	if err != nil {
+		return err
+	}
+	region := c.pixelBounds(box)
+	if region.Empty() {
+		return nil
+	}
+	style, fill, stroke := node.stylePtr()
+	var mask []float32
+	maskScale := float64(1)
+	if style.SoftMask != nil {
+		mData, constVal, isConst, mErr := c.mask32Tri(style.SoftMask, space)
+		if mErr != nil {
+			return mErr
+		}
+		if isConst {
+			if constVal <= 0 && (!c.inKnockout || style.AlphaIsShape) {
+				return nil
+			}
+			maskScale = float64(constVal)
+		} else {
+			mask = mData
+		}
+	}
+	var initial []codecpdf.CompositePixel32P
+	if fill && stroke {
+		initial = c.acquirePixels32P(len(pixels))
+		defer c.releasePixels32P(initial)
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			start, end := y*c.width+region.Min.X, y*c.width+region.Max.X
+			copy(initial[start:end], pixels[start:end])
+		}
+	}
+	for _, outline := range []bool{false, true} {
+		if outline && !stroke || !outline && !fill {
+			continue
+		}
+		paint := style.Fill
+		if outline {
+			paint = style.Stroke
+		}
+		if maskScale != 1 {
+			paint.Alpha *= maskScale
+		}
+		var knockout []codecpdf.CompositePixel32P
+		if outline {
+			knockout = initial
+		}
+		if err := c.drawPaint32P(node, outline, paint, style.BlendMode, mask, knockout, pixels, space); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drawPaint32P 在24字节预乘缓冲上结合纯色无分支扫描线、轴对齐图像定点采样与渐变采样完成合成
+// 入参: node 图元, outline 描边标志, paint 画刷, mode 混合模式, mask 可选单精度软蒙版, initial 挖空初始背景, pixels 输出预乘缓冲, space 混合空间
+// 返回: error 几何或颜色错误
+func (c *pdfCompositor) drawPaint32P(node pdfCompositeNode, outline bool, paint pdfgo.Paint, mode pdfgo.Name, mask []float32, initial []codecpdf.CompositePixel32P, pixels []codecpdf.CompositePixel32P, space *pdfgo.ColorSpace) error {
 	var coverage image.Image
 	var covRect image.Rectangle
 	var err error
@@ -2977,11 +4125,14 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 		}
 	}
 	var sampler *pdfCompositeColorSampler
+	var samplerVal pdfCompositeColorSampler
 	if g := paint.Axial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
-		sampler = &pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion}
+		samplerVal = pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, scratch: c.scratch}
+		sampler = &samplerVal
 	}
 	if g := paint.Radial; (node.image == nil || node.image.Image.ImageMask) && shading == nil && g != nil && g.Bounds == nil && g.Background == nil {
-		sampler = &pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion}
+		samplerVal = pdfCompositeColorSampler{paint: paint, space: space, intent: style.RenderingIntent, conversion: style.ColorConversion, scratch: c.scratch}
+		sampler = &samplerVal
 	}
 	region := covRect
 	var uniformPoint pdfgo.Point
@@ -2992,25 +4143,9 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 			uniform, uniformPoint = true, first
 		}
 	}
+	c.expandDirty(region)
 	graySpace := space.Model == "DeviceGray" && !space.Calibrated()
 	modeCode := codecpdf.ParseBlendMode32(mode)
-	recordOrigin := func() {
-		if c.origins == nil {
-			return
-		}
-		switch {
-		case node.path != nil:
-			c.origins.add(node.path.Sequence)
-		case node.text != nil:
-			origin := c.importer.textOrigin(*node.text)
-			c.origins.add(origin.sequence)
-			for _, sequence := range origin.related {
-				c.origins.add(sequence)
-			}
-		case node.image != nil:
-			c.origins.add(node.image.Sequence)
-		}
-	}
 	covW := covRect.Dx()
 	if uniform && initial == nil {
 		var uVals [4]float64
@@ -3045,12 +4180,12 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 				covRow = codecpdf.CoverageRow(coverage, y-covRect.Min.Y, 0, covW)
 			}
 			if fullCov || covRow != nil {
-				touched, spanErr := codecpdf.CompositeOver32Span(pixels[rowStart:rowStart+spanLen], covRow, maskRow, sr, sg, sb, pa, space, mode, modeCode, style.AlphaIsShape)
+				touched, spanErr := codecpdf.CompositeOver32PSpan(pixels[rowStart:rowStart+spanLen], covRow, maskRow, sr, sg, sb, pa, space, mode, modeCode, style.AlphaIsShape)
 				if spanErr != nil {
 					return spanErr
 				}
 				if touched && !originRecorded {
-					recordOrigin()
+					c.recordNodeOrigin(node)
 					originRecorded = true
 				}
 				continue
@@ -3069,16 +4204,16 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 				}
 				if style.AlphaIsShape {
 					shape, opacity = shape*opacity, 1
-					if shape == 0 {
+					if shape <= 0 {
 						continue
 					}
 				}
 				if !originRecorded {
-					recordOrigin()
+					c.recordNodeOrigin(node)
 					originRecorded = true
 				}
 				tp := &pixels[rowBase+x]
-				if err := codecpdf.CompositeOver32WithMode(tp, sr, sg, sb, shape*opacity, space, mode, modeCode); err != nil {
+				if err := codecpdf.CompositeOver32PWithMode(tp, sr, sg, sb, shape*opacity, space, mode, modeCode); err != nil {
 					return err
 				}
 				tp.Shape = shape + tp.Shape*(1-shape)
@@ -3099,9 +4234,9 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 		if (fullCov || isRGBACov) && shading == nil && sampler == nil && !imgSampler.imageMask && (imgSampler.sameSpace || imgSampler.hasGrayLUT) && !style.AlphaIsShape && initial == nil && modeCode < codecpdf.BlendOther32 {
 			switch imgSampler.fastKind {
 			case pdfImageSampleRGBA8, pdfImageSampleGray8:
-				return c.drawImageFast32(imgSampler, coverage, covRect, fullCov, step, float32(paint.Alpha), mask, pixels, space, mode, modeCode, graySpace, c.shadingSource || imageShape, recordOrigin)
+				return c.drawImageFast32P(imgSampler, coverage, covRect, fullCov, step, float32(paint.Alpha), mask, pixels, space, mode, modeCode, graySpace, c.shadingSource || imageShape, node)
 			case pdfImageSampleRGBA16, pdfImageSampleGray16:
-				return c.drawImage16Fast32(imgSampler, coverage, covRect, fullCov, step, float32(paint.Alpha), mask, pixels, space, mode, modeCode, graySpace, c.shadingSource || imageShape, recordOrigin)
+				return c.drawImage16Fast32P(imgSampler, coverage, covRect, fullCov, step, float32(paint.Alpha), mask, pixels, space, mode, modeCode, graySpace, c.shadingSource || imageShape, node)
 			}
 		}
 	}
@@ -3224,12 +4359,12 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 				shape, opacity = shape*opacity, 1
 			}
 			if !originRecorded && shape != 0 {
-				recordOrigin()
+				c.recordNodeOrigin(node)
 				originRecorded = true
 			}
 			if initial != nil {
 				pixel := initial[index]
-				if err := codecpdf.CompositeOver32WithMode(&pixel, sr, sg, sb, opacity, space, mode, modeCode); err != nil {
+				if err := codecpdf.CompositeOver32PWithMode(&pixel, sr, sg, sb, opacity, space, mode, modeCode); err != nil {
 					return err
 				}
 				if shape >= 1 {
@@ -3237,7 +4372,7 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 					tp.R, tp.G, tp.B = pixel.R, pixel.G, pixel.B
 					tp.Alpha, tp.Effect, tp.Shape = pixel.Alpha, pixel.Effect, 1
 				} else {
-					codecpdf.CompositeInterpolate32(&pixels[index], pixel, shape)
+					codecpdf.CompositeInterpolate32P(&pixels[index], pixel, shape)
 					pixels[index].Shape = pixels[index].Shape*(1-shape) + shape
 					if pixels[index].Effect > pixels[index].Shape {
 						pixels[index].Effect = pixels[index].Shape
@@ -3245,7 +4380,7 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 				}
 			} else {
 				tp := &pixels[index]
-				if err := codecpdf.CompositeOver32WithMode(tp, sr, sg, sb, shape*opacity, space, mode, modeCode); err != nil {
+				if err := codecpdf.CompositeOver32PWithMode(tp, sr, sg, sb, shape*opacity, space, mode, modeCode); err != nil {
 					return err
 				}
 				tp.Shape = shape + tp.Shape*(1-shape)
@@ -3258,36 +4393,10 @@ func (c *pdfCompositor) drawPaint32(node pdfCompositeNode, outline bool, paint p
 	return nil
 }
 
-// compositeNodesDirectOver 检查节点列表是否满足ISO 32000-1第11.4.3节Normal源覆盖结合律，允许孤立透明组原地直通合成
-// 入参: nodes 透明组子节点列表
-// 返回: bool 是否允许在父缓冲直接按序绘制
-func compositeNodesDirectOver(nodes []pdfCompositeNode) bool {
-	for i := range nodes {
-		n := &nodes[i]
-		if g := n.group; g != nil {
-			if !codecpdf.NormalBlend(g.BlendMode) || g.AlphaIsShape {
-				return false
-			}
-			if g.Isolated {
-				continue
-			}
-			if g.Knockout || g.Alpha != 1 || g.SoftMask != nil || !compositeNodesDirectOver(n.children) {
-				return false
-			}
-			continue
-		}
-		s, fill, stroke := n.stylePtr()
-		if !codecpdf.NormalBlend(s.BlendMode) || s.AlphaIsShape || fill && stroke {
-			return false
-		}
-	}
-	return true
-}
-
-// drawGroup32 在单精度路径下按紧包围盒裁剪透明组并复用池化单精度缓冲与父级只读软蒙版
-// 入参: node 透明组, pixels 父组像素, parent 父混合空间
+// drawGroup32P 在24字节预乘路径下直接原地合成紧致子组，消除subPixels与双拷贝，并对纯隔离子组启用16字节跨轨快路
+// 入参: node 透明组, pixels 父组预乘像素, parent 父混合空间
 // 返回: error 颜色或合成错误
-func (c *pdfCompositor) drawGroup32(node pdfCompositeNode, pixels []codecpdf.CompositePixel32, parent *pdfgo.ColorSpace) error {
+func (c *pdfCompositor) drawGroup32P(node pdfCompositeNode, pixels []codecpdf.CompositePixel32P, parent *pdfgo.ColorSpace) error {
 	g := node.group
 	b, err := c.groupBounds(node)
 	if err != nil {
@@ -3304,133 +4413,137 @@ func (c *pdfCompositor) drawGroup32(node pdfCompositeNode, pixels []codecpdf.Com
 	if space == nil {
 		space = parent
 	}
-	sharedInitial := !g.Isolated && !g.Knockout
 	if !g.Knockout && g.Alpha == 1 && g.SoftMask == nil && codecpdf.NormalBlend(g.BlendMode) && (!g.Isolated || compositeNodesDirectOver(node.children)) {
-		return c.draw32(node.children, pixels, space)
+		return c.draw32P(node.children, pixels, space)
 	}
 	subW, subH := region.Dx(), region.Dy()
-	if subW < c.width || subH < c.height {
-		step := 25.4 / c.importer.rasterDPI
-		sub := *c
-		sub.box = Box{X: c.box.X + float64(region.Min.X)*step, Y: c.box.Y + float64(region.Min.Y)*step, W: float64(subW) * step, H: float64(subH) * step}
-		sub.width, sub.height = subW, subH
-		sub.masks = nil
-		sub.masks32 = nil
-		if len(c.masks32) > 0 {
-			sub.parentMasks32 = c.masks32
-			sub.parentMaskStride = c.width
-			sub.parentMaskOffset = region.Min
-		} else if len(c.parentMasks32) > 0 {
-			sub.parentMasks32 = c.parentMasks32
-			sub.parentMaskStride = c.parentMaskStride
-			sub.parentMaskOffset = c.parentMaskOffset.Add(region.Min)
+	fullTile := subW == c.width && subH == c.height
+	sub := c.initSubCompositor(region, fullTile)
+	releaseSub := func() {
+		if fullTile {
+			c.clipMasks = sub.clipMasks
+			sub.releaseSoftMasks()
 		} else {
-			sub.parentMasks32 = nil
-			sub.parentMaskStride = 0
-			sub.parentMaskOffset = image.Point{}
+			sub.releaseMasks()
 		}
-		sub.clipMasks = nil
-		sub.gradients, sub.meshes = nil, nil
-		subPixels := c.acquirePixels32(subW * subH)
-		defer c.releasePixels32(subPixels)
-		for y := range subH {
-			srcOff := (region.Min.Y+y)*c.width + region.Min.X
-			dstOff := y * subW
-			copy(subPixels[dstOff:dstOff+subW], pixels[srcOff:srcOff+subW])
+	}
+	groupOpacity := float32(g.Alpha)
+	maskData, maskStride, maskOff, constVal, isConst, mErr := c.resolveGroupMask32(g.SoftMask, parent, &sub, region, fullTile)
+	if mErr != nil {
+		releaseSub()
+		return mErr
+	}
+	if isConst {
+		if constVal <= 0 && (!c.inKnockout || g.AlphaIsShape) {
+			releaseSub()
+			return nil
 		}
-		err := sub.drawGroupRegion32(node, subPixels, space, sharedInitial, image.Rect(0, 0, subW, subH))
-		sub.releaseMasks()
-		if err != nil {
-			return err
-		}
-		for y := range subH {
-			dstOff := (region.Min.Y+y)*c.width + region.Min.X
-			srcOff := y * subW
-			copy(pixels[dstOff:dstOff+subW], subPixels[srcOff:srcOff+subW])
-		}
+		groupOpacity *= constVal
+		maskData = nil
+	}
+	if groupOpacity <= 0 && (!c.inKnockout || g.AlphaIsShape) {
+		releaseSub()
 		return nil
 	}
-	return c.drawGroupRegion32(node, pixels, space, sharedInitial, region)
-}
-
-// drawGroupRegion32 在单精度紧致区域内执行透明组隔离、挖空与背景移除合成
-// 入参: node 透明组, pixels 父区域像素, space 混合空间, sharedInitial 是否共享背景, region 覆盖区域
-// 返回: error 颜色或合成错误
-func (c *pdfCompositor) drawGroupRegion32(node pdfCompositeNode, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace, sharedInitial bool, region image.Rectangle) error {
-	g := node.group
-	var initial []codecpdf.CompositePixel32
-	if sharedInitial {
-		initial = pixels
-	} else if !g.Isolated || g.Knockout {
-		initial = c.acquirePixels32(len(pixels))
-		defer c.releasePixels32(initial)
-	}
-	result := c.acquirePixels32(len(pixels))
-	defer c.releasePixels32(result)
-	if g.Isolated {
-		if initial != nil {
-			clear(initial)
-		}
-		clear(result)
-	} else {
-		background := initial
-		if sharedInitial {
-			background = result
-		}
-		for y := region.Min.Y; y < region.Max.Y; y++ {
-			rowStart, rowEnd := y*c.width+region.Min.X, y*c.width+region.Max.X
-			for i := rowStart; i < rowEnd; i++ {
-				p := &pixels[i]
-				if p.Alpha == 0 {
-					background[i] = codecpdf.CompositePixel32{}
-					continue
-				}
-				background[i] = codecpdf.CompositePixel32{R: p.R, G: p.G, B: p.B, Alpha: p.Alpha}
+	if g.Isolated && !g.Knockout && !g.AlphaIsShape && !c.inKnockout && compositeNodesSupportRGBA32F(node.children, space) {
+		res16 := c.acquireRGBA32F(subW * subH)
+		defer c.releaseRGBA32F(res16)
+		clear(res16)
+		err = sub.drawRGBA32F(node.children, res16, space)
+		if err == nil && !sub.dirty.Empty() {
+			err = codecpdf.CompositeGroupRegionRGBA32FTo32P(c.importer.ctx, pixels, c.width, region.Min, res16, subW, sub.dirty, space, groupOpacity, maskData, maskStride, maskOff, g.BlendMode)
+			if err == nil {
+				c.expandDirty(sub.dirty.Add(region.Min))
 			}
 		}
-		if !sharedInitial {
-			for y := region.Min.Y; y < region.Max.Y; y++ {
-				rowStart, rowEnd := y*c.width+region.Min.X, y*c.width+region.Max.X
-				copy(result[rowStart:rowEnd], initial[rowStart:rowEnd])
-			}
-		}
-	}
-	local := *c
-	if g.Knockout {
-		if err := local.drawKnockout32(node.children, initial, result, space); err != nil {
-			return err
-		}
-	} else {
-		if err := local.draw32(node.children, result, space); err != nil {
-			return err
-		}
-	}
-	c.gradients, c.meshes, c.clipMasks, c.masks, c.masks32 = local.gradients, local.meshes, local.clipMasks, local.masks, local.masks32
-	mask, err := c.mask32(g.SoftMask, space)
-	if err != nil {
+		releaseSub()
 		return err
 	}
-	return codecpdf.CompositeGroupRegion32Full(c.importer.ctx, pixels, initial, result, c.width, region, space, float32(g.Alpha), mask, g.BlendMode, g.AlphaIsShape)
+	subCount := subW * subH
+	result := c.acquirePixels32P(subCount)
+	defer c.releasePixels32P(result)
+	var knockInit []codecpdf.CompositePixel32P
+	var initSlice []codecpdf.CompositePixel32P
+	var initStride int
+	var initOff image.Point
+	if g.Isolated {
+		clear(result)
+		if g.Knockout {
+			knockInit = c.acquirePixels32P(subCount)
+			defer c.releasePixels32P(knockInit)
+			clear(knockInit)
+		}
+	} else if !g.Knockout {
+		for y := range subH {
+			srcRow := pixels[(region.Min.Y+y)*c.width+region.Min.X : (region.Min.Y+y)*c.width+region.Min.X+subW]
+			dstRow := result[y*subW : (y+1)*subW]
+			for x := range subW {
+				p := srcRow[x]
+				if p.Alpha == 0 {
+					dstRow[x] = codecpdf.CompositePixel32P{}
+				} else {
+					dstRow[x] = codecpdf.CompositePixel32P{R: p.R, G: p.G, B: p.B, Alpha: p.Alpha}
+				}
+			}
+		}
+		initSlice = pixels
+		initStride = c.width
+		initOff = region.Min
+	} else {
+		knockInit = c.acquirePixels32P(subCount)
+		defer c.releasePixels32P(knockInit)
+		for y := range subH {
+			srcRow := pixels[(region.Min.Y+y)*c.width+region.Min.X : (region.Min.Y+y)*c.width+region.Min.X+subW]
+			dstRow := knockInit[y*subW : (y+1)*subW]
+			for x := range subW {
+				p := srcRow[x]
+				if p.Alpha == 0 {
+					dstRow[x] = codecpdf.CompositePixel32P{}
+				} else {
+					dstRow[x] = codecpdf.CompositePixel32P{R: p.R, G: p.G, B: p.B, Alpha: p.Alpha}
+				}
+			}
+		}
+		copy(result, knockInit)
+		initSlice = knockInit
+		initStride = subW
+		initOff = image.Point{}
+	}
+	if g.Knockout {
+		sub.inKnockout = true
+		err = sub.drawKnockout32P(node.children, knockInit, result, space)
+	} else {
+		err = sub.draw32P(node.children, result, space)
+	}
+	if err == nil && !sub.dirty.Empty() {
+		err = codecpdf.CompositeGroupRegion32PFull(c.importer.ctx, pixels, c.width, region.Min, initSlice, initStride, initOff, result, subW, sub.dirty, space, groupOpacity, maskData, maskStride, maskOff, g.BlendMode, g.AlphaIsShape)
+		if err == nil {
+			c.expandDirty(sub.dirty.Add(region.Min))
+		}
+	}
+	releaseSub()
+	return err
 }
 
-// drawKnockout32 在单精度路径下执行挖空透明组逐对象替换合成
-// 入参: nodes 子节点列表, initial 组初始背景, pixels 当前累积结果, space 混合空间
+// drawKnockout32P 在24字节预乘路径下按Dirty矩形执行零除法挖空透明组逐对象替换合成
+// 入参: nodes 子节点列表, initial 组初始预乘背景, pixels 当前累积预乘结果, space 混合空间
 // 返回: error 绘制或取消错误
-func (c *pdfCompositor) drawKnockout32(nodes []pdfCompositeNode, initial, pixels []codecpdf.CompositePixel32, space *pdfgo.ColorSpace) error {
+func (c *pdfCompositor) drawKnockout32P(nodes []pdfCompositeNode, initial, pixels []codecpdf.CompositePixel32P, space *pdfgo.ColorSpace) error {
 	if err := c.importer.ctx.Err(); err != nil {
 		return err
 	}
-	var candidate []codecpdf.CompositePixel32
+	var candidate []codecpdf.CompositePixel32P
 	local := *c
+	local.inKnockout = true
 	ensureCandidate := func() {
 		if candidate == nil {
-			candidate = c.acquirePixels32(len(initial))
+			candidate = c.acquirePixels32P(len(initial))
 			copy(candidate, initial)
 		}
 	}
 	defer func() {
 		if candidate != nil {
-			c.releasePixels32(candidate)
+			c.releasePixels32P(candidate)
 		}
 	}()
 	for _, node := range nodes {
@@ -3448,11 +4561,22 @@ func (c *pdfCompositor) drawKnockout32(nodes []pdfCompositeNode, initial, pixels
 				if stroke {
 					paint = style.Stroke
 				}
-				mask, err := c.mask32(style.SoftMask, space)
-				if err != nil {
-					return err
+				var mask []float32
+				if style.SoftMask != nil {
+					mData, constVal, isConst, mErr := c.mask32Tri(style.SoftMask, space)
+					if mErr != nil {
+						return mErr
+					}
+					if isConst {
+						if constVal <= 0 && style.AlphaIsShape {
+							continue
+						}
+						paint.Alpha *= float64(constVal)
+					} else {
+						mask = mData
+					}
 				}
-				if err := c.drawPaint32(node, stroke, paint, style.BlendMode, mask, initial, pixels, space); err != nil {
+				if err := c.drawPaint32P(node, stroke, paint, style.BlendMode, mask, initial, pixels, space); err != nil {
 					return err
 				}
 				continue
@@ -3473,17 +4597,22 @@ func (c *pdfCompositor) drawKnockout32(nodes []pdfCompositeNode, initial, pixels
 			continue
 		}
 		ensureCandidate()
-		if err := local.draw32([]pdfCompositeNode{node}, candidate, space); err != nil {
+		local.dirty = image.Rectangle{}
+		if err := local.draw32P([]pdfCompositeNode{node}, candidate, space); err != nil {
 			return err
 		}
+		mergeRect := local.dirty.Intersect(region)
+		if mergeRect.Empty() {
+			continue
+		}
 		isGroup := node.group != nil
-		for y := region.Min.Y; y < region.Max.Y; y++ {
+		for y := mergeRect.Min.Y; y < mergeRect.Max.Y; y++ {
 			if y&15 == 0 {
 				if err := c.importer.ctx.Err(); err != nil {
 					return err
 				}
 			}
-			rowStart, rowEnd := y*c.width+region.Min.X, y*c.width+region.Max.X
+			rowStart, rowEnd := y*c.width+mergeRect.Min.X, y*c.width+mergeRect.Max.X
 			for i := rowStart; i < rowEnd; i++ {
 				cp := &candidate[i]
 				if !isGroup && cp.Shape == 0 {
@@ -3497,13 +4626,837 @@ func (c *pdfCompositor) drawKnockout32(nodes []pdfCompositeNode, initial, pixels
 				init := *ip
 				*cp = init
 				if src.Shape != 0 {
-					codecpdf.CompositeKnockout32(&pixels[i], init, src)
+					codecpdf.CompositeKnockout32P(&pixels[i], init, src)
 				}
 			}
 		}
+		c.expandDirty(mergeRect)
 	}
 	if candidate != nil {
-		c.gradients, c.meshes, c.clipMasks, c.masks, c.masks32 = local.gradients, local.meshes, local.clipMasks, local.masks, local.masks32
+		c.gradients, c.meshes, c.clipMasks, c.masks, c.masks32, c.masks32State = local.gradients, local.meshes, local.clipMasks, local.masks, local.masks32, local.masks32State
+	}
+	return nil
+}
+
+// drawImageFast32P 在24字节预乘缓冲上以轴对齐行外提与32.32定点步进完成8位图像零除法合成
+// 入参: imgSampler 就绪图像采样器, coverage 可选覆盖图像, covRect 覆盖范围, fullCov 是否满覆盖, step 像素毫米步长, pa 画刷不透明度, mask 可选单精度软蒙版, pixels 目标预乘缓冲, space 混合空间, mode 混合模式名, modeCode 预映射枚举, graySpace 是否灰度空间, useImageShape 是否图像形状语义, node 所属图像节点
+// 返回: error 混合或取消错误
+func (c *pdfCompositor) drawImageFast32P(imgSampler *pdfCompositeImageSampler, coverage image.Image, covRect image.Rectangle, fullCov bool, step float64, pa float32, mask []float32, pixels []codecpdf.CompositePixel32P, space *pdfgo.ColorSpace, mode pdfgo.Name, modeCode codecpdf.BlendMode32, graySpace, useImageShape bool, node pdfCompositeNode) error {
+	region := covRect
+	n := region.Dx()
+	if n <= 0 || region.Dy() <= 0 {
+		return nil
+	}
+	dx, dy := imgSampler.dx, imgSampler.dy
+	fastPix, fastStride := imgSampler.fastPix, imgSampler.fastStride
+	isRGBA := imgSampler.fastKind == pdfImageSampleRGBA8
+	elemBytes := 1
+	if isRGBA {
+		elemBytes = 4
+	}
+	if dx <= 0 || dy <= 0 || len(fastPix) == 0 || fastStride < dx*elemBytes || len(fastPix) < (dy-1)*fastStride+dx*elemBytes {
+		return nil
+	}
+	originRecorded := c.origins == nil
+	m := imgSampler.inverse.Mul(c.inverse)
+	fdx, fdy := imgSampler.fdx, imgSampler.fdy
+	dpx, dpy := m[0]*step*fdx, -m[1]*step*fdy
+	interp := imgSampler.interpolate
+	normal := modeCode == codecpdf.BlendNormal32
+	hasMask := mask != nil
+	axisAligned := dpy == 0
+	marginX := max(1e-9, fdx*1e-12)
+	marginY := max(1e-9, fdy*1e-12)
+	var loX, hiX, loY, hiY float64
+	if interp {
+		if dx >= 2 && dy >= 2 {
+			loX, hiX = 0.5+marginX, fdx-0.5-marginX
+			loY, hiY = 0.5+marginY, fdy-0.5-marginY
+		}
+	} else {
+		loX, hiX = marginX, fdx-marginX
+		loY, hiY = marginY, fdy-marginY
+	}
+	blend24 := func(tp *codecpdf.CompositePixel32P, sr, sg, sb, shape, opacity float32, opaqueFull bool) {
+		if opaqueFull && normal {
+			*tp = codecpdf.CompositePixel32P{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+			return
+		}
+		sa := shape * opacity
+		if normal {
+			if sa > 0 {
+				if sa > 1 {
+					sa = 1
+				}
+				invA := 1 - sa
+				tp.R = sr*sa + tp.R*invA
+				tp.G = sg*sa + tp.G*invA
+				tp.B = sb*sa + tp.B*invA
+				tp.Alpha = sa + tp.Alpha*invA
+				tp.Effect = sa + tp.Effect*invA
+			}
+			tp.Shape = shape + tp.Shape*(1-shape)
+			if tp.Effect > tp.Shape {
+				tp.Effect = tp.Shape
+			}
+			return
+		}
+		_ = codecpdf.CompositeOver32PWithMode(tp, sr, sg, sb, sa, space, mode, modeCode)
+		tp.Shape = shape + tp.Shape*(1-shape)
+		if tp.Effect > tp.Shape {
+			tp.Effect = tp.Shape
+		}
+	}
+	sampleClamp := func(px, py float64) (float32, float32, float32, bool) {
+		if px < 0 || px > fdx || py < 0 || py > fdy {
+			return 0, 0, 0, false
+		}
+		if interp {
+			tx, ty := px-0.5, py-0.5
+			ix, iy := int(math.Floor(tx)), int(math.Floor(ty))
+			wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
+			x0, x1 := max(0, min(dx-1, ix)), max(0, min(dx-1, ix+1))
+			y0, y1 := max(0, min(dy-1, iy)), max(0, min(dy-1, iy+1))
+			omx, omy := 1-wx, 1-wy
+			w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+			if isRGBA {
+				o00, o10 := y0*fastStride+x0*4, y0*fastStride+x1*4
+				o01, o11 := y1*fastStride+x0*4, y1*fastStride+x1*4
+				sr := codecpdf.Inv255LUT32[fastPix[o00]]*w00 + codecpdf.Inv255LUT32[fastPix[o10]]*w10 + codecpdf.Inv255LUT32[fastPix[o01]]*w01 + codecpdf.Inv255LUT32[fastPix[o11]]*w11
+				sg := codecpdf.Inv255LUT32[fastPix[o00+1]]*w00 + codecpdf.Inv255LUT32[fastPix[o10+1]]*w10 + codecpdf.Inv255LUT32[fastPix[o01+1]]*w01 + codecpdf.Inv255LUT32[fastPix[o11+1]]*w11
+				sb := codecpdf.Inv255LUT32[fastPix[o00+2]]*w00 + codecpdf.Inv255LUT32[fastPix[o10+2]]*w10 + codecpdf.Inv255LUT32[fastPix[o01+2]]*w01 + codecpdf.Inv255LUT32[fastPix[o11+2]]*w11
+				if graySpace {
+					sg, sb = sr, sr
+				}
+				return sr, sg, sb, true
+			}
+			sr := codecpdf.Inv255LUT32[fastPix[y0*fastStride+x0]]*w00 + codecpdf.Inv255LUT32[fastPix[y0*fastStride+x1]]*w10 + codecpdf.Inv255LUT32[fastPix[y1*fastStride+x0]]*w01 + codecpdf.Inv255LUT32[fastPix[y1*fastStride+x1]]*w11
+			return sr, sr, sr, true
+		}
+		sx := max(0, min(dx-1, int(math.Floor(px))))
+		sy := max(0, min(dy-1, int(math.Floor(py))))
+		if isRGBA {
+			off := sy*fastStride + sx*4
+			sr := codecpdf.Inv255LUT32[fastPix[off]]
+			sg := codecpdf.Inv255LUT32[fastPix[off+1]]
+			sb := codecpdf.Inv255LUT32[fastPix[off+2]]
+			if graySpace {
+				sg, sb = sr, sr
+			}
+			return sr, sg, sb, true
+		}
+		if imgSampler.hasGrayLUT {
+			c3 := imgSampler.grayLUT[fastPix[sy*fastStride+sx]]
+			return c3[0], c3[1], c3[2], true
+		}
+		sr := codecpdf.Inv255LUT32[fastPix[sy*fastStride+sx]]
+		return sr, sr, sr, true
+	}
+	covW := covRect.Dx()
+	for y := region.Min.Y; y < region.Max.Y; y++ {
+		if y&15 == 0 {
+			if err := c.importer.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		var covRow []byte
+		if !fullCov {
+			covRow = codecpdf.CoverageRow(coverage, y-covRect.Min.Y, 0, covW)
+		}
+		rowStart := y*c.width + region.Min.X
+		dstRow := pixels[rowStart : rowStart+n]
+		var maskRow []float32
+		if hasMask {
+			maskRow = mask[rowStart : rowStart+n]
+		}
+		uv0 := m.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
+		px0, py0 := uv0.X*fdx, (1-uv0.Y)*fdy
+		innerL, innerR := pdfClampLinearSpan(n, px0, dpx, loX, hiX)
+		if innerL < innerR {
+			yl, yr := pdfClampLinearSpan(n, py0, dpy, loY, hiY)
+			innerL, innerR = max(innerL, yl), min(innerR, yr)
+			if innerL > innerR {
+				innerL, innerR = 0, 0
+			}
+		}
+		runClamp := func(start, end int) {
+			for i := start; i < end; i++ {
+				var shape float32
+				var fullA bool
+				if fullCov {
+					shape, fullA = 1, true
+				} else {
+					aByte := covRow[4*i+3]
+					if aByte == 0 {
+						continue
+					}
+					shape = codecpdf.Inv255LUT32[aByte]
+					fullA = aByte == 255
+				}
+				sr, sg, sb, inBounds := sampleClamp(px0+float64(i)*dpx, py0+float64(i)*dpy)
+				if !inBounds {
+					if useImageShape {
+						continue
+					}
+					if !originRecorded {
+						c.recordNodeOrigin(node)
+						originRecorded = true
+					}
+					tp := &dstRow[i]
+					tp.Shape = shape + tp.Shape*(1-shape)
+					if tp.Effect > tp.Shape {
+						tp.Effect = tp.Shape
+					}
+					continue
+				}
+				if !originRecorded {
+					c.recordNodeOrigin(node)
+					originRecorded = true
+				}
+				op := pa
+				if hasMask {
+					op *= maskRow[i]
+				}
+				blend24(&dstRow[i], sr, sg, sb, shape, op, fullA && op >= 1)
+			}
+		}
+		if innerL > 0 {
+			runClamp(0, innerL)
+		}
+		if innerL < innerR {
+			span := innerR - innerL
+			if axisAligned {
+				if !interp {
+					sy := int(py0)
+					rowPix := fastPix[sy*fastStride:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx, dpx, span, dx-1)
+					if isRGBA && fullCov && !hasMask && pa >= 1 && normal {
+						if !originRecorded {
+							c.recordNodeOrigin(node)
+							originRecorded = true
+						}
+						if useFixed && !graySpace {
+							for i := innerL; i < innerR; i++ {
+								off := int(fx>>pdfImgFracBits) * 4
+								fx += dfx
+								dstRow[i] = codecpdf.CompositePixel32P{R: codecpdf.Inv255LUT32[rowPix[off]], G: codecpdf.Inv255LUT32[rowPix[off+1]], B: codecpdf.Inv255LUT32[rowPix[off+2]], Alpha: 1, Effect: 1, Shape: 1}
+							}
+						} else {
+							curX := px0 + float64(innerL)*dpx
+							for i := innerL; i < innerR; i++ {
+								off := int(curX) * 4
+								curX += dpx
+								sr := codecpdf.Inv255LUT32[rowPix[off]]
+								sg, sb := sr, sr
+								if !graySpace {
+									sg, sb = codecpdf.Inv255LUT32[rowPix[off+1]], codecpdf.Inv255LUT32[rowPix[off+2]]
+								}
+								dstRow[i] = codecpdf.CompositePixel32P{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+							}
+						}
+					} else {
+						curX := px0 + float64(innerL)*dpx
+						for i := innerL; i < innerR; i++ {
+							var sx int
+							if useFixed {
+								sx = int(fx >> pdfImgFracBits)
+								fx += dfx
+							} else {
+								sx = int(curX)
+								curX += dpx
+							}
+							var shape float32
+							var fullA bool
+							if fullCov {
+								shape, fullA = 1, true
+							} else {
+								aByte := covRow[4*i+3]
+								if aByte == 0 {
+									continue
+								}
+								shape = codecpdf.Inv255LUT32[aByte]
+								fullA = aByte == 255
+							}
+							if !originRecorded {
+								c.recordNodeOrigin(node)
+								originRecorded = true
+							}
+							var sr, sg, sb float32
+							if isRGBA {
+								off := sx * 4
+								sr = codecpdf.Inv255LUT32[rowPix[off]]
+								if graySpace {
+									sg, sb = sr, sr
+								} else {
+									sg, sb = codecpdf.Inv255LUT32[rowPix[off+1]], codecpdf.Inv255LUT32[rowPix[off+2]]
+								}
+							} else if imgSampler.hasGrayLUT {
+								c3 := imgSampler.grayLUT[rowPix[sx]]
+								sr, sg, sb = c3[0], c3[1], c3[2]
+							} else {
+								sr = codecpdf.Inv255LUT32[rowPix[sx]]
+								sg, sb = sr, sr
+							}
+							op := pa
+							if hasMask {
+								op *= maskRow[i]
+							}
+							blend24(&dstRow[i], sr, sg, sb, shape, op, fullA && op >= 1)
+						}
+					}
+				} else {
+					ty := py0 - 0.5
+					iy := int(ty)
+					wy := float32(ty - float64(iy))
+					omy := 1 - wy
+					row0 := fastPix[iy*fastStride:]
+					row1 := fastPix[(iy+1)*fastStride:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx-0.5, dpx, span, dx-2)
+					curTX := px0 + float64(innerL)*dpx - 0.5
+					for i := innerL; i < innerR; i++ {
+						var ix int
+						var wx float32
+						if useFixed {
+							ix = int(fx >> pdfImgFracBits)
+							wx = float32(uint32(fx)) * pdfImgInvFracF32
+							fx += dfx
+						} else {
+							ix = int(curTX)
+							wx = float32(curTX - float64(ix))
+							curTX += dpx
+						}
+						var shape float32
+						var fullA bool
+						if fullCov {
+							shape, fullA = 1, true
+						} else {
+							aByte := covRow[4*i+3]
+							if aByte == 0 {
+								continue
+							}
+							shape = codecpdf.Inv255LUT32[aByte]
+							fullA = aByte == 255
+						}
+						if !originRecorded {
+							c.recordNodeOrigin(node)
+							originRecorded = true
+						}
+						omx := 1 - wx
+						w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+						var sr, sg, sb float32
+						if isRGBA {
+							o := ix * 4
+							sr = codecpdf.Inv255LUT32[row0[o]]*w00 + codecpdf.Inv255LUT32[row0[o+4]]*w10 + codecpdf.Inv255LUT32[row1[o]]*w01 + codecpdf.Inv255LUT32[row1[o+4]]*w11
+							if graySpace {
+								sg, sb = sr, sr
+							} else {
+								sg = codecpdf.Inv255LUT32[row0[o+1]]*w00 + codecpdf.Inv255LUT32[row0[o+5]]*w10 + codecpdf.Inv255LUT32[row1[o+1]]*w01 + codecpdf.Inv255LUT32[row1[o+5]]*w11
+								sb = codecpdf.Inv255LUT32[row0[o+2]]*w00 + codecpdf.Inv255LUT32[row0[o+6]]*w10 + codecpdf.Inv255LUT32[row1[o+2]]*w01 + codecpdf.Inv255LUT32[row1[o+6]]*w11
+							}
+						} else {
+							sr = codecpdf.Inv255LUT32[row0[ix]]*w00 + codecpdf.Inv255LUT32[row0[ix+1]]*w10 + codecpdf.Inv255LUT32[row1[ix]]*w01 + codecpdf.Inv255LUT32[row1[ix+1]]*w11
+							sg, sb = sr, sr
+						}
+						op := pa
+						if hasMask {
+							op *= maskRow[i]
+						}
+						blend24(&dstRow[i], sr, sg, sb, shape, op, fullA && op >= 1)
+					}
+				}
+			} else {
+				runClamp(innerL, innerR)
+			}
+		}
+		if innerR < n {
+			runClamp(innerR, n)
+		}
+	}
+	return nil
+}
+
+// drawImage16Fast32P 在24字节预乘缓冲上以轴对齐行外提与零除法预乘插值完成16位带透明通道图像合成
+// 入参: imgSampler 就绪16位图像采样器, coverage 可选覆盖图像, covRect 覆盖范围, fullCov 是否满覆盖, step 像素毫米步长, pa 画刷不透明度, mask 可选单精度软蒙版, pixels 目标预乘缓冲, space 混合空间, mode 混合模式名, modeCode 预映射枚举, graySpace 是否灰度空间, useImageShape 是否图像形状语义, node 所属图像节点
+// 返回: error 混合或取消错误
+func (c *pdfCompositor) drawImage16Fast32P(imgSampler *pdfCompositeImageSampler, coverage image.Image, covRect image.Rectangle, fullCov bool, step float64, pa float32, mask []float32, pixels []codecpdf.CompositePixel32P, space *pdfgo.ColorSpace, mode pdfgo.Name, modeCode codecpdf.BlendMode32, graySpace, useImageShape bool, node pdfCompositeNode) error {
+	region := covRect
+	n := region.Dx()
+	if n <= 0 || region.Dy() <= 0 {
+		return nil
+	}
+	dx, dy := imgSampler.dx, imgSampler.dy
+	pix16 := imgSampler.fastPix16
+	isRGBA := imgSampler.fastKind == pdfImageSampleRGBA16
+	elemWords := 2
+	if isRGBA {
+		elemWords = 4
+	}
+	if dx <= 0 || dy <= 0 || len(pix16) == 0 || uint64(dx) > uint64(len(pix16)/elemWords)/uint64(dy) {
+		return nil
+	}
+	originRecorded := c.origins == nil
+	m := imgSampler.inverse.Mul(c.inverse)
+	fdx, fdy := imgSampler.fdx, imgSampler.fdy
+	dpx, dpy := m[0]*step*fdx, -m[1]*step*fdy
+	interp := imgSampler.interpolate
+	normal := modeCode == codecpdf.BlendNormal32
+	hasMask := mask != nil
+	axisAligned := dpy == 0
+	marginX := max(1e-9, fdx*1e-12)
+	marginY := max(1e-9, fdy*1e-12)
+	var loX, hiX, loY, hiY float64
+	if interp {
+		if dx >= 2 && dy >= 2 {
+			loX, hiX = 0.5+marginX, fdx-0.5-marginX
+			loY, hiY = 0.5+marginY, fdy-0.5-marginY
+		}
+	} else {
+		loX, hiX = marginX, fdx-marginX
+		loY, hiY = marginY, fdy-marginY
+	}
+	blendPremul24 := func(tp *codecpdf.CompositePixel32P, pr, pg, pb, imgAlpha, shape, opacity float32, fullA bool) {
+		if imgAlpha <= 0 {
+			if useImageShape {
+				return
+			}
+			if !originRecorded {
+				c.recordNodeOrigin(node)
+				originRecorded = true
+			}
+			tp.Shape = shape + tp.Shape*(1-shape)
+			if tp.Effect > tp.Shape {
+				tp.Effect = tp.Shape
+			}
+			return
+		}
+		k := shape * opacity
+		if useImageShape {
+			shape *= imgAlpha
+			if shape <= 0 {
+				return
+			}
+		}
+		if !originRecorded {
+			c.recordNodeOrigin(node)
+			originRecorded = true
+		}
+		sa := imgAlpha * k
+		if normal {
+			if fullA && imgAlpha >= 1 && opacity >= 1 {
+				sr, sg, sb := pr, pg, pb
+				if sr > 1 {
+					sr = 1
+				}
+				if sg > 1 {
+					sg = 1
+				}
+				if sb > 1 {
+					sb = 1
+				}
+				*tp = codecpdf.CompositePixel32P{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+				return
+			}
+			if sa > 0 {
+				if sa > 1 {
+					sa = 1
+					k = 1 / imgAlpha
+				}
+				invA := 1 - sa
+				tp.R = pr*k + tp.R*invA
+				tp.G = pg*k + tp.G*invA
+				tp.B = pb*k + tp.B*invA
+				tp.Alpha = sa + tp.Alpha*invA
+				tp.Effect = sa + tp.Effect*invA
+			}
+			tp.Shape = shape + tp.Shape*(1-shape)
+			if tp.Effect > tp.Shape {
+				tp.Effect = tp.Shape
+			}
+			return
+		}
+		invA := 1 / imgAlpha
+		sr, sg, sb := pr*invA, pg*invA, pb*invA
+		if sr > 1 {
+			sr = 1
+		}
+		if sg > 1 {
+			sg = 1
+		}
+		if sb > 1 {
+			sb = 1
+		}
+		_ = codecpdf.CompositeOver32PWithMode(tp, sr, sg, sb, sa, space, mode, modeCode)
+		tp.Shape = shape + tp.Shape*(1-shape)
+		if tp.Effect > tp.Shape {
+			tp.Effect = tp.Shape
+		}
+	}
+	sampleClamp := func(px, py float64) (float32, float32, float32, float32, bool) {
+		if px < 0 || px > fdx || py < 0 || py > fdy {
+			return 0, 0, 0, 0, false
+		}
+		if interp {
+			tx, ty := px-0.5, py-0.5
+			ix, iy := int(math.Floor(tx)), int(math.Floor(ty))
+			wx, wy := float32(tx-float64(ix)), float32(ty-float64(iy))
+			x0, x1 := max(0, min(dx-1, ix)), max(0, min(dx-1, ix+1))
+			y0, y1 := max(0, min(dy-1, iy)), max(0, min(dy-1, iy+1))
+			omx, omy := 1-wx, 1-wy
+			w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+			if isRGBA {
+				o00, o10 := (y0*dx+x0)*4, (y0*dx+x1)*4
+				o01, o11 := (y1*dx+x0)*4, (y1*dx+x1)*4
+				aw00 := float32(pix16[o00+3]) * pdfInv65535F32 * w00
+				aw10 := float32(pix16[o10+3]) * pdfInv65535F32 * w10
+				aw01 := float32(pix16[o01+3]) * pdfInv65535F32 * w01
+				aw11 := float32(pix16[o11+3]) * pdfInv65535F32 * w11
+				alpha := aw00 + aw10 + aw01 + aw11
+				if alpha <= 0 {
+					return 0, 0, 0, 0, true
+				}
+				pr := (float32(pix16[o00])*aw00 + float32(pix16[o10])*aw10 + float32(pix16[o01])*aw01 + float32(pix16[o11])*aw11) * pdfInv65535F32
+				if pr > alpha {
+					pr = alpha
+				}
+				if graySpace {
+					return pr, pr, pr, alpha, true
+				}
+				pg := (float32(pix16[o00+1])*aw00 + float32(pix16[o10+1])*aw10 + float32(pix16[o01+1])*aw01 + float32(pix16[o11+1])*aw11) * pdfInv65535F32
+				pb := (float32(pix16[o00+2])*aw00 + float32(pix16[o10+2])*aw10 + float32(pix16[o01+2])*aw01 + float32(pix16[o11+2])*aw11) * pdfInv65535F32
+				if pg > alpha {
+					pg = alpha
+				}
+				if pb > alpha {
+					pb = alpha
+				}
+				return pr, pg, pb, alpha, true
+			}
+			o00, o10 := (y0*dx+x0)*2, (y0*dx+x1)*2
+			o01, o11 := (y1*dx+x0)*2, (y1*dx+x1)*2
+			aw00 := float32(pix16[o00+1]) * pdfInv65535F32 * w00
+			aw10 := float32(pix16[o10+1]) * pdfInv65535F32 * w10
+			aw01 := float32(pix16[o01+1]) * pdfInv65535F32 * w01
+			aw11 := float32(pix16[o11+1]) * pdfInv65535F32 * w11
+			alpha := aw00 + aw10 + aw01 + aw11
+			if alpha <= 0 {
+				return 0, 0, 0, 0, true
+			}
+			pr := (float32(pix16[o00])*aw00 + float32(pix16[o10])*aw10 + float32(pix16[o01])*aw01 + float32(pix16[o11])*aw11) * pdfInv65535F32
+			if pr > alpha {
+				pr = alpha
+			}
+			return pr, pr, pr, alpha, true
+		}
+		sx := max(0, min(dx-1, int(math.Floor(px))))
+		sy := max(0, min(dy-1, int(math.Floor(py))))
+		if isRGBA {
+			off := (sy*dx + sx) * 4
+			a16 := pix16[off+3]
+			if a16 == 0 {
+				return 0, 0, 0, 0, true
+			}
+			alpha := float32(a16) * pdfInv65535F32
+			scale := alpha * pdfInv65535F32
+			pr := float32(pix16[off]) * scale
+			if graySpace {
+				return pr, pr, pr, alpha, true
+			}
+			return pr, float32(pix16[off+1]) * scale, float32(pix16[off+2]) * scale, alpha, true
+		}
+		off := (sy*dx + sx) * 2
+		a16 := pix16[off+1]
+		if a16 == 0 {
+			return 0, 0, 0, 0, true
+		}
+		alpha := float32(a16) * pdfInv65535F32
+		pr := float32(pix16[off]) * (alpha * pdfInv65535F32)
+		return pr, pr, pr, alpha, true
+	}
+	covW := covRect.Dx()
+	rowWords := dx * elemWords
+	for y := region.Min.Y; y < region.Max.Y; y++ {
+		if y&15 == 0 {
+			if err := c.importer.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		var covRow []byte
+		if !fullCov {
+			covRow = codecpdf.CoverageRow(coverage, y-covRect.Min.Y, 0, covW)
+		}
+		rowStart := y*c.width + region.Min.X
+		dstRow := pixels[rowStart : rowStart+n]
+		var maskRow []float32
+		if hasMask {
+			maskRow = mask[rowStart : rowStart+n]
+		}
+		uv0 := m.Apply(pdfgo.Point{X: c.box.X + (float64(region.Min.X)+.5)*step, Y: c.box.Y + (float64(y)+.5)*step})
+		px0, py0 := uv0.X*fdx, (1-uv0.Y)*fdy
+		innerL, innerR := pdfClampLinearSpan(n, px0, dpx, loX, hiX)
+		if innerL < innerR {
+			yl, yr := pdfClampLinearSpan(n, py0, dpy, loY, hiY)
+			innerL, innerR = max(innerL, yl), min(innerR, yr)
+			if innerL > innerR {
+				innerL, innerR = 0, 0
+			}
+		}
+		runClamp := func(start, end int) {
+			for i := start; i < end; i++ {
+				var shape float32
+				var fullA bool
+				if fullCov {
+					shape, fullA = 1, true
+				} else {
+					aByte := covRow[4*i+3]
+					if aByte == 0 {
+						continue
+					}
+					shape = codecpdf.Inv255LUT32[aByte]
+					fullA = aByte == 255
+				}
+				pr, pg, pb, imgAlpha, inBounds := sampleClamp(px0+float64(i)*dpx, py0+float64(i)*dpy)
+				if !inBounds {
+					if useImageShape {
+						continue
+					}
+					if !originRecorded {
+						c.recordNodeOrigin(node)
+						originRecorded = true
+					}
+					tp := &dstRow[i]
+					tp.Shape = shape + tp.Shape*(1-shape)
+					if tp.Effect > tp.Shape {
+						tp.Effect = tp.Shape
+					}
+					continue
+				}
+				op := pa
+				if hasMask {
+					op *= maskRow[i]
+				}
+				blendPremul24(&dstRow[i], pr, pg, pb, imgAlpha, shape, op, fullA)
+			}
+		}
+		if innerL > 0 {
+			runClamp(0, innerL)
+		}
+		if innerL < innerR {
+			span := innerR - innerL
+			if axisAligned {
+				if !interp {
+					sy := int(py0)
+					row16 := pix16[sy*rowWords:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx, dpx, span, dx-1)
+					curX := px0 + float64(innerL)*dpx
+					for i := innerL; i < innerR; i++ {
+						var sx int
+						if useFixed {
+							sx = int(fx >> pdfImgFracBits)
+							fx += dfx
+						} else {
+							sx = int(curX)
+							curX += dpx
+						}
+						var shape float32
+						var fullA bool
+						if fullCov {
+							shape, fullA = 1, true
+						} else {
+							aByte := covRow[4*i+3]
+							if aByte == 0 {
+								continue
+							}
+							shape = codecpdf.Inv255LUT32[aByte]
+							fullA = aByte == 255
+						}
+						op := pa
+						if hasMask {
+							op *= maskRow[i]
+						}
+						if isRGBA {
+							off := sx * 4
+							a16 := row16[off+3]
+							if a16 == 65535 && fullA && op >= 1 && normal {
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								sr := float32(row16[off]) * pdfInv65535F32
+								sg, sb := sr, sr
+								if !graySpace {
+									sg, sb = float32(row16[off+1])*pdfInv65535F32, float32(row16[off+2])*pdfInv65535F32
+								}
+								dstRow[i] = codecpdf.CompositePixel32P{R: sr, G: sg, B: sb, Alpha: 1, Effect: 1, Shape: 1}
+								continue
+							}
+							if a16 == 0 {
+								if !useImageShape {
+									if !originRecorded {
+										c.recordNodeOrigin(node)
+										originRecorded = true
+									}
+									tp := &dstRow[i]
+									tp.Shape = shape + tp.Shape*(1-shape)
+									if tp.Effect > tp.Shape {
+										tp.Effect = tp.Shape
+									}
+								}
+								continue
+							}
+							alpha := float32(a16) * pdfInv65535F32
+							scale := alpha * pdfInv65535F32
+							pr := float32(row16[off]) * scale
+							pg, pb := pr, pr
+							if !graySpace {
+								pg, pb = float32(row16[off+1])*scale, float32(row16[off+2])*scale
+							}
+							if normal {
+								k := shape * op
+								effShape := shape
+								if useImageShape {
+									effShape *= alpha
+									if effShape <= 0 {
+										continue
+									}
+								}
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								sa := alpha * k
+								tp := &dstRow[i]
+								if sa > 0 {
+									if sa > 1 {
+										sa = 1
+										k = 1 / alpha
+									}
+									invA := 1 - sa
+									tp.R = pr*k + tp.R*invA
+									tp.G = pg*k + tp.G*invA
+									tp.B = pb*k + tp.B*invA
+									tp.Alpha = sa + tp.Alpha*invA
+									tp.Effect = sa + tp.Effect*invA
+								}
+								tp.Shape = effShape + tp.Shape*(1-effShape)
+								if tp.Effect > tp.Shape {
+									tp.Effect = tp.Shape
+								}
+								continue
+							}
+							blendPremul24(&dstRow[i], pr, pg, pb, alpha, shape, op, fullA)
+						} else {
+							off := sx * 2
+							a16 := row16[off+1]
+							if a16 == 65535 && fullA && op >= 1 && normal {
+								if !originRecorded {
+									c.recordNodeOrigin(node)
+									originRecorded = true
+								}
+								sr := float32(row16[off]) * pdfInv65535F32
+								dstRow[i] = codecpdf.CompositePixel32P{R: sr, G: sr, B: sr, Alpha: 1, Effect: 1, Shape: 1}
+								continue
+							}
+							if a16 == 0 {
+								blendPremul24(&dstRow[i], 0, 0, 0, 0, shape, op, fullA)
+								continue
+							}
+							alpha := float32(a16) * pdfInv65535F32
+							pr := float32(row16[off]) * (alpha * pdfInv65535F32)
+							blendPremul24(&dstRow[i], pr, pr, pr, alpha, shape, op, fullA)
+						}
+					}
+				} else {
+					ty := py0 - 0.5
+					iy := int(ty)
+					wy := float32(ty - float64(iy))
+					omy := 1 - wy
+					row0 := pix16[iy*rowWords:]
+					row1 := pix16[(iy+1)*rowWords:]
+					fx, dfx, useFixed := pdfFixedSpanSafe(px0+float64(innerL)*dpx-0.5, dpx, span, dx-2)
+					curTX := px0 + float64(innerL)*dpx - 0.5
+					for i := innerL; i < innerR; i++ {
+						var ix int
+						var wx float32
+						if useFixed {
+							ix = int(fx >> pdfImgFracBits)
+							wx = float32(uint32(fx)) * pdfImgInvFracF32
+							fx += dfx
+						} else {
+							ix = int(curTX)
+							wx = float32(curTX - float64(ix))
+							curTX += dpx
+						}
+						var shape float32
+						var fullA bool
+						if fullCov {
+							shape, fullA = 1, true
+						} else {
+							aByte := covRow[4*i+3]
+							if aByte == 0 {
+								continue
+							}
+							shape = codecpdf.Inv255LUT32[aByte]
+							fullA = aByte == 255
+						}
+						omx := 1 - wx
+						w00, w10, w01, w11 := omx*omy, wx*omy, omx*wy, wx*wy
+						op := pa
+						if hasMask {
+							op *= maskRow[i]
+						}
+						if isRGBA {
+							o := ix * 4
+							aw00 := float32(row0[o+3]) * pdfInv65535F32 * w00
+							aw10 := float32(row0[o+7]) * pdfInv65535F32 * w10
+							aw01 := float32(row1[o+3]) * pdfInv65535F32 * w01
+							aw11 := float32(row1[o+7]) * pdfInv65535F32 * w11
+							alpha := aw00 + aw10 + aw01 + aw11
+							if alpha <= 0 {
+								blendPremul24(&dstRow[i], 0, 0, 0, 0, shape, op, fullA)
+								continue
+							}
+							pr := (float32(row0[o])*aw00 + float32(row0[o+4])*aw10 + float32(row1[o])*aw01 + float32(row1[o+4])*aw11) * pdfInv65535F32
+							if pr > alpha {
+								pr = alpha
+							}
+							pg, pb := pr, pr
+							if !graySpace {
+								pg = (float32(row0[o+1])*aw00 + float32(row0[o+5])*aw10 + float32(row1[o+1])*aw01 + float32(row1[o+5])*aw11) * pdfInv65535F32
+								pb = (float32(row0[o+2])*aw00 + float32(row0[o+6])*aw10 + float32(row1[o+2])*aw01 + float32(row1[o+6])*aw11) * pdfInv65535F32
+								if pg > alpha {
+									pg = alpha
+								}
+								if pb > alpha {
+									pb = alpha
+								}
+							}
+							blendPremul24(&dstRow[i], pr, pg, pb, alpha, shape, op, fullA)
+						} else {
+							o := ix * 2
+							aw00 := float32(row0[o+1]) * pdfInv65535F32 * w00
+							aw10 := float32(row0[o+3]) * pdfInv65535F32 * w10
+							aw01 := float32(row1[o+1]) * pdfInv65535F32 * w01
+							aw11 := float32(row1[o+3]) * pdfInv65535F32 * w11
+							alpha := aw00 + aw10 + aw01 + aw11
+							if alpha <= 0 {
+								blendPremul24(&dstRow[i], 0, 0, 0, 0, shape, op, fullA)
+								continue
+							}
+							pr := (float32(row0[o])*aw00 + float32(row0[o+2])*aw10 + float32(row1[o])*aw01 + float32(row1[o+2])*aw11) * pdfInv65535F32
+							if pr > alpha {
+								pr = alpha
+							}
+							blendPremul24(&dstRow[i], pr, pr, pr, alpha, shape, op, fullA)
+						}
+					}
+				}
+			} else {
+				runClamp(innerL, innerR)
+			}
+		}
+		if innerR < n {
+			runClamp(innerR, n)
+		}
 	}
 	return nil
 }

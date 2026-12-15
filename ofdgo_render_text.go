@@ -74,6 +74,14 @@ type directGlyphRun struct {
 	textRun TextRun
 }
 
+// resolvedClip 保存值类型轴对齐矩形裁剪快轨或复杂路径裁剪，避免常规Boundary裁剪分配GeometryPath
+type resolvedClip struct {
+	rect    Box
+	hasRect bool
+	empty   bool
+	path    *GeometryPath
+}
+
 // renderObjectMatrix 统一边界、局部变换与父变换的组合顺序
 // 入参: boundary 对象边界, local 局部矩阵, state 继承状态
 // 返回: Matrix 页面矩阵, Matrix 不含边界平移的组合矩阵
@@ -153,10 +161,14 @@ func preparedFontBold(prepared *PreparedFont, metrics FontMetrics) bool {
 	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
 		return sfntTablesBold(sfnt.Tables)
 	}
-	if prepared == nil || len(prepared.Data) == 0 {
+	if !prepared.available() {
 		return false
 	}
-	tables, err := basefont.FileTables(prepared.Data, 0)
+	data, err := prepared.materializeData()
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	tables, err := basefont.FileTables(data, 0)
 	if err != nil {
 		return false
 	}
@@ -170,10 +182,14 @@ func preparedFontItalic(prepared *PreparedFont, metrics FontMetrics) bool {
 	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
 		return sfntTablesItalic(sfnt.Tables)
 	}
-	if prepared == nil || len(prepared.Data) == 0 {
+	if !prepared.available() {
 		return false
 	}
-	tables, err := basefont.FileTables(prepared.Data, 0)
+	data, err := prepared.materializeData()
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	tables, err := basefont.FileTables(data, 0)
 	if err != nil {
 		return false
 	}
@@ -246,7 +262,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	if state.Hidden || object.Visible != nil && !*object.Visible {
 		return directGlyphRun{}, true, nil
 	}
-	if state.Clip != nil && len(*state.Clip) == 0 {
+	if state.clipEmpty() {
 		return directGlyphRun{}, true, nil
 	}
 	var geometry GeometryBackend
@@ -268,11 +284,11 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	}
 	local := NewMatrix(object.CTM)
 	matrix, linear := renderObjectMatrix(object.Boundary, local, state)
-	clip, err := r.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	rc, err := r.resolveObjectClip(object.Clips, object.Boundary, local, state)
 	if err != nil {
 		return directGlyphRun{}, false, err
 	}
-	if clip != nil && len(*clip) == 0 {
+	if rc.empty {
 		return directGlyphRun{}, true, nil
 	}
 	horizontal := object.HScale
@@ -284,13 +300,13 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	if err != nil {
 		return directGlyphRun{}, false, err
 	}
-	if len(prepared.Data) == 0 {
+	if !prepared.available() {
 		if needText {
 			return directGlyphRun{}, false, nil
 		}
 		return directGlyphRun{}, true, nil
 	}
-	metrics, err := r.preparedMetrics(prepared)
+	metrics, err := r.preparedMetricsLazy(prepared)
 	if err != nil {
 		return directGlyphRun{}, false, err
 	}
@@ -325,7 +341,9 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	upem := max(float64(sfnt.UnitsPerEm()), 1)
 	unit := size / upem
 	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
-	transforms := r.textObjectGlyphTransforms(id, object)
+	var trEntryBuf [8]textGlyphTransformEntry
+	var trGlyphBuf [16]textGlyph
+	trCursor, _, _ := r.textObjectGlyphTransformCursorInto(id, object, trEntryBuf[:0], trGlyphBuf[:0])
 	var textRun TextRun
 	var runeRemap []int
 	var lines textLineScanner
@@ -333,7 +351,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 		effectiveObj := object
 		effectiveObj.Size = size
 		rawText := effectiveObj.Text()
-		filteredText, remap, _ := filterPlaceholderRunes(rawText, effectiveObj, transforms, metrics)
+		filteredText, remap, _ := filterPlaceholderRunes(rawText, effectiveObj, trCursor, metrics)
 		runeRemap = remap
 		if filteredText != "" {
 			textRun = TextRun{ID: object.ID, Text: filteredText, Boxes: make([]Box, utf8.RuneCountInString(filteredText))}
@@ -350,12 +368,9 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	if !finite(fontMat[0]) || !finite(fontMat[1]) || !finite(fontMat[3]) || !finite(fontMat[4]) {
 		return directGlyphRun{}, false, nil
 	}
-	var clipRect Box
-	clipIsRect := false
-	if clip != nil && len(*clip) > 0 {
-		clipRect, clipIsRect = geometryRectangleBounds(*clip)
-	}
-	allInsideBoundary := object.Clips == nil && state.Clip == nil && clip != nil && clipIsRect
+	clipRect := rc.rect
+	clipIsRect := rc.hasRect
+	allInsideBoundary := clipIsRect
 	numGlyphs := sfnt.NumGlyphs()
 	totalEst := 0
 	for _, code := range object.TextCode {
@@ -365,6 +380,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	minX, minY := math.Inf(1), math.Inf(1)
 	maxX, maxY := math.Inf(-1), math.Inf(-1)
 	var scratchPlaced []GeometrySegment
+	var glyphBuf [32]textGlyph
 	codeOffset, textOffset := 0, 0
 	for _, code := range object.TextCode {
 		if needText && lines.next(code) {
@@ -374,7 +390,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 		var idBuf [64]uint16
 		var ids []uint16
 		var spans [][2]int
-		if code.Index == "" && len(transforms) == 0 {
+		if code.Index == "" && len(trCursor.entries) == 0 {
 			if len(runes) <= len(idBuf) {
 				ids = idBuf[:len(runes)]
 			} else {
@@ -391,9 +407,9 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 					spans = indexGlyphSpans(len(glyphs))
 				}
 			} else {
-				glyphs = textCodeGlyphs(runes, transforms, codeOffset)
+				glyphs = trCursor.glyphsInto(glyphBuf[:0], runes, codeOffset)
 				if needText {
-					spans = textGlyphSpans(runes, transforms, codeOffset)
+					spans = trCursor.spans(runes, codeOffset)
 				}
 			}
 			if len(glyphs) <= len(idBuf) {
@@ -478,7 +494,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 					var box Box
 					if hasShape {
 						var pathErr error
-						box, pathErr = r.resolveClippedGlyphBox(geometry, prepared, metrics, gid, size, nil, shape, transform, clip, clipIsRect, clipRect, &scratchPlaced)
+						box, pathErr = r.resolveClippedGlyphBoxResolved(geometry, prepared, metrics, gid, size, nil, shape, transform, &rc, &scratchPlaced)
 						if pathErr != nil {
 							return directGlyphRun{}, false, pathErr
 						}
@@ -497,7 +513,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 						for j := startIdx; j < endIdx && j < len(textRun.Boxes); j++ {
 							textRun.Boxes[j] = unionTextBox(textRun.Boxes[j], box)
 						}
-						if err := textRun.addGeometrySpan(geometry, startIdx, endIdx, bounds, transform, clip); err != nil {
+						if err := textRun.addGeometrySpanResolved(geometry, startIdx, endIdx, bounds, transform, &rc); err != nil {
 							return directGlyphRun{}, false, err
 						}
 					}
@@ -513,9 +529,9 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 			}
 		}
 	}
-	resultClip := clip
-	if allInsideBoundary {
-		resultClip = nil
+	var resultClip *GeometryPath
+	if !allInsideBoundary {
+		resultClip = rc.materialize()
 	}
 	if len(items) == 0 {
 		return directGlyphRun{clip: resultClip, textRun: textRun}, true, nil
@@ -661,9 +677,9 @@ func clipConvQuadByRect(quad [4]Point, rect Box) ([8]Point, int) {
 }
 
 // filterPlaceholderRunes 剔除无Unicode映射字形注入的U+00A4伪占位字符并生成字符索引重映射表
-// 入参: rawText 原始拼接文本, object 文字对象, transforms 字形变换映射, metrics 字体度量，可为nil
+// 入参: rawText 原始拼接文本, object 文字对象, cursor 有序字形变换游标, metrics 字体度量，可为nil
 // 返回: string 过滤后的纯文本, []int 字符索引重映射表, bool 是否发生过滤
-func filterPlaceholderRunes(rawText string, object TextObject, transforms map[int]textGlyphTransform, metrics FontMetrics) (string, []int, bool) {
+func filterPlaceholderRunes(rawText string, object TextObject, cursor textGlyphTransformCursor, metrics FontMetrics) (string, []int, bool) {
 	if !strings.ContainsRune(rawText, '\u00a4') {
 		return rawText, nil, false
 	}
@@ -672,13 +688,17 @@ func filterPlaceholderRunes(rawText string, object TextObject, transforms map[in
 	if hasMetrics {
 		currencyGID = metrics.GlyphIndex('\u00a4')
 	}
+	entries := cursor.entries
 	isPlaceholder := func(codePos int) bool {
-		for start, tr := range transforms {
+		for _, tr := range entries {
+			if tr.CodePosition > codePos {
+				break
+			}
 			count := tr.CodeCount
 			if count <= 0 {
 				count = 1
 			}
-			if codePos >= start && codePos < start+count {
+			if codePos >= tr.CodePosition && codePos < tr.CodePosition+count {
 				if !hasMetrics || currencyGID == 0 {
 					return true
 				}
@@ -816,7 +836,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	if state.Hidden || object.Visible != nil && !*object.Visible {
 		return result, nil
 	}
-	if state.Clip != nil && len(*state.Clip) == 0 {
+	if state.clipEmpty() {
 		return result, nil
 	}
 	size := object.Size
@@ -836,8 +856,8 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				if err != nil {
 					return nil, err
 				}
-				if len(prepared.Data) > 0 {
-					metrics, err = r.preparedMetrics(prepared)
+				if prepared.available() {
+					metrics, err = r.preparedMetricsLazy(prepared)
 					if err != nil {
 						return nil, err
 					}
@@ -852,12 +872,14 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		rawText := effectiveObj.Text()
 		if strings.ContainsRune(rawText, '\u00a4') {
 			if metrics == nil {
-				if prepared, err := r.prepareFontNative(object.Font); err == nil && len(prepared.Data) > 0 {
-					metrics, _ = r.preparedMetrics(prepared)
+				if prepared, err := r.prepareFontNative(object.Font); err == nil && prepared.available() {
+					metrics, _ = r.preparedMetricsLazy(prepared)
 				}
 			}
-			transforms := r.textObjectGlyphTransforms(object.Font, effectiveObj)
-			rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, transforms, metrics)
+			var trEntryBuf [8]textGlyphTransformEntry
+			var trGlyphBuf [16]textGlyph
+			trCursor, _, _ := r.textObjectGlyphTransformCursorInto(object.Font, effectiveObj, trEntryBuf[:0], trGlyphBuf[:0])
+			rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, trCursor, metrics)
 		}
 		if rawText != "" {
 			result.Run = TextRun{ID: object.ID, Text: rawText}
@@ -873,12 +895,18 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	local := NewMatrix(object.CTM)
 	matrix, linear := renderObjectMatrix(object.Boundary, local, state)
 	result.Matrix = matrix
-	result.Clip, err = r.objectGeometryClip(object.Clips, object.Boundary, local, state)
+	rc, err := r.resolveObjectClip(object.Clips, object.Boundary, local, state)
 	if err != nil {
 		return nil, err
 	}
-	if result.Clip != nil && len(*result.Clip) == 0 {
+	if rc.empty {
+		if mode != textPosMetricsOnly {
+			result.Clip = new(GeometryPath)
+		}
 		return result, nil
+	}
+	if mode != textPosMetricsOnly {
+		result.Clip = rc.materialize()
 	}
 	horizontal := object.HScale
 	if !finite(horizontal) || horizontal <= 0 {
@@ -889,12 +917,14 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	if err != nil {
 		return nil, err
 	}
-	if len(prepared.Data) == 0 {
+	if !prepared.available() {
 		if mode != textPosGlyphsOnly {
 			rawText := effectiveObj.Text()
 			if strings.ContainsRune(rawText, '\u00a4') {
-				transforms := r.textObjectGlyphTransforms(id, effectiveObj)
-				rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, transforms, nil)
+				var trEntryBuf [8]textGlyphTransformEntry
+				var trGlyphBuf [16]textGlyph
+				trCursor, _, _ := r.textObjectGlyphTransformCursorInto(id, effectiveObj, trEntryBuf[:0], trGlyphBuf[:0])
+				rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, trCursor, nil)
 			}
 			if rawText != "" {
 				result.Run = TextRun{ID: object.ID, Text: rawText}
@@ -912,7 +942,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		if err != nil {
 			return nil, err
 		}
-		path, err = clipGeometry(geometry, path, result.Clip)
+		path, err = clipGeometry(geometry, path, rc.materialize())
 		if err != nil {
 			return nil, err
 		}
@@ -953,11 +983,13 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	unit := size / float64(metrics.UnitsPerEm())
 	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
 	effectiveObj.TextCode = object.TextCode
-	transforms := r.textObjectGlyphTransforms(id, object)
+	var trEntryBuf [8]textGlyphTransformEntry
+	var trGlyphBuf [16]textGlyph
+	trCursor, _, _ := r.textObjectGlyphTransformCursorInto(id, object, trEntryBuf[:0], trGlyphBuf[:0])
 	var runeRemap []int
 	if mode != textPosGlyphsOnly {
 		rawText := effectiveObj.Text()
-		filteredText, remap, _ := filterPlaceholderRunes(rawText, effectiveObj, transforms, metrics)
+		filteredText, remap, _ := filterPlaceholderRunes(rawText, effectiveObj, trCursor, metrics)
 		runeRemap = remap
 		if filteredText != "" {
 			result.Run = TextRun{ID: object.ID, Text: filteredText}
@@ -984,18 +1016,14 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	if needMetrics {
 		lines = newTextLineScanner(effectiveObj)
 	}
-	var clipRect Box
-	clipIsRect := false
-	if isDefaultGeom && result.Clip != nil && len(*result.Clip) > 0 {
-		clipRect, clipIsRect = geometryRectangleBounds(*result.Clip)
-	}
-	clipEmpty := result.Clip != nil && len(*result.Clip) == 0
+	clipEmpty := rc.empty
 	var glyphBoundsProvider FontGlyphBounds
 	if isDefaultGeom && !bold && !italic {
 		glyphBoundsProvider, _ = metrics.(FontGlyphBounds)
 	}
 	lazyOutlines := !needGlyphs && glyphBoundsProvider != nil
 	var scratchPlaced []GeometrySegment
+	var glyphBuf [32]textGlyph
 	for _, code := range object.TextCode {
 		if needMetrics && lines.next(code) {
 			textOffset++
@@ -1004,7 +1032,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		var idBuf [64]uint16
 		var ids []uint16
 		var spans [][2]int
-		if code.Index == "" && len(transforms) == 0 {
+		if code.Index == "" && len(trCursor.entries) == 0 {
 			if len(runes) <= len(idBuf) {
 				ids = idBuf[:len(runes)]
 			} else {
@@ -1014,7 +1042,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				ids[i] = metrics.GlyphIndex(r)
 			}
 			if needMetrics {
-				spans = textGlyphSpans(runes, nil, codeOffset)
+				spans = trCursor.spans(runes, codeOffset)
 			}
 		} else {
 			var glyphs []textGlyph
@@ -1024,9 +1052,9 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 					spans = indexGlyphSpans(len(glyphs))
 				}
 			} else {
-				glyphs = textCodeGlyphs(runes, transforms, codeOffset)
+				glyphs = trCursor.glyphsInto(glyphBuf[:0], runes, codeOffset)
 				if needMetrics {
-					spans = textGlyphSpans(runes, transforms, codeOffset)
+					spans = trCursor.spans(runes, codeOffset)
 				}
 			}
 			if len(glyphs) <= len(idBuf) {
@@ -1092,7 +1120,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				var box Box
 				if hasShape && !clipEmpty {
 					var pathErr error
-					box, pathErr = r.resolveClippedGlyphBox(geometry, prepared, metrics, gid, size, nil, shape, transform, result.Clip, clipIsRect, clipRect, &scratchPlaced)
+					box, pathErr = r.resolveClippedGlyphBoxResolved(geometry, prepared, metrics, gid, size, nil, shape, transform, &rc, &scratchPlaced)
 					if pathErr != nil {
 						return nil, pathErr
 					}
@@ -1108,7 +1136,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 					for j := startIdx; j < endIdx && j < len(result.Run.Boxes); j++ {
 						result.Run.Boxes[j] = unionTextBox(result.Run.Boxes[j], box)
 					}
-					if err := result.Run.addGeometrySpan(geometry, startIdx, endIdx, bounds, transform, result.Clip); err != nil {
+					if err := result.Run.addGeometrySpanResolved(geometry, startIdx, endIdx, bounds, transform, &rc); err != nil {
 						return nil, err
 					}
 				}
@@ -1209,7 +1237,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 			if !needGlyphs {
 				if len(path) > 0 && !clipEmpty {
 					if isDefaultGeom {
-						box, err = r.resolveClippedGlyphBox(geometry, prepared, metrics, gid, size, path, shape, transform, result.Clip, clipIsRect, clipRect, &scratchPlaced)
+						box, err = r.resolveClippedGlyphBoxResolved(geometry, prepared, metrics, gid, size, path, shape, transform, &rc, &scratchPlaced)
 						if err != nil {
 							return nil, err
 						}
@@ -1218,7 +1246,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 						if err != nil {
 							return nil, err
 						}
-						box, err = clipGeometryBounds(geometry, placed, result.Clip)
+						box, err = clipGeometryBounds(geometry, placed, rc.materialize())
 						if err != nil {
 							return nil, err
 						}
@@ -1254,7 +1282,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				for j := startIdx; j < endIdx && j < len(result.Run.Boxes); j++ {
 					result.Run.Boxes[j] = unionTextBox(result.Run.Boxes[j], box)
 				}
-				if err := result.Run.addGeometrySpan(geometry, startIdx, endIdx, bounds, transform, result.Clip); err != nil {
+				if err := result.Run.addGeometrySpanResolved(geometry, startIdx, endIdx, bounds, transform, &rc); err != nil {
 					return nil, err
 				}
 			}
@@ -1301,13 +1329,20 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 // 入参: prepared 已包装字体
 // 返回: FontMetrics 字体度量, error 字体解析错误
 func (r *Renderer) preparedMetrics(prepared *PreparedFont) (FontMetrics, error) {
+	if prepared != nil && prepared.lazyMetrics != nil {
+		return prepared.lazyMetrics, nil
+	}
+	data, err := prepared.materializeData()
+	if err != nil {
+		return nil, err
+	}
 	if prepared.digest == ([32]byte{}) {
-		prepared.digest = r.fontDigest(prepared.Data)
+		prepared.digest = r.fontDigest(data)
 	}
 	key := prepared.digest
 	return r.fontMetrics.load(r.pageContext, key, func() (FontMetrics, int, error) {
-		metrics, err := openFontWithDigest(r.backends.Fonts, prepared.Data, key, true)
-		return metrics, len(prepared.Data) + 512, err
+		metrics, err := openFontWithDigest(r.backends.Fonts, data, key, true)
+		return metrics, len(data) + 512, err
 	})
 }
 
@@ -1386,6 +1421,41 @@ func transformAndMeasureGlyphBox(geometry GeometryBackend, path GeometryPath, tr
 		return clipGeometryBounds(geometry, placed, clip)
 	}
 	return placed.Bounds()
+}
+
+// resolveClippedGlyphBoxResolved 基于值类型矩形裁剪快轨计算字形精确边界，仅在发生截断时按需物化裁剪路径
+// 入参: geometry 几何后端, prepared 已准备字体, metrics 字体度量, gid 字形编号, size 毫米字号, emPath 已有EM轮廓或nil触发惰性加载, shape 未变换字形边界, transform 目标变换矩阵, rc 已解析裁剪, scratch 复用段切片指针
+// 返回: Box 最终字形边界, error 轮廓加载、变换或裁剪错误
+func (r *Renderer) resolveClippedGlyphBoxResolved(geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, gid uint16, size float64, emPath GeometryPath, shape Box, transform Matrix, rc *resolvedClip, scratch *[]GeometrySegment) (Box, error) {
+	if rc == nil || rc.none() {
+		return r.resolveClippedGlyphBox(geometry, prepared, metrics, gid, size, emPath, shape, transform, nil, false, Box{}, scratch)
+	}
+	if rc.empty {
+		return Box{}, nil
+	}
+	tbox := transform.TransformBox(shape)
+	if rc.hasRect && (tbox.X+tbox.W <= rc.rect.X || tbox.X >= rc.rect.X+rc.rect.W || tbox.Y+tbox.H <= rc.rect.Y || tbox.Y >= rc.rect.Y+rc.rect.H) {
+		return Box{}, nil
+	}
+	insideClip := rc.hasRect && tbox.X >= rc.rect.X && tbox.Y >= rc.rect.Y && tbox.X+tbox.W <= rc.rect.X+rc.rect.W && tbox.Y+tbox.H <= rc.rect.Y+rc.rect.H
+	if insideClip && transform.b == 0 && transform.c == 0 {
+		return tbox, nil
+	}
+	if emPath == nil {
+		var err error
+		emPath, err = r.preparedOutlineEMSingle(prepared, metrics, gid)
+		if err != nil {
+			return Box{}, err
+		}
+	}
+	if len(emPath) == 0 {
+		return Box{}, nil
+	}
+	var clipPath *GeometryPath
+	if !insideClip {
+		clipPath = rc.materialize()
+	}
+	return transformAndMeasureGlyphBox(geometry, emPath, transform.Multiply(Matrix{a: size, d: size}), clipPath, !insideClip, scratch)
 }
 
 // resolveClippedGlyphBox 计算字形在裁剪与仿射变换下的精确边界，轴对齐且全在矩形裁剪内时跳过轮廓并在需要时惰性加载EM轮廓
@@ -1552,27 +1622,97 @@ func (r *Renderer) preparedOutlinesEM(prepared *PreparedFont, metrics FontMetric
 	return result, nil
 }
 
-// objectGeometryClip 合并对象外接矩形、显式裁剪和父裁剪
+// none 判断是否存在任何有效裁剪限制
+// 返回: bool 是否无裁剪
+func (c *resolvedClip) none() bool {
+	return c == nil || (!c.empty && !c.hasRect && c.path == nil)
+}
+
+// materialize 按需物化并缓存裁剪路径指针，空裁剪或已有路径时直接返回
+// 返回: *GeometryPath 页面坐标裁剪路径
+func (c *resolvedClip) materialize() *GeometryPath {
+	if c == nil {
+		return nil
+	}
+	if c.path != nil {
+		return c.path
+	}
+	if c.empty {
+		p := new(GeometryPath)
+		c.path = p
+		return p
+	}
+	if !c.hasRect {
+		return nil
+	}
+	p := geometryRectangle(c.rect)
+	c.path = &p
+	return c.path
+}
+
+// resolveObjectClip 合并对象外接矩形、显式裁剪和父裁剪，轴对齐矩形路径全程零GeometryPath分配
 // 入参: clips 对象裁剪, boundary 边界, local 局部矩阵, state 继承状态
-// 返回: *GeometryPath 页面裁剪, error 几何错误
-func (r *Renderer) objectGeometryClip(clips *Clips, boundary string, local Matrix, state RenderState) (*GeometryPath, error) {
-	clip := state.Clip
+// 返回: resolvedClip 值类型或路径裁剪, error 几何错误
+func (r *Renderer) resolveObjectClip(clips *Clips, boundary string, local Matrix, state RenderState) (resolvedClip, error) {
+	if state.clipEmpty() {
+		return resolvedClip{empty: true}, nil
+	}
+	var rc resolvedClip
+	isDefault := r.isDefaultGeometry()
+	if state.Clip != nil {
+		rc.path = state.Clip
+		if isDefault {
+			if rect, ok := geometryRectangleBounds(*state.Clip); ok {
+				rc.rect = rect
+				rc.hasRect = true
+			}
+		}
+	} else if state.HasClipRect {
+		rc.rect = state.ClipRect
+		rc.hasRect = true
+	}
 	if boundary != "" {
 		box, err := ParseBox(boundary)
 		if err != nil {
-			return nil, err
+			return resolvedClip{}, err
 		}
 		if box.W <= 0 || box.H <= 0 {
-			return new(GeometryPath), nil
+			return resolvedClip{empty: true}, nil
 		}
 		matrix, _ := renderObjectMatrix(boundary, IdentityMatrix(), state)
-		clip, err = r.geometryExtentClip(box.W, box.H, matrix, clip)
-		if err != nil {
-			return nil, err
+		if isDefault && matrix.b == 0 && matrix.c == 0 && finite(matrix.a) && finite(matrix.d) && finite(matrix.e) && finite(matrix.f) && (rc.path == nil || rc.hasRect) {
+			if matrix.a == 0 || matrix.d == 0 {
+				return resolvedClip{empty: true}, nil
+			}
+			bRect := axisAlignedExtentBox(box.W, box.H, matrix)
+			if rc.hasRect {
+				inter, ok := intersectBox(rc.rect, bRect)
+				if !ok {
+					return resolvedClip{empty: true}, nil
+				}
+				rc = resolvedClip{rect: inter, hasRect: true}
+			} else {
+				rc = resolvedClip{rect: bRect, hasRect: true}
+			}
+		} else {
+			clip, err := r.geometryExtentClip(box.W, box.H, matrix, rc.materialize())
+			if err != nil {
+				return resolvedClip{}, err
+			}
+			if clip != nil && len(*clip) == 0 {
+				return resolvedClip{empty: true}, nil
+			}
+			rc = resolvedClip{path: clip}
+			if isDefault && clip != nil {
+				if rect, ok := geometryRectangleBounds(*clip); ok {
+					rc.rect = rect
+					rc.hasRect = true
+				}
+			}
 		}
 	}
 	if clips == nil {
-		return clip, nil
+		return rc, nil
 	}
 	matrix, _ := renderObjectMatrix(boundary, local, state)
 	if !clips.usesObjectMatrix() {
@@ -1580,17 +1720,43 @@ func (r *Renderer) objectGeometryClip(clips *Clips, boundary string, local Matri
 	}
 	geometry, err := r.Geometry()
 	if err != nil {
+		return resolvedClip{}, err
+	}
+	clip, err := geometry.Clip(r, clips, matrix, rc.materialize())
+	if err != nil {
+		return resolvedClip{}, err
+	}
+	if clip != nil && len(*clip) == 0 {
+		return resolvedClip{empty: true}, nil
+	}
+	res := resolvedClip{path: clip}
+	if isDefault && clip != nil {
+		if rect, ok := geometryRectangleBounds(*clip); ok {
+			res.rect = rect
+			res.hasRect = true
+		}
+	}
+	return res, nil
+}
+
+// objectGeometryClip 合并对象外接矩形、显式裁剪和父裁剪
+// 入参: clips 对象裁剪, boundary 边界, local 局部矩阵, state 继承状态
+// 返回: *GeometryPath 页面裁剪, error 几何错误
+func (r *Renderer) objectGeometryClip(clips *Clips, boundary string, local Matrix, state RenderState) (*GeometryPath, error) {
+	rc, err := r.resolveObjectClip(clips, boundary, local, state)
+	if err != nil {
 		return nil, err
 	}
-	return geometry.Clip(r, clips, matrix, clip)
+	return rc.materialize(), nil
 }
 
 // imageBorderClip 计算图像边框裁剪，保留父裁剪与显式Clips但豁免图像自身Boundary裁剪
 // 入参: clips 对象裁剪, boundary 图像边界, local 局部矩阵, state 继承状态
 // 返回: *GeometryPath 页面裁剪, error 几何错误
 func (r *Renderer) imageBorderClip(clips *Clips, boundary string, local Matrix, state RenderState) (*GeometryPath, error) {
+	parent := state.materializeClip()
 	if clips == nil {
-		return state.Clip, nil
+		return parent, nil
 	}
 	matrix, _ := renderObjectMatrix(boundary, local, state)
 	if !clips.usesObjectMatrix() {
@@ -1600,7 +1766,73 @@ func (r *Renderer) imageBorderClip(clips *Clips, boundary string, local Matrix, 
 	if err != nil {
 		return nil, err
 	}
-	return geometry.Clip(r, clips, matrix, state.Clip)
+	return geometry.Clip(r, clips, matrix, parent)
+}
+
+// addGeometrySpanResolved 以公共几何语义收集文字选择区域，矩形裁剪走零物化快轨
+// 入参: geometry 几何后端, start 起始字符, end 结束字符, bounds 局部范围, matrix 页面变换, rc 已解析裁剪
+// 返回: error 几何错误
+func (run *TextRun) addGeometrySpanResolved(geometry GeometryBackend, start, end int, bounds Box, matrix Matrix, rc *resolvedClip) error {
+	if rc == nil || rc.none() {
+		return run.addGeometrySpan(geometry, start, end, bounds, matrix, nil)
+	}
+	if rc.empty {
+		return nil
+	}
+	if !rc.hasRect {
+		return run.addGeometrySpan(geometry, start, end, bounds, matrix, rc.materialize())
+	}
+	inverse, ok := matrix.Invert()
+	if !ok || bounds.W <= 0 || bounds.H <= 0 {
+		return nil
+	}
+	x0, y0 := matrix.Transform(bounds.X, bounds.Y)
+	x1, y1 := matrix.Transform(bounds.X+bounds.W, bounds.Y)
+	x2, y2 := matrix.Transform(bounds.X+bounds.W, bounds.Y+bounds.H)
+	x3, y3 := matrix.Transform(bounds.X, bounds.Y+bounds.H)
+	pts, count := clipConvQuadByRect([4]Point{{X: x0, Y: y0}, {X: x1, Y: y1}, {X: x2, Y: y2}, {X: x3, Y: y3}}, rc.rect)
+	if count < 3 {
+		return nil
+	}
+	area2 := 0.0
+	for i := range count {
+		j := (i + 1) % count
+		area2 += pts[i].X*pts[j].Y - pts[j].X*pts[i].Y
+	}
+	if math.Abs(area2) <= 1e-12 {
+		return nil
+	}
+	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	for i := range count {
+		lx, ly := inverse.Transform(pts[i].X, pts[i].Y)
+		if lx < minX {
+			minX = lx
+		}
+		if lx > maxX {
+			maxX = lx
+		}
+		if ly < minY {
+			minY = ly
+		}
+		if ly > maxY {
+			maxY = ly
+		}
+	}
+	bounds = Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+	if bounds.W < 0 || bounds.H <= 0 {
+		return nil
+	}
+	matrix = matrix.Multiply(TranslationMatrix(bounds.X, bounds.Y)).Multiply(Matrix{a: bounds.W, d: bounds.H})
+	if n := len(run.Spans); n > 0 && run.Spans[n-1].Start == start && run.Spans[n-1].End == end {
+		previous := MatrixFromValues(run.Spans[n-1].Matrix)
+		if prevInv, ok := previous.Invert(); ok {
+			box := unionTextBox(Box{W: 1, H: 1}, prevInv.Multiply(matrix).TransformBox(Box{W: 1, H: 1}))
+			matrix = previous.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(Matrix{a: box.W, d: box.H})
+		}
+		run.Spans = run.Spans[:n-1]
+	}
+	run.Spans = append(run.Spans, TextSpan{Start: start, End: end, Matrix: matrix.Values()})
+	return nil
 }
 
 // addGeometrySpan 以公共几何语义收集文字选择区域，保留旋转和斜切

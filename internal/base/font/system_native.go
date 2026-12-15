@@ -29,22 +29,225 @@ import (
 // defaultSystemFontProbe 保存进程级共享的系统字体多阶段探测实例
 var defaultSystemFontProbe systemFontProbe
 
+// wellKnownSystemFontFiles 维护Tier-00静态知名路径直探表，命中时零注册表枚举与零目录扫描
+var wellKnownSystemFontFiles = buildWellKnownSystemFontFiles()
+
+// wellKnownFontEntry 描述常见系统字体的常规、粗体、斜体与粗斜体静态知名文件名
+type wellKnownFontEntry struct {
+	regular    []string
+	bold       []string
+	italic     []string
+	boldItalic []string
+}
+
 // systemFontProbe 维护系统字体注册表索引、目录文件名索引、按需单文件探测缓存与全量回退索引
 type systemFontProbe struct {
-	regOnce   sync.Once
-	regFiles  []string
-	regIndex  map[string][]registryFontCandidate
-	listOnce  sync.Once
-	files     []string
-	nameIndex *FileIndex
-	probedMu  sync.RWMutex
-	probed    map[string][][]string
-	fullOnce  sync.Once
-	fullIndex *FileIndex
-	fullReady atomic.Bool
-	listFiles func() []string
-	readNames func(string) [][]string
-	readReg   func() ([]string, map[string][]registryFontCandidate)
+	regOnce       sync.Once
+	regFiles      []string
+	regIndex      map[string][]registryFontCandidate
+	listOnce      sync.Once
+	files         []string
+	nameIndex     *FileIndex
+	probedMu      sync.RWMutex
+	probed        map[string][][]string
+	fullOnce      sync.Once
+	fullIndex     *FileIndex
+	fullReady     atomic.Bool
+	wellKnownDirs func() []string
+	listFiles     func() []string
+	readNames     func(string) [][]string
+	readReg       func() ([]string, map[string][]registryFontCandidate)
+}
+
+// buildWellKnownSystemFontFiles 构造规范化名称到静态知名系统字体文件名的O(1)直探表
+// 返回: map[string]wellKnownFontEntry 规范名到知名文件名映射
+func buildWellKnownSystemFontFiles() map[string]wellKnownFontEntry {
+	entries := []struct {
+		keys  []string
+		entry wellKnownFontEntry
+	}{
+		{
+			keys:  []string{"宋体", "新宋体", "simsun", "nsimsun"},
+			entry: wellKnownFontEntry{regular: []string{"simsun.ttc", "simsun.ttf"}},
+		},
+		{
+			keys:  []string{"楷体", "kaiti", "simkai", "楷体_GB2312", "KaiTi_GB2312"},
+			entry: wellKnownFontEntry{regular: []string{"simkai.ttf", "kaiti.ttf"}},
+		},
+		{
+			keys:  []string{"仿宋", "fangsong", "simfang", "仿宋_GB2312", "FangSong_GB2312"},
+			entry: wellKnownFontEntry{regular: []string{"simfang.ttf", "fangsong.ttf"}},
+		},
+		{
+			keys:  []string{"黑体", "simhei", "heiti"},
+			entry: wellKnownFontEntry{regular: []string{"simhei.ttf"}},
+		},
+		{
+			keys:  []string{"微软雅黑", "microsoftyahei", "yahei", "msyh"},
+			entry: wellKnownFontEntry{regular: []string{"msyh.ttc", "msyh.ttf"}, bold: []string{"msyhbd.ttc", "msyhbd.ttf", "msyh.ttc"}},
+		},
+		{
+			keys:  []string{"等线", "dengxian"},
+			entry: wellKnownFontEntry{regular: []string{"Deng.ttf"}, bold: []string{"Dengb.ttf", "Deng.ttf"}},
+		},
+		{
+			keys:  []string{"couriernew", "courier"},
+			entry: wellKnownFontEntry{regular: []string{"cour.ttf"}, bold: []string{"courbd.ttf", "cour.ttf"}, italic: []string{"couri.ttf", "cour.ttf"}, boldItalic: []string{"courbi.ttf", "cour.ttf"}},
+		},
+		{
+			keys:  []string{"timesnewroman", "times", "timesroman"},
+			entry: wellKnownFontEntry{regular: []string{"times.ttf"}, bold: []string{"timesbd.ttf", "times.ttf"}, italic: []string{"timesi.ttf", "times.ttf"}, boldItalic: []string{"timesbi.ttf", "times.ttf"}},
+		},
+		{
+			keys:  []string{"arial", "helvetica"},
+			entry: wellKnownFontEntry{regular: []string{"arial.ttf"}, bold: []string{"arialbd.ttf", "arial.ttf"}, italic: []string{"ariali.ttf", "arial.ttf"}, boldItalic: []string{"arialbi.ttf", "arial.ttf"}},
+		},
+		{
+			keys:  []string{"calibri"},
+			entry: wellKnownFontEntry{regular: []string{"calibri.ttf"}, bold: []string{"calibrib.ttf", "calibri.ttf"}, italic: []string{"calibrii.ttf", "calibri.ttf"}, boldItalic: []string{"calibriz.ttf", "calibri.ttf"}},
+		},
+		{
+			keys:  []string{"cambria"},
+			entry: wellKnownFontEntry{regular: []string{"cambria.ttc"}, bold: []string{"cambriab.ttf", "cambria.ttc"}, italic: []string{"cambriai.ttf", "cambria.ttc"}, boldItalic: []string{"cambriaz.ttf", "cambria.ttc"}},
+		},
+		{
+			keys:  []string{"consolas"},
+			entry: wellKnownFontEntry{regular: []string{"consola.ttf"}, bold: []string{"consolab.ttf", "consola.ttf"}, italic: []string{"consolai.ttf", "consola.ttf"}, boldItalic: []string{"consolaz.ttf", "consola.ttf"}},
+		},
+		{
+			keys:  []string{"segoeui"},
+			entry: wellKnownFontEntry{regular: []string{"segoeui.ttf"}, bold: []string{"segoeuib.ttf", "segoeui.ttf"}, italic: []string{"segoeuii.ttf", "segoeui.ttf"}, boldItalic: []string{"segoeuiz.ttf", "segoeui.ttf"}},
+		},
+		{
+			keys:  []string{"tahoma"},
+			entry: wellKnownFontEntry{regular: []string{"tahoma.ttf"}, bold: []string{"tahomabd.ttf", "tahoma.ttf"}},
+		},
+		{
+			keys:  []string{"verdana"},
+			entry: wellKnownFontEntry{regular: []string{"verdana.ttf"}, bold: []string{"verdanab.ttf", "verdana.ttf"}, italic: []string{"verdanai.ttf", "verdana.ttf"}, boldItalic: []string{"verdanaz.ttf", "verdana.ttf"}},
+		},
+		{
+			keys:  []string{"georgia"},
+			entry: wellKnownFontEntry{regular: []string{"georgia.ttf"}, bold: []string{"georgiab.ttf", "georgia.ttf"}, italic: []string{"georgiai.ttf", "georgia.ttf"}, boldItalic: []string{"georgiaz.ttf", "georgia.ttf"}},
+		},
+		{
+			keys:  []string{"华文中宋", "stzhongsong"},
+			entry: wellKnownFontEntry{regular: []string{"STZHONGS.TTF"}},
+		},
+		{
+			keys:  []string{"华文宋体", "stsong"},
+			entry: wellKnownFontEntry{regular: []string{"STSONG.TTF"}},
+		},
+		{
+			keys:  []string{"华文楷体", "stkaiti"},
+			entry: wellKnownFontEntry{regular: []string{"STKAITI.TTF"}},
+		},
+		{
+			keys:  []string{"华文仿宋", "stfangsong"},
+			entry: wellKnownFontEntry{regular: []string{"STFANGSO.TTF"}},
+		},
+		{
+			keys:  []string{"华文细黑", "stxihei"},
+			entry: wellKnownFontEntry{regular: []string{"STXIHEI.TTF"}},
+		},
+		{
+			keys:  []string{"隶书", "lisu", "simli"},
+			entry: wellKnownFontEntry{regular: []string{"SIMLI.TTF"}},
+		},
+		{
+			keys:  []string{"幼圆", "youyuan", "simyou"},
+			entry: wellKnownFontEntry{regular: []string{"SIMYOU.TTF"}},
+		},
+		{
+			keys:  []string{"symbol"},
+			entry: wellKnownFontEntry{regular: []string{"symbol.ttf"}},
+		},
+	}
+	table := make(map[string]wellKnownFontEntry, 64)
+	for _, item := range entries {
+		for _, k := range item.keys {
+			if norm := NormalizeName(k); norm != "" {
+				table[norm] = item.entry
+			}
+		}
+	}
+	return table
+}
+
+// filesForStyle 按请求的粗体与斜体标志返回优先顺序的静态知名文件名列表
+// 入参: bold 是否粗体, italic 是否斜体
+// 返回: []string 候选文件名列表
+func (e wellKnownFontEntry) filesForStyle(bold, italic bool) []string {
+	switch {
+	case bold && italic && len(e.boldItalic) > 0:
+		return e.boldItalic
+	case bold && len(e.bold) > 0:
+		return e.bold
+	case italic && len(e.italic) > 0:
+		return e.italic
+	default:
+		return e.regular
+	}
+}
+
+// probeWellKnownPaths 按Tier-00静态知名路径表构造待直探的系统字体文件路径，零注册表与零目录扫描
+// 入参: queryNames 查询字体名称, bold 是否粗体, italic 是否斜体, limit 最大候选路径数
+// 返回: []string 去重后的知名候选路径列表
+func (p *systemFontProbe) probeWellKnownPaths(queryNames []string, bold, italic bool, limit int) []string {
+	if len(queryNames) == 0 {
+		return nil
+	}
+	var dirs []string
+	if p.wellKnownDirs != nil {
+		dirs = p.wellKnownDirs()
+	} else if p.listFiles != nil || p.readReg != nil || p.readNames != nil {
+		return nil
+	} else {
+		dirs = systemDirs()
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	wantBold, wantItalic := bold, italic
+	for _, name := range queryNames {
+		if _, nb, ni := SplitNameStyle(name); nb || ni {
+			wantBold = wantBold || nb
+			wantItalic = wantItalic || ni
+		}
+	}
+	var paths []string
+	seen := make(map[string]bool, 8)
+	for _, name := range queryNames {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		base, _, _ := SplitNameStyle(name)
+		entry, ok := wellKnownSystemFontFiles[NormalizeName(base)]
+		if !ok {
+			entry, ok = wellKnownSystemFontFiles[NormalizeName(name)]
+		}
+		if !ok {
+			continue
+		}
+		for _, file := range entry.filesForStyle(wantBold, wantItalic) {
+			for _, dir := range dirs {
+				if dir == "" {
+					continue
+				}
+				full := filepath.Join(dir, file)
+				key := strings.ToLower(full)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				paths = append(paths, full)
+				if limit > 0 && len(paths) >= limit {
+					return paths
+				}
+			}
+		}
+	}
+	return paths
 }
 
 // CanLoadSystemFonts 判断当前运行环境是否允许读取系统字体
@@ -246,11 +449,36 @@ func primaryMatchPriorityBounds(queryNames []string) (int, int) {
 	return 0, 0
 }
 
-// isIdealPrimaryProbeMatch 判断探针结果首位是否命中理想样式与最优主名精确匹配
-// 入参: matches 探针匹配列表, primaryCeiling 主名精确优先级上限
-// 返回: bool 是否允许在Tier-0直接短路返回
-func isIdealPrimaryProbeMatch(matches []FileMatch, primaryCeiling int) bool {
-	return len(matches) > 0 && matches[0].Rank == MatchExact && matches[0].styleRank == 0 && matches[0].Priority <= primaryCeiling
+// isIdealPrimaryProbeMatch 判断探针结果首位是否命中理想样式与最优主名或规范中英文同义别名精确匹配
+// 入参: matches 探针匹配列表, queryNames 查询字体名称, primaryCeiling 主名精确优先级上限
+// 返回: bool 是否允许在Tier-00或Tier-0直接短路返回
+func isIdealPrimaryProbeMatch(matches []FileMatch, queryNames []string, primaryCeiling int) bool {
+	if len(matches) == 0 || matches[0].Rank != MatchExact || matches[0].styleRank != 0 {
+		return false
+	}
+	pri := matches[0].Priority
+	if pri <= primaryCeiling {
+		return true
+	}
+	primary := ""
+	for _, name := range queryNames {
+		if strings.TrimSpace(name) != "" {
+			primary = name
+			break
+		}
+	}
+	if primary == "" {
+		return false
+	}
+	if pri < 0 {
+		idx := len(queryNames) + (pri-3)/4
+		if idx >= 0 && idx < len(queryNames) && isCanonicalExactAlias(primary, queryNames[idx]) {
+			return true
+		}
+		return false
+	}
+	specLimit := primaryExactSpecLimit(queryNames)
+	return specLimit > 0 && pri < specLimit
 }
 
 // mergeProbeMatches 合并并按匹配层级、优先级、样式与排序名去重排序两组探针匹配结果
@@ -293,7 +521,7 @@ func (p *systemFontProbe) verifyProbePaths(paths, queryNames []string, bold, ita
 	if len(paths) == 0 {
 		return nil
 	}
-	exactBase, _ := primaryMatchPriorityBounds(queryNames)
+	exactBase, primaryCeiling := primaryMatchPriorityBounds(queryNames)
 	hasCandidateMatch := false
 	var probedCandidates []FileCandidate
 	for _, candidatePath := range paths {
@@ -308,7 +536,7 @@ func (p *systemFontProbe) verifyProbePaths(paths, queryNames []string, bold, ita
 		single = AppendFileNames(single, 0, faces)
 		probedCandidates = append(probedCandidates, single...)
 		matches := matchFileCandidatesWithFallback(single, nil, queryNames, bold, italic, true)
-		if len(matches) > 0 && matches[0].Rank == MatchExact && matches[0].styleRank == 0 && matches[0].Priority <= exactBase {
+		if len(matches) > 0 && matches[0].Rank == MatchExact && matches[0].styleRank == 0 && (matches[0].Priority <= exactBase || isIdealPrimaryProbeMatch(matches, queryNames, primaryCeiling)) {
 			return matches
 		}
 		for _, m := range matches {
@@ -324,7 +552,7 @@ func (p *systemFontProbe) verifyProbePaths(paths, queryNames []string, bold, ita
 	return nil
 }
 
-// match 执行三阶段按需探针，优先Tier-0注册表名索引，再按文件名索引探测，未命中时回退全目录索引
+// match 执行四阶段按需探针，优先Tier-00静态知名路径直探，再查Tier-0注册表与文件名索引，未命中回退全目录索引
 // 入参: names 字体名称, bold 是否粗体, italic 是否斜体
 // 返回: []FileMatch 字体匹配结果
 func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
@@ -336,12 +564,22 @@ func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
 		queryNames = DefaultSystemNames()
 	}
 	_, primaryCeiling := primaryMatchPriorityBounds(queryNames)
+	var wkMatches []FileMatch
+	if wkPaths := p.probeWellKnownPaths(queryNames, bold, italic, 6); len(wkPaths) > 0 {
+		wkMatches = p.verifyProbePaths(wkPaths, queryNames, bold, italic, true)
+		if isIdealPrimaryProbeMatch(wkMatches, queryNames, primaryCeiling) {
+			return wkMatches
+		}
+	}
 	var regMatches []FileMatch
 	if regPaths := p.probeRegistryPaths(queryNames, bold, italic, 6); len(regPaths) > 0 {
 		regMatches = p.verifyProbePaths(regPaths, queryNames, bold, italic, true)
-		if isIdealPrimaryProbeMatch(regMatches, primaryCeiling) {
+		regMatches = mergeProbeMatches(regMatches, wkMatches)
+		if isIdealPrimaryProbeMatch(regMatches, queryNames, primaryCeiling) {
 			return regMatches
 		}
+	} else {
+		regMatches = wkMatches
 	}
 	p.initList()
 	if len(p.files) == 0 {
@@ -349,7 +587,7 @@ func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
 	}
 	if paths := p.nameIndex.ProbePaths(queryNames, bold, italic, 6); len(paths) > 0 {
 		if matches := p.verifyProbePaths(paths, queryNames, bold, italic, false); len(matches) > 0 {
-			if len(regMatches) == 0 || isIdealPrimaryProbeMatch(matches, primaryCeiling) {
+			if len(regMatches) == 0 || isIdealPrimaryProbeMatch(matches, queryNames, primaryCeiling) {
 				return mergeProbeMatches(matches, regMatches)
 			}
 		}

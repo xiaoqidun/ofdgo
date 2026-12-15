@@ -12,9 +12,44 @@ const HOVER_CONTOUR_DEBOUNCE_MS = 50;
 const ALIGNMENT_TARGET_LIMIT = 300;
 const RICH_HISTORY_LIMIT = 200;
 const RICH_HISTORY_MERGE_MS = 300;
+const DRAG_PROXY_MAX_MEMBERS = 64;
+const DRAG_PROXY_MAX_CLONE_NODES = 600;
 const SUPPORTS_INTER_CHARACTER = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("text-justify", "inter-character");
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 let textMeasureContext = null;
+
+function getSurfaceArtworkMap(surface) {
+	const svg = surface?.querySelector(":scope > .ofd-svg") || null;
+	if (svg && svg._artworkMap) return svg._artworkMap;
+	const artwork = new Map();
+	const root = svg || surface;
+	if (root) {
+		const artworkNodes = root.querySelectorAll("[data-ofd-object], [data-ofd-child]");
+		for (let i = 0; i < artworkNodes.length; i++) {
+			const node = artworkNodes[i];
+			const key = node.getAttribute("data-ofd-object") || node.getAttribute("data-ofd-child");
+			if (key) artwork.set(key, { node, order: i });
+		}
+		if (svg) svg._artworkMap = artwork;
+	}
+	return artwork;
+}
+
+function countSubtreeNodesBounded(root, limit) {
+	if (!root) return 0;
+	let count = 1;
+	if (count > limit) return count;
+	const stack = [root];
+	while (stack.length) {
+		const cur = stack.pop();
+		for (let child = cur.firstElementChild; child; child = child.nextElementSibling) {
+			count++;
+			if (count > limit) return count;
+			if (child.firstElementChild) stack.push(child);
+		}
+	}
+	return count;
+}
 
 function sameRichLayout(a, b) {
 	if (a === b) return true;
@@ -1360,13 +1395,7 @@ export class CanvasEditor {
 			existingLayer?.remove();
 			layer.className = "edit-layer";
 		}
-		const artwork = new Map();
-		const artworkNodes = surface.querySelectorAll("[data-ofd-object], [data-ofd-child]");
-		for (let i = 0; i < artworkNodes.length; i++) {
-			const node = artworkNodes[i];
-			const key = node.getAttribute("data-ofd-object") || node.getAttribute("data-ofd-child");
-			if (key) artwork.set(key, { node, order: i });
-		}
+		const artwork = getSurfaceArtworkMap(surface);
 		const ranked = new Array(page.objects.length);
 		for (let i = 0; i < page.objects.length; i++) {
 			const object = page.objects[i];
@@ -1540,25 +1569,19 @@ export class CanvasEditor {
 	rebindArtwork(index, surface) {
 		const entry = this.pageItemMap.get(index);
 		if (!entry || !surface) return;
-		const artwork = new Map();
-		const artworkNodes = surface.querySelectorAll("[data-ofd-object], [data-ofd-child]");
-		for (let i = 0; i < artworkNodes.length; i++) {
-			const node = artworkNodes[i];
-			const key = node.getAttribute("data-ofd-object") || node.getAttribute("data-ofd-child");
-			if (key) artwork.set(key, node);
-		}
+		const artwork = getSurfaceArtworkMap(surface);
 		for (let i = 0; i < entry.items.length; i++) {
 			const item = entry.items[i];
-			item.artwork = artwork.get(item.id);
+			item.artwork = artwork.get(item.id)?.node;
 		}
 		if (this.drag?.item?.index === index) {
 			const dragItem = this.drag.item;
 			if (dragItem.items) {
 				for (let i = 0; i < dragItem.items.length; i++) {
-					dragItem.items[i].artwork = artwork.get(dragItem.items[i].id);
+					dragItem.items[i].artwork = artwork.get(dragItem.items[i].id)?.node;
 				}
 			} else if (dragItem.id) {
-				dragItem.artwork = artwork.get(dragItem.id);
+				dragItem.artwork = artwork.get(dragItem.id)?.node;
 			}
 		}
 	}
@@ -1630,11 +1653,27 @@ export class CanvasEditor {
 	}
 
 	mountDragProxy(drag) {
-		if (!drag || drag.proxyOverlay || !drag.item?.surface) return;
+		if (!drag || drag.skipProxy || drag.proxyOverlay || !drag.item?.surface) return;
 		const item = drag.item;
 		const surface = item.surface;
 		const members = item.items || [item];
+		if (members.length > DRAG_PROXY_MAX_MEMBERS) {
+			drag.skipProxy = true;
+			return;
+		}
 		const srcSvg = surface.querySelector(":scope > .ofd-svg");
+		let estimatedNodes = 0;
+		const preSeen = new Set();
+		for (let i = 0; i < members.length; i++) {
+			const art = members[i].artwork;
+			if (!art || !art.isConnected || preSeen.has(art)) continue;
+			preSeen.add(art);
+			estimatedNodes += countSubtreeNodesBounded(art, DRAG_PROXY_MAX_CLONE_NODES - estimatedNodes);
+			if (estimatedNodes > DRAG_PROXY_MAX_CLONE_NODES) {
+				drag.skipProxy = true;
+				return;
+			}
+		}
 		const overlay = document.createElementNS(SVG_NAMESPACE, "svg");
 		overlay.classList.add("edit-drag-overlay");
 		const viewBox = srcSvg?.getAttribute("viewBox") || `0 0 ${item.page.width} ${item.page.height}`;

@@ -40,6 +40,16 @@ func themeColors(dark bool) guigo.TitleBarColors {
 	return guigo.TitleBarColors{Background: "#e8edee", Foreground: "#263238", InactiveBackground: "#eef1f3", InactiveForeground: "#728087"}
 }
 
+// themeBackgroundColor 返回应用对应外观的原生窗口冷启动预设底色
+// 入参: dark 是否使用深色
+// 返回: string CSS十六进制背景色
+func themeBackgroundColor(dark bool) string {
+	if dark {
+		return "#1b2024"
+	}
+	return "#eef1f3"
+}
+
 // resolveThemeDarkWithSystem 根据主题设置与指定系统深色偏好计算当前深色状态
 // 入参: theme 主题设置, sysDark 系统当前是否深色
 // 返回: bool 是否使用深色

@@ -22,6 +22,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
@@ -245,6 +246,30 @@ func ExtractFace(data []byte, index int) ([]byte, error) {
 		cloneUnchanged = false
 	}
 	return normalizeFaceCmap(data, index, cloneUnchanged)
+}
+
+// FileFaceFingerprint 仅读取磁盘字体文件表目录并计算域分离元数据指纹，免除大字体全量SHA-256
+// 入参: path 字体文件路径, index 零起始字体索引
+// 返回: [32]byte 域分离元数据指纹, int64 文件大小, int64 修改时间纳秒, error 打开或格式错误
+func FileFaceFingerprint(path string, index int) ([32]byte, int64, int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, 0, 0, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return [32]byte{}, 0, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return [32]byte{}, 0, 0, fmt.Errorf("non-regular font file")
+	}
+	_, rawDir, _, err := readFaceDirectoryRawAt(file, info.Size(), index)
+	if err != nil {
+		return [32]byte{}, 0, 0, err
+	}
+	modTime := info.ModTime().UnixNano()
+	return faceDirectoryFingerprint(filepath.Clean(path), info.Size(), modTime, index, rawDir), info.Size(), modTime, nil
 }
 
 // ExtractFaceFile 按文件路径与索引通过io.ReaderAt局部提取单字体或集合项并规范字符映射，避免大集合整文件读盘

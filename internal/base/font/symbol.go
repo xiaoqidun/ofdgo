@@ -95,6 +95,65 @@ func SymbolProgram(ctx context.Context, data []byte, name string) ([]byte, map[s
 	return program, names, err
 }
 
+// applySymbolCmapToSFNT 对旧式标准符号字体在表级补齐Unicode cmap，避免整字体读盘与序列化
+// 入参: ctx 取消上下文, sfnt 待检查的新建字体实例
+// 返回: bool 是否修改了cmap表, error 映射或取消错误
+func applySymbolCmapToSFNT(ctx context.Context, sfnt *SFNT) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	if sfnt == nil || !symbolFontCmap(sfnt.Tables["cmap"]) {
+		return false, nil
+	}
+	name := symbolFontName(sfnt.Tables["name"])
+	if name != "Symbol" && name != "ZapfDingbats" {
+		return false, nil
+	}
+	standard, err := new(pdfgo.Reader).ReadFontContext(ctx, pdfgo.Dictionary{"Type": pdfgo.Name("Font"), "Subtype": pdfgo.Name("Type1"), "BaseFont": pdfgo.Name(name)})
+	if err != nil {
+		return false, err
+	}
+	codes := make([]byte, 256)
+	for index := range codes {
+		codes[index] = byte(index)
+	}
+	glyphs, err := standard.DecodeContext(ctx, codes)
+	if err != nil {
+		return false, err
+	}
+	original := ParseCmapMappings(sfnt.Tables["cmap"])
+	mapping := make(map[rune]uint16)
+	for _, glyph := range glyphs {
+		if glyph.Name == ".notdef" || glyph.Name == "" {
+			continue
+		}
+		char, size := utf8.DecodeRuneInString(glyph.Text)
+		id := original[rune(glyph.Code)]
+		for _, base := range [...]rune{0xf000, 0xf100, 0xf200} {
+			if candidate := original[base+rune(glyph.Code)]; candidate != 0 {
+				if id != 0 && id != candidate {
+					return false, fmt.Errorf("ambiguous symbol font mapping")
+				}
+				id = candidate
+			}
+		}
+		if id != 0 && size != 0 && size == len(glyph.Text) {
+			mapping[char] = id
+		}
+	}
+	if len(mapping) == 0 {
+		return false, nil
+	}
+	cmap := BuildCmapTable(0, mapping)
+	sfnt.Tables["cmap"] = cmap
+	if err := sfnt.loadCmaps(cmap); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // symbolFontName 从字体名称表识别标准符号字体，不依据文件名推断编码
 // 入参: data 名称表数据
 // 返回: string 标准字体名，无法识别时为空

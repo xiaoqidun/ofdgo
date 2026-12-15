@@ -1774,3 +1774,40 @@ func (m *patternMatcher) styleSuffixNormalized(name string) string {
 	}
 	return ""
 }
+
+// isCanonicalExactAlias 判断两个字体名称是否同属同一规则的规范精确同义别名
+// 入参: a 字体名称A, b 字体名称B
+// 返回: bool 是否互为规范精确别名
+func isCanonicalExactAlias(a, b string) bool {
+	baseA, _, _ := SplitNameStyle(a)
+	baseB, _, _ := SplitNameStyle(b)
+	na := NormalizeName(baseA)
+	nb := NormalizeName(baseB)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	for _, rule := range matchRules {
+		if ruleMatchLevel(rule, na) == MatchExact && ruleMatchLevel(rule, nb) == MatchExact {
+			return true
+		}
+	}
+	return false
+}
+
+// primaryExactSpecLimit 计算首个非空查询名在filePatternSpecs中生成的精确规范别名索引上限
+// 入参: queryNames 查询字体名称列表
+// 返回: int 首个主名对应的精确别名模式计数
+func primaryExactSpecLimit(queryNames []string) int {
+	for _, name := range queryNames {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		expanded := expandPatternNames([]string{name})
+		levels := matchLevels(expanded)
+		return len(candidateNamesAtLevel(MatchExact, expanded, levels))
+	}
+	return 0
+}

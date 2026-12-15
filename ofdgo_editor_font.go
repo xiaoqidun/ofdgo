@@ -30,7 +30,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
@@ -109,6 +108,15 @@ type editorSourceFontIndex struct {
 	customTagsResSafeKnown  bool
 	customTagsResSafe       bool
 	customTagFiles          map[string]bool
+}
+
+// editorMemoryFontCollector 无闭包递归遍历无外部原文的内存图元树并收集字体用字
+type editorMemoryFontCollector struct {
+	editor         *Editor
+	ctx            context.Context
+	used           map[string]*editorFontUsage
+	mapped         map[string]bool
+	hasResourceRef bool
 }
 
 // AddFont 注册OpenType字体，集合字体按索引提取，重复资源复用标识，引用后写入文档
@@ -606,11 +614,34 @@ func (e *Editor) addExternalFont(name, family, charset string, bold, italic bool
 	if err != nil {
 		return "", err
 	}
-	e.resources = append(e.resources, editorResource{font: &Font{ID: id, FontName: name, FamilyName: family, Charset: charset, Bold: bold, Italic: italic}})
+	fontDef := &Font{ID: id, FontName: name, FamilyName: family, Charset: charset, Bold: bold, Italic: italic}
+	e.resources = append(e.resources, editorResource{font: fontDef})
+	e.recordFontResource(fontDef)
 	e.resourceID[key] = id
 	e.fontRenderer = nil
 	e.markFontChange(id, false)
 	return id, nil
+}
+
+// parseUint16Decimal 零分配解析无符号十进制16位整数
+// 入参: s 十进制数字文本
+// 返回: uint16 解析结果, bool 是否合法且不溢出
+func parseUint16Decimal(s string) (uint16, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	var v uint32
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + uint32(c-'0')
+		if v > 65535 {
+			return 0, false
+		}
+	}
+	return uint16(v), true
 }
 
 // text 收集TextCode字符和CGTransform显式字形，异常编号使该字体保持原样
@@ -624,6 +655,22 @@ func (u *editorFontUsage) text(ctx context.Context, key, value string) error {
 	}
 	switch key {
 	case "TextCode":
+		if !strings.Contains(value, "\\") {
+			if strings.ContainsAny(value, "\r\n") {
+				value = strings.TrimSpace(value)
+			}
+			count := 0
+			for _, char := range value {
+				if ctx != nil && count&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				u.chars[char] = true
+				count++
+			}
+			break
+		}
 		chars, err := textCodeRunesContext(ctx, value)
 		if err != nil {
 			return err
@@ -638,18 +685,23 @@ func (u *editorFontUsage) text(ctx context.Context, key, value string) error {
 		}
 	case "Glyphs":
 		count := 0
-		for value := range strings.FieldsFuncSeq(value, func(char rune) bool { return char == ',' || unicode.IsSpace(char) }) {
+		for pos := 0; pos < len(value); {
+			tok, next := nextField(value, pos, true)
+			pos = next
+			if tok == "" {
+				break
+			}
 			if ctx != nil && count&4095 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-			id, err := strconv.ParseUint(value, 10, 16)
-			if err != nil {
+			id, ok := parseUint16Decimal(tok)
+			if !ok {
 				u.unsafe = true
 				return nil
 			}
-			u.glyphs[uint16(id)] = true
+			u.glyphs[id] = true
 			count++
 		}
 	}
@@ -840,6 +892,7 @@ func (e *Editor) addFontResource(parsed *FontResource, checksum [32]byte) (strin
 			upgradedSource: true,
 		}
 		e.resources = append(e.resources, resource)
+		e.recordFontResource(resource.font)
 		e.fonts[id] = parsed
 		e.resourceID[key] = id
 		delete(e.fontMetrics, id)
@@ -864,6 +917,7 @@ func (e *Editor) addFontResource(parsed *FontResource, checksum [32]byte) (strin
 	}
 	resource.font.FontFile = "/" + resource.name
 	e.resources = append(e.resources, resource)
+	e.recordFontResource(resource.font)
 	e.fonts[id] = parsed
 	e.resourceID[key] = id
 	e.markFontChange(id, false)
@@ -1516,6 +1570,7 @@ func (e *Editor) retainMaterializedFonts(ctx context.Context, source *Editor) (b
 			cloned.drawSource = editorSessionNewFontMark
 		}
 		e.resources = append(e.resources, cloned)
+		e.recordFontResource(cloned.font)
 		if parsed := source.fonts[resource.font.ID]; parsed != nil && bytes.Equal(parsed.Data, data) {
 			e.fonts[resource.font.ID] = parsed
 		}
@@ -2029,45 +2084,67 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 			}
 		}
 	}
-	for i, page := range e.pages {
-		if err := progress.report("fonts", len(fonts)+i, total); err != nil {
-			return nil, err
+	usedPrecollect := false
+	if !nested && e.source == nil && len(e.origins) == 0 && e.precollectedFontValid && e.precollectedFontRevision == e.revision {
+		allCovered := true
+		for fontID := range used {
+			if e.precollectedFontUsage[fontID] == nil {
+				allCovered = false
+				break
+			}
 		}
-		for _, layer := range page.Content.Layer {
-			for _, object := range layer.Objects {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+		if allCovered {
+			for fontID := range used {
+				used[fontID] = e.precollectedFontUsage[fontID]
+				if e.precollectedFontMapped[fontID] {
+					mapped[fontID] = true
 				}
-				if editorObjectFontScan(object) {
-					origin := e.objectOrigin(editorObjectID(object))
-					if origin == nil {
-						hasResourceRef, collectErr := e.collectMemoryObjectFontUsage(ctx, object, used, mapped)
-						if collectErr != nil {
-							return nil, collectErr
+			}
+			usedPrecollect = true
+		}
+	}
+	if !usedPrecollect {
+		collector := editorMemoryFontCollector{editor: e, ctx: ctx, used: used, mapped: mapped}
+		for i, page := range e.pages {
+			if err := progress.report("fonts", len(fonts)+i, total); err != nil {
+				return nil, err
+			}
+			for _, layer := range page.Content.Layer {
+				for _, object := range layer.Objects {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					if editorObjectFontScan(object) {
+						origin := e.objectOrigin(editorObjectID(object))
+						if origin == nil {
+							collector.hasResourceRef = false
+							if collectErr := collector.collectObject(object); collectErr != nil {
+								return nil, collectErr
+							}
+							if collector.hasResourceRef {
+								nested = true
+							}
+							continue
 						}
-						if hasResourceRef {
-							nested = true
+						nested = true
+						data, err := editorXMLObject(origin.data, origin.node, origin.object, object)
+						if err == nil {
+							data, err = editorXMLStandalone(data, origin.node)
+						}
+						if err != nil {
+							return nil, err
+						}
+						if safe, err := scan(data, "Page.xml"); err != nil || !safe {
+							return nil, err
 						}
 						continue
 					}
-					nested = true
-					data, err := editorXMLObject(origin.data, origin.node, origin.object, object)
-					if err == nil {
-						data, err = editorXMLStandalone(data, origin.node)
+					if object.Type != "TextObject" && object.Type != "Text" {
+						continue
 					}
-					if err != nil {
+					if err := e.collectTextFontUsagePtr(ctx, object.TextObject, used, mapped); err != nil {
 						return nil, err
 					}
-					if safe, err := scan(data, "Page.xml"); err != nil || !safe {
-						return nil, err
-					}
-					continue
-				}
-				if object.Type != "TextObject" && object.Type != "Text" {
-					continue
-				}
-				if err := e.collectTextFontUsage(ctx, *object.TextObject, used, mapped); err != nil {
-					return nil, err
 				}
 			}
 		}
@@ -2183,127 +2260,145 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 	return result, nil
 }
 
-// collectMemoryObjectFontUsage 直接递归遍历无外部原文的自产图元树收集字体用字，消除逐图元XML序列化与解析
-// 入参: ctx 取消Context, object 图形对象, used 新增字体用字表, mapped 显式字形映射标记
-// 返回: bool 是否包含外部复合资源引用, error 取消错误
-func (e *Editor) collectMemoryObjectFontUsage(ctx context.Context, object GraphicObject, used map[string]*editorFontUsage, mapped map[string]bool) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	hasResourceRef := false
-	var collectText func(TextObject) error
-	var collectClips func(*Clips) error
-	var collectColor func(*FillColor) error
-	collectText = func(obj TextObject) error {
-		if err := collectClips(obj.Clips); err != nil {
-			return err
-		}
-		if err := collectColor(obj.FillColor); err != nil {
-			return err
-		}
-		if err := collectColor((*FillColor)(obj.StrokeColor)); err != nil {
-			return err
-		}
-		return e.collectTextFontUsage(ctx, obj, used, mapped)
-	}
-	collectClips = func(clips *Clips) error {
-		if clips == nil {
-			return nil
-		}
-		for _, clip := range clips.Clip {
-			for _, area := range clip.Area {
-				if area.DrawParam != "" {
-					hasResourceRef = true
-				}
-				for _, path := range area.Path {
-					if path.DrawParam != "" {
-						hasResourceRef = true
-					}
-					if err := collectClips(path.Clips); err != nil {
-						return err
-					}
-					if err := collectColor(path.FillColor); err != nil {
-						return err
-					}
-					if err := collectColor((*FillColor)(path.StrokeColor)); err != nil {
-						return err
-					}
-				}
-				for _, text := range area.Text {
-					if text.DrawParam != "" {
-						hasResourceRef = true
-					}
-					if err := collectText(text); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	}
-	collectColor = func(c *FillColor) error {
-		if c == nil || c.Pattern == nil {
-			return nil
-		}
-		for sub := range c.Pattern.CellContent.objects() {
-			ref, err := e.collectMemoryObjectFontUsage(ctx, sub, used, mapped)
-			if err != nil {
-				return err
-			}
-			if ref {
-				hasResourceRef = true
-			}
-		}
-		return nil
+// collectObject 遍历单个内存图形对象及其嵌套裁剪与图案
+// 入参: object 图形对象
+// 返回: error 取消错误
+func (c *editorMemoryFontCollector) collectObject(object GraphicObject) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
 	}
 	switch object.Type {
 	case "TextObject", "Text":
 		if object.TextObject.DrawParam != "" {
-			hasResourceRef = true
+			c.hasResourceRef = true
 		}
-		if err := collectText(*object.TextObject); err != nil {
-			return false, err
-		}
+		return c.collectText(object.TextObject)
 	case "PathObject", "Path":
 		if object.PathObject.DrawParam != "" {
-			hasResourceRef = true
+			c.hasResourceRef = true
 		}
-		if err := collectClips(object.PathObject.Clips); err != nil {
-			return false, err
+		if err := c.collectClips(object.PathObject.Clips); err != nil {
+			return err
 		}
-		if err := collectColor(object.PathObject.FillColor); err != nil {
-			return false, err
+		if err := c.collectColor(object.PathObject.FillColor); err != nil {
+			return err
 		}
-		if err := collectColor((*FillColor)(object.PathObject.StrokeColor)); err != nil {
-			return false, err
-		}
+		return c.collectColor((*FillColor)(object.PathObject.StrokeColor))
 	case "ImageObject":
 		if object.ImageObject.DrawParam != "" {
-			hasResourceRef = true
+			c.hasResourceRef = true
 		}
-		if err := collectClips(object.ImageObject.Clips); err != nil {
-			return false, err
+		if err := c.collectClips(object.ImageObject.Clips); err != nil {
+			return err
 		}
 		if object.ImageObject.Border != nil {
-			if err := collectColor((*FillColor)(object.ImageObject.Border.BorderColor)); err != nil {
-				return false, err
-			}
+			return c.collectColor((*FillColor)(object.ImageObject.Border.BorderColor))
 		}
 	case "CompositeObject":
 		if object.CompositeObject.ResourceID != "" || object.CompositeObject.DrawParam != "" {
-			hasResourceRef = true
+			c.hasResourceRef = true
 		}
-		if err := collectClips(object.CompositeObject.Clips); err != nil {
-			return false, err
+		return c.collectClips(object.CompositeObject.Clips)
+	}
+	return nil
+}
+
+// collectText 遍历文字对象及其裁剪、填充色和字符字形映射
+// 入参: obj 文字对象指针
+// 返回: error 取消错误
+func (c *editorMemoryFontCollector) collectText(obj *TextObject) error {
+	if err := c.collectClips(obj.Clips); err != nil {
+		return err
+	}
+	if err := c.collectColor(obj.FillColor); err != nil {
+		return err
+	}
+	if err := c.collectColor((*FillColor)(obj.StrokeColor)); err != nil {
+		return err
+	}
+	return c.editor.collectTextFontUsagePtr(c.ctx, obj, c.used, c.mapped)
+}
+
+// collectClips 遍历裁剪集合内的路径与文字裁剪区域
+// 入参: clips 裁剪集合
+// 返回: error 取消错误
+func (c *editorMemoryFontCollector) collectClips(clips *Clips) error {
+	if clips == nil {
+		return nil
+	}
+	for i := range clips.Clip {
+		areas := clips.Clip[i].Area
+		for j := range areas {
+			area := &areas[j]
+			if area.DrawParam != "" {
+				c.hasResourceRef = true
+			}
+			for k := range area.Path {
+				p := &area.Path[k]
+				if p.DrawParam != "" {
+					c.hasResourceRef = true
+				}
+				if err := c.collectClips(p.Clips); err != nil {
+					return err
+				}
+				if err := c.collectColor(p.FillColor); err != nil {
+					return err
+				}
+				if err := c.collectColor((*FillColor)(p.StrokeColor)); err != nil {
+					return err
+				}
+			}
+			for k := range area.Text {
+				t := &area.Text[k]
+				if t.DrawParam != "" {
+					c.hasResourceRef = true
+				}
+				if err := c.collectText(t); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	return hasResourceRef, nil
+	return nil
+}
+
+// collectColor 遍历图案填充单元格内的子图形对象
+// 入参: color 填充或描边色
+// 返回: error 取消错误
+func (c *editorMemoryFontCollector) collectColor(color *FillColor) error {
+	if color == nil || color.Pattern == nil {
+		return nil
+	}
+	for sub := range color.Pattern.CellContent.objects() {
+		if err := c.collectObject(sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// collectMemoryObjectFontUsage 直接递归遍历无外部原文的自产图元树收集字体用字，消除逐图元XML序列化与解析
+// 入参: ctx 取消Context, object 图形对象, used 新增字体用字表, mapped 显式字形映射标记
+// 返回: bool 是否包含外部复合资源引用, error 取消错误
+func (e *Editor) collectMemoryObjectFontUsage(ctx context.Context, object GraphicObject, used map[string]*editorFontUsage, mapped map[string]bool) (bool, error) {
+	collector := editorMemoryFontCollector{editor: e, ctx: ctx, used: used, mapped: mapped}
+	if err := collector.collectObject(object); err != nil {
+		return false, err
+	}
+	return collector.hasResourceRef, nil
 }
 
 // collectTextFontUsage 收集文字图元的字符与显式字形编号，支持索引编码及逗号或空白分隔字形列表，异常时放弃该字体裁剪
 // 入参: ctx 取消Context, obj 文字对象, used 新增字体用字表, mapped 显式字形映射标记
 // 返回: error 取消错误
 func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used map[string]*editorFontUsage, mapped map[string]bool) error {
+	return e.collectTextFontUsagePtr(ctx, &obj, used, mapped)
+}
+
+// collectTextFontUsagePtr 按指针零拷贝收集文字图元的字符与显式字形编号，异常时放弃该字体裁剪
+// 入参: ctx 取消Context, obj 文字对象指针, used 新增字体用字表, mapped 显式字形映射标记
+// 返回: error 取消错误
+func (e *Editor) collectTextFontUsagePtr(ctx context.Context, obj *TextObject, used map[string]*editorFontUsage, mapped map[string]bool) error {
 	fontID := editorResourceID(obj.Font)
 	if fontID == "" {
 		fontID = obj.Font
@@ -2312,7 +2407,8 @@ func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used 
 	if usage == nil {
 		return nil
 	}
-	for _, code := range obj.TextCode {
+	for i := range obj.TextCode {
+		code := &obj.TextCode[i]
 		if code.Index != "" {
 			mapped[fontID] = true
 			usage.hasIndex = true
@@ -2328,9 +2424,9 @@ func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used 
 			return err
 		}
 	}
-	for _, transform := range obj.CGTransform {
+	for i := range obj.CGTransform {
 		mapped[fontID] = true
-		if err := usage.text(ctx, "Glyphs", transform.Glyphs); err != nil {
+		if err := usage.text(ctx, "Glyphs", obj.CGTransform[i].Glyphs); err != nil {
 			return err
 		}
 		if usage.unsafe {
@@ -2351,12 +2447,18 @@ func remapCGTransformGlyphs(raw string, remap map[uint16]uint16) string {
 	var out strings.Builder
 	out.Grow(len(raw))
 	first := true
-	for tok := range strings.FieldsFuncSeq(raw, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
-		v, err := strconv.ParseUint(tok, 10, 16)
-		if err != nil {
+	var numBuf [8]byte
+	for pos := 0; pos < len(raw); {
+		tok, next := nextField(raw, pos, true)
+		pos = next
+		if tok == "" {
+			break
+		}
+		v, ok := parseUint16Decimal(tok)
+		if !ok {
 			return raw
 		}
-		mapped, ok := remap[uint16(v)]
+		mapped, ok := remap[v]
 		if !ok {
 			return raw
 		}
@@ -2364,7 +2466,6 @@ func remapCGTransformGlyphs(raw string, remap map[uint16]uint16) string {
 			out.WriteByte(' ')
 		}
 		first = false
-		var numBuf [8]byte
 		out.Write(strconv.AppendUint(numBuf[:0], uint64(mapped), 10))
 	}
 	if first {

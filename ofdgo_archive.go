@@ -26,6 +26,8 @@ import (
 	"path"
 	"strings"
 	"sync"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // archiveParallelMaxBytes 限制单条目并发预压缩的内存上限，超限文件回退主线程流式写出
@@ -60,10 +62,9 @@ type archiveEntryTask struct {
 	done chan struct{}
 }
 
-// pooledFlateWriteCloser 包装池化压缩器并在关闭时重置归还
-type pooledFlateWriteCloser struct {
-	pool   *sync.Pool
-	writer *flate.Writer
+// pooledGfxFlateWriteCloser 包装gfxgo池化高速DEFLATE压缩器并在关闭时自动归还
+type pooledGfxFlateWriteCloser struct {
+	writer *gfxgo.FlateWriter
 }
 
 // WriteArchive 分块归档文件，保持文件内容，有损选项在此仅提高ZIP压缩等级
@@ -122,9 +123,9 @@ func WriteArchive(ctx context.Context, writer io.Writer, files []ArchiveFile, op
 		}
 		return count, ctx.Err()
 	}
-	level := flate.DefaultCompression
+	level := 6
 	if options.Compression.Mode != CompressionUnchanged {
-		level = flate.BestCompression
+		level = 9
 	}
 	tasks := make([]*archiveEntryTask, len(files))
 	for i, file := range files {
@@ -141,18 +142,8 @@ func WriteArchive(ctx context.Context, writer io.Writer, files []ArchiveFile, op
 		workerWG.Add(1)
 		go func() {
 			defer workerWG.Done()
-			var fw *flate.Writer
-			if level == flate.BestCompression {
-				fw = acquireOutputDeflater(io.Discard)
-				defer releaseOutputDeflater(fw)
-			} else {
-				fw = archiveDefaultDeflaterPool.Get().(*flate.Writer)
-				fw.Reset(io.Discard)
-				defer func() {
-					fw.Reset(io.Discard)
-					archiveDefaultDeflaterPool.Put(fw)
-				}()
-			}
+			fw := gfxgo.AcquireFlateWriter(io.Discard, level)
+			defer gfxgo.ReleaseFlateWriter(fw)
 			copyBuf := make([]byte, 32<<10)
 			for task := range jobs {
 				if err := runCtx.Err(); err != nil {
@@ -278,9 +269,9 @@ func archiveMethod(name string) uint16 {
 }
 
 // compressArchiveEntry 单次读取输入并同时计算CRC32与Flate压缩流
-// 入参: ctx 取消上下文, input 输入源, fw 可复用Flate写入器, buffer 读取缓冲
+// 入参: ctx 取消上下文, input 输入源, fw 可复用gfxgo Flate写入器, buffer 读取缓冲
 // 返回: uint32 IEEE校验值, []byte 压缩数据, error 读取或压缩错误
-func compressArchiveEntry(ctx context.Context, input *Input, fw *flate.Writer, buffer []byte) (uint32, []byte, error) {
+func compressArchiveEntry(ctx context.Context, input *Input, fw *gfxgo.FlateWriter, buffer []byte) (uint32, []byte, error) {
 	size := input.Size()
 	var output bytes.Buffer
 	fw.Reset(&output)
@@ -323,30 +314,27 @@ func writeArchiveStream(ctx context.Context, archive *zip.Writer, file ArchiveFi
 // Write 写入待压缩字节
 // 入参: data 输入字节
 // 返回: int 写入字节数, error 压缩错误
-func (p *pooledFlateWriteCloser) Write(data []byte) (int, error) {
+func (p *pooledGfxFlateWriteCloser) Write(data []byte) (int, error) {
 	return p.writer.Write(data)
 }
 
-// Close 完成当前条目压缩并将压缩器归还对象池
+// Close 完成当前条目压缩并将压缩器归还全局强热池
 // 返回: error 冲刷关闭错误
-func (p *pooledFlateWriteCloser) Close() error {
+func (p *pooledGfxFlateWriteCloser) Close() error {
 	err := p.writer.Close()
-	p.writer.Reset(io.Discard)
-	p.pool.Put(p.writer)
+	gfxgo.ReleaseFlateWriter(p.writer)
 	p.writer = nil
 	return err
 }
 
-// configureArchive 统一归档压缩等级并接入全局池化压缩器复用
+// configureArchive 统一归档压缩等级并接入gfxgo高速池化DEFLATE压缩器复用
 // 入参: archive 归档写入器, options 压缩配置
 func configureArchive(archive *zip.Writer, options CompressionOptions) {
-	pool := &archiveDefaultDeflaterPool
+	level := 6
 	if options.Mode != CompressionUnchanged {
-		pool = &outputDeflaterPool
+		level = 9
 	}
 	archive.RegisterCompressor(zip.Deflate, func(writer io.Writer) (io.WriteCloser, error) {
-		deflater := pool.Get().(*flate.Writer)
-		deflater.Reset(writer)
-		return &pooledFlateWriteCloser{pool: pool, writer: deflater}, nil
+		return &pooledGfxFlateWriteCloser{writer: gfxgo.AcquireFlateWriter(writer, level)}, nil
 	})
 }

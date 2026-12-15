@@ -37,6 +37,20 @@ type pdfPreparedAnnotation struct {
 	hasStructParent bool
 }
 
+// pdfPreRenderedWidget 保存工作Goroutine并发预渲染的表单控件外观与统计，待主Goroutine精确校验后复用
+type pdfPreRenderedWidget struct {
+	annotRef         pdfgo.Reference
+	sourceBox        Box
+	box              Box
+	hasActions       bool
+	objects          []GraphicObject
+	contentBindings  []pdfStructureBinding
+	report           ImportReport
+	warnings         []pdfWarningEntry
+	rasterWarned     bool
+	transferBackdrop bool
+}
+
 // pdfDestinationFontBackend 禁止内容度量忽略实际绘制所需的缺失字体
 type pdfDestinationFontBackend struct {
 	FontBackend
@@ -468,76 +482,94 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		box = Box{X: x, Y: y, W: math.Max(source.X+source.W, playback.X+playback.W) - x, H: math.Max(source.Y+source.H, playback.Y+playback.H) - y}
 	}
 	skipAppearance := paint == nil && p.linkAppearanceEmpty(annotation)
+	var preRendered *pdfPreRenderedWidget
+	if paint == nil && !skipAppearance && p.preRenderChainValid && p.currentAnnotIndex >= 0 && len(p.preRenderedWidgets) != 0 {
+		if pw, ok := p.preRenderedWidgets[p.currentAnnotIndex]; ok && pw.annotRef == annotation.Reference && pw.sourceBox == source && playback == source && pw.hasActions == (len(actions) != 0) {
+			preRendered = &pw
+			box = pw.box
+		} else if flags&(2|32) == 0 && !invisible {
+			p.preRenderChainValid = false
+		}
+	}
 	var nodes []pdfCompositeNode
 	var collectErr error
-	if paint == nil && !skipAppearance {
-		nodes, collectErr = p.collectCompositeNodes(func(visitor pdfgo.Visitor) error {
-			return p.reader.WalkAnnotationAppearance(ctx, page, annotation, visitor)
-		}, annotation.Subtype == "Widget")
-		if collectErr == nil {
-			if appearanceBox, ok := pdfAnnotationAppearanceBox(p.matrix, nodes); ok {
-				if len(actions) == 0 {
-					box = appearanceBox
-				} else {
-					x, y := math.Min(box.X, appearanceBox.X), math.Min(box.Y, appearanceBox.Y)
-					box = Box{X: x, Y: y, W: math.Max(box.X+box.W, appearanceBox.X+appearanceBox.W) - x, H: math.Max(box.Y+box.H, appearanceBox.Y+appearanceBox.H) - y}
+	var objects []GraphicObject
+	var stamp pdfImporter
+	paintFailed := false
+	if preRendered != nil {
+		objects = preRendered.objects
+	} else {
+		if paint == nil && !skipAppearance {
+			nodes, collectErr = p.collectCompositeNodes(func(visitor pdfgo.Visitor) error {
+				return p.reader.WalkAnnotationAppearance(ctx, page, annotation, visitor)
+			}, annotation.Subtype == "Widget")
+			if collectErr == nil {
+				if appearanceBox, ok := pdfAnnotationAppearanceBox(p.matrix, nodes); ok {
+					if len(actions) == 0 {
+						box = appearanceBox
+					} else {
+						x, y := math.Min(box.X, appearanceBox.X), math.Min(box.Y, appearanceBox.Y)
+						box = Box{X: x, Y: y, W: math.Max(box.X+box.W, appearanceBox.X+appearanceBox.W) - x, H: math.Max(box.Y+box.H, appearanceBox.Y+appearanceBox.H) - y}
+					}
 				}
 			}
 		}
-	}
-	stamp := *p
-	stamp.matrix = (pdfgo.Matrix{1, 0, 0, 1, -box.X, -box.Y}).Mul(p.matrix)
-	stamp.patternOffset = pdfgo.Point{X: p.patternOffset.X + box.X, Y: p.patternOffset.Y + box.Y}
-	stamp.objects = nil
-	stamp.report = ImportReport{}
-	stamp.resetWarnings()
-	stamp.collectAnnotations = false
-	stamp.preparedAnnotations = nil
-	stamp.compositeCache = p.compositingCache().forAnnotation()
-	stamp.compositeNodes = p.compositeNodes[:len(p.compositeNodes):len(p.compositeNodes)]
-	if !skipAppearance {
-		stamp.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
-	}
-	stamp.pageWidth, stamp.pageHeight = box.W, box.H
-	defer func() {
-		if stamp.references != nil && stamp.references != p.references {
-			if p.references == nil {
-				p.references = stamp.references
-			} else {
-				stamp.references.Close()
-			}
-		}
-		p.usedReferences = p.usedReferences || stamp.usedReferences
-	}()
-	paintFailed := false
-	if paint != nil {
-		if err := paint(&stamp); err != nil {
-			if err := p.recoverAnnotationObject(ctx, "Annotation.Appearance", annotation.Dictionary, err); err != nil {
-				return err
-			}
-			paintFailed = true
-		}
-	} else if !skipAppearance {
-		err := collectErr
-		if err == nil {
-			err = stamp.compositeObjects(nodes)
-		}
-		if err != nil {
-			if err := p.recoverAnnotationObject(ctx, "Annotation.Appearance", annotation.Dictionary, err); err != nil {
-				return err
-			}
-			paintFailed = true
-		}
-	}
-	if paintFailed {
-		if len(actions) == 0 {
-			return nil
-		}
+		stamp = *p
+		stamp.matrix = (pdfgo.Matrix{1, 0, 0, 1, -box.X, -box.Y}).Mul(p.matrix)
+		stamp.patternOffset = pdfgo.Point{X: p.patternOffset.X + box.X, Y: p.patternOffset.Y + box.Y}
 		stamp.objects = nil
-	}
-	objects, err := stamp.objects.data(ctx)
-	if err != nil {
-		return err
+		stamp.report = ImportReport{}
+		stamp.resetWarnings()
+		stamp.collectAnnotations = false
+		stamp.preparedAnnotations = nil
+		stamp.preRenderedWidgets = nil
+		stamp.preRenderChainValid = false
+		stamp.currentAnnotIndex = -1
+		stamp.compositeCache = p.compositingCache().forAnnotation()
+		stamp.compositeNodes = p.compositeNodes[:len(p.compositeNodes):len(p.compositeNodes)]
+		if !skipAppearance {
+			stamp.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
+		}
+		stamp.pageWidth, stamp.pageHeight = box.W, box.H
+		defer func() {
+			if stamp.references != nil && stamp.references != p.references {
+				if p.references == nil {
+					p.references = stamp.references
+				} else {
+					stamp.references.Close()
+				}
+			}
+			p.usedReferences = p.usedReferences || stamp.usedReferences
+		}()
+		if paint != nil {
+			if err := paint(&stamp); err != nil {
+				if err := p.recoverAnnotationObject(ctx, "Annotation.Appearance", annotation.Dictionary, err); err != nil {
+					return err
+				}
+				paintFailed = true
+			}
+		} else if !skipAppearance {
+			err := collectErr
+			if err == nil {
+				err = stamp.compositeObjects(nodes)
+			}
+			if err != nil {
+				if err := p.recoverAnnotationObject(ctx, "Annotation.Appearance", annotation.Dictionary, err); err != nil {
+					return err
+				}
+				paintFailed = true
+			}
+		}
+		if paintFailed {
+			if len(actions) == 0 {
+				return nil
+			}
+			stamp.objects = nil
+		}
+		objects, err = stamp.objects.data(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	converted := Annotation{Type: pdfAnnotationType(annotation.Subtype), Subtype: string(annotation.Subtype), Remark: remark, Appearance: &Appearance{Boundary: pdfBoundary(box), Objects: objects}}
 	if annotation.Subtype == "Projection" {
@@ -635,9 +667,13 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 	if p.collectAnnotations {
 		var contentBindings []pdfStructureBinding
 		if p.structureBindings != nil {
-			contentBindings, err = stamp.objects.structureBindings(ctx)
-			if err != nil {
-				return err
+			if preRendered != nil {
+				contentBindings = preRendered.contentBindings
+			} else {
+				contentBindings, err = stamp.objects.structureBindings(ctx)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		hasStructParent := p.structureBindings != nil && annotation.Reference != (pdfgo.Reference{}) && annotation.Dictionary["StructParent"] != nil
@@ -658,9 +694,13 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		}
 		var binding pdfStructureObjectBinding
 		if p.structureBindings != nil {
-			binding.content, err = stamp.objects.structureBindings(ctx)
-			if err != nil {
-				return err
+			if preRendered != nil {
+				binding.content = preRendered.contentBindings
+			} else {
+				binding.content, err = stamp.objects.structureBindings(ctx)
+				if err != nil {
+					return err
+				}
 			}
 			if annotation.Reference != (pdfgo.Reference{}) && annotation.Dictionary["StructParent"] != nil {
 				binding.source = pdfStructureObject{reader: p.reader, page: page.Reference, object: annotation.Reference}
@@ -672,7 +712,20 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		}
 		p.annotationData = append(p.annotationData, bytes.TrimPrefix(data, []byte(xml.Header))...)
 	}
-	if !paintFailed {
+	if preRendered != nil {
+		p.report.Pages += preRendered.report.Pages
+		p.report.TextObjects += preRendered.report.TextObjects
+		p.report.PathObjects += preRendered.report.PathObjects
+		p.report.ImageObjects += preRendered.report.ImageObjects
+		p.report.Links += preRendered.report.Links
+		for _, entry := range preRendered.warnings {
+			p.addWarningCount(entry.diagnostic, entry.count)
+		}
+		p.rasterWarned = p.rasterWarned || preRendered.rasterWarned
+		if flags&(2|32) == 0 && !invisible {
+			p.transferBackdrop = preRendered.transferBackdrop
+		}
+	} else if !paintFailed {
 		p.mergeAnnotationStamp(&stamp)
 		if flags&(2|32) == 0 && !invisible {
 			p.compositeNodes = stamp.compositeNodes
@@ -696,6 +749,132 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 	return nil
 }
 
+// preRenderPageWidgets 在工作Goroutine顺序预渲染混合批注页内的独立表单控件外观，消除主线程串行瓶颈
+// 入参: ctx 工作上下文, page 绑定阅读器的页面, annotations 页内全部注解
+// 返回: map[int]pdfPreRenderedWidget 按注解索引保存的预渲染结果, bool 是否触发不可并发副作用需回退整页串行
+func (p *pdfImporter) preRenderPageWidgets(ctx context.Context, page *pdfgo.Page, annotations []pdfgo.Annotation) (map[int]pdfPreRenderedWidget, bool) {
+	if len(annotations) == 0 || p.editor.source != nil {
+		return nil, false
+	}
+	markups, err := p.reader.ReadThreeDMarkups(ctx, annotations)
+	if err != nil || len(markups) != 0 {
+		return nil, false
+	}
+	for _, annot := range annotations {
+		if annot.Subtype == "Popup" {
+			return nil, false
+		}
+	}
+	p.compositeBackdropLoaded = true
+	var result map[int]pdfPreRenderedWidget
+	for i, annot := range annotations {
+		if ctx.Err() != nil {
+			break
+		}
+		if annot.Subtype == "Link" {
+			if p.linkAppearanceEmpty(annot) {
+				continue
+			}
+			break
+		}
+		if annot.Subtype != "Widget" {
+			break
+		}
+		if annot.Rect.XMin >= annot.Rect.XMax || annot.Rect.YMin >= annot.Rect.YMax || annot.Dictionary["OC"] != nil {
+			break
+		}
+		field, err := p.reader.ReadField(annot)
+		if err != nil || field["FT"] == pdfgo.Name("Sig") || field["OC"] != nil || field["AA"] != nil || annot.Dictionary["AA"] != nil {
+			break
+		}
+		annot.Dictionary = field
+		flags, err := p.reader.ReadAnnotationFlags(annot)
+		if err != nil {
+			break
+		}
+		if flags&(2|32) != 0 {
+			continue
+		}
+		if annot.Dictionary["AP"] != nil {
+			if _, err := p.reader.ReadAnnotationAppearance(annot); err != nil {
+				break
+			}
+		}
+		sourceBox := pdfBounds([]pdfgo.Point{
+			p.matrix.Apply(pdfgo.Point{X: annot.Rect.XMin, Y: annot.Rect.YMin}),
+			p.matrix.Apply(pdfgo.Point{X: annot.Rect.XMax, Y: annot.Rect.YMin}),
+			p.matrix.Apply(pdfgo.Point{X: annot.Rect.XMax, Y: annot.Rect.YMax}),
+			p.matrix.Apply(pdfgo.Point{X: annot.Rect.XMin, Y: annot.Rect.YMax}),
+		})
+		nodes, err := p.collectCompositeNodes(func(visitor pdfgo.Visitor) error {
+			return p.reader.WalkAnnotationAppearance(ctx, page, annot, visitor)
+		}, true)
+		if err != nil {
+			break
+		}
+		box := sourceBox
+		if appearanceBox, ok := pdfAnnotationAppearanceBox(p.matrix, nodes); ok {
+			box = appearanceBox
+		}
+		stamp := *p
+		stamp.matrix = (pdfgo.Matrix{1, 0, 0, 1, -box.X, -box.Y}).Mul(p.matrix)
+		stamp.patternOffset = pdfgo.Point{X: p.patternOffset.X + box.X, Y: p.patternOffset.Y + box.Y}
+		stamp.objects = nil
+		stamp.report = ImportReport{}
+		stamp.resetWarnings()
+		stamp.collectAnnotations = false
+		stamp.preparedAnnotations = nil
+		stamp.preRenderedWidgets = nil
+		stamp.preRenderChainValid = false
+		stamp.currentAnnotIndex = -1
+		stamp.compositeCache = p.compositingCache().forAnnotation()
+		stamp.compositeNodes = p.compositeNodes[:len(p.compositeNodes):len(p.compositeNodes)]
+		stamp.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
+		stamp.pageWidth, stamp.pageHeight = box.W, box.H
+		err = stamp.compositeObjects(nodes)
+		if stamp.references != nil {
+			stamp.references.Close()
+			stamp.references = nil
+			return nil, true
+		}
+		if p.editor.source != nil || stamp.usedReferences {
+			return nil, true
+		}
+		if err != nil {
+			break
+		}
+		objects, err := stamp.objects.data(ctx)
+		if err != nil {
+			break
+		}
+		var contentBindings []pdfStructureBinding
+		if p.structureBindings != nil {
+			contentBindings, err = stamp.objects.structureBindings(ctx)
+			if err != nil {
+				break
+			}
+		}
+		p.compositeNodes = stamp.compositeNodes
+		p.transferBackdrop = stamp.transferBackdrop
+		if result == nil {
+			result = make(map[int]pdfPreRenderedWidget)
+		}
+		result[i] = pdfPreRenderedWidget{
+			annotRef:         annot.Reference,
+			sourceBox:        sourceBox,
+			box:              box,
+			hasActions:       false,
+			objects:          objects,
+			contentBindings:  contentBindings,
+			report:           stamp.report,
+			warnings:         stamp.warningEntries(),
+			rasterWarned:     stamp.rasterWarned,
+			transferBackdrop: stamp.transferBackdrop,
+		}
+	}
+	return result, false
+}
+
 // commitAnnotations 提交注解后登记最终外观标识，失败时保留待提交状态
 // 返回: error 注解提交错误
 func (p *pdfImporter) commitAnnotations() error {
@@ -715,6 +894,7 @@ func (p *pdfImporter) commitAnnotations() error {
 	}
 	for _, binding := range p.annotationBindings {
 		pageID := p.editor.pages[targetIdx].ID
+		p.recordCommittedAnnotObjects(pageID, binding.ids)
 		if binding.source.object != (pdfgo.Reference{}) {
 			if p.structureBindings.objects == nil {
 				p.structureBindings.objects = make(map[pdfStructureObject][]StructureReference)

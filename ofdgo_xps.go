@@ -61,6 +61,7 @@ type xpsImport struct {
 type xpsImportedFont struct {
 	id         string
 	metrics    FontMetrics
+	fast       *xpsFontFastMetrics
 	fontName   string
 	familyName string
 	bold       bool
@@ -106,6 +107,7 @@ type xpsImporter struct {
 	selectedOnly       bool
 	collectStreamLinks bool
 	pagePartIndex      map[string]int
+	pagePartLower      map[string]int
 	streamAnchors      map[string][]xpsStreamAnchor
 	deferredLinks      []xpsDeferredStreamLink
 	pageIDs            []string
@@ -124,6 +126,11 @@ type xpsImporter struct {
 	warningSeen        map[Diagnostic]bool
 	stage              *xpsPageStage
 	shared             *xpsSharedParseCache
+	workerFonts        map[string]*xpsCachedFont
+	trackFontUsage     bool
+	serialScratch      xpsTextScratch
+	serialClipCache    map[xpsClipCacheKey]xpsClipCacheEntry
+	serialGlyphBounds  map[xpsImportGlyphBoundsKey]xpsUnitBox
 }
 
 // xpsImportInput 为渐进XPS读取器提供可随操作动态切换的取消Context封装
@@ -399,6 +406,7 @@ func newXPSSelectedImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		globalToLocal:   globalToLocal,
 		selectedOnly:    len(indices) < len(allRefs),
 		pagePartIndex:   make(map[string]int, len(selRefs)),
+		pagePartLower:   make(map[string]int, len(selRefs)),
 		pageIDs:         make([]string, len(selRefs)),
 		pageRefs:        selRefs,
 		pageHeadersDone: make([]bool, len(selRefs)),
@@ -519,6 +527,7 @@ func newXPSSelectedImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		}
 		imp.pageIDs[i] = editor.pages[i].ID
 		imp.pagePartIndex[ref.Part] = i
+		imp.pagePartLower[strings.ToLower(cleanXPSPartPath(ref.Part))] = i
 		if err := progress.report("pages", i+1, len(selRefs)); err != nil {
 			_ = editor.Close()
 			return nil, err
@@ -532,6 +541,8 @@ func newXPSSelectedImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		_ = editor.Close()
 		return nil, fmt.Errorf("import XPS outlines: %w", err)
 	}
+	editor.enablePrecollectedFontUsage()
+	imp.trackFontUsage = true
 	return imp, nil
 }
 
@@ -575,6 +586,7 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		pageOffset:      pageOffset,
 		pageCount:       len(doc.Pages),
 		pagePartIndex:   make(map[string]int, len(doc.Pages)),
+		pagePartLower:   make(map[string]int, len(doc.Pages)),
 		pageIDs:         make([]string, len(doc.Pages)),
 		pageRefs:        doc.Pages,
 		pageHeadersDone: make([]bool, len(doc.Pages)),
@@ -695,6 +707,7 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		}
 		imp.pageIDs[i] = editor.pages[i].ID
 		imp.pagePartIndex[ref.Part] = i
+		imp.pagePartLower[strings.ToLower(cleanXPSPartPath(ref.Part))] = i
 		if err := progress.report("pages", i+1, len(doc.Pages)); err != nil {
 			_ = editor.Close()
 			return nil, err
@@ -708,6 +721,8 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		_ = editor.Close()
 		return nil, fmt.Errorf("import XPS outlines: %w", err)
 	}
+	editor.enablePrecollectedFontUsage()
+	imp.trackFontUsage = true
 	return imp, nil
 }
 
@@ -723,6 +738,7 @@ func xpsContextError(ctx context.Context, err error) bool {
 func rollbackActiveSubPage(subImp *xpsImporter, pageIdx int, savedPage PageContent, savedHeaderDone bool, savedReport ImportReport, savedWarnings map[Diagnostic]bool) {
 	subImp.editor.pages[pageIdx] = savedPage
 	subImp.editor.previewPages = nil
+	subImp.editor.precollectedFontValid = false
 	if pageIdx < len(subImp.pageHeadersDone) {
 		subImp.pageHeadersDone[pageIdx] = savedHeaderDone
 	}
@@ -973,12 +989,22 @@ func (p *xpsImporter) applyPageHeader(ctx context.Context, localPage int, header
 // 返回: error 遍历或提交错误
 func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) error {
 	globalPage := p.globalPageIndex(localPage)
+	if p.serialClipCache == nil {
+		p.serialClipCache = make(map[xpsClipCacheKey]xpsClipCacheEntry, 16)
+	} else {
+		clear(p.serialClipCache)
+	}
+	if p.serialGlyphBounds == nil {
+		p.serialGlyphBounds = make(map[xpsImportGlyphBoundsKey]xpsUnitBox, 64)
+	}
 	conv := &xpsSceneConverter{
-		importer:  p,
-		ctx:       ctx,
-		pageIndex: localPage,
-		objects:   make([]GraphicObject, 0, 128),
-		scratch:   &xpsTextScratch{},
+		importer:    p,
+		ctx:         ctx,
+		pageIndex:   localPage,
+		objects:     make([]GraphicObject, 0, 128),
+		scratch:     &p.serialScratch,
+		clipCache:   p.serialClipCache,
+		glyphBounds: p.serialGlyphBounds,
 	}
 	visitor := conv.visitor()
 	walkOpts := &xpsgo.WalkOptions{
@@ -988,8 +1014,11 @@ func (p *xpsImporter) convertReaderPage(ctx context.Context, localPage int) erro
 		IncludeInvisible:       true,
 		RenderFallbackDPI:      p.rasterDPI,
 	}
-	if err := p.reader.Walk(ctx, globalPage, visitor, walkOpts); err != nil {
-		return err
+	walkErr := p.reader.Walk(ctx, globalPage, visitor, walkOpts)
+	clear(p.serialClipCache)
+	conv.clearPendingImageLink()
+	if walkErr != nil {
+		return walkErr
 	}
 	if localPage >= 0 && localPage < len(p.pageHeadersDone) && !p.pageHeadersDone[localPage] {
 		header := conv.capturedPageHeader()
@@ -1195,7 +1224,40 @@ func (p *xpsImporter) applyDocumentOutline(ctx context.Context, docIdx int, base
 	return nil
 }
 
-// resolveLinkAction 将XPS内部或外部NavigateURI解析为OFD动作列表
+// cleanXPSPartPath 将XPS包内部件路径规范化为以斜杠开头的清理路径
+// 入参: part 原始部件路径
+// 返回: string 规范化路径
+func cleanXPSPartPath(part string) string {
+	cleaned := path.Clean(part)
+	if cleaned == "." || cleaned == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		return "/" + cleaned
+	}
+	return cleaned
+}
+
+// resolveXPSPartURI 将相对或绝对XPS包内路径按基准部件规范化为绝对部件路径
+// 入参: basePart 基准部件路径, rawPath 目标部件路径
+// 返回: string 规范化包内绝对路径, bool 是否可确定解析
+func resolveXPSPartURI(basePart, rawPath string) (string, bool) {
+	if rawPath == "" {
+		if basePart == "" {
+			return "", false
+		}
+		return cleanXPSPartPath(basePart), true
+	}
+	if strings.HasPrefix(rawPath, "/") {
+		return cleanXPSPartPath(rawPath), true
+	}
+	if basePart == "" {
+		return "", false
+	}
+	return cleanXPSPartPath(path.Join(path.Dir(cleanXPSPartPath(basePart)), rawPath)), true
+}
+
+// resolveLinkAction 将XPS内部或外部NavigateURI解析为OFD动作列表，对常见外部URI与无锚点包内路径走O(1)直查快路
 // 入参: ctx 取消Context, basePart 源部件URI, uri 目标URI
 // 返回: []Action OFD动作列表
 func (p *xpsImporter) resolveLinkAction(ctx context.Context, basePart, uri string) []Action {
@@ -1205,6 +1267,18 @@ func (p *xpsImporter) resolveLinkAction(ctx context.Context, basePart, uri strin
 	}
 	if p.reader == nil {
 		return p.resolveStreamLinkAction(basePart, uri)
+	}
+	if !strings.Contains(uri, "#") && !strings.ContainsAny(uri, ":%?") {
+		if targetPart, ok := resolveXPSPartURI(basePart, uri); ok {
+			if localIdx, hit := p.pagePartIndex[targetPart]; hit && localIdx >= 0 && localIdx < len(p.pageIDs) {
+				return []Action{{Event: "CLICK", Goto: &Goto{Dest: &Dest{Type: "Fit", PageID: p.pageIDs[localIdx]}}}}
+			}
+			if len(p.pagePartLower) > 0 {
+				if localIdx, hit := p.pagePartLower[strings.ToLower(targetPart)]; hit && localIdx >= 0 && localIdx < len(p.pageIDs) {
+					return []Action{{Event: "CLICK", Goto: &Goto{Dest: &Dest{Type: "Fit", PageID: p.pageIDs[localIdx]}}}}
+				}
+			}
+		}
 	}
 	target, bounds, hasBounds, err := p.reader.ResolveLinkBounds(ctx, basePart, uri)
 	if err != nil {
@@ -1457,6 +1531,7 @@ func (x *xpsImport) convertPendingPages(ctx context.Context, pending []int) erro
 				}
 			}
 			imp.editor.previewPages = nil
+			imp.editor.precollectedFontValid = false
 			imp.warningMu.Lock()
 			imp.report = committedReport
 			imp.warningSeen = committedWarnings
@@ -1546,6 +1621,7 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 				imp.editor.pages[curIdx] = savedPage
 			}
 			imp.editor.previewPages = nil
+			imp.editor.precollectedFontValid = false
 			if index < len(imp.pageHeadersDone) {
 				imp.pageHeadersDone[index] = savedHeaderDone
 			}
@@ -2115,6 +2191,7 @@ func (x *xpsImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, 
 		}
 	}
 	editor := x.importer.editor
+	editor.precollectedFontValid = false
 	sourceByID := make(map[string]int, len(x.importer.pageIDs))
 	for i, id := range x.importer.pageIDs {
 		if id != "" {

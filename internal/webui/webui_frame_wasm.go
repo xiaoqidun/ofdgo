@@ -174,66 +174,20 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 		cursor += len(imageBlobs[i].data)
 	}
 	tailTotal := cursor
-	base := 4 + 256
-	var metaJSON []byte
-	var err error
-	for attempt := range 6 {
-		meta["svgOffset"] = base
-		meta["svgLength"] = len(svgBytes)
-		for i := range fontBlobs {
-			fontBlobs[i].target["offset"] = base + fontBlobs[i].relOff
-			fontBlobs[i].target["length"] = len(fontBlobs[i].data)
-		}
-		for i := range imageBlobs {
-			imageBlobs[i].target["offset"] = base + imageBlobs[i].relOff
-			imageBlobs[i].target["length"] = len(imageBlobs[i].data)
-		}
-		metaJSON, err = marshalNoEscapeWASMJSON(meta)
-		if err != nil {
-			return nil, err
-		}
-		actualBase := 4 + len(metaJSON)
-		if actualBase == base {
-			break
-		}
-		if attempt == 5 {
-			if actualBase < base {
-				pad := base - actualBase
-				padded := make([]byte, len(metaJSON)+pad)
-				copy(padded, metaJSON)
-				for i := len(metaJSON); i < len(padded); i++ {
-					padded[i] = ' '
-				}
-				metaJSON = padded
-				break
-			}
-			base = actualBase
-			meta["svgOffset"] = base
-			for i := range fontBlobs {
-				fontBlobs[i].target["offset"] = base + fontBlobs[i].relOff
-			}
-			for i := range imageBlobs {
-				imageBlobs[i].target["offset"] = base + imageBlobs[i].relOff
-			}
-			metaJSON, err = marshalNoEscapeWASMJSON(meta)
-			if err != nil {
-				return nil, err
-			}
-			if 4+len(metaJSON) < base {
-				pad := base - (4 + len(metaJSON))
-				padded := make([]byte, len(metaJSON)+pad)
-				copy(padded, metaJSON)
-				for i := len(metaJSON); i < len(padded); i++ {
-					padded[i] = ' '
-				}
-				metaJSON = padded
-			}
-			break
-		}
-		base = actualBase
+	meta["relativeOffsets"] = true
+	meta["svgOffset"] = 0
+	meta["svgLength"] = len(svgBytes)
+	for i := range fontBlobs {
+		fontBlobs[i].target["offset"] = fontBlobs[i].relOff
+		fontBlobs[i].target["length"] = len(fontBlobs[i].data)
 	}
-	if 4+len(metaJSON) != base {
-		return nil, fmt.Errorf("wasm frame metadata offset mismatch: header=%d base=%d", 4+len(metaJSON), base)
+	for i := range imageBlobs {
+		imageBlobs[i].target["offset"] = imageBlobs[i].relOff
+		imageBlobs[i].target["length"] = len(imageBlobs[i].data)
+	}
+	metaJSON, err := marshalNoEscapeWASMJSON(meta)
+	if err != nil {
+		return nil, err
 	}
 	if len(metaJSON) > math.MaxUint32 {
 		return nil, fmt.Errorf("wasm frame metadata exceeds uint32 limit")

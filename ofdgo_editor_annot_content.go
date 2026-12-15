@@ -23,6 +23,7 @@ import (
 	"path"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -44,6 +45,12 @@ type editorPageHeaderBackup struct {
 type editorResFileBackup struct {
 	parsed  *parsedRes
 	existed bool
+}
+
+// fastAnnotXMLNSBinding 保存零分配待消费字体扫描过程中的命名空间前缀绑定
+type fastAnnotXMLNSBinding struct {
+	prefix []byte
+	isOFD  bool
 }
 
 // canCommitIncrementalParts 判断本次改动能否在不重建整包根索引的前提下增量提交
@@ -499,10 +506,11 @@ func (e *Editor) prepareAnnotationWithIDs(index int, annotation Annotation) (str
 	if uint64(len(objects)) > maxUnitID-e.maxID {
 		return "", nil, nil, fmt.Errorf("MaxUnitID exceeds uint32 range")
 	}
-	var content []byte
+	var content bytes.Buffer
 	var objectIDs []string
 	if len(objects) != 0 {
 		objectIDs = make([]string, 0, len(objects))
+		content.Grow(len(objects) * 192)
 	}
 	for _, object := range objects {
 		objID, err := e.nextID()
@@ -518,11 +526,7 @@ func (e *Editor) prepareAnnotationWithIDs(index int, annotation Annotation) (str
 			return "", nil, nil, err
 		}
 		objectIDs = append(objectIDs, objID)
-		content = append(content, bytes.TrimPrefix(data, []byte(xml.Header))...)
-	}
-	appearance, err := editorXMLContainer("Appearance", ofdAttrs{{Name: xml.Name{Local: "Boundary"}, Value: annotation.Appearance.Boundary}}, content)
-	if err != nil {
-		return "", nil, nil, err
+		content.Write(bytes.TrimPrefix(data, []byte(xml.Header)))
 	}
 	date := annotation.LastModDate
 	if date == "" {
@@ -530,47 +534,75 @@ func (e *Editor) prepareAnnotationWithIDs(index int, annotation Annotation) (str
 	} else if _, err := time.Parse("2006-01-02", date); err != nil {
 		return "", nil, nil, fmt.Errorf("invalid annotation date %q: %w", date, err)
 	}
-	attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: id}, {Name: xml.Name{Local: "Type"}, Value: annotation.Type},
-		{Name: xml.Name{Local: "Creator"}, Value: annotation.Creator}, {Name: xml.Name{Local: "LastModDate"}, Value: date}}
-	attrs.add("Subtype", annotation.Subtype)
-	attrs.flag("Visible", annotation.Visible)
-	attrs.flag("Print", annotation.Print)
-	if annotation.NoZoom {
-		attrs.add("NoZoom", "true")
-	}
-	if annotation.NoRotate {
-		attrs.add("NoRotate", "true")
-	}
-	attrs.flag("ReadOnly", annotation.ReadOnly)
-	content = nil
-	if annotation.Remark != "" {
-		content = editorXMLText("Remark", annotation.Remark)
-	}
-	if annotation.Parameters != nil && len(annotation.Parameters.Parameter) != 0 {
-		var parameters []byte
+	if annotation.Parameters != nil {
 		for _, parameter := range annotation.Parameters.Parameter {
 			if parameter.Name == "" {
 				return "", nil, nil, fmt.Errorf("empty annotation parameter name")
 			}
-			var value bytes.Buffer
-			if err := xml.EscapeText(&value, []byte(parameter.Value)); err != nil {
-				return "", nil, nil, err
-			}
-			data, err := editorXMLContainer("Parameter", ofdAttrs{{Name: xml.Name{Local: "Name"}, Value: parameter.Name}}, value.Bytes())
-			if err != nil {
-				return "", nil, nil, err
-			}
-			parameters = append(parameters, bytes.TrimPrefix(data, []byte(xml.Header))...)
 		}
-		data, err := editorXMLContainer("Parameters", nil, parameters)
-		if err != nil {
-			return "", nil, nil, err
-		}
-		content = append(content, bytes.TrimPrefix(data, []byte(xml.Header))...)
 	}
-	content = append(content, bytes.TrimPrefix(appearance, []byte(xml.Header))...)
-	data, err := editorXMLContainer("Annot", attrs, content)
-	return id, objectIDs, data, err
+	var out bytes.Buffer
+	out.Grow(256 + content.Len() + len(annotation.Remark))
+	out.WriteString(`<ofd:Annot ID="`)
+	_ = xml.EscapeText(&out, []byte(id))
+	out.WriteString(`" Type="`)
+	_ = xml.EscapeText(&out, []byte(annotation.Type))
+	out.WriteString(`" Creator="`)
+	_ = xml.EscapeText(&out, []byte(annotation.Creator))
+	out.WriteString(`" LastModDate="`)
+	_ = xml.EscapeText(&out, []byte(date))
+	out.WriteByte('"')
+	if annotation.Subtype != "" {
+		out.WriteString(` Subtype="`)
+		_ = xml.EscapeText(&out, []byte(annotation.Subtype))
+		out.WriteByte('"')
+	}
+	if annotation.Visible != nil {
+		out.WriteString(` Visible="`)
+		out.WriteString(strconv.FormatBool(*annotation.Visible))
+		out.WriteByte('"')
+	}
+	if annotation.Print != nil {
+		out.WriteString(` Print="`)
+		out.WriteString(strconv.FormatBool(*annotation.Print))
+		out.WriteByte('"')
+	}
+	if annotation.NoZoom {
+		out.WriteString(` NoZoom="true"`)
+	}
+	if annotation.NoRotate {
+		out.WriteString(` NoRotate="true"`)
+	}
+	if annotation.ReadOnly != nil {
+		out.WriteString(` ReadOnly="`)
+		out.WriteString(strconv.FormatBool(*annotation.ReadOnly))
+		out.WriteByte('"')
+	}
+	out.WriteString(` xmlns:ofd="`)
+	out.WriteString(ofdNamespace2016)
+	out.WriteString(`">`)
+	if annotation.Remark != "" {
+		out.WriteString(`<ofd:Remark>`)
+		_ = xml.EscapeText(&out, []byte(annotation.Remark))
+		out.WriteString(`</ofd:Remark>`)
+	}
+	if annotation.Parameters != nil && len(annotation.Parameters.Parameter) != 0 {
+		out.WriteString(`<ofd:Parameters>`)
+		for _, parameter := range annotation.Parameters.Parameter {
+			out.WriteString(`<ofd:Parameter Name="`)
+			_ = xml.EscapeText(&out, []byte(parameter.Name))
+			out.WriteString(`">`)
+			_ = xml.EscapeText(&out, []byte(parameter.Value))
+			out.WriteString(`</ofd:Parameter>`)
+		}
+		out.WriteString(`</ofd:Parameters>`)
+	}
+	out.WriteString(`<ofd:Appearance Boundary="`)
+	_ = xml.EscapeText(&out, []byte(annotation.Appearance.Boundary))
+	out.WriteString(`">`)
+	out.Write(content.Bytes())
+	out.WriteString(`</ofd:Appearance></ofd:Annot>`)
+	return id, objectIDs, out.Bytes(), nil
 }
 
 // annotationXML 按ST_ID数值读取唯一注解的原文，不以类型、大小或可见性筛选
@@ -687,6 +719,71 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 				}
 			}
 		}
+	}
+	if generated && base.document.Annotations == "" {
+		name := packageAvailableName(reader, nil, e.packageName("Annotations.xml"))
+		parts := make(map[string][]byte, len(indexes)+2)
+		reserved := map[string][]byte{name: nil}
+		var indexBuf bytes.Buffer
+		indexBuf.Grow(128 + len(indexes)*96)
+		indexBuf.WriteString(`<ofd:Annotations xmlns:ofd="`)
+		indexBuf.WriteString(ofdNamespace2016)
+		indexBuf.WriteString(`">`)
+		pagePrefix := `<ofd:PageAnnot xmlns:ofd="` + ofdNamespace2016 + `">`
+		pageSuffix := `</ofd:PageAnnot>`
+		for i, index := range indexes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			added := bytes.TrimPrefix(annotations[i], []byte(xml.Header))
+			content := make([]byte, 0, len(pagePrefix)+len(added)+len(pageSuffix))
+			content = append(content, pagePrefix...)
+			content = append(content, added...)
+			content = append(content, pageSuffix...)
+			file := packageAvailableName(reader, reserved, e.packageName(path.Join("Annotations", "Page_"+e.pages[index].ID+".xml")))
+			reserved[file] = nil
+			parts[file] = content
+			indexBuf.WriteString(`<ofd:Page PageID="`)
+			_ = xml.EscapeText(&indexBuf, []byte(e.pages[index].ID))
+			indexBuf.WriteString(`"><ofd:FileLoc>/`)
+			_ = xml.EscapeText(&indexBuf, []byte(file))
+			indexBuf.WriteString(`</ofd:FileLoc></ofd:Page>`)
+		}
+		indexBuf.WriteString(`</ofd:Annotations>`)
+		parts[name] = indexBuf.Bytes()
+		docName := reader.documentRoot
+		docData, err := reader.readFileViewContext(ctx, docName)
+		if err != nil {
+			return err
+		}
+		doc, err := parseEditorXMLContext(ctx, docData)
+		if err != nil {
+			return err
+		}
+		position := doc.close
+		for _, child := range doc.children {
+			if slices.Contains([]string{"CustomTags", "Attachments", "Extensions"}, child.name.Local) {
+				position = child.start
+				break
+			}
+		}
+		patch := editorXMLPatch{position, position, doc.textXML("Annotations", "/"+name)}
+		if node := doc.child("Annotations"); node != nil {
+			var value bytes.Buffer
+			_ = xml.EscapeText(&value, []byte("/"+name))
+			patch = editorXMLContent(docData, node, value.Bytes())
+		}
+		parts[docName] = editorPatchXML(docData, []editorXMLPatch{patch})
+		next := *base
+		pages := maps.Clone(next.annotationPages)
+		if pages == nil {
+			pages = make(map[string]bool, len(indexes))
+		}
+		for _, index := range indexes {
+			pages[e.pages[index].ID] = true
+		}
+		next.annotationPages = pages
+		return e.commitAnnotationPartsModeContext(ctx, &next, parts, true)
 	}
 	name := reader.ResPath(base.document.Annotations)
 	var data []byte
@@ -1276,7 +1373,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 	e.syncSourceFontIndexAfterCommit(before, &after, reader, updates, docChanged, annChanged, tagChanged, extChanged, versionChanged, docResDirty, len(dirtyResFiles) != 0, len(dirtyPageHeaders) != 0)
 	var consumed []string
 	if !e.materializingPending {
-		consumed = e.consumePendingFontsInParts(updates)
+		consumed = e.consumePendingFontsInPartsFast(updates)
 	}
 	if len(consumed) != 0 {
 		fontsChanged = true
@@ -1582,7 +1679,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	}
 	var consumed []string
 	if !e.materializingPending {
-		consumed = e.consumePendingFontsInParts(updates)
+		consumed = e.consumePendingFontsInPartsFast(updates)
 	}
 	if len(consumed) != 0 {
 		fontsChanged = true
@@ -1838,4 +1935,672 @@ func (e *Editor) writeAnnotationScope(page int, id string, data []byte, states m
 	}
 	next.annotationStates = statesByID
 	return e.commitAnnotationParts(&next, parts)
+}
+
+// consumePendingFontsInPartsFast 优先通过零分配UTF-8字节扫描消费待处理字体引用，复杂XML自动回退标准解码
+// 入参: parts 待提交包文件映射
+// 返回: []string 本次消费的字体规范键
+func (e *Editor) consumePendingFontsInPartsFast(parts map[string][]byte) []string {
+	if len(e.pendingFonts) == 0 || len(parts) == 0 {
+		return nil
+	}
+	var consumed []string
+	if e.pendingFonts[""] {
+		delete(e.pendingFonts, "")
+		consumed = append(consumed, "")
+	}
+	if len(e.pendingFonts) == 0 {
+		return consumed
+	}
+	for _, data := range parts {
+		if len(e.pendingFonts) == 0 {
+			break
+		}
+		if fastXMLMaySkipPendingFonts(data) {
+			continue
+		}
+		if scanFastOFDPendingFontRefs(data, e.pendingFonts, &consumed) {
+			continue
+		}
+		refs, err := editorResourceReferences(data)
+		if err != nil {
+			continue
+		}
+		for _, ref := range refs {
+			key := editorResourceID(ref)
+			if key == "" {
+				key = ref
+			}
+			if e.pendingFonts[key] {
+				delete(e.pendingFonts, key)
+				consumed = append(consumed, key)
+			}
+		}
+	}
+	return consumed
+}
+
+// fastXMLMaySkipPendingFonts 判断UTF-8 XML字节流是否必然不含任何资源引用属性名或元素名
+// 入参: data 原始XML字节
+// 返回: bool 是否可零开销安全跳过
+func fastXMLMaySkipPendingFonts(data []byte) bool {
+	n := len(data)
+	if n == 0 {
+		return true
+	}
+	if n >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
+		return false
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return false
+	}
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	for i < n && isFastXMLSpace(data[i]) {
+		i++
+	}
+	if i+5 < n && data[i] == '<' && data[i+1] == '?' && data[i+2] == 'x' && data[i+3] == 'm' && data[i+4] == 'l' && (isFastXMLSpace(data[i+5]) || data[i+5] == '?') {
+		end := bytes.Index(data[i+5:], []byte("?>"))
+		if end < 0 || !parseFastXMLDeclEncoding(data[i+5:i+5+end]) {
+			return false
+		}
+	}
+	return bytes.Index(data, []byte("Font")) < 0 &&
+		bytes.Index(data, []byte("ResourceID")) < 0 &&
+		bytes.Index(data, []byte("Substitution")) < 0 &&
+		bytes.Index(data, []byte("ImageMask")) < 0 &&
+		bytes.Index(data, []byte("Relative")) < 0 &&
+		bytes.Index(data, []byte("DrawParam")) < 0 &&
+		bytes.Index(data, []byte("ColorSpace")) < 0 &&
+		bytes.Index(data, []byte("Thumbnail")) < 0 &&
+		bytes.Index(data, []byte("TemplateID")) < 0 &&
+		bytes.Index(data, []byte("PageID")) < 0 &&
+		bytes.Index(data, []byte("PageRef")) < 0 &&
+		bytes.Index(data, []byte("RefId")) < 0
+}
+
+// isFastOFDNamespaceBytes 零分配判断命名空间URI字节是否属于标准或无限定OFD命名空间
+// 入参: uri 命名空间URI字节
+// 返回: bool 是否为OFD命名空间
+func isFastOFDNamespaceBytes(uri []byte) bool {
+	return len(uri) == 0 || string(uri) == ofdNamespace2016 || string(uri) == ofdNamespaceLegacy
+}
+
+// resolveFastOFDElementNS 解析当前元素前缀在命名空间栈中是否指向OFD命名空间
+// 入参: fullName 元素完整名, bindings 活动命名空间绑定切片
+// 返回: bool 是否属于OFD命名空间, bool 前缀是否成功解析
+func resolveFastOFDElementNS(fullName []byte, bindings []fastAnnotXMLNSBinding) (bool, bool) {
+	colon := bytes.IndexByte(fullName, ':')
+	if colon < 0 {
+		for k := len(bindings) - 1; k >= 0; k-- {
+			if len(bindings[k].prefix) == 0 {
+				return bindings[k].isOFD, true
+			}
+		}
+		return true, true
+	}
+	prefix := fullName[:colon]
+	for k := len(bindings) - 1; k >= 0; k-- {
+		if bytes.Equal(bindings[k].prefix, prefix) {
+			return bindings[k].isOFD, true
+		}
+	}
+	return false, false
+}
+
+// scanFastOFDPendingFontRefs 对UTF-8标准XML执行零分配扫描并原子消费命中的待处理字体键，遇复杂语法返回false回退
+// 入参: data XML字节, pending 待消费字体规范键集合, consumed 已消费键输出切片
+// 返回: bool 是否完成快速扫描
+func scanFastOFDPendingFontRefs(data []byte, pending map[string]bool, consumed *[]string) bool {
+	n := len(data)
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	for i < n && isFastXMLSpace(data[i]) {
+		i++
+	}
+	if i >= n || data[i] != '<' {
+		return false
+	}
+	if i+5 < n && data[i+1] == '?' && data[i+2] == 'x' && data[i+3] == 'm' && data[i+4] == 'l' && (isFastXMLSpace(data[i+5]) || data[i+5] == '?') {
+		end := bytes.Index(data[i+5:], []byte("?>"))
+		if end < 0 || !parseFastXMLDeclEncoding(data[i+5:i+5+end]) {
+			return false
+		}
+		i += 5 + end + 2
+		for i < n && isFastXMLSpace(data[i]) {
+			i++
+		}
+		if i >= n || data[i] != '<' {
+			return false
+		}
+	}
+	var nameStack [64][]byte
+	var nsMarks [64]int
+	var nsBuf [16]fastAnnotXMLNSBinding
+	var textRefStack [64]bool
+	var refAttrVals [16][]byte
+	var hits [][]byte
+	depth, nsLen := 0, 0
+	textStart := -1
+	checkHit := func(val []byte, textOnly bool) bool {
+		if bytes.IndexByte(val, '&') >= 0 {
+			return false
+		}
+		if norm, ok := normalizeFastResourceIDBytes(val); ok {
+			if pending[string(norm)] {
+				hits = append(hits, norm)
+			}
+			return true
+		}
+		if !textOnly {
+			if pending[string(val)] {
+				hits = append(hits, val)
+			}
+		}
+		return true
+	}
+	for i < n {
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			return false
+		}
+		if textStart >= 0 {
+			if !checkHit(data[textStart:i+rel], true) {
+				return false
+			}
+			textStart = -1
+		}
+		i += rel
+		if i+1 >= n {
+			return false
+		}
+		next := data[i+1]
+		if next == '!' || next == '?' {
+			return false
+		}
+		if next == '/' {
+			i += 2
+			nameStart := i
+			for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' {
+				if data[i] == '<' || data[i] == '/' {
+					return false
+				}
+				i++
+			}
+			closeName := data[nameStart:i]
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || data[i] != '>' || depth == 0 || !bytes.Equal(nameStack[depth-1], closeName) {
+				return false
+			}
+			depth--
+			nsLen = nsMarks[depth]
+			i++
+			if depth == 0 {
+				for i < n && isFastXMLSpace(data[i]) {
+					i++
+				}
+				if i != n {
+					return false
+				}
+				for _, hit := range hits {
+					if pending[string(hit)] {
+						key := string(hit)
+						delete(pending, key)
+						*consumed = append(*consumed, key)
+					}
+				}
+				return true
+			}
+			continue
+		}
+		if depth >= len(nameStack) {
+			return false
+		}
+		if depth > 0 && textRefStack[depth-1] {
+			return false
+		}
+		i++
+		nameStart := i
+		for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' && data[i] != '/' {
+			ch := data[i]
+			if ch == '<' || ch == '=' || ch == '"' || ch == '\'' {
+				return false
+			}
+			i++
+		}
+		fullName := data[nameStart:i]
+		if len(fullName) == 0 {
+			return false
+		}
+		savedNS := nsLen
+		refCount := 0
+		selfClosing := false
+		for {
+			hadSpace := false
+			for i < n && isFastXMLSpace(data[i]) {
+				hadSpace = true
+				i++
+			}
+			if i >= n {
+				return false
+			}
+			if data[i] == '>' {
+				i++
+				break
+			}
+			if data[i] == '/' {
+				if i+1 >= n || data[i+1] != '>' {
+					return false
+				}
+				selfClosing = true
+				i += 2
+				break
+			}
+			if !hadSpace {
+				return false
+			}
+			attrStart := i
+			for i < n && !isFastXMLSpace(data[i]) && data[i] != '=' {
+				ch := data[i]
+				if ch == '<' || ch == '>' || ch == '/' || ch == '"' || ch == '\'' {
+					return false
+				}
+				i++
+			}
+			attrName := data[attrStart:i]
+			if len(attrName) == 0 {
+				return false
+			}
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || data[i] != '=' {
+				return false
+			}
+			i++
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || (data[i] != '"' && data[i] != '\'') {
+				return false
+			}
+			quote := data[i]
+			i++
+			valEnd := bytes.IndexByte(data[i:], quote)
+			if valEnd < 0 {
+				return false
+			}
+			val := data[i : i+valEnd]
+			if bytes.IndexByte(val, '<') >= 0 {
+				return false
+			}
+			i += valEnd + 1
+			if string(attrName) == "xmlns" {
+				if bytes.IndexByte(val, '&') >= 0 || nsLen >= len(nsBuf) {
+					return false
+				}
+				nsBuf[nsLen] = fastAnnotXMLNSBinding{prefix: nil, isOFD: isFastOFDNamespaceBytes(val)}
+				nsLen++
+				continue
+			}
+			if len(attrName) > 6 && string(attrName[:6]) == "xmlns:" {
+				if bytes.IndexByte(val, '&') >= 0 || nsLen >= len(nsBuf) {
+					return false
+				}
+				nsBuf[nsLen] = fastAnnotXMLNSBinding{prefix: attrName[6:], isOFD: isFastOFDNamespaceBytes(val)}
+				nsLen++
+				continue
+			}
+			if bytes.IndexByte(attrName, ':') < 0 && editorObjectReferenceBytes(attrName) {
+				if refCount >= len(refAttrVals) {
+					return false
+				}
+				refAttrVals[refCount] = val
+				refCount++
+			}
+		}
+		isOFD, ok := resolveFastOFDElementNS(fullName, nsBuf[:nsLen])
+		if !ok {
+			return false
+		}
+		if isOFD {
+			for r := range refCount {
+				if !checkHit(refAttrVals[r], false) {
+					return false
+				}
+			}
+		}
+		if !selfClosing {
+			local := fullName
+			if colon := bytes.IndexByte(fullName, ':'); colon >= 0 {
+				local = fullName[colon+1:]
+			}
+			wantText := isOFD && (string(local) == "Thumbnail" || string(local) == "Substitution")
+			nameStack[depth] = fullName
+			nsMarks[depth] = savedNS
+			textRefStack[depth] = wantText
+			depth++
+			if wantText {
+				textStart = i
+			}
+		} else {
+			nsLen = savedNS
+			if depth == 0 {
+				for i < n && isFastXMLSpace(data[i]) {
+					i++
+				}
+				if i != n {
+					return false
+				}
+				for _, hit := range hits {
+					if pending[string(hit)] {
+						key := string(hit)
+						delete(pending, key)
+						*consumed = append(*consumed, key)
+					}
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// addAuxiliaryStructureXMLBatch 批量提交无图元引用的自产PDF辅助标引XML，消除逐条O(N^2)索引重写与文件命名扫描
+// 入参: ctx 取消Context, tag 共享标引入口元数据, datas 独立辅助XML数据列表
+// 返回: error 校验、提交或取消错误
+func (e *Editor) addAuxiliaryStructureXMLBatch(ctx context.Context, tag CustomTag, datas [][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(datas) == 0 {
+		return nil
+	}
+	if len(datas) == 1 {
+		_, err := e.addStructureXML(ctx, tag, datas[0])
+		return err
+	}
+	if strings.TrimSpace(tag.NameSpace) == "" && strings.TrimSpace(tag.TypeID) == "" || tag.FileLoc != "" {
+		return fmt.Errorf("custom tag requires NameSpace or TypeID and an automatically assigned FileLoc")
+	}
+	if !structureXMLText(tag.TypeID) || !structureXMLText(tag.NameSpace) || !structureXMLText(tag.SchemaLoc) {
+		return fmt.Errorf("invalid custom tag metadata")
+	}
+	base := e.source
+	var err error
+	if base == nil {
+		base, err = e.importBaseContext(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if tag.SchemaLoc != "" {
+		name := base.reader.ResPath(tag.SchemaLoc)
+		if _, err := base.reader.readFileViewContext(ctx, name); err != nil {
+			return err
+		}
+		tag.SchemaLoc = "/" + name
+	}
+	reader := base.reader
+	resUsed := make(map[string]struct{}, len(e.resources))
+	for _, resource := range e.resources {
+		resUsed[resource.name] = struct{}{}
+	}
+	tagTemplate := path.Join(e.packageDirectory(), "Tags/Tag.xml")
+	tagBase, tagExt := strings.TrimSuffix(tagTemplate, path.Ext(tagTemplate)), path.Ext(tagTemplate)
+	tagPaths := make([]string, len(datas))
+	parts := make(map[string][]byte, len(datas)+2)
+	nextIdx := 0
+	for i, data := range datas {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for {
+			candidate := tagTemplate
+			if nextIdx != 0 {
+				candidate = tagBase + "_" + strconv.Itoa(nextIdx) + tagExt
+			}
+			nextIdx++
+			if reader.hasPackageFile(candidate) {
+				continue
+			}
+			if _, used := resUsed[candidate]; used {
+				continue
+			}
+			tagPaths[i] = candidate
+			parts[candidate] = data
+			break
+		}
+	}
+	var typeAttrBuf, nsAttrBuf, schemaBuf bytes.Buffer
+	if tag.TypeID != "" {
+		typeAttrBuf.WriteString(` TypeID="`)
+		_ = xml.EscapeText(&typeAttrBuf, []byte(tag.TypeID))
+		typeAttrBuf.WriteByte('"')
+	}
+	if tag.NameSpace != "" {
+		nsAttrBuf.WriteString(` NameSpace="`)
+		_ = xml.EscapeText(&nsAttrBuf, []byte(tag.NameSpace))
+		nsAttrBuf.WriteByte('"')
+	}
+	if tag.SchemaLoc != "" {
+		schemaBuf.WriteString(`<ofd:SchemaLoc>`)
+		_ = xml.EscapeText(&schemaBuf, []byte(tag.SchemaLoc))
+		schemaBuf.WriteString(`</ofd:SchemaLoc>`)
+	}
+	entryPrefix := `<ofd:CustomTag` + typeAttrBuf.String() + nsAttrBuf.String() + `>` + schemaBuf.String() + `<ofd:FileLoc>/`
+	entrySuffix := `</ofd:FileLoc></ofd:CustomTag>`
+	var entriesBuf bytes.Buffer
+	entriesBuf.Grow(len(datas) * (len(entryPrefix) + len(tagTemplate) + 8 + len(entrySuffix)))
+	for _, p := range tagPaths {
+		entriesBuf.WriteString(entryPrefix)
+		_ = xml.EscapeText(&entriesBuf, []byte(p))
+		entriesBuf.WriteString(entrySuffix)
+	}
+	entriesBytes := entriesBuf.Bytes()
+	startIdx := 0
+	committedFast := false
+	if base.document.CustomTags.Path != "" && base.customTagCountReady {
+		indexName := reader.ResPath(base.document.CustomTags.Path)
+		if existing, readErr := reader.readFileViewContext(ctx, indexName); readErr == nil {
+			if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entriesBytes); ok {
+				startIdx = base.customTagCount
+				parts[indexName] = patched
+				committedFast = true
+			}
+		}
+	}
+	if !committedFast {
+		name, index, container, existingEntries, err := editorStructureIndexContext(ctx, base, nil)
+		if err != nil {
+			return err
+		}
+		startIdx = len(existingEntries)
+		if container.name.Space == ofdNamespace2016 {
+			if patched, ok := appendOFDXMLBeforeClosing(index, "CustomTags", entriesBytes); ok {
+				parts[name] = patched
+			} else if container.open == container.end {
+				parts[name] = editorPatchXML(index, []editorXMLPatch{editorXMLContent(index, container, entriesBytes)})
+			} else {
+				parts[name] = editorPatchXML(index, []editorXMLPatch{{container.close, container.close, entriesBytes}})
+			}
+		} else {
+			var fallbackEntries []byte
+			var attrs ofdAttrs
+			attrs.add("TypeID", tag.TypeID)
+			attrs.add("NameSpace", tag.NameSpace)
+			for _, p := range tagPaths {
+				var content []byte
+				if tag.SchemaLoc != "" {
+					content = append(content, container.textXML("SchemaLoc", tag.SchemaLoc)...)
+				}
+				content = append(content, container.textXML("FileLoc", "/"+p)...)
+				entry, encErr := container.containerXML("CustomTag", attrs, content)
+				if encErr != nil {
+					return encErr
+				}
+				fallbackEntries = append(fallbackEntries, entry...)
+			}
+			if container.open == container.end {
+				parts[name] = editorPatchXML(index, []editorXMLPatch{editorXMLContent(index, container, fallbackEntries)})
+			} else {
+				parts[name] = editorPatchXML(index, []editorXMLPatch{{container.close, container.close, fallbackEntries}})
+			}
+		}
+		if base.document.CustomTags.Path == "" && name != reader.documentRoot {
+			docName := reader.documentRoot
+			docData, err := reader.readFileViewContext(ctx, docName)
+			if err != nil {
+				return err
+			}
+			doc, err := parseEditorXMLContext(ctx, docData)
+			if err != nil {
+				return err
+			}
+			parts[docName], err = editorXMLSetText(docData, doc, [][2]string{{"CustomTags", "/" + name}})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err := e.commitStructurePartsContext(ctx, base, parts, nil, startIdx, false); err != nil {
+		return err
+	}
+	if e.source != nil {
+		prev := e.source
+		updated := *prev
+		if len(e.structureRemaps) != 0 && len(datas) > 1 {
+			updated.structureStarts = maps.Clone(prev.structureStarts)
+			if updated.structureStarts == nil {
+				updated.structureStarts = make(map[int]map[string]int, len(datas))
+			}
+			starts := e.structureRemapStarts()
+			for i := 1; i < len(datas); i++ {
+				updated.structureStarts[startIdx+i] = maps.Clone(starts)
+			}
+		}
+		updated.customTagCount = startIdx + len(datas)
+		updated.customTagCountReady = true
+		e.source = &updated
+		e.syncPackageNameCache(prev, &updated)
+		e.syncSourceFontIndexPointer(prev, &updated)
+	}
+	return nil
+}
+
+// addValidatedStructureXML 提交已完成对象存在性校验的自产结构标引XML，跳过整包快照重建与重复扫描
+// 入参: ctx 取消Context, tag 标引入口, data 独立结构XML数据, objects 已验证的页级图元引用集合
+// 返回: int 标引索引, error 校验、提交或取消错误
+func (e *Editor) addValidatedStructureXML(ctx context.Context, tag CustomTag, data []byte, objects map[string]map[string]bool) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if strings.TrimSpace(tag.NameSpace) == "" && strings.TrimSpace(tag.TypeID) == "" || tag.FileLoc != "" {
+		return 0, fmt.Errorf("custom tag requires NameSpace or TypeID and an automatically assigned FileLoc")
+	}
+	if !structureXMLText(tag.TypeID) || !structureXMLText(tag.NameSpace) || !structureXMLText(tag.SchemaLoc) {
+		return 0, fmt.Errorf("invalid custom tag metadata")
+	}
+	base := e.source
+	var err error
+	if base == nil {
+		base, err = e.importBaseContext(ctx)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if tag.SchemaLoc != "" {
+		name := base.reader.ResPath(tag.SchemaLoc)
+		if _, err := base.reader.readFileViewContext(ctx, name); err != nil {
+			return 0, err
+		}
+		tag.SchemaLoc = "/" + name
+	}
+	tag.FileLoc = "/" + e.packageName("Tags/Tag.xml")
+	var attrs ofdAttrs
+	attrs.add("TypeID", tag.TypeID)
+	attrs.add("NameSpace", tag.NameSpace)
+	if base.document.CustomTags.Path != "" && base.customTagCountReady {
+		indexName := base.reader.ResPath(base.document.CustomTags.Path)
+		if existing, readErr := base.reader.readFileViewContext(ctx, indexName); readErr == nil {
+			var content []byte
+			if tag.SchemaLoc != "" {
+				content = append(content, editorXMLText("SchemaLoc", tag.SchemaLoc)...)
+			}
+			content = append(content, editorXMLText("FileLoc", tag.FileLoc)...)
+			entry, encErr := editorXMLContainer("CustomTag", attrs, content)
+			if encErr == nil {
+				entry = bytes.TrimPrefix(entry, []byte(xml.Header))
+				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
+					idx := base.customTagCount
+					parts := map[string][]byte{strings.TrimPrefix(tag.FileLoc, "/"): data, indexName: patched}
+					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx, false); err != nil {
+						return 0, err
+					}
+					if e.source != nil {
+						prev := e.source
+						updated := *prev
+						updated.customTagCount = idx + 1
+						updated.customTagCountReady = true
+						e.source = &updated
+						e.syncPackageNameCache(prev, &updated)
+						e.syncSourceFontIndexPointer(prev, &updated)
+					}
+					return idx, nil
+				}
+			}
+		}
+	}
+	name, index, container, entries, err := editorStructureIndexContext(ctx, base, nil)
+	if err != nil {
+		return 0, err
+	}
+	var content []byte
+	if tag.SchemaLoc != "" {
+		content = append(content, container.textXML("SchemaLoc", tag.SchemaLoc)...)
+	}
+	content = append(content, container.textXML("FileLoc", tag.FileLoc)...)
+	entry, err := container.containerXML("CustomTag", attrs, content)
+	if err != nil {
+		return 0, err
+	}
+	parts := map[string][]byte{strings.TrimPrefix(tag.FileLoc, "/"): data}
+	if container.open != container.end {
+		entry = append(bytes.Clone(index[container.open:container.close]), entry...)
+	}
+	parts[name] = editorPatchXML(index, []editorXMLPatch{editorXMLContent(index, container, entry)})
+	if base.document.CustomTags.Path == "" && name != base.reader.documentRoot {
+		docName := base.reader.documentRoot
+		docData, err := base.reader.readFileViewContext(ctx, docName)
+		if err != nil {
+			return 0, err
+		}
+		doc, err := parseEditorXMLContext(ctx, docData)
+		if err != nil {
+			return 0, err
+		}
+		parts[docName], err = editorXMLSetText(docData, doc, [][2]string{{"CustomTags", "/" + name}})
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err := e.commitStructurePartsContext(ctx, base, parts, objects, len(entries), false); err != nil {
+		return 0, err
+	}
+	if e.source != nil {
+		prev := e.source
+		updated := *prev
+		updated.customTagCount = len(entries) + 1
+		updated.customTagCountReady = true
+		e.source = &updated
+		e.syncPackageNameCache(prev, &updated)
+		e.syncSourceFontIndexPointer(prev, &updated)
+	}
+	return len(entries), nil
 }

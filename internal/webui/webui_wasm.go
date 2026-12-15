@@ -29,10 +29,10 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
-// WASM单线程受限内存环境下收敛后的文档会话各类缓存预算上限，合计20MiB
+// WASM单线程受限内存环境下收敛后的文档会话各类缓存预算上限，合计32MiB
 const (
 	sessionTextCacheBytes    = 4 << 20
-	sessionSVGFontCacheBytes = 4 << 20
+	sessionSVGFontCacheBytes = 16 << 20
 	sessionPageCacheBytes    = 8 << 20
 	editorObjectCacheBytes   = 4 << 20
 )

@@ -12,6 +12,10 @@ const SFNT_MAX_FACES = 4096;
 const SFNT_MAX_TABLES = 4096;
 const SFNT_MAX_TABLE_BYTES = 4 * 1024 * 1024;
 const FACE_BATCH_INVALIDATE = 24;
+const FONT_PICKER_VIRTUAL_THRESHOLD = 36;
+const FONT_PICKER_OVERSCAN = 6;
+const FONT_PICKER_DEFAULT_HEIGHT = 30;
+const SHA256_WORKER_MIN_BYTES = 4096;
 const BOLD_STYLE_RE = /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i;
 const ITALIC_STYLE_RE = /\b(?:italic|oblique)\b|斜体/i;
 const utf8Encoder = new TextEncoder();
@@ -39,7 +43,13 @@ const SHA256_K = [
 
 export class FontPicker {
 	constructor(input, toggle, list, onChange, onOpen, groupFonts) {
-		Object.assign(this, { input, toggle, list, onChange, onOpen, groupFonts, fonts: [], groups: [], records: [], options: new Map(), value: "", active: -1, open: false });
+		Object.assign(this, {
+			input, toggle, list, onChange, onOpen, groupFonts,
+			fonts: [], groups: [], records: [], matches: [], options: new Map(),
+			value: "", active: -1, open: false, selectedOption: null,
+			virtualItemHeight: FONT_PICKER_DEFAULT_HEIGHT, virtualRange: null, virtualFrame: 0,
+			topSpacer: null, bottomSpacer: null,
+		});
 		input.addEventListener("input", () => this.show(input.value));
 		input.addEventListener("focus", () => input.select());
 		input.addEventListener("pointerdown", event => { if (event.button === 0 && !this.open) event.preventDefault(); });
@@ -59,6 +69,13 @@ export class FontPicker {
 			if (this.open) this.close();
 			else { input.focus(); input.select(); this.show(); }
 		});
+		list.addEventListener("scroll", () => {
+			if (!this.open || !this.matches || this.matches.length <= FONT_PICKER_VIRTUAL_THRESHOLD || this.virtualFrame) return;
+			this.virtualFrame = requestAnimationFrame(() => {
+				this.virtualFrame = 0;
+				if (this.open) this.renderVirtualWindow(false);
+			});
+		}, { passive: true });
 		this.listPointer = bindDropdownPointer(list, index => this.choose(index), () => {
 			if (this.open && !this.input.disabled && document.activeElement !== this.input) this.input.focus({ preventScroll: true });
 		});
@@ -129,8 +146,110 @@ export class FontPicker {
 		return font.embedded ? "内嵌" : font.file || ["stored", "upload"].includes(font.source) ? "上传" : "系统";
 	}
 
+	getOptionNode(font, index) {
+		let option = this.options.get(index);
+		if (!option) {
+			option = document.createElement("div");
+			option.className = "font-option";
+			option.id = `${this.list.id}-${index}`;
+			option.dataset.index = String(index);
+			const name = document.createElement("span");
+			name.textContent = font.menuFamily || font.fullName || font.name;
+			option.append(name);
+			const source = this.sourceLabel(font);
+			if (source) {
+				const label = document.createElement("span");
+				label.className = "font-option-source";
+				label.textContent = source;
+				option.append(label);
+			}
+			option.title = [...new Set([font.fullName, font.name].filter(Boolean))].join(" · ");
+			this.options.set(index, option);
+		}
+		option.setAttribute("data-disabled", String(Boolean(font.disabled)));
+		return option;
+	}
+
+	renderVirtualWindow(force = false) {
+		const total = this.matches.length;
+		if (!total) {
+			this.virtualRange = null;
+			this.selectedOption = null;
+			const empty = document.createElement("div");
+			empty.className = "font-search-empty";
+			empty.textContent = this.fonts.length ? "暂无匹配字体" : "暂无字体";
+			this.list.replaceChildren(empty);
+			return;
+		}
+		if (total <= FONT_PICKER_VIRTUAL_THRESHOLD) {
+			this.virtualRange = { start: 0, end: total };
+			const frag = document.createDocumentFragment();
+			for (let i = 0; i < total; i++) {
+				const { font, index } = this.matches[i];
+				frag.append(this.getOptionNode(font, index));
+			}
+			this.list.replaceChildren(frag);
+			this.syncSelectedOption();
+			return;
+		}
+		const itemHeight = this.virtualItemHeight || FONT_PICKER_DEFAULT_HEIGHT;
+		const viewHeight = this.list.clientHeight || 288;
+		const maxScrollTop = Math.max(0, total * itemHeight - viewHeight);
+		const scrollTop = Math.min(this.list.scrollTop || 0, maxScrollTop);
+		const start = Math.min(Math.max(0, total - 1), Math.max(0, Math.floor(scrollTop / itemHeight) - FONT_PICKER_OVERSCAN));
+		const visibleCount = Math.ceil(viewHeight / itemHeight);
+		const end = Math.min(total, start + visibleCount + FONT_PICKER_OVERSCAN * 2);
+		if (!force && this.virtualRange && this.virtualRange.start === start && this.virtualRange.end === end) {
+			this.syncSelectedOption();
+			return;
+		}
+		this.virtualRange = { start, end };
+		if (!this.topSpacer) {
+			this.topSpacer = document.createElement("div");
+			this.topSpacer.style.pointerEvents = "none";
+		}
+		if (!this.bottomSpacer) {
+			this.bottomSpacer = document.createElement("div");
+			this.bottomSpacer.style.pointerEvents = "none";
+		}
+		this.topSpacer.style.height = `${start * itemHeight}px`;
+		this.bottomSpacer.style.height = `${Math.max(0, total - end) * itemHeight}px`;
+		const frag = document.createDocumentFragment();
+		frag.append(this.topSpacer);
+		let sampleNode = null;
+		for (let i = start; i < end; i++) {
+			const { font, index } = this.matches[i];
+			const node = this.getOptionNode(font, index);
+			if (!sampleNode) sampleNode = node;
+			frag.append(node);
+		}
+		frag.append(this.bottomSpacer);
+		this.list.replaceChildren(frag);
+		if (sampleNode && this.open) {
+			const measured = sampleNode.offsetHeight;
+			if (measured >= 16 && measured <= 80 && Math.abs(measured - this.virtualItemHeight) >= 1) {
+				this.virtualItemHeight = measured;
+				this.topSpacer.style.height = `${start * measured}px`;
+				this.bottomSpacer.style.height = `${Math.max(0, total - end) * measured}px`;
+			}
+		}
+		this.syncSelectedOption();
+	}
+
+	syncSelectedOption() {
+		const activeMatch = this.active >= 0 && this.active < this.matches.length ? this.matches[this.active] : null;
+		const option = activeMatch ? this.options.get(activeMatch.index) : null;
+		const connected = option && option.parentNode === this.list ? option : null;
+		if (this.selectedOption !== connected) {
+			this.selectedOption?.setAttribute("data-selected", "false");
+			connected?.setAttribute("data-selected", "true");
+			this.selectedOption = connected;
+		}
+	}
+
 	show(query = "", load = true) {
 		if (this.input.disabled) return;
+		const queryChanged = this.query !== query;
 		this.query = query;
 		const normalize = value => value.normalize("NFKC").toLocaleLowerCase().replace(/\s+/g, " ").trim();
 		const terms = normalize(query).split(" ").filter(Boolean);
@@ -142,42 +261,11 @@ export class FontPicker {
 			const index = group.find(index => !this.fonts[index].bold && !this.fonts[index].italic && !this.fonts[index].disabled) ?? group[0];
 			return { font: this.fonts[index], index, group };
 		});
-		const nodes = this.matches.map(({ font, index }) => {
-			let option = this.options.get(index);
-			if (!option) {
-				option = document.createElement("div");
-				option.className = "font-option";
-				option.id = `${this.list.id}-${index}`;
-				option.dataset.index = String(index);
-				const name = document.createElement("span");
-				name.textContent = font.menuFamily || font.fullName || font.name;
-				option.append(name);
-				const source = this.sourceLabel(font);
-				if (source) {
-					const label = document.createElement("span");
-					label.className = "font-option-source";
-					label.textContent = source;
-					option.append(label);
-				}
-				option.title = [...new Set([font.fullName, font.name].filter(Boolean))].join(" · ");
-				this.options.set(index, option);
-			}
-			option.setAttribute("data-disabled", String(Boolean(font.disabled)));
-			return option;
-		});
-		const retained = new Set(nodes);
-		for (const child of [...this.list.children]) if (!retained.has(child)) child.remove();
-		nodes.forEach((node, index) => {
-			if (this.list.children[index] !== node) this.list.insertBefore(node, this.list.children[index] || null);
-		});
-		if (!this.matches.length) {
-			const empty = document.createElement("div");
-			empty.className = "font-search-empty";
-			empty.textContent = this.fonts.length ? "暂无匹配字体" : "暂无字体";
-			this.list.append(empty);
-		}
+		this.virtualRange = null;
 		if (!this.open) this.list.showPopover();
+		if (queryChanged) this.list.scrollTop = 0;
 		this.open = true;
+		this.renderVirtualWindow(true);
 		this.position();
 		if (!this.open) return;
 		const selected = this.matches.findIndex(({ font, group }) => !font.disabled && group.includes(Number(this.value)));
@@ -192,14 +280,19 @@ export class FontPicker {
 
 	activate(index) {
 		this.active = index;
-		const option = this.list.children[index];
-		if (this.selectedOption !== option) {
-			this.selectedOption?.setAttribute("data-selected", "false");
-			option?.setAttribute("data-selected", "true");
-			this.selectedOption = option;
+		if (index >= 0 && index < this.matches.length && this.matches.length > FONT_PICKER_VIRTUAL_THRESHOLD) {
+			const itemHeight = this.virtualItemHeight || FONT_PICKER_DEFAULT_HEIGHT;
+			const itemTop = index * itemHeight;
+			const itemBottom = itemTop + itemHeight;
+			const viewTop = this.list.scrollTop;
+			const viewHeight = this.list.clientHeight || 288;
+			if (itemTop < viewTop) this.list.scrollTop = itemTop;
+			else if (itemBottom > viewTop + viewHeight) this.list.scrollTop = Math.max(0, itemBottom - viewHeight);
+			this.renderVirtualWindow(false);
 		}
-		if (option) {
-			option.scrollIntoView({ block: "nearest" });
+		this.syncSelectedOption();
+		if (this.selectedOption) {
+			this.selectedOption.scrollIntoView({ block: "nearest" });
 		}
 	}
 
@@ -234,6 +327,10 @@ export class FontPicker {
 	}
 
 	close() {
+		if (this.virtualFrame) {
+			cancelAnimationFrame(this.virtualFrame);
+			this.virtualFrame = 0;
+		}
 		this.listPointer?.reset();
 		if (this.open) { this.open = false; this.list.hidePopover(); }
 		this.restore();
@@ -494,6 +591,10 @@ export class SizePicker {
 	}
 
 	close() {
+		if (this.virtualFrame) {
+			cancelAnimationFrame(this.virtualFrame);
+			this.virtualFrame = 0;
+		}
 		this.listPointer?.reset();
 		if (this.open) { this.open = false; this.list.hidePopover(); }
 		this.restore();
@@ -875,18 +976,30 @@ export class FontManager {
 	}
 
 	async loadFaces(inspect, current = () => true) {
-		while (current()) {
-			const file = this.userFonts.find(font => font.enabled && !font.faces);
-			if (!file) break;
-			try {
-				let faces = null;
-				if (file.data instanceof Blob) faces = await probeSFNTFacesFromBlob(file.data);
-				if (!faces) faces = await inspect(await this.read(file), false);
-				file.faces = faces;
-			} catch {
-				if (!current()) return;
-				file.faces = [];
-			}
+		const concurrency = Math.min(6, Math.max(4, navigator.hardwareConcurrency || 4));
+		const pendingUsers = this.userFonts.filter(font => font.enabled && !font.faces);
+		if (pendingUsers.length && current()) {
+			let userCursor = 0;
+			const userWorkers = Math.min(concurrency, pendingUsers.length);
+			await Promise.all(Array.from({ length: userWorkers }, async () => {
+				while (current()) {
+					const idx = userCursor++;
+					if (idx >= pendingUsers.length) break;
+					const file = pendingUsers[idx];
+					if (!file.enabled || file.faces) continue;
+					try {
+						let faces = null;
+						if (file.data instanceof Blob) faces = await probeSFNTFacesFromBlob(file.data);
+						if (!current()) return;
+						if (!faces) faces = await inspect(await this.read(file), false);
+						if (!current()) return;
+						file.faces = faces;
+					} catch {
+						if (!current()) return;
+						file.faces = [];
+					}
+				}
+			}));
 		}
 		const pending = this.catalog.filter(font => font.blob && !font.menuFamily && !font.metadataFailed);
 		if (!pending.length || !current()) return;
@@ -894,65 +1007,71 @@ export class FontManager {
 		if (!current()) return;
 		const newMeta = [];
 		let dirtyCount = 0;
+		let cursor = 0;
+		const workerCount = Math.min(concurrency, pending.length);
 		try {
-			for (let i = 0; i < pending.length && current(); i++) {
-				const font = pending[i];
-				try {
-					const blob = await this.readBlob(font);
-					if (!current()) break;
-					const metaKey = font.postscriptName && blob instanceof Blob ? faceMetaKey(font, blob.size) : "";
-					const cached = metaKey ? metaCache.get(metaKey) : null;
-					if (cached) {
-						Object.assign(font, {
-							index: cached.index,
-							menuFamily: cached.menuFamily,
-							menuStyle: cached.menuStyle,
-							familyKey: cached.familyKey,
-							bold: cached.bold,
-							italic: cached.italic,
-							names: cached.names,
-						});
-						dirtyCount++;
-					} else {
-						let faces = blob instanceof Blob ? await probeSFNTFacesFromBlob(blob) : null;
+			await Promise.all(Array.from({ length: workerCount }, async () => {
+				while (current()) {
+					const idx = cursor++;
+					if (idx >= pending.length) break;
+					const font = pending[idx];
+					try {
+						const blob = await this.readBlob(font);
 						if (!current()) break;
-						if (!faces) faces = await inspect(await this.read(font), false);
-						if (!current()) break;
-						const psLower = font.postscriptName?.toLocaleLowerCase();
-						const fullLower = font.fullName?.toLocaleLowerCase();
-						const face = faces.find(item => item.postscriptName === font.postscriptName)
-							|| (psLower ? faces.find(item => item.postscriptName?.toLocaleLowerCase() === psLower) : null)
-							|| (fullLower ? faces.find(item => item.fullName?.toLocaleLowerCase() === fullLower) : null)
-							|| (faces.length === 1 ? faces[0] : null);
-						if (face) {
-							const info = {
-								index: face.index,
-								menuFamily: face.menuFamily,
-								menuStyle: face.menuStyle,
-								familyKey: face.familyKey,
-								bold: face.bold,
-								italic: face.italic,
-								names: face.names,
-							};
-							Object.assign(font, info);
-							if (metaKey) {
-								const record = { key: metaKey, ...info };
-								metaCache.set(metaKey, record);
-								newMeta.push(record);
-							}
+						const metaKey = font.postscriptName && blob instanceof Blob ? faceMetaKey(font, blob.size) : "";
+						const cached = metaKey ? metaCache.get(metaKey) : null;
+						if (cached) {
+							Object.assign(font, {
+								index: cached.index,
+								menuFamily: cached.menuFamily,
+								menuStyle: cached.menuStyle,
+								familyKey: cached.familyKey,
+								bold: cached.bold,
+								italic: cached.italic,
+								names: cached.names,
+							});
 							dirtyCount++;
 						} else {
-							font.metadataFailed = true;
+							let faces = blob instanceof Blob ? await probeSFNTFacesFromBlob(blob) : null;
+							if (!current()) break;
+							if (!faces) faces = await inspect(await this.read(font), false);
+							if (!current()) break;
+							const psLower = font.postscriptName?.toLocaleLowerCase();
+							const fullLower = font.fullName?.toLocaleLowerCase();
+							const face = faces.find(item => item.postscriptName === font.postscriptName)
+								|| (psLower ? faces.find(item => item.postscriptName?.toLocaleLowerCase() === psLower) : null)
+								|| (fullLower ? faces.find(item => item.fullName?.toLocaleLowerCase() === fullLower) : null)
+								|| (faces.length === 1 ? faces[0] : null);
+							if (face) {
+								const info = {
+									index: face.index,
+									menuFamily: face.menuFamily,
+									menuStyle: face.menuStyle,
+									familyKey: face.familyKey,
+									bold: face.bold,
+									italic: face.italic,
+									names: face.names,
+								};
+								Object.assign(font, info);
+								if (metaKey) {
+									const record = { key: metaKey, ...info };
+									metaCache.set(metaKey, record);
+									newMeta.push(record);
+								}
+								dirtyCount++;
+							} else {
+								font.metadataFailed = true;
+							}
 						}
+						if (dirtyCount >= FACE_BATCH_INVALIDATE) {
+							this.invalidateLocalEntries();
+							dirtyCount = 0;
+						}
+					} catch {
+						if (current()) font.metadataFailed = true;
 					}
-					if (dirtyCount >= FACE_BATCH_INVALIDATE) {
-						this.invalidateLocalEntries();
-						dirtyCount = 0;
-					}
-				} catch {
-					if (current()) font.metadataFailed = true;
 				}
-			}
+			}));
 		} finally {
 			if (dirtyCount > 0) this.invalidateLocalEntries();
 			if (newMeta.length) this.saveFaceMetaEntries(newMeta);
@@ -964,12 +1083,22 @@ export class FontManager {
 		if (!fonts.length) return;
 		const families = [["DengXian", "等线"], ["Microsoft YaHei", "微软雅黑"], ["PingFang SC", "苹方-简", "苹方 简体"],
 			["Noto Sans SC", "Noto Sans CJK SC"], ["Source Han Sans SC", "Source Han Sans CN", "思源黑体", "思源黑体 CN"]];
+		const sample = "中文汉字编辑水印，。！？";
+		if (this.host && typeof this.host.defaultFont === "function" && !this.userFonts.some(font => font.enabled) && this.catalog.length) {
+			try {
+				const nativeIndex = await this.host.defaultFont(families, sample);
+				if (!current()) return;
+				if (nativeIndex >= 0 && nativeIndex < this.catalog.length && !this.catalog[nativeIndex]?.disabled) {
+					return this.catalog[nativeIndex];
+				}
+			} catch {}
+		}
 		const indices = await order(fonts, families);
 		let fallback = fonts.length;
 		for (const index of indices) {
 			if (!current()) return;
 			try {
-				await inspect(fonts[index], "中文汉字编辑水印，。！？");
+				await inspect(fonts[index], sample);
 				if (current()) return fonts[index];
 			} catch (error) {
 				if (error.missingGlyphs) fallback = Math.min(fallback, index);
@@ -1164,11 +1293,72 @@ function sha256JS(bytes) {
 	return [h0, h1, h2, h3, h4, h5, h6, h7].map(value => value.toString(16).padStart(8, "0")).join("");
 }
 
+let sha256Worker = null;
+let sha256WorkerFailed = false;
+let sha256WorkerSeq = 0;
+const sha256WorkerPending = new Map();
+
+function ensureSHA256Worker() {
+	if (sha256Worker) return sha256Worker;
+	if (sha256WorkerFailed || typeof Worker !== "function" || typeof Blob !== "function" || typeof URL?.createObjectURL !== "function") return null;
+	let blobUrl = "";
+	const revokeBlobUrl = () => {
+		if (!blobUrl) return;
+		URL.revokeObjectURL(blobUrl);
+		blobUrl = "";
+	};
+	try {
+		const script = `const SHA256_K=${JSON.stringify(SHA256_K)};${sha256JS.toString()};self.onmessage=e=>{const{id,bytes}=e.data;try{self.postMessage({id,hex:sha256JS(new Uint8Array(bytes))});}catch(err){self.postMessage({id,error:err?.message||"sha256 failed"});}};`;
+		blobUrl = URL.createObjectURL(new Blob([script], { type: "text/javascript" }));
+		const worker = new Worker(blobUrl);
+		worker.onmessage = ({ data }) => {
+			revokeBlobUrl();
+			const entry = sha256WorkerPending.get(data.id);
+			if (!entry) return;
+			sha256WorkerPending.delete(data.id);
+			if (data.error) entry.reject(new Error(data.error));
+			else entry.resolve(data.hex);
+		};
+		worker.onerror = () => {
+			revokeBlobUrl();
+			sha256WorkerFailed = true;
+			if (sha256Worker === worker) sha256Worker = null;
+			for (const entry of sha256WorkerPending.values()) entry.reject(new Error("worker error"));
+			sha256WorkerPending.clear();
+			worker.terminate();
+		};
+		sha256Worker = worker;
+		return worker;
+	} catch {
+		revokeBlobUrl();
+		sha256WorkerFailed = true;
+		return null;
+	}
+}
+
 async function sha256Hex(data) {
 	const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
 	if (crypto?.subtle) {
 		const digest = await crypto.subtle.digest("SHA-256", bytes);
 		return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+	}
+	if (bytes.byteLength >= SHA256_WORKER_MIN_BYTES) {
+		const worker = ensureSHA256Worker();
+		if (worker) {
+			try {
+				const copy = bytes.slice();
+				const id = ++sha256WorkerSeq;
+				return await new Promise((resolve, reject) => {
+					sha256WorkerPending.set(id, { resolve, reject });
+					try {
+						worker.postMessage({ id, bytes: copy.buffer }, [copy.buffer]);
+					} catch (err) {
+						sha256WorkerPending.delete(id);
+						reject(err);
+					}
+				});
+			} catch {}
+		}
 	}
 	return sha256JS(bytes);
 }

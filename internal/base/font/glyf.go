@@ -211,12 +211,19 @@ func (f *Outliner) EmptyGlyph(glyph uint16) (bool, error) {
 	if f == nil || f.Font == nil || !f.Font.IsTrueType {
 		return false, nil
 	}
-	data, err := trueTypeGlyphData(f.Font.Tables, glyph)
+	start, end, err := f.Font.trueTypeGlyphRange(glyph)
 	if err != nil {
 		return false, err
 	}
-	if len(data) == 0 {
+	if start == end {
 		return true, nil
+	}
+	if end-start < 10 {
+		return false, fmt.Errorf("truncated TrueType glyph header")
+	}
+	data, err := f.Font.trueTypeGlyphData(glyph)
+	if err != nil {
+		return false, err
 	}
 	if len(data) < 10 {
 		return false, fmt.Errorf("truncated TrueType glyph header")
@@ -352,7 +359,7 @@ func (f *Outliner) glyph(id uint16, walk *ttCompositeWalk, depth int) (ttGlyph, 
 	}
 	walk.active[id] = true
 	defer delete(walk.active, id)
-	data, err := trueTypeGlyphData(f.Font.Tables, id)
+	data, err := f.Font.trueTypeGlyphData(id)
 	if err != nil {
 		return result, err
 	}
@@ -536,7 +543,7 @@ func (f *Outliner) composite(glyph uint16, data []byte, phantoms [4]ttPoint, wal
 			} else {
 				if total < 0 {
 					var err error
-					total, err = trueTypePointCount(f.Font.Tables, glyph, map[uint16]int{}, map[uint16]bool{}, 0)
+					total, err = f.Font.trueTypePointCount(glyph, map[uint16]int{}, map[uint16]bool{}, 0)
 					if err != nil {
 						return result, nil, err
 					}

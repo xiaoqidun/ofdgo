@@ -68,6 +68,20 @@ const transientImageSurfaceThreshold = 8 << 20
 // renderRGBAPool 跨单页PNG与JPEG导出并发安全复用临时RGBA画布
 var renderRGBAPool = sync.Pool{}
 
+// gfxRecorderPool与gfxPathBuilderPool复用gfxgo场景录制器与路径构造器以降低页级分配
+var (
+	gfxRecorderPool = sync.Pool{
+		New: func() any {
+			return gfxgo.NewRecorder()
+		},
+	}
+	gfxPathBuilderPool = sync.Pool{
+		New: func() any {
+			return new(gfxgo.PathBuilder)
+		},
+	}
+)
+
 // rasterColorSpaceKind 表示光栅输出的色彩空间类型
 type rasterColorSpaceKind uint8
 
@@ -935,7 +949,7 @@ func geometryPathToGfxPath(geometry GeometryBackend, path GeometryPath) (gfxgo.P
 			break
 		}
 	}
-	var b gfxgo.PathBuilder
+	b := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
 	for _, s := range path {
 		switch s.Verb {
 		case GeometryMove:
@@ -949,10 +963,14 @@ func geometryPathToGfxPath(geometry GeometryBackend, path GeometryPath) (gfxgo.P
 		case GeometryClose:
 			b.Close()
 		default:
+			b.Reset()
+			gfxPathBuilderPool.Put(b)
 			return gfxgo.Path{}, fmt.Errorf("unsupported raster geometry %d", s.Verb)
 		}
 	}
-	return b.Build(), nil
+	built := b.BuildAndReset()
+	gfxPathBuilderPool.Put(b)
+	return built, nil
 }
 
 // rasterSegmentsToGfxPath 将光栅路径段切片转换为gfxgo.Path
@@ -962,7 +980,19 @@ func rasterSegmentsToGfxPath(segments []RasterSegment) (gfxgo.Path, error) {
 	if len(segments) == 0 {
 		return gfxgo.Path{}, nil
 	}
-	var b gfxgo.PathBuilder
+	b := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
+	built, err := buildRasterSegmentsToGfxPath(b, segments)
+	gfxPathBuilderPool.Put(b)
+	return built, err
+}
+
+// buildRasterSegmentsToGfxPath 复用PathBuilder将光栅路径段切片零分配构造成不可变gfxgo.Path
+// 入参: b 复用路径构造器, segments 光栅路径段
+// 返回: gfxgo.Path 不可变路径, error 未知指令错误
+func buildRasterSegmentsToGfxPath(b *gfxgo.PathBuilder, segments []RasterSegment) (gfxgo.Path, error) {
+	if len(segments) == 0 {
+		return gfxgo.Path{}, nil
+	}
 	for _, s := range segments {
 		switch s.Verb {
 		case RasterMove:
@@ -976,10 +1006,11 @@ func rasterSegmentsToGfxPath(segments []RasterSegment) (gfxgo.Path, error) {
 		case RasterClose:
 			b.Close()
 		default:
+			b.Reset()
 			return gfxgo.Path{}, fmt.Errorf("unsupported path verb %d", s.Verb)
 		}
 	}
-	return b.Build(), nil
+	return b.BuildAndReset(), nil
 }
 
 // rasterMatrixToGfx 将光栅仿射矩阵转换为gfxgo.Matrix
@@ -1539,7 +1570,8 @@ func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *Ra
 	scale := page.DPI / 25.4
 	pxScale := gfxgo.Scale(scale, scale)
 	bg, commands := extractSceneBackground(page, w, h, scale)
-	rec := gfxgo.NewRecorder()
+	rec := gfxRecorderPool.Get().(*gfxgo.Recorder)
+	rec.Reset()
 	state := &gfxRecordState{
 		surfaceCache: surfaceCache,
 		transient:    transient,
@@ -1548,6 +1580,8 @@ func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *Ra
 	ok := false
 	defer func() {
 		if !ok {
+			rec.Reset()
+			gfxRecorderPool.Put(rec)
 			for _, surf := range state.pooledSurfaces {
 				if surf != nil {
 					surf.Release()
@@ -1561,8 +1595,10 @@ func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *Ra
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	scene := rec.Finish()
+	gfxRecorderPool.Put(rec)
 	ok = true
-	return &gfxCompiledScene{scene: rec.Finish(), background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
+	return &gfxCompiledScene{scene: scene, background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
 }
 
 // compileDirectGfxScene 一步将OFD页面语义直接录制为不可变gfxgo.Scene，免除中间RasterCommand切片与二次转译
@@ -1602,7 +1638,8 @@ func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, 
 	}
 	scale := r.dpi / 25.4
 	pxScale := gfxgo.Scale(scale, scale)
-	rec := gfxgo.NewRecorder()
+	rec := gfxRecorderPool.Get().(*gfxgo.Recorder)
+	rec.Reset()
 	state := &gfxRecordState{
 		surfaceCache: surfaceCache,
 		transient:    transient,
@@ -1611,6 +1648,8 @@ func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, 
 	ok := false
 	defer func() {
 		if !ok {
+			rec.Reset()
+			gfxRecorderPool.Put(rec)
 			for _, surf := range state.pooledSurfaces {
 				if surf != nil {
 					surf.Release()
@@ -1644,14 +1683,21 @@ func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, 
 	if r.OnPageText != nil {
 		r.OnPageText(page, &c.text)
 	}
+	scene := rec.Finish()
+	gfxRecorderPool.Put(rec)
 	ok = true
-	return &gfxCompiledScene{scene: rec.Finish(), background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
+	return &gfxCompiledScene{scene: scene, background: bg, w: w, h: h, pooledSurfaces: state.pooledSurfaces}, nil
 }
 
 // recordRasterCommands 将RasterCommand序列录制为gfxgo场景指令并支持嵌套透明组与裁剪
 // 入参: ctx 取消Context, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, state 录制状态
 // 返回: error 录制或取消错误
 func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Recorder, page *RasterPage, commands []RasterCommand, scale float64, pxScale gfxgo.Matrix, pageH int, state *gfxRecordState) error {
+	pb := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
+	defer func() {
+		pb.Reset()
+		gfxPathBuilderPool.Put(pb)
+	}()
 	for i := 0; i < len(commands); i++ {
 		if i&31 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -1668,7 +1714,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			var clipPath gfxgo.Path
 			if len(cmd.Clip) > 0 {
 				var err error
-				clipPath, err = rasterSegmentsToGfxPath(cmd.Clip)
+				clipPath, err = buildRasterSegmentsToGfxPath(pb, cmd.Clip)
 				if err != nil {
 					return err
 				}
@@ -1712,7 +1758,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 		}
 		hasClip := len(cmd.Clip) > 0
 		if hasClip {
-			clipPath, err := rasterSegmentsToGfxPath(cmd.Clip)
+			clipPath, err := buildRasterSegmentsToGfxPath(pb, cmd.Clip)
 			if err != nil {
 				return err
 			}
@@ -1760,7 +1806,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			if err != nil {
 				return fmt.Errorf("raster command %d: %w", i, err)
 			}
-			rawPath, err := rasterSegmentsToGfxPath(cmd.Path)
+			rawPath, err := buildRasterSegmentsToGfxPath(pb, cmd.Path)
 			if err != nil {
 				return fmt.Errorf("raster command %d: %w", i, err)
 			}
@@ -1779,7 +1825,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			}
 			continue
 		}
-		p, err := rasterSegmentsToGfxPath(cmd.Path)
+		p, err := buildRasterSegmentsToGfxPath(pb, cmd.Path)
 		if err != nil {
 			return fmt.Errorf("raster command %d: %w", i, err)
 		}

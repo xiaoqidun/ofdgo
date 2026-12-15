@@ -78,6 +78,7 @@ type Renderer struct {
 	sharedBackendStates   map[any]any
 	forkMu                sync.Mutex
 	boundFiles            map[string][]byte
+	boundMemPages         map[string]*PageContent
 	boundFonts            map[string]*Font
 	boundPageReady        map[string]bool
 	boundLiveStore        *readerLiveStore
@@ -942,6 +943,9 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 		r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
 		r.preparedFonts = make(map[string]*PreparedFont)
 		r.preparedNativeFonts = make(map[string]*PreparedFont)
+		if r.fontSourcesCache != nil {
+			r.fontSourcesCache.preparedLazy = nil
+		}
 		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
 	} else if r.imageCache == nil {
 		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
@@ -1241,7 +1245,7 @@ func (r *Renderer) syncBoundSnapshot(reader *Reader) {
 	if r == nil || reader == nil {
 		return
 	}
-	r.boundFiles = reader.currentFiles()
+	r.boundFiles, r.boundMemPages, _ = reader.currentOverlayMaps()
 	_, r.boundFonts = reader.currentFonts()
 	r.boundPageReady = reader.currentPageReady()
 	r.boundLiveStore = reader.liveState
@@ -1252,23 +1256,29 @@ func (r *Renderer) syncBoundSnapshot(reader *Reader) {
 // 入参: prev 旧阅读器, next 新阅读器
 // 返回: bool 是否为纯追加模式
 func (r *Renderer) isAppendOnlyTransition(prev, next *Reader) bool {
-	newFiles := next.currentFiles()
+	newFiles, newMemPages, _ := next.currentOverlayMaps()
 	_, newFonts := next.currentFonts()
 	if r.boundLiveStore != nil && r.boundLiveStore == next.liveState {
 		return r.boundOverwriteRev == next.liveOverwriteRev() && appendOnlyFontCache(r.boundFonts, newFonts)
 	}
 	if prev == next {
 		if next.liveState != nil && r.boundLiveStore == nil {
-			return next.liveOverwriteRev() == 0 && appendOnlyOverlayFilesTransition(r.boundFiles, newFiles, next, r.boundPageReady) && appendOnlyFontCache(r.boundFonts, newFonts)
+			return next.liveOverwriteRev() == 0 && appendOnlyOverlayFilesTransition(r.boundFiles, newFiles, next, r.boundPageReady) && appendOnlyMemPages(r.boundMemPages, newMemPages, next) && appendOnlyFontCache(r.boundFonts, newFonts)
 		}
 		if r.boundOverwriteRev != next.liveOverwriteRev() {
 			return false
 		}
-		return appendOnlyOverlayFilesTransition(r.boundFiles, newFiles, next, r.boundPageReady) && appendOnlyFontCache(r.boundFonts, newFonts)
+		return appendOnlyOverlayFilesTransition(r.boundFiles, newFiles, next, r.boundPageReady) && appendOnlyMemPages(r.boundMemPages, newMemPages, next) && appendOnlyFontCache(r.boundFonts, newFonts)
 	}
-	prevFiles := prev.currentFiles()
+	if next.liveState != nil && (r.boundLiveStore == nil || next.liveOverwriteRev() > 0) {
+		return false
+	}
+	if r.boundLiveStore != nil || prev.liveState != nil {
+		return false
+	}
+	prevFiles, prevMemPages, _ := prev.currentOverlayMaps()
 	_, prevFonts := prev.currentFonts()
-	return appendOnlyOverlayFilesTransition(prevFiles, newFiles, prev, prev.currentPageReady()) && appendOnlyFontCache(prevFonts, newFonts)
+	return appendOnlyOverlayFilesTransition(prevFiles, newFiles, next, prev.currentPageReady()) && appendOnlyMemPages(prevMemPages, newMemPages, prev) && appendOnlyFontCache(prevFonts, newFonts)
 }
 
 // loadTemplate 按标识数值加载模板页面，等价引用共用解析结果并跨Fork共享

@@ -475,10 +475,72 @@ func (p *pdfImporter) group(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error
 		return walk(visitor)
 	}
 	err := p.groupPaths(mark, walk, visitor)
-	if errors.Is(err, errPDFGroupRaster) && p.warning != nil {
-		return p.rasterGroup(mark, walk)
+	if errors.Is(err, errPDFGroupRaster) {
+		if mark.Isolated && !mark.Knockout && !mark.AlphaIsShape && codecpdf.NormalBlend(mark.BlendMode) && (mark.ColorSpace == nil || mark.ColorSpace.SRGBEquivalent()) {
+			handled, dErr := p.tryDirectDisjointGroupWalk(mark, walk, visitor)
+			if dErr != nil {
+				return dErr
+			}
+			if handled {
+				return nil
+			}
+		}
+		if p.warning != nil {
+			return p.rasterGroup(mark, walk)
+		}
 	}
 	return err
+}
+
+// tryDirectDisjointGroupWalk 对已解除软蒙版的隔离半透明组检测子节点不相交并直接乘入不透明度输出原生对象
+// 入参: mark 组状态, walk 组内容访问函数, visitor 目标访问器
+// 返回: bool 是否已完成矢量直通输出, error 转换或几何错误
+func (p *pdfImporter) tryDirectDisjointGroupWalk(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error, visitor pdfgo.Visitor) (bool, error) {
+	nodes, err := p.collectNodes(walk, false, false)
+	if err != nil {
+		return false, err
+	}
+	if len(nodes) == 0 {
+		return true, nil
+	}
+	space := p.compositeSpace
+	if space == nil {
+		space = &pdfgo.ColorSpace{Model: "DeviceRGB"}
+	}
+	if !space.SRGBEquivalent() {
+		return false, nil
+	}
+	for i := range nodes {
+		ok, err := p.canPushAlphaIntoNode(&nodes[i], space)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	if len(nodes) > 1 {
+		boundsCalc := pdfCompositor{importer: p, cache: p.compositingCache()}
+		boxes := make([]Box, len(nodes))
+		for i := range nodes {
+			if nodes[i].group != nil {
+				boxes[i], err = boundsCalc.groupBounds(nodes[i])
+			} else {
+				boxes[i], err = boundsCalc.markBounds(nodes[i])
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		if !pdfBoxesDisjoint(boxes, 2*(25.4/p.rasterDPI)) {
+			return false, nil
+		}
+	}
+	scaled := make([]pdfCompositeNode, len(nodes))
+	for i := range nodes {
+		scaled[i] = scaleCompositeNodeAlpha(nodes[i], mark.Alpha)
+	}
+	if err := p.emitDirectNodes(scaled, visitor); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // pdfSameGroupPaint 零分配比较两个纯色画刷是否等价，仅在双侧均含独立专色结构时回退深度比较
@@ -1123,10 +1185,12 @@ func (p *pdfImporter) rasterGroup(mark pdfgo.GroupMark, walk func(pdfgo.Visitor)
 		return err
 	}
 	if mark.SoftMask != nil {
-		img, err = p.applySoftMask(img, box, mark.SoftMask)
-		if err != nil {
-			return err
+		masked, pooled, mErr := p.applySoftMask(img, box, mark.SoftMask)
+		if mErr != nil {
+			return mErr
 		}
+		defer p.releaseCompositeNRGBA(masked, pooled)
+		img = masked
 	}
 	return p.appendRasterGroup(img, box, mark.Alpha, origin)
 }
@@ -1499,6 +1563,9 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 	if p.maskClips == nil {
 		p.maskClips = make(map[*pdfgo.SoftMask]pdfgo.Path)
 	}
+	if p.maskClipFailed == nil {
+		p.maskClipFailed = make(map[*pdfgo.SoftMask]error)
+	}
 	local := pdfImporter{
 		runtime:          p.runtime,
 		ctx:              p.ctx,
@@ -1527,6 +1594,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		sharedFonts:      p.sharedFonts,
 		sharedImages:     p.sharedImages,
 		maskClips:        p.maskClips,
+		maskClipFailed:   p.maskClipFailed,
 		fastPreview:      p.fastPreview,
 		ephemeral:        true,
 	}
@@ -1725,18 +1793,34 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 	return nil
 }
 
-// maskClip 将二值亮度蒙版转换为标准矢量裁剪，不栅格化原图元
+// maskClip 将二值亮度或透明度软蒙版转换为标准矢量裁剪，不栅格化原图元
 // 入参: mask PDF蒙版
 // 返回: pdfgo.Path 页面坐标裁剪路径, error 不可精确转换或几何错误
 func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 	if err := p.ctx.Err(); err != nil {
 		return pdfgo.Path{}, err
 	}
-	if mask.Subtype != "Luminosity" || mask.ColorSpace == nil || mask.ColorSpace.Model != "DeviceGray" || mask.ColorSpace.Calibrated() {
-		return pdfgo.Path{}, &pdfgo.UnsupportedError{Feature: "nonbinary luminosity mask"}
-	}
 	if clip, ok := p.maskClips[mask]; ok {
 		return clip, nil
+	}
+	if cachedErr, ok := p.maskClipFailed[mask]; ok {
+		return pdfgo.Path{}, cachedErr
+	}
+	cacheFail := func(err error) (pdfgo.Path, error) {
+		var unsupported *pdfgo.UnsupportedError
+		if p.ctx.Err() == nil && errors.As(err, &unsupported) {
+			if p.maskClipFailed == nil {
+				p.maskClipFailed = make(map[*pdfgo.SoftMask]error)
+			}
+			p.maskClipFailed[mask] = err
+		}
+		return pdfgo.Path{}, err
+	}
+	isAlpha := mask.Subtype == "Alpha"
+	if !isAlpha {
+		if mask.Subtype != "Luminosity" || mask.ColorSpace == nil || mask.ColorSpace.Model != "DeviceGray" || mask.ColorSpace.Calibrated() {
+			return cacheFail(&pdfgo.UnsupportedError{Feature: "nonbinary luminosity mask"})
+		}
 	}
 	geometry, err := p.editor.Geometry()
 	if err != nil {
@@ -1748,17 +1832,33 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 			return false, err
 		}
 		if v != 0 && v != 1 {
+			if isAlpha {
+				return false, &pdfgo.UnsupportedError{Feature: "nonbinary alpha mask"}
+			}
 			return false, &pdfgo.UnsupportedError{Feature: "nonbinary luminosity mask"}
 		}
 		return v == 1, nil
 	}
-	luminosity, err := mask.ColorSpace.Luminosity(mask.Backdrop, "RelativeColorimetric")
-	if err != nil {
-		return pdfgo.Path{}, err
-	}
-	background, err := opacity(luminosity)
-	if err != nil {
-		return pdfgo.Path{}, err
+	var background bool
+	var alphaOneVisible bool
+	if isAlpha {
+		background, err = opacity(0)
+		if err != nil {
+			return cacheFail(err)
+		}
+		alphaOneVisible, err = opacity(1)
+		if err != nil {
+			return cacheFail(err)
+		}
+	} else {
+		luminosity, err := mask.ColorSpace.Luminosity(mask.Backdrop, "RelativeColorimetric")
+		if err != nil {
+			return pdfgo.Path{}, err
+		}
+		background, err = opacity(luminosity)
+		if err != nil {
+			return cacheFail(err)
+		}
 	}
 	box := p.pageBox
 	var region GeometryPath
@@ -1785,7 +1885,10 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 	}
 	visitor.BorrowPaths = true
 	visitor.Group = func(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error) error {
-		if mark.Alpha != 1 || mark.SoftMask != nil || !codecpdf.NormalBlend(mark.BlendMode) || mark.ColorSpace != nil && !mark.ColorSpace.Equal(mask.ColorSpace) {
+		if mark.Knockout || mark.Alpha != 1 || mark.AlphaIsShape || mark.SoftMask != nil || !codecpdf.NormalBlend(mark.BlendMode) {
+			return &pdfgo.UnsupportedError{Feature: "transparent mask group"}
+		}
+		if !isAlpha && mark.ColorSpace != nil && !mark.ColorSpace.Equal(mask.ColorSpace) {
 			return &pdfgo.UnsupportedError{Feature: "transparent mask group"}
 		}
 		return walk(visitor)
@@ -1795,12 +1898,27 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 			return err
 		}
 		paint := mark.Style.Fill
-		if !mark.Fill || mark.Stroke || paint.Alpha != 1 || paint.HasCMYK || paint.Axial != nil || paint.Radial != nil || paint.Function != nil || paint.Mesh != nil || paint.Tiling != nil || paint.Shading != nil || paint.Space != nil && paint.Space.Calibrated() || paint.RGB[0] != paint.RGB[1] || paint.RGB[1] != paint.RGB[2] || mark.Style.SoftMask != nil || !codecpdf.NormalBlend(mark.Style.BlendMode) {
-			return &pdfgo.UnsupportedError{Feature: "nonbinary mask graphic"}
-		}
-		visible, err := opacity(paint.RGB[0])
-		if err != nil {
-			return err
+		var visible bool
+		if isAlpha {
+			if mark.Stroke || mark.Style.SoftMask != nil || mark.Style.AlphaIsShape || !codecpdf.NormalBlend(mark.Style.BlendMode) {
+				return &pdfgo.UnsupportedError{Feature: "nonbinary mask graphic"}
+			}
+			if !mark.Fill || paint.Alpha == 0 {
+				return nil
+			}
+			if paint.Alpha != 1 || paint.Axial != nil || paint.Radial != nil || paint.Function != nil || paint.Mesh != nil || paint.Tiling != nil || paint.Shading != nil {
+				return &pdfgo.UnsupportedError{Feature: "nonbinary mask graphic"}
+			}
+			visible = alphaOneVisible
+		} else {
+			if !mark.Fill || mark.Stroke || paint.Alpha != 1 || paint.HasCMYK || paint.Axial != nil || paint.Radial != nil || paint.Function != nil || paint.Mesh != nil || paint.Tiling != nil || paint.Shading != nil || paint.Space != nil && paint.Space.Calibrated() || paint.RGB[0] != paint.RGB[1] || paint.RGB[1] != paint.RGB[2] || mark.Style.SoftMask != nil || mark.Style.AlphaIsShape || !codecpdf.NormalBlend(mark.Style.BlendMode) {
+				return &pdfgo.UnsupportedError{Feature: "nonbinary mask graphic"}
+			}
+			var oErr error
+			visible, oErr = opacity(paint.RGB[0])
+			if oErr != nil {
+				return oErr
+			}
 		}
 		data, err := codecpdf.PathData(p.ctx, mark.Path, identity.matrix, 0, 0)
 		if err != nil {
@@ -1865,7 +1983,7 @@ func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {
 		return err
 	}
 	if err := mask.Walk(p.ctx, visitor); err != nil {
-		return pdfgo.Path{}, err
+		return cacheFail(err)
 	}
 	path := pdfgo.Path{Ops: make([]pdfgo.PathOp, 0, len(region)), Points: make([]pdfgo.Point, 0, len(region))}
 	for _, segment := range region {
@@ -1919,47 +2037,160 @@ func (p *pdfImporter) rasterMaskAllowed(err error) bool {
 	return p.warning != nil && errors.As(err, &unsupported)
 }
 
-// applySoftMask 按原始颜色分量计算蒙版，逐块应用透明度及亮度传递
+// applySoftMask 按单精度三态软蒙版与池化NRGBA缓冲逐块调制图像透明度，复用暂存器避免双精度分配
 // 入参: source 源图像, box 页面区域, mask PDF软蒙版
-// 返回: image.Image 合成图像, error 蒙版解释或渲染错误
-func (p *pdfImporter) applySoftMask(source image.Image, box Box, mask *pdfgo.SoftMask) (image.Image, error) {
+// 返回: *image.NRGBA 合成图像, bool 是否来自池化缓冲, error 蒙版解释或渲染错误
+func (p *pdfImporter) applySoftMask(source image.Image, box Box, mask *pdfgo.SoftMask) (*image.NRGBA, bool, error) {
 	if err := p.ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	inverse, ok := p.matrix.Inverse()
 	if !ok {
-		return nil, fmt.Errorf("invalid PDF mask transform")
+		return nil, false, fmt.Errorf("invalid PDF mask transform")
 	}
-	out := image.NewNRGBA(source.Bounds())
-	w, h := out.Rect.Dx(), out.Rect.Dy()
+	srcBounds := source.Bounds()
+	w, h := srcBounds.Dx(), srcBounds.Dy()
+	out, pooled, dirty := p.acquireCompositeNRGBA(w, h, false)
 	step := 25.4 / p.rasterDPI
 	cache := p.compositingCache()
-	scratch := &pdfCompositeScratch{}
+	scratch, pooledScratch := p.acquireCompositeScratch()
+	defer p.releaseCompositeScratch(scratch, pooledScratch)
 	space := &pdfgo.ColorSpace{Model: "DeviceRGB"}
+	srcNRGBA, isNRGBA := source.(*image.NRGBA)
+	srcRGBA, isRGBA := source.(*image.RGBA)
 	for y := 0; y < h; y += pdfCompositeTileSize {
 		for x := 0; x < w; x += pdfCompositeTileSize {
 			if err := p.ctx.Err(); err != nil {
-				return nil, err
+				p.releaseCompositeNRGBA(out, pooled)
+				return nil, false, err
 			}
 			width, height := min(pdfCompositeTileSize, w-x), min(pdfCompositeTileSize, h-y)
-			c := pdfCompositor{importer: p, box: Box{X: box.X + float64(x)*step, Y: box.Y + float64(y)*step, W: float64(width) * step, H: float64(height) * step}, width: width, height: height, inverse: inverse, cache: cache, scratch: scratch, masks: map[*pdfgo.SoftMask][]float64{}}
-			alpha, err := c.mask(mask, space)
+			c := pdfCompositor{importer: p, box: Box{X: box.X + float64(x)*step, Y: box.Y + float64(y)*step, W: float64(width) * step, H: float64(height) * step}, width: width, height: height, inverse: inverse, cache: cache, scratch: scratch}
+			alpha, constVal, isConst, err := c.mask32Tri(mask, space)
 			if err != nil {
-				return nil, err
+				c.releaseMasks()
+				p.releaseCompositeNRGBA(out, pooled)
+				return nil, false, err
 			}
-			for i, opacity := range alpha {
-				if i%width == 0 {
-					if err := p.ctx.Err(); err != nil {
-						return nil, err
+			if isConst && constVal <= 0 {
+				if dirty {
+					for ry := range height {
+						dstOff := (y+ry)*out.Stride + x*4
+						clear(out.Pix[dstOff : dstOff+width*4])
 					}
 				}
-				px, py := out.Rect.Min.X+x+i%width, out.Rect.Min.Y+y+i/width
-				pixel := baseimage.NRGBAAt(source, px, py)
-				pixel.A = uint8(math.Round(float64(pixel.A) * opacity))
-				out.SetNRGBA(px, py, pixel)
+				c.releaseMasks()
+				continue
+			}
+			if isConst && constVal >= 1 {
+				for ry := range height {
+					dstRow := out.Pix[(y+ry)*out.Stride+x*4 : (y+ry)*out.Stride+(x+width)*4]
+					if isNRGBA {
+						sOff := srcNRGBA.PixOffset(srcBounds.Min.X+x, srcBounds.Min.Y+y+ry)
+						copy(dstRow, srcNRGBA.Pix[sOff:sOff+width*4])
+						continue
+					}
+					if isRGBA {
+						sOff := srcRGBA.PixOffset(srcBounds.Min.X+x, srcBounds.Min.Y+y+ry)
+						sRow := srcRGBA.Pix[sOff : sOff+width*4]
+						for rx := range width {
+							o := rx * 4
+							a := sRow[o+3]
+							if a == 255 {
+								dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = sRow[o], sRow[o+1], sRow[o+2], 255
+							} else if a == 0 {
+								dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = 0, 0, 0, 0
+							} else {
+								a32 := uint32(a)
+								dstRow[o] = uint8(min((uint32(sRow[o])*255+a32/2)/a32, 255))
+								dstRow[o+1] = uint8(min((uint32(sRow[o+1])*255+a32/2)/a32, 255))
+								dstRow[o+2] = uint8(min((uint32(sRow[o+2])*255+a32/2)/a32, 255))
+								dstRow[o+3] = a
+							}
+						}
+						continue
+					}
+					for rx := range width {
+						px := baseimage.NRGBAAt(source, srcBounds.Min.X+x+rx, srcBounds.Min.Y+y+ry)
+						o := rx * 4
+						dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = px.R, px.G, px.B, px.A
+					}
+				}
+				c.releaseMasks()
+				continue
+			}
+			for ry := range height {
+				if ry&15 == 0 {
+					if err := p.ctx.Err(); err != nil {
+						c.releaseMasks()
+						p.releaseCompositeNRGBA(out, pooled)
+						return nil, false, err
+					}
+				}
+				dstRow := out.Pix[(y+ry)*out.Stride+x*4 : (y+ry)*out.Stride+(x+width)*4]
+				var mRow []float32
+				if !isConst {
+					mRow = alpha[ry*width : (ry+1)*width]
+				}
+				if isNRGBA {
+					sOff := srcNRGBA.PixOffset(srcBounds.Min.X+x, srcBounds.Min.Y+y+ry)
+					sRow := srcNRGBA.Pix[sOff : sOff+width*4]
+					for rx := range width {
+						op := constVal
+						if mRow != nil {
+							op = mRow[rx]
+						}
+						o := rx * 4
+						a := sRow[o+3]
+						if a == 0 || op <= 0 {
+							dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = 0, 0, 0, 0
+							continue
+						}
+						outA := uint8(min(max(float32(a)*op+0.5, 0), 255))
+						dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = sRow[o], sRow[o+1], sRow[o+2], outA
+					}
+					continue
+				}
+				if isRGBA {
+					sOff := srcRGBA.PixOffset(srcBounds.Min.X+x, srcBounds.Min.Y+y+ry)
+					sRow := srcRGBA.Pix[sOff : sOff+width*4]
+					for rx := range width {
+						op := constVal
+						if mRow != nil {
+							op = mRow[rx]
+						}
+						o := rx * 4
+						a := sRow[o+3]
+						if a == 0 || op <= 0 {
+							dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = 0, 0, 0, 0
+							continue
+						}
+						outA := uint8(min(max(float32(a)*op+0.5, 0), 255))
+						if a == 255 {
+							dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = sRow[o], sRow[o+1], sRow[o+2], outA
+						} else {
+							a32 := uint32(a)
+							dstRow[o] = uint8(min((uint32(sRow[o])*255+a32/2)/a32, 255))
+							dstRow[o+1] = uint8(min((uint32(sRow[o+1])*255+a32/2)/a32, 255))
+							dstRow[o+2] = uint8(min((uint32(sRow[o+2])*255+a32/2)/a32, 255))
+							dstRow[o+3] = outA
+						}
+					}
+					continue
+				}
+				for rx := range width {
+					op := constVal
+					if mRow != nil {
+						op = mRow[rx]
+					}
+					px := baseimage.NRGBAAt(source, srcBounds.Min.X+x+rx, srcBounds.Min.Y+y+ry)
+					outA := uint8(min(max(float32(px.A)*op+0.5, 0), 255))
+					o := rx * 4
+					dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = px.R, px.G, px.B, outA
+				}
 			}
 			c.releaseMasks()
 		}
 	}
-	return out, nil
+	return out, pooled, nil
 }
