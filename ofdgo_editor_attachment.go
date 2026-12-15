@@ -356,6 +356,11 @@ func (e *Editor) editAttachment(ctx context.Context, id string, change func([]by
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return err
+		}
+	}
 	base := e.source
 	if base == nil {
 		return fmt.Errorf("attachment not found: %s", id)

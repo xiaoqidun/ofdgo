@@ -23,7 +23,6 @@ const FONT_RETAIN_BUFFER_LIMIT = 128;
 const MAX_CONCURRENT_FONTS = 6;
 const MAX_IMAGE_DECODE_CONCURRENCY = 2;
 const IMAGE_DECODE_LRU_LIMIT = 12;
-const HEAVY_SVG_LENGTH = 128 * 1024;
 const PRESENT_FRAME_BUDGET_MS = 8;
 const PRESENT_MAX_NODES_PER_FRAME = 3000;
 const CHUNKED_SVG_NODE_THRESHOLD = 4000;
@@ -195,6 +194,7 @@ function getRuntimeState(state) {
 			scrollbarDrag: false,
 			trimTimer: 0,
 			trimIdle: 0,
+			trimUrgent: false,
 			zoomSession: null,
 			pendingScale: null,
 			lastHoverX: -1,
@@ -1087,6 +1087,7 @@ export function createPageView(context) {
 			cancelIdleCallback(rt.trimIdle);
 			rt.trimIdle = 0;
 		}
+		rt.trimUrgent = false;
 	};
 	const clearZoomPreview = (targetState = context.state) => {
 		const rt = targetState ? stateRuntime.get(targetState) : null;
@@ -1110,6 +1111,7 @@ export function createPageView(context) {
 		context.el.svgHost.style.transform = "";
 		context.el.svgHost.style.transformOrigin = "";
 		context.el.svgHost.style.willChange = "";
+		context.canvasEditor?.invalidateRects?.();
 	};
 	const clearImageDecodeQueue = rt => {
 		if (!rt) return;
@@ -1229,16 +1231,39 @@ export function createPageView(context) {
 		}
 		rt.svgMountTasks.clear();
 	};
+	const flushChunkedSVGMount = (state, index = null) => {
+		const rt = state ? stateRuntime.get(state) : null;
+		if (!rt?.svgMountTasks?.size) return;
+		const finish = (idx, task) => {
+			if (task.frame) {
+				cancelAnimationFrame(task.frame);
+				task.frame = 0;
+			}
+			rt.svgMountTasks.delete(idx);
+			if (task.openSeq !== state.openSeq || task.loadSeq !== state.pageLoadSeq || !task.svg.isConnected || task.surface._page !== task.page) return;
+			if (task.cursor < task.queue.length) {
+				const frag = document.createDocumentFragment();
+				while (task.cursor < task.queue.length) frag.append(task.queue[task.cursor++]);
+				task.svg.append(frag);
+			}
+		};
+		if (index !== null) {
+			const task = rt.svgMountTasks.get(index);
+			if (task) finish(index, task);
+			return;
+		}
+		for (const [idx, task] of [...rt.svgMountTasks]) finish(idx, task);
+	};
 	const scheduleChunkedSVGMount = (state, index, svg, shell, surface, page, queue) => {
 		const rt = getRuntimeState(state);
 		cancelChunkedSVGMount(state, index);
-		const openSeq = state.openSeq, loadSeq = state.pageLoadSeq;
-		const task = { openSeq, loadSeq, svg, shell, surface, page, queue, cursor: 0, frame: 0 };
+		const openSeq = state.openSeq, loadSeq = state.pageLoadSeq, editing = Boolean(state.editing);
+		const task = { openSeq, loadSeq, editing, svg, shell, surface, page, queue, cursor: 0, frame: 0 };
 		rt.svgMountTasks.set(index, task);
 		const step = () => {
 			task.frame = 0;
 			if (rt.svgMountTasks.get(index) !== task) return;
-			if (context.state !== state || openSeq !== state.openSeq || loadSeq !== state.pageLoadSeq || !svg.isConnected || surface._page !== page) {
+			if (context.state !== state || openSeq !== state.openSeq || loadSeq !== state.pageLoadSeq || editing !== Boolean(state.editing) || !svg.isConnected || surface._page !== page) {
 				rt.svgMountTasks.delete(index);
 				return;
 			}
@@ -1632,6 +1657,7 @@ export function createPageView(context) {
 			if (view.total <= SCROLL_SEGMENT_SIZE || view.logicalTop !== null && view.logicalTop <= 0) {
 				view.logicalTop = null;
 			}
+			if (view === context.state.pageWindow) context.canvasEditor?.invalidateRects?.();
 		},
 
 		invalidateViewportMetrics(view = context.state.pageWindow) {
@@ -1810,6 +1836,7 @@ export function createPageView(context) {
 			}
 			const isPageList = host === context.el.pageList;
 			if (!isPageList) updateInViewportPages(view, activeLogical);
+			let rectDirty = changed;
 			const grouped = view.columns > 1;
 			for (const [index, node] of nodes) {
 				const top = itemOffset(view, index) - view.origin;
@@ -1835,10 +1862,11 @@ export function createPageView(context) {
 				} else {
 					const x = grouped ? itemLeft(view, index) : Math.max(0, (view.hostWidth - itemWidth(view, index)) / 2);
 					const transformVal = `translate3d(${x}px, ${clampedY}px, 0)`;
-					if (styleCache.transform !== transformVal) { node.style.transform = transformVal; styleCache.transform = transformVal; }
+					if (styleCache.transform !== transformVal) { node.style.transform = transformVal; styleCache.transform = transformVal; rectDirty = true; }
 				}
 				if (styleCache.visibility !== visibility) { node.style.visibility = visibility; styleCache.visibility = visibility; }
 			}
+			if (!isPageList && rectDirty) context.canvasEditor?.invalidateRects?.();
 			for (const [node, index] of created) view.observe(node, index);
 			if (selected && changed) selection.getRangeAt(0).selectNodeContents(host);
 			view.anchor = pageView.pageWindowAnchor(view);
@@ -2003,6 +2031,10 @@ export function createPageView(context) {
 			scheduleSizeRelayout(targetState);
 		},
 
+		flushChunkedSVGMount(targetState = context.state, index = null) {
+			flushChunkedSVGMount(targetState, index);
+		},
+
 		resetPageFlow(keepCache = false, options = null) {
 			pageView.detachWindows();
 			getRuntimeState(context.state).sizeRelayoutPending = false;
@@ -2087,7 +2119,10 @@ export function createPageView(context) {
 			if (state.thumbnailWindow) {
 				for (const button of state.thumbnailWindow.nodes.values()) {
 					const paper = thumbPaper(button);
-					if (paper) delete paper.dataset.renderKey;
+					if (paper) {
+						delete paper.dataset.renderKey;
+						delete paper.dataset.pendingRenderKey;
+					}
 				}
 			}
 		},
@@ -2163,7 +2198,10 @@ export function createPageView(context) {
 			state.thumbCache.delete(index);
 			const thumb = thumbPaper(state.thumbnailWindow?.nodes.get(index))
 				|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
-			if (thumb) delete thumb.dataset.renderKey;
+			if (thumb) {
+				delete thumb.dataset.renderKey;
+				delete thumb.dataset.pendingRenderKey;
+			}
 		},
 
 		cancelBackgroundPageTasks() {
@@ -2408,7 +2446,13 @@ export function createPageView(context) {
 					return null;
 				}
 				if (page) {
-					await pageView.queuePagePresentation(index, page, openSeq, true);
+					const shell = pageView.pageShell(index);
+					const surface = shell ? shellSurface(shell) : null;
+					if (shell?.classList.contains("rendered") && context.state.editing && pageView.displayMode() === "svg" && page.hasObjectIDs && !surface?._page?.hasObjectIDs) {
+						pageView.mountPageSVG(index, page, openSeq, null, { upgrade: true });
+					} else {
+						await pageView.queuePagePresentation(index, page, openSeq, true);
+					}
 					if (current() && pageView.displayMode() === "raster" && page.raster
 						&& (page.renderDPI || 0) < pageView.targetRasterDPI(index, false) * 0.75) {
 						pageView.scheduleRasterClarityCheck();
@@ -2497,6 +2541,7 @@ export function createPageView(context) {
 					|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
 				if (current() && thumb && !state.thumbCache.has(index)) {
 					delete thumb.dataset.renderKey;
+					delete thumb.dataset.pendingRenderKey;
 					if (pageView.thumbnailsVisible()) pageView.queueThumbPresentation(index, openSeq);
 				}
 				if (current()) pageView.trimPageCache();
@@ -2526,7 +2571,8 @@ export function createPageView(context) {
 					state.thumbCache.delete(index);
 				}
 				const cached = state.pageCache.get(index);
-				if (cached && (preview ? (!state.editing || cached.revision === revision) : !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects) && (!options.withText || !cached.textDeferred))) {
+				const svgEditNeedsIds = state.editing && state.editorInfo && pageView.displayMode() === "svg";
+				if (cached && (preview ? (!state.editing || cached.revision === revision) : !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects && (!svgEditNeedsIds || cached.hasObjectIDs) && (cached.revision == null || cached.revision === revision)) && (!options.withText || !cached.textDeferred))) {
 					state.pageCache.delete(index);
 					state.pageCache.set(index, cached);
 					return Promise.resolve(cached);
@@ -2734,12 +2780,15 @@ export function createPageView(context) {
 								state.thumbCache.delete(task.index);
 							}
 							const cached = state.pageCache.get(task.index);
-							if (cached && (task.preview ? (!state.editing || cached.revision === revision) : !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects) && (!task.withText || !cached.textDeferred))) {
+							const svgEditNeedsIds = state.editing && state.editorInfo && pageView.displayMode() === "svg";
+							if (cached && (task.preview ? (!state.editing || cached.revision === revision) : !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects && (!svgEditNeedsIds || cached.hasObjectIDs) && (cached.revision == null || cached.revision === revision)) && (!task.withText || !cached.textDeferred))) {
 								task.resolve(cached);
 								continue;
 							}
 							if (!task.preview && state.editing && state.editorInfo && pageView.displayMode() === "svg"
-								&& cached && !cached.previewOnly && !cached.hasEditorObjects && typeof context.loadPageObjects === "function") {
+								&& cached && !cached.previewOnly && !cached.hasEditorObjects
+								&& cached.hasObjectIDs && (cached.revision == null || cached.revision === revision)
+								&& typeof context.loadPageObjects === "function") {
 								task.dispatched = true;
 								task.controller = new AbortController();
 								const loadedObjects = await context.loadPageObjects(tab, cached, task.index, { signal: task.controller.signal, priority: pageView.pageRenderPriority(task, state) });
@@ -2954,6 +3003,7 @@ export function createPageView(context) {
 							context.setPageOpenAction?.(task.index, page.hasOpenAction, !task.preview);
 						}
 						page.revision = task.revision;
+						page.hasObjectIDs = Boolean(task.editing && !task.preview && !page.raster);
 						if (task.preview) {
 							deleteDetachedThumb(getDetachedThumbs(state), task.index);
 							page.previewOnly = true;
@@ -2981,6 +3031,7 @@ export function createPageView(context) {
 									|| context.el.pageList.querySelector(`[data-page-index="${task.index}"] .thumb-paper`);
 								if (thumb) {
 									delete thumb.dataset.renderKey;
+									delete thumb.dataset.pendingRenderKey;
 									if (!pageView.thumbnailsVisible() || state.thumbnailObserver && !state.visibleThumbnails.has(task.index) && task.index !== state.pageIndex) {
 										if (thumbSVGNode(thumb)) pageView.setThumbnailContent(thumb, "", task.index, task.openSeq);
 									} else {
@@ -3015,7 +3066,6 @@ export function createPageView(context) {
 			const state = context.state;
 			if (!state?.doc) return;
 			const rt = getRuntimeState(state);
-			if (rt.trimTimer || rt.trimIdle) return;
 			const rasterMode = pageView.displayMode() === "raster";
 			const budget = pageCacheBudget(rasterMode);
 			const pageLimit = pageCacheLimit(rasterMode, budget, state.pageLayout || 1);
@@ -3026,10 +3076,16 @@ export function createPageView(context) {
 			const decodedBudget = Math.max(256 << 20, budget * 2);
 			const urgent = compressedBytes > budget * 1.35 || decodedBytes > decodedBudget * 1.35
 				|| state.pageCache.size > urgentPageLimit || state.thumbCache.size > THUMB_CACHE_LIMIT * 2;
+			if (rt.trimTimer || rt.trimIdle) {
+				if (!urgent || rt.trimUrgent) return;
+				cancelTrimSchedule(rt);
+			}
+			rt.trimUrgent = urgent;
 			const openSeq = state.openSeq;
 			const run = () => {
 				rt.trimTimer = 0;
 				rt.trimIdle = 0;
+				rt.trimUrgent = false;
 				if (context.state !== state || state.openSeq !== openSeq || !state.doc) return;
 				const scrolling = state.viewerFastScroll || state.thumbFastScroll || Boolean(state.viewerScrollTimer) || Boolean(state.thumbScrollTimer);
 				if (scrolling && !urgent) {
@@ -3039,12 +3095,20 @@ export function createPageView(context) {
 				pageView.trimPageCache({ batch: scrolling || !urgent });
 			};
 			const scrolling = state.viewerFastScroll || state.thumbFastScroll || Boolean(state.viewerScrollTimer) || Boolean(state.thumbScrollTimer);
-			const delay = scrolling ? 160 : urgent ? 16 : 40;
+			const delay = urgent ? (scrolling ? 32 : 0) : (scrolling ? 160 : 40);
 			rt.trimTimer = setTimeout(() => {
 				rt.trimTimer = 0;
-				if (context.state !== state || state.openSeq !== openSeq || !state.doc) return;
-				if (typeof requestIdleCallback === "function") rt.trimIdle = requestIdleCallback(run, { timeout: urgent ? 120 : 250 });
-				else run();
+				if (context.state !== state || state.openSeq !== openSeq || !state.doc) {
+					rt.trimUrgent = false;
+					return;
+				}
+				if (urgent && !scrolling) {
+					run();
+				} else if (typeof requestIdleCallback === "function") {
+					rt.trimIdle = requestIdleCallback(run, { timeout: urgent ? 60 : 250 });
+				} else {
+					run();
+				}
 			}, delay);
 		},
 
@@ -3677,9 +3741,16 @@ export function createPageView(context) {
 					return;
 				}
 			}
-			const existingSvg = options.patch && state.editing && pageView.displayMode() === "svg" && !surface.classList.contains("cropping")
+			const existingSvg = (options.patch || options.upgrade) && state.editing && pageView.displayMode() === "svg" && (options.upgrade && !options.patch || !surface.classList.contains("cropping"))
 				? surface.querySelector(":scope > .ofd-svg") : null;
 			if (existingSvg && shell.classList.contains("rendered")) {
+				if (options.upgrade && !options.patch && surface.classList.contains("cropping")) {
+					existingSvg.replaceWith(svg);
+					surface._page = page;
+					clearFlowPageError(shell, index);
+					context.canvasEditor?.rebindArtwork?.(index, surface);
+					return;
+				}
 				const editing = context.canvasEditor.input;
 				let hiddenTextKeys = null;
 				if (editing && !editing.saving && editing.item.index === index) {
@@ -3692,7 +3763,26 @@ export function createPageView(context) {
 					addHidden(editing.item);
 					for (const member of editing.hiddenMembers || []) addHidden(member);
 				}
-				patchSVGInPlace(existingSvg, svg, hiddenTextKeys);
+				if (options.patch) {
+					patchSVGInPlace(existingSvg, svg, hiddenTextKeys);
+				} else {
+					existingSvg.replaceWith(svg);
+					if (hiddenTextKeys?.size) {
+						for (const node of svg.querySelectorAll("[data-ofd-object], [data-ofd-child]")) {
+							if (hiddenTextKeys.has(svgNodeKey(node))) node.classList.add("edit-text-source");
+						}
+					}
+					if (editing && !editing.saving && editing.item.index === index) {
+						const rebindInput = target => {
+							if (!target?.id) return;
+							const selector = target.parent ? `[data-ofd-child="${CSS.escape(target.id)}"]` : `[data-ofd-object="${CSS.escape(target.id)}"]`;
+							const matched = svg.querySelector(selector);
+							if (matched) target.artwork = matched;
+						};
+						rebindInput(editing.item);
+						for (const member of editing.hiddenMembers || []) rebindInput(member);
+					}
+				}
 				surface._page = page;
 				clearFlowPageError(shell, index);
 				const existingText = surface.querySelector(":scope > .text-layer");
@@ -3705,7 +3795,11 @@ export function createPageView(context) {
 					delete surface.dataset.textHash;
 				}
 				if (state.editorInfo && pageView.displayMode() === "svg") {
-					context.mountEditorObjects(index, page, surface);
+					if (!options.patch && context.canvasEditor.drag?.item?.index === index) {
+						context.canvasEditor.rebindArtwork(index, surface);
+					} else {
+						context.mountEditorObjects(index, page, surface);
+					}
 				}
 				if (!page.annotationsDeferred && (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash)) {
 					context.mountAnnotationNotes(index, surface, page.annotations);
@@ -4099,7 +4193,8 @@ export function createPageView(context) {
 				const shell = pageView.pageShell(idx);
 				if (!shell?.classList.contains("rendered")) return false;
 				if (!state.editing || !state.editorInfo) return true;
-				return Boolean(state.pageCache.get(idx)?.hasEditorObjects);
+				const cached = state.pageCache.get(idx);
+				return Boolean(cached?.hasEditorObjects && (pageView.displayMode() !== "svg" || cached.hasObjectIDs));
 			};
 			for (let i = start; i < Math.min(pageCount, start + layout); i += 1) {
 				if (!isRendered(i)) pageView.renderFlowPage(i, { openSeq, priority: 1 });
@@ -4657,6 +4752,7 @@ export function createPageView(context) {
 			if (!doc) {
 				return;
 			}
+			context.canvasEditor?.invalidateRects?.();
 			if (context.canvasEditor.drag) context.canvasEditor.cancel();
 			const view = context.state.pageWindow;
 			if (!view) return;
@@ -5040,6 +5136,7 @@ export function createPageView(context) {
 
 		syncSurfaceOverlayScale(surface, scale = surface?._scale, rotation = surface?._rotation) {
 			if (!surface) return;
+			context.canvasEditor?.invalidateRects?.();
 			const resolvedScale = typeof scale === "number" && Number.isFinite(scale) ? scale : (context.state.scale || 1);
 			const resolvedRotation = typeof rotation === "number" && Number.isFinite(rotation) ? rotation : (context.state.rotation || 0);
 			surface._scale = resolvedScale;
@@ -5675,10 +5772,14 @@ export function createPageView(context) {
 			if (svgText && container.dataset.renderKey === renderKey) {
 				return;
 			}
+			if (svgText && container.dataset.pendingRenderKey === renderKey) {
+				return;
+			}
 			const prevNode = thumbSVGNode(container);
 			if (prevNode) revokeThumbNode(prevNode);
 			container._svgNode = null;
 			delete container.dataset.renderKey;
+			delete container.dataset.pendingRenderKey;
 			container.replaceChildren();
 			if (!svgText) {
 				container._page = null;
@@ -5739,6 +5840,7 @@ export function createPageView(context) {
 								container._svgNode = null;
 								container._page = null;
 								delete container.dataset.renderKey;
+								delete container.dataset.pendingRenderKey;
 								container.classList.add("error");
 								container.textContent = String(index + 1);
 							}
@@ -5747,6 +5849,7 @@ export function createPageView(context) {
 						container.classList.remove("pending", "error");
 						container.replaceChildren(img);
 						container._svgNode = img;
+						delete container.dataset.pendingRenderKey;
 						container.dataset.renderKey = renderKey;
 						container._page = resolvedPage;
 					};
@@ -5758,10 +5861,13 @@ export function createPageView(context) {
 							return;
 						}
 					} else if (inlineInfo?.needed?.length) {
-						container.dataset.renderKey = renderKey;
+						container.dataset.pendingRenderKey = renderKey;
 						container._page = resolvedPage;
+						container.classList.remove("error");
+						container.classList.add("pending");
+						container.textContent = String(index + 1);
 						Promise.all(inlineInfo.needed.map(item => loadImageDataURL(item.entry))).then(() => {
-							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.renderKey !== renderKey) return;
+							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) return;
 							try {
 								const standalone = resolveThumbBlobMarkup(svgText, resolvedPage, context.state.svgImages);
 								if (standalone) {
@@ -5772,11 +5878,15 @@ export function createPageView(context) {
 									container.classList.remove("pending", "error");
 									container.replaceChildren(svg);
 									container._svgNode = svg;
+									delete container.dataset.pendingRenderKey;
+									container.dataset.renderKey = renderKey;
+									container._page = resolvedPage;
 								}
 							} catch {
 								container._svgNode = null;
 								container._page = null;
 								delete container.dataset.renderKey;
+								delete container.dataset.pendingRenderKey;
 								container.classList.remove("pending");
 								container.classList.add("error");
 								container.textContent = String(index + 1);
@@ -5900,6 +6010,7 @@ export function createPageView(context) {
 				|| context.el.pageList.querySelector(`[data-page-index="${index}"] .thumb-paper`);
 			if (!thumb) return;
 			delete thumb.dataset.renderKey;
+			delete thumb.dataset.pendingRenderKey;
 			const visible = pageView.thumbnailsVisible()
 				&& (!state.thumbnailObserver || state.visibleThumbnails.has(index) || index === state.pageIndex);
 			if (!visible) return;
@@ -5927,6 +6038,7 @@ export function createPageView(context) {
 				thumb._svgNode = null;
 				thumb._page = null;
 				delete thumb.dataset.renderKey;
+				delete thumb.dataset.pendingRenderKey;
 				thumb.classList.add("error");
 				thumb.textContent = String(index + 1);
 			}
@@ -5975,6 +6087,7 @@ export function createPageView(context) {
 			pageView.flushScalePreview();
 			const anchor = context.state.fitMode !== "height" ? pageView.scaleAnchor() : null;
 			context.state.rotation = (context.state.rotation + 90) % 360;
+			context.canvasEditor?.invalidateRects?.();
 			context.clearRegionHighlights();
 			context.el.viewerPanel.classList.remove("single-page-fits-height");
 			if (context.state.fitMode === "free") {
@@ -6251,7 +6364,6 @@ export function createPageView(context) {
 				const shells = [];
 				if (view && view.rowCount > 0) {
 					ensureViewportMetrics(view);
-					const inset = pageView.windowInset(view);
 					const scrollW = view.scrollWidth || viewer.scrollWidth;
 					const inlineSpace = view.pageSpace ?? pageView.pageSpace();
 					const hostLeft = Math.max(inlineSpace, (scrollW - view.hostWidth) / 2);
@@ -6278,11 +6390,11 @@ export function createPageView(context) {
 						shells.push({ shell, x0, y0, baseTransform, virtual: true });
 					}
 				} else {
-					const vRect = hasPoint ? (rt.viewerRectValid && rt.viewerRect ? rt.viewerRect : (rt.viewerRect = viewer.getBoundingClientRect(), rt.viewerRectValid = true, rt.viewerRect)) : null;
+					const vRect = rt.viewerRectValid && rt.viewerRect ? rt.viewerRect : (rt.viewerRect = viewer.getBoundingClientRect(), rt.viewerRectValid = true, rt.viewerRect);
 					const viewWidth = viewer.clientWidth || 1;
 					const viewHeight = viewer.clientHeight || 1;
-					const targetClientX = hasPoint ? options.clientX : ((vRect?.left ?? 0) + viewWidth * 0.5);
-					const targetClientY = hasPoint ? options.clientY : ((vRect?.top ?? 0) + viewHeight * 0.45);
+					const targetClientX = hasPoint ? options.clientX : (vRect.left + viewer.clientLeft + viewWidth * 0.5);
+					const targetClientY = hasPoint ? options.clientY : (vRect.top + viewer.clientTop + viewHeight * 0.45);
 					const children = context.el.svgHost.children;
 					for (let i = 0; i < children.length; i++) {
 						const shell = children[i];
@@ -6327,6 +6439,7 @@ export function createPageView(context) {
 							item.shell.style.transform = `scale(${ratio})`;
 						}
 					}
+					context.canvasEditor?.invalidateRects?.();
 				});
 			}
 			if (session.timer) clearTimeout(session.timer);
@@ -6363,6 +6476,7 @@ export function createPageView(context) {
 			appliedWidthFitTarget = widthFitTarget;
 			context.state.fitMode = fitMode;
 			context.state.scale = scale;
+			if (layoutChanged) context.canvasEditor?.invalidateRects?.();
 			const state = context.state;
 			const viewer = context.el.viewerPanel;
 			const view = state.pageWindow;
@@ -6862,9 +6976,10 @@ export function createPageView(context) {
 
 		parseSVG(svgText, prefix = "", images = context.state.svgImages, page = null) {
 			const trusted = page?.trustedSvg === true;
-			const imgSig = !trusted && svgText.includes("ofdgo-image-") ? pageImageSignature(page, images) : "";
+			const hasPlaceholderImage = svgText.includes('="ofdgo-image-');
+			const imgSig = hasPlaceholderImage ? pageImageSignature(page, images) : "";
 			let markup = svgText;
-			if (!trusted && svgText.includes("ofdgo-image-")) {
+			if (hasPlaceholderImage) {
 				if (page && page._resolvedSvg !== undefined && page._resolvedImageSig === imgSig) {
 					markup = page._resolvedSvg;
 				} else {
@@ -6889,7 +7004,7 @@ export function createPageView(context) {
 						needsPrefixWalk = false;
 					} else if (kind === "t") {
 						const pagePrefix = `p${pageIdx}-`;
-						if (page && page._thumbPrefixKey === prefix && page._thumbPrefixed && (trusted || page._thumbImageSig === imgSig)) {
+						if (page && page._thumbPrefixKey === prefix && page._thumbPrefixed && (!hasPlaceholderImage || page._thumbImageSig === imgSig)) {
 							markup = page._thumbPrefixed;
 							needsPrefixWalk = false;
 						} else if (allSVGIdsHavePrefix(markup, pagePrefix)) {
@@ -6907,7 +7022,7 @@ export function createPageView(context) {
 			let safeFast;
 			if (trusted || page?.svgSafe === true) {
 				safeFast = true;
-			} else if (page && page._safeChecked !== undefined && (!svgText.includes("ofdgo-image-") || page._safeImageSig === imgSig)) {
+			} else if (page && page._safeChecked !== undefined && (!hasPlaceholderImage || page._safeImageSig === imgSig)) {
 				safeFast = page._safeChecked;
 			} else {
 				safeFast = isSVGMarkupSafeFast(markup);

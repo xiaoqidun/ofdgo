@@ -2127,12 +2127,13 @@ func (x *xpsImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, 
 		_ = x.Close()
 		return editor, nil
 	}
-	editor.pendingImport = &editorPendingImport{
+	editor.attachPendingImport(&editorPendingImport{
 		session:        x,
 		lazy:           x,
 		sourcePageByID: sourceByID,
 		baseRevision:   editor.revision,
-	}
+	})
+	editor.syncPendingReadySeq()
 	return editor, nil
 }
 

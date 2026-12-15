@@ -79,6 +79,7 @@ type Renderer struct {
 	forkMu                sync.Mutex
 	boundFiles            map[string][]byte
 	boundFonts            map[string]*Font
+	boundPageReady        map[string]bool
 	boundLiveStore        *readerLiveStore
 	boundOverwriteRev     uint64
 	resolvedFonts         map[resolvedFontKey]resolvedFontResult
@@ -355,6 +356,72 @@ func sameUnindexedReaderSource(left, right *Reader) bool {
 // 入参: prev 旧文件映射, next 新文件映射, base 基准阅读器
 // 返回: bool 是否为纯追加演进
 func appendOnlyOverlayFiles(prev, next map[string][]byte, base *Reader) bool {
+	return appendOnlyOverlayFilesTransition(prev, next, base, nil)
+}
+
+// appendOnlyOverlayFilesTransition 判断内存覆盖映射是否为只读纯追加演进，允许未就绪骨架页迁入memPages
+// 入参: prev 旧文件映射, next 新文件映射, base 基准阅读器, prevReady 旧页面就绪表
+// 返回: bool 是否为纯追加演进
+func appendOnlyOverlayFilesTransition(prev, next map[string][]byte, base *Reader, prevReady map[string]bool) bool {
+	if len(prev) == 0 && len(next) == 0 {
+		return true
+	}
+	var memPages map[string]*PageContent
+	if prevReady != nil && base != nil {
+		memPages = base.currentMemPages()
+	}
+	if len(prev) > len(next) && len(memPages) == 0 {
+		return false
+	}
+	if len(prev) > 0 && sameMapPointer(prev, next) {
+		return true
+	}
+	for name, oldData := range prev {
+		newData, ok := next[name]
+		if !ok {
+			if memPages != nil && memPages[name] != nil && isUnreadyPagePath(base, prevReady, name) {
+				continue
+			}
+			return false
+		}
+		if !sameByteSlice(oldData, newData) {
+			return false
+		}
+	}
+	if base != nil && (len(base.fileIndex) > 0 || base.encryptedSource() != nil) {
+		enc := base.encryptedSource()
+		for name := range next {
+			if _, existed := prev[name]; existed {
+				continue
+			}
+			clean := cleanPackagePath(name)
+			if _, inZip := base.fileIndex[clean]; inZip || (enc != nil && enc.has(clean)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isUnreadyPagePath 判断指定路径在旧就绪表中是否对应尚未就绪的骨架页面
+// 入参: r 阅读器, ready 旧页面就绪映射, pagePath 规范化包内路径
+// 返回: bool 是否为未就绪骨架页路径
+func isUnreadyPagePath(r *Reader, ready map[string]bool, pagePath string) bool {
+	if r == nil || r.doc == nil || ready == nil {
+		return false
+	}
+	for _, page := range r.doc.Pages.Page {
+		if cleanPackagePath(r.ResPath(page.BaseLoc)) == pagePath {
+			return !ready[page.ID]
+		}
+	}
+	return false
+}
+
+// appendOnlyMemPages 判断内存直挂页面映射是否为纯追加演进，旧页面未改写且不覆盖底层归档条目
+// 入参: prev 旧内存页映射, next 新内存页映射, base 基准阅读器
+// 返回: bool 是否为纯追加演进
+func appendOnlyMemPages(prev, next map[string]*PageContent, base *Reader) bool {
 	if len(prev) == 0 && len(next) == 0 {
 		return true
 	}
@@ -364,9 +431,9 @@ func appendOnlyOverlayFiles(prev, next map[string][]byte, base *Reader) bool {
 	if len(prev) > 0 && sameMapPointer(prev, next) {
 		return true
 	}
-	for name, oldData := range prev {
-		newData, ok := next[name]
-		if !ok || !sameByteSlice(oldData, newData) {
+	for name, oldPage := range prev {
+		newPage, ok := next[name]
+		if !ok || oldPage != newPage {
 			return false
 		}
 	}
@@ -816,7 +883,9 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.pageResources = nil
 	r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
+	r.sharedBackendMu.Lock()
 	r.templatePages = nil
+	r.sharedBackendMu.Unlock()
 	r.backendStates = make(map[any]any)
 	r.transparentEdges = nil
 	r.renderRGBA = nil
@@ -1174,6 +1243,7 @@ func (r *Renderer) syncBoundSnapshot(reader *Reader) {
 	}
 	r.boundFiles = reader.currentFiles()
 	_, r.boundFonts = reader.currentFonts()
+	r.boundPageReady = reader.currentPageReady()
 	r.boundLiveStore = reader.liveState
 	r.boundOverwriteRev = reader.liveOverwriteRev()
 }
@@ -1189,16 +1259,16 @@ func (r *Renderer) isAppendOnlyTransition(prev, next *Reader) bool {
 	}
 	if prev == next {
 		if next.liveState != nil && r.boundLiveStore == nil {
-			return next.liveOverwriteRev() == 0 && appendOnlyFontCache(r.boundFonts, newFonts)
+			return next.liveOverwriteRev() == 0 && appendOnlyOverlayFilesTransition(r.boundFiles, newFiles, next, r.boundPageReady) && appendOnlyFontCache(r.boundFonts, newFonts)
 		}
 		if r.boundOverwriteRev != next.liveOverwriteRev() {
 			return false
 		}
-		return appendOnlyOverlayFiles(r.boundFiles, newFiles, next) && appendOnlyFontCache(r.boundFonts, newFonts)
+		return appendOnlyOverlayFilesTransition(r.boundFiles, newFiles, next, r.boundPageReady) && appendOnlyFontCache(r.boundFonts, newFonts)
 	}
 	prevFiles := prev.currentFiles()
 	_, prevFonts := prev.currentFonts()
-	return appendOnlyOverlayFiles(prevFiles, newFiles, prev) && appendOnlyFontCache(prevFonts, newFonts)
+	return appendOnlyOverlayFilesTransition(prevFiles, newFiles, prev, prev.currentPageReady()) && appendOnlyFontCache(prevFonts, newFonts)
 }
 
 // loadTemplate 按标识数值加载模板页面，等价引用共用解析结果并跨Fork共享

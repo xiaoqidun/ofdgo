@@ -76,6 +76,21 @@ const (
 	jobStateCompleted   = 9
 )
 
+// standardMedia 定义支持的标准纸张关键词及百分之一毫米尺寸
+var standardMedia = []struct {
+	keyword string
+	width   int32
+	height  int32
+}{
+	{keyword: "iso_a4_210x297mm", width: 21000, height: 29700},
+	{keyword: "iso_a3_297x420mm", width: 29700, height: 42000},
+	{keyword: "iso_a5_148x210mm", width: 14800, height: 21000},
+	{keyword: "iso_b4_250x353mm", width: 25000, height: 35300},
+	{keyword: "iso_b5_176x250mm", width: 17600, height: 25000},
+	{keyword: "na_letter_8.5x11in", width: 21590, height: 27940},
+	{keyword: "na_legal_8.5x14in", width: 21590, height: 35560},
+}
+
 // ippAttribute 保存解析后的单条IPP属性
 type ippAttribute struct {
 	group byte
@@ -96,21 +111,6 @@ type ippMessage struct {
 // ippWriter 构造符合RFC 8010的IPP二进制报文
 type ippWriter struct {
 	buf bytes.Buffer
-}
-
-// standardMedia 定义支持的标准纸张关键词及百分之一毫米尺寸
-var standardMedia = []struct {
-	keyword string
-	width   int32
-	height  int32
-}{
-	{keyword: "iso_a4_210x297mm", width: 21000, height: 29700},
-	{keyword: "iso_a3_297x420mm", width: 29700, height: 42000},
-	{keyword: "iso_a5_148x210mm", width: 14800, height: 21000},
-	{keyword: "iso_b4_250x353mm", width: 25000, height: 35300},
-	{keyword: "iso_b5_176x250mm", width: 17600, height: 25000},
-	{keyword: "na_letter_8.5x11in", width: 21590, height: 27940},
-	{keyword: "na_legal_8.5x14in", width: 21590, height: 35560},
 }
 
 // readIPPMessage 从带缓冲流解析IPP请求头与全部属性段，保留后续文档载荷待流式读取

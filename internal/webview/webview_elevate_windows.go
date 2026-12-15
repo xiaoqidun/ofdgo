@@ -53,6 +53,15 @@ const (
 	elevateMaxResponseBytes   = 64 << 10
 )
 
+// Windows Shell与Kernel32动态库句柄、系统函数入口及提权进程退出哨兵错误
+var (
+	modShell32                      = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW             = modShell32.NewProc("ShellExecuteExW")
+	modKernel32                     = windows.NewLazySystemDLL("kernel32.dll")
+	procGetNamedPipeClientProcessId = modKernel32.NewProc("GetNamedPipeClientProcessId")
+	errElevatedProcessExited        = errors.New("特权任务异常中止")
+)
+
 // shellExecuteInfo 对应Win32 SHELLEXECUTEINFOW结构体内存布局
 type shellExecuteInfo struct {
 	cbSize         uint32
@@ -70,21 +79,6 @@ type shellExecuteInfo struct {
 	dwHotKey       uint32
 	hIconOrMonitor uintptr
 	hProcess       windows.Handle
-}
-
-// Windows Shell与Kernel32动态库句柄、系统函数入口及提权进程退出哨兵错误
-var (
-	modShell32                      = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteExW             = modShell32.NewProc("ShellExecuteExW")
-	modKernel32                     = windows.NewLazySystemDLL("kernel32.dll")
-	procGetNamedPipeClientProcessId = modKernel32.NewProc("GetNamedPipeClientProcessId")
-	errElevatedProcessExited        = errors.New("特权任务异常中止")
-)
-
-// canElevate 返回当前平台是否支持按需拉起UAC提权进程
-// 返回: bool 是否支持提权
-func canElevate() bool {
-	return true
 }
 
 // HandleElevated 拦截内部--elevate参数，连接纯内存管道执行白名单Go函数后静默退出
@@ -110,6 +104,12 @@ func HandleElevated(args []string) (int, bool) {
 	}
 	writeElevatedPipeResponse(pipe, elevatedResponse{OK: true})
 	return 0, true
+}
+
+// canElevate 返回当前平台是否支持按需拉起UAC提权进程
+// 返回: bool 是否支持提权
+func canElevate() bool {
+	return true
 }
 
 // elevatePipeSecurityAttributes 构造仅允许当前用户SID与Administrators访问的命名管道安全属性

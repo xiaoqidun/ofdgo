@@ -46,6 +46,46 @@ import (
 	"github.com/emmansun/gmsm/smx509"
 )
 
+// sm3HashPool 复用SM3哈希实例降低多文件摘要分配开销
+var sm3HashPool = sync.Pool{
+	New: func() any {
+		return sm3.New()
+	},
+}
+
+// sigDigestCopyBufPool 复用64KiB流式摘要读取缓冲，避免每次io.Copy分配32KiB切片
+var sigDigestCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 64<<10)
+		return &buf
+	},
+}
+
+// sigCertParseCache 并发安全缓存已解析的只读X.509证书对象，降低重复ASN.1解析开销
+var sigCertParseCache = struct {
+	mu    sync.RWMutex
+	items map[[32]byte]*smx509.Certificate
+}{
+	items: make(map[[32]byte]*smx509.Certificate, 64),
+}
+
+// sigCertPoolCache 并发安全缓存已构建的只读X.509证书池，避免多签名重复重建证书链池
+var sigCertPoolCache = struct {
+	mu    sync.RWMutex
+	items map[[32]byte]*smx509.CertPool
+}{
+	items: make(map[[32]byte]*smx509.CertPool, 32),
+}
+
+// emptySigCertPool 复用空证书池实例
+var emptySigCertPool = smx509.NewCertPool()
+
+// signatureMethodReplacer 移除签名算法名称中的分隔符
+var signatureMethodReplacer = strings.NewReplacer("-", "", "_", "", " ", "")
+
+// signatureCSTZone 表示无时区签名时间默认使用的CST东八区
+var signatureCSTZone = time.FixedZone("CST", 8*3600)
+
 // signerCertTime 记录单个SignerInfo证书及其独立声明的签名时间
 type signerCertTime struct {
 	cert []byte
@@ -174,46 +214,6 @@ type signatureVerifyOptions struct {
 	sigFileCache     map[string]*SignatureFile
 	cacheMu          *sync.Mutex
 }
-
-// sm3HashPool 复用SM3哈希实例降低多文件摘要分配开销
-var sm3HashPool = sync.Pool{
-	New: func() any {
-		return sm3.New()
-	},
-}
-
-// sigDigestCopyBufPool 复用64KiB流式摘要读取缓冲，避免每次io.Copy分配32KiB切片
-var sigDigestCopyBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 64<<10)
-		return &buf
-	},
-}
-
-// sigCertParseCache 并发安全缓存已解析的只读X.509证书对象，降低重复ASN.1解析开销
-var sigCertParseCache = struct {
-	mu    sync.RWMutex
-	items map[[32]byte]*smx509.Certificate
-}{
-	items: make(map[[32]byte]*smx509.Certificate, 64),
-}
-
-// sigCertPoolCache 并发安全缓存已构建的只读X.509证书池，避免多签名重复重建证书链池
-var sigCertPoolCache = struct {
-	mu    sync.RWMutex
-	items map[[32]byte]*smx509.CertPool
-}{
-	items: make(map[[32]byte]*smx509.CertPool, 32),
-}
-
-// emptySigCertPool 复用空证书池实例
-var emptySigCertPool = smx509.NewCertPool()
-
-// signatureMethodReplacer 移除签名算法名称中的分隔符
-var signatureMethodReplacer = strings.NewReplacer("-", "", "_", "", " ", "")
-
-// signatureCSTZone 表示无时区签名时间默认使用的CST东八区
-var signatureCSTZone = time.FixedZone("CST", 8*3600)
 
 // sumSM3Pooled 复用池化SM3哈希器计算字节摘要
 // 入参: data 原文数据

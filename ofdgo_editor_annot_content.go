@@ -584,6 +584,11 @@ func (e *Editor) annotationXML(index int, id string) ([]byte, error) {
 	if key == "" {
 		return nil, fmt.Errorf("invalid annotation ID %q", id)
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingPageContext(context.Background(), index); err != nil {
+			return nil, err
+		}
+	}
 	if e.source == nil || e.source.document.Annotations == "" {
 		return nil, fmt.Errorf("page has no annotations")
 	}

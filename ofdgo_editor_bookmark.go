@@ -379,6 +379,11 @@ func editorBookmarkReferenceXML(data []byte, file, name string, next *Bookmark) 
 // Bookmarks 按声明顺序读取当前文档版本的命名书签，返回独立副本，不读取跳转引用
 // 返回: []Bookmark 书签列表，无书签时为nil；error 读取、结构或名称重复错误
 func (e *Editor) Bookmarks() ([]Bookmark, error) {
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(context.Background()); err != nil {
+			return nil, err
+		}
+	}
 	if e.source == nil {
 		return nil, nil
 	}

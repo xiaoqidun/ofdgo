@@ -1450,7 +1450,7 @@ func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSumma
 	if r.resourceInfoCache != nil {
 		return r.ResourceSummaries(ctx)
 	}
-	if r.sharedResourceList != nil && len(r.files) == 0 && len(r.memPages) == 0 {
+	if r.sharedResourceList != nil && r.liveState == nil && len(r.currentFiles()) == 0 && len(r.currentMemPages()) == 0 {
 		r.sharedResourceList.mu.Lock()
 		ready := r.sharedResourceList.ready && r.sharedResourceList.ignoreCase == r.compatibility.IgnorePathCase
 		cached := r.sharedResourceList.items
@@ -1523,7 +1523,7 @@ func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSumma
 				item.File = r.ResPath(profile)
 				item.Format = "ICC"
 			}
-			if item.Name == "" {
+			if item.Name == "" && item.File != "" {
 				item.Name = path.Base(item.File)
 			}
 			fillMeta(&item)
@@ -1541,7 +1541,7 @@ func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSumma
 			if f.FontFile != "" {
 				item.File = r.ResPath(f.FontFile)
 			}
-			if item.Name == "" {
+			if item.Name == "" && item.File != "" {
 				item.Name = path.Base(item.File)
 			}
 			fillMeta(&item)
@@ -1559,7 +1559,7 @@ func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSumma
 			if m.MediaFile != "" {
 				item.File = r.ResPath(m.MediaFile)
 			}
-			if item.Name == "" {
+			if item.Name == "" && item.File != "" {
 				item.Name = path.Base(item.File)
 			}
 			fillMeta(&item)
@@ -2065,7 +2065,7 @@ func (r *Reader) resourceList(ctx context.Context) ([]ResourceInfo, error) {
 	if r.resourceInfoCache != nil {
 		return r.resourceInfoCache, nil
 	}
-	canShare := r.sharedResourceList != nil && len(r.files) == 0 && len(r.memPages) == 0
+	canShare := r.sharedResourceList != nil && r.liveState == nil && len(r.currentFiles()) == 0 && len(r.currentMemPages()) == 0
 	var store *resourceListStore
 	var loadingCh chan struct{}
 	if canShare {
@@ -2438,6 +2438,7 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			itemRefs[idx] = append(itemRefs[idx], raw.ref)
 		}
 	}
+	files := r.currentFiles()
 	for i := range catalog.items {
 		item := &catalog.items[i]
 		item.Complete = !scan.unsafe
@@ -2447,7 +2448,7 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 		})
 		if item.File != "" {
 			actual := r.resolvePackagePath(item.File)
-			if data, ok := r.files[actual]; ok {
+			if data, ok := files[actual]; ok {
 				item.Size = uint64(len(data))
 			} else if file, ok := r.packageFile(actual); ok {
 				item.Size = file.UncompressedSize64

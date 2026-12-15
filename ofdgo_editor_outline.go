@@ -356,6 +356,11 @@ func (e *Editor) validateOutline(title string, page int) error {
 // outlineXML 获取保留命名空间的目录原文
 // 返回: []byte XML内容, error 错误信息
 func (e *Editor) outlineXML() ([]byte, error) {
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(context.Background()); err != nil {
+			return nil, err
+		}
+	}
 	if e.outlines != nil {
 		return e.outlines, nil
 	}

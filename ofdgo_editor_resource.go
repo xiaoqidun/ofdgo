@@ -566,6 +566,11 @@ func (e *Editor) ResourceTargets(ctx context.Context, kind, id string, page int)
 	if kind != "Audio" && kind != "Video" && kind != "Attachment" {
 		return nil, fmt.Errorf("resource does not support actions")
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	items, err := e.Resources(ctx)
 	if err != nil {
 		return nil, err
@@ -573,7 +578,7 @@ func (e *Editor) ResourceTargets(ctx context.Context, kind, id string, page int)
 	if _, err := findResource(items, kind, id); err != nil {
 		return nil, err
 	}
-	content, err := e.page(page)
+	content, err := e.pageContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}
@@ -605,6 +610,11 @@ func (e *Editor) ResourceTargets(ctx context.Context, kind, id string, page int)
 func (e *Editor) ImportMedia(ctx context.Context, kind, format string, data []byte) (string, error) {
 	if kind != "Audio" && kind != "Video" || len(data) == 0 {
 		return "", fmt.Errorf("nonempty Audio or Video resource required")
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return "", err
+		}
 	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
@@ -942,6 +952,11 @@ func (e *Editor) CopyMedia(id string) (string, error) {
 // 入参: ctx 取消上下文, kind 资源类型, id 标识, replace 替换操作，nil表示删除, data 附件替换数据
 // 返回: error 引用、结构或提交错误
 func (e *Editor) changeResource(ctx context.Context, kind, id string, replace func(*resourceCatalog, ResourceInfo, int, editorFontText, map[string][]byte) error, data []byte) error {
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
 		return err

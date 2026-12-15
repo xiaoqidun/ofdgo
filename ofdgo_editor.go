@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -139,6 +140,7 @@ type Editor struct {
 	xmlRefCache            map[string]editorXMLRefEntry
 	pendingImport          *editorPendingImport
 	pendingState           *editorPendingState
+	hasPendingSource       *atomic.Bool
 	materializingPending   bool
 	pendingMatSeq          uint64
 }
@@ -218,14 +220,15 @@ func NewEditor() *Editor {
 			CreationDate: time.Now().Format("2006-01-02"),
 			Creator:      ofdCreator,
 		},
-		fonts:           make(map[string]*FontResource),
-		images:          make(map[string]image.Point),
-		resourceID:      make(map[editorResourceKey]string),
-		promoted:        make(map[string]string),
-		fontMetrics:     make(map[string]FontMetrics),
-		backends:        defaultRenderBackends(),
-		backendsSet:     true,
-		identityCounter: new(uint64),
+		fonts:            make(map[string]*FontResource),
+		images:           make(map[string]image.Point),
+		resourceID:       make(map[editorResourceKey]string),
+		promoted:         make(map[string]string),
+		fontMetrics:      make(map[string]FontMetrics),
+		backends:         defaultRenderBackends(),
+		backendsSet:      true,
+		identityCounter:  new(uint64),
+		hasPendingSource: new(atomic.Bool),
 	}
 }
 
@@ -588,6 +591,9 @@ func (e *Editor) Close() error {
 		err = errors.Join(err, e.pendingImport.close())
 		e.pendingImport = nil
 	}
+	if e.hasPendingSource != nil {
+		e.hasPendingSource.Store(false)
+	}
 	if e.ownedReader != nil && e.ownedOwner == e {
 		err = errors.Join(err, e.ownedReader.Close())
 	}
@@ -782,10 +788,7 @@ func (e *Editor) InheritRendererCache(src *Renderer) {
 // HasPendingSource 判断编辑器是否仍挂接有未完成的按页懒加载导入源
 // 返回: bool 是否存在待转换页面或延迟文档结构
 func (e *Editor) HasPendingSource() bool {
-	if e == nil || e.pendingImport == nil {
-		return false
-	}
-	return e.pendingImport.lazy.hasPendingWork()
+	return e != nil && e.hasPendingSource != nil && e.hasPendingSource.Load()
 }
 
 // StepPendingSource 按单步粒度推进后台待转换页面或延迟文档结构，全部完成后自动收尾并释放导入会话
@@ -844,6 +847,9 @@ func (e *Editor) EnsureComplete(ctx context.Context) error {
 	e.objectIndices = nil
 	closeErr := pending.close()
 	e.pendingImport = nil
+	if e.hasPendingSource != nil {
+		e.hasPendingSource.Store(false)
+	}
 	return closeErr
 }
 
@@ -1006,6 +1012,11 @@ func (e *Editor) DeletePages(indexes []int) error {
 	}
 	if len(indexes) == 0 {
 		return nil
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingPagesContext(context.Background(), indexes); err != nil {
+			return err
+		}
 	}
 	indexes = slices.Clone(indexes)
 	slices.Sort(indexes)
@@ -1676,6 +1687,18 @@ func (p *editorPendingImport) close() error {
 	return session.Close()
 }
 
+// attachPendingImport 挂接懒加载导入会话并原子标记待物化状态
+func (e *Editor) attachPendingImport(pending *editorPendingImport) {
+	if e == nil {
+		return
+	}
+	if e.hasPendingSource == nil {
+		e.hasPendingSource = new(atomic.Bool)
+	}
+	e.pendingImport = pending
+	e.hasPendingSource.Store(pending != nil)
+}
+
 // isPendingPageReady 判断指定页面标识是否已完成懒加载物化或非导入页
 // 入参: pageID 页面标识
 // 返回: bool 是否已就绪
@@ -1736,7 +1759,7 @@ func (e *Editor) markPendingPageReady(index int) {
 	}
 	e.pendingState.seq++
 	e.pendingState.readySeq[page.ID] = e.pendingState.seq
-	e.pendingState.initialPages[page.ID] = page
+	e.pendingState.initialPages[page.ID] = copyEditorPage(page)
 	e.pendingMatSeq = e.pendingState.seq
 }
 

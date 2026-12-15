@@ -14,16 +14,6 @@
 
 package font
 
-// Standard14Metrics 提供PDF标准14种字体的轻量内置度量，免触盘即可查询字宽与行高
-type Standard14Metrics struct {
-	name         string
-	ascender     uint16
-	descender    uint16
-	defaultWidth uint16
-	bbox         [4]int16
-	widths       *[95]uint16
-}
-
 // 标准14字体字宽表、主索引及常见别名映射
 var (
 	std14CourierWidths = [95]uint16{
@@ -155,6 +145,16 @@ var (
 		"dingbats":                    "zapfdingbats",
 	}
 )
+
+// Standard14Metrics 提供PDF标准14种字体的轻量内置度量，免触盘即可查询字宽与行高
+type Standard14Metrics struct {
+	name         string
+	ascender     uint16
+	descender    uint16
+	defaultWidth uint16
+	bbox         [4]int16
+	widths       *[95]uint16
+}
 
 // LookupStandard14 按规范字体名称与粗斜体样式查找PDF标准14字体内置度量
 // 入参: names 字体名称列表, bold 是否粗体, italic 是否斜体

@@ -346,7 +346,8 @@ export class RichTextSession {
 		if (!anchorNode || anchorNode.nodeType !== 3 || !paragraph.contains(anchorNode)) return false;
 		const span = anchorNode.parentElement;
 		if (!span || span.tagName !== "SPAN" || span.parentNode !== paragraph || span.childNodes.length !== 1) return false;
-		const lineText = value.split("\n")[lineIdx] ?? "";
+		const valueLines = value.split("\n");
+		const lineText = valueLines[lineIdx] ?? "";
 		if (!lineText) return false;
 		if (paragraph.querySelector("br")) return false;
 		let domLineText = "";
@@ -357,7 +358,7 @@ export class RichTextSession {
 		}
 		if (domLineText !== lineText) return false;
 		let lineOffset = 0;
-		for (let i = 0; i < lineIdx; i++) lineOffset += value.split("\n")[i].length + 1;
+		for (let i = 0; i < lineIdx; i++) lineOffset += valueLines[i].length + 1;
 		const localStart = start - lineOffset;
 		const localEnd = end - lineOffset;
 		let spanOffset = 0;
@@ -382,8 +383,6 @@ export class RichTextSession {
 			...(inserted ? [{ text: inserted, format: { ...this.typing } }] : []),
 			...sliceRuns(runs, end, previous.length),
 		]);
-		this.caret = caret;
-		if (nextEnd === start && end > start && this.model.runs.length) this.typing = { ...this.formatAt(Math.min(...caret)) };
 		const nextLines = [[]];
 		for (const run of this.model.runs) {
 			const pieces = run.text.split("\n");
@@ -406,6 +405,8 @@ export class RichTextSession {
 			}
 			nextKey += `\x01${part.text}\x02${f.font}|${f.size}|${f.color}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.underline ? 1 : 0}|${f.strikeout ? 1 : 0}|${f.shadow ? 1 : 0}|${f.background || ""}|${this.faces.get(f.font)?.family || ""}`;
 		}
+		this.caret = caret;
+		if (nextEnd === start && end > start && this.model.runs.length) this.typing = { ...this.formatAt(Math.min(...caret)) };
 		entry.key = nextKey;
 		this.record(runs, true);
 		return true;
@@ -964,9 +965,29 @@ export class CanvasEditor {
 				this.options.onEdit(item, (canEditObject(item, "children") || item.type === "TableObject") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
 			}
 		});
-		viewer.addEventListener("scroll", () => { this.rectVersion++; this.scroll(); });
+		viewer.addEventListener("scroll", () => { this.invalidateRects(); this.scroll(); });
 		window.addEventListener("blur", () => { this.cancel(); this.commitNudge(); });
-		window.addEventListener("resize", () => { this.rectVersion++; this.cancel(); });
+		window.addEventListener("resize", () => { this.invalidateRects(); this.cancel(); });
+		this.resizeObserver = null;
+		if (typeof ResizeObserver === "function") {
+			this.resizeObserver = new ResizeObserver(() => this.invalidateRects());
+			this.resizeObserver.observe(viewer);
+			const svgHost = options?.svgHost || viewer.querySelector("#svgHost");
+			if (svgHost && svgHost !== viewer) this.resizeObserver.observe(svgHost);
+		}
+	}
+
+	invalidateRects() {
+		this.rectVersion++;
+	}
+
+	destroy() {
+		if (this.resizeObserver) {
+			this.resizeObserver.disconnect();
+			this.resizeObserver = null;
+		}
+		this.clear();
+		this.clearPages();
 	}
 
 	getSurfaceRect(surface) {
@@ -1516,6 +1537,32 @@ export class CanvasEditor {
 		}
 	}
 
+	rebindArtwork(index, surface) {
+		const entry = this.pageItemMap.get(index);
+		if (!entry || !surface) return;
+		const artwork = new Map();
+		const artworkNodes = surface.querySelectorAll("[data-ofd-object], [data-ofd-child]");
+		for (let i = 0; i < artworkNodes.length; i++) {
+			const node = artworkNodes[i];
+			const key = node.getAttribute("data-ofd-object") || node.getAttribute("data-ofd-child");
+			if (key) artwork.set(key, node);
+		}
+		for (let i = 0; i < entry.items.length; i++) {
+			const item = entry.items[i];
+			item.artwork = artwork.get(item.id);
+		}
+		if (this.drag?.item?.index === index) {
+			const dragItem = this.drag.item;
+			if (dragItem.items) {
+				for (let i = 0; i < dragItem.items.length; i++) {
+					dragItem.items[i].artwork = artwork.get(dragItem.items[i].id);
+				}
+			} else if (dragItem.id) {
+				dragItem.artwork = artwork.get(dragItem.id);
+			}
+		}
+	}
+
 	ensureMultiDragGroup(item) {
 		if (item._dragGroup !== undefined) return item._dragGroup;
 		const selectedSet = new Set();
@@ -1750,6 +1797,7 @@ export class CanvasEditor {
 			}
 			return;
 		}
+		if (this.drag?.item === item && this.drag.proxyOverlay) this.drag.proxyOverlay.style.transform = "";
 		if (item._dragGroup) this.unmountMultiDragGroup(item);
 		item.previewed = Boolean(change.x || change.y || change.scale !== 1);
 		if (item.node) {
@@ -2128,7 +2176,6 @@ export class CanvasEditor {
 		const page = this.pages.get(item.surface);
 		if (!page || page.items.length < 32) return;
 		const selKey = (item.items || [item]).map(m => m.id).join("\0");
-		const rectVer = this.rectVersion;
 		this.alignmentPrebuildFrame = requestAnimationFrame(() => {
 			this.alignmentPrebuildFrame = 0;
 			if (this.selected !== item || this.drag || !item.surface?.isConnected) return;

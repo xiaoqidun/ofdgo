@@ -27,6 +27,12 @@ import (
 	tifflzw "golang.org/x/image/tiff/lzw"
 )
 
+// packed2BitTo16与packed2BitTo8将2位像素值快速扩展为16位或8位灰度值
+var (
+	packed2BitTo16 = [4]uint16{0x0000, 0x5555, 0xaaaa, 0xffff}
+	packed2BitTo8  = [4]uint8{0x00, 0x55, 0xaa, 0xff}
+)
+
 // packedBitsPlane 以原生2位或4位紧凑位流保存TIFF单平面或交错像素
 type packedBitsPlane struct {
 	pix     []byte
@@ -51,12 +57,6 @@ type tiffPackedSpec struct {
 	locEntry    []byte
 	lenEntry    []byte
 }
-
-// packed2BitTo16与packed2BitTo8将2位像素值快速扩展为16位或8位灰度值
-var (
-	packed2BitTo16 = [4]uint16{0x0000, 0x5555, 0xaaaa, 0xffff}
-	packed2BitTo8  = [4]uint8{0x00, 0x55, 0xaa, 0xff}
-)
 
 // Bounds 返回紧凑位平面的采样坐标范围
 // 返回: image.Rectangle 采样边界

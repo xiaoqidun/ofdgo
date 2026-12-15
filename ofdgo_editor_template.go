@@ -124,6 +124,11 @@ func (e *Editor) PageTemplates(page int) ([]Template, error) {
 	if page < 0 || page >= len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", page)
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingPageContext(context.Background(), page); err != nil {
+			return nil, err
+		}
+	}
 	if e.source != nil {
 		if src := e.source.pages[e.pages[page].ID]; src != nil && src.original == nil {
 			header, err := e.source.reader.readPageHeaderContext(context.Background(), src.ref)
@@ -141,6 +146,11 @@ func (e *Editor) PageTemplates(page int) ([]Template, error) {
 // 返回: []TemplateReference 引用定位及绑定层次清单, error 页面读取错误
 func (e *Editor) TemplateReferences() ([]TemplateReference, error) {
 	ctx := context.Background()
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if e.source != nil {
 		pending := make([]Page, 0)
 		for i := range e.pages {

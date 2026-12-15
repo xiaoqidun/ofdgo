@@ -40,6 +40,20 @@ const (
 // pdfCompositeTileSize 限定单次合成块的像素边长
 const pdfCompositeTileSize = codecpdf.CompositeTileSize
 
+// pdfCompositeScratchPool 全局复用局部合成临时缓冲，消除反复分配与大块清零开销
+var pdfCompositeScratchPool = sync.Pool{
+	New: func() any { return &pdfCompositeScratch{} },
+}
+
+// pdfCompositeTilePool 全局复用双精度合成瓦片像素主缓冲
+var pdfCompositeTilePool sync.Pool
+
+// pdfCompositeTile32Pool 全局复用单精度合成瓦片像素主缓冲
+var pdfCompositeTile32Pool sync.Pool
+
+// pdfCompositeNRGBAPool 全局复用中小尺寸局部合成NRGBA输出像素切片
+var pdfCompositeNRGBAPool sync.Pool
+
 // pdfFormSpan 保存单个普通表单边界及其覆盖的连续图元数量
 type pdfFormSpan struct {
 	mark  *pdfgo.FormMark
@@ -229,20 +243,6 @@ type pdfCompositeScratch struct {
 	channels   codecpdf.CompositeBuffers[uint8]
 	subRasters [8][]byte
 }
-
-// pdfCompositeScratchPool 全局复用局部合成临时缓冲，消除反复分配与大块清零开销
-var pdfCompositeScratchPool = sync.Pool{
-	New: func() any { return &pdfCompositeScratch{} },
-}
-
-// pdfCompositeTilePool 全局复用双精度合成瓦片像素主缓冲
-var pdfCompositeTilePool sync.Pool
-
-// pdfCompositeTile32Pool 全局复用单精度合成瓦片像素主缓冲
-var pdfCompositeTile32Pool sync.Pool
-
-// pdfCompositeNRGBAPool 全局复用中小尺寸局部合成NRGBA输出像素切片
-var pdfCompositeNRGBAPool sync.Pool
 
 // acquireCompositeScratch 从全局池借用局部合成暂存器
 // 返回: *pdfCompositeScratch 可独占复用的暂存器

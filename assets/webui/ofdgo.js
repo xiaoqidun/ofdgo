@@ -733,6 +733,7 @@ outlineVirtualHost.addEventListener("click", handleOutlineClick);
 outlineVirtualHost.addEventListener("keydown", handleOutlineKeyDown);
 
 const canvasEditor = new CanvasEditor(el.viewerPanel, {
+	svgHost: el.svgHost,
 	textControls: [el.appearanceButton, el.appearancePanel, ...textAlignButtons, el.textFont, el.textFontToggle, el.textFontList, el.textSize, el.textSizeToggle, el.textSizeList, el.textColorButton, el.textColor, el.textLineHeight, el.textSpacing, el.textWrap, el.paragraphButton, el.paragraphPanel, textBackground, ...textFormatButtons, el.undoButton, el.redoButton, el.saveButton, el.saveAsButton, el.fontInput, el.textReflow],
 	keepTextFocus: () => el.appearancePanel.open || fontPicker.open || sizePicker.open || el.confirmPanel.open || el.closePanel.open || el.paragraphPanel.open || canvasEditor.input?.fontDialog,
 	prepareTextCommit: () => flushEditorInputs(null, true),
@@ -1021,7 +1022,9 @@ function createDocumentState() {
 		createDocumentAt: null,
 		createImageQueue: null,
 		documentManagement: null,
+		documentCache: null,
 		versionManagement: null,
+		versionCache: null,
 		infoDocumentIndex: null,
 		pageSelection: new Set(),
 		pageSelectionAnchor: null,
@@ -4960,6 +4963,8 @@ async function releaseDocumentTab(tab) {
 	tab.state.importFile = null;
 	await releaseNative(nativeResources, tab);
 	tab.state.doc = null;
+	tab.state.versionCache = null;
+	tab.state.documentCache = null;
 	tab.localFonts = [];
 	tab.view = null;
 	tab.fontBinding = null;
@@ -5126,11 +5131,11 @@ function setEditorInfo(doc) {
 async function openVersionManagement() {
 	if (!state.doc || !state.ready || state.exporting || document.body.hasAttribute("data-busy")) return;
 	const scope = documentPanelScope(state);
-	const cached = state.versionManagement;
-	if (cached?.entries && !cached.failed && !cached.loading && cached.scope === scope) {
-		cached.id = state.doc.documentVersion || "";
-		if (!cached.entries.some(entry => entry.id === cached.id)) cached.id = cached.entries[0]?.id || "";
-		cached.status = "";
+	const cached = state.versionCache;
+	if (cached?.entries && cached.scope === scope) {
+		let id = state.doc.documentVersion || "";
+		if (!cached.entries.some(entry => entry.id === id)) id = cached.entries[0]?.id || "";
+		state.versionManagement = { id, entries: cached.entries, scope, loading: false, failed: false, status: "" };
 		el.versionPanel.showModal();
 		renderVersionManagement(true);
 		return;
@@ -5161,9 +5166,11 @@ async function refreshVersionManagement(focus = false, tab = documentTab()) {
 		manager.scope = scope;
 		manager.status = "";
 		manager.renderPending = true;
+		state.versionCache = { scope, entries };
 		if (!entries.some(entry => entry.id === manager.id)) manager.id = state.doc.documentVersion || "";
 	} catch (err) {
 		if (tab.closed || tab.state !== state || state.versionManagement !== manager || !current()) return;
+		if (state.versionCache?.scope === scope) state.versionCache = null;
 		manager.scope = scope;
 		manager.failed = true;
 		manager.status = err.message;
@@ -5383,14 +5390,21 @@ async function openDocumentManagement() {
 	if (!state.editing || !state.ready || state.exporting || document.body.hasAttribute("data-busy")) return;
 	const index = state.doc.documentIndex || 0;
 	const scope = documentPanelScope(state);
-	const cached = state.documentManagement;
-	if (cached?.entries && !cached.failed && !cached.loading && cached.scope === scope) {
-		cached.index = Math.min(index, Math.max(0, cached.entries.length - 1));
-		cached.key = documentEntryKey(cached.entries[cached.index] || state.doc.documents[index]);
-		cached.status = "";
+	const cached = state.documentCache;
+	if (cached?.entries && cached.scope === scope) {
+		const selectedIndex = Math.min(index, Math.max(0, cached.entries.length - 1));
+		state.documentManagement = {
+			index: selectedIndex,
+			key: documentEntryKey(cached.entries[selectedIndex] || state.doc.documents[index]),
+			entries: cached.entries,
+			scope,
+			loading: false,
+			failed: false,
+			status: "",
+		};
 		renderDocumentManagement();
 		el.documentPanel.showModal();
-		el.documentList.children[cached.index]?.focus();
+		el.documentList.children[selectedIndex]?.focus();
 		return;
 	}
 	state.documentManagement = { index, key: documentEntryKey(state.doc.documents[index]), entries: null, loading: false, failed: false };
@@ -5421,8 +5435,10 @@ async function refreshDocumentManagement(focus = false, tab = documentTab()) {
 		manager.scope = scope;
 		manager.status = "";
 		manager.renderPending = true;
+		state.documentCache = { scope, entries };
 	} catch (error) {
 		if (!tab.closed && tab.state === state && state.documentManagement === manager && current()) {
+			if (state.documentCache?.scope === scope) state.documentCache = null;
 			manager.scope = scope;
 			manager.failed = true;
 			manager.status = error.message;
@@ -5880,7 +5896,7 @@ async function mountVisibleEditObjectsInPlace(tab, openSeq) {
 			} else if (!ok) {
 				needFallback = true;
 			}
-		} else {
+		} else if (page.hasObjectIDs) {
 			void loadPageObjects(tab, page, pageIdx, { priority: 3 }).then(ok => {
 				if (ok && isForegroundDocument(tab) && openSeq === targetState.openSeq && targetState.editing && surface.isConnected) {
 					mountEditorObjects(pageIdx, page, surface);
@@ -5889,6 +5905,42 @@ async function mountVisibleEditObjectsInPlace(tab, openSeq) {
 		}
 	}
 	return !needFallback;
+}
+
+function upgradeVisibleEditPagesInPlace(tab, openSeq) {
+	const targetState = tab.state;
+	if (!targetState.editing || !targetState.editorInfo || targetState.renderMode !== "svg") return;
+	const viewportSet = new Set([targetState.pageIndex, ...pageView.inViewportPages(targetState)]);
+	const pairIdx = pageView.pairPageIndex(targetState.pageIndex);
+	if (pairIdx >= 0) viewportSet.add(pairIdx);
+	for (const [pageIdx, page] of [...targetState.pageCache]) {
+		if (!page.hasObjectIDs && !viewportSet.has(pageIdx)) {
+			targetState.pageCache.delete(pageIdx);
+			if (targetState.pageWindow?.nodes.has(pageIdx)) pageView.unmountPage(pageIdx);
+		}
+	}
+	const upgradeList = [...viewportSet].sort((a, b) => Number(b === targetState.pageIndex) - Number(a === targetState.pageIndex) || Math.abs(a - targetState.pageIndex) - Math.abs(b - targetState.pageIndex));
+	for (const pageIdx of upgradeList) {
+		const page = targetState.pageCache.get(pageIdx);
+		const shell = pageView.pageShell(pageIdx);
+		if (!page || page.previewOnly) {
+			if (shell && !shell.classList.contains("rendered")) {
+				pageView.renderFlowPage(pageIdx, { openSeq, priority: pageIdx === targetState.pageIndex ? 0 : 1 });
+			}
+			continue;
+		}
+		if (page.hasObjectIDs) continue;
+		const priority = pageIdx === targetState.pageIndex ? 0 : 1;
+		void pageView.loadPageData(pageIdx, { openSeq, priority, view: true, refresh: true, upgrade: true }).then(upgraded => {
+			if (!upgraded || !upgraded.hasObjectIDs || tab.closed || !isForegroundDocument(tab) || openSeq !== targetState.openSeq || !targetState.editing) return;
+			const curShell = pageView.pageShell(pageIdx);
+			if (curShell?.classList.contains("rendered")) {
+				pageView.mountPageSVG(pageIdx, upgraded, openSeq, null, { upgrade: true });
+			} else if (curShell) {
+				void pageView.queuePagePresentation(pageIdx, upgraded, openSeq, true);
+			}
+		}).catch(() => {});
+	}
 }
 
 async function toggleEditor() {
@@ -5948,6 +6000,7 @@ async function toggleEditor() {
 				return;
 			}
 			const anchor = pageView.scaleAnchor(0);
+			if (nextEditing) pageView.flushChunkedSVGMount(state);
 			state.editing = nextEditing;
 			if (state.doc && synced) {
 				state.doc.attachments = synced.attachments || [];
@@ -5982,15 +6035,24 @@ async function toggleEditor() {
 				if (state.editing) {
 					inPlaceOK = await mountVisibleEditObjectsInPlace(tab, openSeq);
 					if (tab.closed || tab.state !== state || wasmSeq !== state.wasmSeq) return;
+					if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
+						if (!isForegroundDocument(tab)) tab.refreshPending = true;
+						if (state.editing && state.doc?.pendingSource) completeSource(tab);
+						return;
+					}
 				}
 				if (inPlaceOK) {
 					syncThumbnailEditingState();
+					pageView.invalidateViewportMetrics(state.pageWindow);
+					pageView.applyFit(false);
+					pageView.restoreScaleAnchor(anchor);
+					if (state.editing) upgradeVisibleEditPagesInPlace(tab, openSeq);
 					if (!state.editing) pageView.hydratePendingTextLayers();
 					if (state.editing && state.doc?.pendingSource) completeSource(tab);
 					return;
 				}
 				for (const [pageIdx, page] of [...state.pageCache]) {
-					if (!Array.isArray(page.objects) || !page.hasEditorObjects) state.pageCache.delete(pageIdx);
+					if (!Array.isArray(page.objects) || !page.hasEditorObjects || !page.hasObjectIDs) state.pageCache.delete(pageIdx);
 				}
 			}
 			if (state.renderMode !== "svg") {
@@ -6090,6 +6152,7 @@ async function toggleEditor() {
 			return;
 		}
 		if (state.renderMode === "svg" && canReusePageFlowForEdit(originalDocument, doc) && !tab.pageObjectsUnsupported) {
+			pageView.flushChunkedSVGMount(state);
 			state.doc = doc;
 			setEditorInfo(doc);
 			state.editing = true;
@@ -6106,6 +6169,7 @@ async function toggleEditor() {
 			state.styleClipboard = null;
 			state.detachedPages.clear();
 			tab.worker.configurePages?.(null);
+			pageView.cancelStalePageRenders();
 			canvasEditor.clear();
 			canvasEditor.clearPages();
 			canvasEditor.setTool("");
@@ -6125,8 +6189,17 @@ async function toggleEditor() {
 			loadEditorFonts(false, tab);
 			syncThumbnailEditingState();
 			const inPlaceOK = await mountVisibleEditObjectsInPlace(tab, openSeq);
-			if (tab.closed || openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+			if (tab.closed || tab.state !== state || state.doc !== doc) return;
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
+				if (!isForegroundDocument(tab)) tab.refreshPending = true;
+				if (keepPendingSource) completeSource(tab);
+				return;
+			}
 			if (inPlaceOK) {
+				pageView.invalidateViewportMetrics(state.pageWindow);
+				pageView.applyFit(false);
+				pageView.restoreScaleAnchor(anchor);
+				upgradeVisibleEditPagesInPlace(tab, openSeq);
 				setStatus(pageStatus(state.pageIndex, doc.pageCount));
 				scheduleBackgroundTextFont(tab);
 				loadDocumentDetails(openSeq);
@@ -9330,6 +9403,7 @@ function updateSidebarState() {
 	el.metaPanel.inert = !state.showMeta;
 	el.togglePagesButton.setAttribute("data-pressed", String(state.showPages));
 	el.toggleMetaButton.setAttribute("data-pressed", String(state.showMeta));
+	canvasEditor.invalidateRects();
 	if (openingPages) {
 		pageView.updatePageListCurrent(true);
 	} else if (closingPages) {
@@ -11288,7 +11362,7 @@ async function openDocument(options = {}) {
 	const initialDoc = options.doc || null;
 	const targetPageHint = Math.min(Math.max(options.pageIndex || 0, 0), Math.max((initialDoc?.pageCount || state.doc?.pageCount || 1) - 1, 0));
 	const cachedHintPage = state.pageCache.get(targetPageHint);
-	const fastRestore = Boolean(options.restoreTab && !options.keepPreview && options.keepCache && initialDoc && !state.wasmExited && cachedHintPage && (!state.editing || !state.editorInfo || cachedHintPage.hasEditorObjects));
+	const fastRestore = Boolean(options.restoreTab && !options.keepPreview && options.keepCache && initialDoc && !state.wasmExited && cachedHintPage && (!state.editing || !state.editorInfo || cachedHintPage.hasEditorObjects && (state.renderMode !== "svg" || cachedHintPage.hasObjectIDs)));
 	if (!fastRestore) {
 		options.keepPreview ? setBusy(true) : setBusy(true, "正在打开文档", 20, STATUS.opening);
 	}
@@ -11512,7 +11586,7 @@ async function openDocument(options = {}) {
 			const primaryPromises = [];
 			for (const index of state.pageWindow.nodes.keys()) {
 				const cachedPage = state.pageCache.get(index);
-				if (cachedPage && !cachedPage.previewOnly && (!state.editing || !state.editorInfo || cachedPage.hasEditorObjects) && (state.detachedPages.has(index) || index === pageIndex || index === pairIdx)) {
+				if (cachedPage && !cachedPage.previewOnly && (!state.editing || !state.editorInfo || cachedPage.hasEditorObjects && (state.renderMode !== "svg" || cachedPage.hasObjectIDs)) && (state.detachedPages.has(index) || index === pageIndex || index === pairIdx)) {
 					const queued = pageView.queuePagePresentation(index, cachedPage, openSeq, true);
 					if (index === pageIndex || index === pairIdx) primaryPromises.push(queued);
 				}
@@ -11588,6 +11662,8 @@ async function openDocument(options = {}) {
 		if (!options.reuseSession && !options.doc) {
 			state.ofdBytes = null;
 			state.doc = null;
+			state.versionCache = null;
+			state.documentCache = null;
 			el.pageList.replaceChildren();
 			renderSecurity();
 			updateControls();
@@ -11679,6 +11755,7 @@ function completeSource(tab, force = false) {
 			if (!result.done) continue;
 			state.sourceComplete = true;
 			if (state.doc) state.doc.pendingSource = false;
+			state.annotationSummary = null;
 			tab.sourceTask = null;
 			tab.sourceForce = false;
 			if (nativeHost && state.pendingSourceRelease) {
@@ -11696,6 +11773,9 @@ function completeSource(tab, force = false) {
 			if (isForegroundDocument(tab)) {
 				updateControls();
 				loadDocumentDetails(state.openSeq);
+				if (el.annotationsTab.getAttribute("data-selected") === "true" && !el.annotationsTab.hidden) {
+					void loadAnnotationSummary();
+				}
 			} else tab.pendingAutoFonts = true;
 			return;
 		}
@@ -11793,7 +11873,7 @@ async function loadDocumentDetails(openSeq, details) {
 			}
 		}
 	} catch (err) {
-		if (openSeq === state.openSeq) {
+		if (err?.name !== "AbortError" && openSeq === state.openSeq) {
 			Object.assign(state.doc, { detailsPending: false, detailsError: err.message });
 			renderMeta();
 			showError(err, false);
@@ -12096,6 +12176,10 @@ async function loadDocumentSettings() {
 		const needsResources = ["actions", "layers", "ColorSpace", "DrawParam"].includes(kind);
 		const needsPageSettings = kind === "templates" || kind === "layers";
 		const needsStyleResource = (kind === "ColorSpace" || kind === "DrawParam") && Boolean(settings.resource?.id);
+		if (!state.sourceComplete && needsResources) {
+			await completeSource(tab, true);
+			if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
+		}
 		const [navData, resources, pageSettings, styleResource] = await Promise.all([
 			needsNav ? callWASM("ofdgoDocumentNavigation", kind) : Promise.resolve({}),
 			needsResources ? callWASM("ofdgoDeclaredResources") : Promise.resolve([]),
@@ -13853,7 +13937,7 @@ async function resumeDocumentPanels(tab) {
 }
 
 function documentPanelScope(state) {
-	return JSON.stringify([documentContentKey(state), state.editorInfo?.revision ?? null]);
+	return JSON.stringify([documentContentKey(state), state.editorInfo?.revision ?? null, Boolean(state.sourceComplete), Boolean(state.doc?.pendingSource)]);
 }
 
 function renderResourceTabs() {
@@ -17073,7 +17157,7 @@ async function loadAnnotationSummary() {
 	const seq = state.openSeq;
 	if (state.annotationSummary?.seq === seq) { renderAnnotationSummary(true); return; }
 	cancelAnnotationSummary(tab);
-	if (!state.editing && state.doc.hasAnnotations === false) {
+	if (!state.editing && state.doc.hasAnnotations === false && (!state.sourceFormat || state.sourceComplete) && !state.doc.pendingSource) {
 		state.annotationSummary = {seq, items: [], search: [], loading: false};
 		renderAnnotationSummary(true);
 		return;
@@ -20512,7 +20596,7 @@ async function callTabWASM(tab, name, ...args) {
 		if (name === "ofdgoExportMedia") wasmRequests.get(id).mediaID = args[0];
 		if (nativeHost) {
 			if (name === "ofdgoOpenSource") args.push([]);
-		} else if (name === "ofdgoOpenSource" || state.sourceFormat && !state.editorInfo) {
+		} else if (name === "ofdgoOpenSource" || state.sourceFormat && !state.editorInfo || state.doc?.pendingSource) {
 			request.localFonts = fontManager.localEntries();
 			if (name === "ofdgoOpenSource") args.push([...request.localFonts.keys()]);
 		}

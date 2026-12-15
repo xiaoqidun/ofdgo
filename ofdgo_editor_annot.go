@@ -192,6 +192,11 @@ func (e *Editor) Annotations(index int) ([]AnnotationInfo, error) {
 	if index < 0 || index >= len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", index)
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingPageContext(context.Background(), index); err != nil {
+			return nil, err
+		}
+	}
 	if e.source == nil {
 		return nil, nil
 	}
@@ -629,6 +634,11 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 	}
 	if len(wanted) == 0 {
 		return nil
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(context.Background()); err != nil {
+			return err
+		}
 	}
 	if e.source == nil || e.source.document.Annotations == "" {
 		return fmt.Errorf("page has no annotations")

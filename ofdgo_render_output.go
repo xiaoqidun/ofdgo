@@ -1995,13 +1995,51 @@ func (r *Renderer) RenderPagesToOpenXPSContext(ctx context.Context, contents []*
 // 入参: ctx 取消Context, indices 可选页面索引
 // 返回: []RenderDocumentPage 页面描述列表, error 读取错误
 func (r *Renderer) collectExportPages(ctx context.Context, indices []int) ([]RenderDocumentPage, error) {
+	return r.collectExportPagesMode(ctx, indices, false)
+}
+
+// collectExportPagesOrdered 保留调用方指定的零基页码顺序收集多页导出页面引用与物理区域
+// 入参: ctx 取消Context, indices 可选零基页码列表，空切片导出全部页面
+// 返回: []RenderDocumentPage 页面描述列表, error 读取错误
+func (r *Renderer) collectExportPagesOrdered(ctx context.Context, indices []int) ([]RenderDocumentPage, error) {
+	return r.collectExportPagesMode(ctx, indices, true)
+}
+
+// collectExportPagesMode 按是否保持传入页序收集多页导出所需的页面引用与物理区域
+// 入参: ctx 取消Context, indices 可选零基页码列表, preserveOrder 是否保持调用方页码顺序
+// 返回: []RenderDocumentPage 页面描述列表, error 读取错误
+func (r *Renderer) collectExportPagesMode(ctx context.Context, indices []int, preserveOrder bool) ([]RenderDocumentPage, error) {
 	doc, err := r.reader.docContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
-	if err != nil {
-		return nil, err
+	if preserveOrder {
+		count := len(doc.Pages.Page)
+		if count == 0 {
+			return nil, fmt.Errorf("no pages found")
+		}
+		if len(indices) == 0 {
+			indices = make([]int, count)
+			for i := range indices {
+				indices[i] = i
+			}
+		} else {
+			seen := make(map[int]bool, len(indices))
+			for _, index := range indices {
+				if index < 0 || index >= count {
+					return nil, fmt.Errorf("page index %d out of range", index)
+				}
+				if seen[index] {
+					return nil, fmt.Errorf("duplicate page index %d", index)
+				}
+				seen[index] = true
+			}
+		}
+	} else {
+		indices, err = exportPageIndices(len(doc.Pages.Page), indices)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := r.exportProgress(0, len(indices)); err != nil {
 		return nil, err

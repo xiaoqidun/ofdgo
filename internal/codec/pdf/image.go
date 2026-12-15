@@ -33,6 +33,13 @@ import (
 // cmykStripTargetBytes 控制CMYK压缩TIFF单个Strip的目标未压缩字节数
 const cmykStripTargetBytes = 128 << 10
 
+// cmykZlibPool、cmykZlibReaderPool与emptyCMYKZlibStream分别复用CMYK TIFF zlib写入器、校验解压器及复位空流
+var (
+	cmykZlibPool        sync.Pool
+	cmykZlibReaderPool  sync.Pool
+	emptyCMYKZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+)
+
 // StencilImage 按当前填充色读取模板图像，不分配整幅彩色样本
 type StencilImage struct {
 	Source image.Image
@@ -58,13 +65,6 @@ type cmykTIFFHeaderLayout struct {
 	countsIdx       int
 	profileIdx      int
 }
-
-// cmykZlibPool、cmykZlibReaderPool与emptyCMYKZlibStream分别复用CMYK TIFF zlib写入器、校验解压器及复位空流
-var (
-	cmykZlibPool        sync.Pool
-	cmykZlibReaderPool  sync.Pool
-	emptyCMYKZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
-)
 
 // EncodeCMYKTIFF 将直接四色图像保存为无损TIFF，八位不透明图采用四通道八位压缩，不经过显示颜色转换
 // 入参: ctx 取消上下文, source PDF源图像

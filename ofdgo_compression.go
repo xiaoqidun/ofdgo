@@ -967,36 +967,19 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 	renderer.OnExportProgress = func(completed, total int) error {
 		return progress("export", completed, total)
 	}
-	if len(indexes) > 0 && !slices.IsSorted(indexes) {
-		contents := make([]*PageContent, len(indexes))
-		for i, index := range indexes {
-			page, pageErr := reader.PageContentByIndexContext(ctx, index)
-			if pageErr != nil {
-				return 0, pageErr
-			}
-			contents[i] = page
-		}
-		switch format {
-		case FormatPDF:
-			err = renderer.RenderPagesToPDFContext(ctx, contents, bw)
-		case FormatXPS:
-			err = renderer.RenderPagesToXPSContext(ctx, contents, bw)
-		case FormatOXPS:
-			err = renderer.RenderPagesToOpenXPSContext(ctx, contents, bw)
-		default:
-			return 0, fmt.Errorf("unsupported document format %q", format)
-		}
-	} else {
-		switch format {
-		case FormatPDF:
-			err = renderer.RenderToMultiPagePDFContext(ctx, bw, indexes...)
-		case FormatXPS:
-			err = renderer.RenderToMultiPageXPSContext(ctx, bw, indexes...)
-		case FormatOXPS:
-			err = renderer.RenderToMultiPageOpenXPSContext(ctx, bw, indexes...)
-		default:
-			return 0, fmt.Errorf("unsupported document format %q", format)
-		}
+	pages, err := renderer.collectExportPagesOrdered(ctx, indexes)
+	if err != nil {
+		return 0, err
+	}
+	switch format {
+	case FormatPDF:
+		err = renderer.renderPDFPagesContext(ctx, pages, bw, renderer.OnExportProgress)
+	case FormatXPS:
+		err = renderer.renderXPSPagesContext(ctx, "xps", pages, bw, renderer.OnExportProgress)
+	case FormatOXPS:
+		err = renderer.renderXPSPagesContext(ctx, "oxps", pages, bw, renderer.OnExportProgress)
+	default:
+		return 0, fmt.Errorf("unsupported document format %q", format)
 	}
 	if err == nil {
 		err = bw.Flush()

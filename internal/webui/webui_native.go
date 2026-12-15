@@ -1853,6 +1853,7 @@ func (e *NativeEngine) init() {
 		e.imageURLPrefix = e.ImageURLPrefix
 		e.knownResource = e.KnownResource
 		e.readOnlyResources = e.ReadOnlyResources
+		e.editorLock = &e.editorReadMu
 		e.forkLock = &e.forkMu
 		e.configMu.Lock()
 		e.fontDirs = slices.Clone(e.detachedFontDirs)
@@ -2538,6 +2539,14 @@ func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pendin
 			return context.Canceled
 		}
 		pending.pairMu.Lock()
+		if pending.finished.Load() {
+			pending.pairMu.Unlock()
+			return nil
+		}
+		if pending.closed.Load() {
+			pending.pairMu.Unlock()
+			return context.Canceled
+		}
 		if pending.pairs == nil {
 			pending.pairs = make(map[int]*sourcePairFlight)
 		}
@@ -2550,15 +2559,23 @@ func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pendin
 			pending.pairs[pairKey] = flight
 			started = true
 			go func(f *sourcePairFlight, fCtx context.Context, pIndex int) {
-				err := e.prepareSourcePageNative(fCtx, pending, target, pIndex, emit)
-				f.err = err
-				pending.pairMu.Lock()
-				if pending.pairs[pairKey] == f {
-					delete(pending.pairs, pairKey)
-				}
-				pending.pairMu.Unlock()
-				f.cancel()
-				close(f.done)
+				defer func() {
+					if failure := recover(); failure != nil {
+						if err, ok := failure.(error); ok {
+							f.err = err
+						} else {
+							f.err = fmt.Errorf("%v", failure)
+						}
+					}
+					pending.pairMu.Lock()
+					if pending.pairs[pairKey] == f {
+						delete(pending.pairs, pairKey)
+					}
+					pending.pairMu.Unlock()
+					f.cancel()
+					close(f.done)
+				}()
+				f.err = e.prepareSourcePageNative(fCtx, pending, target, pIndex, emit)
 			}(flight, flightCtx, pageIndex)
 		} else {
 			flight.waiters.Add(1)
@@ -2576,7 +2593,9 @@ func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pendin
 			if pending.finished.Load() {
 				return nil
 			}
-			e.stateMu.RLock()
+			if err := e.acquireStateRLock(ctx); err != nil {
+				return err
+			}
 			synced := e.source != pending || e.currentSession == nil || pending.importer == nil || pending.importer.PageSynced(e.currentSession.Reader, pageIndex)
 			e.stateMu.RUnlock()
 			if synced {
@@ -2820,6 +2839,28 @@ func (e *NativeEngine) estimateRenderQuota(args []any, preview bool) int64 {
 	return max(int64(renderQuotaRasterMin), min(int64(renderQuotaRasterMax), estimated))
 }
 
+// editorHasPending 在编辑器只读锁保护下判断编辑器是否仍有待物化导入页面
+// 入参: editor 目标编辑器
+// 返回: bool 是否仍有待物化导入源
+func (e *NativeEngine) editorHasPending(editor *ofdgo.Editor) bool {
+	if editor == nil {
+		return false
+	}
+	e.editorReadMu.Lock()
+	pending := editor.HasPendingSource()
+	e.editorReadMu.Unlock()
+	return pending
+}
+
+// syncEditorPreviewPage 在已登记前置读任务护栏保护下执行主会话单页增量同步，并保证退出时注销任务
+// 入参: ctx 取消Context, sess 主会话, editor 目标编辑器, pageIndex 零基页面索引, taskID 已登记的只读任务编号
+// 返回: error 同步或取消错误
+func (e *NativeEngine) syncEditorPreviewPage(ctx context.Context, sess *session, editor *ofdgo.Editor, pageIndex int, taskID uint64) error {
+	defer e.endReadTask(taskID, sess, nil, false)
+	op := &businessEngine{currentSession: sess, currentEditor: editor, ctx: ctx, editorLock: &e.editorReadMu, forkLock: &e.forkMu}
+	return op.ensureEditorPreviewPage(ctx, pageIndex)
+}
+
 // ensurePageSyncedBeforeSlot 在不占用渲染或文字槽位的前提下完成渐进导入页对转换同步及懒编辑页物化
 // 入参: ctx 取消Context, pageIndex 零基页面索引, emit 进度回调
 // 返回: error 转换、同步或取消错误
@@ -2854,19 +2895,21 @@ func (e *NativeEngine) ensurePageSyncedBeforeSlot(ctx context.Context, pageIndex
 				}
 				continue
 			}
-		} else if e.currentEditor != nil && e.currentEditor.HasPendingSource() {
+		} else if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
 			sess := e.currentSession
 			editor := e.currentEditor
 			sess.editorSyncedMu.Lock()
 			synced := sess.editorSyncedPages != nil && sess.editorSyncedPages[pageIndex]
 			sess.editorSyncedMu.Unlock()
-			e.stateMu.RUnlock()
 			if !synced {
-				op := &businessEngine{currentSession: sess, currentEditor: editor, ctx: ctx, editorLock: &e.editorReadMu, forkLock: &e.forkMu}
-				if err := op.ensureEditorPreviewPage(ctx, pageIndex); err != nil {
+				taskID := e.beginReadTask(ctx)
+				e.stateMu.RUnlock()
+				if err := e.syncEditorPreviewPage(ctx, sess, editor, pageIndex, taskID); err != nil {
 					return err
 				}
+				return nil
 			}
+			e.stateMu.RUnlock()
 			return nil
 		}
 		e.stateMu.RUnlock()
@@ -2961,20 +3004,20 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 				}
 				continue
 			}
-		} else if e.currentEditor != nil && e.currentEditor.HasPendingSource() {
+		} else if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
 			sess := e.currentSession
 			ed := e.currentEditor
 			sess.editorSyncedMu.Lock()
 			synced := sess.editorSyncedPages != nil && sess.editorSyncedPages[pageIndex]
 			sess.editorSyncedMu.Unlock()
 			if !synced {
+				syncTaskID := e.beginReadTask(ctx)
 				e.stateMu.RUnlock()
 				releaseBudget()
 				releaseBudget = nil
 				releaseSlot()
 				releaseSlot = nil
-				op := &businessEngine{currentSession: sess, currentEditor: ed, ctx: ctx, editorLock: &e.editorReadMu, forkLock: &e.forkMu}
-				if err := op.ensureEditorPreviewPage(ctx, pageIndex); err != nil {
+				if err := e.syncEditorPreviewPage(ctx, sess, ed, pageIndex, syncTaskID); err != nil {
 					return nativeFailure(err)
 				}
 				continue
@@ -3160,6 +3203,22 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 				}
 				continue
 			}
+		} else if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
+			sess := e.currentSession
+			ed := e.currentEditor
+			sess.editorSyncedMu.Lock()
+			synced := sess.editorSyncedPages != nil && sess.editorSyncedPages[pageIndex]
+			sess.editorSyncedMu.Unlock()
+			if !synced {
+				syncTaskID := e.beginReadTask(ctx)
+				e.stateMu.RUnlock()
+				<-e.pageTextSlots
+				slotHeld = false
+				if err := e.syncEditorPreviewPage(ctx, sess, ed, pageIndex, syncTaskID); err != nil {
+					return nativeFailure(err)
+				}
+				continue
+			}
 		}
 		current = e.currentSession
 		syncGen = current.sourceSyncGen.Load()
@@ -3208,36 +3267,61 @@ func (e *NativeEngine) runConcurrentEditorQuery(ctx context.Context, name string
 	for i, arg := range args {
 		values[i] = platformValueOf(arg)
 	}
-	if len(values) > 0 && values[0].Type() == platformTypeNumber {
-		if err := e.ensurePageSyncedBeforeSlot(ctx, values[0].Int(), nil); err != nil {
+	hasPageIndex := len(values) > 0 && values[0].Type() == platformTypeNumber
+	pageIndex := 0
+	if hasPageIndex {
+		pageIndex = values[0].Int()
+		if err := e.ensurePageSyncedBeforeSlot(ctx, pageIndex, nil); err != nil {
 			return nativeFailure(err)
 		}
 	}
-	if err := e.acquireStateRLock(ctx); err != nil {
-		return nativeFailure(err)
-	}
-	if err := ctx.Err(); err != nil {
+	var current, reused *session
+	var editor *ofdgo.Editor
+	var syncGen uint64
+	var taskID uint64
+	for {
+		if err := e.acquireStateRLock(ctx); err != nil {
+			return nativeFailure(err)
+		}
+		if err := ctx.Err(); err != nil {
+			e.stateMu.RUnlock()
+			return nativeFailure(err)
+		}
+		if e.closedFlag.Load() {
+			e.stateMu.RUnlock()
+			return nativeFailure(fmt.Errorf("native engine is closed"))
+		}
+		if e.currentSession == nil {
+			e.stateMu.RUnlock()
+			return nativeFailure(fmt.Errorf("ofd document is not opened"))
+		}
+		if e.currentEditor == nil {
+			e.stateMu.RUnlock()
+			return nativeFailure(fmt.Errorf("no document is being edited"))
+		}
+		if hasPageIndex && e.editorHasPending(e.currentEditor) {
+			sess := e.currentSession
+			ed := e.currentEditor
+			sess.editorSyncedMu.Lock()
+			synced := sess.editorSyncedPages != nil && sess.editorSyncedPages[pageIndex]
+			sess.editorSyncedMu.Unlock()
+			if !synced {
+				syncTaskID := e.beginReadTask(ctx)
+				e.stateMu.RUnlock()
+				if err := e.syncEditorPreviewPage(ctx, sess, ed, pageIndex, syncTaskID); err != nil {
+					return nativeFailure(err)
+				}
+				continue
+			}
+		}
+		current = e.currentSession
+		editor = e.currentEditor
+		syncGen = current.sourceSyncGen.Load()
+		reused = e.popIdleWorker(current)
+		taskID = e.beginReadTask(ctx)
 		e.stateMu.RUnlock()
-		return nativeFailure(err)
+		break
 	}
-	if e.closedFlag.Load() {
-		e.stateMu.RUnlock()
-		return nativeFailure(fmt.Errorf("native engine is closed"))
-	}
-	if e.currentSession == nil {
-		e.stateMu.RUnlock()
-		return nativeFailure(fmt.Errorf("ofd document is not opened"))
-	}
-	if e.currentEditor == nil {
-		e.stateMu.RUnlock()
-		return nativeFailure(fmt.Errorf("no document is being edited"))
-	}
-	current := e.currentSession
-	editor := e.currentEditor
-	syncGen := current.sourceSyncGen.Load()
-	reused := e.popIdleWorker(current)
-	taskID := e.beginReadTask(ctx)
-	e.stateMu.RUnlock()
 	var worker *session
 	retain := false
 	workerCtx, workerCancel := context.WithCancel(ctx)
@@ -3255,7 +3339,6 @@ func (e *NativeEngine) runConcurrentEditorQuery(ctx context.Context, name string
 		currentEditor:  editor,
 		ctx:            workerCtx,
 		editorLock:     &e.editorReadMu,
-		forkLock:       &e.forkMu,
 	}
 	var data any
 	if name == "ofdgoPageObjects" {
@@ -3298,7 +3381,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		return nativeFailure(fmt.Errorf("ofd document is not opened"))
 	}
 	pending := e.source
-	editorHasPending := pending == nil && e.currentEditor != nil && e.currentEditor.HasPendingSource()
+	editorHasPending := pending == nil && e.currentEditor != nil && e.editorHasPending(e.currentEditor)
 	e.stateMu.RUnlock()
 	if editorHasPending {
 		if e.activeRenders.Load() > 0 {
@@ -3313,39 +3396,72 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		if e.closedFlag.Load() || e.currentSession == nil {
 			return nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
-		if e.currentEditor != nil && e.currentEditor.HasPendingSource() {
+		if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
 			deadline := time.Now().Add(24 * time.Millisecond)
-			for e.currentEditor.HasPendingSource() {
+			hasPending := true
+			for {
 				if e.activeRenders.Load() > 0 {
 					return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 				}
-				var done bool
-				var stepErr error
 				e.editorReadMu.Lock()
-				done, stepErr = e.currentEditor.StepPendingSource(ctx)
+				if e.currentEditor == nil || !e.currentEditor.HasPendingSource() {
+					e.editorReadMu.Unlock()
+					hasPending = false
+					break
+				}
+				done, stepErr := e.currentEditor.StepPendingSource(ctx)
+				if stepErr == nil && !done {
+					hasPending = e.currentEditor.HasPendingSource()
+				} else {
+					hasPending = false
+				}
 				e.editorReadMu.Unlock()
 				if stepErr != nil {
 					return nativeFailure(stepErr)
 				}
-				if done || !e.currentEditor.HasPendingSource() {
+				if done || !hasPending {
 					break
 				}
 				if time.Now().After(deadline) {
 					return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 				}
 			}
-			if e.currentEditor.HasPendingSource() {
+			if hasPending {
 				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 			}
+			mutating := false
+			defer func() {
+				if mutating {
+					e.syncSessionState()
+					e.leaveMutation()
+				}
+			}()
 			if err := e.enterMutation(ctx, false); err != nil {
 				return nativeFailure(err)
 			}
-			syncErr := e.syncCompletedEditorSource(ctx)
+			mutating = true
+			if !e.syncCompletedEditorSourceFast(ctx) {
+				e.syncSessionState()
+				e.leaveMutation()
+				mutating = false
+				if err := e.enterMutation(ctx, true); err != nil {
+					return nativeFailure(err)
+				}
+				mutating = true
+				if e.closedFlag.Load() || e.currentSession == nil || e.currentEditor == nil {
+					return nativeFailure(context.Canceled)
+				}
+				prevSession := e.currentSession
+				if syncErr := e.syncCompletedEditorSourceReplace(ctx); syncErr != nil {
+					return nativeFailure(syncErr)
+				}
+				if e.currentSession != prevSession {
+					e.clearRenderIdle()
+				}
+			}
 			e.syncSessionState()
 			e.leaveMutation()
-			if syncErr != nil {
-				return nativeFailure(syncErr)
-			}
+			mutating = false
 		}
 		summary, warnings, sumErr := e.summaryWithContext(ctx)
 		if sumErr != nil {
@@ -3441,21 +3557,22 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		pending.progress = platformValueOf(call.progress("conversion", "", true))
 		pending.font = platformValueOf(nativeCallback(call.font))
 		cancelSource := e.bindSourceContext(pending, bgCtx)
+		defer func() {
+			cancelSource()
+			pending.clearBgCancel(bgSeq)
+			e.ctxMu.Lock()
+			if e.sourceCtx == bgCtx {
+				e.sourceCtx = nil
+			}
+			e.ctxMu.Unlock()
+			bgCancel()
+		}()
 		err := step(bgCtx)
-		cancelSource()
-		pending.clearBgCancel(bgSeq)
-		e.ctxMu.Lock()
-		if e.sourceCtx == bgCtx {
-			e.sourceCtx = nil
-		}
-		e.ctxMu.Unlock()
-		bgCanceled := bgCtx.Err() != nil
-		bgCancel()
 		if err != nil {
 			if pending.importer.NeedsReset() {
 				pending.retry.Store(true)
 			}
-			if ctx.Err() == nil && (bgCanceled || errors.Is(err, context.Canceled)) && (pending.foregroundWaiters.Load() > 0 || pending.closed.Load()) {
+			if ctx.Err() == nil && (pending.preempted.Load() || pending.closed.Load()) && (bgCtx.Err() != nil || errors.Is(err, context.Canceled)) {
 				return true, nil
 			}
 			return false, err
@@ -3715,22 +3832,17 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 		break
 	}
 	if scanFonts {
-		e.renderMu.Lock()
+		sess.fontScanStateMu.Lock()
 		fontsRead := sess.fontsRead
 		cachedFonts := sess.fontInfos
+		if sess.fontScanMu == nil {
+			sess.fontScanMu = &sync.Mutex{}
+		}
 		fontScanMu := sess.fontScanMu
-		e.renderMu.Unlock()
+		sess.fontScanStateMu.Unlock()
 		if fontsRead {
 			e.stateMu.RUnlock()
 			return map[string]any{"ok": true, "data": map[string]any{"fonts": nativeEncodeValue(cachedFonts, direct), "fontCount": len(cachedFonts), "detailsPending": false}}
-		}
-		if fontScanMu == nil {
-			e.renderMu.Lock()
-			if sess.fontScanMu == nil {
-				sess.fontScanMu = &sync.Mutex{}
-			}
-			fontScanMu = sess.fontScanMu
-			e.renderMu.Unlock()
 		}
 		syncGen := sess.sourceSyncGen.Load()
 		taskID, bgErr := e.beginBgTask(ctx, sess)
@@ -3752,16 +3864,16 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 				fontScanMu.Unlock()
 			}
 		}()
-		e.renderMu.Lock()
+		sess.fontScanStateMu.Lock()
 		if sess.fontsRead {
 			cached := sess.fontInfos
-			e.renderMu.Unlock()
+			sess.fontScanStateMu.Unlock()
 			return map[string]any{"ok": true, "data": map[string]any{"fonts": nativeEncodeValue(cached, direct), "fontCount": len(cached), "detailsPending": false}}
 		}
 		fontWorker := sess.fontScanWorker
 		baseScan := sess.fontScan
 		scanGen := sess.fontScanGen
-		e.renderMu.Unlock()
+		sess.fontScanStateMu.Unlock()
 		if fontWorker == nil {
 			worker, err := e.prepareWorker(ctx, sess, nil, syncGen)
 			if err != nil {
@@ -3771,12 +3883,17 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 				worker.fontScan, _ = baseScan.Refresh(worker.Renderer, nil)
 			}
 			var closeWorker *session
-			e.renderMu.Lock()
+			sess.fontScanStateMu.Lock()
 			if sess.fontsRead {
 				cached := sess.fontInfos
-				e.renderMu.Unlock()
+				sess.fontScanStateMu.Unlock()
 				_ = worker.close()
 				return map[string]any{"ok": true, "data": map[string]any{"fonts": nativeEncodeValue(cached, direct), "fontCount": len(cached), "detailsPending": false}}
+			}
+			if sess.fontScanGen != scanGen {
+				sess.fontScanStateMu.Unlock()
+				_ = worker.close()
+				return map[string]any{"ok": true, "data": map[string]any{"detailsPending": true}}
 			}
 			if sess.fontScanWorker == nil {
 				sess.fontScanWorker = worker
@@ -3785,7 +3902,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 				fontWorker = sess.fontScanWorker
 				closeWorker = worker
 			}
-			e.renderMu.Unlock()
+			sess.fontScanStateMu.Unlock()
 			if closeWorker != nil {
 				_ = closeWorker.close()
 			}
@@ -3795,23 +3912,49 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 		}
 		workerCtx, workerCancel := context.WithCancel(ctx)
 		fontWorker.ctx = workerCtx
-		scanErr := fontWorker.scanFontInfoAll(workerCtx)
-		fontWorker.ctx = nil
-		workerCancel()
+		scanErr := func() error {
+			defer func() {
+				fontWorker.ctx = nil
+				workerCancel()
+			}()
+			return fontWorker.scanFontInfoAll(workerCtx)
+		}()
 		if scanErr != nil {
+			sess.fontScanStateMu.Lock()
+			keepWorker := sess.fontScanGen == scanGen && sess.fontScanWorker == fontWorker
+			if !keepWorker && sess.fontScanWorker == fontWorker {
+				sess.fontScanWorker = nil
+			}
+			sess.fontScanStateMu.Unlock()
+			if !keepWorker {
+				_ = fontWorker.close()
+			}
 			return nativeFailure(scanErr)
 		}
 		if err := ctx.Err(); err != nil {
+			sess.fontScanStateMu.Lock()
+			keepWorker := sess.fontScanGen == scanGen && sess.fontScanWorker == fontWorker
+			if !keepWorker && sess.fontScanWorker == fontWorker {
+				sess.fontScanWorker = nil
+			}
+			sess.fontScanStateMu.Unlock()
+			if !keepWorker {
+				_ = fontWorker.close()
+			}
 			return nativeFailure(err)
 		}
-		e.renderMu.Lock()
-		sess.fontInfos = fontWorker.fontInfos
-		sess.fontsRead = true
-		fonts := sess.fontInfos
+		sess.fontScanStateMu.Lock()
+		stale := sess.fontScanGen != scanGen
+		var fonts []ofdgo.FontInfo
+		if !stale {
+			sess.fontInfos = fontWorker.fontInfos
+			sess.fontsRead = true
+			fonts = sess.fontInfos
+		}
 		if sess.fontScanWorker == fontWorker {
 			sess.fontScanWorker = nil
 		}
-		e.renderMu.Unlock()
+		sess.fontScanStateMu.Unlock()
 		ownedWorker := fontWorker
 		defer func() {
 			if ownedWorker != nil {
@@ -3822,19 +3965,28 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 		scanLocked = false
 		e.endBgTask(taskID, sess, nil, false, true)
 		taskActive = false
+		if stale {
+			_ = ownedWorker.close()
+			ownedWorker = nil
+			return map[string]any{"ok": true, "data": map[string]any{"detailsPending": true}}
+		}
 		if ownedWorker.fontScan != nil {
 			if err := e.acquireStateRLock(ctx); err == nil {
-				if !e.closedFlag.Load() && e.currentSession == sess {
-					fontScanMu.Lock()
-					if sess.fontsRead && sess.fontScanGen == scanGen {
+				if !e.closedFlag.Load() && e.currentSession == sess && fontScanMu.TryLock() {
+					sess.fontScanStateMu.Lock()
+					valid := sess.fontsRead && sess.fontScanGen == scanGen
+					sess.fontScanStateMu.Unlock()
+					if valid {
 						e.forkMu.Lock()
 						handoffScan, _ := ownedWorker.fontScan.Refresh(sess.Renderer, nil)
 						e.forkMu.Unlock()
 						if handoffScan != nil {
-							e.renderMu.Lock()
-							sess.fontScan = handoffScan
-							sess.fontAnnotations = sess.Renderer.RenderAnnotations()
-							e.renderMu.Unlock()
+							sess.fontScanStateMu.Lock()
+							if sess.fontsRead && sess.fontScanGen == scanGen {
+								sess.fontScan = handoffScan
+								sess.fontAnnotations = sess.Renderer.RenderAnnotations()
+							}
+							sess.fontScanStateMu.Unlock()
 						}
 					}
 					fontScanMu.Unlock()
@@ -4118,9 +4270,9 @@ func (e *NativeEngine) tryDispatchMatchFontFiles(ctx context.Context, args []any
 	current := e.currentSession
 	syncGen := current.sourceSyncGen.Load()
 	reused := e.popIdleWorker(current)
-	e.renderMu.Lock()
+	current.fontScanStateMu.Lock()
 	fontInfos := slices.Clone(current.fontInfos)
-	e.renderMu.Unlock()
+	current.fontScanStateMu.Unlock()
 	taskID, bgErr := e.beginBgTask(ctx, current)
 	if bgErr != nil {
 		e.stateMu.RUnlock()
@@ -4600,11 +4752,7 @@ func (e *NativeEngine) prepareRender(operation *businessEngine, index int) error
 func (e *NativeEngine) renderObjectsLite(operation *businessEngine, editor *ofdgo.Editor, index int) ([]any, error) {
 	operation.currentEditor = editor
 	operation.editorLock = &e.editorReadMu
-	operation.forkLock = &e.forkMu
-	defer func() {
-		operation.editorLock = nil
-		operation.forkLock = nil
-	}()
+	defer func() { operation.editorLock = nil }()
 	return operation.editorObjectsLite(index)
 }
 

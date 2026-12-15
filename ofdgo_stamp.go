@@ -31,6 +31,12 @@ import (
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
+// defaultWhiteBgTable与defaultWhiteBgChan为默认阈值225预建精确去白底查找表
+var (
+	defaultWhiteBgTable [256]whiteBgEntry
+	defaultWhiteBgChan  [65][256]uint8
+)
+
 // VisualSealOptions 描述纯Go高清透明可视印章生成参数
 type VisualSealOptions struct {
 	Style    string  `json:"style"`
@@ -53,12 +59,6 @@ type whiteBgEntry struct {
 	alpha255 uint8
 	kind     uint8
 }
-
-// defaultWhiteBgTable与defaultWhiteBgChan为默认阈值225预建精确去白底查找表
-var (
-	defaultWhiteBgTable [256]whiteBgEntry
-	defaultWhiteBgChan  [65][256]uint8
-)
 
 // init 预计算默认阈值225的去白底平滑过渡与通道反混合表
 func init() {

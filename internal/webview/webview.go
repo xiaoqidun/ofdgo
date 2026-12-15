@@ -73,6 +73,7 @@ const (
 	fontIndexCacheVersion       = 1
 	fastResourceMaxBytes        = 16 << 20
 	maxPooledNoEscapeJSONBuffer = 4 << 20
+	earlyCancelTombstoneLimit   = 256
 )
 
 // nativeStaticMetaCache 按文件名缓存嵌入静态资产的只读字节、强ETag与Content-Type，emptyResourceBytes用于零分配空内存响应，noEscapeJSONPool复用无HTML转义编码缓冲
@@ -92,54 +93,63 @@ var (
 
 // host 连接桌面系统能力和共用文档业务
 type host struct {
-	configMu           sync.Mutex
-	themeMu            sync.Mutex
-	config             applicationConfig
-	configPath         string
-	themeDark          bool
-	systemDark         bool
-	systemDarkReady    bool
-	printerOpMu        sync.Mutex
-	printerMu          sync.Mutex
-	printerServer      *printer.Server
-	printerError       string
-	printerClosed      bool
-	printerDialogMu    sync.Mutex
-	printerDialogSem   chan struct{}
-	mu                 sync.Mutex
-	window             *guigo.Window
-	windowReady        chan struct{}
-	files              *fileStore
-	tokenMu            sync.Mutex
-	docResources       *docResourceStore
-	svgStreams         *svgStreamStore
-	engines            map[string]*webui.NativeEngine
-	engineGates        map[string]*engineDocGate
-	engineStops        map[string]func() bool
-	closingEngines     map[string]*engineClose
-	conversionPool     *ofdgo.ConversionPool
-	runtime            *ofdgo.Runtime
-	cancels            map[string]context.CancelFunc
-	batchResults       map[string]batchPendingResult
-	batchOutputs       map[string]batchOutput
-	fontInitOnce       sync.Once
-	fontReady          chan struct{}
-	fontCtx            context.Context
-	fontCancel         context.CancelFunc
-	fonts              []map[string]any
-	fontFiles          map[string]string
-	fontCache          fontDataCache
-	fontFlightMu       sync.Mutex
-	fontFlights        map[string]*fontFlight
-	pendingPaths       []string
-	launchEmitMu       sync.Mutex
-	launchMu           sync.Mutex
-	launchActivate     bool
-	launchClosed       bool
-	launchPending      int
-	frontendReady      bool
-	closeAllowed       bool
-	closingRequestedAt time.Time
+	configMu            sync.Mutex
+	themeMu             sync.Mutex
+	config              applicationConfig
+	configPath          string
+	themeDark           bool
+	systemDark          bool
+	systemDarkReady     bool
+	printerOpMu         sync.Mutex
+	printerMu           sync.Mutex
+	printerServer       *printer.Server
+	printerError        string
+	printerClosed       bool
+	printerDialogMu     sync.Mutex
+	printerDialogSem    chan struct{}
+	mu                  sync.Mutex
+	window              *guigo.Window
+	windowReady         chan struct{}
+	files               *fileStore
+	tokenMu             sync.Mutex
+	docResources        *docResourceStore
+	svgStreams          *svgStreamStore
+	engines             map[string]*webui.NativeEngine
+	engineGates         map[string]*engineDocGate
+	engineStops         map[string]func() bool
+	closingEngines      map[string]*engineClose
+	conversionPool      *ofdgo.ConversionPool
+	runtime             *ofdgo.Runtime
+	cancels             map[string]context.CancelFunc
+	cancelTombstones    map[string]int
+	cancelTombstoneRing []string
+	cancelTombstoneNext int
+	batchResults        map[string]batchPendingResult
+	batchOutputs        map[string]batchOutput
+	uiNotifyMu          sync.Mutex
+	uiNotifyRunning     bool
+	uiTitlePending      bool
+	uiTitleValue        string
+	uiDragPending       bool
+	uiDragRegions       []guigo.Rect
+	fontInitOnce        sync.Once
+	fontReady           chan struct{}
+	fontCtx             context.Context
+	fontCancel          context.CancelFunc
+	fonts               []map[string]any
+	fontFiles           map[string]string
+	fontCache           fontDataCache
+	fontFlightMu        sync.Mutex
+	fontFlights         map[string]*fontFlight
+	pendingPaths        []string
+	launchEmitMu        sync.Mutex
+	launchMu            sync.Mutex
+	launchActivate      bool
+	launchClosed        bool
+	launchPending       int
+	frontendReady       bool
+	closeAllowed        bool
+	closingRequestedAt  time.Time
 	testHooks
 }
 
@@ -149,6 +159,8 @@ type testHooks struct {
 	emitFn              func(string, any) error
 	waitPrintFn         func(context.Context) error
 	setTitleBarColorsFn func(guigo.TitleBarColors) error
+	setTitleFn          func(string) error
+	setDragRegionsFn    func([]guigo.Rect) error
 	startPrinterFn      func(context.Context, string) (*printer.Server, error)
 	onProcessFailed     func(error)
 	fontReader          func(string) ([]byte, error)
@@ -1103,6 +1115,14 @@ func handleID(value any) string {
 // 入参: args 对话框参数
 // 返回: []guigo.FileFilter 文件类型列表
 func dialogFilters(args map[string]any) []guigo.FileFilter {
+	filters, _ := dialogFiltersWithMap(args)
+	return filters
+}
+
+// dialogFiltersWithMap 将共用界面的文件类型映射到系统对话框并记录每项对应的原始types下标
+// 入参: args 对话框参数
+// 返回: []guigo.FileFilter 文件类型列表, []int 各过滤项对应的原始types下标，非types来源为-1
+func dialogFiltersWithMap(args map[string]any) ([]guigo.FileFilter, []int) {
 	patterns := func(values []string) string {
 		var result []string
 		seen := make(map[string]bool)
@@ -1117,6 +1137,7 @@ func dialogFilters(args map[string]any) []guigo.FileFilter {
 		return strings.Join(result, ";")
 	}
 	var filters []guigo.FileFilter
+	var indexMap []int
 	if accept, ok := args["accept"].(string); ok {
 		var extensions []string
 		for _, value := range strings.Split(accept, ",") {
@@ -1140,10 +1161,11 @@ func dialogFilters(args map[string]any) []guigo.FileFilter {
 		}
 		if pattern := patterns(extensions); pattern != "" {
 			filters = append(filters, guigo.FileFilter{Name: "支持的文件", Pattern: pattern})
+			indexMap = append(indexMap, -1)
 		}
 	}
 	types, _ := args["types"].([]any)
-	for _, item := range types {
+	for typeIndex, item := range types {
 		value, _ := item.(map[string]any)
 		accept, _ := value["accept"].(map[string]any)
 		var extensions []string
@@ -1167,9 +1189,38 @@ func dialogFilters(args map[string]any) []guigo.FileFilter {
 				name = pattern
 			}
 			filters = append(filters, guigo.FileFilter{Name: name, Pattern: pattern})
+			indexMap = append(indexMap, typeIndex)
 		}
 	}
-	return append(filters, guigo.FileFilter{Name: "所有文件", Pattern: "*.*"})
+	filters = append(filters, guigo.FileFilter{Name: "所有文件", Pattern: "*.*"})
+	indexMap = append(indexMap, -1)
+	return filters, indexMap
+}
+
+// parseDragRegions 校验并解析前端传入的标题栏拖动区域列表
+// 入参: args 参数映射
+// 返回: []guigo.Rect 合法拖动区域列表, error 参数校验错误
+func parseDragRegions(args map[string]any) ([]guigo.Rect, error) {
+	values, ok := args["regions"].([]any)
+	if !ok || len(values) > 256 {
+		return nil, fmt.Errorf("拖动区域无效")
+	}
+	regions := make([]guigo.Rect, 0, len(values))
+	for _, value := range values {
+		item, ok := value.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("拖动区域无效")
+		}
+		x, xOK := item["x"].(float64)
+		y, yOK := item["y"].(float64)
+		width, widthOK := item["width"].(float64)
+		height, heightOK := item["height"].(float64)
+		if !xOK || !yOK || !widthOK || !heightOK || math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) || math.IsNaN(width) || math.IsInf(width, 0) || math.IsNaN(height) || math.IsInf(height, 0) || width < 0 || height < 0 {
+			return nil, fmt.Errorf("拖动区域无效")
+		}
+		regions = append(regions, guigo.Rect{X: x, Y: y, Width: width, Height: height})
+	}
+	return regions, nil
 }
 
 // dialogError 将用户取消与业务错误区分
@@ -1388,7 +1439,7 @@ func putNoEscapeJSONBuffer(jb *noEscapeJSONBuffer) {
 	}
 }
 
-// marshalNoEscape 以不转义HTML字符的方式将值序列化为紧凑JSON字节切片
+// marshalNoEscape 以不转义HTML字符的方式将值序列化为紧凑JSON字节切片，遇非有限浮点自动规整后重试
 // 入参: value 待编码值
 // 返回: []byte JSON字节切片, error 编码错误
 func marshalNoEscape(value any) ([]byte, error) {
@@ -1396,7 +1447,12 @@ func marshalNoEscape(value any) ([]byte, error) {
 	defer putNoEscapeJSONBuffer(jb)
 	jb.buf.Reset()
 	if err := jb.enc.Encode(value); err != nil {
-		return nil, err
+		jb.buf.Reset()
+		jb.enc = json.NewEncoder(&jb.buf)
+		jb.enc.SetEscapeHTML(false)
+		if retryErr := jb.enc.Encode(webui.SanitizeJSONFloats(value)); retryErr != nil {
+			return nil, retryErr
+		}
 	}
 	raw := jb.buf.Bytes()
 	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
@@ -1407,31 +1463,7 @@ func marshalNoEscape(value any) ([]byte, error) {
 	return out, nil
 }
 
-// marshalNoEscapeFrame 以关闭HTML转义方式编码元数据并拼装4字节小端长度前缀加尾部原始字节的二进制帧
-// 入参: meta 元数据值, tail 尾部原始字节切片
-// 返回: []byte 完整二进制帧, error 编码错误
-func marshalNoEscapeFrame(meta any, tail []byte) ([]byte, error) {
-	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
-	defer putNoEscapeJSONBuffer(jb)
-	jb.buf.Reset()
-	if err := jb.enc.Encode(meta); err != nil {
-		return nil, err
-	}
-	raw := jb.buf.Bytes()
-	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
-		raw = raw[:len(raw)-1]
-	}
-	if len(raw) > math.MaxUint32 {
-		return nil, fmt.Errorf("元数据体积超出帧上限")
-	}
-	frame := make([]byte, 4+len(raw)+len(tail))
-	binary.LittleEndian.PutUint32(frame[:4], uint32(len(raw)))
-	copy(frame[4:], raw)
-	copy(frame[4+len(raw):], tail)
-	return frame, nil
-}
-
-// marshalNoEscapeFrameParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与尾部原始字节
+// marshalNoEscapeFrameParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与尾部原始字节，遇非有限浮点自动规整后重试
 // 入参: meta 元数据值, tail 尾部原始字节切片
 // 返回: [][]byte 多段帧切片, func() 写完后归还缓冲池的释放回调, error 编码错误
 func marshalNoEscapeFrameParts(meta any, tail []byte) ([][]byte, func(), error) {
@@ -1439,8 +1471,14 @@ func marshalNoEscapeFrameParts(meta any, tail []byte) ([][]byte, func(), error) 
 	jb.buf.Reset()
 	jb.buf.Write([]byte{0, 0, 0, 0})
 	if err := jb.enc.Encode(meta); err != nil {
-		putNoEscapeJSONBuffer(jb)
-		return nil, nil, err
+		jb.buf.Reset()
+		jb.buf.Write([]byte{0, 0, 0, 0})
+		jb.enc = json.NewEncoder(&jb.buf)
+		jb.enc.SetEscapeHTML(false)
+		if retryErr := jb.enc.Encode(webui.SanitizeJSONFloats(meta)); retryErr != nil {
+			putNoEscapeJSONBuffer(jb)
+			return nil, nil, retryErr
+		}
 	}
 	raw := jb.buf.Bytes()
 	if len(raw) > 4 && raw[len(raw)-1] == '\n' {
@@ -3151,6 +3189,9 @@ func (h *host) handleProcessFailed(err error) {
 	for _, cancel := range h.cancels {
 		cancel()
 	}
+	h.cancelTombstones = nil
+	h.cancelTombstoneRing = nil
+	h.cancelTombstoneNext = 0
 	h.mu.Unlock()
 	h.launchMu.Unlock()
 	if h.configPath != "" {
@@ -3863,13 +3904,193 @@ func (h *host) flushLaunch() error {
 	}
 }
 
-// notify 处理前端通过window.guigo.notify发出的单向无回包宿主通知
+// recordEarlyCancelLocked 在持有h.mu时向固定容量环形墓碑表登记先于业务请求到达的取消键
+// 入参: key 引擎调用复合键
+func (h *host) recordEarlyCancelLocked(key string) {
+	if key == "" {
+		return
+	}
+	if h.cancelTombstones == nil {
+		h.cancelTombstones = make(map[string]int, earlyCancelTombstoneLimit)
+	}
+	if _, exists := h.cancelTombstones[key]; exists {
+		return
+	}
+	var slot int
+	if len(h.cancelTombstoneRing) < earlyCancelTombstoneLimit {
+		slot = len(h.cancelTombstoneRing)
+		h.cancelTombstoneRing = append(h.cancelTombstoneRing, key)
+	} else {
+		slot = h.cancelTombstoneNext
+		if evicted := h.cancelTombstoneRing[slot]; evicted != "" && h.cancelTombstones[evicted] == slot {
+			delete(h.cancelTombstones, evicted)
+		}
+		h.cancelTombstoneRing[slot] = key
+		h.cancelTombstoneNext = (slot + 1) % earlyCancelTombstoneLimit
+	}
+	h.cancelTombstones[key] = slot
+}
+
+// consumeEarlyCancelLocked 在持有h.mu时核对并消费早到取消墓碑
+// 入参: key 引擎调用复合键
+// 返回: bool 是否命中早到取消墓碑
+func (h *host) consumeEarlyCancelLocked(key string) bool {
+	slot, exists := h.cancelTombstones[key]
+	if !exists {
+		return false
+	}
+	delete(h.cancelTombstones, key)
+	if slot >= 0 && slot < len(h.cancelTombstoneRing) && h.cancelTombstoneRing[slot] == key {
+		h.cancelTombstoneRing[slot] = ""
+	}
+	return true
+}
+
+// clearEarlyCancelsLocked 在持有h.mu时清除指定引擎前缀关联的全部早到取消墓碑
+// 入参: prefix 引擎键前缀
+func (h *host) clearEarlyCancelsLocked(prefix string) {
+	for key, slot := range h.cancelTombstones {
+		if strings.HasPrefix(key, prefix) {
+			delete(h.cancelTombstones, key)
+			if slot >= 0 && slot < len(h.cancelTombstoneRing) && h.cancelTombstoneRing[slot] == key {
+				h.cancelTombstoneRing[slot] = ""
+			}
+		}
+	}
+}
+
+// notifyTitle 合并最新窗口标题并异步派发，避免同步阻塞OnNotify循环
+// 入参: value 通知参数
+func (h *host) notifyTitle(value any) {
+	args, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	title, _ := args["title"].(string)
+	h.uiNotifyMu.Lock()
+	h.uiTitleValue = title
+	h.uiTitlePending = true
+	start := !h.uiNotifyRunning
+	if start {
+		h.uiNotifyRunning = true
+	}
+	h.uiNotifyMu.Unlock()
+	if start {
+		go h.runUINotifyLoop()
+	}
+}
+
+// notifyDragRegions 合并最新标题栏拖动区域并异步派发，避免同步阻塞OnNotify循环
+// 入参: value 通知参数
+func (h *host) notifyDragRegions(value any) {
+	args, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	regions, err := parseDragRegions(args)
+	if err != nil {
+		return
+	}
+	h.uiNotifyMu.Lock()
+	h.uiDragRegions = regions
+	h.uiDragPending = true
+	start := !h.uiNotifyRunning
+	if start {
+		h.uiNotifyRunning = true
+	}
+	h.uiNotifyMu.Unlock()
+	if start {
+		go h.runUINotifyLoop()
+	}
+}
+
+// runUINotifyLoop 串行消费合并后的最新窗口标题与拖动区域更新并在队列清空后退出
+func (h *host) runUINotifyLoop() {
+	for {
+		h.uiNotifyMu.Lock()
+		hasTitle := h.uiTitlePending
+		title := h.uiTitleValue
+		h.uiTitlePending = false
+		hasDrag := h.uiDragPending
+		regions := h.uiDragRegions
+		h.uiDragPending = false
+		h.uiDragRegions = nil
+		if !hasTitle && !hasDrag {
+			h.uiNotifyRunning = false
+			h.uiNotifyMu.Unlock()
+			return
+		}
+		h.uiNotifyMu.Unlock()
+		h.launchMu.Lock()
+		closed := h.launchClosed
+		h.launchMu.Unlock()
+		h.mu.Lock()
+		closing := h.closeAllowed
+		h.mu.Unlock()
+		if closed || closing {
+			continue
+		}
+		if hasTitle {
+			_ = h.applyWindowTitle(title)
+		}
+		if hasDrag {
+			_ = h.applyWindowDragRegions(regions)
+		}
+	}
+}
+
+// applyWindowTitle 设置原生窗口标题并忽略已关闭错误
+// 入参: title 目标窗口标题
+// 返回: error 设置错误
+func (h *host) applyWindowTitle(title string) error {
+	if h.setTitleFn != nil {
+		err := h.setTitleFn(title)
+		if err != nil && !errors.Is(err, guigo.ErrClosed) {
+			return err
+		}
+		return nil
+	}
+	window := h.waitWindow()
+	h.mu.Lock()
+	closing := h.closeAllowed
+	h.mu.Unlock()
+	if window == nil || closing {
+		return nil
+	}
+	if err := window.SetTitle(title); err != nil && !errors.Is(err, guigo.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+// applyWindowDragRegions 设置原生窗口标题栏拖动区域
+// 入参: regions 合法拖动区域列表
+// 返回: error 设置错误
+func (h *host) applyWindowDragRegions(regions []guigo.Rect) error {
+	if h.setDragRegionsFn != nil {
+		return h.setDragRegionsFn(regions)
+	}
+	window := h.waitWindow()
+	if window == nil {
+		return fmt.Errorf("窗口尚未就绪")
+	}
+	return window.SetDragRegions(regions)
+}
+
+// notify 处理前端通过window.guigo.notify发出的单向无回包宿主通知，严格校验ofdgo.host.前缀并解耦UI阻塞调用
 // 入参: ctx 页面Context, name 通知名称, value 通知参数
 func (h *host) notify(ctx context.Context, name string, value any) {
+	if !strings.HasPrefix(name, "ofdgo.host.") {
+		return
+	}
 	op := strings.TrimPrefix(name, "ofdgo.host.")
 	switch op {
-	case "release", "drop.release", "title", "window.drag", "engine.cancel":
+	case "release", "drop.release", "engine.cancel":
 		_, _ = h.call(ctx, op, value)
+	case "title":
+		h.notifyTitle(value)
+	case "window.drag":
+		h.notifyDragRegions(value)
 	}
 }
 
@@ -4023,9 +4244,13 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		return nil, nil
 	case "engine.cancel":
-		key := text("engine") + "/" + fmt.Sprint(args["id"])
+		id := text("engine")
+		key := id + "/" + fmt.Sprint(args["id"])
 		h.mu.Lock()
 		cancel := h.cancels[key]
+		if cancel == nil && id != "" && args["id"] != nil && (h.engines == nil || h.engines[id] != nil) {
+			h.recordEarlyCancelLocked(key)
+		}
 		h.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -4047,6 +4272,11 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			h.mu.Unlock()
 			cancel()
 			return nil, fmt.Errorf("invalid batch operation")
+		}
+		if h.consumeEarlyCancelLocked(key) {
+			h.mu.Unlock()
+			cancel()
+			return nil, context.Canceled
 		}
 		h.cancels[key] = cancel
 		h.mu.Unlock()
@@ -4144,7 +4374,8 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if window == nil {
 			return nil, fmt.Errorf("窗口尚未就绪")
 		}
-		options := guigo.DialogOptions{DefaultName: text("suggestedName"), Filters: dialogFilters(args)}
+		filters, filterMap := dialogFiltersWithMap(args)
+		options := guigo.DialogOptions{DefaultName: text("suggestedName"), Filters: filters}
 		if name == "open" {
 			var names []string
 			var err error
@@ -4238,8 +4469,8 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if result.FilterIndex >= 0 {
-				handle["filterIndex"] = result.FilterIndex
+			if result.FilterIndex >= 0 && result.FilterIndex < len(filterMap) && filterMap[result.FilterIndex] >= 0 {
+				handle["filterIndex"] = filterMap[result.FilterIndex]
 			}
 			id := handleID(handle)
 			return guigo.Result{Value: handle, Discard: func() { h.files.release(id) }}, nil
@@ -4355,17 +4586,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		return delivered, nil
 	case "title":
-		window := h.waitWindow()
-		h.mu.Lock()
-		closing := h.closeAllowed
-		h.mu.Unlock()
-		if window == nil || closing {
-			return nil, nil
-		}
-		if err := window.SetTitle(text("title")); err != nil && !errors.Is(err, guigo.ErrClosed) {
-			return nil, err
-		}
-		return nil, nil
+		return nil, h.applyWindowTitle(text("title"))
 	case "window.info", "window.drag", "window.close", "window.waitPrint":
 		if name == "window.waitPrint" {
 			if h.waitPrintFn != nil {
@@ -4383,6 +4604,13 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			}
 			return true, nil
 		}
+		if name == "window.drag" && h.setDragRegionsFn != nil {
+			regions, err := parseDragRegions(args)
+			if err != nil {
+				return nil, err
+			}
+			return nil, h.setDragRegionsFn(regions)
+		}
 		window := h.waitWindow()
 		if window == nil {
 			return nil, fmt.Errorf("窗口尚未就绪")
@@ -4393,24 +4621,9 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if name == "window.close" {
 			return h.requestWindowClose(window.Close)
 		}
-		values, ok := args["regions"].([]any)
-		if !ok || len(values) > 256 {
-			return nil, fmt.Errorf("拖动区域无效")
-		}
-		regions := make([]guigo.Rect, 0, len(values))
-		for _, value := range values {
-			item, ok := value.(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("拖动区域无效")
-			}
-			x, xOK := item["x"].(float64)
-			y, yOK := item["y"].(float64)
-			width, widthOK := item["width"].(float64)
-			height, heightOK := item["height"].(float64)
-			if !xOK || !yOK || !widthOK || !heightOK || math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) || math.IsNaN(width) || math.IsInf(width, 0) || math.IsNaN(height) || math.IsInf(height, 0) || width < 0 || height < 0 {
-				return nil, fmt.Errorf("拖动区域无效")
-			}
-			regions = append(regions, guigo.Rect{X: x, Y: y, Width: width, Height: height})
+		regions, err := parseDragRegions(args)
+		if err != nil {
+			return nil, err
 		}
 		return nil, window.SetDragRegions(regions)
 	case "closing.ack":
@@ -4478,16 +4691,18 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 		h.mu.Unlock()
 		return nil, fmt.Errorf("请求重复")
 	}
-	h.cancels[key] = cancel
-	var gate *engineDocGate
-	if engine != nil {
-		gate = h.engineGateLocked(id)
-	}
-	h.mu.Unlock()
-	defer func() { h.mu.Lock(); delete(h.cancels, key); h.mu.Unlock() }()
 	if engine == nil {
+		h.mu.Unlock()
 		return nil, fmt.Errorf("会话已关闭")
 	}
+	if h.consumeEarlyCancelLocked(key) {
+		h.mu.Unlock()
+		return nil, context.Canceled
+	}
+	h.cancels[key] = cancel
+	gate := h.engineGateLocked(id)
+	h.mu.Unlock()
+	defer func() { h.mu.Lock(); delete(h.cancels, key); h.mu.Unlock() }()
 	callName, _ := args["name"].(string)
 	values, _ := args["args"].([]any)
 	rotates := rotatesDocResources(callName, values)
@@ -4575,6 +4790,9 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 	}
 	pageCtx := guigo.PageContext(ctx)
 	if rawMode {
+		if err := operation.Err(); err != nil {
+			return guigo.Result{}, err
+		}
 		return h.encodeCallRaw(pageCtx, id, docToken, printToken, callName, values, result)
 	}
 	var encoded any
@@ -4605,10 +4823,13 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 	return delivered, nil
 }
 
-// encodeCallRaw 将引擎调用结果编码为callRaw单次原始字节帧或无转义JSON直出响应
+// encodeCallRaw 将引擎调用结果编码为callRaw单次原始字节帧或无转义JSON直出响应，含托管临时资源时回退支持失败释放的安全响应路径
 // 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, printToken 打印流令牌, callName 业务方法名, args 请求参数, result 原生调用结果
-// 返回: guigo.Result 原始流响应, error 编码错误
+// 返回: guigo.Result 原始流或安全托管响应, error 编码错误
 func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, printToken uint64, callName string, args []any, result map[string]any) (guigo.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return guigo.Result{}, err
+	}
 	succeeded := result != nil && result["ok"] == true
 	if succeeded && callName == "ofdgoRenderPage" {
 		if data, ok := result["data"].(map[string]any); ok {
@@ -4655,7 +4876,7 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 					default:
 						out[key] = item
 					}
-				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "links", "trustedSvg":
+				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg":
 					out[key] = item
 				default:
 					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -4668,7 +4889,6 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 					}
 				}
 			}
-			out["svg"] = ""
 			if imagesFallback {
 				out["trustedSvg"] = false
 			}
@@ -4688,11 +4908,28 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 				}
 			}
 			meta["hasNativeFile"] = hasNative
-			parts, discard, err := marshalNoEscapeFrameParts(meta, svgBytes)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				if hasManaged {
 					h.discard(meta)
 				}
+				return guigo.Result{}, err
+			}
+			if hasManaged {
+				out["svg"] = string(svgBytes)
+				raw, err := marshalNoEscape(meta)
+				if err != nil {
+					h.discard(meta)
+					return guigo.Result{}, err
+				}
+				if err := ctx.Err(); err != nil {
+					h.discard(meta)
+					return guigo.Result{}, err
+				}
+				return guigo.Result{Value: json.RawMessage(raw), Discard: func() { h.discard(meta) }}, nil
+			}
+			out["svg"] = ""
+			parts, discard, err := marshalNoEscapeFrameParts(meta, svgBytes)
+			if err != nil {
 				return guigo.Result{}, err
 			}
 			return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
@@ -4748,14 +4985,25 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 				}
 			}
 			payload["hasNativeFile"] = hasNative
-			res, err := marshalCallRawJSON(payload)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				if hasManaged {
 					h.discard(payload)
 				}
 				return guigo.Result{}, err
 			}
-			return res, nil
+			if hasManaged {
+				raw, err := marshalNoEscape(payload)
+				if err != nil {
+					h.discard(payload)
+					return guigo.Result{}, err
+				}
+				if err := ctx.Err(); err != nil {
+					h.discard(payload)
+					return guigo.Result{}, err
+				}
+				return guigo.Result{Value: json.RawMessage(raw), Discard: func() { h.discard(payload) }}, nil
+			}
+			return marshalCallRawJSON(payload)
 		}
 	}
 	var encoded any
@@ -4767,14 +5015,25 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 	} else {
 		encoded, hasManaged = h.encode(ctx, result)
 	}
-	res, err := marshalCallRawJSON(encoded)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		if hasManaged {
 			h.discard(encoded)
 		}
 		return guigo.Result{}, err
 	}
-	return res, nil
+	if hasManaged {
+		raw, err := marshalNoEscape(encoded)
+		if err != nil {
+			h.discard(encoded)
+			return guigo.Result{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			h.discard(encoded)
+			return guigo.Result{}, err
+		}
+		return guigo.Result{Value: json.RawMessage(raw), Discard: func() { h.discard(encoded) }}, nil
+	}
+	return marshalCallRawJSON(encoded)
 }
 
 // encodePayloadFields 对大体积text、annotations与objects载荷按64KiB阈值分流至一次性内存流
@@ -4961,7 +5220,7 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 			default:
 				out[key] = item
 			}
-		case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "links", "trustedSvg":
+		case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg":
 			out[key] = item
 		default:
 			val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -5813,6 +6072,7 @@ func (h *host) closeEngine(id string) error {
 			cancel()
 		}
 	}
+	h.clearEarlyCancelsLocked(id + "/")
 	for key, result := range h.batchResults {
 		if strings.HasPrefix(key, id+"/") {
 			results = append(results, result)
@@ -5874,6 +6134,9 @@ func (h *host) close() {
 	for _, cancel := range h.cancels {
 		cancel()
 	}
+	h.cancelTombstones = nil
+	h.cancelTombstoneRing = nil
+	h.cancelTombstoneNext = 0
 	engines := make([]string, 0, len(h.engines)+len(h.closingEngines))
 	for id := range h.engines {
 		engines = append(engines, id)

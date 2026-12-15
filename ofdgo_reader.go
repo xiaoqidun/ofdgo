@@ -3976,23 +3976,31 @@ func (r *Reader) ensureLiveStore() *readerLiveStore {
 
 // publishLiveSnapshot 原子替换增量快照并同步主阅读器字段，无需排空并发Fork读者
 func (r *Reader) publishLiveSnapshot(snap *readerLiveSnapshot) {
-	r.publishLiveSnapshotMode(snap, false)
+	r.publishLiveSnapshotMode(snap, false, false)
+}
+
+// publishLiveSnapshotOverwrite 原子替换增量快照并按需前置递增覆写修订号，消除先发布后递增竞态窗口
+func (r *Reader) publishLiveSnapshotOverwrite(snap *readerLiveSnapshot, forceOverwrite bool) {
+	r.publishLiveSnapshotMode(snap, false, forceOverwrite)
 }
 
 // publishAppendOnlyLiveSnapshot 原子替换纯追加渐进快照并保持覆写修订号不变，供渲染器保留旧资源与字体缓存
 func (r *Reader) publishAppendOnlyLiveSnapshot(snap *readerLiveSnapshot) {
-	r.publishLiveSnapshotMode(snap, true)
+	r.publishLiveSnapshotMode(snap, true, false)
 }
 
 // publishLiveSnapshotMode 按是否纯追加模式原子发布增量快照并同步主阅读器字段
-func (r *Reader) publishLiveSnapshotMode(snap *readerLiveSnapshot, appendOnly bool) {
+func (r *Reader) publishLiveSnapshotMode(snap *readerLiveSnapshot, appendOnly, forceOverwrite bool) {
 	if r == nil || snap == nil {
 		return
 	}
 	store := r.ensureLiveStore()
 	if !appendOnly {
-		prev := store.curr.Load()
-		if prev != nil && (!appendOnlyOverlayFiles(prev.files, snap.files, r) || !appendOnlyFontCache(prev.fontCache, snap.fontCache)) {
+		prevFiles, prevMemPages, prevFonts := r.files, r.memPages, r.fontCache
+		if prev := store.curr.Load(); prev != nil {
+			prevFiles, prevMemPages, prevFonts = prev.files, prev.memPages, prev.fontCache
+		}
+		if forceOverwrite || !appendOnlyOverlayFiles(prevFiles, snap.files, r) || !appendOnlyMemPages(prevMemPages, snap.memPages, r) || !appendOnlyFontCache(prevFonts, snap.fontCache) {
 			store.overwriteRev.Add(1)
 		}
 	}

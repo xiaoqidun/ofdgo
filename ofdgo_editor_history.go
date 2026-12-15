@@ -656,13 +656,13 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile
 	state.memoryID = e.memoryID
 	state.sharedFontMetrics, state.sharedGlyphOutlines, state.sharedFontPreparations = e.sharedFontMetrics, e.sharedGlyphOutlines, e.sharedFontPreparations
-	state.pendingImport, state.pendingState = e.pendingImport, e.pendingState
+	state.pendingImport, state.pendingState, state.hasPendingSource = e.pendingImport, e.pendingState, e.hasPendingSource
 	if ps := e.pendingState; ps != nil && ps.seq > state.pendingMatSeq {
 		for i := range state.pages {
 			id := state.pages[i].ID
 			if ps.readySeq[id] > state.pendingMatSeq {
 				if initPage, ok := ps.initialPages[id]; ok {
-					state.pages[i] = initPage
+					state.pages[i] = copyEditorPage(initPage)
 				}
 			}
 		}
@@ -1379,7 +1379,7 @@ func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []ed
 		page := pages[i]
 		if ps != nil && ps.seq > snapSeq && ps.readySeq[page.ID] > snapSeq {
 			if initPage, ok := ps.initialPages[page.ID]; ok {
-				page = initPage
+				page = copyEditorPage(initPage)
 			}
 		}
 		if isUnloadedSourcePage(page) && e.source != nil {

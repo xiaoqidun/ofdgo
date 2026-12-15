@@ -127,6 +127,11 @@ func (e *Editor) SelectDocumentContext(ctx context.Context, index int) error {
 // 入参: index 文档索引，从0开始
 // 返回: DocInfo 文档信息, error 索引错误
 func (e *Editor) DocumentInfo(index int) (DocInfo, error) {
+	if e.pendingImport != nil && !e.materializingPending && index != e.DocumentIndex() {
+		if err := e.EnsureComplete(context.Background()); err != nil {
+			return DocInfo{}, err
+		}
+	}
 	if index < 0 || index >= e.DocumentCount() {
 		return DocInfo{}, fmt.Errorf("document index %d out of range", index)
 	}
@@ -194,6 +199,11 @@ func (e *Editor) AddDocument(title string, width, height float64, at int) (int, 
 func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, height float64, at int) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return 0, err
+		}
 	}
 	if at < 0 || at > e.DocumentCount() {
 		return 0, fmt.Errorf("document index %d out of range", at)
@@ -720,6 +730,11 @@ func (identity editorDocumentIdentity) matches(other editorDocumentIdentity) boo
 // 入参: ctx 取消上下文, keepVersion 是否保留已选历史版本, sameDoc 是否停留在当前逻辑文档与版本, edit 修改包快照并返回新的当前文档索引, afterAdopt 提交前更新代次的回调
 // 返回: error 修改或取消错误
 func (e *Editor) editDocumentsWithIdentity(ctx context.Context, keepVersion, sameDoc bool, edit func(*Reader, []byte, *editorXML) (int, error), afterAdopt func(*Editor, *Reader)) error {
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	reader, retiredTags, err := e.snapshotReader(ctx, nil)
 	if err != nil {
 		return err
@@ -871,6 +886,9 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 	next.identityCounter = e.identityCounter
 	next.docTokens = e.docTokens
 	next.verTokens = e.verTokens
+	if e.hasPendingSource != nil {
+		next.hasPendingSource = e.hasPendingSource
+	}
 	*e = *next
 	e.syncEncryptionHold()
 	return nil

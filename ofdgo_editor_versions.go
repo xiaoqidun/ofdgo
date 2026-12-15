@@ -83,6 +83,11 @@ func (e *Editor) DocumentVersionsContext(ctx context.Context) ([]DocumentVersion
 	if e.source == nil {
 		return nil, nil
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
 		return nil, err
@@ -114,6 +119,11 @@ func (e *Editor) SelectVersion(id string) error {
 func (e *Editor) SelectVersionContext(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
 	}
 	current, err := e.DocumentVersionID()
 	if err != nil || current == id {
@@ -155,6 +165,11 @@ func (e *Editor) AddVersion(name string) (string, error) {
 // 入参: ctx 取消上下文, name 版本名称，可为空
 // 返回: string 新版本标识, error 创建或取消错误
 func (e *Editor) AddVersionContext(ctx context.Context, name string) (string, error) {
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return "", err
+		}
+	}
 	var id string
 	err := e.editDocumentsWithIdentity(ctx, true, false, func(reader *Reader, data []byte, root *editorXML) (int, error) {
 		var versions []DocumentVersionInfo
@@ -309,6 +324,11 @@ func (e *Editor) SetDefaultVersionContext(ctx context.Context, id string) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	if e.source == nil {
 		if id == "" {
 			return nil
@@ -369,6 +389,11 @@ func (e *Editor) RenameVersion(id, name string) error {
 func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
 	}
 	if e.source == nil {
 		return fmt.Errorf("document version not found: %s", id)
@@ -494,6 +519,11 @@ func (e *Editor) DeleteVersion(id string) error {
 func (e *Editor) DeleteVersionContext(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
 	}
 	currentVersion, err := e.DocumentVersionID()
 	if err != nil {

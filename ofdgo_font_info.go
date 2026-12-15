@@ -247,7 +247,16 @@ func (s *FontInfoScanner) ScanAllContext(ctx context.Context) error {
 		s.err = nil
 		return nil
 	}
-	workers := conversionWorkers(ctx)
+	runCtx := ctx
+	if rt := s.renderer.runtime(); rt != nil {
+		runCtx = rt.context(ctx)
+	}
+	workers := conversionWorkers(runCtx)
+	if rt := s.renderer.runtime(); rt != nil && ctx.Value(conversionPoolKey{}) == nil {
+		if limit := rt.parallelism(); limit > 0 && limit < workers {
+			workers = limit
+		}
+	}
 	if workers > 1 && total >= 8 && s.renderer.reader != nil {
 		if workers > total/4 {
 			workers = max(1, total/4)
@@ -364,6 +373,15 @@ func (r *Renderer) FontInfosContext(ctx context.Context) ([]FontInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("ofd renderer is not initialized")
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
 	scanner, err := r.ScanFontInfos()
 	if err != nil {
 		return nil, err
@@ -549,6 +567,9 @@ func (s *fontFaceStore) get(key string, ignoreCase bool) ([]*FontFace, bool) {
 	if s == nil {
 		return nil, false
 	}
+	if ignoreCase {
+		key = strings.ToLower(key)
+	}
 	s.mu.RLock()
 	if s.ignoreCase != ignoreCase || s.entries == nil {
 		s.mu.RUnlock()
@@ -564,6 +585,9 @@ func (s *fontFaceStore) get(key string, ignoreCase bool) ([]*FontFace, bool) {
 func (s *fontFaceStore) put(key string, faces []*FontFace, ignoreCase bool) {
 	if s == nil {
 		return
+	}
+	if ignoreCase {
+		key = strings.ToLower(key)
 	}
 	s.mu.Lock()
 	if s.ignoreCase != ignoreCase {
@@ -583,10 +607,14 @@ func (s *fontFaceStore) deletePath(name string) {
 	if s == nil || name == "" {
 		return
 	}
-	prefix := name + "\x00"
 	s.mu.Lock()
 	if s.entries != nil {
-		delete(s.entries, name)
+		target := name
+		if s.ignoreCase {
+			target = strings.ToLower(name)
+		}
+		prefix := target + "\x00"
+		delete(s.entries, target)
 		for key := range s.entries {
 			if strings.HasPrefix(key, prefix) {
 				delete(s.entries, key)
@@ -629,12 +657,23 @@ func (r *Reader) deleteCachedFontFaces(name string) {
 	if r == nil || name == "" {
 		return
 	}
-	prefix := name + "\x00"
 	if r.fontFaces != nil {
-		delete(r.fontFaces, name)
-		for key := range r.fontFaces {
-			if strings.HasPrefix(key, prefix) {
-				delete(r.fontFaces, key)
+		if r.compatibility.IgnorePathCase {
+			lower := strings.ToLower(name)
+			lowerPrefix := lower + "\x00"
+			for key := range r.fontFaces {
+				lk := strings.ToLower(key)
+				if lk == lower || strings.HasPrefix(lk, lowerPrefix) {
+					delete(r.fontFaces, key)
+				}
+			}
+		} else {
+			prefix := name + "\x00"
+			delete(r.fontFaces, name)
+			for key := range r.fontFaces {
+				if strings.HasPrefix(key, prefix) {
+					delete(r.fontFaces, key)
+				}
 			}
 		}
 	}
@@ -706,7 +745,7 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 	if err != nil {
 		return nil, err
 	}
-	canShare := r.declaredFonts != nil && len(r.files) == 0 && len(r.memPages) == 0
+	canShare := r.declaredFonts != nil && r.liveState == nil && len(r.currentFiles()) == 0 && len(r.currentMemPages()) == 0
 	var store *declaredFontsStore
 	var loadingCh chan struct{}
 	if canShare {
@@ -821,14 +860,18 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 			}
 		}
 	}
-	docResFiles := make(map[string]bool, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes)+len(r.resourcesRead))
+	resourcesRead := r.resourcesRead
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		resourcesRead = snap.resourcesRead
+	}
+	docResFiles := make(map[string]bool, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes)+len(resourcesRead))
 	for _, loc := range doc.CommonData.PublicRes {
 		docResFiles[cleanPackagePath(r.ResPath(loc))] = true
 	}
 	for _, loc := range doc.CommonData.DocumentRes {
 		docResFiles[cleanPackagePath(r.ResPath(loc))] = true
 	}
-	for name, ok := range r.resourcesRead {
+	for name, ok := range resourcesRead {
 		if ok {
 			docResFiles[cleanPackagePath(name)] = true
 		}
@@ -847,8 +890,9 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 			localResMap[cleanName] = parsed
 		}
 	}
-	seen := make(map[string]bool, len(r.fontCache))
-	entries := make([]declaredFontEntry, 0, len(r.fontCache))
+	_, fontCache := r.currentFonts()
+	seen := make(map[string]bool, len(fontCache))
+	entries := make([]declaredFontEntry, 0, len(fontCache))
 	addEntry := func(prefix string, font *Font) {
 		if font == nil {
 			return
@@ -864,8 +908,8 @@ func (r *Reader) declaredFontsContext(ctx context.Context) ([]declaredFontEntry,
 		}
 		entries = append(entries, declaredFontEntry{key: key, fontPath: fontPath, font: *font})
 	}
-	for _, id := range slices.Sorted(maps.Keys(r.fontCache)) {
-		addEntry("", r.fontCache[id])
+	for _, id := range slices.Sorted(maps.Keys(fontCache)) {
+		addEntry("", fontCache[id])
 	}
 	localNames := slices.Sorted(maps.Keys(localResMap))
 	var exactFonts map[string]declaredFontMatch
@@ -1184,7 +1228,8 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 		return true
 	}
 	files := r.currentFiles()
-	if len(r.fileIndex) == 0 && len(r.fileNames) == 0 && len(files) == 0 {
+	enc := r.encryptedSource()
+	if len(r.fileIndex) == 0 && len(r.fileNames) == 0 && len(files) == 0 && enc == nil {
 		return true
 	}
 	pageCount := len(doc.Pages.Page) + len(doc.CommonData.TemplatePage)
@@ -1221,7 +1266,7 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 		markFixed(r.ResPath(loc))
 	}
 	rootDir := strings.TrimPrefix(strings.ReplaceAll(r.rootDir, "\\", "/"), "/")
-	if r.zip != nil && len(r.fileNames) == 0 && len(files) == 0 && len(r.fileIndex) > 0 {
+	if r.zip != nil && enc == nil && len(r.fileNames) == 0 && len(files) == 0 && len(r.fileIndex) > 0 {
 		seen := make([]uint64, (len(r.zip.File)+63)/64)
 		markPageIdx := func(loc string) {
 			name := resPathFast(r, rootDir, loc)
@@ -1292,6 +1337,13 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 	for name := range files {
 		if checkName(name) {
 			return true
+		}
+	}
+	if enc != nil {
+		for _, name := range enc.names() {
+			if checkName(name) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1716,19 +1768,25 @@ func (s *FontInfoScanner) scanAllParallel(ctx context.Context, workers, pendingC
 // hasPatternDrawParam 检查当前文档及页面作用域内的绘制参数是否包含底纹单元
 // 返回: bool 是否存在含Pattern的DrawParam
 func (r *Renderer) hasPatternDrawParam() bool {
-	for _, dp := range r.drawParams {
-		if dp != nil && (dp.FillColor != nil && dp.FillColor.Pattern != nil || dp.StrokeColor != nil && dp.StrokeColor.Pattern != nil) {
+	hasPattern := func(params map[string]*DrawParam) bool {
+		for _, dp := range params {
+			if dp != nil && (dp.FillColor != nil && dp.FillColor.Pattern != nil || dp.StrokeColor != nil && dp.StrokeColor.Pattern != nil) {
+				return true
+			}
+		}
+		return false
+	}
+	if hasPattern(r.drawParams) {
+		return true
+	}
+	if r.reader != nil {
+		if _, params := r.reader.currentDrawParams(); hasPattern(params) {
 			return true
 		}
 	}
 	for _, res := range r.pageResources {
-		if res == nil {
-			continue
-		}
-		for _, dp := range res.drawParams.exact {
-			if dp != nil && (dp.FillColor != nil && dp.FillColor.Pattern != nil || dp.StrokeColor != nil && dp.StrokeColor.Pattern != nil) {
-				return true
-			}
+		if res != nil && hasPattern(res.drawParams.exact) {
+			return true
 		}
 	}
 	return false

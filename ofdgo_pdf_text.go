@@ -36,6 +36,12 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pdfGSUBVertCache 按字体字节摘要有界缓存只读的OpenType竖排替换映射表
+var pdfGSUBVertCache = pdfBoundedTableCache[map[uint16]uint16]{limit: 512}
+
+// pdfExternalCIDCmapCache 按字体字节摘要有界缓存只读的GID到Unicode反向映射表
+var pdfExternalCIDCmapCache = pdfBoundedTableCache[map[uint16]rune]{limit: 512}
+
 // pdfBoundedTableCache 按字体摘要有界缓存只读OpenType映射表，避免长期运行进程内存无界增长
 type pdfBoundedTableCache[V any] struct {
 	mu    sync.RWMutex
@@ -200,12 +206,6 @@ type pdfMergedTextState struct {
 	transforms  []CGTransform
 	dirty       bool
 }
-
-// pdfGSUBVertCache 按字体字节摘要有界缓存只读的OpenType竖排替换映射表
-var pdfGSUBVertCache = pdfBoundedTableCache[map[uint16]uint16]{limit: 512}
-
-// pdfExternalCIDCmapCache 按字体字节摘要有界缓存只读的GID到Unicode反向映射表
-var pdfExternalCIDCmapCache = pdfBoundedTableCache[map[uint16]rune]{limit: 512}
 
 // get 查询缓存映射表
 // 入参: key 字体字节摘要

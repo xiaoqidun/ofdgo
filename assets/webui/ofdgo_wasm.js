@@ -585,7 +585,7 @@ async function handleMessage(engine, { id, name, args }) {
 				if (!saving && name !== "ofdgoPrintPDF" && name !== "ofdgoExportVersion" && args.some(value => value?.mode !== undefined)) args.push(done => finish(done));
 			}
 		}
-		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource") {
+		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource" && name !== "ofdgoSaveSnapshot") {
 			engine.activeSourceOp = { id, signal, ensureYielder };
 			if (!engine.sourceContextBound) {
 				const context = await globalThis.ofdgoEngineCall(engine.id, "ofdgoSourceContext", null, (phase, completed, total, done) => {

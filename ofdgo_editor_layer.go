@@ -475,7 +475,7 @@ func (e *Editor) editLayerPageMode(page int, appendOnly bool, edit func(*Reader,
 		}
 		var r *Reader
 		direct := false
-		if e.source != nil && e.source.document != nil && len(e.resources) == 0 && e.outlines == nil && reflect.DeepEqual(e.Info, e.source.info) && len(e.pages) == len(e.source.document.Pages.Page) {
+		if e.pendingImport == nil && e.source != nil && e.source.document != nil && len(e.resources) == 0 && e.outlines == nil && reflect.DeepEqual(e.Info, e.source.info) && len(e.pages) == len(e.source.document.Pages.Page) {
 			allUntouched := true
 			for i, p := range e.pages {
 				if p.ID != e.source.document.Pages.Page[i].ID {

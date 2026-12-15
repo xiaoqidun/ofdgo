@@ -45,6 +45,14 @@ const sm4CryptoBufSize = 128 << 10
 // sm4ParallelEntryLimit 限制并发SM4内存加密的单条目明文上限，超限条目走流式直写
 const sm4ParallelEntryLimit = 4 << 20
 
+// sm4CryptoBufPool 复用SM4流式加解密大块缓冲，归还前强制清零防止明文残留
+var sm4CryptoBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, sm4CryptoBufSize)
+		return &buf
+	},
+}
+
 // encryptedEntryLayer 记录单个密文条目的一层SM4解密参数
 type encryptedEntryLayer struct {
 	key []byte
@@ -150,14 +158,6 @@ type encryptionEntry struct {
 type unwrappedCertKey struct {
 	credIndex int
 	wrapped   string
-}
-
-// sm4CryptoBufPool 复用SM4流式加解密大块缓冲，归还前强制清零防止明文残留
-var sm4CryptoBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, sm4CryptoBufSize)
-		return &buf
-	},
 }
 
 // EncryptPackage 对完整OFD包进行GM/T0099加密，保留全部条目的原始内容

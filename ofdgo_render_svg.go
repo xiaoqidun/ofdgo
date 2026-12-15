@@ -35,7 +35,6 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -230,13 +229,11 @@ type svgImageIndexKey struct {
 	resPath          string
 	maskPath         string
 	resMem           bool
-	resPtr           uintptr
 	resLen           int
-	resStamp         uint64
+	resDigest        [32]byte
 	maskMem          bool
-	maskPtr          uintptr
 	maskLen          int
-	maskStamp        uint64
+	maskDigest       [32]byte
 	alpha            uint8
 	ignorePathCase   bool
 	relaxMask        bool
@@ -481,38 +478,14 @@ type PreviewOptions struct {
 	OmitImageOrientationStyle bool
 }
 
-// memSliceFingerprint 提取只读内存切片的无GC钉住身份指针、长度与首中尾采样指纹
+// memSliceFingerprint 计算只读内存切片长度与SHA-256内容摘要，避免复用缓冲碰撞串图
 // 入参: data 只读字节切片
-// 返回: uintptr 首元素地址, int 字节长度, uint64 快速采样指纹
-func memSliceFingerprint(data []byte) (uintptr, int, uint64) {
-	n := len(data)
-	if n == 0 {
-		return 0, 0, 0
+// 返回: int 字节长度, [32]byte 内容摘要
+func memSliceFingerprint(data []byte) (int, [32]byte) {
+	if len(data) == 0 {
+		return 0, [32]byte{}
 	}
-	ptr := uintptr(unsafe.Pointer(&data[0]))
-	var h uint64 = 14695981039346656037
-	const prime = 1099511628211
-	h ^= uint64(n)
-	h *= prime
-	head := min(n, 16)
-	for i := range head {
-		h ^= uint64(data[i])
-		h *= prime
-	}
-	if n > 32 {
-		mid := n / 2
-		midEnd := min(mid+8, n)
-		for i := mid; i < midEnd; i++ {
-			h ^= uint64(data[i])
-			h *= prime
-		}
-	}
-	tailStart := max(head, n-16)
-	for i := tailStart; i < n; i++ {
-		h ^= uint64(data[i])
-		h *= prime
-	}
-	return ptr, n, h
+	return len(data), sha256.Sum256(data)
 }
 
 // acquireSVGBytesBuf 从对象池借用字节缓冲区
@@ -5819,11 +5792,11 @@ func (v *svgPageVisitor) buildImageIndexKey(object ImageObject, alpha *int, matr
 	}
 	if resOver {
 		key.resMem = true
-		key.resPtr, key.resLen, key.resStamp = memSliceFingerprint(resData)
+		key.resLen, key.resDigest = memSliceFingerprint(resData)
 	}
 	if maskOver {
 		key.maskMem = true
-		key.maskPtr, key.maskLen, key.maskStamp = memSliceFingerprint(maskData)
+		key.maskLen, key.maskDigest = memSliceFingerprint(maskData)
 	}
 	return key, true
 }

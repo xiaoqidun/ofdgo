@@ -17,7 +17,7 @@ const BACKGROUND_FONT_OPERATIONS = new Set([
 const LOW_READ_OPERATIONS = new Set([
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoSearchPage", "ofdgoSearchPages",
 	"ofdgoDocumentInfo", "ofdgoAnnotationInfos", "ofdgoInvoices", "ofdgoInvoice",
-	"ofdgoResources", "ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets",
+	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets",
 	"ofdgoStructureObjects", "ofdgoStructureTargets", "ofdgoStructureXML",
 	"ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoPackageDocuments",
 	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoMatchFontFiles",
@@ -27,11 +27,11 @@ const SLOT_SYNC_OPERATIONS = new Set(["ofdgoConfigure", "ofdgoSetCompatibility"]
 const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoRenderPage", "ofdgoPageText", "ofdgoPagesText",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoDocumentInfo", "ofdgoPageInfos",
-	"ofdgoResources", "ofdgoAnnotationInfos", "ofdgoOutlineLinks",
+	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoAnnotationInfos", "ofdgoOutlineLinks",
 	"ofdgoDocumentNavigation", "ofdgoStructureObjects", "ofdgoStructureXML",
 ]);
 const PURE_JSON_OPERATIONS = new Set([
-	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDestinationView",
+	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDeclaredResources", "ofdgoDestinationView",
 	"ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoExportFormats",
 	"ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoInvoice", "ofdgoInvoices",
 	"ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
@@ -39,7 +39,7 @@ const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoRenderBackends",
 	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoStructureObjects", "ofdgoStructureTargets",
-	"ofdgoStructureXML",
+	"ofdgoStructureXML", "ofdgoStyleResource",
 ]);
 const HEAVY_READ_OPERATIONS = new Set([
 	"ofdgoRenderPage", "ofdgoLoadSource", "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages",
@@ -47,7 +47,7 @@ const HEAVY_READ_OPERATIONS = new Set([
 	"ofdgoPrintPDF", "ofdgoPrintHTML", "ofdgoPrintSide", "ofdgoPrintSideImage",
 ]);
 const READ_ONLY_OPERATIONS = new Set([
-	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDestinationView",
+	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDeclaredResources", "ofdgoDestinationView",
 	"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
 	"ofdgoEditorInfo", "ofdgoExportAttachment", "ofdgoExportDocument", "ofdgoExportFormats", "ofdgoExportImages",
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
@@ -145,22 +145,6 @@ function unpackRenderFrame(message) {
 			delete font.length;
 		}
 	}
-	const images = data.images;
-	if (Array.isArray(images)) {
-		const canCreateURL = typeof URL?.createObjectURL === "function";
-		for (let i = 0; i < images.length; i++) {
-			const img = images[i];
-			if (!img || typeof img.offset !== "number" || typeof img.length !== "number") continue;
-			if (!img.url && img.length > 0 && img.offset >= 0 && img.offset + img.length <= frame.byteLength) {
-				const blob = new Blob([frame.subarray(img.offset, img.offset + img.length)], { type: img.mime || "application/octet-stream" });
-				if (canCreateURL) img.url = URL.createObjectURL(blob);
-				else img.blob = blob;
-				img.size = blob.size;
-			}
-			delete img.offset;
-			delete img.length;
-		}
-	}
 	for (const [offsetKey, lenKey, field, parseJSON] of [
 		["textOffset", "textLength", "text", false],
 		["annotationsOffset", "annotationsLength", "annotations", false],
@@ -177,6 +161,22 @@ function unpackRenderFrame(message) {
 			} else if (data[field] === undefined) {
 				data[field] = parseJSON ? [] : "";
 			}
+		}
+	}
+	const images = data.images;
+	if (Array.isArray(images)) {
+		const canCreateURL = typeof URL?.createObjectURL === "function";
+		for (let i = 0; i < images.length; i++) {
+			const img = images[i];
+			if (!img || typeof img.offset !== "number" || typeof img.length !== "number") continue;
+			if (!img.url && img.length > 0 && img.offset >= 0 && img.offset + img.length <= frame.byteLength) {
+				const blob = new Blob([frame.subarray(img.offset, img.offset + img.length)], { type: img.mime || "application/octet-stream" });
+				if (canCreateURL) img.url = URL.createObjectURL(blob);
+				else img.blob = blob;
+				img.size = blob.size;
+			}
+			delete img.offset;
+			delete img.length;
 		}
 	}
 }
@@ -221,6 +221,7 @@ function unpackWASMMessage(message) {
 			delete data.__json;
 		}
 	} catch (err) {
+		revokeResponseBlobImages(message.data);
 		delete message.__frame;
 		delete message.__frameMeta;
 		delete message.__frameSvgSafe;
@@ -877,8 +878,6 @@ class BrowserEngine {
 		this.budget = engineScheduler.budget;
 		this.docPageCount = 0;
 		this.pageLayout = 1;
-		this.warmupHandle = null;
-		this.warmupIsIdle = false;
 		this.warmupScheduled = false;
 		this.closed = false;
 		this.source = null;
@@ -937,11 +936,6 @@ class BrowserEngine {
 
 	cancelWarmupSlot() {
 		this.warmupScheduled = false;
-		if (this.warmupHandle == null) return;
-		if (this.warmupIsIdle && typeof cancelIdleCallback === "function") cancelIdleCallback(this.warmupHandle);
-		else clearTimeout(this.warmupHandle);
-		this.warmupHandle = null;
-		this.warmupIsIdle = false;
 	}
 
 	setPageLayout(layout) {
@@ -954,7 +948,7 @@ class BrowserEngine {
 	scheduleWarmupSlot() {
 		if (this.closed || !this.source || !this.foreground || this.pagesPaused) return;
 		const eligible = this.docPageCount >= 4 || this.pageLayout > 1 && this.docPageCount >= 2;
-		if (!eligible || this.slots.size > 0 || this.parallelism <= 1 || this.warmupHandle != null || this.warmupScheduled) return;
+		if (!eligible || this.slots.size > 0 || this.parallelism <= 1 || this.warmupScheduled) return;
 		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return;
 		this.warmupScheduled = true;
 		queueMicrotask(() => {
@@ -1386,6 +1380,19 @@ class BrowserEngine {
 				throw new DOMException("页面加载已取消", "AbortError");
 			}
 			if (isRender) {
+				if (this.source?.external) {
+					const annotations = typeof result.data?.annotations === "string"
+						? (JSON.parse(result.data.annotations || "null") || [])
+						: (result.data?.annotations || []);
+					if (annotations.length || result.data?.links?.length) {
+						revokeResponseBlobImages(result?.data);
+						this.primaryPages.add(data.args[0]);
+						this.requests.set(data.id, this.primary);
+						fallback = true;
+						this.primary.postMessage(data, transfer);
+						return;
+					}
+				}
 				materializeSlotBlobImages(result.data);
 				this.recordDeliveredResources(result.data);
 				slot.lastPage = data.args[0];

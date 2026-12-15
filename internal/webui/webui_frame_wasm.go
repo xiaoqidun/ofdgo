@@ -150,7 +150,9 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 						}
 						dst[ik] = iv
 					}
-					imageBlobs = append(imageBlobs, wasmFrameBlob{data: rawBytes, target: dst})
+					if len(rawBytes) > 0 {
+						imageBlobs = append(imageBlobs, wasmFrameBlob{data: rawBytes, target: dst})
+					}
 					imageEntries = append(imageEntries, dst)
 				}
 				meta[key] = imageEntries
@@ -229,6 +231,9 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 			break
 		}
 		base = actualBase
+	}
+	if 4+len(metaJSON) != base {
+		return nil, fmt.Errorf("wasm frame metadata offset mismatch: header=%d base=%d", 4+len(metaJSON), base)
 	}
 	if len(metaJSON) > math.MaxUint32 {
 		return nil, fmt.Errorf("wasm frame metadata exceeds uint32 limit")

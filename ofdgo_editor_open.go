@@ -2117,29 +2117,116 @@ func (e *Editor) ensureSourcePageXMLByIDContext(ctx context.Context, pageID stri
 			break
 		}
 	}
-	if pageIndex >= 0 && slices.EqualFunc(e.pages[pageIndex].Content.Layer, source.initialLayers, func(a, b Layer) bool { return sameLayerSlice(a, b) }) {
-		resolvedLayers := copyEditorPage(page).Content.Layer
-		prevLayers := e.pages[pageIndex].Content.Layer
-		for li := range resolvedLayers {
-			for oi := range resolvedLayers[li].Objects {
-				prevObj := prevLayers[li].Objects[oi]
-				curObj := &resolvedLayers[li].Objects[oi]
-				if prevObj.state != nil && *prevObj.state != (editorCompositeState{}) {
-					curObj.setCompositeState(prevObj.compositeState())
-				}
-				if curObj.Type == "TextObject" && prevObj.Type == "TextObject" && prevObj.TextObject.layout != nil {
-					curObj.TextObject.layout = prevObj.TextObject.layout
-				}
-				if curObj.Type == "CompositeObject" && prevObj.Type == "CompositeObject" && len(prevObj.CompositeObject.states) != 0 {
-					curObj.CompositeObject.states = maps.Clone(prevObj.CompositeObject.states)
-				}
+	if pageIndex >= 0 {
+		preserveMeta := func(curObj *GraphicObject, prevObj GraphicObject) {
+			if prevObj.state != nil && *prevObj.state != (editorCompositeState{}) {
+				curObj.setCompositeState(prevObj.compositeState())
+			}
+			if curObj.Type == "TextObject" && prevObj.Type == "TextObject" && prevObj.TextObject.layout != nil {
+				curObj.TextObject.layout = prevObj.TextObject.layout
+			}
+			if curObj.Type == "CompositeObject" && prevObj.Type == "CompositeObject" && len(prevObj.CompositeObject.states) != 0 {
+				curObj.CompositeObject.states = maps.Clone(prevObj.CompositeObject.states)
 			}
 		}
-		e.pages[pageIndex].Content.Layer = resolvedLayers
-		e.objectIndices = nil
+		if slices.EqualFunc(e.pages[pageIndex].Content.Layer, source.initialLayers, func(a, b Layer) bool { return sameLayerSlice(a, b) }) {
+			resolvedLayers := copyEditorPage(page).Content.Layer
+			prevLayers := e.pages[pageIndex].Content.Layer
+			for li := range resolvedLayers {
+				for oi := range resolvedLayers[li].Objects {
+					preserveMeta(&resolvedLayers[li].Objects[oi], prevLayers[li].Objects[oi])
+				}
+			}
+			e.pages[pageIndex].Content.Layer = resolvedLayers
+			e.objectIndices = nil
+		} else {
+			origRawByID := make(map[string]GraphicObject, len(nodes))
+			for _, layer := range source.initialLayers {
+				for _, obj := range layer.Objects {
+					if id := editorObjectID(obj); id != "" {
+						origRawByID[id] = obj
+					}
+				}
+			}
+			origResolvedByID := make(map[string]GraphicObject, len(nodes))
+			for _, layer := range page.Content.Layer {
+				for _, obj := range layer.Objects {
+					if id := editorObjectID(obj); id != "" {
+						origResolvedByID[id] = obj
+					}
+				}
+			}
+			var updatedLayers []Layer
+			for li, layer := range e.pages[pageIndex].Content.Layer {
+				for oi, curObj := range layer.Objects {
+					id := editorObjectID(curObj)
+					if id == "" {
+						continue
+					}
+					rawObj, hasRaw := origRawByID[id]
+					resolvedObj, hasResolved := origResolvedByID[id]
+					if !hasRaw || !hasResolved || !sameUnresolvedEditorObject(curObj, rawObj) {
+						continue
+					}
+					if updatedLayers == nil {
+						updatedLayers = copyEditorPage(e.pages[pageIndex]).Content.Layer
+					}
+					merged := copyEditorGraphicObject(resolvedObj)
+					preserveMeta(&merged, curObj)
+					updatedLayers[li].Objects[oi] = merged
+				}
+			}
+			if updatedLayers != nil {
+				e.pages[pageIndex].Content.Layer = updatedLayers
+				e.objectIndices = nil
+			}
+		}
 	}
 	e.source.pages[pageID] = &loaded
 	return nil
+}
+
+// sameUnresolvedEditorObject 忽略临时排版与复合状态，判断当前对象是否仍与延迟解析前的原始对象一致
+// 入参: a 当前对象, b 延迟解析前的原始对象
+// 返回: bool 是否保持未改动
+func sameUnresolvedEditorObject(a, b GraphicObject) bool {
+	if a.Type != b.Type {
+		return false
+	}
+	switch a.Type {
+	case "TextObject":
+		if a.TextObject == b.TextObject {
+			return true
+		}
+		if a.TextObject == nil || b.TextObject == nil {
+			return false
+		}
+		left, right := *a.TextObject, *b.TextObject
+		left.layout, right.layout = nil, nil
+		return reflect.DeepEqual(left, right)
+	case "PathObject":
+		if a.PathObject == b.PathObject {
+			return true
+		}
+		return reflect.DeepEqual(a.PathObject, b.PathObject)
+	case "ImageObject":
+		if a.ImageObject == b.ImageObject {
+			return true
+		}
+		return reflect.DeepEqual(a.ImageObject, b.ImageObject)
+	case "CompositeObject":
+		if a.CompositeObject == b.CompositeObject {
+			return true
+		}
+		if a.CompositeObject == nil || b.CompositeObject == nil {
+			return false
+		}
+		left, right := *a.CompositeObject, *b.CompositeObject
+		left.states, right.states = nil, nil
+		return reflect.DeepEqual(left, right)
+	default:
+		return reflect.DeepEqual(a, b)
+	}
 }
 
 // sameLayerSlice 快速判断两个图层结构体切片头与元数据是否保持未修改一致

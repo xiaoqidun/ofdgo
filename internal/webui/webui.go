@@ -154,6 +154,7 @@ type session struct {
 	svgFontBytes        int64
 	fontScan            *ofdgo.FontInfoScanner
 	fontScanMu          *sync.Mutex
+	fontScanStateMu     sync.Mutex
 	fontScanWorker      *session
 	fontScanGen         uint64
 	fontInfos           []ofdgo.FontInfo
@@ -401,7 +402,6 @@ type renderPreviewHooks struct {
 	imageURLPrefix    string
 	knownResource     func(name string) bool
 	readOnlyResources bool
-	keepRenderIdle    bool
 }
 
 // memoryStats 保存Go运行时堆活跃与系统内存指标
@@ -771,6 +771,7 @@ type pendingSource struct {
 	lockCh            chan struct{}
 	closed            atomic.Bool
 	finished          atomic.Bool
+	preempted         atomic.Bool
 	foregroundWaiters atomic.Int32
 	fgMu              sync.Mutex
 	fgDone            chan struct{}
@@ -855,6 +856,13 @@ type pageSearchMatch struct {
 	Page int `json:"page"`
 }
 
+// SanitizeJSONFloats 将值内部非有限浮点规整为零，供JSON编码回退时避免NaN或Inf触发整对象失败
+// 入参: value 任意Go值
+// 返回: any 规整后的Go值
+func SanitizeJSONFloats(value any) any {
+	return sanitizeJSONFloats(value)
+}
+
 // isNilValue 判断平台参数是否为null或undefined
 // 入参: v 平台参数值
 // 返回: bool 是否为空或未定义
@@ -937,7 +945,7 @@ func sanitizeJSONFloatValue(v reflect.Value, seen map[uintptr]bool) (reflect.Val
 		}
 		return v, false
 	case reflect.Slice:
-		if v.IsNil() {
+		if v.IsNil() || v.Type().Elem().Kind() == reflect.Uint8 {
 			return v, false
 		}
 		var out reflect.Value
@@ -4555,6 +4563,15 @@ func (s *session) lockFontScan() {
 	}
 }
 
+// tryLockFontScan 非阻塞尝试获取字体扫描状态互斥锁，未配置互斥锁时直接返回true
+// 返回: bool 是否成功获取锁
+func (s *session) tryLockFontScan() bool {
+	if s == nil || s.fontScanMu == nil {
+		return true
+	}
+	return s.fontScanMu.TryLock()
+}
+
 // unlockFontScan 释放字体扫描状态互斥锁
 func (s *session) unlockFontScan() {
 	if s != nil && s.fontScanMu != nil {
@@ -4562,19 +4579,33 @@ func (s *session) unlockFontScan() {
 	}
 }
 
-// resetFontInfo 清除字体统计及扫描状态，供字体或注解配置变更后重算
+// resetFontInfo 清除字体统计及扫描状态，供字体或注解配置变更后重算，不阻塞等待在途全书字体扫描
 func (s *session) resetFontInfo() {
-	s.lockFontScan()
-	worker := s.fontScanWorker
+	if s == nil {
+		return
+	}
+	if s.tryLockFontScan() {
+		s.fontScanStateMu.Lock()
+		worker := s.fontScanWorker
+		s.fontScan = nil
+		s.fontScanWorker = nil
+		s.fontScanGen++
+		s.fontInfos = nil
+		s.fontsRead = false
+		s.fontScanStateMu.Unlock()
+		s.unlockFontScan()
+		if worker != nil {
+			_ = worker.close()
+		}
+		return
+	}
+	s.fontScanStateMu.Lock()
 	s.fontScan = nil
 	s.fontScanWorker = nil
 	s.fontScanGen++
 	s.fontInfos = nil
 	s.fontsRead = false
-	s.unlockFontScan()
-	if worker != nil {
-		_ = worker.close()
-	}
+	s.fontScanStateMu.Unlock()
 }
 
 // scanFontInfo 分步统计字体，每次最多处理一页，遇取消错误保留游标不标为完成
@@ -6114,7 +6145,11 @@ func (p *pendingSource) registerBgCancel(cancel context.CancelFunc) uint64 {
 	p.bgSeq++
 	seq := p.bgSeq
 	p.bgCancel = cancel
+	p.preempted.Store(false)
 	if (p.foregroundWaiters.Load() > 0 || p.closed.Load()) && cancel != nil {
+		if p.foregroundWaiters.Load() > 0 {
+			p.preempted.Store(true)
+		}
 		cancel()
 	}
 	p.fgMu.Unlock()
@@ -6162,6 +6197,7 @@ func (p *pendingSource) beginForeground() {
 	if p.foregroundWaiters.Add(1) == 1 {
 		p.fgDone = make(chan struct{})
 		if p.bgCancel != nil {
+			p.preempted.Store(true)
 			p.bgCancel()
 		}
 	}
@@ -6536,7 +6572,13 @@ func (e *businessEngine) sourceContext(args []platformValue) (any, error) {
 	if e.source != nil {
 		e.source.progress, e.source.font = args[0], args[1]
 	}
-	return e.source != nil, nil
+	hasPending := e.source != nil
+	if !hasPending && e.currentEditor != nil {
+		e.withEditor(func() {
+			hasPending = e.currentEditor.HasPendingSource()
+		})
+	}
+	return hasPending, nil
 }
 
 // openSource 建立PDF、XPS或OpenXPS渐进索引，当前页转换由阅读请求触发
@@ -6910,39 +6952,83 @@ func (e *businessEngine) finishSource() ([]byte, error) {
 // 入参: ctx 取消Context
 // 返回: error 同步错误
 func (e *businessEngine) syncCompletedEditorSource(ctx context.Context) error {
-	if e.currentSession == nil || e.currentEditor == nil {
+	if e.syncCompletedEditorSourceFast(ctx) {
 		return nil
+	}
+	return e.syncCompletedEditorSourceReplace(ctx)
+}
+
+// syncCompletedEditorSourceFast 尝试原地将已完成物化的懒加载编辑器增量同步至当前预览阅读器
+// 入参: ctx 取消Context
+// 返回: bool 是否已完成原地同步而无需重建会话
+func (e *businessEngine) syncCompletedEditorSourceFast(ctx context.Context) bool {
+	if e.currentSession == nil || e.currentEditor == nil {
+		return true
 	}
 	sess := e.currentSession
 	editor := e.currentEditor
-	pageCount := editor.PageCount()
+	var pageCount int
+	e.withEditor(func() {
+		pageCount = editor.PageCount()
+	})
 	sess.editorSyncedMu.Lock()
 	synced := sess.editorSyncedPages
 	sess.editorSyncedMu.Unlock()
-	if sess.Reader != nil && sess.doc != nil && len(sess.doc.Pages.Page) == pageCount {
-		var dirty []int
-		for i := range pageCount {
-			if synced == nil || !synced[i] {
-				dirty = append(dirty, i)
-			}
+	if sess.Reader == nil || sess.doc == nil || len(sess.doc.Pages.Page) != pageCount {
+		return false
+	}
+	var dirty []int
+	for i := range pageCount {
+		if synced == nil || !synced[i] {
+			dirty = append(dirty, i)
 		}
-		if len(dirty) == 0 || editor.SyncPreviewReader(ctx, sess.Reader, dirty) == nil {
+	}
+	var syncErr error
+	e.withEditor(func() {
+		if e.forkLock != nil {
+			e.forkLock.Lock()
+		}
+		if len(dirty) > 0 {
+			syncErr = editor.SyncPreviewReader(ctx, sess.Reader, dirty)
+		}
+		if syncErr == nil {
 			sess.Renderer.RebindReaderIncremental(sess.Reader)
 			sess.clearBackendRenderers()
 			if nextDoc, err := sess.Reader.DocStructureContext(ctx); err == nil && nextDoc != nil {
 				sess.doc = nextDoc
 			}
-			for _, idx := range dirty {
-				sess.invalidatePageCache(idx)
-			}
-			sess.editorSyncedMu.Lock()
-			sess.editorSyncedPages = nil
-			sess.editorSyncedMu.Unlock()
-			sess.sourceSyncGen.Add(1)
-			return nil
 		}
+		if e.forkLock != nil {
+			e.forkLock.Unlock()
+		}
+	})
+	if syncErr != nil {
+		return false
 	}
-	reader, err := editor.Reader(ctx)
+	for _, idx := range dirty {
+		sess.invalidatePageCache(idx)
+	}
+	sess.editorSyncedMu.Lock()
+	sess.editorSyncedPages = nil
+	sess.editorSyncedMu.Unlock()
+	sess.sourceSyncGen.Add(1)
+	return true
+}
+
+// syncCompletedEditorSourceReplace 当原地同步不可用时以完整编辑器快照替换当前预览会话
+// 入参: ctx 取消Context
+// 返回: error 替换错误
+func (e *businessEngine) syncCompletedEditorSourceReplace(ctx context.Context) error {
+	if e.currentSession == nil || e.currentEditor == nil {
+		return nil
+	}
+	sess := e.currentSession
+	editor := e.currentEditor
+	var reader *ofdgo.Reader
+	var err error
+	e.withEditor(func() {
+		reader, err = editor.Reader(ctx)
+	})
 	if err != nil {
 		return err
 	}
@@ -7584,7 +7670,9 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 	if len(args) > 1 && args[1].Type() == platformTypeBoolean && e.currentSession.Renderer.RenderAnnotations() != args[1].Bool() {
 		e.currentSession.Renderer.SetRenderAnnotations(args[1].Bool())
 		e.currentSession.clearBackendRenderers()
+		e.currentSession.fontScanStateMu.Lock()
 		e.currentSession.fontAnnotations = args[1].Bool()
+		e.currentSession.fontScanStateMu.Unlock()
 		e.currentSession.resetFontInfo()
 		e.currentSession.textCache.Clear()
 	}
@@ -8657,11 +8745,11 @@ func (e *businessEngine) previewHooks() renderPreviewHooks {
 	return hooks
 }
 
-// ensureEditorPreviewPage 在懒加载编辑态按需将指定页面物化并增量同步至当前预览阅读器
+// ensureEditorPreviewPage 在懒加载编辑态按需将指定页面物化并增量同步至当前主预览阅读器，严禁操作派生工作会话
 // 入参: ctx 取消Context, index 零基页面索引
 // 返回: error 同步或取消错误
 func (e *businessEngine) ensureEditorPreviewPage(ctx context.Context, index int) error {
-	if e.currentEditor == nil || !e.currentEditor.HasPendingSource() || e.currentSession == nil || e.currentSession.Reader == nil {
+	if e.currentEditor == nil || e.currentSession == nil || e.currentSession.Reader == nil || e.currentSession.source != nil {
 		return nil
 	}
 	sess := e.currentSession
@@ -8676,6 +8764,12 @@ func (e *businessEngine) ensureEditorPreviewPage(ctx context.Context, index int)
 		if !e.currentEditor.HasPendingSource() {
 			return
 		}
+		sess.editorSyncedMu.Lock()
+		synced := sess.editorSyncedPages != nil && sess.editorSyncedPages[index]
+		sess.editorSyncedMu.Unlock()
+		if synced {
+			return
+		}
 		if e.forkLock != nil {
 			e.forkLock.Lock()
 		}
@@ -8687,19 +8781,19 @@ func (e *businessEngine) ensureEditorPreviewPage(ctx context.Context, index int)
 		if e.forkLock != nil {
 			e.forkLock.Unlock()
 		}
+		if syncErr != nil {
+			return
+		}
+		sess.invalidatePageCache(index)
+		sess.editorSyncedMu.Lock()
+		if sess.editorSyncedPages == nil {
+			sess.editorSyncedPages = make(map[int]bool)
+		}
+		sess.editorSyncedPages[index] = true
+		sess.editorSyncedMu.Unlock()
+		sess.sourceSyncGen.Add(1)
 	})
-	if syncErr != nil {
-		return syncErr
-	}
-	sess.invalidatePageCache(index)
-	sess.editorSyncedMu.Lock()
-	if sess.editorSyncedPages == nil {
-		sess.editorSyncedPages = make(map[int]bool)
-	}
-	sess.editorSyncedPages[index] = true
-	sess.editorSyncedMu.Unlock()
-	sess.sourceSyncGen.Add(1)
-	return nil
+	return syncErr
 }
 
 // renderPage 渲染OFD页面
@@ -10755,8 +10849,11 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 				box, _ = ofdgo.ParseBox(annotation.Appearance.Boundary)
 				hasAppearance = len(annotation.Appearance.Objects) > 0
 			}
-			x := box.X + offsetX
-			y := box.Y + offsetY
+			x, y := box.X, box.Y
+			if box.W > 0 && box.H > 0 {
+				x += offsetX
+				y += offsetY
+			}
 			annotCaps := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": hasAppearance}
 			item := map[string]any{
 				"id":             "annotation:" + annotation.ID,
@@ -16109,14 +16206,20 @@ func (e *businessEngine) editorTargetMismatch() (bool, error) {
 	if e.currentEditor == nil || e.currentSession == nil {
 		return false, nil
 	}
-	if e.currentEditor.DocumentIndex() != e.currentSession.Reader.DocumentIndex() {
+	var editorDocIndex int
+	var editorVer string
+	var editorErr error
+	e.withEditor(func() {
+		editorDocIndex = e.currentEditor.DocumentIndex()
+		editorVer, editorErr = e.currentEditor.DocumentVersionID()
+	})
+	if editorDocIndex != e.currentSession.Reader.DocumentIndex() {
 		return true, nil
 	}
-	verID, err := e.currentSession.Reader.DocumentVersionID()
-	if err != nil {
-		return false, err
+	if editorErr != nil {
+		return false, editorErr
 	}
-	editorVer, err := e.currentEditor.DocumentVersionID()
+	verID, err := e.currentSession.Reader.DocumentVersionID()
 	if err != nil {
 		return false, err
 	}
@@ -16256,17 +16359,41 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		defer func() {
 			if !keepEditor {
 				_ = editor.Close()
-				pending.retry.Store(true)
+				if e.source == pending {
+					e.source = nil
+				}
+				pending.markClosed()
+				if pending.importer != nil {
+					_ = pending.importer.Close()
+					pending.importer = nil
+				}
+				if pending.input != nil {
+					_ = pending.input.Close()
+					pending.input = nil
+				}
 			}
 		}()
+		handoffCtx := context.WithoutCancel(ctx)
 		e.retainSourceFonts(pending)
 		editor.SetHistoryLimit(e.effectiveHistoryLimit())
 		e.syncEditorFontFS(editor, e.currentSession.fontFS, e.currentSession.sourceFontFS)
 		e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
 		editor.InheritRendererCache(e.currentSession.Renderer)
-		if syncErr := editor.SyncPreviewReader(ctx, e.currentSession.Reader, filteredReady); syncErr == nil {
+		if e.forkLock != nil {
+			e.forkLock.Lock()
+		}
+		syncErr := editor.SyncPreviewReader(handoffCtx, e.currentSession.Reader, filteredReady)
+		if syncErr == nil {
 			e.currentSession.Renderer.RebindReaderIncremental(e.currentSession.Reader)
 			e.currentSession.clearBackendRenderers()
+			if nextDoc, docErr := e.currentSession.Reader.DocStructureContext(handoffCtx); docErr == nil && nextDoc != nil {
+				e.currentSession.doc = nextDoc
+			}
+		}
+		if e.forkLock != nil {
+			e.forkLock.Unlock()
+		}
+		if syncErr == nil {
 			syncedMap := make(map[int]bool, len(filteredReady))
 			for _, p := range filteredReady {
 				e.currentSession.invalidatePageCache(p)
@@ -16281,7 +16408,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 			e.currentSession.editorSyncedMu.Unlock()
 			e.currentSession.sourceSyncGen.Add(1)
 		} else {
-			reader, rErr := editor.Reader(ctx)
+			reader, rErr := editor.Reader(handoffCtx)
 			if rErr != nil {
 				return nil, rErr
 			}
@@ -16301,25 +16428,30 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 				e.currentSession.editorSyncedMu.Unlock()
 			}
 		}
+		prevSessionCtx := e.currentSession.ctx
+		e.currentSession.ctx = handoffCtx
 		for _, p := range filteredReady {
-			content, pageErr := editor.PageContext(ctx, p)
+			content, pageErr := editor.PageContext(handoffCtx, p)
 			if pageErr != nil {
+				e.currentSession.ctx = prevSessionCtx
 				return nil, pageErr
 			}
 			if err := e.syncEditorPageIDs(p, content); err != nil {
+				e.currentSession.ctx = prevSessionCtx
 				return nil, err
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+		e.currentSession.ctx = prevSessionCtx
 		e.currentSession.input = pending.input
 		if !e.currentSession.Reader.Encryption().Encrypted {
 			e.currentSession.sourceInput = pending.input
 			e.currentSession.sourceFormat = pending.format
 		}
 		pending.input = nil
-		pending.importer = nil
+		if pending.importer != nil {
+			_ = pending.importer.Close()
+			pending.importer = nil
+		}
 		pending.finished.Store(true)
 		pending.markClosed()
 		e.source = nil
@@ -16587,16 +16719,46 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 					}
 					sess.editorSyncedMu.Unlock()
 				}
-				sess.lockFontScan()
-				sourceScan := sess.fontScan
-				if sourceScan == nil && sess.fontScanWorker != nil {
-					sourceScan = sess.fontScanWorker.fontScan
-				}
-				if sourceScan != nil {
-					sess.fontScan, _ = sourceScan.Refresh(sess.Renderer, changes.Pages)
+				if sess.tryLockFontScan() {
+					sess.fontScanStateMu.Lock()
+					sess.fontScanGen++
+					sess.fontsRead = false
+					sess.fontInfos = nil
+					oldFontWorker := sess.fontScanWorker
+					sess.fontScanWorker = nil
+					sourceScan := sess.fontScan
+					if sourceScan == nil && oldFontWorker != nil {
+						sourceScan = oldFontWorker.fontScan
+					}
+					sess.fontScan = nil
+					sess.fontScanStateMu.Unlock()
+					var refreshedScan *ofdgo.FontInfoScanner
+					if sourceScan != nil {
+						if e.forkLock != nil {
+							e.forkLock.Lock()
+						}
+						refreshedScan, _ = sourceScan.Refresh(sess.Renderer, changes.Pages)
+						if e.forkLock != nil {
+							e.forkLock.Unlock()
+						}
+					}
+					sess.fontScanStateMu.Lock()
+					sess.fontScan = refreshedScan
 					sess.fontAnnotations = sess.Renderer.RenderAnnotations()
+					sess.fontScanStateMu.Unlock()
+					sess.unlockFontScan()
+					if oldFontWorker != nil {
+						_ = oldFontWorker.close()
+					}
+				} else {
+					sess.fontScanStateMu.Lock()
+					sess.fontScanGen++
+					sess.fontsRead = false
+					sess.fontInfos = nil
+					sess.fontScan = nil
+					sess.fontScanWorker = nil
+					sess.fontScanStateMu.Unlock()
 				}
-				sess.unlockFontScan()
 				sess.sourceSyncGen.Add(1)
 				sess.editor = editor
 				sess.editing = true
@@ -16681,16 +16843,19 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 			}
 			nextSession.detailsUnchanged = sameDetails
 			if sameFonts {
-				e.currentSession.lockFontScan()
-				sourceScan := e.currentSession.fontScan
-				if sourceScan == nil && e.currentSession.fontScanWorker != nil {
-					sourceScan = e.currentSession.fontScanWorker.fontScan
+				if e.currentSession.tryLockFontScan() {
+					e.currentSession.fontScanStateMu.Lock()
+					sourceScan := e.currentSession.fontScan
+					if sourceScan == nil && e.currentSession.fontScanWorker != nil {
+						sourceScan = e.currentSession.fontScanWorker.fontScan
+					}
+					e.currentSession.fontScanStateMu.Unlock()
+					if sourceScan != nil {
+						nextSession.fontScan, _ = sourceScan.Refresh(nextSession.Renderer, changes.Pages)
+						nextSession.fontAnnotations = nextSession.Renderer.RenderAnnotations()
+					}
+					e.currentSession.unlockFontScan()
 				}
-				if sourceScan != nil {
-					nextSession.fontScan, _ = sourceScan.Refresh(nextSession.Renderer, changes.Pages)
-					nextSession.fontAnnotations = nextSession.Renderer.RenderAnnotations()
-				}
-				e.currentSession.unlockFontScan()
 				e.currentSession.transferSVGFontsTo(nextSession)
 			}
 			changed := make(map[int]struct{}, len(changes.Pages))

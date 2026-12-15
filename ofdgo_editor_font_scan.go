@@ -257,7 +257,16 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 	}()
 	maxWorkers := 1
 	if !retain && stream != nil && reader.DocumentIndex() == index {
-		maxWorkers = conversionWorkers(ctx)
+		runCtx := ctx
+		if reader.runtime != nil {
+			runCtx = reader.runtime.context(ctx)
+		}
+		maxWorkers = conversionWorkers(runCtx)
+		if reader.runtime != nil && ctx.Value(conversionPoolKey{}) == nil {
+			if limit := reader.runtime.parallelism(); limit > 0 && limit < maxWorkers {
+				maxWorkers = limit
+			}
+		}
 	}
 	for len(queue) != 0 {
 		if err := ctx.Err(); err != nil {
@@ -339,13 +348,15 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 											continue
 										}
 										outs[pos].err = readErr
-										continue
+										cancel()
+										return
 									}
 									res, streamErr := stream(batchCtx, &editorFontXML{name: target.name, data: data})
 									if streamErr != nil {
 										release()
 										outs[pos].err = streamErr
-										continue
+										cancel()
+										return
 									}
 									if res.handled {
 										release()
@@ -362,6 +373,21 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 					cancel()
 					if err := ctx.Err(); err != nil {
 						return nil, err
+					}
+					var canceledErr error
+					for _, out := range outs {
+						if out.err != nil {
+							if errors.Is(out.err, context.Canceled) {
+								if canceledErr == nil {
+									canceledErr = out.err
+								}
+								continue
+							}
+							return nil, out.err
+						}
+					}
+					if canceledErr != nil {
+						return nil, canceledErr
 					}
 					for pos, target := range batch {
 						if err := ctx.Err(); err != nil {

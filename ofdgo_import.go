@@ -185,7 +185,12 @@ func Import(ctx context.Context, input *Input, options ImportOptions) (*Editor, 
 // InputFormat 返回检测到的源文档格式标识（pdf、xps或oxps）
 // 返回: string 格式标识
 func (m *Importer) InputFormat() string {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return ""
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return ""
 	}
 	return m.session.Format()
@@ -194,7 +199,12 @@ func (m *Importer) InputFormat() string {
 // DocumentCount 返回源文档包内固定文档数量
 // 返回: int 文档数量
 func (m *Importer) DocumentCount() int {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return 0
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return 0
 	}
 	return m.session.DocumentCount()
@@ -203,7 +213,12 @@ func (m *Importer) DocumentCount() int {
 // PageCount 返回当前目标文档总页数
 // 返回: int 总页数
 func (m *Importer) PageCount() int {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return 0
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return 0
 	}
 	return m.session.PageCount()
@@ -213,7 +228,12 @@ func (m *Importer) PageCount() int {
 // 入参: index 零基页码
 // 返回: bool 是否已就绪
 func (m *Importer) Ready(index int) bool {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return false
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return false
 	}
 	return m.session.Ready(index)
@@ -261,7 +281,12 @@ func (m *Importer) ConvertPages(ctx context.Context, pages []int) error {
 // NeedsReset 判断导入会话是否因不可恢复错误而需要Reset重建，正常取消回滚后返回false
 // 返回: bool 是否需要重置会话
 func (m *Importer) NeedsReset() bool {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return false
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return false
 	}
 	return m.session.needsReset()
@@ -346,7 +371,12 @@ func (m *Importer) SyncReaderPages(ctx context.Context, target *Reader, pages []
 // 入参: target 目标阅读器, index 零基页码
 // 返回: bool 是否已同步
 func (m *Importer) PageSynced(target *Reader, index int) bool {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return false
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return false
 	}
 	return m.session.PageSynced(target, index)
@@ -494,6 +524,9 @@ func (m *Importer) Editor(ctx context.Context, readyPages ...int) (*Editor, erro
 		if err != nil {
 			return nil, err
 		}
+		session := m.session
+		m.session = nil
+		_ = session.Close()
 		return editor, nil
 	}
 	pages := readyPages

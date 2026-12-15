@@ -821,32 +821,40 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 	var pendingSpaces []*ColorSpace
 	var pendingTemplates []TemplatePage
 	var defPaths []string
+	var writtenFiles []string
+	defSeen := make(map[string]bool)
+	addDefPath := func(loc string) {
+		full := cleanPackagePath(target.ResPath(loc))
+		if full == "" || full == "." || defSeen[full] {
+			return
+		}
+		defSeen[full] = true
+		defPaths = append(defPaths, loc)
+	}
+	overwroteRes := false
 	for _, res := range e.resources {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		clean := ""
+		resFileChanged := false
 		if res.name != "" {
 			clean = cleanPackagePath(res.name)
 			if res.data != nil {
-				if prev, ok := baseSnap.files[clean]; !ok || !sameByteSlice(prev, res.data) {
+				if prev, ok := baseSnap.files[clean]; !ok || (!sameByteSlice(prev, res.data) && !bytes.Equal(prev, res.data)) {
 					ensureFiles()
 					nextFiles[clean] = res.data
 					nextNames[clean] = true
+					writtenFiles = append(writtenFiles, clean)
+					resFileChanged = true
+					if ok {
+						overwroteRes = true
+					}
 				}
 			}
 		}
 		if tpl, ok := parseOwnedTemplateResource(res); ok {
-			found := false
-			for _, existing := range baseSnap.templates {
-				if existing.ID == tpl.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				pendingTemplates = append(pendingTemplates, tpl)
-			}
+			pendingTemplates = append(pendingTemplates, tpl)
 		}
 		if res.font != nil {
 			f := *res.font
@@ -879,8 +887,8 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		}
 		if res.definition() != "" && clean != "" {
 			fullPath := target.ResPath("/" + clean)
-			if !baseSnap.resourcesRead[fullPath] {
-				defPaths = append(defPaths, "/"+clean)
+			if !baseSnap.resourcesRead[fullPath] || resFileChanged {
+				addDefPath("/" + clean)
 			}
 		}
 	}
@@ -892,26 +900,50 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			pageLocs[cleanPackagePath(target.ResPath(p.BaseLoc))] = true
 		}
 		srcChanged := false
-		for name, data := range e.source.reader.files {
+		var srcChangedFiles map[string]bool
+		for name, data := range e.source.reader.currentFiles() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if pageLocs[name] || name == "OFD.xml" || name == "Doc_0/Document.xml" || name == target.documentRoot {
 				continue
 			}
-			if prev, ok := baseSnap.files[name]; ok && sameByteSlice(prev, data) {
+			if prev, ok := baseSnap.files[name]; ok && (sameByteSlice(prev, data) || bytes.Equal(prev, data)) {
 				continue
 			}
 			ensureFiles()
+			if _, existed := baseSnap.files[name]; existed {
+				overwroteRes = true
+			}
 			nextFiles[name] = data
 			nextNames[name] = true
+			writtenFiles = append(writtenFiles, name)
+			if srcChangedFiles == nil {
+				srcChangedFiles = make(map[string]bool)
+			}
+			srcChangedFiles[name] = true
 			srcChanged = true
 		}
 		if srcDoc := e.source.document; srcDoc != nil {
-			if len(srcDoc.CommonData.TemplatePage) != len(baseSnap.templates) {
-				pendingTemplates = append(pendingTemplates, srcDoc.CommonData.TemplatePage...)
+			for _, loc := range srcDoc.CommonData.DocumentRes {
+				if !slices.Contains(target.doc.CommonData.DocumentRes, loc) {
+					target.doc.CommonData.DocumentRes = append(target.doc.CommonData.DocumentRes, loc)
+					addDefPath(loc)
+				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
+					addDefPath(loc)
+					overwroteRes = true
+				}
 			}
-			if srcDoc.Annotations != "" && (target.doc.Annotations != srcDoc.Annotations || srcChanged) {
+			for _, loc := range srcDoc.CommonData.PublicRes {
+				if !slices.Contains(target.doc.CommonData.PublicRes, loc) {
+					target.doc.CommonData.PublicRes = append(target.doc.CommonData.PublicRes, loc)
+					addDefPath(loc)
+				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
+					addDefPath(loc)
+					overwroteRes = true
+				}
+			}
+			if target.doc.Annotations != srcDoc.Annotations || (srcDoc.Annotations != "" && srcChanged) {
 				updateAnnotations = true
 				pendingAnnotations = srcDoc.Annotations
 			}
@@ -925,6 +957,7 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		}
 		parseView := Reader{
 			ofd:           target.ofd,
+			zip:           target.zip,
 			rootDir:       target.rootDir,
 			documentIndex: target.documentIndex,
 			documentRoot:  target.documentRoot,
@@ -932,6 +965,8 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			fileIndex:     target.fileIndex,
 			encrypted:     target.encryptedSource(),
 			runtime:       target.runtime,
+			compatibility: target.compatibility,
+			archiveLower:  target.archiveLower,
 			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
 		}
 		for _, defPath := range defPaths {
@@ -1076,26 +1111,32 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			nextSnap.compositeUnitCache = resView.compositeGraphicUnitCache
 		}
 	}
+	overwroteTemplates := false
+	var desiredTemplates []TemplatePage
+	if e.source != nil && e.source.document != nil {
+		desiredTemplates = slices.Clone(e.source.document.CommonData.TemplatePage)
+	} else {
+		desiredTemplates = slices.Clone(baseSnap.templates)
+	}
 	if len(pendingTemplates) != 0 {
-		existingTpl := make(map[string]bool, len(baseSnap.templates))
-		for _, tpl := range baseSnap.templates {
+		existingTpl := make(map[string]bool, len(desiredTemplates))
+		for _, tpl := range desiredTemplates {
 			existingTpl[tpl.ID] = true
 		}
-		var addedTpl []TemplatePage
 		for _, tpl := range pendingTemplates {
 			if !existingTpl[tpl.ID] {
-				addedTpl = append(addedTpl, tpl)
+				desiredTemplates = append(desiredTemplates, tpl)
 				existingTpl[tpl.ID] = true
 			}
 		}
-		if len(addedTpl) != 0 {
-			nextTemplates := make([]TemplatePage, len(baseSnap.templates)+len(addedTpl))
-			copy(nextTemplates, baseSnap.templates)
-			copy(nextTemplates[len(baseSnap.templates):], addedTpl)
-			target.doc.CommonData.TemplatePage = nextTemplates
-			nextSnap.templates = nextTemplates
-			snapChanged = true
+	}
+	if !slices.Equal(desiredTemplates, baseSnap.templates) {
+		if len(desiredTemplates) < len(baseSnap.templates) || !slices.Equal(desiredTemplates[:len(baseSnap.templates)], baseSnap.templates) {
+			overwroteTemplates = true
 		}
+		target.doc.CommonData.TemplatePage = desiredTemplates
+		nextSnap.templates = desiredTemplates
+		snapChanged = true
 	}
 	if updateAnnotations {
 		target.doc.Annotations = pendingAnnotations
@@ -1129,6 +1170,24 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		target.imageCatalog = nil
 		target.resourceInfoCache = nil
 		target.sharedResourceList = nil
+		target.declaredFonts = nil
+		target.resFiles = nil
+		target.fontResourcesRead = false
+		parsedPaths := make(map[string]bool, len(pendingParsed))
+		for _, parsed := range pendingParsed {
+			if parsed != nil {
+				parsedPaths[cleanPackagePath(parsed.path)] = true
+			}
+		}
+		for _, name := range writtenFiles {
+			target.deleteCachedFontFaces(name)
+			if target.resFileCache != nil && !parsedPaths[name] {
+				delete(target.resFileCache, name)
+			}
+		}
+	} else if len(pendingFonts) != 0 || len(pendingParsed) != 0 || updateAnnotations || overwroteTemplates {
+		target.declaredFonts = nil
+		target.resFiles = nil
 		target.fontResourcesRead = false
 	}
 	for _, item := range dirtyHeaders {
@@ -1137,11 +1196,8 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			target.pageHeaders.put(item.path, item.header, item.source)
 		}
 	}
-	if snapChanged {
-		target.publishLiveSnapshot(&nextSnap)
-		if overwroteMemPage && target.liveState != nil {
-			target.liveState.overwriteRev.Add(1)
-		}
+	if snapChanged || updateAnnotations {
+		target.publishLiveSnapshotOverwrite(&nextSnap, overwroteMemPage || overwroteTemplates || overwroteRes || updateAnnotations)
 	}
 	return nil
 }

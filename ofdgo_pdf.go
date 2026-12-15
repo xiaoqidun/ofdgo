@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
@@ -128,7 +129,7 @@ type pdfPageWorker struct {
 	importer   *pdfImporter
 	idMap      map[string]string
 	serialOnly bool
-	dirty      bool
+	dirty      atomic.Bool
 }
 
 // pdfPageWorkerPool 管理常驻可复用的PDF并发页面转换工作槽，消除高频小批量翻页的冷启动与字体重复注册
@@ -2707,37 +2708,43 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 		importer.formRefCounts = formCounts
 		importer.sharedImages.setRefCounts(imageCounts)
 	}
-	fingerprintLeaders := make(map[[32]byte]int)
-	duplicateOf := make(map[int]int)
-	duplicateGroups := make(map[int][]int)
+	var duplicateOf map[int]int
+	var duplicateGroups map[int][]int
 	var duplicateOrder []int
 	var leaders []int
-	for index, page := range importer.pageOrder {
-		if !p.ready[index] {
-			continue
-		}
-		if fp, ok := importer.pageContentFingerprint(ctx, page); ok {
-			if _, exists := fingerprintLeaders[fp]; !exists {
-				fingerprintLeaders[fp] = index
-			}
-		}
-	}
-	for _, index := range pending {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if fp, ok := importer.pageContentFingerprint(ctx, importer.pageOrder[index]); ok {
-			if leader, exists := fingerprintLeaders[fp]; exists {
-				duplicateOf[index] = leader
-				if len(duplicateGroups[leader]) == 0 {
-					duplicateOrder = append(duplicateOrder, leader)
-				}
-				duplicateGroups[leader] = append(duplicateGroups[leader], index)
+	if !applyTemplates || p.transferred {
+		leaders = pending
+	} else {
+		fingerprintLeaders := make(map[[32]byte]int)
+		duplicateOf = make(map[int]int)
+		duplicateGroups = make(map[int][]int)
+		for index, page := range importer.pageOrder {
+			if !p.ready[index] {
 				continue
 			}
-			fingerprintLeaders[fp] = index
+			if fp, ok := importer.pageContentFingerprint(ctx, page); ok {
+				if _, exists := fingerprintLeaders[fp]; !exists {
+					fingerprintLeaders[fp] = index
+				}
+			}
 		}
-		leaders = append(leaders, index)
+		for _, index := range pending {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if fp, ok := importer.pageContentFingerprint(ctx, importer.pageOrder[index]); ok {
+				if leader, exists := fingerprintLeaders[fp]; exists {
+					duplicateOf[index] = leader
+					if len(duplicateGroups[leader]) == 0 {
+						duplicateOrder = append(duplicateOrder, leader)
+					}
+					duplicateGroups[leader] = append(duplicateGroups[leader], index)
+					continue
+				}
+				fingerprintLeaders[fp] = index
+			}
+			leaders = append(leaders, index)
+		}
 	}
 	workers := 1
 	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil && len(leaders) > 1 {
@@ -2760,7 +2767,7 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 			return err
 		}
 	}
-	if applyTemplates && len(duplicateOrder) != 0 {
+	if applyTemplates && !p.transferred && len(duplicateOrder) != 0 {
 		if err := p.applyDuplicatePageTemplates(ctx, duplicateOrder, duplicateGroups); err != nil {
 			return err
 		}
@@ -2853,13 +2860,13 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 			drained := <-results
 			received++
 			if len(drained.addedResources) > 0 && drained.workerSlot >= 0 && drained.workerSlot < len(poolWorkers) {
-				poolWorkers[drained.workerSlot].dirty = true
+				poolWorkers[drained.workerSlot].dirty.Store(true)
 			}
 			recordWorkerErr(drained.err)
 		}
 		for _, pendingRes := range readyResults {
 			if len(pendingRes.addedResources) > 0 && pendingRes.workerSlot >= 0 && pendingRes.workerSlot < len(poolWorkers) {
-				poolWorkers[pendingRes.workerSlot].dirty = true
+				poolWorkers[pendingRes.workerSlot].dirty.Store(true)
 			}
 		}
 		wg.Wait()
@@ -2885,7 +2892,7 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 			delete(readyResults, index)
 			if res.err != nil {
 				if len(res.addedResources) > 0 && res.workerSlot >= 0 && res.workerSlot < len(poolWorkers) {
-					poolWorkers[res.workerSlot].dirty = true
+					poolWorkers[res.workerSlot].dirty.Store(true)
 				}
 				firstErr = res.err
 				break
@@ -2897,7 +2904,7 @@ func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []
 				}
 			} else if err := p.commitParallelPageResult(ctx, index, res, poolWorkers[res.workerSlot].idMap); err != nil {
 				if len(res.addedResources) > 0 && res.workerSlot >= 0 && res.workerSlot < len(poolWorkers) {
-					poolWorkers[res.workerSlot].dirty = true
+					poolWorkers[res.workerSlot].dirty.Store(true)
 				}
 				firstErr = err
 				break
@@ -2980,7 +2987,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 			return workerReader.WalkPage(ctx, page, visitor)
 		}); err != nil {
 			if len(workerEditor.resources) > resStart || workerEditor.source != nil {
-				worker.dirty = true
+				worker.dirty.Store(true)
 			}
 			workerImporter.clearPageState()
 			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
@@ -2995,7 +3002,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 			workerImporter.usedReferences = false
 			if workerEditor.source != nil || len(workerEditor.resources) > resStart {
 				worker.serialOnly = true
-				worker.dirty = true
+				worker.dirty.Store(true)
 			}
 			workerImporter.clearPageState()
 			res.needsSerial = true
@@ -3009,7 +3016,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 			objects, err = workerImporter.objects.data(ctx)
 			if err != nil {
 				if len(workerEditor.resources) > resStart {
-					worker.dirty = true
+					worker.dirty.Store(true)
 				}
 				workerImporter.clearPageState()
 				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
@@ -3020,7 +3027,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 			objects, mergedText, err = workerImporter.mergeAdjacentTextObjects(objects)
 			if err != nil {
 				if len(workerEditor.resources) > resStart {
-					worker.dirty = true
+					worker.dirty.Store(true)
 				}
 				workerImporter.clearPageState()
 				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
@@ -3031,7 +3038,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 			objects, err = workerImporter.sharedClipObjects(objects)
 			if err != nil {
 				if len(workerEditor.resources) > resStart {
-					worker.dirty = true
+					worker.dirty.Store(true)
 				}
 				workerImporter.clearPageState()
 				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
@@ -3042,7 +3049,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 				bindings, err = workerImporter.objects.structureBindings(ctx)
 				if err != nil {
 					if len(workerEditor.resources) > resStart {
-						worker.dirty = true
+						worker.dirty.Store(true)
 					}
 					workerImporter.clearPageState()
 					res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
@@ -3074,7 +3081,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 					workerImporter.preparedAnnotations = nil
 					if workerEditor.source != nil || len(workerEditor.resources) > resStart {
 						worker.serialOnly = true
-						worker.dirty = true
+						worker.dirty.Store(true)
 					}
 					workerImporter.clearPageState()
 					if annotErr != nil && ctx.Err() != nil {
@@ -3092,7 +3099,7 @@ func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jo
 			}
 		} else if workerEditor.source != nil {
 			worker.serialOnly = true
-			worker.dirty = true
+			worker.dirty.Store(true)
 			workerImporter.clearPageState()
 			res.needsSerial = true
 			results <- res
@@ -3386,7 +3393,11 @@ func (p *pdfImport) ensureDuplicatePageTemplate(ctx context.Context, leader int)
 		}
 	}
 	importer := p.importer
-	page := &importer.editor.pages[leader]
+	editorIdx := importer.resolveEditorPageIndex(leader)
+	if editorIdx < 0 || editorIdx >= len(importer.editor.pages) {
+		return "", nil
+	}
+	page := &importer.editor.pages[editorIdx]
 	if len(page.Content.Layer) == 0 || len(page.Content.Layer[0].Objects) == 0 {
 		if p.dupTemplates == nil {
 			p.dupTemplates = make(map[int]string)
@@ -3417,6 +3428,11 @@ func (p *pdfImport) ensureDuplicatePageTemplate(ctx context.Context, leader int)
 // 返回: error 动作、注解或取消错误
 func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int) (err error) {
 	importer := p.importer
+	editorIdx := importer.resolveEditorPageIndex(index)
+	if editorIdx < 0 || editorIdx >= len(importer.editor.pages) {
+		p.setReady(index, true)
+		return nil
+	}
 	tplID, err := p.ensureDuplicatePageTemplate(ctx, leader)
 	if err != nil {
 		return err
@@ -3426,7 +3442,7 @@ func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int)
 		p.finishPageCommit(ctx, index, tx, false, false, &err)
 	}()
 	if tplID != "" {
-		target := &importer.editor.pages[index]
+		target := &importer.editor.pages[editorIdx]
 		target.Template = append(target.Template, Template{TemplateID: tplID, ZOrder: "Background"})
 	}
 	ctx = importer.runtime.context(ctx)
@@ -3478,7 +3494,11 @@ func (p *pdfImport) applyDuplicatePageTemplates(ctx context.Context, leaders []i
 			continue
 		}
 		for _, follower := range followers {
-			target := &p.importer.editor.pages[follower]
+			editorIdx := p.importer.resolveEditorPageIndex(follower)
+			if editorIdx < 0 || editorIdx >= len(p.importer.editor.pages) {
+				continue
+			}
+			target := &p.importer.editor.pages[editorIdx]
 			if !slices.ContainsFunc(target.Template, func(item Template) bool { return item.TemplateID == tplID }) {
 				target.Template = append(target.Template, Template{TemplateID: tplID, ZOrder: "Background"})
 				p.invalidateLivePages(follower)
@@ -3611,7 +3631,7 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 		}
 	}
 	needRes := len(editor.resources) > l.syncedResCount
-	needSource := editor.source != nil && editor.source.reader != nil && (len(editor.source.reader.files) > 0 || editor.source.document != nil && len(editor.source.document.CommonData.TemplatePage) != len(target.doc.CommonData.TemplatePage))
+	needSource := editor.source != nil && editor.source.reader != nil && (len(editor.source.reader.currentFiles()) > 0 || editor.source.document != nil && len(editor.source.document.CommonData.TemplatePage) != len(target.doc.CommonData.TemplatePage))
 	needDest := editor.pdfDestinations != nil && len(editor.pdfDestinations.targets) != l.syncedDestLen
 	needOutlines := len(editor.outlines) > 0 && !sameByteSlice(l.syncedOutlines, editor.outlines)
 	if len(needPages) == 0 && !needRes && !needSource && !needDest && !needOutlines && target.encryption == editor.encryption {
@@ -3651,6 +3671,8 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 	var pendingSpaces []*ColorSpace
 	var pendingTemplates []TemplatePage
 	var defPaths []string
+	var writtenFiles []string
+	overwrote := false
 	nextResCount := l.syncedResCount
 	if needRes {
 		ensureMaps()
@@ -3663,8 +3685,14 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 			if res.name != "" {
 				clean = cleanPackagePath(res.name)
 				if res.data != nil {
-					nextFiles[clean] = res.data
-					nextNames[clean] = true
+					if prev, exists := baseSnap.files[clean]; !exists || (!sameByteSlice(prev, res.data) && !bytes.Equal(prev, res.data)) {
+						if exists {
+							overwrote = true
+						}
+						nextFiles[clean] = res.data
+						nextNames[clean] = true
+						writtenFiles = append(writtenFiles, clean)
+					}
 				}
 			}
 			if tpl, ok := parseOwnedTemplateResource(res); ok {
@@ -3709,19 +3737,30 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 	var pendingActions []Action
 	if needSource {
 		srcChanged := false
-		for name, data := range editor.source.reader.files {
+		for name, data := range editor.source.reader.currentFiles() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if l.pageLocs[name] || name == "OFD.xml" || name == "Doc_0/Document.xml" || name == target.documentRoot {
 				continue
 			}
-			if prev, ok := l.sourceFiles[name]; ok && sameByteSlice(prev, data) {
+			if prev, ok := l.sourceFiles[name]; ok && (sameByteSlice(prev, data) || bytes.Equal(prev, data)) {
+				continue
+			}
+			if prev, exists := baseSnap.files[name]; exists && (sameByteSlice(prev, data) || bytes.Equal(prev, data)) {
+				if pendingSourceFiles == nil {
+					pendingSourceFiles = make(map[string][]byte)
+				}
+				pendingSourceFiles[name] = prev
 				continue
 			}
 			ensureMaps()
+			if _, exists := baseSnap.files[name]; exists {
+				overwrote = true
+			}
 			nextFiles[name] = data
 			nextNames[name] = true
+			writtenFiles = append(writtenFiles, name)
 			if pendingSourceFiles == nil {
 				pendingSourceFiles = make(map[string][]byte)
 			}
@@ -3767,6 +3806,9 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 			if err != nil {
 				return err
 			}
+			if baseSnap.memPages[pagePath] != nil || baseSnap.pageReady[page.ID] {
+				overwrote = true
+			}
 			delete(nextFiles, pagePath)
 			nextNames[pagePath] = true
 			nextReady[page.ID] = true
@@ -3794,6 +3836,7 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 	if len(defPaths) > 0 {
 		parseView := Reader{
 			ofd:           target.ofd,
+			zip:           target.zip,
 			rootDir:       target.rootDir,
 			documentIndex: target.documentIndex,
 			documentRoot:  target.documentRoot,
@@ -3801,6 +3844,8 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 			fileIndex:     target.fileIndex,
 			encrypted:     target.encryptedSource(),
 			runtime:       target.runtime,
+			compatibility: target.compatibility,
+			archiveLower:  target.archiveLower,
 			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
 		}
 		for _, defPath := range defPaths {
@@ -4027,10 +4072,32 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 		target.imageCatalog = nil
 		target.resourceInfoCache = nil
 		target.sharedResourceList = nil
+		target.declaredFonts = nil
+		target.resFiles = nil
+		target.fontResourcesRead = false
+		parsedPaths := make(map[string]bool, len(pendingParsed))
+		for _, parsed := range pendingParsed {
+			if parsed != nil {
+				parsedPaths[cleanPackagePath(parsed.path)] = true
+			}
+		}
+		for _, name := range writtenFiles {
+			target.deleteCachedFontFaces(name)
+			if target.resFileCache != nil && !parsedPaths[name] {
+				delete(target.resFileCache, name)
+			}
+		}
+	} else if len(pendingFonts) != 0 || len(pendingParsed) != 0 {
+		target.declaredFonts = nil
+		target.resFiles = nil
 		target.fontResourcesRead = false
 	}
 	if snapChanged {
-		target.publishAppendOnlyLiveSnapshot(&nextSnap)
+		if overwrote {
+			target.publishLiveSnapshot(&nextSnap)
+		} else {
+			target.publishAppendOnlyLiveSnapshot(&nextSnap)
+		}
 	}
 	if len(pendingMemPages) > 0 || nextFiles != nil {
 		l.mu.Lock()
@@ -4409,7 +4476,7 @@ func (pool *pdfPageWorkerPool) acquire(p *pdfImport, ctx context.Context, count,
 	}
 	for i := range count {
 		w := pool.workers[i]
-		if w == nil || w.dirty || w.serialOnly || w.editor == nil || w.editor.source != nil {
+		if w == nil || w.dirty.Load() || w.serialOnly || w.editor == nil || w.editor.source != nil {
 			if w != nil {
 				w.close()
 			}
@@ -4561,12 +4628,13 @@ func (p *pdfImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, 
 		_ = p.Close()
 		return editor, nil
 	}
-	editor.pendingImport = &editorPendingImport{
+	editor.attachPendingImport(&editorPendingImport{
 		session:        p,
 		lazy:           p,
 		sourcePageByID: sourceByID,
 		baseRevision:   editor.revision,
-	}
+	})
+	editor.syncPendingReadySeq()
 	return editor, nil
 }
 

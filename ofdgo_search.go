@@ -1710,48 +1710,137 @@ func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page,
 // 入参: data 页面XML原文, needle 已规范化的紧凑查询锚点, fold 是否执行大小写折叠
 // 返回: bool 是否可能命中或需回退完整解析
 func precheckRawPageTextBytes(data []byte, needle string, fold bool) bool {
-	if bytes.Contains(data, []byte("CompositeObject")) || bytes.Contains(data, []byte("Template")) || bytes.Contains(data, []byte("<!DOCTYPE")) || bytes.Contains(data, []byte("<![CDATA[")) || bytes.Contains(data, []byte("<!--")) {
+	if bytes.Contains(data, []byte("CompositeObject")) || bytes.Contains(data, []byte("Template")) || bytes.Contains(data, []byte("Visible")) || bytes.Contains(data, []byte("Background")) || bytes.Contains(data, []byte("Foreground")) || bytes.Contains(data, []byte("<!DOCTYPE")) || bytes.Contains(data, []byte("<![CDATA[")) || bytes.Contains(data, []byte("<!--")) {
 		return true
 	}
-	first := bytes.Index(data, []byte("TextCode"))
-	if first < 0 {
-		trimmed := bytes.TrimSpace(data)
-		if len(trimmed) < 4 || trimmed[0] != '<' || trimmed[len(trimmed)-1] != '>' {
-			return true
-		}
-		return false
-	}
 	n := len(data)
-	i := first
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	var stackBuf [32][]byte
+	stack := stackBuf[:0]
+	rootDone := false
+	layerCount := 0
+	inTextCode := false
 	var sb strings.Builder
 	for i < n {
-		if i > first {
-			rel := bytes.Index(data[i:], []byte("TextCode"))
-			if rel < 0 {
-				break
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			for j := i; j < n; j++ {
+				if !isXMLByteSpace(data[j]) {
+					return true
+				}
 			}
-			i += rel
+			break
 		}
-		after := i + 8
-		if after >= n || (!isXMLByteSpace(data[after]) && data[after] != '>' && data[after] != '/') {
-			i = after
+		seg := data[i : i+rel]
+		if len(seg) > 0 {
+			if len(stack) == 0 {
+				for _, b := range seg {
+					if !isXMLByteSpace(b) {
+						return true
+					}
+				}
+			} else if inTextCode {
+				if bytes.IndexByte(seg, '\\') >= 0 {
+					return true
+				}
+				if bytes.IndexByte(seg, '&') >= 0 {
+					if !writeSimpleXMLUnescaped(&sb, seg) {
+						return true
+					}
+				} else {
+					sb.Write(seg)
+				}
+			} else if bytes.IndexByte(seg, '&') >= 0 {
+				return true
+			}
+		}
+		i += rel
+		if i+1 >= n {
+			return true
+		}
+		next := data[i+1]
+		if next == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return true
+			}
+			i += 2 + end + 2
 			continue
 		}
-		if i == 0 || (data[i-1] != '<' && data[i-1] != ':') {
-			i = after
+		if next == '!' {
+			return true
+		}
+		if next == '/' {
+			if len(stack) == 0 {
+				return true
+			}
+			pos := i + 2
+			nameStart := pos
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' {
+				if data[pos] == '<' || data[pos] == '/' || data[pos] == '"' || data[pos] == '\'' {
+					return true
+				}
+				pos++
+			}
+			if pos == nameStart {
+				return true
+			}
+			closeName := data[nameStart:pos]
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '>' {
+				return true
+			}
+			top := stack[len(stack)-1]
+			if !bytes.Equal(top, closeName) {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+			inTextCode = false
+			if len(stack) == 0 {
+				rootDone = true
+			}
+			i = pos + 1
 			continue
 		}
-		if data[i-1] == ':' {
-			k := i - 2
-			for k >= 0 && data[k] != '<' && !isXMLByteSpace(data[k]) && data[k] != '>' && data[k] != '/' {
-				k--
+		if rootDone {
+			return true
+		}
+		pos := i + 1
+		nameStart := pos
+		colon := -1
+		for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+			b := data[pos]
+			if b == '<' || b == '"' || b == '\'' || b == '=' {
+				return true
 			}
-			if k < 0 || data[k] != '<' {
-				i = after
-				continue
+			if b == ':' {
+				if colon >= 0 {
+					return true
+				}
+				colon = pos
+			}
+			pos++
+		}
+		if pos == nameStart || colon == nameStart || colon == pos-1 {
+			return true
+		}
+		fullName := data[nameStart:pos]
+		local := fullName
+		if colon >= 0 {
+			local = data[colon+1 : pos]
+		}
+		if bytes.Equal(local, []byte("Layer")) {
+			layerCount++
+			if layerCount > 1 {
+				return true
 			}
 		}
-		pos := after
+		isTextCode := bytes.Equal(local, []byte("TextCode"))
 		attrStart := pos
 		selfClose := false
 		for {
@@ -1773,50 +1862,60 @@ func precheckRawPageTextBytes(data []byte, needle string, fold bool) bool {
 				pos += 2
 				break
 			}
-			q := bytes.IndexAny(data[pos:], `"'`)
-			if q < 0 {
+			aStart := pos
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '=' {
+				b := data[pos]
+				if b == '<' || b == '>' || b == '/' || b == '"' || b == '\'' {
+					return true
+				}
+				pos++
+			}
+			if pos == aStart {
 				return true
 			}
-			quote := data[pos+q]
-			pos += q + 1
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '=' {
+				return true
+			}
+			pos++
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
+				return true
+			}
+			quote := data[pos]
+			pos++
+			valStart := pos
 			endQ := bytes.IndexByte(data[pos:], quote)
-			if endQ < 0 {
+			if endQ < 0 || bytes.IndexByte(data[valStart:valStart+endQ], '<') >= 0 {
 				return true
 			}
 			pos += endQ + 1
-		}
-		if bytes.Contains(data[attrStart:pos], []byte("Index")) {
-			return true
-		}
-		if selfClose {
-			i = pos
-			continue
-		}
-		textStart := pos
-		closeRel := bytes.IndexByte(data[textStart:], '<')
-		if closeRel < 0 {
-			return true
-		}
-		seg := data[textStart : textStart+closeRel]
-		if bytes.IndexByte(seg, '\\') >= 0 {
-			return true
-		}
-		if bytes.IndexByte(seg, '&') >= 0 {
-			if !writeSimpleXMLUnescaped(&sb, seg) {
+			if pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
 				return true
 			}
-		} else {
-			sb.Write(seg)
 		}
-		closePos := textStart + closeRel
-		if closePos+2 >= n || data[closePos+1] != '/' {
+		if isTextCode && bytes.Contains(data[attrStart:pos], []byte("Index")) {
 			return true
 		}
-		closeEnd := bytes.IndexByte(data[closePos+2:], '>')
-		if closeEnd < 0 {
-			return true
+		if !selfClose {
+			if inTextCode || len(stack) >= len(stackBuf) {
+				return true
+			}
+			stack = append(stack, fullName)
+			if isTextCode {
+				inTextCode = true
+			}
+		} else if len(stack) == 0 {
+			rootDone = true
 		}
-		i = closePos + 2 + closeEnd + 1
+		i = pos
+	}
+	if !rootDone || len(stack) != 0 {
+		return true
 	}
 	if sb.Len() == 0 {
 		return false

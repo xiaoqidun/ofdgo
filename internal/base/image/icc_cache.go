@@ -28,6 +28,16 @@ const (
 	srgbEquivCacheMaxSize = 128
 )
 
+// globalICCCache、srgbEquivMu与srgbEquivCache保存全局只读ICC解析与sRGB等价校验缓存
+var (
+	globalICCCache = &iccColorCache{
+		entries: make(map[[32]byte]*list.Element, iccCacheCapacity),
+		order:   list.New(),
+	}
+	srgbEquivMu    sync.RWMutex
+	srgbEquivCache = make(map[srgbEquivKey]bool, srgbEquivCacheMaxSize)
+)
+
 // iccCacheItem 保存按SHA-256索引的已解析ICC色彩空间
 type iccCacheItem struct {
 	key   [32]byte
@@ -46,16 +56,6 @@ type iccColorCache struct {
 	entries map[[32]byte]*list.Element
 	order   *list.List
 }
-
-// globalICCCache、srgbEquivMu与srgbEquivCache保存全局只读ICC解析与sRGB等价校验缓存
-var (
-	globalICCCache = &iccColorCache{
-		entries: make(map[[32]byte]*list.Element, iccCacheCapacity),
-		order:   list.New(),
-	}
-	srgbEquivMu    sync.RWMutex
-	srgbEquivCache = make(map[srgbEquivKey]bool, srgbEquivCacheMaxSize)
-)
 
 // CachedICCColorSpace 按ICC原始字节SHA-256摘要缓存并复用只读pdfgo.ColorSpace
 // 入参: data ICC原始字节
