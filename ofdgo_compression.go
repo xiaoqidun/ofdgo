@@ -113,8 +113,11 @@ type CompressionOptions struct {
 	MaxDPI  int              `json:"maxDPI,omitempty"`
 }
 
-// WriteOptions 配置OFD输出副本，不修改编辑资源和撤销记录
-type WriteOptions struct{ Compression CompressionOptions }
+// WriteOptions 配置文档输出副本的版式格式与压缩策略，Format为空默认OFD，不修改编辑资源和撤销记录
+type WriteOptions struct {
+	Format      string
+	Compression CompressionOptions
+}
 
 // packageScanSnapshot 维护单次输出会话级不可变扫描快照与签名探针缓存，将多遍全包XML重解收敛为单遍
 type packageScanSnapshot struct {
@@ -829,10 +832,17 @@ func outputZIPExtra(extra []byte) []byte {
 	return append(output, extra[start:]...)
 }
 
-// WriteToWithOptions 按压缩策略写出OFD，签名文档不额外改写资源内容
+// WriteToWithOptions 按指定版式格式与压缩策略写出文档，Format为空默认OFD，签名文档不额外改写OFD资源内容
 // 入参: ctx 取消Context, writer 输出流, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, options WriteOptions) (int64, error) {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	if format != FormatOFD {
+		return e.writeDocumentFormat(ctx, writer, format, nil, options.Compression)
+	}
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
@@ -845,12 +855,25 @@ func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, optio
 	return snapshot.WriteTo(convertWriter{ctx: ctx, writer: writer, count: &count})
 }
 
-// WritePagesTo 按指定顺序另存页面，仅为所选页面准备资源和压缩计划
+// WritePagesTo 按指定顺序与版式格式另存页面，Format为空默认OFD，仅为所选页面准备资源和压缩计划
 // 保留关联资源、目录、注释和签章外观，生成新文档标识，不改变原文档和撤销记录
 // 签章外观不代表原签名在导出文档中仍有效，页码不可重复或为空
 // 入参: ctx 取消Context, writer 输出流, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []int, options WriteOptions) (int64, error) {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	if format != FormatOFD {
+		if len(indexes) == 0 {
+			return 0, fmt.Errorf("at least one page is required")
+		}
+		if err := e.validatePageIndexes(indexes); err != nil {
+			return 0, err
+		}
+		return e.writeDocumentFormat(ctx, writer, format, indexes, options.Compression)
+	}
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
@@ -876,6 +899,9 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 	if target == nil {
 		return 0, ErrSaveTarget
 	}
+	if _, err := normalizeDocumentFormat(options.Format); err != nil {
+		return 0, err
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -896,6 +922,72 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 		return n, err
 	}
 	return n, tx.Commit()
+}
+
+// writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS或OpenXPS固定版式文档
+// 入参: ctx 取消Context, writer 输出流, format 目标版式格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略
+// 返回: int64 已写入字节数, error 渲染或写入错误
+func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, compression CompressionOptions) (int64, error) {
+	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
+	ctx = e.runtime.context(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := compression.Validate(); err != nil {
+		return 0, err
+	}
+	progress := editorProgress(e.OnWriteProgress).withContext(ctx)
+	reader, err := e.readerContext(ctx, progress)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+	var count int64
+	counting := convertWriter{ctx: ctx, writer: writer, count: &count}
+	bw := acquireConvertBufioWriter(counting)
+	defer releaseConvertBufioWriter(bw)
+	renderer := e.newRenderer(reader)
+	renderer.SetCompression(compression)
+	renderer.OnExportProgress = func(completed, total int) error {
+		return progress("export", completed, total)
+	}
+	if len(indexes) > 0 && !slices.IsSorted(indexes) {
+		contents := make([]*PageContent, len(indexes))
+		for i, index := range indexes {
+			page, pageErr := reader.PageContentByIndexContext(ctx, index)
+			if pageErr != nil {
+				return 0, pageErr
+			}
+			contents[i] = page
+		}
+		switch format {
+		case FormatPDF:
+			err = renderer.RenderPagesToPDFContext(ctx, contents, bw)
+		case FormatXPS:
+			err = renderer.RenderPagesToXPSContext(ctx, contents, bw)
+		case FormatOXPS:
+			err = renderer.RenderPagesToOpenXPSContext(ctx, contents, bw)
+		default:
+			return 0, fmt.Errorf("unsupported document format %q", format)
+		}
+	} else {
+		switch format {
+		case FormatPDF:
+			err = renderer.RenderToMultiPagePDFContext(ctx, bw, indexes...)
+		case FormatXPS:
+			err = renderer.RenderToMultiPageXPSContext(ctx, bw, indexes...)
+		case FormatOXPS:
+			err = renderer.RenderToMultiPageOpenXPSContext(ctx, bw, indexes...)
+		default:
+			return 0, fmt.Errorf("unsupported document format %q", format)
+		}
+	}
+	if err == nil {
+		err = bw.Flush()
+	}
+	return count, err
 }
 
 // compressor 获取当前输出独占的压缩器，重置后不复用上一次编码状态

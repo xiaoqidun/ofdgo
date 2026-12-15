@@ -1197,6 +1197,17 @@ func OutputFormats() []OutputFormat {
 	}
 }
 
+// DocumentFormats 返回支持直接另存的固定版式文档格式列表
+// 返回: []OutputFormat 固定版式文档格式列表
+func DocumentFormats() []OutputFormat {
+	return []OutputFormat{
+		{Value: FormatOFD, Label: "OFD", Extension: FormatOFD, MIME: "application/ofd"},
+		{Value: FormatPDF, Label: "PDF", Extension: FormatPDF, MIME: "application/pdf"},
+		{Value: FormatXPS, Label: "XPS", Extension: FormatXPS, MIME: "application/vnd.ms-xpsdocument"},
+		{Value: FormatOXPS, Label: "OXPS", Extension: FormatOXPS, MIME: "application/oxps"},
+	}
+}
+
 // outputFormatInfo 按格式标识查找标准输出格式描述
 // 入参: value 格式标识
 // 返回: OutputFormat 输出格式描述
@@ -1207,6 +1218,23 @@ func outputFormatInfo(value string) OutputFormat {
 		}
 	}
 	return OutputFormat{Value: value}
+}
+
+// normalizeDocumentFormat 校验并规范化固定版式文档输出格式，空值默认OFD
+// 入参: value 目标格式标识
+// 返回: string 规范化格式标识, error 格式不受支持错误
+func normalizeDocumentFormat(value string) (string, error) {
+	format := strings.ToLower(strings.TrimSpace(value))
+	switch format {
+	case "", FormatOFD:
+		return FormatOFD, nil
+	case "openxps":
+		return FormatOXPS, nil
+	case FormatPDF, FormatXPS, FormatOXPS:
+		return format, nil
+	default:
+		return "", fmt.Errorf("unsupported document format %q", value)
+	}
 }
 
 // DetectFormat 按文件内容识别OFD、PDF、XPS或OpenXPS，不关闭输入

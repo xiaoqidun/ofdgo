@@ -583,21 +583,32 @@ func (e *Editor) Output() Output {
 	return e.saveTarget
 }
 
-// Save 将当前完整文档写回已绑定目标，不改变编辑状态及撤销记录
+// Save 将当前完整OFD文档写回已绑定目标，不改变编辑状态及撤销记录
 // 调用需与编辑操作串行；后台保存应先创建Snapshot，成功后可继续编辑和保存
 // 入参: ctx 取消Context, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) Save(ctx context.Context, options WriteOptions) (int64, error) {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	if format != FormatOFD {
+		return 0, fmt.Errorf("Save only supports OFD format; use SaveAs for %s", format)
+	}
 	return e.saveOutput(ctx, e.saveTarget, options)
 }
 
-// SaveAs 将完整文档另存，成功后切换保存目标，不改变撤销记录
+// SaveAs 将完整文档另存为指定固定版式格式（OFD、PDF、XPS或OpenXPS），仅OFD格式成功后切换保存目标，不改变撤销记录
 // 调用需与编辑操作串行，取消或失败时保持原目标
 // 入参: ctx 取消Context, output 保存目标, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) SaveAs(ctx context.Context, output Output, options WriteOptions) (int64, error) {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
 	n, err := e.saveOutput(ctx, output, options)
-	if err == nil {
+	if err == nil && format == FormatOFD {
 		e.saveTarget = output
 	}
 	return n, err
@@ -3350,6 +3361,9 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOptions) (n int64, err error) {
 	if target == nil {
 		return 0, ErrSaveTarget
+	}
+	if _, err := normalizeDocumentFormat(options.Format); err != nil {
+		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err

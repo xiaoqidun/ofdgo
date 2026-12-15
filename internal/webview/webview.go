@@ -738,7 +738,7 @@ func associationOptions() (guigo.AssociationOptions, error) {
 			{ID: "OFD", Name: "OFD文档", Extensions: []string{".ofd"}},
 			{ID: "PDF", Name: "PDF文档", Extensions: []string{".pdf"}},
 			{ID: "XPS", Name: "XPS文档", Extensions: []string{".xps"}},
-			{ID: "OXPS", Name: "OpenXPS文档", Extensions: []string{".oxps"}},
+			{ID: "OXPS", Name: "OXPS文档", Extensions: []string{".oxps"}},
 		},
 	}, nil
 }
@@ -4185,13 +4185,16 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return guigo.Result{Value: result, Discard: func() { h.files.discardEntries(registered) }}, nil
 		}
 		if name == "save" {
-			file, err := window.SaveFile(ctx, options)
+			result, err := window.SaveFile(ctx, options)
 			if err != nil {
 				return nil, dialogError(err)
 			}
-			handle, err := h.files.save(file)
+			handle, err := h.files.save(result.Path)
 			if err != nil {
 				return nil, err
+			}
+			if result.FilterIndex >= 0 {
+				handle["filterIndex"] = result.FilterIndex
 			}
 			id := handleID(handle)
 			return guigo.Result{Value: handle, Discard: func() { h.files.release(id) }}, nil

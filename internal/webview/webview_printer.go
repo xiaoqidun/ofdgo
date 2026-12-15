@@ -418,16 +418,16 @@ func (h *host) prepareVirtualPrinterOutput(ctx context.Context, job printer.Job)
 // promptVirtualPrinterPath 唤起主窗口并等待保存对话框空闲后获取目标路径，繁忙时提示先关闭当前对话框
 // 入参: ctx 作业准备Context, opts 保存对话框选项, activate 窗口激活回调, saveFile 保存对话框回调
 // 返回: string 目标文件路径, error 取消或对话框错误
-func (h *host) promptVirtualPrinterPath(ctx context.Context, opts guigo.DialogOptions, activate func() error, saveFile func(context.Context, guigo.DialogOptions) (string, error)) (string, error) {
+func (h *host) promptVirtualPrinterPath(ctx context.Context, opts guigo.DialogOptions, activate func() error, saveFile func(context.Context, guigo.DialogOptions) (guigo.SaveResult, error)) (string, error) {
 	if activate != nil {
 		_ = activate()
 	}
 	var retryTimer *time.Timer
 	busyNotified := false
 	for {
-		targetPath, err := saveFile(ctx, opts)
+		result, err := saveFile(ctx, opts)
 		if !errors.Is(err, guigo.ErrDialogBusy) {
-			return targetPath, err
+			return result.Path, err
 		}
 		if !busyNotified {
 			busyNotified = true

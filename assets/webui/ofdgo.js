@@ -18,6 +18,12 @@ const PAGE_LAYOUT_OPTIONS = [["OneColumn", "单列连续"], ["OnePage", "单页�
 const TAB_DISPLAY_OPTIONS = [["DocTitle", "文档标题"], ["FileName", "文件名称"]];
 const ZOOM_MODE_OPTIONS = [["Default", "默认"], ["FitWidth", "适宽"], ["FitHeight", "适高"], ["FitRect", "区域"], ["Custom", "比例"]];
 const INFO_FIELDS = ["docId", "title", "author", "subject", "abstract", "creationDate", "modDate", "docUsage", "cover", "creator", "creatorVersion"];
+const SAVE_DOCUMENT_FORMATS = [
+	{ value: "ofd", label: "OFD", extension: "ofd", mime: "application/ofd" },
+	{ value: "pdf", label: "PDF", extension: "pdf", mime: "application/pdf" },
+	{ value: "xps", label: "XPS", extension: "xps", mime: "application/vnd.ms-xpsdocument" },
+	{ value: "oxps", label: "OXPS", extension: "oxps", mime: "application/oxps" },
+];
 const STATUS = {
 	ready: "选择 OFD、PDF、XPS 文件",
 	opening: "正在打开文档",
@@ -15079,11 +15085,11 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	if (!state.doc || state.saving || state.exporting || tab.exportPreparing || document.body.hasAttribute("data-busy")) {
 		return;
 	}
-	const saving = value === "ofd";
-	if (saving && !state.editorInfo && !state.ofdBytes) {
+	const initialSaving = value === "ofd";
+	if (initialSaving && !state.editorInfo && !state.ofdBytes) {
 		return;
 	}
-	const format = saving ? { value: "ofd", label: "OFD", extension: "ofd", mime: "application/ofd" } : exportFormatInfo(value);
+	let format = initialSaving ? SAVE_DOCUMENT_FORMATS[0] : exportFormatInfo(value);
 	if (!format) {
 		return;
 	}
@@ -15098,14 +15104,15 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		if (flushed && (await flushed === false || !valid() || document.body.hasAttribute("data-busy"))) return;
 		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return;
-		if (!saving && state.doc.encryption?.encrypted && !await requestConfirmation("此格式将输出明文，是否继续？")) return;
+		if (!initialSaving && state.doc.encryption?.encrypted && !await requestConfirmation("此格式将输出明文，是否继续？")) return;
 		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return;
 	} finally {
 		tab.exportPreparing = false;
 	}
-	if (saving && !state.editorInfo && !state.ofdBytes) {
+	if (initialSaving && !state.editorInfo && !state.ofdBytes) {
 		return;
 	}
+	let saving = initialSaving;
 	const compression = compressionOptions(el.outputCompression.value);
 	const outputOptions = compression.mode ? [compression] : [];
 	const archive = whole && !saving && !["pdf", "txt", "xps", "oxps"].includes(format.value);
@@ -15114,7 +15121,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const mime = archive ? "application/zip" : format.mime;
 	const fileName = saving && indices !== null ? `${baseFileName()}_选页.ofd` : whole ? `${baseFileName()}.${extension}` : pageFileName(extension);
 	const pageIndex = state.pageIndex;
-	const dpi = exportFormatUsesDPI(format.value) ? currentImageDPI() : 0;
+	let dpi = exportFormatUsesDPI(format.value) ? currentImageDPI() : 0;
 	let action = saving ? saveAs || !state.saveHandle || indices !== null ? "另存" : "保存" : "导出";
 	const status = saving ? `正在${action}文档` : whole ? STATUS.exporting : STATUS.pageExporting;
 	let retrySaveAs = false;
@@ -15149,12 +15156,33 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			}
 		}
 		if (saving && !file) action = "另存";
+		const saveFormats = saving && !file ? SAVE_DOCUMENT_FORMATS : null;
+		const pickerTypes = saveFormats
+			? saveFormats.map((item) => ({ description: item.label, accept: { [item.mime]: [`.${item.extension}`] } }))
+			: [{ description: label, accept: { [mime]: [`.${extension}`] } }];
 		file ||= nativeHost || window.showSaveFilePicker ? await saveFilePicker({
 			suggestedName: fileName,
-			types: [{ description: label, accept: { [mime]: [`.${extension}`] } }],
+			types: pickerTypes,
 		}) : null;
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
 			return;
+		}
+		if (saveFormats && file) {
+			const targetFormat = resolveSaveDocumentFormat(file, saveFormats);
+			if (targetFormat.value !== "ofd") {
+				saving = false;
+				state.saving = false;
+				format = targetFormat;
+				dpi = 0;
+				if (state.doc.encryption?.encrypted) {
+					setBusy(false, "", 0, "", tab);
+					const confirmed = await requestConfirmation("此格式将输出明文，是否继续？", tab);
+					if (tab.closed || wasmSeq !== state.wasmSeq) return;
+					if (!confirmed) throw new DOMException(`${action}已取消`, "AbortError");
+					if (!valid() || !state.doc) return;
+					setBusy(true, "正在生成文件", null, `正在${action}文档`, tab);
+				}
+			}
 		}
 		const readingSave = saving && !state.sourceFormat && !state.editorInfo && indices === null && compression.mode === 0;
 		const sourceLossySave = saving && Boolean(state.sourceFormat) && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
@@ -20122,6 +20150,15 @@ function pageFileName(extension) {
 
 function exportFormatInfo(value) {
 	return state.exportFormats.find((format) => format.value === value) || null;
+}
+
+function resolveSaveDocumentFormat(file, formats) {
+	const name = String(file?.name || "").trim().toLowerCase();
+	const matched = formats.find((item) => name.endsWith(`.${item.extension}`));
+	if (matched) return matched;
+	const index = file?.filterIndex;
+	if (Number.isInteger(index) && index >= 0 && index < formats.length) return formats[index];
+	return formats[0];
 }
 
 function exportFormatUsesDPI(value) {

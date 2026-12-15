@@ -847,7 +847,7 @@ export class PrintDialog {
 		const spec = {
 			pdf: {ext:".pdf", description:"PDF", mime:"application/pdf"},
 			xps: {ext:".xps", description:"XPS", mime:"application/vnd.ms-xpsdocument"},
-			oxps: {ext:".oxps", description:"OpenXPS", mime:"application/oxps"}
+			oxps: {ext:".oxps", description:"OXPS", mime:"application/oxps"}
 		}[format];
 		const name = `${context.name.replace(/\.[^.]+$/, "")}-打印${spec.ext}`;
 		this.running = "pdf";
