@@ -819,10 +819,8 @@ const canvasEditor = new CanvasEditor(el.viewerPanel, {
 	onCommitText: commitCanvasText,
 	onTextChange: () => {
 		const editing = canvasEditor.input;
-		if (editing?.item?.tableCell && editing.item.surface) pageView.syncSurfaceOverlayScale(editing.item.surface);
 		updatePendingChanges();
 		if (editing?.rich || editing?.source) updateObjectControls(canvasEditor.selected);
-		if (editing?.source) updateTextFonts(canvasEditor.selected, true);
 		if (!editing) {
 			updateObjectControls(canvasEditor.selected);
 			updateTextFonts(canvasEditor.selected, true);
@@ -975,11 +973,13 @@ function createDocumentState() {
 		editorInfo: null,
 		editorViews: new Map(),
 		recoveredFonts: new Map(),
+		recoveringFonts: new Map(),
 		signatureDetails: new Set(),
 		savedRevision: null,
 		saveHandle: null,
 		saveStamp: null,
 		encryptionDirty: false,
+		fontDirty: false,
 		savedEncrypted: false,
 		editorSyncPending: false,
 		insertObject: null,
@@ -1273,7 +1273,7 @@ el.printButton.addEventListener("click", openPrintPanel);
 el.editorTools.addEventListener("scroll", () => { fontPicker.position(); sizePicker.position(); });
 
 function updatePendingChanges() {
-	setDirty(state.encryptionDirty || Boolean(state.editorInfo) && (state.editorInfo.revision !== state.savedRevision
+	setDirty(state.encryptionDirty || state.fontDirty || Boolean(state.editorInfo) && (state.editorInfo.revision !== state.savedRevision
 		|| canvasEditor.textChanged() || canvasEditor.cropChanged() || canvasEditor.nudgeChanged()));
 }
 
@@ -4893,6 +4893,8 @@ async function releaseDocumentTab(tab) {
 	clearTabPageCaches(tab.state);
 	tab.state.pageInFlight.clear();
 	tab.state.editorViews.clear();
+	tab.state.recoveredFonts?.clear();
+	tab.state.recoveringFonts?.clear();
 	tab.state.signatureDetails?.clear();
 	tab.resources.views.clear();
 	if (tab.resources.url) URL.revokeObjectURL(tab.resources.url);
@@ -5438,6 +5440,9 @@ async function switchDocument(index) {
 		if (tab.closed || tab.state !== state || state.doc !== originalDocument) return;
 		openSeq = state.openSeq = state.sessionSeq = workspace.sequence = Math.max(workspace.sequence, state.openSeq) + 1;
 		if (!state.editing) state.editorViews.clear();
+		state.recoveredFonts?.clear();
+		state.recoveringFonts?.clear();
+		state.fontDirty = false;
 		state.objectClipboardToken = state.styleClipboard = null;
 		delete state.textDefaults.fontChoice;
 		if (state.editorInfo) {
@@ -5584,6 +5589,10 @@ async function toggleEditor() {
 			canvasEditor.clear();
 			canvasEditor.clearPages();
 			canvasEditor.setTool("");
+			if (!state.editing) {
+				state.recoveredFonts?.clear();
+				state.recoveringFonts?.clear();
+			}
 			if (state.editing) {
 				state.openActionPending = null;
 				releaseMediaPlayers();
@@ -6415,6 +6424,17 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 	}
 	if (!item.richText && canEditObject(item, "children")) return selectCompositeContent(item, point);
 	if (item.type === "Annotation") {
+		if (item.annotationType === "Link") {
+			const openSeq = state.openSeq, sessionSeq = state.sessionSeq;
+			const current = () => isForegroundDocument(tab) && openSeq === state.openSeq && sessionSeq === state.sessionSeq && state.editing && !document.body.hasAttribute("data-busy");
+			try {
+				const info = await callWASM("ofdgoReadAnnotation", item.index, item.id);
+				if (current()) openAnnotationCreate("link", item.index, item, item, info);
+			} catch (error) {
+				if (current()) showError(error, false);
+			}
+			return;
+		}
 		editAnnotationDetails(item);
 		return;
 	}
@@ -6433,33 +6453,37 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 	setBusy(true, "", 0, "", tab);
 	try {
 		if (!singleObject && !item.richText && !canEditObject(item, "layoutKnown")) {
-			const detected = await callWASM("ofdgoDetectParagraph", item.index, item.id);
-			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
-			if (detected && !detected.single && detected.ids?.length > 1) {
-				const byId = new Map(canvasEditor.pageItems(item.index).map(member => [member.id, member]));
-				const members = detected.ids.map(id => byId.get(id)).filter(Boolean);
-				if (members.length === detected.ids.length) {
-					const faces = new Map(), resources = new Map();
-					for (const font of detected.fonts || []) {
-						resources.set(font.key, font.data);
-						faces.set(font.key, await new FontFace(`ofdgo-paragraph-${randomID()}`, font.data, fontFaceStyle(font.data)).load());
-					}
-					if (!isForegroundDocument(tab) || openSeq !== state.openSeq || canvasEditor.pageItem(item.index, item.id) !== item || !item.surface?.isConnected) return;
-					const firstFont = detected.model.runs[0]?.format?.font || item.font;
-					const firstFace = faces.get(firstFont) || faces.values().next().value;
-					if (firstFace) {
-						const paragraphItem = {
-							...item, id: detected.ids[0], paragraphIDs: detected.ids, items: members,
-							sourceItem: item, lineCount: detected.lineCount,
-							x: detected.bounds.x, y: detected.bounds.y, width: detected.bounds.width, height: detected.bounds.height,
-							textFrame: detected.frame, richText: detected.model,
-							capabilities: { ...item.capabilities, textContent: true, reflow: true, layoutKnown: true, replaceFont: true, paint: true },
-						};
-						canvasEditor.editText(paragraphItem, firstFace, null, { model: detected.model, faces, resources, frame: detected.frame, reflow: true });
-						setStatus(`已智能聚合${detected.lineCount}行段落，支持自动换行重排（按住Ctrl双击可单行编辑）`);
-						return;
+			try {
+				const detected = await callWASM("ofdgoDetectParagraph", item.index, item.id);
+				if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
+				if (detected && !detected.single && detected.ids?.length > 1) {
+					const byId = new Map(canvasEditor.pageItems(item.index).map(member => [member.id, member]));
+					const members = detected.ids.map(id => byId.get(id)).filter(Boolean);
+					if (members.length === detected.ids.length) {
+						const faces = new Map(), resources = new Map();
+						for (const font of detected.fonts || []) {
+							resources.set(font.key, font.data);
+							faces.set(font.key, await new FontFace(`ofdgo-paragraph-${randomID()}`, font.data, fontFaceStyle(font.data)).load());
+						}
+						if (!isForegroundDocument(tab) || openSeq !== state.openSeq || canvasEditor.pageItem(item.index, item.id) !== item || !item.surface?.isConnected) return;
+						const firstFont = detected.model.runs[0]?.format?.font || item.font;
+						const firstFace = faces.get(firstFont) || faces.values().next().value;
+						if (firstFace) {
+							const paragraphItem = {
+								...item, id: detected.ids[0], paragraphIDs: detected.ids, items: members,
+								sourceItem: item, lineCount: detected.lineCount,
+								x: detected.bounds.x, y: detected.bounds.y, width: detected.bounds.width, height: detected.bounds.height,
+								textFrame: detected.frame, richText: detected.model,
+								capabilities: { ...item.capabilities, textContent: true, reflow: true, layoutKnown: true, replaceFont: true, paint: true },
+							};
+							canvasEditor.editText(paragraphItem, firstFace, null, { model: detected.model, faces, resources, frame: detected.frame, reflow: true });
+							setStatus(`已智能聚合${detected.lineCount}行段落，支持自动换行重排（按住Ctrl双击可单行编辑）`);
+							return;
+						}
 					}
 				}
+			} catch {
+				if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			}
 		}
 		const data = await callWASM("ofdgoEditorFont", item.font, !canEditObject(item, "layoutKnown"), item.index, item.id);
@@ -6651,7 +6675,7 @@ function currentTextStyle() {
 
 function documentFontChoice(id) {
 	const font = state.doc?.fonts?.find(font => font.id === id);
-	return { ...(font?.status !== "fallback" && font?.status !== "missing" ? font?.matchedFace : null), id: `embedded:${id}`, name: font?.fontName || id, embedded: true };
+	return { ...(font?.status !== "fallback" && font?.status !== "missing" ? font?.matchedFace : null), id: `embedded:${id}`, name: font?.fontName || id, familyName: font?.familyName || "", embedded: true };
 }
 
 function textFontChoice(id) {
@@ -6916,7 +6940,13 @@ async function recoverEmbeddedFont(tab, id, text, item = null) {
 		if (!current()) throw new Error("文档已更改");
 		return callTabWASM(tab, name, ...args);
 	};
-	const cacheKey = `${openSeq}:${id}`;
+	const pageIndex = typeof item?.index === "number" ? item.index : null;
+	const objectKey = item?.tableCell ? item.tableCell.item.id
+		: (typeof item?.paragraphIDs?.[0] === "string" ? item.paragraphIDs[0]
+			: typeof item?.selectionIDs?.[0] === "string" ? item.selectionIDs[0]
+			: (item && !item.draft && typeof item.id === "string" ? item.id : ""));
+	const scopePrefix = objectKey.includes("/") ? objectKey.slice(0, objectKey.lastIndexOf("/")) : "";
+	const cacheKey = `${openSeq}:${pageIndex ?? ""}:${scopePrefix}:${id}`;
 	const cached = target.recoveredFonts?.get(cacheKey);
 	if (cached) {
 		try {
@@ -6926,87 +6956,109 @@ async function recoverEmbeddedFont(tab, id, text, item = null) {
 			if (!current()) return null;
 		}
 	}
-	if (!fontManager.catalogLoaded && fontManager.canReadLocal() && fontManager.permission !== "denied"
-		&& (nativeHost || fontManager.permission === "granted" || fontManager.catalogPromise)) {
-		await loadEditorFonts(false, tab, true).catch(() => {});
-		if (!current()) return null;
-	}
-	const pageIndex = typeof item?.index === "number" ? item.index : null;
-	const objectKey = item?.tableCell ? item.tableCell.item.id
-		: (item && !item.draft && !item.paragraphIDs && typeof item.id === "string" ? item.id : "");
-	let source = null;
-	try {
-		const original = (pageIndex !== null
-			? await callWASM("ofdgoEditorFont", id, false, pageIndex, objectKey)
-			: await callWASM("ofdgoEditorFont", id)).bytes;
-		if (!current()) return null;
-		const faces = await callWASM("ofdgoFontFaces", original);
-		if (!current()) return null;
-		source = faces?.[0] || null;
-	} catch {
-		if (!current()) return null;
-	}
-	const docFont = target.doc?.fonts?.find(font => font.id === id);
-	const sourcePS = normalizeFontAlias(source?.postscriptName);
-	const sourceKey = source?.familyKey || "";
-	const sourceStyle = source ? { bold: Boolean(source.bold), italic: Boolean(source.italic) }
-		: docFont?.matchedFace ? fontChoiceStyle(docFont.matchedFace) : { bold: false, italic: false };
-	const sourceAliases = fontChoiceAliases(source);
-	for (const alias of fontChoiceAliases(docFont)) sourceAliases.add(alias);
-	for (const alias of fontChoiceAliases(docFont?.matchedFace)) sourceAliases.add(alias);
-	if (!sourcePS && !sourceAliases.size) return null;
-	const tried = new Set();
-	const tryRecover = async () => {
-		const tiers = [[], [], []];
-		for (const font of fontManager.editorFonts()) {
-			if (font.disabled) continue;
-			const identity = textFontIdentity(font);
-			if (tried.has(identity)) continue;
-			const fontPS = normalizeFontAlias(font.postscriptName);
-			const style = fontChoiceStyle(font);
-			if (sourcePS && fontPS === sourcePS && sourceKey && font.familyKey && font.familyKey === sourceKey) {
-				tiers[0].push(font);
-			} else if (sourcePS && fontPS === sourcePS && style.bold === sourceStyle.bold && style.italic === sourceStyle.italic) {
-				tiers[1].push(font);
-			} else if (style.bold === sourceStyle.bold && style.italic === sourceStyle.italic && fontAliasesIntersect(sourceAliases, fontChoiceAliases(font))) {
-				tiers[2].push(font);
-			}
+	const inFlight = target.recoveringFonts?.get(cacheKey);
+	if (inFlight) {
+		const shared = await inFlight;
+		if (!shared || !current()) return null;
+		try {
+			await callWASM("ofdgoCheckTextFont", shared.data, text);
+			if (current()) return shared;
+		} catch {
+			if (!current()) return null;
 		}
-		for (const tier of tiers) {
-			for (const choice of tier) {
-				tried.add(textFontIdentity(choice));
-				try {
-					const data = await readTextFont(choice, tab);
-					if (!current()) return null;
-					const [face] = await callWASM("ofdgoFontFaces", data);
-					if (!current() || !face) continue;
-					if (Boolean(face.bold) !== sourceStyle.bold || Boolean(face.italic) !== sourceStyle.italic) continue;
-					const facePS = normalizeFontAlias(face.postscriptName);
-					const faceAliases = fontChoiceAliases(face);
-					if (!(sourcePS && facePS === sourcePS || fontAliasesIntersect(sourceAliases, faceAliases))) continue;
-					await callWASM("ofdgoCheckTextFont", data, text);
-					if (!current()) return null;
-					const enriched = { ...choice, ...face, index: choice.index };
-					target.recoveredFonts ||= new Map();
-					target.recoveredFonts.set(cacheKey, { data, choice: enriched });
-					return { key: id, data, choice: enriched };
-				} catch {
-					if (!current()) return null;
+	}
+	const runRecovery = async () => {
+		if (!fontManager.catalogLoaded && fontManager.canReadLocal() && fontManager.permission !== "denied"
+			&& (nativeHost || fontManager.permission === "granted" || fontManager.catalogPromise)) {
+			await loadEditorFonts(false, tab, true).catch(() => {});
+			if (!current()) return null;
+		}
+		let source = null;
+		try {
+			const original = (pageIndex !== null
+				? await callWASM("ofdgoEditorFont", id, false, pageIndex, objectKey)
+				: await callWASM("ofdgoEditorFont", id)).bytes;
+			if (!current()) return null;
+			const faces = await callWASM("ofdgoFontFaces", original);
+			if (!current()) return null;
+			source = faces?.[0] || null;
+		} catch {
+			if (!current()) return null;
+		}
+		const docFont = target.doc?.fonts?.find(font => font.id === id);
+		const sourcePS = normalizeFontAlias(source?.postscriptName);
+		const sourceKey = source?.familyKey || "";
+		const sourceStyle = source ? { bold: Boolean(source.bold), italic: Boolean(source.italic) }
+			: docFont?.matchedFace ? fontChoiceStyle(docFont.matchedFace) : { bold: false, italic: false };
+		const sourceAliases = fontChoiceAliases(source);
+		for (const alias of fontChoiceAliases(docFont)) sourceAliases.add(alias);
+		for (const alias of fontChoiceAliases(docFont?.matchedFace)) sourceAliases.add(alias);
+		if (!sourcePS && !sourceAliases.size) return null;
+		const tried = new Set();
+		const tryRecover = async () => {
+			const tiers = [[], [], []];
+			for (const font of fontManager.editorFonts()) {
+				if (font.disabled) continue;
+				const triedKey = `${textFontIdentity(font)}:${font.index ?? -1}`;
+				if (tried.has(triedKey)) continue;
+				const fontPS = normalizeFontAlias(font.postscriptName);
+				const style = fontChoiceStyle(font);
+				if (sourcePS && fontPS === sourcePS && sourceKey && font.familyKey && font.familyKey === sourceKey) {
+					tiers[0].push(font);
+				} else if (sourcePS && fontPS === sourcePS && style.bold === sourceStyle.bold && style.italic === sourceStyle.italic) {
+					tiers[1].push(font);
+				} else if (style.bold === sourceStyle.bold && style.italic === sourceStyle.italic && fontAliasesIntersect(sourceAliases, fontChoiceAliases(font))) {
+					tiers[2].push(font);
 				}
 			}
+			for (const tier of tiers) {
+				for (const choice of tier) {
+					tried.add(`${textFontIdentity(choice)}:${choice.index ?? -1}`);
+					try {
+						const data = await readTextFont(choice, tab);
+						if (!current()) return null;
+						const [face] = await callWASM("ofdgoFontFaces", data);
+						if (!current() || !face) continue;
+						if (Boolean(face.bold) !== sourceStyle.bold || Boolean(face.italic) !== sourceStyle.italic) continue;
+						const facePS = normalizeFontAlias(face.postscriptName);
+						const faceAliases = fontChoiceAliases(face);
+						if (!(sourcePS && facePS === sourcePS || fontAliasesIntersect(sourceAliases, faceAliases))) continue;
+						await callWASM("ofdgoCheckTextFont", data, text);
+						if (!current()) return null;
+						const enriched = { ...choice, menuFamily: face.menuFamily, menuStyle: face.menuStyle, familyKey: face.familyKey, bold: face.bold, italic: face.italic, names: face.names };
+						target.recoveredFonts ||= new Map();
+						for (const key of target.recoveredFonts.keys()) {
+							if (!key.startsWith(`${openSeq}:`)) target.recoveredFonts.delete(key);
+						}
+						target.recoveredFonts.set(cacheKey, { data, choice: enriched });
+						return { key: id, data, choice: enriched };
+					} catch {
+						if (!current()) return null;
+					}
+				}
+			}
+			return null;
+		};
+		let recovered = await tryRecover();
+		if (recovered || !current()) return recovered;
+		const needsFaces = fontManager.userFonts.some(font => font.enabled && !font.faces)
+			|| fontManager.catalog.some(font => font.blob && !font.menuFamily && !font.metadataFailed);
+		if (needsFaces) {
+			await loadEditorFonts(false, tab, true).catch(() => {});
+			if (!current()) return null;
+			recovered = await tryRecover();
 		}
-		return null;
+		return recovered;
 	};
-	let recovered = await tryRecover();
-	if (recovered || !current()) return recovered;
-	const needsFaces = fontManager.userFonts.some(font => font.enabled && !font.faces)
-		|| fontManager.catalog.some(font => font.blob && !font.menuFamily && !font.metadataFailed);
-	if (needsFaces) {
-		await fontManager.loadFaces(data => callWASM("ofdgoFontFaces", data), current).catch(() => {});
-		if (!current()) return null;
-		recovered = await tryRecover();
-	}
-	return recovered;
+	target.recoveringFonts ||= new Map();
+	const task = runRecovery();
+	target.recoveringFonts.set(cacheKey, task);
+	try { return await task; }
+	finally { if (target.recoveringFonts?.get(cacheKey) === task) target.recoveringFonts.delete(cacheKey); }
+}
+
+function selectionHasMultipleFonts(item) {
+	return Boolean(item?.selectionIDs && item.items && new Set(item.items.map(member => member.font).filter(Boolean)).size > 1);
 }
 
 async function previewCanvasText(item, value, font, size, reflow, color = null) {
@@ -7018,7 +7070,7 @@ async function previewCanvasText(item, value, font, size, reflow, color = null) 
 		return await run(font);
 	} catch (error) {
 		const id = error.missingGlyphs?.fontID;
-		if (!id || font) throw error;
+		if (!id || font || selectionHasMultipleFonts(item)) throw error;
 		const recovered = await recoverEmbeddedFont(tab, id, value, item);
 		if (!recovered) throw error;
 		const preview = await run(recovered.data);
@@ -7029,9 +7081,9 @@ async function previewCanvasText(item, value, font, size, reflow, color = null) 
 	}
 }
 
-async function resolveSourceTextFont(item, value, fontData, color, reflow) {
+async function resolveSourceTextFont(tab, item, value, fontData, color, reflow) {
 	if (fontData) return fontData;
-	const tab = documentTab(), editing = canvasEditor.input;
+	const editing = canvasEditor.input;
 	const size = editing?.style?.size ?? (item.selectionIDs ? null : item.size);
 	try {
 		if (item.selectionIDs) {
@@ -7042,7 +7094,7 @@ async function resolveSourceTextFont(item, value, fontData, color, reflow) {
 		return null;
 	} catch (error) {
 		const id = error.missingGlyphs?.fontID;
-		if (!id) throw error;
+		if (!id || selectionHasMultipleFonts(item)) throw error;
 		const recovered = await recoverEmbeddedFont(tab, id, value, item);
 		if (!recovered) throw error;
 		if (editing && canvasEditor.input === editing && !editing.rich) {
@@ -7054,21 +7106,22 @@ async function resolveSourceTextFont(item, value, fontData, color, reflow) {
 }
 
 function commitCanvasText(item, value, fontData, color = null, reflow = false) {
+	const tab = documentTab();
 	if (item.selectionIDs) {
 		return changeDocument("ofdgoUpdateTextSelection", item, value,
-			() => resolveSourceTextFont(item, value, fontData, color, reflow),
+			() => resolveSourceTextFont(tab, item, value, fontData, color, reflow),
 			canvasEditor.input?.style?.size ?? null, color, reflow);
 	}
 	if (item.draft) {
 		return changeDocument("ofdgoInsertText", null, item.index, value, fontData || item.fontData, item.x, item.y, item.size, item.color, item.width, item.wrap, item.align, item.paragraphHeight, item.letterSpacing, ...textIndents(item));
 	}
 	return changeDocument("ofdgoUpdateText", item, value,
-		() => resolveSourceTextFont(item, value, fontData, color, reflow),
+		() => resolveSourceTextFont(tab, item, value, fontData, color, reflow),
 		item.size, color, reflow);
 }
 
-async function validateRichText(item, model, width, fonts = []) {
-	const tab = documentTab(), state = tab.state;
+async function validateRichText(item, model, width, fonts = [], tab = documentTab()) {
+	const state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	const openSeq = state.openSeq, wasmSeq = state.wasmSeq, editing = canvasEditor.input;
 	model = structuredClone(model);
@@ -7086,40 +7139,51 @@ async function validateRichText(item, model, width, fonts = []) {
 			const recovered = await recoverEmbeddedFont(tab, id, text, item);
 			if (!recovered || tab.closed || wasmSeq !== state.wasmSeq || openSeq !== state.openSeq) throw error;
 			prepared.push({ key: id, data: recovered.data });
-			if (isForegroundDocument(tab) && editing?.rich && canvasEditor.input === editing) {
+			if (isForegroundDocument(tab) && editing?.rich && canvasEditor.input === editing && !editing.saving) {
 				const rich = editing.rich;
-				const face = await new FontFace(`ofdgo-recovered-${randomID()}`, recovered.data, fontFaceStyle(recovered.data)).load();
-				if (tab.closed || !isForegroundDocument(tab) || openSeq !== state.openSeq || canvasEditor.input !== editing) throw error;
-				rich.imports.set(id, recovered.data);
-				rich.choices.set(id, recovered.choice);
-				const previous = rich.faces.get(id);
-				rich.faces.set(id, face);
-				if (previous && ![...rich.faces.values()].includes(previous)) document.fonts.delete(previous);
-				document.fonts.add(face);
-				if (!editing.composing && !editing.saving) { rich.selection(); rich.render(); updateObjectControls(canvasEditor.selected); }
+				let face = null;
+				try { face = await new FontFace(`ofdgo-recovered-${randomID()}`, recovered.data, fontFaceStyle(recovered.data)).load(); }
+				catch {}
+				if (!tab.closed && isForegroundDocument(tab) && openSeq === state.openSeq && canvasEditor.input === editing) {
+					rich.imports.set(id, recovered.data);
+					rich.choices.set(id, recovered.choice);
+					if (face) {
+						const previous = rich.faces.get(id);
+						rich.faces.set(id, face);
+						if (previous && ![...rich.faces.values()].includes(previous)) document.fonts.delete(previous);
+						document.fonts.add(face);
+					}
+					if (!editing.composing && !editing.saving) {
+						rich.selection();
+						rich.render();
+						updateObjectControls(canvasEditor.selected);
+						updateTextFonts(canvasEditor.selected, true);
+					}
+				}
 			}
 		}
 	}
 }
 
 function saveRichText(item, model, fonts = [], box = item) {
+	const tab = documentTab();
 	if (item.tableCell) {
 		const width = box.frameWidth ?? item.textFrame?.width ?? box.width;
 		return changeDocument("ofdgoTableCellRichText", item.tableCell.item, item.tableCell.row, item.tableCell.col, JSON.stringify(model),
-			() => validateRichText(item, model, width, fonts));
+			() => validateRichText(item, model, width, fonts, tab));
 	}
 	if (item.paragraphIDs) {
 		const width = box.frameWidth ?? item.textFrame?.width ?? box.width;
 		const boundary = { x: box.x, y: box.y, width, height: box.height };
 		return changeDocument("ofdgoCommitParagraph", item, JSON.stringify(model), boundary,
-			() => validateRichText(item, model, width, fonts), true);
+			() => validateRichText(item, model, width, fonts, tab), true);
 	}
 	const boundary = { x: box.x, y: box.y, width: box.width, height: box.height };
 	if (item.richReflow) boundary.reflow = true;
 	if (box.frameWidth !== undefined) Object.assign(boundary, { frameWidth: box.frameWidth, frameOffset: box.frameOffset || 0 });
 	return changeDocument("ofdgoSaveRichText", item.draft ? null : item,
 		...(item.draft ? [item.index, ""] : []), JSON.stringify(model), boundary,
-		() => validateRichText(item, model, box.frameWidth ?? item.textFrame?.width ?? item.width, fonts));
+		() => validateRichText(item, model, box.frameWidth ?? item.textFrame?.width ?? item.width, fonts, tab));
 }
 
 function textIndents(item) {
@@ -7258,7 +7322,10 @@ async function initializeTextFont(tab) {
 }
 
 function refreshEditorFonts() {
-	if (fontPicker.changing) return;
+	if (fontPicker.changing) {
+		fontPicker.changing.finally(() => { if (!fontPicker.changing) refreshEditorFonts(); });
+		return;
+	}
 	updateTextFonts(canvasEditor.selected, true, true);
 }
 
@@ -7320,7 +7387,7 @@ function updateTextFonts(item, refresh = false, preserve = false, tableStyle = n
 		state.textFonts = editorFonts(item?.type === "TextObject" && !item.draft ? item : null);
 		const selected = canvasEditor.input?.fontChoice || (id ? state.textFonts[0] : state.textDefaults.fontChoice);
 		if (selected && (canvasEditor.input || selected.embedded)
-			&& !state.textFonts.some(font => (font.id || font.postscriptName) === (selected.id || selected.postscriptName))) {
+			&& !state.textFonts.some(font => textFontIdentity(font) === textFontIdentity(selected))) {
 			state.textFonts.unshift(selected);
 		}
 		const mixed = (item?.items || item?.richText) && !id && !canvasEditor.input?.fontChoice;
@@ -7503,11 +7570,13 @@ async function changeTextFace(font, key, value) {
 			tab.editTask = busy;
 			setBusy(true, "", 0, "", tab);
 			try {
-				const data = await readTextFont(font, tab);
+				const sameEmbedded = !editing.item.selectionIDs && font.embedded && font.id?.slice(9) === editing.item.font;
+				const data = sameEmbedded && editing.fontResource ? editing.fontResource
+					: sameEmbedded ? (await callTabWASM(tab, "ofdgoEditorFont", editing.item.font, !canEditObject(editing.item, "layoutKnown"), editing.item.index, editing.item.id)).bytes
+					: await readTextFont(font, tab);
 				if (!current() || editing.composing || editing.saving) return false;
 				const face = await new FontFace(`ofdgo-selection-${randomID()}`, data, fontFaceStyle(data)).load();
 				if (!current() || editing.composing || editing.saving) return false;
-				const sameEmbedded = !editing.item.selectionIDs && font.embedded && font.id?.slice(9) === editing.item.font;
 				canvasEditor.setTextStyle({ face, fontData: sameEmbedded ? null : data, fontChoice: font });
 				updateTextFonts(canvasEditor.selected, true);
 				updateObjectControls(canvasEditor.selected, true);
@@ -8240,6 +8309,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		if (name === "ofdgoReplaceTextMatch" || name === "ofdgoReplaceText") {
 			const recoveredFonts = [], attempted = new Set();
 			const replacementText = name === "ofdgoReplaceTextMatch" ? args[3] : args[2];
+			const searchOpts = name === "ofdgoReplaceTextMatch" ? args[4] : args[3];
 			const fontArgIndex = name === "ofdgoReplaceTextMatch" ? 5 : 4;
 			const targetItem = name === "ofdgoReplaceTextMatch" ? { index: args[0] } : null;
 			while (true) {
@@ -8250,7 +8320,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 					const fontID = error.missingGlyphs?.fontID;
 					if (!fontID || attempted.has(fontID)) throw error;
 					attempted.add(fontID);
-					const recovered = await recoverEmbeddedFont(tab, fontID, replacementText || error.missingGlyphs.characters || "", targetItem);
+					const missingChars = error.missingGlyphs.characters || "";
+					const checkText = searchOpts?.regex ? missingChars : [...new Set([...String(replacementText || ""), ...missingChars])].join("");
+					const recovered = await recoverEmbeddedFont(tab, fontID, checkText, targetItem);
 					if (!recovered) throw error;
 					recoveredFonts.push({ key: fontID, data: recovered.data });
 					args[fontArgIndex] = recoveredFonts;
@@ -8281,6 +8353,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		if (doc.revision === state.editorInfo?.revision && !(isRichTextCommit && canvasEditor.input?.refreshPending)) {
 			if (doc.changes?.fontsChanged && isForegroundDocument(tab) && openSeq === state.openSeq) {
 				if (doc.fonts) state.doc.fonts = doc.fonts;
+				state.fontDirty = true;
+				renderDocumentFonts();
+				updatePendingChanges();
 				if (name === "ofdgoStyleTextFonts") setStatus("已补全内嵌字体，保存时将重新裁剪");
 			}
 			return true;
@@ -8320,6 +8395,10 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 			canvasEditor.clear();
 			canvasEditor.clearPages();
 			canvasEditor.setTool("");
+			if (!state.editing) {
+				state.recoveredFonts?.clear();
+				state.recoveringFonts?.clear();
+			}
 			if (documentChanged) {
 				delete state.textDefaults.fontChoice;
 				updateTextFonts(null, true);
@@ -15042,6 +15121,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	let background = false;
 	let savedRevision = null;
 	let encryptionDirty = false;
+	let fontDirty = false;
 	let snapshotPrepared = false;
 	let snapshotPending = false;
 	let finishSave;
@@ -15087,6 +15167,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			snapshotPrepared = true;
 			savedRevision = state.editorInfo?.revision;
 			encryptionDirty = state.encryptionDirty;
+			fontDirty = state.fontDirty;
 			await callWASM("ofdgoPrepareSave");
 			snapshotPending = true;
 			if (tab.closed || wasmSeq !== state.wasmSeq) return;
@@ -15162,11 +15243,12 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		}
 		if (saving && indices === null && state.editorInfo && (file || result.blob) && savedRevision != null) {
 			state.savedRevision = snapshotPrepared ? savedRevision : state.editorInfo.revision;
-			if ((!snapshotPrepared || state.editorInfo.revision === savedRevision) && (!snapshotPrepared || state.encryptionDirty === encryptionDirty)) {
+			if ((!snapshotPrepared || state.editorInfo.revision === savedRevision) && (!snapshotPrepared || state.encryptionDirty === encryptionDirty) && (!snapshotPrepared || state.fontDirty === fontDirty)) {
 				state.encryptionDirty = false;
+				state.fontDirty = false;
 				state.savedEncrypted = Boolean(state.doc?.encryption?.encrypted);
 			}
-			state.dirty = state.encryptionDirty || state.editorInfo.revision !== state.savedRevision;
+			state.dirty = state.encryptionDirty || state.fontDirty || state.editorInfo.revision !== state.savedRevision;
 			if (active()) updatePendingChanges();
 			updateWorkspaceDirty();
 		}

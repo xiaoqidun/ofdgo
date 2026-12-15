@@ -1857,7 +1857,7 @@ export class CanvasEditor {
 		const hitNode = event.target.closest(".edit-object, .edit-selection");
 		const direct = this.nodes.get(hitNode);
 		if (event.target.dataset.corner) return direct;
-		if (direct && !direct.contours && (!direct.parent || this.selectedParentPrefixes.has(direct.parent))) {
+		if (direct && !direct.contours && !direct.passive && (!direct.parent || this.selectedParentPrefixes.has(direct.parent))) {
 			if (direct.items || hitNode?.classList.contains("edit-selection")) return direct;
 			const rotatedTable = direct.type === "TableObject" && direct.table?.matrix
 				&& (Math.abs(direct.table.matrix[1]) > 1e-6 || Math.abs(direct.table.matrix[2]) > 1e-6);
@@ -1874,10 +1874,14 @@ export class CanvasEditor {
 		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
 		const point = pagePoint(event.clientX, event.clientY, rect, page, rotation);
 		const tolerance = 3 * page.width / (rotation % 180 ? rect.height : rect.width);
-		return page.hitIndex.query(point, tolerance).filter(item => !item.parent || this.selectedParentPrefixes.has(item.parent)).filter(item => item.type === "TextObject"
+		const hits = page.hitIndex.query(point, tolerance).filter(item => !item.parent || this.selectedParentPrefixes.has(item.parent)).filter(item => item.type === "TextObject"
 			? point.x >= item.x - tolerance && point.x <= item.x + item.width + tolerance
 				&& point.y >= item.y - tolerance && point.y <= item.y + item.height + tolerance
 			: this.contains(item, point, tolerance));
+		if (hits.length > 1 && hits.some(item => item.passive)) {
+			hits.sort((a, b) => Number(Boolean(a.passive)) - Number(Boolean(b.passive)));
+		}
+		return hits;
 	}
 
 	async selectAfterText(target, index, point = null) {
@@ -3168,6 +3172,8 @@ export class CanvasEditor {
 		if (typeof item.surface?._scale === "number" && Number.isFinite(item.surface._scale)) {
 			input.style.setProperty("--surface-scale", String(item.surface._scale));
 		}
+		const matrixScale = source ? 1 : Math.min(Math.hypot(a, b), Math.hypot(c, d)) || 1;
+		input.style.setProperty("--text-matrix-scale", String(matrixScale));
 		if (item.tableCell) {
 			item.tableCell.item.node?.classList.add("edit-table-editing");
 			input.style.background = item.tableCell.background || "#ffffff";
@@ -3181,7 +3187,7 @@ export class CanvasEditor {
 				member.artwork?.classList.add("edit-text-source");
 				member.node?.classList.add("edit-text-source");
 			}
-			if (!item.draft && !item.artwork && !hiddenMembers.some(member => member.artwork)) input.style.background = "#fff";
+			if (!item.draft && (hiddenMembers.length ? !hiddenMembers.every(member => member.artwork) : !item.artwork)) input.style.background = "#fff";
 		}
 		item.surface.append(input);
 		this.fitTextInput();
@@ -3378,7 +3384,7 @@ export class CanvasEditor {
 		const layout = rich?.model.layout || item;
 		const width = item.tableCell
 			? Math.max(0, frame.width) * PX_PER_MM
-			: Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM + 4;
+			: Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM;
 		const minHeight = item.tableCell ? `${Math.max(frame.height, 0) * PX_PER_MM}px` : "0px";
 		Object.assign(input.style, { width: rich?.model.autoWidth && !layout.wrap ? "max-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
 	}
@@ -3441,6 +3447,7 @@ export class CanvasEditor {
 		editing.history = null;
 		editing.range = null;
 		const [a, b, c, d, e, f] = editing.frame.matrix, left = 0;
+		editing.input.style.setProperty("--text-matrix-scale", String(Math.min(Math.hypot(a, b), Math.hypot(c, d)) || 1));
 		editing.input.style.transform = `matrix(${a},${b},${c},${d},${(e + a * left) * PX_PER_MM},${(f + b * left) * PX_PER_MM})`;
 		session.render();
 		session.preview();
@@ -3527,6 +3534,9 @@ export class CanvasEditor {
 					}
 					editing.fontData = fontData;
 					editing.fontChoice = fontChoice;
+					if (editing.history && editing.history.index > 0) {
+						Object.assign(editing.history.entries[editing.history.index], { face: editing.face, fontData, fontChoice });
+					}
 					this.options.onTextChange();
 				}
 				this.setTextError(null);
@@ -3641,8 +3651,8 @@ export class CanvasEditor {
 		input.replaceChildren(fragment);
 		const [a, b, c, d, e, f] = frame.matrix.map((value, index) => index < 4 ? value / displayScale : value);
 		Object.assign(input.style, {
-			width: `${right - left + 4}px`, minWidth: "0px",
-			minHeight: "0px", height: `${bottom - top + 4}px`,
+			width: `${right - left}px`, minWidth: "0px",
+			minHeight: "0px", height: `${bottom - top}px`,
 			transform: `matrix(${a},${b},${c},${d},${e * PX_PER_MM + a * left + c * top},${f * PX_PER_MM + b * left + d * top})`,
 		});
 		restoreTextSelection(positions, caret, editing.range);

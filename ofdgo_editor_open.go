@@ -634,7 +634,7 @@ func editorObjectXML(object GraphicObject) ([]byte, error) {
 // 返回: error 错误信息
 func validateEditorGeometry(object GraphicObject) error {
 	boundary, ctm := editorGeometry(object)
-	if _, err := creationBox(boundary); err != nil {
+	if _, err := objectBox(boundary); err != nil {
 		return err
 	}
 	if ctm != "" {

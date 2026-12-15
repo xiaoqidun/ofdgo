@@ -4338,10 +4338,11 @@ button.outline-link:hover {
 	margin: 0;
 	padding: 0;
 	border: 0;
-	border-radius: calc(4px / var(--surface-scale, 1));
+	--edit-text-scale: calc(var(--surface-scale, 1) * var(--text-matrix-scale, 1));
+	border-radius: calc(4px / var(--edit-text-scale));
 	background: transparent;
-	outline: calc(1px / var(--surface-scale, 1)) dashed var(--accent);
-	outline-offset: calc(2px / var(--surface-scale, 1));
+	outline: calc(1px / var(--edit-text-scale)) dashed var(--accent);
+	outline-offset: calc(2px / var(--edit-text-scale));
 	transform-origin: 0 0;
 	font-kerning: none;
 	font-variant-ligatures: none;
@@ -6970,12 +6971,9 @@ select:not([multiple]):not([size])::picker-icon {
 	box-sizing: border-box;
 	display: flex;
 	flex-direction: column;
-	margin: 0;
-	padding: 0;
-	border: 0;
 	border-radius: 0;
-	outline: calc(1.5px / var(--surface-scale)) solid var(--accent);
-	outline-offset: calc(-1px / var(--surface-scale));
+	outline: calc(1.5px / var(--edit-text-scale)) solid var(--accent);
+	outline-offset: calc(-1px / var(--edit-text-scale));
 	z-index: 9;
 }
 

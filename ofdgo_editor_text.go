@@ -38,6 +38,9 @@ const textTagType = "OFDGo.Text"
 // textNamespace 标识普通文字编辑语义的命名空间，版本仅随不兼容的语义变更升级
 const textNamespace = "https://ofdgo.aite.me/ns/text/1"
 
+// errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
+var errNoTextReplaced = errors.New("no text replaced")
+
 // MissingGlyphError 字体缺字错误，FontID为OFD字体资源标识，Characters按首次出现顺序保留不重复的缺失字符
 // 可通过errors.As从编辑错误中取得，不表示字体缺失或文件损坏
 type MissingGlyphError struct {
@@ -111,214 +114,6 @@ type richRangeEdit struct {
 	start       int
 	end         int
 	replacement string
-}
-
-// errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
-var errNoTextReplaced = errors.New("no text replaced")
-
-// missingGlyphError 汇总缺失字符，无缺字时返回nil
-// 入参: id 字体资源标识, characters 缺失字符
-// 返回: error 缺字诊断
-func missingGlyphError(id string, characters []rune) error {
-	if len(characters) == 0 {
-		return nil
-	}
-	seen := make(map[rune]bool)
-	var value strings.Builder
-	for _, char := range characters {
-		if !seen[char] {
-			seen[char] = true
-			value.WriteRune(char)
-		}
-	}
-	return &MissingGlyphError{FontID: id, Characters: value.String()}
-}
-
-// rewriteTextDeltas 按需读取并局部替换字符步进，保留末尾附加位移及其重复编码
-// 入参: value 原位移, old 原字符, replacement 替换字符, start 起点, end 终点, advance 字体步进
-// 返回: string 更新后的位移数组
-func rewriteTextDeltas(value string, old, replacement []rune, start, end int, advance func(rune) float64) string {
-	deltas := textPositionValues{data: value, compressed: true}
-	steps := make([]float64, len(old))
-	complete := len(old) == 0
-	for i, char := range old {
-		steps[i] = advance(char)
-		delta, ok := deltas.next()
-		if ok || i < len(old)-1 && deltas.present {
-			steps[i] = delta
-		}
-		complete = ok
-	}
-	tracking := 0.0
-	if len(old) > 0 && (len(old) > 1 || deltas.present) {
-		index := min(start, max(0, len(old)-2))
-		tracking = steps[index] - advance(old[index])
-	}
-	if !complete && start == len(old) && len(old) > 0 && len(replacement) > 0 {
-		steps[len(old)-1] += tracking
-	}
-	result := append([]float64(nil), steps[:start]...)
-	for _, char := range replacement {
-		result = append(result, advance(char)+tracking)
-	}
-	result = append(result, steps[end:]...)
-	if !complete {
-		result = result[:len(result)-1]
-	}
-	var output strings.Builder
-	write := func(field string) {
-		if output.Len() != 0 {
-			output.WriteByte(' ')
-		}
-		output.WriteString(field)
-	}
-	for _, delta := range result {
-		write(ofdNumber(delta))
-	}
-	if deltas.repeat > 0 {
-		if deltas.repeat > 1 {
-			write("g")
-			write(strconv.Itoa(deltas.repeat))
-		}
-		write(ofdNumber(deltas.value))
-	}
-	if tail := strings.TrimSpace(deltas.data); tail != "" {
-		write(tail)
-	}
-	return output.String()
-}
-
-// breakTextLines 优先使用Unicode断行机会，过长词仅在字素边界折行，不丢弃空白
-// 入参: runes 段落字符, advances 含字距的字符步进, width 本地排版宽度, wrap 是否自动折行, spacing 附加字距, indent 首行缩进
-// 返回: [][2]int 各行的字符起止索引，左闭右开
-func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, spacing, indent float64) [][2]int {
-	if !wrap || len(runes) == 0 {
-		return [][2]int{{0, len(runes)}}
-	}
-	var seg segmenter.Segmenter
-	seg.Init(runes)
-	breaks := make([]bool, len(runes)+1)
-	for it := seg.LineIterator(); it.Next(); {
-		line := it.Line()
-		breaks[line.Offset+len(line.Text)] = true
-	}
-	var ends []int
-	for it := seg.GraphemeIterator(); it.Next(); {
-		cluster := it.Grapheme()
-		ends = append(ends, cluster.Offset+len(cluster.Text))
-	}
-	sums := make([]float64, len(runes)+1)
-	for i, advance := range advances {
-		sums[i+1] = sums[i] + advance
-	}
-	var lines [][2]int
-	for start, cursor := 0, 0; start < len(runes); {
-		available := width
-		if start == 0 {
-			available -= indent
-		}
-		end, legal, next := start, start, cursor
-		for next < len(ends) {
-			candidate := ends[next]
-			visible := candidate
-			for visible > start && runes[visible-1] == ' ' {
-				visible--
-			}
-			length := sums[visible] - sums[start]
-			if visible > start {
-				length -= spacing
-			}
-			if length > available && end > start {
-				break
-			}
-			end = candidate
-			next++
-			if breaks[end] {
-				legal = end
-			}
-			if length > available {
-				break
-			}
-		}
-		if end < len(runes) && legal > start {
-			end = legal
-		}
-		lines = append(lines, [2]int{start, end})
-		start = end
-		for cursor < len(ends) && ends[cursor] <= start {
-			cursor++
-		}
-	}
-	return lines
-}
-
-// alignTextLine 将段落对齐转换为标准X和DeltaX，两端对齐保留段落末行左对齐
-// 入参: runes 行内字符, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点
-// 返回: float64 行首X坐标, string 字符间的DeltaX序列
-func alignTextLine(runes []rune, advances []float64, width float64, alignment string, justify bool, spacing float64, clusters map[int]bool) (float64, string) {
-	end := len(runes)
-	for end > 0 && runes[end-1] == ' ' {
-		end--
-	}
-	length := 0.0
-	for _, advance := range advances[:end] {
-		length += advance
-	}
-	if end > 0 {
-		length -= spacing
-	}
-	x, extra := 0.0, max(0, width-length)
-	if alignment == "center" {
-		x = extra / 2
-	} else if alignment == "right" {
-		x = extra
-	}
-	gaps := make(map[int]bool)
-	if alignment == "justify" && justify && extra > 0 {
-		var seg segmenter.Segmenter
-		seg.Init(runes[:end])
-		for it := seg.LineIterator(); it.Next(); {
-			line := it.Line()
-			at := line.Offset + len(line.Text)
-			if at < end {
-				gaps[at-1] = true
-			}
-		}
-	}
-	if alignment == "distributed" && extra > 0 {
-		var seg segmenter.Segmenter
-		seg.Init(runes[:end])
-		for it := seg.GraphemeIterator(); it.Next(); {
-			cluster := it.Grapheme()
-			at := cluster.Offset + len(cluster.Text)
-			if at < end && (clusters == nil || clusters[at]) {
-				gaps[at-1] = true
-			}
-		}
-	}
-	deltas := make([]string, max(0, len(runes)-1))
-	for i := range deltas {
-		advance := advances[i]
-		if gaps[i] {
-			advance += extra / float64(len(gaps))
-		}
-		deltas[i] = ofdNumber(advance)
-	}
-	return x, strings.Join(deltas, " ")
-}
-
-// spaceTextAdvances 将字距加入各字素末尾，不拆散组合字符
-// 入参: runes 段落字符, advances 待更新的字符步进, spacing 附加毫米字距
-func spaceTextAdvances(runes []rune, advances []float64, spacing float64) {
-	if spacing == 0 {
-		return
-	}
-	var seg segmenter.Segmenter
-	seg.Init(runes)
-	for it := seg.GraphemeIterator(); it.Next(); {
-		cluster := it.Grapheme()
-		advances[cluster.Offset+len(cluster.Text)-1] += spacing
-	}
 }
 
 // Error 返回缺失字符的Unicode码点
@@ -552,16 +347,48 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 				if obj.HScale != 0 {
 					unit *= obj.HScale
 				}
+				var oldGlyphs map[int]uint16
+				if !vertical && len(transforms) > 0 {
+					oldGlyphs = make(map[int]uint16)
+					for _, mapping := range transforms {
+						glyphs := parseInts(mapping.Glyphs)
+						for j, g := range glyphs {
+							if j < mapping.CodeCount {
+								oldGlyphs[mapping.CodePosition+j] = uint16(g)
+							}
+						}
+					}
+				}
 				advance := func(char rune) float64 {
 					if vertical {
 						return 0
 					}
 					return float64(sfnt.GlyphAdvance(sfnt.GlyphIndex(char))) * unit
 				}
+				oldAdvance := func(idx int, char rune) float64 {
+					if vertical {
+						return 0
+					}
+					if gid, ok := oldGlyphs[codePos+idx]; ok {
+						return float64(sfnt.GlyphAdvance(gid)) * unit
+					}
+					return advance(char)
+				}
 				if codes[i].DeltaX != "" {
-					codes[i].DeltaX = rewriteTextDeltas(codes[i].DeltaX, runes, replacement, from, to, advance)
+					codes[i].DeltaX = rewriteTextDeltas(codes[i].DeltaX, runes, replacement, from, to, oldAdvance, advance)
 				} else if !vertical && len(content) > 1 {
-					codes[i].DeltaX = textAdvanceDeltas(content, advance)
+					deltas := make([]string, len(content)-1)
+					for pos := range deltas {
+						if pos < from {
+							deltas[pos] = ofdNumber(oldAdvance(pos, runes[pos]))
+						} else if pos < from+len(replacement) {
+							deltas[pos] = ofdNumber(advance(replacement[pos-from]))
+						} else {
+							origIdx := to + (pos - from - len(replacement))
+							deltas[pos] = ofdNumber(oldAdvance(origIdx, content[pos]))
+						}
+					}
+					codes[i].DeltaX = strings.Join(deltas, " ")
 				}
 				if codes[i].DeltaY != "" {
 					verticalAdvance := func(rune) float64 {
@@ -570,7 +397,7 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 						}
 						return 0
 					}
-					codes[i].DeltaY = rewriteTextDeltas(codes[i].DeltaY, runes, replacement, from, to, verticalAdvance)
+					codes[i].DeltaY = rewriteTextDeltas(codes[i].DeltaY, runes, replacement, from, to, func(_ int, r rune) float64 { return verticalAdvance(r) }, verticalAdvance)
 				} else if vertical && len(content) > 1 {
 					codes[i].DeltaY = textAdvanceDeltas(content, func(rune) float64 { return obj.Size })
 				}
@@ -593,23 +420,21 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 		position, mapping := 0, 0
 		for i, code := range codes {
 			before, after := textCodeRunes(obj.TextCode[i].Value), textCodeRunes(code.Value)
-			if len(before) == len(after) {
-				for j, char := range after {
-					if before[j] == char {
-						continue
+			for j, char := range after {
+				if before[j] == char {
+					continue
+				}
+				for mapping < len(transforms) && position+j >= transforms[mapping].CodePosition+transforms[mapping].CodeCount {
+					mapping++
+				}
+				if mapping < len(transforms) && position+j >= transforms[mapping].CodePosition {
+					transform := &transforms[mapping]
+					if transform.CodeCount != transform.GlyphCount {
+						return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing a combined glyph requires explicit layout")}
 					}
-					for mapping < len(transforms) && position+j >= transforms[mapping].CodePosition+transforms[mapping].CodeCount {
-						mapping++
-					}
-					if mapping < len(transforms) && position+j >= transforms[mapping].CodePosition {
-						transform := &transforms[mapping]
-						if transform.CodeCount != transform.GlyphCount {
-							return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing a combined glyph requires explicit layout")}
-						}
-						glyphs := splitGlyphIDs(transform.Glyphs)
-						glyphs[position+j-transform.CodePosition] = strconv.Itoa(int(sfnt.GlyphIndex(char)))
-						transform.Glyphs = strings.Join(glyphs, " ")
-					}
+					glyphs := splitGlyphIDs(transform.Glyphs)
+					glyphs[position+j-transform.CodePosition] = strconv.Itoa(int(sfnt.GlyphIndex(char)))
+					transform.Glyphs = strings.Join(glyphs, " ")
 				}
 			}
 			position += len(after)
@@ -618,6 +443,9 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 		transforms = rewriteTextCGTransforms(transforms, editStart, editEnd, insertLen)
 	}
 	check.CGTransform = transforms
+	if _, err := creationBox(check.Boundary); err != nil {
+		return err
+	}
 	if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: &check}); err != nil {
 		return err
 	}
@@ -637,10 +465,8 @@ func (e *Editor) RewriteTextWithFont(obj *TextObject, value, fontID string) erro
 	if err := validateTextGlyphs(text, 1<<16); err != nil {
 		return err
 	}
-	for _, transform := range text.CGTransform {
-		if transform.CodeCount != transform.GlyphCount {
-			return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing the font of combined glyphs requires explicit layout")}
-		}
+	if textHasCombinedCGTransform(text.CGTransform) {
+		return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing the font of combined glyphs requires explicit layout")}
 	}
 	font, err := e.editorFont(fontID)
 	if err != nil {
@@ -675,6 +501,413 @@ func (obj TextObject) TextLayout() (string, TextLayout) {
 		return obj.layout.value, obj.layout.options
 	}
 	return obj.Text(), TextLayout{}
+}
+
+// ReplaceTextMatch 替换页面上单处搜索命中，支持单对象、跨对象及富文本对象，单次撤销恢复
+// 入参: page 页面索引, match 搜索命中项, query 原始搜索条件（正则捕获展开用）, replacement 替换内容, options 替换选项
+// 返回: error 校验、缺字或编辑错误
+func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement string, options TextReplaceOptions) error {
+	if !utf8.ValidString(replacement) || strings.ContainsAny(replacement, "\r\t") {
+		return fmt.Errorf("invalid replacement text")
+	}
+	var compiled *compiledSearchQuery
+	if options.Search.Regex && query != "" {
+		var err error
+		compiled, err = compileSearchQuery(query, options.Search)
+		if err != nil {
+			return err
+		}
+	}
+	actual := expandReplaceText(compiled, match.Before, match.Text, match.After, replacement)
+	return e.Transaction(func(e *Editor) error {
+		defer e.bindPageIndex(page)()
+		fontID := options.Font
+		if len(options.FontData) > 0 {
+			id, err := e.AddFont(FontFile{Data: options.FontData}, 0)
+			if err != nil {
+				return err
+			}
+			fontID = id
+		}
+		return e.replaceSingleMatch(page, match, actual, fontID, options.Reflow, options.Search.CaseSensitive, nil)
+	})
+}
+
+// ReplaceText 按搜索选项批量替换指定页或全文档中的匹配正文，整批写入单次撤销事务
+// 入参: pages 零基页码列表（为空时替换全部页面）, query 搜索条件, replacement 替换内容, options 替换选项
+// 返回: TextReplaceResult 替换与跳过统计, error 正则、参数或致命编辑错误
+func (e *Editor) ReplaceText(pages []int, query, replacement string, options TextReplaceOptions) (TextReplaceResult, error) {
+	if query == "" {
+		return TextReplaceResult{}, fmt.Errorf("search query is empty")
+	}
+	if !utf8.ValidString(replacement) || strings.ContainsAny(replacement, "\r\t") {
+		return TextReplaceResult{}, fmt.Errorf("invalid replacement text")
+	}
+	compiled, err := compileSearchQuery(query, options.Search)
+	if err != nil {
+		return TextReplaceResult{}, err
+	}
+	indices, err := exportPageIndices(e.PageCount(), pages)
+	if err != nil {
+		return TextReplaceResult{}, err
+	}
+	var result TextReplaceResult
+	var firstMissing *MissingGlyphError
+	err = e.Transaction(func(e *Editor) error {
+		fontID := options.Font
+		fontAdded := false
+		ensureFont := func() (string, error) {
+			if !fontAdded && len(options.FontData) > 0 {
+				id, addErr := e.AddFont(FontFile{Data: options.FontData}, 0)
+				if addErr != nil {
+					return "", addErr
+				}
+				fontID = id
+				fontAdded = true
+			}
+			return fontID, nil
+		}
+		reader, err := e.Reader(context.Background())
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		renderer := e.newRenderer(reader)
+		for _, page := range indices {
+			text, err := renderer.PageTextByIndex(page)
+			if err != nil {
+				return err
+			}
+			var matches []TextMatch
+			if err := text.searchCompiled(context.Background(), compiled, func(m TextMatch) error {
+				matches = append(matches, m)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if len(matches) == 0 {
+				continue
+			}
+			pageBox, err := e.pageAreaBox(page)
+			if err != nil {
+				return err
+			}
+			richEdits := make(map[string][]richRangeEdit)
+			richOrder := make([]string, 0)
+			var plainMatches []TextMatch
+			for _, m := range matches {
+				if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, m, options.Search.CaseSensitive); ok {
+					if _, seen := richEdits[compID]; !seen {
+						richOrder = append(richOrder, compID)
+					}
+					richEdits[compID] = append(richEdits[compID], richRangeEdit{
+						start:       start,
+						end:         end,
+						replacement: expandReplaceText(compiled, m.Before, m.Text, m.After, replacement),
+					})
+					continue
+				}
+				plainMatches = append(plainMatches, m)
+			}
+			pageReplaced := 0
+			for _, compID := range richOrder {
+				edits := richEdits[compID]
+				slices.SortFunc(edits, func(a, b richRangeEdit) int {
+					if a.start > b.start {
+						return -1
+					}
+					if a.start < b.start {
+						return 1
+					}
+					return 0
+				})
+				rich, richErr := e.RichText(page, compID)
+				if richErr != nil {
+					result.Skipped += len(edits)
+					continue
+				}
+				fid, fErr := ensureFont()
+				if fErr != nil {
+					return fErr
+				}
+				updated := rich
+				applied := 0
+				lastStart := math.MaxInt
+				for _, ed := range edits {
+					if ed.end > lastStart {
+						result.Skipped++
+						continue
+					}
+					updated = replaceRichTextRange(updated, ed.start, ed.end, ed.replacement, fid)
+					lastStart = ed.start
+					applied++
+				}
+				if applied == 0 {
+					continue
+				}
+				var saveErr error
+				if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
+					saveErr = e.DeleteObject(page, compID)
+				} else {
+					saveErr = e.UpdateRichText(page, compID, updated)
+				}
+				if saveErr != nil {
+					var missing *MissingGlyphError
+					if errors.As(saveErr, &missing) && firstMissing == nil {
+						firstMissing = missing
+					}
+					result.Skipped += applied
+					continue
+				}
+				result.Replaced += applied
+				pageReplaced += applied
+			}
+			promoted := make(map[string]string)
+			for i := len(plainMatches) - 1; i >= 0; i-- {
+				m := plainMatches[i]
+				fid, fErr := ensureFont()
+				if fErr != nil {
+					return fErr
+				}
+				actual := expandReplaceText(compiled, m.Before, m.Text, m.After, replacement)
+				if repErr := e.replaceSingleMatch(page, m, actual, fid, options.Reflow, options.Search.CaseSensitive, promoted); repErr != nil {
+					var missing *MissingGlyphError
+					if errors.As(repErr, &missing) && firstMissing == nil {
+						firstMissing = missing
+					}
+					result.Skipped++
+					continue
+				}
+				result.Replaced++
+				pageReplaced++
+			}
+			if pageReplaced > 0 {
+				result.Pages = append(result.Pages, page)
+			}
+		}
+		if result.Replaced == 0 {
+			if firstMissing != nil {
+				return firstMissing
+			}
+			return errNoTextReplaced
+		}
+		return nil
+	})
+	if errors.Is(err, errNoTextReplaced) {
+		return result, nil
+	}
+	if err != nil {
+		if result.Replaced == 0 && firstMissing != nil && errors.Is(err, firstMissing) {
+			return result, firstMissing
+		}
+		return TextReplaceResult{}, err
+	}
+	return result, nil
+}
+
+// missingGlyphError 汇总缺失字符，无缺字时返回nil
+// 入参: id 字体资源标识, characters 缺失字符
+// 返回: error 缺字诊断
+func missingGlyphError(id string, characters []rune) error {
+	if len(characters) == 0 {
+		return nil
+	}
+	seen := make(map[rune]bool)
+	var value strings.Builder
+	for _, char := range characters {
+		if !seen[char] {
+			seen[char] = true
+			value.WriteRune(char)
+		}
+	}
+	return &MissingGlyphError{FontID: id, Characters: value.String()}
+}
+
+// rewriteTextDeltas 按需读取并局部替换字符步进，保留末尾附加位移及其重复编码
+// 入参: value 原位移, old 原字符, replacement 替换字符, start 起点, end 终点, oldAdvance 原字符步进, advance 新增字符步进
+// 返回: string 更新后的位移数组
+func rewriteTextDeltas(value string, old, replacement []rune, start, end int, oldAdvance func(int, rune) float64, advance func(rune) float64) string {
+	deltas := textPositionValues{data: value, compressed: true}
+	steps := make([]float64, len(old))
+	complete := len(old) == 0
+	for i, char := range old {
+		steps[i] = oldAdvance(i, char)
+		delta, ok := deltas.next()
+		if ok || i < len(old)-1 && deltas.present {
+			steps[i] = delta
+		}
+		complete = ok
+	}
+	tracking := 0.0
+	if len(old) > 0 && (len(old) > 1 || deltas.present) {
+		index := min(start, max(0, len(old)-2))
+		tracking = steps[index] - oldAdvance(index, old[index])
+	}
+	if !complete && start == len(old) && len(old) > 0 && len(replacement) > 0 {
+		steps[len(old)-1] += tracking
+	}
+	result := append([]float64(nil), steps[:start]...)
+	for _, char := range replacement {
+		result = append(result, advance(char)+tracking)
+	}
+	result = append(result, steps[end:]...)
+	if !complete {
+		result = result[:len(result)-1]
+	}
+	var output strings.Builder
+	write := func(field string) {
+		if output.Len() != 0 {
+			output.WriteByte(' ')
+		}
+		output.WriteString(field)
+	}
+	for _, delta := range result {
+		write(ofdNumber(delta))
+	}
+	if deltas.repeat > 0 {
+		if deltas.repeat > 1 {
+			write("g")
+			write(strconv.Itoa(deltas.repeat))
+		}
+		write(ofdNumber(deltas.value))
+	}
+	if tail := strings.TrimSpace(deltas.data); tail != "" {
+		write(tail)
+	}
+	return output.String()
+}
+
+// breakTextLines 优先使用Unicode断行机会，过长词仅在字素边界折行，不丢弃空白
+// 入参: runes 段落字符, advances 含字距的字符步进, width 本地排版宽度, wrap 是否自动折行, spacing 附加字距, indent 首行缩进
+// 返回: [][2]int 各行的字符起止索引，左闭右开
+func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, spacing, indent float64) [][2]int {
+	if !wrap || len(runes) == 0 {
+		return [][2]int{{0, len(runes)}}
+	}
+	var seg segmenter.Segmenter
+	seg.Init(runes)
+	breaks := make([]bool, len(runes)+1)
+	for it := seg.LineIterator(); it.Next(); {
+		line := it.Line()
+		breaks[line.Offset+len(line.Text)] = true
+	}
+	var ends []int
+	for it := seg.GraphemeIterator(); it.Next(); {
+		cluster := it.Grapheme()
+		ends = append(ends, cluster.Offset+len(cluster.Text))
+	}
+	sums := make([]float64, len(runes)+1)
+	for i, advance := range advances {
+		sums[i+1] = sums[i] + advance
+	}
+	var lines [][2]int
+	for start, cursor := 0, 0; start < len(runes); {
+		available := width
+		if start == 0 {
+			available -= indent
+		}
+		end, legal, next := start, start, cursor
+		for next < len(ends) {
+			candidate := ends[next]
+			visible := candidate
+			for visible > start && runes[visible-1] == ' ' {
+				visible--
+			}
+			length := sums[visible] - sums[start]
+			if visible > start {
+				length -= spacing
+			}
+			if length > available && end > start {
+				break
+			}
+			end = candidate
+			next++
+			if breaks[end] {
+				legal = end
+			}
+			if length > available {
+				break
+			}
+		}
+		if end < len(runes) && legal > start {
+			end = legal
+		}
+		lines = append(lines, [2]int{start, end})
+		start = end
+		for cursor < len(ends) && ends[cursor] <= start {
+			cursor++
+		}
+	}
+	return lines
+}
+
+// alignTextLine 将段落对齐转换为标准X和DeltaX，两端对齐保留段落末行左对齐
+// 入参: runes 行内字符, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点
+// 返回: float64 行首X坐标, string 字符间的DeltaX序列
+func alignTextLine(runes []rune, advances []float64, width float64, alignment string, justify bool, spacing float64, clusters map[int]bool) (float64, string) {
+	end := len(runes)
+	for end > 0 && runes[end-1] == ' ' {
+		end--
+	}
+	length := 0.0
+	for _, advance := range advances[:end] {
+		length += advance
+	}
+	if end > 0 {
+		length -= spacing
+	}
+	x, extra := 0.0, max(0, width-length)
+	if alignment == "center" {
+		x = extra / 2
+	} else if alignment == "right" {
+		x = extra
+	}
+	gaps := make(map[int]bool)
+	if alignment == "justify" && justify && extra > 0 {
+		var seg segmenter.Segmenter
+		seg.Init(runes[:end])
+		for it := seg.LineIterator(); it.Next(); {
+			line := it.Line()
+			at := line.Offset + len(line.Text)
+			if at < end {
+				gaps[at-1] = true
+			}
+		}
+	}
+	if alignment == "distributed" && extra > 0 {
+		var seg segmenter.Segmenter
+		seg.Init(runes[:end])
+		for it := seg.GraphemeIterator(); it.Next(); {
+			cluster := it.Grapheme()
+			at := cluster.Offset + len(cluster.Text)
+			if at < end && (clusters == nil || clusters[at]) {
+				gaps[at-1] = true
+			}
+		}
+	}
+	deltas := make([]string, max(0, len(runes)-1))
+	for i := range deltas {
+		advance := advances[i]
+		if gaps[i] {
+			advance += extra / float64(len(gaps))
+		}
+		deltas[i] = ofdNumber(advance)
+	}
+	return x, strings.Join(deltas, " ")
+}
+
+// spaceTextAdvances 将字距加入各字素末尾，不拆散组合字符
+// 入参: runes 段落字符, advances 待更新的字符步进, spacing 附加毫米字距
+func spaceTextAdvances(runes []rune, advances []float64, spacing float64) {
+	if spacing == 0 {
+		return
+	}
+	var seg segmenter.Segmenter
+	seg.Init(runes)
+	for it := seg.GraphemeIterator(); it.Next(); {
+		cluster := it.Grapheme()
+		advances[cluster.Offset+len(cluster.Text)-1] += spacing
+	}
 }
 
 // textAdvanceDeltas 按步进函数生成字符间的标准增量位移序列
@@ -980,208 +1213,6 @@ func expandReplaceText(compiled *compiledSearchQuery, before, matched, after, re
 		return replacement
 	}
 	return string(compiled.re.ExpandString(nil, replacement, matched, sub))
-}
-
-// ReplaceTextMatch 替换页面上单处搜索命中，支持单对象、跨对象及富文本对象，单次撤销恢复
-// 入参: page 页面索引, match 搜索命中项, query 原始搜索条件（正则捕获展开用）, replacement 替换内容, options 替换选项
-// 返回: error 校验、缺字或编辑错误
-func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement string, options TextReplaceOptions) error {
-	if !utf8.ValidString(replacement) || strings.ContainsAny(replacement, "\r\t") {
-		return fmt.Errorf("invalid replacement text")
-	}
-	var compiled *compiledSearchQuery
-	if options.Search.Regex && query != "" {
-		var err error
-		compiled, err = compileSearchQuery(query, options.Search)
-		if err != nil {
-			return err
-		}
-	}
-	actual := expandReplaceText(compiled, match.Before, match.Text, match.After, replacement)
-	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
-		fontID := options.Font
-		if len(options.FontData) > 0 {
-			id, err := e.AddFont(FontFile{Data: options.FontData}, 0)
-			if err != nil {
-				return err
-			}
-			fontID = id
-		}
-		return e.replaceSingleMatch(page, match, actual, fontID, options.Reflow, options.Search.CaseSensitive, nil)
-	})
-}
-
-// ReplaceText 按搜索选项批量替换指定页或全文档中的匹配正文，整批写入单次撤销事务
-// 入参: pages 零基页码列表（为空时替换全部页面）, query 搜索条件, replacement 替换内容, options 替换选项
-// 返回: TextReplaceResult 替换与跳过统计, error 正则、参数或致命编辑错误
-func (e *Editor) ReplaceText(pages []int, query, replacement string, options TextReplaceOptions) (TextReplaceResult, error) {
-	if query == "" {
-		return TextReplaceResult{}, fmt.Errorf("search query is empty")
-	}
-	if !utf8.ValidString(replacement) || strings.ContainsAny(replacement, "\r\t") {
-		return TextReplaceResult{}, fmt.Errorf("invalid replacement text")
-	}
-	compiled, err := compileSearchQuery(query, options.Search)
-	if err != nil {
-		return TextReplaceResult{}, err
-	}
-	indices, err := exportPageIndices(e.PageCount(), pages)
-	if err != nil {
-		return TextReplaceResult{}, err
-	}
-	var result TextReplaceResult
-	var firstMissing *MissingGlyphError
-	err = e.Transaction(func(e *Editor) error {
-		fontID := options.Font
-		fontAdded := false
-		ensureFont := func() (string, error) {
-			if !fontAdded && len(options.FontData) > 0 {
-				id, addErr := e.AddFont(FontFile{Data: options.FontData}, 0)
-				if addErr != nil {
-					return "", addErr
-				}
-				fontID = id
-				fontAdded = true
-			}
-			return fontID, nil
-		}
-		reader, err := e.Reader(context.Background())
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
-		renderer := e.newRenderer(reader)
-		for _, page := range indices {
-			text, err := renderer.PageTextByIndex(page)
-			if err != nil {
-				return err
-			}
-			var matches []TextMatch
-			if err := text.searchCompiled(context.Background(), compiled, func(m TextMatch) error {
-				matches = append(matches, m)
-				return nil
-			}); err != nil {
-				return err
-			}
-			if len(matches) == 0 {
-				continue
-			}
-			pageBox, err := e.pageAreaBox(page)
-			if err != nil {
-				return err
-			}
-			richEdits := make(map[string][]richRangeEdit)
-			richOrder := make([]string, 0)
-			var plainMatches []TextMatch
-			for _, m := range matches {
-				if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, m, options.Search.CaseSensitive); ok {
-					if _, seen := richEdits[compID]; !seen {
-						richOrder = append(richOrder, compID)
-					}
-					richEdits[compID] = append(richEdits[compID], richRangeEdit{
-						start:       start,
-						end:         end,
-						replacement: expandReplaceText(compiled, m.Before, m.Text, m.After, replacement),
-					})
-					continue
-				}
-				plainMatches = append(plainMatches, m)
-			}
-			pageReplaced := 0
-			for _, compID := range richOrder {
-				edits := richEdits[compID]
-				slices.SortFunc(edits, func(a, b richRangeEdit) int {
-					if a.start > b.start {
-						return -1
-					}
-					if a.start < b.start {
-						return 1
-					}
-					return 0
-				})
-				rich, richErr := e.RichText(page, compID)
-				if richErr != nil {
-					result.Skipped += len(edits)
-					continue
-				}
-				fid, fErr := ensureFont()
-				if fErr != nil {
-					return fErr
-				}
-				updated := rich
-				applied := 0
-				lastStart := math.MaxInt
-				for _, ed := range edits {
-					if ed.end > lastStart {
-						result.Skipped++
-						continue
-					}
-					updated = replaceRichTextRange(updated, ed.start, ed.end, ed.replacement, fid)
-					lastStart = ed.start
-					applied++
-				}
-				if applied == 0 {
-					continue
-				}
-				var saveErr error
-				if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
-					saveErr = e.DeleteObject(page, compID)
-				} else {
-					saveErr = e.UpdateRichText(page, compID, updated)
-				}
-				if saveErr != nil {
-					var missing *MissingGlyphError
-					if errors.As(saveErr, &missing) && firstMissing == nil {
-						firstMissing = missing
-					}
-					result.Skipped += applied
-					continue
-				}
-				result.Replaced += applied
-				pageReplaced += applied
-			}
-			promoted := make(map[string]string)
-			for i := len(plainMatches) - 1; i >= 0; i-- {
-				m := plainMatches[i]
-				fid, fErr := ensureFont()
-				if fErr != nil {
-					return fErr
-				}
-				actual := expandReplaceText(compiled, m.Before, m.Text, m.After, replacement)
-				if repErr := e.replaceSingleMatch(page, m, actual, fid, options.Reflow, options.Search.CaseSensitive, promoted); repErr != nil {
-					var missing *MissingGlyphError
-					if errors.As(repErr, &missing) && firstMissing == nil {
-						firstMissing = missing
-					}
-					result.Skipped++
-					continue
-				}
-				result.Replaced++
-				pageReplaced++
-			}
-			if pageReplaced > 0 {
-				result.Pages = append(result.Pages, page)
-			}
-		}
-		if result.Replaced == 0 {
-			if firstMissing != nil {
-				return firstMissing
-			}
-			return errNoTextReplaced
-		}
-		return nil
-	})
-	if errors.Is(err, errNoTextReplaced) {
-		return result, nil
-	}
-	if err != nil {
-		if result.Replaced == 0 && firstMissing != nil && errors.Is(err, firstMissing) {
-			return result, firstMissing
-		}
-		return TextReplaceResult{}, err
-	}
-	return result, nil
 }
 
 // matchBoxesOverlapObject 校验搜索命中的视口高亮框是否与页面物理对象边界在容差内相交

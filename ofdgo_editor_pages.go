@@ -830,6 +830,7 @@ func (e *Editor) pruneCroppedPageContent(page int, newPhys Box) error {
 	}
 	var objects []GraphicObject
 	var ids []string
+	var drawParams []string
 	seen := make(map[string]bool)
 	for _, layer := range content.Content.Layer {
 		for _, object := range layer.Objects {
@@ -837,25 +838,39 @@ func (e *Editor) pruneCroppedPageContent(page int, newPhys Box) error {
 				seen[id] = true
 				objects = append(objects, object)
 				ids = append(ids, id)
+				drawParams = append(drawParams, layer.DrawParam)
 			}
 		}
 	}
 	if len(objects) > 0 {
-		boxes, err := e.objectBounds(page, objects)
+		r, err := e.reader(nil)
 		if err != nil {
 			return err
 		}
+		defer r.Close()
+		pageContent, err := r.PageContentByIndex(page)
+		if err != nil {
+			return err
+		}
+		renderer := e.newRenderer(r)
+		defer renderer.bindPageResources(pageContent)()
 		var toDelete []string
 		var toClip []GraphicObject
 		for i, object := range objects {
-			box := boxes[i]
-			if box.W <= 0 || box.H <= 0 {
-				if rawBox, ok := objectBoundaryBox(object); ok {
-					box = rawBox
+			box, bErr := renderer.ObjectBounds(object, drawParams[i])
+			if bErr != nil || box.W <= 0 || box.H <= 0 {
+				boundary, _ := editorGeometry(object)
+				rawBox, rawErr := objectBox(boundary)
+				if rawErr != nil {
+					continue
 				}
-			}
-			if box.W <= 0 || box.H <= 0 {
-				continue
+				if rawBox.W == 0 || rawBox.H == 0 {
+					if rawBox.X+rawBox.W < newPhys.X || rawBox.X > newPhys.X+newPhys.W || rawBox.Y+rawBox.H < newPhys.Y || rawBox.Y > newPhys.Y+newPhys.H {
+						toDelete = append(toDelete, ids[i])
+					}
+					continue
+				}
+				box = rawBox
 			}
 			if !boxesIntersect(box, newPhys) {
 				toDelete = append(toDelete, ids[i])

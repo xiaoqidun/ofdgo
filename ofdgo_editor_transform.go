@@ -1504,7 +1504,7 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 		return GraphicObject{}, err
 	}
 	rawBoundary, _ := editorGeometry(object)
-	box, err := creationBox(rawBoundary)
+	box, err := objectBox(rawBoundary)
 	if err != nil {
 		return GraphicObject{}, err
 	}
@@ -1513,6 +1513,9 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 		return GraphicObject{}, err
 	}
 	extent := unionTextBox(box, visible)
+	if err := validateCreationBox(extent); err != nil {
+		return GraphicObject{}, err
+	}
 	child := cloneEditorData(object)
 	origID := editorObjectID(object)
 	childID, err := e.nextID()

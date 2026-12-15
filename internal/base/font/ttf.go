@@ -16,6 +16,7 @@ package font
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"slices"
 )
@@ -83,7 +84,7 @@ func NormalizeKern(data []byte, numGlyphs uint16) ([]byte, bool) {
 	if len(subtables) == 0 {
 		return nil, true
 	}
-	if !rewrote && len(subtables) == declared {
+	if !rewrote {
 		return data, false
 	}
 	total := 4
@@ -301,8 +302,11 @@ func fixTrueTypeMode(data []byte, fixCmap, repairMissingCmap, fixName bool) (boo
 	if !missingPost && hasBadPostTable(existingTables["post"], numGlyphs, !isCFFSfnt) {
 		missingPost = true
 	}
-	if rawKern := existingTables["kern"]; rawKern != nil {
-		if kern, changed := NormalizeKern(rawKern, numGlyphs); changed {
+	if rawKern, ok := existingTables["kern"]; ok {
+		if len(rawKern) == 0 {
+			delete(existingTables, "kern")
+			malformedDirectory = true
+		} else if kern, changed := NormalizeKern(rawKern, numGlyphs); changed {
 			if kern == nil {
 				delete(existingTables, "kern")
 			} else {
@@ -574,6 +578,20 @@ func normalizeAppleKern(data []byte) ([]byte, bool) {
 	return out, true
 }
 
+// kernBinarySearchHeader 计算kern格式0子表二分查找头参数
+// 入参: count 字偶距对数
+// 返回: uint16 搜索范围, uint16 入口选择器, uint16 范围偏移
+func kernBinarySearchHeader(count int) (uint16, uint16, uint16) {
+	pow2, entrySelector := 1, uint16(0)
+	for pow2*2 <= count {
+		pow2 *= 2
+		entrySelector++
+	}
+	searchRange := uint16(pow2 * 6)
+	rangeShift := uint16(count*6) - searchRange
+	return searchRange, entrySelector, rangeShift
+}
+
 // normalizeKernFormat0 校验并规范化OpenType kern格式0子表
 // 入参: sub 原始格式0子表, coverage 子表覆盖标记, numGlyphs 字形总数
 // 返回: []byte 规范化子表, bool 是否修改, bool 是否有效
@@ -582,31 +600,27 @@ func normalizeKernFormat0(sub []byte, coverage, numGlyphs uint16) ([]byte, bool,
 		return nil, true, false
 	}
 	nPairs := int(binary.BigEndian.Uint16(sub[6:8]))
-	if nPairs == 0 || 14+nPairs*6 > len(sub) {
+	if nPairs == 0 || 14+nPairs*6 > len(sub) || 14+nPairs*6 > 0xFFFF {
 		return nil, true, false
 	}
-	pow2, entrySelector := 1, uint16(0)
-	for pow2*2 <= nPairs {
-		pow2 *= 2
-		entrySelector++
-	}
-	expectSearch := uint16(pow2 * 6)
-	expectShift := uint16(nPairs*6) - expectSearch
+	expectSearch, entrySelector, expectShift := kernBinarySearchHeader(nPairs)
 	clean := len(sub) == 14+nPairs*6 &&
 		binary.BigEndian.Uint16(sub[8:10]) == expectSearch &&
 		binary.BigEndian.Uint16(sub[10:12]) == entrySelector &&
 		binary.BigEndian.Uint16(sub[12:14]) == expectShift
-	var prev uint32
-	for i := 0; i < nPairs; i++ {
-		off := 14 + i*6
-		left := binary.BigEndian.Uint16(sub[off : off+2])
-		right := binary.BigEndian.Uint16(sub[off+2 : off+4])
-		key := uint32(left)<<16 | uint32(right)
-		if numGlyphs > 0 && (left >= numGlyphs || right >= numGlyphs) || i > 0 && key <= prev {
-			clean = false
-			break
+	if clean {
+		var prev uint32
+		for i := 0; i < nPairs; i++ {
+			off := 14 + i*6
+			left := binary.BigEndian.Uint16(sub[off : off+2])
+			right := binary.BigEndian.Uint16(sub[off+2 : off+4])
+			key := uint32(left)<<16 | uint32(right)
+			if numGlyphs > 0 && (left >= numGlyphs || right >= numGlyphs) || i > 0 && key <= prev {
+				clean = false
+				break
+			}
+			prev = key
 		}
-		prev = key
 	}
 	if clean {
 		return sub, false, true
@@ -627,33 +641,18 @@ func normalizeKernFormat0(sub []byte, coverage, numGlyphs uint16) ([]byte, bool,
 	if len(pairs) == 0 {
 		return nil, true, false
 	}
-	slices.SortFunc(pairs, func(a, b kernPair) int {
-		if a.key < b.key {
-			return -1
-		}
-		if a.key > b.key {
-			return 1
-		}
-		return 0
+	slices.SortStableFunc(pairs, func(a, b kernPair) int {
+		return cmp.Compare(a.key, b.key)
 	})
 	dedup := pairs[:0]
-	for i, pair := range pairs {
-		if i > 0 && pair.key == pairs[i-1].key {
+	for _, pair := range pairs {
+		if len(dedup) > 0 && pair.key == dedup[len(dedup)-1].key {
 			continue
 		}
 		dedup = append(dedup, pair)
 	}
 	subLen := 14 + len(dedup)*6
-	if subLen > 0xFFFF {
-		return nil, true, false
-	}
-	pow2, entrySelector = 1, 0
-	for pow2*2 <= len(dedup) {
-		pow2 *= 2
-		entrySelector++
-	}
-	searchRange := uint16(pow2 * 6)
-	rangeShift := uint16(len(dedup)*6) - searchRange
+	searchRange, entrySelector, rangeShift := kernBinarySearchHeader(len(dedup))
 	out := make([]byte, subLen)
 	binary.BigEndian.PutUint16(out[2:4], uint16(subLen))
 	binary.BigEndian.PutUint16(out[4:6], coverage)

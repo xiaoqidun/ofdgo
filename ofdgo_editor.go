@@ -97,6 +97,7 @@ type Editor struct {
 	historyLimit        int
 	historyBaseRefs     []string
 	revision            uint64
+	fontRevision        uint64
 	serial              uint64
 	source              *editorSource
 	sourceFile          os.FileInfo
@@ -426,6 +427,34 @@ func validateCreationBox(box Box) error {
 	}
 	if box.W <= 0 || box.H <= 0 {
 		return fmt.Errorf("boundary dimensions must be positive")
+	}
+	return nil
+}
+
+// objectBox 校验已有对象边界的有限坐标及非负尺寸
+// 入参: value 边界文本
+// 返回: Box 范围, error 错误信息
+func objectBox(value string) (Box, error) {
+	values, err := creationNumbers(value, 4)
+	if err != nil {
+		return Box{}, err
+	}
+	box := Box{X: values[0], Y: values[1], W: values[2], H: values[3]}
+	if err := validateObjectBox(box); err != nil {
+		return Box{}, err
+	}
+	return box, nil
+}
+
+// validateObjectBox 校验对象边界的有限坐标、端点及非负尺寸
+// 入参: box 矩形范围
+// 返回: error 非有限坐标或负尺寸
+func validateObjectBox(box Box) error {
+	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || !finite(box.X+box.W) || !finite(box.Y+box.H) {
+		return fmt.Errorf("boundary coordinates must be finite")
+	}
+	if box.W < 0 || box.H < 0 {
+		return fmt.Errorf("boundary dimensions must be non-negative")
 	}
 	return nil
 }

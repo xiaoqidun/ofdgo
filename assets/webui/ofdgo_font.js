@@ -46,7 +46,11 @@ export class FontPicker {
 		input.addEventListener("click", () => { if (!this.open) { input.focus(); input.select(); this.show(); } });
 		input.addEventListener("keydown", event => this.keyDown(event));
 		input.addEventListener("blur", () => {
-			if (this.listPointer.isInteracting() || this.changing) return;
+			if (this.listPointer.isInteracting()) return;
+			if (this.changing) {
+				if (this.open) this.close();
+				return;
+			}
 			this.commitExact();
 			this.close();
 		});

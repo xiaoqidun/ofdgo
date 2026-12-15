@@ -1229,7 +1229,7 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 		if err != nil {
 			return nil, fmt.Errorf("open XPS font metrics %s: %w", fontURI, err)
 		}
-		return &xpsCachedFont{hash: sha256.Sum256(sfnt), parsed: parsed, metrics: metrics}, nil
+		return &xpsCachedFont{hash: sha256.Sum256(parsed.Data), parsed: parsed, metrics: metrics}, nil
 	}
 	var loaded *xpsCachedFont
 	var err error

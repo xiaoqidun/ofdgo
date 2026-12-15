@@ -1996,6 +1996,33 @@ func graphicObjectAlpha(object ofdgo.GraphicObject) *int {
 	return nil
 }
 
+// annotationHasVisibleAppearance 判断注解外观是否包含任意可见绘制对象
+// 入参: objects 注解外观图元列表
+// 返回: bool 是否存在可见绘制内容
+func annotationHasVisibleAppearance(objects []ofdgo.GraphicObject) bool {
+	for _, object := range objects {
+		switch object.Type {
+		case "TextObject":
+			if object.TextObject != nil && (object.TextObject.Visible == nil || *object.TextObject.Visible) {
+				return true
+			}
+		case "PathObject":
+			if p := object.PathObject; p != nil && (p.Visible == nil || *p.Visible) && (p.Fill != nil && *p.Fill || p.Stroke == nil || *p.Stroke) {
+				return true
+			}
+		case "ImageObject":
+			if object.ImageObject != nil && (object.ImageObject.Visible == nil || *object.ImageObject.Visible) {
+				return true
+			}
+		case "CompositeObject":
+			if object.CompositeObject != nil && (object.CompositeObject.Visible == nil || *object.CompositeObject.Visible) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // graphicObjectCTM 提取图形对象变换矩阵文本，载荷为空时返回空字符串
 // 入参: object 图形对象
 // 返回: string 变换矩阵文本
@@ -8913,36 +8940,6 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	return results, ctx.Err()
 }
 
-// applyReplacementFonts 注册查找替换附带的补全字体，原地升级旧子集并在单处替换新分配时绑定目标字体
-// 入参: args 调用参数, index 字体集合参数位置, opts 替换选项指针, allowFallbackFont 是否允许在无法原地升级时绑定新字体
-// 返回: error 字体读取或注册错误
-func (e *businessEngine) applyReplacementFonts(args []platformValue, index int, opts *ofdgo.TextReplaceOptions, allowFallbackFont bool) error {
-	if len(args) <= index || isNilValue(args[index]) {
-		return nil
-	}
-	input := args[index]
-	length := input.Length()
-	if length <= 0 {
-		return nil
-	}
-	for i := 0; i < length; i++ {
-		entry := input.Index(i)
-		key := entry.Get("key").String()
-		data, err := e.bytesFromJS(entry.Get("data"))
-		if err != nil {
-			return err
-		}
-		id, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
-		if err != nil {
-			return err
-		}
-		if allowFallbackFont && length == 1 && id != "" && id != key {
-			opts.Font = id
-		}
-	}
-	return nil
-}
-
 // replaceTextMatch 替换当前页面上单处搜索命中的正文
 // 入参: args 页面索引、匹配JSON、搜索词、替换文本、可选搜索选项及可选补全字体集合
 // 返回: any 文档信息, error 替换错误
@@ -8981,6 +8978,7 @@ func (e *businessEngine) replaceText(args []platformValue) (any, error) {
 	searchOpts := readSearchOptions(args, 3)
 	reflow := len(args) > 3 && !isNilValue(args[3]) && optionalBool(args[3].Get("reflow"))
 	var stats ofdgo.TextReplaceResult
+	noReplace := errors.New("no text replaced")
 	result, err := e.changeObjects(func() error {
 		opts := ofdgo.TextReplaceOptions{Search: searchOpts, Reflow: reflow}
 		if err := e.applyReplacementFonts(args, 4, &opts, false); err != nil {
@@ -8988,12 +8986,45 @@ func (e *businessEngine) replaceText(args []platformValue) (any, error) {
 		}
 		var repErr error
 		stats, repErr = e.currentEditor.ReplaceText(pages, query, replacement, opts)
+		if repErr == nil && stats.Replaced == 0 {
+			return noReplace
+		}
 		return repErr
 	})
+	if errors.Is(err, noReplace) {
+		return editorReplaceInfo{editorInfo: e.editorSummary(), ReplaceResult: stats}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	return editorReplaceInfo{editorInfo: result.(editorInfo), ReplaceResult: stats}, nil
+}
+
+// applyReplacementFonts 注册查找替换附带的补全字体，原地升级旧子集并在单处替换新分配时绑定目标字体
+// 入参: args 调用参数, index 字体集合参数位置, opts 替换选项指针, allowFallbackFont 是否允许在无法原地升级时绑定新字体
+// 返回: error 字体读取或注册错误
+func (e *businessEngine) applyReplacementFonts(args []platformValue, index int, opts *ofdgo.TextReplaceOptions, allowFallbackFont bool) error {
+	if len(args) <= index || !isArrayValue(args[index]) {
+		return nil
+	}
+	input := args[index]
+	length := input.Length()
+	for i := 0; i < length; i++ {
+		entry := input.Index(i)
+		key := optionalString(entry.Get("key"))
+		data, err := e.bytesFromJS(entry.Get("data"))
+		if err != nil {
+			return err
+		}
+		id, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+		if err != nil {
+			return err
+		}
+		if allowFallbackFont && length == 1 && id != "" && normalizeTemplateID(id) != normalizeTemplateID(key) {
+			opts.Font = id
+		}
+	}
+	return nil
 }
 
 // exportFormats 获取导出格式
@@ -10074,7 +10105,8 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 		if err != nil && (ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return nil, err
 		}
-		capabilities := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": len(appearanceObjects) != 0}
+		hasVisibleAppearance := annotationHasVisibleAppearance(appearanceObjects)
+		capabilities := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": hasVisibleAppearance}
 		if err != nil {
 			capabilities["transform"], capabilities["arrange"], capabilities["children"] = false, false, false
 			capabilities["reason"], capabilities["reasonCode"] = err.Error(), "invalidObject"
@@ -10123,6 +10155,9 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 			item["note"] = true
 		} else {
 			item["contours"] = paths
+			if !hasVisibleAppearance {
+				item["passive"] = true
+			}
 		}
 		objects = append(objects, item)
 	}
@@ -12204,12 +12239,7 @@ func (e *businessEngine) formatText(args []platformValue) (any, error) {
 // 入参: args 页面索引、完整路径、款式映射JSON、字体数据集合及重排标记
 // 返回: any 文档信息, error 字体或编辑错误
 func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
-	}
-	revBefore := e.currentEditor.Revision()
-	fontUpgraded := false
-	result, err := e.changeObjects(func() error {
+	return e.changeObjects(func() error {
 		paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
 		if err != nil {
 			return err
@@ -12218,39 +12248,24 @@ func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
 		if err := json.Unmarshal([]byte(args[2].Get("changes").String()), &changes); err != nil {
 			return err
 		}
-		beforeSizes := make(map[string]int, len(changes))
-		for _, change := range changes {
-			if change.From.Font == "" {
-				continue
-			}
-			if _, seen := beforeSizes[change.From.Font]; seen {
-				continue
-			}
-			if raw, readErr := e.currentEditor.FontData(change.From.Font); readErr == nil {
-				beforeSizes[change.From.Font] = len(raw)
-			}
-		}
 		fonts := make(map[string]string)
 		input := args[2].Get("fonts")
-		for index := 0; index < input.Length(); index++ {
-			entry := input.Index(index)
-			data, err := e.bytesFromJS(entry.Get("data"))
-			if err != nil {
-				return err
-			}
-			if err := e.checkFontGlyphs(data, entry.Get("text").String()); err != nil {
-				return err
-			}
-			id, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
-			if err != nil {
-				return err
-			}
-			if prevSize, existed := beforeSizes[id]; existed {
-				if afterRaw, readErr := e.currentEditor.FontData(id); readErr == nil && len(afterRaw) != prevSize {
-					fontUpgraded = true
+		if isArrayValue(input) {
+			for index := 0; index < input.Length(); index++ {
+				entry := input.Index(index)
+				data, err := e.bytesFromJS(entry.Get("data"))
+				if err != nil {
+					return err
 				}
+				if err := e.checkFontGlyphs(data, entry.Get("text").String()); err != nil {
+					return err
+				}
+				id, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+				if err != nil {
+					return err
+				}
+				fonts[entry.Get("key").String()] = id
 			}
-			fonts[entry.Get("key").String()] = id
 		}
 		for index := range changes {
 			if id, ok := fonts[changes[index].To.Font]; ok {
@@ -12259,18 +12274,6 @@ func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
 		}
 		return e.currentEditor.StyleTargetsFonts(args[0].Int(), paths, changes, optionalBool(args[2].Get("reflow")))
 	})
-	if err != nil {
-		return nil, err
-	}
-	if fontUpgraded && e.currentEditor.Revision() == revBefore {
-		info, previewErr := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
-		if previewErr != nil {
-			return nil, previewErr
-		}
-		info.Changes.FontsChanged = true
-		return info, nil
-	}
-	return result, nil
 }
 
 // layoutTexts 批量修改段落增量，未指定的选项沿用各对象原值
@@ -15163,7 +15166,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 		e.currentSession.rlockPageMeta()
 		sameBoxCount := len(nextSession.boxCache) == len(e.currentSession.boxCache)
 		e.currentSession.runlockPageMeta()
-		if editor == e.currentEditor && sameDocument && !changes.All && sameBoxCount {
+		if editor == e.currentEditor && sameDocument && !changes.All && sameBoxCount && editor.Revision() != e.currentSession.revision {
 			nextSession.summaryChanges = &changes
 			nextSession.baseRevision = e.currentSession.revision
 			if e.forkLock != nil {
@@ -15666,10 +15669,11 @@ func (e *businessEngine) changeAtomicObjects(apply func() error) (any, error) {
 		return nil, err
 	}
 	revision := e.currentEditor.Revision()
+	fontRevision := e.currentEditor.FontRevision()
 	if err := apply(); err != nil {
 		return nil, err
 	}
-	if e.currentEditor.Revision() == revision {
+	if e.currentEditor.Revision() == revision && e.currentEditor.FontRevision() == fontRevision {
 		return e.editorSummary(), nil
 	}
 	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
