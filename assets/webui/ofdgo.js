@@ -513,15 +513,14 @@ const el = {
 	outputCompression: document.querySelector("#outputCompression"),
 	compressionValue: document.querySelector("#compressionValue"),
 	dpiValue: document.querySelector("#dpiValue"),
-	formatValue: document.querySelector("#formatValue"),
-	exportFormat: document.querySelector("#exportFormat"),
-	exportPageButton: document.querySelector("#exportPageButton"),
 	exportButton: document.querySelector("#exportButton"),
 	exportPanel: document.querySelector("#exportPanel"),
 	exportForm: document.querySelector("#exportForm"),
+	exportFormat: document.querySelector("#exportFormat"),
+	exportDPI: document.querySelector("#exportDPI"),
 	exportAll: document.querySelector("#exportAll"),
+	exportCurrent: document.querySelector("#exportCurrent"),
 	exportSpecified: document.querySelector("#exportSpecified"),
-	exportRangeRow: document.querySelector("#exportRangeRow"),
 	exportRange: document.querySelector("#exportRange"),
 	exportRangeStatus: document.querySelector("#exportRangeStatus"),
 	exportCancel: document.querySelector("#exportCancel"),
@@ -3004,9 +3003,8 @@ document.addEventListener("copy", copySelection);
 document.addEventListener("cut", copySelection);
 document.addEventListener("paste", pasteEditorContent);
 document.addEventListener("selectionchange", syncSelection);
-el.exportFormat.addEventListener("change", () => updateDPIControl());
+el.exportFormat.addEventListener("change", updateExportControls);
 el.outputCompression.addEventListener("change", updateCompressionControl);
-el.exportPageButton.addEventListener("click", () => exportFile(false));
 el.exportButton.addEventListener("click", () => openExportPanel());
 el.exportCancel.addEventListener("click", () => el.exportPanel.close());
 el.encryptionPanel.addEventListener("close", () => { if (!el.encryptionPanel.open) clearEncryptionForm(); });
@@ -3024,6 +3022,7 @@ el.encryptionChange.addEventListener("click", () => {
 el.encryptionForm.addEventListener("submit", applyEncryption);
 el.cancelExportButton.addEventListener("click", cancelExport);
 el.exportAll.addEventListener("change", updateExportRange);
+el.exportCurrent.addEventListener("change", updateExportRange);
 el.exportSpecified.addEventListener("change", () => {
 	updateExportRange();
 	el.exportRange.focus();
@@ -3032,6 +3031,7 @@ el.exportRange.addEventListener("input", updateExportRange);
 el.exportForm.addEventListener("submit", async (event) => {
 	event.preventDefault();
 	if (!el.exportSubmit.disabled) {
+		if (el.exportCurrent.checked) return exportFile(false);
 		return exportFile(true, state.exportPages);
 	}
 });
@@ -9523,6 +9523,7 @@ async function loadExportFormats(targetTab = null) {
 	const formats = exportFormats || [];
 	for (const entry of workspace.tabs) entry.state.exportFormats = formats;
 	state.exportFormats = formats;
+	const previousFormat = el.exportFormat.value;
 	el.exportFormat.replaceChildren();
 	for (const format of formats) {
 		const option = document.createElement("option");
@@ -9531,7 +9532,7 @@ async function loadExportFormats(targetTab = null) {
 		el.exportFormat.append(option);
 	}
 	if (formats.length) {
-		el.exportFormat.value = formats[0].value;
+		el.exportFormat.value = formats.some((format) => format.value === previousFormat) ? previousFormat : formats[0].value;
 	}
 	updateDPIControl();
 	updateControls();
@@ -14433,11 +14434,13 @@ async function openExportPanel() {
 	if (flushed && await flushed === false) return;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab) || !state.doc || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
-	el.exportForm.reset();
+	el.exportAll.checked = true;
+	el.exportRange.value = "";
 	if (state.editing && state.pageSelection.size) {
 		el.exportSpecified.checked = true;
 		el.exportRange.value = selectedPageRange();
 	}
+	updateExportControls();
 	el.exportPanel.showModal();
 	updateExportRange();
 }
@@ -14447,7 +14450,7 @@ async function updateExportRange() {
 	const value = el.exportRange.value.trim();
 	const openSeq = state.openSeq;
 	state.exportPages = null;
-	el.exportRangeRow.hidden = !specified;
+	el.exportRange.disabled = !specified;
 	el.exportRange.removeAttribute("data-invalid");
 	el.exportSubmit.disabled = specified;
 	el.exportRangeStatus.textContent = specified && value ? "正在校验页码" : "";
@@ -15121,7 +15124,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const mime = archive ? "application/zip" : format.mime;
 	const fileName = saving && indices !== null ? `${baseFileName()}_选页.ofd` : whole ? `${baseFileName()}.${extension}` : pageFileName(extension);
 	const pageIndex = state.pageIndex;
-	let dpi = exportFormatUsesDPI(format.value) ? currentImageDPI() : 0;
+	let dpi = exportFormatUsesDPI(format.value) ? currentExportDPI() : 0;
 	let action = saving ? saveAs || !state.saveHandle || indices !== null ? "另存" : "保存" : "导出";
 	const status = saving ? `正在${action}文档` : whole ? STATUS.exporting : STATUS.pageExporting;
 	let retrySaveAs = false;
@@ -19592,9 +19595,7 @@ function updateControls(options = {}) {
 	el.fitButton.setAttribute("data-pressed", String(hasDoc && state.fitMode === "width"));
 	el.fitHeightButton.setAttribute("data-pressed", String(hasDoc && state.fitMode === "height"));
 	updateAnnotationButton();
-	el.exportFormat.disabled = !hasDoc || state.exporting || !state.exportFormats.length;
 	el.outputCompression.disabled = !hasDoc || state.exporting;
-	el.exportPageButton.disabled = !hasDoc || state.exporting || !state.exportFormats.length;
 	el.exportButton.disabled = !hasDoc || state.exporting || !state.exportFormats.length;
 	el.printButton.disabled = !hasDoc || !state.ready || state.exporting || document.body.hasAttribute("data-busy");
 }
@@ -20172,18 +20173,24 @@ function updateCompressionControl() {
 	el.outputCompression.title = label ? `压缩模式：${label}` : "压缩模式";
 }
 
+function updateExportControls() {
+	el.exportDPI.disabled = !exportFormatUsesDPI(el.exportFormat.value);
+}
+
 function updateDPIControl() {
-	el.imageDPI.disabled = state.exporting || !state.doc || document.body.hasAttribute("data-busy") || (pageView.displayMode() !== "raster" && !exportFormatUsesDPI(el.exportFormat.value));
-	el.imageDPI.title = `输出精度：${currentImageDPI()} DPI`;
+	el.imageDPI.disabled = !state.ready || !state.doc || state.editing || state.exporting || document.body.hasAttribute("data-busy") || pageView.displayMode() !== "raster";
+	el.imageDPI.title = `位图精度：${currentImageDPI()} DPI`;
 	el.dpiValue.textContent = String(currentImageDPI());
-	const format = exportFormatInfo(el.exportFormat.value);
-	el.formatValue.textContent = format?.label || "";
-	el.exportFormat.title = format ? `导出格式：${format.label}` : "导出格式";
+	updateExportControls();
 	updateCompressionControl();
 }
 
 function currentImageDPI() {
 	return Number.parseFloat(el.imageDPI.value) || DEFAULT_IMAGE_DPI;
+}
+
+function currentExportDPI() {
+	return Number.parseFloat(el.exportDPI.value) || DEFAULT_IMAGE_DPI;
 }
 
 function formatBytes(size) {
