@@ -70,9 +70,6 @@ const svgBodySpillLimit = 2 << 20
 // svgEmbeddedImageDefLimit 限制单张内嵌图像进入顶部defs聚合的原始字节上限，超限时直接流式内联写出
 const svgEmbeddedImageDefLimit = 256 << 10
 
-// svgMergeGlyphMaxBytes 限制字形路径合并模式下单条合并path元素的最大字节数
-const svgMergeGlyphMaxBytes = 32 << 10
-
 // svgNonReusableTemplate 标记含渐变或底纹定义、不可按片段复用的模板页哨兵
 var svgNonReusableTemplate = &svgTemplateFragment{}
 
@@ -176,7 +173,6 @@ type svgPreviewConfig struct {
 	mergeGlyphPaths           bool
 	omitMetadata              bool
 	omitImageOrientationStyle bool
-	explicitPathMerge         bool
 }
 
 // renderCtxWriter 在流式编码写入路径按分块与字节步长检查Context取消
@@ -255,24 +251,23 @@ type svgImageIndexEntry struct {
 
 // svgStampKey 按印章内容、类型、物理尺寸、裁剪、分辨率、精度、合并模式、压缩、兼容选项、资源模式与打印过滤区分共享SVG片段
 type svgStampKey struct {
-	data              [32]byte
-	kind              string
-	width, height     float64
-	clip              Box
-	clipped           bool
-	dpi               float64
-	precision         int
-	pathMerge         SVGPathMergeOptions
-	mergeGlyphPaths   bool
-	explicitPathMerge bool
-	imageURLPrefix    string
-	printing          bool
-	printContents     string
-	annotations       bool
-	externalImages    bool
-	compression       CompressionOptions
-	pngLevel          int
-	compat            CompatibilityOptions
+	data            [32]byte
+	kind            string
+	width, height   float64
+	clip            Box
+	clipped         bool
+	dpi             float64
+	precision       int
+	pathMerge       SVGPathMergeOptions
+	mergeGlyphPaths bool
+	imageURLPrefix  string
+	printing        bool
+	printContents   string
+	annotations     bool
+	externalImages  bool
+	compression     CompressionOptions
+	pngLevel        int
+	compat          CompatibilityOptions
 }
 
 // svgStampFragment 保存局部原点渲染的可复用签章SVG片段及关联外部图片与裁剪定义
@@ -291,24 +286,23 @@ type svgClipDef struct {
 
 // svgTemplateKey 按模板页、视口、精度、合并模式、分辨率、压缩、PNG等级、兼容选项与资源模式区分共享SVG片段
 type svgTemplateKey struct {
-	template          *PageContent
-	width             float64
-	height            float64
-	offsetX           float64
-	offsetY           float64
-	dpi               float64
-	precision         int
-	pathMerge         SVGPathMergeOptions
-	mergeGlyphPaths   bool
-	explicitPathMerge bool
-	imageURLPrefix    string
-	printing          bool
-	printContents     string
-	externalImages    bool
-	compression       CompressionOptions
-	pngLevel          int
-	compat            CompatibilityOptions
-	renderingStamp    bool
+	template        *PageContent
+	width           float64
+	height          float64
+	offsetX         float64
+	offsetY         float64
+	dpi             float64
+	precision       int
+	pathMerge       SVGPathMergeOptions
+	mergeGlyphPaths bool
+	imageURLPrefix  string
+	printing        bool
+	printContents   string
+	externalImages  bool
+	compression     CompressionOptions
+	pngLevel        int
+	compat          CompatibilityOptions
+	renderingStamp  bool
 }
 
 // svgTemplateFragment 保存可复用的模板页SVG片段、关联外部资源、裁剪定义与本地文本运行
@@ -381,7 +375,6 @@ type svgPageVisitor struct {
 	imageURLPrefix        string
 	escapedImageURLPrefix string
 	mergeGlyphPaths       bool
-	explicitPathMerge     bool
 	hasSVGDefs            bool
 	buildingPatternDef    bool
 	patternPageRelative   bool
@@ -457,7 +450,7 @@ type SVGResources struct {
 // KnownResources与KnownResource标识调用方已持有的资源以避免重复返回数据，ReadOnlyResources为true时返回只读共享字节切片
 // IDPrefix指定SVG内部局部ID前缀，ImageURLPrefix非空时为外链图片xlink:href追加转义前缀
 // Precision指定纯矢量路径毫米坐标小数位数(非正数默认3位)，PathMerge覆盖单次渲染的路径合并策略
-// MergeGlyphPaths禁用字形与形状<use>复用并安全合并连续同色纯色填充路径
+// MergeGlyphPaths禁用字形与形状<use>复用，内联路径仍遵循当前PathMerge合并策略与安全窗口上限
 // OmitMetadata省略预览SVG头部<metadata>块，OmitImageOrientationStyle省略外层image-orientation内联样式分组
 type PreviewOptions struct {
 	Raster                    bool
@@ -708,7 +701,6 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.imageURLPrefix = ""
 	v.escapedImageURLPrefix = ""
 	v.mergeGlyphPaths = false
-	v.explicitPathMerge = false
 	v.hasSVGDefs = false
 	v.buildingPatternDef = false
 	v.patternPageRelative = false
@@ -2050,7 +2042,7 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 	if options.PathMerge != nil {
 		r.svgPathMerge = options.PathMerge.normalize()
 	}
-	if options.KnownResource != nil || options.ReadOnlyResources || options.ImageURLPrefix != "" || options.MergeGlyphPaths || options.OmitMetadata || options.OmitImageOrientationStyle || options.PathMerge != nil {
+	if options.KnownResource != nil || options.ReadOnlyResources || options.ImageURLPrefix != "" || options.MergeGlyphPaths || options.OmitMetadata || options.OmitImageOrientationStyle {
 		ctx = context.WithValue(ctx, svgPreviewConfigKey{}, svgPreviewConfig{
 			knownResource:             options.KnownResource,
 			readOnlyResources:         options.ReadOnlyResources,
@@ -2058,7 +2050,6 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 			mergeGlyphPaths:           options.MergeGlyphPaths,
 			omitMetadata:              options.OmitMetadata,
 			omitImageOrientationStyle: options.OmitImageOrientationStyle,
-			explicitPathMerge:         options.PathMerge != nil,
 		})
 	}
 	defer func() {
@@ -2309,7 +2300,6 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	v.knownResource = cfg.knownResource
 	v.readOnlyResources = cfg.readOnlyResources
 	v.mergeGlyphPaths = cfg.mergeGlyphPaths
-	v.explicitPathMerge = cfg.explicitPathMerge
 	if externalImages && cfg.imageURLPrefix != "" {
 		v.imageURLPrefix = cfg.imageURLPrefix
 		v.escapedImageURLPrefix = html.EscapeString(cfg.imageURLPrefix)
@@ -2821,24 +2811,23 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		return false, nil
 	}
 	key := svgTemplateKey{
-		template:          template,
-		width:             v.width,
-		height:            v.height,
-		offsetX:           offsetX,
-		offsetY:           offsetY,
-		dpi:               v.renderer.dpi,
-		precision:         v.precision,
-		pathMerge:         v.pathMerge,
-		mergeGlyphPaths:   v.mergeGlyphPaths,
-		explicitPathMerge: v.explicitPathMerge,
-		imageURLPrefix:    v.imageURLPrefix,
-		printing:          v.renderer.printing,
-		printContents:     v.renderer.printContents,
-		externalImages:    v.externalImages,
-		compression:       v.renderer.compression,
-		pngLevel:          pngCompressionLevel(v.ctx),
-		compat:            v.renderer.compatibility.normalized(),
-		renderingStamp:    v.renderer.renderingStamp,
+		template:        template,
+		width:           v.width,
+		height:          v.height,
+		offsetX:         offsetX,
+		offsetY:         offsetY,
+		dpi:             v.renderer.dpi,
+		precision:       v.precision,
+		pathMerge:       v.pathMerge,
+		mergeGlyphPaths: v.mergeGlyphPaths,
+		imageURLPrefix:  v.imageURLPrefix,
+		printing:        v.renderer.printing,
+		printContents:   v.renderer.printContents,
+		externalImages:  v.externalImages,
+		compression:     v.renderer.compression,
+		pngLevel:        pngCompressionLevel(v.ctx),
+		compat:          v.renderer.compatibility.normalized(),
+		renderingStamp:  v.renderer.renderingStamp,
 	}
 	frag, err := v.renderer.svgTemplateFragments().load(v.ctx, key, func() (*svgTemplateFragment, int, error) {
 		buf := acquireSVGBytesBuf()
@@ -2865,7 +2854,6 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		sub.defSeq = &tplSeq
 		sub.pathMerge = v.pathMerge
 		sub.mergeGlyphPaths = v.mergeGlyphPaths
-		sub.explicitPathMerge = v.explicitPathMerge
 		sub.imageURLPrefix = v.imageURLPrefix
 		sub.escapedImageURLPrefix = v.escapedImageURLPrefix
 		sub.precision = v.precision
@@ -3041,24 +3029,23 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 	}
 	if v.renderer != nil && isDefaultStampBackends(v.renderer.backends) {
 		key := svgStampKey{
-			data:              sha256.Sum256(stamp.Data),
-			kind:              stamp.Type,
-			width:             stamp.Box.W,
-			height:            stamp.Box.H,
-			clipped:           stamp.Clip != nil,
-			dpi:               v.renderer.dpi,
-			precision:         v.precision,
-			pathMerge:         v.pathMerge,
-			mergeGlyphPaths:   v.mergeGlyphPaths,
-			explicitPathMerge: v.explicitPathMerge,
-			imageURLPrefix:    v.imageURLPrefix,
-			printing:          v.renderer.printing,
-			printContents:     v.renderer.printContents,
-			annotations:       v.renderer.renderAnnotations,
-			externalImages:    v.externalImages,
-			compression:       v.renderer.compression,
-			pngLevel:          pngCompressionLevel(v.ctx),
-			compat:            v.renderer.compatibility.normalized(),
+			data:            sha256.Sum256(stamp.Data),
+			kind:            stamp.Type,
+			width:           stamp.Box.W,
+			height:          stamp.Box.H,
+			clipped:         stamp.Clip != nil,
+			dpi:             v.renderer.dpi,
+			precision:       v.precision,
+			pathMerge:       v.pathMerge,
+			mergeGlyphPaths: v.mergeGlyphPaths,
+			imageURLPrefix:  v.imageURLPrefix,
+			printing:        v.renderer.printing,
+			printContents:   v.renderer.printContents,
+			annotations:     v.renderer.renderAnnotations,
+			externalImages:  v.externalImages,
+			compression:     v.renderer.compression,
+			pngLevel:        pngCompressionLevel(v.ctx),
+			compat:          v.renderer.compatibility.normalized(),
 		}
 		if stamp.Clip != nil {
 			key.clip = *stamp.Clip
@@ -3088,7 +3075,6 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 				sub.defSeq = &subSeq
 				sub.pathMerge = v.pathMerge
 				sub.mergeGlyphPaths = v.mergeGlyphPaths
-				sub.explicitPathMerge = v.explicitPathMerge
 				sub.imageURLPrefix = v.imageURLPrefix
 				sub.escapedImageURLPrefix = v.escapedImageURLPrefix
 				sub.precision = v.precision
@@ -4564,14 +4550,9 @@ func (v *svgPageVisitor) preparePendingSolidPath(box svgIntBox, ops int, scale i
 		}
 	}
 	opt := v.pathMerge
-	fullMerge := opt.Mode == SVGPathMergeFull || (v.mergeGlyphPaths && !v.explicitPathMerge)
-	if fullMerge {
-		maxBytes := 0
-		if opt.Mode != SVGPathMergeFull {
-			maxBytes = svgMergeGlyphMaxBytes
-		}
+	if opt.Mode == SVGPathMergeFull {
 		if v.pendingHasPath {
-			canMerge := v.pendingFill == c && v.pendingClipID == clipID && (maxBytes == 0 || len(v.pendingPath) < maxBytes) && v.pendingRowBox.disjoint(box) && (!v.pendingHasUnion || v.pendingUnionBox.disjoint(box))
+			canMerge := v.pendingFill == c && v.pendingClipID == clipID && v.pendingRowBox.disjoint(box) && (!v.pendingHasUnion || v.pendingUnionBox.disjoint(box))
 			if !canMerge {
 				v.flushPendingPath()
 			}
@@ -4621,7 +4602,7 @@ func (v *svgPageVisitor) preparePendingSolidPath(box svgIntBox, ops int, scale i
 	v.pendingHasUnion = false
 	v.pendingHasPath = true
 	v.pendingOps = 0
-	if !fullMerge {
+	if opt.Mode != SVGPathMergeFull {
 		v.pendingOps = ops
 	}
 	v.pendingCursor = svgPathCursor{}
@@ -5495,7 +5476,6 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 			imageURLPrefix:        v.imageURLPrefix,
 			escapedImageURLPrefix: v.escapedImageURLPrefix,
 			mergeGlyphPaths:       v.mergeGlyphPaths,
-			explicitPathMerge:     v.explicitPathMerge,
 			idPrefix:              v.idPrefix,
 			escapedIDPrefix:       v.escapedIDPrefix,
 			precision:             cellPrec,
