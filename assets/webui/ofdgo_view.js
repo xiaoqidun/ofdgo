@@ -4617,8 +4617,8 @@ export function createPageView(context) {
 				for (const layer of surface.querySelectorAll(":scope > .edit-layer")) {
 					layer.style.setProperty("--edit-scale", scaleText);
 				}
-				for (const cellInput of surface.querySelectorAll(":scope > .edit-table-cell-input")) {
-					cellInput.style.setProperty("--surface-scale", scaleText);
+				for (const textInput of surface.querySelectorAll(":scope > .edit-text")) {
+					textInput.style.setProperty("--surface-scale", scaleText);
 				}
 				const tip = surface.querySelector(":scope > .edit-angle-tip");
 				if (tip) tip.style.setProperty("--surface-scale", scaleText);

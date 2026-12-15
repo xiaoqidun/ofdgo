@@ -4335,12 +4335,13 @@ button.outline-link:hover {
 	position: absolute;
 	overflow: visible;
 	z-index: 8;
-	margin: -2px;
-	padding: 1px;
-	border: 1px dashed var(--accent);
-	border-radius: 5px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: calc(4px / var(--surface-scale, 1));
 	background: transparent;
-	outline: none;
+	outline: calc(1px / var(--surface-scale, 1)) dashed var(--accent);
+	outline-offset: calc(2px / var(--surface-scale, 1));
 	transform-origin: 0 0;
 	font-kerning: none;
 	font-variant-ligatures: none;
@@ -4389,10 +4390,6 @@ button.outline-link:hover {
 	-webkit-text-fill-color: currentColor;
 	pointer-events: none;
 	user-select: none;
-}
-
-.edit-text:focus-visible {
-	outline: none;
 }
 
 .editing-select .edit-layer {

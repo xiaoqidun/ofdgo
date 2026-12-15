@@ -3165,14 +3165,14 @@ export class CanvasEditor {
 			document.addEventListener("selectionchange", editing.selectionListener);
 		}
 		if (source) editing.history = { entries: [{ value: item.text, face, fontChoice: item.fontChoice }], index: 0 };
+		if (typeof item.surface?._scale === "number" && Number.isFinite(item.surface._scale)) {
+			input.style.setProperty("--surface-scale", String(item.surface._scale));
+		}
 		if (item.tableCell) {
 			item.tableCell.item.node?.classList.add("edit-table-editing");
 			input.style.background = item.tableCell.background || "#ffffff";
 			const valign = item.tableCell.valign || "middle";
 			input.style.justifyContent = valign === "top" ? "flex-start" : valign === "bottom" ? "flex-end" : "center";
-			if (typeof item.surface?._scale === "number" && Number.isFinite(item.surface._scale)) {
-				input.style.setProperty("--surface-scale", String(item.surface._scale));
-			}
 		} else {
 			this.ensureNode(item);
 			item.artwork?.classList.add("edit-text-source");
