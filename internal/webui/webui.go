@@ -8913,8 +8913,38 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	return results, ctx.Err()
 }
 
+// applyReplacementFonts 注册查找替换附带的补全字体，原地升级旧子集并在单处替换新分配时绑定目标字体
+// 入参: args 调用参数, index 字体集合参数位置, opts 替换选项指针, allowFallbackFont 是否允许在无法原地升级时绑定新字体
+// 返回: error 字体读取或注册错误
+func (e *businessEngine) applyReplacementFonts(args []platformValue, index int, opts *ofdgo.TextReplaceOptions, allowFallbackFont bool) error {
+	if len(args) <= index || isNilValue(args[index]) {
+		return nil
+	}
+	input := args[index]
+	length := input.Length()
+	if length <= 0 {
+		return nil
+	}
+	for i := 0; i < length; i++ {
+		entry := input.Index(i)
+		key := entry.Get("key").String()
+		data, err := e.bytesFromJS(entry.Get("data"))
+		if err != nil {
+			return err
+		}
+		id, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+		if err != nil {
+			return err
+		}
+		if allowFallbackFont && length == 1 && id != "" && id != key {
+			opts.Font = id
+		}
+	}
+	return nil
+}
+
 // replaceTextMatch 替换当前页面上单处搜索命中的正文
-// 入参: args 页面索引、匹配JSON、搜索词、替换文本和可选搜索选项
+// 入参: args 页面索引、匹配JSON、搜索词、替换文本、可选搜索选项及可选补全字体集合
 // 返回: any 文档信息, error 替换错误
 func (e *businessEngine) replaceTextMatch(args []platformValue) (any, error) {
 	if err := e.requireActiveEditor(); err != nil {
@@ -8930,12 +8960,16 @@ func (e *businessEngine) replaceTextMatch(args []platformValue) (any, error) {
 	searchOpts := readSearchOptions(args, 4)
 	reflow := len(args) > 4 && !isNilValue(args[4]) && optionalBool(args[4].Get("reflow"))
 	return e.changeObjects(func() error {
-		return e.currentEditor.ReplaceTextMatch(page, match, query, replacement, ofdgo.TextReplaceOptions{Search: searchOpts, Reflow: reflow})
+		opts := ofdgo.TextReplaceOptions{Search: searchOpts, Reflow: reflow}
+		if err := e.applyReplacementFonts(args, 5, &opts, true); err != nil {
+			return err
+		}
+		return e.currentEditor.ReplaceTextMatch(page, match, query, replacement, opts)
 	})
 }
 
 // replaceText 按搜索条件批量替换指定页或全文档中的匹配正文
-// 入参: args 页码数组、搜索词、替换文本和可选搜索选项
+// 入参: args 页码数组、搜索词、替换文本、可选搜索选项及可选补全字体集合
 // 返回: any 文档信息与替换统计, error 替换错误
 func (e *businessEngine) replaceText(args []platformValue) (any, error) {
 	if err := e.requireActiveEditor(); err != nil {
@@ -8948,8 +8982,12 @@ func (e *businessEngine) replaceText(args []platformValue) (any, error) {
 	reflow := len(args) > 3 && !isNilValue(args[3]) && optionalBool(args[3].Get("reflow"))
 	var stats ofdgo.TextReplaceResult
 	result, err := e.changeObjects(func() error {
+		opts := ofdgo.TextReplaceOptions{Search: searchOpts, Reflow: reflow}
+		if err := e.applyReplacementFonts(args, 4, &opts, false); err != nil {
+			return err
+		}
 		var repErr error
-		stats, repErr = e.currentEditor.ReplaceText(pages, query, replacement, ofdgo.TextReplaceOptions{Search: searchOpts, Reflow: reflow})
+		stats, repErr = e.currentEditor.ReplaceText(pages, query, replacement, opts)
 		return repErr
 	})
 	if err != nil {
@@ -12166,7 +12204,12 @@ func (e *businessEngine) formatText(args []platformValue) (any, error) {
 // 入参: args 页面索引、完整路径、款式映射JSON、字体数据集合及重排标记
 // 返回: any 文档信息, error 字体或编辑错误
 func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
-	return e.changeObjects(func() error {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	revBefore := e.currentEditor.Revision()
+	fontUpgraded := false
+	result, err := e.changeObjects(func() error {
 		paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
 		if err != nil {
 			return err
@@ -12174,6 +12217,18 @@ func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
 		var changes []ofdgo.TextFontChange
 		if err := json.Unmarshal([]byte(args[2].Get("changes").String()), &changes); err != nil {
 			return err
+		}
+		beforeSizes := make(map[string]int, len(changes))
+		for _, change := range changes {
+			if change.From.Font == "" {
+				continue
+			}
+			if _, seen := beforeSizes[change.From.Font]; seen {
+				continue
+			}
+			if raw, readErr := e.currentEditor.FontData(change.From.Font); readErr == nil {
+				beforeSizes[change.From.Font] = len(raw)
+			}
 		}
 		fonts := make(map[string]string)
 		input := args[2].Get("fonts")
@@ -12190,6 +12245,11 @@ func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
 			if err != nil {
 				return err
 			}
+			if prevSize, existed := beforeSizes[id]; existed {
+				if afterRaw, readErr := e.currentEditor.FontData(id); readErr == nil && len(afterRaw) != prevSize {
+					fontUpgraded = true
+				}
+			}
 			fonts[entry.Get("key").String()] = id
 		}
 		for index := range changes {
@@ -12199,6 +12259,18 @@ func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
 		}
 		return e.currentEditor.StyleTargetsFonts(args[0].Int(), paths, changes, optionalBool(args[2].Get("reflow")))
 	})
+	if err != nil {
+		return nil, err
+	}
+	if fontUpgraded && e.currentEditor.Revision() == revBefore {
+		info, previewErr := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+		if previewErr != nil {
+			return nil, previewErr
+		}
+		info.Changes.FontsChanged = true
+		return info, nil
+	}
+	return result, nil
 }
 
 // layoutTexts 批量修改段落增量，未指定的选项沿用各对象原值

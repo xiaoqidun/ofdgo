@@ -282,6 +282,17 @@ export class RichTextSession {
 		this.render();
 		this.editor.options.onTextChange();
 	}
+	applyToFont(targetFont, values) {
+		if (this.destroyed || this.editing.composing || this.editing.saving) return;
+		this.remember();
+		const before = this.model.runs;
+		const apply = format => format.font === targetFont ? (typeof values === "function" ? values(format) : { ...format, ...values }) : format;
+		this.model.runs = normalizeRuns(this.model.runs.map(run => ({ ...run, format: apply(run.format) })));
+		this.typing = apply(this.typing);
+		this.record(before);
+		this.render();
+		this.editor.options.onTextChange();
+	}
 	align(value) {
 		this.paragraph({ align: value });
 	}
@@ -3376,6 +3387,7 @@ export class CanvasEditor {
 		if (!editing) return;
 		const previous = editing.error || "";
 		editing.error = error ? String(error.message || error) : "";
+		editing.missingGlyphs = error?.missingGlyphs || null;
 		if (editing.error) {
 			editing.input.setAttribute("data-invalid", "true");
 			editing.input.title = editing.error;
@@ -3504,6 +3516,18 @@ export class CanvasEditor {
 			try {
 				const source = await this.options.onPreviewText(editing.item, value, font, size, reflow, color);
 				if (!current()) return;
+				if (source?.recoveredFont) {
+					const { face, fontData, fontChoice } = source.recoveredFont;
+					if (face) {
+						if (![...editing.faces?.values() || []].includes(editing.face) && editing.face !== face) document.fonts.delete(editing.face);
+						document.fonts.add(face);
+						editing.face = face;
+						editing.input.style.fontFamily = `"${face.family}"`;
+					}
+					editing.fontData = fontData;
+					editing.fontChoice = fontChoice;
+					this.options.onTextChange();
+				}
 				this.setTextError(null);
 				this.paintSourceText(source);
 			} catch (err) {

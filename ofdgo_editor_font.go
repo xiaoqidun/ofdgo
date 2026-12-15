@@ -411,6 +411,53 @@ func runFontSubsetTasks(ctx context.Context, count int, fn func(context.Context,
 	return nil
 }
 
+// editorFontNameAliases 提取字体资源的规范化名称与本地化别名集合
+// 入参: parsed 已解析的字体资源
+// 返回: map[string]bool 规范化名称别名集合
+func editorFontNameAliases(parsed *FontResource) map[string]bool {
+	if parsed == nil {
+		return nil
+	}
+	aliases := make(map[string]bool, 8)
+	add := func(name string) {
+		if norm := basefont.NormalizeName(strings.TrimSpace(externalFontName(name))); norm != "" {
+			aliases[norm] = true
+		}
+	}
+	add(parsed.Font.FontName)
+	add(parsed.Font.FamilyName)
+	if len(parsed.Data) != 0 {
+		if faces, err := basefont.ReadLocalizedFaces(parsed.Data, 3, 0x0804); err == nil && len(faces) != 0 {
+			face := faces[0]
+			add(face.FullName)
+			add(face.Family)
+			add(face.PostScriptName)
+			add(face.MenuFamily)
+			for _, alias := range face.Names {
+				add(alias)
+			}
+		}
+	}
+	return aliases
+}
+
+// editorFontNameMatches 判断字体名称是否与目标名称或其规范化别名匹配
+// 入参: name 待校验名称, target 目标名称, aliases 惰性别名集合获取函数
+// 返回: bool 是否匹配
+func editorFontNameMatches(name, target string, aliases func() map[string]bool) bool {
+	cleaned := strings.TrimSpace(externalFontName(name))
+	if cleaned == "" {
+		return false
+	}
+	if strings.EqualFold(cleaned, target) {
+		return true
+	}
+	if norm := basefont.NormalizeName(cleaned); norm != "" {
+		return aliases()[norm]
+	}
+	return false
+}
+
 // AddFont 注册OpenType字体，集合字体按索引提取，重复资源复用标识，引用后写入文档
 // 入参: file 字体文件, index 集合内字体索引，单字体为0
 // 返回: string 字体资源标识, error 错误信息
@@ -1026,6 +1073,15 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 	if newFontName == "" {
 		return "", "", Font{}, false
 	}
+	var cachedAliases map[string]bool
+	aliasesReady := false
+	newAliases := func() map[string]bool {
+		if !aliasesReady {
+			cachedAliases = editorFontNameAliases(parsed)
+			aliasesReady = true
+		}
+		return cachedAliases
+	}
 	newAsc, newDesc, newGap := newMetrics.VerticalMetrics()
 	reader := e.source.reader
 	scan := idx.scan
@@ -1043,12 +1099,11 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 		if decl.font.Bold != parsed.Font.Bold || decl.font.Italic != parsed.Font.Italic {
 			continue
 		}
-		declFontName := strings.TrimSpace(externalFontName(decl.font.FontName))
-		if !strings.EqualFold(declFontName, newFontName) {
+		if !editorFontNameMatches(decl.font.FontName, newFontName, newAliases) {
 			continue
 		}
 		declFamilyName := strings.TrimSpace(externalFontName(decl.font.FamilyName))
-		if declFamilyName != "" && newFamilyName != "" && !strings.EqualFold(declFamilyName, newFamilyName) {
+		if declFamilyName != "" && newFamilyName != "" && !editorFontNameMatches(declFamilyName, newFamilyName, newAliases) {
 			continue
 		}
 		cleanLoc := reader.resolvePackagePath(decl.location)
@@ -1072,12 +1127,11 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 			if !strings.EqualFold(oldParsed.Extension, parsed.Extension) || oldParsed.Font.Bold != parsed.Font.Bold || oldParsed.Font.Italic != parsed.Font.Italic {
 				continue
 			}
-			oldFontName := strings.TrimSpace(externalFontName(oldParsed.Font.FontName))
-			if !strings.EqualFold(oldFontName, newFontName) {
+			if !editorFontNameMatches(oldParsed.Font.FontName, newFontName, newAliases) {
 				continue
 			}
 			oldFamilyName := strings.TrimSpace(externalFontName(oldParsed.Font.FamilyName))
-			if oldFamilyName != "" && newFamilyName != "" && !strings.EqualFold(oldFamilyName, newFamilyName) {
+			if oldFamilyName != "" && newFamilyName != "" && !editorFontNameMatches(oldFamilyName, newFamilyName, newAliases) {
 				continue
 			}
 			var openMetricsErr error

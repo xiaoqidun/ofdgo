@@ -46,7 +46,7 @@ export class FontPicker {
 		input.addEventListener("click", () => { if (!this.open) { input.focus(); input.select(); this.show(); } });
 		input.addEventListener("keydown", event => this.keyDown(event));
 		input.addEventListener("blur", () => {
-			if (this.listPointer.isInteracting()) return;
+			if (this.listPointer.isInteracting() || this.changing) return;
 			this.commitExact();
 			this.close();
 		});
@@ -73,7 +73,7 @@ export class FontPicker {
 			const name = (font.menuFamily || font.fullName || font.name).normalize("NFKC").toLocaleLowerCase();
 			this.names.set(name, (this.names.get(name) || 0) + 1);
 		}
-		const key = font => font?.richKey || font?.id || font?.postscriptName;
+		const key = font => font ? (font.richKey ? `r:${font.richKey}` : `${font.embedded ? "e" : font.file || ["stored", "upload"].includes(font.source) ? "u" : "s"}:${font.id ?? font.postscriptName ?? ""}`) : "";
 		this.value = !fonts.length ? "" : selected === null ? "-1" : String(Math.max(0, fonts.findIndex(font => key(font) === key(selected))));
 		if (open) {
 			const active = this.matches[this.active]?.font;
@@ -215,7 +215,9 @@ export class FontPicker {
 		const matches = font => font && !font.disabled
 			&& [font.menuFamily, font.fullName, font.name, font.postscriptName, ...(font.names || [])].some(name => name?.toLocaleLowerCase() === value);
 		const selected = Number(this.value);
-		const index = matches(this.fonts[selected]) ? selected : this.fonts.findIndex(matches);
+		let index = matches(this.fonts[selected]) ? selected : -1;
+		if (index < 0) index = this.fonts.findIndex(font => !font.embedded && matches(font));
+		if (index < 0) index = this.fonts.findIndex(matches);
 		if (index >= 0) return this.choose(index);
 	}
 
@@ -912,7 +914,12 @@ export class FontManager {
 						if (!current()) break;
 						if (!faces) faces = await inspect(await this.read(font), false);
 						if (!current()) break;
-						const face = faces.find(item => item.postscriptName === font.postscriptName);
+						const psLower = font.postscriptName?.toLocaleLowerCase();
+						const fullLower = font.fullName?.toLocaleLowerCase();
+						const face = faces.find(item => item.postscriptName === font.postscriptName)
+							|| (psLower ? faces.find(item => item.postscriptName?.toLocaleLowerCase() === psLower) : null)
+							|| (fullLower ? faces.find(item => item.fullName?.toLocaleLowerCase() === fullLower) : null)
+							|| (faces.length === 1 ? faces[0] : null);
 						if (face) {
 							const info = {
 								index: face.index,
