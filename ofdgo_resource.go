@@ -652,6 +652,10 @@ func scanResourcePageFast(ctx context.Context, file *editorFontXML, pages map[st
 	var links []string
 	var localPageRes []string
 	var localRefs []rawResourceRef
+	var lastObjBytes []byte
+	var lastObjStr string
+	var lastValBytes []byte
+	var lastValStr string
 	seen, unsafe := false, false
 	tagCount := 0
 	hasPrefix := func(p []byte) bool {
@@ -914,20 +918,34 @@ func scanResourcePageFast(ctx context.Context, file *editorFontXML, pages map[st
 		}
 		if isGraphicObj {
 			if len(objIDBytes) != 0 {
-				object = string(objIDBytes)
+				if bytes.Equal(objIDBytes, lastObjBytes) {
+					object = lastObjStr
+				} else {
+					lastObjBytes = objIDBytes
+					lastObjStr = string(objIDBytes)
+					object = lastObjStr
+				}
 			} else {
 				object = ""
 			}
 		}
 		if isTextCheck && !unsafe {
-			if len(fontBytes) == 0 || editorResourceID(string(fontBytes)) == "" {
+			if len(fontBytes) == 0 || editorResourceIDBytes(fontBytes) == "" {
 				unsafe = true
 			}
 		}
 		if len(pending) != 0 {
-			elemName := string(local)
+			elemName := resourceFastElemName(local)
 			for _, ref := range pending {
-				add(string(ref.role), string(ref.val), object, elemName)
+				var val string
+				if bytes.Equal(ref.val, lastValBytes) {
+					val = lastValStr
+				} else {
+					lastValBytes = ref.val
+					lastValStr = string(ref.val)
+					val = lastValStr
+				}
+				add(resourceRefIDAttrName(ref.role), val, object, elemName)
 			}
 		}
 		if len(linkBytes) != 0 {
@@ -985,26 +1003,143 @@ func isResourcePageExcludedElem(local []byte) bool {
 // 入参: name 无命名空间属性名字节切片
 // 返回: bool 是否为资源标识引用属性
 func isResourceRefIDAttrBytes(name []byte) bool {
+	return resourceRefIDAttrName(name) != ""
+}
+
+// resourceRefIDAttrName 将标准资源标识引用属性字节映射为编译期常量字符串以消除堆分配
+// 入参: name 无命名空间属性名字节切片
+// 返回: string 对应常量属性名，非引用属性时为空
+func resourceRefIDAttrName(name []byte) string {
 	switch len(name) {
 	case 4:
-		return bytes.Equal(name, []byte("Font"))
+		if bytes.Equal(name, []byte("Font")) {
+			return "Font"
+		}
 	case 5:
-		return bytes.Equal(name, []byte("RefId"))
+		if bytes.Equal(name, []byte("RefId")) {
+			return "RefId"
+		}
 	case 6:
-		return bytes.Equal(name, []byte("PageID"))
+		if bytes.Equal(name, []byte("PageID")) {
+			return "PageID"
+		}
 	case 7:
-		return bytes.Equal(name, []byte("PageRef"))
+		if bytes.Equal(name, []byte("PageRef")) {
+			return "PageRef"
+		}
 	case 8:
-		return bytes.Equal(name, []byte("Relative")) || bytes.Equal(name, []byte("AttachID"))
+		if bytes.Equal(name, []byte("Relative")) {
+			return "Relative"
+		}
+		if bytes.Equal(name, []byte("AttachID")) {
+			return "AttachID"
+		}
 	case 9:
-		return bytes.Equal(name, []byte("ImageMask")) || bytes.Equal(name, []byte("DrawParam")) || bytes.Equal(name, []byte("DefaultCS")) || bytes.Equal(name, []byte("Thumbnail"))
+		if bytes.Equal(name, []byte("DrawParam")) {
+			return "DrawParam"
+		}
+		if bytes.Equal(name, []byte("ImageMask")) {
+			return "ImageMask"
+		}
+		if bytes.Equal(name, []byte("DefaultCS")) {
+			return "DefaultCS"
+		}
+		if bytes.Equal(name, []byte("Thumbnail")) {
+			return "Thumbnail"
+		}
 	case 10:
-		return bytes.Equal(name, []byte("ResourceID")) || bytes.Equal(name, []byte("ColorSpace")) || bytes.Equal(name, []byte("TemplateID"))
+		if bytes.Equal(name, []byte("ResourceID")) {
+			return "ResourceID"
+		}
+		if bytes.Equal(name, []byte("ColorSpace")) {
+			return "ColorSpace"
+		}
+		if bytes.Equal(name, []byte("TemplateID")) {
+			return "TemplateID"
+		}
 	case 12:
-		return bytes.Equal(name, []byte("Substitution"))
-	default:
-		return false
+		if bytes.Equal(name, []byte("Substitution")) {
+			return "Substitution"
+		}
 	}
+	return ""
+}
+
+// resourceFastElemName 将页面高频元素本地名字节映射为编译期常量字符串，非常规元素按需转换
+// 入参: local 元素本地名字节切片
+// 返回: string 元素本地名
+func resourceFastElemName(local []byte) string {
+	switch len(local) {
+	case 4:
+		if bytes.Equal(local, []byte("Text")) {
+			return "Text"
+		}
+	case 5:
+		if bytes.Equal(local, []byte("Layer")) {
+			return "Layer"
+		}
+	case 8:
+		if bytes.Equal(local, []byte("Template")) {
+			return "Template"
+		}
+	case 9:
+		if bytes.Equal(local, []byte("FillColor")) {
+			return "FillColor"
+		}
+	case 10:
+		if bytes.Equal(local, []byte("TextObject")) {
+			return "TextObject"
+		}
+		if bytes.Equal(local, []byte("PathObject")) {
+			return "PathObject"
+		}
+	case 11:
+		if bytes.Equal(local, []byte("ImageObject")) {
+			return "ImageObject"
+		}
+		if bytes.Equal(local, []byte("StrokeColor")) {
+			return "StrokeColor"
+		}
+		if bytes.Equal(local, []byte("BorderColor")) {
+			return "BorderColor"
+		}
+	case 15:
+		if bytes.Equal(local, []byte("CompositeObject")) {
+			return "CompositeObject"
+		}
+	}
+	return string(local)
+}
+
+// editorResourceIDBytes 零分配校验非空正十进制ST_ID字节，非法时返回空字符串
+// 入参: raw 原始标识字节切片
+// 返回: string 规范化十进制标识
+func editorResourceIDBytes(raw []byte) string {
+	start, end := 0, len(raw)
+	for start < end && isXMLByteSpace(raw[start]) {
+		start++
+	}
+	for end > start && isXMLByteSpace(raw[end-1]) {
+		end--
+	}
+	if start == end {
+		return ""
+	}
+	var value uint64
+	for i := start; i < end; i++ {
+		c := raw[i]
+		if c < '0' || c > '9' {
+			return ""
+		}
+		value = value*10 + uint64(c-'0')
+		if value > 0xffffffff {
+			return ""
+		}
+	}
+	if value == 0 {
+		return ""
+	}
+	return "1"
 }
 
 // scanResourcePageSlow 使用标准XML解码器流式收集页面引用与PageRes声明，供特殊结构或语法校验回退
@@ -1300,6 +1435,160 @@ func (r *Reader) ResourceSummaries(ctx context.Context) ([]ResourceSummary, erro
 		result[i].References = nil
 	}
 	return result, ctx.Err()
+}
+
+// DeclaredResourceSummaries 列出文档级声明资源与附件摘要而不扫描页面引用，已存在完整摘要缓存时直接复用
+// 入参: ctx 取消上下文
+// 返回: []ResourceSummary 文档级资源摘要, error 读取或取消错误
+func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.resourceInfoCache != nil {
+		return r.ResourceSummaries(ctx)
+	}
+	if r.sharedResourceList != nil && len(r.files) == 0 && len(r.memPages) == 0 {
+		r.sharedResourceList.mu.Lock()
+		ready := r.sharedResourceList.ready && r.sharedResourceList.ignoreCase == r.compatibility.IgnorePathCase
+		cached := r.sharedResourceList.items
+		r.sharedResourceList.mu.Unlock()
+		if ready {
+			result := make([]ResourceSummary, len(cached))
+			for i, item := range cached {
+				result[i] = ResourceSummary{ResourceInfo: item, ReferenceCount: len(item.References)}
+				result[i].References = nil
+			}
+			return result, nil
+		}
+	}
+	doc, err := r.docStructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var resPaths []string
+	seenRes := make(map[string]bool, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes))
+	for _, list := range [][]string{doc.CommonData.PublicRes, doc.CommonData.DocumentRes} {
+		for _, loc := range list {
+			full := cleanPackagePath(r.ResPath(loc))
+			if full == "" || full == "." || seenRes[full] {
+				continue
+			}
+			seenRes[full] = true
+			resPaths = append(resPaths, full)
+		}
+	}
+	slices.Sort(resPaths)
+	items := make([]ResourceSummary, 0, len(r.fontCache)+len(r.mediaCache)+len(r.colorSpaceCache)+len(r.drawParamCache))
+	fillMeta := func(item *ResourceInfo) {
+		if item.File != "" {
+			actual := r.resolvePackagePath(item.File)
+			files := r.currentFiles()
+			if data, ok := files[actual]; ok {
+				item.Size = uint64(len(data))
+			} else if file, ok := r.packageFile(actual); ok {
+				item.Size = file.UncompressedSize64
+			} else if size, ok := r.encryptedSource().size(actual); ok {
+				item.Size = size
+			} else {
+				item.Missing = true
+			}
+		} else {
+			item.Missing = item.Kind != "Font" && item.Kind != "ColorSpace" && item.Kind != "DrawParam"
+		}
+	}
+	for _, resPath := range resPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		parsed, parseErr := r.parseResFileContext(ctx, resPath)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if parsed == nil {
+			continue
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.colorSpaces.exact)) {
+			cs := parsed.colorSpaces.exact[id]
+			if cs == nil {
+				continue
+			}
+			item := ResourceInfo{Kind: "ColorSpace", ID: editorResourceID(cs.ID), Name: cs.Type}
+			if item.ID == "" {
+				continue
+			}
+			if profile := strings.TrimSpace(cs.Profile); profile != "" {
+				item.File = r.ResPath(profile)
+				item.Format = "ICC"
+			}
+			if item.Name == "" {
+				item.Name = path.Base(item.File)
+			}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.fonts.exact)) {
+			f := parsed.fonts.exact[id]
+			if f == nil {
+				continue
+			}
+			item := ResourceInfo{Kind: "Font", ID: editorResourceID(f.ID), Name: f.FontName}
+			if item.ID == "" {
+				continue
+			}
+			if f.FontFile != "" {
+				item.File = r.ResPath(f.FontFile)
+			}
+			if item.Name == "" {
+				item.Name = path.Base(item.File)
+			}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.medias.exact)) {
+			m := parsed.medias.exact[id]
+			if !slices.Contains([]string{"Image", "Audio", "Video"}, m.Type) {
+				continue
+			}
+			item := ResourceInfo{Kind: m.Type, ID: editorResourceID(m.ID), Format: m.Format}
+			if item.ID == "" {
+				continue
+			}
+			if m.MediaFile != "" {
+				item.File = r.ResPath(m.MediaFile)
+			}
+			if item.Name == "" {
+				item.Name = path.Base(item.File)
+			}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.drawParams.exact)) {
+			dp := parsed.drawParams.exact[id]
+			if dp == nil {
+				continue
+			}
+			normID := editorResourceID(dp.ID)
+			if normID == "" {
+				continue
+			}
+			item := ResourceInfo{Kind: "DrawParam", ID: normID, Name: "DrawParam " + normID}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+	}
+	attachments, err := r.attachmentsContext(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, att := range attachments {
+		item := ResourceInfo{Kind: "Attachment", ID: att.ID, Name: att.Name, Format: att.Format, File: r.ResPath(att.FileLoc)}
+		fillMeta(&item)
+		items = append(items, ResourceSummary{ResourceInfo: item})
+	}
+	return items, ctx.Err()
 }
 
 // ResourceReferences 分页读取当前文档及版本的资源引用，顺序与Resources一致

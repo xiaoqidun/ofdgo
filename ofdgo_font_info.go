@@ -1191,36 +1191,75 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 	if pageCount < 16 {
 		return true
 	}
-	known := make(map[string]struct{}, pageCount+len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes)+8)
+	fixed := make(map[string]struct{}, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes)+8)
+	markFixed := func(loc string) {
+		if clean := cleanPackagePath(loc); clean != "" && clean != "." {
+			fixed[clean] = struct{}{}
+		}
+	}
+	markFixed("OFD.xml")
+	markFixed(r.documentRoot)
+	for _, loc := range doc.CommonData.PublicRes {
+		markFixed(r.ResPath(loc))
+	}
+	for _, loc := range doc.CommonData.DocumentRes {
+		markFixed(r.ResPath(loc))
+	}
+	if loc := strings.TrimSpace(doc.Annotations); loc != "" {
+		markFixed(r.ResPath(loc))
+	}
+	if loc := strings.TrimSpace(doc.Signatures); loc != "" {
+		markFixed(r.ResPath(loc))
+	}
+	if loc := strings.TrimSpace(doc.Attachments.Path); loc != "" {
+		markFixed(r.ResPath(loc))
+	}
+	if loc := strings.TrimSpace(doc.CustomTags.Path); loc != "" {
+		markFixed(r.ResPath(loc))
+	}
+	if loc := strings.TrimSpace(doc.Extensions.Path); loc != "" {
+		markFixed(r.ResPath(loc))
+	}
+	rootDir := strings.TrimPrefix(strings.ReplaceAll(r.rootDir, "\\", "/"), "/")
+	if r.zip != nil && len(r.fileNames) == 0 && len(files) == 0 && len(r.fileIndex) > 0 {
+		seen := make([]uint64, (len(r.zip.File)+63)/64)
+		markPageIdx := func(loc string) {
+			name := resPathFast(r, rootDir, loc)
+			if !isCleanValidPackagePath(name) {
+				name = cleanPackagePath(name)
+			}
+			if idx, ok := r.fileIndex[name]; ok {
+				seen[idx>>6] |= 1 << (idx & 63)
+			}
+		}
+		for _, page := range doc.Pages.Page {
+			markPageIdx(page.BaseLoc)
+		}
+		for _, tpl := range doc.CommonData.TemplatePage {
+			markPageIdx(tpl.BaseLoc)
+		}
+		for name, idx := range r.fileIndex {
+			if seen[idx>>6]&(1<<(idx&63)) != 0 {
+				continue
+			}
+			if _, ok := fixed[name]; ok {
+				continue
+			}
+			if !isKnownBinaryPackageExt(name) {
+				return true
+			}
+		}
+		return false
+	}
+	known := make(map[string]struct{}, pageCount+len(fixed))
+	for k := range fixed {
+		known[k] = struct{}{}
+	}
 	mark := func(loc string) {
 		if clean := cleanPackagePath(loc); clean != "" && clean != "." {
 			known[clean] = struct{}{}
 		}
 	}
-	mark("OFD.xml")
-	mark(r.documentRoot)
-	for _, loc := range doc.CommonData.PublicRes {
-		mark(r.ResPath(loc))
-	}
-	for _, loc := range doc.CommonData.DocumentRes {
-		mark(r.ResPath(loc))
-	}
-	if loc := strings.TrimSpace(doc.Annotations); loc != "" {
-		mark(r.ResPath(loc))
-	}
-	if loc := strings.TrimSpace(doc.Signatures); loc != "" {
-		mark(r.ResPath(loc))
-	}
-	if loc := strings.TrimSpace(doc.Attachments.Path); loc != "" {
-		mark(r.ResPath(loc))
-	}
-	if loc := strings.TrimSpace(doc.CustomTags.Path); loc != "" {
-		mark(r.ResPath(loc))
-	}
-	if loc := strings.TrimSpace(doc.Extensions.Path); loc != "" {
-		mark(r.ResPath(loc))
-	}
-	rootDir := strings.TrimPrefix(strings.ReplaceAll(r.rootDir, "\\", "/"), "/")
 	for _, page := range doc.Pages.Page {
 		mark(resPathFast(r, rootDir, page.BaseLoc))
 	}

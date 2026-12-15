@@ -286,7 +286,7 @@ func renderPriority(args []any) (int, bool) {
 // 返回: bool 是否保留空闲渲染会话
 func nativeReadOnly(name string) bool {
 	switch name {
-	case "ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDestinationView",
+	case "ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDeclaredResources", "ofdgoDestinationView",
 		"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoDistributionAxes", "ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoEditorFont",
 		"ofdgoEditorInfo", "ofdgoExportAttachment", "ofdgoExportDocument", "ofdgoExportFormats", "ofdgoExportImages",
 		"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
@@ -347,8 +347,8 @@ func nativeConcurrentRead(name string, editing bool) bool {
 	case "ofdgoPagesText", "ofdgoPageInfos", "ofdgoSearchPage", "ofdgoSearchPages",
 		"ofdgoOutlineLinks", "ofdgoDestinationView",
 		"ofdgoAnnotationInfos", "ofdgoDocumentNavigation",
-		"ofdgoStructureTargets", "ofdgoStructureXML", "ofdgoResources", "ofdgoResourceReferences",
-		"ofdgoResourceLocations", "ofdgoOFDEntrySignatureProtected":
+		"ofdgoStructureTargets", "ofdgoStructureXML", "ofdgoDeclaredResources", "ofdgoResources", "ofdgoResourceReferences",
+		"ofdgoResourceLocations", "ofdgoStyleResource", "ofdgoOFDEntrySignatureProtected":
 		return true
 	case "ofdgoOpenLinks", "ofdgoDocumentVersions", "ofdgoInvoices", "ofdgoInvoice", "ofdgoPageSettings":
 		return !editing

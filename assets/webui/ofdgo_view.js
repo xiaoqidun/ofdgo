@@ -16,9 +16,9 @@ const DETACHED_DOM_LIMIT = 8;
 const DETACHED_DOM_TWO_PAGE_LIMIT = 16;
 const DETACHED_DOM_MAX_BYTES = 24 * 1024 * 1024;
 const DETACHED_DOM_MAX_NODES = 80000;
-const DETACHED_THUMB_LIMIT = 24;
-const DETACHED_THUMB_MAX_BYTES = 12 * 1024 * 1024;
-const DETACHED_THUMB_MAX_NODES = 40000;
+const DETACHED_THUMB_LIMIT = 48;
+const DETACHED_THUMB_MAX_BYTES = 24 * 1024 * 1024;
+const DETACHED_THUMB_MAX_NODES = 120000;
 const FONT_RETAIN_BUFFER_LIMIT = 128;
 const MAX_CONCURRENT_FONTS = 6;
 const MAX_IMAGE_DECODE_CONCURRENCY = 2;
@@ -38,13 +38,13 @@ const TEXT_WIDTH_CACHE_LIMIT = 4096;
 const RASTER_UPGRADE_DELAY = 160;
 const SLOW_PAGE_DELAY = 300;
 const SCROLL_SETTLE_DELAY = 55;
-const THUMB_SETTLE_DELAY = 80;
+const THUMB_SETTLE_DELAY = 50;
 const THUMB_AFTER_VIEWER_SETTLE_DELAY = 30;
 const REVEAL_THUMB_DEBOUNCE = 100;
 const RELATIVE_SCROLL_SETTLE_DELAY = 150;
 const SCALE_COMMIT_DELAY = 200;
 const TEXT_HYDRATE_FRAME_BUDGET = 4;
-const THUMB_PRESENT_FRAME_BUDGET = 2.5;
+const THUMB_PRESENT_FRAME_BUDGET = 4.5;
 const PAGE_LAYOUT_GAP = 16;
 const SVG_BLOCKED_TAGS = new Set([
 	"script", "style", "foreignobject", "iframe", "object", "embed", "applet",
@@ -5162,10 +5162,18 @@ export function createPageView(context) {
 				thumb.dataset.renderKey = renderKey;
 				thumb._page = cachedDom.page || null;
 			} else {
-				thumb.classList.add("pending");
-				thumb.textContent = String(page.index + 1);
-				thumb._svgNode = null;
-				thumb._page = null;
+				const readyPage = (page.index === context.state.pageIndex || page.index === pageView.pairPageIndex(context.state.pageIndex))
+					&& !context.state.viewerFastScroll && !context.state.viewerScrollTimer
+					? pageView.getThumbnailPage(page.index)
+					: null;
+				if (readyPage?.svg) {
+					pageView.setThumbnailContent(thumb, readyPage.svg, page.index, openSeq, readyPage);
+				} else {
+					thumb.classList.add("pending");
+					thumb.textContent = String(page.index + 1);
+					thumb._svgNode = null;
+					thumb._page = null;
+				}
 			}
 			const label = document.createElement("span");
 			label.className = "thumb-label";

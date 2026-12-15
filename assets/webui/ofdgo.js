@@ -5125,6 +5125,16 @@ function setEditorInfo(doc) {
 
 async function openVersionManagement() {
 	if (!state.doc || !state.ready || state.exporting || document.body.hasAttribute("data-busy")) return;
+	const scope = documentPanelScope(state);
+	const cached = state.versionManagement;
+	if (cached?.entries && !cached.failed && !cached.loading && cached.scope === scope) {
+		cached.id = state.doc.documentVersion || "";
+		if (!cached.entries.some(entry => entry.id === cached.id)) cached.id = cached.entries[0]?.id || "";
+		cached.status = "";
+		el.versionPanel.showModal();
+		renderVersionManagement(true);
+		return;
+	}
 	state.versionManagement = { id: state.doc.documentVersion || "", entries: null, loading: false, failed: false };
 	el.versionList.replaceChildren();
 	el.versionName.value = "";
@@ -5372,6 +5382,17 @@ function documentContentKey(state) {
 async function openDocumentManagement() {
 	if (!state.editing || !state.ready || state.exporting || document.body.hasAttribute("data-busy")) return;
 	const index = state.doc.documentIndex || 0;
+	const scope = documentPanelScope(state);
+	const cached = state.documentManagement;
+	if (cached?.entries && !cached.failed && !cached.loading && cached.scope === scope) {
+		cached.index = Math.min(index, Math.max(0, cached.entries.length - 1));
+		cached.key = documentEntryKey(cached.entries[cached.index] || state.doc.documents[index]);
+		cached.status = "";
+		renderDocumentManagement();
+		el.documentPanel.showModal();
+		el.documentList.children[cached.index]?.focus();
+		return;
+	}
 	state.documentManagement = { index, key: documentEntryKey(state.doc.documents[index]), entries: null, loading: false, failed: false };
 	renderDocumentManagement();
 	el.documentPanel.showModal();
@@ -11542,20 +11563,19 @@ async function openDocument(options = {}) {
 			setBusy(false, "", 0, "", tab);
 			updateControls();
 			renderMeta(false);
-			if (options.restoreTab) pageView.renderPageList();
+			if (options.restoreTab || pageView.thumbnailsVisible()) pageView.renderPageList();
+			if (options.resetScroll || el.outlineList.childElementCount === 0) {
+				renderOutlines(!options.restoreTab);
+			}
+			if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
 			const schedulePostOpen = () => {
 				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
-				if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
 				pageView.queueNearbyPages(state.pageIndex, openSeq);
-				if (!options.restoreTab && pageView.thumbnailsVisible()) pageView.renderPageList();
+				if (!options.restoreTab && !state.thumbnailWindow) pageView.renderPageList();
 				if (nativeHost) loadDocumentDetails(openSeq, details);
-				requestAnimationFrame(() => {
+				else requestAnimationFrame(() => {
 					if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
-					if (!options.restoreTab && !state.thumbnailWindow) pageView.renderPageList();
-					if (options.resetScroll || el.outlineList.childElementCount === 0) {
-						renderOutlines(!options.restoreTab);
-					}
-					if (!nativeHost) loadDocumentDetails(openSeq, details);
+					loadDocumentDetails(openSeq, details);
 				});
 			};
 			requestAnimationFrame(schedulePostOpen);
@@ -11707,13 +11727,16 @@ async function loadDocumentDetails(openSeq, details) {
 			const partial = details || await callWASM("ofdgoDocumentInfo", wasmCallOptions({ priority: 7, background: true }));
 			if (openSeq !== state.openSeq) return;
 			if (partial) {
+				const prevOutlines = state.doc.outlines;
 				const stillPending = partial.detailsPending !== false;
 				Object.assign(state.doc, partial, {
 					signaturesChecked: partial.signatureCount !== undefined,
 					detailsPending: stillPending,
 					detailsError: "",
 				});
-				if (partial.outlines) renderOutlines(false);
+				if (partial.outlines && (partial.outlines.length !== (prevOutlines?.length || 0) || partial.outlines.length > 0 && JSON.stringify(partial.outlines) !== JSON.stringify(prevOutlines || []))) {
+					renderOutlines(false);
+				}
 				renderMeta();
 			}
 		} catch (err) {
@@ -12069,10 +12092,19 @@ async function loadDocumentSettings() {
 	settingsElements.Status.title = "";
 	try {
 		if (kind === "invoices") { await loadInvoiceSettings(sequence, openSeq); return; }
-		const data = ["bookmarks", "actions", "extensions"].includes(kind) ? await callWASM("ofdgoDocumentNavigation", kind) : {};
+		const needsNav = ["bookmarks", "actions", "extensions"].includes(kind);
+		const needsResources = ["actions", "layers", "ColorSpace", "DrawParam"].includes(kind);
+		const needsPageSettings = kind === "templates" || kind === "layers";
+		const needsStyleResource = (kind === "ColorSpace" || kind === "DrawParam") && Boolean(settings.resource?.id);
+		const [navData, resources, pageSettings, styleResource] = await Promise.all([
+			needsNav ? callWASM("ofdgoDocumentNavigation", kind) : Promise.resolve({}),
+			needsResources ? callWASM("ofdgoDeclaredResources") : Promise.resolve([]),
+			needsPageSettings ? callWASM("ofdgoPageSettings", settings.page, kind) : Promise.resolve(null),
+			needsStyleResource ? callWASM("ofdgoStyleResource", kind, settings.resource.id) : Promise.resolve(null),
+		]);
 		if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
-		data.resources = ["bookmarks", "extensions", "permissions", "vPreferences"].includes(kind) ? [] : await callWASM("ofdgoResources") || [];
-		if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
+		const data = navData || {};
+		data.resources = resources || [];
 		if (kind === "actions" && state.editing) {
 			if (settings.scope === "object") {
 				const page = await pageView.loadPageData(settings.page);
@@ -12083,19 +12115,19 @@ async function loadDocumentSettings() {
 			if (settings.scope === "outline" && !settings.path.length) settings.path = outlineSettingsChoices()[0]?.[0] ? JSON.parse(outlineSettingsChoices()[0][0]) : [];
 			data.actions = (settings.scope === "object" && !settings.object || settings.scope === "outline" && !settings.path.length) ? [] : await callWASM("ofdgoActionList", settings.scope, settings.page, settings.object, settings.path) || [];
 		}
-		if (kind === "templates" || kind === "layers") {
-			data.page = await callWASM("ofdgoPageSettings", settings.page, kind);
-			if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
+		if (needsPageSettings) {
+			data.page = pageSettings;
 			if (kind === "layers" && state.editing) {
 				const page = await pageView.loadPageData(settings.page);
+				if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
 				data.objects = (page.objects || []).filter(isPageGraphicItem);
 			}
 		}
 		if (kind === "ColorSpace" || kind === "DrawParam") {
-			data.resource = settings.resource.id ? await callWASM("ofdgoStyleResource", kind, settings.resource.id) : {};
-			if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
+			data.resource = needsStyleResource ? (styleResource || {}) : {};
 			if (state.editing) {
 				const page = await pageView.loadPageData(settings.page);
+				if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
 				data.objects = (page.objects || []).filter(item => ["TextObject", "PathObject", "CompositeObject"].includes(item.type) && !item.scoped);
 			}
 		}
@@ -13897,8 +13929,12 @@ async function loadManagedResources(tab = documentTab()) {
 		resourceManager.viewScope = viewScope;
 	}
 	let items;
-	try { items = await callTabWASM(tab, "ofdgoResources"); }
-	finally { manager.requestID = 0; }
+	if (resourceManager.scope === panelScope && Array.isArray(resourceManager.items)) {
+		items = resourceManager.items;
+	} else {
+		try { items = await callTabWASM(tab, "ofdgoResources"); }
+		finally { manager.requestID = 0; }
+	}
 	if (tab.closed || sequence !== state.openSeq) return;
 	resourceManager.items = items || [];
 	if (!isForegroundDocument(tab) || !resourceElements.Panel.open) return;
@@ -17037,19 +17073,34 @@ async function loadAnnotationSummary() {
 	const seq = state.openSeq;
 	if (state.annotationSummary?.seq === seq) { renderAnnotationSummary(true); return; }
 	cancelAnnotationSummary(tab);
+	if (!state.editing && state.doc.hasAnnotations === false) {
+		state.annotationSummary = {seq, items: [], search: [], loading: false};
+		renderAnnotationSummary(true);
+		return;
+	}
 	const summary = {seq, items: [], search: [], loading: true};
 	state.annotationSummary = summary;
 	annotationList.set(null);
 	el.annotationsStatus.textContent = "正在读取注解";
 	try {
-		for (let page = 0; page < state.doc.pageCount; page += 32) {
-			const items = await callTabWASM(tab, "ofdgoAnnotationInfos", page, Math.min(32, state.doc.pageCount - page));
-			if (tab.closed || seq !== state.openSeq || state.annotationSummary !== summary) return;
+		const appendItems = items => {
 			for (const item of items || []) {
 				summary.items.push(item);
 				summary.search.push({item, kind: annotationKind(item), text: `${item.remark || ""}\n${item.creator || ""}\n${item.id}`.toLocaleLowerCase()});
 			}
-			if (isForegroundDocument(tab)) renderAnnotationSummary();
+		};
+		if (nativeHost) {
+			const items = await callTabWASM(tab, "ofdgoAnnotationInfos", wasmCallOptions({ priority: 7, background: true }));
+			if (tab.closed || seq !== state.openSeq || state.annotationSummary !== summary) return;
+			appendItems(items);
+		} else {
+			const batchSize = 256;
+			for (let page = 0; page < state.doc.pageCount; page += batchSize) {
+				const items = await callTabWASM(tab, "ofdgoAnnotationInfos", page, Math.min(batchSize, state.doc.pageCount - page), wasmCallOptions({ priority: 7, background: true }));
+				if (tab.closed || seq !== state.openSeq || state.annotationSummary !== summary) return;
+				appendItems(items);
+				if (isForegroundDocument(tab) && items?.length) renderAnnotationSummary();
+			}
 		}
 		summary.loading = false;
 		if (isForegroundDocument(tab)) renderAnnotationSummary(true);
@@ -17497,8 +17548,10 @@ async function searchDocument() {
 	updateSearchActionButton();
 	updateSearchReplaceControls();
 	let autoSelected = false;
-	const batchSize = nativeHost ? (pageCount >= 2000 ? 256 : pageCount >= 500 ? 128 : 64) : 6;
-	const concurrency = nativeHost ? Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 4) / 2), nativeHost.parallelism || 4)) : 1;
+	const batchSize = nativeHost
+		? (pageCount >= 4000 ? 1024 : pageCount >= 1000 ? 512 : pageCount >= 256 ? 256 : 128)
+		: (pageCount >= 256 ? 32 : 16);
+	const concurrency = nativeHost ? (pageCount >= 512 && (nativeHost.parallelism || 2) >= 2 ? 2 : 1) : 1;
 	const active = () => target === state && seq === target.searchSeq && openSeq === target.openSeq && !controller.signal.aborted;
 	let nextOffset = target.searchScanned;
 	let nextBatchNo = 0;

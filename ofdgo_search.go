@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -1623,11 +1624,31 @@ func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices
 	return ctx.Err()
 }
 
-// searchPageTextByIndexContext 先通过零字体纯文本预筛未命中页，仅对候选页计算几何包围盒
+// searchPageTextByIndexContext 先通过原始字节及零字体纯文本预筛未命中页且不污染渲染缓存，仅对候选页计算几何包围盒
 // 入参: ctx 取消上下文, pageRef 页面引用, compiled 预编译查询条件
 // 返回: *PageText 页面文本, bool 是否可能命中, error 读取或计算错误
 func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Page, compiled *compiledSearchQuery) (*PageText, bool, error) {
-	page, err := r.reader.readPageContent(ctx, pageRef, true, false)
+	if compiled != nil {
+		needle := ""
+		fold := false
+		if !compiled.options.Regex && compiled.compact != "" {
+			needle = compiled.compact
+			fold = !compiled.options.CaseSensitive
+		} else if compiled.options.Regex && compiled.prefix != "" {
+			needle = compiled.prefix
+			fold = compiled.prefixFolded
+		}
+		if needle != "" {
+			mayMatch, err := r.precheckRawPageTextContext(ctx, pageRef, needle, fold)
+			if err != nil {
+				return nil, false, err
+			}
+			if !mayMatch {
+				return nil, false, ctx.Err()
+			}
+		}
+	}
+	page, err := r.reader.readPageContentUncached(ctx, pageRef, true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1659,6 +1680,228 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 		return nil, false, err
 	}
 	return text, true, nil
+}
+
+// precheckRawPageTextContext 零反射提取常规页面TextCode原始字节进行快速预筛，遇模板、注释、复合图元或转义时保守放行
+// 入参: ctx 取消上下文, pageRef 页面引用, needle 已规范化的紧凑查询锚点, fold 是否忽略大小写折叠
+// 返回: bool 是否可能命中, error 读取或取消错误
+func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page, needle string, fold bool) (bool, error) {
+	if r == nil || r.reader == nil {
+		return true, nil
+	}
+	if r.renderAnnotations && r.reader.HasAnnotations() {
+		return true, nil
+	}
+	pagePath := r.reader.ResPath(pageRef.BaseLoc)
+	cleanPath := r.reader.resolvePackagePath(pagePath)
+	if r.reader.currentMemPages()[cleanPath] != nil {
+		return true, nil
+	}
+	data, release, err := r.reader.readFileViewPooledContext(ctx, pagePath)
+	if err != nil {
+		return false, err
+	}
+	mayMatch := precheckRawPageTextBytes(data, needle, fold)
+	release()
+	return mayMatch, ctx.Err()
+}
+
+// precheckRawPageTextBytes 扫描常规页面XML中的TextCode纯文本片段判断是否可能包含查询锚点
+// 入参: data 页面XML原文, needle 已规范化的紧凑查询锚点, fold 是否执行大小写折叠
+// 返回: bool 是否可能命中或需回退完整解析
+func precheckRawPageTextBytes(data []byte, needle string, fold bool) bool {
+	if bytes.Contains(data, []byte("CompositeObject")) || bytes.Contains(data, []byte("Template")) || bytes.Contains(data, []byte("<!DOCTYPE")) || bytes.Contains(data, []byte("<![CDATA[")) || bytes.Contains(data, []byte("<!--")) {
+		return true
+	}
+	first := bytes.Index(data, []byte("TextCode"))
+	if first < 0 {
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) < 4 || trimmed[0] != '<' || trimmed[len(trimmed)-1] != '>' {
+			return true
+		}
+		return false
+	}
+	n := len(data)
+	i := first
+	var sb strings.Builder
+	for i < n {
+		if i > first {
+			rel := bytes.Index(data[i:], []byte("TextCode"))
+			if rel < 0 {
+				break
+			}
+			i += rel
+		}
+		after := i + 8
+		if after >= n || (!isXMLByteSpace(data[after]) && data[after] != '>' && data[after] != '/') {
+			i = after
+			continue
+		}
+		if i == 0 || (data[i-1] != '<' && data[i-1] != ':') {
+			i = after
+			continue
+		}
+		if data[i-1] == ':' {
+			k := i - 2
+			for k >= 0 && data[k] != '<' && !isXMLByteSpace(data[k]) && data[k] != '>' && data[k] != '/' {
+				k--
+			}
+			if k < 0 || data[k] != '<' {
+				i = after
+				continue
+			}
+		}
+		pos := after
+		attrStart := pos
+		selfClose := false
+		for {
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return true
+			}
+			if data[pos] == '>' {
+				pos++
+				break
+			}
+			if data[pos] == '/' {
+				if pos+1 >= n || data[pos+1] != '>' {
+					return true
+				}
+				selfClose = true
+				pos += 2
+				break
+			}
+			q := bytes.IndexAny(data[pos:], `"'`)
+			if q < 0 {
+				return true
+			}
+			quote := data[pos+q]
+			pos += q + 1
+			endQ := bytes.IndexByte(data[pos:], quote)
+			if endQ < 0 {
+				return true
+			}
+			pos += endQ + 1
+		}
+		if bytes.Contains(data[attrStart:pos], []byte("Index")) {
+			return true
+		}
+		if selfClose {
+			i = pos
+			continue
+		}
+		textStart := pos
+		closeRel := bytes.IndexByte(data[textStart:], '<')
+		if closeRel < 0 {
+			return true
+		}
+		seg := data[textStart : textStart+closeRel]
+		if bytes.IndexByte(seg, '\\') >= 0 {
+			return true
+		}
+		if bytes.IndexByte(seg, '&') >= 0 {
+			if !writeSimpleXMLUnescaped(&sb, seg) {
+				return true
+			}
+		} else {
+			sb.Write(seg)
+		}
+		closePos := textStart + closeRel
+		if closePos+2 >= n || data[closePos+1] != '/' {
+			return true
+		}
+		closeEnd := bytes.IndexByte(data[closePos+2:], '>')
+		if closeEnd < 0 {
+			return true
+		}
+		i = closePos + 2 + closeEnd + 1
+	}
+	if sb.Len() == 0 {
+		return false
+	}
+	candidate := sb.String()
+	if fold {
+		candidate = foldText(candidate)
+	}
+	return strings.Contains(compactSearchText(candidate), needle)
+}
+
+// writeSimpleXMLUnescaped 解码XML内置实体与数字字符引用并写入缓冲，遇未知实体返回false
+// 入参: sb 目标字符串缓冲, seg 原始XML文本字节
+// 返回: bool 是否全部解码成功
+func writeSimpleXMLUnescaped(sb *strings.Builder, seg []byte) bool {
+	i := 0
+	n := len(seg)
+	for i < n {
+		amp := bytes.IndexByte(seg[i:], '&')
+		if amp < 0 {
+			sb.Write(seg[i:])
+			return true
+		}
+		sb.Write(seg[i : i+amp])
+		i += amp + 1
+		semi := bytes.IndexByte(seg[i:], ';')
+		if semi <= 0 {
+			return false
+		}
+		entity := seg[i : i+semi]
+		i += semi + 1
+		switch string(entity) {
+		case "amp":
+			sb.WriteByte('&')
+		case "lt":
+			sb.WriteByte('<')
+		case "gt":
+			sb.WriteByte('>')
+		case "quot":
+			sb.WriteByte('"')
+		case "apos":
+			sb.WriteByte('\'')
+		default:
+			if entity[0] != '#' || len(entity) < 2 {
+				return false
+			}
+			var code rune
+			if entity[1] == 'x' || entity[1] == 'X' {
+				if len(entity) < 3 {
+					return false
+				}
+				for _, c := range entity[2:] {
+					code <<= 4
+					switch {
+					case c >= '0' && c <= '9':
+						code |= rune(c - '0')
+					case c >= 'a' && c <= 'f':
+						code |= rune(c - 'a' + 10)
+					case c >= 'A' && c <= 'F':
+						code |= rune(c - 'A' + 10)
+					default:
+						return false
+					}
+					if code > utf8.MaxRune {
+						return false
+					}
+				}
+			} else {
+				for _, c := range entity[1:] {
+					if c < '0' || c > '9' {
+						return false
+					}
+					code = code*10 + rune(c-'0')
+					if code > utf8.MaxRune {
+						return false
+					}
+				}
+			}
+			if !utf8.ValidRune(code) {
+				return false
+			}
+			sb.WriteRune(code)
+		}
+	}
+	return true
 }
 
 // extractFastPlainPageText 按实际绘制顺序快速拼接页面可读Unicode原文，仅对索引字形等复杂情形回退

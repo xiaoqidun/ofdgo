@@ -242,6 +242,30 @@ func (p *AnnotationParameter) UnmarshalXML(d *xml.Decoder, start xml.StartElemen
 	return nil
 }
 
+// HasAnnotations 快速判断当前文档是否声明了注解入口或内存存在批注，不执行额外包内读取
+// 返回: bool 是否可能存在注解
+func (r *Reader) HasAnnotations() bool {
+	if r == nil {
+		return false
+	}
+	if len(r.annots) > 0 {
+		for _, list := range r.annots {
+			if len(list) > 0 {
+				return true
+			}
+		}
+	}
+	doc := r.doc
+	if doc == nil {
+		var err error
+		doc, err = r.docStructure()
+		if err != nil || doc == nil {
+			return false
+		}
+	}
+	return strings.TrimSpace(doc.Annotations) != ""
+}
+
 // AnnotationInfos 按页面顺序获取注释信息，包含不可见注释
 // 返回: []AnnotationInfo 注释信息, error 错误信息
 func (r *Reader) AnnotationInfos() ([]AnnotationInfo, error) {
@@ -257,22 +281,59 @@ func (r *Reader) AnnotationInfos() ([]AnnotationInfo, error) {
 // 入参: ctx 取消上下文, visit 摘要回调，返回错误即停止, indexes 零基页面索引
 // 返回: error 读取、回调或取消错误
 func (r *Reader) WalkAnnotationInfos(ctx context.Context, visit func(AnnotationInfo) error, indexes ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	doc, err := r.docStructureContext(ctx)
 	if err != nil {
 		return err
 	}
-	if len(indexes) == 0 {
-		indexes = make([]int, len(doc.Pages.Page))
-		for index := range indexes {
-			indexes[index] = index
+	pageCount := len(doc.Pages.Page)
+	for _, index := range indexes {
+		if index < 0 || index >= pageCount {
+			return fmt.Errorf("page index out of range: %d", index)
 		}
+	}
+	if strings.TrimSpace(doc.Annotations) == "" && len(r.annots) == 0 {
+		return ctx.Err()
+	}
+	if len(indexes) == 0 {
+		if err := r.ensureAnnotationIndexContext(ctx); err != nil {
+			return err
+		}
+		if len(r.pageAnnotFiles) == 0 && len(r.annots) == 0 {
+			return ctx.Err()
+		}
+		for index, page := range doc.Pages.Page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pageID := page.ID
+			resolvedID := r.resolveAnnotPageID(pageID)
+			if len(r.pageAnnotFiles[resolvedID]) == 0 && len(r.annots[resolvedID]) == 0 {
+				continue
+			}
+			annotations, err := r.pageAnnotationsContext(ctx, pageID)
+			if err != nil {
+				return err
+			}
+			for _, annotation := range annotations {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := visit(annotationInfo(index, pageID, annotation)); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
 	}
 	for _, index := range indexes {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if index < 0 || index >= len(doc.Pages.Page) {
-			return fmt.Errorf("page index out of range: %d", index)
 		}
 		pageID := doc.Pages.Page[index].ID
 		annotations, err := r.pageAnnotationsContext(ctx, pageID)

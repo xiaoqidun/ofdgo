@@ -290,6 +290,7 @@ type documentInfo struct {
 	PageIDRange           *pageIDRange        `json:"pageIdRange,omitempty"`
 	HasOpenAction         bool                `json:"hasOpenAction"`
 	HasInvoiceCandidates  bool                `json:"hasInvoiceCandidates"`
+	HasAnnotations        bool                `json:"hasAnnotations"`
 	DefaultPageSize       *pageSize           `json:"defaultPageSize,omitempty"`
 	PageOverrides         []pageInfo          `json:"pageOverrides,omitempty"`
 	Outlines              []ofdgo.OutlineInfo `json:"outlines,omitempty"`
@@ -3952,6 +3953,7 @@ func (s *session) summary(indexes []int) documentInfo {
 	}
 	info.HasOpenAction = docHasOpen || firstPageHasOpen
 	info.HasInvoiceCandidates = s.Reader.HasInvoiceCandidates()
+	info.HasAnnotations = s.Reader.HasAnnotations()
 	info.DocumentVersion, _ = s.Reader.DocumentVersionID()
 	info.VersionCount, _ = s.Reader.DocumentVersionCount()
 	if s.ofdProtectedRead {
@@ -7947,6 +7949,16 @@ func (e *businessEngine) documentResources(args []platformValue) (any, error) {
 		ctx = operation
 	}
 	return e.currentSession.Reader.ResourceSummaries(ctx)
+}
+
+// documentDeclaredResources 读取当前文档级声明资源与附件摘要，不扫描全书页面引用
+// 入参: args 保留参数
+// 返回: any 文档级资源摘要, error 读取错误
+func (e *businessEngine) documentDeclaredResources(args []platformValue) (any, error) {
+	if e.currentSession == nil {
+		return nil, fmt.Errorf("ofd document is not opened")
+	}
+	return e.currentSession.Reader.DeclaredResourceSummaries(e.operationContext())
 }
 
 // documentResourceReferences 分页读取选中资源的引用位置
@@ -15231,7 +15243,10 @@ func (e *businessEngine) packageDocuments(args []platformValue) (any, error) {
 		return nil, err
 	}
 	docBodies := e.currentSession.Reader.OFD().DocBody
-	entries := make([]documentEntry, e.currentEditor.DocumentCount())
+	docCount := e.currentEditor.DocumentCount()
+	curIdx := e.currentEditor.DocumentIndex()
+	entries := make([]documentEntry, docCount)
+	var other []int
 	for i := range entries {
 		info, err := e.currentEditor.DocumentInfo(i)
 		if err != nil {
@@ -15241,14 +15256,45 @@ func (e *businessEngine) packageDocuments(args []platformValue) (any, error) {
 		body := docBodies[i]
 		entry.Index, entry.Root, entry.ID = i, body.DocRoot, info.DocID
 		entry.documentMeta = documentMetadata(info)
-		if i == e.currentEditor.DocumentIndex() {
+		if i == curIdx {
 			count := e.currentEditor.PageCount()
 			entry.PageCount = &count
-		} else if count, err := e.currentSession.Reader.DocumentPageCountContext(e.operationContext(), i); err == nil {
-			entry.PageCount = &count
+		} else {
+			other = append(other, i)
 		}
 	}
-	return entries, nil
+	ctx := e.operationContext()
+	if len(other) >= 2 && runtime.GOMAXPROCS(0) > 1 {
+		workers := min(len(other), min(runtime.GOMAXPROCS(0), 8))
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(next.Add(1) - 1)
+					if pos >= len(other) || ctx.Err() != nil {
+						return
+					}
+					idx := other[pos]
+					if count, err := e.currentSession.Reader.DocumentPageCountContext(ctx, idx); err == nil {
+						c := count
+						entries[idx].PageCount = &c
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	} else {
+		for _, idx := range other {
+			if count, err := e.currentSession.Reader.DocumentPageCountContext(ctx, idx); err == nil {
+				c := count
+				entries[idx].PageCount = &c
+			}
+		}
+	}
+	return entries, ctx.Err()
 }
 
 // documentVersions 读取当前文档的版本列表，包含尚未保存的编辑内容
@@ -15661,11 +15707,21 @@ func (e *businessEngine) annotationInfos(args []platformValue) (any, error) {
 		}
 	}
 	var infos []ofdgo.AnnotationInfo
+	lastPage := -1
+	var lastBox ofdgo.Box
+	lastBoxOK := false
 	err := e.currentSession.Reader.WalkAnnotationInfos(e.operationContext(), func(info ofdgo.AnnotationInfo) error {
 		if info.Page > 0 {
-			if box, boxErr := e.currentSession.pageBox(info.Page-1, nil); boxErr == nil {
-				info.X -= box.X
-				info.Y -= box.Y
+			pageIdx := info.Page - 1
+			if pageIdx != lastPage {
+				lastPage = pageIdx
+				box, boxErr := e.currentSession.pageBox(pageIdx, nil)
+				lastBox = box
+				lastBoxOK = boxErr == nil
+			}
+			if lastBoxOK {
+				info.X -= lastBox.X
+				info.Y -= lastBox.Y
 			}
 		}
 		infos = append(infos, info)
@@ -18924,6 +18980,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoExportAttachment":           e.exportAttachment,
 		"ofdgoExportMedia":                e.exportMedia,
 		"ofdgoResources":                  e.documentResources,
+		"ofdgoDeclaredResources":          e.documentDeclaredResources,
 		"ofdgoResourceReferences":         e.documentResourceReferences,
 		"ofdgoResourceTargets":            e.resourceTargets,
 		"ofdgoResourceLocations":          e.resourceLocations,
