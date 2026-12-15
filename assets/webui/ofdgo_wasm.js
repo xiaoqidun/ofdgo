@@ -37,7 +37,7 @@ function memoryMetrics() {
 }
 
 function isAtomicFlag(flag) {
-	return flag instanceof Int32Array && typeof Atomics === "object";
+	return flag instanceof Int32Array && typeof SharedArrayBuffer === "function" && flag.buffer instanceof SharedArrayBuffer && typeof Atomics === "object";
 }
 
 function readCancelFlag(flag) {
@@ -137,11 +137,41 @@ function prepareRenderPageResult(engine, data) {
 			delete img.bytes;
 		}
 	}
+	if (data.svgSafe || data.trustedSvg) return;
 	if (typeof data.svg === "string" && data.svg) {
 		if (isSVGMarkupSafeFast(data.svg)) data.svgSafe = true;
 	} else if (ArrayBuffer.isView(data.__svgBytes) && data.__svgBytes.byteLength) {
 		if (isSVGMarkupSafeFast(utf8Decoder.decode(data.__svgBytes))) data.svgSafe = true;
 	}
+}
+
+function extractRenderFrame(payload) {
+	if (!payload || typeof payload !== "object") return null;
+	if (ArrayBuffer.isView(payload.__frame)) return payload.__frame;
+	if (payload.data && typeof payload.data === "object" && ArrayBuffer.isView(payload.data.__frame)) return payload.data.__frame;
+	return null;
+}
+
+function prepareRenderFramePayload(rawFrame) {
+	if (!rawFrame || rawFrame.byteLength < 4) return null;
+	const wasmBuffer = engineMemory?.buffer || null;
+	const frame = rawFrame.buffer === wasmBuffer
+		? new Uint8Array(rawFrame.buffer.slice(rawFrame.byteOffset, rawFrame.byteOffset + rawFrame.byteLength))
+		: new Uint8Array(rawFrame.buffer, rawFrame.byteOffset, rawFrame.byteLength);
+	const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+	const metaLen = view.getUint32(0, false);
+	if (4 + metaLen > frame.byteLength) throw new Error("响应帧长度越界");
+	const meta = JSON.parse(utf8Decoder.decode(frame.subarray(4, 4 + metaLen)));
+	if (meta && typeof meta === "object" && meta.ok === false) return null;
+	const data = typeof meta?.ok === "boolean" && meta.data && typeof meta.data === "object" ? meta.data : meta;
+	let svgSafe = Boolean(data?.svgSafe || data?.trustedSvg);
+	if (!svgSafe && data && typeof data.svgOffset === "number" && typeof data.svgLength === "number" && data.svgLength > 0 && data.svgOffset + data.svgLength <= frame.byteLength) {
+		if (isSVGMarkupSafeFast(utf8Decoder.decode(frame.subarray(data.svgOffset, data.svgOffset + data.svgLength)))) {
+			svgSafe = true;
+		}
+	}
+	const transfer = frame.byteLength && frame.buffer instanceof ArrayBuffer && frame.buffer !== wasmBuffer ? [frame.buffer] : [];
+	return { frame, meta, svgSafe, transfer };
 }
 
 function zeroBuffer(value) {
@@ -235,6 +265,9 @@ function createYielder(signal, cancelFlag = null) {
 }
 
 function createCheckpoint(id, cancelFlag, ensureYielder) {
+	if (isAtomicFlag(cancelFlag)) {
+		return { id, flag: cancelFlag };
+	}
 	return {
 		id,
 		flag: cancelFlag,
@@ -451,10 +484,6 @@ async function handleMessage(engine, { id, name, args }) {
 	const saving = name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot" || name === "ofdgoSaveSigned";
 	const resources = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave"].includes(name);
 	const searching = name === "ofdgoSearchPage" || name === "ofdgoSearchPages";
-	if (engine.convertingSource) {
-		const checked = decodeWASMPayload(await globalThis.ofdgoEngineCall(engine.id, "ofdgoCheckDocument", null, name));
-		if (!checked.ok) { postMessage({id, ...checked, ...memoryMetrics()}); operations.delete(id); return; }
-	}
 	const key = name === "ofdgoOpen" ? args[3]?.key : name === "ofdgoSaveSigned" || name === "ofdgoLoadImport" ? args[1]?.key : null;
 	const keyPassword = name === "ofdgoOpen" ? args[3]?.keyPassword : name === "ofdgoSaveSigned" || name === "ofdgoLoadImport" ? args[1]?.keyPassword : null;
 	const password = converting ? args[2] : name === "ofdgoSetEncryption" ? args[0]?.password : name === "ofdgoOpen" ? args[3]?.password : name === "ofdgoLoadImport" ? args[1]?.password : name === "ofdgoSaveSigned" ? args[1]?.encryption?.password : null;
@@ -557,15 +586,38 @@ async function handleMessage(engine, { id, name, args }) {
 			}
 		}
 		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource") {
-			const context = await globalThis.ofdgoEngineCall(engine.id, "ofdgoSourceContext", null, (phase, completed, total, done) => {
-				try { postMessage({id, type: "conversion", phase, completed, total}); } catch {}
-				ensureYielder().yield(done);
-			}, (name, done) => requestFont(engine, id, signal, name, done));
-			engine.convertingSource = decodeWASMPayload(context).data === true;
+			engine.activeSourceOp = { id, signal, ensureYielder };
+			if (!engine.sourceContextBound) {
+				const context = await globalThis.ofdgoEngineCall(engine.id, "ofdgoSourceContext", null, (phase, completed, total, done) => {
+					const op = engine.activeSourceOp;
+					try { self.postMessage({ engineID: engine.id, id: op?.id, type: "conversion", phase, completed, total }); } catch {}
+					if (op) op.ensureYielder().yield(done);
+					else try { done("", false); } catch {}
+				}, (fontName, done) => {
+					const op = engine.activeSourceOp;
+					requestFont(engine, op?.id, op?.signal, fontName, done);
+				});
+				const active = decodeWASMPayload(context).data === true;
+				engine.convertingSource = active;
+				engine.sourceContextBound = active;
+			}
 		}
 		const started = name === "ofdgoOpen" || name === "ofdgoRenderPage" ? performance.now() : null;
 		const payload = await globalThis.ofdgoEngineCall(engine.id, name, checkpoint, ...args);
 		throwIfAborted();
+		if (name === "ofdgoRenderPage") {
+			const rawFrame = extractRenderFrame(payload);
+			if (rawFrame) {
+				const packed = prepareRenderFramePayload(rawFrame);
+				if (packed) {
+					const message = { id, ok: true, __frame: packed.frame, __frameMeta: packed.meta, ...memoryMetrics() };
+					if (packed.svgSafe) message.__frameSvgSafe = true;
+					if (started !== null) message.elapsed = performance.now() - started;
+					postMessage(message, packed.transfer);
+					return;
+				}
+			}
+		}
 		if (!cancellable && !WORKER_INSPECTED_OPERATIONS.has(name)) {
 			if (payload && typeof payload === "object" && ArrayBuffer.isView(payload.__rawResultBytes)) {
 				const rawBytes = payload.__rawResultBytes;
@@ -581,10 +633,10 @@ async function handleMessage(engine, { id, name, args }) {
 			}
 		}
 		const result = decodeWASMPayload(payload);
-		if (result.ok && name === "ofdgoOpenSource") engine.convertingSource = engine.hasSource = true;
-		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.convertingSource = engine.hasSource = false;
+		if (result.ok && name === "ofdgoOpenSource") { engine.convertingSource = engine.hasSource = true; engine.sourceContextBound = false; }
+		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) { engine.convertingSource = engine.hasSource = false; engine.sourceContextBound = false; }
 		if (result.ok && (name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.source = null;
-		if (result.ok && name === "ofdgoLoadSource" && result.data.done) engine.convertingSource = false;
+		if (result.ok && name === "ofdgoLoadSource" && result.data.done) { engine.convertingSource = false; engine.sourceContextBound = false; }
 		if (result.ok && name === "ofdgoRenderPage") prepareRenderPageResult(engine, result.data);
 		if (started !== null && result.ok) result.elapsed = performance.now() - started;
 		if (cancellable && !importing && !converting && !processingFonts && !resources && result.ok) {
@@ -616,6 +668,7 @@ async function handleMessage(engine, { id, name, args }) {
 		}
 		postMessage(result);
 	} finally {
+		if (engine.activeSourceOp?.id === id) engine.activeSourceOp = null;
 		zeroBuffer(password);
 		zeroBuffer(key);
 		zeroBuffer(keyPassword);
@@ -664,7 +717,7 @@ self.onmessage = ({ data }) => {
 			self.postMessage({ engineID, type: "exit", error: "engine already exists" });
 			return;
 		}
-		const engine = { id: engineID, transient: !!data.transient, operations: new Map(), fontRequests: new Map(), active: new Set(), closed: false, outputFormats: null };
+		const engine = { id: engineID, transient: !!data.transient, operations: new Map(), fontRequests: new Map(), active: new Set(), closed: false, outputFormats: null, sourceContextBound: false, activeSourceOp: null };
 		engines.set(engineID, engine);
 		engine.pending = runtimeReady.then(async () => {
 			if (engine.closed) return;

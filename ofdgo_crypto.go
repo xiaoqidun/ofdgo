@@ -479,6 +479,9 @@ func (e *Editor) SetEncryption(options *EncryptionOptions) error {
 	if options == nil {
 		e.encryption = nil
 		e.syncEncryptionHold()
+		if e.pendingImport != nil && e.pendingImport.session != nil && !e.materializingPending {
+			_ = e.pendingImport.session.SetEncryption(nil)
+		}
 		return nil
 	}
 	if err := validateEncryptionOptions(*options); err != nil {
@@ -498,6 +501,9 @@ func (e *Editor) SetEncryption(options *EncryptionOptions) error {
 	e.encryption = next
 	e.syncEncryptionHold()
 	next.lease.release()
+	if e.pendingImport != nil && e.pendingImport.session != nil && !e.materializingPending {
+		_ = e.pendingImport.session.SetEncryption(options)
+	}
 	return nil
 }
 

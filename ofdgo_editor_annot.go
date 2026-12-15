@@ -141,6 +141,11 @@ func (e *Editor) AddAnnotationsContext(ctx context.Context, pages []int, annotat
 			return nil, fmt.Errorf("page index %d out of range", page)
 		}
 	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var ids []string
 	err := e.Transaction(func(edit *Editor) error {
 		if err := edit.prepareSourceIDsContext(ctx); err != nil {

@@ -23,6 +23,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 )
 
 // ObjectPosition 对象在图层或页块直接成员中的位置，Index从0开始，Count不含嵌套页块的对象
@@ -35,8 +36,28 @@ type ObjectPosition struct {
 
 // ObjectInfo 对象的编辑能力及直接容器位置
 type ObjectInfo struct {
+	ID           string
 	Capabilities ObjectCapabilities
 	Position     ObjectPosition
+}
+
+// PageHitObject 描述页面图元的轻量拾取摘要，零深拷贝提取边界、变换与基础属性
+type PageHitObject struct {
+	ID         string  `json:"id"`
+	Type       string  `json:"type"`
+	Layer      int     `json:"layer"`
+	LayerID    string  `json:"layerId,omitempty"`
+	LayerType  string  `json:"layerType,omitempty"`
+	Order      int     `json:"order"`
+	Boundary   Box     `json:"boundary"`
+	CTM        Matrix  `json:"ctm"`
+	HasCTM     bool    `json:"hasCtm,omitempty"`
+	Visible    bool    `json:"visible"`
+	Alpha      int     `json:"alpha"`
+	Font       string  `json:"font,omitempty"`
+	Size       float64 `json:"size,omitempty"`
+	Text       string  `json:"text,omitempty"`
+	ResourceID string  `json:"resourceId,omitempty"`
 }
 
 // editorObjectPosition 对象所属图层及层内索引
@@ -312,28 +333,163 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 	return ids, nil
 }
 
-// PageObjectInfo 批量获取页面对象能力与位置，不重复扫描同一容器
-// 每次按当前页面计算，变更和撤销后无需失效旧缓存
-// 入参: page 页面索引
-// 返回: map[string]ObjectInfo 对象标识与信息, error 错误信息
-func (e *Editor) PageObjectInfo(page int) (map[string]ObjectInfo, error) {
-	content, err := e.page(page)
+// PageHitObjectsContext 按绘制顺序零深拷贝提取页面图元的轻量拾取摘要，不执行对象复制、样式校验与路径轮廓计算
+// 入参: ctx 取消Context, index 零基页面索引
+// 返回: []PageHitObject 轻量拾取对象列表, error 索引、读取或取消错误
+func (e *Editor) PageHitObjectsContext(ctx context.Context, index int) ([]PageHitObject, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	content, err := e.pageContext(ctx, index)
 	if err != nil {
 		return nil, err
 	}
-	defer e.bindPageIndex(page)()
-	result := make(map[string]ObjectInfo)
+	total := 0
+	for i := range content.Content.Layer {
+		total += len(content.Content.Layer[i].Objects)
+	}
+	hits := make([]PageHitObject, 0, total)
+	order := 0
+	for drawOrder := range 3 {
+		for layerIdx := range content.Content.Layer {
+			layer := &content.Content.Layer[layerIdx]
+			if layerOrder(layer.Type) != drawOrder {
+				continue
+			}
+			for objIdx := range layer.Objects {
+				if order&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				object := layer.Objects[objIdx]
+				hit := PageHitObject{
+					Type:      object.Type,
+					Layer:     layerIdx,
+					LayerID:   layer.ID,
+					LayerType: layer.Type,
+					Order:     order,
+					CTM:       IdentityMatrix(),
+					Visible:   true,
+					Alpha:     255,
+				}
+				var boundary, ctm string
+				var visible *bool
+				var alpha *int
+				switch object.Type {
+				case "TextObject":
+					if obj := object.TextObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+						hit.Font = obj.Font
+						hit.Size = obj.Size
+						if len(obj.TextCode) == 1 {
+							hit.Text = obj.TextCode[0].Value
+						} else if len(obj.TextCode) > 1 {
+							var b strings.Builder
+							for _, code := range obj.TextCode {
+								b.WriteString(code.Value)
+							}
+							hit.Text = b.String()
+						}
+					}
+				case "PathObject":
+					if obj := object.PathObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+					}
+				case "ImageObject":
+					if obj := object.ImageObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+						hit.ResourceID = obj.ResourceID
+					}
+				case "CompositeObject":
+					if obj := object.CompositeObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+						hit.ResourceID = obj.ResourceID
+					}
+				}
+				if boundary != "" {
+					if box, boxErr := ParseBox(boundary); boxErr == nil {
+						hit.Boundary = box
+					}
+				}
+				if ctm != "" {
+					hit.CTM = NewMatrix(ctm)
+					hit.HasCTM = true
+				}
+				if visible != nil {
+					hit.Visible = *visible
+				}
+				if alpha != nil {
+					hit.Alpha = clampColor(*alpha)
+				}
+				hits = append(hits, hit)
+				order++
+			}
+		}
+	}
+	return hits, ctx.Err()
+}
+
+// PageObjectInfoContext 按取消上下文批量获取页面全部对象的编辑能力及直接容器位置
+// 入参: ctx 取消Context, index 零基页面索引
+// 返回: []ObjectInfo 按图层顺序排列的对象信息列表, error 读取或取消错误
+func (e *Editor) PageObjectInfoContext(ctx context.Context, index int) ([]ObjectInfo, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	content, err := e.pageContext(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	if e.originalPage(index) {
+		if err := e.ensureSourcePageXMLContext(ctx, index); err != nil {
+			return nil, err
+		}
+		content = &e.pages[index]
+	}
+	defer e.bindPageIndex(index)()
+	total := 0
+	for i := range content.Content.Layer {
+		total += len(content.Content.Layer[i].Objects)
+	}
+	result := make([]ObjectInfo, 0, total)
+	indexByID := make(map[string]int, total)
 	orderable := make(map[*editorXML]bool)
 	for i := range content.Content.Layer {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		layer := &content.Content.Layer[i]
-		nodes := e.objectOrderNodes(page, layer)
+		nodes := e.objectOrderNodes(index, layer)
 		groups := make(map[*editorXML][]string)
 		for _, object := range layer.Objects {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			id := editorObjectID(object)
 			parent := e.objectOrderParent(nodes, id)
 			groups[parent] = append(groups[parent], id)
 			if id != "" {
-				result[id] = ObjectInfo{Capabilities: e.objectCapabilities(object, orderable)}
+				if pos, exists := indexByID[id]; exists {
+					result[pos] = ObjectInfo{ID: id, Capabilities: e.objectCapabilities(object, orderable)}
+				} else {
+					indexByID[id] = len(result)
+					result = append(result, ObjectInfo{ID: id, Capabilities: e.objectCapabilities(object, orderable)})
+				}
 			}
 		}
 		for parent, ids := range groups {
@@ -341,15 +497,64 @@ func (e *Editor) PageObjectInfo(page int) (map[string]ObjectInfo, error) {
 			if parent != nil {
 				container = parent.attr("ID")
 			}
-			for index, id := range ids {
+			for orderIdx, id := range ids {
 				if id == "" {
 					continue
 				}
-				info := result[id]
-				info.Position = ObjectPosition{Layer: layer.ID, Container: container, Index: index, Count: len(ids)}
-				result[id] = info
+				if pos, exists := indexByID[id]; exists {
+					result[pos].Position = ObjectPosition{Layer: layer.ID, Container: container, Index: orderIdx, Count: len(ids)}
+				}
 			}
 		}
+	}
+	return result, ctx.Err()
+}
+
+// ObjectInfoContext 仅对单个目标对象按需计算完整编辑能力与容器位置，避免全页空算未选中对象
+// 入参: ctx 取消Context, index 零基页面索引, id 目标对象标识
+// 返回: ObjectInfo 单个对象的完整信息, error 查找或取消错误
+func (e *Editor) ObjectInfoContext(ctx context.Context, index int, id string) (ObjectInfo, error) {
+	if e == nil {
+		return ObjectInfo{}, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	layer, objIdx, err := e.findObjectContext(ctx, index, id)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ObjectInfo{}, err
+	}
+	defer e.bindPageIndex(index)()
+	capInfo := e.objectCapabilities(layer.Objects[objIdx], make(map[*editorXML]bool))
+	parent, siblings := e.objectOrderIndexes(index, layer, id)
+	pos := ObjectPosition{Layer: layer.ID, Container: layer.ID, Count: len(siblings)}
+	if parent != nil {
+		pos.Container = parent.attr("ID")
+	}
+	for i, siblingIdx := range siblings {
+		if editorObjectID(layer.Objects[siblingIdx]) == id {
+			pos.Index = i
+			break
+		}
+	}
+	return ObjectInfo{ID: id, Capabilities: capInfo, Position: pos}, ctx.Err()
+}
+
+// PageObjectInfo 批量获取页面对象能力与位置，不重复扫描同一容器
+// 每次按当前页面计算，变更和撤销后无需失效旧缓存
+// 入参: page 页面索引
+// 返回: map[string]ObjectInfo 对象标识与信息, error 错误信息
+func (e *Editor) PageObjectInfo(page int) (map[string]ObjectInfo, error) {
+	items, err := e.PageObjectInfoContext(context.Background(), page)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]ObjectInfo, len(items))
+	for _, item := range items {
+		result[item.ID] = item
 	}
 	return result, nil
 }
@@ -831,7 +1036,11 @@ func (e *Editor) objectOrderIndexes(page int, layer *Layer, id string) (*editorX
 func (e *Editor) objectOrderNodes(page int, layer *Layer) map[string]*editorXML {
 	if e.originalPage(page) {
 		source := e.source.pages[e.pages[page].ID]
-		if slices.ContainsFunc(source.original.Content.Layer, func(original Layer) bool { return original.ID == layer.ID }) {
+		if source != nil && source.original != nil && source.root == nil {
+			_ = e.ensureSourcePageXMLContext(context.Background(), page)
+			source = e.source.pages[e.pages[page].ID]
+		}
+		if source != nil && source.original != nil && slices.ContainsFunc(source.original.Content.Layer, func(original Layer) bool { return original.ID == layer.ID }) {
 			return source.nodes
 		}
 	}
@@ -879,6 +1088,10 @@ func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 	if e.source != nil {
 		reader, source = e.source.reader, e.source.pages[before.ID]
 		if source != nil && source.original != nil {
+			if source.root == nil {
+				_ = e.ensureSourcePageXMLContext(context.Background(), page)
+				source = e.source.pages[before.ID]
+			}
 			origins = make(map[string]*editorObjectOrigin, len(source.nodes))
 			for id := range source.nodes {
 				origins[id] = e.source.origins[id]

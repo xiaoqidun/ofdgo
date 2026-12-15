@@ -178,7 +178,9 @@ func WithRenderBackends(backends RenderBackends) RendererOption {
 		} {
 			if !sameBackend(pair[0], pair[1]) {
 				r.backendStates = make(map[any]any)
+				r.sharedBackendMu.Lock()
 				r.sharedBackendStates = make(map[any]any)
+				r.sharedBackendMu.Unlock()
 				break
 			}
 		}

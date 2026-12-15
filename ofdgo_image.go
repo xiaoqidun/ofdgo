@@ -943,11 +943,12 @@ func (r *Renderer) buildImageEffectKey(img image.Image, resPath, maskPath string
 	if maskPath != "" {
 		actualMask = r.reader.resolvePackagePath(maskPath)
 	}
-	resData, resOver := r.reader.files[actualRes]
+	files := r.reader.currentFiles()
+	resData, resOver := files[actualRes]
 	var maskData []byte
 	var maskOver bool
 	if actualMask != "" {
-		maskData, maskOver = r.reader.files[actualMask]
+		maskData, maskOver = files[actualMask]
 	}
 	aid := r.reader.effectiveArchiveID()
 	key := imageEffectKey{

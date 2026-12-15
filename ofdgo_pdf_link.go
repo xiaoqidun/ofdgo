@@ -282,7 +282,9 @@ func (p *pdfImporter) annotations(ctx context.Context, page *pdfgo.Page, strict 
 			opened = nil
 		}
 		if len(opened) != 0 {
-			p.editor.pages[p.page].Actions = append(p.editor.pages[p.page].Actions, opened...)
+			if targetIdx := p.targetEditorPage(); targetIdx >= 0 {
+				p.editor.pages[targetIdx].Actions = append(p.editor.pages[targetIdx].Actions, opened...)
+			}
 		}
 		if annotation.Reference != (pdfgo.Reference{}) && annotation.Subtype != "Popup" {
 			parents[annotation.Reference] = i
@@ -750,8 +752,8 @@ func (p *pdfImporter) linkAction(annotation pdfgo.Annotation, strict bool, curre
 			default:
 				return nil, nil
 			}
-			action.Goto = &Goto{Dest: &Dest{Type: "XYZ", PageID: p.editor.pages[index].ID}}
-			p.editor.setPDFDestination(*action.Goto.Dest, pdfgo.DestinationTarget{Mode: "XYZ", KeepLeft: true, KeepTop: true, KeepZoom: true})
+			action.Goto = &Goto{Dest: &Dest{Type: "XYZ", PageID: p.sourcePageID(index)}}
+			p.recordPDFDestination(*action.Goto.Dest, pdfgo.DestinationTarget{Mode: "XYZ", KeepLeft: true, KeepTop: true, KeepZoom: true})
 			*currentPage = index
 		case pdfgo.Name("URI"):
 			value, err := p.reader.Resolve(a["URI"])
@@ -880,7 +882,7 @@ func (p *pdfImporter) linkAction(annotation pdfgo.Annotation, strict bool, curre
 			dest.Zoom = nil
 			p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF destination zoom outside OFD range; current zoom retained"})
 		}
-		p.editor.setPDFDestination(*dest, target)
+		p.recordPDFDestination(*dest, target)
 		action.Goto = &Goto{Dest: dest}
 		*currentPage = p.pageIndexes[destination.Page]
 	}

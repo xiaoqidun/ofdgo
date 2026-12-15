@@ -29,6 +29,14 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
+// WASM单线程受限内存环境下收敛后的文档会话各类缓存预算上限，合计20MiB
+const (
+	sessionTextCacheBytes    = 4 << 20
+	sessionSVGFontCacheBytes = 4 << 20
+	sessionPageCacheBytes    = 8 << 20
+	editorObjectCacheBytes   = 4 << 20
+)
+
 // wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，达到或超限时转为UTF-8字节数组零拷贝传输
 const wasmInlineSVGMaxBytes = 16 << 10
 
@@ -296,10 +304,17 @@ func marshalWASMJSON(item any) ([]byte, error) {
 	return json.Marshal(sanitizeJSONFloats(item))
 }
 
-// successPageResult 对页面渲染与文字提取结果执行批量JSON打包与大SVG字节零拷贝传输
+// successPageResult 对页面渲染封装单块连续二进制__frame整页仅1次CopyBytesToJS，页面文本沿用批量JSON打包
 // 入参: data 页面结果映射
 // 返回: js.Value 打包后的浏览器响应对象
 func successPageResult(data map[string]any) js.Value {
+	if _, isRenderPage := data["svg"]; isRenderPage {
+		if frame, err := encodeWASMPageFrame(data); err == nil {
+			outData := js.Global().Get("Object").New()
+			outData.Set("__frame", bytesToJS(frame))
+			return successResult(outData)
+		}
+	}
 	outData := js.Global().Get("Object").New()
 	jsonBag := js.Global().Get("Object").New()
 	hasJSON := false
@@ -351,6 +366,28 @@ func successPageResult(data map[string]any) js.Value {
 			default:
 				outData.Set(key, item)
 			}
+		case "fonts":
+			if list, ok := item.([]any); ok {
+				for _, entry := range list {
+					if font, ok := entry.(map[string]any); ok {
+						if raw, ok := font["data"].([]byte); ok {
+							font["data"] = bytesToJS(raw)
+						}
+					}
+				}
+			}
+			outData.Set(key, item)
+		case "images":
+			if list, ok := item.([]any); ok {
+				for _, entry := range list {
+					if img, ok := entry.(map[string]any); ok {
+						if raw, ok := img["bytes"].([]byte); ok {
+							img["bytes"] = bytesToJS(raw)
+						}
+					}
+				}
+			}
+			outData.Set(key, item)
 		default:
 			outData.Set(key, item)
 		}
@@ -397,6 +434,7 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	var flagVal js.Value
 	var flagIsInt32 bool
 	var flagUseAtomics bool
+	var forceYield bool
 	var fnVal js.Value
 	bindFlag := func(candidate js.Value) bool {
 		if isNilValue(candidate) || candidate.Type() != js.TypeObject {
@@ -436,6 +474,9 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	if checkpoint.Type() == js.TypeFunction {
 		fnVal = checkpoint
 	} else if checkpoint.Type() == js.TypeObject {
+		if fy := checkpoint.Get("forceYield"); !isNilValue(fy) && fy.Type() == js.TypeBoolean {
+			forceYield = fy.Bool()
+		}
 		if !bindFlag(checkpoint) {
 			bindFlag(checkpoint.Get("flag"))
 			if candidate := checkpoint.Get("yield"); !isNilValue(candidate) && candidate.Type() == js.TypeFunction {
@@ -472,7 +513,7 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 		}
 		return nil
 	}
-	if !hasFn {
+	if (flagUseAtomics && !forceYield) || !hasFn {
 		return checkFlag, nil
 	}
 	done := make(chan error, 1)
@@ -675,8 +716,8 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 	name := args[1].String()
 	checkpoint := args[2]
 	callArgs := append([]js.Value(nil), args[3:]...)
-	if name == "ofdgoRenderPage" && len(callArgs) > 11 {
-		callArgs = callArgs[:11]
+	if name == "ofdgoRenderPage" && len(callArgs) > 12 {
+		callArgs = callArgs[:12]
 	}
 	if name == "ofdgoSaveSnapshot" {
 		snapshot, runtime, lifeCtx, snapErr := slot.takeSaveSnapshot()

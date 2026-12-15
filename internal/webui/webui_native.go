@@ -46,6 +46,14 @@ const (
 	platformTypeFunction
 )
 
+// 原生端文档会话各类缓存内存预算上限
+const (
+	sessionTextCacheBytes    = 32 << 20
+	sessionSVGFontCacheBytes = 32 << 20
+	sessionPageCacheBytes    = 64 << 20
+	editorObjectCacheBytes   = 48 << 20
+)
+
 // 主画布与预览渲染的默认调度优先级及资源配额
 const (
 	renderPriorityMain    = 2
@@ -284,8 +292,8 @@ func nativeReadOnly(name string) bool {
 		"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 		"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 		"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
-		"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMemoryStats", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-		"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+		"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMemoryStats", "ofdgoObjectDetail", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+		"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
 		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 		"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 		"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
@@ -375,7 +383,7 @@ func closeDetachedSource(pending *pendingSource) {
 		return
 	}
 	pending.markClosed()
-	pending.mu.Lock()
+	pending.lockUninterruptible()
 	if pending.operation != nil && pending.operation.cancel != nil {
 		pending.operation.cancel()
 		pending.operation = nil
@@ -388,7 +396,7 @@ func closeDetachedSource(pending *pendingSource) {
 		_ = pending.input.Close()
 		pending.input = nil
 	}
-	pending.mu.Unlock()
+	pending.unlock()
 }
 
 // nativeEncodeValue 按direct开关返回PureJSON直通值或兼容展开结构
@@ -1228,6 +1236,24 @@ func successPageResult(data map[string]any) platformValue {
 			data[key] = platformValueOf(raw)
 		}
 	}
+	if images, ok := data["images"].([]any); ok {
+		for _, item := range images {
+			if img, ok := item.(map[string]any); ok {
+				if raw, ok := img["bytes"].([]byte); ok {
+					img["bytes"] = platformValueOf(raw)
+				}
+			}
+		}
+	}
+	if fonts, ok := data["fonts"].([]any); ok {
+		for _, item := range fonts {
+			if font, ok := item.(map[string]any); ok {
+				if raw, ok := font["data"].([]byte); ok {
+					font["data"] = platformValueOf(raw)
+				}
+			}
+		}
+	}
 	return successResult(data)
 }
 
@@ -1569,6 +1595,9 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 	if name == "ofdgoPageText" {
 		return e.runConcurrentPageText(ctx, args, emit, direct)
 	}
+	if name == "ofdgoPageObjects" || name == "ofdgoObjectDetail" {
+		return e.runConcurrentEditorQuery(ctx, name, args, direct)
+	}
 	if name == "ofdgoDocumentInfo" {
 		return e.runDocumentInfo(ctx, args, direct)
 	}
@@ -1643,7 +1672,7 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 				return nativeFailure(lockErr)
 			}
 			if lockedSource != nil {
-				defer lockedSource.mu.Unlock()
+				defer lockedSource.unlock()
 			}
 		}
 	}
@@ -1654,7 +1683,24 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 		return nativeFailure(err)
 	}
 	mutating = true
-	e.clearRenderIdle()
+	prevSession := e.currentSession
+	e.keepRenderIdle = name == "ofdgoEditDocument" || name == "ofdgoSetEditing"
+	defer func() {
+		keep := e.keepRenderIdle && e.currentSession != nil && e.currentSession == prevSession
+		e.keepRenderIdle = false
+		if !keep {
+			e.clearRenderIdle()
+			return
+		}
+		e.renderMu.Lock()
+		for _, worker := range e.renderIdle {
+			if worker != nil && worker.source == e.currentSession {
+				worker.editing = e.currentSession.editing
+				worker.editor = e.currentSession.editor
+			}
+		}
+		e.renderMu.Unlock()
+	}()
 	e.imageURLPrefix = e.ImageURLPrefix
 	e.knownResource = e.KnownResource
 	e.readOnlyResources = e.ReadOnlyResources
@@ -2163,6 +2209,10 @@ func (e *NativeEngine) prepareWorker(ctx context.Context, source, reused *sessio
 			reused.openTemplates = nil
 			reused.sourceSyncGen.Store(syncGen)
 		}
+		reused.editing = source.editing
+		reused.editor = source.editor
+		reused.fontFS = source.fontFS
+		reused.sourceFontFS = source.sourceFontFS
 		reused.revision = source.revision
 		reused.renderEpoch = source.renderEpoch
 		reused.imageURLPrefix = e.ImageURLPrefix
@@ -2248,26 +2298,28 @@ func (e *NativeEngine) acquireSourceGate(ctx context.Context, locked bool) (*pen
 			<-e.gate
 			locked = false
 		}
-		pending.mu.Lock()
+		if err := pending.lock(ctx); err != nil {
+			return nil, false, err
+		}
 		select {
 		case e.gate <- struct{}{}:
 			locked = true
 		case <-ctx.Done():
-			pending.mu.Unlock()
+			pending.unlock()
 			return nil, false, ctx.Err()
 		}
 		if err := ctx.Err(); err != nil {
-			pending.mu.Unlock()
+			pending.unlock()
 			return nil, locked, err
 		}
 		if e.closedFlag.Load() {
-			pending.mu.Unlock()
+			pending.unlock()
 			return nil, locked, fmt.Errorf("native engine is closed")
 		}
 		if e.source == pending && !pending.closed.Load() {
 			return pending, locked, nil
 		}
-		pending.mu.Unlock()
+		pending.unlock()
 	}
 }
 
@@ -2346,8 +2398,10 @@ func (e *NativeEngine) resetSourceNative(ctx context.Context, pending *pendingSo
 func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending *pendingSource) (map[string]any, bool, error) {
 	pending.beginForeground()
 	defer pending.endForeground()
-	pending.mu.Lock()
-	defer pending.mu.Unlock()
+	if err := pending.lock(ctx); err != nil {
+		return nil, false, err
+	}
+	defer pending.unlock()
 	if pending.finished.Load() {
 		return nil, true, nil
 	}
@@ -2451,7 +2505,88 @@ func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending
 	return out, false, nil
 }
 
-// prepareSourcePageNative 在引擎门控外并行转换目标页及双页配对页，并基于COW原子快照免排空读者增量同步
+// prepareSourcePairSingleflight 以页对(pageIndex/2)合并同页对并发转换与批量同步请求，支持单请求取消瞬间退出
+// 入参: ctx 取消Context, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调
+// 返回: error 转换、同步或取消错误
+func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pending *pendingSource, target *session, pageIndex int, emit func(any)) error {
+	if pageIndex < 0 {
+		return fmt.Errorf("page index %d out of range", pageIndex)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pending.finished.Load() {
+		return nil
+	}
+	if pending.closed.Load() {
+		return context.Canceled
+	}
+	pairKey := pageIndex / 2
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if pending.finished.Load() {
+			return nil
+		}
+		if pending.closed.Load() {
+			return context.Canceled
+		}
+		pending.pairMu.Lock()
+		if pending.pairs == nil {
+			pending.pairs = make(map[int]*sourcePairFlight)
+		}
+		flight := pending.pairs[pairKey]
+		started := false
+		if flight == nil {
+			flightCtx, flightCancel := context.WithCancel(context.Background())
+			flight = &sourcePairFlight{done: make(chan struct{}), cancel: flightCancel}
+			flight.waiters.Store(1)
+			pending.pairs[pairKey] = flight
+			started = true
+			go func(f *sourcePairFlight, fCtx context.Context, pIndex int) {
+				err := e.prepareSourcePageNative(fCtx, pending, target, pIndex, emit)
+				f.err = err
+				pending.pairMu.Lock()
+				if pending.pairs[pairKey] == f {
+					delete(pending.pairs, pairKey)
+				}
+				pending.pairMu.Unlock()
+				f.cancel()
+				close(f.done)
+			}(flight, flightCtx, pageIndex)
+		} else {
+			flight.waiters.Add(1)
+		}
+		pending.pairMu.Unlock()
+		select {
+		case <-flight.done:
+			flight.waiters.Add(-1)
+			if flight.err != nil {
+				if !started && ctx.Err() == nil && errors.Is(flight.err, context.Canceled) && !pending.closed.Load() {
+					continue
+				}
+				return flight.err
+			}
+			if pending.finished.Load() {
+				return nil
+			}
+			e.stateMu.RLock()
+			synced := e.source != pending || e.currentSession == nil || pending.importer == nil || pending.importer.PageSynced(e.currentSession.Reader, pageIndex)
+			e.stateMu.RUnlock()
+			if synced {
+				return nil
+			}
+		case <-ctx.Done():
+			if flight.waiters.Add(-1) == 0 {
+				flight.cancel()
+			}
+			return ctx.Err()
+		}
+	}
+}
+
+// prepareSourcePageNative 在引擎门控外并行转换目标页及双页配对页，并单次调用SyncReaderPages原子批量同步
 // 入参: ctx 取消Context, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调
 // 返回: error 转换、同步或取消错误
 func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pendingSource, target *session, pageIndex int, emit func(any)) error {
@@ -2460,8 +2595,10 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 	}
 	pending.beginForeground()
 	defer pending.endForeground()
-	pending.mu.Lock()
-	defer pending.mu.Unlock()
+	if err := pending.lock(ctx); err != nil {
+		return err
+	}
+	defer pending.unlock()
 	if pending.finished.Load() {
 		return nil
 	}
@@ -2502,20 +2639,27 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 	if pageIndex < 0 || pageIndex >= totalPages {
 		return fmt.Errorf("page index %d out of range", pageIndex)
 	}
-	if !pending.importer.Ready(pageIndex) {
-		mate := -1
-		if totalPages > 1 {
-			if pageIndex%2 == 1 {
-				mate = pageIndex - 1
-			} else if pageIndex+1 < totalPages {
-				mate = pageIndex + 1
-			}
+	mate := -1
+	if totalPages > 1 {
+		if pageIndex%2 == 1 {
+			mate = pageIndex - 1
+		} else if pageIndex+1 < totalPages {
+			mate = pageIndex + 1
 		}
+	}
+	needConvert := make([]int, 0, 2)
+	if !pending.importer.Ready(pageIndex) {
+		needConvert = append(needConvert, pageIndex)
+	}
+	if mate >= 0 && !pending.importer.Ready(mate) {
+		needConvert = append(needConvert, mate)
+	}
+	if len(needConvert) > 0 {
 		var err error
-		if mate >= 0 && !pending.importer.Ready(mate) {
-			err = pending.importer.ConvertPages(ctx, []int{pageIndex, mate})
+		if len(needConvert) == 1 {
+			err = pending.importer.ConvertPage(ctx, needConvert[0])
 		} else {
-			err = pending.importer.ConvertPage(ctx, pageIndex)
+			err = pending.importer.ConvertPages(ctx, needConvert)
 		}
 		if err != nil {
 			if pending.importer.NeedsReset() {
@@ -2526,10 +2670,13 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 	}
 	batch := make([]int, 0, 6)
 	batch = append(batch, pageIndex)
+	if mate >= 0 && pending.importer.Ready(mate) {
+		batch = append(batch, mate)
+	}
 	winStart := max(0, pageIndex-2)
 	winEnd := min(totalPages-1, pageIndex+3)
 	for p := winStart; p <= winEnd; p++ {
-		if p != pageIndex && pending.importer.Ready(p) {
+		if p != pageIndex && p != mate && pending.importer.Ready(p) {
 			batch = append(batch, p)
 		}
 	}
@@ -2563,34 +2710,24 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 	prevOutlines := len(target.doc.Outlines.OutlineElem)
 	prevActions := len(target.doc.Actions)
 	prevTemplates := len(target.doc.CommonData.TemplatePage)
-	syncedAny := false
-	for _, p := range needSync {
-		if pending.importer.PageSynced(target.Reader, p) {
-			continue
+	if err := pending.importer.SyncReaderPages(syncCtx, target.Reader, needSync); err != nil {
+		if pending.importer.NeedsReset() {
+			pending.retry.Store(true)
 		}
-		if err := pending.importer.SyncReader(syncCtx, target.Reader, p); err != nil {
-			if pending.importer.NeedsReset() {
-				pending.retry.Store(true)
-			}
-			if p == pageIndex {
-				e.forkMu.Unlock()
-				return err
-			}
-			continue
-		}
-		target.invalidatePageCache(p)
-		syncedAny = true
+		e.forkMu.Unlock()
+		return err
 	}
-	if syncedAny {
-		target.Renderer.RebindReaderIncremental(target.Reader)
-		target.clearBackendRenderers()
-		pending.page = pageIndex
-		if nextDoc, docErr := target.Reader.DocStructureContext(syncCtx); docErr == nil && nextDoc != nil {
-			if syncSourceMetaChanged(nextDoc, prevAnnots, prevAttach, prevTags, prevOutlines, prevActions, prevTemplates) {
-				target.doc = nextDoc
-				pending.syncGen++
-				target.sourceSyncGen.Store(pending.syncGen)
-			}
+	for _, p := range needSync {
+		target.invalidatePageCache(p)
+	}
+	target.Renderer.RebindReaderIncremental(target.Reader)
+	target.clearBackendRenderers()
+	pending.page = pageIndex
+	if nextDoc, docErr := target.Reader.DocStructureContext(syncCtx); docErr == nil && nextDoc != nil {
+		if syncSourceMetaChanged(nextDoc, prevAnnots, prevAttach, prevTags, prevOutlines, prevActions, prevTemplates) {
+			target.doc = nextDoc
+			pending.syncGen++
+			target.sourceSyncGen.Store(pending.syncGen)
 		}
 	}
 	e.forkMu.Unlock()
@@ -2678,7 +2815,61 @@ func (e *NativeEngine) estimateRenderQuota(args []any, preview bool) int64 {
 	return max(int64(renderQuotaRasterMin), min(int64(renderQuotaRasterMax), estimated))
 }
 
-// runConcurrentRender 在并行渲染池中无全局写门控阻塞地渲染普通或渐进外部文档页面
+// ensurePageSyncedBeforeSlot 在不占用渲染或文字槽位的前提下完成渐进导入页对转换同步及懒编辑页物化
+// 入参: ctx 取消Context, pageIndex 零基页面索引, emit 进度回调
+// 返回: error 转换、同步或取消错误
+func (e *NativeEngine) ensurePageSyncedBeforeSlot(ctx context.Context, pageIndex int, emit func(any)) error {
+	for {
+		if err := e.acquireStateRLock(ctx); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			e.stateMu.RUnlock()
+			return err
+		}
+		if e.closedFlag.Load() {
+			e.stateMu.RUnlock()
+			return fmt.Errorf("native engine is closed")
+		}
+		if e.currentSession == nil {
+			e.stateMu.RUnlock()
+			return fmt.Errorf("ofd document is not opened")
+		}
+		if e.source != nil {
+			if pageIndex < 0 || pageIndex >= e.source.importer.PageCount() {
+				e.stateMu.RUnlock()
+				return fmt.Errorf("page index %d out of range", pageIndex)
+			}
+			if e.source.retry.Load() || !e.source.importer.PageSynced(e.currentSession.Reader, pageIndex) {
+				pending := e.source
+				targetSession := e.currentSession
+				e.stateMu.RUnlock()
+				if err := e.prepareSourcePairSingleflight(ctx, pending, targetSession, pageIndex, emit); err != nil {
+					return err
+				}
+				continue
+			}
+		} else if e.currentEditor != nil && e.currentEditor.HasPendingSource() {
+			sess := e.currentSession
+			editor := e.currentEditor
+			sess.editorSyncedMu.Lock()
+			synced := sess.editorSyncedPages != nil && sess.editorSyncedPages[pageIndex]
+			sess.editorSyncedMu.Unlock()
+			e.stateMu.RUnlock()
+			if !synced {
+				op := &businessEngine{currentSession: sess, currentEditor: editor, ctx: ctx, editorLock: &e.editorReadMu, forkLock: &e.forkMu}
+				if err := op.ensureEditorPreviewPage(ctx, pageIndex); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		e.stateMu.RUnlock()
+		return nil
+	}
+}
+
+// runConcurrentRender 在并行渲染池中无全局写门控阻塞地渲染普通或渐进外部文档页面，未同步页先合并转换再占槽
 // 入参: ctx 取消Context, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
 // 返回: map[string]any 渲染结果
 func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit func(any), direct bool) (result map[string]any) {
@@ -2687,27 +2878,51 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 			result = nativeFailure(fmt.Errorf("%v", failure))
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return nativeFailure(err)
+	}
 	priority, preview := renderPriority(args)
-	releaseSlot, err := e.renderSlots.acquire(ctx, priority)
-	if err != nil {
-		return nativeFailure(err)
-	}
-	defer releaseSlot()
-	quota := e.estimateRenderQuota(args, preview)
-	releaseBudget, err := e.renderBudget.acquire(ctx, priority, quota)
-	if err != nil {
-		return nativeFailure(err)
-	}
-	defer releaseBudget()
 	values := make([]platformValue, len(args))
 	for i, arg := range args {
 		values[i] = platformValueOf(arg)
+	}
+	if len(values) == 0 || values[0].Type() != platformTypeNumber {
+		return nativeFailure(fmt.Errorf("missing page index"))
+	}
+	pageIndex := values[0].Int()
+	if err := e.ensurePageSyncedBeforeSlot(ctx, pageIndex, emit); err != nil {
+		return nativeFailure(err)
 	}
 	var current, reused *session
 	var editor *ofdgo.Editor
 	var syncGen uint64
 	var renderID uint64
+	var releaseSlot func()
+	var releaseBudget func()
+	defer func() {
+		if releaseBudget != nil {
+			releaseBudget()
+		}
+		if releaseSlot != nil {
+			releaseSlot()
+		}
+	}()
 	for {
+		if releaseSlot == nil {
+			var err error
+			releaseSlot, err = e.renderSlots.acquire(ctx, priority)
+			if err != nil {
+				return nativeFailure(err)
+			}
+		}
+		if releaseBudget == nil {
+			quota := e.estimateRenderQuota(args, preview)
+			var err error
+			releaseBudget, err = e.renderBudget.acquire(ctx, priority, quota)
+			if err != nil {
+				return nativeFailure(err)
+			}
+		}
 		if err := e.acquireStateRLock(ctx); err != nil {
 			return nativeFailure(err)
 		}
@@ -2724,11 +2939,6 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 			return nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
 		if e.source != nil {
-			if len(values) == 0 || values[0].Type() != platformTypeNumber {
-				e.stateMu.RUnlock()
-				return nativeFailure(fmt.Errorf("missing page index"))
-			}
-			pageIndex := values[0].Int()
 			if pageIndex < 0 || pageIndex >= e.source.importer.PageCount() {
 				e.stateMu.RUnlock()
 				return nativeFailure(fmt.Errorf("page index %d out of range", pageIndex))
@@ -2737,7 +2947,29 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 				pending := e.source
 				targetSession := e.currentSession
 				e.stateMu.RUnlock()
-				if err := e.prepareSourcePageNative(ctx, pending, targetSession, pageIndex, emit); err != nil {
+				releaseBudget()
+				releaseBudget = nil
+				releaseSlot()
+				releaseSlot = nil
+				if err := e.prepareSourcePairSingleflight(ctx, pending, targetSession, pageIndex, emit); err != nil {
+					return nativeFailure(err)
+				}
+				continue
+			}
+		} else if e.currentEditor != nil && e.currentEditor.HasPendingSource() {
+			sess := e.currentSession
+			ed := e.currentEditor
+			sess.editorSyncedMu.Lock()
+			synced := sess.editorSyncedPages != nil && sess.editorSyncedPages[pageIndex]
+			sess.editorSyncedMu.Unlock()
+			if !synced {
+				e.stateMu.RUnlock()
+				releaseBudget()
+				releaseBudget = nil
+				releaseSlot()
+				releaseSlot = nil
+				op := &businessEngine{currentSession: sess, currentEditor: ed, ctx: ctx, editorLock: &e.editorReadMu, forkLock: &e.forkMu}
+				if err := op.ensureEditorPreviewPage(ctx, pageIndex); err != nil {
 					return nativeFailure(err)
 				}
 				continue
@@ -2773,17 +3005,15 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 	tileWorkers := max(1, procs/active)
 	encodeWorkers := max(1, min(4, procs/active))
 	renderCtx := ofdgo.WithRenderWorkerQuota(workerCtx, tileWorkers, encodeWorkers)
+	var err error
 	worker, err = e.prepareWorker(renderCtx, current, reused, syncGen)
 	if err != nil {
 		return nativeFailure(err)
 	}
 	baseBackends := worker.Renderer.Backends()
-	if len(values) > 0 && editor != nil && current.editing {
-		if len(values) > 10 {
-			values[10] = platformValueOf(false)
-		}
+	if editor != nil && current.editing {
 		prepOp := &businessEngine{currentSession: worker, currentEditor: editor, ctx: renderCtx}
-		if pageErr := e.prepareRender(prepOp, values[0].Int()); pageErr != nil {
+		if pageErr := e.prepareRender(prepOp, pageIndex); pageErr != nil {
 			return nativeFailure(pageErr)
 		}
 	}
@@ -2827,12 +3057,24 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 			}
 		}
 	}
-	if editor != nil && current.editing && !(len(values) > 6 && values[6].Type() == platformTypeBoolean && values[6].Bool()) {
-		objects, textErr := e.renderObjects(operation, editor, values[0].Int())
-		if textErr != nil {
-			return nativeFailure(textErr)
+	if editor != nil && current.editing && !preview {
+		skipText := len(values) > 10 && values[10].Type() == platformTypeBoolean && values[10].Bool()
+		switch parseRenderObjectsMode(values, skipText) {
+		case "none":
+			page["objectsDeferred"] = true
+		case "lite":
+			objects, objErr := e.renderObjectsLite(operation, editor, pageIndex)
+			if objErr != nil {
+				return nativeFailure(objErr)
+			}
+			page["objects"] = objects
+		default:
+			objects, textErr := e.renderObjects(operation, editor, pageIndex)
+			if textErr != nil {
+				return nativeFailure(textErr)
+			}
+			page["objects"] = objects
 		}
-		page["objects"] = objects
 	}
 	if err := ctx.Err(); err != nil {
 		return nativeFailure(err)
@@ -2841,7 +3083,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 	return result
 }
 
-// runConcurrentPageText 在无全局写门控阻塞下并发提取单页文字与注解预览几何
+// runConcurrentPageText 在无全局写门控阻塞下并发提取单页文字与注解预览几何，未同步页先转换再占槽
 // 入参: ctx 取消Context, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
 // 返回: map[string]any 页面文字与注解结果
 func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, emit func(any), direct bool) (result map[string]any) {
@@ -2853,20 +3095,35 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 	if err := ctx.Err(); err != nil {
 		return nativeFailure(err)
 	}
-	select {
-	case e.pageTextSlots <- struct{}{}:
-	case <-ctx.Done():
-		return nativeFailure(ctx.Err())
-	}
-	defer func() { <-e.pageTextSlots }()
 	values := make([]platformValue, len(args))
 	for i, arg := range args {
 		values[i] = platformValueOf(arg)
 	}
+	if len(values) == 0 || values[0].Type() != platformTypeNumber {
+		return nativeFailure(fmt.Errorf("missing page index"))
+	}
+	pageIndex := values[0].Int()
+	if err := e.ensurePageSyncedBeforeSlot(ctx, pageIndex, emit); err != nil {
+		return nativeFailure(err)
+	}
 	var current, reused *session
 	var syncGen uint64
 	var taskID uint64
+	slotHeld := false
+	defer func() {
+		if slotHeld {
+			<-e.pageTextSlots
+		}
+	}()
 	for {
+		if !slotHeld {
+			select {
+			case e.pageTextSlots <- struct{}{}:
+				slotHeld = true
+			case <-ctx.Done():
+				return nativeFailure(ctx.Err())
+			}
+		}
 		if err := e.acquireStateRLock(ctx); err != nil {
 			return nativeFailure(err)
 		}
@@ -2882,12 +3139,7 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 			e.stateMu.RUnlock()
 			return nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
-		if len(values) == 0 || values[0].Type() != platformTypeNumber {
-			e.stateMu.RUnlock()
-			return nativeFailure(fmt.Errorf("missing page index"))
-		}
 		if e.source != nil {
-			pageIndex := values[0].Int()
 			if pageIndex < 0 || pageIndex >= e.source.importer.PageCount() {
 				e.stateMu.RUnlock()
 				return nativeFailure(fmt.Errorf("page index %d out of range", pageIndex))
@@ -2896,7 +3148,9 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 				pending := e.source
 				targetSession := e.currentSession
 				e.stateMu.RUnlock()
-				if err := e.prepareSourcePageNative(ctx, pending, targetSession, pageIndex, emit); err != nil {
+				<-e.pageTextSlots
+				slotHeld = false
+				if err := e.prepareSourcePairSingleflight(ctx, pending, targetSession, pageIndex, emit); err != nil {
 					return nativeFailure(err)
 				}
 				continue
@@ -2933,7 +3187,88 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 	return unwrapRenderPageResult(data, direct)
 }
 
-// runLoadSource 在不阻塞并行渲染池的前提下分片转换渐进外部文档并在全部完成后切换完整会话
+// runConcurrentEditorQuery 在不排空并行渲染池下并发只读执行ofdgoPageObjects与ofdgoObjectDetail查询
+// 入参: ctx 取消Context, name 操作名, args 调用参数, direct 是否启用零反射直通
+// 返回: map[string]any 查询结果
+func (e *NativeEngine) runConcurrentEditorQuery(ctx context.Context, name string, args []any, direct bool) (result map[string]any) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			result = nativeFailure(fmt.Errorf("%v", failure))
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nativeFailure(err)
+	}
+	values := make([]platformValue, len(args))
+	for i, arg := range args {
+		values[i] = platformValueOf(arg)
+	}
+	if len(values) > 0 && values[0].Type() == platformTypeNumber {
+		if err := e.ensurePageSyncedBeforeSlot(ctx, values[0].Int(), nil); err != nil {
+			return nativeFailure(err)
+		}
+	}
+	if err := e.acquireStateRLock(ctx); err != nil {
+		return nativeFailure(err)
+	}
+	if err := ctx.Err(); err != nil {
+		e.stateMu.RUnlock()
+		return nativeFailure(err)
+	}
+	if e.closedFlag.Load() {
+		e.stateMu.RUnlock()
+		return nativeFailure(fmt.Errorf("native engine is closed"))
+	}
+	if e.currentSession == nil {
+		e.stateMu.RUnlock()
+		return nativeFailure(fmt.Errorf("ofd document is not opened"))
+	}
+	if e.currentEditor == nil {
+		e.stateMu.RUnlock()
+		return nativeFailure(fmt.Errorf("no document is being edited"))
+	}
+	current := e.currentSession
+	editor := e.currentEditor
+	syncGen := current.sourceSyncGen.Load()
+	reused := e.popIdleWorker(current)
+	taskID := e.beginReadTask(ctx)
+	e.stateMu.RUnlock()
+	var worker *session
+	retain := false
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	defer func() {
+		workerCancel()
+		e.endReadTask(taskID, current, worker, retain)
+	}()
+	var err error
+	worker, err = e.prepareWorker(workerCtx, current, reused, syncGen)
+	if err != nil {
+		return nativeFailure(err)
+	}
+	operation := &businessEngine{
+		currentSession: worker,
+		currentEditor:  editor,
+		ctx:            workerCtx,
+		editorLock:     &e.editorReadMu,
+		forkLock:       &e.forkMu,
+	}
+	var data any
+	if name == "ofdgoPageObjects" {
+		data, err = operation.safeCall(operation.pageObjects, values)
+	} else {
+		data, err = operation.safeCall(operation.objectDetail, values)
+	}
+	if err != nil {
+		return nativeFailure(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nativeFailure(err)
+	}
+	retain = true
+	return nativeWrapResult(data, direct)
+}
+
+// runLoadSource 在不阻塞并行渲染池的前提下可抢占推进渐进导入或编辑态懒加载并在完成后平滑切换完整会话
 // 入参: ctx 取消Context, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 加载状态与文档摘要
 func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct bool) (result map[string]any) {
@@ -2958,8 +3293,62 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		return nativeFailure(fmt.Errorf("ofd document is not opened"))
 	}
 	pending := e.source
+	editorHasPending := pending == nil && e.currentEditor != nil && e.currentEditor.HasPendingSource()
+	e.stateMu.RUnlock()
+	if editorHasPending {
+		if e.activeRenders.Load() > 0 {
+			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+		}
+		select {
+		case e.gate <- struct{}{}:
+		case <-ctx.Done():
+			return nativeFailure(ctx.Err())
+		}
+		defer func() { <-e.gate }()
+		if e.closedFlag.Load() || e.currentSession == nil {
+			return nativeFailure(fmt.Errorf("ofd document is not opened"))
+		}
+		if e.currentEditor != nil && e.currentEditor.HasPendingSource() {
+			deadline := time.Now().Add(24 * time.Millisecond)
+			for e.currentEditor.HasPendingSource() {
+				if e.activeRenders.Load() > 0 {
+					return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+				}
+				var done bool
+				var stepErr error
+				e.editorReadMu.Lock()
+				done, stepErr = e.currentEditor.StepPendingSource(ctx)
+				e.editorReadMu.Unlock()
+				if stepErr != nil {
+					return nativeFailure(stepErr)
+				}
+				if done || !e.currentEditor.HasPendingSource() {
+					break
+				}
+				if time.Now().After(deadline) {
+					return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+				}
+			}
+			if e.currentEditor.HasPendingSource() {
+				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+			}
+			if err := e.enterMutation(ctx, false); err != nil {
+				return nativeFailure(err)
+			}
+			syncErr := e.syncCompletedEditorSource(ctx)
+			e.syncSessionState()
+			e.leaveMutation()
+			if syncErr != nil {
+				return nativeFailure(syncErr)
+			}
+		}
+		summary, warnings, sumErr := e.summaryWithContext(ctx)
+		if sumErr != nil {
+			return nativeFailure(sumErr)
+		}
+		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativeEncodeValue(summary, direct), "warnings": warnings}}
+	}
 	if pending == nil {
-		e.stateMu.RUnlock()
 		select {
 		case e.gate <- struct{}{}:
 		case <-ctx.Done():
@@ -2975,17 +3364,18 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		}
 		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativeEncodeValue(summary, direct), "warnings": warnings}}
 	}
-	e.stateMu.RUnlock()
 	if pending.foregroundWaiters.Load() > 0 {
 		if err := pending.waitForeground(ctx); err != nil {
 			return nativeFailure(err)
 		}
 	}
-	pending.mu.Lock()
+	if err := pending.lock(ctx); err != nil {
+		return nativeFailure(err)
+	}
 	sourceLocked := true
 	defer func() {
 		if sourceLocked {
-			pending.mu.Unlock()
+			pending.unlock()
 		}
 	}()
 	if pending.finished.Load() {
@@ -3011,28 +3401,22 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		return nativeFailure(err)
 	}
 	stopTrack := e.trackActiveContext(ctx)
-	e.ctxMu.Lock()
-	e.sourceCtx = ctx
-	e.ctxMu.Unlock()
-	defer func() {
+	defer stopTrack()
+	call := &nativeCall{engine: e, ctx: ctx, emit: emit}
+	if pending.retry.Load() {
+		e.ctxMu.Lock()
+		e.sourceCtx = ctx
+		e.ctxMu.Unlock()
+		pending.progress = platformValueOf(call.progress("conversion", "", true))
+		pending.font = platformValueOf(nativeCallback(call.font))
+		cancelReset := e.bindSourceContext(pending, ctx)
+		next, err := e.resetSourceNative(ctx, pending)
+		cancelReset()
 		e.ctxMu.Lock()
 		if e.sourceCtx == ctx {
 			e.sourceCtx = nil
 		}
 		e.ctxMu.Unlock()
-		stopTrack()
-	}()
-	call := &nativeCall{engine: e, ctx: ctx, emit: emit}
-	pending.progress = platformValueOf(call.progress("conversion", "", true))
-	pending.font = platformValueOf(nativeCallback(call.font))
-	cancelSource := e.bindSourceContext(pending, ctx)
-	defer func() {
-		if cancelSource != nil {
-			cancelSource()
-		}
-	}()
-	if pending.retry.Load() {
-		next, err := e.resetSourceNative(ctx, pending)
 		if err != nil {
 			return nativeFailure(err)
 		}
@@ -3040,25 +3424,50 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 		}
 	}
-	batchSize := min(4, max(2, e.renderParallelism()/2))
+	baseBatch := min(4, max(2, e.renderParallelism()/2))
 	deadline := time.Now().Add(32 * time.Millisecond)
+	preempted := false
+	runPreemptible := func(step func(context.Context) error) (bool, error) {
+		bgCtx, bgCancel := context.WithCancel(ctx)
+		bgSeq := pending.registerBgCancel(bgCancel)
+		e.ctxMu.Lock()
+		e.sourceCtx = bgCtx
+		e.ctxMu.Unlock()
+		pending.progress = platformValueOf(call.progress("conversion", "", true))
+		pending.font = platformValueOf(nativeCallback(call.font))
+		cancelSource := e.bindSourceContext(pending, bgCtx)
+		err := step(bgCtx)
+		cancelSource()
+		pending.clearBgCancel(bgSeq)
+		e.ctxMu.Lock()
+		if e.sourceCtx == bgCtx {
+			e.sourceCtx = nil
+		}
+		e.ctxMu.Unlock()
+		bgCanceled := bgCtx.Err() != nil
+		bgCancel()
+		if err != nil {
+			if pending.importer.NeedsReset() {
+				pending.retry.Store(true)
+			}
+			if ctx.Err() == nil && (bgCanceled || errors.Is(err, context.Canceled)) && (pending.foregroundWaiters.Load() > 0 || pending.closed.Load()) {
+				return true, nil
+			}
+			return false, err
+		}
+		return false, nil
+	}
 	for {
 		if pending.foregroundWaiters.Load() > 0 {
-			if cancelSource != nil {
-				cancelSource()
-				cancelSource = nil
-			}
-			e.ctxMu.Lock()
-			if e.sourceCtx == ctx {
-				e.sourceCtx = nil
-			}
-			e.ctxMu.Unlock()
-			pending.mu.Unlock()
+			preempted = true
+			pending.unlock()
 			sourceLocked = false
 			if err := pending.waitForeground(ctx); err != nil {
 				return nativeFailure(err)
 			}
-			pending.mu.Lock()
+			if err := pending.lock(ctx); err != nil {
+				return nativeFailure(err)
+			}
 			sourceLocked = true
 			if pending.finished.Load() {
 				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
@@ -3072,21 +3481,25 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 			if pending.retry.Load() || time.Now().After(deadline) {
 				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 			}
-			e.ctxMu.Lock()
-			e.sourceCtx = ctx
-			e.ctxMu.Unlock()
-			pending.progress = platformValueOf(call.progress("conversion", "", true))
-			pending.font = platformValueOf(nativeCallback(call.font))
-			cancelSource = e.bindSourceContext(pending, ctx)
 			continue
 		}
-		batch := nextPendingPages(pending, batchSize)
+		batchLimit := baseBatch
+		if preempted || e.activeRenders.Load() > 0 {
+			batchLimit = 1
+		}
+		batch := nextPendingPages(pending, batchLimit)
 		if len(batch) > 0 {
-			if err := pending.importer.ConvertPages(ctx, batch); err != nil {
-				if pending.importer.NeedsReset() {
-					pending.retry.Store(true)
-				}
+			wasPreempted, err := runPreemptible(func(bgCtx context.Context) error {
+				return pending.importer.ConvertPages(bgCtx, batch)
+			})
+			if err != nil {
 				return nativeFailure(err)
+			}
+			if wasPreempted {
+				if pending.closed.Load() && !pending.finished.Load() {
+					return nativeFailure(context.Canceled)
+				}
+				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 			}
 			if time.Now().After(deadline) {
 				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
@@ -3094,31 +3507,60 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 			continue
 		}
 		if !pending.navLoaded.Load() {
-			if err := pending.importer.EnsureNavigation(ctx); err != nil {
-				if pending.importer.NeedsReset() {
-					pending.retry.Store(true)
-				}
+			wasPreempted, err := runPreemptible(func(bgCtx context.Context) error {
+				return pending.importer.EnsureNavigation(bgCtx)
+			})
+			if err != nil {
 				return nativeFailure(err)
+			}
+			if wasPreempted {
+				if pending.closed.Load() && !pending.finished.Load() {
+					return nativeFailure(context.Canceled)
+				}
+				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 			}
 			if time.Now().After(deadline) {
 				return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 			}
 		}
-		done, err := pending.importer.Step(ctx)
+		var stepDone bool
+		wasPreempted, err := runPreemptible(func(bgCtx context.Context) error {
+			var stepErr error
+			stepDone, stepErr = pending.importer.Step(bgCtx)
+			return stepErr
+		})
 		if err != nil {
-			if pending.importer.NeedsReset() {
-				pending.retry.Store(true)
-			}
 			return nativeFailure(err)
 		}
-		if done {
+		if wasPreempted {
+			if pending.closed.Load() && !pending.finished.Load() {
+				return nativeFailure(context.Canceled)
+			}
+			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+		}
+		if stepDone {
 			break
 		}
 		if time.Now().After(deadline) {
 			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 		}
 	}
+	if e.activeRenders.Load() > 0 || pending.foregroundWaiters.Load() > 0 {
+		return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+	}
+	e.ctxMu.Lock()
+	e.sourceCtx = ctx
+	e.ctxMu.Unlock()
+	pending.progress = platformValueOf(call.progress("conversion", "", true))
+	pending.font = platformValueOf(nativeCallback(call.font))
+	cancelFinish := e.bindSourceContext(pending, ctx)
 	editor, encodedWarnings, err := finishPendingImport(ctx, pending.importer)
+	cancelFinish()
+	e.ctxMu.Lock()
+	if e.sourceCtx == ctx {
+		e.sourceCtx = nil
+	}
+	e.ctxMu.Unlock()
 	if err != nil {
 		if pending.importer.NeedsReset() {
 			pending.retry.Store(true)
@@ -3174,7 +3616,6 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 	}
 	readerOwned = false
 	e.currentSession.ctx = nil
-	e.currentSession.textCache.Clear()
 	e.retainSourceFonts(pending)
 	if e.currentSession.Reader.Encryption().Encrypted {
 		e.currentSession.ownedEditor = editor
@@ -4149,6 +4590,20 @@ func (e *NativeEngine) prepareRender(operation *businessEngine, index int) error
 		return err
 	}
 	return operation.syncEditorPageIDs(index, page)
+}
+
+// renderObjectsLite 读取编辑态轻量拾取热区，仅短持editorReadMu提取PageHitObjectsContext摘要
+// 入参: operation 只读任务, editor 当前编辑器快照, index 页面索引
+// 返回: []any 轻量图元信息, error 提取错误
+func (e *NativeEngine) renderObjectsLite(operation *businessEngine, editor *ofdgo.Editor, index int) ([]any, error) {
+	operation.currentEditor = editor
+	operation.editorLock = &e.editorReadMu
+	operation.forkLock = &e.forkMu
+	defer func() {
+		operation.editorLock = nil
+		operation.forkLock = nil
+	}()
+	return operation.editorObjectsLite(index)
 }
 
 // renderObjects 读取编辑图元信息，将耗时文本与几何计算移出全局锁，仅短持editorReadMu访问编辑器元数据

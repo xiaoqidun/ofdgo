@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -95,6 +96,7 @@ type editorSource struct {
 	fromNew             bool
 	pages               map[string]*editorSourcePage
 	origins             map[string]*editorObjectOrigin
+	objectPage          map[string]string
 	idsReady            bool
 	pageResLoaded       bool
 	pageResList         []*parsedRes
@@ -518,6 +520,246 @@ func scanFastOFDXMLMaxID(data []byte) (uint64, bool) {
 	return 0, false
 }
 
+// editorObjectReferenceBytes 零分配判断XML属性本地名是否为对象引用属性
+// 入参: local 属性本地名字节
+// 返回: bool 是否为对象引用属性
+func editorObjectReferenceBytes(local []byte) bool {
+	switch string(local) {
+	case "Font", "ResourceID", "Substitution", "ImageMask", "Relative", "DrawParam", "ColorSpace", "Thumbnail", "TemplateID", "PageID", "PageRef", "RefId":
+		return true
+	}
+	return false
+}
+
+// normalizeFastResourceIDBytes 零分配去除空白与前导零并返回规范十进制标识切片，非纯数字返回false
+// 入参: data 原始属性值字节
+// 返回: []byte 规范十进制字节切片, bool 是否合法正整数标识
+func normalizeFastResourceIDBytes(data []byte) ([]byte, bool) {
+	start, end := 0, len(data)
+	for start < end && isFastXMLSpace(data[start]) {
+		start++
+	}
+	for end > start && isFastXMLSpace(data[end-1]) {
+		end--
+	}
+	if start >= end {
+		return nil, false
+	}
+	for i := start; i < end; i++ {
+		if data[i] < '0' || data[i] > '9' {
+			return nil, false
+		}
+	}
+	for start < end-1 && data[start] == '0' {
+		start++
+	}
+	return data[start:end], true
+}
+
+// scanFastOFDXMLDuplicateRefs 对标准UTF-8编码XML执行零分配字节快扫检查重复对象引用歧义，遇复杂语法回退标准解码器
+// 入参: data 完整XML字节, duplicates 归一化重复标识集合
+// 返回: string 命中的原始属性值, bool 是否命中歧义引用, bool 是否完成快速扫描
+func scanFastOFDXMLDuplicateRefs(data []byte, duplicates map[string]bool) (string, bool, bool) {
+	n := len(data)
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	for i < n && isFastXMLSpace(data[i]) {
+		i++
+	}
+	if i >= n || data[i] != '<' {
+		return "", false, false
+	}
+	if i+5 < n && data[i+1] == '?' && data[i+2] == 'x' && data[i+3] == 'm' && data[i+4] == 'l' && (isFastXMLSpace(data[i+5]) || data[i+5] == '?') {
+		end := bytes.Index(data[i+5:], []byte("?>"))
+		if end < 0 {
+			return "", false, false
+		}
+		if !parseFastXMLDeclEncoding(data[i+5 : i+5+end]) {
+			return "", false, false
+		}
+		i += 5 + end + 2
+		for i < n && isFastXMLSpace(data[i]) {
+			i++
+		}
+		if i >= n || data[i] != '<' {
+			return "", false, false
+		}
+	}
+	var stack [][]byte
+	for i < n {
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			break
+		}
+		i += rel
+		if i+1 >= n {
+			return "", false, false
+		}
+		next := data[i+1]
+		if next == '!' || next == '?' {
+			return "", false, false
+		}
+		if next == '/' {
+			i += 2
+			nameStart := i
+			for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' {
+				if data[i] == '<' || data[i] == '/' {
+					return "", false, false
+				}
+				i++
+			}
+			name := data[nameStart:i]
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || data[i] != '>' || len(stack) == 0 || !bytes.Equal(stack[len(stack)-1], name) {
+				return "", false, false
+			}
+			stack = stack[:len(stack)-1]
+			i++
+			if len(stack) == 0 {
+				for i < n && isFastXMLSpace(data[i]) {
+					i++
+				}
+				if i != n {
+					return "", false, false
+				}
+				return "", false, true
+			}
+			continue
+		}
+		i++
+		nameStart := i
+		for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' && data[i] != '/' {
+			ch := data[i]
+			if ch == '<' || ch == '=' || ch == '"' || ch == '\'' {
+				return "", false, false
+			}
+			i++
+		}
+		fullName := data[nameStart:i]
+		if len(fullName) == 0 {
+			return "", false, false
+		}
+		selfClosing := false
+		for {
+			hadSpace := false
+			for i < n && isFastXMLSpace(data[i]) {
+				hadSpace = true
+				i++
+			}
+			if i >= n {
+				return "", false, false
+			}
+			if data[i] == '>' {
+				i++
+				break
+			}
+			if data[i] == '/' {
+				if i+1 >= n || data[i+1] != '>' {
+					return "", false, false
+				}
+				selfClosing = true
+				i += 2
+				break
+			}
+			if !hadSpace {
+				return "", false, false
+			}
+			attrStart := i
+			for i < n && !isFastXMLSpace(data[i]) && data[i] != '=' {
+				ch := data[i]
+				if ch == '<' || ch == '>' || ch == '/' || ch == '"' || ch == '\'' {
+					return "", false, false
+				}
+				i++
+			}
+			attrName := data[attrStart:i]
+			if len(attrName) == 0 {
+				return "", false, false
+			}
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || data[i] != '=' {
+				return "", false, false
+			}
+			i++
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || (data[i] != '"' && data[i] != '\'') {
+				return "", false, false
+			}
+			quote := data[i]
+			i++
+			valEnd := bytes.IndexByte(data[i:], quote)
+			if valEnd < 0 {
+				return "", false, false
+			}
+			val := data[i : i+valEnd]
+			if bytes.IndexByte(val, '<') >= 0 {
+				return "", false, false
+			}
+			local := attrName
+			if colon := bytes.IndexByte(attrName, ':'); colon >= 0 {
+				local = attrName[colon+1:]
+			}
+			if editorObjectReferenceBytes(local) {
+				if bytes.IndexByte(val, '&') >= 0 {
+					return "", false, false
+				}
+				if norm, ok := normalizeFastResourceIDBytes(val); ok && duplicates[string(norm)] {
+					return string(val), true, true
+				}
+			}
+			i += valEnd + 1
+		}
+		if !selfClosing {
+			stack = append(stack, fullName)
+		} else if len(stack) == 0 {
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i != n {
+				return "", false, false
+			}
+			return "", false, true
+		}
+	}
+	return "", false, false
+}
+
+// pageContentHasInvalidOrDuplicateIDs 检查单遍解析出的页面内容是否存在缺失或重复的图层与对象标识
+// 入参: page 已解析页面内容
+// 返回: bool 是否需要回退XML解析执行对象标识修复
+func pageContentHasInvalidOrDuplicateIDs(page *PageContent) bool {
+	if page == nil {
+		return false
+	}
+	seen := make(map[string]bool)
+	for i := range page.Content.Layer {
+		layer := &page.Content.Layer[i]
+		lid := strings.TrimSpace(layer.ID)
+		if lid != "" {
+			if seen[lid] {
+				return true
+			}
+			seen[lid] = true
+		}
+		for _, obj := range layer.Objects {
+			id := strings.TrimSpace(editorObjectID(obj))
+			if id == "" || seen[id] {
+				return true
+			}
+			seen[id] = true
+		}
+	}
+	return false
+}
+
 // sourcePageUntouched 按写时复制切片头快速判断已加载页面是否保持初始未改状态
 // 入参: page 当前页面内容, source 原始页面记录
 // 返回: bool 是否完全未改动
@@ -747,7 +989,7 @@ func (r *Reader) Editor() (*Editor, error) {
 // 入参: ctx 取消上下文
 // 返回: *Editor 编辑器, error 初始化或取消错误
 func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
-	if r.pageReady != nil {
+	if r.currentPageReady() != nil {
 		return nil, ErrIncompleteDocument
 	}
 	_, err := r.docContext(ctx)
@@ -755,6 +997,15 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 		return nil, err
 	}
 	reader := cloneEditorReader(r)
+	if len(reader.currentMemPages()) != 0 {
+		if reader.files == nil {
+			reader.files = make(map[string][]byte, len(reader.currentMemPages()))
+		}
+		if err := reader.materializeMemPagesContext(ctx, reader.files); err != nil {
+			return nil, err
+		}
+		reader.memPages = nil
+	}
 	doc := reader.doc
 	maximum := doc.CommonData.MaxUnitID
 	info, err := reader.DocInfo()
@@ -1035,6 +1286,112 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 		}
 	}
 	return editorXMLMaxID(&editorProgressReader{Reader: stream, progress: progress, stage: "ids"})
+}
+
+// scanDuplicateRefs 检查单个XML条目是否引用了重复对象标识，优先零分配字节快扫并自动回退xml.Decoder
+// 入参: ctx 取消上下文, reader 来源阅读器, name 包内路径, duplicates 归一化重复标识集合
+// 返回: string 命中的引用值, bool 是否存在歧义引用, error 读取或取消错误
+func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Reader, name string, duplicates map[string]bool) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	fallbackScan := func(src io.Reader) (string, bool, error) {
+		decoder := xml.NewDecoder(src)
+		for {
+			if err := ctx.Err(); err != nil {
+				return "", false, err
+			}
+			token, readErr := decoder.Token()
+			if readErr != nil {
+				if readErr == io.EOF {
+					return "", false, nil
+				}
+				return "", false, readErr
+			}
+			if node, ok := token.(xml.StartElement); ok {
+				for _, attr := range node.Attr {
+					if editorObjectReference(attr.Name.Local) && duplicates[editorResourceID(attr.Value)] {
+						return attr.Value, true, nil
+					}
+				}
+			}
+		}
+	}
+	clean := cleanPackagePath(name)
+	if data, ok := reader.currentFiles()[clean]; ok {
+		if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
+			return val, found, nil
+		}
+		return fallbackScan(bytes.NewReader(data))
+	}
+	limit := reader.entryLimit()
+	if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+		if raw, openErr := zf.OpenRaw(); openErr == nil {
+			var src io.Reader = raw
+			if zf.Method == zip.Deflate {
+				if s.flate == nil {
+					s.flate = flate.NewReader(raw)
+				} else {
+					_ = s.flate.(flate.Resetter).Reset(raw, nil)
+				}
+				src = s.flate
+			}
+			if s.buf.Cap() > 1<<20 {
+				s.buf = bytes.Buffer{}
+			} else {
+				s.buf.Reset()
+			}
+			maxRead := int64(editorMaxIDFastLimit)
+			if limit > 0 && limit < maxRead {
+				maxRead = limit
+			}
+			n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
+			if copyErr == nil && n <= maxRead {
+				data := s.buf.Bytes()
+				if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
+					return val, found, nil
+				}
+				return fallbackScan(bytes.NewReader(data))
+			}
+			if limit > 0 && n > limit {
+				return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
+			}
+		}
+	}
+	input, err := reader.openFile(clean)
+	if err != nil {
+		return "", false, err
+	}
+	defer input.Close()
+	if src := reader.encryptedSource(); src != nil && src.has(clean) {
+		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+			if s.buf.Cap() > 1<<20 {
+				s.buf = bytes.Buffer{}
+			} else {
+				s.buf.Reset()
+			}
+			maxRead := int64(editorMaxIDFastLimit)
+			if limit > 0 && limit < maxRead {
+				maxRead = limit
+			}
+			n, copyErr := io.Copy(&s.buf, io.LimitReader(input, maxRead+1))
+			if copyErr != nil {
+				return "", false, copyErr
+			}
+			if n <= maxRead {
+				data := s.buf.Bytes()
+				if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
+					return val, found, nil
+				}
+				return fallbackScan(bytes.NewReader(data))
+			}
+			if limit > 0 && n > limit {
+				return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
+			}
+			return fallbackScan(io.MultiReader(bytes.NewReader(s.buf.Bytes()), input))
+		}
+	}
+	return fallbackScan(input)
 }
 
 // editError 将操作受限原因转为错误，保留可供调用方识别的缺字诊断
@@ -1416,44 +1773,113 @@ func (e *Editor) repairSourceObjectIDs(ctx context.Context, data []byte, root *e
 	return editorPatchXML(data, patches), true, nil
 }
 
-// checkDuplicateObjectReferences 检查编号引用的目标歧义
+// checkDuplicateObjectReferences 并行零分配字节快扫检查编号引用的目标歧义，复杂语法自动回退标准解码器
 // 入参: ctx 取消上下文, duplicates 重复编号
 // 返回: error 引用歧义或读取错误
 func (e *Editor) checkDuplicateObjectReferences(ctx context.Context, duplicates map[string]bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	reader := e.source.reader
-	for name := range reader.ensureFileNames() {
-		if !strings.EqualFold(path.Ext(name), ".xml") {
-			continue
+	normDups := make(map[string]bool, len(duplicates))
+	for raw := range duplicates {
+		if norm := editorResourceID(raw); norm != "" {
+			normDups[norm] = true
+		} else if raw != "" {
+			normDups[raw] = true
 		}
-		input, err := reader.openFile(name)
-		if err != nil {
-			return err
+	}
+	if len(normDups) == 0 {
+		return nil
+	}
+	fileNames := reader.ensureFileNames()
+	pending := make([]string, 0, len(fileNames))
+	for name := range fileNames {
+		if strings.EqualFold(path.Ext(name), ".xml") {
+			pending = append(pending, name)
 		}
-		decoder := xml.NewDecoder(input)
-		for {
-			if err := ctx.Err(); err != nil {
-				input.Close()
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if e.runtime != nil && e.runtime.options.Parallelism > 0 && e.runtime.options.Parallelism < workers {
+		workers = e.runtime.options.Parallelism
+	}
+	if workers <= 1 || len(pending) < 16 {
+		var scanner editorMaxIDScanner
+		defer scanner.close()
+		for _, name := range pending {
+			val, found, err := scanner.scanDuplicateRefs(ctx, reader, name, normDups)
+			if err != nil {
 				return err
 			}
-			token, readErr := decoder.Token()
-			if readErr != nil {
-				input.Close()
-				if readErr != io.EOF {
-					return readErr
-				}
-				break
+			if found {
+				return fmt.Errorf("ambiguous reference to duplicate object ID %q in %s", val, name)
 			}
-			if node, ok := token.(xml.StartElement); ok {
-				for _, attr := range node.Attr {
-					if editorObjectReference(attr.Name.Local) && duplicates[editorResourceID(attr.Value)] {
-						input.Close()
-						return fmt.Errorf("ambiguous reference to duplicate object ID %q in %s", attr.Value, name)
+		}
+		return nil
+	}
+	if workers > len(pending)/8 {
+		workers = max(2, len(pending)/8)
+	}
+	const chunkSize = 32
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var next atomic.Int64
+	var canceled atomic.Bool
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			var scanner editorMaxIDScanner
+			defer scanner.close()
+			for {
+				if canceled.Load() {
+					return
+				}
+				start := int(next.Add(chunkSize) - chunkSize)
+				if start >= len(pending) {
+					return
+				}
+				end := min(start+chunkSize, len(pending))
+				for idx := start; idx < end; idx++ {
+					if canceled.Load() {
+						return
+					}
+					name := pending[idx]
+					val, found, err := scanner.scanDuplicateRefs(runCtx, reader, name, normDups)
+					if err != nil {
+						if canceled.CompareAndSwap(false, true) {
+							cancel()
+							errCh <- err
+						}
+						return
+					}
+					if found {
+						if canceled.CompareAndSwap(false, true) {
+							cancel()
+							errCh <- fmt.Errorf("ambiguous reference to duplicate object ID %q in %s", val, name)
+						}
+						return
 					}
 				}
 			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // loadSourcePage 首次访问时解析原始页面，不加载图片或字体二进制数据
@@ -1463,7 +1889,7 @@ func (e *Editor) loadSourcePage(index int) error {
 	return e.loadSourcePageContext(context.Background(), index)
 }
 
-// loadSourcePageContext 解析原始页面，取消时不提交未完成页面
+// loadSourcePageContext 优先单遍解析原始页面PageContent，延后原始XML DOM构建至真正需要修改或写回时按需执行
 // 入参: ctx 取消上下文, index 页面索引
 // 返回: error 读取、解析或取消错误
 func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
@@ -1477,15 +1903,48 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 	loaded := *source
 	source = &loaded
 	reader := e.source.reader
+	page, err := reader.PageContentContext(ctx, source.ref)
+	if err != nil {
+		return err
+	}
+	if pageContentHasInvalidOrDuplicateIDs(page) {
+		return e.loadSourcePageWithXMLContext(ctx, index, source, page)
+	}
+	e.restorePageTextLayouts(page)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	copied := copyEditorPage(*page)
+	source.initialLayers = copied.Content.Layer
+	source.initialActions = copied.Actions
+	source.initialTemplates = copied.Template
+	source.initialPageRes = copied.PageRes
+	source.original = page
+	if e.source.objectPage == nil {
+		e.source.objectPage = make(map[string]string)
+	}
+	for i := range page.Content.Layer {
+		for _, object := range page.Content.Layer[i].Objects {
+			if id := editorObjectID(object); id != "" {
+				e.source.objectPage[id] = source.ref.ID
+			}
+		}
+	}
+	e.source.pages[source.ref.ID] = source
+	e.pages[index] = copied
+	return nil
+}
+
+// loadSourcePageWithXMLContext 对存在缺失或重复对象标识的原始页面执行完整XML DOM解析与标识修复
+// 入参: ctx 取消上下文, index 页面索引, source 拷贝后的原始页面记录, page 已单遍解析的页面内容
+// 返回: error 读取、解析、修复或取消错误
+func (e *Editor) loadSourcePageWithXMLContext(ctx context.Context, index int, source *editorSourcePage, page *PageContent) error {
+	reader := e.source.reader
 	data, err := reader.readFileViewContext(ctx, reader.ResPath(source.ref.BaseLoc))
 	if err != nil {
 		return err
 	}
 	root, err := parseEditorXMLContext(ctx, data)
-	if err != nil {
-		return err
-	}
-	page, err := reader.PageContentContext(ctx, source.ref)
 	if err != nil {
 		return err
 	}
@@ -1562,6 +2021,138 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 	e.source.pages[source.ref.ID] = source
 	e.pages[index] = copied
 	return nil
+}
+
+// ensureSourcePageXMLContext 按需为已单遍加载的原始页面构建XML DOM、对象来源映射并解析继承样式
+// 入参: ctx 取消上下文, index 页面索引
+// 返回: error 读取、解析或取消错误
+func (e *Editor) ensureSourcePageXMLContext(ctx context.Context, index int) error {
+	if e == nil || e.source == nil || index < 0 || index >= len(e.pages) {
+		return nil
+	}
+	return e.ensureSourcePageXMLByIDContext(ctx, e.pages[index].ID)
+}
+
+// ensureSourcePageXMLByIDContext 按页面标识延迟构建原始页面XML DOM与对象来源，保留已修改页面的用户更改
+// 入参: ctx 取消上下文, pageID 原始页面标识
+// 返回: error 读取、解析或取消错误
+func (e *Editor) ensureSourcePageXMLByIDContext(ctx context.Context, pageID string) error {
+	if e == nil || e.source == nil || pageID == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source := e.source.pages[pageID]
+	if source == nil || source.original == nil || source.root != nil {
+		return nil
+	}
+	reader := e.source.reader
+	data, err := reader.readFileViewContext(ctx, reader.ResPath(source.ref.BaseLoc))
+	if err != nil {
+		return err
+	}
+	root, err := parseEditorXMLContext(ctx, data)
+	if err != nil {
+		return err
+	}
+	nodes := make(map[string]*editorXML)
+	if content := root.child("Content"); content != nil {
+		for _, layer := range content.children {
+			if !layer.matchesOFD("Layer") {
+				continue
+			}
+			if err := editorXMLObjects(layer, nodes); err != nil {
+				return err
+			}
+		}
+	}
+	loaded := *source
+	page := copyEditorPage(*source.original)
+	loaded.data, loaded.root, loaded.nodes = data, root, nodes
+	loaded.original = &page
+	origins := make(map[string]*editorObjectOrigin, len(nodes))
+	restoreScope := e.bindPageResources(&page)
+	for i := range page.Content.Layer {
+		layer := &page.Content.Layer[i]
+		for j, object := range layer.Objects {
+			if err := ctx.Err(); err != nil {
+				restoreScope()
+				return err
+			}
+			id := editorObjectID(object)
+			if node := nodes[id]; node != nil {
+				if object.Type == "ImageObject" {
+					object.ImageObject.LineWidthSet = node.hasAttr("LineWidth") && object.ImageObject.LineWidth == 0
+					object.ImageObject.MiterLimitSet = node.hasAttr("MiterLimit") && object.ImageObject.MiterLimit == 0
+					object.ImageObject.DashPatternSet = node.hasAttr("DashPattern") && object.ImageObject.DashPattern == ""
+					layer.Objects[j] = object
+				}
+				origin := &editorObjectOrigin{page: &loaded, data: data, node: node, object: object}
+				origins[id] = origin
+				if editorXMLTransformable(node) {
+					resolved, err := e.resolveEditorStyle(object, layer.DrawParam)
+					if err != nil {
+						origin.reason = err
+					} else {
+						layer.Objects[j] = resolved
+					}
+				}
+			}
+		}
+	}
+	restoreScope()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	maps.Copy(e.source.origins, origins)
+	loaded.initialLayers = copyEditorPage(page).Content.Layer
+	pageIndex := -1
+	for i := range e.pages {
+		if e.pages[i].ID == pageID {
+			pageIndex = i
+			break
+		}
+	}
+	if pageIndex >= 0 && slices.EqualFunc(e.pages[pageIndex].Content.Layer, source.initialLayers, func(a, b Layer) bool { return sameLayerSlice(a, b) }) {
+		resolvedLayers := copyEditorPage(page).Content.Layer
+		prevLayers := e.pages[pageIndex].Content.Layer
+		for li := range resolvedLayers {
+			for oi := range resolvedLayers[li].Objects {
+				prevObj := prevLayers[li].Objects[oi]
+				curObj := &resolvedLayers[li].Objects[oi]
+				if prevObj.state != nil && *prevObj.state != (editorCompositeState{}) {
+					curObj.setCompositeState(prevObj.compositeState())
+				}
+				if curObj.Type == "TextObject" && prevObj.Type == "TextObject" && prevObj.TextObject.layout != nil {
+					curObj.TextObject.layout = prevObj.TextObject.layout
+				}
+				if curObj.Type == "CompositeObject" && prevObj.Type == "CompositeObject" && len(prevObj.CompositeObject.states) != 0 {
+					curObj.CompositeObject.states = maps.Clone(prevObj.CompositeObject.states)
+				}
+			}
+		}
+		e.pages[pageIndex].Content.Layer = resolvedLayers
+		e.objectIndices = nil
+	}
+	e.source.pages[pageID] = &loaded
+	return nil
+}
+
+// sameLayerSlice 快速判断两个图层结构体切片头与元数据是否保持未修改一致
+// 入参: a 当前图层, b 初始图层
+// 返回: bool 是否一致
+func sameLayerSlice(a, b Layer) bool {
+	if a.ID != b.ID || a.Type != b.Type || a.DrawParam != b.DrawParam || len(a.Objects) != len(b.Objects) {
+		return false
+	}
+	if len(a.Objects) == 0 {
+		return true
+	}
+	return &a.Objects[0] == &b.Objects[0]
 }
 
 // objectCapabilities 检查对象能力，在同次遍历中复用原容器排序检查
@@ -1646,6 +2237,13 @@ func (e *Editor) objectOrigin(id string) *editorObjectOrigin {
 	origin := e.origins[id]
 	if origin == nil && e.source != nil {
 		origin = e.source.origins[id]
+		if origin == nil {
+			if pageID := e.source.objectPage[id]; pageID != "" {
+				if err := e.ensureSourcePageXMLByIDContext(context.Background(), pageID); err == nil {
+					origin = e.source.origins[id]
+				}
+			}
+		}
 	}
 	if origin != nil && origin.editor == nil {
 		bound := *origin
@@ -1844,9 +2442,20 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 	if data == nil {
 		return nil, &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("font %q not found", id)}
 	}
+	var sharedDigest [32]byte
+	if e.sharedFontMetrics != nil {
+		sharedDigest = sha256.Sum256(data)
+		if cached, hit := e.sharedFontMetrics.get(sharedDigest); hit && cached != nil {
+			e.fontMetrics[cacheKey] = cached
+			return cached, nil
+		}
+	}
 	metrics, err := e.backends.Fonts.OpenFont(data)
 	if err != nil {
 		return nil, &EditError{Code: EditFontUnavailable, Err: err}
+	}
+	if e.sharedFontMetrics != nil {
+		e.sharedFontMetrics.put(sharedDigest, metrics, len(data)+4096)
 	}
 	e.fontMetrics[cacheKey] = metrics
 	return metrics, nil

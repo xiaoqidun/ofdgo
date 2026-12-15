@@ -1004,11 +1004,15 @@ func (p *pdfImporter) halftone(style pdfgo.Style) error {
 		p.halftoneWarnings = make(map[*pdfgo.Halftone]bool)
 	}
 	if !p.halftoneWarnings[h] {
+		p.recordUndoHalftoneWarning(h)
 		p.halftoneWarnings[h] = true
 		if p.halftoneWarningMessages == nil {
 			p.halftoneWarningMessages = make(map[string]bool)
 		}
-		p.halftoneWarningMessages[message] = true
+		if !p.halftoneWarningMessages[message] {
+			p.recordUndoHalftoneMessage(message)
+			p.halftoneWarningMessages[message] = true
+		}
 		p.warning(pdfgo.Diagnostic{Message: message})
 	}
 	return nil

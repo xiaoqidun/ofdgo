@@ -562,9 +562,11 @@ func (p *xpsImporter) commitStagedPage(ctx context.Context, localPage int, objec
 		remapGraphicObjects(objects, idMap)
 	}
 	if len(objects) > 0 {
-		val := &editorValidation{Editor: p.editor}
-		if err := val.appendOwnedObjects(ctx, localPage, objects); err != nil {
-			return err
+		if targetIdx := p.editorPageIndex(localPage); targetIdx >= 0 {
+			val := &editorValidation{Editor: p.editor}
+			if err := val.appendOwnedObjects(ctx, targetIdx, objects); err != nil {
+				return err
+			}
 		}
 	}
 	p.report.TextObjects += pageReport.TextObjects

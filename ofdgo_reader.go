@@ -98,6 +98,7 @@ type Reader struct {
 	resMap                    map[string]string
 	sourceFile                os.FileInfo
 	archiveID                 uint64
+	memoryID                  uint64
 	encArchiveID              uint64
 	encArchiveSrc             *encryptedPackageSource
 	runtime                   *Runtime
@@ -247,7 +248,8 @@ type readerLiveSnapshot struct {
 
 // readerLiveStore 通过原子指针管理不可变增量快照，支持写时复制更新与无锁并发读取
 type readerLiveStore struct {
-	curr atomic.Pointer[readerLiveSnapshot]
+	curr         atomic.Pointer[readerLiveSnapshot]
+	overwriteRev atomic.Uint64
 }
 
 // pageHeaderScanner 复用单工作协程的解压器与缓冲区以快速解析页面头部
@@ -1646,6 +1648,9 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		r.sigIndex = &signatureIndexStore{}
 	}
 	r.ensureEncArchiveID()
+	if r.archiveID == 0 && r.encryptedSource() == nil {
+		r.ensureMemoryID()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2382,6 +2387,27 @@ func (r *Reader) ensureEncArchiveID() uint64 {
 	return r.encArchiveID
 }
 
+// ensureMemoryID 为内存型阅读器按需分配唯一递增标识
+// 返回: uint64 内存阅读器标识
+func (r *Reader) ensureMemoryID() uint64 {
+	if r == nil {
+		return 0
+	}
+	if r.memoryID == 0 {
+		r.memoryID = nextReaderArchiveID.Add(1)
+	}
+	return r.memoryID
+}
+
+// liveOverwriteRev 返回实时快照发生非追加覆写的累计版本号
+// 返回: uint64 覆写版本号
+func (r *Reader) liveOverwriteRev() uint64 {
+	if r == nil || r.liveState == nil {
+		return 0
+	}
+	return r.liveState.overwriteRev.Load()
+}
+
 // deriveView 基于当前阅读器派生保留底层输入、加密源与共享缓存的轻量视图
 // 入参: files 替换的文件覆盖层，nil表示复用原覆盖层, docIndex 文档索引, selectedVersion 显式版本选择，nil表示不指定
 // 返回: *Reader 派生视图
@@ -2416,6 +2442,7 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		encrypted:        r.encryptedSource(),
 		sourceFile:       r.sourceFile,
 		archiveID:        r.archiveID,
+		memoryID:         r.memoryID,
 		encArchiveID:     r.encArchiveID,
 		encArchiveSrc:    r.encArchiveSrc,
 		files:            viewFiles,
@@ -2946,6 +2973,9 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 		r.archiveID = nextReaderArchiveID.Add(1)
 	}
 	r.ensureEncArchiveID()
+	if r.archiveID == 0 && r.encryptedSource() == nil && r.memoryID == 0 {
+		r.memoryID = nextReaderArchiveID.Add(1)
+	}
 	if r.pageContents == nil {
 		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 	}
@@ -3093,13 +3123,17 @@ func (r *Reader) ensureFileNames() map[string]bool {
 		return r.fileNames
 	}
 	files := r.currentFiles()
+	memPages := r.currentMemPages()
 	src := r.encryptedSource()
-	n := len(r.fileIndex) + len(files)
+	n := len(r.fileIndex) + len(files) + len(memPages)
 	names := make(map[string]bool, n)
 	for name := range r.fileIndex {
 		names[name] = true
 	}
 	for name := range files {
+		names[name] = true
+	}
+	for name := range memPages {
 		names[name] = true
 	}
 	if src != nil {
@@ -3923,12 +3957,27 @@ func (r *Reader) ensureLiveStore() *readerLiveStore {
 }
 
 // publishLiveSnapshot 原子替换增量快照并同步主阅读器字段，无需排空并发Fork读者
-// 入参: snap 新不可变增量快照
 func (r *Reader) publishLiveSnapshot(snap *readerLiveSnapshot) {
+	r.publishLiveSnapshotMode(snap, false)
+}
+
+// publishAppendOnlyLiveSnapshot 原子替换纯追加渐进快照并保持覆写修订号不变，供渲染器保留旧资源与字体缓存
+func (r *Reader) publishAppendOnlyLiveSnapshot(snap *readerLiveSnapshot) {
+	r.publishLiveSnapshotMode(snap, true)
+}
+
+// publishLiveSnapshotMode 按是否纯追加模式原子发布增量快照并同步主阅读器字段
+func (r *Reader) publishLiveSnapshotMode(snap *readerLiveSnapshot, appendOnly bool) {
 	if r == nil || snap == nil {
 		return
 	}
 	store := r.ensureLiveStore()
+	if !appendOnly {
+		prev := store.curr.Load()
+		if prev != nil && (!appendOnlyOverlayFiles(prev.files, snap.files, r) || !appendOnlyFontCache(prev.fontCache, snap.fontCache)) {
+			store.overwriteRev.Add(1)
+		}
+	}
 	store.curr.Store(snap)
 	r.memPages = snap.memPages
 	r.files = snap.files
@@ -4039,6 +4088,18 @@ func (r *Reader) currentTemplates() []TemplatePage {
 	return nil
 }
 
+// currentFonts 无锁获取最新文档字体索引与缓存映射
+// 返回: *resourceIndex[*Font] 字体索引, map[string]*Font 字体缓存表
+func (r *Reader) currentFonts() (*resourceIndex[*Font], map[string]*Font) {
+	if r == nil {
+		return nil, nil
+	}
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.docFonts, snap.fontCache
+	}
+	return r.docFonts, r.fontCache
+}
+
 // injectMemoryPage 以原子写时复制快照向阅读器注入单页已构建内容，供渐进同步及并发Fork零XML往返复用
 // 入参: pagePath 规范化页面路径, content 独立页面内容副本
 func (r *Reader) injectMemoryPage(pagePath string, content *PageContent) {
@@ -4062,6 +4123,28 @@ func (r *Reader) injectMemoryPage(pagePath string, content *PageContent) {
 	store := r.ensureLiveStore()
 	store.curr.Store(&nextSnap)
 	r.memPages = nextMem
+}
+
+// materializeMemPagesContext 将阅读器中仅存于内存直挂表的页面按需编码为XML并写入目标文件表
+func (r *Reader) materializeMemPagesContext(ctx context.Context, dst map[string][]byte) error {
+	memPages := r.currentMemPages()
+	if len(memPages) == 0 {
+		return nil
+	}
+	for name, page := range memPages {
+		if page == nil {
+			continue
+		}
+		if _, exists := dst[name]; exists {
+			continue
+		}
+		data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
+		if err != nil {
+			return err
+		}
+		dst[name] = data
+	}
+	return nil
 }
 
 // readPageContentInternal 读取页面内容并按需克隆或绕过缓存写入

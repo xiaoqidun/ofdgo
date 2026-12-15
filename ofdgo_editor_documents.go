@@ -89,6 +89,11 @@ func (e *Editor) SelectDocumentContext(ctx context.Context, index int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	if index < 0 || index >= e.DocumentCount() {
 		return fmt.Errorf("document index %d out of range", index)
 	}
@@ -242,6 +247,19 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 			}
 			reader.files[directory+strings.TrimPrefix(name, "Doc_0")] = content
 		}
+		for name, page := range createdReader.currentMemPages() {
+			if page == nil {
+				continue
+			}
+			if _, exists := createdReader.files[name]; exists {
+				continue
+			}
+			pageData, encErr := encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
+			if encErr != nil {
+				return 0, encErr
+			}
+			reader.files[directory+strings.TrimPrefix(name, "Doc_0")] = pageData
+		}
 		body, err := encodeOFDXML(func(x *ofdXML) {
 			x.root("DocBody", nil)
 			x.start("DocInfo", nil)
@@ -308,6 +326,11 @@ func (e *Editor) MoveDocumentContext(ctx context.Context, from, to int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	if from < 0 || from >= e.DocumentCount() || to < 0 || to >= e.DocumentCount() {
 		return fmt.Errorf("document index out of range")
 	}
@@ -367,6 +390,11 @@ func (e *Editor) DeleteDocument(index int) error {
 func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
 	}
 	if index < 0 || index >= e.DocumentCount() {
 		return fmt.Errorf("document index %d out of range", index)
@@ -1222,6 +1250,11 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if source == nil {
 		return nil, fmt.Errorf("document import requires a source")

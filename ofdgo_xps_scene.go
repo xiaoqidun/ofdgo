@@ -197,8 +197,13 @@ func (c *xpsSceneConverter) commit() error {
 	if len(c.objects) == 0 {
 		return nil
 	}
+	targetIdx := c.importer.editorPageIndex(c.pageIndex)
+	if targetIdx < 0 {
+		c.objects = nil
+		return nil
+	}
 	val := &editorValidation{Editor: c.importer.editor}
-	if err := val.appendOwnedObjects(c.ctx, c.pageIndex, c.objects); err != nil {
+	if err := val.appendOwnedObjects(c.ctx, targetIdx, c.objects); err != nil {
 		return err
 	}
 	c.objects = nil

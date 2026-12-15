@@ -1494,7 +1494,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		p.sharedFonts = newPDFSharedFontCache()
 	}
 	if p.sharedImages == nil {
-		p.sharedImages = newPDFSharedImageCache()
+		p.sharedImages = newPDFSharedImageCacheWithRuntime(p.runtime)
 	}
 	if p.maskClips == nil {
 		p.maskClips = make(map[*pdfgo.SoftMask]pdfgo.Path)
@@ -1527,6 +1527,7 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		sharedFonts:      p.sharedFonts,
 		sharedImages:     p.sharedImages,
 		maskClips:        p.maskClips,
+		fastPreview:      p.fastPreview,
 		ephemeral:        true,
 	}
 	if shareEditorIDs {
@@ -1685,7 +1686,7 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 	}
 	if len(encoded) == 0 {
 		var data bytes.Buffer
-		if err := encodePDFPNGContext(p.ctx, &data, img, pdfImageOpaque(img), max(1, p.imageWorkers)); err != nil {
+		if err := encodePDFPNGLevelContext(p.ctx, &data, img, pdfImageOpaque(img), max(1, p.imageWorkers), p.pngCompressionLevel()); err != nil {
 			return err
 		}
 		encoded = data.Bytes()

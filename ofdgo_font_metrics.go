@@ -484,7 +484,9 @@ func (r *Renderer) resetFontCache() {
 // resetFontBackendCache 重置后端字体对象缓存，替换为新本地实例而不清空跨Fork共享缓存
 func (r *Renderer) resetFontBackendCache() {
 	runtime := r.runtime()
+	r.sharedBackendMu.Lock()
 	r.sharedBackendStates = make(map[any]any)
+	r.sharedBackendMu.Unlock()
 	r.preparedFonts = make(map[string]*PreparedFont)
 	r.preparedNativeFonts = make(map[string]*PreparedFont)
 	r.fontPreparations = newRenderCache[preparedFontCacheKey, PreparedFont](runtime, 64<<20)

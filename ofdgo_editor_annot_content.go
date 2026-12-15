@@ -1267,7 +1267,10 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
 	e.syncSourceFontIndexAfterCommit(before, &after, reader, updates, docChanged, annChanged, tagChanged, extChanged, versionChanged, docResDirty, len(dirtyResFiles) != 0, len(dirtyPageHeaders) != 0)
-	consumed := e.consumePendingFontsInParts(updates)
+	var consumed []string
+	if !e.materializingPending {
+		consumed = e.consumePendingFontsInParts(updates)
+	}
 	if len(consumed) != 0 {
 		fontsChanged = true
 		if e.transactionConsumed != nil {
@@ -1568,7 +1571,10 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			fontsChanged = annotationPartsAffectFonts(ctx, base, prevDoc, doc, reader, false, docChanged, versionChanged, docResDirty, dirtyResFiles, dirtyPageHeaders, nil, nil, updates)
 		}
 	}
-	consumed := e.consumePendingFontsInParts(updates)
+	var consumed []string
+	if !e.materializingPending {
+		consumed = e.consumePendingFontsInParts(updates)
+	}
 	if len(consumed) != 0 {
 		fontsChanged = true
 		if e.transactionConsumed != nil {

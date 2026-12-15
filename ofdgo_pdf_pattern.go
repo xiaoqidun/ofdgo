@@ -422,7 +422,7 @@ func (p *pdfImporter) foldDensePattern(source *pdfgo.TilingPattern, cell pdfImpo
 		folded = cropped
 	}
 	var encoded bytes.Buffer
-	if err := encodePDFPNGContext(p.ctx, &encoded, folded, pdfImageOpaque(folded), max(1, p.imageWorkers)); err != nil {
+	if err := encodePDFPNGLevelContext(p.ctx, &encoded, folded, pdfImageOpaque(folded), max(1, p.imageWorkers), p.pngCompressionLevel()); err != nil {
 		return false, err
 	}
 	var id string

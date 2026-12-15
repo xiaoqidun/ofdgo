@@ -426,6 +426,11 @@ func (e *Editor) ImportPagesContext(ctx context.Context, source *Reader, indexes
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if source.encryption != nil && e.encryption == nil && !options.AllowDecrypted {
 		return nil, ErrEncryptionPolicyRequired
 	}

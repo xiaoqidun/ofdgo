@@ -448,6 +448,11 @@ func (e *Editor) validateBookmark(bookmark Bookmark) error {
 // 入参: name 原名称；next 新定义，nil表示删除；add 是否新增
 // 返回: error 校验、引用扫描或提交错误
 func (e *Editor) editBookmark(name string, next *Bookmark, add bool) error {
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(context.Background()); err != nil {
+			return err
+		}
+	}
 	if !add {
 		if err := validateBookmarkName(name); err != nil {
 			return err

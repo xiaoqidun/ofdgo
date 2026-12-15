@@ -546,6 +546,11 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 	if e.backends.FontResources == nil {
 		return nil, ErrBackendUnavailable
 	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	progress := func(stage string, completed, total int) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1033,6 +1038,11 @@ func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
 		return err
@@ -1308,7 +1318,16 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 	if pdfDest == nil {
 		pdfDest = reader.pdfDestinations.clone()
 	}
-	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	files := maps.Clone(reader.currentFiles())
+	if len(reader.currentMemPages()) != 0 {
+		if files == nil {
+			files = make(map[string][]byte, len(reader.currentMemPages()))
+		}
+		if err := reader.materializeMemPagesContext(ctx, files); err != nil {
+			return err
+		}
+	}
+	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: files, documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}

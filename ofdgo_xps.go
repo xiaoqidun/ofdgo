@@ -54,6 +54,7 @@ type xpsImport struct {
 	targetSync        *pdfLiveReader
 	err               error
 	finished          bool
+	transferred       bool
 }
 
 // xpsImportedFont 缓存单个已拆包并注册至编辑器的字体资源与度量
@@ -898,11 +899,39 @@ func (p *xpsImporter) addWarning(diag Diagnostic) {
 	p.report.Warnings = append(p.report.Warnings, diag)
 }
 
+// editorPageIndex 将XPS文档内页序号映射到当前编辑器页面切片中的实时下标，已删除页返回-1
+// 入参: localPage XPS文档内零基页序号
+// 返回: int 编辑器实时下标，未找到时返回-1
+func (p *xpsImporter) editorPageIndex(localPage int) int {
+	if p == nil || p.editor == nil || localPage < 0 {
+		return -1
+	}
+	if localPage < len(p.pageIDs) {
+		targetID := p.pageIDs[localPage]
+		if targetID != "" {
+			if localPage < len(p.editor.pages) && p.editor.pages[localPage].ID == targetID {
+				return localPage
+			}
+			for i := range p.editor.pages {
+				if p.editor.pages[i].ID == targetID {
+					return i
+				}
+			}
+			return -1
+		}
+	}
+	if localPage < len(p.editor.pages) {
+		return localPage
+	}
+	return -1
+}
+
 // applyPageHeader 按页面根元素元数据回填OFD页面物理框、内容框与出血框
 // 入参: ctx 取消Context, localPage 零基文档内页序号, header 已读取的页面头, herr 读取错误
 // 返回: error 严格模式或取消错误
 func (p *xpsImporter) applyPageHeader(ctx context.Context, localPage int, header *xpsgo.PageHeader, herr error) error {
-	if localPage < 0 || localPage >= len(p.editor.pages) {
+	targetIdx := p.editorPageIndex(localPage)
+	if targetIdx < 0 {
 		return nil
 	}
 	if localPage < len(p.pageHeadersDone) {
@@ -928,13 +957,13 @@ func (p *xpsImporter) applyPageHeader(ctx context.Context, localPage int, header
 	if header.Width > 0 && header.Height > 0 {
 		widthMM := header.Width * codecxps.MMPerUnit
 		heightMM := header.Height * codecxps.MMPerUnit
-		p.editor.pages[localPage].Area.PhysicalBox = fmt.Sprintf("0 0 %s %s", ofdNumber(widthMM), ofdNumber(heightMM))
+		p.editor.pages[targetIdx].Area.PhysicalBox = fmt.Sprintf("0 0 %s %s", ofdNumber(widthMM), ofdNumber(heightMM))
 	}
 	if header.HasContentBox && header.ContentBox.Width > 0 && header.ContentBox.Height > 0 {
-		p.editor.pages[localPage].Area.ContentBox = codecxps.FormatNumbers(header.ContentBox.X*codecxps.MMPerUnit, header.ContentBox.Y*codecxps.MMPerUnit, header.ContentBox.Width*codecxps.MMPerUnit, header.ContentBox.Height*codecxps.MMPerUnit)
+		p.editor.pages[targetIdx].Area.ContentBox = codecxps.FormatNumbers(header.ContentBox.X*codecxps.MMPerUnit, header.ContentBox.Y*codecxps.MMPerUnit, header.ContentBox.Width*codecxps.MMPerUnit, header.ContentBox.Height*codecxps.MMPerUnit)
 	}
 	if header.HasBleedBox && header.BleedBox.Width > 0 && header.BleedBox.Height > 0 {
-		p.editor.pages[localPage].Area.BleedBox = codecxps.FormatNumbers(header.BleedBox.X*codecxps.MMPerUnit, header.BleedBox.Y*codecxps.MMPerUnit, header.BleedBox.Width*codecxps.MMPerUnit, header.BleedBox.Height*codecxps.MMPerUnit)
+		p.editor.pages[targetIdx].Area.BleedBox = codecxps.FormatNumbers(header.BleedBox.X*codecxps.MMPerUnit, header.BleedBox.Y*codecxps.MMPerUnit, header.BleedBox.Width*codecxps.MMPerUnit, header.BleedBox.Height*codecxps.MMPerUnit)
 	}
 	return nil
 }
@@ -1391,7 +1420,9 @@ func (x *xpsImport) convertPendingPages(ctx context.Context, pending []int) erro
 	savedPages := make(map[int]PageContent, len(pending))
 	savedHeaders := make(map[int]bool, len(pending))
 	for _, idx := range pending {
-		savedPages[idx] = cloneEditorData(imp.editor.pages[idx])
+		if targetIdx := imp.editorPageIndex(idx); targetIdx >= 0 {
+			savedPages[idx] = cloneEditorData(imp.editor.pages[targetIdx])
+		}
 		if idx < len(imp.pageHeadersDone) {
 			savedHeaders[idx] = imp.pageHeadersDone[idx]
 		}
@@ -1417,7 +1448,9 @@ func (x *xpsImport) convertPendingPages(ctx context.Context, pending []int) erro
 		if xpsContextError(ctx, err) {
 			for _, idx := range pending {
 				if !x.ready[idx] {
-					imp.editor.pages[idx] = savedPages[idx]
+					if targetIdx := imp.editorPageIndex(idx); targetIdx >= 0 {
+						imp.editor.pages[targetIdx] = savedPages[idx]
+					}
 					if idx < len(imp.pageHeadersDone) {
 						imp.pageHeadersDone[idx] = savedHeaders[idx]
 					}
@@ -1492,7 +1525,12 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 		return nil
 	}
 	imp := x.importer
-	savedPage := cloneEditorData(imp.editor.pages[index])
+	targetIdx := imp.editorPageIndex(index)
+	if x.transferred && targetIdx < 0 {
+		x.ready[index] = true
+		return nil
+	}
+	savedPage := cloneEditorData(imp.editor.pages[targetIdx])
 	savedHeaderDone := index < len(imp.pageHeadersDone) && imp.pageHeadersDone[index]
 	imp.warningMu.Lock()
 	savedReport := imp.report
@@ -1504,7 +1542,9 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 			return
 		}
 		if xpsContextError(ctx, err) {
-			imp.editor.pages[index] = savedPage
+			if curIdx := imp.editorPageIndex(index); curIdx >= 0 {
+				imp.editor.pages[curIdx] = savedPage
+			}
 			imp.editor.previewPages = nil
 			if index < len(imp.pageHeadersDone) {
 				imp.pageHeadersDone[index] = savedHeaderDone
@@ -1604,6 +1644,55 @@ func (x *xpsImport) SyncReader(ctx context.Context, target *Reader, index int) e
 		x.syncMu.Unlock()
 	}
 	return x.targetSync.sync(ctx, x.importer.editor, index)
+}
+
+// SyncReaderPages 批量按需转换指定页面并单次原子同步至目标常驻阅读器
+// 入参: ctx 取消Context, target 常驻阅读器, pages 目标零基页索引列表
+// 返回: error 转换或同步错误
+func (x *xpsImport) SyncReaderPages(ctx context.Context, target *Reader, pages []int) error {
+	if x.importer == nil {
+		return fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.importer.editor == nil {
+		return fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return x.err
+	}
+	if target == nil || target.doc == nil {
+		return fmt.Errorf("target reader is not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	seen := make(map[int]bool, len(pages))
+	valid := make([]int, 0, len(pages))
+	for _, index := range pages {
+		if index < 0 || index >= len(target.doc.Pages.Page) {
+			return fmt.Errorf("invalid page index: %d", index)
+		}
+		if seen[index] {
+			continue
+		}
+		seen[index] = true
+		valid = append(valid, index)
+	}
+	if len(valid) > 0 {
+		if err := x.convertPages(ctx, valid); err != nil {
+			return err
+		}
+	}
+	if x.targetSync == nil || x.targetSync.reader != target {
+		next := &pdfLiveReader{}
+		next.bind(target)
+		x.syncMu.Lock()
+		x.targetSync = next
+		x.syncMu.Unlock()
+	}
+	return x.targetSync.syncPages(ctx, x.importer.editor, valid)
 }
 
 // PageSynced 返回指定页是否已增量同步至目标常驻阅读器
@@ -1788,7 +1877,7 @@ func (x *xpsImport) Close() error {
 		x.activeSubDoc = nil
 		x.activeSubPageIdx = 0
 	}
-	if !x.finished && x.importer.editor != nil {
+	if !x.finished && !x.transferred && x.importer.editor != nil {
 		_ = x.importer.editor.Close()
 	}
 	var err error
@@ -2006,5 +2095,157 @@ func (x *xpsImport) appendRemainingDocuments(ctx context.Context) error {
 	if imp.editor.DocumentIndex() != 0 {
 		_ = imp.editor.SelectDocumentContext(context.Background(), 0)
 	}
+	return nil
+}
+
+// takeEditor 转换指定就绪XPS页面并将底层导入会话移交为编辑器的按需懒加载后备源
+func (x *xpsImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, error) {
+	if x.importer == nil {
+		return nil, fmt.Errorf("XPS import is closed")
+	}
+	if x.finished || x.transferred || x.importer.editor == nil {
+		return nil, fmt.Errorf("XPS import is finished")
+	}
+	if x.err != nil {
+		return nil, x.err
+	}
+	if len(readyPages) > 0 {
+		if err := x.convertPages(ctx, readyPages); err != nil {
+			return nil, err
+		}
+	}
+	editor := x.importer.editor
+	sourceByID := make(map[string]int, len(x.importer.pageIDs))
+	for i, id := range x.importer.pageIDs {
+		if id != "" {
+			sourceByID[id] = i
+		}
+	}
+	x.transferred = true
+	if !x.hasPendingWork() {
+		x.finished = true
+		_ = x.Close()
+		return editor, nil
+	}
+	editor.pendingImport = &editorPendingImport{
+		session:        x,
+		lazy:           x,
+		sourcePageByID: sourceByID,
+		baseRevision:   editor.revision,
+	}
+	return editor, nil
+}
+
+// hasPendingWork 判断已移交的XPS导入会话是否仍有未转换页面或未合并子文档
+func (x *xpsImport) hasPendingWork() bool {
+	if x == nil || x.importer == nil || x.finished {
+		return false
+	}
+	for i := range x.ready {
+		if !x.ready[i] {
+			if !x.transferred || x.importer.editorPageIndex(i) >= 0 {
+				return true
+			}
+		}
+	}
+	return x.hasRemainingDocuments()
+}
+
+// materializePage 按需物化单个尚未转换的XPS源页面
+func (x *xpsImport) materializePage(ctx context.Context, sourceIndex int) error {
+	if x == nil || x.importer == nil || x.finished {
+		return nil
+	}
+	if sourceIndex < 0 || sourceIndex >= len(x.ready) || x.ready[sourceIndex] {
+		return nil
+	}
+	return x.ConvertPage(ctx, sourceIndex)
+}
+
+// materializePages 批量按需物化多个尚未转换的XPS源页面
+func (x *xpsImport) materializePages(ctx context.Context, sourceIndices []int) error {
+	if x == nil || x.importer == nil || x.finished {
+		return nil
+	}
+	pending := make([]int, 0, len(sourceIndices))
+	for _, idx := range sourceIndices {
+		if idx >= 0 && idx < len(x.ready) && !x.ready[idx] {
+			if x.importer.editorPageIndex(idx) < 0 {
+				x.ready[idx] = true
+				continue
+			}
+			pending = append(pending, idx)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return x.convertPendingPages(ctx, pending)
+}
+
+// ensurePendingNavigation XPS导入在打开阶段已完成大纲与元数据解析，直接返回nil
+func (x *xpsImport) ensurePendingNavigation(ctx context.Context) error {
+	return ctx.Err()
+}
+
+// stepPending 按单页或子文档分片推进懒加载编辑态的XPS导入任务
+func (x *xpsImport) stepPending(ctx context.Context) (bool, error) {
+	if x == nil || x.importer == nil || x.finished {
+		return true, nil
+	}
+	for i := range x.ready {
+		if !x.ready[i] {
+			if x.importer.editorPageIndex(i) < 0 {
+				x.ready[i] = true
+				continue
+			}
+			if err := x.ConvertPage(ctx, i); err != nil {
+				return false, err
+			}
+			return !x.hasPendingWork(), nil
+		}
+	}
+	if x.hasRemainingDocuments() {
+		done, err := x.stepRemainingDocuments(ctx)
+		if err != nil {
+			return false, err
+		}
+		return done && !x.hasPendingWork(), nil
+	}
+	return true, nil
+}
+
+// completePending 补齐全部剩余未删除XPS页面及多文档子文档并标记完成
+func (x *xpsImport) completePending(ctx context.Context, _ bool) error {
+	if x == nil || x.importer == nil || x.finished {
+		return nil
+	}
+	if x.err != nil {
+		return x.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var pending []int
+	for i := range x.ready {
+		if !x.ready[i] {
+			if x.importer.editorPageIndex(i) < 0 {
+				x.ready[i] = true
+				continue
+			}
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) > 0 {
+		if err := x.convertPendingPages(ctx, pending); err != nil {
+			return err
+		}
+	}
+	if x.hasRemainingDocuments() {
+		if err := x.appendRemainingDocuments(ctx); err != nil {
+			return err
+		}
+	}
+	x.finished = true
 	return nil
 }

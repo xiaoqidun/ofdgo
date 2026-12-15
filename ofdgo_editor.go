@@ -72,67 +72,90 @@ const (
 // 阶段可重复，准备完成不代表保存成功
 // 回调不可重入修改编辑器，可返回context.Canceled等调用方停止原因
 type Editor struct {
-	OnWriteProgress     func(stage string, completed, total int) error
-	Info                DocInfo
-	pages               []PageContent
-	resources           []editorResource
-	runtime             *Runtime
-	pdfDestinations     *pdfDestinations
-	fonts               map[string]*FontResource
-	fontRegistration    editorFontRegistration
-	fontDirs            []string
-	fontFS              []fs.FS
-	fontRenderer        *Renderer
-	fontSourcesCache    *fontSourceCache
-	fontMetrics         map[string]FontMetrics
-	backends            RenderBackends
-	backendsSet         bool
-	images              map[string]image.Point
-	optimizedImages     map[[32]byte]CompressionOptions
-	resourceID          map[editorResourceKey]string
-	promoted            map[string]string
-	maxID               uint64
-	history             []editorChange
-	historyIndex        int
-	historyLimit        int
-	historyBaseRefs     []string
-	revision            uint64
-	fontRevision        uint64
-	serial              uint64
-	source              *editorSource
-	sourceFile          os.FileInfo
-	origins             map[string]*editorObjectOrigin
-	removedPages        map[string]bool
-	structureRemaps     map[string][]map[string]string
-	outlines            []byte
-	encryption          *encryptionState
-	encHold             *encryptionHold
-	output              *outputOptimization
-	writeGlyphRemaps    map[string]map[uint16]uint16
-	saveTarget          Output
-	snapshotArchive     *editorSnapshotArchive
-	previewPages        map[string][]byte
-	validatedPaths      *renderCache[string, bool]
-	changes             EditorChanges
-	transactionChanges  *EditorChanges
-	transactionConsumed *[]string
-	pendingFonts        map[string]bool
-	objectIndices       map[string]*editorObjectIndex
-	richIndex           *richTextIndex
-	tableIndex          *tableIndex
-	pageScope           []*parsedRes
-	nameCache           *editorNameCache
-	ownedReader         *Reader
-	ownedOwner          *Editor
-	ownedTx             *EditorChanges
-	identityCounter     *uint64
-	compatibility       CompatibilityOptions
-	docTokens           map[string]uint64
-	verTokens           map[string]uint64
-	pruneComposites     bool
-	sourceFontIndex     *editorSourceFontIndex
-	sourceEpoch         uint64
-	xmlRefCache         map[string]editorXMLRefEntry
+	OnWriteProgress        func(stage string, completed, total int) error
+	Info                   DocInfo
+	pages                  []PageContent
+	resources              []editorResource
+	runtime                *Runtime
+	pdfDestinations        *pdfDestinations
+	fonts                  map[string]*FontResource
+	fontRegistration       editorFontRegistration
+	fontDirs               []string
+	fontFS                 []fs.FS
+	fontRenderer           *Renderer
+	fontSourcesCache       *fontSourceCache
+	sharedFontMetrics      *renderCache[[32]byte, FontMetrics]
+	sharedGlyphOutlines    *shardedGlyphOutlineCache
+	sharedFontPreparations *renderCache[preparedFontCacheKey, PreparedFont]
+	fontMetrics            map[string]FontMetrics
+	backends               RenderBackends
+	backendsSet            bool
+	images                 map[string]image.Point
+	optimizedImages        map[[32]byte]CompressionOptions
+	resourceID             map[editorResourceKey]string
+	promoted               map[string]string
+	maxID                  uint64
+	history                []editorChange
+	historyIndex           int
+	historyLimit           int
+	historyBaseRefs        []string
+	revision               uint64
+	fontRevision           uint64
+	serial                 uint64
+	source                 *editorSource
+	sourceFile             os.FileInfo
+	origins                map[string]*editorObjectOrigin
+	removedPages           map[string]bool
+	structureRemaps        map[string][]map[string]string
+	outlines               []byte
+	encryption             *encryptionState
+	encHold                *encryptionHold
+	output                 *outputOptimization
+	writeGlyphRemaps       map[string]map[uint16]uint16
+	saveTarget             Output
+	snapshotArchive        *editorSnapshotArchive
+	previewPages           map[string][]byte
+	validatedPaths         *renderCache[string, bool]
+	changes                EditorChanges
+	transactionChanges     *EditorChanges
+	transactionConsumed    *[]string
+	pendingFonts           map[string]bool
+	objectIndices          map[string]*editorObjectIndex
+	richIndex              *richTextIndex
+	tableIndex             *tableIndex
+	pageScope              []*parsedRes
+	nameCache              *editorNameCache
+	ownedReader            *Reader
+	ownedOwner             *Editor
+	ownedTx                *EditorChanges
+	identityCounter        *uint64
+	memoryID               uint64
+	compatibility          CompatibilityOptions
+	docTokens              map[string]uint64
+	verTokens              map[string]uint64
+	pruneComposites        bool
+	sourceFontIndex        *editorSourceFontIndex
+	sourceEpoch            uint64
+	xmlRefCache            map[string]editorXMLRefEntry
+	pendingImport          *editorPendingImport
+	pendingState           *editorPendingState
+	materializingPending   bool
+	pendingMatSeq          uint64
+}
+
+// editorPendingImport 管理编辑器接管的按页懒加载外部导入会话及源页标识映射
+type editorPendingImport struct {
+	session        importSession
+	lazy           lazyEditImportSession
+	sourcePageByID map[string]int
+	baseRevision   uint64
+}
+
+// editorPendingState 跨撤销重做历史持久保存懒加载源页的首次物化序号与初始页面快照
+type editorPendingState struct {
+	seq          uint64
+	readySeq     map[string]uint64
+	initialPages map[string]PageContent
 }
 
 // editorXMLRefEntry 缓存包内静态XML文件的资源引用解析结果
@@ -561,8 +584,12 @@ func (e *Editor) Close() error {
 		return nil
 	}
 	var err error
+	if e.pendingImport != nil {
+		err = errors.Join(err, e.pendingImport.close())
+		e.pendingImport = nil
+	}
 	if e.ownedReader != nil && e.ownedOwner == e {
-		err = e.ownedReader.Close()
+		err = errors.Join(err, e.ownedReader.Close())
 	}
 	e.encHold.release()
 	e.encHold = nil
@@ -580,6 +607,9 @@ func (e *Editor) Close() error {
 	e.fontRenderer = nil
 	e.fontMetrics = nil
 	e.fontSourcesCache = nil
+	e.sharedFontMetrics = nil
+	e.sharedGlyphOutlines = nil
+	e.sharedFontPreparations = nil
 	e.validatedPaths = nil
 	e.nameCache = nil
 	e.richIndex = nil
@@ -605,6 +635,7 @@ func (e *Editor) SetFontDirs(dirs ...string) {
 	e.fontDirs = slices.Clone(dirs)
 	e.fontRenderer = nil
 	e.fontSourcesCache = nil
+	e.sharedFontPreparations = nil
 	e.fontMetrics = make(map[string]FontMetrics)
 }
 
@@ -617,6 +648,7 @@ func (e *Editor) SetFontFS(fsys ...fs.FS) {
 	e.fontFS = slices.Clone(fsys)
 	e.fontRenderer = nil
 	e.fontSourcesCache = nil
+	e.sharedFontPreparations = nil
 	e.fontMetrics = make(map[string]FontMetrics)
 }
 
@@ -646,6 +678,7 @@ func (e *Editor) SetRenderBackends(backends RenderBackends) {
 		return
 	}
 	fontsChanged := !sameBackend(e.backends.Fonts, backends.Fonts)
+	geomChanged := !sameBackend(e.backends.Geometry, backends.Geometry)
 	if !sameBackend(e.backends.FontResources, backends.FontResources) {
 		e.clearFontResourceCache()
 	}
@@ -653,6 +686,11 @@ func (e *Editor) SetRenderBackends(backends RenderBackends) {
 	e.fontRenderer = nil
 	if fontsChanged {
 		e.fontMetrics = make(map[string]FontMetrics)
+		e.sharedFontMetrics = nil
+		e.sharedFontPreparations = nil
+		e.sharedGlyphOutlines = nil
+	} else if geomChanged {
+		e.sharedGlyphOutlines = nil
 	}
 }
 
@@ -689,6 +727,9 @@ func (e *Editor) SetRuntime(runtime *Runtime) {
 	}
 	e.fontRenderer = nil
 	e.fontSourcesCache = newFontSourceCache(runtime)
+	e.sharedFontMetrics = nil
+	e.sharedGlyphOutlines = nil
+	e.sharedFontPreparations = nil
 	e.validatedPaths = nil
 	if e.source != nil {
 		source := *e.source
@@ -698,6 +739,112 @@ func (e *Editor) SetRuntime(runtime *Runtime) {
 		e.source.reader.pageContents = newRenderCache[pageContentKey, PageContent](runtime, 16<<20)
 		e.source.reader.stampSealCache = newStampSealCache(runtime)
 	}
+}
+
+// InheritRendererCache 继承已有渲染器的线程安全字体度量、字形轮廓与字体来源索引缓存，消除进入编辑态时的字体冷启动重读
+// 入参: src 源渲染器
+func (e *Editor) InheritRendererCache(src *Renderer) {
+	if e == nil || src == nil {
+		return
+	}
+	sameFontsBackend := sameBackend(e.backends.Fonts, src.backends.Fonts)
+	if sameFontsBackend {
+		if src.fontMetrics != nil {
+			e.sharedFontMetrics = src.fontMetrics
+		}
+		if sameBackend(e.backends.Geometry, src.backends.Geometry) && src.glyphOutlines != nil {
+			e.sharedGlyphOutlines = src.glyphOutlines
+		}
+		if src.fontPreparations != nil {
+			e.sharedFontPreparations = src.fontPreparations
+		}
+	}
+	if src.fontSourcesCache != nil && src.fontSourcesCache.shared != nil && src.fontSourcesCache.data != nil && src.fontSourcesCache.collections != nil && slices.Equal(e.fontDirs, src.fontDirs) && sameInheritFontFS(e.fontFS, src.fontFS) {
+		var resolved *renderCache[fontSourceKey, fontSourceResolved]
+		if sameFontsBackend && src.fontSourcesCache.resolved != nil {
+			resolved = src.fontSourcesCache.resolved
+		} else {
+			resolved = newRenderCache[fontSourceKey, fontSourceResolved](e.runtime, 64<<20)
+		}
+		e.fontSourcesCache = &fontSourceCache{
+			shared:      src.fontSourcesCache.shared,
+			data:        src.fontSourcesCache.data,
+			collections: src.fontSourcesCache.collections,
+			resolved:    resolved,
+			embedded:    src.fontSourcesCache.embedded,
+		}
+	}
+	if e.fontRenderer != nil {
+		e.fontRenderer.InheritCache(src, true)
+	}
+}
+
+// HasPendingSource 判断编辑器是否仍挂接有未完成的按页懒加载导入源
+// 返回: bool 是否存在待转换页面或延迟文档结构
+func (e *Editor) HasPendingSource() bool {
+	if e == nil || e.pendingImport == nil {
+		return false
+	}
+	return e.pendingImport.lazy.hasPendingWork()
+}
+
+// StepPendingSource 按单步粒度推进后台待转换页面或延迟文档结构，全部完成后自动收尾并释放导入会话
+// 入参: ctx 取消Context
+// 返回: bool 全部待处理导入源是否已完成, error 转换或取消错误
+func (e *Editor) StepPendingSource(ctx context.Context) (bool, error) {
+	if e == nil || e.pendingImport == nil {
+		return true, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	prevMat := e.materializingPending
+	e.materializingPending = true
+	done, err := e.pendingImport.lazy.stepPending(ctx)
+	e.materializingPending = prevMat
+	if err != nil {
+		return false, err
+	}
+	e.syncPendingReadySeq()
+	e.objectIndices = nil
+	if !done {
+		return false, nil
+	}
+	if err := e.EnsureComplete(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// EnsureComplete 补齐全部尚未转换的懒加载源页面与延迟文档结构并释放导入会话，已完成时幂等返回nil
+func (e *Editor) EnsureComplete(ctx context.Context) error {
+	if e == nil || e.pendingImport == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pending := e.pendingImport
+	mutated := e.revision != pending.baseRevision
+	prevMat := e.materializingPending
+	e.materializingPending = true
+	err := pending.lazy.completePending(ctx, mutated)
+	e.materializingPending = prevMat
+	if err != nil {
+		return err
+	}
+	e.syncPendingReadySeq()
+	e.invalidatePreviewPages(EditorChanges{All: true})
+	e.objectIndices = nil
+	closeErr := pending.close()
+	e.pendingImport = nil
+	return closeErr
 }
 
 // PageCount 获取当前页数
@@ -821,6 +968,11 @@ func (e *Editor) CopyPagesContext(ctx context.Context, indexes []int) ([]int, er
 	}
 	if len(indexes) == 0 {
 		return nil, nil
+	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
 	}
 	at := len(e.pages)
 	source, err := e.readerContext(ctx, nil)
@@ -987,6 +1139,9 @@ func (e *Editor) ResizePage(index int, width, height float64) error {
 // 返回: error 错误信息
 func (e *Editor) ResizePages(indexes []int, width, height float64) error {
 	if err := e.validatePageIndexes(indexes); err != nil {
+		return err
+	}
+	if err := e.ensurePendingPagesContext(context.Background(), indexes); err != nil {
 		return err
 	}
 	if !finite(width) || !finite(height) || width <= 0 || height <= 0 {
@@ -1476,6 +1631,18 @@ func (e *Editor) imageAlreadyOptimized(hash [32]byte, options CompressionOptions
 	return ok && recorded.ImageQuality() == options.ImageQuality() && recorded.ImageDPI() == options.ImageDPI()
 }
 
+// ensureMemoryID 为编辑器派生的内存只读快照分配稳定递增标识
+// 返回: uint64 内存快照标识
+func (e *Editor) ensureMemoryID() uint64 {
+	if e == nil {
+		return 0
+	}
+	if e.memoryID == 0 {
+		e.memoryID = nextReaderArchiveID.Add(1)
+	}
+	return e.memoryID
+}
+
 // newRenderer 使用编辑器字体来源和完整后端配置创建资源度量器
 // 入参: reader 当前文档快照
 // 返回: *Renderer 度量器
@@ -1485,7 +1652,170 @@ func (e *Editor) newRenderer(reader *Reader) *Renderer {
 	}
 	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), WithRenderBackends(e.backends), WithRenderCompatibility(e.compatibility))
 	renderer.fontSourcesCache = e.fontSourcesCache.child()
+	if e.sharedFontMetrics != nil {
+		renderer.fontMetrics = e.sharedFontMetrics
+	}
+	if e.sharedGlyphOutlines != nil {
+		renderer.glyphOutlines = e.sharedGlyphOutlines
+	}
+	if e.sharedFontPreparations != nil {
+		renderer.fontPreparations = e.sharedFontPreparations
+	}
 	return renderer
+}
+
+// close 释放懒加载导入源持有的底层会话资源
+// 返回: error 关闭错误
+func (p *editorPendingImport) close() error {
+	if p == nil || p.session == nil {
+		return nil
+	}
+	session := p.session
+	p.session = nil
+	p.lazy = nil
+	return session.Close()
+}
+
+// isPendingPageReady 判断指定页面标识是否已完成懒加载物化或非导入页
+// 入参: pageID 页面标识
+// 返回: bool 是否已就绪
+func (e *Editor) isPendingPageReady(pageID string) bool {
+	if e == nil || e.pendingImport == nil {
+		return true
+	}
+	srcIdx, ok := e.pendingImport.sourcePageByID[pageID]
+	if !ok {
+		return true
+	}
+	return e.pendingImport.session.Ready(srcIdx)
+}
+
+// ensurePendingPageContext 按需物化单个尚未转换的懒加载导入页面
+// 入参: ctx 取消Context, index 当前编辑器零基页面索引
+// 返回: error 转换或取消错误
+func (e *Editor) ensurePendingPageContext(ctx context.Context, index int) error {
+	if e == nil || e.pendingImport == nil || index < 0 || index >= len(e.pages) {
+		return nil
+	}
+	srcIdx, ok := e.pendingImport.sourcePageByID[e.pages[index].ID]
+	if !ok || e.pendingImport.session.Ready(srcIdx) {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	prevMat := e.materializingPending
+	e.materializingPending = true
+	err := e.pendingImport.lazy.materializePage(ctx, srcIdx)
+	e.materializingPending = prevMat
+	if err == nil {
+		e.markPendingPageReady(index)
+		e.invalidatePreviewPages(EditorChanges{Pages: []int{index}})
+		e.objectIndices = nil
+	}
+	return err
+}
+
+// markPendingPageReady 为新完成懒加载物化的页面分配递增物化序号并记录初始干净页面
+func (e *Editor) markPendingPageReady(index int) {
+	if e == nil || e.pendingImport == nil || index < 0 || index >= len(e.pages) {
+		return
+	}
+	page := e.pages[index]
+	if page.ID == "" {
+		return
+	}
+	if e.pendingState == nil {
+		e.pendingState = &editorPendingState{
+			readySeq:     make(map[string]uint64),
+			initialPages: make(map[string]PageContent),
+		}
+	}
+	if e.pendingState.readySeq[page.ID] != 0 {
+		return
+	}
+	e.pendingState.seq++
+	e.pendingState.readySeq[page.ID] = e.pendingState.seq
+	e.pendingState.initialPages[page.ID] = page
+	e.pendingMatSeq = e.pendingState.seq
+}
+
+// syncPendingReadySeq 同步所有已在底层导入会话就绪的源页物化序号并失效预览缓存
+func (e *Editor) syncPendingReadySeq() {
+	if e == nil || e.pendingImport == nil {
+		return
+	}
+	var dirty []int
+	for i, page := range e.pages {
+		srcIdx, ok := e.pendingImport.sourcePageByID[page.ID]
+		if !ok || !e.pendingImport.session.Ready(srcIdx) {
+			continue
+		}
+		if e.pendingState == nil || e.pendingState.readySeq[page.ID] == 0 {
+			e.markPendingPageReady(i)
+			dirty = append(dirty, i)
+		}
+	}
+	if len(dirty) > 0 {
+		e.invalidatePreviewPages(EditorChanges{Pages: dirty})
+	}
+}
+
+// ensurePendingPagesContext 批量按需物化指定索引列表中尚未转换的懒加载导入页面
+// 入参: ctx 取消Context, indexes 当前编辑器零基页面索引列表
+// 返回: error 转换或取消错误
+func (e *Editor) ensurePendingPagesContext(ctx context.Context, indexes []int) error {
+	if e == nil || e.pendingImport == nil || len(indexes) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var srcIndices []int
+	var dirty []int
+	for _, index := range indexes {
+		if index < 0 || index >= len(e.pages) {
+			continue
+		}
+		srcIdx, ok := e.pendingImport.sourcePageByID[e.pages[index].ID]
+		if !ok || e.pendingImport.session.Ready(srcIdx) {
+			continue
+		}
+		srcIndices = append(srcIndices, srcIdx)
+		dirty = append(dirty, index)
+	}
+	if len(srcIndices) == 0 {
+		return nil
+	}
+	prevMat := e.materializingPending
+	e.materializingPending = true
+	err := e.pendingImport.lazy.materializePages(ctx, srcIndices)
+	e.materializingPending = prevMat
+	if err == nil {
+		for _, idx := range dirty {
+			e.markPendingPageReady(idx)
+		}
+		e.invalidatePreviewPages(EditorChanges{Pages: dirty})
+		e.objectIndices = nil
+	}
+	return err
+}
+
+// ensurePendingNavigationContext 按需补齐懒加载导入源中延后解析的大纲、附件与文档动作
+// 入参: ctx 取消Context
+// 返回: error 解析或取消错误
+func (e *Editor) ensurePendingNavigationContext(ctx context.Context) error {
+	if e == nil || e.pendingImport == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	prevMat := e.materializingPending
+	e.materializingPending = true
+	err := e.pendingImport.lazy.ensurePendingNavigation(ctx)
+	e.materializingPending = prevMat
+	return err
 }
 
 // page 按索引获取内部页面
@@ -1504,6 +1834,11 @@ func (e *Editor) pageContext(ctx context.Context, index int) (*PageContent, erro
 	}
 	if index < 0 || index >= len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", index)
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingPageContext(ctx, index); err != nil {
+			return nil, err
+		}
 	}
 	if e.source != nil {
 		if err := e.loadSourcePageContext(ctx, index); err != nil {
@@ -1553,9 +1888,22 @@ func (e *Editor) nextID() (string, error) {
 // 入参: page 页面索引, id 对象标识
 // 返回: *Layer 所属图层, int 对象索引, error 错误信息
 func (e *Editor) findObject(page int, id string) (*Layer, int, error) {
-	content, err := e.page(page)
+	return e.findObjectContext(context.Background(), page, id)
+}
+
+// findObjectContext 按取消上下文查找页面各图层中的对象，原始页按需物化XML来源与继承样式
+// 入参: ctx 取消Context, page 页面索引, id 对象标识
+// 返回: *Layer 所属图层, int 对象索引, error 查找或取消错误
+func (e *Editor) findObjectContext(ctx context.Context, page int, id string) (*Layer, int, error) {
+	content, err := e.pageContext(ctx, page)
 	if err != nil {
 		return nil, 0, err
+	}
+	if e.originalPage(page) {
+		if err := e.ensureSourcePageXMLContext(ctx, page); err != nil {
+			return nil, 0, err
+		}
+		content = &e.pages[page]
 	}
 	if position, ok := e.objectPositions(content)[id]; ok {
 		return &content.Content.Layer[position.layer], position.index, nil

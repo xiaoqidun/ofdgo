@@ -142,6 +142,7 @@ func (p *pdfImporter) mediaInstance(id string, target pdfgo.Annotation, page int
 	if p.mediaInstances == nil {
 		p.mediaInstances = make(map[pdfMediaInstanceKey]pdfMediaResource)
 	}
+	p.recordUndoMediaInstance(key)
 	p.mediaInstances[key] = pdfMediaResource{ID: copy, Dictionary: target.Dictionary}
 	return copy, nil
 }
@@ -178,6 +179,7 @@ func (p *pdfImporter) mediaResource(ctx context.Context, file pdfgo.FileSpecific
 	if p.mediaResources == nil {
 		p.mediaResources = make(map[pdfMediaFileKey]pdfMediaResource)
 	}
+	p.recordUndoMediaResource(key)
 	p.mediaResources[key] = pdfMediaResource{ID: id, Dictionary: file.Dictionary}
 	return id, ctx.Err()
 }
@@ -686,6 +688,7 @@ func (p *pdfImporter) attachmentFile(name string, data []byte) (string, error) {
 	if p.attachmentIDs == nil {
 		p.attachmentIDs = make(map[pdfAttachmentKey]string)
 	}
+	p.recordUndoAttachmentID(key)
 	p.attachmentIDs[key] = id
 	if name != key.name {
 		p.warning(pdfgo.Diagnostic{Message: "PDF attachment name trailing NUL removed; file data retained"})
@@ -1013,6 +1016,7 @@ func (p *pdfImporter) renditionResources(screen pdfgo.Reference, strict bool) ([
 			resources = append(resources, pdfRenditionResource{ID: id, Kind: kind})
 		}
 	}
+	p.recordUndoRenditionMedia(screen)
 	p.renditions.media[screen] = resources
 	return resources, p.ctx.Err()
 }
@@ -1260,6 +1264,7 @@ func (p *pdfImporter) threeDAnnotation(ctx context.Context, page *pdfgo.Page, an
 			p.modelAttachments = make(map[*pdfgo.Stream]string)
 		}
 		if len(p.modelAttachments) < pdfModelAttachmentLimit {
+			p.recordUndoModelAttachment(source.Stream)
 			p.modelAttachments[source.Stream] = id
 		}
 	}

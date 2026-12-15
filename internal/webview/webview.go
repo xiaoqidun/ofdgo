@@ -408,6 +408,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	winOptions.FastResourceHandler = h.fastResource
 	winOptions.ResourceHandler = h.resource
 	winOptions.Bindings = bindings
+	winOptions.OnNotify = h.notify
 	winOptions.OnDrop = h.openPaths
 	winOptions.OnTitleBarChanged = func(info guigo.TitleBarInfo) {
 		h.emit("ofdgo.window", info)
@@ -1340,18 +1341,9 @@ func extractFastURLPath(rawURL string) (string, bool) {
 // 返回: *guigo.Resource 纯内存资源响应
 func buildMemoryResource(method string, data []byte, contentType, cacheControl, etag, rangeHeader string) *guigo.Resource {
 	size := int64(len(data))
-	headers := http.Header{
-		"Content-Type":          {contentType},
-		"Content-Length":        {strconv.FormatInt(size, 10)},
-		"Cache-Control":         {cacheControl},
-		"Accept-Ranges":         {"bytes"},
-		"X-OFDGo-Build-Version": {build.Version},
-	}
-	if etag != "" {
-		headers.Set("ETag", etag)
-	}
 	status := http.StatusOK
 	body := data
+	rawHeaders := "Accept-Ranges: bytes\r\nX-OFDGo-Build-Version: " + build.Version + "\r\n"
 	if rangeHeader != "" && method == http.MethodGet {
 		start, length, ok := parseByteRange(rangeHeader, size)
 		if !ok {
@@ -1359,13 +1351,21 @@ func buildMemoryResource(method string, data []byte, contentType, cacheControl, 
 		}
 		status = http.StatusPartialContent
 		body = data[start : start+length]
-		headers.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
-		headers.Set("Content-Length", strconv.FormatInt(length, 10))
+		rawHeaders = fmt.Sprintf("Content-Range: bytes %d-%d/%d\r\nContent-Length: %d\r\nAccept-Ranges: bytes\r\nX-OFDGo-Build-Version: %s\r\n", start, start+length-1, size, length, build.Version)
+	} else if method == http.MethodHead {
+		rawHeaders = "Content-Length: " + strconv.FormatInt(size, 10) + "\r\nAccept-Ranges: bytes\r\nX-OFDGo-Build-Version: " + build.Version + "\r\n"
 	}
 	if method == http.MethodHead || len(body) == 0 {
 		body = emptyResourceBytes
 	}
-	return &guigo.Resource{StatusCode: status, Header: headers, Bytes: body}
+	return &guigo.Resource{
+		StatusCode:   status,
+		ContentType:  contentType,
+		CacheControl: cacheControl,
+		ETag:         etag,
+		RawHeaders:   rawHeaders,
+		Bytes:        body,
+	}
 }
 
 // rawPayloadMessage 将页面文本、注解或对象字段归一化为可零拷贝内嵌的JSON原始字节
@@ -1429,6 +1429,40 @@ func marshalNoEscapeFrame(meta any, tail []byte) ([]byte, error) {
 	copy(frame[4:], raw)
 	copy(frame[4+len(raw):], tail)
 	return frame, nil
+}
+
+// marshalNoEscapeFrameParts 以零拷贝多段切片拼装4字节小端长度前缀、无转义元数据JSON与尾部原始字节
+// 入参: meta 元数据值, tail 尾部原始字节切片
+// 返回: [][]byte 多段帧切片, func() 写完后归还缓冲池的释放回调, error 编码错误
+func marshalNoEscapeFrameParts(meta any, tail []byte) ([][]byte, func(), error) {
+	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
+	jb.buf.Reset()
+	jb.buf.Write([]byte{0, 0, 0, 0})
+	if err := jb.enc.Encode(meta); err != nil {
+		putNoEscapeJSONBuffer(jb)
+		return nil, nil, err
+	}
+	raw := jb.buf.Bytes()
+	if len(raw) > 4 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	metaLen := len(raw) - 4
+	if metaLen > math.MaxUint32 {
+		putNoEscapeJSONBuffer(jb)
+		return nil, nil, fmt.Errorf("元数据体积超出帧上限")
+	}
+	binary.LittleEndian.PutUint32(raw[:4], uint32(metaLen))
+	parts := [][]byte{raw}
+	if len(tail) > 0 {
+		parts = append(parts, tail)
+	}
+	var releaseOnce sync.Once
+	discard := func() {
+		releaseOnce.Do(func() {
+			putNoEscapeJSONBuffer(jb)
+		})
+	}
+	return parts, discard, nil
 }
 
 // marshalCallRawJSON 将响应值以无HTML转义方式封装为application/json直出Result
@@ -3220,23 +3254,24 @@ func (h *host) fastStreamResource(method, id string, wantPayload bool, rangeHead
 	if isPrint {
 		cacheControl = "private, max-age=3600"
 	}
-	headers := http.Header{
-		"Content-Type":          {contentType},
-		"Content-Length":        {strconv.FormatInt(size, 10)},
-		"Cache-Control":         {cacheControl},
-		"Accept-Ranges":         {"bytes"},
-		"X-OFDGo-Build-Version": {build.Version},
-	}
 	status := http.StatusOK
+	rawHeaders := "Accept-Ranges: bytes\r\nX-OFDGo-Build-Version: " + build.Version + "\r\n"
 	if isGet && rangeHeader != "" {
 		status = http.StatusPartialContent
-		headers.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
-		headers.Set("Content-Length", strconv.FormatInt(length, 10))
+		rawHeaders = fmt.Sprintf("Content-Range: bytes %d-%d/%d\r\nContent-Length: %d\r\nAccept-Ranges: bytes\r\nX-OFDGo-Build-Version: %s\r\n", start, start+length-1, size, length, build.Version)
+	} else if !isGet {
+		rawHeaders = "Content-Length: " + strconv.FormatInt(size, 10) + "\r\nAccept-Ranges: bytes\r\nX-OFDGo-Build-Version: " + build.Version + "\r\n"
 	}
 	if slice == nil {
 		slice = emptyResourceBytes
 	}
-	return &guigo.Resource{StatusCode: status, Header: headers, Bytes: slice}, true
+	return &guigo.Resource{
+		StatusCode:   status,
+		ContentType:  contentType,
+		CacheControl: cacheControl,
+		RawHeaders:   rawHeaders,
+		Bytes:        slice,
+	}, true
 }
 
 // fastResource 在WebView原生线程同步直出纯内存文档资源、静态资产及16MiB以内内存流，免后台调度与管道拷贝
@@ -3329,13 +3364,11 @@ func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*g
 	}
 	if etag != "" && matchETag(ifNoneMatch, etag) {
 		return &guigo.Resource{
-			StatusCode: http.StatusNotModified,
-			Header: http.Header{
-				"Content-Type":          {contentType},
-				"Cache-Control":         {cacheControl},
-				"ETag":                  {etag},
-				"X-OFDGo-Build-Version": {build.Version},
-			},
+			StatusCode:   http.StatusNotModified,
+			ContentType:  contentType,
+			CacheControl: cacheControl,
+			ETag:         etag,
+			RawHeaders:   "X-OFDGo-Build-Version: " + build.Version + "\r\n",
 		}, true
 	}
 	if method == http.MethodGet && len(data) > fastResourceMaxBytes {
@@ -3475,13 +3508,13 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 			}
 		}
 		if etag != "" && matchETag(r.Header.Get("If-None-Match"), etag) {
-			notModHeaders := http.Header{
-				"Content-Type":          {contentType},
-				"Cache-Control":         {cacheControl},
-				"ETag":                  {etag},
-				"X-OFDGo-Build-Version": {build.Version},
-			}
-			return &guigo.Resource{StatusCode: http.StatusNotModified, Header: notModHeaders}, nil
+			return &guigo.Resource{
+				StatusCode:   http.StatusNotModified,
+				ContentType:  contentType,
+				CacheControl: cacheControl,
+				ETag:         etag,
+				RawHeaders:   "X-OFDGo-Build-Version: " + build.Version + "\r\n",
+			}, nil
 		}
 		return buildMemoryResource(r.Method, data, contentType, cacheControl, etag, rangeHeader), nil
 	}
@@ -3496,12 +3529,8 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		}
 		contentType = http.DetectContentType(header)
 	}
-	headers := http.Header{"Content-Type": {contentType}, "Content-Length": {strconv.FormatInt(size, 10)}, "Cache-Control": {cacheControl}, "Accept-Ranges": {"bytes"}}
-	if etag != "" {
-		headers.Set("ETag", etag)
-	}
-	headers.Set("X-OFDGo-Build-Version", build.Version)
 	start, length, status := int64(0), size, http.StatusOK
+	rawHeaders := "Content-Length: " + strconv.FormatInt(size, 10) + "\r\nAccept-Ranges: bytes\r\nX-OFDGo-Build-Version: " + build.Version + "\r\n"
 	if rangeHeader != "" && r.Method == http.MethodGet {
 		rangeStart, rangeLength, ok := parseByteRange(rangeHeader, size)
 		if !ok {
@@ -3509,8 +3538,7 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		}
 		start, length = rangeStart, rangeLength
 		status = http.StatusPartialContent
-		headers.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
-		headers.Set("Content-Length", strconv.FormatInt(length, 10))
+		rawHeaders = fmt.Sprintf("Content-Range: bytes %d-%d/%d\r\nContent-Length: %d\r\nAccept-Ranges: bytes\r\nX-OFDGo-Build-Version: %s\r\n", start, start+length-1, size, length, build.Version)
 	}
 	if svgRelease != nil {
 		remove := r.Method == http.MethodGet && start+length >= size
@@ -3525,7 +3553,14 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		length = 0
 	}
 	transferred = true
-	return &guigo.Resource{Body: &resourceReader{SectionReader: io.NewSectionReader(reader, start, length), close: close}, StatusCode: status, Header: headers}, nil
+	return &guigo.Resource{
+		Body:         &resourceReader{SectionReader: io.NewSectionReader(reader, start, length), close: close},
+		StatusCode:   status,
+		ContentType:  contentType,
+		CacheControl: cacheControl,
+		ETag:         etag,
+		RawHeaders:   rawHeaders,
+	}, nil
 }
 
 // serveMemoryResource 通过HTTP回退通道直读文档只读内存资源、一次性大SVG流与大JSON载荷流
@@ -3825,6 +3860,16 @@ func (h *host) flushLaunch() error {
 			}
 			h.launchMu.Unlock()
 		}
+	}
+}
+
+// notify 处理前端通过window.guigo.notify发出的单向无回包宿主通知
+// 入参: ctx 页面Context, name 通知名称, value 通知参数
+func (h *host) notify(ctx context.Context, name string, value any) {
+	op := strings.TrimPrefix(name, "ofdgo.host.")
+	switch op {
+	case "release", "drop.release", "title", "window.drag", "engine.cancel":
+		_, _ = h.call(ctx, op, value)
 	}
 }
 
@@ -4643,14 +4688,14 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 				}
 			}
 			meta["hasNativeFile"] = hasNative
-			frame, err := marshalNoEscapeFrame(meta, svgBytes)
+			parts, discard, err := marshalNoEscapeFrameParts(meta, svgBytes)
 			if err != nil {
 				if hasManaged {
 					h.discard(meta)
 				}
 				return guigo.Result{}, err
 			}
-			return guigo.Result{RawBytes: frame, ContentType: "application/octet-stream"}, nil
+			return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
 		}
 	}
 	if succeeded && callName == "ofdgoPageText" {

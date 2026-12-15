@@ -1616,6 +1616,9 @@ func (p *pdfImporter) compositeIsolatedGroupRaster(node pdfCompositeNode) (bool,
 			if p.isolatedGroupImages == nil {
 				p.isolatedGroupImages = make(map[pdfIsolatedGroupKey]pdfIsolatedGroupImage)
 			}
+			if _, existed := p.isolatedGroupImages[cacheKey]; !existed {
+				p.recordUndoIsolatedGroupImage(cacheKey)
+			}
 			p.isolatedGroupImages[cacheKey] = cached
 		}
 	}
@@ -1726,7 +1729,14 @@ func (p *pdfImporter) effectiveStructureSequence(sequence *pdfgo.ContentSequence
 // 入参: ctx 取消上下文
 // 返回: error 模板页编码或注册错误
 func (p *pdfImporter) promoteTemplatePages(ctx context.Context) error {
-	return p.editor.promoteStaticTemplateEdges(ctx, p.structureBoundObjectIDs())
+	return p.promoteTemplatePagesWithBackup(ctx, nil)
+}
+
+// promoteTemplatePagesWithBackup 提升重复静态边缘对象为模板页并按页触发写时复制回调
+// 入参: ctx 取消上下文, onModify 首次修改指定页面前的回调，可为nil
+// 返回: error 模板页编码或注册错误
+func (p *pdfImporter) promoteTemplatePagesWithBackup(ctx context.Context, onModify func(int)) error {
+	return p.editor.promoteStaticTemplateEdgesWithBackup(ctx, p.structureBoundObjectIDs(), onModify)
 }
 
 // structureBoundObjectIDs 收集已绑定逻辑结构树的对象标识，避免提升模板破坏结构引用

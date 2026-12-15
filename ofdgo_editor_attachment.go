@@ -70,6 +70,11 @@ func (e *Editor) AttachmentsContext(ctx context.Context) ([]Attachment, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if e.source == nil {
 		return nil, nil
 	}
@@ -89,6 +94,11 @@ func (e *Editor) AddAttachment(name string, data []byte) (string, error) {
 func (e *Editor) AddAttachmentContext(ctx context.Context, name string, data []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return "", err
+		}
 	}
 	if err := validateAttachmentName(name); err != nil {
 		return "", err
@@ -329,6 +339,11 @@ func (e *Editor) DeleteAttachment(id string) error {
 // 入参: ctx 取消上下文, id 附件标识
 // 返回: error 结构或取消错误
 func (e *Editor) DeleteAttachmentContext(ctx context.Context, id string) error {
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return err
+		}
+	}
 	return e.editAttachment(ctx, id, func([]byte, *editorXML, map[string][]byte) ([]byte, error) {
 		return nil, nil
 	})

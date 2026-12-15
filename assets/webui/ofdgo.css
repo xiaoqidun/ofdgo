@@ -4029,7 +4029,6 @@ button.outline-link:hover {
 	overflow: hidden;
 	contain: strict;
 	isolation: isolate;
-	transform: translateZ(0);
 	border: 1px solid var(--line);
 	background: #ffffff;
 	color: #9aa6b1;
@@ -4397,20 +4396,38 @@ button.outline-link:hover {
 	display: block;
 }
 
-.editing .svg-host,
-.editing .page-shell,
-.editing .page-surface > .ofd-svg {
+.editing .svg-host {
 	overflow: visible;
 }
 
-.editing .svg-host.virtual-pages > .page-shell,
-.editing .page-shell {
+.editing .page-shell.editing-active,
+.editing .page-shell.editing-active .page-surface > .ofd-svg {
+	overflow: visible;
+}
+
+.editing .svg-host.virtual-pages > .page-shell.editing-active,
+.editing .page-shell.editing-active {
 	contain: layout style;
 	content-visibility: visible;
 }
 
-.editing .page-surface > .ofd-svg {
+.editing .page-shell.editing-active .page-surface > .ofd-svg {
 	contain: layout style;
+}
+
+.edit-drag-overlay {
+	position: absolute;
+	inset: 0;
+	z-index: 6;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+	overflow: visible;
+	will-change: transform;
+}
+
+.edit-drag-hidden {
+	visibility: hidden;
 }
 
 .editing-select .text-run > span {

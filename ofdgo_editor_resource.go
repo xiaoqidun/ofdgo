@@ -545,6 +545,11 @@ func resourceActionMatches(action Action, kind, id string) bool {
 // 入参: ctx 取消上下文
 // 返回: []ResourceInfo 资源及引用位置, error 快照或结构错误
 func (e *Editor) Resources(ctx context.Context) ([]ResourceInfo, error) {
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
 		return nil, err

@@ -320,6 +320,7 @@ func NewRenderer(reader *Reader, opts ...RendererOption) *Renderer {
 		backendStates:         make(map[any]any),
 	}
 	r.resetFontCache()
+	r.syncBoundSnapshot(reader)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(r)
@@ -639,8 +640,9 @@ func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 			r.scopedComposites = nil
 		}
 		r.imageCache = newRenderCache[string, image.Image](r.runtime(), imageCacheLimit)
-		r.templatePages = nil
 		clear(r.templatePageCache)
+		r.sharedBackendMu.Lock()
+		r.templatePages = nil
 		var nextShared map[any]any
 		if r.sharedBackendStates != nil {
 			nextShared = make(map[any]any, len(r.sharedBackendStates))
@@ -650,9 +652,12 @@ func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 				}
 			}
 		}
+		r.sharedBackendMu.Unlock()
 		r.resetFontCache()
 		if nextShared != nil {
+			r.sharedBackendMu.Lock()
 			r.sharedBackendStates = nextShared
+			r.sharedBackendMu.Unlock()
 		}
 	}
 }

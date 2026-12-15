@@ -254,6 +254,7 @@ func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
 	if clonePages {
 		source.pages = maps.Clone(src.pages)
 		source.origins = maps.Clone(src.origins)
+		source.objectPage = maps.Clone(src.objectPage)
 	}
 	return &source
 }
@@ -653,6 +654,20 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	state.validatedPaths = e.validatedPaths
 	state.encryption, state.encHold, state.output, state.OnWriteProgress = e.encryption, e.encHold, e.output, e.OnWriteProgress
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile
+	state.memoryID = e.memoryID
+	state.sharedFontMetrics, state.sharedGlyphOutlines, state.sharedFontPreparations = e.sharedFontMetrics, e.sharedGlyphOutlines, e.sharedFontPreparations
+	state.pendingImport, state.pendingState = e.pendingImport, e.pendingState
+	if ps := e.pendingState; ps != nil && ps.seq > state.pendingMatSeq {
+		for i := range state.pages {
+			id := state.pages[i].ID
+			if ps.readySeq[id] > state.pendingMatSeq {
+				if initPage, ok := ps.initialPages[id]; ok {
+					state.pages[i] = initPage
+				}
+			}
+		}
+		state.pendingMatSeq = ps.seq
+	}
 	*e = state
 	e.syncLoadedSourcePages()
 }
@@ -1261,11 +1276,12 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 				beforePages[i], afterPages[i] = page, e.pages[index]
 			}
 			beforeOrigins, afterOrigins := diffEditorOrigins(before.origins, e.origins)
+			beforeMatSeq, afterMatSeq := before.pendingMatSeq, e.pendingMatSeq
 			change.undo = func(e *Editor) {
-				e.applyPageDelta(indexes, beforePages, beforeOrigins)
+				e.applyPageDelta(indexes, beforePages, beforeOrigins, beforeMatSeq)
 			}
 			change.redo = func(e *Editor) {
-				e.applyPageDelta(indexes, afterPages, afterOrigins)
+				e.applyPageDelta(indexes, afterPages, afterOrigins, afterMatSeq)
 			}
 			return
 		}
@@ -1357,16 +1373,24 @@ func (e *Editor) canRecordPageDelta(before *Editor, scope EditorChanges) bool {
 }
 
 // applyPageDelta 应用按页增量快照，仅替换变动页面和变动的原文映射键
-// 入参: indexes 受影响页码, pages 目标页面内容, origins 变动的原文映射项
-func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []editorOriginChange) {
+func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []editorOriginChange, snapSeq uint64) {
+	ps := e.pendingState
 	for i, index := range indexes {
 		page := pages[i]
+		if ps != nil && ps.seq > snapSeq && ps.readySeq[page.ID] > snapSeq {
+			if initPage, ok := ps.initialPages[page.ID]; ok {
+				page = initPage
+			}
+		}
 		if isUnloadedSourcePage(page) && e.source != nil {
 			if src := e.source.pages[page.ID]; src != nil && src.original != nil {
 				page = editorSourceInitialPage(src)
 			}
 		}
 		e.pages[index] = page
+	}
+	if ps != nil {
+		e.pendingMatSeq = ps.seq
 	}
 	if len(origins) != 0 {
 		if e.origins == nil {
@@ -1400,6 +1424,11 @@ func (e *Editor) rollbackLoadedSourcePages() {
 		for id := range src.nodes {
 			if cur := e.source.origins[id]; cur != nil && cur.page == src {
 				delete(e.source.origins, id)
+			}
+		}
+		for id, mappedPageID := range e.source.objectPage {
+			if mappedPageID == page.ID {
+				delete(e.source.objectPage, id)
 			}
 		}
 	}
@@ -1493,6 +1522,9 @@ func (e *Editor) transactionFontsChanged(before *Editor, scope EditorChanges) bo
 // markFontChange 标记新增或升级字体声明，同步刷新最近变更、当前事务及待消费跟踪集合
 // 入参: id 字体资源标识, upgraded 是否为升级同源旧字体
 func (e *Editor) markFontChange(id string, upgraded bool) {
+	if e.materializingPending {
+		return
+	}
 	e.changes.FontsChanged = true
 	if e.transactionChanges != nil {
 		e.transactionChanges.FontsChanged = true
@@ -1703,6 +1735,11 @@ func (e *Editor) recordChange(pages ...int) *editorChange {
 // 入参: scope 变更范围
 // 返回: *editorChange 可补充回放操作的记录
 func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
+	if e.materializingPending {
+		e.invalidatePreviewPages(scope)
+		e.objectIndices = nil
+		return nil
+	}
 	consumed := e.consumePendingFonts(scope)
 	if len(consumed) != 0 {
 		scope.FontsChanged = true

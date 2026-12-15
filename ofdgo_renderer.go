@@ -24,6 +24,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 )
@@ -73,7 +74,13 @@ type Renderer struct {
 	backends              RenderBackends
 	rasterDisabled        bool
 	backendStates         map[any]any
+	sharedBackendMu       sync.RWMutex
 	sharedBackendStates   map[any]any
+	forkMu                sync.Mutex
+	boundFiles            map[string][]byte
+	boundFonts            map[string]*Font
+	boundLiveStore        *readerLiveStore
+	boundOverwriteRev     uint64
 	resolvedFonts         map[resolvedFontKey]resolvedFontResult
 	preparedFonts         map[string]*PreparedFont
 	preparedNativeFonts   map[string]*PreparedFont
@@ -243,13 +250,10 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 	if shareImage {
 		maps.Copy(tplCache, src.templatePageCache)
 	}
-	var sharedStates map[any]any
-	if cloneSharedStates {
-		sharedStates = make(map[any]any, len(src.sharedBackendStates))
-		maps.Copy(sharedStates, src.sharedBackendStates)
-	} else {
-		sharedStates = src.sharedBackendStates
-	}
+	src.sharedBackendMu.RLock()
+	sharedStates := make(map[any]any, len(src.sharedBackendStates))
+	maps.Copy(sharedStates, src.sharedBackendStates)
+	src.sharedBackendMu.RUnlock()
 	_, drawParams := reader.currentDrawParams()
 	_, composites := reader.currentComposites()
 	next := &Renderer{
@@ -280,6 +284,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 		transparentBackground: src.transparentBackground,
 		compatibility:         src.compatibility,
 	}
+	next.syncBoundSnapshot(reader)
 	if shareImage {
 		next.templatePages = src.sharedTemplateCache()
 	}
@@ -337,10 +342,69 @@ func sameUnindexedReaderSource(left, right *Reader) bool {
 	if left.zip != right.zip || left.encryptedSource() != right.encryptedSource() || left.path != right.path {
 		return false
 	}
+	if left.memoryID != 0 && right.memoryID != 0 && left.memoryID != right.memoryID {
+		return false
+	}
 	if left.sourceFile == nil && right.sourceFile == nil {
 		return true
 	}
 	return left.sourceFile != nil && right.sourceFile != nil && os.SameFile(left.sourceFile, right.sourceFile)
+}
+
+// appendOnlyOverlayFiles 判断内存覆盖映射是否为只读纯追加演进，旧路径未改写且不覆写底层归档条目
+// 入参: prev 旧文件映射, next 新文件映射, base 基准阅读器
+// 返回: bool 是否为纯追加演进
+func appendOnlyOverlayFiles(prev, next map[string][]byte, base *Reader) bool {
+	if len(prev) == 0 && len(next) == 0 {
+		return true
+	}
+	if len(prev) > len(next) {
+		return false
+	}
+	if len(prev) > 0 && sameMapPointer(prev, next) {
+		return true
+	}
+	for name, oldData := range prev {
+		newData, ok := next[name]
+		if !ok || !sameByteSlice(oldData, newData) {
+			return false
+		}
+	}
+	if base != nil && (len(base.fileIndex) > 0 || base.encryptedSource() != nil) {
+		enc := base.encryptedSource()
+		for name := range next {
+			if _, existed := prev[name]; existed {
+				continue
+			}
+			clean := cleanPackagePath(name)
+			if _, inZip := base.fileIndex[clean]; inZip || (enc != nil && enc.has(clean)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// appendOnlyFontCache 判断文档字体映射是否为纯追加演进，原有字体定义保持不变
+// 入参: prev 旧字体映射, next 新字体映射
+// 返回: bool 是否为纯追加演进
+func appendOnlyFontCache(prev, next map[string]*Font) bool {
+	if len(prev) == 0 {
+		return true
+	}
+	if len(prev) > len(next) {
+		return false
+	}
+	if sameMapPointer(prev, next) {
+		return true
+	}
+	for id, oldFont := range prev {
+		newFont, ok := next[id]
+		if !ok || (oldFont != newFont && (oldFont == nil || newFont == nil || *oldFont != *newFont)) {
+			return false
+		}
+	}
+	return true
 }
 
 // mergeGraphicObjectAlpha 合并图形对象透明度
@@ -548,20 +612,30 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 			embedded:    src.fontSourcesCache.embedded,
 		}
 	}
-	if sameBackend(r.backends.SVG, src.backends.SVG) && src.sharedBackendStates != nil {
-		if cache, ok := src.sharedBackendStates[svgResourceCacheKey{}].(*renderCache[svgImageResourceKey, SVGImage]); ok && cache != nil {
+	if sameBackend(r.backends.SVG, src.backends.SVG) {
+		src.sharedBackendMu.RLock()
+		resCache, _ := src.sharedBackendStates[svgResourceCacheKey{}].(*renderCache[svgImageResourceKey, SVGImage])
+		idxCache, _ := src.sharedBackendStates[svgImageIndexCacheKey{}].(*renderCache[svgImageIndexKey, svgImageIndexEntry])
+		var stampCache *renderCache[svgStampKey, *svgStampFragment]
+		if isDefaultStampBackends(r.backends) && isDefaultStampBackends(src.backends) && sameFontsBackend && slices.Equal(r.fontDirs, src.fontDirs) && sameInheritFontFS(r.fontFS, src.fontFS) {
+			stampCache, _ = src.sharedBackendStates[svgStampCacheKey{}].(*renderCache[svgStampKey, *svgStampFragment])
+		}
+		src.sharedBackendMu.RUnlock()
+		if resCache != nil || idxCache != nil || stampCache != nil {
+			r.sharedBackendMu.Lock()
 			if r.sharedBackendStates == nil {
 				r.sharedBackendStates = make(map[any]any)
 			}
-			r.sharedBackendStates[svgResourceCacheKey{}] = cache
-		}
-		if isDefaultStampBackends(r.backends) && isDefaultStampBackends(src.backends) && sameFontsBackend && slices.Equal(r.fontDirs, src.fontDirs) && sameInheritFontFS(r.fontFS, src.fontFS) {
-			if cache, ok := src.sharedBackendStates[svgStampCacheKey{}].(*renderCache[svgStampKey, *svgStampFragment]); ok && cache != nil {
-				if r.sharedBackendStates == nil {
-					r.sharedBackendStates = make(map[any]any)
-				}
-				r.sharedBackendStates[svgStampCacheKey{}] = cache
+			if resCache != nil {
+				r.sharedBackendStates[svgResourceCacheKey{}] = resCache
 			}
+			if idxCache != nil {
+				r.sharedBackendStates[svgImageIndexCacheKey{}] = idxCache
+			}
+			if stampCache != nil {
+				r.sharedBackendStates[svgStampCacheKey{}] = stampCache
+			}
+			r.sharedBackendMu.Unlock()
 		}
 	}
 }
@@ -578,6 +652,8 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	r.forkMu.Lock()
+	defer r.forkMu.Unlock()
 	reader, err := r.reader.Fork(ctx)
 	if err != nil {
 		return nil, err
@@ -660,6 +736,7 @@ func (r *Renderer) ClearCache() {
 		}
 	}
 	r.backendStates = make(map[any]any)
+	r.sharedBackendMu.Lock()
 	for _, state := range r.sharedBackendStates {
 		if cache, ok := state.(interface{ clear() }); ok {
 			cache.clear()
@@ -668,9 +745,10 @@ func (r *Renderer) ClearCache() {
 		}
 	}
 	r.sharedBackendStates = make(map[any]any)
+	r.templatePages = nil
+	r.sharedBackendMu.Unlock()
 	r.imageCache = newRenderCache[string, image.Image](r.runtime(), imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
-	r.templatePages = nil
 	r.transparentEdges = nil
 	r.renderRGBA = nil
 	r.pngEncoder = nil
@@ -743,11 +821,13 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.transparentEdges = nil
 	r.renderRGBA = nil
 	r.pngEncoder = nil
+	r.syncBoundSnapshot(reader)
 	r.resetFontCache()
 }
 
 // RebindReaderIncremental 为同源同Runtime增量快照重绑阅读器，清除页面作用域与陈旧模板页并保留跨页派生缓存
-// 调用方须保证新旧快照隶属同一文档与同一Runtime且未原地篡改旧路径只读资源，跨Runtime、归档标识不一致或不同来源将退化为完全重绑，含新旧内存覆写时自动重建imageCache并清理共享底纹缓存
+// 纯追加型渐进快照保留imageCache、共享底纹及字体解析缓存，覆写修改型快照自动清理失效缓存
+// 跨Runtime、归档标识不一致或不同来源将退化为完全重绑
 // 入参: reader 新的阅读器快照
 func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	if r == nil || reader == nil {
@@ -771,7 +851,9 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 		_ = prev.Close()
 		r.ownsReader = false
 	}
+	appendOnly := r.isAppendOnlyTransition(prev, reader)
 	r.reader = reader
+	r.syncBoundSnapshot(reader)
 	_, r.drawParams = reader.currentDrawParams()
 	_, r.compositeGraphicUnits = reader.currentComposites()
 	r.hasBaseScope = false
@@ -779,18 +861,21 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	r.scopedComposites = nil
 	r.pageResources = nil
 	r.templatePageCache = make(map[string]*PageContent)
+	r.sharedBackendMu.Lock()
 	r.templatePages = nil
+	if !appendOnly && r.sharedBackendStates != nil {
+		delete(r.sharedBackendStates, gfxSharedPatternCacheKey{})
+	}
+	r.sharedBackendMu.Unlock()
 	r.transparentEdges = nil
 	r.backendStates = make(map[any]any)
-	r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
-	r.preparedFonts = make(map[string]*PreparedFont)
-	r.preparedNativeFonts = make(map[string]*PreparedFont)
-	hasOverrides := len(prev.currentFiles()) > 0 || len(reader.currentFiles()) > 0
-	if r.imageCache == nil || hasOverrides {
+	if !appendOnly {
+		r.resolvedFonts = make(map[resolvedFontKey]resolvedFontResult)
+		r.preparedFonts = make(map[string]*PreparedFont)
+		r.preparedNativeFonts = make(map[string]*PreparedFont)
 		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
-	}
-	if hasOverrides && r.sharedBackendStates != nil {
-		delete(r.sharedBackendStates, gfxSharedPatternCacheKey{})
+	} else if r.imageCache == nil {
+		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
 	}
 	if r.fontSourcesCache == nil {
 		r.fontSourcesCache = newFontSourceCache(reader.runtime)
@@ -1034,10 +1119,7 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	if reader == nil {
 		reader = &Reader{}
 	}
-	if r.sharedBackendStates == nil {
-		r.sharedBackendStates = make(map[any]any)
-	}
-	renderer := newDerivedRenderer(r, reader, false, false)
+	renderer := newDerivedRenderer(r, reader, false, true)
 	renderer.pageContext = r.pageContext
 	return renderer
 }
@@ -1069,10 +1151,54 @@ func (r *Renderer) runtime() *Runtime {
 // sharedTemplateCache 获取跨派生渲染器共享的模板页解析缓存
 // 返回: *renderCache[string, *PageContent] 模板页缓存
 func (r *Renderer) sharedTemplateCache() *renderCache[string, *PageContent] {
+	r.sharedBackendMu.RLock()
+	cache := r.templatePages
+	r.sharedBackendMu.RUnlock()
+	if cache != nil {
+		return cache
+	}
+	r.sharedBackendMu.Lock()
 	if r.templatePages == nil {
 		r.templatePages = newRenderCache[string, *PageContent](r.runtime(), 16<<20)
 	}
-	return r.templatePages
+	cache = r.templatePages
+	r.sharedBackendMu.Unlock()
+	return cache
+}
+
+// syncBoundSnapshot 记录当前绑定阅读器的不可变快照基线，供增量重绑识别纯追加与覆写演进
+// 入参: reader 当前绑定阅读器
+func (r *Renderer) syncBoundSnapshot(reader *Reader) {
+	if r == nil || reader == nil {
+		return
+	}
+	r.boundFiles = reader.currentFiles()
+	_, r.boundFonts = reader.currentFonts()
+	r.boundLiveStore = reader.liveState
+	r.boundOverwriteRev = reader.liveOverwriteRev()
+}
+
+// isAppendOnlyTransition 判断新旧阅读器快照切换是否属于旧资源只读未变的纯追加模式
+// 入参: prev 旧阅读器, next 新阅读器
+// 返回: bool 是否为纯追加模式
+func (r *Renderer) isAppendOnlyTransition(prev, next *Reader) bool {
+	newFiles := next.currentFiles()
+	_, newFonts := next.currentFonts()
+	if r.boundLiveStore != nil && r.boundLiveStore == next.liveState {
+		return r.boundOverwriteRev == next.liveOverwriteRev() && appendOnlyFontCache(r.boundFonts, newFonts)
+	}
+	if prev == next {
+		if next.liveState != nil && r.boundLiveStore == nil {
+			return next.liveOverwriteRev() == 0 && appendOnlyFontCache(r.boundFonts, newFonts)
+		}
+		if r.boundOverwriteRev != next.liveOverwriteRev() {
+			return false
+		}
+		return appendOnlyOverlayFiles(r.boundFiles, newFiles, next) && appendOnlyFontCache(r.boundFonts, newFonts)
+	}
+	prevFiles := prev.currentFiles()
+	_, prevFonts := prev.currentFonts()
+	return appendOnlyOverlayFiles(prevFiles, newFiles, prev) && appendOnlyFontCache(prevFonts, newFonts)
 }
 
 // loadTemplate 按标识数值加载模板页面，等价引用共用解析结果并跨Fork共享

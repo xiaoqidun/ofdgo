@@ -102,6 +102,11 @@ func editorTemplateDefinitionContext(ctx context.Context, reader *Reader, id str
 // Templates 返回当前文档及所选版本的模板定义副本，省略的ZOrder返回Background
 // 返回: []TemplatePage 独立模板清单, error 文档读取错误
 func (e *Editor) Templates() ([]TemplatePage, error) {
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(context.Background()); err != nil {
+			return nil, err
+		}
+	}
 	if e.source == nil {
 		return []TemplatePage{}, nil
 	}
@@ -259,6 +264,11 @@ func (e *Editor) MovePageTemplate(page int, id string, order int) error {
 func (e *Editor) CreateTemplateFromPage(page int, name, zOrder string) (string, error) {
 	if !validEditorTemplateOrder(zOrder) {
 		return "", fmt.Errorf("invalid template ZOrder %q", zOrder)
+	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(context.Background()); err != nil {
+			return "", err
+		}
 	}
 	var id string
 	err := e.Transaction(func(_ *Editor) error {
@@ -835,6 +845,13 @@ func editorPageSetDigest(pages []int) [32]byte {
 // 入参: ctx 取消Context, boundIDs 绑定逻辑结构树的对象标识集合
 // 返回: error 模板编码或注册错误
 func (e *Editor) promoteStaticTemplateEdges(ctx context.Context, boundIDs map[string]bool) error {
+	return e.promoteStaticTemplateEdgesWithBackup(ctx, boundIDs, nil)
+}
+
+// promoteStaticTemplateEdgesWithBackup 提升多页首尾重复静态对象为OFD模板页，并在修改页面前按页触发写时复制回调
+// 入参: ctx 取消Context, boundIDs 绑定逻辑结构树的对象标识集合, onModify 首次修改页面前的回调，可为nil
+// 返回: error 模板编码或注册错误
+func (e *Editor) promoteStaticTemplateEdgesWithBackup(ctx context.Context, boundIDs map[string]bool, onModify func(int)) error {
 	if len(e.pages) < 2 {
 		return nil
 	}
@@ -916,6 +933,9 @@ func (e *Editor) promoteStaticTemplateEdges(ctx context.Context, boundIDs map[st
 					lastBySet[setKey] = batch
 				}
 				for _, pageIndex := range pages {
+					if onModify != nil {
+						onModify(pageIndex)
+					}
 					page := &e.pages[pageIndex]
 					objs := page.Content.Layer[0].Objects
 					if head {
@@ -940,6 +960,9 @@ func (e *Editor) promoteStaticTemplateEdges(ctx context.Context, boundIDs map[st
 				return err
 			}
 			for _, pageIndex := range batch.pages {
+				if onModify != nil {
+					onModify(pageIndex)
+				}
 				page := &e.pages[pageIndex]
 				if batch.head {
 					page.Template = append(page.Template, Template{TemplateID: tplID, ZOrder: batch.zOrder})

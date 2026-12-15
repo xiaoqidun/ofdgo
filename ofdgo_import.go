@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // Diagnostic 记录文档导入或转换过程中可恢复的问题或语义诊断，Document与Page从1开始，未知时为0
@@ -36,6 +37,7 @@ type Diagnostic struct {
 // Strict为true时严格遵循标准并禁用非无损回退；为false时执行可恢复兼容并记录诊断警告
 // FallbackRasterDPI指定局部合成或复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // LazyNavigation为true时PDF打开阶段跳过大纲、附件与文档打开动作解析，于EnsureNavigation、Step或Finish时补齐
+// FastPreview为true时PDF渐进转换启用无损PNG快速压缩档、跳过JPEG二次Huffman与照片双遍PNG对比，普通导入与另存保持默认最优编码
 type ImportOptions struct {
 	Runtime           *Runtime
 	InputFormat       string
@@ -47,6 +49,7 @@ type ImportOptions struct {
 	OnProgress        func(stage string, completed, total int) error
 	Strict            bool
 	LazyNavigation    bool
+	FastPreview       bool
 	FallbackRasterDPI float64
 	Compression       CompressionOptions
 	ResolveFile       PDFFileResolver
@@ -76,6 +79,7 @@ type importSession interface {
 	needsReset() bool
 	Reader(ctx context.Context, index int) (*Reader, error)
 	SyncReader(ctx context.Context, target *Reader, index int) error
+	SyncReaderPages(ctx context.Context, target *Reader, pages []int) error
 	PageSynced(target *Reader, index int) bool
 	PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error)
 	SetEncryption(options *EncryptionOptions) error
@@ -99,10 +103,22 @@ type navigationImportSession interface {
 	ensureNavigation(ctx context.Context) error
 }
 
-// Importer 统一按页渐进导入PDF、XPS或OpenXPS文档，实例需串行使用，输入源由调用方持有至Close
+// lazyEditImportSession 定义支持按页懒加载编辑态接管与渐进补齐的内部会话扩展
+type lazyEditImportSession interface {
+	takeEditor(ctx context.Context, readyPages []int) (*Editor, error)
+	materializePage(ctx context.Context, sourceIndex int) error
+	materializePages(ctx context.Context, sourceIndices []int) error
+	ensurePendingNavigation(ctx context.Context) error
+	stepPending(ctx context.Context) (bool, error)
+	completePending(ctx context.Context, mutated bool) error
+	hasPendingWork() bool
+}
+
+// Importer 统一按页渐进导入PDF、XPS或OpenXPS文档，入口内建串行互斥护栏，输入源由调用方持有至Close
 // 页面阅读快照独立于后续转换，Finish完成全部页面与全局结构后交付独立编辑文档
 // 转换失败后可用Reset重建，输入及回调在会话存续期间须保持有效
 type Importer struct {
+	opMu    sync.Mutex
 	session importSession
 }
 
@@ -207,7 +223,12 @@ func (m *Importer) Ready(index int) bool {
 // 入参: ctx 取消Context, index 零基页码
 // 返回: error 转换错误
 func (m *Importer) ConvertPage(ctx context.Context, index int) error {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -220,7 +241,12 @@ func (m *Importer) ConvertPage(ctx context.Context, index int) error {
 // 入参: ctx 取消Context, pages 目标零基页码列表
 // 返回: error 转换或取消错误
 func (m *Importer) ConvertPages(ctx context.Context, pages []int) error {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -245,7 +271,12 @@ func (m *Importer) NeedsReset() bool {
 // 入参: ctx 取消Context
 // 返回: error 解析或取消错误
 func (m *Importer) EnsureNavigation(ctx context.Context) error {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -261,7 +292,12 @@ func (m *Importer) EnsureNavigation(ctx context.Context) error {
 // 入参: ctx 取消Context, index 目标零基页码
 // 返回: *Reader 增量阅读器快照, error 转换或构造错误
 func (m *Importer) Reader(ctx context.Context, index int) (*Reader, error) {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return nil, fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -274,13 +310,36 @@ func (m *Importer) Reader(ctx context.Context, index int) (*Reader, error) {
 // 入参: ctx 取消Context, target 目标阅读器, index 零基页码
 // 返回: error 转换或同步错误
 func (m *Importer) SyncReader(ctx context.Context, target *Reader, index int) error {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return m.session.SyncReader(ctx, target, index)
+}
+
+// SyncReaderPages 批量按需转换目标页面并将新增资源与多页内容单次原子同步至已有阅读器
+// 入参: ctx 取消Context, target 目标阅读器, pages 目标零基页码列表
+// 返回: error 转换或同步错误
+func (m *Importer) SyncReaderPages(ctx context.Context, target *Reader, pages []int) error {
+	if m == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m.session.SyncReaderPages(ctx, target, pages)
 }
 
 // PageSynced 判断目标阅读器是否已同步指定零基页面内容
@@ -297,7 +356,12 @@ func (m *Importer) PageSynced(target *Reader, index int) bool {
 // 入参: ctx 取消Context, index 零基页码, renderer 渲染器
 // 返回: *PageText 页面文本, error 转换或提取错误
 func (m *Importer) PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error) {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return nil, fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -310,7 +374,12 @@ func (m *Importer) PageText(ctx context.Context, index int, renderer *Renderer) 
 // 入参: ctx 取消Context, index 链接来源页零基索引, dest OFD跳转目标
 // 返回: PDFDestinationTarget 定位目标, bool 是否存在, error 页面转换或关闭错误
 func (m *Importer) PDFDestination(ctx context.Context, index int, dest Dest) (PDFDestinationTarget, bool, error) {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return PDFDestinationTarget{}, false, fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return PDFDestinationTarget{}, false, fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -327,7 +396,12 @@ func (m *Importer) PDFDestination(ctx context.Context, index int, dest Dest) (PD
 // 入参: options 输出加密选项
 // 返回: error 会话关闭或策略错误
 func (m *Importer) SetEncryption(options *EncryptionOptions) error {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
 	return m.session.SetEncryption(options)
@@ -337,7 +411,12 @@ func (m *Importer) SetEncryption(options *EncryptionOptions) error {
 // 入参: ctx 取消Context
 // 返回: error 重建错误
 func (m *Importer) Reset(ctx context.Context) error {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -350,7 +429,12 @@ func (m *Importer) Reset(ctx context.Context) error {
 // 入参: ctx 取消Context
 // 返回: bool 全部转换与多文档合并是否均已就绪, error 转换或取消错误
 func (m *Importer) Step(ctx context.Context) (bool, error) {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return false, fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return false, fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -384,11 +468,56 @@ func (m *Importer) Step(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// Editor 转换指定页面后立即返回可编辑文档，未转换页面挂接为按需懒加载后备源
+// readyPages为空时默认转换第0页；返回的Editor接管底层导入会话生命周期，原Importer移交后不再持有会话
+// 调用方仍须保持输入源有效至EnsureComplete完成或Editor.Close，Editor.Close自动释放接管的导入资源
+// 入参: ctx 取消Context, readyPages 立即转换的零基页码列表
+// 返回: *Editor 可编辑文档, error 转换或会话错误
+func (m *Importer) Editor(ctx context.Context, readyPages ...int) (*Editor, error) {
+	if m == nil {
+		return nil, fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
+		return nil, fmt.Errorf("import session is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lazy, ok := m.session.(lazyEditImportSession)
+	if !ok {
+		editor, _, err := m.session.Finish(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return editor, nil
+	}
+	pages := readyPages
+	if len(pages) == 0 && m.session.PageCount() > 0 {
+		pages = []int{0}
+	}
+	editor, err := lazy.takeEditor(ctx, pages)
+	if err != nil {
+		return nil, err
+	}
+	m.session = nil
+	return editor, nil
+}
+
 // Finish 转换剩余页面并补全全局结构，返回独立编辑文档与导入报告
 // 入参: ctx 取消Context
 // 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 转换错误
 func (m *Importer) Finish(ctx context.Context) (*Editor, ImportReport, error) {
-	if m == nil || m.session == nil {
+	if m == nil {
+		return nil, ImportReport{}, fmt.Errorf("import session is closed")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.session == nil {
 		return nil, ImportReport{}, fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
@@ -400,10 +529,15 @@ func (m *Importer) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 // Close 释放导入会话持有的临时资源，不关闭调用方持有的输入源
 // 返回: error 关闭错误
 func (m *Importer) Close() error {
-	if m == nil || m.session == nil {
+	if m == nil {
 		return nil
 	}
+	m.opMu.Lock()
 	session := m.session
 	m.session = nil
+	m.opMu.Unlock()
+	if session == nil {
+		return nil
+	}
 	return session.Close()
 }

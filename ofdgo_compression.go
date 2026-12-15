@@ -836,6 +836,9 @@ func outputZIPExtra(extra []byte) []byte {
 // 入参: ctx 取消Context, writer 输出流, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, options WriteOptions) (int64, error) {
+	if err := e.EnsureComplete(ctx); err != nil {
+		return 0, err
+	}
 	format, err := normalizeDocumentFormat(options.Format)
 	if err != nil {
 		return 0, err
@@ -864,6 +867,17 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 	format, err := normalizeDocumentFormat(options.Format)
 	if err != nil {
 		return 0, err
+	}
+	if err := e.validatePageIndexes(indexes); err != nil && len(indexes) > 0 {
+		return 0, err
+	}
+	if len(indexes) > 0 {
+		if err := e.ensurePendingPagesContext(ctx, indexes); err != nil {
+			return 0, err
+		}
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return 0, err
+		}
 	}
 	if format != FormatOFD {
 		if len(indexes) == 0 {

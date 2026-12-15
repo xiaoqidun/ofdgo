@@ -837,7 +837,16 @@ func (e *Editor) sourcePageXML(index int, source *editorSourcePage) ([]byte, err
 		}
 	}
 	if unchanged {
-		return source.data, nil
+		if source.data != nil {
+			return source.data, nil
+		}
+		return e.source.reader.readFileViewContext(context.Background(), e.source.reader.ResPath(source.ref.BaseLoc))
+	}
+	if source.root == nil {
+		if err := e.ensureSourcePageXMLContext(context.Background(), index); err != nil {
+			return nil, err
+		}
+		source = e.source.pages[page.ID]
 	}
 	if source.root.open == source.root.end {
 		copy := *source
@@ -1790,7 +1799,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 			encSource = src
 		}
 	}
-	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, runtime: e.runtime, compatibility: e.compatibility}
+	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, memoryID: e.ensureMemoryID(), files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, runtime: e.runtime, compatibility: e.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return nil, nil, err
 	}

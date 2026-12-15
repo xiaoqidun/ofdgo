@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -35,13 +36,14 @@ import (
 
 // PDF原生有损照片防膨胀JPEG编码与超大图像降采样护栏参数
 const (
-	pdfPhotoJPEGQuality    = 92
-	pdfPhotoMinPixels      = 65536
-	pdfMaxSafeImagePixels  = 32 << 20
-	pdfGuardTargetPixels   = 16 << 20
-	pdfExtremeDPIPixels    = 16 << 20
-	pdfExtremeDPIThreshold = 1200.0
-	pdfGuardMinDPI         = 600.0
+	pdfPhotoJPEGQuality     = 92
+	pdfPhotoMinPixels       = 65536
+	pdfMaxSafeImagePixels   = 32 << 20
+	pdfGuardTargetPixels    = 16 << 20
+	pdfExtremeDPIPixels     = 16 << 20
+	pdfExtremeDPIThreshold  = 1200.0
+	pdfGuardMinDPI          = 600.0
+	pdfSharedImageMaxBudget = 32 << 20
 )
 
 // pdfSharedPNGEncoder 复用并发安全的紧凑PNG编码器，避免重复分配DEFLATE与条带缓冲
@@ -78,8 +80,9 @@ type pdfImageContent struct {
 	id     string
 }
 
-// pdfSharedImageEntry 保存跨工作协程去重编码的单张图像结果
+// pdfSharedImageEntry 保存跨工作协程去重编码的单张图像结果及有界LRU状态
 type pdfSharedImageEntry struct {
+	key       pdfImageKey
 	space     pdfgo.Object
 	done      chan struct{}
 	data      []byte
@@ -89,19 +92,48 @@ type pdfSharedImageEntry struct {
 	prepared  bool
 	optimized bool
 	err       error
+	cost      int
+	elem      *list.Element
 }
 
-// pdfSharedImageCache 在多核并发转换期间按流与参数去重编解码图像，仅缓存引用频次不低于2的图像
+// pdfSharedImageCache 在多核并发转换期间按流与参数去重编解码图像，并受Runtime内存预算有界LRU控制
 type pdfSharedImageCache struct {
 	mu        sync.Mutex
+	runtime   *Runtime
+	limit     int
+	used      int
 	refCounts map[pdfgo.Reference]int
 	entries   map[pdfImageKey][]*pdfSharedImageEntry
+	order     list.List
 }
 
-// newPDFSharedImageCache 创建跨工作协程图像编码缓存
+// newPDFSharedImageCache 创建采用默认32MiB预算的跨工作协程有界LRU图像编码缓存
 // 返回: *pdfSharedImageCache 并发安全的图像编码缓存
 func newPDFSharedImageCache() *pdfSharedImageCache {
-	return &pdfSharedImageCache{entries: make(map[pdfImageKey][]*pdfSharedImageEntry)}
+	return newPDFSharedImageCacheWithRuntime(nil)
+}
+
+// newPDFSharedImageCacheWithRuntime 创建接入Runtime内存预算的跨工作协程有界LRU图像编码缓存
+// 入参: rt 共享运行时策略，可为nil
+// 返回: *pdfSharedImageCache 并发安全的图像编码缓存
+func newPDFSharedImageCacheWithRuntime(rt *Runtime) *pdfSharedImageCache {
+	limit := pdfSharedImageMaxBudget
+	if rt != nil {
+		budget := min(rt.options.CacheBytes, int64(int(^uint(0)>>1)-1))
+		if budget <= 0 {
+			limit = 0
+		} else if budget < int64(limit) {
+			limit = int(budget)
+		} else if budget > defaultCacheBytes {
+			scaled := float64(limit) * (float64(budget) / defaultCacheBytes)
+			if scaled < float64(budget) {
+				limit = int(scaled)
+			} else {
+				limit = int(budget)
+			}
+		}
+	}
+	return &pdfSharedImageCache{runtime: rt, limit: limit, entries: make(map[pdfImageKey][]*pdfSharedImageEntry)}
 }
 
 // setRefCounts 注入预扫描得到的PDF图像间接引用频次，仅对多处引用图像启用跨协程缓存
@@ -123,12 +155,81 @@ func (c *pdfSharedImageCache) shouldCache(ref pdfgo.Reference) bool {
 		return false
 	}
 	c.mu.Lock()
+	limit := c.effectiveLimitLocked()
 	counts := c.refCounts
 	c.mu.Unlock()
+	if limit <= 0 {
+		return false
+	}
 	if counts == nil {
 		return true
 	}
 	return counts[ref] >= 2
+}
+
+// effectiveLimitLocked 返回受Runtime动态上限约束的当前有效缓存预算
+// 返回: int 有效预算字节数
+func (c *pdfSharedImageCache) effectiveLimitLocked() int {
+	limit := c.limit
+	if limit <= 0 {
+		return 0
+	}
+	if c.runtime != nil {
+		if dyn := c.runtime.limit.Load(); dyn <= 0 {
+			return 0
+		} else if dyn < int64(limit) {
+			limit = int(dyn)
+		}
+	}
+	return limit
+}
+
+// removeEntryLocked 从哈希桶和LRU链表中移除指定缓存条目并回收配额记账
+// 入参: entry 待移除条目
+func (c *pdfSharedImageCache) removeEntryLocked(entry *pdfSharedImageEntry) {
+	if entry.elem != nil {
+		c.order.Remove(entry.elem)
+		entry.elem = nil
+		c.used -= entry.cost
+		entry.cost = 0
+	}
+	list := c.entries[entry.key]
+	for i, item := range list {
+		if item == entry {
+			list = append(list[:i], list[i+1:]...)
+			if len(list) == 0 {
+				delete(c.entries, entry.key)
+			} else {
+				c.entries[entry.key] = list
+			}
+			return
+		}
+	}
+}
+
+// evictLocked 按LRU顺序淘汰超出当前预算的已完成图像条目
+// 入参: limit 目标预算上限
+func (c *pdfSharedImageCache) evictLocked(limit int) {
+	for c.used > limit {
+		back := c.order.Back()
+		if back == nil {
+			c.used = 0
+			return
+		}
+		c.removeEntryLocked(back.Value.(*pdfSharedImageEntry))
+	}
+}
+
+// clear 释放缓存内全部已完成条目引用，在导入会话关闭时回收内存
+func (c *pdfSharedImageCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.order.Init()
+	c.used = 0
+	c.mu.Unlock()
 }
 
 // pdfImageLossyFilter 检查图像底层流末级滤镜是否为JPXDecode、JXLDecode或DCTDecode
@@ -256,11 +357,21 @@ func pdfImageMostlyFlat(img image.Image) bool {
 // 入参: ctx 取消Context, dst 输出流, img 源图像, knownOpaque 是否确认全不透明, workers 并发工作数
 // 返回: error 编码或取消错误
 func encodePDFPNGContext(ctx context.Context, dst io.Writer, img image.Image, knownOpaque bool, workers int) error {
+	return encodePDFPNGLevelContext(ctx, dst, img, knownOpaque, workers, 5)
+}
+
+// encodePDFPNGLevelContext 按指定无损压缩等级输出PNG图像并复用全局压缩状态
+// 入参: ctx 取消Context, dst 输出流, img 源图像, knownOpaque 是否确认全不透明, workers 并发工作数, level 无损压缩等级
+// 返回: error 编码或取消错误
+func encodePDFPNGLevelContext(ctx context.Context, dst io.Writer, img image.Image, knownOpaque bool, workers, level int) error {
 	if workers <= 0 {
 		workers = 1
 	}
+	if level < 1 || level > 9 {
+		level = 5
+	}
 	return gfxgo.EncodePNGContext(ctx, dst, img, gfxgo.PNGEncodeOptions{
-		CompressionLevel: 5,
+		CompressionLevel: level,
 		Workers:          workers,
 		Encoder:          pdfSharedPNGEncoder,
 		KnownOpaque:      knownOpaque,
@@ -271,29 +382,39 @@ func encodePDFPNGContext(ctx context.Context, dst io.Writer, img image.Image, kn
 // 入参: ctx 取消Context, dst 输出流, img 源图像, quality 编码质量, workers 并发工作数
 // 返回: error 编码或取消错误
 func encodePDFJPEGContext(ctx context.Context, dst io.Writer, img image.Image, quality, workers int) error {
+	return encodePDFJPEGModeContext(ctx, dst, img, quality, workers, true)
+}
+
+// encodePDFJPEGModeContext 按指定Huffman优化模式使用gfxgo编码基线JPEG图像
+// 入参: ctx 取消Context, dst 输出流, img 源图像, quality 编码质量, workers 并发工作数, optimizeCoding 是否启用两遍最优Huffman表
+// 返回: error 编码或取消错误
+func encodePDFJPEGModeContext(ctx context.Context, dst io.Writer, img image.Image, quality, workers int, optimizeCoding bool) error {
 	if workers <= 0 {
 		workers = 1
 	}
 	return gfxgo.EncodeJPEGContext(ctx, dst, img, gfxgo.JPEGEncodeOptions{
 		Quality:        quality,
 		Workers:        workers,
-		OptimizeCoding: true,
+		OptimizeCoding: optimizeCoding,
 	})
 }
 
-// encodeLossyPhotoCandidate 将不透明有损照片编码为高质量最优JPEG，小图或平涂图对比紧凑PNG后保留更小结果
-// 入参: ctx 取消Context, decoded 已解码图像, workers 并发工作数
+// encodeLossyPhotoCandidate 将不透明有损照片编码为高质量JPEG，快速预览跳过二次Huffman与PNG对比
+// 入参: ctx 取消Context, decoded 已解码图像, workers 并发工作数, fastPreview 是否启用快速预览档
 // 返回: []byte 编码字节, bool 是否输出为JPEG, error 编码或取消错误
-func encodeLossyPhotoCandidate(ctx context.Context, decoded image.Image, workers int) ([]byte, bool, error) {
+func encodeLossyPhotoCandidate(ctx context.Context, decoded image.Image, workers int, fastPreview bool) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 	var jpgBuf bytes.Buffer
-	if err := encodePDFJPEGContext(ctx, &jpgBuf, decoded, pdfPhotoJPEGQuality, workers); err != nil {
+	if err := encodePDFJPEGModeContext(ctx, &jpgBuf, decoded, pdfPhotoJPEGQuality, workers, !fastPreview); err != nil {
 		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
+	}
+	if fastPreview {
+		return jpgBuf.Bytes(), true, nil
 	}
 	b := decoded.Bounds()
 	pixels := int64(b.Dx()) * int64(b.Dy())
@@ -382,9 +503,9 @@ func pdfImageIsBinary(img image.Image) bool {
 }
 
 // tryDirectBinaryJBIG2 将无遮罩1-bit二值黑白图直接编码为JBIG2，非黑白回退时返回已解码图像供下游复用
-// 入参: ctx 取消Context, source PDF源图像, workers 并发工作数
+// 入参: ctx 取消Context, source PDF源图像, workers 并发工作数, pngLevel 小图回退PNG无损压缩等级
 // 返回: []byte 编码字节, string 输出格式, image.Point 图像尺寸, image.Image 回退复用图像, bool 是否命中直编, error 编码或取消错误
-func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers int) ([]byte, string, image.Point, image.Image, bool, error) {
+func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers, pngLevel int) ([]byte, string, image.Point, image.Image, bool, error) {
 	if source == nil || source.ImageMask || source.BitsPerComponent != 1 || source.Mask != nil || source.SoftMask != nil {
 		return nil, "", image.Point{}, nil, false, nil
 	}
@@ -416,7 +537,7 @@ func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers int)
 	size := decoded.Bounds().Size()
 	if uint64(size.X)*uint64(size.Y) < 4096 {
 		var pngBuf bytes.Buffer
-		if err := encodePDFPNGContext(ctx, &pngBuf, decoded, true, workers); err == nil && pngBuf.Len() <= jb2Buf.Len() {
+		if err := encodePDFPNGLevelContext(ctx, &pngBuf, decoded, true, workers, pngLevel); err == nil && pngBuf.Len() <= jb2Buf.Len() {
 			return pngBuf.Bytes(), "png", size, nil, true, nil
 		}
 		if ctx.Err() != nil {
@@ -491,30 +612,43 @@ func (c *pdfSharedImageCache) acquire(key pdfImageKey, space pdfgo.Object) (*pdf
 	defer c.mu.Unlock()
 	for _, entry := range c.entries[key] {
 		if pdfgo.EqualObject(entry.space, space) {
+			if entry.elem != nil {
+				c.order.MoveToFront(entry.elem)
+			}
 			return entry, false
 		}
 	}
-	entry := &pdfSharedImageEntry{space: space, done: make(chan struct{})}
+	entry := &pdfSharedImageEntry{key: key, space: space, done: make(chan struct{})}
 	c.entries[key] = append(c.entries[key], entry)
 	return entry, true
 }
 
-// finish 写入图像编码结果并唤醒等待者，失败时移除占位以便后续重试
+// finish 写入图像编码结果并唤醒等待者，按有界LRU预算淘汰超限条目，失败时移除占位以便后续重试
 // 入参: key 图像流及采样键, entry 占位条目, data 编码数据, size 像素尺寸, format 格式, checksum 摘要, prepared 是否已完成校验与二值化, optimized 是否已执行有损优化, err 编码错误
 func (c *pdfSharedImageCache) finish(key pdfImageKey, entry *pdfSharedImageEntry, data []byte, size image.Point, format string, checksum [32]byte, prepared, optimized bool, err error) {
 	entry.data, entry.size, entry.format, entry.checksum, entry.prepared, entry.optimized, entry.err = data, size, format, checksum, prepared, optimized, err
-	if err != nil {
-		c.mu.Lock()
-		list := c.entries[key]
-		for i, item := range list {
-			if item == entry {
-				c.entries[key] = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		c.mu.Unlock()
+	c.mu.Lock()
+	limit := c.effectiveLimitLocked()
+	cost := len(data) + 256
+	if err != nil || limit <= 0 || cost > limit {
+		c.removeEntryLocked(entry)
+	} else {
+		entry.cost = cost
+		entry.elem = c.order.PushFront(entry)
+		c.used += cost
+		c.evictLocked(limit)
 	}
+	c.mu.Unlock()
 	close(entry.done)
+}
+
+// pngCompressionLevel 返回当前PDF导入档位使用的无损PNG压缩等级
+// 返回: int 无损压缩等级
+func (p *pdfImporter) pngCompressionLevel() int {
+	if p != nil && p.fastPreview {
+		return 1
+	}
+	return 5
 }
 
 // image 转换图像样本，不将整页或其他对象栅格化
@@ -654,6 +788,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			var encodeErr error
 			preferJPEG := false
 			workers := max(1, p.imageWorkers)
+			pngLevel := p.pngCompressionLevel()
 			if key.process != "" {
 				decoded, encodeErr = p.imageProcess(source, key.process)
 				if encodeErr == nil && key.size != (image.Point{}) {
@@ -667,7 +802,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 					}
 					if encodeErr == nil && len(data) == 0 && !source.ImageMask && p.compression.Mode != CompressionLossy {
 						var hit bool
-						data, format, size, decoded, hit, encodeErr = tryDirectBinaryJBIG2(p.ctx, source, workers)
+						data, format, size, decoded, hit, encodeErr = tryDirectBinaryJBIG2(p.ctx, source, workers, pngLevel)
 						if encodeErr == nil && hit {
 							prepared = true
 						}
@@ -705,7 +840,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			}
 			if encodeErr == nil && len(data) == 0 && decoded != nil && preferJPEG && pdfImageOpaque(decoded) {
 				var isJPEG bool
-				data, isJPEG, encodeErr = encodeLossyPhotoCandidate(p.ctx, decoded, workers)
+				data, isJPEG, encodeErr = encodeLossyPhotoCandidate(p.ctx, decoded, workers, p.fastPreview)
 				if encodeErr == nil {
 					size = decoded.Bounds().Size()
 					if isJPEG {
@@ -719,7 +854,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 				var encoded bytes.Buffer
 				if decoded != nil {
 					knownOpaque := pdfImageOpaque(decoded)
-					encodeErr = encodePDFPNGContext(p.ctx, &encoded, decoded, knownOpaque, workers)
+					encodeErr = encodePDFPNGLevelContext(p.ctx, &encoded, decoded, knownOpaque, workers, pngLevel)
 					if encodeErr == nil {
 						data, format, size = encoded.Bytes(), "png", decoded.Bounds().Size()
 						prepared = !pdfImageIsBinary(decoded)

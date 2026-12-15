@@ -648,7 +648,11 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 			hasStructParent: hasStructParent,
 		})
 	} else {
-		_, objectIDs, data, err := p.editor.prepareAnnotationWithIDs(p.page, converted)
+		targetIdx := p.targetEditorPage()
+		if targetIdx < 0 {
+			return nil
+		}
+		_, objectIDs, data, err := p.editor.prepareAnnotationWithIDs(targetIdx, converted)
 		if err != nil {
 			return fmt.Errorf("PDF annotation: %w", err)
 		}
@@ -701,11 +705,16 @@ func (p *pdfImporter) commitAnnotations() error {
 	if len(p.annotationData) == 0 {
 		return nil
 	}
-	if err := p.editor.appendAnnotations(p.page, p.annotationData, true); err != nil {
+	targetIdx := p.targetEditorPage()
+	if targetIdx < 0 {
+		p.annotationData, p.annotationBindings = nil, nil
+		return nil
+	}
+	if err := p.editor.appendAnnotations(targetIdx, p.annotationData, true); err != nil {
 		return err
 	}
 	for _, binding := range p.annotationBindings {
-		pageID := p.editor.pages[p.page].ID
+		pageID := p.editor.pages[targetIdx].ID
 		if binding.source.object != (pdfgo.Reference{}) {
 			if p.structureBindings.objects == nil {
 				p.structureBindings.objects = make(map[pdfStructureObject][]StructureReference)

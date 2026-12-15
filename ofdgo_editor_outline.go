@@ -54,6 +54,11 @@ func editorOutlineNode(root *editorXML, path []int) (*editorXML, error) {
 // Outlines 获取当前目录层级，目标页码从1开始，无目标时为0
 // 返回: []OutlineInfo 目录信息, error 错误信息
 func (e *Editor) Outlines() ([]OutlineInfo, error) {
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(context.Background()); err != nil {
+			return nil, err
+		}
+	}
 	data, err := e.outlineXML()
 	if err != nil {
 		return nil, err
@@ -75,6 +80,11 @@ func (e *Editor) Outlines() ([]OutlineInfo, error) {
 // 入参: parent 从0开始的层级索引, title 标题, page 目标页面索引，-1表示无目标
 // 返回: []int 新节点路径, error 错误信息
 func (e *Editor) AddOutline(parent []int, title string, page int) ([]int, error) {
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(context.Background()); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.validateOutline(title, page); err != nil {
 		return nil, err
 	}

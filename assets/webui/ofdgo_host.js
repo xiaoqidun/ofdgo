@@ -34,15 +34,15 @@ const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDestinationView",
 	"ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoExportFormats",
 	"ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks",
-	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageSettings",
+	"ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
+	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings",
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoRenderBackends",
 	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoStructureObjects", "ofdgoStructureTargets",
 	"ofdgoStructureXML",
 ]);
 const HEAVY_READ_OPERATIONS = new Set([
-	"ofdgoRenderPage", "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages",
+	"ofdgoRenderPage", "ofdgoLoadSource", "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages",
 	"ofdgoExportAttachment", "ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportVersion",
 	"ofdgoPrintPDF", "ofdgoPrintHTML", "ofdgoPrintSide", "ofdgoPrintSideImage",
 ]);
@@ -53,8 +53,8 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 	"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
@@ -62,6 +62,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
 	"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp",
 ]);
+const ONE_WAY_HOST_METHODS = new Set(["release", "drop.release", "title", "window.drag", "engine.cancel"]);
 const SOURCE_REPLACE_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument",
 ]);
@@ -98,9 +99,95 @@ function preloadEngineModule() {
 	return engineModule;
 }
 
+function unpackRenderFrame(message) {
+	const rawFrame = message.__frame;
+	const preMeta = message.__frameMeta;
+	const frameSvgSafe = Boolean(message.__frameSvgSafe);
+	delete message.__frame;
+	delete message.__frameMeta;
+	delete message.__frameSvgSafe;
+	const frame = new Uint8Array(rawFrame.buffer, rawFrame.byteOffset, rawFrame.byteLength);
+	let meta = preMeta;
+	if (!meta) {
+		if (frame.byteLength < 4) throw new Error("响应帧格式无效");
+		const metaLen = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(0, false);
+		if (4 + metaLen > frame.byteLength) throw new Error("响应帧长度越界");
+		meta = JSON.parse(utf8Decoder.decode(frame.subarray(4, 4 + metaLen)));
+	}
+	if (meta && typeof meta === "object" && typeof meta.ok === "boolean") {
+		Object.assign(message, meta);
+		if (!message.ok) return;
+	} else {
+		message.ok = true;
+		message.data = meta;
+	}
+	const data = message.data;
+	if (!data || typeof data !== "object") return;
+	if (frameSvgSafe) data.svgSafe = true;
+	if (typeof data.svgOffset === "number" && typeof data.svgLength === "number") {
+		if (data.svgLength > 0 && data.svgOffset >= 0 && data.svgOffset + data.svgLength <= frame.byteLength) {
+			data.svg = utf8Decoder.decode(frame.subarray(data.svgOffset, data.svgOffset + data.svgLength));
+		} else if (typeof data.svg !== "string") {
+			data.svg = "";
+		}
+		delete data.svgOffset;
+		delete data.svgLength;
+	}
+	const fonts = data.fonts;
+	if (Array.isArray(fonts)) {
+		for (let i = 0; i < fonts.length; i++) {
+			const font = fonts[i];
+			if (!font || typeof font.offset !== "number" || typeof font.length !== "number") continue;
+			if (font.length > 0 && font.offset >= 0 && font.offset + font.length <= frame.byteLength) {
+				font.data = frame.slice(font.offset, font.offset + font.length);
+			}
+			delete font.offset;
+			delete font.length;
+		}
+	}
+	const images = data.images;
+	if (Array.isArray(images)) {
+		const canCreateURL = typeof URL?.createObjectURL === "function";
+		for (let i = 0; i < images.length; i++) {
+			const img = images[i];
+			if (!img || typeof img.offset !== "number" || typeof img.length !== "number") continue;
+			if (!img.url && img.length > 0 && img.offset >= 0 && img.offset + img.length <= frame.byteLength) {
+				const blob = new Blob([frame.subarray(img.offset, img.offset + img.length)], { type: img.mime || "application/octet-stream" });
+				if (canCreateURL) img.url = URL.createObjectURL(blob);
+				else img.blob = blob;
+				img.size = blob.size;
+			}
+			delete img.offset;
+			delete img.length;
+		}
+	}
+	for (const [offsetKey, lenKey, field, parseJSON] of [
+		["textOffset", "textLength", "text", false],
+		["annotationsOffset", "annotationsLength", "annotations", false],
+		["objectsOffset", "objectsLength", "objects", true],
+		["linksOffset", "linksLength", "links", true],
+	]) {
+		if (typeof data[offsetKey] === "number" && typeof data[lenKey] === "number") {
+			const off = data[offsetKey], len = data[lenKey];
+			delete data[offsetKey];
+			delete data[lenKey];
+			if (len > 0 && off >= 0 && off + len <= frame.byteLength) {
+				const text = utf8Decoder.decode(frame.subarray(off, off + len));
+				data[field] = parseJSON ? (text ? JSON.parse(text) : []) : text;
+			} else if (data[field] === undefined) {
+				data[field] = parseJSON ? [] : "";
+			}
+		}
+	}
+}
+
 function unpackWASMMessage(message) {
 	if (!message || typeof message !== "object") return;
 	try {
+		if (ArrayBuffer.isView(message.__frame)) {
+			unpackRenderFrame(message);
+			return;
+		}
 		if (ArrayBuffer.isView(message.__rawResultBytes)) {
 			const rawBytes = message.__rawResultBytes;
 			delete message.__rawResultBytes;
@@ -110,6 +197,11 @@ function unpackWASMMessage(message) {
 		if (!message.ok) return;
 		const data = message.data;
 		if (!data || typeof data !== "object") return;
+		if (ArrayBuffer.isView(data.__frame)) {
+			message.__frame = data.__frame;
+			unpackRenderFrame(message);
+			return;
+		}
 		if (ArrayBuffer.isView(data.__svgBytes)) {
 			data.svg = utf8Decoder.decode(data.__svgBytes);
 			delete data.__svgBytes;
@@ -129,6 +221,9 @@ function unpackWASMMessage(message) {
 			delete data.__json;
 		}
 	} catch (err) {
+		delete message.__frame;
+		delete message.__frameMeta;
+		delete message.__frameSvgSafe;
 		delete message.__rawResultBytes;
 		delete message.data;
 		message.ok = false;
@@ -418,6 +513,9 @@ class BrowserScheduler {
 					if (blockedOrder < task.order) { remaining.push(task); continue; }
 					const stat = getEngineStat(task.worker, task.data.engineID, false);
 					const busy = Boolean(stat && stat.nonSnapshot > 0);
+					if (busy && task.worker.primary && task.data.name === "ofdgoRenderPage" && taskPrio <= 2) {
+						this.cancelActiveSource(task.worker, task.data.engineID);
+					}
 					const snapshot = task.data.name === "ofdgoSaveSnapshot" && Boolean(stat && stat.snapshot > 0);
 					const interactive = task.worker.primary && owner?.foreground === true && taskPrio <= 3;
 					const blockedByHighOnShared = task.worker.shared && taskPrio >= 6 && ((workerHighActive.get(task.worker) || 0) > 0 || unblockedHighFgCount > 0);
@@ -466,18 +564,29 @@ class BrowserScheduler {
 		for (const task of paused) worker.receive({data:{engineID, id:task.data.id, ok:false, canceled:true, error:"预加载已暂停"}});
 	}
 
+	cancelActiveSource(worker, engineID) {
+		if (!worker || worker.closed) return false;
+		let preempted = false;
+		for (const data of worker.operations.values()) {
+			if (data.engineID === engineID && data.name === "ofdgoLoadSource") {
+				const key = requestKey(worker, data);
+				if (!worker.canceledIDs.has(key)) {
+					worker.markCanceled(key);
+					worker.worker.postMessage({type:"cancel", engineID, id:data.id});
+				}
+				preempted = true;
+			}
+		}
+		return preempted;
+	}
+
 	cancelSource(worker, engineID) {
 		const queued = this.queue.filter(task => task.worker === worker && task.data.engineID === engineID && task.data.name === "ofdgoLoadSource");
 		if (queued.length) {
 			this.queue = this.queue.filter(task => !queued.includes(task));
 			for (const task of queued) worker.receive({data:{engineID, id:task.data.id, ok:false, canceled:true, error:"操作已取消"}});
 		}
-		for (const data of worker.operations.values()) {
-			if (data.engineID === engineID && data.name === "ofdgoLoadSource") {
-				worker.markCanceled(requestKey(worker, data));
-				worker.worker.postMessage({type:"cancel", engineID, id:data.id});
-			}
-		}
+		this.cancelActiveSource(worker, engineID);
 	}
 
 	remove(worker) {
@@ -767,8 +876,10 @@ class BrowserEngine {
 		this.parallelism = engineScheduler.limit;
 		this.budget = engineScheduler.budget;
 		this.docPageCount = 0;
+		this.pageLayout = 1;
 		this.warmupHandle = null;
 		this.warmupIsIdle = false;
+		this.warmupScheduled = false;
 		this.closed = false;
 		this.source = null;
 		this.pageSource = null;
@@ -825,6 +936,7 @@ class BrowserEngine {
 	}
 
 	cancelWarmupSlot() {
+		this.warmupScheduled = false;
 		if (this.warmupHandle == null) return;
 		if (this.warmupIsIdle && typeof cancelIdleCallback === "function") cancelIdleCallback(this.warmupHandle);
 		else clearTimeout(this.warmupHandle);
@@ -832,24 +944,26 @@ class BrowserEngine {
 		this.warmupIsIdle = false;
 	}
 
+	setPageLayout(layout) {
+		const next = layout > 1 ? 2 : 1;
+		if (this.pageLayout === next) return;
+		this.pageLayout = next;
+		if (this.source) this.scheduleWarmupSlot();
+	}
+
 	scheduleWarmupSlot() {
 		if (this.closed || !this.source || !this.foreground || this.pagesPaused) return;
-		if (this.docPageCount < 4 || this.slots.size > 0 || this.parallelism <= 1 || this.warmupHandle != null) return;
+		const eligible = this.docPageCount >= 4 || this.pageLayout > 1 && this.docPageCount >= 2;
+		if (!eligible || this.slots.size > 0 || this.parallelism <= 1 || this.warmupHandle != null || this.warmupScheduled) return;
 		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return;
-		const run = () => {
-			this.warmupHandle = null;
-			this.warmupIsIdle = false;
+		this.warmupScheduled = true;
+		queueMicrotask(() => {
+			if (!this.warmupScheduled) return;
+			this.warmupScheduled = false;
 			if (this.closed || !this.source || !this.foreground || this.pagesPaused || this.slots.size > 0 || this.parallelism <= 1) return;
 			if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return;
 			this.createSlot(this.source);
-		};
-		if (typeof requestIdleCallback === "function") {
-			this.warmupIsIdle = true;
-			this.warmupHandle = requestIdleCallback(run, { timeout: 300 });
-		} else {
-			this.warmupIsIdle = false;
-			this.warmupHandle = setTimeout(run, 120);
-		}
+		});
 	}
 
 	clearSlotIdle(slot) {
@@ -910,6 +1024,7 @@ class BrowserEngine {
 	}
 
 	configurePages(source) {
+		if (typeof source?.pageLayout === "number" && source.pageLayout > 0) this.pageLayout = source.pageLayout > 1 ? 2 : 1;
 		const current = this.pageSource;
 		const fonts = (source?.fonts || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data, size:font.size ?? font.data?.byteLength ?? font.data?.size ?? 0, checksum:font.checksum || ""} : font);
 		const sameNames = JSON.stringify(source?.fontNames || []) === JSON.stringify(current?.fontNames || []);
@@ -1219,9 +1334,15 @@ class BrowserEngine {
 				this.renderSlot(slot, outbound, transfer);
 				return;
 			}
+			if (operationPriority(outbound) <= 2) {
+				engineScheduler.cancelActiveSource(this.primary.runtime, this.engineID);
+			}
 			this.requests.set(outbound.id, null);
 			this.primary.postMessage(outbound, transfer);
 			return;
+		}
+		if (outbound.name === "ofdgoRenderPage" && operationPriority(outbound) <= 2) {
+			engineScheduler.cancelActiveSource(this.primary.runtime, this.engineID);
 		}
 		if (SLOT_AUX_READ_OPERATIONS.has(outbound.name) && this.source) {
 			const hasPendingRender = engineScheduler.queue.some(task => task.worker === this.primary.runtime && task.data.engineID === this.engineID && task.data.name === "ofdgoRenderPage");
@@ -1265,15 +1386,6 @@ class BrowserEngine {
 				throw new DOMException("页面加载已取消", "AbortError");
 			}
 			if (isRender) {
-				const annotations = typeof result.data.annotations === "string" ? (JSON.parse(result.data.annotations || "null") || []) : (result.data.annotations || []);
-				if (this.source?.external && (annotations.length || result.data.links?.length)) {
-					revokeResponseBlobImages(result?.data);
-					this.primaryPages.add(data.args[0]);
-					this.requests.set(data.id, this.primary);
-					fallback = true;
-					this.primary.postMessage(data, transfer);
-					return;
-				}
 				materializeSlotBlobImages(result.data);
 				this.recordDeliveredResources(result.data);
 				slot.lastPage = data.args[0];
@@ -1413,8 +1525,18 @@ class NativeHost {
 		this.rawCallUnsupported = false;
 		this.launching = Promise.resolve();
 		this.resources = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(entry => {
-			this.call("release", entry).catch(() => {});
+			this.notify("release", entry);
 		}) : null;
+	}
+
+	notify(name, value) {
+		if (typeof this.bridge?.notify === "function") {
+			try {
+				this.bridge.notify(`ofdgo.host.${name}`, value);
+				return Promise.resolve();
+			} catch {}
+		}
+		return this.bridge.call(`ofdgo.host.${name}`, value).catch(() => {});
 	}
 
 	async unpackNativePayload(value, signal) {
@@ -1436,13 +1558,14 @@ class NativeHost {
 			}
 			return unpacked;
 		} catch (error) {
-			if (!consumed) this.bridge.call("ofdgo.host.release", { payloadUrl: url }).catch(() => {});
+			if (!consumed) this.notify("release", { payloadUrl: url });
 			else if (unpacked) this.release(unpacked, { temporaryOnly: true }).catch(() => {});
 			throw error;
 		}
 	}
 
 	async call(name, value, signal) {
+		if (!signal && ONE_WAY_HOST_METHODS.has(name)) return this.notify(name, value);
 		const result = await this.bridge.call(`ofdgo.host.${name}`, value, { signal });
 		if (name === "release") return result;
 		return this.unpackNativePayload(result, signal);
@@ -1533,7 +1656,7 @@ class NativeHost {
 					entry.next();
 				} else this.reading--;
 			}
-			this.call("release", {file:file.nativeFile}).catch(() => {});
+			this.notify("release", {file:file.nativeFile});
 		}
 	}
 
@@ -1552,7 +1675,7 @@ class NativeHost {
 		} catch (error) {
 			if (target[urlField] === url) {
 				delete target[urlField];
-				if (!consumed) this.call("release", {payloadUrl:url}).catch(() => {});
+				if (!consumed) this.notify("release", {payloadUrl:url});
 			}
 			throw error;
 		}
@@ -1677,34 +1800,34 @@ class NativeHost {
 			const url = value.__nativePayloadUrl;
 			delete value.__nativePayloadUrl;
 			if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-			else await this.call("release", {payloadUrl:url}).catch(() => {});
+			else this.notify("release", {payloadUrl:url});
 		}
 		if (typeof value.svgUrl === "string" && value.svgUrl) {
 			if (value.svgUrl.startsWith("blob:")) URL.revokeObjectURL(value.svgUrl);
-			else await this.call("release", {svgUrl:value.svgUrl}).catch(() => {});
+			else this.notify("release", {svgUrl:value.svgUrl});
 		}
 		for (let i = 0; i < PAYLOAD_URL_FIELDS.length; i++) {
 			const url = value[PAYLOAD_URL_FIELDS[i][0]];
 			if (typeof url === "string" && url) {
 				if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-				else await this.call("release", {payloadUrl:url}).catch(() => {});
+				else this.notify("release", {payloadUrl:url});
 			}
 		}
 		if (value.nativeHandle) {
 			if (!temporaryOnly && !exclude?.has(value.nativeHandle)) {
 				this.resources?.unregister(value);
-				await this.call("release", {handle:value.nativeHandle}).catch(() => {});
+				this.notify("release", {handle:value.nativeHandle});
 			}
 			return;
 		}
 		if (value.nativeFile) {
 			if ((!temporaryOnly || value.temporary) && !exclude?.has(value.nativeFile)) {
 				this.resources?.unregister(value);
-				await this.call("release", {file:value.nativeFile}).catch(() => {});
+				this.notify("release", {file:value.nativeFile});
 			}
 			if (!temporaryOnly && includeHandle && value.handle?.nativeHandle && !exclude?.has(value.handle.nativeHandle)) {
 				this.resources?.unregister(value.handle);
-				await this.call("release", {handle:value.handle.nativeHandle}).catch(() => {});
+				this.notify("release", {handle:value.handle.nativeHandle});
 			}
 			return;
 		}
@@ -1832,6 +1955,7 @@ class NativeHost {
 			onerror:null,
 			get closed() { return closed; },
 			configurePages() {},
+			setPageLayout() {},
 			evictResources() {},
 			setForeground(foreground) {
 				worker.foreground = !!foreground;
@@ -1885,7 +2009,7 @@ class NativeHost {
 						let result;
 						if (data.name === "ofdgoConvertFile" || data.name === "ofdgoPackFiles") {
 							const completed = new Promise(resolve => completions.set(data.id, resolve));
-							const cancel = () => host.call("engine.cancel", {engine, id:data.id}).catch(() => {});
+							const cancel = () => host.notify("engine.cancel", {engine, id:data.id});
 							controller.signal.addEventListener("abort", cancel, {once:true});
 							try {
 								await host.call("engine.start", args);
@@ -1986,7 +2110,7 @@ class NativeHost {
 		});
 		this.bridge.on("ofdgo.error", message => onError(new Error(message)));
 		const title = document.querySelector("title");
-		if (title) new MutationObserver(() => this.call("title", {title:document.title}).catch(() => {})).observe(title, {childList:true});
+		if (title) new MutationObserver(() => this.notify("title", {title:document.title})).observe(title, {childList:true});
 		await this.call("ready", {});
 	}
 
@@ -1999,7 +2123,7 @@ class NativeHost {
 	}
 
 	async discardFiles(files) {
-		await Promise.all(files.filter(file => file.drop && file.nativeFile).map(file => this.call("drop.release", {file:file.nativeFile})));
+		await Promise.all(files.filter(file => file.drop && file.nativeFile).map(file => this.notify("drop.release", {file:file.nativeFile})));
 	}
 
 	installFileInputs(onError) {

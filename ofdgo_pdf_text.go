@@ -1556,6 +1556,7 @@ func (p *pdfImporter) warnFontOnce(msg string) {
 		p.fontWarnings = make(map[string]bool)
 	}
 	if !p.fontWarnings[msg] {
+		p.recordUndoFontWarning(msg)
 		p.fontWarnings[msg] = true
 		p.warning(pdfgo.Diagnostic{Message: msg})
 	}
@@ -1829,6 +1830,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				}
 				msg := fmt.Sprintf("PDF embedded font %s uses glyph with reconstructed side bearing", font.Name)
 				if !p.fontWarnings[msg] {
+					p.recordUndoFontWarning(msg)
 					p.fontWarnings[msg] = true
 					p.warning(pdfgo.Diagnostic{Message: msg})
 				}
@@ -2318,7 +2320,9 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 					msg := fmt.Sprintf("PDF font %s has invalid hinting instructions; design outlines and original font retained", font.Name)
 					if !p.fontWarnings[id] && !p.fontWarnings[msg] {
 						p.warning(pdfgo.Diagnostic{Message: msg})
+						p.recordUndoFontWarning(id)
 						p.fontWarnings[id] = true
+						p.recordUndoFontWarning(msg)
 						p.fontWarnings[msg] = true
 					}
 				}

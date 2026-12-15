@@ -829,6 +829,9 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 	nextSource := *e.source
 	nextSource.pages = maps.Clone(e.source.pages)
 	nextSource.origins = maps.Clone(e.source.origins)
+	if len(e.source.objectPage) != 0 {
+		nextSource.objectPage = maps.Clone(e.source.objectPage)
+	}
 	e.source = &nextSource
 	e.pages = slices.Clone(e.pages)
 	originsCloned := false
@@ -849,6 +852,11 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 			for id := range oldSource.nodes {
 				if origin := e.source.origins[id]; origin != nil && origin.page == oldSource {
 					delete(e.source.origins, id)
+				}
+			}
+			for id, mappedPageID := range e.source.objectPage {
+				if mappedPageID == pageID {
+					delete(e.source.objectPage, id)
 				}
 			}
 			for id, origin := range e.origins {

@@ -215,20 +215,29 @@ func (r *Renderer) stampContentState() *stampContentState {
 	}
 	config := r.backends
 	if isDefaultStampBackends(config) {
-		if state, ok := r.sharedBackendStates[stampContentStateKey{}].(*stampContentState); ok && state != nil {
+		r.sharedBackendMu.RLock()
+		state, ok := r.sharedBackendStates[stampContentStateKey{}].(*stampContentState)
+		r.sharedBackendMu.RUnlock()
+		if ok && state != nil {
+			return state
+		}
+		r.sharedBackendMu.Lock()
+		if state, ok = r.sharedBackendStates[stampContentStateKey{}].(*stampContentState); ok && state != nil {
+			r.sharedBackendMu.Unlock()
 			return state
 		}
 		if r.sharedBackendStates == nil {
 			r.sharedBackendStates = make(map[any]any)
 		}
 		rt := r.runtime()
-		state := &stampContentState{
+		state = &stampContentState{
 			runtime:    rt,
 			config:     config,
 			cache:      newRenderCache[stampContentKey, []RasterCommand](rt, 16<<20),
 			sceneCache: newRenderCache[stampContentKey, *gfxgo.Scene](rt, 16<<20),
 		}
 		r.sharedBackendStates[stampContentStateKey{}] = state
+		r.sharedBackendMu.Unlock()
 		return state
 	}
 	if state, ok := r.backendStates[stampContentStateKey{}].(*stampContentState); ok && state != nil &&

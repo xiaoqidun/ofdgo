@@ -226,7 +226,15 @@ func newRenderCache[K comparable, V any](runtime *Runtime, baseline int) *render
 // 入参: r 渲染器, key 缓存标识键, limit 容量上限字节数
 // 返回: *renderCache[K, V] 共享缓存
 func sharedBackendCache[K comparable, V any](r *Renderer, key any, limit int) *renderCache[K, V] {
-	if state, ok := r.sharedBackendStates[key]; ok {
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[key]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		return state.(*renderCache[K, V])
+	}
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[key]; ok {
+		r.sharedBackendMu.Unlock()
 		return state.(*renderCache[K, V])
 	}
 	if r.sharedBackendStates == nil {
@@ -234,6 +242,7 @@ func sharedBackendCache[K comparable, V any](r *Renderer, key any, limit int) *r
 	}
 	cache := newRenderCache[K, V](r.runtime(), limit)
 	r.sharedBackendStates[key] = cache
+	r.sharedBackendMu.Unlock()
 	return cache
 }
 
@@ -1344,7 +1353,15 @@ func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
 	if r == nil {
 		return nil
 	}
-	if state, ok := r.sharedBackendStates[gfxSurfaceCacheKey{}]; ok {
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[gfxSurfaceCacheKey{}]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		return state.(*gfxSurfaceCache)
+	}
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[gfxSurfaceCacheKey{}]; ok {
+		r.sharedBackendMu.Unlock()
 		return state.(*gfxSurfaceCache)
 	}
 	if r.sharedBackendStates == nil {
@@ -1352,20 +1369,38 @@ func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
 	}
 	cache := &gfxSurfaceCache{cache: newRenderCache[image.Image, *gfxgo.Surface](r.runtime(), 64<<20)}
 	r.sharedBackendStates[gfxSurfaceCacheKey{}] = cache
+	r.sharedBackendMu.Unlock()
 	return cache
 }
 
 // forkSharedState 将默认后端的线程安全共享缓存传递给Fork子渲染器
 // 入参: src 源渲染器, dst 目标子渲染器
 func (DefaultBackend) forkSharedState(src, dst *Renderer) {
-	dst.sharedBackendStates[svgResourceCacheKey{}] = src.svgImageResources()
-	dst.sharedBackendStates[svgImageIndexCacheKey{}] = src.svgImageIndex()
-	dst.sharedBackendStates[svgTemplateCacheKey{}] = src.svgTemplateFragments()
-	dst.sharedBackendStates[imageEffectCacheKey{}] = src.imageEffectCache()
-	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = src.gfxSurfaceCache()
-	dst.sharedBackendStates[gfxSharedPatternCacheKey{}] = src.gfxSharedPatterns()
+	svgRes := src.svgImageResources()
+	svgIdx := src.svgImageIndex()
+	svgTpl := src.svgTemplateFragments()
+	imgEff := src.imageEffectCache()
+	gfxSurf := src.gfxSurfaceCache()
+	gfxPat := src.gfxSharedPatterns()
+	var stampState *stampContentState
+	var svgStamp *renderCache[svgStampKey, *svgStampFragment]
 	if isDefaultStampBackends(src.backends) {
-		dst.sharedBackendStates[stampContentStateKey{}] = src.stampContentState()
-		dst.sharedBackendStates[svgStampCacheKey{}] = src.svgStampFragments()
+		stampState = src.stampContentState()
+		svgStamp = src.svgStampFragments()
 	}
+	dst.sharedBackendMu.Lock()
+	if dst.sharedBackendStates == nil {
+		dst.sharedBackendStates = make(map[any]any)
+	}
+	dst.sharedBackendStates[svgResourceCacheKey{}] = svgRes
+	dst.sharedBackendStates[svgImageIndexCacheKey{}] = svgIdx
+	dst.sharedBackendStates[svgTemplateCacheKey{}] = svgTpl
+	dst.sharedBackendStates[imageEffectCacheKey{}] = imgEff
+	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = gfxSurf
+	dst.sharedBackendStates[gfxSharedPatternCacheKey{}] = gfxPat
+	if stampState != nil {
+		dst.sharedBackendStates[stampContentStateKey{}] = stampState
+		dst.sharedBackendStates[svgStampCacheKey{}] = svgStamp
+	}
+	dst.sharedBackendMu.Unlock()
 }

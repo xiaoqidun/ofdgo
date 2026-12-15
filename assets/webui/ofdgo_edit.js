@@ -6,6 +6,10 @@ export const PX_PER_MM = 96 / 25.4;
 const FORMAT_KEYS = ["font", "size", "color", "bold", "italic", "underline", "strikeout", "shadow", "background"];
 const RICH_CLIPBOARD = "application/x-ofdgo-rich-text";
 const VIRTUAL_EDIT_THRESHOLD = 200;
+const INDEX_CHUNK_THRESHOLD = 500;
+const INDEX_CHUNK_BUDGET_MS = 4;
+const HOVER_CONTOUR_DEBOUNCE_MS = 50;
+const ALIGNMENT_TARGET_LIMIT = 300;
 const RICH_HISTORY_LIMIT = 200;
 const RICH_HISTORY_MERGE_MS = 300;
 const SUPPORTS_INTER_CHARACTER = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("text-justify", "inter-character");
@@ -321,6 +325,91 @@ export class RichTextSession {
 		this.render();
 		this.editor.options.onTextChange();
 	}
+	tryFastReadInput(previous, value, start, end, nextEnd, caret) {
+		if (!this.renderedLines?.length || this.pendingDistribute.size) return false;
+		const inserted = value.slice(start, nextEnd);
+		const removed = previous.slice(start, end);
+		if (inserted.includes("\n") || removed.includes("\n")) return false;
+		if (caret[0] !== caret[1]) return false;
+		const layout = this.model.layout;
+		const lineIdx = previous.slice(0, start).split("\n").length - 1;
+		const paraLayout = { ...layout, ...this.model.paragraphs?.[lineIdx] };
+		const align = paraLayout.align || layout.align || "left";
+		if (align === "distributed" && !SUPPORTS_INTER_CHARACTER) return false;
+		const entry = this.renderedLines[lineIdx];
+		const paragraph = entry?.node;
+		const input = this.editing.input;
+		if (!paragraph || paragraph.parentNode !== input) return false;
+		const sel = document.getSelection();
+		if (!sel?.rangeCount || !sel.isCollapsed) return false;
+		const anchorNode = sel.anchorNode;
+		if (!anchorNode || anchorNode.nodeType !== 3 || !paragraph.contains(anchorNode)) return false;
+		const span = anchorNode.parentElement;
+		if (!span || span.tagName !== "SPAN" || span.parentNode !== paragraph || span.childNodes.length !== 1) return false;
+		const lineText = value.split("\n")[lineIdx] ?? "";
+		if (!lineText) return false;
+		if (paragraph.querySelector("br")) return false;
+		let domLineText = "";
+		for (let i = 0; i < paragraph.childNodes.length; i++) {
+			const child = paragraph.childNodes[i];
+			if (child.nodeType !== 1 || child.tagName !== "SPAN") return false;
+			domLineText += child.textContent;
+		}
+		if (domLineText !== lineText) return false;
+		let lineOffset = 0;
+		for (let i = 0; i < lineIdx; i++) lineOffset += value.split("\n")[i].length + 1;
+		const localStart = start - lineOffset;
+		const localEnd = end - lineOffset;
+		let spanOffset = 0;
+		let targetSpanIdx = -1;
+		for (let i = 0; i < paragraph.children.length; i++) {
+			const child = paragraph.children[i];
+			const nextLen = child.textContent.length;
+			const oldLen = child === span ? nextLen - inserted.length + removed.length : nextLen;
+			if (child === span) {
+				if (localStart < spanOffset || localEnd > spanOffset + oldLen) return false;
+				targetSpanIdx = i;
+				break;
+			}
+			spanOffset += oldLen;
+		}
+		if (targetSpanIdx < 0) return false;
+		const targetFormat = this.formatAt(start);
+		if (!FORMAT_KEYS.every(key => targetFormat[key] === this.typing[key])) return false;
+		const runs = this.model.runs;
+		this.model.runs = normalizeRuns([
+			...sliceRuns(runs, 0, start),
+			...(inserted ? [{ text: inserted, format: { ...this.typing } }] : []),
+			...sliceRuns(runs, end, previous.length),
+		]);
+		this.caret = caret;
+		if (nextEnd === start && end > start && this.model.runs.length) this.typing = { ...this.formatAt(Math.min(...caret)) };
+		const nextLines = [[]];
+		for (const run of this.model.runs) {
+			const pieces = run.text.split("\n");
+			for (let i = 0; i < pieces.length; i++) {
+				if (i) nextLines.push([]);
+				nextLines.at(-1).push({ text: pieces[i], format: run.format });
+			}
+		}
+		const parts = nextLines[lineIdx];
+		if (!parts || parts.length !== paragraph.children.length) {
+			this.model.runs = runs;
+			return false;
+		}
+		let nextKey = `${align}|${paraLayout.lineHeight || 0}|${paraLayout.letterSpacing || 0}|${paraLayout.leftIndent || 0}|${paraLayout.rightIndent || 0}|${paraLayout.firstLineIndent || 0}|${paraLayout.wrap ? 1 : 0}`;
+		for (let i = 0; i < parts.length; i++) {
+			const part = parts[i], f = part.format;
+			if (paragraph.children[i].textContent !== part.text) {
+				this.model.runs = runs;
+				return false;
+			}
+			nextKey += `\x01${part.text}\x02${f.font}|${f.size}|${f.color}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.underline ? 1 : 0}|${f.strikeout ? 1 : 0}|${f.shadow ? 1 : 0}|${f.background || ""}|${this.faces.get(f.font)?.family || ""}`;
+		}
+		entry.key = nextKey;
+		this.record(runs, true);
+		return true;
+	}
 	readInput() {
 		if (this.destroyed || this.editing.composing) return;
 		const before = this.beforeCaret;
@@ -338,6 +427,7 @@ export class RichTextSession {
 			while (end > start && nextEnd > start && previous[end - 1] === value[nextEnd - 1]) { end--; nextEnd--; }
 			if (end < previous.length && /[\uDC00-\uDFFF]/.test(previous[end])) { end++; nextEnd++; }
 		}
+		if (this.tryFastReadInput(previous, value, start, end, nextEnd, caret)) return;
 		const runs = this.model.runs;
 		replaceParagraphs(this.model, previous, start, end, value.slice(start, nextEnd));
 		this.model.runs = normalizeRuns([...sliceRuns(this.model.runs, 0, start),
@@ -449,7 +539,6 @@ export class RichTextSession {
 			return { key, node: paragraph };
 		});
 		while (input.childNodes.length > lines.length) input.lastChild.remove();
-		if (autoWidth) input.style.width = getComputedStyle(input).width;
 		if (distributed.length) {
 			const width = autoWidth ? input.offsetWidth : cachedInputWidth;
 			for (const entry of distributed) {
@@ -568,52 +657,83 @@ export class AlignmentIndex {
 }
 
 export class ObjectIndex {
-	constructor(source) {
-		const items = [...source];
+	constructor(source, deferBuild = false) {
 		this.leafById = new Map();
-		this.itemCount = items.length;
+		this.itemCount = source.length;
 		this.updateCount = 0;
-		const build = (start, end, parent) => {
-			if (start === end) return null;
+		this.root = null;
+		if (deferBuild) return;
+		const builder = ObjectIndex.createIncremental(source, this);
+		builder.finish();
+	}
+
+	static createIncremental(source, instance = null) {
+		const index = instance || new ObjectIndex(source, true);
+		const items = [...source];
+		const stack = items.length ? [{ start: 0, end: items.length, parent: null, slot: "root" }] : [];
+		const processOne = () => {
+			const job = stack.pop();
+			if (!job) return false;
+			const { start, end, parent, slot } = job;
 			let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
 			for (let i = start; i < end; i++) {
 				const item = items[i];
-				x = Math.min(x, item.x); y = Math.min(y, item.y);
-				right = Math.max(right, item.x + item.width); bottom = Math.max(bottom, item.y + item.height);
+				if (item.x < x) x = item.x;
+				if (item.y < y) y = item.y;
+				if (item.x + item.width > right) right = item.x + item.width;
+				if (item.y + item.height > bottom) bottom = item.y + item.height;
 			}
 			const bounds = { x, y, width: right - x, height: bottom - y, parent };
+			let node;
 			if (end - start <= 16) {
 				const leafItems = items.slice(start, end);
-				const leaf = { ...bounds, items: leafItems };
+				node = { ...bounds, items: leafItems };
 				for (let i = 0; i < leafItems.length; i++) {
-					if (leafItems[i]?.id != null) this.leafById.set(leafItems[i].id, leaf);
+					if (leafItems[i]?.id != null) index.leafById.set(leafItems[i].id, node);
 				}
-				return leaf;
-			}
-			const axis = bounds.width >= bounds.height ? "x" : "y", middle = (start + end) >> 1;
-			let low = start, high = end - 1;
-			while (low < high) {
-				const pivot = items[(low + high) >> 1][axis];
-				let i = low, j = high;
-				while (i <= j) {
-					while (items[i][axis] < pivot) i++;
-					while (items[j][axis] > pivot) j--;
-					if (i <= j) {
-						const item = items[i];
-						items[i++] = items[j];
-						items[j--] = item;
+			} else {
+				const axis = bounds.width >= bounds.height ? "x" : "y", middle = (start + end) >> 1;
+				let low = start, high = end - 1;
+				while (low < high) {
+					const pivot = items[(low + high) >> 1][axis];
+					let i = low, j = high;
+					while (i <= j) {
+						while (items[i][axis] < pivot) i++;
+						while (items[j][axis] > pivot) j--;
+						if (i <= j) {
+							const item = items[i];
+							items[i++] = items[j];
+							items[j--] = item;
+						}
 					}
+					if (middle <= j) high = j;
+					else if (middle >= i) low = i;
+					else break;
 				}
-				if (middle <= j) high = j;
-				else if (middle >= i) low = i;
-				else break;
+				node = { ...bounds, left: null, right: null };
+				stack.push({ start: middle, end, parent: node, slot: "right" });
+				stack.push({ start, end: middle, parent: node, slot: "left" });
 			}
-			const node = { ...bounds, left: null, right: null };
-			node.left = build(start, middle, node);
-			node.right = build(middle, end, node);
-			return node;
+			if (slot === "root") index.root = node;
+			else parent[slot] = node;
+			return true;
 		};
-		this.root = build(0, items.length, null);
+		return {
+			index,
+			get done() { return stack.length === 0; },
+			step(budgetMs = INDEX_CHUNK_BUDGET_MS) {
+				const started = performance.now();
+				while (stack.length) {
+					processOne();
+					if (performance.now() - started >= budgetMs) break;
+				}
+				return stack.length === 0;
+			},
+			finish() {
+				while (stack.length) processOne();
+				return index;
+			},
+		};
 	}
 
 	recomputeUp(node) {
@@ -779,10 +899,16 @@ export class CanvasEditor {
 		this.hovered = null;
 		this.hoverFrame = 0;
 		this.hoverEvent = null;
+		this.hoverContourTimer = 0;
 		this.multiple = false;
 		this.nodes = new WeakMap();
 		this.pages = new WeakMap();
 		this.pageItemMap = new Map();
+		this.indexFrames = new Map();
+		this.activeEditShells = new Set();
+		this.surfaceRectCache = new WeakMap();
+		this.rectVersion = 0;
+		this.alignmentPrebuildFrame = 0;
 		this.parentNodes = new Set();
 		this.parentItems = new Set();
 		this.tool = "";
@@ -838,9 +964,77 @@ export class CanvasEditor {
 				this.options.onEdit(item, (canEditObject(item, "children") || item.type === "TableObject") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
 			}
 		});
-		viewer.addEventListener("scroll", () => this.scroll());
+		viewer.addEventListener("scroll", () => { this.rectVersion++; this.scroll(); });
 		window.addEventListener("blur", () => { this.cancel(); this.commitNudge(); });
-		window.addEventListener("resize", () => this.cancel());
+		window.addEventListener("resize", () => { this.rectVersion++; this.cancel(); });
+	}
+
+	getSurfaceRect(surface) {
+		if (!surface) return null;
+		const cached = this.surfaceRectCache.get(surface);
+		if (cached && cached.version === this.rectVersion) return cached.rect;
+		const rect = surface.getBoundingClientRect();
+		this.surfaceRectCache.set(surface, { version: this.rectVersion, rect });
+		return rect;
+	}
+
+	ensureHitIndex(page) {
+		if (!page) return null;
+		if (page.hitIndex) return page.hitIndex;
+		if (page.pendingIndex) {
+			const frame = this.indexFrames.get(page.index);
+			if (frame) {
+				cancelAnimationFrame(frame);
+				this.indexFrames.delete(page.index);
+			}
+			page.hitIndex = page.pendingIndex.finish();
+			page.pendingIndex = null;
+			return page.hitIndex;
+		}
+		page.hitIndex = new ObjectIndex(page.items || []);
+		return page.hitIndex;
+	}
+
+	syncActiveEditShells() {
+		const activePages = new Set();
+		if (this.selected) activePages.add(this.selected.index);
+		if (this.drag) {
+			if (this.drag.item?.index != null) activePages.add(this.drag.item.index);
+			if (this.drag.page?.index != null) activePages.add(this.drag.page.index);
+		}
+		if (this.input?.item?.index != null) activePages.add(this.input.item.index);
+		if (this.crop?.item?.index != null) activePages.add(this.crop.item.index);
+		for (let i = 0; i < this.inkQueue.length; i++) {
+			activePages.add(this.inkQueue[i].pageIndex);
+		}
+		const nextShells = new Set();
+		for (const idx of activePages) {
+			const entry = this.pageItemMap.get(idx);
+			const surface = entry?.layer?.parentElement
+				|| (this.selected?.index === idx ? this.selected.surface : null)
+				|| (this.input?.item?.index === idx ? this.input.item.surface : null)
+				|| (this.crop?.item?.index === idx ? this.crop.item.surface : null);
+			const shell = surface?.closest?.(".page-shell");
+			if (shell) nextShells.add(shell);
+		}
+		for (const shell of this.activeEditShells) {
+			if (!nextShells.has(shell)) shell.classList.remove("editing-active");
+		}
+		for (const shell of nextShells) {
+			if (!this.activeEditShells.has(shell)) shell.classList.add("editing-active");
+		}
+		this.activeEditShells = nextShells;
+	}
+
+	clearHoverContourTimer() {
+		if (this.hoverContourTimer) {
+			clearTimeout(this.hoverContourTimer);
+			this.hoverContourTimer = 0;
+		}
+	}
+
+	isComplexContour(item) {
+		return Boolean(item?.needContour && ((item.contours?.length || 0) > 1 || (item.outline?.length || 0) > 256));
 	}
 
 	focus() {
@@ -966,14 +1160,27 @@ export class CanvasEditor {
 		const next = item || null;
 		const prev = this.hovered;
 		if (prev === next) return;
+		this.clearHoverContourTimer();
 		this.hovered = next;
 		if (prev) this.syncItemDOM(prev);
 		if (next && this.enabled && !this.tool && !this.input && !this.crop) {
 			if (next.virtual) this.ensureNode(next);
 			if (next.needContour) {
-				this.ensureContour(next);
-				this.place(next);
+				if (this.isComplexContour(next) && !this.isSelectedItem(next)) {
+					this.hoverContourTimer = setTimeout(() => {
+						this.hoverContourTimer = 0;
+						if (this.hovered !== next || !this.enabled || this.drag || this.tool || this.input || this.crop) return;
+						this.ensureContour(next);
+						this.place(next);
+					}, HOVER_CONTOUR_DEBOUNCE_MS);
+				} else {
+					this.ensureContour(next);
+					this.place(next);
+				}
 			}
+			this.options.onHover?.(next);
+		} else {
+			this.options.onHover?.(null);
 		}
 	}
 
@@ -999,10 +1206,15 @@ export class CanvasEditor {
 
 	clearPages(keepInk = false) {
 		if (this.hoverFrame) { cancelAnimationFrame(this.hoverFrame); this.hoverFrame = 0; }
+		this.clearHoverContourTimer();
+		if (this.alignmentPrebuildFrame) { cancelAnimationFrame(this.alignmentPrebuildFrame); this.alignmentPrebuildFrame = 0; }
+		for (const frame of this.indexFrames.values()) cancelAnimationFrame(frame);
+		this.indexFrames.clear();
 		this.hoverEvent = null;
 		this.hovered = null;
 		this.pageItemMap.clear();
 		if (!keepInk) this.clearInkQueue(true);
+		this.syncActiveEditShells();
 	}
 
 	hasPageInk(index) {
@@ -1037,7 +1249,64 @@ export class CanvasEditor {
 				this.inkLayers.delete(key);
 			}
 		}
+		const pendingFrame = this.indexFrames.get(index);
+		if (pendingFrame) {
+			cancelAnimationFrame(pendingFrame);
+			this.indexFrames.delete(index);
+		}
 		this.pageItemMap.delete(index);
+		this.syncActiveEditShells();
+	}
+
+	hydrateObjectDetail(index, detail) {
+		if (!detail || detail.id == null) return null;
+		const entry = this.pageItemMap.get(index);
+		if (!entry) return null;
+		const item = entry.byId.get(detail.id);
+		if (!item) return null;
+		const kept = {
+			order: item.order,
+			index: item.index,
+			page: item.page,
+			node: item.node,
+			surface: item.surface,
+			layer: item.layer,
+			virtual: item.virtual,
+			artwork: item.artwork,
+			contour: item.contour,
+			_tableFrame: item._tableFrame,
+			_tableOverlay: item._tableOverlay,
+		};
+		Object.assign(item, detail, kept);
+		item.lite = false;
+		item.framed = Boolean(item.frame && !item.shape && !item.oriented);
+		item.needContour = item.type === "PathObject" && Boolean(item.shape || item.oriented || item.framed || item.outline || item.contours?.length);
+		delete item._contourKey;
+		delete item.hitPaths;
+		if (item.contour?.svg) {
+			item.contour.svg.remove();
+			item.contour = null;
+		}
+		if (item.node) {
+			item.node.classList.toggle("read-only", !canEditObject(item, "move"));
+			const title = objectEditReason(item);
+			if (item.node.title !== title) item.node.title = title;
+			item.node.classList.toggle("edit-contour", item.needContour);
+			item.node.classList.toggle("edit-framed", item.framed);
+			if (!this.drag && !this.input) this.place(item);
+		}
+		if (this.selected === item && !this.drag && !this.input) {
+			this.setSelection([item], true);
+		} else if (this.isSelectedItem(item) && !this.drag) {
+			if (item.needContour && this.selectedSet.size <= VIRTUAL_EDIT_THRESHOLD) {
+				this.ensureContour(item);
+				this.place(item);
+			}
+		} else if (this.hovered === item && item.needContour && this.enabled && !this.tool && !this.input && !this.crop) {
+			this.ensureContour(item);
+			this.place(item);
+		}
+		return item;
 	}
 
 	setTool(tool) {
@@ -1203,14 +1472,40 @@ export class CanvasEditor {
 			surface.append(layer);
 		}
 		const prevPage = reuse ? this.pages.get(surface) : null;
-		const hitIndex = prevPage?.hitIndex && prevPage.hitIndex.updateIncremental(oldById, items, byId)
-			? prevPage.hitIndex
-			: new ObjectIndex(items);
-		this.pages.set(surface, { index, width: page.width, height: page.height, items, hitIndex, virtual, layer });
+		const prevFrame = this.indexFrames.get(index);
+		if (prevFrame) {
+			cancelAnimationFrame(prevFrame);
+			this.indexFrames.delete(index);
+		}
+		let hitIndex = null;
+		let pendingIndex = null;
+		if (prevPage?.hitIndex && prevPage.hitIndex.updateIncremental(oldById, items, byId)) {
+			hitIndex = prevPage.hitIndex;
+		} else if (items.length > INDEX_CHUNK_THRESHOLD) {
+			pendingIndex = ObjectIndex.createIncremental(items);
+		} else {
+			hitIndex = new ObjectIndex(items);
+		}
+		const pageRecord = { index, width: page.width, height: page.height, items, hitIndex, pendingIndex, virtual, layer, cachedAlignment: null };
+		this.pages.set(surface, pageRecord);
 		this.pageItemMap.set(index, { layer, items, byId });
+		if (pendingIndex) {
+			const pump = () => {
+				this.indexFrames.delete(index);
+				if (this.pages.get(surface) !== pageRecord || !pageRecord.pendingIndex) return;
+				if (pageRecord.pendingIndex.step(INDEX_CHUNK_BUDGET_MS)) {
+					pageRecord.hitIndex = pageRecord.pendingIndex.index;
+					pageRecord.pendingIndex = null;
+				} else {
+					this.indexFrames.set(index, requestAnimationFrame(pump));
+				}
+			};
+			this.indexFrames.set(index, requestAnimationFrame(pump));
+		}
 		if (pending || selected.size) this.setSelection(selection, true);
 		if (pending) this.pendingSelection = null;
 		this.reconcileInkPreview(index, page, surface);
+		this.syncActiveEditShells();
 		if (keepCrop && selection.length === 1 && selection[0].id === crop.item.id
 			&& ["x", "y", "width", "height"].every(key => selection[0][key] === crop.item[key])) {
 			this.startCrop(selection[0], crop.pagePreview);
@@ -1287,6 +1582,111 @@ export class CanvasEditor {
 		}
 	}
 
+	mountDragProxy(drag) {
+		if (!drag || drag.proxyOverlay || !drag.item?.surface) return;
+		const item = drag.item;
+		const surface = item.surface;
+		const members = item.items || [item];
+		const srcSvg = surface.querySelector(":scope > .ofd-svg");
+		const overlay = document.createElementNS(SVG_NAMESPACE, "svg");
+		overlay.classList.add("edit-drag-overlay");
+		const viewBox = srcSvg?.getAttribute("viewBox") || `0 0 ${item.page.width} ${item.page.height}`;
+		overlay.setAttribute("viewBox", viewBox);
+		const hidden = [];
+		const seenArt = new Set();
+		const stripIds = root => {
+			if (root.hasAttribute?.("id")) root.removeAttribute("id");
+			const nodes = root.querySelectorAll?.("[id]");
+			if (nodes) {
+				for (let i = 0; i < nodes.length; i++) nodes[i].removeAttribute("id");
+			}
+		};
+		const wrapAncestors = (art, clone) => {
+			let wrapped = clone;
+			for (let cur = art.parentNode; cur && cur !== srcSvg && cur.nodeType === 1; cur = cur.parentNode) {
+				const tag = (cur.localName || cur.tagName || "").toLowerCase();
+				if (tag !== "g" && tag !== "svg") continue;
+				const g = document.createElementNS(SVG_NAMESPACE, "g");
+				for (const attr of ["transform", "opacity", "clip-path", "mask", "fill", "stroke", "fill-opacity", "stroke-opacity", "fill-rule", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "font-family", "font-size", "font-weight", "font-style"]) {
+					const val = cur.getAttribute(attr);
+					if (val !== null) g.setAttribute(attr, val);
+				}
+				g.append(wrapped);
+				wrapped = g;
+			}
+			return wrapped;
+		};
+		for (let i = 0; i < members.length; i++) {
+			const member = members[i];
+			const art = member.artwork;
+			if (art && art.isConnected && !seenArt.has(art)) {
+				let nested = false;
+				for (let cur = art.parentNode; cur; cur = cur.parentNode) {
+					if (seenArt.has(cur)) { nested = true; break; }
+				}
+				if (nested) continue;
+				seenArt.add(art);
+				const clone = art.cloneNode(true);
+				clone.classList?.remove("edit-drag-hidden");
+				stripIds(clone);
+				overlay.append(wrapAncestors(art, clone));
+				art.classList.add("edit-drag-hidden");
+				hidden.push(art);
+			} else if (!art) {
+				if (member.contours?.length) {
+					for (let j = 0; j < member.contours.length; j++) {
+						const path = document.createElementNS(SVG_NAMESPACE, "path");
+						path.setAttribute("d", member.contours[j].path);
+						path.setAttribute("fill", "var(--accent-soft)");
+						path.setAttribute("stroke", "var(--accent)");
+						path.setAttribute("stroke-width", "0.35");
+						path.setAttribute("vector-effect", "non-scaling-stroke");
+						overlay.append(path);
+					}
+				} else if (member.outline) {
+					const path = document.createElementNS(SVG_NAMESPACE, "path");
+					path.setAttribute("d", member.outline);
+					path.setAttribute("fill", "var(--accent-soft)");
+					path.setAttribute("stroke", "var(--accent)");
+					path.setAttribute("stroke-width", "0.35");
+					path.setAttribute("vector-effect", "non-scaling-stroke");
+					overlay.append(path);
+				} else {
+					const rect = document.createElementNS(SVG_NAMESPACE, "rect");
+					rect.setAttribute("x", String(member.x));
+					rect.setAttribute("y", String(member.y));
+					rect.setAttribute("width", String(Math.max(0.5, member.width)));
+					rect.setAttribute("height", String(Math.max(0.5, member.height)));
+					rect.setAttribute("fill", "var(--accent-soft)");
+					rect.setAttribute("stroke", "var(--accent)");
+					rect.setAttribute("stroke-width", "1");
+					rect.setAttribute("stroke-dasharray", "3 2");
+					rect.setAttribute("vector-effect", "non-scaling-stroke");
+					overlay.append(rect);
+				}
+			}
+		}
+		surface.append(overlay);
+		drag.proxyOverlay = overlay;
+		drag.proxyHidden = hidden;
+	}
+
+	unmountDragProxy(drag) {
+		if (!drag) return;
+		if (drag.proxyOverlay) {
+			drag.proxyOverlay.remove();
+			drag.proxyOverlay = null;
+		}
+		if (drag.proxyHidden) {
+			for (let i = 0; i < drag.proxyHidden.length; i++) {
+				const art = drag.proxyHidden[i];
+				art.classList.remove("edit-drag-hidden");
+				if (!art.classList.length) art.removeAttribute("class");
+			}
+			drag.proxyHidden = null;
+		}
+	}
+
 	place(item, change = { x: 0, y: 0, scale: 1 }) {
 		if (change.angle) {
 			if (item._dragGroup) this.unmountMultiDragGroup(item);
@@ -1310,32 +1710,43 @@ export class CanvasEditor {
 			rotateNode(item.node, item.x, item.y);
 			return;
 		}
-		if (item.items && item.items.length > 1 && change.scale === 1 && (change.x || change.y)) {
+		if (change.scale === 1 && (change.x || change.y)) {
 			item.previewed = true;
 			const tx = change.x * PX_PER_MM, ty = change.y * PX_PER_MM;
+			const translateCss = `translate3d(${tx}px, ${ty}px, 0)`;
 			if (item.node) {
 				item.node.style.transformOrigin = "";
-				item.node.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+				item.node.style.transform = translateCss;
 			}
-			for (let i = 0; i < item.items.length; i++) {
-				const member = item.items[i];
-				member.previewed = true;
-				if (member.node) {
-					member.node.style.transformOrigin = "";
-					member.node.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
-				}
-			}
-			const groupRecord = this.ensureMultiDragGroup(item);
-			if (groupRecord) {
-				const translate = `translate(${change.x} ${change.y})`;
-				for (let i = 0; i < groupRecord.groups.length; i++) {
-					groupRecord.groups[i].group.setAttribute("transform", translate);
-				}
-			} else {
-				const translate = `translate(${change.x} ${change.y})`;
+			if (item.items) {
 				for (let i = 0; i < item.items.length; i++) {
-					item.items[i].artwork?.setAttribute("transform", translate);
+					const member = item.items[i];
+					member.previewed = true;
+					if (member.node) {
+						member.node.style.transformOrigin = "";
+						member.node.style.transform = translateCss;
+					}
 				}
+			}
+			const activeProxy = this.drag?.item === item ? this.drag.proxyOverlay : null;
+			if (activeProxy) {
+				activeProxy.style.transform = translateCss;
+				return;
+			}
+			if (item.items && item.items.length > 1) {
+				const groupRecord = this.ensureMultiDragGroup(item);
+				const translate = `translate(${change.x} ${change.y})`;
+				if (groupRecord) {
+					for (let i = 0; i < groupRecord.groups.length; i++) {
+						groupRecord.groups[i].group.setAttribute("transform", translate);
+					}
+				} else {
+					for (let i = 0; i < item.items.length; i++) {
+						item.items[i].artwork?.setAttribute("transform", translate);
+					}
+				}
+			} else if (item.artwork) {
+				item.artwork.setAttribute("transform", `translate(${change.x} ${change.y})`);
 			}
 			return;
 		}
@@ -1651,7 +2062,84 @@ export class CanvasEditor {
 		for (const oldParent of oldParents) {
 			if (!this.parentItems.has(oldParent)) this.syncItemDOM(oldParent);
 		}
+		this.syncActiveEditShells();
+		this.scheduleAlignmentPrebuild();
 		this.options.onSelect(this.selected, previous, restoring);
+	}
+
+	buildAlignmentIndex(item, rect = null, rotation = this.options.rotation()) {
+		const page = item?.surface ? this.pages.get(item.surface) : null;
+		if (!page) return new AlignmentIndex([{ x: 0, y: 0, ...item.page }]);
+		const selected = this.items();
+		const selectedItems = new Set(selected);
+		const selectedIds = new Set();
+		const selectedAncestors = new Set();
+		for (let i = 0; i < selected.length; i++) {
+			const id = selected[i]?.id;
+			if (typeof id !== "string") continue;
+			selectedIds.add(id);
+			for (let slash = id.indexOf("/"); slash >= 0; slash = id.indexOf("/", slash + 1)) {
+				selectedAncestors.add(id.slice(0, slash));
+			}
+		}
+		let candidates = page.items || [];
+		if (candidates.length > ALIGNMENT_TARGET_LIMIT) {
+			const surfaceRect = rect || this.getSurfaceRect(item.surface);
+			const viewerRect = this.viewer.getBoundingClientRect();
+			if (surfaceRect && surfaceRect.width > 0 && surfaceRect.height > 0) {
+				const p1 = pagePoint(Math.max(surfaceRect.left, viewerRect.left), Math.max(surfaceRect.top, viewerRect.top), surfaceRect, item.page, rotation);
+				const p2 = pagePoint(Math.min(surfaceRect.right, viewerRect.right), Math.min(surfaceRect.bottom, viewerRect.bottom), surfaceRect, item.page, rotation);
+				const pad = 100;
+				const minX = Math.min(p1.x, p2.x) - pad;
+				const minY = Math.min(p1.y, p2.y) - pad;
+				const maxX = Math.max(p1.x, p2.x) + pad;
+				const maxY = Math.max(p1.y, p2.y) + pad;
+				const hitIndex = this.ensureHitIndex(page);
+				candidates = hitIndex.queryIntersects({ x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) });
+			}
+		}
+		const targets = [];
+		for (let i = 0; i < candidates.length; i++) {
+			const member = candidates[i];
+			if (selectedItems.has(member)) continue;
+			const id = member.id;
+			if (typeof id === "string") {
+				if (selectedIds.has(id) || selectedAncestors.has(id)) continue;
+				let excluded = false;
+				for (let slash = id.indexOf("/"); slash >= 0; slash = id.indexOf("/", slash + 1)) {
+					if (selectedIds.has(id.slice(0, slash))) { excluded = true; break; }
+				}
+				if (excluded) continue;
+			}
+			targets.push(member);
+			if (targets.length >= ALIGNMENT_TARGET_LIMIT) break;
+		}
+		targets.push({ x: 0, y: 0, ...item.page });
+		return new AlignmentIndex(targets);
+	}
+
+	scheduleAlignmentPrebuild() {
+		if (this.alignmentPrebuildFrame) {
+			cancelAnimationFrame(this.alignmentPrebuildFrame);
+			this.alignmentPrebuildFrame = 0;
+		}
+		const item = this.selected;
+		if (!item?.surface || !this.enabled || this.drag || this.input || this.crop) return;
+		const page = this.pages.get(item.surface);
+		if (!page || page.items.length < 32) return;
+		const selKey = (item.items || [item]).map(m => m.id).join("\0");
+		const rectVer = this.rectVersion;
+		this.alignmentPrebuildFrame = requestAnimationFrame(() => {
+			this.alignmentPrebuildFrame = 0;
+			if (this.selected !== item || this.drag || !item.surface?.isConnected) return;
+			const curPage = this.pages.get(item.surface);
+			if (curPage !== page || curPage.cachedAlignment?.selKey === selKey && curPage.cachedAlignment?.rectVer === this.rectVersion) return;
+			curPage.cachedAlignment = {
+				selKey,
+				rectVer: this.rectVersion,
+				index: this.buildAlignmentIndex(item, null, this.options.rotation()),
+			};
+		});
 	}
 
 	select(item, add = false) {
@@ -1727,6 +2215,9 @@ export class CanvasEditor {
 		if (!this.enabled || blocked || this.nudgeCommit || event.button !== 0 || this.drag) {
 			return;
 		}
+		this.clearHoverContourTimer();
+		const viewerRect = this.viewer.getBoundingClientRect();
+		const viewerMetrics = { viewerRect, viewerWidth: this.viewer.clientWidth, viewerHeight: this.viewer.clientHeight };
 		if (this.crop) {
 			if (!event.target.closest(".edit-crop")) {
 				this.commitCrop();
@@ -1737,10 +2228,11 @@ export class CanvasEditor {
 			const { item, box } = this.crop;
 			const rect = item.surface.getBoundingClientRect(), rotation = this.options.rotation();
 			this.drag = { crop: true, box: { ...box }, pointerID: event.pointerId, corner: resizeCorner(this.crop.node, event),
-				page: item.page, surface: item.surface, rect, rotation,
+				page: item.page, surface: item.surface, rect, rotation, ...viewerMetrics,
 				origin: pagePoint(event.clientX, event.clientY, rect, item.page, rotation),
 				clientX: event.clientX, clientY: event.clientY };
 			this.viewer.setPointerCapture(event.pointerId);
+			this.syncActiveEditShells();
 			return;
 		}
 		if (this.tool) {
@@ -1803,10 +2295,12 @@ export class CanvasEditor {
 		this.drag = {
 			item, pointerID: event.pointerId, corner,
 			rect: item.surface.getBoundingClientRect(), rotation: this.options.rotation(),
+			...viewerMetrics,
 			clientX: event.clientX, clientY: event.clientY,
 			tableClickSelect: Boolean(wasSelected && !item.items && item.type === "TableObject" && !corner && !anchorHit),
 		};
 		this.viewer.setPointerCapture(event.pointerId);
+		this.syncActiveEditShells();
 	}
 
 	ensureHitPaths(item) {
@@ -1871,10 +2365,12 @@ export class CanvasEditor {
 		const surface = event.target.closest(".page-surface");
 		const page = this.pages.get(surface);
 		if (!page) return [];
-		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
+		const rect = this.getSurfaceRect(surface), rotation = this.options.rotation();
+		if (!rect || !rect.width || !rect.height) return [];
 		const point = pagePoint(event.clientX, event.clientY, rect, page, rotation);
 		const tolerance = 3 * page.width / (rotation % 180 ? rect.height : rect.width);
-		const hits = page.hitIndex.query(point, tolerance).filter(item => !item.parent || this.selectedParentPrefixes.has(item.parent)).filter(item => item.type === "TextObject"
+		const hitIndex = this.ensureHitIndex(page);
+		const hits = hitIndex.query(point, tolerance).filter(item => !item.parent || this.selectedParentPrefixes.has(item.parent)).filter(item => item.type === "TextObject"
 			? point.x >= item.x - tolerance && point.x <= item.x + item.width + tolerance
 				&& point.y >= item.y - tolerance && point.y <= item.y + item.height + tolerance
 			: this.contains(item, point, tolerance));
@@ -2143,6 +2639,7 @@ export class CanvasEditor {
 			: (drag.item.frame || drag.item.type === "TableObject" && drag.item.table?.matrix) && drag.corner ? frameTransform : objectTransform;
 		drag.change = transform(drag.item, to.x - from.x, to.y - from.y, drag.corner);
 		if (!drag.corner) {
+			if (!drag.proxyOverlay) this.mountDragProxy(drag);
 			drag.axis = event.shiftKey ? Math.abs(drag.change.x) >= Math.abs(drag.change.y) ? "x" : "y" : "";
 			if (drag.axis) drag.change[drag.axis === "x" ? "y" : "x"] = 0;
 			this.snap(drag, event.altKey);
@@ -2172,19 +2669,35 @@ export class CanvasEditor {
 	}
 
 	autoScroll(drag) {
+		const pointer = drag.pointer;
+		if (!pointer) return;
+		const rect = drag.viewerRect || (drag.viewerRect = this.viewer.getBoundingClientRect());
+		const vw = drag.viewerWidth ?? (drag.viewerWidth = this.viewer.clientWidth);
+		const vh = drag.viewerHeight ?? (drag.viewerHeight = this.viewer.clientHeight);
+		const nearEdge = pointer.clientX < rect.left + 32 || pointer.clientX > rect.left + vw - 32
+			|| pointer.clientY < rect.top + 32 || pointer.clientY > rect.top + vh - 32;
+		if (!nearEdge) {
+			drag.scrollTime = null;
+			return;
+		}
 		if (drag.scrolling) return;
 		drag.scrolling = true;
 		requestAnimationFrame(time => {
 			drag.scrolling = false;
 			if (this.drag !== drag) return;
-			const viewer = this.viewer, rect = viewer.getBoundingClientRect(), pointer = drag.pointer;
+			const viewer = this.viewer, curPointer = drag.pointer;
+			if (!curPointer) { drag.scrollTime = null; return; }
+			const vRect = drag.viewerRect || viewer.getBoundingClientRect();
+			const width = drag.viewerWidth ?? viewer.clientWidth;
+			const height = drag.viewerHeight ?? viewer.clientHeight;
 			const speed = (value, start, size) => value < start + 32 ? Math.max(-1, (value - start - 32) / 32)
 				: value > start + size - 32 ? Math.min(1, (value - start - size + 32) / 32) : 0;
 			const elapsed = Math.min(32, time - (drag.scrollTime ?? time - 16));
 			drag.scrollTime = time;
 			const left = viewer.scrollLeft, top = viewer.scrollTop;
-			const x = speed(pointer.clientX, rect.left, viewer.clientWidth) * elapsed;
-			const y = speed(pointer.clientY, rect.top, viewer.clientHeight) * elapsed;
+			const x = speed(curPointer.clientX, vRect.left, width) * elapsed;
+			const y = speed(curPointer.clientY, vRect.top, height) * elapsed;
+			if (!x && !y) { drag.scrollTime = null; return; }
 			if (this.options.scrollBy) this.options.scrollBy(x, y);
 			else { viewer.scrollLeft += x; viewer.scrollTop += y; }
 			if (viewer.scrollLeft !== left || viewer.scrollTop !== top) this.scroll();
@@ -2195,36 +2708,13 @@ export class CanvasEditor {
 	snap(drag, bypass = false) {
 		const { item, rect, rotation, change } = drag;
 		if (!bypass && !drag.alignment) {
-			const selected = this.items();
-			const selectedItems = new Set(selected);
-			const selectedIds = new Set();
-			const selectedAncestors = new Set();
-			for (let i = 0; i < selected.length; i++) {
-				const id = selected[i]?.id;
-				if (typeof id !== "string") continue;
-				selectedIds.add(id);
-				for (let slash = id.indexOf("/"); slash >= 0; slash = id.indexOf("/", slash + 1)) {
-					selectedAncestors.add(id.slice(0, slash));
-				}
+			const page = item.surface ? this.pages.get(item.surface) : null;
+			const selKey = (item.items || [item]).map(m => m.id).join("\0");
+			if (page?.cachedAlignment && page.cachedAlignment.selKey === selKey && page.cachedAlignment.rectVer === this.rectVersion) {
+				drag.alignment = page.cachedAlignment.index;
+			} else {
+				drag.alignment = this.buildAlignmentIndex(item, rect, rotation);
 			}
-			const pageItems = this.pages.get(item.surface)?.items || [];
-			const targets = [];
-			for (let i = 0; i < pageItems.length; i++) {
-				const member = pageItems[i];
-				if (selectedItems.has(member)) continue;
-				const id = member.id;
-				if (typeof id === "string") {
-					if (selectedIds.has(id) || selectedAncestors.has(id)) continue;
-					let excluded = false;
-					for (let slash = id.indexOf("/"); slash >= 0; slash = id.indexOf("/", slash + 1)) {
-						if (selectedIds.has(id.slice(0, slash))) { excluded = true; break; }
-					}
-					if (excluded) continue;
-				}
-				targets.push(member);
-			}
-			targets.push({ x: 0, y: 0, ...item.page });
-			drag.alignment = new AlignmentIndex(targets);
 		}
 		const { x, y, path } = bypass ? { x: 0, y: 0, path: "" } : drag.alignment.snap({ ...item, x: item.x + change.x, y: item.y + change.y }, {
 			x: drag.axis === "y" ? 0 : 4 * item.page.width / (rotation % 180 ? rect.height : rect.width),
@@ -2272,6 +2762,7 @@ export class CanvasEditor {
 		if (drag.crop) {
 			this.drag = null;
 			this.releaseCapture(drag.pointerID);
+			this.syncActiveEditShells();
 			return;
 		}
 		if (drag.marquee) {
@@ -2281,13 +2772,16 @@ export class CanvasEditor {
 			const items = [...drag.base];
 			if (drag.moved && drag.box) {
 				const selected = new Set(items);
-				for (const item of drag.page.hitIndex.queryBox(drag.box, drag.parent || "")) {
+				const hitIndex = this.ensureHitIndex(drag.page);
+				for (const item of hitIndex.queryBox(drag.box, drag.parent || "")) {
 					if (!selected.has(item)) items.push(item);
 				}
 			}
 			const current = this.items();
 			if (current.length !== items.length || !current.every((item, i) => item.id === items[i].id && item.index === items[i].index)) {
 				this.setSelection(items);
+			} else {
+				this.syncActiveEditShells();
 			}
 			return;
 		}
@@ -2296,6 +2790,7 @@ export class CanvasEditor {
 			drag.tip?.remove();
 			drag.item.surface.classList.remove("edit-rotating");
 			this.releaseCapture(drag.pointerID);
+			this.syncActiveEditShells();
 			if (Math.abs(drag.delta) > 1e-4 && this.options.onRotate) {
 				Promise.resolve(this.options.onRotate(drag.item, drag.delta)).then(
 					() => this.restoreItem(drag.item),
@@ -2307,6 +2802,7 @@ export class CanvasEditor {
 		if (drag.shape) {
 			this.drag = null;
 			this.releaseCapture(drag.pointerID);
+			this.syncActiveEditShells();
 			if (drag.annotation) {
 				const point = drag.origin || pagePoint(drag.clientX, drag.clientY, drag.rect, drag.page, drag.rotation);
 				const box = drag.box || { ...point, width: drag.annotation === "watermark" ? 0 : drag.annotation === "note" ? 5 : 40, height: drag.annotation === "watermark" ? 0 : drag.annotation === "note" ? 5 : 12 };
@@ -2338,6 +2834,7 @@ export class CanvasEditor {
 			this.drag = null;
 			drag.extent?.remove();
 			this.releaseCapture(drag.pointerID);
+			this.syncActiveEditShells();
 			const frame = drag.item.textFrame;
 			const geometry = drag.item.type === "TableObject" && drag.item.table
 				? { x: 0, y: 0, width: drag.item.table.width, height: drag.item.table.height }
@@ -2365,10 +2862,12 @@ export class CanvasEditor {
 			drag.extent?.remove();
 			drag.guides?.preview.remove();
 			this.releaseCapture(drag.pointerID);
-			Promise.resolve(this.options.onTransform(drag.item, drag.change)).then(
-				() => this.restoreItem(drag.item),
-				() => this.restoreItem(drag.item)
-			);
+			const finishProxy = () => {
+				this.unmountDragProxy(drag);
+				this.restoreItem(drag.item);
+				this.syncActiveEditShells();
+			};
+			Promise.resolve(this.options.onTransform(drag.item, drag.change)).then(finishProxy, finishProxy);
 		} else {
 			const clickTable = Boolean(drag.tableClickSelect && !drag.change && !drag.box && drag.item === this.selected);
 			const clickPoint = clickTable ? (drag.origin || pagePoint(drag.clientX, drag.clientY, drag.rect, drag.item.page, drag.rotation)) : null;
@@ -2391,6 +2890,7 @@ export class CanvasEditor {
 			drag.extent?.remove();
 			drag.tip?.remove();
 			drag.item?.surface?.classList.remove("edit-rotating");
+			this.unmountDragProxy(drag);
 			if (drag.hiddenArtwork) drag.hiddenArtwork.style.visibility = drag.artworkVisibility;
 			for (const item of drag.erased || []) {
 				item.node?.classList.remove("erasing");
@@ -2411,6 +2911,7 @@ export class CanvasEditor {
 			}
 			if (drag.item) this.restoreItem(drag.item);
 			this.releaseCapture(drag.pointerID);
+			this.syncActiveEditShells();
 		}
 	}
 
@@ -2546,6 +3047,7 @@ export class CanvasEditor {
 		this.drag = { ink: true, pressure, realPressure: initialRealPressure, points: [], lastTime: event.timeStamp || performance.now(),
 			page, surface, style, layer, pointerID: event.pointerId, rect, rotation };
 		this.viewer.setPointerCapture(event.pointerId);
+		this.syncActiveEditShells();
 		this.moveInk(event, this.drag);
 	}
 
@@ -2624,6 +3126,7 @@ export class CanvasEditor {
 		}
 		this.inkQueue.push({ pageIndex: drag.page.index, surface: drag.surface, page: drag.page,
 			points, style: drag.style, pressure: drag.pressure, state: "queued" });
+		this.syncActiveEditShells();
 		this.drainInkQueue();
 	}
 
@@ -2666,6 +3169,7 @@ export class CanvasEditor {
 			} finally {
 				this.inkFlushing = false;
 				this.inkFlushPromise = null;
+				this.syncActiveEditShells();
 			}
 			return ok;
 		};
@@ -2769,13 +3273,15 @@ export class CanvasEditor {
 			const prev = drag.lastErasePoint;
 			drag.lastErasePoint = point;
 			if (!prev) {
-				const hit = drag.page.hitIndex.query(point, tolerance).find(item => !item.parent && !drag.erased.has(item) && this.contains(item, point, tolerance));
+				const hitIndex = this.ensureHitIndex(drag.page);
+				const hit = hitIndex.query(point, tolerance).find(item => !item.parent && !drag.erased.has(item) && this.contains(item, point, tolerance));
 				if (hit) this.markErased(drag, hit);
 				continue;
 			}
 			const minX = Math.min(prev.x, point.x) - tolerance, minY = Math.min(prev.y, point.y) - tolerance;
 			const maxX = Math.max(prev.x, point.x) + tolerance, maxY = Math.max(prev.y, point.y) + tolerance;
-			const candidates = drag.page.hitIndex.queryIntersects({ x: minX, y: minY, width: maxX - minX, height: maxY - minY })
+			const hitIndex = this.ensureHitIndex(drag.page);
+			const candidates = hitIndex.queryIntersects({ x: minX, y: minY, width: maxX - minX, height: maxY - minY })
 				.filter(item => !item.parent && !drag.erased.has(item));
 			if (!candidates.length) continue;
 			const contourCandidates = [];
@@ -3190,6 +3696,7 @@ export class CanvasEditor {
 			if (!item.draft && (hiddenMembers.length ? !hiddenMembers.every(member => member.artwork) : !item.artwork)) input.style.background = "#fff";
 		}
 		item.surface.append(input);
+		this.syncActiveEditShells();
 		this.fitTextInput();
 		if (source) this.paintSourceText(source);
 		input.addEventListener("input", () => {
@@ -3386,7 +3893,7 @@ export class CanvasEditor {
 			? Math.max(0, frame.width) * PX_PER_MM
 			: Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM;
 		const minHeight = item.tableCell ? `${Math.max(frame.height, 0) * PX_PER_MM}px` : "0px";
-		Object.assign(input.style, { width: rich?.model.autoWidth && !layout.wrap ? "max-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
+		Object.assign(input.style, { width: rich?.model.autoWidth && !layout.wrap ? "fit-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
 	}
 
 	setTextError(error) {
@@ -3601,22 +4108,91 @@ export class CanvasEditor {
 				bottom = Math.max(bottom, y + lineHeight - baseline);
 			}
 			const chars = [...run.text];
+			const runColor = editing.style?.color ?? run.color ?? item.color;
+			const runOpacity = String((run.alpha ?? item.alpha ?? 255) / 255);
+			const includeBox = (bx, by, adv) => {
+				for (const dx of [0, adv * scale]) {
+					for (const dy of [-baseline * vscale, (lineHeight - baseline) * vscale]) {
+						const px = bx + dx * cos - dy * sin, py = by + dx * sin + dy * cos;
+						left = Math.min(left, px);
+						top = Math.min(top, py);
+						right = Math.max(right, px);
+						bottom = Math.max(bottom, py);
+					}
+				}
+			};
 			while (index < chars.length) {
 				const count = source.glyphCounts?.[glyphIndex] || 1;
-				const char = chars.slice(index, index + count).join("");
+				const glyph = source.glyphs?.[glyphIndex];
 				x = run.positions[index][0] * unit;
 				y = run.positions[index][1] * unit;
+				if (!glyph && count === 1) {
+					let endIdx = index + 1;
+					const firstChar = chars[index];
+					let firstAdv = context.measureText(firstChar).width;
+					let totalNatural = firstAdv;
+					let batchTracking = null;
+					let accumError = 0;
+					let prevX = x, prevY = y, prevAdv = firstAdv;
+					while (endIdx < chars.length) {
+						const nextGlyphIdx = glyphIndex + (endIdx - index);
+						if ((source.glyphCounts?.[nextGlyphIdx] || 1) !== 1 || source.glyphs?.[nextGlyphIdx]) break;
+						const nx = run.positions[endIdx][0] * unit;
+						const ny = run.positions[endIdx][1] * unit;
+						const ddx = nx - prevX, ddy = ny - prevY;
+						const localDx = ddx * cos + ddy * sin;
+						const localDy = -ddx * sin + ddy * cos;
+						if (Math.abs(localDy) > 0.35) break;
+						const expectedStep = prevAdv * scale;
+						const extra = (localDx - expectedStep) / (scale || 1);
+						if (batchTracking === null) {
+							batchTracking = extra;
+						} else {
+							const diff = extra - batchTracking;
+							if (Math.abs(diff) > 0.35 || Math.abs(accumError + diff) > 0.5) break;
+							accumError += diff;
+						}
+						const nextAdv = context.measureText(chars[endIdx]).width;
+						totalNatural += nextAdv;
+						prevX = nx;
+						prevY = ny;
+						prevAdv = nextAdv;
+						endIdx++;
+					}
+					const segLen = endIdx - index;
+					const segText = segLen === 1 ? firstChar : chars.slice(index, endIdx).join("");
+					const tracking = segLen > 1 && batchTracking !== null && Math.abs(batchTracking) > 0.05 ? batchTracking : 0;
+					const span = document.createElement("span"), node = document.createTextNode(segText);
+					span.append(node);
+					Object.assign(span.style, {
+						display: "inline-block", verticalAlign: "top", fontFamily: `"${runFace.family}"`, fontSize: `${runSize}px`, lineHeight: `${lineHeight}px`,
+						fontWeight: String(weight), fontStyle: italic ? "italic" : "normal", color: runColor,
+						opacity: runOpacity, transformOrigin: `left ${baseline}px`,
+						letterSpacing: tracking ? `${tracking}px` : "0px",
+						marginRight: tracking ? `${-tracking}px` : "",
+						transform: `translate(${x - naturalX}px,${y - baseline - lineIndex * size}px) rotate(${rotation}deg) scale(${scale},${vscale})`,
+					});
+					line.append(span);
+					positions.push({ node, start: position, end: position + segText.length });
+					position += segText.length;
+					const spanAdvance = totalNatural + tracking * Math.max(0, segLen - 1);
+					includeBox(x, y, spanAdvance);
+					naturalX += spanAdvance;
+					index = endIdx;
+					glyphIndex += segLen;
+					continue;
+				}
+				const char = chars.slice(index, index + count).join("");
 				const span = document.createElement("span"), node = document.createTextNode(char);
 				span.append(node);
-				const glyph = source.glyphs?.[glyphIndex];
 				if (glyph) {
 					span.dataset.glyph = glyph;
 					span.dataset.sourceChar = char;
 					glyphPositions.push({ span, start: position, end: position + char.length });
 				}
 				Object.assign(span.style, { display: "inline-block", verticalAlign: "top", fontFamily: `"${runFace.family}"`, fontSize: `${runSize}px`, lineHeight: `${lineHeight}px`,
-					fontWeight: String(weight), fontStyle: italic ? "italic" : "normal", color: editing.style?.color ?? run.color ?? item.color,
-					opacity: String((run.alpha ?? item.alpha ?? 255) / 255), transformOrigin: `left ${baseline}px`,
+					fontWeight: String(weight), fontStyle: italic ? "italic" : "normal", color: runColor,
+					opacity: runOpacity, transformOrigin: `left ${baseline}px`,
 					transform: `translate(${x - naturalX}px,${y - baseline - lineIndex * size}px) rotate(${rotation}deg) scale(${scale},${vscale})` });
 				line.append(span);
 				positions.push({ node, start: position, end: position + char.length });
@@ -3627,15 +4203,7 @@ export class CanvasEditor {
 					span.style.width = `${advance}px`;
 					span.style.letterSpacing = `${(advance - naturalAdvance) / count}px`;
 				}
-				for (const dx of [0, advance * scale]) {
-					for (const dy of [-baseline * vscale, (lineHeight - baseline) * vscale]) {
-						const px = x + dx * cos - dy * sin, py = y + dx * sin + dy * cos;
-						left = Math.min(left, px);
-						top = Math.min(top, py);
-						right = Math.max(right, px);
-						bottom = Math.max(bottom, py);
-					}
-				}
+				includeBox(x, y, advance);
 				naturalX += advance;
 				index += count;
 				glyphIndex += count;
@@ -3866,6 +4434,7 @@ export class CanvasEditor {
 			} else if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
 			if (editing.item.draft && this.selected === editing.item) this.select(null);
 			this.syncItemDOM(editing.item);
+			this.syncActiveEditShells();
 			this.options.onTextChange();
 		}
 	}
@@ -3896,6 +4465,7 @@ export class CanvasEditor {
 		item.surface.append(node);
 		item.surface.classList.add("cropping");
 		this.crop = { item, box, initialBox: { ...box }, node, mask, preview, original, pagePreview };
+		this.syncActiveEditShells();
 		this.paintCrop();
 		this.focus();
 	}
@@ -3954,6 +4524,7 @@ export class CanvasEditor {
 			crop.pagePreview = null;
 		}
 		crop.item.surface.classList.remove("cropping");
+		this.syncActiveEditShells();
 		this.options.onCropChange();
 	}
 }

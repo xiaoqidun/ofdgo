@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -223,11 +224,19 @@ type svgImageResourceKey struct {
 	pngLevel int
 }
 
-// svgImageIndexKey 按归档标识、资源路径、合成效果、压缩策略、PNG等级、目标尺寸与补边模式定位已知SVG图像资源
+// svgImageIndexKey 按归档标识、资源路径、只读内存切片指纹、合成效果、压缩策略、PNG等级、目标尺寸与补边模式定位已知SVG图像资源
 type svgImageIndexKey struct {
 	archiveID        uint64
 	resPath          string
 	maskPath         string
+	resMem           bool
+	resPtr           uintptr
+	resLen           int
+	resStamp         uint64
+	maskMem          bool
+	maskPtr          uintptr
+	maskLen          int
+	maskStamp        uint64
 	alpha            uint8
 	ignorePathCase   bool
 	relaxMask        bool
@@ -437,15 +446,16 @@ type SVGImage struct {
 	Data []byte
 }
 
-// SVGResources SVG引用的字体和图片资源
+// SVGResources SVG引用的字体和图片资源，TrustedSVG表示输出由受控内置后端经安全转义生成
 type SVGResources struct {
-	Fonts  []SVGFont
-	Images []SVGImage
+	Fonts      []SVGFont
+	Images     []SVGImage
+	TrustedSVG bool
 }
 
 // PreviewOptions 指定页面显示方式，光栅预览不提供SVG对象分组
 // RasterFormat指定光栅预览编码格式，空或"png"为PNG，"jpeg"/"jpg"(不区分大小写)为JPEG；JPEGQuality非正数默认85
-// PNGCompressionLevel指定光栅预览无损PNG压缩等级(1至9，0默认5，1为最快无损)
+// PNGCompressionLevel指定光栅预览及矢量预览需重编图像的无损PNG压缩等级(1至9，0默认5，1为最快无损)
 // RasterResourceKey指定可选光栅预览稳定资源名，非空时复用该键并跳过整页图像SHA-256计算
 // KnownResources与KnownResource标识调用方已持有的资源以避免重复返回数据，ReadOnlyResources为true时返回只读共享字节切片
 // IDPrefix指定SVG内部局部ID前缀，ImageURLPrefix非空时为外链图片xlink:href追加转义前缀
@@ -469,6 +479,40 @@ type PreviewOptions struct {
 	MergeGlyphPaths           bool
 	OmitMetadata              bool
 	OmitImageOrientationStyle bool
+}
+
+// memSliceFingerprint 提取只读内存切片的无GC钉住身份指针、长度与首中尾采样指纹
+// 入参: data 只读字节切片
+// 返回: uintptr 首元素地址, int 字节长度, uint64 快速采样指纹
+func memSliceFingerprint(data []byte) (uintptr, int, uint64) {
+	n := len(data)
+	if n == 0 {
+		return 0, 0, 0
+	}
+	ptr := uintptr(unsafe.Pointer(&data[0]))
+	var h uint64 = 14695981039346656037
+	const prime = 1099511628211
+	h ^= uint64(n)
+	h *= prime
+	head := min(n, 16)
+	for i := range head {
+		h ^= uint64(data[i])
+		h *= prime
+	}
+	if n > 32 {
+		mid := n / 2
+		midEnd := min(mid+8, n)
+		for i := mid; i < midEnd; i++ {
+			h ^= uint64(data[i])
+			h *= prime
+		}
+	}
+	tailStart := max(head, n-16)
+	for i := tailStart; i < n; i++ {
+		h ^= uint64(data[i])
+		h *= prime
+	}
+	return ptr, n, h
 }
 
 // acquireSVGBytesBuf 从对象池借用字节缓冲区
@@ -2058,10 +2102,14 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 		}
 	}()
 	if !options.Raster {
-		if options.Objects {
-			return r.RenderToSVGWithObjectsContext(ctx, page, writer)
+		renderCtx := ctx
+		if options.PNGCompressionLevel >= 1 && options.PNGCompressionLevel <= 9 {
+			renderCtx = WithPNGCompressionLevel(ctx, options.PNGCompressionLevel)
 		}
-		return r.RenderToSVGWithResourcesContext(ctx, page, writer)
+		if options.Objects {
+			return r.RenderToSVGWithObjectsContext(renderCtx, page, writer)
+		}
+		return r.RenderToSVGWithResourcesContext(renderCtx, page, writer)
 	}
 	if options.Objects {
 		return SVGResources{}, fmt.Errorf("raster preview does not provide SVG object groups")
@@ -2116,7 +2164,7 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 	if err != nil {
 		return SVGResources{}, err
 	}
-	return SVGResources{Images: []SVGImage{{Name: name, MIME: mime, Data: pixels.Bytes()}}}, nil
+	return SVGResources{Images: []SVGImage{{Name: name, MIME: mime, Data: pixels.Bytes()}}, TrustedSVG: true}, nil
 }
 
 // RenderFontPreview 将指定字体的前32个可见字形绘制为独立SVG，不依赖字符映射或浏览器字体
@@ -2445,7 +2493,7 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	}
 	images := v.images
 	v.images = nil
-	return SVGResources{Images: images}, ctx.Err()
+	return SVGResources{Images: images, TrustedSVG: true}, ctx.Err()
 }
 
 // svgImageResources 获取派生渲染器共享的图片编码缓存
@@ -5697,9 +5745,9 @@ func (v *svgPageVisitor) writeBase64(dst io.Writer, data []byte) error {
 	return nil
 }
 
-// buildImageIndexKey 按图像对象路径、蒙版、透明度、压缩选项与矩阵构造免解码轻量索引键
+// buildImageIndexKey 按图像对象路径、只读内存切片指纹、蒙版、透明度、压缩选项与矩阵构造免解码轻量索引键
 // 入参: object 图像对象, alpha 可选对象透明度, matrix 对象变换矩阵
-// 返回: svgImageIndexKey 索引键, bool 是否具备稳定只读归档索引键
+// 返回: svgImageIndexKey 索引键, bool 是否具备稳定只读索引键
 func (v *svgPageVisitor) buildImageIndexKey(object ImageObject, alpha *int, matrix Matrix) (svgImageIndexKey, bool) {
 	if v.renderer == nil || v.renderer.reader == nil {
 		return svgImageIndexKey{}, false
@@ -5714,10 +5762,10 @@ func (v *svgPageVisitor) buildImageIndexKey(object ImageObject, alpha *int, matr
 	rd := v.renderer.reader
 	files := rd.currentFiles()
 	actualRes := rd.resolvePackagePath(resPath)
-	if _, resOver := files[actualRes]; resOver {
-		return svgImageIndexKey{}, false
-	}
+	resData, resOver := files[actualRes]
 	var actualMask string
+	var maskData []byte
+	var maskOver bool
 	if object.ImageMask != "" {
 		resolved, ok := rd.resolveResPathScoped(v.renderer.pageResources, object.ImageMask)
 		if !ok {
@@ -5728,16 +5776,30 @@ func (v *svgPageVisitor) buildImageIndexKey(object ImageObject, alpha *int, matr
 			return svgImageIndexKey{}, false
 		}
 		actualMask = rd.resolvePackagePath(maskPath)
-		if _, maskOver := files[actualMask]; maskOver {
-			return svgImageIndexKey{}, false
-		}
+		maskData, maskOver = files[actualMask]
 	}
 	archiveID := rd.effectiveArchiveID()
 	if archiveID == 0 && !rd.forked && rd.encryptedSource() != nil {
 		archiveID = rd.ensureEncArchiveID()
 	}
-	if archiveID == 0 {
-		return svgImageIndexKey{}, false
+	hasArchive := rd.zip != nil || rd.encryptedSource() != nil
+	if hasArchive {
+		if resOver || maskOver || archiveID == 0 {
+			return svgImageIndexKey{}, false
+		}
+	} else {
+		if !resOver || (actualMask != "" && !maskOver) {
+			return svgImageIndexKey{}, false
+		}
+		if archiveID == 0 {
+			archiveID = rd.memoryID
+			if archiveID == 0 && !rd.forked {
+				archiveID = rd.ensureMemoryID()
+			}
+			if archiveID == 0 {
+				return svgImageIndexKey{}, false
+			}
+		}
 	}
 	effAlpha := uint8(255)
 	if alpha != nil {
@@ -5754,6 +5816,14 @@ func (v *svgPageVisitor) buildImageIndexKey(object ImageObject, alpha *int, matr
 		compression:      v.renderer.compression,
 		pngLevel:         pngCompressionLevel(v.ctx),
 		axisAligned:      isAxisAlignedMatrix(matrix),
+	}
+	if resOver {
+		key.resMem = true
+		key.resPtr, key.resLen, key.resStamp = memSliceFingerprint(resData)
+	}
+	if maskOver {
+		key.maskMem = true
+		key.maskPtr, key.maskLen, key.maskStamp = memSliceFingerprint(maskData)
 	}
 	return key, true
 }
