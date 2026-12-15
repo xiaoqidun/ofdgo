@@ -289,6 +289,7 @@ type documentInfo struct {
 	PageIDs               []string            `json:"pageIds,omitempty"`
 	PageIDRange           *pageIDRange        `json:"pageIdRange,omitempty"`
 	HasOpenAction         bool                `json:"hasOpenAction"`
+	HasInvoiceCandidates  bool                `json:"hasInvoiceCandidates"`
 	DefaultPageSize       *pageSize           `json:"defaultPageSize,omitempty"`
 	PageOverrides         []pageInfo          `json:"pageOverrides,omitempty"`
 	Outlines              []ofdgo.OutlineInfo `json:"outlines,omitempty"`
@@ -3950,6 +3951,7 @@ func (s *session) summary(indexes []int) documentInfo {
 		}
 	}
 	info.HasOpenAction = docHasOpen || firstPageHasOpen
+	info.HasInvoiceCandidates = s.Reader.HasInvoiceCandidates()
 	info.DocumentVersion, _ = s.Reader.DocumentVersionID()
 	info.VersionCount, _ = s.Reader.DocumentVersionCount()
 	if s.ofdProtectedRead {
@@ -4641,6 +4643,40 @@ func (s *session) scanFontInfoBatch(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// scanFontInfoAll 一次性完成全部剩余与待重算页面的字体用量统计，多核可用时并行扫描并支持Context取消
+// 入参: ctx 取消Context
+// 返回: error 取消或超时错误
+func (s *session) scanFontInfoAll(ctx context.Context) error {
+	if ctx == nil {
+		ctx = s.outputContext()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.fontAnnotations != s.Renderer.RenderAnnotations() {
+		s.resetFontInfo()
+		s.fontAnnotations = s.Renderer.RenderAnnotations()
+	}
+	if s.fontsRead {
+		return nil
+	}
+	if s.fontScan == nil {
+		var err error
+		s.fontScan, err = s.Renderer.ScanFontInfos()
+		if err != nil {
+			s.fontsRead = true
+			return nil
+		}
+	}
+	if err := s.fontScan.ScanAllContext(ctx); err != nil {
+		return err
+	}
+	s.fontInfos, _ = s.fontScan.Infos()
+	s.localizeFontInfos(s.fontInfos)
+	s.fontsRead = true
+	return nil
+}
+
 // readPageText 复用已加载页面，否则只解析文字所需图元
 // 入参: ctx 取消Context, index 页面索引
 // 返回: *ofdgo.PageText 页面文字, error 错误信息
@@ -5230,6 +5266,11 @@ func (s *session) signatureInfosContext(ctx context.Context) ([]signatureInfo, e
 	}
 	if s.signaturesRead {
 		return s.signatures, s.signatureError
+	}
+	if !s.hasSignatureCandidates() {
+		s.signaturesRead = true
+		s.signatures = []signatureInfo{}
+		return s.signatures, nil
 	}
 	reports, err := s.Reader.VerifyDocumentSignaturesContext(ctx, s.Reader.DocumentIndex(), ofdgo.WithSignatureCompatibility(s.Renderer.Compatibility()))
 	if err != nil {
@@ -7768,10 +7809,14 @@ func (e *businessEngine) documentInfo(args []platformValue) (any, error) {
 			return nil, err
 		}
 		out := map[string]any{
-			"detailsPending": true,
-			"outlines":       e.currentSession.doc.OutlineInfos(),
-			"hasOpenAction":  e.currentSession.hasDocumentOpenAction(),
-			"attachments":    attachments,
+			"detailsPending":        true,
+			"outlines":              e.currentSession.doc.OutlineInfos(),
+			"hasOpenAction":         e.currentSession.hasDocumentOpenAction(),
+			"hasInvoiceCandidates":  e.currentSession.Reader.HasInvoiceCandidates(),
+			"attachments":           attachments,
+			"signatureCount":        0,
+			"signatures":            []signatureInfo{},
+			"ofdSignatureProtected": false,
 		}
 		if attachErr != "" {
 			out["attachmentError"] = attachErr

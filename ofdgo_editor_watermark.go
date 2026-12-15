@@ -314,14 +314,14 @@ func (e *Editor) watermarkMeasureReader(ctx context.Context, baseObject GraphicO
 				if r.docFonts != nil {
 					r.docFonts.put(f.ID, &f)
 				}
-				delete(r.fontFaces, f.ID)
+				r.deleteCachedFontFaces(f.ID)
 				if f.FontFile != "" {
 					if fontPath := cleanPackagePath(r.ResPath(f.FontFile)); fontPath != "" && fontPath != "." {
-						delete(r.fontFaces, fontPath)
+						r.deleteCachedFontFaces(fontPath)
 					}
 				}
 				if name != "" {
-					delete(r.fontFaces, name)
+					r.deleteCachedFontFaces(name)
 					if r.resMap == nil {
 						r.resMap = make(map[string]string)
 					}

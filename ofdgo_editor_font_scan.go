@@ -29,6 +29,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // editorFontDocument 保存一个文档的字体声明与完整内容引用，不进入附件和签名封装
@@ -68,6 +70,16 @@ type editorFontDeclaration struct {
 	location string
 }
 
+// editorStreamResult 保存只读流式页面扫描的无副作用单项结果，支持并行扫描后按序归并
+type editorStreamResult struct {
+	handled      bool
+	unsafe       bool
+	links        []string
+	cleanName    string
+	localPageRes []string
+	localRefs    []rawResourceRef
+}
+
 // scanEditorFonts 按标准内容路径扫描正文、模板、注解、复合图元、图案及文字裁剪
 // 入参: ctx 取消上下文, reader 包快照, index 文档索引
 // 返回: *editorFontDocument 字体引用, error 读取或结构错误
@@ -79,13 +91,13 @@ func scanEditorFonts(ctx context.Context, reader *Reader, index int) (*editorFon
 // 入参: ctx 取消上下文, reader 包快照, index 文档索引, inspect 可选的文件节点访问器
 // 返回: *editorFontDocument 字体引用, error 读取、结构或访问错误
 func scanEditorFontFiles(ctx context.Context, reader *Reader, index int, inspect func(*editorFontXML, *editorXML) error) (*editorFontDocument, error) {
-	return scanEditorFontFilesMode(ctx, reader, index, inspect, true, nil)
+	return scanEditorFontFilesMode(ctx, reader, index, inspect, true, nil, nil)
 }
 
-// scanEditorFontFilesMode 按需保留文字节点及原文，只读访问在扫描后释放非资源文件原文
-// 入参: ctx 取消上下文, reader 包快照, index 文档索引, inspect 可选的文件节点访问器, retain 是否保留编辑数据, stream 可选的只读访问器
+// scanEditorFontFilesMode 按需保留文字节点及原文，只读流式扫描在多核可用时并行提取页面引用并按原入队顺序确定性归并
+// 入参: ctx 取消上下文, reader 包快照, index 文档索引, inspect 可选的文件节点访问器, retain 是否保留编辑数据, stream 可选的无副作用只读流式访问器, merge 流式结果单线程归并回调
 // 返回: *editorFontDocument 扫描结果, error 读取、结构或访问错误
-func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, inspect func(*editorFontXML, *editorXML) error, retain bool, stream func(*editorFontXML) (bool, bool, []string, error)) (*editorFontDocument, error) {
+func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, inspect func(*editorFontXML, *editorXML) error, retain bool, stream func(context.Context, *editorFontXML) (editorStreamResult, error), merge func(editorStreamResult)) (*editorFontDocument, error) {
 	scan := &editorFontDocument{reader: reader, index: index, files: make(map[string]*editorFontXML), fonts: make(map[string]*editorFontDeclaration), duplicateIDs: make(map[string]bool), texts: make(map[string][]editorFontText)}
 	entry, err := reader.documentEntryContext(ctx, index)
 	if err != nil {
@@ -97,42 +109,11 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 	}
 	queue := []scanTarget{{name: entry}}
 	var customTagsSafeChecked, customTagsSafe bool
-	for len(queue) != 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		target := queue[0]
-		queue = queue[1:]
-		name := target.name
-		if scan.files[name] != nil {
-			continue
-		}
-		data, err := reader.readFileViewContext(ctx, name)
-		if err != nil {
-			if target.optional && errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, err
-		}
+	processDOM := func(name string, data []byte) error {
 		file := &editorFontXML{name: name, data: data}
-		if !retain && stream != nil {
-			handled, unsafe, links, err := stream(file)
-			if err != nil {
-				return nil, err
-			}
-			if handled {
-				scan.files[name] = file
-				scan.unsafe = scan.unsafe || unsafe
-				for _, link := range links {
-					queue = append(queue, scanTarget{name: link})
-				}
-				file.data = nil
-				continue
-			}
-		}
 		root, err := parseEditorXMLContext(ctx, data)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		scan.files[name] = file
 		base := ""
@@ -255,15 +236,213 @@ func scanEditorFontFilesMode(ctx context.Context, reader *Reader, index int, ins
 			return nil
 		}
 		if err := visit(root); err != nil {
-			return nil, err
+			return err
 		}
 		if inspect != nil {
 			if err := inspect(file, root); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		if !retain && !root.matchesOFD("Res") {
 			file.data = nil
+		}
+		return nil
+	}
+	var parallelWorkers []*Reader
+	parallelDisabled := false
+	defer func() {
+		for _, w := range parallelWorkers {
+			_ = w.Close()
+		}
+	}()
+	maxWorkers := 1
+	if !retain && stream != nil && reader.DocumentIndex() == index {
+		maxWorkers = conversionWorkers(ctx)
+	}
+	for len(queue) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !retain && stream != nil && maxWorkers > 1 && !parallelDisabled && len(queue) >= 8 {
+			batchCap := min(len(queue), 4096)
+			batch := make([]scanTarget, 0, batchCap)
+			inBatch := make(map[string]bool, batchCap)
+			consumed := 0
+			for consumed < len(queue) && len(batch) < batchCap {
+				t := queue[consumed]
+				if scan.files[t.name] != nil {
+					consumed++
+					continue
+				}
+				if prevOpt, dup := inBatch[t.name]; dup {
+					if prevOpt && !t.optional {
+						break
+					}
+					consumed++
+					continue
+				}
+				inBatch[t.name] = t.optional
+				batch = append(batch, t)
+				consumed++
+			}
+			if len(batch) >= 8 {
+				workers := min(maxWorkers, max(1, len(batch)/4))
+				if workers > 1 && len(parallelWorkers) < workers {
+					for len(parallelWorkers) < workers {
+						w, forkErr := reader.Fork(ctx)
+						if forkErr != nil {
+							if ctx.Err() != nil {
+								return nil, ctx.Err()
+							}
+							parallelDisabled = true
+							break
+						}
+						parallelWorkers = append(parallelWorkers, w)
+					}
+				}
+				if !parallelDisabled && len(parallelWorkers) >= 2 {
+					queue = queue[consumed:]
+					activeWorkers := min(workers, len(parallelWorkers))
+					type batchOut struct {
+						res    editorStreamResult
+						data   []byte
+						err    error
+						notExt bool
+					}
+					outs := make([]batchOut, len(batch))
+					chunkSize := max(1, min(16, len(batch)/(activeWorkers*4)))
+					batchCtx, cancel := context.WithCancel(ctx)
+					var next atomic.Int64
+					var wg sync.WaitGroup
+					for wi := 0; wi < activeWorkers; wi++ {
+						wg.Add(1)
+						go func(wr *Reader) {
+							defer wg.Done()
+							for {
+								if batchCtx.Err() != nil {
+									return
+								}
+								start := int(next.Add(int64(chunkSize))) - chunkSize
+								if start >= len(batch) {
+									return
+								}
+								end := min(start+chunkSize, len(batch))
+								for pos := start; pos < end; pos++ {
+									if batchCtx.Err() != nil {
+										return
+									}
+									target := batch[pos]
+									data, release, readErr := wr.readFileViewPooledContext(batchCtx, target.name)
+									if readErr != nil {
+										if target.optional && errors.Is(readErr, os.ErrNotExist) {
+											outs[pos].notExt = true
+											continue
+										}
+										outs[pos].err = readErr
+										continue
+									}
+									res, streamErr := stream(batchCtx, &editorFontXML{name: target.name, data: data})
+									if streamErr != nil {
+										release()
+										outs[pos].err = streamErr
+										continue
+									}
+									if res.handled {
+										release()
+										outs[pos].res = res
+										continue
+									}
+									outs[pos].data = slices.Clone(data)
+									release()
+								}
+							}
+						}(parallelWorkers[wi])
+					}
+					wg.Wait()
+					cancel()
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					for pos, target := range batch {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+						out := outs[pos]
+						if out.notExt {
+							continue
+						}
+						if out.err != nil {
+							return nil, out.err
+						}
+						if scan.files[target.name] != nil {
+							continue
+						}
+						if out.res.handled {
+							scan.files[target.name] = &editorFontXML{name: target.name}
+							scan.unsafe = scan.unsafe || out.res.unsafe
+							if merge != nil {
+								merge(out.res)
+							}
+							for _, link := range out.res.links {
+								queue = append(queue, scanTarget{name: link})
+							}
+							continue
+						}
+						if err := processDOM(target.name, out.data); err != nil {
+							return nil, err
+						}
+					}
+					continue
+				}
+			}
+		}
+		target := queue[0]
+		queue = queue[1:]
+		name := target.name
+		if scan.files[name] != nil {
+			continue
+		}
+		if !retain && stream != nil {
+			data, release, readErr := reader.readFileViewPooledContext(ctx, name)
+			if readErr != nil {
+				if target.optional && errors.Is(readErr, os.ErrNotExist) {
+					continue
+				}
+				return nil, readErr
+			}
+			res, streamErr := stream(ctx, &editorFontXML{name: name, data: data})
+			if streamErr != nil {
+				release()
+				return nil, streamErr
+			}
+			if res.handled {
+				release()
+				scan.files[name] = &editorFontXML{name: name}
+				scan.unsafe = scan.unsafe || res.unsafe
+				if merge != nil {
+					merge(res)
+				}
+				for _, link := range res.links {
+					queue = append(queue, scanTarget{name: link})
+				}
+				continue
+			}
+			cloned := slices.Clone(data)
+			release()
+			if err := processDOM(name, cloned); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		data, err := reader.readFileViewContext(ctx, name)
+		if err != nil {
+			if target.optional && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		if err := processDOM(name, data); err != nil {
+			return nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {

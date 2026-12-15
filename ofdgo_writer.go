@@ -1128,6 +1128,7 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		snapChanged = true
 		target.imageCatalog = nil
 		target.resourceInfoCache = nil
+		target.sharedResourceList = nil
 		target.fontResourcesRead = false
 	}
 	for _, item := range dirtyHeaders {

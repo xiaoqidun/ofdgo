@@ -568,6 +568,8 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 		r.resFileCache = make(map[string]*parsedRes)
 		r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
 		r.declaredFonts = &declaredFontsStore{}
+		r.sharedFontFaces = &fontFaceStore{ignoreCase: options.IgnorePathCase}
+		r.sharedResourceList = &resourceListStore{}
 		r.sigIndex = &signatureIndexStore{}
 		r.resourcesRead = make(map[string]bool)
 		r.fontResourcesRead = false

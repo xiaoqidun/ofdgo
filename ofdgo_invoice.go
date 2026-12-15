@@ -215,6 +215,53 @@ func invoiceExtensionData(ctx context.Context, data []byte, location string, con
 	return nil
 }
 
+// HasInvoiceCandidates 快速判断当前文档是否可能包含结构化发票入口，不执行额外包内读取
+// 返回: bool 是否存在标引、扩展或附件等发票候选入口
+func (r *Reader) HasInvoiceCandidates() bool {
+	if r == nil {
+		return false
+	}
+	doc := r.doc
+	if doc == nil {
+		var err error
+		doc, err = r.docStructure()
+		if err != nil || doc == nil {
+			return false
+		}
+	}
+	if doc.CustomTags.CustomTag != nil {
+		for _, tag := range doc.CustomTags.CustomTag {
+			if tag.TypeID == textTagType && tag.NameSpace == textNamespace || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace || tag.TypeID == invoiceTagType && tag.NameSpace == invoiceNamespace {
+				continue
+			}
+			return true
+		}
+	} else if strings.TrimSpace(doc.CustomTags.Path) != "" {
+		return true
+	}
+	if doc.Extensions.Extension != nil {
+		for _, ext := range doc.Extensions.Extension {
+			if len(ext.Data) > 0 || len(ext.ExtendData) > 0 {
+				return true
+			}
+		}
+	} else if strings.TrimSpace(doc.Extensions.Path) != "" {
+		return true
+	}
+	if doc.Attachments.Attachment != nil {
+		for _, att := range doc.Attachments.Attachment {
+			format := strings.ToLower(strings.TrimSpace(att.Format))
+			ext := strings.ToLower(path.Ext(att.FileLoc))
+			if format == "xml" || format == "xbrl" || ext == ".xml" || ext == ".xbrl" {
+				return true
+			}
+		}
+	} else if strings.TrimSpace(doc.Attachments.Path) != "" {
+		return true
+	}
+	return false
+}
+
 // Invoices 提取当前文档及版本中的结构化发票，不执行票面识别、验签或网络请求
 // 返回: InvoiceReport 发票及诊断, error 文档读取错误
 func (r *Reader) Invoices() (InvoiceReport, error) {

@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/xml"
@@ -25,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Res 资源文件结构
@@ -220,6 +222,31 @@ type rawResourceRef struct {
 	ref   ResourceReference
 	elem  string
 	value string
+}
+
+// resourceListStore 在只读阅读器及Fork间并发共享资源摘要与Singleflight加载状态
+type resourceListStore struct {
+	mu         sync.Mutex
+	ready      bool
+	ignoreCase bool
+	items      []ResourceInfo
+	loading    chan struct{}
+}
+
+// resourcePageFastFrame 保存字节级页面资源扫描的轻量化元素栈帧
+type resourcePageFastFrame struct {
+	prefix    []byte
+	local     []byte
+	object    string
+	role      string
+	link      bool
+	textStart int
+}
+
+// resourcePageAttrRef 暂存单标签内尚未绑定对象标识的原始引用属性
+type resourcePageAttrRef struct {
+	role []byte
+	val  []byte
 }
 
 // cloneResourceIndexPtr 按指针映射深拷贝指针型资源索引表
@@ -590,10 +617,400 @@ func (p *parsedRes) cloneWith(spaces map[*ColorSpace]*ColorSpace, fonts map[*Fon
 	}
 }
 
-// scanResourcePage 流式收集常规页面引用与PageRes声明，特殊结构回退到完整节点扫描
-// 入参: ctx 取消上下文, file 页面原文, pages 文件页码, declaredPageRes 页面局部资源声明, rawRefs 原始引用列表
-// 返回: bool 是否已处理, bool 引用是否不安全, []string 依赖路径, error 解析或取消错误
-func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string]int, declaredPageRes map[string][]string, rawRefs *[]rawResourceRef) (bool, bool, []string, error) {
+// scanResourcePageResult 流式收集常规页面引用与PageRes声明，优先使用零反射字节快扫并在特殊结构时回退标准XML解码
+// 入参: ctx 取消上下文, file 页面原文, pages 文件页码
+// 返回: editorStreamResult 无副作用单页扫描结果, error 解析或取消错误
+func scanResourcePageResult(ctx context.Context, file *editorFontXML, pages map[string]int) (editorStreamResult, error) {
+	if res, ok := scanResourcePageFast(ctx, file, pages); ok {
+		return res, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return editorStreamResult{handled: true}, err
+	}
+	return scanResourcePageSlow(ctx, file, pages)
+}
+
+// scanResourcePageFast 零反射字节级扫描常规页面的资源引用与PageRes声明，遇特殊结构或语法歧义返回false回退标准解码
+// 入参: ctx 取消上下文, file 页面原文, pages 文件页码
+// 返回: editorStreamResult 单页扫描结果, bool 是否完成快速扫描
+func scanResourcePageFast(ctx context.Context, file *editorFontXML, pages map[string]int) (editorStreamResult, bool) {
+	data := file.data
+	n := len(data)
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	cleanName := cleanPackagePath(file.name)
+	page, exists := pages[cleanName]
+	if !exists {
+		page = -1
+	}
+	var stackBuf [32]resourcePageFastFrame
+	stack := stackBuf[:0]
+	var prefixBuf [4][]byte
+	prefixes := prefixBuf[:0]
+	var links []string
+	var localPageRes []string
+	var localRefs []rawResourceRef
+	seen, unsafe := false, false
+	tagCount := 0
+	hasPrefix := func(p []byte) bool {
+		for _, item := range prefixes {
+			if bytes.Equal(item, p) {
+				return true
+			}
+		}
+		return false
+	}
+	add := func(role, value, object, elem string) {
+		if value != "" {
+			localRefs = append(localRefs, rawResourceRef{
+				ref:   ResourceReference{File: file.name, PageIndex: page, Object: object, Role: role},
+				elem:  elem,
+				value: value,
+			})
+		}
+	}
+	for i < n {
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			if len(stack) == 0 && bytes.IndexFunc(data[i:], func(c rune) bool { return c != ' ' && c != '\t' && c != '\r' && c != '\n' }) >= 0 {
+				return editorStreamResult{}, false
+			}
+			break
+		}
+		if len(stack) == 0 && rel > 0 {
+			for k := i; k < i+rel; k++ {
+				if !isXMLByteSpace(data[k]) {
+					return editorStreamResult{}, false
+				}
+			}
+		}
+		i += rel
+		if i+1 >= n {
+			return editorStreamResult{}, false
+		}
+		next := data[i+1]
+		if next == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return editorStreamResult{}, false
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if next == '!' {
+			if i+4 <= n && data[i+2] == '-' && data[i+3] == '-' {
+				end := bytes.Index(data[i+4:], []byte("-->"))
+				if end < 0 {
+					return editorStreamResult{}, false
+				}
+				i += 4 + end + 3
+				continue
+			}
+			if i+9 <= n && bytes.Equal(data[i+2:i+9], []byte("[CDATA[")) {
+				end := bytes.Index(data[i+9:], []byte("]]>"))
+				if end < 0 {
+					return editorStreamResult{}, false
+				}
+				i += 9 + end + 3
+				continue
+			}
+			return editorStreamResult{}, false
+		}
+		tagCount++
+		if tagCount&255 == 0 && ctx.Err() != nil {
+			return editorStreamResult{}, false
+		}
+		if next == '/' {
+			closeStart := i
+			nameStart := i + 2
+			pos := nameStart
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+				pos++
+			}
+			name := data[nameStart:pos]
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '>' || len(stack) == 0 {
+				return editorStreamResult{}, false
+			}
+			prefix, local, ok := splitXMLByteName(name)
+			top := stack[len(stack)-1]
+			if !ok || !bytes.Equal(prefix, top.prefix) || !bytes.Equal(local, top.local) {
+				return editorStreamResult{}, false
+			}
+			stack = stack[:len(stack)-1]
+			if top.role != "" || top.link {
+				rawText := data[top.textStart:closeStart]
+				if bytes.IndexByte(rawText, '&') >= 0 || bytes.IndexByte(rawText, '<') >= 0 {
+					return editorStreamResult{}, false
+				}
+				value := strings.TrimSpace(string(rawText))
+				if top.role != "" {
+					add(top.role, value, top.object, string(top.local))
+				}
+				if top.link && value != "" {
+					resolved := resolveResourcePath(file.name, "", value)
+					links = append(links, resolved)
+					if bytes.Equal(top.local, []byte("PageRes")) && len(stack) == 1 && bytes.Equal(stack[0].local, []byte("Page")) {
+						localPageRes = append(localPageRes, cleanPackagePath(resolved))
+					}
+				}
+			}
+			i = pos + 1
+			continue
+		}
+		nameStart := i + 1
+		pos := nameStart
+		for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+			pos++
+		}
+		if pos == nameStart || pos >= n {
+			return editorStreamResult{}, false
+		}
+		prefix, local, ok := splitXMLByteName(data[nameStart:pos])
+		if !ok {
+			return editorStreamResult{}, false
+		}
+		depth := len(stack)
+		isRoot := depth == 0
+		if isRoot {
+			if seen || !bytes.Equal(local, []byte("Page")) {
+				return editorStreamResult{}, false
+			}
+			seen = true
+		}
+		if isResourcePageExcludedElem(local) {
+			return editorStreamResult{}, false
+		}
+		var parentLocal []byte
+		object := ""
+		if depth != 0 {
+			outer := stack[depth-1]
+			if outer.role != "" || outer.link {
+				return editorStreamResult{}, false
+			}
+			object, parentLocal = outer.object, outer.local
+		}
+		isGraphicObj := bytes.Equal(local, []byte("TextObject")) || bytes.Equal(local, []byte("PathObject")) || bytes.Equal(local, []byte("ImageObject")) || bytes.Equal(local, []byte("CompositeObject"))
+		isTextCheck := bytes.Equal(local, []byte("TextObject")) || bytes.Equal(local, []byte("Text")) && bytes.Equal(parentLocal, []byte("Area"))
+		wantsBaseLoc := bytes.Equal(local, []byte("Page")) || bytes.Equal(local, []byte("TemplatePage")) || bytes.Equal(local, []byte("CompositeGraphicUnit"))
+		wantsLink := bytes.Equal(local, []byte("DrawParam"))
+		var objIDBytes []byte
+		var fontBytes []byte
+		var linkBytes []byte
+		var pendingBuf [8]resourcePageAttrRef
+		pending := pendingBuf[:0]
+		selfClose := false
+		for {
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return editorStreamResult{}, false
+			}
+			if data[pos] == '>' {
+				pos++
+				break
+			}
+			if data[pos] == '/' {
+				if pos+1 >= n || data[pos+1] != '>' {
+					return editorStreamResult{}, false
+				}
+				selfClose = true
+				pos += 2
+				break
+			}
+			attrStart := pos
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '=' && data[pos] != '>' && data[pos] != '/' {
+				pos++
+			}
+			attrName := data[attrStart:pos]
+			if len(attrName) == 0 {
+				return editorStreamResult{}, false
+			}
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '=' {
+				return editorStreamResult{}, false
+			}
+			pos++
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
+				return editorStreamResult{}, false
+			}
+			quote := data[pos]
+			pos++
+			valStart := pos
+			valEnd := bytes.IndexByte(data[valStart:], quote)
+			if valEnd < 0 {
+				return editorStreamResult{}, false
+			}
+			attrVal := data[valStart : valStart+valEnd]
+			pos = valStart + valEnd + 1
+			if bytes.Equal(attrName, []byte("xmlns")) {
+				if !isRoot || hasXMLSpecialAttrByte(attrVal) || classifyOFDNamespace(string(attrVal)) == ofdXMLUnknown {
+					return editorStreamResult{}, false
+				}
+				continue
+			}
+			if colon := bytes.IndexByte(attrName, ':'); colon >= 0 {
+				attrPrefix := attrName[:colon]
+				if bytes.Equal(attrPrefix, []byte("xmlns")) {
+					if !isRoot || hasXMLSpecialAttrByte(attrVal) || classifyOFDNamespace(string(attrVal)) == ofdXMLUnknown {
+						return editorStreamResult{}, false
+					}
+					p := attrName[colon+1:]
+					if len(p) == 0 || bytes.IndexByte(p, ':') >= 0 {
+						return editorStreamResult{}, false
+					}
+					if !hasPrefix(p) {
+						if len(prefixes) >= len(prefixBuf) {
+							return editorStreamResult{}, false
+						}
+						prefixes = append(prefixes, p)
+					}
+					continue
+				}
+				if bytes.Equal(attrPrefix, []byte("xml")) {
+					continue
+				}
+				return editorStreamResult{}, false
+			}
+			if isGraphicObj && bytes.Equal(attrName, []byte("ID")) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				objIDBytes = attrVal
+			}
+			if isTextCheck && bytes.Equal(attrName, []byte("Font")) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				fontBytes = attrVal
+			}
+			if isResourceRefIDAttrBytes(attrName) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				if len(attrVal) != 0 {
+					pending = append(pending, resourcePageAttrRef{role: attrName, val: attrVal})
+				}
+			}
+			if wantsBaseLoc && bytes.Equal(attrName, []byte("BaseLoc")) || wantsLink && bytes.Equal(attrName, []byte("Link")) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				linkBytes = attrVal
+			}
+		}
+		if len(prefix) != 0 && !hasPrefix(prefix) {
+			return editorStreamResult{}, false
+		}
+		if isGraphicObj {
+			if len(objIDBytes) != 0 {
+				object = string(objIDBytes)
+			} else {
+				object = ""
+			}
+		}
+		if isTextCheck && !unsafe {
+			if len(fontBytes) == 0 || editorResourceID(string(fontBytes)) == "" {
+				unsafe = true
+			}
+		}
+		if len(pending) != 0 {
+			elemName := string(local)
+			for _, ref := range pending {
+				add(string(ref.role), string(ref.val), object, elemName)
+			}
+		}
+		if len(linkBytes) != 0 {
+			links = append(links, resolveResourcePath(file.name, "", string(linkBytes)))
+		}
+		role := ""
+		if bytes.Equal(local, []byte("Thumbnail")) || bytes.Equal(local, []byte("Substitution")) || bytes.Equal(local, []byte("DefaultCS")) {
+			role = string(local)
+		}
+		isLinkElem := bytes.Equal(local, []byte("PublicRes")) || bytes.Equal(local, []byte("DocumentRes")) || bytes.Equal(local, []byte("PageRes"))
+		if !selfClose {
+			stack = append(stack, resourcePageFastFrame{
+				prefix:    prefix,
+				local:     local,
+				object:    object,
+				role:      role,
+				link:      isLinkElem,
+				textStart: pos,
+			})
+		}
+		i = pos
+	}
+	if !seen || len(stack) != 0 {
+		return editorStreamResult{}, false
+	}
+	return editorStreamResult{
+		handled:      true,
+		unsafe:       unsafe,
+		links:        links,
+		cleanName:    cleanName,
+		localPageRes: localPageRes,
+		localRefs:    localRefs,
+	}, true
+}
+
+// isResourcePageExcludedElem 判断元素是否为需交由完整XML节点扫描的特殊容器
+// 入参: local 元素本地名字节切片
+// 返回: bool 是否应回退完整扫描
+func isResourcePageExcludedElem(local []byte) bool {
+	switch len(local) {
+	case 4:
+		return bytes.Equal(local, []byte("Data"))
+	case 9:
+		return bytes.Equal(local, []byte("PageAnnot"))
+	case 10:
+		return bytes.Equal(local, []byte("Signatures")) || bytes.Equal(local, []byte("CustomTags")) || bytes.Equal(local, []byte("Extensions")) || bytes.Equal(local, []byte("ExtendData"))
+	case 11:
+		return bytes.Equal(local, []byte("Annotations")) || bytes.Equal(local, []byte("Attachments"))
+	default:
+		return false
+	}
+}
+
+// isResourceRefIDAttrBytes 零分配判断属性名是否为标准资源标识引用或AttachID
+// 入参: name 无命名空间属性名字节切片
+// 返回: bool 是否为资源标识引用属性
+func isResourceRefIDAttrBytes(name []byte) bool {
+	switch len(name) {
+	case 4:
+		return bytes.Equal(name, []byte("Font"))
+	case 5:
+		return bytes.Equal(name, []byte("RefId"))
+	case 6:
+		return bytes.Equal(name, []byte("PageID"))
+	case 7:
+		return bytes.Equal(name, []byte("PageRef"))
+	case 8:
+		return bytes.Equal(name, []byte("Relative")) || bytes.Equal(name, []byte("AttachID"))
+	case 9:
+		return bytes.Equal(name, []byte("ImageMask")) || bytes.Equal(name, []byte("DrawParam")) || bytes.Equal(name, []byte("DefaultCS")) || bytes.Equal(name, []byte("Thumbnail"))
+	case 10:
+		return bytes.Equal(name, []byte("ResourceID")) || bytes.Equal(name, []byte("ColorSpace")) || bytes.Equal(name, []byte("TemplateID"))
+	case 12:
+		return bytes.Equal(name, []byte("Substitution"))
+	default:
+		return false
+	}
+}
+
+// scanResourcePageSlow 使用标准XML解码器流式收集页面引用与PageRes声明，供特殊结构或语法校验回退
+// 入参: ctx 取消上下文, file 页面原文, pages 文件页码
+// 返回: editorStreamResult 无副作用单页扫描结果, error 解析或取消错误
+func scanResourcePageSlow(ctx context.Context, file *editorFontXML, pages map[string]int) (editorStreamResult, error) {
 	d := xml.NewDecoder(&editorXMLReader{data: file.data, ctx: ctx})
 	var stack []resourcePageFrame
 	var links []string
@@ -616,40 +1033,43 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return true, false, nil, err
+			return editorStreamResult{handled: true}, err
 		}
 		start := int(d.InputOffset())
 		token, err := d.Token()
 		if err == io.EOF {
 			if !seen {
-				return false, false, nil, nil
+				return editorStreamResult{}, nil
 			}
-			if len(localPageRes) > 0 {
-				declaredPageRes[cleanName] = append(declaredPageRes[cleanName], localPageRes...)
-			}
-			*rawRefs = append(*rawRefs, localRefs...)
-			return true, unsafe, links, nil
+			return editorStreamResult{
+				handled:      true,
+				unsafe:       unsafe,
+				links:        links,
+				cleanName:    cleanName,
+				localPageRes: localPageRes,
+				localRefs:    localRefs,
+			}, nil
 		}
 		if err != nil {
-			return true, false, nil, err
+			return editorStreamResult{handled: true}, err
 		}
 		switch token := token.(type) {
 		case xml.StartElement:
 			if len(stack) == 0 {
 				if seen {
-					return true, false, nil, fmt.Errorf("multiple XML roots")
+					return editorStreamResult{handled: true}, fmt.Errorf("multiple XML roots")
 				}
 				if token.Name.Local != "Page" {
-					return false, false, nil, nil
+					return editorStreamResult{}, nil
 				}
 				seen = true
 			}
 			if classifyOFDNamespace(token.Name.Space) == ofdXMLUnknown || slices.Contains([]string{"Annotations", "PageAnnot", "Attachments", "Signatures", "CustomTags", "Extensions", "ExtendData", "Data"}, token.Name.Local) {
-				return false, false, nil, nil
+				return editorStreamResult{}, nil
 			}
 			for _, attr := range token.Attr {
 				if attr.Name.Space != "" && attr.Name.Space != "xmlns" && attr.Name.Space != XMLNamespace {
-					return false, false, nil, nil
+					return editorStreamResult{}, nil
 				}
 			}
 			frame := resourcePageFrame{name: token.Name.Local, start: start}
@@ -657,7 +1077,7 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 			if len(stack) != 0 {
 				outer := stack[len(stack)-1]
 				if outer.role != "" || outer.link {
-					return false, false, nil, nil
+					return editorStreamResult{}, nil
 				}
 				frame.object, parent = outer.object, outer.name
 			}
@@ -1343,21 +1763,73 @@ func (c *resourceCatalog) resolveScopedDepNode(file, elem, role, rawValue string
 	return ""
 }
 
-// resourceList 缓存当前阅读视图的资源摘要，不保留扫描使用的XML树
+// resourceList 缓存当前阅读视图的资源摘要，支持只读Fork间并发共享与Singleflight合并，不保留扫描使用的XML树
 // 入参: ctx 取消上下文
 // 返回: []ResourceInfo 内部只读摘要, error 扫描或取消错误
 func (r *Reader) resourceList(ctx context.Context) ([]ResourceInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if r.resourceInfoCache != nil {
 		return r.resourceInfoCache, nil
 	}
+	canShare := r.sharedResourceList != nil && len(r.files) == 0 && len(r.memPages) == 0
+	var store *resourceListStore
+	var loadingCh chan struct{}
+	if canShare {
+		store = r.sharedResourceList
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			store.mu.Lock()
+			if store.ready && store.ignoreCase == r.compatibility.IgnorePathCase {
+				cached := store.items
+				store.mu.Unlock()
+				r.resourceInfoCache = cached
+				return cached, nil
+			}
+			if store.loading != nil {
+				ch := store.loading
+				store.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-ch:
+					continue
+				}
+			}
+			loadingCh = make(chan struct{})
+			store.loading = loadingCh
+			store.mu.Unlock()
+			break
+		}
+		defer func() {
+			if loadingCh != nil {
+				store.mu.Lock()
+				if store.loading == loadingCh {
+					store.loading = nil
+				}
+				store.mu.Unlock()
+				close(loadingCh)
+			}
+		}()
+	}
 	catalog, err := r.resourceCatalogMode(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	r.resourceInfoCache = catalog.items
+	if canShare && ctx.Err() == nil {
+		store.mu.Lock()
+		store.items = catalog.items
+		store.ignoreCase = r.compatibility.IgnorePathCase
+		store.ready = true
+		store.mu.Unlock()
+	}
 	return r.resourceInfoCache, nil
 }
 
@@ -1562,8 +2034,15 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			return nil
 		}
 		return visit(root, "")
-	}, retain, func(file *editorFontXML) (bool, bool, []string, error) {
-		return scanResourcePage(ctx, file, pages, declaredPageRes, &rawRefs)
+	}, retain, func(scanCtx context.Context, file *editorFontXML) (editorStreamResult, error) {
+		return scanResourcePageResult(scanCtx, file, pages)
+	}, func(res editorStreamResult) {
+		if len(res.localPageRes) > 0 {
+			declaredPageRes[res.cleanName] = append(declaredPageRes[res.cleanName], res.localPageRes...)
+		}
+		if len(res.localRefs) > 0 {
+			rawRefs = append(rawRefs, res.localRefs...)
+		}
 	})
 	if err != nil {
 		return nil, err

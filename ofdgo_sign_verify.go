@@ -1464,6 +1464,9 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 		if err != nil {
 			return nil, err
 		}
+		if body.Signatures == "" {
+			return nil, nil
+		}
 		data, err := view.readFileViewContext(ctx, docRoot)
 		if err != nil {
 			return nil, err

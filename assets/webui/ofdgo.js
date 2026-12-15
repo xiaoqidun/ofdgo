@@ -11500,6 +11500,7 @@ async function openDocument(options = {}) {
 			if (openSeq !== state.openSeq) return;
 		}
 		updateControls();
+		renderMeta(true);
 		if ((options.keepPreview || fastRestore) && !previewErrors?.size) {
 			setStatus(pageStatus(pageIndex, pageCount));
 		}
@@ -11540,25 +11541,21 @@ async function openDocument(options = {}) {
 			el.pageFrame.style.visibility = "";
 			setBusy(false, "", 0, "", tab);
 			updateControls();
+			renderMeta(false);
 			if (options.restoreTab) pageView.renderPageList();
 			const schedulePostOpen = () => {
 				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 				if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
 				pageView.queueNearbyPages(state.pageIndex, openSeq);
 				if (!options.restoreTab && pageView.thumbnailsVisible()) pageView.renderPageList();
+				if (nativeHost) loadDocumentDetails(openSeq, details);
 				requestAnimationFrame(() => {
 					if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 					if (!options.restoreTab && !state.thumbnailWindow) pageView.renderPageList();
 					if (options.resetScroll || el.outlineList.childElementCount === 0) {
 						renderOutlines(!options.restoreTab);
 					}
-					const runIdle = () => {
-						if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
-						renderMeta(false);
-						loadDocumentDetails(openSeq, details);
-					};
-					if (typeof requestIdleCallback === "function") requestIdleCallback(runIdle, { timeout: 200 });
-					else setTimeout(runIdle, 16);
+					if (!nativeHost) loadDocumentDetails(openSeq, details);
 				});
 			};
 			requestAnimationFrame(schedulePostOpen);
@@ -11705,7 +11702,28 @@ async function loadDocumentDetails(openSeq, details) {
 	const tab = documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	if (openSeq !== state.openSeq || !state.doc) return;
-	if (!state.sourceComplete && (state.sourceFormat && !state.editorInfo || state.doc.pendingSource)) { completeSource(tab); return; }
+	if (!state.sourceComplete && (state.sourceFormat && !state.editorInfo || state.doc.pendingSource)) {
+		try {
+			const partial = details || await callWASM("ofdgoDocumentInfo", wasmCallOptions({ priority: 7, background: true }));
+			if (openSeq !== state.openSeq) return;
+			if (partial) {
+				const stillPending = partial.detailsPending !== false;
+				Object.assign(state.doc, partial, {
+					signaturesChecked: partial.signatureCount !== undefined,
+					detailsPending: stillPending,
+					detailsError: "",
+				});
+				if (partial.outlines) renderOutlines(false);
+				renderMeta();
+			}
+		} catch (err) {
+			if (err?.name !== "AbortError" && openSeq === state.openSeq) {
+				showError(err, false);
+			}
+		}
+		if (openSeq === state.openSeq && !state.sourceComplete) completeSource(tab);
+		return;
+	}
 	const isHighPriorityBusy = () => {
 		if (state.viewerFastScroll || state.viewerScrollTimer) return true;
 		for (const task of state.pageInFlight.values()) {
@@ -11716,25 +11734,26 @@ async function loadDocumentDetails(openSeq, details) {
 	try {
 		details ||= await callWASM("ofdgoDocumentInfo", wasmCallOptions({ priority: 7, background: true }));
 		if (openSeq !== state.openSeq) return;
-		Object.assign(state.doc, details, { detailsPending: false, detailsError: "" });
+		Object.assign(state.doc, details, { signaturesChecked: true, detailsPending: false, detailsError: "" });
 		renderMeta();
 		let firstBatch = true;
-		let pollDelay = 120;
+		let pollDelay = 16;
 		while (openSeq === state.openSeq) {
 			if (firstBatch) {
 				firstBatch = false;
-				await waitForPaint();
+				if (!nativeHost) await waitForPaint();
 			} else {
-				await new Promise(resolve => setTimeout(resolve, pollDelay));
-				pollDelay = pollDelay < 250 ? 250 : 500;
+				const waitMs = !nativeHost && isHighPriorityBusy() ? 60 : pollDelay;
+				await new Promise(resolve => setTimeout(resolve, waitMs));
+				if (pollDelay < 32) pollDelay = 32;
 			}
 			if (openSeq !== state.openSeq) return;
-			if (isHighPriorityBusy()) continue;
+			if (!nativeHost && isHighPriorityBusy()) continue;
 			const info = await callWASM("ofdgoDocumentInfo", true, wasmCallOptions({ priority: 7, background: true }));
 			if (openSeq !== state.openSeq) return;
 			if (!info.detailsPending) {
 				const needsLocalFonts = info.fonts?.some(font => font.used > 0 && !font.embedded && (font.status === "missing" || font.status === "fallback"));
-				Object.assign(state.doc, info, { detailsPending: false, detailsError: "" });
+				Object.assign(state.doc, info, { signaturesChecked: true, detailsPending: false, detailsError: "" });
 				renderMeta();
 				if (needsLocalFonts && fontManager.canReadLocal() && fontManager.permission !== "denied") {
 					if (nativeHost || fontManager.permission === "granted" || fontManager.catalogLoaded || fontManager.catalogPromise) {
@@ -18795,7 +18814,7 @@ function renderMeta(keepDetails = false) {
 	el.metaFonts.textContent = String(doc.fontCount || 0);
 	el.pageTotal.textContent = String(doc.pageCount || 0);
 	if (keepDetails && doc.detailsPending) return;
-	el.metaSignatures.textContent = doc.detailsPending ? "正在检查签名" : doc.detailsError ? "读取失败" : String(doc.signatureCount || 0);
+	el.metaSignatures.textContent = doc.detailsPending && !doc.signaturesChecked ? "正在检查签名" : doc.detailsError ? "读取失败" : String(doc.signatureCount || 0);
 	updateStructureControls();
 	renderMetaContent(el.docFontList, [tabID, state.openSeq, revision, doc.documentIndex ?? null, doc.documentVersion || "", doc.fonts || null, state.editing, state.fontProcessResult || null], renderDocumentFonts);
 	refreshEditorFonts();
@@ -19940,12 +19959,16 @@ function updateInvoiceControl(disabled) {
 	el.invoiceButton.disabled = disabled;
 	el.invoiceButton.hidden = !doc || !state.editing;
 	if (!doc || state.editing) return;
+	if (doc.hasInvoiceCandidates === false) {
+		el.invoiceButton.hidden = true;
+		return;
+	}
 	let cached = invoiceDocuments.get(doc);
 	if (cached?.openSeq !== openSeq) cached = null;
 	if (!cached && !disabled) {
 		cached = {openSeq, available: false, data: null};
 		invoiceDocuments.set(doc, cached);
-		callWASM("ofdgoInvoices").then(data => {
+		callWASM("ofdgoInvoices", wasmCallOptions({ priority: 7, background: true })).then(data => {
 			cached.data = data;
 			cached.available = !!(data.report?.invoices?.length || data.report?.issues?.some(issue => issue.code !== "missing-data"));
 		}).catch(() => { cached.available = true; }).finally(() => {

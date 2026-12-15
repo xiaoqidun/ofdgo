@@ -4026,6 +4026,7 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 		snapChanged = true
 		target.imageCatalog = nil
 		target.resourceInfoCache = nil
+		target.sharedResourceList = nil
 		target.fontResourcesRead = false
 	}
 	if snapChanged {

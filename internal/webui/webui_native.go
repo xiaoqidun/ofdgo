@@ -2488,16 +2488,21 @@ func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending
 	}
 	outlines := target.doc.OutlineInfos()
 	hasOpenAction := target.hasDocumentOpenAction()
+	hasInvoiceCandidates := target.Reader.HasInvoiceCandidates()
 	attachments, attachErr, attErr := target.attachmentInfos(syncCtx)
 	e.forkMu.Unlock()
 	if attErr != nil {
 		return nil, false, attErr
 	}
 	out := map[string]any{
-		"detailsPending": true,
-		"outlines":       outlines,
-		"hasOpenAction":  hasOpenAction,
-		"attachments":    attachments,
+		"detailsPending":        true,
+		"outlines":              outlines,
+		"hasOpenAction":         hasOpenAction,
+		"hasInvoiceCandidates":  hasInvoiceCandidates,
+		"attachments":           attachments,
+		"signatureCount":        0,
+		"signatures":            []signatureInfo{},
+		"ofdSignatureProtected": false,
 	}
 	if attachErr != "" {
 		out["attachmentError"] = attachErr
@@ -3790,7 +3795,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 		}
 		workerCtx, workerCancel := context.WithCancel(ctx)
 		fontWorker.ctx = workerCtx
-		done, scanErr := fontWorker.scanFontInfoBatch(workerCtx)
+		scanErr := fontWorker.scanFontInfoAll(workerCtx)
 		fontWorker.ctx = nil
 		workerCancel()
 		if scanErr != nil {
@@ -3798,9 +3803,6 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 		}
 		if err := ctx.Err(); err != nil {
 			return nativeFailure(err)
-		}
-		if !done {
-			return map[string]any{"ok": true, "data": map[string]bool{"detailsPending": true}}
 		}
 		e.renderMu.Lock()
 		sess.fontInfos = fontWorker.fontInfos

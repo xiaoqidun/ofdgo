@@ -1145,6 +1145,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 	} else if len(dirtyResFiles) != 0 {
 		reader.imageCatalog = nil
 		reader.resourceInfoCache = nil
+		reader.sharedResourceList = nil
 	}
 	newAnnFiles, newPageAnnFiles := reader.annotationFiles, reader.pageAnnotFiles
 	if annChanged {
@@ -1196,6 +1197,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 	}
 	reader.doc = doc
 	reader.resourceInfoCache = nil
+	reader.sharedResourceList = nil
 	if docChanged || len(dirtyPageHeaders) != 0 || len(dirtyResFiles) != 0 {
 		reader.imageCatalog = nil
 	}
@@ -1312,6 +1314,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 					prevDoc.Extensions.Extension = nil
 				}
 				reader.resourceInfoCache = nil
+				reader.sharedResourceList = nil
 				if docChanged || len(pageHeaderBackups) != 0 || len(resFileBackups) != 0 {
 					reader.imageCatalog = nil
 				}
@@ -1349,6 +1352,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 					doc.Extensions.Extension = nil
 				}
 				reader.resourceInfoCache = nil
+				reader.sharedResourceList = nil
 				if docChanged || len(pageHeaderBackups) != 0 || len(resFileBackups) != 0 {
 					reader.imageCatalog = nil
 				}

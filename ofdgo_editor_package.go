@@ -1770,6 +1770,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 		maps.Copy(reader.files, parts)
 		if len(parts) != 0 {
 			reader.resourceInfoCache = nil
+			reader.sharedResourceList = nil
 		}
 		reader.encryption = e.encryption
 		for name := range reader.pageHeaderCache {

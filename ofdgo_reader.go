@@ -106,6 +106,8 @@ type Reader struct {
 	resFileCache              map[string]*parsedRes
 	resFiles                  *renderCache[string, *parsedRes]
 	declaredFonts             *declaredFontsStore
+	sharedFontFaces           *fontFaceStore
+	sharedResourceList        *resourceListStore
 	sigIndex                  *signatureIndexStore
 	resourcesRead             map[string]bool
 	resourceFilesByKind       map[string]map[string]string
@@ -1644,6 +1646,12 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	if r.declaredFonts == nil {
 		r.declaredFonts = &declaredFontsStore{}
 	}
+	if r.sharedFontFaces == nil {
+		r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.IgnorePathCase}
+	}
+	if r.sharedResourceList == nil {
+		r.sharedResourceList = &resourceListStore{}
+	}
 	if r.sigIndex == nil {
 		r.sigIndex = &signatureIndexStore{}
 	}
@@ -2428,40 +2436,46 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 	memPages := r.currentMemPages()
 	resFiles := r.resFiles
 	declaredFonts := r.declaredFonts
+	sharedFontFaces := r.sharedFontFaces
+	sharedResourceList := r.sharedResourceList
 	sigIndex := r.sigIndex
 	if files != nil || docIndex != r.documentIndex || !sameVersion {
 		pageReady = nil
 		memPages = nil
 		resFiles = nil
 		declaredFonts = nil
+		sharedFontFaces = nil
+		sharedResourceList = nil
 		sigIndex = nil
 	}
 	return &Reader{
-		path:             r.path,
-		zip:              r.zip,
-		encrypted:        r.encryptedSource(),
-		sourceFile:       r.sourceFile,
-		archiveID:        r.archiveID,
-		memoryID:         r.memoryID,
-		encArchiveID:     r.encArchiveID,
-		encArchiveSrc:    r.encArchiveSrc,
-		files:            viewFiles,
-		encryption:       r.encryption,
-		documentIndex:    docIndex,
-		selectedVersion:  ver,
-		pageReady:        pageReady,
-		memPages:         memPages,
-		pageContents:     r.pageContents,
-		pageHeaders:      r.pageHeaders,
-		resFiles:         resFiles,
-		declaredFonts:    declaredFonts,
-		sigIndex:         sigIndex,
-		stampSealCache:   stampCache,
-		maxIDCache:       r.maxIDCache,
-		runtime:          r.runtime,
-		uncompactedFonts: r.uncompactedFonts,
-		compatibility:    r.compatibility,
-		archiveLower:     r.archiveLower,
+		path:               r.path,
+		zip:                r.zip,
+		encrypted:          r.encryptedSource(),
+		sourceFile:         r.sourceFile,
+		archiveID:          r.archiveID,
+		memoryID:           r.memoryID,
+		encArchiveID:       r.encArchiveID,
+		encArchiveSrc:      r.encArchiveSrc,
+		files:              viewFiles,
+		encryption:         r.encryption,
+		documentIndex:      docIndex,
+		selectedVersion:    ver,
+		pageReady:          pageReady,
+		memPages:           memPages,
+		pageContents:       r.pageContents,
+		pageHeaders:        r.pageHeaders,
+		resFiles:           resFiles,
+		declaredFonts:      declaredFonts,
+		sharedFontFaces:    sharedFontFaces,
+		sharedResourceList: sharedResourceList,
+		sigIndex:           sigIndex,
+		stampSealCache:     stampCache,
+		maxIDCache:         r.maxIDCache,
+		runtime:            r.runtime,
+		uncompactedFonts:   r.uncompactedFonts,
+		compatibility:      r.compatibility,
+		archiveLower:       r.archiveLower,
 	}
 }
 
@@ -2866,6 +2880,8 @@ func (r *Reader) reloadDocumentResourcesContext(ctx context.Context, doc *Docume
 	r.docComposites = &resourceIndex[*CompositeGraphicUnit]{}
 	r.imageCatalog = nil
 	r.resourceInfoCache = nil
+	r.sharedResourceList = &resourceListStore{}
+	r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.IgnorePathCase}
 	r.fontResourcesRead = false
 	r.declaredFonts = &declaredFontsStore{}
 	loadState := &resLoadState{}
@@ -2986,11 +3002,13 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.annotIndexLoaded, r.sigIndexLoaded = false, false
 	r.imageCatalog = nil
 	r.resourceInfoCache = nil
+	r.sharedResourceList = &resourceListStore{}
 	r.stamps, r.pendingStamps, r.annots, r.annotationFiles = nil, nil, nil, nil
 	r.pageAnnotFiles, r.pageAnnotsLoaded, r.pageStampsLoaded = nil, nil, nil
 	r.resFileCache = make(map[string]*parsedRes)
 	r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
 	r.declaredFonts = &declaredFontsStore{}
+	r.sharedFontFaces = &fontFaceStore{ignoreCase: r.compatibility.IgnorePathCase}
 	r.sigIndex = &signatureIndexStore{}
 	r.resMap = make(map[string]string)
 	r.resourcesRead = make(map[string]bool)
