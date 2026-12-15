@@ -1211,6 +1211,9 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 		if fontRes.IsCFF {
 			ext = ".otf"
 		}
+		if fixed, repaired, _, fixErr := basefont.FixDataForNative(sfnt, false); fixErr == nil && fixed && len(repaired) > 0 {
+			sfnt = repaired
+		}
 		parsed, err := p.fontResources.OpenFontResource(FontFile{Name: fontName + ext, Data: sfnt}, 0)
 		if err != nil {
 			if fixed, repaired, _, _, fixErr := basefont.FixDataAggressive(sfnt, true, true); fixErr == nil && fixed && len(repaired) > 0 {

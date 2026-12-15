@@ -3181,6 +3181,7 @@ export class CanvasEditor {
 				member.artwork?.classList.add("edit-text-source");
 				member.node?.classList.add("edit-text-source");
 			}
+			if (!item.draft && !item.artwork && !hiddenMembers.some(member => member.artwork)) input.style.background = "#fff";
 		}
 		item.surface.append(input);
 		this.fitTextInput();

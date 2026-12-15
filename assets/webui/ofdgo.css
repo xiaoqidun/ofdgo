@@ -4334,12 +4334,12 @@ button.outline-link:hover {
 .edit-text {
 	position: absolute;
 	overflow: visible;
-	z-index: 1;
+	z-index: 8;
 	margin: -2px;
 	padding: 1px;
 	border: 1px dashed var(--accent);
 	border-radius: 5px;
-	background: #fff;
+	background: transparent;
 	outline: none;
 	transform-origin: 0 0;
 	font-kerning: none;

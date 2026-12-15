@@ -474,17 +474,34 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 	vertical := (obj.ReadDirection == 90 || obj.ReadDirection == 270) && obj.CharDirection == 0 && len(obj.TextCode) == 1 && (obj.TextCode[0].DeltaY != "" || len(old) == 1)
 	reverseHorizontal := obj.ReadDirection == 180 && obj.CharDirection == 0 && len(obj.TextCode) == 1 && (obj.TextCode[0].DeltaX != "" || len(old) == 1)
 	shapedLayout := obj.layout != nil && (obj.layout.options.Shape || obj.layout.options.Shaping != (TextShapeOptions{}) || obj.layout.options.AutoBidi)
-	complex := obj.ReadDirection != 0 && !vertical && !reverseHorizontal || obj.CharDirection != 0 || len(obj.CGTransform) != 0 || shapedLayout || obj.ReadDirection == 0 && textHasComplexHorizontalOffsets(*obj)
+	complex := obj.ReadDirection != 0 && !vertical && !reverseHorizontal || obj.CharDirection != 0 || textHasCombinedCGTransform(obj.CGTransform) || shapedLayout || obj.ReadDirection == 0 && textHasComplexHorizontalOffsets(*obj)
 	if complex && len(old) != len(next) {
 		return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing positioned text length requires explicit layout")}
 	}
+	var start, end, nextEnd int
 	var missing []rune
-	for i, char := range next {
-		if len(old) == len(next) && old[i] == char {
-			continue
+	if len(old) == len(next) {
+		for i, char := range next {
+			if old[i] == char {
+				continue
+			}
+			if char != '\n' && sfnt.GlyphIndex(char) == 0 {
+				missing = append(missing, char)
+			}
 		}
-		if char != '\n' && sfnt.GlyphIndex(char) == 0 {
-			missing = append(missing, char)
+	} else {
+		for start < min(len(old), len(next)) && old[start] == next[start] {
+			start++
+		}
+		end, nextEnd = len(old), len(next)
+		for end > start && nextEnd > start && old[end-1] == next[nextEnd-1] {
+			end--
+			nextEnd--
+		}
+		for _, char := range next[start:nextEnd] {
+			if char != '\n' && sfnt.GlyphIndex(char) == 0 {
+				missing = append(missing, char)
+			}
 		}
 	}
 	if err := missingGlyphError(obj.Font, missing); err != nil {
@@ -493,6 +510,7 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 	codes := append([]TextCode(nil), obj.TextCode...)
 	transforms := append([]CGTransform(nil), obj.CGTransform...)
 	lines := newTextLineScanner(*obj)
+	var editStart, editEnd, insertLen int
 	if len(old) == len(next) {
 		offset := 0
 		for i := range codes {
@@ -513,19 +531,10 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 			offset = end
 		}
 	} else {
-		start := 0
-		for start < min(len(old), len(next)) && old[start] == next[start] {
-			start++
-		}
-		end, nextEnd := len(old), len(next)
-		for end > start && nextEnd > start && old[end-1] == next[nextEnd-1] {
-			end--
-			nextEnd--
-		}
 		if strings.ContainsAny(string(old[start:end])+string(next[start:nextEnd]), "\n") {
 			return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing text lines requires explicit layout")}
 		}
-		offset, changed := 0, false
+		offset, codePos, changed := 0, 0, false
 		for i := range codes {
 			if lines.next(codes[i]) {
 				offset++
@@ -566,10 +575,12 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 					codes[i].DeltaY = textAdvanceDeltas(content, func(rune) float64 { return obj.Size })
 				}
 				codes[i].Value = escapeOFDText(string(content))
+				editStart, editEnd, insertLen = codePos+from, codePos+to, len(replacement)
 				changed = true
 				break
 			}
 			offset = limit
+			codePos += len(runes)
 		}
 		if !changed {
 			return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("editing across positioned text runs requires explicit layout")}
@@ -578,29 +589,33 @@ func (e *Editor) RewriteText(obj *TextObject, value string) error {
 	check = *obj
 	check.TextCode = codes
 	slices.SortStableFunc(transforms, func(a, b CGTransform) int { return cmp.Compare(a.CodePosition, b.CodePosition) })
-	position, mapping := 0, 0
-	for i, code := range codes {
-		before, after := textCodeRunes(obj.TextCode[i].Value), textCodeRunes(code.Value)
-		if len(before) == len(after) {
-			for j, char := range after {
-				if before[j] == char {
-					continue
-				}
-				for mapping < len(transforms) && position+j >= transforms[mapping].CodePosition+transforms[mapping].CodeCount {
-					mapping++
-				}
-				if mapping < len(transforms) && position+j >= transforms[mapping].CodePosition {
-					transform := &transforms[mapping]
-					if transform.CodeCount != transform.GlyphCount {
-						return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing a combined glyph requires explicit layout")}
+	if len(old) == len(next) {
+		position, mapping := 0, 0
+		for i, code := range codes {
+			before, after := textCodeRunes(obj.TextCode[i].Value), textCodeRunes(code.Value)
+			if len(before) == len(after) {
+				for j, char := range after {
+					if before[j] == char {
+						continue
 					}
-					glyphs := splitGlyphIDs(transform.Glyphs)
-					glyphs[position+j-transform.CodePosition] = strconv.Itoa(int(sfnt.GlyphIndex(char)))
-					transform.Glyphs = strings.Join(glyphs, " ")
+					for mapping < len(transforms) && position+j >= transforms[mapping].CodePosition+transforms[mapping].CodeCount {
+						mapping++
+					}
+					if mapping < len(transforms) && position+j >= transforms[mapping].CodePosition {
+						transform := &transforms[mapping]
+						if transform.CodeCount != transform.GlyphCount {
+							return &EditError{Code: EditLayoutRequired, Err: fmt.Errorf("changing a combined glyph requires explicit layout")}
+						}
+						glyphs := splitGlyphIDs(transform.Glyphs)
+						glyphs[position+j-transform.CodePosition] = strconv.Itoa(int(sfnt.GlyphIndex(char)))
+						transform.Glyphs = strings.Join(glyphs, " ")
+					}
 				}
 			}
+			position += len(after)
 		}
-		position += len(after)
+	} else if len(transforms) > 0 {
+		transforms = rewriteTextCGTransforms(transforms, editStart, editEnd, insertLen)
 	}
 	check.CGTransform = transforms
 	if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: &check}); err != nil {
@@ -888,6 +903,60 @@ func textHasComplexHorizontalOffsets(obj TextObject) bool {
 		}
 	}
 	return false
+}
+
+// textHasCombinedCGTransform 判断字形映射列表是否包含多对一或一对多组合映射
+// 入参: transforms 字形映射列表
+// 返回: bool 是否包含组合映射
+func textHasCombinedCGTransform(transforms []CGTransform) bool {
+	for _, transform := range transforms {
+		if transform.CodeCount != transform.GlyphCount {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteTextCGTransforms 按单段增删区间平移并裁剪一对一字形映射，保留未改字符原字形
+// 入参: transforms 已按位置排序的一对一字形映射, editStart 替换起点, editEnd 替换终点, insertLen 新增字符数
+// 返回: []CGTransform 更新后的字形映射列表
+func rewriteTextCGTransforms(transforms []CGTransform, editStart, editEnd, insertLen int) []CGTransform {
+	delta := insertLen - (editEnd - editStart)
+	result := make([]CGTransform, 0, len(transforms))
+	for _, transform := range transforms {
+		tStart := transform.CodePosition
+		tEnd := tStart + transform.CodeCount
+		if tEnd <= editStart {
+			result = append(result, transform)
+			continue
+		}
+		if tStart >= editEnd {
+			transform.CodePosition += delta
+			result = append(result, transform)
+			continue
+		}
+		glyphs := splitGlyphIDs(transform.Glyphs)
+		if tStart < editStart {
+			keep := editStart - tStart
+			result = append(result, CGTransform{
+				CodePosition: tStart,
+				CodeCount:    keep,
+				GlyphCount:   keep,
+				Glyphs:       strings.Join(glyphs[:keep], " "),
+			})
+		}
+		if tEnd > editEnd {
+			keepStart := editEnd - tStart
+			keep := tEnd - editEnd
+			result = append(result, CGTransform{
+				CodePosition: editEnd + delta,
+				CodeCount:    keep,
+				GlyphCount:   keep,
+				Glyphs:       strings.Join(glyphs[keepStart:], " "),
+			})
+		}
+	}
+	return result
 }
 
 // expandReplaceText 在正则模式下结合前后上下文展开捕获组占位符，字面模式原样返回替换文本

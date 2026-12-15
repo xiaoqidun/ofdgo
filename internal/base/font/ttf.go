@@ -17,7 +17,86 @@ package font
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 )
+
+// kernPair 保存kern格式0字偶距对的键值与调整值
+type kernPair struct {
+	key   uint32
+	value uint16
+}
+
+// NormalizeKern 校验并修复kern表子表计数与格式0对表结构，无效表返回nil
+// 入参: data 原始kern表数据, numGlyphs 字形总数
+// 返回: []byte 规范化kern表数据, bool 是否发生修改或移除
+func NormalizeKern(data []byte, numGlyphs uint16) ([]byte, bool) {
+	if len(data) == 0 {
+		return nil, false
+	}
+	if len(data) < 4 {
+		return nil, true
+	}
+	if binary.BigEndian.Uint32(data[0:4]) == 0x00010000 {
+		return normalizeAppleKern(data)
+	}
+	if binary.BigEndian.Uint16(data[0:2]) != 0 {
+		return nil, true
+	}
+	declared := int(binary.BigEndian.Uint16(data[2:4]))
+	if declared == 0 {
+		return nil, true
+	}
+	var subtables [][]byte
+	offset := 4
+	rewrote := false
+	for i := 0; i < declared; i++ {
+		if offset+6 > len(data) {
+			rewrote = true
+			break
+		}
+		subVersion := binary.BigEndian.Uint16(data[offset : offset+2])
+		subLen := int(binary.BigEndian.Uint16(data[offset+2 : offset+4]))
+		coverage := binary.BigEndian.Uint16(data[offset+4 : offset+6])
+		if subVersion != 0 || subLen < 6 || offset+subLen > len(data) {
+			rewrote = true
+			break
+		}
+		sub := data[offset : offset+subLen]
+		offset += subLen
+		if coverage>>8 == 0 {
+			norm, changed, ok := normalizeKernFormat0(sub, coverage, numGlyphs)
+			if !ok {
+				rewrote = true
+				continue
+			}
+			if changed {
+				rewrote = true
+			}
+			subtables = append(subtables, norm)
+			continue
+		}
+		subtables = append(subtables, sub)
+	}
+	if offset != len(data) {
+		rewrote = true
+	}
+	if len(subtables) == 0 {
+		return nil, true
+	}
+	if !rewrote && len(subtables) == declared {
+		return data, false
+	}
+	total := 4
+	for _, sub := range subtables {
+		total += len(sub)
+	}
+	out := make([]byte, 4, total)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(subtables)))
+	for _, sub := range subtables {
+		out = append(out, sub...)
+	}
+	return out, true
+}
 
 // NormalizeOS2 去除已知版本OS/2表的冗余零尾部，保留所有标准字段
 // 入参: data 原始表数据
@@ -221,6 +300,16 @@ func fixTrueTypeMode(data []byte, fixCmap, repairMissingCmap, fixName bool) (boo
 	}
 	if !missingPost && hasBadPostTable(existingTables["post"], numGlyphs, !isCFFSfnt) {
 		missingPost = true
+	}
+	if rawKern := existingTables["kern"]; rawKern != nil {
+		if kern, changed := NormalizeKern(rawKern, numGlyphs); changed {
+			if kern == nil {
+				delete(existingTables, "kern")
+			} else {
+				existingTables["kern"] = kern
+			}
+			malformedDirectory = true
+		}
 	}
 	needCmapFix := fixCmap || (repairMissingCmap && missingCmap)
 	if !needCmapFix && !missingHead && !missingMaxp && !missingHhea && !missingHmtx &&
@@ -447,4 +536,136 @@ func supportedCmapFormat(format, platformID, encodingID uint16) bool {
 	default:
 		return false
 	}
+}
+
+// normalizeAppleKern 校验并修复Apple AAT格式kern表的子表计数与边界
+// 入参: data 原始kern表数据
+// 返回: []byte 规范化kern表数据, bool 是否发生修改或移除
+func normalizeAppleKern(data []byte) ([]byte, bool) {
+	if len(data) < 8 {
+		return nil, true
+	}
+	declared := binary.BigEndian.Uint32(data[4:8])
+	if declared == 0 {
+		return nil, true
+	}
+	offset := 8
+	valid := uint32(0)
+	for valid < declared {
+		if offset+8 > len(data) {
+			break
+		}
+		subLen := binary.BigEndian.Uint32(data[offset : offset+4])
+		if subLen < 8 || uint64(offset)+uint64(subLen) > uint64(len(data)) {
+			break
+		}
+		offset += int(subLen)
+		valid++
+	}
+	if valid == 0 {
+		return nil, true
+	}
+	if valid == declared && offset == len(data) {
+		return data, false
+	}
+	out := make([]byte, offset)
+	copy(out, data[:offset])
+	binary.BigEndian.PutUint32(out[4:8], valid)
+	return out, true
+}
+
+// normalizeKernFormat0 校验并规范化OpenType kern格式0子表
+// 入参: sub 原始格式0子表, coverage 子表覆盖标记, numGlyphs 字形总数
+// 返回: []byte 规范化子表, bool 是否修改, bool 是否有效
+func normalizeKernFormat0(sub []byte, coverage, numGlyphs uint16) ([]byte, bool, bool) {
+	if len(sub) < 14 {
+		return nil, true, false
+	}
+	nPairs := int(binary.BigEndian.Uint16(sub[6:8]))
+	if nPairs == 0 || 14+nPairs*6 > len(sub) {
+		return nil, true, false
+	}
+	pow2, entrySelector := 1, uint16(0)
+	for pow2*2 <= nPairs {
+		pow2 *= 2
+		entrySelector++
+	}
+	expectSearch := uint16(pow2 * 6)
+	expectShift := uint16(nPairs*6) - expectSearch
+	clean := len(sub) == 14+nPairs*6 &&
+		binary.BigEndian.Uint16(sub[8:10]) == expectSearch &&
+		binary.BigEndian.Uint16(sub[10:12]) == entrySelector &&
+		binary.BigEndian.Uint16(sub[12:14]) == expectShift
+	var prev uint32
+	for i := 0; i < nPairs; i++ {
+		off := 14 + i*6
+		left := binary.BigEndian.Uint16(sub[off : off+2])
+		right := binary.BigEndian.Uint16(sub[off+2 : off+4])
+		key := uint32(left)<<16 | uint32(right)
+		if numGlyphs > 0 && (left >= numGlyphs || right >= numGlyphs) || i > 0 && key <= prev {
+			clean = false
+			break
+		}
+		prev = key
+	}
+	if clean {
+		return sub, false, true
+	}
+	pairs := make([]kernPair, 0, nPairs)
+	for i := 0; i < nPairs; i++ {
+		off := 14 + i*6
+		left := binary.BigEndian.Uint16(sub[off : off+2])
+		right := binary.BigEndian.Uint16(sub[off+2 : off+4])
+		if numGlyphs > 0 && (left >= numGlyphs || right >= numGlyphs) {
+			continue
+		}
+		pairs = append(pairs, kernPair{
+			key:   uint32(left)<<16 | uint32(right),
+			value: binary.BigEndian.Uint16(sub[off+4 : off+6]),
+		})
+	}
+	if len(pairs) == 0 {
+		return nil, true, false
+	}
+	slices.SortFunc(pairs, func(a, b kernPair) int {
+		if a.key < b.key {
+			return -1
+		}
+		if a.key > b.key {
+			return 1
+		}
+		return 0
+	})
+	dedup := pairs[:0]
+	for i, pair := range pairs {
+		if i > 0 && pair.key == pairs[i-1].key {
+			continue
+		}
+		dedup = append(dedup, pair)
+	}
+	subLen := 14 + len(dedup)*6
+	if subLen > 0xFFFF {
+		return nil, true, false
+	}
+	pow2, entrySelector = 1, 0
+	for pow2*2 <= len(dedup) {
+		pow2 *= 2
+		entrySelector++
+	}
+	searchRange := uint16(pow2 * 6)
+	rangeShift := uint16(len(dedup)*6) - searchRange
+	out := make([]byte, subLen)
+	binary.BigEndian.PutUint16(out[2:4], uint16(subLen))
+	binary.BigEndian.PutUint16(out[4:6], coverage)
+	binary.BigEndian.PutUint16(out[6:8], uint16(len(dedup)))
+	binary.BigEndian.PutUint16(out[8:10], searchRange)
+	binary.BigEndian.PutUint16(out[10:12], entrySelector)
+	binary.BigEndian.PutUint16(out[12:14], rangeShift)
+	for i, pair := range dedup {
+		off := 14 + i*6
+		binary.BigEndian.PutUint16(out[off:off+2], uint16(pair.key>>16))
+		binary.BigEndian.PutUint16(out[off+2:off+4], uint16(pair.key))
+		binary.BigEndian.PutUint16(out[off+4:off+6], pair.value)
+	}
+	return out, true, true
 }
