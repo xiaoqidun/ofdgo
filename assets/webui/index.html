@@ -231,6 +231,30 @@
 				</select>
 				<button id="tableSettingsButton" class="editor-group-action" type="button">表格</button>
 			</div>
+			<div id="editorHeaderFooterGroup" class="editor-group editor-hf" hidden>
+				<select id="hfTokenSelect" data-reselect="true">
+					<option value="" hidden>变量</option>
+					<option value="{page}">页码</option>
+					<option value="{total}">总页</option>
+					<option value="{date}">日期</option>
+					<option value="{bates}">贝茨</option>
+					<option value="{title}">标题</option>
+					<option value="{filename}">文件</option>
+				</select>
+				<select id="hfLineStyle" title="边线">
+					<option value="none">无线</option>
+					<option value="solid">实线</option>
+					<option value="dashed">虚线</option>
+					<option value="double">双线</option>
+				</select>
+				<select id="hfRangeMode" title="范围">
+					<option value="all">全部</option>
+					<option value="current">当前</option>
+					<option value="custom">指定</option>
+				</select>
+				<button id="hfRemoveRule" class="button" type="button">清除</button>
+				<button id="hfLayoutAction" class="editor-group-action" type="button">眉脚</button>
+			</div>
 			<div class="editor-group editor-transform">
 				<select id="objectRotate" class="order-select" disabled>
 					<option value="" hidden>旋转</option>
@@ -256,7 +280,7 @@
 				<button id="deletePageButton" class="button" type="button">删除</button>
 				<button id="movePagePrevButton" class="button" type="button">前移</button>
 				<button id="movePageNextButton" class="button" type="button">后移</button>
-				<button id="pageSettingsButton" class="button" type="button">设置</button>
+				<select id="pageSettingsButton"><option value="" hidden>设置</option><option value="size">尺寸</option><option value="header-footer">眉脚</option></select>
 				<button id="batchPagesButton" class="editor-group-action" type="button">页面</button>
 			</div>
 		</div>
@@ -305,7 +329,7 @@
 		<dialog id="batchPagesPanel" class="form-dialog">
 			<form id="batchPagesForm">
 				<h2 id="batchPagesTitle" class="form-title">复制页面</h2>
-				<div class="form-row"><label for="batchPageAction">操作</label><select id="batchPageAction"><option value="copy">复制</option><option value="move">移动</option><option value="rotate">旋转</option><option value="crop">裁剪</option><option value="delete">删除</option><option value="save">另存</option></select></div>
+				<div class="form-row"><label for="batchPageAction">操作</label><select id="batchPageAction"><option value="copy">复制</option><option value="move">移动</option><option value="rotate">旋转</option><option value="crop">裁剪</option><option value="header-footer">眉脚</option><option value="delete">删除</option><option value="save">另存</option></select></div>
 				<div class="form-row"><label for="batchPageRange">页码</label><input id="batchPageRange" type="text" required autocomplete="off" spellcheck="false" autofocus></div>
 				<div id="batchPagePositionRow" class="form-row" hidden><label for="batchPagePosition">位置</label><select id="batchPagePosition"><option value="before">页前</option><option value="after">页后</option><option value="first">开头</option><option value="last">末尾</option></select></div>
 				<div id="batchPageRotateRow" class="form-row" hidden><label for="batchPageAngle">角度</label><select id="batchPageAngle"><option value="90">右转90°</option><option value="-90">左转90°</option><option value="180">旋转180°</option></select></div>
@@ -530,6 +554,81 @@
 				<div class="form-row"><span>快捷</span><div class="table-border-presets"><button class="button" type="button" data-border-preset="all">全部</button><button class="button" type="button" data-border-preset="outer">外框</button><button class="button" type="button" data-border-preset="inner">内框</button><button class="button" type="button" data-border-preset="none">无框</button></div></div>
 				<div class="form-row table-border-row"><span>应用</span><div class="table-border-editor"><svg id="tableBorderPreview" class="table-border-preview" viewBox="0 0 120 120"></svg><div class="table-border-sides"><button class="button" type="button" data-border-side="top">上框</button><button class="button" type="button" data-border-side="bottom">下框</button><button class="button" type="button" data-border-side="left">左框</button><button class="button" type="button" data-border-side="right">右框</button><button class="button" type="button" data-border-side="innerH">内横</button><button class="button" type="button" data-border-side="innerV">内竖</button></div></div></div>
 				<div class="form-actions"><div id="tableBorderStatus" class="form-status"></div><button id="tableBorderCancel" class="button" type="button">取消</button><button id="tableBorderSubmit" class="button" type="submit">确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="headerFooterPanel" class="form-dialog hf-options-dialog">
+			<form id="headerFooterForm" novalidate>
+				<h2 class="form-title">眉脚设置</h2>
+				<div id="hfOptRuleRow" class="form-row hf-opt-rule-row" hidden>
+					<label for="hfRuleSelect">规则</label>
+					<div class="hf-rule-bar">
+						<select id="hfRuleSelect"></select>
+						<button id="hfRuleAdd" class="button" type="button">新增</button>
+						<button id="hfRemoveAll" class="button" type="button" hidden>清空</button>
+					</div>
+				</div>
+				<div class="panel-tabs hf-opt-tabs">
+					<button class="button" type="button" data-hf-opt-tab="numbering" data-selected="true">编号</button>
+					<button class="button" type="button" data-hf-opt-tab="layout" data-selected="false">版式</button>
+				</div>
+				<div id="hfOptNumbering" class="hf-opt-pane">
+					<div class="form-pair">
+						<div class="form-row"><label for="hfPageStart">起页</label><input id="hfPageStart" type="number" min="1" step="1" value="1" required></div>
+						<div class="form-row"><label for="hfPageStyle">样式</label><select id="hfPageStyle"><option value="arabic">数字</option><option value="padded">补零</option><option value="chinese">中文</option><option value="chineseUpper">大写</option><option value="romanUpper">罗马</option><option value="romanLower">小罗</option><option value="alphaUpper">字母</option><option value="alphaLower">小字</option></select></div>
+					</div>
+					<div class="form-row"><label for="hfDateFormat">日期</label><select id="hfDateFormat"><option value="2006-01-02">YYYY-MM-DD</option><option value="2006/01/02">YYYY/MM/DD</option><option value="2006年01月02日">YYYY年MM月DD日</option><option value="01/02/2006">MM/DD/YYYY</option></select></div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfBatesPrefix">前缀</label><input id="hfBatesPrefix" type="text" autocomplete="off" spellcheck="false"></div>
+						<div class="form-row"><label for="hfBatesSuffix">后缀</label><input id="hfBatesSuffix" type="text" autocomplete="off" spellcheck="false"></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfBatesDigits">位数</label><input id="hfBatesDigits" type="number" min="1" step="1" value="6" required></div>
+						<div class="form-row"><label for="hfBatesStart">起号</label><input id="hfBatesStart" type="number" min="1" step="1" value="1" required></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfBatesStep">步长</label><input id="hfBatesStep" type="number" min="1" step="1" value="1" required></div>
+						<div class="form-row"><label for="hfBatesSample">示例</label><input id="hfBatesSample" type="text" readonly tabindex="-1"></div>
+					</div>
+				</div>
+				<div id="hfOptLayout" class="hf-opt-pane" hidden>
+					<div class="form-row">
+						<span>对象</span>
+						<div class="hf-scope-seg">
+							<button class="button" type="button" data-hf-scope="both" data-selected="true">共用</button>
+							<button class="button" type="button" data-hf-scope="header" data-selected="false">页眉</button>
+							<button class="button" type="button" data-hf-scope="footer" data-selected="false">页脚</button>
+						</div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfOptRangeMode">范围</label><select id="hfOptRangeMode"><option value="all">全部</option><option value="current">当前</option><option value="custom">指定</option></select></div>
+						<div class="form-row"><label for="hfOptPages">页码</label><input id="hfOptPages" type="text" autocomplete="off" spellcheck="false" placeholder="1-3,5" disabled></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfOptOverlap">方式</label><select id="hfOptOverlap"><option value="overlay">叠加</option><option value="shrink">避让</option><option value="overwrite">覆盖</option></select></div>
+						<div class="form-row"><label for="hfParity">奇偶</label><select id="hfParity"><option value="all">全部</option><option value="odd">仅奇</option><option value="even">仅偶</option></select></div>
+					</div>
+					<div class="form-row">
+						<span>页型</span>
+						<div class="form-options">
+							<label><input id="hfOptDiffFirst" type="checkbox"><span>首页不同</span></label>
+							<label><input id="hfOptDiffOddEven" type="checkbox"><span>奇偶不同</span></label>
+						</div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfHeaderOffset">顶距</label><div class="form-unit"><input id="hfHeaderOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfFooterOffset">底距</label><div class="form-unit"><input id="hfFooterOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfMarginLeft">左边</label><div class="form-unit"><input id="hfMarginLeft" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfMarginRight">右边</label><div class="form-unit"><input id="hfMarginRight" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
+					</div>
+					<div class="form-row"><label for="hfOpacity">透明</label><div class="form-unit"><input id="hfOpacity" type="number" min="1" max="100" step="1" value="100" required><span>%</span></div></div>
+				</div>
+				<div class="form-actions">
+					<div id="hfOptStatus" class="form-status"></div>
+					<button id="hfOptCancel" class="button" type="button">取消</button>
+					<button class="button" type="submit">确定</button>
+				</div>
 			</form>
 		</dialog>
 		<dialog id="resourcePanel" class="form-dialog resource-dialog">

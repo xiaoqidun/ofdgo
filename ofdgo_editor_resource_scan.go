@@ -235,6 +235,8 @@ func isKnownResourceSafeTagMeta(tag CustomTag) bool {
 		return tag.TypeID == richTextTagType
 	case tableNamespace:
 		return tag.TypeID == tableTagType
+	case headerFooterNamespace:
+		return tag.TypeID == headerFooterTagType
 	case invoiceNamespace:
 		return tag.TypeID == invoiceTagType
 	case pdfStructureNamespace:
@@ -433,7 +435,8 @@ func (r *editorResourceRefs) scanCustomTagEntries(ctx context.Context, input io.
 		isText := tag.TypeID == textTagType && tag.NameSpace == textNamespace
 		isRich := tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace
 		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
-		if isText || isRich || isTable {
+		isHeaderFooter := tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace
+		if isText || isRich || isTable || isHeaderFooter {
 			if tag.SchemaLoc != "" {
 				return false
 			}
@@ -959,6 +962,7 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 		plain := token.Name.Space == textNamespace
 		rich := token.Name.Space == richTextNamespace
 		tbl := token.Name.Space == tableNamespace
+		hf := token.Name.Space == headerFooterNamespace
 		known := classifyOFDNamespace(token.Name.Space) != ofdXMLUnknown
 		if plain {
 			known = len(s.stack) == 0 && token.Name.Local == "Text" || len(s.stack) == 1 && s.stack[0] == "Text" && token.Name.Local == "ObjectRef"
@@ -998,7 +1002,20 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 			} else {
 				known = false
 			}
-		} else if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table") {
+		} else if hf {
+			if len(s.stack) == 0 {
+				known = token.Name.Local == "HeaderFooter"
+			} else if len(s.stack) == 1 && s.stack[0] == "HeaderFooter" {
+				known = token.Name.Local == "Entry"
+				if known {
+					s.richEntry.Reset()
+				}
+			} else if len(s.stack) == 2 && s.stack[0] == "HeaderFooter" && s.stack[1] == "Entry" {
+				known = token.Name.Local == "ObjectRef"
+			} else {
+				known = false
+			}
+		} else if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") {
 			known = false
 		}
 		if token.Name.Local == "CustomTags" {
@@ -1029,7 +1046,7 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 				}
 			}
 			tag := CustomTag{TypeID: kind, NameSpace: namespace}
-			internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace
+			internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace || kind == headerFooterTagType && namespace == headerFooterNamespace
 			if !internalFontSafe && !isKnownResourceSafeTagMeta(tag) {
 				s.safe = false
 				return false
@@ -1074,7 +1091,7 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 				continue
 			}
 			custom := token.Name.Local == "CustomTags" || ctDepth >= 0
-			if attr.Name.Space != "" || (rich || plain || tbl) && (token.Name.Local != "ObjectRef" || attr.Name.Local != "PageRef") || custom && (token.Name.Local != "CustomTag" || attr.Name.Local != "TypeID" && attr.Name.Local != "NameSpace") {
+			if attr.Name.Space != "" || (rich || plain || tbl || hf) && (token.Name.Local != "ObjectRef" || attr.Name.Local != "PageRef") || custom && (token.Name.Local != "CustomTag" || attr.Name.Local != "TypeID" && attr.Name.Local != "NameSpace") {
 				s.safe = false
 				return false
 			}
@@ -1128,15 +1145,15 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 			s.capture = true
 		}
 	case xml.CharData:
-		if len(s.stack) == 1 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table") {
-			if (s.stack[0] == "RichText" && s.richHasEntry || s.stack[0] == "Table") && len(bytes.Trim(token, " \t\r\n")) != 0 {
+		if len(s.stack) == 1 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") {
+			if (s.stack[0] == "RichText" && s.richHasEntry || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") && len(bytes.Trim(token, " \t\r\n")) != 0 {
 				s.safe = false
 				return false
 			}
-			if s.stack[0] != "Table" {
+			if s.stack[0] != "Table" && s.stack[0] != "HeaderFooter" {
 				s.richText.Write(token)
 			}
-		} else if len(s.stack) == 2 && (s.stack[0] == "RichText" || s.stack[0] == "Table") && s.stack[1] == "Entry" {
+		} else if len(s.stack) == 2 && (s.stack[0] == "RichText" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") && s.stack[1] == "Entry" {
 			s.richEntry.Write(token)
 		}
 		if len(s.stack) == 0 && len(bytes.Trim(token, " \t\r\n")) != 0 {
@@ -1180,6 +1197,13 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 		}
 		if len(s.stack) == 2 && s.stack[0] == "Table" && s.stack[1] == "Entry" {
 			if !tableMetadataFontSafe(s.richEntry.String()) {
+				s.safe = false
+				return false
+			}
+			s.richEntry.Reset()
+		}
+		if len(s.stack) == 2 && s.stack[0] == "HeaderFooter" && s.stack[1] == "Entry" {
+			if !headerFooterMetadataFontSafe(s.richEntry.String()) {
 				s.safe = false
 				return false
 			}

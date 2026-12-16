@@ -3225,7 +3225,7 @@ func (x *ofdXML) referenceStart(localName string, attrs ofdAttrs) {
 			}
 		}
 		tag := CustomTag{TypeID: kind, NameSpace: namespace}
-		internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace
+		internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace || kind == headerFooterTagType && namespace == headerFooterNamespace
 		if !internalFontSafe && !isKnownResourceSafeTagMeta(tag) {
 			s.safe = false
 			x.references = nil

@@ -5395,3 +5395,1381 @@ function paintShape(node, shape, box) {
 		node.setAttribute(key, value);
 	}
 }
+
+export function createHeaderFooterController(deps) {
+	const { el, getState, documentTab, isForegroundDocument, callTabWASM, changeDocument, fontManager, fontPicker, sizePicker, textFormatButtons, textFontChoice, editorFonts, readTextFont, setStatus, canvasEditor, pageView, updateObjectControls, syncColorIndicator, displayPoints } = deps;
+	const HF_PT_TO_MM = 25.4 / 72;
+	const HF_MM_TO_PT = 72 / 25.4;
+	const HF_LINE_GAP_MM = 1.6;
+	const q = (root, sel) => root.querySelector(sel);
+	const group = el.editorHeaderFooterGroup;
+	const panel = el.headerFooterPanel;
+	const ui = {
+		tokenSelect: q(group, "#hfTokenSelect"),
+		lineStyle: q(group, "#hfLineStyle"),
+		rangeMode: q(group, "#hfRangeMode"),
+		removeRule: q(group, "#hfRemoveRule"),
+		layoutAction: q(group, "#hfLayoutAction"),
+		optRuleRow: q(panel, "#hfOptRuleRow"),
+		ruleSelect: q(panel, "#hfRuleSelect"),
+		ruleAdd: q(panel, "#hfRuleAdd"),
+		removeAll: q(panel, "#hfRemoveAll"),
+		optNumbering: q(panel, "#hfOptNumbering"),
+		optLayout: q(panel, "#hfOptLayout"),
+		optRangeMode: q(panel, "#hfOptRangeMode"),
+		optPages: q(panel, "#hfOptPages"),
+		optOverlap: q(panel, "#hfOptOverlap"),
+		optDiffFirst: q(panel, "#hfOptDiffFirst"),
+		optDiffOddEven: q(panel, "#hfOptDiffOddEven"),
+		pageStart: q(panel, "#hfPageStart"),
+		pageStyle: q(panel, "#hfPageStyle"),
+		dateFormat: q(panel, "#hfDateFormat"),
+		batesPrefix: q(panel, "#hfBatesPrefix"),
+		batesSuffix: q(panel, "#hfBatesSuffix"),
+		batesDigits: q(panel, "#hfBatesDigits"),
+		batesStart: q(panel, "#hfBatesStart"),
+		batesStep: q(panel, "#hfBatesStep"),
+		batesSample: q(panel, "#hfBatesSample"),
+		headerOffset: q(panel, "#hfHeaderOffset"),
+		footerOffset: q(panel, "#hfFooterOffset"),
+		marginLeft: q(panel, "#hfMarginLeft"),
+		marginRight: q(panel, "#hfMarginRight"),
+		opacity: q(panel, "#hfOpacity"),
+		parity: q(panel, "#hfParity"),
+		optStatus: q(panel, "#hfOptStatus"),
+		optCancel: q(panel, "#hfOptCancel"),
+		optTabs: [...panel.querySelectorAll("[data-hf-opt-tab]")],
+		optScopes: [...panel.querySelectorAll("[data-hf-scope]")],
+		textBg: el.editorTools.querySelector("#textBackground"),
+		paragraphControls: [...el.editorTools.querySelectorAll(".editor-paragraph button, .editor-paragraph input")],
+	};
+	const hfState = {
+		active: false,
+		rules: [],
+		managedObjects: {},
+		managedByTab: new WeakMap(),
+		draft: null,
+		initialSig: "",
+		activeBand: "header",
+		activeSlotKey: "center",
+		activeSlotEl: null,
+		footerStyleCustom: false,
+		optTab: "numbering",
+		optScope: "both",
+		docTitle: "",
+		submitting: false,
+		loadSeq: 0,
+		layers: new Map(),
+		hiddenNodes: [],
+		tipEl: null,
+		optSnapshot: null,
+		savedCaret: null,
+	};
+	const cloneHFBand = band => ({
+		...band,
+		normal: { ...band.normal },
+		first: { ...band.first },
+		even: { ...band.even },
+		line: { ...band.line },
+	});
+	const cloneHFDraft = rule => rule ? ({
+		...rule,
+		header: cloneHFBand(rule.header),
+		footer: cloneHFBand(rule.footer),
+		bates: { ...rule.bates },
+	}) : null;
+	const defaultFontChoice = () => {
+		const choice = textFontChoice() || fontManager.editorFonts().find(f => !f.disabled);
+		if (choice) return choice;
+		const docFont = getState().doc?.fonts?.find(f => f?.id && f.embedded);
+		return docFont ? { id: `embedded:${docFont.id}`, name: docFont.fontName || docFont.familyName || docFont.id, embedded: true } : null;
+	};
+	const resolveChoiceForDocFontID = docFontID => {
+		if (!docFontID) return defaultFontChoice();
+		const matched = fontManager.editorFonts().find(f => f?.embedded && f.id === `embedded:${docFontID}`);
+		if (matched) return matched;
+		const docFont = getState().doc?.fonts?.find(f => f?.id === docFontID);
+		return { id: `embedded:${docFontID}`, name: docFont?.fontName || docFont?.familyName || docFontID, embedded: true };
+	};
+	const hfPageDims = pageIdx => {
+		const info = getState().doc?.pages?.[pageIdx] || { width: 210, height: 297 };
+		return {
+			w: Math.max(40, Number(info.width) || 210),
+			h: Math.max(40, Number(info.height) || 297),
+		};
+	};
+	const hfResolveBandMetrics = (band, pageIdx) => {
+		const { w, h } = hfPageDims(pageIdx);
+		const landscape = w > h;
+		const defEdge = landscape ? 10 : 12.5;
+		const defMargin = landscape ? 20 : 25;
+		let edge = band?.edgeOffset > 0 ? band.edgeOffset : Math.min(defEdge, h * 0.08);
+		edge = Math.min(h * 0.45, Math.max(0, edge));
+		let ml = band?.marginLeft > 0 ? band.marginLeft : Math.min(defMargin, w * 0.12);
+		let mr = band?.marginRight > 0 ? band.marginRight : Math.min(defMargin, w * 0.12);
+		if (ml + mr >= w - 4) {
+			const scale = (w - 4) / Math.max(1, ml + mr);
+			ml *= scale;
+			mr *= scale;
+		}
+		return {
+			w,
+			h,
+			edge: Math.round(edge * 10) / 10,
+			ml: Math.round(ml * 10) / 10,
+			mr: Math.round(mr * 10) / 10,
+		};
+	};
+	const defaultHFBand = fontChoice => ({
+		normal: { left: "", center: "", right: "" },
+		first: { left: "", center: "", right: "" },
+		even: { left: "", center: "", right: "" },
+		fontChoice,
+		sizePt: 9,
+		color: "#5a626a",
+		bold: false,
+		italic: false,
+		underline: false,
+		opacityPct: 100,
+		edgeOffset: 0,
+		marginLeft: 0,
+		marginRight: 0,
+		line: { style: "none", widthPt: 0.7, color: "#b4bcc4" },
+	});
+	const defaultHFRule = (presetRange = "") => {
+		const fc = defaultFontChoice();
+		const trimmed = presetRange ? presetRange.trim() : "";
+		return {
+			id: "",
+			name: "",
+			rangeMode: trimmed ? "custom" : "all",
+			pages: trimmed,
+			parity: "all",
+			differentFirst: false,
+			differentOddEven: false,
+			header: defaultHFBand(fc),
+			footer: defaultHFBand(fc),
+			pageStart: 1,
+			pageStyle: "arabic",
+			dateFormat: "2006-01-02",
+			bates: { prefix: "", suffix: "", digits: 6, start: 1, step: 1 },
+			overlap: "overlay",
+		};
+	};
+	const hfSlotsEmpty = slots => !slots || (!String(slots.left || "").trim() && !String(slots.center || "").trim() && !String(slots.right || "").trim());
+	const hfBandHasText = (band, rule) => {
+		if (!band) return false;
+		if (!hfSlotsEmpty(band.normal)) return true;
+		if (rule.differentFirst && !hfSlotsEmpty(band.first)) return true;
+		return Boolean(rule.differentOddEven && !hfSlotsEmpty(band.even));
+	};
+	const hfBandHasContent = (band, rule) => hfBandHasText(band, rule) || Boolean(band?.line?.style && band.line.style !== "none");
+	const hfNormalizeServerBand = raw => {
+		const def = defaultHFBand(defaultFontChoice());
+		if (!raw) return def;
+		const slots = s => ({ left: s?.left || "", center: s?.center || "", right: s?.right || "" });
+		return {
+			normal: slots(raw.normal),
+			first: slots(raw.first),
+			even: slots(raw.even),
+			fontChoice: raw.font ? resolveChoiceForDocFontID(raw.font) : def.fontChoice,
+			sizePt: raw.size > 0 ? Math.round(raw.size * HF_MM_TO_PT * 10) / 10 : def.sizePt,
+			color: raw.color || def.color,
+			bold: Boolean(raw.bold),
+			italic: Boolean(raw.italic),
+			underline: Boolean(raw.underline),
+			opacityPct: raw.opacity > 0 && raw.opacity < 1 ? Math.round(raw.opacity * 100) : 100,
+			edgeOffset: raw.edgeOffset > 0 ? Math.round(raw.edgeOffset * 10) / 10 : 0,
+			marginLeft: raw.marginLeft > 0 ? Math.round(raw.marginLeft * 10) / 10 : 0,
+			marginRight: raw.marginRight > 0 ? Math.round(raw.marginRight * 10) / 10 : 0,
+			line: {
+				style: raw.line?.style || "none",
+				widthPt: raw.line?.width > 0 ? Math.round(raw.line.width * HF_MM_TO_PT * 10) / 10 : def.line.widthPt,
+				color: raw.line?.color || def.line.color,
+			},
+		};
+	};
+	const hfNormalizeServerRule = raw => {
+		const pages = String(raw?.pages || "").trim();
+		const currentStr = String((getState().pageIndex || 0) + 1);
+		return {
+			id: raw?.id || "",
+			name: raw?.name || "",
+			rangeMode: pages ? (pages === currentStr ? "current" : "custom") : "all",
+			pages,
+			parity: raw?.parity || "all",
+			differentFirst: Boolean(raw?.differentFirst),
+			differentOddEven: Boolean(raw?.differentOddEven),
+			header: hfNormalizeServerBand(raw?.header),
+			footer: hfNormalizeServerBand(raw?.footer),
+			pageStart: raw?.pageStart > 0 ? raw.pageStart : 1,
+			pageStyle: raw?.pageStyle || "arabic",
+			dateFormat: raw?.dateFormat || "2006-01-02",
+			bates: {
+				prefix: raw?.bates?.prefix || "",
+				suffix: raw?.bates?.suffix || "",
+				digits: raw?.bates?.digits > 0 ? raw.bates.digits : 6,
+				start: raw?.bates?.start > 0 ? raw.bates.start : 1,
+				step: raw?.bates?.step > 0 ? raw.bates.step : 1,
+			},
+			overlap: raw?.overlap || "overlay",
+		};
+	};
+	const hfFormatChinese = (n, upper) => {
+		const digits = upper ? ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"] : ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+		const small = upper ? ["", "拾", "佰", "仟"] : ["", "十", "百", "千"];
+		if (n === 0) return digits[0];
+		const big = ["", "万", "亿"];
+		const groupStr = (v, leading) => {
+			let s = "", zero = false;
+			for (let i = 3; i >= 0; i--) {
+				const d = Math.floor(v / 10 ** i) % 10;
+				if (d === 0) { if (s || leading) zero = true; continue; }
+				if (zero) { s += digits[0]; zero = false; }
+				if (!upper && !leading && i === 1 && d === 1 && !s) s += small[i];
+				else s += digits[d] + small[i];
+			}
+			return s;
+		};
+		const parts = [];
+		for (let v = n; v > 0; v = Math.floor(v / 10000)) parts.push(v % 10000);
+		let out = "", needZero = false;
+		for (let i = parts.length - 1; i >= 0; i--) {
+			const g = parts[i];
+			if (g === 0) { needZero = Boolean(out); continue; }
+			if (needZero || (out && g < 1000)) out += digits[0];
+			needZero = false;
+			out += groupStr(g, Boolean(out)) + (big[i] || "");
+		}
+		return out;
+	};
+	const hfFormatRoman = (n, lower) => {
+		if (n <= 0 || n > 3999) return String(n);
+		const vals = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+		const syms = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"];
+		let s = "";
+		for (let i = 0; i < vals.length; i++) {
+			while (n >= vals[i]) { s += syms[i]; n -= vals[i]; }
+		}
+		return lower ? s.toLowerCase() : s;
+	};
+	const hfFormatAlpha = (n, lower) => {
+		if (n <= 0) return String(n);
+		const base = lower ? 97 : 65;
+		let s = "";
+		while (n > 0) {
+			n--;
+			s = String.fromCharCode(base + (n % 26)) + s;
+			n = Math.floor(n / 26);
+		}
+		return s;
+	};
+	const hfFormatPageNum = (n, style, total) => {
+		switch (style) {
+			case "padded": return String(n).padStart(Math.max(2, String(Math.max(n, total)).length), "0");
+			case "chinese": return hfFormatChinese(n, false);
+			case "chineseUpper": return hfFormatChinese(n, true);
+			case "romanUpper": return hfFormatRoman(n, false);
+			case "romanLower": return hfFormatRoman(n, true);
+			case "alphaUpper": return hfFormatAlpha(n, false);
+			case "alphaLower": return hfFormatAlpha(n, true);
+			default: return String(n);
+		}
+	};
+	const hfFormatDate = fmt => {
+		const d = new Date();
+		const y = String(d.getFullYear()), m = String(d.getMonth() + 1).padStart(2, "0"), day = String(d.getDate()).padStart(2, "0");
+		if (fmt === "2006/01/02") return `${y}/${m}/${day}`;
+		if (fmt === "2006年01月02日") return `${y}年${m}月${day}日`;
+		if (fmt === "01/02/2006") return `${m}/${day}/${y}`;
+		return `${y}-${m}-${day}`;
+	};
+	const hfFormatBates = (bates, seq) => `${bates?.prefix || ""}${String(Math.max(0, seq)).padStart(Math.max(1, Number(bates?.digits) || 6), "0")}${bates?.suffix || ""}`;
+	const hfParsePages = (rule, totalPages) => {
+		if (rule.rangeMode === "current") return [Math.max(0, Math.min(totalPages - 1, getState().pageIndex || 0))];
+		if (rule.rangeMode === "custom") {
+			const raw = String(rule.pages || "").trim();
+			if (!raw) return [];
+			const out = [], seen = new Set();
+			for (const part of raw.split(",")) {
+				const item = part.trim();
+				if (!item) continue;
+				const dash = item.indexOf("-");
+				if (dash >= 0) {
+					const a = Number(item.slice(0, dash).trim()), b = Number(item.slice(dash + 1).trim());
+					if (Number.isInteger(a) && Number.isInteger(b) && a >= 1 && b >= a) {
+						for (let p = a; p <= Math.min(b, totalPages); p++) {
+							if (!seen.has(p - 1)) { seen.add(p - 1); out.push(p - 1); }
+						}
+					}
+				} else {
+					const p = Number(item);
+					if (Number.isInteger(p) && p >= 1 && p <= totalPages && !seen.has(p - 1)) { seen.add(p - 1); out.push(p - 1); }
+				}
+			}
+			return out;
+		}
+		return Array.from({ length: totalPages }, (_, i) => i);
+	};
+	const hfExpandTemplate = (tmpl, vars) => tmpl ? String(tmpl).replace(/\{\s*(page|total|doc_total|date|bates|title|filename)\s*\}/gi, (_, key) => vars[key.toLowerCase()] ?? "") : "";
+	const hfBandObj = (name = hfState.activeBand) => name === "footer" ? hfState.draft.footer : hfState.draft.header;
+	const hfPageContext = pageIdx => {
+		const rule = hfState.draft;
+		const totalPages = Math.max(1, getState().doc?.pageCount || 1);
+		const rangePages = hfParsePages(rule, totalPages);
+		const posInRange = rangePages.indexOf(pageIdx);
+		const isEven = (pageIdx + 1) % 2 === 0;
+		let applied = false, appliedOrder = 0;
+		for (let i = 0; i < rangePages.length; i++) {
+			const pEven = (rangePages[i] + 1) % 2 === 0;
+			if (rule.parity === "odd" && pEven) continue;
+			if (rule.parity === "even" && !pEven) continue;
+			if (rangePages[i] === pageIdx) { applied = true; break; }
+			appliedOrder++;
+		}
+		const pageType = rule.differentFirst && posInRange === 0 ? "first" : rule.differentOddEven && isEven ? "even" : "normal";
+		const sectionTotal = Math.max(1, rangePages.length);
+		const logicalPage = rule.pageStart + Math.max(0, posInRange);
+		return {
+			applied,
+			pageType,
+			vars: {
+				page: hfFormatPageNum(logicalPage, rule.pageStyle, Math.max(rule.pageStart + sectionTotal - 1, sectionTotal)),
+				total: hfFormatPageNum(sectionTotal, rule.pageStyle, sectionTotal),
+				doc_total: hfFormatPageNum(totalPages, rule.pageStyle, totalPages),
+				date: hfFormatDate(rule.dateFormat),
+				bates: hfFormatBates(rule.bates, rule.bates.start + appliedOrder * rule.bates.step),
+				title: hfState.docTitle || "",
+				filename: documentTab()?.name || hfState.docTitle || "",
+			},
+		};
+	};
+	const hfShowTip = (clientX, clientY, text) => {
+		if (!hfState.tipEl) {
+			const tip = document.createElement("div");
+			tip.className = "edit-hf-tip";
+			document.body.append(tip);
+			hfState.tipEl = tip;
+		}
+		hfState.tipEl.textContent = text;
+		hfState.tipEl.style.left = `${clientX + 14}px`;
+		hfState.tipEl.style.top = `${clientY - 12}px`;
+		hfState.tipEl.hidden = false;
+	};
+	const hfHideTip = () => {
+		if (hfState.tipEl) hfState.tipEl.hidden = true;
+	};
+	const restoreHiddenArtwork = () => {
+		for (const node of hfState.hiddenNodes) node.classList.remove("hf-editing-hidden");
+		hfState.hiddenNodes = [];
+	};
+	const hideManagedArtwork = (pageIdx, surface) => {
+		if (!hfState.active || !hfState.draft?.id || !surface) return;
+		const ids = hfState.managedObjects?.[hfState.draft.id]?.[String(pageIdx)];
+		if (!ids?.length) return;
+		const artwork = getSurfaceArtworkMap(surface);
+		for (const oid of ids) {
+			const entry = artwork.get(String(oid));
+			if (entry?.node && !entry.node.classList.contains("hf-editing-hidden")) {
+				entry.node.classList.add("hf-editing-hidden");
+				hfState.hiddenNodes.push(entry.node);
+			}
+		}
+	};
+	const hfPopulateRuleSelect = selectedID => {
+		const hasRules = hfState.rules.length > 0;
+		ui.optRuleRow.hidden = !hasRules;
+		ui.removeAll.hidden = hfState.rules.length < 2;
+		if (!hasRules) return;
+		const frag = document.createDocumentFragment();
+		for (let i = 0; i < hfState.rules.length; i++) {
+			const r = hfState.rules[i];
+			const tag = r.pages ? ` (${r.pages})` : "";
+			frag.append(new Option(r.name || `规则${i + 1}${tag}`, r.id));
+		}
+		if (!selectedID) frag.append(new Option("新建规则", ""));
+		ui.ruleSelect.replaceChildren(frag);
+		ui.ruleSelect.value = selectedID || "";
+	};
+	const syncBarControls = () => {
+		if (!hfState.draft) return;
+		const rule = hfState.draft;
+		const band = hfBandObj();
+		ui.lineStyle.value = band.line.style || "none";
+		ui.lineStyle.title = hfState.activeBand === "footer" ? "页脚边线" : "页眉边线";
+		ui.rangeMode.value = rule.rangeMode;
+		ui.rangeMode.title = rule.rangeMode === "custom" && rule.pages.trim() ? `指定页码：${rule.pages.trim()}` : "范围";
+		ui.removeRule.disabled = !rule.id && !hfBandHasContent(rule.header, rule) && !hfBandHasContent(rule.footer, rule);
+	};
+	const syncOptionsDialog = () => {
+		if (!hfState.draft) return;
+		const rule = hfState.draft;
+		hfPopulateRuleSelect(rule.id);
+		for (const btn of ui.optTabs) btn.dataset.selected = String(btn.dataset.hfOptTab === hfState.optTab);
+		ui.optNumbering.hidden = hfState.optTab !== "numbering";
+		ui.optLayout.hidden = hfState.optTab !== "layout";
+		ui.pageStart.value = String(rule.pageStart);
+		ui.pageStyle.value = rule.pageStyle;
+		ui.dateFormat.value = rule.dateFormat;
+		ui.batesPrefix.value = rule.bates.prefix;
+		ui.batesSuffix.value = rule.bates.suffix;
+		ui.batesDigits.value = String(rule.bates.digits);
+		ui.batesStart.value = String(rule.bates.start);
+		ui.batesStep.value = String(rule.bates.step);
+		ui.batesSample.value = hfFormatBates(rule.bates, rule.bates.start);
+		for (const btn of ui.optScopes) btn.dataset.selected = String(btn.dataset.hfScope === hfState.optScope);
+		const curPage = getState().pageIndex || 0;
+		const hM = hfResolveBandMetrics(rule.header, curPage);
+		const fM = hfResolveBandMetrics(rule.footer, curPage);
+		const targetBand = hfState.optScope === "footer" ? rule.footer : rule.header;
+		const targetM = hfState.optScope === "footer" ? fM : hM;
+		const customRange = rule.rangeMode === "custom";
+		ui.optRangeMode.value = rule.rangeMode;
+		ui.optPages.disabled = !customRange;
+		ui.optPages.placeholder = customRange ? "1-3,5" : rule.rangeMode === "current" ? "当前" : "全部";
+		if (document.activeElement !== ui.optPages) ui.optPages.value = customRange ? rule.pages : "";
+		ui.optOverlap.value = rule.overlap || "overlay";
+		ui.optDiffFirst.checked = Boolean(rule.differentFirst);
+		ui.optDiffOddEven.checked = Boolean(rule.differentOddEven);
+		if (document.activeElement !== ui.headerOffset) ui.headerOffset.value = String(hM.edge);
+		if (document.activeElement !== ui.footerOffset) ui.footerOffset.value = String(fM.edge);
+		ui.headerOffset.disabled = hfState.optScope === "footer";
+		ui.footerOffset.disabled = hfState.optScope === "header";
+		if (document.activeElement !== ui.marginLeft) ui.marginLeft.value = String(targetM.ml);
+		if (document.activeElement !== ui.marginRight) ui.marginRight.value = String(targetM.mr);
+		if (document.activeElement !== ui.opacity) ui.opacity.value = String(targetBand.opacityPct);
+		ui.parity.value = rule.parity;
+	};
+	const applyStyleToSlotNode = (node, band) => {
+		const sizePx = Math.max(6, (band.sizePt || 9) * HF_PT_TO_MM * PX_PER_MM);
+		node.style.fontSize = `${sizePx.toFixed(2)}px`;
+		node.style.fontFamily = band.fontChoice?.name ? `"${band.fontChoice.name}", sans-serif` : "sans-serif";
+		node.style.color = band.color || "#5a626a";
+		node.style.fontWeight = band.bold ? "700" : "400";
+		node.style.fontStyle = band.italic ? "italic" : "normal";
+		node.style.textDecoration = band.underline ? "underline" : "none";
+		node.style.opacity = String(Math.max(0.05, Math.min(1, (band.opacityPct || 100) / 100)));
+	};
+	const applyRuleLineStyle = (node, band, x1Px, widthPx, centerYPx) => {
+		const style = band.line.style || "none";
+		if (style === "none" || widthPx <= 0) {
+			node.hidden = true;
+			return 0;
+		}
+		const lwPx = Math.max(1, Math.max(0.05, (band.line.widthPt || 0.7) * HF_PT_TO_MM) * PX_PER_MM);
+		const color = band.line.color || "#b4bcc4";
+		node.hidden = false;
+		node.style.left = `${x1Px.toFixed(1)}px`;
+		node.style.width = `${widthPx.toFixed(1)}px`;
+		node.style.opacity = String(Math.max(0.05, Math.min(1, (band.opacityPct || 100) / 100)));
+		node.style.borderTop = "none";
+		node.style.borderBottom = "none";
+		if (style === "double") {
+			const sepPx = Math.max(0.6 * PX_PER_MM, lwPx * 2.4);
+			const totalH = sepPx + lwPx;
+			node.style.height = `${Math.max(0, sepPx - lwPx).toFixed(2)}px`;
+			node.style.top = `${(centerYPx - totalH / 2).toFixed(1)}px`;
+			node.style.borderTop = `${lwPx.toFixed(2)}px solid ${color}`;
+			node.style.borderBottom = `${lwPx.toFixed(2)}px solid ${color}`;
+			return totalH;
+		}
+		node.style.height = "0px";
+		node.style.top = `${(centerYPx - lwPx / 2).toFixed(1)}px`;
+		node.style.borderTop = `${lwPx.toFixed(2)}px ${style === "dashed" ? "dashed" : "solid"} ${color}`;
+		return lwPx;
+	};
+	const updateLayerVisuals = (pageIdx, entry) => {
+		if (!hfState.draft || !entry) return;
+		const rule = hfState.draft;
+		const hM = hfResolveBandMetrics(rule.header, pageIdx);
+		const fM = hfResolveBandMetrics(rule.footer, pageIdx);
+		const activeM = hfState.activeBand === "footer" ? fM : hM;
+		const pw = hM.w, phPx = hM.h * PX_PER_MM, lineGapPx = HF_LINE_GAP_MM * PX_PER_MM;
+		const ctx = hfPageContext(pageIdx);
+		const bandData = [
+			{ key: "header", band: rule.header, m: hM, box: entry.headerBand, line: entry.headerLine, slots: entry.headerSlots },
+			{ key: "footer", band: rule.footer, m: fM, box: entry.footerBand, line: entry.footerLine, slots: entry.footerSlots },
+		];
+		let headerGuideY = (hM.edge + Math.max(5, (rule.header.sizePt || 9) * HF_PT_TO_MM * 1.6)) * PX_PER_MM;
+		let footerGuideY = phPx - (fM.edge + Math.max(5, (rule.footer.sizePt || 9) * HF_PT_TO_MM * 1.6)) * PX_PER_MM;
+		for (const item of bandData) {
+			const availPx = Math.max(24, (pw - item.m.ml - item.m.mr) * PX_PER_MM);
+			const leftPx = item.m.ml * PX_PER_MM;
+			item.box.style.left = `${leftPx.toFixed(1)}px`;
+			item.box.style.width = `${availPx.toFixed(1)}px`;
+			item.box.classList.toggle("is-active", ctx.applied && hfState.activeBand === item.key);
+			item.box.classList.toggle("is-skipped", !ctx.applied);
+			if (item.key === "header") {
+				item.box.style.top = `${(item.m.edge * PX_PER_MM).toFixed(1)}px`;
+				item.box.style.bottom = "";
+			} else {
+				item.box.style.bottom = `${(item.m.edge * PX_PER_MM).toFixed(1)}px`;
+				item.box.style.top = "";
+			}
+			const slotModel = item.band[ctx.pageType];
+			const slotActive = {};
+			let hasText = false;
+			for (const sk of ["left", "center", "right"]) {
+				const node = item.slots[sk];
+				node.dataset.pageType = ctx.pageType;
+				node.contentEditable = ctx.applied ? "plaintext-only" : "false";
+				applyStyleToSlotNode(node, item.band);
+				const rawVal = slotModel[sk] || "";
+				const isFocused = document.activeElement === node;
+				if (!isFocused) {
+					const shown = ctx.applied ? hfExpandTemplate(rawVal, ctx.vars) : "";
+					if (node.textContent !== shown) node.textContent = shown;
+				}
+				const nonEmpty = Boolean((isFocused ? node.textContent : rawVal).trim());
+				if (nonEmpty) hasText = true;
+				slotActive[sk] = nonEmpty || isFocused;
+				node.classList.toggle("is-empty", !nonEmpty);
+			}
+			item.box.classList.toggle("has-content", hasText);
+			let cols = "repeat(3, minmax(0, 1fr))";
+			if (slotActive.center && !slotActive.left && !slotActive.right) cols = "44px minmax(0, 1fr) 44px";
+			else if (slotActive.left && !slotActive.center && !slotActive.right) cols = "minmax(0, 1fr) 44px 44px";
+			else if (slotActive.right && !slotActive.left && !slotActive.center) cols = "44px 44px minmax(0, 1fr)";
+			else if (slotActive.left && slotActive.right && !slotActive.center) cols = "minmax(0, 1fr) 44px minmax(0, 1fr)";
+			item.box.style.gridTemplateColumns = cols;
+			const minLinePx = (item.band.sizePt || 9) * HF_PT_TO_MM * 1.2 * PX_PER_MM;
+			const boxH = Math.max(item.box.offsetHeight || 0, minLinePx);
+			if (item.key === "header") {
+				const topPx = item.m.edge * PX_PER_MM;
+				const lineY = hasText ? topPx + boxH + lineGapPx : topPx;
+				const lineH = applyRuleLineStyle(item.line, item.band, leftPx, availPx, lineY);
+				headerGuideY = Math.max(topPx + boxH + 6, lineH > 0 ? lineY + lineH / 2 + 4 : 0);
+			} else {
+				const bottomPx = item.m.edge * PX_PER_MM;
+				const textTopPx = phPx - bottomPx - boxH;
+				const lineY = hasText ? textTopPx - lineGapPx : phPx - bottomPx;
+				const lineH = applyRuleLineStyle(item.line, item.band, leftPx, availPx, lineY);
+				footerGuideY = Math.min(textTopPx - 6, lineH > 0 ? lineY - lineH / 2 - 4 : Infinity);
+			}
+		}
+		headerGuideY = Math.min(phPx * 0.48, Math.max(12, headerGuideY));
+		footerGuideY = Math.max(phPx * 0.52, Math.min(phPx - 12, footerGuideY));
+		entry.guideHTop.style.top = `${headerGuideY.toFixed(1)}px`;
+		entry.guideHBot.style.top = `${footerGuideY.toFixed(1)}px`;
+		entry.guideVLeft.style.left = `${(activeM.ml * PX_PER_MM).toFixed(1)}px`;
+		entry.guideVRight.style.left = `${((pw - activeM.mr) * PX_PER_MM).toFixed(1)}px`;
+		entry.veil.style.top = `${headerGuideY.toFixed(1)}px`;
+		entry.veil.style.height = `${Math.max(0, footerGuideY - headerGuideY).toFixed(1)}px`;
+	};
+	const refreshAllLayers = () => {
+		for (const [pageIdx, entry] of hfState.layers) {
+			if (!entry.layer.isConnected) {
+				hfState.layers.delete(pageIdx);
+				continue;
+			}
+			updateLayerVisuals(pageIdx, entry);
+		}
+	};
+	const startGuideDrag = (event, guide, pageIdx, surface) => {
+		event.preventDefault();
+		event.stopPropagation();
+		const { w: pw, h: ph } = hfPageDims(pageIdx);
+		const rect = surface.getBoundingClientRect();
+		const scaleX = rect.width / pw, scaleY = rect.height / ph;
+		if (!(scaleX > 0 && scaleY > 0)) return;
+		const target = event.currentTarget;
+		target.setPointerCapture?.(event.pointerId);
+		target.classList.add("is-dragging");
+		const startX = event.clientX, startY = event.clientY;
+		const initH = hfResolveBandMetrics(hfState.draft.header, pageIdx).edge;
+		const initF = hfResolveBandMetrics(hfState.draft.footer, pageIdx).edge;
+		const activeM = hfResolveBandMetrics(hfBandObj(), pageIdx);
+		const initL = activeM.ml, initR = activeM.mr;
+		const snap = v => Math.round(v * 2) / 2;
+		let finished = false;
+		const onMove = ev => {
+			if (finished) return;
+			if (guide === "header") {
+				const next = snap(Math.max(2, Math.min(ph * 0.42, initH + (ev.clientY - startY) / scaleY)));
+				hfState.draft.header.edgeOffset = next;
+				hfShowTip(ev.clientX, ev.clientY, `顶距 ${next.toFixed(1)} mm`);
+			} else if (guide === "footer") {
+				const next = snap(Math.max(2, Math.min(ph * 0.42, initF - (ev.clientY - startY) / scaleY)));
+				hfState.draft.footer.edgeOffset = next;
+				hfShowTip(ev.clientX, ev.clientY, `底距 ${next.toFixed(1)} mm`);
+			} else if (guide === "left") {
+				const next = snap(Math.max(2, Math.min(pw * 0.42, initL + (ev.clientX - startX) / scaleX)));
+				if (!hfState.footerStyleCustom) hfState.draft.header.marginLeft = hfState.draft.footer.marginLeft = next;
+				else hfBandObj().marginLeft = next;
+				hfShowTip(ev.clientX, ev.clientY, `左边 ${next.toFixed(1)} mm`);
+			} else if (guide === "right") {
+				const next = snap(Math.max(2, Math.min(pw * 0.42, initR - (ev.clientX - startX) / scaleX)));
+				if (!hfState.footerStyleCustom) hfState.draft.header.marginRight = hfState.draft.footer.marginRight = next;
+				else hfBandObj().marginRight = next;
+				hfShowTip(ev.clientX, ev.clientY, `右边 ${next.toFixed(1)} mm`);
+			}
+			refreshAllLayers();
+		};
+		const onUp = () => {
+			if (finished) return;
+			finished = true;
+			target.classList.remove("is-dragging");
+			target.removeEventListener("lostpointercapture", onUp);
+			window.removeEventListener("pointermove", onMove);
+			window.removeEventListener("pointerup", onUp);
+			window.removeEventListener("pointercancel", onUp);
+			hfHideTip();
+			if (panel.open) syncOptionsDialog();
+		};
+		target.addEventListener("lostpointercapture", onUp);
+		window.addEventListener("pointermove", onMove);
+		window.addEventListener("pointerup", onUp);
+		window.addEventListener("pointercancel", onUp);
+	};
+	const captureSlotCaret = node => {
+		const sel = window.getSelection();
+		if (!sel || sel.rangeCount === 0 || !node.contains(sel.anchorNode)) return;
+		const range = sel.getRangeAt(0);
+		const pre = document.createRange();
+		pre.selectNodeContents(node);
+		pre.setEnd(range.startContainer, range.startOffset);
+		const start = pre.toString().length;
+		pre.setEnd(range.endContainer, range.endOffset);
+		hfState.savedCaret = { node, start, end: pre.toString().length };
+	};
+	const placeSlotCaret = (node, offset) => {
+		const sel = window.getSelection();
+		if (!sel) return;
+		const textNode = node.firstChild;
+		const range = document.createRange();
+		if (textNode && textNode.nodeType === 3) {
+			range.setStart(textNode, Math.min(textNode.textContent.length, Math.max(0, offset)));
+		} else {
+			range.selectNodeContents(node);
+			range.collapse(false);
+		}
+		range.collapse(true);
+		sel.removeAllRanges();
+		sel.addRange(range);
+		hfState.savedCaret = { node, start: offset, end: offset };
+	};
+	const createLayerForSurface = (pageIdx, surface) => {
+		const layer = document.createElement("div");
+		layer.className = "edit-hf-layer";
+		const stop = ev => ev.stopPropagation();
+		layer.addEventListener("pointerdown", stop);
+		layer.addEventListener("mousedown", stop);
+		layer.addEventListener("click", stop);
+		const veil = document.createElement("div");
+		veil.className = "edit-hf-veil";
+		veil.title = "点击正文区保存并返回";
+		const makeGuide = (cls, title, type) => {
+			const node = document.createElement("div");
+			node.className = cls;
+			node.title = title;
+			node.addEventListener("pointerdown", ev => startGuideDrag(ev, type, pageIdx, surface));
+			return node;
+		};
+		const guideHTop = makeGuide("edit-hf-guide-h", "拖动调整顶距", "header");
+		const guideHBot = makeGuide("edit-hf-guide-h", "拖动调整底距", "footer");
+		const guideVLeft = makeGuide("edit-hf-guide-v", "拖动调整左边距", "left");
+		const guideVRight = makeGuide("edit-hf-guide-v", "拖动调整右边距", "right");
+		const buildBand = bandKey => {
+			const bandEl = document.createElement("div");
+			bandEl.className = `edit-hf-band is-${bandKey}`;
+			const lineEl = document.createElement("div");
+			lineEl.className = "edit-hf-ruleline";
+			lineEl.hidden = true;
+			const placeholders = { left: "左侧", center: bandKey === "header" ? "页眉" : "页脚", right: "右侧" };
+			const slots = {};
+			for (const slotKey of ["left", "center", "right"]) {
+				const slotEl = document.createElement("div");
+				slotEl.className = "edit-hf-slot is-empty";
+				slotEl.dataset.band = bandKey;
+				slotEl.dataset.slot = slotKey;
+				slotEl.dataset.placeholder = placeholders[slotKey];
+				slotEl.spellcheck = false;
+				slotEl.addEventListener("focus", () => {
+					const pType = slotEl.dataset.pageType || "normal";
+					hfState.activeBand = bandKey;
+					hfState.activeSlotKey = slotKey;
+					hfState.activeSlotEl = slotEl;
+					const raw = hfBandObj(bandKey)[pType][slotKey] || "";
+					if (slotEl.textContent !== raw) slotEl.textContent = raw;
+					slotEl.classList.toggle("is-empty", !raw.trim());
+					updateObjectControls(null, true);
+					refreshAllLayers();
+				});
+				slotEl.addEventListener("input", () => {
+					const pType = slotEl.dataset.pageType || "normal";
+					const val = slotEl.textContent.replace(/\r\n?/g, "\n");
+					hfBandObj(bandKey)[pType][slotKey] = val;
+					slotEl.classList.toggle("is-empty", !val.trim());
+					captureSlotCaret(slotEl);
+					refreshAllLayers();
+					syncBarControls();
+				});
+				slotEl.addEventListener("keyup", () => captureSlotCaret(slotEl));
+				slotEl.addEventListener("mouseup", () => captureSlotCaret(slotEl));
+				slotEl.addEventListener("blur", () => {
+					captureSlotCaret(slotEl);
+					refreshAllLayers();
+				});
+				slotEl.addEventListener("keydown", ev => {
+					if (ev.key === "Escape") {
+						ev.preventDefault();
+						ev.stopPropagation();
+						close();
+					} else if (ev.key === "Tab") {
+						ev.preventDefault();
+						ev.stopPropagation();
+						const order = [
+							["header", "left"], ["header", "center"], ["header", "right"],
+							["footer", "left"], ["footer", "center"], ["footer", "right"],
+						];
+						const idx = order.findIndex(([b, s]) => b === bandKey && s === slotKey);
+						const next = order[(idx + (ev.shiftKey ? -1 : 1) + order.length) % order.length];
+						locateBand(next[0], next[1], pageIdx);
+					}
+				});
+				bandEl.append(slotEl);
+				slots[slotKey] = slotEl;
+			}
+			layer.append(lineEl, bandEl);
+			return { bandEl, lineEl, slots };
+		};
+		layer.append(veil, guideVLeft, guideVRight, guideHTop, guideHBot);
+		const header = buildBand("header");
+		const footer = buildBand("footer");
+		surface.append(layer);
+		const entry = {
+			layer,
+			surface,
+			veil,
+			guideHTop,
+			guideHBot,
+			guideVLeft,
+			guideVRight,
+			headerBand: header.bandEl,
+			headerLine: header.lineEl,
+			headerSlots: header.slots,
+			footerBand: footer.bandEl,
+			footerLine: footer.lineEl,
+			footerSlots: footer.slots,
+		};
+		hfState.layers.set(pageIdx, entry);
+		hideManagedArtwork(pageIdx, surface);
+		updateLayerVisuals(pageIdx, entry);
+		return entry;
+	};
+	const syncSurfaceLayer = (pageIdx, surface) => {
+		if (!hfState.active || !surface) return;
+		const existing = hfState.layers.get(pageIdx);
+		if (existing && existing.surface === surface && existing.layer.isConnected) {
+			hideManagedArtwork(pageIdx, surface);
+			updateLayerVisuals(pageIdx, existing);
+		} else {
+			existing?.layer.remove();
+			createLayerForSurface(pageIdx, surface);
+		}
+	};
+	const mountVisibleSurfaces = () => {
+		if (!hfState.active) return;
+		const pageCount = getState().doc?.pageCount || 0;
+		for (let i = 0; i < pageCount; i++) {
+			const shell = pageView.pageShell(i);
+			const surface = shell?._surface || shell?.querySelector(":scope > .page-surface");
+			if (surface) syncSurfaceLayer(i, surface);
+		}
+	};
+	const clearLayers = () => {
+		for (const entry of hfState.layers.values()) entry.layer.remove();
+		hfState.layers.clear();
+		hfState.activeSlotEl = null;
+		restoreHiddenArtwork();
+		hfHideTip();
+	};
+	const scrollBandIntoView = (pageIdx, bandKey) => {
+		const entry = hfState.layers.get(pageIdx);
+		const viewer = el.viewerPanel;
+		const box = bandKey === "footer" ? entry?.footerBand : entry?.headerBand;
+		if (!box || !viewer) return;
+		const vRect = viewer.getBoundingClientRect();
+		const bRect = box.getBoundingClientRect();
+		const pad = 44;
+		if (bRect.top < vRect.top + pad || bRect.bottom > vRect.bottom - pad) {
+			const targetTop = bandKey === "footer"
+				? viewer.scrollTop + (bRect.bottom - vRect.bottom) + pad
+				: viewer.scrollTop + (bRect.top - vRect.top) - pad;
+			viewer.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+		}
+	};
+	const focusPageSlot = (pageIdx, bandKey = "header", slotKey = "center") => {
+		const entry = hfState.layers.get(pageIdx);
+		const node = (bandKey === "footer" ? entry?.footerSlots : entry?.headerSlots)?.[slotKey];
+		if (!node || node.contentEditable === "false") return false;
+		node.focus({ preventScroll: true });
+		placeSlotCaret(node, node.textContent.length);
+		return true;
+	};
+	const locateBand = (bandKey, slotKey = hfState.activeSlotKey || "center", pageIdx = getState().pageIndex || 0) => {
+		if (!hfState.active || !hfState.draft) return;
+		hfState.activeBand = bandKey === "footer" ? "footer" : "header";
+		hfState.activeSlotKey = slotKey || "center";
+		scrollBandIntoView(pageIdx, hfState.activeBand);
+		if (!focusPageSlot(pageIdx, hfState.activeBand, hfState.activeSlotKey)) {
+			updateObjectControls(null, true);
+			refreshAllLayers();
+		}
+	};
+	const close = () => {
+		if (!hfState.active) return;
+		hfState.active = false;
+		hfState.draft = null;
+		hfState.initialSig = "";
+		hfState.optSnapshot = null;
+		hfState.savedCaret = null;
+		clearLayers();
+		if (panel.open) panel.close();
+		group.hidden = true;
+		if (getState().editing) {
+			updateObjectControls(null, true);
+			if (!canvasEditor.input) canvasEditor.focus();
+		}
+	};
+	const syncSavedResult = owner => {
+		const res = getState().lastHeaderFooterResult;
+		hfState.rules = Array.isArray(res?.rules) ? res.rules : [];
+		hfState.managedObjects = res?.managedObjects && typeof res.managedObjects === "object" ? res.managedObjects : {};
+		if (owner) hfState.managedByTab.set(owner, hfState.managedObjects);
+	};
+	const buildPayload = rule => {
+		const state = getState();
+		const convertBand = (band, needFont) => {
+			const fc = needFont ? band.fontChoice : null;
+			const docID = fc?.embedded ? fc.id.slice(9) : "";
+			const hasLine = Boolean(band.line.style && band.line.style !== "none");
+			return {
+				normal: { ...band.normal },
+				first: { ...band.first },
+				even: { ...band.even },
+				font: docID,
+				size: Math.max(1, (band.sizePt || 9) * HF_PT_TO_MM),
+				color: band.color || "#5a626a",
+				bold: Boolean(band.bold),
+				italic: Boolean(band.italic),
+				underline: Boolean(band.underline),
+				opacity: band.opacityPct >= 100 ? 0 : Math.max(0.01, Math.min(1, band.opacityPct / 100)),
+				edgeOffset: Math.max(0, band.edgeOffset || 0),
+				marginLeft: Math.max(0, band.marginLeft || 0),
+				marginRight: Math.max(0, band.marginRight || 0),
+				line: {
+					style: band.line.style || "none",
+					width: hasLine ? Math.max(0.05, (band.line.widthPt || 0.7) * HF_PT_TO_MM) : 0,
+					color: hasLine ? (band.line.color || "#b4bcc4") : "",
+				},
+			};
+		};
+		const pages = rule.rangeMode === "current" ? String((state.pageIndex || 0) + 1) : rule.rangeMode === "custom" ? rule.pages.trim() : "";
+		const needHeaderFont = hfBandHasText(rule.header, rule);
+		const needFooterFont = hfBandHasText(rule.footer, rule);
+		return {
+			payload: {
+				id: rule.id || "",
+				name: rule.name || "",
+				pages,
+				parity: rule.parity || "all",
+				differentFirst: Boolean(rule.differentFirst),
+				differentOddEven: Boolean(rule.differentOddEven),
+				header: convertBand(rule.header, needHeaderFont),
+				footer: convertBand(rule.footer, needFooterFont),
+				pageStart: Math.max(1, rule.pageStart || 1),
+				pageStyle: rule.pageStyle || "arabic",
+				dateFormat: rule.dateFormat || "2006-01-02",
+				filename: documentTab()?.name || "",
+				bates: {
+					prefix: rule.bates.prefix || "",
+					suffix: rule.bates.suffix || "",
+					digits: Math.max(1, rule.bates.digits || 6),
+					start: Math.max(1, rule.bates.start || 1),
+					step: Math.max(1, rule.bates.step || 1),
+				},
+				overlap: rule.overlap || "overlay",
+			},
+			headerFont: needHeaderFont ? rule.header.fontChoice : null,
+			footerFont: needFooterFont ? rule.footer.fontChoice : null,
+		};
+	};
+	const draftSignature = rule => rule ? JSON.stringify(buildPayload(rule).payload) : "";
+	const commit = async () => {
+		if (!hfState.active || !hfState.draft || hfState.submitting || document.body.hasAttribute("data-busy")) return false;
+		const rule = hfState.draft;
+		if (!hfBandHasContent(rule.header, rule) && !hfBandHasContent(rule.footer, rule)) {
+			if (rule.id) return await removeRule(rule.id);
+			close();
+			return true;
+		}
+		if (rule.id && hfState.initialSig && draftSignature(rule) === hfState.initialSig) {
+			close();
+			return true;
+		}
+		if (rule.rangeMode === "custom" && !rule.pages.trim()) {
+			openOptionsDialog("layout", true);
+			ui.optStatus.textContent = "请输入指定页码";
+			return false;
+		}
+		const owner = documentTab();
+		hfState.submitting = true;
+		try {
+			const { payload, headerFont, footerFont } = buildPayload(rule);
+			let headerBytes = null, footerBytes = null;
+			if (headerFont && !headerFont.embedded) headerBytes = await readTextFont(headerFont, owner);
+			if (footerFont && !footerFont.embedded) {
+				footerBytes = footerFont === headerFont ? headerBytes : await readTextFont(footerFont, owner);
+			}
+			if (!isForegroundDocument(owner) || !hfState.active) return false;
+			const saved = await changeDocument("ofdgoHeaderFooterAction", null, "apply", JSON.stringify(payload), headerBytes, footerBytes);
+			if (!saved || !isForegroundDocument(owner)) return false;
+			syncSavedResult(owner);
+			close();
+			return true;
+		} catch (err) {
+			if (isForegroundDocument(owner)) setStatus(err.message);
+			return false;
+		} finally {
+			hfState.submitting = false;
+		}
+	};
+	const removeRule = async ruleID => {
+		if (!hfState.active || hfState.submitting || document.body.hasAttribute("data-busy")) return false;
+		const owner = documentTab();
+		hfState.submitting = true;
+		try {
+			const saved = await changeDocument("ofdgoHeaderFooterAction", null, "remove", JSON.stringify({ ruleID: ruleID || "" }));
+			if (!saved || !isForegroundDocument(owner)) return false;
+			syncSavedResult(owner);
+			close();
+			return true;
+		} catch (err) {
+			if (isForegroundDocument(owner)) setStatus(err.message);
+			return false;
+		} finally {
+			hfState.submitting = false;
+		}
+	};
+	const applyStyleUpdate = mutator => {
+		if (!hfState.active || !hfState.draft) return false;
+		if (hfState.activeBand === "footer") hfState.footerStyleCustom = true;
+		mutator(hfBandObj());
+		if (hfState.activeBand === "header" && !hfState.footerStyleCustom) mutator(hfState.draft.footer);
+		refreshAllLayers();
+		updateObjectControls(null, true);
+		return true;
+	};
+	const insertTokenAtActiveSlot = token => {
+		if (!hfState.active || !hfState.draft || !token) return;
+		let target = hfState.activeSlotEl;
+		if (!target || !target.isConnected || target.contentEditable === "false") {
+			const entry = hfState.layers.get(getState().pageIndex || 0);
+			target = (hfState.activeBand === "footer" ? entry?.footerSlots : entry?.headerSlots)?.[hfState.activeSlotKey || "center"];
+			if (!target || target.contentEditable === "false") return;
+		}
+		const bandKey = target.dataset.band || hfState.activeBand;
+		const slotKey = target.dataset.slot || hfState.activeSlotKey;
+		const pType = target.dataset.pageType || "normal";
+		const raw = hfBandObj(bandKey)[pType][slotKey] || "";
+		let start = raw.length, end = raw.length;
+		if (hfState.savedCaret?.node === target) {
+			start = Math.min(raw.length, Math.max(0, hfState.savedCaret.start));
+			end = Math.min(raw.length, Math.max(start, hfState.savedCaret.end));
+		}
+		const nextVal = raw.slice(0, start) + token + raw.slice(end);
+		hfBandObj(bandKey)[pType][slotKey] = nextVal;
+		target.focus({ preventScroll: true });
+		target.textContent = nextVal;
+		target.classList.toggle("is-empty", !nextVal.trim());
+		placeSlotCaret(target, start + token.length);
+		refreshAllLayers();
+		syncBarControls();
+	};
+	const captureOptSnapshot = () => {
+		if (!hfState.optSnapshot && hfState.draft) {
+			hfState.optSnapshot = {
+				draft: cloneHFDraft(hfState.draft),
+				footerStyleCustom: hfState.footerStyleCustom,
+				initialSig: hfState.initialSig,
+			};
+		}
+	};
+	const cancelOptionsDialog = () => {
+		if (hfState.optSnapshot) {
+			restoreHiddenArtwork();
+			hfState.draft = hfState.optSnapshot.draft;
+			hfState.footerStyleCustom = hfState.optSnapshot.footerStyleCustom;
+			hfState.initialSig = hfState.optSnapshot.initialSig;
+			hfState.optSnapshot = null;
+			mountVisibleSurfaces();
+			updateObjectControls(null, true);
+		}
+		ui.optStatus.textContent = "";
+		if (panel.open) panel.close();
+	};
+	const openOptionsDialog = (tab = hfState.optTab, focusPages = false) => {
+		if (!hfState.active || !hfState.draft) return;
+		captureOptSnapshot();
+		if (tab === "numbering" || tab === "layout") hfState.optTab = tab;
+		ui.optStatus.textContent = "";
+		syncOptionsDialog();
+		if (!panel.open) panel.showModal();
+		if (focusPages && !ui.optPages.disabled) ui.optPages.focus();
+	};
+	el.viewerPanel.addEventListener("pointerdown", ev => {
+		if (!hfState.active || panel.open || ev.button !== 0 || hfState.submitting || document.body.hasAttribute("data-busy")) return;
+		const rect = el.viewerPanel.getBoundingClientRect();
+		const left = rect.left + (el.viewerPanel.clientLeft || 0), top = rect.top + (el.viewerPanel.clientTop || 0);
+		if (ev.clientX < left || ev.clientX >= left + el.viewerPanel.clientWidth || ev.clientY < top || ev.clientY >= top + el.viewerPanel.clientHeight) return;
+		const target = ev.target instanceof Element ? ev.target : ev.target?.parentElement;
+		if (target?.closest(".edit-hf-band, .edit-hf-guide-h, .edit-hf-guide-v")) return;
+		ev.preventDefault();
+		ev.stopPropagation();
+		void commit();
+	}, true);
+	ui.tokenSelect.addEventListener("change", () => {
+		const token = ui.tokenSelect.value;
+		ui.tokenSelect.value = "";
+		if (token) insertTokenAtActiveSlot(token);
+	});
+	ui.ruleSelect.addEventListener("change", () => {
+		const found = hfState.rules.find(r => r.id === ui.ruleSelect.value);
+		restoreHiddenArtwork();
+		hfState.draft = found ? hfNormalizeServerRule(found) : defaultHFRule();
+		hfState.footerStyleCustom = Boolean(found);
+		hfState.initialSig = draftSignature(hfState.draft);
+		syncOptionsDialog();
+		mountVisibleSurfaces();
+		updateObjectControls(null, true);
+	});
+	ui.ruleAdd.addEventListener("click", () => {
+		restoreHiddenArtwork();
+		hfState.draft = defaultHFRule();
+		hfState.footerStyleCustom = false;
+		hfState.initialSig = "";
+		syncOptionsDialog();
+		mountVisibleSurfaces();
+		updateObjectControls(null, true);
+	});
+	ui.lineStyle.addEventListener("change", () => {
+		if (!hfState.draft) return;
+		if (hfState.activeBand === "footer") hfState.footerStyleCustom = true;
+		hfBandObj().line.style = ui.lineStyle.value || "none";
+		updateObjectControls(null, true);
+		refreshAllLayers();
+	});
+	ui.rangeMode.addEventListener("change", () => {
+		if (!hfState.draft) return;
+		const nextMode = ui.rangeMode.value || "all";
+		if (nextMode === "custom") captureOptSnapshot();
+		hfState.draft.rangeMode = nextMode;
+		syncBarControls();
+		refreshAllLayers();
+		if (nextMode === "custom") openOptionsDialog("layout", true);
+	});
+	ui.layoutAction.addEventListener("click", () => openOptionsDialog());
+	ui.removeRule.addEventListener("click", () => {
+		if (!hfState.draft) return;
+		if (hfState.draft.id) {
+			void removeRule(hfState.draft.id);
+			return;
+		}
+		for (const band of [hfState.draft.header, hfState.draft.footer]) {
+			band.normal = { left: "", center: "", right: "" };
+			band.first = { left: "", center: "", right: "" };
+			band.even = { left: "", center: "", right: "" };
+			band.line.style = "none";
+		}
+		refreshAllLayers();
+		updateObjectControls(null, true);
+	});
+	ui.removeAll.addEventListener("click", () => {
+		hfState.optSnapshot = null;
+		void removeRule("");
+	});
+	for (const btn of ui.optTabs) {
+		btn.addEventListener("click", () => {
+			hfState.optTab = btn.dataset.hfOptTab;
+			syncOptionsDialog();
+		});
+	}
+	for (const btn of ui.optScopes) {
+		btn.addEventListener("click", () => {
+			hfState.optScope = btn.dataset.hfScope;
+			syncOptionsDialog();
+		});
+	}
+	const syncOptInputs = ev => {
+		if (!hfState.draft) return;
+		const rule = hfState.draft;
+		const src = ev?.target || null;
+		ui.optStatus.textContent = "";
+		rule.pageStart = Math.max(1, Math.trunc(Number(ui.pageStart.value) || 1));
+		rule.pageStyle = ui.pageStyle.value || "arabic";
+		rule.dateFormat = ui.dateFormat.value || "2006-01-02";
+		rule.bates.prefix = ui.batesPrefix.value;
+		rule.bates.suffix = ui.batesSuffix.value;
+		rule.bates.digits = Math.max(1, Math.trunc(Number(ui.batesDigits.value) || 6));
+		rule.bates.start = Math.max(1, Math.trunc(Number(ui.batesStart.value) || 1));
+		rule.bates.step = Math.max(1, Math.trunc(Number(ui.batesStep.value) || 1));
+		ui.batesSample.value = hfFormatBates(rule.bates, rule.bates.start);
+		rule.rangeMode = ui.optRangeMode.value || "all";
+		const customRange = rule.rangeMode === "custom";
+		ui.optPages.disabled = !customRange;
+		ui.optPages.placeholder = customRange ? "1-3,5" : rule.rangeMode === "current" ? "当前" : "全部";
+		if (customRange) rule.pages = ui.optPages.value.trim();
+		if (src === ui.optRangeMode && customRange && ev?.type === "change") ui.optPages.focus();
+		rule.overlap = ui.optOverlap.value || "overlay";
+		rule.differentFirst = Boolean(ui.optDiffFirst.checked);
+		rule.differentOddEven = Boolean(ui.optDiffOddEven.checked);
+		rule.parity = ui.parity.value || "all";
+		if (src === ui.headerOffset && hfState.optScope !== "footer") {
+			const v = Number(ui.headerOffset.value);
+			if (Number.isFinite(v) && v >= 0) rule.header.edgeOffset = Math.round(v * 10) / 10;
+		}
+		if (src === ui.footerOffset && hfState.optScope !== "header") {
+			const v = Number(ui.footerOffset.value);
+			if (Number.isFinite(v) && v >= 0) rule.footer.edgeOffset = Math.round(v * 10) / 10;
+		}
+		const applyBandMutator = fn => {
+			if (hfState.optScope === "both") {
+				fn(rule.header);
+				fn(rule.footer);
+			} else {
+				hfState.footerStyleCustom = true;
+				fn(hfState.optScope === "footer" ? rule.footer : rule.header);
+			}
+		};
+		if (src === ui.marginLeft) {
+			const v = Number(ui.marginLeft.value);
+			if (Number.isFinite(v) && v >= 0) applyBandMutator(b => { b.marginLeft = Math.round(v * 10) / 10; });
+		}
+		if (src === ui.marginRight) {
+			const v = Number(ui.marginRight.value);
+			if (Number.isFinite(v) && v >= 0) applyBandMutator(b => { b.marginRight = Math.round(v * 10) / 10; });
+		}
+		if (src === ui.opacity) {
+			const v = Number(ui.opacity.value);
+			if (Number.isFinite(v)) applyBandMutator(b => { b.opacityPct = Math.max(1, Math.min(100, v || 100)); });
+		}
+		refreshAllLayers();
+		syncBarControls();
+	};
+	for (const input of [
+		ui.pageStart, ui.pageStyle, ui.dateFormat, ui.batesPrefix, ui.batesSuffix,
+		ui.batesDigits, ui.batesStart, ui.batesStep, ui.optRangeMode, ui.optPages,
+		ui.optOverlap, ui.optDiffFirst, ui.optDiffOddEven,
+		ui.headerOffset, ui.footerOffset, ui.marginLeft, ui.marginRight,
+		ui.opacity, ui.parity,
+	]) {
+		input.addEventListener("input", syncOptInputs);
+		input.addEventListener("change", syncOptInputs);
+	}
+	for (const input of [ui.headerOffset, ui.footerOffset, ui.marginLeft, ui.marginRight]) {
+		input.addEventListener("blur", syncOptionsDialog);
+	}
+	ui.optCancel.addEventListener("click", cancelOptionsDialog);
+	panel.addEventListener("cancel", ev => {
+		ev.preventDefault();
+		cancelOptionsDialog();
+	});
+	el.headerFooterForm.addEventListener("submit", ev => {
+		ev.preventDefault();
+		syncOptInputs();
+		if (hfState.draft?.rangeMode === "custom" && !hfState.draft.pages.trim()) {
+			ui.optStatus.textContent = "请输入指定页码";
+			ui.optPages.focus();
+			return;
+		}
+		hfState.optSnapshot = null;
+		panel.close();
+	});
+	return {
+		isActive() { return hfState.active; },
+		setDialogStatus(message) { ui.optStatus.textContent = message || ""; },
+		close,
+		commit,
+		syncPageSurface: syncSurfaceLayer,
+		syncAllSurfaces() {
+			if (!hfState.active) return;
+			syncBarControls();
+			mountVisibleSurfaces();
+		},
+		syncToolbar(reset = false) {
+			if (!hfState.active || !hfState.draft) return false;
+			const state = getState();
+			const band = hfBandObj();
+			const disabled = !state.editing || !state.ready || state.exporting;
+			el.editorImageGroup.hidden = true;
+			el.editorTableGroup.hidden = true;
+			group.hidden = false;
+			ui.tokenSelect.disabled = disabled;
+			ui.lineStyle.disabled = disabled;
+			ui.rangeMode.disabled = disabled;
+			ui.layoutAction.disabled = disabled;
+			syncBarControls();
+			if (disabled) ui.removeRule.disabled = true;
+			fontPicker.setDisabled(disabled);
+			sizePicker.setDisabled(disabled);
+			el.textColorButton.disabled = el.textColor.disabled = disabled;
+			for (const btn of textFormatButtons) {
+				const key = btn.dataset.textFormat;
+				const supported = key === "bold" || key === "italic" || key === "underline";
+				btn.disabled = disabled || !supported;
+				btn.setAttribute("data-pressed", String(!disabled && supported && Boolean(band[key])));
+			}
+			if (ui.textBg) ui.textBg.disabled = true;
+			for (const ctrl of ui.paragraphControls) {
+				ctrl.disabled = true;
+				if (ctrl.hasAttribute("data-pressed")) ctrl.setAttribute("data-pressed", "false");
+			}
+			const fc = band.fontChoice;
+			const docID = fc?.embedded ? fc.id.slice(9) : "";
+			const list = editorFonts(docID ? { font: docID, fontName: fc.name || docID } : null);
+			state.textFonts = list;
+			const selected = fc ? (list.find(f => f === fc || (f.embedded && fc.embedded && f.id === fc.id) || (!f.embedded && !fc.embedded && f.name === fc.name)) || list[0]) : list[0];
+			fontPicker.setFonts(list, selected || null, false);
+			sizePicker.setSize(displayPoints((band.sizePt || 9) * HF_PT_TO_MM), reset);
+			el.textColor.classList.remove("mixed-color");
+			el.textColor.dataset.mixed = "";
+			if (reset || document.activeElement !== el.textColor) el.textColor.value = band.color || "#5a626a";
+			syncColorIndicator(el.textColor);
+			el.textColorButton.style.setProperty("--text-color", band.color || "#5a626a");
+			el.shapeGroupTitle.textContent = "样式";
+			el.shapeFillLabel.textContent = "填充";
+			el.shapeStrokeLabel.textContent = "边线";
+			el.shapeFill.disabled = el.shapeFillColor.disabled = true;
+			el.shapeFill.setAttribute("data-pressed", "false");
+			const hasLine = Boolean(band.line.style && band.line.style !== "none");
+			const lineColor = band.line.color || "#b4bcc4";
+			el.shapeStroke.disabled = el.shapeStrokeColor.disabled = disabled;
+			el.shapeStroke.setAttribute("data-pressed", String(!disabled && hasLine));
+			el.shapeStrokeColor.classList.remove("mixed-color");
+			el.shapeStrokeColor.dataset.mixed = "";
+			if (reset || document.activeElement !== el.shapeStrokeColor) el.shapeStrokeColor.value = lineColor;
+			syncColorIndicator(el.shapeStrokeColor);
+			el.shapeWidth.disabled = disabled || !hasLine;
+			el.shapeWidth.placeholder = "";
+			if (reset || document.activeElement !== el.shapeWidth) el.shapeWidth.value = String(band.line.widthPt);
+			return true;
+		},
+		handleShapeStyle(target) {
+			if (!hfState.active || !hfState.draft) return false;
+			const band = hfBandObj();
+			if (hfState.activeBand === "footer") hfState.footerStyleCustom = true;
+			if (target === el.shapeStroke) {
+				band.line.style = band.line.style && band.line.style !== "none" ? "none" : "solid";
+			} else if (target === el.shapeStrokeColor) {
+				band.line.color = el.shapeStrokeColor.value || "#b4bcc4";
+				if (!band.line.style || band.line.style === "none") band.line.style = "solid";
+			} else if (target === el.shapeWidth) {
+				const lw = Number(el.shapeWidth.value);
+				if (!(lw > 0 && Number.isFinite(lw))) {
+					el.shapeWidth.value = String(band.line.widthPt);
+					return false;
+				}
+				band.line.widthPt = Math.max(0.1, Math.round(lw * 10) / 10);
+			} else {
+				return false;
+			}
+			refreshAllLayers();
+			updateObjectControls(null, true);
+			return true;
+		},
+		applyFont(choice) {
+			if (!choice || choice.disabled) return false;
+			return applyStyleUpdate(b => { b.fontChoice = choice; });
+		},
+		applySize(sizePt) {
+			if (!(sizePt > 0 && Number.isFinite(sizePt))) return false;
+			return applyStyleUpdate(b => { b.sizePt = Math.round(sizePt * 10) / 10; });
+		},
+		applyColor(hex) {
+			if (!hex) return false;
+			return applyStyleUpdate(b => { b.color = hex; });
+		},
+		toggleFormat(key) {
+			if (key !== "bold" && key !== "italic" && key !== "underline") return false;
+			const next = !hfBandObj()[key];
+			return applyStyleUpdate(b => { b[key] = next; });
+		},
+		tryOpenForObject(item) {
+			if (hfState.active || !item || item.items) return false;
+			const owner = documentTab();
+			const map = owner ? hfState.managedByTab.get(owner) : null;
+			if (!map) return false;
+			const pageKey = String(item.index), oid = String(item.id);
+			let matchedRuleID = "";
+			for (const [rid, byPage] of Object.entries(map)) {
+				if (byPage?.[pageKey]?.includes(oid)) { matchedRuleID = rid; break; }
+			}
+			if (!matchedRuleID) return false;
+			const { w: pw, h: ph } = hfPageDims(item.index);
+			const cx = (Number(item.x) || 0) + (Number(item.width) || 0) / 2;
+			const cy = (Number(item.y) || 0) + (Number(item.height) || 0) / 2;
+			const band = cy < ph / 2 ? "header" : "footer";
+			const ratio = cx / pw;
+			const slot = ratio < 0.34 ? "left" : ratio > 0.66 ? "right" : "center";
+			void this.open("", band, slot, matchedRuleID);
+			return true;
+		},
+		async open(presetRange = "", focusBand = "header", focusSlot = "center", preferRuleID = "") {
+			const owner = documentTab();
+			const state = getState();
+			if (!owner || !owner.state.editing || !owner.state.ready || document.body.hasAttribute("data-busy")) return;
+			const seq = ++hfState.loadSeq;
+			canvasEditor.setTool("");
+			canvasEditor.clear?.();
+			hfState.rules = [];
+			hfState.managedObjects = {};
+			hfState.docTitle = state.doc?.meta?.title || "";
+			try {
+				const res = await callTabWASM(owner, "ofdgoHeaderFooterAction", "list", "");
+				if (seq !== hfState.loadSeq || !isForegroundDocument(owner)) return;
+				hfState.rules = Array.isArray(res?.rules) ? res.rules : [];
+				hfState.managedObjects = res?.managedObjects && typeof res.managedObjects === "object" ? res.managedObjects : {};
+				hfState.managedByTab.set(owner, hfState.managedObjects);
+				if (res?.title) hfState.docTitle = res.title;
+			} catch (err) {
+				if (seq !== hfState.loadSeq || !isForegroundDocument(owner)) return;
+				setStatus(err.message);
+				return;
+			}
+			const matched = preferRuleID ? hfState.rules.find(r => r.id === preferRuleID) : null;
+			if (presetRange || (!matched && !hfState.rules.length)) {
+				hfState.draft = defaultHFRule(presetRange);
+				hfState.footerStyleCustom = false;
+			} else {
+				hfState.draft = hfNormalizeServerRule(matched || hfState.rules[0]);
+				hfState.footerStyleCustom = true;
+			}
+			hfState.active = true;
+			hfState.activeBand = focusBand === "footer" ? "footer" : "header";
+			hfState.activeSlotKey = focusSlot || "center";
+			hfState.initialSig = hfState.draft?.id ? draftSignature(hfState.draft) : "";
+			mountVisibleSurfaces();
+			locateBand(hfState.activeBand, hfState.activeSlotKey, state.pageIndex || 0);
+		},
+		tryOpenFromSurfaceDblClick(surface, pageIdx, clientX, clientY) {
+			if (hfState.active) return false;
+			const state = getState();
+			if (!state.editing || !state.ready || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return false;
+			const pageInfo = pageView.pageInfo?.(pageIdx) || state.doc?.pages?.[pageIdx];
+			if (!pageInfo || !surface) return false;
+			const rect = surface.getBoundingClientRect();
+			if (!(rect.width > 0 && rect.height > 0)) return false;
+			const yMM = ((clientY - rect.top) / rect.height) * pageInfo.height;
+			const edgeZone = Math.min(24, pageInfo.height * 0.12);
+			let band = "";
+			if (yMM <= edgeZone) band = "header";
+			else if (yMM >= pageInfo.height - edgeZone) band = "footer";
+			if (!band) return false;
+			const xRatio = (clientX - rect.left) / rect.width;
+			const slot = xRatio < 0.34 ? "left" : xRatio > 0.66 ? "right" : "center";
+			void this.open("", band, slot);
+			return true;
+		},
+	};
+}

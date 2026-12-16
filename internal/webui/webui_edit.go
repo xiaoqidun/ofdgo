@@ -1,0 +1,8379 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package webui
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image/color"
+	"io"
+	"io/fs"
+	"math"
+	"net/url"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xiaoqidun/ofdgo"
+	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+)
+
+const (
+	// defaultTableBorderWidthMM 表格默认边框线宽（毫米）
+	defaultTableBorderWidthMM = 0.352778
+	// defaultTableBorderRGB 表格默认边框OFD RGB分量
+	defaultTableBorderRGB = "139 154 162"
+	// defaultTableBorderHex 表格默认边框十六进制色值
+	defaultTableBorderHex = "#8b9aa2"
+)
+
+// rawTableBorderSide 表示浏览器传入的单边边框配置
+type rawTableBorderSide struct {
+	Style ofdgo.TableBorderStyle `json:"style"`
+	Width float64                `json:"width"`
+	Color string                 `json:"color"`
+}
+
+// headerFooterActionInfo 携带文档编辑状态与页眉页脚规则列表及应用结果
+type headerFooterActionInfo struct {
+	editorInfo
+	RuleID         string                         `json:"ruleID,omitempty"`
+	AppliedPages   int                            `json:"appliedPages,omitempty"`
+	NextBates      int                            `json:"nextBates,omitempty"`
+	Rules          []ofdgo.HeaderFooterRule       `json:"rules"`
+	ManagedObjects map[string]map[string][]string `json:"managedObjects,omitempty"`
+}
+
+// newTableBorderNoneMap 创建不可见单元格边框的独立摘要映射
+// 返回: map[string]any 不可见边框摘要
+func newTableBorderNoneMap() map[string]any {
+	return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
+}
+
+// parseBrowserRGB 将浏览器十六进制色值转换为OFD RGB分量字符串
+// 入参: value 浏览器十六进制颜色
+// 返回: string OFD RGB分量字符串, error 颜色格式错误
+func parseBrowserRGB(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	if len(value) != 7 || value[0] != '#' {
+		return "", fmt.Errorf("invalid RGB color %q", value)
+	}
+	rgb, err := hex.DecodeString(value[1:])
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2]), nil
+}
+
+// parseRawTableBorderSide 将浏览器单边边框参数转换为核心引擎结构
+// 入参: raw 浏览器单边边框配置
+// 返回: *ofdgo.TableBorder 核心边框配置, error 颜色或参数错误
+func parseRawTableBorderSide(raw *rawTableBorderSide) (*ofdgo.TableBorder, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if raw.Style == ofdgo.TableBorderNone {
+		none := ofdgo.TableBorder{Style: ofdgo.TableBorderNone}
+		return &none, nil
+	}
+	bc, err := parseBrowserRGB(raw.Color)
+	if err != nil {
+		return nil, err
+	}
+	return &ofdgo.TableBorder{Style: raw.Style, Width: raw.Width, Color: bc}, nil
+}
+
+// tableSelectionResult 将表格编辑结果包装为选中当前表格的响应对象
+// 入参: result 编辑结果, err 编辑错误, id 表格对象标识
+// 返回: any 带表格选区的文档信息, error 错误信息
+func tableSelectionResult(result any, err error, id string) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	info, ok := result.(editorInfo)
+	if !ok {
+		return result, nil
+	}
+	return editorSelectionInfo{editorInfo: info, SelectedIDs: []string{id}}, nil
+}
+
+// resolveCellBorderSide 解析单元格单边生效边框样式、线宽与十六进制色值
+// 入参: side 单边覆盖定义, def 表格默认边框, defHex 表格默认边框十六进制色值, defSide 预计算的默认单边映射, colorHex RGB分量转十六进制颜色回调
+// 返回: map[string]any 单边生效边框摘要
+func resolveCellBorderSide(side *ofdgo.TableBorder, def ofdgo.TableBorder, defHex string, defSide map[string]any, colorHex func(string) string) map[string]any {
+	if side == nil {
+		return defSide
+	}
+	b := *side
+	if b.Style == ofdgo.TableBorderNone {
+		return newTableBorderNoneMap()
+	}
+	if b.Style == "" {
+		b.Style = ofdgo.TableBorderSolid
+	}
+	w := b.Width
+	if w <= 0 {
+		w = def.Width
+	}
+	if w <= 0 {
+		w = defaultTableBorderWidthMM
+	}
+	hexColor := defHex
+	if b.Color != "" && b.Color != def.Color {
+		hexColor = colorHex(b.Color)
+	}
+	return map[string]any{"visible": true, "style": string(b.Style), "width": w, "color": hexColor}
+}
+
+// effectiveCellBorders 返回单元格四边各自生效的边框定义与首条可见边框摘要
+// 入参: cell 表格单元格, def 表格默认边框, defHex 表格默认边框十六进制色值, defSide 预计算的默认单边映射, colorHex RGB分量转十六进制颜色回调
+// 返回: map[string]any 首条可见边框摘要, map[string]any 四边完整边框映射
+func effectiveCellBorders(cell ofdgo.TableCell, def ofdgo.TableBorder, defHex string, defSide map[string]any, colorHex func(string) string) (map[string]any, map[string]any) {
+	top := resolveCellBorderSide(cell.Borders.Top, def, defHex, defSide, colorHex)
+	right := resolveCellBorderSide(cell.Borders.Right, def, defHex, defSide, colorHex)
+	bottom := resolveCellBorderSide(cell.Borders.Bottom, def, defHex, defSide, colorHex)
+	left := resolveCellBorderSide(cell.Borders.Left, def, defHex, defSide, colorHex)
+	borders := map[string]any{"top": top, "right": right, "bottom": bottom, "left": left}
+	for _, side := range [4]map[string]any{top, right, bottom, left} {
+		if side["visible"] == true {
+			return side, borders
+		}
+	}
+	return newTableBorderNoneMap(), borders
+}
+
+// editorSummary 获取当前编辑文档状态
+// 返回: editorInfo 文档信息
+func (e *businessEngine) editorSummary() editorInfo {
+	return e.editorSummaryWithFocus(nil)
+}
+
+// editorSummaryWithFocus 获取当前编辑文档状态并仅精算指定可视页的能力位
+// 入参: focusPages 需精确计算页面能力的可视页码列表
+// 返回: editorInfo 文档与编辑状态
+func (e *businessEngine) editorSummaryWithFocus(focusPages []int) editorInfo {
+	e.currentSession.revision = e.currentEditor.Revision()
+	return e.editorSummaryPagesWithFocus(nil, focusPages)
+}
+
+// editorState 获取编辑器完整状态，供增量摘要基准失配后重新同步
+// 入参: args 浏览器参数
+// 返回: any 完整文档与编辑状态, error 未进入编辑状态
+func (e *businessEngine) editorState(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	return e.editorSummary(), nil
+}
+
+// editorSummaryPages 获取完整编辑状态或指定页面的增量状态
+// 入参: indexes 增量页码，nil表示完整状态
+// 返回: editorInfo 文档与编辑状态
+func (e *businessEngine) editorSummaryPages(indexes []int) editorInfo {
+	return e.editorSummaryPagesWithFocus(indexes, nil)
+}
+
+// editorSummaryPagesWithFocus 获取完整或增量编辑状态，全书摘要仅精算可视1至2页能力其余页乐观懒填充
+// 入参: indexes 增量页码，nil表示完整状态, focusPages 当前可视页码列表
+// 返回: editorInfo 文档与编辑状态
+func (e *businessEngine) editorSummaryPagesWithFocus(indexes []int, focusPages []int) editorInfo {
+	info := editorInfo{
+		documentInfo:     e.currentSession.summary(indexes),
+		Revision:         e.currentEditor.Revision(),
+		CanUndo:          e.currentEditor.CanUndo(),
+		CanRedo:          e.currentEditor.CanRedo(),
+		PendingSource:    e.currentEditor != nil && e.currentEditor.HasPendingSource(),
+		Changes:          e.currentEditor.Changes(),
+		Incremental:      indexes != nil,
+		DetailsUnchanged: indexes != nil && e.currentSession.detailsUnchanged,
+		BaseRevision:     e.currentSession.baseRevision,
+	}
+	if !e.currentSession.doc.Permissions.Edit {
+		info.EditWarnings = append(info.EditWarnings, "原文件声明不允许编辑")
+	}
+	if slices.ContainsFunc(e.currentSession.Reader.OFD().DocBody, func(body ofdgo.DocBody) bool { return body.Signatures != "" }) {
+		info.EditWarnings = append(info.EditWarnings, "修改文档可能使原签名失效")
+	}
+	capCount := len(info.Pages)
+	if indexes == nil {
+		capCount = info.PageCount
+	}
+	info.PageCapabilities = make([]uint, capCount)
+	if e.currentSession.doc.CommonData.DefaultCS == 0 {
+		fullMask := e.pageCapabilityMask(ofdgo.PageCapabilities{Insert: true, Copy: true, Delete: true, Move: true, Resize: true})
+		for i := range info.PageCapabilities {
+			info.PageCapabilities[i] = fullMask
+		}
+	} else if capCount > 0 {
+		ctx := e.operationContext()
+		totalPages := info.PageCount
+		if len(e.currentSession.pageCapCache) != totalPages {
+			e.currentSession.pageCapCache = make([]uint, totalPages)
+		}
+		if indexes != nil {
+			pageIndexes := make([]int, len(info.Pages))
+			for i := range info.Pages {
+				pageIndexes[i] = info.Pages[i].Index
+			}
+			if capabilities, err := e.currentEditor.PageCapabilitiesBatchContext(ctx, pageIndexes); err == nil {
+				for i := 0; i < len(capabilities) && i < len(info.PageCapabilities); i++ {
+					mask := e.pageCapabilityMask(capabilities[i])
+					info.PageCapabilities[i] = mask
+					if idx := pageIndexes[i]; idx >= 0 && idx < len(e.currentSession.pageCapCache) {
+						e.currentSession.pageCapCache[idx] = mask | pageCapabilityValidBit
+					}
+				}
+			}
+		} else {
+			defaultInsert := false
+			if cs, err := e.currentSession.Reader.ColorSpace(ctx, strconv.FormatUint(e.currentSession.doc.CommonData.DefaultCS, 10)); err == nil && cs != nil {
+				defaultInsert = cs.Type == "" || strings.EqualFold(cs.Type, "RGB")
+			}
+			defaultMask := e.pageCapabilityMask(ofdgo.PageCapabilities{Insert: defaultInsert, Copy: true, Delete: true, Move: true, Resize: true})
+			for i := range capCount {
+				if cached := e.currentSession.pageCapCache[i]; cached&pageCapabilityValidBit != 0 {
+					info.PageCapabilities[i] = cached &^ pageCapabilityValidBit
+					continue
+				}
+				info.PageCapabilities[i] = defaultMask
+			}
+			targets := focusPages
+			if len(targets) == 0 {
+				targets = []int{0}
+			}
+			seen := make(map[int]bool, len(targets))
+			var pendingIndexes []int
+			for _, idx := range targets {
+				if idx < 0 || idx >= capCount || seen[idx] {
+					continue
+				}
+				seen[idx] = true
+				if e.currentSession.pageCapCache[idx]&pageCapabilityValidBit == 0 {
+					pendingIndexes = append(pendingIndexes, idx)
+				}
+			}
+			if len(pendingIndexes) > 0 {
+				if capabilities, err := e.currentEditor.PageCapabilitiesBatchContext(ctx, pendingIndexes); err == nil {
+					for i := 0; i < len(capabilities) && i < len(pendingIndexes); i++ {
+						mask := e.pageCapabilityMask(capabilities[i])
+						idx := pendingIndexes[i]
+						info.PageCapabilities[idx] = mask
+						e.currentSession.pageCapCache[idx] = mask | pageCapabilityValidBit
+					}
+				}
+			}
+		}
+	}
+	return info
+}
+
+// pageCapabilityMask 按插入、复制、删除、移动和尺寸的固定顺序编码页面能力，避免重复传输字段名
+// 入参: capability 页面能力
+// 返回: uint 能力位标记
+func (e *businessEngine) pageCapabilityMask(capability ofdgo.PageCapabilities) uint {
+	var mask uint
+	for i, enabled := range [...]bool{capability.Insert, capability.Copy, capability.Delete, capability.Move, capability.Resize} {
+		if enabled {
+			mask |= 1 << i
+		}
+	}
+	return mask
+}
+
+// restoreEditor 撤销或重做并更新预览
+// 入参: redo 是否重做
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) restoreEditor(redo bool) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	apply := e.currentEditor.Undo
+	if redo {
+		apply = e.currentEditor.Redo
+	}
+	if !apply() {
+		return e.editorSummary(), nil
+	}
+	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+}
+
+// withEditor 在需要并发保护时短持编辑器只读锁执行回调
+// 入参: fn 编辑器只读回调
+func (e *businessEngine) withEditor(fn func()) {
+	if e.editorLock != nil {
+		e.editorLock.Lock()
+		defer e.editorLock.Unlock()
+	}
+	fn()
+}
+
+// editorObjects 提供编辑画布的对象范围、文字排版及原始图片边界
+// 入参: index 页面索引, text 页面文字
+// 返回: []any 对象区域, error 错误信息
+func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, error) {
+	objects := []any{}
+	if e.currentEditor == nil || !e.currentSession.editing {
+		return objects, nil
+	}
+	ctx := e.operationContext()
+	var page *ofdgo.PageContent
+	var info map[string]ofdgo.ObjectInfo
+	var stamps []ofdgo.SignatureStampCapability
+	var revision uint64
+	var err error
+	e.withEditor(func() {
+		if !reflect.DeepEqual(e.currentEditor.Backends(), e.currentSession.Renderer.Backends()) {
+			e.currentEditor.SetRenderBackends(e.currentSession.Renderer.Backends())
+		}
+		revision = e.currentEditor.Revision()
+		page, err = e.currentEditor.PageContext(ctx, index)
+		if err != nil {
+			return
+		}
+		info, err = e.currentEditor.PageObjectInfo(index)
+		if err != nil {
+			return
+		}
+		stamps, err = e.currentEditor.PageSignatureStampCapabilities(index)
+	})
+	if err != nil {
+		return nil, err
+	}
+	type editorTemplateMembers struct {
+		id         string
+		normID     string
+		tplPage    ofdgo.Page
+		members    []ofdgo.CompositeMember
+		fontLookup func(string) string
+	}
+	var templateGroups []editorTemplateMembers
+	if len(page.Template) > 0 && e.currentSession.doc != nil && len(e.currentSession.doc.CommonData.TemplatePage) > 0 {
+		tplDefs := make(map[string]ofdgo.TemplatePage, len(e.currentSession.doc.CommonData.TemplatePage))
+		for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+			if normID := normalizeTemplateID(tpl.ID); normID != "" {
+				if _, exists := tplDefs[normID]; !exists {
+					tplDefs[normID] = tpl
+				}
+			}
+		}
+		seenTemplates := make(map[string]bool, len(page.Template))
+		for order := range 3 {
+			for _, ref := range page.Template {
+				normID := normalizeTemplateID(ref.TemplateID)
+				if normID == "" || seenTemplates[normID] {
+					continue
+				}
+				tpl, ok := tplDefs[normID]
+				if !ok || templateLayerOrder(ref, tpl) != order {
+					continue
+				}
+				seenTemplates[normID] = true
+				templateGroups = append(templateGroups, editorTemplateMembers{id: ref.TemplateID, normID: normID, tplPage: ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc}})
+			}
+		}
+	}
+	var missingTemplates []int
+	for i := range templateGroups {
+		if members, ok := e.currentSession.editorObjCache.getTemplateMembers(revision, templateGroups[i].normID); ok {
+			templateGroups[i].members = members
+		} else {
+			missingTemplates = append(missingTemplates, i)
+		}
+	}
+	if len(missingTemplates) > 0 {
+		e.withEditor(func() {
+			for _, tplIdx := range missingTemplates {
+				if err = ctx.Err(); err != nil {
+					return
+				}
+				group := &templateGroups[tplIdx]
+				if members, ok := e.currentSession.editorObjCache.getTemplateMembers(revision, group.normID); ok {
+					group.members = members
+					continue
+				}
+				members, tplErr := e.currentEditor.CompositeObjectsContext(ctx, index, ofdgo.ObjectPath{Template: group.id})
+				if tplErr != nil {
+					if ctx.Err() != nil || errors.Is(tplErr, context.Canceled) || errors.Is(tplErr, context.DeadlineExceeded) {
+						err = tplErr
+						return
+					}
+					continue
+				}
+				e.currentSession.editorObjCache.setTemplateMembers(revision, group.normID, members)
+				group.members = members
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sessionPage, _ := e.currentSession.pageContent(index)
+	if sessionPage == nil {
+		sessionPage = page
+	}
+	defer e.currentSession.Renderer.BindPageResources(sessionPage)()
+	pageBox, err := e.currentSession.pageBox(index, sessionPage)
+	if err != nil {
+		return nil, err
+	}
+	offsetX, offsetY := -pageBox.X, -pageBox.Y
+	hasOffset := offsetX != 0 || offsetY != 0
+	shift := ofdgo.TranslationMatrix(offsetX, offsetY)
+	pageBasePath := ""
+	if e.currentSession.doc != nil && index >= 0 && index < len(e.currentSession.doc.Pages.Page) {
+		pageBasePath = e.currentSession.Reader.ResPath(e.currentSession.doc.Pages.Page[index].BaseLoc)
+	}
+	pageResDigest := resFilesDigestBase(e.currentSession.Reader, pageBasePath, sessionPage.PageRes)
+	renderAnnots := e.currentSession.Renderer.RenderAnnotations()
+	if cachedSnapshot, hit := e.currentSession.editorObjCache.getPageSnapshot(index, revision, renderAnnots, pageBox, pageResDigest); hit {
+		return cachedSnapshot, nil
+	}
+	prevCache := e.currentSession.editorObjCache.get(index, pageBox, pageResDigest)
+	nextCache := &editorPageObjectCache{pageBox: pageBox, pageResDigest: pageResDigest, entries: make(map[string]editorCachedGeometry)}
+	var docResComputed bool
+	var docResDigest [32]byte
+	getDocResDigest := func() [32]byte {
+		if !docResComputed {
+			docResComputed = true
+			if cachedDigest, hit := e.currentSession.editorObjCache.getDocResDigest(revision); hit {
+				docResDigest = cachedDigest
+				return docResDigest
+			}
+			if e.currentSession.doc != nil {
+				paths := make([]string, 0, len(e.currentSession.doc.CommonData.PublicRes)+len(e.currentSession.doc.CommonData.DocumentRes))
+				paths = append(paths, e.currentSession.doc.CommonData.PublicRes...)
+				paths = append(paths, e.currentSession.doc.CommonData.DocumentRes...)
+				docResDigest = resFilesDigest(e.currentSession.Reader, paths)
+				e.currentSession.editorObjCache.setDocResDigest(revision, docResDigest)
+			}
+		}
+		return docResDigest
+	}
+	type resolvedDrawParamEntry struct {
+		param *ofdgo.DrawParam
+		ok    bool
+	}
+	drawParams := make(map[string]resolvedDrawParamEntry)
+	resolveDrawParam := func(id string) (*ofdgo.DrawParam, bool, error) {
+		if id == "" {
+			return nil, true, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if cached, exists := drawParams[id]; exists {
+			return cached.param, cached.ok, nil
+		}
+		param, ok := e.currentSession.Renderer.ResolvedDrawParam(id)
+		drawParams[id] = resolvedDrawParamEntry{param: param, ok: ok}
+		return param, ok, nil
+	}
+	computeDrawDigest := func(layerDP, objDP string, clips *ofdgo.Clips) ([32]byte, bool, bool, error) {
+		clipDPs, hasClipText := appendClipDrawParams(nil, clips)
+		if layerDP == "" && objDP == "" && len(clipDPs) == 0 {
+			return [32]byte{}, hasClipText, true, nil
+		}
+		if len(clipDPs) == 0 {
+			if cached, hit := e.currentSession.editorObjCache.getDrawDigest(revision, editorDrawDigestKey{layerDrawParam: layerDP, objDrawParam: objDP}); hit {
+				return cached.digest, hasClipText, cached.ok, nil
+			}
+		}
+		lp, lpOK, dpErr := resolveDrawParam(layerDP)
+		if dpErr != nil {
+			return [32]byte{}, false, false, dpErr
+		}
+		if !lpOK {
+			if len(clipDPs) == 0 {
+				e.currentSession.editorObjCache.setDrawDigest(revision, editorDrawDigestKey{layerDrawParam: layerDP, objDrawParam: objDP}, editorDrawDigestEntry{ok: false})
+			}
+			return [32]byte{}, hasClipText, false, nil
+		}
+		op, opOK, dpErr := resolveDrawParam(objDP)
+		if dpErr != nil {
+			return [32]byte{}, false, false, dpErr
+		}
+		if !opOK {
+			if len(clipDPs) == 0 {
+				e.currentSession.editorObjCache.setDrawDigest(revision, editorDrawDigestKey{layerDrawParam: layerDP, objDrawParam: objDP}, editorDrawDigestEntry{ok: false})
+			}
+			return [32]byte{}, hasClipText, false, nil
+		}
+		h := sha256.New()
+		_, _ = h.Write([]byte(layerDP))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(objDP))
+		_, _ = h.Write([]byte{0})
+		writeDrawParamHash(h, "L", lp)
+		writeDrawParamHash(h, "O", op)
+		for _, dp := range clipDPs {
+			cp, cpOK, clipErr := resolveDrawParam(dp)
+			if clipErr != nil {
+				return [32]byte{}, false, false, clipErr
+			}
+			if !cpOK {
+				return [32]byte{}, hasClipText, false, nil
+			}
+			_, _ = h.Write([]byte(dp))
+			_, _ = h.Write([]byte{0})
+			writeDrawParamHash(h, "C", cp)
+		}
+		var out [32]byte
+		h.Sum(out[:0])
+		if len(clipDPs) == 0 {
+			e.currentSession.editorObjCache.setDrawDigest(revision, editorDrawDigestKey{layerDrawParam: layerDP, objDrawParam: objDP}, editorDrawDigestEntry{digest: out, ok: true})
+		}
+		return out, hasClipText, true, nil
+	}
+	textBoxes := make(map[string]ofdgo.Box)
+	for _, run := range text.Runs {
+		for _, box := range run.Boxes {
+			if box.W <= 0 || box.H <= 0 {
+				continue
+			}
+			prev, exists := textBoxes[run.ID]
+			if !exists {
+				textBoxes[run.ID] = box
+				continue
+			}
+			x, y := math.Min(prev.X, box.X), math.Min(prev.Y, box.Y)
+			textBoxes[run.ID] = ofdgo.Box{X: x, Y: y, W: math.Max(prev.X+prev.W, box.X+box.W) - x, H: math.Max(prev.Y+prev.H, box.Y+box.H) - y}
+		}
+	}
+	type pendingTableSnapshot struct {
+		table  ofdgo.Table
+		frame  ofdgo.Box
+		matrix ofdgo.Matrix
+		layout ofdgo.TableLayout
+	}
+	var tableCandidates []string
+	for _, layer := range page.Content.Layer {
+		for _, object := range layer.Objects {
+			if object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.Clips == nil {
+				if id, ok := graphicObjectID(object); ok {
+					tableCandidates = append(tableCandidates, id)
+				}
+			}
+		}
+	}
+	var tableSnapshots map[string]pendingTableSnapshot
+	if len(tableCandidates) > 0 {
+		var tableSnapErr error
+		e.withEditor(func() {
+			for i, cid := range tableCandidates {
+				if i&63 == 0 {
+					if tableSnapErr = ctx.Err(); tableSnapErr != nil {
+						return
+					}
+				}
+				if table, local, matrix, layout, tableErr := e.currentEditor.TableSnapshot(index, cid); tableErr == nil {
+					if _, richErr := e.currentEditor.RichText(index, cid); richErr != nil {
+						if hasOffset {
+							matrix = shift.Multiply(matrix)
+						}
+						if tableSnapshots == nil {
+							tableSnapshots = make(map[string]pendingTableSnapshot)
+						}
+						tableSnapshots[cid] = pendingTableSnapshot{table: table, frame: local, matrix: matrix, layout: layout}
+					}
+				}
+			}
+		})
+		if tableSnapErr != nil {
+			return nil, tableSnapErr
+		}
+	}
+	type pendingEditorItem struct {
+		item   map[string]any
+		object ofdgo.GraphicObject
+		id     string
+		paint  bool
+		scale  float64
+	}
+	var pending []pendingEditorItem
+	for _, layer := range page.Content.Layer {
+		for order, object := range layer.Objects {
+			if order&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			id, ok := graphicObjectID(object)
+			if !ok {
+				continue
+			}
+			capability := info[id].Capabilities
+			var box ofdgo.Box
+			var contours []ofdgo.ObjectContour
+			objDrawParam := ""
+			var objClips *ofdgo.Clips
+			cacheable := false
+			needDocRes := false
+			tableSnap, isTable := tableSnapshots[id]
+			if !isTable {
+				switch object.Type {
+				case "PathObject":
+					objDrawParam = object.PathObject.DrawParam
+					objClips = object.PathObject.Clips
+					cacheable = true
+				case "ImageObject":
+					objDrawParam = object.ImageObject.DrawParam
+					objClips = object.ImageObject.Clips
+					cacheable = true
+				case "CompositeObject":
+					objDrawParam = object.CompositeObject.DrawParam
+					objClips = object.CompositeObject.Clips
+					cacheable = true
+					needDocRes = true
+				}
+			}
+			var drawDigest [32]byte
+			var curDocRes [32]byte
+			if cacheable {
+				var drawNeedDoc, drawOK bool
+				var dpErr error
+				drawDigest, drawNeedDoc, drawOK, dpErr = computeDrawDigest(layer.DrawParam, objDrawParam, objClips)
+				if dpErr != nil {
+					return nil, dpErr
+				}
+				if !drawOK {
+					cacheable = false
+				} else {
+					needDocRes = needDocRes || drawNeedDoc
+					if needDocRes {
+						curDocRes = getDocResDigest()
+					}
+				}
+			}
+			cachedEntry, cacheHit := editorCachedGeometry{}, false
+			if cacheable && prevCache != nil {
+				if entry, exists := prevCache.entries[id]; exists && entry.layerDrawParam == layer.DrawParam && entry.drawDigest == drawDigest && (!needDocRes || (entry.hasDocRes && entry.docResDigest == curDocRes)) && equalGraphicObjectGeometry(entry.object, object) {
+					cachedEntry, cacheHit = entry, true
+				}
+			}
+			var geomErr error
+			if isTable {
+				box = tableSnap.matrix.TransformBox(tableSnap.frame)
+			} else {
+				switch object.Type {
+				case "TextObject":
+					box = textBoxes[id]
+				default:
+					if cacheHit {
+						box, contours = cachedEntry.box, cachedEntry.contours
+					} else {
+						box, contours, geomErr = e.currentSession.Renderer.ObjectGeometryContext(ctx, object, layer.DrawParam)
+						if geomErr == nil && hasOffset {
+							if box.W > 0 && box.H > 0 {
+								box.X += offsetX
+								box.Y += offsetY
+							}
+							contours = translateContours(contours, offsetX, offsetY)
+						}
+					}
+				}
+			}
+			if geomErr != nil {
+				if ctx.Err() != nil || errors.Is(geomErr, context.Canceled) || errors.Is(geomErr, context.DeadlineExceeded) {
+					return nil, geomErr
+				}
+				continue
+			}
+			if box.W > 0 && box.H > 0 {
+				position := info[id].Position
+				item := map[string]any{"id": id, "type": object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": order, "position": position.Index, "count": position.Count, "container": position.Container, "angle": objectAngle(object),
+					"capabilities": e.editorCapabilities(capability, object.Type)}
+				scale := 1.0
+				if object.Type == "PathObject" {
+					scale = e.editorPathScale(*object.PathObject)
+				}
+				outlineCached, hasOutlineCached := "", false
+				var frameBoxCached ofdgo.Box
+				var frameMatrixCached ofdgo.Matrix
+				hasFrameCached, frameChecked := false, false
+				if object.Type == "PathObject" {
+					path := object.PathObject
+					kind, geometry := path.Shape()
+					if capability.Update && (kind == "" || kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) {
+						if frameKind, box, matrix := path.ShapeFrame(); frameKind != "" && (kind == "" || !shapeMatrixUpright(matrix)) {
+							if hasOffset {
+								matrix = shift.Multiply(matrix)
+							}
+							item["oriented"] = map[string]any{"kind": string(frameKind), "box": e.editorBox(box), "matrix": e.editorMatrix(matrix)}
+							kind = ""
+						}
+					}
+					if kind != "" && capability.Update {
+						if hasOffset {
+							geometry.X += offsetX
+							geometry.Y += offsetY
+						}
+						item["shape"] = string(kind)
+						item["geometry"] = map[string]any{"x": geometry.X, "y": geometry.Y, "width": geometry.W, "height": geometry.H}
+					} else if item["oriented"] == nil {
+						if cacheHit && cachedEntry.hasOutline {
+							item["outline"] = cachedEntry.outline
+							outlineCached, hasOutlineCached = cachedEntry.outline, true
+						} else if outline, err := e.currentSession.Renderer.PathOutline(*path); err == nil {
+							if hasOffset {
+								outline = translateSVGPath(outline, offsetX, offsetY)
+							}
+							item["outline"] = outline
+							outlineCached, hasOutlineCached = outline, true
+						}
+						if cacheHit && cachedEntry.frameCached {
+							frameBoxCached, frameMatrixCached, hasFrameCached, frameChecked = cachedEntry.frameBox, cachedEntry.frameMatrix, cachedEntry.hasFrame, true
+						} else if boundary, bErr := ofdgo.ParseBox(path.Boundary); bErr == nil {
+							matrix := ofdgo.TranslationMatrix(boundary.X, boundary.Y).Multiply(ofdgo.NewMatrix(path.CTM))
+							if hasOffset {
+								matrix = shift.Multiply(matrix)
+							}
+							if localBox, ok := pathContourFrame(matrix, contours); ok {
+								frameBoxCached, frameMatrixCached, hasFrameCached = localBox, matrix, true
+							}
+							frameChecked = true
+						}
+						if hasFrameCached {
+							item["frame"] = map[string]any{"box": e.editorBox(frameBoxCached), "matrix": e.editorMatrix(frameMatrixCached)}
+						}
+					}
+				}
+				if cacheable {
+					nextCache.entries[id] = editorCachedGeometry{object: object, layerDrawParam: layer.DrawParam, drawDigest: drawDigest, hasDocRes: needDocRes, docResDigest: curDocRes, box: box, contours: contours, outline: outlineCached, hasOutline: hasOutlineCached, frameBox: frameBoxCached, frameMatrix: frameMatrixCached, hasFrame: hasFrameCached, frameCached: frameChecked}
+				}
+				if !isTable && (object.Type == "PathObject" || object.Type == "ImageObject" || object.Type == "CompositeObject") {
+					paths := make([]any, len(contours))
+					for i, contour := range contours {
+						paths[i] = map[string]any{"path": contour.Path, "evenOdd": contour.EvenOdd}
+					}
+					item["contours"] = paths
+				}
+				if object.Type == "ImageObject" && capability.Update {
+					full, err := object.ImageObject.ImageBounds()
+					if err != nil {
+						return nil, err
+					}
+					if hasOffset {
+						full.X += offsetX
+						full.Y += offsetY
+					}
+					item["imageBounds"] = e.editorBox(full)
+				}
+				if object.Type == "ImageObject" {
+					item["imageResource"] = object.ImageObject.ResourceID
+				}
+				if object.Type == "TextObject" {
+					item["bounds"] = e.editorBox(box)
+					value, layout := object.TextObject.TextLayout()
+					item["text"], item["font"], item["fontName"], item["size"] = value, object.TextObject.Font, e.pageFontName(index, object.TextObject.Font), object.TextObject.Size
+					item["wrap"], item["align"], item["paragraphHeight"] = layout.Wrap, layout.Align, layout.LineHeight
+					item["letterSpacing"] = layout.LetterSpacing
+					item["leftIndent"], item["rightIndent"], item["firstLineIndent"] = layout.LeftIndent, layout.RightIndent, layout.FirstLineIndent
+					if capability.Reflow {
+						frame, err := object.TextObject.TextFrame()
+						if err != nil {
+							return nil, err
+						}
+						boundary, _ := ofdgo.ParseBox(object.TextObject.Boundary)
+						matrix := ofdgo.TranslationMatrix(boundary.X+offsetX, boundary.Y+offsetY).Multiply(ofdgo.NewMatrix(object.TextObject.CTM))
+						inverse, _ := matrix.Invert()
+						local := inverse.TransformBox(box)
+						width := math.Max(object.TextObject.Size, local.X+local.W)
+						if capability.LayoutKnown {
+							item["paragraphWidth"] = frame.W
+							width = frame.W
+						}
+						frame = ofdgo.Box{W: width, H: math.Max(object.TextObject.Size, local.Y+local.H)}
+						item["textFrame"] = map[string]any{"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(matrix)}
+						if capability.LayoutKnown {
+							bounds := matrix.TransformBox(frame)
+							item["x"], item["y"], item["width"], item["height"] = bounds.X, bounds.Y, bounds.W, bounds.H
+						}
+					}
+					if codes := object.TextObject.TextCode; len(codes) > 1 {
+						first, _ := strconv.ParseFloat(codes[0].Y, 64)
+						second, _ := strconv.ParseFloat(codes[1].Y, 64)
+						item["lineHeight"] = second - first
+					}
+				}
+				pending = append(pending, pendingEditorItem{item: item, object: object, id: id, paint: capability.Paint, scale: scale})
+				objects = append(objects, item)
+			}
+		}
+	}
+	if len(nextCache.entries) > 0 {
+		e.currentSession.editorObjCache.set(index, nextCache)
+	} else {
+		e.currentSession.editorObjCache.delete(index)
+	}
+	type pendingTemplateItem struct {
+		item       map[string]any
+		member     ofdgo.CompositeMember
+		templateID string
+		fontLookup func(string) string
+	}
+	var pendingTemplates []pendingTemplateItem
+	for i := range templateGroups {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		group := &templateGroups[i]
+		if len(group.members) == 0 {
+			continue
+		}
+		group.fontLookup = e.templateFontLookup(ctx, revision, group.id, group.tplPage)
+		key := "template:" + url.QueryEscape(group.id)
+		for memberIdx, member := range group.members {
+			item, buildErr := e.buildCompositeMemberBase(index, key, memberIdx, member, offsetX, offsetY, hasOffset, shift, group.id, group.id, group.fontLookup)
+			if buildErr != nil {
+				return nil, buildErr
+			}
+			if item != nil {
+				pendingTemplates = append(pendingTemplates, pendingTemplateItem{item: item, member: member, templateID: group.id, fontLookup: group.fontLookup})
+				objects = append(objects, item)
+			}
+		}
+	}
+	if len(pending) > 0 || len(pendingTemplates) > 0 {
+		var appearErr error
+		e.withEditor(func() {
+			for i, entry := range pending {
+				if i&63 == 0 {
+					if appearErr = ctx.Err(); appearErr != nil {
+						return
+					}
+				}
+				e.editorAppearance(entry.item, entry.object, entry.paint, entry.scale)
+				if entry.object.Type == "CompositeObject" {
+					if tableSnap, isTable := tableSnapshots[entry.id]; isTable {
+						e.editorTable(entry.item, entry.object, tableSnap.table, index, tableSnap.frame, tableSnap.matrix, tableSnap.layout)
+					} else if value, richErr := e.currentEditor.RichText(index, entry.id); richErr == nil {
+						if local, matrix, frameErr := e.currentEditor.RichTextFrame(index, entry.id); frameErr == nil {
+							if hasOffset {
+								matrix = shift.Multiply(matrix)
+							}
+							e.editorRichText(entry.item, entry.object, value, index, local, matrix)
+						}
+					}
+				}
+			}
+			for i, entry := range pendingTemplates {
+				if i&63 == 0 {
+					if appearErr = ctx.Err(); appearErr != nil {
+						return
+					}
+				}
+				e.editorAppearance(entry.item, entry.member.Object, entry.member.Capabilities.Paint, entry.member.StrokeScale)
+				if entry.member.Object.Type == "CompositeObject" && entry.member.Object.CompositeObject != nil {
+					if value, frame, matrix, richErr := e.currentEditor.CompositeRichText(index, entry.member); richErr == nil {
+						if hasOffset {
+							matrix = shift.Multiply(matrix)
+						}
+						e.editorRichText(entry.item, entry.member.Object, value, index, frame, matrix)
+					}
+				}
+			}
+		})
+		if appearErr != nil {
+			return nil, appearErr
+		}
+	}
+	for _, entry := range pendingTemplates {
+		if entry.item["richText"] != nil {
+			if fontID, ok := entry.item["font"].(string); ok {
+				entry.item["fontName"] = e.resolveFontName(index, entry.templateID, fontID, entry.fontLookup)
+			}
+		}
+	}
+	annotations, err := e.currentSession.Reader.PageAnnotationsContext(ctx, page.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, annotation := range annotations {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if annotation.Visible != nil && !*annotation.Visible {
+			continue
+		}
+		var appearanceObjects []ofdgo.GraphicObject
+		var appearanceBoundary string
+		if annotation.Appearance != nil {
+			appearanceObjects = annotation.Appearance.Objects
+			appearanceBoundary = annotation.Appearance.Boundary
+		}
+		box, contours, err := e.currentSession.Renderer.AnnotationGeometryContext(ctx, annotation)
+		if err != nil && (ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return nil, err
+		}
+		hasVisibleAppearance := annotationHasVisibleAppearance(appearanceObjects)
+		capabilities := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": hasVisibleAppearance}
+		if err != nil {
+			capabilities["transform"], capabilities["arrange"], capabilities["children"] = false, false, false
+			capabilities["reason"], capabilities["reasonCode"] = err.Error(), "invalidObject"
+		}
+		if box.W <= 0 || box.H <= 0 {
+			box, _ = ofdgo.ParseBox(appearanceBoundary)
+		}
+		if hasOffset {
+			if box.W > 0 && box.H > 0 {
+				box.X += offsetX
+				box.Y += offsetY
+			}
+			contours = translateContours(contours, offsetX, offsetY)
+		}
+		paths := make([]any, len(contours))
+		for i, contour := range contours {
+			paths[i] = map[string]any{"path": contour.Path, "evenOdd": contour.EvenOdd}
+		}
+		alpha, mixed := 255, false
+		for i, object := range appearanceObjects {
+			value := graphicObjectAlpha(object)
+			current := 255
+			if value != nil {
+				current = *value
+			}
+			if i == 0 {
+				alpha = current
+			} else if current != alpha {
+				mixed = true
+			}
+		}
+		annotAngle := 0.0
+		if len(appearanceObjects) > 0 {
+			annotAngle = objectAngle(appearanceObjects[0])
+			for _, obj := range appearanceObjects[1:] {
+				if math.Abs(objectAngle(obj)-annotAngle) > 0.05 {
+					annotAngle = 0
+					break
+				}
+			}
+		}
+		item := map[string]any{"id": "annotation:" + annotation.ID, "type": "Annotation", "annotationType": annotation.Type,
+			"x": box.X, "y": box.Y, "width": box.W, "height": box.H, "angle": annotAngle, "remark": annotation.Remark, "creator": annotation.Creator,
+			"alpha": alpha, "alphaMixed": mixed, "capabilities": capabilities}
+		if len(appearanceObjects) == 0 && strings.TrimSpace(annotation.Remark) != "" {
+			item["note"] = true
+		} else {
+			item["contours"] = paths
+			if !hasVisibleAppearance {
+				item["passive"] = true
+			}
+		}
+		objects = append(objects, item)
+	}
+	for _, item := range stamps {
+		box := item.Stamp.Bounds()
+		if item.Stamp.ID == "" || item.Stamp.SignatureID == "" || box.W <= 0 || box.H <= 0 {
+			continue
+		}
+		if hasOffset {
+			box.X += offsetX
+			box.Y += offsetY
+		}
+		objects = append(objects, map[string]any{"id": item.Stamp.ObjectID(), "type": "Signature", "x": box.X, "y": box.Y, "width": box.W, "height": box.H,
+			"capabilities": e.editorCapabilities(item.Capabilities, "Signature")})
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	e.currentSession.editorObjCache.setPageSnapshot(index, revision, renderAnnots, pageBox, pageResDigest, objects)
+	return objects, nil
+}
+
+// editorObjectsLite 基于PageHitObjectsContext零深拷贝构建编辑画布轻量拾取热区，不计算轮廓或全页能力
+// 入参: index 零基页面索引
+// 返回: []any 轻量对象列表, error 提取或取消错误
+func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
+	objects := []any{}
+	if e.currentEditor == nil || e.currentSession == nil || !e.currentSession.editing {
+		return objects, nil
+	}
+	ctx := e.operationContext()
+	if err := e.ensureEditorPreviewPage(ctx, index); err != nil {
+		return nil, err
+	}
+	var hits []ofdgo.PageHitObject
+	var stamps []ofdgo.SignatureStampCapability
+	var err error
+	hasSig := e.currentSession.hasSignatureCandidates()
+	e.withEditor(func() {
+		hits, err = e.currentEditor.PageHitObjectsContext(ctx, index)
+		if err != nil {
+			return
+		}
+		if hasSig {
+			stamps, err = e.currentEditor.PageSignatureStampCapabilities(index)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	sessionPage, pageErr := e.currentSession.pageContent(index)
+	if pageErr != nil {
+		return nil, pageErr
+	}
+	pageBox, err := e.currentSession.pageBox(index, sessionPage)
+	if err != nil {
+		return nil, err
+	}
+	offsetX, offsetY := -pageBox.X, -pageBox.Y
+	objects = make([]any, 0, len(hits)+len(stamps))
+	for i, hit := range hits {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if !hit.Visible || hit.ID == "" || hit.Boundary.W <= 0 || hit.Boundary.H <= 0 {
+			continue
+		}
+		x := hit.Boundary.X + offsetX
+		y := hit.Boundary.Y + offsetY
+		w := hit.Boundary.W
+		h := hit.Boundary.H
+		item := map[string]any{
+			"id":           hit.ID,
+			"type":         hit.Type,
+			"x":            x,
+			"y":            y,
+			"width":        w,
+			"height":       h,
+			"box":          map[string]any{"x": x, "y": y, "width": w, "height": h},
+			"layer":        hit.Layer,
+			"order":        hit.Order,
+			"angle":        hitObjectAngle(hit),
+			"alpha":        hit.Alpha,
+			"canEdit":      true,
+			"canResize":    true,
+			"canRotate":    true,
+			"canDelete":    true,
+			"capabilities": liteObjectCapabilities(hit.Type),
+			"lite":         true,
+		}
+		if hit.Type == "TextObject" {
+			item["text"] = hit.Text
+			item["font"] = hit.Font
+			item["size"] = hit.Size
+		} else if hit.Type == "ImageObject" && hit.ResourceID != "" {
+			item["imageResource"] = hit.ResourceID
+		}
+		objects = append(objects, item)
+	}
+	if sessionPage != nil && sessionPage.ID != "" {
+		annotations, annotErr := e.currentSession.Reader.PageAnnotationsContext(ctx, sessionPage.ID)
+		if annotErr != nil {
+			return nil, annotErr
+		}
+		for _, annotation := range annotations {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if annotation.Visible != nil && !*annotation.Visible {
+				continue
+			}
+			var box ofdgo.Box
+			hasAppearance := false
+			if annotation.Appearance != nil {
+				box, _ = ofdgo.ParseBox(annotation.Appearance.Boundary)
+				hasAppearance = len(annotation.Appearance.Objects) > 0
+			}
+			x, y := box.X, box.Y
+			if box.W > 0 && box.H > 0 {
+				x += offsetX
+				y += offsetY
+			}
+			annotCaps := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": hasAppearance}
+			item := map[string]any{
+				"id":             "annotation:" + annotation.ID,
+				"type":           "Annotation",
+				"annotationType": annotation.Type,
+				"x":              x,
+				"y":              y,
+				"width":          box.W,
+				"height":         box.H,
+				"box":            map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+				"angle":          0.0,
+				"remark":         annotation.Remark,
+				"creator":        annotation.Creator,
+				"canEdit":        true,
+				"canResize":      true,
+				"canRotate":      true,
+				"canDelete":      true,
+				"capabilities":   annotCaps,
+				"lite":           true,
+			}
+			if !hasAppearance && strings.TrimSpace(annotation.Remark) != "" {
+				item["note"] = true
+			}
+			objects = append(objects, item)
+		}
+	}
+	for _, stamp := range stamps {
+		box := stamp.Stamp.Bounds()
+		if stamp.Stamp.ID == "" || stamp.Stamp.SignatureID == "" || box.W <= 0 || box.H <= 0 {
+			continue
+		}
+		x := box.X + offsetX
+		y := box.Y + offsetY
+		objects = append(objects, map[string]any{
+			"id":           stamp.Stamp.ObjectID(),
+			"type":         "Signature",
+			"x":            x,
+			"y":            y,
+			"width":        box.W,
+			"height":       box.H,
+			"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+			"canEdit":      stamp.Capabilities.Update,
+			"canResize":    stamp.Capabilities.Transform,
+			"canRotate":    stamp.Capabilities.Transform,
+			"canDelete":    stamp.Capabilities.Delete,
+			"capabilities": e.editorCapabilities(stamp.Capabilities, "Signature"),
+			"lite":         true,
+		})
+	}
+	return objects, nil
+}
+
+// pageObjects 按需提取单页编辑对象列表，默认返回轻量拾取热区，lite=false时回退完整精算
+// 入参: args 页面索引与可选lite布尔开关
+// 返回: any 页面对象集合, error 提取或取消错误
+func (e *businessEngine) pageObjects(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) == 0 || args[0].Type() != platformTypeNumber {
+		return nil, fmt.Errorf("missing page index")
+	}
+	index := args[0].Int()
+	lite := true
+	if len(args) > 1 && args[1].Type() == platformTypeBoolean {
+		lite = args[1].Bool()
+	}
+	ctx := e.operationContext()
+	if err := e.ensureEditorPreviewPage(ctx, index); err != nil {
+		return nil, err
+	}
+	if lite {
+		objects, err := e.editorObjectsLite(index)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"index": index, "lite": true, "objects": objects}, nil
+	}
+	text, err := e.currentSession.pageText(index)
+	if err != nil {
+		return nil, err
+	}
+	objects, err := e.editorObjects(index, text)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, len(objects))
+	for i, raw := range objects {
+		if m, ok := raw.(map[string]any); ok {
+			copied := make(map[string]any, len(m)+1)
+			for k, v := range m {
+				copied[k] = v
+			}
+			copied["lite"] = false
+			out[i] = copied
+		} else {
+			out[i] = raw
+		}
+	}
+	return map[string]any{"index": index, "lite": false, "objects": out}, nil
+}
+
+// parseTargetObjectIDs 从单字符串或字符串数组参数中提取去重保序的目标对象标识列表
+// 入参: value 平台参数值
+// 返回: []string 目标对象标识列表
+func (e *businessEngine) parseTargetObjectIDs(value platformValue) []string {
+	if isNilValue(value) {
+		return nil
+	}
+	var raw []string
+	if value.Type() == platformTypeString {
+		if id := value.String(); id != "" {
+			raw = []string{id}
+		}
+	} else {
+		raw = e.stringsFromJS(value)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	ids := make([]string, 0, len(raw))
+	for _, id := range raw {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// objectDetail 仅对指定的1至N个对象按需执行单对象精算，返回完整编辑能力、轮廓、样式与外观
+// 入参: args 页面索引与目标对象ID或ID数组
+// 返回: any 完整对象详情列表, error 提取或取消错误
+func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) < 2 || args[0].Type() != platformTypeNumber {
+		return nil, fmt.Errorf("missing object detail arguments")
+	}
+	ctx := e.operationContext()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	index := args[0].Int()
+	ids := e.parseTargetObjectIDs(args[1])
+	if len(ids) == 0 {
+		return map[string]any{"index": index, "objects": []any{}}, nil
+	}
+	if err := e.ensureEditorPreviewPage(ctx, index); err != nil {
+		return nil, err
+	}
+	var page *ofdgo.PageContent
+	var revision uint64
+	var pageErr error
+	e.withEditor(func() {
+		if !reflect.DeepEqual(e.currentEditor.Backends(), e.currentSession.Renderer.Backends()) {
+			e.currentEditor.SetRenderBackends(e.currentSession.Renderer.Backends())
+		}
+		revision = e.currentEditor.Revision()
+		page, pageErr = e.currentEditor.PageContext(ctx, index)
+	})
+	if pageErr != nil {
+		return nil, pageErr
+	}
+	sessionPage, _ := e.currentSession.pageContent(index)
+	if sessionPage == nil {
+		sessionPage = page
+	}
+	defer e.currentSession.Renderer.BindPageResources(sessionPage)()
+	pageBox, err := e.currentSession.pageBox(index, sessionPage)
+	if err != nil {
+		return nil, err
+	}
+	offsetX, offsetY := -pageBox.X, -pageBox.Y
+	hasOffset := offsetX != 0 || offsetY != 0
+	shift := ofdgo.TranslationMatrix(offsetX, offsetY)
+	type locatedPageObj struct {
+		layer  ofdgo.Layer
+		order  int
+		object ofdgo.GraphicObject
+	}
+	var targetPlain map[string]locatedPageObj
+	needPlain := false
+	needAnnot := false
+	needTemplate := false
+	needSignature := false
+	for _, id := range ids {
+		switch {
+		case strings.HasPrefix(id, "annotation:"):
+			needAnnot = true
+		case strings.HasPrefix(id, "template:"):
+			needTemplate = true
+		case strings.HasPrefix(id, "signature:"):
+			needSignature = true
+		default:
+			needPlain = true
+		}
+	}
+	if needPlain {
+		want := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			if !strings.HasPrefix(id, "annotation:") && !strings.HasPrefix(id, "template:") && !strings.HasPrefix(id, "signature:") {
+				want[id] = true
+			}
+		}
+		targetPlain = make(map[string]locatedPageObj, len(want))
+		for _, layer := range page.Content.Layer {
+			for order, object := range layer.Objects {
+				if id, ok := graphicObjectID(object); ok && want[id] {
+					targetPlain[id] = locatedPageObj{layer: layer, order: order, object: object}
+				}
+			}
+		}
+	}
+	var textBoxes map[string]ofdgo.Box
+	loadTextBoxes := func() error {
+		if textBoxes != nil {
+			return nil
+		}
+		text, err := e.currentSession.pageText(index)
+		if err != nil {
+			return err
+		}
+		textBoxes = make(map[string]ofdgo.Box)
+		for _, run := range text.Runs {
+			for _, box := range run.Boxes {
+				if box.W <= 0 || box.H <= 0 {
+					continue
+				}
+				prev, exists := textBoxes[run.ID]
+				if !exists {
+					textBoxes[run.ID] = box
+					continue
+				}
+				x, y := math.Min(prev.X, box.X), math.Min(prev.Y, box.Y)
+				textBoxes[run.ID] = ofdgo.Box{X: x, Y: y, W: math.Max(prev.X+prev.W, box.X+box.W) - x, H: math.Max(prev.Y+prev.H, box.Y+box.H) - y}
+			}
+		}
+		return nil
+	}
+	var annotsByID map[string]ofdgo.Annotation
+	if needAnnot {
+		annots, err := e.currentSession.Reader.PageAnnotationsContext(ctx, page.ID)
+		if err != nil {
+			return nil, err
+		}
+		annotsByID = make(map[string]ofdgo.Annotation, len(annots))
+		for _, a := range annots {
+			annotsByID[a.ID] = a
+		}
+	}
+	var stampsByID map[string]ofdgo.SignatureStampCapability
+	if needSignature {
+		var stamps []ofdgo.SignatureStampCapability
+		var stampErr error
+		e.withEditor(func() {
+			stamps, stampErr = e.currentEditor.PageSignatureStampCapabilities(index)
+		})
+		if stampErr != nil {
+			return nil, stampErr
+		}
+		stampsByID = make(map[string]ofdgo.SignatureStampCapability, len(stamps))
+		for _, st := range stamps {
+			if st.Stamp.ID != "" && st.Stamp.SignatureID != "" {
+				stampsByID[st.Stamp.ObjectID()] = st
+			}
+		}
+	}
+	var tplDefs map[string]ofdgo.TemplatePage
+	if needTemplate && e.currentSession.doc != nil {
+		tplDefs = make(map[string]ofdgo.TemplatePage, len(e.currentSession.doc.CommonData.TemplatePage))
+		for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+			if normID := normalizeTemplateID(tpl.ID); normID != "" {
+				if _, exists := tplDefs[normID]; !exists {
+					tplDefs[normID] = tpl
+				}
+			}
+		}
+	}
+	details := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(id, "annotation:") {
+			annotID := strings.TrimPrefix(id, "annotation:")
+			annotation, ok := annotsByID[annotID]
+			if !ok || (annotation.Visible != nil && !*annotation.Visible) {
+				continue
+			}
+			var appearanceObjects []ofdgo.GraphicObject
+			var appearanceBoundary string
+			if annotation.Appearance != nil {
+				appearanceObjects = annotation.Appearance.Objects
+				appearanceBoundary = annotation.Appearance.Boundary
+			}
+			box, contours, geomErr := e.currentSession.Renderer.AnnotationGeometryContext(ctx, annotation)
+			if geomErr != nil && (ctx.Err() != nil || errors.Is(geomErr, context.Canceled) || errors.Is(geomErr, context.DeadlineExceeded)) {
+				return nil, geomErr
+			}
+			hasVisibleAppearance := annotationHasVisibleAppearance(appearanceObjects)
+			capabilities := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": hasVisibleAppearance}
+			if geomErr != nil {
+				capabilities["transform"], capabilities["arrange"], capabilities["children"] = false, false, false
+				capabilities["reason"], capabilities["reasonCode"] = geomErr.Error(), "invalidObject"
+			}
+			if box.W <= 0 || box.H <= 0 {
+				box, _ = ofdgo.ParseBox(appearanceBoundary)
+			}
+			if hasOffset {
+				if box.W > 0 && box.H > 0 {
+					box.X += offsetX
+					box.Y += offsetY
+				}
+				contours = translateContours(contours, offsetX, offsetY)
+			}
+			paths := make([]any, len(contours))
+			for i, contour := range contours {
+				paths[i] = map[string]any{"path": contour.Path, "evenOdd": contour.EvenOdd}
+			}
+			alpha, mixed := 255, false
+			for i, obj := range appearanceObjects {
+				value := graphicObjectAlpha(obj)
+				current := 255
+				if value != nil {
+					current = *value
+				}
+				if i == 0 {
+					alpha = current
+				} else if current != alpha {
+					mixed = true
+				}
+			}
+			annotAngle := 0.0
+			if len(appearanceObjects) > 0 {
+				annotAngle = objectAngle(appearanceObjects[0])
+				for _, obj := range appearanceObjects[1:] {
+					if math.Abs(objectAngle(obj)-annotAngle) > 0.05 {
+						annotAngle = 0
+						break
+					}
+				}
+			}
+			item := map[string]any{
+				"id":             id,
+				"type":           "Annotation",
+				"annotationType": annotation.Type,
+				"x":              box.X,
+				"y":              box.Y,
+				"width":          box.W,
+				"height":         box.H,
+				"angle":          annotAngle,
+				"remark":         annotation.Remark,
+				"creator":        annotation.Creator,
+				"alpha":          alpha,
+				"alphaMixed":     mixed,
+				"capabilities":   capabilities,
+				"lite":           false,
+			}
+			if len(appearanceObjects) == 0 && strings.TrimSpace(annotation.Remark) != "" {
+				item["note"] = true
+			} else {
+				item["contours"] = paths
+				if !hasVisibleAppearance {
+					item["passive"] = true
+				}
+			}
+			details = append(details, item)
+			continue
+		}
+		if strings.HasPrefix(id, "signature:") {
+			st, ok := stampsByID[id]
+			if !ok {
+				continue
+			}
+			box := st.Stamp.Bounds()
+			if box.W <= 0 || box.H <= 0 {
+				continue
+			}
+			if hasOffset {
+				box.X += offsetX
+				box.Y += offsetY
+			}
+			details = append(details, map[string]any{
+				"id":           id,
+				"type":         "Signature",
+				"x":            box.X,
+				"y":            box.Y,
+				"width":        box.W,
+				"height":       box.H,
+				"capabilities": e.editorCapabilities(st.Capabilities, "Signature"),
+				"lite":         false,
+			})
+			continue
+		}
+		if strings.HasPrefix(id, "template:") {
+			rest := strings.TrimPrefix(id, "template:")
+			rawTpl, memberPart, found := strings.Cut(rest, "/")
+			if !found {
+				continue
+			}
+			tplID, unescErr := url.QueryUnescape(rawTpl)
+			if unescErr != nil {
+				continue
+			}
+			memberIdx, idxErr := strconv.Atoi(memberPart)
+			if idxErr != nil || memberIdx < 0 {
+				continue
+			}
+			normID := normalizeTemplateID(tplID)
+			tpl, hasTpl := tplDefs[normID]
+			if !hasTpl {
+				continue
+			}
+			var members []ofdgo.CompositeMember
+			var memErr error
+			if cached, ok := e.currentSession.editorObjCache.getTemplateMembers(revision, normID); ok {
+				members = cached
+			} else {
+				e.withEditor(func() {
+					members, memErr = e.currentEditor.CompositeObjectsContext(ctx, index, ofdgo.ObjectPath{Template: tplID})
+					if memErr == nil {
+						e.currentSession.editorObjCache.setTemplateMembers(revision, normID, members)
+					}
+				})
+				if memErr != nil {
+					if ctx.Err() != nil || errors.Is(memErr, context.Canceled) || errors.Is(memErr, context.DeadlineExceeded) {
+						return nil, memErr
+					}
+					continue
+				}
+			}
+			if memberIdx >= len(members) {
+				continue
+			}
+			member := members[memberIdx]
+			fontLookup := e.templateFontLookup(ctx, revision, tplID, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+			item, buildErr := e.buildCompositeMemberBase(index, "template:"+rawTpl, memberIdx, member, offsetX, offsetY, hasOffset, shift, tplID, tplID, fontLookup)
+			if buildErr != nil {
+				return nil, buildErr
+			}
+			if item == nil {
+				continue
+			}
+			e.withEditor(func() {
+				e.editorAppearance(item, member.Object, member.Capabilities.Paint, member.StrokeScale)
+				if member.Object.Type == "CompositeObject" && member.Object.CompositeObject != nil {
+					if value, frame, matrix, richErr := e.currentEditor.CompositeRichText(index, member); richErr == nil {
+						if hasOffset {
+							matrix = shift.Multiply(matrix)
+						}
+						e.editorRichText(item, member.Object, value, index, frame, matrix)
+					}
+				}
+			})
+			if item["richText"] != nil {
+				if fontID, ok := item["font"].(string); ok {
+					item["fontName"] = e.resolveFontName(index, tplID, fontID, fontLookup)
+				}
+			}
+			item["lite"] = false
+			details = append(details, item)
+			continue
+		}
+		loc, ok := targetPlain[id]
+		if !ok {
+			continue
+		}
+		var objInfo ofdgo.ObjectInfo
+		var infoErr error
+		var isTable bool
+		var tableVal ofdgo.Table
+		var tableFrame ofdgo.Box
+		var tableMatrix ofdgo.Matrix
+		var tableLayout ofdgo.TableLayout
+		e.withEditor(func() {
+			objInfo, infoErr = e.currentEditor.ObjectInfoContext(ctx, index, id)
+			if infoErr != nil {
+				return
+			}
+			if loc.object.Type == "CompositeObject" && loc.object.CompositeObject != nil && loc.object.CompositeObject.Clips == nil {
+				if t, local, mat, lay, tErr := e.currentEditor.TableSnapshot(index, id); tErr == nil {
+					if _, richErr := e.currentEditor.RichText(index, id); richErr != nil {
+						if hasOffset {
+							mat = shift.Multiply(mat)
+						}
+						isTable, tableVal, tableFrame, tableMatrix, tableLayout = true, t, local, mat, lay
+					}
+				}
+			}
+		})
+		if infoErr != nil {
+			if ctx.Err() != nil || errors.Is(infoErr, context.Canceled) || errors.Is(infoErr, context.DeadlineExceeded) {
+				return nil, infoErr
+			}
+			continue
+		}
+		capability := objInfo.Capabilities
+		position := objInfo.Position
+		object := loc.object
+		var box ofdgo.Box
+		var contours []ofdgo.ObjectContour
+		var geomErr error
+		if isTable {
+			box = tableMatrix.TransformBox(tableFrame)
+		} else if object.Type == "TextObject" {
+			if err := loadTextBoxes(); err != nil {
+				return nil, err
+			}
+			box = textBoxes[id]
+		} else {
+			box, contours, geomErr = e.currentSession.Renderer.ObjectGeometryContext(ctx, object, loc.layer.DrawParam)
+			if geomErr == nil && hasOffset {
+				if box.W > 0 && box.H > 0 {
+					box.X += offsetX
+					box.Y += offsetY
+				}
+				contours = translateContours(contours, offsetX, offsetY)
+			}
+		}
+		if geomErr != nil {
+			if ctx.Err() != nil || errors.Is(geomErr, context.Canceled) || errors.Is(geomErr, context.DeadlineExceeded) {
+				return nil, geomErr
+			}
+			continue
+		}
+		if box.W <= 0 || box.H <= 0 {
+			continue
+		}
+		item := map[string]any{
+			"id":           id,
+			"type":         object.Type,
+			"x":            box.X,
+			"y":            box.Y,
+			"width":        box.W,
+			"height":       box.H,
+			"order":        loc.order,
+			"position":     position.Index,
+			"count":        position.Count,
+			"container":    position.Container,
+			"angle":        objectAngle(object),
+			"capabilities": e.editorCapabilities(capability, object.Type),
+			"lite":         false,
+		}
+		scale := 1.0
+		if object.Type == "PathObject" {
+			scale = e.editorPathScale(*object.PathObject)
+			path := object.PathObject
+			kind, geometry := path.Shape()
+			if capability.Update && (kind == "" || kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) {
+				if frameKind, fBox, matrix := path.ShapeFrame(); frameKind != "" && (kind == "" || !shapeMatrixUpright(matrix)) {
+					if hasOffset {
+						matrix = shift.Multiply(matrix)
+					}
+					item["oriented"] = map[string]any{"kind": string(frameKind), "box": e.editorBox(fBox), "matrix": e.editorMatrix(matrix)}
+					kind = ""
+				}
+			}
+			if kind != "" && capability.Update {
+				if hasOffset {
+					geometry.X += offsetX
+					geometry.Y += offsetY
+				}
+				item["shape"] = string(kind)
+				item["geometry"] = map[string]any{"x": geometry.X, "y": geometry.Y, "width": geometry.W, "height": geometry.H}
+			} else if item["oriented"] == nil {
+				if outline, outErr := e.currentSession.Renderer.PathOutline(*path); outErr == nil {
+					if hasOffset {
+						outline = translateSVGPath(outline, offsetX, offsetY)
+					}
+					item["outline"] = outline
+				}
+				if boundary, bErr := ofdgo.ParseBox(path.Boundary); bErr == nil {
+					matrix := ofdgo.TranslationMatrix(boundary.X, boundary.Y).Multiply(ofdgo.NewMatrix(path.CTM))
+					if hasOffset {
+						matrix = shift.Multiply(matrix)
+					}
+					if localBox, ok := pathContourFrame(matrix, contours); ok {
+						item["frame"] = map[string]any{"box": e.editorBox(localBox), "matrix": e.editorMatrix(matrix)}
+					}
+				}
+			}
+		}
+		if !isTable && (object.Type == "PathObject" || object.Type == "ImageObject" || object.Type == "CompositeObject") {
+			paths := make([]any, len(contours))
+			for i, contour := range contours {
+				paths[i] = map[string]any{"path": contour.Path, "evenOdd": contour.EvenOdd}
+			}
+			item["contours"] = paths
+		}
+		if object.Type == "ImageObject" && capability.Update {
+			full, imgErr := object.ImageObject.ImageBounds()
+			if imgErr != nil {
+				return nil, imgErr
+			}
+			if hasOffset {
+				full.X += offsetX
+				full.Y += offsetY
+			}
+			item["imageBounds"] = e.editorBox(full)
+		}
+		if object.Type == "ImageObject" {
+			item["imageResource"] = object.ImageObject.ResourceID
+		}
+		if object.Type == "TextObject" {
+			item["bounds"] = e.editorBox(box)
+			value, layout := object.TextObject.TextLayout()
+			item["text"], item["font"], item["fontName"], item["size"] = value, object.TextObject.Font, e.pageFontName(index, object.TextObject.Font), object.TextObject.Size
+			item["wrap"], item["align"], item["paragraphHeight"] = layout.Wrap, layout.Align, layout.LineHeight
+			item["letterSpacing"] = layout.LetterSpacing
+			item["leftIndent"], item["rightIndent"], item["firstLineIndent"] = layout.LeftIndent, layout.RightIndent, layout.FirstLineIndent
+			if capability.Reflow {
+				frame, frameErr := object.TextObject.TextFrame()
+				if frameErr != nil {
+					return nil, frameErr
+				}
+				boundary, _ := ofdgo.ParseBox(object.TextObject.Boundary)
+				matrix := ofdgo.TranslationMatrix(boundary.X+offsetX, boundary.Y+offsetY).Multiply(ofdgo.NewMatrix(object.TextObject.CTM))
+				inverse, _ := matrix.Invert()
+				local := inverse.TransformBox(box)
+				width := math.Max(object.TextObject.Size, local.X+local.W)
+				if capability.LayoutKnown {
+					item["paragraphWidth"] = frame.W
+					width = frame.W
+				}
+				frame = ofdgo.Box{W: width, H: math.Max(object.TextObject.Size, local.Y+local.H)}
+				item["textFrame"] = map[string]any{"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(matrix)}
+				if capability.LayoutKnown {
+					bounds := matrix.TransformBox(frame)
+					item["x"], item["y"], item["width"], item["height"] = bounds.X, bounds.Y, bounds.W, bounds.H
+				}
+			}
+			if codes := object.TextObject.TextCode; len(codes) > 1 {
+				first, _ := strconv.ParseFloat(codes[0].Y, 64)
+				second, _ := strconv.ParseFloat(codes[1].Y, 64)
+				item["lineHeight"] = second - first
+			}
+		}
+		e.withEditor(func() {
+			e.editorAppearance(item, object, capability.Paint, scale)
+			if object.Type == "CompositeObject" {
+				if isTable {
+					e.editorTable(item, object, tableVal, index, tableFrame, tableMatrix, tableLayout)
+				} else if value, richErr := e.currentEditor.RichText(index, id); richErr == nil {
+					if local, matrix, frameErr := e.currentEditor.RichTextFrame(index, id); frameErr == nil {
+						if hasOffset {
+							matrix = shift.Multiply(matrix)
+						}
+						e.editorRichText(item, object, value, index, local, matrix)
+					}
+				}
+			}
+		})
+		details = append(details, item)
+	}
+	return map[string]any{"index": index, "objects": details}, nil
+}
+
+// changeAnnotations 修改注解说明、平移或删除同页注解，复用会话历史与预览
+// 入参: args 页面索引、注解标识数组、操作及参数
+// 返回: any 编辑状态, error 错误信息
+func (e *businessEngine) changeAnnotations(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		ids := e.stringsFromJS(args[1])
+		for i := range ids {
+			ids[i] = strings.TrimPrefix(ids[i], "annotation:")
+		}
+		switch args[2].String() {
+		case "update":
+			if len(ids) != 1 {
+				return fmt.Errorf("select one annotation to update")
+			}
+			return e.currentEditor.UpdateAnnotation(args[0].Int(), ids[0], args[3].String(), args[4].String())
+		case "move":
+			return e.currentEditor.MoveAnnotations(args[0].Int(), ids, args[3].Float(), args[4].Float())
+		case "delete":
+			return e.currentEditor.DeleteAnnotations(args[0].Int(), ids)
+		default:
+			return fmt.Errorf("unsupported annotation action %q", args[2].String())
+		}
+	})
+}
+
+// readAnnotation 获取编辑面板所需的注解内容，不修改文件
+// 入参: args 页面索引与注解标识
+// 返回: any 面板数据, error 错误信息
+func (e *businessEngine) readAnnotation(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) < 2 {
+		return nil, fmt.Errorf("missing annotation arguments")
+	}
+	annotation, err := e.currentEditor.Annotation(args[0].Int(), strings.TrimPrefix(args[1].String(), "annotation:"))
+	if err != nil {
+		return nil, err
+	}
+	texts, err := e.currentEditor.AnnotationTexts(args[0].Int(), annotation.ID)
+	if err != nil {
+		return nil, err
+	}
+	info := map[string]any{"texts": texts, "remark": annotation.Remark, "creator": annotation.Creator}
+	if annotation.Type == "Link" {
+		info["linkKind"] = "keep"
+		link, err := e.currentEditor.AnnotationLink(args[0].Int(), annotation.ID)
+		if err == nil && link.URI != nil {
+			info["linkKind"], info["linkURI"], info["linkBase"] = "uri", link.URI.URI, link.URI.Base
+			info["linkTarget"] = link.URI.Target
+		} else if err == nil && link.Goto != nil && link.Goto.Dest != nil {
+			if index := e.currentSession.doc.PageIndex(link.Goto.Dest.PageID); index >= 0 {
+				info["linkKind"], info["linkPage"] = "page", index+1
+			}
+		}
+	}
+	return info, nil
+}
+
+// writeAnnotation 原子创建多页注解或修改现有链接、重复文字
+// 入参: args 当前页面、JSON选项、字体字节、图片字节
+// 返回: any 文档信息及新选区, error 错误信息
+func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
+	var options annotationOptions
+	if err := json.Unmarshal([]byte(args[1].String()), &options); err != nil {
+		return nil, err
+	}
+	if options.Kind == "link" && options.ID != "" && options.Keep {
+		return e.editorSummary(), nil
+	}
+	page := args[0].Int()
+	var ids []string
+	result, err := e.changeObjects(func() error {
+		font, resource := "", ""
+		if !isNilValue(args[2]) {
+			data, err := e.bytesFromJS(args[2])
+			if err != nil {
+				return err
+			}
+			font, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+			if err != nil {
+				return err
+			}
+		}
+		if !isNilValue(args[3]) {
+			data, err := e.bytesFromJS(args[3])
+			if err != nil {
+				return err
+			}
+			resource, err = e.currentEditor.AddImage(data)
+			if err != nil {
+				return err
+			}
+			size, err := e.currentEditor.ImageSize(resource)
+			if err != nil {
+				return err
+			}
+			options.Height = options.Width * float64(size.Y) / float64(size.X)
+		}
+		if options.Kind == "replace" {
+			style := ofdgo.TextStyle{Font: font}
+			_, err := e.currentEditor.ReplaceAnnotationText(page, options.ID, options.Old, options.Text, style)
+			return err
+		}
+		target := ofdgo.AnnotationLink{URI: &ofdgo.URI{URI: options.URI, Base: options.Base}}
+		if options.Target > 0 {
+			if options.Target > e.currentEditor.PageCount() {
+				return fmt.Errorf("destination page is out of range")
+			}
+			page, err := e.currentEditor.PageContext(e.operationContext(), options.Target-1)
+			if err != nil {
+				return err
+			}
+			target = ofdgo.AnnotationLink{Dest: &ofdgo.Dest{Type: "Fit", PageID: page.ID}}
+		}
+		if options.Kind == "link" && options.ID != "" {
+			if target.URI != nil {
+				previous, err := e.currentEditor.AnnotationLink(page, options.ID)
+				if err != nil {
+					return err
+				}
+				if previous.URI != nil {
+					target.URI.Target = previous.URI.Target
+				}
+			}
+			return e.currentEditor.UpdateAnnotationLink(page, options.ID, target)
+		}
+		if options.Width <= 0 || options.Height <= 0 || options.Alpha < 0 || options.Alpha > 255 {
+			return fmt.Errorf("invalid annotation dimensions or opacity")
+		}
+		pages, err := ofdgo.ParsePageRange(options.Pages, e.currentEditor.PageCount())
+		if err != nil {
+			return err
+		}
+		if options.Kind == "watermark" {
+			boundary := fmt.Sprintf("0 0 %g %g", options.Width, options.Height)
+			var object ofdgo.GraphicObject
+			if resource != "" {
+				object = ofdgo.GraphicObject{Type: "ImageObject", ImageObject: &ofdgo.ImageObject{ResourceID: resource, Boundary: boundary, Alpha: &options.Alpha}}
+			} else {
+				text := ofdgo.TextObject{Font: font, Size: options.Size, Boundary: boundary, Alpha: &options.Alpha}
+				if err := e.currentEditor.LayoutText(&text, options.Text, ofdgo.TextLayout{Align: "center"}); err != nil {
+					return err
+				}
+				if err := e.setTextColor(&text, options.Color); err != nil {
+					return err
+				}
+				object = ofdgo.GraphicObject{Type: "TextObject", TextObject: &text}
+			}
+			added, err := e.currentEditor.AddWatermarks(e.operationContext(), pages, object, ofdgo.WatermarkOptions{Creator: options.Creator, Angle: options.Angle, Tile: options.Tile, Gap: options.Gap, RelativeArea: options.Area})
+			if err != nil {
+				return err
+			}
+			for i, index := range pages {
+				if index == page {
+					ids = append(ids, "annotation:"+added[i])
+				}
+			}
+			return nil
+		}
+		ctx := e.operationContext()
+		var added []string
+		if options.Kind == "link" {
+			links := make([]ofdgo.LinkAnnotation, len(pages))
+			for i, index := range pages {
+				box, err := e.pageBoxFromViewport(index, ofdgo.Box{X: options.X, Y: options.Y, W: options.Width, H: options.Height})
+				if err != nil {
+					return err
+				}
+				links[i] = ofdgo.LinkAnnotation{Box: box, Target: target, Creator: options.Creator}
+			}
+			added, err = e.currentEditor.AddLinkAnnotationsContext(ctx, pages, links)
+		} else {
+			annotations := make([]ofdgo.Annotation, len(pages))
+			for i, index := range pages {
+				box, err := e.pageBoxFromViewport(index, ofdgo.Box{X: options.X, Y: options.Y, W: options.Width, H: options.Height})
+				if err != nil {
+					return err
+				}
+				switch options.Kind {
+				case "note":
+					annotations[i] = ofdgo.Annotation{Type: "Path", Creator: options.Creator, Remark: options.Text, Appearance: &ofdgo.Appearance{Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H)}}
+				case "highlight":
+					fill, stroke := true, false
+					alpha := options.Alpha
+					rgbColor := colorHexToRGB(options.Color)
+					if rgbColor == "" {
+						rgbColor = "255 235 59"
+					}
+					annotations[i] = ofdgo.Annotation{
+						Type:    "Highlight",
+						Creator: options.Creator,
+						Remark:  options.Text,
+						Appearance: &ofdgo.Appearance{
+							Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
+							Objects: []ofdgo.GraphicObject{{
+								Type: "PathObject",
+								PathObject: &ofdgo.PathObject{
+									Boundary:        fmt.Sprintf("0 0 %g %g", box.W, box.H),
+									Fill:            &fill,
+									Stroke:          &stroke,
+									FillColor:       &ofdgo.FillColor{Value: rgbColor},
+									Alpha:           &alpha,
+									AbbreviatedData: fmt.Sprintf("M 0 0 L %g 0 L %g %g L 0 %g C", box.W, box.W, box.H, box.H),
+								},
+							}},
+						},
+					}
+				case "stamp":
+					if resource == "" {
+						return fmt.Errorf("stamp requires an image")
+					}
+					annotations[i], err = ofdgo.NewImageStampAnnotation(ofdgo.ImageStampOptions{ResourceID: resource, Box: box, Angle: options.Angle, Alpha: &options.Alpha, Creator: options.Creator})
+					if err != nil {
+						return err
+					}
+				default:
+					return fmt.Errorf("unsupported annotation kind %q", options.Kind)
+				}
+			}
+			added, err = e.currentEditor.AddAnnotationsContext(ctx, pages, annotations)
+		}
+		if err != nil {
+			return err
+		}
+		for i, index := range pages {
+			if index == page {
+				ids = append(ids, "annotation:"+added[i])
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorSelectionInfo{editorInfo: result.(editorInfo), SelectedIDs: ids}, nil
+}
+
+// parseRedactionOptions 解析前端传入的脱敏参数和可选覆盖字体
+// 入参: raw JSON参数, fontArg 可选字体字节
+// 返回: ofdgo.RedactionOptions 脱敏配置, error 解析错误
+func (e *businessEngine) parseRedactionOptions(raw string, fontArg platformValue) (ofdgo.RedactionOptions, error) {
+	var parsed redactOptionsJSON
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return ofdgo.RedactionOptions{}, err
+		}
+	}
+	var fontData []byte
+	if !isNilValue(fontArg) {
+		var err error
+		fontData, err = e.bytesFromJS(fontArg)
+		if err != nil {
+			return ofdgo.RedactionOptions{}, err
+		}
+	}
+	return ofdgo.RedactionOptions{
+		FillColor:       colorHexToRGB(parsed.FillColor),
+		OverlayText:     parsed.OverlayText,
+		OverlayColor:    colorHexToRGB(parsed.OverlayColor),
+		OverlayFontData: fontData,
+		OverlaySize:     parsed.OverlaySize,
+		CleanRemarks:    parsed.CleanRemarks,
+	}, nil
+}
+
+// redactRegions 对指定视口区域执行永久密文脱敏
+// 入参: args 区域JSON数组、脱敏配置JSON、可选字体字节
+// 返回: any 文档状态与脱敏统计, error 错误信息
+func (e *businessEngine) redactRegions(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) < 2 {
+		return nil, fmt.Errorf("invalid redaction arguments")
+	}
+	var rawRegions []ofdgo.RedactionRegion
+	if err := json.Unmarshal([]byte(args[0].String()), &rawRegions); err != nil {
+		return nil, err
+	}
+	var fontArg platformValue
+	if len(args) > 2 {
+		fontArg = args[2]
+	}
+	options, err := e.parseRedactionOptions(args[1].String(), fontArg)
+	if err != nil {
+		return nil, err
+	}
+	var report ofdgo.RedactionReport
+	result, err := e.changeObjects(func() error {
+		regions := make([]ofdgo.RedactionRegion, len(rawRegions))
+		for i, r := range rawRegions {
+			pb, pbErr := e.pageBoxFromViewport(r.Page, r.Box)
+			if pbErr != nil {
+				return pbErr
+			}
+			regions[i] = ofdgo.RedactionRegion{Page: r.Page, Box: pb}
+		}
+		var redactErr error
+		report, redactErr = e.currentEditor.RedactRegions(regions, options)
+		return redactErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorRedactInfo{editorInfo: result.(editorInfo), Report: report}, nil
+}
+
+// redactSearch 按搜索条件批量执行永久密文脱敏
+// 入参: args 页码数组、搜索词、搜索选项、脱敏配置JSON、可选字体字节
+// 返回: any 文档状态与脱敏统计, error 错误信息
+func (e *businessEngine) redactSearch(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) < 4 {
+		return nil, fmt.Errorf("invalid search redaction arguments")
+	}
+	pages := e.indexesFromJS(args[0])
+	query := args[1].String()
+	searchOpts := readSearchOptions(args, 2)
+	var fontArg platformValue
+	if len(args) > 4 {
+		fontArg = args[4]
+	}
+	options, err := e.parseRedactionOptions(args[3].String(), fontArg)
+	if err != nil {
+		return nil, err
+	}
+	var report ofdgo.RedactionReport
+	result, err := e.changeObjects(func() error {
+		var redactErr error
+		report, redactErr = e.currentEditor.RedactSearch(pages, query, searchOpts, options)
+		return redactErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorRedactInfo{editorInfo: result.(editorInfo), Report: report}, nil
+}
+
+// generateVisualSeal 按样式参数生成高清透明PNG可视印章
+// 入参: args 印章配置JSON、可选字体字节
+// 返回: any PNG字节结果, error 生成错误
+func (e *businessEngine) generateVisualSeal(args []platformValue) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("invalid visual seal arguments")
+	}
+	var options ofdgo.VisualSealOptions
+	if err := json.Unmarshal([]byte(args[0].String()), &options); err != nil {
+		return nil, err
+	}
+	options.Color = colorHexToRGB(options.Color)
+	if len(args) > 1 && !isNilValue(args[1]) {
+		fontData, err := e.bytesFromJS(args[1])
+		if err != nil {
+			return nil, err
+		}
+		options.FontData = fontData
+	}
+	pngBytes, err := ofdgo.GenerateVisualSeal(options)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"bytes": bytesToJS(pngBytes)}), nil
+}
+
+// removeImageBackground 自动去除手写签名图片白底并输出透明PNG
+// 入参: args 图片字节、可选白色阈值
+// 返回: any 透明PNG字节结果, error 图像处理错误
+func (e *businessEngine) removeImageBackground(args []platformValue) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("invalid image background arguments")
+	}
+	data, err := e.bytesFromJS(args[0])
+	if err != nil {
+		return nil, err
+	}
+	threshold := uint8(225)
+	if len(args) > 1 && args[1].Type() == platformTypeNumber {
+		v := args[1].Int()
+		if v > 0 && v <= 255 {
+			threshold = uint8(v)
+		}
+	}
+	pngBytes, err := ofdgo.RemoveWhiteBackground(data, threshold)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"bytes": bytesToJS(pngBytes)}), nil
+}
+
+// insertInk 将一笔采样写为一个标准矢量对象，复用内部插入与撤销逻辑
+// 入参: args 页面、JSON采样、线宽、压感开关、颜色及可选父路径
+// 返回: any 文档和选区, error 错误信息
+func (e *businessEngine) insertInk(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	var points []ofdgo.InkPoint
+	if err := json.Unmarshal([]byte(args[1].String()), &points); err != nil {
+		return nil, err
+	}
+	pageBox, err := e.editorPageBox(args[0].Int())
+	if err != nil {
+		return nil, err
+	}
+	if pageBox.X != 0 || pageBox.Y != 0 {
+		for i := range points {
+			points[i].X += pageBox.X
+			points[i].Y += pageBox.Y
+		}
+	}
+	path, err := ofdgo.NewInk(points, args[2].Float(), args[3].Bool())
+	if err != nil {
+		return nil, err
+	}
+	if path.Fill != nil && *path.Fill {
+		err = e.setEditorColor(path.FillColor, args[4].String())
+	} else {
+		err = e.setEditorColor((*ofdgo.FillColor)(path.StrokeColor), args[4].String())
+	}
+	if err != nil {
+		return nil, err
+	}
+	return e.insertEditorObject(args[0].Int(), ofdgo.GraphicObject{Type: "PathObject", PathObject: &path}, args[5:])
+}
+
+// changeSelection 原子处理正文、注解及内部对象混选，保持统一历史
+// 入参: args 页面索引、标识列表、操作与参数
+// 返回: any 文档与新选区, error 错误信息
+func (e *businessEngine) changeSelection(args []platformValue) (any, error) {
+	var selected []string
+	result, err := e.changeAtomicObjects(func() error {
+		page, operation := args[0].Int(), args[2].String()
+		paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+		if err != nil {
+			return err
+		}
+		switch operation {
+		case "align", "distribute":
+			return e.arrangeEditorSelection(page, e.stringsFromJS(args[1]), operation, args[3].String())
+		case "delete":
+			return e.currentEditor.DeleteTargets(page, paths)
+		case "copy":
+			clipboard, err := e.captureEditorSelection(page, e.stringsFromJS(args[1]))
+			if err != nil {
+				return err
+			}
+			selected, err = e.pasteEditorSelection(page, clipboard, args[3].Float(), args[4].Float())
+			return err
+		case "pasteStyle":
+			if e.copiedStyle == nil {
+				return fmt.Errorf("style clipboard is empty")
+			}
+			return e.currentEditor.CopyTargetsStyle(page, paths, *e.copiedStyle)
+		case "paint", "textColor":
+			style, err := e.editorPaintStyle(operation, args[3:])
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.StyleTargets(page, paths, style)
+		case "style":
+			return e.currentEditor.StyleTargets(page, paths, e.objectStyle(args[3]))
+		case "erase":
+			box, err := e.pageBoxFromViewport(page, ofdgo.Box{
+				X: args[3].Float(), Y: args[4].Float(), W: args[5].Float(), H: args[6].Float(),
+			})
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.EraseTargets(page, paths, box)
+		case "erasePath":
+			points, err := e.pagePointsFromViewport(page, e.pointsFromJS(args[3]))
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.EraseTargetsPath(page, paths, points)
+		case "rotate":
+			return e.currentEditor.RotateTargetsAngle(page, paths, args[3].Float())
+		case "flip":
+			return e.currentEditor.FlipTargets(page, paths, args[3].String())
+		case "resize":
+			box, err := e.pageBoxFromViewport(page, ofdgo.Box{
+				X: args[3].Float(), Y: args[4].Float(), W: args[5].Float(), H: args[6].Float(),
+			})
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.ResizeTargets(page, paths, box)
+		case "transform":
+			dx, dy, scale := args[3].Float(), args[4].Float(), args[5].Float()
+			if scale <= 0 {
+				return fmt.Errorf("scale must be positive")
+			}
+			dx, dy, err = e.pageTransformFromViewport(page, dx, dy, scale)
+			if err != nil {
+				return err
+			}
+			matrix := ofdgo.NewMatrix(fmt.Sprintf("%g 0 0 %g %g %g", scale, scale, dx, dy))
+			return e.currentEditor.TransformTargets(page, paths, matrix)
+		case "matrix":
+			matrix, err := e.pageMatrixFromViewport(page, args[3:])
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.TransformTargets(page, paths, matrix)
+		default:
+			return fmt.Errorf("unsupported mixed selection operation %q", operation)
+		}
+	})
+	if err != nil || selected == nil {
+		return result, err
+	}
+	return editorSelectionInfo{editorInfo: result.(editorInfo), SelectedIDs: selected}, nil
+}
+
+// arrangeEditorSelection 对跨容器选区统一对齐或分布，不改变各自绘制层级
+// 入参: page 页面, ids 标识, operation 操作, direction 方向
+// 返回: error 错误信息
+func (e *businessEngine) arrangeEditorSelection(page int, ids []string, operation, direction string) error {
+	paths, err := e.editorTargetPaths(ids)
+	if err != nil {
+		return err
+	}
+	return e.currentEditor.ArrangeTargets(page, paths, operation == "distribute", direction)
+}
+
+// editorTargetPaths 将画布标识解析为完整对象路径
+// 入参: ids 画布标识
+// 返回: []ofdgo.ObjectPath 对象路径, error 路径错误
+func (e *businessEngine) editorTargetPaths(ids []string) ([]ofdgo.ObjectPath, error) {
+	paths := make([]ofdgo.ObjectPath, len(ids))
+	for i, id := range ids {
+		path, err := e.compositePath(id)
+		if err != nil {
+			return nil, err
+		}
+		paths[i] = path
+	}
+	return paths, nil
+}
+
+// captureEditorSelection 捕获正文、注解及内部对象的独立副本
+// 入参: page 页面索引, ids 画布标识
+// 返回: *editorClipboard 快照, error 错误信息
+func (e *businessEngine) captureEditorSelection(page int, ids []string) (*editorClipboard, error) {
+	paths, err := e.editorTargetPaths(ids)
+	if err != nil {
+		return nil, err
+	}
+	box, err := e.editorPageBox(page)
+	if err != nil {
+		return nil, err
+	}
+	selection, err := e.currentEditor.CaptureTargets(page, paths)
+	return &editorClipboard{selection: selection, originX: box.X, originY: box.Y}, err
+}
+
+// pasteEditorSelection 原子粘贴正文和注解，共享字体与图片数据并对齐跨页原点
+// 入参: page 目标页, clipboard 快照, dx 横向位移, dy 纵向位移
+// 返回: []string 新画布标识, error 错误信息
+func (e *businessEngine) pasteEditorSelection(page int, clipboard *editorClipboard, dx, dy float64) ([]string, error) {
+	box, err := e.editorPageBox(page)
+	if err != nil {
+		return nil, err
+	}
+	ids, annotations, err := e.currentEditor.PasteSelection(page, clipboard.selection, dx+box.X-clipboard.originX, dy+box.Y-clipboard.originY)
+	for _, id := range annotations {
+		ids = append(ids, "annotation:"+id)
+	}
+	return ids, err
+}
+
+// editorCapabilities 统一顶层与内部对象的操作能力和受限原因
+// 入参: capability 库层能力, kind 对象类型
+// 返回: map[string]any 前端能力
+func (e *businessEngine) editorCapabilities(capability ofdgo.ObjectCapabilities, kind string) map[string]any {
+	result := map[string]any{"update": capability.Update, "paint": capability.Paint, "replaceFont": capability.ReplaceFont, "reflow": capability.Reflow, "layoutKnown": capability.LayoutKnown, "transform": capability.Transform, "arrange": capability.Arrange, "copy": capability.Copy, "delete": capability.Delete, "order": capability.Order, "reason": capability.Reason, "reasonCode": string(capability.ReasonCode),
+		"replaceImage": capability.ReplaceImage, "cropImage": capability.CropImage, "fitImage": capability.FitImage, "resetCrop": capability.ResetCrop, "ungroup": capability.Ungroup, "stretch": capability.Stretch, "children": capability.Transform && kind == "CompositeObject"}
+	result["textContent"] = capability.TextContent
+	result["rewriteText"] = capability.RewriteText
+	if missing := capability.MissingGlyphs; missing != nil {
+		result["missingGlyphs"] = map[string]any{"fontID": missing.FontID, "characters": missing.Characters}
+	}
+	return result
+}
+
+// editorAppearance 提供对象自身透明度及有效绘制外观，不混入父对象透明度
+// 入参: item 前端对象, object 有效样式, paint 是否可改色, scale 描边页面倍率
+func (e *businessEngine) editorAppearance(item map[string]any, object ofdgo.GraphicObject, paint bool, scale float64) {
+	links := 0
+	for _, action := range object.Actions() {
+		if action.Event == "CLICK" && (action.URI != nil || action.Goto != nil) {
+			links++
+			if action.Goto != nil && action.Goto.Dest != nil {
+				gotoAction, dest := *action.Goto, e.viewportDest(*action.Goto.Dest)
+				gotoAction.Dest, action.Goto = &dest, &gotoAction
+			}
+			if data, err := json.Marshal(action); err == nil {
+				item["link"] = string(data)
+			}
+		}
+	}
+	item["linkCount"] = links
+	alpha := graphicObjectAlpha(object)
+	var fill, stroke *ofdgo.FillColor
+	switch object.Type {
+	case "TextObject":
+		if object.TextObject != nil {
+			item["bold"], item["italic"] = object.TextObject.Weight >= 700, object.TextObject.Italic
+			fill = object.TextObject.FillColor
+			stroke = (*ofdgo.FillColor)(object.TextObject.StrokeColor)
+			if paint {
+				item["color"] = e.editorColorHex(object.TextObject.FillColor)
+			}
+		}
+	case "ImageObject":
+		if object.ImageObject != nil {
+			item["imageBorder"] = object.ImageObject.Border != nil
+			item["borderColor"] = "#000000"
+			if border := object.ImageObject.Border; border != nil {
+				item["borderColor"] = e.editorColorHex((*ofdgo.FillColor)(border.BorderColor))
+			}
+			if data, err := json.Marshal(object.ImageObject.Border); err == nil {
+				item["borderStyle"] = string(data)
+			}
+		}
+	case "PathObject":
+		if path := object.PathObject; path != nil {
+			fill = path.FillColor
+			stroke = (*ofdgo.FillColor)(path.StrokeColor)
+			if box, err := ofdgo.ParseBox(path.Boundary); err == nil {
+				item["paintSize"] = []any{box.W, box.H}
+			}
+			item["dashPattern"], item["cap"], item["join"], item["dashOffset"] = path.DashPattern, path.Cap, path.Join, 0.0
+			if path.DashOffset != nil {
+				item["dashOffset"] = *path.DashOffset
+			}
+			if item["scoped"] == true {
+				item["dashPattern"] = e.editorDashPattern(path.DashPattern, scale)
+				if path.DashOffset != nil {
+					item["dashOffset"] = *path.DashOffset * scale
+				}
+			}
+			if paint {
+				item["fill"], item["stroke"] = path.Fill != nil && *path.Fill, path.Stroke == nil || *path.Stroke
+				item["fillColor"], item["strokeColor"] = e.editorColorHex(path.FillColor), e.editorColorHex((*ofdgo.FillColor)(path.StrokeColor))
+				item["lineWidth"] = path.LineWidth * scale
+			}
+		}
+	}
+	item["alpha"] = 255
+	if alpha != nil {
+		item["alpha"] = *alpha
+	}
+	for key, paint := range map[string]*ofdgo.FillColor{"fill": fill, "stroke": stroke} {
+		if paint == nil {
+			continue
+		}
+		if p := paint.Pattern; p != nil {
+			item[key+"Pattern"] = map[string]any{"width": p.Width, "height": p.Height, "xStep": p.XStep, "yStep": p.YStep, "ctm": p.CTM}
+		}
+		var segments []ofdgo.ShdSegment
+		if paint.AxialShd != nil {
+			segments = paint.AxialShd.Segment
+		} else if paint.RadialShd != nil {
+			segments = paint.RadialShd.Segment
+		}
+		if len(segments) == 0 {
+			continue
+		}
+		stops, err := e.currentEditor.GradientStops(segments, nil)
+		if err != nil {
+			continue
+		}
+		values := make([]any, len(stops))
+		for i, stop := range stops {
+			c := segments[i].Color
+			values[i] = map[string]any{"position": stop.Offset * 100, "color": e.editorColorHex(&ofdgo.FillColor{Value: c.Value, Index: c.Index, ColorSpace: c.ColorSpace}), "transparency": (1 - float64(stop.Color.A)/255) * 100}
+		}
+		if data, err := json.Marshal(paint); err == nil {
+			item[key+"Gradient"] = map[string]any{"paint": string(data), "stops": values}
+		}
+	}
+}
+
+// compositePath 解析画布复合对象路径
+// 入参: value 顶层标识与逐层序号
+// 返回: ofdgo.ObjectPath 库层路径, error 错误信息
+func (e *businessEngine) compositePath(value string) (ofdgo.ObjectPath, error) {
+	if value, ok := strings.CutPrefix(value, "signature:"); ok {
+		parts := strings.Split(value, ":")
+		if len(parts) != 2 {
+			return ofdgo.ObjectPath{}, fmt.Errorf("invalid signature appearance path")
+		}
+		signature, err := url.QueryUnescape(parts[0])
+		if err != nil {
+			return ofdgo.ObjectPath{}, err
+		}
+		id, err := url.QueryUnescape(parts[1])
+		if err != nil || signature == "" || id == "" {
+			return ofdgo.ObjectPath{}, fmt.Errorf("invalid signature appearance path")
+		}
+		return ofdgo.ObjectPath{ID: id, Signature: signature}, nil
+	}
+	parts := strings.Split(value, "/")
+	path := ofdgo.ObjectPath{ID: parts[0]}
+	if id, ok := strings.CutPrefix(path.ID, "annotation:"); ok {
+		path.ID, path.Annotation = "", id
+	} else if raw, ok := strings.CutPrefix(path.ID, "template:"); ok {
+		id, err := url.QueryUnescape(raw)
+		if err != nil || id == "" {
+			return ofdgo.ObjectPath{}, fmt.Errorf("invalid template path")
+		}
+		path.ID, path.Template = "", id
+	}
+	for _, part := range parts[1:] {
+		index, err := strconv.Atoi(part)
+		if err != nil || index < 0 {
+			return path, fmt.Errorf("invalid composite path")
+		}
+		path.Children = append(path.Children, index)
+	}
+	return path, nil
+}
+
+// compositeObjects 获取内部编辑范围，不重新渲染页面或传输图片
+// 入参: args 页面索引与复合路径
+// 返回: any 画布对象列表, error 错误信息
+func (e *businessEngine) compositeObjects(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	key := args[1].String()
+	path, err := e.compositePath(key)
+	if err != nil {
+		return nil, err
+	}
+	pageIndex := args[0].Int()
+	pageBox, err := e.editorPageBox(pageIndex)
+	if err != nil {
+		return nil, err
+	}
+	offsetX, offsetY := -pageBox.X, -pageBox.Y
+	hasOffset := offsetX != 0 || offsetY != 0
+	shift := ofdgo.TranslationMatrix(offsetX, offsetY)
+	ctx := e.operationContext()
+	members, err := e.currentEditor.CompositeObjectsContext(ctx, pageIndex, path)
+	if err != nil {
+		return nil, err
+	}
+	templateAttr := ""
+	if len(path.Children) == 0 && path.Template != "" {
+		templateAttr = path.Template
+	}
+	fontLookup := e.templateFontLookup(ctx, e.currentEditor.Revision(), path.Template, ofdgo.Page{})
+	objects := make([]any, 0, len(members))
+	for i, member := range members {
+		item, err := e.buildCompositeMemberItem(pageIndex, key, i, member, offsetX, offsetY, hasOffset, shift, templateAttr, path.Template, fontLookup)
+		if err != nil {
+			return nil, err
+		}
+		if item != nil {
+			objects = append(objects, item)
+		}
+	}
+	return objects, nil
+}
+
+// buildCompositeMemberItem 将复合或模板页图元快照转换为完整编辑画布对象描述
+// 入参: pageIndex 页面索引, key 父容器标识, i 成员序号, member 图元快照, offsetX 视口横偏移, offsetY 视口纵偏移, hasOffset 是否存在视口偏移, shift 视口平移矩阵, templateAttr 非空表示模板页顶层图元, fontTemplateID 字体作用域所属模板标识, fontLookup 可选模板字体查询器
+// 返回: map[string]any 画布对象，不可见或零尺寸返回nil, error 排版框架读取错误
+func (e *businessEngine) buildCompositeMemberItem(pageIndex int, key string, i int, member ofdgo.CompositeMember, offsetX, offsetY float64, hasOffset bool, shift ofdgo.Matrix, templateAttr, fontTemplateID string, fontLookup func(string) string) (map[string]any, error) {
+	item, err := e.buildCompositeMemberBase(pageIndex, key, i, member, offsetX, offsetY, hasOffset, shift, templateAttr, fontTemplateID, fontLookup)
+	if err != nil || item == nil {
+		return item, err
+	}
+	e.editorAppearance(item, member.Object, member.Capabilities.Paint, member.StrokeScale)
+	if member.Object.Type == "CompositeObject" && member.Object.CompositeObject != nil {
+		if value, frame, matrix, err := e.currentEditor.CompositeRichText(pageIndex, member); err == nil {
+			if hasOffset {
+				matrix = shift.Multiply(matrix)
+			}
+			e.editorRichTextScoped(item, member.Object, value, pageIndex, frame, matrix, fontTemplateID, fontLookup)
+		}
+	}
+	return item, nil
+}
+
+// buildCompositeMemberBase 在编辑器锁外构造复合或模板页图元的几何、轮廓与文字基础属性
+// 入参: pageIndex 页面索引, key 父容器标识, i 成员序号, member 图元快照, offsetX 视口横偏移, offsetY 视口纵偏移, hasOffset 是否存在视口偏移, shift 视口平移矩阵, templateAttr 非空表示模板页顶层图元, fontTemplateID 字体作用域所属模板标识, fontLookup 可选模板字体查询器
+// 返回: map[string]any 基础画布对象，不可见或零尺寸返回nil, error 排版框架读取错误
+func (e *businessEngine) buildCompositeMemberBase(pageIndex int, key string, i int, member ofdgo.CompositeMember, offsetX, offsetY float64, hasOffset bool, shift ofdgo.Matrix, templateAttr, fontTemplateID string, fontLookup func(string) string) (map[string]any, error) {
+	box := member.Bounds
+	if box.W <= 0 || box.H <= 0 {
+		return nil, nil
+	}
+	box.X += offsetX
+	box.Y += offsetY
+	item := map[string]any{"id": fmt.Sprintf("%s/%d", key, i), "type": member.Object.Type, "x": box.X, "y": box.Y, "width": box.W, "height": box.H, "order": i, "position": member.Position.Index, "count": member.Position.Count, "container": key + ":" + member.Position.Container, "scoped": true, "angle": matrixAngle(member.Matrix),
+		"capabilities": e.editorCapabilities(member.Capabilities, member.Object.Type)}
+	if templateAttr != "" {
+		item["template"] = templateAttr
+	} else {
+		item["parent"] = key
+	}
+	var memberContours []ofdgo.ObjectContour
+	if member.Object.Type == "PathObject" || member.Object.Type == "ImageObject" || member.Object.Type == "CompositeObject" {
+		memberContours = translateContours(member.Contours, offsetX, offsetY)
+		paths := make([]any, len(memberContours))
+		for j, contour := range memberContours {
+			paths[j] = map[string]any{"path": contour.Path, "evenOdd": contour.EvenOdd}
+		}
+		item["contours"] = paths
+	}
+	if member.Object.Type == "ImageObject" && member.Object.ImageObject != nil {
+		item["imageResource"] = member.Object.ImageObject.ResourceID
+	}
+	if kind, geometry := member.Shape(); kind != "" {
+		if (kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) && member.Object.PathObject != nil {
+			if frameKind, shapeBox, matrix := member.ShapeFrame(); frameKind != "" && !shapeMatrixUpright(matrix) {
+				if hasOffset {
+					matrix = shift.Multiply(matrix)
+				}
+				item["oriented"] = map[string]any{"kind": string(frameKind), "box": e.editorBox(shapeBox), "matrix": e.editorMatrix(matrix)}
+				kind = ""
+			}
+		}
+		if kind != "" {
+			geometry.X += offsetX
+			geometry.Y += offsetY
+			item["shape"], item["geometry"] = string(kind), e.editorBox(geometry)
+		}
+	} else if kind, shapeBox, matrix := member.ShapeFrame(); kind != "" {
+		if hasOffset {
+			matrix = shift.Multiply(matrix)
+		}
+		item["oriented"] = map[string]any{"kind": string(kind), "box": e.editorBox(shapeBox), "matrix": e.editorMatrix(matrix)}
+	}
+	if member.Object.Type == "PathObject" && member.Object.PathObject != nil && item["shape"] == nil && item["oriented"] == nil {
+		matrix := member.Matrix
+		if hasOffset {
+			matrix = shift.Multiply(matrix)
+		}
+		if localBox, ok := pathContourFrame(matrix, memberContours); ok {
+			item["frame"] = map[string]any{"box": e.editorBox(localBox), "matrix": e.editorMatrix(matrix)}
+		}
+	}
+	if member.Object.Type == "TextObject" && member.Object.TextObject != nil {
+		object := member.Object.TextObject
+		value, layout := object.TextLayout()
+		item["text"] = value
+		item["wrap"], item["align"], item["paragraphHeight"] = layout.Wrap, layout.Align, layout.LineHeight
+		item["letterSpacing"] = layout.LetterSpacing
+		item["leftIndent"], item["rightIndent"], item["firstLineIndent"] = layout.LeftIndent, layout.RightIndent, layout.FirstLineIndent
+		fontName := e.resolveFontName(pageIndex, fontTemplateID, object.Font, fontLookup)
+		item["font"], item["fontName"], item["size"] = object.Font, fontName, object.Size
+		item["bounds"] = e.editorBox(box)
+		if member.Capabilities.Reflow {
+			textMatrix := member.Matrix
+			if hasOffset {
+				textMatrix = shift.Multiply(textMatrix)
+			}
+			inverse, _ := textMatrix.Invert()
+			local := inverse.TransformBox(box)
+			width := math.Max(object.Size, local.X+local.W)
+			if member.Capabilities.LayoutKnown {
+				frame, err := object.TextFrame()
+				if err != nil {
+					return nil, err
+				}
+				item["paragraphWidth"] = frame.W
+				width = frame.W
+			}
+			frame := ofdgo.Box{W: width, H: math.Max(object.Size, local.Y+local.H)}
+			item["textFrame"] = map[string]any{"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(textMatrix)}
+			if member.Capabilities.LayoutKnown {
+				bounds := textMatrix.TransformBox(frame)
+				item["x"], item["y"], item["width"], item["height"] = bounds.X, bounds.Y, bounds.W, bounds.H
+			}
+		}
+	}
+	if member.Capabilities.CropImage {
+		item["imageBounds"] = e.editorBox(box)
+		item["cropped"] = member.Cropped
+	}
+	return item, nil
+}
+
+// changeCompositeObjects 提交内部选区操作，结构变化后返回新的选区路径
+// 入参: args 页面索引、父路径、成员路径列表、操作及参数
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) changeCompositeObjects(args []platformValue) (any, error) {
+	var selected []int
+	result, err := e.changeObjects(func() error {
+		key := args[1].String()
+		path, err := e.compositePath(key)
+		if err != nil {
+			return err
+		}
+		indexes, err := e.compositeIndexes(key, e.stringsFromJS(args[2]))
+		if err != nil {
+			return err
+		}
+		page := args[0].Int()
+		operation := args[3].String()
+		switch operation {
+		case "group":
+			if args[4].Bool() {
+				if len(indexes) != 1 {
+					return fmt.Errorf("ungrouping requires one member")
+				}
+				selected, err = e.currentEditor.UngroupCompositeObject(page, path, indexes[0])
+			} else {
+				var index int
+				index, err = e.currentEditor.GroupCompositeObjects(page, path, indexes)
+				selected = []int{index}
+			}
+			return err
+		case "pasteStyle":
+			if e.copiedStyle == nil {
+				return fmt.Errorf("style clipboard is empty")
+			}
+			return e.currentEditor.CopyCompositeStyle(page, path, indexes, *e.copiedStyle)
+		case "reshape", "line":
+			if len(indexes) != 1 {
+				return fmt.Errorf("shape editing requires one member")
+			}
+			box := ofdgo.Box{X: args[4].Float(), Y: args[5].Float(), W: args[6].Float(), H: args[7].Float()}
+			if operation == "reshape" && len(args) > 8 && args[8].Bool() {
+				return e.currentEditor.ReshapeCompositeFrame(page, path, indexes[0], box)
+			}
+			box, err = e.pageBoxFromViewport(page, box)
+			if err != nil {
+				return err
+			}
+			if operation == "line" {
+				return e.currentEditor.ReshapeCompositeLine(page, path, indexes[0], ofdgo.ShapeKind(args[8].String()), box)
+			}
+			return e.currentEditor.ReshapeCompositeObject(page, path, indexes[0], box)
+		case "erase":
+			box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: args[4].Float(), Y: args[5].Float(), W: args[6].Float(), H: args[7].Float()})
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.EraseCompositeObjects(page, path, indexes, box)
+		case "erasePath":
+			points, err := e.pagePointsFromViewport(page, e.pointsFromJS(args[4]))
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.EraseCompositeObjectsPath(page, path, indexes, points)
+		case "delete":
+			return e.currentEditor.DeleteCompositeObjects(page, path, indexes)
+		case "copy":
+			selected, err = e.currentEditor.CopyCompositeObjects(page, path, indexes, args[4].Float(), args[5].Float())
+			return err
+		case "order":
+			selected, err = e.currentEditor.OrderCompositeObjects(page, path, indexes, args[4].String())
+			return err
+		case "text", "textStyle":
+			return e.changeCompositeText(page, path, indexes, operation, args[4:])
+		case "layout":
+			if len(indexes) != 1 {
+				return fmt.Errorf("text layout requires one member")
+			}
+			path.Children = append(slices.Clone(path.Children), indexes[0])
+			return e.layoutEditorText(page, path, args[4:])
+		case "fit", "resetCrop":
+			if len(indexes) != 1 {
+				return fmt.Errorf("image operation requires one member")
+			}
+			if operation == "fit" {
+				return e.currentEditor.FitCompositeImage(page, path, indexes[0], args[4].String())
+			}
+			return e.currentEditor.ResetCompositeImageCrop(page, path, indexes[0])
+		case "crop":
+			if len(indexes) != 1 {
+				return fmt.Errorf("image crop requires one member")
+			}
+			box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: args[4].Float(), Y: args[5].Float(), W: args[6].Float(), H: args[7].Float()})
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.CropCompositeImage(page, path, indexes[0], box)
+		case "image":
+			if len(indexes) != 1 {
+				return fmt.Errorf("image replacement requires one member")
+			}
+			data, err := e.bytesFromJS(args[4])
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.ReplaceCompositeImage(page, path, indexes[0], data)
+		case "transform":
+			dx, dy, err := e.pageTransformFromViewport(page, args[4].Float(), args[5].Float(), args[6].Float())
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.TransformCompositeObjects(page, path, indexes, dx, dy, args[6].Float())
+		case "matrix":
+			matrix, err := e.pageMatrixFromViewport(page, args[4:])
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.TransformCompositeObjectsMatrix(page, path, indexes, matrix)
+		case "rotate":
+			return e.currentEditor.RotateCompositeObjectsAngle(page, path, indexes, args[4].Float())
+		case "flip":
+			return e.currentEditor.FlipCompositeObjects(page, path, indexes, args[4].String())
+		case "resize":
+			box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: args[4].Float(), Y: args[5].Float(), W: args[6].Float(), H: args[7].Float()})
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.ResizeCompositeObjects(page, path, indexes, box)
+		case "align":
+			return e.currentEditor.AlignCompositeObjects(page, path, indexes, args[4].String())
+		case "distribute":
+			return e.currentEditor.DistributeCompositeObjects(page, path, indexes, args[4].String())
+		case "style":
+			return e.currentEditor.StyleCompositeObjects(page, path, indexes, e.objectStyle(args[4]))
+		case "paint", "textColor":
+			style, err := e.editorPaintStyle(operation, args[4:])
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.StyleCompositeObjects(page, path, indexes, style)
+		default:
+			return fmt.Errorf("unsupported composite operation")
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if selected == nil {
+		return result, nil
+	}
+	doc := editorSelectionInfo{editorInfo: result.(editorInfo)}
+	for _, index := range selected {
+		doc.SelectedIDs = append(doc.SelectedIDs, fmt.Sprintf("%s/%d", args[1].String(), index))
+	}
+	return doc, nil
+}
+
+// editorPaintStyle 解析绘制颜色与描边增量，供顶层和内部选区共用
+// 入参: operation 操作, args 绘制参数
+// 返回: ofdgo.ObjectStyle 样式增量, error 颜色错误
+func (e *businessEngine) editorPaintStyle(operation string, args []platformValue) (ofdgo.ObjectStyle, error) {
+	style := ofdgo.ObjectStyle{}
+	if operation == "textColor" {
+		style.FillColor = &ofdgo.FillColor{}
+		if err := e.setEditorColor(style.FillColor, args[0].String()); err != nil {
+			return style, err
+		}
+	} else {
+		if !isNilValue(args[0]) {
+			value := args[0].Bool()
+			style.Fill = &value
+		}
+		if !isNilValue(args[2]) {
+			value := args[2].Bool()
+			style.Stroke = &value
+		}
+		var colors [2]*ofdgo.FillColor
+		for i := range colors {
+			if !isNilValue(args[1+i*2]) {
+				colors[i] = &ofdgo.FillColor{}
+				if err := e.setEditorColor(colors[i], args[1+i*2].String()); err != nil {
+					return style, err
+				}
+			}
+		}
+		style.FillColor, style.StrokeColor = colors[0], (*ofdgo.StrokeColor)(colors[1])
+		if !isNilValue(args[4]) {
+			value := args[4].Float()
+			style.LineWidth = &value
+		}
+	}
+	return style, nil
+}
+
+// compositeIndexes 将画布成员路径转换为同一范围的序号
+// 入参: key 父路径, ids 成员路径
+// 返回: []int 成员序号, error 错误信息
+func (e *businessEngine) compositeIndexes(key string, ids []string) ([]int, error) {
+	indexes := make([]int, 0, len(ids))
+	for _, id := range ids {
+		part, found := strings.CutPrefix(id, key+"/")
+		if !found {
+			return nil, fmt.Errorf("selection is outside composite")
+		}
+		i, err := strconv.Atoi(part)
+		if err != nil || i < 0 {
+			return nil, fmt.Errorf("invalid composite member")
+		}
+		indexes = append(indexes, i)
+	}
+	return indexes, nil
+}
+
+// changeCompositeText 修改内部文字，嵌入字体前校验选区用字
+// 入参: page 页面索引, path 父路径, indexes 成员序号, operation 操作, args 内容及样式
+// 返回: error 错误信息
+func (e *businessEngine) changeCompositeText(page int, path ofdgo.ObjectPath, indexes []int, operation string, args []platformValue) error {
+	var value *string
+	if operation == "text" {
+		if len(indexes) != 1 {
+			return fmt.Errorf("text editing requires one member")
+		}
+		if !isNilValue(args[0]) {
+			text := args[0].String()
+			value = &text
+		}
+		args = args[1:]
+	}
+	style := ofdgo.TextStyle{Size: args[1].Float()}
+	if len(args) > 3 {
+		style.Reflow = args[3].Bool()
+	}
+	if !isNilValue(args[0]) {
+		data, err := e.bytesFromJS(args[0])
+		if err != nil {
+			return err
+		}
+		members, err := e.currentEditor.CompositeObjectsAt(page, path, indexes)
+		if err != nil {
+			return err
+		}
+		var text strings.Builder
+		for _, member := range members {
+			if !member.Capabilities.ReplaceFont {
+				return fmt.Errorf("composite font replacement is not supported")
+			}
+			if value != nil {
+				text.WriteString(*value)
+			} else if member.Object.Type == "TextObject" {
+				if member.Object.TextObject == nil {
+					return fmt.Errorf("composite member is not text")
+				}
+				text.WriteString(member.Object.TextObject.Text())
+			} else {
+				rich, _, _, richErr := e.currentEditor.CompositeRichText(page, member)
+				if richErr != nil {
+					return richErr
+				}
+				text.WriteString(rich.Text())
+			}
+		}
+		if err := e.checkFontGlyphs(data, text.String()); err != nil {
+			return err
+		}
+		style.Font, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+		if err != nil {
+			return err
+		}
+	}
+	if !isNilValue(args[2]) {
+		var fill ofdgo.FillColor
+		if err := e.setEditorColor(&fill, args[2].String()); err != nil {
+			return err
+		}
+		style.Color = fill.Value
+	}
+	if value != nil {
+		return e.currentEditor.UpdateCompositeText(page, path, indexes[0], *value, style)
+	}
+	return e.currentEditor.StyleCompositeText(page, path, indexes, style)
+}
+
+// editorFont 读取对象编辑使用的字体，匹配的外部字体不嵌入文档
+// 入参: args 字体资源标识、可选的原字形映射标记、可选页面索引与对象路径
+// 返回: any 字体数据, error 错误信息
+func (e *businessEngine) editorFont(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	fontID := args[0].String()
+	var data []byte
+	var err error
+	if len(args) > 2 && args[2].Type() == platformTypeNumber {
+		pageIndex := args[2].Int()
+		var targetPath ofdgo.ObjectPath
+		if len(args) > 3 {
+			if objectKey := optionalString(args[3]); objectKey != "" {
+				targetPath, err = e.compositePath(objectKey)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		data, err = e.currentEditor.FontDataAt(pageIndex, targetPath, fontID)
+	} else {
+		data, err = e.currentEditor.FontData(fontID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	mapped := len(args) > 1 && args[1].Bool()
+	_, data, _, _, err = basefont.FixDataAggressive(data, mapped, false)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"bytes": bytesToJS(data)}), nil
+}
+
+// editorObjectAt 读取页面对象或复合对象成员的有效样式快照
+// 入参: page 页面索引, key 界面对象路径
+// 返回: ofdgo.GraphicObject 对象快照, error 错误信息
+func (e *businessEngine) editorObjectAt(page int, key string) (ofdgo.GraphicObject, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return ofdgo.GraphicObject{}, err
+	}
+	if separator := strings.LastIndex(key, "/"); separator >= 0 {
+		path, err := e.compositePath(key[:separator])
+		if err != nil {
+			return ofdgo.GraphicObject{}, err
+		}
+		member, err := strconv.Atoi(key[separator+1:])
+		if err != nil {
+			return ofdgo.GraphicObject{}, err
+		}
+		members, err := e.currentEditor.CompositeObjectsAt(page, path, []int{member})
+		if err != nil {
+			return ofdgo.GraphicObject{}, err
+		}
+		return members[0].Object, nil
+	}
+	return e.currentEditor.Object(page, key)
+}
+
+// previewText 生成保留原定位的输入预览，不修改文档或历史
+// 入参: args 页码、对象路径、新文字、可选字体数据、字号及重排标记
+// 返回: any 定位段及字体样式, error 错误信息
+func (e *businessEngine) previewText(args []platformValue) (any, error) {
+	pageIndex := args[0].Int()
+	key := args[1].String()
+	object, err := e.editorObjectAt(pageIndex, key)
+	if err != nil {
+		return nil, err
+	}
+	if object.Type != "TextObject" || object.TextObject == nil {
+		return nil, fmt.Errorf("object is not text")
+	}
+	targetPath, err := e.compositePath(key)
+	if err != nil {
+		return nil, err
+	}
+	text := object.TextObject
+	editor := e.currentEditor
+	customEditor := false
+	fontID := ""
+	if len(args) > 3 && !isNilValue(args[3]) {
+		data, err := e.bytesFromJS(args[3])
+		if err != nil {
+			return nil, err
+		}
+		editor = ofdgo.NewEditor()
+		defer func() { _ = editor.Close() }()
+		editor.SetRuntime(e.runtime)
+		fontID, err = editor.AddFont(ofdgo.FontFile{Data: data}, 0)
+		if err != nil {
+			return nil, err
+		}
+		text.Font = ""
+		customEditor = true
+	}
+	if len(args) > 4 && args[4].Float() != text.Size || len(args) > 5 && optionalBool(args[5]) {
+		if fontID != "" {
+			text.Font = fontID
+		}
+		var x, y float64
+		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
+			x, _ = strconv.ParseFloat(text.TextCode[0].X, 64)
+			y, _ = strconv.ParseFloat(text.TextCode[0].Y, 64)
+		}
+		text.Size = args[4].Float()
+		_, layout := text.TextLayout()
+		if customEditor {
+			err = editor.LayoutText(text, args[2].String(), layout)
+		} else {
+			err = editor.LayoutTextAt(pageIndex, targetPath, text, args[2].String(), layout)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
+			baseline, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
+			for i := range text.TextCode {
+				code := &text.TextCode[i]
+				cx, _ := strconv.ParseFloat(code.X, 64)
+				cy, _ := strconv.ParseFloat(code.Y, 64)
+				code.X, code.Y = fmt.Sprint(cx+x), fmt.Sprint(cy+y-baseline)
+			}
+		}
+	} else {
+		if customEditor {
+			err = editor.RewriteTextWithFont(text, args[2].String(), fontID)
+		} else {
+			err = editor.RewriteTextWithFontAt(pageIndex, targetPath, text, args[2].String(), fontID)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	glyphs := make(map[int]string)
+	glyphCounts := make(map[int]int)
+	if fontID == "" {
+		for _, transform := range text.CGTransform {
+			if transform.CodeCount != transform.GlyphCount && transform.GlyphCount != 1 {
+				continue
+			}
+			for i, value := range strings.Fields(transform.Glyphs) {
+				glyph, err := strconv.ParseUint(value, 10, 16)
+				if err != nil {
+					return nil, err
+				}
+				glyphs[transform.CodePosition+i] = string(rune(0xF0000 + glyph))
+			}
+			if transform.GlyphCount == 1 && transform.CodeCount > 1 {
+				glyphCounts[transform.CodePosition] = transform.CodeCount
+			}
+		}
+	}
+	var runs []any
+	var x, y float64
+	value, offset, glyphOffset := []rune(text.Text()), 0, 0
+	for _, code := range text.TextCode {
+		if code.X != "" {
+			x, _ = strconv.ParseFloat(code.X, 64)
+		}
+		if code.Y != "" {
+			y, _ = strconv.ParseFloat(code.Y, 64)
+		}
+		line := offset < len(value) && value[offset] == '\n'
+		if line {
+			offset++
+		}
+		content := (ofdgo.TextObject{TextCode: []ofdgo.TextCode{code}}).Text()
+		code.X, code.Y = fmt.Sprint(x), fmt.Sprint(y)
+		positioner := ofdgo.NewTextPositioner(code, text.ReadDirection)
+		positions := make([][2]float64, len([]rune(content)))
+		var point ofdgo.Point
+		remaining := 0
+		for i := range positions {
+			if remaining == 0 {
+				point = positioner.Next()
+				remaining = max(1, glyphCounts[glyphOffset+i])
+			}
+			positions[i] = [2]float64{point.X, point.Y}
+			remaining--
+		}
+		glyphOffset += len(positions)
+		runs = append(runs, map[string]any{"text": content, "x": x, "y": y, "positions": positions, "line": line})
+		offset += len(positions)
+	}
+	scale := text.HScale
+	if scale == 0 {
+		scale = 1
+	}
+	return map[string]any{"runs": runs, "glyphs": glyphs, "glyphCounts": glyphCounts, "scale": scale, "rotation": text.CharDirection, "weight": text.Weight, "italic": text.Italic}, nil
+}
+
+// readTextSelection 将画布路径转换为同一容器的库层文字选区
+// 入参: ids 图元路径列表
+// 返回: ofdgo.TextSelection 文字选区, error 路径错误
+func (e *businessEngine) readTextSelection(ids []string) (ofdgo.TextSelection, error) {
+	selection := ofdgo.TextSelection{IDs: ids}
+	if err := e.requireActiveEditor(); err != nil {
+		return selection, err
+	}
+	if len(ids) == 0 {
+		return selection, fmt.Errorf("text selection is empty")
+	}
+	if index := strings.LastIndex(ids[0], "/"); index >= 0 {
+		key := ids[0][:index]
+		path, err := e.compositePath(key)
+		if err != nil {
+			return selection, err
+		}
+		indexes, err := e.compositeIndexes(key, ids)
+		return ofdgo.TextSelection{Root: &path, Indexes: indexes}, err
+	}
+	for _, id := range ids {
+		if strings.Contains(id, "/") {
+			return selection, fmt.Errorf("text selection crosses containers")
+		}
+	}
+	return selection, nil
+}
+
+// detectParagraph 探测指定文字对象所属的逻辑段落并返回流式富文本模型与所需字体
+// 仅当聚合出多个对象且可安全重排时返回整段信息，独立单行返回single=true
+// 入参: args 页码和种子对象标识
+// 返回: any 段落聚合结果, error 探测错误
+func (e *businessEngine) detectParagraph(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	pageIndex := args[0].Int()
+	seedKey := args[1].String()
+	path, err := e.compositePath(seedKey)
+	if err != nil {
+		return nil, err
+	}
+	paragraph, err := e.currentEditor.DetectTextParagraph(pageIndex, path)
+	if err != nil {
+		return successResult(map[string]any{"single": true}), nil
+	}
+	var ids []string
+	if paragraph.Selection.Root != nil {
+		prefix := seedKey[:strings.LastIndex(seedKey, "/")]
+		for _, idx := range paragraph.Selection.Indexes {
+			ids = append(ids, fmt.Sprintf("%s/%d", prefix, idx))
+		}
+	} else {
+		ids = append(ids, paragraph.Selection.IDs...)
+	}
+	if len(ids) <= 1 || !paragraph.Reflow {
+		return successResult(map[string]any{"single": true}), nil
+	}
+	pageBox, err := e.editorPageBox(pageIndex)
+	if err != nil {
+		return nil, err
+	}
+	bounds := paragraph.Bounds
+	bounds.X -= pageBox.X
+	bounds.Y -= pageBox.Y
+	frame := map[string]any{
+		"width":  bounds.W,
+		"height": bounds.H,
+		"matrix": e.editorMatrix(ofdgo.TranslationMatrix(bounds.X, bounds.Y)),
+	}
+	fonts := make(map[string][]byte)
+	for _, run := range paragraph.RichText.Runs {
+		if run.Text == "" || fonts[run.Format.Font] != nil {
+			continue
+		}
+		raw, fontErr := e.currentEditor.FontDataAt(pageIndex, path, run.Format.Font)
+		if fontErr != nil {
+			return nil, fontErr
+		}
+		fonts[run.Format.Font] = raw
+	}
+	data, err := json.Marshal(map[string]any{
+		"single":    false,
+		"ids":       ids,
+		"lineCount": paragraph.LineCount,
+		"model":     e.browserRichText(paragraph.RichText),
+		"frame":     frame,
+		"bounds":    e.editorBox(bounds),
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := platformParseJSON(data)
+	fontList := make([]any, 0, len(fonts))
+	for key, raw := range fonts {
+		_, fixed, _, _, fixErr := basefont.FixDataAggressive(raw, false, false)
+		if fixErr != nil {
+			return nil, fixErr
+		}
+		fontList = append(fontList, map[string]any{"key": key, "data": bytesToJS(fixed)})
+	}
+	result["fonts"] = fontList
+	return successResult(result), nil
+}
+
+// detectParagraphs 批量探测当前页面全部顶层可编辑逻辑段落并返回视口坐标信息
+// 入参: args 零基页面索引
+// 返回: any 逻辑段落数组, error 探测错误
+func (e *businessEngine) detectParagraphs(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) == 0 {
+		return nil, fmt.Errorf("missing page index")
+	}
+	pageIndex := args[0].Int()
+	paragraphs, err := e.currentEditor.DetectTextParagraphs(pageIndex)
+	if err != nil {
+		return nil, err
+	}
+	pageBox, err := e.editorPageBox(pageIndex)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]map[string]any, 0, len(paragraphs))
+	for _, paragraph := range paragraphs {
+		bounds := paragraph.Bounds
+		bounds.X -= pageBox.X
+		bounds.Y -= pageBox.Y
+		items = append(items, map[string]any{
+			"ids":             slices.Clone(paragraph.Selection.IDs),
+			"lineCount":       paragraph.LineCount,
+			"lineHeight":      paragraph.LineHeight,
+			"firstLineIndent": paragraph.FirstLineIndent,
+			"align":           paragraph.Align,
+			"reflow":          paragraph.Reflow,
+			"model":           e.browserRichText(paragraph.RichText),
+			"frame": map[string]any{
+				"width":  bounds.W,
+				"height": bounds.H,
+				"matrix": e.editorMatrix(ofdgo.TranslationMatrix(bounds.X, bounds.Y)),
+			},
+			"bounds": e.editorBox(bounds),
+		})
+	}
+	return items, nil
+}
+
+// commitParagraph 原子提交智能聚合段落的流式富文本修改并按需防重叠顺延同栏下方内容
+// 入参: args 页码、成员路径列表、富文本JSON、视口段落框、可选字体集合和顺延开关
+// 返回: any 文档及新选区信息, error 提交错误
+func (e *businessEngine) commitParagraph(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	ids := e.stringsFromJS(args[1])
+	selection, err := e.readTextSelection(ids)
+	if err != nil {
+		return nil, err
+	}
+	value, err := e.readRichText(args[2])
+	if err != nil {
+		return nil, err
+	}
+	pageBox, err := e.editorPageBox(page)
+	if err != nil {
+		return nil, err
+	}
+	frame := args[3]
+	origin := ofdgo.Point{X: frame.Get("x").Float() + pageBox.X, Y: frame.Get("y").Float() + pageBox.Y}
+	width := frame.Get("width").Float()
+	shiftFollowing := len(args) > 5 && optionalBool(args[5])
+	var selected []string
+	result, err := e.changeObjects(func() error {
+		if len(args) > 4 {
+			if err := e.importRichTextFonts(&value, args[4]); err != nil {
+				return err
+			}
+		}
+		analysis, err := e.currentEditor.AnalyzeTextSelection(page, selection)
+		if err != nil {
+			return err
+		}
+		edit := ofdgo.TextSelectionEdit{Reflow: &value, Width: width, Origin: &origin, ShiftFollowing: shiftFollowing}
+		if err := e.currentEditor.UpdateTextSelection(page, analysis.Selection, edit); err != nil {
+			return err
+		}
+		first := analysis.Parts[0]
+		if analysis.Selection.Root == nil {
+			selected = []string{first.ID}
+		} else {
+			keptIndex := first.Index
+			for _, part := range analysis.Parts[1:] {
+				if part.Index < first.Index {
+					keptIndex--
+				}
+			}
+			key := ids[0][:strings.LastIndex(ids[0], "/")]
+			selected = []string{fmt.Sprintf("%s/%d", key, keptIndex)}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	info, ok := result.(editorInfo)
+	if !ok {
+		return result, nil
+	}
+	return editorSelectionInfo{editorInfo: info, SelectedIDs: selected}, nil
+}
+
+// textSelection 分析联合文字并加载预览所需字体，不改变文档资源
+// 入参: args 页码和图元路径列表
+// 返回: any 文字选区、定位预览和字体, error 分析错误
+func (e *businessEngine) textSelection(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	selection, err := e.readTextSelection(e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	pageIndex := args[0].Int()
+	pageBox, err := e.editorPageBox(pageIndex)
+	if err != nil {
+		return nil, err
+	}
+	analysis, err := e.currentEditor.AnalyzeTextSelection(pageIndex, selection)
+	if err != nil {
+		return nil, err
+	}
+	source, err := e.textSelectionSource(analysis.Parts, analysis.Bounds, analysis.Text, true)
+	if err != nil {
+		return nil, err
+	}
+	first := analysis.Parts[0].TextObject
+	originX, originY := analysis.Parts[0].Matrix.Transform(0, 0)
+	unitX, unitY := analysis.Parts[0].Matrix.Transform(0, 1)
+	scaleY := math.Hypot(unitX-originX, unitY-originY)
+	if scaleY == 0 {
+		scaleY = 1
+	}
+	bounds := analysis.Bounds
+	bounds.X -= pageBox.X
+	bounds.Y -= pageBox.Y
+	item := e.editorBox(bounds)
+	item["text"], item["font"], item["size"] = analysis.Text, first.Font, first.Size*scaleY
+	item["color"] = e.richTextColorHex(analysis.Parts[0].Color)
+	item["alpha"] = 255
+	if first.Alpha != nil {
+		item["alpha"] = *first.Alpha
+	}
+	item["capabilities"] = map[string]any{"textContent": true, "rewriteText": analysis.Replace, "replaceFont": true, "paint": true, "reflow": analysis.Reflow, "layoutKnown": false}
+	item["textFrame"] = map[string]any{"width": bounds.W, "height": bounds.H, "matrix": e.editorMatrix(ofdgo.TranslationMatrix(bounds.X, bounds.Y))}
+	templateID := ""
+	var fontPath ofdgo.ObjectPath
+	if selection.Root != nil {
+		templateID = selection.Root.Template
+		fontPath = *selection.Root
+	}
+	if fontName := e.resolveFontName(pageIndex, templateID, first.Font, nil); fontName != "" {
+		item["fontName"] = fontName
+	}
+	data, err := json.Marshal(map[string]any{"item": item, "source": source})
+	if err != nil {
+		return nil, err
+	}
+	result := platformParseJSON(data)
+	fonts := []any{}
+	seen := make(map[string]bool)
+	for _, part := range analysis.Parts {
+		id := part.TextObject.Font
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		data, err := e.currentEditor.FontDataAt(pageIndex, fontPath, id)
+		if err != nil {
+			return nil, err
+		}
+		_, data, _, _, err = basefont.FixDataAggressive(data, true, false)
+		if err != nil {
+			return nil, err
+		}
+		font := map[string]any{}
+		font["id"] = id
+		font["bytes"] = bytesToJS(data)
+		fonts = append(fonts, font)
+	}
+	result["fonts"] = fonts
+	return successResult(result), nil
+}
+
+// textSelectionSource 将库层逐字定位转换为选区局部坐标及分段字体样式
+// 入参: parts 预览文字图元, box 原始选区边界, value 完整原文, mapped 是否使用原字形映射
+// 返回: map[string]any 定位预览, error 字形映射错误
+func (e *businessEngine) textSelectionSource(parts []ofdgo.TextSelectionPart, box ofdgo.Box, value string, mapped bool) (map[string]any, error) {
+	runs := make([]any, 0, len(parts))
+	glyphs := make(map[int]string)
+	offset := 0
+	logical, cursor := []rune(value), 0
+	for _, part := range parts {
+		if part.Deleted {
+			continue
+		}
+		text := part.TextObject
+		originX, originY := part.Matrix.Transform(0, 0)
+		x1, y1 := part.Matrix.Transform(1, 0)
+		x2, y2 := part.Matrix.Transform(0, 1)
+		sx, sy := math.Hypot(x1-originX, y1-originY), math.Hypot(x2-originX, y2-originY)
+		if sy == 0 {
+			sy = 1
+		}
+		if sx == 0 {
+			sx = sy
+		}
+		scale := text.HScale
+		if scale == 0 {
+			scale = 1
+		}
+		for _, transform := range text.CGTransform {
+			if !mapped {
+				break
+			}
+			if transform.CodeCount != transform.GlyphCount {
+				return nil, fmt.Errorf("text selection contains ambiguous glyph mapping")
+			}
+			for i, value := range strings.Fields(transform.Glyphs) {
+				glyph, err := strconv.ParseUint(value, 10, 16)
+				if err != nil {
+					return nil, err
+				}
+				glyphs[offset+transform.CodePosition+i] = string(rune(0xF0000 + glyph))
+			}
+		}
+		alpha := 255
+		if text.Alpha != nil {
+			alpha = int(*text.Alpha)
+		}
+		chars := []rune(strings.ReplaceAll(text.Text(), "\n", ""))
+		if len(chars) != len(part.Points) {
+			return nil, fmt.Errorf("text selection positions do not match characters")
+		}
+		for i, char := range chars {
+			x, y := part.Matrix.Transform(part.Points[i].X, part.Points[i].Y)
+			line := false
+			for cursor < len(logical) && logical[cursor] == '\n' {
+				if line || len(runs) == 0 {
+					runs = append(runs, map[string]any{"text": "", "x": x - box.X, "y": y - box.Y - text.Size*sy,
+						"positions": [][2]float64{}, "line": line, "font": text.Font, "size": text.Size * sy})
+				}
+				line = true
+				cursor++
+			}
+			if cursor >= len(logical) || logical[cursor] != char {
+				return nil, fmt.Errorf("text selection preview does not match content")
+			}
+			cursor++
+			runs = append(runs, map[string]any{"text": string(char), "x": x - box.X, "y": y - box.Y,
+				"positions": [][2]float64{{x - box.X, y - box.Y}}, "line": line, "font": text.Font,
+				"size": text.Size * sy, "scale": scale * sx / sy, "rotation": 0,
+				"weight": text.Weight, "italic": text.Italic, "alpha": alpha, "color": e.richTextColorHex(part.Color)})
+		}
+		offset += len(chars)
+	}
+	for cursor < len(logical) && logical[cursor] == '\n' && len(runs) > 0 {
+		last := runs[len(runs)-1].(map[string]any)
+		runs = append(runs, map[string]any{"text": "", "x": float64(0), "y": last["y"].(float64) + last["size"].(float64),
+			"positions": [][2]float64{}, "line": true, "font": last["font"], "size": last["size"]})
+		cursor++
+	}
+	if cursor != len(logical) {
+		return nil, fmt.Errorf("text selection preview is incomplete")
+	}
+	return map[string]any{"runs": runs, "glyphs": glyphs}, nil
+}
+
+// readTextSelectionEdit 将完整草稿转为码点范围修改或显式富文本重排
+// 入参: args 编辑参数, analysis 原始选区
+// 返回: ofdgo.TextSelectionEdit 修改内容, error 参数错误
+func (e *businessEngine) readTextSelectionEdit(args []platformValue, analysis ofdgo.TextSelectionAnalysis) (ofdgo.TextSelectionEdit, error) {
+	old, next := []rune(analysis.Text), []rune(args[2].String())
+	start, end, tail := 0, len(old), len(next)
+	for start < end && start < tail && old[start] == next[start] {
+		start++
+	}
+	for end > start && tail > start && old[end-1] == next[tail-1] {
+		end--
+		tail--
+	}
+	edit := ofdgo.TextSelectionEdit{Start: start, End: end, Text: string(next[start:tail])}
+	if !isNilValue(args[3]) {
+		var err error
+		edit.FontData, err = e.bytesFromJS(args[3])
+		if err != nil {
+			return edit, err
+		}
+	}
+	if !isNilValue(args[4]) {
+		edit.Size = args[4].Float()
+	}
+	if !isNilValue(args[5]) {
+		value := args[5].String()
+		if len(value) != 7 || value[0] != '#' {
+			return edit, fmt.Errorf("invalid RGB color %q", value)
+		}
+		rgb, err := hex.DecodeString(value[1:])
+		if err != nil {
+			return edit, err
+		}
+		edit.Color = fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2])
+	}
+	if len(args) > 6 && optionalBool(args[6]) && len(next) > 0 {
+		value := analysis.RichText
+		var replacement []ofdgo.RichTextRun
+		if tail > start {
+			part, err := value.Slice(start, start)
+			if tail-start == end-start {
+				part, err = value.Slice(start, end)
+			}
+			if err != nil {
+				return edit, err
+			}
+			if tail-start == end-start {
+				offset := start
+				for _, run := range part.Runs {
+					count := len([]rune(run.Text))
+					replacement = append(replacement, ofdgo.RichTextRun{Text: string(next[offset : offset+count]), Format: run.Format})
+					offset += count
+				}
+			} else {
+				replacement = []ofdgo.RichTextRun{{Text: edit.Text, Format: part.Runs[0].Format}}
+			}
+		}
+		if err := value.Replace(start, end, replacement); err != nil {
+			return edit, err
+		}
+		value.Layout.AutoBidi = true
+		edit.Reflow = &value
+	}
+	return edit, nil
+}
+
+// previewTextSelection 预览联合修改，不改变文档资源及撤销记录
+// 入参: args 页码、图元路径、内容、字体数据、字号、颜色和重排标记
+// 返回: any 定位预览, error 编辑错误
+func (e *businessEngine) previewTextSelection(args []platformValue) (any, error) {
+	selection, err := e.readTextSelection(e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	analysis, err := e.currentEditor.AnalyzeTextSelection(args[0].Int(), selection)
+	if err != nil {
+		return nil, err
+	}
+	edit, err := e.readTextSelectionEdit(args, analysis)
+	if err != nil {
+		return nil, err
+	}
+	preview, err := e.currentEditor.PreviewTextSelection(args[0].Int(), analysis.Selection, edit)
+	if err != nil {
+		return nil, err
+	}
+	return e.textSelectionSource(preview.Parts, analysis.Bounds, preview.Text, len(edit.FontData) == 0)
+}
+
+// updateTextSelection 原子提交联合修改并恢复删除或重排后的选区
+// 入参: args 页码、图元路径、内容、字体数据、字号、颜色和重排标记
+// 返回: any 文档及选区信息, error 编辑错误
+func (e *businessEngine) updateTextSelection(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	ids := e.stringsFromJS(args[1])
+	selection, err := e.readTextSelection(ids)
+	if err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	analysis, err := e.currentEditor.AnalyzeTextSelection(page, selection)
+	if err != nil {
+		return nil, err
+	}
+	edit, err := e.readTextSelectionEdit(args, analysis)
+	if err != nil {
+		return nil, err
+	}
+	var updated ofdgo.TextSelection
+	result, err := e.changeAtomicObjects(func() error {
+		var updateErr error
+		updated, updateErr = e.currentEditor.UpdateTextSelectionWithResult(page, analysis.Selection, edit)
+		return updateErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	selected := append([]string{}, updated.IDs...)
+	for _, index := range updated.Indexes {
+		key := ids[0][:strings.LastIndex(ids[0], "/")]
+		selected = append(selected, fmt.Sprintf("%s/%d", key, index))
+	}
+	return editorSelectionInfo{editorInfo: result.(editorInfo), SelectedIDs: selected}, nil
+}
+
+// updateText 修改文字，null内容保留定位且允许替换字体，null字体数据和颜色沿用对象属性
+// 入参: args 页码、对象标识、内容、字体数据、字号、颜色及可选重排标记
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) updateText(args []platformValue) (any, error) {
+	return e.changeObjects(func() error { return e.applyTextUpdate(args) })
+}
+
+// applyTextUpdate 在当前事务中修改文字及字体，不刷新会话
+// 入参: args 页码、对象标识、内容、字体数据、字号、颜色及可选重排标记
+// 返回: error 字体、排版或提交错误
+func (e *businessEngine) applyTextUpdate(args []platformValue) error {
+	page, id := args[0].Int(), args[1].String()
+	object, err := e.currentEditor.Object(page, id)
+	if err != nil {
+		return err
+	}
+	if object.Type != "TextObject" || object.TextObject == nil {
+		return fmt.Errorf("object %q is not text", id)
+	}
+	if !isNilValue(args[3]) {
+		data, err := e.bytesFromJS(args[3])
+		if err != nil {
+			return err
+		}
+		value := object.TextObject.Text()
+		if !isNilValue(args[2]) {
+			value = args[2].String()
+		}
+		if err := e.checkFontGlyphs(data, value); err != nil {
+			return err
+		}
+		object.TextObject.Font, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+		if err != nil {
+			return err
+		}
+	}
+	if !isNilValue(args[2]) {
+		if args[4].Float() == object.TextObject.Size || len(args) > 6 && optionalBool(args[6]) {
+			style := ofdgo.TextStyle{Reflow: len(args) > 6 && optionalBool(args[6])}
+			if style.Reflow {
+				style.Size = args[4].Float()
+			}
+			if !isNilValue(args[3]) {
+				style.Font = object.TextObject.Font
+			}
+			if !isNilValue(args[5]) {
+				var fill ofdgo.FillColor
+				if err := e.setEditorColor(&fill, args[5].String()); err != nil {
+					return err
+				}
+				style.Color = fill.Value
+			}
+			return e.currentEditor.UpdateTextContent(page, id, args[2].String(), style)
+		}
+		object.TextObject.Size = args[4].Float()
+		_, layout := object.TextObject.TextLayout()
+		if err := e.currentEditor.LayoutText(object.TextObject, args[2].String(), layout); err != nil {
+			return err
+		}
+	} else if len(args) > 4 && !isNilValue(args[4]) && args[4].Type() == platformTypeNumber {
+		if size := args[4].Float(); size > 0 {
+			object.TextObject.Size = size
+		}
+	}
+	if !isNilValue(args[5]) {
+		if err := e.setTextColor(object.TextObject, args[5].String()); err != nil {
+			return err
+		}
+	}
+	return e.currentEditor.UpdateObject(page, id, object)
+}
+
+// checkFontGlyphs 只检查候选字体，不注册资源或改变文档
+// 入参: data 字体数据, value 待替换文字
+// 返回: error 缺字或字体格式错误
+func (e *businessEngine) checkFontGlyphs(data []byte, value string) error {
+	missing, err := (ofdgo.FontFile{Data: data}).MissingGlyphs(0, value)
+	if err != nil {
+		return err
+	}
+	if missing != "" {
+		return &ofdgo.MissingGlyphError{Characters: missing}
+	}
+	return nil
+}
+
+// checkTextFont 为画布输入预检候选字体
+// 入参: args 字体数据和输入文字
+// 返回: any 空结果, error 缺字或字体格式错误
+func (e *businessEngine) checkTextFont(args []platformValue) (any, error) {
+	data, err := e.bytesFromJS(args[0])
+	if err != nil {
+		return nil, err
+	}
+	return nil, e.checkFontGlyphs(data, args[1].String())
+}
+
+// styleText 批量修改文字样式，字体预检通过后交由库原子提交
+// 入参: args 页码、对象标识、字体数据、字号和颜色，null字体与颜色保持原值
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) styleText(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page, ids := args[0].Int(), e.stringsFromJS(args[1])
+		style := ofdgo.TextStyle{Size: args[3].Float()}
+		if !isNilValue(args[2]) {
+			data, err := e.bytesFromJS(args[2])
+			if err != nil {
+				return err
+			}
+			var value strings.Builder
+			for _, id := range ids {
+				object, err := e.editorObjectAt(page, id)
+				if err != nil {
+					return err
+				}
+				if object.Type == "TextObject" {
+					if object.TextObject == nil {
+						return fmt.Errorf("object %q is not text", id)
+					}
+					value.WriteString(object.TextObject.Text())
+				} else {
+					path, err := e.compositePath(id)
+					if err != nil {
+						return err
+					}
+					text, err := e.currentEditor.TargetRichText(page, path)
+					if err != nil {
+						return err
+					}
+					value.WriteString(text.Text())
+				}
+			}
+			if err := e.checkFontGlyphs(data, value.String()); err != nil {
+				return err
+			}
+			style.Font, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+			if err != nil {
+				return err
+			}
+		}
+		if !isNilValue(args[4]) {
+			var color ofdgo.FillColor
+			if err := e.setEditorColor(&color, args[4].String()); err != nil {
+				return err
+			}
+			style.Color = color.Value
+		}
+		paths, err := e.editorTargetPaths(ids)
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.StyleTargetsText(page, paths, style)
+	})
+}
+
+// formatText 批量修改选区格式，未指定的属性保持各自原值
+// 入参: args 页面索引、完整路径数组、格式JSON及可选显式重排标志
+// 返回: any 文档信息, error 校验或提交错误
+func (e *businessEngine) formatText(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+		if err != nil {
+			return err
+		}
+		var patch ofdgo.TextFormatPatch
+		if err := json.Unmarshal([]byte(args[2].String()), &patch); err != nil {
+			return err
+		}
+		for _, value := range []*string{patch.Color, patch.Background} {
+			if value == nil || *value == "" {
+				continue
+			}
+			var color ofdgo.FillColor
+			if err := e.setEditorColor(&color, *value); err != nil {
+				return err
+			}
+			*value = color.Value
+		}
+		if len(args) > 3 && optionalBool(args[3]) {
+			return e.currentEditor.ReflowTargetsText(args[0].Int(), paths, patch)
+		}
+		return e.currentEditor.FormatTargetsText(args[0].Int(), paths, patch)
+	})
+}
+
+// styleTextFonts 预检并原子导入各款式字体，批量替换文字字体及粗斜体
+// 入参: args 页面索引、完整路径、款式映射JSON、字体数据集合及重排标记
+// 返回: any 文档信息, error 字体或编辑错误
+func (e *businessEngine) styleTextFonts(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+		if err != nil {
+			return err
+		}
+		var changes []ofdgo.TextFontChange
+		if err := json.Unmarshal([]byte(args[2].Get("changes").String()), &changes); err != nil {
+			return err
+		}
+		fonts := make(map[string]string)
+		input := args[2].Get("fonts")
+		if isArrayValue(input) {
+			for index := 0; index < input.Length(); index++ {
+				entry := input.Index(index)
+				data, err := e.bytesFromJS(entry.Get("data"))
+				if err != nil {
+					return err
+				}
+				if err := e.checkFontGlyphs(data, entry.Get("text").String()); err != nil {
+					return err
+				}
+				id, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+				if err != nil {
+					return err
+				}
+				fonts[entry.Get("key").String()] = id
+			}
+		}
+		for index := range changes {
+			if id, ok := fonts[changes[index].To.Font]; ok {
+				changes[index].To.Font = id
+			}
+		}
+		return e.currentEditor.StyleTargetsFonts(args[0].Int(), paths, changes, optionalBool(args[2].Get("reflow")))
+	})
+}
+
+// layoutTexts 批量修改段落增量，未指定的选项沿用各对象原值
+// 入参: args 页面索引、完整路径数组和段落JSON
+// 返回: any 文档信息, error 校验或提交错误
+func (e *businessEngine) layoutTexts(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+		if err != nil {
+			return err
+		}
+		var patch struct {
+			ofdgo.RichTextParagraph
+			Wrap *bool `json:"wrap"`
+		}
+		if err := json.Unmarshal([]byte(args[2].String()), &patch); err != nil {
+			return err
+		}
+		return e.currentEditor.LayoutTargetsText(args[0].Int(), paths, patch.RichTextParagraph, patch.Wrap)
+	})
+}
+
+// pageFontName 按当前页面局部资源优先查找字体名称，不触发全书页面扫描
+// 入参: index 页面索引, id 字体资源标识
+// 返回: string 字体名称
+func (e *businessEngine) pageFontName(index int, id string) string {
+	if e.currentSession == nil || e.currentSession.Reader == nil || id == "" {
+		return ""
+	}
+	source, _ := e.currentSession.pageContent(index)
+	if font, ok := e.currentSession.Reader.PageFont(source, id); ok {
+		return font.FontName
+	}
+	return ""
+}
+
+// templateFontLookup 构造带缓存的模板局部字体名称查询器，单次作用域内最多读取一次模板页内容
+// 入参: ctx 取消Context, revision 编辑器修订版, templateID 模板标识, tplPage 可选模板页定义
+// 返回: func(string) string 字体标识到字体名称的查询闭包
+func (e *businessEngine) templateFontLookup(ctx context.Context, revision uint64, templateID string, tplPage ofdgo.Page) func(string) string {
+	if e.currentSession == nil || e.currentSession.Reader == nil || templateID == "" {
+		return nil
+	}
+	normID := normalizeTemplateID(templateID)
+	if normID == "" {
+		return nil
+	}
+	loaded := false
+	var tplContent *ofdgo.PageContent
+	local := make(map[string]string)
+	return func(fontID string) string {
+		if fontID == "" {
+			return ""
+		}
+		if name, ok := local[fontID]; ok {
+			return name
+		}
+		if name, ok := e.currentSession.editorObjCache.getTemplateFontName(revision, normID, fontID); ok {
+			local[fontID] = name
+			return name
+		}
+		if !loaded {
+			loaded = true
+			if tplPage.BaseLoc == "" && e.currentSession.doc != nil {
+				for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+					if normalizeTemplateID(tpl.ID) == normID {
+						tplPage = ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc}
+						break
+					}
+				}
+			}
+			if tplPage.BaseLoc != "" {
+				if content, err := e.currentSession.Reader.PageContentContext(ctx, tplPage); err == nil {
+					tplContent = content
+				}
+			}
+		}
+		if tplContent == nil {
+			return ""
+		}
+		name := ""
+		if font, ok := e.currentSession.Reader.PageFont(tplContent, fontID); ok {
+			name = font.FontName
+		}
+		local[fontID] = name
+		e.currentSession.editorObjCache.setTemplateFontNames(revision, normID, map[string]string{fontID: name})
+		return name
+	}
+}
+
+// templateFontName 优先按模板页局部资源查找字体名称并复用模板字体缓存
+// 入参: templateID 模板标识, id 字体资源标识
+// 返回: string 字体名称
+func (e *businessEngine) templateFontName(templateID, id string) string {
+	if e.currentSession == nil || e.currentSession.Reader == nil || e.currentSession.doc == nil || id == "" {
+		return ""
+	}
+	revision := e.currentSession.revision
+	if e.currentEditor != nil {
+		revision = e.currentEditor.Revision()
+	}
+	lookup := e.templateFontLookup(e.operationContext(), revision, templateID, ofdgo.Page{})
+	if lookup == nil {
+		return ""
+	}
+	return lookup(id)
+}
+
+// resolveFontName 按模板局部资源优先、页面局部与文档资源回退的顺序解析字体名称
+// 入参: pageIndex 页面索引, templateID 模板标识, fontID 字体资源标识, tplLookup 可选的已预备模板字体查询器
+// 返回: string 字体名称
+func (e *businessEngine) resolveFontName(pageIndex int, templateID, fontID string, tplLookup func(string) string) string {
+	if fontID == "" {
+		return ""
+	}
+	if tplLookup != nil {
+		if name := tplLookup(fontID); name != "" {
+			return name
+		}
+	} else if templateID != "" {
+		if name := e.templateFontName(templateID, fontID); name != "" {
+			return name
+		}
+	}
+	return e.pageFontName(pageIndex, fontID)
+}
+
+// editorRichText 将富文本复合图元作为一个文本框提供给编辑器
+// 入参: item 浏览器对象, object 标准复合图元, value 富文本, index 页面索引, local 局部编辑框, matrix 页面变换
+func (e *businessEngine) editorRichText(item map[string]any, object ofdgo.GraphicObject, value ofdgo.RichText, index int, local ofdgo.Box, matrix ofdgo.Matrix) {
+	e.editorRichTextScoped(item, object, value, index, local, matrix, "", nil)
+}
+
+// editorRichTextScoped 按指定模板或页面字体作用域将富文本复合图元转换为文本框
+// 入参: item 浏览器对象, object 标准复合图元, value 富文本, index 页面索引, local 局部编辑框, matrix 页面变换, templateID 模板标识, tplLookup 可选模板字体查询器
+func (e *businessEngine) editorRichTextScoped(item map[string]any, object ofdgo.GraphicObject, value ofdgo.RichText, index int, local ofdgo.Box, matrix ofdgo.Matrix, templateID string, tplLookup func(string) string) {
+	if len(value.Runs) == 0 || object.CompositeObject == nil || object.CompositeObject.Clips != nil {
+		return
+	}
+	width := local.W
+	_, contentBounds, err := e.currentEditor.LayoutRichText(value, width)
+	if err != nil {
+		return
+	}
+	height := contentBounds.Y + contentBounds.H
+	format, layout := value.Runs[0].Format, value.Layout
+	selection := contentBounds
+	if !value.AutoWidth || layout.Wrap {
+		selection = ofdgo.Box{W: width, H: height}
+	}
+	frame := matrix.TransformBox(selection)
+	var content strings.Builder
+	for _, run := range value.Runs {
+		content.WriteString(run.Text)
+	}
+	item["actualType"], item["type"], item["richText"] = object.Type, "TextObject", e.browserRichText(value)
+	item["text"], item["font"], item["fontName"], item["size"] = content.String(), format.Font, e.resolveFontName(index, templateID, format.Font, tplLookup), format.Size
+	item["color"] = e.richTextColorHex(format.Color)
+	item["bold"], item["italic"], item["underline"], item["strikeout"], item["shadow"] = format.Bold, format.Italic, format.Underline, format.Strikeout, format.Shadow
+	item["background"] = ""
+	if format.Background != "" {
+		item["background"] = e.richTextColorHex(format.Background)
+	}
+	item["wrap"], item["align"], item["paragraphHeight"] = layout.Wrap, layout.Align, layout.LineHeight
+	item["letterSpacing"], item["leftIndent"], item["rightIndent"], item["firstLineIndent"] = layout.LetterSpacing, layout.LeftIndent, layout.RightIndent, layout.FirstLineIndent
+	item["paragraphWidth"], item["bounds"] = width, e.editorBox(frame)
+	item["x"], item["y"], item["width"], item["height"] = frame.X, frame.Y, frame.W, frame.H
+	item["textFrame"] = map[string]any{"width": width, "height": height, "matrix": e.editorMatrix(matrix)}
+	capabilities := item["capabilities"].(map[string]any)
+	for _, key := range []string{"textContent", "rewriteText", "replaceFont", "reflow", "layoutKnown", "paint"} {
+		capabilities[key] = true
+	}
+	capabilities["children"], capabilities["ungroup"] = false, false
+	capabilities["stretch"] = false
+	if capabilities["reasonCode"] == string(ofdgo.EditUnsupportedObject) && capabilities["transform"] == true && capabilities["copy"] == true {
+		delete(capabilities, "reason")
+		delete(capabilities, "reasonCode")
+	}
+}
+
+// getRichText 读取文字分段与段落选项，颜色转换为浏览器RGB格式
+// 入参: args 页码、对象标识和可选显式重排标记
+// 返回: any 富文本快照及可选编辑框，无法提升时返回unsupported, error 读取或排版错误
+func (e *businessEngine) getRichText(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	path, err := e.compositePath(args[1].String())
+	if err != nil {
+		return nil, err
+	}
+	value, frame, matrix, err := e.currentEditor.PrepareRichText(args[0].Int(), path, len(args) > 2 && args[2].Bool())
+	var editError *ofdgo.EditError
+	if len(args) > 2 && (errors.Is(err, ofdgo.ErrNotRichText) || errors.As(err, &editError) && editError.Code == ofdgo.EditLayoutRequired) {
+		return map[string]any{"unsupported": true}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(args) > 2 {
+		pageBox, err := e.editorPageBox(args[0].Int())
+		if err != nil {
+			return nil, err
+		}
+		if pageBox.X != 0 || pageBox.Y != 0 {
+			matrix = ofdgo.TranslationMatrix(-pageBox.X, -pageBox.Y).Multiply(matrix)
+		}
+		return map[string]any{"model": e.browserRichText(value), "frame": map[string]any{
+			"width": frame.W, "height": frame.H, "matrix": e.editorMatrix(matrix),
+		}}, nil
+	}
+	return e.browserRichText(value), nil
+}
+
+// richTextFonts 提供跨文档文字复制所需的独立字体数据
+// 入参: args 富文本JSON
+// 返回: any 字体集合, error 读取错误
+func (e *businessEngine) richTextFonts(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	value, err := e.readRichText(args[0])
+	if err != nil {
+		return nil, err
+	}
+	fonts, err := e.currentEditor.RichTextFonts(value)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]any, 0, len(fonts))
+	for key, data := range fonts {
+		_, data, _, _, err = basefont.FixDataAggressive(data, false, false)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, map[string]any{"key": key, "data": bytesToJS(data)})
+	}
+	return successResult(result), nil
+}
+
+// browserRichText 提供独立富文本快照和浏览器颜色，不改变库层样式
+// 入参: value 库层富文本
+// 返回: map[string]any 文字分段和段落选项
+func (e *businessEngine) browserRichText(value ofdgo.RichText) map[string]any {
+	runs := make([]any, len(value.Runs))
+	for i, run := range value.Runs {
+		format := run.Format
+		background := ""
+		if format.Background != "" {
+			background = e.richTextColorHex(format.Background)
+		}
+		runs[i] = map[string]any{"text": run.Text, "format": map[string]any{
+			"font": format.Font, "size": format.Size, "color": e.richTextColorHex(format.Color),
+			"bold": format.Bold, "italic": format.Italic, "underline": format.Underline,
+			"strikeout": format.Strikeout, "shadow": format.Shadow, "background": background,
+		}}
+	}
+	paragraphs := make([]any, len(value.Paragraphs))
+	for i, paragraph := range value.Paragraphs {
+		entry := map[string]any{"align": paragraph.Align}
+		for key, value := range map[string]*float64{"lineHeight": paragraph.LineHeight, "letterSpacing": paragraph.LetterSpacing, "leftIndent": paragraph.LeftIndent, "rightIndent": paragraph.RightIndent, "firstLineIndent": paragraph.FirstLineIndent} {
+			if value != nil {
+				entry[key] = *value
+			}
+		}
+		paragraphs[i] = entry
+	}
+	layout := value.Layout
+	return map[string]any{"autoWidth": value.AutoWidth, "runs": runs, "paragraphs": paragraphs, "layout": map[string]any{
+		"autoBidi": layout.AutoBidi, "shape": layout.Shape,
+		"shaping": map[string]any{
+			"Bidi": layout.Shaping.Bidi, "Direction": layout.Shaping.Direction,
+			"Script": layout.Shaping.Script, "Language": layout.Shaping.Language, "Features": layout.Shaping.Features,
+		},
+		"wrap": layout.Wrap, "align": layout.Align, "lineHeight": layout.LineHeight,
+		"letterSpacing": layout.LetterSpacing, "leftIndent": layout.LeftIndent,
+		"rightIndent": layout.RightIndent, "firstLineIndent": layout.FirstLineIndent,
+	}}
+}
+
+// richTextColorHex 将富文本的RGB分量转换为浏览器颜色，不套用文档颜色空间
+// 入参: value RGB分量
+// 返回: string 十六进制颜色
+func (e *businessEngine) richTextColorHex(value string) string {
+	var r, g, b int
+	fmt.Sscan(value, &r, &g, &b)
+	return fmt.Sprintf("#%02x%02x%02x", r, g, b)
+}
+
+// readRichText 读取浏览器富文本并转换显式RGB颜色
+// 入参: value 富文本JSON
+// 返回: ofdgo.RichText 库层快照, error 数据错误
+func (e *businessEngine) readRichText(value platformValue) (ofdgo.RichText, error) {
+	var text ofdgo.RichText
+	if err := json.Unmarshal([]byte(value.String()), &text); err != nil {
+		return text, err
+	}
+	for i := range text.Runs {
+		format := &text.Runs[i].Format
+		for _, field := range []*string{&format.Color, &format.Background} {
+			parsed, err := parseBrowserRGB(*field)
+			if err != nil {
+				return text, err
+			}
+			*field = parsed
+		}
+	}
+	return text, nil
+}
+
+// saveRichText 原子保存文字、样式和新增字体，空标识创建文本框
+// 入参: args 页码、标识、富文本JSON、边界及重排标记、可选字体集合和父路径
+// 返回: any 文档信息及文字选区, error 错误信息
+func (e *businessEngine) saveRichText(args []platformValue) (any, error) {
+	value, err := e.readRichText(args[2])
+	if err != nil {
+		return nil, err
+	}
+	page, id := args[0].Int(), args[1].String()
+	result, err := e.changeObjects(func() error {
+		if len(args) > 4 {
+			if err := e.importRichTextFonts(&value, args[4]); err != nil {
+				return err
+			}
+		}
+		box := args[3]
+		if !isNilValue(box) && box.Get("reflow").Type() == platformTypeBoolean && box.Get("reflow").Bool() {
+			path, err := e.compositePath(id)
+			if err != nil {
+				return err
+			}
+			return e.currentEditor.ReflowRichText(page, path, value)
+		}
+		if id != "" {
+			path, err := e.compositePath(id)
+			if err != nil {
+				return err
+			}
+			offset, width := 0.0, 0.0
+			if !isNilValue(box) && box.Get("frameWidth").Type() == platformTypeNumber {
+				width = box.Get("frameWidth").Float()
+				if box.Get("frameOffset").Type() == platformTypeNumber {
+					offset = box.Get("frameOffset").Float()
+				}
+			}
+			return e.currentEditor.UpdateTargetRichText(page, path, value, offset, width)
+		}
+		targetBox, err := e.pageBoxFromViewport(page, ofdgo.Box{X: box.Get("x").Float(), Y: box.Get("y").Float(), W: box.Get("width").Float(), H: box.Get("height").Float()})
+		if err != nil {
+			return err
+		}
+		if len(args) > 5 {
+			if key := optionalString(args[5]); key != "" {
+				path, err := e.compositePath(key)
+				if err != nil {
+					return err
+				}
+				index, err := e.currentEditor.AddCompositeRichText(page, path, targetBox, value)
+				id = fmt.Sprintf("%s/%d", key, index)
+				return err
+			}
+		}
+		id, err = e.currentEditor.AddRichText(page, targetBox, value)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	info, ok := result.(editorInfo)
+	if !ok {
+		return result, nil
+	}
+	return editorSelectionInfo{editorInfo: info, SelectedIDs: []string{id}}, nil
+}
+
+// importRichTextFonts 在当前事务内注册实际使用的新字体并替换临时标识
+// 入参: value 富文本快照, fonts 浏览器字体集合
+// 返回: error 数据或字体错误
+func (e *businessEngine) importRichTextFonts(value *ofdgo.RichText, fonts platformValue) error {
+	if isNilValue(fonts) {
+		return nil
+	}
+	data := make(map[string][]byte)
+	for i := 0; i < fonts.Length(); i++ {
+		entry := fonts.Index(i)
+		key := entry.Get("key").String()
+		if key == "" || data[key] != nil {
+			return fmt.Errorf("invalid rich text font key")
+		}
+		bytes, err := e.bytesFromJS(entry.Get("data"))
+		if err != nil {
+			return err
+		}
+		data[key] = bytes
+	}
+	imported, err := e.currentEditor.ImportRichText(*value, data)
+	if err != nil {
+		return err
+	}
+	*value = imported
+	return nil
+}
+
+// previewRichText 使用库层排版校验富文本并测量边界，临时资源及历史始终回滚
+// 入参: args 页码、对象标识、富文本JSON、局部宽度和可选字体集合
+// 返回: any 局部边界, error 排版错误
+func (e *businessEngine) previewRichText(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	value, err := e.readRichText(args[2])
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	finished := errors.New("rich text preview complete")
+	err = e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+		if len(args) > 4 {
+			if err := e.importRichTextFonts(&value, args[4]); err != nil {
+				return err
+			}
+		}
+		width := args[3].Float()
+		_, bounds, err := editor.LayoutRichText(value, width)
+		if err != nil {
+			return err
+		}
+		result = map[string]any{"x": bounds.X, "y": bounds.Y, "width": bounds.W, "height": bounds.H}
+		return finished
+	})
+	if !errors.Is(err, finished) {
+		return nil, err
+	}
+	return result, nil
+}
+
+// setTextColor 将浏览器RGB色值写入文字对象，保留颜色透明度
+// 入参: object 文字对象, value 十六进制色值
+// 返回: error 错误信息
+func (e *businessEngine) setTextColor(object *ofdgo.TextObject, value string) error {
+	if object.FillColor == nil {
+		object.FillColor = &ofdgo.FillColor{}
+	}
+	return e.setEditorColor(object.FillColor, value)
+}
+
+// insertText 使用选定字体创建文字对象
+// 入参: args 页码、内容、字体数据、横纵坐标、字号、颜色、框宽、折行、对齐、行距、字距及左右和首行缩进
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) insertText(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	data, err := e.bytesFromJS(args[2])
+	if err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	content, err := e.currentSession.pageContent(page)
+	if err != nil {
+		return nil, err
+	}
+	box, err := e.currentSession.pageBox(page, content)
+	if err != nil {
+		return nil, err
+	}
+	x, y := args[3].Float(), args[4].Float()
+	width := args[7].Float()
+	if width == 0 {
+		width = 80
+	}
+	box = ofdgo.Box{X: x + box.X, Y: y + box.Y, W: math.Min(width, box.W-x), H: box.H - y}
+	var id string
+	if err := e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+		fontID, err := editor.AddFont(ofdgo.FontFile{Data: data}, 0)
+		if err != nil {
+			return err
+		}
+		object := ofdgo.GraphicObject{Type: "TextObject", TextObject: &ofdgo.TextObject{
+			Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
+			Font:     fontID, Size: args[5].Float(),
+		}}
+		if err := editor.LayoutText(object.TextObject, args[1].String(), ofdgo.TextLayout{AutoBidi: true, Wrap: args[8].Bool(), Align: args[9].String(), LineHeight: args[10].Float(), LetterSpacing: args[11].Float(), LeftIndent: args[12].Float(), RightIndent: args[13].Float(), FirstLineIndent: args[14].Float()}); err != nil {
+			return err
+		}
+		if err := e.setTextColor(object.TextObject, args[6].String()); err != nil {
+			return err
+		}
+		id, err = e.addEditorObject(page, object, args[15:])
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorSelectionInfo{info, []string{id}}, err
+}
+
+// layoutText 调整文字框和段落排版，保留软换行前的原文
+// 入参: args 页码、对象标识、本地左侧偏移、宽度、折行、对齐、行距、字距及左右和首行缩进
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) layoutText(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	return e.changeObjects(func() error {
+		return e.layoutEditorText(args[0].Int(), ofdgo.ObjectPath{ID: args[1].String()}, args[2:])
+	})
+}
+
+// layoutEditorText 将正文和组合内文字的段落调整交给库统一处理
+// 入参: page 页面索引, path 完整对象路径, args 偏移、宽度及段落选项
+// 返回: error 排版或提交错误
+func (e *businessEngine) layoutEditorText(page int, path ofdgo.ObjectPath, args []platformValue) error {
+	offset, width := 0.0, 0.0
+	if !isNilValue(args[0]) {
+		offset, width = args[0].Float(), args[1].Float()
+	}
+	layout := ofdgo.TextLayout{AutoBidi: true, Wrap: args[2].Bool(), Align: args[3].String(), LineHeight: args[4].Float(), LetterSpacing: args[5].Float(), LeftIndent: args[6].Float(), RightIndent: args[7].Float(), FirstLineIndent: args[8].Float()}
+	return e.currentEditor.LayoutTextFrame(page, path, layout, offset, width)
+}
+
+// replaceImage 替换图片资源并更新预览
+// 入参: args 页码、对象标识、图片数据和适应方式
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) replaceImage(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	data, err := e.bytesFromJS(args[2])
+	if err != nil {
+		return nil, err
+	}
+	revision := e.currentEditor.Revision()
+	if err := e.currentEditor.ReplaceImage(args[0].Int(), args[1].String(), data, args[3].String()); err != nil {
+		return nil, err
+	}
+	if e.currentEditor.Revision() == revision {
+		return e.editorSummary(), nil
+	}
+	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+}
+
+// alignObject 将对象对齐页面并更新预览
+// 入参: args 页码、对象标识和对齐方式
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) alignObject(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	revision := e.currentEditor.Revision()
+	if err := e.currentEditor.AlignObject(args[0].Int(), args[1].String(), args[2].String()); err != nil {
+		return nil, err
+	}
+	if e.currentEditor.Revision() == revision {
+		return e.editorSummary(), nil
+	}
+	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+}
+
+// transformObject 等比缩放后平移对象
+// 入参: args 页码、对象标识、位移和缩放比例
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) transformObject(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	page, id := args[0].Int(), args[1].String()
+	dx, dy, err := e.pageTransformFromViewport(page, args[2].Float(), args[3].Float(), args[4].Float())
+	if err != nil {
+		return nil, err
+	}
+	revision := e.currentEditor.Revision()
+	if err := e.currentEditor.TransformObject(page, id, dx, dy, args[4].Float()); err != nil {
+		return nil, err
+	}
+	if e.currentEditor.Revision() == revision {
+		return e.editorSummary(), nil
+	}
+	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+}
+
+// reshapeObject 调整基本图形的尺寸或直线端点，保留绘制样式
+// 入参: args 页码、对象标识和页面几何范围
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) reshapeObject(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	page, id := args[0].Int(), args[1].String()
+	object, err := e.currentEditor.Object(page, id)
+	if err != nil {
+		return nil, err
+	}
+	if object.Type != "PathObject" || object.PathObject == nil {
+		return nil, fmt.Errorf("object is not a path")
+	}
+	box := ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: args[4].Float(), H: args[5].Float()}
+	var reshaped ofdgo.PathObject
+	if len(args) > 6 && args[6].Bool() {
+		reshaped, err = object.PathObject.ReshapeFrame(box)
+	} else {
+		box, err = e.pageBoxFromViewport(page, box)
+		if err == nil {
+			reshaped, err = object.PathObject.Reshape(box)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	object.PathObject = &reshaped
+	revision := e.currentEditor.Revision()
+	if err := e.currentEditor.UpdateObject(page, id, object); err != nil {
+		return nil, err
+	}
+	if e.currentEditor.Revision() == revision {
+		return e.editorSummary(), nil
+	}
+	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+}
+
+// reshapeLine 修改直线端点与箭头类型，复用库层样式保留逻辑
+// 入参: args 页码、对象标识、页面端点及箭头类型
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) reshapeLine(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page, id := args[0].Int(), args[1].String()
+		object, err := e.currentEditor.Object(page, id)
+		if err != nil {
+			return err
+		}
+		if object.Type != "PathObject" || object.PathObject == nil {
+			return fmt.Errorf("object is not a path")
+		}
+		box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: args[4].Float(), H: args[5].Float()})
+		if err != nil {
+			return err
+		}
+		reshaped, err := object.PathObject.ReshapeLine(ofdgo.ShapeKind(args[6].String()), box)
+		if err != nil {
+			return err
+		}
+		object.PathObject = &reshaped
+		return e.currentEditor.UpdateObject(page, id, object)
+	})
+}
+
+// copyObjects 复制选区并返回新对象标识，复用字体和图片资源
+// 入参: args 页码、对象标识列表和位移
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) copyObjects(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	objects, err := e.currentEditor.Objects(args[0].Int(), e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	return e.copyEditorObjects(args[0].Int(), objects, args[2].Float(), args[3].Float())
+}
+
+// captureObjects 保存独立选区快照，不修改文档或历史
+// 入参: args 页面索引、对象路径数组和剪贴板标识
+// 返回: any 捕获结果, error 错误信息
+func (e *businessEngine) captureObjects(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	clipboard, err := e.captureEditorSelection(args[0].Int(), e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	clipboard.token = args[2].String()
+	paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	packet, err := e.currentEditor.PrepareTargets(e.operationContext(), args[0].Int(), paths, true)
+	if err != nil {
+		return nil, err
+	}
+	e.clearPortableObjects()
+	e.copiedObjects = clipboard
+	e.portableObjects = &editorClipboard{token: clipboard.token, packet: packet}
+	return successResult(nil), nil
+}
+
+// exportObjects 按需压缩已准备的独立选区，切换文档或版本不影响结果
+// 入参: args 剪贴板标识
+// 返回: any 可跨文档导入的选区包, error 标识或写入错误
+func (e *businessEngine) exportObjects(args []platformValue) (any, error) {
+	clipboard := e.portableObjects
+	if clipboard == nil || clipboard.token != args[0].String() {
+		return nil, fmt.Errorf("object clipboard is no longer available")
+	}
+	var output bytes.Buffer
+	if _, err := clipboard.packet.WriteToWithOptions(e.operationContext(), &output, ofdgo.WriteOptions{}); err != nil {
+		return nil, err
+	}
+	e.clearPortableObjects()
+	return successResult(map[string]any{"bytes": bytesToJS(output.Bytes())}), nil
+}
+
+// discardObjects 释放被新剪贴板替代的选区，不影响后续捕获
+// 入参: args 剪贴板标识
+// 返回: any 清理结果, error 始终为nil
+func (e *businessEngine) discardObjects(args []platformValue) (any, error) {
+	token := args[0].String()
+	if e.portableObjects != nil && e.portableObjects.token == token {
+		e.clearPortableObjects()
+	}
+	if e.copiedObjects != nil && e.copiedObjects.token == token {
+		e.copiedObjects = nil
+	}
+	return successResult(nil), nil
+}
+
+// exportSelection 将当前页选中的对象直接导出为独立单页OFD字节，不污染剪贴板或文档历史
+// 入参: args 页面索引、对象路径数组及可选明文允许开关
+// 返回: any 单页OFD字节数据, error 路径或写入错误
+func (e *businessEngine) exportSelection(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	allowDecrypted := len(args) > 2 && optionalBool(args[2])
+	var out bytes.Buffer
+	if _, err := e.currentEditor.WriteTargetsTo(e.operationContext(), &out, page, paths, allowDecrypted); err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"bytes": bytesToJS(out.Bytes())}), nil
+}
+
+// pasteObjects 将当前文档的对象快照粘贴到目标页或指定复合容器内部
+// 入参: args 目标页、剪贴板标识、横纵位移及可选父复合路径
+// 返回: any 文档信息及新选区, error 错误信息
+func (e *businessEngine) pasteObjects(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if e.copiedObjects == nil || e.copiedObjects.token != args[1].String() {
+		return nil, fmt.Errorf("object clipboard is no longer available")
+	}
+	page := args[0].Int()
+	dx, dy := args[2].Float(), args[3].Float()
+	parentKey := ""
+	if len(args) > 4 {
+		parentKey = optionalString(args[4])
+	}
+	var ids []string
+	var err error
+	if parentKey != "" {
+		var parent ofdgo.ObjectPath
+		parent, err = e.compositePath(parentKey)
+		if err != nil {
+			return nil, err
+		}
+		box, boxErr := e.editorPageBox(page)
+		if boxErr != nil {
+			return nil, boxErr
+		}
+		var indexes []int
+		indexes, err = e.currentEditor.PasteSelectionToComposite(page, parent, e.copiedObjects.selection, dx+box.X-e.copiedObjects.originX, dy+box.Y-e.copiedObjects.originY)
+		for _, idx := range indexes {
+			ids = append(ids, fmt.Sprintf("%s/%d", parentKey, idx))
+		}
+	} else {
+		ids, err = e.pasteEditorSelection(page, e.copiedObjects, dx, dy)
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorSelectionInfo{info, ids}, err
+}
+
+// importObjects 将独立选区包导入当前文档，来源标签无需保持打开
+// 入参: args 目标页、选区包和横纵位移
+// 返回: any 文档信息及新选区, error 读取或导入错误
+func (e *businessEngine) importObjects(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	data, err := e.bytesFromJS(args[1])
+	if err != nil {
+		return nil, err
+	}
+	input, err := ofdgo.NewInput(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	reader, err := ofdgo.NewReaderContext(e.operationContext(), input, ofdgo.WithCompatibility(e.compatibility))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	targetPage := args[0].Int()
+	dstBox, err := e.editorPageBox(targetPage)
+	if err != nil {
+		return nil, err
+	}
+	dx, dy := args[2].Float(), args[3].Float()
+	ctx := e.operationContext()
+	if srcPage, srcErr := reader.PageContentByIndexContext(ctx, 0); srcErr == nil {
+		if srcBox, boxErr := ofdgo.NewRenderer(reader).PageBoxContext(ctx, srcPage); boxErr == nil {
+			dx += dstBox.X - srcBox.X
+			dy += dstBox.Y - srcBox.Y
+		}
+	}
+	objects, annotations, err := e.currentEditor.ImportSelectionContext(ctx, reader, targetPage, ofdgo.ObjectImportOptions{DX: dx, DY: dy, AllowDecrypted: true})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range annotations {
+		objects = append(objects, "annotation:"+id)
+	}
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorSelectionInfo{info, objects}, err
+}
+
+// copyEditorObjects 复制快照并更新预览，返回新对象标识
+// 入参: page 目标页, objects 对象快照, dx 横向位移，单位为毫米, dy 纵向位移，单位为毫米
+// 返回: any 文档信息及新选区, error 错误信息
+func (e *businessEngine) copyEditorObjects(page int, objects []ofdgo.GraphicObject, dx, dy float64) (any, error) {
+	ids, err := e.currentEditor.CopyObjects(page, objects, dx, dy)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return e.editorSummary(), nil
+	}
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorSelectionInfo{info, ids}, err
+}
+
+// groupObjects 组合或解组并返回新的选区，复用单次历史提交
+// 入参: args 页面索引、对象标识列表和是否解组
+// 返回: any 文档及选区, error 错误信息
+func (e *businessEngine) groupObjects(args []platformValue) (any, error) {
+	var ids []string
+	info, err := e.changeObjects(func() error {
+		page, selected := args[0].Int(), e.stringsFromJS(args[1])
+		var err error
+		if args[2].Bool() {
+			if len(selected) != 1 {
+				return fmt.Errorf("ungrouping requires one object")
+			}
+			ids, err = e.currentEditor.UngroupObject(page, selected[0])
+		} else {
+			var id string
+			id, err = e.currentEditor.GroupObjects(page, selected)
+			ids = []string{id}
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorSelectionInfo{info.(editorInfo), ids}, nil
+}
+
+// orderObjects 调整选区的绘制顺序
+// 入参: args 页码、对象标识列表和层级动作
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) orderObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		return e.currentEditor.OrderObjects(args[0].Int(), e.stringsFromJS(args[1]), args[2].String())
+	})
+}
+
+// distributionAxes 获取画布选区可用的等间距分布方向
+// 入参: args 页面索引和画布对象标识数组
+// 返回: any 可用方向, error 路径或度量错误
+func (e *businessEngine) distributionAxes(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	paths, err := e.editorTargetPaths(e.stringsFromJS(args[1]))
+	if err != nil {
+		return nil, err
+	}
+	return e.currentEditor.DistributionAxes(args[0].Int(), paths)
+}
+
+// distributeObjects 按指定轴等距分布选区
+// 入参: args 页面索引、对象标识数组和分布轴
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) distributeObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		return e.currentEditor.DistributeObjects(args[0].Int(), e.stringsFromJS(args[1]), args[2].String())
+	})
+}
+
+// deleteObject 删除创作画布中选中的对象
+// 入参: args 页码和对象标识
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) deleteObject(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if err := e.currentEditor.DeleteObject(args[0].Int(), args[1].String()); err != nil {
+		return nil, err
+	}
+	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+}
+
+// changePage 管理创作文档的页面
+// 入参: args 操作、页面索引及尺寸或目标索引
+// 返回: any 文档信息和目标页面, error 错误信息
+func (e *businessEngine) changePage(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	index := args[1].Int()
+	revision := e.currentEditor.Revision()
+	action := args[0].String()
+	runAction := func() error {
+		switch action {
+		case "add":
+			var addErr error
+			index, addErr = e.currentEditor.AddPage(args[2].Float(), args[3].Float())
+			return addErr
+		case "copy":
+			copies, copyErr := e.currentEditor.CopyPagesContext(e.operationContext(), []int{index})
+			if copyErr == nil && len(copies) > 0 {
+				index = copies[0]
+			}
+			return copyErr
+		case "delete":
+			if e.currentEditor.PageCount() == 1 {
+				return fmt.Errorf("the document must contain at least one page")
+			}
+			if delErr := e.currentEditor.DeletePage(index); delErr != nil {
+				return delErr
+			}
+			index = min(index, e.currentEditor.PageCount()-1)
+			return nil
+		case "move":
+			target := args[2].Int()
+			if moveErr := e.currentEditor.MovePage(index, target); moveErr != nil {
+				return moveErr
+			}
+			index = target
+			return nil
+		case "resize":
+			return e.currentEditor.ResizePage(index, args[2].Float(), args[3].Float())
+		case "rotate":
+			return e.currentEditor.RotatePage(index, args[2].Int())
+		case "crop":
+			return e.currentEditor.CropPagesByMargins([]int{index}, args[2].Float(), args[3].Float(), args[4].Float(), args[5].Float())
+		case "cropBox":
+			box, boxErr := cropBoxFromJS(args[2:])
+			if boxErr != nil {
+				return boxErr
+			}
+			return e.currentEditor.CropPages([]int{index}, box)
+		default:
+			return fmt.Errorf("unsupported page action %q", action)
+		}
+	}
+	var err error
+	existingRules, _ := e.currentEditor.HeaderFooterRules()
+	if len(existingRules) > 0 {
+		err = e.currentEditor.Transaction(func(*ofdgo.Editor) error {
+			if opErr := runAction(); opErr != nil {
+				return opErr
+			}
+			return e.currentEditor.RefreshHeaderFooter(e.operationContext())
+		})
+	} else {
+		err = runAction()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if e.currentEditor.Revision() == revision {
+		return editorPageInfo{e.editorSummary(), index}, nil
+	}
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	if err != nil {
+		return nil, err
+	}
+	return editorPageInfo{info, index}, nil
+}
+
+// batchPages 按页码范围批量复制、删除、移动或调整页面尺寸
+// 入参: args 操作、页码表达式及插入位置或宽高
+// 返回: any 文档信息及目标页, error 错误信息
+func (e *businessEngine) batchPages(args []platformValue) (any, error) {
+	index := 0
+	info, err := e.changeObjects(func() error {
+		indexes, err := ofdgo.ParsePageRange(args[1].String(), e.currentEditor.PageCount())
+		if err != nil {
+			return err
+		}
+		var opErr error
+		switch args[0].String() {
+		case "copy":
+			copies, err := e.currentEditor.CopyPagesContext(e.operationContext(), indexes)
+			if err == nil && len(copies) > 0 {
+				index = copies[0]
+			}
+			opErr = err
+		case "delete":
+			if len(indexes) == e.currentEditor.PageCount() {
+				return fmt.Errorf("the document must contain at least one page")
+			}
+			if err := e.currentEditor.DeletePages(indexes); err != nil {
+				return err
+			}
+			index = min(indexes[0], e.currentEditor.PageCount()-1)
+		case "move":
+			at := args[2].Int()
+			if at < 0 || at > e.currentEditor.PageCount() {
+				return fmt.Errorf("page index %d out of range", at)
+			}
+			index = at
+			for _, selected := range indexes {
+				if selected < at {
+					index--
+				}
+			}
+			opErr = e.currentEditor.MovePages(indexes, index)
+		case "resize":
+			index = indexes[0]
+			opErr = e.currentEditor.ResizePages(indexes, args[2].Float(), args[3].Float())
+		case "rotate":
+			index = indexes[0]
+			opErr = e.currentEditor.RotatePages(indexes, args[2].Int())
+		case "crop":
+			index = indexes[0]
+			opErr = e.currentEditor.CropPagesByMargins(indexes, args[2].Float(), args[3].Float(), args[4].Float(), args[5].Float())
+		case "cropBox":
+			box, boxErr := cropBoxFromJS(args[2:])
+			if boxErr != nil {
+				return boxErr
+			}
+			index = indexes[0]
+			opErr = e.currentEditor.CropPages(indexes, box)
+		case "configure":
+			if len(args) < 3 || isNilValue(args[2]) || args[2].Type() != platformTypeObject {
+				return fmt.Errorf("missing page configure options")
+			}
+			cfg := args[2]
+			index = indexes[0]
+			wVal, hVal := cfg.Get("width"), cfg.Get("height")
+			if !isNilValue(wVal) || !isNilValue(hVal) {
+				if wVal.Type() != platformTypeNumber || hVal.Type() != platformTypeNumber {
+					return fmt.Errorf("invalid page size")
+				}
+				if err := e.currentEditor.ResizePages(indexes, wVal.Float(), hVal.Float()); err != nil {
+					return err
+				}
+			}
+			if angleVal := cfg.Get("angle"); !isNilValue(angleVal) {
+				if angleVal.Type() != platformTypeNumber {
+					return fmt.Errorf("invalid page rotation angle")
+				}
+				if angle := angleVal.Int(); angle != 0 {
+					if err := e.currentEditor.RotatePages(indexes, angle); err != nil {
+						return err
+					}
+				}
+			}
+			if marginsVal := cfg.Get("margins"); !isNilValue(marginsVal) {
+				if marginsVal.Type() != platformTypeObject {
+					return fmt.Errorf("invalid page margins")
+				}
+				top, right, bottom, left := 0.0, 0.0, 0.0, 0.0
+				if v := marginsVal.Get("top"); v.Type() == platformTypeNumber {
+					top = v.Float()
+				}
+				if v := marginsVal.Get("right"); v.Type() == platformTypeNumber {
+					right = v.Float()
+				}
+				if v := marginsVal.Get("bottom"); v.Type() == platformTypeNumber {
+					bottom = v.Float()
+				}
+				if v := marginsVal.Get("left"); v.Type() == platformTypeNumber {
+					left = v.Float()
+				}
+				if top != 0 || right != 0 || bottom != 0 || left != 0 {
+					if err := e.currentEditor.CropPagesByMargins(indexes, top, right, bottom, left); err != nil {
+						return err
+					}
+				}
+			}
+			if cropBoxVal := cfg.Get("cropBox"); !isNilValue(cropBoxVal) {
+				box, boxErr := cropBoxFromJS([]platformValue{cropBoxVal})
+				if boxErr != nil {
+					return boxErr
+				}
+				if err := e.currentEditor.CropPages(indexes, box); err != nil {
+					return err
+				}
+			}
+		default:
+			return fmt.Errorf("unsupported page action %q", args[0].String())
+		}
+		if opErr != nil {
+			return opErr
+		}
+		return e.refreshHeaderFooterIfPresent(e.operationContext())
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorPageInfo{info.(editorInfo), index}, nil
+}
+
+// indexesFromJS 读取整数索引列表
+// 入参: value JavaScript数组
+// 返回: []int 索引列表
+func (e *businessEngine) indexesFromJS(value platformValue) []int {
+	if isNilValue(value) {
+		return nil
+	}
+	indexes := make([]int, value.Length())
+	for i := range indexes {
+		indexes[i] = value.Index(i).Int()
+	}
+	return indexes
+}
+
+// moveOutline 调整目录顺序或层级
+// 入参: args 源路径、目标父路径及插入索引
+// 返回: any 文档及新路径, error 错误信息
+func (e *businessEngine) moveOutline(args []platformValue) (any, error) {
+	var path []int
+	info, err := e.changeObjects(func() error {
+		var err error
+		path, err = e.currentEditor.MoveOutline(e.indexesFromJS(args[0]), e.indexesFromJS(args[1]), args[2].Int())
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorOutlineInfo{info.(editorInfo), path}, nil
+}
+
+// captureStyle 保存单个对象样式来源，不改写文档
+// 入参: args 页面索引、对象标识及可选内部范围
+// 返回: any 空结果, error 错误信息
+func (e *businessEngine) captureStyle(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) > 2 {
+		if key := optionalString(args[2]); key != "" {
+			path, err := e.compositePath(key)
+			if err != nil {
+				return nil, err
+			}
+			indexes, err := e.compositeIndexes(key, []string{args[1].String()})
+			if err != nil {
+				return nil, err
+			}
+			member, err := e.currentEditor.CompositeObject(args[0].Int(), path, indexes[0])
+			if err != nil {
+				return nil, err
+			}
+			object := member.Style()
+			e.copiedStyle = &object
+			return nil, nil
+		}
+	}
+	object, err := e.currentEditor.Object(args[0].Int(), args[1].String())
+	if err != nil {
+		return nil, err
+	}
+	e.copiedStyle = &object
+	return nil, nil
+}
+
+// pasteStyle 将保存的样式应用到同类型选区
+// 入参: args 页面索引和对象标识列表
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) pasteStyle(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		if e.copiedStyle == nil {
+			return fmt.Errorf("style clipboard is empty")
+		}
+		return e.currentEditor.CopyStyle(args[0].Int(), e.stringsFromJS(args[1]), *e.copiedStyle)
+	})
+}
+
+// resizeObjects 设置选区位置及尺寸
+// 入参: args 页面索引、对象标识、横纵坐标及宽高
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) resizeObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page := args[0].Int()
+		box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: args[4].Float(), H: args[5].Float()})
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.ResizeObjects(page, e.stringsFromJS(args[1]), box)
+	})
+}
+
+// changeOutline 新增、修改或删除层级目录
+// 入参: args 操作、层级索引、标题及目标页面索引
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) changeOutline(args []platformValue) (any, error) {
+	path := e.indexesFromJS(args[1])
+	info, err := e.changeObjects(func() error {
+		switch args[0].String() {
+		case "add":
+			var err error
+			path, err = e.currentEditor.AddOutline(path, args[2].String(), args[3].Int())
+			return err
+		case "update":
+			return e.currentEditor.UpdateOutline(path, args[2].String(), args[3].Int())
+		case "delete":
+			err := e.currentEditor.DeleteOutline(path)
+			path = nil
+			return err
+		default:
+			return fmt.Errorf("unsupported outline action %q", args[0].String())
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return editorOutlineInfo{info.(editorInfo), path}, nil
+}
+
+// styleObjects 原子更新对象外观和图案布局
+// 入参: args 页面索引、对象标识数组及样式，省略字段保持原值
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) styleObjects(args []platformValue) (any, error) {
+	style := e.objectStyle(args[2])
+	linkField := args[2].Get("link")
+	var link *ofdgo.AnnotationLink
+	if !isNilValue(linkField) {
+		if err := json.Unmarshal([]byte(linkField.String()), &link); err != nil {
+			return nil, err
+		}
+	}
+	var border *ofdgo.ImageBorderStyle
+	if field := args[2].Get("borderStyle"); !isNilValue(field) {
+		if err := json.Unmarshal([]byte(field.String()), &border); err != nil {
+			return nil, err
+		}
+	}
+	appearance := ofdgo.ObjectAppearance{SetLink: !linkField.IsUndefined(), Link: link, Border: border}
+	for i, key := range []string{"fillPatternStyle", "strokePatternStyle"} {
+		if field := args[2].Get(key); !isNilValue(field) {
+			var pattern ofdgo.PatternStyle
+			if err := json.Unmarshal([]byte(field.String()), &pattern); err != nil {
+				return nil, err
+			}
+			if i == 0 {
+				appearance.FillPattern = &pattern
+			} else {
+				appearance.StrokePattern = &pattern
+			}
+		}
+	}
+	if field := args[2].Get("fillPaint"); !isNilValue(field) {
+		if err := json.Unmarshal([]byte(field.String()), &style.FillColor); err != nil {
+			return nil, err
+		}
+	}
+	if field := args[2].Get("strokePaint"); !isNilValue(field) {
+		if err := json.Unmarshal([]byte(field.String()), &style.StrokeColor); err != nil {
+			return nil, err
+		}
+	}
+	return e.changeObjects(func() error {
+		if appearance.Link != nil && appearance.Link.Dest != nil {
+			*appearance.Link.Dest = e.pageDestFromViewport(*appearance.Link.Dest)
+		}
+		if border != nil {
+			if err := e.resolveStylePaint((*ofdgo.FillColor)(border.Color)); err != nil {
+				return err
+			}
+		}
+		for _, paint := range []*ofdgo.FillColor{style.FillColor, (*ofdgo.FillColor)(style.StrokeColor)} {
+			if err := e.resolveStylePaint(paint); err != nil {
+				return err
+			}
+		}
+		appearance.Style = style
+		return e.currentEditor.ApplyAppearance(args[0].Int(), e.stringsFromJS(args[1]), appearance)
+	})
+}
+
+// resolveStylePaint 将渐变色标中的浏览器色值转换为文档颜色空间
+// 入参: paint 颜色数据
+// 返回: error 错误信息
+func (e *businessEngine) resolveStylePaint(paint *ofdgo.FillColor) error {
+	if paint == nil {
+		return nil
+	}
+	if strings.HasPrefix(paint.Value, "#") {
+		return e.setEditorColor(paint, paint.Value)
+	}
+	var segments []ofdgo.ShdSegment
+	if paint.AxialShd != nil {
+		segments = paint.AxialShd.Segment
+	} else if paint.RadialShd != nil {
+		segments = paint.RadialShd.Segment
+	}
+	for i := range segments {
+		stop := &segments[i].Color
+		if strings.HasPrefix(stop.Value, "#") {
+			color := ofdgo.FillColor{Alpha: stop.Alpha}
+			if err := e.setEditorColor(&color, stop.Value); err != nil {
+				return err
+			}
+			*stop = ofdgo.ShdColor{Value: color.Value, ColorSpace: color.ColorSpace, Alpha: color.Alpha}
+		}
+	}
+	return nil
+}
+
+// editorDashPattern 将内部对象的虚线长度格式化为页面毫米
+// 入参: value 对象空间虚线长度, scale 页面描边倍率
+// 返回: string 页面空间虚线长度，无法解析时保留原文
+func (e *businessEngine) editorDashPattern(value string, scale float64) string {
+	if scale == 1 || value == "" {
+		return value
+	}
+	fields := strings.Fields(value)
+	for i, field := range fields {
+		number, err := strconv.ParseFloat(field, 64)
+		if err != nil || math.IsNaN(number*scale) || math.IsInf(number*scale, 0) {
+			return value
+		}
+		fields[i] = strconv.FormatFloat(number*scale, 'f', -1, 64)
+	}
+	return strings.Join(fields, " ")
+}
+
+// objectStyle 读取高级面板提交的外观字段，省略字段保持原值
+// 入参: value 前端样式
+// 返回: ofdgo.ObjectStyle 库层样式
+func (e *businessEngine) objectStyle(value platformValue) ofdgo.ObjectStyle {
+	style := ofdgo.ObjectStyle{}
+	if field := value.Get("fill"); !isNilValue(field) {
+		v := field.Bool()
+		style.Fill = &v
+	}
+	if field := value.Get("stroke"); !isNilValue(field) {
+		v := field.Bool()
+		style.Stroke = &v
+	}
+	if field := value.Get("alpha"); !isNilValue(field) {
+		v := field.Int()
+		style.Alpha = &v
+	}
+	if field := value.Get("dashPattern"); !isNilValue(field) {
+		v := field.String()
+		style.DashPattern = &v
+	}
+	if field := value.Get("dashOffset"); !isNilValue(field) {
+		v := field.Float()
+		style.DashOffset = &v
+	}
+	if field := value.Get("cap"); !isNilValue(field) {
+		v := field.String()
+		style.Cap = &v
+	}
+	if field := value.Get("join"); !isNilValue(field) {
+		v := field.String()
+		style.Join = &v
+	}
+	return style
+}
+
+// clearImport 释放待导入文档及托管的跨格式临时资源
+func (e *businessEngine) clearImport() {
+	if e.pendingImport != nil {
+		_ = e.pendingImport.Close()
+		e.pendingImport = nil
+	}
+}
+
+// loadImport 加载待导入文件的索引，支持OFD、PDF、XPS与OpenXPS，null参数清除待处理文件
+// 入参: args 文档输入或null及可选凭据
+// 返回: any 文档列表、页数及签名提示, error 错误信息
+func (e *businessEngine) loadImport(args []platformValue) (any, error) {
+	e.clearImport()
+	if len(args) == 0 || isNilValue(args[0]) {
+		return nil, nil
+	}
+	input, err := e.inputFromValue(args[0])
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			input.Close()
+		}
+	}()
+	var credentials ofdgo.Credentials
+	hasCredentials := false
+	if len(args) > 1 && !isNilValue(args[1]) {
+		credentials, err = e.credentialsFromJS(args[1])
+		if err != nil {
+			return nil, err
+		}
+		hasCredentials = true
+		defer clear(credentials.Password)
+	}
+	ctx := e.operationContext()
+	rendererOpts := []ofdgo.RendererOption{ofdgo.WithRenderCompatibility(e.compatibility)}
+	if e.currentSession != nil && e.currentSession.Renderer != nil {
+		dirs, sources := e.currentSession.Renderer.FontSources()
+		if len(dirs) > 0 {
+			rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(dirs...))
+		}
+		if len(sources) > 0 {
+			rendererOpts = append(rendererOpts, ofdgo.WithFontFS(sources...))
+		}
+		rendererOpts = append(rendererOpts, ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends()))
+	}
+	importOpts := ofdgo.ExternalImportOptions{
+		Compatibility:   e.compatibility,
+		Runtime:         e.runtime,
+		ReaderOptions:   []ofdgo.ReaderOption{ofdgo.WithCloser(input)},
+		RendererOptions: rendererOpts,
+	}
+	if hasCredentials {
+		importOpts.Credentials = &credentials
+		importOpts.PasswordUTF8 = true
+	}
+	reader, err := ofdgo.OpenImportReader(ctx, input, importOpts)
+	if err != nil {
+		return nil, err
+	}
+	keep = true
+	doc, err := reader.Doc()
+	if err != nil {
+		_ = reader.Close()
+		return nil, err
+	}
+	if len(doc.Pages.Page) == 0 {
+		_ = reader.Close()
+		return nil, fmt.Errorf("document has no pages")
+	}
+	e.pendingImport = reader
+	entries := make([]documentEntry, reader.DocumentCount())
+	signed := doc.Signatures != ""
+	for index, body := range reader.OFD().DocBody {
+		entries[index] = documentEntry{Index: index, documentMeta: documentMeta{Title: body.DocInfo.Title}, Root: body.DocRoot, ID: body.DocInfo.DocID}
+		signed = signed || body.Signatures != ""
+	}
+	return map[string]any{"pageCount": len(doc.Pages.Page), "signed": doc.Signatures != "", "documentsSigned": signed, "encrypted": reader.Encryption().Encrypted, "documents": entries, "documentCount": len(entries)}, nil
+}
+
+// importPages 插入指定来源页面并保持目标文档元数据
+// 入参: args 页码表达式，空值为全部、目标零基插入位置、是否导入对应目录和可选进度回调
+// 返回: any 文档信息及首个插入页, error 错误信息
+func (e *businessEngine) importPages(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if e.pendingImport == nil {
+		return nil, fmt.Errorf("no document is ready for page import")
+	}
+	doc, err := e.pendingImport.Doc()
+	if err != nil {
+		return nil, err
+	}
+	var indexes []int
+	if value := strings.TrimSpace(args[0].String()); value != "" {
+		indexes, err = ofdgo.ParsePageRange(value, len(doc.Pages.Page))
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		for i := range doc.Pages.Page {
+			indexes = append(indexes, i)
+		}
+	}
+	at := args[1].Int()
+	options := ofdgo.PageImportOptions{Outlines: len(args) > 2 && optionalBool(args[2])}
+	ctx := e.operationContext()
+	progressIndex := 3
+	if len(args) > 3 && args[3].Type() == platformTypeBoolean {
+		options.AllowDecrypted = args[3].Bool()
+		progressIndex = 4
+	}
+	if len(args) > progressIndex {
+		operation, progress := e.newEditorOperationContext(args[progressIndex])
+		defer operation.cancel()
+		ctx, options.OnProgress = operation, progress
+	}
+	existingRules, _ := e.currentEditor.HeaderFooterRules()
+	if len(existingRules) > 0 {
+		err = e.currentEditor.Transaction(func(*ofdgo.Editor) error {
+			if _, opErr := e.currentEditor.ImportPagesContext(ctx, e.pendingImport, indexes, at, options); opErr != nil {
+				return opErr
+			}
+			return e.currentEditor.RefreshHeaderFooter(ctx)
+		})
+	} else {
+		_, err = e.currentEditor.ImportPagesContext(ctx, e.pendingImport, indexes, at, options)
+	}
+	if err != nil {
+		return nil, err
+	}
+	e.clearImport()
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorPageInfo{info, at}, err
+}
+
+// importDocuments 导入指定文档及历史版本并选中首个导入文档
+// 入参: args 文档序号表达式、插入位置、解密确认和可选进度回调
+// 返回: any 文档信息及当前页, error 导入错误
+func (e *businessEngine) importDocuments(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if e.pendingImport == nil {
+		return nil, fmt.Errorf("no document is ready for document import")
+	}
+	if len(args) < 3 {
+		return nil, fmt.Errorf("invalid document import arguments")
+	}
+	var indexes []int
+	var err error
+	if value := strings.TrimSpace(args[0].String()); value != "" {
+		indexes, err = ofdgo.ParsePageRange(value, e.pendingImport.DocumentCount())
+		if err != nil {
+			return nil, err
+		}
+	}
+	options := ofdgo.DocumentImportOptions{AllowDecrypted: optionalBool(args[2])}
+	ctx := e.operationContext()
+	if len(args) > 3 {
+		operation, progress := e.newEditorOperationContext(args[3])
+		defer operation.cancel()
+		ctx, options.OnProgress = operation, progress
+	}
+	if _, err := e.currentEditor.ImportDocumentsContext(ctx, e.pendingImport, indexes, args[1].Int(), options); err != nil {
+		return nil, err
+	}
+	e.clearImport()
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorPageInfo{info, 0}, err
+}
+
+// importImages 逐张读取图片并建页，负数位置表示新建文档
+// 入参: args 文件名、选项、插入位置、标题、注解设置、读取与进度回调
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) importImages(args []platformValue) (any, error) {
+	var options ofdgo.ImagePageOptions
+	if err := json.Unmarshal([]byte(platformJSON(args[1])), &options); err != nil {
+		return nil, err
+	}
+	at := args[2].Int()
+	editor := e.currentEditor
+	createdEditor := false
+	keepEditor := false
+	if at < 0 {
+		editor = ofdgo.NewEditor()
+		createdEditor = true
+		defer func() {
+			if createdEditor && !keepEditor {
+				_ = editor.Close()
+			}
+		}()
+		editor.SetRuntime(e.runtime)
+		editor.SetCompatibility(e.compatibility)
+		editor.Info.Title = args[3].String()
+	} else if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if args[0].Length() == 0 {
+		return nil, fmt.Errorf("请选择图片")
+	}
+	sources := make([]ofdgo.ImagePageSource, args[0].Length())
+	for i := range sources {
+		sources[i] = ofdgo.ImagePageSource{Name: args[0].Index(i).String(), Read: func(context.Context) ([]byte, error) {
+			result, err := invokePlatform(args[5], i)
+			if err != nil {
+				return nil, err
+			}
+			if message := result.Get("error"); message.Type() == platformTypeString {
+				return nil, fmt.Errorf("%s", message.String())
+			}
+			return e.bytesFromJS(result.Get("bytes"))
+		}}
+	}
+	options.OnProgress = e.editorOperationProgress(args[6])
+	position := max(at, 0)
+	if err := editor.ImportImages(e.operationContext(), sources, position, options); err != nil {
+		return nil, err
+	}
+	if at < 0 {
+		editor.SetHistoryLimit(e.effectiveHistoryLimit())
+		e.closeSaveSnapshot()
+		_, _ = e.discardPrint(nil)
+	}
+	e.clearImport()
+	info, err := e.previewEditor(editor, optionalBool(args[4]))
+	if err == nil {
+		keepEditor = true
+		if at < 0 {
+			e.clearSource()
+		}
+	}
+	return editorPageInfo{info, position}, err
+}
+
+// imagePreview 读取图片一次并生成统一方向和密度的预览
+// 入参: args 图片数据或授权文件及可选最长边像素
+// 返回: any PNG预览及毫米尺寸, error 读取、解码或取消错误
+func (e *businessEngine) imagePreview(args []platformValue) (any, error) {
+	data, err := e.bytesFromJS(args[0])
+	if err != nil {
+		return nil, err
+	}
+	size := 64
+	if len(args) > 1 && args[1].Type() == platformTypeNumber {
+		if v := args[1].Int(); v > 0 {
+			size = min(v, 4096)
+		}
+	}
+	var output bytes.Buffer
+	info, err := ofdgo.RenderImagePreview(e.operationContext(), data, &output, size)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"width": info.Width, "height": info.Height, "bytes": bytesToJS(output.Bytes())}), nil
+}
+
+// createDocument 新建单页文档
+// 入参: args 标题、纸张宽高和注解设置
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) createDocument(args []platformValue) (any, error) {
+	e.clearImport()
+	e.closeSaveSnapshot()
+	_, _ = e.discardPrint(nil)
+	editor := ofdgo.NewEditor()
+	keepEditor := false
+	defer func() {
+		if !keepEditor {
+			_ = editor.Close()
+		}
+	}()
+	editor.SetRuntime(e.runtime)
+	editor.SetCompatibility(e.compatibility)
+	editor.Info.Title = args[0].String()
+	if _, err := editor.AddPage(args[1].Float(), args[2].Float()); err != nil {
+		return nil, err
+	}
+	editor.SetHistoryLimit(e.effectiveHistoryLimit())
+	info, err := e.previewEditor(editor, optionalBool(args[3]))
+	if err == nil {
+		keepEditor = true
+		e.clearSource()
+	}
+	return info, err
+}
+
+// updateInfo 修改完整文档描述，按字段来源保留自定义内容的扩展属性
+// 入参: args 文档描述JSON及文档索引，未提交字段保持原值
+// 返回: any 编辑状态, error 错误信息
+func (e *businessEngine) updateInfo(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		if len(args) != 2 {
+			return fmt.Errorf("invalid document info arguments")
+		}
+		index := args[1].Int()
+		info, err := e.currentEditor.DocumentInfo(index)
+		if err != nil {
+			return err
+		}
+		var submitted struct {
+			ofdgo.DocInfo
+			CustomData []struct {
+				ofdgo.CustomData
+				Source *int
+			}
+		}
+		submitted.DocInfo = info
+		if err := json.Unmarshal([]byte(args[0].String()), &submitted); err != nil {
+			return err
+		}
+		var previous []ofdgo.CustomData
+		if info.CustomDatas != nil {
+			previous = info.CustomDatas.CustomData
+		}
+		fields := make([]ofdgo.CustomData, len(submitted.CustomData))
+		for i, field := range submitted.CustomData {
+			if field.Source != nil {
+				if *field.Source < 0 || *field.Source >= len(previous) {
+					return fmt.Errorf("invalid custom data source")
+				}
+				fields[i] = previous[*field.Source]
+			}
+			fields[i].Name, fields[i].Value = field.Name, field.Value
+		}
+		submitted.CustomDatas = info.CustomDatas
+		if submitted.CustomData != nil && !slices.Equal(previous, fields) {
+			submitted.CustomDatas = &ofdgo.CustomDatas{CustomData: fields}
+		}
+		if slices.Equal(info.Keywords, submitted.Keywords) {
+			submitted.Keywords = info.Keywords
+		}
+		return e.currentEditor.SetDocumentInfoContext(e.operationContext(), index, submitted.DocInfo)
+	})
+}
+
+// updatePermissions 修改或清除当前文档的Permissions权限声明
+// 入参: args 权限JSON字符串，空或null表示清除Permissions声明
+// 返回: any 编辑状态, error 校验或更新错误
+func (e *businessEngine) updatePermissions(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		if len(args) > 1 {
+			return fmt.Errorf("invalid document permissions arguments")
+		}
+		if len(args) == 0 || isNilValue(args[0]) {
+			return e.currentEditor.SetPermissions(nil)
+		}
+		raw := strings.TrimSpace(args[0].String())
+		if raw == "" || raw == "null" {
+			return e.currentEditor.SetPermissions(nil)
+		}
+		submitted := ofdgo.DefaultPermissions()
+		if err := json.Unmarshal([]byte(raw), &submitted); err != nil {
+			return err
+		}
+		return e.currentEditor.SetPermissions(&submitted)
+	})
+}
+
+// updateVPreferences 修改或清除当前文档的VPreferences视图首选项声明
+// 入参: args 视图首选项JSON字符串，空或null表示清除VPreferences声明
+// 返回: any 编辑状态, error 校验或更新错误
+func (e *businessEngine) updateVPreferences(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		if len(args) > 1 {
+			return fmt.Errorf("invalid document view preferences arguments")
+		}
+		if len(args) == 0 || isNilValue(args[0]) {
+			return e.currentEditor.SetVPreferences(nil)
+		}
+		raw := strings.TrimSpace(args[0].String())
+		if raw == "" || raw == "null" {
+			return e.currentEditor.SetVPreferences(nil)
+		}
+		var submitted ofdgo.VPreferences
+		if err := json.Unmarshal([]byte(raw), &submitted); err != nil {
+			return err
+		}
+		return e.currentEditor.SetVPreferences(&submitted)
+	})
+}
+
+// styleResource 读取当前文档中的颜色空间或共享绘制参数
+// 入参: args 类型和资源标识
+// 返回: any 资源定义, error 读取错误
+func (e *businessEngine) styleResource(args []platformValue) (any, error) {
+	if e.currentSession == nil || len(args) != 2 {
+		return nil, fmt.Errorf("invalid style resource")
+	}
+	ctx := e.operationContext()
+	switch args[0].String() {
+	case "ColorSpace":
+		return e.currentSession.Reader.ColorSpace(ctx, args[1].String())
+	case "DrawParam":
+		return e.currentSession.Reader.DrawParam(ctx, args[1].String(), false)
+	default:
+		return nil, fmt.Errorf("invalid style resource kind")
+	}
+}
+
+// changeStyleResource 注册或替换共享样式资源，未重新选择ICC时保留既有配置
+// 入参: args 类型、标识、定义JSON、可选ICC字节和RGB颜色增量JSON
+// 返回: any 编辑状态, error 校验或提交错误
+func (e *businessEngine) changeStyleResource(args []platformValue) (any, error) {
+	if len(args) != 5 {
+		return nil, fmt.Errorf("invalid style resource arguments")
+	}
+	return e.changeAtomicObjects(func() error {
+		ctx := e.operationContext()
+		kind, id := args[0].String(), args[1].String()
+		if kind == "ColorSpace" {
+			var space ofdgo.ColorSpace
+			if err := json.Unmarshal([]byte(args[2].String()), &space); err != nil {
+				return err
+			}
+			var profile []byte
+			var err error
+			if !isNilValue(args[3]) {
+				profile, err = e.bytesFromJS(args[3])
+			} else if id != "" {
+				var original *ofdgo.ColorSpace
+				original, err = e.currentEditor.ColorSpace(id)
+				if err == nil && original.Profile != "" {
+					var stream io.ReadCloser
+					stream, err = e.currentSession.Reader.OpenResource(ctx, kind, id)
+					if err == nil {
+						defer stream.Close()
+						profile, err = io.ReadAll(stream)
+					}
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if id == "" {
+				_, err = e.currentEditor.ImportColorSpace(ctx, space, profile)
+				return err
+			}
+			return e.currentEditor.ReplaceColorSpace(ctx, id, space, profile)
+		}
+		if kind != "DrawParam" {
+			return fmt.Errorf("invalid style resource kind")
+		}
+		var draw ofdgo.DrawParam
+		var colors map[string]string
+		if err := json.Unmarshal([]byte(args[2].String()), &draw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(args[4].String()), &colors); err != nil {
+			return err
+		}
+		for key, value := range colors {
+			paint := &ofdgo.FillColor{}
+			if key == "FillColor" && draw.FillColor != nil {
+				paint.Alpha = draw.FillColor.Alpha
+			} else if key == "StrokeColor" && draw.StrokeColor != nil {
+				paint.Alpha = draw.StrokeColor.Alpha
+			}
+			if err := e.setEditorColor(paint, value); err != nil {
+				return err
+			}
+			if key == "FillColor" {
+				draw.FillColor = paint
+			} else if key == "StrokeColor" {
+				draw.StrokeColor = (*ofdgo.StrokeColor)(paint)
+			} else {
+				return fmt.Errorf("invalid paint target")
+			}
+		}
+		if id == "" {
+			_, err := e.currentEditor.ImportDrawParam(ctx, draw)
+			return err
+		}
+		return e.currentEditor.ReplaceDrawParam(ctx, id, draw)
+	})
+}
+
+// applyStyleResource 为指定图元设置共享绘制参数或颜色，库层负责颜色及对象校验
+// 入参: args 类型、资源标识、页码、图元标识及颜色JSON
+// 返回: any 编辑状态, error 校验或提交错误
+func (e *businessEngine) applyStyleResource(args []platformValue) (any, error) {
+	if len(args) != 5 {
+		return nil, fmt.Errorf("invalid style application")
+	}
+	return e.changeAtomicObjects(func() error {
+		page, ids := args[2].Int(), []string{args[3].String()}
+		if args[0].String() == "DrawParam" {
+			return e.currentEditor.SetObjectDrawParam(page, ids, args[1].String())
+		}
+		if args[0].String() != "ColorSpace" || args[1].String() == "" {
+			return fmt.Errorf("invalid color space")
+		}
+		var paint struct{ Target, Mode, Value string }
+		if err := json.Unmarshal([]byte(args[4].String()), &paint); err != nil {
+			return err
+		}
+		fill := &ofdgo.FillColor{ColorSpace: args[1].String()}
+		if paint.Mode == "index" {
+			index, err := strconv.Atoi(paint.Value)
+			if err != nil {
+				return err
+			}
+			fill.Index = &index
+		} else if paint.Mode == "value" {
+			fill.Value = paint.Value
+		} else {
+			return fmt.Errorf("invalid color mode")
+		}
+		style := ofdgo.ObjectStyle{}
+		if paint.Target == "fill" {
+			style.FillColor = fill
+		} else if paint.Target == "stroke" {
+			style.StrokeColor = (*ofdgo.StrokeColor)(fill)
+		} else {
+			return fmt.Errorf("invalid paint target")
+		}
+		return e.currentEditor.StyleObjects(page, ids, style)
+	})
+}
+
+// pageSettings 获取当前页设置，图层视图跳过全部普通页模板引用查询，不修改文档
+// 入参: args 页面索引及可选类型layers或templates，省略类型时返回全量数据
+// 返回: any 页面设置, error 读取错误
+func (e *businessEngine) pageSettings(args []platformValue) (any, error) {
+	if e.currentSession == nil || len(args) < 1 || len(args) > 2 {
+		return nil, fmt.Errorf("invalid page settings")
+	}
+	kind := "templates"
+	if len(args) == 2 {
+		kind = args[1].String()
+		if kind != "layers" && kind != "templates" {
+			return nil, fmt.Errorf("invalid page settings type %q", kind)
+		}
+	}
+	reader := e.currentSession.Reader
+	layers, err := reader.Layers(args[0].Int())
+	if err != nil {
+		return nil, err
+	}
+	templates, err := reader.Templates()
+	if err != nil {
+		return nil, err
+	}
+	page, err := reader.PageContentByIndexContext(e.operationContext(), args[0].Int())
+	if err != nil {
+		return nil, err
+	}
+	references := []ofdgo.TemplateReference{}
+	if kind == "templates" {
+		references, err = reader.TemplateReferences()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{"layers": layers, "templates": templates, "bindings": page.Template, "templateReferences": references}, nil
+}
+
+// changeLayer 调用图层管理接口，组合修改使用同一次事务
+// 入参: args 操作、页码、图层标识、类型、绘制参数、顺序及图元标识
+// 返回: any 编辑状态, error 校验或提交错误
+func (e *businessEngine) changeLayer(args []platformValue) (any, error) {
+	if len(args) != 7 {
+		return nil, fmt.Errorf("invalid layer arguments")
+	}
+	return e.changeAtomicObjects(func() error {
+		page, id := args[1].Int(), args[2].String()
+		switch args[0].String() {
+		case "add":
+			_, err := e.currentEditor.AddLayer(page, args[3].String(), args[4].String())
+			return err
+		case "update":
+			return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+				if err := editor.SetLayerType(page, id, args[3].String()); err != nil {
+					return err
+				}
+				return editor.SetLayerDrawParam(page, id, args[4].String())
+			})
+		case "delete":
+			return e.currentEditor.DeleteLayer(page, id)
+		case "move":
+			return e.currentEditor.MoveLayer(page, id, args[5].Int())
+		case "objects":
+			return e.currentEditor.MoveObjectsToLayer(page, e.stringsFromJS(args[6]), id)
+		default:
+			return fmt.Errorf("invalid layer operation")
+		}
+	})
+}
+
+// changeTemplate 调用模板及页面绑定接口，组合修改使用同一次事务
+// 入参: args 操作、页码、模板标识、名称、层次及顺序
+// 返回: any 编辑状态, error 校验或提交错误
+func (e *businessEngine) changeTemplate(args []platformValue) (any, error) {
+	if len(args) != 6 {
+		return nil, fmt.Errorf("invalid template arguments")
+	}
+	return e.changeAtomicObjects(func() error {
+		page, id, order := args[1].Int(), args[2].String(), args[4].String()
+		switch args[0].String() {
+		case "add":
+			_, err := e.currentEditor.CreateTemplateFromPage(page, args[3].String(), order)
+			return err
+		case "update":
+			return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+				if err := editor.RenameTemplate(id, args[3].String()); err != nil {
+					return err
+				}
+				return editor.SetTemplateZOrder(id, order)
+			})
+		case "replace":
+			return e.currentEditor.ReplaceTemplateFromPage(id, page)
+		case "delete":
+			return e.currentEditor.DeleteTemplate(id)
+		case "bind":
+			return e.currentEditor.BindTemplate(page, id, order)
+		case "unbind":
+			return e.currentEditor.UnbindTemplate(page, id)
+		case "order":
+			return e.currentEditor.SetPageTemplateZOrder(page, id, order)
+		case "move":
+			return e.currentEditor.MovePageTemplate(page, id, args[5].Int())
+		default:
+			return fmt.Errorf("invalid template operation")
+		}
+	})
+}
+
+// changeBookmark 调用库层书签操作，引用更新和版本隔离由编辑器完成
+// 入参: args 操作、原名称及书签JSON
+// 返回: any 编辑状态, error 校验或提交错误
+func (e *businessEngine) changeBookmark(args []platformValue) (any, error) {
+	if len(args) != 3 {
+		return nil, fmt.Errorf("invalid bookmark arguments")
+	}
+	var bookmark ofdgo.Bookmark
+	if err := json.Unmarshal([]byte(args[2].String()), &bookmark); err != nil {
+		return nil, err
+	}
+	return e.changeAtomicObjects(func() error {
+		switch args[0].String() {
+		case "add":
+			return e.currentEditor.AddBookmark(bookmark.Name, e.pageDestFromViewport(bookmark.Dest))
+		case "update":
+			bookmark.Dest = e.pageDestFromViewport(bookmark.Dest)
+			return e.currentEditor.UpdateBookmark(args[1].String(), bookmark)
+		case "delete":
+			return e.currentEditor.DeleteBookmark(args[1].String())
+		default:
+			return fmt.Errorf("invalid bookmark operation")
+		}
+	})
+}
+
+// changeActions 将动作列表交给库层校验和原子提交
+// 入参: args 归属、页码、图元标识、目录路径及动作JSON
+// 返回: any 编辑状态, error 校验或提交错误
+func (e *businessEngine) changeActions(args []platformValue) (any, error) {
+	if len(args) != 5 {
+		return nil, fmt.Errorf("invalid action arguments")
+	}
+	var actions []ofdgo.Action
+	if err := json.Unmarshal([]byte(args[4].String()), &actions); err != nil {
+		return nil, err
+	}
+	return e.changeAtomicObjects(func() error {
+		for i := range actions {
+			if actions[i].Goto != nil && actions[i].Goto.Dest != nil {
+				*actions[i].Goto.Dest = e.pageDestFromViewport(*actions[i].Goto.Dest)
+			}
+		}
+		if err := e.currentEditor.ValidateActionTargets(e.operationContext(), actions); err != nil {
+			return err
+		}
+		switch args[0].String() {
+		case "document":
+			return e.currentEditor.SetDocumentActions(actions)
+		case "page":
+			return e.currentEditor.SetPageActions(args[1].Int(), actions)
+		case "object":
+			return e.currentEditor.SetObjectActions(args[1].Int(), []string{args[2].String()}, actions)
+		case "outline":
+			return e.currentEditor.SetOutlineActions(e.indexesFromJS(args[3]), actions)
+		default:
+			return fmt.Errorf("invalid action scope")
+		}
+	})
+}
+
+// changeDocumentVersion 调用库层版本操作，沿用编辑历史和预览更新流程
+// 入参: args 操作、版本标识及可选名称
+// 返回: any 文档信息, error 操作错误
+func (e *businessEngine) changeDocumentVersion(args []platformValue) (any, error) {
+	if len(args) != 3 {
+		return nil, fmt.Errorf("invalid version arguments")
+	}
+	return e.changeAtomicObjects(func() error {
+		ctx := e.operationContext()
+		id, name := args[1].String(), args[2].String()
+		switch args[0].String() {
+		case "add":
+			return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+				if err := editor.SelectVersionContext(ctx, id); err != nil {
+					return err
+				}
+				_, err := editor.AddVersionContext(ctx, name)
+				return err
+			})
+		case "rename":
+			return e.currentEditor.RenameVersionContext(ctx, id, name)
+		case "delete":
+			return e.currentEditor.DeleteVersionContext(ctx, id)
+		case "default":
+			return e.currentEditor.SetDefaultVersionContext(ctx, id)
+		case "select":
+			return e.currentEditor.SelectVersionContext(ctx, id)
+		default:
+			return fmt.Errorf("invalid version operation")
+		}
+	})
+}
+
+// changeAttachment 编辑附件，逐个读取文件并复用库层事务和历史
+// 入参: args 操作、附件标识、名称列表、文件读取回调
+// 返回: any 编辑状态, error 错误信息
+func (e *businessEngine) changeAttachment(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		ctx := e.operationContext()
+		action, id := args[0].String(), args[1].String()
+		switch action {
+		case "rename":
+			return e.currentEditor.RenameAttachmentContext(ctx, id, args[2].Index(0).String())
+		case "delete":
+			return e.currentEditor.DeleteAttachmentContext(ctx, id)
+		case "add", "replace":
+			count := args[2].Length()
+			if count == 0 || action == "replace" && count != 1 {
+				return fmt.Errorf("请选择附件")
+			}
+			for i := range count {
+				result, err := invokePlatform(args[3], i)
+				if err != nil {
+					return err
+				}
+				if message := result.Get("error"); message.Type() == platformTypeString {
+					return fmt.Errorf("%s", message.String())
+				}
+				data, err := e.bytesFromJS(result.Get("bytes"))
+				if err != nil {
+					return err
+				}
+				if action == "replace" {
+					return e.currentEditor.ReplaceAttachmentContext(ctx, id, data)
+				}
+				if _, err := e.currentEditor.AddAttachmentContext(ctx, args[2].Index(i).String(), data); err != nil {
+					return err
+				}
+			}
+			return nil
+		default:
+			return fmt.Errorf("unsupported attachment action %q", action)
+		}
+	})
+}
+
+// changeSignature 移除当前文档签名，使用库层依赖检查和撤销历史
+// 入参: args 操作及签名标识
+// 返回: any 编辑状态, error 移除错误
+func (e *businessEngine) changeSignature(args []platformValue) (any, error) {
+	if len(args) != 2 {
+		return nil, fmt.Errorf("签名参数无效")
+	}
+	return e.changeAtomicObjects(func() error {
+		switch args[0].String() {
+		case "remove":
+			return e.currentEditor.RemoveSignatureContext(e.operationContext(), args[1].String())
+		case "clear":
+			return e.currentEditor.ClearSignaturesContext(e.operationContext())
+		default:
+			return fmt.Errorf("签名操作无效")
+		}
+	})
+}
+
+// prepareDocumentSignatures 为包内各文档预先声明签名入口，便于后续独立追加签章
+// 入参: _ 忽略参数
+// 返回: any 编辑状态, error 声明或取消错误
+func (e *businessEngine) prepareDocumentSignatures(_ []platformValue) (any, error) {
+	return e.changeAtomicObjects(func() error {
+		return e.currentEditor.PrepareDocumentSignaturesContext(e.operationContext())
+	})
+}
+
+// changeFontBinding 调用库层字体资源操作，统一更新预览与撤销状态
+// 入参: args 字体标识、保存方式及可选字体数据
+// 返回: any 编辑状态, error 字体处理错误
+func (e *businessEngine) changeFontBinding(args []platformValue) (any, error) {
+	if len(args) < 2 {
+		return nil, fmt.Errorf("请选择字体")
+	}
+	return e.changeAtomicObjects(func() error {
+		id, mode := args[0].String(), args[1].Int()
+		if mode == int(ofdgo.FontExternal) {
+			return e.currentEditor.ExternalizeFont(e.operationContext(), id)
+		}
+		if mode != int(ofdgo.FontEmbed) {
+			return fmt.Errorf("字体方式无效")
+		}
+		var file ofdgo.FontFile
+		if len(args) > 2 && !isNilValue(args[2]) {
+			data, err := e.bytesFromJS(args[2])
+			if err != nil {
+				return err
+			}
+			file.Data = data
+		}
+		return e.currentEditor.EmbedFont(e.operationContext(), id, file, 0)
+	})
+}
+
+// addExternalFont 声明不含字体文件的外置字体资源并返回资源标识与最新编辑状态
+// 入参: args 字体名称
+// 返回: any 编辑状态及字体资源标识, error 参数或编辑错误
+func (e *businessEngine) addExternalFont(args []platformValue) (any, error) {
+	if len(args) == 0 || args[0].Type() != platformTypeString || strings.TrimSpace(args[0].String()) == "" {
+		return nil, fmt.Errorf("missing font name")
+	}
+	var fontID string
+	info, err := e.changeAtomicObjects(func() error {
+		var addErr error
+		fontID, addErr = e.currentEditor.AddExternalFont(args[0].String())
+		return addErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return externalFontEditorInfo{editorInfo: info.(editorInfo), FontID: fontID}, nil
+}
+
+// processFonts 全包批量嵌入或外置字体并返回编辑状态及逐字体明细
+// 入参: args 处理模式与可选进度回调
+// 返回: any 编辑状态及字体变更明细, error 字体处理错误
+func (e *businessEngine) processFonts(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) < 1 {
+		return nil, fmt.Errorf("请选择字体处理方式")
+	}
+	var mode ofdgo.FontMode
+	switch args[0].Int() {
+	case int(ofdgo.FontEmbed):
+		mode = ofdgo.FontEmbed
+	case int(ofdgo.FontExternal):
+		mode = ofdgo.FontExternal
+	default:
+		return nil, fmt.Errorf("字体方式无效")
+	}
+	ctx := e.operationContext()
+	options := ofdgo.FontProcessOptions{Mode: mode}
+	if len(args) > 1 && args[1].Type() == platformTypeFunction {
+		operation, report := e.newEditorOperationContext(args[1])
+		defer operation.cancel()
+		ctx = operation
+		options.OnProgress = func(stage string, completed, total int) error {
+			return report("fonts", completed, total)
+		}
+	}
+	revision := e.currentEditor.Revision()
+	changes, err := e.currentEditor.ProcessFontsWithOptions(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	var info editorInfo
+	if e.currentEditor.Revision() == revision {
+		info = e.editorSummary()
+	} else {
+		info, err = e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+		if err != nil {
+			return nil, err
+		}
+	}
+	return fontProcessEditorInfo{editorInfo: info, FontChanges: changes}, nil
+}
+
+// changePackageDocument 调用库层文档增删、改名或排序，不在浏览器内重写包结构
+// 入参: args 操作及标题、页面尺寸、文档索引或移动位置
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) changePackageDocument(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if len(args) == 0 {
+		return nil, fmt.Errorf("missing document action")
+	}
+	return e.changeAtomicObjects(func() error {
+		ctx := e.operationContext()
+		var err error
+		switch args[0].String() {
+		case "add":
+			if len(args) != 5 {
+				return fmt.Errorf("invalid document arguments")
+			}
+			_, err = e.currentEditor.AddDocumentContext(ctx, args[1].String(), args[2].Float(), args[3].Float(), args[4].Int())
+		case "delete":
+			if len(args) != 2 {
+				return fmt.Errorf("invalid document arguments")
+			}
+			err = e.currentEditor.DeleteDocumentContext(ctx, args[1].Int())
+		case "move":
+			if len(args) != 3 {
+				return fmt.Errorf("invalid document arguments")
+			}
+			err = e.currentEditor.MoveDocumentContext(ctx, args[1].Int(), args[2].Int())
+		case "rename":
+			if len(args) != 3 {
+				return fmt.Errorf("invalid document arguments")
+			}
+			err = e.currentEditor.RenameDocumentContext(ctx, args[1].Int(), args[2].String())
+		default:
+			return fmt.Errorf("invalid document operation")
+		}
+		if err == nil {
+			e.copiedObjects, e.copiedStyle = nil, nil
+			e.clearImport()
+		}
+		return err
+	})
+}
+
+// editorTargetMismatch 检查当前编辑器与会话视图的文档或版本是否不一致
+// 返回: bool 是否失步, error 版本读取错误
+func (e *businessEngine) editorTargetMismatch() (bool, error) {
+	if e.currentEditor == nil || e.currentSession == nil {
+		return false, nil
+	}
+	var editorDocIndex int
+	var editorVer string
+	var editorErr error
+	e.withEditor(func() {
+		editorDocIndex = e.currentEditor.DocumentIndex()
+		editorVer, editorErr = e.currentEditor.DocumentVersionID()
+	})
+	if editorDocIndex != e.currentSession.Reader.DocumentIndex() {
+		return true, nil
+	}
+	if editorErr != nil {
+		return false, editorErr
+	}
+	verID, err := e.currentSession.Reader.DocumentVersionID()
+	if err != nil {
+		return false, err
+	}
+	return editorVer != verID, nil
+}
+
+// requireActiveEditor 校验当前存在活动编辑器、处于编辑态且目标文档和版本与会话视图一致
+// 返回: error 未进入编辑态或编辑器目标失步错误
+func (e *businessEngine) requireActiveEditor() error {
+	if e.currentEditor == nil || e.currentSession == nil || !e.currentSession.editing {
+		return fmt.Errorf("no document is being edited")
+	}
+	mismatch, err := e.editorTargetMismatch()
+	if err != nil {
+		return err
+	}
+	if mismatch {
+		return fmt.Errorf("editor target does not match current document or version")
+	}
+	return nil
+}
+
+// alignEditorTarget 将指定编辑器原子对齐到当前会话视图的文档与版本
+// 入参: ctx 取消Context, editor 目标编辑器
+// 返回: bool 是否发生切换, error 对齐或取消错误
+func (e *businessEngine) alignEditorTarget(ctx context.Context, editor *ofdgo.Editor) (bool, error) {
+	if editor == nil || e.currentSession == nil {
+		return false, nil
+	}
+	docIndex := e.currentSession.Reader.DocumentIndex()
+	verID, err := e.currentSession.Reader.DocumentVersionID()
+	if err != nil {
+		return false, err
+	}
+	editorVer, err := editor.DocumentVersionID()
+	if err != nil {
+		return false, err
+	}
+	if editor.DocumentIndex() == docIndex && editorVer == verID {
+		return false, nil
+	}
+	err = editor.Transaction(func(next *ofdgo.Editor) error {
+		if next.DocumentIndex() != docIndex {
+			if err := next.SelectDocumentContext(ctx, docIndex); err != nil {
+				return err
+			}
+		}
+		currentVer, err := next.DocumentVersionID()
+		if err != nil {
+			return err
+		}
+		if currentVer != verID {
+			return next.SelectVersionContext(ctx, verID)
+		}
+		return nil
+	})
+	return err == nil, err
+}
+
+// syncEditorTarget 将当前编辑器原子对齐到当前会话视图的文档与版本
+// 入参: ctx 取消Context
+// 返回: error 对齐或取消错误
+func (e *businessEngine) syncEditorTarget(ctx context.Context) error {
+	_, err := e.alignEditorTarget(ctx, e.currentEditor)
+	return err
+}
+
+// editDocument 将已打开文档或渐进导入文档即时接入编辑器，沿用缓存并按需预热可视页
+// 入参: args 当前页索引及可选额外预热页数组
+// 返回: any 编辑状态, error 错误信息
+func (e *businessEngine) editDocument(args []platformValue) (any, error) {
+	if e.currentSession == nil {
+		return nil, fmt.Errorf("ofd document is not opened")
+	}
+	ctx := e.operationContext()
+	page := 0
+	if len(args) != 0 && args[0].Type() == platformTypeNumber {
+		page = args[0].Int()
+	}
+	readyPages := []int{page}
+	seenReady := map[int]bool{page: true}
+	if len(args) > 1 && isArrayValue(args[1]) {
+		for i := range args[1].Length() {
+			item := args[1].Index(i)
+			if item.Type() != platformTypeNumber {
+				continue
+			}
+			p := item.Int()
+			if p >= 0 && !seenReady[p] {
+				seenReady[p] = true
+				readyPages = append(readyPages, p)
+			}
+		}
+	}
+	if e.source != nil {
+		pending := e.source
+		cancelSource := e.bindSourceOperation(pending)
+		defer cancelSource()
+		if pending.retry.Load() {
+			if err := pending.importer.Reset(pending.operation); err != nil {
+				return nil, err
+			}
+			reader, err := pending.importer.Reader(pending.operation, -1)
+			if err != nil {
+				return nil, err
+			}
+			e.currentSession.textCache.Clear()
+			e.currentSession.clearSVGFonts()
+			if err := e.replaceSourceReader(reader); err != nil {
+				if e.currentSession == nil || e.currentSession.Reader != reader {
+					_ = reader.Close()
+				}
+				return nil, err
+			}
+			pending.page, pending.next = -1, 0
+			pending.retry.Store(false)
+			pending.navLoaded.Store(false)
+			pending.syncGen++
+			e.currentSession.sourceSyncGen.Store(pending.syncGen)
+		}
+		totalPages := pending.importer.PageCount()
+		filteredReady := make([]int, 0, len(readyPages))
+		for _, p := range readyPages {
+			if p >= 0 && p < totalPages {
+				filteredReady = append(filteredReady, p)
+			}
+		}
+		if len(filteredReady) == 0 && totalPages > 0 {
+			filteredReady = []int{0}
+			page = 0
+		}
+		editor, err := pending.importer.Editor(pending.operation, filteredReady...)
+		if err != nil {
+			return nil, e.sourceError(err)
+		}
+		keepEditor := false
+		defer func() {
+			if !keepEditor {
+				_ = editor.Close()
+				if e.source == pending {
+					e.source = nil
+				}
+				pending.markClosed()
+				if pending.importer != nil {
+					_ = pending.importer.Close()
+					pending.importer = nil
+				}
+				if pending.input != nil {
+					_ = pending.input.Close()
+					pending.input = nil
+				}
+			}
+		}()
+		handoffCtx := context.WithoutCancel(ctx)
+		e.retainSourceFonts(pending)
+		editor.SetHistoryLimit(e.effectiveHistoryLimit())
+		e.syncEditorFontFS(editor, e.currentSession.fontFS, e.currentSession.sourceFontFS)
+		e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
+		editor.InheritRendererCache(e.currentSession.Renderer)
+		syncErr := fmt.Errorf("session has active external refs")
+		if !e.currentSession.hasExternalRefs() {
+			if e.forkLock != nil {
+				e.forkLock.Lock()
+			}
+			syncErr = editor.SyncPreviewReader(handoffCtx, e.currentSession.Reader, filteredReady)
+			if syncErr == nil {
+				e.currentSession.Renderer.RebindReaderIncremental(e.currentSession.Reader)
+				e.currentSession.clearBackendRenderers()
+				if nextDoc, docErr := e.currentSession.Reader.DocStructureContext(handoffCtx); docErr == nil && nextDoc != nil {
+					e.currentSession.doc = nextDoc
+				}
+			}
+			if e.forkLock != nil {
+				e.forkLock.Unlock()
+			}
+		}
+		if syncErr == nil {
+			syncedMap := make(map[int]bool, len(filteredReady))
+			for _, p := range filteredReady {
+				e.currentSession.invalidatePageCache(p)
+				syncedMap[p] = true
+			}
+			e.currentSession.editorSyncedMu.Lock()
+			if editor.HasPendingSource() {
+				e.currentSession.editorSyncedPages = syncedMap
+			} else {
+				e.currentSession.editorSyncedPages = nil
+			}
+			e.currentSession.editorSyncedMu.Unlock()
+			e.currentSession.sourceSyncGen.Add(1)
+		} else {
+			reader, rErr := editor.Reader(handoffCtx)
+			if rErr != nil {
+				return nil, rErr
+			}
+			if repErr := e.replaceSourceReader(reader); repErr != nil {
+				if e.currentSession == nil || e.currentSession.Reader != reader {
+					_ = reader.Close()
+				}
+				return nil, repErr
+			}
+			if editor.HasPendingSource() {
+				syncedMap := make(map[int]bool, len(filteredReady))
+				for _, p := range filteredReady {
+					syncedMap[p] = true
+				}
+				e.currentSession.editorSyncedMu.Lock()
+				e.currentSession.editorSyncedPages = syncedMap
+				e.currentSession.editorSyncedMu.Unlock()
+			}
+		}
+		prevSessionCtx := e.currentSession.ctx
+		e.currentSession.ctx = handoffCtx
+		for _, p := range filteredReady {
+			content, pageErr := editor.PageContext(handoffCtx, p)
+			if pageErr != nil {
+				e.currentSession.ctx = prevSessionCtx
+				return nil, pageErr
+			}
+			if err := e.syncEditorPageIDs(p, content); err != nil {
+				e.currentSession.ctx = prevSessionCtx
+				return nil, err
+			}
+		}
+		e.currentSession.ctx = prevSessionCtx
+		e.currentSession.input = pending.input
+		if !e.currentSession.Reader.Encryption().Encrypted {
+			e.currentSession.sourceInput = pending.input
+			e.currentSession.sourceFormat = pending.format
+		}
+		pending.input = nil
+		if pending.importer != nil {
+			_ = pending.importer.Close()
+			pending.importer = nil
+		}
+		pending.finished.Store(true)
+		pending.markClosed()
+		e.source = nil
+		keepEditor = true
+		e.currentEditor = editor
+		e.currentSession.editor = editor
+		e.currentSession.editing = true
+		e.copiedObjects = nil
+		e.copiedStyle = nil
+		return e.editorSummaryWithFocus(filteredReady), nil
+	}
+	if e.currentEditor != nil {
+		switched, err := e.alignEditorTarget(ctx, e.currentEditor)
+		if err != nil {
+			return nil, err
+		}
+		if switched {
+			e.currentSession.editing = true
+			e.copiedObjects, e.copiedStyle = nil, nil
+			return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+		}
+		for _, p := range readyPages {
+			if p < 0 || p >= e.currentEditor.PageCount() {
+				continue
+			}
+			if err := e.ensureEditorPreviewPage(ctx, p); err != nil {
+				return nil, err
+			}
+			content, err := e.currentEditor.PageContext(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if err := e.syncEditorPageIDs(p, content); err != nil {
+				return nil, err
+			}
+		}
+		e.currentSession.editing = true
+		return e.editorSummaryWithFocus(readyPages), nil
+	}
+	editor, err := e.currentSession.Reader.EditorContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	keepEditor := false
+	defer func() {
+		if !keepEditor {
+			_ = editor.Close()
+		}
+	}()
+	editor.SetHistoryLimit(e.effectiveHistoryLimit())
+	e.syncEditorFontFS(editor, e.currentSession.fontFS, e.currentSession.sourceFontFS)
+	e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
+	editor.InheritRendererCache(e.currentSession.Renderer)
+	content, err := editor.PageContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := e.syncEditorPageIDs(page, content); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	keepEditor = true
+	e.currentEditor = editor
+	e.currentSession.editor = editor
+	e.currentSession.editing = true
+	e.copiedObjects = nil
+	e.copiedStyle = nil
+	return e.editorSummaryWithFocus(readyPages), nil
+}
+
+// setEditing 同步当前会话编辑态标志并刷新附件可见性
+// 入参: args 布尔编辑态开关
+// 返回: any 编辑态与最新附件列表, error 错误信息
+func (e *businessEngine) setEditing(args []platformValue) (any, error) {
+	if e.currentSession == nil || len(args) == 0 {
+		return nil, fmt.Errorf("ofd document is not opened")
+	}
+	editing := args[0].Bool()
+	if editing && e.currentEditor == nil {
+		return nil, fmt.Errorf("no document is being edited")
+	}
+	if e.currentSession.editing != editing {
+		e.currentSession.editing = editing
+		e.currentSession.textCache.Clear()
+	}
+	attachments, attachErr, err := e.currentSession.attachmentInfos(e.operationContext())
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"editing": editing, "attachments": attachments, "attachmentError": attachErr}, nil
+}
+
+// syncEditorPageIDs 写时拷贝同步编辑副本的对象编号，绝不原地修改共享页面缓存
+// 入参: index 页面索引, content 编辑页面
+// 返回: error 页面读取错误
+func (e *businessEngine) syncEditorPageIDs(index int, content *ofdgo.PageContent) error {
+	if e.currentSession == nil || content == nil {
+		return nil
+	}
+	if mismatch, err := e.editorTargetMismatch(); err != nil || mismatch {
+		return err
+	}
+	page, fromCache := e.currentSession.cachedPage(index)
+	if !fromCache || page == nil {
+		if e.currentSession.Reader == nil || e.currentSession.Renderer == nil || e.currentSession.doc == nil {
+			return fmt.Errorf("ofd document is not opened")
+		}
+		var err error
+		page, err = e.currentSession.Reader.PageContentByIndexContext(e.currentSession.outputContext(), index)
+		if err != nil {
+			return err
+		}
+	}
+	if page == nil {
+		return nil
+	}
+	needsRepair := false
+	for i, layer := range content.Content.Layer {
+		if i >= len(page.Content.Layer) {
+			break
+		}
+		dstObjects := page.Content.Layer[i].Objects
+		for j, object := range layer.Objects {
+			if j >= len(dstObjects) {
+				break
+			}
+			before := &dstObjects[j]
+			if before.TextObject != nil && object.TextObject != nil && before.TextObject.ID != object.TextObject.ID ||
+				before.PathObject != nil && object.PathObject != nil && before.PathObject.ID != object.PathObject.ID ||
+				before.ImageObject != nil && object.ImageObject != nil && before.ImageObject.ID != object.ImageObject.ID ||
+				before.CompositeObject != nil && object.CompositeObject != nil && before.CompositeObject.ID != object.CompositeObject.ID {
+				needsRepair = true
+				break
+			}
+		}
+		if needsRepair {
+			break
+		}
+	}
+	if !needsRepair {
+		if !fromCache {
+			e.currentSession.cachePageContent(index, page)
+		}
+		return nil
+	}
+	cloned := *page
+	cloned.Content.Layer = append([]ofdgo.Layer(nil), page.Content.Layer...)
+	for i, layer := range content.Content.Layer {
+		if i >= len(cloned.Content.Layer) {
+			break
+		}
+		srcObjects := cloned.Content.Layer[i].Objects
+		var copiedObjects []ofdgo.GraphicObject
+		for j, object := range layer.Objects {
+			if j >= len(srcObjects) {
+				break
+			}
+			before := srcObjects[j]
+			changed := false
+			if before.TextObject != nil && object.TextObject != nil && before.TextObject.ID != object.TextObject.ID {
+				objCopy := *before.TextObject
+				objCopy.ID = object.TextObject.ID
+				before.TextObject = &objCopy
+				changed = true
+			}
+			if before.PathObject != nil && object.PathObject != nil && before.PathObject.ID != object.PathObject.ID {
+				objCopy := *before.PathObject
+				objCopy.ID = object.PathObject.ID
+				before.PathObject = &objCopy
+				changed = true
+			}
+			if before.ImageObject != nil && object.ImageObject != nil && before.ImageObject.ID != object.ImageObject.ID {
+				objCopy := *before.ImageObject
+				objCopy.ID = object.ImageObject.ID
+				before.ImageObject = &objCopy
+				changed = true
+			}
+			if before.CompositeObject != nil && object.CompositeObject != nil && before.CompositeObject.ID != object.CompositeObject.ID {
+				objCopy := *before.CompositeObject
+				objCopy.ID = object.CompositeObject.ID
+				before.CompositeObject = &objCopy
+				changed = true
+			}
+			if changed {
+				if copiedObjects == nil {
+					copiedObjects = append([]ofdgo.GraphicObject(nil), srcObjects...)
+				}
+				copiedObjects[j] = before
+			}
+		}
+		if copiedObjects != nil {
+			cloned.Content.Layer[i].Objects = copiedObjects
+		}
+	}
+	e.currentSession.cachePageContent(index, &cloned)
+	e.currentSession.textCache.Delete(index)
+	return nil
+}
+
+// previewEditor 通过增量同步或内存快照更新预览，局部页修改优先原地SyncPreviewReader避免重建会话
+// 入参: editor 编辑文档, annotations 是否显示注解
+// 返回: editorInfo 文档信息, error 错误信息
+func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (editorInfo, error) {
+	if e.runtime != nil {
+		editor.SetRuntime(e.runtime)
+	}
+	ctx := e.operationContext()
+	if e.currentSession != nil && editor == e.currentEditor && e.currentSession.Reader != nil && e.currentSession.doc != nil && e.currentSession.Renderer.RenderAnnotations() == annotations {
+		changes := editor.Changes()
+		if !changes.All && len(changes.Pages) > 0 && !changes.FontsChanged && editor.Revision() != e.currentSession.revision && !e.currentSession.hasExternalRefs() && previewPagesAnnotationsMatch(ctx, editor, e.currentSession, changes.Pages) {
+			sess := e.currentSession
+			if e.forkLock != nil {
+				e.forkLock.Lock()
+			}
+			syncErr := editor.SyncPreviewReader(ctx, sess.Reader, changes.Pages)
+			if syncErr == nil {
+				sess.Renderer.RebindReaderIncremental(sess.Reader)
+				sess.clearBackendRenderers()
+				if nextDoc, docErr := sess.Reader.DocStructureContext(ctx); docErr == nil && nextDoc != nil {
+					sess.doc = nextDoc
+				}
+			}
+			if e.forkLock != nil {
+				e.forkLock.Unlock()
+			}
+			if syncErr == nil {
+				sess.sourceInput = nil
+				sess.sourceFormat = ""
+				sess.baseRevision = sess.revision
+				sess.revision = editor.Revision()
+				sess.summaryChanges = &changes
+				sess.detailsUnchanged = true
+				for _, pageIdx := range changes.Pages {
+					sess.invalidatePageCache(pageIdx)
+					if pageIdx >= 0 && pageIdx < len(sess.pageCapCache) {
+						sess.pageCapCache[pageIdx] = 0
+					}
+					if sess.editorObjCache != nil {
+						if content, pageErr := editor.PageContext(ctx, pageIdx); pageErr == nil && content != nil {
+							hasCacheable := false
+							for _, layer := range content.Content.Layer {
+								for _, obj := range layer.Objects {
+									if obj.Type == "PathObject" || obj.Type == "ImageObject" || obj.Type == "CompositeObject" {
+										hasCacheable = true
+										break
+									}
+								}
+								if hasCacheable {
+									break
+								}
+							}
+							if !hasCacheable {
+								sess.editorObjCache.delete(pageIdx)
+							}
+						}
+					}
+					sess.editorSyncedMu.Lock()
+					if sess.editorSyncedPages != nil {
+						sess.editorSyncedPages[pageIdx] = true
+					}
+					sess.editorSyncedMu.Unlock()
+				}
+				if sess.tryLockFontScan() {
+					sess.fontScanStateMu.Lock()
+					sess.fontScanGen++
+					sess.fontsRead = false
+					sess.fontInfos = nil
+					oldFontWorker := sess.fontScanWorker
+					sess.fontScanWorker = nil
+					sourceScan := sess.fontScan
+					if sourceScan == nil && oldFontWorker != nil {
+						sourceScan = oldFontWorker.fontScan
+					}
+					sess.fontScan = nil
+					sess.fontScanStateMu.Unlock()
+					var refreshedScan *ofdgo.FontInfoScanner
+					if sourceScan != nil {
+						if e.forkLock != nil {
+							e.forkLock.Lock()
+						}
+						refreshedScan, _ = sourceScan.Refresh(sess.Renderer, changes.Pages)
+						if e.forkLock != nil {
+							e.forkLock.Unlock()
+						}
+					}
+					sess.fontScanStateMu.Lock()
+					sess.fontScan = refreshedScan
+					sess.fontAnnotations = sess.Renderer.RenderAnnotations()
+					sess.fontScanStateMu.Unlock()
+					sess.unlockFontScan()
+					if oldFontWorker != nil {
+						_ = oldFontWorker.close()
+					}
+				} else {
+					sess.fontScanStateMu.Lock()
+					sess.fontScanGen++
+					sess.fontsRead = false
+					sess.fontInfos = nil
+					sess.fontScan = nil
+					sess.fontScanWorker = nil
+					sess.fontScanStateMu.Unlock()
+				}
+				sess.sourceSyncGen.Add(1)
+				sess.editor = editor
+				sess.editing = true
+				e.keepRenderIdle = true
+				e.syncEditorFontFS(editor, sess.fontFS, sess.sourceFontFS)
+				e.syncEditorBackends(editor, sess.Renderer.Backends())
+				return e.editorSummaryPages(append([]int{}, changes.Pages...)), nil
+			}
+		}
+	}
+	reader, err := editor.Reader(ctx)
+	if err != nil {
+		return editorInfo{}, err
+	}
+	opts := openOptions{
+		RenderAnnotations: annotations,
+		RendererOptions:   []ofdgo.RendererOption{ofdgo.WithRenderCompatibility(e.compatibility)},
+	}
+	if len(e.fontDirs) > 0 {
+		opts.RendererOptions = append(opts.RendererOptions, ofdgo.WithFontDirs(e.fontDirs...))
+	}
+	if e.currentSession != nil {
+		opts.RendererOptions = append(opts.RendererOptions,
+			ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends()),
+			ofdgo.WithTransparentBackground(e.currentSession.Renderer.TransparentBackground()),
+			ofdgo.WithSVGPathMerge(e.currentSession.Renderer.SVGPathMerge()),
+		)
+		if sources := e.currentSession.fontSources(); len(sources) > 0 {
+			opts.RendererOptions = append(opts.RendererOptions, ofdgo.WithFontFS(sources...))
+		}
+	}
+	nextSession, err := newSession(reader, opts)
+	if err != nil {
+		_ = reader.Close()
+		return editorInfo{}, err
+	}
+	var targetFontFS, targetSourceFS *ofdgo.FontFS
+	if e.currentSession != nil {
+		ctx := e.operationContext()
+		previous := e.currentSession.Reader
+		oldBody, newBody := previous.OFD().DocBody[previous.DocumentIndex()], reader.OFD().DocBody[reader.DocumentIndex()]
+		oldVersion, _ := previous.DocumentVersionID()
+		newVersion, _ := reader.DocumentVersionID()
+		sameDocument := oldBody.DocRoot == newBody.DocRoot && oldBody.DocInfo.DocID == newBody.DocInfo.DocID && oldVersion == newVersion
+		if !sameDocument {
+			e.copiedObjects, e.copiedStyle = nil, nil
+			e.clearImport()
+		}
+		nextSession.backend = e.currentSession.backend
+		if e.currentSession.fontFS != nil {
+			nextSession.fontFS = e.currentSession.fontFS
+			targetFontFS = nextSession.fontFS
+		}
+		if e.currentSession.sourceFontFS != nil {
+			nextSession.sourceFontFS = e.currentSession.sourceFontFS
+			targetSourceFS = nextSession.sourceFontFS
+		}
+		changes := editor.Changes()
+		sameFonts := sameDocument && !changes.FontsChanged
+		if sameDocument {
+			if e.forkLock != nil {
+				e.forkLock.Lock()
+			}
+			nextSession.Renderer.InheritCache(e.currentSession.Renderer, sameFonts)
+			if e.forkLock != nil {
+				e.forkLock.Unlock()
+			}
+		}
+		e.currentSession.rlockPageMeta()
+		sameBoxCount := len(nextSession.boxCache) == len(e.currentSession.boxCache)
+		e.currentSession.runlockPageMeta()
+		if editor == e.currentEditor && sameDocument && !changes.All && sameBoxCount && editor.Revision() != e.currentSession.revision {
+			nextSession.summaryChanges = &changes
+			nextSession.baseRevision = e.currentSession.revision
+			if e.forkLock != nil {
+				e.forkLock.Lock()
+			}
+			sameDetails := sameFonts && sameDocumentSignatures(previous, reader) && sameExternalCustomTags(ctx, previous, reader)
+			sameTemplates := sameDocumentTemplates(previous, reader)
+			if e.forkLock != nil {
+				e.forkLock.Unlock()
+			}
+			nextSession.detailsUnchanged = sameDetails
+			if sameFonts {
+				if e.currentSession.tryLockFontScan() {
+					e.currentSession.fontScanStateMu.Lock()
+					sourceScan := e.currentSession.fontScan
+					if sourceScan == nil && e.currentSession.fontScanWorker != nil {
+						sourceScan = e.currentSession.fontScanWorker.fontScan
+					}
+					e.currentSession.fontScanStateMu.Unlock()
+					if sourceScan != nil {
+						nextSession.fontScan, _ = sourceScan.Refresh(nextSession.Renderer, changes.Pages)
+						nextSession.fontAnnotations = nextSession.Renderer.RenderAnnotations()
+					}
+					e.currentSession.unlockFontScan()
+				}
+				e.currentSession.transferSVGFontsTo(nextSession)
+			}
+			changed := make(map[int]struct{}, len(changes.Pages))
+			for _, page := range changes.Pages {
+				changed[page] = struct{}{}
+			}
+			e.currentSession.pageCache.rangeEntries(func(index int, page *ofdgo.PageContent) {
+				if _, dirty := changed[index]; !dirty {
+					nextSession.cachePageContent(index, page)
+				}
+			})
+			e.currentSession.textCache.Range(func(index int, text *ofdgo.PageText) bool {
+				if _, dirty := changed[index]; !dirty {
+					nextSession.cachePageText(index, text)
+				}
+				return true
+			})
+			e.currentSession.rlockPageMeta()
+			for index, box := range e.currentSession.boxCache {
+				if _, dirty := changed[index]; !dirty {
+					nextSession.boxCache[index] = box
+				}
+			}
+			e.currentSession.runlockPageMeta()
+			if len(e.currentSession.pageCapCache) == len(nextSession.boxCache) {
+				nextSession.pageCapCache = make([]uint, len(nextSession.boxCache))
+				for index, capMask := range e.currentSession.pageCapCache {
+					if _, dirty := changed[index]; !dirty {
+						nextSession.pageCapCache[index] = capMask
+					}
+				}
+			}
+			if sameTemplates {
+				e.currentSession.rlockPageMeta()
+				for index, flag := range e.currentSession.openActionCache {
+					if _, dirty := changed[index]; !dirty {
+						nextSession.openActionCache[index] = flag
+					}
+				}
+				e.currentSession.runlockPageMeta()
+			}
+			if e.currentSession.editorObjCache != nil && !e.currentSession.hasExternalRefs() {
+				nextSession.editorObjCache = e.currentSession.editorObjCache
+				for _, pageIdx := range changes.Pages {
+					if content, pageErr := editor.PageContext(ctx, pageIdx); pageErr == nil && content != nil {
+						hasCacheable := false
+						for _, layer := range content.Content.Layer {
+							for _, obj := range layer.Objects {
+								if obj.Type == "PathObject" || obj.Type == "ImageObject" || obj.Type == "CompositeObject" {
+									hasCacheable = true
+									break
+								}
+							}
+							if hasCacheable {
+								break
+							}
+						}
+						if !hasCacheable {
+							nextSession.editorObjCache.delete(pageIdx)
+						}
+					}
+				}
+			}
+		}
+		if editor == e.currentEditor {
+			nextSession.input, e.currentSession.input = e.currentSession.input, nil
+			nextSession.ownedEditor, e.currentSession.ownedEditor = e.currentSession.ownedEditor, nil
+		}
+		_ = e.currentSession.close()
+	}
+	if e.currentEditor != editor {
+		_ = e.closeCurrentEditor()
+		e.copiedObjects = nil
+		e.copiedStyle = nil
+	}
+	e.syncEditorFontFS(editor, targetFontFS, targetSourceFS)
+	e.syncEditorBackends(editor, nextSession.Renderer.Backends())
+	e.currentSession = nextSession
+	nextSession.editor = editor
+	nextSession.editing = true
+	nextSession.revision = editor.Revision()
+	e.currentEditor = editor
+	if nextSession.summaryChanges != nil {
+		return e.editorSummaryPages(append([]int{}, nextSession.summaryChanges.Pages...)), nil
+	}
+	return e.editorSummary(), nil
+}
+
+// syncEditorFontFS 仅在编辑器实例、外部字体文件系统或字体目录变化时更新配置，保留字体度量缓存
+// 入参: editor 编辑实例, fontFS 目标外部字体文件系统, sourceFontFS 会话保留的源文档外置字体文件系统
+func (e *businessEngine) syncEditorFontFS(editor *ofdgo.Editor, fontFS, sourceFontFS *ofdgo.FontFS) {
+	if editor == nil {
+		return
+	}
+	if e.editorFontSynced && e.editorFontOwner == editor && e.editorFontFS == fontFS && e.editorSourceFS == sourceFontFS && slices.Equal(e.editorFontDirs, e.fontDirs) {
+		return
+	}
+	if len(e.fontDirs) > 0 {
+		editor.SetFontDirs(e.fontDirs...)
+	} else {
+		editor.SetFontDirs()
+	}
+	var sources []fs.FS
+	if fontFS != nil {
+		sources = append(sources, fontFS)
+	}
+	if sourceFontFS != nil {
+		sources = append(sources, sourceFontFS)
+	}
+	editor.SetFontFS(sources...)
+	e.editorFontOwner = editor
+	e.editorFontFS = fontFS
+	e.editorSourceFS = sourceFontFS
+	e.editorFontDirs = slices.Clone(e.fontDirs)
+	e.editorFontSynced = true
+}
+
+// syncEditorBackends 仅在渲染后端实际变化时更新编辑器配置，避免无谓重建字体渲染器
+// 入参: editor 编辑实例, backends 目标渲染后端
+func (e *businessEngine) syncEditorBackends(editor *ofdgo.Editor, backends ofdgo.RenderBackends) {
+	if editor == nil || reflect.DeepEqual(editor.Backends(), backends) {
+		return
+	}
+	editor.SetRenderBackends(backends)
+}
+
+// setEditorColor 写入当前文档的RGB纯色，保留透明度并替换原颜色空间和索引
+// 入参: fill 颜色, value 十六进制色值
+// 返回: error 错误信息
+func (e *businessEngine) setEditorColor(fill *ofdgo.FillColor, value string) error {
+	if len(value) != 7 || value[0] != '#' {
+		return fmt.Errorf("invalid RGB color %q", value)
+	}
+	rgb, err := hex.DecodeString(value[1:])
+	if err != nil {
+		return err
+	}
+	converted, err := e.currentEditor.RGBColor(color.NRGBA{R: rgb[0], G: rgb[1], B: rgb[2], A: 255})
+	if err != nil {
+		return err
+	}
+	converted.Alpha = fill.Alpha
+	*fill = *converted
+	return nil
+}
+
+// editorColorHex 将当前文档纯色转换为浏览器色值
+// 入参: value 颜色
+// 返回: string 十六进制色值
+func (e *businessEngine) editorColorHex(value *ofdgo.FillColor) string {
+	converted, err := e.currentEditor.Color(value)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("#%02x%02x%02x", converted.R, converted.G, converted.B)
+}
+
+// editorPathScale 获取路径线宽的页面缩放比例
+// 入参: object 路径对象
+// 返回: float64 缩放比例
+func (e *businessEngine) editorPathScale(object ofdgo.PathObject) float64 {
+	m := ofdgo.NewMatrix(object.CTM)
+	x, y := m.Transform(0, 0)
+	ax, ay := m.Transform(1, 0)
+	bx, by := m.Transform(0, 1)
+	return math.Sqrt(math.Abs((ax-x)*(by-y) - (ay-y)*(bx-x)))
+}
+
+// pathStyleFromJS 将浏览器图形样式参数转换为库层样式增量
+// 入参: args 填充开关及色值、描边开关及色值、线宽，null保持原值
+// 返回: ofdgo.PathStyle 路径样式增量, error 色值解析错误
+func (e *businessEngine) pathStyleFromJS(args []platformValue) (ofdgo.PathStyle, error) {
+	var style ofdgo.PathStyle
+	if !isNilValue(args[0]) {
+		fill := args[0].Bool()
+		style.Fill = &fill
+	}
+	if !isNilValue(args[1]) {
+		var fillColor ofdgo.FillColor
+		if err := e.setEditorColor(&fillColor, args[1].String()); err != nil {
+			return ofdgo.PathStyle{}, err
+		}
+		style.FillColor = &fillColor
+	}
+	if !isNilValue(args[2]) {
+		stroke := args[2].Bool()
+		style.Stroke = &stroke
+	}
+	if !isNilValue(args[3]) {
+		var strokeColor ofdgo.StrokeColor
+		if err := e.setEditorColor((*ofdgo.FillColor)(&strokeColor), args[3].String()); err != nil {
+			return ofdgo.PathStyle{}, err
+		}
+		style.StrokeColor = &strokeColor
+	}
+	if !isNilValue(args[4]) {
+		width := args[4].Float()
+		style.LineWidth = &width
+	}
+	return style, nil
+}
+
+// setPathStyle 应用图形填充、描边和线宽
+// 入参: object 路径对象, args 填充开关及色值、描边开关及色值、线宽，null保持原值
+// 返回: error 错误信息
+func (e *businessEngine) setPathStyle(object *ofdgo.PathObject, args []platformValue) error {
+	style, err := e.pathStyleFromJS(args)
+	if err != nil {
+		return err
+	}
+	updated, err := ofdgo.StylePath(*object, style)
+	if err != nil {
+		return err
+	}
+	*object = updated
+	return nil
+}
+
+// insertShape 创建标准路径图形
+// 入参: args 页码、图形类型、范围和绘制样式
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) insertShape(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: args[4].Float(), H: args[5].Float()})
+	if err != nil {
+		return nil, err
+	}
+	path, err := ofdgo.NewShape(ofdgo.ShapeKind(args[1].String()), box)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.setPathStyle(&path, args[6:]); err != nil {
+		return nil, err
+	}
+	return e.insertEditorObject(page, ofdgo.GraphicObject{Type: "PathObject", PathObject: &path}, args[11:])
+}
+
+// updatePathStyle 原子更新选中路径的绘制样式，保留未修改属性
+// 入参: args 页码、对象标识列表和绘制样式
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) updatePathStyle(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		style, err := e.pathStyleFromJS(args[2:])
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.UpdatePathStyle(args[0].Int(), e.stringsFromJS(args[1]), style)
+	})
+}
+
+// editorBox 将库层毫米边界传递给画布交互层
+// 入参: box 毫米坐标中的矩形范围
+// 返回: map[string]any 可直接传递给JavaScript的横纵坐标和宽高
+func (e *businessEngine) editorBox(box ofdgo.Box) map[string]any {
+	return map[string]any{"x": box.X, "y": box.Y, "width": box.W, "height": box.H}
+}
+
+// editorMatrix 将标准CTM转换为浏览器仿射矩阵分量
+// 入参: matrix 库层仿射矩阵
+// 返回: []any 可直接传递给JavaScript的a、b、c、d、e、f分量，位移单位为毫米
+func (e *businessEngine) editorMatrix(matrix ofdgo.Matrix) []any {
+	x, y := matrix.Transform(0, 0)
+	ax, ay := matrix.Transform(1, 0)
+	bx, by := matrix.Transform(0, 1)
+	return []any{ax - x, ay - y, bx - x, by - y, x, y}
+}
+
+// rotateObjects 按任意角度旋转同页选区，通用几何与历史记录由库负责
+// 入参: args 页面索引、对象标识数组和顺时针角度
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) rotateObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		return e.currentEditor.RotateObjectsAngle(args[0].Int(), e.stringsFromJS(args[1]), args[2].Float())
+	})
+}
+
+// transformObjectsMatrix 对同页选区施加任意可逆仿射变换，生成一次撤销记录
+// 入参: args 页面索引、对象标识数组及视口坐标中的6元仿射矩阵分量
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) transformObjectsMatrix(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page := args[0].Int()
+		matrix, err := e.pageMatrixFromViewport(page, args[2:])
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.TransformObjectsMatrix(page, e.stringsFromJS(args[1]), matrix)
+	})
+}
+
+// flipObjects 镜像同页选区
+// 入参: args 页面索引、对象标识数组和镜像轴
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) flipObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		return e.currentEditor.FlipObjects(args[0].Int(), e.stringsFromJS(args[1]), args[2].String())
+	})
+}
+
+// cropImage 设置图片裁剪范围，保留原始图片数据
+// 入参: args 页面索引、对象标识及页面毫米坐标中的横纵坐标和宽高
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) cropImage(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page := args[0].Int()
+		box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: args[4].Float(), H: args[5].Float()})
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.CropImage(page, args[1].String(), box)
+	})
+}
+
+// resetImageCrop 还原跨范围复制图片的会话裁剪，不移除原始及父级裁剪
+// 入参: args 页面索引及对象标识
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) resetImageCrop(args []platformValue) (any, error) {
+	return e.changeObjects(func() error { return e.currentEditor.ResetImageCrop(args[0].Int(), args[1].String()) })
+}
+
+// fitImage 按原始比例适应或填充图片框
+// 入参: args 页面索引、对象标识和适应方式
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) fitImage(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		return e.currentEditor.FitImage(args[0].Int(), args[1].String(), args[2].String())
+	})
+}
+
+// previewImage 在页面副本中显示指定图片的完整内容，不改变正文、历史或缓存
+// 入参: args 页面索引和图片对象标识
+// 返回: any 页面SVG和分离的图片资源, error 错误信息
+func (e *businessEngine) previewImage(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	page, err := e.currentEditor.PageContext(e.operationContext(), args[0].Int())
+	if err != nil {
+		return nil, err
+	}
+	id := args[1].String()
+	found := false
+	for i := range page.Content.Layer {
+		for j := range page.Content.Layer[i].Objects {
+			object := &page.Content.Layer[i].Objects[j]
+			if object.Type == "ImageObject" && object.ImageObject != nil && object.ImageObject.ID == id {
+				object.ImageObject.Clips = nil
+				if full, err := object.ImageObject.ImageBounds(); err == nil {
+					before, beforeErr := ofdgo.ParseBox(object.ImageObject.Boundary)
+					object.ImageObject.Boundary = signatureBoxText(full)
+					if beforeErr == nil && (before.X != full.X || before.Y != full.Y) {
+						values := ofdgo.NewMatrix(object.ImageObject.CTM).Values()
+						if object.ImageObject.CTM == "" {
+							values = [6]float64{before.W, 0, 0, before.H, 0, 0}
+						}
+						values[4] += before.X - full.X
+						values[5] += before.Y - full.Y
+						object.ImageObject.CTM = ofdgo.MatrixFromValues(values).String()
+					}
+				}
+				found = true
+			}
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("image object %q not found", id)
+	}
+	var out bytes.Buffer
+	resources, err := e.currentSession.Renderer.RenderToSVGWithResourcesContext(e.operationContext(), page, &out)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"svg": out.String(), "images": e.svgImagesToJS(resources.Images)}), nil
+}
+
+// svgImagesToJS 将图片资源以二进制数组传给前端，不使用base64
+// 入参: images SVG引用的图片资源
+// 返回: []any 图片标识、类型和数据
+func (e *businessEngine) svgImagesToJS(images []ofdgo.SVGImage) []any {
+	items := make([]any, len(images))
+	for i, image := range images {
+		items[i] = map[string]any{"name": image.Name, "mime": image.MIME, "bytes": bytesToJS(image.Data)}
+	}
+	return items
+}
+
+// transformObjects 统一移动或缩放选区，生成一次撤销记录
+// 入参: args 页面索引、对象标识数组、横纵位移和正缩放比例
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) transformObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page := args[0].Int()
+		dx, dy, err := e.pageTransformFromViewport(page, args[2].Float(), args[3].Float(), args[4].Float())
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.TransformObjects(page, e.stringsFromJS(args[1]), dx, dy, args[4].Float())
+	})
+}
+
+// alignObjects 对齐选区中的对象
+// 入参: args 页面索引、对象标识数组和对齐方式
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) alignObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		return e.currentEditor.AlignObjects(args[0].Int(), e.stringsFromJS(args[1]), args[2].String())
+	})
+}
+
+// deleteObjects 一次删除选区中的对象
+// 入参: args 页面索引和对象标识数组
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) deleteObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		return e.currentEditor.DeleteObjects(args[0].Int(), e.stringsFromJS(args[1]))
+	})
+}
+
+// eraseObjectsPath 按页面闭合折线范围擦除对象，保留局部裁剪之外的内容
+// 入参: args 页面索引、对象标识数组和坐标点数组
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) eraseObjectsPath(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page := args[0].Int()
+		points, err := e.pagePointsFromViewport(page, e.pointsFromJS(args[2]))
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.EraseObjectsPath(page, e.stringsFromJS(args[1]), points)
+	})
+}
+
+// pointsFromJS 读取前端页面坐标点数组
+// 入参: value 坐标点数组
+// 返回: []ofdgo.Point 页面毫米坐标
+func (e *businessEngine) pointsFromJS(value platformValue) []ofdgo.Point {
+	points := make([]ofdgo.Point, value.Length())
+	for i := range points {
+		point := value.Index(i)
+		points[i] = ofdgo.Point{X: point.Get("x").Float(), Y: point.Get("y").Float()}
+	}
+	return points
+}
+
+// eraseObjects 按页面矩形范围擦除对象，保留局部裁剪之外的内容
+// 入参: args 页面索引、对象标识数组和毫米坐标范围
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) eraseObjects(args []platformValue) (any, error) {
+	return e.changeObjects(func() error {
+		page := args[0].Int()
+		box, err := e.pageBoxFromViewport(page, ofdgo.Box{
+			X: args[2].Float(), Y: args[3].Float(), W: args[4].Float(), H: args[5].Float(),
+		})
+		if err != nil {
+			return err
+		}
+		return e.currentEditor.EraseObjects(page, e.stringsFromJS(args[1]), box)
+	})
+}
+
+// changeObjects 提交库层批量操作，无修改时复用当前预览
+// 入参: apply 待执行的编辑操作
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) changeObjects(apply func() error) (any, error) {
+	return e.changeAtomicObjects(func() error {
+		return e.currentEditor.Transaction(func(*ofdgo.Editor) error { return apply() })
+	})
+}
+
+// changeAtomicObjects 执行库层原子操作，按文档版本更新预览
+// 入参: apply 已具备事务保证的编辑操作
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) changeAtomicObjects(apply func() error) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	revision := e.currentEditor.Revision()
+	fontRevision := e.currentEditor.FontRevision()
+	if err := apply(); err != nil {
+		return nil, err
+	}
+	if e.currentEditor.Revision() == revision && e.currentEditor.FontRevision() == fontRevision {
+		return e.editorSummary(), nil
+	}
+	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+}
+
+// insertImage 按原始比例创建图片对象
+// 入参: args 页码、图片数据、横纵坐标和宽度
+// 返回: any 文档信息, error 错误信息
+func (e *businessEngine) insertImage(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	data, err := e.bytesFromJS(args[1])
+	if err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	content, err := e.currentSession.pageContent(page)
+	if err != nil {
+		return nil, err
+	}
+	pageBox, err := e.currentSession.pageBox(page, content)
+	if err != nil {
+		return nil, err
+	}
+	var id string
+	if err := e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+		resourceID, err := editor.AddImage(data)
+		if err != nil {
+			return err
+		}
+		size, err := editor.ImageSize(resourceID)
+		if err != nil {
+			return err
+		}
+		width := args[4].Float()
+		box := ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: width, H: width * float64(size.Y) / float64(size.X)}
+		if box.Y < 0 {
+			box.Y = 0
+		}
+		if box.Y >= pageBox.H {
+			box.Y = math.Max(0, pageBox.H-math.Min(box.H, pageBox.H))
+		}
+		if height := pageBox.H - box.Y; box.H > height {
+			box.W *= height / box.H
+			box.H = height
+		}
+		box.X += pageBox.X
+		box.Y += pageBox.Y
+		object := ofdgo.GraphicObject{Type: "ImageObject", ImageObject: &ofdgo.ImageObject{
+			ResourceID: resourceID, Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
+		}}
+		id, err = e.addEditorObject(page, object, args[5:])
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorSelectionInfo{info, []string{id}}, err
+}
+
+// addEditorObject 向页面或指定复合范围写入对象并返回稳定选区标识
+// 入参: page 页码, object 新对象, scope 可选父路径
+// 返回: string 选区标识, error 错误信息
+func (e *businessEngine) addEditorObject(page int, object ofdgo.GraphicObject, scope []platformValue) (string, error) {
+	if len(scope) > 0 {
+		if key := optionalString(scope[0]); key != "" {
+			path, err := e.compositePath(key)
+			if err != nil {
+				return "", err
+			}
+			index, err := e.currentEditor.AddCompositeObject(page, path, object)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s/%d", key, index), nil
+		}
+	}
+	return e.currentEditor.AddObject(page, object)
+}
+
+// insertEditorObject 复用顶层和内部范围插入流程，返回稳定选区
+// 入参: page 页码, object 新对象, scope 可选父路径
+// 返回: any 文档信息及新选区, error 错误信息
+func (e *businessEngine) insertEditorObject(page int, object ofdgo.GraphicObject, scope []platformValue) (any, error) {
+	id, err := e.addEditorObject(page, object, scope)
+	if err != nil {
+		return nil, err
+	}
+	info, err := e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
+	return editorSelectionInfo{info, []string{id}}, err
+}
+
+// editorOperationProgress 节流长操作检查点并向浏览器让出执行，保证阶段开始和结束可取消
+// 入参: callback 浏览器进度回调
+// 返回: func(string, int, int) error 进度回调
+func (e *businessEngine) editorOperationProgress(callback platformValue) func(string, int, int) error {
+	var lastStage string
+	var lastProgress time.Time
+	return func(stage string, completed, total int) error {
+		if stage == lastStage && (total == 0 || completed != total) && time.Since(lastProgress) < 32*time.Millisecond {
+			return nil
+		}
+		lastStage, lastProgress = stage, time.Now()
+		return awaitExport(e.operationContext(), callback, stage, completed, total)
+	}
+}
+
+// editorTable 将表格复合图元升格为浏览器可交互的表格对象描述
+// 入参: item 浏览器对象, object 标准复合图元, table 表格模型, index 页面索引, frame 局部逻辑框, matrix 视口变换矩阵, layout 排版几何
+func (e *businessEngine) editorTable(item map[string]any, object ofdgo.GraphicObject, table ofdgo.Table, index int, frame ofdgo.Box, matrix ofdgo.Matrix, layout ofdgo.TableLayout) {
+	defBorder := table.Style.Border
+	if defBorder.Style == "" {
+		defBorder.Style = ofdgo.TableBorderSolid
+	}
+	if defBorder.Style != ofdgo.TableBorderNone {
+		if defBorder.Width <= 0 {
+			defBorder.Width = defaultTableBorderWidthMM
+		}
+		if defBorder.Color == "" {
+			defBorder.Color = defaultTableBorderRGB
+		}
+	}
+	defHex := defaultTableBorderHex
+	if defBorder.Color != "" && defBorder.Color != defaultTableBorderRGB {
+		defHex = e.richTextColorHex(defBorder.Color)
+	}
+	defSide := newTableBorderNoneMap()
+	if defBorder.Style != ofdgo.TableBorderNone {
+		defSide = map[string]any{"visible": true, "style": string(defBorder.Style), "width": defBorder.Width, "color": defHex}
+	}
+	bounds := matrix.TransformBox(frame)
+	cells := make([]any, 0, len(layout.Cells))
+	fontNames := make(map[string]string)
+	for _, cl := range layout.Cells {
+		cell := table.Cells[cl.Row][cl.Col]
+		var format ofdgo.TextFormat
+		if len(cell.Content.Runs) > 0 {
+			format = cell.Content.Runs[0].Format
+		}
+		fontName, ok := fontNames[format.Font]
+		if !ok {
+			fontName = e.pageFontName(index, format.Font)
+			fontNames[format.Font] = fontName
+		}
+		bg := ""
+		if cell.Background != "" {
+			bg = e.richTextColorHex(cell.Background)
+		}
+		textBG := ""
+		if format.Background != "" {
+			textBG = e.richTextColorHex(format.Background)
+		}
+		borderSummary, borderSides := effectiveCellBorders(cell, defBorder, defHex, defSide, e.richTextColorHex)
+		cells = append(cells, map[string]any{
+			"row":           cl.Row,
+			"col":           cl.Col,
+			"rowSpan":       cl.RowSpan,
+			"colSpan":       cl.ColSpan,
+			"x":             cl.Box.X,
+			"y":             cl.Box.Y,
+			"width":         cl.Box.W,
+			"height":        cl.Box.H,
+			"contentX":      cl.ContentBox.X,
+			"contentY":      cl.ContentBox.Y,
+			"contentWidth":  cl.ContentBox.W,
+			"contentHeight": cl.ContentBox.H,
+			"textHeight":    cl.ContentHeight,
+			"background":    bg,
+			"valign":        string(cell.VAlign),
+			"border":        borderSummary,
+			"borders":       borderSides,
+			"text":          cell.Content.Text(),
+			"richText":      e.browserRichText(cell.Content),
+			"font":          format.Font,
+			"fontName":      fontName,
+			"size":          format.Size,
+			"color":         e.richTextColorHex(format.Color),
+			"bold":          format.Bold,
+			"italic":        format.Italic,
+			"underline":     format.Underline,
+			"strikeout":     format.Strikeout,
+			"shadow":        format.Shadow,
+			"textBg":        textBG,
+			"align":         cell.Content.Layout.Align,
+			"lineHeight":    cell.Content.Layout.LineHeight,
+			"letterSpacing": cell.Content.Layout.LetterSpacing,
+		})
+	}
+	autoHeights := make([]bool, len(table.Rows))
+	headers := make([]bool, len(table.Rows))
+	for i, row := range table.Rows {
+		autoHeights[i] = row.AutoHeight
+		headers[i] = row.Header
+	}
+	pad := table.Style.Padding
+	valign := string(table.Style.VAlign)
+	if valign == "" {
+		valign = string(ofdgo.TableVAlignMiddle)
+	}
+	preset := string(table.Style.Preset)
+	if preset == "" {
+		preset = string(ofdgo.TablePresetGrid)
+	}
+	delete(item, "contours")
+	item["actualType"], item["type"] = object.Type, "TableObject"
+	item["x"], item["y"], item["width"], item["height"] = bounds.X, bounds.Y, bounds.W, bounds.H
+	item["bounds"] = e.editorBox(bounds)
+	item["table"] = map[string]any{
+		"rows":        len(table.Rows),
+		"cols":        len(table.Columns),
+		"width":       layout.Width,
+		"height":      layout.Height,
+		"colOffsets":  layout.ColOffsets,
+		"colWidths":   layout.ColWidths,
+		"rowOffsets":  layout.RowOffsets,
+		"rowHeights":  layout.RowHeights,
+		"autoHeights": autoHeights,
+		"headers":     headers,
+		"matrix":      e.editorMatrix(matrix),
+		"style": map[string]any{
+			"border": map[string]any{
+				"style": string(defBorder.Style),
+				"width": defBorder.Width,
+				"color": defHex,
+			},
+			"padding": map[string]any{
+				"top":    pad.Top,
+				"right":  pad.Right,
+				"bottom": pad.Bottom,
+				"left":   pad.Left,
+			},
+			"valign": valign,
+			"preset": preset,
+		},
+		"cells": cells,
+	}
+	capabilities := item["capabilities"].(map[string]any)
+	capabilities["children"], capabilities["ungroup"] = false, false
+	capabilities["table"], capabilities["stretch"], capabilities["paint"] = true, true, true
+	if capabilities["reasonCode"] == string(ofdgo.EditUnsupportedObject) && capabilities["transform"] == true && capabilities["copy"] == true {
+		delete(capabilities, "reason")
+		delete(capabilities, "reasonCode")
+	}
+}
+
+// tableNoopResult 在空操作短路前校验编辑态与目标表格存在性并返回当前选区摘要
+// 入参: page 页面索引, id 表格对象标识
+// 返回: any 文档信息及表格选区, error 未处于编辑态或目标表格无效
+func (e *businessEngine) tableNoopResult(page int, id string) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	if _, err := e.currentEditor.Table(page, id); err != nil {
+		return nil, err
+	}
+	return tableSelectionResult(e.editorSummary(), nil, id)
+}
+
+// insertTable 创建结构化表格并返回选中对象信息
+// 入参: args 页码、横坐标、纵坐标、宽度、行数、列数、预设样式、表头开关、行高模式、纵距、横距、字体标识、字体数据、字号、字色
+// 返回: any 文档信息及新表格选中标识, error 错误信息
+func (e *businessEngine) insertTable(args []platformValue) (any, error) {
+	if len(args) < 12 {
+		return nil, fmt.Errorf("missing table insert arguments")
+	}
+	page := args[0].Int()
+	x, y, width := args[1].Float(), args[2].Float(), args[3].Float()
+	rows, cols := args[4].Int(), args[5].Int()
+	if rows < 1 || cols < 1 {
+		return nil, fmt.Errorf("table dimensions must be positive: %dx%d", rows, cols)
+	}
+	preset := ofdgo.TablePreset(optionalString(args[6]))
+	if preset == "" {
+		preset = ofdgo.TablePresetGrid
+	}
+	header := optionalBool(args[7])
+	autoHeight := optionalString(args[8]) != "fixed"
+	var padV, padH float64
+	var hasPadV, hasPadH bool
+	if args[9].Type() == platformTypeNumber {
+		if v := args[9].Float(); !math.IsInf(v, 0) && v >= 0 {
+			padV, hasPadV = v, true
+		}
+	}
+	if args[10].Type() == platformTypeNumber {
+		if v := args[10].Float(); !math.IsInf(v, 0) && v >= 0 {
+			padH, hasPadH = v, true
+		}
+	}
+	fontID := optionalString(args[11])
+	var fontData []byte
+	if len(args) > 12 && !isNilValue(args[12]) {
+		var err error
+		fontData, err = e.bytesFromJS(args[12])
+		if err != nil {
+			return nil, err
+		}
+	}
+	if fontID == "" && len(fontData) == 0 {
+		return nil, fmt.Errorf("table requires a font")
+	}
+	var size float64
+	if len(args) > 13 && args[13].Type() == platformTypeNumber {
+		if sizeVal := args[13].Float(); sizeVal > 0 && !math.IsInf(sizeVal, 0) {
+			size = sizeVal
+		}
+	}
+	var color string
+	if len(args) > 14 {
+		if hexColor := optionalString(args[14]); hexColor != "" {
+			parsed, err := parseBrowserRGB(hexColor)
+			if err != nil {
+				return nil, err
+			}
+			color = parsed
+		}
+	}
+	var id string
+	result, err := e.changeObjects(func() error {
+		box, err := e.pageBoxFromViewport(page, ofdgo.Box{X: x, Y: y, W: width, H: 10})
+		if err != nil {
+			return err
+		}
+		if len(fontData) > 0 {
+			fontID, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if err != nil {
+				return err
+			}
+		}
+		table := ofdgo.NewTable(rows, cols, box.W, ofdgo.TextFormat{Font: fontID, Size: size, Color: color})
+		for i := range table.Rows {
+			table.Rows[i].AutoHeight = autoHeight
+		}
+		if hasPadV {
+			table.Style.Padding.Top, table.Style.Padding.Bottom = padV, padV
+		}
+		if hasPadH {
+			table.Style.Padding.Left, table.Style.Padding.Right = padH, padH
+		}
+		if err := table.ApplyPreset(preset, header); err != nil {
+			return err
+		}
+		id, err = e.currentEditor.AddTable(page, ofdgo.Point{X: box.X, Y: box.Y}, table)
+		return err
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// tableAction 执行表格结构、尺寸、清空、粘贴与设置操作
+// 入参: args 页码、表格标识、动作名、负载JSON
+// 返回: any 文档信息及选中对象, error 错误信息
+func (e *businessEngine) tableAction(args []platformValue) (any, error) {
+	if len(args) < 3 {
+		return nil, fmt.Errorf("missing table action arguments")
+	}
+	page, id, action := args[0].Int(), args[1].String(), args[2].String()
+	if action == "deleteTable" {
+		return e.changeObjects(func() error {
+			return e.currentEditor.DeleteTable(page, id)
+		})
+	}
+	raw := "{}"
+	if len(args) > 3 {
+		if value := optionalString(args[3]); value != "" {
+			raw = value
+		}
+	}
+	var payload struct {
+		Row            int                  `json:"row"`
+		Col            int                  `json:"col"`
+		StartRow       int                  `json:"startRow"`
+		StartCol       int                  `json:"startCol"`
+		EndRow         int                  `json:"endRow"`
+		EndCol         int                  `json:"endCol"`
+		X              float64              `json:"x"`
+		Y              float64              `json:"y"`
+		Width          float64              `json:"width"`
+		Height         float64              `json:"height"`
+		KeepTotalWidth bool                 `json:"keepTotalWidth"`
+		Rows           int                  `json:"rows"`
+		Cols           int                  `json:"cols"`
+		AutoHeight     *bool                `json:"autoHeight"`
+		PadV           *float64             `json:"padV"`
+		PadH           *float64             `json:"padH"`
+		Header         *bool                `json:"header"`
+		Preset         ofdgo.TablePreset    `json:"preset"`
+		Grid           [][]string           `json:"grid"`
+		Range          ofdgo.TableCellRange `json:"range"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return nil, err
+	}
+	if action == "pasteCells" {
+		if payload.StartRow < 0 || payload.StartCol < 0 {
+			return nil, fmt.Errorf("table paste start (%d,%d) out of range", payload.StartRow, payload.StartCol)
+		}
+		hasPasteCell := false
+		maxRowOffset, maxColOffset := -1, -1
+		for dr, line := range payload.Grid {
+			if len(line) == 0 {
+				continue
+			}
+			hasPasteCell = true
+			maxRowOffset = dr
+			if len(line)-1 > maxColOffset {
+				maxColOffset = len(line) - 1
+			}
+		}
+		if !hasPasteCell {
+			return e.tableNoopResult(page, id)
+		}
+		if err := e.requireActiveEditor(); err != nil {
+			return nil, err
+		}
+		cur, err := e.currentEditor.Table(page, id)
+		if err != nil {
+			return nil, err
+		}
+		if payload.StartRow >= cur.RowCount() || payload.StartCol >= cur.ColCount() {
+			return nil, fmt.Errorf("table paste start (%d,%d) out of range", payload.StartRow, payload.StartCol)
+		}
+		targetRows := max(cur.RowCount(), payload.StartRow+maxRowOffset+1)
+		targetCols := max(cur.ColCount(), payload.StartCol+maxColOffset+1)
+		if targetRows == cur.RowCount() && targetCols == cur.ColCount() {
+			hasWritable := false
+			for dr, line := range payload.Grid {
+				if len(line) == 0 {
+					continue
+				}
+				tr := payload.StartRow + dr
+				for dc := range line {
+					if !cur.Cells[tr][payload.StartCol+dc].Covered {
+						hasWritable = true
+						break
+					}
+				}
+				if hasWritable {
+					break
+				}
+			}
+			if !hasWritable {
+				return e.tableNoopResult(page, id)
+			}
+		}
+	}
+	if action == "settings" {
+		if payload.Rows < 0 || payload.Cols < 0 {
+			return nil, fmt.Errorf("invalid table dimensions: rows=%d cols=%d", payload.Rows, payload.Cols)
+		}
+		if payload.Rows == 0 && payload.Cols == 0 && payload.AutoHeight == nil && payload.PadV == nil && payload.PadH == nil && payload.Preset == "" && payload.Header == nil {
+			return e.tableNoopResult(page, id)
+		}
+	}
+	result, err := e.changeObjects(func() error {
+		switch action {
+		case "insertRow":
+			return e.currentEditor.InsertTableRow(page, id, payload.Row)
+		case "deleteRows":
+			return e.currentEditor.DeleteTableRows(page, id, payload.StartRow, payload.EndRow)
+		case "insertCol":
+			return e.currentEditor.InsertTableColumn(page, id, payload.Col, payload.Width)
+		case "deleteCols":
+			return e.currentEditor.DeleteTableColumns(page, id, payload.StartCol, payload.EndCol)
+		case "merge":
+			return e.currentEditor.MergeTableCells(page, id, payload.Range)
+		case "split":
+			return e.currentEditor.SplitTableCell(page, id, payload.Row, payload.Col)
+		case "resizeCol":
+			return e.currentEditor.ResizeTableColumn(page, id, payload.Col, payload.Width, payload.KeepTotalWidth)
+		case "resizeRow":
+			return e.currentEditor.ResizeTableRow(page, id, payload.Row, payload.Height)
+		case "resizeTable":
+			return e.currentEditor.ResizeTableFrame(page, id, ofdgo.Box{X: payload.X, Y: payload.Y, W: payload.Width, H: payload.Height})
+		case "distributeCols":
+			return e.currentEditor.DistributeTableColumns(page, id)
+		case "distributeRows":
+			return e.currentEditor.DistributeTableRows(page, id)
+		case "preset":
+			header := payload.Header != nil && *payload.Header
+			return e.currentEditor.ApplyTablePreset(page, id, payload.Preset, header)
+		case "clearCells":
+			return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+				norm, err := t.ExpandRange(payload.Range)
+				if err != nil {
+					return err
+				}
+				for r := norm.StartRow; r <= norm.EndRow; r++ {
+					for c := norm.StartCol; c <= norm.EndCol; c++ {
+						if !t.Cells[r][c].Covered {
+							if err := t.SetCellText(r, c, "", ofdgo.TextFormat{}); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				return nil
+			})
+		case "pasteCells":
+			return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+				if payload.StartRow < 0 || payload.StartRow >= t.RowCount() || payload.StartCol < 0 || payload.StartCol >= t.ColCount() {
+					return fmt.Errorf("table paste start (%d,%d) out of range", payload.StartRow, payload.StartCol)
+				}
+				for dr, line := range payload.Grid {
+					if len(line) == 0 {
+						continue
+					}
+					tr := payload.StartRow + dr
+					for tr >= t.RowCount() {
+						if err := t.InsertRow(t.RowCount(), -1); err != nil {
+							return err
+						}
+					}
+					for dc, text := range line {
+						tc := payload.StartCol + dc
+						for tc >= t.ColCount() {
+							if err := t.InsertColumn(t.ColCount(), 0); err != nil {
+								return err
+							}
+						}
+						if t.Cells[tr][tc].Covered {
+							continue
+						}
+						if err := t.SetCellText(tr, tc, text, ofdgo.TextFormat{}); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+		case "settings":
+			return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+				if payload.Rows > 0 {
+					for t.RowCount() < payload.Rows {
+						if err := t.InsertRow(t.RowCount(), -1); err != nil {
+							return err
+						}
+					}
+					if t.RowCount() > payload.Rows {
+						if err := t.DeleteRows(payload.Rows, t.RowCount()-1); err != nil {
+							return err
+						}
+					}
+				}
+				if payload.Cols > 0 {
+					for t.ColCount() < payload.Cols {
+						if err := t.InsertColumn(t.ColCount(), 0); err != nil {
+							return err
+						}
+					}
+					if t.ColCount() > payload.Cols {
+						if err := t.DeleteColumns(payload.Cols, t.ColCount()-1); err != nil {
+							return err
+						}
+					}
+				}
+				if payload.AutoHeight != nil {
+					for i := range t.Rows {
+						t.Rows[i].AutoHeight = *payload.AutoHeight
+					}
+				}
+				if payload.PadV != nil || payload.PadH != nil {
+					if payload.PadV != nil {
+						t.Style.Padding.Top, t.Style.Padding.Bottom = *payload.PadV, *payload.PadV
+					}
+					if payload.PadH != nil {
+						t.Style.Padding.Left, t.Style.Padding.Right = *payload.PadH, *payload.PadH
+					}
+					for r := range t.Cells {
+						for c := range t.Cells[r] {
+							t.Cells[r][c].Padding = nil
+						}
+					}
+				}
+				if payload.Preset != "" {
+					header := len(t.Rows) > 0 && t.Rows[0].Header
+					if payload.Header != nil {
+						header = *payload.Header
+					}
+					if err := t.ApplyPreset(payload.Preset, header); err != nil {
+						return err
+					}
+				} else if payload.Header != nil && len(t.Rows) > 0 {
+					header := *payload.Header
+					t.Rows[0].Header = header
+					for c := range t.Cells[0] {
+						cell := &t.Cells[0][c]
+						if cell.Covered {
+							continue
+						}
+						for i := range cell.Content.Runs {
+							cell.Content.Runs[i].Format.Bold = header
+						}
+						if err := t.SetCellRichText(0, c, cell.Content); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+		default:
+			return fmt.Errorf("unsupported table action %q", action)
+		}
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// tableCellRichText 更新单个表格单元格的富文本内容，支持导入新增字体
+// 入参: args 页码、表格标识、行索引、列索引、富文本JSON、可选字体集合
+// 返回: any 文档信息及表格选区, error 错误信息
+func (e *businessEngine) tableCellRichText(args []platformValue) (any, error) {
+	if len(args) < 5 {
+		return nil, fmt.Errorf("missing table cell rich text arguments")
+	}
+	value, err := e.readRichText(args[4])
+	if err != nil {
+		return nil, err
+	}
+	page, id, row, col := args[0].Int(), args[1].String(), args[2].Int(), args[3].Int()
+	result, err := e.changeObjects(func() error {
+		if len(args) > 5 {
+			if err := e.importRichTextFonts(&value, args[5]); err != nil {
+				return err
+			}
+		}
+		return e.currentEditor.SetTableCellRichText(page, id, row, col, value)
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// styleTableCells 批量修改表格选区单元格的底纹、边框、内边距与垂直对齐
+// 入参: args 页码、表格标识、选区JSON、样式JSON
+// 返回: any 文档信息及表格选区, error 错误信息
+func (e *businessEngine) styleTableCells(args []platformValue) (any, error) {
+	if len(args) < 4 {
+		return nil, fmt.Errorf("missing table cell style arguments")
+	}
+	page, id := args[0].Int(), args[1].String()
+	var cellRange ofdgo.TableCellRange
+	if err := json.Unmarshal([]byte(args[2].String()), &cellRange); err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Background  *string                   `json:"background"`
+		VAlign      *ofdgo.TableVerticalAlign `json:"valign"`
+		BorderScope ofdgo.TableBorderScope    `json:"borderScope"`
+		BorderStyle ofdgo.TableBorderStyle    `json:"borderStyle"`
+		BorderWidth float64                   `json:"borderWidth"`
+		BorderColor string                    `json:"borderColor"`
+		Borders     *struct {
+			Top    *rawTableBorderSide `json:"top"`
+			Right  *rawTableBorderSide `json:"right"`
+			Bottom *rawTableBorderSide `json:"bottom"`
+			Left   *rawTableBorderSide `json:"left"`
+			InnerH *rawTableBorderSide `json:"innerH"`
+			InnerV *rawTableBorderSide `json:"innerV"`
+		} `json:"borders"`
+		Padding *ofdgo.TablePadding `json:"padding"`
+	}
+	if err := json.Unmarshal([]byte(args[3].String()), &raw); err != nil {
+		return nil, err
+	}
+	update := ofdgo.TableCellStyleUpdate{
+		VAlign:      raw.VAlign,
+		Padding:     raw.Padding,
+		BorderScope: raw.BorderScope,
+	}
+	if raw.Background != nil {
+		bg, err := parseBrowserRGB(*raw.Background)
+		if err != nil {
+			return nil, err
+		}
+		update.Background = &bg
+	}
+	if raw.BorderStyle == ofdgo.TableBorderNone || raw.BorderScope == ofdgo.TableBorderScopeNone {
+		if raw.BorderStyle == ofdgo.TableBorderNone {
+			update.Border = &ofdgo.TableBorder{Style: ofdgo.TableBorderNone}
+		}
+	} else if raw.BorderStyle != "" || raw.BorderWidth != 0 || raw.BorderColor != "" {
+		bc, err := parseBrowserRGB(raw.BorderColor)
+		if err != nil {
+			return nil, err
+		}
+		update.Border = &ofdgo.TableBorder{
+			Style: raw.BorderStyle,
+			Width: raw.BorderWidth,
+			Color: bc,
+		}
+	}
+	if raw.Borders != nil {
+		var sides ofdgo.TableBorderSides
+		var err error
+		if sides.Top, err = parseRawTableBorderSide(raw.Borders.Top); err != nil {
+			return nil, err
+		}
+		if sides.Right, err = parseRawTableBorderSide(raw.Borders.Right); err != nil {
+			return nil, err
+		}
+		if sides.Bottom, err = parseRawTableBorderSide(raw.Borders.Bottom); err != nil {
+			return nil, err
+		}
+		if sides.Left, err = parseRawTableBorderSide(raw.Borders.Left); err != nil {
+			return nil, err
+		}
+		if sides.InnerH, err = parseRawTableBorderSide(raw.Borders.InnerH); err != nil {
+			return nil, err
+		}
+		if sides.InnerV, err = parseRawTableBorderSide(raw.Borders.InnerV); err != nil {
+			return nil, err
+		}
+		if sides.Top != nil || sides.Right != nil || sides.Bottom != nil || sides.Left != nil || sides.InnerH != nil || sides.InnerV != nil {
+			update.Borders = &sides
+		}
+	}
+	if update.Background == nil && update.VAlign == nil && update.Padding == nil && update.BorderScope == "" && update.Border == nil && update.Borders == nil {
+		return e.tableNoopResult(page, id)
+	}
+	result, err := e.changeObjects(func() error {
+		return e.currentEditor.StyleTableCells(page, id, cellRange, update)
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// formatTableCells 批量修改表格选区单元格的文字和段落格式
+// 入参: args 页码、表格标识、选区JSON、格式JSON、可选字体字节
+// 返回: any 文档信息及表格选区, error 错误信息
+func (e *businessEngine) formatTableCells(args []platformValue) (any, error) {
+	if len(args) < 4 {
+		return nil, fmt.Errorf("missing table cell format arguments")
+	}
+	page, id := args[0].Int(), args[1].String()
+	var cellRange ofdgo.TableCellRange
+	if err := json.Unmarshal([]byte(args[2].String()), &cellRange); err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Font          *string  `json:"font"`
+		Size          *float64 `json:"size"`
+		Color         *string  `json:"color"`
+		Bold          *bool    `json:"bold"`
+		Italic        *bool    `json:"italic"`
+		Underline     *bool    `json:"underline"`
+		Strikeout     *bool    `json:"strikeout"`
+		Shadow        *bool    `json:"shadow"`
+		Background    *string  `json:"background"`
+		Align         *string  `json:"align"`
+		LineHeight    *float64 `json:"lineHeight"`
+		LetterSpacing *float64 `json:"letterSpacing"`
+	}
+	if err := json.Unmarshal([]byte(args[3].String()), &raw); err != nil {
+		return nil, err
+	}
+	var fontData []byte
+	if len(args) > 4 && !isNilValue(args[4]) {
+		var err error
+		fontData, err = e.bytesFromJS(args[4])
+		if err != nil {
+			return nil, err
+		}
+	}
+	if raw.Size != nil && *raw.Size <= 0 {
+		return nil, fmt.Errorf("invalid table font size")
+	}
+	if len(fontData) == 0 && raw.Font != nil && strings.TrimSpace(*raw.Font) == "" {
+		return nil, fmt.Errorf("invalid table font")
+	}
+	if raw.Color != nil && *raw.Color == "" {
+		return nil, fmt.Errorf("invalid table text color")
+	}
+	hasChange := len(fontData) > 0 || raw.Font != nil || raw.Size != nil || raw.Color != nil || raw.Bold != nil || raw.Italic != nil || raw.Underline != nil || raw.Strikeout != nil || raw.Shadow != nil || raw.Background != nil || raw.Align != nil || raw.LineHeight != nil || raw.LetterSpacing != nil
+	if !hasChange {
+		return e.tableNoopResult(page, id)
+	}
+	var fontID string
+	hasFont := false
+	if raw.Font != nil {
+		fontID, hasFont = strings.TrimSpace(*raw.Font), true
+	}
+	var colorValue string
+	if raw.Color != nil {
+		parsed, err := parseBrowserRGB(*raw.Color)
+		if err != nil {
+			return nil, err
+		}
+		colorValue = parsed
+	}
+	var bgValue string
+	if raw.Background != nil {
+		parsed, err := parseBrowserRGB(*raw.Background)
+		if err != nil {
+			return nil, err
+		}
+		bgValue = parsed
+	}
+	result, err := e.changeObjects(func() error {
+		if len(fontData) > 0 {
+			added, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if err != nil {
+				return err
+			}
+			fontID, hasFont = added, true
+		}
+		return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+			norm, err := t.ExpandRange(cellRange)
+			if err != nil {
+				return err
+			}
+			for r := norm.StartRow; r <= norm.EndRow; r++ {
+				for c := norm.StartCol; c <= norm.EndCol; c++ {
+					cell := &t.Cells[r][c]
+					if cell.Covered {
+						continue
+					}
+					for i := range cell.Content.Runs {
+						f := &cell.Content.Runs[i].Format
+						if hasFont {
+							f.Font = fontID
+						}
+						if raw.Size != nil {
+							f.Size = *raw.Size
+						}
+						if raw.Color != nil {
+							f.Color = colorValue
+						}
+						if raw.Bold != nil {
+							f.Bold = *raw.Bold
+						}
+						if raw.Italic != nil {
+							f.Italic = *raw.Italic
+						}
+						if raw.Underline != nil {
+							f.Underline = *raw.Underline
+						}
+						if raw.Strikeout != nil {
+							f.Strikeout = *raw.Strikeout
+						}
+						if raw.Shadow != nil {
+							f.Shadow = *raw.Shadow
+						}
+						if raw.Background != nil {
+							f.Background = bgValue
+						}
+					}
+					if raw.Align != nil {
+						cell.Content.Layout.Align = strings.TrimSpace(*raw.Align)
+						for i := range cell.Content.Paragraphs {
+							cell.Content.Paragraphs[i].Align = ""
+						}
+					}
+					if raw.LineHeight != nil {
+						cell.Content.Layout.LineHeight = *raw.LineHeight
+						for i := range cell.Content.Paragraphs {
+							cell.Content.Paragraphs[i].LineHeight = nil
+						}
+					}
+					if raw.LetterSpacing != nil {
+						cell.Content.Layout.LetterSpacing = *raw.LetterSpacing
+						for i := range cell.Content.Paragraphs {
+							cell.Content.Paragraphs[i].LetterSpacing = nil
+						}
+					}
+					if err := t.SetCellRichText(r, c, cell.Content); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// serializeHeaderFooterRule 将规则内OFD RGB颜色转换为浏览器十六进制颜色供前端回显
+// 入参: rule 核心规则模型
+// 返回: ofdgo.HeaderFooterRule 颜色转换为十六进制的规则副本
+func (e *businessEngine) serializeHeaderFooterRule(rule ofdgo.HeaderFooterRule) ofdgo.HeaderFooterRule {
+	out := rule.Clone()
+	convertColor := func(value string) string {
+		value = strings.TrimSpace(value)
+		if value == "" || strings.HasPrefix(value, "#") {
+			return value
+		}
+		return e.richTextColorHex(value)
+	}
+	out.Header.Color = convertColor(out.Header.Color)
+	out.Header.Line.Color = convertColor(out.Header.Line.Color)
+	out.Footer.Color = convertColor(out.Footer.Color)
+	out.Footer.Line.Color = convertColor(out.Footer.Line.Color)
+	return out
+}
+
+// serializedHeaderFooterRules 读取当前编辑器全部页眉页脚规则并格式化颜色供浏览器使用
+// 返回: []ofdgo.HeaderFooterRule 规则列表, error 读取错误
+func (e *businessEngine) serializedHeaderFooterRules() ([]ofdgo.HeaderFooterRule, error) {
+	rules, err := e.currentEditor.HeaderFooterRules()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ofdgo.HeaderFooterRule, len(rules))
+	for i, rule := range rules {
+		out[i] = e.serializeHeaderFooterRule(rule)
+	}
+	return out, nil
+}
+
+// serializedHeaderFooterManaged 汇总各页眉页脚规则在每页对应的受管对象ID表
+// 入参: rules 已读取的规则列表
+// 返回: map[string]map[string][]string 规则ID到页码索引再到对象ID列表的映射, error 读取错误
+func (e *businessEngine) serializedHeaderFooterManaged(rules []ofdgo.HeaderFooterRule) (map[string]map[string][]string, error) {
+	managed := make(map[string]map[string][]string, len(rules))
+	for _, rule := range rules {
+		refs, err := e.currentEditor.HeaderFooterObjectRefs(rule.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(refs) == 0 {
+			continue
+		}
+		byPage := make(map[string][]string, len(refs))
+		for pageIdx, oids := range refs {
+			byPage[fmt.Sprintf("%d", pageIdx)] = oids
+		}
+		managed[rule.ID] = byPage
+	}
+	return managed, nil
+}
+
+// refreshHeaderFooterIfPresent 当前文档存在托管页眉页脚规则时自动重算编号与排版，无规则时零开销返回
+// 入参: ctx 操作Context
+// 返回: error 刷新错误
+func (e *businessEngine) refreshHeaderFooterIfPresent(ctx context.Context) error {
+	rules, err := e.currentEditor.HeaderFooterRules()
+	if err != nil || len(rules) == 0 {
+		return err
+	}
+	return e.currentEditor.RefreshHeaderFooter(ctx)
+}
+
+// headerFooterActionResult 汇总页眉页脚写操作后的最新规则、受管对象映射与编辑摘要
+// 入参: result 编辑结果摘要, applied 应用统计（移除与刷新场景为零值）
+// 返回: any 页眉页脚动作响应, error 读取错误
+func (e *businessEngine) headerFooterActionResult(result any, applied ofdgo.HeaderFooterResult) (any, error) {
+	rules, err := e.serializedHeaderFooterRules()
+	if err != nil {
+		return nil, err
+	}
+	managed, err := e.serializedHeaderFooterManaged(rules)
+	if err != nil {
+		return nil, err
+	}
+	return headerFooterActionInfo{
+		editorInfo:     result.(editorInfo),
+		RuleID:         applied.RuleID,
+		AppliedPages:   applied.AppliedPages,
+		NextBates:      applied.NextBates,
+		Rules:          rules,
+		ManagedObjects: managed,
+	}, nil
+}
+
+// headerFooterAction 处理页眉页脚与贝茨编号的查询、应用、移除与刷新请求
+// 入参: args 动作名（list/apply/remove/refresh）、JSON载荷、可选页眉字体字节、可选页脚字体字节
+// 返回: any 规则列表或带编辑摘要的响应结构, error 参数或执行错误
+func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("missing header/footer action")
+	}
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	action := strings.TrimSpace(optionalString(args[0]))
+	payload := ""
+	if len(args) > 1 {
+		payload = optionalString(args[1])
+	}
+	switch action {
+	case "list":
+		rules, err := e.serializedHeaderFooterRules()
+		if err != nil {
+			return nil, err
+		}
+		managed, err := e.serializedHeaderFooterManaged(rules)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"rules":          rules,
+			"managedObjects": managed,
+			"title":          strings.TrimSpace(e.currentEditor.Info.Title),
+		}, nil
+	case "apply":
+		var rule ofdgo.HeaderFooterRule
+		if err := json.Unmarshal([]byte(payload), &rule); err != nil {
+			return nil, fmt.Errorf("invalid header/footer rule: %w", err)
+		}
+		var headerFontData, footerFontData []byte
+		if len(args) > 2 && !isNilValue(args[2]) {
+			data, err := e.bytesFromJS(args[2])
+			if err != nil {
+				return nil, err
+			}
+			headerFontData = data
+		}
+		if len(args) > 3 && !isNilValue(args[3]) {
+			data, err := e.bytesFromJS(args[3])
+			if err != nil {
+				return nil, err
+			}
+			footerFontData = data
+		}
+		var applied ofdgo.HeaderFooterResult
+		result, err := e.changeObjects(func() error {
+			if len(headerFontData) > 0 {
+				fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: headerFontData}, 0)
+				if err != nil {
+					return err
+				}
+				rule.Header.Font = fontID
+			}
+			if len(footerFontData) > 0 {
+				if len(headerFontData) > 0 && bytes.Equal(headerFontData, footerFontData) {
+					rule.Footer.Font = rule.Header.Font
+				} else {
+					fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: footerFontData}, 0)
+					if err != nil {
+						return err
+					}
+					rule.Footer.Font = fontID
+				}
+			}
+			res, err := e.currentEditor.ApplyHeaderFooter(e.operationContext(), rule)
+			if err != nil {
+				return err
+			}
+			applied = res
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return e.headerFooterActionResult(result, applied)
+	case "remove":
+		var req struct {
+			RuleID string `json:"ruleID"`
+		}
+		if strings.TrimSpace(payload) != "" {
+			if err := json.Unmarshal([]byte(payload), &req); err != nil {
+				return nil, fmt.Errorf("invalid header/footer remove payload: %w", err)
+			}
+		}
+		result, err := e.changeObjects(func() error {
+			return e.currentEditor.RemoveHeaderFooter(e.operationContext(), req.RuleID)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return e.headerFooterActionResult(result, ofdgo.HeaderFooterResult{})
+	case "refresh":
+		result, err := e.changeObjects(func() error {
+			return e.currentEditor.RefreshHeaderFooter(e.operationContext())
+		})
+		if err != nil {
+			return nil, err
+		}
+		return e.headerFooterActionResult(result, ofdgo.HeaderFooterResult{})
+	default:
+		return nil, fmt.Errorf("unsupported header/footer action %q", action)
+	}
+}

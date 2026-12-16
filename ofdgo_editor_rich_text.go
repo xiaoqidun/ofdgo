@@ -291,6 +291,23 @@ func richTextTagsFontSafeTracked(ctx context.Context, reader *Reader, index int)
 			}
 			continue
 		}
+		if tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace {
+			if tag.SchemaLoc != "" {
+				return false, tagFiles, nil
+			}
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyHeaderFooterTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			if !safe {
+				return false, tagFiles, nil
+			}
+			continue
+		}
 		if strings.TrimSpace(tag.FileLoc) == "" || !isKnownResourceSafeTagMeta(tag) {
 			return false, tagFiles, nil
 		}
