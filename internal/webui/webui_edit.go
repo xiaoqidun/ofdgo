@@ -4822,18 +4822,7 @@ func (e *businessEngine) changePage(args []platformValue) (any, error) {
 			return fmt.Errorf("unsupported page action %q", action)
 		}
 	}
-	var err error
-	existingRules, _ := e.currentEditor.HeaderFooterRules()
-	if len(existingRules) > 0 {
-		err = e.currentEditor.Transaction(func(*ofdgo.Editor) error {
-			if opErr := runAction(); opErr != nil {
-				return opErr
-			}
-			return e.currentEditor.RefreshHeaderFooter(e.operationContext())
-		})
-	} else {
-		err = runAction()
-	}
+	err := e.runWithHeaderFooterRefresh(e.operationContext(), e.currentEditor, runAction)
 	if err != nil {
 		return nil, err
 	}
@@ -4964,7 +4953,7 @@ func (e *businessEngine) batchPages(args []platformValue) (any, error) {
 		if opErr != nil {
 			return opErr
 		}
-		return e.refreshHeaderFooterIfPresent(e.operationContext())
+		return e.currentEditor.RefreshHeaderFooter(e.operationContext())
 	})
 	if err != nil {
 		return nil, err
@@ -5353,17 +5342,10 @@ func (e *businessEngine) importPages(args []platformValue) (any, error) {
 		defer operation.cancel()
 		ctx, options.OnProgress = operation, progress
 	}
-	existingRules, _ := e.currentEditor.HeaderFooterRules()
-	if len(existingRules) > 0 {
-		err = e.currentEditor.Transaction(func(*ofdgo.Editor) error {
-			if _, opErr := e.currentEditor.ImportPagesContext(ctx, e.pendingImport, indexes, at, options); opErr != nil {
-				return opErr
-			}
-			return e.currentEditor.RefreshHeaderFooter(ctx)
-		})
-	} else {
-		_, err = e.currentEditor.ImportPagesContext(ctx, e.pendingImport, indexes, at, options)
-	}
+	err = e.runWithHeaderFooterRefresh(ctx, e.currentEditor, func() error {
+		_, opErr := e.currentEditor.ImportPagesContext(ctx, e.pendingImport, indexes, at, options)
+		return opErr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -5452,7 +5434,16 @@ func (e *businessEngine) importImages(args []platformValue) (any, error) {
 	}
 	options.OnProgress = e.editorOperationProgress(args[6])
 	position := max(at, 0)
-	if err := editor.ImportImages(e.operationContext(), sources, position, options); err != nil {
+	opCtx := e.operationContext()
+	var err error
+	if at >= 0 {
+		err = e.runWithHeaderFooterRefresh(opCtx, editor, func() error {
+			return editor.ImportImages(opCtx, sources, position, options)
+		})
+	} else {
+		err = editor.ImportImages(opCtx, sources, position, options)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if at < 0 {
@@ -8184,7 +8175,6 @@ func (e *businessEngine) formatTableCells(args []platformValue) (any, error) {
 // 入参: rule 核心规则模型
 // 返回: ofdgo.HeaderFooterRule 颜色转换为十六进制的规则副本
 func (e *businessEngine) serializeHeaderFooterRule(rule ofdgo.HeaderFooterRule) ofdgo.HeaderFooterRule {
-	out := rule.Clone()
 	convertColor := func(value string) string {
 		value = strings.TrimSpace(value)
 		if value == "" || strings.HasPrefix(value, "#") {
@@ -8192,69 +8182,59 @@ func (e *businessEngine) serializeHeaderFooterRule(rule ofdgo.HeaderFooterRule) 
 		}
 		return e.richTextColorHex(value)
 	}
-	out.Header.Color = convertColor(out.Header.Color)
-	out.Header.Line.Color = convertColor(out.Header.Line.Color)
-	out.Footer.Color = convertColor(out.Footer.Color)
-	out.Footer.Line.Color = convertColor(out.Footer.Line.Color)
-	return out
+	rule.Header.Color = convertColor(rule.Header.Color)
+	rule.Header.Line.Color = convertColor(rule.Header.Line.Color)
+	rule.Footer.Color = convertColor(rule.Footer.Color)
+	rule.Footer.Line.Color = convertColor(rule.Footer.Line.Color)
+	return rule
 }
 
-// serializedHeaderFooterRules 读取当前编辑器全部页眉页脚规则并格式化颜色供浏览器使用
-// 返回: []ofdgo.HeaderFooterRule 规则列表, error 读取错误
-func (e *businessEngine) serializedHeaderFooterRules() ([]ofdgo.HeaderFooterRule, error) {
-	rules, err := e.currentEditor.HeaderFooterRules()
+// serializedHeaderFooterState 单次读取当前编辑器全部页眉页脚规则与受管对象映射并转换为浏览器颜色格式
+// 返回: []ofdgo.HeaderFooterRule 规则列表, map[string]map[string][]string 规则ID到页码再到对象ID列表映射, error 读取错误
+func (e *businessEngine) serializedHeaderFooterState() ([]ofdgo.HeaderFooterRule, map[string]map[string][]string, error) {
+	rules, rawManaged, err := e.currentEditor.HeaderFooterSnapshot()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]ofdgo.HeaderFooterRule, len(rules))
+	outRules := make([]ofdgo.HeaderFooterRule, len(rules))
 	for i, rule := range rules {
-		out[i] = e.serializeHeaderFooterRule(rule)
+		outRules[i] = e.serializeHeaderFooterRule(rule)
 	}
-	return out, nil
-}
-
-// serializedHeaderFooterManaged 汇总各页眉页脚规则在每页对应的受管对象ID表
-// 入参: rules 已读取的规则列表
-// 返回: map[string]map[string][]string 规则ID到页码索引再到对象ID列表的映射, error 读取错误
-func (e *businessEngine) serializedHeaderFooterManaged(rules []ofdgo.HeaderFooterRule) (map[string]map[string][]string, error) {
-	managed := make(map[string]map[string][]string, len(rules))
-	for _, rule := range rules {
-		refs, err := e.currentEditor.HeaderFooterObjectRefs(rule.ID)
-		if err != nil {
-			return nil, err
-		}
-		if len(refs) == 0 {
-			continue
-		}
+	managed := make(map[string]map[string][]string, len(rawManaged))
+	for rid, refs := range rawManaged {
 		byPage := make(map[string][]string, len(refs))
 		for pageIdx, oids := range refs {
 			byPage[fmt.Sprintf("%d", pageIdx)] = oids
 		}
-		managed[rule.ID] = byPage
+		managed[rid] = byPage
 	}
-	return managed, nil
+	return outRules, managed, nil
 }
 
-// refreshHeaderFooterIfPresent 当前文档存在托管页眉页脚规则时自动重算编号与排版，无规则时零开销返回
-// 入参: ctx 操作Context
-// 返回: error 刷新错误
-func (e *businessEngine) refreshHeaderFooterIfPresent(ctx context.Context) error {
-	rules, err := e.currentEditor.HeaderFooterRules()
-	if err != nil || len(rules) == 0 {
+// runWithHeaderFooterRefresh 当文档存在托管页眉页脚时将页面结构变更与自动刷新包入单步事务，无规则时零开销直接执行
+// 入参: ctx 操作Context, editor 目标编辑器, fn 页面变更回调
+// 返回: error 执行或刷新错误
+func (e *businessEngine) runWithHeaderFooterRefresh(ctx context.Context, editor *ofdgo.Editor, fn func() error) error {
+	hasHF, err := editor.HasHeaderFooterRules(ctx)
+	if err != nil {
 		return err
 	}
-	return e.currentEditor.RefreshHeaderFooter(ctx)
+	if !hasHF {
+		return fn()
+	}
+	return editor.Transaction(func(*ofdgo.Editor) error {
+		if opErr := fn(); opErr != nil {
+			return opErr
+		}
+		return editor.RefreshHeaderFooter(ctx)
+	})
 }
 
 // headerFooterActionResult 汇总页眉页脚写操作后的最新规则、受管对象映射与编辑摘要
-// 入参: result 编辑结果摘要, applied 应用统计（移除与刷新场景为零值）
+// 入参: result 编辑结果摘要, applied 应用统计（移除场景为零值）
 // 返回: any 页眉页脚动作响应, error 读取错误
 func (e *businessEngine) headerFooterActionResult(result any, applied ofdgo.HeaderFooterResult) (any, error) {
-	rules, err := e.serializedHeaderFooterRules()
-	if err != nil {
-		return nil, err
-	}
-	managed, err := e.serializedHeaderFooterManaged(rules)
+	rules, managed, err := e.serializedHeaderFooterState()
 	if err != nil {
 		return nil, err
 	}
@@ -8268,8 +8248,8 @@ func (e *businessEngine) headerFooterActionResult(result any, applied ofdgo.Head
 	}, nil
 }
 
-// headerFooterAction 处理页眉页脚与贝茨编号的查询、应用、移除与刷新请求
-// 入参: args 动作名（list/apply/remove/refresh）、JSON载荷、可选页眉字体字节、可选页脚字体字节
+// headerFooterAction 处理页眉页脚与贝茨编号的查询、应用与移除请求
+// 入参: args 动作名（list/apply/remove）、JSON载荷、可选页眉字体字节、可选页脚字体字节
 // 返回: any 规则列表或带编辑摘要的响应结构, error 参数或执行错误
 func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
 	if len(args) < 1 {
@@ -8285,11 +8265,7 @@ func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
 	}
 	switch action {
 	case "list":
-		rules, err := e.serializedHeaderFooterRules()
-		if err != nil {
-			return nil, err
-		}
-		managed, err := e.serializedHeaderFooterManaged(rules)
+		rules, managed, err := e.serializedHeaderFooterState()
 		if err != nil {
 			return nil, err
 		}
@@ -8327,7 +8303,9 @@ func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
 				}
 				rule.Header.Font = fontID
 			}
-			if len(footerFontData) > 0 {
+			if rule.Footer.Font == "__same_as_header__" && rule.Header.Font != "" {
+				rule.Footer.Font = rule.Header.Font
+			} else if len(footerFontData) > 0 {
 				if len(headerFontData) > 0 && bytes.Equal(headerFontData, footerFontData) {
 					rule.Footer.Font = rule.Header.Font
 				} else {
@@ -8360,14 +8338,6 @@ func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
 		}
 		result, err := e.changeObjects(func() error {
 			return e.currentEditor.RemoveHeaderFooter(e.operationContext(), req.RuleID)
-		})
-		if err != nil {
-			return nil, err
-		}
-		return e.headerFooterActionResult(result, ofdgo.HeaderFooterResult{})
-	case "refresh":
-		result, err := e.changeObjects(func() error {
-			return e.currentEditor.RefreshHeaderFooter(e.operationContext())
 		})
 		if err != nil {
 			return nil, err

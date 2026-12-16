@@ -42,7 +42,7 @@ func (e *Editor) loadHeaderFooterEntries(ctx context.Context) ([]headerFooterSto
 	var entries []headerFooterStoredEntry
 	var tagIndices []int
 	for i, tag := range tags {
-		if tag.TypeID != headerFooterTagType || tag.NameSpace != headerFooterNamespace {
+		if tag.TypeID != headerFooterTagType || tag.NameSpace != headerFooterNamespace || tag.SchemaLoc != "" {
 			continue
 		}
 		tagIndices = append(tagIndices, i)
@@ -86,67 +86,110 @@ func (e *Editor) loadHeaderFooterEntries(ctx context.Context) ([]headerFooterSto
 	return entries, tagIndices, nil
 }
 
-// hydrateHeaderFooterFonts 从受管标准文字对象中恢复规则的页眉与页脚字体资源编号
-// 入参: entry 托管规则条目
-// 返回: HeaderFooterRule 已恢复字体的规则副本
-func (e *Editor) hydrateHeaderFooterFonts(entry headerFooterStoredEntry) HeaderFooterRule {
-	rule := entry.meta.Rule.Clone()
-	needHeader := rule.Header.hasText(rule.DifferentFirst, rule.DifferentOddEven)
-	needFooter := rule.Footer.hasText(rule.DifferentFirst, rule.DifferentOddEven)
-	if len(entry.refs) == 0 || (!needHeader && !needFooter) {
-		return rule
-	}
+// headerFooterPageIndexMap 构建当前文档页标识到零基页码的索引映射
+// 返回: map[string]int 页标识到零基页码映射
+func (e *Editor) headerFooterPageIndexMap() map[string]int {
 	pageIndexByID := make(map[string]int, len(e.pages))
 	for i := range e.pages {
 		if pid := editorResourceID(e.pages[i].ID); pid != "" {
 			pageIndexByID[pid] = i
 		}
 	}
+	return pageIndexByID
+}
+
+// hydrateHeaderFooterFonts 从受管标准文字对象中恢复规则的页眉与页脚字体资源编号
+// 入参: entry 托管规则条目, pageIndexByID 页标识到零基页码映射
+// 返回: HeaderFooterRule 已恢复字体的规则副本
+func (e *Editor) hydrateHeaderFooterFonts(entry headerFooterStoredEntry, pageIndexByID map[string]int) HeaderFooterRule {
+	rule := entry.meta.Rule
+	needHeader := rule.Header.hasText(rule.DifferentFirst, rule.DifferentOddEven)
+	needFooter := rule.Footer.hasText(rule.DifferentFirst, rule.DifferentOddEven)
+	if len(entry.refs) == 0 || (!needHeader && !needFooter) {
+		return rule
+	}
+	type pageRef struct {
+		pageIdx int
+		pid     string
+		objIDs  []string
+	}
+	ordered := make([]pageRef, 0, len(entry.refs))
 	for pid, objIDs := range entry.refs {
 		pageIdx, ok := pageIndexByID[pid]
-		if !ok {
+		if !ok || len(objIDs) == 0 {
 			continue
 		}
-		area, err := e.resolvedPageArea(pageIdx)
+		ordered = append(ordered, pageRef{pageIdx: pageIdx, pid: pid, objIDs: objIDs})
+	}
+	slices.SortFunc(ordered, func(a, b pageRef) int {
+		return a.pageIdx - b.pageIdx
+	})
+	var sampled [3]bool
+	for i, item := range ordered {
+		slot := 1
+		if i == 0 {
+			slot = 0
+		} else if (item.pageIdx+1)%2 == 0 {
+			slot = 2
+		}
+		if sampled[slot] {
+			continue
+		}
+		sampled[slot] = true
+		content, err := e.page(item.pageIdx)
 		if err != nil {
 			continue
 		}
-		phys, err := parsePageAreaBox(area)
-		if err != nil {
-			continue
+		headerCount, hasCounts := entry.meta.HeaderCounts[item.pid]
+		refPos := make(map[string]int, len(item.objIDs))
+		for idx, oid := range item.objIDs {
+			refPos[editorResourceID(oid)] = idx
 		}
-		midY := phys.Y + phys.H/2
-		content, err := e.page(pageIdx)
-		if err != nil {
-			continue
-		}
-		refSet := make(map[string]bool, len(objIDs))
-		for _, oid := range objIDs {
-			refSet[editorResourceID(oid)] = true
+		var midY float64
+		if !hasCounts {
+			area, aErr := e.resolvedPageArea(item.pageIdx)
+			if aErr != nil {
+				continue
+			}
+			phys, pErr := parsePageAreaBox(area)
+			if pErr != nil {
+				continue
+			}
+			midY = phys.Y + phys.H/2
 		}
 		for _, layer := range content.Content.Layer {
 			for _, obj := range layer.Objects {
-				if obj.Type != "TextObject" || obj.TextObject == nil || !refSet[editorResourceID(obj.TextObject.ID)] {
+				if obj.Type != "TextObject" || obj.TextObject == nil || obj.TextObject.Font == "" {
 					continue
 				}
-				box, bErr := ParseBox(obj.TextObject.Boundary)
-				if bErr != nil {
+				pos, ok := refPos[editorResourceID(obj.TextObject.ID)]
+				if !ok {
 					continue
 				}
-				cy := box.Y + box.H/2
-				if cy < midY {
-					if needHeader && rule.Header.Font == "" && obj.TextObject.Font != "" {
+				isHeader := false
+				if hasCounts {
+					isHeader = pos < headerCount
+				} else {
+					box, bErr := ParseBox(obj.TextObject.Boundary)
+					if bErr != nil {
+						continue
+					}
+					isHeader = box.Y+box.H/2 < midY
+				}
+				if isHeader {
+					if needHeader && rule.Header.Font == "" {
 						rule.Header.Font = obj.TextObject.Font
 					}
-				} else {
-					if needFooter && rule.Footer.Font == "" && obj.TextObject.Font != "" {
-						rule.Footer.Font = obj.TextObject.Font
-					}
+				} else if needFooter && rule.Footer.Font == "" {
+					rule.Footer.Font = obj.TextObject.Font
 				}
 				if (!needHeader || rule.Header.Font != "") && (!needFooter || rule.Footer.Font != "") {
 					return rule
 				}
 			}
+		}
+		if sampled[0] && sampled[1] && sampled[2] {
+			break
 		}
 	}
 	return rule
@@ -276,29 +319,93 @@ func (e *Editor) writeHeaderFooterEntries(ctx context.Context, entries []headerF
 	return nil
 }
 
-// resolveHeaderFooterBandFont 解析并校验单侧页眉或页脚使用的文档共享字体标识
-// 入参: bandFont 指定字体标识，为空时选取文档默认字体, needFont 是否存在文本需要字体
+// hasDocumentSharedFont 判断指定字体标识是否已存在于文档级共享字体资源中
+// 入参: fontID 字体标识
+// 返回: bool 是否为文档级共享字体
+func (e *Editor) hasDocumentSharedFont(fontID string) bool {
+	key := editorResourceID(fontID)
+	if key == "" {
+		return false
+	}
+	for _, res := range e.resources {
+		if res.font != nil && editorResourceID(res.font.ID) == key {
+			return true
+		}
+	}
+	if e.source != nil && e.source.reader != nil {
+		if fonts, err := e.source.reader.DocumentFonts(); err == nil {
+			for _, f := range fonts {
+				if editorResourceID(f.ID) == key {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// resolveHeaderFooterBandFont 解析并校验单侧页眉或页脚使用的文档共享字体标识，必要时将局部页级字体提升到文档级
+// 入参: ctx 取消Context, bandFont 指定字体标识（为空时选取默认字体）, needFont 是否存在文本需要字体
 // 返回: string 有效共享字体标识, FontMetrics 字体度量, error 字体不可用错误
-func (e *Editor) resolveHeaderFooterBandFont(bandFont string, needFont bool) (string, FontMetrics, error) {
+func (e *Editor) resolveHeaderFooterBandFont(ctx context.Context, bandFont string, needFont bool) (string, FontMetrics, error) {
 	if !needFont {
 		return "", nil, nil
 	}
 	fontID := strings.TrimSpace(bandFont)
+	var pageScopes []*parsedRes
+	loadPageScopes := func() ([]*parsedRes, error) {
+		if pageScopes != nil || e.source == nil {
+			return pageScopes, nil
+		}
+		list, err := e.ensureSourcePageResourcesContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		pageScopes = list
+		return pageScopes, nil
+	}
 	if fontID == "" {
 		fontID = e.defaultHeaderFooterFont()
+		if fontID == "" {
+			scopes, err := loadPageScopes()
+			if err != nil {
+				return "", nil, err
+			}
+			for _, scope := range scopes {
+				if scope == nil || len(scope.fonts.exact) == 0 {
+					continue
+				}
+				var best string
+				for _, f := range scope.fonts.exact {
+					if f != nil && f.ID != "" && (best == "" || f.ID < best) {
+						best = f.ID
+					}
+				}
+				if best != "" {
+					fontID = best
+					break
+				}
+			}
+		}
 	}
 	if fontID == "" {
 		return "", nil, &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("header/footer requires an available font")}
 	}
-	if e.source != nil && len(e.pageScope) > 0 {
-		if err := e.prepareSourceIDs(); err != nil {
-			return "", nil, err
-		}
-		mapped, _, err := e.promoteScopedResource(fontID, "Font", e.pageScope, nil, true, make(map[string]bool))
+	if e.source != nil && !e.hasDocumentSharedFont(fontID) {
+		scopes, err := loadPageScopes()
 		if err != nil {
 			return "", nil, err
 		}
-		fontID = mapped
+		if len(scopes) > 0 {
+			if err := e.prepareSourceIDs(); err != nil {
+				return "", nil, err
+			}
+			mapped, _, err := e.promoteScopedResource(fontID, "Font", scopes, nil, true, make(map[string]bool))
+			if err != nil {
+				return "", nil, err
+			}
+			fontID = mapped
+		}
 	}
 	metrics, err := e.editorFont(fontID)
 	if err != nil {
@@ -322,20 +429,6 @@ func (e *Editor) defaultHeaderFooterFont() string {
 					return f.ID
 				}
 			}
-		}
-	}
-	for _, scope := range e.pageScope {
-		if scope == nil || len(scope.fonts.exact) == 0 {
-			continue
-		}
-		var best string
-		for _, f := range scope.fonts.exact {
-			if f != nil && f.ID != "" && (best == "" || f.ID < best) {
-				best = f.ID
-			}
-		}
-		if best != "" {
-			return best
 		}
 	}
 	return ""
@@ -537,12 +630,19 @@ func (e *Editor) shrinkPageContentExcluding(page int, matrix Matrix, excludedIDs
 	return nil
 }
 
-// overwriteHeaderFooterZones 清理完全落入目标页眉或页脚安全带内的原有外部文字与细分隔线，不误删跨区正文及其他托管规则
-// 入参: page 零基页码, phys 页面物理边界, headerRender 页眉构建结果, footerRender 页脚构建结果, protectedIDs 受保护的其他规则对象集合
-// 返回: error 删除错误
-func (e *Editor) overwriteHeaderFooterZones(page int, phys Box, headerRender, footerRender headerFooterBandRender, protectedIDs map[string]bool) error {
+// overwriteHeaderFooterZones 清理完全落入目标页眉或页脚安全带内的原有外部可删文字与细分隔线，不误删签章页、不可删图元及其他托管规则
+// 入参: page 零基页码, phys 页面物理边界, headerRender 页眉构建结果, footerRender 页脚构建结果, protectedIDs 受保护的其他规则对象集合, r 复用的只读快照Reader, renderer 复用的渲染器
+// 返回: error 签章保护或删除错误
+func (e *Editor) overwriteHeaderFooterZones(page int, phys Box, headerRender, footerRender headerFooterBandRender, protectedIDs map[string]bool, r *Reader, renderer *Renderer) error {
 	if !headerRender.active && !footerRender.active {
 		return nil
+	}
+	stamps, err := e.PageSignatureStampCapabilities(page)
+	if err != nil {
+		return err
+	}
+	if len(stamps) > 0 {
+		return fmt.Errorf("cannot overwrite header/footer on page %d containing signature stamps", page+1)
 	}
 	content, err := e.page(page)
 	if err != nil {
@@ -562,7 +662,7 @@ func (e *Editor) overwriteHeaderFooterZones(page int, phys Box, headerRender, fo
 			}
 			id := editorObjectID(obj)
 			key := editorResourceID(id)
-			if id == "" || seen[key] || protectedIDs[key] {
+			if id == "" || seen[key] || protectedIDs[key] || !e.objectCapabilities(obj, nil).Delete {
 				continue
 			}
 			seen[key] = true
@@ -572,16 +672,10 @@ func (e *Editor) overwriteHeaderFooterZones(page int, phys Box, headerRender, fo
 	if len(candidates) == 0 {
 		return nil
 	}
-	r, err := e.reader(nil)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
 	pageContent, err := r.PageContentByIndex(page)
 	if err != nil {
 		return err
 	}
-	renderer := e.newRenderer(r)
 	defer renderer.bindPageResources(pageContent)()
 	headerZoneBottom := headerRender.bottom + 2.0
 	footerZoneTop := footerRender.top - 2.0
@@ -607,26 +701,24 @@ func (e *Editor) overwriteHeaderFooterZones(page int, phys Box, headerRender, fo
 }
 
 // deleteRuleObjectsOnPages 按页清理指定规则已记录的全部现存受管对象
-// 入参: refs 规则的页标识到对象标识映射
-// 返回: error 删除错误
-func (e *Editor) deleteRuleObjectsOnPages(refs map[string][]string) error {
+// 入参: ctx 取消Context, refs 规则的页标识到对象标识映射
+// 返回: error 取消、读取或删除错误
+func (e *Editor) deleteRuleObjectsOnPages(ctx context.Context, refs map[string][]string) error {
 	if len(refs) == 0 {
 		return nil
 	}
-	pageIndexByID := make(map[string]int, len(e.pages))
-	for i := range e.pages {
-		if pid := editorResourceID(e.pages[i].ID); pid != "" {
-			pageIndexByID[pid] = i
-		}
-	}
+	pageIndexByID := e.headerFooterPageIndexMap()
 	for pid, oids := range refs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		pageIdx, ok := pageIndexByID[pid]
 		if !ok || len(oids) == 0 {
 			continue
 		}
-		content, err := e.page(pageIdx)
+		content, err := e.pageContext(ctx, pageIdx)
 		if err != nil {
-			continue
+			return err
 		}
 		present := make(map[string]string)
 		for _, layer := range content.Content.Layer {
@@ -662,21 +754,35 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 	if err != nil {
 		return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 	}
-	if err := e.deleteRuleObjectsOnPages(prevRefs); err != nil {
+	if err := e.deleteRuleObjectsOnPages(ctx, prevRefs); err != nil {
 		return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+	}
+	if len(rangePages) == 0 {
+		return headerFooterStoredEntry{
+			meta: headerFooterMetadata{Version: 1, Rule: rule},
+			refs: map[string][]string{},
+		}, HeaderFooterResult{RuleID: rule.ID}, nil
 	}
 	needHeaderFont := rule.Header.hasText(rule.DifferentFirst, rule.DifferentOddEven)
 	needFooterFont := rule.Footer.hasText(rule.DifferentFirst, rule.DifferentOddEven)
-	if len(rangePages) > 0 {
-		defer e.bindPageIndex(rangePages[0])()
-	}
-	headerFontID, headerMetrics, err := e.resolveHeaderFooterBandFont(rule.Header.Font, needHeaderFont)
+	headerFontID, headerMetrics, err := e.resolveHeaderFooterBandFont(ctx, rule.Header.Font, needHeaderFont)
 	if err != nil {
 		return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 	}
-	footerFontID, footerMetrics, err := e.resolveHeaderFooterBandFont(rule.Footer.Font, needFooterFont)
+	footerFontID, footerMetrics, err := e.resolveHeaderFooterBandFont(ctx, rule.Footer.Font, needFooterFont)
 	if err != nil {
 		return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+	}
+	var overwriteReader *Reader
+	var overwriteRenderer *Renderer
+	if !refresh && rule.Overlap == HeaderFooterOverlapOverwrite {
+		r, rErr := e.reader(nil)
+		if rErr != nil {
+			return headerFooterStoredEntry{}, HeaderFooterResult{}, rErr
+		}
+		defer r.Close()
+		overwriteReader = r
+		overwriteRenderer = e.newRenderer(r)
 	}
 	sectionTotal := len(rangePages)
 	docTotal := len(e.pages)
@@ -701,6 +807,7 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		batesStep = defaultBatesStep
 	}
 	nextRefs := make(map[string][]string, len(rangePages))
+	headerCounts := make(map[string]int, len(rangePages))
 	var shrunkList []string
 	tplCache := make(map[pageTemplateTransformKey]string)
 	destTargets := make(map[string]Matrix)
@@ -721,7 +828,6 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		pageStr := FormatPageNumber(logicalPage, rule.PageStyle, max(rule.PageStart+sectionTotal-1, sectionTotal))
 		batesSeq := batesStart + applied*batesStep
 		batesStr := FormatBatesNumber(rule.Bates, batesSeq)
-		applied++
 		isFirst := i == 0
 		headerSlots := resolveBandSlots(rule.Header, rule.DifferentFirst, rule.DifferentOddEven, isFirst, isEven)
 		footerSlots := resolveBandSlots(rule.Footer, rule.DifferentFirst, rule.DifferentOddEven, isFirst, isEven)
@@ -744,6 +850,7 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		if !headerRender.active && !footerRender.active {
 			continue
 		}
+		applied++
 		pid := editorResourceID(e.pages[pageIdx].ID)
 		protected := otherRefsByPage[pid]
 		switch rule.Overlap {
@@ -770,24 +877,25 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 				}
 			}
 		case HeaderFooterOverlapOverwrite:
-			if err := e.overwriteHeaderFooterZones(pageIdx, phys, headerRender, footerRender, protected); err != nil {
-				return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+			if !refresh {
+				if err := e.overwriteHeaderFooterZones(pageIdx, phys, headerRender, footerRender, protected, overwriteReader, overwriteRenderer); err != nil {
+					return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+				}
 			}
 		}
 		pageObjects := make([]GraphicObject, 0, len(headerRender.objects)+len(footerRender.objects))
 		pageObjects = append(pageObjects, headerRender.objects...)
 		pageObjects = append(pageObjects, footerRender.objects...)
-		if len(pageObjects) > 0 {
-			addedIDs, err := e.CopyObjectsContext(ctx, pageIdx, pageObjects, 0, 0)
-			if err != nil {
-				return headerFooterStoredEntry{}, HeaderFooterResult{}, err
-			}
-			for _, id := range addedIDs {
-				if key := editorResourceID(id); key != "" {
-					nextRefs[pid] = append(nextRefs[pid], key)
-				}
+		addedIDs, err := e.CopyObjectsContext(ctx, pageIdx, pageObjects, 0, 0)
+		if err != nil {
+			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+		}
+		for _, id := range addedIDs {
+			if key := editorResourceID(id); key != "" {
+				nextRefs[pid] = append(nextRefs[pid], key)
 			}
 		}
+		headerCounts[pid] = len(headerRender.objects)
 	}
 	if len(destTargets) > 0 {
 		if err := e.transformPageDestinationsBatch(destTargets); err != nil {
@@ -796,9 +904,10 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 	}
 	entry := headerFooterStoredEntry{
 		meta: headerFooterMetadata{
-			Version:     1,
-			Rule:        rule,
-			ShrunkPages: shrunkList,
+			Version:      1,
+			Rule:         rule,
+			ShrunkPages:  shrunkList,
+			HeaderCounts: headerCounts,
 		},
 		refs: nextRefs,
 	}
@@ -807,6 +916,61 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		res.NextBates = batesStart + applied*batesStep
 	}
 	return entry, res, nil
+}
+
+// HasHeaderFooterRules 轻量检查当前文档是否存在托管页眉页脚标引，不解析XML或页面内容
+// 入参: ctx 取消Context（可为nil）
+// 返回: bool 是否存在页眉页脚标引, error 读取错误
+func (e *Editor) HasHeaderFooterRules(ctx context.Context) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if e.source == nil {
+		return false, nil
+	}
+	tags, err := e.source.reader.CustomTagsContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, tag := range tags {
+		if tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace && tag.SchemaLoc == "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// HeaderFooterSnapshot 单次读取当前文档全部页眉页脚规则及按规则分组的零基页码受管对象表
+// 返回: []HeaderFooterRule 规则列表, map[string]map[int][]string 规则ID到页码再到对象ID列表映射, error 读取或解析错误
+func (e *Editor) HeaderFooterSnapshot() ([]HeaderFooterRule, map[string]map[int][]string, error) {
+	entries, _, err := e.loadHeaderFooterEntries(context.Background())
+	if err != nil || len(entries) == 0 {
+		return nil, nil, err
+	}
+	pageIndexByID := e.headerFooterPageIndexMap()
+	rules := make([]HeaderFooterRule, len(entries))
+	managed := make(map[string]map[int][]string, len(entries))
+	for i, entry := range entries {
+		rules[i] = e.hydrateHeaderFooterFonts(entry, pageIndexByID)
+		if len(entry.refs) == 0 {
+			continue
+		}
+		byPage := make(map[int][]string, len(entry.refs))
+		for pid, oids := range entry.refs {
+			pageIdx, ok := pageIndexByID[pid]
+			if !ok || len(oids) == 0 {
+				continue
+			}
+			byPage[pageIdx] = append(byPage[pageIdx], oids...)
+		}
+		if len(byPage) > 0 {
+			managed[entry.meta.Rule.ID] = byPage
+		}
+	}
+	return rules, managed, nil
 }
 
 // HeaderFooterRules 读取当前文档全部托管的页眉页脚与贝茨编号规则
@@ -819,9 +983,10 @@ func (e *Editor) HeaderFooterRules() ([]HeaderFooterRule, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
+	pageIndexByID := e.headerFooterPageIndexMap()
 	rules := make([]HeaderFooterRule, len(entries))
 	for i, entry := range entries {
-		rules[i] = e.hydrateHeaderFooterFonts(entry)
+		rules[i] = e.hydrateHeaderFooterFonts(entry, pageIndexByID)
 	}
 	return rules, nil
 }
@@ -838,9 +1003,10 @@ func (e *Editor) HeaderFooterRule(id string) (HeaderFooterRule, bool, error) {
 	if err != nil {
 		return HeaderFooterRule{}, false, err
 	}
+	pageIndexByID := e.headerFooterPageIndexMap()
 	for _, entry := range entries {
 		if entry.meta.Rule.ID == id {
-			return e.hydrateHeaderFooterFonts(entry), true, nil
+			return e.hydrateHeaderFooterFonts(entry, pageIndexByID), true, nil
 		}
 	}
 	return HeaderFooterRule{}, false, nil
@@ -855,12 +1021,7 @@ func (e *Editor) HeaderFooterObjectRefs(ruleID string) (map[int][]string, error)
 	if err != nil || len(entries) == 0 {
 		return nil, err
 	}
-	pageIndexByID := make(map[string]int, len(e.pages))
-	for i := range e.pages {
-		if pid := editorResourceID(e.pages[i].ID); pid != "" {
-			pageIndexByID[pid] = i
-		}
-	}
+	pageIndexByID := e.headerFooterPageIndexMap()
 	out := make(map[int][]string)
 	for _, entry := range entries {
 		if ruleID != "" && entry.meta.Rule.ID != ruleID {
@@ -921,8 +1082,9 @@ func (e *Editor) ApplyHeaderFooter(ctx context.Context, rule HeaderFooterRule) (
 		if err != nil {
 			return err
 		}
+		validPages := e.headerFooterPageIndexMap()
 		if targetIdx >= 0 {
-			updated.meta.ShrunkPages = mergeHeaderFooterShrunkPages(updated.meta.ShrunkPages, entries[targetIdx].meta.ShrunkPages)
+			updated.meta.ShrunkPages = mergeHeaderFooterShrunkPages(updated.meta.ShrunkPages, entries[targetIdx].meta.ShrunkPages, validPages)
 			entries[targetIdx] = updated
 		} else {
 			entries = append(entries, updated)
@@ -962,7 +1124,7 @@ func (e *Editor) RemoveHeaderFooter(ctx context.Context, ruleID string) error {
 		changed := false
 		for _, entry := range entries {
 			if ruleID == "" || entry.meta.Rule.ID == ruleID {
-				if err := e.deleteRuleObjectsOnPages(entry.refs); err != nil {
+				if err := e.deleteRuleObjectsOnPages(ctx, entry.refs); err != nil {
 					return err
 				}
 				changed = true
@@ -995,10 +1157,11 @@ func (e *Editor) RefreshHeaderFooter(ctx context.Context) error {
 		if len(entries) == 0 {
 			return nil
 		}
+		pageIndexByID := e.headerFooterPageIndexMap()
 		hydrated := make([]HeaderFooterRule, len(entries))
 		prevShrunk := make(map[string]bool)
 		for i, entry := range entries {
-			hydrated[i] = e.hydrateHeaderFooterFonts(entry)
+			hydrated[i] = e.hydrateHeaderFooterFonts(entry, pageIndexByID)
 			for _, pid := range entry.meta.ShrunkPages {
 				prevShrunk[editorResourceID(pid)] = true
 			}
@@ -1012,7 +1175,7 @@ func (e *Editor) RefreshHeaderFooter(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			updated.meta.ShrunkPages = mergeHeaderFooterShrunkPages(updated.meta.ShrunkPages, entries[i].meta.ShrunkPages)
+			updated.meta.ShrunkPages = mergeHeaderFooterShrunkPages(updated.meta.ShrunkPages, entries[i].meta.ShrunkPages, pageIndexByID)
 			nextEntries[i] = updated
 		}
 		return e.writeHeaderFooterEntries(ctx, nextEntries, tagIndices)

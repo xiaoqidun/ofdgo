@@ -1858,7 +1858,7 @@ func sameExternalCustomTags(ctx context.Context, previous, current *ofdgo.Reader
 	return slices.Equal(externalCustomTags(prevTags), externalCustomTags(currTags))
 }
 
-// externalCustomTags 过滤掉编辑器内部普通文字、富文本与表格排版标引
+// externalCustomTags 过滤掉编辑器内部普通文字、富文本、表格与页眉页脚排版标引
 // 入参: tags 完整自定义标引列表
 // 返回: []ofdgo.CustomTag 外部自定义标引列表
 func externalCustomTags(tags []ofdgo.CustomTag) []ofdgo.CustomTag {
@@ -11076,19 +11076,11 @@ func (e *businessEngine) importPagesFromInput(args []platformValue) (any, error)
 		ctx, options.PageOptions.OnProgress = operation, progress
 	}
 	var inserted []string
-	existingRules, _ := e.currentEditor.HeaderFooterRules()
-	if len(existingRules) > 0 {
-		err = e.currentEditor.Transaction(func(*ofdgo.Editor) error {
-			var opErr error
-			inserted, opErr = e.currentEditor.ImportPagesFromInput(ctx, input, pages, at, options)
-			if opErr != nil {
-				return opErr
-			}
-			return e.currentEditor.RefreshHeaderFooter(ctx)
-		})
-	} else {
-		inserted, err = e.currentEditor.ImportPagesFromInput(ctx, input, pages, at, options)
-	}
+	err = e.runWithHeaderFooterRefresh(ctx, e.currentEditor, func() error {
+		var opErr error
+		inserted, opErr = e.currentEditor.ImportPagesFromInput(ctx, input, pages, at, options)
+		return opErr
+	})
 	if err != nil {
 		return nil, err
 	}

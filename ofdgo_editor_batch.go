@@ -1653,12 +1653,9 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 			continue
 		}
 		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
-		isHeaderFooter := tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace
 		defaultFile := "Tags/RichText.xml"
 		if isTable {
 			defaultFile = "Tags/Table.xml"
-		} else if isHeaderFooter {
-			defaultFile = "Tags/HeaderFooter.xml"
 		}
 		parts := make(map[string][]byte)
 		name, err = e.isolateSharedTagFile(ctx, tags, tagIdx, name, defaultFile, parts)

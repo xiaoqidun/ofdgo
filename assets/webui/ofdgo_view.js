@@ -2630,6 +2630,7 @@ export function createPageView(context) {
 				|| editor.input?.item.index === index
 				|| editor.crop?.item.index === index
 				|| hasPendingInk
+				|| Boolean(shell.querySelector(".edit-hf-slot:focus"))
 			);
 			if (isActiveEditPage || selectedEndpoint) {
 				state.selectedPages.add(index);

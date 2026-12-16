@@ -5397,7 +5397,7 @@ function paintShape(node, shape, box) {
 }
 
 export function createHeaderFooterController(deps) {
-	const { el, getState, documentTab, isForegroundDocument, callTabWASM, changeDocument, fontManager, fontPicker, sizePicker, textFormatButtons, textFontChoice, editorFonts, readTextFont, setStatus, canvasEditor, pageView, updateObjectControls, syncColorIndicator, displayPoints } = deps;
+	const { el, getState, documentTab, documentContentKey, isForegroundDocument, formDialogOpen, callTabWASM, changeDocument, fontManager, fontPicker, sizePicker, textFormatButtons, textFontChoice, editorFonts, readTextFont, setStatus, canvasEditor, pageView, updateObjectControls, updatePendingChanges, syncColorIndicator, displayPoints } = deps;
 	const HF_PT_TO_MM = 25.4 / 72;
 	const HF_MM_TO_PT = 72 / 25.4;
 	const HF_LINE_GAP_MM = 1.6;
@@ -5445,11 +5445,13 @@ export function createHeaderFooterController(deps) {
 	};
 	const hfState = {
 		active: false,
+		opening: false,
 		rules: [],
 		managedObjects: {},
 		managedByTab: new WeakMap(),
 		draft: null,
 		initialSig: "",
+		anchorPageIndex: 0,
 		activeBand: "header",
 		activeSlotKey: "center",
 		activeSlotEl: null,
@@ -5460,10 +5462,23 @@ export function createHeaderFooterController(deps) {
 		submitting: false,
 		loadSeq: 0,
 		layers: new Map(),
-		hiddenNodes: [],
+		hiddenByPage: new Map(),
 		tipEl: null,
 		optSnapshot: null,
 		savedCaret: null,
+	};
+	const managedCacheKey = () => {
+		const state = getState();
+		return `${documentContentKey(state)}:${state.editorInfo?.revision ?? -1}`;
+	};
+	const getManagedCache = owner => {
+		if (!owner) return null;
+		const cached = hfState.managedByTab.get(owner);
+		return cached && cached.key === managedCacheKey() ? cached.map : null;
+	};
+	const setManagedCache = (owner, map) => {
+		if (!owner) return;
+		hfState.managedByTab.set(owner, { key: managedCacheKey(), map: map && typeof map === "object" ? map : {} });
 	};
 	const cloneHFBand = band => ({
 		...band,
@@ -5508,7 +5523,7 @@ export function createHeaderFooterController(deps) {
 		let ml = band?.marginLeft > 0 ? band.marginLeft : Math.min(defMargin, w * 0.12);
 		let mr = band?.marginRight > 0 ? band.marginRight : Math.min(defMargin, w * 0.12);
 		if (ml + mr >= w - 4) {
-			const scale = (w - 4) / Math.max(1, ml + mr);
+			const scale = Math.max(0, w - 4) / Math.max(1, ml + mr);
 			ml *= scale;
 			mr *= scale;
 		}
@@ -5552,6 +5567,7 @@ export function createHeaderFooterController(deps) {
 			pageStart: 1,
 			pageStyle: "arabic",
 			dateFormat: "2006-01-02",
+			date: "",
 			bates: { prefix: "", suffix: "", digits: 6, start: 1, step: 1 },
 			overlap: "overlay",
 		};
@@ -5591,11 +5607,10 @@ export function createHeaderFooterController(deps) {
 	};
 	const hfNormalizeServerRule = raw => {
 		const pages = String(raw?.pages || "").trim();
-		const currentStr = String((getState().pageIndex || 0) + 1);
 		return {
 			id: raw?.id || "",
 			name: raw?.name || "",
-			rangeMode: pages ? (pages === currentStr ? "current" : "custom") : "all",
+			rangeMode: pages ? "custom" : "all",
 			pages,
 			parity: raw?.parity || "all",
 			differentFirst: Boolean(raw?.differentFirst),
@@ -5605,6 +5620,7 @@ export function createHeaderFooterController(deps) {
 			pageStart: raw?.pageStart > 0 ? raw.pageStart : 1,
 			pageStyle: raw?.pageStyle || "arabic",
 			dateFormat: raw?.dateFormat || "2006-01-02",
+			date: String(raw?.date || "").trim(),
 			bates: {
 				prefix: raw?.bates?.prefix || "",
 				suffix: raw?.bates?.suffix || "",
@@ -5624,7 +5640,7 @@ export function createHeaderFooterController(deps) {
 			let s = "", zero = false;
 			for (let i = 3; i >= 0; i--) {
 				const d = Math.floor(v / 10 ** i) % 10;
-				if (d === 0) { if (s || leading) zero = true; continue; }
+				if (d === 0) { if (s) zero = true; continue; }
 				if (zero) { s += digits[0]; zero = false; }
 				if (!upper && !leading && i === 1 && d === 1 && !s) s += small[i];
 				else s += digits[d] + small[i];
@@ -5676,7 +5692,8 @@ export function createHeaderFooterController(deps) {
 			default: return String(n);
 		}
 	};
-	const hfFormatDate = fmt => {
+	const hfFormatDate = (fmt, fixedDate = "") => {
+		if (fixedDate) return fixedDate;
 		const d = new Date();
 		const y = String(d.getFullYear()), m = String(d.getMonth() + 1).padStart(2, "0"), day = String(d.getDate()).padStart(2, "0");
 		if (fmt === "2006/01/02") return `${y}/${m}/${day}`;
@@ -5685,62 +5702,103 @@ export function createHeaderFooterController(deps) {
 		return `${y}-${m}-${day}`;
 	};
 	const hfFormatBates = (bates, seq) => `${bates?.prefix || ""}${String(Math.max(0, seq)).padStart(Math.max(1, Number(bates?.digits) || 6), "0")}${bates?.suffix || ""}`;
-	const hfParsePages = (rule, totalPages) => {
-		if (rule.rangeMode === "current") return [Math.max(0, Math.min(totalPages - 1, getState().pageIndex || 0))];
-		if (rule.rangeMode === "custom") {
-			const raw = String(rule.pages || "").trim();
-			if (!raw) return [];
-			const out = [], seen = new Set();
-			for (const part of raw.split(",")) {
-				const item = part.trim();
-				if (!item) continue;
-				const dash = item.indexOf("-");
-				if (dash >= 0) {
-					const a = Number(item.slice(0, dash).trim()), b = Number(item.slice(dash + 1).trim());
-					if (Number.isInteger(a) && Number.isInteger(b) && a >= 1 && b >= a) {
-						for (let p = a; p <= Math.min(b, totalPages); p++) {
-							if (!seen.has(p - 1)) { seen.add(p - 1); out.push(p - 1); }
-						}
+	const hfParseCustomPages = (rawExpr, totalPages) => {
+		const raw = String(rawExpr || "").replace(/，/g, ",").trim();
+		if (!raw) return [];
+		const out = [], seen = new Set();
+		for (const part of raw.split(",")) {
+			const item = part.trim();
+			if (!item) continue;
+			const dash = item.indexOf("-");
+			if (dash >= 0) {
+				const a = Number(item.slice(0, dash).trim()), b = Number(item.slice(dash + 1).trim());
+				if (Number.isInteger(a) && Number.isInteger(b) && a >= 1 && b >= a) {
+					for (let p = a; p <= Math.min(b, totalPages); p++) {
+						if (!seen.has(p - 1)) { seen.add(p - 1); out.push(p - 1); }
 					}
-				} else {
-					const p = Number(item);
-					if (Number.isInteger(p) && p >= 1 && p <= totalPages && !seen.has(p - 1)) { seen.add(p - 1); out.push(p - 1); }
 				}
+			} else {
+				const p = Number(item);
+				if (Number.isInteger(p) && p >= 1 && p <= totalPages && !seen.has(p - 1)) { seen.add(p - 1); out.push(p - 1); }
 			}
-			return out;
 		}
-		return Array.from({ length: totalPages }, (_, i) => i);
+		out.sort((a, b) => a - b);
+		return out;
+	};
+	const hfPageHasBandOutput = (rule, pageType) => {
+		const hHas = !hfSlotsEmpty(rule.header[pageType]) || Boolean(rule.header.line.style && rule.header.line.style !== "none");
+		const fHas = !hfSlotsEmpty(rule.footer[pageType]) || Boolean(rule.footer.line.style && rule.footer.line.style !== "none");
+		return hHas || fHas;
+	};
+	const hfBuildRangeMeta = rule => {
+		const totalPages = Math.max(1, getState().doc?.pageCount || 1);
+		const firstEmpty = rule.differentFirst && !hfPageHasBandOutput(rule, "first");
+		if (rule.rangeMode === "all") {
+			return { mode: "all", totalPages, sectionTotal: totalPages, firstEmpty };
+		}
+		const pages = rule.rangeMode === "current"
+			? [Math.max(0, Math.min(totalPages - 1, hfState.anchorPageIndex || 0))]
+			: hfParseCustomPages(rule.pages, totalPages);
+		const posMap = new Map();
+		const appliedOrderMap = new Map();
+		let order = 0;
+		for (let i = 0; i < pages.length; i++) {
+			const p = pages[i];
+			posMap.set(p, i);
+			const isEven = (p + 1) % 2 === 0;
+			if (rule.parity === "odd" && isEven) continue;
+			if (rule.parity === "even" && !isEven) continue;
+			const pType = rule.differentFirst && i === 0 ? "first" : rule.differentOddEven && isEven ? "even" : "normal";
+			appliedOrderMap.set(p, order);
+			if (hfPageHasBandOutput(rule, pType)) order++;
+		}
+		return { mode: rule.rangeMode, totalPages, sectionTotal: Math.max(1, pages.length), pages, posMap, appliedOrderMap, firstEmpty };
 	};
 	const hfExpandTemplate = (tmpl, vars) => tmpl ? String(tmpl).replace(/\{\s*(page|total|doc_total|date|bates|title|filename)\s*\}/gi, (_, key) => vars[key.toLowerCase()] ?? "") : "";
 	const hfBandObj = (name = hfState.activeBand) => name === "footer" ? hfState.draft.footer : hfState.draft.header;
-	const hfPageContext = pageIdx => {
+	const hfPageContext = (pageIdx, meta) => {
 		const rule = hfState.draft;
-		const totalPages = Math.max(1, getState().doc?.pageCount || 1);
-		const rangePages = hfParsePages(rule, totalPages);
-		const posInRange = rangePages.indexOf(pageIdx);
 		const isEven = (pageIdx + 1) % 2 === 0;
-		let applied = false, appliedOrder = 0;
-		for (let i = 0; i < rangePages.length; i++) {
-			const pEven = (rangePages[i] + 1) % 2 === 0;
-			if (rule.parity === "odd" && pEven) continue;
-			if (rule.parity === "even" && !pEven) continue;
-			if (rangePages[i] === pageIdx) { applied = true; break; }
-			appliedOrder++;
+		let posInRange = -1, applied = false, appliedOrder = 0;
+		if (meta.mode === "all") {
+			if (pageIdx >= 0 && pageIdx < meta.totalPages) {
+				posInRange = pageIdx;
+				if (rule.parity === "odd") {
+					applied = !isEven;
+					appliedOrder = Math.floor(pageIdx / 2);
+				} else if (rule.parity === "even") {
+					applied = isEven;
+					appliedOrder = Math.floor(pageIdx / 2);
+				} else {
+					applied = true;
+					appliedOrder = pageIdx;
+				}
+				if (applied && meta.firstEmpty && pageIdx > 0 && rule.parity !== "even") {
+					appliedOrder = Math.max(0, appliedOrder - 1);
+				}
+			}
+		} else if (meta.posMap.has(pageIdx)) {
+			posInRange = meta.posMap.get(pageIdx);
+			if (meta.appliedOrderMap.has(pageIdx)) {
+				applied = true;
+				appliedOrder = meta.appliedOrderMap.get(pageIdx);
+			}
 		}
 		const pageType = rule.differentFirst && posInRange === 0 ? "first" : rule.differentOddEven && isEven ? "even" : "normal";
-		const sectionTotal = Math.max(1, rangePages.length);
+		const sectionTotal = meta.sectionTotal;
 		const logicalPage = rule.pageStart + Math.max(0, posInRange);
+		const fileName = documentTab()?.state?.fileName || "";
 		return {
 			applied,
 			pageType,
 			vars: {
 				page: hfFormatPageNum(logicalPage, rule.pageStyle, Math.max(rule.pageStart + sectionTotal - 1, sectionTotal)),
 				total: hfFormatPageNum(sectionTotal, rule.pageStyle, sectionTotal),
-				doc_total: hfFormatPageNum(totalPages, rule.pageStyle, totalPages),
-				date: hfFormatDate(rule.dateFormat),
+				doc_total: hfFormatPageNum(meta.totalPages, rule.pageStyle, meta.totalPages),
+				date: hfFormatDate(rule.dateFormat, rule.date),
 				bates: hfFormatBates(rule.bates, rule.bates.start + appliedOrder * rule.bates.step),
 				title: hfState.docTitle || "",
-				filename: documentTab()?.name || hfState.docTitle || "",
+				filename: fileName || hfState.docTitle || "",
 			},
 		};
 	};
@@ -5759,22 +5817,35 @@ export function createHeaderFooterController(deps) {
 	const hfHideTip = () => {
 		if (hfState.tipEl) hfState.tipEl.hidden = true;
 	};
-	const restoreHiddenArtwork = () => {
-		for (const node of hfState.hiddenNodes) node.classList.remove("hf-editing-hidden");
-		hfState.hiddenNodes = [];
+	const restoreHiddenArtwork = (pageIdx = null) => {
+		if (pageIdx !== null) {
+			const nodes = hfState.hiddenByPage.get(pageIdx);
+			if (nodes) {
+				for (const node of nodes) node.classList.remove("hf-editing-hidden");
+				hfState.hiddenByPage.delete(pageIdx);
+			}
+			return;
+		}
+		for (const nodes of hfState.hiddenByPage.values()) {
+			for (const node of nodes) node.classList.remove("hf-editing-hidden");
+		}
+		hfState.hiddenByPage.clear();
 	};
 	const hideManagedArtwork = (pageIdx, surface) => {
+		restoreHiddenArtwork(pageIdx);
 		if (!hfState.active || !hfState.draft?.id || !surface) return;
 		const ids = hfState.managedObjects?.[hfState.draft.id]?.[String(pageIdx)];
 		if (!ids?.length) return;
 		const artwork = getSurfaceArtworkMap(surface);
+		const list = [];
 		for (const oid of ids) {
 			const entry = artwork.get(String(oid));
-			if (entry?.node && !entry.node.classList.contains("hf-editing-hidden")) {
+			if (entry?.node && entry.node.isConnected) {
 				entry.node.classList.add("hf-editing-hidden");
-				hfState.hiddenNodes.push(entry.node);
+				list.push(entry.node);
 			}
 		}
+		if (list.length) hfState.hiddenByPage.set(pageIdx, list);
 	};
 	const hfPopulateRuleSelect = selectedID => {
 		const hasRules = hfState.rules.length > 0;
@@ -5810,7 +5881,9 @@ export function createHeaderFooterController(deps) {
 		ui.optLayout.hidden = hfState.optTab !== "layout";
 		ui.pageStart.value = String(rule.pageStart);
 		ui.pageStyle.value = rule.pageStyle;
-		ui.dateFormat.value = rule.dateFormat;
+		const fmt = rule.dateFormat || "2006-01-02";
+		if (![...ui.dateFormat.options].some(o => o.value === fmt)) ui.dateFormat.append(new Option(fmt, fmt));
+		ui.dateFormat.value = fmt;
 		ui.batesPrefix.value = rule.bates.prefix;
 		ui.batesSuffix.value = rule.bates.suffix;
 		ui.batesDigits.value = String(rule.bates.digits);
@@ -5840,19 +5913,29 @@ export function createHeaderFooterController(deps) {
 		if (document.activeElement !== ui.opacity) ui.opacity.value = String(targetBand.opacityPct);
 		ui.parity.value = rule.parity;
 	};
+	const resolvePreviewFontFamily = band => {
+		const fc = band.fontChoice;
+		if (!fc) return "sans-serif";
+		if (fc.embedded) {
+			const docID = fc.id.slice(9);
+			const face = getState().svgFonts?.get(docID);
+			if (face?.family) return `"${face.family}", "${fc.name}", sans-serif`;
+		}
+		return fc.name ? `"${fc.name}", sans-serif` : "sans-serif";
+	};
 	const applyStyleToSlotNode = (node, band) => {
 		const sizePx = Math.max(6, (band.sizePt || 9) * HF_PT_TO_MM * PX_PER_MM);
 		node.style.fontSize = `${sizePx.toFixed(2)}px`;
-		node.style.fontFamily = band.fontChoice?.name ? `"${band.fontChoice.name}", sans-serif` : "sans-serif";
+		node.style.fontFamily = resolvePreviewFontFamily(band);
 		node.style.color = band.color || "#5a626a";
 		node.style.fontWeight = band.bold ? "700" : "400";
 		node.style.fontStyle = band.italic ? "italic" : "normal";
 		node.style.textDecoration = band.underline ? "underline" : "none";
 		node.style.opacity = String(Math.max(0.05, Math.min(1, (band.opacityPct || 100) / 100)));
 	};
-	const applyRuleLineStyle = (node, band, x1Px, widthPx, centerYPx) => {
+	const applyRuleLineStyle = (node, band, x1Px, widthPx, centerYPx, visible) => {
 		const style = band.line.style || "none";
-		if (style === "none" || widthPx <= 0) {
+		if (!visible || style === "none" || widthPx <= 0) {
 			node.hidden = true;
 			return 0;
 		}
@@ -5878,25 +5961,24 @@ export function createHeaderFooterController(deps) {
 		node.style.borderTop = `${lwPx.toFixed(2)}px ${style === "dashed" ? "dashed" : "solid"} ${color}`;
 		return lwPx;
 	};
-	const updateLayerVisuals = (pageIdx, entry) => {
+	const updateLayerVisuals = (pageIdx, entry, meta) => {
 		if (!hfState.draft || !entry) return;
 		const rule = hfState.draft;
+		const rangeMeta = meta || hfBuildRangeMeta(rule);
 		const hM = hfResolveBandMetrics(rule.header, pageIdx);
 		const fM = hfResolveBandMetrics(rule.footer, pageIdx);
 		const activeM = hfState.activeBand === "footer" ? fM : hM;
 		const pw = hM.w, phPx = hM.h * PX_PER_MM, lineGapPx = HF_LINE_GAP_MM * PX_PER_MM;
-		const ctx = hfPageContext(pageIdx);
+		const ctx = hfPageContext(pageIdx, rangeMeta);
 		const bandData = [
-			{ key: "header", band: rule.header, m: hM, box: entry.headerBand, line: entry.headerLine, slots: entry.headerSlots },
-			{ key: "footer", band: rule.footer, m: fM, box: entry.footerBand, line: entry.footerLine, slots: entry.footerSlots },
+			{ key: "header", band: rule.header, m: hM, box: entry.headerBand, line: entry.headerLine, slots: entry.headerSlots, hasText: false, leftPx: 0, availPx: 0 },
+			{ key: "footer", band: rule.footer, m: fM, box: entry.footerBand, line: entry.footerLine, slots: entry.footerSlots, hasText: false, leftPx: 0, availPx: 0 },
 		];
-		let headerGuideY = (hM.edge + Math.max(5, (rule.header.sizePt || 9) * HF_PT_TO_MM * 1.6)) * PX_PER_MM;
-		let footerGuideY = phPx - (fM.edge + Math.max(5, (rule.footer.sizePt || 9) * HF_PT_TO_MM * 1.6)) * PX_PER_MM;
 		for (const item of bandData) {
-			const availPx = Math.max(24, (pw - item.m.ml - item.m.mr) * PX_PER_MM);
-			const leftPx = item.m.ml * PX_PER_MM;
-			item.box.style.left = `${leftPx.toFixed(1)}px`;
-			item.box.style.width = `${availPx.toFixed(1)}px`;
+			item.availPx = Math.max(24, (pw - item.m.ml - item.m.mr) * PX_PER_MM);
+			item.leftPx = item.m.ml * PX_PER_MM;
+			item.box.style.left = `${item.leftPx.toFixed(1)}px`;
+			item.box.style.width = `${item.availPx.toFixed(1)}px`;
 			item.box.classList.toggle("is-active", ctx.applied && hfState.activeBand === item.key);
 			item.box.classList.toggle("is-skipped", !ctx.applied);
 			if (item.key === "header") {
@@ -5908,7 +5990,6 @@ export function createHeaderFooterController(deps) {
 			}
 			const slotModel = item.band[ctx.pageType];
 			const slotActive = {};
-			let hasText = false;
 			for (const sk of ["left", "center", "right"]) {
 				const node = item.slots[sk];
 				node.dataset.pageType = ctx.pageType;
@@ -5921,29 +6002,33 @@ export function createHeaderFooterController(deps) {
 					if (node.textContent !== shown) node.textContent = shown;
 				}
 				const nonEmpty = Boolean((isFocused ? node.textContent : rawVal).trim());
-				if (nonEmpty) hasText = true;
+				if (nonEmpty) item.hasText = true;
 				slotActive[sk] = nonEmpty || isFocused;
 				node.classList.toggle("is-empty", !nonEmpty);
 			}
-			item.box.classList.toggle("has-content", hasText);
+			item.box.classList.toggle("has-content", item.hasText);
 			let cols = "repeat(3, minmax(0, 1fr))";
 			if (slotActive.center && !slotActive.left && !slotActive.right) cols = "44px minmax(0, 1fr) 44px";
 			else if (slotActive.left && !slotActive.center && !slotActive.right) cols = "minmax(0, 1fr) 44px 44px";
 			else if (slotActive.right && !slotActive.left && !slotActive.center) cols = "44px 44px minmax(0, 1fr)";
 			else if (slotActive.left && slotActive.right && !slotActive.center) cols = "minmax(0, 1fr) 44px minmax(0, 1fr)";
 			item.box.style.gridTemplateColumns = cols;
-			const minLinePx = (item.band.sizePt || 9) * HF_PT_TO_MM * 1.2 * PX_PER_MM;
-			const boxH = Math.max(item.box.offsetHeight || 0, minLinePx);
+		}
+		const heights = bandData.map(item => Math.max(item.box.offsetHeight || 0, (item.band.sizePt || 9) * HF_PT_TO_MM * 1.2 * PX_PER_MM));
+		let headerGuideY = (hM.edge + Math.max(5, (rule.header.sizePt || 9) * HF_PT_TO_MM * 1.6)) * PX_PER_MM;
+		let footerGuideY = phPx - (fM.edge + Math.max(5, (rule.footer.sizePt || 9) * HF_PT_TO_MM * 1.6)) * PX_PER_MM;
+		for (let i = 0; i < bandData.length; i++) {
+			const item = bandData[i], boxH = heights[i];
 			if (item.key === "header") {
 				const topPx = item.m.edge * PX_PER_MM;
-				const lineY = hasText ? topPx + boxH + lineGapPx : topPx;
-				const lineH = applyRuleLineStyle(item.line, item.band, leftPx, availPx, lineY);
+				const lineY = item.hasText ? topPx + boxH + lineGapPx : topPx;
+				const lineH = applyRuleLineStyle(item.line, item.band, item.leftPx, item.availPx, lineY, ctx.applied);
 				headerGuideY = Math.max(topPx + boxH + 6, lineH > 0 ? lineY + lineH / 2 + 4 : 0);
 			} else {
 				const bottomPx = item.m.edge * PX_PER_MM;
 				const textTopPx = phPx - bottomPx - boxH;
-				const lineY = hasText ? textTopPx - lineGapPx : phPx - bottomPx;
-				const lineH = applyRuleLineStyle(item.line, item.band, leftPx, availPx, lineY);
+				const lineY = item.hasText ? textTopPx - lineGapPx : phPx - bottomPx;
+				const lineH = applyRuleLineStyle(item.line, item.band, item.leftPx, item.availPx, lineY, ctx.applied);
 				footerGuideY = Math.min(textTopPx - 6, lineH > 0 ? lineY - lineH / 2 - 4 : Infinity);
 			}
 		}
@@ -5956,26 +6041,32 @@ export function createHeaderFooterController(deps) {
 		entry.veil.style.top = `${headerGuideY.toFixed(1)}px`;
 		entry.veil.style.height = `${Math.max(0, footerGuideY - headerGuideY).toFixed(1)}px`;
 	};
-	const refreshAllLayers = () => {
+	const pruneDisconnectedLayers = () => {
 		for (const [pageIdx, entry] of hfState.layers) {
 			if (!entry.layer.isConnected) {
 				hfState.layers.delete(pageIdx);
-				continue;
+				hfState.hiddenByPage.delete(pageIdx);
 			}
-			updateLayerVisuals(pageIdx, entry);
 		}
+	};
+	const refreshAllLayers = () => {
+		if (!hfState.draft) return;
+		pruneDisconnectedLayers();
+		const meta = hfBuildRangeMeta(hfState.draft);
+		for (const [pageIdx, entry] of hfState.layers) updateLayerVisuals(pageIdx, entry, meta);
 	};
 	const startGuideDrag = (event, guide, pageIdx, surface) => {
 		event.preventDefault();
 		event.stopPropagation();
 		const { w: pw, h: ph } = hfPageDims(pageIdx);
 		const rect = surface.getBoundingClientRect();
-		const scaleX = rect.width / pw, scaleY = rect.height / ph;
-		if (!(scaleX > 0 && scaleY > 0)) return;
+		if (!(rect.width > 0 && rect.height > 0)) return;
+		const rot = getState().rotation || 0;
+		const pageBox = { width: pw, height: ph };
+		const startPt = pagePoint(event.clientX, event.clientY, rect, pageBox, rot);
 		const target = event.currentTarget;
 		target.setPointerCapture?.(event.pointerId);
 		target.classList.add("is-dragging");
-		const startX = event.clientX, startY = event.clientY;
 		const initH = hfResolveBandMetrics(hfState.draft.header, pageIdx).edge;
 		const initF = hfResolveBandMetrics(hfState.draft.footer, pageIdx).edge;
 		const activeM = hfResolveBandMetrics(hfBandObj(), pageIdx);
@@ -5984,21 +6075,23 @@ export function createHeaderFooterController(deps) {
 		let finished = false;
 		const onMove = ev => {
 			if (finished) return;
+			const curPt = pagePoint(ev.clientX, ev.clientY, rect, pageBox, rot);
+			const dx = curPt.x - startPt.x, dy = curPt.y - startPt.y;
 			if (guide === "header") {
-				const next = snap(Math.max(2, Math.min(ph * 0.42, initH + (ev.clientY - startY) / scaleY)));
+				const next = snap(Math.max(2, Math.min(ph * 0.42, initH + dy)));
 				hfState.draft.header.edgeOffset = next;
 				hfShowTip(ev.clientX, ev.clientY, `顶距 ${next.toFixed(1)} mm`);
 			} else if (guide === "footer") {
-				const next = snap(Math.max(2, Math.min(ph * 0.42, initF - (ev.clientY - startY) / scaleY)));
+				const next = snap(Math.max(2, Math.min(ph * 0.42, initF - dy)));
 				hfState.draft.footer.edgeOffset = next;
 				hfShowTip(ev.clientX, ev.clientY, `底距 ${next.toFixed(1)} mm`);
 			} else if (guide === "left") {
-				const next = snap(Math.max(2, Math.min(pw * 0.42, initL + (ev.clientX - startX) / scaleX)));
+				const next = snap(Math.max(2, Math.min(pw * 0.42, initL + dx)));
 				if (!hfState.footerStyleCustom) hfState.draft.header.marginLeft = hfState.draft.footer.marginLeft = next;
 				else hfBandObj().marginLeft = next;
 				hfShowTip(ev.clientX, ev.clientY, `左边 ${next.toFixed(1)} mm`);
 			} else if (guide === "right") {
-				const next = snap(Math.max(2, Math.min(pw * 0.42, initR - (ev.clientX - startX) / scaleX)));
+				const next = snap(Math.max(2, Math.min(pw * 0.42, initR - dx)));
 				if (!hfState.footerStyleCustom) hfState.draft.header.marginRight = hfState.draft.footer.marginRight = next;
 				else hfBandObj().marginRight = next;
 				hfShowTip(ev.clientX, ev.clientY, `右边 ${next.toFixed(1)} mm`);
@@ -6014,6 +6107,7 @@ export function createHeaderFooterController(deps) {
 			window.removeEventListener("pointerup", onUp);
 			window.removeEventListener("pointercancel", onUp);
 			hfHideTip();
+			updatePendingChanges();
 			if (panel.open) syncOptionsDialog();
 		};
 		target.addEventListener("lostpointercapture", onUp);
@@ -6048,7 +6142,7 @@ export function createHeaderFooterController(deps) {
 		sel.addRange(range);
 		hfState.savedCaret = { node, start: offset, end: offset };
 	};
-	const createLayerForSurface = (pageIdx, surface) => {
+	const createLayerForSurface = (pageIdx, surface, meta) => {
 		const layer = document.createElement("div");
 		layer.className = "edit-hf-layer";
 		const stop = ev => ev.stopPropagation();
@@ -6103,6 +6197,7 @@ export function createHeaderFooterController(deps) {
 					captureSlotCaret(slotEl);
 					refreshAllLayers();
 					syncBarControls();
+					updatePendingChanges();
 				});
 				slotEl.addEventListener("keyup", () => captureSlotCaret(slotEl));
 				slotEl.addEventListener("mouseup", () => captureSlotCaret(slotEl));
@@ -6154,27 +6249,40 @@ export function createHeaderFooterController(deps) {
 		};
 		hfState.layers.set(pageIdx, entry);
 		hideManagedArtwork(pageIdx, surface);
-		updateLayerVisuals(pageIdx, entry);
+		updateLayerVisuals(pageIdx, entry, meta);
 		return entry;
 	};
-	const syncSurfaceLayer = (pageIdx, surface) => {
+	const syncSurfaceLayer = (pageIdx, surface, meta = null) => {
 		if (!hfState.active || !surface) return;
 		const existing = hfState.layers.get(pageIdx);
 		if (existing && existing.surface === surface && existing.layer.isConnected) {
 			hideManagedArtwork(pageIdx, surface);
-			updateLayerVisuals(pageIdx, existing);
+			updateLayerVisuals(pageIdx, existing, meta);
 		} else {
 			existing?.layer.remove();
-			createLayerForSurface(pageIdx, surface);
+			createLayerForSurface(pageIdx, surface, meta);
 		}
 	};
 	const mountVisibleSurfaces = () => {
-		if (!hfState.active) return;
-		const pageCount = getState().doc?.pageCount || 0;
-		for (let i = 0; i < pageCount; i++) {
+		if (!hfState.active || !hfState.draft) return;
+		pruneDisconnectedLayers();
+		const state = getState();
+		const meta = hfBuildRangeMeta(hfState.draft);
+		const nodes = state.pageWindow?.nodes;
+		if (nodes && nodes.size) {
+			for (const [idx, shell] of nodes) {
+				const surface = shell?._surface || shell?.querySelector(":scope > .page-surface");
+				if (surface && surface.querySelector(":scope > .ofd-svg")) syncSurfaceLayer(idx, surface, meta);
+			}
+			return;
+		}
+		const pageCount = state.doc?.pageCount || 0;
+		const start = Math.max(0, state.pageIndex || 0);
+		const end = Math.min(pageCount, start + (state.pageLayout || 1));
+		for (let i = start; i < end; i++) {
 			const shell = pageView.pageShell(i);
 			const surface = shell?._surface || shell?.querySelector(":scope > .page-surface");
-			if (surface) syncSurfaceLayer(i, surface);
+			if (surface) syncSurfaceLayer(i, surface, meta);
 		}
 	};
 	const clearLayers = () => {
@@ -6218,6 +6326,7 @@ export function createHeaderFooterController(deps) {
 		}
 	};
 	const close = () => {
+		hfState.opening = false;
 		if (!hfState.active) return;
 		hfState.active = false;
 		hfState.draft = null;
@@ -6227,6 +6336,7 @@ export function createHeaderFooterController(deps) {
 		clearLayers();
 		if (panel.open) panel.close();
 		group.hidden = true;
+		updatePendingChanges();
 		if (getState().editing) {
 			updateObjectControls(null, true);
 			if (!canvasEditor.input) canvasEditor.focus();
@@ -6236,10 +6346,9 @@ export function createHeaderFooterController(deps) {
 		const res = getState().lastHeaderFooterResult;
 		hfState.rules = Array.isArray(res?.rules) ? res.rules : [];
 		hfState.managedObjects = res?.managedObjects && typeof res.managedObjects === "object" ? res.managedObjects : {};
-		if (owner) hfState.managedByTab.set(owner, hfState.managedObjects);
+		setManagedCache(owner, hfState.managedObjects);
 	};
 	const buildPayload = rule => {
-		const state = getState();
 		const convertBand = (band, needFont) => {
 			const fc = needFont ? band.fontChoice : null;
 			const docID = fc?.embedded ? fc.id.slice(9) : "";
@@ -6265,37 +6374,47 @@ export function createHeaderFooterController(deps) {
 				},
 			};
 		};
-		const pages = rule.rangeMode === "current" ? String((state.pageIndex || 0) + 1) : rule.rangeMode === "custom" ? rule.pages.trim() : "";
+		const pages = rule.rangeMode === "current" ? String((hfState.anchorPageIndex || 0) + 1) : rule.rangeMode === "custom" ? rule.pages.trim() : "";
 		const needHeaderFont = hfBandHasText(rule.header, rule);
 		const needFooterFont = hfBandHasText(rule.footer, rule);
-		return {
-			payload: {
-				id: rule.id || "",
-				name: rule.name || "",
-				pages,
-				parity: rule.parity || "all",
-				differentFirst: Boolean(rule.differentFirst),
-				differentOddEven: Boolean(rule.differentOddEven),
-				header: convertBand(rule.header, needHeaderFont),
-				footer: convertBand(rule.footer, needFooterFont),
-				pageStart: Math.max(1, rule.pageStart || 1),
-				pageStyle: rule.pageStyle || "arabic",
-				dateFormat: rule.dateFormat || "2006-01-02",
-				filename: documentTab()?.name || "",
-				bates: {
-					prefix: rule.bates.prefix || "",
-					suffix: rule.bates.suffix || "",
-					digits: Math.max(1, rule.bates.digits || 6),
-					start: Math.max(1, rule.bates.start || 1),
-					step: Math.max(1, rule.bates.step || 1),
-				},
-				overlap: rule.overlap || "overlay",
+		const headerFont = needHeaderFont ? rule.header.fontChoice : null;
+		const footerFont = needFooterFont ? rule.footer.fontChoice : null;
+		const payload = {
+			id: rule.id || "",
+			name: rule.name || "",
+			pages,
+			parity: rule.parity || "all",
+			differentFirst: Boolean(rule.differentFirst),
+			differentOddEven: Boolean(rule.differentOddEven),
+			header: convertBand(rule.header, needHeaderFont),
+			footer: convertBand(rule.footer, needFooterFont),
+			pageStart: Math.max(1, rule.pageStart || 1),
+			pageStyle: rule.pageStyle || "arabic",
+			dateFormat: rule.dateFormat || "2006-01-02",
+			date: rule.date || "",
+			filename: documentTab()?.state?.fileName || "",
+			bates: {
+				prefix: rule.bates.prefix || "",
+				suffix: rule.bates.suffix || "",
+				digits: Math.max(1, rule.bates.digits || 6),
+				start: Math.max(1, rule.bates.start || 1),
+				step: Math.max(1, rule.bates.step || 1),
 			},
-			headerFont: needHeaderFont ? rule.header.fontChoice : null,
-			footerFont: needFooterFont ? rule.footer.fontChoice : null,
+			overlap: rule.overlap || "overlay",
 		};
+		return { payload, headerFont, footerFont };
 	};
-	const draftSignature = rule => rule ? JSON.stringify(buildPayload(rule).payload) : "";
+	const draftSignature = rule => {
+		if (!rule) return "";
+		const { payload, headerFont, footerFont } = buildPayload(rule);
+		return JSON.stringify([payload, headerFont?.id || "", footerFont?.id || ""]);
+	};
+	const hasChanges = () => {
+		if (!hfState.active || !hfState.draft) return false;
+		const rule = hfState.draft;
+		if (!rule.id && !hfBandHasContent(rule.header, rule) && !hfBandHasContent(rule.footer, rule)) return false;
+		return !hfState.initialSig || draftSignature(rule) !== hfState.initialSig;
+	};
 	const commit = async () => {
 		if (!hfState.active || !hfState.draft || hfState.submitting || document.body.hasAttribute("data-busy")) return false;
 		const rule = hfState.draft;
@@ -6320,7 +6439,11 @@ export function createHeaderFooterController(deps) {
 			let headerBytes = null, footerBytes = null;
 			if (headerFont && !headerFont.embedded) headerBytes = await readTextFont(headerFont, owner);
 			if (footerFont && !footerFont.embedded) {
-				footerBytes = footerFont === headerFont ? headerBytes : await readTextFont(footerFont, owner);
+				if (headerFont && !headerFont.embedded && (footerFont === headerFont || footerFont.id === headerFont.id)) {
+					payload.footer.font = "__same_as_header__";
+				} else {
+					footerBytes = await readTextFont(footerFont, owner);
+				}
 			}
 			if (!isForegroundDocument(owner) || !hfState.active) return false;
 			const saved = await changeDocument("ofdgoHeaderFooterAction", null, "apply", JSON.stringify(payload), headerBytes, footerBytes);
@@ -6345,9 +6468,6 @@ export function createHeaderFooterController(deps) {
 			syncSavedResult(owner);
 			close();
 			return true;
-		} catch (err) {
-			if (isForegroundDocument(owner)) setStatus(err.message);
-			return false;
 		} finally {
 			hfState.submitting = false;
 		}
@@ -6359,6 +6479,7 @@ export function createHeaderFooterController(deps) {
 		if (hfState.activeBand === "header" && !hfState.footerStyleCustom) mutator(hfState.draft.footer);
 		refreshAllLayers();
 		updateObjectControls(null, true);
+		updatePendingChanges();
 		return true;
 	};
 	const insertTokenAtActiveSlot = token => {
@@ -6386,6 +6507,7 @@ export function createHeaderFooterController(deps) {
 		placeSlotCaret(target, start + token.length);
 		refreshAllLayers();
 		syncBarControls();
+		updatePendingChanges();
 	};
 	const captureOptSnapshot = () => {
 		if (!hfState.optSnapshot && hfState.draft) {
@@ -6393,6 +6515,7 @@ export function createHeaderFooterController(deps) {
 				draft: cloneHFDraft(hfState.draft),
 				footerStyleCustom: hfState.footerStyleCustom,
 				initialSig: hfState.initialSig,
+				anchorPageIndex: hfState.anchorPageIndex,
 			};
 		}
 	};
@@ -6402,9 +6525,11 @@ export function createHeaderFooterController(deps) {
 			hfState.draft = hfState.optSnapshot.draft;
 			hfState.footerStyleCustom = hfState.optSnapshot.footerStyleCustom;
 			hfState.initialSig = hfState.optSnapshot.initialSig;
+			hfState.anchorPageIndex = hfState.optSnapshot.anchorPageIndex;
 			hfState.optSnapshot = null;
 			mountVisibleSurfaces();
 			updateObjectControls(null, true);
+			updatePendingChanges();
 		}
 		ui.optStatus.textContent = "";
 		if (panel.open) panel.close();
@@ -6418,6 +6543,14 @@ export function createHeaderFooterController(deps) {
 		if (!panel.open) panel.showModal();
 		if (focusPages && !ui.optPages.disabled) ui.optPages.focus();
 	};
+	const findManagedRuleForObject = (map, pageIdx, objID) => {
+		if (!map) return "";
+		const pageKey = String(pageIdx), oid = String(objID);
+		for (const [rid, byPage] of Object.entries(map)) {
+			if (byPage?.[pageKey]?.includes(oid)) return rid;
+		}
+		return "";
+	};
 	el.viewerPanel.addEventListener("pointerdown", ev => {
 		if (!hfState.active || panel.open || ev.button !== 0 || hfState.submitting || document.body.hasAttribute("data-busy")) return;
 		const rect = el.viewerPanel.getBoundingClientRect();
@@ -6429,6 +6562,47 @@ export function createHeaderFooterController(deps) {
 		ev.stopPropagation();
 		void commit();
 	}, true);
+	const tryOpenFromSurfaceDblClick = (surface, pageIdx, clientX, clientY) => {
+		if (hfState.active || hfState.opening) return false;
+		const state = getState();
+		if (!state.editing || !state.ready || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return false;
+		const pageInfo = pageView.pageInfo?.(pageIdx) || state.doc?.pages?.[pageIdx];
+		if (!pageInfo || !surface) return false;
+		const rect = surface.getBoundingClientRect();
+		if (!(rect.width > 0 && rect.height > 0)) return false;
+		const pt = pagePoint(clientX, clientY, rect, pageInfo, state.rotation || 0);
+		const edgeZone = Math.min(24, pageInfo.height * 0.12);
+		let band = "";
+		if (pt.y <= edgeZone) band = "header";
+		else if (pt.y >= pageInfo.height - edgeZone) band = "footer";
+		if (!band) return false;
+		const xRatio = pt.x / Math.max(1, pageInfo.width);
+		const slot = xRatio < 0.34 ? "left" : xRatio > 0.66 ? "right" : "center";
+		void controller.open("", band, slot, "", pageIdx);
+		return true;
+	};
+	el.viewerPanel.addEventListener("dblclick", event => {
+		const state = getState();
+		if (hfState.active || hfState.opening || !state.editing || !state.ready || document.body.hasAttribute("data-busy") || formDialogOpen() || canvasEditor.input || canvasEditor.crop) return;
+		const raw = event.target === el.viewerPanel ? document.elementFromPoint?.(event.clientX, event.clientY) : event.target;
+		const target = raw instanceof Element ? raw : raw?.parentElement;
+		if (!target || target.closest(".edit-hf-layer, .edit-table-control")) return;
+		const shell = target.closest("[data-page-index]");
+		const surface = target.closest(".page-surface") || shell?._surface || shell?.querySelector(":scope > .page-surface");
+		if (!surface || !shell) return;
+		const pageIdx = Number(shell.dataset.pageIndex);
+		if (!Number.isInteger(pageIdx) || pageIdx < 0) return;
+		const hitItem = canvasEditor.selected && canvasEditor.selected.index === pageIdx && !canvasEditor.selected.items ? canvasEditor.selected : null;
+		if (hitItem) {
+			void controller.tryOpenForObject(hitItem).then(opened => {
+				if (!opened && !hfState.active && !hfState.opening && !canvasEditor.input) {
+					tryOpenFromSurfaceDblClick(surface, pageIdx, event.clientX, event.clientY);
+				}
+			});
+			return;
+		}
+		tryOpenFromSurfaceDblClick(surface, pageIdx, event.clientX, event.clientY);
+	});
 	ui.tokenSelect.addEventListener("change", () => {
 		const token = ui.tokenSelect.value;
 		ui.tokenSelect.value = "";
@@ -6443,6 +6617,7 @@ export function createHeaderFooterController(deps) {
 		syncOptionsDialog();
 		mountVisibleSurfaces();
 		updateObjectControls(null, true);
+		updatePendingChanges();
 	});
 	ui.ruleAdd.addEventListener("click", () => {
 		restoreHiddenArtwork();
@@ -6452,6 +6627,7 @@ export function createHeaderFooterController(deps) {
 		syncOptionsDialog();
 		mountVisibleSurfaces();
 		updateObjectControls(null, true);
+		updatePendingChanges();
 	});
 	ui.lineStyle.addEventListener("change", () => {
 		if (!hfState.draft) return;
@@ -6459,14 +6635,17 @@ export function createHeaderFooterController(deps) {
 		hfBandObj().line.style = ui.lineStyle.value || "none";
 		updateObjectControls(null, true);
 		refreshAllLayers();
+		updatePendingChanges();
 	});
 	ui.rangeMode.addEventListener("change", () => {
 		if (!hfState.draft) return;
 		const nextMode = ui.rangeMode.value || "all";
 		if (nextMode === "custom") captureOptSnapshot();
+		if (nextMode === "current") hfState.anchorPageIndex = getState().pageIndex || 0;
 		hfState.draft.rangeMode = nextMode;
 		syncBarControls();
 		refreshAllLayers();
+		updatePendingChanges();
 		if (nextMode === "custom") openOptionsDialog("layout", true);
 	});
 	ui.layoutAction.addEventListener("click", () => openOptionsDialog());
@@ -6484,9 +6663,9 @@ export function createHeaderFooterController(deps) {
 		}
 		refreshAllLayers();
 		updateObjectControls(null, true);
+		updatePendingChanges();
 	});
 	ui.removeAll.addEventListener("click", () => {
-		hfState.optSnapshot = null;
 		void removeRule("");
 	});
 	for (const btn of ui.optTabs) {
@@ -6515,12 +6694,18 @@ export function createHeaderFooterController(deps) {
 		rule.bates.start = Math.max(1, Math.trunc(Number(ui.batesStart.value) || 1));
 		rule.bates.step = Math.max(1, Math.trunc(Number(ui.batesStep.value) || 1));
 		ui.batesSample.value = hfFormatBates(rule.bates, rule.bates.start);
+		const prevMode = rule.rangeMode;
 		rule.rangeMode = ui.optRangeMode.value || "all";
+		if (src === ui.optRangeMode && rule.rangeMode === "current") hfState.anchorPageIndex = getState().pageIndex || 0;
 		const customRange = rule.rangeMode === "custom";
 		ui.optPages.disabled = !customRange;
 		ui.optPages.placeholder = customRange ? "1-3,5" : rule.rangeMode === "current" ? "当前" : "全部";
-		if (customRange) rule.pages = ui.optPages.value.trim();
-		if (src === ui.optRangeMode && customRange && ev?.type === "change") ui.optPages.focus();
+		if (src === ui.optPages && customRange) {
+			rule.pages = ui.optPages.value.trim();
+		} else if (src === ui.optRangeMode && customRange && prevMode !== "custom") {
+			ui.optPages.value = rule.pages;
+			if (ev?.type === "change") ui.optPages.focus();
+		}
 		rule.overlap = ui.optOverlap.value || "overlay";
 		rule.differentFirst = Boolean(ui.optDiffFirst.checked);
 		rule.differentOddEven = Boolean(ui.optDiffOddEven.checked);
@@ -6556,6 +6741,7 @@ export function createHeaderFooterController(deps) {
 		}
 		refreshAllLayers();
 		syncBarControls();
+		updatePendingChanges();
 	};
 	for (const input of [
 		ui.pageStart, ui.pageStyle, ui.dateFormat, ui.batesPrefix, ui.batesSuffix,
@@ -6586,8 +6772,9 @@ export function createHeaderFooterController(deps) {
 		hfState.optSnapshot = null;
 		panel.close();
 	});
-	return {
+	const controller = {
 		isActive() { return hfState.active; },
+		hasChanges,
 		setDialogStatus(message) { ui.optStatus.textContent = message || ""; },
 		close,
 		commit,
@@ -6629,14 +6816,19 @@ export function createHeaderFooterController(deps) {
 			const docID = fc?.embedded ? fc.id.slice(9) : "";
 			const list = editorFonts(docID ? { font: docID, fontName: fc.name || docID } : null);
 			state.textFonts = list;
-			const selected = fc ? (list.find(f => f === fc || (f.embedded && fc.embedded && f.id === fc.id) || (!f.embedded && !fc.embedded && f.name === fc.name)) || list[0]) : list[0];
+			const selected = fc ? (list.find(f => f === fc || (f.embedded && fc.embedded && f.id === fc.id) || (!f.embedded && !fc.embedded && f.name === fc.name)) || list[0]) : list.find(f => !f.disabled) || list[0];
+			if (!band.fontChoice && selected && !selected.disabled) {
+				band.fontChoice = selected;
+				if (!hfState.footerStyleCustom && hfState.activeBand === "header" && !hfState.draft.footer.fontChoice) {
+					hfState.draft.footer.fontChoice = selected;
+				}
+			}
 			fontPicker.setFonts(list, selected || null, false);
 			sizePicker.setSize(displayPoints((band.sizePt || 9) * HF_PT_TO_MM), reset);
 			el.textColor.classList.remove("mixed-color");
 			el.textColor.dataset.mixed = "";
 			if (reset || document.activeElement !== el.textColor) el.textColor.value = band.color || "#5a626a";
 			syncColorIndicator(el.textColor);
-			el.textColorButton.style.setProperty("--text-color", band.color || "#5a626a");
 			el.shapeGroupTitle.textContent = "样式";
 			el.shapeFillLabel.textContent = "填充";
 			el.shapeStrokeLabel.textContent = "边线";
@@ -6676,6 +6868,7 @@ export function createHeaderFooterController(deps) {
 			}
 			refreshAllLayers();
 			updateObjectControls(null, true);
+			updatePendingChanges();
 			return true;
 		},
 		applyFont(choice) {
@@ -6695,31 +6888,43 @@ export function createHeaderFooterController(deps) {
 			const next = !hfBandObj()[key];
 			return applyStyleUpdate(b => { b[key] = next; });
 		},
-		tryOpenForObject(item) {
-			if (hfState.active || !item || item.items) return false;
+		async tryOpenForObject(item) {
+			if (hfState.active || hfState.opening || !item || item.items) return false;
 			const owner = documentTab();
-			const map = owner ? hfState.managedByTab.get(owner) : null;
-			if (!map) return false;
-			const pageKey = String(item.index), oid = String(item.id);
-			let matchedRuleID = "";
-			for (const [rid, byPage] of Object.entries(map)) {
-				if (byPage?.[pageKey]?.includes(oid)) { matchedRuleID = rid; break; }
-			}
-			if (!matchedRuleID) return false;
+			if (!owner) return false;
 			const { w: pw, h: ph } = hfPageDims(item.index);
 			const cx = (Number(item.x) || 0) + (Number(item.width) || 0) / 2;
 			const cy = (Number(item.y) || 0) + (Number(item.height) || 0) / 2;
+			let map = getManagedCache(owner);
+			if (!map) {
+				const zone = Math.min(48, ph * 0.25);
+				if (cy > zone && cy < ph - zone) return false;
+				hfState.opening = true;
+				try {
+					const res = await callTabWASM(owner, "ofdgoHeaderFooterAction", "list", "");
+					if (!isForegroundDocument(owner)) return false;
+					map = res?.managedObjects && typeof res.managedObjects === "object" ? res.managedObjects : {};
+					setManagedCache(owner, map);
+				} catch {
+					return false;
+				} finally {
+					hfState.opening = false;
+				}
+			}
+			const matchedRuleID = findManagedRuleForObject(map, item.index, item.id);
+			if (!matchedRuleID) return false;
 			const band = cy < ph / 2 ? "header" : "footer";
 			const ratio = cx / pw;
 			const slot = ratio < 0.34 ? "left" : ratio > 0.66 ? "right" : "center";
-			void this.open("", band, slot, matchedRuleID);
+			void this.open("", band, slot, matchedRuleID, item.index);
 			return true;
 		},
-		async open(presetRange = "", focusBand = "header", focusSlot = "center", preferRuleID = "") {
+		async open(presetRange = "", focusBand = "header", focusSlot = "center", preferRuleID = "", targetPageIdx = null) {
 			const owner = documentTab();
 			const state = getState();
-			if (!owner || !owner.state.editing || !owner.state.ready || document.body.hasAttribute("data-busy")) return;
+			if (hfState.opening || !owner || !owner.state.editing || !owner.state.ready || document.body.hasAttribute("data-busy")) return;
 			const seq = ++hfState.loadSeq;
+			hfState.opening = true;
 			canvasEditor.setTool("");
 			canvasEditor.clear?.();
 			hfState.rules = [];
@@ -6730,12 +6935,14 @@ export function createHeaderFooterController(deps) {
 				if (seq !== hfState.loadSeq || !isForegroundDocument(owner)) return;
 				hfState.rules = Array.isArray(res?.rules) ? res.rules : [];
 				hfState.managedObjects = res?.managedObjects && typeof res.managedObjects === "object" ? res.managedObjects : {};
-				hfState.managedByTab.set(owner, hfState.managedObjects);
+				setManagedCache(owner, hfState.managedObjects);
 				if (res?.title) hfState.docTitle = res.title;
 			} catch (err) {
 				if (seq !== hfState.loadSeq || !isForegroundDocument(owner)) return;
 				setStatus(err.message);
 				return;
+			} finally {
+				if (seq === hfState.loadSeq) hfState.opening = false;
 			}
 			const matched = preferRuleID ? hfState.rules.find(r => r.id === preferRuleID) : null;
 			if (presetRange || (!matched && !hfState.rules.length)) {
@@ -6745,31 +6952,20 @@ export function createHeaderFooterController(deps) {
 				hfState.draft = hfNormalizeServerRule(matched || hfState.rules[0]);
 				hfState.footerStyleCustom = true;
 			}
+			let focusPage = Number.isInteger(targetPageIdx) && targetPageIdx >= 0 ? targetPageIdx : (state.pageIndex || 0);
+			hfState.anchorPageIndex = focusPage;
+			const meta = hfBuildRangeMeta(hfState.draft);
+			if (meta.mode === "custom" && meta.pages.length && !meta.posMap.has(focusPage)) {
+				focusPage = meta.pages[0];
+				if (!hfState.layers.has(focusPage)) await pageView.renderPage(focusPage);
+			}
 			hfState.active = true;
 			hfState.activeBand = focusBand === "footer" ? "footer" : "header";
 			hfState.activeSlotKey = focusSlot || "center";
 			hfState.initialSig = hfState.draft?.id ? draftSignature(hfState.draft) : "";
 			mountVisibleSurfaces();
-			locateBand(hfState.activeBand, hfState.activeSlotKey, state.pageIndex || 0);
-		},
-		tryOpenFromSurfaceDblClick(surface, pageIdx, clientX, clientY) {
-			if (hfState.active) return false;
-			const state = getState();
-			if (!state.editing || !state.ready || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return false;
-			const pageInfo = pageView.pageInfo?.(pageIdx) || state.doc?.pages?.[pageIdx];
-			if (!pageInfo || !surface) return false;
-			const rect = surface.getBoundingClientRect();
-			if (!(rect.width > 0 && rect.height > 0)) return false;
-			const yMM = ((clientY - rect.top) / rect.height) * pageInfo.height;
-			const edgeZone = Math.min(24, pageInfo.height * 0.12);
-			let band = "";
-			if (yMM <= edgeZone) band = "header";
-			else if (yMM >= pageInfo.height - edgeZone) band = "footer";
-			if (!band) return false;
-			const xRatio = (clientX - rect.left) / rect.width;
-			const slot = xRatio < 0.34 ? "left" : xRatio > 0.66 ? "right" : "center";
-			void this.open("", band, slot);
-			return true;
+			locateBand(hfState.activeBand, hfState.activeSlotKey, focusPage);
 		},
 	};
+	return controller;
 }

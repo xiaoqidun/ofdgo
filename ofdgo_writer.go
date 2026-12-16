@@ -3185,7 +3185,7 @@ func (x *ofdXML) referenceStart(localName string, attrs ofdAttrs) {
 		x.references = nil
 		return
 	}
-	if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table") {
+	if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") {
 		s.safe = false
 		x.references = nil
 		return

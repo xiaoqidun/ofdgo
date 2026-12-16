@@ -184,9 +184,10 @@ type HeaderFooterResult struct {
 
 // headerFooterMetadata 持久化到内部标引的规则语义，不包含字体资源编号
 type headerFooterMetadata struct {
-	Version     int              `json:"version"`
-	Rule        HeaderFooterRule `json:"rule"`
-	ShrunkPages []string         `json:"shrunkPages,omitempty"`
+	Version      int              `json:"version"`
+	Rule         HeaderFooterRule `json:"rule"`
+	ShrunkPages  []string         `json:"shrunkPages,omitempty"`
+	HeaderCounts map[string]int   `json:"headerCounts,omitempty"`
 }
 
 // headerFooterStoredEntry 表示内存中解析出的单条托管规则及其跨页对象绑定
@@ -280,7 +281,7 @@ func formatChineseNumber(n int, upper bool) string {
 			}
 			d := (v / div) % 10
 			if d == 0 {
-				if sb.Len() > 0 || leading {
+				if sb.Len() > 0 {
 					zero = true
 				}
 				continue
@@ -373,7 +374,7 @@ func formatHeaderFooterDate(format string, now time.Time) string {
 	if format == "" {
 		return now.Format(defaultHeaderFooterDateFormat)
 	}
-	if strings.ContainsAny(format, "YMDHms") && !strings.Contains(format, "2006") {
+	if strings.ContainsAny(format, "YyMDdHms") && !strings.Contains(format, "2006") {
 		replacer := strings.NewReplacer(
 			"YYYY", "2006",
 			"yyyy", "2006",
@@ -485,8 +486,23 @@ func validateHeaderFooterBand(side string, band HeaderFooterBand) error {
 // 入参: rule 规则模型
 // 返回: bool 是否使用贝茨编号
 func headerFooterRuleUsesBates(rule HeaderFooterRule) bool {
+	hasBatesToken := func(tmpl string) bool {
+		for i := 0; i < len(tmpl); {
+			if tmpl[i] == '{' {
+				if end := strings.IndexByte(tmpl[i:], '}'); end > 1 {
+					if strings.EqualFold(strings.TrimSpace(tmpl[i+1:i+end]), "bates") {
+						return true
+					}
+					i += end + 1
+					continue
+				}
+			}
+			i++
+		}
+		return false
+	}
 	checkSlots := func(s HeaderFooterSlots) bool {
-		return strings.Contains(strings.ToLower(s.Left), "{bates}") || strings.Contains(strings.ToLower(s.Center), "{bates}") || strings.Contains(strings.ToLower(s.Right), "{bates}")
+		return hasBatesToken(s.Left) || hasBatesToken(s.Center) || hasBatesToken(s.Right)
 	}
 	checkBand := func(b HeaderFooterBand) bool {
 		if checkSlots(b.Normal) {
@@ -895,7 +911,7 @@ func resolveHeaderFooterBandMetrics(band HeaderFooterBand, phys Box) (edge, ml, 
 		mr = min(defMargin, phys.W*0.12)
 	}
 	if ml+mr >= phys.W-4 {
-		scale := (phys.W - 4) / max(1, ml+mr)
+		scale := max(0.0, phys.W-4) / max(1, ml+mr)
 		ml *= scale
 		mr *= scale
 	}
@@ -926,7 +942,7 @@ func resolveHeaderFooterTargetPages(pagesExpr string, count int, refresh bool) (
 	}
 	var out []int
 	seen := make(map[int]bool)
-	for _, part := range strings.Split(expr, ",") {
+	for _, part := range strings.Split(strings.ReplaceAll(expr, "，", ","), ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -954,6 +970,7 @@ func resolveHeaderFooterTargetPages(pagesExpr string, count int, refresh bool) (
 			}
 		}
 	}
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -978,17 +995,28 @@ func collectOtherHeaderFooterRefs(entries []headerFooterStoredEntry, skipIdx int
 	return otherRefsByPage
 }
 
-// mergeHeaderFooterShrunkPages 将历史已缩容页标识去重并回目标规则的缩容记录中
-// 入参: dst 当前缩容记录, prev 历史缩容记录
+// mergeHeaderFooterShrunkPages 将历史已缩容页标识按O(N)去重合并并过滤已删除页面
+// 入参: dst 当前缩容记录, prev 历史缩容记录, validPages 当前有效页标识集合
 // 返回: []string 合并后的缩容页标识切片
-func mergeHeaderFooterShrunkPages(dst, prev []string) []string {
-	for _, pid := range prev {
-		key := editorResourceID(pid)
-		if key != "" && !slices.Contains(dst, key) {
-			dst = append(dst, key)
+func mergeHeaderFooterShrunkPages(dst, prev []string, validPages map[string]int) []string {
+	seen := make(map[string]bool, len(dst)+len(prev))
+	out := make([]string, 0, len(dst)+len(prev))
+	for _, list := range [][]string{dst, prev} {
+		for _, pid := range list {
+			key := editorResourceID(pid)
+			if key == "" || seen[key] {
+				continue
+			}
+			if len(validPages) > 0 {
+				if _, ok := validPages[key]; !ok {
+					continue
+				}
+			}
+			seen[key] = true
+			out = append(out, key)
 		}
 	}
-	return dst
+	return out
 }
 
 // IsEmpty 判断三栏文本模板是否全部为空

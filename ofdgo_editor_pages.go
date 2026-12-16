@@ -1031,6 +1031,26 @@ func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box, cl
 	if err != nil || len(templates) == 0 {
 		return err
 	}
+	if cache != nil {
+		allCached := true
+		replacements := make(map[string]string, len(templates))
+		for _, ref := range templates {
+			normID := editorResourceID(ref.TemplateID)
+			if normID == "" {
+				normID = ref.TemplateID
+			}
+			key := pageTemplateTransformKey{id: normID, matrix: matrix, newPhys: newPhys, clamp: clamp}
+			cachedID, ok := cache[key]
+			if !ok {
+				allCached = false
+				break
+			}
+			replacements[ref.TemplateID] = cachedID
+		}
+		if allCached {
+			return e.replacePageTemplates(page, replacements)
+		}
+	}
 	if err := e.prepareSourceIDs(); err != nil {
 		return err
 	}

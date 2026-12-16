@@ -373,7 +373,7 @@ func writePipeOverlapped(pipe windows.Handle, data []byte, proc windows.Handle) 
 			if waitErr := waitPipeEvent(pipe, &ov, event, proc); waitErr != nil {
 				return waitErr
 			}
-			err = windows.GetOverlappedResult(pipe, &ov, &n, false)
+			err = windows.GetOverlappedResult(pipe, &ov, &n, true)
 		}
 		if err != nil {
 			return fmt.Errorf("发送特权任务失败: %w", err)
@@ -435,7 +435,7 @@ func readPipeOverlapped(pipe, proc windows.Handle) ([]byte, error) {
 				}
 				return nil, waitErr
 			}
-			err = windows.GetOverlappedResult(pipe, &ov, &n, false)
+			err = windows.GetOverlappedResult(pipe, &ov, &n, true)
 		}
 		if n > 0 {
 			if out.Len()+int(n) > elevateMaxResponseBytes {

@@ -31,22 +31,17 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
-// WASM单线程受限内存环境下收敛后的文档会话各类缓存预算上限，合计32MiB
 const (
+	// WASM单线程受限内存环境下收敛后的文档会话各类缓存预算上限，合计32MiB
 	sessionTextCacheBytes    = 4 << 20
 	sessionSVGFontCacheBytes = 16 << 20
 	sessionPageCacheBytes    = 8 << 20
 	editorObjectCacheBytes   = 4 << 20
-)
-
-// wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，达到或超限时转为UTF-8字节数组零拷贝传输
-const wasmInlineSVGMaxBytes = 16 << 10
-
-// wasmCallbackReleaseGrace 定义取消后等待浏览器异步兜底回调的最大宽限时间
-const wasmCallbackReleaseGrace = 5 * time.Second
-
-// 浏览器JS参数类型常量
-const (
+	// wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，达到或超限时转为UTF-8字节数组零拷贝传输
+	wasmInlineSVGMaxBytes = 16 << 10
+	// wasmCallbackReleaseGrace 定义取消后等待浏览器异步兜底回调的最大宽限时间
+	wasmCallbackReleaseGrace = 5 * time.Second
+	// 浏览器JS参数类型常量
 	platformTypeNumber   = js.TypeNumber
 	platformTypeString   = js.TypeString
 	platformTypeBoolean  = js.TypeBoolean
@@ -1277,6 +1272,9 @@ func (s *wasmEngineSlot) runSerial(baseCtx context.Context, fn func(context.Cont
 	}
 	if baseCtx == nil {
 		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return nil, err
 	}
 	var lifeDone <-chan struct{}
 	if s.lifeCtx != nil {
