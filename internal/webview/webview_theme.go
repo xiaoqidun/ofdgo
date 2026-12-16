@@ -40,7 +40,7 @@ func themeColors(dark bool) guigo.TitleBarColors {
 	return guigo.TitleBarColors{Background: "#e8edee", Foreground: "#263238", InactiveBackground: "#eef1f3", InactiveForeground: "#728087"}
 }
 
-// themeBackgroundColor 返回应用对应外观的原生窗口冷启动预设底色
+// themeBackgroundColor 返回应用对应外观的原生窗口底色
 // 入参: dark 是否使用深色
 // 返回: string CSS十六进制背景色
 func themeBackgroundColor(dark bool) string {
@@ -175,7 +175,7 @@ func (h *host) themeIndex() ([]byte, error) {
 	return bytes.Replace(data, themeScript, inject, 1), nil
 }
 
-// handleSystemThemeChanged 响应操作系统深浅色变化，同步更新宿主标题栏配色并推送事件至前端
+// handleSystemThemeChanged 响应操作系统深浅色变化，同步更新宿主标题栏配色与背景色并推送事件至前端
 // 入参: dark 操作系统当前是否为深色模式
 func (h *host) handleSystemThemeChanged(dark bool) {
 	h.themeMu.Lock()
@@ -190,15 +190,21 @@ func (h *host) handleSystemThemeChanged(dark bool) {
 	}
 	h.configMu.Unlock()
 	if followSystem && dark != prevDark {
+		var window *guigo.Window
+		if h.setTitleBarColorsFn == nil || h.setBackgroundColorFn == nil {
+			h.mu.Lock()
+			window = h.window
+			h.mu.Unlock()
+		}
 		if h.setTitleBarColorsFn != nil {
 			_ = h.setTitleBarColorsFn(themeColors(dark))
-		} else {
-			h.mu.Lock()
-			window := h.window
-			h.mu.Unlock()
-			if window != nil {
-				_ = window.SetTitleBarColors(themeColors(dark))
-			}
+		} else if window != nil {
+			_ = window.SetTitleBarColors(themeColors(dark))
+		}
+		if h.setBackgroundColorFn != nil {
+			_ = h.setBackgroundColorFn(themeBackgroundColor(dark))
+		} else if window != nil {
+			_ = window.SetBackgroundColor(themeBackgroundColor(dark))
 		}
 	}
 	h.themeMu.Unlock()
@@ -225,26 +231,29 @@ func (h *host) setTheme(theme string, dark bool, material string) error {
 	if window == nil {
 		return fmt.Errorf("窗口尚未就绪")
 	}
-	return h.applyThemeLocked(appearance, dark, window.SetWindowMaterial, window.SetTitleBarColors)
+	return h.applyThemeLocked(appearance, dark, window.SetWindowMaterial, window.SetTitleBarColors, window.SetBackgroundColor)
 }
 
 // applyThemeLocked 在themeMu保护下执行窗口跨线程外观更新，仅读写配置时短持configMu
-// 入参: appearance 目标外观配置, dark 目标深色状态, setMaterial 窗口材质更新回调, setColors 标题栏配色更新回调
+// 入参: appearance 目标外观配置, dark 目标深色状态, setMaterial 窗口材质更新回调, setColors 标题栏配色更新回调, setBackground 窗口背景色更新回调
 // 返回: error 更新或持久化错误
-func (h *host) applyThemeLocked(appearance applicationAppearance, dark bool, setMaterial func(guigo.WindowMaterial) error, setColors func(guigo.TitleBarColors) error) (err error) {
+func (h *host) applyThemeLocked(appearance applicationAppearance, dark bool, setMaterial func(guigo.WindowMaterial) error, setColors func(guigo.TitleBarColors) error, setBackground func(string) error) (err error) {
 	h.configMu.Lock()
 	previous := h.config.Appearance
 	previousDark := h.themeDark
 	h.configMu.Unlock()
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, setMaterial(windowMaterial(previous.Material)), setColors(themeColors(previousDark)))
+			err = errors.Join(err, setMaterial(windowMaterial(previous.Material)), setColors(themeColors(previousDark)), setBackground(themeBackgroundColor(previousDark)))
 		}
 	}()
 	if err = setMaterial(windowMaterial(appearance.Material)); err != nil {
 		return err
 	}
 	if err = setColors(themeColors(dark)); err != nil {
+		return err
+	}
+	if err = setBackground(themeBackgroundColor(dark)); err != nil {
 		return err
 	}
 	h.configMu.Lock()

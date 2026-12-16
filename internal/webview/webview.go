@@ -156,16 +156,17 @@ type host struct {
 
 // testHooks 聚合宿主测试注入钩子
 type testHooks struct {
-	now                 func() time.Time
-	emitFn              func(string, any) error
-	waitPrintFn         func(context.Context) error
-	setTitleBarColorsFn func(guigo.TitleBarColors) error
-	setTitleFn          func(string) error
-	setDragRegionsFn    func([]guigo.Rect) error
-	startPrinterFn      func(context.Context, string) (*printer.Server, error)
-	onProcessFailed     func(error)
-	fontReader          func(string) ([]byte, error)
-	fontIndexPath       string
+	now                  func() time.Time
+	emitFn               func(string, any) error
+	waitPrintFn          func(context.Context) error
+	setTitleBarColorsFn  func(guigo.TitleBarColors) error
+	setBackgroundColorFn func(string) error
+	setTitleFn           func(string) error
+	setDragRegionsFn     func([]guigo.Rect) error
+	startPrinterFn       func(context.Context, string) (*printer.Server, error)
+	onProcessFailed      func(error)
+	fontReader           func(string) ([]byte, error)
+	fontIndexPath        string
 }
 
 // parsedVersion 保存已解析的构建版本信息，支持语义版本号与时间戳构建号
