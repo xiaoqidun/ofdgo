@@ -1322,7 +1322,7 @@ func (r *Reader) VerifySignaturesContext(ctx context.Context, opts ...SignatureV
 	if r.ofd == nil || len(r.ofd.DocBody) == 0 {
 		return nil, fmt.Errorf("no docbody found")
 	}
-	if _, err := r.docContext(ctx); err != nil {
+	if _, err := r.docStructureContext(ctx); err != nil {
 		return nil, err
 	}
 	cache := make(map[[2]string][]byte)
