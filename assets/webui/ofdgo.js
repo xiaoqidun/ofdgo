@@ -52,7 +52,7 @@ const invoiceDocuments = new WeakMap();
 const invoiceReferenceStandard = "http://www.ofdspec.org/2016";
 const createPaperSizes = { a4: [210, 297], a3: [297, 420], a5: [148, 210] };
 const sealPosition = Object.fromEntries(["Layer", "Stamp", "Image"].map(name => [name, document.querySelector(`#signPosition${name}`)]));
-const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, objectClipboard: null, textClipboard: null, batchCredentials: null };
+const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, objectClipboard: null, textClipboard: null, batchCredentials: null, exportFormats: [], exportFormatsPromise: null };
 let compatibilitySettings = loadCompatibilitySettings();
 let compatibilitySyncQueue = Promise.resolve();
 const credentialWaiters = [];
@@ -1146,7 +1146,6 @@ function createDocumentState() {
 		pageListPair: -1,
 		thumbnailObserver: null,
 		visibleThumbnails: new Set(),
-		exportFormats: [],
 		exportPages: null,
 		exportBackdrop: false,
 		encryptionChanged: false,
@@ -2535,6 +2534,10 @@ batchElements.Button.addEventListener("click", async () => {
 	const tab = documentTab();
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab)) return;
+	if (!batch.formats.length) {
+		await loadExportFormats(tab).catch(() => {});
+		if (!isForegroundDocument(tab)) return;
+	}
 	documentDialogs.detachOther(batchElements.Panel);
 	updateBatchControls();
 	batchElements.Panel.showModal();
@@ -4536,7 +4539,7 @@ function advanceDocumentSequence(keepSession = false) {
 }
 
 function copyApplicationPreferences(target) {
-	for (const key of ["showPages", "showMeta", "exportFormats"]) target[key] = state[key];
+	for (const key of ["showPages", "showMeta"]) target[key] = state[key];
 	const { fontChoice, ...defaults } = state.textDefaults;
 	target.textDefaults = { ...defaults, ...(target.textDefaults.fontChoice ? {fontChoice: target.textDefaults.fontChoice} : {}) };
 }
@@ -4630,6 +4633,12 @@ async function commitDocumentView() {
 function detachDocumentView() {
 	const tab = documentTab();
 	tableController.cancelDrag();
+	tableController.closeGridPopover();
+	selectPicker.close();
+	fontPicker.close();
+	fontPicker.changing = null;
+	sizePicker.close();
+	sizePicker.changing = null;
 	if (sealPreview) finishSealPosition(true);
 	suspendStampLibrary(tab);
 	if (resourceElements.Panel.open) rememberResourceView();
@@ -4697,12 +4706,6 @@ function detachDocumentView() {
 	resourceManager.sequence++;
 	settings.sequence++;
 	fontBinding.sequence++;
-	tableController.closeGridPopover();
-	selectPicker.close();
-	fontPicker.close();
-	fontPicker.changing = null;
-	sizePicker.close();
-	sizePicker.changing = null;
 	for (const [input, control] of editorInputs) {
 		editorInputs.set(input, { ...control, pending: null, task: null, handled: true });
 	}
@@ -10246,32 +10249,60 @@ async function refreshApplication() {
 	}
 }
 
-async function loadExportFormats(targetTab = null) {
-	const tab = targetTab && !targetTab.closed && targetTab.state.ready && !targetTab.state.wasmExited ? targetTab : documentTab();
-	if (!tab || tab.closed || !tab.state.ready || tab.state.wasmExited) return;
-	const [outputFormats, exportFormats] = await Promise.all([
-		callTabWASM(tab, "ofdgoOutputFormats"),
-		callTabWASM(tab, "ofdgoExportFormats"),
-	]);
-	batch.formats = outputFormats || [];
-	batchElements.Format.replaceChildren(...batch.formats.map(format => new Option(format.label, format.value)));
-	updateBatchControls();
-	const formats = exportFormats || [];
-	for (const entry of workspace.tabs) entry.state.exportFormats = formats;
-	state.exportFormats = formats;
-	const previousFormat = el.exportFormat.value;
-	el.exportFormat.replaceChildren();
-	for (const format of formats) {
-		const option = document.createElement("option");
-		option.value = format.value;
-		option.textContent = format.label;
-		el.exportFormat.append(option);
+function syncExportFormatOptions(preferred = el.exportFormat.value) {
+	const formats = workspace.exportFormats;
+	const current = el.exportFormat.options;
+	const matched = current.length === formats.length && formats.every((format, index) => current[index].value === format.value && current[index].textContent === format.label);
+	if (!matched) {
+		el.exportFormat.replaceChildren(...formats.map(format => new Option(format.label, format.value)));
 	}
 	if (formats.length) {
-		el.exportFormat.value = formats.some((format) => format.value === previousFormat) ? previousFormat : formats[0].value;
+		el.exportFormat.value = formats.some(format => format.value === preferred) ? preferred : formats[0].value;
 	}
-	updateDPIControl();
-	updateControls();
+}
+
+async function loadExportFormats(targetTab = null) {
+	if (workspace.exportFormatsPromise) return workspace.exportFormatsPromise;
+	const pickTab = preferred => preferred && !preferred.closed && preferred.state.ready && !preferred.state.wasmExited
+		? preferred : workspace.tabs.find(entry => !entry.closed && entry.state.ready && !entry.state.wasmExited) || null;
+	const initialTab = pickTab(targetTab);
+	if (!initialTab) return;
+	const task = (async () => {
+		let current = initialTab;
+		let outputFormats;
+		let exportFormats;
+		while (current) {
+			try {
+				[outputFormats, exportFormats] = await Promise.all([
+					callTabWASM(current, "ofdgoOutputFormats"),
+					callTabWASM(current, "ofdgoExportFormats"),
+				]);
+				break;
+			} catch (err) {
+				if (!current.closed && !current.state.wasmExited) throw err;
+				current = pickTab(null);
+				if (!current) throw err;
+			}
+		}
+		batch.formats = outputFormats || [];
+		const previousBatchFormat = batchElements.Format.value;
+		batchElements.Format.replaceChildren(...batch.formats.map(format => new Option(format.label, format.value)));
+		if (batch.formats.length && batch.formats.some(format => format.value === previousBatchFormat)) {
+			batchElements.Format.value = previousBatchFormat;
+		}
+		updateBatchControls();
+		workspace.exportFormats = exportFormats || [];
+		syncExportFormatOptions();
+		documentDialogs?.refreshInitial(el.exportPanel);
+		updateDPIControl();
+		updateControls();
+	})();
+	workspace.exportFormatsPromise = task;
+	try {
+		await task;
+	} finally {
+		if (workspace.exportFormatsPromise === task) workspace.exportFormatsPromise = null;
+	}
 }
 
 async function ensureWASM() {
@@ -10290,6 +10321,9 @@ async function ensureTabEngine(tab) {
 				const sentCompatibility = compatibilitySettings;
 				await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
 				if (!tab.closed) tab.compatibilityPending = !sameCompatibilitySettings(compatibilitySettings, sentCompatibility);
+				if (!tab.closed && (!workspace.exportFormats.length || !batch.formats.length)) {
+					void loadExportFormats(tab).catch(() => {});
+				}
 			}
 		})().finally(() => {
 			tab.promise = null;
@@ -15290,6 +15324,11 @@ async function openExportPanel() {
 	if (flushed && await flushed === false) return;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab) || !state.doc || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
+	if (!workspace.exportFormats.length) {
+		await loadExportFormats(tab).catch(() => {});
+		if (!isForegroundDocument(tab) || !state.doc || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
+	}
+	syncExportFormatOptions();
 	el.exportAll.checked = true;
 	el.exportRange.value = "";
 	if (state.editing && state.pageSelection.size) {
@@ -15308,7 +15347,7 @@ async function updateExportRange() {
 	state.exportPages = null;
 	el.exportRange.disabled = !specified;
 	el.exportRange.removeAttribute("data-invalid");
-	el.exportSubmit.disabled = specified;
+	el.exportSubmit.disabled = specified || !exportFormatInfo(el.exportFormat.value);
 	el.exportRangeStatus.textContent = specified && value ? "正在校验页码" : "";
 	if (!specified || !value) {
 		return;
@@ -15319,7 +15358,7 @@ async function updateExportRange() {
 		const indices = await callWASM("ofdgoParsePageRange", value);
 		if (current()) {
 			state.exportPages = indices;
-			el.exportSubmit.disabled = false;
+			el.exportSubmit.disabled = !exportFormatInfo(el.exportFormat.value);
 			el.exportRangeStatus.textContent = `共${indices.length}页`;
 		}
 	} catch {
@@ -20488,7 +20527,7 @@ function updateControls(options = {}) {
 	el.fitHeightButton.setAttribute("data-pressed", String(hasDoc && state.fitMode === "height"));
 	updateAnnotationButton();
 	el.outputCompression.disabled = !hasDoc || state.exporting;
-	el.exportButton.disabled = !hasDoc || state.exporting || !state.exportFormats.length;
+	el.exportButton.disabled = !hasDoc || state.exporting || !workspace.exportFormats.length;
 	el.printButton.disabled = !hasDoc || !state.ready || state.exporting || document.body.hasAttribute("data-busy");
 }
 
@@ -21121,7 +21160,7 @@ function pageFileName(extension) {
 }
 
 function exportFormatInfo(value) {
-	return state.exportFormats.find((format) => format.value === value) || null;
+	return workspace.exportFormats.find((format) => format.value === value) || null;
 }
 
 function resolveSaveDocumentFormat(file, formats) {
@@ -21145,7 +21184,9 @@ function updateCompressionControl() {
 }
 
 function updateExportControls() {
-	el.exportDPI.disabled = !exportFormatUsesDPI(el.exportFormat.value);
+	const format = exportFormatInfo(el.exportFormat.value);
+	el.exportDPI.disabled = !format || !exportFormatUsesDPI(format.value);
+	if (!el.exportSpecified.checked) el.exportSubmit.disabled = !format;
 }
 
 function updateDPIControl() {

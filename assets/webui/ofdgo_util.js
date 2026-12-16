@@ -381,6 +381,19 @@ export class DocumentDialogs {
 		for (const setup of entry.setup.splice(0)) setup(panel);
 	}
 
+	refreshInitial(panel) {
+		const record = this.records.get(panel);
+		if (!record?.initial || record.application || panel.open || record.owner) return false;
+		const previous = record.initial;
+		const next = this.snapshot(panel);
+		record.initial = next;
+		for (const state of this.tabs.values()) {
+			const entry = state.entries.get(panel);
+			if (entry && entry.snapshot === previous) entry.snapshot = next;
+		}
+		return true;
+	}
+
 	snapshot(panel) {
 		const nodes = [panel, ...panel.querySelectorAll("*")].map(node => ({ node,
 			children: [...node.childNodes], attributes: [...node.attributes].filter(attribute => node !== panel || attribute.name !== "open").map(attribute => [attribute.name, attribute.value]),
