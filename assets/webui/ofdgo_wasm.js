@@ -176,7 +176,7 @@ function prepareRenderFramePayload(rawFrame) {
 	const metaLen = view.getUint32(0, false);
 	if (4 + metaLen > frame.byteLength) throw new Error("响应帧长度越界");
 	const meta = JSON.parse(utf8Decoder.decode(frame.subarray(4, 4 + metaLen)));
-	if (meta && typeof meta === "object" && meta.ok === false) return null;
+	if (meta && typeof meta === "object" && meta.ok === false) return { error: meta };
 	const data = typeof meta?.ok === "boolean" && meta.data && typeof meta.data === "object" ? meta.data : meta;
 	const dataBase = data?.relativeOffsets ? 4 + metaLen : 0;
 	let svgSafe = Boolean(data?.svgSafe || data?.trustedSvg);
@@ -495,7 +495,7 @@ async function handleMessage(engine, { id, name, args }) {
 		postMessage({ id, ok: false, error: "操作已取消", canceled: true, ...memoryMetrics() });
 		return;
 	}
-	const cancellable = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintPDF", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave", "ofdgoSaveSnapshot", "ofdgoImportDocuments", "ofdgoImportImages", "ofdgoExportImages", "ofdgoOpenSource", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoImportPages", "ofdgoProcessFonts"].includes(name);
+	const cancellable = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave", "ofdgoSaveSnapshot", "ofdgoImportDocuments", "ofdgoImportImages", "ofdgoExportImages", "ofdgoOpenSource", "ofdgoExportPage", "ofdgoExportDocument", "ofdgoExportAttachment", "ofdgoExportResource", "ofdgoExportMedia", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSigned", "ofdgoImportPages", "ofdgoProcessFonts"].includes(name);
 	const importing = name === "ofdgoImportPages" || name === "ofdgoImportImages" || name === "ofdgoImportDocuments";
 	const converting = name === "ofdgoOpenSource";
 	const processingFonts = name === "ofdgoProcessFonts";
@@ -627,6 +627,10 @@ async function handleMessage(engine, { id, name, args }) {
 			const rawFrame = extractRenderFrame(payload);
 			if (rawFrame) {
 				const packed = prepareRenderFramePayload(rawFrame);
+				if (packed?.error) {
+					postMessage({ id, ...packed.error, ...memoryMetrics() });
+					return;
+				}
 				if (packed) {
 					const message = { id, ok: true, __frame: packed.frame, __frameMeta: packed.meta, ...memoryMetrics() };
 					if (packed.svgSafe) message.__frameSvgSafe = true;

@@ -162,7 +162,7 @@ export class RichTextSession {
 		this.pendingDistribute = new Map();
 		this.distributeFrame = 0;
 		this.selectionListener = () => {
-			if (this.destroyed || editor.input !== this.editing || this.rendering || this.editing.composing) return;
+			if (this.destroyed || editor.input !== this.editing || this.rendering || this.editing.composing || this.editing.saving) return;
 			const caret = editTextSelection(this.editing.input);
 			if (!caret) return;
 			if (caret.join() !== this.caret.join()) {
@@ -949,6 +949,8 @@ export class CanvasEditor {
 		this.parentItems = new Set();
 		this.tool = "";
 		this.clearSeq = 0;
+		this.postCommitSelection = null;
+		this.postCommitSeq = 0;
 		this.inkQueue = [];
 		this.inkLayers = new Map();
 		this.inkSubmitting = false;
@@ -1557,6 +1559,7 @@ export class CanvasEditor {
 		this.reconcileInkPreview(index, page, surface);
 		this.syncActiveEditShells();
 		if (keepCrop && selection.length === 1 && selection[0].id === crop.item.id
+			&& selection[0].imageBounds && surface.querySelector(".ofd-svg")
 			&& ["x", "y", "width", "height"].every(key => selection[0][key] === crop.item[key])) {
 			this.startCrop(selection[0], crop.pagePreview);
 			this.crop.box = { ...crop.box };
@@ -2468,15 +2471,24 @@ export class CanvasEditor {
 
 	async selectAfterText(target, index, point = null) {
 		const clearSeq = this.clearSeq;
-		if (!await this.commitText() || this.clearSeq !== clearSeq || this.input || !this.enabled || this.options.busy() || this.tool) return;
+		const seq = ++this.postCommitSeq;
+		const post = { target, index };
+		this.postCommitSelection = post;
+		let committed = false;
+		try {
+			committed = await this.commitText();
+		} finally {
+			if (this.postCommitSelection === post) this.postCommitSelection = null;
+		}
+		if (!committed || this.postCommitSeq !== seq || this.clearSeq !== clearSeq || this.input || !this.enabled || this.options.busy() || this.tool) return;
 		if (index !== undefined) this.options.onPage?.(index);
 		if (target) {
 			const item = this.pageItem(target.index, target.id);
 			if (item) {
-				this.select(item);
+				if (this.selected !== item) this.select(item);
 				if (item.type === "TableObject" && point) this.options.onTableSelectPoint?.(item, point);
 			}
-		} else if (index !== undefined) this.select(null);
+		} else if (index !== undefined && this.selected) this.select(null);
 		this.focus();
 	}
 
@@ -4464,6 +4476,7 @@ export class CanvasEditor {
 				for (const member of editing.hiddenMembers || []) keepHidden(member);
 				editing.input.contentEditable = "true";
 				editing.input.focus({ preventScroll: true });
+				this.options.onTextChange();
 			}
 			return Boolean(saved);
 		})().finally(() => {
@@ -4473,7 +4486,7 @@ export class CanvasEditor {
 		return promise;
 	}
 
-	closeText() {
+	closeText(silent = false) {
 		const editing = this.input;
 		this.setTextError(null);
 		this.input = null;
@@ -4507,21 +4520,23 @@ export class CanvasEditor {
 			}
 			for (const face of editing.faces?.values() || []) document.fonts.delete(face);
 			document.fonts.delete(editing.face);
-			if (editing.item.paragraphIDs && editing.item.sourceItem) {
-				const sourceItem = editing.item.sourceItem;
-				const alive = sourceItem.node && this.nodes.get(sourceItem.node) === sourceItem
-					|| this.pageItem(sourceItem.index, sourceItem.id) === sourceItem;
-				if (alive) {
-					if (this.selected === editing.item) this.select(sourceItem);
-					else this.place(sourceItem);
-				} else if (this.selected === editing.item) {
-					this.select(null);
-				}
-			} else if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
-			if (editing.item.draft && this.selected === editing.item) this.select(null);
+			if (!silent) {
+				if (editing.item.paragraphIDs && editing.item.sourceItem) {
+					const sourceItem = editing.item.sourceItem;
+					const alive = sourceItem.node && this.nodes.get(sourceItem.node) === sourceItem
+						|| this.pageItem(sourceItem.index, sourceItem.id) === sourceItem;
+					if (alive) {
+						if (this.selected === editing.item) this.select(sourceItem);
+						else this.place(sourceItem);
+					} else if (this.selected === editing.item) {
+						this.select(null);
+					}
+				} else if (editing.item.selectionIDs && this.selected === editing.item) this.setSelection(editing.item.items);
+				if (editing.item.draft && this.selected === editing.item) this.select(null);
+			}
 			this.syncItemDOM(editing.item);
 			this.syncActiveEditShells();
-			this.options.onTextChange();
+			if (!silent) this.options.onTextChange();
 		}
 	}
 

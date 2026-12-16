@@ -4147,7 +4147,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 		}
 		if ownedWorker.fontScan != nil {
 			if err := e.acquireStateRLock(ctx); err == nil {
-				if !e.closedFlag.Load() && e.currentSession == sess && fontScanMu.TryLock() {
+				if !e.closedFlag.Load() && e.currentSession == sess {
 					sess.fontScanStateMu.Lock()
 					valid := sess.fontsRead && sess.fontScanGen == scanGen
 					sess.fontScanStateMu.Unlock()
@@ -4164,7 +4164,6 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 							sess.fontScanStateMu.Unlock()
 						}
 					}
-					fontScanMu.Unlock()
 				}
 				e.stateMu.RUnlock()
 			}

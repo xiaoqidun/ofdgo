@@ -1,4 +1,4 @@
-import { orientedCursor, pagePoint, PX_PER_MM, SVG_NAMESPACE } from "./ofdgo_edit.js";
+import { canEditObject, orientedCursor, pagePoint, PX_PER_MM, SVG_NAMESPACE } from "./ofdgo_edit.js";
 
 const CELL_BLOCK_TAGS = new Set([
 	"ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DIV", "DL", "DT", "FIELDSET",
@@ -131,7 +131,7 @@ function samePreviewBorder(a, b) {
 export function createTableController(deps) {
 	const {
 		el, getState, getCanvasEditor, getDocumentTab, isForegroundDocument,
-		changeDocument, waitLightEdit, commitPendingEdit, hasPendingCanvasEdit,
+		changeDocument, waitLightEdit, runLightTask, commitPendingEdit, hasPendingCanvasEdit,
 		pageCan, visiblePageBounds, updateObjectControls,
 		syncColorIndicator, displayPoints, pointsMillimeters, inputMillimeters,
 		requestLocalFontsBeforeOpen, resolveTableInsertFont, loadCellRichFonts,
@@ -1111,61 +1111,58 @@ export function createTableController(deps) {
 		const cell = coord ? cellAt(latest, coord.row, coord.col) : null;
 		if (!cell) return false;
 		setCellSelection(latest, { startRow: cell.row, startCol: cell.col, endRow: cell.row + cell.rowSpan - 1, endCol: cell.col + cell.colSpan - 1 }, "cells", { row: cell.row, col: cell.col }, { row: cell.row, col: cell.col });
-		tab.editTask = true;
-		setBusy(true, "", 0, "", tab);
-		try {
-			const model = structuredClone(cell.richText);
-			const loaded = await loadCellRichFonts(latest, model, tab);
-			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || canvas.input) return false;
-			const current = canvas.pageItem(itemIndex, itemID);
-			if (!current?.table || !current.surface?.isConnected) return false;
-			const freshCell = cellAt(current, cell.row, cell.col);
-			if (!freshCell) return false;
-			const valign = freshCell.valign || current.table.style.valign || "middle";
-			const frameMatrix = mulMatrix(current.table.matrix, [1, 0, 0, 1, freshCell.contentX, freshCell.contentY]);
-			const frame = { width: freshCell.contentWidth, height: freshCell.contentHeight, matrix: frameMatrix };
-			const cellItem = {
-				...current,
-				type: "TextObject",
-				text: freshCell.text,
-				richText: model,
-				font: freshCell.font,
-				fontName: freshCell.fontName,
-				size: freshCell.size,
-				color: freshCell.color,
-				bold: freshCell.bold,
-				italic: freshCell.italic,
-				underline: freshCell.underline,
-				strikeout: freshCell.strikeout,
-				shadow: freshCell.shadow,
-				background: freshCell.textBg || "",
-				align: freshCell.align || "left",
-				wrap: true,
-				paragraphHeight: freshCell.lineHeight || 0,
-				letterSpacing: freshCell.letterSpacing || 0,
-				x: current.x + freshCell.x,
-				y: current.y + freshCell.y,
-				width: freshCell.contentWidth,
-				height: freshCell.contentHeight,
-				textFrame: frame,
-				tableCell: {
-					item: current,
-					row: freshCell.row,
-					col: freshCell.col,
-					background: freshCell.background || "#ffffff",
-					valign,
-				},
-				capabilities: { ...current.capabilities, textContent: true, reflow: true, layoutKnown: true, replaceFont: true, paint: true },
-			};
-			canvas.editText(cellItem, loaded.firstFace, null, { model, faces: loaded.faces, resources: loaded.resources, frame, reflow: false });
-			return true;
-		} catch (err) {
-			if (isForegroundDocument(tab) && openSeq === state.openSeq) showError(err, false);
-			return false;
-		} finally {
-			tab.editTask = false;
-			setBusy(false, "", 0, "", tab);
-		}
+		return Boolean(await runLightTask(tab, openSeq, async () => {
+			try {
+				const model = structuredClone(cell.richText);
+				const loaded = await loadCellRichFonts(latest, model, tab);
+				if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !state.editing || canvas.input) return false;
+				const current = canvas.pageItem(itemIndex, itemID);
+				if (!current?.table || !current.surface?.isConnected) return false;
+				const freshCell = cellAt(current, cell.row, cell.col);
+				if (!freshCell) return false;
+				const valign = freshCell.valign || current.table.style.valign || "middle";
+				const frameMatrix = mulMatrix(current.table.matrix, [1, 0, 0, 1, freshCell.contentX, freshCell.contentY]);
+				const frame = { width: freshCell.contentWidth, height: freshCell.contentHeight, matrix: frameMatrix };
+				const cellItem = {
+					...current,
+					type: "TextObject",
+					text: freshCell.text,
+					richText: model,
+					font: freshCell.font,
+					fontName: freshCell.fontName,
+					size: freshCell.size,
+					color: freshCell.color,
+					bold: freshCell.bold,
+					italic: freshCell.italic,
+					underline: freshCell.underline,
+					strikeout: freshCell.strikeout,
+					shadow: freshCell.shadow,
+					background: freshCell.textBg || "",
+					align: freshCell.align || "left",
+					wrap: true,
+					paragraphHeight: freshCell.lineHeight || 0,
+					letterSpacing: freshCell.letterSpacing || 0,
+					x: current.x + freshCell.x,
+					y: current.y + freshCell.y,
+					width: freshCell.contentWidth,
+					height: freshCell.contentHeight,
+					textFrame: frame,
+					tableCell: {
+						item: current,
+						row: freshCell.row,
+						col: freshCell.col,
+						background: freshCell.background || "#ffffff",
+						valign,
+					},
+					capabilities: { ...current.capabilities, textContent: true, reflow: true, layoutKnown: true, replaceFont: true, paint: true },
+				};
+				canvas.editText(cellItem, loaded.firstFace, null, { model, faces: loaded.faces, resources: loaded.resources, frame, reflow: false });
+				return true;
+			} catch (err) {
+				if (isForegroundDocument(tab) && openSeq === state.openSeq) showError(err, false);
+				return false;
+			}
+		}));
 	}
 
 	async function handleTextTab(editing, shift) {
@@ -1539,7 +1536,7 @@ export function createTableController(deps) {
 		}
 		syncOverlay(item);
 		const state = getState();
-		const disabled = !state.ready || state.exporting || document.body.hasAttribute("data-busy");
+		const disabled = !state.ready || state.exporting || document.body.hasAttribute("data-busy") || !canEditObject(item, "table");
 		const cells = selectedCells(item);
 		const range = currentRange(item);
 		const canMerge = st.mode === "cells" && cells.length > 1;

@@ -2192,7 +2192,7 @@ export function createPageView(context) {
 		},
 
 		releaseFlowShell(shell, index) {
-			if (shell.contains(document.activeElement) || context.canvasEditor.drag?.item?.index === index || context.canvasEditor.drag?.page?.index === index) return false;
+			if (shell.contains(document.activeElement) || context.canvasEditor.drag?.item?.index === index || context.canvasEditor.drag?.page?.index === index || context.canvasEditor.input?.item?.index === index) return false;
 			pageView.unmountPage(index);
 			if (context.state.selectedPages.has(index)) return false;
 			context.state.pageObserver?.unobserve(shell);
@@ -4088,10 +4088,14 @@ export function createPageView(context) {
 				? surface.querySelector(":scope > .ofd-svg") : null;
 			if (existingSvg && shell.classList.contains("rendered")) {
 				if (options.upgrade && !options.patch && surface.classList.contains("cropping")) {
-					existingSvg.replaceWith(svg);
+					if (context.canvasEditor?.crop?.item?.index === index) {
+						context.canvasEditor.crop.original = svg;
+					} else {
+						existingSvg.replaceWith(svg);
+						context.canvasEditor?.rebindArtwork?.(index, surface);
+					}
 					surface._page = page;
 					clearFlowPageError(shell, index);
-					context.canvasEditor?.rebindArtwork?.(index, surface);
 					return;
 				}
 				const editing = context.canvasEditor.input;
@@ -5637,7 +5641,7 @@ export function createPageView(context) {
 			if (context.state.pageDragIndex === index || button.contains(document.activeElement)) return false;
 			getRuntimeState(context.state).thumbPresentQueue.delete(index);
 			const thumb = thumbPaper(button);
-			if (thumb?.dataset.renderKey) pageView.detachThumbnailSVG(thumb, index);
+			if (thumb?.dataset.renderKey || thumbSVGNode(thumb)) pageView.detachThumbnailSVG(thumb, index);
 			context.state.thumbnailObserver?.unobserve(button);
 			context.state.visibleThumbnails.delete(index);
 			return true;
@@ -5647,8 +5651,8 @@ export function createPageView(context) {
 			if (!container) return;
 			const state = context.state;
 			const renderKey = container.dataset.renderKey;
-			const svg = renderKey ? thumbSVGNode(container) : null;
-			if (svg && pageView.thumbnailsVisible() && (state.pageCache.has(index) || state.thumbCache.has(index))) {
+			const svg = thumbSVGNode(container);
+			if (renderKey && svg && pageView.thumbnailsVisible() && (state.pageCache.has(index) || state.thumbCache.has(index))) {
 				const detached = getDetachedThumbs(state);
 				deleteDetachedThumb(detached, index);
 				const page = container._page || null;
@@ -6285,7 +6289,7 @@ export function createPageView(context) {
 							context.state.visibleThumbnails.delete(index);
 							getRuntimeState(context.state).thumbPresentQueue.delete(index);
 							const thumb = thumbPaper(entry.target);
-							if (thumb?.dataset.renderKey) {
+							if (thumb?.dataset.renderKey || thumbSVGNode(thumb)) {
 								pageView.detachThumbnailSVG(thumb, index);
 								pageView.setThumbnailContent(thumb, "", index, openSeq);
 							}
@@ -7228,6 +7232,7 @@ export function createPageView(context) {
 
 		stashVisiblePagesForTabSwitch(targetState = context.state) {
 			if (!targetState || targetState.editing || !targetState.pageWindow?.nodes.size) return;
+			const rt = getRuntimeState(targetState);
 			const keepIndices = new Set();
 			const start = pageView.pageGroupStart(targetState.pageIndex);
 			const layout = targetState.pageLayout || 1;
@@ -7237,6 +7242,10 @@ export function createPageView(context) {
 			}
 			const nextDetached = new Map();
 			for (const index of keepIndices) {
+				if (rt.svgMountTasks.has(index)) {
+					cancelChunkedSVGMount(targetState, index);
+					continue;
+				}
 				const shell = targetState.pageWindow.nodes.get(index);
 				if (!shell?.classList.contains("rendered")) continue;
 				const cachedPage = targetState.pageCache.get(index);

@@ -80,6 +80,7 @@ export class FontPicker {
 			if (this.open && !this.input.disabled && document.activeElement !== this.input) this.input.focus({ preventScroll: true });
 		});
 		window.addEventListener("resize", () => this.close());
+		window.addEventListener("blur", () => this.close());
 	}
 
 	setFonts(fonts, selected, preserve = false) {
@@ -109,7 +110,8 @@ export class FontPicker {
 			this.options.clear();
 			this.names.clear();
 			for (const group of groups) {
-				const font = fonts[group[0]], name = (font.menuFamily || font.fullName || font.name).normalize("NFKC").toLocaleLowerCase();
+				const idx = group.find(i => !fonts[i].bold && !fonts[i].italic && !fonts[i].disabled) ?? group[0];
+				const font = fonts[idx], name = (font.menuFamily || font.fullName || font.name).normalize("NFKC").toLocaleLowerCase();
 				this.names.set(name, (this.names.get(name) || 0) + 1);
 			}
 			if (this.open) {
@@ -142,7 +144,7 @@ export class FontPicker {
 
 	sourceLabel(font) {
 		const name = (font.menuFamily || font.fullName || font.name).normalize("NFKC").toLocaleLowerCase();
-		if (this.names.get(name) < 2) return "";
+		if ((this.names.get(name) || 0) < 2) return "";
 		return font.embedded ? "内嵌" : font.file || ["stored", "upload"].includes(font.source) ? "上传" : "系统";
 	}
 
@@ -265,11 +267,12 @@ export class FontPicker {
 		if (!this.open) this.list.showPopover();
 		if (queryChanged) this.list.scrollTop = 0;
 		this.open = true;
-		this.renderVirtualWindow(true);
 		this.position();
 		if (!this.open) return;
 		const selected = this.matches.findIndex(({ font, group }) => !font.disabled && group.includes(Number(this.value)));
-		this.activate(selected < 0 ? this.matches.findIndex(({ font }) => !font.disabled) : selected);
+		const target = selected < 0 ? this.matches.findIndex(({ font }) => !font.disabled) : selected;
+		this.renderVirtualWindow(true);
+		this.activate(target);
 		if (load) this.onOpen?.();
 	}
 
@@ -298,12 +301,26 @@ export class FontPicker {
 
 	choose(index) {
 		if (!this.fonts[index] || this.fonts[index].disabled) return;
-		const changed = this.value !== String(index);
-		this.value = String(index);
+		const prevValue = this.value;
+		const nextValue = String(index);
+		const changed = prevValue !== nextValue;
+		this.value = nextValue;
 		this.close();
 		if (changed) {
-			const task = this.changing = Promise.resolve(this.onChange());
-			return task.finally(() => { if (this.changing === task) this.changing = null; });
+			const rollback = () => {
+				if (this.value === nextValue) {
+					this.value = prevValue;
+					this.restore();
+				}
+			};
+			const task = this.changing = Promise.resolve(this.onChange()).then(ok => {
+				if (ok === false) rollback();
+				return ok;
+			}, () => {
+				rollback();
+				return false;
+			}).finally(() => { if (this.changing === task) this.changing = null; });
+			return task;
 		}
 	}
 
@@ -338,7 +355,7 @@ export class FontPicker {
 
 	keyDown(event) {
 		if (event.isComposing || event.key === "Tab" && (event.ctrlKey || event.metaKey || event.altKey)) return;
-		if (!["Escape", "Enter", "ArrowDown", "ArrowUp", "Tab"].includes(event.key)) return;
+		if (!["Escape", "Enter", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Tab"].includes(event.key)) return;
 		event.stopPropagation();
 		if (event.key === "Escape") {
 			event.preventDefault();
@@ -347,13 +364,28 @@ export class FontPicker {
 			event.preventDefault();
 			if (this.open && this.active >= 0) this.choose(this.matches[this.active].index);
 			else { this.commitExact(); this.close(); }
-		} else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+		} else if (["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(event.key)) {
 			event.preventDefault();
 			if (!this.open) { this.show(); return; }
-			const direction = event.key === "ArrowDown" ? 1 : -1;
-			for (let i = this.active + direction; i >= 0 && i < this.matches.length; i += direction) {
-				if (!this.matches[i].font.disabled) { this.activate(i); break; }
+			const direction = event.key === "ArrowDown" || event.key === "PageDown" ? 1 : -1;
+			const step = event.key.startsWith("Page") ? Math.max(1, Math.floor((this.list.clientHeight || 288) / (this.virtualItemHeight || FONT_PICKER_DEFAULT_HEIGHT)) - 1) : 1;
+			let next = -1;
+			if (step > 1) {
+				const start = Math.max(0, Math.min(this.matches.length - 1, (this.active < 0 ? 0 : this.active) + direction * step));
+				for (let i = start; i >= 0 && i < this.matches.length; i += direction) {
+					if (!this.matches[i].font.disabled) { next = i; break; }
+				}
+				if (next < 0) {
+					for (let i = start - direction; i >= 0 && i < this.matches.length; i -= direction) {
+						if (!this.matches[i].font.disabled) { next = i; break; }
+					}
+				}
+			} else {
+				for (let i = this.active + direction; i >= 0 && i < this.matches.length; i += direction) {
+					if (!this.matches[i].font.disabled) { next = i; break; }
+				}
 			}
+			if (next >= 0) this.activate(next);
 		} else if (event.key === "Tab") { this.commitExact(); this.close(); }
 	}
 }
@@ -444,6 +476,7 @@ export class SizePicker {
 			if (this.open && !this.input.disabled && document.activeElement !== this.input) this.input.focus({ preventScroll: true });
 		});
 		window.addEventListener("resize", () => this.close());
+		window.addEventListener("blur", () => this.close());
 	}
 
 	setDisabled(disabled) {
@@ -591,10 +624,6 @@ export class SizePicker {
 	}
 
 	close() {
-		if (this.virtualFrame) {
-			cancelAnimationFrame(this.virtualFrame);
-			this.virtualFrame = 0;
-		}
 		this.listPointer?.reset();
 		if (this.open) { this.open = false; this.list.hidePopover(); }
 		this.restore();
@@ -1009,6 +1038,7 @@ export class FontManager {
 		let dirtyCount = 0;
 		let cursor = 0;
 		const workerCount = Math.min(concurrency, pending.length);
+		this.loadingFaces = true;
 		try {
 			await Promise.all(Array.from({ length: workerCount }, async () => {
 				while (current()) {
@@ -1073,6 +1103,7 @@ export class FontManager {
 				}
 			}));
 		} finally {
+			this.loadingFaces = false;
 			if (dirtyCount > 0) this.invalidateLocalEntries();
 			if (newMeta.length) this.saveFaceMetaEntries(newMeta);
 		}

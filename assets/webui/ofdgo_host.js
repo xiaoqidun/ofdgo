@@ -1647,7 +1647,7 @@ class NativeHost {
 						if (!entry || typeof entry.offset !== "number" || typeof entry.length !== "number") continue;
 						const start = dataBase + entry.offset;
 						if (entry.length > 0 && start >= dataBase && start + entry.length <= buf.byteLength) {
-							entry.data = new Uint8Array(buf, start, entry.length);
+							entry.data = new Uint8Array(buf.slice(start, start + entry.length));
 						} else {
 							entry.data = new Uint8Array(0);
 						}

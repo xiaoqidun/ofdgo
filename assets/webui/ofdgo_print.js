@@ -968,6 +968,10 @@ export class PrintDialog {
 		try {
 			file = this.savePicker ? await this.savePicker({suggestedName:name, types:[{description:spec.description, accept:{[spec.mime]:[spec.ext]}}]}) : null;
 			if (!this.current(sequence)) return;
+			if (file && this.detachOverwrittenSources) {
+				await this.detachOverwrittenSources(file);
+				if (!this.current(sequence)) return;
+			}
 			const result = await context.call("ofdgoPrintPDF", format, file);
 			if (this.current(sequence)) {
 				if (result.blob) await this.download(result.blob, result.mime, name);

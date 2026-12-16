@@ -323,7 +323,7 @@ func (e *businessEngine) printHTML(args []platformValue) (any, error) {
 		defer operation.cancel()
 		ctx = operation
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[0]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{ctx: ctx, write: args[0]}, 1<<20)
 	if err := e.printDocument.WriteHTML(ctx, writer, title); err != nil {
 		return nil, err
 	}
@@ -360,7 +360,7 @@ func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 		defer operation.cancel()
 		ctx = operation
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[0]}, 1<<20)
+	writer := bufio.NewWriterSize(exportWriter{ctx: ctx, write: args[0]}, 1<<20)
 	var err error
 	var mime string
 	switch format {
