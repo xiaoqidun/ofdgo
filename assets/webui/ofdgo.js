@@ -4849,6 +4849,7 @@ function attachDocumentTab(tab) {
 	if (state.annotationCreate) state.annotationCreate.openSeq = state.openSeq;
 	el.attachmentDialog.attachmentEdit = tab.attachmentEdit ? {...tab.attachmentEdit, openSeq: state.openSeq} : null;
 	tableController.syncTabOpenSeq(tab);
+	assistantFeature?.switchSession(tab.id);
 	el.pageFrame.style.visibility = "";
 	clearSearchHighlights();
 	clearRegionHighlights();
@@ -5048,6 +5049,7 @@ async function mountDocumentTab(tab) {
 async function releaseDocumentTab(tab) {
 	if (tab.closed || tab.releasing) return;
 	tab.releasing = true;
+	assistantFeature?.dropSession(tab.id);
 	releaseCreateImages(tab);
 	const clipboard = workspace.objectClipboard;
 	if (clipboard?.tab === tab) {
@@ -8053,7 +8055,7 @@ async function loadEditorFonts(requestPermission = true, tab = documentTab(), wa
 		})();
 		tasks.push(target.fontCatalogLoading);
 	}
-	if (!target.fontFacesLoading && (fontManager.userFonts.some(font => font.enabled && !font.faces) || fontManager.catalog.some(font => font.blob && !font.menuFamily && !font.metadataFailed))) {
+	if (target.ready && !target.fontFacesLoading && (fontManager.userFonts.some(font => font.enabled && !font.faces) || fontManager.catalog.some(font => font.blob && !font.menuFamily && !font.metadataFailed))) {
 		const wasmSeq = target.wasmSeq;
 		const current = () => !tab.closed && !target.wasmExited && target.wasmSeq === wasmSeq;
 		target.fontFacesLoading = (async () => {
@@ -8968,7 +8970,7 @@ const LIGHT_EDIT_OPERATIONS = new Set([
 	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoReplaceTextMatch", "ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop",
 	"ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine", "ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle",
 	"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects",
-	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
+	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
 	"ofdgoAppendFlowContent", "ofdgoWriteAnnotation", "ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoReplaceText", "ofdgoRedactSearch", "ofdgoChangePage", "ofdgoBatchPages",
 	"ofdgoUndo", "ofdgoRedo",
 ]);
@@ -22123,6 +22125,7 @@ function mountAssistantFeature() {
 	return createAssistantFeature({
 		pageView, canvasEditor, editButton: el.editButton, mmToPx: MM_TO_PX,
 		getState: () => state, getTab: documentTab, initFont: initializeTextFont, updateFonts: updateTextFonts, readFont: readTextFont,
+		editorFonts: () => editorFonts(null), loadFonts: req => loadEditorFonts(Boolean(req), documentTab(), true),
 		ensureEngine: ensureTabEngine, callTab: callTabWASM,
 		callWASM: (n, ...a) => callTabWASM(documentTab(), n, ...a, wasmCallOptions({ silent: true })),
 		changeDocument: (n, ...a) => changeDocument(n, null, ...a),

@@ -88,12 +88,19 @@ type TextFormatPatch struct {
 	Background *string  `json:"background,omitempty"`
 }
 
+// richLayoutLine 保存富文本单行逻辑字符结束偏移与排版后行底纵坐标
+type richLayoutLine struct {
+	end    int
+	bottom float64
+}
+
 // richLayout 保存局部标准对象、含墨迹的边界及各片段的字体锚点序号
 type richLayout struct {
 	width   float64
 	objects []GraphicObject
 	bounds  Box
 	anchors []int
+	lines   []richLayoutLine
 }
 
 // richMetrics 保存片段字体、共用基线度量和实际需要的合成样式
@@ -1086,6 +1093,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			if !finite(y) {
 				return richLayout{}, fmt.Errorf("rich text layout overflow")
 			}
+			result.lines = append(result.lines, richLayoutLine{end: to, bottom: y})
 		}
 		if end == len(chars) {
 			break

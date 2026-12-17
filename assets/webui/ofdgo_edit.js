@@ -399,6 +399,7 @@ export class RichTextSession {
 		const paraLayout = { ...layout, ...this.model.paragraphs?.[lineIdx] };
 		const align = paraLayout.align || layout.align || "left";
 		if (align === "distributed" && !SUPPORTS_INTER_CHARACTER) return false;
+		if (!this.editing.item.tableCell && this.renderedLines.length === 1 && paraLayout.lineHeight > 0) return false;
 		const entry = this.renderedLines[lineIdx];
 		const paragraph = entry?.node;
 		const input = this.editing.input;
@@ -553,7 +554,9 @@ export class RichTextSession {
 		this.rendering = true;
 		const input = this.editing.input, layout = this.model.layout, lines = [[]], distributed = [];
 		const autoWidth = this.model.autoWidth && !layout.wrap;
-		Object.assign(input.style, { whiteSpace: layout.wrap ? "pre-wrap" : "pre",
+		const isCell = Boolean(this.editing.item.tableCell);
+		input.classList.toggle("edit-text-rich", !isCell);
+		Object.assign(input.style, { display: isCell ? "flex" : "flow-root", whiteSpace: layout.wrap ? "pre-wrap" : "pre",
 			lineHeight: layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal",
 			textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`, letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px` });
 		for (const run of this.model.runs) {
@@ -583,7 +586,7 @@ export class RichTextSession {
 				paragraph = document.createElement("div");
 				for (const {text, format} of parts) {
 					const span = document.createElement("span"), face = this.faces.get(format.font) || this.editing.face;
-					Object.assign(span.style, { fontFamily: `"${face.family}"`, fontSize: `${format.size * PX_PER_MM}px`, color: format.color,
+					Object.assign(span.style, { fontFamily: `"${face.family}"`, fontSize: `${format.size * PX_PER_MM}px`, lineHeight: "normal", color: format.color,
 						fontWeight: format.bold ? "700" : face.weight || "400", fontStyle: format.italic ? "italic" : face.style || "normal",
 						textDecoration: [format.underline && "underline", format.strikeout && "line-through"].filter(Boolean).join(" ") || "none",
 						textShadow: format.shadow ? "0.06em 0.06em 0 #808080" : "none", backgroundColor: format.background || "transparent" });
@@ -596,15 +599,50 @@ export class RichTextSession {
 				}
 				Object.assign(paragraph.style, { minWidth: layout.wrap ? "" : "max-content", textAlign: distribute ? "left" : align === "distributed" ? "justify" : align,
 					marginLeft: `${(layout.leftIndent || 0) * PX_PER_MM}px`, marginRight: `${(layout.rightIndent || 0) * PX_PER_MM}px`,
-					lineHeight: layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal", letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`, textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`,
+					letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`, textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`,
 					textAlignLast: !distribute && align === "distributed" ? "justify" : "auto", textJustify: align === "distributed" ? "inter-character" : "auto" });
 			}
+			paragraph.style.lineHeight = layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal";
+			const maxPartSize = parts.reduce((m, p) => Math.max(m, p.format?.size || 0), 0) || this.typing.size || 0;
+			const trim = !isCell && layout.lineHeight > 0 && maxPartSize > 0
+				? Math.max(0, (layout.lineHeight - maxPartSize * 1.36) * PX_PER_MM / 2)
+				: 0;
+			paragraph.style.marginTop = index === 0 && trim > 0 ? `${-trim}px` : "";
+			paragraph.style.marginBottom = index === lines.length - 1 && trim > 0 ? `${-trim}px` : "";
 			if (distribute && (autoWidth || previous[index]?.node !== paragraph)) distributed.push({ paragraph, key: baseKey });
 			if (input.childNodes[index] !== paragraph) input.insertBefore(paragraph, input.childNodes[index] || null);
 			return { key, node: paragraph };
 		});
 		while (input.childNodes.length > lines.length) input.lastChild.remove();
 		if (autoWidth && !this.initialAutoWidth) this.editor.fitTextInput();
+		if (!isCell && lines.length === 1 && input.isConnected) {
+			const p0 = this.renderedLines[0]?.node;
+			const p0Layout = { ...this.model.layout, ...this.model.paragraphs?.[0] };
+			if (p0 && p0Layout.lineHeight > 0) {
+				const range = document.createRange();
+				range.selectNodeContents(p0);
+				const rects = [...range.getClientRects()].filter(b => b.width > 0 && b.height > 0);
+				let singleLine = true;
+				if (rects.length > 1) {
+					let lineTop = rects[0].top, lineBottom = rects[0].bottom;
+					for (let i = 1; i < rects.length; i++) {
+						const b = rects[i];
+						if (b.top >= lineBottom - 1 || b.bottom <= lineTop + 1) {
+							singleLine = false;
+							break;
+						}
+						lineTop = Math.min(lineTop, b.top);
+						lineBottom = Math.max(lineBottom, b.bottom);
+					}
+				}
+				if (singleLine) {
+					p0.style.lineHeight = "normal";
+					p0.style.marginTop = "";
+					p0.style.marginBottom = "";
+					input.style.lineHeight = "normal";
+				}
+			}
+		}
 		if (distributed.length) {
 			const width = autoWidth ? input.offsetWidth : cachedInputWidth;
 			for (const entry of distributed) {

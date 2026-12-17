@@ -4905,6 +4905,12 @@ button.outline-link:hover {
 	touch-action: auto;
 }
 
+.edit-text.edit-text-rich {
+	overflow: clip;
+	overflow-clip-margin: calc(2.2px / var(--edit-text-scale));
+	outline-offset: calc(3.5px / var(--edit-text-scale));
+}
+
 .edit-text div,
 .edit-text p {
 	margin: 0;

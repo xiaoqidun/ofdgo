@@ -76,6 +76,48 @@ func newTableBorderNoneMap() map[string]any {
 	return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
 }
 
+// remapFlowBlockFonts 递归将流式块、段内混排片段及多栏子块中的临时字体键替换为文档字体标识
+// 入参: blocks 流式块切片, fontMap 临时键到字体标识映射
+func remapFlowBlockFonts(blocks []ofdgo.FlowBlock, fontMap map[string]string) {
+	remapRuns := func(runs []ofdgo.FlowRun) {
+		for i := range runs {
+			if id, ok := fontMap[strings.TrimSpace(runs[i].Font)]; ok {
+				runs[i].Font = id
+			}
+		}
+	}
+	for i := range blocks {
+		if id, ok := fontMap[strings.TrimSpace(blocks[i].Font)]; ok {
+			blocks[i].Font = id
+		}
+		remapRuns(blocks[i].Runs)
+		for j := range blocks[i].RichItems {
+			remapRuns(blocks[i].RichItems[j])
+		}
+		if blocks[i].Callout != nil {
+			remapRuns(blocks[i].Callout.Runs)
+		}
+		for j := range blocks[i].Columns {
+			remapFlowBlockFonts(blocks[i].Columns[j].Blocks, fontMap)
+		}
+	}
+}
+
+// remapFlowBlockImages 递归将流式配图块及多栏子块中的临时图片键替换为文档图片资源标识
+// 入参: blocks 流式块切片, imageMap 临时键到图片资源标识映射
+func remapFlowBlockImages(blocks []ofdgo.FlowBlock, imageMap map[string]string) {
+	for i := range blocks {
+		if blocks[i].Image != nil {
+			if id, ok := imageMap[strings.TrimSpace(blocks[i].Image.ResourceID)]; ok {
+				blocks[i].Image.ResourceID = id
+			}
+		}
+		for j := range blocks[i].Columns {
+			remapFlowBlockImages(blocks[i].Columns[j].Blocks, imageMap)
+		}
+	}
+}
+
 // parseBrowserRGB 将浏览器十六进制色值转换为OFD RGB分量字符串
 // 入参: value 浏览器十六进制颜色
 // 返回: string OFD RGB分量字符串, error 颜色格式错误
@@ -8355,8 +8397,8 @@ func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
 	}
 }
 
-// appendFlowContent 按流式文档规范自动分页排布标题、正文、列表、分隔线、表格与页眉页脚
-// 入参: args 起始页码、起始纵坐标毫米、JSON流式文档规范、可选默认字体字节、可选多字体映射数组
+// appendFlowContent 按流式文档规范自动分页排布标题、正文、列表、提示框、分隔线、表格、配图、多栏与页眉页脚
+// 入参: args 起始页码、起始纵坐标毫米、JSON流式文档规范、可选默认字体字节、可选多字体映射数组、可选多图片映射数组
 // 返回: any 带流式排版统计信息的编辑摘要, error 参数或执行错误
 func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 	if len(args) < 3 {
@@ -8389,15 +8431,18 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 		}
 		fontData = data
 	}
-	type extraFontItem struct {
+	type keyedBlob struct {
 		key  string
 		data []byte
 	}
-	var extraFonts []extraFontItem
-	if len(args) > 4 && isArrayValue(args[4]) {
-		seen := make(map[string]struct{}, args[4].Length())
-		for index := 0; index < args[4].Length(); index++ {
-			entry := args[4].Index(index)
+	readKeyedBlobs := func(arg platformValue) ([]keyedBlob, error) {
+		if !isArrayValue(arg) {
+			return nil, nil
+		}
+		var out []keyedBlob
+		seen := make(map[string]struct{}, arg.Length())
+		for index := 0; index < arg.Length(); index++ {
+			entry := arg.Index(index)
 			if isNilValue(entry) || entry.Type() != platformTypeObject {
 				continue
 			}
@@ -8414,8 +8459,23 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 			}
 			if len(data) > 0 {
 				seen[key] = struct{}{}
-				extraFonts = append(extraFonts, extraFontItem{key: key, data: data})
+				out = append(out, keyedBlob{key: key, data: data})
 			}
+		}
+		return out, nil
+	}
+	var extraFonts []keyedBlob
+	if len(args) > 4 {
+		var err error
+		if extraFonts, err = readKeyedBlobs(args[4]); err != nil {
+			return nil, err
+		}
+	}
+	var extraImages []keyedBlob
+	if len(args) > 5 {
+		var err error
+		if extraImages, err = readKeyedBlobs(args[5]); err != nil {
+			return nil, err
 		}
 	}
 	var flowRes ofdgo.FlowResult
@@ -8432,11 +8492,7 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 			if id, ok := fontMap[strings.TrimSpace(spec.Font)]; ok {
 				spec.Font = id
 			}
-			for i := range spec.Blocks {
-				if id, ok := fontMap[strings.TrimSpace(spec.Blocks[i].Font)]; ok {
-					spec.Blocks[i].Font = id
-				}
-			}
+			remapFlowBlockFonts(spec.Blocks, fontMap)
 			if spec.HeaderFooter != nil {
 				if id, ok := fontMap[strings.TrimSpace(spec.HeaderFooter.Header.Font)]; ok {
 					spec.HeaderFooter.Header.Font = id
@@ -8446,6 +8502,17 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 				}
 			}
 		}
+		if len(extraImages) > 0 {
+			imageMap := make(map[string]string, len(extraImages))
+			for _, item := range extraImages {
+				imgID, err := e.currentEditor.AddImageContext(e.operationContext(), item.data)
+				if err != nil {
+					return err
+				}
+				imageMap[item.key] = imgID
+			}
+			remapFlowBlockImages(spec.Blocks, imageMap)
+		}
 		if len(fontData) > 0 && strings.TrimSpace(spec.Font) == "" {
 			fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
 			if err != nil {
@@ -8453,9 +8520,21 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 			}
 			spec.Font = fontID
 		}
-		res, err := e.currentEditor.AppendFlowContent(e.operationContext(), startPage, startY, spec)
+		ctx := e.operationContext()
+		res, err := e.currentEditor.AppendFlowContent(ctx, startPage, startY, spec)
 		if err != nil {
 			return err
+		}
+		if spec.HeaderFooter == nil && res.AddedPages > 0 {
+			hasHF, err := e.currentEditor.HasHeaderFooterRules(ctx)
+			if err != nil {
+				return err
+			}
+			if hasHF {
+				if err := e.currentEditor.RefreshHeaderFooter(ctx); err != nil {
+					return err
+				}
+			}
 		}
 		flowRes = res
 		return nil
