@@ -4776,18 +4776,27 @@ button.outline-link:hover {
 	content: "";
 }
 
-.edit-angle-tip {
-	position: absolute;
-	z-index: 3;
-	padding: calc(2px / var(--surface-scale)) calc(6px / var(--surface-scale));
-	border-radius: calc(4px / var(--surface-scale));
+.edit-drag-tip {
+	position: fixed;
+	z-index: 60;
+	padding: 3px 8px;
+	border-radius: 4px;
 	background: var(--accent);
 	color: #fff;
-	font-size: calc(11px / var(--surface-scale));
+	font-size: 12px;
 	line-height: 1.3;
+	font-variant-numeric: tabular-nums;
 	white-space: nowrap;
 	pointer-events: none;
-	transform-origin: center center;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.edit-drag-tip[hidden] {
+	display: none;
+}
+
+.viewer-panel.drop-active {
+	box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .page-surface.sideways {

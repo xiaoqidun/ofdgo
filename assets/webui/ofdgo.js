@@ -3244,9 +3244,17 @@ document.addEventListener("dragover", (event) => {
 	if (event.dataTransfer.types.includes("Files")) {
 		event.preventDefault();
 		const allowBatch = batchElements.Panel.open && (nativeHost || batchElements.Panel.contains(event.target)) && !batch.running && !documentDialogs.applicationOpen();
-		event.dataTransfer.dropEffect = workspace.closing || !allowBatch && (document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen()) ? "none" : "copy";
+		const blocked = workspace.closing || !allowBatch && (document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen());
+		event.dataTransfer.dropEffect = blocked ? "none" : "copy";
+		el.viewerPanel.classList.toggle("drop-active", !blocked && !allowBatch);
 	}
 });
+document.addEventListener("dragleave", (event) => {
+	if (!event.relatedTarget || !document.documentElement.contains(event.relatedTarget)) {
+		el.viewerPanel.classList.remove("drop-active");
+	}
+});
+document.addEventListener("dragend", () => el.viewerPanel.classList.remove("drop-active"));
 document.addEventListener("drop", openOFDFromDrop);
 el.fontList.addEventListener("focusout", () => {
 	if (state.fontSyncPending) {
@@ -9694,7 +9702,117 @@ async function openOFDFromViewer() {
 	await openOFDFile();
 }
 
+function isImageFile(file) {
+	return /\.(png|jpe?g|bmp|tiff?|gif|webp|jb2|jbig2|jp2|j2k|wdp|hdp|jxr|jxl)$/i.test(file.name || "")
+		|| Boolean(file.type && file.type.startsWith("image/"));
+}
+
+function canDropInsertImages() {
+	return Boolean(state.editing && state.ready && state.doc && pageCan("insert") && !canvasEditor.crop && !headerFooterController.active());
+}
+
+function dropImageTarget(event) {
+	const raw = event.target instanceof Element ? event.target : document.elementFromPoint?.(event.clientX, event.clientY);
+	const shell = raw?.closest?.("[data-page-index]");
+	const surface = raw?.closest?.(".page-surface") || shell?._surface || shell?.querySelector?.(":scope > .page-surface");
+	if (!shell || !surface) return null;
+	const index = Number(shell.dataset.pageIndex);
+	const page = Number.isInteger(index) ? state.doc?.pages?.[index] : null;
+	if (!page) return null;
+	const rect = surface.getBoundingClientRect();
+	if (!(rect.width > 0 && rect.height > 0)) return null;
+	const pt = pagePoint(event.clientX, event.clientY, rect, page, state.rotation || 0);
+	return { index, x: pt.x, y: pt.y };
+}
+
+async function insertDroppedImages(files, dropTarget = null) {
+	if (!files.length || !canDropInsertImages() || document.body.hasAttribute("data-busy")) return false;
+	if (canvasEditor.input && !await canvasEditor.commitText()) return false;
+	const tab = documentTab(), state = tab.state;
+	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
+	if (tab.lightEditTask || tab.lightEditPromise || tab.lightEditQueue) {
+		await waitLightEdit(tab);
+		if (tab.closed || tab.state !== state || !isForegroundDocument(tab) || !canDropInsertImages() || document.body.hasAttribute("data-busy")) return false;
+	}
+	const index = dropTarget?.index ?? state.pageIndex;
+	const page = state.doc.pages[index];
+	if (!page) return false;
+	let openSeq = state.openSeq;
+	const before = editorLocation(), revision = state.editorInfo.revision;
+	const originalDocument = state.doc;
+	const previous = originalDocument.pages?.[state.pageIndex];
+	const scrollLeft = el.viewerPanel.scrollLeft, scrollTop = el.viewerPanel.scrollTop;
+	const marginX = Math.min(20, page.width / 10), marginY = Math.min(20, page.height / 10);
+	const width = dropTarget ? Math.min(page.width * 0.45, Math.max(20, page.width - marginX * 2)) : page.width - marginX * 2;
+	const baseX = dropTarget ? Math.max(0, Math.min(dropTarget.x - width / 2, Math.max(0, page.width - width))) : marginX;
+	const baseY = dropTarget ? Math.max(0, Math.min(dropTarget.y - width * 0.3, Math.max(0, page.height - 20))) : marginY;
+	let lastDoc = null, insertedCount = 0;
+	const insertedIDs = [];
+	tab.editTask = true;
+	setBusy(true, "", 0, "", tab);
+	try {
+		for (let i = 0; i < files.length; i++) {
+			if (workspace.closing || tab.closed || !isForegroundDocument(tab) || openSeq !== state.openSeq) break;
+			const data = await normalizeImageBytes(files[i]);
+			if (workspace.closing || tab.closed || !isForegroundDocument(tab) || openSeq !== state.openSeq) break;
+			const offset = i * 6;
+			const x = Math.max(0, Math.min(baseX + offset, Math.max(0, page.width - width)));
+			const y = Math.max(0, Math.min(baseY + offset, Math.max(0, page.height - 20)));
+			const doc = await callWASM("ofdgoInsertImage", index, data, x, y, width);
+			if (tab.closed || state.doc !== originalDocument) return false;
+			lastDoc = doc;
+			insertedCount++;
+			if (doc.selectedIDs?.length) insertedIDs.push(...doc.selectedIDs);
+		}
+	} catch (err) {
+		if (isForegroundDocument(tab) && openSeq === state.openSeq) showError(err, false);
+	} finally {
+		if (lastDoc && !tab.closed && state.doc === originalDocument) {
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
+				state.doc = lastDoc;
+				state.editorInfo = buildEditorInfo(lastDoc);
+				state.dirty = state.encryptionDirty || state.fontDirty || lastDoc.revision !== state.savedRevision;
+				clearTabPageCaches(state);
+				await refreshDocumentTab(tab);
+			} else {
+				setEditorInfo(lastDoc);
+				canvasEditor.pendingSelection = insertedIDs.length ? { index, ids: insertedIDs } : null;
+				state.selectObjects = true;
+				pageView.setPan(false);
+				const oldPage = originalDocument.pages?.[index], newPage = lastDoc.pages?.[index];
+				const multiPageAllChanged = Boolean(lastDoc.changes?.all) && lastDoc.pageCount > 1;
+				const inPlace = !multiPageAllChanged && !lastDoc.resynchronized && Boolean(oldPage && newPage && oldPage.id === newPage.id && oldPage.width === newPage.width && oldPage.height === newPage.height && pageView.pageShell(index));
+				if (inPlace) {
+					await refreshEditorPage(lastDoc, index, openSeq, false, { inPlace: true });
+				} else if (multiPageAllChanged) {
+					openSeq = advanceDocumentSequence(true);
+					const samePage = previous ? pageIndexByID(lastDoc.pages, previous.id) : -1;
+					const targetPage = samePage < 0 ? Math.min(state.pageIndex, lastDoc.pageCount - 1) : samePage;
+					const target = lastDoc.pages[targetPage];
+					const keepScroll = Boolean(previous && target && target.id === previous.id && targetPage === state.pageIndex
+						&& target.width === previous.width && target.height === previous.height);
+					await openDocument({ doc: lastDoc, openSeq, skipAutoFonts: true, pageIndex: targetPage, fitMode: state.fitMode, scale: state.scale,
+						keepPreview: true, clearSelection: false, selection: insertedIDs.length ? { index, ids: insertedIDs } : null,
+						previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
+				} else {
+					openSeq = advanceDocumentSequence(true);
+					await refreshEditorPage(lastDoc, index, openSeq);
+				}
+				if (isForegroundDocument(tab) && openSeq === state.openSeq) {
+					rememberEditorView(before, revision);
+					setStatus(insertedCount > 1 ? `已插入${insertedCount}张图片` : "已插入图片");
+					if (!canvasEditor.input && !formDialogOpen()) canvasEditor.focus();
+				}
+			}
+		}
+		tab.editTask = false;
+		setBusy(false, "", 0, "", tab);
+	}
+	return insertedCount > 0;
+}
+
 async function openOFDFromDrop(event) {
+	el.viewerPanel.classList.remove("drop-active");
 	if (!event.dataTransfer.types.includes("Files")) {
 		return;
 	}
@@ -9703,11 +9821,18 @@ async function openOFDFromDrop(event) {
 	if (workspace.closing || document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen()) return;
 	const files = Array.from(event.dataTransfer.files);
 	const handles = Array.from(event.dataTransfer.items).map(item => item.getAsFileSystemHandle?.().catch(() => null));
-	if (files.some(isDocumentFile) && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted")) {
+	const dropTarget = canDropInsertImages() ? dropImageTarget(event) : null;
+	const imageFiles = canDropInsertImages() ? files.filter(file => !isDocumentFile(file) && isImageFile(file)) : [];
+	if (imageFiles.length) {
+		await insertDroppedImages(imageFiles, dropTarget);
+	}
+	const otherIndexes = files.map((file, index) => imageFiles.includes(file) ? -1 : index).filter(index => index >= 0);
+	if (!otherIndexes.length) return;
+	if (otherIndexes.some(index => isDocumentFile(files[index])) && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted")) {
 		fontManager.queryLocal().catch(() => {});
 	}
 	const resolvedHandles = await Promise.all(handles);
-	for (let index = 0; index < files.length; index++) {
+	for (const index of otherIndexes) {
 		if (workspace.closing) break;
 		await openOFD(files[index], null, resolvedHandles[index]);
 	}
@@ -10118,8 +10243,13 @@ async function openNativeFiles(files, launch = false) {
 			setStatus("请等待当前操作完成");
 			return;
 		}
+		const imageFiles = canDropInsertImages() ? files.filter(file => !isDocumentFile(file) && isImageFile(file)) : [];
+		if (imageFiles.length) {
+			await insertDroppedImages(imageFiles);
+		}
 		for (const file of files) {
 			if (workspace.closing) break;
+			if (imageFiles.includes(file)) continue;
 			if (await openOFD(file)) retained.push(file);
 		}
 	} finally {
@@ -17122,8 +17252,8 @@ async function pasteEditorContent(event) {
 			setStatus("一次粘贴一张图片");
 			return;
 		}
-		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jxr|jxl|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|wdp|hdp|jxr|jxl|jb2|jbig2)$/i.test(files[0].name || "")) {
-			setStatus("仅支持PNG、JPG、BMP、TIFF、JBIG2、JPEG XR、JPEG XL、WebP、GIF图片");
+		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jp2|jxr|jxl|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|jp2|j2k|wdp|hdp|jxr|jxl|jb2|jbig2)$/i.test(files[0].name || "")) {
+			setStatus("仅支持PNG、JPG、BMP、TIFF、JBIG2、JPEG 2000、JPEG XR、JPEG XL、WebP、GIF图片");
 			return;
 		}
 		const step = state.imagePastePage === page.id ? state.imagePasteStep || 0 : 0;

@@ -421,10 +421,22 @@ func (e *Editor) eraseObjects(page int, ids []string, box Box, points []Point, r
 			}
 			layers[i].Objects = objects
 		}
-		if e.hasRichTextMetadata(page, removedIDs) {
+		hasRich := e.hasRichTextMetadata(page, removedIDs)
+		hasHF, hfErr := e.HasHeaderFooterRules(context.Background())
+		if hfErr != nil {
+			return hfErr
+		}
+		if hasRich || hasHF {
 			return e.Transaction(func(e *Editor) error {
-				if err := e.cleanupRichTextMetadata(page, removedIDs); err != nil {
-					return err
+				if hasRich {
+					if err := e.cleanupRichTextMetadata(page, removedIDs); err != nil {
+						return err
+					}
+				}
+				if hasHF {
+					if err := e.detachHeaderFooterObjects(context.Background(), page, removedIDs); err != nil {
+						return err
+					}
 				}
 				e.replaceLayers(page, layers)
 				return nil
@@ -708,6 +720,25 @@ func (e *Editor) redactPage(page int, boxes []Box, fillColor string, fillRGBA co
 				}
 				compositeIDs = append(compositeIDs, comp.ID)
 			}
+		}
+	}
+	var updatedIDs []string
+	for _, object := range toUpdate {
+		if id := editorObjectID(object); id != "" {
+			updatedIDs = append(updatedIDs, id)
+		}
+	}
+	redactedIDs := make([]string, 0, len(toDelete)+len(updatedIDs))
+	redactedIDs = append(redactedIDs, toDelete...)
+	redactedIDs = append(redactedIDs, updatedIDs...)
+	if len(redactedIDs) > 0 {
+		if err := e.cleanupHeaderFooterRedaction(context.Background(), page, redactedIDs); err != nil {
+			return err
+		}
+	}
+	if len(updatedIDs) > 0 && e.hasRichTextMetadata(page, updatedIDs) {
+		if err := e.cleanupRichTextMetadata(page, updatedIDs); err != nil {
+			return err
 		}
 	}
 	if len(toUpdate) > 0 {

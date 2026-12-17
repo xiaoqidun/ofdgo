@@ -1215,7 +1215,7 @@ func dialogFiltersWithMap(args map[string]any) ([]guigo.FileFilter, []int) {
 			}
 			switch value {
 			case "image/*":
-				extensions = append(extensions, ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2", ".wdp", ".hdp", ".jxr", ".jxl")
+				extensions = append(extensions, ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2", ".jp2", ".j2k", ".wdp", ".hdp", ".jxr", ".jxl")
 			case "font/*":
 				extensions = append(extensions, ".ttf", ".otf", ".ttc", ".otc")
 			default:

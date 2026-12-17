@@ -563,17 +563,10 @@ func (e *Editor) buildHeaderFooterBandObjects(isFooter bool, band HeaderFooterBa
 	return headerFooterBandRender{objects: objects, top: top, bottom: bottom, active: true}, nil
 }
 
-// shrinkPageContentExcluding 对指定页面非排除对象、模板与注解施加等比避让缩容变换
-// 入参: page 零基页码, matrix 缩放平移矩阵, excludedIDs 不参与缩放的受管对象集合, cache 模板复用缓存, destTargets 跳转目标矩阵映射
-// 返回: error 签章保护或变换错误
-func (e *Editor) shrinkPageContentExcluding(page int, matrix Matrix, excludedIDs map[string]bool, cache map[pageTemplateTransformKey]string, destTargets map[string]Matrix) error {
-	stamps, err := e.PageSignatureStampCapabilities(page)
-	if err != nil {
-		return err
-	}
-	if len(stamps) > 0 {
-		return fmt.Errorf("cannot shrink page %d containing signature stamps", page+1)
-	}
+// transformPageContentExcluding 对指定页面非排除对象、模板与注解施加仿射变换
+// 入参: page 零基页码, matrix 仿射矩阵, excludedIDs 不参与变换的受管对象集合, cache 模板复用缓存, destTargets 跳转目标矩阵映射, skipTemplates 是否跳过模板变换
+// 返回: error 变换错误
+func (e *Editor) transformPageContentExcluding(page int, matrix Matrix, excludedIDs map[string]bool, cache map[pageTemplateTransformKey]string, destTargets map[string]Matrix, skipTemplates bool) error {
 	content, err := e.page(page)
 	if err != nil {
 		return err
@@ -608,8 +601,10 @@ func (e *Editor) shrinkPageContentExcluding(page int, matrix Matrix, excludedIDs
 			annotIDs = append(annotIDs, annot.ID)
 		}
 	}
-	if err := e.transformPageTemplates(page, matrix, phys, false, cache); err != nil {
-		return err
+	if !skipTemplates {
+		if err := e.transformPageTemplates(page, matrix, phys, false, cache); err != nil {
+			return err
+		}
 	}
 	if len(objectIDs) > 0 {
 		if err := e.TransformObjectsMatrix(page, objectIDs, matrix); err != nil {
@@ -628,6 +623,157 @@ func (e *Editor) shrinkPageContentExcluding(page int, matrix Matrix, excludedIDs
 		destTargets[targetID] = matrix
 	}
 	return nil
+}
+
+// applyHeaderFooterShrink 对指定页面执行避让缩容并记录可逆变换与原模板映射
+// 入参: page 零基页码, matrix 缩容仿射矩阵, excludedIDs 不参与缩放的受管对象集合, cache 模板复用缓存, destTargets 跳转目标矩阵映射
+// 返回: headerFooterShrinkState 可逆缩容状态, error 签章保护或变换错误
+func (e *Editor) applyHeaderFooterShrink(page int, matrix Matrix, excludedIDs map[string]bool, cache map[pageTemplateTransformKey]string, destTargets map[string]Matrix) (headerFooterShrinkState, error) {
+	stamps, err := e.PageSignatureStampCapabilities(page)
+	if err != nil {
+		return headerFooterShrinkState{}, err
+	}
+	if len(stamps) > 0 {
+		return headerFooterShrinkState{}, fmt.Errorf("cannot shrink page %d containing signature stamps", page+1)
+	}
+	beforeTemplates, err := e.PageTemplates(page)
+	if err != nil {
+		return headerFooterShrinkState{}, err
+	}
+	if err := e.transformPageContentExcluding(page, matrix, excludedIDs, cache, destTargets, false); err != nil {
+		return headerFooterShrinkState{}, err
+	}
+	var templateRemaps map[string]string
+	if len(beforeTemplates) > 0 {
+		afterTemplates, err := e.PageTemplates(page)
+		if err != nil {
+			return headerFooterShrinkState{}, err
+		}
+		if len(afterTemplates) == len(beforeTemplates) {
+			for i := range beforeTemplates {
+				beforeID := beforeTemplates[i].TemplateID
+				afterKey := editorResourceID(afterTemplates[i].TemplateID)
+				if afterKey != "" && editorResourceID(beforeID) != "" && afterKey != editorResourceID(beforeID) {
+					if templateRemaps == nil {
+						templateRemaps = make(map[string]string)
+					}
+					templateRemaps[afterKey] = beforeID
+				}
+			}
+		}
+	}
+	return headerFooterShrinkState{
+		Scale:          matrix.a,
+		TX:             matrix.e,
+		TY:             matrix.f,
+		TemplateRemaps: templateRemaps,
+	}, nil
+}
+
+// restoreHeaderFooterShrink 按缩容记录逆向还原单页正文、模板、注解与跳转目标
+// 入参: page 零基页码, rec 缩容状态记录, excludedIDs 不参与还原的受管对象集合, cache 模板复用缓存, destTargets 跳转目标矩阵映射, retiredTemplates 待回收的缩容克隆模板列表指针
+// 返回: error 签章保护或还原错误
+func (e *Editor) restoreHeaderFooterShrink(page int, rec headerFooterShrinkState, excludedIDs map[string]bool, cache map[pageTemplateTransformKey]string, destTargets map[string]Matrix, retiredTemplates *[]string) error {
+	if !rec.valid() {
+		return nil
+	}
+	stamps, err := e.PageSignatureStampCapabilities(page)
+	if err != nil {
+		return err
+	}
+	if len(stamps) > 0 {
+		return fmt.Errorf("cannot restore shrunk page %d containing signature stamps", page+1)
+	}
+	skipTemplates := false
+	if len(rec.TemplateRemaps) > 0 {
+		curTemplates, err := e.PageTemplates(page)
+		if err != nil {
+			return err
+		}
+		if len(curTemplates) > 0 {
+			r, err := e.reader(nil)
+			if err != nil {
+				return err
+			}
+			replacements := make(map[string]string, len(curTemplates))
+			allRestorable := true
+			for _, tpl := range curTemplates {
+				origID, ok := rec.TemplateRemaps[editorResourceID(tpl.TemplateID)]
+				if !ok || origID == "" {
+					allRestorable = false
+					break
+				}
+				if _, defErr := editorTemplateDefinition(r, origID); defErr != nil {
+					allRestorable = false
+					break
+				}
+				replacements[tpl.TemplateID] = origID
+			}
+			_ = r.Close()
+			if allRestorable {
+				if err := e.replacePageTemplates(page, replacements); err != nil {
+					return err
+				}
+				for curID := range replacements {
+					*retiredTemplates = append(*retiredTemplates, curID)
+				}
+				skipTemplates = true
+			} else {
+				for _, tpl := range curTemplates {
+					if _, ok := rec.TemplateRemaps[editorResourceID(tpl.TemplateID)]; ok {
+						*retiredTemplates = append(*retiredTemplates, tpl.TemplateID)
+					}
+				}
+			}
+		}
+	}
+	return e.transformPageContentExcluding(page, rec.inverseMatrix(), excludedIDs, cache, destTargets, skipTemplates)
+}
+
+// restoreHeaderFooterShrunkPages 批量逆向还原多页避让缩容并回收废弃模板副本
+// 入参: pages 待还原页缩容记录映射, skipPages 需跳过的页标识集合, pageIndexByID 当前页标识到零基页码映射, excludedByPage 各页需排除的受管对象集合
+// 返回: error 还原或模板清理错误
+func (e *Editor) restoreHeaderFooterShrunkPages(pages map[string]headerFooterShrinkState, skipPages map[string]bool, pageIndexByID map[string]int, excludedByPage map[string]map[string]bool) error {
+	if len(pages) == 0 {
+		return nil
+	}
+	type restoreItem struct {
+		pageIdx int
+		pid     string
+		rec     headerFooterShrinkState
+	}
+	ordered := make([]restoreItem, 0, len(pages))
+	for pid, rec := range pages {
+		key := editorResourceID(pid)
+		if key == "" || !rec.valid() || skipPages[key] {
+			continue
+		}
+		pageIdx, ok := pageIndexByID[key]
+		if !ok {
+			continue
+		}
+		ordered = append(ordered, restoreItem{pageIdx: pageIdx, pid: key, rec: rec})
+	}
+	if len(ordered) == 0 {
+		return nil
+	}
+	slices.SortFunc(ordered, func(a, b restoreItem) int {
+		return a.pageIdx - b.pageIdx
+	})
+	tplCache := make(map[pageTemplateTransformKey]string)
+	destTargets := make(map[string]Matrix)
+	var retiredTemplates []string
+	for _, item := range ordered {
+		if err := e.restoreHeaderFooterShrink(item.pageIdx, item.rec, excludedByPage[item.pid], tplCache, destTargets, &retiredTemplates); err != nil {
+			return err
+		}
+	}
+	if len(destTargets) > 0 {
+		if err := e.transformPageDestinationsBatch(destTargets); err != nil {
+			return err
+		}
+	}
+	return e.retireUnreferencedTemplates(retiredTemplates)
 }
 
 // overwriteHeaderFooterZones 清理完全落入目标页眉或页脚安全带内的原有外部可删文字与细分隔线，不误删签章页、不可删图元及其他托管规则
@@ -735,7 +881,7 @@ func (e *Editor) deleteRuleObjectsOnPages(ctx context.Context, refs map[string][
 			}
 		}
 		if len(toDelete) > 0 {
-			if err := e.DeleteObjects(pageIdx, toDelete); err != nil {
+			if err := e.deleteObjects(pageIdx, toDelete); err != nil {
 				return err
 			}
 		}
@@ -743,10 +889,10 @@ func (e *Editor) deleteRuleObjectsOnPages(ctx context.Context, refs map[string][
 	return nil
 }
 
-// applySingleHeaderFooterRule 在现有事务内执行单条规则的清理、防重叠处理与标准图元生成
-// 入参: ctx 取消Context, rule 规整并校验后的规则, prevRefs 原规则受管对象, prevShrunk 全局已缩容页集合, otherRefsByPage 其他规则受管对象集合, refresh 是否为刷新流程, now 当前时间
+// applySingleHeaderFooterRule 在现有事务内执行单条规则的清理、防重叠缩容还原与应用及标准图元生成
+// 入参: ctx 取消Context, rule 规整并校验后的规则, prevRefs 原规则受管对象, ownShrunk 本规则历史缩容记录, otherShrunk 其他规则已缩容页集合, otherRefsByPage 其他规则受管对象集合, refresh 是否为刷新流程, now 当前时间
 // 返回: headerFooterStoredEntry 更新后的规则条目, HeaderFooterResult 应用统计结果, error 排版或写入错误
-func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFooterRule, prevRefs map[string][]string, prevShrunk map[string]bool, otherRefsByPage map[string]map[string]bool, refresh bool, now time.Time) (headerFooterStoredEntry, HeaderFooterResult, error) {
+func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFooterRule, prevRefs map[string][]string, ownShrunk map[string]headerFooterShrinkState, otherShrunk map[string]bool, otherRefsByPage map[string]map[string]bool, refresh bool, now time.Time) (headerFooterStoredEntry, HeaderFooterResult, error) {
 	if err := ctx.Err(); err != nil {
 		return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 	}
@@ -757,7 +903,11 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 	if err := e.deleteRuleObjectsOnPages(ctx, prevRefs); err != nil {
 		return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 	}
+	pageIndexByID := e.headerFooterPageIndexMap()
 	if len(rangePages) == 0 {
+		if err := e.restoreHeaderFooterShrunkPages(ownShrunk, otherShrunk, pageIndexByID, otherRefsByPage); err != nil {
+			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+		}
 		return headerFooterStoredEntry{
 			meta: headerFooterMetadata{Version: 1, Rule: rule},
 			refs: map[string][]string{},
@@ -772,17 +922,6 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 	footerFontID, footerMetrics, err := e.resolveHeaderFooterBandFont(ctx, rule.Footer.Font, needFooterFont)
 	if err != nil {
 		return headerFooterStoredEntry{}, HeaderFooterResult{}, err
-	}
-	var overwriteReader *Reader
-	var overwriteRenderer *Renderer
-	if !refresh && rule.Overlap == HeaderFooterOverlapOverwrite {
-		r, rErr := e.reader(nil)
-		if rErr != nil {
-			return headerFooterStoredEntry{}, HeaderFooterResult{}, rErr
-		}
-		defer r.Close()
-		overwriteReader = r
-		overwriteRenderer = e.newRenderer(r)
 	}
 	sectionTotal := len(rangePages)
 	docTotal := len(e.pages)
@@ -806,11 +945,17 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 	if batesStep <= 0 {
 		batesStep = defaultBatesStep
 	}
-	nextRefs := make(map[string][]string, len(rangePages))
-	headerCounts := make(map[string]int, len(rangePages))
-	var shrunkList []string
-	tplCache := make(map[pageTemplateTransformKey]string)
-	destTargets := make(map[string]Matrix)
+	type pagePlan struct {
+		pageIdx      int
+		pid          string
+		phys         Box
+		headerRender headerFooterBandRender
+		footerRender headerFooterBandRender
+		shrinkMatrix Matrix
+		needShrink   bool
+	}
+	plans := make([]pagePlan, 0, len(rangePages))
+	keepShrunk := make(map[string]headerFooterShrinkState)
 	applied := 0
 	for i, pageIdx := range rangePages {
 		if err := ctx.Err(); err != nil {
@@ -852,61 +997,104 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		}
 		applied++
 		pid := editorResourceID(e.pages[pageIdx].ID)
-		protected := otherRefsByPage[pid]
-		switch rule.Overlap {
-		case HeaderFooterOverlapShrink:
-			if !prevShrunk[pid] {
-				padTop := 0.0
-				if headerRender.active {
-					padTop = max(0, headerRender.bottom-phys.Y+2.0)
-				}
-				padBottom := 0.0
-				if footerRender.active {
-					padBottom = max(0, phys.Y+phys.H-footerRender.top+2.0)
-				}
-				if (padTop > 0 || padBottom > 0) && padTop+padBottom < phys.H*0.6 {
-					scale := (phys.H - padTop - padBottom) / phys.H
-					tx := phys.X + (phys.W-phys.W*scale)/2 - phys.X*scale
-					ty := phys.Y + padTop - phys.Y*scale
-					matrix := Matrix{a: scale, d: scale, e: tx, f: ty}
-					if err := e.shrinkPageContentExcluding(pageIdx, matrix, protected, tplCache, destTargets); err != nil {
-						return headerFooterStoredEntry{}, HeaderFooterResult{}, err
-					}
-					prevShrunk[pid] = true
-					shrunkList = append(shrunkList, pid)
-				}
-			}
-		case HeaderFooterOverlapOverwrite:
-			if !refresh {
-				if err := e.overwriteHeaderFooterZones(pageIdx, phys, headerRender, footerRender, protected, overwriteReader, overwriteRenderer); err != nil {
-					return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+		var shrinkMatrix Matrix
+		needShrink := false
+		if rule.Overlap == HeaderFooterOverlapShrink && !otherShrunk[pid] {
+			shrinkMatrix, needShrink = headerFooterShrinkMatrix(phys, headerRender, footerRender)
+			if needShrink {
+				if oldRec, ok := ownShrunk[pid]; ok && oldRec.valid() && oldRec.equalTransform(shrinkMatrix) {
+					keepShrunk[pid] = oldRec
+					needShrink = false
 				}
 			}
 		}
-		pageObjects := make([]GraphicObject, 0, len(headerRender.objects)+len(footerRender.objects))
-		pageObjects = append(pageObjects, headerRender.objects...)
-		pageObjects = append(pageObjects, footerRender.objects...)
-		addedIDs, err := e.CopyObjectsContext(ctx, pageIdx, pageObjects, 0, 0)
+		plans = append(plans, pagePlan{
+			pageIdx:      pageIdx,
+			pid:          pid,
+			phys:         phys,
+			headerRender: headerRender,
+			footerRender: footerRender,
+			shrinkMatrix: shrinkMatrix,
+			needShrink:   needShrink,
+		})
+	}
+	if len(ownShrunk) > 0 {
+		toRestore := make(map[string]headerFooterShrinkState)
+		for pid, rec := range ownShrunk {
+			key := editorResourceID(pid)
+			if key == "" || !rec.valid() || otherShrunk[key] {
+				continue
+			}
+			if _, keep := keepShrunk[key]; !keep {
+				toRestore[key] = rec
+			}
+		}
+		if err := e.restoreHeaderFooterShrunkPages(toRestore, otherShrunk, pageIndexByID, otherRefsByPage); err != nil {
+			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+		}
+	}
+	var overwriteReader *Reader
+	var overwriteRenderer *Renderer
+	if !refresh && rule.Overlap == HeaderFooterOverlapOverwrite {
+		r, rErr := e.reader(nil)
+		if rErr != nil {
+			return headerFooterStoredEntry{}, HeaderFooterResult{}, rErr
+		}
+		defer r.Close()
+		overwriteReader = r
+		overwriteRenderer = e.newRenderer(r)
+	}
+	nextRefs := make(map[string][]string, len(plans))
+	headerCounts := make(map[string]int, len(plans))
+	nextShrunk := make(map[string]headerFooterShrinkState)
+	tplCache := make(map[pageTemplateTransformKey]string)
+	destTargets := make(map[string]Matrix)
+	for _, plan := range plans {
+		if err := ctx.Err(); err != nil {
+			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+		}
+		protected := otherRefsByPage[plan.pid]
+		if keptRec, ok := keepShrunk[plan.pid]; ok {
+			nextShrunk[plan.pid] = keptRec
+		} else if plan.needShrink {
+			rec, err := e.applyHeaderFooterShrink(plan.pageIdx, plan.shrinkMatrix, protected, tplCache, destTargets)
+			if err != nil {
+				return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+			}
+			nextShrunk[plan.pid] = rec
+		}
+		if !refresh && rule.Overlap == HeaderFooterOverlapOverwrite {
+			if err := e.overwriteHeaderFooterZones(plan.pageIdx, plan.phys, plan.headerRender, plan.footerRender, protected, overwriteReader, overwriteRenderer); err != nil {
+				return headerFooterStoredEntry{}, HeaderFooterResult{}, err
+			}
+		}
+		pageObjects := make([]GraphicObject, 0, len(plan.headerRender.objects)+len(plan.footerRender.objects))
+		pageObjects = append(pageObjects, plan.headerRender.objects...)
+		pageObjects = append(pageObjects, plan.footerRender.objects...)
+		addedIDs, err := e.CopyObjectsContext(ctx, plan.pageIdx, pageObjects, 0, 0)
 		if err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 		}
 		for _, id := range addedIDs {
 			if key := editorResourceID(id); key != "" {
-				nextRefs[pid] = append(nextRefs[pid], key)
+				nextRefs[plan.pid] = append(nextRefs[plan.pid], key)
 			}
 		}
-		headerCounts[pid] = len(headerRender.objects)
+		headerCounts[plan.pid] = len(plan.headerRender.objects)
 	}
 	if len(destTargets) > 0 {
 		if err := e.transformPageDestinationsBatch(destTargets); err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 		}
 	}
+	if len(nextShrunk) == 0 {
+		nextShrunk = nil
+	}
 	entry := headerFooterStoredEntry{
 		meta: headerFooterMetadata{
 			Version:      1,
 			Rule:         rule,
-			ShrunkPages:  shrunkList,
+			Shrunk:       nextShrunk,
 			HeaderCounts: headerCounts,
 		},
 		refs: nextRefs,
@@ -1067,24 +1255,22 @@ func (e *Editor) ApplyHeaderFooter(ctx context.Context, rule HeaderFooterRule) (
 		}
 		targetIdx := -1
 		var prevRefs map[string][]string
-		prevShrunk := make(map[string]bool)
+		var ownShrunk map[string]headerFooterShrinkState
 		for i, entry := range entries {
-			for _, pid := range entry.meta.ShrunkPages {
-				prevShrunk[editorResourceID(pid)] = true
-			}
 			if entry.meta.Rule.ID == normalized.ID {
 				targetIdx = i
 				prevRefs = entry.refs
+				ownShrunk = entry.meta.Shrunk
+				break
 			}
 		}
+		otherShrunk := collectOtherHeaderFooterShrunk(entries, targetIdx)
 		otherRefsByPage := collectOtherHeaderFooterRefs(entries, targetIdx)
-		updated, res, err := e.applySingleHeaderFooterRule(ctx, normalized, prevRefs, prevShrunk, otherRefsByPage, false, time.Now())
+		updated, res, err := e.applySingleHeaderFooterRule(ctx, normalized, prevRefs, ownShrunk, otherShrunk, otherRefsByPage, false, time.Now())
 		if err != nil {
 			return err
 		}
-		validPages := e.headerFooterPageIndexMap()
 		if targetIdx >= 0 {
-			updated.meta.ShrunkPages = mergeHeaderFooterShrunkPages(updated.meta.ShrunkPages, entries[targetIdx].meta.ShrunkPages, validPages)
 			entries[targetIdx] = updated
 		} else {
 			entries = append(entries, updated)
@@ -1101,9 +1287,9 @@ func (e *Editor) ApplyHeaderFooter(ctx context.Context, rule HeaderFooterRule) (
 	return result, nil
 }
 
-// RemoveHeaderFooter 移除指定标识或全部托管的页眉页脚与贝茨规则及其页面图元，整批写入单步撤销事务
+// RemoveHeaderFooter 移除指定标识或全部托管的页眉页脚与贝茨规则、清理页面图元并还原缩容页面，整批写入单步撤销事务
 // 入参: ctx 取消Context（可为nil）, ruleID 规则标识，为空字符串时清除全部托管规则
-// 返回: error 读取、删除或提交错误
+// 返回: error 读取、删除、还原或提交错误
 func (e *Editor) RemoveHeaderFooter(ctx context.Context, ruleID string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1121,22 +1307,216 @@ func (e *Editor) RemoveHeaderFooter(ctx context.Context, ruleID string) error {
 			return nil
 		}
 		var kept []headerFooterStoredEntry
-		changed := false
+		var removed []headerFooterStoredEntry
 		for _, entry := range entries {
 			if ruleID == "" || entry.meta.Rule.ID == ruleID {
-				if err := e.deleteRuleObjectsOnPages(ctx, entry.refs); err != nil {
-					return err
-				}
-				changed = true
+				removed = append(removed, entry)
 				continue
 			}
 			kept = append(kept, entry)
 		}
-		if !changed {
+		if len(removed) == 0 {
 			return nil
+		}
+		for _, entry := range removed {
+			if err := e.deleteRuleObjectsOnPages(ctx, entry.refs); err != nil {
+				return err
+			}
+		}
+		keptShrunk := collectOtherHeaderFooterShrunk(kept, -1)
+		keptRefsByPage := collectOtherHeaderFooterRefs(kept, -1)
+		toRestore := make(map[string]headerFooterShrinkState)
+		for _, entry := range removed {
+			for pid, rec := range entry.meta.Shrunk {
+				key := editorResourceID(pid)
+				if key != "" && rec.valid() && !keptShrunk[key] {
+					toRestore[key] = rec
+				}
+			}
+		}
+		if err := e.restoreHeaderFooterShrunkPages(toRestore, keptShrunk, e.headerFooterPageIndexMap(), keptRefsByPage); err != nil {
+			return err
 		}
 		return e.writeHeaderFooterEntries(ctx, kept, tagIndices)
 	})
+}
+
+// detachHeaderFooterObjects 在页面图元被删除或擦除时解绑页眉页脚托管引用并同步维护页眉计数
+// 入参: ctx 取消Context, page 零基页码, ids 被删除的对象标识列表
+// 返回: error 读取或写回错误
+func (e *Editor) detachHeaderFooterObjects(ctx context.Context, page int, ids []string) error {
+	if page < 0 || page >= len(e.pages) || len(ids) == 0 {
+		return nil
+	}
+	has, err := e.HasHeaderFooterRules(ctx)
+	if err != nil || !has {
+		return err
+	}
+	removed := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if key := editorResourceID(id); key != "" {
+			removed[key] = true
+		}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	pid := editorResourceID(e.pages[page].ID)
+	if pid == "" {
+		return nil
+	}
+	entries, tagIndices, err := e.loadHeaderFooterEntries(ctx)
+	if err != nil || len(entries) == 0 {
+		return err
+	}
+	changed := false
+	kept := make([]headerFooterStoredEntry, 0, len(entries))
+	for _, entry := range entries {
+		oids := entry.refs[pid]
+		if len(oids) > 0 {
+			headerCount, hasCounts := entry.meta.HeaderCounts[pid]
+			next := make([]string, 0, len(oids))
+			nextHeaderCount := headerCount
+			pageChanged := false
+			for pos, oid := range oids {
+				if removed[editorResourceID(oid)] {
+					pageChanged = true
+					if hasCounts && pos < headerCount && nextHeaderCount > 0 {
+						nextHeaderCount--
+					}
+					continue
+				}
+				next = append(next, oid)
+			}
+			if pageChanged {
+				changed = true
+				if len(next) == 0 {
+					delete(entry.refs, pid)
+					delete(entry.meta.HeaderCounts, pid)
+				} else {
+					entry.refs[pid] = next
+					if hasCounts {
+						entry.meta.HeaderCounts[pid] = nextHeaderCount
+					}
+				}
+			}
+		}
+		if len(entry.refs) == 0 && len(entry.meta.Shrunk) == 0 {
+			changed = true
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if !changed {
+		return nil
+	}
+	return e.writeHeaderFooterEntries(ctx, kept, tagIndices)
+}
+
+// cleanupHeaderFooterRedaction 在永久脱敏命中页眉或页脚图元时清除标引明文并剥离受管引用以防止刷新复活
+// 入参: ctx 取消Context, page 零基页码, affectedIDs 脱敏删除或改写的对象标识列表
+// 返回: error 读取或写回错误
+func (e *Editor) cleanupHeaderFooterRedaction(ctx context.Context, page int, affectedIDs []string) error {
+	if page < 0 || page >= len(e.pages) || len(affectedIDs) == 0 {
+		return nil
+	}
+	has, err := e.HasHeaderFooterRules(ctx)
+	if err != nil || !has {
+		return err
+	}
+	affected := make(map[string]bool, len(affectedIDs))
+	for _, id := range affectedIDs {
+		if key := editorResourceID(id); key != "" {
+			affected[key] = true
+		}
+	}
+	if len(affected) == 0 {
+		return nil
+	}
+	pid := editorResourceID(e.pages[page].ID)
+	if pid == "" {
+		return nil
+	}
+	entries, tagIndices, err := e.loadHeaderFooterEntries(ctx)
+	if err != nil || len(entries) == 0 {
+		return err
+	}
+	changed := false
+	kept := make([]headerFooterStoredEntry, 0, len(entries))
+	for _, entry := range entries {
+		oids := entry.refs[pid]
+		hitHeader, hitFooter := false, false
+		if len(oids) > 0 {
+			headerCount, hasCounts := entry.meta.HeaderCounts[pid]
+			for pos, oid := range oids {
+				if !affected[editorResourceID(oid)] {
+					continue
+				}
+				if !hasCounts {
+					hitHeader, hitFooter = true, true
+					break
+				}
+				if pos < headerCount {
+					hitHeader = true
+				} else {
+					hitFooter = true
+				}
+			}
+		}
+		if !hitHeader && !hitFooter {
+			kept = append(kept, entry)
+			continue
+		}
+		changed = true
+		if hitHeader {
+			clearHeaderFooterBand(&entry.meta.Rule.Header)
+		}
+		if hitFooter {
+			clearHeaderFooterBand(&entry.meta.Rule.Footer)
+		}
+		if !headerFooterRuleUsesBates(entry.meta.Rule) {
+			entry.meta.Rule.Bates.Prefix = ""
+			entry.meta.Rule.Bates.Suffix = ""
+		}
+		if !headerFooterRuleUsesToken(entry.meta.Rule, "filename") {
+			entry.meta.Rule.Filename = ""
+		}
+		if !headerFooterRuleUsesToken(entry.meta.Rule, "date") {
+			entry.meta.Rule.Date = ""
+		}
+		for p, list := range entry.refs {
+			hc, hasCounts := entry.meta.HeaderCounts[p]
+			if !hasCounts || (hitHeader && hitFooter) {
+				delete(entry.refs, p)
+				delete(entry.meta.HeaderCounts, p)
+				continue
+			}
+			hc = max(0, min(hc, len(list)))
+			var remaining []string
+			if hitHeader {
+				remaining = list[hc:]
+				hc = 0
+			} else {
+				remaining = list[:hc]
+			}
+			if len(remaining) == 0 {
+				delete(entry.refs, p)
+				delete(entry.meta.HeaderCounts, p)
+			} else {
+				entry.refs[p] = append([]string(nil), remaining...)
+				entry.meta.HeaderCounts[p] = hc
+			}
+		}
+		rule := entry.meta.Rule
+		if !rule.Header.HasContent(rule.DifferentFirst, rule.DifferentOddEven) && !rule.Footer.HasContent(rule.DifferentFirst, rule.DifferentOddEven) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if !changed {
+		return nil
+	}
+	return e.writeHeaderFooterEntries(ctx, kept, tagIndices)
 }
 
 // RefreshHeaderFooter 按当前文档页面顺序与总页数重新计算并刷新全部托管页眉页脚与贝茨编号，整批写入单步撤销事务
@@ -1159,23 +1539,19 @@ func (e *Editor) RefreshHeaderFooter(ctx context.Context) error {
 		}
 		pageIndexByID := e.headerFooterPageIndexMap()
 		hydrated := make([]HeaderFooterRule, len(entries))
-		prevShrunk := make(map[string]bool)
 		for i, entry := range entries {
 			hydrated[i] = e.hydrateHeaderFooterFonts(entry, pageIndexByID)
-			for _, pid := range entry.meta.ShrunkPages {
-				prevShrunk[editorResourceID(pid)] = true
-			}
 		}
 		now := time.Now()
 		nextEntries := make([]headerFooterStoredEntry, len(entries))
 		copy(nextEntries, entries)
 		for i, rule := range hydrated {
+			otherShrunk := collectOtherHeaderFooterShrunk(nextEntries, i)
 			otherRefsByPage := collectOtherHeaderFooterRefs(nextEntries, i)
-			updated, _, err := e.applySingleHeaderFooterRule(ctx, rule.Normalize(), entries[i].refs, prevShrunk, otherRefsByPage, true, now)
+			updated, _, err := e.applySingleHeaderFooterRule(ctx, rule.Normalize(), entries[i].refs, entries[i].meta.Shrunk, otherShrunk, otherRefsByPage, true, now)
 			if err != nil {
 				return err
 			}
-			updated.meta.ShrunkPages = mergeHeaderFooterShrunkPages(updated.meta.ShrunkPages, entries[i].meta.ShrunkPages, pageIndexByID)
 			nextEntries[i] = updated
 		}
 		return e.writeHeaderFooterEntries(ctx, nextEntries, tagIndices)

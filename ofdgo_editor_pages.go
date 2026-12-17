@@ -1295,7 +1295,7 @@ func (e *Editor) transformPageDestinationsBatch(targets map[string]Matrix) error
 					}
 				}
 				if docModified {
-					if err := e.commitLayerTemplateParts(e.source.reader, map[string][]byte{e.source.reader.documentRoot: curData}); err != nil {
+					if err := e.commitAnnotationParts(e.source, map[string][]byte{e.source.reader.documentRoot: curData}); err != nil {
 						return err
 					}
 				}
@@ -1404,7 +1404,7 @@ func (e *Editor) transformPageDestinationsBatch(targets map[string]Matrix) error
 			}
 		}
 		if len(tplParts) > 0 {
-			if err := e.commitLayerTemplateParts(e.source.reader, tplParts); err != nil {
+			if err := e.commitAnnotationParts(e.source, tplParts); err != nil {
 				return err
 			}
 		}

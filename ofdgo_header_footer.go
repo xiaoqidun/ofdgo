@@ -182,12 +182,20 @@ type HeaderFooterResult struct {
 	NextBates    int    `json:"nextBates,omitempty"`
 }
 
+// headerFooterShrinkState 记录单页避让缩容变换参数与原模板映射
+type headerFooterShrinkState struct {
+	Scale          float64           `json:"scale"`
+	TX             float64           `json:"tx"`
+	TY             float64           `json:"ty"`
+	TemplateRemaps map[string]string `json:"templateRemaps,omitempty"`
+}
+
 // headerFooterMetadata 持久化到内部标引的规则语义，不包含字体资源编号
 type headerFooterMetadata struct {
-	Version      int              `json:"version"`
-	Rule         HeaderFooterRule `json:"rule"`
-	ShrunkPages  []string         `json:"shrunkPages,omitempty"`
-	HeaderCounts map[string]int   `json:"headerCounts,omitempty"`
+	Version      int                                `json:"version"`
+	Rule         HeaderFooterRule                   `json:"rule"`
+	Shrunk       map[string]headerFooterShrinkState `json:"shrunk,omitempty"`
+	HeaderCounts map[string]int                     `json:"headerCounts,omitempty"`
 }
 
 // headerFooterStoredEntry 表示内存中解析出的单条托管规则及其跨页对象绑定
@@ -486,11 +494,18 @@ func validateHeaderFooterBand(side string, band HeaderFooterBand) error {
 // 入参: rule 规则模型
 // 返回: bool 是否使用贝茨编号
 func headerFooterRuleUsesBates(rule HeaderFooterRule) bool {
-	hasBatesToken := func(tmpl string) bool {
+	return headerFooterRuleUsesToken(rule, "bates")
+}
+
+// headerFooterRuleUsesToken 判断规则的任意有效槽位是否包含指定占位符名称
+// 入参: rule 规则模型, name 占位符名称
+// 返回: bool 是否包含占位符
+func headerFooterRuleUsesToken(rule HeaderFooterRule, name string) bool {
+	hasToken := func(tmpl string) bool {
 		for i := 0; i < len(tmpl); {
 			if tmpl[i] == '{' {
 				if end := strings.IndexByte(tmpl[i:], '}'); end > 1 {
-					if strings.EqualFold(strings.TrimSpace(tmpl[i+1:i+end]), "bates") {
+					if strings.EqualFold(strings.TrimSpace(tmpl[i+1:i+end]), name) {
 						return true
 					}
 					i += end + 1
@@ -502,7 +517,7 @@ func headerFooterRuleUsesBates(rule HeaderFooterRule) bool {
 		return false
 	}
 	checkSlots := func(s HeaderFooterSlots) bool {
-		return hasBatesToken(s.Left) || hasBatesToken(s.Center) || hasBatesToken(s.Right)
+		return hasToken(s.Left) || hasToken(s.Center) || hasToken(s.Right)
 	}
 	checkBand := func(b HeaderFooterBand) bool {
 		if checkSlots(b.Normal) {
@@ -514,6 +529,15 @@ func headerFooterRuleUsesBates(rule HeaderFooterRule) bool {
 		return rule.DifferentOddEven && checkSlots(b.Even)
 	}
 	return checkBand(rule.Header) || checkBand(rule.Footer)
+}
+
+// clearHeaderFooterBand 清空单侧页眉或页脚带的全部文本槽位与分隔线
+// 入参: band 目标页眉或页脚带指针
+func clearHeaderFooterBand(band *HeaderFooterBand) {
+	band.Normal = HeaderFooterSlots{}
+	band.First = HeaderFooterSlots{}
+	band.Even = HeaderFooterSlots{}
+	band.Line.Style = HeaderFooterLineNone
 }
 
 // expandHeaderFooterTemplate 展开页眉页脚槽位中的全部内置变量占位符
@@ -995,25 +1019,60 @@ func collectOtherHeaderFooterRefs(entries []headerFooterStoredEntry, skipIdx int
 	return otherRefsByPage
 }
 
-// mergeHeaderFooterShrunkPages 将历史已缩容页标识按O(N)去重合并并过滤已删除页面
-// 入参: dst 当前缩容记录, prev 历史缩容记录, validPages 当前有效页标识集合
-// 返回: []string 合并后的缩容页标识切片
-func mergeHeaderFooterShrunkPages(dst, prev []string, validPages map[string]int) []string {
-	seen := make(map[string]bool, len(dst)+len(prev))
-	out := make([]string, 0, len(dst)+len(prev))
-	for _, list := range [][]string{dst, prev} {
-		for _, pid := range list {
-			key := editorResourceID(pid)
-			if key == "" || seen[key] {
-				continue
+// valid 判断缩容变换参数是否有效且为真实缩小变换
+// 返回: bool 参数是否有效
+func (s headerFooterShrinkState) valid() bool {
+	return finite(s.Scale) && finite(s.TX) && finite(s.TY) && s.Scale > 1e-6 && s.Scale < 1
+}
+
+// inverseMatrix 返回单页缩容变换对应的解析逆矩阵
+// 返回: Matrix 还原仿射矩阵
+func (s headerFooterShrinkState) inverseMatrix() Matrix {
+	inv := 1 / s.Scale
+	return Matrix{a: inv, d: inv, e: -s.TX * inv, f: -s.TY * inv}
+}
+
+// equalTransform 判断两次缩容的缩放与平移是否在误差容限内一致
+// 入参: other 待比较的缩容矩阵
+// 返回: bool 是否一致
+func (s headerFooterShrinkState) equalTransform(other Matrix) bool {
+	return math.Abs(s.Scale-other.a) <= 1e-5 && math.Abs(s.TX-other.e) <= 1e-3 && math.Abs(s.TY-other.f) <= 1e-3
+}
+
+// headerFooterShrinkMatrix 计算页面为避让页眉页脚所需的等比缩容仿射矩阵
+// 入参: phys 页面物理边界, headerRender 页眉构建结果, footerRender 页脚构建结果
+// 返回: Matrix 缩容矩阵, bool 是否需要缩容
+func headerFooterShrinkMatrix(phys Box, headerRender, footerRender headerFooterBandRender) (Matrix, bool) {
+	padTop := 0.0
+	if headerRender.active {
+		padTop = max(0, headerRender.bottom-phys.Y+2.0)
+	}
+	padBottom := 0.0
+	if footerRender.active {
+		padBottom = max(0, phys.Y+phys.H-footerRender.top+2.0)
+	}
+	if (padTop <= 0 && padBottom <= 0) || padTop+padBottom >= phys.H*0.6 {
+		return IdentityMatrix(), false
+	}
+	scale := (phys.H - padTop - padBottom) / phys.H
+	tx := phys.X + (phys.W-phys.W*scale)/2 - phys.X*scale
+	ty := phys.Y + padTop - phys.Y*scale
+	return Matrix{a: scale, d: scale, e: tx, f: ty}, true
+}
+
+// collectOtherHeaderFooterShrunk 汇总除指定索引外其他规则持有的已缩容页标识集合
+// 入参: entries 托管规则列表, skipIdx 需跳过的目标规则索引（负值表示不跳过）
+// 返回: map[string]bool 已缩容页标识集合
+func collectOtherHeaderFooterShrunk(entries []headerFooterStoredEntry, skipIdx int) map[string]bool {
+	out := make(map[string]bool)
+	for i, entry := range entries {
+		if i == skipIdx {
+			continue
+		}
+		for pid, rec := range entry.meta.Shrunk {
+			if key := editorResourceID(pid); key != "" && rec.valid() {
+				out[key] = true
 			}
-			if len(validPages) > 0 {
-				if _, ok := validPages[key]; !ok {
-					continue
-				}
-			}
-			seen[key] = true
-			out = append(out, key)
 		}
 	}
 	return out

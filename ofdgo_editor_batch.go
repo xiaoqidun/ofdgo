@@ -740,12 +740,24 @@ func (e *Editor) DeleteObjects(page int, ids []string) error {
 	if _, _, err := e.selectedObjects(page, ids); err != nil {
 		return err
 	}
-	if !e.hasRichTextMetadata(page, ids) {
+	hasRich := e.hasRichTextMetadata(page, ids)
+	hasHF, err := e.HasHeaderFooterRules(context.Background())
+	if err != nil {
+		return err
+	}
+	if !hasRich && !hasHF {
 		return e.deleteObjects(page, ids)
 	}
 	return e.Transaction(func(e *Editor) error {
-		if err := e.cleanupRichTextMetadata(page, ids); err != nil {
-			return err
+		if hasRich {
+			if err := e.cleanupRichTextMetadata(page, ids); err != nil {
+				return err
+			}
+		}
+		if hasHF {
+			if err := e.detachHeaderFooterObjects(context.Background(), page, ids); err != nil {
+				return err
+			}
 		}
 		return e.deleteObjects(page, ids)
 	})

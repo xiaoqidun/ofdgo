@@ -691,35 +691,59 @@ export class AlignmentIndex {
 	snap(box, tolerance) {
 		const lines = [], offset = { x: 0, y: 0 };
 		for (const [axis, size, cross, span] of [["x", "width", "y", "height"], ["y", "height", "x", "width"]]) {
-			const anchors = this[axis];
-			let best, distance = Infinity, rank = Infinity;
-			for (let edge = 0; edge < 3; edge++) {
-				const value = box[axis] + box[size] * edge / 2;
-				let low = 0, high = anchors.length;
-				while (low < high) {
-					const middle = (low + high) >> 1;
-					if (anchors[middle].position < value - tolerance[axis]) low = middle + 1;
-					else high = middle;
-				}
-				for (let i = low; i < anchors.length && anchors[i].position <= value + tolerance[axis]; i++) {
-					const anchor = anchors[i], delta = anchor.position - box[axis] - box[size] * edge / 2;
-					const next = Math.abs(delta), order = anchor.order * 3 + edge;
-					if (next > tolerance[axis] || next > distance || next === distance && order >= rank) continue;
-					best = anchor;
-					distance = next;
-					rank = order;
-					offset[axis] = delta;
-				}
-			}
+			const best = this.matchEdges(box, axis, size, [0, 1, 2], tolerance[axis]);
 			if (best) {
-				const { position, target } = best;
-				const from = Math.min(box[cross], target[cross]);
-				const to = Math.max(box[cross] + box[span], target[cross] + target[span]);
-				lines.push(axis === "x" ? `M${position} ${from}V${to}` : `M${from} ${position}H${to}`);
+				offset[axis] = best.delta;
+				lines.push(alignmentGuidePath(axis, best.position, best.target, box));
 			}
 		}
 		return { ...offset, path: lines.join("") };
 	}
+
+	snapEdges(box, edges, tolerance) {
+		const xEdges = [];
+		if (edges.left) xEdges.push(0);
+		if (edges.right) xEdges.push(2);
+		const yEdges = [];
+		if (edges.top) yEdges.push(0);
+		if (edges.bottom) yEdges.push(2);
+		return {
+			x: xEdges.length ? this.matchEdges(box, "x", "width", xEdges, tolerance.x) : null,
+			y: yEdges.length ? this.matchEdges(box, "y", "height", yEdges, tolerance.y) : null,
+		};
+	}
+
+	matchEdges(box, axis, size, edges, tolerance) {
+		if (!(tolerance > 0)) return null;
+		const anchors = this[axis];
+		let best = null, distance = Infinity, rank = Infinity;
+		for (let e = 0; e < edges.length; e++) {
+			const edge = edges[e];
+			const value = box[axis] + box[size] * edge / 2;
+			let low = 0, high = anchors.length;
+			while (low < high) {
+				const middle = (low + high) >> 1;
+				if (anchors[middle].position < value - tolerance) low = middle + 1;
+				else high = middle;
+			}
+			for (let i = low; i < anchors.length && anchors[i].position <= value + tolerance; i++) {
+				const anchor = anchors[i], delta = anchor.position - value;
+				const next = Math.abs(delta), order = anchor.order * 3 + edge;
+				if (next > tolerance || next > distance || next === distance && order >= rank) continue;
+				best = { edge, delta, position: anchor.position, target: anchor.target, dist: next };
+				distance = next;
+				rank = order;
+			}
+		}
+		return best;
+	}
+}
+
+function alignmentGuidePath(axis, position, target, box) {
+	const cross = axis === "x" ? "y" : "x", span = axis === "x" ? "height" : "width";
+	const from = Math.min(box[cross], target[cross]);
+	const to = Math.max(box[cross] + box[span], target[cross] + target[span]);
+	return axis === "x" ? `M${position} ${from}V${to}` : `M${from} ${position}H${to}`;
 }
 
 export class ObjectIndex {
@@ -2408,12 +2432,8 @@ export class CanvasEditor {
 			const from = pagePoint(event.clientX, event.clientY, rect, item.page, rotation);
 			const startAngle = Math.atan2(from.y - center.y, from.x - center.x) * 180 / Math.PI;
 			const baseAngle = item.items ? 0 : item.angle || 0;
-			const tip = document.createElement("div");
-			tip.className = "edit-angle-tip";
-			tip.hidden = true;
-			item.surface.append(tip);
 			item.surface.classList.add("edit-rotating");
-			this.drag = { item, rotate: true, pointerID: event.pointerId, rect, rotation, center, startAngle, baseAngle, delta: 0, tip,
+			this.drag = { item, rotate: true, pointerID: event.pointerId, rect, rotation, center, startAngle, baseAngle, delta: 0,
 				clientX: event.clientX, clientY: event.clientY };
 			this.viewer.setPointerCapture(event.pointerId);
 			return;
@@ -2619,6 +2639,7 @@ export class CanvasEditor {
 			const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
 			this.crop.box = cropBox(drag.box, this.crop.item.imageBounds, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
 			this.paintCrop();
+			this.showDragTip(drag, event.clientX, event.clientY, `${this.crop.box.width.toFixed(1)} × ${this.crop.box.height.toFixed(1)} mm`);
 			this.autoScroll(drag);
 			return;
 		}
@@ -2650,11 +2671,7 @@ export class CanvasEditor {
 			this.place(drag.item, { x: 0, y: 0, scale: 1, angle: delta, center: drag.center });
 			const display = drag.item.items ? delta : normalizeAngle(drag.baseAngle + delta);
 			const rounded = Math.round(display * 10) / 10;
-			drag.tip.textContent = `${drag.item.items && rounded > 0 ? "+" : ""}${rounded}°`;
-			drag.tip.hidden = false;
-			drag.tip.style.left = `${to.x * PX_PER_MM}px`;
-			drag.tip.style.top = `${to.y * PX_PER_MM}px`;
-			drag.tip.style.transform = `translate(-50%, -150%) rotate(${-drag.rotation}deg)`;
+			this.showDragTip(drag, event.clientX, event.clientY, `${drag.item.items && rounded > 0 ? "+" : ""}${rounded}°`);
 			return;
 		}
 		if (!drag.change && !drag.box && Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < 3) {
@@ -2681,10 +2698,13 @@ export class CanvasEditor {
 				Object.assign(drag.item.node.style, { left: `${bounds.x * PX_PER_MM}px`, top: `${bounds.y * PX_PER_MM}px`,
 					width: `${bounds.width * PX_PER_MM}px`, height: `${bounds.height * PX_PER_MM}px` });
 				this.placeTextHandles(drag.item, box, bounds);
+				this.showDragTip(drag, event.clientX, event.clientY, `${box.width.toFixed(1)} × ${box.height.toFixed(1)} mm`);
 				return;
 			}
-			drag.box = reshapeBox({ geometry: drag.item }, to.x - from.x, 0, drag.corner, false);
+			const box = reshapeBox({ geometry: drag.item }, to.x - from.x, 0, drag.corner, false);
+			drag.box = this.snapBoxResize(drag, box, drag.corner, Math.min(1, drag.item.width), 0, false, event.altKey);
 			Object.assign(drag.item.node.style, { left: `${drag.box.x * PX_PER_MM}px`, width: `${drag.box.width * PX_PER_MM}px` });
+			this.showDragTip(drag, event.clientX, event.clientY, `${drag.box.width.toFixed(1)} × ${drag.item.height.toFixed(1)} mm`);
 			return;
 		}
 		if (drag.item.type === "TableObject" && drag.item.table?.matrix && drag.corner.length === 1) {
@@ -2701,6 +2721,16 @@ export class CanvasEditor {
 				if (drag.corner === "n") box.y = table.height - minH;
 				box.height = minH;
 			}
+			const [ta, tb, tc, td] = table.matrix;
+			const axisAligned = Math.abs(tb) <= 1e-5 && Math.abs(tc) <= 1e-5 && ta > 1e-6 && td > 1e-6;
+			if (axisAligned) {
+				const pageBox = { x: table.matrix[4] + box.x * ta, y: table.matrix[5] + box.y * td, width: box.width * ta, height: box.height * td };
+				const snapped = this.snapBoxResize(drag, pageBox, drag.corner, minW * ta, minH * td, false, event.altKey);
+				box.x = (snapped.x - table.matrix[4]) / ta;
+				box.y = (snapped.y - table.matrix[5]) / td;
+				box.width = snapped.width / ta;
+				box.height = snapped.height / td;
+			}
 			drag.box = box;
 			this.placeTable(drag.item, drag.box);
 			if (table.width > 1e-6 && table.height > 1e-6) {
@@ -2708,11 +2738,13 @@ export class CanvasEditor {
 				const transform = matrix.translate(drag.box.x, drag.box.y).scale(sx, sy).multiply(matrix.inverse());
 				drag.item.artwork?.setAttribute("transform", `matrix(${[transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ")})`);
 			}
+			this.showDragTip(drag, event.clientX, event.clientY, `${(box.width * Math.hypot(ta, tb)).toFixed(1)} × ${(box.height * Math.hypot(tc, td)).toFixed(1)} mm`);
 			return;
 		}
 		if (canEditObject(drag.item, "stretch") && drag.corner.length === 1) {
 			drag.item.previewed = true;
-			drag.box = reshapeBox({ geometry: drag.item }, to.x - from.x, to.y - from.y, drag.corner, false);
+			const rawBox = reshapeBox({ geometry: drag.item }, to.x - from.x, to.y - from.y, drag.corner, false);
+			drag.box = this.snapBoxResize(drag, rawBox, drag.corner, Math.min(1, drag.item.width), Math.min(1, drag.item.height), false, event.altKey);
 			const sx = drag.item.width > 1e-6 ? drag.box.width / drag.item.width : 1;
 			const sy = drag.item.height > 1e-6 ? drag.box.height / drag.item.height : 1;
 			Object.assign(drag.item.node.style, { left: `${drag.box.x * PX_PER_MM}px`, top: `${drag.box.y * PX_PER_MM}px`,
@@ -2720,6 +2752,7 @@ export class CanvasEditor {
 			if (drag.item.width > 1e-6 && drag.item.height > 1e-6) {
 				drag.item.artwork?.setAttribute("transform", `translate(${drag.box.x - drag.item.x * sx} ${drag.box.y - drag.item.y * sy}) scale(${sx} ${sy})`);
 			}
+			this.showDragTip(drag, event.clientX, event.clientY, `${drag.box.width.toFixed(1)} × ${drag.box.height.toFixed(1)} mm`);
 			return;
 		}
 		if (drag.item.oriented && drag.corner) {
@@ -2732,13 +2765,24 @@ export class CanvasEditor {
 				const transform = matrix.translate(drag.box.x - frame.box.x * sx, drag.box.y - frame.box.y * sy).scale(sx, sy).multiply(matrix.inverse());
 				drag.item.artwork?.setAttribute("transform", `matrix(${[transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ")})`);
 			}
+			const [fa, fb, fc, fd] = frame.matrix;
+			this.showDragTip(drag, event.clientX, event.clientY, `${(drag.box.width * Math.hypot(fa, fb)).toFixed(1)} × ${(drag.box.height * Math.hypot(fc, fd)).toFixed(1)} mm`);
 			return;
 		}
 		if (drag.item.shape && drag.corner) {
 			drag.item.previewed = true;
-			drag.box = reshapeBox(drag.item, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
-			const original = drag.item.geometry, box = drag.box || original;
-			this.placeShape(drag.item, box);
+			let box = reshapeBox(drag.item, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
+			if (box) {
+				if (lineShape(drag.item.shape)) {
+					box = this.snapLineEndpoint(drag, box, drag.corner, event.altKey || event.shiftKey);
+				} else {
+					const orig = drag.item.geometry;
+					box = this.snapBoxResize(drag, box, drag.corner, Math.min(1, orig.width), Math.min(1, orig.height), event.shiftKey && drag.corner.length === 2, event.altKey, orig);
+				}
+			}
+			drag.box = box;
+			const original = drag.item.geometry, drawBox = drag.box || original;
+			this.placeShape(drag.item, drawBox);
 			if (lineShape(drag.item.shape)) {
 				if (!drag.preview) {
 					const shapeNode = drag.item.artwork?.matches?.("path, line") ? drag.item.artwork : drag.item.artwork?.querySelector?.("path, line");
@@ -2761,24 +2805,30 @@ export class CanvasEditor {
 						drag.item.artwork.style.visibility = "hidden";
 					}
 				}
-				paintShape(drag.previewNode, drag.item.shape, box);
+				paintShape(drag.previewNode, drag.item.shape, drawBox);
+				this.showDragTip(drag, event.clientX, event.clientY, formatLineTip(drawBox.width, drawBox.height));
 				return;
 			}
 			if (original.width > 1e-6 && original.height > 1e-6) {
-				const a = box.width / original.width, d = box.height / original.height;
-				const x = box.x - a * original.x, y = box.y - d * original.y;
+				const a = drawBox.width / original.width, d = drawBox.height / original.height;
+				const x = drawBox.x - a * original.x, y = drawBox.y - d * original.y;
 				drag.item.artwork?.setAttribute("transform", `matrix(${a} 0 0 ${d} ${x} ${y})`);
 			}
+			this.showDragTip(drag, event.clientX, event.clientY, `${drawBox.width.toFixed(1)} × ${drawBox.height.toFixed(1)} mm`);
 			return;
 		}
-		const transform = drag.item.type === "TextObject" ? textTransform
-			: (drag.item.frame || drag.item.type === "TableObject" && drag.item.table?.matrix) && drag.corner ? frameTransform : objectTransform;
+		const usesFrame = Boolean((drag.item.frame || drag.item.type === "TableObject" && drag.item.table?.matrix) && drag.corner);
+		const transform = drag.item.type === "TextObject" ? textTransform : usesFrame ? frameTransform : objectTransform;
 		drag.change = transform(drag.item, to.x - from.x, to.y - from.y, drag.corner);
 		if (!drag.corner) {
 			if (!drag.proxyOverlay) this.mountDragProxy(drag);
 			drag.axis = event.shiftKey ? Math.abs(drag.change.x) >= Math.abs(drag.change.y) ? "x" : "y" : "";
 			if (drag.axis) drag.change[drag.axis === "x" ? "y" : "x"] = 0;
 			this.snap(drag, event.altKey);
+			this.showDragTip(drag, event.clientX, event.clientY, `${(drag.item.x + drag.change.x).toFixed(1)}, ${(drag.item.y + drag.change.y).toFixed(1)} mm`);
+		} else {
+			if (!usesFrame) this.snapTransformResize(drag, event.altKey);
+			this.showDragTip(drag, event.clientX, event.clientY, `${(drag.item.width * drag.change.scale).toFixed(1)} × ${(drag.item.height * drag.change.scale).toFixed(1)} mm`);
 		}
 		this.place(drag.item, drag.change);
 	}
@@ -2841,31 +2891,208 @@ export class CanvasEditor {
 		});
 	}
 
-	snap(drag, bypass = false) {
-		const { item, rect, rotation, change } = drag;
-		if (!bypass && !drag.alignment) {
-			const page = item.surface ? this.pages.get(item.surface) : null;
-			const selKey = (item.items || [item]).map(m => m.id).join("\0");
-			if (page?.cachedAlignment && page.cachedAlignment.selKey === selKey && page.cachedAlignment.rectVer === this.rectVersion) {
-				drag.alignment = page.cachedAlignment.index;
-			} else {
-				drag.alignment = this.buildAlignmentIndex(item, rect, rotation);
-			}
+	showDragTip(drag, clientX, clientY, text) {
+		if (!text) {
+			if (drag.tip) drag.tip.hidden = true;
+			return;
 		}
-		const { x, y, path } = bypass ? { x: 0, y: 0, path: "" } : drag.alignment.snap({ ...item, x: item.x + change.x, y: item.y + change.y }, {
-			x: drag.axis === "y" ? 0 : 4 * item.page.width / (rotation % 180 ? rect.height : rect.width),
-			y: drag.axis === "x" ? 0 : 4 * item.page.height / (rotation % 180 ? rect.width : rect.height),
-		});
-		change.x += x;
-		change.y += y;
+		let tip = drag.tip;
+		if (!tip) {
+			tip = document.createElement("div");
+			tip.className = "edit-drag-tip";
+			document.body.append(tip);
+			drag.tip = tip;
+		}
+		tip.textContent = text;
+		tip.hidden = false;
+		const width = tip.offsetWidth || 96, height = tip.offsetHeight || 22;
+		const left = Math.min(Math.max(8, clientX + 14), Math.max(8, window.innerWidth - width - 8));
+		const top = clientY - height - 14 >= 8 ? clientY - height - 14 : Math.min(window.innerHeight - height - 8, clientY + 18);
+		tip.style.left = `${left}px`;
+		tip.style.top = `${top}px`;
+	}
+
+	ensureAlignment(drag, target = drag.item) {
+		if (drag.alignment) return drag.alignment;
+		const surface = target?.surface || drag.surface, page = target?.page || drag.page;
+		if (target) {
+			const pageEntry = surface ? this.pages.get(surface) : null;
+			const selKey = (target.items || [target]).map(m => m.id).join("\0");
+			if (pageEntry?.cachedAlignment && pageEntry.cachedAlignment.selKey === selKey && pageEntry.cachedAlignment.rectVer === this.rectVersion) {
+				drag.alignment = pageEntry.cachedAlignment.index;
+				return drag.alignment;
+			}
+			drag.alignment = this.buildAlignmentIndex(target, drag.rect, drag.rotation);
+		} else {
+			drag.alignment = this.buildAlignmentIndex({ surface, page }, drag.rect, drag.rotation);
+		}
+		return drag.alignment;
+	}
+
+	alignmentTolerance(drag, page = drag.item?.page || drag.page) {
+		return {
+			x: 4 * page.width / (drag.rotation % 180 ? drag.rect.height : drag.rect.width),
+			y: 4 * page.height / (drag.rotation % 180 ? drag.rect.width : drag.rect.height),
+		};
+	}
+
+	showGuides(drag, surface, page, path) {
 		if (!drag.guides && path) {
-			drag.guides = this.createPreview(item.surface, item.page, "path", {
+			drag.guides = this.createPreview(surface, page, "path", {
 				fill: false, stroke: true, strokeColor: "var(--accent)", lineWidth: 1,
 			});
 			drag.guides.node.setAttribute("vector-effect", "non-scaling-stroke");
 			drag.guides.node.setAttribute("stroke-dasharray", "4 3");
 		}
 		drag.guides?.node.setAttribute("d", path);
+	}
+
+	snap(drag, bypass = false) {
+		const { item, change } = drag;
+		if (bypass) {
+			this.showGuides(drag, item.surface, item.page, "");
+			return;
+		}
+		const alignment = this.ensureAlignment(drag, item);
+		const tol = this.alignmentTolerance(drag, item.page);
+		const { x, y, path } = alignment.snap({ ...item, x: item.x + change.x, y: item.y + change.y }, {
+			x: drag.axis === "y" ? 0 : tol.x,
+			y: drag.axis === "x" ? 0 : tol.y,
+		});
+		change.x += x;
+		change.y += y;
+		this.showGuides(drag, item.surface, item.page, path);
+	}
+
+	snapBoxResize(drag, box, corner, minWidth, minHeight, proportional, bypass, origin = null) {
+		const { item } = drag;
+		if (bypass) {
+			this.showGuides(drag, item.surface, item.page, "");
+			return box;
+		}
+		const alignment = this.ensureAlignment(drag, item);
+		const tol = this.alignmentTolerance(drag, item.page);
+		const edges = { left: corner.includes("w"), right: corner.includes("e"), top: corner.includes("n"), bottom: corner.includes("s") };
+		const hit = alignment.snapEdges(box, edges, tol);
+		const next = { ...box };
+		const lines = [];
+		if (proportional && origin && origin.width > 1e-6 && origin.height > 1e-6 && edges.left !== edges.right && edges.top !== edges.bottom) {
+			const candidates = [];
+			if (hit.x) {
+				const w = edges.left ? box.width - hit.x.delta : box.width + hit.x.delta;
+				const scale = w / origin.width;
+				if (w >= minWidth && origin.height * scale >= minHeight) candidates.push({ axis: "x", hit: hit.x, scale, norm: hit.x.dist / tol.x });
+			}
+			if (hit.y) {
+				const h = edges.top ? box.height - hit.y.delta : box.height + hit.y.delta;
+				const scale = h / origin.height;
+				if (h >= minHeight && origin.width * scale >= minWidth) candidates.push({ axis: "y", hit: hit.y, scale, norm: hit.y.dist / tol.y });
+			}
+			candidates.sort((a, b) => a.norm - b.norm);
+			if (candidates.length) {
+				const chosen = candidates[0];
+				const w = origin.width * chosen.scale, h = origin.height * chosen.scale;
+				next.x = edges.left ? origin.x + origin.width - w : origin.x;
+				next.y = edges.top ? origin.y + origin.height - h : origin.y;
+				next.width = w;
+				next.height = h;
+				lines.push(alignmentGuidePath(chosen.axis, chosen.hit.position, chosen.hit.target, next));
+				const otherAxis = chosen.axis === "x" ? "y" : "x";
+				const otherHit = hit[otherAxis];
+				if (otherHit) {
+					const otherEdge = otherAxis === "x" ? (edges.left ? next.x : next.x + next.width) : (edges.top ? next.y : next.y + next.height);
+					if (Math.abs(otherHit.position - otherEdge) <= 0.05) {
+						lines.push(alignmentGuidePath(otherAxis, otherHit.position, otherHit.target, next));
+					}
+				}
+			}
+		} else {
+			if (hit.x) {
+				if (hit.x.edge === 0 && next.width - hit.x.delta >= minWidth) {
+					next.x += hit.x.delta;
+					next.width -= hit.x.delta;
+					lines.push(alignmentGuidePath("x", hit.x.position, hit.x.target, next));
+				} else if (hit.x.edge === 2 && next.width + hit.x.delta >= minWidth) {
+					next.width += hit.x.delta;
+					lines.push(alignmentGuidePath("x", hit.x.position, hit.x.target, next));
+				}
+			}
+			if (hit.y) {
+				if (hit.y.edge === 0 && next.height - hit.y.delta >= minHeight) {
+					next.y += hit.y.delta;
+					next.height -= hit.y.delta;
+					lines.push(alignmentGuidePath("y", hit.y.position, hit.y.target, next));
+				} else if (hit.y.edge === 2 && next.height + hit.y.delta >= minHeight) {
+					next.height += hit.y.delta;
+					lines.push(alignmentGuidePath("y", hit.y.position, hit.y.target, next));
+				}
+			}
+		}
+		this.showGuides(drag, item.surface, item.page, lines.join(""));
+		return next;
+	}
+
+	snapLineEndpoint(drag, box, corner, bypass) {
+		const { item } = drag;
+		if (bypass) {
+			this.showGuides(drag, item.surface, item.page, "");
+			return box;
+		}
+		const alignment = this.ensureAlignment(drag, item);
+		const tol = this.alignmentTolerance(drag, item.page);
+		const movingStart = corner === "start";
+		const mx = movingStart ? box.x : box.x + box.width;
+		const my = movingStart ? box.y : box.y + box.height;
+		const hit = alignment.snapEdges({ x: mx, y: my, width: 0, height: 0 }, { left: true, top: true }, tol);
+		const nx = mx + (hit.x?.delta || 0), ny = my + (hit.y?.delta || 0);
+		const fx = movingStart ? box.x + box.width : box.x;
+		const fy = movingStart ? box.y + box.height : box.y;
+		if (nx === fx && ny === fy) {
+			this.showGuides(drag, item.surface, item.page, "");
+			return box;
+		}
+		const next = movingStart ? { x: nx, y: ny, width: fx - nx, height: fy - ny } : { x: fx, y: fy, width: nx - fx, height: ny - fy };
+		const bounds = { x: Math.min(nx, fx), y: Math.min(ny, fy), width: Math.abs(nx - fx), height: Math.abs(ny - fy) };
+		const lines = [];
+		if (hit.x) lines.push(alignmentGuidePath("x", hit.x.position, hit.x.target, bounds));
+		if (hit.y) lines.push(alignmentGuidePath("y", hit.y.position, hit.y.target, bounds));
+		this.showGuides(drag, item.surface, item.page, lines.join(""));
+		return next;
+	}
+
+	snapTransformResize(drag, bypass) {
+		const { item, change, corner } = drag;
+		if (bypass || !(item.width > 1e-6 && item.height > 1e-6)) {
+			this.showGuides(drag, item.surface, item.page, "");
+			return;
+		}
+		const box = { x: item.x + change.x, y: item.y + change.y, width: item.width * change.scale, height: item.height * change.scale };
+		if (item.type === "TextObject" && (corner === "n" || corner === "s")) {
+			const alignment = this.ensureAlignment(drag, item);
+			const tol = this.alignmentTolerance(drag, item.page);
+			const hit = alignment.snapEdges(box, { top: corner === "n", bottom: corner === "s" }, tol);
+			if (hit.y) {
+				const h = corner === "n" ? box.height - hit.y.delta : box.height + hit.y.delta;
+				const minimum = Math.min(1, 1 / item.height);
+				const scale = Math.max(minimum, h / item.height);
+				change.scale = scale;
+				change.x = item.width * (1 - scale) / 2;
+				change.y = corner === "n" ? item.height * (1 - scale) : 0;
+				const next = { x: item.x + change.x, y: item.y + change.y, width: item.width * scale, height: item.height * scale };
+				this.showGuides(drag, item.surface, item.page, alignmentGuidePath("y", hit.y.position, hit.y.target, next));
+				return;
+			}
+			this.showGuides(drag, item.surface, item.page, "");
+			return;
+		}
+		const minimum = Math.min(1, 1 / Math.min(item.width, item.height));
+		const next = this.snapBoxResize(drag, box, corner, item.width * minimum, item.height * minimum, true, false, item);
+		if (next.width !== box.width || next.height !== box.height) {
+			const scale = next.width / item.width;
+			change.scale = scale;
+			change.x = next.x - item.x;
+			change.y = next.y - item.y;
+		}
 	}
 
 	end(event) {
@@ -2897,6 +3124,7 @@ export class CanvasEditor {
 		}
 		if (drag.crop) {
 			this.drag = null;
+			drag.tip?.remove();
 			this.releaseCapture(drag.pointerID);
 			this.syncActiveEditShells();
 			return;
@@ -2937,6 +3165,8 @@ export class CanvasEditor {
 		}
 		if (drag.shape) {
 			this.drag = null;
+			drag.tip?.remove();
+			drag.guides?.preview.remove();
 			this.releaseCapture(drag.pointerID);
 			this.syncActiveEditShells();
 			if (drag.annotation) {
@@ -2969,6 +3199,8 @@ export class CanvasEditor {
 		if (drag.corner && drag.box) {
 			this.drag = null;
 			drag.extent?.remove();
+			drag.tip?.remove();
+			drag.guides?.preview.remove();
 			this.releaseCapture(drag.pointerID);
 			this.syncActiveEditShells();
 			const frame = drag.item.textFrame;
@@ -2996,6 +3228,7 @@ export class CanvasEditor {
 		if (drag.change && (drag.change.x || drag.change.y || drag.change.scale !== 1)) {
 			this.drag = null;
 			drag.extent?.remove();
+			drag.tip?.remove();
 			drag.guides?.preview.remove();
 			this.releaseCapture(drag.pointerID);
 			const finishProxy = () => {
@@ -3577,6 +3810,20 @@ export class CanvasEditor {
 			}
 		}
 		to = clamp(to);
+		if (!event.altKey && !shift) {
+			const alignment = this.ensureAlignment(drag, null);
+			const tol = this.alignmentTolerance(drag, drag.page);
+			const hit = alignment.snapEdges({ x: to.x, y: to.y, width: 0, height: 0 }, { left: true, top: true }, tol);
+			if (hit.x) to.x = Math.max(0, Math.min(drag.page.width, to.x + hit.x.delta));
+			if (hit.y) to.y = Math.max(0, Math.min(drag.page.height, to.y + hit.y.delta));
+			const bounds = { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.abs(to.x - from.x), height: Math.abs(to.y - from.y) };
+			const lines = [];
+			if (hit.x) lines.push(alignmentGuidePath("x", hit.x.position, hit.x.target, bounds));
+			if (hit.y) lines.push(alignmentGuidePath("y", hit.y.position, hit.y.target, bounds));
+			this.showGuides(drag, drag.surface, drag.page, lines.join(""));
+		} else {
+			this.showGuides(drag, drag.surface, drag.page, "");
+		}
 		const x = Math.min(from.x, to.x), y = Math.min(from.y, to.y);
 		const width = Math.abs(to.x - from.x);
 		const height = drag.shape === "text" ? Math.min(Math.max(5, Math.abs(to.y - from.y)), Math.max(0, drag.page.height - y)) : Math.abs(to.y - from.y);
@@ -3587,6 +3834,10 @@ export class CanvasEditor {
 			: { x, y, width, height } : null;
 		paintShape(drag.node, drag.shape === "text" ? "rectangle" : drag.shape, lineShape(drag.shape)
 			? { x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y } : { x, y, width, height });
+		if (moved) {
+			this.showDragTip(drag, event.clientX, event.clientY, lineShape(drag.shape)
+				? formatLineTip(to.x - from.x, to.y - from.y) : `${width.toFixed(1)} × ${height.toFixed(1)} mm`);
+		}
 	}
 
 	modifierChange(event) {
@@ -4795,6 +5046,11 @@ export function textTransform(box, dx, dy, corner) {
 
 export function lineShape(shape) {
 	return shape === "line" || shape === "arrow" || shape === "double-arrow";
+}
+
+function formatLineTip(dx, dy) {
+	const angle = Math.round(normalizeAngle(Math.atan2(dy, dx) * 180 / Math.PI) * 10) / 10;
+	return `${Math.hypot(dx, dy).toFixed(1)} mm · ${angle}°`;
 }
 
 export function selectionBounds(items) {
@@ -6144,12 +6400,12 @@ export function createHeaderFooterController(deps) {
 				const next = snap(Math.max(2, Math.min(pw * 0.42, initL + dx)));
 				if (!hfState.footerStyleCustom) hfState.draft.header.marginLeft = hfState.draft.footer.marginLeft = next;
 				else hfBandObj().marginLeft = next;
-				hfShowTip(ev.clientX, ev.clientY, `左边 ${next.toFixed(1)} mm`);
+				hfShowTip(ev.clientX, ev.clientY, `左距 ${next.toFixed(1)} mm`);
 			} else if (guide === "right") {
 				const next = snap(Math.max(2, Math.min(pw * 0.42, initR - dx)));
 				if (!hfState.footerStyleCustom) hfState.draft.header.marginRight = hfState.draft.footer.marginRight = next;
 				else hfBandObj().marginRight = next;
-				hfShowTip(ev.clientX, ev.clientY, `右边 ${next.toFixed(1)} mm`);
+				hfShowTip(ev.clientX, ev.clientY, `右距 ${next.toFixed(1)} mm`);
 			}
 			refreshAllLayers();
 		};
@@ -6206,18 +6462,16 @@ export function createHeaderFooterController(deps) {
 		layer.addEventListener("click", stop);
 		const veil = document.createElement("div");
 		veil.className = "edit-hf-veil";
-		veil.title = "点击正文区保存并返回";
-		const makeGuide = (cls, title, type) => {
+		const makeGuide = (cls, type) => {
 			const node = document.createElement("div");
 			node.className = cls;
-			node.title = title;
 			node.addEventListener("pointerdown", ev => startGuideDrag(ev, type, pageIdx, surface));
 			return node;
 		};
-		const guideHTop = makeGuide("edit-hf-guide-h", "拖动调整顶距", "header");
-		const guideHBot = makeGuide("edit-hf-guide-h", "拖动调整底距", "footer");
-		const guideVLeft = makeGuide("edit-hf-guide-v", "拖动调整左边距", "left");
-		const guideVRight = makeGuide("edit-hf-guide-v", "拖动调整右边距", "right");
+		const guideHTop = makeGuide("edit-hf-guide-h", "header");
+		const guideHBot = makeGuide("edit-hf-guide-h", "footer");
+		const guideVLeft = makeGuide("edit-hf-guide-v", "left");
+		const guideVRight = makeGuide("edit-hf-guide-v", "right");
 		const buildBand = bandKey => {
 			const bandEl = document.createElement("div");
 			bandEl.className = `edit-hf-band is-${bandKey}`;
@@ -6275,6 +6529,13 @@ export function createHeaderFooterController(deps) {
 						const idx = order.findIndex(([b, s]) => b === bandKey && s === slotKey);
 						const next = order[(idx + (ev.shiftKey ? -1 : 1) + order.length) % order.length];
 						locateBand(next[0], next[1], pageIdx);
+					} else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
+						const formatKey = { b: "bold", i: "italic", u: "underline" }[ev.key.toLowerCase()];
+						if (formatKey) {
+							ev.preventDefault();
+							ev.stopPropagation();
+							controller.toggleFormat(formatKey);
+						}
 					}
 				});
 				bandEl.append(slotEl);
