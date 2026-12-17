@@ -63,6 +63,13 @@ type headerFooterActionInfo struct {
 	ManagedObjects map[string]map[string][]string `json:"managedObjects,omitempty"`
 }
 
+// flowContentActionInfo 携带文档编辑状态、流式排版统计结果与新创建对象选区
+type flowContentActionInfo struct {
+	editorInfo
+	Flow        ofdgo.FlowResult `json:"flow"`
+	SelectedIDs []string         `json:"selectedIDs,omitempty"`
+}
+
 // newTableBorderNoneMap 创建不可见单元格边框的独立摘要映射
 // 返回: map[string]any 不可见边框摘要
 func newTableBorderNoneMap() map[string]any {
@@ -8346,4 +8353,119 @@ func (e *businessEngine) headerFooterAction(args []platformValue) (any, error) {
 	default:
 		return nil, fmt.Errorf("unsupported header/footer action %q", action)
 	}
+}
+
+// appendFlowContent 按流式文档规范自动分页排布标题、正文、列表、分隔线、表格与页眉页脚
+// 入参: args 起始页码、起始纵坐标毫米、JSON流式文档规范、可选默认字体字节、可选多字体映射数组
+// 返回: any 带流式排版统计信息的编辑摘要, error 参数或执行错误
+func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
+	if len(args) < 3 {
+		return nil, fmt.Errorf("missing flow content arguments")
+	}
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	startPage := -1
+	if args[0].Type() == platformTypeNumber {
+		startPage = args[0].Int()
+	}
+	startY := 0.0
+	if args[1].Type() == platformTypeNumber {
+		startY = args[1].Float()
+	}
+	payload := optionalString(args[2])
+	var spec ofdgo.FlowDocument
+	if err := json.Unmarshal([]byte(payload), &spec); err != nil {
+		return nil, fmt.Errorf("invalid flow document: %w", err)
+	}
+	if err := spec.Validate(); err != nil {
+		return nil, err
+	}
+	var fontData []byte
+	if len(args) > 3 && !isNilValue(args[3]) {
+		data, err := e.bytesFromJS(args[3])
+		if err != nil {
+			return nil, err
+		}
+		fontData = data
+	}
+	type extraFontItem struct {
+		key  string
+		data []byte
+	}
+	var extraFonts []extraFontItem
+	if len(args) > 4 && isArrayValue(args[4]) {
+		seen := make(map[string]struct{}, args[4].Length())
+		for index := 0; index < args[4].Length(); index++ {
+			entry := args[4].Index(index)
+			if isNilValue(entry) || entry.Type() != platformTypeObject {
+				continue
+			}
+			key := strings.TrimSpace(optionalString(entry.Get("key")))
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			data, err := e.bytesFromJS(entry.Get("data"))
+			if err != nil {
+				return nil, err
+			}
+			if len(data) > 0 {
+				seen[key] = struct{}{}
+				extraFonts = append(extraFonts, extraFontItem{key: key, data: data})
+			}
+		}
+	}
+	var flowRes ofdgo.FlowResult
+	result, err := e.changeObjects(func() error {
+		if len(extraFonts) > 0 {
+			fontMap := make(map[string]string, len(extraFonts))
+			for _, item := range extraFonts {
+				fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: item.data}, 0)
+				if err != nil {
+					return err
+				}
+				fontMap[item.key] = fontID
+			}
+			if id, ok := fontMap[strings.TrimSpace(spec.Font)]; ok {
+				spec.Font = id
+			}
+			for i := range spec.Blocks {
+				if id, ok := fontMap[strings.TrimSpace(spec.Blocks[i].Font)]; ok {
+					spec.Blocks[i].Font = id
+				}
+			}
+			if spec.HeaderFooter != nil {
+				if id, ok := fontMap[strings.TrimSpace(spec.HeaderFooter.Header.Font)]; ok {
+					spec.HeaderFooter.Header.Font = id
+				}
+				if id, ok := fontMap[strings.TrimSpace(spec.HeaderFooter.Footer.Font)]; ok {
+					spec.HeaderFooter.Footer.Font = id
+				}
+			}
+		}
+		if len(fontData) > 0 && strings.TrimSpace(spec.Font) == "" {
+			fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if err != nil {
+				return err
+			}
+			spec.Font = fontID
+		}
+		res, err := e.currentEditor.AppendFlowContent(e.operationContext(), startPage, startY, spec)
+		if err != nil {
+			return err
+		}
+		flowRes = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return flowContentActionInfo{
+		editorInfo:  result.(editorInfo),
+		Flow:        flowRes,
+		SelectedIDs: flowRes.ObjectIDs,
+	}, nil
 }

@@ -64,7 +64,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
 	"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp",
 ]);
-const ONE_WAY_HOST_METHODS = new Set(["release", "drop.release", "title", "window.drag", "engine.cancel"]);
+const ONE_WAY_HOST_METHODS = new Set(["release", "drop.release", "title", "window.drag", "engine.cancel", "intelligence.cancel"]);
 const SOURCE_REPLACE_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument",
 ]);
@@ -2258,6 +2258,134 @@ export function saveFilePicker(options) {
 
 export function directoryPicker() {
 	return nativeHost ? nativeHost.directoryPicker() : window.showDirectoryPicker({mode:"readwrite"});
+}
+
+let aiStreamSeq = 0;
+let aiEventBound = false;
+const aiStreamListeners = new Map();
+
+function ensureNativeAIEvents() {
+	if (aiEventBound) return;
+	aiEventBound = true;
+	nativeHost.bridge.on("ofdgo.intelligence", payload => {
+		const handler = payload?.id ? aiStreamListeners.get(payload.id) : null;
+		if (handler) handler(payload);
+	});
+}
+
+function fetchInit(req, signal) {
+	const method = req.method || "POST";
+	return {
+		method,
+		headers: req.headers || {},
+		body: method.toUpperCase() === "GET" ? undefined : (req.body || ""),
+		signal,
+	};
+}
+
+export async function aiFetch(req, signal) {
+	if (nativeHost) {
+		return await nativeHost.call("intelligence.fetch", {
+			url: req.url,
+			method: req.method || "POST",
+			headers: req.headers || {},
+			body: req.body || "",
+		}, signal);
+	}
+	const resp = await fetch(req.url, fetchInit(req, signal));
+	return {
+		status: resp.status,
+		ok: resp.ok,
+		body: await resp.text(),
+	};
+}
+
+export async function aiStream(req, onLine, signal) {
+	if (nativeHost) {
+		ensureNativeAIEvents();
+		const id = `ai-${++aiStreamSeq}`;
+		return await new Promise((resolve, reject) => {
+			let settled = false;
+			const cleanup = () => {
+				aiStreamListeners.delete(id);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const finish = (err = null) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				if (err) reject(err);
+				else resolve();
+			};
+			const onAbort = () => {
+				nativeHost.notify("intelligence.cancel", { id });
+				finish(new DOMException("已中止请求", "AbortError"));
+			};
+			if (signal?.aborted) {
+				finish(new DOMException("已中止请求", "AbortError"));
+				return;
+			}
+			signal?.addEventListener("abort", onAbort, { once: true });
+			aiStreamListeners.set(id, payload => {
+				if (payload.type === "line") {
+					try { onLine(payload.line || ""); } catch (err) { nativeHost.notify("intelligence.cancel", { id }); finish(err); }
+				} else if (payload.type === "done") {
+					finish();
+				} else if (payload.type === "aborted") {
+					finish(new DOMException("已中止请求", "AbortError"));
+				} else if (payload.type === "error") {
+					const err = new Error(payload.message || (payload.status ? `HTTP ${payload.status}` : "请求失败"));
+					err.status = payload.status || 0;
+					finish(err);
+				}
+			});
+			nativeHost.call("intelligence.stream", {
+				id,
+				url: req.url,
+				method: req.method || "POST",
+				headers: req.headers || {},
+				body: req.body || "",
+			}).then(() => {
+				if (settled) nativeHost.notify("intelligence.cancel", { id });
+			}, err => finish(err));
+		});
+	}
+	const resp = await fetch(req.url, fetchInit(req, signal));
+	if (!resp.ok) {
+		const msg = (await resp.text()).trim();
+		const err = new Error(msg || `HTTP ${resp.status}`);
+		err.status = resp.status;
+		throw err;
+	}
+	const reader = resp.body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	let completed = false;
+	try {
+		while (true) {
+			const { value, done } = await reader.read();
+			if (value) {
+				buffer += decoder.decode(value, { stream: true });
+				let start = 0;
+				let idx;
+				while ((idx = buffer.indexOf("\n", start)) >= 0) {
+					const end = idx > start && buffer.charCodeAt(idx - 1) === 13 ? idx - 1 : idx;
+					onLine(buffer.slice(start, end));
+					start = idx + 1;
+				}
+				if (start > 0) buffer = buffer.slice(start);
+			}
+			if (done) {
+				completed = true;
+				buffer += decoder.decode();
+				if (buffer.length > 0) onLine(buffer.replace(/\r$/, ""));
+				break;
+			}
+		}
+	} finally {
+		if (!completed) await reader.cancel().catch(() => {});
+		reader.releaseLock();
+	}
 }
 
 function requestKey(worker, data) {

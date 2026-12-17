@@ -88,6 +88,13 @@ type textLayoutGroup struct {
 	refs     []StructureReference
 }
 
+// richTextMetadataItem 表示单条待批量写入聚合富文本标引的元数据条目
+type richTextMetadataItem struct {
+	page    int
+	id      string
+	payload []byte
+}
+
 // isRichTextAggregateRoot 判断富文本标引根节点是否采用多条目聚合结构
 // 入参: root 标引根节点
 // 返回: bool 是否为聚合格式
@@ -979,6 +986,13 @@ func (e *Editor) prepareRichText(box Box, value RichText) (GraphicObject, richTe
 	if err != nil {
 		return GraphicObject{}, richTextMetadata{}, err
 	}
+	return e.prepareRichTextFromLayout(box, value, result)
+}
+
+// prepareRichTextFromLayout 基于已完成的富文本排版结果构建标准复合对象与标引，避免重复排版
+// 入参: box 目标外框, value 富文本内容, result 已计算的排版结果
+// 返回: GraphicObject 标准组合, richTextMetadata 标引, error 准备错误
+func (e *Editor) prepareRichTextFromLayout(box Box, value RichText, result richLayout) (GraphicObject, richTextMetadata, error) {
 	box.W, box.H = result.width, result.bounds.Y+result.bounds.H
 	padX, padY := -min(0, result.bounds.X), -min(0, result.bounds.Y)
 	extent := Box{W: max(box.W, result.bounds.X+result.bounds.W) + padX, H: box.H + padY}
@@ -1351,7 +1365,16 @@ func (e *Editor) updateRichTextTagCache(ctx context.Context, tagPath string, tag
 // 入参: page 页面索引, id 对象标识, payload 元数据JSON
 // 返回: error 编码或提交错误
 func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []byte) error {
-	ctx := context.Background()
+	return e.appendRichTextAggregateMetadataBatch(context.Background(), []richTextMetadataItem{{page: page, id: id, payload: payload}})
+}
+
+// appendRichTextAggregateMetadataBatch 将多条富文本语义一次性追加到统一内部富文本标引文件
+// 入参: ctx 取消Context, items 待写入的富文本标引条目
+// 返回: error 编码或提交错误
+func (e *Editor) appendRichTextAggregateMetadataBatch(ctx context.Context, items []richTextMetadataItem) error {
+	if len(items) == 0 {
+		return nil
+	}
 	base := e.source
 	var err error
 	if base == nil {
@@ -1360,12 +1383,22 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 			return err
 		}
 	}
-	pageID := e.pages[page].ID
-	fragment, err := encodeRichTextEntryFragment(pageID, id, payload)
-	if err != nil {
-		return err
+	var fragBuf bytes.Buffer
+	objects := make(map[string]map[string]bool, len(items))
+	for _, item := range items {
+		pageID := e.pages[item.page].ID
+		fragment, encErr := encodeRichTextEntryFragment(pageID, item.id, item.payload)
+		if encErr != nil {
+			return encErr
+		}
+		fragBuf.Write(fragment)
+		pageKey := editorResourceID(pageID)
+		if objects[pageKey] == nil {
+			objects[pageKey] = make(map[string]bool)
+		}
+		objects[pageKey][editorResourceID(item.id)] = true
 	}
-	objects := map[string]map[string]bool{editorResourceID(pageID): {editorResourceID(id): true}}
+	fragment := fragBuf.Bytes()
 	tagPath, tagIndex, found, err := e.findRichTextAggregateTag(ctx, base)
 	if err != nil {
 		return err

@@ -111,182 +111,7 @@ func (e *Editor) AddTable(page int, pos Point, table Table) (string, error) {
 // 入参: startPage 起始零基页面索引, box 每页表格可用区域（毫米）, table 完整表格模型
 // 返回: []TablePlacement 各页落地表格位置及行范围, error 校验、分页或提交错误
 func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlacement, error) {
-	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
-		return nil, fmt.Errorf("invalid table flow box")
-	}
-	var placements []TablePlacement
-	err := e.Transaction(func(e *Editor) error {
-		if _, err := e.page(startPage); err != nil {
-			return err
-		}
-		if err := table.Validate(); err != nil {
-			return err
-		}
-		scaled := table.Clone()
-		if total := scaled.TotalWidth(); total > 0 && total != box.W {
-			ratio := box.W / total
-			for i := range scaled.Columns {
-				scaled.Columns[i].Width = max(defaultTableMinColWidth, scaled.Columns[i].Width*ratio)
-			}
-		}
-		var full tableLayoutResult
-		if err := func() error {
-			defer e.bindPageIndex(startPage)()
-			if e.source != nil && len(e.pageScope) > 0 {
-				if err := e.prepareSourceIDs(); err != nil {
-					return err
-				}
-				promoted := make(map[string]string)
-				for r := range scaled.Cells {
-					for c := range scaled.Cells[r] {
-						if scaled.Cells[r][c].Covered {
-							continue
-						}
-						for i := range scaled.Cells[r][c].Content.Runs {
-							fontID := scaled.Cells[r][c].Content.Runs[i].Format.Font
-							if fontID == "" {
-								continue
-							}
-							mapped, cached := promoted[fontID]
-							if !cached {
-								var err error
-								mapped, _, err = e.promoteScopedResource(fontID, "Font", e.pageScope, nil, true, make(map[string]bool))
-								if err != nil {
-									return err
-								}
-								promoted[fontID] = mapped
-							}
-							scaled.Cells[r][c].Content.Runs[i].Format.Font = mapped
-						}
-					}
-				}
-			}
-			var err error
-			full, err = e.layoutTable(scaled)
-			return err
-		}(); err != nil {
-			return err
-		}
-		var headerRows []int
-		for r, row := range scaled.Rows {
-			if row.Header {
-				headerRows = append(headerRows, r)
-			}
-		}
-		pageBox, err := e.pageAreaBox(startPage)
-		if err != nil {
-			return err
-		}
-		rows, cols := len(scaled.Rows), len(scaled.Columns)
-		owners := buildTableOwnerGrid(scaled)
-		cursor := 0
-		pageIdx := startPage
-		var metaItems []tableMetadataItem
-		for cursor < rows {
-			var repeatedHeaderH float64
-			for _, hr := range headerRows {
-				if hr < cursor {
-					repeatedHeaderH += full.layout.RowHeights[hr]
-				}
-			}
-			var pageHeaders []int
-			avail := box.H
-			if repeatedHeaderH > 0 && repeatedHeaderH < box.H {
-				avail -= repeatedHeaderH
-				pageHeaders = headerRows
-			}
-			end := cursor + 1
-			used := full.layout.RowHeights[cursor]
-			for end < rows {
-				h := full.layout.RowHeights[end]
-				if used+h > avail+0.01 {
-					break
-				}
-				used += h
-				end++
-			}
-			allHeader := true
-			for r := cursor; r < end; r++ {
-				if !scaled.Rows[r].Header {
-					allHeader = false
-					break
-				}
-			}
-			if allHeader && end < rows {
-				for end < rows && scaled.Rows[end].Header {
-					end++
-				}
-				if end < rows {
-					end++
-				}
-			}
-			if end < rows {
-				candidate := end
-				for candidate > cursor {
-					minOwner := candidate
-					for c := range cols {
-						if or, _, ok := owners.at(candidate, c); ok && or < minOwner {
-							minOwner = or
-						}
-					}
-					if minOwner == candidate {
-						break
-					}
-					candidate = minOwner
-				}
-				if candidate > cursor {
-					hasData := false
-					for r := cursor; r < candidate; r++ {
-						if !scaled.Rows[r].Header {
-							hasData = true
-							break
-						}
-					}
-					if hasData {
-						end = candidate
-					}
-				}
-			}
-			if pageIdx >= len(e.pages) {
-				added, err := e.AddPage(pageBox.W, pageBox.H)
-				if err != nil {
-					return err
-				}
-				pageIdx = added
-			}
-			slice := tableSliceRows(scaled, pageHeaders, cursor, end-1, full.layout.RowHeights)
-			unbind := e.bindPageIndex(pageIdx)
-			object, meta, err := e.prepareTable(Point{X: box.X, Y: box.Y}, slice)
-			if err != nil {
-				unbind()
-				return err
-			}
-			id, err := e.AddObject(pageIdx, object)
-			unbind()
-			if err != nil {
-				return err
-			}
-			payload, err := json.Marshal(meta)
-			if err != nil {
-				return err
-			}
-			metaItems = append(metaItems, tableMetadataItem{page: pageIdx, id: id, payload: payload})
-			placements = append(placements, TablePlacement{
-				Page:     pageIdx,
-				ID:       id,
-				StartRow: cursor,
-				EndRow:   end - 1,
-				Frame:    Box{X: box.X, Y: box.Y, W: meta.Frame.W, H: meta.Frame.H},
-			})
-			cursor = end
-			pageIdx++
-		}
-		return e.appendTableAggregateMetadataBatch(context.Background(), -1, metaItems)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return placements, nil
+	return e.addTableFlowBoxes(startPage, box, box, table)
 }
 
 // Table 读取指定对象的独立结构化表格副本，非表格返回ErrNotTable，摘要不匹配时拒绝覆盖
@@ -562,6 +387,199 @@ func (e *Editor) ApplyTablePreset(page int, id string, preset TablePreset, heade
 	return e.MutateTable(page, id, func(t *Table) error {
 		return t.ApplyPreset(preset, header)
 	})
+}
+
+// validTableFlowBox 校验流式续表可用区域的有限性与正尺寸
+// 入参: box 表格可用区域
+// 返回: bool 是否有效
+func validTableFlowBox(box Box) bool {
+	return finite(box.X) && finite(box.Y) && finite(box.W) && finite(box.H) && box.W > 0 && box.H > 0
+}
+
+// addTableFlowBoxes 按首页与续页独立可用区域自动分页插入多页续表，列宽统一按首页宽度缩放
+// 入参: startPage 起始零基页面索引, firstBox 首页表格可用区域, nextBox 续页表格可用区域, table 完整表格模型
+// 返回: []TablePlacement 各页落地表格位置及行范围, error 校验、分页或提交错误
+func (e *Editor) addTableFlowBoxes(startPage int, firstBox, nextBox Box, table Table) ([]TablePlacement, error) {
+	if !validTableFlowBox(firstBox) || !validTableFlowBox(nextBox) {
+		return nil, fmt.Errorf("invalid table flow box")
+	}
+	var placements []TablePlacement
+	err := e.Transaction(func(e *Editor) error {
+		if _, err := e.page(startPage); err != nil {
+			return err
+		}
+		if err := table.Validate(); err != nil {
+			return err
+		}
+		scaled := table.Clone()
+		if total := scaled.TotalWidth(); total > 0 && total != firstBox.W {
+			ratio := firstBox.W / total
+			for i := range scaled.Columns {
+				scaled.Columns[i].Width = max(defaultTableMinColWidth, scaled.Columns[i].Width*ratio)
+			}
+		}
+		var full tableLayoutResult
+		if err := func() error {
+			defer e.bindPageIndex(startPage)()
+			if e.source != nil && len(e.pageScope) > 0 {
+				if err := e.prepareSourceIDs(); err != nil {
+					return err
+				}
+				promoted := make(map[string]string)
+				for r := range scaled.Cells {
+					for c := range scaled.Cells[r] {
+						if scaled.Cells[r][c].Covered {
+							continue
+						}
+						for i := range scaled.Cells[r][c].Content.Runs {
+							fontID := scaled.Cells[r][c].Content.Runs[i].Format.Font
+							if fontID == "" {
+								continue
+							}
+							mapped, cached := promoted[fontID]
+							if !cached {
+								var err error
+								mapped, _, err = e.promoteScopedResource(fontID, "Font", e.pageScope, nil, true, make(map[string]bool))
+								if err != nil {
+									return err
+								}
+								promoted[fontID] = mapped
+							}
+							scaled.Cells[r][c].Content.Runs[i].Format.Font = mapped
+						}
+					}
+				}
+			}
+			var err error
+			full, err = e.layoutTable(scaled)
+			return err
+		}(); err != nil {
+			return err
+		}
+		var headerRows []int
+		for r, row := range scaled.Rows {
+			if row.Header {
+				headerRows = append(headerRows, r)
+			}
+		}
+		pageBox, err := e.pageAreaBox(startPage)
+		if err != nil {
+			return err
+		}
+		rows, cols := len(scaled.Rows), len(scaled.Columns)
+		owners := buildTableOwnerGrid(scaled)
+		cursor := 0
+		pageIdx := startPage
+		var metaItems []tableMetadataItem
+		for cursor < rows {
+			curBox := firstBox
+			if pageIdx > startPage {
+				curBox = nextBox
+			}
+			var repeatedHeaderH float64
+			for _, hr := range headerRows {
+				if hr < cursor {
+					repeatedHeaderH += full.layout.RowHeights[hr]
+				}
+			}
+			var pageHeaders []int
+			avail := curBox.H
+			if repeatedHeaderH > 0 && repeatedHeaderH < curBox.H {
+				avail -= repeatedHeaderH
+				pageHeaders = headerRows
+			}
+			end := cursor + 1
+			used := full.layout.RowHeights[cursor]
+			for end < rows {
+				h := full.layout.RowHeights[end]
+				if used+h > avail+0.01 {
+					break
+				}
+				used += h
+				end++
+			}
+			allHeader := true
+			for r := cursor; r < end; r++ {
+				if !scaled.Rows[r].Header {
+					allHeader = false
+					break
+				}
+			}
+			if allHeader && end < rows {
+				for end < rows && scaled.Rows[end].Header {
+					end++
+				}
+				if end < rows {
+					end++
+				}
+			}
+			if end < rows {
+				candidate := end
+				for candidate > cursor {
+					minOwner := candidate
+					for c := range cols {
+						if or, _, ok := owners.at(candidate, c); ok && or < minOwner {
+							minOwner = or
+						}
+					}
+					if minOwner == candidate {
+						break
+					}
+					candidate = minOwner
+				}
+				if candidate > cursor {
+					hasData := false
+					for r := cursor; r < candidate; r++ {
+						if !scaled.Rows[r].Header {
+							hasData = true
+							break
+						}
+					}
+					if hasData {
+						end = candidate
+					}
+				}
+			}
+			if pageIdx >= len(e.pages) {
+				added, err := e.AddPage(pageBox.W, pageBox.H)
+				if err != nil {
+					return err
+				}
+				pageIdx = added
+			}
+			slice := tableSliceRows(scaled, pageHeaders, cursor, end-1, full.layout.RowHeights)
+			unbind := e.bindPageIndex(pageIdx)
+			object, meta, err := e.prepareTable(Point{X: curBox.X, Y: curBox.Y}, slice)
+			if err != nil {
+				unbind()
+				return err
+			}
+			id, err := e.AddObject(pageIdx, object)
+			unbind()
+			if err != nil {
+				return err
+			}
+			payload, err := json.Marshal(meta)
+			if err != nil {
+				return err
+			}
+			metaItems = append(metaItems, tableMetadataItem{page: pageIdx, id: id, payload: payload})
+			placements = append(placements, TablePlacement{
+				Page:     pageIdx,
+				ID:       id,
+				StartRow: cursor,
+				EndRow:   end - 1,
+				Frame:    Box{X: curBox.X, Y: curBox.Y, W: meta.Frame.W, H: meta.Frame.H},
+			})
+			cursor = end
+			pageIdx++
+		}
+		return e.appendTableAggregateMetadataBatch(context.Background(), -1, metaItems)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return placements, nil
 }
 
 // tablePlacement 根据逻辑坐标与负向偏移计算标准复合对象边界和变换矩阵

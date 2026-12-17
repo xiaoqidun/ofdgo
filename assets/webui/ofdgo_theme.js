@@ -2,10 +2,51 @@
 	const root = document.documentElement;
 	const preference = matchMedia("(prefers-color-scheme: dark)");
 	const configStorageKey = "ofdgo.config";
+	function defaultIntelligence() {
+		return {
+			enabled: false,
+			current: "Google Gemini",
+			profiles: [{
+				name: "Google Gemini",
+				protocol: "gemini",
+				endpoint: "https://generativelanguage.googleapis.com/v1",
+				key: "",
+				model: "",
+			}],
+		};
+	}
+	function normalizeIntelligence(raw) {
+		const base = defaultIntelligence();
+		if (!raw || typeof raw !== "object") return base;
+		base.enabled = Boolean(raw.enabled);
+		if (!Array.isArray(raw.profiles)) return base;
+		const seen = new Set();
+		const out = [];
+		for (const src of raw.profiles) {
+			if (!src || typeof src !== "object") continue;
+			const name = String(src.name || "").trim();
+			if (!name || seen.has(name)) continue;
+			seen.add(name);
+			const protocol = ["gemini", "openai", "anthropic"].includes(src.protocol) ? src.protocol : "gemini";
+			const endpoint = String(src.endpoint || "").trim().replace(/\/+$/, "");
+			out.push({
+				name,
+				protocol,
+				endpoint,
+				key: String(src.key || "").trim(),
+				model: String(src.model || "").trim(),
+			});
+		}
+		base.profiles = out;
+		const current = String(raw.current || "").trim();
+		base.current = out.length ? (seen.has(current) ? current : out[0].name) : "";
+		return base;
+	}
 	function defaultConfig() {
 		return {
 			appearance: { theme: "system" },
 			compatibility: { pathCase: "strict", imageMask: "strict", stampBackground: "keep", stampOpacity: 100 },
+			intelligence: defaultIntelligence(),
 		};
 	}
 	function normalizeConfig(raw) {
@@ -24,6 +65,9 @@
 				stampOpacity,
 			};
 		}
+		if (raw.intelligence && typeof raw.intelligence === "object") {
+			base.intelligence = normalizeIntelligence(raw.intelligence);
+		}
 		return base;
 	}
 	function readConfig() {
@@ -38,11 +82,12 @@
 		const next = normalizeConfig({
 			appearance: patch?.appearance ? { ...current.appearance, ...patch.appearance } : current.appearance,
 			compatibility: patch?.compatibility ? { ...current.compatibility, ...patch.compatibility } : current.compatibility,
+			intelligence: patch?.intelligence !== undefined ? patch.intelligence : current.intelligence,
 		});
 		try { localStorage.setItem(configStorageKey, JSON.stringify(next, null, 2)); } catch {}
 		return next;
 	}
-	window.ofdgoConfig = { storageKey: configStorageKey, read: readConfig, write: writeConfig };
+	window.ofdgoConfig = { storageKey: configStorageKey, read: readConfig, write: writeConfig, defaultIntelligence, normalizeIntelligence };
 	let mode = root.dataset.themeMode || "";
 	let material = root.dataset.windowChoice || "solid";
 	let hostDark = typeof window.__OFDGO_HOST_DARK__ === "boolean" ? window.__OFDGO_HOST_DARK__ : null;

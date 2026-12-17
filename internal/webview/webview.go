@@ -107,6 +107,9 @@ type host struct {
 	printerClosed       bool
 	printerDialogMu     sync.Mutex
 	printerDialogSem    chan struct{}
+	aiMu                sync.Mutex
+	aiCancels           map[string]*aiStreamCancel
+	aiClosed            bool
 	mu                  sync.Mutex
 	window              *guigo.Window
 	windowReady         chan struct{}
@@ -480,7 +483,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
 	bindings := make(map[string]guigo.HandlerFunc)
-	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "fonts.default", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
+	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "fonts.default", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "intelligence", "intelligence.fetch", "intelligence.stream", "intelligence.cancel", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
 	}
 	winOptions.Handler = h.httpHandler()
@@ -513,6 +516,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 		h.mu.Unlock()
 		signalReady()
 		h.launchMu.Unlock()
+		h.cancelAllAI()
 	}
 	var startErr atomic.Value
 	appOptions.OnReady = func(app *guigo.App) {
@@ -1349,7 +1353,7 @@ func copyFileContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size i
 	return ctx.Err()
 }
 
-// hostDirectCalls 返回跳过guigo重型并发槽直通执行的轻量控制、原始流渲染、取消与释放类绑定名
+// hostDirectCalls 返回跳过guigo重型并发槽直通执行的轻量控制、原始流渲染、智能引擎代理及取消释放类绑定名
 // 返回: []string 完整绑定方法名列表
 func hostDirectCalls() []string {
 	return []string{
@@ -1369,6 +1373,10 @@ func hostDirectCalls() []string {
 		"ofdgo.host.window.waitPrint",
 		"ofdgo.host.closing.ack",
 		"ofdgo.host.config.query",
+		"ofdgo.host.intelligence",
+		"ofdgo.host.intelligence.fetch",
+		"ofdgo.host.intelligence.stream",
+		"ofdgo.host.intelligence.cancel",
 		"ofdgo.host.fonts.default",
 	}
 }
@@ -4167,7 +4175,7 @@ func (h *host) notify(ctx context.Context, name string, value any) {
 	}
 	op := strings.TrimPrefix(name, "ofdgo.host.")
 	switch op {
-	case "release", "drop.release", "engine.cancel":
+	case "release", "drop.release", "engine.cancel", "intelligence.cancel":
 		_, _ = h.call(ctx, op, value)
 	case "title":
 		h.notifyTitle(value)
@@ -4205,6 +4213,19 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			StampBackground: text("stampBackground"),
 			StampOpacity:    opacity,
 		})
+	case "intelligence":
+		cfg, err := parseIntelligenceConfig(args)
+		if err != nil {
+			return nil, err
+		}
+		return h.setIntelligence(cfg)
+	case "intelligence.fetch":
+		return h.aiFetch(ctx, args)
+	case "intelligence.stream":
+		return h.aiStream(args)
+	case "intelligence.cancel":
+		h.aiCancel(text("id"))
+		return true, nil
 	case "printer.query":
 		return h.queryVirtualPrinter(), nil
 	case "printer.update":
@@ -6628,6 +6649,7 @@ func (h *host) closeEngine(id string) error {
 
 // close 取消任务并释放当前窗口持有的会话
 func (h *host) close() {
+	h.cancelAllAI()
 	if h.fontCancel != nil {
 		h.fontCancel()
 	}

@@ -1,0 +1,330 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build (windows && amd64) || (linux && !android && (amd64 || arm64))
+
+package webview
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// 原生AI接口单次响应体、错误体、流式单行上限及非流式默认超时常量
+const (
+	aiMaxFetchBodyBytes  = 8 << 20
+	aiMaxErrorBodyBytes  = 256 << 10
+	aiMaxStreamLineBytes = 4 << 20
+	aiDefaultFetchTimeout = 90 * time.Second
+)
+
+// aiTransport 复用支持系统代理与长流式响应的原生HTTP传输层
+var aiTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          16,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   15 * time.Second,
+	ResponseHeaderTimeout: 90 * time.Second,
+}
+
+// aiClient 供原生端AI接口复用的无总超时HTTP客户端，禁止HTTPS降级并在跨域重定向时剥离敏感认证头
+var aiClient = &http.Client{
+	Transport: aiTransport,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("重定向次数过多")
+		}
+		if len(via) > 0 {
+			prev := via[len(via)-1].URL
+			if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("禁止HTTPS降级重定向")
+			}
+			if !strings.EqualFold(prev.Host, req.URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("x-api-key")
+				req.Header.Del("x-goog-api-key")
+			}
+		}
+		return nil
+	},
+}
+
+// aiRequestArgs 解析前端发来的统一AI HTTP请求参数
+type aiRequestArgs struct {
+	ID      string
+	URL     string
+	Method  string
+	Headers map[string]string
+	Body    string
+}
+
+// aiStreamCancel 标识单次在途AI流式请求的独立取消句柄
+type aiStreamCancel struct {
+	cancel context.CancelFunc
+}
+
+// parseAIRequestArgs 校验并提取AI HTTP请求参数，仅允许http与https地址
+// 入参: args 前端参数映射
+// 返回: aiRequestArgs 规范化参数, error 参数校验错误
+func parseAIRequestArgs(args map[string]any) (aiRequestArgs, error) {
+	rawURL, _ := args["url"].(string)
+	rawURL = strings.TrimSpace(rawURL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed == nil {
+		return aiRequestArgs{}, fmt.Errorf("接口地址无效")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return aiRequestArgs{}, fmt.Errorf("接口地址无效")
+	}
+	method, _ := args["method"].(string)
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = http.MethodPost
+	}
+	if method != http.MethodGet && method != http.MethodPost {
+		return aiRequestArgs{}, fmt.Errorf("请求方法不支持")
+	}
+	var headers map[string]string
+	if rawHeaders, ok := args["headers"].(map[string]any); ok && len(rawHeaders) > 0 {
+		headers = make(map[string]string, len(rawHeaders))
+		for k, v := range rawHeaders {
+			if s, ok := v.(string); ok {
+				headers[k] = s
+			}
+		}
+	}
+	id, _ := args["id"].(string)
+	body, _ := args["body"].(string)
+	return aiRequestArgs{
+		ID:      strings.TrimSpace(id),
+		URL:     rawURL,
+		Method:  method,
+		Headers: headers,
+		Body:    body,
+	}, nil
+}
+
+// newAIHTTPRequest 按校验后的参数构造带Context和请求头的HTTP请求
+// 入参: ctx 调用Context, reqArgs 规范化请求参数
+// 返回: *http.Request HTTP请求对象, error 构造错误
+func newAIHTTPRequest(ctx context.Context, reqArgs aiRequestArgs) (*http.Request, error) {
+	var bodyReader io.Reader
+	if reqArgs.Method == http.MethodPost {
+		bodyReader = strings.NewReader(reqArgs.Body)
+	}
+	req, err := http.NewRequestWithContext(ctx, reqArgs.Method, reqArgs.URL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range reqArgs.Headers {
+		req.Header.Set(k, v)
+	}
+	return req, nil
+}
+
+// readLimitedLine 按单行字节上限读取一行SSE数据，短行直接返回避免冗余拷贝
+// 入参: reader 缓冲读取器, limit 单行最大字节数
+// 返回: string 单行内容, error 读取或超限错误
+func readLimitedLine(reader *bufio.Reader, limit int) (string, error) {
+	chunk, err := reader.ReadSlice('\n')
+	if len(chunk) > limit {
+		return "", fmt.Errorf("响应单行超过大小限制")
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return string(chunk), err
+	}
+	var buf strings.Builder
+	buf.Write(chunk)
+	for {
+		chunk, err = reader.ReadSlice('\n')
+		if buf.Len()+len(chunk) > limit {
+			return "", fmt.Errorf("响应单行超过大小限制")
+		}
+		buf.Write(chunk)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return buf.String(), err
+		}
+	}
+}
+
+// aiFetch 执行非流式AI接口请求（如拉取模型列表或连接测试）并返回状态码与响应文本
+// 入参: ctx 调用Context, args 前端请求参数
+// 返回: map[string]any 状态与响应正文, error 网络或校验错误
+func (h *host) aiFetch(ctx context.Context, args map[string]any) (map[string]any, error) {
+	reqArgs, err := parseAIRequestArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, aiDefaultFetchTimeout)
+		defer cancel()
+	}
+	req, err := newAIHTTPRequest(ctx, reqArgs)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := aiClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, aiMaxFetchBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > aiMaxFetchBodyBytes {
+		return nil, fmt.Errorf("响应正文超过大小限制")
+	}
+	return map[string]any{
+		"status": resp.StatusCode,
+		"ok":     resp.StatusCode >= 200 && resp.StatusCode < 300,
+		"body":   string(data),
+	}, nil
+}
+
+// aiStream 启动原生HTTP SSE流式请求并通过ofdgo.intelligence事件逐行推回前端
+// 入参: args 前端请求参数（含唯一流id）
+// 返回: any 启动结果, error 校验错误
+func (h *host) aiStream(args map[string]any) (any, error) {
+	reqArgs, err := parseAIRequestArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	if reqArgs.ID == "" {
+		return nil, fmt.Errorf("缺少流标识")
+	}
+	baseCtx := h.fontCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	streamCtx, cancel := context.WithCancel(baseCtx)
+	entry := &aiStreamCancel{cancel: cancel}
+	h.aiMu.Lock()
+	if h.aiClosed {
+		h.aiMu.Unlock()
+		cancel()
+		return nil, fmt.Errorf("窗口已关闭")
+	}
+	if h.aiCancels == nil {
+		h.aiCancels = make(map[string]*aiStreamCancel)
+	}
+	old := h.aiCancels[reqArgs.ID]
+	h.aiCancels[reqArgs.ID] = entry
+	h.aiMu.Unlock()
+	if old != nil {
+		old.cancel()
+	}
+	go func() {
+		defer func() {
+			cancel()
+			h.aiMu.Lock()
+			if h.aiCancels[reqArgs.ID] == entry {
+				delete(h.aiCancels, reqArgs.ID)
+			}
+			h.aiMu.Unlock()
+		}()
+		req, reqErr := newAIHTTPRequest(streamCtx, reqArgs)
+		if reqErr != nil {
+			h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": reqErr.Error()})
+			return
+		}
+		resp, doErr := aiClient.Do(req)
+		if doErr != nil {
+			if streamCtx.Err() != nil {
+				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
+				return
+			}
+			h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": doErr.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, aiMaxErrorBodyBytes))
+			if streamCtx.Err() != nil {
+				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
+				return
+			}
+			h.emit("ofdgo.intelligence", map[string]any{
+				"id":      reqArgs.ID,
+				"type":    "error",
+				"status":  resp.StatusCode,
+				"message": strings.TrimSpace(string(rawErr)),
+			})
+			return
+		}
+		reader := bufio.NewReaderSize(resp.Body, 32<<10)
+		for {
+			line, readErr := readLimitedLine(reader, aiMaxStreamLineBytes)
+			if readErr != nil && streamCtx.Err() != nil {
+				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
+				return
+			}
+			if len(line) > 0 {
+				trimmed := strings.TrimRight(line, "\r\n")
+				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "line", "line": trimmed})
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "done"})
+				} else {
+					h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": readErr.Error()})
+				}
+				return
+			}
+		}
+	}()
+	return nil, nil
+}
+
+// aiCancel 中止指定标识的在途AI流式HTTP请求
+// 入参: id 流标识
+func (h *host) aiCancel(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	h.aiMu.Lock()
+	entry, ok := h.aiCancels[id]
+	if ok {
+		delete(h.aiCancels, id)
+	}
+	h.aiMu.Unlock()
+	if ok {
+		entry.cancel()
+	}
+}
+
+// cancelAllAI 在宿主关闭时终止全部在途AI请求并阻止后续启动新流
+func (h *host) cancelAllAI() {
+	h.aiMu.Lock()
+	h.aiClosed = true
+	cancels := h.aiCancels
+	h.aiCancels = nil
+	h.aiMu.Unlock()
+	for _, entry := range cancels {
+		entry.cancel()
+	}
+}

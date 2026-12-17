@@ -1,3 +1,4 @@
+import { createAssistantFeature } from "./ofdgo_ai.js";
 import { SVG_NAMESPACE, CanvasEditor, canEditObject, editTextValue, richTextModel, richTextAlignment, richTextLayout, fontFaceStyle, missingGlyphMessage, objectEditReason, selectedText, lineShape, selectionBounds, pagePoint, createHeaderFooterController } from "./ofdgo_edit.js";
 import { FontManager, FontPicker, SizePicker, parseTextSizePoints } from "./ofdgo_font.js";
 import { nativeHost, createEngineWorker, engineLimits, documentBytes, saveFilePicker, directoryPicker } from "./ofdgo_host.js";
@@ -55,6 +56,7 @@ const sealPosition = Object.fromEntries(["Layer", "Stamp", "Image"].map(name => 
 const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, objectClipboard: null, textClipboard: null, batchCredentials: null, exportFormats: [], exportFormatsPromise: null };
 let compatibilitySettings = loadCompatibilitySettings();
 let compatibilitySyncQueue = Promise.resolve();
+let assistantFeature = null;
 const credentialWaiters = [];
 const el = {
 	app: document.querySelector(".app"),
@@ -578,6 +580,7 @@ const el = {
 	searchPageNext: document.querySelector("#searchPageNext"),
 	searchPageInfo: document.querySelector("#searchPageInfo"),
 	metaPanel: document.querySelector(".meta-panel"),
+	metaContent: document.querySelector("#metaInfoContent"),
 	renderVectorButton: document.querySelector("#renderVectorButton"),
 	renderRasterButton: document.querySelector("#renderRasterButton"),
 	refreshAppButton: document.querySelector("#refreshAppButton"),
@@ -3314,7 +3317,7 @@ function allowNativeContextMenu(target) {
 	if (!element) return false;
 	const selection = document.getSelection();
 	if (!selection || selection.isCollapsed) return false;
-	return !state.editing && !!element.closest(".page-surface") || !!element.closest(".meta-list, .panel-detail, .annotation-detail, .structure-xml");
+	return !state.editing && !!element.closest(".page-surface") || !!element.closest(".meta-list, .panel-detail, .annotation-detail, .structure-xml, .assistant-messages");
 }
 
 function editorShortcutTarget(target) {
@@ -4766,7 +4769,7 @@ function detachDocumentView() {
 	const selection = canvasEditor.selected;
 	const selectionIds = selection ? (selection.items || [selection]).map(item => item.id).filter(id => typeof id === "string") : null;
 	tab.view = { anchor: state.doc ? pageView.scaleAnchor() : null, navigation: el.navigationTabs.querySelector('[data-selected="true"]'),
-		navigationTop: el.navigationContent.scrollTop, metaTop: el.metaPanel.scrollTop, tool: canvasEditor.tool,
+		navigationTop: el.navigationContent.scrollTop, metaTop: el.metaContent.scrollTop, tool: canvasEditor.tool,
 		selection: selectionIds?.length ? {index: selection.index, ids: selectionIds} : canvasEditor.pendingSelection,
 		search: el.searchInput.value,
 		replace: el.replaceInput.value,
@@ -5004,7 +5007,7 @@ async function mountDocumentTab(tab) {
 			pageView.flushSizeRelayout(state);
 			showNavigation(view?.navigation || el.pagesTab);
 			el.navigationContent.scrollTop = view?.navigationTop || 0;
-			el.metaPanel.scrollTop = view?.metaTop || 0;
+			el.metaContent.scrollTop = view?.metaTop || 0;
 			canvasEditor.setTool(view?.tool || "");
 			if (state.annotationCreate?.suspended) {
 				state.annotationCreate.suspended = false;
@@ -8966,6 +8969,7 @@ const LIGHT_EDIT_OPERATIONS = new Set([
 	"ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine", "ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle",
 	"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects",
 	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
+	"ofdgoAppendFlowContent", "ofdgoWriteAnnotation", "ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoReplaceText", "ofdgoRedactSearch", "ofdgoChangePage", "ofdgoBatchPages",
 	"ofdgoUndo", "ofdgoRedo",
 ]);
 
@@ -9166,6 +9170,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		if (name === "ofdgoReplaceText") state.lastReplaceResult = doc.replaceResult || null;
 		if (name === "ofdgoRedactRegions" || name === "ofdgoRedactSearch") state.lastRedactReport = doc.report || null;
 		if (name === "ofdgoHeaderFooterAction") state.lastHeaderFooterResult = { rules: Array.isArray(doc.rules) ? doc.rules : [], managedObjects: doc.managedObjects && typeof doc.managedObjects === "object" ? doc.managedObjects : {} };
+		if (name === "ofdgoAppendFlowContent") state.lastFlowResult = doc.flow || null;
 		const isRichTextCommit = name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText";
 		if (doc.changes?.fontsChanged || changingFont || restoring) state.recoveredFonts?.clear();
 		if (doc.revision === state.editorInfo?.revision && !(isRichTextCommit && canvasEditor.input?.refreshPending)) {
@@ -9298,10 +9303,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		const singleChangedPage = changedPages?.length === 1 ? changedPages[0] : -1;
 		const visibleCurrentPage = idx => idx === state.pageIndex || state.pageLayout > 1 && pageView.pairPageIndex(state.pageIndex) === idx;
 		const singlePageUndo = restoring && singleChangedPage >= 0 && visibleCurrentPage(singleChangedPage) && (restoredIndex < 0 || restoredIndex === singleChangedPage);
-		const singlePageWriteAnnotation = name === "ofdgoWriteAnnotation" && singleChangedPage >= 0 && Boolean(pageView.pageShell(singleChangedPage));
-		const singlePageRedact = name === "ofdgoRedactRegions" && singleChangedPage >= 0 && Boolean(pageView.pageShell(singleChangedPage));
-		const candidateSinglePage = !changingFont && (singlePageUndo || Boolean(item) || ["ofdgoPasteObjects", "ofdgoImportObjects", "ofdgoReplaceTextMatch"].includes(name) || inserting || editingAnnotation || singlePageWriteAnnotation || singlePageRedact);
-		const targetPageIndex = singlePageUndo || singlePageWriteAnnotation || singlePageRedact ? singleChangedPage : item ? item.index : args[0];
+		const singlePageDirect = singleChangedPage >= 0 && Boolean(pageView.pageShell(singleChangedPage)) && !changingFont;
+		const candidateSinglePage = !changingFont && (singlePageUndo || Boolean(item) || ["ofdgoPasteObjects", "ofdgoImportObjects", "ofdgoReplaceTextMatch"].includes(name) || inserting || editingAnnotation || singlePageDirect);
+		const targetPageIndex = singlePageUndo || singlePageDirect ? singleChangedPage : item ? item.index : args[0];
 		const oldTargetPage = state.doc.pages?.[targetPageIndex];
 		const newTargetPage = doc.pages?.[targetPageIndex];
 		const sameTargetPageSize = Boolean(oldTargetPage && newTargetPage
@@ -9309,11 +9313,11 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		const multiPageAllChanged = Boolean(doc.changes?.all) && doc.pageCount > 1;
 		const singlePageEdit = candidateSinglePage && sameTargetPageSize && !multiPageAllChanged;
 		const inPlacePage = singlePageEdit && !doc.resynchronized;
-		const partialUndo = restoring && !doc.resynchronized && !changingFont && Boolean(changedPages?.length) && samePagesGeometry(state.doc, doc);
+		const partialRefresh = !doc.resynchronized && !changingFont && Boolean(changedPages?.length) && samePagesGeometry(state.doc, doc);
 		if (singlePageUndo && location) canvasEditor.pendingSelection = { index: singleChangedPage, ids: location.ids };
 		if (inPlacePage) {
 			await refreshEditorPage(doc, targetPageIndex, openSeq, clearSelection, { inPlace: true, savedRichID });
-		} else if (partialUndo) {
+		} else if (partialRefresh) {
 			const samePage = pageIndexByID(doc.pages, previous.id);
 			const pageIndex = restoredIndex >= 0 ? restoredIndex : doc.pageIndex ?? (samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage);
 			await refreshChangedPages(doc, changedPages, pageIndex, openSeq, clearSelection, restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : nextSelection);
@@ -9342,7 +9346,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 				const targetSelection = postTarget ? { index: postTarget.index, ids: [postTarget.id] }
 					: restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : (nextSelection || fallbackSelection);
 				await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex, fitMode: state.fitMode, scale: state.scale,
-					keepPreview: true, keepSearch, clearSelection, selection: targetSelection,
+					keepPreview: true, silentBusy: lightEdit, keepSearch, clearSelection, selection: targetSelection,
 					previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
 			}
 		}
@@ -9350,7 +9354,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 			if (isForegroundDocument(tab)) {
 				if (!restoring) rememberEditorView(before, revision, rememberAfter);
 				if (el.annotationsTab.getAttribute("data-selected") === "true") await loadAnnotationSummary();
-				if (!toolbarFocus && !changingFont && !canvasEditor.input && !formDialogOpen() && isForegroundDocument(tab)) canvasEditor.focus();
+				if (!toolbarFocus && !changingFont && !canvasEditor.input && !formDialogOpen() && !active?.closest?.(".meta-panel") && isForegroundDocument(tab)) canvasEditor.focus();
 			} else if (!tab.closed) await refreshDocumentTab(tab);
 			return true;
 		}
@@ -10093,10 +10097,12 @@ async function boot() {
 	if (nativeHost) {
 		el.printerCategory.hidden = false;
 	}
+	assistantFeature = mountAssistantFeature();
 	syncCompatibilityControls();
 	el.appearanceButton.addEventListener("click", () => {
 		clearAppearanceIdleStatus();
 		syncCompatibilityControls();
+		assistantFeature.syncControls();
 		documentDialogs.showApplication(el.appearancePanel);
 		if (nativeHost) {
 			void refreshFileAssociations();
@@ -10109,6 +10115,8 @@ async function boot() {
 		const entry = appearanceStatus.get(category);
 		if (entry && !entry.busy) setAppearanceStatus("", false, category);
 	});
+	el.appearancePanel.querySelector(".appearance-close").addEventListener("click", () => el.appearancePanel.close());
+	el.appearancePanel.querySelector("form").addEventListener("submit", event => event.preventDefault());
 	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.addEventListener("click", () => selectAppearanceCategory(button.dataset.appearanceCategory));
 	for (const button of el.appearancePanel.querySelectorAll("[data-theme-choice]")) button.addEventListener("click", () => window.ofdgoTheme.set(button.dataset.themeChoice));
 	el.appearancePanel.querySelector('[data-appearance-page="theme"]').addEventListener("click", event => {
@@ -10140,6 +10148,7 @@ async function boot() {
 	el.appearancePanel.addEventListener("close", () => {
 		clearAppearanceIdleStatus();
 		applyCompatibilitySettings(readCompatibilityControls());
+		void assistantFeature.commitControls();
 		if (nativeHost && virtualPrinterState && !virtualPrinterState.external && (el.printerListenAddr.value.trim() || "127.0.0.1:8631") !== (virtualPrinterState.listenAddress || "127.0.0.1:8631")) {
 			void applyVirtualPrinterSettings();
 		}
@@ -10171,7 +10180,10 @@ async function boot() {
 			nativeHost.bridge.on("ofdgo.closing", () => closeWorkspace().catch(err => showError(err, false)));
 			nativeHost.bridge.on("ofdgo.closing.aborted", restoreCloseProtection);
 			new ResizeObserver(updateTitleBarRegions).observe(el.documentTitleBar);
-			const configTask = nativeHost.call("config.query", {}).then(stored => applyCompatibilitySettings(stored?.compatibility, false)).catch(() => {});
+			const configTask = nativeHost.call("config.query", {}).then(stored => {
+				applyCompatibilitySettings(stored?.compatibility, false);
+				void assistantFeature.applySettings(stored?.intelligence, false);
+			}).catch(() => {});
 			const windowInfoTask = requestTitleBarInfo();
 			const wasmTask = ensureTabEngine(bootTab);
 			const fontsTask = fontManager.restore().then(() => true, () => false);
@@ -11916,7 +11928,7 @@ async function openDocument(options = {}) {
 	const targetPageHint = Math.min(Math.max(options.pageIndex || 0, 0), Math.max((initialDoc?.pageCount || state.doc?.pageCount || 1) - 1, 0));
 	const cachedHintPage = state.pageCache.get(targetPageHint);
 	const fastRestore = Boolean(options.restoreTab && !options.keepPreview && options.keepCache && initialDoc && !state.wasmExited && cachedHintPage && (!state.editing || !state.editorInfo || cachedHintPage.hasEditorObjects && (state.renderMode !== "svg" || cachedHintPage.hasObjectIDs)));
-	if (!fastRestore) {
+	if (!fastRestore && !options.silentBusy) {
 		options.keepPreview ? setBusy(true) : setBusy(true, "正在打开文档", 20, STATUS.opening);
 	}
 	let details;
@@ -12095,8 +12107,8 @@ async function openDocument(options = {}) {
 			el.viewerPanel.scrollTop = 0;
 			el.navigationContent.scrollLeft = 0;
 			el.navigationContent.scrollTop = 0;
-			el.metaPanel.scrollLeft = 0;
-			el.metaPanel.scrollTop = 0;
+			el.metaContent.scrollLeft = 0;
+			el.metaContent.scrollTop = 0;
 		}
 		const hideForOpenAction = initialActions && doc.hasOpenAction === true;
 		updateEditorTools();
@@ -12225,7 +12237,7 @@ async function openDocument(options = {}) {
 	} finally {
 		if (ownsLoading && tab.loadingSeq === openSeq) tab.loadingSeq = 0;
 		if (openSeq === state.openSeq && isForegroundDocument(tab)) el.pageFrame.style.visibility = "";
-		if (openSeq === state.openSeq || !isForegroundDocument(tab)) setBusy(false, "", 0, "", tab);
+		if (!options.silentBusy && (openSeq === state.openSeq || !isForegroundDocument(tab))) setBusy(false, "", 0, "", tab);
 	}
 }
 
@@ -21196,7 +21208,7 @@ async function callTabWASM(tab, name, ...args) {
 			request.localFonts = fontManager.localEntries();
 			if (name === "ofdgoOpenSource") args.push([...request.localFonts.keys()]);
 		}
-		if (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenSource" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages") {
+		if (!callOptions?.silent && (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenSource" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages")) {
 			state.exportRequestID = id;
 			if (visible) {
 				el.cancelExportButton.hidden = false;
@@ -22106,3 +22118,22 @@ el.signatureDownloadButton.addEventListener("click", async () => {
 		el.stampLibraryStatus.textContent = err.message;
 	}
 });
+
+function mountAssistantFeature() {
+	return createAssistantFeature({
+		pageView, canvasEditor, editButton: el.editButton, mmToPx: MM_TO_PX,
+		getState: () => state, getTab: documentTab, initFont: initializeTextFont, updateFonts: updateTextFonts, readFont: readTextFont,
+		ensureEngine: ensureTabEngine, callTab: callTabWASM,
+		callWASM: (n, ...a) => callTabWASM(documentTab(), n, ...a, wasmCallOptions({ silent: true })),
+		changeDocument: (n, ...a) => changeDocument(n, null, ...a),
+		renderPage: i => runViewAction(() => pageView.renderPage(i)),
+		openTargetTab: async () => { if (state.doc) await openEmptyDocumentTab(); return documentTab(); },
+		finishCreate: async (t, doc) => {
+			Object.assign(t.state, { editing: true, editorInfo: buildEditorInfo(doc), dirty: true, doc });
+			if (isForegroundDocument(t)) { await openDocument({ doc, skipAutoFonts: true, openSeq: t.state.openSeq }); updateTextFonts(null, true); updateControls(); }
+			updateWorkspaceDirty();
+		},
+		setStatus: (t, b) => setAppearanceStatus(t, b, "assistant"),
+		reportError: e => reportAppearanceError(e, "assistant"),
+	});
+}

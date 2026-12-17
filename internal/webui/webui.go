@@ -12155,6 +12155,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoInsertTable":                e.insertTable,
 		"ofdgoTableAction":                e.tableAction,
 		"ofdgoHeaderFooterAction":         e.headerFooterAction,
+		"ofdgoAppendFlowContent":          e.appendFlowContent,
 		"ofdgoTableCellRichText":          e.tableCellRichText,
 		"ofdgoStyleTableCells":            e.styleTableCells,
 		"ofdgoFormatTableCells":           e.formatTableCells,

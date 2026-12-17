@@ -19,8 +19,10 @@ package webview
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/xiaoqidun/guigo"
@@ -49,11 +51,28 @@ type applicationVirtualPrinter struct {
 	ListenAddress string `json:"listenAddress"`
 }
 
+// applicationIntelligenceProfile 保存单条智能引擎接口配置的协议、地址、密钥与模型
+type applicationIntelligenceProfile struct {
+	Name     string `json:"name"`
+	Protocol string `json:"protocol"`
+	Endpoint string `json:"endpoint"`
+	Key      string `json:"key"`
+	Model    string `json:"model"`
+}
+
+// applicationIntelligence 保存持久化智能引擎开关与多套独立接口配置
+type applicationIntelligence struct {
+	Enabled  bool                             `json:"enabled"`
+	Current  string                           `json:"current"`
+	Profiles []applicationIntelligenceProfile `json:"profiles"`
+}
+
 // applicationConfig 汇总桌面端统一持久化配置，对应UserDataDir下的config.json
 type applicationConfig struct {
 	Appearance     applicationAppearance     `json:"appearance"`
 	Compatibility  applicationCompatibility  `json:"compatibility"`
 	VirtualPrinter applicationVirtualPrinter `json:"virtualPrinter"`
+	Intelligence   applicationIntelligence   `json:"intelligence"`
 }
 
 // defaultApplicationConfig 返回桌面端各项设置的初始默认值
@@ -75,7 +94,33 @@ func defaultApplicationConfig() applicationConfig {
 			SaveMode:      "prompt",
 			ListenAddress: printer.DefaultListenAddr,
 		},
+		Intelligence: applicationIntelligence{
+			Enabled: false,
+			Current: "Google Gemini",
+			Profiles: []applicationIntelligenceProfile{
+				{
+					Name:     "Google Gemini",
+					Protocol: "gemini",
+					Endpoint: "https://generativelanguage.googleapis.com/v1",
+				},
+			},
+		},
 	}
+}
+
+// parseIntelligenceConfig 将前端对象映射解码为强类型智能引擎配置
+// 入参: args 前端参数映射
+// 返回: applicationIntelligence 配置结构, error 解码错误
+func parseIntelligenceConfig(args map[string]any) (applicationIntelligence, error) {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return applicationIntelligence{}, fmt.Errorf("智能引擎配置无效")
+	}
+	var cfg applicationIntelligence
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return applicationIntelligence{}, fmt.Errorf("智能引擎配置无效")
+	}
+	return cfg, nil
 }
 
 // validate 校验外观主题与窗口材质枚举值
@@ -154,6 +199,69 @@ func (v applicationVirtualPrinter) normalize() (applicationVirtualPrinter, error
 	return v, nil
 }
 
+// normalize 校验并规范化智能引擎多配置项
+// 返回: applicationIntelligence 规范化后的配置, error 校验错误
+func (i applicationIntelligence) normalize() (applicationIntelligence, error) {
+	out := applicationIntelligence{
+		Enabled:  i.Enabled,
+		Profiles: make([]applicationIntelligenceProfile, 0, len(i.Profiles)),
+	}
+	if len(i.Profiles) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(i.Profiles))
+	for _, src := range i.Profiles {
+		name := strings.TrimSpace(src.Name)
+		if name == "" {
+			return applicationIntelligence{}, fmt.Errorf("配置名不能为空")
+		}
+		if _, dup := seen[name]; dup {
+			return applicationIntelligence{}, fmt.Errorf("配置名已存在")
+		}
+		seen[name] = struct{}{}
+		proto := strings.ToLower(strings.TrimSpace(src.Protocol))
+		if proto == "" {
+			proto = "gemini"
+		}
+		if proto != "gemini" && proto != "openai" && proto != "anthropic" {
+			return applicationIntelligence{}, fmt.Errorf("接口协议无效")
+		}
+		ep := strings.TrimRight(strings.TrimSpace(src.Endpoint), "/")
+		if ep != "" {
+			parsed, err := url.Parse(ep)
+			if err != nil || parsed == nil {
+				return applicationIntelligence{}, fmt.Errorf("接口地址无效")
+			}
+			scheme := strings.ToLower(parsed.Scheme)
+			if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+				return applicationIntelligence{}, fmt.Errorf("接口地址无效")
+			}
+		}
+		out.Profiles = append(out.Profiles, applicationIntelligenceProfile{
+			Name:     name,
+			Protocol: proto,
+			Endpoint: ep,
+			Key:      strings.TrimSpace(src.Key),
+			Model:    strings.TrimSpace(src.Model),
+		})
+	}
+	current := strings.TrimSpace(i.Current)
+	if _, ok := seen[current]; !ok {
+		current = out.Profiles[0].Name
+	}
+	out.Current = current
+	return out, nil
+}
+
+// clone 返回智能引擎配置的独立深拷贝
+// 返回: applicationIntelligence 独立副本
+func (i applicationIntelligence) clone() applicationIntelligence {
+	out := i
+	out.Profiles = make([]applicationIntelligenceProfile, len(i.Profiles))
+	copy(out.Profiles, i.Profiles)
+	return out
+}
+
 // loadConfig 在启动阶段读取config.json，文件不存在时使用默认值且不主动写入磁盘
 // 返回: error 文件读取错误
 func (h *host) loadConfig() error {
@@ -168,6 +276,7 @@ func (h *host) loadConfig() error {
 			Appearance     json.RawMessage `json:"appearance"`
 			Compatibility  json.RawMessage `json:"compatibility"`
 			VirtualPrinter json.RawMessage `json:"virtualPrinter"`
+			Intelligence   json.RawMessage `json:"intelligence"`
 		}
 		if json.Unmarshal(data, &raw) == nil {
 			if len(raw.Appearance) > 0 {
@@ -192,6 +301,14 @@ func (h *host) loadConfig() error {
 						if fallback, fbErr := vp.normalize(); fbErr == nil {
 							cfg.VirtualPrinter = fallback
 						}
+					}
+				}
+			}
+			if len(raw.Intelligence) > 0 {
+				intel := defaults.Intelligence.clone()
+				if json.Unmarshal(raw.Intelligence, &intel) == nil {
+					if normalized, normErr := intel.normalize(); normErr == nil {
+						cfg.Intelligence = normalized
 					}
 				}
 			}
@@ -235,6 +352,7 @@ func (h *host) saveConfigLocked(cfg applicationConfig) error {
 	}
 	tmpPath := file.Name()
 	defer os.Remove(tmpPath)
+	_ = file.Chmod(0600)
 	_, writeErr := file.Write(data)
 	closeErr := file.Close()
 	if writeErr != nil {
@@ -255,7 +373,30 @@ func (h *host) saveConfigLocked(cfg applicationConfig) error {
 func (h *host) queryConfig() applicationConfig {
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
-	return h.config
+	out := h.config
+	out.Intelligence = h.config.Intelligence.clone()
+	return out
+}
+
+// setIntelligence 校验并原子保存智能引擎配置
+// 入参: value 智能引擎配置
+// 返回: applicationIntelligence 已生效配置, error 校验或保存错误
+func (h *host) setIntelligence(value applicationIntelligence) (applicationIntelligence, error) {
+	normalized, err := value.normalize()
+	if err != nil {
+		return applicationIntelligence{}, err
+	}
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
+	if h.config.Intelligence.Enabled == normalized.Enabled && h.config.Intelligence.Current == normalized.Current && slices.Equal(h.config.Intelligence.Profiles, normalized.Profiles) {
+		return normalized, nil
+	}
+	next := h.config
+	next.Intelligence = normalized.clone()
+	if err := h.saveConfigLocked(next); err != nil {
+		return applicationIntelligence{}, err
+	}
+	return normalized, nil
 }
 
 // setCompatibility 校验并原子保存非标兼容配置

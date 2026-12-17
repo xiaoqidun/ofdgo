@@ -11,6 +11,7 @@
 	<script src="./ofdgo_theme.js"></script>
 	<link rel="stylesheet" href="./ofdgo.css">
 	<link rel="modulepreload" href="./ofdgo.js">
+	<link rel="modulepreload" href="./ofdgo_ai.js">
 	<link rel="modulepreload" href="./ofdgo_edit.js">
 	<link rel="modulepreload" href="./ofdgo_font.js">
 	<link rel="modulepreload" href="./ofdgo_host.js">
@@ -43,8 +44,8 @@
 					<button id="editButton" class="icon-button" type="button" title="编辑" data-pressed="false" disabled><span class="edit-icon"></span></button>
 					<button id="convertButton" class="icon-button" type="button" title="转换"><span class="convert-icon"></span></button>
 					<button id="printButton" class="icon-button" type="button" title="打印" disabled><span class="print-icon"></span></button>
-					<button id="togglePagesButton" class="icon-button" type="button" title="页面栏" data-pressed="true"><span class="pages-icon"></span></button>
-					<button id="toggleMetaButton" class="icon-button" type="button" title="信息栏" data-pressed="true"><span class="info-icon"></span></button>
+					<button id="togglePagesButton" class="icon-button" type="button" title="左侧" data-pressed="true"><span class="left-sidebar-icon"></span></button>
+					<button id="toggleMetaButton" class="icon-button" type="button" title="右侧" data-pressed="true"><span class="right-sidebar-icon"></span></button>
 				</div>
 				<div class="toolbar-space"></div>
 				<div class="tool-group">
@@ -680,11 +681,12 @@
 		</dialog>
 		<dialog id="appearancePanel" class="form-dialog appearance-dialog">
 			<form method="dialog" novalidate>
-				<div class="appearance-heading"><h2 id="appearanceTitle" class="form-title">系统设置</h2><button class="appearance-close" type="submit" title="关闭"><span class="close-icon"></span></button></div>
+				<div class="appearance-heading"><h2 id="appearanceTitle" class="form-title">系统设置</h2><button class="appearance-close" type="button" title="关闭"><span class="close-icon"></span></button></div>
 				<div class="appearance-body">
 					<nav class="appearance-navigation">
 						<button type="button" data-appearance-category="theme" data-selected="true" autofocus>外观主题</button>
 						<button type="button" data-appearance-category="compatibility" data-selected="false">非标兼容</button>
+						<button type="button" data-appearance-category="assistant" data-selected="false">智能引擎</button>
 						<button id="associationCategory" type="button" data-appearance-category="association" data-selected="false" hidden>文件关联</button>
 						<button id="printerCategory" type="button" data-appearance-category="printer" data-selected="false" hidden>虚拟打印</button>
 					</nav>
@@ -733,6 +735,71 @@
 										<span>%</span>
 									</div>
 								</div>
+							</section>
+							<section id="assistantSection" data-appearance-page="assistant" hidden>
+								<div class="printer-row printer-toggle-row">
+									<span class="printer-name">引擎服务</span>
+									<span id="assistantState" class="association-state">已关闭</span>
+									<div class="form-options compatibility-options">
+										<label><input type="radio" name="assistantEnabled" value="false" checked><span>关闭</span></label>
+										<label><input type="radio" name="assistantEnabled" value="true"><span>开启</span></label>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantProviderName">接口配置</label>
+									<div class="printer-field">
+										<div class="assistant-model-combo">
+											<input id="assistantProviderName" class="printer-input assistant-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="暂无配置">
+											<button id="assistantProviderToggle" class="assistant-model-toggle" type="button" tabindex="-1" title="切换配置" hidden></button>
+										</div>
+										<div class="printer-actions">
+											<button id="assistantAddButton" class="button printer-action" type="button">新增</button>
+											<button id="assistantDeleteButton" class="button printer-action" type="button">删除</button>
+										</div>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantProtocol">接口协议</label>
+									<div class="printer-field">
+										<select id="assistantProtocol" class="printer-input">
+											<option value="gemini">Gemini Interactions</option>
+											<option value="openai">OpenAI Responses</option>
+											<option value="anthropic">Anthropic Messages</option>
+										</select>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantEndpoint">接口地址</label>
+									<div class="printer-field">
+										<input id="assistantEndpoint" class="printer-input" type="text" autocomplete="off" spellcheck="false" placeholder="接口地址">
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantKey">访问密钥</label>
+									<div class="printer-field">
+										<input id="assistantKey" class="printer-input" type="password" autocomplete="off" spellcheck="false" placeholder="访问密钥">
+										<div class="printer-actions">
+											<button id="assistantKeyToggle" class="button printer-action" type="button">显示</button>
+											<button id="assistantKeyClear" class="button printer-action" type="button">清空</button>
+										</div>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantModel">使用模型</label>
+									<div class="printer-field">
+										<div class="assistant-model-combo">
+											<input id="assistantModel" class="printer-input assistant-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="模型名称">
+											<button id="assistantModelToggle" class="assistant-model-toggle" type="button" tabindex="-1" title="切换模型" hidden></button>
+										</div>
+										<div class="printer-actions">
+											<button id="assistantModelsButton" class="button printer-action" type="button">拉取</button>
+											<button id="assistantTestButton" class="button printer-action" type="button">测试</button>
+										</div>
+									</div>
+								</div>
+								<div id="assistantProviderMenu" class="assistant-preset-menu assistant-model-menu" popover="auto"></div>
+								<div id="assistantPresetMenu" class="assistant-preset-menu" popover="auto"></div>
+								<div id="assistantModelMenu" class="assistant-preset-menu assistant-model-menu" popover="auto"></div>
 							</section>
 							<section id="associationSection" data-appearance-page="association" hidden>
 								<div class="association-row" data-scope="user"><span>当前用户</span><span class="association-state"></span><div class="association-actions"><button class="button" type="button" data-action="register">注册</button><button class="button" type="button" data-action="remove">撤销</button></div></div>
@@ -1266,109 +1333,134 @@
 			</section>
 
 			<aside class="meta-panel">
-				<div class="panel-row">
-					<div class="panel-title compact">文档</div>
-					<div class="panel-actions">
-						<button id="resourceManageButton" class="small-button" type="button" disabled>资源</button>
-						<button id="settingsButton" class="small-button" type="button" disabled>配置</button>
-						<button id="invoiceButton" class="small-button" type="button" hidden disabled>发票</button>
-						<button id="documentManageButton" class="small-button" type="button" hidden>管理</button>
-						<button id="versionManageButton" class="small-button" type="button" hidden>版本</button>
+				<div id="metaTabs" class="navigation-tabs meta-tabs" hidden>
+					<button id="metaInfoTab" type="button" data-selected="true">文档</button>
+					<button id="metaAssistantTab" type="button" data-selected="false" tabindex="-1">智能</button>
+					<div id="assistantTabActions" class="meta-tab-actions" hidden>
+						<button id="assistantClearButton" type="button">清空</button>
 					</div>
 				</div>
-				<div id="editNotice" class="font-permission-hint" hidden></div>
-				<div id="documentRow" class="document-row" hidden>
-					<select id="documentSelect" class="document-select" title="切换文档"></select>
+				<div id="metaInfoContent" class="meta-content">
+					<div class="panel-row">
+						<div class="panel-title compact">文档</div>
+						<div class="panel-actions">
+							<button id="resourceManageButton" class="small-button" type="button" disabled>资源</button>
+							<button id="settingsButton" class="small-button" type="button" disabled>配置</button>
+							<button id="invoiceButton" class="small-button" type="button" hidden disabled>发票</button>
+							<button id="documentManageButton" class="small-button" type="button" hidden>管理</button>
+							<button id="versionManageButton" class="small-button" type="button" hidden>版本</button>
+						</div>
+					</div>
+					<div id="editNotice" class="font-permission-hint" hidden></div>
+					<div id="documentRow" class="document-row" hidden>
+						<select id="documentSelect" class="document-select" title="切换文档"></select>
+					</div>
+					<dl class="meta-list">
+						<div>
+							<dt>文件</dt>
+							<dd id="metaFile">-</dd>
+						</div>
+						<div>
+							<dt>标题</dt>
+							<dd id="metaTitle">-</dd>
+						</div>
+						<div hidden>
+							<dt>主题</dt>
+							<dd id="metaSubject"></dd>
+						</div>
+						<div>
+							<dt>作者</dt>
+							<dd id="metaAuthor">-</dd>
+						</div>
+						<div hidden>
+							<dt>创建</dt>
+							<dd id="metaCreationDate"></dd>
+						</div>
+						<div hidden>
+							<dt>修改</dt>
+							<dd id="metaModDate"></dd>
+						</div>
+						<div hidden>
+							<dt>软件</dt>
+							<dd id="metaCreator"></dd>
+						</div>
+						<div>
+							<dt>类型</dt>
+							<dd id="metaType">-</dd>
+						</div>
+						<div>
+							<dt>版本</dt>
+							<dd id="metaVersion">-</dd>
+						</div>
+						<div>
+							<dt>签名</dt>
+							<dd id="metaSignatures">0</dd>
+						</div>
+						<div>
+							<dt>字体</dt>
+							<dd id="metaFonts">0</dd>
+						</div>
+					</dl>
+					<details id="conversionNotice" class="conversion-notice" hidden>
+						<summary>提示</summary>
+						<div id="conversionWarnings" class="panel-detail"></div>
+					</details>
+					<section id="securityPanel" class="security-panel" hidden>
+						<div class="panel-row"><div id="securityPanelTitle" class="panel-title compact">安全</div><div class="panel-actions"><button id="encryptSaveButton" class="small-button" type="button" disabled>加密</button><button id="signButton" class="small-button" type="button" disabled>签章</button><button id="verifyButton" class="small-button" type="button" disabled>验签</button></div></div>
+						<dl class="meta-list"><div><dt>加密</dt><dd id="securityEncryption">未加密</dd></div><div id="securitySchemeRow" hidden><dt>方式</dt><dd id="securityScheme"></dd></div><div id="securityMethodRow" hidden><dt>算法</dt><dd id="securityMethod"></dd></div></dl>
+					</section>
+					<section id="structurePanel" class="structure-panel" hidden>
+						<div class="panel-row"><div id="structurePanelTitle" class="panel-title compact">结构</div><div class="panel-actions"><span id="structureSummary" class="count-pill">0</span><button id="structureManage" class="small-button" type="button" hidden>管理</button></div></div>
+						<div id="structureList" class="structure-list"></div>
+					</section>
+					<section id="signaturePanel" class="signature-panel" hidden>
+						<div class="panel-row">
+							<div id="signaturePanelTitle" class="panel-title compact">签名</div>
+							<div class="panel-actions"><span id="signatureSummary" class="count-pill">0</span><button id="signatureClear" class="small-button" type="button" hidden>清空</button></div>
+						</div>
+						<div id="signatureList" class="signature-list"></div>
+					</section>
+					<section class="doc-font-panel">
+						<div class="panel-row">
+							<div id="docFontPanelTitle" class="panel-title compact">文档字体</div>
+							<div class="panel-actions">
+								<span id="docFontSummary" class="count-pill">0</span>
+								<button id="embedAllFontsButton" class="small-button" type="button" hidden>全嵌</button>
+								<button id="externalizeAllFontsButton" class="small-button" type="button" hidden>全外</button>
+							</div>
+						</div>
+						<div id="docFontList" class="doc-font-list"></div>
+					</section>
+					<section class="font-panel">
+						<div class="panel-row">
+							<div id="fontPanelTitle" class="panel-title compact">可用字体</div>
+							<div class="panel-actions">
+								<span id="availableFontSummary" class="count-pill">0</span>
+								<button id="localFontButton" class="small-button" type="button">系统</button>
+								<button id="fontAddButton" class="small-button" type="button">添加</button>
+								<button id="fontDirectoryButton" class="small-button" type="button">目录</button>
+							</div>
+						</div>
+						<div id="fontPermissionHint" class="font-permission-hint" hidden>系统字体未授权</div>
+						<div id="fontList" class="font-list"></div>
+					</section>
 				</div>
-				<dl class="meta-list">
-					<div>
-						<dt>文件</dt>
-						<dd id="metaFile">-</dd>
-					</div>
-					<div>
-						<dt>标题</dt>
-						<dd id="metaTitle">-</dd>
-					</div>
-					<div hidden>
-						<dt>主题</dt>
-						<dd id="metaSubject"></dd>
-					</div>
-					<div>
-						<dt>作者</dt>
-						<dd id="metaAuthor">-</dd>
-					</div>
-					<div hidden>
-						<dt>创建</dt>
-						<dd id="metaCreationDate"></dd>
-					</div>
-					<div hidden>
-						<dt>修改</dt>
-						<dd id="metaModDate"></dd>
-					</div>
-					<div hidden>
-						<dt>软件</dt>
-						<dd id="metaCreator"></dd>
-					</div>
-					<div>
-						<dt>类型</dt>
-						<dd id="metaType">-</dd>
-					</div>
-					<div>
-						<dt>版本</dt>
-						<dd id="metaVersion">-</dd>
-					</div>
-					<div>
-						<dt>签名</dt>
-						<dd id="metaSignatures">0</dd>
-					</div>
-					<div>
-						<dt>字体</dt>
-						<dd id="metaFonts">0</dd>
-					</div>
-				</dl>
-				<details id="conversionNotice" class="conversion-notice" hidden>
-					<summary>提示</summary>
-					<div id="conversionWarnings" class="panel-detail"></div>
-				</details>
-				<section id="securityPanel" class="security-panel" hidden>
-					<div class="panel-row"><div id="securityPanelTitle" class="panel-title compact">安全</div><div class="panel-actions"><button id="encryptSaveButton" class="small-button" type="button" disabled>加密</button><button id="signButton" class="small-button" type="button" disabled>签章</button><button id="verifyButton" class="small-button" type="button" disabled>验签</button></div></div>
-					<dl class="meta-list"><div><dt>加密</dt><dd id="securityEncryption">未加密</dd></div><div id="securitySchemeRow" hidden><dt>方式</dt><dd id="securityScheme"></dd></div><div id="securityMethodRow" hidden><dt>算法</dt><dd id="securityMethod"></dd></div></dl>
-				</section>
-				<section id="structurePanel" class="structure-panel" hidden>
-					<div class="panel-row"><div id="structurePanelTitle" class="panel-title compact">结构</div><div class="panel-actions"><span id="structureSummary" class="count-pill">0</span><button id="structureManage" class="small-button" type="button" hidden>管理</button></div></div>
-					<div id="structureList" class="structure-list"></div>
-				</section>
-				<section id="signaturePanel" class="signature-panel" hidden>
-					<div class="panel-row">
-						<div id="signaturePanelTitle" class="panel-title compact">签名</div>
-						<div class="panel-actions"><span id="signatureSummary" class="count-pill">0</span><button id="signatureClear" class="small-button" type="button" hidden>清空</button></div>
-					</div>
-					<div id="signatureList" class="signature-list"></div>
-				</section>
-				<section class="doc-font-panel">
-					<div class="panel-row">
-						<div id="docFontPanelTitle" class="panel-title compact">文档字体</div>
-						<div class="panel-actions">
-							<span id="docFontSummary" class="count-pill">0</span>
-							<button id="embedAllFontsButton" class="small-button" type="button" hidden>全嵌</button>
-							<button id="externalizeAllFontsButton" class="small-button" type="button" hidden>全外</button>
+				<div id="assistantPanel" class="assistant-pane" hidden>
+					<div id="assistantMessages" class="assistant-messages"></div>
+					<form id="assistantForm" class="assistant-composer">
+						<div class="assistant-box">
+							<textarea id="assistantInput" class="assistant-input" rows="1"></textarea>
+							<div class="assistant-composer-bar">
+								<button id="assistantQuickModel" class="assistant-model-chip" type="button" title="切换模型"><span id="assistantQuickModelLabel">未选模型</span></button>
+								<div class="assistant-composer-right">
+									<span id="assistantMetrics" class="assistant-metrics" hidden></span>
+									<button id="assistantSendButton" class="assistant-send" type="submit" disabled>发送</button>
+								</div>
+							</div>
 						</div>
-					</div>
-					<div id="docFontList" class="doc-font-list"></div>
-				</section>
-				<section class="font-panel">
-					<div class="panel-row">
-						<div id="fontPanelTitle" class="panel-title compact">可用字体</div>
-						<div class="panel-actions">
-							<span id="availableFontSummary" class="count-pill">0</span>
-							<button id="localFontButton" class="small-button" type="button">系统</button>
-							<button id="fontAddButton" class="small-button" type="button">添加</button>
-							<button id="fontDirectoryButton" class="small-button" type="button">目录</button>
-						</div>
-					</div>
-					<div id="fontPermissionHint" class="font-permission-hint" hidden>系统字体未授权</div>
-					<div id="fontList" class="font-list"></div>
-				</section>
+						<div id="assistantQuickModelMenu" class="assistant-preset-menu assistant-model-menu" popover="auto"></div>
+					</form>
+				</div>
 			</aside>
 		</main>
 
