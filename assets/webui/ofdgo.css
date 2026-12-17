@@ -610,8 +610,11 @@ a:focus-visible {
 }
 
 .editor-group > select:not([multiple]):not([size]) {
-	padding: 0 18px 0 5px;
-	background-position: right 4px center;
+	padding: 0 17px 0 5px;
+	text-align: center;
+	text-align-last: center;
+	background-position: right 3px center;
+	background-size: 10px 10px;
 }
 
 .text-align-group {
@@ -771,16 +774,20 @@ a:focus-visible {
 .shape-paint,
 .tool-split {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr) 15px;
+	grid-template-columns: minmax(0, 1fr) 18px;
 	height: var(--control-height);
 	border-radius: var(--radius-control);
 	overflow: hidden;
 	transition: background-color 0.16s ease;
 }
 
+.shape-paint {
+	grid-template-columns: minmax(0, 1fr) 20px;
+}
+
 .text-highlight,
 .text-color {
-	grid-template-columns: 28px 14px;
+	grid-template-columns: 26px 16px;
 }
 
 .text-highlight:has([data-pressed="true"]:not(:disabled)),
@@ -810,13 +817,21 @@ a:focus-visible {
 	border-radius: var(--radius-control) 0 0 var(--radius-control);
 }
 
+.editor-group:has(#textFont) .text-highlight .button,
+.editor-group:has(#textFont) .text-color .button {
+	padding: 0 0 0 4px;
+}
+
 .editor-group:has(#textFont) .text-color .button {
 	font-size: 14.5px;
 }
 
-.editor-toolbar .shape-paint .button,
+.editor-toolbar .shape-paint .button {
+	padding: 0 0 0 8px;
+}
+
 .editor-toolbar .tool-split .button {
-	padding: 0;
+	padding: 0 0 0 6px;
 }
 
 .editor-toolbar :is(.text-highlight, .shape-paint, .tool-split) .button[data-pressed="true"],
@@ -934,20 +949,17 @@ a:focus-visible {
 	padding: 0;
 	border: 0;
 	border-radius: 0 var(--radius-control) var(--radius-control) 0;
-	background: var(--dropdown-arrow) center / 9px 9px no-repeat;
-	transition: background-color 0.16s ease, opacity 0.16s ease;
+	background: var(--dropdown-arrow) left 1px center / 10px 10px no-repeat;
+	transition: background-color 0.16s ease;
 }
 
-.text-highlight .color-input:not(:disabled),
-.text-color .color-input:not(:disabled),
-.shape-paint .color-input:not(:disabled) {
-	opacity: 0.7;
+.shape-paint .color-input {
+	background-position: left 3px center;
 }
 
 .text-highlight .color-input:not(:disabled):hover,
 .text-color .color-input:not(:disabled):hover,
 .shape-paint .color-input:not(:disabled):hover {
-	opacity: 1;
 	background-color: var(--hover-fill);
 }
 
@@ -955,7 +967,6 @@ a:focus-visible {
 .text-highlight:has([data-pressed="mixed"]:not(:disabled)) .color-input:not(:disabled):hover,
 .shape-paint:has(.button[data-pressed="true"]) .color-input:not(:disabled):hover,
 .shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)) .color-input:not(:disabled):hover {
-	opacity: 1;
 	background-color: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
@@ -980,20 +991,17 @@ a:focus-visible {
 	border-radius: 0 var(--radius-control) var(--radius-control) 0;
 	background-color: transparent;
 	background-position: center;
-	background-size: 9px 9px;
+	background-size: 10px 10px;
 	color: transparent;
-	opacity: 0.7;
 	cursor: pointer;
-	transition: background-color 0.16s ease, opacity 0.16s ease;
+	transition: background-color 0.16s ease;
 }
 
 .tool-split > select:not([multiple]):not([size]):not(:disabled):hover {
-	opacity: 1;
 	background-color: var(--hover-fill);
 }
 
 .tool-split:has(.button[data-pressed="true"]:not(:disabled)) > select:not([multiple]):not([size]):not(:disabled):hover {
-	opacity: 1;
 	background-color: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
@@ -1063,8 +1071,8 @@ a:focus-visible {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	width: 24px;
-	min-width: 24px;
+	width: 20px;
+	min-width: 20px;
 	padding: 0;
 	border: 0;
 	border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
@@ -1076,24 +1084,14 @@ a:focus-visible {
 	background-color: var(--hover-fill);
 }
 
-#textSizeToggle {
-	width: 20px;
-	min-width: 20px;
-}
-
 #textFontToggle::after,
 #textSizeToggle::after {
 	content: "";
 	display: inline-block;
-	width: 12px;
-	height: 12px;
-	background: currentColor;
-	mask: var(--dropdown-arrow) center / contain no-repeat;
-}
-
-#textSizeToggle::after {
 	width: 10px;
 	height: 10px;
+	background: currentColor;
+	mask: var(--dropdown-arrow) center / contain no-repeat;
 }
 
 .font-listbox,
@@ -1543,6 +1541,8 @@ button:not(:disabled):hover {
 
 .toolbar-select::after {
 	right: 4px;
+	width: 10px;
+	height: 10px;
 }
 
 .toolbar-select select:disabled + span,
@@ -5664,13 +5664,9 @@ audio.page-media {
 	}
 
 	.editor-group > select:not([multiple]):not([size]) {
-		padding-inline: 2px 14px;
-		background-position: right 2px center;
+		padding-inline: 0 14px;
+		background-position: right 1px center;
 		background-size: 10px 10px;
-	}
-
-	.editor-group:has(#penTool) {
-		grid-template-columns: repeat(4, 48px);
 	}
 
 	.editor-group:has(#textFont) {
@@ -5686,14 +5682,24 @@ audio.page-media {
 		grid-template-columns: repeat(2, 52px);
 	}
 
-	.shape-paint,
 	.tool-split {
 		grid-template-columns: minmax(0, 1fr) 14px;
 	}
 
-	.shape-paint .color-input,
-	.tool-split > select:not([multiple]):not([size]) {
-		background-position: left 1px center;
+	.editor-toolbar .tool-split .button {
+		padding: 0;
+	}
+
+	.shape-paint {
+		grid-template-columns: minmax(0, 1fr) 17px;
+	}
+
+	.editor-toolbar .shape-paint .button {
+		padding: 0 0 0 5px;
+	}
+
+	.shape-paint .color-input {
+		background-position: left 2px center;
 	}
 }
 
@@ -5773,12 +5779,6 @@ audio.page-media {
 	.toolbar .toolbar-select > span {
 		padding-left: 5px;
 		padding-right: 16px;
-	}
-
-	.toolbar .toolbar-select::after {
-		right: 4px;
-		width: 10px;
-		height: 10px;
 	}
 }
 
