@@ -6006,12 +6006,11 @@ export function createHeaderFooterController(deps) {
 				slotActive[sk] = nonEmpty || isFocused;
 				node.classList.toggle("is-empty", !nonEmpty);
 			}
-			item.box.classList.toggle("has-content", item.hasText);
+			const fontPx = (item.band.sizePt || 9) * HF_PT_TO_MM * PX_PER_MM;
+			const sideW = Math.min(Math.floor(item.availPx * 0.2), Math.max(44, Math.ceil(fontPx * 2.4)));
 			let cols = "repeat(3, minmax(0, 1fr))";
-			if (slotActive.center && !slotActive.left && !slotActive.right) cols = "44px minmax(0, 1fr) 44px";
-			else if (slotActive.left && !slotActive.center && !slotActive.right) cols = "minmax(0, 1fr) 44px 44px";
-			else if (slotActive.right && !slotActive.left && !slotActive.center) cols = "44px 44px minmax(0, 1fr)";
-			else if (slotActive.left && slotActive.right && !slotActive.center) cols = "minmax(0, 1fr) 44px minmax(0, 1fr)";
+			if (slotActive.center && !slotActive.left && !slotActive.right) cols = `${sideW}px minmax(0, 1fr) ${sideW}px`;
+			else if ((slotActive.left || slotActive.right) && !slotActive.center) cols = `minmax(0, 1fr) ${sideW}px minmax(0, 1fr)`;
 			item.box.style.gridTemplateColumns = cols;
 		}
 		const heights = bandData.map(item => Math.max(item.box.offsetHeight || 0, (item.band.sizePt || 9) * HF_PT_TO_MM * 1.2 * PX_PER_MM));

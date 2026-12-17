@@ -7168,8 +7168,7 @@ select:not([multiple]):not([size])::picker-icon {
 	background: transparent;
 }
 
-.edit-hf-band:not(.is-active):not(:hover) .edit-hf-slot.is-empty::before,
-.edit-hf-band.has-content .edit-hf-slot.is-empty:not(:hover)::before {
+.edit-hf-band:not(.is-active):not(:hover) .edit-hf-slot.is-empty::before {
 	opacity: 0;
 }
 
@@ -7204,6 +7203,7 @@ select:not([multiple]):not([size])::picker-icon {
 	font-weight: 400;
 	font-style: normal;
 	text-decoration: none;
+	white-space: nowrap;
 	pointer-events: none;
 }
 
