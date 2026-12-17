@@ -997,11 +997,13 @@ a:focus-visible {
 	transition: background-color 0.16s ease;
 }
 
-.tool-split > select:not([multiple]):not([size]):not(:disabled):hover {
+.tool-split > select:not([multiple]):not([size]):not(:disabled):hover,
+.tool-split > select:not([multiple]):not([size])[data-dropdown-open="true"] {
 	background-color: var(--hover-fill);
 }
 
-.tool-split:has(.button[data-pressed="true"]:not(:disabled)) > select:not([multiple]):not([size]):not(:disabled):hover {
+.tool-split:has(.button[data-pressed="true"]:not(:disabled)) > select:not([multiple]):not([size]):not(:disabled):hover,
+.tool-split:has(.button[data-pressed="true"]:not(:disabled)) > select:not([multiple]):not([size])[data-dropdown-open="true"] {
 	background-color: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
@@ -1111,8 +1113,12 @@ a:focus-visible {
 	border-radius: var(--radius-control);
 }
 
-.size-listbox {
+.size-listbox,
+.dropdown-list.toolbar-dropdown {
 	font-size: 13px;
+}
+
+.size-listbox {
 	font-variant-numeric: tabular-nums;
 }
 
@@ -1129,7 +1135,8 @@ a:focus-visible {
 	cursor: pointer;
 }
 
-.size-listbox .size-option {
+.size-listbox .size-option,
+.dropdown-list.toolbar-dropdown .dropdown-option {
 	padding: 5px 8px;
 }
 
@@ -1499,7 +1506,8 @@ button:not(:disabled):hover {
 	color: transparent;
 }
 
-.toolbar-select .format-select:not(:disabled):hover {
+.toolbar-select .format-select:not(:disabled):hover,
+.toolbar-select .format-select[data-dropdown-open="true"] {
 	background-color: var(--hover-fill);
 }
 
@@ -5667,7 +5675,6 @@ audio.page-media {
 	.editor-group > select:not([multiple]):not([size]) {
 		padding-inline: 0 14px;
 		background-position: right 1px center;
-		background-size: 10px 10px;
 	}
 
 	.editor-group:has(#textFont) {
@@ -5904,7 +5911,6 @@ audio.page-media {
 
 	.toolbar-select > span {
 		padding: 0 2px;
-		justify-content: center;
 		overflow: hidden;
 		white-space: nowrap;
 		font-size: 11px;
@@ -5951,6 +5957,19 @@ audio.page-media {
 .editor-toolbar > .editor-group > select {
 	border-color: transparent;
 	background-color: transparent;
+}
+
+.editor-toolbar > .editor-group > select[data-dropdown-open="true"] {
+	background-color: var(--hover-fill);
+}
+
+.toolbar select:focus-visible,
+.editor-toolbar select:focus-visible {
+	outline-offset: -2px;
+}
+
+:is(.toolbar, .editor-toolbar) select[data-dropdown-pointer="true"]:focus-visible {
+	outline: none;
 }
 
 .page-surface,
@@ -7187,6 +7206,11 @@ select:not([multiple]):not([size])::picker-icon {
 .edit-hf-slot:focus {
 	box-shadow: 0 0 0 1px #087f6d, 0 0 0 2px rgba(8, 127, 109, 0.2);
 	background: rgba(255, 255, 255, 0.92);
+}
+
+.edit-hf-slot.is-empty {
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .edit-hf-slot.is-empty::before {

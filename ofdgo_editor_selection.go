@@ -947,12 +947,14 @@ func (e *Editor) LayoutTargetsText(page int, paths []ObjectPath, patch RichTextP
 			value.Layout.Wrap = *wrap
 			value.AutoWidth = !*wrap
 		}
-		if err := value.FormatParagraphs(0, value.Len(), patch); err != nil {
-			return err
-		}
-		if strings.HasSuffix(value.Text(), "\n") {
-			if err := value.FormatParagraphs(value.Len(), value.Len(), patch); err != nil {
+		if patch != (RichTextParagraph{}) {
+			if err := value.FormatParagraphs(0, value.Len(), patch); err != nil {
 				return err
+			}
+			if strings.HasSuffix(value.Text(), "\n") {
+				if err := value.FormatParagraphs(value.Len(), value.Len(), patch); err != nil {
+					return err
+				}
 			}
 		}
 		return e.ReflowRichText(page, path, value)

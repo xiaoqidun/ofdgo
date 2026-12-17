@@ -512,7 +512,7 @@ export class SelectPicker {
 			if (event.pointerType !== "touch" || !select || select.matches(":disabled")) return;
 			event.preventDefault();
 			if (this.select === select) this.close();
-			else if (this.opening !== select) this.show(select);
+			else if (this.opening !== select) this.show(select, true);
 			this.touchClick = true;
 		}, true);
 		window.addEventListener("mousedown", event => {
@@ -524,11 +524,14 @@ export class SelectPicker {
 			event.preventDefault();
 			if (this.touchClick) { this.touchClick = false; return; }
 			if (this.select === select) this.close();
-			else if (this.opening !== select) this.show(select);
+			else if (this.opening !== select) this.show(select, true);
 		}, true);
 		window.addEventListener("keydown", event => this.keyDown(event), true);
 		window.addEventListener("focusin", event => {
 			if (this.select && event.target !== this.select && !this.list.contains(event.target)) this.close();
+		});
+		window.addEventListener("focusout", event => {
+			if (event.target instanceof Element && event.target.dataset.dropdownPointer) delete event.target.dataset.dropdownPointer;
 		});
 		window.addEventListener("blur", () => this.close());
 		window.addEventListener("pagehide", () => this.close());
@@ -550,11 +553,15 @@ export class SelectPicker {
 		return select && !select.multiple && !(select.size > 1) ? select : null;
 	}
 
+	anchorFor(select) {
+		return select?.closest(".tool-split, .toolbar-select") || select;
+	}
+
 	canOpen(select) {
 		return Boolean(select && select.isConnected && !select.matches(":disabled") && !select.closest("[hidden], [inert], dialog:not([open])") && select.getClientRects().length);
 	}
 
-	show(select) {
+	show(select, pointer = false) {
 		if (!this.canOpen(select)) return;
 		if (this.opening === select) return;
 		this.close();
@@ -565,22 +572,30 @@ export class SelectPicker {
 			Promise.resolve(prepared).then(ok => {
 				if (this.openSeq !== seq || this.opening !== select) return;
 				this.opening = null;
-				if (ok !== false) this.open(select);
+				if (ok !== false) this.open(select, pointer);
 			}, () => {
 				if (this.openSeq === seq && this.opening === select) this.opening = null;
 			});
 			return;
 		}
 		if (prepared === false) return;
-		this.open(select);
+		this.open(select, pointer);
 	}
 
-	open(select) {
+	open(select, pointer = false) {
 		if (!this.canOpen(select)) return;
 		this.onOpen?.();
+		if (pointer) select.dataset.dropdownPointer = "true";
+		else delete select.dataset.dropdownPointer;
 		select.focus({ preventScroll: true });
-		if (!this.canOpen(select)) return;
+		if (!this.canOpen(select)) {
+			delete select.dataset.dropdownPointer;
+			return;
+		}
 		this.select = select;
+		select.dataset.dropdownOpen = "true";
+		const anchor = this.anchorFor(select);
+		this.list.classList.toggle("toolbar-dropdown", Boolean(anchor.closest(".toolbar, .editor-toolbar")));
 		(select.closest("dialog") || document.body).append(this.list);
 		this.render();
 		if (!this.select) return;
@@ -599,7 +614,7 @@ export class SelectPicker {
 			this.ancestorObserver.observe(node, { attributes: true, attributeFilter: ["hidden", "inert", "open", "disabled"], childList: node === select.parentElement });
 		}
 		this.resizeObserver = new ResizeObserver(() => this.sync());
-		this.resizeObserver.observe(select);
+		this.resizeObserver.observe(anchor);
 		window.addEventListener("scroll", this.handleScroll, true);
 		window.addEventListener("resize", this.handleResize);
 		window.visualViewport?.addEventListener("resize", this.handleResize);
@@ -664,7 +679,7 @@ export class SelectPicker {
 	}
 
 	position() {
-		if (this.select && !positionDropdown(this.list, this.select, true)) this.close();
+		if (this.select && !positionDropdown(this.list, this.anchorFor(this.select), true)) this.close();
 	}
 
 	activate(index) {
@@ -704,6 +719,8 @@ export class SelectPicker {
 		window.removeEventListener("resize", this.handleResize);
 		window.visualViewport?.removeEventListener("resize", this.handleResize);
 		window.visualViewport?.removeEventListener("scroll", this.handleResize);
+		delete this.select.dataset.dropdownOpen;
+		this.list.classList.remove("toolbar-dropdown");
 		this.list.hidePopover();
 		this.list.remove();
 		this.list.replaceChildren();
@@ -722,6 +739,7 @@ export class SelectPicker {
 		if (event.ctrlKey || event.metaKey || event.key === "Tab") { this.close(); return; }
 		const select = this.targetSelect(event.target);
 		if (!select || select.matches(":disabled") || event.altKey && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+		delete select.dataset.dropdownPointer;
 		const key = event.key, open = this.select === select;
 		if (key === "Escape") {
 			if (!open) return;
@@ -785,7 +803,10 @@ export function positionDropdown(list, anchor, fit = false) {
 	const minimum = Math.min(rect.width, width - 16);
 	Object.assign(list.style, { width: fit ? "max-content" : `${minimum}px`, minWidth: `${minimum}px`, maxWidth: `${width - 16}px`, maxHeight: `${limit}px` });
 	const size = list.getBoundingClientRect();
-	Object.assign(list.style, { left: `${Math.max(left + 8, Math.min(rect.left, left + width - size.width - 8))}px`,
+	const preferredLeft = fit && anchor.closest(".toolbar, .editor-toolbar") && size.width > rect.width
+		? rect.left + (rect.width - size.width) / 2
+		: rect.left;
+	Object.assign(list.style, { left: `${Math.max(left + 8, Math.min(preferredLeft, left + width - size.width - 8))}px`,
 		top: `${below >= size.height || below >= above ? rect.bottom + 4 : rect.top - size.height - 4}px` });
 	return true;
 }

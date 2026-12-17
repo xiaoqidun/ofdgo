@@ -2237,6 +2237,7 @@ export function createPageView(context) {
 			context.el.pageFrame.style.removeProperty("--fit-gap");
 			context.el.svgHost.style.width = "";
 			context.el.svgHost.style.height = "";
+			if (context.state.pageWindow) context.state.pageWindow.hostHeight = null;
 			context.el.svgHost.style.transform = "";
 			context.el.svgHost.style.transformOrigin = "";
 		},

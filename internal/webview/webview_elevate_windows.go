@@ -183,25 +183,28 @@ func runElevated(req elevatedRequest) error {
 		return err
 	}
 	defer windows.CloseHandle(connectEvent)
-	connectOv := windows.Overlapped{HEvent: connectEvent}
-	connectErr := windows.ConnectNamedPipe(pipe, &connectOv)
+	connectOv := &windows.Overlapped{HEvent: connectEvent}
+	var connectPin runtime.Pinner
+	connectPin.Pin(connectOv)
+	defer connectPin.Unpin()
+	connectErr := windows.ConnectNamedPipe(pipe, connectOv)
 	if connectErr != nil && !errors.Is(connectErr, windows.ERROR_IO_PENDING) && !errors.Is(connectErr, windows.ERROR_PIPE_CONNECTED) {
 		return fmt.Errorf("监听通信管道失败: %w", connectErr)
 	}
 	procHandle, err := launchElevatedSelf(token)
 	if err != nil {
 		if errors.Is(connectErr, windows.ERROR_IO_PENDING) {
-			_, _ = cancelPipeOverlapped(pipe, &connectOv)
+			_, _ = cancelPipeOverlapped(pipe, connectOv)
 		}
 		return err
 	}
 	defer windows.CloseHandle(procHandle)
 	if errors.Is(connectErr, windows.ERROR_IO_PENDING) {
-		if err := waitPipeEvent(pipe, &connectOv, connectEvent, procHandle); err != nil {
+		if err := waitPipeEvent(pipe, connectOv, connectEvent, procHandle); err != nil {
 			return err
 		}
 		var connected uint32
-		if err := windows.GetOverlappedResult(pipe, &connectOv, &connected, false); err != nil {
+		if err := windows.GetOverlappedResult(pipe, connectOv, &connected, false); err != nil {
 			return fmt.Errorf("连接特权任务管道失败: %w", err)
 		}
 	}
@@ -359,21 +362,29 @@ func waitPipeEventTimeout(pipe windows.Handle, ov *windows.Overlapped, event, pr
 // 入参: pipe 管道句柄, data 待写入字节, proc 子进程句柄
 // 返回: error 写入错误
 func writePipeOverlapped(pipe windows.Handle, data []byte, proc windows.Handle) error {
+	if len(data) == 0 {
+		return nil
+	}
 	event, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(event)
+	ov := new(windows.Overlapped)
+	var pin runtime.Pinner
+	pin.Pin(ov)
+	pin.Pin(&data[0])
+	defer pin.Unpin()
 	for len(data) > 0 {
 		_ = windows.ResetEvent(event)
-		ov := windows.Overlapped{HEvent: event}
+		*ov = windows.Overlapped{HEvent: event}
 		var n uint32
-		err := windows.WriteFile(pipe, data, &n, &ov)
+		err := windows.WriteFile(pipe, data, &n, ov)
 		if errors.Is(err, windows.ERROR_IO_PENDING) {
-			if waitErr := waitPipeEvent(pipe, &ov, event, proc); waitErr != nil {
+			if waitErr := waitPipeEvent(pipe, ov, event, proc); waitErr != nil {
 				return waitErr
 			}
-			err = windows.GetOverlappedResult(pipe, &ov, &n, true)
+			err = windows.GetOverlappedResult(pipe, ov, &n, true)
 		}
 		if err != nil {
 			return fmt.Errorf("发送特权任务失败: %w", err)
@@ -393,19 +404,24 @@ func readPipeOverlapped(pipe, proc windows.Handle) ([]byte, error) {
 	}
 	defer windows.CloseHandle(event)
 	var out bytes.Buffer
+	ov := new(windows.Overlapped)
 	buf := make([]byte, 1024)
+	var pin runtime.Pinner
+	pin.Pin(ov)
+	pin.Pin(&buf[0])
+	defer pin.Unpin()
 	exited := false
 	for {
 		_ = windows.ResetEvent(event)
-		ov := windows.Overlapped{HEvent: event}
+		*ov = windows.Overlapped{HEvent: event}
 		var n uint32
-		err := windows.ReadFile(pipe, buf, &n, &ov)
+		err := windows.ReadFile(pipe, buf, &n, ov)
 		if errors.Is(err, windows.ERROR_IO_PENDING) {
 			timeout := uint32(elevatePipeTimeoutMs)
 			if exited {
 				timeout = elevateDrainTimeoutMs
 			}
-			canceledN, waitErr := waitPipeEventTimeout(pipe, &ov, event, proc, timeout)
+			canceledN, waitErr := waitPipeEventTimeout(pipe, ov, event, proc, timeout)
 			if errors.Is(waitErr, errElevatedProcessExited) {
 				if canceledN > 0 {
 					if out.Len()+int(canceledN) > elevateMaxResponseBytes {
@@ -435,7 +451,7 @@ func readPipeOverlapped(pipe, proc windows.Handle) ([]byte, error) {
 				}
 				return nil, waitErr
 			}
-			err = windows.GetOverlappedResult(pipe, &ov, &n, true)
+			err = windows.GetOverlappedResult(pipe, ov, &n, true)
 		}
 		if n > 0 {
 			if out.Len()+int(n) > elevateMaxResponseBytes {

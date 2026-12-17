@@ -154,23 +154,15 @@ func richTextPlacement(meta richTextMetadata, matrix Matrix) CompositeObject {
 // 入参: current 原富文本, next 新富文本, oldWidth 原局部框宽, newWidth 新局部框宽
 // 返回: float64 局部水平偏移补偿
 func richTextAutoWidthOffset(current, next RichText, oldWidth, newWidth float64) float64 {
-	if (current.AutoWidth && !current.Layout.Wrap) || !next.AutoWidth || next.Layout.Wrap || !finite(oldWidth) || !finite(newWidth) || oldWidth <= 0 || newWidth <= 0 || oldWidth == newWidth {
+	if (current.AutoWidth && !current.Layout.Wrap) || !next.AutoWidth || next.Layout.Wrap || !finite(oldWidth) || !finite(newWidth) || oldWidth <= 0 || newWidth <= 0 || oldWidth == newWidth || (!current.Layout.Wrap && oldWidth < newWidth) {
 		return 0
 	}
-	count := strings.Count(next.Text(), "\n") + 1
 	align := next.ParagraphLayout(0).Align
-	if align == "" {
-		align = "left"
-	}
 	if align != "center" && align != "right" {
 		return 0
 	}
-	for i := 1; i < count; i++ {
-		cur := next.ParagraphLayout(i).Align
-		if cur == "" {
-			cur = "left"
-		}
-		if cur != align {
+	for i := 1; i < len(next.Paragraphs); i++ {
+		if next.ParagraphLayout(i).Align != align {
 			return 0
 		}
 	}
@@ -726,8 +718,9 @@ func (e *Editor) LayoutTextFrame(page int, path ObjectPath, options TextLayout, 
 	if err != nil {
 		return err
 	}
+	prevWrap := value.Layout.Wrap
 	value.Layout, value.Paragraphs = options, nil
-	if width == 0 {
+	if width == 0 && options.Wrap != prevWrap {
 		value.AutoWidth = !options.Wrap
 	}
 	if len(path.Children) == 0 {

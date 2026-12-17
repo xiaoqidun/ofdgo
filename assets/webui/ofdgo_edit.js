@@ -136,15 +136,13 @@ function isFixedTextWidth(item) {
 	return Boolean(item?.type === "TextObject" && (item.wrap || item.richText && !item.richText.autoWidth));
 }
 
-function richTextUniformAlign(model) {
-	if (!model) return "left";
-	const text = (model.runs || []).map(run => run.text).join("");
-	const count = text.split("\n").length;
+function richTextUniformAlign(model, text) {
 	const first = model.paragraphs?.[0]?.align || model.layout?.align || "left";
 	if (first !== "center" && first !== "right") return "left";
+	if (!model.paragraphs?.length) return first;
+	const count = text.split("\n").length;
 	for (let i = 1; i < count; i++) {
-		const cur = model.paragraphs?.[i]?.align || model.layout?.align || "left";
-		if (cur !== first) return "left";
+		if ((model.paragraphs[i]?.align || model.layout?.align || "left") !== first) return "left";
 	}
 	return first;
 }
@@ -474,6 +472,7 @@ export class RichTextSession {
 		if (nextEnd === start && end > start && this.model.runs.length) this.typing = { ...this.formatAt(Math.min(...caret)) };
 		entry.key = nextKey;
 		this.record(runs, true);
+		if (this.model.autoWidth && !this.model.layout.wrap && !this.initialAutoWidth) this.editor.fitTextInput();
 		return true;
 	}
 	readInput() {
@@ -565,7 +564,7 @@ export class RichTextSession {
 			}
 		}
 		if (!lines[0].length) lines[0].push({ text: "", format: this.typing });
-		this.editor.fitTextInput();
+		this.editor.fitTextInput(autoWidth && !this.initialAutoWidth);
 		const needsDistributeWidth = !SUPPORTS_INTER_CHARACTER && (layout.align === "distributed" || Boolean(this.model.paragraphs?.some(p => p?.align === "distributed")));
 		const cachedInputWidth = needsDistributeWidth ? input.offsetWidth : 0;
 		const previous = this.renderedLines || [];
@@ -4021,7 +4020,7 @@ export class CanvasEditor {
 		if (cut) document.execCommand("delete");
 	}
 
-	fitTextInput() {
+	fitTextInput(deferShift = false) {
 		const editing = this.input;
 		if (!editing || editing.source) return;
 		const { input, frame, item, rich } = editing;
@@ -4032,10 +4031,10 @@ export class CanvasEditor {
 			: Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM;
 		const minHeight = item.tableCell ? `${Math.max(frame.height, 0) * PX_PER_MM}px` : "0px";
 		Object.assign(input.style, { width: autoWidth ? "fit-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
-		if (!item.tableCell && rich) {
+		if (!deferShift && !item.tableCell && rich) {
 			let shift = 0;
 			if (autoWidth && !rich.initialAutoWidth) {
-				const align = richTextUniformAlign(rich.model);
+				const align = richTextUniformAlign(rich.model, rich.text);
 				if (align === "center" || align === "right") {
 					const liveW = input.offsetWidth / PX_PER_MM;
 					if (Number.isFinite(liveW) && liveW > 0 && frame.width > 0) {
