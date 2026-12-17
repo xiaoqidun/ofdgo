@@ -2691,7 +2691,14 @@ export class CanvasEditor {
 				const frame = drag.item.textFrame, [a, b, c, d] = frame.matrix;
 				const det = a * d - b * c;
 				const dx = Math.abs(det) > 1e-9 ? (d * (to.x - from.x) - c * (to.y - from.y)) / det : 0;
-				const box = reshapeBox({ geometry: textFrameBox(drag.item) }, dx, 0, drag.corner, false);
+				const base = textFrameBox(drag.item);
+				const box = reshapeBox({ geometry: base }, dx, 0, drag.corner, false);
+				if (Math.abs(b) <= 1e-5 && Math.abs(c) <= 1e-5 && a > 1e-6 && d > 1e-6) {
+					const pageBox = { x: frame.matrix[4] + box.x * a, y: frame.matrix[5] + box.y * d, width: box.width * a, height: box.height * d };
+					const snapped = this.snapBoxResize(drag, pageBox, drag.corner, Math.min(1, base.width) * a, 0, false, event.altKey);
+					box.x = (snapped.x - frame.matrix[4]) / a;
+					box.width = snapped.width / a;
+				}
 				drag.box = { x: drag.item.x + box.x, width: box.width };
 				const bounds = transformedBox(box, frame.matrix);
 				Object.assign(drag.item.node.style, { left: `${bounds.x * PX_PER_MM}px`, top: `${bounds.y * PX_PER_MM}px`,
@@ -2772,6 +2779,8 @@ export class CanvasEditor {
 					const orig = drag.item.geometry;
 					box = this.snapBoxResize(drag, box, drag.corner, Math.min(1, orig.width), Math.min(1, orig.height), event.shiftKey && drag.corner.length === 2, event.altKey, orig);
 				}
+			} else {
+				this.showGuides(drag, drag.item.surface, drag.item.page, "");
 			}
 			drag.box = box;
 			const original = drag.item.geometry, drawBox = drag.box || original;
@@ -2881,10 +2890,6 @@ export class CanvasEditor {
 	}
 
 	showRotateTip(drag, clientX, clientY, text) {
-		if (!text) {
-			if (drag.tip) drag.tip.hidden = true;
-			return;
-		}
 		let tip = drag.tip;
 		if (!tip) {
 			tip = document.createElement("div");
@@ -2892,9 +2897,13 @@ export class CanvasEditor {
 			document.body.append(tip);
 			drag.tip = tip;
 		}
-		tip.textContent = text;
-		tip.hidden = false;
-		const width = tip.offsetWidth || 96, height = tip.offsetHeight || 22;
+		if (drag.tipText !== text) {
+			tip.textContent = text;
+			drag.tipText = text;
+			drag.tipWidth = tip.offsetWidth || 48;
+			drag.tipHeight = tip.offsetHeight || 22;
+		}
+		const width = drag.tipWidth, height = drag.tipHeight;
 		const left = Math.min(Math.max(8, clientX + 14), Math.max(8, window.innerWidth - width - 8));
 		const top = clientY - height - 14 >= 8 ? clientY - height - 14 : Math.min(window.innerHeight - height - 8, clientY + 18);
 		tip.style.left = `${left}px`;
@@ -3063,13 +3072,15 @@ export class CanvasEditor {
 			if (hit.y) {
 				const h = corner === "n" ? box.height - hit.y.delta : box.height + hit.y.delta;
 				const minimum = Math.min(1, 1 / item.height);
-				const scale = Math.max(minimum, h / item.height);
-				change.scale = scale;
-				change.x = item.width * (1 - scale) / 2;
-				change.y = corner === "n" ? item.height * (1 - scale) : 0;
-				const next = { x: item.x + change.x, y: item.y + change.y, width: item.width * scale, height: item.height * scale };
-				this.showGuides(drag, item.surface, item.page, alignmentGuidePath("y", hit.y.position, hit.y.target, next));
-				return;
+				const scale = h / item.height;
+				if (scale >= minimum) {
+					change.scale = scale;
+					change.x = item.width * (1 - scale) / 2;
+					change.y = corner === "n" ? item.height * (1 - scale) : 0;
+					const next = { x: item.x + change.x, y: item.y + change.y, width: item.width * scale, height: item.height * scale };
+					this.showGuides(drag, item.surface, item.page, alignmentGuidePath("y", hit.y.position, hit.y.target, next));
+					return;
+				}
 			}
 			this.showGuides(drag, item.surface, item.page, "");
 			return;

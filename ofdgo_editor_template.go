@@ -697,6 +697,30 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 				}
 			}
 		}
+		retireQueue := make([]string, 0, len(candidates))
+		for id := range candidates {
+			if !referenced[id] {
+				retireQueue = append(retireQueue, id)
+			}
+		}
+		for len(retireQueue) > 0 {
+			id := retireQueue[0]
+			retireQueue = retireQueue[1:]
+			tpl, ok := tplByID[id]
+			if !ok {
+				continue
+			}
+			header, err := r.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+			if err != nil {
+				continue
+			}
+			for _, ref := range header.Template {
+				if key := editorResourceID(ref.TemplateID); key != "" && !referenced[key] && !candidates[key] {
+					candidates[key] = true
+					retireQueue = append(retireQueue, key)
+				}
+			}
+		}
 		docData, err := r.readFile(r.documentRoot)
 		if err != nil {
 			return err

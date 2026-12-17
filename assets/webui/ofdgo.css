@@ -4791,10 +4791,6 @@ button.outline-link:hover {
 	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
 }
 
-.edit-drag-tip[hidden] {
-	display: none;
-}
-
 .viewer-panel.drop-active {
 	box-shadow: inset 0 0 0 2px var(--accent);
 }

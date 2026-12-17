@@ -792,7 +792,7 @@ func (e *Editor) applyPageTransform(page int, content *PageContent, matrix Matri
 			annotIDs = append(annotIDs, annot.ID)
 		}
 	}
-	if err := e.transformPageTemplates(page, matrix, newPhys, clamp, cache); err != nil {
+	if err := e.transformPageTemplates(page, matrix, newPhys, clamp, cache, nil); err != nil {
 		return err
 	}
 	e.setPageArea(page, nextArea)
@@ -1024,12 +1024,24 @@ func transformPageArea(area PageArea, matrix Matrix, newPhys Box, clamp bool) Pa
 }
 
 // transformPageTemplates 为当前页绑定的模板页克隆独立副本并应用相同页面变换，避免污染其他页面共享模板
-// 入参: page 零基页码, matrix 页面仿射矩阵, newPhys 新物理边界, clamp 是否裁除新边界外部内容, cache 同事务模板复用缓存
+// 入参: page 零基页码, matrix 页面仿射矩阵, newPhys 新物理边界, clamp 是否裁除新边界外部内容, cache 同事务模板复用缓存, only 仅变换的归一化模板标识集合（nil表示全部）
 // 返回: error 模板读写或变换错误
-func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box, clamp bool, cache map[pageTemplateTransformKey]string) error {
+func (e *Editor) transformPageTemplates(page int, matrix Matrix, newPhys Box, clamp bool, cache map[pageTemplateTransformKey]string, only map[string]bool) error {
 	templates, err := e.PageTemplates(page)
 	if err != nil || len(templates) == 0 {
 		return err
+	}
+	if only != nil {
+		filtered := templates[:0]
+		for _, ref := range templates {
+			if only[editorResourceID(ref.TemplateID)] {
+				filtered = append(filtered, ref)
+			}
+		}
+		templates = filtered
+		if len(templates) == 0 {
+			return nil
+		}
 	}
 	if cache != nil {
 		allCached := true

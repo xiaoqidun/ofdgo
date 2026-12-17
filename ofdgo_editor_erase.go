@@ -421,26 +421,28 @@ func (e *Editor) eraseObjects(page int, ids []string, box Box, points []Point, r
 			}
 			layers[i].Objects = objects
 		}
-		hasRich := e.hasRichTextMetadata(page, removedIDs)
-		hasHF, hfErr := e.HasHeaderFooterRules(context.Background())
-		if hfErr != nil {
-			return hfErr
-		}
-		if hasRich || hasHF {
-			return e.Transaction(func(e *Editor) error {
-				if hasRich {
-					if err := e.cleanupRichTextMetadata(page, removedIDs); err != nil {
-						return err
+		if len(removedIDs) > 0 {
+			hasRich := e.hasRichTextMetadata(page, removedIDs)
+			hasHF, hfErr := e.HasHeaderFooterRules(context.Background())
+			if hfErr != nil {
+				return hfErr
+			}
+			if hasRich || hasHF {
+				return e.Transaction(func(e *Editor) error {
+					if hasRich {
+						if err := e.cleanupRichTextMetadata(page, removedIDs); err != nil {
+							return err
+						}
 					}
-				}
-				if hasHF {
-					if err := e.detachHeaderFooterObjects(context.Background(), page, removedIDs); err != nil {
-						return err
+					if hasHF {
+						if err := e.detachHeaderFooterObjects(context.Background(), page, removedIDs); err != nil {
+							return err
+						}
 					}
-				}
-				e.replaceLayers(page, layers)
-				return nil
-			})
+					e.replaceLayers(page, layers)
+					return nil
+				})
+			}
 		}
 		e.replaceLayers(page, layers)
 	}

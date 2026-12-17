@@ -192,10 +192,11 @@ type headerFooterShrinkState struct {
 
 // headerFooterMetadata 持久化到内部标引的规则语义，不包含字体资源编号
 type headerFooterMetadata struct {
-	Version      int                                `json:"version"`
-	Rule         HeaderFooterRule                   `json:"rule"`
-	Shrunk       map[string]headerFooterShrinkState `json:"shrunk,omitempty"`
-	HeaderCounts map[string]int                     `json:"headerCounts,omitempty"`
+	Version           int                                `json:"version"`
+	Rule              HeaderFooterRule                   `json:"rule"`
+	Shrunk            map[string]headerFooterShrinkState `json:"shrunk,omitempty"`
+	LegacyShrunkPages []string                           `json:"shrunkPages,omitempty"`
+	HeaderCounts      map[string]int                     `json:"headerCounts,omitempty"`
 }
 
 // headerFooterStoredEntry 表示内存中解析出的单条托管规则及其跨页对象绑定
@@ -1071,6 +1072,11 @@ func collectOtherHeaderFooterShrunk(entries []headerFooterStoredEntry, skipIdx i
 		}
 		for pid, rec := range entry.meta.Shrunk {
 			if key := editorResourceID(pid); key != "" && rec.valid() {
+				out[key] = true
+			}
+		}
+		for _, pid := range entry.meta.LegacyShrunkPages {
+			if key := editorResourceID(pid); key != "" {
 				out[key] = true
 			}
 		}

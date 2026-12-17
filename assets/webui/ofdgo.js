@@ -3173,12 +3173,20 @@ el.pageInput.addEventListener("blur", () => {
 });
 window.addEventListener("resize", scheduleResizeViewer);
 let lastTitleBarDPR = window.devicePixelRatio;
+let titleBarInfoSeq = 0;
+function requestTitleBarInfo() {
+	if (!nativeHost) return Promise.resolve();
+	const seq = ++titleBarInfoSeq;
+	return nativeHost.call("window.info", {}).then(info => {
+		if (seq === titleBarInfoSeq) applyTitleBarInfo(info);
+	}).catch(() => {});
+}
 function syncTitleBarDPI() {
 	const dpr = window.devicePixelRatio;
 	if (dpr === lastTitleBarDPR) return;
 	lastTitleBarDPR = dpr;
 	updateTitleBarRegions();
-	if (nativeHost) nativeHost.call("window.info", {}).then(applyTitleBarInfo).catch(() => {});
+	if (nativeHost && workspace.titleBarReady) requestTitleBarInfo();
 }
 function watchTitleBarDPR() {
 	if (!window.matchMedia) return;
@@ -3195,7 +3203,10 @@ window.addEventListener("resize", () => {
 	else updateTitleBarIcons();
 });
 el.documentTabs.addEventListener("scroll", updateTitleBarIcons);
-window.addEventListener("blur", () => pageView.endPan());
+window.addEventListener("blur", () => {
+	pageView.endPan();
+	el.viewerPanel.classList.remove("drop-active");
+});
 COMPACT_LAYOUT.addEventListener("change", syncLayoutMode);
 el.viewerPanel.addEventListener("scroll", () => {
 	if (pageView.isZoomPreviewScrollNoise()) return;
@@ -3239,9 +3250,6 @@ for (const [viewport, current] of [[el.viewerPanel, () => state.pageWindow], [el
 }
 el.viewerPanel.addEventListener("pointerdown", pageView.startPan);
 el.viewerPanel.addEventListener("pointerdown", event => {
-	if (state.editing && canvasEditor.drag?.tip && canvasEditor.drag?.item?.surface) {
-		pageView.syncSurfaceOverlayScale(canvasEditor.drag.item.surface);
-	}
 	if (event.button !== 0 || state.editing || document.body.hasAttribute("data-busy")) return;
 	const shell = event.target.closest(".page-shell");
 	if (shell && state.doc) pageView.setCurrentPage(Number(shell.dataset.pageIndex));
@@ -9722,11 +9730,11 @@ async function openOFDFromViewer() {
 
 function isImageFile(file) {
 	return /\.(png|jpe?g|bmp|tiff?|gif|webp|jb2|jbig2|jp2|j2k|wdp|hdp|jxr|jxl)$/i.test(file.name || "")
-		|| Boolean(file.type && file.type.startsWith("image/"));
+		|| /^image\/(png|jpeg|bmp|tiff|webp|gif|jp2|jxr|jxl|vnd\.ms-photo)$/i.test(file.type || "");
 }
 
-function canDropInsertImages() {
-	return Boolean(state.editing && state.ready && state.doc && pageCan("insert") && !canvasEditor.crop && !headerFooterController.active());
+function canDropInsertImages(index = state.pageIndex) {
+	return Boolean(state.editing && state.ready && state.doc && pageCan("insert", index) && !canvasEditor.crop && !headerFooterController.isActive());
 }
 
 function dropImageTarget(event) {
@@ -9744,15 +9752,18 @@ function dropImageTarget(event) {
 }
 
 async function insertDroppedImages(files, dropTarget = null) {
-	if (!files.length || !canDropInsertImages() || document.body.hasAttribute("data-busy")) return false;
-	if (canvasEditor.input && !await canvasEditor.commitText()) return false;
+	const index = dropTarget?.index ?? state.pageIndex;
+	if (!files.length || !canDropInsertImages(index) || document.body.hasAttribute("data-busy")) return false;
 	const tab = documentTab(), state = tab.state;
+	if (canvasEditor.input) {
+		if (!await canvasEditor.commitText()) return false;
+		if (tab.closed || tab.state !== state || !isForegroundDocument(tab) || !canDropInsertImages(index) || document.body.hasAttribute("data-busy")) return false;
+	}
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	if (tab.lightEditTask || tab.lightEditPromise || tab.lightEditQueue) {
 		await waitLightEdit(tab);
-		if (tab.closed || tab.state !== state || !isForegroundDocument(tab) || !canDropInsertImages() || document.body.hasAttribute("data-busy")) return false;
+		if (tab.closed || tab.state !== state || !isForegroundDocument(tab) || !canDropInsertImages(index) || document.body.hasAttribute("data-busy")) return false;
 	}
-	const index = dropTarget?.index ?? state.pageIndex;
 	const page = state.doc.pages[index];
 	if (!page) return false;
 	let openSeq = state.openSeq;
@@ -9839,8 +9850,8 @@ async function openOFDFromDrop(event) {
 	if (workspace.closing || document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen()) return;
 	const files = Array.from(event.dataTransfer.files);
 	const handles = Array.from(event.dataTransfer.items).map(item => item.getAsFileSystemHandle?.().catch(() => null));
-	const dropTarget = canDropInsertImages() ? dropImageTarget(event) : null;
-	const imageFiles = canDropInsertImages() ? files.filter(file => !isDocumentFile(file) && isImageFile(file)) : [];
+	const dropTarget = dropImageTarget(event);
+	const imageFiles = canDropInsertImages(dropTarget?.index) ? files.filter(file => !isDocumentFile(file) && isImageFile(file)) : [];
 	if (imageFiles.length) {
 		await insertDroppedImages(imageFiles, dropTarget);
 	}
@@ -10153,12 +10164,15 @@ async function boot() {
 	setBusy(true, "正在准备引擎", 8, STATUS.engine, bootTab);
 	try {
 		if (nativeHost) {
-			nativeHost.bridge.on("ofdgo.window", applyTitleBarInfo);
+			nativeHost.bridge.on("ofdgo.window", info => {
+				titleBarInfoSeq++;
+				applyTitleBarInfo(info);
+			});
 			nativeHost.bridge.on("ofdgo.closing", () => closeWorkspace().catch(err => showError(err, false)));
 			nativeHost.bridge.on("ofdgo.closing.aborted", restoreCloseProtection);
 			new ResizeObserver(updateTitleBarRegions).observe(el.documentTitleBar);
 			const configTask = nativeHost.call("config.query", {}).then(stored => applyCompatibilitySettings(stored?.compatibility, false)).catch(() => {});
-			const windowInfoTask = nativeHost.call("window.info", {}).then(applyTitleBarInfo).catch(() => {});
+			const windowInfoTask = requestTitleBarInfo();
 			const wasmTask = ensureTabEngine(bootTab);
 			const fontsTask = fontManager.restore().then(() => true, () => false);
 			const permTask = fontManager.refreshPermission().catch(() => {});
@@ -10237,6 +10251,7 @@ async function openNativeDocument(file) {
 }
 
 async function openNativeFiles(files, launch = false) {
+	el.viewerPanel.classList.remove("drop-active");
 	if (launch) {
 		for (let i = 0; i < files.length; i++) {
 			while (!workspace.closing && (workspace.switching || batchElements.Panel.open || documentDialogs.applicationOpen())) {
@@ -12913,7 +12928,7 @@ function invoiceInput(container, label, id, value, change, disabled = false, typ
 		const text = document.createElement("span");
 		text.className = "settings-readonly";
 		text.id = field.id;
-		text.textContent = type === "checkbox" ? value ? "是" : "否" : value || "-";
+		text.textContent = type === "checkbox" ? value ? "是" : "否" : value === "" || value == null ? "-" : String(value);
 		if (field.parentElement?.classList.contains("form-unit") && field.nextElementSibling) field.nextElementSibling.hidden = value === "" || value == null;
 		field.replaceWith(text);
 		return text;
