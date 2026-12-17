@@ -2639,7 +2639,6 @@ export class CanvasEditor {
 			const to = pagePoint(event.clientX, event.clientY, drag.rect, drag.page, drag.rotation);
 			this.crop.box = cropBox(drag.box, this.crop.item.imageBounds, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
 			this.paintCrop();
-			this.showDragTip(drag, event.clientX, event.clientY, `${this.crop.box.width.toFixed(1)} × ${this.crop.box.height.toFixed(1)} mm`);
 			this.autoScroll(drag);
 			return;
 		}
@@ -2671,7 +2670,7 @@ export class CanvasEditor {
 			this.place(drag.item, { x: 0, y: 0, scale: 1, angle: delta, center: drag.center });
 			const display = drag.item.items ? delta : normalizeAngle(drag.baseAngle + delta);
 			const rounded = Math.round(display * 10) / 10;
-			this.showDragTip(drag, event.clientX, event.clientY, `${drag.item.items && rounded > 0 ? "+" : ""}${rounded}°`);
+			this.showRotateTip(drag, event.clientX, event.clientY, `${drag.item.items && rounded > 0 ? "+" : ""}${rounded}°`);
 			return;
 		}
 		if (!drag.change && !drag.box && Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < 3) {
@@ -2698,13 +2697,11 @@ export class CanvasEditor {
 				Object.assign(drag.item.node.style, { left: `${bounds.x * PX_PER_MM}px`, top: `${bounds.y * PX_PER_MM}px`,
 					width: `${bounds.width * PX_PER_MM}px`, height: `${bounds.height * PX_PER_MM}px` });
 				this.placeTextHandles(drag.item, box, bounds);
-				this.showDragTip(drag, event.clientX, event.clientY, `${box.width.toFixed(1)} × ${box.height.toFixed(1)} mm`);
 				return;
 			}
 			const box = reshapeBox({ geometry: drag.item }, to.x - from.x, 0, drag.corner, false);
 			drag.box = this.snapBoxResize(drag, box, drag.corner, Math.min(1, drag.item.width), 0, false, event.altKey);
 			Object.assign(drag.item.node.style, { left: `${drag.box.x * PX_PER_MM}px`, width: `${drag.box.width * PX_PER_MM}px` });
-			this.showDragTip(drag, event.clientX, event.clientY, `${drag.box.width.toFixed(1)} × ${drag.item.height.toFixed(1)} mm`);
 			return;
 		}
 		if (drag.item.type === "TableObject" && drag.item.table?.matrix && drag.corner.length === 1) {
@@ -2738,7 +2735,6 @@ export class CanvasEditor {
 				const transform = matrix.translate(drag.box.x, drag.box.y).scale(sx, sy).multiply(matrix.inverse());
 				drag.item.artwork?.setAttribute("transform", `matrix(${[transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ")})`);
 			}
-			this.showDragTip(drag, event.clientX, event.clientY, `${(box.width * Math.hypot(ta, tb)).toFixed(1)} × ${(box.height * Math.hypot(tc, td)).toFixed(1)} mm`);
 			return;
 		}
 		if (canEditObject(drag.item, "stretch") && drag.corner.length === 1) {
@@ -2752,7 +2748,6 @@ export class CanvasEditor {
 			if (drag.item.width > 1e-6 && drag.item.height > 1e-6) {
 				drag.item.artwork?.setAttribute("transform", `translate(${drag.box.x - drag.item.x * sx} ${drag.box.y - drag.item.y * sy}) scale(${sx} ${sy})`);
 			}
-			this.showDragTip(drag, event.clientX, event.clientY, `${drag.box.width.toFixed(1)} × ${drag.box.height.toFixed(1)} mm`);
 			return;
 		}
 		if (drag.item.oriented && drag.corner) {
@@ -2765,8 +2760,6 @@ export class CanvasEditor {
 				const transform = matrix.translate(drag.box.x - frame.box.x * sx, drag.box.y - frame.box.y * sy).scale(sx, sy).multiply(matrix.inverse());
 				drag.item.artwork?.setAttribute("transform", `matrix(${[transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ")})`);
 			}
-			const [fa, fb, fc, fd] = frame.matrix;
-			this.showDragTip(drag, event.clientX, event.clientY, `${(drag.box.width * Math.hypot(fa, fb)).toFixed(1)} × ${(drag.box.height * Math.hypot(fc, fd)).toFixed(1)} mm`);
 			return;
 		}
 		if (drag.item.shape && drag.corner) {
@@ -2806,7 +2799,6 @@ export class CanvasEditor {
 					}
 				}
 				paintShape(drag.previewNode, drag.item.shape, drawBox);
-				this.showDragTip(drag, event.clientX, event.clientY, formatLineTip(drawBox.width, drawBox.height));
 				return;
 			}
 			if (original.width > 1e-6 && original.height > 1e-6) {
@@ -2814,7 +2806,6 @@ export class CanvasEditor {
 				const x = drawBox.x - a * original.x, y = drawBox.y - d * original.y;
 				drag.item.artwork?.setAttribute("transform", `matrix(${a} 0 0 ${d} ${x} ${y})`);
 			}
-			this.showDragTip(drag, event.clientX, event.clientY, `${drawBox.width.toFixed(1)} × ${drawBox.height.toFixed(1)} mm`);
 			return;
 		}
 		const usesFrame = Boolean((drag.item.frame || drag.item.type === "TableObject" && drag.item.table?.matrix) && drag.corner);
@@ -2825,10 +2816,8 @@ export class CanvasEditor {
 			drag.axis = event.shiftKey ? Math.abs(drag.change.x) >= Math.abs(drag.change.y) ? "x" : "y" : "";
 			if (drag.axis) drag.change[drag.axis === "x" ? "y" : "x"] = 0;
 			this.snap(drag, event.altKey);
-			this.showDragTip(drag, event.clientX, event.clientY, `${(drag.item.x + drag.change.x).toFixed(1)}, ${(drag.item.y + drag.change.y).toFixed(1)} mm`);
-		} else {
-			if (!usesFrame) this.snapTransformResize(drag, event.altKey);
-			this.showDragTip(drag, event.clientX, event.clientY, `${(drag.item.width * drag.change.scale).toFixed(1)} × ${(drag.item.height * drag.change.scale).toFixed(1)} mm`);
+		} else if (!usesFrame) {
+			this.snapTransformResize(drag, event.altKey);
 		}
 		this.place(drag.item, drag.change);
 	}
@@ -2891,7 +2880,7 @@ export class CanvasEditor {
 		});
 	}
 
-	showDragTip(drag, clientX, clientY, text) {
+	showRotateTip(drag, clientX, clientY, text) {
 		if (!text) {
 			if (drag.tip) drag.tip.hidden = true;
 			return;
@@ -3124,7 +3113,6 @@ export class CanvasEditor {
 		}
 		if (drag.crop) {
 			this.drag = null;
-			drag.tip?.remove();
 			this.releaseCapture(drag.pointerID);
 			this.syncActiveEditShells();
 			return;
@@ -3165,7 +3153,6 @@ export class CanvasEditor {
 		}
 		if (drag.shape) {
 			this.drag = null;
-			drag.tip?.remove();
 			drag.guides?.preview.remove();
 			this.releaseCapture(drag.pointerID);
 			this.syncActiveEditShells();
@@ -3199,7 +3186,6 @@ export class CanvasEditor {
 		if (drag.corner && drag.box) {
 			this.drag = null;
 			drag.extent?.remove();
-			drag.tip?.remove();
 			drag.guides?.preview.remove();
 			this.releaseCapture(drag.pointerID);
 			this.syncActiveEditShells();
@@ -3228,7 +3214,6 @@ export class CanvasEditor {
 		if (drag.change && (drag.change.x || drag.change.y || drag.change.scale !== 1)) {
 			this.drag = null;
 			drag.extent?.remove();
-			drag.tip?.remove();
 			drag.guides?.preview.remove();
 			this.releaseCapture(drag.pointerID);
 			const finishProxy = () => {
@@ -3834,10 +3819,6 @@ export class CanvasEditor {
 			: { x, y, width, height } : null;
 		paintShape(drag.node, drag.shape === "text" ? "rectangle" : drag.shape, lineShape(drag.shape)
 			? { x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y } : { x, y, width, height });
-		if (moved) {
-			this.showDragTip(drag, event.clientX, event.clientY, lineShape(drag.shape)
-				? formatLineTip(to.x - from.x, to.y - from.y) : `${width.toFixed(1)} × ${height.toFixed(1)} mm`);
-		}
 	}
 
 	modifierChange(event) {
@@ -5046,11 +5027,6 @@ export function textTransform(box, dx, dy, corner) {
 
 export function lineShape(shape) {
 	return shape === "line" || shape === "arrow" || shape === "double-arrow";
-}
-
-function formatLineTip(dx, dy) {
-	const angle = Math.round(normalizeAngle(Math.atan2(dy, dx) * 180 / Math.PI) * 10) / 10;
-	return `${Math.hypot(dx, dy).toFixed(1)} mm · ${angle}°`;
 }
 
 export function selectionBounds(items) {

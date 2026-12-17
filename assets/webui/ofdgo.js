@@ -3172,9 +3172,27 @@ el.pageInput.addEventListener("blur", () => {
 	if (!Number.isFinite(page) || page < 1 || page > state.doc.pageCount || page !== state.pageIndex + 1) restorePageInput();
 });
 window.addEventListener("resize", scheduleResizeViewer);
+let lastTitleBarDPR = window.devicePixelRatio;
+function syncTitleBarDPI() {
+	const dpr = window.devicePixelRatio;
+	if (dpr === lastTitleBarDPR) return;
+	lastTitleBarDPR = dpr;
+	updateTitleBarRegions();
+	if (nativeHost) nativeHost.call("window.info", {}).then(applyTitleBarInfo).catch(() => {});
+}
+function watchTitleBarDPR() {
+	if (!window.matchMedia) return;
+	const media = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+	media.addEventListener("change", () => {
+		syncTitleBarDPI();
+		watchTitleBarDPR();
+	}, { once: true });
+}
+watchTitleBarDPR();
 window.addEventListener("resize", () => {
 	for (const tabs of document.querySelectorAll(".panel-tabs, .document-tabs")) revealPanelTab(tabs);
-	updateTitleBarIcons();
+	if (window.devicePixelRatio !== lastTitleBarDPR) syncTitleBarDPI();
+	else updateTitleBarIcons();
 });
 el.documentTabs.addEventListener("scroll", updateTitleBarIcons);
 window.addEventListener("blur", () => pageView.endPan());
