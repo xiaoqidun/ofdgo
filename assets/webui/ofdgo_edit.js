@@ -132,6 +132,23 @@ function getContourKey(item) {
 	return item._contourKey = `${item.framed ? "f:" : ""}${single ? `s:${tag}:${shape ? "" : item.outline || ""}` : `m:${item.contours.map(path => path.path).join("\0")}`}`;
 }
 
+function isFixedTextWidth(item) {
+	return Boolean(item?.type === "TextObject" && (item.wrap || item.richText && !item.richText.autoWidth));
+}
+
+function richTextUniformAlign(model) {
+	if (!model) return "left";
+	const text = (model.runs || []).map(run => run.text).join("");
+	const count = text.split("\n").length;
+	const first = model.paragraphs?.[0]?.align || model.layout?.align || "left";
+	if (first !== "center" && first !== "right") return "left";
+	for (let i = 1; i < count; i++) {
+		const cur = model.paragraphs?.[i]?.align || model.layout?.align || "left";
+		if (cur !== first) return "left";
+	}
+	return first;
+}
+
 export class RichTextSession {
 	constructor(editor, model, faces = new Map(), imports = [], resources = new Map()) {
 		this.editor = editor;
@@ -148,6 +165,8 @@ export class RichTextSession {
 		this.lastRecordTime = 0;
 		this.recordedParagraphs = this.model.paragraphs;
 		this.recordedLayout = this.model.layout;
+		this.recordedAutoWidth = Boolean(this.model.autoWidth);
+		this.initialAutoWidth = Boolean(this.model.autoWidth && !this.model.layout.wrap);
 		this.faces = faces;
 		for (const face of faces.values()) document.fonts.add(face);
 		this.imports = new Map(imports.map(font => [font.key, font.data]));
@@ -189,6 +208,7 @@ export class RichTextSession {
 		if (this.text.length !== this.initialTextLength) return this.changedValue = true;
 		return this.changedValue = !sameRichRuns(this.model.runs, this.initialModel.runs)
 			|| !sameRichLayout(this.model.layout, this.initialModel.layout)
+			|| Boolean(this.model.autoWidth) !== Boolean(this.initialModel.autoWidth)
 			|| !sameRichParagraphs(this.model.paragraphs, this.initialModel.paragraphs);
 	}
 	get fonts() { return [...this.imports].filter(([key]) => this.model.runs.some(run => run.format.font === key)).map(([key, data]) => ({ key, data })); }
@@ -226,18 +246,21 @@ export class RichTextSession {
 		const entry = { change, typing: { ...this.typing }, caret: [...this.caret] }, old = this.entries[this.index];
 		const paragraphsChanged = !sameRichParagraphs(this.recordedParagraphs, this.model.paragraphs);
 		const layoutChanged = !sameRichLayout(this.recordedLayout, this.model.layout);
+		const autoWidthChanged = this.recordedAutoWidth !== Boolean(this.model.autoWidth);
 		if (layoutChanged) entry.layout = { before: this.recordedLayout, after: this.model.layout };
 		this.recordedLayout = this.model.layout;
+		if (autoWidthChanged) entry.autoWidth = { before: this.recordedAutoWidth, after: Boolean(this.model.autoWidth) };
+		this.recordedAutoWidth = Boolean(this.model.autoWidth);
 		if (paragraphsChanged) entry.paragraphs = { before: this.recordedParagraphs, after: this.model.paragraphs };
 		this.recordedParagraphs = this.model.paragraphs;
 		const changed = change.before.length || change.after.length;
 		const typingChanged = FORMAT_KEYS.some(key => entry.typing[key] !== old.typing[key]);
-		if (!changed && !paragraphsChanged && !layoutChanged && !typingChanged) return;
+		if (!changed && !paragraphsChanged && !layoutChanged && !autoWidthChanged && !typingChanged) return;
 		const now = performance.now();
-		if (mergeable && changed && !paragraphsChanged && !layoutChanged && !typingChanged
+		if (mergeable && changed && !paragraphsChanged && !layoutChanged && !autoWidthChanged && !typingChanged
 			&& this.index === this.entries.length - 1 && this.index > 0
 			&& now - this.lastRecordTime <= RICH_HISTORY_MERGE_MS
-			&& old.change && !old.paragraphs && !old.layout
+			&& old.change && !old.paragraphs && !old.layout && !old.autoWidth
 			&& mergeSequentialTextChange(old.change, change)) {
 			old.caret = entry.caret;
 			old.version = ++this.version;
@@ -246,7 +269,7 @@ export class RichTextSession {
 			return;
 		}
 		if (!changed) entry.change = null;
-		entry.version = changed || paragraphsChanged || layoutChanged ? ++this.version : (old.version ?? 0);
+		entry.version = changed || paragraphsChanged || layoutChanged || autoWidthChanged ? ++this.version : (old.version ?? 0);
 		this.entries.splice(++this.index, Infinity, entry);
 		if (this.entries.length > RICH_HISTORY_LIMIT + 1) {
 			const overflow = this.entries.length - (RICH_HISTORY_LIMIT + 1);
@@ -257,10 +280,11 @@ export class RichTextSession {
 				base.change = null;
 				delete base.paragraphs;
 				delete base.layout;
+				delete base.autoWidth;
 			}
 		}
-		this.lastRecordTime = mergeable && changed && !paragraphsChanged && !layoutChanged ? now : 0;
-		if (changed || paragraphsChanged || layoutChanged) this.preview();
+		this.lastRecordTime = mergeable && changed && !paragraphsChanged && !layoutChanged && !autoWidthChanged ? now : 0;
+		if (changed || paragraphsChanged || layoutChanged || autoWidthChanged) this.preview();
 	}
 	undo(direction) {
 		if (this.destroyed || this.editing.composing || this.editing.saving) return;
@@ -276,7 +300,10 @@ export class RichTextSession {
 		if (paragraphs) this.model.paragraphs = direction < 0 ? paragraphs.before : paragraphs.after;
 		const layout = (direction < 0 ? this.entries[this.index] : entry).layout;
 		if (layout) this.model.layout = direction < 0 ? layout.before : layout.after;
+		const autoWidth = (direction < 0 ? this.entries[this.index] : entry).autoWidth;
+		if (autoWidth) this.model.autoWidth = direction < 0 ? autoWidth.before : autoWidth.after;
 		this.recordedLayout = this.model.layout;
+		this.recordedAutoWidth = Boolean(this.model.autoWidth);
 		this.recordedParagraphs = this.model.paragraphs;
 		this.index += direction;
 		this.typing = { ...entry.typing };
@@ -340,7 +367,10 @@ export class RichTextSession {
 		this.remember();
 		const [start, end] = this.selection(), [first, last] = paragraphRange(this.text, start, end);
 		const { wrap, ...patch } = values;
-		if (wrap !== undefined) this.model.layout = { ...this.model.layout, wrap };
+		if (wrap !== undefined) {
+			this.model.layout = { ...this.model.layout, wrap };
+			this.model.autoWidth = !wrap;
+		}
 		if (Object.keys(patch).length) this.model.paragraphs = this.text.split("\n").map((_, i) => ({ align: "", ...this.model.paragraphs?.[i], ...(i >= first && i <= last ? patch : {}) }));
 		this.record(this.model.runs);
 		this.render();
@@ -575,6 +605,7 @@ export class RichTextSession {
 			return { key, node: paragraph };
 		});
 		while (input.childNodes.length > lines.length) input.lastChild.remove();
+		if (autoWidth && !this.initialAutoWidth) this.editor.fitTextInput();
 		if (distributed.length) {
 			const width = autoWidth ? input.offsetWidth : cachedInputWidth;
 			for (const entry of distributed) {
@@ -999,6 +1030,11 @@ export class CanvasEditor {
 			if (!event.altKey && this.enabled && item && !item.items && !this.input && !this.options.busy()
 				&& target && !target.closest(".edit-table-control") && (!target.dataset.corner || item.type === "TextObject")
 				&& this.targetAt({ target, clientX: event.clientX, clientY: event.clientY }) === item) {
+				const corner = target.dataset.corner;
+				if (item.type === "TextObject" && (corner === "w" || corner === "e") && isFixedTextWidth(item) && this.options.onTextAutoWidth) {
+					this.options.onTextAutoWidth(item);
+					return;
+				}
 				this.options.onEdit(item, (canEditObject(item, "children") || item.type === "TableObject") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
 			}
 		});
@@ -2127,6 +2163,9 @@ export class CanvasEditor {
 				const handle = document.createElement("span");
 				handle.className = `edit-handle edit-${corner}`;
 				handle.dataset.corner = corner;
+				if (item.type === "TextObject" && (corner === "w" || corner === "e")) {
+					handle.title = isFixedTextWidth(item) ? "拖动调宽，双击自适应" : "拖动调宽";
+				}
 				item.node.append(handle);
 			}
 			this.place(item);
@@ -3987,11 +4026,29 @@ export class CanvasEditor {
 		if (!editing || editing.source) return;
 		const { input, frame, item, rich } = editing;
 		const layout = rich?.model.layout || item;
+		const autoWidth = Boolean(rich?.model.autoWidth && !layout.wrap);
 		const width = item.tableCell
 			? Math.max(0, frame.width) * PX_PER_MM
 			: Math.max(0, frame.width - (rich ? 0 : layout.leftIndent || 0) - (rich ? 0 : layout.rightIndent || 0)) * PX_PER_MM;
 		const minHeight = item.tableCell ? `${Math.max(frame.height, 0) * PX_PER_MM}px` : "0px";
-		Object.assign(input.style, { width: rich?.model.autoWidth && !layout.wrap ? "fit-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
+		Object.assign(input.style, { width: autoWidth ? "fit-content" : `${width}px`, minWidth: "4px", minHeight, height: "auto" });
+		if (!item.tableCell && rich) {
+			let shift = 0;
+			if (autoWidth && !rich.initialAutoWidth) {
+				const align = richTextUniformAlign(rich.model);
+				if (align === "center" || align === "right") {
+					const liveW = input.offsetWidth / PX_PER_MM;
+					if (Number.isFinite(liveW) && liveW > 0 && frame.width > 0) {
+						shift = align === "center" ? (frame.width - liveW) / 2 : frame.width - liveW;
+					}
+				}
+			}
+			if ((editing.autoShift || 0) !== shift) {
+				editing.autoShift = shift;
+				const [a, b, c, d, e, f] = frame.matrix;
+				input.style.transform = `matrix(${a},${b},${c},${d},${(e + a * shift) * PX_PER_MM},${(f + b * shift) * PX_PER_MM})`;
+			}
+		}
 	}
 
 	setTextError(error) {

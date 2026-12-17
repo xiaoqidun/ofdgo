@@ -150,6 +150,36 @@ func richTextPlacement(meta richTextMetadata, matrix Matrix) CompositeObject {
 	return CompositeObject{Boundary: editorBoxString(box), CTM: TranslationMatrix(-box.X, -box.Y).Multiply(matrix).String()}
 }
 
+// richTextAutoWidthOffset 计算固定宽切回自动贴合时的局部水平锚点补偿，保持居中或右齐文字原位不动
+// 入参: current 原富文本, next 新富文本, oldWidth 原局部框宽, newWidth 新局部框宽
+// 返回: float64 局部水平偏移补偿
+func richTextAutoWidthOffset(current, next RichText, oldWidth, newWidth float64) float64 {
+	if (current.AutoWidth && !current.Layout.Wrap) || !next.AutoWidth || next.Layout.Wrap || !finite(oldWidth) || !finite(newWidth) || oldWidth <= 0 || newWidth <= 0 || oldWidth == newWidth {
+		return 0
+	}
+	count := strings.Count(next.Text(), "\n") + 1
+	align := next.ParagraphLayout(0).Align
+	if align == "" {
+		align = "left"
+	}
+	if align != "center" && align != "right" {
+		return 0
+	}
+	for i := 1; i < count; i++ {
+		cur := next.ParagraphLayout(i).Align
+		if cur == "" {
+			cur = "left"
+		}
+		if cur != align {
+			return 0
+		}
+	}
+	if align == "center" {
+		return (oldWidth - newWidth) / 2
+	}
+	return oldWidth - newWidth
+}
+
 // richTextDigest 对已编码图元计算不含字体、颜色空间和字形编号的内容摘要
 // 入参: objects 标准子对象
 // 返回: string 稳定内容摘要
@@ -697,6 +727,9 @@ func (e *Editor) LayoutTextFrame(page int, path ObjectPath, options TextLayout, 
 		return err
 	}
 	value.Layout, value.Paragraphs = options, nil
+	if width == 0 {
+		value.AutoWidth = !options.Wrap
+	}
 	if len(path.Children) == 0 {
 		return e.updateRichTextFrame(page, path.ID, value, offset, width, true)
 	}
@@ -735,6 +768,11 @@ func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset
 		object, meta, err := e.prepareRichText(Box{W: frame.W, H: frame.H}, value)
 		if err != nil {
 			return err
+		}
+		if offset == 0 && width == 0 {
+			if shift := richTextAutoWidthOffset(current, value, frame.W, meta.Frame.W); shift != 0 {
+				matrix = matrix.Multiply(TranslationMatrix(shift, 0))
+			}
 		}
 		object.CompositeObject.ID = id
 		placement := richTextPlacement(meta, matrix)
@@ -864,6 +902,11 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 			next, meta, err := e.prepareRichText(frame, value)
 			if err != nil {
 				return err
+			}
+			if offset == 0 && width == 0 {
+				if shift := richTextAutoWidthOffset(current, value, frame.W, meta.Frame.W); shift != 0 {
+					matrix = matrix.Multiply(TranslationMatrix(shift, 0))
+				}
 			}
 			placement := richTextPlacement(meta, matrix)
 			unit.ResourceID, unit.Boundary, unit.CTM = next.CompositeObject.ResourceID, placement.Boundary, placement.CTM
@@ -3051,7 +3094,7 @@ func (e *Editor) formatCompositeText(page int, path ObjectPath, index int, patch
 // 返回: error 校验或提交错误
 func (e *Editor) updateCompositePlainRichText(page int, path ObjectPath, index int, value RichText, offset, width float64, reflow bool) error {
 	target := ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), index)}
-	_, frame, matrix, err := e.PrepareRichText(page, target, reflow)
+	current, frame, matrix, err := e.PrepareRichText(page, target, reflow)
 	if err != nil {
 		return err
 	}
@@ -3073,7 +3116,13 @@ func (e *Editor) updateCompositePlainRichText(page int, path ObjectPath, index i
 		if err != nil {
 			return err
 		}
-		unit := richTextPlacement(meta, inverse.Multiply(matrix))
+		targetMatrix := matrix
+		if offset == 0 && width == 0 {
+			if shift := richTextAutoWidthOffset(current, value, frame.W, meta.Frame.W); shift != 0 {
+				targetMatrix = targetMatrix.Multiply(TranslationMatrix(shift, 0))
+			}
+		}
+		unit := richTextPlacement(meta, inverse.Multiply(targetMatrix))
 		unit.ID, unit.ResourceID = node.object.TextObject.ID, next.CompositeObject.ResourceID
 		next.CompositeObject = &unit
 		if !node.boundaryInCTM {

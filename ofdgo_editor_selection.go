@@ -945,6 +945,7 @@ func (e *Editor) LayoutTargetsText(page int, paths []ObjectPath, patch RichTextP
 		}
 		if wrap != nil {
 			value.Layout.Wrap = *wrap
+			value.AutoWidth = !*wrap
 		}
 		if err := value.FormatParagraphs(0, value.Len(), patch); err != nil {
 			return err

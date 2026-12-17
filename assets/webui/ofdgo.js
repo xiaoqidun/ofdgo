@@ -791,6 +791,7 @@ const canvasEditor = new CanvasEditor(el.viewerPanel, {
 	onTextWidth: (item, box) => item.richText
 		? saveRichText(item, { ...item.richText, layout: { ...item.richText.layout, wrap: true } }, [], { ...item, frameWidth: box.width, frameOffset: box.x - item.x })
 		: changeDocument("ofdgoLayoutText", item, box.x - item.x, box.width, true, item.align || "", item.paragraphHeight || 0, item.letterSpacing || 0, ...textIndents(item)),
+	onTextAutoWidth: item => saveTextParagraphs(item, { wrap: false }),
 	onCrop: (item, box) => changeDocument("ofdgoCropImage", item, box.x, box.y, box.width, box.height),
 	onCropChange: () => {
 		if (canvasEditor.crop?.item?.surface) pageView.syncSurfaceOverlayScale(canvasEditor.crop.item.surface);
