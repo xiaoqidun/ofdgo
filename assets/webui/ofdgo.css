@@ -2060,6 +2060,7 @@ button:not(:disabled):hover {
 	grid-template-columns: 2em minmax(0, 1fr);
 	align-items: center;
 	gap: 12px;
+	min-height: var(--control-height);
 	margin-bottom: 12px;
 }
 
@@ -2523,7 +2524,11 @@ button:not(:disabled):hover {
 	gap: 8px;
 }
 
-.form-unit > span {
+.form-unit > [hidden] {
+	display: none;
+}
+
+.form-unit > span:not(.settings-readonly) {
 	color: var(--text-muted);
 	white-space: nowrap;
 }
@@ -3021,15 +3026,15 @@ body[data-hide-meta] .meta-panel {
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 8px;
-	margin-block: 8px;
+	margin-block: 12px;
+}
+
+.invoice-actions:first-child {
+	margin-top: 0;
 }
 
 #settingsContext > .invoice-actions:only-child {
 	margin: 0;
-}
-
-#invoiceTabContent > :last-child {
-	margin-bottom: 0;
 }
 
 .invoice-group-title {
@@ -3042,10 +3047,6 @@ body[data-hide-meta] .meta-panel {
 	margin-block: 12px 0;
 	border-top: 1px solid var(--line);
 	padding-top: 10px;
-}
-
-.invoice-advanced > .button {
-	margin: 0 8px 8px 0;
 }
 
 .invoice-unit {
@@ -3112,6 +3113,7 @@ body[data-hide-meta] .meta-panel {
 }
 
 @media (max-width: 600px) {
+	.settings-dialog.invoice-dialog .settings-body .button,
 	.invoice-dialog #settingsActions .button {
 		min-width: calc(2em + 18px);
 		padding-inline: 8px;
@@ -3211,7 +3213,7 @@ body[data-hide-meta] .meta-panel {
 }
 
 .settings-body:has(> #settingsContent:empty) > #settingsContext > :last-child,
-.settings-dialog :is(#settingsContent, .settings-section, .invoice-advanced) > :nth-last-child(1 of :not([hidden], .settings-section-actions:empty)) {
+.settings-dialog :is(#settingsContent, #invoiceTabContent, .settings-section, .invoice-advanced, .invoice-unit) > :nth-last-child(1 of :not([hidden], .settings-section-actions:empty)) {
 	margin-bottom: 0;
 }
 
@@ -3230,7 +3232,7 @@ body[data-hide-meta] .meta-panel {
 	margin-top: 12px;
 }
 
-.settings-dialog .settings-section-actions > .button,
+.settings-dialog .settings-body .button,
 #settingsActions .button {
 	flex: 0 0 auto;
 	min-width: calc(2em + 34px);
@@ -3263,10 +3265,6 @@ body[data-hide-meta] .meta-panel {
 	flex: 1;
 	min-width: 0;
 	margin-bottom: 0;
-}
-
-.settings-control-row > .button {
-	flex: none;
 }
 
 .settings-dialog details.settings-section {
@@ -3322,22 +3320,32 @@ body[data-hide-meta] .meta-panel {
 
 .settings-dialog .info-line {
 	grid-template-columns: 4em minmax(0, 1fr);
-	align-items: start;
+	align-items: baseline;
 	gap: 12px;
 	min-height: var(--control-height);
 	margin-bottom: 12px;
+	color: inherit;
 	font-size: inherit;
 }
 
 .settings-dialog .info-label {
 	min-width: 0;
+	color: inherit;
 	white-space: normal;
 	overflow-wrap: anywhere;
 	text-align-last: justify;
 }
 
 .settings-dialog .info-value {
+	padding-block: 4px;
 	overflow-wrap: anywhere;
+}
+
+.settings-dialog .form-unit:has(.settings-readonly) {
+	grid-template-columns: auto auto;
+	justify-content: start;
+	align-items: baseline;
+	gap: 4px;
 }
 
 .settings-dialog .settings-readonly {

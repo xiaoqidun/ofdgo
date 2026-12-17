@@ -12288,6 +12288,7 @@ function settingsField(container, label, id, value = "", type = "text", unit = "
 	field.id = `settings${id}`;
 	if (type === "textarea") field.rows = 3;
 	else field.type = type;
+	if (type === "color") field.className = "color-input";
 	if (type === "number") field.step = "any";
 	if (type === "checkbox") field.checked = Boolean(value);
 	else field.value = value ?? "";
@@ -12498,6 +12499,7 @@ function renderReadonlySettings() {
 		value.className = "settings-readonly";
 		value.textContent = field.tagName === "SELECT" ? field.selectedOptions[0]?.textContent || "—" : field.type === "checkbox" ? field.checked ? "是" : "否" : field.value || field.placeholder || "—";
 		field.hidden = true;
+		if (field.parentElement?.classList.contains("form-unit") && field.nextElementSibling) field.nextElementSibling.hidden = !field.value;
 		field.after(value);
 	}
 }
@@ -12764,6 +12766,7 @@ function invoiceInput(container, label, id, value, change, disabled = false, typ
 		text.className = "settings-readonly";
 		text.id = field.id;
 		text.textContent = type === "checkbox" ? value ? "是" : "否" : value || "-";
+		if (field.parentElement?.classList.contains("form-unit") && field.nextElementSibling) field.nextElementSibling.hidden = value === "" || value == null;
 		field.replaceWith(text);
 		return text;
 	}
@@ -12814,6 +12817,13 @@ function invoiceIssues(issues, details = false) {
 	}).filter(Boolean))].join("\n");
 }
 
+function invoiceActions(container) {
+	const actions = document.createElement("div");
+	actions.className = "invoice-actions";
+	container.append(actions);
+	return actions;
+}
+
 function renderInvoiceSettings() {
 	const tab = documentTab(), state = tab.state, invoicePanel = tab.invoice;
 	const context = settingsElements.Context, content = settingsElements.Content;
@@ -12827,11 +12837,9 @@ function renderInvoiceSettings() {
 	const candidates = invoicePanel.entries.filter(entry => !draft?.entry || invoiceSourceKey(entry.source) === invoiceSourceKey(draft.entry.source));
 	const choices = candidates.map(entry => [entry.key, entry.invoice.number || entry.invoice.code || `${entry.invoice.kind} · ${entry.index + 1}`]);
 	if (invoicePanel.drafts.has("new")) choices.push(["new", "新建"]);
-	if (choices.length) settingsSelect(context, "发票", "InvoiceEntry", choices, invoicePanel.key, value => { invoicePanel.key = value; loadDocumentSettings(); });
+	const entryField = choices.length ? settingsSelect(context, "发票", "InvoiceEntry", choices, invoicePanel.key, value => { invoicePanel.key = value; loadDocumentSettings(); }) : null;
 	if (state.editing) {
-		const actions = document.createElement("div");
-		actions.className = "invoice-actions";
-		context.append(actions);
+		const actions = entryField ? settingsControlRow(entryField) : invoiceActions(context);
 		settingsButton("新建", newInvoiceDraft, false, "InvoiceNew", actions);
 		settingsButton("导入", () => readInvoiceFile(async text => {
 			const value = await newInvoiceDraft();
@@ -12972,13 +12980,13 @@ function renderInvoiceAdvanced(container, draft) {
 				encoding.units.splice(index, 1);
 				invoiceDirty(draft, "model");
 				renderDocumentSettings();
-			}, false, `InvoiceUnitDelete${index}`, row);
+			}, false, `InvoiceUnitDelete${index}`, invoiceActions(row));
 		}
 		settingsButton("添加", () => {
 			encoding.units.push({ id: "", namespace: "", name: "" });
 			invoiceDirty(draft, "model");
 			renderDocumentSettings();
-		}, false, "InvoiceUnitAdd", details);
+		}, false, "InvoiceUnitAdd", invoiceActions(details));
 	}
 	for (const [key, label] of draft.invoice.standard === "EInvoice" ? [["headerXML", "票头"], ["sellerAuthenticationXML", "认证"], ["taxSupervisionXML", "监制"], ["taxBureauSignatureXML", "签名"]] : []) {
 		invoiceInput(details, label, `Fragment_${key}`, draft.fragments[key], value => {
@@ -12989,7 +12997,7 @@ function renderInvoiceAdvanced(container, draft) {
 			draft.fragments[key] = text;
 			invoiceDirty(draft, "model");
 			renderDocumentSettings();
-		}), false, `InvoiceFragmentImport_${key}`, details);
+		}), false, `InvoiceFragmentImport_${key}`, invoiceActions(details));
 	}
 }
 
@@ -13044,9 +13052,7 @@ function renderInvoiceItems(container, draft) {
 	scroll.append(table);
 	container.append(scroll);
 	if (state.editing) {
-		const actions = document.createElement("div");
-		actions.className = "invoice-actions";
-		container.append(actions);
+		const actions = invoiceActions(container);
 		const reorder = async (direction) => {
 			if (draft.changes.size) throw new Error("请先应用原字段修改，再调整明细顺序");
 			const next = draft.item + direction;
@@ -13095,7 +13101,7 @@ function renderInvoiceFields(container, draft) {
 	const owners = [...(!draft.entry && draft.invoice.standard !== invoiceReferenceStandard ? [[-1, "基本"]] : []), ...(draft.invoice.items || []).flatMap((item, index) => !draft.entry || draft.addedItems.has(item) ? [[index, `明细${index + 1}`]] : [])];
 	if (state.editing && owners.length) {
 		if (!owners.some(([index]) => index === draft.factOwner)) draft.factOwner = owners[0][0];
-		settingsSelect(container, "归属", "InvoiceFactOwner", owners, draft.factOwner, value => { draft.factOwner = Number(value); });
+		const ownerField = settingsSelect(container, "归属", "InvoiceFactOwner", owners, draft.factOwner, value => { draft.factOwner = Number(value); });
 		settingsButton("添加", () => {
 			const owner = draft.factOwner;
 			const target = owner < 0 ? draft.invoice.facts ||= [] : draft.invoice.items[owner].fields ||= [];
@@ -13103,7 +13109,7 @@ function renderInvoiceFields(container, draft) {
 			draft.fact = owner < 0 ? target.length - 1 : (draft.invoice.facts || []).length + draft.invoice.items.slice(0, owner).reduce((sum, item) => sum + (item.fields || []).length, 0) + target.length - 1;
 			invoiceDirty(draft, "model");
 			renderDocumentSettings();
-		}, false, "InvoiceFactAdd", container);
+		}, false, "InvoiceFactAdd", settingsControlRow(ownerField));
 	}
 	if (!options.length) return;
 	draft.fact = Math.min(draft.fact || 0, facts.length - 1);
@@ -13185,7 +13191,7 @@ function renderInvoiceFields(container, draft) {
 		(item < 0 ? draft.invoice.facts : draft.invoice.items[item].fields).splice(index, 1);
 		invoiceDirty(draft, "model");
 		renderDocumentSettings();
-	}, false, "InvoiceFactDelete", container);
+	}, false, "InvoiceFactDelete", invoiceActions(container));
 }
 
 function renderInvoiceAppearance(container, draft) {
@@ -13230,19 +13236,18 @@ function renderInvoiceAppearance(container, draft) {
 		renderDocumentSettings();
 	});
 	object.disabled = !writable || !capabilities.bind;
-	const actions = document.createElement("div");
-	actions.className = "invoice-actions";
-	container.append(actions);
+	const objectRow = settingsControlRow(object);
 	settingsButton("定位", async () => {
 		if (!draft.object) return;
 		settings.page = draft.page;
 		await locateSettingsObjects([draft.object]);
-	}, !draft.object, "InvoiceLocate", actions);
+	}, !draft.object, "InvoiceLocate", objectRow);
 	if (state.editing) {
 		settingsButton("选取", async () => {
 			settings.page = draft.page;
 			await beginSettingsPick("invoice");
-		}, !writable || !capabilities.bind, "InvoicePick", actions, capabilities.reasons?.bind);
+		}, !writable || !capabilities.bind, "InvoicePick", objectRow, capabilities.reasons?.bind);
+		const actions = invoiceActions(container);
 		settingsButton("绑定", () => {
 			if (!draft.object || !draft.field) throw new Error("请选择字段和图元");
 			const [field, item] = JSON.parse(draft.field);
@@ -13322,7 +13327,7 @@ function renderInvoiceAppearance(container, draft) {
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || sequence !== settings.sequence || invoiceCurrent() !== draft || !settingsElements.Panel.open || !settings.invoice) return;
 			if (draft.dirty.size || draft.fontChoice !== fontChoice || JSON.stringify(draft.layout) !== JSON.stringify(layout)) throw new Error("内容已变更，请重新生成");
 			await commitInvoice(draft, { operation: "generate", layout, fontData });
-		}, !capabilities.generate, "InvoiceGenerate", details, capabilities.reasons?.generate || (draft.bindings.length ? "请先解除绑定" : ""));
+		}, !capabilities.generate, "InvoiceGenerate", invoiceActions(details), capabilities.reasons?.generate || (draft.bindings.length ? "请先解除绑定" : ""));
 	}
 	loadInvoiceObjects(draft).catch(error => { if (isForegroundDocument(tab) && invoiceCurrent() === draft) settingsElements.Status.textContent = error.message; });
 }
@@ -13374,9 +13379,7 @@ function renderInvoiceXML(container, draft) {
 		draft.xml = value;
 		invoiceDirty(draft, "xml");
 	}, !writable, "textarea").rows = 14;
-	const actions = document.createElement("div");
-	actions.className = "invoice-actions";
-	container.append(actions);
+	const actions = invoiceActions(container);
 	if (state.editing) settingsButton("导入", () => readInvoiceFile(text => {
 		draft.xml = text;
 		if (!draft.entry) draft.importing = true;
@@ -13796,14 +13799,11 @@ function renderStyleResourceSettings(kind) {
 		if (value.Profile) appendInfoLine(content, "配置", value.Profile);
 		const file = settingsField(content, "配置文件", "Profile", "", "file");
 		file.accept = ".icc,.icm";
-		if (value.Profile) settingsField(content, "移除配置", "ClearProfile", false, "checkbox");
+		if (state.editing && value.Profile) settingsField(content, "移除配置", "ClearProfile", false, "checkbox");
 	} else {
 		settingsSelect(content, "继承", "Relative", [["", "无"], ...settings.data.resources.filter(item => item.kind === "DrawParam" && item.id !== settings.resource.id).map(item => [item.id, item.name])], referenceIDKey(value.Relative));
-		const grid = document.createElement("div");
-		grid.className = "settings-grid";
-		content.append(grid);
 		for (const [id, label, unit] of [["LineWidth", "线宽", "mm"], ["MiterLimit", "截断值", ""]]) {
-			const field = settingsField(grid, label, id, value[id] || (value[`${id}Set`] ? 0 : ""), "number", unit);
+			const field = settingsField(content, label, id, value[id] || (value[`${id}Set`] ? 0 : ""), "number", unit);
 			field.min = "0";
 			field.placeholder = "继承";
 		}
@@ -13990,8 +13990,8 @@ function renderTemplateSettings() {
 		source.append(title);
 		settingsElements.Content.append(source);
 	}
-	settingsPages(source, "SourcePage", settings.page);
-	document.querySelector("#settingsSourcePage").closest("label").firstElementChild.textContent = "来源";
+	const sourcePage = settingsPages(source, "SourcePage", settings.page);
+	sourcePage.closest("label").firstElementChild.textContent = "来源";
 	const write = async (operation, order = 0) => {
 		if (operation === "replace" && !await requestConfirmation("替换模板内容？当前文档中引用此模板的页面将同步更新。")) return;
 		const selected = settings.selected;
@@ -14000,7 +14000,7 @@ function renderTemplateSettings() {
 	};
 	settingsButton(entry ? "修改" : "添加", () => write(entry ? "update" : "add"), false, "Save", properties.actions);
 	if (!entry) content.append(properties.actions);
-	if (entry) settingsButton("替换", () => write("replace"), false, "Replace", source);
+	if (entry) settingsButton("替换", () => write("replace"), false, "Replace", settingsControlRow(sourcePage));
 	settingsButton("删除", () => write("delete"), !entry || references.length > 0, "Delete", properties.actions, references.length ? "模板仍被页面引用" : "未选择模板");
 	if (entry) {
 		const binding = settingsSection("绑定");
