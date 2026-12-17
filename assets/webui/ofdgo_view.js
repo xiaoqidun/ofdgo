@@ -1251,7 +1251,10 @@ export function createPageView(context) {
 			const frameStyle = getComputedStyle(context.el.pageFrame);
 			view.pageSpace = Number.parseFloat(frameStyle.paddingLeft) || 0;
 			view.pageBlockSpace = Number.parseFloat(frameStyle.paddingTop) || view.pageSpace;
+			view.padBottom = Number.parseFloat(frameStyle.paddingBottom) || 0;
 			view.overscan = computeOverscan(viewport);
+		} else {
+			view.padBottom = Number.parseFloat(getComputedStyle(viewport).paddingBottom) || 0;
 		}
 		view.metricsValid = view.viewportWidth > 0 && view.viewportHeight > 0;
 	};
@@ -1900,7 +1903,7 @@ export function createPageView(context) {
 				rowHeights: new Float64Array(0), rowWidths: new Float64Array(0),
 				heights: null, widths: null, lefts: null, scales: null,
 				origin: 0, total: 0, gap: 0, inset: null, padBottom: null,
-				hostWidth: 0, columns: 0, logicalTop: null, scrollTop: 0, relativeScroll: false,
+				hostWidth: 0, hostHeight: null, columns: 0, logicalTop: null, scrollTop: 0, relativeScroll: false,
 				relativeScrollPending: false, relativeScrollTimer: 0, relativeScrollEndHandler: null,
 				viewportWidth: 0, viewportHeight: 0, scrollWidth: 0, scrollHeight: 0,
 				pageSpace: null, pageBlockSpace: null, metricsValid: false,
@@ -1986,7 +1989,8 @@ export function createPageView(context) {
 		windowPadBottom(view) {
 			if (!view) return 0;
 			if (view.padBottom !== null) return view.padBottom;
-			view.padBottom = Number.parseFloat(getComputedStyle(view.viewport).paddingBottom) || 0;
+			const target = view.host === context.el.svgHost ? context.el.pageFrame : view.viewport;
+			view.padBottom = Number.parseFloat(getComputedStyle(target).paddingBottom) || 0;
 			return view.padBottom;
 		},
 
@@ -1994,7 +1998,8 @@ export function createPageView(context) {
 			ensureViewportMetrics(view);
 			const extent = Math.min(SCROLL_SEGMENT_SIZE, view.total);
 			const height = view.viewportHeight || view.viewport.clientHeight;
-			const scrollHeight = Math.max(view.scrollHeight || 0, extent + inset);
+			const padBottom = pageView.windowPadBottom(view);
+			const scrollHeight = Math.max(view.scrollHeight || 0, extent + inset + padBottom);
 			const maxTop = Math.max(0, scrollHeight - height);
 			const bottomInset = Math.max(0, scrollHeight - extent - inset);
 			const contentScrollMax = Math.max(0, maxTop - inset - bottomInset);
@@ -2036,7 +2041,7 @@ export function createPageView(context) {
 			const extent = Math.min(SCROLL_SEGMENT_SIZE, view.total);
 			const heightText = `${extent}px`;
 			const metricsReady = Boolean(options?.metricsReady);
-			const heightChanged = host.style.height !== heightText;
+			const heightChanged = view.hostHeight !== extent;
 			if (!metricsReady && (!view.metricsValid || !(view.viewportHeight > 0))) {
 				captureViewportMetrics(view);
 			}
@@ -2063,6 +2068,7 @@ export function createPageView(context) {
 			const selected = selection?.rangeCount && context.isDocumentSelection(selection.getRangeAt(0));
 			if (heightChanged) {
 				host.style.height = heightText;
+				view.hostHeight = extent;
 			}
 			if (shouldWriteScroll) {
 				viewport.scrollTop = nextTop;
@@ -5450,6 +5456,7 @@ export function createPageView(context) {
 			context.el.svgHost.classList.toggle("two-page", context.state.pageLayout > 1);
 			view.host.style.width = `${view.hostWidth}px`;
 			view.host.style.height = `${extent}px`;
+			view.hostHeight = extent;
 			for (const [index, shell] of view.nodes) pageView.layoutPageShell(shell, pageView.pageInfo(index));
 			pageView.syncVirtualWheel(view);
 			if (preMetrics || (nextClientW > 0 && nextClientH > 0)) {
@@ -5460,7 +5467,7 @@ export function createPageView(context) {
 				view.pageSpace = inlineSpace;
 				view.pageBlockSpace = blockSpace;
 				view.inset = predictedInset;
-				view.padBottom = null;
+				view.padBottom = blockSpace;
 				view.overscan = Math.max(480, Math.min(1600, Math.round(nextClientH * 1.25)));
 				view.metricsValid = true;
 				if (view.total <= SCROLL_SEGMENT_SIZE || view.logicalTop !== null && view.logicalTop <= 0) {
@@ -5901,7 +5908,9 @@ export function createPageView(context) {
 			}
 			if (width > 0) getRuntimeState(context.state).cachedThumbHostWidth = width;
 			view.host.classList.toggle("grouped-pages", context.state.pageLayout > 1);
-			view.host.style.height = `${Math.min(SCROLL_SEGMENT_SIZE, view.total)}px`;
+			const extent = Math.min(SCROLL_SEGMENT_SIZE, view.total);
+			view.host.style.height = `${extent}px`;
+			view.hostHeight = extent;
 			pageView.syncVirtualWheel(view);
 			for (const [index, button] of view.nodes) {
 				pageView.layoutThumbnail(button, pageView.pageInfo(index));
