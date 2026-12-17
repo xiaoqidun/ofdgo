@@ -2625,10 +2625,14 @@ body[data-hide-meta] .meta-panel {
 .meta-content {
 	flex: 1 1 auto;
 	min-height: 0;
-	padding: 12px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
+	padding: 9px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
 	scrollbar-gutter: stable;
 	overflow-x: hidden;
 	overflow-y: auto;
+}
+
+.meta-content > .panel-row:first-child {
+	min-height: 26px;
 }
 
 .meta-tabs:not([hidden]) + .meta-content {
@@ -3176,7 +3180,7 @@ body[data-hide-meta] .meta-panel {
 .page-list-panel {
 	display: flex;
 	flex-direction: column;
-	padding: 12px 0 0;
+	padding: 9px 0 0;
 	border-right: 1px solid var(--line);
 	overflow: hidden;
 }
@@ -3187,7 +3191,10 @@ body[data-hide-meta] .meta-panel {
 	margin-inline: 12px;
 }
 
-#pageListTitle {
+#pageListTitle:not([hidden]) {
+	display: flex;
+	align-items: center;
+	height: 26px;
 	margin-bottom: 0;
 }
 
