@@ -30,6 +30,10 @@ const (
 	FlowBlockList FlowBlockKind = "list"
 	// FlowBlockCallout 提示或引用框排版块
 	FlowBlockCallout FlowBlockKind = "callout"
+	// FlowBlockCode 等宽底纹代码块
+	FlowBlockCode FlowBlockKind = "code"
+	// FlowBlockTOC 正文目录排版块
+	FlowBlockTOC FlowBlockKind = "toc"
 	// FlowBlockDivider 水平分隔线排版块
 	FlowBlockDivider FlowBlockKind = "divider"
 	// FlowBlockTable 自动分页表格排版块
@@ -77,6 +81,15 @@ const (
 	defaultFlowCalloutBackground  = "244 248 247"
 	defaultFlowCalloutAccentWidth = 1.2
 	defaultFlowCalloutPadding     = 3.6
+	defaultFlowCodeBorderColor    = "100 116 139"
+	defaultFlowCodeBackground     = "245 247 249"
+	defaultFlowCodeAccentWidth    = 0.9
+	defaultFlowCodePadding        = 3.2
+	defaultFlowTOCIndent          = 5.5
+	defaultFlowTOCLeaderColor     = "160 168 176"
+	defaultFlowColumnBorderColor  = "214 220 226"
+	defaultFlowColumnBorderWidth  = 0.35
+	defaultFlowColumnPadding      = 3.2
 	defaultFlowColumnGap          = 6.0
 	defaultFlowImageCaptionGap    = 2.0
 	defaultFlowSpacerHeight       = 6.0
@@ -101,6 +114,7 @@ type FlowDocument struct {
 	FontSize     float64           `json:"fontSize,omitempty"`
 	Color        string            `json:"color,omitempty"`
 	LineHeight   float64           `json:"lineHeight,omitempty"`
+	AutoOutline  bool              `json:"autoOutline,omitempty"`
 	HeaderFooter *HeaderFooterRule `json:"headerFooter,omitempty"`
 	Blocks       []FlowBlock       `json:"blocks"`
 }
@@ -162,13 +176,49 @@ type FlowCallout struct {
 	Padding     float64   `json:"padding,omitempty"`
 }
 
-// FlowColumn 定义并排多栏容器中的单栏宽度权重与子排版块序列
-type FlowColumn struct {
-	Width  float64     `json:"width,omitempty"`
-	Blocks []FlowBlock `json:"blocks"`
+// FlowCode 定义带可选语言标签、左强调色条与浅底纹的流式代码块
+type FlowCode struct {
+	Language    string  `json:"language,omitempty"`
+	Code        string  `json:"code"`
+	BorderColor string  `json:"borderColor,omitempty"`
+	Background  string  `json:"background,omitempty"`
+	AccentWidth float64 `json:"accentWidth,omitempty"`
+	Padding     float64 `json:"padding,omitempty"`
 }
 
-// FlowBlock 定义单个流式排版块，支持文本混排、提示框、分隔线、续表、配图、多栏、留白与分页符
+// FlowTOCEntry 定义正文目录块中的单条目录项，页码从1开始
+type FlowTOCEntry struct {
+	Level int    `json:"level,omitempty"`
+	Title string `json:"title"`
+	Page  int    `json:"page"`
+}
+
+// FlowTOC 定义流式正文目录块的标题、引导点线风格、层级缩进与条目序列，Entries为空时自动从文档目录大纲生成
+type FlowTOC struct {
+	Title   string         `json:"title,omitempty"`
+	Leader  string         `json:"leader,omitempty"`
+	Indent  float64        `json:"indent,omitempty"`
+	Entries []FlowTOCEntry `json:"entries,omitempty"`
+}
+
+// FlowHeading 记录流式排版中单个标题块的层级、纯文本标题与零基落位页码
+type FlowHeading struct {
+	Level int    `json:"level"`
+	Title string `json:"title"`
+	Page  int    `json:"page"`
+}
+
+// FlowColumn 定义并排多栏容器中的单栏宽度权重、可选卡片样式与子排版块序列
+type FlowColumn struct {
+	Width       float64     `json:"width,omitempty"`
+	Background  string      `json:"background,omitempty"`
+	BorderColor string      `json:"borderColor,omitempty"`
+	BorderWidth float64     `json:"borderWidth,omitempty"`
+	Padding     float64     `json:"padding,omitempty"`
+	Blocks      []FlowBlock `json:"blocks"`
+}
+
+// FlowBlock 定义单个流式排版块，支持文本混排、提示框、代码块、目录、分隔线、续表、配图、多栏、留白与分页符
 type FlowBlock struct {
 	Type         FlowBlockKind `json:"type"`
 	Text         string        `json:"text,omitempty"`
@@ -197,17 +247,20 @@ type FlowBlock struct {
 	Table        *FlowTable    `json:"table,omitempty"`
 	Image        *FlowImage    `json:"image,omitempty"`
 	Callout      *FlowCallout  `json:"callout,omitempty"`
+	Code         *FlowCode     `json:"code,omitempty"`
+	TOC          *FlowTOC      `json:"toc,omitempty"`
 	Columns      []FlowColumn  `json:"columns,omitempty"`
 	ColumnGap    float64       `json:"columnGap,omitempty"`
 }
 
-// FlowResult 返回流式排版的起止页码、新增页数、创建对象标识及最终纵坐标
+// FlowResult 返回流式排版的起止页码、新增页数、创建对象标识、标题落位记录及最终纵坐标
 type FlowResult struct {
-	StartPage  int      `json:"startPage"`
-	EndPage    int      `json:"endPage"`
-	AddedPages int      `json:"addedPages"`
-	ObjectIDs  []string `json:"objectIDs"`
-	CursorY    float64  `json:"cursorY"`
+	StartPage  int           `json:"startPage"`
+	EndPage    int           `json:"endPage"`
+	AddedPages int           `json:"addedPages"`
+	ObjectIDs  []string      `json:"objectIDs"`
+	Headings   []FlowHeading `json:"headings,omitempty"`
+	CursorY    float64       `json:"cursorY"`
 }
 
 // Validate 校验流式排版文档及全部块字段的合法性
@@ -393,16 +446,56 @@ func (c FlowCallout) Validate() error {
 	return nil
 }
 
-// validateDepth 按嵌套层级校验流式排版块合法性，禁止在多栏内嵌套分页、表格或多栏
+// Validate 校验代码块尺寸、颜色配置合法性
+// 返回: error 校验错误
+func (c FlowCode) Validate() error {
+	for _, v := range []float64{c.AccentWidth, c.Padding} {
+		if !finite(v) || v < 0 {
+			return fmt.Errorf("invalid code metric")
+		}
+	}
+	if c.BorderColor != "" {
+		if _, err := normalizeHeaderFooterColor(c.BorderColor); err != nil {
+			return err
+		}
+	}
+	if c.Background != "" {
+		if _, err := normalizeHeaderFooterColor(c.Background); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate 校验目录块缩进、引导符风格及条目合法性
+// 返回: error 校验错误
+func (t FlowTOC) Validate() error {
+	if !finite(t.Indent) || t.Indent < 0 {
+		return fmt.Errorf("invalid toc indent")
+	}
+	switch strings.ToLower(strings.TrimSpace(t.Leader)) {
+	case "", "dots", "line", "none":
+	default:
+		return fmt.Errorf("invalid toc leader %q", t.Leader)
+	}
+	for _, entry := range t.Entries {
+		if entry.Level < 0 || entry.Page < 0 {
+			return fmt.Errorf("invalid toc entry")
+		}
+	}
+	return nil
+}
+
+// validateDepth 按嵌套层级校验流式排版块合法性，禁止在多栏内嵌套分页、表格、目录或多栏
 // 入参: depth 嵌套深度（0为顶层）
 // 返回: error 校验错误
 func (b FlowBlock) validateDepth(depth int) error {
 	switch b.Type {
-	case FlowBlockTitle, FlowBlockHeading, FlowBlockParagraph, FlowBlockList, FlowBlockCallout, FlowBlockDivider, FlowBlockTable, FlowBlockImage, FlowBlockColumns, FlowBlockSpacer, FlowBlockPageBreak:
+	case FlowBlockTitle, FlowBlockHeading, FlowBlockParagraph, FlowBlockList, FlowBlockCallout, FlowBlockCode, FlowBlockTOC, FlowBlockDivider, FlowBlockTable, FlowBlockImage, FlowBlockColumns, FlowBlockSpacer, FlowBlockPageBreak:
 	default:
 		return fmt.Errorf("unsupported block type %q", b.Type)
 	}
-	if depth > 0 && (b.Type == FlowBlockColumns || b.Type == FlowBlockTable || b.Type == FlowBlockPageBreak) {
+	if depth > 0 && (b.Type == FlowBlockColumns || b.Type == FlowBlockTable || b.Type == FlowBlockPageBreak || b.Type == FlowBlockTOC) {
 		return fmt.Errorf("block type %q is not allowed inside columns", b.Type)
 	}
 	if b.Level < 0 {
@@ -456,13 +549,33 @@ func (b FlowBlock) validateDepth(depth int) error {
 		if b.Callout != nil {
 			return b.Callout.Validate()
 		}
+	case FlowBlockCode:
+		if b.Code != nil {
+			return b.Code.Validate()
+		}
+	case FlowBlockTOC:
+		if b.TOC != nil {
+			return b.TOC.Validate()
+		}
 	case FlowBlockColumns:
 		if len(b.Columns) < 2 || len(b.Columns) > 4 {
 			return fmt.Errorf("columns block requires 2 to 4 columns")
 		}
 		for i, col := range b.Columns {
-			if !finite(col.Width) || col.Width < 0 {
-				return fmt.Errorf("invalid column %d width", i)
+			for _, v := range []float64{col.Width, col.BorderWidth, col.Padding} {
+				if !finite(v) || v < 0 {
+					return fmt.Errorf("invalid column %d metric", i)
+				}
+			}
+			if col.Background != "" {
+				if _, err := normalizeHeaderFooterColor(col.Background); err != nil {
+					return fmt.Errorf("column %d background: %w", i, err)
+				}
+			}
+			if col.BorderColor != "" {
+				if _, err := normalizeHeaderFooterColor(col.BorderColor); err != nil {
+					return fmt.Errorf("column %d borderColor: %w", i, err)
+				}
 			}
 			for j, child := range col.Blocks {
 				if err := child.validateDepth(depth + 1); err != nil {

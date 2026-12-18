@@ -1343,6 +1343,13 @@ func (e *Editor) ImageSize(id string) (image.Point, error) {
 	return e.editorImage(id)
 }
 
+// ImageData 读取图片资源的原始编码字节及格式名称，兼容源文档资源与编辑态新增图片
+// 入参: ctx 取消Context（可为nil）, id 图片资源标识
+// 返回: []byte 原始图片字节副本, string 小写格式名称, error 资源、读取或取消错误
+func (e *Editor) ImageData(ctx context.Context, id string) ([]byte, string, error) {
+	return e.editorImageData(ctx, id)
+}
+
 // AddObject 按添加顺序放入正文图层，支持文字、路径、图片和矢量资源实例，自动分配对象ID
 // 支持已注册资源、颜色、渐变、裁剪和动作；原对象复制保留原文结构
 // 入参: page 页面索引, object 对象内容，添加后不再引用调用方的可变数据

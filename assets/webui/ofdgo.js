@@ -9098,6 +9098,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		if (name === "ofdgoRedactRegions" || name === "ofdgoRedactSearch") state.lastRedactReport = doc.report || null;
 		if (name === "ofdgoHeaderFooterAction") state.lastHeaderFooterResult = { rules: Array.isArray(doc.rules) ? doc.rules : [], managedObjects: doc.managedObjects && typeof doc.managedObjects === "object" ? doc.managedObjects : {} };
 		if (name === "ofdgoAppendFlowContent") state.lastFlowResult = doc.flow || null;
+		state.lastChangedIDs = Array.isArray(doc.selectedIDs) ? doc.selectedIDs : [];
 		const isRichTextCommit = name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText";
 		if (doc.changes?.fontsChanged || changingFont || restoring) state.recoveredFonts?.clear();
 		if (doc.revision === state.editorInfo?.revision && !(isRichTextCommit && canvasEditor.input?.refreshPending)) {

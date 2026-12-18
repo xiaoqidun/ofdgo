@@ -94,9 +94,9 @@ const AI_PROMPTS = {
 		const rules = [
 			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色用#RRGGBB。",
 			"新建与修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接针对其ID原地修改，否则先查询对象或读取表格，再用update_object、manage_table或manage_annotations原地处理，避免删除重建。",
-			"排版分工：成篇正文、报告、公文与多页内容优先用append_flow_content自动分页流式排版（支持中式层级编号与悬挂缩进列表、表格单元格富文本混排、用户贴图image块与首页不同眉脚），并结合可用字体区分层级；撰写多页长文档或书籍时按章节连续分批调用append_flow_content续接排版（用上一批返回的endPage与cursorY或pageBreak衔接），直至全部内容完整交付，勿省略或中途停手；封面、海报或局部自由定位可组合insert_shape、insert_svg、insert_image与insert_text，按底层到顶层顺序插入避免遮挡。",
-			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG；用户贴入的本地图片（imageRef）既可用于识图参考，也可直接用insert_image或流式image块按imageRef插入文档。",
-			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页，一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
+			"排版分工：成篇正文、报告、公文与多页书稿优先用append_flow_content自动分页流式排版（支持多级标题自动同步左侧大纲autoOutline、toc正文目录页、code等宽底纹代码块、中式层级编号与悬挂缩进列表、表格单元格富文本混排、columns卡片分栏、用户贴图imageRef与文档内资源resourceID复用、首页与奇偶页不同眉脚），并结合可用字体区分层级；撰写多页长文档或书籍时按章节连续分批调用append_flow_content续接排版（用上一批返回的endPage与cursorY或pageBreak衔接，已有眉脚自动刷新总页数），直至全部内容完整交付，勿省略或中途停手；封面、海报或局部自由定位可组合insert_shape、insert_svg、insert_image与insert_text（均直接返回objectID与外接框），多对象精准对齐/分布/跨页复用优先调用layout_objects，按底层到顶层顺序插入避免遮挡。",
+			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG；用户贴入的本地图片（imageRef）与文档已有图片（resourceID）均可用于insert_image或流式image块直接插入文档。",
+			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页（inspect_page_image既可按自适应高清截整页，也可传objectID或resourceID提取单张高清原图查看细节），一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
 			"用简洁中文回复最终结果，不使用多余表情符号。",
 		];
 		const lines = [
@@ -512,8 +512,33 @@ function sanitizeSVG(raw) {
 	return { root, viewW: vw, viewH: vh };
 }
 
-async function renderSVGToPNG(rawSVG, widthMM = 0, heightMM = 0) {
+function buildSVGFontFamilyStack(preferred = "") {
+	const seen = new Set();
+	const list = [];
+	const push = raw => {
+		const name = String(raw || "").replace(/["';<>]/g, "").trim();
+		if (!name || seen.has(name.toLowerCase())) return;
+		seen.add(name.toLowerCase());
+		list.push(/\s/.test(name) ? `"${name}"` : name);
+	};
+	if (preferred) push(preferred);
+	for (const group of DEFAULT_FONT_FAMILIES) {
+		for (const alias of group) push(alias);
+	}
+	list.push("sans-serif");
+	return list.join(", ");
+}
+
+async function renderSVGToPNG(rawSVG, widthMM = 0, heightMM = 0, preferredFont = "") {
 	const { root, viewW, viewH } = sanitizeSVG(rawSVG);
+	const fallbackFamily = buildSVGFontFamilyStack(preferredFont);
+	if (!String(root.getAttribute("font-family") || "").trim()) {
+		root.setAttribute("font-family", fallbackFamily);
+	}
+	const svgNS = "http://www.w3.org/2000/svg";
+	const baseStyle = root.ownerDocument.createElementNS(svgNS, "style");
+	baseStyle.textContent = `text,tspan{font-family:${fallbackFamily};}`;
+	root.insertBefore(baseStyle, root.firstChild);
 	const aspect = viewH / viewW;
 	let wMM = Number(widthMM) > 0 ? Number(widthMM) : 0;
 	let hMM = Number(heightMM) > 0 ? Number(heightMM) : 0;
@@ -685,8 +710,132 @@ function describePageObject(o) {
 		out.rows = rows;
 		out.cols = cols;
 		if (matrix.length) out.preview = matrix.slice(0, 6).map(r => r.map(t => t.slice(0, 40)));
+	} else if (kind === "image") {
+		if (o.imageResource) out.resourceID = String(o.imageResource);
+		if (Number(o.imageWidth) > 0 && Number(o.imageHeight) > 0) {
+			out.pixelWidth = Math.trunc(Number(o.imageWidth));
+			out.pixelHeight = Math.trunc(Number(o.imageHeight));
+		}
 	} else if (o.text) {
 		out.text = String(o.text).slice(0, 240);
+	}
+	return out;
+}
+
+async function describeCreatedObject(ctx, pageIdx, fallback = {}) {
+	const id = ctx.getState().lastChangedIDs?.[0] || "";
+	const res = { ok: true, page: pageIdx + 1, ...fallback };
+	if (!id) return res;
+	res.objectID = id;
+	try {
+		const det = await ctx.callWASM("ofdgoObjectDetail", pageIdx, [id]);
+		const obj = Array.isArray(det?.objects) ? det.objects.find(o => o?.id === id) || det.objects[0] : null;
+		if (obj) {
+			res.x = roundMM(obj.x);
+			res.y = roundMM(obj.y);
+			res.width = roundMM(obj.width);
+			res.height = roundMM(obj.height);
+			if (obj.imageResource) res.resourceID = String(obj.imageResource);
+			if (Number(obj.imageWidth) > 0 && Number(obj.imageHeight) > 0) {
+				res.pixelWidth = Math.trunc(Number(obj.imageWidth));
+				res.pixelHeight = Math.trunc(Number(obj.imageHeight));
+			}
+		}
+	} catch {}
+	return res;
+}
+
+function normalizeHeaderFooterSlots(raw, prefix) {
+	const nested = raw?.[prefix];
+	const pick = (flatKey, subKey) => String(raw?.[flatKey] || nested?.[subKey] || "");
+	const cap = prefix[0].toUpperCase() + prefix.slice(1);
+	return {
+		left: pick(`${prefix}Left`, "left") || String(raw?.[`${prefix}NormalLeft`] || nested?.normal?.left || ""),
+		center: pick(`${prefix}Center`, "center") || String(raw?.[`${prefix}NormalCenter`] || nested?.normal?.center || ""),
+		right: pick(`${prefix}Right`, "right") || String(raw?.[`${prefix}NormalRight`] || nested?.normal?.right || ""),
+		first: {
+			left: String(raw?.[`first${cap}Left`] || nested?.first?.left || ""),
+			center: String(raw?.[`first${cap}Center`] || nested?.first?.center || ""),
+			right: String(raw?.[`first${cap}Right`] || nested?.first?.right || ""),
+		},
+		even: {
+			left: String(raw?.[`even${cap}Left`] || nested?.even?.left || ""),
+			center: String(raw?.[`even${cap}Center`] || nested?.even?.center || ""),
+			right: String(raw?.[`even${cap}Right`] || nested?.even?.right || ""),
+		},
+	};
+}
+
+function hasAnySlotText(slots) {
+	return Boolean(
+		slots.left || slots.center || slots.right
+		|| slots.first.left || slots.first.center || slots.first.right
+		|| slots.even.left || slots.even.center || slots.even.right
+	);
+}
+
+function buildHeaderFooterRuleSpec(hf, headerFont, footerFont) {
+	const hfSize = ptToMM(hf.fontSize);
+	const hfColor = hf.color ? String(hf.color) : "";
+	const hSlots = normalizeHeaderFooterSlots(hf, "header");
+	const fSlots = normalizeHeaderFooterSlots(hf, "footer");
+	const hLine = hf.headerLine || hf.header?.line?.style || "";
+	const fLine = hf.footerLine || hf.footer?.line?.style || "";
+	const hasContent = hasAnySlotText(hSlots) || hasAnySlotText(fSlots) || (hLine && hLine !== "none") || (fLine && fLine !== "none");
+	if (!hasContent) return null;
+	const hasEven = Boolean(
+		hSlots.even.left || hSlots.even.center || hSlots.even.right
+		|| fSlots.even.left || fSlots.even.center || fSlots.even.right
+	);
+	const hasFirst = Boolean(
+		hSlots.first.left || hSlots.first.center || hSlots.first.right
+		|| fSlots.first.left || fSlots.first.center || fSlots.first.right
+	);
+	const buildBand = (font, slots, line) => {
+		const band = {
+			font,
+			size: hfSize || undefined,
+			color: hfColor || undefined,
+			normal: { left: slots.left, center: slots.center, right: slots.right },
+			line: line && line !== "none" ? { style: line } : undefined,
+		};
+		if (slots.first.left || slots.first.center || slots.first.right) band.first = slots.first;
+		if (slots.even.left || slots.even.center || slots.even.right) band.even = slots.even;
+		return band;
+	};
+	return {
+		pages: hf.pages ? String(hf.pages) : "",
+		differentFirst: Boolean(hf.differentFirst || hasFirst),
+		differentOddEven: Boolean(hf.differentOddEven || hasEven),
+		overlap: hf.overlap || "overlay",
+		pageStart: Number(hf.pageStart) > 0 ? Math.trunc(Number(hf.pageStart)) : 1,
+		pageStyle: hf.pageStyle ? String(hf.pageStyle) : "",
+		header: buildBand(headerFont, hSlots, hLine),
+		footer: buildBand(footerFont, fSlots, fLine),
+		bates: hf.batesPrefix || hf.batesStart || hf.batesDigits
+			? { prefix: hf.batesPrefix || "", start: Number(hf.batesStart) || 1, digits: Number(hf.batesDigits) || 6 }
+			: undefined,
+	};
+}
+
+function normalizeOutlineTreeInput(items) {
+	if (!Array.isArray(items)) return [];
+	const out = [];
+	for (const it of items) {
+		if (!it || typeof it !== "object") continue;
+		const title = normalizeModelText(String(it.title || "")).trim();
+		if (!title) continue;
+		const node = {
+			title,
+			expanded: it.expanded !== false,
+		};
+		const p = Math.trunc(Number(it.page) || 0);
+		if (p > 0) node.page = p;
+		if (Array.isArray(it.children) && it.children.length) {
+			const children = normalizeOutlineTreeInput(it.children);
+			if (children.length) node.children = children;
+		}
+		out.push(node);
 	}
 	return out;
 }
@@ -964,24 +1113,52 @@ const AI_TOOLS = [
 	},
 	{
 		name: "inspect_page_image",
-		label: () => "截取页面",
+		label: a => (a?.objectID || a?.resourceID) ? "读取图片" : "截取页面",
 		visionOnly: true,
-		description: "截取指定页PNG图像以视觉检视排版、表格或印章布局。",
+		description: "视觉检视文档图像：默认按页面物理尺寸自适应高清DPI截取整页PNG；传入objectID或resourceID时改为直接提取该单张内嵌图片的高清原图PNG（用于看清小图、印章、二维码、Logo等细节）。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
+				objectID: { type: "string", description: "可选页面图片对象ID（传入时提取该图片高清原图）" },
+				resourceID: { type: "string", description: "可选文档图片资源ID（传入时直接提取该图片高清原图）" },
+				dpi: { type: "integer", description: "可选整页截取DPI（96-240），省略按页面尺寸自动计算高清DPI" },
 			},
 		},
 		async run(ctx, args) {
 			const st = ctx.requireDoc();
 			const pageIdx = clampPage(args.page, st.doc.pageCount, st.pageIndex + 1) - 1;
-			const exported = await ctx.callWASM("ofdgoExportPage", pageIdx, "png", 120, st.renderBackend || "auto", null);
+			const objectID = String(args.objectID || "").trim();
+			const resourceID = String(args.resourceID || "").trim();
+			if (objectID || resourceID) {
+				const inspected = await ctx.callWASM("ofdgoInspectImage", pageIdx, objectID, resourceID, VISION_IMAGE_MAX_DIM);
+				const data = inspected?.data || inspected;
+				const pngBytes = data?.bytes ? new Uint8Array(data.bytes) : null;
+				if (!pngBytes?.length) throw new Error("读取图片失败");
+				return {
+					detail: resourceID ? `资源${resourceID}` : `第${pageIdx + 1}页`,
+					result: {
+						mode: "image",
+						page: pageIdx + 1,
+						objectID: objectID || undefined,
+						resourceID: data.resourceID || resourceID,
+						format: data.format || "",
+						pixelWidth: Number(data.pixelWidth) || 0,
+						pixelHeight: Number(data.pixelHeight) || 0,
+					},
+					imageBase64: bytesToBase64(pngBytes),
+				};
+			}
+			const pageInfo = st.doc.pages[pageIdx] || { width: 210, height: 297 };
+			const maxSideMM = Math.max(20, Number(pageInfo.width) || 210, Number(pageInfo.height) || 297);
+			const autoDPI = Math.max(96, Math.min(200, Math.round(VISION_IMAGE_MAX_DIM / (maxSideMM / 25.4))));
+			const dpi = Number(args.dpi) > 0 ? Math.max(96, Math.min(240, Math.round(Number(args.dpi)))) : autoDPI;
+			const exported = await ctx.callWASM("ofdgoExportPage", pageIdx, "png", dpi, st.renderBackend || "auto", null);
 			const pngBytes = exported?.blob ? new Uint8Array(await exported.blob.arrayBuffer()) : null;
 			if (!pngBytes?.length) throw new Error("截页失败");
 			return {
 				detail: `第${pageIdx + 1}页`,
-				result: { page: pageIdx + 1, width: st.doc.pages[pageIdx].width, height: st.doc.pages[pageIdx].height },
+				result: { mode: "page", page: pageIdx + 1, dpi, width: pageInfo.width, height: pageInfo.height },
 				imageBase64: bytesToBase64(pngBytes),
 			};
 		},
@@ -1029,7 +1206,7 @@ const AI_TOOLS = [
 	{
 		name: "append_flow_content",
 		label: () => "流式排版",
-		description: "流式自动排版并分页生成标准OFD内容：支持标题、多级标题（默认防孤立）、段内runs混排与长段自动跨页续排、多风格悬挂缩进列表（bullet/dash/decimal/chinese/chineseParen与richItems混排）、callout提示框、分隔线、跨页续表（列对齐/preset/合并单元格/richHeaders与richRows单元格混排）、svg图表配图与image用户贴图（含图注）、columns并排多栏（签章落款防拆页）、留白、分页与首页不同眉脚。尺寸单位mm，字号与行距单位pt。",
+		description: "流式自动排版并分页生成标准OFD内容：支持标题、多级标题（默认防孤立、返回真实落位页码并可autoOutline一键同步大纲）、toc正文目录页（带点线引导符，entries省略时自动读取文档大纲）、code等宽底纹代码块（支持语言栏与长代码跨页续排）、段内runs混排与长段自动跨页续排、多风格悬挂缩进列表（bullet/dash/decimal/chinese/chineseParen与richItems混排）、callout提示框、分隔线、跨页续表（列对齐/preset/合并单元格/richHeaders与richRows单元格混排）、svg图表配图与image图片（支持用户贴图imageRef或复用文档已有resourceID）、columns并排多栏（支持单栏底纹/细边框等高卡片）、留白、分页与首页/奇偶页不同眉脚（分批续排自动刷新全篇总页数）。尺寸单位mm，字号与行距单位pt。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1043,14 +1220,16 @@ const AI_TOOLS = [
 				fontSize: { type: "number", description: "默认字号pt" },
 				lineHeight: { type: "number", description: "默认正文行距pt，0或省略为自动行距；标题块不继承此值" },
 				color: { type: "string" },
+				autoOutline: { type: "boolean", description: "为true时按本批heading层级与真实页码自动追加写入左侧OFD目录大纲" },
 				headerFooter: {
 					type: "object",
-					description: "可选页眉页脚，文本支持{page}/{total}/{date}/{title}/{filename}/{bates}变量",
+					description: "可选页眉页脚，支持首页不同与奇偶页不同，文本支持{page}/{total}/{date}/{title}/{filename}/{bates}变量",
 					properties: {
 						font: { type: "string", description: "眉脚字体名" },
 						fontSize: { type: "number", description: "眉脚字号pt" },
 						color: { type: "string", description: "眉脚颜色#RRGGBB" },
-						differentFirst: { type: "boolean", description: "为true时首页不显示眉脚" },
+						differentFirst: { type: "boolean", description: "为true时首页单独设置或隐藏眉脚" },
+						differentOddEven: { type: "boolean", description: "为true时奇偶页分别使用normal(奇数)与even(偶数)槽位" },
 						overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"] },
 						pageStart: { type: "integer", description: "起始页码，默认1" },
 						pageStyle: { type: "string", enum: ["arabic", "padded", "chinese", "chineseUpper", "romanUpper", "romanLower", "alphaUpper", "alphaLower"] },
@@ -1060,6 +1239,18 @@ const AI_TOOLS = [
 						footerLeft: { type: "string" },
 						footerCenter: { type: "string" },
 						footerRight: { type: "string" },
+						firstHeaderLeft: { type: "string" },
+						firstHeaderCenter: { type: "string" },
+						firstHeaderRight: { type: "string" },
+						firstFooterLeft: { type: "string" },
+						firstFooterCenter: { type: "string" },
+						firstFooterRight: { type: "string" },
+						evenHeaderLeft: { type: "string" },
+						evenHeaderCenter: { type: "string" },
+						evenHeaderRight: { type: "string" },
+						evenFooterLeft: { type: "string" },
+						evenFooterCenter: { type: "string" },
+						evenFooterRight: { type: "string" },
 						headerLine: { type: "string", enum: ["none", "solid", "dashed", "double"] },
 						footerLine: { type: "string", enum: ["none", "solid", "dashed", "double"] },
 						batesPrefix: { type: "string" },
@@ -1072,7 +1263,7 @@ const AI_TOOLS = [
 					items: {
 						type: "object",
 						properties: {
-							type: { type: "string", enum: ["title", "heading", "paragraph", "list", "callout", "divider", "table", "svg", "image", "columns", "spacer", "pageBreak"] },
+							type: { type: "string", enum: ["title", "heading", "paragraph", "list", "callout", "code", "toc", "divider", "table", "svg", "image", "columns", "spacer", "pageBreak"] },
 							text: { type: "string" },
 							runs: RICH_RUNS_SCHEMA,
 							level: { type: "integer", description: "1-3" },
@@ -1098,7 +1289,8 @@ const AI_TOOLS = [
 							height: { type: "number", description: "spacer高度mm或svg/image目标高mm" },
 							width: { type: "number", description: "svg/image块目标宽mm" },
 							svg: { type: "string", description: "完整<svg>源码：需含viewBox，仅用标准图形/path/text/渐变/clipPath，禁用script/foreignObject/外链图，文字留足边距防裁边" },
-							imageRef: { type: "string", description: "image块引用的用户贴图标识（如img_1），省略取最近一张" },
+							imageRef: { type: "string", description: "image块引用的用户贴图标识（如img_1），与resourceID二选一" },
+							resourceID: { type: "string", description: "image块复用的文档内已有图片资源ID（可从list_page_objects获得）" },
 							caption: { type: "string", description: "svg/image块图注" },
 							table: {
 								type: "object",
@@ -1135,13 +1327,50 @@ const AI_TOOLS = [
 									padding: { type: "number" },
 								},
 							},
+							code: {
+								type: "object",
+								description: "等宽底纹代码块规范（支持语言标签与长代码按行跨页续排）",
+								properties: {
+									language: { type: "string" },
+									code: { type: "string" },
+									borderColor: { type: "string" },
+									background: { type: "string" },
+									accentWidth: { type: "number" },
+									padding: { type: "number" },
+								},
+							},
+							toc: {
+								type: "object",
+								description: "正文目录块规范（entries省略时自动读取文档现有左侧大纲树生成目录）",
+								properties: {
+									title: { type: "string", description: "目录标题，如“目录”" },
+									leader: { type: "string", enum: ["dots", "line", "none"], description: "引导符样式，默认dots" },
+									indent: { type: "number", description: "层级缩进增量mm，默认5.5" },
+									entries: {
+										type: "array",
+										items: {
+											type: "object",
+											properties: {
+												level: { type: "integer", description: "层级1-4" },
+												title: { type: "string" },
+												page: { type: "integer", description: "显示页码（从1开始）" },
+											},
+											required: ["title"],
+										},
+									},
+								},
+							},
 							columns: {
 								type: "array",
-								description: "并排多栏（2至4栏），每栏含width权重与blocks子块数组（支持title/heading/paragraph/list/callout/divider/svg/image/spacer，不可嵌套table/columns/pageBreak）",
+								description: "并排多栏（2至4栏），每栏含width权重、可选卡片样式(background/borderColor/borderWidth/padding)与blocks子块数组（不可嵌套table/columns/pageBreak/toc）",
 								items: {
 									type: "object",
 									properties: {
 										width: { type: "number" },
+										background: { type: "string", description: "卡片底纹#RRGGBB" },
+										borderColor: { type: "string", description: "卡片边框色#RRGGBB" },
+										borderWidth: { type: "number", description: "卡片边框线宽mm" },
+										padding: { type: "number", description: "卡片内边距mm" },
 										blocks: { type: "array", items: { type: "object" } },
 									},
 								},
@@ -1171,7 +1400,7 @@ const AI_TOOLS = [
 					const rawSVG = rawBlk.svg || rawBlk.image?.svg || "";
 					const rawW = Number(rawBlk.width || rawBlk.image?.width) || 0;
 					const rawH = Number(rawBlk.height || rawBlk.image?.height) || 0;
-					const rendered = await renderSVGToPNG(rawSVG, rawW || (rawH ? 0 : 140), rawH);
+					const rendered = await renderSVGToPNG(rawSVG, rawW || (rawH ? 0 : 140), rawH, baseFont.name);
 					const imgKey = `__ai_img_${extraImages.length + 1}`;
 					extraImages.push({ key: imgKey, data: rendered.bytes });
 					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
@@ -1192,11 +1421,15 @@ const AI_TOOLS = [
 					};
 				}
 				if (blkType === "image") {
-					const ref = String(rawBlk.imageRef || rawBlk.image?.imageRef || "").trim();
-					const att = ctx.getAttachment(ref);
-					if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "当前会话没有可用贴图");
-					const imgKey = `__ai_img_${extraImages.length + 1}`;
-					extraImages.push({ key: imgKey, data: att.bytes });
+					const reuseID = String(rawBlk.resourceID || rawBlk.image?.resourceID || "").trim();
+					let imgKey = reuseID;
+					if (!imgKey) {
+						const ref = String(rawBlk.imageRef || rawBlk.image?.imageRef || "").trim();
+						const att = ctx.getAttachment(ref);
+						if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "请提供imageRef贴图或resourceID文档图片资源");
+						imgKey = `__ai_img_${extraImages.length + 1}`;
+						extraImages.push({ key: imgKey, data: att.bytes });
+					}
 					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
 					return {
 						type: "image",
@@ -1294,6 +1527,31 @@ const AI_TOOLS = [
 					if (Array.isArray(cSrc.runs) && cSrc.runs.length) callout.runs = await normalizeFlowRunsInput(cSrc.runs, bindFont);
 					blk.callout = callout;
 				}
+				if (blkType === "code") {
+					const cSrc = rawBlk.code && typeof rawBlk.code === "object" ? rawBlk.code : rawBlk;
+					blk.code = {
+						language: String(cSrc.language || ""),
+						code: String(typeof cSrc.code === "string" ? cSrc.code : (rawBlk.text || "")),
+						borderColor: String(cSrc.borderColor || ""),
+						background: String(cSrc.background || ""),
+						accentWidth: Number(cSrc.accentWidth) || 0,
+						padding: Number(cSrc.padding) || 0,
+					};
+				}
+				if (blkType === "toc") {
+					const tSrc = rawBlk.toc && typeof rawBlk.toc === "object" ? rawBlk.toc : rawBlk;
+					const entries = Array.isArray(tSrc.entries) ? tSrc.entries.map(e => ({
+						level: Number(e?.level) > 0 ? Math.trunc(Number(e.level)) : 1,
+						title: normalizeModelText(String(e?.title || "")),
+						page: Number(e?.page) > 0 ? Math.trunc(Number(e.page)) : 0,
+					})).filter(e => e.title.trim()) : [];
+					blk.toc = {
+						title: normalizeModelText(String(tSrc.title || "")),
+						leader: String(tSrc.leader || ""),
+						indent: Number(tSrc.indent) || 0,
+						entries,
+					};
+				}
 				if (blkType === "columns" && Array.isArray(rawBlk.columns)) {
 					blk.columnGap = Number(rawBlk.columnGap) || 0;
 					blk.columns = [];
@@ -1303,7 +1561,12 @@ const AI_TOOLS = [
 							const converted = await convertBlock(child);
 							if (converted) colBlocks.push(converted);
 						}
-						blk.columns.push({ width: Number(col?.width) || 0, blocks: colBlocks });
+						const colSpec = { width: Number(col?.width) || 0, blocks: colBlocks };
+						if (col?.background) colSpec.background = String(col.background);
+						if (col?.borderColor) colSpec.borderColor = String(col.borderColor);
+						if (Number(col?.borderWidth) > 0) colSpec.borderWidth = Number(col.borderWidth);
+						if (Number(col?.padding) > 0) colSpec.padding = Number(col.padding);
+						blk.columns.push(colSpec);
 					}
 				}
 				return blk;
@@ -1322,46 +1585,13 @@ const AI_TOOLS = [
 				fontSize: ptToMM(args.fontSize),
 				lineHeight: ptToMM(args.lineHeight),
 				color: args.color || "",
+				autoOutline: Boolean(args.autoOutline),
 				blocks,
 			};
 			if (args.headerFooter && typeof args.headerFooter === "object") {
-				const hf = args.headerFooter;
-				const hfFont = hf.font ? await bindFont(hf.font) : "";
-				const hfSize = ptToMM(hf.fontSize);
-				const hfColor = hf.color ? String(hf.color) : "";
-				const hLeft = hf.headerLeft || hf.header?.left || hf.header?.normal?.left || "";
-				const hCenter = hf.headerCenter || hf.header?.center || hf.header?.normal?.center || "";
-				const hRight = hf.headerRight || hf.header?.right || hf.header?.normal?.right || "";
-				const fLeft = hf.footerLeft || hf.footer?.left || hf.footer?.normal?.left || "";
-				const fCenter = hf.footerCenter || hf.footer?.center || hf.footer?.normal?.center || "";
-				const fRight = hf.footerRight || hf.footer?.right || hf.footer?.normal?.right || "";
-				const hLine = hf.headerLine || hf.header?.line?.style || "";
-				const fLine = hf.footerLine || hf.footer?.line?.style || "";
-				if (hLeft || hCenter || hRight || fLeft || fCenter || fRight || (hLine && hLine !== "none") || (fLine && fLine !== "none")) {
-					spec.headerFooter = {
-						differentFirst: Boolean(hf.differentFirst),
-						overlap: hf.overlap || "overlay",
-						pageStart: Number(hf.pageStart) > 0 ? Math.trunc(Number(hf.pageStart)) : 1,
-						pageStyle: hf.pageStyle ? String(hf.pageStyle) : "",
-						header: {
-							font: hfFont,
-							size: hfSize || undefined,
-							color: hfColor || undefined,
-							normal: { left: hLeft, center: hCenter, right: hRight },
-							line: hLine && hLine !== "none" ? { style: hLine } : undefined,
-						},
-						footer: {
-							font: hfFont,
-							size: hfSize || undefined,
-							color: hfColor || undefined,
-							normal: { left: fLeft, center: fCenter, right: fRight },
-							line: fLine && fLine !== "none" ? { style: fLine } : undefined,
-						},
-						bates: hf.batesPrefix || hf.batesStart || hf.batesDigits
-							? { prefix: hf.batesPrefix || "", start: Number(hf.batesStart) || 1, digits: Number(hf.batesDigits) || 6 }
-							: undefined,
-					};
-				}
+				const hfFont = args.headerFooter.font ? await bindFont(args.headerFooter.font) : "";
+				const built = buildHeaderFooterRuleSpec(args.headerFooter, hfFont, hfFont);
+				if (built) spec.headerFooter = built;
 			}
 			const startPage = Number(args.startPage) > 0 ? Number(args.startPage) - 1 : -1;
 			const startY = Number(args.startY) > 0 ? Number(args.startY) : 0;
@@ -1370,11 +1600,21 @@ const AI_TOOLS = [
 			const extraImagePayload = extraImages.length ? extraImages.map(({ key, data }) => ({ key, data })) : null;
 			const ok = await ctx.changeDocument("ofdgoAppendFlowContent", startPage, startY, JSON.stringify(spec), docFontRef ? null : baseFont.bytes, extraFontPayload, extraImagePayload);
 			if (!ok) throw new Error("排版写入失败");
-			const flow = ctx.getState().lastFlowResult || { startPage: 0, endPage: ctx.getState().pageIndex, addedPages: 0, objectIDs: [] };
+			const flow = ctx.getState().lastFlowResult || { startPage: 0, endPage: ctx.getState().pageIndex, addedPages: 0, objectIDs: [], headings: [] };
 			await ctx.navigatePage(flow.endPage);
+			const headings = Array.isArray(flow.headings) ? flow.headings.map(h => ({ level: h.level, title: h.title, page: h.page + 1 })) : [];
 			return {
 				detail: `共${spec.blocks.length}项`,
-				result: { startPage: flow.startPage + 1, endPage: flow.endPage + 1, addedPages: flow.addedPages, objects: flow.objectIDs?.length || 0, objectIDs: flow.objectIDs || [], cursorY: roundMM(flow.cursorY), fonts: [...usedNames] },
+				result: {
+					startPage: flow.startPage + 1,
+					endPage: flow.endPage + 1,
+					addedPages: flow.addedPages,
+					objects: flow.objectIDs?.length || 0,
+					objectIDs: flow.objectIDs || [],
+					headings,
+					cursorY: roundMM(flow.cursorY),
+					fonts: [...usedNames],
+				},
 			};
 		},
 	},
@@ -1445,13 +1685,13 @@ const AI_TOOLS = [
 			const ok = await ctx.changeDocument("ofdgoSaveRichText", pageIdx, "", JSON.stringify(rt), box, binder.payload());
 			if (!ok) throw new Error("插入文字失败");
 			await ctx.navigatePage(pageIdx);
-			return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1 } };
+			return { detail: `第${pageIdx + 1}页`, result: await describeCreatedObject(ctx, pageIdx, { x: roundMM(box.x), y: roundMM(box.y), width: roundMM(box.width) }) };
 		},
 	},
 	{
 		name: "insert_svg",
 		label: () => "插入配图",
-		description: "将标准SVG图表、流程图、架构图或装饰矢量图安全净化并以300DPI高清图片插入指定页毫米坐标。",
+		description: "将标准SVG图表、流程图、架构图或装饰矢量图安全净化并以300DPI高清图片插入指定页毫米坐标，返回新建objectID与外接框。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1470,22 +1710,26 @@ const AI_TOOLS = [
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
 			const rawW = Number(args.width) || 0;
 			const rawH = Number(args.height) || 0;
-			const rendered = await renderSVGToPNG(args.svg, rawW || (rawH ? 0 : 120), rawH);
-			const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, rendered.bytes, finiteCoord(args.x, 20), finiteCoord(args.y, 20), rendered.widthMM);
+			const prefFont = (await ctx.listAvailableFonts(1, false))[0] || "";
+			const rendered = await renderSVGToPNG(args.svg, rawW || (rawH ? 0 : 120), rawH, prefFont);
+			const x = finiteCoord(args.x, 20);
+			const y = finiteCoord(args.y, 20);
+			const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, rendered.bytes, x, y, rendered.widthMM);
 			if (!ok) throw new Error("插入配图失败");
 			await ctx.navigatePage(pageIdx);
-			return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1, width: roundMM(rendered.widthMM), height: roundMM(rendered.heightMM) } };
+			return { detail: `第${pageIdx + 1}页`, result: await describeCreatedObject(ctx, pageIdx, { x: roundMM(x), y: roundMM(y), width: roundMM(rendered.widthMM), height: roundMM(rendered.heightMM) }) };
 		},
 	},
 	{
 		name: "insert_image",
 		label: () => "插入图片",
-		description: "将用户粘贴或拖入会话的本地图片按原始高清画质插入指定页毫米坐标（按原图宽高比自动计算高度）。",
+		description: "将用户贴图(imageRef)或文档已有图片资源(resourceID)按原始比例高清插入指定页毫米坐标，返回新建objectID与外接框。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
-				imageRef: { type: "string", description: "用户贴图引用标识（如img_1），省略取最近一张" },
+				imageRef: { type: "string", description: "用户贴图引用标识（如img_1），与resourceID二选一" },
+				resourceID: { type: "string", description: "文档已有图片资源ID（可从list_page_objects获得），用于跨页复用文档内嵌图" },
 				x: { type: "number", description: "左上角X坐标mm（支持0）" },
 				y: { type: "number", description: "左上角Y坐标mm（支持0）" },
 				width: { type: "number", description: "目标宽度mm，默认80" },
@@ -1497,15 +1741,24 @@ const AI_TOOLS = [
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
+			const wMM = Number(args.width) > 0 ? Number(args.width) : 80;
+			const x = finiteCoord(args.x, 20);
+			const y = finiteCoord(args.y, 20);
+			const reuseID = String(args.resourceID || "").trim();
+			if (reuseID) {
+				const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, reuseID, x, y, wMM);
+				if (!ok) throw new Error("插入图片失败");
+				await ctx.navigatePage(pageIdx);
+				return { detail: `第${pageIdx + 1}页`, result: await describeCreatedObject(ctx, pageIdx, { resourceID: reuseID, x: roundMM(x), y: roundMM(y), width: roundMM(wMM) }) };
+			}
 			const ref = String(args.imageRef || "").trim();
 			const att = ctx.getAttachment(ref);
-			if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "当前会话没有可用贴图");
-			const wMM = Number(args.width) > 0 ? Number(args.width) : 80;
+			if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "请提供imageRef贴图或resourceID文档图片资源");
 			const hMM = att.width > 0 ? wMM * att.height / att.width : wMM;
-			const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, att.bytes, finiteCoord(args.x, 20), finiteCoord(args.y, 20), wMM);
+			const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, att.bytes, x, y, wMM);
 			if (!ok) throw new Error("插入图片失败");
 			await ctx.navigatePage(pageIdx);
-			return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1, imageRef: att.ref, width: roundMM(wMM), height: roundMM(hMM) } };
+			return { detail: `第${pageIdx + 1}页`, result: await describeCreatedObject(ctx, pageIdx, { imageRef: att.ref, x: roundMM(x), y: roundMM(y), width: roundMM(wMM), height: roundMM(hMM) }) };
 		},
 	},
 	{
@@ -1732,7 +1985,7 @@ const AI_TOOLS = [
 			);
 			if (!ok) throw new Error("插入图形失败");
 			await ctx.navigatePage(pageIdx);
-			return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1 } };
+			return { detail: `第${pageIdx + 1}页`, result: await describeCreatedObject(ctx, pageIdx, { x: roundMM(x), y: roundMM(y), width: roundMM(Math.abs(w)), height: roundMM(Math.abs(h)) }) };
 		},
 	},
 	{
@@ -1917,7 +2170,7 @@ const AI_TOOLS = [
 	{
 		name: "manage_header_footer",
 		label: a => a?.action === "remove" ? "清除眉脚" : "应用眉脚",
-		description: "应用或清除托管页眉、页脚、分隔线、自动页码({page}/{total}/{date}/{title}/{filename}/{bates})。",
+		description: "应用或清除托管页眉、页脚、分隔线、首页/奇偶页不同眉脚及自动页码({page}/{total}/{date}/{title}/{filename}/{bates})。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1927,7 +2180,8 @@ const AI_TOOLS = [
 				font: { type: "string", description: "可选眉脚字体名" },
 				fontSize: { type: "number", description: "可选眉脚字号pt" },
 				color: { type: "string", description: "可选眉脚颜色#RRGGBB" },
-				differentFirst: { type: "boolean", description: "为true时首页不显示页眉页脚" },
+				differentFirst: { type: "boolean", description: "为true时首页单独设置或隐藏眉脚" },
+				differentOddEven: { type: "boolean", description: "为true时奇偶页分别使用常规(奇数)与even(偶数)槽位" },
 				overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"], description: "与正文重叠处理：overlay叠加/shrink缩页避让/overwrite覆写" },
 				pageStart: { type: "integer", description: "起始页码，默认1" },
 				pageStyle: { type: "string", enum: ["arabic", "padded", "chinese", "chineseUpper", "romanUpper", "romanLower", "alphaUpper", "alphaLower"] },
@@ -1937,6 +2191,18 @@ const AI_TOOLS = [
 				footerLeft: { type: "string" },
 				footerCenter: { type: "string" },
 				footerRight: { type: "string" },
+				firstHeaderLeft: { type: "string" },
+				firstHeaderCenter: { type: "string" },
+				firstHeaderRight: { type: "string" },
+				firstFooterLeft: { type: "string" },
+				firstFooterCenter: { type: "string" },
+				firstFooterRight: { type: "string" },
+				evenHeaderLeft: { type: "string" },
+				evenHeaderCenter: { type: "string" },
+				evenHeaderRight: { type: "string" },
+				evenFooterLeft: { type: "string" },
+				evenFooterCenter: { type: "string" },
+				evenFooterRight: { type: "string" },
 				headerLine: { type: "string", enum: ["none", "solid", "dashed", "double"] },
 				footerLine: { type: "string", enum: ["none", "solid", "dashed", "double"] },
 				batesPrefix: { type: "string" },
@@ -1953,30 +2219,9 @@ const AI_TOOLS = [
 			}
 			const font = await ctx.resolveFont(args.font || "");
 			if (!nativeHost && !font.fontID && !font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
-			const hfSize = ptToMM(args.fontSize);
-			const hfColor = args.color ? String(args.color) : "";
-			const rule = {
-				pages: args.pages || "",
-				differentFirst: Boolean(args.differentFirst),
-				overlap: args.overlap || "overlay",
-				pageStart: Number(args.pageStart) > 0 ? Math.trunc(Number(args.pageStart)) : 1,
-				pageStyle: args.pageStyle ? String(args.pageStyle) : "",
-				header: {
-					font: font.fontID,
-					size: hfSize || undefined,
-					color: hfColor || undefined,
-					normal: { left: args.headerLeft || "", center: args.headerCenter || "", right: args.headerRight || "" },
-					line: args.headerLine && args.headerLine !== "none" ? { style: args.headerLine } : undefined,
-				},
-				footer: {
-					font: font.fontID || (font.bytes ? "__same_as_header__" : ""),
-					size: hfSize || undefined,
-					color: hfColor || undefined,
-					normal: { left: args.footerLeft || "", center: args.footerCenter || "", right: args.footerRight || "" },
-					line: args.footerLine && args.footerLine !== "none" ? { style: args.footerLine } : undefined,
-				},
-				bates: { prefix: args.batesPrefix || "", start: Number(args.batesStart) || 1, digits: Number(args.batesDigits) || 6 },
-			};
+			const footerFont = font.fontID || (font.bytes ? "__same_as_header__" : "");
+			const rule = buildHeaderFooterRuleSpec(args, font.fontID, footerFont);
+			if (!rule) throw new Error("请至少填写页眉、页脚文本或分隔线");
 			const ok = await ctx.changeDocument("ofdgoHeaderFooterAction", "apply", JSON.stringify(rule), font.bytes, null);
 			if (!ok) throw new Error("应用眉脚失败");
 			const now = ctx.getState();
@@ -2033,21 +2278,47 @@ const AI_TOOLS = [
 	},
 	{
 		name: "manage_outline",
-		label: a => ({ add: "新增目录", update: "修改目录", delete: "删除目录" }[a?.action] || "编辑目录"),
-		description: "增删改文档目录大纲节点；path为从0开始的索引数组（add时为父路径，空数组表示顶级）。",
+		label: a => ({ add: "新增目录", update: "修改目录", delete: "删除目录", replace: "替换目录", clear: "清空目录" }[a?.action] || "编辑目录"),
+		description: "增删改或批量替换/清空文档目录大纲树；add/update/delete使用0基path，replace一步传入完整嵌套items树（page从1开始）。",
 		parameters: {
 			type: "object",
 			properties: {
-				action: { type: "string", enum: ["add", "update", "delete"] },
+				action: { type: "string", enum: ["add", "update", "delete", "replace", "clear"] },
 				path: { type: "array", items: { type: "integer" }, description: "从0开始的索引路径，如[]或[0,1]" },
 				title: { type: "string", description: "节点标题（add/update必传）" },
 				page: { type: "integer", description: "目标页码（update省略将清空跳转页码）" },
+				items: {
+					type: "array",
+					description: "replace时的完整目录树数组，每项含title、可选page(1基)与children子数组",
+					items: {
+						type: "object",
+						properties: {
+							title: { type: "string" },
+							page: { type: "integer" },
+							expanded: { type: "boolean" },
+							children: { type: "array", items: { type: "object" } },
+						},
+						required: ["title"],
+					},
+				},
 			},
 			required: ["action"],
 		},
 		async run(ctx, args) {
 			await ctx.ensureEditing();
 			const act = String(args.action || "");
+			if (act === "replace") {
+				const tree = normalizeOutlineTreeInput(args.items);
+				const ok = await ctx.changeDocument("ofdgoChangeOutline", "replace", [], JSON.stringify(tree), -1);
+				if (!ok) throw new Error("替换目录失败");
+				const total = serializeOutlines(ctx.getState().doc?.outlines || []).length;
+				return { detail: `共${total}项`, result: { ok: true, total } };
+			}
+			if (act === "clear") {
+				const ok = await ctx.changeDocument("ofdgoChangeOutline", "clear", [], "", -1);
+				if (!ok) throw new Error("清空目录失败");
+				return { detail: "已清空", result: { ok: true, total: 0 } };
+			}
 			const path = Array.isArray(args.path) ? args.path.map(n => Number(n)).filter(Number.isInteger) : [];
 			const page = Number(args.page) > 0 ? Number(args.page) - 1 : -1;
 			const ok = await ctx.changeDocument("ofdgoChangeOutline", act, path, String(args.title || ""), page);
@@ -2384,6 +2655,64 @@ const AI_TOOLS = [
 			if (!changed && !noopPos) throw new Error("未提供修改参数");
 			await ctx.navigatePage(pageIdx);
 			return { detail: targetIDs.length > 1 ? `共${targetIDs.length}项` : `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1, ids: targetIDs } };
+		},
+	},
+	{
+		name: "layout_objects",
+		label: a => ({ align: "对齐对象", distribute: "分布对象", copy: "复制对象" }[a?.action] || "排布对象"),
+		description: "精准排布页面对象：align对齐（单个相对页面，多个互相对齐）、distribute等距分布（至少3个对象）、copy同页或跨页复制（返回新建objectIDs）。",
+		parameters: {
+			type: "object",
+			properties: {
+				action: { type: "string", enum: ["align", "distribute", "copy"] },
+				page: { type: "integer", description: "源页码，默认当前页" },
+				objectIDs: { type: "array", items: { type: "string" }, description: "目标对象ID数组" },
+				alignment: { type: "string", enum: ["left", "center", "right", "top", "middle", "bottom"], description: "align必填" },
+				axis: { type: "string", enum: ["horizontal", "vertical"], description: "distribute必填" },
+				targetPage: { type: "integer", description: "copy可选目标页码，默认同源页" },
+				dx: { type: "number", description: "copy水平位移mm，默认0" },
+				dy: { type: "number", description: "copy垂直位移mm，默认0" },
+			},
+			required: ["action", "objectIDs"],
+		},
+		async run(ctx, args) {
+			ctx.requireDoc();
+			await ctx.ensureEditing();
+			const st = ctx.getState();
+			const pageIdx = clampPage(args.page, st.doc.pageCount, st.pageIndex + 1) - 1;
+			const ids = [...new Set((Array.isArray(args.objectIDs) ? args.objectIDs : []).map(v => String(v || "").trim()).filter(Boolean))];
+			if (!ids.length) throw new Error("缺少对象ID");
+			const act = String(args.action || "");
+			if (act === "align") {
+				const align = String(args.alignment || "").toLowerCase();
+				if (!["left", "center", "right", "top", "middle", "bottom"].includes(align)) throw new Error("对齐方式无效");
+				const ok = ids.length === 1
+					? await ctx.changeDocument("ofdgoAlignObject", pageIdx, ids[0], align)
+					: await ctx.changeDocument("ofdgoAlignObjects", pageIdx, ids, align);
+				if (!ok) throw new Error("对齐对象失败");
+				await ctx.navigatePage(pageIdx);
+				return { detail: `共${ids.length}项`, result: { ok: true, page: pageIdx + 1, count: ids.length, alignment: align } };
+			}
+			if (act === "distribute") {
+				if (ids.length < 3) throw new Error("等距分布至少需要3个对象");
+				const axis = String(args.axis || "").toLowerCase();
+				if (axis !== "horizontal" && axis !== "vertical") throw new Error("分布方向须为horizontal或vertical");
+				const ok = await ctx.changeDocument("ofdgoDistributeObjects", pageIdx, ids, axis);
+				if (!ok) throw new Error("分布对象失败");
+				await ctx.navigatePage(pageIdx);
+				return { detail: `共${ids.length}项`, result: { ok: true, page: pageIdx + 1, count: ids.length, axis } };
+			}
+			if (act === "copy") {
+				const targetIdx = clampPage(args.targetPage, st.doc.pageCount, pageIdx + 1) - 1;
+				const dx = finiteCoord(args.dx, 0);
+				const dy = finiteCoord(args.dy, 0);
+				const ok = await ctx.changeDocument("ofdgoCopyObjects", pageIdx, ids, dx, dy, targetIdx);
+				if (!ok) throw new Error("复制对象失败");
+				const createdIDs = Array.isArray(ctx.getState().lastChangedIDs) ? [...ctx.getState().lastChangedIDs] : [];
+				await ctx.navigatePage(targetIdx);
+				return { detail: `第${targetIdx + 1}页`, result: { ok: true, sourcePage: pageIdx + 1, targetPage: targetIdx + 1, count: createdIDs.length, objectIDs: createdIDs } };
+			}
+			throw new Error(`不支持的排布操作：${act}`);
 		},
 	},
 	{

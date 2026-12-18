@@ -58,9 +58,12 @@ type ImagePageOptions struct {
 }
 
 // ImagePreviewInfo 保存图片按方向和密度换算后的毫米尺寸
+// ImagePreviewInfo 保存预览原图的物理尺寸（毫米）与方向校正后的原始像素尺寸
 type ImagePreviewInfo struct {
-	Width  float64 `json:"width"`
-	Height float64 `json:"height"`
+	Width       float64 `json:"width"`
+	Height      float64 `json:"height"`
+	PixelWidth  int     `json:"pixelWidth,omitempty"`
+	PixelHeight int     `json:"pixelHeight,omitempty"`
 }
 
 // editorImagePageInfo 保存同批次已校验图片的建页信息与可选压缩载荷
@@ -290,7 +293,12 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 	if err != nil {
 		return ImagePreviewInfo{}, err
 	}
-	info := ImagePreviewInfo{Width: float64(config.Width) * 25.4 / metadata.XDPI, Height: float64(config.Height) * 25.4 / metadata.YDPI}
+	info := ImagePreviewInfo{
+		Width:       float64(config.Width) * 25.4 / metadata.XDPI,
+		Height:      float64(config.Height) * 25.4 / metadata.YDPI,
+		PixelWidth:  config.Width,
+		PixelHeight: config.Height,
+	}
 	pixels, _, err := baseimage.DecodePixelsContext(ctx, data)
 	if err != nil {
 		return ImagePreviewInfo{}, err
@@ -306,6 +314,7 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 	if metadata.Orientation >= 5 {
 		width, height = h, w
 		info.Width, info.Height = info.Height, info.Width
+		info.PixelWidth, info.PixelHeight = info.PixelHeight, info.PixelWidth
 	}
 	preview := image.NewNRGBA(image.Rect(0, 0, width, height))
 	for y := range h {

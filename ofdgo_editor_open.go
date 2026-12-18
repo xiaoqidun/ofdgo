@@ -2636,6 +2636,39 @@ func (e *Editor) editorImage(id string) (image.Point, error) {
 	return size, nil
 }
 
+// editorImageData 读取指定图片资源的原始编码字节副本与格式名称
+// 入参: ctx 取消Context, id 图片资源标识
+// 返回: []byte 图片字节副本, string 格式名称, error 资源或读取错误
+func (e *Editor) editorImageData(ctx context.Context, id string) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	for _, resource := range e.resources {
+		if resource.image != nil && sameResourceID(resource.image.ID, id) {
+			format := strings.ToLower(strings.TrimSpace(resource.image.Format))
+			if format == "" {
+				format = strings.TrimPrefix(strings.ToLower(path.Ext(resource.name)), ".")
+			}
+			return bytes.Clone(resource.data), format, nil
+		}
+	}
+	if e.source == nil {
+		return nil, "", fmt.Errorf("image resource %q not found", id)
+	}
+	fullPath, ok := e.sourceResPath(id)
+	if !ok {
+		return nil, "", fmt.Errorf("image resource %q not found", id)
+	}
+	data, err := e.source.reader.readFileView(fullPath)
+	if err != nil {
+		return nil, "", err
+	}
+	format := strings.TrimPrefix(strings.ToLower(path.Ext(fullPath)), ".")
+	return bytes.Clone(data), format, nil
+}
+
 // validateImageMask 校验蒙版与原图尺寸一致且仅包含不透明黑白像素
 // 入参: id 蒙版资源标识, size 原图尺寸
 // 返回: error 资源、尺寸或像素错误

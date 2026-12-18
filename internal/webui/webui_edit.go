@@ -840,6 +840,10 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				}
 				if object.Type == "ImageObject" {
 					item["imageResource"] = object.ImageObject.ResourceID
+					if sz, imgErr := e.currentEditor.ImageSize(object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
+						item["imageWidth"] = sz.X
+						item["imageHeight"] = sz.Y
+					}
 				}
 				if object.Type == "TextObject" {
 					item["bounds"] = e.editorBox(box)
@@ -1768,6 +1772,10 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 		}
 		if object.Type == "ImageObject" {
 			item["imageResource"] = object.ImageObject.ResourceID
+			if sz, imgErr := e.currentEditor.ImageSize(object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
+				item["imageWidth"] = sz.X
+				item["imageHeight"] = sz.Y
+			}
 		}
 		if object.Type == "TextObject" {
 			item["bounds"] = e.editorBox(box)
@@ -4622,11 +4630,16 @@ func (e *businessEngine) copyObjects(args []platformValue) (any, error) {
 	if err := e.requireActiveEditor(); err != nil {
 		return nil, err
 	}
-	objects, err := e.currentEditor.Objects(args[0].Int(), e.stringsFromJS(args[1]))
+	sourcePage := args[0].Int()
+	targetPage := sourcePage
+	if len(args) > 4 && args[4].Type() == platformTypeNumber {
+		targetPage = args[4].Int()
+	}
+	objects, err := e.currentEditor.Objects(sourcePage, e.stringsFromJS(args[1]))
 	if err != nil {
 		return nil, err
 	}
-	return e.copyEditorObjects(args[0].Int(), objects, args[2].Float(), args[3].Float())
+	return e.copyEditorObjects(targetPage, objects, args[2].Float(), args[3].Float())
 }
 
 // captureObjects 保存独立选区快照，不修改文档或历史
@@ -5179,6 +5192,16 @@ func (e *businessEngine) changeOutline(args []platformValue) (any, error) {
 			err := e.currentEditor.DeleteOutline(path)
 			path = nil
 			return err
+		case "replace":
+			var items []ofdgo.OutlineInfo
+			if err := json.Unmarshal([]byte(optionalString(args[2])), &items); err != nil {
+				return fmt.Errorf("invalid outline tree: %w", err)
+			}
+			path = nil
+			return e.currentEditor.SetOutlines(items)
+		case "clear":
+			path = nil
+			return e.currentEditor.SetOutlines(nil)
 		default:
 			return fmt.Errorf("unsupported outline action %q", args[0].String())
 		}
@@ -5592,7 +5615,107 @@ func (e *businessEngine) imagePreview(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{"width": info.Width, "height": info.Height, "bytes": bytesToJS(output.Bytes())}), nil
+	return successResult(map[string]any{"width": info.Width, "height": info.Height, "pixelWidth": info.PixelWidth, "pixelHeight": info.PixelHeight, "bytes": bytesToJS(output.Bytes())}), nil
+}
+
+// inspectImage 按页面图片对象标识或文档图片资源标识提取高清PNG预览及原始像素尺寸，支持阅读态与编辑态
+// 入参: args 页码、对象标识、资源标识及可选最长边像素上限
+// 返回: any 图片元数据与高清PNG字节, error 查找、解码或取消错误
+func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
+	if e.currentSession == nil {
+		return nil, fmt.Errorf("ofd document is not opened")
+	}
+	ctx := e.operationContext()
+	page := -1
+	if len(args) > 0 && args[0].Type() == platformTypeNumber {
+		page = args[0].Int()
+	}
+	objectID := ""
+	if len(args) > 1 {
+		objectID = strings.TrimSpace(optionalString(args[1]))
+	}
+	resourceID := ""
+	if len(args) > 2 {
+		resourceID = strings.TrimSpace(optionalString(args[2]))
+	}
+	maxDim := 1600
+	if len(args) > 3 && args[3].Type() == platformTypeNumber {
+		if v := args[3].Int(); v > 0 {
+			maxDim = min(max(v, 64), 4096)
+		}
+	}
+	if resourceID == "" && objectID != "" {
+		if page < 0 {
+			return nil, fmt.Errorf("missing page index for image object")
+		}
+		if e.currentEditor != nil {
+			obj, err := e.currentEditor.Object(page, objectID)
+			if err != nil {
+				return nil, err
+			}
+			if obj.Type != "ImageObject" || obj.ImageObject == nil {
+				return nil, fmt.Errorf("object %q is not an image", objectID)
+			}
+			resourceID = strings.TrimSpace(obj.ImageObject.ResourceID)
+		} else {
+			content, err := e.currentSession.pageContent(page)
+			if err != nil {
+				return nil, err
+			}
+			for _, layer := range content.Content.Layer {
+				for _, obj := range layer.Objects {
+					if obj.Type == "ImageObject" && obj.ImageObject != nil && obj.ImageObject.ID == objectID {
+						resourceID = strings.TrimSpace(obj.ImageObject.ResourceID)
+						break
+					}
+				}
+				if resourceID != "" {
+					break
+				}
+			}
+		}
+	}
+	if resourceID == "" {
+		return nil, fmt.Errorf("image resource not found")
+	}
+	var rawData []byte
+	var format string
+	if e.currentEditor != nil {
+		var err error
+		rawData, format, err = e.currentEditor.ImageData(ctx, resourceID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		meta, err := e.currentSession.Reader.Image(ctx, resourceID)
+		if err != nil {
+			return nil, err
+		}
+		format = strings.ToLower(strings.TrimSpace(meta.Format))
+		stream, err := e.currentSession.Reader.OpenImage(ctx, resourceID)
+		if err != nil {
+			return nil, err
+		}
+		rawData, err = io.ReadAll(stream)
+		_ = stream.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	var output bytes.Buffer
+	info, err := ofdgo.RenderImagePreview(ctx, rawData, &output, maxDim)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{
+		"resourceID":  resourceID,
+		"format":      format,
+		"pixelWidth":  info.PixelWidth,
+		"pixelHeight": info.PixelHeight,
+		"width":       info.Width,
+		"height":      info.Height,
+		"bytes":       bytesToJS(output.Bytes()),
+	}), nil
 }
 
 // createDocument 新建单页文档
@@ -7415,16 +7538,26 @@ func (e *businessEngine) changeAtomicObjects(apply func() error) (any, error) {
 	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
 }
 
-// insertImage 按原始比例创建图片对象
-// 入参: args 页码、图片数据、横纵坐标和宽度
+// insertImage 按原始比例创建图片对象，支持传入二进制图片数据或复用已有图片资源标识
+// 入参: args 页码、图片数据或资源标识、横纵坐标和宽度
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) insertImage(args []platformValue) (any, error) {
 	if err := e.requireActiveEditor(); err != nil {
 		return nil, err
 	}
-	data, err := e.bytesFromJS(args[1])
-	if err != nil {
-		return nil, err
+	reuseResourceID := ""
+	var data []byte
+	if args[1].Type() == platformTypeString {
+		reuseResourceID = strings.TrimSpace(args[1].String())
+		if reuseResourceID == "" {
+			return nil, fmt.Errorf("missing image resource id")
+		}
+	} else {
+		var err error
+		data, err = e.bytesFromJS(args[1])
+		if err != nil {
+			return nil, err
+		}
 	}
 	page := args[0].Int()
 	content, err := e.currentSession.pageContent(page)
@@ -7437,9 +7570,13 @@ func (e *businessEngine) insertImage(args []platformValue) (any, error) {
 	}
 	var id string
 	if err := e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
-		resourceID, err := editor.AddImage(data)
-		if err != nil {
-			return err
+		resourceID := reuseResourceID
+		if resourceID == "" {
+			var err error
+			resourceID, err = editor.AddImage(data)
+			if err != nil {
+				return err
+			}
 		}
 		size, err := editor.ImageSize(resourceID)
 		if err != nil {
@@ -8586,17 +8723,6 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 		res, err := e.currentEditor.AppendFlowContent(ctx, startPage, startY, spec)
 		if err != nil {
 			return err
-		}
-		if spec.HeaderFooter == nil && res.AddedPages > 0 {
-			hasHF, err := e.currentEditor.HasHeaderFooterRules(ctx)
-			if err != nil {
-				return err
-			}
-			if hasHF {
-				if err := e.currentEditor.RefreshHeaderFooter(ctx); err != nil {
-					return err
-				}
-			}
 		}
 		flowRes = res
 		return nil

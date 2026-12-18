@@ -120,6 +120,109 @@ func (e *Editor) AddOutline(parent []int, title string, page int) ([]int, error)
 	return result, err
 }
 
+// SetOutlines 原子替换完整目录层级树，空切片表示清空全部目录，Page从1开始且0表示无目标
+// 入参: items 目标层级目录树
+// 返回: error 校验或写入错误
+func (e *Editor) SetOutlines(items []OutlineInfo) error {
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(context.Background()); err != nil {
+			return err
+		}
+	}
+	data, err := e.outlineXML()
+	if err != nil {
+		return err
+	}
+	root, err := parseEditorXML(data)
+	if err != nil {
+		return err
+	}
+	content, err := e.buildOutlineElementsXML(items, root.name.Space)
+	if err != nil {
+		return err
+	}
+	return e.setOutlineXML(editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root, content)}))
+}
+
+// AppendOutlines 在根目录末尾原子追加一组层级目录树，Page从1开始且0表示无目标
+// 入参: items 待追加的层级目录树
+// 返回: error 校验或写入错误
+func (e *Editor) AppendOutlines(items []OutlineInfo) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(context.Background()); err != nil {
+			return err
+		}
+	}
+	data, err := e.outlineXML()
+	if err != nil {
+		return err
+	}
+	root, err := parseEditorXML(data)
+	if err != nil {
+		return err
+	}
+	added, err := e.buildOutlineElementsXML(items, root.name.Space)
+	if err != nil {
+		return err
+	}
+	var content []byte
+	if root.open != root.end {
+		content = bytes.Clone(data[root.open:root.close])
+	}
+	content = append(content, added...)
+	return e.setOutlineXML(editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root, content)}))
+}
+
+// buildOutlineElementsXML 递归校验并编码目录节点序列为符合目标命名空间的OFD元素片段
+// 入参: items 目录节点切片, space 目标命名空间
+// 返回: []byte 编码结果, error 校验或编码错误
+func (e *Editor) buildOutlineElementsXML(items []OutlineInfo, space string) ([]byte, error) {
+	var out []byte
+	for _, info := range items {
+		pageIdx := -1
+		if info.Page < 0 {
+			return nil, fmt.Errorf("page index %d out of range", info.Page-1)
+		}
+		if info.Page > 0 {
+			pageIdx = info.Page - 1
+		}
+		if err := e.validateOutline(info.Title, pageIdx); err != nil {
+			return nil, err
+		}
+		var inner []byte
+		if act := e.outlineAction(pageIdx); len(act) > 0 {
+			inner = append(inner, act...)
+		}
+		if len(info.Children) > 0 {
+			childrenXML, err := e.buildOutlineElementsXML(info.Children, "")
+			if err != nil {
+				return nil, err
+			}
+			inner = append(inner, childrenXML...)
+		}
+		attrs := ofdAttrs{}
+		attrs.add("Title", info.Title)
+		if info.Expanded {
+			attrs.add("Expanded", "true")
+		}
+		elem, err := editorXMLContainer("OutlineElem", attrs, inner)
+		if err != nil {
+			return nil, err
+		}
+		if space != "" {
+			elem, err = editorXMLGenerated(elem, space)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, elem...)
+	}
+	return out, nil
+}
+
 // UpdateOutline 修改目录标题和目标，目标未改变时保留原跳转坐标及动作
 // 入参: path 从0开始的层级索引, title 标题, page 目标页面索引，-1表示无目标
 // 返回: error 错误信息
